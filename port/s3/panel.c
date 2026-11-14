@@ -532,7 +532,10 @@ static void spi_init(void)
      * DMA_CONF 的 seg_trans 清使能、MOSI 空闲电平 d_pol=0。 */
     SPI2_USER1 = 0u;
     SPI2_SLAVE = 0u;
-    SPI2_DMA_CONF = (1u << 1) | (1u << 2);   /* tx/rx_seg_trans_clr_en=1 */
+     SPI2_DMA_CONF = 0u;
+     /* 注：DMA_CONF 的 bit0/bit1 是**只读状态**（outfifo_empty / infifo_full），
+      * 不是"seg_trans_clr_en"（那两位是 bit19/20，且只在 slave 模式有意义，
+      * IDF 的 spi_ll_master_init 里也是置 0）。原来往 bit1/bit2 写等于空操作。 */
     SPI2_CTRL = 0u; g_last_dlen = SPI_CFG_DIRTY;                     /* MSB first，d_pol=0（MOSI 空闲低） */
     /* ST7789 是 mode 3（CPOL=1/CPHA=1）：MISC.CK_IDLE_EDGE=1（空闲高）+
      * USER 里**不置** CK_OUT_EDGE（数据在下降沿更新、面板在上升沿采样）。
@@ -969,8 +972,14 @@ static void blit_rect_cpu(const u16 *fb, u32 fb_w, u32 x, u32 y, u32 w, u32 h)
  * 写成 desc & 0xFFFFF 会让 DMA 读到空描述符，MOSI 全是 0（事务时长照样跑满，
  * 所以从 cycles 上看完全正常，只有自环/看屏才能发现）。 */
 #define LCD_DRAM_BASE    0x3FC00000u
+/* OUT_LINK(0x80) 的位域（gdma_reg.h，别记错）：
+ *   [19:0] addr（描述符地址低 20 位）| bit20 STOP | **bit21 START** | bit22 RESTART | bit23 PARK(RO)
+ * 之前一直写 bit22(RESTART)：通道只是"从当前链表重启"，从没真正开始，
+ * 于是 GDMA 立刻报 OUT_DSCR_ERR(bit2)、一个字节都不发；而 SPI 照样按 MS_DLEN
+ * 移满 → 面板收到的全是 0 → 全黑（且每拍时长完全正常，极具欺骗性）。 */
+#define LCD_GDMA_START   (1u << 21)
 #define LCD_DMA_SEG      4092u       /* 每个描述符最多这么多字节（12 位字段） */
-#define LCD_DMA_CHUNK    16368u      /* 每次推送 4 段 = 16368 字节 */
+#define LCD_DMA_CHUNK    1024u       /* 实验：小拍 1024 字节 */
 
 typedef struct {
     u32 w0;
@@ -978,16 +987,62 @@ typedef struct {
     u32 next;
 } LcdDmaDesc;
 
+/* DMA 通路的寄存器/状态位（IDF spi_reg.h / dma_reg.h 对齐） */
+#define SPI2_INT_CLR      (*(volatile u32 *)(SPI2_BASE + 0x38u))
+#define SPI2_INT_RAW      (*(volatile u32 *)(SPI2_BASE + 0x3Cu))
+#define GDMA_OUT_RAW      (*(volatile u32 *)(GDMA_BASE + LCD_DMA_CH * GDMA_CH_STRIDE + 0x68u))
+#define GDMA_OUT_EOF_DES  (*(volatile u32 *)(GDMA_BASE + LCD_DMA_CH * GDMA_CH_STRIDE + 0x88u))
+#define SPI_DMA_AFIFO_RST       (1u << 31)   /* WT: 复位 DMA TX AFIFO */
+#define SPI_OUTFIFO_EMPTY_ERR   (1u << 1)    /* DMA_INT 的 outfifo_empty_err */
+#define SPI_TX_AFIFO_REMPTY_ERR (1u << 18)   /* DMA_INT 的 mst_tx_afifo_rempty_err */
+#define SPI_TRANS_DONE          (1u << 12)   /* DMA_INT 的 trans_done（IDF 以它判完成） */
+
+/* 临时调试开关：每拍 lcd_dma_flush 打印状态，用来定位"多拍失败"（定下来后置 0）。 */
+#define LCD_DMA_DEBUG 1
+#if LCD_DMA_DEBUG
+static u32 g_lcddbg_n;
+static void lcddbg_u32(u32 v)
+{
+    char b[12] = {0};
+    int i = 0;
+    if (v == 0u) { port_putc('0'); return; }
+    while (v > 0u) { b[i] = (char)('0' + (v % 10u)); i++; v = v / 10u; }
+    while (i > 0) { i--; port_putc((int)b[i]); }
+}
+static void lcddbg_hex(u32 v)
+{
+    static const char h[] = "0123456789abcdef";
+    int i = 28;
+    while (i >= 0) { port_putc((int)h[(v >> (u32)i) & 0xFu]); i -= 4; }
+}
+#endif
+
+/* CPU 预灌字节数：正好把 SPI 的 64 字节 buf 填满 */
+#define LCD_DMA_PREFILL  0u
+
 static u8 g_dma_stage[LCD_DMA_CHUNK];
 static LcdDmaDesc g_dma_desc[LCD_DMA_CHUNK / LCD_DMA_SEG + 1u];
 
 static u32 g_dma_ok;
+static u32 g_dbg_c0;
 
-static void lcd_dma_setup(u32 bytes)
+static void lcd_prefill(u32 n)
+{
+    u32 i = 0;
+    while (i < n) { SPI2_W(i / 4u) = 0u; i += 4u; }
+    i = 0;
+    while (i < n) {
+        u32 w = (u32)g_dma_stage[i] | ((u32)g_dma_stage[i + 1u] << 8) |
+                ((u32)g_dma_stage[i + 2u] << 16) | ((u32)g_dma_stage[i + 3u] << 24);
+        SPI2_W(i / 4u) = w;
+        i += 4u;
+    }
+}
+
+static void lcd_dma_setup(u32 off, u32 bytes)
 {
     u32 segs = (bytes + LCD_DMA_SEG - 1u) / LCD_DMA_SEG;
     u32 i = 0;
-    u32 off = 4u;                       /* 头 4 字节走 CPU 预灌 */
     u32 left = bytes;
 
     while (i < segs) {
@@ -1003,59 +1058,100 @@ static void lcd_dma_setup(u32 bytes)
         left -= take;
         i++;
     }
+    if (segs == 0u) { return; }
     g_dma_desc[segs - 1u].w0 |= (1u << 30);    /* eof */
     g_dma_desc[segs - 1u].next = 0u;
 }
 
 /* 把暂存区前 bytes 字节交给 DMA 推出去（bytes ≤ LCD_DMA_CHUNK）
  *
- * 三个关键点都是自环实测（MISO 从 MOSI 那根 pad 引回来比对字节）逼出来的：
+ * 顺序**完全照 IDF**（components/esp_driver_spi/src/gpspi/spi_master.c 的
+ * s_spi_dma_prepare_data → spi_hal_hw_prepare_tx → spi_hal_user_start）：
+ *   ① GDMA 通道复位（out_rst）
+ *   ② SPI: DMA TX AFIFO 复位 + 清 outfifo_empty_err
+ *   ③ dma_tx_ena=1 → 武装 GDMA 链表（link + start）
+ *   ④ CMD.UPDATE（同步 MS_DLEN）→ CMD.USR 启动，等 trans_done
+ * 之前漏了 ①②（只做了 ③④），表现就是"单拍能出、多拍全黑"：通道 FSM 停在上一拍
+ * 的 eof 状态不再喂数据，而 SPI 仍按 MS_DLEN 移满 → 面板收到一整屏空字节。
+ *
+ * 另外两个坑（上一轮实测，保留）：
  *   1) 描述符 owner(bit31) 必须为 1，否则 DMA 报 out_dscr_err、MOSI 全 0；
- *   2) OUT_LINK 的地址字段是"相对 0x3FC00000 的偏移"，不是 desc & 0xFFFFF；
- *   3) 武装完要**立刻**置 USR：中间插延时会让 GDMA 的 FIFO 空转报错（全 0），
- *      而完全不预灌又会丢掉头部 2 个字节（rx=000ff0a5...）。用 CPU 先往 W0
- *      写头 4 个字节、描述符从 +4 开始，自环就精确一致（rx=550ff0a5...）。
+ *   2) OUT_LINK 的地址字段是"相对 0x3FC00000 的偏移"，不是 desc & 0xFFFFF。
  */
 static void lcd_dma_flush(u32 bytes)
 {
     u32 dlen;
-    u32 guard = 0;
-    u32 w = 0;
-    u32 k;
-    u32 body;
+    u32 guard;
+    u32 head;
 
-    if (bytes < 4u) {
-        /* 尾巴不足 4 字节：直接 CPU 发，别为几个字节折腾 DMA */
+    g_dbg_c0 = (u32)port_cycles();
+    if (bytes < 8u) {
+        /* 尾巴太短：直接 CPU 发，别为几个字节折腾 DMA */
         spi_xfer(g_dma_stage, bytes);
         return;
     }
-    body = bytes - 4u;
-    for (k = 0; k < 4u; k++) { w |= (u32)g_dma_stage[k] << (8u * k); }
-    SPI2_W(0) = w;                                  /* 预灌头 4 字节 */
+    head = LCD_DMA_PREFILL;              /* 纯 DMA：CPU 一个字节都不碰 */
+    dlen = bytes * 8u - 1u;
 
-    lcd_dma_setup(body);
-    dlen = body * 8u - 1u;
-    /* **每拍都同步一次配置**（不走"DLEN 没变就跳过 UPDATE"的优化）：
-     * 整屏 115200 字节要 8 拍，其中 7 拍长度相同；实测跳过 UPDATE 时从第 2 拍
-     * 起数据就发不出去（整屏不更新，只有第一拍的 34 行有内容）。每拍一次同步
-     * 的开销相对 16KB 的移位时间可以忽略。 */
-    SPI2_MS_DLEN = dlen;
-    SPI2_CMD = SPI_CMD_UPDATE;
+    /* ① GDMA 通道复位：不先复位，通道 FSM 停在上一拍的 eof 状态不再喂数据，
+     *    SPI 仍按 MS_DLEN 移满 → 面板收到一整屏空字节（全黑）。 */
+    GDMA_OUT_CONF0 = GDMA_OUT_CONF0 | 1u;                 /* out_rst = 1 */
+    GDMA_OUT_CONF0 = GDMA_OUT_CONF0 & ~1u;                /* out_rst = 0 */
+    GDMA_OUT_RAW = 0xFFFFFFFFu;                           /* 清 GDMA 中断 */
+    /* ② SPI: 复位 DMA TX AFIFO + 清 outfifo_empty_err / TX_AFIFO_REMPTY_ERR */
+    SPI2_DMA_CONF = SPI2_DMA_CONF | SPI_DMA_AFIFO_RST;
+    SPI2_DMA_CONF = SPI2_DMA_CONF & ~SPI_DMA_AFIFO_RST;
+    SPI2_INT_CLR = SPI_OUTFIFO_EMPTY_ERR | SPI_TX_AFIFO_REMPTY_ERR | SPI_TRANS_DONE;
+    lcd_dma_setup(head, bytes - head);
+    __asm__ volatile ("memw" ::: "memory");   /* 描述符必须落到 DRAM 再让 GDMA 取 */
+    SPI2_MS_DLEN = dlen;                                  /*    每拍都要同步 */
+    g_last_dlen = dlen;
+    SPI2_DMA_CONF = SPI2_DMA_CONF | SPI_DMA_TX_ENA;       /* ③ */
+    GDMA_OUT_LINK = ((((u32)&g_dma_desc[0]) - LCD_DRAM_BASE) & 0xFFFFFu) | LCD_GDMA_START;
+    SPI2_CMD = SPI_CMD_UPDATE;                            /* ④ */
     guard = 0;
     while ((SPI2_CMD & SPI_CMD_UPDATE) != 0u) {
         guard++;
         if (guard > 100000u) { break; }
     }
-    g_last_dlen = dlen;
-    SPI_DMA_CONF = SPI_DMA_CONF | SPI_DMA_TX_ENA;   /* bit19/20 是 slave 专用，别设 */
-    GDMA_OUT_LINK = ((((u32)&g_dma_desc[0]) - LCD_DRAM_BASE) & 0xFFFFFu) | (1u << 22);
     SPI2_CMD = SPI_CMD_USR;
     guard = 0;
-    while ((SPI2_CMD & SPI_CMD_USR) != 0u) {
+    while ((SPI2_INT_RAW & SPI_TRANS_DONE) == 0u) {
         guard++;
         if (guard > 40000000u) { break; }
     }
-    SPI_DMA_CONF = SPI_DMA_CONF & ~SPI_DMA_TX_ENA;
+    /* ⑤ SPI 移完最后一位 ≠ GDMA 已经把手里的描述符走完。不等这一拍，下一次
+     *    lcd_dma_flush 会改写 g_dma_stage / g_dma_desc，DMA 仍按旧指针取数
+     *    → 花屏、丢行。这一处是"偶尔整屏正确"的直接来源。 */
+    while ((GDMA_OUT_RAW & (1u << 0)) == 0u) {            /* OUT_DONE */
+        guard++;
+        if (guard > 40000000u) { break; }
+    }
+    SPI2_DMA_CONF = SPI2_DMA_CONF & ~SPI_DMA_TX_ENA;
+#if LCD_DMA_DEBUG
+    if (g_lcddbg_n < 400u) {
+        g_lcddbg_n++;
+        port_puts("FL b=");
+        lcddbg_u32(bytes);
+        port_puts(" it=");
+        lcddbg_u32(guard);
+        port_puts(" usr=");
+        lcddbg_hex(SPI2_CMD);
+        port_puts(" raw=");
+        lcddbg_hex(SPI2_INT_RAW);
+        port_puts(" dc=");
+        lcddbg_hex(SPI_DMA_CONF);
+        port_puts(" gd=");
+        lcddbg_hex(GDMA_OUT_RAW);
+        port_puts(" cy=");
+        lcddbg_u32((u32)port_cycles() - g_dbg_c0);
+        port_puts("/");
+        lcddbg_u32(bytes * 48u);
+        port_puts(" eof=");
+        lcddbg_hex(GDMA_OUT_EOF_DES);
+        port_puts("\n");
+    }
+#endif
 }
 
 static void lcd_dma_init(void)
@@ -1116,7 +1212,7 @@ void s3_lcd_blit_rect(const u16 *fb, u32 fb_w, u32 x, u32 y, u32 w, u32 h)
 {
     u32 bytes = w * h * 2u;
 
-    if (g_bitbang == 0u && fb != 0 && bytes != 0u && bytes <= (4u * LCD_DMA_CHUNK)) {
+    if (g_bitbang == 0u && fb != 0 && bytes != 0u && bytes <= (16u * LCD_DMA_CHUNK)) {
         s3_lcd_blit_dma(fb, fb_w, x, y, w, h);
         return;
     }
