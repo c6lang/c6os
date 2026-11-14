@@ -998,7 +998,7 @@ typedef struct {
 #define SPI_TRANS_DONE          (1u << 12)   /* DMA_INT 的 trans_done（IDF 以它判完成） */
 
 /* 临时调试开关：每拍 lcd_dma_flush 打印状态，用来定位"多拍失败"（定下来后置 0）。 */
-#define LCD_DMA_DEBUG 1
+#define LCD_DMA_DEBUG 0
 #if LCD_DMA_DEBUG
 static u32 g_lcddbg_n;
 static void lcddbg_u32(u32 v)
@@ -1206,16 +1206,24 @@ void s3_lcd_blit_dma(const u16 *fb, u32 fb_w, u32 x, u32 y, u32 w, u32 h)
     if (cur != 0u) { lcd_dma_flush(cur); }
 }
 
-/* 公开的局部刷新入口：小面积走 GDMA（快），大面积回落 CPU 通路（正确）。
- * 实测：≤4 拍（4×16368 = 65472 字节）的 DMA 稳定；整屏 8 拍会错位。 */
+/* 公开的局部刷新入口。
+ *
+ * **当前默认走 CPU 通路**：GDMA 通路还没通——实测每拍 GDMA 与 SPI 都报成功
+ * （trans_done / OUT_DONE / OUT_EOF 全置位），但软件嗅探抓到的 MOSI 字节流
+ * 跟暂存区完全对不上，也就是 DMA 送出去的并不是 g_dma_stage 的内容。
+ * 在查清之前先用 CPU 通路保证画面正确；把下面开关改成 1 就能切回 DMA 通路继续调。 */
+#define LCD_USE_DMA 0
+
 void s3_lcd_blit_rect(const u16 *fb, u32 fb_w, u32 x, u32 y, u32 w, u32 h)
 {
+#if LCD_USE_DMA
     u32 bytes = w * h * 2u;
 
     if (g_bitbang == 0u && fb != 0 && bytes != 0u && bytes <= (16u * LCD_DMA_CHUNK)) {
         s3_lcd_blit_dma(fb, fb_w, x, y, w, h);
         return;
     }
+#endif
     blit_rect_cpu(fb, fb_w, x, y, w, h);
 }
 
