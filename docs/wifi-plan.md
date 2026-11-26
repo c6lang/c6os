@@ -38298,3 +38298,35 @@ set $base = 0x3fc00000 | ($rb & 0xFFFFF)
 帧在 `buf+64`，`buf+88` = 24 字节 MAC 头之后 ⇒ 正好是 IE 起点，
 SSID tag(0x00)+len+字符串一眼可见。本轮就是靠它确认
 "收了哪些 AP、有没有目标 AP"。
+
+### §1803 `S3_CHAN_SWEEP` 在库扫描期间调 RF 会让真机**重启**（默认关闭）
+
+真板一次带 sweep 的运行：日志只有 717 行，末尾出现 `[post] base=... id=43`
+（= 一次新的启动），说明板子在扫描中途复位了；同时库开始刷
+
+```
+[v2]wifi|STA is scanning or connecting, or AP has connected with external STAs,
+          cannot set channel
+```
+
+⇒ 扫描进行中直接改 RF PLL 会破坏库的射频状态（它自己拒绝公共 set_channel
+是合理的）。**结论：默认关闭 `S3_CHAN_SWEEP`**，稳住 7629 行的可用构型；
+只有需要"确认某个 AP 在哪个信道"时才临时打开（并且只当作取证手段，
+不要在同一轮里继续连接）。
+
+### §1804 当前状态（等现场 AP 打开后重跑）
+
+- 可用构型（7629 行、55 秒满跑、扫到 200+ AP、probe 真的发、库定时器在跑）：
+  ```
+  -DS3_NO_SWITCH_GUARDS -DS3_PUMP_EVENTS -DS3_DRAIN_AFTER_START -DS3_HW_START_DIRECT
+  -DS3_ADVANCE_NOYIELD -DS3_WIFI_ISR_POLL -DS3_PUMP_WAIT -DS3_REAL_DWELL
+  -DS3_NVS_OFF -DS3_WPA_CB_DUMMY -DS3_DROP_IOCTL -DS3_NO_SCAN_APNUM
+  -DS3_SNIFFER -DS3_SNIFFER_NORMAL -DS3_XTAL_HZ=240000000
+  -DS3_APNUM_FLASH -DS3_DIRECT_SCAN_CALL -DS3_IOCTL_GUARD -DS3_AP_DUMP
+  ```
+  镜像 726976 B。
+- 唯一缺的是**空中没有目标 AP**：`weforpay.com` 全信道搜不到。
+  现场把它打开后，下一轮直接重跑即可；预期路径：
+  扫描找到 BSS → `esp_wifi_connect` → auth/assoc（TX 已通）→
+  WPA2 4-way（需要 §1773 的 wpa 回调表换成**真实现**，
+  目前 +4 槽是返回 0 的空函数）→ DHCP → DNS → TLS。
