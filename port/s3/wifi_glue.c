@@ -4545,7 +4545,13 @@ u32 s3_wifi_bringup(void)
     wcfg(84u,  1u);             /* ampdu_rx_enable        default y           */
     wcfg(88u,  1u);             /* ampdu_tx_enable        default y           */
     wcfg(92u,  0u);             /* amsdu_tx_enable        default n           */
+#ifdef S3_NVS_OFF
+    wcfg(96u,  0u);             /* §1770: 关掉 NVS——库在连接失败收尾时会写 NVS
+                                 * ("clear blacklist")，真板随后 IllegalInstruction
+                                 * 卡死（EPC1 在 wifi_station_stop 的 call8）。 */
+#else
     wcfg(96u,  1u);             /* §589: nvs_enable 打开（NVS 槽位已改成空分区语义） */
+#endif
     wcfg(100u, 0u);             /* nano_enable            default n           */
     wcfg(104u, 6u);             /* rx_ba_win              default 6           */
     wcfg(108u, 0u);             /* wifi_task_core_id      单核跑，用 0 号核    */
@@ -5156,6 +5162,33 @@ void s3_scan_iter(u32 i)
         /* §§1700 紧贴调用两侧的标记：若 c[17] 停在 1，
          * 就说明卡在"flash 函数返回 IRAM 调用者"这条路径上（窗口回卷）。 */
         c[17] = 1u;
+#ifdef S3_REAL_DWELL
+        /* §1769 ★★★★★ **扫描期必须真实等待。**
+         *
+         * 真板铁证：`tools/dbg.sh` 在**上电 5 秒**时 attach，CPU 已经停在
+         * `_vec_default`（§1767）—— 也就是说"6 秒"的 60 轮扫描 +
+         * 连接重试**全都在 1 秒内跑完**：我们的延迟是假的
+         * （`s3_delay_advance` 只 `s3_tick_consume()` 虚拟时间，瞬时返回）。
+         * 射频需要**真实**时间：信标 102.4ms 一个，驻留 100ms 才有机会收到。
+         * 所以在每轮信道驻留里用 `ccount` 空转真实毫秒，并且每毫秒跑一次
+         * MAC 事件泵（`s3_wifi_isr_poll`，见 §1760）。
+         * 全部在 flash 里，IRAM 零成本。 */
+        {
+            extern u32 s3_ccount_now(void);
+            extern void s3_wifi_isr_poll(void);
+            u32 t0 = s3_ccount_now();
+            u32 tp = t0;
+            u32 span = 240000u * 60u;     /* 60ms（240MHz = 240000 周期/ms） */
+            for (;;) {
+                u32 t = s3_ccount_now();
+                if ((t - t0) >= span) { break; }
+                if ((t - tp) >= 240000u) {    /* 每 1ms 泵一次 */
+                    tp = t;
+                    s3_wifi_isr_poll();
+                }
+            }
+        }
+#endif
         s3_delay_advance(100u);
         c[17] = 2u;
     }

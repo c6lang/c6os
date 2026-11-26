@@ -37797,3 +37797,78 @@ policy 2 → 0x60033034    加/清 bit4/bit8（0x110）、bit16 ...
 （bit14/bit24 都在），事件 `0x60033c3c = 0x01004020`。
 ⇒ **过滤器、事件使能、RX 使能（0x60033084 bit31）、描述符环全都正常**。
 唯一对不上的是：帧到了事件位才置起，而我们的轮询一次都没看到它。
+
+### §1769 ★★★★★ 之前的延迟**不是真实时间** ⇒ 射频从来没有时间收帧
+
+用带时间戳的串口抓取（`/tmp/ts.log`）证明：
+
+```
+0.687s  [esfsetup] r=0
+1.870s  [scand] i=50          ← 60 轮扫描"6 秒"在真机上只花了 1.2 秒
+2.133s  最后一行（然后 CPU 停在 _vec_default）
+```
+
+原因：`s3_delay_advance()` 只是 `s3_tick_consume()` 推进**虚拟**时间，立即返回；
+`os_sched_tick()` 也是纯软件 tick。**没有任何真实等待** ⇒ 射频的信标
+（102.4ms 一个）根本来不及到达，扫描当然 0 个 AP。
+
+修法（`S3_REAL_DWELL`，在 `s3_scan_iter` 里，flash）：用 `s3_ccount_now()`
+（irq.c 的 `rsr ccount`）在每轮驻留里**空转真实 60ms**，并且每 1ms 调一次
+`s3_wifi_isr_poll()`。注意 240MHz ⇒ **1ms = 240000 周期**（第一次写成 24000，
+小了 10 倍，实测整段流程仍只有 2.1s）。
+
+真实时间生效后的变化：
+- 整段流程从 2.1s 变成 **6.6s**（60 轮 × ~100ms，符合预期）；
+- `[tx]` 里的 `rssi=` 第一次出现 **-65**（此前恒 -84..-97）⇒ **PHY 确实收到了能量**；
+- 但 `[scand] num=0`、`ev=0`、`rx=0`、`g_s3_diag[24]`（MAC 事件次数）**仍然 0**。
+
+### §1770 崩溃与 NVS 无关（`S3_NVS_OFF` 实验）
+
+把 `g_wifi_cfg_blob+96`（nvs_enable）改成 0 再跑：
+- 流程同样能跑到 6.6s（所以真实等待是有效的）；
+- **崩溃现场一模一样**：EPC1 = `0x4204aee3`（还是 `wifi_station_stop` 里的
+  `call8`）、EXCCAUSE=0、a1/WB/WS 与之前完全相同。
+⇒ 不是 NVS/flash 写导致 cache 失效；是 `wifi_station_stop` 这条收尾路径
+本身在这个环境下必崩（下一步要么绕开它，要么按 §1767 的第二种解释查窗口溢出）。
+
+### §1771 MAC 侧"该开的都开了" —— 收包链最后只差 PHY 交付
+
+真板寄存器全景（崩溃后读，写操作在崩溃前已完成）：
+
+```
+0x60033d14 = 0x00000001     ← §610 的 320M 时钟修好后，hal_init 的 kick 握手
+                               **真的会被应答**（bit0=1）⇒ patch 已无必要
+0x60033c00 = 0x00000000     ← hal_enable_mac 已清掉 0xF0 的 disable 位
+0x60033c34 = 0x19a879e0     ← MAC int_ena（bit14 RX_SUCCESS 在）
+0x60033c38 = 0x0500463c     ← wdev int_ena（bit14/bit24 在）
+0x60033c3c = 0x01004020     ← 事件：bit14+bit24（只在整个流程跑完之后才出现）
+0x60033c5c = 0x000f8000     ← mac_rxbuf_init: 31<<15
+0x60033c60 = 0x00084000     ←                 33<<14
+0x60033c64 = 0x3fc00000     ←                 255<<22
+0x60033080 = 0x1000000c
+0x60033084 = 0x80000000     ← RX enable (bit31)
+0x60033088 = 0x000c8e3c     ← RX 描述符环基址（= wDevCtrl[0]&0xFFFFF）
+0x6003308c = 0x000c8e3c     ← rxdscrnext：**全程没动过**（DMA 一帧都没搬）
+0x60033024 = 0x0001ffff     ← policy0 全帧型放行
+0x60035128 = 0x001fe000     ← hal_mac_is_dma_enable() 非 0
+```
+
+结论：MAC 使能、中断使能、事件清除、RX 描述符环、过滤器、通道（rfpll
+1/6/11 = 2412/2437/2462 MHz）**全部正确**，但 **DMA 一次都没被硬件触发**。
+⇒ 帧没有从 PHY/MAC 前端交付到 DMA。剩下的可能：
+1. PHY 的 RX 前端没真正打开（校准数据/`phy_wifi_enable_set` 类调用缺失）；
+2. MAC 需要一个"开始接收"的门控（例如 `0x60033c0c` 这类会随时间变化的
+   定时器/看门狗寄存器所暗示的 TSF/TBTT 状态机没跑起来）；
+3. `hal_mac_is_dma_enable()≠0` 表示 S3 走的是 **AXI/EDMA 新通路**，
+   老式 rxdscrnext 环只是"另一套"，需要另一组寄存器（未找到）。
+
+### §1772 下一步（按性价比排序）
+
+1. **绕开 `wifi_station_stop` 崩溃**：它是连接失败收尾路径；先让它不崩，
+   才能看到"多等一会儿会不会收到帧"（目前崩溃把所有后续都掐死了）。
+2. **promiscuous/sniffer 实验**：`esp_wifi_set_promiscuous(1)` +
+   `esp_wifi_set_promiscuous_rx_cb`，看 `wDev_SnifferRxData` 是否被调用 ——
+   这是"RX 链路到底通不通"的最直接判据（比 MAC 事件寄存器更靠近应用层）。
+3. **让 ppTask 真正跑起来**（`S3_YIELD_IN_*` 系列），因为 TX 队列、扫描 FSM、
+   连接状态机都需要它 —— `[tx] tx=0` 说明 probe request 一帧都没发出去。
+4. 只有在 1-3 都排除后才值得去啃 PHY 校准数据（`S3_INJECT_IDF_CAL`）。
