@@ -39097,3 +39097,41 @@ AP 根本收不到，自然没有 probe response / auth response，
 1. 让 connect 真正发帧：把 `scan_method` 强制成 `WIFI_ALL_CHANNEL_SCAN`(0)，
    或者干脆在扫描表里**预先塞一个 BSS 条目**（§RC_SEED 那套 `cnx_add_rc`）；
 2. 发帧前确认 chm current = 6（关掉 sweep 时已经是对的）。
+
+### §1853 本轮结论：卡在**库的 connect 找不到 BSS**（还没进到"发 auth"）
+
+- 打开 `S3_BSSID_DIRECT2`（bssid_set=1 + BSSID + channel=6）后，
+  **扫描循环里那次 connect（i=50）会把帧发出去**（`tx=4`）；
+- 但**外层** `esp_wifi_connect_internal()`（扫描结束后那次）打印
+  `failed to get bss for bssid=0:0:0:0:0:0`、`tx` 不涨 ⇒ 它在
+  `cnx_find_bss` 就失败，**根本没到发帧**；
+- `wifi_connect_process` 反汇编链：NVS 字节检查 → `ieee80211_sta_connect`
+  （里面再按 SSID 查扫描表/RC list）；
+- STA config 的字段偏移已按 IDF 6.0.1 头文件核对无误
+  （ssid@0, pass@32, scan_method@96, bssid_set@100, bssid@101, channel@107）。
+
+⇒ 库里"发帧"这条路是通的（i=50 那次证明），但"找 BSS"这条路在
+我们的扫描表是空的时候会直接放弃。**最直接的下一步**：
+用 `S3_RC_SEED` 那套 `cnx_add_rc(slot)` **手工塞一个 bss_info**
+（BSSID=dc:d8:7c:5a:7a:46、channel=6、SSID=weforpay.com），
+让 `cnx_find_bss` 能命中，然后 `esp_wifi_connect` 才会真的发 auth。
+
+### §1854 会话交接（截至本轮）
+
+**能用的（真板已验证）**
+- 固件稳定跑满 55 秒（§1795 的 ioctl NULL 保护 + §1821 防尾调用）；
+- RX 链路：`hal_sniffer_disable()` 之后正常收帧（能解出真实信标）；
+- TX 链路：管理帧真的发到空中（RX 环能回环收到我们自己的定向 probe）；
+- 扫描：60 轮、200+ AP、库定时器在跑（`tfir`）、probe 真发；
+- pp 队列：`q full` 从 2630 → **0**（§1842/§1844）。
+
+**还没通**
+1. **关联**：`cnx_find_bss` 找不到 BSS（扫描表在我们流程结束时被清空）；
+2. 关联之后的 WPA2 4-way（`wpa_cb` 表里 +4 槽还是返回 0 的空函数，§1773）；
+3. DHCP / DNS / TLS（demo 已经能跑到 `DNS 解析失败`，说明 lwIP 起了但没网）。
+
+**建议的下一轮顺序**
+1. `cnx_add_rc` 手工塞 BSS → 让 connect 发 auth；
+2. 若 auth 有 response → 继续 assoc；没 response 就 dump 空中对比
+   （IDF 的 auth 帧 vs 我们的）；
+3. assoc 成功后再补 `wpa_cb` 真实现（EAPOL/4-way），最后才是 DHCP/TLS。
