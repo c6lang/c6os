@@ -1726,12 +1726,29 @@ extern int s3_win_phy_enable_hook(void);
 static int osi_phy_enable(void)
 {
     HIT_OF(_phy_enable);
-    return (s3_win_phy_enable_hook() == 0) ? 0 : -1;
+    {
+        /* §1819 ★★★★★ **IDF 的 S3 OSI `_phy_enable` 是两句**：
+         *   esp_phy_enable(PHY_MODEM_WIFI);  phy_wifi_enable_set(1);
+         * （见 IDF `components/esp_wifi/esp32s3/esp_adapter.c:624`）
+         * 我们只做了前半句（register_chipv7_phy 那一套），
+         * **从来没调过 `phy_wifi_enable_set(1)`** ⇒ WiFi PHY 的 RF 前端
+         * 没被真正打开。真板对照：**IDF 官方 scan 示例在同一块板子上
+         * 扫到 weforpay.com（ch6, RSSI -52）**，而我们的端口在 6 信道
+         * 死活收不到它、整体 RSSI 也一直只有 -70~-93（低了约 20dB）。 */
+        extern void phy_wifi_enable_set(unsigned char enable);
+        int rc = (s3_win_phy_enable_hook() == 0) ? 0 : -1;
+#ifdef S3_PHY_WIFI_SET
+        if (rc == 0) { phy_wifi_enable_set(1); }
+#endif
+        return rc;
+    }
 }
 
 static int osi_phy_disable(void)
 {
     HIT_OF(_phy_disable);
+    { extern void phy_wifi_enable_set(unsigned char enable);
+      phy_wifi_enable_set(0); }
     return 0;
 }
 
@@ -4439,6 +4456,33 @@ int s3_wifi_scan(void)
             }
         }
         if (r == 0 && num != 0u) {
+#ifdef S3_RING_SEARCH
+    /* §1818 ★ IDF 官方 scan 示例在同一块板子上**扫到了 weforpay.com**
+     * （ch6、RSSI -52、WPA2-PSK），所以 AP 一定在空中。这里直接在我们
+     * 收到的 RX 缓冲里做字节搜索，判定"是我们射频没收到"还是
+     * "收到了但库的 scan_parse_beacon 把它丢了"。
+     * 结果：g_s3_diag[12]=1 命中、[13]=信道。 */
+    {
+        extern int s3_buf_has(u32 buf, const char *needle);
+        u32 d = 0x3fc00000u | (*(volatile u32 *)0x60033088u & 0xFFFFFu);
+        if (d >= 0x3fc80000u && d < 0x3fcf0000u
+            && *(volatile u32 *)(void *)(d + 8u) == (d + 12u)) {
+            u32 k;
+            for (k = 0u; k < 10u; k++) {
+                u32 buf = *(volatile u32 *)(void *)(d + 4u);
+                if (buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
+                    if (s3_buf_has(buf, (const char *)S3_WIFI_SSID) != 0) {
+                        g_s3_diag[12] = 1u;
+                        g_s3_diag[13] = g_s3_diag[11];   /* 命中时的信道 */
+                        g_s3_diag[14] = buf;
+                    }
+                }
+                d = *(volatile u32 *)(void *)(d + 8u);
+                if (d < 0x3fc80000u || d >= 0x3fcf0000u) { break; }
+            }
+        }
+    }
+#endif
 #ifdef S3_CONNECT_IN_LOOP
             /* §818: connect 内部 re-scan 需要 ISR+timer 驱动才能完成；
              * 我们自己的 scan 靠本循环驱动才成功。一旦扫到 AP，就在本循环
@@ -6238,7 +6282,11 @@ __attribute__((section(".flash.text")))
 int s3_ioctl_guard(void *msg)
 {
     extern int __real_ieee80211_ioctl_process(void *);
-    if (msg == 0) { return -1; }
+    u32 m = (u32)msg;
+    /* §1820 **指针合法性检查**：真板崩溃点一直是 `l8ui a8, a2, 1`
+     * （EXCVADDR=1）⇒ 消息指针是 0 或很小。除了 0 也要挡掉非 DRAM 指针
+     * （消息只能来自我们自己的 WiFi 堆）。 */
+    if (m < 0x3fc80000u || m >= 0x3fcf0000u) { return -1; }
     return __real_ieee80211_ioctl_process(msg);
 }
 #endif

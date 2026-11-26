@@ -38494,3 +38494,56 @@ NULL 消息崩溃（756 行）——说明"有效"与否高度依赖具体布局
 （重放的帧起始偏移和 a2 不对应）。
 
 ⇒ 下一步要么找准帧偏移回写 SA，要么直接用 vif（g_s3_diag[28]）当 a1 重放。
+
+### §1819 ★★★★★ **IDF 官方 scan 示例在同一块板子上扫到了 weforpay.com**
+
+按用户建议用 IDF 自带示例做对照（IDF 环境关键一步：`export IDF_TOOLS_PATH=/media/winger/inst_26/esp/.espressif`，
+默认的 `~/.espressif` 里没有 openocd-esp32 会报 "Activation script failed"）：
+
+```
+cp -r $IDF/examples/wifi/scan /tmp/idfscan
+cd /tmp/idfscan && idf.py set-target esp32s3 && idf.py build    # 753680 B
+esptool ... write-flash 0x20000 build/scan.bin                  # 只覆盖 app，不动 bootloader/分区表
+```
+
+真板输出（同一位置、同一块板）：
+
+```
+I (2785) scan: Total APs scanned = 19, actual AP number ap_info holds = 10
+I (2785) scan: SSID CMCC-dMnZ   RSSI -50  Authmode WPA_WPA2_PSK  Channel 3
+I (2805) scan: SSID **weforpay.com** RSSI **-52** Authmode WPA/WPA2-Personal
+                                       Pairwise CCMP  Group CCMP  **Channel 6**
+I (2825) scan: SSID TCLTCL ...   Channel 6
+I (2865) scan: SSID TP-LINK_A96E210 ... Channel 1
+```
+
+⇒ **AP 确实在空中、就在 6 信道、信号 -52 dBm、普通 WPA2-PSK、不是隐藏网络**。
+而我们的端口在 6 信道上**连它的原始帧都收不到**（`S3_RING_SEARCH` 在
+RX 环里做字节搜索，`g_s3_diag[12]` 恒 0），同时整体 RSSI 只有 -69~-93
+（比 IDF 低约 20dB）。
+
+### §1820 ★★★★★ 差异定位：我们从来没调 `phy_wifi_enable_set(1)`
+
+IDF `components/esp_wifi/esp32s3/esp_adapter.c:624` 的 S3 OSI 回调是：
+
+```c
+static void esp_phy_enable_wrapper(void) {
+    esp_phy_enable(PHY_MODEM_WIFI);
+    phy_wifi_enable_set(1);      // ← **我们一行都没有**
+}
+static void esp_phy_disable_wrapper(void) {
+    phy_wifi_enable_set(0);
+    esp_phy_disable(PHY_MODEM_WIFI);
+}
+```
+
+我们的 `osi_phy_enable()` 只做了 `register_chipv7_phy()`（`s3_win_phy_enable_hook`），
+**没有 `phy_wifi_enable_set(1)`** —— WiFi PHY 的 RF 前端没被真正打开，
+这正好解释"整体低 20dB、强信号 AP 收不到"。
+
+已在 `port/s3/wifi_glue.c` 的 `osi_phy_enable/disable` 里加上
+（`S3_PHY_WIFI_SET` 开关，默认关）。**但一打开就 209 行早死**：
+这个改动让镜像布局移动，撞上 §1813 的 `__wrap_ieee80211_ioctl_process`
+IRAM thunk 陷阱（4 字节 thunk 落到 literal 池/地址偏移），
+所以**必须先把这个 thunk 变稳**（例如强制非尾调用、或放进 flash 且用
+不依赖 tail-call 的写法），才能安全地开 PHY 修复。
