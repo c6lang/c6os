@@ -5529,6 +5529,22 @@ void s3_scan_iter(u32 i)
 #endif
     c[13] = 3u;
 #ifdef S3_CONNECT_IN_LOOP
+    /* §1853 ★★★★★ **发起 connect 之前把射频锁到 6 信道。**
+     * 真板取证（§1852）：`__wrap_ic_tx_pkt` 里读 chm 当前信道 = **1** ——
+     * 也就是说 auth/probe 是在 1 信道上发出去的，而目标 AP 在 6 信道，
+     * 难怪从来没有 response。这里在 connect 之前两步都做：
+     *   `wifi_set_channel_process(prm[8]=6)`（改库状态/chm）
+     *   `__real_set_channel_rfpll_freq(6)`（真调射频）
+     */
+    if (i == 50u) {
+        extern int wifi_set_channel_process(void *p);
+        extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
+        u32 prm6[4];
+        prm6[0] = 0u; prm6[1] = 0u; prm6[2] = 0u; prm6[3] = 0u;
+        ((u8 *)prm6)[8] = 6u;
+        (void)wifi_set_channel_process((void *)prm6);
+        (void)__real_set_channel_rfpll_freq(6u);
+    }
     /* §1809 ★★★ **在扫描表还在的时候发起 connect。**
      *
      * 真板实测：扫描循环里 `num` 能到 322，但循环一结束再读
@@ -5592,6 +5608,7 @@ void s3_scan_iter(u32 i)
 #else
         u32 ch = 1u + (i % 13u);
 #endif
+        if (i >= 50u) { ch = 6u; }          /* §1853 connect 阶段锁 6 信道 */
         (void)__real_set_channel_rfpll_freq(ch);
 #ifdef S3_REPLAY_PROBE
         { extern void s3_replay_probe(void); s3_replay_probe(); }
@@ -6732,8 +6749,23 @@ void __wrap_ic_tx_pkt(u32 a)
 {
     g_s3_diag[5]++;
     g_s3_txarg = a;
+    {
+        /* §1852 发帧那一刻的**软件信道**（chm current，+82）。 */
+        extern u32 s3_tx_chan_probe(void);
+        g_s3_diag[17] = s3_tx_chan_probe();
+    }
     g_s3_txret = __real_ic_tx_pkt(a);
 }
+
+#ifdef S3_TXCHAN
+__attribute__((section(".flash.text")))
+u32 s3_tx_chan_probe(void)
+{
+    u32 chm = *(volatile u32 *)0x3fcef850u;
+    if (chm == 0u) { return 0xFFu; }
+    return (u32)*(volatile u8 *)(void *)(chm + 82u);
+}
+#endif
 extern int __real_ieee80211_regdomain_is_active_scan(u32);
 __attribute__((section(".flash.text")))
 int __wrap_ieee80211_regdomain_is_active_scan(u32 ch)

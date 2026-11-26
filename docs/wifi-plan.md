@@ -39071,3 +39071,29 @@ EB 头：`{next=0, buf=0x3fcd325c, ..., type=1, ...}`，其 `buf` 处是 TX 描�
 里读 PHY 信道寄存器并记进 diag），确认 probe/auth 是在哪个信道发出的。
 如果确实不对，就改成"用库自己的 `wifi_set_channel_process(6)` 设一次、
 之后**完全不动**射频"，再发 probe 验证 AP 是否回应。
+
+### §1852 ★★★ 发帧时的信道实测 = **1**（不是 6）
+
+在 `__wrap_ic_tx_pkt` 里读 chm 的当前信道（`g_chm+82`）：
+
+```
+真板：g_s3_diag[17] = 1        ← 发帧那一刻 chm current = 1
+```
+
+而目标 AP 在 **6 信道**（IDF，-53dBm）⇒ **我们的 probe/auth 全在 1 信道上发**，
+AP 根本收不到，自然没有 probe response / auth response，
+于是"tx 计数在涨、永远关联超时"。
+
+补充取证：
+- 扫描期间调 `wifi_set_channel_process(6)` 会被库拒绝（"cannot set channel"）；
+- 关掉我们自己的 RF sweep 后，**chm 的 home/current 都是 6**
+  （`gChmCxt+80/82 = 06 00 06 00`）；
+- 但外层 `esp_wifi_connect` 仍然打印 `failed to get bss for bssid=0:0:0:0:0:0`
+  并且 `tx` 不涨（**根本没发帧**）—— 它在"找 BSS"这一步就失败了，
+  即使 STA config 里 `bssid_set=1` + BSSID（字段偏移已按 IDF 头文件核对：
+  ssid@0, pass@32, scan_method@96, **bssid_set@100, bssid@101, channel@107** ✓）。
+
+⇒ 下一轮两条腿：
+1. 让 connect 真正发帧：把 `scan_method` 强制成 `WIFI_ALL_CHANNEL_SCAN`(0)，
+   或者干脆在扫描表里**预先塞一个 BSS 条目**（§RC_SEED 那套 `cnx_add_rc`）；
+2. 发帧前确认 chm current = 6（关掉 sweep 时已经是对的）。
