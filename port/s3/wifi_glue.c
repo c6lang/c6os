@@ -4034,6 +4034,29 @@ int s3_lock_ch6_msg(void)
 }
 #endif
 
+#ifdef S3_RC_SEED_NEW
+/* §1855 手工把目标 AP（IDF 实测 BSSID dc:d8:7c:5a:7a:46 / ch6 /
+ * SSID weforpay.com）塞进 RC list，让 `cnx_find_bss` 能命中，
+ * 这样 `esp_wifi_connect` 才会真的发 auth。放 flash，IRAM 只留一次调用。 */
+__attribute__((section(".flash.text")))
+void s3_seed_rc(void)
+{
+    extern void cnx_add_rc(void *bss);
+    extern unsigned char g_cnxMgr[];
+    extern unsigned char g_ic[];
+    u8 *slot = (u8 *)(void *)(g_cnxMgr + 8u + 2u * 0x3c8u);
+    u32 *w = (u32 *)(void *)slot;
+    u32 k;
+
+    for (k = 0; k < 0x3c8u / 4u; k++) { w[k] = 0; }
+    *(u32 *)(void *)slot = *(volatile u32 *)(void *)g_ic;
+    ((u8 *)slot)[4] = 0xdcu; ((u8 *)slot)[5] = 0xd8u;
+    ((u8 *)slot)[6] = 0x7cu; ((u8 *)slot)[7] = 0x5au;
+    ((u8 *)slot)[8] = 0x7au; ((u8 *)slot)[9] = 0x46u;
+    cnx_add_rc(slot);
+}
+#endif
+
 int s3_direct_scan(const void *cfg)
 {
     extern int __real_wifi_scan_start_process(void *);
@@ -4098,6 +4121,11 @@ void s3_set_scan_params(void *buf)
          * 之前这里一直是 0 ⇒ 库的扫描永远 `channel=0`（信道列表为空、
          * 从不换信道，真板 `perform scan: chan<0,0>`）。
          * 真板+IDF 对照已证明目标 AP 就在 **6 信道**（-52dBm），锁死它。 */
+#ifdef S3_RC_SEED_NEW
+        /* §1855 在**flash** 里顺手把目标 AP 塞进 RC list（IRAM 零成本）。
+         * 默认关闭：开了之后 IRAM 会溢 44 字节（§1856）。 */
+        { extern void s3_seed_rc(void); s3_seed_rc(); }
+#endif
         msg[8] = 6u;                         /* channel = 6 */
         msg[9] = 0u;                         /* secondary = none */
         *(u32 *)(void *)(msg + 20) = 100u;   /* active_min  */
@@ -4605,18 +4633,7 @@ int s3_wifi_scan(void)
      * 手工用 scan 到的 AP 造一个 cnx bss_info（0x3c8 字节，放静态池 slot），
      * 灌进 RC list，再调 cnx_connect_next_ap 看 FSM 是否会推进到 auth。
      * rec[] 是 wifi_ap_record_t: bssid@0, ssid@6, ch@39, rssi@44。 */
-    if (r == 0) {
-        extern void cnx_add_rc(void *bss);
-        u8 *slot = (u8 *)0x3fcd6b48u;   /* g_cnxMgr+8 + 2*0x3c8 静态池 slot */
-        u32 *w = (u32 *)slot;
-        u32 k;
-        for (k = 0; k < 0x3c8u / 4u; k++) { w[k] = 0; }
-        /* §835: 420470bc 的 fatal 检查要求 *(bss+0) == *(g_ic+16)（当前 cnx node 指针）。
-         * 之前填自指针导致不等 → 落入 420470e4 无限循环（卡死无 auth TX）。 */
-        *(u32 *)slot = *(volatile u32 *)0x3fcd54ecu;
-        *(u32 *)(slot + 4) = *(u32 *)rec;                          /* BSSID[0..3] */
-        cnx_add_rc(slot);
-    }
+
 #endif
     return (int)num;
 }

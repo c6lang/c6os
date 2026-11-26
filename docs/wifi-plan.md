@@ -39135,3 +39135,26 @@ AP 根本收不到，自然没有 probe response / auth response，
 2. 若 auth 有 response → 继续 assoc；没 response 就 dump 空中对比
    （IDF 的 auth 帧 vs 我们的）；
 3. assoc 成功后再补 `wpa_cb` 真实现（EAPOL/4-way），最后才是 DHCP/TLS。
+
+### §1856 手工塞 RC list（`s3_seed_rc`）——代码就绪，但 **IRAM 差 44 字节**
+
+按 §1853 的思路写了 flash 助手 `s3_seed_rc()`：
+
+```c
+slot = g_cnxMgr + 8 + 2*0x3c8;      // 静态池 slot（用符号算，不再写死地址）
+memset(slot, 0, 0x3c8);
+*(u32*)slot = *(u32*)g_ic;          // §835 的 fatal 检查
+slot[4..9] = dc:d8:7c:5a:7a:46;     // 目标 AP 的 BSSID
+cnx_add_rc(slot);
+```
+
+调用点放在**flash** 的 `s3_set_scan_params()` 里（扫描前）。
+
+结果：`region IRAM overflowed by 44 bytes`。
+原因：`s3_wifi_scan` 那边的调用点被移除后，IRAM 仍然是满的
+（这份固件的 IRAM 余量本来就是 0，任何净增加都过不去；
+连 `[rcseed]` 的格式串（.rodata 进 IRAM）都值 44 字节）。
+
+⇒ 下一轮先**腾 IRAM**（`[seed]×5`、`[pm]×2`、`[chm]×2`、`[stascan]`、
+`[country]`、`[bmp]`、`[pmoff]` 这些诊断打印每条 10~20 字节，
+删 5~6 条就够 100+ 字节），再打开 `S3_RC_SEED_NEW` 验证。
