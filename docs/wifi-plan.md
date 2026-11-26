@@ -38738,3 +38738,30 @@ memcpy(msg+?, cfg, 44);
 2. `channel` 字段偏移（在 cfg 里是 8，但库内部结构可能不同）；
 然后我们**直接写那个全局**（或者直接调 `cnx_sta_scan_cmd`），把扫描锁到 6 信道。
 这比继续扫全信道更靠谱 —— IDF 已经证明目标 AP 就在 6 信道、-52dBm。
+
+### §1832 现成的"锁 6 信道"助手（`s3_lock_ch6_msg`，因 IRAM 满暂未启用）
+
+反汇编 `wifi_set_scan_params_process`(0x4203c4a0) 第一句：
+
+```
+a3 = *(u8*)(msg + 8)      ← **channel 字段在 msg+8**
+```
+
+所以"设置扫描参数"用的是**另一种消息布局**（不是 44 字节 cfg 原样）。
+据此写了一个 flash 助手：
+
+```c
+int s3_lock_ch6_msg(void) {
+    u32 m[16] = {0};
+    ((u8*)m)[0] = 0x66;     /* 消息码 102 */
+    ((u8*)m)[8] = 6;        /* channel = 6 */
+    return wifi_set_scan_params_process((void*)m);
+}
+```
+
+调用点已经接在 `s3_set_scan_params(cfg)` 之后（`S3_LOCK_CH6_MSG` 开关）。
+
+**但 IRAM 已经 0 余量**：一打开就 `region IRAM overflowed by 32 bytes`。
+下一轮先删掉几条 IRAM 里的诊断打印（`[seed]`×5、`[pm]`、`[chm]`、
+`[stascan]`、`[country]`，每条 10~20 字节）腾出 ~100 字节再开，
+然后看库日志里 `channel=6` 是否出现、RX 环能否 dump 到 weforpay.com。

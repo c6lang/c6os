@@ -3998,6 +3998,24 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
  *   msg[20..] = 44 字节扫描配置
  */
 __attribute__((section(".flash.text")))
+#ifdef S3_LOCK_CH6_MSG
+/* §1832 构造一条"设置扫描参数"消息（码 0x66，channel 在 msg+8）并直接
+ * 调 `wifi_set_scan_params_process` —— 把库的扫描锁到 6 信道。
+ * 放 flash，IRAM 只留一次调用。 */
+__attribute__((section(".flash.text")))
+int s3_lock_ch6_msg(void)
+{
+    extern int wifi_set_scan_params_process(void *msg);
+    u32 m[16];
+    u32 k;
+    for (k = 0u; k < 16u; k++) { m[k] = 0u; }
+    ((u8 *)(void *)m)[0] = 0x66u;
+    ((u8 *)(void *)m)[8] = 6u;
+    ((u8 *)(void *)m)[9] = 0u;
+    return wifi_set_scan_params_process((void *)m);
+}
+#endif
+
 int s3_direct_scan(const void *cfg)
 {
     extern int __real_wifi_scan_start_process(void *);
@@ -4290,6 +4308,14 @@ int s3_wifi_scan(void)
      * `esp_wifi_scan_start()` **之前**调用，否则对本次扫描无效
      * （§1613 就是错放在后面 ⇒ 扫描仍按驻留 0 跑）。 */
     { extern void s3_set_scan_params(void *buf); s3_set_scan_params(cfg); }
+#ifdef S3_LOCK_CH6_MSG
+    /* §1832 ★★★★★ 反汇编 `wifi_set_scan_params_process`(0x4203c4a0)：
+     *     a3 = *(u8*)(msg + 8)      ← **channel 就在 msg+8**
+     * 所以扫描参数不是"44 字节 cfg 原样"，而是**另一种消息布局**。
+     * 我们自己构造一条这样的消息直接调它，把扫描锁到 6 信道
+     * （IDF 实测目标 AP 就在 6 信道、-52dBm）。 */
+    { extern int s3_lock_ch6_msg(void); (void)s3_lock_ch6_msg(); }
+#endif
 #ifdef S3_SCAN_LOCK_CH6
     /* §1830 ★★★★★ **把扫描锁死在 6 信道**（IDF 实测目标 AP 就在 6 信道）。
      *
