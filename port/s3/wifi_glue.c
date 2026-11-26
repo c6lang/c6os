@@ -2594,6 +2594,14 @@ void s3_wifi_isr_poll(void)
          * 库只在自己的 power-save 逻辑里调。若 MAC 睡着，DMA 不动作、
          * 帧不进 RX 链 ⇒ 一帧都收不到。每次泵都唤醒一次（ROM 调用，零 IRAM）。 */
         { extern void wdev_mac_wakeup(void); wdev_mac_wakeup(); }
+#ifdef S3_DMA_OFF
+        /* §1781 ★ 把 `hal_mac_is_dma_enable()`（读 0x60035128）清零，
+         * 让库里 `wDev_ProcessFiq` 走**非 DMA** 分支，自己读/清 MAC 事件。
+         * 真板已证该寄存器可写（写 0 读回 0）。上一轮只在短命构建里试过，
+         * 现在有 12 秒稳定驻留，可以真正判定 RX 通不通。 */
+        { static u32 _dma_once = 0u;
+          if (_dma_once == 0u) { _dma_once = 1u; *(volatile u32 *)0x60035128u = 0u; } }
+#endif
         /* §1765 实验记录：`0x60035128` **可写**（写 0 后读回 0），
          * 但把 `hal_mac_is_dma_enable()` 清零后 `wDev_ProcessFiq` 虽然会去读
          * MAC 事件，真板仍然一帧都收不到（`[24]=0`）⇒ 它不是收包链的闸门，
@@ -3622,6 +3630,24 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
         s3_ets_printf("[do] ok\n");
         ic_enable_rx();
         s3_ets_printf("[rx] ok\n");
+#ifdef S3_SNIFFER
+        /* §1782 **混杂/嗅探模式**：MAC 打开"收所有帧"的位（0x600330e4），
+         * 用来判定"到底有没有帧到 MAC"（真板 ev 恒 0）。 */
+#ifdef S3_SNIFFER_NORMAL
+        /* §1783 ★★★★★ **真凶找到了**：`0x600330e4`（MAC 收帧过滤/使能）里
+         * bit0..3 是"允许接收各类帧"的位，我们这套流程从来没被置上
+         * （整个库里只有 `hal_sniffer_disable()` 会置它们）。
+         * 真板对照实验：`hal_sniffer_enable()`（清 bit0..3、置 bit15/5）
+         * 之后 MAC 事件 **每轮都出现**（60/60 轮，`g_s3_diag[24]=3611`），
+         * 证明射频/DMA/中断链路完全正常 = 之前只是被过滤掉了。
+         * 现在改调 `hal_sniffer_disable()`：置 bit0..3、清 bit15/5 = 正常收帧。 */
+        { extern void hal_sniffer_disable(void); hal_sniffer_disable();
+          s3_ets_printf("[snif] normal filter on\n"); }
+#else
+        { extern void hal_sniffer_enable(void); hal_sniffer_enable();
+          s3_ets_printf("[snif] on\n"); }
+#endif
+#endif
     }
 #endif
 #ifdef S3_START_SLEEP
@@ -5156,6 +5182,20 @@ void s3_scan_iter(u32 i)
      * 不做上下文切换，在任务上下文调用是安全的——`s3_tick_consume()`
      * 自己也是这么做的）。每轮推进 10 tick = 100ms，匹配扫描驻留定时器。 */
     { extern void os_sched_tick(void); u32 kk; for (kk = 0u; kk < 10u; kk++) { os_sched_tick(); } }
+#ifdef S3_PP_RX_DIRECT
+    /* §1784 ★★★★★ **在我们自己的上下文里处理 RX 队列。**
+     * 收帧链已经通了（§1783：`ev=1004020` 每轮都有、`g_s3_diag[24]=3611`），
+     * 但帧进了 `ppEnqueueRxq` 的软件队列后要靠 ppTask 处理，而 ppTask
+     * 在无抢占内核里从不运行（一 yield 就踩坏返回地址）⇒ `num` 恒 0。
+     * ROM 里有 ppTask 处理 RX 的入口 `wdevProcessRxSucDataAll`(0x40005928)，
+     * 直接在本函数（flash）里调它。 */
+    {
+        extern void wdevProcessRxSucDataAll(void);
+        extern volatile u32 g_s3_diag[];
+        g_s3_diag[29] = g_s3_diag[29] + 1u;
+        wdevProcessRxSucDataAll();
+    }
+#endif
 #if defined(S3_TIMER_DISPATCH) || defined(S3_ETS_TIMER_DISPATCH)
     /* §1683 ★★★★★ **宏名不一致的致命后果。**
      * 这里原来写的是 `#ifdef S3_ETS_TIMER_DISPATCH`，而整个工程实际
@@ -5164,7 +5204,9 @@ void s3_scan_iter(u32 i)
      * 驱动过定时器分发**。真板表现就是：库 arm 了 100/150ms 的扫描
      * 定时器（`[tarm] ms=100 fn=4202dd6c`），但 `[tfir]` 一次都不打印、
      * `d33` 停在 5、扫描停在 `perform scan` 之后再无进展。 */
+#ifndef S3_NO_TIMER_DISPATCH
     { extern void s3_ets_timer_dispatch(void); s3_ets_timer_dispatch(); }
+#endif
 #endif
     c[13] = 3u;
     { extern void s3_timer_sweep(void); s3_timer_sweep(); }

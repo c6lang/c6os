@@ -37945,3 +37945,69 @@ a1 = 0x3fcc5200/0x3fcc5220（合法 DRAM 栈），WB=4，WS=0x14
 `g_s3_diag[24]`（MAC 事件次数）恒 0、`rxdscrnext` 不动。
 `-DS3_WPA_CB_DUMMY` + bin 补丁是**净进步**（多活了 2 个崩溃点），
 下一步按 §1779 处理 PM/窗口溢出。
+
+### §1781 ★★★★★ **真凶：`0x600330e4` 的 bit0..3 从来没人置上**
+
+这是本轮最重要的发现。过程：
+
+1. 在**稳定构型**（关掉 `s3_ets_timer_dispatch` 和 `esp_wifi_scan_get_ap_num`，
+   见 §1780）下，真板能连续跑满 60 轮真实驻留（12 秒），
+   但 `ev=0`、`rx=0`、`g_s3_diag[24]=0` —— 一帧都没有。
+2. 直接调 `hal_sniffer_enable()`（0x42025018）后，
+   **60/60 轮全部 `ev=0x01004020`**，`g_s3_diag[24]`（MAC 事件次数）= **3611**。
+   ⇒ 射频、PHY、RX DMA、描述符环、中断事件位**全都是好的**，
+   之前只是被**过滤器**挡掉了。
+3. `hal_sniffer_enable` / `hal_sniffer_disable`（0x42025084）操作的是同一个
+   寄存器 `0x600330e4`，语义正好相反：
+   - sniffer ON：**清 bit0..3**、置 bit15/bit5；
+   - sniffer OFF（正常收帧）：**置 bit0..3**、清 bit15/bit5。
+   而整个闭源库里**只有 `hal_sniffer_disable()` 会置 bit0..3** ——
+   我们这套简化启动流程从来没走过它，所以 MAC 一直"不收帧"。
+4. 改调 `hal_sniffer_disable()`（`S3_SNIFFER_NORMAL`）后，
+   **正常模式也 60/60 轮有事件**，且 DMA 环真的在转：
+
+```
+0x600330e4 = 0x0000700f   （bit0..3 = 1，正常收帧）
+0x60033088 = 0x000c8e0c   （RX 环基址被驱动更新过）
+0x6003308c = 0x010c8e78 / 0x000c8e78   （rxdscrnext 一直在走）
+g_s3_diag[10] = 10        （CPU 侧 WiFi 中断也真的进了）
+[swp] ... ev=1004020 i10=10
+```
+
+### §1782 收帧通了以后仍然 `num=0` 的原因
+
+帧到了 MAC ⇒ 我们的 `s3_wifi_isr_poll()` 读事件、清事件、调
+`lmacProcessRxSucData` ⇒ 帧进 `ppEnqueueRxq`（**软件队列**）。
+但把这个队列变成"扫描表里的 AP 条目"的是 **ppTask**
+（`ieee80211_recv_beacon` / `recv_probe_resp` → scan 表），
+而 ppTask 在无抢占内核里从不被调度（一旦 `os_task_yield` 就踩坏返回地址，
+§1720/§1738 的历史结论）。
+
+试过的捷径：在扫描循环里直接调 ROM 的 `wdevProcessRxSucDataAll`(0x40005928)
+（ppTask 处理 RX 的入口）。结果：崩溃点从 `0x420399bf` 前移到 `0x420399d7`
+（同一个 `ieee80211_ioctl_process` 尾巴上），并没有解决。
+
+### §1783 仍然存在的崩溃：`s3_trap` 自己的 `entry` 双重异常
+
+无论怎么绕，只要 `s3_ets_timer_dispatch()`（库定时器回调）跑起来，
+0.7~1.5s 内必崩，现场固定为：
+
+```
+EXCCAUSE=1(残留)  EPC1=0x420399bf..0x420399d7（ieee80211_ioctl_process 尾巴）
+DEPC=0x40379c50   （= s3_trap 的第一条 entry）
+a0=0x403823a4 等 IRAM 返回地址，a1=0x3fcc5210（合法栈），WB=4，WS=0x14
+RTC 0x50000140 的 "TRAP" 魔数没有写成功
+```
+
+⇒ 第一次异常进了 `s3_trap`，而 `s3_trap` 的 `entry` 自己又异常（窗口溢出链），
+双重异常后停进 `_vec_default`。这条路径的两个可疑点：
+1. **窗口溢出/下溢处理**在"从异常向量 call8 进 windowed C"时不可靠
+   （§1638 的 spill 链结论）；
+2. `ieee80211_ioctl_process` 尾巴上的 `pm_wake_done`/`_free(msg)` 之后
+   PM 模块状态不对（§1779）。
+
+**当前可用的稳定构型**（RX 正常、不崩，12 秒满跑）：
+`S3_NO_TIMER_DISPATCH` + `S3_NO_SCAN_APNUM` + `S3_SNIFFER_NORMAL`，
+日志 722 行、`ev=1004020` × 60。
+下一步就是在这个稳定构型上想办法让 ppTask 跑（或等价地直接驱动 RX 队列处理），
+再把库的定时器分发以**更低频率**恢复，避免落进那条崩溃路径。
