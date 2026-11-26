@@ -39392,3 +39392,60 @@ ppTask 的 48 字节栈帧**，幸好没走）。
 剩下的唯一疑点是 **ppTask 为什么在 1~2 秒后从任务表里消失**
 （`[tks]` n=2 → n=1）。下一步用 GDB **只读内存**（不断点，断点会让
 USB-JTAG 掉线）去扫内核任务表，确认它是"退出"还是"永久阻塞"。
+
+### §1872 ★★★★★ **IDF 参照实现：真板已经取到 https://www.qq.com 页面**
+
+用户早就提示过"你可以烧官方 idf demo 看看"。本轮照做，用 IDF v6.0.1 + `esp_http_client`
+在**同一块板、同一个 AP** 上跑通了整条链，代码/日志存档在 `tools/ref/idf_https/`：
+
+```
+[w] STA_START -> connect
+[w] GOT_IP 192.168.68.120 gw 192.168.68.1
+[https] GET https://www.qq.com ...
+I (2537) esp-x509-crt-bundle: Certificate validated
+[https] status=200 content_len=133272 hdr=133272
+<!DOCTYPE html><html lang="zh-CN"><head><title>腾讯网</title> ...
+[https] OK body=1024 bytes
+```
+
+⇒ **关联 ✓ DHCP ✓ DNS ✓ TLS 证书校验 ✓ HTTP 200 ✓ 正文（腾讯网 HTML）✓**
+⇒ 目标 AP `weforpay.com`（BSSID dc:d8:7c:5a:7a:46）对这块板**完全可用**，
+   不需要改 AP、不需要换信道、不需要怀疑校准。
+⇒ c6LOS 端口剩下的差距**全在软件侧**（RX 收不到该 AP 的帧 / connect 消息进不了状态机）。
+
+两个 IDF 侧的坑（对写 c6LOS 端口同样成立）：
+1. TLS 必须跑在**大栈任务**里（16KB）；默认 `main` 任务 3584 字节直接
+   `stack overflow in task main`。
+2. `esp_http_client_perform()` 会把正文读掉丢弃；要正文得用
+   `open` + `fetch_headers` + `read` 流式接口。
+
+### §1873 ★★★★ 板子刷回 c6LOS 的**三件套**（本轮踩过的坑，务必记住）
+
+本轮为了跑 IDF 参照实现，把 **0x0 的 bootloader** 和 **0x8000 的分区表** 盖成了
+IDF 工程的，结果 c6LOS 起不来（先 `SHA-256 comparison failed`，后来
+`TG0WDT_SYS_RST` 看门狗复位循环）。恢复办法（真板已验证）：
+
+```sh
+# 1) IDF 二级 bootloader（用仓库里的最小参照工程现编，16MB/DIO/40M 配置）
+cd tools/ref/idfref && idf.py set-target esp32s3 && idf.py build   # → build/bootloader/bootloader.bin
+# 2) 分区表（factory 在 0x20000）
+python3 $IDF_PATH/components/partition_table/gen_esp32part.py \
+        tools/ref/partitions.csv /tmp/part_s3.bin
+# 3) 三件套一起刷
+esptool --chip esp32s3 -p /dev/ttyACM1 -b 460800 --before default-reset \
+  write-flash 0x0 tools/ref/idfref/build/bootloader/bootloader.bin \
+              0x8000 /tmp/part_s3.bin \
+              0x20000 build/wifi/c6os.bin
+```
+
+刷完真板恢复到 **821 行日志、`[https] demo rc=-1` 结尾**的正常基线。
+（注意串口在刷写后会从 ttyACM0 跳到 **ttyACM1**，`tools/cap.py` 会同时打开所有节点 ✓。）
+
+### §1874 内核队列唤醒改成**无条件**（`port/s3/fast.c`）
+
+`os_queue_put_item` 原来有 `if (q->waiters_get != 0u)` 的快速返回。和 §250 删掉
+`g_waiters` 快速路径是同一个教训：计数器一旦和实际状态失配，真正的等待者就被跳过
+（真板症状正是"队列里躺着 12~15 条消息却没人被唤醒"）。改成无条件
+`os_task_wake_first(q, Q_WAIT_GET, 0)`（它本身扫任务表，代价可忽略）。
+真板复测：799 行日志基线不变、`[cone] r=0` 仍在，暂未观察到行为差异
+⇒ 队列唤醒**不是** connect 消息不被分发的原因，继续排查 ppTask 侧。
