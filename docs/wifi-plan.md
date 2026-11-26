@@ -38423,3 +38423,40 @@ NULL 消息崩溃（756 行）——说明"有效"与否高度依赖具体布局
 
 **结论：保持现有的 `__wrap_...` 安装方式（7624~7630 行可用），
 不要轻易改这一处。**
+
+### §1814 ★★★★★ **目标 AP 是隐藏网络** —— 必须用定向扫描才能发现
+
+现场把热点 2.4GHz 打开后，通配扫描（`cfg.ssid = NULL`）**仍然收不到**
+`weforpay.com`（扫全 1..13 信道、RX 正常、能解出 410/CMCC-* 等一堆信标）。
+改成**定向扫描**（`wifi_scan_config_t.ssid` @偏移 0 = `S3_WIFI_SSID`）：
+
+```
+真板 9 秒时整片 DRAM 搜 "wefor"：
+  0x3fca0475/7e   ← 端口自己的字符串
+  0x3fcc63a0/c0   ← cfg$3（STA 配置）
+  0x3fccf106      ← **RX 缓冲里收到了它的 probe response** ✓
+  0x3fcd5c44 <gScanStruct+120>  ← **扫描表里已经有它了** ✓✓
+```
+
+⇒ 该 AP 是**隐藏 SSID**（`多频合一` 之外的"隐藏网络"），
+它只回应**定向 probe request**；我们之前发的全是通配 probe（帧里 SSID len=0），
+所以永远看不到它。**这也解释了用户手机"能看到但板子看不到"的现象** ——
+手机是记住了这个隐藏网络的名字，不是从信标里读到的。
+
+### §1815 绕开 ppTask 直接踢连接状态机（`_cnx_start_connect_without_scan`）
+
+反汇编 `_cnx_start_connect_without_scan`(0x42046e60) —— **无参数**，
+只做：`g_ic+0x154+84 = 1`、`g_ic+A4 &= ~0x40`、
+`g_cnxMgr[0] |= 16`、`scan_hidden_ssid(0)`、`gScanStruct[68] = 2`。
+含义就是"别再扫了，用当前扫描表里的 BSS 直接连"。
+
+在扫描第 50 轮（定向扫描已经把目标 AP 放进 `gScanStruct`）先调
+`esp_wifi_connect_internal()` 再调它：
+
+```
+[v4]wifi|connect status 1070358968 -> 1070360908   ← 状态真的变了 ✓
+```
+
+但仍然 `tx=1`（没有 auth 帧发出）、`ss=2` 不变 ⇒ 连接状态机起来了，
+却停在"等 BSS/等某个条件"上。下一步要顺着 `cnx_sta_connect_cmd`
+(0x42048140) / `cnx_connect_timeout_process`(0x4204838c) 继续挖。

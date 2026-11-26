@@ -4171,6 +4171,13 @@ int s3_wifi_scan(void)
 #endif
 
     for (i = 0; i < 64; i++) { cfg[i] = 0; }
+#ifdef S3_DIRECTED_SCAN
+    /* §1814 ★★★ **定向扫描**：`wifi_scan_config_t.ssid` 在偏移 0，是个指针。
+     * 如果目标 AP 是**隐藏网络**（不发 SSID 的信标），通配扫描是收不到的；
+     * 只有用它的 SSID 发定向 probe request，它才会回 probe response。
+     * 真板已验证我们的 probe 是通配的（帧里 SSID IE len=0）。 */
+    *(u32 *)(void *)cfg = (u32)(void *)S3_WIFI_SSID;
+#endif
     for (i = 0; i < 256; i++) { rec[i] = 0; }
 #ifdef S3_SSID_SCAN
     /* §845: 定向扫描只找目标 SSID，让 rec[0] 天然就是 weforpay.com，
@@ -5400,7 +5407,15 @@ void s3_scan_iter(u32 i)
      * 剩余的轮次继续收。只调一次。 */
     if (i == 50u) {
         extern int esp_wifi_connect_internal(void);
+        extern void _cnx_start_connect_without_scan(void);
         int cr = esp_wifi_connect_internal();
+        /* §1815 ★★★★★ **绕开 ppTask 直接踢连接状态机。**
+         * 反汇编 `_cnx_start_connect_without_scan`(0x42046e60)：无参数，
+         * 只做几件事：置 g_ic+0x154 的标志、g_cnxMgr[0] |= 16、
+         * `scan_hidden_ssid(0)`、`gScanStruct[68] = 2` —— 就是告诉连接
+         * 状态机"**不要再扫了，用当前扫描表里的 BSS 直接连**"。
+         * 我们刚好在这一轮（定向扫描已经找到目标 AP）调它。 */
+        _cnx_start_connect_without_scan();
         s3_ets_printf("[cone] r=%d\n", cr);
     }
 #endif
