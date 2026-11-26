@@ -38693,3 +38693,21 @@ ChinaNet-hVF5` —— 而 IDF 的扫描表里 **MiFi-8910 是 4 信道**、`307`
    扫描期间它会被拒）把信道设成 6，再用 `cfg.channel=6` 锁住，
    然后 dump RX 环确认能看到 weforpay。
 3. 这一步跑通之前，不要再改 RX/PHY 相关代码。
+
+### §1830 `cfg[8]=6` 改不动库的扫描信道（它的日志仍是 `channel=0`）
+
+即便在 `scan_start` 之前把 `cfg[32..39]` 清零、`cfg[8]=6`，
+库自己的日志仍然是：
+
+```
+[v4]wifi|ssid=?, channel=0, hidden=0, type=?, active=<0,0>, passive=0
+[v4]wifi|perform scan: ss_state=0x0, chan<0,0>, dur<0,0>
+[v4]wifi|first chan=0
+```
+
+⇒ **库根本不读我们这份 cfg**（或读的是另一份结构/全局 `gScanStruct`）。
+这条线索必须从反汇编 `wifi_scan_start_process` / `cnx_sta_scan_cmd`
+确认它到底从哪个偏移取 channel，才能把扫描锁到 6 信道。
+
+（本轮固定 ch6 的两次实验里 RX 环看到的 AP 集合都变了，但都不是 IDF 在
+6 信道上看到的那一组 —— 目标 AP 始终没出现。）

@@ -4290,6 +4290,21 @@ int s3_wifi_scan(void)
      * `esp_wifi_scan_start()` **之前**调用，否则对本次扫描无效
      * （§1613 就是错放在后面 ⇒ 扫描仍按驻留 0 跑）。 */
     { extern void s3_set_scan_params(void *buf); s3_set_scan_params(cfg); }
+#ifdef S3_SCAN_LOCK_CH6
+    /* §1830 ★★★★★ **把扫描锁死在 6 信道**（IDF 实测目标 AP 就在 6 信道）。
+     *
+     * `S3_SCAN_BITMAP`（BASE 里）会把 cfg[8] 清 0、改用 2G 位图，
+     * 于是库的信道列表是 1..14 —— 但真板实测它的 FSM 根本不换信道
+     * （`chan<0,0>`、`g_rfpll_n` 恒 10），射频停在初始化最后调到的
+     * 11 信道，6 信道的 AP（含 weforpay.com）永远收不到。
+     * 这里在**调用 scan_start 之前**把位图清零、channel 字段写成 6，
+     * 让库自己走"单信道扫描"这条路（它会调 chm_set_current_channel(6)）。 */
+    {
+        u32 k;
+        for (k = 32u; k < 40u; k++) { cfg[k] = 0; }
+        cfg[8] = 6;
+    }
+#endif
 #ifdef S3_FORCE_SYNC_SCAN
     /* §809: 让 current_task_is_wifi_task() 对本次调用返回真，强制
      * ieee80211_ioctl 走同步路径 (4203f620 -> ieee80211_ioctl_process -> b1)。
