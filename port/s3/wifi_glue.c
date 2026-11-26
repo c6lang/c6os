@@ -5453,8 +5453,15 @@ void s3_scan_iter(u32 i)
      * （`chan<0,0>`、`g_rfpll_n` 恒 10），不这样目标 AP 永远看不到。 */
     {
         extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
+#ifdef S3_FIXED_CH
+        u32 ch = (u32)S3_FIXED_CH;          /* §1816 固定信道，用来验证换信道真的生效 */
+#else
         u32 ch = 1u + (i % 13u);
+#endif
         (void)__real_set_channel_rfpll_freq(ch);
+#ifdef S3_REPLAY_PROBE
+        { extern void s3_replay_probe(void); s3_replay_probe(); }
+#endif
         g_s3_diag[11] = ch;                 /* 当前信道（诊断） */
         g_s3_diag[9] = g_s3_diag[9];        /* 占位，保持顺序 */
     }
@@ -6485,8 +6492,48 @@ void __wrap_ieee80211_send_probereq(u32 a1, u32 a2, u32 a3, u32 a4,
         __real_ieee80211_send_probereq((u32)g_s3_diag[28], a2, a3, a4, a5, a6, a7, a8);
         return;
     }
+    {
+        /* §1816 记下最近一次 probereq 的 8 个参数，供"每个信道补发一次
+         * 定向 probe"用（真板实测库全程只发 1 次 probe，隐藏 AP 只有在
+         * 它所在信道上被 probe 到才会回应）。参数存在 WiFi 堆尾部那 64 字节
+         * （WPA 回调表的后半段，未用），零 BSS 开销。 */
+        volatile u32 *pa = (volatile u32 *)(void *)((u8 *)g_wifi_heap_mem
+                                                    + sizeof(g_wifi_heap_mem) - 64u);
+        pa[0] = a1; pa[1] = a2; pa[2] = a3; pa[3] = a4;
+        pa[4] = a5; pa[5] = a6; pa[6] = a7; pa[7] = a8;
+        pa[8] = 1u;
+    }
     __real_ieee80211_send_probereq(a1, a2, a3, a4, a5, a6, a7, a8);
 }
+
+#ifdef S3_REPLAY_PROBE
+/* §1816 用最近一次 probereq 的参数再发一次（换信道之后调）。 */
+__attribute__((section(".flash.text")))
+void s3_replay_probe(void)
+{
+    extern void __real_ieee80211_send_probereq(u32, u32, u32, u32, u32, u32, u32, u32);
+    extern u32 g_wifi_heap_mem[];
+    volatile u32 *pa = (volatile u32 *)(void *)((u8 *)g_wifi_heap_mem
+                                                + sizeof(g_wifi_heap_mem) - 64u);
+    if (pa[8] == 0u) { return; }
+    {
+        /* §1817 真板 dump 发现重放出去的 probe request 里 **SA 全 0**
+         * （帧偏移 +10..+15）—— 这样的 probe 任何 AP 都不会理。
+         * 把本机 MAC 写回去再发。 */
+        extern int ets_efuse_get_mac(void *out);
+        u8 mac[8];
+        u32 q;
+        u8 *fr = (u8 *)(void *)pa[1];
+        for (q = 0u; q < 8u; q++) { mac[q] = 0u; }
+        (void)ets_efuse_get_mac(mac);
+        if (fr != 0 && pa[1] >= 0x3fc80000u && pa[1] < 0x3fcf0000u) {
+            for (q = 0u; q < 6u; q++) { fr[10u + q] = mac[q]; }
+        }
+    }
+    __real_ieee80211_send_probereq(pa[0], pa[1], pa[2], pa[3],
+                                   pa[4], pa[5], pa[6], pa[7]);
+}
+#endif
 
 /* §§1341 ★★★★ **`ieee80211_send_setup` 的 a2 为 NULL 时用备份缓冲替补**。
  *

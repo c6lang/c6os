@@ -38460,3 +38460,37 @@ NULL 消息崩溃（756 行）——说明"有效"与否高度依赖具体布局
 但仍然 `tx=1`（没有 auth 帧发出）、`ss=2` 不变 ⇒ 连接状态机起来了，
 却停在"等 BSS/等某个条件"上。下一步要顺着 `cnx_sta_connect_cmd`
 (0x42048140) / `cnx_connect_timeout_process`(0x4204838c) 继续挖。
+
+### §1816 换信道**确实生效**（对照实验），但库全程只发 **1 个 probe**
+
+固定信道跑两次（`S3_FIXED_CH=1` / `=6`），RX 环里的 SSID 完全不同：
+
+| 固定信道 | RX 环里的 SSID（9 秒时 dump） |
+|---|---|
+| 1 | `410`、`411D`、`DELONG17B_Wi-Fi5` |
+| 6 | `CMCC-XsUc`、`307`、`CMCC-6heT`、`MiFi-8910`、`ChinaNet-hVF5` |
+
+⇒ `__real_set_channel_rfpll_freq()` 真的换了射频 ✓（之前怀疑"没换"是错的）。
+
+但 `probe=1` 整段不变 ⇒ **库从头到尾只发了一个 probe request**。
+它的扫描 FSM 一直打印 `chan<0,0>`（信道列表为空），所以：
+**隐藏 AP 只有恰好落在那一个 probe 的信道上才会回应**，扫全信道也没用。
+
+### §1817 重放 probe（`S3_REPLAY_PROBE`）——查到问题但还没修好
+
+把最近一次 `ieee80211_send_probereq` 的 8 个参数存进堆尾部 64 字节，
+每换一个信道就重放一次。真板 dump 显示：
+
+```
+帧: 40 00 00 00 | ff..ff(DA) | **00 00 00 00 00 00** (SA!) | ff..ff(BSSID)
+    00 0c "weforpay.c"  (SSID IE ✓)
+```
+
+**SA 全 0** ⇒ 这样的 probe 任何 AP 都不会回。
+原因：重放用的是库**第一次**调用时的帧缓冲，里面的 SA 已被清零/复用；
+库的 `send_setup` 也没再填（`a1` 存下来的是 0x3fccf3cc 一个堆块，
+不是 vif 0x3fccf89c）。
+在 `s3_replay_probe()` 里按 `pa[1]+10` 回写本机 MAC 的补丁**没命中**
+（重放的帧起始偏移和 a2 不对应）。
+
+⇒ 下一步要么找准帧偏移回写 SA，要么直接用 vif（g_s3_diag[28]）当 a1 重放。
