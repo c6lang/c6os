@@ -133,7 +133,12 @@ int os_queue_put_item(OsQueue *q, const void *item, u32 timeout) {
             q->tail++;
             if (q->tail == q->cap) q->tail = 0;
             q->count++;
-            if (q->waiters_get != 0u) (void)os_task_wake_first(q, Q_WAIT_GET, 0);
+            /* §1872 ★★★★★ **无条件唤醒取等待者。** 和 §250 删掉 `g_waiters`
+             * 快速路径是同一个教训：计数器一旦与实际状态失配，真正的等待者
+             * 就被跳过 —— 真板症状正是"队列里躺着 12~15 条消息、却没人被唤醒"，
+             * ppTask 永远停在 `_queue_recv`，库的 `Start wifi connect` 一次都不打。
+             * `os_task_wake_first` 本身扫任务表，代价可忽略。 */
+            (void)os_task_wake_first(q, Q_WAIT_GET, 0);
             fl_unlock(st);
             return 0;
         }
@@ -210,7 +215,7 @@ int os_queue_try_put_item(OsQueue *q, const void *item) {
         q->tail++;
         if (q->tail == q->cap) q->tail = 0;
         q->count++;
-        if (q->waiters_get != 0u) (void)os_task_wake_first(q, Q_WAIT_GET, 0);
+        (void)os_task_wake_first(q, Q_WAIT_GET, 0);   /* §1872 同上 */
         r = 0;
     }
     fl_unlock(st);
