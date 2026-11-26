@@ -38711,3 +38711,30 @@ ChinaNet-hVF5` —— 而 IDF 的扫描表里 **MiFi-8910 是 4 信道**、`307`
 
 （本轮固定 ch6 的两次实验里 RX 环看到的 AP 集合都变了，但都不是 IDF 在
 6 信道上看到的那一组 —— 目标 AP 始终没出现。）
+
+### §1831 扫描信道真正的来源：ppTask 消息 `wifi_set_scan_params_process`
+
+反汇编 `esp_wifi_set_scan_parameters`(0x42043250)：
+
+```
+if (!wifi_init_completed()) return 0x3001;
+if (*(u8*)(g_ic+0x1E9) < 2) return 0x3002;
+msg = _malloc(68);            // 0x44
+msg[0] = 0x66;                // 代码 102
+msg[4] = wifi_set_scan_params_process;
+memcpy(msg+?, cfg, 44);
+... 投递给 ppTask ...
+```
+
+⇒ 扫描参数（含 `channel`、`scan_time`）是**通过 ppTask 消息**生效的。
+真板日志里 `Set scan defaults in ms : (0,0,0,0)` + `channel=0`
+说明这条消息**没有被正确应用**（或应用后又按默认值跑）。
+这就解释了为什么 `cfg[8]=6` 完全没用 —— 我们的 cfg 从来没真正进入
+`gScanStruct`/`app_scan_params`。
+
+**下一步唯一该做的事**：反汇编 `wifi_set_scan_params_process`(0x4203c4a0)
+与 `cnx_sta_scan_cmd`，确认：
+1. 它把 44 字节 cfg **拷到哪个全局**（`app_scan_params` 0x3fcd5bbc？）；
+2. `channel` 字段偏移（在 cfg 里是 8，但库内部结构可能不同）；
+然后我们**直接写那个全局**（或者直接调 `cnx_sta_scan_cmd`），把扫描锁到 6 信道。
+这比继续扫全信道更靠谱 —— IDF 已经证明目标 AP 就在 6 信道、-52dBm。
