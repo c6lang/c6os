@@ -38646,3 +38646,33 @@ IDF 示例刚才在这块板子上跑过，已经把**本机真实校准数据�
 结论：到目前为止，"板子收不到 weforpay" 仍然**只有 IDF 对照这一条强证据**
 （IDF 能扫到 -52dBm，我们扫不到），而不是帧级证据。下一轮第一件事：
 **用 GDB 在 6 信道 dump 3~5 次 RX 环**，看 weforpay 的帧到底有没有进 MAC。
+
+### §1828 本轮结论与下一步（交接）
+
+**已确认**
+- 目标 AP `weforpay.com`：**6 信道、RSSI -52、WPA2-Personal、非隐藏**
+  （IDF 官方 scan 示例在同一块板子上实测；共 19 个 AP）。
+- 我们的端口：扫描/收帧/TX/库定时器全部工作（7745 行、55 秒满跑、
+  200+ AP、probe 真发），但**就是收不到这一个 AP**。
+- 已验证换信道生效（固定 ch1 与 ch6 收到的 AP 集合完全不同）。
+- 排除：隐藏 SSID、`phy_wifi_enable_set`、PHY 校准数据注入、
+  自研环内搜索（不可靠）。
+
+**下一步（按顺序）**
+1. 用 GDB 在扫描期**多次** dump RX 环（`/tmp/desc.gdb`），确认
+   weforpay 的帧有没有进 MAC；同时读 `0x6002600c`/chm/RF 相关寄存器，
+   确定"我们以为在 6 信道"是否真的在 6 信道。
+2. 若确认收不到：逐句对比 IDF `esp_wifi_start` 后的 MAC 寄存器
+   （`0x60033084/88/8c`、`0x600330e4`、`0x60033c34`）与我们的差异。
+3. 若收到了但库丢掉：查 `scan_parse_beacon` 对那帧特有 IE 的处理
+   （Authmode WPA_WPA2_PSK + CCMP，和我们扫到的 410/CMCC 系差别不大）。
+
+**IDF 对照的可复现步骤**（下轮直接用）：
+
+```
+export IDF_TOOLS_PATH=/media/winger/inst_26/esp/.espressif
+. /media/winger/inst_26/esp/esp-idf/export.sh
+cp -r $IDF_PATH/examples/wifi/scan /tmp/idfscan && cd /tmp/idfscan
+idf.py set-target esp32s3 && idf.py build          # build/scan.bin
+esptool ... write-flash 0x20000 build/scan.bin    # 只写 app，不动 bootloader
+```
