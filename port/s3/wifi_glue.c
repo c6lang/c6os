@@ -5275,8 +5275,43 @@ void s3_scan_iter(u32 i)
         g_s3_diag[34] = (u32)nn;
     }
 #endif
+#ifdef S3_AP_DUMP
+    /* §1799 把扫描表第 1 条记录的前 40 字节（bssid[6] + ssid[33]）拷进
+     * `g_s3_diag[12..21]`（这些槽在没开 S3_EB_DIAG 时是空的），
+     * 事后用 GDB 读出来解码，判断 `num=325` 是真 AP 还是垃圾。 */
+    if (i == 50u) {
+        extern int esp_wifi_scan_get_ap_records(unsigned short *num, void *recs);
+        unsigned char rec[128];
+        unsigned short nn = 1u;
+        u32 k;
+        volatile unsigned char *d = (volatile unsigned char *)&g_s3_diag[12];
+        for (k = 0u; k < 128u; k++) { rec[k] = 0u; }
+        (void)esp_wifi_scan_get_ap_records(&nn, rec);
+        for (k = 0u; k < 40u; k++) { d[k] = rec[k]; }
+    }
+#endif
     { extern void s3_timer_sweep(void); s3_timer_sweep(); }
     c[13] = 4u;
+#ifdef S3_CHAN_SWEEP
+    /* §1800 ★ 自己把信道扫全 1..13（库只给了 1/6/11），而且必须在
+     * **库的定时器分发之后**设，否则扫描 FSM 立刻把信道改回去。
+     * 两个动作都要做：`wifi_set_channel_process` 改状态、
+     * `set_channel_rfpll_freq` 真正调 RF PLL（走我们的 wrapper，
+     * 所以 `g_rfpll_n` 会涨、串口会打 `[rfpll] ch=N`）。 */
+    {
+        extern int wifi_set_channel_process(void *p);
+        extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
+        extern volatile u32 g_rfpll_n;
+        u32 prm[4];
+        u32 ch = 1u + (i % 13u);
+        prm[0] = 0u; prm[1] = 0u; prm[2] = 0u; prm[3] = 0u;
+        ((u8 *)prm)[8] = (u8)ch;
+        (void)wifi_set_channel_process((void *)prm);
+        (void)__real_set_channel_rfpll_freq(ch);
+        g_rfpll_n = g_rfpll_n + 1u;
+        g_s3_diag[2] = g_s3_diag[2] + 1u;
+    }
+#endif
 #ifdef S3_TICKED_DELAY
     /* §§1489 **既推进时间、又让 ppTask 跑** 的等待。
      * 纯忙等虽然能返回，但 ppTask 拿不到 CPU；

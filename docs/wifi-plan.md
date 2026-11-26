@@ -38246,3 +38246,55 @@ ffffffffffff 6e26a849bc69 ffffffffffff 00de 000c 43 68 69 6e 61 4e 65 74 2d 33 3
 
 镜像 726912 B。`S3_APNUM_FLASH` 把 `esp_wifi_scan_get_ap_num` 挪进 flash
 （结果写 `g_s3_diag[34]`，IRAM 循环只读该槽，省下 40 字节 IRAM）。
+
+### §1800 ★★ 信道**从来没被真正切过**（库只给 1/6/11，RF PLL 只在启动调 10 次）
+
+真板 `g_rfpll_n`（`__wrap_set_channel_rfpll_freq` 的调用计数）**整段运行恒为 10**
+⇒ 扫描期间射频**一直停在 6 信道**，所以"扫描"只看到 6 信道的 AP。
+
+修法（`S3_CHAN_SWEEP`，在 `s3_scan_iter` 里、**库定时器分发之后**、驻留之前）：
+
+```c
+ch = 1 + (i % 13);
+wifi_set_channel_process(prm);        /* 改 chm 状态（返回 0） */
+__real_set_channel_rfpll_freq(ch);    /* 真正调 RF PLL */
+g_rfpll_n++;                          /* 自己记数，便于确认 */
+```
+
+真板验证：`g_rfpll_n` 从 10 → **70**，`g_s3_diag[2]`（sweep 次数）= **60**
+⇒ 60 轮把 1..13 信道真的过了一遍。
+
+注意：`wifi_set_channel_process` 单独调**不会**动 RF（返回 0 但射频不变）；
+必须调 `set_channel_rfpll_freq`。另外直接调 wrapper 会在链接期报
+`call8: misaligned call target`（wrapper 在 IRAM 特殊段），只能调
+`__real_...`。
+
+### §1801 ★★★ 目标 AP `weforpay.com` **不在空中**（全信道扫描确认）
+
+- 60 轮 × 13 信道的真实驻留 + RX 正常（每轮都有 `ev=0x01004020`）；
+- 整片 DRAM（0x3fc80000-0x3fcf0000）里搜 `"wefor"`：
+  **只有** 0x3fca0475/0x3fca047e（端口自己的字符串）和
+  `cfg$2`（`g_wifi_sta_config` 里的 SSID 副本），**扫描表里一条都没有**；
+- RX 环里实际收到的信标 SSID（真板 dump）：`4101`、`410`、`411D`、
+  `CMCC-PPM`、`AMTY`、`DELONG17B`，以及若干隐藏 SSID 的 ——
+  **没有 `weforpay.com`**。
+
+⇒ 板子这个位置收不到配置里那个 AP（可能关机了 / 是 5GHz / 换了 SSID）。
+`esp_wifi_connect` 因此报 `failed to get bss for bssid=0:0:0:0:0:0`，
+后续 15 秒一直重投 ioctl（`pp task q full` 刷屏）直到 `关联超时`。
+
+**要继续推进，需要提供现场可用的 2.4GHz SSID/口令（或把 `weforpay.com` 打开）。**
+
+### §1802 收帧侧证据（RX 环 dump 脚本）
+
+`/tmp/desc.gdb`（可在 mid-run attach 时用）：
+
+```
+set $rb = *(unsigned int*)0x60033088
+set $base = 0x3fc00000 | ($rb & 0xFFFFF)
+... while $i < 10: buf = *(u32*)($base+12*$i+4); x/48xb $buf+88
+```
+
+帧在 `buf+64`，`buf+88` = 24 字节 MAC 头之后 ⇒ 正好是 IE 起点，
+SSID tag(0x00)+len+字符串一眼可见。本轮就是靠它确认
+"收了哪些 AP、有没有目标 AP"。
