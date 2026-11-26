@@ -38676,3 +38676,20 @@ cp -r $IDF_PATH/examples/wifi/scan /tmp/idfscan && cd /tmp/idfscan
 idf.py set-target esp32s3 && idf.py build          # build/scan.bin
 esptool ... write-flash 0x20000 build/scan.bin    # 只写 app，不动 bootloader
 ```
+
+### §1829 固定信道实验暴露的问题：`__real_set_channel_rfpll_freq(6)` 未必真调谐
+
+固定 ch6 的构建里，RX 环 dump 到的却是 `CMCC-6heT / CMCC-XsUc / MiFi-8910 /
+ChinaNet-hVF5` —— 而 IDF 的扫描表里 **MiFi-8910 是 4 信道**、`307` 才是 6 信道。
+⇒ 我们的"固定信道"没有真正生效（或只改了 RF PLL 没改 MAC 侧信道状态）。
+
+**这是当前最关键的未知数**：只要不能确定"此刻射频在哪个信道"，
+"我们收不到 weforpay" 这个结论就一直站不住（IDF 在 6 信道收得到它，-52dBm）。
+
+下一步必须：
+1. 找到能**读回**当前信道的地方（`chm` 的 home/current 只是软件状态；
+   RF PLL 频率寄存器或 PHY 的 channel 寄存器才是硬件真值）；
+2. 用 `wifi_set_channel_process()`（库自己那条路，**在扫描开始之前**调，
+   扫描期间它会被拒）把信道设成 6，再用 `cfg.channel=6` 锁住，
+   然后 dump RX 环确认能看到 weforpay。
+3. 这一步跑通之前，不要再改 RX/PHY 相关代码。
