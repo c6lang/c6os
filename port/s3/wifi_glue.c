@@ -4334,11 +4334,7 @@ int s3_wifi_scan(void)
     {
         volatile u32 *pmp = (volatile u32 *)0x3fcef8e4u;
         u32 pm = *pmp;
-        s3_ets_printf("[pm] ptr=%x b1=%u\n", pm,
-                      pm != 0u ? (u32)*(volatile u8 *)(pm + 1u) : 0xffu);
-        if (pm != 0u) { *(volatile u8 *)(pm + 1u) = 0u; }
-        s3_ets_printf("[pm] forced b1=%u\n",
-                      pm != 0u ? (u32)*(volatile u8 *)(pm + 1u) : 0xffu);
+        if (pm != 0u) { *(volatile u8 *)(pm + 1u) = 0u; }   /* §1857 打印已删，省 IRAM */
     }
 #endif
 #ifdef S3_CHM_RESET
@@ -4349,11 +4345,7 @@ int s3_wifi_scan(void)
     {
         volatile u32 *chmp = (volatile u32 *)0x3fcef850u;
         u32 chm = *chmp;
-        s3_ets_printf("[chm] ptr=%x st=%u\n", chm,
-                      chm != 0u ? (u32)*(volatile u8 *)(chm + 4u) : 0xffu);
-        if (chm != 0u) { *(volatile u8 *)(chm + 4u) = 0xffu; }
-        s3_ets_printf("[chm] forced st=%u\n",
-                      chm != 0u ? (u32)*(volatile u8 *)(chm + 4u) : 0xffu);
+        if (chm != 0u) { *(volatile u8 *)(chm + 4u) = 0xffu; }   /* §1857 打印已删 */
     }
 #endif
     /* §511 诊断：阻塞 scan 一直 12300 超时，改成异步 + 轮询结果，
