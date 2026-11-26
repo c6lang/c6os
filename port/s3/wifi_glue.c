@@ -2553,6 +2553,13 @@ __attribute__((section(".flash.text")))
 void s3_wifi_isr_poll(void)
 {
     int i;
+#ifdef S3_PP_WAITQ
+    /* §1796 ★★★ ppTask 从不被调度 ⇒ pp 队列满（真板 `pp task q full` 刷屏、
+     * `ioctl: failed to post WiFi task`）⇒ 连接流程走不动。
+     * ROM 的 `ppProcessWaitingQueue`(0x4000597c) 就是 ppTask 循环里
+     * "把等待队列处理掉"的那一步，直接在我们上下文里调它把队列排空。 */
+    { extern void ppProcessWaitingQueue(void); ppProcessWaitingQueue(); }
+#endif
 #ifdef S3_RSIL_POLL
     /* §1793 ★★★★★ **进出库调用前后把中断全关掉（rsil 15）。**
      *
@@ -4289,7 +4296,7 @@ int s3_wifi_scan(void)
                 {
                     extern volatile u32 g_s3_txret, g_s3_txarg;
                     s3_ets_printf("[scand] i=%d r=%d num=%u yld=%u pm=%u txr=%u txa=%x\n",
-                                  i, r, (unsigned)num, *(volatile u32 *)0x50001008u,
+                                  i, r, (unsigned)g_s3_diag[34], *(volatile u32 *)0x50001008u,
                                   *(volatile u32 *)0x3fcef8e4u != 0u ?
                                   (u32)*(volatile u8 *)(*(volatile u32 *)0x3fcef8e4u + 1u) : 0xffu,
                                   g_s3_txret, g_s3_txarg);
@@ -4962,6 +4969,16 @@ int __wrap_ieee80211_ioctl_init(void)
     s3_ets_printf("[ioctlinit] r=%d gcfg patched to %x\n", r,
                   *(volatile u32 *)0x3fcef8c0u);
 #endif
+#ifdef S3_IOCTL_GUARD
+    /* §1795 ★★★ 库的 ioctl 分发走一张**全局函数指针表**（0x3fcef8c0），
+     * 真板崩溃链：分发的消息指针是 **NULL** ⇒ 库里
+     * `l8ui a8, a2, 0/1` 读地址 0/1 ⇒ cause=0x1C、EXCVADDR=1、停机。
+     * 把这张表换成我们的 wrapper，并在里面挡掉 NULL 消息。 */
+    {
+        extern int __wrap_ieee80211_ioctl_process(void *msg);
+        *(volatile u32 *)0x3fcef8c0u = (u32)(void *)&__wrap_ieee80211_ioctl_process;
+    }
+#endif
 #ifdef S3_TRACE_SCANMSG
     /* §664: 同样 patch g_timer_func，追踪扫描通道驻留定时器是否触发。
      * ieee80211_timer_do_process @0x42016de0，直接 callx8 到真函数。 */
@@ -5247,6 +5264,17 @@ void s3_scan_iter(u32 i)
 #endif
 #endif
     c[13] = 3u;
+#ifdef S3_APNUM_FLASH
+    /* §1794 ★ 把 `esp_wifi_scan_get_ap_num` 挪到 **flash** 里调，
+     * 结果写进 `g_s3_diag[34]`，IRAM 循环只读这个槽（省 IRAM 40 字节）。
+     * 这样既能看见扫描表项数，又不用恢复 IRAM 里的那次调用。 */
+    {
+        extern int esp_wifi_scan_get_ap_num(unsigned short *num);
+        unsigned short nn = 0u;
+        (void)esp_wifi_scan_get_ap_num(&nn);
+        g_s3_diag[34] = (u32)nn;
+    }
+#endif
     { extern void s3_timer_sweep(void); s3_timer_sweep(); }
     c[13] = 4u;
 #ifdef S3_TICKED_DELAY
@@ -5986,6 +6014,10 @@ int __wrap_ieee80211_ioctl_process(void *msg)
 {
     int r;
 
+#ifdef S3_IOCTL_GUARD
+    /* §1795：分发到 NULL 消息就直接拒绝（真板就是这里崩的）。 */
+    if (msg == 0) { return -1; }
+#endif
     r = __real_ieee80211_ioctl_process(msg);
 
     return r;

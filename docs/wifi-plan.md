@@ -38155,3 +38155,94 @@ EXCCAUSE=0x1C  EPC1=0x420399cb  EXCVADDR=1
 
 （本轮尝试过的无效手段：NO_LIB_TIMER_PROC / NO_WIFI_INT / NO_ALL_INT /
 IRQ_HZ=20 / XTAL_HZ=240M / RSIL_POLL，见 §1788-§1793。）
+
+### §1794 ★★★★★ **崩溃真凶 = 库里分发的 ioctl 消息指针是 NULL**（已修）
+
+`ieee80211_ioctl_process` 不是被 `pp_post` 直接调用的 —— 库把它放在一张
+**全局函数指针表** `0x3fcef8c0` 里（`ieee80211_ioctl_init` 写入），
+分发时 `callx8 *(0x3fcef8c0)`。而传入的消息指针**有时是 NULL**：
+
+```
+l8ui a8, a2, 0   /   l8ui a8, a2, 1     ← a2 = 0
+⇒ EXCCAUSE=0x1C, EXCVADDR=1, EPC1 落在该函数内（逐次差 4/8 字节只是
+  不同构建里函数地址整体平移，不是 CALLINC 错位！§1787 的判断在此修正）
+⇒ 异常 → s3_trap（它的 entry 又炸）→ 双重异常 → _vec_default 停机
+```
+
+修法（`S3_IOCTL_GUARD`）：把我们**本来就有**的
+`__wrap_ieee80211_ioctl_process`（以前只在 `S3_TRACE_IOCTL` 里装）无条件
+装进那张表，并在 wrapper 里 `if (msg == 0) return -1;`。
+
+**效果（真板，一次跑满 55 秒抓包）**：
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| 日志行数 | 200~750（1~2 秒就停） | **7624 行，跑满 55 秒** |
+| 扫描结果数 | 恒 0 | **79 → 262 → 323 → 325** |
+| probe 发送 | `tx=0 probe=0` | **`tx=1 probe=1`** |
+| 库定时器 | `tfir=0` | **`tfir=2`** |
+| 后续流程 | 无 | 一直走到 `[https] === 开始取 https://qq.com/ ===` |
+
+### §1795 RX 帧的真实布局（真板 dump 解码）
+
+RX 描述符（12 字节）在 `wDevCtrl[0]&0xFFFFF | 0x3FC00000`，形如
+`{0xc00dc640, <bufptr>, <next>}`；**帧数据在 bufptr + 64**，前 64 字节是
+MAC 写的 RX-DMA 头，**首字 0xDEADBEEF**。
+
+从 `0x3fcc9eac+64` 解出的第一个信标（原样字节）：
+
+```
+ffffffffffff 6e26a849bc69 ffffffffffff 00de 000c 43 68 69 6e 61 4e 65 74 2d 33 30 39 ...
+^^^^^^^^^^^^ DA=broadcast   SA/BSSID            SSID tag len "ChinaNet-309"
+... 01 04 02 04 0b 16   32 08 0c 12 18 24 30 48 60 6c   03 01 06   2d 1a ...
+    支持速率             扩展速率                       DS=ch6      HT caps
+```
+
+⇒ **收帧链路 100% 正常**，空口里能看到真实的 AP（ChinaNet-309 在 **6 信道**）。
+
+### §1796 现在卡在哪：`esp_wifi_connect` 之后 pp 队列被灌满
+
+扫描结束后（`num` 已经 300+）：
+
+```
+[wifi] scan_get_ap_num=0 num=0        ← 扫描完成时表被清空（正常语义）
+[v1]wifi|failed to get bss for bssid=0:0:0:0:0:0   ← connect 拿不到 BSS
+[wifi] connect=0
+... 之后 15 秒：
+[v2]wifi|pp task q full: s=... p=0
+[v2]wifi|ioctl: failed to post WiFi task 5259 ... 5263   （共 5263 次！）
+[wifi] 关联超时（15000 ms），sta_get_ap_info=12306
+[https] DNS 解析 qq.com 失败
+```
+
+诊断寄存器（真板读）：
+
+```
+0x50000320: item=3fcc1180 count=1 ticks=1  BAD10003  ← _queue_send 返回 r=-3
+0x50000EE0: recv 调用 285 次, ticks=0xffffffff(永久), 最后一次 r=0, count=0
+0x50000800: recv 环 (任务 id=2, sp=3fcc5260)
+```
+
+即：**发送侧被判"队列满"（r=-3），而接收侧仍在正常收**。
+两个可能：① 建队列时容量被算成 1（`len*2+16` 之前的 len 太小）；
+② ioctl 走的是**另一条队列**（`ioctl: failed to post WiFi task` 是库自己
+往 WiFi 任务队列投递失败，不是 xphyQueue）。
+
+### §1797 `os_task_probe` 的状态编码（排查用）
+
+`include/c6os/task.h`：`FREE=0 READY=1 RUNNING=2 DEAD=3 BLOCKED=4 SUSP=5`。
+真板 `[p2] st=0 wk=6` ⇒ 探针找到的那个 id=2 的槽位是 **FREE**（不是 ppTask
+的真实状态，ppTask 的 id 可能不是 2；recv 计数证明它确实在跑）。
+
+### §1798 当前最佳开关集（可复现 7624 行 / 325 个 AP）
+
+```
+-DS3_NO_SWITCH_GUARDS -DS3_PUMP_EVENTS -DS3_DRAIN_AFTER_START -DS3_HW_START_DIRECT
+-DS3_ADVANCE_NOYIELD -DS3_WIFI_ISR_POLL -DS3_PUMP_WAIT -DS3_REAL_DWELL
+-DS3_NVS_OFF -DS3_WPA_CB_DUMMY -DS3_DROP_IOCTL -DS3_NO_SCAN_APNUM
+-DS3_SNIFFER -DS3_SNIFFER_NORMAL -DS3_XTAL_HZ=240000000
+-DS3_APNUM_FLASH -DS3_DIRECT_SCAN_CALL -DS3_IOCTL_GUARD
+```
+
+镜像 726912 B。`S3_APNUM_FLASH` 把 `esp_wifi_scan_get_ap_num` 挪进 flash
+（结果写 `g_s3_diag[34]`，IRAM 循环只读该槽，省下 40 字节 IRAM）。
