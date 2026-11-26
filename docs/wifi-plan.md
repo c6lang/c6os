@@ -38959,3 +38959,31 @@ auth 还是 deauth，以及有没有收到 auth response。
    我们等待循环里的 `sta_get_ap_info`）；
 2. 或提升消费：让 ppTask 拿到更多 CPU（`os_task_delay` 已经试过，没变），
    或者直接在我们的 poll 里替它处理掉一部分消息。
+
+### §1844 ★★★ ioctl 洪水**根因就是等待循环里的 `esp_wifi_sta_get_ap_info`**
+
+真板对照（同一构建只差这个开关）：
+
+| | `pp task q full` 次数 | 日志行数 |
+|---|---|---|
+| 保留 `sta_get_ap_info`（每轮一次 ioctl 投递，库内部还会重试） | **2630 → 1098**（开了 QUEUE_SLACK 之后） | 7094 |
+| `S3_NO_APINFO`（删掉它，只用 `g_sta_connected_flag` 判断关联） | **0** | 800 |
+
+⇒ 那条 350 次/秒、5263 次投递失败的洪水**完全是这个调用造成的**。
+
+### §1845 等待循环的时间尺度也不对（`S3_WAIT_REAL` 已加）
+
+`wait_connected` 每轮只 `s3_delay_advance(100)`（虚拟时间，瞬间返回）并
+`waited += 10`，于是 `wait_connected(15000)` 本该跑 1500 轮、真实 15 秒，
+但真板上几十毫秒就"超时"了 —— 认证/关联的空中交互根本没有时间窗
+（`tx` 停在 4 帧就是证据）。
+
+已加 flash 助手 `s3_real_wait_ms(10)`（ccount 忙等 + 每 1ms 泵 MAC 事件），
+每轮补 10ms 真实时间。
+
+### §1846 现状与下一步
+
+- 真板：800 行，`q full` = 0，`tx=4`（有 4 帧发出去），仍然"关联超时"。
+- 等待循环只跑到 ~57 轮就退出（`waited` 才 570ms，不到 15000）——
+  **说明循环还有别的出口**（`r == 0` / 某个 break），下一轮先查这个，
+  再看这 4 帧 auth 有没有收到 response（dump `eb_space`/rx 环）。

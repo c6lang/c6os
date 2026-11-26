@@ -1234,6 +1234,24 @@ void s3_delay_advance(u32 ticks)
 }
 
 /* §§1468 实体在 `.flash.text`，IRAM 侧只留一次调用。 */
+#ifdef S3_WAIT_REAL
+/* §1845 真实毫秒忙等（flash；每 1ms 泵一次 MAC 事件）。 */
+__attribute__((section(".flash.text")))
+void s3_real_wait_ms(u32 ms)
+{
+    extern u32 s3_ccount_now(void);
+    extern void s3_wifi_isr_poll(void);
+    u32 t0 = s3_ccount_now();
+    u32 tp = t0;
+    u32 span = 240000u * ms;
+    for (;;) {
+        u32 t = s3_ccount_now();
+        if ((t - t0) >= span) { break; }
+        if ((t - tp) >= 240000u) { tp = t; s3_wifi_isr_poll(); }
+    }
+}
+#endif
+
 __attribute__((section(".flash.text")))
 void s3_recv_yield(void)
 {
@@ -3953,6 +3971,14 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
             __asm__ __volatile__("wsr %0, intenable; rsync" : : "r"(ie));
             s3_ets_timer_dispatch();
             { extern void s3_delay_advance(u32 ticks); s3_delay_advance(100u); }
+#ifdef S3_WAIT_REAL
+        /* §1845 ★★★★★ **等待关联必须用真实时间。**
+         * 这个循环每轮只推进 100 个虚拟 tick（=1000ms 虚拟）并 `waited += 10`
+         * ⇒ 15000ms 的等待在真机上**几十毫秒**就跑完，认证/关联的
+         * 空中交互根本没有时间窗（真板 `tx` 只有 4 帧就跳到"关联超时"）。
+         * 这里每轮补 10ms 真实忙等（ccount），期间继续泵 MAC 事件。 */
+        { extern void s3_real_wait_ms(u32 ms); s3_real_wait_ms(10u); }
+#endif
         }
     }
 #endif
@@ -4687,7 +4713,15 @@ int s3_wifi_wait_connected(int ms)
          * 扫描停在 `perform scan` 之后再无进展。这里每轮驱动一次。 */
         s3_ets_timer_dispatch();
 #endif
+#ifdef S3_NO_APINFO
+        /* §1844 **不要再每轮调 `esp_wifi_sta_get_ap_info`。**
+         * 它每次都会投一条 ioctl 消息给 ppTask，而 ppTask 消费不过来
+         * （真板 5263 次 `ioctl: failed to post WiFi task`、`pp task q full`
+         * 刷屏）。我们只需要 `g_sta_connected_flag` 判断是否真关联。 */
+        r = 0;
+#else
         r = esp_wifi_sta_get_ap_info((void *)ap);
+#endif
 #ifdef S3_REAL_ASSOC_GATE
         /* §856: sta_get_ap_info()==0 只是 ioctl 入队成功的假阳性。只有库自己的
          * g_sta_connected_flag==1 才是真关联。真关联前继续跑 ISR+timer 驱动，
