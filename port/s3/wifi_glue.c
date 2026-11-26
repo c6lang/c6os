@@ -1207,7 +1207,12 @@ void s3_delay_advance(u32 ticks)
         }
         c[15] = 99u;
         c[16] = 1u;
-#ifdef S3_ADVANCE_NOYIELD
+#ifdef S3_ADVANCE_BLOCK1
+        /* §1786 **在 flash 侧走标准阻塞路径 1 tick**：让 ppTask 有机会跑，
+         * 又不需要在 IRAM 里加代码（历史上从 flash 助手 yield 会踩坏返回地址，
+         * 但"阻塞 + 由 tick 唤醒"是另一条已被验证可用的路径）。 */
+        { extern int os_task_delay(u32 ticks); (void)os_task_delay(1u); }
+#elif defined(S3_ADVANCE_NOYIELD)
         /* §§1701 ★★★★★ **不让出**。
          * 真板铁证（跨复位 RTC 标记）：
          *   c[15]=99 / c[16]=2  ⇒ 函数体内 100 次 `s3_tick_consume()`
@@ -5809,6 +5814,15 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
         *(volatile u32 *)(void *)(data + 4u) == 0x4203bd44u) {
         S3_MSG_START = data;
     }
+#ifdef S3_PP_REC
+    /* §1785 记录最后一条 pp 消息（码 + 处理函数），定位那个会崩的 ioctl 消息
+     * 到底是不是经 pp_post 投递的。 */
+    if (data != 0u) {
+        g_s3_diag[15] = *(volatile u32 *)(void *)data;
+        g_s3_diag[16] = *(volatile u32 *)(void *)(data + 4u);
+        g_s3_diag[17] = g_s3_diag[17] + 1u;
+    }
+#endif
 #ifdef S3_DROP_IOCTL
     /* §1776 ★★★ **丢掉 ioctl 消息。**
      * 真板崩溃链（§1767/§1773/§1774 之后仍然存在）：
