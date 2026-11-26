@@ -38404,3 +38404,22 @@ SSID tag(0x00)+len+字符串一眼可见。本轮就是靠它确认
 `S3_CONNECT_IN_LOOP`：在扫描第 50 轮（表里 300+ 条、结果还没被清）调
 `esp_wifi_connect_internal()`，真板返回 0，但 TX 仍然只有 1 个 probe
 （`tx=1` 不涨）⇒ 连接请求被异步投给 ppTask，而 ppTask 的处理还需要继续挖。
+
+### §1813 `__wrap_ieee80211_ioctl_process` 的 IRAM thunk 陷阱
+
+`S3_IOCTL_GUARD` 依赖把 `__wrap_ieee80211_ioctl_process` 的地址写进库的
+函数指针表 `0x3fcef8c0`。但它在 IRAM 里只有 **4 字节**（编译器把它编成
+跳转 thunk），某些布局下这 4 字节落在 **literal 池**里：
+
+```
+4037c62c <__wrap_ieee80211_ioctl_process>:  字节 5f 06 ca 3f
+4037c62d: 06 ca 3f  = 真正的 3 字节 j？
+```
+
+真板那次（开 `S3_QUEUE_DIAG` 后布局变化）直接
+`callx8` 过去就是 `cause=3(LoadStoreError) EXCVADDR=0x4037c620 EPC1=0x4037c62c`。
+换成一个显式的 **flash** 版保护函数 `s3_ioctl_guard()` 反而**又回到**
+NULL 消息崩溃（756 行）——说明"有效"与否高度依赖具体布局/时序。
+
+**结论：保持现有的 `__wrap_...` 安装方式（7624~7630 行可用），
+不要轻易改这一处。**

@@ -5094,6 +5094,10 @@ int __wrap_ieee80211_ioctl_init(void)
      * `l8ui a8, a2, 0/1` 读地址 0/1 ⇒ cause=0x1C、EXCVADDR=1、停机。
      * 把这张表换成我们的 wrapper，并在里面挡掉 NULL 消息。 */
     {
+        /* §1813 不要装 `__wrap_...`：它被编译成 IRAM 里 4 字节的 thunk，
+         * 某些布局下会落在 literal 池里（真板 `x/16xb 0x4037c62c` 读到
+         * `5f 06 ca 3f`，直接 callx8 过去就是 cause=3/EXCVADDR=0x4037c620）。
+         * 换成 flash 里的显式保护函数，地址稳定、call8 也能到。 */
         extern int __wrap_ieee80211_ioctl_process(void *msg);
         *(volatile u32 *)0x3fcef8c0u = (u32)(void *)&__wrap_ieee80211_ioctl_process;
     }
@@ -6205,6 +6209,17 @@ int __wrap_ieee80211_ioctl_process(void *msg)
 
     return r;
 }
+
+#ifdef S3_IOCTL_GUARD
+/* §1813 真正装进库函数指针表的是**这个 flash 版本**（见上面的注释）。 */
+__attribute__((section(".flash.text")))
+int s3_ioctl_guard(void *msg)
+{
+    extern int __real_ieee80211_ioctl_process(void *);
+    if (msg == 0) { return -1; }
+    return __real_ieee80211_ioctl_process(msg);
+}
+#endif
 
 int __wrap_wifi_scan_start_process(void *msg)
 {
