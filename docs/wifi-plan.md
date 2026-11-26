@@ -39158,3 +39158,25 @@ cnx_add_rc(slot);
 ⇒ 下一轮先**腾 IRAM**（`[seed]×5`、`[pm]×2`、`[chm]×2`、`[stascan]`、
 `[country]`、`[bmp]`、`[pmoff]` 这些诊断打印每条 10~20 字节，
 删 5~6 条就够 100+ 字节），再打开 `S3_RC_SEED_NEW` 验证。
+
+### §1858 扫描前锁 6 信道（`S3_LOCK_CH6_HERE`）——仍收不到目标 AP
+
+在 `s3_set_scan_params()`（flash、扫描开始前）同时做
+`wifi_set_channel_process(prm[8]=6)` 和 `__real_set_channel_rfpll_freq(6)`：
+
+- 构建/运行正常（727520 B、680 行）；
+- 但 RX 环 dump 里仍然只有 `410` / `ChinaNet-309` 等，
+  **没有 weforpay.com**；`tx=1`（connect 也没有发帧）。
+
+⇒ 要么这两个调用都没真正改变射频（和之前"固定 ch6 却收到 ch4 AP"一致），
+要么我们对这个 AP 的接收确实有问题。**下一步必须先在硬件层确认当前信道**
+（PHY 的 channel/PLL 寄存器真值），否则所有"换信道"实验都是在猜。
+
+### §1859 收工状态（本轮结束）
+
+- 工作区干净，所有改动已提交（`f8c4843` 之后的 §1858 代码在 `S3_LOCK_CH6_HERE` 里，默认关）。
+- 真板当前固件：727552 B（sweep ON），794 行日志、`[cone]` 会出现、TX 发 4 帧。
+- 目标未达成：**关联仍未建立**（`cnx_find_bss` 失败 / 发帧无 response），
+  之后还有 WPA2 4-way、DHCP、DNS、TLS。
+- 关键交接：§1854（已验证能力 + 剩余三步）、§1856（RC seed 代码就绪、缺 44B IRAM）、
+  §1858（锁信道无效，需先读硬件信道寄存器）。

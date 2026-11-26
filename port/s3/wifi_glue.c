@@ -4126,6 +4126,23 @@ void s3_set_scan_params(void *buf)
          * 默认关闭：开了之后 IRAM 会溢 44 字节（§1856）。 */
         { extern void s3_seed_rc(void); s3_seed_rc(); }
 #endif
+#ifdef S3_LOCK_CH6_HERE
+        /* §1858 ★★★ **在扫描开始之前**把射频锁到 6 信道。
+         * 扫描进行中库会拒绝改信道（"cannot set channel"），但这里是
+         * 扫描**之前**，两个动作都合法：
+         *   `wifi_set_channel_process`（改 chm）
+         *   `__real_set_channel_rfpll_freq(6)`（真调 RF PLL）
+         * IDF 实测目标 AP 在 6 信道 -53dBm，锁住它再扫/连才有意义。 */
+        {
+            extern int wifi_set_channel_process(void *p);
+            extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
+            u32 prm6[4];
+            prm6[0] = 0u; prm6[1] = 0u; prm6[2] = 0u; prm6[3] = 0u;
+            ((u8 *)prm6)[8] = 6u;
+            (void)wifi_set_channel_process((void *)prm6);
+            (void)__real_set_channel_rfpll_freq(6u);
+        }
+#endif
         msg[8] = 6u;                         /* channel = 6 */
         msg[9] = 0u;                         /* secondary = none */
         *(u32 *)(void *)(msg + 20) = 100u;   /* active_min  */
