@@ -39218,3 +39218,21 @@ cnx_add_rc(slot);
 **可复现构建开关（当前最好）**：见 §1804/§1828 的 EXTRA 列表 + 本轮新增
 `S3_NO_APINFO -DS3_WAIT_REAL -DS3_QUEUE_SLACK -DS3_BSSID_DIRECT2 -DS3_RF_SWEEP_ONLY`。
 镜像 727552 B，flash 到 **0x20000**，抓包 `tools/cap.py -t 55`。
+
+### §1861 NVS 里的 PHY 校准数据尝试（未完成，别重复踩坑）
+
+想直接拿 IDF 刚写进 NVS 的 cal_data 覆盖我们的注入：
+
+```
+esptool read-flash 0x9000 0x6000 /tmp/nvs.bin
+搜 MAC cc:8d:a2:ec:99:c4 → 在 0x1060；往前 4 字节是 NVS 条目头
+（a3 9a b3 ab），后面是大片 ff
+```
+
+- 从 0x105c 取 1904 字节：**非零 1597**，而我们当年的注入是 **469/1904**
+  ⇒ 两者不是同一份东西（我大概率把 NVS 条目头/其它数据当成了 blob）；
+- 我们的注入里版本号 `c7 02 00 00` 在**偏移 0**，而 NVS 里 `c7 02` 在
+  blob 起点后 **0x5c** 处 ⇒ 结构布局也对不上。
+
+⇒ 没有可靠的 NVS blob 定位方法之前，**不要替换 `port/s3/idf_cal.h`**
+（现有的注入能让 PHY 起来、RX 收到大把 AP，换错了会直接聋）。
