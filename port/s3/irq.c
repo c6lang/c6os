@@ -32,8 +32,12 @@ void s3_irq_set_hook(void (*fn)(void))
     g_hook = fn;
 }
 
+#ifndef S3_IRQ_HZ
 #define S3_IRQ_HZ 100u
+#endif
+#ifndef S3_XTAL_HZ
 #define S3_XTAL_HZ 40000000u
+#endif
 
 static u32 g_jlast;
 static u32 g_jmin = 0xFFFFFFFFu;

@@ -350,6 +350,24 @@ _xt_alloca_exc:
 5:  j       _win_unf8
 
 _vec_exc:
+    /* §1787 ★★★ **第一次异常的现场（纯汇编，绝不 windowed）。**
+     *
+     * 真板现象：任何一次真异常都会进 `s3_trap`，而 `s3_trap` 的 `entry`
+     * 自己又异常（DEPC 正好 = s3_trap 入口）⇒ 双重异常 ⇒ `_vec_default`，
+     * 于是 `s3_trap` 写在 0x50000140 的 RTC 现场**从来没写成功**，
+     * 我们只能看到 `_vec_default` 从 EPC1/EXCCAUSE 里带出来的（可能是残留的）值。
+     *
+     * 这里在**调 s3_trap 之前**记录：此刻中断/异常帧已经建好、
+     * a0..a15 都落进栈帧了，所以下面随便用 a3/a4 都不会破坏被中断的现场。
+     * 记录位置 0x50001900（RTC 慢存，跟 0x50000100 的 `_vec_default` 现场不冲突）：
+     *   +0 = exccause, +4 = epc1, +8 = excvaddr。 */
+    movi    a3, 0x50001900
+    rsr     a4, exccause
+    s32i    a4, a3, 0
+    rsr     a4, epc1
+    s32i    a4, a3, 4
+    rsr     a4, excvaddr
+    s32i    a4, a3, 8
 #ifdef __XTENSA_CALL0_ABI__
     mov     a2, a1
     call0   s3_trap

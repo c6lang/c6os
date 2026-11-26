@@ -2655,7 +2655,23 @@ void s3_wifi_isr_poll(void)
             u32 ie_ = 0u;
             __asm__ __volatile__("rsr %0, intenable" : "=r"(ie_));
             g_s3_diag[27] = ie_;
+#ifdef S3_NO_ALL_INT
+            /* §1790 实验：**整段扫描驻留期间关掉所有 CPU 中断**。
+             * 真板三条不同的 EPC1（0x420399b3/b7/bf，都差 4/8 字节）+
+             * 同一个 EXCVADDR=1 ⇒ 典型的 `retw` CALLINC 错位（返回地址前后偏
+             * 一个指令/一个窗口），怀疑中断插进 windowed 调用链把窗口状态带歪。
+             * 我们的驻留完全靠 ccount 忙等 + 轮询，根本不需要中断。 */
+            ie_ = 0u;
+#endif
+#ifndef S3_NO_WIFI_INT
+            /* §1789 实验：不再重开 WiFi 的 CPU 中断（bit0）。
+             * 我们本来就是**轮询**派发（`s3_wifi_isr_poll` 直接读事件寄存器），
+             * 而每来一个 WiFi 中断都会走 `_vec_level1` → `s3_timer_irq`
+             * （cause=4 的分支），把定时器 rearm、WDT 喂狗、RTC 写全干一遍，
+             * 还顺手屏蔽 bit0 —— 收帧快时这是每秒几百次的无谓异常，
+             * 极可能就是在窗口状态上撞出 a0 损坏（§1787 的 EXCVADDR=1）。 */
             ie_ |= 1u;
+#endif
             __asm__ __volatile__("wsr %0, intenable; rsync" : : "r"(ie_));
         }
         __asm__ __volatile__("rsr %0, interrupt" : "=r"(ip_));
@@ -5165,7 +5181,9 @@ void s3_scan_iter(u32 i)
         { extern void s3_wifi_isr_poll(void); s3_wifi_isr_poll(); }
         s3_wifi_isr_dispatch();
         __asm__ __volatile__("rsr %0, intenable" : "=r"(ie));
+#ifndef S3_NO_WIFI_INT
         ie |= 1u;
+#endif
         __asm__ __volatile__("wsr %0, intenable; rsync" : : "r"(ie));
     }
     c[13] = 2u;
@@ -5328,6 +5346,13 @@ void __wrap_ieee80211_timer_process(u32 a1, u32 a2, u32 a3)
      * 再两个点之后**整个应用停住**。改成 3 参数后与库的原型完全一致。 */
     extern void __real_ieee80211_timer_process(u32, u32, u32);
     g_s3_diag[30]++;
+#ifdef S3_NO_LIB_TIMER_PROC
+    /* §1788 实验：库的定时器回调里会**派发消息队列**，真板崩溃点就在
+     * `ieee80211_ioctl_process`（a2=NULL ⇒ `l8ui a8,a2,1` 读地址 1，
+     * cause=0x1c、EXCVADDR=1，见 §1787 的 RTC 记录）。
+     * 先整段跳过它，确认崩溃是否就出在这里。 */
+    return;
+#endif
     /* §1686 真板结论：这个跳板**一次都没被调用**（[tp] 从不打印），
      * 说明挂住的是**另一个**定时器回调。[tp] 打印已删（DRAM 到顶，
      * 要让位给 [tfir]）。 */
