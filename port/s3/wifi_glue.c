@@ -1629,6 +1629,13 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
         u32 v = c[6]; if (v > 1000000u) { v = 0u; } c[6] = v + 1u;
         c[7] = (u32)(int)r;
     }
+    /* §1875 ★★★★ **ppTask 到底收到了什么？** 记进 RTC 0x50000C00（flash 助手，
+     * 零 IRAM 成本）：[0]=计数 [1+2k]=item[0](sig) [2+2k]=item[4](msg)，
+     * 只记任务 id==2。用来区分"消息根本没进这条队列"和"进了但分发没执行"。 */
+    if (r == 0 && s3_w2c_current_task() == 2u) {
+        extern void s3_recv_item_diag(void *);
+        s3_recv_item_diag(item);
+    }
     {
         /* 诊断：每次收到的返回值 + 当前队列 count，判断第一次是"真收到"
          * 还是我们错误地返回了成功。 */
@@ -1671,6 +1678,18 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
     return (r == 0) ? 1 : 0;
 #endif
 }
+__attribute__((section(".flash.text")))
+void s3_recv_item_diag(void *item)
+{
+    /* §1875 用 RTC 0x50001680（在 0x1600/0x1700 两个已用区之间的空档）：
+     * [0]=计数 [1+2k]=item[0](sig) [2+2k]=item[4](msg) */
+    volatile u32 *iv = (volatile u32 *)0x50001680u;
+    u32 k2 = iv[0] & 7u;
+    iv[1u + k2 * 2u] = *(volatile u32 *)(void *)item;
+    iv[2u + k2 * 2u] = *(volatile u32 *)(void *)((u32)item + 4u);
+    iv[0] = iv[0] + 1u;
+}
+
 /* ---- 隔离测试：只走"库调用 _queue_recv"这一条路径 ----------------------
  * 用和库完全一样的方式建队列（osi_wifi_create_queue），再经 osi_queue_recv
  * 垫片（w2c.S，windowed）→ callx8 osi_queue_recv_body → 内核队列 收一次。

@@ -39449,3 +39449,25 @@ esptool --chip esp32s3 -p /dev/ttyACM1 -b 460800 --before default-reset \
 `os_task_wake_first(q, Q_WAIT_GET, 0)`（它本身扫任务表，代价可忽略）。
 真板复测：799 行日志基线不变、`[cone] r=0` 仍在，暂未观察到行为差异
 ⇒ 队列唤醒**不是** connect 消息不被分发的原因，继续排查 ppTask 侧。
+
+### §1875 ppTask **一次都没收到过消息**（本轮最后的取证）
+
+在 `osi_queue_recv_body` 里加了 flash 助手 `s3_recv_item_diag()`（记录
+`r==0 && 当前任务==2` 时收到的 `{sig,msg}` 到 RTC 0x50001680）。真板跑完一整轮：
+该区域**始终是未初始化的 RTC 垃圾**（0x04874c47/0x3d3768e7/…）⇒
+**ppTask 从来没有成功收到过任何一条队列消息**。
+
+配合其它计数：
+- `0x50000F40[0] = 1` —— `osi_queue_recv_body` 全轮只被**进入一次**；
+- `0x50000800` 环里 `id=2` 的那条是**进入时**记录的（在真正取队列之前）；
+- `0x50000EE0[0] = 4` 是另一条路径（`s3_w2c_queue_get` 助手）的计数。
+
+⇒ **ppTask 的主循环只转了一圈就停住了**，之后 attach 上去看到的 `_vec_default`
+PC 也印证它早就不在 `_queue_recv` 里等了。这解释了本轮所有现象：
+扫描 MAC 收了 326 帧但库的扫描表 `num=0`、connect 消息进队但
+`wifi_connect_process` 永不执行、`Start wifi connect` 只在手工直调时出现。
+
+**下一轮的唯一目标**：让 ppTask 的循环**持续转起来**（它一圈之后停在哪：
+是 `_semphr_take` 等 `s_pp_task_create_sem`、还是 `_queue_recv` 返回了非 1
+导致 `ppTask` 走到退出分支）。手段：先给 `_semphr_take`/`_semphr_give`
+和 `ppTask` 的 4 个退出跳转各加一个 RTC 计数（都用 flash 助手，零 IRAM）。
