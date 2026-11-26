@@ -39313,3 +39313,30 @@ WEFOR len=**342** rssi=-53 rate=0 sigmode=0 mcs=0 bw=0 ch=6   （每 100ms 一�
    不是函数指针 ⇒ 要么队列元素是 8 字节（[0]=sig、[4]=msg），要么
    ioctl 消息该投到**另一条队列**。**这就是下一轮要钉死的一点**：
    用 GDB 在 ppTask 里断点看 `a1[0]/a1[4]` 到底是什么。
+
+### §1867 同步 ioctl 的两次尝试（都不成立，代码保留在开关后面）
+
+**(a) `--wrap=current_task_is_wifi_task` 强制返回 1**（`S3_SYNC_IOCTL`）：
+库里的 `current_task_is_wifi_task` 和调用点在**同一个目标文件**，链接器本地解析，
+`--wrap` 拦不到（真板行为无任何变化）。
+
+**(b) 临时把 `s_wifi_task_hdl` 改成当前任务 id**（§1873b）：
+`current_task_is_wifi_task() = (_task_get_current_task() == s_wifi_task_hdl)`，
+真板取证：swap 前 `hdl=2`（ppTask）、swap 后 `=1`（初始化任务）✓ 生效。
+但 `esp_wifi_connect_internal()` 进去之后**整个流程卡死**（日志停在
+`[zalloc] n=24` —— 正是 connect 消息分配），说明同步分支里的
+`ieee80211_ioctl_process` → `wifi_connect_process` → `ieee80211_sta_connect`
+这条路会在我们的上下文里挂住（大概率卡在 `cnx_sta_connect_cmd` 里的某个锁/信号量）。
+⇒ 已关闭（`S3_SYNC_IOCTL` 不在构建里），基线回到 **799 行 / `[cone]` 正常**。
+
+### §1868 下一轮唯一要钉死的问题
+
+**ppTask 收到 24 字节 ioctl 消息后到底怎么分发。**
+- 事实：消息进了 xphyQueue ✓、ppTask 在消费（433 次 recv）✓、
+  但 `wifi_connect_process` 一次都没跑（库里没有 `Start wifi connect`）。
+- `ppTask` 的大值分支：`l32i a5, a5, 0; jx a5` —— 把收到的**第一个字**当函数指针。
+- 所以要么队列元素是 **8 字节**（[0]=sig/[4]=msg），要么 ioctl 消息其实是
+  投给**另一条队列**（不是 xphyQueue）。
+- 验证方法（下一轮第一步）：GDB 在 `ppTask` 的 `_queue_recv` 返回后
+  （entry+0x37）断一次，打印 `a1[0]`/`a1[4]`；或者在 `wifi_connect_process`
+  真入口（真板 `msg[4]` 里那个地址，如 0x4203c540）设断点看有没有命中。

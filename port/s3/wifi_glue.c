@@ -334,6 +334,52 @@ int s3_chain_valid(void)
 u32 g_s3_connect_msg = 0u;   /* §1870 库构造的 connect 消息（首字节 == 3） */
 u32 g_s3_connect_copy[8];    /* §1872 那条消息的**副本**（库会把它 free 掉） */
 
+u32 g_s3_force_wifi_task = 0u;   /* §1873 让 ioctl 走"当前就是 WiFi 任务"的同步路径 */
+
+extern int __real_current_task_is_wifi_task(void);
+/* §1873 ★★★★★ **让 ioctl 同步执行。**
+ * `ieee80211_ioctl()` 里有一条分支：如果 `current_task_is_wifi_task()` 为真，
+ * 它**不再入队**，而是直接 `call8 ieee80211_ioctl_process(msg)`
+ * （反汇编 0x4203f611）。我们这条链上 `s_wifi_task_hdl=2`、初始化任务 id=1，
+ * 永远走不到那条分支 ⇒ 消息进队却没人分发（真板：433 次 recv、
+ * 但库里连 `Start wifi connect` 都没打）。
+ * 这里在关联阶段把判断强制成 1，让 connect 消息在**我们的上下文里同步执行**
+ * —— 和我们调用 `wifi_init_process`/`wifi_start_process` 是同一个思路。 */
+__attribute__((section(".flash.text")))
+int __wrap_current_task_is_wifi_task(void)
+{
+    volatile u32 *c = (volatile u32 *)0x500003C0u;
+    c[0] = c[0] + 1u;                        /* 调用次数 */
+    if (g_s3_force_wifi_task != 0u) { c[1] = c[1] + 1u; return 1; }
+    return __real_current_task_is_wifi_task();
+}
+
+#ifdef S3_SYNC_IOCTL
+/* §1873b ★★★★★ **换掉 `s_wifi_task_hdl`，让 ioctl 走同步分支。**
+ * `current_task_is_wifi_task()` 就是 `(_task_get_current_task() == s_wifi_task_hdl)`。
+ * 我们这条链上 hdl=2（ppTask），初始化任务是别的 id ⇒ ioctl 永远走异步入队，
+ * 而真板上没人分发（433 次 recv、库里 `Start wifi connect` 一次都没有）。
+ * 在 connect 那一小段时间里把 hdl 临时改成"当前任务"，ioctl 就会
+ * **直接 `call8 ieee80211_ioctl_process(msg)`**（反汇编 0x4203f611）。 */
+__attribute__((section(".flash.text")))
+u32 s3_wifi_hdl_swap(void)
+{
+    extern u32 s_wifi_task_hdl;
+    extern u32 s3_w2c_current_task(void);
+    u32 old = s_wifi_task_hdl;
+    s_wifi_task_hdl = s3_w2c_current_task();
+    *(volatile u32 *)0x500003C8u = old;
+    *(volatile u32 *)0x500003CCu = s_wifi_task_hdl;
+    return old;
+}
+__attribute__((section(".flash.text")))
+void s3_wifi_hdl_restore(u32 old)
+{
+    extern u32 s_wifi_task_hdl;
+    s_wifi_task_hdl = old;
+}
+#endif
+
 /* §1870 ★★★★★ **直接驱动 connect 状态机。**
  * `esp_wifi_connect_internal()` 只是把一条 24 字节消息（码 3、handler 指向
  * `wifi_connect_process`）投进 ppTask 的队列（真板取证：消息环里
@@ -5685,7 +5731,18 @@ void s3_scan_iter(u32 i)
     if (i == 50u) {
         extern int esp_wifi_connect_internal(void);
         extern void _cnx_start_connect_without_scan(void);
-        int cr = esp_wifi_connect_internal();
+        int cr;
+#ifdef S3_SYNC_IOCTL
+        {
+            extern u32 s3_wifi_hdl_swap(void);
+            extern void s3_wifi_hdl_restore(u32);
+            u32 hs = s3_wifi_hdl_swap();
+            cr = esp_wifi_connect_internal();
+            s3_wifi_hdl_restore(hs);
+        }
+#else
+        cr = esp_wifi_connect_internal();
+#endif
         /* §1815 ★★★★★ **绕开 ppTask 直接踢连接状态机。**
          * 反汇编 `_cnx_start_connect_without_scan`(0x42046e60)：无参数，
          * 只做几件事：置 g_ic+0x154 的标志、g_cnxMgr[0] |= 16、
