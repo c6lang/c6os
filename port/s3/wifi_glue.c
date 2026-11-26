@@ -2553,6 +2553,18 @@ __attribute__((section(".flash.text")))
 void s3_wifi_isr_poll(void)
 {
     int i;
+#ifdef S3_RSIL_POLL
+    /* §1793 ★★★★★ **进出库调用前后把中断全关掉（rsil 15）。**
+     *
+     * §1787 把崩溃定性为 `retw` 的 CALLINC 错位：返回地址被挪 4/8 字节、
+     * 落到指令中间。这类错位只能来自**中断插进 windowed 调用链**时
+     * 窗口状态（PS/WINDOWSTART/窗口溢出槽）保存恢复不一致。
+     * 那么最直接的对策就是：库的 ISR（`wDev_ProcessFiq` 等）是深度 windowed
+     * 调用链，**调用期间不允许任何中断进来**。这里用 rsil 15 屏蔽，
+     * 返回前用 wsr ps 恢复。本函数在 flash，IRAM 零成本。 */
+    u32 ps_ = 0u;
+    __asm__ __volatile__("rsil %0, 15" : "=r"(ps_));
+#endif
 #ifdef S3_WPA_CB_DUMMY
     /* §1774 库会在 init/收尾里调 `esp_wifi_unregister_wpa_cb_internal`
      * 把 `g_ic+0x1b4` 清 0（真板实测 install 之后又被清掉，随后
@@ -2677,6 +2689,9 @@ void s3_wifi_isr_poll(void)
         __asm__ __volatile__("rsr %0, interrupt" : "=r"(ip_));
         g_s3_diag[22] = ip_;
     }
+#ifdef S3_RSIL_POLL
+    __asm__ __volatile__("wsr %0, ps; rsync" : : "r"(ps_));
+#endif
 }
 
 

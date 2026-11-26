@@ -38126,3 +38126,32 @@ WINDOWSTART/WINDOWBASE、[sp-12] spill 链）下手，或者干脆让库代码
   偶尔能跑满 12 秒。
 - 真板 RTC 取证位置：`0x50001900` = {exccause, epc1, excvaddr}（§1787 新增），
   `0x50000100` = `_vec_default` 现场，`0x50000140` = `s3_trap` 现场（从未写成功）。
+
+### §1793 `S3_RSIL_POLL`（库 ISR 调用期间 rsil 15 屏蔽中断）→ 无效
+
+在 `s3_wifi_isr_poll()` 的库 ISR 调用前后用 `rsil 15` / `wsr ps` 屏蔽中断，
+真板仍然 1.5 秒崩，现场：
+
+```
+EXCCAUSE=0x1C  EPC1=0x420399cb  EXCVADDR=1
+```
+
+到这里 EPC1 的取值集合是 **{0x420399b3, 0x420399b7, 0x420399bf, 0x420399cb}**
+—— 全部在 `ieee80211_ioctl_process` 尾部、**互相差 4 字节**、**多数不在
+指令边界**（0x420399b1 的 `extui` 长 3 字节、0x420399b6 的 `bgeu` 长 3 字节）。
+这是 `retw` 取回的返回地址 **偏移了 4 字节** 的铁证：
+
+> 真实返回地址是 0x420399bc 的 `call8 pm_wake_done` 的下一句 0x420399bf。
+> 被错位成 0x…b3/b7/cb ⇒ 落在指令中间 ⇒ 解出垃圾指令 ⇒ 用 a2=NULL 取地址 1
+> ⇒ cause=0x1C / EXCVADDR=1。
+
+**"偏移 4 字节"只有一个来源：`call4/call8/call12` 的窗口溢出槽偏移不同，
+而 `retw`/`_win_unf*` 用错了槽。** 下一步应该：
+1. 用 GDB 在 `_win_ovf8` / `_win_unf8` 下硬件断点，抓一次溢出的
+   `a1`(sp)/`a5`/寄存器组，和 ISA 规定的槽位（call8: [sp-32, sp-20)）对照；
+2. 重点看 `_vec_level1` 的中断帧 `[sp-12] = 被中断的 sp`（§896 的 chain 头）
+   是否在**每次**中断都正确写了 —— 漏一次，之后所有 `_win_ovf*` 的链头就是垃圾，
+   溢出的 a0 会落到错误位置，欠载时取回来的就是"偏移版"的返回地址。
+
+（本轮尝试过的无效手段：NO_LIB_TIMER_PROC / NO_WIFI_INT / NO_ALL_INT /
+IRQ_HZ=20 / XTAL_HZ=240M / RSIL_POLL，见 §1788-§1793。）
