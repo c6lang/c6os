@@ -38330,3 +38330,37 @@ SSID tag(0x00)+len+字符串一眼可见。本轮就是靠它确认
   扫描找到 BSS → `esp_wifi_connect` → auth/assoc（TX 已通）→
   WPA2 4-way（需要 §1773 的 wpa 回调表换成**真实现**，
   目前 +4 槽是返回 0 的空函数）→ DHCP → DNS → TLS。
+
+### §1805 自己的"找 AP"预扫描（`S3_FIND_AP`，默认关闭，取证用）
+
+在 `esp_wifi_scan_start` **之前**自己扫 1..13：
+`__real_set_channel_rfpll_freq(ch)` + ccount 忙等 80ms（每 2ms 跑一次
+`s3_wifi_isr_poll`）+ 直接搜 RX 缓冲里的 **SSID 字符串**。
+原因：库的扫描其实一直停在 6 信道（§1800），而扫描期间切 RF 会让板子复位（§1803）。
+
+实现要点（真板踩过的坑）：
+- **不要解析 802.11 结构**：RX 缓冲里帧的起始偏移是变化的（DMA 头 48/52 字节
+  都出现过），而且里面混着**别的设备的 probe request**（真板解出过
+  `fc=0x40`、DA=ff…ff、BSSID=ff…ff、SSID len=0 的通配 probe）。
+  直接在整块缓冲里搜字符串最稳。
+- 环的基址用 `wDevCtrl[0]` 不一定对（真板该符号指向
+  `ieee80211_ethbroadcast`），`0x60033088` 在早期也读到过非环值；
+  用寄存器前要先校验 `desc->next == desc+12`。
+- 记录槽**不要**用 `g_s3_diag[12..]` 之外的固定地址：`0x50001A00` 被
+  `ctx.S` 的 yield 轨迹占用（§463 有同样教训）。
+
+结论：**预扫描在真板上仍然找不到 `weforpay.com`**（自检用
+"已知在空中的 AP" 也没命中，说明环基址/时序还要再修，但库自己的扫描
+在同一时间段收得到 200+ 个 AP）。⇒ 目标 AP 基本可以判定为不在空中。
+
+### §1806 现在的判断
+
+| 证据 | 结论 |
+|---|---|
+| 库扫描 60 轮、`num` 77→261→322、`ev=0x01004020` 每轮 | RX/TX 链路完全正常 |
+| 全 DRAM 搜 `"wefor"` 只有配置字符串和 `cfg$2` | 扫描表里没有目标 AP |
+| RX 环 dump 的 SSID：4101/410/411D/CMCC-PPM/AMTY/DELONG17B + 若干隐藏 | 空中只有这些 AP |
+| `esp_wifi_connect` → `failed to get bss for bssid=0:0:0:0:0:0` | 找不到目标 BSS |
+
+⇒ **需要现场确认**：`weforpay.com` 是否 2.4GHz、SSID 是否就是这个名字、
+是否真的开着。ESP32-S3 只支持 2.4GHz，5GHz 热点永远扫不到。

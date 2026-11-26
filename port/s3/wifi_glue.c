@@ -10,6 +10,7 @@
 #include <stdarg.h>
 
 #include "c6os/wifi_osi.h"
+#include "wifi_creds.h"
 
 wifi_osi_funcs_t g_wifi_osi_funcs;
 
@@ -4048,6 +4049,111 @@ void s3_set_scan_params(void *buf)
     }
 }
 
+#ifdef S3_FIND_AP
+/* §1805 ★★★ **自己做"找 AP"的预扫描。**
+ *
+ * 库的扫描只在启动时把 RF 调过 1/6/11 三次（真板 `g_rfpll_n` 恒 10），
+ * chm 读数 home=6 current=6 ⇒ 整个扫描其实一直停在 **6 信道**。
+ * 而扫描期间切 RF 会让板子复位（§1803），所以在 `esp_wifi_scan_start`
+ * **之前**用真实驻留自己扫 1..13。
+ *
+ * §1806 教训：**不要解析 802.11 结构**。真板 dump 证明 RX 缓冲里
+ * 帧的起始偏移是**变化的**（DMA 头 48/52 字节都出现过，且里面混着别的
+ * 设备的 probe request）。直接在整块缓冲里搜 **SSID 字符串**最稳。
+ *
+ * 结果写 g_s3_diag： [4]=1 命中、[0]=信道、[1]=BSSID 前 4 字节、
+ * [2]=BSSID 后 2 字节；自检用 [38]=找到 "4101" 的信道。 */
+__attribute__((section(".flash.text")))
+static int s3_buf_has(u32 buf, const char *needle)
+{
+    volatile u8 *p = (volatile u8 *)(void *)buf;
+    u32 n = 0u;
+    u32 k;
+
+    while (needle[n] != (char)0 && n < 32u) { n++; }
+    if (n < 3u) { return 0; }
+    for (k = 0u; k < 240u; k++) {
+        u32 m = 1u;
+        u32 q;
+        for (q = 0u; q < n; q++) {
+            if (p[k + q] != (u8)needle[q]) { m = 0u; break; }
+        }
+        if (m != 0u) { return 1; }
+    }
+    return 0;
+}
+
+__attribute__((section(".flash.text")))
+static int s3_ring_match(u32 want_ch, const char *needle, u32 slot)
+{
+    extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
+    extern u32 s3_ccount_now(void);
+    extern void s3_wifi_isr_poll(void);
+    extern volatile u32 g_s3_diag[];
+    volatile u32 *dg = (volatile u32 *)&g_s3_diag[12];   /* S3_AP_DUMP 关时这些槽空闲 */
+    u32 d, k;
+    int hit = 0;
+
+    (void)__real_set_channel_rfpll_freq(want_ch);
+    {
+        u32 t0 = s3_ccount_now();
+        u32 tp = t0;
+        for (;;) {
+            u32 t = s3_ccount_now();
+            if ((t - t0) >= (240000u * 80u)) { break; }
+            if ((t - tp) >= (240000u * 2u)) { tp = t; s3_wifi_isr_poll(); }
+        }
+    }
+    { extern volatile u32 wDevCtrl[];
+      d = wDevCtrl[0];
+      if (d < 0x3fc80000u || d >= 0x3fcf0000u) {
+          d = 0x3fc00000u | (*(volatile u32 *)0x60033088u & 0xFFFFFu);
+      }
+    }
+    for (k = 0u; k < 10u; k++) {
+        u32 buf = *(volatile u32 *)(void *)(d + 4u);
+        if (buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
+            if (s3_buf_has(buf, needle) != 0) {
+                dg[slot] = want_ch;
+                dg[2] = *(volatile u32 *)(void *)(d + 4u);   /* 命中时的 buffer 指针 */
+                hit = 1;
+                break;
+            }
+        }
+        d = *(volatile u32 *)(void *)(d + 8u);
+        if (d < 0x3fc80000u || d >= 0x3fcf0000u) { break; }
+    }
+    return hit;
+}
+
+__attribute__((section(".flash.text")))
+int s3_find_ap(void)
+{
+    u32 ch;
+    extern volatile u32 g_s3_diag[];
+    volatile u32 *dg = (volatile u32 *)&g_s3_diag[12];
+    for (ch = 1u; ch <= 13u; ch++) {
+        if (s3_ring_match(ch, (const char *)S3_WIFI_SSID, 1u) != 0) {
+            dg[0] = 1u;
+        }
+        (void)s3_ring_match(ch, "\336\255\276\357", 3u);  /* 自检：RX 头魔数 DE AD BE EF */
+    }
+    /* §1807 自检：记录此刻 RX 环首描述符与缓冲前 16 字节，
+     * 用来判断"是没收到帧"还是"收到了但搜索没命中"。 */
+    {
+        extern volatile u32 wDevCtrl[];
+        u32 d0 = wDevCtrl[0];
+        u32 b0 = *(volatile u32 *)(void *)(d0 + 4u);
+        dg[4] = d0;
+        dg[5] = *(volatile u32 *)(void *)d0;
+        dg[6] = b0;
+        dg[7] = *(volatile u32 *)(void *)b0;
+        dg[8] = *(volatile u32 *)(void *)(b0 + 4u);
+    }
+    return (int)dg[0];
+}
+#endif
+
 int s3_wifi_scan(void)
 {
     /* wifi_scan_config_t 约 20~24 字节，给 64 字节零缓冲（同样避免库读到 bss 垃圾） */
@@ -4064,6 +4170,9 @@ int s3_wifi_scan(void)
     *(volatile u8 *)0x3fcbbc9cu = 1u;
 #endif
 
+#ifdef S3_FIND_AP
+    { extern int s3_find_ap(void); (void)s3_find_ap(); }
+#endif
     for (i = 0; i < 64; i++) { cfg[i] = 0; }
     for (i = 0; i < 256; i++) { rec[i] = 0; }
 #ifdef S3_SSID_SCAN
