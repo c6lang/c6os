@@ -3971,14 +3971,6 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
             __asm__ __volatile__("wsr %0, intenable; rsync" : : "r"(ie));
             s3_ets_timer_dispatch();
             { extern void s3_delay_advance(u32 ticks); s3_delay_advance(100u); }
-#ifdef S3_WAIT_REAL
-        /* §1845 ★★★★★ **等待关联必须用真实时间。**
-         * 这个循环每轮只推进 100 个虚拟 tick（=1000ms 虚拟）并 `waited += 10`
-         * ⇒ 15000ms 的等待在真机上**几十毫秒**就跑完，认证/关联的
-         * 空中交互根本没有时间窗（真板 `tx` 只有 4 帧就跳到"关联超时"）。
-         * 这里每轮补 10ms 真实忙等（ccount），期间继续泵 MAC 事件。 */
-        { extern void s3_real_wait_ms(u32 ms); s3_real_wait_ms(10u); }
-#endif
         }
     }
 #endif
@@ -4779,6 +4771,14 @@ int s3_wifi_wait_connected(int ms)
         }
 #endif
         { extern void s3_delay_advance(u32 ticks); s3_delay_advance(100u); }
+#ifdef S3_WAIT_REAL
+        /* §1845 ★★★★★ **等待关联必须用真实时间。**
+         * 这个循环每轮只推进 100 个虚拟 tick 并 `waited += 10`，
+         * `wait_connected(15000)` 本该 1500 轮 / 真实 15 秒，真板
+         * 2.8 秒就"超时"（≈1.9ms/轮）—— 认证/关联的空中交互没有时间窗
+         * （`tx` 停在 4 帧就是证据）。这里每轮补 10ms 真实忙等。 */
+        { extern void s3_real_wait_ms(u32 ms); s3_real_wait_ms(10u); }
+#endif
 #ifdef S3_FORCE_YIELD_LOOP
         /* §§1472 ★★★★ **关键：让 ppTask 真正跑起来。**
          *

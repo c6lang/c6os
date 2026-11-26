@@ -38987,3 +38987,26 @@ auth 还是 deauth，以及有没有收到 auth response。
 - 等待循环只跑到 ~57 轮就退出（`waited` 才 570ms，不到 15000）——
   **说明循环还有别的出口**（`r == 0` / 某个 break），下一轮先查这个，
   再看这 4 帧 auth 有没有收到 response（dump `eb_space`/rx 环）。
+
+### §1847 `S3_WAIT_REAL` 插错了地方（已改正）+ 串口在 11.8s 之后掉字
+
+- `s3_real_wait_ms(10u)` 第一次被插进了 **扫描循环**（`s3_delay_advance(100u)`
+  有两处），connect 等待循环里反而没有。已把它挪到
+  `s3_wifi_wait_connected()` 的 `s3_delay_advance(100)` 之后。
+- 真板时间戳：`[cone]` 9.99s → 之后日志到 11.83s 就**完全没有输出**了。
+- 但 RTC 阶段码 `0x50000A10 = **0x1020**` —— 那是 https demo 跑完后才写的
+  ⇒ **流程其实跑完了**（含 2000 次 lwip_poll 和 https demo），
+  只是 **USB-Serial-JTAG 在 11.8s 之后掉字**（本端口历史上也有过）。
+  ⇒ 以后判断"是不是挂死"必须看 RTC 阶段码（0x50000A10），不能只看串口。
+
+### §1848 关联失败的现状（下一轮主攻）
+
+- `tx=4`（4 帧发出），`connect status` 真的在跳变，但**没有任何 auth response**
+  进入处理（`g_sta_connected_flag` 恒 0）。
+- 等待循环现在有真实 15 秒时间窗，库仍然没完成认证/关联。
+- 线索：
+  1. 那 4 帧到底是 auth 还是 deauth？-> dump TX 侧（`eb_space`、`pp_sig_cnt`）；
+  2. 我们发出去的 auth 帧 **SA/BSSID/SSID** 是否正确（`[v2]wifi|m f probe req l=0`
+     说明库自己都认为某些帧格式不对）；
+  3. AP 是 WPA2-PSK + CCMP，auth（open system）应该先成功 —— 如果
+     auth response 收不到，回到 RX：我们仍未在 RX 环里 dump 到该 AP 的任何帧。
