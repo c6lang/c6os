@@ -6272,6 +6272,10 @@ int __wrap_ieee80211_ioctl_process(void *msg)
     if (msg == 0) { return -1; }
 #endif
     r = __real_ieee80211_ioctl_process(msg);
+    /* §1821 阻止编译器把这个包装器优化成**尾调用 thunk**（真板 4 字节、
+     * 有时落在 literal 池里，callx8 过去直接 cause=3）。这里加一句
+     * 不可能的小分支，强制生成 调用+返回 的正常函数体。 */
+    if (r == 0x7FFFFFF) { return 0; }
 
     return r;
 }

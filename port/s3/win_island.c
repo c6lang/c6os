@@ -535,6 +535,20 @@ int s3_win_phy_enable(void)
         phy_param_track_tot(1, 0);
     }
 
+    /* §1820 ★★★★★ **IDF 的 S3 OSI `_phy_enable` 是两句**：
+     *     esp_phy_enable(PHY_MODEM_WIFI);   ← 我们上面的 hook 就是这个
+     *     phy_wifi_enable_set(1);           ← **这一句我们一直没有**
+     * （components/esp_wifi/esp32s3/esp_adapter.c:624）
+     * 它打开 WiFi PHY 的 RF 前端。缺它 ⇒ 整体 RSSI 低约 20dB、
+     * 强信号 AP（IDF 能扫到 -52dBm 的那个）连原始帧都收不到。
+     * 位置必须放在 power_on + register_chipv7_phy **之后**（和 IDF 一致）。 */
+#ifdef S3_PHY_WIFI_SET
+    if (rc == 0) {
+        extern void phy_wifi_enable_set(unsigned char enable);
+        phy_wifi_enable_set(1);
+    }
+#endif
+
     /* ⑥ 把 USB PHY 抢回来（即使 ② 生效也补一次，代价极小） */
     s3_win_usb_reclaim();
     return rc;

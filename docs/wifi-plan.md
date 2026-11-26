@@ -38547,3 +38547,32 @@ static void esp_phy_disable_wrapper(void) {
 IRAM thunk 陷阱（4 字节 thunk 落到 literal 池/地址偏移），
 所以**必须先把这个 thunk 变稳**（例如强制非尾调用、或放进 flash 且用
 不依赖 tail-call 的写法），才能安全地开 PHY 修复。
+
+### §1821 包装器防尾调用（稳定化，已生效）
+
+`__wrap_ieee80211_ioctl_process` 原来被编译成 **4 字节 thunk**（`nm -S`
+显示 size=4），某些布局下落在 literal 池里 ⇒ `callx8` 过去直接
+cause=3/IllegalInstruction。在调用后加一句不可能成立的比较
+（`if (r == 0x7FFFFFF) return 0;`）阻止尾调用：
+
+```
+nm -S: 4037c51c 0000001e T __wrap_ieee80211_ioctl_process   （30 字节）
+```
+
+真板 7745 行稳定 ✓。
+
+### §1822 把 `phy_wifi_enable_set(1)` 放进 `s3_win_phy_enable()` 仍然不行
+
+按 IDF 顺序（power_on + register_chipv7_phy **之后**）加进
+`port/s3/win_island.c` 的 hook 末尾（`S3_PHY_WIFI_SET` 开关，默认关）：
+
+- 真板 229 行早死；
+- `[phy] MAC ... PWC=00000000 ISO=00000000`（正常跑时是 00545010 / aa805080）
+  ⇒ 加了这个调用之后 **WiFi 掉电/隔离域状态不对**；
+- `register_chipv7_phy rc=1`（校准数据校验失败）后再重试 rc=0。
+
+⇒ 说明 `phy_wifi_enable_set()` 不是简单的一行调用：
+IDF 的 `esp_phy_enable()` 在它之前还做了 `esp_phy_common_clock_enable()`、
+`phy_module_enable()`、`s_phy_enabled` 状态维护等。下一轮应该**照着
+`components/esp_phy/src/phy_init.c` 的 `esp_phy_enable()` 逐句对齐**，
+而不是只补这一句。
