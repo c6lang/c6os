@@ -39471,3 +39471,28 @@ PC 也印证它早就不在 `_queue_recv` 里等了。这解释了本轮所有�
 是 `_semphr_take` 等 `s_pp_task_create_sem`、还是 `_queue_recv` 返回了非 1
 导致 `ppTask` 走到退出分支）。手段：先给 `_semphr_take`/`_semphr_give`
 和 `ppTask` 的 4 个退出跳转各加一个 RTC 计数（都用 flash 助手，零 IRAM）。
+
+### §1876 ★★★★★ ppTask **收到了第一条消息后就死了**（本轮定位到死因）
+
+本轮新增的两个关键事实：
+
+1. **`osi_queue_recv_body` 全轮只被进入 1 次**（`0x50000F40[0]=1`），而那次
+   `qh=0x3fcc6e38`（合法）、`count=12`、`item=0x3fcc52c0`、`r=0`（成功）——
+   ppTask 的栈上确实出现了 `{sig=6, msg=0x3fcc7b88}` ✓。**消息收到了**。
+2. **任务表里 id=2 的状态字节变成了 0（`OS_TASK_FREE`）**：
+   `g_tasks+0x2C` 的打包值是 `0x00000202`（prio=2/base=2/**state=0**/core=0），
+   而早期采样是 `0x00010202`（**state=1 READY**）
+   ⇒ ppTask **不是阻塞，是退出/被删除了**。
+3. GDB attach 时 PC 每次都停在 **`_vec_default`**，异常记录区 `0x50001900`
+   拿到 `exccause=0xa4`、`epc1=0x4201824e`（落在 `os_task_create_on+0x1cc`，
+   指令边界上对不齐）、`excvaddr=0x20` —— 指向"创建任务/复制任务名"这条路径。
+
+⇒ 结论：**ppTask 处理第一条库消息的过程中崩溃/退出，整个闭源协议栈从此停摆**。
+这解释了此前所有现象（扫描表 num=0、connect 消息进队不执行、
+`Start wifi connect` 只有手工直调才出现）。
+
+修法（本轮已落地，效果待验）：`osi_queue_recv_body` 里句柄为 0/小整数时
+回退到全局 `xphyQueue`，并**绝不返回 0 给 ppTask**（新增 flash 助手
+`s3_recv_fix_qh()`）。真板复测：821 行基线仍是 821 行、`[cone] r=0` 仍在、
+`tx` 仍停在 4 —— 说明还有第二个死因（大概率就是 §1876 第 3 条的
+`os_task_create_on` 崩溃，需要拿到**可靠**的异常帧）。

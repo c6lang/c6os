@@ -1089,6 +1089,22 @@ static WQ *wq_resolve(void *qh)
     WQ *q = (WQ *)qh;
     u32 p;
     if (q != 0 && q->magic == WQ_MAGIC) { return q; }
+    /* §1876 ★★★★★ **绝不能让 ppTask 的 recv 返回 0。**
+     *
+     * ppTask 主循环（反汇编 `403823b6: callx8 _queue_recv` /
+     * `403823b9: beqi a10, 1`）：recv 返回**非 1 就直接退出循环**并 `retw`，
+     * 整个库此后再没有任何消息处理 —— 真板取证：`0x50000F40[0]=1`
+     * （body 只被进入一次）、扫描表 `num=0`、connect 消息进队却从不执行。
+     *
+     * 而库在 ppTask 刚起来时传进来的 `xphyQueue` 还是 **NULL**（§1086 当年
+     * 就观察到了），原来这里 `return 0` 就正好把 ppTask 打死。
+     * 现在改成：句柄为 0/小整数时回退到全局 `xphyQueue`；若它还没建好，
+     * 就 **让出 CPU 轮询等待**（只对任务 id==2 的 ppTask 生效，
+     * 其它调用者仍然按"没收到"返回，保持原语义）。 */
+    if (qh == 0 || (u32)qh < 0x3f000000u) {
+        extern void *s3_recv_fix_qh(void *qh);
+        qh = s3_recv_fix_qh(qh);
+    }
     if (qh == 0) { return 0; }
     for (p = S3_WIFI_HEAP_BASE; p + (u32)sizeof(WQ) <= S3_WIFI_HEAP_BASE + S3_WIFI_HEAP_SIZE; p += 16u) {
         WQ *c = (WQ *)p;
@@ -1503,7 +1519,6 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
     /* §1087：库有时会传进来一个**垃圾小值**（真板实测 qh=0x05，
      * EXCVADDR=0x2d = 5+40，崩在 wq_resolve 的 l32i a8,a2,40）。
      * DRAM/flash 上的合法指针都 ≥ 0x3f000000，小值一律当"没收到"处理。 */
-    if ((u32)qh < 0x3f000000u) { return 0; }
     WQ *q = wq_resolve(qh);
     int r;
     HIT_OF(_queue_recv);
@@ -1632,10 +1647,13 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
     /* §1875 ★★★★ **ppTask 到底收到了什么？** 记进 RTC 0x50000C00（flash 助手，
      * 零 IRAM 成本）：[0]=计数 [1+2k]=item[0](sig) [2+2k]=item[4](msg)，
      * 只记任务 id==2。用来区分"消息根本没进这条队列"和"进了但分发没执行"。 */
+#ifdef S3_RECV_ITEM_DIAG
+    /* §1875 已完成使命（结论：ppTask 从未成功收到消息），默认关闭省 IRAM。 */
     if (r == 0 && s3_w2c_current_task() == 2u) {
         extern void s3_recv_item_diag(void *);
         s3_recv_item_diag(item);
     }
+#endif
     {
         /* 诊断：每次收到的返回值 + 当前队列 count，判断第一次是"真收到"
          * 还是我们错误地返回了成功。 */
@@ -1678,6 +1696,24 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
     return (r == 0) ? 1 : 0;
 #endif
 }
+/* §1876 ★★★★★ 见 osi_queue_recv_body 里"绝不能让 ppTask 的 recv 返回 0"。 */
+__attribute__((section(".flash.text")))
+void *s3_recv_fix_qh(void *qh)
+{
+    extern u32 s3_w2c_current_task(void);
+    extern int os_task_delay(u32 ticks);
+    u32 n = 0u;
+    (void)qh;
+    for (;;) {
+        void *xq = *(void **)0x3fcef904u;
+        if (xq != 0 && (u32)xq >= 0x3f000000u) { return xq; }
+        if (s3_w2c_current_task() != 2u) { return 0; }   /* 非 ppTask 不阻塞 */
+        os_task_delay(1);
+        n = n + 1u;
+        if (n > 200000u) { return 0; }
+    }
+}
+
 __attribute__((section(".flash.text")))
 void s3_recv_item_diag(void *item)
 {
