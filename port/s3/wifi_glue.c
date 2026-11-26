@@ -1685,17 +1685,40 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
     }
 #endif
     B_OUT(2u);
-    if (r != 0) {
-        QDIAG[1] = (u32)(-r);               /* 1=没有当前任务 3=超时表满 … */
-        QDIAG[2] = ticks;
-        QDIAG[3] = q->q.count;
+    /* §1878 ★★★★★ **阻塞式 recv 失败时不能把 0 交回去。**
+     * ppTask 主循环（`403823b9: beqi a10, 1`）拿到非 1 就 `retw` 退出，
+     * 内核随即把它的槽置成 FREE（真板取证 `g_tasks+0x2E == 0`），
+     * 整个闭源协议栈从此停摆。失败原因可能是超时表满(-3)、调度锁(-4)、
+     * 句柄暂时无效等 —— 都应该是"再等等"，而不是"任务结束"。 */
+    if (r != 0 && ticks != 0u) {
+        extern int s3_recv_retry(void *kq, void *item, u32 ticks);
+        r = s3_recv_retry((void *)&q->q, item, ticks);
     }
+    /* §1878 这里原来写 QDIAG[1..3]（-r/ticks/count），失败信息已由
+     * s3_recv_retry() 的"绝不返回 0"策略取代，删掉省 IRAM。 */
 #ifdef S3_RECV_DIAG
     { extern int s3_recv_ret(int r, void *item); return s3_recv_ret(r, item); }
 #else
     return (r == 0) ? 1 : 0;
 #endif
 }
+/* §1878 阻塞式 recv 失败后的重试（flash，零 IRAM 成本）。 */
+__attribute__((section(".flash.text")))
+int s3_recv_retry(void *kq, void *item, u32 ticks)
+{
+    extern int s3_w2c_queue_get(void *q, void *item, u32 ticks);
+    extern int os_task_delay(u32 ticks);
+    u32 n = 0u;
+    int r;
+    for (;;) {
+        os_task_delay(1);
+        r = s3_w2c_queue_get(kq, item, ticks);
+        if (r == 0) { return 0; }
+        n = n + 1u;
+        if (n >= 60000u) { return r; }   /* 约 1 分钟还不行才真正返回失败 */
+    }
+}
+
 /* §1876 ★★★★★ 见 osi_queue_recv_body 里"绝不能让 ppTask 的 recv 返回 0"。 */
 __attribute__((section(".flash.text")))
 void *s3_recv_fix_qh(void *qh)
