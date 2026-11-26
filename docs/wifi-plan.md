@@ -39037,3 +39037,37 @@ g_s3_diag[6]  = 1     ← 只调过 1 次 send_setup
    强制 `esf_buf_setup` 给 idx9 分配到非零容量；
 3. 也可能是我们 wrap 的 `ieee80211_send_setup` 参数位置错了（`a2` 其实不是 buf），
    用 IDF 的 send_setup 调用点反汇编确认参数顺序。
+
+### §1850 TX 路径取证：`ic_tx_pkt` 收到的是**合法 EB**、返回值 0
+
+```
+g_s3_txarg = 0x3fcd322c   ← EB 指针（在 WiFi 堆里，字段都是合法指针）
+g_s3_txret = 0            ← ic_tx_pkt 返回成功
+g_s3_diag[5] = 4          ← 调了 4 次
+```
+
+EB 头：`{next=0, buf=0x3fcd325c, ..., type=1, ...}`，其 `buf` 处是 TX 描述符
+（`0xc003d050 ...`）。⇒ **TX 入队/提交是成功的**，问题不在"分配不出来"。
+
+再结合 §1849（`send_setup` 的 buf=0）：
+`send_setup` 那次调用很可能是**库的另一条内部路径**（帧头已经由别处填好），
+所以 buf=0 未必是致命错误 —— 我们**已经把自己的 probe 从空中收回来过**
+（RX 环里那条 SA=cc8d:a2:ec:99:c4、带 "weforpay.com" 的定向 probe）⇒
+**MAC/PHY 的发射链路是通的**。
+
+### §1851 现在最可疑：**发帧时的信道 ≠ 6 信道**
+
+我们已经证明：
+- AP 在 6 信道（IDF，-53dBm）；
+- 我们的定向 probe 真的发出去了（空中回环能收到，SSID 正确）；
+- **但 AP 从来没有回应**（probe response / auth response 都没有）。
+
+如果我们在 1/11 信道上发 probe，6 信道的 AP 收不到、自然不回应 ✓ 完美解释。
+而"固定 6 信道"的实验中 RX 环里却出现 ch4/ch11 的 AP ⇒ 我们的
+`__real_set_channel_rfpll_freq(6)` 并**没有真正把射频调到 6**（或它在
+扫描 FSM/我们自己的 sweep 之间被来回改）。
+
+**下一轮第一件事**：在**发射那一刻**读回射频信道（比如在 `__wrap_ic_tx_pkt`
+里读 PHY 信道寄存器并记进 diag），确认 probe/auth 是在哪个信道发出的。
+如果确实不对，就改成"用库自己的 `wifi_set_channel_process(6)` 设一次、
+之后**完全不动**射频"，再发 probe 验证 AP 是否回应。
