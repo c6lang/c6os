@@ -38576,3 +38576,38 @@ IDF 的 `esp_phy_enable()` 在它之前还做了 `esp_phy_common_clock_enable()`
 `phy_module_enable()`、`s_phy_enabled` 状态维护等。下一轮应该**照着
 `components/esp_phy/src/phy_init.c` 的 `esp_phy_enable()` 逐句对齐**，
 而不是只补这一句。
+
+### §1823 `phy_wifi_enable_set(1)` **不是**缺失的那一句（真板实测）
+
+反汇编 `phy_wifi_enable_set`(0x42054dc8) —— 它只做一件事：
+
+```
+a8 = 0x6002600c
+if (enable) *a8 |= 2; else *a8 &= ~2;
+```
+
+真板读 `0x6002600c = 0x10000002` ⇒ **bit1 早就是 1**（libphy 在校准时置上了），
+所以这个调用对我们**没有作用**，加上去只是白改布局（还撞 §1813 的 thunk 陷阱）。
+⇒ §1820 的假设**排除**。`S3_PHY_WIFI_SET` 保持默认关闭。
+
+### §1824 剩下最可疑的：PHY **校准数据**
+
+同一块板、同一位置、同一信道（6）：
+
+| | 收到 weforpay.com（-52dBm） | 其它 AP |
+|---|---|---|
+| IDF scan 示例 | ✅ | 19 个 |
+| 我们的端口 | ❌（RX 环 600 次采样 + 全 DRAM 搜索都没有） | 一堆（410/CMCC-*/DELONG17B…） |
+
+我们跑的是 `register_chipv7_phy(init_data, **注入的 IDF cal 数据**, mode=2)`，
+而且真板日志里 **`rc=1`（CAL_DATA_CHECK_FAIL）→ 重试 rc=0** ——
+第一次校验失败说明**那份注入数据跟这块芯片/这次校准对不上**。
+IDF 示例刚才在这块板子上跑过，已经把**本机真实校准数据写进 NVS**，
+所以下一步应该：
+
+1. 从板子的 NVS 分区（或 IDF 的 `esp_phy` 日志）里**读出真实 cal blob**，
+   替换 `port/s3/idf_cal.h` 里注入的那份；或者
+2. 让 `register_chipv7_phy` 用 **mode=2 全校准**并且**不注入**任何数据
+   （确认 rc 一次就 0），再看能不能收到 -52dBm 的 AP。
+
+这两个都比继续补 OSI 调用更可能命中"低 20dB、强 AP 收不到"的病根。
