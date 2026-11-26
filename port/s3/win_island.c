@@ -461,7 +461,7 @@ int s3_win_phy_enable(void)
     g_phy_cal.v[8] = 0x99u;
     g_phy_cal.v[9] = 0xc4u;
 
-#ifdef S3_INJECT_IDF_CAL
+#if defined(S3_INJECT_IDF_CAL) && !defined(S3_NO_INJECT_CAL)
     /* §653: 注入从真板 NVS 提取的 IDF cal_data 非零段（136 段/469 字节），
      * 验证 §611 的"g_phy_cal 全零导致扫描 0 AP"假设。
      * 版本 0x2c7、MAC 与上面一致，结构完全对齐。 */

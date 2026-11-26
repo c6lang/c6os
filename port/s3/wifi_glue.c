@@ -4474,8 +4474,12 @@ int s3_wifi_scan(void)
                     if (s3_buf_has(buf, (const char *)S3_WIFI_SSID) != 0) {
                         g_s3_diag[12] = 1u;
                         g_s3_diag[13] = g_s3_diag[11];   /* 命中时的信道 */
-                        g_s3_diag[14] = buf;
+                        g_s3_diag[39] = buf;
                     }
+                    /* §1825 对照自检：同一个搜索函数去找一个**确定收得到**的
+                     * 字符串（真板 RX 环 dump 里常见 "CMCC"）。它能命中而
+                     * "wefor" 不命中 ⇒ 才说明"确实没收到 weforpay"。 */
+                    if (s3_buf_has(buf, "CMCC") != 0) { g_s3_diag[37] = 1u; }
                 }
                 d = *(volatile u32 *)(void *)(d + 8u);
                 if (d < 0x3fc80000u || d >= 0x3fcf0000u) { break; }
