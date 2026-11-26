@@ -38784,3 +38784,36 @@ msg[9] = 0;    /* secondary = none */
 RX 环里能不能 dump 到 weforpay.com —— 本轮结束时 `first chan` 仍是 0，
 还需要再确认 `wifi_set_scan_params_process` 的返回值（很可能是它内部的
 NVS 字节检查或 `g_ic+16` 检查把参数拒了）。
+
+### §1835 参数消息被接受（r=0）但信道没变 —— `msg+8` 不是 channel
+
+真板：
+
+```
+[sp] r=0 ch=6 sec=0                                      ← 参数消息返回 0
+[v4]wifi|ssid=?, channel=0 ...                            ← scan_start 打的是我们传的 cfg
+[v4]wifi|first chan=0                                     ← 扫描 FSM 里的"首信道"仍是 0
+```
+
+再回头看反汇编 `wifi_set_scan_params_process`：
+
+```
+a3 = *(u8*)(msg+8)
+...
+beqz a3, 0x4203c504      ← 它是个**开关**（type/flag），不是信道
+```
+
+⇒ `msg+8` 大概率是"扫描类型/passive 之类"的标志，**不是 channel**。
+所以这次改法无效。
+
+### §1836 下一轮最有效的一步：**采 IDF 固件同一时刻的寄存器现场做对照**
+
+既然 IDF 的 scan 示例在同一块板子上工作，最省时间的做法是：
+
+1. 烧 IDF 的 `scan.bin`（只写 0x20000），用 GDB **在它扫到 AP 后**停住，
+    dump 一组寄存器：`0x60033084/88/8c/90`、`0x600330e4`、`0x60033c34/38/3c`、
+   `0x60033020/24`、chm(`gChmCxt+80/82`)、以及 PHY 侧的 channel/PLL 相关寄存器；
+2. 烧回我们的固件，在扫描期 dump **同一组**寄存器；
+3. 逐项对比，差异就是"为什么 IDF 在 6 信道能收到、我们收不到"的答案。
+
+这比继续猜字段偏移快得多（我们已经有 IDF 可编译、可烧写、可 GDB 的完整环境）。

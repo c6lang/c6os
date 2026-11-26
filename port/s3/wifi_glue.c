@@ -4087,7 +4087,13 @@ void s3_set_scan_params(void *buf)
         *(u32 *)(void *)(msg + 28) = 500u;   /* passive     */
         msg[32] = 30u;                       /* home_dwell  */
         (void)sp;
-        (void)wifi_set_scan_params_process((void *)msg);
+        {
+            /* §1835 记下这条参数消息的返回值（0 = 成功）与 channel 字段，
+             * 用来判断"锁 6 信道"到底有没有被库接受。 */
+            int rr = wifi_set_scan_params_process((void *)msg);
+            s3_ets_printf("[sp] r=%d ch=%u sec=%u\n", rr,
+                          (unsigned)msg[8], (unsigned)msg[9]);
+        }
     }
 }
 
