@@ -1635,11 +1635,13 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
         volatile u32 *gd = (volatile u32 *)0x50001300u;
         u32 kk = g_gr_n;
         g_gr_n = kk + 1u;
-        if (kk < 4u) {
-            gd[kk * 4u]      = (u32)(int)r;
-            gd[kk * 4u + 1u] = q->q.count;
-            gd[kk * 4u + 2u] = s3_w2c_current_task();
-            gd[kk * 4u + 3u] = *(volatile u32 *)0x3fcef904u;
+        /* §1869 滚动环：永远保留**最近 4 次** recv 的 (返回值, 队列深度, 任务, 队列) */
+        {
+            u32 kk4 = (kk & 3u) * 4u;
+            gd[kk4]      = (u32)(int)r;
+            gd[kk4 + 1u] = q->q.count;
+            gd[kk4 + 2u] = s3_w2c_current_task();
+            gd[kk4 + 3u] = *(volatile u32 *)0x3fcef904u;
         }
     }
     {

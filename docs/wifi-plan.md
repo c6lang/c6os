@@ -39340,3 +39340,40 @@ WEFOR len=**342** rssi=-53 rate=0 sigmode=0 mcs=0 bw=0 ch=6   （每 100ms 一�
 - 验证方法（下一轮第一步）：GDB 在 `ppTask` 的 `_queue_recv` 返回后
   （entry+0x37）断一次，打印 `a1[0]`/`a1[4]`；或者在 `wifi_connect_process`
   真入口（真板 `msg[4]` 里那个地址，如 0x4203c540）设断点看有没有命中。
+
+### §1869 ★★★★★ **pp 队列的元素是 8 字节 `{sig, msg}`**（本轮最硬的证据）
+
+GDB 直接 dump `xphyQueue` 的对象和缓冲区（不用断点，纯读内存，可靠）：
+
+```
+xphyQueue = 0x3fcc6e38
+  +0 = 0x3fcc6e38   (self)
+  +4 = 0x3fcc6e78   (buf)
+  +8 = 0x00000000
+  +12= 0x00000008   (cap = 8 槽)
+  +16= 0x000001a0   (head)
+  +20= 0x00000001   (tail)
+  +24= 0x0000000f   (count = 15?!)
+  +28= 0x0000000e
+
+buf (0x3fcc6e78) 内容：**每 8 字节一组**
+  06 00 00 00 | 88 7b cc 3f      → {sig=6, msg=0x3fcc7b88}
+  06 00 00 00 | 88 7c cc 3f      → {sig=6, msg=0x3fcc7c88}
+  06 00 00 00 | 88 7f cc 3f      → {sig=6, msg=0x3fcc7f88}
+  ...
+```
+
+⇒ ioctl 消息是 `{sig=6, msg}`,投到 xphyQueue,ppTask 用
+`l32i a5, a1, 0`（sig）/`l32i a10, a1, 4`（msg）取,**sig=6 走跳转表**。
+我们的 `_queue_recv` 也把 8 字节原样拷贝 ✓ —— 格式**没问题**。
+
+### §1870 ppTask 早退（新线索）
+
+`[tks]` 打印：**第 207 行时 n=2（ppTask 在），第 220 行起就只剩 n=1** ——
+ppTask 在开跑 1~2 秒内就从任务表里消失（要么退出、要么永久阻塞）。
+我们记录的 4 次 `_queue_recv` 都是 `r=0`（成功）、`count=12`，
+而且**队列指针变过**（3 次 0x3fcc6e0c、1 次 0x3fcc6e38）
+⇒ `xphyQueue` 被**重建过**：ppTask 可能在等旧队列，生产者往新队列投。
+
+**下一轮第一步**：确认 `xphyQueue` 的重建时机（`pp_create_task` 里？），
+以及 ppTask 拿到的队列指针是哪一个 —— 这基本就是"消息进队没人分发"的根因。
