@@ -38871,3 +38871,43 @@ weforpay.com。这是目前**唯一**明确的寄存器差异。
    但我们的确能收到**某些** AP，所以更像是"某些信道/带宽上收不到"。
 3. 若一定要快速拿到目标：**在 IDF 示例里直接把 weforpay 的 BSSID/信道打出来**，
    然后我们固定信道 + 固定 BSSID 直连（`bssid_set=1`），跳过扫描。
+
+### §1840 ★★★★★ 从 IDF 拿到目标 AP 的 BSSID/信道，打开 `S3_BSSID_DIRECT2` 后 **TX 真的发帧了**
+
+IDF 示例加一行 bssid 打印后实测：
+
+```
+I (2795) scan: SSID  weforpay.com
+I (2795) scan: BSSID **dc:d8:7c:5a:7a:46  ch=6**  RSSI -53
+```
+
+端口里**早就**有对应的开关 `S3_BSSID_DIRECT2`（§816 就写死了同一个 BSSID）：
+`cfg[100]=1 (bssid_set)`、`cfg[101..106]=BSSID`、`cfg[107]=6 (channel)`，然后
+`esp_wifi_associate` → `esp_wifi_connect_internal()`。
+
+打开它之后真板变化非常明显：
+
+| 指标 | 开之前 | 开之后 |
+|---|---|---|
+| `[tx] tx=`（帧计数） | 恒 1（只有 1 个 probe） | **2 → 3 → 4，57 次打印稳定在 4** |
+| `[v4]wifi|connect status` | 一直是 0 -> 0 | **-324891188 -> 16893081（状态真的动了）** |
+
+⇒ **认证/关联的发送路径是通的**（库在收到 connect 后真的构造并发出了帧）。
+剩下的拦路虎还是 pp 队列：从第 690 行开始又出现
+`connect status 1070359000 -> 1070360940`，随后 5263 次
+`pp task q full` + `ioctl: failed to post WiFi task`，15 秒后关联超时。
+
+### §1841 下一轮：先解决 pp 队列满，再看 auth/assoc 交换
+
+现在 connect 已经会发帧了，但**后续步骤（等 auth 响应、assoc 请求）都要走
+ppTask 的 ioctl 队列**，而那条队列几乎立刻被灌满（5263 次投递失败）。
+优先级：
+1. 找出是谁在 350 次/秒地投 ioctl（大概率是 connect 重试 + 我们
+   `s3_wifi_wait_connected` 每轮调 `sta_get_ap_info`）；
+2. 让 ppTask 真正消费（它 `[p2] st=0`，但 recv 计数在涨 —— 说明在收，
+   只是生产太快）；
+3. 或者干脆把 `sta_get_ap_info` 那类调用从等待循环里去掉，等库自己完成
+   auth/assoc 后用 `[v?]wifi|connect status` 判断。
+
+同时可以顺手验证：dump TX 侧（`eb_space`/`pp_sig_cnt`）确认那 4 帧是
+auth 还是 deauth，以及有没有收到 auth response。
