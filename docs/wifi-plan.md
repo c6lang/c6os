@@ -37749,3 +37749,51 @@ cap/count/type/+12 到 `g_s3_diag[12..20]`，不改变控制流。）
 写 0 后读回 0（说明不是只读状态），`wDev_ProcessFiq` 从此会读 MAC 事件，
 但真板 `[24]`（MAC 事件次数）仍恒 0、`num` 仍 0 ⇒ 它不是收包链的闸门。
 已删除该写入，避免把 MAC DMA 状态改坏。
+
+### §1767 ★★★ 流程末尾**真的崩了**：CPU 停在 `_vec_default`
+
+`tools/dbg.sh` 在**运行中**（13s 时）attach，读到的是崩溃现场而不是扫描现场：
+
+```
+pc  = 0x4037a0c0  <_vec_default+68>      ; 停机循环
+ps  = 0x60225
+0x50000100: 0000bad0 00000000 00000048 4204ae9f
+         ↑ marker  ↑EXCCAUSE ↑EXCVADDR ↑EPC1
+0x50000110: 00060810 8203ca82 3fcc51e0 00000008 00000140
+         ↑PS      ↑a0(CALLINC=2→0x4203ca82) ↑a1  ↑WB   ↑WS
+```
+
+EPC1 = `0x4204ae9f` = **`wifi_station_stop()` 里的 `call8 wifi_event_post`**
+（反汇编 95380 行；同一函数上游还有 `wifi_disconnect_process`、
+`ic_set_vif`、`hal_disable_sta_tsf`、`clear_bss_queue`）。
+EXCCAUSE = **0**（IllegalInstruction），EXCVADDR = 0x48（像是残留值），
+a1 = 0x3fcc51e0（合法 DRAM 栈），WB=8、WS=0x140（窗口 8/10 有效）。
+
+⇒ 有两种解释，都值得下一步先排除：
+1. **取指失败**：`flash cache` 在某个 NVS/flash 写之后没恢复 ⇒ 执行 flash 代码
+   读回垃圾 ⇒ IllegalInstruction。可疑点：`nvs_enable=1`（§menuconfig +96），
+   日志末尾正好有 `clear blacklist`（NVS 写）和 `wifi_station_stop`。
+   低成本验证：把 `g_wifi_cfg_blob+96`（nvs_enable）改成 **0** 再跑。
+2. **窗口溢出**：EPC1 指向 `call8` 本身、EXCCAUSE 为 0 像是"窗口溢出向量落进
+   `_vec_default`"，此时 EXCCAUSE 是**上一次**异常的残留值。需要检查
+   `port/s3/irq.S` 的向量表是否覆盖 WindowOverflow4/8/12。
+
+注意这个崩溃发生在**整个连接流程结束之后**（日志在它之前已经很完整），
+所以它**不是**扫描期收不到帧的直接原因，但会让设备停在那里、
+后续任何"多等一会儿也许就收到了"的假设都不成立。
+
+### §1768 RX 过滤器是对的
+
+`hal_mac_rx_set_policy(policy,a3,a4,a5)`（0x4202435c）的寄存器基址：
+
+```
+policy 0 → 0x60033024    (STA)
+policy 1 → 0x6003302c
+policy 2 → 0x60033034    加/清 bit4/bit8（0x110）、bit16 ...
+```
+
+运行中真板读数：**`0x60033024 = 0x0001ffff`**（全部帧型使能）、
+`0x6003302c = 0`、`0x60033034 = 0`；MAC 事件使能 `0x60033c38 = 0x0500463c`
+（bit14/bit24 都在），事件 `0x60033c3c = 0x01004020`。
+⇒ **过滤器、事件使能、RX 使能（0x60033084 bit31）、描述符环全都正常**。
+唯一对不上的是：帧到了事件位才置起，而我们的轮询一次都没看到它。

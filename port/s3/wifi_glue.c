@@ -2543,6 +2543,11 @@ void s3_wifi_isr_poll(void)
         volatile u32 *rxn = (volatile u32 *)0x6003308Cu;
         u32 rxbase = *(volatile u32 *)0x60033088u;
 
+        /* §1766 ★★★ **MAC 可能整段都在 doze（省电）状态。**
+         * ROM 有 `wdev_mac_wakeup`(0x400058ec)/`wdev_mac_sleep`(0x400058f8)，
+         * 库只在自己的 power-save 逻辑里调。若 MAC 睡着，DMA 不动作、
+         * 帧不进 RX 链 ⇒ 一帧都收不到。每次泵都唤醒一次（ROM 调用，零 IRAM）。 */
+        { extern void wdev_mac_wakeup(void); wdev_mac_wakeup(); }
         /* §1765 实验记录：`0x60035128` **可写**（写 0 后读回 0），
          * 但把 `hal_mac_is_dma_enable()` 清零后 `wDev_ProcessFiq` 虽然会去读
          * MAC 事件，真板仍然一帧都收不到（`[24]=0`）⇒ 它不是收包链的闸门，
