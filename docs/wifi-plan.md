@@ -37586,3 +37586,131 @@ RTC 取证（一次构建同时记两处）：
 2. PHY/射频（`S3_INJECT_IDF_CAL` 注入的校准数据是否有效，`rssi` 有读数
    说明前端活着，但收链路未必）；
 3. 库状态机停在 3（`esp_wifi_init_internal` 返回 0 之后仍是 3）。
+
+### §1753 `esf_buf_setup` 返回 257 的**真凶**：`+14` 计数器残留（已修复）
+
+真板 GDB + 反汇编（当次构建）把 EB 池这条路彻底查清：
+
+```
+esf_buf_alloc_dynamic(desc,size,idx)   0x4038341c
+    a5 = u16@desc+16          ; **容量**；为 0 ⇒ 直接 return NULL
+    a8 = u16@desc+14          ; **已分配数**
+    if (a8 >= a5)  ⇒ 计数+1 后 return NULL（不再 malloc）
+    else           ⇒ a8+1 写回 +14，然后 malloc(size+100+u8@desc+12)
+
+esf_buf_setup_static(idx,count,size)  0x4201e184
+    *(u16@desc+10) = count
+    loop count 次: if (alloc_dynamic == NULL) { log "alloc eb fail(%d)"; return 0x101 }
+                   esf_buf_recycle(eb)
+
+esf_buf_free_static(idx)              0x4201e1d8
+    *(u16@desc+14) = 0     ← **只有 setdown 走这里**
+```
+
+`esf_buf_recycle` **不会**减少 `+14`。库 init 链里已经跑过一次
+`esf_buf_setup`（部分成功，idx8 建到第 6 个就 NULL，因为 `+16=5`），
+于是 `+14` 留下 5；我们再调 `esf_buf_setup`（`s3_wifi_associate` 里那次）
+第一个分配就 `+14 >= +16` ⇒ 直接 0x101。**每次都会失败，与 menuconfig 无关。**
+
+证据（真板 `g_s3_diag[12..20]`，GDB 读 DRAM）：
+
+```
+idx1 : cap=32  type=1  +12=0x24
+idx8 : cap=5   type=8  +12=0
+idx9 : cap=0   type=9  +12=0x24
+idx10: cap=2   type=10 +12=0x24
+```
+
+修法（`s3_eb_reset_counts()`，flash，IRAM 零成本）：在每次
+`esf_buf_setup()` 之前把 idx 1..10 的 `u16@desc+14` 清零。
+真板结果：`[esfsetup] r=0`（此前永远是 257），随后 `[hw] on`/`[do] ok`/`[rx] ok`
+全部照常，库日志第一次打出完整的 11 行 `Init ... buffer num`。
+
+### §1754 ★ `idf_shim` 的日志环会把 RTC 0x50000400..0x5000071C 全部踩掉
+
+`idf_shim.c:78` `RTC_LOG_W(i) = *(u32*)(0x50000400 + 4*i)`，`i` 上限 200。
+它和本项目大量 RTC 诊断区（0x50000400/0x460/0x480/0x500/0x600/0x700）**完全重叠**。
+历史上所有"RTC 读到垃圾/被踩"的记录，元凶就是 PHY/库的 `phy_printf` 每次
+输出都在这里写 200 个字。以后新增 RTC 诊断请避开 0x400-0x71C。
+（本轮把 EB 诊断改到 `g_s3_diag[12..29]` 的 BSS 槽 —— GDB 直接读 DRAM，可靠。）
+
+### §1755 `[esfsetup] r=0` 之后**不能再调 `esf_buf_alloc(1,1)` 探针**
+
+池子建起来之后，那个探针会真的走 TX 分配路径，真板上正是它之后
+**再无任何打印**（挂死）。删掉探针后 `[hw]/[do]/[rx]` 全部正常。
+⇒ 探针只在"池子是空"的时候安全，属于自欺欺人，已删除。
+
+### §1756 `hal_mac_is_dma_enable()` 把 `wDev_ProcessFiq` 的 MAC 分支整个短路
+
+反汇编 `wDev_ProcessFiq`（0x420221cc，/tmp/dis-elf.txt 第 29552 行起）：
+
+```
+callx8 hal_mac_is_dma_enable      ; 读 0x60035128
+bnez   a10, .skip_mac            ; **非 0 ⇒ 不读 MAC 事件寄存器**
+call8  hal_mac_interrupt_get_event ; 0x60033c3c
+...
+```
+
+真板 `0x60035128 = 0x001fe000`（非 0）⇒ 库的 ISR **从来不读 MAC 事件**，
+所以 `ev=0` 是"库根本没看"，不是"没事件"。这个函数在 ROM 里
+（0x40005904 只是跳板），库用 `l32r+callx8` 直接跳 ⇒ **无法 wrap**（§1750）。
+
+于是 `s3_wifi_isr_poll()`（flash）里按同一张表自己分派（§1760）：
+`bit15→wdev_process_beacon_filter`、`0x401<<14→lmacProcessRxSucData`、
+`bit7→lmacPostTxComplete`、`bit19→lmacProcessAllTxTimeout`、
+`bit8→lmacProcessCollisions`，清事件写 0x60033c40。
+
+### §1757 MAC 中断线**真的没拉起来**（不是被 intenable 挡住）
+
+- `[setintr] src=2 num=0` → `src=0 num=0`（MAC/PWR 都映射到 CPU int 0，
+  S3 的 `ETS_WMAC_INUM = 0`，见 IDF `soc/esp32s3/include/soc/soc.h:213`）；
+- `[setisr] n=0 fn=4202216c(=wDev_ProcessFiq)`、`[ints_on] mask=1`；
+- 真板 `intenable = 0x41`（bit0 WiFi + bit6 定时器）⇒ **bit0 是开着的**；
+- 真板 `interrupt`(ipend) = `0x18000`（bit15/16），**bit0 恒 0**；
+- 同一时刻 `0x60033c3c = 0x01004020`（bit14 RX_SUCCESS 已置）。
+⇒ MAC 的事件位亮着，但中断输出脚是低的。`[10]`（ISR 里 `ipend&3` 次数）恒 0。
+
+### §1758 RX 描述符环是**建好了的**
+
+真板 dump（0x3fcc8e3c，`g_wifi_heap_mem+9568`）：
+
+```
+desc0: 0xc0108640 0x3fcc9edc 0x3fcc8e48
+desc1: 0xc0108640 0x3fcca53c 0x3fcc8e54
+...
+desc9: 0xc0100640 0x3fccd83c 0x00000000   ← next=0（环尾）
+wDevCtrl = {0x3fcc8e3c, 0x3fcc8ea8, 0x3fcc8e3c}
+0x60033084 = 0x80000000 (RX enable bit31)
+0x60033088 = 0x000c8e3c (= 0x3fcc8e3c & 0xFFFFF)
+0x6003308c = 0x000c8e3c 或 0（rxdscrnext，会变）
+0x60033090 = 0x010c8ea8  (bit24 = 环尾标记)
+```
+
+`mac_rxbuf_init`(0x42023c9c) 只写 `0x60033088 = wDevCtrl[0]`；
+**整个 ELF 里没有任何代码写 `0x6003308c`** ⇒ 那是硬件自己维护的。
+所以 `rxdscrnext=0` 表示 DMA 走到了环尾/停住，不是"没建环"。
+
+### §1759 目前的真实状态（下一次从这里继续）
+
+已通：PHY 校准、`esp_wifi_init_internal`、`[mode]/[mcpre]/[scan_start]`、
+**`[esfsetup] r=0`（EB 池建成）**、`[hw] on/[do] ok/[rx] ok`、
+`wifi_hw_start` 真跑（`g_ic+0x246` 被库改写成 2）、扫描循环 60 轮、
+信道 rfpll 1/6/11 真的在切（`[rfpll] #1..#10 ch=1/6/11`）、
+`esp_wifi_connect_internal` = 0、库 FSM 走到 "Haven't to connect ... now!"。
+
+未通（按因果排序）：
+1. **扫描期一帧都收不到**：`[swp] rx=0`、`num=0`、
+   poll 里 `g_s3_diag[24]`（MAC 事件次数）= 0、`[39]` 无关；
+   `0x60033c3c` 的 bit14 只在**整段流程结束之后**才出现一次。
+2. 库在扫描期**从不 arm osi 定时器**（`[tarm]` 一次都没有），
+   信道驻留靠硬件 TSF/TBTT 事件 —— 而 PWR 事件 `0x60035118` 恒 0
+   （`[swp] pwr=` 是栈垃圾，别信）。
+3. TX 完全静默（`[tx] tx=0`、`probe=0`），probe request 没发出去。
+
+最可疑的新线索：`hal_mac_is_dma_enable()` 非 0 是 **S3 上 MAC DMA 处于
+"large/dma 模式"** 的标志；在这种模式下 RX 完成可能走**另一套**
+（`lmacProcessRxSucData` 由 DMA 完成信号驱动），而那个信号源我们还没找到。
+在真板上值得继续查的寄存器：`0x60035128` 的哪一位、
+`0x60033c34/0x60033c38`（MAC int_ena/status）、`0x60033080`（0x1000000c）。
+另：可以拿 **IDF 自己的 wifi_sta 示例在同一块 S3 上跑**，用 GDB 采同一组
+寄存器做对照（这是最省时间的下一步）。

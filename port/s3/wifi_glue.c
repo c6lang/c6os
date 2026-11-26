@@ -2514,6 +2514,85 @@ void s3_wifi_isr_poll(void)
             s_isr_poll_n++;
         }
     }
+    /* §1760 ★★★★★ **绕开 `hal_mac_is_dma_enable()` 的闸门，自己把 MAC
+     * 事件处理掉。**
+     *
+     * 反汇编 `wDev_ProcessFiq`（0x420221cc，见 /tmp/dis-elf.txt）：
+     *     callx8 hal_mac_is_dma_enable      ; 读 0x60035128
+     *     bnez   a10, +0x20                 ; **非 0 就整段跳过 MAC 事件**
+     *     call8  hal_mac_interrupt_get_event ; 读 0x60033c3c
+     * 真板 `0x60035128 = 0x001fe000`（非 0）⇒ 库的 ISR **从来不读 MAC
+     * 事件寄存器**，RX 帧永远进不了 802.11 层（这正是 `ev=0` 的原因，
+     * 不是中断没到）。而且 `hal_mac_is_dma_enable` 在 ROM 里、库用
+     * `l32r+callx8` 直接跳（§1750），没法 wrap。
+     *
+     * 那就照抄它下面那段分派表（每条分支的目标都已从同一个反汇编读出）：
+     *   bit15          -> wdev_process_beacon_filter
+     *   bit21          -> pp_post(14,1)（异步，略）
+     *   0x401<<14      -> lmacProcessRxSucData        ← **RX 数据帧**
+     *   bit7           -> lmacPostTxComplete
+     *   bit19          -> lmacProcessAllTxTimeout
+     *   bit8           -> lmacProcessCollisions
+     * 事件寄存器是写 1 清零（0x60033c40）。 */
+    {
+        extern volatile u32 g_s3_diag[];
+        volatile u32 *mev = (volatile u32 *)0x60033C3Cu;
+        volatile u32 *mclr = (volatile u32 *)0x60033C40u;
+        u32 ev = *mev;
+        u32 ip_ = 0u;
+        volatile u32 *rxn = (volatile u32 *)0x6003308Cu;
+        u32 rxbase = *(volatile u32 *)0x60033088u;
+
+        /* §1763 ★ 先保证 RX DMA 有当前描述符：真板读到 `rxdscrnext=0`
+         * ⇒ DMA 即使收到帧也写不进内存（没有 RX_SUCCESS 事件）。 */
+        if (*rxn == 0u && rxbase != 0u) {
+            *rxn = rxbase;
+            g_s3_diag[23] = g_s3_diag[23] + 1u;
+        }
+        g_s3_diag[26] = *rxn;
+
+        if (ev != 0u) {
+            g_s3_diag[25] = ev;                       /* 最近一次 MAC 事件 */
+            g_s3_diag[24] = g_s3_diag[24] + 1u;       /* MAC 事件次数 */
+            if ((ev & 0x00008000u) != 0u) {
+                extern void wdev_process_beacon_filter(void);
+                *mclr = 0x00008000u;
+                wdev_process_beacon_filter();
+            }
+            if ((ev & 0x01004000u) != 0u) {
+                extern void lmacProcessRxSucData(void);
+                *mclr = 0x01004000u;
+                lmacProcessRxSucData();
+                g_s3_diag[29] = g_s3_diag[29] + 1u;   /* RX 分派次数 */
+            }
+            if ((ev & 0x00000080u) != 0u) {
+                extern void lmacPostTxComplete(void);
+                *mclr = 0x00000080u;
+                lmacPostTxComplete();
+            }
+            if ((ev & 0x00080000u) != 0u) {
+                extern void lmacProcessAllTxTimeout(void);
+                *mclr = 0x00080000u;
+                lmacProcessAllTxTimeout();
+            }
+            if ((ev & 0x00000100u) != 0u) {
+                extern void lmacProcessCollisions(void);
+                *mclr = 0x00000100u;
+                lmacProcessCollisions();
+            }
+        }
+        /* §1759 把 WiFi 的 CPU 中断号 0 重新使能 —— `s3_timer_irq` 一旦
+         * 看到 MAC 挂起就会屏蔽 bit0，而此前只有扫描/连接循环会再打开。 */
+        {
+            u32 ie_ = 0u;
+            __asm__ __volatile__("rsr %0, intenable" : "=r"(ie_));
+            g_s3_diag[27] = ie_;
+            ie_ |= 1u;
+            __asm__ __volatile__("wsr %0, intenable; rsync" : : "r"(ie_));
+        }
+        __asm__ __volatile__("rsr %0, interrupt" : "=r"(ip_));
+        g_s3_diag[22] = ip_;
+    }
 }
 
 
@@ -3124,6 +3203,73 @@ extern int esp_wifi_set_country(const void *country);
 int s3_wifi_scan(void);         /* 定义在下面（先扫一遍做射频体检） */
 #endif
 
+#ifdef S3_EB_DIAG
+/* §1755 ★★★★★ **EB 池到底死在哪一步（v2）。**
+ *
+ * 已确认（真板 + 反汇编）：
+ *   `esf_buf_alloc_dynamic(desc,size,idx)` 的闸门是 **u16@desc+16（容量）**，
+ *   计数是 **u16@desc+14（已分配）**，`+14 >= +16` 就返回 NULL；
+ *   `esf_buf_setup_static(idx,count,size)` 先把 u16@+10 写 count，再循环
+ *   { alloc_dynamic + recycle }。`recycle` **不会**减少 +14！
+ *   真板实测 desc[8]：type=8、+10=5、+16=**5**；我们手动 static(8,1)/(8,2)
+ *   都成功，static(8,10) 在 +14 到 5 时失败 —— 说明「容量 5」是硬上限。
+ *
+ * v2 目标：把 idx1/8/9/10 的 (容量,已分配,type,a7) 和**重跑 esf_buf_setup**
+ * 的返回值都留下来，一次看清是哪个 idx、哪个字段挡住了。
+ * 结果写 g_s3_diag[12..29]（DRAM，GDB 读；RTC 0x480 会被 idf_shim 日志环踩）。 */
+__attribute__((section(".flash.text")))
+void s3_eb_diag(void)
+{
+    extern unsigned char g_eb_list_desc[];
+    extern int esf_buf_setup(void);
+    extern int esf_buf_setup_static(u32 idx, u32 count, u32 size);
+    volatile u8 *b = (volatile u8 *)(void *)g_eb_list_desc;
+    void *p;
+    u32 i;
+
+    for (i = 1u; i < 11u; i++) { *(volatile u16 *)(void *)(b + i * 20u + 14u) = 0u; }
+    g_s3_diag[12] = 0xEB000005u;
+    /* idx1 */
+    g_s3_diag[13] = (u32)*(volatile u16 *)(void *)(b + 20u + 16u)
+                  | ((u32)*(volatile u16 *)(void *)(b + 20u + 14u) << 16);
+    g_s3_diag[14] = (u32)*(volatile u8 *)(void *)(b + 20u + 8u)
+                  | ((u32)*(volatile u8 *)(void *)(b + 20u + 12u) << 8);
+    /* idx8 */
+    g_s3_diag[15] = (u32)*(volatile u16 *)(void *)(b + 160u + 16u)
+                  | ((u32)*(volatile u16 *)(void *)(b + 160u + 14u) << 16);
+    g_s3_diag[16] = (u32)*(volatile u8 *)(void *)(b + 160u + 8u)
+                  | ((u32)*(volatile u8 *)(void *)(b + 160u + 12u) << 8);
+    /* idx9 */
+    g_s3_diag[17] = (u32)*(volatile u16 *)(void *)(b + 180u + 16u)
+                  | ((u32)*(volatile u16 *)(void *)(b + 180u + 14u) << 16);
+    g_s3_diag[18] = (u32)*(volatile u8 *)(void *)(b + 180u + 8u)
+                  | ((u32)*(volatile u8 *)(void *)(b + 180u + 12u) << 8);
+    /* idx10 */
+    g_s3_diag[19] = (u32)*(volatile u16 *)(void *)(b + 200u + 16u)
+                  | ((u32)*(volatile u16 *)(void *)(b + 200u + 14u) << 16);
+}
+#endif
+
+/* §1764 ★★★★★ **永久修复：`esf_buf_setup` 之前必须把各池的"已分配"计数清零。**
+ *
+ * `esf_buf_setup_static` 的计数（u16@desc+14）只在 `esf_buf_free_static`
+ * （= `esf_buf_setdown`）里清零，**`esf_buf_recycle` 不会减**。库里
+ * init 过程中已经跑过一次 setup（部分成功：idx8 建了 5 个之后失败），
+ * 留下 nonzero 计数；我们再调就必然在 `+14 >= +16` 处直接 NULL ⇒
+ * 永久性的 `[esfsetup] r=257`。真板实证：清零计数后同一次调用返回 **0**。
+ * 这个函数必须在每次 `esf_buf_setup` 之前调用（flash，IRAM 零成本）。 */
+__attribute__((section(".flash.text")))
+void s3_eb_reset_counts(void)
+{
+    extern unsigned char g_eb_list_desc[];
+    volatile u8 *b = (volatile u8 *)(void *)g_eb_list_desc;
+    u32 i;
+
+    for (i = 1u; i < 11u; i++) {
+        *(volatile u16 *)(void *)(b + i * 20u + 14u) = 0u;
+    }
+}
+
 #ifdef S3_WITH_WIFI
 u32 s3_wifi_associate(const char *ssid, const char *pass)
 {
@@ -3316,15 +3462,17 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
                     g_eb_list_desc_ptr = 0;
                 }
 #endif
+                /* ★ 见 §1764：先清零各 EB 池的"已分配"计数，否则 setup 必 0x101。 */
+                { extern void s3_eb_reset_counts(void); s3_eb_reset_counts(); }
+#ifdef S3_EB_DIAG
+                { extern void s3_eb_diag(void); s3_eb_diag(); }
+#endif
                 int rb = esf_buf_setup();
                 s3_ets_printf("[esfsetup] r=%d\n", rb);
-                /* §§1212：验证池子可用性——直接分一个试试。 */
-                {
-                    /* §1565 ★ 反汇编 esf_buf_alloc：第二参必须 1..10（`a3-1 <= 9` 才走分发表），
-                 * 原来传 0 ⇒ 库打印 "invalid type=0"，那是**我们自己制造的噪声**。 */
-                void *eb = esf_buf_alloc(1u, 1u);
-
-                }
+                /* §1757：原来的 `esf_buf_alloc(1,1)` 探针已删掉。
+                 * 池子建起来之后（`r=0`），这个探针会真的走 TX 分配路径，
+                 * 真板上正是它之后不再有任何打印（怀疑在里面挂住）。
+                 * 池子有效性由后面的 `[hw]/[do]/[rx]` 与收包计数验证即可。 */
             }
         }
 #ifdef S3_RXBUF_DIRECT
@@ -4132,6 +4280,11 @@ int s3_wifi_wait_connected(int ms)
     while (waited < ms) {
         { volatile u32 *c = (volatile u32 *)0x50000F40u; c[6] = c[6] + 1u; }
         for (i = 0; i < 96; i++) { ap[i] = 0; }
+#ifdef S3_PUMP_WAIT
+        /* §1762 连接等待期也要泵 MAC 事件（RX_SUCCESS 只在收到帧时置位，
+         * 而这里此前一次 dispatch 都没有 ⇒ 帧永远不被处理）。 */
+        { extern void s3_wifi_isr_poll(void); s3_wifi_isr_poll(); }
+#endif
 #ifdef S3_DRIVE_TOP
         /* §865: 早退判定之前先驱 ISR+timer。之前驱动块在 early-return 之后，
          * sta_get_ap_info 假阳性首轮就 return 1，驱动永远不执行（diag[8]=2）。
@@ -4915,6 +5068,10 @@ void s3_scan_iter(u32 i)
         extern void s3_wifi_isr_dispatch(void);
         u32 ie = 0u;
         g_wifi_isr_pending = 0u;
+        /* §1761 ★ 每轮都跑一遍**我们自己的** MAC 事件泵
+         * （`wDev_ProcessFiq` 被 `hal_mac_is_dma_enable()` 挡住，见 §1760），
+         * 否则 RX_SUCCESS 事件永远没人处理。 */
+        { extern void s3_wifi_isr_poll(void); s3_wifi_isr_poll(); }
         s3_wifi_isr_dispatch();
         __asm__ __volatile__("rsr %0, intenable" : "=r"(ie));
         ie |= 1u;
@@ -5449,7 +5606,17 @@ void s3_fix_ic16(void)
 __attribute__((section(".flash.text")))
 int __wrap_config_is_cache_tx_buf_enabled(void)
 {
+#ifdef S3_CACHETX_OFF
+    /* §1756 ★ 真板 GDB 取证：desc[9]（cache TX 池）的**容量字段 u16@+16 = 0**，
+     * 而 `esf_buf_setup` 从不初始化它；只要 menuconfig 的 +20（count）非 0，
+     * `esf_buf_setup_static(9, count, ...)` 就会在第一次 `alloc_dynamic`
+     * 处因「容量 0」返回 NULL，整个 `esf_buf_setup` 直接 0x101 失败，
+     * RX 池/TX 池全都没建起来 —— 这就是 257 的真凶。
+     * 关掉 cache TX（返回 0）让 setup 整个跳过 idx9。 */
+    return 0;
+#else
     return 1;
+#endif
 }
 
 /* §1703 库到底投递了哪些消息（码环，跨复位 RTC）。 */
@@ -5464,6 +5631,39 @@ void s3_pp_note(u32 code)
 
 u32 g_s3_msg_mode = 0u;
 u32 g_s3_msg_cfg  = 0u;
+
+#ifdef S3_PUMP_EVENTS
+/* §1752 ★★★★★ **连接等待期必须继续抽事件。**
+ *
+ * 真板取证（7588 行那次）：60 轮扫描循环里 `[swp] ev=0`，一次 MAC 事件都
+ * 没有；循环结束后进入库的 `esp_wifi_connect` 重试，**不再有人调
+ * `s3_wifi_isr_dispatch()`**；挂死时 GDB 读 `0x60033c3c = 0x01004020`
+ * = bit14|bit24，正是 `wDev_ProcessFiq` 里 `lmacProcessRxSucData` 的掩码
+ * (`0x401 << 14`) ⇒ MAC 确实收到了帧，只是没人取。
+ *
+ * `__wrap_pp_post` 在 connect 重试期被调用几千次，在这里把事件抽干，
+ * 并每隔一会儿让出一次 CPU（ppTask 优先级 2 一直 READY，被饿死）。
+ * 放 `.flash.text`：IRAM 只多一条 call8。 */
+__attribute__((section(".flash.text")))
+void s3_pump_events(void)
+{
+    static u32 n = 0u;
+    u32 v;
+
+    n = n + 1u;
+    v = n & 7u;
+    if (v == 0u) {
+        extern void s3_wifi_isr_dispatch(void);
+        extern u32 port_in_isr(void);
+        if (port_in_isr() == 0u) { s3_wifi_isr_dispatch(); }
+    }
+    if ((n & 63u) == 0u) {
+        extern void os_task_yield_force(void);
+        extern u32 port_in_isr(void);
+        if (port_in_isr() == 0u) { os_task_yield_force(); }
+    }
+}
+#endif
 
 int __wrap_pp_post(unsigned int ppq, unsigned int data)
 {
@@ -5551,6 +5751,9 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
          * `esp_wifi_scan_start` 用哪个 ppq 不确定，原来只在
          * `S3_TRACE_SCANMSG && ppq==6` 里捕获 ⇒ 一次都没匹配上。 */
         { extern void s3_cap_scan_msg(u32 d); s3_cap_scan_msg(data); }
+#ifdef S3_PUMP_EVENTS
+        { extern void s3_pump_events(void); s3_pump_events(); }
+#endif
         int rr = __real_pp_post(ppq, data);
 #ifdef S3_LOOP_STAGE
         {
