@@ -38911,3 +38911,26 @@ ppTask 的 ioctl 队列**，而那条队列几乎立刻被灌满（5263 次投�
 
 同时可以顺手验证：dump TX 侧（`eb_space`/`pp_sig_cnt`）确认那 4 帧是
 auth 还是 deauth，以及有没有收到 auth response。
+
+### §1842 `S3_QUEUE_SLACK` 之前**根本没编进构建**（队列容量只有 1！）
+
+真板 SDIAG（`0x50000320`）：`item=3fcc11b0 count=1 ticks=1 0xBAD10003`
+⇒ `s3_w2c_queue_put` 在 **count=1** 时就返回 -3（满）——
+说明那条 ioctl 队列的**容量就是 1**。
+
+原因：`osi_wifi_create_queue` 里的扩容代码
+
+```c
+#ifdef S3_QUEUE_SLACK
+    len = len * 2u + 16u;
+#endif
+```
+
+**这个宏从来没在所有构建脚本里定义过**（grep 不到）⇒ 库传什么容量就是什么，
+而 ioctl 队列传的 len=1 ⇒ 一投就满。
+
+本轮打开 `-DS3_QUEUE_SLACK` 后：`pp task q full` 从 **2630 → 1098** 次，
+日志 7094 行，TX 仍然停在 4 帧、仍然关联超时（但队列压力明显下降）。
+
+⇒ 下一轮继续：确认还有哪个队列容量太小（可能是另一个 `_wifi_create_queue`
+调用点），以及 ppTask 消费速率；队列彻底不溢出之后，auth/assoc 才有机会完成。
