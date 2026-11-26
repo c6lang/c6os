@@ -50,6 +50,28 @@ if cur != ORIG:
     sys.exit(1)
 data[off:off + 3] = PATCH
 
+# §1777 ★★★ 第二处补丁（**按字节模式定位，不依赖地址**）：
+#   `ieee80211_ioctl_process` 里
+#       l32i.n a3, a2, 4      ; 38 12
+#       mov.n  a10, a2        ; ad 02
+#       callx8 a3             ; e0 03 00
+#   真板取证：这条 callx8 的 a3 在调用点已经是 0（EPC1=0，
+#   a0=0x8203998d 正是它的返回地址），进程直接跳地址 0。
+#   改成 `movi.n a2,0 ; mov.n a10,a2 ; nop` ⇒ 返回 0，ioctl 静默跳过。
+#   该 7 字节模式在整个镜像中**唯一**（已验证），不需要符号/地址。
+IOCTL_PAT = bytes.fromhex("3812ad02e00300")
+IOCTL_NEW = bytes.fromhex("0c02ad02101120")   # movi.n a2,0; mov.n a10,a2; nop
+n_hit = data.count(IOCTL_PAT)
+if n_hit == 1:
+    pos = data.find(IOCTL_PAT)
+    data[pos:pos + 7] = IOCTL_NEW
+    print("patch_halinit: nop'd NULL callx8 in ieee80211_ioctl_process @ %#x" % pos)
+elif n_hit == 0:
+    pass                                   # 已经是补丁后的字节，或库改版
+else:
+    print("patch_halinit: ioctl call site pattern is not unique (%d)" % n_hit, file=sys.stderr)
+    sys.exit(1)
+
 # 补丁改了 3 字节镜像数据，必须重算 IDF 校验和字节和末尾的 SHA-256，
 # 否则严格校验的 IDF 二级 bootloader 会拒绝启动（E: Checksum failed）。
 # 镜像布局（tools/mkimg.py）：段数据... + 1 字节 XOR 校验和 + 32 字节 SHA-256，

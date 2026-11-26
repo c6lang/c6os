@@ -37872,3 +37872,76 @@ policy 2 → 0x60033034    加/清 bit4/bit8（0x110）、bit16 ...
 3. **让 ppTask 真正跑起来**（`S3_YIELD_IN_*` 系列），因为 TX 队列、扫描 FSM、
    连接状态机都需要它 —— `[tx] tx=0` 说明 probe request 一帧都没发出去。
 4. 只有在 1-3 都排除后才值得去啃 PHY 校准数据（`S3_INJECT_IDF_CAL`）。
+
+### §1773 WPA 回调表 `g_ic+0x1b4` 为 NULL ⇒ 第一处崩溃（已修）
+
+崩溃现场 EPC1 落在 `sta_is_wpa3_enabled` 的 `l32i a9, a8, 72`，
+**EXCVADDR = 0x48 = 0 + 72** ⇒ `a8 = *(g_ic+0x1b4) = 0`。
+这个字段是 **WPA 回调表**（`esp_wifi_register_wpa_cb_internal` 写的，
+IDF 里由 wpa_supplicant 注册）。我们裸内核没人注册它。
+
+修法（`S3_WPA_CB_DUMMY`）：
+- 从**我们自己的 WiFi 堆尾部**划 128 字节当表（`S3_WIFI_CB_RESERVE`，
+  堆的有效大小相应减 128，DRAM 零新增；放 `.rodata` 会被链接脚本塞进 IRAM，
+  实测 `region IRAM overflowed by 676 bytes`）；
+- 表里只有 +4 槽位填一个返回 0 的空函数（`wifi_station_stop` 会 `callx8` 它），
+  其余全 0（`sta_is_wpa3_enabled` 读到 +72/+76 为 0 直接返回 0）；
+- 库会在 init/收尾里调 `esp_wifi_unregister_wpa_cb_internal` 把字段清 0，
+  所以 `s3_wifi_isr_poll()` 每次都补一次（`s3_wpa_cb_install`）。
+
+真板效果：日志第一次走到 `WPA3 Disabled for station, disabling wpa3
+compatible mode`，越过原来必崩的那条。
+
+### §1774 第二处崩溃：`ieee80211_ioctl_process` 里 `callx8` 到地址 0
+
+修完 §1773 后现场变成：
+
+```
+EPC1 = 0, EXCVADDR = 0, a0 = 0x8203998d（= 0x4203998d，CALLINC=2）
+```
+
+0x4203998d 正好是 `ieee80211_ioctl_process` 里 `callx8 a3`（0x4203998a）的
+返回地址 ⇒ `a3 = *(msg+4)` 在调用点是 0（函数入口处那次 NULL 检查居然通过了）。
+先用 bin 补丁把这条 `callx8` 改成 `movi.n a2,0; mov.n a10,a2; nop`
+（**按 7 字节模式 `3812ad02e00300` 定位，镜像内唯一**，不依赖地址），
+效果：不再跳 0，但流程紧接着在后面又一次崩（见 §1779）。
+
+### §1779 第三处崩溃：`pm_wake_done` / 窗口溢出链
+
+补丁后现场：
+
+```
+EXCCAUSE = 1 (Syscall，很可能是上一次 syscall 的残留)
+EPC1     = 0x420399bf   （= `l8ui a8,a2,1`，本地实测字节与 ELF 一致）
+DEPC     = 0x40379c50   （= `s3_trap` 的第一条 `entry`）
+a0       = 0x4038238c / 0x40382440（IRAM 返回地址）
+a1 = 0x3fcc5200/0x3fcc5220（合法 DRAM 栈），WB=4，WS=0x14
+```
+
+即：**第一次异常进了 `s3_trap`，而 `s3_trap` 自己的 `entry` 又异常**
+（双重异常 ⇒ `_vec_default` 停机）。`s3_trap` 的 RTC 现场（0x50000140，
+魔数 `0x54524150`）**没有写成功** ⇒ 它在 entry 就死了。
+`s3_trap` 前面那条指令是 `call8 pm_wake_done`（0x420399bc），
+这条 PM 调用之后就开始出问题；结合 §1777（`pm_wake_up` 之后 msg+4 被清 0），
+**PM 模块（pm_attach/pm_wake_*）在这套窗口/spill 实现下不可用**是最可疑的方向。
+`-DS3_PM_ATTACH -DS3_PMOFF_FORCE` 本来就在构建里，下一步要么彻底不 attach，
+要么把 `pm_wake_done` 也按字节模式 NOP 掉。
+
+### §1780 本轮跑到的状态与开关集
+
+可复现开关（`EXTRA`）：
+
+```
+-DS3_NO_SWITCH_GUARDS -DS3_PUMP_EVENTS -DS3_DRAIN_AFTER_START -DS3_HW_START_DIRECT
+-DS3_ADVANCE_NOYIELD -DS3_WIFI_ISR_POLL -DS3_PUMP_WAIT -DS3_REAL_DWELL
+-DS3_NVS_OFF -DS3_WPA_CB_DUMMY -DS3_DROP_IOCTL -DS3_NO_SCAN_APNUM
+```
+
+（`S3_DROP_IOCTL` 实测**无效**：计数器 `g_s3_diag[15]` 恒 0，
+那条 ioctl 消息不经过 `__wrap_pp_post`；`S3_NO_SCAN_APNUM` 也一样崩，
+说明崩溃不在 `esp_wifi_scan_get_ap_num` 本身的路径上。）
+
+真板最终状态：**仍然在扫描循环前几轮崩**（0.7~1.4s），
+`g_s3_diag[24]`（MAC 事件次数）恒 0、`rxdscrnext` 不动。
+`-DS3_WPA_CB_DUMMY` + bin 补丁是**净进步**（多活了 2 个崩溃点），
+下一步按 §1779 处理 PM/窗口溢出。

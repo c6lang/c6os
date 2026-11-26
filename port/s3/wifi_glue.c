@@ -439,7 +439,10 @@ static u32 glue_ret0(void)
  * 48KB 是"能装下库"与"给主栈留够"之间的折中。 */
 static u32 g_wifi_heap_mem[14336];      /* §1626 56KB->96KB：_bss_end 与 DRAM 顶之间还有约 91KB 空闲 */
 #define S3_WIFI_HEAP_BASE ((u32)g_wifi_heap_mem)
-#define S3_WIFI_HEAP_SIZE ((u32)sizeof(g_wifi_heap_mem))
+/* §1773：**最后 128 字节留给 WPA 回调表**（见 s3_wpa_cb_install），
+ * 这样表不需要新的 BSS（DRAM 已零余量），也不占 IRAM。 */
+#define S3_WIFI_CB_RESERVE 128u
+#define S3_WIFI_HEAP_SIZE ((u32)sizeof(g_wifi_heap_mem) - S3_WIFI_CB_RESERVE)
 
 /* 自包含的分配器：块头 16 字节 { magic, size, used, next }，首次适配 + 释放合并。
  * 不依赖 kernel/heap.c6（它在 S3_LEAN=1 下不参与链接）。 */
@@ -2446,6 +2449,43 @@ void s3_prep_desc_cnt(void)
 
 /* §1643 flash 助手：init 之前手工预填 g_wifi_menuconfig（映射见调用点注释） */
 __attribute__((section(".flash.text")))
+#ifdef S3_WPA_CB_DUMMY
+/* §1773 ★★★★★ **给库一张"WPA 回调表"，避免 NULL 解引用崩溃。**
+ *
+ * 真板崩溃现场（§1767）最终定位到指令 `l32i a9, a8, 72`，a8 来自
+ * `*(g_ic+0x1b4)`（WPA 回调表指针，由 IDF 的 wpa_supplicant 调用
+ * `esp_wifi_register_wpa_cb_internal` 注册）。我们是裸内核，没有任何
+ * 代码去注册它 ⇒ 该指针为 0 ⇒ 库在 `sta_is_wpa3_enabled` 里读
+ * `0+72 = 0x48` 立刻异常（EXCVADDR 正好是 0x48）。
+ *
+ * 这里塞一张**只读表**：+4（`wifi_station_stop` 会 callx8 它）指向一个
+ * 返回 0 的空函数，其余槽位全 0（`sta_is_wpa3_enabled` 读到 +72/+76
+ * 为 0 就直接 return 0，不会再往下走）。表放 flash（.rodata），
+ * DRAM/BSS 零成本。 */
+__attribute__((section(".flash.text")))
+static int s3_wpa_cb_ret0(void) { return 0; }
+
+/* 表本身用**我们自己的 WiFi 堆**分配（flash 里的 const 会被链接脚本塞进 IRAM，
+ * 真板直接 `region IRAM overflowed by 676 bytes`）。24 个字 = 96 字节，
+ * 覆盖到 +92，足够 +4/+72/+76 这几个被用到的槽位。 */
+__attribute__((section(".flash.text")))
+void s3_wpa_cb_install(void)
+{
+    extern unsigned char g_ic[];
+    extern u32 g_wifi_heap_mem[];
+    u32 *tbl = (u32 *)(void *)((u8 *)g_wifi_heap_mem
+                               + sizeof(g_wifi_heap_mem) - S3_WIFI_CB_RESERVE);
+    u32 k;
+
+    if (g_ic == 0) { return; }
+    if (*(volatile u32 *)(void *)(g_ic + 0x1b4u) != 0u) { return; }
+    for (k = 0u; k < (S3_WIFI_CB_RESERVE / 4u); k++) { tbl[k] = 0u; }
+    tbl[1] = (u32)(void *)&s3_wpa_cb_ret0;     /* +4：唯一会被直接 callx8 的槽位 */
+    *(volatile u32 *)(void *)(g_ic + 0x1b4u) = (u32)(void *)tbl;
+}
+#endif
+
+__attribute__((section(".flash.text")))
 void s3_prefill_menuconfig(void)
 {
     extern u32 g_wifi_cfg_blob[];
@@ -2508,6 +2548,12 @@ __attribute__((section(".flash.text")))
 void s3_wifi_isr_poll(void)
 {
     int i;
+#ifdef S3_WPA_CB_DUMMY
+    /* §1774 库会在 init/收尾里调 `esp_wifi_unregister_wpa_cb_internal`
+     * 把 `g_ic+0x1b4` 清 0（真板实测 install 之后又被清掉，随后
+     * `sta_is_wpa3_enabled` 读 0+72=0x48 崩）。每次泵都补一次。 */
+    { extern void s3_wpa_cb_install(void); s3_wpa_cb_install(); }
+#endif
     for (i = 0; i < 4; i++) {
         if (s_wifi_isr_fn[i] != 0) {
             s_wifi_isr_fn[i](s_wifi_isr_arg[i]);
@@ -3530,17 +3576,8 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
 #endif
         }
         rs = wifi_start_process();
-        { extern unsigned char g_wifi_menuconfig[];
-          /* §1602 ★ 反汇编 `wifi_lmac_init`：它从 **`*(void**)g_wifi_menuconfig`**
-           * 指向的结构里读配置（+0/+8/+12...），从不看我们传的 cfg。
-           * 这里打印这个指针的运行时值 —— 若为 0，就说明
-           * `esp_wifi_init_internal` 根本没把它建起来。 */
-          { extern u32 g_wifi_cfg_blob[];
-            { extern volatile u32 g_s3_diag[];
-              s3_ets_printf("[direct] init=%d irq=%u state=%u\n",
-                            ri, (unsigned)g_s3_diag[8],
-                            (unsigned)*(volatile u8 *)(void *)(g_ic + 0x1E9)); } }
-        }
+        /* §1777 `[direct] init/irq/state` 打印已删（诊断结论已定），
+         * 腾出的 IRAM 用来放 `S3_DROP_IOCTL` 的消息过滤。 */
     }   /* ← §1604 补回被前面编辑吃掉的一个闭合括号（初始化块） */
     r4 = esp_wifi_start();
     s3_ets_printf("[wifi] start=%d\n", r4);
@@ -4177,7 +4214,12 @@ int s3_wifi_scan(void)
             if (i < 40u) { (void)s3_wrap_timer_func(0); }
         }
 #endif
+#ifndef S3_NO_SCAN_APNUM
+        /* §1778 这一调用会把库的 connect/ioctl 状态机拉起来跑，真板在它内部
+         * （`ieee80211_ioctl_process` 的 callx8）崩掉。测 RX 时先禁掉它，
+         * 只看"驻留期间 MAC 到底会不会产生事件"。 */
         r = esp_wifi_scan_get_ap_num(&num);
+#endif
         if (i % 10u == 0u) {
             {
                 volatile u32 *bd = (volatile u32 *)0x50000370u;
@@ -4578,6 +4620,9 @@ u32 s3_wifi_bringup(void)
      * 关掉打印只会让 init 跑得更快。 */
     g_dbg_sync = 0u;
     s3_wifi_osi_init();
+#ifdef S3_WPA_CB_DUMMY
+    { extern void s3_wpa_cb_install(void); s3_wpa_cb_install(); }
+#endif
     s3_ets_printf("B1 slot13=%08x slot18=%08x magic=%08x ver=%08x\n",
                (u32)(void *)g_wifi_osi_funcs._semphr_create,
                (u32)(void *)g_wifi_osi_funcs._mutex_create,
@@ -5722,6 +5767,23 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
         *(volatile u32 *)(void *)(data + 4u) == 0x4203bd44u) {
         S3_MSG_START = data;
     }
+#ifdef S3_DROP_IOCTL
+    /* §1776 ★★★ **丢掉 ioctl 消息。**
+     * 真板崩溃链（§1767/§1773/§1774 之后仍然存在）：
+     *   `ieee80211_ioctl_process` 里 `l32i a3,msg+4`（非 0，已过 NULL 检查）
+     *   → 中间 `call8 pm_wake_up`（已用 bin 补丁 NOP 掉，无效）
+     *   → 再到 `callx8 a3` 时 a3 已经是 0 ⇒ 跳地址 0（EPC1=0、
+     *   a0=0x8203998d 正好是那条 callx8 的返回地址）。
+     * 这个 ioctl 我们的流程根本用不到，直接在投递处丢弃，
+     * 让它不再进 ppTask。 */
+    if (data != 0u) {
+        extern void ieee80211_ioctl_process(void);
+        if (*(volatile u32 *)(void *)(data + 4u) == (u32)(void *)&ieee80211_ioctl_process) {
+            g_s3_diag[15] = g_s3_diag[15] + 1u;
+            return 0;
+        }
+    }
+#endif
     if (ppq == 6u && data != 0u) {
         u32 c0 = *(volatile u32 *)(void *)data;
         { extern void s3_pp_note(u32 code); s3_pp_note(c0); }
