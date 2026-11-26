@@ -4104,12 +4104,13 @@ static int s3_ring_match(u32 want_ch, const char *needle, u32 slot)
             if ((t - tp) >= (240000u * 2u)) { tp = t; s3_wifi_isr_poll(); }
         }
     }
-    { extern volatile u32 wDevCtrl[];
-      d = wDevCtrl[0];
-      if (d < 0x3fc80000u || d >= 0x3fcf0000u) {
-          d = 0x3fc00000u | (*(volatile u32 *)0x60033088u & 0xFFFFFu);
-      }
-    }
+    /* §1808 真板实测：`0x60033088` 才是 RX 环基址的正确来源
+     * （`wDevCtrl` 这个符号在当前链接里指向的是 ROM 的指针变量，
+     *  解引用得到 0x3fcae590 = ieee80211_ethbroadcast，不是环）。
+     * 用之前先校验 desc->next == desc+12。 */
+    d = 0x3fc00000u | (*(volatile u32 *)0x60033088u & 0xFFFFFu);
+    if (d < 0x3fc80000u || d >= 0x3fcf0000u) { return 0; }
+    if (*(volatile u32 *)(void *)(d + 8u) != (d + 12u)) { return 0; }
     for (k = 0u; k < 10u; k++) {
         u32 buf = *(volatile u32 *)(void *)(d + 4u);
         if (buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
@@ -4141,8 +4142,7 @@ int s3_find_ap(void)
     /* §1807 自检：记录此刻 RX 环首描述符与缓冲前 16 字节，
      * 用来判断"是没收到帧"还是"收到了但搜索没命中"。 */
     {
-        extern volatile u32 wDevCtrl[];
-        u32 d0 = wDevCtrl[0];
+        u32 d0 = 0x3fc00000u | (*(volatile u32 *)0x60033088u & 0xFFFFFu);
         u32 b0 = *(volatile u32 *)(void *)(d0 + 4u);
         dg[4] = d0;
         dg[5] = *(volatile u32 *)(void *)d0;
@@ -4170,9 +4170,6 @@ int s3_wifi_scan(void)
     *(volatile u8 *)0x3fcbbc9cu = 1u;
 #endif
 
-#ifdef S3_FIND_AP
-    { extern int s3_find_ap(void); (void)s3_find_ap(); }
-#endif
     for (i = 0; i < 64; i++) { cfg[i] = 0; }
     for (i = 0; i < 256; i++) { rec[i] = 0; }
 #ifdef S3_SSID_SCAN
@@ -4283,7 +4280,18 @@ int s3_wifi_scan(void)
     }
 #else
     { S3_ST(10u); }
+#ifdef S3_BLOCK_SCAN
+    /* §1808 ★★★★★ **走 IDF 的标准阻塞扫描**。
+     *
+     * 之前的 60 轮手写循环是"ppTask 从不运行"的绕道。现在崩溃真凶
+     * （NULL ioctl 消息）已经修掉，可以先试真正的同步路径：
+     * `esp_wifi_scan_start(cfg, 1)` 会 block 在我们自己的 `_semphr_take`
+     * 上，内核切到 ppTask，由它把扫描消息处理完、扫完再给信号量。
+     * 这样扫描结果是**库自己**的完整表，`esp_wifi_connect` 才有 BSS 可查。 */
+    r = esp_wifi_scan_start((const void *)cfg, 1);
+#else
     r = esp_wifi_scan_start((const void *)cfg, 0);
+#endif
 #endif
     /* §1613 ★★★★★ 库日志实测：
      *   `Reset scan defaults in ms : min,max,passive,chan_dwell :(0,0,0,0)`
@@ -4352,6 +4360,7 @@ int s3_wifi_scan(void)
 #endif
     }
     { S3_ST(14u); }
+#ifndef S3_BLOCK_SCAN
     for (i = 0; i < 60; i++) {
         { extern void s3_scan_iter(u32 i); s3_scan_iter((u32)i); }   /* §§1486 */
 
@@ -4442,6 +4451,7 @@ int s3_wifi_scan(void)
 #endif
         }
     }
+#endif  /* !S3_BLOCK_SCAN */
 #ifndef S3_NO_SCAN_NUM
 #ifndef S3_NO_SCAN_NUM
     s3_ets_printf("[wifi] scan_get_ap_num=%d num=%u\n", r, (unsigned)num);
@@ -5373,6 +5383,23 @@ void s3_scan_iter(u32 i)
 #endif
 #endif
     c[13] = 3u;
+#ifdef S3_CONNECT_IN_LOOP
+    /* §1809 ★★★ **在扫描表还在的时候发起 connect。**
+     *
+     * 真板实测：扫描循环里 `num` 能到 322，但循环一结束再读
+     * `esp_wifi_scan_get_ap_num` 就是 0（扫描完成时库把结果表清掉了），
+     * 于是 `esp_wifi_connect` 只能报
+     * `failed to get bss for bssid=0:0:0:0:0:0`。
+     * 修法：在第 50 轮（表里已经有 300 多条、而且还在持续收帧）
+     * 直接调 `esp_wifi_connect_internal()` —— 它按配置的 SSID 在
+     * **当前**表里查 BSS，然后发 auth。之后的 auth/assoc 交给
+     * 剩余的轮次继续收。只调一次。 */
+    if (i == 50u) {
+        extern int esp_wifi_connect_internal(void);
+        int cr = esp_wifi_connect_internal();
+        s3_ets_printf("[cone] r=%d\n", cr);
+    }
+#endif
 #ifdef S3_APNUM_FLASH
     /* §1794 ★ 把 `esp_wifi_scan_get_ap_num` 挪到 **flash** 里调，
      * 结果写进 `g_s3_diag[34]`，IRAM 循环只读这个槽（省 IRAM 40 字节）。
@@ -5401,6 +5428,18 @@ void s3_scan_iter(u32 i)
 #endif
     { extern void s3_timer_sweep(void); s3_timer_sweep(); }
     c[13] = 4u;
+#ifdef S3_RF_SWEEP_ONLY
+    /* §1810 只调 RF PLL（不动库的 chm 状态），在定时器分发之后、
+     * 驻留之前把射频挪到下一条信道。库的扫描本来就不会换信道
+     * （`chan<0,0>`、`g_rfpll_n` 恒 10），不这样目标 AP 永远看不到。 */
+    {
+        extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
+        u32 ch = 1u + (i % 13u);
+        (void)__real_set_channel_rfpll_freq(ch);
+        g_s3_diag[11] = ch;                 /* 当前信道（诊断） */
+        g_s3_diag[9] = g_s3_diag[9];        /* 占位，保持顺序 */
+    }
+#endif
 #ifdef S3_CHAN_SWEEP
     /* §1800 ★ 自己把信道扫全 1..13（库只给了 1/6/11），而且必须在
      * **库的定时器分发之后**设，否则扫描 FSM 立刻把信道改回去。

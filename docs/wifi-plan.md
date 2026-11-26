@@ -38364,3 +38364,43 @@ SSID tag(0x00)+len+字符串一眼可见。本轮就是靠它确认
 
 ⇒ **需要现场确认**：`weforpay.com` 是否 2.4GHz、SSID 是否就是这个名字、
 是否真的开着。ESP32-S3 只支持 2.4GHz，5GHz 热点永远扫不到。
+
+### §1810 只换 RF PLL 的信道扫描（`S3_RF_SWEEP_ONLY`）——稳定且真扫全信道
+
+在 `s3_scan_iter` 里、库定时器分发**之后**、驻留**之前**，只调
+`__real_set_channel_rfpll_freq(1 + i%13)`（**不碰**库的 chm 状态、
+不调 `wifi_set_channel_process`）：
+
+- 真板不再复位（7630 行满跑）✓
+- RX 环里开始出现不同信道的 AP（`410` / `DELONG17B_Wi-Fi5` /
+  `CMCC-ftCS` / `CMCC-PPM` / `AMTY` / `411D` …），说明射频真的在换信道 ✓
+- 库的 `num` 仍然是 300+（它把各信道收到的 AP 都记进表里）
+
+### §1811 ★ 目标 AP 仍然不见 —— 高度怀疑是 **5GHz**
+
+扫全 1..13 信道、RX 链路正常的前提下，对整片 DRAM 做了三种大小写搜索：
+
+| 模式 | 命中位置 |
+|---|---|
+| `wefor` | 0x3fca0475/7e（端口字符串）、`cfg$3` 里的 SSID 副本 |
+| `forpay` | 0x3fca0477/80、`cfg$3+2`/`cfg$3+34` |
+| `ForPay` | 无 |
+
+⇒ 收到的所有帧里**从来没有**这个 SSID。而现场（用户手机）能看到它且信号最强
+⇒ 极可能是 **5GHz-only**（或 2.4G 关了）。**ESP32-S3 只有 2.4GHz**，
+这种热点永远扫不到，必须让热点开 2.4GHz 或换一个 2.4G AP。
+
+### §1812 当前最佳构型（7624~7630 行、扫描 300+、TX/RX 全通）
+
+```
+-DS3_NO_SWITCH_GUARDS -DS3_PUMP_EVENTS -DS3_DRAIN_AFTER_START -DS3_HW_START_DIRECT
+-DS3_ADVANCE_NOYIELD -DS3_WIFI_ISR_POLL -DS3_PUMP_WAIT -DS3_REAL_DWELL
+-DS3_NVS_OFF -DS3_WPA_CB_DUMMY -DS3_DROP_IOCTL -DS3_NO_SCAN_APNUM
+-DS3_SNIFFER -DS3_SNIFFER_NORMAL -DS3_XTAL_HZ=240000000
+-DS3_APNUM_FLASH -DS3_DIRECT_SCAN_CALL -DS3_IOCTL_GUARD
+-DS3_CONNECT_IN_LOOP -DS3_RF_SWEEP_ONLY
+```
+
+`S3_CONNECT_IN_LOOP`：在扫描第 50 轮（表里 300+ 条、结果还没被清）调
+`esp_wifi_connect_internal()`，真板返回 0，但 TX 仍然只有 1 个 probe
+（`tx=1` 不涨）⇒ 连接请求被异步投给 ppTask，而 ppTask 的处理还需要继续挖。
