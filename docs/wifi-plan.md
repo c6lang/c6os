@@ -39236,3 +39236,40 @@ esptool read-flash 0x9000 0x6000 /tmp/nvs.bin
 
 ⇒ 没有可靠的 NVS blob 定位方法之前，**不要替换 `port/s3/idf_cal.h`**
 （现有的注入能让 PHY 起来、RX 收到大把 AP，换错了会直接聋）。
+
+### §1862 ★★★★★ 目标 AP 的信标实测（IDF promiscuous 抓包）
+
+在 IDF 的 scan 示例里加了一个 promiscuous 回调（只匹配 beacon + SSID 含
+"weforpay.com"），真板 2.5 秒抓到的结果：
+
+```
+I (3105) SNIF: WEFOR len=**342** rssi=-53 rate=0 sigmode=0 mcs=0 bw=0 ch=6
+... 每 100 ms 一条，连续 25 条，RSSI -52 ~ -54
+```
+
+**关键**：`len = 342` —— 这个 AP 的信标**特别大**（我们平时在 RX 环里看到的
+信标都是 176~236 字节，比如 410=232、CMCC-ftCS=184、CMCC-dGXx=176）。
+
+我们的端口在多次（≥6 次、不同时刻）RX 环 dump 里**一次都没出现它**，
+而其它 AP 稳定出现。
+
+⇒ 下一轮重点：**为什么 342 字节的管理帧进不了我们的 RX 环**：
+1. 检查 RX 块/描述符的 **缓冲大小** 是否 ≥ 342+（`wDev_Rxbuf_Init` 每个块
+   3×4KB，理论上够，但要确认描述符里的 buffer 长度字段）；
+2. 检查 `rx_mgmt_buf_num`/`rx_mgmt_buf_type`（我们 config 里这两个值是多少）；
+3. 用 IDF 抓同一时段的 176~236 字节信标做对照（它都能收到 ⇒ 不是信道问题）。
+
+### §1863 ★★★ PHY 校准数据**已确认与真板 NVS 一致**（排除校准问题）
+
+从板上 NVS 分区（`esptool read-flash 0x9000 0x6000`）里按 NVS 条目结构解析：
+
+```
+0x1700: 条目头 span=61，key="cal_data"
+0x1720: blob 起点 = **c7 02 00 00 | cc 8d a2 ec 99 c4 | ...**
+        （版本 0x2c7、MAC 正确、非零 469 字节 / 1904）
+```
+
+和 `port/s3/idf_cal.h` 里我们注入的 `s3_idf_payload`（469 字节、134~136 段）
+**逐字节一致** ⇒ 校准数据没有陈旧/缺失，PHY 校准**不是**收不到该 AP 的原因。
+
+（顺带确认 `s3_idf_payload` 在 **DRAM** 0x3fcad48c，不占 IRAM。）
