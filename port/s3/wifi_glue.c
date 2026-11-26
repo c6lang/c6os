@@ -4465,8 +4465,10 @@ int s3_wifi_scan(void)
     {
         extern int s3_buf_has(u32 buf, const char *needle);
         u32 d = 0x3fc00000u | (*(volatile u32 *)0x60033088u & 0xFFFFFu);
-        if (d >= 0x3fc80000u && d < 0x3fcf0000u
-            && *(volatile u32 *)(void *)(d + 8u) == (d + 12u)) {
+        /* §1826 不要校验 `next == d+12`：`0x60033088` 指向的可能是
+         * **环尾**描述符（它的 next 是 0 或回绕），校验会直接放弃搜索。
+         * 只要地址在 DRAM 里就搜，next 合法才继续走。 */
+        if (d >= 0x3fc80000u && d < 0x3fcf0000u) {
             u32 k;
             for (k = 0u; k < 10u; k++) {
                 u32 buf = *(volatile u32 *)(void *)(d + 4u);
@@ -4479,7 +4481,9 @@ int s3_wifi_scan(void)
                     /* §1825 对照自检：同一个搜索函数去找一个**确定收得到**的
                      * 字符串（真板 RX 环 dump 里常见 "CMCC"）。它能命中而
                      * "wefor" 不命中 ⇒ 才说明"确实没收到 weforpay"。 */
-                    if (s3_buf_has(buf, "CMCC") != 0) { g_s3_diag[37] = 1u; }
+                    if (s3_buf_has(buf, "\336\255\276\357") != 0) { g_s3_diag[37] = 1u; }
+                    g_s3_diag[36] = g_s3_diag[36] + 1u;   /* 搜过的描述符数 */
+                    if (s3_buf_has(buf, "CMCC") != 0) { g_s3_diag[35] = 1u; }
                 }
                 d = *(volatile u32 *)(void *)(d + 8u);
                 if (d < 0x3fc80000u || d >= 0x3fcf0000u) { break; }
