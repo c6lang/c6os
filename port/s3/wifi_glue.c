@@ -2543,6 +2543,10 @@ void s3_wifi_isr_poll(void)
         volatile u32 *rxn = (volatile u32 *)0x6003308Cu;
         u32 rxbase = *(volatile u32 *)0x60033088u;
 
+        /* §1765 实验记录：`0x60035128` **可写**（写 0 后读回 0），
+         * 但把 `hal_mac_is_dma_enable()` 清零后 `wDev_ProcessFiq` 虽然会去读
+         * MAC 事件，真板仍然一帧都收不到（`[24]=0`）⇒ 它不是收包链的闸门，
+         * 已回退（避免把 MAC DMA 状态改坏）。 */
         /* §1763 ★ 先保证 RX DMA 有当前描述符：真板读到 `rxdscrnext=0`
          * ⇒ DMA 即使收到帧也写不进内存（没有 RX_SUCCESS 事件）。 */
         if (*rxn == 0u && rxbase != 0u) {

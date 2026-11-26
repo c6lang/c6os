@@ -37714,3 +37714,38 @@ wDevCtrl = {0x3fcc8e3c, 0x3fcc8ea8, 0x3fcc8e3c}
 `0x60033c34/0x60033c38`（MAC int_ena/status）、`0x60033080`（0x1000000c）。
 另：可以拿 **IDF 自己的 wifi_sta 示例在同一块 S3 上跑**，用 GDB 采同一组
 寄存器做对照（这是最省时间的下一步）。
+
+### §1760 自派发泵的代码位置 + 本轮可复现的开关集
+
+`port/s3/wifi_glue.c`：
+
+- `s3_eb_reset_counts()`（**无条件调用**，flash）：清零 idx1..10 的 `u16@+14`。
+- `s3_wifi_isr_poll()`（flash，由 `s3_delay_advance` 每 10 tick 调一次）：
+  1. 调库装的 4 个 ISR（fn[0] = `wDev_ProcessFiq`）；
+  2. 若 `rxdscrnext(0x6003308c)==0` 且 base 非 0，写 `rxdscrnext=base`（重新武装）；
+  3. 读 `0x60033c3c` 自己分派 MAC 事件（`bit15`/`0x401<<14`/`bit7`/`bit19`/`bit8`），
+     写 `0x60033c40` 清事件；
+  4. 把 `intenable` bit0（WiFi）重新打开。
+  诊断槽：`g_s3_diag[21]=last rxdscrnext`、`[23]=武装次数`、`[24]=MAC 事件次数`、
+  `[25]=最近事件`、`[26]=最近 rxdscrnext`、`[27]=intenable`、`[29]=RX 分派次数`。
+- `s3_scan_iter()` 每轮调一次 `s3_wifi_isr_poll()`。
+- `s3_wifi_wait_connected()` 每轮调一次（`S3_PUMP_WAIT`）。
+
+真板可复现的构建开关（`tools/build-wifi.sh` 的 `EXTRA` 部分）：
+
+```
+-DS3_NO_SWITCH_GUARDS -DS3_PUMP_EVENTS -DS3_DRAIN_AFTER_START -DS3_HW_START_DIRECT
+-DS3_ADVANCE_NOYIELD -DS3_WIFI_ISR_POLL -DS3_PUMP_WAIT
+```
+
+（`-DS3_EB_DIAG` 可选：只在 flash 里 dump 一次 idx1/8/9/10 的
+cap/count/type/+12 到 `g_s3_diag[12..20]`，不改变控制流。）
+本轮验证到的最好状态：`[esfsetup] r=0` → `[hw] on` → `[do] ok` → `[rx] ok`
+→ 60 轮 `[scand]`（num 恒 0）→ `[wifi] connect=0` → 库打
+"Haven't to connect to a suitable AP now!"。745 行。
+
+### §1765 `0x60035128` 可写但无用（已回退）
+
+写 0 后读回 0（说明不是只读状态），`wDev_ProcessFiq` 从此会读 MAC 事件，
+但真板 `[24]`（MAC 事件次数）仍恒 0、`num` 仍 0 ⇒ 它不是收包链的闸门。
+已删除该写入，避免把 MAC DMA 状态改坏。
