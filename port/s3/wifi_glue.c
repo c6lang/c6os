@@ -4075,6 +4075,13 @@ void s3_set_scan_params(void *buf)
          *   +0  active_min   +4  active_max   +8  passive   +12 home_dwell(u8)
          * 之前按 u16 打包（100|150<<16）⇒ 库把 active_min 读成 0x00960064 之外的
          * 组合，实际打印一直是 0。这里改成 32 位。 */
+        /* §1834 ★★★★★ **channel 在 msg+8**（反汇编
+         * `wifi_set_scan_params_process` 第一句 `l8ui a3, a2, 8`）。
+         * 之前这里一直是 0 ⇒ 库的扫描永远 `channel=0`（信道列表为空、
+         * 从不换信道，真板 `perform scan: chan<0,0>`）。
+         * 真板+IDF 对照已证明目标 AP 就在 **6 信道**（-52dBm），锁死它。 */
+        msg[8] = 6u;                         /* channel = 6 */
+        msg[9] = 0u;                         /* secondary = none */
         *(u32 *)(void *)(msg + 20) = 100u;   /* active_min  */
         *(u32 *)(void *)(msg + 24) = 150u;   /* active_max  */
         *(u32 *)(void *)(msg + 28) = 500u;   /* passive     */
@@ -4308,14 +4315,8 @@ int s3_wifi_scan(void)
      * `esp_wifi_scan_start()` **之前**调用，否则对本次扫描无效
      * （§1613 就是错放在后面 ⇒ 扫描仍按驻留 0 跑）。 */
     { extern void s3_set_scan_params(void *buf); s3_set_scan_params(cfg); }
-#ifdef S3_LOCK_CH6_MSG
-    /* §1832 ★★★★★ 反汇编 `wifi_set_scan_params_process`(0x4203c4a0)：
-     *     a3 = *(u8*)(msg + 8)      ← **channel 就在 msg+8**
-     * 所以扫描参数不是"44 字节 cfg 原样"，而是**另一种消息布局**。
-     * 我们自己构造一条这样的消息直接调它，把扫描锁到 6 信道
-     * （IDF 实测目标 AP 就在 6 信道、-52dBm）。 */
-    { extern int s3_lock_ch6_msg(void); (void)s3_lock_ch6_msg(); }
-#endif
+    /* §1834 信道锁定改在 flash 的 `s3_set_scan_params()` 里做
+     * （只多两个字节赋值，IRAM 零成本；这里原来那次调用会撑爆 IRAM）。 */
 #ifdef S3_SCAN_LOCK_CH6
     /* §1830 ★★★★★ **把扫描锁死在 6 信道**（IDF 实测目标 AP 就在 6 信道）。
      *

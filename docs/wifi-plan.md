@@ -38765,3 +38765,22 @@ int s3_lock_ch6_msg(void) {
 下一轮先删掉几条 IRAM 里的诊断打印（`[seed]`×5、`[pm]`、`[chm]`、
 `[stascan]`、`[country]`，每条 10~20 字节）腾出 ~100 字节再开，
 然后看库日志里 `channel=6` 是否出现、RX 环能否 dump 到 weforpay.com。
+
+### §1834 扫描参数消息里 **channel 在 msg+8**（已按反汇编填 6）
+
+`s3_set_scan_params()`（flash）本来就会自己造一条码 102 的消息直接调
+`wifi_set_scan_params_process`，但 `msg[8]`（= **channel**）一直是 0
+⇒ 库的扫描永远 `channel=0`、信道列表为空、从不换信道。
+已在该函数里补：
+
+```c
+msg[8] = 6;    /* channel = 6，IDF 实测目标 AP 就在这里 */
+msg[9] = 0;    /* secondary = none */
+```
+
+真板仍打印 `ssid=?, channel=0` —— **但那条日志是 `esp_wifi_scan_start`
+打印我们传进去的 cfg（`S3_SCAN_BITMAP` 把 cfg[8] 清成了 0），不是参数消息
+生效后的值**，所以它不能作为判据。真正的判据是 `first chan=` 和
+RX 环里能不能 dump 到 weforpay.com —— 本轮结束时 `first chan` 仍是 0，
+还需要再确认 `wifi_set_scan_params_process` 的返回值（很可能是它内部的
+NVS 字节检查或 `g_ic+16` 检查把参数拒了）。
