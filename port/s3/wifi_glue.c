@@ -305,6 +305,7 @@ static u32 g_osi_ring_n = 0u;
  * 必须和函数体里的 g_recv_seq 分开：共用一个序号时两边的写入互相覆盖，
  * 真板上表现为"两次 recv 的库侧返回地址一模一样"，把 task1 的那条冲掉了。 */
 u32 g_lra_seq = 0u;
+u32 g_s3_last_qh = 0u;   /* §1869 最近一次 _queue_send 的队列句柄（诊断用） */
 
 /* §674: 库自己构造的 scan-start 消息（b0=0x305），由 __wrap_pp_post 截获。
  * §629 的手工消息布局不对（msg[0]=5、m[4]=0），FSM 立刻 cancel/end；
@@ -330,12 +331,60 @@ int s3_chain_valid(void)
     return 1;
 }
 
+u32 g_s3_connect_msg = 0u;   /* §1870 库构造的 connect 消息（首字节 == 3） */
+u32 g_s3_connect_copy[8];    /* §1872 那条消息的**副本**（库会把它 free 掉） */
+
+/* §1870 ★★★★★ **直接驱动 connect 状态机。**
+ * `esp_wifi_connect_internal()` 只是把一条 24 字节消息（码 3、handler 指向
+ * `wifi_connect_process`）投进 ppTask 的队列（真板取证：消息环里
+ * code=0x303 / handler=wifi_connect_process / qh=xphyQueue ✓），
+ * 但真板上 ppTask 分发之后 `tx` 一条帧都没发（全部在 1.3 秒前）。
+ * 这里像处理 `wifi_init_process`/`wifi_start_process` 那样，
+ * **在初始化任务里直接调用** 库的 connect 处理函数。 */
+__attribute__((section(".flash.text")))
+void s3_drive_connect(void)
+{
+    extern u32 g_s3_connect_msg;
+    extern unsigned char g_ic[];
+    volatile u32 *c = (volatile u32 *)0x50000380u;
+    u32 nc0 = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+    u32 st0 = (nc0 != 0u) ? (u32)*(volatile unsigned char *)(void *)(nc0 + 0x184u) : 0xFFFFFFFFu;
+
+    c[0] = c[0] + 1u;
+    c[10] = nc0;
+    c[11] = st0;
+    if (g_s3_connect_copy[0] != 0u) {
+        /* §1871 调用**消息里自带的处理函数指针**（msg+4）；库自己写进去的
+         * 才是真入口（ELF 符号表里的 wifi_connect_process 地址是错的）。 */
+        int (*fn)(void *) = (int (*)(void *))(unsigned long)g_s3_connect_copy[1];
+        u32 nc1, st1;
+
+        c[8] = (u32)(void *)g_s3_connect_copy;
+        c[12] = (u32)(unsigned long)fn;
+        c[9] = (u32)fn((void *)g_s3_connect_copy);
+        nc1 = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+        st1 = (nc1 != 0u) ? (u32)*(volatile unsigned char *)(void *)(nc1 + 0x184u) : 0xFFFFFFFFu;
+        c[13] = nc1;
+        c[14] = st1;
+        g_s3_connect_copy[0] = 0u;          /* 只驱动一次 */
+    }
+
+}
+
 /* §1741 IRAM 零余量：本函数只做"截消息/记环"，挪 flash。 */
 __attribute__((section(".flash.text")))
 void s3_cap_scan_msg(u32 d)
 {
+
     extern u32 g_wifi_cfg_blob[];
     if (d == 0u) { return; }
+    /* §1870 截下 connect 消息（首字节 = 3），后面在关联流程里**直接调用**
+     * `wifi_connect_process(msg)`，绕开队列/ppTask 分发。 */
+    if ((u32)*(volatile unsigned char *)(void *)d == 3u) {
+        u32 k;
+        for (k = 0u; k < 8u; k++) { g_s3_connect_copy[k] = *(volatile u32 *)(void *)(d + 4u * k); }
+        g_s3_connect_msg = d;
+    }
 #ifdef S3_MSG_RING
     /* §1741 ★★★★★ **消息环取证**：库崩溃现场是
      *   `wifi_get_channel_process`: `a4 = *(u32*)(msg+12)`（=258=0x102）被当指针
@@ -354,7 +403,8 @@ void s3_cap_scan_msg(u32 d)
          * 那条消息的 code 与 [12]，从而定位是谁造的消息。 */
         r[2u + (i & 7u) * 3u] = *(volatile u32 *)(void *)d;
         r[3u + (i & 7u) * 3u] = *(volatile u32 *)(void *)(d + 4u);
-        r[4u + (i & 7u) * 3u] = *(volatile u32 *)(void *)(d + 12u);
+        /* §1869 第三项改成**队列句柄**（原来记 msg[12]），判定消息投到哪条队列。 */
+        r[4u + (i & 7u) * 3u] = g_s3_last_qh;
         r[0] = i + 1u;
     }
 #endif
@@ -1088,6 +1138,8 @@ static int osi_queue_send(void *qh, void *item, u32 ticks)
      * `_queue_send` 槽位），`--wrap=pp_post` 拦不到。
      * scan 请求消息的首字是 5（反汇编 `esp_wifi_scan_start` 确认），
      * 截下它的指针交给直接处理路径。放 flash 助手，IRAM 只留一次调用。 */
+    extern u32 g_s3_last_qh;
+    g_s3_last_qh = (u32)qh;
     { extern void s3_cap_scan_msg(u32 d); s3_cap_scan_msg((u32)(void *)item); }
 
     if (q == 0 || q->magic != WQ_MAGIC) {
@@ -3464,7 +3516,7 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
     ((u8 *)cfg)[105] = 0x7au; ((u8 *)cfg)[106] = 0x46u;
     ((u8 *)cfg)[107] = 6u;                       /* channel */
 #endif
-    s3_ets_printf("[wifi] associate ssid=%s\n", ssid);
+    /* §1868 打印已删（IRAM 紧张，换取 ioctl 分发取证的一次调用）。 */
     /* wifi_storage_t: 0 = WIFI_STORAGE_FLASH, 1 = WIFI_STORAGE_RAM */
     r1 = esp_wifi_set_storage(1);
     s3_ets_printf("[wifi] set_storage(RAM)=%d\n", r1);
@@ -4803,7 +4855,18 @@ int s3_wifi_wait_connected(int ms)
          * `wait_connected(15000)` 本该 1500 轮 / 真实 15 秒，真板
          * 2.8 秒就"超时"（≈1.9ms/轮）—— 认证/关联的空中交互没有时间窗
          * （`tx` 停在 4 帧就是证据）。这里每轮补 10ms 真实忙等。 */
+#ifdef S3_WAIT_BLOCK
+        /* §1864 ★★★★★ **必须让 ppTask 真正跑起来。**
+         * 库任务（ppTask）优先级是 20，我们的主任务比它高；
+         * 无抢占内核下，只要我们不**阻塞**，ppTask 永远拿不到 CPU
+         * ⇒ `esp_wifi_connect` 投给它的消息没人处理
+         * ⇒ auth/assoc FSM 一步都走不动（真板 `recv=1` 恒不变、`tx` 停在 4）。
+         * `os_task_yield_force()` 没用（同级/低优先级不会被切）。
+         * 这里每轮**阻塞 1 个 tick**，调度器就会去跑 ppTask。 */
+        { extern int os_task_delay(u32 ticks); (void)os_task_delay(1u); }
+#else
         { extern void s3_real_wait_ms(u32 ms); s3_real_wait_ms(10u); }
+#endif
 #endif
 #ifdef S3_FORCE_YIELD_LOOP
         /* §§1472 ★★★★ **关键：让 ppTask 真正跑起来。**
@@ -5227,6 +5290,44 @@ int __wrap_misc_nvs_init(void)
 }
 
 extern int __real_ic_create_wifi_task(void);
+#ifdef S3_WRAP_STA_CONNECT
+/* §1866 ★★★★ `ieee80211_sta_connect` 的入口/出口取证：
+ * `wifi_connect_process` 调它，它在 `nc==0` / 状态==1 / 状态==5 时早返回
+ * （0x3007 / 0）。真板 `g_ic+16 = 0x3fccf84c`（非 0）、`+0x184 = 0`
+ * 所以理论上会继续 —— 用这个包装器确认"到底有没有被调、返回什么"。 */
+extern int __real_ieee80211_sta_connect(void);
+__attribute__((section(".flash.text")))
+int __wrap_ieee80211_sta_connect(void)
+{
+    int r;
+    extern unsigned char g_ic[];
+    u32 n = *(volatile u32 *)0x50000374u;
+    *(volatile u32 *)0x50000374u = n + 1u;
+    *(volatile u32 *)0x50000378u = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+    r = __real_ieee80211_sta_connect();
+    *(volatile u32 *)0x5000037Cu = (u32)r;
+    return r;
+}
+#endif
+
+#ifdef S3_WRAP_IC_INIT
+/* §1865 ★★★★ 判定 `ic_init` 到底有没有被调用、返回什么。
+ * 它的返回值决定 `ic->nc`（`g_ic+16`）能不能被初始化 —— 真板实测是 **0**，
+ * 于是 `ieee80211_sta_connect()` 第一步就 `if (!ic->nc) return 0x3007`
+ * ⇒ connect 不发任何帧（真板 tx 恒 4，且都在 1.3 秒前发完）。 */
+extern int __real_ic_init(void *ic);
+__attribute__((section(".flash.text")))
+int __wrap_ic_init(void *ic)
+{
+    int r;
+    s3_wrap_bump(7u);
+    *(volatile u32 *)0x5000036Cu = (u32)(u32)ic;
+    r = __real_ic_init(ic);
+    *(volatile u32 *)0x50000370u = (u32)r;
+    return r;
+}
+#endif
+
 int __wrap_ic_create_wifi_task(void)
 {
     int r;
@@ -5593,6 +5694,13 @@ void s3_scan_iter(u32 i)
          * 我们刚好在这一轮（定向扫描已经找到目标 AP）调它。 */
         _cnx_start_connect_without_scan();
         s3_ets_printf("[cone] r=%d\n", cr);
+#ifdef S3_DRIVE_CONNECT
+        /* §1870 直接把库的 connect 处理函数拉起来。**已证明无效**（§1872）：
+         * 第一次 `esp_wifi_connect_internal()` 已经成功启动 FSM
+         * （库日志 `Start wifi connect`），我们这次重复调用只会得到
+         * `sta is connecting, return error`（0x3007）。默认关闭。 */
+        { extern void s3_drive_connect(void); s3_drive_connect(); }
+#endif
     }
 #endif
 #ifdef S3_APNUM_FLASH
@@ -6396,6 +6504,17 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
 extern int __real_wifi_scan_start_process(void *msg);
 /* §651: 追踪 ppTask 的 jump-table[6] -> g_config_func 派发是否到达。 */
 extern int __real_ieee80211_ioctl_process(void *msg);
+/* §1867 分发取证（flash，IRAM 只留一次调用）。 */
+__attribute__((section(".flash.text")))
+void s3_ioctl_diag(void *msg)
+{
+    volatile u32 *c = (volatile u32 *)0x50000380u;
+    u32 n = c[0];
+    u32 idx = n & 7u;
+    c[1u + idx] = (u32)*(volatile unsigned char *)msg;
+    c[0] = n + 1u;
+}
+
 int __wrap_ieee80211_ioctl_process(void *msg)
 {
     int r;

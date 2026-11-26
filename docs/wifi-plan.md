@@ -39273,3 +39273,43 @@ I (3105) SNIF: WEFOR len=**342** rssi=-53 rate=0 sigmode=0 mcs=0 bw=0 ch=6
 **逐字节一致** ⇒ 校准数据没有陈旧/缺失，PHY 校准**不是**收不到该 AP 的原因。
 
 （顺带确认 `s3_idf_payload` 在 **DRAM** 0x3fcad48c，不占 IRAM。）
+
+### §1864 ★★★★★ 目标 AP 的信标 342 字节（IDF promiscuous 实测）
+
+IDF 示例里加 promiscuous 回调只抓 beacon + SSID 含 weforpay.com，2.5 秒内：
+
+```
+WEFOR len=**342** rssi=-53 rate=0 sigmode=0 mcs=0 bw=0 ch=6   （每 100ms 一条）
+```
+
+我们平时在 RX 环里看到的信标只有 176~236 字节（410=232、CMCC-ftCS=184、CMCC-dGXx=176）。
+⇒ **这个 AP 的信标特别大**，值得怀疑"大帧进不了我们的 RX 环"（缓冲/长度字段）。
+
+### §1865 校准数据**已确认与真板 NVS 一致**（排除校准）
+
+`esptool read-flash 0x9000 0x6000` 解析 NVS：`cal_data` 条目（span=61）的数据在
+0x1720，开头 `c7 02 00 00 | cc 8d a2 ec 99 c4`，非零 **469/1904** 字节 ——
+和 `port/s3/idf_cal.h` 里注入的 `s3_idf_payload` **逐字节一致** ⇒ 校准没问题。
+
+### §1866 ★★★★★ ppTask / ioctl 分发的完整取证链（本轮最深的发现）
+
+1. `esp_wifi_connect_internal()` 走 `ieee80211_ioctl()`：
+   - 分配 24 字节消息，`msg[0] = 3`（码）、`msg[4] = wifi_connect_process`、
+     `msg[12] = &g_ic`；`msg[16] = _wifi_thread_semphr_get()`（同步等待用）。
+2. 消息经 `_queue_send` 投到 **xphyQueue**（真板消息环：qh=WQ+4 ✓）。
+3. ppTask 确实在消费：`_queue_recv` 被调 **433 次**、返回 429 次（`0x50000EE0`）。
+4. **但 `wifi_connect_process` 从来没被调用**：库日志里没有
+   `Start wifi connect`（只有我们手工直调那次出现过）。
+5. 我们那次手工直调拿到 `0x3007`，库日志同时打出
+   `sta is connecting, return error` —— 证明**第一次** connect 其实已经
+   "启动成功"（`Start wifi connect`），我们的重复调用被拒。
+6. 用 `msg+4` 里库自己写的函数指针调用也不行：**消息在分发后就被 free 了**，
+   我们抓到的指针指向已复用内存（真板每次读到的 handler 地址都在变：
+   0x4203c4c4 → 0x4203c540 → 0x4203c550 → 0x4203c588 → 0x4203c598）。
+
+⇒ **下一步聚焦点**：ppTask 收到 24 字节消息后是怎么分发的。
+   `ppTask` 的大值分支（`sig > 32`）是 `l32i a5, a5, 0; jx a5` —— 把收到的
+   **第一个字**当函数指针跳转。而 ioctl 消息的第一个字是 **0x303（码+标志）**，
+   不是函数指针 ⇒ 要么队列元素是 8 字节（[0]=sig、[4]=msg），要么
+   ioctl 消息该投到**另一条队列**。**这就是下一轮要钉死的一点**：
+   用 GDB 在 ppTask 里断点看 `a1[0]/a1[4]` 到底是什么。
