@@ -6707,9 +6707,15 @@ void __wrap_ieee80211_send_setup(u32 a1, u32 a2, u32 a3, u32 a4,
         __asm__ __volatile__("mov %0, a12" : "=r"(w12));
         /* §1521 ★ 空前窗调用的**调用者返回地址**（去掉 CALLINC 高位）。 */
         g_s3_diag[36] = ((u32)(unsigned long)__builtin_return_address(0)) & 0x3FFFFFFFu;
-        g_s3_diag[37] = w10;
-        g_s3_diag[38] = w11;
-        g_s3_diag[39] = w12;
+        /* §1849 记录**帧内容**：fc 字节 + SA（帧偏移 10..15）——
+         * 判断发出去的是 auth/assoc/probe，以及 SA 是否为 0。 */
+        if (a2 != 0u && a2 >= 0x3fc80000u && a2 < 0x3fcf0000u) {
+            g_s3_diag[35] = (u32)*(volatile u8 *)(void *)a2;
+            g_s3_diag[37] = *(volatile u32 *)(void *)(a2 + 10u);
+            g_s3_diag[38] = (u32)*(volatile u16 *)(void *)(a2 + 14u);
+            g_s3_diag[39] = *(volatile u32 *)(void *)(a2 + 4u);   /* DA 前 4 字节 */
+        }
+        g_s3_diag[34] = w10;
     }
     if (a1 == 0u && g_s3_diag[28] != 0u) {
         S3_PROBE_FIX++;

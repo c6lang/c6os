@@ -39010,3 +39010,30 @@ auth 还是 deauth，以及有没有收到 auth response。
      说明库自己都认为某些帧格式不对）；
   3. AP 是 WPA2-PSK + CCMP，auth（open system）应该先成功 —— 如果
      auth response 收不到，回到 RX：我们仍未在 RX 环里 dump 到该 AP 的任何帧。
+
+### §1849 ★★★★ 根因候选：`ieee80211_send_setup` 拿到的**帧缓冲指针是 0**
+
+在 `__wrap_ieee80211_send_setup` 里记录帧内容（fc / SA / DA），真板读出：
+
+```
+g_s3_diag[35] = 0     ← 帧控制字节 = 0（说明 a2 == 0，没有帧缓冲）
+g_s3_diag[37] = 0     ← SA = 0
+g_s3_diag[38] = 0
+g_s3_diag[39] = 0     ← DA = 0
+g_s3_diag[6]  = 1     ← 只调过 1 次 send_setup
+```
+
+⇒ 库在构造管理帧时 **`buf = NULL`**（`ieee80211_getmgtframe`/`esf_buf_alloc`
+失败或参数位置错位），所以：
+
+- `[v2]wifi|m f probe req l=0`（库自己都知道帧长度是 0）；
+- 管理帧发出去的是**空/畸形帧**，AP 不会回 auth response；
+- 这正好解释"tx 计数在涨、但永远没有 auth response、永远关联超时"。
+
+**下一轮首要任务**：查 `esf_buf_alloc` 在 TX 路径上为什么返回 NULL：
+1. dump `g_eb_list_desc[idx]` 的 `{cap@16, count@14, type@8}` 与"库请求的 type"，
+   看是哪一类池子拿不到；
+2. 若是 type=9（cache TX，真板 cap=0）→ 让 `cache_tx_buf_num` 生效或
+   强制 `esf_buf_setup` 给 idx9 分配到非零容量；
+3. 也可能是我们 wrap 的 `ieee80211_send_setup` 参数位置错了（`a2` 其实不是 buf），
+   用 IDF 的 send_setup 调用点反汇编确认参数顺序。
