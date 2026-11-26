@@ -39180,3 +39180,41 @@ cnx_add_rc(slot);
   之后还有 WPA2 4-way、DHCP、DNS、TLS。
 - 关键交接：§1854（已验证能力 + 剩余三步）、§1856（RC seed 代码就绪、缺 44B IRAM）、
   §1858（锁信道无效，需先读硬件信道寄存器）。
+
+### §1860 TL;DR 交接（新会话从这里开始读）
+
+**目标**：在 ESP32-S3 真板上用 c6LOS 跑通 WiFi STA → 关联 → WPA2 → DHCP → 取
+`https://www.qq.com`。**当前未达成**，卡在"关联"这一步。
+
+**已经跑通的（都有真板证据）**
+1. 固件稳定：55 秒满跑，不再崩（§1795 `S3_IOCTL_GUARD` 挡 ioctl NULL 消息；
+   §1821 防尾调用 thunk）。
+2. RX：`hal_sniffer_disable()`（置 `0x600330e4` bit0..3）之后正常收帧，
+   能解出真实信标（410/CMCC-*/DELONG17B/ChinaNet-309…）。
+3. TX：管理帧真的发到空中（我们自己的定向 probe 能从 RX 环回环收到，
+   SA=cc:8d:a2:ec:99:c4、SSID 正确、`ic_tx_pkt` 返回 0）。
+4. 扫描：60 轮、200+ AP、库定时器在跑（`tfir`）、`esp_wifi_scan_get_ap_num` 能读到 300+。
+5. pp 队列/ioctl：`q full` 从 2630 → **0**（§1842 `S3_QUEUE_SLACK` 之前从没编进构建；
+   §1844 洪水根因是等待循环里的 `esp_wifi_sta_get_ap_info`）。
+
+**目标 AP 的已知事实（IDF 官方 scan 示例实测）**
+`weforpay.com`：**BSSID dc:d8:7c:5a:7a:46、信道 6、RSSI -53、WPA2-Personal、非隐藏**。
+
+**卡点**：我们的端口在任何信道/任何配置下都**收不到这个 AP 的任何帧**，
+而 IDF 用同一块板、同一位置能收到 ⇒ 差异在 MAC/PHY 配置（寄存器对照见 §1837，
+已排除 phy_wifi_enable_set / 校准数据 / 0x60033c38 bit0,1）。
+
+**下一轮最值得做的三件事**
+1. **先证伪"信道"**：在 IDF 示例里 `esp_wifi_set_channel(6)` 后立刻
+   `esp_wifi_scan_start(定向 SSID)`，确认 IDF 在**固定 6 信道**也能收到它
+   （排除"IDF 是扫别的信道扫到的"）。若是 —— 就把 IDF 的 **完整 MAC/PHY
+   初始化序列**（`esp_wifi_start` 内）逐句对到我们的 `s3_wifi_associate`。
+2. **TX 侧对比**：用 IDF 的 sniffer 或我们自己的回环，抓一帧 IDF 发的
+   probe request 和我们发的，逐字节 diff（我们的帧 SA/SSID/BSSID 都对，
+   但 AP 不回应 —— 只能是信道或 PHY 速率问题）。
+3. 关联一旦成功，后面按 §1854 的顺序：WPA2 4-way（`wpa_cb` 表要真实现）→
+   DHCP → DNS → TLS。
+
+**可复现构建开关（当前最好）**：见 §1804/§1828 的 EXTRA 列表 + 本轮新增
+`S3_NO_APINFO -DS3_WAIT_REAL -DS3_QUEUE_SLACK -DS3_BSSID_DIRECT2 -DS3_RF_SWEEP_ONLY`。
+镜像 727552 B，flash 到 **0x20000**，抓包 `tools/cap.py -t 55`。
