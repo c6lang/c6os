@@ -2642,7 +2642,10 @@ int s3_start_direct(void)
         m8[8] = 1u;
     }
     S3_ST(35u);
-    r = ((int (*)(void *))0x4203bd44u)((void *)S3_MSG_START);
+    {
+        extern int wifi_start_process(void);
+        r = ((int (*)(void *))(void *)&wifi_start_process)((void *)S3_MSG_START);
+    }
     S3_ST(36u);
     s3_ets_printf("[startp] r=%d\n", r);
     return r;
@@ -5609,10 +5612,12 @@ int __wrap_ieee80211_ioctl_init(void)
 
 /* §664: g_timer_func 的日志 wrapper。签名按 ppTask 调用方式 (a10 = msg data)，
  * 直接 callx8 到库真函数 0x42016de0（windowed, a10 传入）。 */
+extern void ieee80211_timer_do_process(void *msg);
+
 int s3_wrap_timer_func(void *arg)
 {
     typedef int (*fn_t)(void *);
-    fn_t real = (fn_t)0x42016de0u;
+    fn_t real = (fn_t)(void *)&ieee80211_timer_do_process;   /* §1888 用符号，别写死 */
     s3_ets_printf("[tmr] a=%x\n", (u32)arg);
     return real(arg);
 }
@@ -6600,6 +6605,8 @@ void s3_pump_events(void)
 }
 #endif
 
+extern int wifi_start_process(void);
+
 int __wrap_pp_post(unsigned int ppq, unsigned int data)
 {
     s3_wrap_bump(7u);
@@ -6639,7 +6646,8 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
      * 直调时解引用小地址当场静默卡死（跨复位标记 st=31 不再前进）。
      * 任何队列都看一眼，按消息自带的处理函数指针认 `wifi_start_process`。 */
     if (data != 0u &&
-        *(volatile u32 *)(void *)(data + 4u) == 0x4203bd44u) {
+        *(volatile u32 *)(void *)(data + 4u) ==
+            (u32)(void *)(&wifi_start_process)) {
         S3_MSG_START = data;
     }
 #ifdef S3_PP_REC
