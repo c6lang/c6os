@@ -45162,3 +45162,26 @@ IDF 那份 `0x87800000` 只是它开了 CSI，跟能不能发帧无关。**
 2. 若被挡住，就改成"先清空 `g_ic+0x130/0x134` 与 `scannum`，再播种"；
 3. 然后看 `ap found` 的 BSSID 是否变成 `dc:d8:7c:5a:7a:46`，
    以及 `m f assoc` 是否终于变成 1。
+
+### §2181 强制播种（`S3_SEED_FORCE`）实验结果
+
+在 `s3_seed_bss_list` 里先清空 `g_ic+0x130/0x134` 与 `scannum` 再播种：
+
+```
+日志 965 → 969 行（多了几条 [seed] idx=… head=…）
+scannum 最终 = 1，链表头 = 3fcd0c34（有效记录）
+但：ap found 的 BSSID 仍是 0:0:…，scan_get_ap_num 仍打印 0
+```
+
+**⇒ 种子确实生效了（`scannum=1`、链表头有效），但库的 connect 仍然拿不到它。**
+
+**推断**：`esp_wifi_connect_internal()` 真正触发库连接的那次调用，
+发生在端口这行 `scan_get_ap_num` 打印**之前**，而且在种子**之前**
+（日志顺序 `Try to connect` → `ap found` → … → `scan_get_ap_num`）。
+端口在扫描循环里补的那次 `s3_seed_bss_list()` 没能赶上。
+
+**下一轮**：把 `s3_seed_bss_list()` 提到**最前面** —— 在
+`s3_wifi_connect`/`s3_connect_prep` 一进入就调，甚至在扫描开始之前就调，
+确保库第一次被要求连接时链表已经就绪。同时把它的返回值记到一个
+独立计数器（不要用 `g_s3_diag[20]`，那个槽位会被覆盖），
+确认它到底返回 0 还是 -1/-2。

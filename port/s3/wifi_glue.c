@@ -3136,8 +3136,17 @@ int s3_seed_bss_list(void)
     volatile u32 *pHead;
     u32 n;
 
+#ifdef S3_SEED_FORCE
+    /* §2181 强制播种：先清空库自己的扫描链表与计数，再塞目标 AP。
+     * 真板证据（§2180）：库自己扫出来的链表里，`ap found` 的 BSSID 是零，
+     * 导致 AUTH 发给全零地址。这里直接把链表换成我们知道正确的那一条。 */
+    *(volatile u32 *)(void *)(g_ic + 0x130u) = 0u;
+    *(volatile u32 *)(void *)(g_ic + 0x134u) = 0u;
+    { extern unsigned short scannum; scannum = 0u; }
+#else
     /* 幂等：链表已有内容就不要重复塞（本函数会被多次调用）。 */
     if (*(volatile u32 *)(void *)(g_ic + 0x130u) != 0u) return 0;
+#endif
 
     am = (void *(*)(u32))(void *)(*(volatile u32 *)(void *)
                                   ((u32)g_osi_funcs_p + 0x174u));
