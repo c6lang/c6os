@@ -41664,3 +41664,37 @@ c6LOS 没有 supplicant ⇒ 回调是空桩 ⇒ 连接状态机到此为止。
 2. **让库自己发**：找到 net80211 里真正发 auth 的函数
    （`ieee80211_auth` 没有导出符号，需要从 `cnx_auth_timeout_process`
    或 `cnx_auth_done` 反向追），在回调里调用它。
+
+### §1992 ★★★★★ `ieee80211_sta_new_state` 的签名（状态机真正的入口）
+
+反汇编 0x4204bda8：
+```asm
+entry a1, 128
+a5 = *(u32*)(a2 + 16)      ; a2 = &g_ic ⇒ a5 = vif
+a4 = *(u8*)(a5 + 152)      ; 当前状态
+if (a4 < 8) 旧名 = state_name_table[0x3fcb59a8 + 4*a4]
+if (a3 < 8) 新名 = state_name_table[...a3]
+wifi_log(1, 4, 3, "…%s -> %s…", 旧名, 新名)
+*(u8*)(a5 + 152) = a3      ; ★ 写入新状态
+```
+调用形式：`ieee80211_sta_new_state(&g_ic, 新状态, buf, len)`，状态 1 = AUTH。
+它是 `cnx_auth_done`、`cnx_sta_associated` 的调用者（0x4204c91e / 0x4204c90d），
+也就是**整个连接状态机的总入口**。
+
+为此新增了 `s3_call_win_a4(fn, a0, a1, a2, a3)`（`.flash.text`，
+`entry a1,48` + 帧链 + 把 4 个参数依次放进 a2..a5 + `callx8`）。
+
+### §1993/§1994 在回调里直接调它 → 窗口溢出；改用 RTC 传指针
+
+- 在 `tbl[2]` 回调（`*(g_ic+0x1b4)+8`）内部直接 `callx8 ieee80211_sta_new_state`：
+  真板 **890 → 799 行**，日志停在 `ap found` ⇒ 回调处已经嵌套 6~8 层
+  windowed 调用，再来一个 `entry a1,128` 必然窗口溢出。
+- 改成"回调只记下 BSS 指针，回到端口浅层上下文再推"：
+  先用 `g_s3_diag[38]` 存指针 **无效** —— 那个槽被 `S3_IOCTL_GUARD`
+  的计数器占用；改用 RTC `0x500003E4` 后确认：
+  **回调实际是在扫描循环的定时器里（`[scand] i=50` 之后）才被调用的**，
+  而端口在 `cnx_connect_next_ap()` 返回时就去检查，**时机太早**。
+
+**结论**：推状态机的位置必须放在 `s3_wifi_scan` 的**定时器驱动之后**
+（`[scand] i=50` 那一轮的后半段），不能在 connect 调用返回处。
+本轮未继续（怕破坏 890 行基线），留给下一轮。

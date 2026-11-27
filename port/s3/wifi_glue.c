@@ -2881,6 +2881,34 @@ __attribute__((section(".flash.text")))
 __attribute__((section(".flash.text")))
 static int s3_wpa_cb_ret0(void) { return 0; }
 
+#ifdef S3_AUTH_PUSH
+/* §1992 ★★★★★ **把状态机直接推到 AUTH（1）。**
+ * 这个桩就是 `*(u32*)(g_ic+0x1b4)+8` 那个回调（真板 `ap found` 之后被
+ * `callx8` 调用，参数 a10 = bss+4 = bssid 指针）。
+ * 反汇编 `ieee80211_sta_new_state`(0x4204bda8)：
+ *     entry a1,128
+ *     vif = *(u32*)(a2+16)        ; a2 = &g_ic ⇒ vif
+ *     old = *(u8*)(vif+152)       ; 当前状态
+ *     log("%s -> %s", old, a3)
+ *     *(u8*)(vif+152) = a3        ; 写入新状态
+ * 状态 1 = AUTH ⇒ 库自己会构造并发送认证帧。 */
+__attribute__((section(".flash.text")))
+static int s3_auth_push(void *bssid)
+{
+    extern unsigned char g_ic[];
+    extern unsigned char g_ic[];
+    /* §1993 **不能在回调里直接调库函数**：这里已经嵌套了 6~8 层
+     * windowed 调用，再 `entry a1,128` 会窗口溢出（真板 890→799 行、
+     * 日志停在 `ap found`）。改成只记下 BSS 指针，
+     * 回到端口自己的浅层上下文再推状态机。 */
+    (void)bssid;
+    /* §1994 `g_s3_diag[37..39]` 被 `S3_IOCTL_GUARD` 占用（计数器），
+     * 之前写在那里读到的是假值。改用 RTC 慢内存传指针。 */
+    *(volatile u32 *)(void *)0x500003E4u = (u32)(void *)((unsigned char *)bssid - 4);
+    return 0;                       /* 0 = 让库继续（§1989） */
+}
+#endif
+
 /* §1988 ★★★★★ **+8 槽位被直接 callx8，空着就是跳地址 0 → 非法指令。**
  * 真板崩溃现场（§1987）：PC 停在 `_vec_default`、exccause=0（非法指令）、
  * a0 返回地址 0x42048c7a（`cnx_connect_next_ap_timeout_process` 里
@@ -2928,7 +2956,11 @@ void s3_wpa_cb_install(void)
     /* §1989 真板实测：这个回调返回**非 0 会走黑名单**（`add bssid … to
      * blacklist` + `remove … from rc list` + `connect status 1 -> -1`），
      * 返回 **0** 才是成功路径（`beqz a10, 0x42048c58`）。 */
+#ifdef S3_AUTH_PUSH
+    tbl[2] = (u32)(void *)&s3_auth_push;       /* +8：§1992 推到 AUTH */
+#else
     tbl[2] = (u32)(void *)&s3_wpa_cb_ret0;     /* +8：§1988 发 AUTH 的入口 */
+#endif
     *(volatile u32 *)(void *)(g_ic + 0x1b4u) = (u32)(void *)tbl;
 }
 #endif
@@ -6337,6 +6369,22 @@ void s3_scan_iter(u32 i)
                 (void)__real_set_channel_rfpll_freq(6u);
                 g_s3_diag[36] = (u32)s3_call_win_a2((void *)&cnx_connect_next_ap, 0);
                 s3_ets_printf("[cone] r=%d\n", (int)g_s3_diag[36]);
+#ifdef S3_AUTH_PUSH
+                /* §1993 回到端口上下文（浅层）再推状态机到 AUTH。 */
+                if (*(volatile u32 *)(void *)0x500003E4u != 0u) {
+                    extern int s3_call_win_a4(void *fn, void *a0, void *a1,
+                                              void *a2, void *a3);
+                    extern void ieee80211_sta_new_state(void);
+                    extern unsigned char g_ic[];
+                    u32 bp = *(volatile u32 *)(void *)0x500003E4u;
+                    *(volatile u32 *)(void *)0x500003E4u = 0u;
+                    *(volatile u32 *)(void *)0x500003E8u = (u32)s3_call_win_a4(
+                        (void *)&ieee80211_sta_new_state,
+                        (void *)g_ic, (void *)1, (void *)bp, (void *)0);
+                    s3_ets_printf("[cone] r=%d\n",
+                                  (int)*(volatile u32 *)(void *)0x500003E8u);
+                }
+#endif
             }
 #endif
 #endif
@@ -7420,6 +7468,31 @@ __asm__(
     "    mov.n a2, a10\n"
     "    retw.n\n"
     "    .size s3_call_win_a2, .-s3_call_win_a2\n"
+    ".popsection\n"
+);
+
+/* §1992 四参数版（`ieee80211_sta_new_state(&g_ic, state, buf, len)`）。
+ * C 签名 s3_call_win_a4(fn, a0, a1, a2, a3) → a2=fn, a3..a6 = 参数。 */
+__asm__(
+    ".pushsection .flash.text\n"
+    "    .align 4\n"
+    "    .global s3_call_win_a4\n"
+    "    .type s3_call_win_a4, @function\n"
+    "s3_call_win_a4:\n"
+    "    entry a1, 48\n"
+    "    addi a10, a1, 48\n"
+    "    addi a8, a1, -12\n"
+    "    s32i a10, a8, 0\n"
+    "    mov a9, a1\n"
+    "    mov a12, a2\n"
+    "    mov a2, a3\n"
+    "    mov a3, a4\n"
+    "    mov a4, a5\n"
+    "    mov a5, a6\n"
+    "    callx8 a12\n"
+    "    mov.n a2, a10\n"
+    "    retw.n\n"
+    "    .size s3_call_win_a4, .-s3_call_win_a4\n"
     ".popsection\n"
 );
 
