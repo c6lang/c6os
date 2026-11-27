@@ -478,12 +478,27 @@ int s3_win_phy_enable(void)
     {
         const u8 *p = s3_idf_payload;
         unsigned k;
-        for (k = 0u; k < sizeof(s3_idf_runs) / sizeof(s3_idf_runs[0]); k++) {
-            win_memcpy(g_phy_cal.v + s3_idf_runs[k].off, p, s3_idf_runs[k].n);
-            p += s3_idf_runs[k].n;
+        /* §2247 ★★★★★ **校准数据只注入一次。**
+         *
+         * 真板日志里 `[phy] injected IDF cal (136 runs)` 出现了 **2 次**
+         * （line 52 是启动时，line 153 是 `_phy_enable` 第二次回调，
+         *  正好在 scan start 之前）。这和 §703 修掉的那个问题是同源的：
+         * `_phy_enable` 会被调多次，而 IDF 的 `esp_phy_enable()` 在
+         * `phy_get_modem_flag() != 0`（非首次）时**只做 wakeup/pll**，
+         * 不会重新整块覆盖校准数据。
+         *
+         * 重复注入等于在 PHY 已经工作之后又把校准区整体重写一遍 ——
+         * 很可能把已经建立的发射链路状态打断。改成只做第一次。 */
+        static u32 s_cal_done = 0u;
+        if (s_cal_done == 0u) {
+            for (k = 0u; k < sizeof(s3_idf_runs) / sizeof(s3_idf_runs[0]); k++) {
+                win_memcpy(g_phy_cal.v + s3_idf_runs[k].off, p, s3_idf_runs[k].n);
+                p += s3_idf_runs[k].n;
+            }
+            s_cal_done = 1u;
+            s3_ets_printf("[phy] injected IDF cal (%u runs)\n",
+                          (unsigned)(sizeof(s3_idf_runs) / sizeof(s3_idf_runs[0])));
         }
-        s3_ets_printf("[phy] injected IDF cal (%u runs)\n",
-                      (unsigned)(sizeof(s3_idf_runs) / sizeof(s3_idf_runs[0])));
     }
 #endif
 
