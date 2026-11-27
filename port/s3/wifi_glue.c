@@ -6689,6 +6689,26 @@ int __wrap_ieee80211_ioctl_process(void *msg)
 {
     int r;
 
+#ifdef S3_PP_SKIP_IOCTL
+    /* §1882 ★★★★★ **让 ppTask 只消费、不处理 ioctl 消息。**
+     *
+     * 这个端口一直是"初始化任务里直接调用库函数"驱动扫描/连接的
+     * （S3_DIRECT_SCAN_CALL / S3_CONNECT_IN_LOOP 等），而库同时把这些操作
+     * 也投进 xphyQueue 让 ppTask 再处理一遍 ⇒ 同一条消息被处理两次
+     * （或者前一次已经把消息 free 掉）⇒ ppTask 拿到野指针。
+     *
+     * 真板取证（打开 S3_KEEP_PPTASK 让 ppTask 活下来之后）：
+     *   `exccause = 0`（IllegalInstruction）
+     *   `epc1 = 0x4033d4b4`（**ROM 里的数据**，不是代码）
+     *   调用链返回地址 = 0x4038243c（`ppTask+0x98` 的 `callx8 a5`，
+     *   即分发时调用 `g_config_func`）→ 0x4037c4e8（我们的 wrapper）
+     * ⇒ 就是这条重复处理把机器打死在 `_vec_default`。
+     *
+     * 关掉重复处理以后，库的请求仍然通过网络外那条"直接调用"路径完成，
+     * ppTask 保持活着（收消息、放消息），协议栈的定时器/队列机制照常。 */
+    (void)msg;
+    return 0;
+#endif
 #ifdef S3_IOCTL_GUARD
     /* §1795：分发到 NULL 消息就直接拒绝（真板就是这里崩的）。 */
     if (msg == 0) { return -1; }

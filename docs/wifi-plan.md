@@ -39547,3 +39547,36 @@ PC 也印证它早就不在 `_queue_recv` 里等了。这解释了本轮所有�
 
 **当前默认构建**：`S3_KEEP_PPTASK`/`S3_PP_TRACE` 都不开（ppTask 仍会安静退出），
 基线回到 **821 行、`[cone] r=0`、`[https] demo rc=-1`** ✓。
+
+### §1882 ★★★★★ 崩溃点锁定：**IllegalInstruction @ ROM 0x4033d4b4**，来自 ppTask 分发
+
+打开 `S3_KEEP_PPTASK` 后真板崩溃，用 **OpenOCD 的 `monitor reg`** 读特殊寄存器
+（GDB 的 `info registers` 看不到）拿到可靠现场：
+
+```
+exccause = 0x0        ← IllegalInstructionCause
+epc1     = 0x4033d4b4 ← **ROM 里的数据**，不是代码
+epc6     = 0x4037a0d8 ← _vec_default 自旋点（异常入口）
+```
+
+栈上（ppTask 的栈 0x3fcc5240）返回地址链：
+
+```
+0x4038243c  = ppTask+0x98，紧跟在 `40382439: callx8 a5` 后面
+              a5 = *g_timer_func / *g_config_func（分发回调）
+0x4037c4e8  = __wrap_ieee80211_ioctl_process（我们装的 config 回调）
+0x40379aa0  = s3_task_tramp
+```
+
+⇒ ppTask 收到消息后调用 **config/timer 回调**，回调里又 `callx8` 到一个
+**野函数指针**（0x4033d4b4 = ROM 数据）⇒ IllegalInstruction ⇒ `_vec_default` 自旋。
+
+尝试：`S3_PP_SKIP_IOCTL`（让 ppTask 只消费不处理 ioctl，认为崩溃是
+"直接调用 + 消息重复处理"造成的）—— **仍然崩**（231 行）⇒ 说明崩溃不在
+ioctl 分发里，而在**另一条回调**（`g_timer_func` = `0x4037bfe8`），
+即 `pp_timer_do_process` / `ieee80211_timer_do_process` 那条链上。
+
+**下一轮靶点（很具体）**：把 `g_config_func`(0x3fcef8c0) 和
+`g_timer_func`(0x3fcef8b8) 都换成 flash 包装器，各自先记一笔 RTC
+（被调用次数 + 参数）再调真函数 —— 一次就能分清是哪条回调、哪个参数把
+`callx8` 打到 ROM 上去。当前默认构建已退回 **821 行稳定基线** ✓。
