@@ -718,6 +718,25 @@ static void *osi_malloc(u32 n)
                     + sizeof(g_wifi_heap_mem) - S3_WIFI_CB_RESERVE + 16u))
 #define g_rx_grab S3_RX_GRAB
 
+#ifdef S3_PPQ_COUNT
+/* §2052 ★ 数一数**有多少消息真的投进了 ppTask 的 xphyQueue**。
+ * 这是 TX 启动链的入口：`ppTxPkt` 入队后库应当 `pp_post` 一个
+ * TXQ-START 消息，ppTask 收到后才调 `lmacProcessTxStartData`
+ * → `hal_mac_tx_set_ppdu` 真正发射。若这里是 0，就证明
+ * "库根本没叫醒 ppTask"。计数借用 `S3_RX_GRAB[7]`（原信标计数）。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_ppq_count(void *h, void *item)
+{
+    if ((u32)h == *(volatile u32 *)(void *)0x3fcef904u) {
+        u32 msg = *(volatile u32 *)item;
+        S3_RX_GRAB[7] = S3_RX_GRAB[7] + 1u;
+        /* §2054 消息码直方图：bitN 置位 = 收到过值 N 的 pp 消息。
+         * ppTask 的跳表覆盖 0..29（反汇编 0x40382422 `bgeu 29` ⇒ 超了直接退出）。 */
+        S3_RX_GRAB[4] = S3_RX_GRAB[4] | (1u << (msg & 31u));
+    }
+}
+#endif
+
 __attribute__((section(".flash.text")))
 void s3_rx_scan_mgmt(void)
 {
@@ -726,6 +745,15 @@ void s3_rx_scan_mgmt(void)
     u32 n;
     /* [0] = 被调用次数（用来确认这条路径真的在跑）  [6] = 环基址 */
     g_rx_grab[0] = g_rx_grab[0] + 1u;
+    /* §2047 ★★★★★ **TX 总开关。**
+     * 真板实测 `0x60033084 = 0x80000000` —— **只有 bit31（RX）**。
+     * `ic_enable_rx` 的反汇编（0x4201d3dc）确认：它就是
+     * `*(u32*)0x60033084 |= (1<<31)`。同一个寄存器里 **bit0 是 TX 使能**，
+     * 而我们从来没有置过它 ⇒ `ppTxPkt` 把帧排进队列、返回 true，
+     * MAC 却永远不会真的发射（真板 `ev` 里从来没有 TX 事件位）。
+     * 这里每轮都补一次（库的 `ic_disable_tx` 会清它）。 */
+    *(volatile u32 *)(void *)0x60033084u =
+        *(volatile u32 *)(void *)0x60033084u | 1u;
     d = 0x3fc00000u | (*(volatile u32 *)(void *)0x60033088u & 0xFFFFFu);
     g_rx_grab[6] = d;
     if (d < 0x3fc80000u || d >= 0x3fcf0000u) { return; }
@@ -1368,6 +1396,25 @@ static u32 osi_queue_create(u32 len, u32 size) { HIT_OF(_queue_create); return o
 static void osi_queue_delete(void *qh) { osi_wifi_delete_queue((u32)qh); }
 #define SDIAG ((volatile u32 *)0x50000320u)
 
+#ifdef S3_PP_NUDGE
+/* §2055 ★★★★★ **手动叫醒 ppTask 去启动 TX。**
+ * 真板实测（§2054）：`ppTxPkt` 返回 true 之后，
+ *   0x60033d08(TXQ0 配置) = 0、0x60033a00(PLCP 区) = 0
+ * —— MAC 从来没有被编程发射过。而 pp 队列的消息码直方图是 **0x40**，
+ * 即 304 条消息**全是 6 号**，从来没有 11(TXQ-START)/13(TXFRM)。
+ * 结论：`ppTxPkt` 只把帧塞进软件队列，**没有人通知 ppTask 去启动 PPDU**。
+ * 这里手动往 xphyQueue 投一个消息码，让 ppTask 走它的跳表分发。 */
+__attribute__((section(".flash.text"), noinline))
+static int osi_queue_send(void *qh, void *item, u32 ticks);
+int s3_pp_nudge(u32 v)
+{
+    u32 qh = *(volatile u32 *)(void *)0x3fcef904u;
+    u32 m = v;
+    if (qh < 0x3f000000u || qh >= 0x40000000u) { return -1; }
+    return osi_queue_send((void *)qh, (void *)&m, 0u);
+}
+#endif
+
 static int osi_queue_send(void *qh, void *item, u32 ticks)
 {
     WQ *q = wq_resolve(qh);
@@ -1379,15 +1426,18 @@ static int osi_queue_send(void *qh, void *item, u32 ticks)
      * 截下它的指针交给直接处理路径。放 flash 助手，IRAM 只留一次调用。 */
     extern u32 g_s3_last_qh;
     g_s3_last_qh = (u32)qh;
+#ifdef S3_PPQ_COUNT
+    /* §2052 统计投进 ppTask 队列的消息数（放 flash，IRAM 只留一次调用）。 */
+    { extern void s3_ppq_count(void *h, void *i); s3_ppq_count(qh, item); }
+#endif
     { extern void s3_cap_scan_msg(u32 d); s3_cap_scan_msg((u32)(void *)item); }
 
     if (q == 0 || q->magic != WQ_MAGIC) {
         SDIAG[0] = (u32)qh;                 /* 句柄不像队列 */
         SDIAG[1] = (u32)((WQ *)qh)->magic;
-        SDIAG[2] = (u32)((WQ *)qh)->q.buf;
-        SDIAG[3] = 0xBAD00000u;
         return 0;
     }
+
     if (ticks == 0u) {
         r = s3_w2c_queue_try_put((void *)&q->q, item);
     } else {
@@ -1948,16 +1998,32 @@ int __wrap_cnx_auth_timeout_process(void *arg)
     return __real_cnx_auth_timeout_process(arg);
 }
 
+#ifdef S3_PP_TRACE
+/* §2048 ppTask 入口替换（放 flash，IRAM 只留一次调用）。 */
+__attribute__((section(".flash.text"), noinline))
+void *s3_pp_maybe_swap(void *f)
+{
+    extern void s3_pp_task_entry(void *);
+    extern void __real_ppTask(u32, u32, u32, u32, u32, u32, u32, u32);
+    if ((u32)f == (u32)(void *)__real_ppTask) {
+        return (void *)s3_pp_task_entry;
+    }
+    return f;
+}
+#endif
+
 /* §1879 ppTask 入口外壳（flash）：记录进入/退出，用来判定"它到底是卡住还是退出"。 */
 __attribute__((section(".flash.text")))
 void s3_pp_task_entry(void *arg)
 {
     extern void __real_ppTask(u32, u32, u32, u32, u32, u32, u32, u32);
-    volatile u32 *d = (volatile u32 *)0x500016C0u;
-    d[0] = d[0] + 1u;                    /* 进入次数 */
-    d[2] = (u32)arg;
+    extern volatile u32 g_s3_diag[];
+    /* §2051 RTC 0x500016C0 读出来是随机值（不可靠），改用 .bss 里的
+     * g_s3_diag[35]/[36]：进入次数 / 返回次数。 */
+    g_s3_diag[35] = g_s3_diag[35] + 1u;
+    g_s3_diag[36] = (u32)arg;
     __real_ppTask(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-    d[1] = d[1] + 1u;                    /* 返回次数（==1 就是退出了） */
+    g_s3_diag[36] = 0xEEEE0000u;         /* 退出了 */
 }
 
 /* §1878 阻塞式 recv 失败后的重试（flash，零 IRAM 成本）。 */
@@ -2135,13 +2201,8 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
      * state 从 FREE 变成 RUNNING、`[tks] n=2`），但它在处理第一条库消息时
      * 触发了**未处理异常**，CPU 停在 ROM 的 `_vec_default`（`j .` 自旋），
      * 日志从 821 行掉到 231 行。开这个开关是为了继续定位那个异常点。 */
-    {
-        extern void s3_pp_task_entry(void *);
-        extern void __real_ppTask(u32, u32, u32, u32, u32, u32, u32, u32);
-        if ((u32)(void *)fn == (u32)(void *)__real_ppTask) {
-            fn = (void *)s3_pp_task_entry;
-        }
-    }
+    /* §2048 换壳逻辑挪进 flash（IRAM 零余量，内联会溢出 16 字节）。 */
+    { extern void *s3_pp_maybe_swap(void *f); fn = s3_pp_maybe_swap(fn); }
 #endif
     id = s3_w2c_task_create(name, fn, arg, p, stack);
     /* 诊断：库传进来的入口函数、参数、栈、返回的任务 id，以及调用者 id */
@@ -4848,7 +4909,8 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
     r5 = esp_wifi_connect_internal();
 #endif
 #ifndef S3_NO_CONNECT
-    s3_ets_printf("[wifi] connect=%d\n", r5);
+    /* §2049 这条打印占 IRAM（call8 + 字面量）；把 r5 放进 g_s3_diag[34] 代替。 */
+    g_s3_diag[34] = (u32)r5;
 #endif
 #ifdef S3_DRAIN_AFTER_CONNECT
     /* §869: connect 之后用 s3_wifi_scan 里那套已验证的 windowed ISR+timer
@@ -6394,6 +6456,23 @@ void s3_timer_sweep(void)
                     (u32)((s3_tx_fn)(void *)0x400056acu)(eb, 0u);
                 s3_ets_printf("[cone] r=%d\n",
                               (int)*(volatile u32 *)(void *)0x500003E8u);
+#ifdef S3_TXQ_DUMP
+                /* §2053 ★★★★★ **MAC 到底有没有被编程发射。**
+                 * `ppTxPkt`(ROM 0x400056ac) 返回 true 只说明"帧进了软件队列"，
+                 * 不说明 MAC 收到 PPDU。这里在它后面立刻读 TXQ 相关寄存器：
+                 *   0x60033D08 = TXQ0 配置  0x60033A00 区 = PLCP/时长
+                 * 若这些寄存器全是 0/复位值 ⇒ 帧卡在软件队列，MAC 从未被启动
+                 * （`lmacProcessTxStartData` 没人调）；若已有值却仍收不到
+                 * AUTH 应答 ⇒ 问题在 PHY/RF 发射侧。 */
+                /* §2053 已确认：ppTxPkt 返回 true 后 0x60033d08/0x60033a00 全 0
+                 * ⇒ MAC 从未被编程发射。§2055 手动投递 TXQ-START 类消息。 */
+                {
+                    extern int s3_pp_nudge(u32 v);
+                    u32 v;
+                    for (v = 10u; v <= 14u; v++) { (void)s3_pp_nudge(v); }
+                    S3_RX_GRAB[5] = *(volatile u32 *)(void *)0x60033d08u;
+                }
+#endif
 #ifdef S3_TX_KICK
                 /* §2043 ★★★★★ **入队之后必须有人启动 PPDU。**
                  * 反汇编 `hal_mac_tx_set_ppdu`(0x42024cc4) 确认它依次写
@@ -7177,7 +7256,13 @@ int __wrap_pp_create_task(void)
     /* §§1424：**看它到底返回了没有**，以及旧句柄是否已存在。 */
 
     r = __real_pp_create_task();
-    /* §1890 省 IRAM：`[ppct] out` 打印已删（真板 ppTask 句柄恒为 2） */
+#ifdef S3_PP_TRACE
+    /* §2050 ppTask 到底建没建出来：`pp_create_task` 的返回值
+     * （0 = 成功）。真板日志里 `[task] 库建任务` 从头到尾只出现**一次**
+     * （fn=0x42010d24，不是 ppTask 0x403823a4）⇒ ppTask 压根没被创建，
+     * 所以 TX 启动/连接状态机全都没有人驱动。 */
+    s3_ets_printf("[cone] r=%d\n", r);
+#endif
 #ifdef S3_PHYQUEUE_FIX
     /* §§1474 ★★★★★ **整条链的缺失环节。**
      *
