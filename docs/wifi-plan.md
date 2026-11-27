@@ -46603,3 +46603,56 @@ drain[6] = 4 4 1 ... 100 0  ← 与基线完全相同
 **⇒ 下一步很清楚：让库真的往 ppTask 的队列里投消息**
 （即 §2231 的"ppTask 独占"路线），而现在有了 spill+阻塞这两个前提，
 那条路第一次具备了可行基础。
+
+---
+
+## §2240 ★★★★★ ppTask 收不到消息的精确原因
+
+**在 §2239 让 ppTask 真正被调度之后，测到：**
+
+```
+recv 成功次数 @0x50002100 = 0        ← 一条都没收到
+txr / drain 与基线完全相同
+```
+
+**但队列里明明堆着消息。真板内存 dump（`xphyQueue = 0x3fcc6f24`）：**
+
+```
+0x3fcc6f24: 0x3fcc6f24  0x3fcc6f84  0x00000000  0x00000008
+0x3fcc6f34: 0x000001a0  0x0000001f  0x0000001f  0x00000000
+0x3fcc6f44: 0x51e5c6a5  0x00000000  0x51554531  0x00000000
+```
+
+**按端口的 `WQ { u32 self; WOsQueue q; u32 magic; }` 和内核 `OsQueue`
+（9 个 u32：buf/item_size/cap/head/tail/count/magic/waiters_get/waiters_put）
+逐字段对照：**
+
+| 偏移 | 字段 | 实测 | 判定 |
+|---|---|---|---|
+| +0 | `WQ.self` | `0x3fcc6f24` | ✅ == 自身 |
+| +4 | `buf` | `0x3fcc6f84` | ✅ 合理 |
+| +8 | `item_size` | `0` | ⚠️ 应为 4 |
+| +12 | `cap` | `8` | ✅ 合理 |
+| +16 | `head` | **`0x1a0`** | ❌ **必须 < cap** |
+| +20 | `tail` | **`0x1f`** | ❌ **必须 < cap** |
+| +24 | `count` | **`0x1f`(31)** | ❌ **必须 ≤ cap=8** |
+| +28 | `OsQueue.magic` | **`0`** | ❌ **应为 `0x51E5C6A5`** |
+| +32 | `waiters_get` | `0x51e5c6a5` | ← **真正的 magic 在这里** |
+| +36 | `waiters_put` | `0` | |
+| +40 | `WQ.magic` | `0x51554531` | ✅ `WQ_MAGIC` 匹配 |
+
+**⇒ 两个结论：**
+
+1. **`wq_resolve()` 是能认出这个队列的**（`WQ.magic` 在 +40，正确）；
+2. **但内层 `OsQueue` 的数据整体**右移了一个字段** —— `OsQueue.magic`
+   出现在 +32 而不是 +28，`head/tail/count` 也全都对不上。**
+
+**⇒ 内核的 `os_queue_get_item()` 拿到 `&q->q`（= 0x3fcc6f28）后，
+读到的 `magic` 是 0 ⇒ 拒绝操作 ⇒ ppTask 永远拿不到消息。**
+
+**⇒ 下一轮的目标非常明确：查清这个队列是用**什么参数**建出来的
+（`osi_wifi_create_queue(len, size)` 的 `len`/`size` 是不是把
+`item_size`/`cap` 传反了），以及为什么 `OsQueue` 初始化后字段会错位。**
+
+**这是一个比"库和内核不兼容"具体得多的 bug，而且很可能一并解释
+为什么 `__real_pp_post` 投了 31 条消息却没人消费。**
