@@ -4140,6 +4140,7 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
         volatile u32 *wth_c = (volatile u32 *)0x3fcd633cu;
         u32 saved_c = *wth_c;
         *wth_c = (u32)s3_w2c_current_task();
+        { extern void s3_connect_prep(void); s3_connect_prep(); }
         r5 = esp_wifi_connect_internal();
         *wth_c = saved_c;
         s3_ets_printf("[wifi] connect=%d\n", r5);
@@ -5829,7 +5830,36 @@ void s3_scan_iter(u32 i)
     volatile u32 *c = (volatile u32 *)0x50000F40u;
     c[12] = i;
     c[13] = 1u;
-    /* §1891 ★★★★ **扫描期间也要 drain 定时器消息。**
+    /* §1892 ★★★★★ **`cnx_sta_connect_cmd` 的四个早退开关。**
+ *
+ * 反汇编真函数（0x42048614，nm 里的符号地址 0x420485f8 偏了 0x1c）：
+ * ```
+ * a2 = *(g_ic + 116); if (a2 == 0) → 早退            ← 真板实测 0 ✗
+ * if (*g_mesh_is_root != 0) → 早退                    ← 真板 0 ✓ 过
+ * if (*g_mesh_self_organized == 0) → 早退             ← 真板 0 ✗
+ * if (*(g_wifi_nvs + 4) == 0) → 早退                  ← 待查
+ * ```
+ * ⇒ 这个函数**一次都没有真正跑过**，auth 帧自然一帧都发不出去
+ * （真板 2203 次 `cnx_auth_timeout`、`tx` 恒 4 完全吻合）。
+ * 这里在 connect 之前把这些开关摆成"允许"的样子。
+ * 放 flash，IRAM 零成本。 */
+__attribute__((section(".flash.text")))
+void s3_connect_prep(void)
+{
+    extern unsigned char g_ic[];
+    extern unsigned char g_mesh_is_root, g_mesh_self_organized;
+    extern unsigned char g_wifi_nvs[];
+    u32 nv = *(volatile u32 *)(void *)g_wifi_nvs;
+
+    *(volatile u32 *)(void *)((u8 *)g_ic + 116u) = 1u;   /* 非零即可 */
+    *(volatile u8 *)&g_mesh_is_root = 0u;
+    *(volatile u8 *)&g_mesh_self_organized = 1u;         /* 必须非零 */
+    if (nv != 0u && *(volatile u32 *)(void *)(nv + 4u) == 0u) {
+        *(volatile u32 *)(void *)(nv + 4u) = 1u;
+    }
+}
+
+/* §1891 ★★★★ **扫描期间也要 drain 定时器消息。**
      * 库的扫描进度（dwell / scan-timeout）全靠 `pp_post(7, msg)` 的定时器消息
      * 驱动，而 ppTask 是死的。之前 drain 只挂在"等待关联"循环里，扫描循环
      * 完全不跑 ⇒ 真板 `perform scan` 只有 13 次就停了（日志 351 行

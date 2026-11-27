@@ -39738,3 +39738,33 @@ flash 的 `s3_wpa_cb_install` 里装 —— **结果一样**：
 最后仍 `关联超时（15000 ms）` ✗ ⇒ 瓶颈已经不在"扫描消息没人处理"，
 而在 **cnx 的 auth 发送路径**本身（`ieee80211_send_setup` 的计数只有 1，
 说明连接流程里根本没构过帧）。
+
+### §1892 ★★★★★ `cnx_sta_connect_cmd` 的四个早退开关（真板取值）
+
+**先记住：nm 里 `cnx_sta_connect_cmd` 的符号地址（0x420485f8）偏了 0x1c**，
+真函数入口是 **0x42048614**（和老 §1888 是同一类问题：库符号地址不可靠）。
+
+反汇编 0x42048614 的检查链：
+
+```
+a2 = *(g_ic + 116);         if (a2 == 0) → 早退
+if (*g_mesh_is_root != 0)   → 早退
+if (*g_mesh_self_organized == 0) → 早退
+if (bbci(gScanStruct+70, 0)) → 走"重新扫描"分支，否则继续
+a2 = *(g_wifi_nvs+4);       if (a2 == 0) → 早退
+r = <cnx_clear_blacklist+0x60>(); if (r == 0) → 早退
+```
+
+真板实测（connect 之前摆好开关后）：
+- `g_mesh_self_organized` = 0x01 ✓（我们写的，生效了）
+- `gScanStruct+70` = 0x02（bit0=0，正常分支 ✓）
+- **`g_ic+116` 写入后又被库清回 0** ✗✗（读出来恒 0）
+
+⇒ FSM 确实进到了"等 auth 超时"的状态（`cnx_auth_timeout` 2203 次），
+说明 auth 定时器被**武装**过 ✓，但 auth 帧始终没构造出来
+（`ieee80211_send_setup` 计数 = 1、`tx` 恒 4）⇒ 卡在
+`cnx_connect_next_ap → 构造 auth 帧` 这一段，而不是入口检查。
+
+新增 `s3_connect_prep()`（flash）：connect 前把 `g_ic+116`、
+`g_mesh_is_root`、`g_mesh_self_organized`、`g_wifi_nvs+4` 摆成"允许"，
+真板复测日志仍是 830 行基线 ✓（无害）。
