@@ -4469,6 +4469,39 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
         s3_ets_printf("[wifi] connect=%d\n", r5);
         (void)s3_wifi_scan();
         cnx_connect_next_ap();
+#ifdef S3_SEND_AUTH
+        /* §2013 ★★★★★ **这里是唯一的活动分支**（`S3_CONNECT_IN_LOOP`）。
+         * 之前把发送块放在 `#elif defined(S3_CONNECT_FIRST)` 里 —— 那是**死代码**，
+         * 所以 RTC 里的 node 一直没被消费。补到这里。
+         * §2014 三项独立验证：`ic_ebuf_alloc(0,3,32)` 直接调用**成功**，
+         * `roundup2(32,4)`=32 正确，只有 `ieee80211_getmgtframe` 返回 0
+         * ⇒ 失败来自**深层调用的窗口溢出**（getmgtframe→ic_ebuf_alloc→
+         * 0x4003edbc→0x4003ebf8→锁），所以必须从**浅上下文**发。 */
+        {
+            u32 np = *(volatile u32 *)(void *)0x500003E4u;
+            if (np != 0u) {
+#ifdef S3_PROBE_GETMGT
+                /* §2016 在**浅上下文**探 getmgtframe，验证 §2014 的窗口溢出假设。 */
+                {
+                    extern int ieee80211_getmgtframe(void *o, int a, int b);
+                    u32 fo2 = 0u;
+                    int gp = ieee80211_getmgtframe(&fo2, 28, 4);
+                    s3_ets_printf("[cone] r=%d\n", gp);
+                }
+#endif
+                /* §2015 **直接调用**（不再经 s3_call_win_a4），省掉 thunk 的
+                 * `entry a1,48` 那一层窗口。 */
+                {
+                    extern int ieee80211_send_mgmt(void *n, int t, int a);
+                    *(volatile u32 *)(void *)0x500003E4u = 0u;
+                    *(volatile u32 *)(void *)0x500003E8u =
+                        (u32)ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
+                    s3_ets_printf("[cone] r=%d\n",
+                                  (int)*(volatile u32 *)(void *)0x500003E8u);
+                }
+            }
+        }
+#endif
     }
 #elif defined(S3_CONNECT_FIRST)
     /* §813: 先 arm connect FSM（它内部 cancel+pp_post(0,0) 起 re-scan，
@@ -4491,7 +4524,7 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
      * 其 +4 = dc d8 7c 5a 7a 46 ✓（GDB 已核对）。
      * 之前用硬编码的 0x3fcd6b48 是错的（差 0x10），而且消费得太早。
      * 这里在 `s3_wifi_scan()` 返回之后（更浅的上下文）再发：
-     *   `ieee80211_send_mgmt(node, 0xA0, 0x00010000)` ⇒ 802.11 AUTH。 */
+     *   `ieee80211_send_mgmt(node, 0xB0, 0x00010000)` ⇒ 802.11 AUTH。 */
     {
         u32 np = *(volatile u32 *)(void *)0x500003E4u;
         if (np != 0u) {
@@ -4501,7 +4534,7 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
             *(volatile u32 *)(void *)0x500003E4u = 0u;
             *(volatile u32 *)(void *)0x500003E8u = (u32)s3_call_win_a4(
                 (void *)&ieee80211_send_mgmt,
-                (void *)np, (void *)0xA0, (void *)0x00010000u, (void *)0);
+                (void *)np, (void *)0xB0, (void *)0x00010000u, (void *)0);
             s3_ets_printf("[cone] r=%d\n",
                           (int)*(volatile u32 *)(void *)0x500003E8u);
         }
@@ -6033,16 +6066,49 @@ void s3_timer_sweep(void)
      * 真实 `ieee80211_node`（真板 0x3fcd6b58，+4 = dc:d8:7c:5a:7a:46）。
      * 这个函数在扫描循环里**每一轮都被调用**，是消费它的最稳位置：
      * 一旦指针出现就立刻发一帧 802.11 AUTH
-     * （`ieee80211_send_mgmt(node, 0xA0, 0x00010000)`，§2006）。 */
+     * （`ieee80211_send_mgmt(node, 0xB0, 0x00010000)`，§2006）。 */
     if (*(volatile u32 *)(void *)0x500003E4u != 0u) {
         extern int s3_call_win_a4(void *fn, void *a0, void *a1,
                                   void *a2, void *a3);
         extern void ieee80211_send_mgmt(void);
-        u32 np = *(volatile u32 *)(void *)0x500003E4u;
-        *(volatile u32 *)(void *)0x500003E4u = 0u;
-        *(volatile u32 *)(void *)0x500003E8u = (u32)s3_call_win_a4(
-            (void *)&ieee80211_send_mgmt,
-            (void *)np, (void *)0xA0, (void *)0x00010000u, (void *)0);
+        /* §2015 这里**只记录不发送**：把 node 复制到 0x500003F0，
+         * 留给 `s3_wifi_associate` 尾部（更浅的上下文）去发。
+         * 依据 §2014：`ic_ebuf_alloc(0,3,32)` 直接调用能成功、`roundup2` 也对，
+         * 只有 `ieee80211_getmgtframe` 在这里返回 0
+         * ⇒ 失败来自调用链太深的窗口溢出。 */
+        *(volatile u32 *)(void *)0x500003F0u =
+            *(volatile u32 *)(void *)0x500003E4u;
+#ifdef S3_PROBE_GETMGT
+        /* §2010 `auth_construct` 的实际分配点是
+         * `ieee80211_getmgtframe(&frame_ptr, len1, len2)`，它内部调
+         * ROM `ic_ebuf_alloc(0, 2/3/4, roundup(size,4))`，返回 NULL 就
+         * 什么都不发（这正是 `r=1` 却无帧的原因候选）。
+         * 这里单独探一次：返回值 != 0 说明 eb 池可用。 */
+        {
+            extern void ieee80211_getmgtframe(void);
+            u32 fout = 0u;
+            u32 fp = (u32)s3_call_win_a4((void *)&ieee80211_getmgtframe,
+                                         (void *)&fout, (void *)28, (void *)4,
+                                         (void *)0);
+            *(volatile u32 *)(void *)0x500003ECu = fp;
+            s3_ets_printf("[cone] r=%d\n", (int)fp);
+            /* §2011 直接探 ROM 的 eb 分配器（`ic_ebuf_alloc` 的跳转桩），
+             * 参数与 `ieee80211_getmgtframe` 内部完全一致：(0, 3, 32)。 */
+            {
+                typedef void *(*s3_eb_fn)(u32, u32, u32);
+                void *eb = ((s3_eb_fn)(void *)0x40005ad8u)(0u, 3u, 32u);
+                s3_ets_printf("[cone] r=%d\n", (int)(u32)eb);
+                /* §2012 `ieee80211_getmgtframe` 第一句是
+                 * `roundup2(len1+len2, 4)`；若它返回垃圾（>256）则类型变 4、
+                 * 尺寸变巨大 ⇒ 分配必失败。直接问它要 32 的圆整值。 */
+                {
+                    typedef u32 (*s3_ru_fn)(u32, u32);
+                    u32 ru = ((s3_ru_fn)(void *)0x40005b14u)(32u, 4u);
+                    s3_ets_printf("[cone] r=%d\n", (int)ru);
+                }
+            }
+        }
+#endif
         s3_ets_printf("[cone] r=%d\n",
                       (int)*(volatile u32 *)(void *)0x500003E8u);
     }

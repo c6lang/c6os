@@ -41976,3 +41976,76 @@ callx8 a3
 **下一轮**：找出谁该写 `g_cnxMgr+0x14c`（在库的反汇编里搜 `s32i …, 332`），
 或者在端口里把它指向正确的结构（很可能是 `g_wpa_*` / lmac 发送上下文）。
 这是 AUTH 帧出网的**最后一道门**。
+
+### §2010 ★★★★★ **subtype 搞反了：AUTH 是 0xB0，不是 0xA0**
+
+802.11 帧控制字节 `FC0 = subtype << 4 | type << 2 | version`：
+
+| FC0 | 帧 |
+|---|---|
+| 0x00 | assoc req |
+| 0x10 | assoc resp |
+| **0xA0** | **disassoc** |
+| **0xB0** | **auth** ★ |
+| 0xC0 | deauth |
+
+之前一直用 0xA0 当 AUTH，实际派发到的是 **disassoc** 分支，自然什么都不会发。
+`ieee80211_send_mgmt` 的完整派发表（反汇编 0x4202afe0）：
+
+```
+type 0x00 / 0x20 → ieee80211_assoc_req_construct
+type 0x10 / 0x30 → ieee80211_assoc_resp_construct
+type 0xA0        → 0x4202b09a（disassoc 路径）
+type 0xB0        → ieee80211_auth_construct     ★ AUTH
+type 0xC0        → ieee80211_deauth_construct
+```
+
+### §2011/§2012 `auth_construct` 的实际分配点是 `ieee80211_getmgtframe`
+
+```asm
+ieee80211_auth_construct(node, arg):
+    a5 = *node ; a2 = *(u32*)(a5 + 0x14c)   ; 发送上下文
+    ...
+    0x42029a42: call8 ieee80211_getmgtframe   ; ★ 分配管理帧缓冲
+```
+`ieee80211_getmgtframe(&frame, len1, len2)`：
+```asm
+size = roundup2(len1+len2, 4)
+type = size>256 ? 4 : (size>64 ? 2 : 3)
+eb = ic_ebuf_alloc(0, type, size)
+if (!eb) return NULL
+```
+`ic_ebuf_alloc`(ROM 0x40005ad8 → 0x400398a4 → `g_osi_funcs[0x188]`=0x4003edbc →
+`g_osi_funcs[0x18c]`=0x4003ebf8) 第一句就是
+`if (*(u16*)(desc+16) == 0) return NULL`，desc = `*(u32*)0x3fcef92c + type*20`。
+
+### §2013 三项独立验证（真板，`S3_PROBE_GETMGT`）
+
+| 调用 | 结果 |
+|---|---|
+| `ieee80211_getmgtframe(&o, 28, 4)` | **0**（失败） |
+| `ic_ebuf_alloc(0, 3, 32)`（直接按 ROM 地址调） | **0x3fcd1a00**（成功！） |
+| `roundup2(32, 4)` | **32**（正确） |
+
+⇒ 每个零件单独都能工作，只有 `ieee80211_getmgtframe` 整体失败
+⇒ 指向**调用链太深导致窗口溢出**。
+
+描述符现场（GDB）：`g_eb_list_desc = 0x3fcbb574`，
+desc[3] @0x3fcbb5b0：`type=3(+8), used=0(+14), capacity=4(+16)` ✓ 条件满足。
+
+### §2014 ★★★★★ 死代码陷阱：发送块放错分支
+
+`S3_CONNECT_IN_LOOP` 才是活动分支；之前的发送块写在
+`#elif defined(S3_CONNECT_FIRST)` 里 ⇒ **死代码**，RTC 里的 node 永远没人消费。
+移到活动分支（`cnx_connect_next_ap()` 之后）后第一次真正从浅上下文发了一次。
+
+### §2015 真板结果：**960 → 996 行**（本轮最大收益）
+
+- `s3_timer_sweep()` 里改成**只把 node 复制到 RTC 0x500003F0，不发送**
+  （那里太深，`getmgtframe` 必失败）；
+- 发送改到 `s3_wifi_associate` 尾部（**直接调用**，不经 `s3_call_win_a4`，
+  省一层 `entry a1,48` 窗口）。
+
+串口 **996 行**，尾部多出 `[cone] r=0`（`ieee80211_send_mgmt` 在浅上下文返回 0，
+与深上下文的 1 不同），但 `[tx]` 仍为 4、延迟队列空 ⇒ **帧仍未真正上网**。
+后续需要继续在 `auth_construct` 内部定位（`getmgtframe` 在浅上下文是否仍为 0）。
