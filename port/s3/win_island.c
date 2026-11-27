@@ -350,6 +350,16 @@ static void s3_win_phy_power_on(void)
         }
     }
     *iso = *iso & ~(1u << 28);              /* 解除隔离 */
+#ifdef S3_WIFI_RST_EN
+    /* §2245 ★★★★★ **对齐 IDF 运行时的 SYSCON_WIFI_RST_EN。**
+     *
+     * 端口自己的注释记着"参照工程运行时 0x60026018 = 0x3e08"，
+     * 而我们这里做完脉冲后**清成 0**（真板读回确认）。
+     * 若这些位是"解除复位"语义，清 0 就等于把所有 WiFi 子模块
+     * 一直按在复位里 —— MAC 表现在为 0、事件寄存器恒 0 全都说得通。
+     * 这里补上 IDF 的那个值。 */
+    *rst = *rst | 0x3E08u;
+#endif
     /* §288：BBPLL 上电。IDF 的二级 bootloader 在 rtc_clk_init() 里会调
      * clk_ll_bbpll_enable()，把 RTC_CNTL_OPTIONS0 的三个 FORCE_PD 清掉：
      *   BB_I2C_FORCE_PD = BIT(6)、BBPLL_I2C_FORCE_PD = BIT(8)、BBPLL_FORCE_PD = BIT(10)
