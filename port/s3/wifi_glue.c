@@ -4085,6 +4085,21 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
         s3_ets_printf("[do] ok\n");
         ic_enable_rx();
         s3_ets_printf("[rx] ok\n");
+#ifdef S3_RX_RESTART
+        /* §1929 试验：**按正确顺序重开 RX DMA**。
+         * 端口是在 `0x60033084` 已经置了 bit31 之后才去挂 RX 环的
+         * （库的 ring 和端口自己的写混在一起）；硬件在使能状态下改基址
+         * 有可能不生效。这里先关、重写基址、再开。 */
+        {
+            volatile u32 *en = (volatile u32 *)0x60033084u;
+            volatile u32 *base = (volatile u32 *)0x60033088u;
+            u32 b = *base;
+            *en = 0u;
+            *base = b;
+            *en = 0x80000000u;
+            s3_ets_printf("[snif] rx restart base=%x\n", (unsigned)b);
+        }
+#endif
 #ifdef S3_IDF_ONLY_REGS
         /* §1928 ★★★★★ 4 KB 寄存器 diff（0x60033000..0x60033FFF，IDF 扫描中
          * vs 我们跑完 demo）里，**只有 IDF 非零、我们为 0** 的只有 5 个：
