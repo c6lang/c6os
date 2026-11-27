@@ -822,6 +822,18 @@ void s3_rx_scan_mgmt(void)
      * 拿到的 np 是**全零内存**，而同轮结束后 RTC `0x500003E4` 变成
      * `0x3fcd6a78`，`*node=0x3fcd62e0`、`+4/+8` 正是目标 BSSID
      * `dc:d8:7c:5a:7a:46` ⇒ node 是对的，只是我们发得太早。 */
+#ifdef S3_AUTH_REPEAT
+    /* §2173 **信号放大实验**：原来是"只发一次"（RTC 0x500003B4 做一次性标志）。
+     * 改成每 8 轮发一次 —— 若 TX 真的能用，AP 总该回应至少一次；
+     * 若 100 轮过去 `S3_RX_GRAB[1]` 仍是 0，就能**确定** TX 在空口上没起作用。 */
+    if ((g_rx_grab[0] & 7u) == 0u) {
+        u32 np2 = *(volatile u32 *)(void *)0x500003E4u;
+        if (np2 >= 0x3f000000u && np2 < 0x40000000u
+            && *(volatile u32 *)(void *)np2 != 0u) {
+            { extern void s3_top_send_auth(void); s3_top_send_auth(); }
+        }
+    }
+#else
     if (*(volatile u32 *)(void *)0x500003B4u == 0u) {
         u32 np2 = *(volatile u32 *)(void *)0x500003E4u;
         if (np2 >= 0x3f000000u && np2 < 0x40000000u
@@ -830,6 +842,7 @@ void s3_rx_scan_mgmt(void)
             { extern void s3_top_send_auth(void); s3_top_send_auth(); }
         }
     }
+#endif
 #endif
     /* §2047 ★★★★★ **TX 总开关。**
      * 真板实测 `0x60033084 = 0x80000000` —— **只有 bit31（RX）**。
