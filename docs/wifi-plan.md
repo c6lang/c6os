@@ -41287,3 +41287,48 @@ BSS 交给 `cnx_start_handoff_cb`。端口的手工扫描已经能收帧（633 �
 1. 让 `cnx_start_handoff_cb` 直接在端口上下文里被调用（同步）；
 2. 或者绕过扫描：把库扫描缓存里目标 BSS 记录**手工填好**，让
    `scan_find_bss(bssid)` 能命中，再看 connect 是否直接进 AUTH。
+
+### §1967 库**内部**互相调用没法 `--wrap`（重要方法学结论）
+
+对 `cnx_sta_connect_cmd` 加
+`-Wl,--wrap=cnx_sta_connect_cmd -Wl,--defsym=__wrap_cnx_sta_connect_cmd=s3_wrap_cnx_cmd`，
+真板 RTC `0x500003C0` 里**没有任何一次**计数器递增 ⇒ 包装壳一次都没被调用。
+反汇编也直接印证：`ieee80211_sta_connect` 里是
+`call8 42048a48 <cnx_sta_connect_cmd>`，**直接调用**，没走壳。
+
+原因：`--wrap` 只作用于"最终链接时仍**未定义**"的符号引用；而
+libnet80211.a 内部互相引用在归档展开时就已经解析掉了，所以**库内部的
+调用一律绕不过去**。之前 `ieee80211_sta_connect`（§1866 的计数器恒 0）、
+`wifi_set_config_process`（§1951 的断点 0 命中）都是同一个原因，
+**不能据此判断"没被调用"**。
+
+⇒ 对库内部函数的取证只能用：
+1. 反汇编推路径；
+2. 端口自己在**进入点前后**写的 RTC 槽（`s3_drive_connect` 那种）；
+3. 改库二进制（`tools/patch_halinit.py` 那套）。
+
+### §1968 当前 connect 链路的准确状态（882 行基线）
+
+```
+s3_drive_connect()
+  → 清 vif[0x154] 1→0            (§1965，RTC c[15]=1 证明原来确实是 1)
+  → wifi_connect_process(msg)
+      → ieee80211_sta_connect()
+          → cnx_sta_connect_cmd(chan)
+              → 扫描路径：scan_remove_probe_ssid / scan_set_desChan /
+                scan_add_probe_ssid / scan_build_chan_list /
+                scan_start(cfg, 2, cnx_start_handoff_cb, 0) → 返回 0
+      返回值 = 0x300A  ⇒ cnx_sta_connect_cmd 返回了**非 0**（被映射成 0x300A）
+```
+`cnx_sta_connect_cmd` 里唯一的非 0 返回是 **0x3011**：
+```asm
+a3 = *(u8*)(gScanStruct(0x3fcd5bd0) + 70)
+if (a3 & 1) return 0x3011;      ; ★ 这一位目前是 1
+```
+（前置门：`*(g_ic+116) != 0` + `!g_mesh_is_root` + `g_mesh_self_organized`，
+GDB 静态读到 `*(g_ic+116)==0`，与"返回非 0"矛盾 —— 说明 connect 时刻
+这几个全局的状态和事后读到的不一样，下一轮用 RTC 槽在**调用前后**各记一次。）
+
+**下一轮**：在 `s3_drive_connect` 里、调用 connect 之前把
+`*(u8*)(0x3fcd5bd0 + 70) & 1` 清掉，并把 `g_ic+116`/`g_mesh_is_root`/
+`g_mesh_self_organized`/`*(g_ic+116)` 四个值记进 RTC，一次就能判定到底卡哪个门。
