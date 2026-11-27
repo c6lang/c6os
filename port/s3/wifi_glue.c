@@ -1693,6 +1693,18 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
     }
 #endif
     B_OUT(2u);
+#ifdef S3_PP_PUMP
+    /* §1897 ppTask 自己不会退出（死循环），借"recv 返回非 1 → retw"这个
+     * 库自己的退出路径：预算用完就让这次 recv 返回 0，ppTask 立刻返回，
+     * 控制权回到我们的上下文。 */
+    {
+        extern u32 g_s3_pp_budget;
+        if (g_s3_pp_budget != 0u) {
+            g_s3_pp_budget = g_s3_pp_budget - 1u;
+            if (g_s3_pp_budget == 0u) { return 0; }
+        }
+    }
+#endif
     /* §1878 ★★★★★ **阻塞式 recv 失败时不能把 0 交回去。**
      * ppTask 主循环（`403823b9: beqi a10, 1`）拿到非 1 就 `retw` 退出，
      * 内核随即把它的槽置成 FREE（真板取证 `g_tasks+0x2E == 0`），
@@ -1915,6 +1927,14 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
      * §727 的 JTAG 实测结论本来就是"8192 会溢出，抬到 16384 安全"，
      * 24576 是后来额外加的余量 —— 那时候 tcpip 线程还不存在，所以够用。 */
     if (stack < 16384u) { stack = 16384u; }
+#ifdef S3_PP_PUMP
+    /* §1897 记下库给 ppTask 的**真入口**（DRAM g_s3_diag[21]），
+     * 稍后由 s3_pp_task_pump() 在我们的上下文里直接跑一遍它的消息循环。 */
+    if (name != 0 && name[0] == 'w' && name[1] == 'i' && name[2] == 'f') {
+        extern volatile u32 g_s3_diag[];
+        g_s3_diag[21] = (u32)fn;
+    }
+#endif
 #ifdef S3_PP_BIG_STACK
     /* §1896 实验：给 ppTask 单独抬栈。真板实测 20480 都放不下
      * （栈池 40960：主任务 16384 已在用）⇒ bringup rc=257，日志只剩 96 行。
@@ -2642,7 +2662,8 @@ int s3_start_direct(void)
     S3_ST(35u);
     {
         extern int wifi_start_process(void);
-        r = ((int (*)(void *))(void *)&wifi_start_process)((void *)S3_MSG_START);
+        int (*fp)(void *) = (int (*)(void *))(void *)&wifi_start_process;
+        r = fp((void *)S3_MSG_START);
     }
     S3_ST(36u);
     s3_ets_printf("[startp] r=%d\n", r);
@@ -6011,6 +6032,10 @@ void s3_connect_prep(void)
          * `sta is connecting, return error`（0x3007）。默认关闭。 */
         { extern void s3_drive_connect(void); s3_drive_connect(); }
 #endif
+#ifdef S3_PP_PUMP
+        /* §1897 让库自己把 connect 相关消息跑一遍（在我们的上下文里） */
+        { extern int s3_pp_task_pump(u32 budget); (void)s3_pp_task_pump(12u); }
+#endif
     }
 #endif
 #ifdef S3_APNUM_FLASH
@@ -6890,6 +6915,33 @@ int __wrap_ieee80211_ioctl_process(void *msg)
 
     return r;
 }
+
+#ifdef S3_PP_PUMP
+u32 g_s3_pp_budget = 0u;   /* §1897 非零时 ppTask 泵的剩余 recv 预算 */
+
+/* §1897 ★★★★★ **在我们的上下文里泵 ppTask 的消息循环。**
+ *
+ * ppTask 是库的消息循环（recv xphyQueue → 按 sig 分发 → 调 handler）。
+ * 它作为**独立任务**跑起来时，窗口化切换会把 windowstart/windowbase 弄坏
+ * （真板 `bWu2` 窗口下溢）；但它做的事其实可以在**我们的上下文**里做：
+ * 直接 call8 库给的真入口，用 `g_s3_pp_budget` 让 recv 在预算用完后返回 0，
+ * 于是 ppTask 走它自己的 `retw` 退出路径，控制权回到我们手里。
+ * 这样既让库自己维护 cnx 状态机，又完全不涉及任务切换。
+ * 入口地址来自 `_task_create` 时记下的 g_s3_diag[21]。 */
+__attribute__((section(".flash.text")))
+int s3_pp_task_pump(u32 budget)
+{
+    extern volatile u32 g_s3_diag[];
+    typedef void (*pp_entry_t)(u32, u32, u32, u32, u32, u32, u32, u32);
+    u32 e = g_s3_diag[21];
+    if (e < 0x40300000u || e >= 0x43000000u) { return -1; }
+    g_s3_pp_budget = budget;
+    ((pp_entry_t)(void *)e)(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    g_s3_pp_budget = 0u;
+    g_s3_diag[22] = g_s3_diag[22] + 1u;
+    return 0;
+}
+#endif
 
 /* §1896 库任务的栈尺寸（flash）：ppTask 是 windowed ABI、调用链极深，
  * 16384 可能不够（§727 实测 8192 时 sp 已低于栈基 0x520 字节）。
