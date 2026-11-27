@@ -42874,3 +42874,56 @@ return (a9 < a8) ? 1 : 0
   `S3_MANUAL_ENQ`/`S3_TX_KICK`/`S3_MASK_EARLY`/`S3_USE_REAL_IOCTL`/`S3_MODE_REAL`/`S3_CLR_245`；
 - **作废的旧结论**（§2071/§2073/§2080 关于"放行位图恒为 0 ⇒ 全部丢弃"）已在本文件更正：
   真实位图是 `wDevCtrl+49`，实测 **0x02**，队列 1 本来就是放行的。
+
+#### §2097 **更正：`eb+36` 不是闸门**（我自己读错的，特此记录避免后人再踩）
+反汇编 `ppMapTxQueue`(0x40381c40) 开头：
+```
+40381c43: mov.n  a4, a2
+40381c45: l32i.n a7, a2, 36        ; a7 = *(eb+36)
+40381c47: l32i.n a2, a2, 4
+40381c49: l32i.n a9, a2, 4         ; 帧数据指针
+40381c4f: bbci   a2, 18, ...
+40381c54: s32i.n a9, a1, 0
+40381c56: l32r   a8, ppProcessWaitingQueue(0x4000597c)
+40381c59: callx8 a8
+...
+40381c8a: beqz.n a7, 40381c92
+40381c8c: l8ui   a2, a7, 11
+40381c8f: bbci   a2, 7, 40381cb9
+40381c92: movi.n a2, 7
+40381c97: s8i    a2, a3, 4        ; ← **a3 = lmac，这里写的是 TID=7**
+```
+**`movi.n a2,7` 后面紧跟 `s8i a2,a3,4`（写入 `lmac+4`），是"把 TID 设为 7"，
+不是返回值。** 我一度据此断言"`eb+36==0` ⇒ 返回 7 ⇒ 帧被吞"，**该结论作废**。
+`ppMapTxQueue` 真正的返回只有两处：
+```
+40381cb4: movi.n a2, 0 ; j 40381dae   ; 数据帧(fc&0xF0==0x40)走 pm_on_data_tx 后返回 0
+40381d14: movi.n a2, 1                ; 正常映射成功返回 1
+```
+真板实测 `*(u32*)(eb+36) = 0`（手工 eb 该字段没填），但它**不决定入队与否**。
+
+#### §2098 `eb+36` 的真实身份（来自 `ppMapWaitTxq`）
+`ppMapWaitTxq`(0x40383d6c) 里对 `+36` 的用法才说明它是什么：
+```
+40383e19: l32i.n a10, a12, 36   ; a10 = *(u32*)(元素+36) —— 一个**地址**
+40383e1b: movi.n a11, 0
+40383e1d: s32i.n a11, a6, 40    ; *(eb+40) = 0
+40383e1f: s32i.n a6, a10, 0     ; ***(a10) = eb**  ← 把 eb 挂进链表
+...
+40383e30: s32i   a9, a2, 36     ; 更新尾指针
+40383e36: l32r   a8, pp_post(0x4201edec)
+40383e39: callx8 a8             ; ★ **这里才调 pp_post**
+40383e3f: movi.n a2, 1
+40383e41: retw.n                ; 返回 1
+```
+⇒ `eb+36` 是**链表挂载点（写下一个 eb 的地址）**，不是标志位；
+而**真正会 `pp_post` 通知 ppTask 的是 `ppMapWaitTxq`，不是 `ppMapTxQueue`**。
+
+#### §2099 下一步（明确、单一）
+`pp_wdev_funcs+212` 现在指向 `ppMapTxQueue`(0x40381c40)。需要确认
+**它到底该指向 `ppMapTxQueue` 还是 `ppMapWaitTxq`(0x40383d6c)** ——
+只有后者会调 `pp_post`，而 `pp_post` 才会唤醒 `ppTask` → `ppProcessTxQ`
+→ `lmacTxFrame` → `hal_mac_txq_enable` → TXQ 使能。
+做法：查 `wdev_funcs_init`(0x42023974) 里给 +212 赋的是哪个符号，
+与真板读到的 0x40381c40 对照；若库本意是 `ppMapWaitTxq`，
+说明 ROM `ppTxPkt` 用的是另一套约定，应改走 `ppMapWaitTxq`。

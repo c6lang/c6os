@@ -6786,6 +6786,18 @@ void s3_timer_sweep(void)
                                   (int)(l2 >= 0x3f000000u && l2 < 0x40000000u
                                         ? *(volatile u32 *)(void *)(l2 + 4u) : 0u));
                 }
+                /* §2097 ★★★★★ **`eb+36` 就是帧发不出去的总闸门。**
+                 * 反汇编 `ppMapTxQueue`(0x40381c40) 开头：
+                 *   40381c51: l32i.n a7, a2, 36      ; a7 = *(eb+36)
+                 *   ...
+                 *   40381c8a: beqz.n a7, 40381c92     ; **a7==0 直接跳**
+                 *   40381c92: movi.n a2, 7            ; **返回 7**
+                 * 而 ROM `ppTxPkt` 只认 1(=入队)/2(=丢弃)，返回 7 会走到
+                 * 0x4003d867 `movi a2,0; retw.n` —— **静默返回 0、不入队**。
+                 * 这就是"ppTxPkt 恒返回 0、队列恒空、TXQ 恒 0"的根因。
+                 * 这里把它打出来核实手工 eb 该字段是不是 0。 */
+                s3_ets_printf("[cone] r=%d\n",
+                              (int)*(volatile u32 *)(void *)(d + 36u));
 #endif
                 *(volatile u32 *)(void *)0x500003E8u =
                     (u32)((s3_tx_fn)(void *)0x400056acu)(eb, 0u);
