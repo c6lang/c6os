@@ -4023,7 +4023,10 @@ static u64 statfs_put_(u64 ubuf, u32 bsize, u32 blocks, u32 bfree)
     for (i = 0ull; i < 120ull; i++) {
         st[i] = 0u;
     }
-    put64(st + 0u, 0x858458f6ull);            /* f_type = RAMFS_MAGIC */
+    /* Chrome 会按 statfs.f_type 判断数据目录是不是可用的本地文件系统
+     * （真实 Linux 上 /tmp 是 tmpfs）。报 RAMFS_MAGIC 它可能直接判定
+     * “cannot read and write to its data directory”。用 TMPFS_MAGIC 对齐。 */
+    put64(st + 0u, 0x01021994ull);            /* f_type = TMPFS_MAGIC */
     put64(st + 8u, (u64)bsize);               /* f_bsize */
     put64(st + 16u, (u64)blocks);             /* f_blocks */
     put64(st + 24u, (u64)bfree);              /* f_bfree */
