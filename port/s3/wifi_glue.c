@@ -6637,6 +6637,9 @@ int s3_wifi_wait_connected(int ms)
 volatile u32 g_s3_dbg_gate = 0u;
 #endif
 
+/* §2237 移到 flash：IRAM 零余量，而 `S3_BODY_SPILL`（整圈 spill）需要
+ * 100+ 字节 IRAM。本函数只在启动时跑一次，flash 可用，搬走安全。 */
+__attribute__((section(".flash.text")))
 u32 s3_wifi_bringup(void)
 {
     u32 i = 0u;
