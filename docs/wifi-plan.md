@@ -40752,3 +40752,29 @@ Round 58 末的构型（**sniffer 保持开启** + `S3_NO_TIMER_DISPATCH`）里�
 2. BSS 表仍空（§1939）⇒ 连接要成功，得先让 `weforpay.com` 真的出现在空口里
    （手机热点当时是关的），或者绕过 BSS 表直接用
    `S3_BSSID_DIRECT2`（`dc:d8:7c:5a:7a:46` / ch6）发起定向连接。
+
+### §1942 ★★★★★ 手机热点确认在空口里（IDF 参照工程实测）
+
+烧 `tools/ref/idfscan` 抓一轮：
+
+```
+[scan] round=0 rc=0 apnum=23
+[ap] 1 ssid="CMCC-dMnZ"     bssid=fa:de:73:4f:e9:c8 ch=8  rssi=-56 auth=4
+[ap] 2 ssid="weforpay.com"  bssid=dc:d8:7c:5a:7a:46 ch=6  rssi=-57 auth=4  ★
+[ap] 0 ssid="TCLTCL"        bssid=ba:56:00:98:e8:ac ch=1  rssi=-37 auth=3
+```
+⇒ **目标 AP 在线**（ch6、-57dBm、WPA2-PSK、BSSID 与端口里写死的一致）。
+所以 c6LOS 连不上**不是环境问题**，是 BSS 表那一步没走通。
+
+### §1943 下一步锁定 `0x42033318`（BSS 加入的局部函数）
+
+`ieee80211_parse_beacon`(0x42033998) 的 `call8` 目标里，除了 `wifi_log` 和
+regdomain 检查，只有一个 **没有符号的局部函数 `0x42033318`**
+（`nm -n` 显示它夹在 `scan_parse_beacon`(0x42032668+0xcac=0x42033314)
+和 `ieee80211_decap`(0x420334cc) 之间，长 0x1b4）。
+它就是"信标 → BSS 表"的加入函数。§1939 的"计数在涨、表项全零"就出在这里。
+
+⚠️ **DRAM 零余量（实测）**：给 §1942 的 wrapper 加两个 `static u32`
+就直接 `ld: S3 BSS/stack collision`。**任何新增静态变量都不行**，
+计数只能借用 `g_s3_diag[]`；格式串也算 IRAM，尽量复用。
+另外 `s3_ets_printf` **不支持 `%.32s`**（§1939 已记），要截断必须先拷到临时 buffer。

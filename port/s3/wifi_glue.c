@@ -7103,6 +7103,48 @@ void s3_ap_list_dump(void)
 }
 #endif
 
+#ifdef S3_TRACE_BCN
+/* §1942 抓 `scan_parse_beacon` 的入参：确认空口里现在有哪些 SSID
+ * （尤其是手机热点 `weforpay.com` 到底开没开）。 */
+__attribute__((noinline))
+__attribute__((section(".flash.text")))
+int s3_wrap_parse_beacon(void *a2, void *a3, void *a4, void *a5)
+{
+    extern int __real_scan_parse_beacon(void *, void *, void *, void *);
+    u32 p;
+    g_s3_diag[35] = g_s3_diag[35] + 1u;      /* 调用次数（复用 diag，省 BSS） */
+    if (g_s3_diag[35] <= 3u) {
+        s3_ets_printf("[pb] a2=%x a3=%x a4=%x a5=%x\n",
+                      (u32)a2, (u32)a3, (u32)a4, (u32)a5);
+    }
+    /* 哪个参数指着形态像 802.11 头（fc/type）的内存，就把它前 16 字节打出来 */
+    for (p = 0u; p < 3u; p++) {
+        u32 q = (p == 0u) ? (u32)a2 : ((p == 1u) ? (u32)a3 : (u32)a4);
+        if (q >= 0x3f000000u && q < 0x40000000u) {
+            const u8 *b = (const u8 *)q;
+            u32 fc = (u32)b[0];
+            if ((fc & 0xfcu) == 0x80u && g_s3_diag[40] < 6u) {
+                g_s3_diag[40] = g_s3_diag[40] + 1u;
+                /* beacon: hdr 24 字节，之后是 IE；SSID IE 通常第一个 */
+                {
+                    const u8 *ie = (const u8 *)q + 36u;
+                    u32 il = (u32)ie[1];
+                    if (ie[0] == 0u && il <= 32u) {
+                        char tmp[33];
+                        u32 k;
+                        for (k = 0u; k < il; k++) { tmp[k] = (char)ie[2u + k]; }
+                        tmp[il] = 0;
+                        s3_ets_printf("[pb] ssid=%s bssid=%02x%02x%02x%02x%02x%02x\n",
+                                      tmp, b[10], b[11], b[12], b[13], b[14], b[15]);
+                    }
+                }
+            }
+        }
+    }
+    return __real_scan_parse_beacon(a2, a3, a4, a5);
+}
+#endif
+
 #ifdef S3_TRACE_SETCHAN
 /* §1935 追 `wifi_set_channel_process` 到底有没有被调用。
  * 反汇编 `esp_wifi_set_channel`(0x4204441c) 确认消息布局：
