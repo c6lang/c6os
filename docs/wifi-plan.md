@@ -40519,3 +40519,45 @@ scannum = 0 / 0x60033C3C = 0
 (b) **TX 对称性验证**：让端口发一帧（哪怕是 probe request），用 IDF 的
     扫描工程在另一台设备/或在同一台设备上抓，判断"射频到底有没有出/进"。
     如果 TX 也没有，那就不是接收路径的问题，而是整个 RF 前端没起来。
+
+### §1931 ★★★★★ `pm_wake_done` 补丁：库里所有 ioctl 类型现在都能处理了
+
+§1921/§1922 的根因是 `ieee80211_ioctl_process` 里凡是
+`type ∉ [52,54] ∪ [57,81]` 的消息都会 `call8 pm_wake_done`，回来以后
+调用方 `a2` 被清 0，下一条 `l8ui a8,a2,1` 必崩。端口只能**丢弃**这些
+类型（`S3_IOCTL_TYPE_FILTER`）——代价是 `esp_wifi_set_channel` 这类
+ioctl **永远不会被处理**（再加上 `S3_DROP_IOCTL` 把所有
+`msg[4]==ieee80211_ioctl_process` 的消息全丢掉，等于全废）。
+
+`tools/patch_halinit.py` 新增第四处补丁（按字节模式，唯一性已验证）：
+
+```
+pm_wake_done 开头 6 字节
+  36 41 00 81 e2 e1   ; entry a1,32 ; l32r a8,=g_pm
+→ 0c 02 1d f0 3d f0   ; movi.n a2,0 ; retw.n ; nop.n
+```
+`pm_wake_done` 只是把 `g_pm+0x124` 的引用计数减一，端口环境里 `g_pm`
+本来就没初始化 ⇒ 直接返回 0 没有副作用。
+
+真板验证：**同时去掉 `S3_IOCTL_TYPE_FILTER` 和 `S3_DROP_IOCTL`，
+864 行日志，没有崩溃**（说明以前那些"ioctl 消息一处理就崩"的现象
+全部来自这一条 `pm_wake_done` 调用）。
+
+### §1932 但信道还是没设上：`[ch] s=0 g=0 p=255 c=255`
+
+即使 ioctl 全部放行，真板仍然是：
+
+```
+[ch] s=0 g=0 p=255 c=255      ← esp_wifi_set_channel(6) 返回 0，但读回还是 0xFF 哨兵
+```
+端口自己的 RX 环搜索也证实环里没帧：
+```
+g_s3_diag[36] = 806   （扫过的描述符数）
+g_s3_diag[35] = 0     （没找到任何 "CMCC"/信标特征）
+g_s3_diag[29] = 11    （主动 lmacProcessRxSucData 次数）
+```
+
+⇒ 射频不调到任何信道（`p=255/c=255`）与"环里 0 帧"是**同一件事**。
+下一步：查 `esp_wifi_set_channel` 的消息到底有没有被 ppTask 消费
+（在 `s3_ioctl_wrap_real` 里记 msg[0] 类型计数），或者直接调
+库内部的 `wifi_set_channel_process(msg)` 把信道强制设上。

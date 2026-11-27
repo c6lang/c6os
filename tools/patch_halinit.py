@@ -98,6 +98,32 @@ else:
     print("patch_halinit: NULL msg pattern is not unique (%d)" % n_hit, file=sys.stderr)
     sys.exit(1)
 
+# §1931 ★★★★★ 第四处补丁：把 `pm_wake_done()` 变成**直接返回 0**。
+#
+# 起因（§1921/§1922）：`ieee80211_ioctl_process` 里凡是不属于
+# `type ∈ [52,54] ∪ [57,81]` 的消息都会 `call8 pm_wake_done`，回来以后
+# 调用方的 a2（消息指针）被清零，紧接着 `l8ui a8, a2, 1` 必崩
+# （真板 exccause=0 / excvaddr=1）。端口只能靠"丢弃这些类型的消息"绕开，
+# 但这样库里所有其它 ioctl（包括**设置信道**）都永远不生效。
+#
+# `pm_wake_done` 只是把 `g_pm+0x124` 的引用计数减一，端口环境里
+# `g_pm` 根本没被初始化，做与不做没有区别。
+# 把开头 6 字节（`entry a1,32` + `l32r a8,=g_pm`）换成
+# `movi.n a2,0 ; retw.n ; nop.n`（0c 02 1d f0 3d f0）⇒ 立刻返回 0。
+# 6 字节模式在整个镜像中唯一（已验证）。
+PM_PAT = bytes.fromhex("36410081e2e1")
+PM_NEW = bytes.fromhex("0c021df03df0")
+n_hit = data.count(PM_PAT)
+if n_hit == 1:
+    pos = data.find(PM_PAT)
+    data[pos:pos + 6] = PM_NEW
+    print("patch_halinit: pm_wake_done -> return 0 @ %#x" % pos)
+elif n_hit == 0:
+    pass
+else:
+    print("patch_halinit: pm_wake_done pattern is not unique (%d)" % n_hit, file=sys.stderr)
+    sys.exit(1)
+
 # 补丁改了 3 字节镜像数据，必须重算 IDF 校验和字节和末尾的 SHA-256，
 # 否则严格校验的 IDF 二级 bootloader 会拒绝启动（E: Checksum failed）。
 # 镜像布局（tools/mkimg.py）：段数据... + 1 字节 XOR 校验和 + 32 字节 SHA-256，
