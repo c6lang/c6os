@@ -43339,3 +43339,65 @@ cnx_rc_search(0x42048fc0)
 `g_ic+0x1E9`（`esp_wifi_connect_internal` 的门：`>= 2` 才放行）实测是 **0**。
 下一轮应当把 `[v4]wifi|going for connection` 的 `l32r` 字面量找出来，
 沿它的槽位一路对齐 —— 这是 auth 帧能否真正构造的最后一段。
+
+## §2116 `new_bss` 的来路（本轮未解，留给下一轮）
+
+`[v4]wifi|new_bss=%p, cur_bss=%p, new_chan=<%d,%d>, cur_chan=%d`
+来自 `0x420480b8`（`cnx_do_handoff_internal` 在 0x4204910a 调它）：
+
+```
+420480bb: a4 = g_ic
+420480be: a6 = g_cnxMgr; a6 += 0xf00
+420480c3: a9 = *(u32*)(g_ic+16)          ; ic_vap
+420480cf: a2 = *(u32*)(a6+64)            ; **new_bss = *(u32*)(g_cnxMgr+0xf40)**
+420480d8: a5 = *(u32*)(g_ic+116)         ; mesh vif
+420480dd: beqz a5, ...                   ; mesh vif 为 0 时跳过
+         （否则 g_mesh_is_root==0 && g_mesh_self_organized!=0 → movnez a2,0）
+4204810e: wifi_log(fmt = 0x3fcb5252)
+```
+
+另一个调用点是 **0x42048a5f**，它只在 `*(u32*)(0x3fcd7278)`（= `g_cnxMgr+0xf80`，
+"待处理 handoff"）非 0 时才调；真板实测该指针 **恒为 0** ⇒ 那条路没走。
+
+**本轮做了两件事，但日志一行没变（940 行、`new_bss=0x0` 照旧）：**
+
+1. 在 `S3_RC_SLOT` 块里把 `*(u32*)(g_cnxMgr+0xf40)` 也指向真实记录；
+2. 把 `s3_connect_prep()` 从扫描前**移到 handoff 之前**再调一次。
+
+**运行态验证（修后）**：`g_cnxMgr+0xf40 = 0x3fcd0504` ✓、
+`g_cnxMgr+0xf28 = 0x3fcd0504` ✓、`g_cnxMgr+0xf3e = 1` ✓、
+`0x3fcd6b4c = dc d8 7c 5a 7a 46` ✓、`g_ic+130 = 0x3fcd0504` ✓。
+
+⇒ **所有应当对齐的量都对齐了，但 `going for connection with bssid=0:0:0:0:0:0`
+和 `new_bss=0x0` 仍然出现** —— 说明这两行**不是**由端口的
+`cnx_do_handoff_internal(0x3fcd6b4c)` 打出来的，而是来自另一处：
+它能让 `cnx_rc_search` 成功（否则会打 `failed to get bss`），但拿到的记录
+**BSSID 六字节全零**。
+
+日志里还有一条旁证：同一处 736 行有
+`failed to get bss for bssid=8037e044:3fcc1120:32:1:3fcc5db0:3fcc67a8`
+（明显是**指针被当成 BSSID 打印**），说明库内部确实还有一条用自己的
+`g_cnxMgr+0xf80` / 别处指针发起的独立 handoff。
+
+**下一轮的靶子**：把 `[v4]wifi|going for connection with bssid=`（字符串
+0x3fcb52b8）的 `l32r` 字面量（`0x42049098`）所在函数的**调用者**找出来，
+确认是不是 `wifi_sta_connect_internal_process`(0x42039580) 那条链；
+以及 `g_ic+0x1E9` 实测仍为 **0**（`esp_wifi_connect_internal` 要求 `>= 2` 才放行），
+这个门是否也该由端口补上。
+
+## §2117 本轮净结果
+
+| 项 | 修前 | 修后 |
+|---|---|---|
+| `sta start fail` | 有 | **无** |
+| `[v3]wifi|enable tsf` | 无 | **有** |
+| `connect status 0 -> 0` | 无 | **有** |
+| `Start wifi scan` / `perform scan` | 无 | **有** |
+| `scannum` | 0 | **2** |
+| `failed to get bss ... 0:0:0:0:0:0` | 有 | **无** |
+| `g_cnxMgr+0xf28`(RC 槽位) | 0 | **0x3fcd0504** |
+| `m f auth` | 2 | 2（未变） |
+| `m f assoc` | 0 | 0（未变） |
+
+现阶段**卡在"库自己发起的第二路 handoff 拿到全零 BSSID"**，
+不是端口的 handoff 那条路。

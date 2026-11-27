@@ -5222,7 +5222,6 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
         volatile u32 *wth_c = (volatile u32 *)0x3fcd633cu;
         u32 saved_c = *wth_c;
         *wth_c = (u32)s3_w2c_current_task();
-        { extern void s3_connect_prep(void); s3_connect_prep(); }
         r5 = esp_wifi_connect_internal();
         *wth_c = saved_c;
         s3_ets_printf("[wifi] connect=%d\n", r5);
@@ -5341,6 +5340,11 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
          * 传 slot+4(0x3fcd6b4c，全零 BSSID) 让 cnx_rc_search 命中 seed 槽。
          * seed 已把 slot+0 设成自指针，避免 420470ad 的 *(bss+0) NULL 解引用。 */
         extern void cnx_do_handoff_internal(void *bssid);
+        /* §2116 ★★ **必须在 handoff 之前再 prep 一次。**
+         * 原来只有第 5225 行那一次，但那时 `g_ic+0x130`（扫描链表）还是空的，
+         * `S3_RC_SLOT` 的整段写入被 `head_ >= 0x3f000000` 挡掉 ⇒ 槽位仍为 0
+         * ⇒ handoff 找不到记录 / `new_bss=0x0`。这里紧跟 handoff 再调一次。 */
+        { extern void s3_connect_prep(void); s3_connect_prep(); }
         cnx_do_handoff_internal((void *)0x3fcd6b4cu);
 #else
         extern void cnx_connect_next_ap(void);
@@ -7974,6 +7978,11 @@ void s3_connect_prep(void)
             for (k_ = 0u; k_ < 6u; k_++) { bid_[k_] = src_[k_]; }
             *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf28u) = head_;
             *(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu) = 1u;
+            /* §2116 ★★★★ `cnx_do_handoff_internal` 随后调 0x420480b8，
+             * 那里取 `new_bss = *(u32*)(g_cnxMgr+0xf40)`，真板实测 = 0 ⇒
+             * 日志 `new_bss=0x0, cur_bss=0x0` ⇒ 连接流程停在这里。
+             * 把它也指向真实记录。 */
+            *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf40u) = head_;
         }
     }
 #endif
