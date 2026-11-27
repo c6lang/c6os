@@ -4551,6 +4551,23 @@ void s3_eb_rebuild(void)
     s3_prep_desc_cnt();
     sr = esf_buf_setup();
     *(volatile u32 *)(void *)0x500003C0u = (u32)sr;
+    /* §2267 ★ 建池"那一刻"的现场：返回值、4 个描述符的 (free, used, limit)、
+     * 以及 eb_space 前 8 字节。用来判定 esf_buf_setup 到底建成了没有。 */
+    {
+        extern unsigned char g_eb_list_desc[];
+        extern unsigned char eb_space[];
+        volatile u8 *d = (volatile u8 *)(void *)g_eb_list_desc;
+        volatile u32 *r = (volatile u32 *)(void *)0x50002700u;
+        u32 k;
+        r[0] = (u32)sr;
+        for (k = 0u; k < 4u; k++) {
+            r[1u + k * 3u] = *(volatile u32 *)(void *)(d + k * 20u);
+            r[2u + k * 3u] = (u32)*(volatile u16 *)(void *)(d + k * 20u + 14u);
+            r[3u + k * 3u] = (u32)*(volatile u16 *)(void *)(d + k * 20u + 16u);
+        }
+        r[13] = *(volatile u32 *)(void *)eb_space;
+        r[14] = *(volatile u32 *)(void *)((u8 *)eb_space + 4u);
+    }
     s3_ets_printf("[cone] r=%d\n", sr);
 }
 #endif

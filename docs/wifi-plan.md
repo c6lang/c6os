@@ -47373,3 +47373,56 @@ esf_buf_setup (0x420201c0)
 **⇒ 下一轮从这两点继续（最直接的办法：
 在 `esf_buf_setup` 返回后立刻读 `eb_space` 和 4 个描述符的 `+0/+14/+16`，
 看"建池那一刻"到底是成功还是失败）。**
+
+## §2266-§2267 建池"那一刻"的现场：`esf_buf_setup` 返回成功但什么都没建
+
+**把上限填充提前到 `esp_wifi_init_internal` 之前（§2266），
+并在 `esf_buf_setup()` 返回后立刻把现场写进 RTC（§2267）：**
+
+```
+sr = 0                      ← esf_buf_setup **返回成功**
+desc0: free=00000000 used=0 limit=0
+desc1: free=00000000 used=0 limit=0
+desc2: free=00000000 used=0 limit=0
+desc3: free=00000000 used=0 limit=0
+建池后 eb_space: 00000000 00000000
+```
+
+**⇒ `esf_buf_setup` 报告成功，但**四个描述符全 0、`eb_space` 全 0**
+⇒ 一个缓冲都没建出来。**
+
+**反汇编 `esf_buf_setup` 读的 menuconfig 字段（全部确认）：**
+
+```
+l16ui a14, a4, 4   → s16i a14, a3, 156     ; 真板实测 = 8 ✓
+l16ui a11, a4, 88  → s16i a11, a3, 176
+l16ui a14, a4, 60  → s16i a14, a3, 76
+l16ui a7,  a4, 12  → s16i a7,  a3, 36
+l32i  a7,  a4, 84
+l32i  a7,  a4, 8
+```
+
+**而 `g_wifi_menuconfig` 实测：`4 8 0 4 8 0 0 1 1 0 0 0 6 0 0x2f0 0x20`**
+⇒ `+4 = 8`、`+12 = 4`、`+60 = 0x20`，都不是 0。**
+
+**⇒ 计数读对了（`desc+156 = 8` 也验证过），
+但 `esf_buf_setup_static` 仍然一个都分配不出来。**
+
+**⇒ 问题在 `esf_buf_setup_static` 内部（它先写 `desc+10`，
+再对每个缓冲调 `esf_buf_alloc_dynamic`）。
+而 `esf_buf_alloc_dynamic` 要求 `used(+14) < limit(+16)` ——
+现场显示**建完后 `+14`/`+16` 都还是 0**，说明它压根没进去分配循环。**
+
+**⇒ 下一轮从 `esf_buf_setup_static`(0x420200ac) 的开头反汇编入手，
+找出它在调 `esf_buf_alloc_dynamic` 之前的那道门（很可能是
+`desc+10` 的某个标志，或 `eb_txdesc_space` 的初始化结果）。**
+
+### 本轮（第 121 轮）小结
+
+| 项 | 状态 |
+|---|---|
+| 参数隔离：type 2 成功 / type 3 失败 | ✅ 已确认不是参数问题 |
+| eb 空闲链表 | ✅ 实测**全空**（不是用完，是从没建出来） |
+| 因果链 `esf_buf_setup → setup_static → alloc_dynamic` | ✅ 反汇编完整还原 |
+| `esf_buf_setup` 返回值 | ✅ 0（成功），但**什么都没建** |
+| 下一入口 | `esf_buf_setup_static`(0x420200ac) 开头的门 |
