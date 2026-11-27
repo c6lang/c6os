@@ -3163,7 +3163,23 @@ int s3_seed_bss_list(void)
     if (*pTail == 0u) *pTail = (u32)pHead;   /* 空表：尾 = &head */
     *(volatile u32 *)(void *)(*pTail) = (u32)rec;
     *pTail = (u32)rec;
-    *(volatile u16 *)(void *)0x3fcd5B06u += 1u;  /* scannum++ */
+    /* §2179 ★★★★★ **原来这里是硬编码 `0x3fcd5B06`，地址是错的。**
+     *
+     * `scan_get_apnum()`(0x42031260) 反汇编只有两条有效指令：
+     *     42031263: a8 = 0x3fcd5b7a <scannum>   ; ★ 符号 `scannum`
+     *     42031266: a2 = *(u16*)a8 ; retw
+     * 而端口写的是 **`0x3fcd5b06`** —— 差了 **0x74** 字节。
+     *
+     * 后果链（真板实测）：
+     *   `s3_seed_bss_list` 把记录塞进了 `g_ic+0x130` 链表（BSSID/SSID 都对），
+     *   但 `scannum` 给错变量加了 1 ⇒ `scan_get_apnum()` 恒返回 **0**
+     *   ⇒ `esp_wifi_scan_get_ap_num` 得 0 ⇒ 库认为"扫到一个 AP 都没有"
+     *   ⇒ `wifi|ap found, mac=0:0:0:0:0:0`（BSSID 全零）
+     *   ⇒ AUTH 帧发给一个全零的 BSSID ⇒ **AP 永远不回应**
+     *   ⇒ `m f auth`=2 而 `m f assoc`=0、`connect status` 恒 0。
+     *
+     * 改成按符号写，构建漂移也不会再错。 */
+    { extern unsigned short scannum; scannum = (unsigned short)(scannum + 1u); }
     return 0;
 }
 #endif
@@ -6248,6 +6264,16 @@ int s3_wifi_scan(void)
                 static int conn_done = 0;
                 if (!conn_done) {
                     conn_done = 1;
+#ifdef S3_SEED_BEFORE_CONNECT
+                    /* §2180 ★★★★★ **必须在 connect 之前把 BSS 链表填好。**
+                     * 真板日志顺序证明：`Try to connect` → `ap found, mac=0:0:…`
+                     * → `scan_get_ap_num=0`，即库**先连接、后**才轮到端口
+                     * 那行统计打印 ⇒ `s3_connect_prep` 里的种子（§2106）
+                     * 跑得太晚，库去连接时链表还是空的。
+                     * 这里在 connect 之前先播种。 */
+                    { extern int s3_seed_bss_list(void);
+                      (void)s3_seed_bss_list(); }
+#endif
                     (void)esp_wifi_connect_internal();
                 }
                 if (i >= 40u) { break; }   /* 再驱动 ~40 轮 */

@@ -45098,3 +45098,67 @@ IDF 那份 `0x87800000` 只是它开了 CSI，跟能不能发帧无关。**
   IDF 在两次中断之间读它也是 0。
 
 **⇒ 寄存器对比线索到此为止，剩下的差异都属于 CSI/PHY，不是"TX 开关"。**
+
+---
+
+## §2179 ★★★★★ 真正的一个 Bug：`scannum` 写错了地址（差 0x74）
+
+### 症状
+
+```
+[v4]wifi|ap found, mac=0:0:c6e50002:4d545831:0:0     ← BSSID 全零（其余是变参乱码）
+[wifi] scan_get_ap_num=0 num=0                        ← 库认为一个 AP 都没扫到
+[v2]wifi|m f auth                                     ← 仍然发了 AUTH（发给零 BSSID）
+```
+
+### 根因
+
+`scan_get_apnum()`(0x42031260) 的**全部**实现：
+
+```asm
+42031263: a8 = 0x3fcd5b7a <scannum>    ; ★ 符号 scannum
+42031266: a2 = *(u16*)a8 ; retw.n
+```
+
+而端口 `s3_seed_bss_list()` 里写的是：
+
+```c
+*(volatile u16 *)(void *)0x3fcd5B06u += 1u;   /* 差 0x74！ */
+```
+
+**差 0x74 字节 ⇒ 一直在给一个无关变量加一，`scannum` 恒 0**
+⇒ `scan_get_apnum()` 恒返回 0
+⇒ `esp_wifi_scan_get_ap_num` 得 0
+⇒ 库认为"扫不到任何 AP"，`ap found` 的 BSSID 是零
+⇒ **AUTH 帧发给一个全零的 BSSID，AP 永远不回应**
+⇒ `m f auth`=2、`m f assoc`=0、`connect status` 恒 0。
+
+**已改成按符号写（`extern unsigned short scannum; scannum++`），
+构建漂移也不会再错。** 修完真板 `scannum = 1`（原来是 0）✓
+
+### §2180 但关联仍未成功 —— 顺序问题
+
+修完 `scannum` 后 `scan_get_ap_num` 仍打印 0，日志顺序揭示原因：
+
+```
+924: wifi|Try to connect with next matched AP     ← 库在这里就去连接了
+925: wifi|ap found, mac=0:0:…                     ← BSSID 还是零
+944: [wifi] scan_get_ap_num=0 num=0               ← 端口这行统计在**后面**
+```
+
+**⇒ `esp_wifi_connect_internal()` 是在扫描循环里被调用的，
+而 `s3_connect_prep`（里面才调 `s3_seed_bss_list`）跑得更晚
+⇒ 库去连接时 BSS 链表还是空的。**
+
+已在 connect 之前补调 `s3_seed_bss_list()`（`-DS3_SEED_BEFORE_CONNECT`），
+但**仍无改善** —— 说明 `s3_seed_bss_list` 在那一刻因为
+`g_ic+0x130 != 0`（幂等检查）直接返回了，链表里放的是**库自己扫出来的**记录，
+而那些记录里没有目标 AP 的有效 BSSID。
+
+### 下一轮
+
+1. 先确认 `s3_seed_bss_list` 在 connect 那一刻到底有没有被幂等检查挡住
+   （把返回值记到 diag，看是 0 还是别的）；
+2. 若被挡住，就改成"先清空 `g_ic+0x130/0x134` 与 `scannum`，再播种"；
+3. 然后看 `ap found` 的 BSSID 是否变成 `dc:d8:7c:5a:7a:46`，
+   以及 `m f assoc` 是否终于变成 1。
