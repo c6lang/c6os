@@ -7123,8 +7123,8 @@ int s3_wrap_parse_beacon(void *a2, void *a3, void *a4, void *a5)
         if (q >= 0x3f000000u && q < 0x40000000u) {
             const u8 *b = (const u8 *)q;
             u32 fc = (u32)b[0];
-            if ((fc & 0xfcu) == 0x80u && g_s3_diag[40] < 6u) {
-                g_s3_diag[40] = g_s3_diag[40] + 1u;
+            if ((fc & 0xfcu) == 0x80u && g_s3_diag[34] < 6u) {
+                g_s3_diag[34] = g_s3_diag[34] + 1u;
                 /* beacon: hdr 24 字节，之后是 IE；SSID IE 通常第一个 */
                 {
                     const u8 *ie = (const u8 *)q + 36u;
@@ -7148,14 +7148,14 @@ int s3_wrap_parse_beacon(void *a2, void *a3, void *a4, void *a5)
 #ifdef S3_TRACE_AUTH
 /* §1944 连接路径取证：`ieee80211_auth_construct` 是认证帧构造函数。
  * 它被调用 = 连接 FSM 真的走到"发 auth"；不被调用 = 卡在更早的找 BSS。
- * 计数放 g_s3_diag[41]（DRAM 零余量，不能加静态变量）。 */
+ * 计数放 g_s3_diag[35]（DRAM 零余量，不能加静态变量）。 */
 __attribute__((noinline))
 __attribute__((section(".flash.text")))
 void *s3_wrap_auth_construct(void *a, void *b, void *c, void *d)
 {
     extern void *__real_ieee80211_auth_construct(void *, void *, void *, void *);
-    g_s3_diag[41] = g_s3_diag[41] + 1u;
-    if (g_s3_diag[41] == 1u) { s3_ets_printf("[au] construct called\n"); }
+    g_s3_diag[35] = g_s3_diag[35] + 1u;
+    if (g_s3_diag[35] == 1u) { s3_ets_printf("[au] construct called\n"); }
     return __real_ieee80211_auth_construct(a, b, c, d);
 }
 #endif
@@ -7169,12 +7169,34 @@ int s3_wrap_send_mgmt(void *a, void *b, void *c, void *d)
 {
     extern int __real_ieee80211_send_mgmt(void *, void *, void *, void *);
     int r;
-    u32 before = g_s3_diag[42];
-    g_s3_diag[42] = before + 1u;
+    u32 before = g_s3_diag[36];
+    g_s3_diag[36] = before + 1u;
     r = __real_ieee80211_send_mgmt(a, b, c, d);
-    g_s3_diag[43] = (u32)r;
+    g_s3_diag[37] = (u32)r;
     if (before < 6u) {
         s3_ets_printf("[sg] n=%u r=%d\n", (unsigned)(before + 1u), r);
+    }
+    return r;
+}
+#endif
+
+#ifdef S3_TRACE_PPTX
+/* §1948 ROM `ppTxPkt`(0x400056ac) 是所有管理帧最后一道发送关。
+ * 它被调用 = 帧真的进了 MAC 发送路径。计数 [44]、返回值 [45]，
+ * 前 5 次打印帧头的 type/subtype 帮助确认是 auth 还是别的。 */
+__attribute__((noinline))
+__attribute__((section(".flash.text")))
+int __wrap_ppTxPkt(void *pkt, u32 retry)
+{
+    extern int __real_ppTxPkt(void *, u32);
+    int r;
+    u32 n = g_s3_diag[38];
+    g_s3_diag[38] = n + 1u;
+    r = __real_ppTxPkt(pkt, retry);
+    g_s3_diag[39] = (u32)r;
+    if (n < 5u) {
+        s3_ets_printf("[pt] n=%u pkt=%x r=%d retry=%u\n",
+                      (unsigned)(n + 1u), (u32)pkt, r, (unsigned)retry);
     }
     return r;
 }
