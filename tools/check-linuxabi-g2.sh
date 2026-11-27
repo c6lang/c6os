@@ -10,7 +10,7 @@ rm -f "$PPM" "$MON"
 cleanup() { [ -n "${QPID:-}" ] && kill "$QPID" 2>/dev/null || true; rm -f "$MON"; }
 trap cleanup EXIT INT TERM
 
-qemu-system-x86_64 -m 512M -drive format=raw,file="$DISK",if=ide -boot c \
+qemu-system-x86_64 -accel kvm -cpu host -m 512M -drive format=raw,file="$DISK",if=ide -boot c \
     -vga std -display none -serial file:"$SER" \
     -monitor unix:"$MON",server,nowait -no-reboot >/dev/null 2>&1 &
 QPID=$!
