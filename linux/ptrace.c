@@ -298,6 +298,12 @@ static int tgt_write_(LxProc *t, u64 addr, u64 len, const void *src)
 
 /* ---- 调试关系与停止状态 ------------------------------------------------- */
 
+/* 一次性诊断：真实 crashpad 在 guest 里到底调了哪些请求。每种只打第一条，
+ * 串口不会被刷爆；留着对后续排查很有用（谁 attach、读的是哪段栈）。 */
+static u32 g_log_regs_;
+static u32 g_log_peek_;
+static u32 g_log_sig_;
+
 static LxProc *tracee_(i64 pid)
 {
     LxProc *t;
@@ -455,6 +461,16 @@ static u64 peek_word_(LxProc *t, u64 addr, u64 udst)
     if (tgt_read_(t, addr, 8ull, &v) == 0) {
         return neg_((u64)LX_EIO);
     }
+    if (g_log_peek_ == 0u) {
+        g_log_peek_ = 1u;
+        port_puts("\n[ptrace] PEEKDATA pid=");
+        put_dec_((u64)t->pid);
+        port_puts(" addr=");
+        put_hex_(addr);
+        port_puts(" val=");
+        put_hex_(v);
+        port_puts("\n");
+    }
     if (udst != 0ull) {
         if (lx_user_ok(udst, 8ull, C6OS_PROT_W) == 0) {
             return neg_((u64)LX_EFAULT);
@@ -483,6 +499,16 @@ static u64 getregs_(LxProc *t, u64 udst)
         return neg_((u64)LX_EFAULT);
     }
     regs_of_(t, g);
+    if (g_log_regs_ == 0u) {
+        g_log_regs_ = 1u;
+        port_puts("\n[ptrace] GETREGS pid=");
+        put_dec_((u64)t->pid);
+        port_puts(" rip=");
+        put_hex_(g[G_RIP]);
+        port_puts(" rsp=");
+        put_hex_(g[G_RSP]);
+        port_puts("\n");
+    }
     return tgt_write_(lx_cur_proc(), udst, LX_REGS_BYTES, g) != 0 ?
            0ull : neg_((u64)LX_EFAULT);
 }
@@ -510,6 +536,14 @@ static u64 getregset_(LxProc *t, u64 utype, u64 udata)
         u64 n = (len < LX_REGS_BYTES) ? len : LX_REGS_BYTES;
 
         regs_of_(t, g);
+        if (g_log_regs_ == 0u) {
+            g_log_regs_ = 1u;
+            port_puts("\n[ptrace] GETREGSET pid=");
+            put_dec_((u64)t->pid);
+            port_puts(" rip=");
+            put_hex_(g[G_RIP]);
+            port_puts("\n");
+        }
         if (tgt_write_(lx_cur_proc(), base, n, g) == 0) {
             return neg_((u64)LX_EFAULT);
         }
@@ -544,6 +578,14 @@ static u64 getsiginfo_(LxProc *t, u64 udst)
     *(i32 *)(info + 8ull) = (i32)LX_SI_USER;    /* si_code  */
     *(i32 *)(info + 12ull) = 0;                 /* si_errno */
     *(i32 *)(info + 16ull) = (i32)t->pid;       /* si_pid   */
+    if (g_log_sig_ == 0u) {
+        g_log_sig_ = 1u;
+        port_puts("\n[ptrace] GETSIGINFO pid=");
+        put_dec_((u64)t->pid);
+        port_puts(" sig=");
+        put_dec_((u64)t->stopsig);
+        port_puts("\n");
+    }
     return tgt_write_(lx_cur_proc(), udst, 128ull, info) != 0 ?
            0ull : neg_((u64)LX_EFAULT);
 }

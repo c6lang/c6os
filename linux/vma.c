@@ -139,6 +139,12 @@ int lx_vma_fault(u64 as, u64 va)
     LxVma *v = lx_vma_find(as, va);
 
     if (v != (LxVma *)0) {
+        /* PROT_NONE（mprotect 过的 guard page / mmap(PROT_NONE) 预留）：任何
+         * 访问都必须 SIGSEGV。不能在这里补一页 prot=0 的"零页"——那会变成
+         * present 页，第二次写访问走 COW 路径反而变成可写，guard 就失效了。 */
+        if (v->prot == 0u) {
+            return 0;
+        }
         if ((v->flags & LX_VM_LAZY) == 0u) {
             return 0;                     /* 页本该在：真异常，交给信号 */
         }
@@ -500,7 +506,19 @@ static u32 vma_hdr_(const LxVma *c, char *buf, u32 o, u32 cap)
     if (o < cap) { buf[o++] = ((c->flags & LX_VM_SHARED) != 0u) ? 's' : 'p'; }
     if (o < cap) { buf[o++] = ' '; }
     o = vhex_(buf, o, cap, off, 8u);
-    o = vcat_(buf, o, cap, " 00:00 0");
+    /* inode 后面必须有空格：crashpad 的 memory_map.cc 用 GetDelim(' ') 取
+     * inode，紧接着 GetDelim('\n') 取路径，少了这个空格它会一路读到下一行，
+     * StringToNumber("0\n7fff...-...") 失败 → "format error" → 整个 minidump
+     * 放弃。真实 Linux 的 "…%02x:%02x %lu %s\n" 在空路径下就是 "0 \n"。 */
+    o = vcat_(buf, o, cap, " 00:00 0 ");
+    /* Linux 给特殊匿名段起名字：主线程栈是 "[stack]"，brk 区是 "[heap]"。
+     * 少了 [stack] 时 Crashpad 的 ProcessReaderLinux 报 "no stack mapping"，
+     * minidump 里没有栈 → 崩溃报告不可用。 */
+    if ((c->flags & LX_VM_STACK) != 0u) {
+        o = vcat_(buf, o, cap, "[stack]");
+    } else if ((c->flags & LX_VM_HEAP) != 0u) {
+        o = vcat_(buf, o, cap, "[heap]");
+    }
     if (o < cap) { buf[o++] = '\n'; }
     return o;
 }

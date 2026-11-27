@@ -137,6 +137,9 @@ static const char kScript[] =
     "--user-data-dir=/tmp/chrome --disk-cache-dir=/tmp/chrome/cache "
     "--dump-dom \"data:text/html,<h1>hi</h1>\"; "
     "echo chrome-headless-rc=$?; "
+    "echo singleton-listing-start; "
+    "ls -l /tmp/chrome/ 2>&1 | head -8; "
+    "echo singleton-listing-end; "
     "echo chrome-done";
 #elif defined(C6OS_G5)
 /* G5（C3）：c6wl 先行，Chrome 以 --ozone-platform=wayland 连上去显示到 fb0。
@@ -194,13 +197,9 @@ static const char kScript[] =
     "echo @@PROC-TASKDETAIL-END@@; "
     "echo @@PROC-FDDIR-BEGIN@@; ls -l /proc/$$/fd; echo @@PROC-FDDIR-END@@; "
     "echo @@PROC-FDLINK-BEGIN@@; "
-    "for f in /proc/$$/fd/*; do echo FDLINK:$f; readlink $f; done; "
+    "for f in 0 1 2; do echo FDLINK:/proc/$$/fd/$f; "
+    "readlink /proc/$$/fd/$f; done; "
     "echo @@PROC-FDLINK-END@@; "
-    "echo @@PROC-FDTEST-BEGIN@@; "
-    "readlink /proc/1/fd/0; echo readlinkrc=$?; "
-    "readlink /proc/$$/fd/0; echo readlink2rc=$?; "
-    "ls -l /proc/1/fd/0; echo ls_fd_rc=$?; "
-    "echo @@PROC-FDTEST-END@@; "
     "echo @@PROC-SYSKERNEL-BEGIN@@; "
     "cat /proc/sys/kernel/randomize_va_space; "
     "cat /proc/sys/kernel/pid_max; "

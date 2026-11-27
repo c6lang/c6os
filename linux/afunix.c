@@ -316,8 +316,13 @@ u64 lx_unix_bind(u64 fd, u64 uaddr, u64 ulen)
         INT32 nfd = LOS_FsOpen((const CHAR *)path,
                                (UINT32)(LOS_O_CREAT | LOS_O_RDWR));
 
+        port_puts("[unix] bind ");
+        port_puts(path);
         if (nfd >= 0) {
+            port_puts(" node-ok\n");
             (void)LOS_FsClose(nfd);
+        } else {
+            port_puts(" node-fail\n");
         }
     }
     return 0ull;

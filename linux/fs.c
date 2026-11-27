@@ -965,6 +965,80 @@ static int fill_stat(u64 ustat, u32 ino, u64 size, u32 mode)
     return 0;
 }
 
+/* 单用户内核没有真正的权限位存储：VFS 后端只回 0644/0755。但 Chromium 用
+ * mkdir(path, 0700) 建 user-data-dir，紧接着 stat 并要求 mode == 0700
+ * （chrome/browser/process_singleton_posix.cc 里的
+ * CHECK(GetFilePermissions(path, &mode)); CHECK_EQ(mode, 0700)），不满足就
+ * 直跳 int3;ud2 蹦床（G5 里 browser 的 0x65d7bf6 崩溃就是它）。这里用一张
+ * 小的 path→mode 覆盖表记住用户请求的权限位，stat/statx 优先用它，chmod
+ * 也落到这张表里（原来 chmod 是 no-op）。 */
+#define LX_MODE_OV_MAX 8u
+
+static struct {
+    char path[LOS_FS_PATH_MAX];
+    u32  mode;
+    u32  used;
+} g_mode_ov[LX_MODE_OV_MAX];
+
+/* 表里的 key 统一成"不带前导 /"的形式：mkdir/open 用的 abspath 不带，
+ * stat 分支的 vpath 带，两边要能对上。 */
+static const char *mode_ov_key_(const char *p)
+{
+    return (p[0] == '/') ? p + 1 : p;
+}
+
+static int mode_ov_same_(const char *a, const char *b)
+{
+    u32 i = 0u;
+
+    a = mode_ov_key_(a);
+    b = mode_ov_key_(b);
+    for (;;) {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+        if (a[i] == '\0') {
+            return 1;
+        }
+        i++;
+    }
+}
+
+static void mode_ov_set_(const char *abspath, u32 mode)
+{
+    u32 i;
+    u32 slot = LX_MODE_OV_MAX;
+
+    for (i = 0u; i < LX_MODE_OV_MAX; i++) {
+        if (g_mode_ov[i].used != 0u && mode_ov_same_(g_mode_ov[i].path, abspath) != 0) {
+            g_mode_ov[i].mode = mode & 07777u;
+            return;
+        }
+        if (g_mode_ov[i].used == 0u && slot == LX_MODE_OV_MAX) {
+            slot = i;
+        }
+    }
+    if (slot == LX_MODE_OV_MAX) {
+        slot = 0u;
+    }
+    (void)os_str_cpy(g_mode_ov[slot].path, mode_ov_key_(abspath),
+                     (u32)(LOS_FS_PATH_MAX - 1u));
+    g_mode_ov[slot].mode = mode & 07777u;
+    g_mode_ov[slot].used = 1u;
+}
+
+static u32 mode_ov_apply_(const char *abspath, u32 mode)
+{
+    u32 i;
+
+    for (i = 0u; i < LX_MODE_OV_MAX; i++) {
+        if (g_mode_ov[i].used != 0u && mode_ov_same_(g_mode_ov[i].path, abspath) != 0) {
+            return (g_mode_ov[i].mode & 07777u) | (mode & 0170000u);
+        }
+    }
+    return mode;
+}
+
 /* statx(2)（nr 332）：真实程序（如 glibc 的 ls）用它取目录/文件元数据。
  * 复用 lx_fs_statat 的完整路径解析（initramfs/proc/VFS 挂载点 at），
  * 做法是先把 legacy stat(144B) 暂存到用户给的 256B statx 缓冲前部，
@@ -3467,6 +3541,7 @@ u64 lx_fs_statat(u64 dirfd, u64 upath, u64 ustat, u64 flags)
         if (st.type == (UINT32)LOS_FS_TYPE_DIR) {
             mode = 0040755u;
         }
+        mode = mode_ov_apply_(vpath, mode);
         return (fill_stat(ustat, 1u, (u64)st.size, mode) != 0) ?
                (u64)0 - LX_EFAULT : 0ull;
     }
@@ -3579,7 +3654,14 @@ u64 lx_fs_mkdirat(u64 dirfd, u64 upath, u64 mode)
         return (u64)0 - (u64)(-rc);
     }
 #if C6OS_VFS
-    return vfs_errno_(LOS_FsMkdir((const CHAR *)abspath));
+    {
+        u64 r = vfs_errno_(LOS_FsMkdir((const CHAR *)abspath));
+
+        if ((i64)r == 0) {
+            mode_ov_set_(abspath, (u32)(mode & 07777u));
+        }
+        return r;
+    }
 #else
     (void)abspath;
     return (u64)0 - LX_EROFS;
@@ -3746,7 +3828,6 @@ static u64 chmod_path_(u64 dirfd, u64 upath, u64 mode)
     char abspath[LOS_FS_PATH_MAX] = {0};
     int rc = at_abspath_(dirfd, upath, abspath, (u64)sizeof abspath);
 
-    (void)mode;                            /* 单用户：mode 只有 ro 语义，无权限校验 */
     if (rc != 0) {
         return (u64)0 - (u64)(-rc);
     }
@@ -3754,14 +3835,19 @@ static u64 chmod_path_(u64 dirfd, u64 upath, u64 mode)
         int idx = fs_find(abspath + 1);
 
         if (idx >= 0) {
-            return 0ull;                   /* initramfs 存在：假装改成功（只读） */
+            mode_ov_set_(abspath, (u32)(mode & 07777u));
+            return 0ull;                   /* initramfs 只读：只记权限位 */
         }
     }
 #if C6OS_VFS
     {
         LosFsStat st = {0};
-        return (LOS_FsStat((const CHAR *)abspath, &st) == 0) ? 0ull
-                                                              : (u64)0 - LX_ENOENT;
+
+        if (LOS_FsStat((const CHAR *)abspath, &st) != 0) {
+            return (u64)0 - LX_ENOENT;
+        }
+        mode_ov_set_(abspath, (u32)(mode & 07777u));
+        return 0ull;
     }
 #else
     return (u64)0 - LX_ENOENT;
@@ -4492,16 +4578,6 @@ static u32 proc_fdlink_target_(const char *ap, char *out, u32 cap)
         break;
     default:
         break;
-    }
-    if (o == 0u) {
-        port_puts("[fdl:empty]");
-    } else {
-        if (o < cap) {
-            out[o] = '\0';
-        }
-        port_puts("[fdl:ok=");
-        port_puts(out);
-        port_puts("]");
     }
     return o;
 }

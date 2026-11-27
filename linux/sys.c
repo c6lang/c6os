@@ -317,14 +317,26 @@ static u64 sys_brk(u64 want)
     return g_brk;
 }
 
+/* mmap 标志位补充（公共 ABI 头里没有的，只在本文件用）。
+ * MAP_NORESERVE 与 MAP_POPULATE/MAP_LOCKED 一样是性能提示：本内核没有 swap、
+ * 也没有预分配语义，接受即可（Chrome/PartitionAlloc 会带 MAP_NORESERVE）。
+ * MAP_FIXED_NOREPLACE 必须实现：冲突时按 Linux 返回 EEXIST，PartitionAlloc
+ * 的地址池预留（SystemPageAllocator::MapFixedNoReserve）依赖这个返回值——
+ * 当成普通提示返回别的地址，它会以为预留成功，之后 CHECK 地址不匹配。 */
+#define LX_MAP_NORESERVE        0x4000ull
+#define LX_MAP_FIXED_NOREPLACE  0x100000ull
+
 static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 {
     u64 at = addr;
     u64 n = (len + 4095ull) & ~4095ull;
     /* 文件映射要让内核把文件内容写进这些页，所以先一律给 W；
-     * 真正的只读/RELRO/W^X 收窄等 mprotect 落地后再说（见 docs §6）。 */
-    u64 perm = C6OS_PROT_R | C6OS_PROT_W;
+     * 真正的只读/RELRO/W^X 收窄等 mprotect 落地后再说（见 docs §6）。
+     * PROT_NONE 例外：那是 guard page（PartitionAlloc 的 pool 间隔），必须
+     * 保持不可访问，否则越界写不触发 SIGSEGV。 */
+    u64 perm = ((prot & 7ull) == 0ull) ? 0ull : (C6OS_PROT_R | C6OS_PROT_W);
     u32 vf = ((flags & LX_MAP_ANONYMOUS) != 0ull) ? LX_VM_ANON : LX_VM_FILE;
+    u32 no_replace = 0u;
     LxFile *mf = (LxFile *)0;
     LxProc *mp = lx_cur_proc();
     int dev_map = 0;
@@ -362,7 +374,26 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
             return neg(LX_EBADF);
         }
     }
-    if ((flags & LX_MAP_FIXED) != 0ull && at != 0ull) {
+    /* MAP_NORESERVE 在 flags 里被忽略（见上面的注释）：不拒绝未知提示位。 */
+    if ((flags & LX_MAP_FIXED_NOREPLACE) != 0ull) {
+        if ((flags & LX_MAP_FIXED) != 0ull) {
+            return neg(LX_EINVAL);        /* 两个语义互斥的标志 */
+        }
+        no_replace = 1u;
+    }
+    if (at != 0ull && at + n < at) {
+        return neg(LX_ENOMEM);
+    }
+    if (no_replace != 0u && at != 0ull) {
+        u64 probe;
+
+        at &= ~4095ull;
+        for (probe = at; probe < at + n; probe += 4096ull) {
+            if (lx_vma_find(g_as, probe) != (LxVma *)0) {
+                return neg(LX_EEXIST);    /* 提示地址已被占用：Linux 语义 */
+            }
+        }
+    } else if ((flags & LX_MAP_FIXED) != 0ull && at != 0ull) {
         at &= ~4095ull;                   /* ld.so 先探地址，再 MAP_FIXED 回来 */
     } else if (at == 0ull) {
         if (g_mmap_top < n) {
@@ -373,7 +404,7 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     } else {
         at &= ~4095ull;
     }
-    if ((flags & LX_MAP_FIXED) != 0ull && at != 0ull) {
+    if ((flags & LX_MAP_FIXED) != 0ull && no_replace == 0u && at != 0ull) {
         lx_vma_remove(g_as, at, at + n);   /* 覆盖映射：旧记账先作废 */
         (void)port_as_unmap(g_as, at, n);  /* 惰性映射下旧页不会自己消失 */
     }
@@ -567,30 +598,58 @@ static u64 sys_mremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags,
 static u64 sys_madvise(u64 addr, u64 len, u64 advice)
 {
     u64 n = (len + 4095ull) & ~4095ull;
+    u64 end;
+    u64 at;
     LxVma *v;
 
     if ((addr & 4095ull) != 0ull) {
         return neg(LX_EINVAL);
     }
-    if (n == 0ull) {
+    if (len == 0ull) {
         return 0ull;
     }
-    if (addr + n < addr) {
+    end = addr + n;
+    if (end < addr) {
         return neg(LX_EINVAL);
     }
-    v = lx_vma_find(g_as, addr);
-    if (v == (LxVma *)0) {
-        return neg(LX_ENOMEM);
-    }
-    if (advice == 4ull || advice == 8ull) {   /* DONTNEED / FREE */
-        if ((v->flags & LX_VM_SHARED) != 0u ||
-            (v->flags & LX_VM_FILE) != 0u) {
-            return neg(LX_EINVAL);
+    /* Linux 要求整段已映射，中间有洞返回 ENOMEM（Chrome 对返回值做检查）。 */
+    at = addr;
+    while (at < end) {
+        v = lx_vma_find(g_as, at);
+        if (v == (LxVma *)0) {
+            return neg(LX_ENOMEM);
         }
-        (void)port_as_unmap(g_as, addr, n > (v->end - addr) ? (v->end - addr) : n);
+        at = (v->end < end) ? v->end : end;
+    }
+    if (advice == 8ull) {                     /* MADV_FREE：允许延迟回收，不动 */
         return 0ull;
     }
-    return 0ull;                              /* NORMAL/WILLNEED/RANDOM/SEQUENTIAL */
+    if (advice != 4ull) {                     /* WILLNEED/NORMAL/HUGEPAGE/... 提示 */
+        return 0ull;
+    }
+    /* MADV_DONTNEED：
+     *   匿名私有页丢掉 → 再访问必须读到 0。这里把页表项拆掉并把 VMA 重新
+     *   标成 LAZY，#PF 时补零页（以前只 unmap、VMA 没有 LAZY 标志，非 mmap
+     *   来源的段丢了页就直接 SIGSEGV）。
+     *   文件/共享映射的页保留（DONTNEED 是提示，允许"不丢"）；若真丢了，
+     *   本内核没有页缓存，下次访问读不回文件内容。以前这里对文件映射返回
+     *   EINVAL，glibc/PartitionAlloc 的 DiscardSystemPages 会当成失败。 */
+    at = addr;
+    while (at < end) {
+        u64 e;
+
+        v = lx_vma_find(g_as, at);
+        if (v == (LxVma *)0) {
+            break;                            /* 上面已校验过，防御性退出 */
+        }
+        e = (v->end < end) ? v->end : end;
+        if ((v->flags & (LX_VM_FILE | LX_VM_SHARED)) == 0u) {
+            (void)port_as_unmap(g_as, at, e - at);
+            v->flags |= LX_VM_LAZY;
+        }
+        at = e;
+    }
+    return 0ull;
 }
 
 static 
@@ -867,7 +926,25 @@ void lx_syscall_do(LxRegs *r)
 
     case LX_SYS_mprotect:
         {
-            u64 end = a0 + ((a1 + 4095ull) & ~4095ull);
+            u64 mlen = (a1 + 4095ull) & ~4095ull;
+            u64 end;
+
+            /* Linux 语义：addr 必须页对齐（否则 EINVAL）；prot 只认低 3 位 +
+             * PROT_SEM(0x8)/PROT_GROWSDOWN/PROT_GROWSUP；len=0 直接成功。 */
+            if ((a0 & 4095ull) != 0ull ||
+                (a2 & ~0x0300010full) != 0ull) {
+                r->rax = neg(LX_EINVAL);
+                return;
+            }
+            if (a1 == 0ull) {
+                r->rax = 0ull;
+                return;
+            }
+            end = a0 + mlen;
+            if (end < a0) {
+                r->rax = neg(LX_ENOMEM);
+                return;
+            }
 
 #if C6OS_DEBUG_MM
             if (mm_interesting(a0, a1)) {
@@ -884,10 +961,10 @@ void lx_syscall_do(LxRegs *r)
             /* 再改已存在的 PTE。惰性页没有 PTE 可改：VMA 记账成功就算成功，
              * 页会在缺页时按新 prot 生成（Linux 对未触碰页同样不做事）。
              * port_as_protect 缺页时跳过继续；只有 COW 私有化分配失败（-3）
-             * 才是真 ENOMEM。 */
+             * 才是真 ENOMEM。PROT_NONE 把 PTE 改成不可访问，之后任何访问走
+             * #PF → SIGSEGV（PartitionAlloc 的 guard page 依赖这个）。 */
             {
-                int prc = port_as_protect(g_as, a0, (a1 + 4095ull) & ~4095ull,
-                                          (u32)a2);
+                int prc = port_as_protect(g_as, a0, mlen, (u32)a2);
 
                 if (prc == -3) {
                     r->rax = neg(LX_ENOMEM);

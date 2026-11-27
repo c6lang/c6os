@@ -70,7 +70,9 @@ MAP_RE = re.compile(
     r"(?P<off>[0-9a-f]+) "
     r"(?P<maj>[0-9a-f]{2}):(?P<min>[0-9a-f]{2}) "
     r"(?P<ino>[0-9]+)"
-    r"(?: +(?P<path>\S.*))?$"
+    # 真实 Linux 的格式串是 "%08lx-%08lx %4s %08lx %02x:%02x %lu %s\n"：
+    # 匿名映射没有路径但 inode 后面那个空格照打，行尾就是 "0 \n"。
+    r"(?: +(?P<path>\S.*))? *$"
 )
 
 

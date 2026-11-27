@@ -593,3 +593,66 @@ don't match; bailing`。也就是说同一个 memfd/shm 的读写两个 fd，`st
 rip 落在 copy-to-user 助手里）。Linux 的正确语义是返回 `-EFAULT`。修法：
 在写用户缓冲前做写权限探测（COW 先私有化），不可写就 EFAULT，而不是让内核
 停机。
+
+## 2026-11-28 第五轮（第二个启动 CHECK 修好，Chrome 明显往前走了）
+
+### 2'. browser 的 ProcessSingleton CHECK：权限位（已修并验证）
+
+上一轮从 0x61d7bf6 的守卫反汇编看到两个条件，这一轮把 0x61d7750 起的代码
+读全了，是标准的：
+
+```
+61d7750:  movl $0x0,-0x214(%rbp)      ; int mode = 0
+61d7757:  mov  %r14,%rdi              ; path（std::string::c_str）
+61d775d:  call ...                    ; c_str()
+61d7763:  lea  -0x214(%rbp),%rsi      ; &mode
+61d776a:  mov  %rax,%rdi
+61d776d:  call 0x6459760              ; bool GetFilePermissions(path, &mode)
+61d7775:  je   0x61d7bf5              ; CHECK(...)
+61d777b:  cmpl $0x1c0,-0x214(%rbp)    ; CHECK_EQ(mode, 0700)
+61d7785:  jne  0x61d7bf5
+```
+
+也就是说 Chrome 建完 user-data-dir / singleton 路径后，**要求它的权限位是
+0700**。而 c6os 的 `lx_fs_mkdirat()` 里第一行就是 `(void)mode;` —— **mkdir 的
+mode 参数被直接丢掉**，VFS 只回默认的 0755，于是这条 CHECK 必炸。chmod 也
+是 no-op（`(void)mode`，只做存在性校验），所以 Chrome 后续的收窄也无效。
+
+修法：在 `linux/fs.c` 里加一张小的 **path→mode 覆盖表**：
+
+- `mkdir` 成功后把用户请求的 `mode & 07777` 记进去（key 去掉前导 `/`，
+  和 stat 分支的 vpath 对得上）；
+- `chmod`（含 `fchmodat`）真正把 mode 落到这张表，而不是 no-op；
+- `stat`/`statx` 在 VFS 分支里用 `mode_ov_apply_()` 把表里的权限位和
+  VFS 给的文件类型位拼起来。
+
+实测（KVM，chrome.iso）：
+- 日志里第一次出现 `[unix] bind /tmp/.org.chromium.Chromium.OkLgfm/SingletonSocket node-ok`；
+- 原来的 `rip=0x65d7bf6` 崩溃消失；
+- Chrome 继续跑出 `address_tracker_linux.cc(216) Could not create NETLINK
+  socket`、`udev_watcher.cc(51)`、`bus.cc(407)` 这些"功能不可用"的错误，
+  也就是说它已经过了启动期最前面的那两道闸。
+
+### 4'. 第三个 CHECK：一个被当成 noreturn 的空实现
+
+修完上面两条之后，新的崩点是 browser 的一个线程（pid=26, tgid=4）：
+`rip=0x68a0fbe`。按 base=0x400000 换算成 ELF 虚拟地址 0x64a0fbe，代码是：
+
+```
+64a0fa0: push %rbp; mov %rsp,%rbp; sub $0x10,%rsp
+64a0fa8: mov %rdi,0xd29ea70(%rip)     ; 把参数存进一个全局
+64a0faf: mov %rdi,-0x8(%rbp)
+64a0fb3: lea -0x8(%rbp),%rdi
+64a0fb7: call 0xfcbe20                ; 符号表里这个地址是 malloc_stats
+64a0fbd: int3                         ; 调用返回后落到这里
+64a0fbe: ud2
+```
+
+而 `0xfcbe20` 的实现是 6 个字节：`push %rbp; mov %rsp,%rbp; pop %rbp; ret`
+——**一个直接返回的空函数**（readelf 显示该地址是 6 字节的 `malloc_stats`）。
+编译器在 call 之后只放了 `int3; ud2`（没有 epilogue），说明它认为这个调用
+不会返回；实际却返回了，于是执行流掉进 int3。
+
+下一步要查的是：0x64a0fa0 这个函数是谁（调用者/那个全局的用途），以及
+0xfcbe20 在 Alpine 的 chromium 里到底应该是什么符号（很可能是被 ICF/别名
+折叠进来的 noreturn 桩）。这条不解掉，Chrome 还会在这里崩。
