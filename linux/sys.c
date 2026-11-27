@@ -942,6 +942,8 @@ void lx_syscall_do(LxRegs *r)
 
             port_puts("[sc] pid=");
             put_hex((scp != (LxProc *)0) ? (u64)scp->pid : 0ull);
+            port_puts(" tgid=");
+            put_hex((scp != (LxProc *)0) ? (u64)scp->tgid : 0ull);
             port_puts(" last16:");
             for (k = 0u; k < 16u; k++) {
                 port_puts(" ");
