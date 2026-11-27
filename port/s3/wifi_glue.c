@@ -1032,7 +1032,22 @@ static void *osi_zalloc(u32 n)            { return osi_calloc(1u, n); }
  * 内核对象布局在这里按值内嵌（OsSem/OsQueue/OsEvent 都是纯 POD，字段与
  * include/c6os/{sem,queue,event}.h 完全一致）。                               */
 typedef struct { u32 count; u32 max; u32 magic; u32 waiters; } WOsSem;
-typedef struct { u8 *buf; u32 item_size; u32 cap; u32 head; u32 tail;
+/* §2241 ★★★★★ **c6 内核里的 `OsQueue` 比 C 端口这份定义多 4 字节。**
+ *
+ * 反汇编 `os_queue_init_ex`（0x42014d4c，c6 编译产物，
+ * 强符号，覆盖了 port/s3/fast.c 里的同名弱符号）实测写入偏移：
+ *     +0  buf       +8  item_size   +12 cap
+ *     +16 head      +20 tail        +24 count
+ *     +28 **magic** +32 waiters_get +36 waiters_put
+ * 而 C 端口这份定义算出来的是 magic@+24。
+ *
+ * 结果：端口的 `WQ` 是 36 字节的 `WOsQueue`，内核按 40 字节操作 ——
+ * `q->q.magic` 落在 +28/+32 两处不同的位置 ⇒ 内核认为队列 magic 非法
+ * ⇒ `os_queue_get_item()` 直接拒绝 ⇒ **ppTask 永远拿不到消息**
+ * （真板实测队列里堆了 31 条，recv 成功次数恒 0）。
+ *
+ * 修法：补一个 4 字节占位，让布局与内核一致。 */
+typedef struct { u8 *buf; u32 pad4; u32 item_size; u32 cap; u32 head; u32 tail;
                  u32 count; u32 magic; u32 waiters_get; u32 waiters_put; } WOsQueue;
 typedef struct { u32 bits; u32 magic; } WOsEvent;
 typedef struct { u32 owner; u32 count; u32 magic; } WOsMutex;
