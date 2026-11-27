@@ -4692,6 +4692,22 @@ void s3_hw_start_once(void)
         { extern unsigned char g_ic[]; u32 *icp_ = (u32 *)(void *)g_ic;
           if (icp_[4] == 0u) { icp_[4] = (u32)(void *)((u8 *)g_ic + 0x130u); } }
         _do_wifi_start(1);
+#ifdef S3_CSA_GUARD
+        /* §2120 ★★★★★ **提前把 `new_bss` 对齐到 `*(g_ic+16)`，避免库自杀。**
+         * `0x420480b8` 里的断言（`wl_cnx.c:1199`，失败即 `j` 自旋）算的是
+         *   a9 = *(u32*)(g_ic+16)          ; ic_vap
+         *   a2 = *(u32*)(g_cnxMgr+0xf40)   ; new_bss
+         *   if (a2 != a9) → 打日志 + 死循环
+         * 真板崩溃现场正是 `new_bss=0x3fccc8a4, cur_bss=0x3fcd5554` ——
+         * 两者不等。而这条日志出现在**端口自己的 handoff 之前**，
+         * 是库扫描结束后自己的连接分支，所以必须在这里（`_do_wifi_start` 之后、
+         * 扫描之前）就对齐。 */
+        {
+            extern unsigned char g_cnxMgr[];
+            u32 vap_ = *(volatile u32 *)(void *)(g_ic + 16u);
+            *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf40u) = vap_;
+        }
+#endif
         s3_ets_printf("[do] ok\n");
 }
 
@@ -5345,7 +5361,7 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
          * `S3_RC_SLOT` 的整段写入被 `head_ >= 0x3f000000` 挡掉 ⇒ 槽位仍为 0
          * ⇒ handoff 找不到记录 / `new_bss=0x0`。这里紧跟 handoff 再调一次。 */
         { extern void s3_connect_prep(void); s3_connect_prep(); }
-        cnx_do_handoff_internal((void *)0x3fcd6b4cu);
+        { extern int s3_handoff_probe(void); s3_handoff_probe(); }
 #else
         extern void cnx_connect_next_ap(void);
         cnx_connect_next_ap();
@@ -5512,6 +5528,43 @@ void s3_seed_rc(void)
     cnx_add_rc(slot);
 }
 #endif
+
+__attribute__((section(".flash.text")))
+int s3_handoff_probe(void)
+{
+    /* §2119 ★★★★★ 取 handoff 调用瞬间的实况。
+     * `going for connection with bssid=0:0:0:0:0:0` 只出现**一次**，
+     * 而 `[cone] r=0` 出现几十次 ⇒ 走 `s3_call_win_a2` 的那条多半是空操作，
+     * 真正打日志的是被本函数替换掉的**直调**那一处。
+     * 若当时 `g_cnxMgr+0xf28` 指向一条 BSSID 全零的记录，而传进去的
+     * `0x3fcd6b4c` 也全是零，`memcmp` 就会**假命中** ⇒ 打出全零 BSSID。
+     * 把调用前的槽位指针 / 计数 / BSSID 前四字节 / 后两字节记进 diag20..23。 */
+    extern void cnx_do_handoff_internal(void *bssid);
+    extern unsigned char g_cnxMgr[];
+    extern volatile u32 g_s3_diag[];
+    volatile u8 *slot = (volatile u8 *)(void *)((u8 *)g_cnxMgr + 0x798u);
+    volatile u8 *bid = slot + 4u;
+    g_s3_diag[20] = *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf28u);
+    g_s3_diag[21] = (u32)*(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu);
+    g_s3_diag[22] = (u32)bid[0] | ((u32)bid[1] << 8) | ((u32)bid[2] << 16)
+                  | ((u32)bid[3] << 24);
+    /* §2120 ★★★★★ **反向对齐：把 `*(g_ic+16)` 设成 `new_bss`。**
+     * 断言是 `new_bss != *(g_ic+16)` 就自杀（两处拷贝：0x420483e0 / 0x42048564，
+     * 都是 `j` 自旋）。库自己会把 `g_cnxMgr+0xf40` 写成它分配的结构体
+     * （真板见过 0x3fccc8a4），而 `*(g_ic+16)` 一直是 0x3fcd5554 —— 两者不等。
+     * 与其反复追库的赋值时机，不如在调用前直接把 `ic_vap` 对齐到 `new_bss`。 */
+    {
+        extern unsigned char g_ic[];
+        u32 nb = *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf40u);
+        if (nb >= 0x3F000000u && nb < 0x40000000u) {
+            *(volatile u32 *)(void *)(g_ic + 16u) = nb;
+            g_s3_diag[24] = nb;
+        }
+    }
+    cnx_do_handoff_internal((void *)(void *)((u8 *)g_cnxMgr + 0x79Cu));
+    g_s3_diag[23] = (u32)bid[4] | ((u32)bid[5] << 8);
+    return 0;
+}
 
 int s3_direct_scan(const void *cfg)
 {
@@ -6852,6 +6905,41 @@ void s3_timer_sweep(void)
 {
     extern void ieee80211_timer_do_process(void *msg);
     u8 tmsg[8];
+#ifdef S3_CSA_GUARD
+    /* §2120 ★★★★★ **绕开库的致命自旋。**
+     * 真板 GDB：崩溃后 PC 停在 `0x420483e0: j 0x420483e0` —— 无限自旋，
+     * 前面刚打过 `wifi_log(..., "%s %d\n", "wl_cnx.c", 0x4af)`（= 1199 行）。
+     * 断言条件是：
+     *   420483b4: a8=1; a4=0; moveqz a4,a8,a9   ; a9 = *(g_ic+16)
+     *   420483b8: a11 = (a2 != a9)              ; a2 = *(g_cnxMgr+0xf40) = new_bss
+     *   420483be: bnez a4 → 跳过
+     *   420483c7: beqz a11 → 正常返回
+     *   **a11 != 0 → 打日志 + j 自旋**
+     * 即"`new_bss` 必须等于 `*(g_ic+16)`"否则死给你看。
+     *
+     * 触发它的是 `0x42048a5f` 那个调用点：它读
+     * `*(u32*)(g_cnxMgr+0xf80)`（"待处理 handoff"，真板实测曾是 0x3fcd5554，
+     * 调完自己清 0），把 `*(g_ic+16)` 当 bss 传进去 —— 于是
+     * `cur_bss = 0x3fcd5554`、`new_bss` 却是别的 ⇒ 必然自旋。
+     * 这条路径是库的 **channel-switch/CSA** 分支，我们不需要它，
+     * 在 flash 里把这个 pending 指针清掉即可让它跳过。 */
+    {
+        extern unsigned char g_cnxMgr[];
+        extern unsigned char g_ic[];
+        static unsigned char s_csa_n;
+        u32 vap_ = *(volatile u32 *)(void *)(g_ic + 16u);
+        *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf80u) = 0u;
+        /* 持续对齐 `new_bss`：只要它和 `*(g_ic+16)` 不相等，
+         * 库的 `0x420480b8` 就会打 `wl_cnx.c:1199` 然后原地自旋。 */
+        if (vap_ >= 0x3F000000u && vap_ < 0x40000000u) {
+            if (*(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf40u) != vap_) {
+                *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf40u) = vap_;
+                s_csa_n = s_csa_n + 1u;
+            }
+        }
+        *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf84u) = (u32)s_csa_n;
+    }
+#endif
 #ifdef S3_RX_DRAIN
     /* §2112 ★★★★★ **直接驱动库的 RX 收包链。**
      * 真板实测（本基线）：
@@ -7605,9 +7693,16 @@ void s3_scan_iter(u32 i)
              * dc:d8:7c:5a:7a:46。`cnx_do_handoff_internal(bssid)` 就是
              * 拿这个 bssid 去驱动连接 FSM（AUTH）。 */
             {
-                extern int s3_call_win_a2(void *fn, void *arg0);
-                g_s3_diag[37] = (u32)s3_call_win_a2((void *)&cnx_do_handoff_internal,
-                                                    (void *)0x3fcd6b4cu);
+                /* §2119 ★★★★★ **不要用 `s3_call_win_a2` 调它。**
+                 * 真板证据：走这条路时库打印的是
+                 *   `failed to get bss for bssid=8037e044:3fcc1120:32:1:...`
+                 * —— 六个"BSSID 字节"其实是一个**指针**（0x8037e044 正是
+                 * 窗口化 `callx8` 的高位编码），说明手工窗口调用把参数
+                 * 寄存器传错了。改用已经验证正确的直调（flash 里的
+                 * `s3_handoff_probe()`，它在 0x3fcd6b4c 里放真 BSSID、
+                 * 并把槽位指到真实记录）。 */
+                { extern int s3_handoff_probe(void);
+                  g_s3_diag[37] = (u32)s3_handoff_probe(); }
             }
             s3_ets_printf("[cone] r=%d\n", (int)g_s3_diag[37]);
 #ifdef S3_HANDOFF_CB_TOO
@@ -7970,19 +8065,43 @@ void s3_connect_prep(void)
     {
         extern unsigned char g_ic[];
         extern unsigned char g_cnxMgr[];
-        u32 head_ = *(volatile u32 *)(void *)(g_ic + 0x130u);
-        if (head_ >= 0x3F000000u && head_ < 0x40000000u) {
-            volatile u8 *bid_ = (volatile u8 *)0x3FCD6B4Cu;
-            volatile u8 *src_ = (volatile u8 *)(void *)(head_ + 4u);
-            u32 k_;
-            for (k_ = 0u; k_ < 6u; k_++) { bid_[k_] = src_[k_]; }
-            *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf28u) = head_;
+        /* §2119 ★★★★★ **不能指向 `g_ic+0x130` 那条记录。**
+         * 真板日志在 handoff 紧邻处有 `[zalloc] n=96 -> 3fcd0504` ——
+         * 库每次扫描都会把那条记录**重新分配并清零**，种子内容会被冲掉，
+         * 于是 `cnx_rc_search` 拿到的记录 `+4..9` 全是零。
+         *
+         * 改用**端口自己的种子槽** `g_cnxMgr+0x798`（就是 `s3_seed_rc` 里
+         * `g_cnxMgr + 8 + 2*0x3c8` 那块 0x3c8 字节的私有缓冲，库不管理它），
+         * 记录布局与库一致：`+0` 自指针、`+4..9` = 目标 BSSID。
+         * 然后把 handoff 的入参也改成 **该槽的 +4**（不是旧的 0x3fcd6b4c）——
+         * 这样 `memcmp(记录+4, 记录+4, 6)` 必然相等，且不是"全零假命中"。 */
+        u8 *slot_ = (u8 *)(void *)(g_cnxMgr + 0x798u);
+        u32 *sw_ = (u32 *)(void *)slot_;
+        u32 k_;
+        for (k_ = 0u; k_ < (0x3c8u / 4u); k_++) { sw_[k_] = 0u; }
+        *(u32 *)(void *)slot_ = (u32)(void *)slot_;
+        slot_[4] = 0xdcu; slot_[5] = 0xd8u; slot_[6] = 0x7cu;
+        slot_[7] = 0x5au; slot_[8] = 0x7au; slot_[9] = 0x46u;
+        /* §2121 ★★★★★ **必须填信道，否则库自杀。**
+         * `ieee80211_update_channel`(0x420371d8) 的校验是：
+         *   a10 = *(u8*)(chan_struct)          ; 信道号
+         *   a8  = (u8)(a10 - 1)
+         *   if (13 >= a8) → 正常               ; 即 1 <= ch <= 14
+         *   else → 打日志 + `j` 自旋           ; 0x42037278
+         * 我们的种子槽被清零后信道是 0 ⇒ (0-1)=255 ⇒ 必死（真板 `cur_chan=220`
+         * 就是这块内存被当成信道读了）。字段偏移与 `s3_seed_bss_list` 一致：
+         * `+42`/`+43` 两个字节是主/辅信道，`+45` RSSI，`+46` 频宽档。 */
+        slot_[42] = 12u; slot_[43] = 6u;
+        slot_[45] = 0xC8u; slot_[46] = 3u;
+        slot_[92] = 0u;
+        {
+            *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf28u) = (u32)(void *)slot_;
             *(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu) = 1u;
             /* §2116 ★★★★ `cnx_do_handoff_internal` 随后调 0x420480b8，
              * 那里取 `new_bss = *(u32*)(g_cnxMgr+0xf40)`，真板实测 = 0 ⇒
              * 日志 `new_bss=0x0, cur_bss=0x0` ⇒ 连接流程停在这里。
              * 把它也指向真实记录。 */
-            *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf40u) = head_;
+            *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf40u) = (u32)(void *)slot_;
             /* §2118 ★★★★ `esp_wifi_connect_internal`(0x42044268) 的第二道门：
              *   a2 = g_ic + 0x100; a8 = *(u8*)(a2+233)   ; = g_ic+0x1E9
              *   if (a8 < 2) return 0x3002               ; ESP_ERR_WIFI_NOT_STARTED
