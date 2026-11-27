@@ -40215,3 +40215,40 @@ x/1wx 0x3fcef8c0 -> 0x42010d50                （g_config_func 指向它 ✓）
 但其实什么都没连上"更接近真相：**现在是真在跑库的代码，只是消息是坏的。**
 下一轮目标：找出谁往 ppTask 投了 NULL/非消息指针（`__wrap_pp_post`
 已能看到 queue/数据，把 `ppq` 与 data 打出来即可）。
+
+### §1920 线上补丁：库的 NULL 消息分支改成 `ret 0`
+
+`tools/patch_halinit.py` 新增第三处补丁（按**字节模式**定位，唯一性已验证）：
+
+```
+原文 32 a1 02 06 1f 00   ; movi a3,0x102 ; j 0x4203a067  ← 落到 l8ui a8,a2,1
+改成 0c 02 1d f0 3d f0   ; movi.n a2,0 ; retw.n ; nop.n
+```
+⇒ 空消息直接返回 0。
+
+另外 `__wrap_pp_post` 顶部新增 `if (data == 0) return 0;`：
+**这一条把日志从 181 行拉回 858 行**（等价于旧 865 行基线，但分发指针是对的）。
+
+### §1921 剩下的崩溃：`a2` 被 `pm_wake_done` 之后的代码当成消息指针
+
+补丁后仍然崩在同一处，现场：
+
+```
+epc1 = 0x4203a097   ; l8ui a8, a2, 1
+excvaddr = 1        ; ⇒ a2 == NULL
+#1 s3_ioctl_wrap_real   (返回地址 0x42010d6d)
+#2 ppTask
+#3 s3_task_tramp
+```
+
+反汇编这一段：
+```
+4203a08e: bgeu a4,a8, 4203a097     ; 消息类型在 57..81，跳过 pm_wake_done
+4203a091: or   a1,a1,a1
+4203a094: call8 pm_wake_done       ; ★ 调用点
+4203a097: l8ui a8, a2, 1           ; ★ 崩溃：a2 已变成 0
+```
+窗口 ABI 下 `call8` 的**被调方 a2 对应调用方的 a10**，调用方的 a2 不该被改；
+现在它被改成 0 ⇒ **窗口/寄存器被破坏**（与本工程历史上那个
+"窗口下溢 bWu2" 是同一类问题）。下一步查 `port/s3/w2c.S` / `irq.S` 里
+`_WindowOverflow4/8` 与 `s3_task_tramp` 的 `PS.CALLINC` 设置。

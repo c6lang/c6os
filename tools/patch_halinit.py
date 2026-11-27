@@ -72,6 +72,32 @@ else:
     print("patch_halinit: ioctl call site pattern is not unique (%d)" % n_hit, file=sys.stderr)
     sys.exit(1)
 
+# §1920 ★★★★★ 第三处补丁：`ieee80211_ioctl_process` 的 **NULL 消息分支**。
+#
+# 真板取证（§1919）：ppTask 分发一条 data==NULL 的消息进来时，
+#   0x42039fd3: bnez.n a2, .+0x1c   ; a2 != 0 才走正常路径
+#   0x42039fd5..0x42039fe1: wifi_log("ioctl process null msg")
+#   0x42039fe4: movi a3, 0x102      ; 32 a1 02
+#   0x42039fe7: j    0x4203a067     ; 06 1f 00   ← 跳到公共尾部
+#   0x4203a067: l8ui a8, a2, 1      ; ★ a2 仍是 NULL ⇒ 读地址 1 ⇒ 停机
+# 库自己的空指针分支**打完日志不返回**，这就是 exccause=0 / excvaddr=1 的来源。
+#
+# 把这两条（共 6 字节）换成 `movi.n a2,0 ; retw.n ; nop.n`
+# （0c 02 1d f0 3d f0）⇒ 空消息直接返回 0，ppTask 不再被打死。
+# 6 字节模式在整个镜像中唯一（已验证），不依赖符号/地址。
+NULLMSG_PAT = bytes.fromhex("32a102061f00")
+NULLMSG_NEW = bytes.fromhex("0c021df03df0")
+n_hit = data.count(NULLMSG_PAT)
+if n_hit == 1:
+    pos = data.find(NULLMSG_PAT)
+    data[pos:pos + 6] = NULLMSG_NEW
+    print("patch_halinit: NULL msg branch in ieee80211_ioctl_process -> ret 0 @ %#x" % pos)
+elif n_hit == 0:
+    pass                                   # 已打过，或库改版
+else:
+    print("patch_halinit: NULL msg pattern is not unique (%d)" % n_hit, file=sys.stderr)
+    sys.exit(1)
+
 # 补丁改了 3 字节镜像数据，必须重算 IDF 校验和字节和末尾的 SHA-256，
 # 否则严格校验的 IDF 二级 bootloader 会拒绝启动（E: Checksum failed）。
 # 镜像布局（tools/mkimg.py）：段数据... + 1 字节 XOR 校验和 + 32 字节 SHA-256，

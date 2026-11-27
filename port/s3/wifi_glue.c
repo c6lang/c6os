@@ -6820,6 +6820,12 @@ extern int wifi_start_process(void);
 int __wrap_pp_post(unsigned int ppq, unsigned int data)
 {
     s3_wrap_bump(7u);
+    /* §1919 ★★★★ **丢弃 data == 0 的空消息。**
+     * 真板证据：`g_config_func` 修对以后 ppTask 第一次分发 ioctl 就死在
+     * `ieee80211_ioctl_process` 的 `l8ui a8, a2, 1`（excvaddr=1），
+     * 而库里那条 NULL 分支（0x42039fd5 打印 "ioctl process null msg"）
+     * **打完不返回、直接落到解引用**，所以空消息一旦进队列必崩。 */
+    if (data == 0u) { return 0; }
 #ifdef S3_DROP_PP6
     /* §1900 ★★★★ **丢掉 ppq==6 的 config/ioctl 消息。**
      * §1899 真板：泵 ppTask 时崩在 `ieee80211_ioctl_process` 内部
