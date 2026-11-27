@@ -47027,3 +47027,62 @@ a89bf  m f assoc req l=%d
 
 **⇒ 下一轮目标非常明确：`sta_recv_mgmt` 收到 auth response 之后，
 为什么没有走到发 assoc request。**
+
+---
+
+## §2255 ★★★★★ `m f auth` 的方向彻底确认：**是接收**
+
+**反汇编 `sta_recv_mgmt`(0x4204e674) 的分支表，`a4` 用的是**完整的帧控制字节**：**
+
+```
+a4 == 0xA0 → 0x4204edf0   (disassoc)
+a4 == 0x50 → ...          (probe resp)
+a4 == 0x80 → ...          (beacon)
+a4 == 0xC0 → 0x4204ed28   (deauth)
+a4 == 0xD0 → ...          (action)
+a4 == 0xB0 → 0x4204eb30   ★ **auth**
+(a4 & ~0x20) == 0x10      (assoc/reassoc resp)
+```
+
+**而 0x4204eb30 那个 auth 分支里，`wifi_log` 用的正是 `"m f auth"` 这个字面量
+（`strings` 里位于 0xa898c）。**
+
+**⇒ `[v2]wifi|m f auth` 是**接收**日志 ⇒ **AP 确实回了 AUTH response，
+库也确实收到了、进了 auth 分支。****
+
+**⇒ 之前所有"射频发不出去 / AP 不回应"的判断全部作废。**
+
+## §2256 ★★★★★ 但库**从来没有调用过** `ieee80211_send_mgmt`
+
+**`ieee80211_send_mgmt` 被端口的 `--defsym` 重定向到 `s3_wrap_send_mgmt`
+（`port/s3/lwip/c6_lwip_port.c:120`，透传但**计数**）。**
+
+**反汇编 `sta_auth_open`(0x4204d9f4) 确认它的下游正是：**
+
+```
+4204da4b: call8 <__wrap_ieee80211_send_mgmt>   ← 发 ASSOC request
+4204da71: call8 <ieee80211_sta_new_state>
+```
+
+**⇒ 只要走到 `sta_auth_open`，就一定会调 `send_mgmt` 发关联请求。**
+
+**真板实测 `g_lwip_stage[3]`（帧类型位图）：**
+
+```
+stage[3] = 0      ← bit0(auth)=0  bit1(assoc_req)=0  bit2(disassoc)=0
+```
+
+**⇒ **库一次都没有调用过 `ieee80211_send_mgmt`。****
+**⇒ 也就是说：`sta_auth_open` 根本没被执行到。**
+
+**而我们看到的那些 AUTH 帧全部是**端口手工构造**的
+（`s3_top_send_auth`，不经过库的 mgmt 发送路径，所以不会被计数）。**
+
+**⇒ 卡点精确定位：**
+
+> **库收到了 AUTH response 并进了 auth 分支（打了 `m f auth`），
+> 但没有走到 `sta_auth_open` —— 中间还有一道判断没通过。**
+
+**下一步就是查 0x4204eb30 到 0x4204ec3d 之间那个选择
+`sta_auth_shared` / `sta_auth_open` 的条件（很可能是认证算法字段
+或 auth 序列号匹配）。**
