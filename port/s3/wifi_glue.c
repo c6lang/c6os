@@ -2898,6 +2898,10 @@ __attribute__((section(".flash.text")))
 void s3_wifi_isr_poll(void)
 {
     int i;
+    /* §1908 实验记录：在这里（ISR 上下文）调 s3_tick_sync 反而更差
+     * （定时器触发 11→5、tfir 11→5、日志 865→830）—— ISR 里推进内核 tick
+     * 不安全。只保留 s3_ets_timer_dispatch() 里那一次。 */
+
     /* §1901 实验记录：在每次 isr_poll 里把 `g_ic+116` 写成 1、
      * 再写 `g_cnxMgr+0xf3e`，真板日志从 830 行掉到 **209 行** ✗
      * ⇒ `g_ic+116` 在别处是**被当指针用**的（写死 1 会崩），
@@ -3244,6 +3248,29 @@ static void osi_timer_arm_us(void *t, u32 us, int repeat)
     osi_timer_arm_ms(t, (us + 999u) / 1000u, repeat);
 }
 
+/* §1907/§1908 ★★★★★ **把虚拟 tick 拉回真实时间。**
+ * 根因：`os_sched_tick()` 里那句 `now = os_tick_advance1()` 是 **getter**
+ * （`return (u32)g_c6os_ticks`）⇒ 调它不加 tick。真正推进的是
+ * `os_tick_advance(n)`。整个端口原来只靠扫描循环里那点 `s3_delay_advance`
+ * 推时间 ⇒ 库定时器几乎不到期（真板：dispatch 169204 次、触发 5 次）。
+ * 这里用 ccount 的真实增量（差值处理 32 位回绕）补 tick，
+ * 由 `s3_ets_timer_dispatch()` 和 `s3_wifi_isr_poll()` 共同调用。 */
+__attribute__((section(".flash.text")))
+void s3_tick_sync(void)
+{
+    extern u32 s3_ccount_now(void);
+    extern void os_tick_advance(u32 n);
+    static u32 s_last_cc = 0u;
+    u32 cc = s3_ccount_now();
+    if (s_last_cc != 0u) {
+        u32 d = cc - s_last_cc;
+        u32 n = d / (240000u * 10u);            /* 1 tick = 10ms */
+        if (n > 200u) { n = 200u; }             /* 单次最多补 2 秒 */
+        if (n != 0u) { os_tick_advance(n); }
+    }
+    s_last_cc = cc;
+}
+
 __attribute__((section(".flash.text")))
 void s3_ets_timer_dispatch(void)
 {
@@ -3253,23 +3280,8 @@ void s3_ets_timer_dispatch(void)
      * ⇒ 库的定时器全部迟到 ⇒ "连接超时 → 发 auth"这条异步链没机会跑。
      * 这里用 ccount 的真实增量把虚拟 tick 补上（10ms 一个 tick，
      * 用差值处理 32 位回绕；带重入保护，因为 advance 里会再进 dispatch）。 */
-    {
-        extern u32 s3_ccount_now(void);
-        /* §1907 ★★★★★ `os_sched_tick()` **不加 tick**（它内部调
-         * `os_tick_advance1()`，那是个 getter：`return (u32)g_c6os_ticks`）。
-         * 真正推进计数的是 `os_tick_advance(n)`。之前补错了函数，
-         * 所以 tick 永远是 418，库定时器永远不到期。 */
-        extern void os_tick_advance(u32 n);
-        static u32 s_last_cc = 0u;
-        u32 cc = s3_ccount_now();
-        if (s_last_cc != 0u) {
-            u32 d = cc - s_last_cc;                 /* 差值：自然处理 32 位回绕 */
-            u32 n = d / (240000u * 10u);            /* 1 tick = 10ms */
-            if (n > 50u) { n = 50u; }               /* 单次最多补 0.5 秒，防突跳 */
-            os_tick_advance(n);
-        }
-        s_last_cc = cc;
-    }
+    /* §1907/§1908 时间基同步（实现在 flash 助手，见 s3_tick_sync） */
+    { extern void s3_tick_sync(void); s3_tick_sync(); }
     u32 now = (u32)s3_w2c_tick_get();
     u32 i = 0;
     /* §§1459 ★ `g_s3_diag[7]`（定时器实际触发次数）真板一直是 **0**。

@@ -40011,3 +40011,18 @@ make tls12check
 （788 tick ≈ 7.9 秒 vs 实际 40 秒），`tx` 仍恒 4 ✗、仍 `关联超时` ✗。
 下一轮：把补 tick 的频率/上限调够（现在只有 dispatch 调用时才补，上限 50），
 让 tick 真正跟住真实时间，再看 connect 链能不能跑起来。
+
+### §1908 时间基同步抽成 `s3_tick_sync()`；**ISR 里调反而更差**
+
+把 §1907 的补 tick 逻辑抽成 flash 助手 `s3_tick_sync()`（ccount 差值 →
+`os_tick_advance(n)`，单次上限 200 tick），由 `s3_ets_timer_dispatch()` 调用。
+
+又试了在 `s3_wifi_isr_poll()`（调用极频繁）里也调一次，结果**全面变差**：
+| 指标 | 只在 dispatch 调 | 再加 ISR 里调 |
+|---|---|---|
+| 日志行数 | **865** | 830 |
+| `g_s3_diag[7]`（触发） | **11** | 5 |
+| `tfir` | **11** | 5 |
+
+⇒ 在 ISR 上下文里推进内核 tick **不安全**（会打乱调度/超时队列）。已回退，
+只保留 dispatch 里那一次。**当前基线 = 865 行、tfir=11** ✓。
