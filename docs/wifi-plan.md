@@ -41396,3 +41396,52 @@ a2 = *(g_ic + 116);  beqz a2 → a10 = 0     ; ★ 真板这里就是 0
    真的收帧（端口手工扫描是好的，库扫描是另一套）；
 2. 或者干脆让端口**自己**在目标信道上发 AUTH：`ieee80211_send_mgmt` +
    自己构造 auth（端口已有 `--wrap=ieee80211_send_mgmt` 的先例）。
+
+### §1974 933 行基线下 connect 之后到底发生了什么
+
+`Start wifi connect` 之后的完整链路（真板日志）：
+
+```
+[cone] r=0                                   ← s3_drive_connect 驱动成功
+[v4]wifi|Start wifi connect
+[v4]wifi|connect status 70 -> 1070258358
+[v4]wifi|connect chan=0                       ← cnx_sta_connect_cmd 被调用（§1972 的成果）
+[v4]wifi|first chan=673204480                 ← ★ 垃圾值
+[v4]wifi|connect status 0 -> 0
+[chmlk] a=2 r=0
+[pmoff] a=4203261c b=0 r=0
+[v4]wifi|filter: set rx policy=0
+[v4]wifi|clear scan ap list                   ← ★ 库把自己扫描缓存清了
+[v4]wifi|start scan: type=0x3fcc61c4, priority=…, cb=0x0, arg=0x0, …
+[v4]wifi|perform scan: ss_state=0x0, chan<0,0>, dur<0,0>   ← ★ 信道 0、驻留 0
+[apl] rr=0 n=8                                ← 8 条全 0 记录
+…
+[wifi] scan_get_ap_num=0 num=0                ← 库扫描始终 0 个 AP
+[v1]wifi|failed to get bss for bssid=0:0:0:0:0:0
+```
+⇒ **库自己的内部扫描**（`scan_start(cfg,2,cnx_start_handoff_cb,0)`）虽然启动了，
+但配置是 `chan<0,0> dur<0,0>`（信道 0 = 全信道，驻留 0），一个信标也收不到；
+而端口的**手工扫描**（`S3_DIRECT_SCAN_CALL` + `S3_REAL_DWELL` 真实毫秒驻留）
+在同一次上电里能找到几百个 AP。两条扫描路径是分开的。
+
+另外 `[v4]wifi|start scan: … cb=0x0` —— 扫描回调是 **NULL**，
+即便扫描完成也不会有 `cnx_start_handoff_cb` 被调。
+
+### §1975 换回"手工扫描 + RC handoff"路线：872 行，且手工扫描也是 0 个 AP
+
+去掉 `S3_CONNECT_IN_LOOP`（走 `esp_wifi_connect_internal` + `s3_wifi_scan`
++ `cnx_do_handoff_internal(0x3fcd6b4c)`）⇒ 872 行，`scan_get_ap_num` 仍为 0。
+说明"库的 connect 已经先启动了自己的扫描"会把后面的手工扫描带坏
+（`clear scan ap list` + rx policy 被改）。**已回退，保持 933 行基线。**
+
+**下一步（最重要的一步）**：让库扫描拿到真实的**信道与驻留时间**。
+候选：
+1. `cnx_sta_connect_cmd` 里 `scan_set_desChan` / `scan_set_act_duration` /
+   `scan_set_pas_duration` 都调了，但 `perform scan` 里还是 0 ⇒
+   中间某个 gate 把参数丢了（很像 §1624 那道 `g_ic+0x154` 门，
+   注意那是 **g_ic** 的字节，不是 vif 的，两个地址不同，别混）。
+2. 或者继续用端口手工扫描，但**不启动库扫描**：让 `cnx_sta_connect_cmd`
+   走"不扫描直连"分支（§1966 已证明它是 mesh 专用，需要
+   `g_ic+116` 非 0 + `g_mesh_is_root==0` + `g_mesh_self_organized!=0`，
+   临时置上会变糟 §1973）—— 这条路看起来堵死了。
+3. 或者端口直接构造并发送 AUTH（`ieee80211_send_mgmt` 已有 wrap 先例）。
