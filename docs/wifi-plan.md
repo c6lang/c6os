@@ -41128,3 +41128,74 @@ wifi 构建**，壳必须写成 `wifi_glue.c` 里的内联 `__asm__`。）
 `wifi_sta_config_t` 写进库的 STA 配置副本。§1958 已经证明那份副本在
 `g_wifi_heap_mem+35828` 附近；下一轮先用两轮真板验证地址是否稳定，
 再顺着它反查持有点（在 DRAM 里找指向它的指针），拿到固定入口后直接 memcpy。
+
+### §1961 ★★★★ 跳板壳终于对了：`entry a1,48` + 帧链 + `callx8`
+
+`wifi_set_config_process` 的调用壳（`wifi_glue.c` 里的内联 `__asm__`，
+`S3_REAPPLY_CFG`/`S3_CFG_EARLY` 共用）最终照抄 §412 `s3_win_tramp` 的写法：
+
+```asm
+s3_call_windowed1:          # a2=fn, a3=arg0（windowed 约定）
+    entry   a1, 48          # ★ 必须 ≥48：`entry a1,16` 会让溢出槽落到帧外
+    addi    a10, a1, 48
+    addi    a8, a1, -12
+    s32i    a10, a8, 0      # [sp-12] = 上一帧 sp（_win_unf8 靠它还原）
+    mov     a9, a1          # _win_ovf8 用 a9 当溢出槽基址
+    mov     a12, a2         # 目标地址（call8 轮转后仍是壳自己的 a12）
+    mov     a10, a3         # 参数 → 被调者的 a2
+    callx8  a12
+    mov.n   a2, a10         # 返回值
+    retw.n
+```
+（`s32i a10, a1, -12` 会被汇编器选成 `s32i.n` 而报"offset 越界"，
+必须绕成 `addi a8,a1,-12; s32i a10,a8,0`。）
+
+**效果**：在 `esp_wifi_set_config()` 之后（`wifi_init_process` 之前）调用
+**不崩了**，真板打出 `[ce] r=12293` = **0x3005**（ESP_ERR_WIFI_MODE）。
+
+### §1962 位置决定生死：同一调用在 init 之后必崩
+
+| 调用位置 | 结果 |
+|---|---|
+| `esp_wifi_set_config()` 之后、`wifi_init_process` 之前 | **不崩**，返回 0x3005 |
+| `wifi_start_process()` 之后、`esp_wifi_start()` 之前 | 176 行崩（`[ce]` 都没打出来） |
+| `_do_wifi_start(1)` 之后 | 188 行崩（"WPA3 Disabled..." 之后，a0 被还原成垃圾） |
+
+⇒ 崩不崩取决于**库初始化到了哪一步**，不是壳本身。`wifi_init_process`
+之后库里有些东西让这条调用链的返回地址被踩（`bt` 里 `#2` 是
+`0x7fca4a09` 这种"窗口标签 + DRAM 地址"）。
+
+### §1963 ★★★★★ 库的 STA profile 其实**已经是对的**（`s_wifi_nvs`）
+
+`g_wifi_nvs`（0x3fcbaf80）→ `s_wifi_nvs`（0x3fcd5cf4，库的静态区）。
+真板直接 dump：
+
+```
+nv+ 0 = 0x00000001            ← storage = RAM（wifi_set_config_process 会查它）
+nv+ 4 = 0x0000000c            ← ssid_len = 12
+nv+ 8 = "weforpay.com"        ← ssid（32 字节）
+...
+nv+144 = 0x06                 ← channel = 6      ★
+nv+145 = 0x01
+nv+146 = 0x01                 ← bssid_set       ★
+nv+147 = dc d8 7c 5a 7a 46    ← bssid          ★
+nv+160 = 0x0000000c / nv+164 = "weforpay.com"  ← 另一份 ssid（connect 用的）
+```
+`cnx_sta_connect_cmd` 反汇编（0x42048a86..0x42048aa1）：
+```
+a3 = *g_wifi_nvs
+if (*(u8*)(a3+146) == 0) skip;           // bssid_set
+if (memcmp(a3+147, 请求的 bssid, 6)) skip; // 6 字节比较
+a8 = *(u8*)(a3+144);                     // channel ← 就是 connect 的 chan
+```
+⇒ **profile 里 channel/bssid 都在**，`connect chan=0` 只能是因为
+**传进去的"请求 bssid"是 0**（memcmp 不匹配 → 跳过去 → chan 留 0）。
+而那个请求 bssid 来自 vif 里由 `wifi_set_config_process` 写入的 STA 配置
+—— 也就是唯一缺的那一环。
+
+**下一步（两条）**：
+1. 绕开库函数，直接把 `wifi_sta_config_t` 写进 vif 的 STA 配置区
+   （位置：`wifi_set_config_process` 里 `a6 = msg+20` 之后的那串 store，
+   反汇编 /tmp/cfg.dis 的 0x4203d3dc..0x4203d470 可读出目标偏移）。
+2. 或者继续找一个"库已就绪但不崩"的调用时机（§1962 表里第一行不崩，
+   只是返回 0x3005；先弄清 0x3005 到底卡在哪一条判断）。

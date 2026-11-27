@@ -4039,6 +4039,25 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
 #endif
         }
         rs = wifi_start_process();
+#ifdef S3_CFG_EARLY
+    /* §1962 ★★★★★ **在 hw_start 之后、扫描开始之前就地把 STA 配置应用掉。**
+     * `wifi_set_config_process` 开头会检查 `vif[0x154] == 1`（SCAN 中）就
+     * 直接返回 0x3006 —— 真板 ppTask 处理这条消息时扫描已经起来了，配置
+     * 因此永远被丢弃（`connect chan=0`、`failed to get bss ... 0:0:0`）。
+     * 这里在扫描开始之*前*用 §1961 的跳板壳调一次，此时 vif 还是 INIT。
+     */
+    {
+        extern int s3_call_windowed1(void *fn, void *arg0);
+        extern int wifi_set_config_process(void *msg);
+        extern u32 g_s3_msg_cfg;
+        { extern void s3_wpa_cb_install(void); s3_wpa_cb_install(); }
+        if (g_s3_msg_cfg != 0u) {
+            g_s3_diag[34] = (u32)s3_call_windowed1((void *)&wifi_set_config_process,
+                                                  (void *)g_s3_msg_cfg);
+            s3_ets_printf("[ce] r=%d\n", (int)g_s3_diag[34]);
+        }
+    }
+#endif
         /* §1777 `[direct] init/irq/state` 打印已删（诊断结论已定），
          * 腾出的 IRAM 用来放 `S3_DROP_IOCTL` 的消息过滤。 */
     }   /* ← §1604 补回被前面编辑吃掉的一个闭合括号（初始化块） */
@@ -7161,18 +7180,26 @@ __asm__(
     "    .align 4\n"
     "    .global s3_call_windowed1\n"
     "    .type s3_call_windowed1, @function\n"
+    /* §1961 完全照抄 §412 的 s3_win_tramp：entry 48 + 帧链 [sp-12] + a9=sp
+     * + callx8（窗口按 call8 轮转）。目标地址放 a12（轮转后仍是壳体自己的
+     * a12），参数放 a10（= 被调者的 a2），返回值在 a10 里拿回来。 */
     "s3_call_windowed1:\n"
-    "    entry a1, 16\n"
-    "    mov.n a8, a2\n"
-    "    mov.n a2, a3\n"
-    "    callx0 a8\n"
+    "    entry a1, 48\n"
+    "    addi a10, a1, 48\n"
+    "    addi a8, a1, -12\n"
+    "    s32i a10, a8, 0\n"
+    "    mov a9, a1\n"
+    "    mov a12, a2\n"          /* fn */
+    "    mov a10, a3\n"          /* arg0 -> 被调者 a2 */
+    "    callx8 a12\n"
+    "    mov.n a2, a10\n"        /* 返回值 */
     "    retw.n\n"
     /* §1960 换到一段**独立的深栈**上再调，绕开任务栈余量不足/窗口溢出。 */
     "    .align 4\n"
     "    .global s3_call_on_stack\n"
     "    .type s3_call_on_stack, @function\n"
     "s3_call_on_stack:\n"
-    "    entry a1, 16\n"
+    "    entry a1, 48\n"
     "    s32i a1, a4, 0\n"        /* 旧 sp 存在新栈顶（栈向下长，不会被动到） */
     "    mov.n a8, a2\n"          /* fn */
     "    mov.n a2, a3\n"          /* arg0 */
@@ -7200,14 +7227,9 @@ void s3_reapply_cfg(void)
         /* §1958 不在调用后立刻 printf（window 溢出多半是这条引起的），
          * 只把返回值记进诊断槽 [34]。 */
         /* §1960 在 osi_malloc 出来的 2KB 独立栈上调用，避免任务栈不够/窗口溢出 */
-        extern int s3_call_on_stack(void *fn, void *arg0, void *sp);
-        extern void *osi_malloc(u32 n);
-        unsigned char *stk = (unsigned char *)osi_malloc(2048u);
-        if (stk != 0) {
-            g_s3_diag[34] = (u32)s3_call_on_stack((void *)&wifi_set_config_process,
-                                                 (void *)g_s3_msg_cfg,
-                                                 (void *)(stk + 2048u - 64u));
-        }
+        extern int s3_call_windowed1(void *fn, void *arg0);
+        g_s3_diag[34] = (u32)s3_call_windowed1((void *)&wifi_set_config_process,
+                                              (void *)g_s3_msg_cfg);
     }
 }
 #endif
