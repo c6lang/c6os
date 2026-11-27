@@ -7622,6 +7622,17 @@ void s3_timer_sweep(void)
      * 这里每轮把它清零，验证"MAC 事件是不是就能被读到了"。 */
     *(volatile u32 *)(void *)0x60035128u = 0u;
 #endif
+#ifdef S3_TXQ_VERIFY
+    /* §2220 验证 `hal_mac_txq_enable(0)` 到底写没写到 0x60033D08。 */
+    {
+        extern void hal_mac_txq_enable(u32 q);
+        extern volatile u32 g_s3_macev[6];
+        u32 before = *(volatile u32 *)(void *)0x60033D08u;
+        hal_mac_txq_enable(0u);
+        g_s3_macev[1] = before;
+        g_s3_macev[2] = *(volatile u32 *)(void *)0x60033D08u;
+    }
+#endif
 #ifdef S3_MACEV_SAMPLE
     {
         extern volatile u32 g_s3_macev[6];
