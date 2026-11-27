@@ -1915,6 +1915,13 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
      * §727 的 JTAG 实测结论本来就是"8192 会溢出，抬到 16384 安全"，
      * 24576 是后来额外加的余量 —— 那时候 tcpip 线程还不存在，所以够用。 */
     if (stack < 16384u) { stack = 16384u; }
+#ifdef S3_PP_BIG_STACK
+    /* §1896 实验：给 ppTask 单独抬栈。真板实测 20480 都放不下
+     * （栈池 40960：主任务 16384 已在用）⇒ bringup rc=257，日志只剩 96 行。
+     * 真要抬必须先把 S3_STACK_POOL 调大（ctx.c / link 层）。默认关。 */
+    { extern u32 s3_task_stack_for(const char *name, u32 stack);
+      stack = s3_task_stack_for(name, stack); }
+#endif
     g_next_task_windowed = 1u;   /* 库的任务入口都是 windowed ABI */
 #ifdef S3_NO_LIB_TASKS
     /* §366 排查：**不真的建库任务**，只给个假句柄。用来判定崩溃是
@@ -6882,6 +6889,18 @@ int __wrap_ieee80211_ioctl_process(void *msg)
     if (r == 0x7FFFFFF) { return 0; }
 
     return r;
+}
+
+/* §1896 库任务的栈尺寸（flash）：ppTask 是 windowed ABI、调用链极深，
+ * 16384 可能不够（§727 实测 8192 时 sp 已低于栈基 0x520 字节）。
+ * 关掉 tcpip 线程后栈池空出 8KB，给 "wifi" 任务单独抬到 24576。 */
+__attribute__((section(".flash.text")))
+u32 s3_task_stack_for(const char *name, u32 stack)
+{
+    if (name != 0 && name[0] == 'w' && name[1] == 'i' && name[2] == 'f') {
+        return (stack < 20480u) ? 20480u : stack;
+    }
+    return (stack < 16384u) ? 16384u : stack;
 }
 
 /* §1895 消息合法性校验（flash）：处理函数必须是真实代码地址，码号 <= 110。 */

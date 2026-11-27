@@ -39816,3 +39816,20 @@ IRAM 0x4037xxxx~0x403Fxxxx 或 flash 0x4200xxxx~0x42Fxxxxx）
 - 后者撞库的状态机字段（库内部）
 
 **基线已恢复：830 行、`[cone] r=0`、`[https] demo rc=-1`** ✓。
+
+### §1896 ★★★★ 想把 ppTask 栈抬到 20480/24576 —— 栈池放不下
+
+思路：ppTask 撞 `bWu2`（窗口下溢）很像**深 windowed 调用链把栈上的
+windowstart/windowbase 帧踩坏**。§727 当年实测 8192 时 sp 已低于栈基 0x520 字节，
+所以试着单独给 "wifi" 任务抬栈。
+
+真板结果：
+- 24576 或 20480（其它库任务仍 16384）⇒ **`[wifi] bringup rc=257`、
+  `W2 bringup returned`、日志只剩 96 行** ✗
+- 栈池 `S3_STACK_POOL` 只有 40960，主任务占 16384，剩下的根本不够 ✗
+
+⇒ 要验"抬栈能不能消掉窗口下溢"，必须**先把栈池搬到 PSRAM**
+（板子有 8MB PSRAM ✓，端口目前把 `0x3C000000~0x3C800000` 当 DROM 用，
+栈池还全是内部 DRAM）。这是一个**独立于 WiFi 的内核/内存布局改动**，
+已加 `S3_PP_BIG_STACK` 开关（默认关）+ flash 辅助 `s3_task_stack_for()`。
+基线恢复 830 行 ✓。
