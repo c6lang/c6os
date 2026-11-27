@@ -491,8 +491,15 @@ int ramfs_mkdir(OsMount *m, const char *rel)
     }
     int idx = 0;
 
-    if (pv == (Ramfs *)0 || rel[0] == '\0') {
+    if (pv == (Ramfs *)0) {
         return 0 - OS_E_INVAL;
+    }
+    if (rel[0] == '\0') {
+        /* rel 为空 = 挂载点本身（mount_of_ 的结果），它已经存在。
+         * Linux 对已存在的目录 mkdir 要返回 EEXIST；返回 EINVAL 会让
+         * base::CreateDirectory 逐级建父目录时整条失败（Chrome 报
+         * “Failed To Create Data Directory” 就是卡在 mkdir("/tmp")）。 */
+        return 0 - OS_E_EXIST;
     }
     idx = ramfswalk_(pv, rel, 1u, 1u);
     if (idx < 0) {

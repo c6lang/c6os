@@ -3736,6 +3736,13 @@ u64 lx_fs_mkdirat(u64 dirfd, u64 upath, u64 mode)
     char abspath[LOS_FS_PATH_MAX] = {0};
     int rc = at_abspath_(dirfd, upath, abspath, (u64)sizeof abspath);
 
+    if (rc == 0 && abspath[0] == '\0') {
+        /* mkdir("/")：根已经存在，Linux 返回 EEXIST。base::CreateDirectory
+         * 递归建父目录时会对 "/" 调 mkdir 并期待 EEXIST；返回 EINVAL 会让
+         * 整条 CreateDirectory 失败，Chrome 于是报 “Failed To Create Data
+         * Directory - cannot read and write to its data directory”。 */
+        return (u64)0 - LX_EEXIST;
+    }
     if (rc != 0) {
         char nb[12];
 
