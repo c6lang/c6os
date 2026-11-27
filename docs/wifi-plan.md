@@ -40728,3 +40728,27 @@ Round 58 末的构型（**sniffer 保持开启** + `S3_NO_TIMER_DISPATCH`）里�
   要截断就自己拷到临时 buffer 再 `%s`。
 - `wifi_ap_record_t` 里 ssid 在偏移 6（33 字节），primary@39、
   rssi@41、authmode@44（枚举 4 字节对齐）。
+
+### §1941 连接状态机也起来了：`Start wifi connect` / `[cone] r=0`
+
+当前构型（sniffer 常开）同一份日志里：
+
+```
+273: [v4]wifi|connect timeout
+274: [v4]wifi|connect chan=0
+752: [v4]wifi|connect status 1070358948 -> 1070360896   ← 指针当状态打印，格式串有问题
+753: [cone] r=0                     ← esp_wifi_connect() 返回 0
+754: [v4]wifi|Start wifi connect    ← 库的连接 FSM 真的启动了（以前从没出现过）
+756: [v1]wifi|sta is connecting, return error   ← 第二次调用（预期）
+```
+
+⇒ 历史上"tx 恒 4、auth 帧构造不出来"的阶段已经越过了：
+**扫描在解析信标（§1938）、连接 FSM 能启动（本节）**。
+
+还剩两处：
+1. `connect status <指针> -> <指针>`：端口传给库的 `wifi_event_sta_connected`
+   之类回调的参数是错的（或库版本字段偏移不同），需要按 IDF 6.0.1 的
+   `wifi_event_..._t` 布局核对。
+2. BSS 表仍空（§1939）⇒ 连接要成功，得先让 `weforpay.com` 真的出现在空口里
+   （手机热点当时是关的），或者绕过 BSS 表直接用
+   `S3_BSSID_DIRECT2`（`dc:d8:7c:5a:7a:46` / ch6）发起定向连接。
