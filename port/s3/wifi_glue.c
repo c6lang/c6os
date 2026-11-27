@@ -6879,6 +6879,12 @@ void s3_ioctl_diag(void *msg)
     c[0] = n + 1u;
 }
 
+/* §1898 ★★★★★ **必须强制 noinline**：真板反汇编发现这个函数的符号地址
+ * （0x4037c524）处**没有 `entry a1,N` 前导**，直接就是 HIT_OF 的 l32r ——
+ * 说明编译器把它内联/折叠掉了，符号指向的是某个内联副本的函数体中间。
+ * 库通过 `g_config_func` callx8 过来时没有窗口分配 ⇒ IllegalInstruction。
+ * （§1887 那个"符号落在别的函数中间"、§1897 那个"+0x24"都是这个原因。） */
+__attribute__((noinline))
 int __wrap_ieee80211_ioctl_process(void *msg)
 {
     int r;
