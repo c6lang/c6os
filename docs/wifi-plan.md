@@ -41332,3 +41332,55 @@ GDB 静态读到 `*(g_ic+116)==0`，与"返回非 0"矛盾 —— 说明 connect
 **下一轮**：在 `s3_drive_connect` 里、调用 connect 之前把
 `*(u8*)(0x3fcd5bd0 + 70) & 1` 清掉，并把 `g_ic+116`/`g_mesh_is_root`/
 `g_mesh_self_organized`/`*(g_ic+116)` 四个值记进 RTC，一次就能判定到底卡哪个门。
+
+### §1969 connect 前四道门的真板数值（RTC `0x500003C0`）
+
+`s3_drive_connect()` 里在调用 handler 之前把它们记下来：
+
+| 槽 | 含义 | 真板值 |
+|---|---|---|
+| c2[0] | `*(u8*)(gScanStruct(0x3fcd5bd0) + 70)` | **0x36**（bit0 = 0）|
+| c2[1] | `*(u32*)(g_ic + 116)` | **0** |
+| c2[2] | `g_mesh_is_root` | 0 |
+| c2[3] | `g_mesh_self_organized` | **1** |
+| c2[4] | 进入时清过 bit0 | 1（说明原来是 1，已清）|
+| c2[5] | handler 返回值 | 0x300A |
+| c2[6] | `*(u32*)(profile + 4)` | **0xFFFFFFFF** ★ |
+
+### §1970 ★★★★★ 0x300A 的真因：profile 的 ssid_len 是 `0xFFFFFFFF`
+
+`ieee80211_sta_connect`（0x4203b12c）开头：
+```asm
+a9 = *g_wifi_nvs                     ; profile
+a8 = *(u32*)(a9 + 4)                 ; ssid_len
+a8 = a8 + 1
+if (a8 < 2) goto 0x4203b1dc          ; ★ ssid_len == -1/0 就走这里
+...
+0x4203b1dc: log("failed to get bss for bssid=%02x...") ; 打的就是这句
+            return 0x300a
+```
+真板 `*(u32*)(profile+4) == 0xFFFFFFFF` ⇒ 必然走这条放弃路径，
+`failed to get bss for bssid=0:0:0:0:0:0` 就是这么来的
+（**bssid 全 0 只是顺带的打印，不是真的去查 BSS**）。
+而跑完之后 GDB 再读同一地址是 `0x0000000c` —— 说明 profile 是
+**连接尝试之后**才被填好的，时序反了。
+
+### §1971/§1972 修好之后：connect 真正下发（933 行，+51）
+
+- `S3_PROFILE_FIX`：`s3_drive_connect` 里、调用 handler **之前**，
+  按 §1963 的布局把 profile 补齐（ssid_len@+4=12、ssid@+8、
+  channel@+144=6、bssid_set@+146=1、bssid@+147..152）。
+- `S3_CONNECT_GUARD`：`*g_wifi_nvs == 0` 时不消费消息
+  （真板没触发，保留作保险）。
+- 结果：串口 **882 → 933 行**，`[v4]wifi|Start wifi connect` 之后
+  紧接着出现 `[v4]wifi|connect chan=0` ⇒ **`cnx_sta_connect_cmd` 在
+  正式 connect 流程里被调用了**，且 handler 返回 **0**（不再是 0x300A）。
+
+剩下的是 channel：`ieee80211_sta_connect` 里
+```asm
+a2 = *(g_ic + 116);  beqz a2 → a10 = 0     ; ★ 真板这里就是 0
+```
+`*(g_ic+116)` 为 0 ⇒ 传给 `cnx_sta_connect_cmd` 的 channel = 0（全信道）。
+强行把它指向 STA vif（`S3_MESH_VIF_FIX`）会让 init 期崩（218 行），
+但它**只在 connect 那一刻**需要非 0 ⇒ 下一轮改成"只在 `s3_drive_connect`
+里临时置上、调用后立刻还原"，而不是在 init 阶段永久改。

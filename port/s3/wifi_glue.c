@@ -399,6 +399,19 @@ void s3_drive_connect(void)
     c[0] = c[0] + 1u;
     c[10] = nc0;
     c[11] = st0;
+#ifdef S3_CONNECT_GUARD
+    /* §1971 ★★★★★ **库还没初始化时不要消费这条消息。**
+     * 真板 RTC（0x500003D8）显示：`s3_drive_connect` 被调时
+     * `*g_wifi_nvs == 0`（WiFi NVS/profile 还没建），此时
+     * `wifi_connect_process` 读 profile 只会失败；而本函数末尾
+     * `g_s3_connect_copy[0] = 0` 会把消息**永久消费掉** ⇒ 后面库就绪了
+     * 也不会再有机会连。
+     * 这里在库没就绪时直接返回，把消息留到下一次。 */
+    {
+        extern unsigned char g_wifi_nvs[];
+        if (*(volatile u32 *)(void *)g_wifi_nvs == 0u) { c[7] = c[7] + 1u; return; }
+    }
+#endif
     if (g_s3_connect_copy[0] != 0u) {
 #ifdef S3_VIF_UNSCAN
         /* §1965 ★★★★★ **把 vif 从 SCAN 态拉回来。**
@@ -422,6 +435,48 @@ void s3_drive_connect(void)
             }
         }
 #endif
+        /* §1969 connect 前的四道门取证 + 清掉 gScanStruct[70] 的 bit0
+         * （`cnx_sta_connect_cmd` 里它是唯一会返回 0x3011 的门）。 */
+        {
+            volatile u32 *c2 = (volatile u32 *)0x500003C0u;
+            volatile u8 *s70 = (volatile u8 *)(void *)0x3FCD5BD0u;
+            c2[0] = (u32)s70[70];
+            c2[1] = *(volatile u32 *)(void *)((u32)(void *)g_ic + 116u);
+            c2[2] = (u32)*(volatile u8 *)(void *)0x3FCBC06Cu;
+            c2[3] = (u32)*(volatile u8 *)(void *)0x3FCBAE97u;
+            {   /* §1970 connect 时 profile 的 ssid_len（`ieee80211_sta_connect`
+                 * 里 `*(u32*)(profile+4) + 1 < 2` 就直接 0x300A）。 */
+                extern unsigned char g_wifi_nvs[];
+                u32 nv = *(volatile u32 *)(void *)g_wifi_nvs;
+                c2[6] = (nv != 0u) ? *(volatile u32 *)(void *)(nv + 4u) : 0xFFFFFFFFu;
+            }
+            if ((s70[70] & 1u) != 0u) { s70[70] = (u8)(s70[70] & 0xFEu); c2[4] = 1u; }
+        }
+#ifdef S3_PROFILE_FIX
+        /* §1972 ★★★★★ **connect 之前把 STA profile 补齐。**
+         * 真板 RTC 0x500003D8 读到 `*(u32*)(profile+4) == 0xFFFFFFFF`
+         * （ssid_len 无效），于是 `ieee80211_sta_connect` 里
+         *     a8 = *(profile+4) + 1;  if (a8 < 2) → 日志 + return 0x300A
+         * 直接命中 ⇒ 打出 `failed to get bss for bssid=0:0:0:0:0:0` 并放弃。
+         * profile 的正确内容见 §1963（ssid@+8、ssid_len@+4、channel@+144、
+         * bssid_set@+146、bssid@+147）。这里由端口按目标 AP 直接写好。 */
+        {
+            extern unsigned char g_wifi_nvs[];
+            u32 nv = *(volatile u32 *)(void *)g_wifi_nvs;
+            if (nv != 0u) {
+                volatile u8 *p = (volatile u8 *)(void *)nv;
+                static const char ssid_t[] = "weforpay.com";
+                static const u8 bssid_t[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+                u32 k;
+                p[4] = 12u; p[5] = 0u; p[6] = 0u; p[7] = 0u;
+                for (k = 0u; k < 12u; k++) { p[8u + k] = (u8)ssid_t[k]; }
+                for (k = 12u; k < 32u; k++) { p[8u + k] = 0u; }
+                p[144] = 6u; p[145] = 1u; p[146] = 1u;
+                for (k = 0u; k < 6u; k++) { p[147u + k] = bssid_t[k]; }
+                *(volatile u32 *)(void *)0x500003DCu = 1u;
+            }
+        }
+#endif
         /* §1871 调用**消息里自带的处理函数指针**（msg+4）；库自己写进去的
          * 才是真入口（ELF 符号表里的 wifi_connect_process 地址是错的）。 */
         int (*fn)(void *) = (int (*)(void *))(unsigned long)g_s3_connect_copy[1];
@@ -430,6 +485,7 @@ void s3_drive_connect(void)
         c[8] = (u32)(void *)g_s3_connect_copy;
         c[12] = (u32)(unsigned long)fn;
         c[9] = (u32)fn((void *)g_s3_connect_copy);
+        *(volatile u32 *)(void *)0x500003D4u = c[9];
         nc1 = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
         st1 = (nc1 != 0u) ? (u32)*(volatile unsigned char *)(void *)(nc1 + 0x184u) : 0xFFFFFFFFu;
         c[13] = nc1;
