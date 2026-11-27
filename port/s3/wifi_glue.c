@@ -3228,6 +3228,12 @@ static void osi_timer_arm_ms(void *t, u32 ms, int repeat)
         if (0) s3_ets_printf("[tarm] t=%x ms=%u rep=%d ticks=%u fn=%x\n",
                       (u32)t, ms, repeat, ticks, (u32)e->fn);
     }
+    /* §1906 ★★★★★ **定时器必须按真实时间到期。**
+     * 真板取证：`g_s3_diag[33]`（dispatch 调用）= 169204 次，
+     * 而 `[7]`（真正触发）= **5** 次；虚拟 tick 只走到 **418**
+     * （≈4 秒，可整轮跑了 30 秒）⇒ 库的定时器全部"迟到"甚至永不触发
+     * ⇒ "连接超时 → 发 auth" 这条异步链根本没机会跑。
+     * 改成用 ccount 算真实毫秒（240MHz 下 1ms = 240000 周期，10ms = 2.4e6）。 */
     e->expire = (u32)s3_w2c_tick_get() + ticks;
     e->period = (repeat != 0) ? ticks : 0u;
 }
@@ -3241,6 +3247,31 @@ static void osi_timer_arm_us(void *t, u32 us, int repeat)
 __attribute__((section(".flash.text")))
 void s3_ets_timer_dispatch(void)
 {
+    /* §1906 ★★★★★ **虚拟时钟必须跟着真实时间走。**
+     * 真板取证：dispatch 被调 169204 次，而定时器只触发 **5** 次；
+     * 虚拟 tick 整轮才走到 418（≈4 秒，实际跑了 30 秒）
+     * ⇒ 库的定时器全部迟到 ⇒ "连接超时 → 发 auth"这条异步链没机会跑。
+     * 这里用 ccount 的真实增量把虚拟 tick 补上（10ms 一个 tick，
+     * 用差值处理 32 位回绕；带重入保护，因为 advance 里会再进 dispatch）。 */
+    {
+        extern u32 s3_ccount_now(void);
+        extern void s3_delay_advance(u32 ticks);
+        static u32 s_last_cc = 0u;
+        static u32 s_adv_busy = 0u;
+        u32 cc = s3_ccount_now();
+        if (s_adv_busy == 0u) {
+            if (s_last_cc != 0u) {
+                u32 d = cc - s_last_cc;
+                u32 n = d / (240000u * 10u);
+                if (n > 0u) {
+                    s_adv_busy = 1u;
+                    s3_delay_advance(n);
+                    s_adv_busy = 0u;
+                }
+            }
+            s_last_cc = cc;
+        }
+    }
     u32 now = (u32)s3_w2c_tick_get();
     u32 i = 0;
     /* §§1459 ★ `g_s3_diag[7]`（定时器实际触发次数）真板一直是 **0**。
