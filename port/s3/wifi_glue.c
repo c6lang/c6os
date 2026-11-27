@@ -2344,9 +2344,16 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
 #ifdef S3_PP_PUMP
     /* §1897 记下库给 ppTask 的**真入口**（DRAM g_s3_diag[21]），
      * 稍后由 s3_pp_task_pump() 在我们的上下文里直接跑一遍它的消息循环。 */
-    if (name != 0 && name[0] == 'w' && name[1] == 'i' && name[2] == 'f') {
-        extern volatile u32 g_s3_diag[];
-        g_s3_diag[21] = (u32)fn;
+    /* §2225 ★★★★★ **原来按任务名判断（要求以 "wif" 开头），但真板实测
+     * 库建的那个任务 `fn=403823ac`（= ppTask+12）名字并不以 "wif" 开头，
+     * 于是 `g_s3_diag[21]` 一直是 1 ⇒ `s3_pp_task_pump()` 永远拿不到
+     * ppTask 的真入口 ⇒ **ppTask 从来没被泵过一次**。
+     * 而库的 TX 状态机（`lmacProcessTxStartData`/`lmacProcessTxComplete`）
+     * 全都在 ppTask 的消息分派里 ⇒ 帧排出去之后没有任何东西推进它。
+     * 改成：第一个建出来的库任务就当作 ppTask 记下来。 */
+    {
+        extern volatile u32 g_s3_pptask_entry;
+        g_s3_pptask_entry = (u32)fn;
     }
 #endif
 #ifdef S3_PP_BIG_STACK
@@ -7633,6 +7640,21 @@ void s3_timer_sweep(void)
         g_s3_macev[2] = *(volatile u32 *)(void *)0x60033D08u;
     }
 #endif
+#ifdef S3_PP_PUMP_ALWAYS
+    /* §2224 ★★★★★ **ppTask 只在扫描循环里被泵过，扫描结束就不泵了。**
+     *
+     * 端口里 `s3_pp_task_pump()` 只有一处调用（扫描函数里，第 8242 行），
+     * 而扫描一结束就再也不泵 ⇒ **认证/关联阶段 ppTask 完全停摆**。
+     * 而库的 TX 状态机（`lmacProcessTxStartData` / `lmacProcessTxComplete`）
+     * 全都跑在 ppTask 的消息分派里 ⇒ 帧排出去之后没有任何东西推进它。
+     *
+     * 这里在每轮扫掠里都泵一次，让库自己的 TX/RX 状态机在
+     * 整个连接过程中都有机会运行。 */
+    {
+        extern int s3_pp_task_pump(u32 budget);
+        (void)s3_pp_task_pump(8u);
+    }
+#endif
 #ifdef S3_MACEV_SAMPLE
     {
         extern volatile u32 g_s3_macev[6];
@@ -9637,14 +9659,14 @@ u32 g_s3_pp_budget = 0u;   /* §1897 非零时 ppTask 泵的剩余 recv 预算 *
 __attribute__((section(".flash.text")))
 int s3_pp_task_pump(u32 budget)
 {
-    extern volatile u32 g_s3_diag[];
+    extern volatile u32 g_s3_pptask_entry, g_s3_pp_pump_n;
     typedef void (*pp_entry_t)(u32, u32, u32, u32, u32, u32, u32, u32);
-    u32 e = g_s3_diag[21];
+    u32 e = g_s3_pptask_entry;
     if (e < 0x40300000u || e >= 0x43000000u) { return -1; }
     g_s3_pp_budget = budget;
     ((pp_entry_t)(void *)e)(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     g_s3_pp_budget = 0u;
-    g_s3_diag[22] = g_s3_diag[22] + 1u;
+    g_s3_pp_pump_n = g_s3_pp_pump_n + 1u;
     return 0;
 }
 #endif
@@ -10054,6 +10076,9 @@ volatile u32 g_s3_macev[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
 /* §2146 把每次 `ic_tx_pkt` 的 eb 指针按顺序存下来，
  * [4] 是计数。跑完后 GDB dump 这几个 eb 就能看到库把帧链到了哪里。 */
 volatile u32 g_s3_txeb[12] = { 0u,0u,0u,0u,0u, 0u,0u,0u,0u,0u, 0u,0u };
+/* §2226 ppTask 的真入口与泵计数用独立变量（见 _task_create 钩子处注释）。 */
+volatile u32 g_s3_pptask_entry = 0u;
+volatile u32 g_s3_pp_pump_n = 0u;
 /* §2147 `ppProcessTxQ(q)` 的返回值，[q] 对应队列 q；[4] = 调用次数。
  * 语义（§692 记录）：-1 = lmacIsIdle/pm_is_waked 拒绝，-2 = 队列无帧，
  *                    0 = 真的处理了（会调 lmacTxFrame / hal_mac_txq_enable）。 */
