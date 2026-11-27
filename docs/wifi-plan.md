@@ -41626,3 +41626,41 @@ exccause  = 0            → IllegalInstructionCause
 （`[tx]` 一直是 4，全是 probe）。下一步要在 0x42048914 里继续找真正的
 AUTH 发送点（`cnx_auth_done` / `ieee80211_auth`），或者检查
 `*(u8*)(bss+0x28a)`（`ap_no_lr` 相关）与 `vif+0x184` 的状态机。
+
+### §1990 `ap found` 之后为什么发不出 AUTH：缺的正是 WPA supplicant 回调
+
+0x42048914 里在打印 `ap found, mac=…` 之后：
+```asm
+a6 = *(u32*)(g_ic + 0x1b4)     ; 端口装的回调表
+if (a6 == 0) → 黑名单路径
+a6 = *(u32*)(a6 + 8)           ; ★ +8
+a10 = bss + 4                  ; bssid
+callx8 a6                      ; 回调
+if (a10 == 0) → 直接 return（什么也不做）
+else          → cnx_add_to_blacklist + cnx_remove_rc + 重新找 BSS
+```
+- 返回 **0** ⇒ 函数直接返回 —— 真板 888 行、无崩溃、`[tx]` 仍是 4（只有 probe）；
+- 返回 **非 0** ⇒ 走黑名单/删 RC —— 真板 805 行、`connect status 1 -> -1`。
+
+**两条路都不发 AUTH。** 在 IDF 里这个 +8 回调是
+`wpa_supplicant` 注册的（真正驱动 auth/assoc 的那一层），
+c6LOS 没有 supplicant ⇒ 回调是空桩 ⇒ 连接状态机到此为止。
+这正是 §1955/§1767 里 `IC+0x1b4` 一直挡路的原因，只是这次终于走到了它。
+
+### §1991 探针结论：`--wrap=ieee80211_send_mgmt` 不会触发
+
+在 Makefile 里补 `-Wl,--defsym=__wrap_ieee80211_send_mgmt=s3_wrap_send_mgmt`
+并打开 `S3_TRACE_SENDMGMT`：串口 **890 行**（新高）、无崩溃，但
+`[sg] n=… r=…` **一次都没打印** ⇒ `ieee80211_send_mgmt` 没有被调用
+（或如 §1967 所述，库内部调用绕过了 `--wrap`）。
+
+**当前最佳基线：890 行。**
+
+**下一步（两条路，选一条）**：
+1. **端口自己发 AUTH**：把 `tbl[2]`（+8）换成端口自己的函数，在里面用
+   `ieee80211_auth_construct` + `ppTxPkt` 构造并发送认证帧
+   （端口已有 `--wrap=ieee80211_send_probereq` 的正常 TX 先例，
+   `probe=5` 证明 mgmt TX 链路是通的）。
+2. **让库自己发**：找到 net80211 里真正发 auth 的函数
+   （`ieee80211_auth` 没有导出符号，需要从 `cnx_auth_timeout_process`
+   或 `cnx_auth_done` 反向追），在回调里调用它。
