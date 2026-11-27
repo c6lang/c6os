@@ -4761,6 +4761,21 @@ void s3_hw_start_once(void)
          *   `hal_mac_tx_set_ppdu`，但空口上发不出去。 */
         { extern void mac_txrx_init(void); mac_txrx_init(); }
 #endif
+#ifdef S3_PROMISC
+        /* §2191 ★★★ **解码性实验：打开混杂模式。**
+         * 现状（§2190）：帧确实被 MAC 编程发射了、硬件 MAC 地址也对，
+         * 但"发给我们的单播帧"一帧都没进过 RX 环（`S3_RX_GRAB[1]` 恒 0）。
+         * 若打开混杂（MAC 层接收全部帧）之后能看到单播帧，
+         * 就说明是 **RX 地址过滤**把单播丢了；若仍然看不到，
+         * 那就是 AP 根本没回（发射没被空口接收）。 */
+        {
+            extern int esp_wifi_set_promiscuous(int en);
+            extern int esp_wifi_set_promiscuous_filter(void *f);
+            unsigned int m_ = 0xFu;         /* mgmt|ctrl|data|misc */
+            (void)esp_wifi_set_promiscuous_filter((void *)&m_);
+            (void)esp_wifi_set_promiscuous(1);
+        }
+#endif
 #ifdef S3_MAC_CLK_FIX
         /* §2170 ★★★★★ **MAC/DMA 时钟少了两位的根因。**
          *
