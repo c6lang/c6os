@@ -9681,6 +9681,11 @@ void __wrap_ieee80211_send_setup(u32 a1, u32 a2, u32 a3, u32 a4,
 }
 extern u32 __real_ic_tx_pkt(u32);
 volatile u32 g_s3_txret = 0u;      /* §715: ppTxPkt 返回值（非 0 = TX 被拒） */
+/* §2134 `ic_tx_pkt` 返回值分布（4 桶）。
+ * ROM `ppTxPkt` 的**丢帧路径返回 1**（`0x4003d881: movi a2,1`），
+ * 所以只看 `g_s3_txret` 的最后一个值意义不大。分桶记录就能回答
+ * "3 帧里几帧被丢"。桶：[0]=0  [1]=1  [2]=其它正数  [3]=负数 */
+volatile u32 g_s3_txr[4] = { 0u, 0u, 0u, 0u };
 volatile u32 g_s3_txarg = 0u;
 __attribute__((section(".flash.text")))
 /* §1946 ★★★★★ 原来这里是 `void` —— **这是 TX 全线卡死的根因**。
@@ -9701,6 +9706,10 @@ int __wrap_ic_tx_pkt(u32 a)
     }
     r = __real_ic_tx_pkt(a);
     g_s3_txret = (u32)r;
+    if (r < 0) { g_s3_txr[3]++; }
+    else if (r == 0) { g_s3_txr[0]++; }
+    else if (r == 1) { g_s3_txr[1]++; }
+    else { g_s3_txr[2]++; }
     return r;
 }
 
