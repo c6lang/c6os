@@ -112,13 +112,27 @@ extern volatile unsigned int g_lwip_stage[8];
 extern void *__real_sta_recv_mgmt(void *, void *, void *, void *, void *, void *);
 void *__wrap_sta_recv_mgmt(void *a, void *b, void *c, void *d, void *e, void *f)
 {
+    extern volatile unsigned int g_s3_mgmt_diag[4];
+    g_s3_mgmt_diag[3] = g_s3_mgmt_diag[3] + 1u;
     g_lwip_stage[4] += 0x10000u;   /* 高 16 位 = sta_recv_mgmt 调用数 */
     return __real_sta_recv_mgmt(a, b, c, d, e, f);
 }
 
+/* §2257 ★ 独立、可靠的 mgmt 诊断（不与其他模块共用）：
+ *   [0] send_mgmt 总调用  [1] subtype 位图（bit0=auth bit1=assoc_req bit2=disassoc）
+ *   [2] 最后一次 subtype  [3] sta_recv_mgmt 调用数
+ * 之前复用的 g_lwip_stage[2]/[3]/[4] 会被 sys_arch.c 用线程指针覆盖
+ * （`g_lwip_stage[3] = (unsigned int)thread_arg`），结论不可信。 */
+volatile unsigned int g_s3_mgmt_diag[4] = { 0u, 0u, 0u, 0u };
+
 extern void *__real_ieee80211_send_mgmt(void *buf, int subtype, int extra);
 void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
 {
+    g_s3_mgmt_diag[0] = g_s3_mgmt_diag[0] + 1u;
+    g_s3_mgmt_diag[2] = (unsigned int)subtype;
+    if (subtype == 176 || subtype == 0xb0) { g_s3_mgmt_diag[1] |= 1u; }
+    if (subtype == 32 || subtype == 0x20) { g_s3_mgmt_diag[1] |= 2u; }
+    if (subtype == 160 || subtype == 0xa0) { g_s3_mgmt_diag[1] |= 4u; }
     g_lwip_stage[2]++;                       /* mgmt 帧发送总次数 */
     if (subtype == 176 || subtype == 0xb0) {
         /* §863: AUTH 构造瞬间记录 g_chm home/current，判定是否被 chm_is_at_home_channel

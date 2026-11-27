@@ -47086,3 +47086,74 @@ stage[3] = 0      ← bit0(auth)=0  bit1(assoc_req)=0  bit2(disassoc)=0
 **下一步就是查 0x4204eb30 到 0x4204ec3d 之间那个选择
 `sta_auth_shared` / `sta_auth_open` 的条件（很可能是认证算法字段
 或 auth 序列号匹配）。**
+
+---
+
+## §2257 ★★★ `g_lwip_stage` 诊断数组不可信（修正 §2256 的证据）
+
+**`g_lwip_stage[2..4]` 被 `port/s3/lwip/sys_arch.c` 与
+`port/s3/lwip/c6_lwip_port.c` **同时使用**：**
+
+```
+sys_arch.c:305     g_lwip_stage[3] = (unsigned int)thread_arg;
+sys_arch.c:323/337 g_lwip_stage[4] = 0x541 / 0x542;
+c6_lwip_port.c:122 g_lwip_stage[2]++;
+```
+
+**⇒ 真板读到 `stage[2]=0x42088eb8`（一个代码地址）、`stage[4]=0x542`
+（sys_arch 的最后一次写） ⇒ 这些槽位**早已被覆盖**，
+**§2256 里"库从未调用 `ieee80211_send_mgmt`"的结论证据不成立。**
+
+**已加独立诊断 `g_s3_mgmt_diag[4]`（不与其他模块共用）。**
+
+## §2258 ★★★★★★ `m f auth` 是**错误日志**：`ieee80211_getmgtframe` 分配失败
+
+**用文件偏移 → 虚拟地址换算（`.data` 段 VMA 0x3fca0000、文件偏移 0x9a000）：
+字符串 `"m f auth"` 在 `0x3fcae98c`。反查引用它的代码：**
+
+```
+4202a9c5: l32r a13, <0x3fcae98c>     ; 在 ieee80211_auth_construct+0x140
+```
+
+**上下文：**
+
+```
+4202a9b6: call8 ieee80211_getmgtframe   ; 申请管理帧缓冲
+4202a9c1: mov  a2, a10
+4202a9c3: bnez a10, 4202a9d9            ; **申请成功就跳过下面**
+4202a9c5: l32r a13, "m f auth"          ; ← **这里是失败分支的错误日志！**
+4202a9c8: movi a12, 2
+4202a9ca: movi a11, 64
+4202a9cc: movi a10, 1
+```
+
+**⇒ `[v2]wifi|m f auth` 的真实含义是：**
+
+> **库想构造认证帧，但 `ieee80211_getmgtframe()` 返回了 0
+> （申请发送缓冲失败），于是打了这条错误日志并放弃。**
+
+**⇒ 所以：**
+
+| 之前的理解 | 实际情况 |
+|---|---|
+| "AP 回了认证响应，库收到了" | ❌ **错** |
+| "库发出去了认证帧" | ❌ **错** |
+| **"库想发认证帧但分配不到缓冲"** | ✅ **这才是真的** |
+
+**新加的可靠诊断实测也一致：**
+
+```
+g_s3_mgmt_diag = { send_mgmt 总调用=0, 位图=0, 最后subtype=0, sta_recv_mgmt=0 }
+```
+
+**⇒ 库**一次都没有**真正走到发送管理帧那一步 —— 全部卡在
+`ieee80211_getmgtframe()` 返回 0。**
+
+**这和端口早年的两条记录完全吻合：**
+> §2024：`ieee80211_getmgtframe` 在**浅上下文**返回 0x3FCC6B00（成功），
+>        在扫描循环的**深层上下文**恒返回 0。
+> §1646：`ic_ebuf_alloc` 111/128 次返回 0。
+
+**⇒ 下一轮目标明确：让 `ieee80211_getmgtframe()` 能成功分配。**
+**（检查 eb 描述符计数、`esf_buf_alloc_dynamic` 的 +16 计数、
+以及"深调用链"这个因素。）**
