@@ -44104,3 +44104,88 @@ nm -S build/wifi/c6os.elf | grep ' g_wifi_heap_mem$'
 # 地址 = 第1列 + 第2列 - 128 + 16
 ```
 本轮 = `0x3fcc6868 + 0xdfc0 - 128 + 16` = **`0x3fcd47b8`**。
+
+---
+
+## §2137-§2139 TX 链完整还原：帧卡在 AC 队列里
+
+### §2137 `hal_mac_tx_set_ppdu` 的真实地址与完整调用链
+
+之前文档里写的 `0x420253ec` **是错的**（objdump 把它标成了
+`hal_crypto_disable+0x108`，符号边界不可信）。完整链路：
+
+```
+ic_tx_pkt (0x4201d564)
+  → ppTxPkt (ROM 0x400056ac 桩 → 0x4003d740)
+      +0xd4 = ppMapTxQueue      (0x40381c0c)
+      +0xd8 = ppProcTxSecFrame  (0x40381da4)
+      +0x0a8 = 0x400056b8       (入队)
+lmacTxFrame (0x403816d4)                      ← 真正的"推 PPDU"入口
+  → lmacSetTxFrame (0x403835c0)  +0x193 处
+      → hal_mac_tx_set_ppdu (★ 0x42025434)
+          → mac_tx_set_plcp0 (ROM 0x400053f4)
+          → mac_tx_set_plcp1 (0x4202629c)
+          → mac_tx_set_plcp2 (ROM 0x4000540c)
+          → mac_tx_set_duration (ROM 0x400053dc)
+```
+
+**`lmacTxFrame` 只有一个直接调用者：`0x40380adf`；另有 4 处通过字面量
+`0x420132a0` 取它的地址（函数指针表）。端口在 `s3_timer_sweep` 里
+**自己直调** `lmacTxFrame(eb, ac)`（`S3_DRAIN_ACQ`）。**
+
+### §2138 真板实测：帧卡在 AC 队列
+
+`pTxRx = *(u32*)0x3FCEF954`（`0x3fcbb120`），每 AC 48 字节：
+
+| AC | 队头 `+32` | 队尾链接 `+36` |
+|---|---|---|
+| 0 | **`0x3fcd09a8`（非空！）** | `0x3fcd09d0` |
+| 1 | **`0x3fcd0a68`（非空！）** | `0x3fccc260` |
+| 2 | 0 | `0x3fcbb1a0` |
+| 3 | 0 | `0x3fcbb1d0` |
+
+**整个运行期间端口只成功排空过 1 次**（新增 `g_s3_drain[4]`）：
+
+```
+g_s3_drain = [1, 1, 1, 0x3fcd0848]
+     [0]=扫到 head!=0 的次数  [1]=调用 lmacTxFrame 的次数
+     [2]=最后一次 ac=1        [3]=最后一次 eb
+```
+
+而 `ppTxPkt` 一共成功入队 **3** 帧（`g_s3_txr=[3,0,0,0]`）。
+⇒ **另外 2 帧在端口查看队列时还没被 `ppMapTxQueue` 挂上去，
+或者挂上去的那个 AC 与端口轮询的窗口错开了。**
+
+### §2139 MAC 从未被编程（硬件侧终判）
+
+| 寄存器 | 实测 | 含义 |
+|---|---|---|
+| `0x60033d00` | `0x006d0878` | TXQ 使能位 **`0xC0000000` 未置** |
+| `0x60033a00`（PLCP 区） | **全 0** | `mac_tx_set_plcp0` 从未写过 |
+| `0x600330d8` | `0x00007045` | MAC/DMA 时钟位 |
+
+⇒ 即使那唯一一次 `lmacTxFrame` 被调用，也**没走到 `hal_mac_tx_set_ppdu`**。
+
+### §2140 `lmacTxFrame` 内部的两个分支（下一步要看的地方）
+
+```asm
+403816d4: entry a1, 64
+403816d7: a5 = *(u32*)0x3ff1ee58      ; our_instances_ptr
+403816da: a7 = *(u32*)(a2+44)         ; eb 的 lmac 描述符
+403816e1: a8 = *(u32*)a7              ; 标志字
+403816ec: **bbci a8, 16 → 0x4038174c**  ; ★ bit16 为 0 就跳过整段"设置+发送"
+...
+40381751: a10 = *(u8*)(a9+18)         ; AC 状态
+4038175a: bltui (a10-3), 2 → ok       ; 合法值 3、4
+4038175f: beqz a10 → ok               ; 合法值 0
+40381761: … wifi_log(…)
+4038177c: **j 0x4038177c**             ; ★ 其它值 → 打印后**无限自旋**（断言）
+```
+
+**下一轮要做的事**：
+1. 在 `s3_timer_sweep` 里读 `*(u32*)(eb+44)` 的 bit16，看那唯一一次
+   `lmacTxFrame` 拿到的是哪条分支；
+2. 若 bit16 == 0，**在调 `lmacTxFrame` 之前给它置上 `0x10000`**，再看
+   `0x60033a00` 是否变成非 0（PLCP 被写 = 真的开始发射）；
+3. 顺带读 `*(u8*)(acq_state+18)`，确认它是 0/3/4（否则会自旋，与
+   §2118/§2120 见过的三处 `j self` 同类）。

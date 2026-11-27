@@ -7260,8 +7260,13 @@ void s3_timer_sweep(void)
                             ((volatile char *)tq + ac * 48 + 36);
                         u32 eb2 = *h;
                         if (eb2 != 0u) {
+                            extern volatile u32 g_s3_drain[4];
+                            g_s3_drain[0]++;
+                            g_s3_drain[2] = (u32)ac;
+                            g_s3_drain[3] = eb2;
                             *h = *(volatile u32 *)(void *)(eb2 + 40u);
                             if (*h == 0u) *t = (u32)h;
+                            g_s3_drain[1]++;
                             lmacTxFrame((void *)eb2, ac);
                         }
                     }
@@ -9686,6 +9691,10 @@ volatile u32 g_s3_txret = 0u;      /* §715: ppTxPkt 返回值（非 0 = TX 被�
  * 所以只看 `g_s3_txret` 的最后一个值意义不大。分桶记录就能回答
  * "3 帧里几帧被丢"。桶：[0]=0  [1]=1  [2]=其它正数  [3]=负数 */
 volatile u32 g_s3_txr[4] = { 0u, 0u, 0u, 0u };
+/* §2137 AC 队列排空计数：
+ *   [0] = 扫到 head!=0 的次数      [1] = 实际调用 lmacTxFrame 的次数
+ *   [2] = 最后一次的 ac            [3] = 最后一次的 eb */
+volatile u32 g_s3_drain[4] = { 0u, 0u, 0u, 0u };
 volatile u32 g_s3_txarg = 0u;
 __attribute__((section(".flash.text")))
 /* §1946 ★★★★★ 原来这里是 `void` —— **这是 TX 全线卡死的根因**。
