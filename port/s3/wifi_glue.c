@@ -1101,10 +1101,12 @@ static WQ *wq_resolve(void *qh)
      * 现在改成：句柄为 0/小整数时回退到全局 `xphyQueue`；若它还没建好，
      * 就 **让出 CPU 轮询等待**（只对任务 id==2 的 ppTask 生效，
      * 其它调用者仍然按"没收到"返回，保持原语义）。 */
+#ifdef S3_KEEP_PPTASK
     if (qh == 0 || (u32)qh < 0x3f000000u) {
         extern void *s3_recv_fix_qh(void *qh);
         qh = s3_recv_fix_qh(qh);
     }
+#endif
     if (qh == 0) { return 0; }
     for (p = S3_WIFI_HEAP_BASE; p + (u32)sizeof(WQ) <= S3_WIFI_HEAP_BASE + S3_WIFI_HEAP_SIZE; p += 16u) {
         WQ *c = (WQ *)p;
@@ -1690,10 +1692,12 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
      * 内核随即把它的槽置成 FREE（真板取证 `g_tasks+0x2E == 0`），
      * 整个闭源协议栈从此停摆。失败原因可能是超时表满(-3)、调度锁(-4)、
      * 句柄暂时无效等 —— 都应该是"再等等"，而不是"任务结束"。 */
+#ifdef S3_KEEP_PPTASK
     if (r != 0 && ticks != 0u) {
         extern int s3_recv_retry(void *kq, void *item, u32 ticks);
         r = s3_recv_retry((void *)&q->q, item, ticks);
     }
+#endif
     /* §1878 这里原来写 QDIAG[1..3]（-r/ticks/count），失败信息已由
      * s3_recv_retry() 的"绝不返回 0"策略取代，删掉省 IRAM。 */
 #ifdef S3_RECV_DIAG
@@ -1702,6 +1706,18 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
     return (r == 0) ? 1 : 0;
 #endif
 }
+/* §1879 ppTask 入口外壳（flash）：记录进入/退出，用来判定"它到底是卡住还是退出"。 */
+__attribute__((section(".flash.text")))
+void s3_pp_task_entry(void *arg)
+{
+    extern void __real_ppTask(u32, u32, u32, u32, u32, u32, u32, u32);
+    volatile u32 *d = (volatile u32 *)0x500016C0u;
+    d[0] = d[0] + 1u;                    /* 进入次数 */
+    d[2] = (u32)arg;
+    __real_ppTask(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    d[1] = d[1] + 1u;                    /* 返回次数（==1 就是退出了） */
+}
+
 /* §1878 阻塞式 recv 失败后的重试（flash，零 IRAM 成本）。 */
 __attribute__((section(".flash.text")))
 int s3_recv_retry(void *kq, void *item, u32 ticks)
@@ -1852,6 +1868,23 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
     if (handle != 0) { *(u32 *)handle = 1u; }
     s3_ets_printf("[task] 跳过库任务 fn=%08x\n", (unsigned)(u32)fn);
     return 1;
+#endif
+    /* §1879 ★★★★★ **把库的 ppTask 入口换成我们自己的壳**。
+     * `--wrap=ppTask` 拦不住（库内部同目标文件本地解析），但库创建任务时
+     * 走的正是这条 `_task_create`（`fn` 就是真入口），在这里替换最可靠。
+     * 外壳只做两件事：记"进来了"、记"返回了"（返回 = ppTask 退出 = 协议栈停摆）。 */
+#ifdef S3_PP_TRACE
+    /* §1879 默认关闭：真板实测——换壳后 ppTask **确实跑起来了**（任务槽
+     * state 从 FREE 变成 RUNNING、`[tks] n=2`），但它在处理第一条库消息时
+     * 触发了**未处理异常**，CPU 停在 ROM 的 `_vec_default`（`j .` 自旋），
+     * 日志从 821 行掉到 231 行。开这个开关是为了继续定位那个异常点。 */
+    {
+        extern void s3_pp_task_entry(void *);
+        extern void __real_ppTask(u32, u32, u32, u32, u32, u32, u32, u32);
+        if ((u32)(void *)fn == (u32)(void *)__real_ppTask) {
+            fn = (void *)s3_pp_task_entry;
+        }
+    }
 #endif
     id = s3_w2c_task_create(name, fn, arg, p, stack);
     /* 诊断：库传进来的入口函数、参数、栈、返回的任务 id，以及调用者 id */
