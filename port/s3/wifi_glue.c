@@ -7655,6 +7655,17 @@ void s3_timer_sweep(void)
         (void)s3_pp_task_pump(8u);
     }
 #endif
+#ifdef S3_PP_PUMP_LATE
+    /* §2227 **扫描结束之后再泵 ppTask。**
+     * §2226 已经证明：修好入口、在扫描期间泵 ppTask，会让库不再发起认证
+     * （`m f auth` 从 2 掉到 0）—— 因为泵会消费/改写 connect 相关消息。
+     * 这里改成扫描基本结束（第 40 轮扫掠）之后才开始泵，
+     * 既让库的 TX 状态机有机会跑，又不打断 connect 的消息流。 */
+    if (g_rx_grab[0] > 40u) {
+        extern int s3_pp_task_pump(u32 budget);
+        (void)s3_pp_task_pump(8u);
+    }
+#endif
 #ifdef S3_MACEV_SAMPLE
     {
         extern volatile u32 g_s3_macev[6];
