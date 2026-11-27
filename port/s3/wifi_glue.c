@@ -7601,6 +7601,27 @@ void s3_timer_sweep(void)
         }
     }
 #endif
+#ifdef S3_DMA_FLAG_CLR
+    /* §2218 ★★★★★ **`wDev_ProcessFiq` 提前返回的真因。**
+     *
+     * `wDev_ProcessFiq`(0x42023c94) 开头：
+     *     a8 = hal_mac_is_dma_enable()
+     *     if (a10 == 0) { a2 = hal_mac_interrupt_get_event(); }   // ★ 只有 DMA"没使能"才读 MAC 事件
+     *     a10 = hal_pwr_interrupt_get_event()
+     *     a8 = a2 | a10
+     *     if (a8 == 0) → 提前返回（0x42023d30）
+     *
+     * 而 `hal_mac_is_dma_enable`(ROM 0x40005904 → 真身 0x400407ec) 的全部实现就是：
+     *     return *(u32*)0x60035128;
+     *
+     * 真板实测 `0x60035128 = **0x001fe000**`（非 0）
+     * ⇒ 每次都走 "bnez a10" 分支，**MAC 事件被完全跳过**
+     * ⇒ 只检查 PWR 事件；PWR 也没有 ⇒ 提前返回
+     * ⇒ 库的 RX/TX 分派从来不执行（`rx=0`、TX-done 永远处理不到）。
+     *
+     * 这里每轮把它清零，验证"MAC 事件是不是就能被读到了"。 */
+    *(volatile u32 *)(void *)0x60035128u = 0u;
+#endif
 #ifdef S3_MACEV_SAMPLE
     {
         extern volatile u32 g_s3_macev[6];
