@@ -6394,6 +6394,23 @@ void s3_timer_sweep(void)
                     (u32)((s3_tx_fn)(void *)0x400056acu)(eb, 0u);
                 s3_ets_printf("[cone] r=%d\n",
                               (int)*(volatile u32 *)(void *)0x500003E8u);
+#ifdef S3_TX_KICK
+                /* §2043 ★★★★★ **入队之后必须有人启动 PPDU。**
+                 * 反汇编 `hal_mac_tx_set_ppdu`(0x42024cc4) 确认它依次写
+                 * plcp0/plcp1/plcp2/duration/htsig/txop_q/pti —— 正是把一帧
+                 * 真正推上天的动作。IDF 里由 **ppTask** 在 txq-start 消息里调，
+                 * 我们没有 ppTask ⇒ 帧只入队、MAC 从不发射
+                 * （真板 `[swp] ev=b` 里从来没有 TX 事件位）。
+                 * 这里手动补：先使能 TXQ，再显式 set_ppdu 触发。 */
+                {
+                    extern void hal_mac_txq_enable(u32 q);
+                    extern int hal_mac_tx_set_ppdu(void *e, u32 x);
+                    u32 q;
+                    for (q = 0u; q < 6u; q++) { hal_mac_txq_enable(q); }
+                    *(volatile u32 *)(void *)0x500003C0u =
+                        (u32)hal_mac_tx_set_ppdu(eb, 0u);
+                }
+#endif
             }
         }
     }
