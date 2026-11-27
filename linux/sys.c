@@ -326,6 +326,54 @@ static u64 sys_brk(u64 want)
 #define LX_MAP_NORESERVE        0x4000ull
 #define LX_MAP_FIXED_NOREPLACE  0x100000ull
 
+/* [start,end) 是否与任何 VMA 相交（不只是首末页）。 */
+static int mmap_overlaps_(u64 start, u64 end)
+{
+    LxVma *v = lx_vma_first(g_as);
+
+    while (v != (LxVma *)0) {
+        if (v->start < end && start < v->end) {
+            return 1;
+        }
+        v = v->next;
+    }
+    return 0;
+}
+
+/* first-fit：在 VMA 链表里找第一个 >= n 的空洞（map 区以下）。
+ * 返回 0 表示没有合适的洞。 */
+static u64 mmap_pick_free_(u64 n)
+{
+    u64 base = (u64)C6OS_LINUX_MMAP_BASE;
+    LxVma *v = lx_vma_first(g_as);
+    LxVma *prev = (LxVma *)0;
+    u64 at = 0ull;
+
+    while (v != (LxVma *)0) {
+        if (v->start >= base) {          /* 比 mmap 区还高：跳过 */
+            v = v->next;
+            continue;
+        }
+        if (prev != (LxVma *)0 && v->start > prev->end &&
+            v->start - prev->end >= n) {
+            return v->start - n;
+        }
+        prev = v;
+        v = v->next;
+    }
+    if (prev != (LxVma *)0 && base > prev->end && base - prev->end >= n) {
+        at = base - n;
+    }
+    if (at == 0ull) {
+        u64 bot = (prev != (LxVma *)0) ? prev->start : base;
+
+        if (bot >= n + 0x100000ull) {
+            at = bot - n;
+        }
+    }
+    return at;
+}
+
 static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 {
     u64 at = addr;
@@ -402,35 +450,7 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
          *   - 底部空洞：最低 VMA 之下
          * 以前纯 bump（只降不升）会让交错的 mmap/munmap 泄漏地址空间，
          * tests/mstress.c 能复现到 ENOMEM。 */
-        u64 base = (u64)C6OS_LINUX_MMAP_BASE;
-        LxVma *v = lx_vma_first(g_as);
-        LxVma *prev = (LxVma *)0;
-
-        at = 0ull;
-        while (v != (LxVma *)0) {
-            if (v->start >= base) {          /* 比 mmap 区还高：跳过 */
-                v = v->next;
-                continue;
-            }
-            if (prev != (LxVma *)0 && v->start > prev->end &&
-                v->start - prev->end >= n) {
-                at = v->start - n;
-                break;
-            }
-            prev = v;
-            v = v->next;
-        }
-        if (at == 0ull && prev != (LxVma *)0 && base > prev->end &&
-            base - prev->end >= n) {
-            at = base - n;
-        }
-        if (at == 0ull) {
-            u64 bot = (prev != (LxVma *)0) ? prev->start : base;
-
-            if (bot >= n + 0x100000ull) {
-                at = bot - n;
-            }
-        }
+        at = mmap_pick_free_(n);
         if (at == 0ull) {
             return neg(LX_ENOMEM);
         }
@@ -442,14 +462,21 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         /* 非 MAP_FIXED 的 addr 在 Linux 上只是"提示"：被占用就换地方。
          * Chromium 会给 V8 code range 之类传 0xd640000000 这种大提示，
          * 被占用时我们必须自选地址，否则它按 ENOMEM 处理 → 上层 OOM →
-         * 线程 IMMEDIATE_CRASH（G5 里 0x68a0fbe 那条链就是这么来的）。 */
-        if (lx_vma_find(g_as, at) != (LxVma *)0 ||
-            lx_vma_find(g_as, at + n - 4096ull) != (LxVma *)0) {
-            if (g_mmap_top < n) {
+         * 线程 IMMEDIATE_CRASH（G5 里 0x68a0fbe 那条链就是这么来的）。
+         *
+         * 关键：必须查**整个区间**有没有被占用，不能只查首末两页。
+         * Chrome 的 PartitionAlloc/V8 会拿一个覆盖了主程序 bss 的提示
+         * （例如 cr2=0xd612664 那片 .bss），只查首末页会漏掉中间已经存在的
+         * 段，于是把主二进制的 .bss 页覆盖成 PROT_NONE 匿名映射：浏览器线程
+         * 下一次访问 .bss 就吃 SIGSEGV（观测到的 exc vec=14 err=0 + 立即
+         * sig=5 终止），shared memory 段也跟着坏掉。 */
+        if (mmap_overlaps_(at, at + n) != 0) {
+            u64 alt = mmap_pick_free_(n);
+
+            if (alt == 0ull) {
                 return neg(LX_ENOMEM);
             }
-            g_mmap_top -= n;
-            at = g_mmap_top;
+            at = alt;
         }
     }
     if ((flags & LX_MAP_FIXED) != 0ull && no_replace == 0u && at != 0ull) {

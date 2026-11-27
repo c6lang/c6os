@@ -1363,3 +1363,58 @@ read-only”，所以验收不再挂那块盘。
 
 因此 G3 的“host CDP 显示”已绿，但“客户机内 Chrome 页面显示到 fb0”未绿；
 不要把 host 截图当成 G3 客户机验收。
+
+### D.5 客户机内 Chrome 131 的当前进展与剩余阻塞（最新一轮）
+
+按 `docs/linux-abi-gui-chrome.md` 的 TDD 流程逐层补齐后，客户机里的
+`chromium`（alpine 131 静态 musl 版）已经能走到**浏览器主循环**：
+
+- `chromium --version` → 正常；
+- `--headless=new --single-process …` → 完成 profile 初始化、装好
+  component/第一方集合数据库、启动 GAIA/network service，稳定跑约 1 秒后
+  被官方构建里的 `NOTREACHED()` 打断。
+
+本轮定位与修好的（都在 `96d62ca` 之后）：
+
+1. **带超时的 poll/epoll/select 永不超时** —— `lx_proc_block()` 只有"别人写
+   数据 → `wake_all_()`"一条唤醒路径，超时到点没人叫醒。Chrome 里大量
+   `poll(fd, 1000)` 的定时器线程因此永久睡死（看门狗 `[wd] 5s` 里所有线程
+   都是 `st=4`、`W=…` 且整机零切换）。新增 `LxProc.blk_deadline`，由
+   `lx_proc_alarm_check()`（200Hz tick）到点唤醒。
+2. **`mmap` 的地址提示只查首末两页** —— 提示区间与已有映射部分重叠时会照旧
+   在提示地址建映射，把主二进制的 `.bss`/堆覆盖掉（现场：`exc vec=3` 前一条
+   `[vm]` 记录显示 `.bss` 段被挖走）。改为整区间相交检查
+   （`mmap_overlaps_`），被占用就退回 first-fit（`mmap_pick_free_`）。
+
+剩余阻塞（按优先级）：
+
+1. **官方构建的 `NOTREACHED()`**：`FATAL:check.cc(381) Check failed: false.
+   NOTREACHED log messages are omitted in official builds` 之后紧跟 `int3`
+   （`exc vec=3`），我们的内核把它变成 SIGTRAP 杀掉该线程。单进程模式下
+   这就是"浏览器整体死亡"。官方构建既不打印站点也不带符号，需要靠下列任一
+   手段继续定位：
+   - 用带符号的 `chromium` + `--enable-logging=stderr --v=1` 复现（推荐）；
+   - 或给 `int3` 现场做用户态栈回溯（`x86_exc_dump` 已加 `as=/curas=/vmas:`
+     片段，`default_()` 已加 `rbp=`+栈扫描）。
+2. **致命信号打整组线程后父进程收不到**：`timeout 90 chromium` 触发 SIGTERM，
+   内核逐个线程打印 `sig=15`（38 条，最后是组长），之后 `wait4` 不再返回，
+   脚本停在 `chrome-sp-start` 后面。`tests/tgroup.c` 是最小复现（fork 的子进程
+   起 8 个 `pause()` 线程 → 父进程 `kill(SIGTERM)` + `waitpid`），目前子进程还会
+   先报 musl 的 `stack smashing detected`，说明 fork+多线程的栈/COW 仍有一处
+   写错。这个缺陷和 Chrome 无关也会影响任何"超时杀掉多线程子进程"的脚本。
+3. `/proc/<pid>/auxv`、`/sys/devices/system/cpu/online` 仍缺；`mremap` 只支持
+   私有匿名映射的原地缩小/搬移。
+
+复现命令（KVM，必需）：
+
+```sh
+flock /tmp/c6-build.lock make -s x86-chrome-run
+timeout 400 qemu-system-x86_64 -accel kvm -cpu host -m 3072 \
+  -cdrom build/x86/alpine/chrome/chrome.iso -boot d \
+  -fw_cfg name=opt/c6rootfs,file=build/x86/alpine/chrome/rootfs.img \
+  -nographic -serial stdio -monitor none -no-reboot 2>&1 | tr -d '\r' > /tmp/chrome.log
+grep -n 'chrome-sp-rc\|h1>hi\|NOTREACHED' /tmp/chrome.log
+```
+
+G4 验收（`c6wl` + `wl_demo` 合成上屏）在所有上述改动后仍为 PASS；
+G5（Chrome 首帧上屏）仍未通过。

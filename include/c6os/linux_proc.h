@@ -189,6 +189,7 @@ typedef struct LxProc {
     u64 futex_key;            /* 阻塞时等的是哪个 futex（地址空间 + 用户地址） */
     u64 futex_deadline;       /* 带超时的 FUTEX_WAIT 截止时刻（port_cycles 纳秒）；0=无限 */
     u32 futex_timedout;       /* 到点由 lx_proc_alarm_check 置位，futex 返回 ETIMEDOUT */
+    u64 blk_deadline;         /* poll/epoll/select 的阻塞超时（port_cycles 口径） */
     u32 dbg_wait;             /* 看门狗用：1=poll 2=epoll 0=无 */
     u32 dbg_n;                /* dbg_fds/dbg_ev 的有效条数 */
     u32 dbg_fds[6];           /* (fd << 8) | kind */

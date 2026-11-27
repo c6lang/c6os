@@ -1101,6 +1101,15 @@ void lx_proc_alarm_check(void)
             q->futex_timedout = 1u;
             q->state = LX_P_READY;
         }
+        /* 带超时的 poll/epoll/select：到点必须把进程唤醒。
+         * 以前只有"别人写数据 → wake_all_"这一条唤醒路径，超时到点没人叫醒，
+         * 于是 Chrome 里带 1s 超时的 poll 永久睡下去 —— 整个浏览器静默死锁
+         * （看门狗的 [wd] 里所有线程都是 st=4 且没有任何切换）。 */
+        if (q->state == LX_P_BLOCK && q->blk_deadline != 0ull &&
+            now >= q->blk_deadline) {
+            q->blk_deadline = 0ull;
+            q->state = LX_P_READY;
+        }
         for (w = 0u; w < 3u; w++) {
             u64 *dl = (w == 0u) ? &q->alarm_deadline : &q->itimer_deadline[w];
             u64 iv = q->itimer_interval[w];
@@ -3947,8 +3956,10 @@ u64 lx_epoll_wait(u64 efd, u64 uevents, u64 maxevents, i64 timeout)
                     p->dbg_n++;
                 }
             }
+            p->blk_deadline = have_deadline ? deadline : 0ull;
             lx_proc_set_wait(LX_WAIT_PIPE);
             lx_proc_block();
+            p->blk_deadline = 0ull;
             p->dbg_wait = 0u;
             if (lx_proc_intr() != 0 && lx_proc_restart() == 0) {
                 return n_((u64)LX_EINTR);
@@ -4718,8 +4729,10 @@ i64 lx_proc_poll(u64 ufds, u64 nfds, i64 timeout)
                     p->dbg_n++;
                 }
             }
+            p->blk_deadline = have_deadline ? deadline : 0ull;
             lx_proc_set_wait(LX_WAIT_PIPE);
             lx_proc_block();
+            p->blk_deadline = 0ull;
             p->dbg_wait = 0u;
             if (lx_proc_intr() != 0 && lx_proc_restart() == 0) {
                 return (cnt > 0ull) ? cnt : n_((u64)LX_EINTR);

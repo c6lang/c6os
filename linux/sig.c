@@ -302,6 +302,54 @@ static int default_(LxProc *p, u32 sig)
         put_dec_((u64)p->pid);
         port_puts(" rsp=");
         put_hex_(p->f.user_rsp);
+        /* 用户态 RBP 回溯：Chrome 官方构建保留帧指针，于是能拿到
+         * abort()/LOG(FATAL) 的调用链 —— 崩溃点在 .text 里的地址本身
+         * 没有符号，但用返回地址可以反查出是哪个 NOTREACHED 站点。 */
+        {
+            u64 bp = p->f.r.rbp;
+            u32 d;
+
+            port_puts("\n    rbp=");
+            put_hex_(bp);
+            port_puts(" bt:");
+            for (d = 0u; d < 18u && bp >= 0x10000ull && bp < 0x800000000000ull; d++) {
+                u64 nbp;
+                u64 ret;
+
+                if (lx_user_ok(bp, 16ull, C6OS_PROT_R) == 0) {
+                    break;
+                }
+                nbp = *(const u64 *)bp;
+                ret = *(const u64 *)(bp + 8ull);
+                port_puts(" ");
+                put_hex_(ret);
+                if (nbp <= bp) {
+                    break;
+                }
+                bp = nbp;
+            }
+            /* 帧指针链不可用时退化为"扫用户栈找代码地址"：Chrome 的
+             * abort() 链一定在栈上留下若干返回地址。 */
+            if (d < 3u) {
+                u64 sp = p->f.user_rsp;
+                u32 k;
+
+                port_puts(" scan:");
+                for (k = 0u; k < 192u; k++) {
+                    u64 v;
+
+                    if (lx_user_ok(sp + (u64)k * 8ull, 8ull, C6OS_PROT_R) == 0) {
+                        break;
+                    }
+                    v = *(const u64 *)(sp + (u64)k * 8ull);
+                    if ((v >= 0x100000ull && v < 0x10000000ull) ||
+                        (v >= 0x700000000000ull)) {
+                        port_puts(" ");
+                        put_hex_(v);
+                    }
+                }
+            }
+        }
     }
     port_puts("\n");
     lx_proc_exit_sig(sig);                  /* 不返回 */

@@ -183,6 +183,31 @@ int x86_exc_dump(LxRegs *r, u64 cr2)
             } else {
                 port_puts(" vma=none");
             }
+            port_puts(" as=");
+            dbg_hex(cp->as);
+            port_puts(" curas=");
+            dbg_hex(port_as_current());
+            /* cr2 附近的 VMA 链片段：确认 .bss 那一段到底在不在链上。 */
+            {
+                LxVma *w = lx_vma_first(port_as_current());
+                u32 shown = 0u;
+
+                port_puts("\n    vmas:");
+                while (w != (LxVma *)0 && shown < 8u) {
+                    if (w->end > 0xc000000ull) {
+                        port_puts(" ");
+                        dbg_hex(w->start);
+                        port_puts("-");
+                        dbg_hex(w->end);
+                        port_puts("/");
+                        dbg_dec((u64)w->prot);
+                        port_puts("/");
+                        dbg_hex((u64)w->flags);
+                        shown++;
+                    }
+                    w = w->next;
+                }
+            }
             /* 崩溃 RIP 落在哪个 VMA：chromium 文本段是文件映射（prot 带 X、
              * flags 带 FILE），V8 的 code range 是匿名映射。这一行能直接
              * 区分"崩在二进制里"还是"崩在 JIT 代码里"。 */
