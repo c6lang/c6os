@@ -40633,3 +40633,31 @@ RX 环基址 0x60033088 = 0x000c9480（环还在）
 `phy_wakeup_init` 两次调用，没有 IDF `esp_phy_enable` 里那套完整的
 `phy_module_enable` → `phy_wakeup_init` → `phy_track_pll` → **`phy_rf_enable`**
 顺序。
+
+### §1936 `phy_wifi_enable_set(1)` 与 IDF 时钟值：都补上，仍然收不到
+
+- 打开 `S3_PHY_WIFI_SET`（§1820 里一直没启用的那句 IDF 调用）：
+  `phy_wifi_enable_set(1)` 只是置 `0x6002600C` 的 bit1。真板读回
+  `0x6002600C = 0x10000002`（bit1 ✓），**scannum 仍 0、MAC 事件仍 0**。
+- 打开 `S3_CLK_IDF`：把 `SYSCON_WIFI_CLK_EN(0x60026014)` 从端口的
+  `0xfffce7ff` 改成 **IDF 扫描时的真值 `0xfffce030`**（真板读回一致），
+  **仍然 0 帧**。
+
+⇒ 这两条也排除。
+
+⚠️ **运维坑（差点误判）**：在 IDF 参照工程和 c6LOS 之间来回烧写时，
+**必须连分区表一起烧**（IDF 的 factory 在 0x10000，c6LOS 的在 0x20000）。
+只烧 `0x20000` 会得到 `E boot: No bootable app partitions` 的**重启环**，
+串口一次性刷出 12588 行启动日志——那不是"端口有进展"，是分区表不匹配。
+
+**当前累计排除（都有真板数据）**：
+信道（已证设到 6）✗、RX 使能/控制/中断（与 IDF 一致）✗、
+收帧过滤器（对齐 IDF 0x7960）✗、IDF 独有 5 个寄存器 ✗、
+RX DMA 重开顺序 ✗、让库自己启动 ✗、`phy_wifi_enable_set(1)` ✗、
+IDF 时钟值 ✗。
+
+**下一步**：端口用的是自研 `build/wifi/libphy_win.a`（**没有** IDF 的
+`esp_phy_enable`），PHY 段是重写的。要么逐个对比 `libphy_win.a` 里
+`register_chipv7_phy` 之后的 RF 使能路径与 IDF `phy_init.c` 的差异，
+要么走另一条路：**放弃库的 RF 自检，直接按 IDF 的 `phy_init` 序列
+重写 `s3_win_phy_enable()`**（即把 IDF esp_phy 的源码逻辑照搬进端口）。

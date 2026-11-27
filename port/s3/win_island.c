@@ -549,6 +549,14 @@ int s3_win_phy_enable(void)
     }
 #endif
 
+#ifdef S3_CLK_IDF
+    /* §1936 试验：把 `SYSCON_WIFI_CLK_EN(0x60026014)` 改成 IDF 真板扫描时的
+     * 值 `0xfffce030`（我们的 OR 做法得到 0xfffce7ff，多出 bit0..3/10/11）。
+     * IDF 就是这个值还能收 23 个 AP，所以按它对齐试一次。 */
+    *(volatile u32 *)0x60026014u = 0xfffce030u;
+    s3_ets_printf("[phy] clk -> idf 0xfffce030\n");
+#endif
+
     /* ⑥ 把 USB PHY 抢回来（即使 ② 生效也补一次，代价极小） */
     s3_win_usb_reclaim();
     return rc;
