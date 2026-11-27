@@ -39725,3 +39725,16 @@ flash 的 `s3_wpa_cb_install` 里装 —— **结果一样**：
 顺带省 IRAM：删掉 `[ppct] out` / `[ppct] boost` / `[ictask] in/->` 三条打印
 （都在 IRAM 函数里），腾出 ~40 字节，够 `S3_KEEP_PPTASK` 的 +4~8 字节。
 基线回到 **823 行、`[cone] r=0`、`[https] demo rc=-1`** ✓。
+
+### §1891 扫描循环里也 drain 定时器消息（830 行基线）
+
+库的扫描进度（dwell / scan-timeout）同样靠 `pp_post(7, msg)` 驱动。
+之前 drain 只挂在"等待关联"循环里，扫描循环完全不跑 ⇒ 扫描消息全丢。
+现在 `s3_scan_iter()` 入口每轮都调用 `s3_pp_timer_drain()`。
+
+真板：**823 → 830 行** ✓，但 `perform scan` 仍然只有 **13 次**——
+再想想这 13 次其实正好是 **13 个信道**（扫描**正常跑完**了 ✓），
+并不是"卡住"。`Start wifi connect` 出现 ✓、`tx` 仍 4 ✗、
+最后仍 `关联超时（15000 ms）` ✗ ⇒ 瓶颈已经不在"扫描消息没人处理"，
+而在 **cnx 的 auth 发送路径**本身（`ieee80211_send_setup` 的计数只有 1，
+说明连接流程里根本没构过帧）。

@@ -5829,6 +5829,13 @@ void s3_scan_iter(u32 i)
     volatile u32 *c = (volatile u32 *)0x50000F40u;
     c[12] = i;
     c[13] = 1u;
+    /* §1891 ★★★★ **扫描期间也要 drain 定时器消息。**
+     * 库的扫描进度（dwell / scan-timeout）全靠 `pp_post(7, msg)` 的定时器消息
+     * 驱动，而 ppTask 是死的。之前 drain 只挂在"等待关联"循环里，扫描循环
+     * 完全不跑 ⇒ 真板 `perform scan` 只有 13 次就停了（日志 351 行
+     * `clear scan ap list` 之后再也没有扫描）⇒ 连接时 AP 列表是空的
+     * ⇒ `cnx_auth_timeout` 空转 2203 次、`tx` 恒 4。 */
+    { extern void s3_pp_timer_drain(void); s3_pp_timer_drain(); }
     {
         extern volatile u32 g_wifi_isr_pending;
         extern void s3_wifi_isr_dispatch(void);
