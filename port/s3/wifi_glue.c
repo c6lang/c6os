@@ -6849,6 +6849,39 @@ void s3_timer_sweep(void)
                 {
                     extern int ppProcessTxQ(u32 q);
                     u32 q;
+#ifdef S3_MANUAL_ENQ
+                    /* §2095 ★★★★★ **手工按 `ppTxPkt` 自己的格式把 eb 链进队列 1。**
+                     * §2093 已证明：ROM `ppTxPkt` 只认 `ppMapTxQueue` 返回 1/2，
+                     * 而库这份返回 7/0 ⇒ 帧被 `0x4003d867` 静默吞掉、队列恒空。
+                     * 这里照抄 ROM `ppTxPkt` 入队那段的语义（0x4003d823..d85d）：
+                     *   pTxRx = *(0x3fcef954)
+                     *   tail  = pTxRx + (q+102)*8 + 8   ← 存的是"下一个链接字的地址"
+                     *   *(tail)     = eb                ← 把 eb 挂上去
+                     *   *(pTxRx+(q+102)*8+8) = eb+40    ← 尾指针指向 eb+40（next 字段）
+                     * 另外 ROM 还会写 `*(lmac+24)=时间戳`、`*(eb+40)=0`。
+                     * 用队列 1：真板 `*(u8*)(0x3fcef308 + q*40 + 18)` 在 q=0 是 0x01
+                     * （`ppProcessTxQ` 入口检查不放行），q=1/2/3 是 0x00（放行）。 */
+                    {
+                        u32 pTxRx = *(volatile u32 *)(void *)0x3fcef954u;
+                        if (pTxRx >= 0x3f000000u && pTxRx < 0x40000000u) {
+                            volatile u32 *tailf =
+                                (volatile u32 *)(void *)(pTxRx + (1u + 102u) * 8u + 8u);
+                            u32 link = *tailf;
+                            u32 ebv = (u32)eb;
+                            u32 lm = *(volatile u32 *)(void *)(ebv + 44u);
+                            if (link >= 0x3f000000u && link < 0x40000000u) {
+                                if (lm >= 0x3f000000u && lm < 0x40000000u) {
+                                    *(volatile u32 *)(void *)(lm + 24u) =
+                                        *(volatile u32 *)(void *)0x60035000u;
+                                }
+                                *(volatile u32 *)(void *)(ebv + 40u) = 0u;
+                                *(volatile u32 *)(void *)link = ebv;
+                                *tailf = ebv + 40u;
+                                S3_RX_GRAB[3] = link;   /* 记下来核实 */
+                            }
+                        }
+                    }
+#endif
                     for (q = 0u; q <= 1u; q++) {
                         S3_RX_GRAB[4] =
                             (u32)ppProcessTxQ(q) | (S3_RX_GRAB[4] << 8);

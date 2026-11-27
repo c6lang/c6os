@@ -42834,3 +42834,43 @@ q=2 sentinel@0x3fcbb464 next = 0
      （`*(sentinel) = eb`，`*(sentinel+8) = eb+40`），再调 `ppProcessTxQ(1)`；
   2. 绕过 `ppMapTxQueue` 的返回值分歧 —— 找一个返回 1 的等价回调替换
      `pp_wdev_funcs+212`。
+
+#### §2095 手工入队也没有生效（队列取帧函数的真实语义未定）
+按 §2094 方案 1 实现（`S3_MANUAL_ENQ`）：照抄 ROM `ppTxPkt` 的入队语义，
+往 `pTxRx + (1+102)*8 + 8` 记录的链接字写入 eb、尾指针改成 `eb+40`。
+真板核实：链接字地址确实被写出去了（`g_rx_grab[3] = 0x3fcbb45c` ✓），
+但 `ppProcessTxQ(1)` **仍然返回 -2**。
+
+继续反汇编 `ppProcessTxQ` 找到了 `-2` 的产生点（实时读目标，不用旧 dump）：
+```
+403809e9: mov.n  a10, a4
+403809eb: l32r   a8, (0x4000567c)
+403809ee: callx8 a8
+403809f1: mov.n  a3, a10
+403809f3: movi.n a2, -2      ; ← 就是这个返回值
+403809f5: bnez.n a10, 0x40380a18
+```
+而 `0x4000567c → 0x4003b280` 的代码是：
+```
+a8 = *(l32r 0x3fcef950)      ; lmacConfMib_ptr
+a10 = *(u16*)(a2+22)
+a8  = a10 + *(u16*)(a2+20)
+a9  = *(u16*)((*(u32*)lmacConfMib)+22)
+return (a9 < a8) ? 1 : 0
+```
+**它把入参当 eb 指针用（读 `+20/+22` 两个长度字段），而 `ppProcessTxQ` 传进去的是
+队列号** —— 说明这个 ROM 函数与库里的 `ppProcessTxQ` 之间**还有一层我没识别的
+调用约定差异**（很可能是"按队列号取帧"的函数在别处，或者参数需要指针）。
+
+⇒ **本轮到此为止的结论**：TX 发不出去的**根因链已经完整**——
+`ppTxPkt`(ROM) 与库 `ppMapTxQueue` 返回值约定不一致（1/2 vs 7/0）导致帧从不入队；
+而入队格式/取帧入口还需再确认一次才能手工补。
+
+#### §2096 本轮交付
+- `S3_MODE_REAL`：**真修复**（WiFi 模式从 null 变 sta，STA 接口才可能启动）；
+- `S3_CLR_245`：**真修复**（`wifi_hw_start` 不再撞库的致命自旋，MAC 启动路径首次跑通）；
+- `s3_pp_nudge` 悬垂指针 bug 修复（改用 `g_s3_diag[34]` 作消息字）；
+- 新增诊断开关（默认关）：`S3_PP_NUDGE`/`S3_PP_TXSTART`/`S3_PP_TXQ_CALL`/
+  `S3_MANUAL_ENQ`/`S3_TX_KICK`/`S3_MASK_EARLY`/`S3_USE_REAL_IOCTL`/`S3_MODE_REAL`/`S3_CLR_245`；
+- **作废的旧结论**（§2071/§2073/§2080 关于"放行位图恒为 0 ⇒ 全部丢弃"）已在本文件更正：
+  真实位图是 `wDevCtrl+49`，实测 **0x02**，队列 1 本来就是放行的。
