@@ -43243,3 +43243,99 @@ auth 请求的回应**时才有意义。而 AP 没回应，说明 **auth 帧根�
 触发位（那 TX 应该已工作），要么真正的 TX 使能在别的位/寄存器。配合
 `TXQ0=0x006d0454` 已经编程这一事实，下一步应当**直接验证帧有没有离开发射口**
 （例如读 MAC 的 TX 状态/重传计数，或用一个已知会回 auth 响应的探针）。
+
+## §2114 ★★★★★ STA 启动失败的根因修好：`g_ic+16` 填得太晚
+
+真板日志里一直有一行 `[v4]wifi|sta start fail`，前几轮都当成"噪音"，本轮定位到它
+就是**整条 STA 状态机没启动**的直接原因。
+
+调用链（GDB 实时反汇编）：
+
+```
+_do_wifi_start(0x4203aed0)
+  └─ call8 wifi_station_start(0x4204c304)
+       a3 = g_ic
+       a9 = 0x3007                        ; ESP_ERR_WIFI_CONN
+       a4 = *(u32*)(g_ic+16)              ; ← ic_vap
+       beqz a4, 0x4204c3a2                ; **== 0 就直接 return 0x3007**
+       ...
+       movi.n a9, 0; mov.n a2, a9; retw   ; 成功只返回 0
+```
+
+`_do_wifi_start` 拿到非 0 就打 `sta start fail`。也就是说
+**`g_ic+16 == 0` 是 STA 启动失败的唯一原因**。
+
+而端口本来就有 `s3_fix_ic16()`（把 `g_ic+16` 指到 `g_ic+0x130`），但只在**扫描路径**里调，
+远晚于 `_do_wifi_start`。真板日志的顺序把这一点暴露得很清楚：
+
+```
+[wifi] start=0 → [hw] on → sta start fail → [do] ok → [ic16] 0 -> 3fcd5554
+```
+
+**修法**：把 `g_ic+16` 的填充提到 `_do_wifi_start` **之前**。
+由于 `s3_wifi_associate` 在 IRAM 里而 IRAM 余量是 0（直接加代码会
+`region IRAM overflowed by 4/60 bytes`），把整段 hw-start 搬进新的
+`.flash.text` 函数 `s3_hw_start_once()`，调用点只留一句调用 —— **净省 IRAM**。
+
+**真板结果（决定性）**：
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| `sta start fail` | 1 次 | **0 次（消失）** |
+| `[ic16]` | `0 -> 3fcd5554` | **`already 3fcd5554`** |
+| `[v3]wifi|enable tsf` | 无 | **有** |
+| `[v4]wifi|connect status 0 -> 0` | 无 | **有** |
+| `Start wifi scan` / `perform scan` | 无 | **有** |
+| 日志行数 | 961 | 963 |
+
+⇒ **STA 硬件与状态机第一次真正启动**，`hal_enable_sta_tsf` 执行、
+scan 流程完整跑起来了。
+
+## §2115 ★★★★★ `cnx_rc_search` 槽位地址错位 0x6d8：`failed to get bss` 修好
+
+§2114 之后日志里剩下 `[v1]wifi|failed to get bss for bssid=0:0:0:0:0:0`。
+反汇编链条：
+
+```
+cnx_do_handoff_internal(0x42049000)
+  a3 = cnx_rc_search(bssid)
+  if (a3 == 0) → wifi_log("failed to get bss for bssid=%02x:...")   ; 放弃
+
+cnx_rc_search(0x42048fc0)
+  a3 = g_cnxMgr; a3 += 0xf00
+  a5 = *(u8*)(a3+62)              ; 计数 = g_cnxMgr+0xf3e
+  a4 = 0x3fcd7220                 ; = g_cnxMgr+0xf28，指针数组
+  for (i<a5) { p=*a4; if (p && memcmp(p+4,bssid,6)==0) return p; a4+=4; }
+```
+
+**关键错位**：端口的 `S3_RC_SEED` 一直把"自指针"写在 **0x3fcd6b48**
+（= `g_cnxMgr+0x854`），而 `cnx_rc_search` 读的是 **`g_cnxMgr+0xf28`**
+（= 0x3fcd7220），**差 0x6d8**。于是 `*(u32*)(g_cnxMgr+0xf28)` 恒为 0
+⇒ 循环体一次都不进 ⇒ 必然返回 0 ⇒ 必然打 `failed to get bss`。
+
+**修法（`S3_RC_SLOT`，两处对齐，且不动 IRAM 里的调用点）**：
+
+1. `*(u32*)(g_cnxMgr+0xf28) = *(u32*)(g_ic+0x130)` —— 指向真正的 AP 记录；
+2. 把该记录的真实 BSSID 抄到调用点传的缓冲区 **0x3fcd6b4c**。
+
+这样 `memcmp(记录+4, 0x3fcd6b4c, 6)` 正好相等，且 handoff 后续拿到的是
+**真实记录**（不是自指针假记录），不会解引用垃圾。
+
+**真板结果**：
+
+* `failed to get bss for bssid=0:0:0:0:0:0` **消失**
+* 运行态三个量全部到位：
+  `scannum=2`、`g_ic+0x130 = 0x3fcd0504`（我们的 `weforpay.com` 记录）、
+  `g_cnxMgr+0xf28 = 0x3fcd0504`、`g_cnxMgr+0xf3e = 1`、
+  `0x3fcd6b4c = dc d8 7c 5a 7a 46` ✓
+* 日志新推进到之前从未到过的位置：
+  `[v4]wifi|going for connection with bssid=...` 和
+  `[v4]wifi|new_bss=0x..., cur_bss=0x..., new_chan=<0,0>, cur_chan=0`
+
+**下一步（留给下一轮的唯一靶子）**：末尾这两行仍然打出
+`bssid=0:0:0:0:0:0`、`new_bss=0x0`，说明**还有一个更晚的 connect 分支**在读
+另一个字段（不是 `g_cnxMgr+0x854`，那里已有正确 BSSID）。
+它紧跟在端口自己的 `[wifi] scan_get_ap_num=0 num=0` 之后，且
+`g_ic+0x1E9`（`esp_wifi_connect_internal` 的门：`>= 2` 才放行）实测是 **0**。
+下一轮应当把 `[v4]wifi|going for connection` 的 `l32r` 字面量找出来，
+沿它的槽位一路对齐 —— 这是 auth 帧能否真正构造的最后一段。

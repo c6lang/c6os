@@ -4612,6 +4612,89 @@ void s3_top_send_auth(void)
     }
 }
 #endif
+/* §2114 ★★★★★ **必须先把 `g_ic+16` 填上，否则 `_do_wifi_start` 必定失败。**
+ *
+ * 真板日志一直有一行 `[v4]wifi|sta start fail`，本轮定位到源头：
+ * `_do_wifi_start`(0x4203aed0) 最后 `call8 wifi_station_start`(0x4204c304)，
+ * 返回非 0 就打这行。而 `wifi_station_start` 的入口是：
+ *   4204c30a: l32r a9, (0x3007)      ; ESP_ERR_WIFI_CONN
+ *   4204c30d: l32i.n a4, a3, 16      ; a4 = *(u32*)(g_ic+16)
+ *   4204c30f: beqz a4, 0x4204c3a2    ; **==0 → 直接 return 0x3007**
+ * 成功路径的最后一句是 `movi.n a9,0; mov a2,a9; retw` —— 只返回 0。
+ * 也就是说：**`g_ic+16 == 0` 是 STA 启动失败的唯一原因。**
+ *
+ * 端口本来就有 `s3_fix_ic16()`（把 `g_ic+16` 指到 `g_ic+0x130`），
+ * 但只在**扫描路径**里调，远晚于这里 ⇒ 真板日志的顺序是
+ *   `[wifi] start=0` → `[hw] on` → `sta start fail` → `[do] ok` → `[ic16] 0 -> ...`
+ * 完全对得上。修法：把它提 `_do_wifi_start` **之前**。
+ *
+ * 整段搬进 `.flash.text`：`s3_wifi_associate` 在 IRAM 里，而 IRAM 余量是 0
+ * （直接加代码会 `region IRAM overflowed by 4/60 bytes`）。搬出来反而净省 IRAM。 */
+__attribute__((section(".flash.text")))
+void s3_hw_start_once(void)
+{
+    extern void wifi_hw_start(int on);
+    extern void _do_wifi_start(int mode);
+    extern unsigned char g_ic[];
+        /* §1748 ★★★★★ **`g_ic+0x246` 必须先清 0，MAC 才会被真正初始化。**
+         *
+         * 反汇编 `wifi_hw_start`（0x4203b48c）：
+         *   a3 = g_ic + 0x200
+         *   a10 = *(u8*)(a3+69)   = g_ic+0x245（接口位图 1）
+         *   a4  = *(u8*)(a3+70)   = g_ic+0x246（接口位图 2）
+         *   ...
+         *   4203b53d: bnez a4, 4203b57a   ← **a4 != 0 就跳过整段 MAC 初始化**
+         *   4203b53f: ... _get_isr / _semphr / pm_mac_wakeup /
+         *   4203b574: callx8 ic_mac_init  ← 真正初始化 MAC 的只有这里
+         *
+         * 真板实测（GDB 读 0x3fcd5709/570a）：`+0x245 = 0x01`、`+0x246 = 0x01`
+         * —— 都是库自己的 `wifi_set_mode_process` 写的。于是 `bnez a4` 成立，
+         * `ic_mac_init` **一次都没被调用过** ⇒ MAC 从来没初始化 ⇒
+         * `i10/rx/tx` 恒为 0。 */
+        *(volatile unsigned char *)(void *)(g_ic + 0x246u) = 0u;
+#ifdef S3_CLR_245
+        /* §2086 ★★★★★ 反汇编 `wifi_hw_start`（0x4203c84c）入口：
+         *   a10 = *(u8*)(g_ic + 0x245);  bbc a10, a2, 0x4203c874
+         *   ...  wifi_log("%s %d\n", "ieee80211_ioctl.c", 0x91F)
+         *   0x4203c871: j 0x4203c871        ← 致命自旋
+         * `a2` 就是本函数的入参 —— 我们调 `wifi_hw_start(1)`，所以判的是
+         * **bit1（STA 接口位）**：被置起就死循环。
+         *
+         * 而 §2082 的 `wifi_mode_set(1)` 恰好会把这一位置起来 ——
+         * 于是"修好模式"立刻换来"hang 在 wifi_hw_start"，真板 GDB 实测
+         * `PC=0x4203c871` 正是这条自跳。§1748 只清过 `+0x246`，漏了 `+0x245`。
+         * 语义上也对：`wifi_hw_start(on)` 要求调用时接口还没被标记为 up，
+         * 由它内部的 `_do_wifi_start` 负责标记。 */
+        *(volatile unsigned char *)(void *)(g_ic + 0x245u) = 0u;
+#endif
+        wifi_hw_start(1);
+        s3_ets_printf("[hw] on\n");
+        /* §1744：`wifi_start_process` 在 `wifi_hw_start` 之后还要
+         * `_do_wifi_start(mode)` 并把 `g_ic+233` 置 2 —— 那一步才真正
+         * 让 STA 状态机发出 probe/RX。这里照抄同样的顺序。 */
+        /* §2114 ★★★★★ **必须先把 `g_ic+16` 填上，否则 `_do_wifi_start` 必定失败。**
+         *
+         * 真板日志一直有一行 `[v4]wifi|sta start fail`，本轮定位到源头：
+         * `_do_wifi_start`(0x4203aed0) 最后 `call8 wifi_station_start`(0x4204c304)，
+         * 返回非 0 就打这行。而 `wifi_station_start` 的入口是：
+         *   4204c30a: l32r a9, (0x3007)      ; ESP_ERR_WIFI_CONN
+         *   4204c30d: l32i.n a4, a3, 16      ; a4 = *(u32*)(g_ic+16)
+         *   4204c30f: beqz a4, 0x4204c3a2    ; **==0 → 直接 return 0x3007**
+         * 成功路径的最后一句是 `movi.n a9,0; mov a2,a9; retw` —— 只返回 0。
+         * 也就是说：**`g_ic+16 == 0` 是 STA 启动失败的唯一原因。**
+         *
+         * 端口本来就有 `s3_fix_ic16()`（把 `g_ic+16` 指到 `g_ic+0x130`），
+         * 但只在**扫描路径**（第 5878 行）里调，远晚于这里 ⇒ 真板日志的顺序是
+         *   `[wifi] start=0` → `[hw] on` → `sta start fail` → `[do] ok` → `[ic16] 0 -> ...`
+         * 完全对得上。修法：把它提到 `_do_wifi_start` **之前**。
+         *
+         * 本函数在 `.flash.text`，调用零 IRAM 成本（IRAM 余量本来就是 0）。 */
+        { extern unsigned char g_ic[]; u32 *icp_ = (u32 *)(void *)g_ic;
+          if (icp_[4] == 0u) { icp_[4] = (u32)(void *)((u8 *)g_ic + 0x130u); } }
+        _do_wifi_start(1);
+        s3_ets_printf("[do] ok\n");
+}
+
 
 u32 s3_wifi_associate(const char *ssid, const char *pass)
 {
@@ -4929,48 +5012,8 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
      *   `a3 = *(u8*)(msg+8)`；`a3==1` → `wifi_hw_start(1)`。
      * 我们状态本来就是 STA + started ⇒ 直接调 `wifi_hw_start(1)`。 */
     {
-        extern void wifi_hw_start(int on);
-        extern void _do_wifi_start(int mode);
         extern void ic_enable_rx(void);
-        extern unsigned char g_ic[];
-        /* §1748 ★★★★★ **`g_ic+0x246` 必须先清 0，MAC 才会被真正初始化。**
-         *
-         * 反汇编 `wifi_hw_start`（0x4203b48c）：
-         *   a3 = g_ic + 0x200
-         *   a10 = *(u8*)(a3+69)   = g_ic+0x245（接口位图 1）
-         *   a4  = *(u8*)(a3+70)   = g_ic+0x246（接口位图 2）
-         *   ...
-         *   4203b53d: bnez a4, 4203b57a   ← **a4 != 0 就跳过整段 MAC 初始化**
-         *   4203b53f: ... _get_isr / _semphr / pm_mac_wakeup /
-         *   4203b574: callx8 ic_mac_init  ← 真正初始化 MAC 的只有这里
-         *
-         * 真板实测（GDB 读 0x3fcd5709/570a）：`+0x245 = 0x01`、`+0x246 = 0x01`
-         * —— 都是库自己的 `wifi_set_mode_process` 写的。于是 `bnez a4` 成立，
-         * `ic_mac_init` **一次都没被调用过** ⇒ MAC 从来没初始化 ⇒
-         * `i10/rx/tx` 恒为 0。 */
-        *(volatile unsigned char *)(void *)(g_ic + 0x246u) = 0u;
-#ifdef S3_CLR_245
-        /* §2086 ★★★★★ 反汇编 `wifi_hw_start`（0x4203c84c）入口：
-         *   a10 = *(u8*)(g_ic + 0x245);  bbc a10, a2, 0x4203c874
-         *   ...  wifi_log("%s %d\n", "ieee80211_ioctl.c", 0x91F)
-         *   0x4203c871: j 0x4203c871        ← 致命自旋
-         * `a2` 就是本函数的入参 —— 我们调 `wifi_hw_start(1)`，所以判的是
-         * **bit1（STA 接口位）**：被置起就死循环。
-         *
-         * 而 §2082 的 `wifi_mode_set(1)` 恰好会把这一位置起来 ——
-         * 于是"修好模式"立刻换来"hang 在 wifi_hw_start"，真板 GDB 实测
-         * `PC=0x4203c871` 正是这条自跳。§1748 只清过 `+0x246`，漏了 `+0x245`。
-         * 语义上也对：`wifi_hw_start(on)` 要求调用时接口还没被标记为 up，
-         * 由它内部的 `_do_wifi_start` 负责标记。 */
-        *(volatile unsigned char *)(void *)(g_ic + 0x245u) = 0u;
-#endif
-        wifi_hw_start(1);
-        s3_ets_printf("[hw] on\n");
-        /* §1744：`wifi_start_process` 在 `wifi_hw_start` 之后还要
-         * `_do_wifi_start(mode)` 并把 `g_ic+233` 置 2 —— 那一步才真正
-         * 让 STA 状态机发出 probe/RX。这里照抄同样的顺序。 */
-        _do_wifi_start(1);
-        s3_ets_printf("[do] ok\n");
+        { extern void s3_hw_start_once(void); s3_hw_start_once(); }
 #ifdef S3_REAPPLY_CFG
         /* §1955 ★★★★★ 把 STA 配置**重新应用一次**。
          * 反汇编 `wifi_set_config_process`(0x4203d238) 开头：
@@ -7901,6 +7944,39 @@ void s3_connect_prep(void)
         extern unsigned char g_cnxMgr[];
         *(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu) = 1u;
     }
+#ifdef S3_RC_SLOT
+    /* §2115 ★★★★★ **`cnx_rc_search` 的槽位地址修复。**
+     *
+     * 真板日志 `failed to get bss for bssid=0:0:0:0:0:0` 的来源已定位到
+     * `cnx_do_handoff_internal`(0x42049000)：它先
+     *   a3 = cnx_rc_search(bssid)
+     *   if (a3 == 0) → wifi_log("failed to get bss for bssid=...") 并放弃
+     * 而 `cnx_rc_search`(0x42048fc0) 的**真实槽位**是：
+     *   a3 = g_cnxMgr; a3 += 0xf00; a5 = *(u8*)(a3+62)   ; 计数 = g_cnxMgr+0xf3e
+     *   a4 = 0x3fcd7220 (= g_cnxMgr+0xf28)               ; 指针数组
+     *   for (i<a5) { p=*a4; if (p && memcmp(p+4,bssid,6)==0) return p; a4+=4; }
+     * 端口的 seed 一直写在 **0x3fcd6b48**（= g_cnxMgr+0x854，差了 0x6d8）✗，
+     * 所以 `*(u32*)(g_cnxMgr+0xf28)` 恒为 0 ⇒ 必然找不到。
+     *
+     * 修法（两处都对齐，且不动 IRAM 里的调用点）：
+     *   1) `g_cnxMgr+0xf28` 指向真正的 AP 记录（`g_ic+0x130` 的表头）；
+     *   2) 把该记录的真实 BSSID 抄到调用点传的那个缓冲区 0x3fcd6b4c。
+     * 这样 `memcmp(记录+4, 0x3fcd6b4c, 6)` 正好相等，且 handoff 后续拿到的是
+     * **真实记录**（不是自指针假记录），不会解引用垃圾。 */
+    {
+        extern unsigned char g_ic[];
+        extern unsigned char g_cnxMgr[];
+        u32 head_ = *(volatile u32 *)(void *)(g_ic + 0x130u);
+        if (head_ >= 0x3F000000u && head_ < 0x40000000u) {
+            volatile u8 *bid_ = (volatile u8 *)0x3FCD6B4Cu;
+            volatile u8 *src_ = (volatile u8 *)(void *)(head_ + 4u);
+            u32 k_;
+            for (k_ = 0u; k_ < 6u; k_++) { bid_[k_] = src_[k_]; }
+            *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf28u) = head_;
+            *(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu) = 1u;
+        }
+    }
+#endif
     /* §1894 ★★★★★ **直接驱动 `cnx_connect_next_ap`**（真入口 0x42047828，
      * 符号地址也对 ✓）。它就是"挑 AP → 起定时器 → 发 auth"那一步；
      * 库的 `cnx_sta_connect_cmd` 因为状态字节对不上会早退，
