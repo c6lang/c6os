@@ -8011,6 +8011,30 @@ void s3_timer_sweep(void)
         if (e3 != 0) { r[4] = r[4] + 1u; }
     }
 #endif
+#ifdef S3_ESF_ALLOC_TEST
+    /* §2284 ★★★★★ **直接用库的 `esf_buf_alloc(ic, type)` 而不是
+     * `ic_ebuf_alloc(0, type, size)`。**
+     *
+     * 反汇编 `ic_tx_pkt`(0x4201de50) 只有三句：
+     *     a11 = 1;  a10 = eb;  callx8 ppTxPkt;
+     * ⇒ **AC 恒为 1**，而且它完全不做额外设置 ⇒ 拒绝 eb 的是 `ppTxPkt` 本身。
+     * 而库自己的 eb 来自 `esf_buf_alloc`(0x40388170)，不是 `ic_ebuf_alloc`。
+     * 这里对比两者的返回值。 */
+    if (g_s3_diag[32] >= 30u && (g_s3_diag[32] % 15u) == 0u) {
+        extern void *ic_ebuf_alloc(u32 a, u32 b, u32 c);
+        typedef void *(*esf_fn)(void *, int);
+        esf_fn ef = (esf_fn)(void *)0x40388170u;   /* esf_buf_alloc，按字面量调 */
+        void *b3 = ef(0, 3);
+        void *b2 = ef(0, 2);
+        void *c3 = ic_ebuf_alloc(0u, 3u, 32u);
+        volatile u32 *r = (volatile u32 *)(void *)0x50001C80u;
+        r[10] = r[10] + 1u;
+        r[11] = (u32)b3;
+        r[12] = (u32)b2;
+        r[13] = (u32)c3;
+        if (b3 != 0) { r[14] = r[14] + 1u; }
+    }
+#endif
 #ifdef S3_MACEV_SAMPLE
     {
         extern volatile u32 g_s3_macev[6];
