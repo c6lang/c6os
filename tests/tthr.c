@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <string.h>
+#include <time.h>
 
 #define CANARY_SZ 64
 #define CANARY 0x5a5a5a5a5a5a5a5aULL
@@ -39,7 +40,18 @@ int main(void)
         sa.sa_handler = worker;   /* 随便一个不产生影响的 handler */
         sigemptyset(&sa.sa_mask);
         sa.sa_flags = SA_RESTART;
-        printf("tthr: before sigaction\n");
+        {
+        struct timespec t0;
+        struct timespec t1;
+        long ms;
+
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        usleep(100000);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        printf("tthr: usleep(100ms) took %ld ms\n", ms);
+    }
+    printf("tthr: before sigaction\n");
         printf("tthr: sigaction rc=%d\n", sigaction(SIGUSR1, &sa, NULL));
     }
     printf("tthr: before create\n");
