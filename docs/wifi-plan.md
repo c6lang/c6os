@@ -40848,3 +40848,20 @@ void __wrap_ic_tx_pkt(u32 a) { ...; g_s3_txret = __real_ic_tx_pkt(a); }
 **下一步**：反汇编真 `ic_tx_pkt`（`nm` 里 `ic_tx_pkt` 与 `__wrap_ic_tx_pkt`
 要区分开），找出 `movi a2, 11` 的那条返回路径；
 11 很可能对应"说明符/EDCA 参数没初始化"或"`ic->ic_txq` 未建"这类状态检查。
+
+### §1947 返回值 11 来自 ROM 的 `ppTxPkt`
+
+```
+ic_tx_pkt (0x4201c5b4, 17 字节):
+    a10 = a2 (pkt); a11 = 1
+    callx8 0x400056ac <ppTxPkt>     ← **ROM 里的 ppTxPkt**
+    a2 = a10; retw
+```
+⇒ 端口所有管理帧的最终发送都落到 **ROM `ppTxPkt(pkt, 1)`**，它返回 **11**。
+`nm` 里 `ppTxPkt` 只有一个绝对符号（`A 400056ac`），没有库内实现。
+
+⇒ 下一轮从这里攻克：ROM `ppTxPkt` 依赖的运行时设施——
+`pp_wdev_funcs`/`g_ppFunc`（0x3fcef8xx 一带的函数表）、pp 队列/`pp_sig_cnt`
+（0x3fcbbd50）、以及 TX 描述符链。IDF 能发出去，说明这些在 IDF 里都被
+初始化过；端口大概率漏了其中一项（**不是** 802.11 层的问题了，
+`.flash.text` 里的 `ieee80211_auth_construct` 383 次、`send_mgmt` 12 次都证明协议栈没问题）。
