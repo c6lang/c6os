@@ -3209,6 +3209,20 @@ __attribute__((section(".flash.text")))
 void s3_wifi_isr_poll(void)
 {
     int i;
+#ifdef S3_PROBE_SHALLOW
+    /* §2057 ★★★★★ **验证"调用深度"假设**（§2024 的记录）。
+     * §2024 记过：`ieee80211_getmgtframe` 在**浅上下文**返回
+     * 0x3FCC6B00（成功），在扫描循环的深层上下文恒返回 0。
+     * 这里在最浅的位置（主循环 → isr_poll）再探一次，和
+     * `s3_wifi_associate` 里那次的四行 `[cone]` 直接对比：
+     * 若这次 getmgtframe 非 0、那次是 0 ⇒ 假设成立，
+     * 修法就是把发帧搬到最浅层。 */
+    if (*(volatile u32 *)(void *)0x500003B0u == 0u) {
+        extern void s3_tx_probe(void);
+        *(volatile u32 *)(void *)0x500003B0u = 1u;
+        s3_tx_probe();
+    }
+#endif
     /* §1908 实验记录：在这里（ISR 上下文）调 s3_tick_sync 反而更差
      * （定时器触发 11→5、tfir 11→5、日志 865→830）—— ISR 里推进内核 tick
      * 不安全。只保留 s3_ets_timer_dispatch() 里那一次。 */
@@ -4217,6 +4231,14 @@ void s3_top_send_auth(void)
         np = *(volatile u32 *)(void *)0x500003F0u;
     }
     if (np != 0u) {
+#ifdef S3_CLEAR_AP
+        /* §2056 ★★★★★ **先释放扫描结果再发认证。**
+         * 真板扫描到 **632 个 AP**，而 eb 池只有 32 个。`auth_construct`
+         * 里的 `ieee80211_getmgtframe`（= `roundup2(30,4)` → `ic_ebuf_alloc(0,3,32)`）
+         * 恒返回 NULL ⇒ `ieee80211_send_mgmt` 返回 1，AUTH 帧从未构造出来。
+         * 先清空 AP 列表，把 eb 还给池子，再看 send_mgmt 的返回值是否变 0。 */
+        { extern int esp_wifi_clear_ap_list(void); (void)esp_wifi_clear_ap_list(); }
+#endif
         *(volatile u32 *)(void *)0x500003E8u =
             (u32)ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
         s3_ets_printf("[cone] r=%d\n",
