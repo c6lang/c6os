@@ -811,7 +811,7 @@ void s3_ppq_count(void *h, void *item)
 __attribute__((section(".flash.text")))
 void s3_rx_scan_mgmt(void)
 {
-    static const u8 own[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc5 };
+    static const u8 own[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc4 };
     u32 d;
     u32 n;
     /* [0] = 被调用次数（用来确认这条路径真的在跑）  [6] = 环基址 */
