@@ -811,7 +811,7 @@ void s3_ppq_count(void *h, void *item)
 __attribute__((section(".flash.text")))
 void s3_rx_scan_mgmt(void)
 {
-    static const u8 own[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc4 };
+    static const u8 own[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc5 };
     u32 d;
     u32 n;
     /* [0] = 被调用次数（用来确认这条路径真的在跑）  [6] = 环基址 */
@@ -908,10 +908,21 @@ void s3_rx_scan_mgmt(void)
                                 *(volatile u32 *)(void *)(eb + 4u) = (u32)wr;
                                 *(volatile u16 *)(void *)(eb + 22u) = 128u;
                                 {
-                                    void (*fn)(void *, void *, int, int, int, int);
-                                    fn = (void (*)(void *, void *, int, int, int, int))
-                                        (void *)0x4204DEBCu;
-                                    fn((void *)ni, (void *)eb, (int)fc0, 0, 0, 0);
+                                    /* §2126 ★★★★★ **不要用硬编码地址！**
+                                     * 这里原来写死 `0x4204DEBC`（当年构建里
+                                     * `sta_recv_mgmt` 的地址），但库符号地址
+                                     * **每次构建都会漂**：本次构建实测
+                                     *   `0x4204DEBC` = `sta_recv_assoc+0x4b4`
+                                     *   `sta_recv_mgmt` 真正在 `0x4204e2ac`
+                                     * ⇒ 端口一直在**调用函数中间**，传的却是
+                                     * `sta_recv_mgmt` 的参数布局，于是 auth
+                                     * 回包永远不可能被正确处理
+                                     * （`m f auth`=2 而 `m f assoc`=0 的直接原因）。
+                                     * 改成按符号调用，让链接器解析地址。 */
+                                    extern void sta_recv_mgmt(void *, void *,
+                                                              int, int, int, int);
+                                    sta_recv_mgmt((void *)ni, (void *)eb,
+                                                  (int)fc0, 0, 0, 0);
                                 }
                                 g_rx_grab[7] = g_rx_grab[7] + 1u;  /* 喂给库的帧数 */
                             }
@@ -4692,6 +4703,24 @@ void s3_hw_start_once(void)
         { extern unsigned char g_ic[]; u32 *icp_ = (u32 *)(void *)g_ic;
           if (icp_[4] == 0u) { icp_[4] = (u32)(void *)((u8 *)g_ic + 0x130u); } }
         _do_wifi_start(1);
+#ifdef S3_MAC_ALIGN
+        /* §2128 ★★★★★ **硬件 MAC 对齐到库认为的 STA 地址。**
+         * 真板 dump 实际发送的 probe request：
+         *   `80 00 00 00 | ff..ff | cc 8d a2 ec 99 c5 | cc 8d a2 ec 99 c5`
+         *   ⇒ 库的 SA/BSSID 是 `...:c5`，硬件 MAC 却是 `...:c4`。
+         * 差 1 的后果：AP 把 auth 应答发给 `...:c5`，硬件按 `...:c4` 过滤
+         * ⇒ **单播帧全被硬件丢掉** ⇒ `cnx_auth_done` 永不触发
+         * ⇒ `m f auth`=2 而 `m f assoc`=0（80+ 轮的老大难）。
+         * 端口 RX 扫描器的 `own[]` 已同步改成 `...:c5`。 */
+        *(volatile u32 *)(void *)0x60033000u = 0xECA28DCCu;
+        *(volatile u32 *)(void *)0x60033004u = 0x0000C599u;
+#endif
+#ifdef S3_TX_BIT0
+        /* §2127 实验：`0x60033084` 现在只有 bit31（RX）。
+         * 先把它 bit0 也置上，观察单播 RX / assoc 是否出现。
+         * 注意 §2113 曾判断 bit0 不是 TX 使能，本实验用于复核。 */
+        *(volatile u32 *)(void *)0x60033084u |= 1u;
+#endif
 #ifdef S3_CSA_GUARD
         /* §2120 ★★★★★ **提前把 `new_bss` 对齐到 `*(g_ic+16)`，避免库自杀。**
          * `0x420480b8` 里的断言（`wl_cnx.c:1199`，失败即 `j` 自旋）算的是
@@ -6942,6 +6971,7 @@ __attribute__((section(".flash.text")))
 void s3_timer_sweep(void)
 {
     extern void ieee80211_timer_do_process(void *msg);
+    extern volatile u32 g_s3_diag[];
     u8 tmsg[8];
 #ifdef S3_CSA_GUARD
     /* §2120 ★★★★★ **绕开库的致命自旋。**
