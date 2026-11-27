@@ -45329,3 +45329,39 @@ next    = 0
 
 **关键实证：** dump 出了完整的 AUTH 帧（`b0 00 00 00 | DA=目标AP | SA=本机 | BSSID=目标AP`），
 且 IDF 参考固件在同一块板上**现在依然能** `GOT_IP 192.168.68.120` + `status=200 content_len=137184`。
+
+---
+
+## §2188 修好 profile 后的完整状态快照（第 104 轮）
+
+**软件侧现在全部正确：**
+
+| 项 | 值 | 状态 |
+|---|---|---|
+| STA profile `s_wifi_nvs` | `+4=12`、SSID=`weforpay.com`、BSSID=`dc:d8:7c:5a:7a:46`、ch=6、bssid_set=1 | ✓ |
+| BSS 链表头记录 | BSSID `dc:d8:7c:5a:7a:46`、ssid_len=12、ch=6、rssi=-56、authmode=3 | ✓ |
+| AC 队列里的帧 | `b0 00 00 00 \| DA=目标AP \| SA=cc:8d:a2:ec:99:c4 \| BSSID=目标AP` | ✓ |
+| 发送次数 | `g_s3_txr[0] = 3`（3 次 `ppTxPkt` 全走成功路径） | ✓ |
+| AC 排空 | `g_s3_drain = [4, 4, 1, …, 100, 0]`（**4 帧都交给了 `lmacTxFrame`**） | ✓ |
+| 调用链 | `lmacTxFrame` → `lmacSetTxFrame` → **无条件** `hal_mac_tx_set_ppdu` | ✓ |
+
+**唯一不正常的：**
+
+```
+S3_RX_GRAB[1]（单播到我们）= 0        ← AP 从不回应
+0x60034318（hal_mac_tx_set_ppdu 写的 duration）= 0
+m f assoc = 0
+```
+
+**⇒ 结论收敛到一句：库的软件路径已完全打通，帧也确实被交给了 MAC 的
+`hal_mac_tx_set_ppdu`，但空口上没有发生能被 AP 回应的发射。**
+
+**这不是 c6LOS 的逻辑问题，而是闭源库里"MAC/PHY 初始化"的某个前置步骤没跑。**
+本轮的寄存器对比（`docs/evidence/regs-idf-connected.txt` vs `regs-c6los.txt`）
+已经把范围缩小到 PHY 侧（EDCA/CSI/时钟差异都已逐一排除为无关）。
+
+**下一轮唯一值得做的实验**：把 IDF 固件里
+`esp_wifi_start()` 到 `esp_wifi_connect()` 之间**所有**被调用的库函数
+列一遍（可以用 objdump 静态扫 + nm 交叉），与 c6LOS 端口 `_do_wifi_start`
+实际调用到的函数集合做差集 —— **差集里第一个"只影响发射、不影响接收"的
+函数就是答案**（接收是好的，所以大部分初始化显然都跑了）。
