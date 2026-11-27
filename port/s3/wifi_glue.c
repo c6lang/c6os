@@ -3255,22 +3255,20 @@ void s3_ets_timer_dispatch(void)
      * 用差值处理 32 位回绕；带重入保护，因为 advance 里会再进 dispatch）。 */
     {
         extern u32 s3_ccount_now(void);
-        extern void s3_delay_advance(u32 ticks);
+        /* §1907 ★★★★★ `os_sched_tick()` **不加 tick**（它内部调
+         * `os_tick_advance1()`，那是个 getter：`return (u32)g_c6os_ticks`）。
+         * 真正推进计数的是 `os_tick_advance(n)`。之前补错了函数，
+         * 所以 tick 永远是 418，库定时器永远不到期。 */
+        extern void os_tick_advance(u32 n);
         static u32 s_last_cc = 0u;
-        static u32 s_adv_busy = 0u;
         u32 cc = s3_ccount_now();
-        if (s_adv_busy == 0u) {
-            if (s_last_cc != 0u) {
-                u32 d = cc - s_last_cc;
-                u32 n = d / (240000u * 10u);
-                if (n > 0u) {
-                    s_adv_busy = 1u;
-                    s3_delay_advance(n);
-                    s_adv_busy = 0u;
-                }
-            }
-            s_last_cc = cc;
+        if (s_last_cc != 0u) {
+            u32 d = cc - s_last_cc;                 /* 差值：自然处理 32 位回绕 */
+            u32 n = d / (240000u * 10u);            /* 1 tick = 10ms */
+            if (n > 50u) { n = 50u; }               /* 单次最多补 0.5 秒，防突跳 */
+            os_tick_advance(n);
         }
+        s_last_cc = cc;
     }
     u32 now = (u32)s3_w2c_tick_get();
     u32 i = 0;

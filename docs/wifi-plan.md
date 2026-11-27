@@ -39987,3 +39987,27 @@ make tls12check
 说明 `s3_delay_advance` 推进的不是 `s3_w2c_tick_get()` 那条时钟，
 两者不是同一个时间基 ✗。下一轮要先把**时间基统一**（谁在推、推到哪），
 定时器才可能按真实时间到期。
+
+### §1907 ★★★★★ **找到时间基的 bug：`os_sched_tick()` 根本不加 tick**
+
+- `os_tick_get()` → `g_c6os_ticks`
+- `os_sched_tick()` 里那句 `now = os_tick_advance1()` —— 而
+  `os_tick_advance1()` 的实现是 `return (u32)g_c6os_ticks;`（**getter** ✗）
+  ⇒ 调它 **不会**推进计数。真正推进的是 `os_tick_advance(n)`。
+- 这就是"dispatch 被调 169204 次、定时器只触发 5 次、虚拟 tick 卡在 418"的根因。
+
+修法：在 `s3_ets_timer_dispatch()` 里用 ccount 的真实增量算 10ms tick 数，
+直接 `os_tick_advance(n)`（差值处理回绕，单次最多补 0.5 秒）。
+
+**真板实测（同一轮 55 秒）**：
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| 日志行数 | 830 | **865** |
+| `g_s3_diag[7]`（定时器触发） | 5 | **11** |
+| `g_s3_diag[34]`（tick） | 420 | **788** |
+| `tfir`（库定时器触发） | 0~2 | **11** |
+
+⇒ 时间基修对了方向 ✓（定时器真的开始按期触发了），但仍只追到真实时间的一半
+（788 tick ≈ 7.9 秒 vs 实际 40 秒），`tx` 仍恒 4 ✗、仍 `关联超时` ✗。
+下一轮：把补 tick 的频率/上限调够（现在只有 dispatch 调用时才补，上限 50），
+让 tick 真正跟住真实时间，再看 connect 链能不能跑起来。
