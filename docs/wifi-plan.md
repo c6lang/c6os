@@ -40312,3 +40312,38 @@ RX 环本身是**正确初始化**的（`x/12wx 0x3fcc9470` 全是合法描述�
 之前的那套 MAC 寄存器配置（0x60033000 段）与 IDF 真板运行时
 逐字节对比一次——IDF 参照工程在同一块板上是收得到的，两边快照一 diff 就能
 定位到底是哪一个 bit 让硬件不往环里写。
+
+### §1924 ★★★★★ 环境报警：**IDF 参照工程现在也连不上**（reason=201 NO_AP_FOUND）
+
+本轮为了做"MAC 寄存器 diff"，重新构建并烧了 IDF 参照工程
+（`tools/ref/idf_https`，`idf.py set-target esp32s3` 全量重建，
+bin 大小 0xe7ed0，烧到 0x0/0x8000/0x10000）。真板日志：
+
+```
+[w] DISCONNECTED reason=201 n=1 ... n=10
+[w] 关联/取 IP 失败
+I (24826) main_task: Returned from app_main()
+```
+
+`reason=201 = WIFI_REASON_NO_AP_FOUND`，连续 10 次。
+**这是同一块板、同一套 IDF 闭源栈**——它以前在同一位置是
+`GOT_IP 192.168.68.120` + `status=200 content_len=133272` 的。
+
+同时把 c6LOS 刷回来、切到 `hal_sniffer_enable()`（收所有帧）再测：
+
+```
+0x60033C3C (MAC 事件)        = 0
+0x6003308C (RX 当前描述符)   = 0
+0x600330E4 (收帧过滤)        = 0x0000f0e0   ← sniffer 值确实写进去了
+```
+⇒ **MAC 一帧都没收到，连其它 AP 的信标都没有。**
+
+**结论**：当前环境里**根本没有可见的 AP**（手机热点 `weforpay.com` 应该是关了，
+或者板子离得太远）。IDF 参照工程是已知能跑的，它现在也 `NO_AP_FOUND`，
+说明这一轮看到的"扫描 0 个" **不能再当成端口 bug**。
+
+⚠️ 下一步必须先在**热点开着**的前提下复测：
+1. 手机热点 `weforpay.com`（WPA2-Personal / 2.4GHz 信道 6）打开并确认可被其它手机看到；
+2. 先烧 IDF 参照工程确认 `GOT_IP` / `status=200`（环境基线）；
+3. 再烧 c6LOS，看 `0x60033C3C` / `0x6003308C` 是否开始动。
+如果第 2 步都不过，就不要继续改端口代码。
