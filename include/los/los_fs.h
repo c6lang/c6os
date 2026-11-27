@@ -12,7 +12,7 @@
  * 当前后端：romfs（只读，包 newc cpio）。ramfs/FAT 见 docs/todo.md M9-1/M9-3。 */
 
 #define LOS_FS_PATH_MAX 64
-#define LOS_FS_NAME_MAX 32
+#define LOS_FS_NAME_MAX 64
 
 /* open 标志 */
 #define LOS_O_RDONLY 0x0000

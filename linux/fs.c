@@ -849,6 +849,9 @@ u64 lx_fs_memfd_create(const char *name, u32 flags)
     if (fd == LX_FD_NONE) {
         return (u64)0 - LX_EMFILE;
     }
+    port_puts("[shm] memfd ");
+    port_puts(g_node[idx].name);
+    port_puts("\n");
     fd_set(fd, (u64)idx, 0u, LX_FD_FILE,
            ((flags & 0x0001u) != 0u) ? (u64)LX_O_CLOEXEC : 0ull);
     if (g_fd != (LxFile *)0) {
@@ -963,6 +966,27 @@ static int fill_stat(u64 ustat, u32 ino, u64 size, u32 mode)
         *(u8 *)(ustat + i) = st[i];
     }
     return 0;
+}
+
+/* 稳定的 st_ino：VFS 里同一个文件多次 open 会拿到不同的 VFS fd，不能拿
+ * fd 号当 inode。Chromium 的 shared_memory_region_posix.cc 会对同一个
+ * /dev/shm 文件开两次（rw + ro）并比较 st_ino，不一致就报
+ * "Writable and read-only inodes don't match; bailing" 并放弃。这里按
+ * 路径做 FNV-1a 得到稳定 inode（跳过前导 '/'，保证 stat 与 fstat 一致）。 */
+static u32 ino_hash_(const char *path)
+{
+    u32 h = 2166136261u;
+    u32 i = 0u;
+
+    if (path[0] == '/') {
+        i = 1u;
+    }
+    while (path[i] != '\0') {
+        h ^= (u32)(u8)path[i];
+        h *= 16777619u;
+        i++;
+    }
+    return h & 0x3fffffffu;
 }
 
 /* 单用户内核没有真正的权限位存储：VFS 后端只回 0644/0755。但 Chromium 用
@@ -1112,6 +1136,7 @@ static int is_at_fdcwd_(u64 dirfd)
 
 static void proc_u32_(u32 v, char *out);
 static u32 proc_fdlink_target_(const char *ap, char *out, u32 cap);
+static u32 proc_fdlink_(const char *s, u32 *pid, u32 *fdn);
 
 /* proc 虚拟目录 node 区段（定义在后面的 procfs 段；dirfd_base_ 先用）。 */
 #define LX_PROC_PIDDIR_BASE  0x10000u
@@ -2573,6 +2598,41 @@ static u64 fs_openat(u64 dirfd, u64 upath, u64 flags)
             g_fd[fd].pos = 0ull;
             return fd;
         }
+        /* /proc/<pid>/fd/<n>：Linux 上 open() 它等价于"重开同一个文件"。
+         * Chromium 的 shared_memory_region_posix.cc 就是用
+         * open("/proc/self/fd/N", O_RDONLY) 给同一个 shm 造只读句柄，并
+         * 要求两个 fd 的 st_ino 相同；以前这里直接 ENOENT，Chrome 只好报
+         * "Writable and read-only inodes don't match; bailing"。 */
+        {
+            u32 lpid = 0u;
+            u32 lfd = 0u;
+
+            if (proc_fdlink_(s, &lpid, &lfd) != 0u) {
+                LxProc *lp = (lpid == lx_proc_tid()) ? lx_cur_proc()
+                                                     : lx_proc_find(lpid);
+
+                port_puts("[shm] open /proc/");
+                port_puts((lpid == lx_proc_tid()) ? "self" : "other");
+                port_puts("/fd/");
+
+                if (lp == (LxProc *)0) {
+                    lp = lx_proc_find(lpid);
+                }
+                if (lp == (LxProc *)0 || lp->fd == (LxFdTab *)0 ||
+                    lfd >= lp->fd->cap ||
+                    lp->fd->ent[lfd].node == LX_FD_NONE) {
+                    return (u64)0 - LX_EBADF;
+                }
+                fd = fd_alloc();
+                if (fd == LX_FD_NONE) {
+                    return (u64)0 - LX_EMFILE;
+                }
+                fd_set(fd, lp->fd->ent[lfd].node, lp->fd->ent[lfd].is_dir,
+                       lp->fd->ent[lfd].kind, flags);
+                g_fd[fd].dev = lp->fd->ent[lfd].dev;
+                return fd;
+            }
+        }
         return (u64)0 - LX_ENOENT;
     }
     {
@@ -3389,8 +3449,16 @@ u64 lx_fs_fstat(u64 fd, u64 ustat)
         u64 sz = lx_fs_fd_size(fd);
         u32 mode = (f->is_dir != 0u) ? 0040755u : 0100644u;
 
-        if (fill_stat(ustat, (u32)f->node + 2u, sz, mode) != 0) {
-            return (u64)0 - LX_EFAULT;
+        {
+            u32 ino = (u32)f->node + 2u;
+
+            if ((u32)f->node < (u32)OS_MAX_FILES &&
+                g_vpath[(u32)f->node][0] != '\0') {
+                ino = ino_hash_(g_vpath[(u32)f->node]);
+            }
+            if (fill_stat(ustat, ino, sz, mode) != 0) {
+                return (u64)0 - LX_EFAULT;
+            }
         }
         return 0ull;
     }
@@ -3550,7 +3618,7 @@ u64 lx_fs_statat(u64 dirfd, u64 upath, u64 ustat, u64 flags)
             mode = 0040755u;
         }
         mode = mode_ov_apply_(vpath, mode);
-        return (fill_stat(ustat, 1u, (u64)st.size, mode) != 0) ?
+        return (fill_stat(ustat, ino_hash_(vpath), (u64)st.size, mode) != 0) ?
                (u64)0 - LX_EFAULT : 0ull;
     }
 #endif

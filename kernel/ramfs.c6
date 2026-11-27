@@ -15,15 +15,15 @@
 #include "c6os/port.h"
 #include "los/los_fs.h"
 
-#define RAMFS_MAX_NODES  32
-#define RAMFS_NAME_MAX   32
+#define RAMFS_MAX_NODES  128
+#define RAMFS_NAME_MAX   64
 
 #define RAMFS_MAX_MOUNTS 3
 /* Chrome 的 profile / /dev/shm 需要真实可写空间；原来 8KB 的静态 arena
  * 连一份 Linux 用户目录都放不下，statfs 的 f_bavail 也永远是 0。
  * 改成挂载时从 PMM 大块分配（port_kmalloc 的大对象路径），不占内核 .bss，
  * 内核镜像仍然留在 0xA0000 以下。 */
-#define RAMFS_ARENA_SIZE (64u * 1024u * 1024u)
+#define RAMFS_ARENA_SIZE (128u * 1024u * 1024u)
 
 #define RAMFS_NONE 0xffffffffu
 

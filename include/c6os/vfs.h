@@ -12,7 +12,7 @@
  * （M9-3）。后端目前只有 romfs（只读）；ramfs 见 docs/todo.md M9-1。 */
 
 #define OS_MAX_MOUNTS  8
-#define OS_MAX_FILES   32
+#define OS_MAX_FILES   96
 #define OS_FS_TYPE_MAX 8
 
 
