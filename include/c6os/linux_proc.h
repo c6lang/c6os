@@ -239,6 +239,9 @@ typedef struct LxProc {
     /* 用户态 FXSAVE 区（512B，必须 16 字节对齐）。抢占式多线程下 XMM/x87
      * 是进程私有上下文：少了它，一个线程的 SSE 运算会被另一个线程改掉。 */
     u8 fx_state[512] __attribute__((aligned(16)));
+    /* 一次性诊断：本进程最近 16 个 syscall 号（exit_group 时打印）。 */
+    u32 sc_ring[16];
+    u32 sc_pos;
 } LxProc;
 
 /* 进程表与调度（linux/proc.c） */

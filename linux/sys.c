@@ -691,18 +691,20 @@ static u64 sys_madvise(u64 addr, u64 len, u64 advice)
 }
 
 static 
-/* 一次性诊断：全局记录最近 16 个 syscall 号，进程 exit_group 时打出来，
- * 用于看 Chrome 在退出前最后在做什么（比继续猜 Chrome 侧更直接）。 */
-static u32 g_sc_ring[16];
-static u32 g_sc_pos;
 
 void lx_syscall_do(LxRegs *r)
 {
     u64 nr = r->rax;
     u64 a0 = r->rdi;
 
-    g_sc_ring[g_sc_pos & 15u] = (u32)nr;
-    g_sc_pos++;
+    {
+        LxProc *scp = lx_cur_proc();
+
+        if (scp != (LxProc *)0) {
+            scp->sc_ring[scp->sc_pos & 15u] = (u32)nr;
+            scp->sc_pos++;
+        }
+    }
     u64 a1 = r->rsi;
     u64 a2 = r->rdx;
     u64 a3 = r->r10;
@@ -912,9 +914,22 @@ void lx_syscall_do(LxRegs *r)
 
     case LX_SYS_exit:                      /* 只结束当前线程 */
         if (lx_proc_tgid() == lx_proc_tid()) {
+            LxProc *scp = lx_cur_proc();
+            u32 k;
+
             port_puts("\n[lx] exit(");
             put_dec(a0);
             port_puts(") —— 用户进程正常结束\n");
+            port_puts("[sc] exit pid=");
+            put_hex((scp != (LxProc *)0) ? (u64)scp->pid : 0ull);
+            port_puts(" last16:");
+            for (k = 0u; k < 16u; k++) {
+                port_puts(" ");
+                put_hex((scp != (LxProc *)0)
+                            ? (u64)scp->sc_ring[(scp->sc_pos + k) & 15u]
+                            : 0ull);
+            }
+            port_puts("\n");
         }
         lx_proc_exit(a0);                  /* 不返回 */
         return;
@@ -923,10 +938,16 @@ void lx_syscall_do(LxRegs *r)
         {
             u32 k;
 
-            port_puts("[sc] last16:");
+            LxProc *scp = lx_cur_proc();
+
+            port_puts("[sc] pid=");
+            put_hex((scp != (LxProc *)0) ? (u64)scp->pid : 0ull);
+            port_puts(" last16:");
             for (k = 0u; k < 16u; k++) {
                 port_puts(" ");
-                put_hex((u64)g_sc_ring[(g_sc_pos + k) & 15u]);
+                put_hex((scp != (LxProc *)0)
+                            ? (u64)scp->sc_ring[(scp->sc_pos + k) & 15u]
+                            : 0ull);
             }
             port_puts("\n");
         }
