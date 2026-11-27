@@ -40048,3 +40048,35 @@ make tls12check
   真 vif 只能由库自己的 init 建出来。
 
 **当前基线 865 行**（时间基修复版，tfir=11）。
+
+### §1910/§1913/§1914 ★★★★★ prep 之前是"嵌套函数"；`g_ic+116` 是 MESH vif；FSM 首次走到"选 AP"
+
+**1) 源码 bug（§1910）**：`s3_scan_iter()` 的**函数体在中途被截断过**
+（只剩 `c[12]=i; c[13]=1u;` 三行），它真正的延时/让出代码被甩到了很后面
+（`c[13] = 5u; }` 才收尾）。而 `s3_connect_prep()` 恰好被插在中间 ⇒
+被 GCC 当成 **`s3_scan_iter` 的嵌套函数**，**不导出符号**。
+验证：`nm build/wifi/obj/wifi_glue.o` 里是 `U s3_connect_prep`（未定义）。
+⇒ **§1892 起写的所有 prep 逻辑从来没执行过**，这解释了那几轮"改了没变化"。
+修法：把整个 `s3_connect_prep()` 块移到 `s3_scan_iter()` 结束之后。
+修完 `nm` 显示 `T s3_connect_prep` ✓。
+
+**2) `g_ic+116` 的真身（§1913）**：全量反汇编里只有三处写它，全在 mesh 代码里 —
+`ieee80211_ifattach`（写 0）、`ieee80211_mesh_quick_init`（写 mesh vif）、
+`ieee80211_mesh_quick_deinit`（写 0）。连接主函数（`entry a1,112` @0x42048490）
+里是 `a4 = *(g_ic+116); if (a4 == 0) → 跳过 mesh 分支`
+⇒ **STA 模式下它就是 NULL，这是正常的**，不是"vif 没建"。
+之前那个假 vif（§1902/§1904）是错的，而且会让 mesh 代码去解引用 `g_ic+0x150`
+（§1912 崩溃的真正原因）。已删除。
+
+**3) FSM 首次走到"选 AP"（§1914）**：prep 生效后（含直调 `cnx_connect_next_ap`），
+库日志出现**从未见过的两行**：
+```
+[v4]wifi|connect status 1070358852 -> 1070360796
+[v4]wifi|Try to connect with next matched AP
+```
+⇒ 状态机真的进到"挑 AP 发连接"这一步了 ✓（以前从没到这）。
+但紧接着崩（`exccause=0`、`epc1=0x42047ee3`），位置在 AP 数组索引那段。
+**关键线索**：`g_cnxMgr+0xf3e` 不是布尔量，而是
+`a2 = a5 + 4*a2`（`a5 = g_cnxMgr+0xf28`）里的**下标**！
+我们把它设成 1 ⇒ 取数组第 2 项（空/NULL）⇒ 崩。
+下一轮：把它设回 0 或按真实 AP 表填充后再试。

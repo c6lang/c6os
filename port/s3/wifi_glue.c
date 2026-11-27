@@ -5903,80 +5903,6 @@ void s3_scan_iter(u32 i)
     volatile u32 *c = (volatile u32 *)0x50000F40u;
     c[12] = i;
     c[13] = 1u;
-    /* §1892 ★★★★★ **`cnx_sta_connect_cmd` 的四个早退开关。**
- *
- * 反汇编真函数（0x42048614，nm 里的符号地址 0x420485f8 偏了 0x1c）：
- * ```
- * a2 = *(g_ic + 116); if (a2 == 0) → 早退            ← 真板实测 0 ✗
- * if (*g_mesh_is_root != 0) → 早退                    ← 真板 0 ✓ 过
- * if (*g_mesh_self_organized == 0) → 早退             ← 真板 0 ✗
- * if (*(g_wifi_nvs + 4) == 0) → 早退                  ← 待查
- * ```
- * ⇒ 这个函数**一次都没有真正跑过**，auth 帧自然一帧都发不出去
- * （真板 2203 次 `cnx_auth_timeout`、`tx` 恒 4 完全吻合）。
- * 这里在 connect 之前把这些开关摆成"允许"的样子。
- * 放 flash，IRAM 零成本。 */
-__attribute__((section(".flash.text")))
-void s3_connect_prep(void)
-{
-    extern unsigned char g_ic[];
-    extern unsigned char g_mesh_is_root, g_mesh_self_organized;
-    extern unsigned char g_wifi_nvs[];
-    u32 nv = *(volatile u32 *)(void *)g_wifi_nvs;
-
-    /* §1902 ★★★★★ **`g_ic+116` 是 vif 指针，不是标志位！**
-     * §1901 写 1 直接把机器打崩（830→209 行）⇒ 别处把它当指针解引用。
-     * 库的 `cnx_sta_connect_cmd`/`cnx_connect_next_ap` 第一关就是
-     * "`vif != NULL`"，我们这个端口**从来没建过 vif** ⇒ 连接命令永远早退。
-     * 照 §1544 给 `g_ic+16` 用的同一招：拿 `g_ic+0x130`（ic 结构尾部那段
-     * 自己的 256 字节区）当假 vif，自引用来过非空检查。 */
-    /* §1904 假 vif 放在 g_ic+0x150（和 +16 用的 0x130 错开），
-     * 并把 vif[0] 回指 g_ic —— IDF 的 ieee80211_vif 第一个字段通常是
-     * `struct ieee80211_ic *ic`，库很可能读它。 */
-    {
-        volatile u32 *vf = (volatile u32 *)(void *)((u8 *)g_ic + 0x150u);
-        vf[0] = (u32)(void *)g_ic;
-        vf[1] = 0u;
-        vf[2] = 0u;
-        vf[3] = 0u;
-        *(volatile u32 *)(void *)((u8 *)g_ic + 116u) = (u32)(void *)vf;
-    }
-    *(volatile u8 *)&g_mesh_is_root = 0u;
-    *(volatile u8 *)&g_mesh_self_organized = 1u;         /* 必须非零 */
-    if (nv != 0u && *(volatile u32 *)(void *)(nv + 4u) == 0u) {
-        *(volatile u32 *)(void *)(nv + 4u) = 1u;
-    }
-    /* §1893 ★★★★★ `cnx_connect_next_ap`（真函数 0x42047828）的早退：
-     *     a2 = *(u8 *)(g_cnxMgr + 0xf00 + 62);
-     *     if (a2 == 0) → 直接 retw（**不发 auth**）
-     * 真板实测该字节 = **0** ✗ ⇒ 连接流程永远走不到"构造 auth 帧"那一步。
-     * 这就是 2203 次 auth 超时、`tx` 恒 4、`ieee80211_send_setup` 计数恒 1
-     * 的直接原因。 */
-    {
-        extern unsigned char g_cnxMgr[];
-        *(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu) = 1u;
-    }
-    /* §1894 ★★★★★ **直接驱动 `cnx_connect_next_ap`**（真入口 0x42047828，
-     * 符号地址也对 ✓）。它就是"挑 AP → 起定时器 → 发 auth"那一步；
-     * 库的 `cnx_sta_connect_cmd` 因为状态字节对不上会早退，
-     * 我们干脆自己把它拉起来。返回值记进 g_s3_diag[26]。 */
-    {
-        extern int cnx_connect_next_ap(void);
-        extern volatile u32 g_s3_diag[];
-        g_s3_diag[26] = (u32)(int)cnx_connect_next_ap();
-    }
-    /* §1905 ★★★★★ **直接调"连接超时处理"→ 它会走到发 auth。**
-     * `cnx_connect_next_ap_timeout_process`（真入口 0x420485fc，符号正确 ✓）
-     * 的体是：log → call `0x420482b0`，而那个函数读 g_ic+16/g_ic+116、
-     * 读 STA profile 密码、按安全模式分支 —— 就是"构造并发送 auth"那一段。
-     * 真板 `tfir` 计数只有 1 ⇒ 库的 ets 定时器几乎不触发 ⇒ 这条超时链
-     * 从未跑过。这里直接把它拉起来（参数用 0）。 */
-    {
-        extern int cnx_connect_next_ap_timeout_process(void *arg);
-        extern volatile u32 g_s3_diag[];
-        g_s3_diag[27] = (u32)(int)cnx_connect_next_ap_timeout_process((void *)0);
-    }
-}
 
 /* §1891 ★★★★ **扫描期间也要 drain 定时器消息。**
      * 库的扫描进度（dwell / scan-timeout）全靠 `pp_post(7, msg)` 的定时器消息
@@ -6078,6 +6004,11 @@ void s3_connect_prep(void)
         extern int esp_wifi_connect_internal(void);
         extern void _cnx_start_connect_without_scan(void);
         int cr;
+        /* §1914 现在 `s3_connect_prep()` 是**真正导出的函数**了（§1910 修好了
+         * 它被写成 s3_scan_iter 嵌套函数的问题），在调库的 connect 之前跑一次：
+         * 摆好 mesh 标志、g_wifi_nvs+4、g_cnxMgr+0xf3e，并直调
+         * cnx_connect_next_ap / cnx_connect_next_ap_timeout_process。 */
+        { extern void s3_connect_prep(void); s3_connect_prep(); }
 #ifdef S3_SYNC_IOCTL
         {
             extern u32 s3_wifi_hdl_swap(void);
@@ -6274,6 +6205,79 @@ void s3_connect_prep(void)
     }
 #endif
     c[13] = 5u;
+}
+
+    /* §1892 ★★★★★ **`cnx_sta_connect_cmd` 的四个早退开关。**
+ *
+ * 反汇编真函数（0x42048614，nm 里的符号地址 0x420485f8 偏了 0x1c）：
+ * ```
+ * a2 = *(g_ic + 116); if (a2 == 0) → 早退            ← 真板实测 0 ✗
+ * if (*g_mesh_is_root != 0) → 早退                    ← 真板 0 ✓ 过
+ * if (*g_mesh_self_organized == 0) → 早退             ← 真板 0 ✗
+ * if (*(g_wifi_nvs + 4) == 0) → 早退                  ← 待查
+ * ```
+ * ⇒ 这个函数**一次都没有真正跑过**，auth 帧自然一帧都发不出去
+ * （真板 2203 次 `cnx_auth_timeout`、`tx` 恒 4 完全吻合）。
+ * 这里在 connect 之前把这些开关摆成"允许"的样子。
+ * 放 flash，IRAM 零成本。 */
+__attribute__((section(".flash.text")))
+void s3_connect_prep(void)
+{
+    extern unsigned char g_ic[];
+    extern unsigned char g_mesh_is_root, g_mesh_self_organized;
+    extern unsigned char g_wifi_nvs[];
+    u32 nv = *(volatile u32 *)(void *)g_wifi_nvs;
+
+    /* §1913 ★★★★★ **纠正 §1902/§1904：`g_ic+116` 是 MESH vif，不是 STA vif！**
+     * 在完整反汇编里定位到写它的三个点，全部在 mesh 代码里：
+     *   `ieee80211_ifattach`        : g_ic+116 = 0（初始化）
+     *   `ieee80211_mesh_quick_init` : g_ic+116 = <mesh vif>
+     *   `ieee80211_mesh_quick_deinit`: g_ic+116 = 0
+     * 而连接主函数（0x42048490, `entry a1,112`）里是
+     *     a4 = *(g_ic+116); if (a4 == 0) → 跳过 mesh 分支
+     * ⇒ **STA 模式下它就是 NULL，这是正常的**，不是"vif 没建" ✗。
+     * 之前那个假 vif 会让 mesh 代码把 g_ic+0x150 当 mesh vif 解引用 ⇒
+     * 这也解释了 §1912 为什么会崩（865→209 行）。已删除，不再写 g_ic+116。
+     */
+    *(volatile u8 *)&g_mesh_is_root = 0u;
+    *(volatile u8 *)&g_mesh_self_organized = 1u;         /* 必须非零 */
+    if (nv != 0u && *(volatile u32 *)(void *)(nv + 4u) == 0u) {
+        *(volatile u32 *)(void *)(nv + 4u) = 1u;
+    }
+    /* §1893 ★★★★★ `cnx_connect_next_ap`（真函数 0x42047828）的早退：
+     *     a2 = *(u8 *)(g_cnxMgr + 0xf00 + 62);
+     *     if (a2 == 0) → 直接 retw（**不发 auth**）
+     * 真板实测该字节 = **0** ✗ ⇒ 连接流程永远走不到"构造 auth 帧"那一步。
+     * 这就是 2203 次 auth 超时、`tx` 恒 4、`ieee80211_send_setup` 计数恒 1
+     * 的直接原因。 */
+    {
+        extern unsigned char g_cnxMgr[];
+        *(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu) = 1u;
+    }
+    /* §1894 ★★★★★ **直接驱动 `cnx_connect_next_ap`**（真入口 0x42047828，
+     * 符号地址也对 ✓）。它就是"挑 AP → 起定时器 → 发 auth"那一步；
+     * 库的 `cnx_sta_connect_cmd` 因为状态字节对不上会早退，
+     * 我们干脆自己把它拉起来。返回值记进 g_s3_diag[26]。 */
+#ifdef S3_PREP_CALL_CNX
+    {
+        extern int cnx_connect_next_ap(void);
+        extern volatile u32 g_s3_diag[];
+        g_s3_diag[26] = (u32)(int)cnx_connect_next_ap();
+    }
+#endif
+    /* §1905 ★★★★★ **直接调"连接超时处理"→ 它会走到发 auth。**
+     * `cnx_connect_next_ap_timeout_process`（真入口 0x420485fc，符号正确 ✓）
+     * 的体是：log → call `0x420482b0`，而那个函数读 g_ic+16/g_ic+116、
+     * 读 STA profile 密码、按安全模式分支 —— 就是"构造并发送 auth"那一段。
+     * 真板 `tfir` 计数只有 1 ⇒ 库的 ets 定时器几乎不触发 ⇒ 这条超时链
+     * 从未跑过。这里直接把它拉起来（参数用 0）。 */
+#ifdef S3_PREP_CALL_TP
+    {
+        extern int cnx_connect_next_ap_timeout_process(void *arg);
+        extern volatile u32 g_s3_diag[];
+        g_s3_diag[27] = (u32)(int)cnx_connect_next_ap_timeout_process((void *)0);
+    }
+#endif
 }
 
 __attribute__((section(".flash.text")))
