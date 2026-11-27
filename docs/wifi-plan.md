@@ -47157,3 +47157,50 @@ g_s3_mgmt_diag = { send_mgmt 总调用=0, 位图=0, 最后subtype=0, sta_recv_mg
 **⇒ 下一轮目标明确：让 `ieee80211_getmgtframe()` 能成功分配。**
 **（检查 eb 描述符计数、`esf_buf_alloc_dynamic` 的 +16 计数、
 以及"深调用链"这个因素。）**
+
+## §2259 `--wrap=ieee80211_getmgtframe` 实测（6 次调用，返回值 0xCA）
+
+**把 Makefile 里的 `--wrap` 加上（只在编译了包装时生效），真板实测：**
+
+```
+getmgtframe 调用次数 = 6
+getmgtframe 最后返回 = 0x000000ca
+```
+
+**`0xCA` 不是合法指针（不像 `0x3f...` 的堆地址）。
+而且加上 wrap 之后 `m f auth` 从 2 变成 0、日志从 952 掉到 915 行
+⇒ **wrap 改变了行为**（很可能是 windowed ABI 下 `call8` 的返回值传递
+与 C 包装的约定不完全一致，拿到的是错位的寄存器）。**
+
+**⇒ 这个测量手段本身有干扰，已回退（Makefile 里的 `--wrap` 改成
+`ifneq ($(findstring -DS3_WRAP_GETMGT,...))` 条件生效，默认不加）。**
+
+**但它提供了一个有用的数量级：`getmgtframe` 在一次运行里被调 **6 次**，
+全部在 auth/assoc 构造阶段。结合 §2258，其中至少有一部分返回了 0
+（否则不会打出 `m f auth`）。**
+
+## §2260 第 119 轮小结（一次重要的自我纠错）
+
+**本轮最大的价值是**推翻了上一轮的一个错误结论**：**
+
+| 项 | 上一轮（§2255-2256） | 本轮（§2258） |
+|---|---|---|
+| `m f auth` 的含义 | ❌ "AP 回了认证响应，库收到了" | ✅ **"`ieee80211_getmgtframe()` 分配失败"的错误日志** |
+| 库有没有发过管理帧 | ❌ "发过" | ✅ **一次都没发出去（`g_s3_mgmt_diag` 全 0）** |
+| 卡在哪 | "auth→assoc 状态机" | ✅ **更靠前：连认证帧的缓冲都分配不到** |
+
+**证据链：**
+1. `g_lwip_stage[2..4]` 被 `sys_arch.c` 覆盖 ⇒ 上轮依据不成立；
+2. 新增独立诊断 `g_s3_mgmt_diag[4]`，实测 `{send_mgmt=0, 位图=0, subtype=0, sta_recv_mgmt=0}`；
+3. 反汇编定位 `m f auth` 字符串 → `0x3fcae98c` → `ieee80211_auth_construct+0x140`
+   的**失败分支**（`ieee80211_getmgtframe` 返回 0 才走）。
+
+**⇒ 下一轮的唯一目标：让 `ieee80211_getmgtframe()` / `ic_ebuf_alloc()`
+能成功分配发送缓冲。**
+
+**已知线索：**
+- 端口 §2022 记录：`ic_ebuf_alloc(0,3,32)` **从端口直接调是成功的**（0x3FCD1AE0），
+  但**从 `auth_construct → getmgtframe` 内部调恒返回 0**；
+- 端口 §2024 记录：**浅上下文成功、深调用链失败**；
+- `esf_buf_alloc_dynamic` 第一件事就是 `l16ui a5, a2, 16; beqz a5 → 失败`，
+  而 `g_eb_list_desc+16` 实测 = `0x2000`（非 0，看起来是够的）。

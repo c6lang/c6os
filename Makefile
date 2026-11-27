@@ -3313,6 +3313,12 @@ WIFI_WRAP += -Wl,--wrap=cnx_add_rc
 WIFI_WRAP += -Wl,--wrap=ieee80211_send_setup -Wl,--wrap=ieee80211_send_mgmt
 WIFI_WRAP += -Wl,--defsym=__wrap_ieee80211_send_mgmt=s3_wrap_send_mgmt
 WIFI_WRAP += -Wl,--wrap=sta_recv_mgmt
+# §2259 让端口的 __wrap_ieee80211_getmgtframe 能截到库内部的调用，
+# 从而把"分配成功/失败"记进 RTC 0x500003C0/0x500003C4。
+# 只在真的编译了那个包装时才加 --wrap（否则链接会找不到 __real_*）。
+ifneq ($(findstring -DS3_WRAP_GETMGT,$(S3_CDEFS)),)
+WIFI_WRAP += -Wl,--wrap=ieee80211_getmgtframe
+endif
 endif
 # S3_FLASH_AUTO_MAP：镜像里有 IROM 段（闭源库代码在 flash 里）时必须打开 ——
 # 没有二级 bootloader 时没人配置 I-cache 的模式，取指会拿到 IllegalInstruction
