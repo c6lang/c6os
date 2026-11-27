@@ -50,6 +50,32 @@
 >    ② 审 `mmap`/`mremap`/`munmap`/`mprotect(PROT_NONE)`/`madvise` 对
 >    PartitionAlloc 保护页的语义；③ 补最小 `ptrace(PTRACE_ATTACH/
 >    GETREGS/PTRACE_CONT/DETACH)`，让 crashpad 能在 guest 里取堆栈。
+>
+> **2026-11-28 第三轮（把范围收窄到“哪条路径”）**
+>
+> 本轮做了什么/排除了什么：
+> - `--enable-logging=stderr --v=1`：崩溃前最后一条日志是
+>   `VERBOSE1:zygote_main_linux.cc(201) ZygoteMain: initializing 0 fork
+>   delegates`，**紧跟着**就是 `vec=3` —— 说明崩在 zygote 初始化之后、
+>   处理第一个请求（fork 出 renderer）之前的那段。`--single-process`
+>   （browser 自己崩，rip=0x65d7bf6）和 `--js-flags=--jitless`（同样崩）都
+>   改变不了结论：不是 zygote 特有、也不是 V8 JIT 代码空间。
+> - `[lx] exc` 打印加了 `cs=`/`rfl=` 和 **code-ptr 扫描**（用户 RSP 往上
+>   2KB 里落在 chromium 文本段的值，相当于廉价栈回溯）。崩溃现场固定为：
+>   `vec=3 err=0 rip=0x8663a91`（zygote，两个子进程同一地址）/
+>   `rip=0x65d7bf6`（browser），**栈上有 canary `d6cfc8c1bab300a5` 和
+>   `0xaaaaaa000000000b`（0xAA 毒值 + 长度 11）**，形如
+>   `__stack_chk_fail`/`ImmediateCrash`。
+> - **已排除**：文件页映射错页（`c6mmtest` 3361 页逐页 OK）、ELF 段权限
+>   没生效（`linux/elf64.c` 按 `p_flags` 设 R/W/X，且 CR0.WP=1）、IDT
+>   向量表错位（`x86_exc_table[0..31]` 与 `.irp` 桩一一对应）、STAR 导致的
+>   syscall 期 CS=0（已修，g4 由 RED 转 PASS）、SCM_CREDENTIALS（已补）。
+> - **仍解释不了的现象**：`rip-1` 处（0x8663a90 = `41 ff d7` 的末字节
+>   0xd7；0x65d7bf5 = `4d 8b 2c 24` 的首字节 0x4d）在文件里**都不是
+>   0xcc**，而 `vec=3` 只可能来自 `int3`。所以要么内存里的文本页被改写成
+>   0xcc（可文本页只读、内核写也会 #PF），要么这个 #BP 不是普通 `int3`。
+>   这正是下一步要回答的问题，最省事的手段是**补最小 ptrace**，让
+>   crashpad 在 guest 里把真实调用栈打出来（而不是靠猜）。
 
 ---
 

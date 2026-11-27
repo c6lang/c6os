@@ -198,6 +198,38 @@ int x86_exc_dump(LxRegs *r, u64 cr2)
                     port_puts(" <unmapped>");
                 }
             }
+            /* 栈回溯线索：用户 RSP 往上扫 2KB，把落在 chromium 文本段
+             * （PIE 基址 0 + 220MB）里的值打出来 —— 那些是返回地址/函数指针，
+             * 拿 objdump 一查就知道崩在哪个函数、被谁调的。比单纯 10 个
+             * 栈值有用得多，且不需要 ptrace。 */
+            {
+                u64 si;
+                u64 hit = 0ull;
+
+                port_puts("\n    code-ptr:");
+                for (si = 0ull; si < 0x800ull; si += 8ull) {
+                    u64 va = p[5] + si;
+                    u64 cv;
+
+                    if (lx_user_ok(va, 8ull, C6OS_PROT_R) == 0) {
+                        continue;
+                    }
+                    cv = *(const u64 *)va;
+                    if (cv >= 0x400000ull && cv < 0xd200000ull) {
+                        port_puts(" +");
+                        dbg_hex(si);
+                        port_puts("=");
+                        dbg_hex(cv);
+                        hit++;
+                        if (hit >= 12ull) {
+                            break;
+                        }
+                    }
+                }
+                if (hit == 0ull) {
+                    port_puts(" none");
+                }
+            }
             port_puts("\n");
         }
         if (lx_sig_deliver_exc(lx_cur_proc(), r, cr2, (u32)p[0]) != 0) {
