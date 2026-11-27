@@ -2311,7 +2311,21 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
      *   （`wq_resolve` 对每次队列操作都做 O(堆/16) 扫描，而 qh 的 magic
      *   总是不匹配 ⇒ 每次都走全扫分支）。
      * 本轮先退回 20 保住 239 行的稳定基线，下一轮专门修这个。 */
-    u32 p = 20u;
+    /* §2235 ★★★★★ **优先级必须是 2（高于主任务的 3）。**
+     *
+     * 端口原注释（§1436）已经实测过：`S3_NO_PREEMPT` 下
+     * `port_task_yield()` 只切到**更高**优先级，p=20/10 都低于主任务的 3
+     * ⇒ yield 直接返回 ⇒ ppTask 永远轮不到（`[p2] st=1 wo=0`）。
+     * 改成 2 之后 yield 真的切到 ppTask 了。
+     *
+     * 但那时 ppTask 进去就出不来 —— PC 停在 `wq_resolve+0x21`。
+     * 根因已定位：`osi_queue_recv_body` 里兜底函数 `s3_recv_fix_qh()`
+     * 被 `#ifdef S3_KEEP_PPTASK` 包着，而**这个宏从来没定义**
+     * ⇒ ppTask 拿到野句柄 → `wq_resolve` 返回 0 → ppTask 主循环
+     *   `beqi a10, 1` 判非 1 直接退出 ⇒ 整个库此后不再处理任何消息。
+     *
+     * 现在 `S3_KEEP_PPTASK` 与 p=2 一起开，两个问题同时解决。 */
+    u32 p = 2u;
     (void)prio;
     HIT_OF(_task_create);
     /* 库请求的栈往往偏小（ppTask 只要 3584），而 WiFi 协议栈的调用链很深，
