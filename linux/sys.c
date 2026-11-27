@@ -691,10 +691,18 @@ static u64 sys_madvise(u64 addr, u64 len, u64 advice)
 }
 
 static 
+/* 一次性诊断：全局记录最近 16 个 syscall 号，进程 exit_group 时打出来，
+ * 用于看 Chrome 在退出前最后在做什么（比继续猜 Chrome 侧更直接）。 */
+static u32 g_sc_ring[16];
+static u32 g_sc_pos;
+
 void lx_syscall_do(LxRegs *r)
 {
     u64 nr = r->rax;
     u64 a0 = r->rdi;
+
+    g_sc_ring[g_sc_pos & 15u] = (u32)nr;
+    g_sc_pos++;
     u64 a1 = r->rsi;
     u64 a2 = r->rdx;
     u64 a3 = r->r10;
@@ -912,6 +920,16 @@ void lx_syscall_do(LxRegs *r)
         return;
 
     case LX_SYS_exit_group:                /* 整组退出 */
+        {
+            u32 k;
+
+            port_puts("[sc] last16:");
+            for (k = 0u; k < 16u; k++) {
+                port_puts(" ");
+                put_hex((u64)g_sc_ring[(g_sc_pos + k) & 15u]);
+            }
+            port_puts("\n");
+        }
         lx_proc_exit_group(a0);            /* 不返回 */
         return;
 
