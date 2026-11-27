@@ -7995,6 +7995,22 @@ void s3_timer_sweep(void)
         (void)s3_direct_send_auth();
     }
 #endif
+#ifdef S3_EBUF_PROBE2
+    /* §2282 ★★★★★ **用合法 RTC 地址重做"晚探针"。**
+     * 之前那次（§2274）用的是 0x50001D80，而 RTC 慢存只有 8KB
+     * ⇒ 读出来是乱码，结论不可信。这次记在 0x50001C80（已验证可写）。 */
+    if (g_s3_diag[32] >= 30u && (g_s3_diag[32] % 15u) == 0u) {
+        extern void *ic_ebuf_alloc(u32 a, u32 b, u32 c);
+        void *e2 = ic_ebuf_alloc(0u, 2u, 128u);
+        void *e3 = ic_ebuf_alloc(0u, 3u, 32u);
+        volatile u32 *r = (volatile u32 *)(void *)0x50001C80u;
+        r[0] = r[0] + 1u;
+        r[1] = (u32)e2;
+        r[2] = (u32)e3;
+        if (e2 != 0) { r[3] = r[3] + 1u; }
+        if (e3 != 0) { r[4] = r[4] + 1u; }
+    }
+#endif
 #ifdef S3_MACEV_SAMPLE
     {
         extern volatile u32 g_s3_macev[6];
