@@ -41460,3 +41460,64 @@ perform scan: ss_state=0x50000370, chan<4,79390494>, dur<1070358408,-2113737016>
 只能确定"库扫描确实没扫到 AP"（`scan_get_ap_num=0`）。
 
 该实验串口 933 → 915 行，**已回退**。当前最佳基线仍是 **933 行**。
+
+### §1978 `S3_MESH_ROOT_HACK` 写死的是**旧地址**，这个 hack 从来没生效过
+
+`port/s3/wifi_glue.c` 里：
+```c
+*(volatile u8 *)0x3fcbbc9cu = 1u;      /* 说是强制 mesh_is_root=1 */
+```
+真板符号表：`g_mesh_is_root` = **0x3fcbc080**（`nm` 查得），
+写的 0x3fcbbc9c 完全是另一个变量 ⇒ `cnx_add_rc` 的 gate 从来没被打开过，
+**RC list 恒空**，`cnx_find_bss` 永远返回 NULL（真板 `new_bss=0x0`）。
+已改成 `extern unsigned char g_mesh_is_root; g_mesh_is_root = 1u;`。
+
+### §1980 ★★★★★ `s3_call_windowed1` 的参数放在 **a10**（第 9 个参数）—— 对普通函数全传错
+
+```asm
+s3_call_windowed1:
+    entry a1,48
+    … frame chain …
+    mov a12, a2        ; fn   （C 第 2 个参数）
+    mov a10, a3        ; arg  （★ 放到 a10！）
+    callx8 a12
+```
+windowed ABI 第一个参数是 **a2**。`wifi_set_config_process` 恰好在内部读 a10
+所以一直"能用"，但 `void cnx_do_handoff_internal(void *bssid)` 这种正常函数
+就收到垃圾 —— 真板铁证：
+```
+cnx_do_handoff_internal(0x3fcd6b4c)
+  → [v4]wifi|going for connection with bssid=8037e080:3fcc1120:32:1:0:3fcc5e30
+```
+6 个字节全是栈/TX 缓冲的指针值。
+
+新增 `s3_call_win_a2(fn, arg)`（`.flash.text`，`entry a1,48` + 帧链 +
+`mov a12,a2` / `mov a2,a3` / `callx8 a12`），把参数正确放进 a2。
+
+### §1981 ★★★★★ `cnx_do_handoff_internal(目标 BSSID)` 返回 **1**（第一次驱动成功）
+
+用 `s3_call_win_a2((void*)&cnx_do_handoff_internal, (void*)0x3fcd6b4cu)`：
+- `0x3fcd6b4c` 就是种子槽（`s3_seed_rc` 写的 `g_cnxMgr+8+2*0x3c8` = 0x3fcd6b48）的
+  **bssid 字段**，端口从 §834 起就一直用这个地址；
+- 真板返回 **1**（成功）—— 这是本项目第一次把连接 FSM 真正拉起来。
+- 但 `cnx_do_handoff_internal` 内部仍打印
+  `failed to get bss for bssid=…`（这行日志的实参是错位的，见 §1976，不可信）。
+
+紧接着调 `cnx_start_handoff_cb(0)` 会 **`Send disconnect event`** 把连接断掉
+（§1982），所以默认不调（`S3_HANDOFF_CB_TOO` 门控）。
+
+**串口行数对照**：
+| 配置 | 行数 | 说明 |
+|---|---|---|
+| 仅 `s3_drive_connect`（§1972 基线） | 933 | connect 下发但不成功 |
+| `+S3_HANDOFF_VIF`（handoff 但参数错位 a10） | 938/939 | 无变化 |
+| `+s3_call_win_a2`（参数进 a2）+ drive + handoff_cb | **945** | handoff 返回 1，但随后被 disconnect |
+| `+s3_call_win_a2`，**去掉 drive 和 handoff_cb** | **884** | 无崩溃、无 disconnect，最干净 |
+
+**下一步**：handoff 成功（返回 1）之后，连接 FSM 需要 **timer** 才会发 AUTH。
+当前 `S3_NO_TIMER_DISPATCH` 是关着 timer 分发的，下一步应该：
+1. 只保留 `cnx_do_handoff_internal`（884 行这条路线）；
+2. 打开 `s3_ets_timer_dispatch()`（去掉 `S3_NO_TIMER_DISPATCH`），
+   让 AUTH 的重传/超时定时器真正跑起来；
+3. 顺便确认 `0x3fcd6b4c` 处的 6 字节是否真是 `dc:d8:7c:5a:7a:46`
+   （用 GDB 读，别再靠库日志）。

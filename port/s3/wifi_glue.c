@@ -4641,6 +4641,15 @@ void s3_set_scan_params(void *buf)
         for (k = 0u; k < 64u; k++) { msg[k] = 0u; }
         msg[0] = 102u;
         *(u32 *)(void *)(msg + 4) = (u32)(void *)&wifi_set_scan_params_process;
+#ifdef S3_SCANPARAM_CH
+        /* §1977 ★★★★★ **扫描参数里的信道此前一直是 0。**
+         * §1834 的反汇编已经写明：`wifi_set_scan_params_process` 第一句是
+         * `l8ui a3, a2, 8` ⇒ **channel 在 msg+8**。这里 msg 全 0 之后只填了
+         * msg[0]/msg[4]，所以库的扫描永远 `channel=0`（信道列表为空、
+         * 从不换信道）⇒ 库扫描一个信标也收不到（`scan_get_ap_num=0`）。
+         * 目标 AP 在 6 信道，这里填 6。 */
+        msg[8] = 6u;
+#endif
         /* §1623 ★ 参数**自建**，不再借用 scan cfg 的尾部 ——
          * 那会破坏扫描配置本身（`msg+20` 的 44 字节就是从 cfg 复制的）。 */
         /* §1625 ★★★★★ 反汇编 `scan_set_default_params(params)` 证明字段是
@@ -4810,7 +4819,14 @@ int s3_wifi_scan(void)
     /* §831: scan_parse_beacon 里 cnx_add_rc 被 gate 跳过（a2!=0,
      * mesh_is_root==0, [bss+84]==0）。强制 mesh_is_root=1 让 gate 走
      * cnx_add_rc，用库自己造的完整 bss_info（+0 指针等字段都正确）。 */
-    *(volatile u8 *)0x3fcbbc9cu = 1u;
+    /* §1978 ★★★★★ 这里原来写死 `0x3fcbbc9c`，**地址是旧的**
+     * （真板符号表 `g_mesh_is_root` = 0x3fcbc080）⇒ 这个 hack
+     * 从来没有生效过，`cnx_add_rc` 一直被 gate 跳过，RC list 恒空，
+     * 于是 `cnx_find_bss` 永远返回 NULL（`new_bss=0x0`，`[cone] r=0`）。 */
+    {
+        extern unsigned char g_mesh_is_root;
+        g_mesh_is_root = 1u;
+    }
 #endif
 
     for (i = 0; i < 64; i++) { cfg[i] = 0; }
@@ -6235,6 +6251,47 @@ void s3_scan_iter(u32 i)
          * 我们刚好在这一轮（定向扫描已经找到目标 AP）调它。 */
         _cnx_start_connect_without_scan();
         s3_ets_printf("[cone] r=%d\n", cr);
+#ifdef S3_HANDOFF_VIF
+        /* §1977 ★★★★★ **手工补上被丢掉的 scan-done 回调。**
+         * `scan_start(cfg, 2, cnx_start_handoff_cb, 0)` 的回调在真板上是
+         * **NULL**（日志 `start scan: … cb=0x0`，§1974），所以扫完之后
+         * 状态的推进永远不会发生。这里在扫描表已经填满（i==50，
+         * `num=510`）时自己调一次。
+         * 但反汇编 `cnx_start_handoff_cb` 证明它（以及它调的
+         * 0x42048880）第一件事就是 `l32i a3, g_ic, 116; beqz → 直接返回`
+         * —— 而真板 `*(g_ic+116)` 恒为 **0**（§1969），所以必须临时把
+         * STA vif（`*(g_ic+16)`，端口 `S3_IC16_FILL` 已填）挂上去，
+         * 调完立刻还原（§1966 证明长期置上会在 init 期崩）。 */
+        {
+            extern int s3_call_windowed1(void *fn, void *arg0);
+            extern int cnx_start_handoff_cb(void *);
+            extern unsigned char g_ic[];
+            volatile u32 *vp = (volatile u32 *)(void *)((u32)(void *)g_ic + 116u);
+            u32 saved = *vp;
+            u32 vf = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+            if (saved == 0u && vf != 0u) { *vp = vf; }
+            extern void cnx_do_handoff_internal(void *bssid);
+            /* §1979 种子槽（`s3_seed_rc` 写的 `g_cnxMgr+8+2*0x3c8`）的
+             * bssid 正好在 **0x3fcd6b4c**，里面是目标 AP 的
+             * dc:d8:7c:5a:7a:46。`cnx_do_handoff_internal(bssid)` 就是
+             * 拿这个 bssid 去驱动连接 FSM（AUTH）。 */
+            {
+                extern int s3_call_win_a2(void *fn, void *arg0);
+                g_s3_diag[37] = (u32)s3_call_win_a2((void *)&cnx_do_handoff_internal,
+                                                    (void *)0x3fcd6b4cu);
+            }
+            s3_ets_printf("[cone] r=%d\n", (int)g_s3_diag[37]);
+#ifdef S3_HANDOFF_CB_TOO
+            /* §1981 `cnx_start_handoff_cb` 内部会 `Send disconnect event`
+             * （真板日志 771 行之后），把刚拉起来的连接又断掉 —— 默认不调。 */
+            g_s3_diag[36] = (u32)s3_call_win_a2((void *)&cnx_start_handoff_cb, 0);
+            *vp = saved;
+            s3_ets_printf("[cone] r=%d\n", (int)g_s3_diag[36]);
+#else
+            *vp = saved;
+#endif
+        }
+#endif
 #ifdef S3_DRIVE_CONNECT
         /* §1870 直接把库的 connect 处理函数拉起来。**已证明无效**（§1872）：
          * 第一次 `esp_wifi_connect_internal()` 已经成功启动 FSM
@@ -7285,6 +7342,34 @@ __asm__(
     "    callx0 a8\n"
     "    l32i a1, a1, 0\n"        /* 读回旧 sp */
     "    retw.n\n"
+    ".popsection\n"
+);
+
+/* §1980 ★★★★★ **真正符合 windowed ABI 的单参数调用。**
+ * 上面的 `s3_call_windowed1` 把 arg 放在 **a10**（那是第 9 个参数！），
+ * 对 `wifi_set_config_process` 那种"内部读 a10"的函数刚好能用，
+ * 但对正常的 `void f(void *p)`（第一个参数在 **a2**）就完全传错 ——
+ * 真板证据：`cnx_do_handoff_internal(0x3fcd6b4c)` 之后库打印
+ * `going for connection with bssid=8037e080:3fcc1120:32:…`，
+ * bssid 变成了栈指针，说明它读到的是垃圾。
+ * 这里按 §412/§977 的 windowed 帧链写法，把 arg 放进 a2。 */
+__asm__(
+    ".pushsection .flash.text\n"
+    "    .align 4\n"
+    "    .global s3_call_win_a2\n"
+    "    .type s3_call_win_a2, @function\n"
+    "s3_call_win_a2:\n"
+    "    entry a1, 48\n"
+    "    addi a10, a1, 48\n"
+    "    addi a8, a1, -12\n"
+    "    s32i a10, a8, 0\n"
+    "    mov a9, a1\n"
+    "    mov a12, a2\n"          /* fn */
+    "    mov a2, a3\n"           /* arg0 → 第一个参数 */
+    "    callx8 a12\n"
+    "    mov.n a2, a10\n"
+    "    retw.n\n"
+    "    .size s3_call_win_a2, .-s3_call_win_a2\n"
     ".popsection\n"
 );
 
