@@ -7380,6 +7380,15 @@ void s3_timer_sweep(void)
                 }
 #endif
             }
+#ifdef S3_MESH_STARTED
+    /* §2162 实验：`ppProcessTxQ` 里 `if (g_mesh_is_started != 0)` 会跳到
+     * 另一条路径（0x403809cc → 查 g_mesh_is_root）。`S3_MESH_ROOT_HACK`
+     * 已经把 g_mesh_is_root 置 1，只差 g_mesh_is_started。 */
+    {
+        extern unsigned char g_mesh_is_started;
+        g_mesh_is_started = 1u;
+    }
+#endif
 #ifdef S3_DRIVE_TXQ
     /* §2147 ★★★★★ **驱动库自己的 TX 队列处理。**
      * 真板实测（§2145）：AC 状态字节 `*(u8*)(0x3fcef308+q*40+18)` = **1**，
@@ -7406,6 +7415,22 @@ void s3_timer_sweep(void)
             g_s3_txpq[q] = (u32)rq;
         }
         g_s3_txpq[4] = g_s3_txpq[4] + 1u;
+    }
+#endif
+#ifdef S3_TX_STAT
+    /* §2161 读库自己的 TX 统计：结构是 `pTxRx + ac*80`，字段 `+56/+60`
+     * 由 0x4038375d 那个函数写入（§2159）。
+     * 每轮刷新，跑完与 `g_s3_txr[0]`（成功入队次数=3）对照：
+     *   若在涨 ⇒ 帧真的发过；否则确实没发出去。 */
+    {
+        extern volatile u32 g_s3_txpq[5];
+        u32 t_ = *(volatile u32 *)(void *)0x3FCEF954u;
+        if (t_ >= 0x3f000000u && t_ < 0x40000000u) {
+            u32 q;
+            for (q = 0u; q < 4u; q++) {
+                g_s3_txpq[q] = *(volatile u32 *)(void *)(t_ + q * 80u + 60u);
+            }
+        }
     }
 #endif
 #ifdef S3_DRAIN_ACQ
