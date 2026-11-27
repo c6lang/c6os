@@ -873,6 +873,54 @@ void s3_rx_scan_mgmt(void)
                 g_rx_grab[6] = (u32)b[i + 8u] | ((u32)b[i + 9u] << 8)
                              | ((u32)b[i + 10u] << 16) | ((u32)b[i + 11u] << 24);
                 g_rx_grab[5] = (u32)b[i + 12u] | ((u32)b[i + 13u] << 8);
+#ifdef S3_RX_FEED
+                /* §2113 ★★★★★ **把收到的管理帧直接喂给库的 `sta_recv_mgmt`。**
+                 * 真板实测 `sta_recv_mgmt` 调用次数恒 0，原因链：
+                 *   `hal_mac_interrupt_get_event`(0x420256e0) 就读 `0x60033C3C`，
+                 *   而它**恒为 0** ⇒ `wDev_ProcessFiq` 每次都在
+                 *   0x420236df `beqz a8` 提前返回 ⇒ 库的 RX 分派从不运行。
+                 * 直接调 `wDev_ProcessFiq()` / `lmacProcessRxSucData()` 都无效
+                 * （两条路都在等事件位）。
+                 * 但帧**确实在 RX 缓冲区里**（端口自己扫环能读到）。
+                 *
+                 * `sta_recv_mgmt(ni, eb, subtype, ...)`(0x4204debc) 只用到：
+                 *   eb+4  → 包裹结构，其 +4 = 帧数据指针
+                 *   eb+22 → 帧长度(u16)
+                 * 所以这里用库自己的 malloc 造最小 eb/wrapper，把帧拷进去直接调。
+                 * 只处理 type=0（管理帧）且目的地址是我们的帧（上面的过滤已保证）。 */
+                {
+                    u32 fc0 = (u32)f0;
+                    if (fc0 == 0xB0u || fc0 == 0x00u || fc0 == 0x10u) {
+                        u32 ni = *(volatile u32 *)(void *)0x500003E4u;
+                        if (ni >= 0x3F000000u && ni < 0x40000000u) {
+                            extern void *osi_malloc(u32 n);
+                            unsigned char *eb = (unsigned char *)osi_malloc(64u);
+                            unsigned char *wr = (unsigned char *)osi_malloc(16u);
+                            unsigned char *dst = (unsigned char *)osi_malloc(256u);
+                            if (eb != (unsigned char *)0
+                                && wr != (unsigned char *)0
+                                && dst != (unsigned char *)0) {
+                                u32 k;
+                                for (k = 0u; k < 64u; k++) { eb[k] = 0u; }
+                                for (k = 0u; k < 16u; k++) { wr[k] = 0u; }
+                                for (k = 0u; k < 128u; k++) {
+                                    dst[k] = (i + k < 512u) ? b[i + k] : 0u;
+                                }
+                                *(volatile u32 *)(void *)(wr + 4u) = (u32)dst;
+                                *(volatile u32 *)(void *)(eb + 4u) = (u32)wr;
+                                *(volatile u16 *)(void *)(eb + 22u) = 128u;
+                                {
+                                    void (*fn)(void *, void *, int, int, int, int);
+                                    fn = (void (*)(void *, void *, int, int, int, int))
+                                        (void *)0x4204DEBCu;
+                                    fn((void *)ni, (void *)eb, (int)fc0, 0, 0, 0);
+                                }
+                                g_rx_grab[7] = g_rx_grab[7] + 1u;  /* 喂给库的帧数 */
+                            }
+                        }
+                    }
+                }
+#endif
                 return;
             }
         }
@@ -6759,6 +6807,35 @@ void s3_timer_sweep(void)
 {
     extern void ieee80211_timer_do_process(void *msg);
     u8 tmsg[8];
+#ifdef S3_RX_DRAIN
+    /* §2112 ★★★★★ **直接驱动库的 RX 收包链。**
+     * 真板实测（本基线）：
+     *   0x60033C3C (MAC 事件)      = 00000000   ⇒ 库的事件分派从不触发
+     *   0x6003308C (RX 当前描述符) = 00000000   ⇒ RX DMA 指针为 0
+     *   `sta_recv_mgmt` 调用次数   = 0          ⇒ 802.11 层从未收到过帧
+     * 而 RX 环本身是好的（端口自己扫环能读到信标）：
+     *   描述符 0x3fcc9c84: [+0]=c0130640 [+4]=缓冲区 [+8]=下一个
+     * 这里绕过事件位，直接每轮调一次库的 `lmacProcessRxSucData()`，
+     * 让它自己去走描述符链 → sta_input → **sta_recv_mgmt**。
+     * 用 `__wrap_sta_recv_mgmt` 的计数器（`g_lwip_stage[4]` 高 16 位）
+     * 判定它到底有没有被调到。 */
+    {
+        extern void lmacProcessRxSucData(void);
+        extern volatile unsigned int g_lwip_stage[8];
+        u32 before = g_lwip_stage[4] >> 16;
+        /* §2112 **真正的入口是 `wDev_ProcessFiq`**（0x420236b4），它通过
+         * `hal_mac_interrupt_get_event`(0x420256e0) / `hal_pwr_interrupt_get_event`
+         * (0x4202676c) 读事件，**不是**端口以为的 `0x60033C3C`。
+         * 两个事件都为 0 才提前返回；非 0 就清事件并分派
+         * （RX 数据帧 → lmacProcessRxSucData → sta_input → sta_recv_mgmt）。 */
+        { extern void wDev_ProcessFiq(void); wDev_ProcessFiq(); }
+        lmacProcessRxSucData();
+        if ((g_lwip_stage[4] >> 16) != before) {
+            extern volatile u32 g_s3_diag[];
+            g_s3_diag[20] = g_s3_diag[20] + 1u;   /* 真的收到帧了 */
+        }
+    }
+#endif
     int kk;
 #ifdef S3_SEND_AUTH
     /* §2009 RTC 0x500003E4 里是 `tbl[2]` 回调在 `ap found` 那一刻写下的
