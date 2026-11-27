@@ -164,6 +164,7 @@ static const char kScript[] =
     "export XDG_RUNTIME_DIR=/run/user/0; "
     "( echo bg-stderr-test >&2 ) & sleep 1; "
     "exec 5>/dev/null; echo x >&5; echo dup5-rc=$?; exec 5>&-; "
+    "exec 6<>/dev/null; echo null-rdwr=$?; exec 6>&-; "
     "mkdir -p /run/user/0 /dev/shm; chmod 700 /run/user/0; "
     "rm -rf /tmp/chrome; "
     "echo g5-compositor-start; "

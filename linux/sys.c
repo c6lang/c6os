@@ -2174,14 +2174,29 @@ void lx_syscall_do(LxRegs *r)
 }
 
 /* 系统调用出口：所有处理完（含阻塞返回）之后统一让出一次 CPU。 */
+/* 一次性诊断：记录失败的系统调用（只看前 30 条），用于定位 busybox
+ * `&` 后台任务建立阶段到底哪一步失败。 */
+static u32 g_fail_log;
+
 void lx_syscall(LxRegs *r)
 {
     LxProc *p = lx_cur_proc();
+    u64 nr0 = r->rax;
 
     if (lx_tty_enabled() != 0u) {
         (void)lx_tty_pump();             /* 串口是轮询的：系统调用就是我们的"中断" */
     }
     lx_syscall_do(r);
+    if ((i64)r->rax < 0 && g_fail_log < 30u) {
+        g_fail_log++;
+        port_puts("[sc-fail] nr=");
+        put_hex(nr0);
+        port_puts(" pid=");
+        put_hex((p != (LxProc *)0) ? (u64)p->pid : 0ull);
+        port_puts(" ret=");
+        put_hex(r->rax);
+        port_puts("\n");
+    }
     /* L6：系统调用返回前投递挂起的信号（把 iret 帧改成"进 handler"）。
      * 系统调用帧就是完整 LxFrame（LxRegs 是它的第一个成员）。 */
     if (p != (LxProc *)0) {
