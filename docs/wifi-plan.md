@@ -41199,3 +41199,21 @@ a8 = *(u8*)(a3+144);                     // channel ← 就是 connect 的 chan
    反汇编 /tmp/cfg.dis 的 0x4203d3dc..0x4203d470 可读出目标偏移）。
 2. 或者继续找一个"库已就绪但不崩"的调用时机（§1962 表里第一行不崩，
    只是返回 0x3005；先弄清 0x3005 到底卡在哪一条判断）。
+
+### §1964 基线（883 行）里 connect 的真实时间线
+
+```
+171  [v4]wifi|connect status 0 -> 0      ← 第一次 connect，状态没变
+283  [v4]wifi|connect timeout            ← 等不到任何事件，超时
+284  [v4]wifi|connect chan=0             ← 超时日志里带的信道（来自配置=0）
+286  [v4]wifi|connect status 0 -> 0
+764  [v4]wifi|Start wifi connect
+766  [v1]wifi|sta is connecting, return error   ← 第二次被"正在连接"挡回
+880  [wifi] connect=0                    ← 端口自己的 esp_wifi_connect_internal()
+```
+⇒ 第一次 connect 把状态机卡在 "connecting"，之后再连都被拒。
+且 **GDB 在 `cnx_sta_connect_cmd`(0x42048a00) 上设断点 40 秒一次都没命中**
+⇒ `ieee80211_sta_connect` 在更早的地方就返回了（`ic->nc`/状态检查），
+根本没走到真正下发的 `cnx_sta_connect_cmd`。
+下一轮先把"第一次 connect 之前的状态"和 `ieee80211_sta_connect` 的
+早返回点（`ic->nc`、`vif[0x154]`、`status==1/5`）用断点逐条确认。
