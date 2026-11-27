@@ -4094,6 +4094,7 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
          * ppTask 很晚才处理 0x30B（配置消息），那时已经在扫描 ⇒ 配置被拒 ⇒ 
          * `connect chan=0` / `failed to get bss for bssid=0:0:0:0:0:0`。
          * 所以在 `_do_wifi_start(1)` 之后（vif 还没进 SCAN）立刻补应用一次。 */
+        { extern void s3_reapply_cfg(void); s3_reapply_cfg(); }
 #endif
         ic_enable_rx();
         s3_ets_printf("[rx] ok\n");
@@ -7153,6 +7154,22 @@ void s3_pp_msg_note(void *msg)
 }
 #endif
 
+/* §1959 用 call0 调 windowed 库函数的壳（原因见 §1956/§1959 文档）。
+ * 放在 .flash.text，零 IRAM。 */
+__asm__(
+    ".pushsection .flash.text,\"ax\",@progbits\n"
+    "    .align 4\n"
+    "    .global s3_call_windowed1\n"
+    "    .type s3_call_windowed1, @function\n"
+    "s3_call_windowed1:\n"
+    "    entry a1, 16\n"
+    "    mov.n a8, a2\n"
+    "    mov.n a2, a3\n"
+    "    callx0 a8\n"
+    "    retw.n\n"
+    ".popsection\n"
+);
+
 #ifdef S3_REAPPLY_CFG
 /* §1956 在 flash 里补应用 STA 配置：
  *  1) `wifi_init_process` 的 memset 会清掉 IC+0x1b4 的 WPA 回调表指针，先补装；
@@ -7167,8 +7184,12 @@ void s3_reapply_cfg(void)
     extern int wifi_set_config_process(void *msg);
     s3_wpa_cb_install();
     if (g_s3_msg_cfg != 0u) {
-        int r = wifi_set_config_process((void *)g_s3_msg_cfg);
-        s3_ets_printf("[refg] r=%d\n", r);
+        /* §1958 不在调用后立刻 printf（window 溢出多半是这条引起的），
+         * 只把返回值记进诊断槽 [34]。 */
+        /* §1959 用 call0 壳调它（见 port/s3/abi_thunk.S: s3_call_windowed1） */
+        extern int s3_call_windowed1(void *fn, void *arg0);
+        g_s3_diag[34] = (u32)s3_call_windowed1((void *)&wifi_set_config_process,
+                                              (void *)g_s3_msg_cfg);
     }
 }
 #endif

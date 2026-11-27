@@ -41064,3 +41064,37 @@ STA 状态里的 ssid/bssid/channel 一直是 0 ⇒ `connect chan=0`、
    （ssid/bssid/channel/authmode），不碰后面会崩的部分。
 3. 干脆绕过库的配置：让 `cnx_sta_connect_cmd` 直接吃端口自己填的结构
    （§816 那条路之前缺的正是 `get_current_bss`，现在 vif 有效了可以再试）。
+
+### §1958 配置其实**存进去了**，只是返回路径崩
+
+用 §1956 的方案（`_do_wifi_start` 之后手工调 `wifi_set_config_process`）
+跑到崩溃后，立刻 `find` DRAM：
+
+```
+0x3fc9ec6b                          ← 端口静态 cfg
+0x3fca0475                          ← 配置消息里的副本
+0x3fcc63bc <cfg$3+32>
+0x3fccf4b4 <g_wifi_heap_mem+35828>  ← ★ 库自己的 STA 配置副本（在 WiFi 堆里）
+```
+⇒ **函数体执行完了、配置也确实写进库了**，崩的只是它的返回。
+
+### §1959 三种"安全调用"尝试都失败（call0 壳也不行）
+
+| 试法 | 结果 |
+|---|---|
+| 调用后不 printf（只记 diag[34]） | 仍崩（说明不是紧随其后的 printf 触发） |
+| `callx0` 壳（call0 调 windowed） | `epc1=0x8`、`excvaddr=0x8` —— 参数没落到 a2，跳飞了 |
+| 壳里加 `entry a1,16` + `callx0 a8` + `retw.n` | 仍是 185 行崩 |
+
+⚠️ 注意：`abi_thunk.S` **没有被链进 wifi 构建**（`undefined reference to
+s3_call_windowed1`），所以壳只能写成 `wifi_glue.c` 里的内联 `__asm__`
+（`.pushsection .flash.text` / `.popsection`）。
+
+崩溃点始终是 `call8 wifi_set_config_process` 的**返回**：`EXCCAUSE=0`
+(IllegalInstruction)、`EPC1` 落在调用点附近，`excvaddr=0`。
+最可能是**任务栈余量不足**（`entry a1,64` + 库内深调用链）或者窗口溢出
+处理链（§1638）。下一轮先量栈：在调用点把 a1 记进诊断槽，和任务栈底比较。
+
+**另有一条更省事的路**：既然 `g_wifi_heap_mem+35828` 就是库的 STA 配置副本，
+可以绕开这个函数，直接把端口填好的 `wifi_sta_config_t` 拷过去
+（前提是那份内存在初始化后地址稳定，可用 `find`/GDB 先验证两轮是否一致）。
