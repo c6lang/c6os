@@ -7781,6 +7781,27 @@ void s3_timer_sweep(void)
         g_s3_macev[2] = ev_;
         g_s3_macev[3] = g_s3_macev[3] | ev_;
         g_s3_macev[4] = en_;
+        /* §2253 ★ **事件位直方图**：记录每个事件位出现过的次数。
+         * `g_s3_macev[2]` 只存"最后一次"的值，看不出哪几位真的在动。
+         * 借 `g_s3_diag[35..39]` 里的空槽记 5 个典型位（RX-done/TX-done 等）。 */
+        {
+            static u32 s_hist[8];
+            u32 bi;
+            for (bi = 0u; bi < 8u; bi++) {
+                if ((ev_ & (1u << bi)) != 0u) { s_hist[bi] = s_hist[bi] + 1u; }
+            }
+            g_s3_macev[2] = ev_;
+            /* 把低 8 位的直方图打包进一个 u32：每 4 位一格（饱和到 15）。 */
+            {
+                u32 pack = 0u;
+                for (bi = 0u; bi < 8u; bi++) {
+                    u32 v = s_hist[bi];
+                    if (v > 15u) { v = 15u; }
+                    pack = pack | (v << (bi * 4u));
+                }
+                *(volatile u32 *)(void *)0x50002600u = pack;
+            }
+        }
         if (ev_ != 0u) { g_s3_macev[1] = g_s3_macev[1] + 1u; }
         if (en_ != 0u) { g_s3_macev[5] = g_s3_macev[5] + 1u; }
     }
