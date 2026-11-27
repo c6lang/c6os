@@ -42726,3 +42726,69 @@ WiFi 堆里），该结构 `+49` = **0x00**。
 **下一步**：确认 `ppTxPkt` 用的是哪个基址（ROM 有自己的一套 `g_osi_funcs_p`），
 以及 S3 的 ROM `ppTxPkt` 是否要求这张表在 `_magic` 之后还有内部字段；
 若是，则需在 `wifi_osi_funcs_t` 之后补一段安全占位并填上正确的 lmac 回调。
+
+#### §2090 ★★★★★ 前几轮"放行位图恒为 0"是我读错了地址
+ROM `ppTxPkt` 的间接调用基址是 **`pp_wdev_funcs`(0x3fcef944)**，不是
+`g_osi_funcs_p`；而它调用的检查函数 `0x40041164`：
+```
+a8 = *(0x3fcef93c)   ; = wDevCtrl_ptr 的值 = &wDevCtrl (0x3fcbb8ac)
+l8ui a8, a8, 49      ; ⇒ **wDevCtrl + 49 = 0x3fcbb8dd**
+```
+**只有一次解引用**。而 `ic_set_vif`(0x4201d0xx) 正是往这里写：
+```
+a3 = &wDevCtrl ; a4 = *(u8*)(a3+49)
+a8 = 1 << iface ; a8 |= a4 ; *(u8*)(a3+49) = a8      ; 置位
+if (a8) *(u32*)0x60033084 |= 0x80000000              ; 同时置 MAC 位
+```
+真板实测 **`wDevCtrl+49 = 0x02`（bit1 已置）** ⇒ 队列 1 是放行的。
+**之前（§2071/§2073/§2080）我一直读 0x3fcc9ca1（多解了一层），结论全错。**
+⇒ `ppTxPkt` 的放行检查**本来就是通过的**，真板 `[cone] r=0` 出现 **105 次**，
+就是它成功返回 0 的次数。
+
+#### §2091 `ppTxPkt` 成功后**不发任何通知**
+从符号起点反汇编 ROM `ppTxPkt`(0x4003d740) 全路径：
+```
+0x4003d757: callx8 a8            ; 放行检查
+0x4003d75a: bnez.n a10, 0x4003d768
+0x4003d768: ... 计数 lmac_cnt[..+132]++
+0x4003d784: callx8 [pp_wdev+168]
+0x4003d78e: callx8 [pp_wdev+216]      ; ppProcTxSecFrame
+0x4003d794: beqi a10,1,<丢弃>
+0x4003d7a6: callx8 [pp_wdev+148]
+0x4003d7b0: callx8 [pp_wdev+212]      ; ppMapTxQueue，返回值 a10
+0x4003d7b8: bnez a10, 0x4003d820
+0x4003d820: bnei a10,1, 0x4003d861
+0x4003d823..d85d: 把 eb 链进 pTxRx 的软件队列
+0x4003d85f: **retw.n**                ; ← 成功路径直接返回，**没有任何 post**
+0x4003d861: bnei a10,2, 0x4003d867
+0x4003d867: movi a2,0 ; retw.n         ; 返回 0 但**没入队**
+```
+⇒ **`ppTxPkt` 返回 0 并不代表入队**，而且即使入队也**不通知 ppTask**。
+真板 `pp_sig_cnt`(0x3fcbc0ac) 恒为 **0**，印证了"从来没有 TX-START 通知"。
+
+#### §2092 通知链的完整真相（唯一能发射的路径）
+用 objdump 全表交叉引用得到**唯一的调用链**：
+```
+ppProcessTxQ (0x403809c0)   ← 只有 lmacMSDUAged / lmacTxDone / ppTask 调
+  └─ lmacTxFrame (0x403816fc)   ← 全二进制里只被 ppProcessTxQ 调
+       └─ hal_mac_txq_enable (0x40381654)  ← 只被 lmacTxFrame 调
+            ⇒ 往 0x60033D00 + q*8 写 0xC0000000（真板实测恒为 0）
+```
+`ppTask`(0x403823a0) 的消息分派（真板读跳转表 **0x3fcb6d48**，30 项）：
+```
+码 0/1/2/3 → 0x40382452 → call8 ppProcessTxQ
+码 9..12   → 0x40382504（退出）
+```
+**而 ppTask 在本内核（无抢占）里一直 READY 不被调度**，往队列投消息没人消费 ——
+端口 `s3_pp_nudge` 还额外有个 bug：它把**栈上局部变量的地址**当消息投出去，
+ppTask 读到的是悬垂指针。已改用 `.bss` 里现成的 `g_s3_diag[34]` 作消息字。
+
+**直接调用实测**（`S3_PP_TXQ_CALL`）：
+`ppProcessTxQ` 入口检查是 `return (*(u8*)(0x3fcef308 + q*40 + 18) == 0)`，
+真板读到 **q=0 是 0x01（不放行）、q=1/2/3 是 0x00（放行）**。
+调用结果：`ppProcessTxQ(0)` → **-1**，`ppProcessTxQ(1)` → **-2**。
+- `-1` = 入口检查没过（队列 0 状态字节=1）；
+- `-2` = 过了入口检查但队列里没帧可取 —— **说明 `ppTxPkt` 走的是
+  `ppMapTxQueue` 返回非 1 的分支，帧根本没链进队列**（这解释了为什么它
+  返回 0 却不发射）。
+⇒ 下一步：让 `ppMapTxQueue` 返回 1 并把 eb 链进队列 1。

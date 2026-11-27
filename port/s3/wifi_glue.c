@@ -1495,9 +1495,15 @@ static int osi_queue_send(void *qh, void *item, u32 ticks);
 int s3_pp_nudge(u32 v)
 {
     u32 qh = *(volatile u32 *)(void *)0x3fcef904u;
-    u32 m = v;
+    extern volatile u32 g_s3_diag[40];
     if (qh < 0x3f000000u || qh >= 0x40000000u) { return -1; }
-    return osi_queue_send((void *)qh, (void *)&m, 0u);
+    /* §2090 ★★★ **消息字必须放在持久内存里。**
+     * 原来这里是 `u32 m = v; osi_queue_send(qh, &m, 0)` ——
+     * 队列存的是**指针**，函数一返回 `m` 就是悬垂栈地址，
+     * ppTask 读到的 `buf[0]` 是栈残值而不是 v。
+     * 改用 .bss 里现成的 `g_s3_diag[34]` 当消息字（不新增 .bss）。 */
+    g_s3_diag[34] = v;
+    return osi_queue_send((void *)qh, (void *)(void *)&g_s3_diag[34], 0u);
 }
 #endif
 
@@ -6800,6 +6806,54 @@ void s3_timer_sweep(void)
                     u32 v;
                     for (v = 10u; v <= 14u; v++) { (void)s3_pp_nudge(v); }
                     S3_RX_GRAB[5] = *(volatile u32 *)(void *)0x60033d08u;
+                }
+#endif
+#ifdef S3_PP_TXSTART
+                /* §2091 ★★★★★ **终于找到"帧入队却永不发射"的最后一环。**
+                 * 反汇编 `ppTask`(0x403823a0) 的消息分派：
+                 *   4038241a: movi a5, 29
+                 *   4038241c: bgeu a5, a10, 40382422   ; 码 > 29 → 0x40382504
+                 *   40382422: l32r a5, (0x3fcb6d48)    ; 跳转表
+                 *   40382425: addx4 a5, a10, a5
+                 *   4038242a: jx a5
+                 * 真板读表 0x3fcb6d48（30 项）：
+                 *   **码 0/1/2/3 → 0x40382452 → `call8 ppProcessTxQ`**（0x40382455）
+                 *   码 9..12    → 0x40382504（**退出**）
+                 * 而 `ppProcessTxQ`(0x403809c0) 是全二进制里**唯一**调
+                 * `lmacTxFrame`(0x403816fc) 的地方，`lmacTxFrame` 又是
+                 * **唯一**调 `hal_mac_txq_enable`(0x40381654) 的地方 ——
+                 * 那个函数才会把 `0xC0000000` 写进 0x60033D00+q*8。
+                 *
+                 * ROM 的 `ppTxPkt`(0x4003d740) 成功路径在 0x4003d85f
+                 * 直接 `retw.n`，**不 post 任何消息** ⇒ ppTask 永远不知道
+                 * 有帧要发 ⇒ 之前只入队、MAC 从不发射。
+                 * 这里按库自己的语义补发 ppTask 的 TX-START 消息（码 0..3）。 */
+                {
+                    extern int s3_pp_nudge(u32 v);
+                    u32 v;
+                    for (v = 0u; v <= 3u; v++) { (void)s3_pp_nudge(v); }
+                    S3_RX_GRAB[5] = *(volatile u32 *)(void *)0x60033d00u;
+                }
+#endif
+#ifdef S3_PP_TXQ_CALL
+                /* §2092 ★★★★★ **直接调 `ppProcessTxQ`，因为 ppTask 在本内核里不被调度。**
+                 * §2091 已经确认 `ppProcessTxQ`(0x403809c0) 是
+                 * `lmacTxFrame`(0x403816fc) 的唯一调用者，而 `lmacTxFrame`
+                 * 又是 `hal_mac_txq_enable`(0x40381654) 的唯一调用者 ——
+                 * 只有它会往 `0x60033D00 + q*8` 写 `0xC0000000`，把 TXQ 真正使能。
+                 * 但 ppTask 是普通任务，无抢占内核里一直 READY 不被调度，
+                 * 往队列投消息（§2091）根本没人消费。这里直接在任务上下文里
+                 * 调用它。签名从入口反汇编 `ppProcessTxQ`(0x403809c0) 得到：
+                 *   entry a1,32;  extui a4,a2,0,8   ⇒ `int ppProcessTxQ(u32 q)`
+                 * 先用队列 0/1 各调一次（管理帧走的就是这两个队列）。 */
+                {
+                    extern int ppProcessTxQ(u32 q);
+                    u32 q;
+                    for (q = 0u; q <= 1u; q++) {
+                        S3_RX_GRAB[4] =
+                            (u32)ppProcessTxQ(q) | (S3_RX_GRAB[4] << 8);
+                    }
+                    S3_RX_GRAB[5] = *(volatile u32 *)(void *)0x60033d00u;
                 }
 #endif
 #ifdef S3_TX_KICK
