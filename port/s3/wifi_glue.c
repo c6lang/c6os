@@ -7046,6 +7046,13 @@ int s3_ioctl_wrap_real(void *msg)
     (void)msg;
     return 0;
 #endif
+#ifdef S3_IOCTL_TYPE_FILTER
+    /* §1922 只放行不会走 `pm_wake_done` 的消息类型（见 §1921 现场）。 */
+    if (msg != 0) {
+        u32 t = (u32)*(volatile unsigned char *)msg;
+        if (!((t >= 52u && t <= 54u) || (t >= 57u && t <= 81u))) { return 0; }
+    }
+#endif
 #ifdef S3_IOCTL_GUARD
     /* §1795：分发到 NULL 消息就直接拒绝（真板就是这里崩的）。
      * §1919 扩展成**地址区间检查**：真板上库的 ioctl 主函数

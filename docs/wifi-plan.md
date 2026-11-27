@@ -40252,3 +40252,19 @@ excvaddr = 1        ; ⇒ a2 == NULL
 现在它被改成 0 ⇒ **窗口/寄存器被破坏**（与本工程历史上那个
 "窗口下溢 bWu2" 是同一类问题）。下一步查 `port/s3/w2c.S` / `irq.S` 里
 `_WindowOverflow4/8` 与 `s3_task_tramp` 的 `PS.CALLINC` 设置。
+
+### §1922 ppTask 不再被打死：只放行安全消息类型
+
+`S3_IOCTL_TYPE_FILTER`：`ieee80211_ioctl_process` 里只有当
+`msg->type ∈ [52,54] ∪ [57,81]` 时才**跳过** `pm_wake_done`，
+其它类型都会调 `pm_wake_done`，回来以后 `a2` 变 0（§1921），
+下一条 `l8ui a8, a2, 1` 必崩。先在 wrapper 里把这批类型丢掉。
+
+**真板结果**：864 行，ppTask 的崩溃**消失**（GDB 里再没有 ppTask 帧），
+`[cone] r=0` 之后一路跑到 `[https] demo rc=-1`，与旧 865 行基线功能等价，
+但分发指针、空消息、崩溃这三处都是真的修好了。
+
+`scannum` 仍然 **0** ⇒ 扫描结果依旧为空，关联依旧没发生。
+下一步（§1923 起）：ppTask 现在是活的，可以试着**撤掉端口的直接调用**
+（`S3_DIRECT_SCAN_CALL` 等），让库走自己的 ppTask 异步扫描流程，
+看 `scannum` 能不能真正涨起来。
