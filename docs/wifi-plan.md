@@ -42392,3 +42392,31 @@ RTC `0x500003E4` 的 node 有效（`*node != 0`）且 `0x500003B4` 未置位时�
 调一次 `s3_top_send_auth()`。本次运行 node 直到扫描结束后才有效 ⇒ 未触发。
 注意：**独立函数版本会让 IRAM 溢出 248 字节**，必须内联在已有的
 flash 函数里（`s3_top_send_auth` 单独加 `noinline` 也压不住）。
+
+#### §2066 库能分配 bss 条目（`cnx_bss_alloc` 实测成功）
+在 `s3_top_send_auth` 里调 `cnx_bss_alloc(0,0,0)`，真板返回 **0x3FCD0EA8（非 NULL）**
+⇒ 库的 bss 池是可用的，问题只在"没有条目被挂进 `bss_list`"。
+`cnx_bss_alloc` 反汇编（0x42049568）：`entry a1,48`，先存 a2/a3/a4，
+调 `sta_get_owe_data`，然后读 `g_cnxMgr+0x2b0` —— 说明它按全局 cnx 管理器分配。
+`cnx_bss_init`（0x42048684）：a2 为 0 时直接 `wifi_log` 报错返回，
+否则 `movi a12, 0x3c8`（结构 968 字节）清零初始化。
+
+#### §2067 只分配还不够：`scan_get_ap_num` 仍是 0
+按 IDF `struct bss_info` 布局手工填充后（+4 bssid[6]、+10 ssid[32]、
++42 ssid_len、+43 channel、+44 rssi、+45 authmode）真板结果不变：
+```
+[wifi] scan_get_ap_num=0 num=0
+[v1]wifi|failed to get bss for bssid=0:0:0:0:0:0
+```
+⇒ `cnx_bss_alloc` 拿到的条目**并没有被挂进扫描结果的计数链**。
+下一步要么找到挂链的函数（库里有 `check_bss_queue` 0x42032c88 /
+`clear_bss_queue` 0x420324bc / `cnx_update_bss` 0x42049850 /
+`cnx_update_bss_more` 0x42049d20 可继续查），要么改走"把真实信标
+喂给 `sta_recv_mgmt`"（§2064 的结论）。
+
+#### §2068 两条可用但都未走通的发帧路径
+1. **库路径** `ieee80211_send_mgmt(node,0xB0,…)`：node 有效但 BSSID 全 0
+   ⇒ 返回 1。
+2. **端口手拼路径**（raw-auth，直接用 `ic_ebuf_alloc` + `ppTxPkt`）：
+   门控条件是 RTC `0x500003E4` 非 0，而 node 直到扫描结束后才有效
+   ⇒ 本次运行**从未触发**。它的好处是完全不依赖 `bss_list`。

@@ -4307,6 +4307,32 @@ void s3_top_send_auth(void)
 {
     extern int ieee80211_send_mgmt(void *n, int t, int a);
     extern int s3_ets_printf(const char *, ...);
+#ifdef S3_BSS_SEED
+    /* §2066 ★★★★★ 库的 `bss_list` 是空的（`scan_get_ap_num=0`、
+     * `failed to get bss for bssid=0:0:0:0:0:0`）⇒ connect 找不到 AP。
+     * 试着用库自己的 `cnx_bss_alloc` 拿一个 bss 条目。 */
+    {
+        extern void *cnx_bss_alloc(u32 a, u32 b, u32 c);
+        void *bss = cnx_bss_alloc(0u, 0u, 0u);
+        s3_ets_printf("[cone] r=%d\n", (int)(u32)bss);
+        if (bss != 0) {
+            /* §2067 按 IDF `struct bss_info` 的布局填充目标 AP：
+             *   +0  STAILQ next（库自己维护，不碰）
+             *   +4  bssid[6]   +10 ssid[32]   +42 ssid_len
+             *   +43 channel    +44 rssi      +45 authmode(3=WPA2_PSK) */
+            u8 *b = (u8 *)(void *)bss;
+            static const char ss[13] = "weforpay.com";
+            u32 k;
+            b[4] = 0xdcu; b[5] = 0xd8u; b[6] = 0x7cu;
+            b[7] = 0x5au; b[8] = 0x7au; b[9] = 0x46u;
+            for (k = 0u; k < 13u; k++) { b[10u + k] = (u8)ss[k]; }
+            b[42] = 12u;      /* ssid_len */
+            b[43] = 6u;       /* channel */
+            b[44] = 0xd0u;    /* rssi = -48 */
+            b[45] = 3u;       /* authmode = WPA2_PSK */
+        }
+    }
+#endif
 #ifdef S3_TX_PROBE
     /* §2037 依次打印：ic_ebuf_alloc 结果 / getmgtframe 返回值 / 帧指针 */
     { extern void s3_tx_probe(void); s3_tx_probe(); }
