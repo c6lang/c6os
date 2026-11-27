@@ -4098,6 +4098,18 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
          * 现在改调 `hal_sniffer_disable()`：置 bit0..3、清 bit15/5 = 正常收帧。 */
         { extern void hal_sniffer_disable(void); hal_sniffer_disable();
           s3_ets_printf("[snif] normal filter on\n"); }
+#ifdef S3_RXFILTER_IDF
+        /* §1927 ★★★ 把 MAC 过滤器 `0x600330D8..E4` 写成 IDF 真板扫描时的值。
+         * §1926 diff：IDF 是 `7960 7960 7960 7960`，我们是
+         * `7045 7045 7045 700f`（`hal_sniffer_disable()` 写的）。
+         * 环境里有 23 个 AP 在发信标（§1925），写成 IDF 值以后如果
+         * `scannum`/MAC 事件开始涨，就说明就是这组寄存器的事。 */
+        *(volatile u32 *)0x600330D8u = 0x7960u;
+        *(volatile u32 *)0x600330DCu = 0x7960u;
+        *(volatile u32 *)0x600330E0u = 0x7960u;
+        *(volatile u32 *)0x600330E4u = 0x7960u;
+        s3_ets_printf("[snif] filter forced to IDF 0x7960\n");
+#endif
 #else
         { extern void hal_sniffer_enable(void); hal_sniffer_enable();
           s3_ets_printf("[snif] on\n"); }
