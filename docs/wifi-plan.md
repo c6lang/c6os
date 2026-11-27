@@ -41733,3 +41733,43 @@ wifi_log(1, 4, 3, "…%s -> %s…", 旧名, 新名)
 - **B. 继续在库里找**：`ieee80211_send_mgmt` 的内部调用被 `--wrap` 拦不到
   （§1991/§1967），但也许存在别的导出函数（例如 `cnx_auth_timeout_process`
   会重发 auth）可以借道。
+
+### §1997 认证帧入口 `ieee80211_auth_construct` 的真实签名（内部形态，不易直接调）
+
+`nm` 给出 @0x42029830，反汇编开头：
+```asm
+entry a1, 80
+a5 = *(u32*)a2            ; a2 指向一个结构，其 +0 是另一层指针
+a6 = a2
+a1[12] = -1               ; 序号
+a2 = (u16)a3              ; 低 16 位
+a1[16] = a2 ; a1[20] = a3
+a4 = &g_ic
+a14 = a3 >> 16            ; 高 16 位
+if (*(u32*)(a5+0x14c) != 0) goto +196
+call8 sta_is_wpa3_enabled
+…
+a2 = *(u32*)(a2 + 72)
+callx8 a2                 ; ★ 真正的发送
+```
+⇒ 它吃的是**内部帧缓冲/sta 结构**（`+0` 一层间接、`+72` 才是发送回调），
+外加一个打包成 32 位的 (低16=?, 高16=?) 参数。
+**不是**一个可以从端口直接安全调用的"发一帧 AUTH"接口。
+
+它内部会调 `ieee80211_sta_new_state`（0x420298b2），
+且 `ieee80211_auth_construct` 在整个镜像里**没有任何 `call8` 调用点**
+（§1996 扫描结果）⇒ 它是通过函数指针被调用的，外部无从借道。
+
+### §1998 状态机的 5 个调用点（供下一轮用）
+
+| 调用点 | 所在函数 |
+|---|---|
+| 0x420298b2 | `ieee80211_auth_construct+0x82` |
+| 0x4203b546 | `ieee80211_sta_disconnect+0x2a` |
+| 0x420490ea | `cnx_handshake_timeout_process+0x42` |
+| 0x4204ca12 | `sta_auth_ft+0x32` |
+| 0x4204d4be | `sta_recv_assoc+0x66a` |
+
+调用约定确认（`cnx_auth_timeout_process` 里的 `call8`）：
+`ieee80211_sta_new_state(&g_ic, state, flags, …)`，其中第二参在
+ctnip 里是 0、第三参 0x200；`a3 < 8` 时按状态名表 `0x3fcb59a8` 打印。
