@@ -40080,3 +40080,24 @@ make tls12check
 `a2 = a5 + 4*a2`（`a5 = g_cnxMgr+0xf28`）里的**下标**！
 我们把它设成 1 ⇒ 取数组第 2 项（空/NULL）⇒ 崩。
 下一轮：把它设回 0 或按真实 AP 表填充后再试。
+
+### §1915 `cnx_sta_connect_cmd` 的检查**全部通过**；"Try to connect"来自超时处理函数
+
+真板运行时读数（都在通过范围内）：
+- `*g_wifi_nvs`（0x3fcd5c80）= **0x01** ✓（函数要求 `== 1`）
+- `*(u8*)(g_ic+0x218)`（0x3fcd5670）= **0x01** ✓（函数要求 `== 1`）
+- `*(u8)(g_ic+116)`（mesh vif）= 0 ⇒ 正常走 STA 主路径 ✓
+
+反汇编确认（当前构建）：
+- `cnx_sta_connect_cmd` = 0x4204875c（真入口，`entry a1,48`）
+- `cnx_connect_next_ap` = 0x42047968，早退只有两条：
+  `mesh vif != 0 && !g_mesh_is_root` 和 `*(u8*)(g_cnxMgr+0xf3e) == 0`
+- `cnx_connect_next_ap_timeout_process` = 0x420486c4 →
+  **call 0x42048378**（连接/发 auth 主函数，`entry a1,112`）
+- "Try to connect with next matched AP" 字符串在 0x3fcb54d5，
+  正是这个超时处理函数传给 `wifi_log` 的格式串 ⇒
+  §1914 里看到的那行**证明超时处理函数真的执行了**。
+
+⇒ 现在缺的不是"门"，而是**库的 AP 列表为空**：主函数里
+`a2 = call(get_current_bss)`，返回 0 就跳错误分支，auth 帧构造不出来。
+下一轮靶点：把扫描到的 AP 灌进库的 BSS/AP 表（`g_cnxMgr+0xf28` 那一组指针）。
