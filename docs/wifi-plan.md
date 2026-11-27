@@ -45260,3 +45260,27 @@ profile 已经正确、BSS 链表有 782 条，可日志仍停在：
 | `g_s3_diag[34]`（库的 AP 数） | **782** |
 | `s_wifi_nvs` profile | **已修正为真实值** |
 | `scannum` | **1**（原来是 0，地址写错了 0x74） |
+
+### §2186 `esp_wifi_scan_get_ap_records` 走的是消息路径，不是直接遍历
+
+```asm
+42044c2c: a8 = *(u32*)(g_ic + 116)     ; 只是个模式判断（非 0 走 mesh 分支）
+42044c31: … a10 = osi_malloc(24)
+42044c48: 走 mesh: *(g_ic+608+112)(…)  ; esp_mesh_quick_funcs
+42044c5c: 构造消息 msg[0]=7, msg[4]=wifi_get_ap_list_process, msg[12]=num, msg[20]=recs
+```
+
+**⇒ 库拿 AP 列表是发一条码 7 的消息给 `wifi_get_ap_list_process` 处理的，
+不是直接遍历链表。端口想自己遍历，得按 `scan_get_apnum()` 的口径来。**
+
+**`g_ic+0x130` 仍是最可能正确的链表头**（真板该处确实是一个
+SSID="weforpay.com"、ch=6 的有效记录），但它的 `next`（`+0`）是 0 ——
+**链表只有 1 个节点，而 `scannum` 说 782。**
+
+**⇒ `scannum` 与链表长度不是一回事**（前者是累计扫到的 AP 数，
+后者是当前保留的列表）。**"链表长度对不上"不是 bug。**
+
+**下一轮**：不要再用 `scannum` 推断链表，改为**直接验证链表里那唯一一条
+记录的 BSSID**。它现在是 `00:00:00:00:00:00`（§2184 修复 profile 之前读的），
+**profile 修好之后要重读一次** —— 若变成 `dc:d8:7c:5a:7a:46`，
+那 connect 就有正确的目标了。
