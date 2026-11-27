@@ -162,6 +162,12 @@ static const char kScript[] =
  * 测试页：红底 + keydown 改绿，供 ppm_check 的区域色/差分断言。 */
 static const char kScript[] =
     "export XDG_RUNTIME_DIR=/run/user/0; "
+    "cat /dev/null; echo null-read=$?; "
+    "exec 3</dev/null; echo null-fd3=$?; "
+    "exec 4>/dev/null; echo null-fd4=$?; "
+    "sh -c 'echo x > /tmp/bg3.log'; echo bg3-rc=$?; cat /tmp/bg3.log 2>&1; "
+    "( echo y > /tmp/bg4.log ) & sleep 1; cat /tmp/bg4.log 2>&1; echo bg4-rc=$?; "
+    "( echo z ) & sleep 1; echo bg5-done; "
     "mkdir -p /run/user/0 /dev/shm; chmod 700 /run/user/0; "
     "rm -rf /tmp/chrome; "
     "echo g5-compositor-start; "
