@@ -41384,3 +41384,15 @@ a2 = *(g_ic + 116);  beqz a2 → a10 = 0     ; ★ 真板这里就是 0
 强行把它指向 STA vif（`S3_MESH_VIF_FIX`）会让 init 期崩（218 行），
 但它**只在 connect 那一刻**需要非 0 ⇒ 下一轮改成"只在 `s3_drive_connect`
 里临时置上、调用后立刻还原"，而不是在 init 阶段永久改。
+
+### §1973 只在 connect 期间临时把 `g_ic+116` 指向 STA vif —— 更糟（已回退）
+
+`S3_MESH_TEMP`：调用 handler 前置上、调用后还原。真板 **933 → 767 行**，
+`Start wifi connect` 之后就没有后续了 ⇒ 那条"mesh 分支"会走坏。
+
+**当前最好的基线是 933 行**（`S3_VIF_UNSCAN` + `S3_PROFILE_FIX` +
+`S3_CONNECT_GUARD`）。下一步建议不要再动 `g_ic+116`，而是：
+1. 看 `cnx_sta_connect_cmd(channel=0)` 之后那趟**内部扫描**到底有没有
+   真的收帧（端口手工扫描是好的，库扫描是另一套）；
+2. 或者干脆让端口**自己**在目标信道上发 AUTH：`ieee80211_send_mgmt` +
+   自己构造 auth（端口已有 `--wrap=ieee80211_send_mgmt` 的先例）。
