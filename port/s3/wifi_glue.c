@@ -6535,9 +6535,17 @@ void s3_timer_sweep(void)
         extern void s3_rx_scan_mgmt(void);
         s3_rx_scan_mgmt();
     }
+#ifdef S3_RAW_AUTH_FIXED
+    /* §2069 ★★★★★ **手拼 AUTH 不再依赖 RTC 里的 node（全零）和 bss_list。**
+     * 目标 AP 的 BSSID 是已知常量 `dc:d8:7c:5a:7a:46`（IDF 参考固件实测），
+     * `bid` 改为指向本地常量数组，门控去掉 `0x500003E4 != 0`。 */
+    {
+        u32 np = 0u;
+#else
     if (*(volatile u32 *)(void *)0x500003E4u != 0u &&
         *(volatile u32 *)(void *)0x500003F4u == 0u) {
         u32 np = *(volatile u32 *)(void *)0x500003E4u;
+#endif
         *(volatile u32 *)(void *)0x500003F4u = 1u;
         {
             typedef void *(*s3_eb_fn)(u32, u32, u32);
@@ -6549,7 +6557,8 @@ void s3_timer_sweep(void)
                 u32 bas = *(volatile u32 *)(void *)(d + 4);
                 volatile u8 *fr = (volatile u8 *)(void *)
                     (*(volatile u32 *)(void *)(bas + 4) + 24u);
-                volatile u8 *bid = (volatile u8 *)(void *)(np + 4u);
+                static const u8 fixed_bssid[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+                volatile u8 *bid = (volatile u8 *)(void *)fixed_bssid;
                 u32 q;
                 /* §2022 addr2 必须是**本机 STA MAC**，否则 AP 直接丢弃。
                  * 用库的 `esp_wifi_get_mac(WIFI_IF_STA=0, mac)` 取。 */
