@@ -1755,7 +1755,7 @@ extern int __real_cnx_auth_timeout_process(void *arg);
 __attribute__((section(".flash.text")))
 int __wrap_cnx_auth_timeout(void *arg)
 {
-    volatile u32 *d = (volatile u32 *)0x50001720u;
+    volatile u32 *d = (volatile u32 *)0x50001450u;
     d[0] = d[0] + 1u;
     d[1] = (u32)(void *)arg;
     return __real_cnx_auth_timeout(arg);
@@ -1764,7 +1764,7 @@ int __wrap_cnx_auth_timeout(void *arg)
 __attribute__((section(".flash.text")))
 int __wrap_cnx_auth_timeout_process(void *arg)
 {
-    volatile u32 *d = (volatile u32 *)0x50001440u;
+    volatile u32 *d = (volatile u32 *)0x50001460u;
     d[0] = d[0] + 1u;
     d[1] = (u32)(void *)arg;
     return __real_cnx_auth_timeout_process(arg);
