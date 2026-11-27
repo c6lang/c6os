@@ -46270,3 +46270,39 @@ g_ic 前 8 字：0x3fcd6380 0x3fcd5bac 0 1 0x3fcd55dc ...
 **若要走得通，只有一条路：彻底改成 ppTask 独占驱动**
 （把端口的 connect 驱动、AC 排空、RX 扫环全部撤掉，让 ppTask 按库的原设计跑）。
 这是一次大改，风险高，但也是唯一与库设计一致的做法。
+
+---
+
+## §2229 A 方案的落地清单（ppTask 独占驱动改造）
+
+若决定走 A，需要**撤掉**端口这些手动驱动（它们和 ppTask 抢控制权）：
+
+| 位置 | 手动驱动 | 处置 |
+|---|---|---|
+| `s3_connect_prep` | 手动调 `esp_wifi_connect_internal` / `s3_top_send_auth` | 撤，改由 ppTask 处理码 3 消息 |
+| `S3_DRAIN_ACQ` 块 | 手动排空 `pTxRx+ac*48` 并调 `lmacTxFrame` | 撤，改由 `ppProcessTxQ` 在 ppTask 里跑 |
+| `s3_rx_scan_mgmt` | 手动扫 RX 环 + 手动喂 `sta_recv_mgmt` | 撤，改由 `wDev_ProcessFiq` 在 ppTask 里跑 |
+| `S3_PP_TXSTART` / `S3_PP_TXQ_CALL` | 手动 `s3_pp_nudge` / 直调 `ppProcessTxQ` | 撤 |
+| `S3_FORCE_SYNC_CONNECT` 等 | 强制同步执行库函数 | 撤 |
+
+**需要保留/加强的：**
+
+| 项 | 作用 |
+|---|---|
+| `s3_pp_task_pump()`（已修好入口） | 在每轮扫掠里把 ppTask 跑一小段 |
+| `s3_pp_budget` | 让 ppTask 的 `queue_recv` 在预算用完后返回 0，于是它走自己的 `retw` 退出、控制权回到端口 |
+| `s3_recv_fix_qh` | ppTask 刚起来时 `xphyQueue` 还是 NULL，必须兜住（§1876） |
+| `S3_QUEUE_SLACK` | 环形队列"满/空"不可区分（§1475） |
+| `wDev_ProcessFiq` 的早期返回门 | `hal_mac_is_dma_enable` 那条（§2218），需要时清零 |
+
+**风险**：
+1. ppTask 的栈是 16384（`[task] stack=16384`），在无抢占内核里用主栈跑它，
+   深度可能不够 —— 需要先确认 `s3_pp_budget` 能在每条消息边界干净退出；
+2. 撤掉手动驱动之后，若 ppTask 仍然不推进，就**没有任何兜底手段了**
+   （现在的"至少能扫到 AP、能发探测帧"也会失去）。
+
+**建议的落地顺序（每步都要能回退）：**
+1. 先只撤 `S3_DRAIN_ACQ`（AC 排空），保留其它，开 ppTask 泵 → 看 `m f auth` 是否还是 2；
+2. 若 OK，再撤 RX 扫环的手动喂帧；
+3. 最后撤手动 connect 驱动；
+4. 每步都记录 `m f auth` / `m f assoc` / 日志行数三个指标。
