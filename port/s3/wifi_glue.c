@@ -859,7 +859,18 @@ void s3_rx_scan_mgmt(void)
         if (buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
             volatile u8 *b = (volatile u8 *)buf;
             u32 i;
+#ifdef S3_RX_WIDE
+            /* §2207 ★★★★★ **这个循环原来只扫一个 512 字节缓冲区。**
+             * `for (n = 0; n < 32; n++)` 里的 `n` 从来没被用过，`d` 也不推进
+             * ⇒ 等于把**同一个缓冲区重复扫了 32 遍**，
+             * 其它 31 个 RX 缓冲区**从来没被看过**。
+             * 目标 AP 的 AUTH 应答很可能就落在别的缓冲区里，
+             * 所以 `S3_RX_GRAB[1]`（单播到我们）一直恒 0。
+             * 这里临时把扫描范围扩大到 8KB，验证"单播帧是不是在别处"。 */
+            for (i = 0u; i + 40u < 8192u; i++) {
+#else
             for (i = 0u; i + 40u < 512u; i++) {
+#endif
                 u32 q;
                 u8 f0 = b[i];
                 /* [7] = 看到的信标数：证明"扫描器看得见环里的帧"。
@@ -7681,6 +7692,26 @@ void s3_timer_sweep(void)
                                 if (st == 0u || st == 3u || st == 4u) {
                                     g_s3_drain[1]++;
                                     lmacTxFrame((void *)eb2, ac);
+#ifdef S3_TXQ_ENABLE
+                                    /* §2208 ★★★★★ **TXQ 使能位从来没被置过。**
+                                     * `hal_mac_txq_enable(q)`(0x4038163c) 反汇编：
+                                     *     a8 = (0xc0067a1 - q) << 3
+                                     *     *(u32*)a8 |= 0xC0000000
+                                     * 即 q=0→0x60033D08  q=1→0x60033D00
+                                     *    q=2→0x60033CF8  q=3→0x60033CF0
+                                     * 真板实测这几个寄存器的**最高两位都是 00**
+                                     * （0x60033D00=0x006cc2c4、0x60033D08=0x016d0a34）
+                                     * ⇒ **TXQ 从来没被使能** —— 帧被编程进 TXQ 后
+                                     *   永远不会被硬件取出→发射。这可能就是
+                                     *   "帧完美、PLCP/TXOP 都写了、AP 却不回应"的最终原因。 */
+                                    {
+                                        extern void hal_mac_txq_enable(u32 q);
+                                        u32 qe;
+                                        for (qe = 0u; qe < 4u; qe++) {
+                                            hal_mac_txq_enable(qe);
+                                        }
+                                    }
+#endif
                                 }
                             }
                         }
