@@ -5677,6 +5677,21 @@ int __wrap_ieee80211_ioctl_init(void)
     s3_ets_printf("[ioctl_init] in\n");
     r = __real_ieee80211_ioctl_init();
     s3_ets_printf("[ioctl_init] -> %d\n", r);
+    /* §1918 ★★★★★ **把 `__wrap_ieee80211_ioctl_process` 强制留在镜像里。**
+     * 真板取证：ELF 的符号表里它有 30 字节（0x4037c524），但**整个 c6os.bin
+     * 里搜不到它那 7 个字节的入口指令**（`00 41 36 02 ad f2 7c`）——
+     * 链接器 `--gc-sections` 把它回收掉了，只留下一个**悬空符号地址**。
+     * 而库的 `g_config_func`（0x3fcef8c0）在真板上正是这个地址 ⇒
+     * ppTask 一旦分发 ioctl 就 `callx8` 到**不存在的代码** ⇒
+     * 这就是 §1887/§1897 那些 "符号落在别的函数中间 / 没有 entry 前导"
+     * 之谜的真正答案：那一段是**相邻函数**的尾部。
+     * 这里用一个编译期可见、运行期永不成立的引用把它钉住。 */
+    {
+        extern int s3_ioctl_wrap_real(void *msg);
+        if (*(volatile u32 *)0x3fcef8c0u == 0xDEADBEEFu) {
+            *(volatile u32 *)0x3fcef8c0u = (u32)(void *)&s3_ioctl_wrap_real;
+        }
+    }
 #ifdef S3_TRACE_IOCTL
     /* §655: 库把 g_config_func 设成内部 callx8 固定地址，--wrap 抓不到。
      * 这里直接把指针换成带日志的 wrapper，判定 ppTask 是否真的走到 ioctl 分发。 */
@@ -6992,7 +7007,9 @@ void s3_ioctl_diag(void *msg)
  * 库通过 `g_config_func` callx8 过来时没有窗口分配 ⇒ IllegalInstruction。
  * （§1887 那个"符号落在别的函数中间"、§1897 那个"+0x24"都是这个原因。） */
 __attribute__((noinline))
-int __wrap_ieee80211_ioctl_process(void *msg)
+__attribute__((used))
+__attribute__((section(".flash.text")))
+int s3_ioctl_wrap_real(void *msg)
 {
     int r;
 
