@@ -40908,3 +40908,45 @@ g_s3_txret = 0        ← 端口 wrapper 保存的 __real_ic_tx_pkt() 返回值
 `lmacProcessTxComplete` 的次数），以及 auth 帧发出去后为什么没有
 `TX-done` 事件。下一步直接读 MAC 的 TX 描述符/`0x60033C3C` 的 TX 位，
 别再靠 diag 槽猜。
+
+### §1950 ★★★★★ 真正的断点：`failed to get bss for bssid=0:0:0:0:0:0`
+
+基线日志里连 `Start wifi connect` 之后，库自己打出：
+
+```
+865: [w1]wifi|%c (%d) %s:
+866: [v1]wifi|failed to get bss for bssid=0:0:0:0:0:0     ← 目标 BSSID 全是 0
+867: [w1]wifi|%s
+274: [v4]wifi|connect chan=0                              ← 信道也是 0
+```
+而端口明明设过：
+
+```
+102: [wifi] set_storage(RAM)=0
+105: [wifi] set_mode(STA)=0
+108: [wifi] set_config=0        ← esp_wifi_set_config 返回成功
+```
+⇒ **`esp_wifi_set_config()` 返回 0，但配置没进库的 STA 状态**。
+配置只有在 ppTask 里跑 `wifi_set_config_process(msg)` 才会落到 STA 状态，
+而端口一直用 `S3_SKIP_SETCFG` **跳过**这次调用（§1676 时代留下的）。
+`wifi_sta_config_t` 的字段偏移核对过 IDF 6.0.1 头文件（ssid@0/pass@32/
+scan_method@96/bssid_set@100/bssid@101/channel@107），**布局是对的**。
+
+**试着关掉 `S3_SKIP_SETCFG`**（让端口自己把配置应用一遍）⇒ 立刻崩：
+
+```
+bt: #0 _vec_default
+    #1 wifi_set_config_process (0x4204b7cb)
+    #2 s3_apply_mode_cfg
+    #3 s3_ic_mode_bits
+    #4 s3_wifi_associate
+exccause=0 excvaddr=0x48
+```
+⇒ `g_s3_msg_cfg`（`__wrap_pp_post` 里按 `msg[0]==0x30B` 抓到的指针）
+**不是** `wifi_set_config_process` 能吃的消息结构（+0x48 处解引用就炸）。
+
+**下一步**：不要再走"手工抓消息再补调"的路。正确做法是
+**让 ppTask 自己处理 set_config 消息**——先确认 `esp_wifi_set_config`
+投的那条消息到底进了哪个 ppq、`msg[0]` 和 `msg[4]` 是什么
+（用 §1933 的方式在 `__wrap_pp_post` 里按 `msg[4]` 归类计数，
+不要按 `msg[0]` 猜），把这条消息真的送到 `wifi_set_config_process`。
