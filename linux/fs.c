@@ -2195,8 +2195,16 @@ static u32 proc_gen_(u32 id, u32 pid, char **out)
         for (u32 k = 0u; k < g_procf[id].size; k++) b[k] = "128\n"[k];
         break;
     case LX_PROC_self_maps: {
-        LxProc *p = lx_cur_proc();
+        /* /proc/<pid>/maps 必须给**目标进程**的地址空间：Crashpad 的
+         * ProcessReaderLinux 靠它找崩溃线程的栈（[stack]）。以前这里恒用
+         * lx_cur_proc()，读别的进程 maps 得到的是 reader 自己的映射，于是
+         * 报 "no stack mapping"，minidump 里没有栈。self 路径 proc_id_ 给出
+         * 当前 tid，同样走下面这条通用查找。 */
+        LxProc *p = (pid != 0u) ? lx_proc_find(pid) : lx_cur_proc();
 
+        if (p == (LxProc *)0) {
+            p = lx_cur_proc();
+        }
         if (p != (LxProc *)0) {
             g_procf[id].size = lx_vma_maps(p->as, b, PROC_BUF_MAX - 1u);
         }

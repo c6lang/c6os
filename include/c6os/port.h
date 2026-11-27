@@ -111,6 +111,8 @@ u64  port_phys_total_kb(void);
 u64  port_phys_free_kb(void);
 /* 连续 n 页物理帧（页对齐起点，失败返回 0）与直接映射窗口基址。 */
 u64  port_phys_alloc_pages(u64 n);
+u64  port_phys_free_count(void);
+u64  port_phys_total_count(void);
 void port_phys_free_pages(u64 pa, u64 n);
 u64  port_dmap_base(void);
 

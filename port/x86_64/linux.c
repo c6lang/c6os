@@ -217,6 +217,26 @@ int x86_exc_dump(LxRegs *r, u64 cr2)
                     port_puts(" <unmapped>");
                 }
             }
+            /* G5 临时诊断：0x64a0fa0 是 PartitionAlloc 的 OOM 处理
+             * （先把 size 存进 g_oom_size，再调 ImmediateCrash）。把那个
+             * 全局读出来，就能确认这次崩溃到底是不是 OOM、以及请求多大。
+             * 进程地址 = ELF vaddr 0xd29ea70 + PIE 基址 0x400000。 */
+            if (p[2] == 0x68a0fbeull || p[2] == 0x68a0fbdull) {
+                u64 ga = 0x1129ea70ull;
+
+                port_puts(" free_frames=");
+                dbg_dec(port_phys_free_count());
+                port_puts("/");
+                dbg_dec(port_phys_total_count());
+                port_puts(" g_oom_vma=");
+                dbg_hex((u64)lx_vma_find(port_as_current(), ga));
+                if (lx_user_ok(ga, 8ull, C6OS_PROT_R) != 0) {
+                    port_puts(" g_oom_size=");
+                    dbg_hex(*(volatile u64 *)ga);
+                } else {
+                    port_puts(" g_oom_size=<unmapped>");
+                }
+            }
             /* 栈回溯线索：用户 RSP 往上扫 2KB，把落在 chromium 文本段
              * （PIE 基址 0 + 220MB）里的值打出来 —— 那些是返回地址/函数指针，
              * 拿 objdump 一查就知道崩在哪个函数、被谁调的。比单纯 10 个

@@ -23,6 +23,12 @@ static void vma_on_as_free(u64 as);
 
 void lx_vma_init(void)
 {
+    /* AS 释放回调必须**无条件**注册。lx_vma_init 是在 lx_exec_build 之后
+     * 才被 lx_proc_init 调到的，那时 ent_get 已经把 g_ent 懒分配好了；早退
+     * 会把注册一起跳过，AS 真正拆掉时 VMA 账目就还不掉。PML4 物理地址被
+     * 下一个 AS 复用后，lx_vma_copy 会撞上这些陈旧条目并返回 -1，fork 变成
+     * ENOMEM（sh 打 can't fork 后以 2 退出，F 段反复 fork 到六十来条就断）。 */
+    port_as_set_free_hook(vma_on_as_free);
     if (g_ent != (VmaEnt *)0) {
         return;
     }

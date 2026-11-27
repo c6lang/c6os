@@ -244,6 +244,17 @@ u64 port_phys_alloc_pages(u64 n)
     return 0ull;
 }
 
+/* 还剩多少空闲物理页（4KB）：OOM 诊断用。 */
+u64 port_phys_free_count(void)
+{
+    return g_free;
+}
+
+u64 port_phys_total_count(void)
+{
+    return g_total_frames;
+}
+
 void port_phys_free_pages(u64 pa, u64 n)
 {
     u64 k;
@@ -1120,6 +1131,11 @@ int port_as_user_range_ok(u64 as, u64 vaddr, u64 len, u32 prot)
                     return 0;             /* 没内存：调用方给 EFAULT */
                 }
                 e = p1[IDX1(va)];
+                /* cow_break_ 是**原地改 PTE**（只读+COW → 可写+私有页）。
+                 * 不刷 TLB 的话 CPU 还拿着旧的只读项，紧接着的内核写会再
+                 * 次 #PF；那时 COW 位已经没了，port_pf_resolve 认不出这是
+                 * COW 页，只能放弃 → 内核态不可解析异常。 */
+                invlpg(va);
             }
             if ((e & PTE_W) == 0ull) {
                 return 0;

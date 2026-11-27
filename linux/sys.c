@@ -562,6 +562,32 @@ static u64 sys_mremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags,
         return neg(LX_ENOMEM);             /* 共享/文件映射暂不搬移 */
     }
     if ((flags & LX_MREMAP_MAYMOVE) == 0ull) {
+        /* Linux 允许"原地长大"：只要 [old_addr+osz, old_addr+nsz) 里没有任何
+         * 已存在的映射，就直接把这段 VMA 延长、新页按需/预映补上。
+         * Chromium 启动早期会反复 mremap(stack_page, 0x1000, 0x2000, 0)
+         * （flags=0，没有 MAYMOVE）——不实现这条每次都会 ENOMEM，上层按
+         * OOM 处理就会走 PartitionAlloc 的 OnNoMemoryInternal →
+         * IMMEDIATE_CRASH（G5 里线程 rip=0x68a0fbe 那个崩溃）。 */
+        if (nsz > osz) {
+            if (old_addr + nsz <= v->end) {
+                /* 新范围本来就在同一个 VMA 里（Chrome 会对栈的子区间做
+                 * mremap(0x1000→0x2000)），Linux 上直接成功。 */
+                return old_addr;
+            }
+            if (lx_vma_find(g_as, old_addr + osz) == (LxVma *)0) {
+                u64 old_off = v->file_off;
+
+                lx_vma_remove(g_as, old_addr, old_addr + osz);
+                if (lx_vma_add(g_as, old_addr, old_addr + nsz, prot,
+                               (u32)vf, old_off) != 0) {
+                    return neg(LX_ENOMEM);
+                }
+                (void)lx_vma_fault_range(g_as, old_addr + osz,
+                                         old_addr + nsz,
+                                         C6OS_PROT_R | C6OS_PROT_W);
+                return old_addr;
+            }
+        }
         return neg(LX_ENOMEM);             /* 没有原地扩展路径 */
     }
     if (osz > 0x40000000ull || nsz > 0x40000000ull) {
@@ -883,6 +909,24 @@ void lx_syscall_do(LxRegs *r)
 
     case LX_SYS_mmap:
         r->rax = sys_mmap(a0, a1, a2, a3, a4, a5);
+        /* 失败诊断：PartitionAlloc 把任意一次分配失败变成整个线程的
+         * IMMEDIATE_CRASH（OnNoMemoryInternal），所以每次 ENOMEM 都要能
+         * 在串口里看到参数，否则只能靠猜是哪笔分配失败。 */
+        if ((i64)r->rax < 0) {
+            port_puts("[mm] mmap fail addr=");
+            put_hex(a0);
+            port_puts(" len=");
+            put_hex(a1);
+            port_puts(" prot=");
+            put_hex(a2);
+            port_puts(" flags=");
+            put_hex(a3);
+            port_puts(" fd=");
+            put_dec(a4);
+            port_puts(" ret=");
+            put_hex(r->rax);
+            port_puts("\n");
+        }
         return;
 
     case LX_SYS_pread64:
@@ -1865,6 +1909,19 @@ void lx_syscall_do(LxRegs *r)
 
     case LX_SYS_mremap:
         r->rax = sys_mremap(a0, a1, a2, a3, a4);
+        if ((i64)r->rax < 0) {
+            port_puts("[mm] mremap fail old=");
+            put_hex(a0);
+            port_puts(" oldlen=");
+            put_hex(a1);
+            port_puts(" newlen=");
+            put_hex(a2);
+            port_puts(" flags=");
+            put_hex(a3);
+            port_puts(" ret=");
+            put_hex(r->rax);
+            port_puts("\n");
+        }
         return;
 
     case LX_SYS_memfd_create:
