@@ -6283,6 +6283,31 @@ int s3_wifi_scan(void)
                     { extern int s3_seed_bss_list(void);
                       (void)s3_seed_bss_list(); }
 #endif
+#ifdef S3_PROFILE_REAPPLY
+                    /* §2182 ★★★★★ **connect 之前把 STA profile 再补一次。**
+                     * 真板实测：跑完之后 `s_wifi_nvs`(0x3fcd5cb8) 的内容是
+                     *   +0 = 1, +4 = 0xFFFFFFFF, +8..+19 = 全 0xFF,
+                     *   +147..152 = ff:ff:ff:ff:ff:ff
+                     * ⇒ **profile 是擦除态（0xFF）**，库根本不知道要连谁。
+                     * `S3_PROFILE_FIX`（455 行）写过一次，但后来被库覆盖了。
+                     * 这里在真正调用 connect 之前再写一次。 */
+                    {
+                        extern unsigned char g_wifi_nvs[];
+                        u32 nv2 = *(volatile u32 *)(void *)g_wifi_nvs;
+                        if (nv2 != 0u) {
+                            volatile u8 *p2 = (volatile u8 *)(void *)nv2;
+                            static const char sid2[] = "weforpay.com";
+                            static const u8 bid2[6] =
+                                { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+                            u32 k2;
+                            p2[4] = 12u; p2[5] = 0u; p2[6] = 0u; p2[7] = 0u;
+                            for (k2 = 0u; k2 < 12u; k2++) { p2[8u + k2] = (u8)sid2[k2]; }
+                            for (k2 = 12u; k2 < 32u; k2++) { p2[8u + k2] = 0u; }
+                            p2[144] = 6u; p2[145] = 1u; p2[146] = 1u;
+                            for (k2 = 0u; k2 < 6u; k2++) { p2[147u + k2] = bid2[k2]; }
+                        }
+                    }
+#endif
                     (void)esp_wifi_connect_internal();
                 }
                 if (i >= 40u) { break; }   /* 再驱动 ~40 轮 */
@@ -7060,6 +7085,29 @@ void s3_timer_sweep(void)
     extern void ieee80211_timer_do_process(void *msg);
     extern volatile u32 g_s3_diag[];
     u8 tmsg[8];
+#ifdef S3_PROFILE_ALWAYS
+    /* §2183 ★★★★★ **每轮都把 STA profile 重写一遍。**
+     * 真板实测：跑完之后 `s_wifi_nvs`(0x3fcd5cb8) 是
+     *   +4 = 0xFFFFFFFF、+8..+19 = 全 0xFF、+147..152 = ff:ff:ff:ff:ff:ff
+     * **整块是擦除态**，库不知道要连谁。
+     * 放在 connect 之前写一次（§2182）也没用 —— 说明库在后面又把它重置了。
+     * 这里改成每轮都写，保证库任何时候读到的都是目标 AP。 */
+    {
+        extern unsigned char g_wifi_nvs[];
+        u32 nv3 = *(volatile u32 *)(void *)g_wifi_nvs;
+        if (nv3 >= 0x3f000000u && nv3 < 0x40000000u) {
+            volatile u8 *p3 = (volatile u8 *)(void *)nv3;
+            static const char sid3[] = "weforpay.com";
+            static const u8 bid3[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+            u32 k3;
+            p3[4] = 12u; p3[5] = 0u; p3[6] = 0u; p3[7] = 0u;
+            for (k3 = 0u; k3 < 12u; k3++) { p3[8u + k3] = (u8)sid3[k3]; }
+            for (k3 = 12u; k3 < 32u; k3++) { p3[8u + k3] = 0u; }
+            p3[144] = 6u; p3[145] = 1u; p3[146] = 1u;
+            for (k3 = 0u; k3 < 6u; k3++) { p3[147u + k3] = bid3[k3]; }
+        }
+    }
+#endif
 #ifdef S3_CSA_GUARD
     /* §2120 ★★★★★ **绕开库的致命自旋。**
      * 真板 GDB：崩溃后 PC 停在 `0x420483e0: j 0x420483e0` —— 无限自旋，

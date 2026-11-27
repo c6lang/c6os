@@ -45185,3 +45185,78 @@ scannum 最终 = 1，链表头 = 3fcd0c34（有效记录）
 确保库第一次被要求连接时链表已经就绪。同时把它的返回值记到一个
 独立计数器（不要用 `g_s3_diag[20]`，那个槽位会被覆盖），
 确认它到底返回 0 还是 -1/-2。
+
+---
+
+## §2182-§2184 ★★★★★ 三个真 Bug：scannum 地址错、`num=0` 是假象、profile 是擦除态
+
+### §2182 `num=0` 一直是**假象**
+
+`s3_ets_printf("[wifi] scan_get_ap_num=%d num=%u\n", r, num)` 里的 `num`
+**从来没被赋值过** —— 因为 `-DS3_NO_SCAN_APNUM` 把
+`r = esp_wifi_scan_get_ap_num(&num);` 整句编译掉了。
+
+真正的值在 `S3_APNUM_FLASH` 那条 flash 路径里，存到 `g_s3_diag[34]`。
+**真板实测：`g_s3_diag[34] = 782`。**
+
+**⇒ 库的 BSS 链表里有 **782** 条记录，根本不是空的。**
+之前根据 `num=0` 得出的所有"库扫不到 AP / BSS 链表空"的结论**全部作废**。
+
+### §2183 `ap found, mac=…` 也是假象
+
+`[v4]wifi|ap found, mac=0:0:c6e50002:4d545831:0:0` —— 打印了 **8** 个数字，
+而格式串只有 6 个 `%x`。库的 `wifi_log` 变参是全坏的（§多处提过），
+**这行不能用来判断 BSSID 是不是零。**
+
+### §2184 ★ `s_wifi_nvs`（STA profile）整块是**擦除态**
+
+```
+profile @0x3fcd5cb8
+  +0   = 0x00000001
+  +4   = 0xFFFFFFFF        ← ssid_len 无效
+  +8…  = 全 0xFF           ← SSID 无效
+  +147…152 = ff:ff:ff:ff:ff:ff   ← BSSID 无效
+```
+
+**⇒ 库里的 STA 配置**整块**是 0xFF（擦除态），它根本不知道该连哪个 AP。**
+
+`S3_PROFILE_FIX`（455 行）写过一次，但**被库在后面重置了**；
+`S3_PROFILE_REAPPLY`（connect 前再写一次）也没用。
+
+**最终修法**：`-DS3_PROFILE_ALWAYS` —— 在 `s3_timer_sweep` 里**每轮都写**，
+保证库任何时刻读到的都是目标 AP。真板验证：
+
+```
+profile @0x3fcd5cb8
+  +4  = 0x0000000C                      ✓ ssid_len = 12
+  +8… = 0x77 0x65 0x66 …  = "wef…"      ✓ SSID
+  +147…152 = dc:d8:7c:5a:7a:46          ✓ BSSID
+```
+
+### §2185 但关联仍未成功 —— 还剩一个矛盾
+
+profile 已经正确、BSS 链表有 782 条，可日志仍停在：
+
+```
+924: Try to connect with next matched AP
+925: ap found, mac=…（变参乱码，不可信）
+932: m f auth
+954: m f auth
+     ……（关联超时 15000 ms）
+```
+
+**下一轮**：既然 profile 和链表都对了，就**直接遍历那 782 条记录**，
+统计其中 BSSID == `dc:d8:7c:5a:7a:46` 的条数（本轮只遍历到 1 条，
+是因为第一条的 `next` 是 0 —— **链表其实是断的**）。
+若命不中，说明种子记录被库回收后链表断掉了，需要每轮把种子记录
+重新链接回 `g_ic+0x130`。
+
+### 本轮基线
+
+| 指标 | 值 |
+|---|---|
+| 日志行数 / 启动次数 | 965 / 1 |
+| `m f auth` / `m f assoc` | 2 / 0 |
+| `g_s3_diag[34]`（库的 AP 数） | **782** |
+| `s_wifi_nvs` profile | **已修正为真实值** |
+| `scannum` | **1**（原来是 0，地址写错了 0x74） |
