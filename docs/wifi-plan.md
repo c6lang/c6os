@@ -47426,3 +47426,62 @@ l32i  a7,  a4, 8
 | 因果链 `esf_buf_setup → setup_static → alloc_dynamic` | ✅ 反汇编完整还原 |
 | `esf_buf_setup` 返回值 | ✅ 0（成功），但**什么都没建** |
 | 下一入口 | `esf_buf_setup_static`(0x420200ac) 开头的门 |
+
+## §2268 ★★★★★★ 因果链闭环 —— 两个不同的字段：`desc+10` vs `desc+16`
+
+**`esf_buf_setup_static`（当前构建 0x4202015c）完整反汇编：**
+
+```asm
+esf_buf_setup_static(idx=a2, count=a3, size=a4):
+  4202015f: l32r a6, g_eb_list_desc
+  42020162: addx4 a5, a2, a2        ; a5 = idx*5
+  42020165: addx4 a5, a5, a6        ; a5 = base + idx*20
+  42020168: s16i a3, a5, 10         ; **desc+10 = 计数**
+  4202016b: movi a6, 0
+  4202016d: j 420201a2
+  420201a2: bnez a3, 42020170      ; **count == 0 ⇒ 一个都不分配**
+  42020170: (循环体)
+    mov a12, a6 ; mov a11, a4 ; mov a10, a5
+    addi a3, a3, -1
+    callx8 esf_buf_alloc_dynamic    ; (desc, size, i)
+    bnez a10, 4202019c              ; 成功 → esf_buf_recycle 挂到空闲链表
+    → 失败：wifi_log("alloc eb fail")，继续下一个
+```
+
+**而分配器 `esf_buf_alloc_dynamic` 要求的是：**
+
+```asm
+  403832a3: l16ui a5, a2, 16        ; **limit = desc+16**
+  403832ac: beqz a5, → 返回 NULL    ; **limit == 0 直接失败**
+  403832c1: l16ui a8, a2, 14        ; used = desc+14
+  403832c4: l16ui a12, a2, 16       ; limit
+  403832d4: bltu a8, a12, 正常分配  ; used < limit
+```
+
+**⇒ 关键结论：**
+
+| 字段 | 谁写 | 谁读 |
+|---|---|---|
+| `desc+10` | **`esf_buf_setup_static`**（建池时写计数） | 别处 |
+| `desc+16` | **谁都没写**（端口 `s3_prep_desc_cnt` 想写，但没生效） | **`esf_buf_alloc_dynamic`（分配上限）** |
+
+**⇒ 建池时写的是 `+10`，分配时读的是 `+16` —— 两个不同字段。
+`+16` 一直是 0 ⇒ 每一次 `esf_buf_alloc_dynamic` 都立刻返回 NULL
+⇒ `esf_buf_setup_static` 循环 `count` 次、全部失败
+⇒ 池子里一个缓冲都没有 ⇒ `eb_space` 全 0、空闲链表全 0**
+**⇒ `ic_ebuf_alloc` 恒失败 ⇒ `ieee80211_getmgtframe` 恒失败
+⇒ 库一帧管理帧都发不出去。**
+
+### §2269 下一轮的唯一动作
+
+**必须在 `esf_buf_setup()` 调用之前、且**在库真正读那个描述符数组之前**，
+把每个描述符的 `+16` 写成足够大的值（比如 64）。**
+
+**已经试过但**没生效**的位置：**
+- `s3_eb_rebuild()` 里（扫描之后，太晚）
+- `esp_wifi_init_internal()` 之前（构建证明执行了，但 `esf_buf_setup`
+  返回后现场仍是 0 ⇒ 说明库在建池过程中把 `+16` 又清掉了，
+  或者 `esf_buf_setup` 用的不是 `g_eb_list_desc` 这个符号地址）
+
+**⇒ 下一轮先做一件事：在 `esf_buf_setup()` 调用**前一行**和**后一行**各写一次
+RTC 快照，确认 `+16` 到底是在哪一刻被清零的。**
