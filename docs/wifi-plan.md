@@ -43579,3 +43579,113 @@ slot_[45] = 0xC8; slot_[46] = 3; /* RSSI / 频宽档 */
 结构体 dump 出来，看它读的到底是哪块内存、信道为什么非法；
 同时确认 `*(u8*)(g_ic+0x2a2)`（`a7` 辅助读的那个字节）是什么值 ——
 它可能就是"国家码/频宽档"，而不是信道本身。
+
+---
+
+## §2122 ★★★★★ **符号地址表过期是本轮最大的坑** —— 以及三个真发现
+
+### 0) 先吼一句：文档里积累的库函数地址**每个构建都会漂**
+
+本轮用 `nm -n build/wifi/c6os.elf` 重新取，和旧表差得很多：
+
+| 符号 | 旧表（错） | **当前真实地址** |
+|---|---|---|
+| `cnx_do_handoff_internal` | `0x420490dc` | **`0x42049374`** |
+| `cnx_rc_search` | `0x4204909c` | **`0x42049334`** |
+| `cnx_csa_fn` | — | **`0x42048128`** |
+| `cnx_connect_next_ap` | — | **`0x42048c04`** |
+| `cnx_start_handoff_cb` | — | **`0x42049978`** |
+| `ieee80211_update_channel` | `0x420371d8` | **`0x420371f0`** |
+| `ieee80211_sta_new_state` | — | **`0x4204c9f8`** |
+| `esp_wifi_connect_internal` | `0x42044268` | **`0x420445dc`** |
+| `wifi_sta_connect_internal_process` | `0x4203965c` | **`0x420398f4`** |
+
+**教训**：以后每次分析前先 `nm` 重取，`/tmp/full*.asm` 一律当过期文件。
+本轮前半段就是因为用了旧地址，把 `cnx_clear_blacklist` 当成 handoff 读了半天。
+
+### 1) 致命自旋的真身：**RC 记录的信道字段在 `+171`/`+172`**
+
+`ieee80211_update_channel`(0x420371f0) 的判据（正确反汇编）：
+
+```
+42037265: l32i a8, a1, 48        ; chan_struct
+4203726a: l8ui a10, a8, 0        ; 信道号
+4203726d: movi a11, 13
+4203726f: addi.n a8, a10, -1
+42037271: extui  a8, a8, 0, 8
+42037277: bgeu   a11, a8, 0x42037294   ; 13 >= ch-1 → 正常
+4203727a..8d:  wifi_log(...)           ; 否则
+42037290: j 0x42037290                 ; ★ 死循环
+```
+
+真板现场（从自旋里直接读寄存器）：
+
+```
+PC=0x42037290  a1=0x3fcc1010
+chan_struct = *(u32*)(a1+48) = 0x3fcd6b3b
+0x3fcd6b3b - 0x3fcd6a90(种子槽) = 0xAB = 171
+```
+
+⇒ **库读的信道就是 `记录+171`**，而端口一直填的是 `+42/+43`（那是
+96 字节 BSS 记录的布局，不是 RC 记录的）。对照组：正常的
+`ic_pvap(0x3fccc8a4) + 0x156` 里确实是 `0x06`，所以只要把记录 `+171`
+填 6 断言就能过。**已改**（`s3_rc_rec` 里 `r[171]=6; r[172]=0;`）。
+
+### 2) RC 记录必须来自**库自己的堆**，否则 `osi_free` 崩
+
+把 `+171` 填对之后自旋消失，但变成未处理异常：
+
+```
+EXCCAUSE=0（非法指令） EXCVADDR=0xfffffff1
+EPC = osi_free+0x3e   PS=0x00060e10（EXCM=1，已进异常）
+```
+
+`osi_free` 是端口自己实现的（0x4037b74c，往 RTC `0x50000204+idx*4`
+写环记录）。库在 handoff 成功后会把找到的那条 RC 记录**当堆块 free**，
+而端口之前拿 `g_cnxMgr+0x798`（库的静态区）当记录 —— 非 malloc 指针
+前面没有合法块头，于是崩在垃圾指令上。
+
+**已改**：新增 `s3_rc_rec()`（`.flash.text`），用
+`g_osi_funcs_p + 0x174`（index 93 = `osi_malloc`）申请 `0x3c8` 字节并缓存，
+`+0` 自指针、`+4..9` BSSID、`+171` 信道 6。`s3_seed_rc` /
+`s3_connect_prep` / `s3_handoff_probe` 三处统一用它。
+
+复测：`cur_bss=0x3fcd0428`（真堆地址）、`f40=0x3fcd0428` ✔。
+
+### 3) 归因测试：**端口自己的 handoff 这一路是有害的**
+
+`-DS3_NO_HANDOFF_CALL`（让 `s3_handoff_probe` 不调库）：
+
+| | 关掉 handoff | 打开 handoff |
+|---|---|---|
+| 日志行数 | **831** | 742 |
+| 崩溃点 | `ieee80211_sta_new_state+0x26` | `osi_free+0x3e` |
+
+⇒ 端口从外面硬塞一条假 RC 记录再调库的 handoff，会让库在
+`osi_free` 上崩。**这条捷径走不通，应改走库自己的状态机。**
+
+### 4) 库自己的状态机其实**已经在跑**
+
+关掉 handoff 后的日志尾部：
+
+```
+[v4]wifi|filter: set rx policy=...
+[v3]wifi|new:<0,0>, old:<0,0>, ap:<0,0>, sta:<0,0>, prof:0, snd_ch_cfg:0x0
+[v4]wifi|connect_op: status=0, auth=0, cipher=0
+```
+
+**`prof:0` = 没有配置文件、`auth=0`/`cipher=0` = 不加密** ——
+**station profile（SSID + 密码）从来没配过**。所以即使状态机跑起来，
+它也是以开放/无加密方式连，握手必然失败。
+
+新崩溃：`ieee80211_sta_new_state+0x26` 里 `callx8` 到 `0x8037e524`
+（`0x8xxxxxxx` 高位编码 = 坏的窗口化函数指针）。
+
+### 下一轮（按优先级）
+
+1. **配 profile**：找 `wifi_sta_set_config` / `esp_wifi_set_config` 那条路，
+   把 SSID `weforpay.com` + WPA2 口令真正写进库的 station 配置，
+   让 `connect_op` 的 `cipher` 非 0、`prof` 非 0。这是"能不能握手"的前提。
+2. 查 `ieee80211_sta_new_state+0x26` 那个 `callx8` 的目标来自哪个结构体字段
+   （多半是 `ic->ic_sta` 的某个函数表，因为 profile 没配而没初始化）。
+3. 保持 `-DS3_NO_HANDOFF_CALL`，直到 profile 这条路打通。

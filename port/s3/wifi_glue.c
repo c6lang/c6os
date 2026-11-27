@@ -5506,6 +5506,47 @@ int s3_lock_ch6_msg(void)
 }
 #endif
 
+#ifdef S3_RC_HEAP
+/* §2122 ★★★★★ **RC 记录必须由库自己的 `malloc` 分配。**
+ *
+ * 真板异常现场：`EXCCAUSE=0`（非法指令）、`EPC = osi_free+0x3e` ——
+ * 库在 handoff 成功后把找到的那条 RC 记录**当堆块 free 掉**。
+ * 而端口之前用的是 `g_cnxMgr+0x798`（库的静态区）当记录，
+ * 非 malloc 指针前面没有合法块头 ⇒ `osi_free` 走到垃圾指令上崩掉。
+ *
+ * 所以照 `s3_seed_bss_list` 的做法，用 `g_osi_funcs_p` 表 +0x174
+ * （index 93，即 `osi_malloc`）申请真正的一块，并一次性缓存复用：
+ *   `+0`  自指针（库的记录布局要求）
+ *   `+4..9` 目标 BSSID dc:d8:7c:5a:7a:46
+ *   `+171` 主信道（`ieee80211_update_channel` 读的就是这个偏移，
+ *          之前填 +42/+43 没填到地方，信道=0 直接触发 `j` 自旋）
+ *   `+172` 次信道（20MHz 填 0）
+ */
+__attribute__((section(".flash.text")))
+unsigned char *s3_rc_rec(void)
+{
+    extern void *g_osi_funcs_p;
+    static unsigned char *s_rec;
+    void *(*am)(u32);
+    unsigned char *r;
+    u32 k;
+
+    if (s_rec != (unsigned char *)0) return s_rec;
+    am = (void *(*)(u32))(void *)(*(volatile u32 *)(void *)
+                                  ((u32)g_osi_funcs_p + 0x174u));
+    if (am == (void *(*)(u32))0) return (unsigned char *)0;
+    r = (unsigned char *)am(0x3c8u);
+    if (r == (unsigned char *)0) return (unsigned char *)0;
+    { u32 *w = (u32 *)(void *)r; for (k = 0u; k < 0x3c8u / 4u; k++) { w[k] = 0u; } }
+    *(u32 *)(void *)r = (u32)(void *)r;
+    r[4] = 0xdcu; r[5] = 0xd8u; r[6] = 0x7cu;
+    r[7] = 0x5au; r[8] = 0x7au; r[9] = 0x46u;
+    r[171] = 6u; r[172] = 0u;
+    s_rec = r;
+    return r;
+}
+#endif
+
 #ifdef S3_RC_SEED_NEW
 /* §1855 手工把目标 AP（IDF 实测 BSSID dc:d8:7c:5a:7a:46 / ch6 /
  * SSID weforpay.com）塞进 RC list，让 `cnx_find_bss` 能命中，
@@ -5516,15 +5557,10 @@ void s3_seed_rc(void)
     extern void cnx_add_rc(void *bss);
     extern unsigned char g_cnxMgr[];
     extern unsigned char g_ic[];
-    u8 *slot = (u8 *)(void *)(g_cnxMgr + 8u + 2u * 0x3c8u);
-    u32 *w = (u32 *)(void *)slot;
-    u32 k;
+    extern unsigned char *s3_rc_rec(void);
+    u8 *slot = (u8 *)(void *)s3_rc_rec();
 
-    for (k = 0; k < 0x3c8u / 4u; k++) { w[k] = 0; }
-    *(u32 *)(void *)slot = *(volatile u32 *)(void *)g_ic;
-    ((u8 *)slot)[4] = 0xdcu; ((u8 *)slot)[5] = 0xd8u;
-    ((u8 *)slot)[6] = 0x7cu; ((u8 *)slot)[7] = 0x5au;
-    ((u8 *)slot)[8] = 0x7au; ((u8 *)slot)[9] = 0x46u;
+    if (slot == (u8 *)(void *)0) return;
     cnx_add_rc(slot);
 }
 #endif
@@ -5542,7 +5578,8 @@ int s3_handoff_probe(void)
     extern void cnx_do_handoff_internal(void *bssid);
     extern unsigned char g_cnxMgr[];
     extern volatile u32 g_s3_diag[];
-    volatile u8 *slot = (volatile u8 *)(void *)((u8 *)g_cnxMgr + 0x798u);
+    extern unsigned char *s3_rc_rec(void);
+    volatile u8 *slot = (volatile u8 *)(void *)s3_rc_rec();
     volatile u8 *bid = slot + 4u;
     g_s3_diag[20] = *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf28u);
     g_s3_diag[21] = (u32)*(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu);
@@ -5561,7 +5598,13 @@ int s3_handoff_probe(void)
             g_s3_diag[24] = nb;
         }
     }
-    cnx_do_handoff_internal((void *)(void *)((u8 *)g_cnxMgr + 0x79Cu));
+#ifdef S3_NO_HANDOFF_CALL
+    (void)cnx_do_handoff_internal; (void)slot;
+#else
+    if (slot != (volatile u8 *)(void *)0) {
+        cnx_do_handoff_internal((void *)(void *)(slot + 4u));
+    }
+#endif
     g_s3_diag[23] = (u32)bid[4] | ((u32)bid[5] << 8);
     return 0;
 }
@@ -8075,25 +8118,11 @@ void s3_connect_prep(void)
          * 记录布局与库一致：`+0` 自指针、`+4..9` = 目标 BSSID。
          * 然后把 handoff 的入参也改成 **该槽的 +4**（不是旧的 0x3fcd6b4c）——
          * 这样 `memcmp(记录+4, 记录+4, 6)` 必然相等，且不是"全零假命中"。 */
-        u8 *slot_ = (u8 *)(void *)(g_cnxMgr + 0x798u);
-        u32 *sw_ = (u32 *)(void *)slot_;
-        u32 k_;
-        for (k_ = 0u; k_ < (0x3c8u / 4u); k_++) { sw_[k_] = 0u; }
-        *(u32 *)(void *)slot_ = (u32)(void *)slot_;
-        slot_[4] = 0xdcu; slot_[5] = 0xd8u; slot_[6] = 0x7cu;
-        slot_[7] = 0x5au; slot_[8] = 0x7au; slot_[9] = 0x46u;
-        /* §2121 ★★★★★ **必须填信道，否则库自杀。**
-         * `ieee80211_update_channel`(0x420371d8) 的校验是：
-         *   a10 = *(u8*)(chan_struct)          ; 信道号
-         *   a8  = (u8)(a10 - 1)
-         *   if (13 >= a8) → 正常               ; 即 1 <= ch <= 14
-         *   else → 打日志 + `j` 自旋           ; 0x42037278
-         * 我们的种子槽被清零后信道是 0 ⇒ (0-1)=255 ⇒ 必死（真板 `cur_chan=220`
-         * 就是这块内存被当成信道读了）。字段偏移与 `s3_seed_bss_list` 一致：
-         * `+42`/`+43` 两个字节是主/辅信道，`+45` RSSI，`+46` 频宽档。 */
-        slot_[42] = 12u; slot_[43] = 6u;
-        slot_[45] = 0xC8u; slot_[46] = 3u;
-        slot_[92] = 0u;
+        /* §2122 记录改为库堆分配（见 `s3_rc_rec`），内容已含
+         * 自指针 / BSSID / +171 信道 6，这里只取用。 */
+        extern unsigned char *s3_rc_rec(void);
+        u8 *slot_ = (u8 *)(void *)s3_rc_rec();
+        if (slot_ == (u8 *)(void *)0) { return; }
         {
             *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf28u) = (u32)(void *)slot_;
             *(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu) = 1u;
