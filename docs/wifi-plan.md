@@ -43401,3 +43401,39 @@ cnx_rc_search(0x42048fc0)
 
 现阶段**卡在"库自己发起的第二路 handoff 拿到全零 BSSID"**，
 不是端口的 handoff 那条路。
+
+## §2118 状态位补齐后仍然无效 —— 排除法结论
+
+补上 `*(u8*)(g_ic+0x1E9) = 2`（`esp_wifi_connect_internal` /
+`esp_wifi_scan_get_ap_num` 共同的门）。**修后运行态五项全部正确**：
+
+```
+g_ic+0x1E9 = 2            g_ic+0x130 = 0x3fcd0504
+g_cnxMgr+0xf40 = 0x3fcd0504   g_cnxMgr+0xf28 = 0x3fcd0504   g_cnxMgr+0xf3e = 1
+```
+
+但日志**一字未变**（仍 940 行，`going for connection with bssid=0:0:0:0:0:0`
+与 `new_bss=0x0, cur_bss=0x0` 照旧）。
+
+**这三轮的排除法已经把范围收得很窄**：
+
+| 假设 | 验证 | 结论 |
+|---|---|---|
+| `g_ic+16` 为空导致 STA 启动失败 | §2114，`sta start fail` 消失 | ✓ 已修 |
+| `cnx_rc_search` 槽位地址错位 | §2115，`failed to get bss ...0:0:0:0:0:0` 消失 | ✓ 已修 |
+| `new_bss`(`g_cnxMgr+0xf40`) 为 0 | §2116，已置成真实记录 | ✗ 日志不变 |
+| `s3_connect_prep` 时机太早 | §2116，移到 handoff 之前 | ✗ 日志不变 |
+| `g_ic+0x1E9` 状态位为 0 | §2118，已置 2 | ✗ 日志不变 |
+
+⇒ **`going for connection with bssid=0:0:0:0:0:0` 不是端口那次
+`cnx_do_handoff_internal(0x3fcd6b4c)` 打出来的**（否则 BSSID 会是
+`dc:d8:7c:5a:7a:46`，因为记录里就是它）。它来自另一条路径，
+而且那条路径**能通过 `cnx_rc_search`**（否则会打 `failed to get bss`），
+却拿着一个 `+4..9` 全零的记录。
+
+**下一轮应当做的第一件事**：不再猜，直接给 `cnx_do_handoff_internal`
+（0x4204909c）的入口和 `cnx_rc_search` 的返回处各下一个 RTC 计数器
+（端口已有 `s3_call_win_a2` 这类窗口调用工具），
+或者把 `0x3fcb52b8` 那个字面量所在函数的**所有**调用者列出来
+（`grep 4204909c` 在 `/tmp/full3.asm` 里的全部 `call8`），
+按调用者逐个排除。这一步一旦定位，auth 帧的构造就是现成的。

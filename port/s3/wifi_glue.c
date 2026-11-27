@@ -7983,6 +7983,15 @@ void s3_connect_prep(void)
              * 日志 `new_bss=0x0, cur_bss=0x0` ⇒ 连接流程停在这里。
              * 把它也指向真实记录。 */
             *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf40u) = head_;
+            /* §2118 ★★★★ `esp_wifi_connect_internal`(0x42044268) 的第二道门：
+             *   a2 = g_ic + 0x100; a8 = *(u8*)(a2+233)   ; = g_ic+0x1E9
+             *   if (a8 < 2) return 0x3002               ; ESP_ERR_WIFI_NOT_STARTED
+             * 真板实测该字节 = **0** ⇒ 端口从 flash 调的那个 connect 一直被挡在
+             * 门外。它同时也是 `esp_wifi_scan_get_ap_num`(0x42044394) 的门
+             * （§2103 记过 >= 2 才放行，当时实测是 2，现在退回了 0）。
+             * 语义上它就是"wifi 已 started"的状态字节，STA 启动成功后本应被置起。
+             * 这里在 handoff 之前补上。 */
+            *(volatile unsigned char *)(void *)(g_ic + 0x1E9u) = 2u;
         }
     }
 #endif
