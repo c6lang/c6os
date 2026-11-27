@@ -139,7 +139,7 @@ static const char kScript[] =
     "--disable-dev-shm-usage --disable-breakpad --disable-crash-reporter "
     "--no-first-run --no-default-browser-check --enable-logging=stderr --v=0 "
     "--user-data-dir=/tmp/chrome --disk-cache-dir=/tmp/chrome/cache "
-    "--virtual-time-budget=3000 --screenshot=/tmp/shot.png --window-size=800,600 \"data:text/html,<h1>hi</h1>\"; "
+    "--virtual-time-budget=3000 --dump-dom \"data:text/html,<h1>hi</h1>\"; "
     "echo chrome-headless-rc=$?; "
     "ls -l /tmp/shot.png; echo shot-ls=$?; "
     "echo mkdir-default-rc=$(mkdir -p /tmp/chrome/Default 2>&1; echo $?); "
