@@ -7480,6 +7480,16 @@ void s3_timer_sweep(void)
                                         (inst + (u32)ac * 40u + 18u);
                                 }
                                 g_s3_drain[2] = st;
+#ifdef S3_TX_FORCE_STATE0
+                                /* §2150 实验：`lmacIsIdle` 只在状态 == 0 时放行，
+                                 * 而 `lmacTxFrame` 接受 0/3/4。把状态强制清 0
+                                 * 再调，看 MAC 会不会真的被编程（PLCP 非 0）。 */
+                                if (inst >= 0x3f000000u && inst < 0x40000000u) {
+                                    *(volatile u8 *)(void *)
+                                        (inst + (u32)ac * 40u + 18u) = 0u;
+                                    st = 0u;
+                                }
+#endif
                                 if (st == 0u || st == 3u || st == 4u) {
                                     g_s3_drain[1]++;
                                     lmacTxFrame((void *)eb2, ac);
