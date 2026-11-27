@@ -4495,6 +4495,8 @@ void s3_eb_rebuild(void)
 {
     extern void s3_eb_reset_counts(void);
     extern void s3_prep_desc_cnt(void);
+    /* §2287 用已验证可写的位置确认本函数真的被执行（之前的 0x50002800 无效）。 */
+    *(volatile u32 *)(void *)0x500016C0u = 0xC0DEu;
     extern int esf_buf_setup(void);
     extern int s3_ets_printf(const char *, ...);
     int sr;
@@ -8033,6 +8035,30 @@ void s3_timer_sweep(void)
         r[12] = (u32)b2;
         r[13] = (u32)c3;
         if (b3 != 0) { r[14] = r[14] + 1u; }
+    }
+#endif
+#ifdef S3_IC_ARG_TEST
+    /* §2286 ★★★★★ **`esf_buf_alloc` 的第一个参数试 `g_ic`。**
+     *
+     * 之前所有测试都传 0（因为 `ieee80211_getmgtframe` 里就是
+     * `movi a10, 0` 之后调 `ic_ebuf_alloc`）。但它可能要求真正的
+     * `ic` 指针；而库内部为什么传 0 也许是因为它另有全局兜底，
+     * 我们环境里那个兜底不成立。直接对比 0 与 `g_ic`。 */
+    if (g_s3_diag[32] >= 30u && (g_s3_diag[32] % 15u) == 0u) {
+        extern unsigned char g_ic[];
+        extern void *ic_ebuf_alloc(u32 a, u32 b, u32 c);
+        typedef void *(*esf_fn)(void *, int);
+        esf_fn ef = (esf_fn)(void *)0x40388170u;
+        void *z3 = ef(0, 3);
+        void *i3 = ef((void *)g_ic, 3);
+        void *c3 = ic_ebuf_alloc((u32)(void *)g_ic, 3u, 32u);
+        volatile u32 *r = (volatile u32 *)(void *)0x50001CD0u;
+        r[0] = r[0] + 1u;
+        r[1] = (u32)z3;
+        r[2] = (u32)i3;
+        r[3] = (u32)c3;
+        if (i3 != 0) { r[4] = r[4] + 1u; }
+        if (c3 != 0) { r[5] = r[5] + 1u; }
     }
 #endif
 #ifdef S3_MACEV_SAMPLE

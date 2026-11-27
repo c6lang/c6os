@@ -47897,3 +47897,61 @@ ic_ebuf_alloc(0, 3, 32) = 0
 - **`ppTxPkt(eb, 1)` 是唯一的入队入口，它对我们的 eb 返回 0；**
 - **库自己的分配入口 `esf_buf_alloc(0,2/3)` 也返回 0；**
 - **描述符外部状态正常 ⇒ 拒绝发生在库内部不可见的状态里。**
+
+---
+
+## §2286 ★★★★★★ 用 GDB 直接反汇编 ROM —— 把 `ic_ebuf_alloc` 挖到最底层
+
+**关键手段：ROM 代码虽然不在 ELF 里，但 GDB 可以从**目标活内存**读出来
+（`x/Ni <addr>`）。这终于让"黑盒"变透明了。**
+
+**调用链一共四层间接：**
+
+```
+0x40005ad8  ic_ebuf_alloc（跳板）
+              l32r a9,[0x40005ad4] → 0x400398a4;  jx a9
+   ↓
+0x400398a4  l32r a8,[0x3fcef944]      ; 全局指针
+            l32i a8,[a8]              ; = 0x3fcc69d8
+            l32i a8,[a8 + 0x188]      ; = 0x4003edbc（函数指针）
+            callx8 a8
+   ↓
+0x4003edbc  按 type 分支：
+              a5 = 1 << type
+              if (a5 & 0x19c) != 0 → 0x4003ee10   ; **type 3 走这条**
+              if (a5 & 0x660) == 0 → 0x4003ee00
+   ↓  (type 3)
+0x4003ee10  l32r a5,[0x3fcef944];  j 0x4003ee87
+0x4003ee87  a10 = *(0x3fcef92c)        ; **描述符基址 = 0x3fcbb4dc = g_eb_list_desc ✓**
+            a10 += type*20             ; type 3 → 0x3fcbb518 = desc3 ✓
+            callx8 *(0x3fcc69d8 + 0x18c)   ; = 0x4003ebf8
+   ↓
+0x4003ebf8  真正的分配器（与 RAM 里的 esf_buf_alloc_dynamic 逻辑一致）：
+              l16ui a5, a2, 16      ; limit
+              beqz  a5, → 失败      ; **limit == 0 ⇒ 返回 NULL**
+              lock(g_wifi_global_lock)
+              l16ui a9, a2, 14      ; used
+              l16ui a8, a2, 16      ; limit
+              bltu  a9, a8, 正常分配 ; **used < limit**
+```
+
+**所有外部可见的量都已核对正确：**
+
+| 量 | 实测 | 判定 |
+|---|---|---|
+| `*(0x3fcef944)` | `0x3fcc69d8` | ✅ 有效 |
+| `*(0x3fcef944)+0x188` | `0x4003edbc` | ✅ ROM 函数 |
+| `*(0x3fcef92c)`（描述符基址） | `0x3fcbb4dc` | ✅ == `g_eb_list_desc` |
+| `*(0x3fcc69d8+0x18c)`（分配器） | `0x4003ebf8` | ✅ ROM 函数 |
+| type 3 的描述符地址 | `0x3fcbb518` = desc3 | ✅ |
+| desc3 的 `limit`(+16) | 32 | ✅ 非 0 |
+| desc3 的 `used`(+14) | 4 | ✅ < 32 |
+
+**⇒ 每一个参数都对，但 `ic_ebuf_alloc` 仍返回 0。**
+
+**⇒ 唯一剩下的可能是：**在我们探测的那一刻**
+（`g_s3_diag[32]` = 30/45/60…），`limit` 还是 0，
+因为把上限填好的 `s3_eb_rebuild()` 要到**扫描之后**（`g_s3_diag[32] ≈ 50`）才执行。**
+
+**⇒ 下一步：把 `s3_eb_rebuild()` 的调用时机**提前到扫描之前**，
+或者直接在扫描期间每轮补一次上限（而不是重建池子）。**
