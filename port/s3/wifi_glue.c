@@ -7236,57 +7236,6 @@ void s3_timer_sweep(void)
                         (*(volatile u32 *)(void *)0x3FCEF93Cu + 49u) = 0xFFu;
                 }
 #endif
-#ifdef S3_DRAIN_ACQ
-                /* §2110 ★★★★★ **把 AC 队列里的帧真正交给 MAC。**
-                 * 由 §2107 得到的确切结构（真板实测）：
-                 *   pTxRx(0x3fcbb120) + ac*48 + 32 = **队头 eb**
-                 *   pTxRx(0x3fcbb120) + ac*48 + 36 = **队尾链接字**（= 最后一个 eb+40）
-                 *   空表时 +36 指回 +32（哨兵），`*(pTxRx+ac*48+32) == 0`
-                 * 真板实测 ac0：+32 = 0x3fcd0594（一个真实 eb）、
-                 *                +36 = 0x3fcd05bc（= eb+40）
-                 * ⇒ 帧就停在这里没人取。这里按 ac 顺序取头、推进队头、
-                 *   然后调库的 `lmacTxFrame(eb, ac)` —— 它会走到
-                 *   `hal_mac_txq_enable`(0x40381654) 往
-                 *   `0x60033D00 + (0xc0067a0-q)*8` 写 `0xC0000000`。 */
-                {
-                    extern void lmacTxFrame(void *eb, int q);
-                    volatile u32 *tq = (volatile u32 *)(void *)
-                        *(volatile u32 *)(void *)0x3FCEF954u;
-                    int ac;
-                    for (ac = 0; ac < 4; ac++) {
-                        volatile u32 *h = (volatile u32 *)(void *)
-                            ((volatile char *)tq + ac * 48 + 32);
-                        volatile u32 *t = (volatile u32 *)(void *)
-                            ((volatile char *)tq + ac * 48 + 36);
-                        u32 eb2 = *h;
-                        if (eb2 != 0u) {
-                            extern volatile u32 g_s3_drain[4];
-                            g_s3_drain[0]++;
-                            g_s3_drain[2] = (u32)ac;
-                            g_s3_drain[3] = eb2;
-                            *h = *(volatile u32 *)(void *)(eb2 + 40u);
-                            if (*h == 0u) *t = (u32)h;
-#ifdef S3_TX_BIT16
-                            /* §2141 实验：`lmacTxFrame` 开头
-                             *   `a7 = *(eb+44); a8 = *a7; bbci a8,16 → 跳过整段发送`
-                             * bit16 为 0 就直接走"废弃"分支。这里强制置上，
-                             * 看 `0x60033a00`（PLCP 区）会不会变成非 0。 */
-                            {
-                                u32 lm = *(volatile u32 *)(void *)(eb2 + 44u);
-                                g_s3_drain[2] = lm;
-                                if (lm >= 0x3f000000u && lm < 0x40000000u) {
-                                    volatile u32 *fl = (volatile u32 *)(void *)lm;
-                                    g_s3_drain[3] = *fl;
-                                    *fl = *fl | 0x10000u;
-                                }
-                            }
-#endif
-                            g_s3_drain[1]++;
-                            lmacTxFrame((void *)eb2, ac);
-                        }
-                    }
-                }
-#endif
 #ifdef S3_CNX_FROM_FLASH
                 /* §2106 ★★★★★ **从 flash 里直接驱动库自己的 connect 流程。**
                  * `S3_CNX_DIRECT` 走不通 —— 它所在的 IRAM 函数会
@@ -7431,6 +7380,87 @@ void s3_timer_sweep(void)
                 }
 #endif
             }
+#ifdef S3_DRAIN_ACQ
+                /* §2110 ★★★★★ **把 AC 队列里的帧真正交给 MAC。**
+                 * 由 §2107 得到的确切结构（真板实测）：
+                 *   pTxRx(0x3fcbb120) + ac*48 + 32 = **队头 eb**
+                 *   pTxRx(0x3fcbb120) + ac*48 + 36 = **队尾链接字**（= 最后一个 eb+40）
+                 *   空表时 +36 指回 +32（哨兵），`*(pTxRx+ac*48+32) == 0`
+                 * 真板实测 ac0：+32 = 0x3fcd0594（一个真实 eb）、
+                 *                +36 = 0x3fcd05bc（= eb+40）
+                 * ⇒ 帧就停在这里没人取。这里按 ac 顺序取头、推进队头、
+                 *   然后调库的 `lmacTxFrame(eb, ac)` —— 它会走到
+                 *   `hal_mac_txq_enable`(0x40381654) 往
+                 *   `0x60033D00 + (0xc0067a0-q)*8` 写 `0xC0000000`。 */
+                {
+                    extern void lmacTxFrame(void *eb, int q);
+                    extern volatile u32 g_s3_drain[6];
+                    volatile u32 *tq = (volatile u32 *)(void *)
+                        *(volatile u32 *)(void *)0x3FCEF954u;
+                    int ac;
+                    /* §2143 [4] = 排空代码执行次数（用来区分"代码没跑"和"队列一直空"）
+                     *      [5] = 最近一次 ac0 队头（0 = 空） */
+                    g_s3_drain[4] = g_s3_drain[4] + 1u;
+                    if (tq >= (volatile u32 *)(void *)0x3f000000u &&
+                        tq < (volatile u32 *)(void *)0x40000000u) {
+                        g_s3_drain[5] = *(volatile u32 *)(void *)
+                            ((volatile char *)tq + 32);
+                    }
+                    for (ac = 0; ac < 4; ac++) {
+                        volatile u32 *h = (volatile u32 *)(void *)
+                            ((volatile char *)tq + ac * 48 + 32);
+                        volatile u32 *t = (volatile u32 *)(void *)
+                            ((volatile char *)tq + ac * 48 + 36);
+                        u32 eb2 = *h;
+                        if (eb2 != 0u) {
+                            g_s3_drain[0]++;
+                            g_s3_drain[2] = (u32)ac;
+                            g_s3_drain[3] = eb2;
+                            *h = *(volatile u32 *)(void *)(eb2 + 40u);
+                            if (*h == 0u) *t = (u32)h;
+#ifdef S3_TX_BIT16
+                            /* §2141 实验：`lmacTxFrame` 开头
+                             *   `a7 = *(eb+44); a8 = *a7; bbci a8,16 → 跳过整段发送`
+                             * bit16 为 0 就直接走"废弃"分支。这里强制置上，
+                             * 看 `0x60033a00`（PLCP 区）会不会变成非 0。 */
+                            {
+                                u32 lm = *(volatile u32 *)(void *)(eb2 + 44u);
+                                g_s3_drain[2] = lm;
+                                if (lm >= 0x3f000000u && lm < 0x40000000u) {
+                                    volatile u32 *fl = (volatile u32 *)(void *)lm;
+                                    g_s3_drain[3] = *fl;
+                                    *fl = *fl | 0x10000u;
+                                }
+                            }
+#endif
+                            /* §2144 ★★★★★ **必须先校验 AC 状态字节，否则库会自旋死。**
+                             * `lmacTxFrame` 反汇编：
+                             *   a5 = *(u32*)0x3ff1ee58      ; our_instances_ptr
+                             *   a6 = ac*4 ; a4 = ac        ; a9 = (a6+a4)*8 + a5
+                             *                                = a5 + ac*40
+                             *   a10 = *(u8*)(a9+18)         ; ★ AC 状态
+                             *   bltui (a10-3),2 → 正常      ; 合法值 3、4
+                             *   beqz a10        → 正常      ; 合法值 0
+                             *   否则 wifi_log 后 **j self 死循环**
+                             * 真板实测：不校验直接调，日志停在第 286 行、
+                             * `[v1]wifi|? ? 0` 之后无限自旋。 */
+                            {
+                                u32 inst = *(volatile u32 *)(void *)0x3ff1ee58u;
+                                u32 st = 0xFFu;
+                                if (inst >= 0x3f000000u && inst < 0x40000000u) {
+                                    st = (u32)*(volatile u8 *)(void *)
+                                        (inst + (u32)ac * 40u + 18u);
+                                }
+                                g_s3_drain[2] = st;
+                                if (st == 0u || st == 3u || st == 4u) {
+                                    g_s3_drain[1]++;
+                                    lmacTxFrame((void *)eb2, ac);
+                                }
+                            }
+                        }
+                    }
+                }
+#endif
         }
     }
 #endif
@@ -9709,7 +9739,7 @@ volatile u32 g_s3_txr[4] = { 0u, 0u, 0u, 0u };
 /* §2137 AC 队列排空计数：
  *   [0] = 扫到 head!=0 的次数      [1] = 实际调用 lmacTxFrame 的次数
  *   [2] = 最后一次的 ac            [3] = 最后一次的 eb */
-volatile u32 g_s3_drain[4] = { 0u, 0u, 0u, 0u };
+volatile u32 g_s3_drain[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
 volatile u32 g_s3_txarg = 0u;
 __attribute__((section(".flash.text")))
 /* §1946 ★★★★★ 原来这里是 `void` —— **这是 TX 全线卡死的根因**。
