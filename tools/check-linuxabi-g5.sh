@@ -102,6 +102,7 @@ fi
 "$QEMU_BIN" \
     -accel kvm -cpu host -m "$G5_MEM" \
     -cdrom "$ISO" -boot d \
+    -drive format=raw,file=build/x86/alpine/data.img,if=ide \
     -fw_cfg "name=opt/c6rootfs,file=$ROOTFS" \
     -vga std -display none \
     -monitor "unix:$MON,server,nowait" \

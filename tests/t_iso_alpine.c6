@@ -169,7 +169,7 @@ static const char kScript[] =
     "--input=/dev/input/event0 --width=800 --height=600 & "
     "sleep 2; "
     "echo g5-compositor-up; "
-    "/usr/lib/chromium/chromium --ozone-platform=wayland --no-sandbox "
+    "/usr/lib/chromium/chromium --ozone-platform=wayland --no-sandbox --single-process --in-process-gpu --no-zygote "
     "--disable-gpu --disable-dev-shm-usage --disable-breakpad "
     "--disable-crash-reporter --no-first-run --no-default-browser-check "
     "--user-data-dir=/tmp/chrome --disk-cache-dir=/tmp/chrome/cache "
