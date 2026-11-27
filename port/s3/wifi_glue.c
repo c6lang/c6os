@@ -7266,6 +7266,21 @@ void s3_timer_sweep(void)
                             g_s3_drain[3] = eb2;
                             *h = *(volatile u32 *)(void *)(eb2 + 40u);
                             if (*h == 0u) *t = (u32)h;
+#ifdef S3_TX_BIT16
+                            /* §2141 实验：`lmacTxFrame` 开头
+                             *   `a7 = *(eb+44); a8 = *a7; bbci a8,16 → 跳过整段发送`
+                             * bit16 为 0 就直接走"废弃"分支。这里强制置上，
+                             * 看 `0x60033a00`（PLCP 区）会不会变成非 0。 */
+                            {
+                                u32 lm = *(volatile u32 *)(void *)(eb2 + 44u);
+                                g_s3_drain[2] = lm;
+                                if (lm >= 0x3f000000u && lm < 0x40000000u) {
+                                    volatile u32 *fl = (volatile u32 *)(void *)lm;
+                                    g_s3_drain[3] = *fl;
+                                    *fl = *fl | 0x10000u;
+                                }
+                            }
+#endif
                             g_s3_drain[1]++;
                             lmacTxFrame((void *)eb2, ac);
                         }
