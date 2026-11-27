@@ -42152,3 +42152,74 @@ RTC 0x500003C8：真板读回 **0x00000606** ⇒ home=6、current=6 ✓。
 `ic->ic_rxbuf_num` 这类"垃圾字段"在 init 后强制写成正常值（0/8）。
 只要 eb 池建起来，库的发帧链（§2024 已证入口可用）就活了，
 整个连接状态机（auth→assoc→4-way）就都由库自己跑。
+
+### §2029–2041 ★★★★★ **第一次"看见"收到的帧；TX 才是真正的死点**
+
+#### §2029 把缓冲数降到最小，修掉了 init 期的垃圾值
+`static_rx 10->4 / dynamic_rx 32->8 / static_tx 8->4 / dynamic_tx 32->8 /
+rx_mgmt 5->2`。真板日志里 init 期的
+`Init data frame dynamic rx buffer num: 1157657381`（0x45030C65 垃圾）
+**变成了 0** ⇒ 这些字段的偏移是对的，之前是数量太大把堆挤爆后读到残值。
+
+#### §2030–2033 ★ **端口自己的 RX 帧扫描器（第一次能看见 802.11 帧）**
+`port/s3/wifi_glue.c: s3_rx_scan_mgmt()`（`.flash.text`）。
+- 环描述符（§1808 已实证）：步长 **12** 字节，`+4` = buffer 指针，
+  `+8` = next（== 自身+12）。
+- **帧在 buffer 里的偏移是 +0x30**：真板 GDB dump 逐字节解析确认 ——
+  `fc=0x0080 / addr1=ff:ff:.. / bssid=38:16:72:df:f3:7a /
+  beacon interval=100 / SSID IE = "410"`，全部对得上。
+- 为稳妥仍按**字节滑动**搜索：`(fc0 & 0x0C)==0`（管理帧）
+  且 `addr1 == 本机 MAC cc:8d:a2:ec:99:c4`。
+
+**RTC 槽位全被占了**（0x50000380 是 `s3_ioctl_diag`/`s3_drive_connect` 的计数器，
+0x50000204 起是 OSI 调用环），而**加 32 字节 .bss 就 `S3 BSS/stack collision`**
+（`https` 目标的 `_stack_top=0x3FCD9500`，`_stack_limit=_bss_end+0x800`）。
+⇒ 结果借用 WiFi 堆尾部预留区（WPA 回调表只用前 12 字节）：
+`g_wifi_heap_mem + sizeof - 128 + 16`，并把堆从 14336 缩到 14320 腾出 .bss。
+
+#### §2033–2035 ★★★★★ **真板实测：一帧发给我们的都没有**
+```
+[0] 扫描器调用 = 100 次     [7] 看到的信标 = 0x190 (400 个)
+[1] 发给我们的管理帧 = 0    [6] 环基址 = 0x3fcc9a20（有效）
+```
+**扫描器是有效的（400 个信标），但整场没有一帧是发给我们的**
+⇒ 我们的 AUTH 帧**从来没上过空**。（`ppTxPkt` 只是入队。）
+
+#### §2035 ★ 又一个"从来没执行过"
+`[wifi] connect=0` 之后紧接的 `(void)s3_wifi_scan()` 会让库走到
+`esf_buf_setup_static: alloc eb fail` 然后**再也不返回**，所以前面所有版本里
+放在它后面的 `cnx_connect_next_ap()` 和发送块**一次都没执行过**。
+
+#### §2036 ★★★★★ **WiFi 堆分配器碎片化（已修）**
+`osi_free` 原来只把 `used` 清零，**从不合并空闲块**，而 `osi_malloc` 是
+首次适配 + 切分 ⇒ 跑一会儿就碎到连 132 字节都分不出来：
+真板日志 `[heap] 分配失败 n=132` 就紧挨在 `m f auth` 之前。
+已加**向后合并**（`wh_merge`，放 `.flash.text`，因为 `osi_free` 在 IRAM，
+内联会溢出 40 字节；必须 `noinline`，否则编译器把它内联回去）。
+合并后 `[heap] 分配失败` **消失**。
+
+#### §2037–2039 ★ `getmgtframe` 的对照实验（同一位置、连续调用）
+```
+[cone] r=32              roundup2(30,4)      ← 正确
+[cone] r=1070396512      ic_ebuf_alloc(0,3,32) ← 成功 (0x3FCD1AE0)
+[cone] r=0               ieee80211_getmgtframe(&o,24,6) ← 失败
+```
+交换顺序后 `getmgtframe` 仍然失败、`ic_ebuf_alloc` 仍成功
+⇒ **不是池耗尽**，是库内部那条调用链上的状态差异。
+
+#### §2040–2041 `--wrap=ieee80211_getmgtframe` 失败
+反汇编（**0x4202feb8**，注意符号会漂）证明它只是
+`roundup2(headroom+len,4)` → 按大小选 type(2/3/4) → `ic_ebuf_alloc(0,type,sz)`
+→ 写 `*frm` 和 `*(u16*)(eb+22)`。
+用 `--wrap` 换成端口实现（或纯代理到 `__real_`）后，**进程在 `connect=0`
+之后立刻死掉**（815->805 行），且 `--real` 版读回
+`getmgtframe` 最后一次返回 **0x3fccf14a（非空，6 次调用）** ——
+说明库内部调用它是**会成功**的，`--wrap` 本身把流程搞坏了。**已撤销**。
+
+#### §2042 ★ 下一步的靶心：TX 从未真正发射
+- `[tx] tx=6 ret=1`：`ppTxPkt` 返回 **1 = true = 入队成功**（不是失败）。
+- `[swp] ev=b`：累计 MAC 事件只有 bit0/1/3（RX 侧），**从来没有 TX 事件**。
+- 端口从未调用 `lmacProcessTxStartData` / `hal_mac_tx_set_ppdu`。
+
+⇒ 帧只是进了队列，MAC 从来没有被启动去发射。下一轮要么补上 TX 启动调用，
+要么查 `ppTxPkt` 之后为什么没有 MAC TX 事件。

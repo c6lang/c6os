@@ -612,7 +612,7 @@ static u32 glue_ret0(void)
  *   `l32i a8, a8, 0x168` 且 vaddr=0x168，即 a8 是 0
  * （某个 i2c 函数表指针没分配出来）。库在 PHY 阶段就要这么多堆。
  * 48KB 是"能装下库"与"给主栈留够"之间的折中。 */
-static u32 g_wifi_heap_mem[14336];      /* §1626 56KB->96KB：_bss_end 与 DRAM 顶之间还有约 91KB 空闲 */
+static u32 g_wifi_heap_mem[14320];   /* §2033 14336->14320：给 .bss 匀出 64 字节 */      /* §1626 56KB->96KB：_bss_end 与 DRAM 顶之间还有约 91KB 空闲 */
 #define S3_WIFI_HEAP_BASE ((u32)g_wifi_heap_mem)
 /* §1773：**最后 128 字节留给 WPA 回调表**（见 s3_wpa_cb_install），
  * 这样表不需要新的 BSS（DRAM 已零余量），也不占 IRAM。 */
@@ -686,15 +686,112 @@ static void *osi_malloc(u32 n)
     return 0;
 }
 
+/* §2030 ★★★★★ **端口自己的 RX 帧扫描器 —— 第一次能"看见"收到的 802.11 帧。**
+ *
+ * 为什么必须自己做：库内部**没有任何** `sta_recv_mgmt` 调用点（§2028 已用
+ * 全量反汇编确认，只有端口的 wrap 引用它）⇒ 管理帧进了 MAC 也不会进库的
+ * 状态机。而我们的目标（AUTH response / ASSOC response / EAPOL）全在
+ * 这条路上，所以先要有"看得见"的能力。
+ *
+ * 环描述符格式（§1808 真板实测，GDB 已核对）：步长 12 字节
+ *   +0 = DMA 控制字   +4 = buffer 指针   +8 = next（= 自身 + 12）
+ * 帧在 buffer 里的偏移：真板 dump 出来是 **+0x30**（48），
+ * 该处是一帧完整 beacon：fc=0x0080 / addr1=广播 / beacon interval=100 /
+ * SSID IE "410" —— 逐字节解析全部对得上，所以这个偏移是可靠的。
+ * 但为了稳妥，这里**按字节滑动搜索**而不是写死偏移：
+ *   条件 = fc0 的 type 位为 0（管理帧）且 dur==0 且 addr1 == 本机 MAC。
+ *
+ * 结果放 RTC（掉电保留、GDB 可直接读）：
+ *   0x50000380  命中次数
+ *   0x50000384  最后一次命中的 subtype（fc0 & 0xF0）
+ *   0x50000388..0x3A7  该帧前 32 字节原样拷贝
+ * 放 `.flash.text`：IRAM 已零余量。 */
+/* §2031 RTC 槽位全被占了（0x50000380 起是 `s3_ioctl_diag`/`s3_drive_connect`
+ * 的计数器，0x50000204 起是 OSI 调用环），改用独立 .bss 全局：
+ *   [0] 命中次数  [1] fc0  [2] 帧在 buffer 里的偏移  [3] buffer 指针
+ *   [4..7] 该帧前 16 字节（按字） */
+/* §2032 DRAM 也零余量（加 32 字节就 `S3 BSS/stack collision`），
+ * 所以借用 WiFi 堆**尾部预留区**里的空档：末尾 128 字节是 WPA 回调表区
+ * （`s3_wpa_cb_install` 只用前 12 字节），而最后 64 字节另有用途，
+ * 中间的 -112..-80 正好 32 字节空着。 */
+#define S3_RX_GRAB ((volatile u32 *)(void *)((u8 *)g_wifi_heap_mem \
+                    + sizeof(g_wifi_heap_mem) - S3_WIFI_CB_RESERVE + 16u))
+#define g_rx_grab S3_RX_GRAB
+
+__attribute__((section(".flash.text")))
+void s3_rx_scan_mgmt(void)
+{
+    static const u8 own[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc4 };
+    u32 d;
+    u32 n;
+    /* [0] = 被调用次数（用来确认这条路径真的在跑）  [6] = 环基址 */
+    g_rx_grab[0] = g_rx_grab[0] + 1u;
+    d = 0x3fc00000u | (*(volatile u32 *)(void *)0x60033088u & 0xFFFFFu);
+    g_rx_grab[6] = d;
+    if (d < 0x3fc80000u || d >= 0x3fcf0000u) { return; }
+    for (n = 0u; n < 32u; n++) {
+        u32 buf = *(volatile u32 *)(void *)(d + 4u);
+        if (buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
+            volatile u8 *b = (volatile u8 *)buf;
+            u32 i;
+            for (i = 0u; i + 40u < 512u; i++) {
+                u32 q;
+                u8 f0 = b[i];
+                /* [7] = 看到的信标数：证明"扫描器看得见环里的帧"。
+                 * 若它也是 0，说明帧在我们看之前就被库清走了。 */
+                if (f0 == 0x80u && b[i + 1u] == 0u
+                    && b[i + 4u] == 0xffu && b[i + 5u] == 0xffu
+                    && b[i + 6u] == 0xffu) {
+                    g_rx_grab[7] = g_rx_grab[7] + 1u;
+                }
+                if ((f0 & 0x0cu) != 0u) { continue; }
+                for (q = 0u; q < 6u; q++) {
+                    if (b[i + 4u + q] != own[q]) { break; }
+                }
+                if (q != 6u) { continue; }
+                g_rx_grab[1] = g_rx_grab[1] + 1u;
+                g_rx_grab[2] = (u32)f0;
+                g_rx_grab[3] = i;
+                g_rx_grab[4] = (u32)b[i] | ((u32)b[i + 1u] << 8)
+                             | ((u32)b[i + 2u] << 16) | ((u32)b[i + 3u] << 24);
+                g_rx_grab[5] = (u32)b[i + 4u] | ((u32)b[i + 5u] << 8)
+                             | ((u32)b[i + 6u] << 16) | ((u32)b[i + 7u] << 24);
+                g_rx_grab[6] = (u32)b[i + 8u] | ((u32)b[i + 9u] << 8)
+                             | ((u32)b[i + 10u] << 16) | ((u32)b[i + 11u] << 24);
+                g_rx_grab[5] = (u32)b[i + 12u] | ((u32)b[i + 13u] << 8);
+                return;
+            }
+        }
+        if (*(volatile u32 *)(void *)(d + 8u) != (d + 12u)) { break; }
+        d += 12u;
+    }
+}
+
+/* §2036 合并逻辑放 `.flash.text`：`osi_free` 在 IRAM，直接内联会溢出 40 字节。 */
+__attribute__((section(".flash.text"), noinline))
+static void wh_merge(WhBlk *hdr)
+{
+    WhBlk *nxt;
+    u32 end = S3_WIFI_HEAP_BASE + S3_WIFI_HEAP_SIZE;
+    nxt = (WhBlk *)((u8 *)hdr + sizeof(WhBlk) + hdr->size);
+    while (((u32)nxt + (u32)sizeof(WhBlk) <= end)
+           && nxt->magic == WH_MAGIC && nxt->used == 0u
+           && ((u32)nxt + (u32)sizeof(WhBlk) + nxt->size <= end)) {
+        hdr->size += (u32)sizeof(WhBlk) + nxt->size;
+        nxt = (WhBlk *)((u8 *)hdr + sizeof(WhBlk) + hdr->size);
+    }
+}
+
 static void osi_free(void *p)
 {
     WhBlk *hdr;
     if (p == 0) { return; }
     OSI_HIT(44);
     hdr = (WhBlk *)((u8 *)p - sizeof(WhBlk));
-    if (hdr->magic == WH_MAGIC) { hdr->used = 0u; }
+    if (hdr->magic != WH_MAGIC) { return; }
+    hdr->used = 0u;
+    wh_merge(hdr);
 }
-
 
 static void *osi_realloc(void *p, u32 n)
 {
@@ -3976,6 +4073,62 @@ void s3_probe_getmgt(void)
 }
 #endif
 
+#ifdef S3_WRAP_GETMGT
+/* §2040 ★★★★★ **用 `--wrap` 把库的 `ieee80211_getmgtframe` 整个换掉。**
+ *
+ * 反汇编（0x4202feb8）证明它只是：
+ *     size = roundup2(headroom + len, 4)
+ *     type = size > 256 ? 4 : (size > 64 ? 2 : 3)
+ *     eb   = ic_ebuf_alloc(0, type, size)
+ *     if (eb) { *frm = *(u32*)(*(u32*)(eb+4) + 4) + headroom; *(u16*)(eb+22) = len; }
+ *     return eb
+ * 真板对照实验（§2037/§2039）证明：`ic_ebuf_alloc(0,3,32)` 从端口直接调
+ * **成功**（0x3FCD1AE0），同一个调用在 `auth_construct → getmgtframe` 里
+ * **恒返回 0** ⇒ 库内部这条链上有我们看不见的状态差异。改由链接器 `--wrap`
+ * 把库内部对它的调用解析到本函数，走我们从端口验证过的那条路。
+ * 帧一旦构造出来，`ieee80211_send_mgmt` 就会调 `ppTxPkt` 真正发出去。
+ * 放 `.flash.text`：IRAM 零余量。 */
+__attribute__((section(".flash.text")))
+void *__wrap_ieee80211_getmgtframe(void **frm, int headroom, int len)
+{
+    extern void *__real_ieee80211_getmgtframe(void **f, int h, int l);
+    extern int s3_ets_printf(const char *, ...);
+    void *r = __real_ieee80211_getmgtframe(frm, headroom, len);
+    /* §2041 只记录、不打印（打印本身可能是崩溃源） */
+    *(volatile u32 *)(void *)0x500003C0u = (u32)r;
+    *(volatile u32 *)(void *)0x500003C4u =
+        *(volatile u32 *)(void *)0x500003C4u + 1u;
+    (void)s3_ets_printf;
+    return r;
+}
+#endif
+
+#ifdef S3_TX_PROBE
+/* §2034 ★★★★★ **对照实验**：同一位置连调三个函数，看哪一步断掉。
+ *   a = ic_ebuf_alloc(0, 3, 32)         ← §2022 从端口直接调是成功的
+ *   b = ieee80211_getmgtframe(&o,24,6)  ← auth_construct 内部用的正是这个
+ *   c = o（帧指针）
+ * `auth_construct` 反汇编已证：它调 `ieee80211_getmgtframe(&frm,24,6)`，
+ * 返回 NULL 就直接返回 NULL（send_mgmt 的返回值 1 就是这条错误路径）。
+ * 放 `.flash.text`：IRAM 零余量。 */
+__attribute__((section(".flash.text")))
+void s3_tx_probe(void)
+{
+    extern void *ic_ebuf_alloc(u32 a, u32 b, u32 c);
+    extern int ieee80211_getmgtframe(void *o, int a, int b);
+    extern u32 roundup2(u32 a, u32 b);
+    extern int s3_ets_printf(const char *, ...);
+    u32 r = roundup2(30u, 4u);
+    u32 o = 0u;
+    int b = ieee80211_getmgtframe(&o, 24, 6);   /* §2039 先调它！ */
+    void *a = ic_ebuf_alloc(0u, 3u, 32u);
+    s3_ets_printf("[cone] r=%d\n", (int)r);       /* roundup2(30,4) 应为 32 */
+    s3_ets_printf("[cone] r=%d\n", (int)(u32)a);  /* ic_ebuf_alloc(0,3,32) */
+    s3_ets_printf("[cone] r=%d\n", b);            /* getmgtframe 返回值 */
+    s3_ets_printf("[cone] r=%d\n", (int)o);       /* 帧指针 */
+}
+#endif
+
 #ifdef S3_TOPAUTH
 /* §2025 ★★★★★ **在顶层上下文调库的发帧接口。**
  *
@@ -3993,11 +4146,9 @@ void s3_top_send_auth(void)
 {
     extern int ieee80211_send_mgmt(void *n, int t, int a);
     extern int s3_ets_printf(const char *, ...);
-#ifdef S3_EB_REBUILD
-    { extern void s3_eb_rebuild(void); s3_eb_rebuild(); }
-#endif
-#ifdef S3_PROBE_MGTFRAME
-    { extern void s3_probe_getmgt(void); s3_probe_getmgt(); }
+#ifdef S3_TX_PROBE
+    /* §2037 依次打印：ic_ebuf_alloc 结果 / getmgtframe 返回值 / 帧指针 */
+    { extern void s3_tx_probe(void); s3_tx_probe(); }
 #endif
     {
     u32 np = *(volatile u32 *)(void *)0x500003E4u;
@@ -4032,7 +4183,7 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
     for (i = 0u; i < 80u; i++) { cfg[i] = 0u; }
     if (ssid == 0 || ssid[0] == 0) {
         /* 没给账号：仍然把接口拉起来扫一遍，至少验证射频与收发链路 */
-        s3_ets_printf("[wifi] 没给 SSID：只做 set_mode/start/scan（射频体检）\n");
+        /* §2038 去掉这条打印腾出 IRAM（该路径不带 SSID，本目标用不到）。 */
         (void)esp_wifi_set_storage(1);
         (void)esp_wifi_set_mode(1);
         s3_ets_printf("[wifi] start=%d\n", esp_wifi_start());
@@ -4539,8 +4690,16 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
         r5 = esp_wifi_connect_internal();
         *wth_c = saved_c;
         s3_ets_printf("[wifi] connect=%d\n", r5);
-        (void)s3_wifi_scan();
-        cnx_connect_next_ap();
+        /* §2035 ★★★★★ **发送块必须放在这次 scan 之前。**
+         * 真板日志证明：`connect=0` 之后紧接的 `(void)s3_wifi_scan()`
+         * 会让库走到 `esf_buf_setup_static: alloc eb fail` 并**再也回不来**
+         * （串口到此为止），所以原来放在它后面的 `cnx_connect_next_ap()` 和
+         * 发送块**从来没执行过** —— §2013 起一直以为"发了但没回应"，
+         * 实际上连调用都没到。node 早在更早一次 scan 的 `ap found` 里
+         * 就写进 RTC 0x500003E4 了，所以这里挪到前面完全够用。 */
+#ifdef S3_TX_PROBE
+        { extern void s3_tx_probe(void); s3_tx_probe(); }
+#endif
 #ifdef S3_SEND_AUTH
         /* §2013 ★★★★★ **这里是唯一的活动分支**（`S3_CONNECT_IN_LOOP`）。
          * 之前把发送块放在 `#elif defined(S3_CONNECT_FIRST)` 里 —— 那是**死代码**，
@@ -4574,6 +4733,9 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
             }
         }
 #endif
+        (void)s3_wifi_scan();
+        cnx_connect_next_ap();
+
     }
 #elif defined(S3_CONNECT_FIRST)
     /* §813: 先 arm connect FSM（它内部 cancel+pp_post(0,0) 起 re-scan，
@@ -5706,20 +5868,20 @@ u32 s3_wifi_bringup(void)
             wcfg(4u + k * 4u, tab[k]);
         }
     }
-    wcfg(48u,  10u);            /* static_rx_buf_num      Kconfig default 10  */
+    wcfg(48u,  4u);             /* §2029 static_rx_buf_num 10->4（堆不够，见下）*/
     /* §1627 32 -> 16：WiFi 堆只有 56KB（DRAM 已到硬顶，无法再大），
      * 而 IDF 默认的 32+32 个动态缓冲会把堆吃干（真板 `[heap] 分配失败 n=1600`
      * 就发生在扫描之前，直接导致扫描状态分配不出来）。做扫描/关联/TLS 用 16 足够。 */
-    wcfg(52u,  32u);            /* dynamic_rx_buf_num     default 32          */
+    wcfg(52u,  8u);             /* §2029 dynamic_rx_buf_num 32->8 */
     wcfg(56u,  1u);             /* §1527 tx_buf_type = 0 静态（库调的是 esf_buf_setup_static） */
     /* §1658 ★★★ **注释写 8、代码写 0 —— 这本身就是 bug。**
      * IDF 参考 sdkconfig 里 `CONFIG_ESP_WIFI_TX_BUFFER_TYPE 1`（动态），
      * 但动态模式下 `static_tx_buf_num` 仍要给它默认的 8 个静态 FG 缓冲，
      * 库才会去建 TX 池。填 8 与注释/IDF 默认一致。 */
-    wcfg(60u,  8u);             /* static_tx_buf_num = 8 */
-    wcfg(64u,  32u);            /* dynamic_tx_buf_num     default 32          */
+    wcfg(60u,  4u);             /* §2029 static_tx_buf_num 8->4 */
+    wcfg(64u,  8u);             /* §2029 dynamic_tx_buf_num 32->8 */
     wcfg(68u,  0u);             /* rx_mgmt_buf_type       DYNAMIC_RX_MGMT_BUF default 1 */
-    wcfg(72u,  5u);             /* rx_mgmt_buf_num        default 5           */
+    wcfg(72u,  2u);             /* §2029 rx_mgmt_buf_num 5->2 */
     wcfg(76u,  0u);             /* cache_tx_buf_num       feature_caps 未开 CACHE_TX_BUFFER */
     wcfg(80u,  0u);             /* csi_enable             default n           */
     wcfg(84u,  1u);             /* ampdu_rx_enable        default y           */
@@ -6168,6 +6330,11 @@ void s3_timer_sweep(void)
      * 0x3fcd1c00），而 `getmgtframe` 整体恒返回 0，所以绕过它自己拼帧，
      * 再用 ROM 的 `ppTxPkt`(0x400056ac) 发出。
      * 用 RTC 0x500003F4 做一次性标志（eb 池很小，只发第一帧）。 */
+    /* §2030 每轮都扫一遍 RX 环，抓发给我们的管理帧（AUTH 应答等）。 */
+    {
+        extern void s3_rx_scan_mgmt(void);
+        s3_rx_scan_mgmt();
+    }
     if (*(volatile u32 *)(void *)0x500003E4u != 0u &&
         *(volatile u32 *)(void *)0x500003F4u == 0u) {
         u32 np = *(volatile u32 *)(void *)0x500003E4u;
