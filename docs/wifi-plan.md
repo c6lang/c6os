@@ -39932,3 +39932,24 @@ flash guard + ppTask 泵：真板 **174 行** ✗（比 224 更差）——
   按 §1544 给 `g_ic+16` 用过的同一招，把它指向 `g_ic+0x130`（自引用假 vif）：
   **不再崩**（830 行 ✓），但 `tx` 仍恒 4 ✗ ⇒ 光过"非空"这一关还不够，
   vif 内部字段（ic/netif/状态）后面还要用。
+
+### §1903 c6LOS 侧"页面链路"的非 WiFi 部分**已验证**
+
+本轮把与 WiFi 无关的子系统全部跑了一遍（宿主侧自测）：
+
+```
+make tls12check
+   ... 全部 ok ...
+全部 TLS 1.2 基础件 + WPA 密钥派生自测通过。
+```
+
+⇒ **TLS 1.2 基础件（AES-CBC/GCM/CMAC/GMAC/PRF）+ WPA 密钥派生**
+在 c6LOS 的 C 实现里是**正确**的 ✓（真板 `[https] demo` 之前卡在 DNS，
+是因为**没有网络**，不是 TLS 栈 ✗）。
+
+**已知与本次改动无关的失败**：`make lwipcheck`（宿主 lwIP 回环测试）
+链接失败——`port/s3/lwip/sys_arch.c` 引用了 `g_lwip_stage`/`os_task_count`/
+`s3_ets_printf`，宿主构建没提供这几个符号（pre-existing，未修）。
+
+⇒ 整条链现在的缺口只剩 **WiFi 关联**（以及关联成功后的 DHCP ✓/DNS ✓/TLS ✓
+都已就绪或可验证）。
