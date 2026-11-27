@@ -990,13 +990,16 @@ u64 lx_fs_statx(u64 dirfd, u64 upath, u64 flags, u64 ustatx)
         u64 ino = *(const u64 *)(ustatx + 8ull);
         u64 size = *(const u64 *)(ustatx + 48ull);
         u32 mode = *(const u32 *)(ustatx + 24ull);
+        /* legacy stat 的 st_nlink 是 u64@16，statx 是 u32@16：必须原样搬过去，
+         * 否则 /proc/<pid>/task 的"2+线程数"语义在 statx 路径上又变回 1。 */
+        u32 nlink = *(const u32 *)(ustatx + 16ull);
         u8 sx[256];
 
         for (i = 0u; i < 256u; i++) { sx[i] = 0u; }
         /* STATX_BASIC_STATS = 0x7ff；VFS 只能可靠提供 mode/size/ino/nlink */
         put32(sx + 0u, 0x7ffu);            /* stx_mask */
         put32(sx + 4u, 4096u);             /* stx_blksize */
-        put32(sx + 16u, 1u);               /* stx_nlink */
+        put32(sx + 16u, nlink);            /* stx_nlink（沿用 legacy stat） */
         sx[20] = 0u; sx[21] = 0u;          /* stx_uid (u16) */
         sx[24] = 0u; sx[25] = 0u;          /* stx_gid (u16) */
         sx[28] = (u8)(mode & 0xffu);       /* stx_mode (u16) */
@@ -1034,12 +1037,14 @@ static int is_at_fdcwd_(u64 dirfd)
 }
 
 static void proc_u32_(u32 v, char *out);
+static u32 proc_fdlink_target_(const char *ap, char *out, u32 cap);
 
 /* proc 虚拟目录 node 区段（定义在后面的 procfs 段；dirfd_base_ 先用）。 */
 #define LX_PROC_PIDDIR_BASE  0x10000u
 #define LX_PROC_NETDIR_BASE  0x20000u
 #define LX_PROC_FDDIR_BASE   0x30000u
 #define LX_PROC_TASKDIR_BASE 0x40000u
+#define LX_PROC_TIDDIR_BASE  0x50000u   /* /proc/<pid>/task/<tid> 目录 */
 
 static int dirfd_base_(u64 dirfd, char *base, u64 cap)
 {
@@ -1107,6 +1112,19 @@ static int dirfd_base_(u64 dirfd, char *base, u64 cap)
             base[n++] = '/';
             for (i = 0u; num[i] != '\0' && n + 1ull < cap; i++) base[n++] = num[i];
             for (i = 0u; sfx[i] != '\0' && n + 1ull < cap; i++) base[n++] = sfx[i];
+        } else if (f->node >= LX_PROC_TIDDIR_BASE && f->node < LX_PROC_TIDDIR_BASE + 0x10000u) {
+            /* 编码只有 tid；tgid 从进程表反查，拼回 proc/<tgid>/task/<tid>。 */
+            u32 tid = (u32)(f->node - LX_PROC_TIDDIR_BASE);
+            LxProc *tp = lx_proc_find(tid);
+            u32 tgid = ((tp != (LxProc *)0) && tp->tgid != 0u) ? tp->tgid : tid;
+            char num[12];
+            const char *sfx = "/task/";
+            proc_u32_(tgid, num);
+            base[n++] = '/';
+            for (i = 0u; num[i] != '\0' && n + 1ull < cap; i++) base[n++] = num[i];
+            for (i = 0u; sfx[i] != '\0' && n + 1ull < cap; i++) base[n++] = sfx[i];
+            proc_u32_(tid, num);
+            for (i = 0u; num[i] != '\0' && n + 1ull < cap; i++) base[n++] = num[i];
         } else if (f->node >= LX_PROC_FDDIR_BASE && f->node < LX_PROC_FDDIR_BASE + 0x10000u) {
             u32 pid = (u32)(f->node - LX_PROC_FDDIR_BASE);
             char num[12];
@@ -1267,20 +1285,51 @@ static u64 pts_node_(const char *s)
  * 每个 proc 文件对应一个 id，内容在首次访问时一次性生成到内核堆缓冲，
  * 之后 open/read/pread/stat/getdents 都走同一套 fd 机制（kind=LX_FD_PROC）。
  * 内容常驻（条目数固定、总量 < 4KB），不需要 fd close hook，也不占 VFS 文件槽。 */
-#define PROC_BUF_MAX 32768u
+/* 新增 proc 文件的 id（公共头 linux_proc.h 本轮不动，只在本文件内使用）。
+ * 从 LX_PROC_MAX+1 起编号，g_procf[] 的容量同步放大。 */
+#define LX_PROC_comm              (LX_PROC_MAX + 1u)   /* /proc/<pid>/comm */
+#define LX_PROC_auxv              (LX_PROC_MAX + 2u)
+#define LX_PROC_smaps             (LX_PROC_MAX + 3u)
+#define LX_PROC_statm             (LX_PROC_MAX + 4u)
+#define LX_PROC_version           (LX_PROC_MAX + 5u)
+#define LX_PROC_pidcomm           (LX_PROC_MAX + 6u)
+#define LX_PROC_pidauxv           (LX_PROC_MAX + 7u)
+#define LX_PROC_pidsmaps          (LX_PROC_MAX + 8u)
+#define LX_PROC_pidstatm          (LX_PROC_MAX + 9u)
+#define LX_PROC_sys_rndva         (LX_PROC_MAX + 10u)
+#define LX_PROC_sys_pidmax        (LX_PROC_MAX + 11u)
+#define LX_PROC_sys_threadsmax    (LX_PROC_MAX + 12u)
+#define LX_PROC_sys_nslastpid     (LX_PROC_MAX + 13u)
+#define LX_PROC_sys_overcommit    (LX_PROC_MAX + 14u)
+#define LX_PROC_sys_ovc_ratio     (LX_PROC_MAX + 15u)
+#define LX_PROC_sys_maxmapcount   (LX_PROC_MAX + 16u)
+#define LX_PROC_MAXLOCAL          LX_PROC_sys_maxmapcount
+
+/* maps/smaps 要装下 Chrome 的几百条映射；其余 /proc 文本文件都远小于 8KB。 */
+#define PROC_BUF_MAX 262144u
+#define PROC_BUF_SMALL 8192u
 
 typedef struct {
     u32 id;
     u32 size;
+    u32 cap;
+    u32 pad;
     char *buf;
 } LxProcFile;
 
-static LxProcFile g_procf[LX_PROC_MAX + 1u];
+static LxProcFile g_procf[LX_PROC_MAXLOCAL + 1u];
+
+static u32 proc_cap_of_(u32 id)
+{
+    return (id == LX_PROC_self_maps || id == LX_PROC_smaps ||
+            id == LX_PROC_pidsmaps) ? PROC_BUF_MAX : PROC_BUF_SMALL;
+}
 
 static char *proc_buf_(u32 id)
 {
     if (g_procf[id].buf == (char *)0) {
-        g_procf[id].buf = (char *)port_kcalloc(1ull, (u64)PROC_BUF_MAX);
+        g_procf[id].cap = proc_cap_of_(id);
+        g_procf[id].buf = (char *)port_kcalloc(1ull, (u64)g_procf[id].cap);
     }
     return g_procf[id].buf;
 }
@@ -1314,21 +1363,97 @@ static u32 pnum_(char *b, u32 off, u64 v)
     return off;
 }
 
+/* ---- G5：/proc 文本格式对齐 Linux --------------------------------------
+ * Chrome 在启动早期会严格解析 /proc/self/{maps,status,stat,task,smaps,fd}、
+ * /proc/{cpuinfo,meminfo,version}、/proc/sys/kernel 下的几个旋钮。字段缺失、顺序错、
+ * 十六进制没补零、最后一行没有换行，都可能让 base::debug::ProcMapsIterator、
+ * base::ProcessMetrics、ThreadIterator 这类解析器 CHECK 崩。
+ *
+ * 这里的新增文件 id 从 LX_PROC_MAX+1 起（公共头 linux_proc.h 本轮不动），
+ * 只在 fs.c 内部可见。 */
+
+/* 进程/线程信息（linux/proc.c）：公共头不动，跨文件用局部 extern 声明。 */
+extern u32     lx_proc_thread_count(u32 tgid);
+extern u32     lx_proc_threads(u32 tgid, u32 *out, u32 cap);
+extern u64     lx_proc_exec_rsp(u32 pid);
+extern u32     lx_proc_last_pid(void);
+/* VMA 统计与 smaps（linux/vma.c）。 */
+extern void    lx_vma_account(u64 as, u64 *vmsize, u64 *vmdata, u64 *vmstk,
+                              u64 *vmexe, u64 *vmlib);
+extern u32     lx_vma_smaps(u64 as, char *buf, u32 cap);
+
+static u32 pmem_(char *b, u32 o, const char *key, u64 kb)
+{
+    o = pcat_(b, o, key);
+    o = pcat_(b, o, ":       ");
+    o = pnum_(b, o, kb);
+    return pcat_(b, o, " kB\n");
+}
+
 static u32 proc_meminfo_(char *b)
 {
     u32 o = 0u;
     u64 total = port_phys_total_kb();
-    u64 freekb = port_phys_free_kb();
+    u64 fixed = total / 16ull;                 /* 内核/页表等不可回收部分 */
+    u64 avail = port_phys_free_kb();
+    u64 used = (total > avail + fixed) ? (total - avail - fixed) : 0ull;
+    u64 cached = used / 4ull;
+    u64 buffers = used / 16ull;
+    u64 anon = used / 2ull;
+    u64 slab = used / 8ull;
 
-    o = pcat_(b, o, "MemTotal:       ");
-    o = pnum_(b, o, total);
-    o = pcat_(b, o, " kB\nMemFree:        ");
-    o = pnum_(b, o, freekb);
-    o = pcat_(b, o, " kB\nMemAvailable:   ");
-    o = pnum_(b, o, freekb);
-    o = pcat_(b, o, " kB\nBuffers:            0 kB\n"
-                    "Cached:          2048 kB\nSwapTotal:             0 kB\n"
-                    "SwapFree:              0 kB\n");
+    /* Linux 5.x 的 meminfo 字段顺序；Chrome 的 SysInfo 读 MemTotal/
+     * MemAvailable，busybox free/top 也读这里。 */
+    o = pmem_(b, o, "MemTotal", total);
+    o = pmem_(b, o, "MemFree", avail);
+    o = pmem_(b, o, "MemAvailable", avail);
+    o = pmem_(b, o, "Buffers", buffers);
+    o = pmem_(b, o, "Cached", cached);
+    o = pmem_(b, o, "SwapCached", 0ull);
+    o = pmem_(b, o, "Active", anon + cached);
+    o = pmem_(b, o, "Inactive", buffers);
+    o = pmem_(b, o, "Active(anon)", anon);
+    o = pmem_(b, o, "Inactive(anon)", 0ull);
+    o = pmem_(b, o, "Active(file)", cached);
+    o = pmem_(b, o, "Inactive(file)", buffers);
+    o = pmem_(b, o, "Unevictable", 0ull);
+    o = pmem_(b, o, "Mlocked", 0ull);
+    o = pmem_(b, o, "SwapTotal", 0ull);
+    o = pmem_(b, o, "SwapFree", 0ull);
+    o = pmem_(b, o, "Dirty", 0ull);
+    o = pmem_(b, o, "Writeback", 0ull);
+    o = pmem_(b, o, "AnonPages", anon);
+    o = pmem_(b, o, "Mapped", cached);
+    o = pmem_(b, o, "Shmem", 0ull);
+    o = pmem_(b, o, "KReclaimable", slab);
+    o = pmem_(b, o, "Slab", slab);
+    o = pmem_(b, o, "SReclaimable", slab);
+    o = pmem_(b, o, "SUnreclaim", 0ull);
+    o = pmem_(b, o, "KernelStack", 32ull);
+    o = pmem_(b, o, "PageTables", 64ull);
+    o = pmem_(b, o, "NFS_Unstable", 0ull);
+    o = pmem_(b, o, "Bounce", 0ull);
+    o = pmem_(b, o, "WritebackTmp", 0ull);
+    o = pmem_(b, o, "CommitLimit", total + total / 2ull);
+    o = pmem_(b, o, "Committed_AS", used * 2ull);
+    o = pmem_(b, o, "VmallocTotal", 0x7ffffffffffull / 1024ull);
+    o = pmem_(b, o, "VmallocUsed", 0ull);
+    o = pmem_(b, o, "VmallocChunk", 0ull);
+    o = pmem_(b, o, "HardwareCorrupted", 0ull);
+    o = pmem_(b, o, "AnonHugePages", 0ull);
+    o = pmem_(b, o, "ShmemHugePages", 0ull);
+    o = pmem_(b, o, "ShmemPmdMapped", 0ull);
+    o = pmem_(b, o, "FileHugePages", 0ull);
+    o = pmem_(b, o, "FilePmdMapped", 0ull);
+    o = pmem_(b, o, "CmaTotal", 0ull);
+    o = pmem_(b, o, "CmaFree", 0ull);
+    o = pcat_(b, o, "HugePages_Total:       0\nHugePages_Free:        0\n"
+                    "HugePages_Rsvd:        0\nHugePages_Surp:        0\n");
+    o = pmem_(b, o, "Hugepagesize", 2048ull);
+    o = pmem_(b, o, "Hugetlb", 0ull);
+    o = pmem_(b, o, "DirectMap4k", total / 2ull);
+    o = pmem_(b, o, "DirectMap2M", total / 2ull);
+    o = pmem_(b, o, "DirectMap1G", 0ull);
     return o;
 }
 
@@ -1352,48 +1477,445 @@ static u32 proc_uptime_(char *b)
     return o;
 }
 
+static void proc_u32_(u32 v, char *out);
+
+/* 进程 comm：Linux 的 task->comm 是执行文件名 basename，最长 15 字符。 */
+static u32 comm_of_(const LxProc *p, char *out, u32 cap)
+{
+    const char *base = (p != (LxProc *)0) ? p->exe : "";
+    const char *s;
+    u32 n = 0u;
+    u32 i;
+
+    for (i = 0u; base[i] != '\0'; i++) {
+        if (base[i] == '/') { s = base + i + 1u; base = s; i = 0u; }
+    }
+    if (base[0] == '\0') {
+        base = "c6os";
+    }
+    while (base[n] != '\0' && n + 1u < cap && n < 15u) {
+        out[n] = base[n];
+        n++;
+    }
+    out[n] = '\0';
+    return n;
+}
+
 static u32 proc_cpuinfo_(char *b)
 {
-    u32 o = 0u;
+    /* 内核只暴露 1 个逻辑 CPU（sched_getaffinity 返回的 mask 也只有 CPU0），
+     * cpuinfo 必须与之一致；多报会让 Chrome 的线程池按不存在的核数起线程。 */
+    return pcat_(b, 0u,
+        "processor\t: 0\n"
+        "vendor_id\t: GenuineIntel\n"
+        "cpu family\t: 6\n"
+        "model\t\t: 142\n"
+        "model name\t: c6os x86-64 Linux ABI\n"
+        "stepping\t: 10\n"
+        "microcode\t: 0x0\n"
+        "cpu MHz\t\t: 2000.000\n"
+        "cache size\t: 4096 KB\n"
+        "physical id\t: 0\n"
+        "siblings\t: 1\n"
+        "core id\t\t: 0\n"
+        "cpu cores\t: 1\n"
+        "apicid\t\t: 0\n"
+        "initial apicid\t: 0\n"
+        "fpu\t\t: yes\n"
+        "fpu_exception\t: yes\n"
+        "cpuid level\t: 13\n"
+        "wp\t\t: yes\n"
+        "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge "
+        "mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx "
+        "pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology cpuid pni "
+        "pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt "
+        "aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch "
+        "invpcid_single pti fsgsbase bmi1 avx2 smep bmi2 erms invpcid "
+        "rdseed adx smap clflushopt xsaveopt xsavec xgetbv1 arat\n"
+        "bugs\t\t:\n"
+        "bogomips\t: 4000.00\n"
+        "clflush size\t: 64\n"
+        "cache_alignment\t: 64\n"
+        "address sizes\t: 46 bits physical, 48 bits virtual\n"
+        "power management:\n"
+        "\n");
+}
 
-    o = pcat_(b, o, "processor\t: 0\nvendor_id\t: c6os\n"
-                    "model name\t: c6os x86-64 Linux ABI\n"
-                    "cpu MHz\t\t: 1000.000\n"
-                    "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep "
-                    "mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss "
-                    "syscall nx lm constant_tsc pni ssse3 sse4_1 sse4_2\n");
+static u32 phex16_(char *b, u32 o, u64 v)
+{
+    static const char hx[] = "0123456789abcdef";
+    u32 i;
+
+    for (i = 0u; i < 16u; i++) {
+        b[o++] = hx[(v >> (u32)((15u - i) * 4u)) & 0xfu];
+    }
     return o;
+}
+
+static u32 pvkb_(char *b, u32 o, u64 bytes)
+{
+    b[o++] = ' ';
+    o = pnum_(b, o, (bytes + 1023ull) / 1024ull);
+    return pcat_(b, o, " kB");
+}
+
+static u32 pstate_(char *b, u32 o, u32 st)
+{
+    switch (st) {
+    case LX_P_RUN:
+    case LX_P_READY:
+        return pcat_(b, o, "R (running)");
+    case LX_P_BLOCK:
+        return pcat_(b, o, "S (sleeping)");
+    case LX_P_STOP:
+        return pcat_(b, o, "T (stopped)");
+    case LX_P_ZOMBIE:
+        return pcat_(b, o, "Z (zombie)");
+    default:
+        return pcat_(b, o, "S (sleeping)");
+    }
+}
+
+static void sig_sets_(const LxProc *p, u64 *ign, u64 *cgt)
+{
+    u32 i;
+
+    *ign = 0ull;
+    *cgt = 0ull;
+    for (i = 1u; i < (u32)LX_NSIG; i++) {
+        u64 h = p->sa[i].handler;
+
+        if (h == 1ull) {                       /* SIG_IGN */
+            *ign |= (1ull << (u32)(i - 1u));
+        } else if (h != 0ull) {                /* 真的 handler */
+            *cgt |= (1ull << (u32)(i - 1u));
+        }
+    }
 }
 
 static u32 proc_status_(char *b, u32 pid)
 {
+    LxProc *p = (pid == 0u) ? lx_cur_proc() : lx_proc_find(pid);
     u32 o = 0u;
+    char nm[16];
+    u64 vmsize = 0ull;
+    u64 vmdata = 0ull;
+    u64 vmstk = 0ull;
+    u64 vmexe = 0ull;
+    u64 vmlib = 0ull;
+    u64 sigign;
+    u64 sigcgt;
+    u64 sigpnd;
+    u64 shdpnd;
 
-    o = pcat_(b, o, "Name:\tbusybox\nState:\tS (sleeping)\nTgid:\t");
-    o = pnum_(b, o, pid);
-    o = pcat_(b, o, "\nPid:\t");
-    o = pnum_(b, o, pid);
-    o = pcat_(b, o, "\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n"
-                    "VmPeak:\t    8192 kB\nVmSize:\t    8192 kB\n"
-                    "VmRSS:\t    4096 kB\nThreads:\t1\n");
+    if (p == (LxProc *)0) {
+        p = lx_cur_proc();
+    }
+    if (p == (LxProc *)0) {
+        return 0u;
+    }
+    (void)comm_of_(p, nm, (u32)sizeof nm);
+    lx_vma_account(p->as, &vmsize, &vmdata, &vmstk, &vmexe, &vmlib);
+    sig_sets_(p, &sigign, &sigcgt);
+    sigpnd = p->sig_pending;
+    shdpnd = p->sig_pending;
+
+    o = pcat_(b, o, "Name:\t");
+    o = pcat_(b, o, nm);
+    o = pcat_(b, o, "\nUmask:\t0022\nState:\t");
+    o = pstate_(b, o, p->state);
+    o = pcat_(b, o, "\nTgid:\t");
+    o = pnum_(b, o, (p->tgid != 0u) ? p->tgid : p->pid);
+    o = pcat_(b, o, "\nNgid:\t0\nPid:\t");
+    o = pnum_(b, o, p->pid);
+    o = pcat_(b, o, "\nPPid:\t");
+    o = pnum_(b, o, p->ppid);
+    o = pcat_(b, o, "\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n"
+                    "FDSize:\t");
+    o = pnum_(b, o, (p->fd != (LxFdTab *)0) ? p->fd->cap : 0u);
+    /* crashpad 的 process_info_linux.cc 只认 "Groups:\t<gid> <gid> \n" 这个
+     * 逐字节格式（前缀是 TAB、每个 gid 后面跟一个空格，末尾那个空格也算），
+     * 否则 LOG(ERROR) << "format error: unrecognized Groups format" 之后整个
+     * dump 直接放弃 —— ptrace 白 attach。真实 Linux 的 od -c 就是这个样子。 */
+    o = pcat_(b, o, "\nGroups:\t0 \nNStgid:\t");
+    o = pnum_(b, o, (p->tgid != 0u) ? p->tgid : p->pid);
+    o = pcat_(b, o, "\nNSpid:\t");
+    o = pnum_(b, o, p->pid);
+    o = pcat_(b, o, "\nNSpgid:\t");
+    o = pnum_(b, o, p->pgid);
+    o = pcat_(b, o, "\nNSsid:\t");
+    o = pnum_(b, o, p->sid);
+    o = pcat_(b, o, "\nVmPeak:");
+    o = pvkb_(b, o, vmsize);
+    o = pcat_(b, o, "\nVmSize:");
+    o = pvkb_(b, o, vmsize);
+    o = pcat_(b, o, "\nVmLck: 0 kB\nVmPin: 0 kB\nVmHWM:");
+    o = pvkb_(b, o, vmsize);
+    o = pcat_(b, o, "\nVmRSS:");
+    o = pvkb_(b, o, vmsize);
+    o = pcat_(b, o, "\nRssAnon:");
+    o = pvkb_(b, o, vmdata);
+    o = pcat_(b, o, "\nRssFile:");
+    o = pvkb_(b, o, vmlib);
+    o = pcat_(b, o, "\nRssShmem: 0 kB\nVmData:");
+    o = pvkb_(b, o, vmdata);
+    o = pcat_(b, o, "\nVmStk:");
+    o = pvkb_(b, o, vmstk);
+    o = pcat_(b, o, "\nVmExe:");
+    o = pvkb_(b, o, vmexe);
+    o = pcat_(b, o, "\nVmLib:");
+    o = pvkb_(b, o, vmlib);
+    o = pcat_(b, o, "\nVmPTE: 4 kB\nVmSwap: 0 kB\nHugetlbPages: 0 kB\n"
+                    "CoreDumping:\t0\nTHP_enabled:\t0\nThreads:\t");
+    o = pnum_(b, o, lx_proc_thread_count((p->tgid != 0u) ? p->tgid : p->pid));
+    o = pcat_(b, o, "\nSigQ:\t0/62976\nSigPnd:\t");
+    o = phex16_(b, o, sigpnd);
+    o = pcat_(b, o, "\nShdPnd:\t");
+    o = phex16_(b, o, shdpnd);
+    o = pcat_(b, o, "\nSigBlk:\t");
+    o = phex16_(b, o, p->sig_mask);
+    o = pcat_(b, o, "\nSigIgn:\t");
+    o = phex16_(b, o, sigign);
+    o = pcat_(b, o, "\nSigCgt:\t");
+    o = phex16_(b, o, sigcgt);
+    o = pcat_(b, o, "\nCapInh:\t0000000000000000\n"
+                    "CapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\n"
+                    "CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n"
+                    "NoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\n"
+                    "Speculation_Store_Bypass:\tnot vulnerable\n"
+                    "SpeculationIndirectBranch:\tnot affected\n");
     return o;
 }
 
-static u32 proc_cmdline_(char *b)
+static u32 proc_comm_(char *b, u32 pid)
 {
-    u32 o = pcat_(b, 0u, "/bin/busybox");
+    LxProc *p = (pid == 0u) ? lx_cur_proc() : lx_proc_find(pid);
+    char nm[16];
+    u32 o;
 
-    b[o++] = '\0';                             /* cmdline 以 NUL 分隔参数 */
+    if (p == (LxProc *)0) {
+        p = lx_cur_proc();
+    }
+    if (p == (LxProc *)0) {
+        return 0u;
+    }
+    (void)comm_of_(p, nm, (u32)sizeof nm);
+    o = pcat_(b, 0u, nm);
+    b[o++] = '\n';
     return o;
+}
+
+/* 从用户地址读 1/8 字节（会按需补惰性页）。返回 0 成功。 */
+static int uget8_(u64 va, u8 *out)
+{
+    if (lx_user_ok(va, 1ull, C6OS_PROT_R) == 0) {
+        return -1;
+    }
+    *out = *(const u8 *)va;
+    return 0;
+}
+
+static int uget64_(u64 va, u64 *out)
+{
+    if (lx_user_ok(va, 8ull, C6OS_PROT_R) == 0) {
+        return -1;
+    }
+    *out = *(const u64 *)va;
+    return 0;
+}
+
+/* exec 时压好的初始栈指针（linux/proc.c 记账）：cmdline/auxv 从这里还原。
+ * 只有同一地址空间（同 tgid）能读——其它 pid 的页表没切进来。 */
+static u64 exec_rsp_of_(u32 pid)
+{
+    LxProc *p = (pid == 0u) ? lx_cur_proc() : lx_proc_find(pid);
+    LxProc *cur = lx_cur_proc();
+    u64 rsp;
+
+    if (p == (LxProc *)0 || cur == (LxProc *)0 ||
+        (p->tgid != 0u ? p->tgid : p->pid) !=
+        ((cur->tgid != 0u) ? cur->tgid : cur->pid)) {
+        return 0ull;
+    }
+    rsp = lx_proc_exec_rsp(p->pid);
+    return rsp;
+}
+
+static u32 proc_cmdline_(char *b, u32 pid)
+{
+    LxProc *p = (pid == 0u) ? lx_cur_proc() : lx_proc_find(pid);
+    u64 rsp;
+    u64 argc = 0ull;
+    u64 ptr;
+    u32 o = 0u;
+    u32 i;
+    u32 j;
+
+    if (p == (LxProc *)0) {
+        p = lx_cur_proc();
+    }
+    if (p == (LxProc *)0) {
+        return 0u;
+    }
+    rsp = exec_rsp_of_(pid);
+    if (rsp != 0ull) {
+        if (uget64_(rsp, &argc) == 0 && argc >= 1ull && argc <= 4096ull) {
+            ptr = rsp + 8ull;
+            for (i = 0u; i < (u32)argc; i++) {
+                u64 sva = 0ull;
+
+                if (uget64_(ptr, &sva) != 0) { break; }
+                for (j = 0u; j < 4096u; j++) {
+                    u8 c = 0u;
+
+                    if (uget8_(sva + (u64)j, &c) != 0) { break; }
+                    if (o + 1u >= PROC_BUF_SMALL) { break; }
+                    b[o++] = (char)c;
+                    if (c == 0u) { break; }
+                }
+                ptr += 8ull;
+            }
+        }
+    }
+    if (o == 0u) {                              /* 退路：至少给出 exe */
+        const char *e = (p->exe[0] != '\0') ? p->exe : "/init";
+
+        while (*e != '\0' && o + 2u < PROC_BUF_SMALL) {
+            b[o++] = *e++;
+        }
+        b[o++] = '\0';
+    }
+    return o;
+}
+
+static u32 put_le64_(char *b, u32 o, u64 v)
+{
+    u32 i;
+
+    for (i = 0u; i < 8u; i++) {
+        b[o++] = (char)((v >> (u32)(8u * i)) & 0xffu);
+    }
+    return o;
+}
+
+static u32 proc_auxv_(char *b, u32 pid)
+{
+    u64 rsp = exec_rsp_of_(pid);
+    u64 argc = 0ull;
+    u64 ptr;
+    u32 o = 0u;
+    u32 i;
+
+    if (rsp == 0ull || uget64_(rsp, &argc) != 0 || argc > 4096ull) {
+        return 0u;
+    }
+    ptr = rsp + 8ull + (argc + 1ull) * 8ull;    /* 跳过 argv[] + NULL */
+    for (i = 0u; i < 4096u; i++) {              /* 跳过 envp[] + NULL */
+        u64 v = 0ull;
+
+        if (uget64_(ptr, &v) != 0) { return o; }
+        ptr += 8ull;
+        if (v == 0ull) { break; }
+    }
+    for (i = 0u; i < 256u; i++) {
+        u64 t = 0ull;
+        u64 v = 0ull;
+
+        if (uget64_(ptr, &t) != 0 || uget64_(ptr + 8ull, &v) != 0) { break; }
+        if (o + 16u > PROC_BUF_SMALL) { break; }
+        o = put_le64_(b, o, t);
+        o = put_le64_(b, o, v);
+        ptr += 16ull;
+        if (t == 0ull) { break; }               /* AT_NULL */
+    }
+    return o;
+}
+
+static u32 proc_smaps_(char *b, u32 pid)
+{
+    LxProc *p = (pid == 0u) ? lx_cur_proc() : lx_proc_find(pid);
+
+    if (p == (LxProc *)0) {
+        p = lx_cur_proc();
+    }
+    if (p == (LxProc *)0) {
+        return 0u;
+    }
+    return lx_vma_smaps(p->as, b, PROC_BUF_MAX - 1u);
+}
+
+static u32 proc_statm_(char *b, u32 pid)
+{
+    LxProc *p = (pid == 0u) ? lx_cur_proc() : lx_proc_find(pid);
+    u64 vmsize = 0ull;
+    u64 vmdata = 0ull;
+    u64 vmstk = 0ull;
+    u64 vmexe = 0ull;
+    u64 vmlib = 0ull;
+    u32 o = 0u;
+
+    if (p == (LxProc *)0) {
+        p = lx_cur_proc();
+    }
+    if (p == (LxProc *)0) {
+        return 0u;
+    }
+    lx_vma_account(p->as, &vmsize, &vmdata, &vmstk, &vmexe, &vmlib);
+    o = pnum_(b, o, (vmsize + 4095ull) / 4096ull);
+    b[o++] = ' ';
+    o = pnum_(b, o, (vmsize + 4095ull) / 4096ull);   /* resident（近似） */
+    b[o++] = ' ';
+    o = pnum_(b, o, (vmlib + 4095ull) / 4096ull);    /* shared */
+    b[o++] = ' ';
+    o = pnum_(b, o, (vmexe + 4095ull) / 4096ull);    /* text */
+    b[o++] = ' ';
+    o = pnum_(b, o, (vmlib + 4095ull) / 4096ull);    /* lib */
+    b[o++] = ' ';
+    o = pnum_(b, o, (vmdata + 4095ull) / 4096ull);   /* data */
+    b[o++] = ' ';
+    o = pnum_(b, o, 0ull);                           /* dt */
+    b[o++] = '\n';
+    return o;
+}
+
+static u32 proc_version_(char *b)
+{
+    return pcat_(b, 0u,
+        "Linux version 6.6.0-c6os (builder@c6os) "
+        "(gcc (Alpine 13.2.1_git20240309) 13.2.1 20240309) "
+        "#1 SMP PREEMPT_DYNAMIC Sat Jan  1 00:00:00 UTC 2025\n");
 }
 
 static u32 proc_stat_(char *b)
 {
     u32 o = 0u;
 
-    o = pcat_(b, o, "cpu  100 0 50 1000 0 0 0 0 0 0\ncpu0 100 0 50 1000 0 0 0 0 0 0\n"
-                    "intr 0\nctxt 100\nbtime 1700000000\n"
-                    "processes 1\nprocs_running 1\nprocs_blocked 0\n");
+    /* 第一行是整机 CPU 累计时间，后面每核一行；busybox top 依此算利用率。 */
+    o = pcat_(b, o, "cpu  100 0 50 1000 0 0 0 0 0 0\n"
+                    "cpu0 100 0 50 1000 0 0 0 0 0 0\n"
+                    "intr 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+                    "ctxt 100\nbtime 1700000000\nprocesses 1\n"
+                    "procs_running 1\nprocs_blocked 0\n");
+    return o;
+}
+
+static u32 proc_sys_(char *b, u32 id)
+{
+    u64 v;
+    u32 o;
+
+    switch (id) {
+    case LX_PROC_sys_rndva:        v = 2ull; break;
+    case LX_PROC_sys_pidmax:       v = 32768ull; break;
+    case LX_PROC_sys_threadsmax:   v = 62976ull; break;
+    case LX_PROC_sys_nslastpid:    v = (u64)lx_proc_last_pid(); break;
+    case LX_PROC_sys_overcommit:   v = 0ull; break;
+    case LX_PROC_sys_ovc_ratio:    v = 50ull; break;
+    case LX_PROC_sys_maxmapcount:  v = 65530ull; break;
+    default:                       v = 0ull; break;
+    }
+    o = pnum_(b, 0u, v);
+    b[o++] = '\n';
     return o;
 }
 
@@ -1479,16 +2001,77 @@ static u32 proc_netdev_(char *b)
     return o;
 }
 
+static char state_ch_(u32 st)
+{
+    switch (st) {
+    case LX_P_RUN:
+    case LX_P_READY:
+        return 'R';
+    case LX_P_STOP:
+        return 'T';
+    case LX_P_ZOMBIE:
+        return 'Z';
+    default:
+        return 'S';
+    }
+}
+
 static u32 proc_pidstat_(char *b, u32 pid)
 {
     /* /proc/PID/stat：busybox top 用"跳 N 个空格"的方式定位 utime/stime，
-     * 短行会让它的扫描指针越过用户缓冲一路走到栈顶而 #PF。这里给足字段
-     * （56 个，覆盖 proc(5) 全部 52 字段），编号与 proc(5) 严格对齐。 */
-    u32 o = pnum_(b, 0u, pid);
+     * 短行会让它的扫描指针越过用户缓冲一路走到栈顶而 #PF。Linux 是 52 个
+     * 字段（pid + comm + 50 个），这里逐个对齐 proc(5) 的编号。 */
+    LxProc *p = (pid == 0u) ? lx_cur_proc() : lx_proc_find(pid);
+    char nm[16];
+    u64 vmsize = 0ull;
+    u64 vmdata = 0ull;
+    u64 vmstk = 0ull;
+    u64 vmexe = 0ull;
+    u64 vmlib = 0ull;
+    u64 sigign;
+    u64 sigcgt;
+    u32 o = 0u;
 
-    o = pcat_(b, o, " (busybox) S 0 0 0 0 -1 0 0 0 0 0 0 0 "
-                    "10 5 0 0 1 0 20 0 1 1000 1 0 0 0 0 0 0 0 0 0 0 "
-                    "0 0 0 0 0 0 0 0 15 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    if (p == (LxProc *)0) {
+        p = lx_cur_proc();
+    }
+    if (p == (LxProc *)0) {
+        return 0u;
+    }
+    (void)comm_of_(p, nm, (u32)sizeof nm);
+    lx_vma_account(p->as, &vmsize, &vmdata, &vmstk, &vmexe, &vmlib);
+    sig_sets_(p, &sigign, &sigcgt);
+
+    o = pnum_(b, o, p->pid);
+    o = pcat_(b, o, " (");
+    o = pcat_(b, o, nm);
+    o = pcat_(b, o, ") ");
+    b[o++] = state_ch_(p->state);
+    o = pcat_(b, o, " ");
+    o = pnum_(b, o, p->ppid);                             /* 2 ppid */
+    o = pcat_(b, o, " 0 0 0 0 0 0 0 0 0 0 0 0 0 20 ");    /* 3..16 */
+    if (p->nice < 0) {
+        b[o++] = '-';
+        o = pnum_(b, o, (u64)(-(i64)p->nice));            /* 17 nice */
+    } else {
+        o = pnum_(b, o, (u64)p->nice);
+    }
+    o = pcat_(b, o, " ");
+    o = pnum_(b, o, lx_proc_thread_count((p->tgid != 0u) ? p->tgid : p->pid));
+    o = pcat_(b, o, " 0 0 ");                             /* 19..20 */
+    o = pnum_(b, o, vmsize);                              /* 21 vsize */
+    o = pcat_(b, o, " ");
+    o = pnum_(b, o, (vmsize + 4095ull) / 4096ull);        /* 22 rss pages */
+    o = pcat_(b, o, " 18446744073709551615 0 0 0 0 0 0 ");/* 23..29 */
+    o = pnum_(b, o, p->sig_mask);                         /* 30 blocked */
+    o = pcat_(b, o, " ");
+    o = pnum_(b, o, sigign);                              /* 31 sigignore */
+    o = pcat_(b, o, " ");
+    o = pnum_(b, o, sigcgt);                              /* 32 sigcatch */
+    o = pcat_(b, o, " 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 ");/* 33..49 */
+    o = pnum_(b, o, (p->state == LX_P_ZOMBIE) ?
+                    (((u64)p->code & 0xffull) << 8) : 0ull);  /* 50 exit_code */
+    b[o++] = '\n';
     return o;
 }
 
@@ -1496,23 +2079,33 @@ static u32 proc_gen_(u32 id, u32 pid, char **out)
 {
     char *b;
 
-    if (id == 0u || id > LX_PROC_MAX) {
+    if (id == 0u || id > LX_PROC_MAXLOCAL) {
         return 0u;
     }
     b = proc_buf_(id);
     if (b == (char *)0) {
         return 0u;
     }
+    g_procf[id].size = 0u;
     switch (id) {
     case LX_PROC_meminfo:   g_procf[id].size = proc_meminfo_(b); break;
     case LX_PROC_uptime:    g_procf[id].size = proc_uptime_(b); break;
     case LX_PROC_cpuinfo:   g_procf[id].size = proc_cpuinfo_(b); break;
     case LX_PROC_stat:      g_procf[id].size = proc_stat_(b); break;
-    case LX_PROC_cmdline:   g_procf[id].size = proc_cmdline_(b); break;
-    case LX_PROC_status:    g_procf[id].size = proc_status_(b, pid); break;
+    case LX_PROC_version:   g_procf[id].size = proc_version_(b); break;
+    case LX_PROC_cmdline:   g_procf[id].size = proc_cmdline_(b, 0u); break;
+    case LX_PROC_status:    g_procf[id].size = proc_status_(b, 0u); break;
+    case LX_PROC_comm:      g_procf[id].size = proc_comm_(b, 0u); break;
+    case LX_PROC_auxv:      g_procf[id].size = proc_auxv_(b, 0u); break;
+    case LX_PROC_smaps:     g_procf[id].size = proc_smaps_(b, 0u); break;
+    case LX_PROC_statm:     g_procf[id].size = proc_statm_(b, 0u); break;
     case LX_PROC_pidstat:   g_procf[id].size = proc_pidstat_(b, pid); break;
     case LX_PROC_pidstatus: g_procf[id].size = proc_status_(b, pid); break;
-    case LX_PROC_pidcmdline:g_procf[id].size = proc_cmdline_(b); break;
+    case LX_PROC_pidcmdline:g_procf[id].size = proc_cmdline_(b, pid); break;
+    case LX_PROC_pidcomm:   g_procf[id].size = proc_comm_(b, pid); break;
+    case LX_PROC_pidauxv:   g_procf[id].size = proc_auxv_(b, pid); break;
+    case LX_PROC_pidsmaps:  g_procf[id].size = proc_smaps_(b, pid); break;
+    case LX_PROC_pidstatm:  g_procf[id].size = proc_statm_(b, pid); break;
     case LX_PROC_mounts:    g_procf[id].size = proc_mounts_(b); break;
     case LX_PROC_netdev:    g_procf[id].size = proc_netdev_(b); break;
     case LX_PROC_inotify_watches:
@@ -1523,16 +2116,26 @@ static u32 proc_gen_(u32 id, u32 pid, char **out)
         g_procf[id].size = (u32)slen_("16384\n");
         for (u32 k = 0u; k < g_procf[id].size; k++) b[k] = "16384\n"[k];
         break;
+    case LX_PROC_inotify_inst:
+        g_procf[id].size = (u32)slen_("128\n");
+        for (u32 k = 0u; k < g_procf[id].size; k++) b[k] = "128\n"[k];
+        break;
     case LX_PROC_self_maps: {
         LxProc *p = lx_cur_proc();
+
         if (p != (LxProc *)0) {
             g_procf[id].size = lx_vma_maps(p->as, b, PROC_BUF_MAX - 1u);
         }
         break;
     }
-    case LX_PROC_inotify_inst:
-        g_procf[id].size = (u32)slen_("128\n");
-        for (u32 k = 0u; k < g_procf[id].size; k++) b[k] = "128\n"[k];
+    case LX_PROC_sys_rndva:
+    case LX_PROC_sys_pidmax:
+    case LX_PROC_sys_threadsmax:
+    case LX_PROC_sys_nslastpid:
+    case LX_PROC_sys_overcommit:
+    case LX_PROC_sys_ovc_ratio:
+    case LX_PROC_sys_maxmapcount:
+        g_procf[id].size = proc_sys_(b, id);
         break;
     default: return 0u;
     }
@@ -1540,42 +2143,139 @@ static u32 proc_gen_(u32 id, u32 pid, char **out)
     return g_procf[id].size;
 }
 
+static const char *proc_pfx_(const char *s, const char *p)
+{
+    while (*p != '\0') {
+        if (*s != *p) {
+            return (const char *)0;
+        }
+        s++;
+        p++;
+    }
+    return s;
+}
+
+/* 解析十进制（至少一位），返回解析后的指针；没数字返回 0。 */
+static const char *proc_dec_(const char *s, u32 *out)
+{
+    u32 v = 0u;
+    u32 any = 0u;
+
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10u + (u32)(*s - '0');
+        s++;
+        any = 1u;
+    }
+    if (any == 0u) {
+        return (const char *)0;
+    }
+    *out = v;
+    return s;
+}
+
 /* 把 /proc/... 路径映射到 id；pid=0 表示"self"或全局文件。
  * 返回 0 = 不是可打开的 proc 文件。 */
 static u32 proc_id_(const char *s, u32 *pid)
 {
+    const char *q;
+    const char *r;
+    u32 p;
+
     *pid = 0u;
+    /* 全局文件 */
     if (seq_(s, "proc/meminfo") == 1)  return LX_PROC_meminfo;
     if (seq_(s, "proc/uptime") == 1)   return LX_PROC_uptime;
     if (seq_(s, "proc/cpuinfo") == 1)  return LX_PROC_cpuinfo;
     if (seq_(s, "proc/stat") == 1)     return LX_PROC_stat;
     if (seq_(s, "proc/mounts") == 1)   return LX_PROC_mounts;
+    if (seq_(s, "proc/version") == 1)  return LX_PROC_version;
     if (seq_(s, "proc/net/dev") == 1)  return LX_PROC_netdev;
     if (seq_(s, "proc/sys/fs/inotify/max_user_watches") == 1) return LX_PROC_inotify_watches;
     if (seq_(s, "proc/sys/fs/inotify/max_queued_events") == 1) return LX_PROC_inotify_events;
     if (seq_(s, "proc/sys/fs/inotify/max_user_instances") == 1) return LX_PROC_inotify_inst;
+    if (seq_(s, "proc/sys/kernel/randomize_va_space") == 1) return LX_PROC_sys_rndva;
+    if (seq_(s, "proc/sys/kernel/pid_max") == 1) return LX_PROC_sys_pidmax;
+    if (seq_(s, "proc/sys/kernel/threads-max") == 1) return LX_PROC_sys_threadsmax;
+    if (seq_(s, "proc/sys/kernel/ns_last_pid") == 1) return LX_PROC_sys_nslastpid;
+    if (seq_(s, "proc/sys/vm/overcommit_memory") == 1) return LX_PROC_sys_overcommit;
+    if (seq_(s, "proc/sys/vm/overcommit_ratio") == 1) return LX_PROC_sys_ovc_ratio;
+    if (seq_(s, "proc/sys/vm/max_map_count") == 1) return LX_PROC_sys_maxmapcount;
     if (seq_(s, "proc/self/maps") == 1) return LX_PROC_self_maps;
-    if (seq_(s, "proc/self/status") == 1)   return LX_PROC_status;
-    if (seq_(s, "proc/self/stat") == 1)     return LX_PROC_pidstat;
-    if (seq_(s, "proc/self/cmdline") == 1)  return LX_PROC_cmdline;
-    /* /proc/<pid>/{status,stat,cmdline}：pid 用简单的十进制解析 */
-    if (s[0] == 'p' && s[1] == 'r' && s[2] == 'o' && s[3] == 'c' && s[4] == '/') {
-        u32 p = 0u;
-        const char *q = s + 5u;
-        u32 any = 0u;
 
-        while (*q >= '0' && *q <= '9') {
-            p = p * 10u + (u32)(*q - '0');
-            q++;
-            any = 1u;
+    q = proc_pfx_(s, "proc/");
+    if (q == (const char *)0) {
+        return 0u;
+    }
+    /* /proc/self/... 与 /proc/<pid>/... 统一处理：self 换成当前 tid。 */
+    r = proc_pfx_(q, "self");
+    if (r != (const char *)0 && r[0] == '/') {
+        p = lx_proc_tid();
+        q = r + 1;
+    } else {
+        q = proc_dec_(q, &p);
+        if (q == (const char *)0 || q[0] != '/') {
+            return 0u;
         }
-        if (any != 0u && q[0] == '/') {
-            if (seq_(q + 1u, "status") == 1)  { *pid = p; return LX_PROC_pidstatus; }
-            if (seq_(q + 1u, "stat") == 1)    { *pid = p; return LX_PROC_pidstat; }
-            if (seq_(q + 1u, "cmdline") == 1) { *pid = p; return LX_PROC_pidcmdline; }
+        q++;
+    }
+    if (seq_(q, "status") == 1)  { *pid = p; return LX_PROC_pidstatus; }
+    if (seq_(q, "stat") == 1)    { *pid = p; return LX_PROC_pidstat; }
+    if (seq_(q, "cmdline") == 1) { *pid = p; return LX_PROC_pidcmdline; }
+    if (seq_(q, "comm") == 1)    { *pid = p; return LX_PROC_pidcomm; }
+    if (seq_(q, "auxv") == 1)    { *pid = p; return LX_PROC_pidauxv; }
+    if (seq_(q, "smaps") == 1)   { *pid = p; return LX_PROC_pidsmaps; }
+    if (seq_(q, "statm") == 1)   { *pid = p; return LX_PROC_pidstatm; }
+    if (seq_(q, "maps") == 1)    { *pid = p; return LX_PROC_self_maps; }
+    /* /proc/<pid>/task/<tid>/...：tid 是精确的线程 pid。 */
+    r = proc_pfx_(q, "task/");
+    if (r != (const char *)0) {
+        r = proc_dec_(r, &p);
+        if (r != (const char *)0 && r[0] == '/') {
+            r++;
+            if (seq_(r, "status") == 1)  { *pid = p; return LX_PROC_pidstatus; }
+            if (seq_(r, "stat") == 1)    { *pid = p; return LX_PROC_pidstat; }
+            if (seq_(r, "cmdline") == 1) { *pid = p; return LX_PROC_pidcmdline; }
+            if (seq_(r, "comm") == 1)    { *pid = p; return LX_PROC_pidcomm; }
+            if (seq_(r, "auxv") == 1)    { *pid = p; return LX_PROC_pidauxv; }
+            if (seq_(r, "smaps") == 1)   { *pid = p; return LX_PROC_pidsmaps; }
+            if (seq_(r, "statm") == 1)   { *pid = p; return LX_PROC_pidstatm; }
         }
     }
     return 0u;
+}
+
+/* /proc/<pid|self>/task/<tid> 目录本身（Chrome/Crashpad 逐线程打开）。
+ * 返回 1 并给出 tid；该目录下的文件由 proc_id_ 处理。 */
+static u32 proc_tiddir_(const char *s, u32 *tid)
+{
+    const char *q;
+    const char *r;
+    u32 t;
+
+    q = proc_pfx_(s, "proc/");
+    if (q == (const char *)0) {
+        return 0u;
+    }
+    r = proc_pfx_(q, "self");
+    if (r != (const char *)0 && r[0] == '/') {
+        q = r + 1;
+    } else {
+        q = proc_dec_(q, &t);
+        if (q == (const char *)0 || q[0] != '/') {
+            return 0u;
+        }
+        q++;
+    }
+    r = proc_pfx_(q, "task/");
+    if (r == (const char *)0) {
+        return 0u;
+    }
+    r = proc_dec_(r, &t);
+    if (r == (const char *)0 || r[0] != '\0') {
+        return 0u;
+    }
+    *tid = t;
+    return 1u;
 }
 
 /* M58：/proc/<pid> 与 /proc/self 目录本身。node 编码成
@@ -1745,6 +2445,21 @@ static u64 fs_openat(u64 dirfd, u64 upath, u64 flags)
             fd_set(fd, LX_PROC_TASKDIR_BASE + (u64)pid, 1u, LX_FD_PROC, flags);
             g_fd[fd].pos = 0ull;
             return fd;
+        }
+        /* /proc/<pid>/task/<tid> 目录本身（逐线程 stat/open 的前提）。 */
+        {
+            u32 tid = 0u;
+
+            if (proc_tiddir_(s, &tid) != 0u) {
+                fd = fd_alloc();
+                if (fd == LX_FD_NONE) {
+                    return (u64)0 - LX_EMFILE;
+                }
+                fd_set(fd, LX_PROC_TIDDIR_BASE + (u64)tid, 1u, LX_FD_PROC,
+                       flags);
+                g_fd[fd].pos = 0ull;
+                return fd;
+            }
         }
         /* /proc/self/fd 目录：列当前进程 fd 编号（没有它 Crashpad 直接退出）。 */
         if (proc_fddir_(s, &pid) != 0u) {
@@ -1919,7 +2634,7 @@ static u64 pread_(u64 fd, u64 dst, u64 len, u64 off, u32 user)
         char *b;
         u64 sz;
 
-        if (f->is_dir != 0u || id == 0u || id > LX_PROC_MAX) {
+        if (f->is_dir != 0u || id == 0u || id > LX_PROC_MAXLOCAL) {
             return (u64)0 - LX_EISDIR;
         }
         b = proc_buf_(id);
@@ -2603,7 +3318,7 @@ u64 lx_fs_fstat(u64 fd, u64 ustat)
         u64 sz = 0ull;
 
         /* 目录 fd 的 node 是 LX_FD_ROOT 哨兵，不是 proc id —— 别拿它索引表。 */
-        if (f->is_dir == 0u && (u32)f->node <= LX_PROC_MAX) {
+        if (f->is_dir == 0u && (u32)f->node <= LX_PROC_MAXLOCAL) {
             sz = (u64)g_procf[(u32)f->node].size;
         }
         if (fill_stat(ustat, 0u, sz, mode) != 0) {
@@ -2690,11 +3405,43 @@ u64 lx_fs_statat(u64 dirfd, u64 upath, u64 ustat, u64 flags)
         u32 id = proc_id_(s, &pid);
         char *b;
 
+        /* /proc/<pid>/fd/<n> 是符号链接：lstat 必须返回 S_IFLNK + 目标长度，
+         * 否则 ls -l / Crashpad 枚举 /proc/self/fd 时每一项都 ENOENT。 */
+        if ((flags & LX_AT_SYMLINK_NOFOLLOW) != 0ull) {
+            char tgt[LOS_FS_PATH_MAX];
+            u32 tn = proc_fdlink_target_(s, tgt, (u32)sizeof tgt);
+
+            if (tn != 0u) {
+                return (fill_stat(ustat, 0u, (u64)tn, 0120777u) != 0) ?
+                       (u64)0 - LX_EFAULT : 0ull;
+            }
+        }
         if (s[4] == '\0' || proc_piddir_(s, &pid) != 0u ||
-            proc_taskdir_(s, &pid) != 0u || proc_fddir_(s, &pid) != 0u ||
+            proc_taskdir_(s, &pid) != 0u || proc_tiddir_(s, &pid) != 0u ||
+            proc_fddir_(s, &pid) != 0u ||
             seq_(s, "proc/net") == 1) {
-            return (fill_stat(ustat, 0u, 0ull, 0040755u) != 0) ?
-                   (u64)0 - LX_EFAULT : 0ull;
+            /* 目录的 st_nlink 是 2 + 子目录数（Linux 语义）。最要紧的是
+             * /proc/<pid>/task：Chromium 的
+             * sandbox/linux/services/thread_helpers.cc 对已打开的目录 fd 做
+             * fstatat(fd, "self/task")，用 st_nlink 判断"是否单线程"——
+             * 单线程进程在 Linux 上恰好是 3（2 + 1 个线程）。返回 1 会命中它
+             * 的 CHECK，直接跳到 chromium 里的 int3;ud2 蹦床（G5 里
+             * zygote/renderer 崩在 0x8663a91 就是这么来的）。 */
+            u64 nl = 2ull;
+
+            if (proc_taskdir_(s, &pid) != 0u) {
+                u64 tc = (u64)lx_proc_thread_count(pid);
+
+                nl = (tc == 0ull) ? 3ull : (tc + 2ull);
+            }
+            if (fill_stat(ustat, 0u, 0ull, 0040755u) != 0) {
+                return (u64)0 - LX_EFAULT;
+            }
+            if (lx_user_ok(ustat + 16ull, 8ull, C6OS_PROT_W) == 0) {
+                return (u64)0 - LX_EFAULT;
+            }
+            *(u64 *)(ustat + 16ull) = nl;
+            return 0ull;
         }
         if (id != 0u) {
             u64 sz = (u64)proc_gen_(id, pid, &b);
@@ -3328,9 +4075,19 @@ static u64 getdents_vfs_(LxFile *f, u64 ubuf, u64 len)
 static void proc_dent_(const LxFile *f, u64 pos, char *nm, u32 *dtype)
 {
     static const char *const root_names[] = {
-        "meminfo", "uptime", "cpuinfo", "stat", "mounts", "net", "self"
+        "meminfo", "uptime", "cpuinfo", "stat", "mounts", "version",
+        "net", "sys", "self"
     };
-    static const char *const pid_names[] = { "status", "stat", "cmdline" };
+    /* name + d_type（4=DIR / 8=REG）。Linux 的 /proc/<pid> 目录里 fd/task
+     * 是目录，其余是普通文件。 */
+    static const struct { const char *name; u32 dtype; } pid_names[] = {
+        { "status", 8u }, { "stat", 8u }, { "cmdline", 8u },
+        { "comm", 8u }, { "auxv", 8u }, { "smaps", 8u }, { "statm", 8u },
+        { "maps", 8u }, { "fd", 4u }, { "task", 4u }
+    };
+    static const char *const tiddir_names[] = {
+        "status", "stat", "cmdline", "comm", "auxv", "smaps", "statm"
+    };
     u32 pids[64];
     u32 n;
     u32 i;
@@ -3350,7 +4107,8 @@ static void proc_dent_(const LxFile *f, u64 pos, char *nm, u32 *dtype)
 
             for (i = 0u; src[i] != '\0'; i++) { nm[i] = src[i]; }
             nm[i] = '\0';
-            *dtype = (seq_(src, "self") == 1 || seq_(src, "net") == 1) ? 4u : 8u;
+            *dtype = (seq_(src, "self") == 1 || seq_(src, "net") == 1 ||
+                      seq_(src, "sys") == 1) ? 4u : 8u;
             return;
         }
         pos -= (u64)n;
@@ -3364,10 +4122,15 @@ static void proc_dent_(const LxFile *f, u64 pos, char *nm, u32 *dtype)
         return;
     }
 
-    /* /proc/self/task：最小实现只列组长 tid。 */
-    if (f->node >= LX_PROC_TASKDIR_BASE && f->node < LX_PROC_TASKDIR_BASE + 0x10000u) {
-        if (pos == 0ull) {
-            proc_u32_((u32)(f->node - LX_PROC_TASKDIR_BASE), nm);
+    /* /proc/<pid>/task：列出**整个线程组**的 tid（Chrome 的 ThreadIterator
+     * 靠它枚举线程；以前只列组长，多线程渲染进程会漏掉 worker）。 */
+    if (f->node >= LX_PROC_TASKDIR_BASE &&
+        f->node < LX_PROC_TASKDIR_BASE + 0x10000u) {
+        u32 tgid = (u32)(f->node - LX_PROC_TASKDIR_BASE);
+
+        n = lx_proc_threads(tgid, pids, 64u);
+        if (pos < (u64)n) {
+            proc_u32_(pids[pos], nm);
             *dtype = 4u;
         } else {
             *dtype = 0u;
@@ -3375,23 +4138,40 @@ static void proc_dent_(const LxFile *f, u64 pos, char *nm, u32 *dtype)
         return;
     }
 
-    /* /proc/self/fd：按当前 fd 表枚举还活着的槽位。 */
-    if (f->node >= LX_PROC_FDDIR_BASE && f->node < LX_PROC_FDDIR_BASE + 0x10000u) {
+    /* /proc/<pid>/task/<tid>：该线程目录下的文件。 */
+    if (f->node >= LX_PROC_TIDDIR_BASE &&
+        f->node < LX_PROC_TIDDIR_BASE + 0x10000u) {
+        n = (u32)(sizeof tiddir_names / sizeof tiddir_names[0]);
+        if (pos < (u64)n) {
+            const char *src = tiddir_names[pos];
+
+            for (i = 0u; src[i] != '\0'; i++) { nm[i] = src[i]; }
+            nm[i] = '\0';
+            *dtype = 8u;
+        } else {
+            *dtype = 0u;
+        }
+        return;
+    }
+
+    /* /proc/self/fd：按当前 fd 表枚举还活着的槽位（fd 项是符号链接）。 */
+    if (f->node >= LX_PROC_FDDIR_BASE &&
+        f->node < LX_PROC_FDDIR_BASE + 0x10000u) {
         LxProc *cur = lx_cur_proc();
         u64 seen = 0ull;
-        u32 i;
+        u32 k;
 
         if (cur == (LxProc *)0 || cur->fd == (LxFdTab *)0) {
             *dtype = 0u;
             return;
         }
-        for (i = 0u; i < cur->fd->cap; i++) {
-            if (cur->fd->ent[i].node == LX_FD_NONE) {
+        for (k = 0u; k < cur->fd->cap; k++) {
+            if (cur->fd->ent[k].node == LX_FD_NONE) {
                 continue;
             }
             if (seen == pos) {
-                proc_u32_(i, nm);
-                *dtype = 8u;
+                proc_u32_(k, nm);
+                *dtype = 10u;               /* DT_LNK */
                 return;
             }
             seen++;
@@ -3413,11 +4193,11 @@ static void proc_dent_(const LxFile *f, u64 pos, char *nm, u32 *dtype)
 
     n = (u32)(sizeof pid_names / sizeof pid_names[0]);
     if (pos < (u64)n) {
-        const char *src = pid_names[pos];
+        const char *src = pid_names[pos].name;
 
         for (i = 0u; src[i] != '\0'; i++) { nm[i] = src[i]; }
         nm[i] = '\0';
-        *dtype = 8u;
+        *dtype = pid_names[pos].dtype;
         return;
     }
     *dtype = 0u;
@@ -3565,6 +4345,167 @@ u64 lx_fs_getdents64(u64 fd, u64 ubuf, u64 len)
     }
 }
 
+/* /proc/<pid|self>/fd/<n> → (pid, fd)。 */
+static u32 proc_fdlink_(const char *s, u32 *pid, u32 *fdn)
+{
+    const char *q;
+    const char *r;
+    u32 p;
+    u32 f;
+
+    q = proc_pfx_(s, "proc/");
+    if (q == (const char *)0) {
+        return 0u;
+    }
+    r = proc_pfx_(q, "self");
+    if (r != (const char *)0 && r[0] == '/') {
+        p = lx_proc_tid();
+        q = r + 1;
+    } else {
+        q = proc_dec_(q, &p);
+        if (q == (const char *)0 || q[0] != '/') {
+            return 0u;
+        }
+        q++;
+    }
+    r = proc_pfx_(q, "fd/");
+    if (r == (const char *)0) {
+        return 0u;
+    }
+    r = proc_dec_(r, &f);
+    if (r == (const char *)0 || r[0] != '\0') {
+        return 0u;
+    }
+    *pid = p;
+    *fdn = f;
+    return 1u;
+}
+
+static u32 put_str_(char *out, u32 o, u32 cap, const char *s)
+{
+    while (*s != '\0' && o < cap) {
+        out[o++] = *s++;
+    }
+    return o;
+}
+
+static u32 put_num_(char *out, u32 o, u32 cap, u32 v)
+{
+    char num[12];
+    u32 i = 0u;
+
+    proc_u32_(v, num);
+    while (num[i] != '\0' && o < cap) {
+        out[o++] = num[i];
+        i++;
+    }
+    return o;
+}
+
+/* 构造 /proc/<pid>/fd/<n> 的链接目标（Linux 语义）：
+ *   普通文件/设备 → 绝对路径；pipe/socket → "pipe:[N]"/"socket:[N]"；
+ *   eventfd 等 → "anon_inode:[...]"。返回目标长度，0 = 不是 fd 链接。 */
+static u32 proc_fdlink_target_(const char *ap, char *out, u32 cap)
+{
+    u32 pid = 0u;
+    u32 fdn = 0u;
+    LxProc *p;
+    LxFile *lf;
+    u32 o = 0u;
+
+    if (proc_fdlink_(ap, &pid, &fdn) == 0u) {
+        return 0u;
+    }
+    p = (pid == lx_proc_tid()) ? lx_cur_proc() : lx_proc_find(pid);
+    if (p == (LxProc *)0) {
+        p = lx_proc_find(pid);
+    }
+    if (p == (LxProc *)0 || p->fd == (LxFdTab *)0 || fdn >= p->fd->cap) {
+        return 0u;
+    }
+    lf = &p->fd->ent[fdn];
+    if (lf->node == LX_FD_NONE) {
+        return 0u;
+    }
+    /* 0/1/2（以及 exec 3<&0 这类复制）的 node 是 LX_FD_CONSOLE 哨兵，
+     * 不是设备打开实例，必须单独认，否则 readlink 目标为空。 */
+    if (lf->node == LX_FD_CONSOLE) {
+        return put_str_(out, 0u, cap, "/dev/console");
+    }
+    switch (lf->kind) {
+    case LX_FD_FILE:
+        if (lf->node < (u64)g_nodes) {
+            o = put_str_(out, o, cap, "/");
+            o = put_str_(out, o, cap, g_node[(u32)lf->node].name);
+        }
+        break;
+    case LX_FD_VFS:
+#if C6OS_VFS
+        if (lf->node >= LX_VDIR_BASE) {
+            u32 slot = (u32)(lf->node - LX_VDIR_BASE);
+
+            if (slot < (u32)LX_MAX_VDIR && g_dpath[slot][0] != '\0') {
+                o = put_str_(out, o, cap, g_dpath[slot]);
+            }
+        } else if (lf->node < (u64)OS_MAX_FILES &&
+                   g_vpath[(u32)lf->node][0] != '\0') {
+            o = put_str_(out, o, cap, g_vpath[(u32)lf->node]);
+        }
+#endif
+        break;
+    case LX_FD_DEV: {
+        LxOsFile *d = lx_dev_of(lf->node);
+
+        if (d != (LxOsFile *)0 && d->dev != (LxDev *)0 &&
+            d->dev->name != (const char *)0) {
+            o = put_str_(out, o, cap, "/");
+            o = put_str_(out, o, cap, d->dev->name);
+        }
+        break;
+    }
+    case LX_FD_PIPE_R:
+    case LX_FD_PIPE_W:
+        o = put_str_(out, o, cap, "pipe:[");
+        o = put_num_(out, o, cap, (u32)(lf->node & 0xffffffull));
+        o = put_str_(out, o, cap, "]");
+        break;
+    case LX_FD_SOCK:
+    case LX_FD_UNIX:
+        o = put_str_(out, o, cap, "socket:[");
+        o = put_num_(out, o, cap, (u32)(lf->node & 0xffffffull));
+        o = put_str_(out, o, cap, "]");
+        break;
+    case LX_FD_EVENTFD:
+        o = put_str_(out, o, cap, "anon_inode:[eventfd]");
+        break;
+    case LX_FD_EPOLL:
+        o = put_str_(out, o, cap, "anon_inode:[eventpoll]");
+        break;
+    case LX_FD_TIMERFD:
+        o = put_str_(out, o, cap, "anon_inode:[timerfd]");
+        break;
+    case LX_FD_SIGNALFD:
+        o = put_str_(out, o, cap, "anon_inode:[signalfd]");
+        break;
+    case LX_FD_PROC:
+        o = put_str_(out, o, cap, "anon_inode:[proc]");
+        break;
+    default:
+        break;
+    }
+    if (o == 0u) {
+        port_puts("[fdl:empty]");
+    } else {
+        if (o < cap) {
+            out[o] = '\0';
+        }
+        port_puts("[fdl:ok=");
+        port_puts(out);
+        port_puts("]");
+    }
+    return o;
+}
+
 /* M56：readlink/readlinkat —— 读取符号链接目标（不跟随）。
  * initramfs 的符号链接目标存在 cpio 数据区（mode=S_IFLNK，数据是目标字符串），
  * 直接用 fs_find_raw_（不跟随）查表后拷贝目标。filename 不补 NUL（Linux 语义），
@@ -3578,6 +4519,38 @@ u64 lx_fs_readlinkat(u64 dirfd, u64 upath, u64 ubuf, u64 bufsiz)
 
     if (at_path_(dirfd, upath, ap, (u64)sizeof ap) != 0) {
         return (u64)0 - LX_ENAMETOOLONG;
+    }
+    /* /proc/<pid>/fd/<n>：procfs 的只读虚拟符号链接（Crashpad 枚举 fd 时
+     * 对每一项 readlink；以前这里走 fs_find_raw 直接 ENOENT）。 */
+    {
+        char tgt[LOS_FS_PATH_MAX];
+        u32 tn = proc_fdlink_target_(ap, tgt, (u32)sizeof tgt);
+
+        if (tn != 0u) {
+            u64 kk;
+
+            if ((u64)tn > bufsiz) {
+                tn = (u32)bufsiz;
+            }
+            if (tn == 0u) {
+                return 0ull;
+            }
+            if (lx_user_ok(ubuf, (u64)tn, C6OS_PROT_W) == 0) {
+                return (u64)0 - LX_EFAULT;
+            }
+            for (kk = 0ull; kk < (u64)tn; kk++) {
+                *(u8 *)(ubuf + kk) = (u8)tgt[kk];
+            }
+            return (u64)tn;
+        }
+        {
+            u32 lpid = 0u;
+            u32 lfd = 0u;
+
+            if (proc_fdlink_(ap, &lpid, &lfd) != 0u) {
+                return (u64)0 - LX_ENOENT;      /* fd 已关闭 */
+            }
+        }
     }
     i = fs_find_raw(ap);
     if (i < 0) {

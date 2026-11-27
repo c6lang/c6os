@@ -411,6 +411,25 @@ static int deliver_(LxProc *p, SigView *v, u32 code, u32 force)
     }
     p->sig_pending &= ~(1ull << (sig - 1u));
 
+    /* M60：被调试的进程先经过 signal-delivery-stop（Linux 语义）。
+     * 调试者用 wait4 看到这次停下、读寄存器/内存，然后 PTRACE_CONT：
+     *   带信号 → 按 Linux 投递它（keep == sig）；
+     *   不带（sig=0）→ 这个信号被吞掉。
+     * 必须放在 handler 判定**之前**：被跟踪时连默认忽略的信号也会停下，
+     * 崩溃现场（SIGSEGV/SIGTRAP）更不能先被 handler 改掉。 */
+    if (p->tracer_pid != 0u) {
+        u32 keep = (u32)lx_ptrace_signal_stop(p, v->r, *v->rip, *v->rsp,
+                                              *v->rfl, sig);
+
+        if (keep == 0u) {
+            return 1;                       /* 调试者要求丢弃这个信号 */
+        }
+        if (keep != sig) {
+            p->sig_pending |= 1ull << (keep - 1u);   /* 换了信号：下一轮再投 */
+            return 1;
+        }
+    }
+
     h = p->sa[sig].handler;
     if (h == LX_SIG_IGN) {
         return 1;                           /* 忽略掉了，算处理完 */

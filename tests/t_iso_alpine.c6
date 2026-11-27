@@ -168,6 +168,46 @@ static const char kScript[] =
     "[ -n \"$rss\" ] && echo g5-rss=$rss; "
     "sleep 10; done; "
     "echo g5-done";
+#elif defined(C6OS_ALPINE_PROCFMT)
+/* G5 排查：把 /proc 原文原样 dump 到串口，交给 tests/proc_format_check.py
+ * 按 Linux 真实格式逐字段断言。Chrome 启动早期会严格解析这些文件，
+ * 字段缺失/顺序错/十六进制没补零都可能让解析器 CHECK 崩。 */
+static const char kScript[] =
+    "echo procfmt-alive; "
+    "echo @@PROC-MAPS-BEGIN@@; cat /proc/self/maps; echo @@PROC-MAPS-END@@; "
+    "echo @@PROC-STATUS-BEGIN@@; cat /proc/self/status; echo @@PROC-STATUS-END@@; "
+    "echo @@PROC-STAT-BEGIN@@; cat /proc/self/stat; echo @@PROC-STAT-END@@; "
+    "echo @@PROC-COMM-BEGIN@@; cat /proc/self/comm; echo @@PROC-COMM-END@@; "
+    "echo @@PROC-CMDLINE-BEGIN@@; od -An -tx1 /proc/self/cmdline; "
+    "echo @@PROC-CMDLINE-END@@; "
+    "echo @@PROC-AUXV-BEGIN@@; od -An -tx1 /proc/self/auxv; "
+    "echo @@PROC-AUXV-END@@; "
+    "echo @@PROC-SMAPS-BEGIN@@; cat /proc/self/smaps; echo @@PROC-SMAPS-END@@; "
+    "echo @@PROC-CPUINFO-BEGIN@@; cat /proc/cpuinfo; echo @@PROC-CPUINFO-END@@; "
+    "echo @@PROC-MEMINFO-BEGIN@@; cat /proc/meminfo; echo @@PROC-MEMINFO-END@@; "
+    "echo @@PROC-VERSION-BEGIN@@; cat /proc/version; echo @@PROC-VERSION-END@@; "
+    "echo @@PROC-TASKDIR-BEGIN@@; ls /proc/$$/task; "
+    "echo @@PROC-TASKDIR-END@@; "
+    "echo @@PROC-TASKDETAIL-BEGIN@@; "
+    "for t in /proc/$$/task/*; do echo TASKID:$t; cat $t/comm; cat $t/stat; "
+    "cat $t/status; done; "
+    "echo @@PROC-TASKDETAIL-END@@; "
+    "echo @@PROC-FDDIR-BEGIN@@; ls -l /proc/$$/fd; echo @@PROC-FDDIR-END@@; "
+    "echo @@PROC-FDLINK-BEGIN@@; "
+    "for f in /proc/$$/fd/*; do echo FDLINK:$f; readlink $f; done; "
+    "echo @@PROC-FDLINK-END@@; "
+    "echo @@PROC-FDTEST-BEGIN@@; "
+    "readlink /proc/1/fd/0; echo readlinkrc=$?; "
+    "readlink /proc/$$/fd/0; echo readlink2rc=$?; "
+    "ls -l /proc/1/fd/0; echo ls_fd_rc=$?; "
+    "echo @@PROC-FDTEST-END@@; "
+    "echo @@PROC-SYSKERNEL-BEGIN@@; "
+    "cat /proc/sys/kernel/randomize_va_space; "
+    "cat /proc/sys/kernel/pid_max; "
+    "cat /proc/sys/kernel/threads-max; "
+    "cat /proc/sys/kernel/ns_last_pid; "
+    "echo @@PROC-SYSKERNEL-END@@; "
+    "echo procfmt-done";
 #else
 /* 交给 Alpine /bin/sh 的脚本，作为 `sh -c` 的第三个 argv。
  *

@@ -1330,6 +1330,13 @@ void lx_syscall_do(LxRegs *r)
         r->rax = lx_sig_altstack(a0, a1);
         return;
 
+    /* M60：ptrace。crashpad 在 guest 里 attach 崩溃进程、读寄存器与栈，
+     * 这是把 renderer 的真实崩溃调用栈打出来的唯一通道。
+     * 实现与请求号见 linux/ptrace.c；a1 是 i64（-1 也有意义）。 */
+    case LX_SYS_ptrace:
+        r->rax = lx_ptrace(a0, (i64)a1, a2, a3);
+        return;
+
     case LX_SYS_kill:
         /* M14-2：pid<=0 的三种广播语义（0=本组，-1=全体，<-1=指定组）。
          * shell 的 `kill -TERM -%d` 和 Ctrl-C 都靠它。 */

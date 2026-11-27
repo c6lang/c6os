@@ -90,12 +90,15 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 2) 关键页：Chrome 崩溃 vaddr 0x8663a91 落在 LOAD#3（p_offset=0xfc8000,
-     *    p_vaddr=0xfc9000），所以文件偏移 = 0x8663a91 - 0x1000 = 0x8662a91。
-     *    按文件顺序取整页比对，并打印那个字节本身。 */
+    /* 2) 关键页：Chrome 崩溃点 guest 地址 0x8663a91。这个 PIE 的装载基址是
+     *    0x400000（日志里的 ripvma=0x13c9000 与 ELF p_vaddr=0xfc9000 反推得
+     *    到），LOAD#3 的文件偏移 = ELF 虚拟地址 - 0x1000，所以
+     *    文件偏移 = 0x8663a91 - 0x400000 - 0x1000 = 0x8262a91。
+     *    （早先漏掉 0x400000 时这里算成了 0x8662a91，是错的。）
+     *    按文件顺序取整页比对，并打印那个字节本身（应为 0xcc，即 int3）。 */
     {
-        unsigned long long page = 0x8662000ull;
-        unsigned long long keyoff = 0x8662a90ull;
+        unsigned long long page = 0x8262000ull;
+        unsigned long long keyoff = 0x8262a90ull;
         size_t len = PAGE;
 
         if (page + PAGE <= n) {
@@ -124,10 +127,11 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 3) 野写探测：往 /tmp 连续写 G5_SPRAY_MB 兆，然后回看刚才那页。
+    /* 3) 野写探测：往 /tmp 连续写若干兆，然后回看刚才那页。
      *    如果内核某条写入路径绕过 PTE 直接写物理内存（ramfs 越界、
-     *    DMAP 算错物理地址等），页缓存里的这页就会变 —— 这正是 Chrome
-     *    文本页被改写（0xd7 变 0xcc）的同类现象。 */
+     *    DMAP 算错物理地址等），页缓存里的这页就会变。Chrome 的崩溃已经
+     *    确认是它自己的 IMMEDIATE_CRASH 蹦床，不是文本页被改写，所以这条
+     *    探针只作为内核内存完整性回归，不再对应任何已知崩溃。 */
     {
         const char *sp = "/tmp/mmtest-spray.bin";
         unsigned long long mb = 256ull;
@@ -136,7 +140,7 @@ int main(int argc, char **argv)
         if (sfd >= 0) {
             static char chunk[65536];
             unsigned long long k;
-            unsigned long long page = 0x8662000ull;
+            unsigned long long page = 0x8262000ull;
 
             memset(chunk, 0x5a, sizeof(chunk));
             for (k = 0ull; k < (mb << 20) / (unsigned long long)sizeof(chunk); k++) {

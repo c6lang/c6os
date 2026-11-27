@@ -18,6 +18,7 @@
 #include "c6os/port.h"
 #include "c6os/linux_abi.h"
 #include "c6os/linux_proc.h"
+#include "los/los_fs.h"
 
 #define UNIX_PATH_MAX 108u
 #define UNIX_QDEPTH   8u
@@ -305,6 +306,20 @@ u64 lx_unix_bind(u64 fd, u64 uaddr, u64 ulen)
     s->len = len;
     s->abstract = abstract;
     s->bound = 1u;
+    /* 路径名 socket 必须在文件系统里可见：Chromium 的 ProcessSingleton 在
+     * bind 之后会 stat 这个路径（检查"是 socket 且 mode 是 0700"，见
+     * chrome/browser/process_singleton_posix.cc；不满足就直跳
+     * int3;ud2 蹦床，也就是 G5 里 browser 的 0x65d7bf6 崩溃）。以前这里
+     * 只在内存表里记名字（"不落真实 VFS"），stat 直接失败。这里先把节点
+     * 建出来，mode 由随后的 chmod 收窄。 */
+    if (abstract == 0u && path[0] == '/') {
+        INT32 nfd = LOS_FsOpen((const CHAR *)path,
+                               (UINT32)(LOS_O_CREAT | LOS_O_RDWR));
+
+        if (nfd >= 0) {
+            (void)LOS_FsClose(nfd);
+        }
+    }
     return 0ull;
 }
 

@@ -40,6 +40,10 @@
 #define LX_WCONTINUED  8u
 #define LX_WEXITED     4u                 /* waitid: WEXITED */
 #define LX_WNOWAIT     0x1000000u         /* waitid: WNOWAIT（不收尸） */
+/* __WALL：crashpad / gdb / strace 都用 wait4(pid, &st, __WALL, 0) 等调试事件。
+ * 我们的等待语义是"进程表里全局扫描"，不需要 __WCLONE 那一套，但选项位必须
+ * 认，否则直接 EINVAL（这就是 crashpad 之前拿不到 stop 的第一个原因）。 */
+#define LX_WALL        0x40000000u
 
 /* 作业控制 / SIGCHLD 的 si_code */
 #define LX_CLD_EXITED    1
@@ -215,6 +219,23 @@ typedef struct LxProc {
     u32 proc_pad;
     u32 exc_streak;               /* 连续无法解析的异常次数：>=3 直接按 SIGSEGV 杀 */
     u32 fpu_pad;
+    /* M60：ptrace 调试通道（linux/ptrace.c）。
+     * 进程表槽位是清零分配的，所以新进程天然"没被跟踪"。
+     *   tracer_pid      调试者 pid（0 = 没被跟踪）
+     *   ptrace_stop     1 = 有一个"停下"事件还没交给调试者
+     *   ptrace_seen     wait4 已经上报过这次 stop（Linux 每个 stop 只报一次）
+     *   ptrace_snap     ptrace_regs 里有一份停下瞬间的用户寄存器现场
+     *   ptrace_in_stop  正卡在信号投递点的等待循环里（CONT 带的信号才有效）
+     *   ptrace_regs     struct user_regs_struct 快照（x86-64 固定 27 个 qword） */
+    u32 tracer_pid;
+    u32 ptrace_stop;
+    u32 ptrace_seen;
+    u32 ptrace_snap;
+    u32 ptrace_in_stop;
+    u32 ptrace_resume_sig;
+    u32 ptrace_opts;
+    u32 ptrace_pad;
+    u64 ptrace_regs[27];
     /* 用户态 FXSAVE 区（512B，必须 16 字节对齐）。抢占式多线程下 XMM/x87
      * 是进程私有上下文：少了它，一个线程的 SSE 运算会被另一个线程改掉。 */
     u8 fx_state[512] __attribute__((aligned(16)));
@@ -358,6 +379,25 @@ u32      lx_proc_tid(void);
 LxProc  *lx_proc_find(i64 pid);
 void     lx_proc_wake(LxProc *p);
 void     lx_proc_wake_all(void);      /* G2：设备（evdev）有数据/空间时唤醒等待者 */
+/* M60：以 LX_P_STOP 状态让出 CPU，直到被 SIGCONT / PTRACE_CONT 置回 READY。
+ * 和 lx_proc_block() 的唯一区别是状态字：停止态不进 pick_next_，wait4 的
+ * WUNTRACED/__WALL 分支也认它。 */
+void     lx_proc_block_stop(void);
+
+/* ---- M60：ptrace（linux/ptrace.c）--------------------------------------
+ * 系统调用号（x86-64）放在这里和实现一起，因为 ptrace 的请求号/结构布局
+ * 本身就是这份实现的一部分。 */
+#define LX_SYS_ptrace 101
+#define LX_PTRACE_REGS_N 27u              /* struct user_regs_struct 的 qword 数 */
+
+/* ptrace(2)：req/pid/addr/data 都是系统调用原样传进来的四个参数。
+ * 返回值遵循 Linux 约定（0 / 正向数据 / 负 errno）。 */
+u64  lx_ptrace(u64 req, i64 pid, u64 addr, u64 data);
+/* 信号投递点（linux/sig.c 的 deliver_）在真正投递之前调用：
+ * 若当前进程被跟踪，就把现场交给调试者并停住，直到 PTRACE_CONT。
+ * 返回续行时要投递的信号号（0 = 调试者要求吞掉）。 */
+int  lx_ptrace_signal_stop(LxProc *p, const LxRegs *r, u64 rip, u64 rsp,
+                           u64 rflags, u32 sig);
 
 /* L6 信号（linux/sig.c） */
 void lx_sig_reset(LxProc *p);

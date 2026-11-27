@@ -70,12 +70,16 @@
 >   没生效（`linux/elf64.c` 按 `p_flags` 设 R/W/X，且 CR0.WP=1）、IDT
 >   向量表错位（`x86_exc_table[0..31]` 与 `.irp` 桩一一对应）、STAR 导致的
 >   syscall 期 CS=0（已修，g4 由 RED 转 PASS）、SCM_CREDENTIALS（已补）。
-> - **仍解释不了的现象**：`rip-1` 处（0x8663a90 = `41 ff d7` 的末字节
->   0xd7；0x65d7bf5 = `4d 8b 2c 24` 的首字节 0x4d）在文件里**都不是
->   0xcc**，而 `vec=3` 只可能来自 `int3`。所以要么内存里的文本页被改写成
->   0xcc（可文本页只读、内核写也会 #PF），要么这个 #BP 不是普通 `int3`。
->   这正是下一步要回答的问题，最省事的手段是**补最小 ptrace**，让
->   crashpad 在 guest 里把真实调用栈打出来（而不是靠猜）。
+> - **崩点就是 `IMMEDIATE_CRASH` sled（结论修正）**：进程内地址 = 0x400000 +
+>   ELF 虚拟地址，ELF 虚拟地址 = 文件偏移 + 0x1000。按这个换算，
+>   zygote 的 0x8663a91 → 文件偏移 **0x8262a91**，那里正是 `cc 0f 0b`
+>   （`int3; ud2`）；browser 的 0x65d7bf6 → 0x61d6bf6，同样落在
+>   `cc 0f 0b` 上；`--headless=old` 的新崩点 0x4481c41、0x68a0fbe 也一样。
+>   **所以四个崩点全是 Chrome 自己的 `IMMEDIATE_CRASH()`（CHECK 失败）**，
+>   不是代码页被改写、也不是异常向量错——之前"0x8663a90 不是 0xcc"的
+>   结论是偏移算错了 0x400000（把进程地址直接当 ELF 虚拟地址比）。
+>   剩下唯一要回答的问题就是**哪条 CHECK 失败**，最省事的手段仍是
+>   **补最小 ptrace**，让 crashpad 在 guest 里把真实调用栈打出来。
 
 ---
 
@@ -513,3 +517,79 @@ FAIL: linuxabi-g5（guest kScript 尚未接入 g5-ready（tests/t_iso_alpine.c6�
    `SIGPIPE`；跑 `G5_LONG_SECONDS=120` 的快速长稳。
 5. 崩溃修复后（另一代理）再跑默认 30 min 长稳，按实测调整
    `G5_LONG_RSS_MAX_MB` / `G5_LONG_RSS_GROWTH_PCT`。
+---
+
+## 2026-11-28 第四轮（把两个 CHECK 定位到内核 ABI 缺口）
+
+这一轮先用控制变量法排掉了"Chrome 参数"这条路：`--no-zygote`、
+`--single-process --no-zygote`、`--disable-features=...`、crashpad 关闭组都
+**不能**消除 browser 的崩溃；`--headless=old` 只是换了一个崩溃地址。所以问题
+在内核侧，不在 GPU/V8/feature。
+
+### 0. 复现基址（先纠正一个算错的偏移）
+
+日志里 `ripvma=0x13c9000-0xcca1000` 与 ELF 的 `p_vaddr=0xfc9000` 相减得到
+**装载基址 0x400000**。于是：
+
+```
+guest 地址 = 0x400000 + ELF 虚拟地址
+文件偏移   = ELF 虚拟地址 - 0x1000   (LOAD#3: p_offset=0xfc8000, p_vaddr=0xfc9000)
+=> 文件偏移 = guest 地址 - 0x401000
+```
+
+按这个换算复核四个崩点（zygote 的两个 0x8663a91、browser 的 0x65d7bf6、
+`--headless=old` 的 0x4481c41 与 0x68a0fbe），**全是 `cc 0f 0b`
+（`int3; ud2`）的 `IMMEDIATE_CRASH` 蹦床**。之前"rip-1 处不是 0xcc、文本页
+被改写"的结论是把 guest 地址直接当 ELF 虚拟地址比了，**错在漏加 0x400000**；
+`#BP` 压入的是 int3 的下一条指令，所以 `rip-1` 才是那个 `0xcc`。
+
+### 1. zygote / renderer：`/proc/<pid>/task` 的 `st_nlink`（已修）
+
+`0x8663a90` 那个蹦床的调用者反汇编出来是
+`sandbox/linux/services/thread_helpers.cc::IsSingleThreadedImpl`：
+
+```
+0x8263940:  push %rbp; ...; mov %fs:0x28,%rax        ; 有 canary，说明是正常函数
+0x8263970:  call 0x82644b0                            ; openat(dir, ...)
+0x82639dd:  jbe 0x8263a90                             ; <= 2 就跳 int3;ud2
+0x8263a22:  cmp $0x3,%rbx                             ; return st_nlink == 3
+```
+
+`%rbx` 来自对已打开目录 fd 的 `fstatat(fd, "self/task", &st, 0)` 里的
+`st_nlink`。Linux 的目录 `st_nlink` 是 **2 + 子目录数**；`/proc/<pid>/task`
+就是 **2 + 线程数**，单线程进程恰好是 **3**（也就是它用来判断"单线程"的那个
+值）。c6os 的 `linux/fs.c::fill_stat()` 对所有路径硬编码 `st_nlink = 1`
+（`statx` 也是 1），于是这条 CHECK 每次必炸。
+
+修法：`lx_fs_statat` 的 procfs 目录分支按路径算 nlink——`/proc/<pid>/task`
+（含 `/proc/self/task`）取 `2 + lx_proc_thread_count(pid)`（拿不到时按单线程
+的 3），其它 proc 目录取 2；`lx_fs_statx` 不再硬编码 1，改成沿用 legacy
+stat 的 nlink（u64@16 → u32@16）。
+
+### 2. browser：`ProcessSingleton` 的启动 CHECK（待修）
+
+browser 崩的 `0x65d7bf6` 落在 `chrome/browser/process_singleton_posix.cc`
+一带（相邻 rodata 有 `Failed to bind() `、`readlink failed` 等字符串）。它的
+冷块里同样有 `je/jne` 直跳裸蹦床，比较值里出现过 `0x1c0`（= 0700），很像对
+singleton socket 文件的 **类型/权限/ino** 检查。方向：`bind()` 建出来的路径要
+表现为 `S_IFSOCK`、mode 0700、同一 socket 的 ino 稳定，并且 `fstatat`/`stat`
+两条路径给出一致结果。这一条还没动。
+
+### 3. `--headless=old` 暴露的第三个缺口：memfd 读写 fd 的 inode
+
+老 headless 走另一条启动路径，日志里先出现
+`platform_shared_memory_region_posix.cc(260) Writable and read-only inodes
+don't match; bailing`。也就是说同一个 memfd/shm 的读写两个 fd，`st_ino`
+必须相同——我们的实现现在不一致。这一条也还没动。
+
+### 4. 并行查出来的 busybox 回归（与 G5 无关，但同一批内核改动引入）
+
+`check-alpine-busybox` 从 PASS 变成 610 处失败并中止。基线
+（`7a9d9f1^`）在同一台机器上跑是 `PASS: alpine busybox（A 段 304 applet × 2
+派发形式 + F 段 150 条功能验证）`，所以是回归。根因：`7a9d9f1` 把 **CR0.WP
+从开机就打开**（内核写用户只读页也会 #PF），于是内核里"直接拿用户指针当普通
+指针 memcpy"的写路径，在目标页不是 COW 只读页时会触发内核态 #PF 并停机
+（日志：`!! CPU 异常 vec=14 err=3 cs=8 rip=0x28dc4 cr2=0x7fefffffd030`，
+rip 落在 copy-to-user 助手里）。Linux 的正确语义是返回 `-EFAULT`。修法：
+在写用户缓冲前做写权限探测（COW 先私有化），不可写就 EFAULT，而不是让内核
+停机。

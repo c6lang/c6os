@@ -1069,7 +1069,7 @@ X86S_C6    := $(X86S_MAIN) kernel/task.c6 kernel/tick.c6 \
 
 # personality 的 bring-up 目标（L1 ring3 / L2 ELF）不链接调度器，
 # 免得带入 port_cur_ctx 之类的调度钩子。
-ifneq ($(filter user elf g0 g0n g1 g1f g2 fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 net ip ping udp tcp iso fatw alp chrome g4 g5,$(X86S_NAME)),)
+ifneq ($(filter user elf g0 g0n g1 g1f g2 fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5,$(X86S_NAME)),)
 X86S_C6    := $(X86S_MAIN)
 endif
 
@@ -1082,7 +1082,7 @@ X86S_C6        += kernel/vfs.c6 kernel/romfs.c6 kernel/ramfs.c6 \
                   kernel/fsapi.c6 kernel/blkdev.c6 kernel/fatfs.c6 kernel/heap.c6
 # vfs 走的是"精简对象列表"，里面本来就有 mmu.o/ata.o；只有默认完整内核目标
 # 才需要额外补这两个（重复传同一个 .o 会 multiple definition）。
-ifneq ($(filter user elf fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 net ip ping udp tcp iso fatw alp chrome g4 g5,$(X86S_NAME)),)
+ifneq ($(filter user elf fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5,$(X86S_NAME)),)
 X86S_OBJ_EXTRA :=
 else
 X86S_OBJ_EXTRA := $(X86S_DIR)/obj/mmu.o $(X86S_DIR)/obj/ata.o $(X86S_DIR)/obj/fwcfg.o
@@ -1125,7 +1125,7 @@ X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
 endif
 
 # L2/L3 载荷：再多带磁盘、ELF64 加载器与 initramfs。
-ifneq ($(filter elf g0 g0n g1 g1f g2 fs dyn vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 net ip ping udp tcp iso fatw chrome g4 g5,$(X86S_NAME)),)
+ifneq ($(filter elf g0 g0n g1 g1f g2 fs dyn vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw chrome g4 g5,$(X86S_NAME)),)
 X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
               $(X86S_DIR)/obj/console.o $(X86S_DIR)/obj/irq.o \
               $(X86S_DIR)/obj/irq_asm.o $(X86S_DIR)/obj/libc.o \
@@ -1133,6 +1133,7 @@ X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
               $(X86S_DIR)/obj/user_entry.o $(X86S_DIR)/obj/ata.o $(X86S_DIR)/obj/fwcfg.o \
               $(X86S_DIR)/obj/sys.o $(X86S_DIR)/obj/elf64.o \
               $(X86S_DIR)/obj/fs.o $(X86S_DIR)/obj/sig.o \
+              $(X86S_DIR)/obj/ptrace.o \
               $(X86S_DIR)/obj/proc.o $(X86S_DIR)/obj/tty.o $(X86S_DIR)/obj/vma.o \
               $(X86S_DIR)/obj/socket.o $(X86S_DIR)/obj/afunix.o $(X86S_DIR)/obj/fdt.o \
               $(X86S_DIR)/obj/pty.o $(X86S_DIR)/obj/dev.o \
@@ -1344,6 +1345,10 @@ $(X86S_DIR)/obj/tty.o: linux/tty.c
 	clang $(X86CFLAGS) -Iinclude -c -o $@ $<
 
 $(X86S_DIR)/obj/sig.o: linux/sig.c
+	@mkdir -p $(X86S_DIR)/obj
+	clang $(X86CFLAGS) -Iinclude -c -o $@ $<
+
+$(X86S_DIR)/obj/ptrace.o: linux/ptrace.c
 	@mkdir -p $(X86S_DIR)/obj
 	clang $(X86CFLAGS) -Iinclude -c -o $@ $<
 
@@ -1816,6 +1821,13 @@ $(M57_ELF): $(M57_SRC)
 M59_SRC := tests/linux/m59socketpair.c
 M59_ELF := $(X86)/m59socketpair.elf
 $(M59_ELF): $(M59_SRC)
+	@mkdir -p $(dir $@)
+	gcc -static -Os -s -o $@ $<
+
+# ---- M60：ptrace（Chrome crashpad 在 guest 里 attach 取栈的最小集合） ----
+M60_SRC := tests/linux/m60ptrace.c
+M60_ELF := $(X86)/m60ptrace.elf
+$(M60_ELF): $(M60_SRC)
 	@mkdir -p $(dir $@)
 	gcc -static -Os -s -o $@ $<
 
@@ -3213,6 +3225,11 @@ DISK_DEPS  := $(M59_ELF) $(FS_IMG)
 DISK_MB    := 16
 DISK_APP   = dd if=$(M59_ELF) of=$@ bs=512 seek=1024 conv=notrunc status=none; \
              dd if=$(FS_IMG) of=$@ bs=512 seek=4096 conv=notrunc status=none
+else ifeq ($(X86S_NAME),m60)
+DISK_DEPS  := $(M60_ELF) $(FS_IMG)
+DISK_MB    := 16
+DISK_APP   = dd if=$(M60_ELF) of=$@ bs=512 seek=1024 conv=notrunc status=none; \
+             dd if=$(FS_IMG) of=$@ bs=512 seek=4096 conv=notrunc status=none
 else ifeq ($(X86S_NAME),m27)
 DISK_DEPS  := $(M27_ELF) $(M27_FS)
 DISK_MB    := 16
@@ -3985,6 +4002,20 @@ check-linuxabi-m59: x86-m59
 		| grep -q "^PASS: m59socketpair" \
 	  && echo "PASS: linux-abi M59（socketpair）" \
 	  || { echo "FAIL: linux-abi M59"; tail -30 /tmp/check-m59.log; exit 1; }
+
+# ---- M60：ptrace（crashpad attach 崩溃进程、读寄存器与栈） ----
+x86-m60: caps-check-x86
+	$(MAKE) X86S_NAME=m60 X86S_MAIN=tests/t_x86_fs.c6 LINUX_ABI=1 C6OS_VFS=1 \
+		$(X86)/m60-disk.img
+
+check-linuxabi-m60: x86-m60
+	@timeout 60 qemu-system-x86_64 -m 256M \
+		-drive format=raw,file=$(X86)/m60-disk.img,if=ide \
+		-boot c -nographic -serial stdio -monitor none -no-reboot 2>&1 \
+		| tr -d '\r' | tee /tmp/check-m60.log \
+		| grep -q "^PASS: m60ptrace" \
+	  && echo "PASS: linux-abi M60（ptrace）" \
+	  || { echo "FAIL: linux-abi M60"; tail -30 /tmp/check-m60.log; exit 1; }
 # ---------------------------------------------------------------------------
 # lwIP（IP 栈）—— 见 docs/wifi-plan.md §207
 #

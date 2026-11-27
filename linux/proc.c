@@ -11,6 +11,9 @@
 #include <c6os/linux_vma.h>
 #include <c6os/port.h>
 
+/* 前向声明：fd 表清理（execve 的 CLOEXEC 扫尾）在 pipe_drop_ 定义之前就用到它。 */
+static void pipe_drop_(LxFile *fe);
+
 /* LX_ARG_MAX / LX_ARG_BYTES 见 linux_abi.h（elf64.c 压栈时也用同一份）。 */
 
 /* 管道（M13-3c）：对象在 kernel heap，环形缓冲区按需从 4KB 长到 64KB。
@@ -153,9 +156,120 @@ u32 lx_proc_list(u32 *out, u32 cap)
     return n;
 }
 
-static void pipe_drop_(LxFile *fe);
+/* ---- G5：/proc 需要的按 pid / 线程组查询 ------------------------------- */
+
+/* lx_proc_find(i64) 的实现在本文件后面（M60 的线程组感知版本，头文件声明）。 */
+
+u32 lx_proc_thread_count(u32 tgid)
+{
+    u32 n = 0u;
+    u32 i;
+
+    if (g_proc == (LxSlot *)0 || tgid == 0u) {
+        return 0u;
+    }
+    for (i = 0u; i < g_proc_cap; i++) {
+        LxProc *p = g_proc[i].p;
+
+        if (p == (LxProc *)0 || p->state == LX_P_FREE) {
+            continue;
+        }
+        if ((p->tgid != 0u ? p->tgid : p->pid) == tgid) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* 线程组里的全部 tid（Atomics：/proc/self/task 目录），返回写入个数。 */
+u32 lx_proc_threads(u32 tgid, u32 *out, u32 cap)
+{
+    u32 n = 0u;
+    u32 i;
+
+    if (g_proc == (LxSlot *)0 || tgid == 0u) {
+        return 0u;
+    }
+    for (i = 0u; i < g_proc_cap && n < cap; i++) {
+        LxProc *p = g_proc[i].p;
+
+        if (p == (LxProc *)0 || p->state == LX_P_FREE) {
+            continue;
+        }
+        if ((p->tgid != 0u ? p->tgid : p->pid) == tgid) {
+            out[n++] = p->pid;
+        }
+    }
+    return n;
+}
+
+u32 lx_proc_last_pid(void)
+{
+    return (u32)(g_pid_next - 1ull);
+}
+
+/* exec 时的初始用户栈指针：/proc/<pid>/{cmdline,auxv} 从这里按 Linux 的
+ * 初始栈布局还原（argc/argv/envp/auxv）。Linux 的 mm->saved_auxv 是 exec 时
+ * 存的一份；这里只存指针，读取时按需从用户栈取。fork 出来的子进程是同一份
+ * 地址空间副本，随 fork 继承。 */
+typedef struct {
+    u32 pid;
+    u32 pad;
+    u64 rsp;
+} LxExecRsp;
+
+static LxExecRsp *g_exec_rsp;
+static u32 g_exec_rsp_cap;
+static u32 g_exec_rsp_n;
+
+void lx_proc_set_exec_rsp(u32 pid, u64 rsp)
+{
+    u32 i;
+
+    if (pid == 0u) {
+        return;
+    }
+    for (i = 0u; i < g_exec_rsp_n; i++) {
+        if (g_exec_rsp[i].pid == pid) {
+            g_exec_rsp[i].rsp = rsp;
+            return;
+        }
+    }
+    if (g_exec_rsp_n == g_exec_rsp_cap) {
+        u32 ncap = (g_exec_rsp_cap == 0u) ? 16u : g_exec_rsp_cap * 2u;
+        LxExecRsp *ne = (LxExecRsp *)port_kcalloc((u64)ncap, sizeof(LxExecRsp));
+
+        if (ne == (LxExecRsp *)0) {
+            return;
+        }
+        for (i = 0u; i < g_exec_rsp_n; i++) {
+            ne[i] = g_exec_rsp[i];
+        }
+        if (g_exec_rsp != (LxExecRsp *)0) {
+            port_kfree(g_exec_rsp);
+        }
+        g_exec_rsp = ne;
+        g_exec_rsp_cap = ncap;
+    }
+    g_exec_rsp[g_exec_rsp_n].pid = pid;
+    g_exec_rsp[g_exec_rsp_n].rsp = rsp;
+    g_exec_rsp_n++;
+}
+
+u64 lx_proc_exec_rsp(u32 pid)
+{
+    u32 i;
+
+    for (i = 0u; i < g_exec_rsp_n; i++) {
+        if (g_exec_rsp[i].pid == pid) {
+            return g_exec_rsp[i].rsp;
+        }
+    }
+    return 0ull;
+}
 static void fd_free_hook_(LxFile *fe);
 static void pipe_ref_(const LxFile *fe);
+static void pipe_drop_(LxFile *fe);
 static u64  n_(u64 v);             /* 负 errno（定义在本文件后部） */
 
 static void mem_zero_(u8 *p, u64 n)
@@ -672,7 +786,15 @@ static void stop_(u32 pid, u32 sig)
 
 void lx_proc_job_stop(u32 pid, u32 sig)
 {
+    LxProc *c = cur_();
+
     stop_(pid, sig);
+    /* M60：自己停自己（raise(SIGSTOP) / kill(getpid(), SIGTSTP)）必须真的让出
+     * CPU。以前只把状态字改成 LX_P_STOP，进程接着把用户代码跑下去 —— wait4
+     * 的停止事件就成了"事后通知"，ptrace 的 attach-stop 更是完全失效。 */
+    if (c != (LxProc *)0 && c->pid == pid && c->state == LX_P_STOP) {
+        lx_proc_block_stop();
+    }
 }
 
 void lx_proc_job_cont(u32 pid)
@@ -927,6 +1049,27 @@ void lx_proc_block(void)
     resched_();
     c->wait_kind = LX_WAIT_NONE;
     /* 被唤醒后从这里继续：调用点必须重新检查条件 */
+}
+
+/* M60：以 LX_P_STOP 状态让出 CPU。
+ *
+ * 和 lx_proc_block() 的唯一区别就是状态字：LX_P_STOP 不进 pick_next_（所以
+ * 不会有别的进程把"停着的"调试目标顺便调度起来），wait4 的 WUNTRACED/__WALL
+ * 分支和 ptrace 的 stop 上报都认这个状态。被 SIGCONT / PTRACE_CONT 置回
+ * LX_P_READY 之后，本函数在 lx_ctx_switch() 之后返回，调用点接着跑（和
+ * lx_proc_block 的语义一样：醒来后自己重新检查条件）。 */
+void lx_proc_block_stop(void)
+{
+    LxProc *c = cur_();
+
+    if (c == (LxProc *)0) {
+        return;
+    }
+    c->state = LX_P_STOP;
+    c->intr = 0u;
+    c->intr_sig = 0u;
+    c->wait_kind = LX_WAIT_NONE;
+    resched_();
 }
 
 /* 刚醒过来：是被信号打断的吗？（M14-3）。取一次就清掉，避免下次误报。 */
@@ -1467,6 +1610,9 @@ u64 lx_proc_fork(LxRegs *r)
     g_pid_next++;
     ch->ppid = par->pid;
     ch->tgid = ch->pid;                   /* fork 出来的是新线程组 */
+    /* exec 初始栈是地址空间的一部分，fork 后子进程在同一批地址上看到同样的
+     * 内容（/proc/child/{cmdline,auxv} 在 exec 前仍应可读）。 */
+    lx_proc_set_exec_rsp(ch->pid, lx_proc_exec_rsp(par->pid));
     ch->pgid = par->pgid;                 /* fork 继承进程组与会话（Linux 语义） */
     ch->sid = par->sid;
     ch->as = as;
@@ -1544,7 +1690,11 @@ u64 lx_proc_fork(LxRegs *r)
  *   pid < -1  → 进程组 = |pid|  */
 static int waited_(const LxProc *par, const LxProc *c, i64 pid)
 {
-    if (c->ppid != par->pid) {
+    /* M60：调试关系也算"可等待关系"。crashpad 的 tracer 是被调试进程 fork
+     * 出来的子进程（chrome_crashpad_handler），被调试者反而是它的**父进程**，
+     * 只按 ppid 匹配会让 attach-stop 永远等不到。 */
+    if (c->ppid != par->pid && c->tracer_pid != par->pid &&
+        c->tracer_pid != par->tgid) {
         return 0;
     }
     if (pid > 0) {
@@ -1605,7 +1755,8 @@ u64 lx_proc_wait4(i64 pid, u64 ustatus, u64 options, u64 urusage)
     if (par == (LxProc *)0) {
         return n_((u64)LX_ECHILD);
     }
-    if ((options & ~((u64)LX_WNOHANG | (u64)LX_WUNTRACED | (u64)LX_WCONTINUED)) != 0ull) {
+    if ((options & ~((u64)LX_WNOHANG | (u64)LX_WUNTRACED | (u64)LX_WCONTINUED |
+                     (u64)LX_WALL)) != 0ull) {
         return n_((u64)LX_EINVAL);
     }
     if (ustatus != 0ull &&
@@ -1627,7 +1778,14 @@ u64 lx_proc_wait4(i64 pid, u64 ustatus, u64 options, u64 urusage)
             has_child = 1;
             if (c->state == LX_P_ZOMBIE) {
                 report = 1;
-            } else if (c->state == LX_P_STOP && (wflags & (int)LX_WUNTRACED) != 0) {
+            } else if (c->ptrace_stop != 0u) {
+                /* M60：ptrace 的停止事件只报一次，而且**不需要** WUNTRACED
+                 * —— Linux 下调试者对自己的 tracee 就是无条件收得到
+                 * stop（crashpad 用 wait4(pid, &st, __WALL, 0)）。 */
+                report = (c->ptrace_seen == 0u) ? 1 : 0;
+            } else if (c->state == LX_P_STOP &&
+                       ((wflags & (int)LX_WUNTRACED) != 0 ||
+                        (wflags & (int)LX_WALL) != 0)) {
                 report = 1;
             } else if (c->state != LX_P_STOP && c->cont_seen != 0ull &&
                        (wflags & (int)LX_WCONTINUED) != 0) {
@@ -1652,6 +1810,9 @@ u64 lx_proc_wait4(i64 pid, u64 ustatus, u64 options, u64 urusage)
                     c->state = LX_P_FREE;
                     port_as_unref(c->as);  /* 最后一个线程的 AS：到这里才真正拆 */
                     c->as = 0ull;
+                } else if (c->ptrace_stop != 0u) {
+                    /* 停止事件已交付，但进程**保持停着**等 PTRACE_CONT。 */
+                    c->ptrace_seen = 1u;
                 } else if (c->state == LX_P_STOP) {
                     c->resumed = 0u;       /* 停止事件已交付，停止状态继续保留 */
                 } else {
@@ -1665,6 +1826,8 @@ u64 lx_proc_wait4(i64 pid, u64 ustatus, u64 options, u64 urusage)
                 c->state = LX_P_FREE;
                 port_as_unref(c->as);
                 c->as = 0ull;
+            } else if (c->ptrace_stop != 0u) {
+                c->ptrace_seen = 1u;       /* M60：stop 事件已交付，仍保持停着 */
             } else if (c->state != LX_P_STOP) {
                 c->cont_seen = 0ull;
             }
@@ -2047,6 +2210,7 @@ u64 lx_proc_execve(u64 upath, u64 uargv, u64 uenvp, LxRegs *r)
     r->rbx = 0ull;
     r->rax = 0ull;
     ((LxFrame *)r)->user_rsp = rsp;
+    lx_proc_set_exec_rsp(cur_()->pid, rsp);
 #if C6OS_DEBUG_PROC
     port_puts("[exec] pid=");
     pdec_(cur_()->pid);
