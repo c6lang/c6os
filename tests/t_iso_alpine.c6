@@ -165,7 +165,7 @@ static const char kScript[] =
     "mkdir -p /run/user/0 /dev/shm; chmod 700 /run/user/0; "
     "rm -rf /tmp/chrome; "
     "echo g5-compositor-start; "
-    "/usr/bin/c6wl --socket=/run/user/0/wayland-0 --fb=/dev/fb0 "
+    "setsid /usr/bin/c6wl --socket=/run/user/0/wayland-0 --fb=/dev/fb0 "
     "--input=/dev/input/event0 --width=800 --height=600 > /tmp/c6wl.log 2>&1 & "
     "sleep 2; "
     "echo g5-compositor-up; "
