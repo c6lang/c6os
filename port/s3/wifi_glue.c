@@ -7167,6 +7167,19 @@ __asm__(
     "    mov.n a2, a3\n"
     "    callx0 a8\n"
     "    retw.n\n"
+    /* §1960 换到一段**独立的深栈**上再调，绕开任务栈余量不足/窗口溢出。 */
+    "    .align 4\n"
+    "    .global s3_call_on_stack\n"
+    "    .type s3_call_on_stack, @function\n"
+    "s3_call_on_stack:\n"
+    "    entry a1, 16\n"
+    "    s32i a1, a4, 0\n"        /* 旧 sp 存在新栈顶（栈向下长，不会被动到） */
+    "    mov.n a8, a2\n"          /* fn */
+    "    mov.n a2, a3\n"          /* arg0 */
+    "    mov.n a1, a4\n"          /* 新栈顶 */
+    "    callx0 a8\n"
+    "    l32i a1, a1, 0\n"        /* 读回旧 sp */
+    "    retw.n\n"
     ".popsection\n"
 );
 
@@ -7186,10 +7199,15 @@ void s3_reapply_cfg(void)
     if (g_s3_msg_cfg != 0u) {
         /* §1958 不在调用后立刻 printf（window 溢出多半是这条引起的），
          * 只把返回值记进诊断槽 [34]。 */
-        /* §1959 用 call0 壳调它（见 port/s3/abi_thunk.S: s3_call_windowed1） */
-        extern int s3_call_windowed1(void *fn, void *arg0);
-        g_s3_diag[34] = (u32)s3_call_windowed1((void *)&wifi_set_config_process,
-                                              (void *)g_s3_msg_cfg);
+        /* §1960 在 osi_malloc 出来的 2KB 独立栈上调用，避免任务栈不够/窗口溢出 */
+        extern int s3_call_on_stack(void *fn, void *arg0, void *sp);
+        extern void *osi_malloc(u32 n);
+        unsigned char *stk = (unsigned char *)osi_malloc(2048u);
+        if (stk != 0) {
+            g_s3_diag[34] = (u32)s3_call_on_stack((void *)&wifi_set_config_process,
+                                                 (void *)g_s3_msg_cfg,
+                                                 (void *)(stk + 2048u - 64u));
+        }
     }
 }
 #endif

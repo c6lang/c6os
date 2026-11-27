@@ -41098,3 +41098,33 @@ s3_call_windowed1`），所以壳只能写成 `wifi_glue.c` 里的内联 `__asm_
 **另有一条更省事的路**：既然 `g_wifi_heap_mem+35828` 就是库的 STA 配置副本，
 可以绕开这个函数，直接把端口填好的 `wifi_sta_config_t` 拷过去
 （前提是那份内存在初始化后地址稳定，可用 `find`/GDB 先验证两轮是否一致）。
+
+### §1960 换到独立 2KB 深栈上调用：**还是崩，但定位到了 entry**
+
+用 `osi_malloc(2048)` 拿一段栈，`s3_call_on_stack(fn, arg, sp)`（内联汇编：
+`entry a1,16; s32i a1,a4,0`（旧 sp 存新栈顶）`; mov a1,a4; callx0 a8;
+l32i a1,a1,0; retw.n`）在独立栈上调用。真板：
+
+```
+exccause = 0 (IllegalInstruction)
+epc1     = 0x4203d33c   ← **正是 wifi_set_config_process 的 entry 指令**
+excvaddr = 0
+bt: #0 _vec_default  #1 0x4203d33c  #2 0x7fca49fe(corrupt)
+```
+⇒ **崩在 `entry a1,64` 这条指令上**，不是栈、不是参数。
+`entry` 要分配新的寄存器窗口；窗口用完时会抛 WindowOverflow，
+而端口的窗口溢出处理（`S3_SPILL_SHELL`，§1638 那条链）显然接不住
+——异常变成 cause=0 并停在 entry 上。
+
+**这意味着**：只要 `wifi_set_config_process` 内部的调用嵌套一深，
+从这个内核里调它就必崩。端口能安全调的库函数都是浅的
+（`entry a1,32` + 少量嵌套，比如 `esp_wifi_scan_get_ap_num`）。
+
+（`s3_call_on_stack` / `s3_call_windowed1` 两个汇编壳留在代码里，
+由 `S3_REAPPLY_CFG` 控制，默认不编译。**注意 `abi_thunk.S` 没有链进
+wifi 构建**，壳必须写成 `wifi_glue.c` 里的内联 `__asm__`。）
+
+**下一步（绕开窗口溢出）**：不调这个函数，直接把端口填好的
+`wifi_sta_config_t` 写进库的 STA 配置副本。§1958 已经证明那份副本在
+`g_wifi_heap_mem+35828` 附近；下一轮先用两轮真板验证地址是否稳定，
+再顺着它反查持有点（在 DRAM 里找指向它的指针），拿到固定入口后直接 memcpy。
