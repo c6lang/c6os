@@ -42692,3 +42692,37 @@ PC=0x4203c871  #0 wifi_hw_start
    （但接口位图已被置 up，说明失败点在标记之后）。
 2. 放行位图 `(*(u32*)0x3fcef93c)+49` 仍是 **0x00**，`TXQ0(0x60033d08)` 仍是 0
    ⇒ 帧仍在 `ppTxPkt` 的丢弃分支。这是下一步唯一的靶子。
+
+#### §2088 ★★★★★ `ppTxPkt` 的"放行检查"其实是 `wDevCtrl` 的队列位图
+ROM 的 `ppTxPkt` 实现（0x4003d740）在入口用一条 `callx8` 调放行检查，
+在目标上反汇编该检查（0x40041164）得到：
+```
+40041164: entry a1,32
+40041167: l32r a8,[0x4003fb18] (0x3fcef93c)   ← **ROM 里写死的固定 RAM 地址**
+4004116a: l32i.n a8, a8, 0                     ; a8 = *(wDevCtrl_ptr)
+4004116c: l8ui  a8, a8, 49                     ; 位图
+4004116f: ssr a2 ; srl a2, a8 ; extui a2,a2,0,1
+40041178: retw.n
+```
+**`0x3fcef93c` 在 IDF 的 link map 里是 `wDevCtrl_ptr`**（同族：
+`0x3fcef940 g_osi_funcs_p`、`0x3fcef934 g_lmac_cnt_ptr`、`0x3fcef944 pp_wdev_funcs`）——
+端口是**照抄 IDF 的 RAM 布局**来放这些全局指针的。
+真板实测：`wDevCtrl_ptr = 0x3fcbb8ac`，`*(wDevCtrl_ptr) = 0x3fcc9c80`（在端口自己的
+WiFi 堆里），该结构 `+49` = **0x00**。
+⇒ 位图全 0 ⇒ 队列 0..7 全被判为"忙" ⇒ 每一帧都被丢弃。
+**结论：`+49` 不是端口能随便写的开关，而是库自己的 `wDevCtrl` 队列状态。**
+
+#### §2089 新发现的隐患：`[g_osi_funcs_p + 0x1E8]` 落在表外
+- `g_wifi_osi_funcs` 真板地址 **0x3fcc6144**，`g_osi_funcs_p` 指向它 ✓；
+- 头文件 `include/c6os/wifi_osi.h` 明确：**S3 上共 120 个字段，
+  `_version` 在 0，`_magic` 在 119（偏移 0x1DC）**；
+- 真板读到：`+0x1D8 = 0x42011234`、`+0x1DC = 0xdeadbeaf`（正是 `_magic` ✓）、
+  `+0x1E0 = 0x0000000c`、`+0x1E4 = 0`、**`+0x1E8 = 0x6f666577`（= ASCII "wefo"，
+  正是 SSID "weforpay.com" 的头 4 字节！）**
+⇒ 结构体在 0x1E0 结束，**字段 122（0x1E8）已经在表外，落到相邻的 SSID 缓冲区上**。
+而 ROM 的 `ppTxPkt` 恰好要通过 `[osi_funcs+0x1e8]` 间接调用 —— 那个"函数指针"
+现在是 `0x6f666577`，**跳过去必然非法指令**。这很可能就是 §2078 里
+`EXCCAUSE=0 / EPC1=0x4003d746` 那次崩溃的真正原因（不是 eb 构造问题）。
+**下一步**：确认 `ppTxPkt` 用的是哪个基址（ROM 有自己的一套 `g_osi_funcs_p`），
+以及 S3 的 ROM `ppTxPkt` 是否要求这张表在 `_magic` 之后还有内部字段；
+若是，则需在 `wifi_osi_funcs_t` 之后补一段安全占位并填上正确的 lmac 回调。
