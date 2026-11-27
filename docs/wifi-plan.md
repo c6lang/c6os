@@ -42792,3 +42792,45 @@ ppTask 读到的是悬垂指针。已改用 `.bss` 里现成的 `g_s3_diag[34]` 
   `ppMapTxQueue` 返回非 1 的分支，帧根本没链进队列**（这解释了为什么它
   返回 0 却不发射）。
 ⇒ 下一步：让 `ppMapTxQueue` 返回 1 并把 eb 链进队列 1。
+
+#### §2093 ★★★★★ 帧从来没进过软件队列 —— `ppMapTxQueue` 返回 7，而 ROM `ppTxPkt` 只认 1/2
+真板读软件 TX 队列（`pTxRx`(0x3fcef954) → `TxRxCxt` 0x3fcbb120，
+队列头在 `pTxRx + (q+102)*8 + 8`）：
+```
+q=0 sentinel@0x3fcbb454 next = 0
+q=1 sentinel@0x3fcbb45c next = 0
+q=2 sentinel@0x3fcbb464 next = 0
+```
+**三条软件队列全空** ⇒ `ppTxPkt` 那 105 次 `return 0` **没有一次真的入队**。
+再看 ROM `ppTxPkt` 对 `ppMapTxQueue`（`pp_wdev_funcs+212` = 0x40381c34）返回值的处理：
+```
+0x4003d7b8: bnez a10, 0x4003d820
+0x4003d820: bnei a10, 1, 0x4003d861   ; **必须正好 == 1 才入队**
+0x4003d861: bnei a10, 2, 0x4003d867   ; == 2 ⇒ 丢弃
+0x4003d867: movi a2,0 ; retw.n         ; 其它 ⇒ 直接返回 0（不入队、不报错）
+```
+而 `ppMapTxQueue` 的实际返回是 **`movi.n a2, 7`**（另有 `movi a2, 0` 的路径）：
+```
+40381c52: movi a2, 240 ; ... 40381c5c: bnei a2,64,...
+40381c86: movi.n a2, 7
+40381ca8: movi.n a2, 0 ; j 40381da2
+```
+⇒ **ROM 的 `ppTxPkt` 与库里这份 `ppMapTxQueue` 的返回值约定不一致（1/2 vs 7/0）**，
+帧被 `0x4003d867` 那条"静默返回 0"的路吞掉。
+**这解释了全部现象：`ppTxPkt` 恒返回 0（看着像成功）、队列恒空、
+`ppProcessTxQ(1)` 返回 -2（无可取帧）、TXQ 寄存器恒 0。**
+
+`hal_mac_tx_set_ppdu` 直推方案（`S3_TX_KICK`）实测崩溃：
+`CAUSE=0 EPC1=0x4003b4cc VADDR=0x4 a2=0x3fcc1080` ——
+该函数从 0x42024cc4 附近的代码看**有 a8/a9/a10/a11/a12 多个入参**，
+`(eb, 0)` 两个参数远远不够，会拿垃圾值解引用。
+
+#### §2094 本轮结束状态
+- 稳定构建 952 行 / `[swp] ev=b`（模式修复 + `wifi_hw_start` 解旋都保留）。
+- 新增开关：`S3_MODE_REAL`、`S3_CLR_245`（默认开，是真修复）；
+  `S3_PP_NUDGE`/`S3_PP_TXSTART`/`S3_PP_TXQ_CALL`/`S3_TX_KICK`（诊断用）。
+- **下一步唯一靶子**：让帧真正入队。两条路：
+  1. 手工按 `ppTxPkt` 的格式把 eb 链进 `pTxRx+ (q+102)*8 + 8`
+     （`*(sentinel) = eb`，`*(sentinel+8) = eb+40`），再调 `ppProcessTxQ(1)`；
+  2. 绕过 `ppMapTxQueue` 的返回值分歧 —— 找一个返回 1 的等价回调替换
+     `pp_wdev_funcs+212`。
