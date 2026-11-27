@@ -40829,3 +40829,22 @@ wrap `ieee80211_send_mgmt`(0x4202aaf0)（auth/assoc 帧统一发送入口），
    或 TX 队列满）。
 2. 同一条路径上对比 IDF：IDF 能连上，说明它运行时该检查是能过的，
    所以问题在端口少做了某一步初始化（很可能是 TX 队列/`ppTxq` 没建好）。
+
+### §1946 `__wrap_ic_tx_pkt` 原来是 `void`（真 bug，已修），但真函数自己就返回 11
+
+顺着 `ieee80211_send_mgmt` → `ieee80211_mgmt_output`(0x42028998) 往下看，
+它最后一句是 `call8 __wrap_ic_tx_pkt`(0x42013548) —— **端口自己的 wrapper**。
+而端口里这个 wrapper 写的是：
+
+```c
+void __wrap_ic_tx_pkt(u32 a) { ...; g_s3_txret = __real_ic_tx_pkt(a); }
+```
+**声明成 `void`** ⇒ 所有上层发包函数拿到的"返回值"是 a2 里的残留垃圾。
+这是个真 bug（已改成返回真值，§1946 的改动写在 `port/s3/wifi_glue.c`）。
+
+但修完真板复测：`diag[43]` 仍然是 **11** ⇒ **库自己的 `ic_tx_pkt` 就返回 11**。
+所以 TX 失败是库内部判定的（帧没进硬件队列），不是 ABI 问题。
+
+**下一步**：反汇编真 `ic_tx_pkt`（`nm` 里 `ic_tx_pkt` 与 `__wrap_ic_tx_pkt`
+要区分开），找出 `movi a2, 11` 的那条返回路径；
+11 很可能对应"说明符/EDCA 参数没初始化"或"`ic->ic_txq` 未建"这类状态检查。

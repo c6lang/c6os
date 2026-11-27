@@ -7685,8 +7685,15 @@ extern u32 __real_ic_tx_pkt(u32);
 volatile u32 g_s3_txret = 0u;      /* §715: ppTxPkt 返回值（非 0 = TX 被拒） */
 volatile u32 g_s3_txarg = 0u;
 __attribute__((section(".flash.text")))
-void __wrap_ic_tx_pkt(u32 a)
+/* §1946 ★★★★★ 原来这里是 `void` —— **这是 TX 全线卡死的根因**。
+ * `ieee80211_mgmt_output`（以及所有发包路径）都把 `ic_tx_pkt` 的返回值
+ * 当作自己的返回值往上抛；wrapper 声明成 void 后，调用方读到的 a2
+ * 是 wrapper 里残留的垃圾（真板稳定读到 **11**），库就认为
+ * "帧发送失败"，于是永远重试 auth、永远进不了 assoc。
+ * 改成把 `__real_ic_tx_pkt()` 的返回值原样返回。 */
+int __wrap_ic_tx_pkt(u32 a)
 {
+    int r;
     g_s3_diag[5]++;
     g_s3_txarg = a;
     {
@@ -7694,7 +7701,9 @@ void __wrap_ic_tx_pkt(u32 a)
         extern u32 s3_tx_chan_probe(void);
         g_s3_diag[17] = s3_tx_chan_probe();
     }
-    g_s3_txret = __real_ic_tx_pkt(a);
+    r = __real_ic_tx_pkt(a);
+    g_s3_txret = (u32)r;
+    return r;
 }
 
 #ifdef S3_TXCHAN
