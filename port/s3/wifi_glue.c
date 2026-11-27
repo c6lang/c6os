@@ -4083,6 +4083,18 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
          * 让 STA 状态机发出 probe/RX。这里照抄同样的顺序。 */
         _do_wifi_start(1);
         s3_ets_printf("[do] ok\n");
+#ifdef S3_REAPPLY_CFG
+        /* §1955 ★★★★★ 把 STA 配置**重新应用一次**。
+         * 反汇编 `wifi_set_config_process`(0x4203d238) 开头：
+         *     a11 = msg[8]                    ; 接口号
+         *     if (a11 != 0) -> AP 分支
+         *     a2 = g_ic[4]                    ; STA vif 指针
+         *     if (*(u8*)(a2+0x154) == 1) { log; return 0x3006; }  ← **SCAN 状态就拒绝**
+         * 真板实测 vif[0x154] = **1**，而 vif 是 scan 之后才进入这个状态的：
+         * ppTask 很晚才处理 0x30B（配置消息），那时已经在扫描 ⇒ 配置被拒 ⇒ 
+         * `connect chan=0` / `failed to get bss for bssid=0:0:0:0:0:0`。
+         * 所以在 `_do_wifi_start(1)` 之后（vif 还没进 SCAN）立刻补应用一次。 */
+#endif
         ic_enable_rx();
         s3_ets_printf("[rx] ok\n");
 #ifdef S3_RX_RESTART
@@ -7099,6 +7111,17 @@ void s3_ap_list_dump(void)
     unsigned char *recs = (unsigned char *)osi_malloc(8u * 128u);
     unsigned short nn = 8u;
     u32 k;
+    /* §1954 同时把 IC 结构里的关键指针记进诊断槽（flash 侧写，零 IRAM）：
+     * [35] = IC[0]（端口 hack 写的堆指针）  [36] = IC[4]（STA vif 指针）
+     * [38] = IC[0x100+233]（模式）          [39] = IC+0x2b4 尾部哨兵 */
+    {
+        extern unsigned char g_ic[];
+        volatile u32 *icp = (volatile u32 *)(void *)g_ic;
+        g_s3_diag[35] = icp[0];
+        g_s3_diag[36] = icp[4];
+        g_s3_diag[38] = (u32)*(volatile unsigned char *)(void *)((u32)(void *)g_ic + 0x100u + 233u);
+        g_s3_diag[39] = icp[9];
+    }
     if (recs == 0) { return; }
     {
         int rr = esp_wifi_scan_get_ap_records(&nn, (void *)recs);
@@ -7126,6 +7149,26 @@ void s3_pp_msg_note(void *msg)
     if (n < 12u) {
         g_s3_diag[37] = n + 1u;
         s3_ets_printf("[pm] c=%x h=%x\n", m[0], m[1]);
+    }
+}
+#endif
+
+#ifdef S3_REAPPLY_CFG
+/* §1956 在 flash 里补应用 STA 配置：
+ *  1) `wifi_init_process` 的 memset 会清掉 IC+0x1b4 的 WPA 回调表指针，先补装；
+ *  2) 这时 vif 状态还不是 SCAN(1)，`wifi_set_config_process` 才会真正接受配置。
+ * 放在 flash 里，零 IRAM；也给 windowed ABI 换一个更宽的窗口上下文。 */
+__attribute__((noinline))
+__attribute__((section(".flash.text")))
+void s3_reapply_cfg(void)
+{
+    extern u32 g_s3_msg_cfg;
+    extern void s3_wpa_cb_install(void);
+    extern int wifi_set_config_process(void *msg);
+    s3_wpa_cb_install();
+    if (g_s3_msg_cfg != 0u) {
+        int r = wifi_set_config_process((void *)g_s3_msg_cfg);
+        s3_ets_printf("[refg] r=%d\n", r);
     }
 }
 #endif

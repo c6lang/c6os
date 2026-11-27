@@ -41003,3 +41003,64 @@ exccause=0 excvaddr=0x48
 **下一步（最省事的一条）**：反汇编 `wifi_set_config_process`(0x4203d238)，
 看它在什么条件下才真正写 STA 配置（很可能要求 `g_ic` 的 netif/接口已
 attach，或要求 `msg[8]` 的 ifx == 对应接口号），把缺失的前置条件补上。
+
+### §1954 IC 结构真板读数（`g_ic` = 0x3fcd54e0，是**结构体本身**）
+
+用 flash 侧的 `s3_ap_list_dump` 把关键字段写进诊断槽（零 IRAM）：
+
+```
+IC[0]        = 0x3fcd63a0     ← 端口 §1598 写进去的堆指针
+IC[4]        = 0x3fccf560     ← STA vif 指针（**有效**）
+IC+0x100+233 = 3              ← 模式字段
+IC[9]        = 9
+vif[0x154]   = **1**          ← ★ 关键
+```
+⚠️ 之前几次我把 `g_ic` 当成 0x3fcd54d0，其实是 **0x3fcd54e0**（差 16 字节），
+所有基于旧地址的读数全部作废。**每次都要 `nm` 现取。**
+
+### §1955 ★★★★★ 配置被拒的真因：`vif[0x154] == 1`（SCAN 中不允许改配置）
+
+反汇编 `wifi_set_config_process`(0x4203d238) 开头：
+
+```
+a11 = msg[8]                      ; 接口号，非 0 走 AP 分支
+a2  = g_ic[4]                     ; STA vif
+a10 = *(u8*)(a2 + 0x154)
+bnei a10, 1, cont                 ; != 1 才继续
+wifi_log(...); return 0x3006      ; == 1（SCAN 状态）直接拒绝
+```
+真板 `vif[0x154] = 1` ⇒ **配置消息被丢弃**（返回 0x3006），
+STA 状态里的 ssid/bssid/channel 一直是 0 ⇒ `connect chan=0`、
+`failed to get bss for bssid=0:0:0:0:0:0`（§1950）、DRAM 里只有一份 SSID（§1953）。
+
+**为什么 vif 在 SCAN**：ppTask 处理 0x30B 时扫描早已开始（端口把 ppTask 泵在
+扫描循环里）。配置必须在 `_do_wifi_start(1)` 之后、扫描开始之前应用。
+
+### §1956 手工补应用：能跑通配置处理，但**返回时崩**
+
+在 `_do_wifi_start(1)` 之后直接调 `wifi_set_config_process(g_s3_msg_cfg)`：
+
+1. 第一次崩在 `sta_is_wpa3_enabled`：`IC[0x1b4]`（WPA 回调表指针）是 **NULL**，
+   读 `NULL+0x48`（excvaddr=0x48）。原因：`wifi_init_process` 会
+   `memset(g_ic,0,0x2b4)`，把 §1773 提前装好的回调表指针清掉。
+   ⇒ 在调用前补装 `s3_wpa_cb_install()`。
+2. 补装之后配置处理**真的跑通**了（真板打出
+   `WPA3 Disabled for station, disabling wpa3 compatible mode`），
+   但紧接着在 `call8 wifi_set_config_process` **返回处**（epc1=0x42013025，
+   即 call 的下一条）进 `_vec_default`，`excvaddr=0`，窗口链是乱的。
+   ⇒ 判定为 **windowed ABI 窗口溢出/返回地址错乱**（§1638 那条老问题），
+   不是配置本身的错。
+
+### §1957 「让 ppTask 自己早点处理」也不行
+
+把补应用换成 `for (200) os_task_yield_force();`，想在 vif 还是 INIT 时
+让 ppTask 处理 0x30B ⇒ 真板 185 行就崩（比原来更早）。
+⇒ 主动让出在这套无抢占内核里不安全。
+
+**下一步**（三选一，按代价排序）：
+1. 给 `s3_reapply_cfg` 换一个**栈更宽**的调用上下文（例如新建一个专用任务，
+   在它自己的栈上调），绕开 window 溢出。
+2. 找 `wifi_set_config_process` 的**内部等价路径**：只写 STA 配置那几个字段
+   （ssid/bssid/channel/authmode），不碰后面会崩的部分。
+3. 干脆绕过库的配置：让 `cnx_sta_connect_cmd` 直接吃端口自己填的结构
+   （§816 那条路之前缺的正是 `get_current_bss`，现在 vif 有效了可以再试）。
