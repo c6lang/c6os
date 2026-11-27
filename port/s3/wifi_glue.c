@@ -7583,6 +7583,19 @@ void s3_timer_sweep(void)
         }
     }
 #endif
+#ifdef S3_MACEV_SAMPLE
+    {
+        extern volatile u32 g_s3_macev[6];
+        u32 ev_ = *(volatile u32 *)(void *)0x60033C3Cu;
+        u32 en_ = *(volatile u32 *)(void *)0x60033C38u;
+        g_s3_macev[0] = g_s3_macev[0] + 1u;
+        g_s3_macev[2] = ev_;
+        g_s3_macev[3] = g_s3_macev[3] | ev_;
+        g_s3_macev[4] = en_;
+        if (ev_ != 0u) { g_s3_macev[1] = g_s3_macev[1] + 1u; }
+        if (en_ != 0u) { g_s3_macev[5] = g_s3_macev[5] + 1u; }
+    }
+#endif
 #ifdef S3_DRAIN_ACQ
                 /* §2110 ★★★★★ **把 AC 队列里的帧真正交给 MAC。**
                  * 由 §2107 得到的确切结构（真板实测）：
@@ -9953,6 +9966,11 @@ volatile u32 g_s3_txr[4] = { 0u, 0u, 0u, 0u };
  *   [0] = 扫到 head!=0 的次数      [1] = 实际调用 lmacTxFrame 的次数
  *   [2] = 最后一次的 ac            [3] = 最后一次的 eb */
 volatile u32 g_s3_drain[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+/* §2198 MAC 事件/中断寄存器的采样统计：
+ *   [0]=采样次数  [1]=0x60033C3C 非 0 的次数  [2]=最后一次 0x60033C3C
+ *   [3]=所有 0x60033C3C 的按位或  [4]=最后一次 0x60033C38  [5]=0x60033C38 非 0 次数
+ * 目的：一次性区分"硬件从不产生 MAC 事件"和"产生了但没人处理"。 */
+volatile u32 g_s3_macev[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
 /* §2146 把每次 `ic_tx_pkt` 的 eb 指针按顺序存下来，
  * [4] 是计数。跑完后 GDB dump 这几个 eb 就能看到库把帧链到了哪里。 */
 volatile u32 g_s3_txeb[12] = { 0u,0u,0u,0u,0u, 0u,0u,0u,0u,0u, 0u,0u };
