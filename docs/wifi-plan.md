@@ -40147,3 +40147,71 @@ a9 = *(u32 *)a2;  *(u32 *)(g_ic + 0x130) = a9;   ← 一条链表
 **结论**：整条链的唯一硬依赖仍然是 **ppTask 能跑**。
 下一轮最值得试的是"跑 ppTask 但不改任何 ioctl 分发指针"（§1897 那次崩溃时
 `g_config_func` 可能已被 §1795 的补丁污染，需确认干净后再试）。
+
+### §1918/§1919 ppTask **真的在跑**——`g_config_func` 符号错位之谜破解
+
+**§1918 符号错位（本轮最重要发现）**
+
+`nm` 一直显示 `__wrap_ieee80211_ioctl_process` 在 `0x4037c524`、30 字节，
+但真板 `x/8xb 0x4037c524` 读到的是 `42 a2 25 b4 02 a8 12 81` ——
+**别的函数中段**，没有 `entry a1,N` 前导。同一地址的
+`osi_recursive_mutex_create`（0x4037c518）大小是 0x50，**直接把
+0x4037c524 盖住了**。对象文件里这个函数是完全正确的
+（`objdump build/wifi/obj/wifi_glue.o` → `entry a1, 32` ✓），
+所以问题在链接层：**`--wrap` 造出来的 `__wrap_<name>` 符号在这个
+工程里拿不到正确地址**（试过 `noinline` / `used` / 显式
+`section(".flash.text")`，符号地址依旧落在别的函数中间）。
+
+**修法**：函数改名成普通名字 `s3_ioctl_wrap_real`，再用
+`-Wl,--defsym=__wrap_ieee80211_ioctl_process=s3_ioctl_wrap_real`
+把 `--wrap` 需要的别名接上去。真板验证：
+```
+nm  -> 42010d50 T s3_ioctl_wrap_real / 42010d50 T __wrap_ieee80211_ioctl_process
+x/8xb 0x42010d50 -> 36 41 00 20 a2 20 22 af   （entry a1,32 ✓）
+x/1wx 0x3fcef8c0 -> 0x42010d50                （g_config_func 指向它 ✓）
+```
+
+**§1919 ppTask 在跑的**直接证据**：
+
+有了正确的分发指针以后，真板 GDB 现场第一次出现完整调用链：
+```
+#0 _vec_default ()
+#1 s3_ioctl_wrap_real ()          ← 我们 0x42010d50 那个函数
+#2 ppTask ()                      ← 库的 ppTask
+#3 s3_task_tramp ()               ← 端口建的任务蹦床
+```
+⇒ **ppTask 是一个活着的任务、会取消息、会走 `g_config_func` 分发 ioctl。**
+以前所有"ppTask 不跑"的判断，是因为分发指针本身是坏的（一进去就炸，
+看起来像没跑）。
+
+**崩溃点定位**：`ieee80211_ioctl_process`（0x42039fd0）反汇编
+
+```
+42039fd0: entry a1, 32
+42039fd3: bnez.n a2, 42039fec      ← msg != NULL 才正常
+42039fd5: movi.n a12, 1
+42039fda: movi.n a11, 2            ← 打印 "ioctl process null msg"
+42039fe1: call8 wifi_log
+42039fe4: movi a3, 0x102           ← 错误码
+42039fe7: j 4203a067               ← ★ 跳到公共尾部
+...
+4203a067: l8ui a8, a2, 1           ← ★★ 这里**直接解引用 a2**
+```
+⇒ **库自己的 NULL 分支是坏的**：它打完日志不返回，而是落到
+`l8ui a8, a2, 1`。真板 `exccause=0`、`excvaddr=0x1` 正好对上
+"a2 == NULL，读地址 1"。
+
+而且把 `g_config_func` 换成**库自己的** `ieee80211_ioctl_process`
+（`-DS3_USE_REAL_IOCTL`）也炸在同一处 ⇒ **不是我们 wrapper 的 ABI 问题**，
+是确实有东西往 ppTask 丢 **NULL 消息**。
+
+给 wrapper 加地址区间护栏（`msg < 0x3f000000 || >= 0x40000000` 直接丢弃）
+没能挡住，因为现场 `a2 = 0x50000100`（RTC 地址）、崩溃发生在库内部的
+另一条分支（`epc1 = 0x4203a097`）—— 说明**消息结构本身**也不对，
+不只是空指针。
+
+**当前基线**：启用本修复后日志 181 行，停在 `[snif] normal filter on`
+之后、ppTask 分发第一条 ioctl 时。这比之前的 865 行"看起来跑完扫描
+但其实什么都没连上"更接近真相：**现在是真在跑库的代码，只是消息是坏的。**
+下一轮目标：找出谁往 ppTask 投了 NULL/非消息指针（`__wrap_pp_post`
+已能看到 queue/数据，把 `ppq` 与 data 打出来即可）。

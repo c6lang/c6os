@@ -5686,6 +5686,13 @@ int __wrap_ieee80211_ioctl_init(void)
      * 这就是 §1887/§1897 那些 "符号落在别的函数中间 / 没有 entry 前导"
      * 之谜的真正答案：那一段是**相邻函数**的尾部。
      * 这里用一个编译期可见、运行期永不成立的引用把它钉住。 */
+#ifdef S3_USE_REAL_IOCTL
+    /* §1919 ★★ 让 ppTask 的 ioctl 分发**直接**落到库自己的函数上，
+     * 完全绕过我们那个 30 字节的 wrapper（排除 ABI/寄存器映射嫌疑）。 */
+    extern int __real_ieee80211_ioctl_process(void *msg);
+    *(volatile u32 *)0x3fcef8c0u = (u32)(void *)&__real_ieee80211_ioctl_process;
+    s3_ets_printf("[ioctlinit] real=%x\n", *(volatile u32 *)0x3fcef8c0u);
+#endif
     {
         extern int s3_ioctl_wrap_real(void *msg);
         if (*(volatile u32 *)0x3fcef8c0u == 0xDEADBEEFu) {
@@ -7034,8 +7041,12 @@ int s3_ioctl_wrap_real(void *msg)
     return 0;
 #endif
 #ifdef S3_IOCTL_GUARD
-    /* §1795：分发到 NULL 消息就直接拒绝（真板就是这里崩的）。 */
-    if (msg == 0) { return -1; }
+    /* §1795：分发到 NULL 消息就直接拒绝（真板就是这里崩的）。
+     * §1919 扩展成**地址区间检查**：真板上库的 ioctl 主函数
+     * `bnez.n a2` 判空之后仍然会走到 `l8ui a8, a2, 1`（0x4203a067），
+     * 也就是说它拿到的是**非法的非空指针**（EXCVADDR=1 ⇒ a2==0 走了打印分支）。
+     * 凡是落在 DRAM 之外的指针一律当作无效消息丢弃。 */
+    if ((u32)msg < 0x3f000000u || (u32)msg >= 0x40000000u) { return -1; }
 #endif
     r = __real_ieee80211_ioctl_process(msg);
     /* §1821 阻止编译器把这个包装器优化成**尾调用 thunk**（真板 4 字节、
