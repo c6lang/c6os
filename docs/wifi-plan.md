@@ -39903,3 +39903,20 @@ windowed ABI 的函数**必须以 `entry a1,N` 开头**；这个符号指向的�
 - 目标页面：**IDF 参照实现在同一块板上已取到** ✓（`tools/ref/idf_https/`）
 - 三条路都试过：①独立 ppTask 任务 → 窗口下溢；②直接驱动 cnx → 库状态字段
   对不上；③自身上下文泵 ppTask → 库 ioctl 处理崩。
+
+### §1900 丢掉 ppq==6 的 config 消息 —— 反而把初始化打断
+
+`S3_DROP_PP6`（`__wrap_pp_post` 里 `if (ppq == 6) return 0;`）+
+flash guard + ppTask 泵：真板 **174 行** ✗（比 224 更差）——
+库的 config 消息里有些是 init 必需的，全丢会把初始化链断掉。
+
+⇒ "把 ioctl 消息从泵里拿掉"这条路走不通（除非精确白名单，代价很大）。
+
+**顺带查清一件事**：Makefile 里 `--wrap=ieee80211_send_mgmt` /
+`--wrap=sta_recv_mgmt` **从来没有生效过** —— `--wrap` 只作用于
+**未定义引用**，而这两个函数是 libnet80211 **内部互相直接 call**
+⇒ 链接器根本不会去找 `__wrap_ieee80211_send_mgmt`
+（所以源码里也没有这两个包装函数，却一直链接正常）。
+§864 那次"AUTH 帧发出去了"不是这个 wrap 的功劳。
+
+基线恢复：**830 行、`[cone] r=0`、`[https] demo rc=-1`** ✓。

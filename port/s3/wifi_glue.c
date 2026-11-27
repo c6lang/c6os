@@ -6700,6 +6700,15 @@ extern int wifi_start_process(void);
 int __wrap_pp_post(unsigned int ppq, unsigned int data)
 {
     s3_wrap_bump(7u);
+#ifdef S3_DROP_PP6
+    /* §1900 ★★★★ **丢掉 ppq==6 的 config/ioctl 消息。**
+     * §1899 真板：泵 ppTask 时崩在 `ieee80211_ioctl_process` 内部
+     * （epc1=0x42039fe7）。这个端口本来就是"直接调用库函数"驱动
+     * init/scan/connect 的，config 消息对我们没有用；
+     * 但它们在队列里被泵处理时会把库带崩。
+     * 只留 ppq==7（定时器）消息给泵，图的就是让 cnx 的定时器回调能跑。 */
+    if (ppq == 6u) { return 0; }
+#endif
 #ifdef S3_SYNC_PP_POST
     /* §1884 ★★★★★ **ppq==7 的定时器消息同步处理（关联的关键缺口）。**
      *
