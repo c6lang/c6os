@@ -7716,6 +7716,16 @@ void s3_timer_sweep(void)
                             }
                         }
                     }
+#ifdef S3_TXQ_ENABLE_LATE
+                    /* §2210 把 TXQ 使能放到**整个排空循环结束之后**，
+                     * 避免被 `hal_mac_tx_set_ppdu` 里写 0x60033D00+q*8 的
+                     * 动作覆盖（§2208 实测 q0/q1 的使能位会被冲掉）。 */
+                    {
+                        extern void hal_mac_txq_enable(u32 q);
+                        u32 ql;
+                        for (ql = 0u; ql < 4u; ql++) { hal_mac_txq_enable(ql); }
+                    }
+#endif
                 }
 #endif
         }
