@@ -1952,6 +1952,33 @@ void lx_syscall_do(LxRegs *r)
         r->rax = 0ull;
         return;
 
+    case LX_SYS_capget:
+        /* capget(header, data)：单用户内核没有 capability 模型，按
+         * “version 3 (0x20080522)、全部 capability 为 0”回。Chromium 的
+         * sandbox/linux/services/credentials.cc 会先 capget 再 capset，
+         * 拿 ENOSYS 就直接 CHECK 崩（multiprocess 下子进程就是这么死的）。 */
+        if (a0 == 0ull || a1 == 0ull ||
+            lx_user_ok(a0, 8ull, C6OS_PROT_W) == 0 ||
+            lx_user_ok(a1, 24ull, C6OS_PROT_W) == 0) {
+            r->rax = neg(LX_EINVAL);
+            return;
+        }
+        *(u32 *)a0 = 0x20080522u;
+        *(u32 *)(a0 + 4ull) = 0u;
+        {
+            u64 ci;
+
+            for (ci = 0ull; ci < 24ull; ci++) {
+                *(u8 *)(a1 + ci) = 0u;
+            }
+        }
+        r->rax = 0ull;
+        return;
+    case LX_SYS_capset:
+        /* 接受任意 capability 设置：没有权限模型就不拦。 */
+        r->rax = 0ull;
+        return;
+
     case LX_SYS_futex:
         r->rax = lx_futex(a0, (u32)a1, (u32)a2, a3);
         return;

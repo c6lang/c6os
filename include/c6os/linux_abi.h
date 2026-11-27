@@ -166,6 +166,8 @@
 #define LX_SYS_rt_sigreturn   15
 #define LX_SYS_kill           62
 #define LX_SYS_tgkill         234
+#define LX_SYS_capget        125
+#define LX_SYS_capset        126
 #define LX_SYS_futex         202
 
 /* 信号编号（x86-64 Linux 原值） */
