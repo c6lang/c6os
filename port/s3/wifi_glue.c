@@ -2852,12 +2852,43 @@ int s3_apply_mode_cfg(void *cfg)
     int r = 0;
 
     (void)esp_wifi_set_mode(1);              /* WIFI_MODE_STA */
+#ifdef S3_MODE_REAL
+    /* §2083 ★★★★★ **`esp_wifi_set_mode(1)` 是空转的。**
+     * 反汇编 0x42043b58：它构造的消息码是 **10**（`movi a8,10; s8i a8,a10,0`），
+     * 而端口按 `msg[0]==0x30A` 去抓 `g_s3_msg_mode`（wifi_glue.c:8074），
+     * **抓错了消息**。于是下一行把一条不相干的消息当 mode 消息喂给
+     * `wifi_set_mode_process`：它读 `msg[8]`（恰好为 0）与库里当前存的
+     * 模式（也是 0）相等 ⇒ **在 0x4203cc19 早退，什么也不做，还返回 0**。
+     * 真板证据：`[mode] r=0`（看起来成功）→ 28 行后
+     *          `[v3]wifi|mode : null` → `[v4]wifi|sta start fail`
+     * ⇒ 模式永远是 null ⇒ STA 接口从不启动 ⇒ **TX 队列永不使能**
+     *   ⇒ `ppTxPkt` 每一帧都走丢弃分支（§2071）。
+     *
+     * 修法：直接调库自己的 `wifi_mode_set(1)`（`wifi_set_mode_process`
+     * 在 0x4203cc3d 最终调的就是它），完全绕开那条消息。
+     * 复用已有的 `"[mode] r=%d\n"` 格式串，不新增 .bss。 */
+    {
+        extern int wifi_mode_set(int mode);
+        int mr = wifi_mode_set(1);
+        s3_ets_printf("[mode] r=%d\n", mr);
+        r = mr;
+    }
+#endif
     (void)esp_wifi_set_config(0, cfg);       /* WIFI_IF_STA */
+#ifndef S3_MODE_REAL
     if (g_s3_msg_mode != 0u) {
         int rm = wifi_set_mode_process((void *)g_s3_msg_mode);
         s3_ets_printf("[mode] r=%d\n", rm);
         r = rm;
     }
+#else
+    /* §2084 **这一步必须跳过。** `g_s3_msg_mode` 抓的是码 0x30A 的消息，
+     * 不是 `esp_wifi_set_mode` 真正构造的码 10 消息，它的 `msg[8]==0`。
+     * 真板实测：上面刚 `wifi_mode_set(1)` 打出 `mode : sta`，
+     * 紧接着这一步就把模式**改回 null**（日志 152 行 sta → 172 行 null），
+     * 随后 `sta start fail`。跳过它，STA 模式才能活到 start。 */
+    (void)wifi_set_mode_process;   /* 仅用于消除未使用告警 */
+#endif
 #ifndef S3_SKIP_SETCFG
     if (g_s3_msg_cfg != 0u) {
         int rc = wifi_set_config_process((void *)g_s3_msg_cfg);
@@ -4439,6 +4470,24 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
     *(volatile u32 *)(void *)0x500003F0u = 0u;   /* 备用 BSS 指针 */
     *(volatile u32 *)(void *)0x500003F4u = 0u;   /* raw-auth 一次性标志 */
     *(volatile u32 *)(void *)0x500003B4u = 0u;   /* late-auth 一次性标志 */
+#endif
+#ifdef S3_MASK_EARLY
+    /* §2082 **在最浅层一次性把 TX 队列放行位图置位。**
+     * 库的 `ppTxPkt` 在入口做：
+     *     P = *(0x3fcef93c); Q = *P; a8 = *(u8*)(Q+49)
+     *     return (a8 >> 队列号) & 1        ← 为 0 就 esf_buf_recycle(eb) 并 return 1
+     * 真板实测该字节恒为 **0x00** ⇒ 每一帧都被静默丢弃（§2071/§2072）。
+     * 这里在关联最开始（调用链最浅处）把它置成 0xFF，避免像 §2078 那样
+     * 在深层上下文里改内存时把别的结构踩坏。 */
+    {
+        u32 p1 = *(volatile u32 *)(void *)0x3fcef93cu;
+        if (p1 >= 0x3f000000u && p1 < 0x40000000u) {
+            u32 q1 = *(volatile u32 *)(void *)p1;
+            if (q1 >= 0x3f000000u && q1 < 0x40000000u) {
+                *(volatile u8 *)(void *)(q1 + 49u) = 0xFFu;
+            }
+        }
+    }
 #endif
     u32 i = 0u;
     int r1 = 0;

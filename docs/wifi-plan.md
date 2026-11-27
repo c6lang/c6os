@@ -42592,3 +42592,68 @@ a8 = *(0x3fcef93c); a8 = *a8; l8ui a8, a8, 49     ← **只有两层**
   2. 放行与否由一个**队列位图字节** `(*(u32*)0x3fcef93c)+49` 决定，实测 0x00；
   3. 放开位图后帧确实进入新的发射分支（`ev` 从 b 变 3、日志结构改变）；
   4. RTC 一次性槽位跨复位保留，会让"等 BSS 指针"的 40 次循环秒退 —— 已修。
+
+#### §2082 ★★★★★ 发侧总根因：`esp_wifi_set_mode(1)` 是**空转的**，模式永远是 null
+反汇编 `esp_wifi_set_mode`（0x42043b58）：
+```
+call8 wifi_init_completed
+beqz  a10 -> return 0x3001        ; 未初始化完就直接返回错误
+osi_funcs[0x174/4] -> zalloc(24)  ; msg
+s8i  a2, a10, 8                   ; msg[8] = mode
+s32i &wifi_set_mode_process, a10, 4
+movi  a8, 10
+s8i   a8, a10, 0                  ; **msg[0] = 10**（单字节！）
+call8 ieee80211_ioctl
+```
+而端口在 `wifi_glue.c:8074` 用 `if (c0 == 0x30Au) g_s3_msg_mode = data;` 抓消息 ——
+**库用的是码 10，端口等的是 0x30A，抓的是一条不相干的消息**。
+后果链（真板实测，全部有日志）：
+1. `g_s3_msg_mode` 的 `[8]` 恰好是 **0**；
+2. `wifi_set_mode_process` 读到 `msg[8]=0`，与库里存着的模式（也是 0）相等，
+   **在 0x4203cc19 早退，什么都不做，还返回 0** ⇒ `[mode] r=0` 看起来成功；
+3. 于是 `[v3]wifi|mode : null` ⇒ `[v4]wifi|sta start fail`
+   ⇒ **STA 接口从不启动 ⇒ TX 队列永不使能**
+   ⇒ `ppTxPkt` 每一帧走丢弃分支（§2071），放行位图恒为 0（§2080）。
+
+**修法**（`S3_MODE_REAL`）：直接调库的 `wifi_mode_set(1)`
+（`wifi_set_mode_process` 在 0x4203cc3d 最终调的就是它），绕开消息。
+实测立刻出现 `[v3]wifi|mode : sta (3fcd62f0:3fcd5b20:0:1:3fccc220:0)`。
+
+#### §2083 紧接着还有第二个"把模式改回去"的坑
+`wifi_mode_set(1)` 打出 `mode : sta` 后，**下一条语句**
+`wifi_set_mode_process(g_s3_msg_mode)`（因为 `g_s3_msg_mode` 抓错消息，`[8]=0`）
+立刻又调 `wifi_mode_set(0)`，把模式改回 null：
+```
+152:[v3]wifi|mode : sta (...)
+153:[mode] r=0
+172:[v3]wifi|mode : null      ← 被改回去了
+186:[v4]wifi|sta start fail
+```
+`S3_MODE_REAL` 下必须**跳过**这一步。
+
+#### §2084 现在到达真正的边界：`wifi_hw_start` 的致命自旋
+模式修好后 start 流程真正跑起来（`clear blacklist` / `clear rc list` 都出现了），
+然后挂死。GDB 抓到：
+```
+PC=0x4203c871  #0 wifi_hw_start
+               #1 s3_wifi_associate（端口直调，S3_HW_START_DIRECT）
+```
+反汇编该处：
+```
+4203c86e: call8 wifi_log
+4203c871: j 4203c871          ← **无条件自跳 = 致命断言后的死循环**
+```
+日志参数：`%s %d\n` + `ieee80211_ioctl.c` + 行号 **0x91F=2335**。
+⇒ `wifi_hw_start` 在入口检查（`g_ic+0x245` / `g_ic+0x246` 两个接口位图）
+   没通过，走了库自己的"报错并永不自旋"。老 §1690 记的
+   `4203b199: j 4203b199` 就是同一处，只是地址漂移了。
+**这是当前唯一挡在发侧前面的东西。**
+
+#### §2085 本轮结束时状态
+- 代码新增 `S3_MODE_REAL`（§2082/§2083 的修复），默认**开启**。
+- `S3_HW_START_DIRECT` 仍在开：它是唯一能把 MAC 拉起来的路，但会撞 §2084。
+- 无反模式修复时的稳定基线是 1306 行 / `ev=b`；开了模式修复后日志停在 193 行
+  （挂在 §2084），**说明修复确实改变了控制流**。
+- 下一轮靶子：让 `wifi_hw_start` 入口检查通过 —— 需要确定
+  `g_ic+0x245`（位图1）与 `g_ic+0x246`（位图2）在调用那一刻**应该**是什么值，
+  尤其是 STA 对应的位在新模式下被置起来了。
