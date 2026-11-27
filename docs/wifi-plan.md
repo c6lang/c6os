@@ -47204,3 +47204,54 @@ getmgtframe 最后返回 = 0x000000ca
 - 端口 §2024 记录：**浅上下文成功、深调用链失败**；
 - `esf_buf_alloc_dynamic` 第一件事就是 `l16ui a5, a2, 16; beqz a5 → 失败`，
   而 `g_eb_list_desc+16` 实测 = `0x2000`（非 0，看起来是够的）。
+
+---
+
+## §2261 ★★★★ `s3_prep_desc_cnt()` 从未被调用 —— eb 池上限一直是 4
+
+**端口早就写好了 `s3_prep_desc_cnt()`：它把每个 eb 描述符的
+`desc+16`（上限）填成 **64**，并附了完整的反汇编依据
+（`esf_buf_alloc_dynamic`: `used=*(u16*)(desc+14)`、
+`limit=*(u16*)(desc+16)`，`used < limit` 才分配）。
+
+**但全文件只有它的**定义**，**没有任何调用点**。**
+
+**⇒ 上限一直是库初始化时给的 4 ⇒ 第 5 次分配就返回 NULL。**
+
+**真板验证（修复前）：**
+
+```
+desc0: used=0 limit=0     desc1: used=0 limit=4
+desc2: used=0 limit=0     desc3: used=3 limit=4     ← type3 已用满！
+desc4: used=0 limit=0
+```
+
+**而 `S3_TX_PROBE` 在端口最浅上下文里的实测也一致：**
+
+```
+[cone] r=32   ← roundup2(30,4) 正确
+[cone] r=0    ← ic_ebuf_alloc(0,3,32) **返回 0**
+[cone] r=0    ← ieee80211_getmgtframe **返回 0**
+```
+
+**⇒ 彻底推翻了端口早年"浅上下文能成功、深调用链才失败"的假设（§2024）：
+根本原因不是调用深度，而是**池子上限被写死成 4、早就用满了**。**
+
+**已修：在 `s3_eb_rebuild()` 里 `s3_eb_reset_counts()` 之后、
+`esf_buf_setup()` 之前调用 `s3_prep_desc_cnt()`。**
+
+**修复后：**
+
+```
+desc0: used=0 limit=64    desc1: used=0 limit=4
+desc2: used=0 limit=64    desc3: used=3 limit=32    ← 不再撞顶
+desc4: used=0 limit=64
+```
+
+**`m f auth`（分配失败的错误日志）从 **2 次降到 1 次** —— 有改善但没完全解决。**
+
+**`g_s3_mgmt_diag` 仍全 0 ⇒ 库依然没有走到 `ieee80211_send_mgmt`。**
+
+**⇒ 还差最后一步：`ic_ebuf_alloc(0, 3, 32)` 仍返回 0
+（虽然 `used=3 < limit=32`），说明失败原因不是上限，
+而是**空闲链表本身是空的**（那 3 个已分配的一直没归还）。**

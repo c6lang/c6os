@@ -4494,10 +4494,25 @@ __attribute__((section(".flash.text")))
 void s3_eb_rebuild(void)
 {
     extern void s3_eb_reset_counts(void);
+    extern void s3_prep_desc_cnt(void);
     extern int esf_buf_setup(void);
     extern int s3_ets_printf(const char *, ...);
     int sr;
     s3_eb_reset_counts();
+    /* §2261 ★★★★★ **上限也必须补上，而且必须在 setup 之前。**
+     *
+     * `s3_prep_desc_cnt()` 会把每个描述符的 `desc+16`（上限）填成 64，
+     * 但**这个函数从来没被调用过**（全文件只有定义、没有调用点）。
+     * 于是上限一直是库初始化时给的 **4** ⇒ `esf_buf_alloc_dynamic`
+     * 一上来就 `l16ui a5, a2, 16; beqz` 之外还要 `used < limit`，
+     * 第 5 次分配就返回 NULL ⇒ `ic_ebuf_alloc` 恒失败 ⇒
+     * `ieee80211_auth_construct` 打 `m f auth` 并放弃
+     * ⇒ 库从此一帧管理帧都发不出去。
+     *
+     * 真板实测（S3_TX_PROBE）：从端口最浅的上下文调
+     * `ic_ebuf_alloc(0,3,32)` **也返回 0**，说明不是"调用链太深"，
+     * 而是池子真的没有可分配的缓冲。 */
+    s3_prep_desc_cnt();
     sr = esf_buf_setup();
     *(volatile u32 *)(void *)0x500003C0u = (u32)sr;
     s3_ets_printf("[cone] r=%d\n", sr);
