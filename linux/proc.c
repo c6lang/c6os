@@ -4682,6 +4682,8 @@ u64 lx_proc_clone_thread(LxRegs *r, u64 flags, u64 child_stack, u64 ptid,
     } else {
         lx_proc_yield();                   /* 先让新线程跑一段 */
     }
+    /* 一次性诊断：区分线程克隆 [ct] 和进程克隆 [cp]。 */
+    port_puts(((flags & 0x00010000ull) != 0ull) ? "[ct]" : "[cp]");
     return (u64)tid;
 }
 
