@@ -5889,7 +5889,17 @@ void s3_connect_prep(void)
      * "`vif != NULL`"，我们这个端口**从来没建过 vif** ⇒ 连接命令永远早退。
      * 照 §1544 给 `g_ic+16` 用的同一招：拿 `g_ic+0x130`（ic 结构尾部那段
      * 自己的 256 字节区）当假 vif，自引用来过非空检查。 */
-    *(volatile u32 *)(void *)((u8 *)g_ic + 116u) = (u32)(void *)((u8 *)g_ic + 0x130u);
+    /* §1904 假 vif 放在 g_ic+0x150（和 +16 用的 0x130 错开），
+     * 并把 vif[0] 回指 g_ic —— IDF 的 ieee80211_vif 第一个字段通常是
+     * `struct ieee80211_ic *ic`，库很可能读它。 */
+    {
+        volatile u32 *vf = (volatile u32 *)(void *)((u8 *)g_ic + 0x150u);
+        vf[0] = (u32)(void *)g_ic;
+        vf[1] = 0u;
+        vf[2] = 0u;
+        vf[3] = 0u;
+        *(volatile u32 *)(void *)((u8 *)g_ic + 116u) = (u32)(void *)vf;
+    }
     *(volatile u8 *)&g_mesh_is_root = 0u;
     *(volatile u8 *)&g_mesh_self_organized = 1u;         /* 必须非零 */
     if (nv != 0u && *(volatile u32 *)(void *)(nv + 4u) == 0u) {
@@ -5913,6 +5923,17 @@ void s3_connect_prep(void)
         extern int cnx_connect_next_ap(void);
         extern volatile u32 g_s3_diag[];
         g_s3_diag[26] = (u32)(int)cnx_connect_next_ap();
+    }
+    /* §1905 ★★★★★ **直接调"连接超时处理"→ 它会走到发 auth。**
+     * `cnx_connect_next_ap_timeout_process`（真入口 0x420485fc，符号正确 ✓）
+     * 的体是：log → call `0x420482b0`，而那个函数读 g_ic+16/g_ic+116、
+     * 读 STA profile 密码、按安全模式分支 —— 就是"构造并发送 auth"那一段。
+     * 真板 `tfir` 计数只有 1 ⇒ 库的 ets 定时器几乎不触发 ⇒ 这条超时链
+     * 从未跑过。这里直接把它拉起来（参数用 0）。 */
+    {
+        extern int cnx_connect_next_ap_timeout_process(void *arg);
+        extern volatile u32 g_s3_diag[];
+        g_s3_diag[27] = (u32)(int)cnx_connect_next_ap_timeout_process((void *)0);
     }
 }
 
