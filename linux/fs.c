@@ -19,7 +19,7 @@
  * Chromium rootfs 预计 >10k 个节点。节点表从 1024 起步、按需翻倍，
  * 不再有 FS_MAX_FILES 编译期硬上限（旧实现超过 1024 会静默丢弃）。 */
 #define FS_INIT_NODES 1024u
-#define FS_NAME       96u
+#define FS_NAME       256u
 /* 符号链接最多跟几层。Alpine 的 /etc/ssl1.1/certs -> /etc/ssl/certs 与
  * /etc/ssl/certs 之间互相指向，必须有上限，否则解析会转圈。 */
 #define FS_LINK_MAX  8u
@@ -2706,6 +2706,17 @@ static u64 fs_openat(u64 dirfd, u64 upath, u64 flags)
         }
         vfd = vfs_open_(vpath, flags);
         if (vfd < 0) {
+            char nb[12];
+
+            port_puts("[fs] open fail ");
+            port_puts(vpath);
+            port_puts(" flags=");
+            proc_u32_(((u32)flags) & 0xffffu, nb);
+            port_puts(nb);
+            port_puts(" rc=");
+            proc_u32_((u32)(0 - (u32)vfd), nb);
+            port_puts(nb);
+            port_puts("\n");
             return vfs_err_(vfd);
         }
         fd = fd_alloc();
@@ -3725,16 +3736,31 @@ u64 lx_fs_mkdirat(u64 dirfd, u64 upath, u64 mode)
     char abspath[LOS_FS_PATH_MAX] = {0};
     int rc = at_abspath_(dirfd, upath, abspath, (u64)sizeof abspath);
 
-    (void)mode;
     if (rc != 0) {
+        char nb[12];
+
+        port_puts("[fs] mkdir-at fail rc=");
+        proc_u32_((u32)(0u - (u32)rc), nb);
+        port_puts(nb);
+        port_puts("\n");
         return (u64)0 - (u64)(-rc);
     }
+    (void)mode;
 #if C6OS_VFS
     {
         u64 r = vfs_errno_(LOS_FsMkdir((const CHAR *)abspath));
 
         if ((i64)r == 0) {
             mode_ov_set_(abspath, (u32)(mode & 07777u));
+        } else {
+            char nb[12];
+
+            port_puts("[fs] mkdir fail ");
+            port_puts(abspath);
+            port_puts(" rc=");
+            proc_u32_((u32)(0u - (u32)r), nb);
+            port_puts(nb);
+            port_puts("\n");
         }
         return r;
     }

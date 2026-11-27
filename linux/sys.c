@@ -403,6 +403,18 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         at = g_mmap_top;
     } else {
         at &= ~4095ull;
+        /* 非 MAP_FIXED 的 addr 在 Linux 上只是"提示"：被占用就换地方。
+         * Chromium 会给 V8 code range 之类传 0xd640000000 这种大提示，
+         * 被占用时我们必须自选地址，否则它按 ENOMEM 处理 → 上层 OOM →
+         * 线程 IMMEDIATE_CRASH（G5 里 0x68a0fbe 那条链就是这么来的）。 */
+        if (lx_vma_find(g_as, at) != (LxVma *)0 ||
+            lx_vma_find(g_as, at + n - 4096ull) != (LxVma *)0) {
+            if (g_mmap_top < n) {
+                return neg(LX_ENOMEM);
+            }
+            g_mmap_top -= n;
+            at = g_mmap_top;
+        }
     }
     if ((flags & LX_MAP_FIXED) != 0ull && no_replace == 0u && at != 0ull) {
         lx_vma_remove(g_as, at, at + n);   /* 覆盖映射：旧记账先作废 */

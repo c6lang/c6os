@@ -15,8 +15,8 @@
 #include "c6os/port.h"
 #include "los/los_fs.h"
 
-#define RAMFS_MAX_NODES  128
-#define RAMFS_NAME_MAX   64
+#define RAMFS_MAX_NODES  1024
+#define RAMFS_NAME_MAX   48
 
 #define RAMFS_MAX_MOUNTS 3
 /* Chrome 的 profile / /dev/shm 需要真实可写空间；原来 8KB 的静态 arena
@@ -46,7 +46,9 @@ typedef struct {
 typedef struct {
     u32 used;
     u32 nodes;
-    RamfsNode n[RAMFS_MAX_NODES];
+    /* 节点表放内核堆：以前内联在结构体里，3 个挂载点 × RAMFS_MAX_NODES
+     * 直接把 .bss 撑到越过 0xA0000 的 VGA/BIOS hole。挂载时分配。 */
+    RamfsNode *n;
     OsHeap heap;
     u8 *arena;              /* 挂载时从 PMM 大块分配 */
 } Ramfs;
@@ -241,6 +243,12 @@ int ramfs_mount(OsMount *m, void *data)
     pv = &g_ramfs[slot];
     (void)memset((void *)pv, 0, sizeof(*pv));
     pv->used = 1u;
+    pv->n = (RamfsNode *)port_kmalloc((u64)(RAMFS_MAX_NODES * sizeof(RamfsNode)));
+    if (pv->n == (RamfsNode *)0) {
+        pv->used = 0u;
+        return 0 - OS_E_NOMEM;
+    }
+    (void)memset((void *)pv->n, 0, (u64)(RAMFS_MAX_NODES * sizeof(RamfsNode)));
     pv->arena = (u8 *)port_kmalloc((u64)RAMFS_ARENA_SIZE);
     if (pv->arena == (u8 *)0) {
         pv->used = 0u;
