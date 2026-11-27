@@ -4483,6 +4483,30 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
     }
     s3_ets_printf("[wifi] connect=%d\n", r5);
     (void)s3_wifi_scan();
+#ifdef S3_SEND_AUTH
+    /* §2008 ★★★★★ **用库自己找出来的 node 发认证帧。**
+     * 真板 RTC 0x500003E4 读回 **0x3fcd6b58** —— 那是 `tbl[2]` 回调
+     * （`s3_auth_push`，在 `ap found` 那一刻被库调用）写下的
+     * `bssid指针 - 4`，也就是库真正找到的 `ieee80211_node`：
+     * 其 +4 = dc d8 7c 5a 7a 46 ✓（GDB 已核对）。
+     * 之前用硬编码的 0x3fcd6b48 是错的（差 0x10），而且消费得太早。
+     * 这里在 `s3_wifi_scan()` 返回之后（更浅的上下文）再发：
+     *   `ieee80211_send_mgmt(node, 0xA0, 0x00010000)` ⇒ 802.11 AUTH。 */
+    {
+        u32 np = *(volatile u32 *)(void *)0x500003E4u;
+        if (np != 0u) {
+            extern int s3_call_win_a4(void *fn, void *a0, void *a1,
+                                      void *a2, void *a3);
+            extern void ieee80211_send_mgmt(void);
+            *(volatile u32 *)(void *)0x500003E4u = 0u;
+            *(volatile u32 *)(void *)0x500003E8u = (u32)s3_call_win_a4(
+                (void *)&ieee80211_send_mgmt,
+                (void *)np, (void *)0xA0, (void *)0x00010000u, (void *)0);
+            s3_ets_printf("[cone] r=%d\n",
+                          (int)*(volatile u32 *)(void *)0x500003E8u);
+        }
+    }
+#endif
 #else
     (void)s3_wifi_scan();
 #ifdef S3_SET_HOME_CH
@@ -6004,6 +6028,25 @@ void s3_timer_sweep(void)
     extern void ieee80211_timer_do_process(void *msg);
     u8 tmsg[8];
     int kk;
+#ifdef S3_SEND_AUTH
+    /* §2009 RTC 0x500003E4 里是 `tbl[2]` 回调在 `ap found` 那一刻写下的
+     * 真实 `ieee80211_node`（真板 0x3fcd6b58，+4 = dc:d8:7c:5a:7a:46）。
+     * 这个函数在扫描循环里**每一轮都被调用**，是消费它的最稳位置：
+     * 一旦指针出现就立刻发一帧 802.11 AUTH
+     * （`ieee80211_send_mgmt(node, 0xA0, 0x00010000)`，§2006）。 */
+    if (*(volatile u32 *)(void *)0x500003E4u != 0u) {
+        extern int s3_call_win_a4(void *fn, void *a0, void *a1,
+                                  void *a2, void *a3);
+        extern void ieee80211_send_mgmt(void);
+        u32 np = *(volatile u32 *)(void *)0x500003E4u;
+        *(volatile u32 *)(void *)0x500003E4u = 0u;
+        *(volatile u32 *)(void *)0x500003E8u = (u32)s3_call_win_a4(
+            (void *)&ieee80211_send_mgmt,
+            (void *)np, (void *)0xA0, (void *)0x00010000u, (void *)0);
+        s3_ets_printf("[cone] r=%d\n",
+                      (int)*(volatile u32 *)(void *)0x500003E8u);
+    }
+#endif
     /* §§1431：**只驱动扫描自己用的 kind=2**。
      * §1430 全扫 0..26 会命中需要真实参数的处理函数
      * （真板 PC 回到 `_vec_default`）0x4037a029））。 */
