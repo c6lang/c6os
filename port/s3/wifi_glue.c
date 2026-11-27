@@ -5857,6 +5857,16 @@ void s3_connect_prep(void)
     if (nv != 0u && *(volatile u32 *)(void *)(nv + 4u) == 0u) {
         *(volatile u32 *)(void *)(nv + 4u) = 1u;
     }
+    /* §1893 ★★★★★ `cnx_connect_next_ap`（真函数 0x42047828）的早退：
+     *     a2 = *(u8 *)(g_cnxMgr + 0xf00 + 62);
+     *     if (a2 == 0) → 直接 retw（**不发 auth**）
+     * 真板实测该字节 = **0** ✗ ⇒ 连接流程永远走不到"构造 auth 帧"那一步。
+     * 这就是 2203 次 auth 超时、`tx` 恒 4、`ieee80211_send_setup` 计数恒 1
+     * 的直接原因。 */
+    {
+        extern unsigned char g_cnxMgr[];
+        *(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu) = 1u;
+    }
 }
 
 /* §1891 ★★★★ **扫描期间也要 drain 定时器消息。**
