@@ -39702,3 +39702,26 @@ RTC 记账区被多个模块覆盖（§1886），所以把 `ppq==7` 的定时器
 ⇒ 剩下的一环在 `cnx_auth_timeout_process`（0x420488c8）内部：
 它要么没走到发送、要么发送被 TX 缓冲/队列挡掉。
 下一轮从它入口往下跟（用 `g_s3_diag` 的闲置槽位记账，别用 RTC）。
+
+### §1890 ★★★★ 换 `g_config_func` 的实现**本身**就会打崩初始化链
+
+目标：ppTask 活下来以后，它分发的 config 消息会 `callx8` 到
+`g_config_func`(=0x3fcef8c0) 里装的 `__wrap_ieee80211_ioctl_process`，
+而这个符号的链接地址（0x4037cce0）实测落在 `osi_semphr_delete` 中间 ✗。
+于是试着换成 **flash 版 `s3_ioctl_guard`**（地址稳定、带校验）。
+两种装法都试了：IRAM 的 `__wrap_ieee80211_ioctl_init` 里装、以及
+flash 的 `s3_wpa_cb_install` 里装 —— **结果一样**：
+
+- 日志 **830 → 224 行**
+- 崩溃点 `epc1 = 0x42039f0b`（`ieee80211_ioctl_process+0x97` 的
+  `l8ui a8, a2, 1`）。**这几字节在 ELF 和 flash 里完全一致**
+  （flash 0x59f0b = `82 02 01` = 小端 `l8ui a8,a2,1` ✓）⇒ 不是镜像错位 ✗
+- 关掉 `S3_KEEP_PPTASK`（ppTask 不跑、根本没人调用这个回调）**仍然崩** ✗✗
+
+⇒ 结论：**替换这个全局指针这件事本身**会破坏库的初始化链（很可能是
+`ieee80211_ioctl_init` 里对 `g_config_func` 有"是不是自己设的那个值"的判断，
+或者别处缓存了原指针）。已加 `S3_FLASH_IOCTL_GUARD` 开关，**默认关闭**。
+
+顺带省 IRAM：删掉 `[ppct] out` / `[ppct] boost` / `[ictask] in/->` 三条打印
+（都在 IRAM 函数里），腾出 ~40 字节，够 `S3_KEEP_PPTASK` 的 +4~8 字节。
+基线回到 **823 行、`[cone] r=0`、`[https] demo rc=-1`** ✓。

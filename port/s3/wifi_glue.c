@@ -2788,6 +2788,18 @@ void s3_wpa_cb_install(void)
     u32 k;
 
     if (g_ic == 0) { return; }
+#ifdef S3_FLASH_IOCTL_GUARD
+    /* §1890 ★★★★ 实验：在 flash 里把 g_config_func 换成 `s3_ioctl_guard`。
+     * 真板实测（关掉 S3_KEEP_PPTASK 也一样）：日志从 830 行掉到 **224 行**、
+     * 崩在 `ieee80211_ioctl_process+0x97`（epc1=0x42039f0b，那几字节在
+     * ELF/flash 里都是合法指令）—— 说明问题不在 guard 的代码，
+     * 而是**这个替换本身**会破坏库的某条初始化链。
+     * 默认关闭。 */
+    {
+        extern int s3_ioctl_guard(void *msg);
+        *(volatile u32 *)0x3fcef8c0u = (u32)(void *)&s3_ioctl_guard;
+    }
+#endif
     if (*(volatile u32 *)(void *)(g_ic + 0x1b4u) != 0u) { return; }
     for (k = 0u; k < (S3_WIFI_CB_RESERVE / 4u); k++) { tbl[k] = 0u; }
     tbl[1] = (u32)(void *)&s3_wpa_cb_ret0;     /* +4：唯一会被直接 callx8 的槽位 */
@@ -3181,7 +3193,7 @@ static void osi_timer_arm_ms(void *t, u32 ms, int repeat)
     if (e == 0) { return; }
     s3_ets_arm_n = s3_ets_arm_n + 1u;
     if (s3_ets_arm_n <= 24u) {
-        s3_ets_printf("[tarm] t=%x ms=%u rep=%d ticks=%u fn=%x\n",
+        if (0) s3_ets_printf("[tarm] t=%x ms=%u rep=%d ticks=%u fn=%x\n",
                       (u32)t, ms, repeat, ticks, (u32)e->fn);
     }
     e->expire = (u32)s3_w2c_tick_get() + ticks;
@@ -5554,9 +5566,8 @@ int __wrap_ic_create_wifi_task(void)
 {
     int r;
     s3_wrap_bump(2u);
-    s3_ets_printf("[ictask] in\n");
+    /* §1890 省 IRAM：[ictask] in/-> 打印已删（本函数在 IRAM） */
     r = __real_ic_create_wifi_task();
-    s3_ets_printf("[ictask] -> %d\n", r);
     return r;
 }
 
@@ -5684,7 +5695,8 @@ void s3_timer_sweep(void)
               { extern u32 g_s3_first_msg;
                 if (g_s3_first_msg != 0u) {
                     u32 *mp = (u32 *)(void *)g_s3_first_msg;
-                    s3_ets_printf("[msg] %x %x %x %x %x %x %x %x\n",
+                    /* §1890 省 IRAM：这条 [msg] 打印已删 */
+                    if (0) s3_ets_printf("[msg] %x %x %x %x %x %x %x %x\n",
                                   mp[0], mp[1], mp[2], mp[3],
                                   mp[4], mp[5], mp[6], mp[7]);
                 } else {
@@ -6158,8 +6170,7 @@ int __wrap_pp_create_task(void)
     /* §§1424：**看它到底返回了没有**，以及旧句柄是否已存在。 */
 
     r = __real_pp_create_task();
-    s3_ets_printf("[ppct] out r=%d hdl=%x\n", r,
-                  (unsigned)*(volatile u32 *)(void *)pp_task_hdl);
+    /* §1890 省 IRAM：`[ppct] out` 打印已删（真板 ppTask 句柄恒为 2） */
 #ifdef S3_PHYQUEUE_FIX
     /* §§1474 ★★★★★ **整条链的缺失环节。**
      *
@@ -6213,7 +6224,7 @@ int __wrap_pp_create_task(void)
         if (h != 0u && h < 32u) {
             extern int os_task_set_prio(u32 id, u32 prio);
             int pr = os_task_set_prio((u32)h, 2u);
-            s3_ets_printf("[ppct] boost id=%u -> prio 2 r=%d\n", h, pr);
+            (void)pr;   /* §1890 省 IRAM：boost 结果打印已删 */
         }
     }
     return r;
