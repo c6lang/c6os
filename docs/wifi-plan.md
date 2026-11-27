@@ -45728,3 +45728,32 @@ AP 不回应 ✗   单播 RX 恒 0 ✗   m f assoc = 0 ✗
 **⇒ 芯片的软件发射链已经完全打通，卡在射频/PHY 层。**
 **下一步最值得做的是对比 IDF 与 c6LOS 的 PHY 发射功率/增益寄存器**，
 而不是继续在 MAC 逻辑里找。
+
+### §2204 PHY 区对比**不可用**（IDF 侧读出来全是 0）
+
+烧 IDF 固件跑到 `GOT_IP` 后 dump `0x6001c000`（64 字），结果**全部为 0**；
+而 c6LOS 同一区有正常数据（`0x6001c000 = 0x00528826` 等）。
+
+**原因**：IDF 的 HTTPS 请求跑完后 PHY 很可能已经进入 modem sleep / 关电，
+寄存器读出来就是 0。**⇒ 这份对比无效，不要用它下结论。**
+（存档 `docs/evidence/regs-idf-phy.txt` / `regs-c6los-phy.txt` 仅供参照。）
+
+**要拿到可信的 IDF PHY 快照，必须在它**正在跑 HTTPS** 的那几秒内 attach，
+而不是等 `[https] done` 之后。** 下一轮若还要比 PHY，得改成：
+先起 GDB 挂住、再复位、在 `GOT_IP` 那一刻 dump。
+
+### §2205 本轮结束状态（108 轮）
+
+**软件发射链已 100% 打通并逐寄存器验证：**
+
+```
+profile ✓  BSS 记录 ✓  AUTH 帧 ✓  硬件 MAC ✓
+ppTxPkt 入队 ✓ → 排空 ✓ → lmacTxFrame ✓ → lmacSetTxFrame ✓
+→ hal_mac_tx_set_ppdu ✓（plcp0/1/2、duration、htsig、txop_q、pti 全执行）
+→ 0x60034314 = 0x00400020 ✓   0x60033d08 = 0x016d0a34 ✓
+────────────────────────────────────────────────
+AP 不回应 ✗   单播 RX 恒 0 ✗   m f assoc = 0 ✗   GOT_IP = 0 ✗
+```
+
+**卡点已收敛到射频层（PHY 发射功率/增益 或 速率参数），
+而这一层在闭源库里，没有任何公开接口可查。**
