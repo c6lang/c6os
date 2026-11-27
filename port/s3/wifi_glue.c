@@ -7145,6 +7145,21 @@ int s3_wrap_parse_beacon(void *a2, void *a3, void *a4, void *a5)
 }
 #endif
 
+#ifdef S3_TRACE_AUTH
+/* §1944 连接路径取证：`ieee80211_auth_construct` 是认证帧构造函数。
+ * 它被调用 = 连接 FSM 真的走到"发 auth"；不被调用 = 卡在更早的找 BSS。
+ * 计数放 g_s3_diag[41]（DRAM 零余量，不能加静态变量）。 */
+__attribute__((noinline))
+__attribute__((section(".flash.text")))
+void *s3_wrap_auth_construct(void *a, void *b, void *c, void *d)
+{
+    extern void *__real_ieee80211_auth_construct(void *, void *, void *, void *);
+    g_s3_diag[41] = g_s3_diag[41] + 1u;
+    if (g_s3_diag[41] == 1u) { s3_ets_printf("[au] construct called\n"); }
+    return __real_ieee80211_auth_construct(a, b, c, d);
+}
+#endif
+
 #ifdef S3_TRACE_SETCHAN
 /* §1935 追 `wifi_set_channel_process` 到底有没有被调用。
  * 反汇编 `esp_wifi_set_channel`(0x4204441c) 确认消息布局：
