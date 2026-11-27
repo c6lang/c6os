@@ -5867,6 +5867,15 @@ void s3_connect_prep(void)
         extern unsigned char g_cnxMgr[];
         *(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu) = 1u;
     }
+    /* §1894 ★★★★★ **直接驱动 `cnx_connect_next_ap`**（真入口 0x42047828，
+     * 符号地址也对 ✓）。它就是"挑 AP → 起定时器 → 发 auth"那一步；
+     * 库的 `cnx_sta_connect_cmd` 因为状态字节对不上会早退，
+     * 我们干脆自己把它拉起来。返回值记进 g_s3_diag[26]。 */
+    {
+        extern int cnx_connect_next_ap(void);
+        extern volatile u32 g_s3_diag[];
+        g_s3_diag[26] = (u32)(int)cnx_connect_next_ap();
+    }
 }
 
 /* §1891 ★★★★ **扫描期间也要 drain 定时器消息。**
@@ -6875,6 +6884,20 @@ int __wrap_ieee80211_ioctl_process(void *msg)
     return r;
 }
 
+/* §1895 消息合法性校验（flash）：处理函数必须是真实代码地址，码号 <= 110。 */
+__attribute__((section(".flash.text")))
+int s3_msg_valid(void *msg)
+{
+    u32 m0 = (u32)msg;
+    u32 code = *(volatile u32 *)(void *)m0;
+    u32 h = *(volatile u32 *)(void *)(m0 + 4u);
+    if (m0 < 0x3fc80000u || m0 >= 0x3fcf0000u) { return 0; }
+    if (code > 110u) { return 0; }
+    if (h >= 0x40370000u && h < 0x40400000u) { return 1; }   /* IRAM（含我们的 wrapper） */
+    if (h >= 0x42000000u && h < 0x43000000u) { return 1; }   /* flash */
+    return 0;
+}
+
 #ifdef S3_IOCTL_GUARD
 /* §1813 真正装进库函数指针表的是**这个 flash 版本**（见上面的注释）。 */
 __attribute__((section(".flash.text")))
@@ -6886,6 +6909,12 @@ int s3_ioctl_guard(void *msg)
      * （EXCVADDR=1）⇒ 消息指针是 0 或很小。除了 0 也要挡掉非 DRAM 指针
      * （消息只能来自我们自己的 WiFi 堆）。 */
     if (m < 0x3fc80000u || m >= 0x3fcf0000u) { return -1; }
+#ifdef S3_PP_VALIDATE
+    /* §1895 处理函数/码号不合法就丢弃：真板 ppTask 崩溃点
+     * （epc1=0x42039f0b，在 ieee80211_ioctl_process 里）就是被一条
+     * "看起来合法、实际是野指针"的消息带进去的。 */
+    if (s3_msg_valid(msg) == 0) { return -1; }
+#endif
     return __real_ieee80211_ioctl_process(msg);
 }
 #endif
