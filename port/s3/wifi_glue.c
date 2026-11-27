@@ -7675,6 +7675,20 @@ void s3_timer_sweep(void)
         (void)s3_pp_task_pump(1u);
     }
 #endif
+#ifdef S3_PP_PUMP_AFTER_TX
+    /* §2231 ★★★★★ **只在第一帧已经发出之后才泵 ppTask。**
+     * §2227-§2230 已证明：
+     *   - 扫描期间泵 ⇒ 吞掉 connect 消息（`m f auth` 0）
+     *   - 完全不泵   ⇒ 库能发认证（`m f auth` 2），但 TX-done 不回来
+     *   - 完全交给 ppTask ⇒ 连认证都不发
+     * 所以真正需要 ppTask 的只有**帧发出去之后**那一段（TX 完成处理）。
+     * 这里用 `g_s3_diag[5]`（`ic_tx_pkt` 调用次数）做门：只要已经发过帧，
+     * 就开始泵；connect 消息在此之前已经被手动路径消费完了。 */
+    if (g_s3_diag[5] >= 1u) {
+        extern int s3_pp_task_pump(u32 budget);
+        (void)s3_pp_task_pump(4u);
+    }
+#endif
 #ifdef S3_MACEV_SAMPLE
     {
         extern volatile u32 g_s3_macev[6];
