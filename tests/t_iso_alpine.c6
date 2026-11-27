@@ -141,6 +141,7 @@ static const char kScript[] =
     "--user-data-dir=/tmp/chrome --disk-cache-dir=/tmp/chrome/cache "
     "--virtual-time-budget=3000 --dump-dom \"data:text/html,<h1>hi</h1>\"; "
     "echo chrome-headless-rc=$?; "
+    "ls -l /tmp/shot.png; echo shot-ls=$?; "
     "echo mkdir-default-rc=$(mkdir -p /tmp/chrome/Default 2>&1; echo $?); "
     "echo nested-mkdir=$(mkdir /tmp/z1 2>&1 && mkdir /tmp/z1/z2 2>&1; echo $?); "
     "echo dd-mkdir=$(mkdir /tmp/chrome/Default 2>&1; echo $?); "
