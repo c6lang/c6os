@@ -183,6 +183,25 @@ int x86_exc_dump(LxRegs *r, u64 cr2)
             } else {
                 port_puts(" vma=none");
             }
+            /* 崩溃 RIP 落在哪个 VMA：chromium 文本段是文件映射（prot 带 X、
+             * flags 带 FILE），V8 的 code range 是匿名映射。这一行能直接
+             * 区分"崩在二进制里"还是"崩在 JIT 代码里"。 */
+            {
+                LxVma *rv = lx_vma_find(port_as_current(), p[2]);
+
+                if (rv != (LxVma *)0) {
+                    port_puts(" ripvma=");
+                    dbg_hex(rv->start);
+                    port_puts("-");
+                    dbg_hex(rv->end);
+                    port_puts(" rprot=");
+                    dbg_dec((u64)rv->prot);
+                    port_puts(" rflags=");
+                    dbg_hex((u64)rv->flags);
+                } else {
+                    port_puts(" ripvma=none");
+                }
+            }
             {
                 u64 si;
 
