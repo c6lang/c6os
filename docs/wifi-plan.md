@@ -40347,3 +40347,43 @@ I (24826) main_task: Returned from app_main()
 2. 先烧 IDF 参照工程确认 `GOT_IP` / `status=200`（环境基线）；
 3. 再烧 c6LOS，看 `0x60033C3C` / `0x6003308C` 是否开始动。
 如果第 2 步都不过，就不要继续改端口代码。
+
+### §1925 ★★★★★ 环境**没问题**：23 个 AP 在，但 c6LOS 一个都收不到
+
+为了甩掉"是不是没 AP"的疑问，新写了一个 IDF 扫描诊断工程
+`tools/ref/idfscan/`（`esp_wifi_scan_start` 扫 6 轮，打印
+SSID/BSSID/信道/RSSI）。真板输出：
+
+```
+[scan] round=0 rc=0 apnum=23
+[ap] 0 ssid="TCLTCL"  bssid=ba:56:00:98:e8:ac ch=1  rssi=-54 auth=3
+[ap] 2 ssid="CMCC-FzXe" bssid=a0:55:2e:18:40:b5 ch=8 rssi=-66 auth=4
+[ap] 4 ssid="CMCC-dMnZ" ...          ch=6
+...
+[ap] 22 ssid="1+1_052264" ...        ch=7
+```
+
+⇒ **环境里有 23 个 AP**（含多个信道 6 的），射频环境完全正常。
+`weforpay.com`（手机热点）确实**不在列表里**（用户的热点应该是关着的），
+所以 IDF 参照工程 `reason=201 NO_AP_FOUND` 是**因为它只找自己的 SSID**。
+
+**同一块板、相隔几分钟**，c6LOS 这边：
+
+```
+scannum (GDB p *(unsigned short*)&scannum) = 0
+0x60033C3C (MAC 事件) = 0
+0x6003308C = 0
+MAC 块 0x60033000..0x600330E4 状态与 IDF 基本一致（RX 使能位、
+RX 环基址、0x60033080=0x1000000c 都相同），只有收帧过滤值不同：
+    IDF  0x600330E4 = 0x00007960
+    我们 0x600330E4 = 0x0000f0e0（sniffer 模式）
+```
+
+⇒ **结论改写 §1924：环境正常，是 c6LOS 的 RF/RX 通路真的收不到帧。**
+这是目前最硬的、可复现的端口缺陷。
+
+**下一轮**：拿 `tools/ref/idfscan` 当"活的参照"——IDF 扫描时把
+`0x60033000..0x600330FF`、PHY 段（`0x6001c000` / `0x60008000`）和
+`0x60033C00..0x60033C40` 全量 dump 下来，c6LOS 同样 dump，
+逐字节 diff 找那一个让硬件不往环里写的 bit。§1924 里那次 IDF dump 只
+存了 16 行（被 sed 截断），要重做一次完整的。
