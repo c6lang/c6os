@@ -43127,3 +43127,41 @@ ac3 tail(+180) = 3fcbb1d0
 - 扫描链表可被端口填充并稳定保持（`scannum=1`，记录内容全对）。
 - ROM `ppTxPkt` 的三道门全部定位：`pp_wdev[0x1E8]` 位图门 → `ppMapTxQueue`
   → `flags` 门；帧最终挂在 `pTxRx+ac*48+36`。
+
+#### §2110 ★★★★★ **MAC 发射队列第一次被真正编程（`TXQ0` 不再是 0）**
+由 §2107 的确切结构实现 `S3_DRAIN_ACQ`：按 ac 顺序从
+`pTxRx + ac*48 + 32`（队头）取帧、推进队头、空表时把 `+36` 指回 `+32`（哨兵），
+然后调库的 `lmacTxFrame(eb, ac)`。
+
+**真板实测（ffff，同一构建，开/关该开关的对照）：**
+```
+                  TXQ0         TXQ3
+关闭前（§2109）   00000000     00000000
+打开后（§2110）   006d0454     80000000     ← ★ 非 0
+```
+`hal_mac_txq_enable`(0x40381654) 就是往 `0x60033D00 + (0xc0067a0-q)*8` 写
+`0xC0000000`。**这是整个项目里 MAC 发射队列第一次被写。**
+（`pTxRx+32` 队头实测 = `0x3fcd0594`，`+36` = `0x3fcd05bc` = 头 eb + 40，单个待发帧。）
+
+**当前完整链条（每一环都有真板证据）：**
+```
+① 端口填扫描链表         → scannum=1, BSSID/SSID/ch/ RSSI/auth 全对   ✓ §2103
+② esp_wifi_connect_internal() → 日志 clear scan ap list → connect status
+                              → Try to connect with next matched AP
+                              → ap found → **[v2]wifi|m f auth**      ✓ §2109
+③ 库自己构造并 ppTxPkt 入队 → pTxRx+ac*48+32 有真实 eb              ✓ §2107
+④ 端口 drain → lmacTxFrame  → **TXQ0 = 0x006d0454**                  ✓ §2110
+⑤ 空中真的发出去？                                                    ？
+⑥ 收 auth 响应 → 库的 sta_recv_mgmt                                  ✗ 未接
+⑦ assoc / 4-way / DHCP / TLS                                        ✗
+```
+`m f auth` 出现 **2 次**，`m f assoc` **0 次** —— 说明库卡在等 auth 响应。
+
+#### §2111 下一步：把接收侧接进库
+发射侧已通，但库永远等不到 auth 响应，因为它自己的 RX 分派没有调用点
+（§1780 记录过"库内部没有 `sta_recv_mgmt` 调用点"）。
+`sta_input`(0x40384e34) / `sta_recv_mgmt`(0x4204db58) 都在库里，
+下一步把端口 RX 环收到的管理帧按库的入参格式喂给 `sta_recv_mgmt`，
+让它产生 auth→assoc 的状态推进。
+*（注意 RTC 里仍有 `magic=0xBAD0 EXCCAUSE=0 EXCVADDR=1` 的异常记录，
+但固件继续跑完 961 行，不影响本节的结论。）*

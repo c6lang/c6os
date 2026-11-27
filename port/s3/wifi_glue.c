@@ -6958,6 +6958,37 @@ void s3_timer_sweep(void)
                         (*(volatile u32 *)(void *)0x3FCEF93Cu + 49u) = 0xFFu;
                 }
 #endif
+#ifdef S3_DRAIN_ACQ
+                /* §2110 ★★★★★ **把 AC 队列里的帧真正交给 MAC。**
+                 * 由 §2107 得到的确切结构（真板实测）：
+                 *   pTxRx(0x3fcbb120) + ac*48 + 32 = **队头 eb**
+                 *   pTxRx(0x3fcbb120) + ac*48 + 36 = **队尾链接字**（= 最后一个 eb+40）
+                 *   空表时 +36 指回 +32（哨兵），`*(pTxRx+ac*48+32) == 0`
+                 * 真板实测 ac0：+32 = 0x3fcd0594（一个真实 eb）、
+                 *                +36 = 0x3fcd05bc（= eb+40）
+                 * ⇒ 帧就停在这里没人取。这里按 ac 顺序取头、推进队头、
+                 *   然后调库的 `lmacTxFrame(eb, ac)` —— 它会走到
+                 *   `hal_mac_txq_enable`(0x40381654) 往
+                 *   `0x60033D00 + (0xc0067a0-q)*8` 写 `0xC0000000`。 */
+                {
+                    extern void lmacTxFrame(void *eb, int q);
+                    volatile u32 *tq = (volatile u32 *)(void *)
+                        *(volatile u32 *)(void *)0x3FCEF954u;
+                    int ac;
+                    for (ac = 0; ac < 4; ac++) {
+                        volatile u32 *h = (volatile u32 *)(void *)
+                            ((volatile char *)tq + ac * 48 + 32);
+                        volatile u32 *t = (volatile u32 *)(void *)
+                            ((volatile char *)tq + ac * 48 + 36);
+                        u32 eb2 = *h;
+                        if (eb2 != 0u) {
+                            *h = *(volatile u32 *)(void *)(eb2 + 40u);
+                            if (*h == 0u) *t = (u32)h;
+                            lmacTxFrame((void *)eb2, ac);
+                        }
+                    }
+                }
+#endif
 #ifdef S3_CNX_FROM_FLASH
                 /* §2106 ★★★★★ **从 flash 里直接驱动库自己的 connect 流程。**
                  * `S3_CNX_DIRECT` 走不通 —— 它所在的 IRAM 函数会
