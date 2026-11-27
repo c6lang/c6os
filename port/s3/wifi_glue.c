@@ -4337,6 +4337,65 @@ void s3_top_send_auth(void)
     /* §2037 依次打印：ic_ebuf_alloc 结果 / getmgtframe 返回值 / 帧指针 */
     { extern void s3_tx_probe(void); s3_tx_probe(); }
 #endif
+#ifdef S3_REAL_EB
+    /* §2078 ★★★★★ **用库自己构造的 eb 发 AUTH。**
+     * §2077 的方案落地：
+     *   1) `ic_ebuf_alloc(0,3,32)` 先占一个 eb 并记下来；
+     *   2) `esf_buf_recycle(eb,3)` 放回池子；
+     *   3) `ieee80211_getmgtframe(&frm,6,24)` 再取 —— LIFO 拿回**同一个 eb**，
+     *      而这个 eb 的 `eb+44`(lmac) 等字段是库自己填好的（手拼的缺字段，
+     *      放行后会以 `callx8 0x8038d61e` 非法指令崩，见 §2073）；
+     *   4) 把 AUTH 帧写进 `frm`，再 `ppTxPkt(eb)`。
+     * 同时把队列放行位图置 0xFF，否则 `ppTxPkt` 会走丢弃路径（§2072）。 */
+    {
+        typedef void *(*s3_eb_fn)(u32, u32, u32);
+        typedef int (*s3_tx_fn)(void *, u32);
+        typedef void (*s3_rc_fn)(void *, u32);
+        typedef int (*s3_gf_fn)(u32 *, u32, u32);
+        void *eb0 = ((s3_eb_fn)(void *)0x40005ad8u)(0u, 3u, 32u);
+        s3_ets_printf("[cone] r=%d\n", (int)(u32)eb0);
+        if (eb0 != 0) {
+            u32 frm = 0u;
+            int g;
+            ((s3_rc_fn)(void *)0x403853bcu)(eb0, 3u);
+            g = ((s3_gf_fn)(void *)0x4202feb8u)(&frm, 6u, 24u);
+            s3_ets_printf("[cone] r=%d\n", (int)frm);
+            s3_ets_printf("[cone] r=%d\n", g);
+            if (frm >= 0x3f000000u && frm < 0x40000000u) {
+                volatile u8 *fr = (volatile u8 *)(void *)frm;
+                static const u8 fb[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+                u8 smac[6];
+                extern int esp_wifi_get_mac(u32 ifx, u8 *mac);
+                u32 q;
+                (void)esp_wifi_get_mac(0u, smac);
+                fr[0] = 0xB0u; fr[1] = 0x00u; fr[2] = 0u; fr[3] = 0u;
+                for (q = 0u; q < 6u; q++) {
+                    fr[4u + q]  = fb[q];
+                    fr[10u + q] = smac[q];
+                    fr[16u + q] = fb[q];
+                }
+                fr[22] = 0u; fr[23] = 0u;
+                fr[24] = 0u; fr[25] = 0u;
+                fr[26] = 1u; fr[27] = 0u;
+                fr[28] = 0u; fr[29] = 0u;
+                {
+                    u32 st = *(volatile u32 *)(void *)0x3fcef93cu;
+                    if (st >= 0x3f000000u && st < 0x40000000u) {
+                        u32 st2 = *(volatile u32 *)(void *)st;
+                        if (st2 >= 0x3f000000u && st2 < 0x40000000u) {
+                            u32 st3 = *(volatile u32 *)(void *)st2;
+                            if (st3 >= 0x3f000000u && st3 < 0x40000000u) {
+                                *(volatile u8 *)(void *)(st3 + 49u) = 0xFFu;
+                            }
+                        }
+                    }
+                }
+                s3_ets_printf("[cone] r=%d\n",
+                              (int)((s3_tx_fn)(void *)0x400056acu)(eb0, 0u));
+            }
+        }
+    }
+#endif
     {
     u32 np = *(volatile u32 *)(void *)0x500003E4u;
     if (np == 0u) {
