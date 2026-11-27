@@ -124,6 +124,52 @@ int main(int argc, char **argv)
         }
     }
 
+    /* 3) 野写探测：往 /tmp 连续写 G5_SPRAY_MB 兆，然后回看刚才那页。
+     *    如果内核某条写入路径绕过 PTE 直接写物理内存（ramfs 越界、
+     *    DMAP 算错物理地址等），页缓存里的这页就会变 —— 这正是 Chrome
+     *    文本页被改写（0xd7 变 0xcc）的同类现象。 */
+    {
+        const char *sp = "/tmp/mmtest-spray.bin";
+        unsigned long long mb = 256ull;
+        int sfd = open(sp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+
+        if (sfd >= 0) {
+            static char chunk[65536];
+            unsigned long long k;
+            unsigned long long page = 0x8662000ull;
+
+            memset(chunk, 0x5a, sizeof(chunk));
+            for (k = 0ull; k < (mb << 20) / (unsigned long long)sizeof(chunk); k++) {
+                if (write(sfd, chunk, sizeof(chunk)) != (ssize_t)sizeof(chunk)) {
+                    printf("mmtest: spray 写失败 k=%llu\n", k);
+                    break;
+                }
+            }
+            close(sfd);
+            if (pread(fd, buf, PAGE, (off_t)page) == (ssize_t)PAGE) {
+                if (memcmp(buf, m + page, PAGE) != 0) {
+                    size_t k2;
+
+                    for (k2 = 0u; k2 < PAGE; k2++) {
+                        if (buf[k2] != m[page + k2]) {
+                            printf("mmtest: SPRAY-CORRUPT off=0x%llx file=%02x map=%02x\n",
+                                   page + (unsigned long long)k2,
+                                   (unsigned)buf[k2], (unsigned)m[page + k2]);
+                            break;
+                        }
+                    }
+                    printf("mmtest: FAIL 野写把页缓存改坏了\n");
+                    bad++;
+                } else {
+                    printf("mmtest: spray OK（%lluMB 写入后页缓存未变）\n", mb);
+                }
+            }
+            unlink(sp);
+        } else {
+            printf("mmtest: spray 打不开 /tmp\n");
+        }
+    }
+
     munmap(m, (size_t)n);
     close(fd);
     if (bad != 0ull) {
