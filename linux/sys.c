@@ -1850,7 +1850,15 @@ void lx_syscall_do(LxRegs *r)
                 ms = 1000ull;              /* 上限：这只是个超时兜底 */
             }
             if (ms > 0ull) {
-                port_delay_ms((u32)ms);
+                /* 按 1ms 切片，每片让调度器跑一次：以前整段都在内核里硬等，
+                 * 多线程程序里别的线程会被活活饿死（tests/tsig.c 里
+                 * pthread_create 就是这么挂住的）。 */
+                u64 k;
+
+                for (k = 0ull; k < ms; k++) {
+                    port_delay_ms(1u);
+                    lx_sched_tick();
+                }
             }
         }
         r->rax = 0ull;
@@ -1937,7 +1945,12 @@ void lx_syscall_do(LxRegs *r)
                 ms = 10000ull;             /* 上限：别让 test 把 QEMU 挂太久 */
             }
             if (ms > 0ull) {
-                port_delay_ms((u32)ms);
+                u64 k;
+
+                for (k = 0ull; k < ms; k++) {
+                    port_delay_ms(1u);
+                    lx_sched_tick();
+                }
             }
         }
         r->rax = 0ull;

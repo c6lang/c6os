@@ -2601,10 +2601,32 @@ $(CHROME_ROOT)/usr/bin/mreuse: $(MREUSE_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)
 	cp $(MREUSE_ELF) $@
 
+TSIG_SRC := tests/tsig.c
+TSIG_ELF := $(X86)/tsig.elf
+
+$(TSIG_ELF): $(TSIG_SRC)
+	@mkdir -p $(dir $@)
+	gcc -static -Os -s -pthread -o $@ $<
+
+$(CHROME_ROOT)/usr/bin/tsig: $(TSIG_ELF) $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $(TSIG_ELF) $@
+
+TTHR_SRC := tests/tthr.c
+TTHR_ELF := $(X86)/tthr.elf
+
+$(TTHR_ELF): $(TTHR_SRC)
+	@mkdir -p $(dir $@)
+	gcc -static -Os -s -pthread -o $@ $<
+
+$(CHROME_ROOT)/usr/bin/tthr: $(TTHR_ELF) $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $(TTHR_ELF) $@
+
 $(CHROME_CPIO): $(CHROME_ROOT)/.extracted $(CHROME_MARK) \
 	$(CHROME_ROOT)/usr/bin/c6chrome-display $(CHROME_ROOT)/usr/bin/c6wl \
 	$(CHROME_ROOT)/usr/bin/c6mmtest $(CHROME_ROOT)/usr/bin/g5spawn \
-	$(CHROME_ROOT)/usr/bin/mstress $(CHROME_ROOT)/usr/bin/mreuse \
+	$(CHROME_ROOT)/usr/bin/mstress $(CHROME_ROOT)/usr/bin/mreuse $(CHROME_ROOT)/usr/bin/tsig $(CHROME_ROOT)/usr/bin/tthr \
 	tools/mk-initramfs.py
 	python3 tools/mk-initramfs.py $@ $(CHROME_ROOT)
 
