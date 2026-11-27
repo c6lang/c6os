@@ -1178,6 +1178,7 @@ static int is_at_fdcwd_(u64 dirfd)
 static void proc_u32_(u32 v, char *out);
 static u32 proc_fdlink_target_(const char *ap, char *out, u32 cap);
 static u32 proc_exe_target_(const char *ap, char *out, u32 cap);
+static void proc_u32_(u32 v, char *out);
 int        lx_fs_exe_rewrite(char *ap, u64 cap);
 static u32 proc_fdlink_(const char *s, u32 *pid, u32 *fdn);
 

@@ -518,6 +518,38 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
             }
             port_phys_ref(shm_pa + k * 4096ull);
         }
+    } else if ((flags & LX_MAP_ANONYMOUS) != 0ull &&
+               (vf & LX_VM_SHARED) != 0u) {
+        /* MAP_SHARED|MAP_ANONYMOUS：这块内存在 fork 之后必须父子**共享**。
+         * 惰性补页在 fork 后各给一页新的零页，父子立刻分叉 —— Chrome 的
+         * base::SharedMemory 在没有 memfd 的路径上就用它装
+         * PersistentMemoryAllocator，子进程读到的头部全零，直接报
+         * "Corruption detected in shared-memory segment"。
+         * 这里一次性建好页并打 PTE_SHARED（port_as_copy 看到 SHARED 不 COW）。 */
+        u64 q;
+
+        vf = (u32)(vf & ~LX_VM_LAZY);
+        for (q = 0ull; q < n; q += 4096ull) {
+            u64 pa = port_phys_alloc();
+            u8 *kp;
+            u64 k;
+
+            if (pa == 0ull) {
+                (void)port_as_unmap(g_as, at, q);
+                return neg(LX_ENOMEM);
+            }
+            kp = (u8 *)port_phys_map(pa);
+            for (k = 0ull; k < 4096ull; k++) {
+                kp[k] = 0u;
+            }
+            if (port_as_map(g_as, at + q, pa, 4096ull,
+                            perm | C6OS_PROT_SHARED) != 0) {
+                port_phys_free_pages(pa, 1ull);
+                (void)port_as_unmap(g_as, at, q);
+                return neg(LX_ENOMEM);
+            }
+            port_phys_ref(pa);
+        }
     } else if ((flags & LX_MAP_ANONYMOUS) != 0ull) {
         /* 惰性：只记账，第一次访问由 #PF 补零页（M13-2b-3）。malloc 的 arena、
          * 线程栈这类大 mmap 不再一上来就把物理页吃光。 */

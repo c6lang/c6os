@@ -1204,7 +1204,12 @@ int port_as_copy(u64 dst_as, u64 src_as)
                     va = (i4 << 39) | (i3 << 30) | (i2 << 21) | (i1 << 12);
                     pa = e & PTE_ADDR;
                     nf = e;
-                    if ((e & PTE_DEV) == 0ull && (e & PTE_W) != 0ull) {
+                    /* PTE_SHARED（MAP_SHARED 的匿名页/memfd 页）在 fork 之后
+                     * 必须父子共享，不能走 COW：否则 Chrome 的共享内存段在
+                     * 子进程里看到的是 fork 那一刻的旧副本，写方改动读方看不
+                     * 到（persistent_memory_allocator 报 Corruption）。 */
+                    if ((e & PTE_DEV) == 0ull && (e & PTE_W) != 0ull &&
+                        (e & PTE_SHARED) == 0ull) {
                         nf = (e & ~PTE_W) | PTE_COW;
                         p1[i1] = nf;              /* 父进程也变成只读 */
                         invlpg(va);

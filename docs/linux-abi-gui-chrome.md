@@ -1381,7 +1381,15 @@ read-only”，所以验收不再挂那块盘。
    `poll(fd, 1000)` 的定时器线程因此永久睡死（看门狗 `[wd] 5s` 里所有线程
    都是 `st=4`、`W=…` 且整机零切换）。新增 `LxProc.blk_deadline`，由
    `lx_proc_alarm_check()`（200Hz tick）到点唤醒。
-2. **`mmap` 的地址提示只查首末两页** —— 提示区间与已有映射部分重叠时会照旧
+2. **`MAP_SHARED|MAP_ANONYMOUS` 在 fork 之后不共享** —— 匿名共享段是**惰性**
+   补页的，fork 后父子各自补出自己的零页；而且 `port_as_copy()` 对任何可写页
+   一律置 COW，连已经打了 `PTE_SHARED` 的页也不放过。Chrome 的
+   `base::SharedMemory` 在没有 memfd 的路径上用它装
+   `PersistentMemoryAllocator`，子进程读到的头部全零 → `persistent_memory_allocator.cc(878)
+   Corruption detected in shared-memory segment`。现在 MAP_SHARED 匿名段在
+   mmap 时就建好页并打 `C6OS_PROT_SHARED`（清掉 `LX_VM_LAZY`），
+   `port_as_copy()` 看到 `PTE_SHARED` 不再 COW、原样共享。
+3. **`mmap` 的地址提示只查首末两页** —— 提示区间与已有映射部分重叠时会照旧
    在提示地址建映射，把主二进制的 `.bss`/堆覆盖掉（现场：`exc vec=3` 前一条
    `[vm]` 记录显示 `.bss` 段被挖走）。改为整区间相交检查
    （`mmap_overlaps_`），被占用就退回 first-fit（`mmap_pick_free_`）。
@@ -1396,7 +1404,18 @@ read-only”，所以验收不再挂那块盘。
    - 用带符号的 `chromium` + `--enable-logging=stderr --v=1` 复现（推荐）；
    - 或给 `int3` 现场做用户态栈回溯（`x86_exc_dump` 已加 `as=/curas=/vmas:`
      片段，`default_()` 已加 `rbp=`+栈扫描）。
-2. **致命信号打整组线程后父进程收不到**：`timeout 90 chromium` 触发 SIGTERM，
+2. **C6OS VFS 的 slot 复用让 `/tmp` 共享内存段串味**（新发现，证据确凿）：
+   Chrome 带 `--disable-dev-shm-usage` 时把共享内存放在
+   `/tmp/.org.chromium.Chromium.XXXX`（走 `LX_FD_VFS`）。同一个 `f->node`
+   （= VFS slot 号）在日志里先后对应
+   `/tmp/.org.chromium.Chromium.IEfEKC`、`.IAGiGD`、`.IkiaLD`、`.NnfcOB`
+   四个不同文件；跨进程传过去的 fd 甚至出现 `path=?`（slot 的 `g_vpath`
+   已经被清空）。也就是说 **一个进程 close 之后 slot 被回收复用，而另一个
+   进程手里的 fd 仍指向这个 slot**，文件身份因此错乱。任何按 slot 做键的
+   页缓存都会把不同文件混到同一批物理页上（本轮试过，仍然 Corruption，
+   已回退）。下一步要修的是 `kernel/vfs.c6` 的 `open`/`close` 引用计数：
+   slot 必须等最后一个引用（含 SCM_RIGHTS 复制出去的那份）关掉才回收。
+3. **致命信号打整组线程后父进程收不到**：`timeout 90 chromium` 触发 SIGTERM，
    内核逐个线程打印 `sig=15`（38 条，最后是组长），之后 `wait4` 不再返回，
    脚本停在 `chrome-sp-start` 后面。`tests/tgroup.c` 是最小复现（fork 的子进程
    起 8 个 `pause()` 线程 → 父进程 `kill(SIGTERM)` + `waitpid`），目前子进程还会
