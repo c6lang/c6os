@@ -162,34 +162,20 @@ static const char kScript[] =
  * 测试页：红底 + keydown 改绿，供 ppm_check 的区域色/差分断言。 */
 static const char kScript[] =
     "export XDG_RUNTIME_DIR=/run/user/0; "
-    "cat /dev/null; echo null-read=$?; "
-    "exec 3</dev/null; echo null-fd3=$?; "
-    "exec 4>/dev/null; echo null-fd4=$?; "
-    "sh -c 'echo x > /tmp/bg3.log'; echo bg3-rc=$?; cat /tmp/bg3.log 2>&1; "
-    "( echo y > /tmp/bg4.log ) & sleep 1; cat /tmp/bg4.log 2>&1; echo bg4-rc=$?; "
-    "( echo z ) & sleep 1; echo bg5-done; "
+    "( echo bg-stderr-test >&2 ) & sleep 1; "
+    "exec 5>/dev/null; echo x >&5; echo dup5-rc=$?; exec 5>&-; "
     "mkdir -p /run/user/0 /dev/shm; chmod 700 /run/user/0; "
     "rm -rf /tmp/chrome; "
     "echo g5-compositor-start; "
-    "setsid /usr/bin/c6wl --socket=/run/user/0/wayland-0 --fb=/dev/fb0 "
-    "--input=/dev/input/event0 --width=800 --height=600 <&0 & "
-    "C6WL_PID=$!; "
-    "sleep 2; "
-    "echo g5-compositor-up; "
-    "kill -0 $C6WL_PID 2>/dev/null; echo c6wl-alive=$?; wait $C6WL_PID 2>/dev/null; echo c6wl-exit=$?; "
-    "ps 2>&1 | head -10; "
-    "ls -l /proc/*/exe 2>&1 | head -10; "
-    "cat /tmp/c6wl.log 2>&1 | head -5; "
-    "ls -l /run/user/0/ 2>&1; "
     "echo g5-ready; "
-    "/usr/lib/chromium/chromium --ozone-platform=wayland --no-sandbox --single-process --in-process-gpu --no-zygote "
+    "( sleep 2; /usr/lib/chromium/chromium --ozone-platform=wayland --no-sandbox --single-process --in-process-gpu --no-zygote "
     "--disable-gpu --disable-dev-shm-usage --disable-breakpad "
     "--disable-crash-reporter --no-first-run --no-default-browser-check "
     "--user-data-dir=/tmp/chrome --disk-cache-dir=/tmp/chrome/cache "
-    "--window-size=800,600 --enable-logging=stderr --v=1 "
-    "\"data:text/html;base64,PGJvZHkgc3R5bGU9Im1hcmdpbjowO2JhY2tncm91bmQ6I2ZmMDAwMCI+PHNjcmlwdD5hZGRFdmVudExpc3RlbmVyKCJrZXlkb3duIiwoKT0+ZG9jdW1lbnQuYm9keS5zdHlsZS5iYWNrZ3JvdW5kPSIjMDBmZjAwIik8L3NjcmlwdD48L2JvZHk+\"; "
-    "echo chrome-exit=$?; "
-    "echo g5-done";
+    "--window-size=800,600 --enable-logging=stderr --v=0 "
+    "\"data:text/html;base64,PGJvZHkgc3R5bGU9Im1hcmdpbjowO2JhY2tncm91bmQ6I2ZmMDAwMCI+PHNjcmlwdD5hZGRFdmVudExpc3RlbmVyKCJrZXlkb3duIiwoKT0+ZG9jdW1lbnQuYm9keS5zdHlsZS5iYWNrZ3JvdW5kPSIjMDBmZjAwIik8L3NjcmlwdD48L2JvZHk+\"; echo chrome-exit=$?; echo g5-done; ) & "
+    "exec /usr/bin/c6wl --socket=/run/user/0/wayland-0 --fb=/dev/fb0 "
+    "--input=/dev/input/event0 --width=800 --height=600";
 #elif defined(C6OS_ALPINE_PROCFMT)
 /* G5 排查：把 /proc 原文原样 dump 到串口，交给 tests/proc_format_check.py
  * 按 Linux 真实格式逐字段断言。Chrome 启动早期会严格解析这些文件，
