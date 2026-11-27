@@ -9780,7 +9780,7 @@ volatile u32 g_s3_txr[4] = { 0u, 0u, 0u, 0u };
 volatile u32 g_s3_drain[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
 /* §2146 把每次 `ic_tx_pkt` 的 eb 指针按顺序存下来，
  * [4] 是计数。跑完后 GDB dump 这几个 eb 就能看到库把帧链到了哪里。 */
-volatile u32 g_s3_txeb[5] = { 0u, 0u, 0u, 0u, 0u };
+volatile u32 g_s3_txeb[12] = { 0u,0u,0u,0u,0u, 0u,0u,0u,0u,0u, 0u,0u };
 /* §2147 `ppProcessTxQ(q)` 的返回值，[q] 对应队列 q；[4] = 调用次数。
  * 语义（§692 记录）：-1 = lmacIsIdle/pm_is_waked 拒绝，-2 = 队列无帧，
  *                    0 = 真的处理了（会调 lmacTxFrame / hal_mac_txq_enable）。 */
@@ -9798,7 +9798,39 @@ int __wrap_ic_tx_pkt(u32 a)
     int r;
     g_s3_diag[5]++;
     g_s3_txarg = a;
-    if (g_s3_txeb[4] < 4u) { g_s3_txeb[g_s3_txeb[4]] = a; g_s3_txeb[4]++; }
+    if (g_s3_txeb[4] < 4u) {
+        g_s3_txeb[g_s3_txeb[4]] = a;
+        g_s3_txeb[4]++;
+    }
+#ifdef S3_TX_DUMP
+    /* §2157 ★★★★★ **在"发送的那一刻"把取帧链存下来。**
+     * eb 会被库回收复用，事后再按地址 dump 全是垃圾（真板读到
+     * `eb+4 = 0x57484646`）。这里按 `hal_mac_tx_set_ppdu` 的取帧路径
+     * （§2155）当场记：
+     *   [5]=eb [6]=eb->buf(*(eb+4)) [7]=buf->base(*(buf+4))
+     *   [8]=lmac(*(eb+44)) [9]=flags(*(lmac))
+     *   [10]=帧指针(base+24，bit18 时是 base+32) [11]=帧长(*(u16*)(base+26))
+     * 只在第一次发送时记录一次，够用来核对 AUTH 帧的 DA/SA/BSSID。 */
+    if (g_s3_txeb[5] == 0u) {
+        u32 be = (u32)a;
+        u32 bbuf = *(volatile u32 *)(void *)(be + 4u);
+        if (bbuf >= 0x3f000000u && bbuf < 0x40000000u) {
+            u32 bbase = *(volatile u32 *)(void *)(bbuf + 4u);
+            g_s3_txeb[5] = be;
+            g_s3_txeb[6] = bbuf;
+            g_s3_txeb[7] = bbase;
+            if (bbase >= 0x3f000000u && bbase < 0x40000000u) {
+                u32 blm = *(volatile u32 *)(void *)(be + 44u);
+                g_s3_txeb[8] = blm;
+                if (blm >= 0x3f000000u && blm < 0x40000000u) {
+                    g_s3_txeb[9] = *(volatile u32 *)(void *)blm;
+                }
+                g_s3_txeb[10] = bbase + 24u;
+                g_s3_txeb[11] = (u32)*(volatile u16 *)(void *)(bbase + 26u);
+            }
+        }
+    }
+#endif
     {
         /* §1852 发帧那一刻的**软件信道**（chm current，+82）。 */
         extern u32 s3_tx_chan_probe(void);
