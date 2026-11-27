@@ -6067,50 +6067,67 @@ void s3_timer_sweep(void)
      * 这个函数在扫描循环里**每一轮都被调用**，是消费它的最稳位置：
      * 一旦指针出现就立刻发一帧 802.11 AUTH
      * （`ieee80211_send_mgmt(node, 0xB0, 0x00010000)`，§2006）。 */
-    if (*(volatile u32 *)(void *)0x500003E4u != 0u) {
-        extern int s3_call_win_a4(void *fn, void *a0, void *a1,
-                                  void *a2, void *a3);
-        extern void ieee80211_send_mgmt(void);
-        /* §2015 这里**只记录不发送**：把 node 复制到 0x500003F0，
-         * 留给 `s3_wifi_associate` 尾部（更浅的上下文）去发。
-         * 依据 §2014：`ic_ebuf_alloc(0,3,32)` 直接调用能成功、`roundup2` 也对，
-         * 只有 `ieee80211_getmgtframe` 在这里返回 0
-         * ⇒ 失败来自调用链太深的窗口溢出。 */
-        *(volatile u32 *)(void *)0x500003F0u =
-            *(volatile u32 *)(void *)0x500003E4u;
-#ifdef S3_PROBE_GETMGT
-        /* §2010 `auth_construct` 的实际分配点是
-         * `ieee80211_getmgtframe(&frame_ptr, len1, len2)`，它内部调
-         * ROM `ic_ebuf_alloc(0, 2/3/4, roundup(size,4))`，返回 NULL 就
-         * 什么都不发（这正是 `r=1` 却无帧的原因候选）。
-         * 这里单独探一次：返回值 != 0 说明 eb 池可用。 */
+    /* §2021 ★★★★★ **端口自建 802.11 AUTH 帧，一次性发送。**
+     *
+     * 依据 `ieee80211_getmgtframe`(0x4202faf4) 反汇编出的真实布局：
+     *     size = roundup2(len1+len2,4) = 32  → type 3
+     *     eb   = ic_ebuf_alloc(0, 3, 32)
+     *     base = *(u32*)(eb+4); base = *(u32*)(base+4)
+     *     帧   = base + len1(=24)          ← 帧数据指针
+     *     *(u16*)(eb+22) = len2(=6)
+     * `ic_ebuf_alloc(0,3,32)` 从端口直接调用**第一次必成功**（真板
+     * 0x3fcd1c00），而 `getmgtframe` 整体恒返回 0，所以绕过它自己拼帧，
+     * 再用 ROM 的 `ppTxPkt`(0x400056ac) 发出。
+     * 用 RTC 0x500003F4 做一次性标志（eb 池很小，只发第一帧）。 */
+    if (*(volatile u32 *)(void *)0x500003E4u != 0u &&
+        *(volatile u32 *)(void *)0x500003F4u == 0u) {
+        u32 np = *(volatile u32 *)(void *)0x500003E4u;
+        *(volatile u32 *)(void *)0x500003F4u = 1u;
         {
-            extern void ieee80211_getmgtframe(void);
-            u32 fout = 0u;
-            u32 fp = (u32)s3_call_win_a4((void *)&ieee80211_getmgtframe,
-                                         (void *)&fout, (void *)28, (void *)4,
-                                         (void *)0);
-            *(volatile u32 *)(void *)0x500003ECu = fp;
-            s3_ets_printf("[cone] r=%d\n", (int)fp);
-            /* §2011 直接探 ROM 的 eb 分配器（`ic_ebuf_alloc` 的跳转桩），
-             * 参数与 `ieee80211_getmgtframe` 内部完全一致：(0, 3, 32)。 */
-            {
-                typedef void *(*s3_eb_fn)(u32, u32, u32);
-                void *eb = ((s3_eb_fn)(void *)0x40005ad8u)(0u, 3u, 32u);
-                s3_ets_printf("[cone] r=%d\n", (int)(u32)eb);
-                /* §2012 `ieee80211_getmgtframe` 第一句是
-                 * `roundup2(len1+len2, 4)`；若它返回垃圾（>256）则类型变 4、
-                 * 尺寸变巨大 ⇒ 分配必失败。直接问它要 32 的圆整值。 */
-                {
-                    typedef u32 (*s3_ru_fn)(u32, u32);
-                    u32 ru = ((s3_ru_fn)(void *)0x40005b14u)(32u, 4u);
-                    s3_ets_printf("[cone] r=%d\n", (int)ru);
+            typedef void *(*s3_eb_fn)(u32, u32, u32);
+            typedef int (*s3_tx_fn)(void *, u32);
+            void *eb = ((s3_eb_fn)(void *)0x40005ad8u)(0u, 3u, 32u);
+            s3_ets_printf("[cone] r=%d\n", (int)(u32)eb);
+            if (eb != 0) {
+                volatile u8 *d = (volatile u8 *)(void *)eb;
+                u32 bas = *(volatile u32 *)(void *)(d + 4);
+                volatile u8 *fr = (volatile u8 *)(void *)
+                    (*(volatile u32 *)(void *)(bas + 4) + 24u);
+                volatile u8 *bid = (volatile u8 *)(void *)(np + 4u);
+                u32 q;
+                /* §2022 addr2 必须是**本机 STA MAC**，否则 AP 直接丢弃。
+                 * 用库的 `esp_wifi_get_mac(WIFI_IF_STA=0, mac)` 取。 */
+                u8 smac[6];
+                extern int esp_wifi_get_mac(u32 ifx, u8 *mac);
+                smac[0] = 0u; smac[1] = 0u; smac[2] = 0u;
+                smac[3] = 0u; smac[4] = 0u; smac[5] = 0u;
+                *(volatile u32 *)(void *)0x500003E0u =
+                    (u32)esp_wifi_get_mac(0u, smac);
+                /* 把取到的 MAC 的前 4+2 字节写进 RTC，供 GDB 核对。 */
+                *(volatile u32 *)(void *)0x500003D0u =
+                    (u32)smac[0] | ((u32)smac[1] << 8) |
+                    ((u32)smac[2] << 16) | ((u32)smac[3] << 24);
+                *(volatile u32 *)(void *)0x500003D4u =
+                    (u32)smac[4] | ((u32)smac[5] << 8);
+
+                fr[0] = 0xB0u; fr[1] = 0x00u;
+                fr[2] = 0u;    fr[3] = 0u;
+                for (q = 0u; q < 6u; q++) {
+                    fr[4u + q]  = bid[q];   /* addr1 = AP */
+                    fr[10u + q] = smac[q];  /* addr2 = 本机 STA MAC */
+                    fr[16u + q] = bid[q];   /* addr3 = BSSID */
                 }
+                fr[22] = 0u; fr[23] = 0u;
+                fr[24] = 0u; fr[25] = 0u;   /* alg = Open */
+                fr[26] = 1u; fr[27] = 0u;   /* seq = 1 */
+                fr[28] = 0u; fr[29] = 0u;   /* status = 0 */
+                *(volatile u16 *)(void *)(d + 22u) = 6u;
+                *(volatile u32 *)(void *)0x500003E8u =
+                    (u32)((s3_tx_fn)(void *)0x400056acu)(eb, 0u);
+                s3_ets_printf("[cone] r=%d\n",
+                              (int)*(volatile u32 *)(void *)0x500003E8u);
             }
         }
-#endif
-        s3_ets_printf("[cone] r=%d\n",
-                      (int)*(volatile u32 *)(void *)0x500003E8u);
     }
 #endif
     /* §§1431：**只驱动扫描自己用的 kind=2**。

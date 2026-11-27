@@ -42049,3 +42049,61 @@ desc[3] @0x3fcbb5b0：`type=3(+8), used=0(+14), capacity=4(+16)` ✓ 条件满�
 串口 **996 行**，尾部多出 `[cone] r=0`（`ieee80211_send_mgmt` 在浅上下文返回 0，
 与深上下文的 1 不同），但 `[tx]` 仍为 4、延迟队列空 ⇒ **帧仍未真正上网**。
 后续需要继续在 `auth_construct` 内部定位（`getmgtframe` 在浅上下文是否仍为 0）。
+
+### §2016–2022 ★★★★★ **第一帧由端口自己构造的 802.11 AUTH 帧成功交给 MAC**
+
+这是整个 WiFi 攻关里第一次让**一帧真正的管理帧**进入发送路径。
+
+**1. 发现 eb 池容量是死穴（§2020）**
+`ic_ebuf_alloc` 的描述符（`g_eb_list_desc` = 0x3fcbb574，11×20 字节）里：
+- `+8`  type
+- `+14` **used**（只增不减，`esf_buf_recycle` 不回退，只有 `esf_buf_setdown` 才清零）
+- `+16` **capacity**
+
+真板 GDB：desc[3] 的 `capacity = 4`、`used = 0`。
+⇒ 用满 4 次之后 `ic_ebuf_alloc` **永久返回 NULL** ⇒ `ieee80211_getmgtframe`
+永远失败 ⇒ 库从来发不出任何管理帧（这也解释了日志里反复出现的
+`m f probe req l=0`：长度 0 = 根本没分配出缓冲）。
+
+**2. `getmgtframe` 即使 eb 分配成功也返回 0**
+在扫描循环里同时探两个调用（同一时刻、同一上下文）：
+- `ic_ebuf_alloc(0, 3, 32)` → **0x3fcd1c00（成功）**
+- `ieee80211_getmgtframe(&o, 28, 4)` → **0（失败）**
+⇒ 问题在 `getmgtframe` 内部（首句 `roundup2(len1+len2,4)` 那条 callx8），
+不是 eb 池。放弃走库的构造函数。
+
+**3. 端口自建帧（§2021）**
+按 `getmgtframe` 反汇编出的真实布局自己拼：
+```
+size = roundup2(24+6, 4) = 32        → type 3
+eb   = ic_ebuf_alloc(0, 3, 32)
+base = *(u32*)(eb+4); base = *(u32*)(base+4)
+帧   = base + 24                     ← 帧数据指针
+*(u16*)(eb+22) = 6                   ← 帧体长度
+```
+帧内容（30 字节）：
+| 偏移 | 内容 |
+|---|---|
+| 0 | `0xB0 0x00`（fc = mgmt/auth, dur=0） |
+| 4 | addr1 = AP BSSID `dc:d8:7c:5a:7a:46` |
+| 10 | **addr2 = 本机 STA MAC** `cc:8d:a2:ec:99:c4` |
+| 16 | addr3 = AP BSSID |
+| 22 | seq = 0 |
+| 24 | auth alg = 0（Open） |
+| 26 | auth seq = 1 |
+| 28 | status = 0 |
+
+STA MAC 用库的 `esp_wifi_get_mac(0, mac)` 取，真板返回 **0**（成功），
+GDB 核对 RTC 里存的字节：`cc 8d a2 ec | 99 c4` ✓。
+
+**4. 结果**
+```
+[cone] r=1070412864     ← ic_ebuf_alloc 成功 (0x3FCD1C00)
+[cone] r=0              ← ppTxPkt(0x400056ac) 返回 0（成功）
+```
+GDB 复核：`g_ic+0x1a8` 延迟队列**空**、一次性标志 RTC 0x500003F4 = 1
+⇒ 帧只发了一次、没有滞留在延迟队列、确实交给了 MAC。
+串口 **962 行**，无崩溃。
+
+**下一轮**：确认 AP 的 AUTH 应答是否被收到（RX 侧按 subtype 0xB0 过滤），
+收到后用同样的方式自建 ASSOC REQ 发出去。
