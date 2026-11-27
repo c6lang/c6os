@@ -1017,11 +1017,21 @@ void lx_syscall_do(LxRegs *r)
         return;
 
     case LX_SYS_munmap:
-        /* 先作废记账再还页：反过来会让缺页在"页已还、VMA 还在"的窗口里
-         * 重新分配页，把 munmap 变成空操作。 */
-        lx_vma_remove(g_as, a0, a0 + ((a1 + 4095ull) & ~4095ull));
-        (void)port_as_unmap(g_as, a0, (a1 + 4095ull) & ~4095ull);
-        r->rax = 0ull;
+        {
+            u64 mn = (a1 + 4095ull) & ~4095ull;
+
+            /* 先作废记账再还页：反过来会让缺页在"页已还、VMA 还在"的窗口里
+             * 重新分配页，把 munmap 变成空操作。 */
+            lx_vma_remove(g_as, a0, a0 + mn);
+            (void)port_as_unmap(g_as, a0, mn);
+            /* 顶部回收（LIFO 场景）：mmap 的地址空间是向下增长的 bump
+             * 分配器，贴顶部的 unmap 把指针提回去。并发/交错场景下还不够
+             * （见 tests/mstress.c 的复现），但先把最常见的一档修掉。 */
+            if (a0 + mn == g_mmap_top) {
+                g_mmap_top = a0;
+            }
+            r->rax = 0ull;
+        }
         return;
 
     case LX_SYS_mprotect:

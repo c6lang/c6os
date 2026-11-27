@@ -2578,9 +2578,22 @@ $(CHROME_ROOT)/usr/bin/g5spawn: $(G5SPAWN_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)
 	cp $(G5SPAWN_ELF) $@
 
+# 并发压测：多线程 malloc/free + mutex + mmap/munmap，查内存完整性。
+MSTRESS_SRC := tests/mstress.c
+MSTRESS_ELF := $(X86)/mstress.elf
+
+$(MSTRESS_ELF): $(MSTRESS_SRC)
+	@mkdir -p $(dir $@)
+	gcc -static -Os -s -pthread -o $@ $<
+
+$(CHROME_ROOT)/usr/bin/mstress: $(MSTRESS_ELF) $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $(MSTRESS_ELF) $@
+
 $(CHROME_CPIO): $(CHROME_ROOT)/.extracted $(CHROME_MARK) \
 	$(CHROME_ROOT)/usr/bin/c6chrome-display $(CHROME_ROOT)/usr/bin/c6wl \
 	$(CHROME_ROOT)/usr/bin/c6mmtest $(CHROME_ROOT)/usr/bin/g5spawn \
+	$(CHROME_ROOT)/usr/bin/mstress \
 	tools/mk-initramfs.py
 	python3 tools/mk-initramfs.py $@ $(CHROME_ROOT)
 
