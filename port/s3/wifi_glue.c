@@ -4788,6 +4788,21 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
          * `ic_mac_init` **一次都没被调用过** ⇒ MAC 从来没初始化 ⇒
          * `i10/rx/tx` 恒为 0。 */
         *(volatile unsigned char *)(void *)(g_ic + 0x246u) = 0u;
+#ifdef S3_CLR_245
+        /* §2086 ★★★★★ 反汇编 `wifi_hw_start`（0x4203c84c）入口：
+         *   a10 = *(u8*)(g_ic + 0x245);  bbc a10, a2, 0x4203c874
+         *   ...  wifi_log("%s %d\n", "ieee80211_ioctl.c", 0x91F)
+         *   0x4203c871: j 0x4203c871        ← 致命自旋
+         * `a2` 就是本函数的入参 —— 我们调 `wifi_hw_start(1)`，所以判的是
+         * **bit1（STA 接口位）**：被置起就死循环。
+         *
+         * 而 §2082 的 `wifi_mode_set(1)` 恰好会把这一位置起来 ——
+         * 于是"修好模式"立刻换来"hang 在 wifi_hw_start"，真板 GDB 实测
+         * `PC=0x4203c871` 正是这条自跳。§1748 只清过 `+0x246`，漏了 `+0x245`。
+         * 语义上也对：`wifi_hw_start(on)` 要求调用时接口还没被标记为 up，
+         * 由它内部的 `_do_wifi_start` 负责标记。 */
+        *(volatile unsigned char *)(void *)(g_ic + 0x245u) = 0u;
+#endif
         wifi_hw_start(1);
         s3_ets_printf("[hw] on\n");
         /* §1744：`wifi_start_process` 在 `wifi_hw_start` 之后还要
