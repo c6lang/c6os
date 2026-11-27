@@ -7706,6 +7706,21 @@ void s3_timer_sweep(void)
         (void)s3_pp_task_pump(4u);
     }
 #endif
+#ifdef S3_BLOCK_AFTER_SCAN
+    /* §2239 **只在扫描结束之后再走标准阻塞路径。**
+     *
+     * §2237 已让整圈 spill 稳定生效；§1721 记载"主线程在标准阻塞路径上
+     * 阻塞时 ppTask 能被正常调度"。但把阻塞放进 `s3_delay_advance`
+     * （扫描等待循环）会**把扫描打断** —— 实测 263 行、
+     * 停在 `perform scan` 后的 `[w1]wifi|%s`。
+     *
+     * 所以改成：扫描基本结束（扫掠计数过半）之后，每轮阻塞 1 tick，
+     * 给 ppTask 一个被调度的机会，而不干扰扫描本身。 */
+    if (g_s3_diag[32] > 8u) {
+        extern int os_task_delay(u32 ticks);
+        (void)os_task_delay(1u);
+    }
+#endif
 #ifdef S3_MACEV_SAMPLE
     {
         extern volatile u32 g_s3_macev[6];
