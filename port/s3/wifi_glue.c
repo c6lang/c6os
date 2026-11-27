@@ -6933,8 +6933,57 @@ void s3_timer_sweep(void)
                     g_s3_diag[20] = (u32)(int)s3_seed_bss_list();
                 }
 #endif
+#ifdef S3_ALLOW_ALL_Q
+                /* §2107 ★★★★★ **ROM `ppTxPkt` 的真正总闸门。**
+                 * 反汇编 `ppTxPkt`(0x4003d740) 开头：
+                 *   4003d746: a9 = *(u32*)(eb+44)        ; lmac
+                 *   4003d74b: a10 = *(u32*)(lmac+16)
+                 *   4003d74e: a8 = *(u32*)(pp_wdev+0x1E8)  ; = 0x400052ec
+                 *   4003d751: a10 = (a10 >> 19) & 1      ; **qnum**
+                 *   4003d757: callx8 a8                  ; ★ 闸门
+                 *   4003d75a: bnez.n a10, 0x4003d768     ; 非 0 才继续
+                 *   4003d75c: a3 = *(u8*)(eb+26)         ; 否则看 eb+26
+                 *   4003d75f: beqi a3, 1, 0x4003d765
+                 *   4003d762: j 0x4003d881               ; **丢弃**
+                 * 而 `0x400052ec` → `0x40041164` 的全部代码就是：
+                 *   a8 = *(u8*)(wDevCtrl + 49)           ; 每队列放行位图
+                 *   return (a8 >> qnum) & 1
+                 * 真板实测该字节 = **0x02**（只有 bit1）。帧的 qnum 若为 0
+                 * ⇒ 返回 0 ⇒ 走 0x4003d881 丢弃 —— **这就是 108 次
+                 * `[cone] r=0`、队列恒空、TXQ 恒 0 的最终原因**（前面
+                 * §2100 找到的 PM 三重开关只是它上游的另一道门）。
+                 * 这里把位图放开成 0xFF，让所有队列都允许发。 */
+                {
+                    *(volatile unsigned char *)(void *)
+                        (*(volatile u32 *)(void *)0x3FCEF93Cu + 49u) = 0xFFu;
+                }
+#endif
+#ifdef S3_CNX_FROM_FLASH
+                /* §2106 ★★★★★ **从 flash 里直接驱动库自己的 connect 流程。**
+                 * `S3_CNX_DIRECT` 走不通 —— 它所在的 IRAM 函数会
+                 * `region IRAM overflowed by 88 bytes`（见 §2104）。
+                 * 但 `esp_wifi_connect_internal()` 本身可以从任何地方调：
+                 * 它只是把一条 24 字节消息（码 3）投给 WiFi 任务。
+                 *
+                 * 现在扫描链表已经被 `s3_seed_bss_list()` 填好
+                 * （真板实测 head=rec、scannum=1、记录里
+                 *  BSSID=dc:d8:7c:5a:7a:46 / SSID="weforpay.com" / ch6 / -56dBm），
+                 * 库的 connect 就能从这条链表里挑到 AP，**自己**构造并发送
+                 * auth/assoc 帧 —— eb 全部由库分配，不会再有 §2102 里
+                 * "手工 eb 的 +36/+44 字段没填 ⇒ ppMapTxQueue 返回 0" 的问题。
+                 * 只投一次（静态标志）。 */
+                {
+                    extern int esp_wifi_connect_internal(void);
+                    extern volatile u32 g_s3_diag[];
+                    static unsigned char s_cnx_done;
+                    if (s_cnx_done == 0u && g_s3_diag[20] == 0u) {
+                        s_cnx_done = 1u;
+                        g_s3_diag[20] = (u32)(int)esp_wifi_connect_internal();
+                    }
+                }
+#endif
                 *(volatile u32 *)(void *)0x500003E8u =
-                    (u32)((s3_tx_fn)(void *)0x400056acu)(eb, 0u);
+                    (u32)((s3_tx_fn)(void *)0x400056acu)(eb, 1u);
                 s3_ets_printf("[cone] r=%d\n",
                               (int)*(volatile u32 *)(void *)0x500003E8u);
 #ifdef S3_TXQ_DUMP

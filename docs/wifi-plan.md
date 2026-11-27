@@ -43045,3 +43045,85 @@ rec+42 = 12  +43 = 6  +45 = -56  +46 = 3 ← 长度/信道/RSSI/WPA2_PSK 全对
    调 `esp_wifi_connect_internal()` —— 库自己就能从链表里挑 AP、构造并发送
    auth/assoc 帧（**eb 由库自己分配，不会再有 §2102 的 `eb+36` 问题**）；
 3. 若能走到 `[v4]wifi|connect=` 并发出 auth，就去查 `sta_recv_mgmt` 链路完成关联。
+
+#### §2106 ★★★★★ **`ppTxPkt` 的真实结构 —— 推翻前面几节的误读**
+用 GDB 实时反汇编 ROM `ppTxPkt`(0x4003d740) 得到完整开头（**不是** 之前
+基于过期 dump 的 0x4003d820 那套）：
+```
+4003d743: a4 = &pp_wdev_funcs (0x3fcef944)
+4003d746: a9 = *(u32*)(eb+44)              ; lmac
+4003d74b: a10 = *(u32*)(lmac+16)
+4003d74e: a8 = *(u32*)(pp_wdev+0x1E8)      ; ★ 第一道门（不是 ppMapTxQueue！）
+4003d751: a10 = (a10 >> 19) & 1            ; qnum
+4003d757: callx8 a8
+4003d75a: bnez.n a10, 0x4003d768           ; 非 0 才继续
+4003d75c: a3 = *(u8*)(eb+26)               ; 否则看 eb+26
+4003d75f: beqi a3, 1, 0x4003d765
+4003d762: j 0x4003d881                     ; **丢弃**
+```
+**`pp_wdev` 实际是 0x3fcc6924（此前记成 0x3fcc6920，偏 4）。槽位 0x1E8 → 门
+0x400052ec → 目标 `0x40041164`，而这个函数的全部代码就是：**
+```
+40041167: a8 = *(u32*)(0x3fcef93c)   ; wDevCtrl
+4004116c: a8 = *(u8*)(wDevCtrl + 49) ; 每队列放行位图
+4004116f: ssr a2                     ; 按 qnum 移位
+40041175: return (a8 >> qnum) & 1
+```
+**真板实测 `wDevCtrl+49 = 0x02`（只有 bit1）。若帧 qnum=0 ⇒ 返回 0 ⇒ 丢弃。**
+已加 `S3_ALLOW_ALL_Q` 把它写成 `0xFF`（真板确认 `wDevCtrl+49=ff`）。
+
+#### §2107 ★★★★★ **`ppMapTxQueue` 返回 0 才是"正常入队"**
+```
+4003d7ac: a5 = *(u32*)(pp_wdev+212)   ; = ppMapTxQueue
+4003d7b3: callx8 a5                   ; ppMapTxQueue(eb)
+4003d7b6: a5 = a10
+4003d7b8: bnez a10, 0x4003d820        ; ★ **非 0 → 走特殊路径**
+                                       ; ★ **返回 0 → 落到下面的正常入队**
+4003d7bb: a9 = 0x60035000 ; 读 MAC 计时器
+4003d7c8: *(u32*)(lmac+24) = 计时器
+4003d7cc: *(u32*)(eb+40) = 0          ; eb->next = NULL
+4003d7d2: a8 = (*(u32*)(lmac+16) >> 20) & 0xF   ; ★ **AC = 4 位**
+4003d7d5: a8 = ac*3 ; 4003d7d8: a8 <<= 4        ; ac*48
+4003d7db: a8 = pTxRx + ac*48
+4003d7dd: a8 = *(u32*)(a8 + 36)       ; ★ **队列尾指针 = pTxRx + ac*48 + 36**
+4003d7df: a10 = eb + 40
+4003d7e2: *(u32*)(a8) = eb            ; *tail = eb
+4003d7f5: *(u32*)(pTxRx+ac*48+36) = eb+40   ; tail = eb+40
+4003d7f7: beqz a3, 0x4003d867         ; ★ **flags==0 → 静默返回 0（不通知）**
+4003d806: callx8 pp_wdev[220]         ; lmacIsIdle(tid)
+4003d809: beqz a10, 0x4003d867
+```
+⇒ **前面 §2093/§2095/§2097 关于"队列全空""帧被静默丢弃"的结论全部作废**：
+- `[cone] r=0`（110 次）**不是丢弃，是入队成功**；
+- 队列根本不在 `pTxRx+(q+102)*8+8`，而是 **`pTxRx + ac*48 + 36`**；
+- 端口之前手工写的那套地址是错的（`S3_MANUAL_ENQ` 已关）。
+
+**真板实测（ffff，当前构建）：**
+```
+pTxRx = 3fcbb120
+ac0 tail(+36)  = 3fcd05bc     （哨兵应为 3fcbb144）→ **有帧积压**
+ac1 tail(+84)  = 3fccc24c     （哨兵应为 3fcbb174）→ **有帧积压**
+ac2 tail(+132) = 3fcbb1a0
+ac3 tail(+180) = 3fcbb1d0
+```
+⇒ **帧确实入队了，卡在"没人消费"。**
+
+#### §2108 现在缺的只有消费端
+`ppProcessTxQ`(0x403809cc) → `ppSearchTxframe`(0x4003d918) 读的是
+`*(u32*)(pTxRx + q*4 + 4)` 和 `*(u8*)(pTxRx + q + 24)`，和 AC 队列
+（`pTxRx + ac*48 + 36`）**不是同一套索引**，所以端口调 `ppProcessTxQ(0/1)`
+只会拿到 -1/-2（真板 `g_rx_grab[4] = 0xfffffffe`）。
+**下一步**：按 AC 索引（0..3，步长 48）找到真正的消费函数
+（很可能是 `lmacTxFrame`(0x40381708) 直接从 `pTxRx+ac*48+36` 链头取帧
+→ `hal_mac_txq_enable`(0x40381654) 写 `0x60033D00+(0xc0067a0-q)*8 = 0xC0000000`），
+确认 `0x60033D00` 被写后再看 MAC 是否真的把 auth 帧发上空中。
+
+#### §2109 重大进展汇总（本轮）
+- **库自己的 connect 流程跑通了**：`esp_wifi_connect_internal()` 从 flash 里调用成功
+  （返回 0），日志首次出现
+  `clear scan ap list` → `connect status 0 -> 0` →
+  `Try to connect with next matched AP` → `ap found` → **`[v2]wifi|m f auth`**
+  （**库自己构造 auth 帧**，此前从未出现过）。
+- 扫描链表可被端口填充并稳定保持（`scannum=1`，记录内容全对）。
+- ROM `ppTxPkt` 的三道门全部定位：`pp_wdev[0x1E8]` 位图门 → `ppMapTxQueue`
+  → `flags` 门；帧最终挂在 `pTxRx+ac*48+36`。
