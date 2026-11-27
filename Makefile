@@ -2590,10 +2590,21 @@ $(CHROME_ROOT)/usr/bin/mstress: $(MSTRESS_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)
 	cp $(MSTRESS_ELF) $@
 
+MREUSE_SRC := tests/mreuse.c
+MREUSE_ELF := $(X86)/mreuse.elf
+
+$(MREUSE_ELF): $(MREUSE_SRC)
+	@mkdir -p $(dir $@)
+	gcc -static -Os -s -o $@ $<
+
+$(CHROME_ROOT)/usr/bin/mreuse: $(MREUSE_ELF) $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $(MREUSE_ELF) $@
+
 $(CHROME_CPIO): $(CHROME_ROOT)/.extracted $(CHROME_MARK) \
 	$(CHROME_ROOT)/usr/bin/c6chrome-display $(CHROME_ROOT)/usr/bin/c6wl \
 	$(CHROME_ROOT)/usr/bin/c6mmtest $(CHROME_ROOT)/usr/bin/g5spawn \
-	$(CHROME_ROOT)/usr/bin/mstress \
+	$(CHROME_ROOT)/usr/bin/mstress $(CHROME_ROOT)/usr/bin/mreuse \
 	tools/mk-initramfs.py
 	python3 tools/mk-initramfs.py $@ $(CHROME_ROOT)
 

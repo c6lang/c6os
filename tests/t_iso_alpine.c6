@@ -130,6 +130,8 @@ static const char kScript[] =
     "echo chrome-version-start; "
     "/usr/lib/chromium/chromium --version; "
     "echo chrome-version-done; "
+    "echo mreuse-start; "
+    "/usr/bin/mreuse; echo mreuse-rc=$?; "
     "echo mstress-start; "
     "/usr/bin/mstress; echo mstress-rc=$?; "
     "echo chrome-headless-start; "
