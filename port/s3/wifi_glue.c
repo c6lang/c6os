@@ -816,6 +816,21 @@ void s3_rx_scan_mgmt(void)
     u32 n;
     /* [0] = 被调用次数（用来确认这条路径真的在跑）  [6] = 环基址 */
     g_rx_grab[0] = g_rx_grab[0] + 1u;
+#ifdef S3_AUTH_LATE
+    /* §2064 ★★★★★ **等 node 真正就绪再发 AUTH**（内联在此 flash 函数里，
+     * 不新增任何符号）。§2062 已证明：`s3_wifi_associate` 结尾那次发送
+     * 拿到的 np 是**全零内存**，而同轮结束后 RTC `0x500003E4` 变成
+     * `0x3fcd6a78`，`*node=0x3fcd62e0`、`+4/+8` 正是目标 BSSID
+     * `dc:d8:7c:5a:7a:46` ⇒ node 是对的，只是我们发得太早。 */
+    if (*(volatile u32 *)(void *)0x500003B4u == 0u) {
+        u32 np2 = *(volatile u32 *)(void *)0x500003E4u;
+        if (np2 >= 0x3f000000u && np2 < 0x40000000u
+            && *(volatile u32 *)(void *)np2 != 0u) {
+            *(volatile u32 *)(void *)0x500003B4u = 1u;
+            { extern void s3_top_send_auth(void); s3_top_send_auth(); }
+        }
+    }
+#endif
     /* §2047 ★★★★★ **TX 总开关。**
      * 真板实测 `0x60033084 = 0x80000000` —— **只有 bit31（RX）**。
      * `ic_enable_rx` 的反汇编（0x4201d3dc）确认：它就是

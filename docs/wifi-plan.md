@@ -42366,3 +42366,29 @@ GDB 读该地址 **8 个字全是 0**；而事后 RTC `0x500003E4` 已经变成
 - 阻塞点 2（MAC 从未被编程发射）**仍在**：`[1]` 收到的发往本机帧数仍为 **0**，
   `[swp] ev=b` 仍无 TX 事件位，pp 队列里仍只有 6 号消息。
 - 新发现：发 AUTH 的时机需要挪到 node 真正就绪之后。
+
+#### §2064 ★★★★★ **`send_mgmt` 返回 1 的真正原因：库的 AP 列表是空的**
+真板日志（修复堆之后）：
+```
+[v4]wifi|ap found, mac=3fcc52c0:0:4037ac4c:0:0:0     ← 回调参数本身就可疑
+[wifi] scan_get_ap_num=0 num=0                        ← 库自己的 AP 数是 0
+[w1]wifi|%c (%d) %s:
+[v1]wifi|failed to get bss for bssid=0:0:0:0:0:0      ← BSSID 全是 0
+...
+[v2]wifi|m f auth
+[cone] r=1                                            ← send_mgmt 失败
+```
+⇒ 不是内存、也不是时机的问题：**库的 bss_list 从来没被填过**。
+`auth_construct` 拿到的 node 里 BSSID 是 `00:00:00:00:00:00`，
+`ieee80211_send_mgmt` 自然走错误路径返回 1。
+这与 §2028 的既有结论一致：**库内部没有任何 `sta_recv_mgmt` 调用点**，
+所以收到的信标/探测响应**不会**进入库的状态机，`bss_list` 永远为空。
+⇒ 下一环：端口必须把收到的管理帧**主动喂给 `sta_recv_mgmt`**，
+让 `scan_get_ap_num` 变正，connect/assoc 才有可能真正开始。
+
+#### §2065 late-auth 补发（已实现，本次未触发）
+在 `s3_rx_scan_mgmt`（flash，每轮扫描 100 次）里内联：等
+RTC `0x500003E4` 的 node 有效（`*node != 0`）且 `0x500003B4` 未置位时，
+调一次 `s3_top_send_auth()`。本次运行 node 直到扫描结束后才有效 ⇒ 未触发。
+注意：**独立函数版本会让 IRAM 溢出 248 字节**，必须内联在已有的
+flash 函数里（`s3_top_send_auth` 单独加 `noinline` 也压不住）。
