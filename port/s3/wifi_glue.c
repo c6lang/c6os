@@ -4787,6 +4787,13 @@ void s3_hw_start_once(void)
             (void)esp_wifi_set_promiscuous(1);
         }
 #endif
+#ifdef S3_CLR_3C34
+        /* §2214 实验：`0x60033C34` 在 c6LOS 是 `0x19a879e0`，
+         * 而 IDF 里是 **0** —— 它正是 `hal_enable_mac` 写的寄存器，
+         * 说明 IDF 从不调 `hal_enable_mac`，而端口这条路径多做了事。
+         * 先清零，看 MAC 事件寄存器 `0x60033C3C` 会不会开始有值。 */
+        *(volatile u32 *)(void *)0x60033C34u = 0u;
+#endif
 #ifdef S3_MAC_CLK_FIX
         /* §2170 ★★★★★ **MAC/DMA 时钟少了两位的根因。**
          *
