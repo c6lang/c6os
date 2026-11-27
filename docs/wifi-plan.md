@@ -40950,3 +40950,36 @@ exccause=0 excvaddr=0x48
 投的那条消息到底进了哪个 ppq、`msg[0]` 和 `msg[4]` 是什么
 （用 §1933 的方式在 `__wrap_pp_post` 里按 `msg[4]` 归类计数，
 不要按 `msg[0]` 猜），把这条消息真的送到 `wifi_set_config_process`。
+
+### §1951 ★★★★★ ppTask 消息全图（按 `msg[4]` 处理函数归类）
+
+在 `__wrap_pp_post` 里按**处理函数指针**打印（不按 `msg[0]` 猜，`[pm]`）：
+
+| `msg[0]` | `msg[4]` | 处理函数 |
+|---|---|---|
+| 0x326 | 0x4203c7c4 | `wifi_init_process` |
+| 0x30A | 0x4203c2e8 | `wifi_set_mode_process`（2 次） |
+| 0x30B | 0x4203d238 | **`wifi_set_config_process`（2 次）** |
+| 0x301 | 0x4203c888 | `wifi_start_process` |
+| 0x313 | 0x4203dc80 | `wifi_set_ps_process` |
+| 0x305 | 0x4037ddf8 | `__wrap_wifi_scan_start_process`（端口的 wrapper） |
+| 0x310 | 0x42012f68 | `__wrap_wifi_set_channel_process`（端口的 wrapper） |
+| 0x312 | 0x4203dbbc | `wifi_get_channel_process` |
+
+⇒ **`wifi_set_config_process` 确实被 ppTask 调用过 2 次**，
+所以"配置没送到库"这个说法不对，问题是它**应用之后的 STA 状态仍然 bssid=0**。
+
+### §1952 `m[3] = g_ic` 补丁曾经踩所有消息（已收窄，但不是根因）
+
+`__wrap_pp_post` 里有一段 §1598 留下的补丁：对**所有** `ppq==6` 的消息，
+只要 `m[3]==0` 就把 `m[3]` 改写成 `g_ic`（原本只为 `wifi_init_process`）。
+这会把别的消息载荷踩坏。已收窄成 `m[0]==0x326`。
+
+真板复测：`connect chan=0` / `failed to get bss for bssid=0:0:0:0:0:0` **照旧**
+⇒ 不是根因（但补丁收窄本身是对的，保留）。
+
+**下一步**：`wifi_set_config_process` 里写 STA 配置的那几个字段偏移，
+和 `esp_wifi_connect` 读的字段是否同一个结构。反汇编
+`wifi_set_config_process`(0x4203d238) 即可看出：
+如果它把 ssid/password 写进 `g_wifi_nvs+0x???`，而 connect 读的是
+`g_cnxMgr+0x???`，那中间缺的就是"把 config 同步到 cnx"这一步。

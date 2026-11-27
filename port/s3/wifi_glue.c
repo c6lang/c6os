@@ -6973,6 +6973,12 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
         g_s3_first_msg = data;
         g_s3_diag[36] = *(volatile u32 *)data;   /* §1563: 第一条消息的 id */
     }
+#ifdef S3_PP_MSG_HANDLER
+    if (ppq == 6u && data != 0u) {
+        extern void s3_pp_msg_note(void *msg);
+        s3_pp_msg_note((void *)data);
+    }
+#endif
 #ifdef S3_PP_DISPATCH
     if (ppq == 6u && data != 0u) {
         extern int s3_pp_dispatch(u32 d);
@@ -6982,7 +6988,13 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
     if (ppq == 6u && data != 0u) {
         extern unsigned char g_ic[];
         volatile u32 *m = (volatile u32 *)data;
-        if (m[3] == 0u) {
+        /* §1952 ★★★★★ 这个 `m[3] = g_ic` 补丁原本只该作用于
+         * `wifi_init_process`（msg[0]==0x326，§1598），但以前对**所有**
+         * ppq==6 消息都生效 —— 于是 `wifi_set_config_process`(0x30B)
+         * 的消息载荷也被踩了，配置里的 bssid/channel 全变成 0，
+         * 连接时报 `failed to get bss for bssid=0:0:0:0:0:0`。
+         * 现在收窄到只认 0x326。 */
+        if (m[0] == 0x326u && m[3] == 0u) {
             if (*(volatile u32 *)(void *)g_ic == 0u) {
                 /* 从 OSI 堆分配（不能用 static 数组：会把 .bss 撞到硬编码的栈界）。 */
                 extern void *osi_malloc(u32 n);
@@ -7099,6 +7111,21 @@ void s3_ap_list_dump(void)
                       (unsigned)k, p[0], p[1], p[2], p[3], p[4], p[5],
                       (const char *)(const void *)(p + 6u),
                       (unsigned)p[39], (int)(signed char)p[41], (unsigned)p[44]);
+    }
+}
+#endif
+
+#ifdef S3_PP_MSG_HANDLER
+/* §1951 在 pp_post 边界打印消息码与处理函数指针（不按 msg[0] 猜）。 */
+__attribute__((noinline))
+__attribute__((section(".flash.text")))
+void s3_pp_msg_note(void *msg)
+{
+    volatile u32 *m = (volatile u32 *)msg;
+    u32 n = g_s3_diag[37];
+    if (n < 12u) {
+        g_s3_diag[37] = n + 1u;
+        s3_ets_printf("[pm] c=%x h=%x\n", m[0], m[1]);
     }
 }
 #endif
