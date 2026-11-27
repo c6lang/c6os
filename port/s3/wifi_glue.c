@@ -400,6 +400,28 @@ void s3_drive_connect(void)
     c[10] = nc0;
     c[11] = st0;
     if (g_s3_connect_copy[0] != 0u) {
+#ifdef S3_VIF_UNSCAN
+        /* §1965 ★★★★★ **把 vif 从 SCAN 态拉回来。**
+         * 反汇编 `ieee80211_sta_connect`(0x4203b0e4) 开头：
+         *     a2 = *(u32*)(g_ic + 16);         // vif
+         *     if (!a2) return 0x3007;
+         *     a10 = *(u8*)(vif + 0x154);
+         *     if (a10 == 1) { log; return 0x3007; }   // ← SCAN 态直接拒
+         *     if (a10 == 5) { log; return 0; }
+         * 真板 `vif[0x154] == 1`（扫描过之后一直没复位）⇒ 每次 connect 都被
+         * 挡在这里，AUTH 帧一条都不发。这里在驱动 connect 之前清零。
+         * 同一个 1 也让 `wifi_set_config_process` 返回 0x3006（§1955）。 */
+        {
+            extern unsigned char g_ic[];
+            u32 vif = *(volatile u32 *)(void *)g_ic;   /* 注意：vif 在 g_ic+16 */
+            vif = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+            if (vif != 0u) {
+                volatile u8 *st = (volatile u8 *)(void *)(vif + 0x154u);
+                c[15] = (u32)*st;
+                if (*st == 1u) { *st = 0u; }
+            }
+        }
+#endif
         /* §1871 调用**消息里自带的处理函数指针**（msg+4）；库自己写进去的
          * 才是真入口（ELF 符号表里的 wifi_connect_process 地址是错的）。 */
         int (*fn)(void *) = (int (*)(void *))(unsigned long)g_s3_connect_copy[1];

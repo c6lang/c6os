@@ -41217,3 +41217,73 @@ a8 = *(u8*)(a3+144);                     // channel ← 就是 connect 的 chan
 根本没走到真正下发的 `cnx_sta_connect_cmd`。
 下一轮先把"第一次 connect 之前的状态"和 `ieee80211_sta_connect` 的
 早返回点（`ic->nc`、`vif[0x154]`、`status==1/5`）用断点逐条确认。
+
+### §1964 ★★★★★ 串口/RTC 取证取代断点：connect 卡在 `vif[0x154]==1`
+
+**GDB 断点在这个工程里已经不可靠**（`break *地址` 设下去，`continue`
+跑到超时一次都不命中，连 `wifi_log` 这种必然高频的函数也一样）。
+可靠的是"**端口自己往 RTC 写计数**" + GDB 事后读内存。
+`s3_drive_connect()` 本来就往 `0x50000380` 写了 16 个槽：
+
+```
+真板读 0x500003a0..0x500003b8：
+  c[8]  = 0x3fcc5f84   被驱动的 connect 消息
+  c[9]  = 0x00003007   ★ wifi_connect_process(msg) 的返回值
+  c[12] = 0x4203cae0   = wifi_connect_process（说明消息 handler 正确）
+```
+`0x3007` = ESP_ERR_WIFI_CONN。反汇编 `wifi_connect_process`(0x4203cae0)：
+```asm
+a8 = *g_wifi_nvs ; if ((*(u8*)a8 & ~2) != 1) return 0x3005;
+call8 ieee80211_sta_connect
+```
+反汇编 `ieee80211_sta_connect`：
+```asm
+a2 = *(g_ic+16)                     ; vif
+if (!a2) return 0x3007;
+a10 = *(u8*)(vif+0x154);
+if (a10 == 1) { log; return 0x3007; }   ; ★ SCAN 态直接拒
+if (a10 == 5) { log; return 0; }
+...
+```
+真板 `vif[0x154] == 1`（扫描之后一直没复位）⇒ **每次 connect 都被这里挡掉**。
+
+### §1965 ★★★★★ 清掉 `vif[0x154]`：`cnx_sta_connect_cmd` 终于被调用
+
+在 `s3_drive_connect()` 里驱动 connect 之前把 `vif[0x154]` 清零
+（`S3_VIF_UNSCAN`，`vif = *(u32*)(g_ic+16)`）：
+
+| | 之前 | 之后 |
+|---|---|---|
+| `wifi_connect_process` 返回 | 0x3007 | **0x300A** |
+| `cnx_sta_connect_cmd` | 从未调用 | **被调用**（`[v4]wifi|connect chan=0`）|
+| 串口行数 | 883 | 882（不崩）|
+
+`ieee80211_sta_connect` 把 `cnx_sta_connect_cmd` 的非 0 返回映射成 0x300A。
+
+### §1966 `connect chan=0` 的来源，以及"不扫描直连"是 mesh 专用
+
+`cnx_sta_connect_cmd(channel)` 一进门就 `wifi_log("connect chan=%d", channel)`
+—— 这就是那条 0 的来源。而 channel 由 `ieee80211_sta_connect` 给：
+```asm
+a2 = *(g_ic+116);  beqz a2 → a10 = 0        ; ★ g_ic+116 为 0 就传 0
+...  l8ui a10, profile+144                   ; 否则用 profile 里的 6
+```
+真板 `*(g_ic+116) == 0`。
+
+`cnx_sta_connect_cmd` 里的"**不扫描直接连**"分支（`_cnx_start_connect_without_scan`）
+的前置条件是：
+```asm
+a2 = *(g_ic+116);        if (a2 == 0) goto 扫描路径;
+if (g_mesh_is_root)      goto 扫描路径;
+if (!g_mesh_self_organized) goto 扫描路径;
+```
+⇒ 那是 **mesh 专用**路径，普通 STA 永远走"扫描后连接"。
+强行把 `g_ic+116` 指向 STA vif（`S3_MESH_VIF_FIX`）会让 init 阶段
+直接崩（218 行），**已回退**。
+
+**下一步**：既然必须走"扫描后连接"，就得让**库自己的内部扫描**跑完并把
+BSS 交给 `cnx_start_handoff_cb`。端口的手工扫描已经能收帧（633 个 AP），
+两条路的差别在"扫描完成事件由谁派发"。可选：
+1. 让 `cnx_start_handoff_cb` 直接在端口上下文里被调用（同步）；
+2. 或者绕过扫描：把库扫描缓存里目标 BSS 记录**手工填好**，让
+   `scan_find_bss(bssid)` 能命中，再看 connect 是否直接进 AUTH。
