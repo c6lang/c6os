@@ -40665,7 +40665,7 @@ IDF 时钟值 ✗。
 ### §1937 ★★★ 打开 sniffer 后 MAC 立刻收到帧：`ev=1004020` 回来了
 
 把 `S3_SNIFFER_NORMAL` 拿掉（= 让 `hal_sniffer_enable()` 保持开启），
-其它开关不变，真板日志里第一次出现：
+并补上 §1780 稳定构型里的 `-DS3_NO_TIMER_DISPATCH`，真板日志里第一次出现：
 
 ```
 [snif] on
@@ -40686,3 +40686,7 @@ scan_get_apnum  : l32r a8, (3fcd5b56 <scannum>)              ← 另一个变量
 
 **下一步**：反汇编 `wifi_scan_start_process`(0x4203d938)，
 看它从哪个条件提前返回（ppTask 确实分发了类型 5 的扫描消息，§1933）。
+
+> **当前 EXTRA（round 58 末）**：在 round 57 那一串的基础上
+> **去掉 `-DS3_SNIFFER_NORMAL`、加上 `-DS3_NO_TIMER_DISPATCH`**，
+> 其余不变。这个构型日志 860 行、`ev=1004020` 至少出现一次。
