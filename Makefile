@@ -2566,9 +2566,21 @@ $(CHROME_ROOT)/usr/bin/c6mmtest: $(C6MMTEST_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)
 	cp $(C6MMTEST_ELF) $@
 
+# G5 启动器：自己 fork c6wl + Chrome（绕开 busybox 不工作的 & 后台任务）。
+G5SPAWN_SRC := tests/g5spawn.c
+G5SPAWN_ELF := $(X86)/g5spawn.elf
+
+$(G5SPAWN_ELF): $(G5SPAWN_SRC)
+	@mkdir -p $(dir $@)
+	gcc -static -Os -s -o $@ $<
+
+$(CHROME_ROOT)/usr/bin/g5spawn: $(G5SPAWN_ELF) $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $(G5SPAWN_ELF) $@
+
 $(CHROME_CPIO): $(CHROME_ROOT)/.extracted $(CHROME_MARK) \
 	$(CHROME_ROOT)/usr/bin/c6chrome-display $(CHROME_ROOT)/usr/bin/c6wl \
-	$(CHROME_ROOT)/usr/bin/c6mmtest \
+	$(CHROME_ROOT)/usr/bin/c6mmtest $(CHROME_ROOT)/usr/bin/g5spawn \
 	tools/mk-initramfs.py
 	python3 tools/mk-initramfs.py $@ $(CHROME_ROOT)
 

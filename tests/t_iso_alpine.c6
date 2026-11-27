@@ -162,21 +162,11 @@ static const char kScript[] =
  * 测试页：红底 + keydown 改绿，供 ppm_check 的区域色/差分断言。 */
 static const char kScript[] =
     "export XDG_RUNTIME_DIR=/run/user/0; "
-    "( echo bg-stderr-test >&2 ) & sleep 1; "
-    "exec 5>/dev/null; echo x >&5; echo dup5-rc=$?; exec 5>&-; "
-    "exec 6<>/dev/null; echo null-rdwr=$?; exec 6>&-; "
     "mkdir -p /run/user/0 /dev/shm; chmod 700 /run/user/0; "
     "rm -rf /tmp/chrome; "
     "echo g5-compositor-start; "
-    "echo g5-ready; "
-    "( sleep 2; /usr/lib/chromium/chromium --ozone-platform=wayland --no-sandbox --single-process --in-process-gpu --no-zygote "
-    "--disable-gpu --disable-dev-shm-usage --disable-breakpad "
-    "--disable-crash-reporter --no-first-run --no-default-browser-check "
-    "--user-data-dir=/tmp/chrome --disk-cache-dir=/tmp/chrome/cache "
-    "--window-size=800,600 --enable-logging=stderr --v=0 "
-    "\"data:text/html;base64,PGJvZHkgc3R5bGU9Im1hcmdpbjowO2JhY2tncm91bmQ6I2ZmMDAwMCI+PHNjcmlwdD5hZGRFdmVudExpc3RlbmVyKCJrZXlkb3duIiwoKT0+ZG9jdW1lbnQuYm9keS5zdHlsZS5iYWNrZ3JvdW5kPSIjMDBmZjAwIik8L3NjcmlwdD48L2JvZHk+\"; echo chrome-exit=$?; echo g5-done; ) & "
-    "exec /usr/bin/c6wl --socket=/run/user/0/wayland-0 --fb=/dev/fb0 "
-    "--input=/dev/input/event0 --width=800 --height=600";
+    "/usr/bin/g5spawn; echo g5spawn-rc=$?; "
+    "echo g5-done";
 #elif defined(C6OS_ALPINE_PROCFMT)
 /* G5 排查：把 /proc 原文原样 dump 到串口，交给 tests/proc_format_check.py
  * 按 Linux 真实格式逐字段断言。Chrome 启动早期会严格解析这些文件，
