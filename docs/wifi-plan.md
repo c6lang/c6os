@@ -39650,3 +39650,39 @@ a10 = 7 ; callx8 __wrap_pp_post      ← **投进 pp 队列**
 （本轮试过 `g_s3_cnx_diag[8]`，32 字节直接把 BSS 顶到 stack 上，
 "BSS/stack collision" ✗ —— DRAM 也是零余量），
 要么就**复用已有全局的闲置槽位**（如 `g_s3_diag[21..30]` 里没被用的那几个）。
+
+### §1887 ★★★★★ **`__wrap_ieee80211_ioctl_process` 的链接地址落在别的函数中间**
+
+把 `S3_KEEP_PPTASK` 打开（ppTask 活着）后，用 OpenOCD `monitor reg` 拿到：
+
+```
+exccause = 0x0        IllegalInstruction
+epc1     = 0x4037cce0  ← 就是 g_config_func 里装的那个地址
+```
+
+而 nm 显示 `__wrap_ieee80211_ioctl_process = 0x4037cce0`，
+反汇编这个地址却是 **`osi_semphr_delete` 中间**（前面是它的 `l32r`，
+后面还夹着 literal 池）⇒ ppTask 一 `callx8` 过去就是非法指令。
+
+⇒ 装进库函数指针表的函数**必须在 flash 里、地址稳定**（我们之前也踩过
+"wrapper 被优化成 4 字节 thunk"的坑，§1821）。
+本轮试过把 `s3_ioctl_guard`（flash 版，带指针+码号+处理函数校验）装进去，
+结果整机停在 **196 行** 的 `[tks] n=2` + 点阵（ppTask 活着但主任务推进不动）⇒
+**默认仍退回 IRAM wrapper**（ppTask 不跑时它不会被调到，基线稳定）。
+
+### §1888 ★★★★★ **硬编码的库函数地址已经全部过期**
+
+本轮加代码后日志从 815 行掉到 **196 行**，扫描停在 `perform scan` 之后。
+根因不是新代码，而是**端口里写死的库函数地址**：
+
+| 端口里的常量 | 旧构建含义 | 当前构建真实地址 |
+|---|---|---|
+| `0x4203bd44` | `wifi_start_process` | **0x4203c6ac** |
+| `0x42016de0` | `ieee80211_timer_do_process` | **0x42017380** |
+
+只要构建布局一动（加一行代码），这些 `callx8` 就跳到别的函数中间
+⇒ 表现出来就是"莫名其妙地卡住/崩"。**以后这类调用一律用符号地址**
+（`&wifi_start_process` / `&ieee80211_timer_do_process`）。
+
+本轮已把两处改成符号引用、并把改动临时回退（`git checkout`）保住 815 行基线
+—— 下次重做时**要一起改**，否则单改一处仍会卡（本轮实测）。
