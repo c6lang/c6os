@@ -37,6 +37,8 @@ typedef struct LxVma {
 void   lx_vma_init(void);
 /* 找到包含 va 的 VMA；没有返回 0。 */
 LxVma *lx_vma_find(u64 as, u64 va);
+/* 该地址空间 VMA 链表的头（按地址升序）；没有返回 0。 */
+LxVma *lx_vma_first(u64 as);
 /* [start,end) 是否被 VMA 整段覆盖（mprotect/msync 用）。 */
 int    lx_vma_covered(u64 as, u64 start, u64 end);
 /* 缺页补页：惰性 anon 页 / 栈向下增长。返回 1 = 页已就位，原指令可重试；

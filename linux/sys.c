@@ -396,11 +396,47 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     } else if ((flags & LX_MAP_FIXED) != 0ull && at != 0ull) {
         at &= ~4095ull;                   /* ld.so 先探地址，再 MAP_FIXED 回来 */
     } else if (at == 0ull) {
-        if (g_mmap_top < n) {
+        /* first-fit：VMA 链表按地址升序，扫一遍找第一个 >= n 的空洞。
+         *   - 中间空洞：相邻两个 VMA 之间 [prev->end, cur->start)
+         *   - 顶部空洞：最高 VMA 之上 [highest->end, C6OS_LINUX_MMAP_BASE)
+         *   - 底部空洞：最低 VMA 之下
+         * 以前纯 bump（只降不升）会让交错的 mmap/munmap 泄漏地址空间，
+         * tests/mstress.c 能复现到 ENOMEM。 */
+        u64 base = (u64)C6OS_LINUX_MMAP_BASE;
+        LxVma *v = lx_vma_first(g_as);
+        LxVma *prev = (LxVma *)0;
+
+        at = 0ull;
+        while (v != (LxVma *)0) {
+            if (v->start >= base) {          /* 比 mmap 区还高：跳过 */
+                v = v->next;
+                continue;
+            }
+            if (prev != (LxVma *)0 && v->start > prev->end &&
+                v->start - prev->end >= n) {
+                at = v->start - n;
+                break;
+            }
+            prev = v;
+            v = v->next;
+        }
+        if (at == 0ull && prev != (LxVma *)0 && base > prev->end &&
+            base - prev->end >= n) {
+            at = base - n;
+        }
+        if (at == 0ull) {
+            u64 bot = (prev != (LxVma *)0) ? prev->start : base;
+
+            if (bot >= n + 0x100000ull) {
+                at = bot - n;
+            }
+        }
+        if (at == 0ull) {
             return neg(LX_ENOMEM);
         }
-        g_mmap_top -= n;
-        at = g_mmap_top;
+        if (at < g_mmap_top) {
+            g_mmap_top = at;
+        }
     } else {
         at &= ~4095ull;
         /* 非 MAP_FIXED 的 addr 在 Linux 上只是"提示"：被占用就换地方。

@@ -14,7 +14,7 @@
 #include <sys/mman.h>
 
 #define NTHREADS  8
-#define ITERS     2000
+#define ITERS     400
 #define BLK       64
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;

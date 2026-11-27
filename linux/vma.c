@@ -75,6 +75,13 @@ static VmaEnt *ent_get(u64 as, int create)
     return &g_ent[g_n - 1ull];
 }
 
+LxVma *lx_vma_first(u64 as)
+{
+    VmaEnt *e = ent_get(as, 0);
+
+    return (e == (VmaEnt *)0) ? (LxVma *)0 : e->head;
+}
+
 LxVma *lx_vma_find(u64 as, u64 va)
 {
     VmaEnt *e = ent_get(as, 0);
