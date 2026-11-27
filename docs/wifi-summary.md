@@ -65,6 +65,7 @@ GOT_IP 192.168.68.120 gw 192.168.68.1
 | 8 | `g_s3_diag[21]` 被两个功能占用（ppTask 入口被 RC 计数覆盖） | `s3_pp_task_pump` 拿到入口 `1`，永远空转 |
 | 9 | **`WOsQueue` 结构比内核 `OsQueue` 少 4 字节**（c6 内核 40B / C 端口 36B） | 队列 `magic` 错位 ⇒ 内核拒绝收发，ppTask 一条消息都收不到 |
 | 10 | 端口用 `S3_ADVANCE_NOYIELD`（明确不让出），主任务从不阻塞 | ppTask 永远 `st=1 wo=0`（READY 但从不被调度） |
+| 11 | `SYSCON_WIFI_RST_EN` 被清成 0（IDF 运行时是 `0x3e08`） | MAC 子模块状态与 IDF 不一致 |
 
 **同时推翻了 5 个错误结论**（都是早前自己下的）：
 
