@@ -40593,3 +40593,43 @@ call0/windowed 不一致的入口，**不能直接调**。
 剩下 `esp_wifi_set_channel` 这条消息为什么没到 ppTask 还没查清。
 下一步：反汇编 `esp_wifi_set_channel`，看它是往哪个 ppq 投消息、
 消息码是多少，再决定是补投递还是直接调 `wifi_set_channel_process(msg)`。
+
+### §1935 ★★★★★ 信道其实**设上了**：`wifi_set_channel_process` 真的被调用（ch=6）
+
+反汇编 `esp_wifi_set_channel`（0x4204441c）看清了消息布局：
+
+```
+a10 = osi_malloc(...)
+a10[4] = &wifi_set_channel_process     ← 处理函数（**不是** ieee80211_ioctl_process）
+a10[0] = 16                            ← 消息码 0x10
+a10[8] = channel        a10[9] = second
+call8 pp_post(?, a10)                  （后续指令）
+```
+⇒ 它在 ppTask 里走的是 **`msg[4]` 直接分发**，所以 §1933 的类型位图里
+永远看不到 16 —— 也就解释了"ioctl 里没有 0x0A/0x0B"。
+
+按 §1918 的 `--defsym` 手法加了 `--wrap=wifi_set_channel_process`
+（`s3_wrap_set_channel`），真板日志：
+
+```
+[sch] ch=6 sec=0        ← 第 186 行（初始化阶段）
+[sch] ch=6 sec=0        ← 第 749 行（连接阶段）
+```
+
+⇒ **`esp_wifi_get_channel` 的 `p=255/c=255` 是假象**（那个 getter 一个字节
+都不写），库的信道管理器确实被设成了 **6**，处理函数也真的执行了。
+
+但同一时刻：
+
+```
+scannum = 0
+0x60033C3C (MAC 事件) = 0
+RX 环基址 0x60033088 = 0x000c9480（环还在）
+```
+
+⇒ 信道、RX 使能、过滤器、环、时钟、中断配置**全部就位，就是收不到帧**。
+这已经把"MAC 侧"能查的全查完了，问题几乎可以锁定在 **PHY 的接收链路**
+（RF 前端/AGC/ADC），而端口对 PHY 只有 `register_chipv7_phy` + 
+`phy_wakeup_init` 两次调用，没有 IDF `esp_phy_enable` 里那套完整的
+`phy_module_enable` → `phy_wakeup_init` → `phy_track_pll` → **`phy_rf_enable`**
+顺序。

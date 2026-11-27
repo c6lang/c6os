@@ -7072,6 +7072,34 @@ void s3_ioctl_diag(void *msg)
  * 说明编译器把它内联/折叠掉了，符号指向的是某个内联副本的函数体中间。
  * 库通过 `g_config_func` callx8 过来时没有窗口分配 ⇒ IllegalInstruction。
  * （§1887 那个"符号落在别的函数中间"、§1897 那个"+0x24"都是这个原因。） */
+#ifdef S3_TRACE_SETCHAN
+/* §1935 追 `wifi_set_channel_process` 到底有没有被调用。
+ * 反汇编 `esp_wifi_set_channel`(0x4204441c) 确认消息布局：
+ *     msg[0] = 16 (0x10)                 ← 消息码
+ *     msg[4] = &wifi_set_channel_process ← 处理函数
+ *     msg[8] = channel, msg[9] = second
+ * 而且它在 ppTask 里是**直接用 msg[4] 分发**的（不走 ieee80211_ioctl_process），
+ * 所以 §1933 的类型位图里看不到 16。
+ * 注意：这个工程里 `__wrap_*` 符号地址会错位（§1918），所以照旧用
+ * `--defsym` 把它指向一个普通名字的函数。 */
+__attribute__((noinline))
+__attribute__((section(".flash.text")))
+int s3_wrap_set_channel(void *msg)
+{
+    extern int __real_wifi_set_channel_process(void *msg);
+    u32 ch = 0u, sec = 0u;
+    if (msg != 0) {
+        ch = (u32)*(volatile unsigned char *)((char *)msg + 8u);
+        sec = (u32)*(volatile unsigned char *)((char *)msg + 9u);
+    }
+    g_s3_diag[37] = g_s3_diag[37] + 1u;   /* 调用次数 */
+    g_s3_diag[38] = ch;                    /* 最近一次信道 */
+    g_s3_diag[39] = (u32)*(volatile unsigned char *)msg;
+    s3_ets_printf("[sch] ch=%u sec=%u\n", ch, sec);
+    return __real_wifi_set_channel_process(msg);
+}
+#endif
+
 __attribute__((noinline))
 __attribute__((used))
 __attribute__((section(".flash.text")))
