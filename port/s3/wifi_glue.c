@@ -6392,6 +6392,26 @@ void s3_scan_iter(u32 i)
                 (void)__real_set_channel_rfpll_freq(6u);
                 g_s3_diag[36] = (u32)s3_call_win_a2((void *)&cnx_connect_next_ap, 0);
                 s3_ets_printf("[cone] r=%d\n", (int)g_s3_diag[36]);
+#ifdef S3_NEWSTATE_AUTH
+                /* §2004 **用确定的 RC 表项地址**把状态机推到 AUTH(1)。
+                 * 地址 = `s3_seed_rc` 写的那个槽（`g_cnxMgr + 8 + 2*0x3c8`），
+                 * GDB 已确认里面 bssid = dc:d8:7c:5a:7a:46（§1984）。
+                 * 之前用回调传的指针（被 ioctl 计数器污染）⇒ 参数是垃圾，
+                 * 所以什么也没发生。 */
+                {
+                    extern int s3_call_win_a4(void *fn, void *a0, void *a1,
+                                              void *a2, void *a3);
+                    extern void ieee80211_sta_new_state(void);
+                    extern unsigned char g_ic[];
+                    extern unsigned char g_cnxMgr[];
+                    void *slot = (void *)(void *)(g_cnxMgr + 8u + 2u * 0x3c8u);
+                    *(volatile u32 *)(void *)0x500003E8u = (u32)s3_call_win_a4(
+                        (void *)&ieee80211_sta_new_state,
+                        (void *)g_ic, (void *)2, slot, (void *)0);
+                    s3_ets_printf("[cone] r=%d\n",
+                                  (int)*(volatile u32 *)(void *)0x500003E8u);
+                }
+#endif
 #ifdef S3_AUTH_PUSH2
                 /* §1999 `cnx_connect_next_ap` 只是**挂了定时器**
                  * （`osi_timer_setfn(cnx_connect_next_ap_timeout)`），

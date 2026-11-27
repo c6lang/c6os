@@ -41851,3 +41851,34 @@ S3_HANDOFF_VIF + S3_CONNECT_NEXT_AP + S3_AUTH_PUSH2（+ 定时器驱动循环）
    `g_chm->home/current` 都设 6（§1987 已验证可写）；
 4. 通过 ROM `ppTxPkt`（0x400056ac）发出，并在 RX 里等 AUTH 响应
    （端口扫描能收到 633 个 AP 的信标，RX 链路是好的）。
+
+### §2004 ★★★★★ 状态名表读出来了：`0=init 1=scan 2=auth 3=assoc 4=cac 5=run 6=csa 7=sleep`
+
+`ieee80211_sta_new_state` 里的名字表在 `.data` **0x3fcb59a8**（8 个指针），
+从 ELF 直接解出：
+
+| 索引 | 名称 |
+|---|---|
+| 0 | `init` |
+| 1 | `scan` |
+| 2 | **`auth`** |
+| 3 | `assoc` |
+| 4 | `cac` |
+| 5 | `run` |
+| 6 | `csa` |
+| 7 | `sleep` |
+
+⇒ 之前按状态 1 去推 AUTH 是错的（1 是 scan）；正确的是 **2**。
+
+### §2005 直接调 `ieee80211_sta_new_state(&g_ic, 2, bss, 0)` —— 仍不发帧
+
+真板（`S3_NEWSTATE_AUTH`，用 RC 表项 0x3fcd6b48 作 bss 指针）：
+- 串口 960 → **962 行**，无崩溃；
+- 出现 `[v3]wifi|state: ? -> ? (0x203a7325)` —— **函数确实执行了**，
+  但两个状态名都是 `?`、第三个参数是 `0x203a7325`（ASCII 片段），
+  说明**实参错位**：这个函数的真实签名不是 `(g_ic, state, buf, len)`，
+  我们传的 4 个参数它并没有按预期解读；
+- `[tx]` 仍为 4 ⇒ 没有任何帧发出。
+
+⇒ 单靠把状态字节改成 `auth` 不会触发发送；
+发送动作绑定在 supplicant 回调那一层（§1990/§2003 的结论再次得到印证）。
