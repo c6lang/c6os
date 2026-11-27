@@ -1857,7 +1857,7 @@ void lx_syscall_do(LxRegs *r)
 
                 for (k = 0ull; k < ms; k++) {
                     port_delay_ms(1u);
-                    lx_sched_tick();
+                    lx_sched_yield();
                 }
             }
         }
@@ -1949,7 +1949,7 @@ void lx_syscall_do(LxRegs *r)
 
                 for (k = 0ull; k < ms; k++) {
                     port_delay_ms(1u);
-                    lx_sched_tick();
+                    lx_sched_yield();
                 }
             }
         }

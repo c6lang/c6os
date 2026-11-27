@@ -261,6 +261,7 @@ int      lx_proc_wait_intr(void);              /* 自旋等待收尾：1=该返�
 int      lx_proc_sig_pending(void);            /* 有未屏蔽的待投递信号？ */
 void     lx_proc_exit(u64 code);               /* 不返回 */
 void     lx_sched_tick(void);
+void     lx_sched_yield(void);
 u64      lx_proc_fork(LxRegs *r);
 u64      lx_proc_wait4(i64 pid, u64 ustatus, u64 options, u64 urusage);
 u64      lx_proc_waitid(u64 idtype, u64 id, u64 uinfo, u64 options, u64 urusage);

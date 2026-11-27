@@ -36,13 +36,27 @@ static void *worker(void *arg)
     volatile unsigned long canary[CANARY_SZ];
 
     g_tids[id] = (int)syscall(SYS_gettid);
+    {
+        long mytid = (long)g_tids[id];
+        long rrc = (long)syscall(SYS_tkill, mytid, SIGUSR1);
+
+        printf("tsig: worker %ld self-tkill(%ld) rc=%ld\n", id, mytid, rrc);
+        usleep(20000);
+        printf("tsig: worker %ld self-tkill hits=%lu\n", id, g_hits[0]);
+    }
     for (int i = 0; i < CANARY_SZ; i++) {
         canary[i] = CANARY;
     }
     {
         int iter = 0;
+        struct timespec w0;
+        struct timespec w1;
 
+        clock_gettime(CLOCK_MONOTONIC, &w0);
         while (iter < 2000 && g_stop_flag == 0) {
+            if ((iter % 20) == 0 && iter <= 60) {
+                printf("tsig: worker %ld alive iter=%d\n", id, iter);
+            }
             __sync_synchronize();
             for (int i = 0; i < CANARY_SZ; i++) {
                 if (canary[i] != CANARY) {
@@ -52,6 +66,9 @@ static void *worker(void *arg)
             usleep(1000);
             iter++;
         }
+        clock_gettime(CLOCK_MONOTONIC, &w1);
+        printf("tsig: worker %ld loop done iters=%d ms=%ld\n", id, iter,
+               (w1.tv_sec - w0.tv_sec) * 1000 + (w1.tv_nsec - w0.tv_nsec) / 1000000);
     }
     return NULL;
 }
@@ -83,6 +100,7 @@ int main(void)
     printf("tsig: worker tids %d %d\n", g_tids[0], g_tids[1]);
 
     /* 1) raw tkill 打到一个活着的工作线程 */
+    printf("tsig: main about to tkill\n");
     hits_raw = g_hits[0];
     printf("tsig: raw tkill(%d) rc=%ld\n", g_tids[0],
            (long)syscall(SYS_tkill, (long)g_tids[0], SIGUSR1));
@@ -108,5 +126,14 @@ int main(void)
         pthread_join(g_th[i], NULL);
     }
     printf("tsig: done hits=%lu bad=%ld\n", g_hits[0], g_bad);
-    return (g_bad == 0) ? 0 : 2;
+    if (g_bad != 0) {
+        return 2;
+    }
+    /* 线程级信号两条路径都必须真的投递出去：以前 nanosleep 在 ring0 忙等
+     * 不让出，其它线程被饿死、tkill 直接 ESRCH，这两个计数都是 0。 */
+    if (hits_raw == 0ul || hits_pk == 0ul) {
+        printf("tsig: FAIL no thread-directed signal delivered\n");
+        return 3;
+    }
+    return 0;
 }

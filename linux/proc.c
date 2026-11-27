@@ -1001,6 +1001,30 @@ void lx_sched_tick(void)
     resched_();
 }
 
+/* 主动让出：和 lx_sched_tick 不同，这里不依赖定时器 IRQ 的 g_resched。
+ * 内核里长时间忙等（nanosleep 的 1ms 切片）必须调它 —— 否则该线程一直
+ * 待在 ring0 的忙等循环里，定时器 IRQ 的 lx_sched_preempt 只在 ring3
+ * 路径生效，别的 READY 线程会一直得不到 CPU（实测主线程被饿 2s，
+ * 直到两个 worker 的 2s 循环跑完才恢复）。只有确实有别的 READY 线程时
+ * 才切换，单线程进程调它不会触发 stall_check_。 */
+void lx_sched_yield(void)
+{
+    LxProc *c = cur_();
+    u32 i;
+
+    if (c == (LxProc *)0) {
+        return;
+    }
+    for (i = 0u; i < g_proc_cap; i++) {
+        LxProc *q = g_proc[i].p;
+
+        if (q != (LxProc *)0 && q != c && q->state == LX_P_READY) {
+            resched_();
+            return;
+        }
+    }
+}
+
 /* L8：定时器 tick（只从 ring3 的 IRQ 路径进来）。到点就让出一次 CPU；
  * 被抢占的进程重新上 CPU 时从这里继续返回它的中断帧。 */
 void lx_sched_preempt(void)
