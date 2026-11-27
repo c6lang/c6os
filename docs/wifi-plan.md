@@ -41558,3 +41558,17 @@ cnx_do_handoff_internal(0x3fcd6b4c)
 **下一步最该做的**：用 GDB 在真板**运行时**读 `0x3fcd6b4c` 的 6 字节，
 确认种子槽里到底是不是 `dc:d8:7c:5a:7a:46`；如果不是，说明 `s3_seed_rc()`
 写的槽被库覆盖了，应该改成**在 handoff 前一刻**直接写这个槽。
+
+### §1985 handoff 前一刻直接写种子槽（bssid/ssid/channel）—— 无效
+
+```c
+volatile u8 *bs = (volatile u8 *)0x3fcd6b48u;
+bs[4..9]  = dc d8 7c 5a 7a 46;
+bs[10]    = 12;  bs[11..22] = "weforpay.com";
+bs[43]    = 6;
+```
+串口仍 884 行，`new_bss=0x0` 不变 ⇒
+`cnx_do_handoff_internal` 并不读这个槽来填 BSS（或者 877 行那句
+`going for connection` 来自完全另一条流程）。**已回退**。
+
+**本轮最终基线：884 行，无崩溃。**
