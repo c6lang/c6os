@@ -2881,6 +2881,22 @@ __attribute__((section(".flash.text")))
 __attribute__((section(".flash.text")))
 static int s3_wpa_cb_ret0(void) { return 0; }
 
+/* §1988 ★★★★★ **+8 槽位被直接 callx8，空着就是跳地址 0 → 非法指令。**
+ * 真板崩溃现场（§1987）：PC 停在 `_vec_default`、exccause=0（非法指令）、
+ * a0 返回地址 0x42048c7a（`cnx_connect_next_ap_timeout_process` 里
+ * `call8 0x42048914` 之后），日志最后一行是 `ap found, mac=…`。
+ * 反汇编 0x42048914 里那一小段：
+ *     a6 = *(u32*)(g_ic + 0x1b4)      ; 回调表指针（端口装的）
+ *     if (a6 == 0) goto 黑名单路径
+ *     a6 = *(u32*)(a6 + 8)            ; ★ 取 +8 的成员
+ *     a10 = bss + 4                   ; bssid
+ *     callx8 a6                       ; ★ 发 AUTH 的入口
+ *     if (a10 == 0) goto 失败路径
+ * 端口此前只填了 `tbl[1]`(+4)，**+8 是 0** ⇒ `callx8 0`。
+ * 这里补上：返回 1（非 0）表示"可以继续连接"。 */
+__attribute__((section(".flash.text")))
+static int s3_wpa_cb_ret1(void) { return 1; }
+
 /* 表本身用**我们自己的 WiFi 堆**分配（flash 里的 const 会被链接脚本塞进 IRAM，
  * 真板直接 `region IRAM overflowed by 676 bytes`）。24 个字 = 96 字节，
  * 覆盖到 +92，足够 +4/+72/+76 这几个被用到的槽位。 */
@@ -2908,7 +2924,11 @@ void s3_wpa_cb_install(void)
 #endif
     if (*(volatile u32 *)(void *)(g_ic + 0x1b4u) != 0u) { return; }
     for (k = 0u; k < (S3_WIFI_CB_RESERVE / 4u); k++) { tbl[k] = 0u; }
-    tbl[1] = (u32)(void *)&s3_wpa_cb_ret0;     /* +4：唯一会被直接 callx8 的槽位 */
+    tbl[1] = (u32)(void *)&s3_wpa_cb_ret0;     /* +4：会被直接 callx8 的槽位 */
+    /* §1989 真板实测：这个回调返回**非 0 会走黑名单**（`add bssid … to
+     * blacklist` + `remove … from rc list` + `connect status 1 -> -1`），
+     * 返回 **0** 才是成功路径（`beqz a10, 0x42048c58`）。 */
+    tbl[2] = (u32)(void *)&s3_wpa_cb_ret0;     /* +8：§1988 发 AUTH 的入口 */
     *(volatile u32 *)(void *)(g_ic + 0x1b4u) = (u32)(void *)tbl;
 }
 #endif
@@ -6289,6 +6309,36 @@ void s3_scan_iter(u32 i)
             s3_ets_printf("[cone] r=%d\n", (int)g_s3_diag[36]);
 #else
             *vp = saved;
+#ifdef S3_CONNECT_NEXT_AP
+            /* §1986 ★★★★★ **真正发 AUTH 的那一步。**
+             * 反汇编 `cnx_connect_next_ap`(0x42047fa8)：
+             *   a2 = *(g_ic+116);
+             *   if (a2 != 0 && g_mesh_is_root == 0) → 直接返回;
+             *   if (*(u8*)(g_cnxMgr+0xf3e) == 0) → 返回;   // RC 表项数
+             *   → 设 cnx_connect_next_ap_timeout + 发 AUTH
+             * 真板 `g_ic+116` = 0、RC 项数 = 1 ⇒ 条件全满足。
+             * 端口从 §834 起一直只调 handoff、从没调过这一步。 */
+            {
+                extern void cnx_connect_next_ap(void);
+                extern int s3_call_win_a2(void *fn, void *arg0);
+                extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
+                /* §1987 真板 PC 停在 `_vec_default`（a0 返回地址 0x42048c5e）
+                 * ⇒ 发 AUTH 时崩。按 §853/§855：mgmt 帧要求
+                 * `g_chm->home(+80) == current(+82)`，否则帧被塞进延迟队列
+                 * 或者状态不一致导致后续崩溃。这里把 home/current 都设成 6，
+                 * 并把 RF PLL 真正切到 6 信道。 */
+                {
+                    u32 chmp0 = *(volatile u32 *)0x3fcef850u;
+                    if (chmp0 != 0u) {
+                        *(volatile u8 *)(chmp0 + 80u) = 6u;
+                        *(volatile u8 *)(chmp0 + 82u) = 6u;
+                    }
+                }
+                (void)__real_set_channel_rfpll_freq(6u);
+                g_s3_diag[36] = (u32)s3_call_win_a2((void *)&cnx_connect_next_ap, 0);
+                s3_ets_printf("[cone] r=%d\n", (int)g_s3_diag[36]);
+            }
+#endif
 #endif
         }
 #endif

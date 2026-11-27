@@ -41572,3 +41572,57 @@ bs[43]    = 6;
 `going for connection` 来自完全另一条流程）。**已回退**。
 
 **本轮最终基线：884 行，无崩溃。**
+
+### §1986 `cnx_connect_next_ap()` 是端口从未调过的一环
+
+反汇编 `cnx_connect_next_ap`(0x42047fa8)：
+```asm
+entry a1, 32
+a2 = *(g_ic+116)
+if (a2 != 0) { if (g_mesh_is_root == 0) return; }      ; mesh 才继续
+a2 = *(u8*)(g_cnxMgr + 0xf3e)                          ; RC 表项数
+if (a2 == 0) return
+… osi_timer_disarm/setfn(cnx_connect_next_ap_timeout) …
+```
+真板 `g_ic+116` = 0、RC 项数 = 1 ⇒ 条件全满足。
+在 handoff 之后调用它，真板立刻出现：
+```
+[v4]wifi|Try to connect with next matched AP
+[v4]wifi|ap found, mac=…
+```
+—— 这是本项目第一次走到"选 AP 去连"的日志。
+
+### §1987 ★★★★★ 崩溃根因：`*(g_ic+0x1b4) + 8` 的回调是空的 ⇒ `callx8 0`
+
+真板崩溃现场（OpenOCD `monitor reg`）：
+```
+pc        = 0x4037a0d8 <_vec_default+68>
+a0        = 0x82048c7a   → 真实返回地址 0x42048c7a
+exccause  = 0            → IllegalInstructionCause
+```
+0x42048c7a 正是 `cnx_connect_next_ap_timeout_process`(0x42048c60) 里
+`call8 0x42048914` 的下一条 ⇒ 崩在 0x42048914 内部。
+该函数里：
+```asm
+0x42048a52: a6 = *(u32*)(g_ic + 0x1b4)    ; WPA 回调表指针（端口 s3_wpa_cb_install 装的）
+0x42048a57: if (a6 == 0) → 黑名单 + 重试
+0x42048a75: a6 = *(u32*)(a6 + 8)          ; ★ 取 +8 成员
+0x42048a79: callx8 a6                     ; ★ 空指针 → 跳地址 0 → 非法指令
+```
+`port/s3/wifi_glue.c` 的 `s3_wpa_cb_install()` 此前**只填了 `tbl[1]`(+4)**，
+`tbl[2]`(+8) 是 0 ⇒ 必然崩。
+
+### §1988/§1989 补上 +8 槽位的返回值语义
+
+- 补 `tbl[2] = &s3_wpa_cb_ret1`（返回 1）：不再崩，但真板走
+  `add bssid … to blacklist` → `remove … from rc list` →
+  `connect status 1 -> -1`（805 行）。
+- 反汇编确认 `beqz a10, 0x42048c58` ⇒ **返回 0 才是"继续"**；
+  改成 `tbl[2] = &s3_wpa_cb_ret0`（返回 0）：串口 **888 行**（超过 884 基线），
+  没有黑名单、没有崩溃。
+
+**当前基线：888 行**（`S3_HANDOFF_VIF` + `S3_CONNECT_NEXT_AP` + 回调表 +8 补齐）。
+剩下的缺口：`Try to connect with next matched AP` 之后仍未发出 AUTH
+（`[tx]` 一直是 4，全是 probe）。下一步要在 0x42048914 里继续找真正的
+AUTH 发送点（`cnx_auth_done` / `ieee80211_auth`），或者检查
+`*(u8*)(bss+0x28a)`（`ap_no_lr` 相关）与 `vif+0x184` 的状态机。
