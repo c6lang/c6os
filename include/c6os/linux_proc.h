@@ -187,6 +187,12 @@ typedef struct LxProc {
     u64 set_tid;              /* set_tid_address / clone 的 CLEARTID 地址 */
     u64 clear_tid;
     u64 futex_key;            /* 阻塞时等的是哪个 futex（地址空间 + 用户地址） */
+    u64 futex_deadline;       /* 带超时的 FUTEX_WAIT 截止时刻（port_cycles 纳秒）；0=无限 */
+    u32 futex_timedout;       /* 到点由 lx_proc_alarm_check 置位，futex 返回 ETIMEDOUT */
+    u32 dbg_wait;             /* 看门狗用：1=poll 2=epoll 0=无 */
+    u32 dbg_n;                /* dbg_fds/dbg_ev 的有效条数 */
+    u32 dbg_fds[6];           /* (fd << 8) | kind */
+    u32 dbg_ev[6];            /* (events << 8) | rev */
     u64 sig_mask;                 /* 屏蔽字（bit sig-1） */
     u64 sig_pending;              /* 挂起（bit sig-1） */
     u64 alt_sp;                   /* sigaltstack */
@@ -247,6 +253,7 @@ typedef struct LxProc {
 /* 进程表与调度（linux/proc.c） */
 void     lx_proc_attach(u64 as, u64 brk);      /* 把当前上下文登记成 0 号进程 */
 u64      lx_proc_exe(char *out, u64 cap);      /* /proc/self/exe 当前路径 */
+u64      lx_proc_exe_pid(u32 pid, char *out, u64 cap); /* /proc/<pid>/exe */
 LxProc  *lx_cur_proc(void);
 u32      lx_proc_list(u32 *out, u32 cap);        /* M58：活进程 pid 列表，给 /proc 目录用 */
 void     lx_proc_yield(void);                  /* 系统调用末尾让出一次 */
@@ -377,7 +384,7 @@ void     lx_sched_preempt(void);
 u64      lx_proc_clone_thread(LxRegs *r, u64 flags, u64 child_stack, u64 ptid,
                               u64 ctid, u64 tls);
 u64      lx_proc_set_tid_address(u64 ptr);
-u64      lx_futex(u64 uaddr, u32 op, u32 val, u64 utime);
+u64      lx_futex(u64 uaddr, u32 op, u32 val, u64 utime, u64 uaddr2, u64 val3);
 u32      lx_proc_tgid(void);
 u32      lx_proc_tid(void);
 LxProc  *lx_proc_find(i64 pid);

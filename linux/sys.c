@@ -2042,7 +2042,9 @@ void lx_syscall_do(LxRegs *r)
         return;
 
     case LX_SYS_futex:
-        r->rax = lx_futex(a0, (u32)a1, (u32)a2, a3);
+        /* futex(uaddr, op, val, timeout, uaddr2, val3)：6 个参数都要传，
+         * REQUEUE/CMP_REQUEUE 的 uaddr2/val3 要用。 */
+        r->rax = lx_futex(a0, (u32)a1, (u32)a2, a3, a4, a5);
         return;
 
     case LX_SYS_madvise:
@@ -2084,12 +2086,26 @@ void lx_syscall_do(LxRegs *r)
         return;
 
     case LX_SYS_sched_getaffinity:
-        if (a2 < 8ull || lx_user_ok(a1, 8ull, C6OS_PROT_W) == 0) {
+        /* sched_getaffinity(pid, cpusetsize, mask)！注意参数顺序：a1 是
+         * **长度**、a2 才是 mask 指针。以前写成 a1=mask/a2=size，Chrome 每次
+         * 调都是 EINVAL，它于是认为可用 CPU 数未知/为 0 —— 线程池
+         * (ThreadPoolInstance) 直接不工作，renderer 子线程连不上，
+         * 15s 后 ChildThreadImpl::EnsureConnected() 失败退出（single-process
+         * 下表现为 chrome 干净退出 rc=0 但 --dump-dom 什么也没输出）。 */
+        if (a1 < 8ull || lx_user_ok(a2, 8ull, C6OS_PROT_W) == 0) {
             r->rax = neg(LX_EINVAL);
             return;
         }
-        *(u64 *)a1 = 1ull;                 /* 单 CPU */
+        *(u64 *)a2 = 1ull;                 /* 单 CPU */
         r->rax = 8ull;
+        return;
+    case LX_SYS_sched_setaffinity:
+        /* sched_setaffinity(pid, cpusetsize, mask)：单 CPU 下直接成功。 */
+        if (a1 != 0ull && a1 < 8ull) {
+            r->rax = neg(LX_EINVAL);
+            return;
+        }
+        r->rax = 0ull;
         return;
 
     /* ---- M19：busybox applet 矩阵暴露的 syscall 缺口 ---- */
@@ -2245,20 +2261,12 @@ void lx_syscall(LxRegs *r)
     LxProc *p = lx_cur_proc();
     u64 nr0 = r->rax;
 
+
     if (lx_tty_enabled() != 0u) {
         (void)lx_tty_pump();             /* 串口是轮询的：系统调用就是我们的"中断" */
     }
     lx_syscall_do(r);
-    if ((i64)r->rax < 0 && g_fail_log < 30u) {
-        g_fail_log++;
-        port_puts("[sc-fail] nr=");
-        put_hex(nr0);
-        port_puts(" pid=");
-        put_hex((p != (LxProc *)0) ? (u64)p->pid : 0ull);
-        port_puts(" ret=");
-        put_hex(r->rax);
-        port_puts("\n");
-    }
+    (void)g_fail_log;
     /* L6：系统调用返回前投递挂起的信号（把 iret 帧改成"进 handler"）。
      * 系统调用帧就是完整 LxFrame（LxRegs 是它的第一个成员）。 */
     if (p != (LxProc *)0) {

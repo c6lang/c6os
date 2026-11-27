@@ -56,6 +56,8 @@ static int     g_cur = -1;
 
 static u32 g_irq_ticks;
 static u32 g_preempt_switch;
+static u32 g_switch_total;            /* 所有上下文切换（看门狗用） */
+static u32 g_blk_dbg;                 /* 临时：poll/epoll 阻塞点诊断 */
 static u32 g_slice;
 
 static u64     g_pid_next = 1ull;
@@ -102,6 +104,7 @@ static void phex_(u64 v)
 extern void lx_ctx_switch(u64 *save_sp, u64 new_sp);
 extern void x86_resume_user(void);
 extern u64  x86_resume_frame;
+extern int  lx_fs_exe_rewrite(char *ap, u64 cap);
 
 /* 外部依赖 */
 i64 lx_user_cstr(u64 upath, char *dst, u64 max);              /* linux/sys.c */
@@ -484,6 +487,27 @@ u64 lx_proc_exe(char *out, u64 cap)
     return n;
 }
 
+/* /proc/<pid>/exe 的真实路径。Chrome 的 zygote/子进程用
+ * execvp("/proc/self/exe") 重新拉起自己，readlink 也要能拿到路径。 */
+u64 lx_proc_exe_pid(u32 pid, char *out, u64 cap)
+{
+    LxProc *p = (pid == lx_proc_tid()) ? lx_cur_proc() : lx_proc_find(pid);
+    u64 n = 0ull;
+
+    if (p == (LxProc *)0) {
+        p = lx_proc_find(pid);
+    }
+    if (p == (LxProc *)0 || out == (char *)0 || cap == 0ull) {
+        return 0ull;
+    }
+    while (n + 1ull < cap && p->exe[n] != '\0') {
+        out[n] = p->exe[n];
+        n++;
+    }
+    out[n] = '\0';
+    return n;
+}
+
 /* ---- L7：线程 -------------------------------------------------------------
  *
  * 线程共享地址空间 / brk / mmap_top / fd 表 / sa 表。fd 表现在已经是带引用计数
@@ -558,6 +582,7 @@ static void switch_to_(int next)
     LxProc *c = cur_();
     u64 prev_sp;
 
+    g_switch_total++;
     if (c != (LxProc *)0) {
         if (c->irq_frame != 0u) {
             /* 被定时器切走的次数：这里数最准 —— 抢占后的 resched_ 要等这个
@@ -610,6 +635,7 @@ void lx_proc_yield(void)
  * 协作式调度里所有阻塞都是"别人来叫醒我"，如果没有任何别人在跑，
  * 叫醒永远不会发生 —— 这时候宁可返回失败也不能挂死。 */
 static int others_live_(int self);
+static u64 futex_key_(LxProc *p, u64 uaddr);
 static void wake_all_(void);
 static void wake_(u32 pid);
 static void stop_self_(LxProc *c, u32 sig);
@@ -815,6 +841,34 @@ int lx_proc_send(i64 pid, u32 sig)
     u32 i;
     int hit = 0;
 
+    /* kill(pid, 0)：只做存在性检查，不投递任何信号（见 lx_sig_send_one 的
+     * 说明——0 号信号混进投递路径会变成 SIGRTMAX）。 */
+    if (sig == 0u) {
+        if (pid > 0) {
+            return (lx_proc_find(pid) != (LxProc *)0) ? 0 : -1;
+        }
+        for (i = 0u; i < g_proc_cap; i++) {
+            LxProc *q = g_proc[i].p;
+
+            if (q == (LxProc *)0 || q->state == LX_P_FREE) {
+                continue;
+            }
+            if (pid == 0) {
+                if (self == (LxProc *)0 || q->pgid != self->pgid) {
+                    continue;
+                }
+            } else if (pid == -1) {
+                if (q == self) {
+                    continue;
+                }
+            } else if ((i64)q->pgid != -pid) {
+                continue;
+            }
+            return 0;
+        }
+        return -1;
+    }
+
     if (pid > 0) {
         LxProc *t = lx_proc_find(pid);
         u32 tgid;
@@ -937,6 +991,89 @@ u64 lx_proc_alarm_remain(void)
  *     被阻塞的进程不占 CPU，而内核态关着中断，tick 根本进不来，闹钟会永远
  *     不响（在 pipe read 上等SIGALRM 就是这种局面）。
  *   - lx_sched_preempt()：进程在用户态跑、别的进程设了闹钟时要能及时响。 */
+/* 看门狗：整机 5 秒没有任何上下文切换，就把所有进程的阻塞点和最近 16 条
+ * 系统调用打到串口。Chrome 卡死时串口会完全静默（实测 G5 单进程 Chrome
+ * 启动 1s 后静默 150s），没有这个窗口就只能靠猜"谁在等什么"。 */
+static u32 g_wd_switch;
+static u64 g_wd_last;
+static u32 g_wd_prints;
+
+static void wd_hex_(u64 v)
+{
+    int i;
+
+    for (i = 15; i >= 0; i--) {
+        port_putc("0123456789abcdef"[(v >> (u8)(4 * i)) & 0xfull]);
+    }
+}
+
+static void wd_check_(void)
+{
+    u64 now = port_cycles();
+    u32 i;
+    u32 k;
+
+    if (g_wd_last == 0ull) {
+        g_wd_last = now;
+        g_wd_switch = g_switch_total;
+        return;
+    }
+    if (g_switch_total != g_wd_switch) {
+        g_wd_switch = g_switch_total;
+        g_wd_last = now;
+        return;
+    }
+    if ((now - g_wd_last) < 5000000000ull || g_wd_prints >= 3u) {
+        return;
+    }
+    g_wd_last = now;
+    g_wd_prints++;
+    port_puts("\n[wd] 5s 没有上下文切换，各进程状态：\n");
+    for (i = 0u; i < g_proc_cap; i++) {
+        LxProc *q = g_proc[i].p;
+
+        if (q == (LxProc *)0 || q->state == LX_P_FREE) {
+            continue;
+        }
+        port_puts("[wd] pid=");
+        pdec_(q->pid);
+        port_puts(" tgid=");
+        pdec_(q->tgid);
+        port_puts(" st=");
+        pdec_(q->state);
+        port_puts(" wait=");
+        pdec_(q->wait_kind);
+        port_puts(" fkey=");
+        wd_hex_(q->futex_key);
+        port_puts(" fdl=");
+        wd_hex_(q->futex_deadline);
+        port_puts(" ctid=");
+        wd_hex_(q->clear_tid);
+        if (q->dbg_wait != 0u) {
+            u32 j;
+
+            port_puts(" W=");
+            pdec_(q->dbg_wait);
+            for (j = 0u; j < q->dbg_n && j < 6u; j++) {
+                port_puts(" f");
+                pdec_(q->dbg_fds[j] >> 8);
+                port_puts("k");
+                pdec_(q->dbg_fds[j] & 0xffu);
+                port_puts("e");
+                pdec_(q->dbg_ev[j] >> 8);
+                port_puts("r");
+                pdec_(q->dbg_ev[j] & 0xffu);
+            }
+        }
+        port_puts(" l16:");
+        for (k = 0u; k < 16u; k++) {
+            port_puts(" ");
+            wd_hex_(q->sc_ring[(q->sc_pos + k) & 15u]);
+        }
+        port_puts("\n");
+    }
+}
+
 void lx_proc_alarm_check(void)
 {
     u64 now = port_cycles();
@@ -954,6 +1091,16 @@ void lx_proc_alarm_check(void)
          * （与 alarm(2) 同一定时器），VIRTUAL/PROF 用 itimer_deadline[1/2]。
          * 到期后若有 interval 则重 armed 到下一个周期，否则清零。
          * VIRTUAL/PROF 按墙钟近似（协作内核无 CPU 时间统计），发同一 SIGALRM。 */
+        /* 带超时的 futex 等待：Linux 里超时到点必须返回 ETIMEDOUT。
+         * 以前完全不看超时参数，glibc/musl 的 condvar timedwait 就永远阻塞
+         * （tests/tfutex.c case4 直接挂死），Chrome 的定时等待同理。 */
+        if (q->state == LX_P_BLOCK && q->wait_kind == LX_WAIT_FUTEX &&
+            q->futex_deadline != 0ull && now >= q->futex_deadline) {
+            q->futex_deadline = 0ull;
+            q->futex_key = 0ull;
+            q->futex_timedout = 1u;
+            q->state = LX_P_READY;
+        }
         for (w = 0u; w < 3u; w++) {
             u64 *dl = (w == 0u) ? &q->alarm_deadline : &q->itimer_deadline[w];
             u64 iv = q->itimer_interval[w];
@@ -963,6 +1110,7 @@ void lx_proc_alarm_check(void)
             *dl = (iv != 0ull) ? (now + iv) : 0ull;
         }
     }
+    wd_check_();
 }
 
 /* 让出 CPU 一次；没有别的可运行进程时立刻回来。 */
@@ -1498,7 +1646,7 @@ static void reap_peers_(LxProc *self)
 static void thread_exit_(LxProc *c)
 {
     u64 ct = c->clear_tid;
-    u64 key = (c->as << 32) | (ct & 0xffffffffull);
+    u64 key = futex_key_(c, ct);           /* 必须和 lx_futex 用同一套 key */
     u32 i;
     int next;
 
@@ -1601,6 +1749,22 @@ static void setup_trampoline_(LxProc *p)
     p->ksp = (u64)s;
 }
 
+/* fork/clone 出的新进程要继承 exe 路径：Chrome 的 zygote 子进程执行
+ * execvp("/proc/self/exe") 重启自己，exe 为空的话解析不出真实路径，
+ * 子进程直接 "LaunchProcess: failed to execvp" 退出。 */
+static void exe_inherit_(LxProc *dst, const LxProc *src)
+{
+    u32 i;
+
+    for (i = 0u; i + 1u < (u32)sizeof(dst->exe); i++) {
+        dst->exe[i] = src->exe[i];
+        if (dst->exe[i] == '\0') {
+            return;
+        }
+    }
+    dst->exe[sizeof(dst->exe) - 1u] = '\0';
+}
+
 u64 lx_proc_fork(LxRegs *r)
 {
     LxProc *par = cur_();
@@ -1639,6 +1803,7 @@ u64 lx_proc_fork(LxRegs *r)
     lx_proc_set_exec_rsp(ch->pid, lx_proc_exec_rsp(par->pid));
     ch->pgid = par->pgid;                 /* fork 继承进程组与会话（Linux 语义） */
     ch->sid = par->sid;
+    exe_inherit_(ch, par);
     ch->as = as;
     ch->brk = par->brk;
     ch->mmap_top = par->mmap_top;
@@ -2122,6 +2287,7 @@ u64 lx_proc_execve(u64 upath, u64 uargv, u64 uenvp, LxRegs *r)
     if (n <= 0) {
         return (u64)0 - LX_EFAULT;
     }
+    (void)lx_fs_exe_rewrite(path, (u64)sizeof(path));
     idx = lx_fs_lookup(path);
     if (idx < 0) {
         return (u64)0 - LX_ENOENT;
@@ -2642,6 +2808,7 @@ u64 lx_proc_sendfile(u64 outfd, u64 infd, u64 uoff, u64 count)
 }
 
 static void ep_release_(u64 id);   /* M20：定义在 epoll 块，close 里释放注册表 */
+static u32  ep_drop_fd_(u32 fd);   /* close(fd) 时从所有 epoll 注册里摘掉它 */
 static u16 poll_events_(LxProc *p, i32 fd);  /* M20：epoll_wait 复用，定义在下方 */
 /* ET 用：取 fd 对应管道的写代数（新数据到达会 +1）；非管道返回 0。 */
 static u64 fd_gen_(LxProc *p, i32 fd)
@@ -2710,6 +2877,9 @@ u64 lx_proc_close(u64 fd)
     if (fe == (LxFile *)0) {
         return n_((u64)LX_EBADF);
     }
+    /* 先摘 epoll 注册再释放对象：否则 fd 号被复用后 epoll_wait 会拿旧 data
+     * 去通知已析构的对象（见 ep_drop_fd_ 的注释）。 */
+    (void)ep_drop_fd_((u32)fd);
     if (fe->kind == LX_FD_SOCK) {
         (void)lx_sock_close(fe->node);
         fe->node = LX_FD_NONE;
@@ -3394,7 +3564,26 @@ typedef struct {
     u32 fired;                         /* ONESHOT：已上报过 */
     u64 last_gen;                      /* ET：上次上报时管道的写代数 */
     u64 data;                          /* 原样回传 */
+    u64 ident;                         /* 注册时 fd 指向的文件身份（见 ep_ident_） */
 } LxEpItem;
+
+/* fd 指向的"文件身份"：epoll 注册在 Linux 上挂在 file description 上，
+ * 而不是 fd 号。fd 号被 close + 复用后，老的注册必须失效 —— 否则
+ * epoll_wait 会拿**新的** fd 的就绪状态配**旧的** data 指针回给用户，
+ * Chrome 在 data 里存 &EpollEventEntry，于是去碰一个已经析构的 map 节点
+ * （实测 message_pump_epoll.cc:577 的 entry.interests[0] 变成 .text 地址，
+ * AddRef 写只读代码页 #PF(err=7) 崩）。 */
+static u64 ep_ident_(LxProc *p, i32 fd)
+{
+    const LxFile *f = lx_fdtab_get(p != (LxProc *)0 ? p->fd : (LxFdTab *)0,
+                                   (u64)fd);
+
+    if (f == (const LxFile *)0) {
+        return 0ull;
+    }
+    return ((f->node * 0x9e3779b97f4a7c15ull) ^ ((u64)f->kind << 40) ^
+            ((u64)f->dev << 56ull) ^ 0x6c36u);
+}
 
 typedef struct {
     LxEpItem *items;
@@ -3429,6 +3618,42 @@ static void ep_release_(u64 id)
     ep->n = 0u;
     ep->cap = 0u;
     ep->used = 0u;
+}
+
+/* close(fd)：必须把所有 epoll 注册里的这个 fd 摘掉（Linux 语义）。
+ *
+ * 以前按 **fd 号**记账，close 时又不清理：fd 号一旦被复用，epoll_wait 就会
+ * 拿旧的 data 指针去"通知"一个已经析构的对象。Chrome 在 data 里存的是
+ * &EpollEventEntry，实测后果是 message_pump_epoll.cc 里
+ * `entry.interests[0]` 被堆里的残渣（恰好是 .text 地址）覆盖，防御性拷贝
+ * 做 AddRef 时 `incl (%rdi)` 写只读代码页 → #PF(err=7) 崩溃。
+ * 修在这里之后，关闭的 fd 不会再出现在 epoll 事件里。 */
+static u32 ep_drop_fd_(u32 fd)
+{
+    u32 i;
+    u32 dropped = 0u;
+
+    if (g_ep == (LxEpoll *)0) {
+        return 0u;
+    }
+    for (i = 0u; i < g_ep_cap; i++) {
+        LxEpoll *ep = &g_ep[i];
+        u32 k = 0u;
+
+        if (ep->used == 0u || ep->items == (LxEpItem *)0) {
+            continue;
+        }
+        while (k < ep->n) {
+            if (ep->items[k].fd == (i32)fd) {
+                ep->items[k] = ep->items[ep->n - 1u];
+                ep->n--;
+                dropped++;
+                continue;
+            }
+            k++;
+        }
+    }
+    return dropped;
 }
 
 static int ep_grow_(void)
@@ -3537,6 +3762,7 @@ u64 lx_epoll_ctl(u64 efd, u64 op, u64 fd, u64 uev)
             return n_((u64)LX_EFAULT);
         }
         ep->items[ep->n].fd = (i32)fd;
+        ep->items[ep->n].ident = ep_ident_(p, (i32)fd);
         ep->items[ep->n].events = *(const u32 *)uev;
         ep->items[ep->n].data = *(const u64 *)(uev + 4ull);
         ep->items[ep->n].prev_ready = 0u;
@@ -3559,6 +3785,7 @@ u64 lx_epoll_ctl(u64 efd, u64 op, u64 fd, u64 uev)
                 }
                 ep->items[k].events = *(const u32 *)uev;
                 ep->items[k].data = *(const u64 *)(uev + 4ull);
+                ep->items[k].ident = ep_ident_(p, (i32)fd);
                 /* MOD 重新武装 ONESHOT，并重置 ET 基线 */
                 ep->items[k].prev_ready = 0u;
                 ep->items[k].fired = 0u;
@@ -3598,9 +3825,35 @@ u64 lx_epoll_wait(u64 efd, u64 uevents, u64 maxevents, i64 timeout)
         u32 tty = 0u;
         u32 has_sock = 0u;
 
+        /* 重新解析：lx_proc_block() 期间别的进程可能 fork/exec 并
+         * epoll_create1()，ep_grow_ 会 **搬走整个 g_ep 表并释放旧的**，
+         * 手里的 ep 指针就悬空了（实测：阻塞醒来后 ep->n/items 变成垃圾，
+         * 40 字节结构拷贝踩到 ffff8014xxxx 崩在内核态）。 */
+        fe = lx_fdtab_get(p->fd, efd);
+        if (fe == (LxFile *)0 || fe->kind != LX_FD_EPOLL) {
+            return n_((u64)LX_EBADF);
+        }
+        ep = ep_at_(fe->pos);
+        if (ep == (LxEpoll *)0) {
+            return n_((u64)LX_EBADF);
+        }
+
         for (k = 0u; k < ep->n && out < maxevents; k++) {
             LxEpItem *it = &ep->items[k];
-            u16 rev = poll_events_(p, it->fd);
+            u16 rev;
+
+            /* 身份已变（fd 被 close 后又被复用）：静默摘掉，绝不报警。
+             * 这是 H2 类的"陈旧的 data 指针"根因，见 ep_ident_ 的注释。 */
+            if (it->ident == 0ull || ep_ident_(p, it->fd) != it->ident) {
+                if (k >= ep->n || ep->n == 0u) {
+                    break;                 /* 表在本轮被改小：重来一轮 */
+                }
+                ep->items[k] = ep->items[ep->n - 1u];
+                ep->n--;
+                k--;
+                continue;
+            }
+            rev = poll_events_(p, it->fd);
             u32 got = (u32)rev & (it->events | 0x18u);  /* ERR/HUP 总报 */
 
             if (lx_fdtab_get(p->fd, (u64)it->fd) != (LxFile *)0 &&
@@ -3662,8 +3915,41 @@ u64 lx_epoll_wait(u64 efd, u64 uevents, u64 maxevents, i64 timeout)
                 continue;
             }
             if (!others_live_(g_cur)) { return 0ull; }
+            /* 同 poll：阻塞前补一次就绪检查，堵住 wait_tick 让出 CPU 期间
+             * 发生的丢失唤醒。 */
+            {
+                u32 q;
+                i32 again = 0;
+
+                for (q = 0u; q < ep->n; q++) {
+                    u16 rev = poll_events_(p, ep->items[q].fd);
+
+                    if (((u32)rev & (ep->items[q].events | 0x18u)) != 0u) {
+                        again = 1;
+                        break;
+                    }
+                }
+                if (again != 0) {
+                    continue;
+                }
+            }
+            p->dbg_wait = 2u;
+            p->dbg_n = 0u;
+            {
+                u32 q;
+
+                for (q = 0u; q < ep->n && q < 6u; q++) {
+                    p->dbg_fds[q] = ((u32)ep->items[q].fd << 8) |
+                                    (lx_fdtab_get(p->fd, (u64)ep->items[q].fd) != (LxFile *)0
+                                         ? lx_fdtab_get(p->fd, (u64)ep->items[q].fd)->kind : 99u);
+                    p->dbg_ev[q] = ((u32)ep->items[q].events << 8) |
+                                   (u32)poll_events_(p, ep->items[q].fd);
+                    p->dbg_n++;
+                }
+            }
             lx_proc_set_wait(LX_WAIT_PIPE);
             lx_proc_block();
+            p->dbg_wait = 0u;
             if (lx_proc_intr() != 0 && lx_proc_restart() == 0) {
                 return n_((u64)LX_EINTR);
             }
@@ -4393,8 +4679,48 @@ i64 lx_proc_poll(u64 ufds, u64 nfds, i64 timeout)
                 }
                 return cnt;
             }
+            /* wait_tick 可能让出 CPU：别的进程在这期间写入数据并调用过
+             * wake_all_()，而那时我们还不是 BLOCK（唤不醒）。阻塞前必须
+             * 再查一遍就绪位，否则这一次唤醒永久丢失 —— Chrome 的
+             * Mojo/Wayland 都是"写一次等一次"，丢一次整机就静默死锁。 */
+            {
+                u64 q;
+                i32 again = 0;
+
+                for (q = 0ull; q < nfds; q++) {
+                    i32 qfd = *(const i32 *)(ufds + q * 8ull);
+                    u16 want = *(const u16 *)(ufds + q * 8ull + 4ull);
+
+                    if ((poll_events_(p, qfd) &
+                         (want | (u16)LX_POLLERR | (u16)LX_POLLHUP |
+                          (u16)LX_POLLNVAL)) != 0u) {
+                        again = 1;
+                        break;
+                    }
+                }
+                if (again != 0) {
+                    continue;
+                }
+            }
+            p->dbg_wait = 1u;
+            p->dbg_n = 0u;
+            {
+                u64 q;
+
+                for (q = 0ull; q < nfds && q < 6ull; q++) {
+                    i32 qfd = *(const i32 *)(ufds + q * 8ull);
+                    const LxFile *qe = lx_fdtab_get(p->fd, (u64)qfd);
+
+                    p->dbg_fds[q] = ((u32)qfd << 8) |
+                                    ((qe != (LxFile *)0) ? qe->kind : 99u);
+                    p->dbg_ev[q] = ((u32)*(const u16 *)(ufds + q * 8ull + 4ull) << 8) |
+                                   (u32)poll_events_(p, qfd);
+                    p->dbg_n++;
+                }
+            }
             lx_proc_set_wait(LX_WAIT_PIPE);
             lx_proc_block();
+            p->dbg_wait = 0u;
             if (lx_proc_intr() != 0 && lx_proc_restart() == 0) {
                 return (cnt > 0ull) ? cnt : n_((u64)LX_EINTR);
             }
@@ -4629,6 +4955,7 @@ u64 lx_proc_clone_thread(LxRegs *r, u64 flags, u64 child_stack, u64 ptid,
         ch->tgid = par->tgid;
         ch->ppid = par->ppid;
     }
+    exe_inherit_(ch, par);
     ch->as = par->as;                      /* 共享页表：不复制 */
     port_as_ref(ch->as);                   /* 线程组 / vfork 进程各持一个引用 */
     ch->brk = par->brk;
@@ -4776,56 +5103,156 @@ u64 lx_proc_set_tid_address(u64 ptr)
  * 互相唤醒；同一进程的线程共享 AS，pthread mutex/cond 仍然命中。
  * 共享映射（MAP_SHARED）本该按物理页做键，当前先退化为 AS+VA —— 等
  * G1 的 /dev/shm 用例需要跨进程唤醒时再接 port_as_translate。 */
+/* futex 的身份 = 地址空间 + 用户地址。**不能截断地址**：x86-64 上 Chrome
+ * 的 futex 都在 0x7f… 高地址，低位相同的两个不同 futex 会撞成同一个 key，
+ * FUTEX_WAKE 于是可能把本该留下的 waiter 唤醒、真正该醒的继续睡
+ * （Chrome 的 IPC 握手就是这么丢的）。用 64 位乘法散列保证不撞。 */
 static u64 futex_key_(LxProc *p, u64 uaddr)
 {
-    return (p->as << 32) | (uaddr & 0xffffffffull);
+    u64 h = ((p->as * 0x9e3779b97f4a7c15ull) ^ (uaddr & ~3ull));
+
+    h ^= h >> 29;
+    return h * 0xbf58476d1ce4e5b9ull;
 }
 
-u64 lx_futex(u64 uaddr, u32 op, u32 val, u64 utime)
+/* 读一个 timespec（16 字节：sec + nsec）。返回 0 表示解析成功。 */
+static int futex_ts_read_(u64 uts, u64 *out_ns)
 {
-    u32 cmd = op & 0x7fu;
+    i64 sec;
+    i64 nsec;
+
+    if (lx_user_ok(uts, 16ull, C6OS_PROT_R) == 0) {
+        return -1;
+    }
+    sec = *(const i64 *)uts;
+    nsec = *(const i64 *)(uts + 8ull);
+    if (sec < 0 || nsec < 0) {
+        return -1;
+    }
+    *out_ns = (u64)sec * 1000000000ull + (u64)nsec;
+    return 0;
+}
+
+/* 墙钟 ns：和 clock_gettime(CLOCK_REALTIME) 同一口径，用来把
+ * FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME 的绝对时刻换算成单调时刻。 */
+static u64 futex_realtime_ns_(void)
+{
+    u64 rtc = port_wallclock_sec();
+    u64 now;
+
+    if (rtc != 0ull) {
+        now = rtc * 1000000000ull;
+    } else {
+        now = 1700000000ull * 1000000000ull;
+    }
+    return now + (port_cycles() % 1000000000ull);
+}
+
+#define FUTEX_CMD_MASK       0x7fu
+#define FUTEX_FLAG_PRIVATE   0x80u
+#define FUTEX_FLAG_REALTIME  0x100u
+
+/* futex(uaddr, op, val, timeout, uaddr2, val3)
+ *
+ * Chrome 的线程池/消息管道/定时等待全压在这上面，所以超时、位集、requeue
+ * 都必须按 Linux 语义来：
+ *   FUTEX_WAIT(0)        timeout 是**相对**时长（NULL = 无限等）
+ *   FUTEX_WAIT_BITSET(9) timeout 是**绝对**时刻；默认 CLOCK_MONOTONIC，
+ *                        op 带 FUTEX_CLOCK_REALTIME(0x100) 时是 CLOCK_REALTIME
+ *   FUTEX_WAKE(1)        按 val 个数唤醒
+ *   FUTEX_REQUEUE(3)/FUTEX_CMP_REQUEUE(4)/FUTEX_WAKE_OP(5)
+ *                        统一按"唤醒 val 个"处理：被唤醒者会自己重查条件，
+ *                        多醒（spurious wakeup）在这些协议里是允许的。
+ *
+ * 超时到点由 lx_proc_alarm_check()（PIT tick 调用）把进程置回 READY 并置
+ * futex_timedout，这里返回 ETIMEDOUT。以前 `(void)utime;` 完全忽略超时：
+ * 带超时的 FUTEX_WAIT 要么立刻返回 0（调用方变成 clock_gettime 忙轮询，
+ * 单核上把该干活的线程饿死），要么永远阻塞（condvar timedwait 挂死）。 */
+u64 lx_futex(u64 uaddr, u32 op, u32 val, u64 utime, u64 uaddr2, u64 val3)
+{
+    u32 cmd = op & FUTEX_CMD_MASK;
     LxProc *p = cur_();
     u64 key;
 
-    (void)utime;
     if (p == (LxProc *)0) {
         return 0ull;
     }
-    /* FUTEX_WAIT_BITSET(9) / FUTEX_WAKE_BITSET(10) 在 glibc 的 condvar
-     * 实现里会出现；bitset 先按全集处理，val3 不参与匹配。 */
-    if (cmd == 9u) {
-        cmd = 0u;
-    } else if (cmd == 10u) {
-        cmd = 1u;
-    }
-    if (cmd == 0u) {                       /* FUTEX_WAIT */
+    if (cmd == 0u || cmd == 9u) {          /* FUTEX_WAIT / FUTEX_WAIT_BITSET */
+        u64 rel_ns = 0ull;
+        u64 deadline = 0ull;
+
         if (lx_user_ok(uaddr, 4ull, C6OS_PROT_R) == 0) {
             return (u64)0 - LX_EFAULT;
         }
         if (*(const u32 *)uaddr != val) {
             return (u64)0 - LX_EAGAIN;
         }
-        if (!others_live_(g_cur)) {
-            return 0ull;
+        if (utime != 0ull) {
+            if (futex_ts_read_(utime, &rel_ns) != 0) {
+                return (u64)0 - LX_EFAULT;
+            }
+            if (cmd == 0u) {
+                /* FUTEX_WAIT：相对时长 */
+                deadline = port_cycles() + rel_ns;
+            } else if ((op & FUTEX_FLAG_REALTIME) != 0u) {
+                /* 绝对 CLOCK_REALTIME → 单调时刻 */
+                u64 now_rt = futex_realtime_ns_();
+
+                deadline = (rel_ns <= now_rt) ? 1ull
+                                              : (port_cycles() + (rel_ns - now_rt));
+            } else {
+                /* 绝对 CLOCK_MONOTONIC */
+                deadline = rel_ns;
+            }
+            if (deadline != 0ull && port_cycles() >= deadline) {
+                return (u64)0 - LX_ETIMEDOUT;
+            }
         }
         key = futex_key_(p, uaddr);
+        if (!others_live_(g_cur)) {
+            /* 没有别的线程能来 wake：按截止时刻忙等（每圈让出一次 CPU），
+             * 不能直接返回 0 —— 那样调用方会把"假唤醒"当成功，变成忙轮询。 */
+            if (deadline == 0ull) {
+                return 0ull;
+            }
+            while (port_cycles() < deadline) {
+                lx_sched_yield();
+            }
+            return (u64)0 - LX_ETIMEDOUT;
+        }
         p->futex_key = key;
+        p->futex_deadline = deadline;
+        p->futex_timedout = 0u;
         lx_proc_set_wait(LX_WAIT_FUTEX);
         lx_proc_block();
         p->futex_key = 0ull;
+        p->futex_deadline = 0ull;
+        if (p->futex_timedout != 0u) {
+            p->futex_timedout = 0u;
+            return (u64)0 - LX_ETIMEDOUT;
+        }
         return 0ull;
     }
-    if (cmd == 1u) {                       /* FUTEX_WAKE */
+    if (cmd == 1u || cmd == 3u || cmd == 4u || cmd == 5u) {
         u64 n = 0ull;
         u32 i;
+        u32 want = val;
 
+        (void)uaddr2;
+        (void)val3;
+        if (cmd == 4u && lx_user_ok(uaddr, 4ull, C6OS_PROT_R) != 0 &&
+            *(const u32 *)uaddr != (u32)val3) {
+            return (u64)0 - LX_EAGAIN;     /* CMP_REQUEUE 的期望值不匹配 */
+        }
         key = futex_key_(p, uaddr);
-        for (i = 0u; i < g_proc_cap && n < (u64)val; i++) {
+        for (i = 0u; i < g_proc_cap && (want == 0xffffffffu || n < (u64)want); i++) {
             LxProc *q = g_proc[i].p;
 
             if (q != (LxProc *)0 && q->state == LX_P_BLOCK &&
                 q->futex_key == key) {
                 q->futex_key = 0ull;
+                q->futex_deadline = 0ull;
+                q->futex_timedout = 0u;
                 q->state = LX_P_READY;
                 n++;
             }

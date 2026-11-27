@@ -56,6 +56,17 @@ static void zero_(u64 base, u64 n)
     }
 }
 
+/* 16 位定宽十六进制（调试打印地址用） */
+static void put_hex_(u64 v)
+{
+    static const char hx[] = "0123456789abcdef";
+    i32 i;
+
+    for (i = 15; i >= 0; i--) {
+        port_putc(hx[(v >> (u32)(i * 4)) & 0xfull]);
+    }
+}
+
 static void put_dec_(u64 v)
 {
     char b[24];
@@ -237,6 +248,14 @@ void lx_sig_send_one(LxProc *t, u32 sig, int to_group)
     if (t == (LxProc *)0 || t->state == LX_P_FREE) {
         return;
     }
+    /* sig == 0 是 kill(pid, 0) 的"只探测存在性"，绝不能落到下面
+     * `1 << (sig - 1)` —— 0-1 无符号回绕后 x86 只取低 6 位，等于置了
+     * bit 63，于是这个"探测"变成给目标挂一个 SIGRTMAX(64)，默认动作
+     * 直接杀进程。Chrome/crashpad 大量用 kill(pid,0) 探活，实测一次
+     * 探测就让 38 个进程以 sig=64 集体被杀。 */
+    if (sig == 0u || sig >= (u32)LX_NSIG) {
+        return;
+    }
     if (sig == (u32)LX_SIGKILL) {
         lx_proc_exit_sig(sig);
         return;
@@ -272,13 +291,18 @@ void lx_sig_send_one(LxProc *t, u32 sig, int to_group)
  * 只是兜底——比如有人先装了 handler、又把它改回 SIG_DFL。 */
 static int default_(LxProc *p, u32 sig)
 {
-    (void)p;
     if (sig == (u32)LX_SIGCHLD || sig == (u32)LX_SIGCONT ||
         sig == (u32)LX_SIGWINCH || sig == (u32)LX_SIGURG) {
         return 1;
     }
     port_puts("\n[lx] 进程被信号终止 sig=");
     put_dec_((u64)sig);
+    if (p != (LxProc *)0) {
+        port_puts(" pid=");
+        put_dec_((u64)p->pid);
+        port_puts(" rsp=");
+        put_hex_(p->f.user_rsp);
+    }
     port_puts("\n");
     lx_proc_exit_sig(sig);                  /* 不返回 */
     return 1;

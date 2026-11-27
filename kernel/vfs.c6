@@ -15,7 +15,24 @@
 #include "c6os/string.h"
 
 OsMount g_os_mounts[OS_MAX_MOUNTS] = {0};
-OsFile  g_os_files[OS_MAX_FILES] = {0};
+OsFile *g_os_files = (OsFile *)0;
+
+/* 句柄表懒初始化：第一次成功分配 fd 时才向内核堆要一页级大小的数组。
+ * 以前是 OS_MAX_FILES=96 的静态数组，Chrome 一开几十个 profile 文件就满，
+ * open(O_CREAT) 回 ENOMEM → "Creating shared memory ... failed: Out of memory". */
+static void os_files_init_(void)
+{
+    if (g_os_files != (OsFile *)0) {
+        return;
+    }
+    g_os_files = (OsFile *)port_kcalloc((u64)OS_MAX_FILES, (u64)sizeof(OsFile));
+}
+
+static OsFile *os_files_(void)
+{
+    os_files_init_();
+    return g_os_files;
+}
 
 /* 下面四个只是标准库的薄封装：留着是为了让调用点读起来是"路径/名字"语义，
  * 实现一律走 strlen/strcmp/strncmp/strncpy，不手搓循环。 */
@@ -203,6 +220,10 @@ int os_vfs_file_alloc(u32 mnt, u32 flags, void *fh)
 {
     u32 i = 0u;
 
+    (void)os_files_();
+    if (g_os_files == (OsFile *)0) {
+        return 0 - OS_E_NOMEM;
+    }
     i = 0u;
     while (i < (u32)OS_MAX_FILES) {
         if (g_os_files[i].used == 0u) {
@@ -222,6 +243,9 @@ int os_vfs_file_alloc(u32 mnt, u32 flags, void *fh)
 OsFile *os_vfs_file_get(int fd)
 {
     if (fd < 0 || fd >= (int)OS_MAX_FILES) {
+        return (OsFile *)0;
+    }
+    if (g_os_files == (OsFile *)0) {
         return (OsFile *)0;
     }
     if (g_os_files[fd].used == 0u) {

@@ -957,6 +957,17 @@ u16 lx_unix_poll(u64 id)
     u16 ev = 0u;
 
     if (s == (UnixSock *)0) { return LX_POLLNVAL; }
+    /* 监听端：有 pending 连接就算可读（Linux 语义）。以前只看队列 count，
+     * 于是 accept 服务端（c6wl 的 Wayland 事件循环、Chrome 的
+     * ProcessSingleton）永远看不到新连接，poll 一直超时/阻塞 —— 客户端
+     * connect 已经成功、等着回包，两边就永久静默死锁。
+     * 监听端也不能报 HUP：它没有 peer，下面那行 t==0 会误报。 */
+    if (s->type == 1u && s->listening != 0u) {
+        if (s->pcount != 0u || s->count != 0u) {
+            ev = (u16)(ev | LX_POLLIN);
+        }
+        return ev;
+    }
     if (s->count != 0u || s->shut_rd != 0u) { ev = (u16)(ev | LX_POLLIN); }
     t = (s->peer != ~0ull) ? unix_at_(s->peer) : (UnixSock *)0;
     if (t == (UnixSock *)0 || t->shut_wr != 0u) { ev = (u16)(ev | LX_POLLHUP); }

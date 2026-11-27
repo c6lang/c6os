@@ -2623,10 +2623,33 @@ $(CHROME_ROOT)/usr/bin/tthr: $(TTHR_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)
 	cp $(TTHR_ELF) $@
 
+TFUTEX_SRC := tests/tfutex.c
+TFUTEX_ELF := $(X86)/tfutex.elf
+
+$(TFUTEX_ELF): $(TFUTEX_SRC)
+	@mkdir -p $(dir $@)
+	gcc -static -Os -s -o $@ $< -lpthread
+
+$(CHROME_ROOT)/usr/bin/tfutex: $(TFUTEX_ELF) $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $(TFUTEX_ELF) $@
+
+TDEV_SRC := tests/tdev.c
+TDEV_ELF := $(X86)/tdev.elf
+
+$(TDEV_ELF): $(TDEV_SRC)
+	@mkdir -p $(dir $@)
+	gcc -static -Os -s -o $@ $<
+
+$(CHROME_ROOT)/usr/bin/tdev: $(TDEV_ELF) $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $(TDEV_ELF) $@
+
 $(CHROME_CPIO): $(CHROME_ROOT)/.extracted $(CHROME_MARK) \
 	$(CHROME_ROOT)/usr/bin/c6chrome-display $(CHROME_ROOT)/usr/bin/c6wl \
 	$(CHROME_ROOT)/usr/bin/c6mmtest $(CHROME_ROOT)/usr/bin/g5spawn \
-	$(CHROME_ROOT)/usr/bin/mstress $(CHROME_ROOT)/usr/bin/mreuse $(CHROME_ROOT)/usr/bin/tsig $(CHROME_ROOT)/usr/bin/tthr \
+	$(CHROME_ROOT)/usr/bin/mstress $(CHROME_ROOT)/usr/bin/mreuse $(CHROME_ROOT)/usr/bin/tsig $(CHROME_ROOT)/usr/bin/tthr $(CHROME_ROOT)/usr/bin/tfutex \
+	$(CHROME_ROOT)/usr/bin/tdev \
 	tools/mk-initramfs.py
 	python3 tools/mk-initramfs.py $@ $(CHROME_ROOT)
 

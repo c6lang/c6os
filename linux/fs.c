@@ -101,8 +101,20 @@ static char  *g_cwd = g_cwd_root;
 
 /* M9-4：/tmp 及其子路径交给内核 VFS（挂的是 ramfs）。
  * g_vpath 按 **VFS fd** 索引 —— VFS fd 全局唯一，所以多个进程同时列
- * 各自 /tmp 子目录也不会串。 */
-static char g_vpath[OS_MAX_FILES][LOS_FS_PATH_MAX];
+ * 各自 /tmp 子目录也不会串。
+ *
+ * 表本身放内核堆：OS_MAX_FILES×LOS_FS_PATH_MAX = 1024×256 = 256KB，内联在
+ * .bss 里会把内核镜像顶过 0xA0000 的 VGA/BIOS 空洞。首次 open 时懒分配。 */
+static char (*g_vpath)[LOS_FS_PATH_MAX];
+
+static int vpath_init_(void)
+{
+    if (g_vpath == (char (*)[LOS_FS_PATH_MAX])0) {
+        g_vpath = (char (*)[LOS_FS_PATH_MAX])port_kcalloc((u64)OS_MAX_FILES,
+                                                          (u64)LOS_FS_PATH_MAX);
+    }
+    return (g_vpath != (char (*)[LOS_FS_PATH_MAX])0) ? 1 : 0;
+}
 
 static char g_dpath[LX_MAX_VDIR][LOS_FS_PATH_MAX];
 
@@ -440,6 +452,8 @@ static int norm_(const char *in, char *out, u64 cap)
 }
 
 /* mmap(MAP_SHARED) 用：返回 memfd/ramfs 节点数据的页对齐物理基址。 */
+static int node_ram_grow_(u32 idx, u64 need);
+
 int lx_fs_shared_pa(u64 fd, u64 off, u64 len, u64 *out_pa, u64 *out_pages)
 {
     LxFile *f = lx_fdtab_get(lx_cur_proc() ? lx_cur_proc()->fd : (LxFdTab *)0, fd);
@@ -447,8 +461,23 @@ int lx_fs_shared_pa(u64 fd, u64 off, u64 len, u64 *out_pa, u64 *out_pages)
     if (f == (LxFile *)0 || f->kind != LX_FD_FILE || f->node >= (u64)g_nodes) {
         return -1;
     }
-    if (g_node[f->node].ram_pa == 0ull || (off & 4095ull) != 0ull) {
+    if (off & 4095ull) {
         return -1;
+    }
+    /* 稀疏 ftruncate 之后 ram_pa 还是 0：MAP_SHARED 必须共享同一批物理页，
+     * 这里补一次真实分配（按 cap 一次性连续分配并清零）。否则会退化成
+     * MAP_PRIVATE 各拷一份 —— Chrome 的共享内存段在两个进程里看到不同内容，
+     * 子进程直接报 "Corruption detected in shared-memory segment"。 */
+    if (g_node[f->node].ram_pa == 0ull && g_node[f->node].writable != 0u) {
+        u64 need = (g_node[f->node].cap != 0ull) ? g_node[f->node].cap
+                                                : (off + len);
+
+        if (node_ram_grow_(f->node, need) != 0) {
+            return -1;
+        }
+        if (g_node[f->node].ram_pa == 0ull) {
+            return -1;
+        }
     }
     if (len == 0ull) {
         len = 4096ull;
@@ -644,6 +673,18 @@ static int node_ram_grow_(u32 idx, u64 need)
             u64 k;
             u64 n = (g_node[idx].size < ncap) ? g_node[idx].size : ncap;
             for (k = 0ull; k < n; k++) p[k] = g_node[idx].ram_data[k];
+        } else if (g_node[idx].off != 0ull && g_node[idx].size != 0ull) {
+            /* cpio（只读镜像）里的节点：以前一 grow 就只留下全零的新缓冲，
+             * ram_data 覆盖掉镜像内容 —— 文件从此读出来全是 0。
+             * Chrome 的 .pak 因此 "Failed to load"，随即 CHECK 崩掉。
+             * 分配前先把镜像内容搬进来。 */
+            const u8 *src = (const u8 *)port_phys_map(g_fs_pa + g_node[idx].off);
+            u64 k;
+            u64 n = (g_node[idx].size < ncap) ? g_node[idx].size : ncap;
+
+            if (src != (const u8 *)0) {
+                for (k = 0ull; k < n; k++) p[k] = src[k];
+            }
         }
         if (g_node[idx].ram_pa != 0ull) {
             for (u64 k = 0ull; k < (u64)g_node[idx].ram_pages; k++) {
@@ -1136,6 +1177,8 @@ static int is_at_fdcwd_(u64 dirfd)
 
 static void proc_u32_(u32 v, char *out);
 static u32 proc_fdlink_target_(const char *ap, char *out, u32 cap);
+static u32 proc_exe_target_(const char *ap, char *out, u32 cap);
+int        lx_fs_exe_rewrite(char *ap, u64 cap);
 static u32 proc_fdlink_(const char *s, u32 *pid, u32 *fdn);
 
 /* proc 虚拟目录 node 区段（定义在后面的 procfs 段；dirfd_base_ 先用）。 */
@@ -1287,6 +1330,7 @@ static int get_user_path_(u64 upath, char *buf, u64 cap)
 
 /* dirfd + 用户路径 → 内核规范化的绝对路径（ap，不带前导 '/'）。
  * 绝对路径直接规范之；相对路径拼到 dirfd_base_ 上（不是 cwd）。 */
+/* 把用户给的路径变成"规范化 + 相对当前 cwd"的形式（不带前导 '/'）。 */
 static int at_path_(u64 dirfd, u64 upath, char *ap, u64 cap)
 {
     char path[FS_NAME];
@@ -2496,6 +2540,7 @@ static void proc_u32_(u32 v, char *out)
     out[n] = '\0';
 }
 
+
 static u64 fs_openat(u64 dirfd, u64 upath, u64 flags)
 {
     char ap[FS_NAME] = {0};
@@ -2505,6 +2550,10 @@ static u64 fs_openat(u64 dirfd, u64 upath, u64 flags)
 
     {
         int rc = at_path_(dirfd, upath, ap, (u64)sizeof ap);
+
+        if (rc == 0) {
+            (void)lx_fs_exe_rewrite(ap, (u64)sizeof ap);
+        }
 
         if (rc != 0) {
             return (u64)0 - (u64)(-rc);
@@ -2742,7 +2791,7 @@ static u64 fs_openat(u64 dirfd, u64 upath, u64 flags)
             (void)LOS_FsClose((INT32)vfd);
             return (u64)0 - 24ull;
         }
-        if ((u32)vfd < (u32)OS_MAX_FILES) {
+        if ((u32)vfd < (u32)OS_MAX_FILES && vpath_init_() != 0) {
             (void)os_str_cpy(g_vpath[vfd], vpath, (u32)LOS_FS_PATH_MAX);
         }
         fd_set(fd, (u64)vfd, (u32)vfs_is_dir_(vpath), LX_FD_VFS, flags);
@@ -3360,7 +3409,7 @@ void lx_fs_release_vfs(LxFile *f)
         }
     } else {
         (void)LOS_FsClose((INT32)f->node);
-        if (f->node < (u64)OS_MAX_FILES) {
+        if (f->node < (u64)OS_MAX_FILES && g_vpath != (char (*)[LOS_FS_PATH_MAX])0) {
             g_vpath[(u32)f->node][0] = '\0';
         }
     }
@@ -3491,6 +3540,7 @@ u64 lx_fs_fstat(u64 fd, u64 ustat)
             u32 ino = (u32)f->node + 2u;
 
             if ((u32)f->node < (u32)OS_MAX_FILES &&
+                g_vpath != (char (*)[LOS_FS_PATH_MAX])0 &&
                 g_vpath[(u32)f->node][0] != '\0') {
                 ino = ino_hash_(g_vpath[(u32)f->node]);
             }
@@ -3577,6 +3627,10 @@ u64 lx_fs_statat(u64 dirfd, u64 upath, u64 ustat, u64 flags)
     {
         int rc = at_path_(dirfd, upath, ap, (u64)sizeof ap);
 
+        if (rc == 0) {
+            (void)lx_fs_exe_rewrite(ap, (u64)sizeof ap);
+        }
+
         if (rc != 0) {
             return (u64)0 - (u64)(-rc);
         }
@@ -3639,6 +3693,30 @@ u64 lx_fs_statat(u64 dirfd, u64 upath, u64 ustat, u64 flags)
         }
         return (u64)0 - LX_ENOENT;
     }
+    /* /dev 下的字符设备：注册表里有的路径必须能 stat 成字符设备。
+     * 以前只有 open 能过，stat/access 回 ENOENT —— busybox 的 `cmd &`
+     * 要去开 /dev/null，先 stat 就失败，报 "No error information"。 */
+    {
+        u64 dev = dev_node_(s);
+
+        if (dev != 0ull && dev != (u64)LX_DEV_PTMX) {
+            u64 rdev = 0x100ull + dev;
+
+            if (seq_(s, "dev/null") == 1) { rdev = 0x103ull; }
+            else if (seq_(s, "dev/zero") == 1) { rdev = 0x105ull; }
+            else if (seq_(s, "dev/full") == 1) { rdev = 0x107ull; }
+            else if (seq_(s, "dev/random") == 1) { rdev = 0x108ull; }
+            else if (seq_(s, "dev/urandom") == 1) { rdev = 0x109ull; }
+            if (fill_stat(ustat, (u32)dev, 0ull, 0020666u) != 0) {
+                return (u64)0 - LX_EFAULT;
+            }
+            if (lx_user_ok(ustat + 40ull, 8ull, C6OS_PROT_W) == 0) {
+                return (u64)0 - LX_EFAULT;
+            }
+            *(u64 *)(ustat + 40ull) = rdev;
+            return 0ull;
+        }
+    }
 #if C6OS_VFS
     /* B8：挂载点（/tmp 的 ramfs、/data 的 fatfs）必须能被 stat 看见。
      * 以前只查 initramfs 的扁平表，挂载点下的文件一律 ENOENT。 */
@@ -3681,9 +3759,13 @@ u64 lx_fs_access(u64 upath, u64 mode)
     if (rc != 0) {
         return (u64)0 - (u64)(-rc);
     }
+    (void)lx_fs_exe_rewrite(ap, (u64)sizeof ap);
     s = ap;
     if (s[0] == '\0') {
         return 0ull;                       /* 根目录 */
+    }
+    if (dev_node_(s) != 0ull) {
+        return 0ull;                       /* /dev 下的设备：存在且可访问 */
     }
 #if C6OS_VFS
     if (vfs_owns_(s) != 0) {
@@ -3714,7 +3796,9 @@ u64 lx_fs_faccessat(u64 dirfd, u64 upath, u64 mode, u64 flags)
     (void)flags;
     rc = at_path_(dirfd, upath, ap, (u64)sizeof ap);
     if (rc != 0) { return (u64)0 - (u64)(-rc); }
+    (void)lx_fs_exe_rewrite(ap, (u64)sizeof ap);
     if (ap[0] == '\0') { return 0ull; }
+    if (dev_node_(ap) != 0ull) { return 0ull; }
 #if C6OS_VFS
     {
     char ab[LOS_FS_PATH_MAX] = {0};
@@ -3856,7 +3940,25 @@ u64 lx_fs_renameat(u64 odirfd, u64 oldpath, u64 ndirfd, u64 newpath)
         return (u64)0 - (u64)(-rc);
     }
 #if C6OS_VFS
-    return vfs_errno_(LOS_FsRename((const CHAR *)from, (const CHAR *)to));
+    {
+        u64 r = vfs_errno_(LOS_FsRename((const CHAR *)from, (const CHAR *)to));
+
+        if ((i64)r == (i64)(0u - (u64)LX_EEXIST)) {
+            /* POSIX：rename 必须原地覆盖已存在的目标文件。底层 VFS 直接回
+             * EEXIST —— Chrome 的 ImportantFileWriter 用
+             * 写临时文件 + rename 做原子写（Local State / Preferences /
+             * LevelDB MANIFEST），失败会让它一直重试甚至放弃写配置。
+             * 目标是目录时仍按底层结果返回。 */
+            LosFsStat st = {0};
+
+            if (LOS_FsStat((const CHAR *)to, &st) != 0 ||
+                (u64)st.type != (u64)LOS_FS_TYPE_DIR) {
+                (void)LOS_FsUnlink((const CHAR *)to);
+                r = vfs_errno_(LOS_FsRename((const CHAR *)from, (const CHAR *)to));
+            }
+        }
+        return r;
+    }
 #else
     (void)from; (void)to;
     return (u64)0 - LX_EROFS;
@@ -4627,6 +4729,68 @@ static u32 put_num_(char *out, u32 o, u32 cap, u32 v)
     return o;
 }
 
+/* /proc/self/exe、/proc/<pid>/exe：目标是进程的真实可执行文件路径。
+ * Chrome 的 zygote/子进程执行 execvp("/proc/self/exe") 重新拉起自己，
+ * 也会 readlink 取路径；缺失时 LaunchProcess 直接 failed to execvp。
+ * 返回目标长度，0 = 不是 exe 链接。 */
+static u32 proc_exe_target_(const char *ap, char *out, u32 cap)
+{
+    const char *q;
+    const char *r;
+    u32 pid;
+
+    /* 允许绝对路径（execve 传进来的是 "/proc/self/exe"，而 at_path_ 的输出
+     * 是去掉前导 '/' 的相对形式）—— 两种都要认。 */
+    while (ap[0] == '/') {
+        ap++;
+    }
+    q = proc_pfx_(ap, "proc/");
+    if (q == (const char *)0) {
+        return 0u;
+    }
+    r = proc_pfx_(q, "self");
+    if (r != (const char *)0 && r[0] == '/') {
+        pid = lx_proc_tid();
+        q = r + 1;
+    } else {
+        q = proc_dec_(q, &pid);
+        if (q == (const char *)0 || q[0] != '/') {
+            return 0u;
+        }
+        q++;
+    }
+    r = proc_pfx_(q, "exe");
+    if (r == (const char *)0) {
+        return 0u;
+    }
+    if (r[0] != '\0' && (r[0] != '/' || r[1] != '\0')) {
+        return 0u;
+    }
+    return (u32)lx_proc_exe_pid(pid, out, (u64)cap);
+}
+
+/* 把 "/proc/self/exe" 就地改写成真实路径：stat/open/access/execve 于是都走
+ * 普通文件逻辑（大小/权限/可执行判定全部复用现成的）。返回 1 = 改写过。 */
+int lx_fs_exe_rewrite(char *ap, u64 cap)
+{
+    char tgt[LOS_FS_PATH_MAX];
+    u32 n;
+    u32 i;
+
+    if (ap == (char *)0 || cap < 2ull) {
+        return 0;
+    }
+    n = proc_exe_target_(ap, tgt, (u32)sizeof tgt);
+    if (n == 0u || (u64)n + 1ull > cap) {
+        return 0;
+    }
+    for (i = 0u; i < n; i++) {
+        ap[i] = tgt[i];
+    }
+    ap[n] = '\0';
+    return 1;
+}
+
 /* 构造 /proc/<pid>/fd/<n> 的链接目标（Linux 语义）：
  *   普通文件/设备 → 绝对路径；pipe/socket → "pipe:[N]"/"socket:[N]"；
  *   eventfd 等 → "anon_inode:[...]"。返回目标长度，0 = 不是 fd 链接。 */
@@ -4735,6 +4899,29 @@ u64 lx_fs_readlinkat(u64 dirfd, u64 upath, u64 ubuf, u64 bufsiz)
     if (at_path_(dirfd, upath, ap, (u64)sizeof ap) != 0) {
         return (u64)0 - LX_ENAMETOOLONG;
     }
+    /* /proc/self/exe、/proc/<pid>/exe */
+    {
+        char tgt[LOS_FS_PATH_MAX];
+        u32 tn = proc_exe_target_(ap, tgt, (u32)sizeof tgt);
+
+        if (tn != 0u) {
+            u64 kk;
+
+            if ((u64)tn > bufsiz) {
+                tn = (u32)bufsiz;
+            }
+            if (tn == 0u) {
+                return 0ull;
+            }
+            if (lx_user_ok(ubuf, (u64)tn, C6OS_PROT_W) == 0) {
+                return (u64)0 - LX_EFAULT;
+            }
+            for (kk = 0ull; kk < (u64)tn; kk++) {
+                *(u8 *)(ubuf + kk) = (u8)tgt[kk];
+            }
+            return (u64)tn;
+        }
+    }
     /* /proc/<pid>/fd/<n>：procfs 的只读虚拟符号链接（Crashpad 枚举 fd 时
      * 对每一项 readlink；以前这里走 fs_find_raw 直接 ENOENT）。 */
     {
@@ -4767,8 +4954,37 @@ u64 lx_fs_readlinkat(u64 dirfd, u64 upath, u64 ubuf, u64 bufsiz)
             }
         }
     }
+#if C6OS_VFS
+    if (vfs_owns_(ap) != 0) {
+        /* 运行时新建的目录/文件在 VFS 里（/tmp 这类挂载点），不在 cpio 的
+         * 静态节点数组里 —— 以前这里直接 fs_find_raw 找不到就回 ENOENT，
+         * 而 Linux 对"存在但不是符号链接"的路径必须回 EINVAL。Chrome 的
+         * realpath()/MakeAbsoluteFilePath() 正是拿 EINVAL 当"不是链接，
+         * 正常"：回 ENOENT 会让它认为 --user-data-dir 不存在，于是弹
+         * "Failed To Create Data Directory" 并退回 ~/.config。 */
+        char vp[LOS_FS_PATH_MAX] = {0};
+        LosFsStat st = {0};
+
+        vp[0] = '/';
+        (void)os_str_cpy(vp + 1, ap, (u32)(LOS_FS_PATH_MAX - 1));
+        if (LOS_FsStat((const CHAR *)vp, &st) != 0) {
+            return (u64)0 - LX_ENOENT;
+        }
+        return (u64)0 - LX_EINVAL;
+    }
+#endif
     i = fs_find_raw(ap);
     if (i < 0) {
+        {
+            int j = node_find_rw_(ap);       /* 运行时新建的普通节点 */
+
+            if (j >= 0) {
+                m = (u64)g_node[(u32)j].mode;
+                if ((m & 0170000ull) != 0120000ull) {
+                    return (u64)0 - LX_EINVAL;
+                }
+            }
+        }
         return (u64)0 - LX_ENOENT;
     }
     m = (u64)g_node[(u32)i].mode;

@@ -163,6 +163,7 @@
 #define LX_SYS_madvise       28
 #define LX_SYS_prctl        157
 #define LX_SYS_sched_getaffinity 204
+#define LX_SYS_sched_setaffinity 203
 #define LX_SYS_rt_sigreturn   15
 #define LX_SYS_kill           62
 #define LX_SYS_tgkill         234
@@ -387,6 +388,7 @@
 #define LX_ESRCH   3
 #define LX_E2BIG   7
 #define LX_EINTR   4
+#define LX_ETIMEDOUT 110
 #define LX_ENOTDIR 20
 #define LX_ENAMETOOLONG 36
 #define LX_EISDIR  21
