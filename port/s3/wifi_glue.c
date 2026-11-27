@@ -2898,6 +2898,10 @@ __attribute__((section(".flash.text")))
 void s3_wifi_isr_poll(void)
 {
     int i;
+    /* §1901 实验记录：在每次 isr_poll 里把 `g_ic+116` 写成 1、
+     * 再写 `g_cnxMgr+0xf3e`，真板日志从 830 行掉到 **209 行** ✗
+     * ⇒ `g_ic+116` 在别处是**被当指针用**的（写死 1 会崩），
+     * 不是单纯的状态标志。默认不做。 */
 #ifdef S3_PP_WAITQ
     /* §1796 ★★★ ppTask 从不被调度 ⇒ pp 队列满（真板 `pp task q full` 刷屏、
      * `ioctl: failed to post WiFi task`）⇒ 连接流程走不动。
@@ -5879,7 +5883,13 @@ void s3_connect_prep(void)
     extern unsigned char g_wifi_nvs[];
     u32 nv = *(volatile u32 *)(void *)g_wifi_nvs;
 
-    *(volatile u32 *)(void *)((u8 *)g_ic + 116u) = 1u;   /* 非零即可 */
+    /* §1902 ★★★★★ **`g_ic+116` 是 vif 指针，不是标志位！**
+     * §1901 写 1 直接把机器打崩（830→209 行）⇒ 别处把它当指针解引用。
+     * 库的 `cnx_sta_connect_cmd`/`cnx_connect_next_ap` 第一关就是
+     * "`vif != NULL`"，我们这个端口**从来没建过 vif** ⇒ 连接命令永远早退。
+     * 照 §1544 给 `g_ic+16` 用的同一招：拿 `g_ic+0x130`（ic 结构尾部那段
+     * 自己的 256 字节区）当假 vif，自引用来过非空检查。 */
+    *(volatile u32 *)(void *)((u8 *)g_ic + 116u) = (u32)(void *)((u8 *)g_ic + 0x130u);
     *(volatile u8 *)&g_mesh_is_root = 0u;
     *(volatile u8 *)&g_mesh_self_organized = 1u;         /* 必须非零 */
     if (nv != 0u && *(volatile u32 *)(void *)(nv + 4u) == 0u) {
