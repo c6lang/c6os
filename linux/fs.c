@@ -2746,6 +2746,15 @@ static u64 fs_openat(u64 dirfd, u64 upath, u64 flags)
 u64 lx_fs_openat(u64 dirfd, u64 upath, u64 flags, u64 mode)
 {
     (void)mode;
+    /* O_TMPFILE = O_DIRECTORY(0x10000) | 0x400000 = 0x410000。内核没实现它，
+     * 必须明确拒绝：否则 open("/tmp/chrome", O_TMPFILE|O_RDWR) 会因为
+     * “目标是目录”而“成功”，Chromium 的 CreateTemporaryFileInDir 就会以为
+     * O_TMPFILE 可用，紧接着 linkat 失败 → PathIsWritable() 返回 false →
+     * 报 “Failed To Create Data Directory”。Linux 上不支持时返回
+     * EOPNOTSUPP，它会自动回退到 mkstemp。 */
+    if ((flags & 0x410000ull) == 0x410000ull) {
+        return (u64)0 - LX_EOPNOTSUPP;
+    }
     return fs_openat(dirfd, upath, flags);
 }
 
