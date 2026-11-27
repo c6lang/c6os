@@ -4085,6 +4085,22 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
         s3_ets_printf("[do] ok\n");
         ic_enable_rx();
         s3_ets_printf("[rx] ok\n");
+#ifdef S3_IDF_ONLY_REGS
+        /* §1928 ★★★★★ 4 KB 寄存器 diff（0x60033000..0x60033FFF，IDF 扫描中
+         * vs 我们跑完 demo）里，**只有 IDF 非零、我们为 0** 的只有 5 个：
+         *   0x60033108 = 0x87800000
+         *   0x6003310C = 0x87800000
+         *   0x60033418 = 0x11111110
+         *   0x60033810 = 0x003fffc0
+         *   0x60033D84 = 0x00000020
+         * 这里照着 IDF 写一遍，看帧会不会开始进 MAC。 */
+        *(volatile u32 *)0x60033108u = 0x87800000u;
+        *(volatile u32 *)0x6003310Cu = 0x87800000u;
+        *(volatile u32 *)0x60033418u = 0x11111110u;
+        *(volatile u32 *)0x60033810u = 0x003fffc0u;
+        *(volatile u32 *)0x60033D84u = 0x00000020u;
+        s3_ets_printf("[snif] IDF-only regs forced\n");
+#endif
 #ifdef S3_SNIFFER
         /* §1782 **混杂/嗅探模式**：MAC 打开"收所有帧"的位（0x600330e4），
          * 用来判定"到底有没有帧到 MAC"（真板 ev 恒 0）。 */
