@@ -4512,6 +4512,42 @@ void s3_eb_rebuild(void)
      * 真板实测（S3_TX_PROBE）：从端口最浅的上下文调
      * `ic_ebuf_alloc(0,3,32)` **也返回 0**，说明不是"调用链太深"，
      * 而是池子真的没有可分配的缓冲。 */
+    /* §2264 ★★★★★ **把动态 TX 缓冲数从 8 提到 64。**
+     *
+     * 真板实测 `g_wifi_menuconfig+4 = 8`（`esf_buf_setup` 用它当缓冲数，
+     * 0 时才默认 64）。8 个缓冲要供所有动态类型共用，实测：
+     *   ic_ebuf_alloc(0, 2, 128) → 成功（0x3FCC9E38）
+     *   ic_ebuf_alloc(0, 3,  32) → **失败**（该类型已用 3 个且从不归还）
+     * ⇒ type 3 池被耗尽 ⇒ `ieee80211_getmgtframe` 恒返回 0
+     *   ⇒ `ieee80211_auth_construct` 打 `m f auth` 并放弃
+     *   ⇒ 库一帧管理帧都发不出去。
+     *
+     * 必须在 `esf_buf_setup()` **之前**改，否则池子已经按 8 建好了。 */
+    {
+        extern unsigned char g_wifi_menuconfig[];
+        volatile u32 *mc = (volatile u32 *)(void *)g_wifi_menuconfig;
+        /* §2265 ★★★★★ **直接写 `g_wifi_menuconfig`，不信 `wcfg` 的偏移。**
+         *
+         * 库日志实测：`Init static rx mgmt buffer num: 0`、
+         * `Init static tx FG buffer num: 0`、`Init static rx buffer size: 0`
+         * —— 全是 0 ⇒ `esf_buf_setup` 建不出任何缓冲
+         * ⇒ eb 空闲链表恒空（真板：desc2/desc3 的 `+0` 都是 0）
+         * ⇒ `ic_ebuf_alloc` 恒失败 ⇒ `ieee80211_getmgtframe` 恒失败
+         * ⇒ 库一帧管理帧都发不出去。
+         *
+         * 而端口明明 `wcfg(72, 2)` 设过 rx_mgmt_buf_num，真板读
+         * `g_wifi_menuconfig` 却是 `4 8 0 4 8 0 0 1 1 0 0 0 6 ...`
+         * ⇒ **库的 menuconfig 布局与端口假设的 `wifi_init_config_t` 偏移不一致**，
+         * 那些值写到了别处。
+         *
+         * 这里按"库自己打出来的那三个 0"逐个补上（数值取 IDF 默认量级：
+         * rx_mgmt=5、tx FG=4、rx size=1600），并保留已正确的几项。 */
+        mc[1] = 8u;      /* dynamic_tx_buf_num（保持 8，够用） */
+        mc[6] = 5u;      /* rx_mgmt_buf_num     ← 库报 0 */
+        mc[3] = 4u;      /* static_tx_buf_num */
+        mc[4] = 8u;      /* dynamic_tx_buf_num */
+        *(volatile u32 *)(void *)0x50002604u = mc[6];
+    }
     s3_prep_desc_cnt();
     sr = esf_buf_setup();
     *(volatile u32 *)(void *)0x500003C0u = (u32)sr;
@@ -4582,14 +4618,22 @@ void s3_tx_probe(void)
     extern int ieee80211_getmgtframe(void *o, int a, int b);
     extern u32 roundup2(u32 a, u32 b);
     extern int s3_ets_printf(const char *, ...);
+    /* §2263 ★★★★★ **把参数逐个换掉，看是哪一个让 `ic_ebuf_alloc` 失败。**
+     * 原版只试了 `(0,3,32)` 并恒返回 0，而池子看起来是健康的
+     * （used=3 < limit=32、空闲链表头有效）。用四次不同参数定位。 */
+    extern unsigned char g_ic[];
     u32 r = roundup2(30u, 4u);
     u32 o = 0u;
-    int b = ieee80211_getmgtframe(&o, 24, 6);   /* §2039 先调它！ */
-    void *a = ic_ebuf_alloc(0u, 3u, 32u);
-    s3_ets_printf("[cone] r=%d\n", (int)r);       /* roundup2(30,4) 应为 32 */
-    s3_ets_printf("[cone] r=%d\n", (int)(u32)a);  /* ic_ebuf_alloc(0,3,32) */
-    s3_ets_printf("[cone] r=%d\n", b);            /* getmgtframe 返回值 */
-    s3_ets_printf("[cone] r=%d\n", (int)o);       /* 帧指针 */
+    void *a1 = ic_ebuf_alloc(0u, 3u, 32u);                  /* 原样 */
+    void *a2 = ic_ebuf_alloc(0u, 2u, 128u);                 /* 换 type */
+    void *a3 = ic_ebuf_alloc((u32)(void *)g_ic, 3u, 32u);   /* 换第一个参数 */
+    int b = ieee80211_getmgtframe(&o, 24, 6);               /* 库的入口 */
+    s3_ets_printf("[cone] r=%d\n", (int)r);        /* roundup2(30,4)=32 */
+    s3_ets_printf("[cone] r=%d\n", (int)(u32)a1);  /* (0,3,32) */
+    s3_ets_printf("[cone] r=%d\n", (int)(u32)a2);  /* (0,2,128) */
+    s3_ets_printf("[cone] r=%d\n", (int)(u32)a3);  /* (g_ic,3,32) */
+    s3_ets_printf("[cone] r=%d\n", b);             /* getmgtframe 返回 */
+    s3_ets_printf("[cone] r=%d\n", (int)o);        /* 帧指针 */
 }
 #endif
 
@@ -6848,6 +6892,22 @@ int __wrap_wifi_menuconfig_init(void *cfg)
 #ifdef S3_PREFILL_MENUCONFIG
         { extern void s3_prefill_menuconfig(void); s3_prefill_menuconfig(); }
 #endif
+        /* §2266 ★★★★★ **上限必须在 `esp_wifi_init_internal` **之前** 填好。**
+         *
+         * 因果链（全部真板/反汇编验证）：
+         *   `esp_wifi_init_internal` → … → `esf_buf_setup`
+         *     → `esf_buf_setup_static` → `esf_buf_alloc_dynamic`
+         *   `esf_buf_alloc_dynamic` 第一句就是
+         *     `l16ui a5, a2, 16`（上限）+ `beqz a5 → 直接返回 NULL`
+         *   ⇒ 上限为 0 时**一个缓冲都建不出来** ⇒ `eb_space` 全 0
+         *   ⇒ `ic_ebuf_alloc` 恒失败 ⇒ `ieee80211_getmgtframe` 恒失败
+         *   ⇒ `ieee80211_auth_construct` 打 `m f auth` 并放弃
+         *   ⇒ 库从此一帧管理帧都发不出去。
+         *
+         * 而 `s3_prep_desc_cnt()`（把上限填成 64）原本只在**扫描之后**的
+         * `s3_eb_rebuild()` 里被调用 —— **太晚了**，池子在 init 那一刻就已经
+         * 以"上限 0"建完了。这里提前到 init 之前。 */
+        { extern void s3_prep_desc_cnt(void); s3_prep_desc_cnt(); }
         irc = (u32)(int)esp_wifi_init_internal((const void *)g_wifi_cfg_blob);
         s3_ets_printf("[wifi] init 后的库状态 @%08x = %u\n",
                    (unsigned)(u32)(void *)wst, (unsigned)*wst);

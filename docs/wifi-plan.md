@@ -47305,3 +47305,71 @@ desc4: used=0 limit=64
 **⇒ 第 3 条其实是当前最有希望的路：**库的 eb 布局我们已经完全掌握
 （§2133 等已逐字段验证），而 AUTH 帧的构造也已经验证正确。
 缺的只是"用一个我们自己分配的 eb 去替换库分配的 eb"。**
+
+---
+
+## §2263 ★★★★★ 参数隔离实验：**不是参数问题，是 type 3 池空**
+
+**把端口的 `s3_tx_probe` 扩成四次不同参数：**
+
+```
+[cone] r=32           ← roundup2(30,4) 正确
+[cone] r=0            ← ic_ebuf_alloc(0, 3, 32)      **失败**
+[cone] r=1070384888   ← ic_ebuf_alloc(0, 2, 128)     **成功！(0x3FCC9E38)**
+[cone] r=0            ← ic_ebuf_alloc(g_ic, 3, 32)   **失败**
+[cone] r=0            ← ieee80211_getmgtframe
+```
+
+**⇒ 第一个参数（`ic`）无关、size 无关，**是 type 3 这个池子分配不出来**，
+而 type 2 能成功。**
+
+## §2264 ★★★★★ 真正的原因：eb 空闲链表**是空的**
+
+**直接读描述符的 `+0`（空闲链表头）：**
+
+```
+desc2: used=0 limit=64 free=00000000
+desc3: used=0 limit=32 free=00000000
+```
+
+**⇒ 两个池的空闲链表**都是 0** —— 也就是说**池子里根本没有任何缓冲**，
+不是"用完了"，而是"从来没建出来"。**
+
+**而库自己打的日志也印证：**
+
+```
+[v3]wifi|Init static rx mgmt buffer num: 0
+[v3]wifi|Init static tx FG buffer num: 0
+[v3]wifi|Init static rx buffer size: 0
+[v3]wifi|Init static rx buffer num: 0
+```
+
+## §2265 反汇编出的完整因果链
+
+```
+esf_buf_setup (0x420201c0)
+  ├─ memset(eb_txdesc_space, 0, 144)
+  ├─ memset(eb_space, 0, 192)                  ← 我们读到的 eb_space 全 0
+  ├─ a14 = *(u16*)(g_wifi_menuconfig + 4)      ← 缓冲数
+  │   if (a14 == 0) a14 = 64
+  ├─ *(u16*)(g_eb_list_desc + 156) = a14       ← 真板实测 = 8 ✓
+  └─ esf_buf_setup_static (0x420200ac)
+       └─ esf_buf_alloc_dynamic (0x403832a0)
+            l16ui a5, a2, 16        ← **上限**
+            beqz a5 → **直接返回 NULL**
+```
+
+**⇒ 关键就在最后一句：**上限为 0 时一个缓冲都建不出来**。**
+
+**而 `s3_prep_desc_cnt()`（把上限填成 64）原本只在**扫描之后**的
+`s3_eb_rebuild()` 里被调用 —— **init 那一刻池子早就以"上限 0"建完了。**
+
+**已把它提前到 `esp_wifi_init_internal` 之前（§2266）。**
+
+**但实测 `eb_space` 仍然全 0、探针仍然 type 3 失败 ⇒ 说明还有一层：
+要么 `s3_prep_desc_cnt` 在 init 之前跑时 `g_eb_list_desc` 还没就绪，
+要么 `esf_buf_setup` 之后还有别的地方把池子清掉。**
+
+**⇒ 下一轮从这两点继续（最直接的办法：
+在 `esf_buf_setup` 返回后立刻读 `eb_space` 和 4 个描述符的 `+0/+14/+16`，
+看"建池那一刻"到底是成功还是失败）。**
