@@ -32,6 +32,9 @@ int main(void)
     int st = 0;
 
     setvbuf(stdout, (char *)0, _IONBF, 0u);
+    /* c6wl 自带的请求日志：打开后每个 Wayland 请求都会打到 stderr，
+     * 用来确认 Chrome 到底走到了哪一步（registry.bind? shm? xdg?）。 */
+    setenv("C6WL_DEBUG", "1", 1);
 
     c6wl = fork();
     if (c6wl == 0) {
