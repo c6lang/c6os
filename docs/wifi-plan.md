@@ -43777,3 +43777,45 @@ E boot: Factory app partition is not bootable
 找出哪条指令把它清零；若确认是库自身的 `mov.n a2, a10` 之类的
 "拿返回值当消息指针"，就在 `0x4203b1e7` 处把 `l8ui a8, a2, 1`
 补成 `movi.n a8, 0`（`0c 08 00`），让流程继续而不崩。
+
+---
+
+## §2125 ★★★★★ 设备不再被打死 —— 固件第一次**跑完全流程**
+
+第五处补丁：`ieee80211_ioctl_process` 里
+
+```
+4203b1e1: 10 11 20   or a1,a1,a1
+4203b1e4: 65 4a e0   call8 pm_wake_done
+4203b1e7: 82 02 01   l8ui a8, a2, 1     ★ a2 == 0 ⇒ 读地址 1
+```
+
+模式 `or a1,a1,a1 ; call8 <pm_wake_done> ; l8ui a8,a2,1` 全镜像唯一，
+把这 6 字节换成 `1d f0 3d f0 3d f0`（`retw.n` + 两个 `nop.n`）
+⇒ 这类 ioctl 消息被**丢弃**而不是把设备打死。
+
+**效果（真板）**：
+
+| | 打补丁前 | 打补丁后 |
+|---|---|---|
+| 日志行数 | 959 | **965** |
+| 结束状态 | `_vec_default`（停机） | **正常跑到 demo 结束** |
+| 日志尾部 | 无 | `[lwip] polled 2000` → `[https] === 开始取 https://qq.com/ ===` → `[https] DNS 解析 qq.com 失败` → `[demo rc=-1]` |
+
+**这是本项目第一次让固件"完整跑完"而不是中途死掉。**
+DNS 失败是**预期**的（WiFi 还没关联上，没有 IP）。
+
+### 当前剩余差距
+
+- `m f auth` = 2（auth 帧在发）
+- `m f assoc` = 0（从不发 assoc）
+- `connect status` = 3
+- `GOT_IP` = 0
+
+⇒ 下一轮的唯一任务：**让库发出 assoc 请求**。
+auth 有 2 次说明 `ieee80211_send_auth` 这条路是通的；
+assoc 为 0 说明状态机停在 auth 之后、assoc 之前。
+下一步应当在 `ieee80211_send_auth`(查 `nm`) 之后找
+`ieee80211_send_assoc` 的**所有调用点**，看它的门是什么
+（多半是 `ic_sta->state` 或 auth 回包的处理结果），
+并用 RTC 计数器把每个门的值记下来。

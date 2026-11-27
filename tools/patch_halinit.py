@@ -130,6 +130,39 @@ else:
     print("patch_halinit: pm_wake_done pattern not unique (%d)" % len(_hits), file=sys.stderr)
     sys.exit(1)
 
+# §2125 ★★★★★ 第五处补丁：`ieee80211_ioctl_process` 的
+# `call8 pm_wake_done` + `l8ui a8, a2, 1` 直接**提前返回**。
+#
+# 真板现场（每轮都能稳定复现）：
+#   EXCCAUSE = 0（非法指令/停机）  EXCVADDR = 0x00000001
+#   EPC = 0x4203b1e7               PC 最终停在 `_vec_default`
+# 反汇编（字节已按小端还原）：
+#   4203b1e1: 10 11 20   or a1,a1,a1
+#   4203b1e4: 65 4a e0   call8 pm_wake_done
+#   4203b1e7: 82 02 01   l8ui a8, a2, 1      ★ a2 此时是 0 ⇒ 读地址 1
+#
+# 入口处的 `bnez.n a2` 已保证进来时 a2 != 0，NULL 分支也已被上面的补丁
+# 改成"直接 ret 0"，所以这里 a2 变 0 只能是库里别处把消息指针当返回值用了。
+# 与其继续追库的赋值链，直接把这 6 字节换成
+#   1d f0   retw.n        ← 立刻正常返回到调用者（栈帧由 entry 建好）
+#   3d f0   nop.n         ← 填充，永不执行
+#   3d f0   nop.n
+# 效果：这类 ioctl 消息被**丢弃**，而不是把整个设备打死。
+# 模式 `or a1,a1,a1 ; call8 <pm_wake_done> ; l8ui a8,a2,1` 全镜像唯一（已验证）。
+_iop = _re.compile(rb"\x10\x11\x20...\x82\x02\x01", _re.S)
+_ih = list(_iop.finditer(bytes(data)))
+if len(_ih) == 1:
+    _p2 = _ih[0].start()
+    _r6 = bytes.fromhex("1df03df03df0")
+    assert len(_r6) == 6
+    data[_p2 + 3:_p2 + 9] = _r6
+    print("patch_halinit: ioctl call8+null-deref -> retw @ %#x" % (_p2 + 3))
+elif len(_ih) == 0:
+    print("patch_halinit: ioctl call8+null-deref pattern not found", file=sys.stderr)
+else:
+    print("patch_halinit: ioctl pattern not unique (%d)" % len(_ih), file=sys.stderr)
+    sys.exit(1)
+
 # 补丁改了 3 字节镜像数据，必须重算 IDF 校验和字节和末尾的 SHA-256，
 # 否则严格校验的 IDF 二级 bootloader 会拒绝启动（E: Checksum failed）。
 # 镜像布局（tools/mkimg.py）：段数据... + 1 字节 XOR 校验和 + 32 字节 SHA-256，
