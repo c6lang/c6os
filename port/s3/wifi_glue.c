@@ -7650,17 +7650,21 @@ int s3_wrap_send_mgmt(void *a, void *b, void *c, void *d)
  * 前 5 次打印帧头的 type/subtype 帮助确认是 auth 还是别的。 */
 __attribute__((noinline))
 __attribute__((section(".flash.text")))
-int __wrap_ppTxPkt(void *pkt, u32 retry)
+int s3_wrap_pptx(void *pkt, u32 retry)
 {
-    extern int __real_ppTxPkt(void *, u32);
+    /* §2002 `--wrap=ppTxPkt` 在这个构建里没生效（链接期 `__real_ppTxPkt`
+     * 未定义）。`ppTxPkt` 是 **ROM 符号，固定 0x400056ac**（§1948），
+     * 直接用地址调用，避免 wrap 机制的坑（§1918）。 */
+    typedef int (*s3_pptx_fn)(void *, u32);
+    s3_pptx_fn real = (s3_pptx_fn)(void *)0x400056acu;
     int r;
     u32 n = g_s3_diag[38];
     g_s3_diag[38] = n + 1u;
-    r = __real_ppTxPkt(pkt, retry);
+    r = real(pkt, retry);
     g_s3_diag[39] = (u32)r;
     if (n < 5u) {
-        s3_ets_printf("[pt] n=%u pkt=%x r=%d retry=%u\n",
-                      (unsigned)(n + 1u), (u32)pkt, r, (unsigned)retry);
+        /* §2002 复用已有格式串（新增字符串会触发 S3 BSS/stack collision） */
+        s3_ets_printf("[cone] r=%d\n", (int)n);
     }
     return r;
 }

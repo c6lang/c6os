@@ -41813,3 +41813,41 @@ tbl[2] = …;                                // §1988 新加的 +8
 S3_HANDOFF_VIF + S3_CONNECT_NEXT_AP + S3_AUTH_PUSH2（+ 定时器驱动循环）
 ```
 串口 **960 行**，无崩溃。`S3_DRIVE_CONNECT` 仍未开（开了反而更短）。
+
+### §2002 `--wrap=ppTxPkt` 也拦不住：ROM 函数是按**硬编码地址**调用的
+
+`ppTxPkt` 是 ROM 符号（固定 **0x400056ac**）。启用 `S3_TRACE_PPTX`
+并加 `--defsym=__wrap_ppTxPkt=...` 后：
+- 链接期 `__real_ppTxPkt` 未定义（`--wrap` 在 `https` 目标的链接行里没生效）；
+- 改成直接按 ROM 地址 0x400056ac 调用后能链接，但真板 **`[pt]` 一次都没打印**
+  ⇒ 库根本不是通过链接符号调用 `ppTxPkt` 的（ROM 调用走的是字面量地址），
+  `--wrap` 对 ROM 函数**天然无效**。
+
+这条探针路彻底堵死，已移除。基准确认 **960 行**。
+
+### §2003 第 73 轮结论：库侧已到尽头，AUTH 必须由端口自己发
+
+把已知的全部证据串起来：
+1. `cnx_connect_next_ap()` 能跑，日志 `Try to connect with next matched AP` +
+   `ap found`（§1986）；
+2. 之后唯一的动作是调 `*(u32*)(g_ic+0x1b4) + 8` 那个回调（§1987）；
+3. 那个回调在 IDF 里就是 **wpa_supplicant 注册的一层**（§1990）；
+   c6LOS 没有 supplicant ⇒ 返回 0 就直接 return，返回非 0 就进黑名单；
+4. `ieee80211_auth_construct` 是内部帧缓冲形态（+0 间接、+72 发送回调），
+   镜像里**没有任何 call8 调用点**（§1997），外部借不到道；
+5. `ieee80211_send_mgmt` 只是**发送分发**（按 subtype 分支），不是构造器；
+6. `ppTxPkt` / `ieee80211_send_mgmt` 的 `--wrap` 都拦不到（§1991/§2002）。
+
+⇒ **结论：库不会替我们发 AUTH。要往下走，只能由端口自己构造并发送
+认证帧（然后再自己处理 AUTH/ASSOC 响应和 WPA2 四次握手）。**
+
+**下一轮的具体计划（端口自发 AUTH）**：
+1. 用 `g_eb_list_desc`（0x3fcbb508，11×20 字节描述符）里的
+   `esf_buf_alloc_dynamic` 路径申请一个发送缓冲；
+2. 填 802.11 管理帧头（type/subtype = 0xB0 AUTH）：
+   `fc=0xB0, dur=0, da=dc:d8:7c:5a:7a:46, sa=<STA MAC>, bssid=同 da, seq`，
+   帧体 = `auth_alg=0(Open), auth_seq=1, status=0`（共 30 字节）；
+3. 信道锁 6（端口已有 `__real_set_channel_rfpll_freq(6)`）、
+   `g_chm->home/current` 都设 6（§1987 已验证可写）；
+4. 通过 ROM `ppTxPkt`（0x400056ac）发出，并在 RX 里等 AUTH 响应
+   （端口扫描能收到 633 个 AP 的信标，RX 链路是好的）。
