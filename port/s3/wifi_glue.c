@@ -4549,6 +4549,20 @@ void s3_eb_rebuild(void)
         *(volatile u32 *)(void *)0x50002604u = mc[6];
     }
     s3_prep_desc_cnt();
+    /* §2270 **调用前**快照（放到 0x50002800），与调用后的 §2267 对比，
+     * 定位 `desc+16` 是在哪一刻被清零的。 */
+    {
+        extern unsigned char g_eb_list_desc[];
+        volatile u8 *d = (volatile u8 *)(void *)g_eb_list_desc;
+        volatile u32 *q = (volatile u32 *)(void *)0x50002800u;
+        u32 k;
+        q[0] = 0xA5A5u;
+        for (k = 0u; k < 4u; k++) {
+            q[1u + k * 3u] = *(volatile u32 *)(void *)(d + k * 20u);
+            q[2u + k * 3u] = (u32)*(volatile u16 *)(void *)(d + k * 20u + 14u);
+            q[3u + k * 3u] = (u32)*(volatile u16 *)(void *)(d + k * 20u + 16u);
+        }
+    }
     sr = esf_buf_setup();
     *(volatile u32 *)(void *)0x500003C0u = (u32)sr;
     /* §2267 ★ 建池"那一刻"的现场：返回值、4 个描述符的 (free, used, limit)、

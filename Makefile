@@ -3319,6 +3319,9 @@ WIFI_WRAP += -Wl,--wrap=sta_recv_mgmt
 ifneq ($(findstring -DS3_WRAP_GETMGT,$(S3_CDEFS)),)
 WIFI_WRAP += -Wl,--wrap=ieee80211_getmgtframe
 endif
+# §2271 试过 --wrap=esf_buf_setup，但**库内部调用拦不到**
+# （闭源库是静态归档，同目标文件内部符号不走 --wrap）。
+# WIFI_WRAP += -Wl,--wrap=esf_buf_setup
 endif
 # S3_FLASH_AUTO_MAP：镜像里有 IROM 段（闭源库代码在 flash 里）时必须打开 ——
 # 没有二级 bootloader 时没人配置 I-cache 的模式，取指会拿到 IllegalInstruction
