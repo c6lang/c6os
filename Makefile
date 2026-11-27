@@ -3298,7 +3298,7 @@ WIFI_DIR    := build/wifi
 S3_WIFI_MAIN ?= tests/t_s3_wifi3.c6
 # --wrap 让 wifi_glue.c 里的 __wrap_* 计数生效（init 走到哪一步一眼可见）
 WIFI_WRAP := -Wl,--wrap=wifi_menuconfig_init -Wl,--wrap=misc_nvs_init \
-             -Wl,--wrap=ic_create_wifi_task -Wl,--wrap=ic_init -Wl,--wrap=ieee80211_sta_connect -Wl,--wrap=current_task_is_wifi_task -Wl,--wrap=ieee80211_ioctl_init \
+             -Wl,--wrap=ic_create_wifi_task -Wl,--wrap=ic_init -Wl,--wrap=ieee80211_sta_connect -Wl,--wrap=current_task_is_wifi_task -Wl,--wrap=cnx_auth_timeout -Wl,--wrap=cnx_auth_timeout_process -Wl,--wrap=ieee80211_ioctl_init \
              -Wl,--wrap=pp_create_task -Wl,--wrap=pp_post \
              -Wl,--wrap=wifi_init_in_caller_task \
              -Wl,--wrap=ieee80211_ioctl_process -Wl,--wrap=wifi_menuconfig_init -Wl,--wrap=wifi_scan_start_process -Wl,--wrap=ieee80211_sta_scan \

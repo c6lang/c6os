@@ -1363,7 +1363,13 @@ void s3_real_wait_ms(u32 ms)
     for (;;) {
         u32 t = s3_ccount_now();
         if ((t - t0) >= span) { break; }
-        if ((t - tp) >= 240000u) { tp = t; s3_wifi_isr_poll(); }
+        if ((t - tp) >= 240000u) {
+            tp = t;
+            s3_wifi_isr_poll();
+            /* §1885 每毫秒顺手 drain 一次 ppq==7 定时器消息（auth/assoc 超时
+             * 就是靠这条消息驱动的；ppTask 死了，只能我们自己跑）。 */
+            { extern void s3_pp_timer_drain(void); s3_pp_timer_drain(); }
+        }
     }
 }
 #endif
@@ -1706,6 +1712,64 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
     return (r == 0) ? 1 : 0;
 #endif
 }
+/* §1885 定时器消息环（RTC 0x50001400：[0]=head [1]=tail [2..9]=8 个消息指针）。 */
+__attribute__((section(".flash.text")))
+int s3_pp_timer_enqueue(u32 msg)
+{
+    volatile u32 *r = (volatile u32 *)0x50001400u;
+    u32 h = r[0];
+    u32 t = r[1];
+    /* RTC 上电是随机值，第一次用必须归一化，否则 tail 是垃圾、drain 永远清不完 */
+    if (h > 1000000u || t > 1000000u) { h = 0u; t = 0u; r[0] = 0u; r[1] = 0u; }
+    if (((h - t) & 7u) >= 7u) { return 0; }
+    r[2u + (h & 7u)] = msg;
+    r[0] = h + 1u;
+    return 1;
+}
+
+/* 锁外 drain：把环里的 ppq==7 定时器消息交给库的定时器分发器。 */
+__attribute__((section(".flash.text")))
+void s3_pp_timer_drain(void)
+{
+    extern void ieee80211_timer_do_process(void *msg);
+    volatile u32 *r = (volatile u32 *)0x50001400u;
+    u32 k = 0u;
+    r[10] = r[10] + 1u;                       /* drain 调用次数 */
+    while (r[1] != r[0] && k < 4u) {
+        u32 m = r[2u + (r[1] & 7u)];
+        r[1] = r[1] + 1u;
+        if (m != 0u) { ieee80211_timer_do_process((void *)m); }
+        k = k + 1u;
+    }
+}
+
+/* §1883 ★★★★ **cnx 状态机的 auth 步到底走没走？**
+ * 直接把两个 1 参数回调包起来计数（RTC 0x50001720）：
+ *   [0]=cnx_auth_timeout 次数  [1]=最后参数
+ *   [2]=cnx_auth_timeout_process 次数  [3]=最后消息指针
+ *   [4]=返回值记录
+ * 关联的第一步就是发 auth；这两个一次都不进，就说明 FSM 根本没到那一步。 */
+extern int __real_cnx_auth_timeout(void *arg);
+extern int __real_cnx_auth_timeout_process(void *arg);
+
+__attribute__((section(".flash.text")))
+int __wrap_cnx_auth_timeout(void *arg)
+{
+    volatile u32 *d = (volatile u32 *)0x50001720u;
+    d[0] = d[0] + 1u;
+    d[1] = (u32)(void *)arg;
+    return __real_cnx_auth_timeout(arg);
+}
+
+__attribute__((section(".flash.text")))
+int __wrap_cnx_auth_timeout_process(void *arg)
+{
+    volatile u32 *d = (volatile u32 *)0x50001440u;
+    d[0] = d[0] + 1u;
+    d[1] = (u32)(void *)arg;
+    return __real_cnx_auth_timeout_process(arg);
+}
+
 /* §1879 ppTask 入口外壳（flash）：记录进入/退出，用来判定"它到底是卡住还是退出"。 */
 __attribute__((section(".flash.text")))
 void s3_pp_task_entry(void *arg)
@@ -4181,6 +4245,8 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
             ie |= 1u;
             __asm__ __volatile__("wsr %0, intenable; rsync" : : "r"(ie));
             s3_ets_timer_dispatch();
+            /* §1885 锁外 drain：把 pp_post(7,msg) 攒下的定时器消息真正跑掉 */
+            { extern void s3_pp_timer_drain(void); s3_pp_timer_drain(); }
             { extern void s3_delay_advance(u32 ticks); s3_delay_advance(100u); }
         }
     }
@@ -5008,6 +5074,9 @@ int s3_wifi_wait_connected(int ms)
         }
 #endif
         { extern void s3_delay_advance(u32 ticks); s3_delay_advance(100u); }
+        /* §1885 等待循环里每轮 drain：ppq==7 的定时器消息（auth/assoc 超时）
+         * 由 ppTask 消费，而 ppTask 是死的 ⇒ 必须我们自己在锁外跑掉。 */
+        { extern void s3_pp_timer_drain(void); s3_pp_timer_drain(); }
 #ifdef S3_WAIT_REAL
         /* §1845 ★★★★★ **等待关联必须用真实时间。**
          * 这个循环每轮只推进 100 个虚拟 tick 并 `waited += 10`，
@@ -6534,6 +6603,33 @@ void s3_pump_events(void)
 int __wrap_pp_post(unsigned int ppq, unsigned int data)
 {
     s3_wrap_bump(7u);
+#ifdef S3_SYNC_PP_POST
+    /* §1884 ★★★★★ **ppq==7 的定时器消息同步处理（关联的关键缺口）。**
+     *
+     * 库的 `ieee80211_timer_process()` 末尾是（反汇编 0x4201738c..0x420173ae）：
+     *     a10 = _wifi_malloc(8);
+     *     *(u8 *)a10      = event;      // 11 = auth-timeout, 13 = assoc-timeout
+     *     *(u32 *)(a10+4) = arg;
+     *     callx8 __wrap_pp_post(7, a10);
+     * 这条消息**只有 ppTask 会消费**，而本端口 ppTask 是死的
+     * ⇒ `cnx_auth_timeout` 虽然被调了 1883 次（RTC 0x50001720），
+     *   真正的 `sta_auth_timeout_process` **一次都没执行**，
+     *   auth 帧从来没构造过（tx 恒为 4）。
+     *
+     * ppTask 对 ppq==7 的消息就是调 `ieee80211_timer_do_process(msg)`
+     * （ppTask 分发里 `call8 pp_timer_do_process` 那条分支），这里同步做掉。 */
+    if (ppq == 7u && data != 0u) {
+        /* §1885 ★★★★ **不能在锁里同步跑**：`ieee80211_timer_process()` 是
+         * 拿着 wifi_api_lock 调到这里来的，处理函数里再要锁就会自锁/早退
+         * （真板：同步版本日志变多但仍无 auth 帧、tx 恒 4）。
+         * 改成先入我们的环（RTC 0x50001740），由主循环在锁外 drain。 */
+        extern int s3_pp_timer_enqueue(u32 msg);
+        if (s3_pp_timer_enqueue(data) != 0) { return 0; }
+        { extern void ieee80211_timer_do_process(void *msg);
+          ieee80211_timer_do_process((void *)data); }
+        return 0;
+    }
+#endif
     /* §1670 ★★★★★ 记下库为 set_mode(0x30a) / set_config(0x30b) 投递的**真消息**。
      * 这两个消息本来由 ppTask 处理，而 ppTask 从不运行 ⇒ 模式和 STA 配置
      * 从来没生效过。拿到真指针后，我们可以在正确时机（init 之后、start 之前）

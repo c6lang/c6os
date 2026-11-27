@@ -39580,3 +39580,51 @@ ioctl 分发里，而在**另一条回调**（`g_timer_func` = `0x4037bfe8`）�
 `g_timer_func`(0x3fcef8b8) 都换成 flash 包装器，各自先记一笔 RTC
 （被调用次数 + 参数）再调真函数 —— 一次就能分清是哪条回调、哪个参数把
 `callx8` 打到 ROM 上去。当前默认构建已退回 **821 行稳定基线** ✓。
+
+### §1883 ★★★★★ **auth 超时回调一直在跑，但它的"处理"从来没执行过**
+
+给 `cnx_auth_timeout` / `cnx_auth_timeout_process` 加 `--wrap` 计数
+（RTC 0x50001720）：真板一整轮 `cnx_auth_timeout` 被调 **2203 次** ✓
+⇒ cnx 状态机确实在"等 auth 超时"，但 **auth 帧一次都发不出去**（`tx` 恒 4）。
+
+反汇编 `cnx_auth_timeout`（0x42047900）：
+
+```
+entry a1,32
+a12=0; a11=11; a10=7
+call8 __wrap_ieee80211_timer_process      ← (7, 11, 0)
+retw
+```
+
+再看库的 `ieee80211_timer_process`（0x42017338）：
+
+```
+wifi_api_lock()
+if (wifi_get_init_state() != 3) → 解锁 + return 0x3001     ← 真板状态=3 ✓ 过
+a10 = funcs[90]()                    ← _wifi_malloc(8)
+*(u8*)a10 = 11 ; *(u32*)(a10+4) = arg
+a10 = 7 ; callx8 __wrap_pp_post      ← **投进 pp 队列**
+```
+
+**这条消息只有 ppTask 会消费**，而本端口 ppTask 是死的
+⇒ 真正的 `sta_auth_timeout_process`（事件表 `g_timer_info[11] = 0x42017018`）
+**一次都没执行** ✓✓✓ —— 这就是"关联卡住"的最后一环。
+
+### §1884/§1885 ★★★★★ 定时器消息改为"截获 + 锁外 drain"（本轮的结构性进展）
+
+1. **不能在锁里同步跑**：`pp_post` 是从 `ieee80211_timer_process` 里
+   （持着 `wifi_api_lock`）调过来的，同步调 `ieee80211_timer_do_process()`
+   会自锁/早退（真板：日志从 825 涨到 839 行但 tx 仍 4）。
+2. **改成两级**：
+   - `__wrap_pp_post(7, msg)` → 压进 RTC 环 `0x50001400`
+     （[0]=head [1]=tail [2..9]=8 个消息指针；RTC 上电是随机值，第一次用必须归一化）；
+   - 主循环在**锁外** drain：`s3_pp_timer_drain()` 调
+     `ieee80211_timer_do_process(msg)`。挂在等待循环每轮
+     （`s3_wifi_wait_connected` 里，紧挨 `s3_delay_advance(100u)`）
+     —— 注意 `S3_WAIT_BLOCK` 生效时 `s3_real_wait_ms` 是不走的，
+     挂那里没用（本轮踩过）。
+3. 真板验证：环 **head=2 / tail=2**（全部消费掉了 ✓）
+   ⇒ **auth 超时处理器第一次真正执行了** ✓。
+   但 `tx` 仍然停在 4 ✗ —— 处理器入口检查 `g_ic+16 != 0` 是通过的
+   （真板 `g_ic+16 = 0x3fccf858`），说明它走进去以后还有一层早退/发送失败，
+   这是下一轮要跟的（从 0x42017018 的 0x4201703d 往后）。
