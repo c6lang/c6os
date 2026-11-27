@@ -6149,6 +6149,9 @@ void s3_scan_iter(u32 i)
         g_s3_diag[34] = (u32)nn;
     }
 #endif
+#ifdef S3_AP_LIST
+    { extern void s3_ap_list_dump(void); if (i == 50u) { s3_ap_list_dump(); } }
+#endif
 #ifdef S3_AP_DUMP
     /* §1799 把扫描表第 1 条记录的前 40 字节（bssid[6] + ssid[33]）拷进
      * `g_s3_diag[12..21]`（这些槽在没开 S3_EB_DIAG 时是空的），
@@ -7072,6 +7075,34 @@ void s3_ioctl_diag(void *msg)
  * 说明编译器把它内联/折叠掉了，符号指向的是某个内联副本的函数体中间。
  * 库通过 `g_config_func` callx8 过来时没有窗口分配 ⇒ IllegalInstruction。
  * （§1887 那个"符号落在别的函数中间"、§1897 那个"+0x24"都是这个原因。） */
+#ifdef S3_AP_LIST
+/* §1940 把扫描表里的前 8 条记录打出来，确认库真的解析出了 AP
+ * （而不只是一个自增的计数）。放 `.flash.text`，零 IRAM 成本。 */
+__attribute__((noinline))
+__attribute__((section(".flash.text")))
+void s3_ap_list_dump(void)
+{
+    extern void *osi_malloc(u32 n);
+    extern int esp_wifi_scan_get_ap_records(unsigned short *num, void *recs);
+    unsigned char *recs = (unsigned char *)osi_malloc(8u * 128u);
+    unsigned short nn = 8u;
+    u32 k;
+    if (recs == 0) { return; }
+    {
+        int rr = esp_wifi_scan_get_ap_records(&nn, (void *)recs);
+        s3_ets_printf("[apl] rr=%d n=%u\n", rr, (unsigned)nn);
+    }
+    if (nn > 8u) { nn = 8u; }
+    for (k = 0u; k < (u32)nn; k++) {
+        const unsigned char *p = recs + k * 128u;
+        s3_ets_printf("[ap%u] %02x:%02x:%02x:%02x:%02x:%02x ssid=%.32s ch=%u rssi=%d auth=%u\n",
+                      (unsigned)k, p[0], p[1], p[2], p[3], p[4], p[5],
+                      (const char *)(const void *)(p + 6u),
+                      (unsigned)p[39], (int)(signed char)p[41], (unsigned)p[44]);
+    }
+}
+#endif
+
 #ifdef S3_TRACE_SETCHAN
 /* §1935 追 `wifi_set_channel_process` 到底有没有被调用。
  * 反汇编 `esp_wifi_set_channel`(0x4204441c) 确认消息布局：

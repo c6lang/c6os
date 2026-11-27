@@ -40690,3 +40690,41 @@ scan_get_apnum  : l32r a8, (3fcd5b56 <scannum>)              ← 另一个变量
 > **当前 EXTRA（round 58 末）**：在 round 57 那一串的基础上
 > **去掉 `-DS3_SNIFFER_NORMAL`、加上 `-DS3_NO_TIMER_DISPATCH`**，
 > 其余不变。这个构型日志 860 行、`ev=1004020` 至少出现一次。
+
+### §1938 ★★★★★ 收帧问题**解决了**：`scan_get_ap_num` 从 21 涨到 633
+
+Round 58 末的构型（**sniffer 保持开启** + `S3_NO_TIMER_DISPATCH`）里，
+`[scand]` 每次打印的 `num`（= `S3_APNUM_FLASH` 里 `esp_wifi_scan_get_ap_num`
+的真返回值）是：
+
+```
+[scand] i=0  num=21
+[scand] i=10 num=148
+[scand] i=20 num=269
+[scand] i=30 num=391
+[scand] i=40 num=512
+[scand] i=50 num=633      ← 每 10 轮 +121 左右
+```
+⇒ **库的扫描状态机真的在解析空口信标**（`scan_parse_beacon` 每帧 +1）。
+之前所有"scannum=0"的结论都是**读错了时机**：`scan_start` 每次都会把
+`0x3fcd5b58/5c` 清零（§1937），而 `scannum`(0x3fcd5b56) 只在扫描进行中非 0。
+
+**结论：射频/PHY/RX DMA/描述符环/中断事件全部正常，收帧这一环通了。**
+（前提：`hal_sniffer_enable()` 必须保持开启 —— 库自己的
+`hal_sniffer_disable()` 之后的"正常过滤器"配置仍然收不到——
+这是 §1926/§1927 过滤器对齐无效的原因。）
+
+### §1939 但扫描表是空的：`esp_wifi_scan_get_ap_records` 全零
+
+§1940 的 `[apl]` dump：`rr=0 n=8`，8 条记录 **bssid 全 0、ssid 全空**。
+⇒ 计数器在涨，**BSS 表却没有存**（`scan_parse_beacon` 的"加入 BSS 表"
+那一步没执行）。下一步就是这条：
+`scan_parse_beacon` → `bss_add/scan_add` 之间的条件（很可能和
+`g_scan->scan_type` / `g_bss_list` 未初始化有关）。
+
+⚠️ 两个格式串坑（写日志时注意）：
+- `s3_ets_printf` **不支持 `%.32s`** —— 会原样打印 `%.32s` 并把后面的
+  参数错位（本次 `ch=%u` 打出了 0x3FCC5ED6 这种指针值）。
+  要截断就自己拷到临时 buffer 再 `%s`。
+- `wifi_ap_record_t` 里 ssid 在偏移 6（33 字节），primary@39、
+  rssi@41、authmode@44（枚举 4 字节对齐）。
