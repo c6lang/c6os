@@ -39686,3 +39686,19 @@ epc1     = 0x4037cce0  ← 就是 g_config_func 里装的那个地址
 
 本轮已把两处改成符号引用、并把改动临时回退（`git checkout`）保住 815 行基线
 —— 下次重做时**要一起改**，否则单改一处仍会卡（本轮实测）。
+
+### §1889 定时器消息改成 **DRAM 单槽信箱**（RTC 环不可靠）
+
+RTC 记账区被多个模块覆盖（§1886），所以把 `ppq==7` 的定时器消息改成
+**单槽信箱**：`__wrap_pp_post` 把消息指针存进 `g_s3_diag[24]`（DRAM，已存在
+的数组里一个闲置槽），等待循环每轮 `s3_pp_timer_drain()` 在**锁外**取走并调
+`ieee80211_timer_do_process()`；`g_s3_diag[25]` 记 drain 成功次数。
+
+真板验证（`S3_DRIVE_CONNECT` + `S3_SYNC_PP_POST`）：
+- 信箱空 ✓、drain 次数 = 1 ✓（消息确实被取走并处理了）
+- `Start wifi connect` 出现 ✓
+- **`tx` 仍恒为 4** ✗（auth 帧还是没发出去）
+
+⇒ 剩下的一环在 `cnx_auth_timeout_process`（0x420488c8）内部：
+它要么没走到发送、要么发送被 TX 缓冲/队列挡掉。
+下一轮从它入口往下跟（用 `g_s3_diag` 的闲置槽位记账，别用 RTC）。

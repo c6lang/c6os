@@ -1712,34 +1712,25 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
     return (r == 0) ? 1 : 0;
 #endif
 }
-/* §1885 定时器消息环（RTC 0x50001400：[0]=head [1]=tail [2..9]=8 个消息指针）。 */
+/* §1889 定时器消息**单槽信箱**（DRAM g_s3_diag[24]，避免 RTC 被覆盖）。 */
 __attribute__((section(".flash.text")))
 int s3_pp_timer_enqueue(u32 msg)
 {
-    volatile u32 *r = (volatile u32 *)0x50001400u;
-    u32 h = r[0];
-    u32 t = r[1];
-    /* RTC 上电是随机值，第一次用必须归一化，否则 tail 是垃圾、drain 永远清不完 */
-    if (h > 1000000u || t > 1000000u) { h = 0u; t = 0u; r[0] = 0u; r[1] = 0u; }
-    if (((h - t) & 7u) >= 7u) { return 0; }
-    r[2u + (h & 7u)] = msg;
-    r[0] = h + 1u;
-    return 1;
+    extern volatile u32 g_s3_diag[];
+    if (g_s3_diag[24] == 0u) { g_s3_diag[24] = msg; return 1; }
+    return 0;
 }
 
-/* 锁外 drain：把环里的 ppq==7 定时器消息交给库的定时器分发器。 */
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
 {
+    extern volatile u32 g_s3_diag[];
     extern void ieee80211_timer_do_process(void *msg);
-    volatile u32 *r = (volatile u32 *)0x50001400u;
-    u32 k = 0u;
-    r[10] = r[10] + 1u;                       /* drain 调用次数 */
-    while (r[1] != r[0] && k < 4u) {
-        u32 m = r[2u + (r[1] & 7u)];
-        r[1] = r[1] + 1u;
-        if (m != 0u) { ieee80211_timer_do_process((void *)m); }
-        k = k + 1u;
+    u32 m = g_s3_diag[24];
+    if (m != 0u) {
+        g_s3_diag[24] = 0u;
+        g_s3_diag[25] = g_s3_diag[25] + 1u;
+        ieee80211_timer_do_process((void *)m);
     }
 }
 
