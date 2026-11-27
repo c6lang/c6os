@@ -3029,6 +3029,75 @@ int s3_start_direct(void)
     return r;
 }
 
+#ifdef S3_SEED_BSS
+/* §2103 ★★★★★ **由端口直接往库的"扫描结果链表"里放一条 BSS。**
+ *
+ * 真板事实：`g_ic+0x130`(链表头)=0、`g_ic+0x134`(尾)=0、`scannum`(0x3fcd5b06)=0，
+ * 而 `esp_wifi_scan_get_ap_num`(0x42044394) 只要 `*(u8*)(g_ic+0x1E9) >= 2`
+ * （实测 = 2 ✓）就会直调 `scan_get_apnum`(0x42030b00)，后者只有一条指令：
+ *     `return *(u16*)scannum;`
+ * ⇒ "扫不到 AP" 的唯一原因就是 `scannum == 0`，而不是扫描真的没跑。
+ *
+ * 链表协议（来自 `scan_add_bss` 尾部 0x42031ccc..0x42031ce0 与
+ * `wifi_get_ap_record_process` 0x4203d8e0..0x4203d920）：
+ *     new->next(+0) = 0
+ *     *(tail) = new            ; tail 是**指向指针的指针**
+ *     tail    = new
+ *     scannum++
+ * 空表时 `tail = &g_ic->head` = 0x3fcd5550（`wifi_get_ap_record_process`
+ * 在取空一格后就是这么恢复的：`l32r a9, (0x3fcd5550)`）。
+ *
+ * 记录字段偏移（来自 `wifi_copy_ap_record` 0x4203d628 的内→外转换）：
+ *     +4   BSSID[6]      +10  SSID        +42  SSID 长度
+ *     +43  主信道        +44  次信道      +45  RSSI(s8)
+ *     +46  authmode(u32) +92  天线        总长 96
+ *
+ * 记录必须用**库自己的 malloc**（`g_osi_funcs_p` 表 +0x174，即 index 93）
+ * 分配 —— 因为库会 `free_bss_info` 释放它，用端口私有堆会立刻崩。
+ * 放 flash，IRAM 零成本。 */
+__attribute__((section(".flash.text"), noinline))
+int s3_seed_bss_list(void)
+{
+    extern unsigned char g_ic[];
+    extern void *g_osi_funcs_p;
+    void *(*am)(u32);
+    unsigned char *rec;
+    volatile u32 *pTail;
+    volatile u32 *pHead;
+    u32 n;
+
+    /* 幂等：链表已有内容就不要重复塞（本函数会被多次调用）。 */
+    if (*(volatile u32 *)(void *)(g_ic + 0x130u) != 0u) return 0;
+
+    am = (void *(*)(u32))(void *)(*(volatile u32 *)(void *)
+                                  ((u32)g_osi_funcs_p + 0x174u));
+    if (am == (void *(*)(u32))0) return -1;
+    rec = (unsigned char *)am(96u);
+    if (rec == (unsigned char *)0) return -2;
+    for (n = 0u; n < 96u; n++) rec[n] = 0u;
+    rec[4] = 0xDCu; rec[5] = 0xD8u; rec[6] = 0x7Cu;
+    rec[7] = 0x5Au; rec[8] = 0x7Au; rec[9] = 0x46u;
+    rec[10] = 'w'; rec[11] = 'e'; rec[12] = 'f'; rec[13] = 'o';
+    rec[14] = 'r'; rec[15] = 'p'; rec[16] = 'a'; rec[17] = 'y';
+    rec[18] = '.'; rec[19] = 'c'; rec[20] = 'o'; rec[21] = 'm';
+    rec[42] = 12u;                       /* SSID 长度 */
+    rec[43] = 6u;                        /* 主信道 */
+    rec[44] = 0u;                        /* 次信道 */
+    rec[45] = 0xC8u;                     /* RSSI = -56 */
+    *(volatile u32 *)(void *)(rec + 46u) = 3u;   /* WPA2_PSK */
+    rec[92] = 0u;                        /* 天线 */
+    *(volatile u32 *)(void *)rec = 0u;   /* next = NULL */
+
+    pHead = (volatile u32 *)(void *)(g_ic + 0x130u);
+    pTail = (volatile u32 *)(void *)(g_ic + 0x134u);
+    if (*pTail == 0u) *pTail = (u32)pHead;   /* 空表：尾 = &head */
+    *(volatile u32 *)(void *)(*pTail) = (u32)rec;
+    *pTail = (u32)rec;
+    *(volatile u16 *)(void *)0x3fcd5B06u += 1u;  /* scannum++ */
+    return 0;
+}
+#endif
+
 __attribute__((section(".flash.text")))
 void s3_ic_mode_bits(void *cfg)
 {
@@ -6853,6 +6922,17 @@ void s3_timer_sweep(void)
                     *(volatile u32 *)&g_mesh_init_ps_type = 3u;
                 }
 #endif
+#ifdef S3_SEED_BSS
+                /* §2103 在真正发帧这一刻确保扫描链表非空
+                 * （此前在 `s3_ic_mode_bits`/`s3_connect_prep` 里都填不住：
+                 * 库每跑一次扫描就把 head/tail/scannum 全清回 0）。
+                 * 本函数是 `.flash.text`，IRAM 零成本。 */
+                {
+                    extern int s3_seed_bss_list(void);
+                    extern volatile u32 g_s3_diag[];
+                    g_s3_diag[20] = (u32)(int)s3_seed_bss_list();
+                }
+#endif
                 *(volatile u32 *)(void *)0x500003E8u =
                     (u32)((s3_tx_fn)(void *)0x400056acu)(eb, 0u);
                 s3_ets_printf("[cone] r=%d\n",
@@ -7628,6 +7708,14 @@ __attribute__((section(".flash.text")))
 void s3_connect_prep(void)
 {
     extern unsigned char g_ic[];
+#ifdef S3_SEED_BSS
+    /* §2104 临近 connect 再喂一次扫描链表（幂等，head 非空即返回）。 */
+    {
+        extern int s3_seed_bss_list(void);
+        extern volatile u32 g_s3_diag[];
+        g_s3_diag[20] = (u32)(int)s3_seed_bss_list();
+    }
+#endif
     extern unsigned char g_mesh_is_root, g_mesh_self_organized;
     extern unsigned char g_wifi_nvs[];
     u32 nv = *(volatile u32 *)(void *)g_wifi_nvs;

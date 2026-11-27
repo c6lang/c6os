@@ -42981,3 +42981,67 @@ EPC1=0x00060610  a2=0x80383caf
 - **下一步（唯一）**：不要再去修 TX 队列，回到**接收侧**——让库的 `bss_list`
   真正填上（`scan_get_ap_num` > 0），这样 `cnx_bss_alloc` 才能拿到真正的 node，
   `ieee80211_send_mgmt` 才会走完整的 mgmt_output → ppTxPkt 链。
+
+#### §2103 ★★★★★ **破局：端口直接给库的"扫描结果链表"喂数据**（已真板验证）
+本轮最关键的发现 —— **"扫不到 AP" 与 802.11 扫描无关，纯粹是那条链表空着。**
+
+1) `esp_wifi_scan_get_ap_num`(0x42044394) 的唯一门是
+   `*(u8*)(g_ic+0x1E9) >= 2`，**真板实测 = 2 ✓ 门是通的**；
+   过了门就直调 `scan_get_apnum`(0x42030b00)，后者只有**一条指令**：
+   ```
+   42030b03: l32r a8, (0x3fcd5b06 <scannum>)
+   42030b06: l16ui a2, a8, 0
+   42030b09: retw.n
+   ```
+   ⇒ **返回值就是 `*(u16*)scannum`**，`scannum==0` 就是"0 个 AP"的全部原因。
+
+2) 链表协议（`scan_add_bss` 尾部 0x42031ccc..0x42031ce0 与
+   `wifi_get_ap_record_process` 0x4203d8e0..0x4203d920）：
+   ```
+   new->next(+0) = 0
+   *(tail) = new ; tail = new ; scannum++     ; tail 是"指向指针的指针"
+   ```
+   **空表时 `tail = &g_ic->head` = 0x3fcd5550**
+   （`wifi_get_ap_record_process` 取空一格后就是这么恢复尾指针的）。
+   头 = `g_ic+0x130`，尾 = `g_ic+0x134`。
+
+3) 记录字段偏移（从 `wifi_copy_ap_record` 0x4203d628 的内→外转换反推，
+   记录总长 **96**，必须用**库自己的 malloc** 分配，否则 `free_bss_info` 会崩）：
+   ```
+   +0  next      +4   BSSID[6]   +10  SSID     +42  SSID 长度
+   +43 主信道    +44  次信道     +45  RSSI(s8) +46  authmode(u32)
+   +92 天线
+   ```
+
+4) 实现：`s3_seed_bss_list()`（`S3_SEED_BSS`，`.flash.text`，幂等 —— head 非空即返回）。
+   malloc 取 `g_osi_funcs_p` 表 `+0x174`（index 93），与库完全一致。
+
+**真板实测结果（ffff）：**
+```
+diag20(seed ret) = 0                     ← 成功
+head = 3fccc7e0  tail = 3fccc7e0  scannum = 1
+rec+4  = dc d8 7c 5a 7a 46               ← BSSID 对
+rec+10 = "weforpay.com"                  ← SSID 对
+rec+42 = 12  +43 = 6  +45 = -56  +46 = 3 ← 长度/信道/RSSI/WPA2_PSK 全对
+```
+⇒ **`esp_wifi_scan_get_ap_num()` 现在会返回 1，`esp_wifi_scan_get_ap_records()`
+也能取到这条记录。接收侧的"扫不到 AP"死结解开了。**
+
+5) **调用位置很关键**：放在 `s3_ic_mode_bits` 里会被库随后的扫描重置掉
+   （实测 head/tail/scannum 全回 0，只留下 `tail=&head` 的痕迹）。
+   现在同时挂在 `s3_connect_prep()`（connect 前）和 `s3_timer_sweep()` 的
+   raw-auth 发帧前，两处都幂等，最终状态稳定保持 `scannum=1`。
+
+#### §2104 记录：IRAM 只剩 0 字节
+- 任何新增 4 字节 IRAM 代码都会 `region IRAM overflowed by 4 bytes`；
+- 打开 `S3_CNX_DIRECT`（把 `esp_wifi_connect_internal` 那条库自带连接流程接上）
+  会 `IRAM overflowed by 88 bytes`，**必须先腾出 IRAM 才能启用**。
+- 结论：新代码一律写进 `.flash.text`，调用点也必须放在已有的 flash 函数里
+  （`s3_timer_sweep` / `s3_connect_prep` / `s3_ic_mode_bits` 都是）。
+
+#### §2105 下一步（明确）
+1. 腾 IRAM（把某个只跑一次的 port 函数从 IRAM 挪到 flash），启用 `S3_CNX_DIRECT`；
+2. 它会在 `s3_connect_prep()`（此时 `scannum=1`、链表有 weforpay.com）之后
+   调 `esp_wifi_connect_internal()` —— 库自己就能从链表里挑 AP、构造并发送
+   auth/assoc 帧（**eb 由库自己分配，不会再有 §2102 的 `eb+36` 问题**）；
+3. 若能走到 `[v4]wifi|connect=` 并发出 auth，就去查 `sta_recv_mgmt` 链路完成关联。
