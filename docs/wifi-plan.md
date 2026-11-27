@@ -40101,3 +40101,18 @@ make tls12check
 ⇒ 现在缺的不是"门"，而是**库的 AP 列表为空**：主函数里
 `a2 = call(get_current_bss)`，返回 0 就跳错误分支，auth 帧构造不出来。
 下一轮靶点：把扫描到的 AP 灌进库的 BSS/AP 表（`g_cnxMgr+0xf28` 那一组指针）。
+
+### §1916 按 RX 环指针变化直接驱动收包（绕过 MAC 事件）
+
+真板取证：
+- `g_s3_diag[24]`（MAC 事件计数，读 `0x60033C3C`）= **0** —— 一次非零都没有
+  ⇒ 库的 `lmacProcessRxSucData` 从未被调用 ⇒ 802.11 层收不到帧
+  ⇒ `scan_parse_beacon` 不跑 ⇒ **库的 AP 列表恒空**
+  ⇒ 连接主函数 `get_current_bss` 返回 0 ⇒ auth 帧构造不出来。
+- `0x6003308C`（RX DMA 当前描述符）读出 **0**；
+  `0x60033088` 读出 **0x000c9470**（看起来是 flash 偏移形式，不是 DRAM 地址）。
+
+新增 `S3_RX_POLL`：只要 RX 环指针变化就自己调一次 `lmacProcessRxSucData()`。
+真板：`g_s3_diag[29]`（RX 分派次数）从 0 变成 **11** ✓（确实被驱动了 11 次），
+但日志仍 865 行、`tx` 仍 4 ✗ —— 说明帧进了层还是没形成 AP 条目
+（可能缺 `ppInput`/`ieee80211_input` 这一层的继续派发，或者 DMA 实际没在搬帧）。

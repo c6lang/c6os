@@ -2966,6 +2966,28 @@ void s3_wifi_isr_poll(void)
         volatile u32 *rxn = (volatile u32 *)0x6003308Cu;
         u32 rxbase = *(volatile u32 *)0x60033088u;
 
+#ifdef S3_RX_POLL
+        /* §1916 ★★★★★ **不等 MAC 事件位，直接按 RX 环指针变化驱动收包。**
+         * 真板取证：`g_s3_diag[24]`（MAC 事件计数）= **0** ——
+         * `0x60033C3C` 一次都没读出非零 ⇒ 库的 `lmacProcessRxSucData`
+         * 从未被调用 ⇒ 802.11 层永远收不到帧 ⇒ `scan_parse_beacon` 不跑
+         * ⇒ **库的 AP 列表恒空** ⇒ 连接主函数 `get_current_bss` 返回 0
+         * ⇒ auth 帧永远构造不出来（这就是 tx 恒 4 的最终源头）。
+         * 这里改成：只要 RX DMA 的当前描述符指针变了，就自己调一次
+         * `lmacProcessRxSucData()`，把帧灌进 802.11 层。 */
+        {
+            static u32 s_last_rxn = 0u;
+            u32 rn = *rxn;
+            if (rn != s_last_rxn) {
+                s_last_rxn = rn;
+                if ((ev & 0x01004000u) == 0u) {
+                    extern void lmacProcessRxSucData(void);
+                    lmacProcessRxSucData();
+                    g_s3_diag[29] = g_s3_diag[29] + 1u;
+                }
+            }
+        }
+#endif
         /* §1766 ★★★ **MAC 可能整段都在 doze（省电）状态。**
          * ROM 有 `wdev_mac_wakeup`(0x400058ec)/`wdev_mac_sleep`(0x400058f8)，
          * 库只在自己的 power-save 逻辑里调。若 MAC 睡着，DMA 不动作、
