@@ -7380,6 +7380,34 @@ void s3_timer_sweep(void)
                 }
 #endif
             }
+#ifdef S3_DRIVE_TXQ
+    /* §2147 ★★★★★ **驱动库自己的 TX 队列处理。**
+     * 真板实测（§2145）：AC 状态字节 `*(u8*)(0x3fcef308+q*40+18)` = **1**，
+     * 而 `lmacTxFrame` 只接受 0/3/4（其它值 → `j self` 自旋）。
+     * 状态 1→3/4 正是 `ppProcessTxQ` 做的事，而它从来没有被调用过
+     * （`S3_POLL_TXQ` 没开，ppTask 的码 0..3 分派也不跑）。
+     * 这里每轮直接调 q=0..3，并记下返回值。 */
+    {
+        extern int ppProcessTxQ(u32 q);
+        extern volatile u32 g_s3_txpq[5];
+        u32 q;
+        u32 ib = *(volatile u32 *)(void *)0x3ff1ee58u;   /* our_instances */
+        for (q = 0u; q < 4u; q++) {
+            int rq;
+#ifdef S3_TXQ_CLEAR_STATE
+            /* §2148 实验：`lmacIsIdle(q)` = `*(u8*)(0x3fcef308+q*40+18) == 0`，
+             * 实测该字节是 **1** ⇒ `ppProcessTxQ` 直接 return -1。
+             * 先清成 0（= idle）再驱动，看它会不会真正走到 lmacTxFrame。 */
+            if (ib >= 0x3f000000u && ib < 0x40000000u) {
+                *(volatile u8 *)(void *)(ib + q * 40u + 18u) = 0u;
+            }
+#endif
+            rq = ppProcessTxQ(q);
+            g_s3_txpq[q] = (u32)rq;
+        }
+        g_s3_txpq[4] = g_s3_txpq[4] + 1u;
+    }
+#endif
 #ifdef S3_DRAIN_ACQ
                 /* §2110 ★★★★★ **把 AC 队列里的帧真正交给 MAC。**
                  * 由 §2107 得到的确切结构（真板实测）：
@@ -9740,6 +9768,13 @@ volatile u32 g_s3_txr[4] = { 0u, 0u, 0u, 0u };
  *   [0] = 扫到 head!=0 的次数      [1] = 实际调用 lmacTxFrame 的次数
  *   [2] = 最后一次的 ac            [3] = 最后一次的 eb */
 volatile u32 g_s3_drain[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+/* §2146 把每次 `ic_tx_pkt` 的 eb 指针按顺序存下来，
+ * [4] 是计数。跑完后 GDB dump 这几个 eb 就能看到库把帧链到了哪里。 */
+volatile u32 g_s3_txeb[5] = { 0u, 0u, 0u, 0u, 0u };
+/* §2147 `ppProcessTxQ(q)` 的返回值，[q] 对应队列 q；[4] = 调用次数。
+ * 语义（§692 记录）：-1 = lmacIsIdle/pm_is_waked 拒绝，-2 = 队列无帧，
+ *                    0 = 真的处理了（会调 lmacTxFrame / hal_mac_txq_enable）。 */
+volatile u32 g_s3_txpq[5] = { 0u, 0u, 0u, 0u, 0u };
 volatile u32 g_s3_txarg = 0u;
 __attribute__((section(".flash.text")))
 /* §1946 ★★★★★ 原来这里是 `void` —— **这是 TX 全线卡死的根因**。
@@ -9753,6 +9788,7 @@ int __wrap_ic_tx_pkt(u32 a)
     int r;
     g_s3_diag[5]++;
     g_s3_txarg = a;
+    if (g_s3_txeb[4] < 4u) { g_s3_txeb[g_s3_txeb[4]] = a; g_s3_txeb[4]++; }
     {
         /* §1852 发帧那一刻的**软件信道**（chm current，+82）。 */
         extern u32 s3_tx_chan_probe(void);
