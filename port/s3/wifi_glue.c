@@ -7160,6 +7160,26 @@ void *s3_wrap_auth_construct(void *a, void *b, void *c, void *d)
 }
 #endif
 
+#ifdef S3_TRACE_SENDMGMT
+/* §1945 `ieee80211_send_mgmt` 是 auth/assoc 帧的统一发送入口。
+ * [42] = 调用次数，[43] = 最近一次返回值。 */
+__attribute__((noinline))
+__attribute__((section(".flash.text")))
+int s3_wrap_send_mgmt(void *a, void *b, void *c, void *d)
+{
+    extern int __real_ieee80211_send_mgmt(void *, void *, void *, void *);
+    int r;
+    u32 before = g_s3_diag[42];
+    g_s3_diag[42] = before + 1u;
+    r = __real_ieee80211_send_mgmt(a, b, c, d);
+    g_s3_diag[43] = (u32)r;
+    if (before < 6u) {
+        s3_ets_printf("[sg] n=%u r=%d\n", (unsigned)(before + 1u), r);
+    }
+    return r;
+}
+#endif
+
 #ifdef S3_TRACE_SETCHAN
 /* §1935 追 `wifi_set_channel_process` 到底有没有被调用。
  * 反汇编 `esp_wifi_set_channel`(0x4204441c) 确认消息布局：
