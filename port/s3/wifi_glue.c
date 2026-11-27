@@ -4379,14 +4379,12 @@ void s3_top_send_auth(void)
                 fr[26] = 1u; fr[27] = 0u;
                 fr[28] = 0u; fr[29] = 0u;
                 {
+                    /* §2080 只解两层（同上） */
                     u32 st = *(volatile u32 *)(void *)0x3fcef93cu;
                     if (st >= 0x3f000000u && st < 0x40000000u) {
                         u32 st2 = *(volatile u32 *)(void *)st;
                         if (st2 >= 0x3f000000u && st2 < 0x40000000u) {
-                            u32 st3 = *(volatile u32 *)(void *)st2;
-                            if (st3 >= 0x3f000000u && st3 < 0x40000000u) {
-                                *(volatile u8 *)(void *)(st3 + 49u) = 0xFFu;
-                            }
+                            *(volatile u8 *)(void *)(st2 + 49u) = 0xFFu;
                         }
                     }
                 }
@@ -6687,6 +6685,11 @@ void s3_timer_sweep(void)
                  * 所以之前 `ppTxPkt` 的"返回 1"一直被当成成功，实际是**静默丢弃**！
                  * 这里把该位图字节置成 0xFF（放行所有队列）。 */
                 {
+                    /* §2080 **只解两层**：检查函数是
+                     *   a8 = *(0x3fcef93c); a8 = *a8; l8ui a8,a8,49
+                     * ⇒ 字节在 `(*(u32*)0x3fcef93c) + 49`。
+                     * 之前这里多解了一层（写到 st3+49），把 0xFF 写进了
+                     * 无关结构，才导致 §2078 那次"一进 ppTxPkt 就崩"。 */
                     u32 st = *(volatile u32 *)(void *)0x3fcef93cu;
                     if (st >= 0x3f000000u && st < 0x40000000u) {
                         u32 st2 = *(volatile u32 *)(void *)st;
