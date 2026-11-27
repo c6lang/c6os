@@ -40661,3 +40661,28 @@ IDF 时钟值 ✗。
 `register_chipv7_phy` 之后的 RF 使能路径与 IDF `phy_init.c` 的差异，
 要么走另一条路：**放弃库的 RF 自检，直接按 IDF 的 `phy_init` 序列
 重写 `s3_win_phy_enable()`**（即把 IDF esp_phy 的源码逻辑照搬进端口）。
+
+### §1937 ★★★ 打开 sniffer 后 MAC 立刻收到帧：`ev=1004020` 回来了
+
+把 `S3_SNIFFER_NORMAL` 拿掉（= 让 `hal_sniffer_enable()` 保持开启），
+其它开关不变，真板日志里第一次出现：
+
+```
+[snif] on
+ev=1004020                 ← §1781 里那个"收发都活着"的值
+```
+⇒ **射频、PHY、RX DMA、描述符环全部正常**，这就是 §1781 的复现。
+但整场只出现一次，`0x60033C3C` 之后又回到 0，`scannum` 仍是 0。
+
+**注意一个地址错误（本轮修正）**：扫描的 AP 计数**不在 `scannum`**。
+反汇编确认：
+```
+scan_start+0x50 : s32i.n a6, a7, 0     a7=0x3fcd5b58  a6=0   ← 清计数
+scan_parse_beacon+0x94: l16ui a6, a2, 0  a2=0x3fcd5b58       ← 读计数
+scan_get_apnum  : l32r a8, (3fcd5b56 <scannum>)              ← 另一个变量
+```
+⇒ 真正的 AP 计数是 **`0x3fcd5b58`（u16）**，`scannum`(0x3fcd5b56) 是别的标志。
+真板读 `0x3fcd5b56..5c` 全是 0，说明 `scan_start` 根本没跑过（或跑了没解析到信标）。
+
+**下一步**：反汇编 `wifi_scan_start_process`(0x4203d938)，
+看它从哪个条件提前返回（ppTask 确实分发了类型 5 的扫描消息，§1933）。
