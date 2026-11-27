@@ -135,7 +135,7 @@ static const char kScript[] =
     "touch /tmp/chrome/.org.chromium.Chromium.12345; echo pre-touch=$?; "
     "rm -f /tmp/chrome/.org.chromium.Chromium.12345; echo pre-rm=$?; "
     "ls -l /tmp/chrome; "
-    "/usr/lib/chromium/chromium --headless=new --single-process --no-sandbox --disable-gpu "
+    "/usr/lib/chromium/chromium --headless=new --no-sandbox --disable-gpu --disable-gpu-compositing --disable-software-rasterizer --disable-features=Vulkan "
     "--disable-dev-shm-usage --disable-breakpad --disable-crash-reporter "
     "--no-first-run --no-default-browser-check --enable-logging=stderr --v=0 "
     "--user-data-dir=/tmp/chrome --disk-cache-dir=/tmp/chrome/cache "

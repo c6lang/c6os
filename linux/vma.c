@@ -151,9 +151,14 @@ int lx_vma_fault(u64 as, u64 va)
         if (v->prot == 0u) {
             return 0;
         }
-        if ((v->flags & LX_VM_LAZY) == 0u) {
-            return 0;                     /* 页本该在：真异常，交给信号 */
+        if ((v->flags & LX_VM_LAZY) == 0u &&
+            (v->flags & LX_VM_FILE) != 0u) {
+            return 0;                     /* 文件映射的页本该在：真异常 */
         }
+        /* 匿名/堆/栈 VMA：非 present 就是按需补页。栈 VMA 建的时候是
+         * ANON|STACK（flags=5，没有 LAZY），以前这里一律 return 0，于是
+         * Chrome 多进程里 renderer 写栈上还没碰过的页就吃 SIGSEGV
+         * （exc vec=14 err=6 cr2=0x7ffffffdd000，cr2 明明在 VMA 里）。 */
         return (port_as_map_zero(as, pg, v->prot) == 0) ? 1 : 0;
     }
     v = stack_growable(as, va);
