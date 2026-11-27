@@ -41882,3 +41882,54 @@ S3_HANDOFF_VIF + S3_CONNECT_NEXT_AP + S3_AUTH_PUSH2（+ 定时器驱动循环）
 
 ⇒ 单靠把状态字节改成 `auth` 不会触发发送；
 发送动作绑定在 supplicant 回调那一层（§1990/§2003 的结论再次得到印证）。
+
+### §2006 ★★★★★ `ieee80211_send_mgmt` 的真实签名与派发表（本轮最重要的发现）
+
+反汇编 0x4202afa0（`entry a1, 32`）**非失败路径**：
+
+```asm
+ieee80211_send_mgmt(a2 = node, a3 = type, a4 = arg)
+    switch (type) {
+      case 0x00: case 0x20:  → 0x4202b017      (assoc-req 之类的构造路径)
+      case 0x10: case 0x30:  → 0x4202b03c
+      case 0xA0:             → 0x4202b05a  ★★ AUTH
+      case 0xB0:             → ieee80211_deauth_construct(node, arg)
+      case 0xC0:             → …
+      default:               → 0x4202b095 (错误/断言)
+    }
+    /* 0xA0 那条：*/
+    0x4202affe: a10 = a2 (node)
+    0x4202affc: a11 = a4 (arg)
+    0x4202b001: call8 ieee80211_auth_construct
+```
+
+⇒ **`ieee80211_send_mgmt(node, 0xA0, arg)` 就是"发一帧 802.11 认证"**；
+`arg` 的低 16 位/高 16 位在 `auth_construct` 里分别落到 `a1[16]` 与 `a14`
+（Open System ⇒ alg=0、seq=1 ⇒ `0x00010000`）。
+`0xA0 = (type=0 mgmt, subtype=11 auth) << 4`，与 802.11 帧控制字节一致。
+
+### §2007 在端口里直接调它 —— 崩（960 → 770/774）
+
+`S3_SEND_AUTH`：在 `cnx_connect_next_ap()` 之后调
+`s3_call_win_a4(&ieee80211_send_mgmt, slot, 0xA0, 0x10000, 0)`：
+串口 **960 → 774 行**，日志停在 `[cone] r=1070397056` 之后，无输出。
+
+再改成直接调 `ieee80211_auth_construct(slot, 0x10000)`（少一层）：
+**770 行**，同样位置崩。
+
+两个原因（都还没排除）：
+1. **窗口溢出**：端口这里已经嵌套了 `s3_call_win_a4` 的 `entry a1,48`，
+   再加 `auth_construct` 的 `entry a1,80` 以及它内部的 `callx8`；
+   §1960 的解法是 `s3_call_on_stack`（独立 2KB 栈），但那个 thunk 只支持
+   **1 个参数**、而且是 `callx0`，需要扩成 3 参数才能用；
+2. **`node` 不是合法的 `ieee80211_node`**：`auth_construct` 第一条就是
+   `a5 = *(u32*)a2; a2 = *(u32*)(a5 + 0x14c)`。
+   我们传的 RC 表项 `slot+0` 被 `s3_seed_rc` 写成了 `*(u32*)g_ic`
+   （IC 的第一个字），**不是**指向合法 node 的指针 ⇒ 很可能在那一步就崩。
+
+**下一轮的两条修法**：
+- 用 `cnx_find_bss()` 的**返回值**作为 node（它是库自己构造的完整 bss），
+  在 `tbl[2]` 回调里把它记进 RTC（回调的 `a10` 就是 `bssid 指针`，
+  `bss = a10 - 4`；§1994 已经证明回调确实会被调用）；
+- 把 `s3_call_on_stack` 扩成 3 参数版本，在**独立 2KB 栈**上调用，
+  彻底避开窗口溢出。
