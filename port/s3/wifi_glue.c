@@ -7666,6 +7666,15 @@ void s3_timer_sweep(void)
         (void)s3_pp_task_pump(8u);
     }
 #endif
+#ifdef S3_PP_PUMP_TINY
+    /* §2230 温和版：每次只让 ppTask 处理 **1** 条消息。
+     * §2227 证明大幅泵 ppTask 会吞掉 connect 消息流（`m f auth` 2→0）。
+     * 这里把预算压到最小，看能否既保留认证、又让 TX 状态机缓慢推进。 */
+    {
+        extern int s3_pp_task_pump(u32 budget);
+        (void)s3_pp_task_pump(1u);
+    }
+#endif
 #ifdef S3_MACEV_SAMPLE
     {
         extern volatile u32 g_s3_macev[6];
