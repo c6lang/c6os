@@ -877,7 +877,10 @@ void lx_syscall_do(LxRegs *r)
         r->rax = lx_fs_access(a0, a1);
         return;
     case LX_SYS_faccessat:
-        /* faccessat(dirfd, path, mode, flags) */
+    case LX_SYS_faccessat2:
+        /* faccessat(dirfd, path, mode, flags)；faccessat2 只多一个 flags，
+         * 语义相同。Chrome 131 会调 439，以前 ENOSYS 会让它的文件检查
+         * 走异常分支。 */
         r->rax = lx_fs_faccessat(a0, a1, a2, a3);
         return;
     case LX_SYS_fchdir:

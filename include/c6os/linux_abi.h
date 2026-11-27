@@ -321,6 +321,7 @@
 #define LX_SYS_fchdir       81
 #define LX_SYS_readlink     89
 #define LX_SYS_faccessat    269
+#define LX_SYS_faccessat2   439     /* 同 faccessat，多一个 flags 参数 */
 #define LX_SYS_accept4      288
 #define LX_SOCK_CLOEXEC     0x80000u
 #define LX_SOCK_NONBLOCK    0x800u
