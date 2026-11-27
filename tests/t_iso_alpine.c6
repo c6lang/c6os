@@ -170,7 +170,7 @@ static const char kScript[] =
     "C6WL_PID=$!; "
     "sleep 2; "
     "echo g5-compositor-up; "
-    "kill -0 $C6WL_PID 2>/dev/null; echo c6wl-alive=$?; "
+    "kill -0 $C6WL_PID 2>/dev/null; echo c6wl-alive=$?; wait $C6WL_PID 2>/dev/null; echo c6wl-exit=$?; "
     "ps 2>&1 | head -10; "
     "ls -l /proc/*/exe 2>&1 | head -10; "
     "cat /tmp/c6wl.log 2>&1 | head -5; "
