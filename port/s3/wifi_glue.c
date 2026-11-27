@@ -6939,7 +6939,34 @@ int __wrap_wifi_menuconfig_init(void *cfg)
          * `s3_eb_rebuild()` 里被调用 —— **太晚了**，池子在 init 那一刻就已经
          * 以"上限 0"建完了。这里提前到 init 之前。 */
         { extern void s3_prep_desc_cnt(void); s3_prep_desc_cnt(); }
+        /* §2272 ★ **前置快照**：确认 `s3_prep_desc_cnt()` 真的写进去了。 */
+        {
+            extern unsigned char g_eb_list_desc[];
+            volatile u8 *d = (volatile u8 *)(void *)g_eb_list_desc;
+            volatile u32 *q = (volatile u32 *)(void *)0x50001228u;
+            u32 k;
+            q[0] = 0xA5A5u;
+            for (k = 0u; k < 4u; k++) {
+                q[1u + k * 2u] = (u32)*(volatile u16 *)(void *)(d + k * 20u + 14u);
+                q[2u + k * 2u] = (u32)*(volatile u16 *)(void *)(d + k * 20u + 16u);
+            }
+        }
         irc = (u32)(int)esp_wifi_init_internal((const void *)g_wifi_cfg_blob);
+        /* §2273 ★ **后置快照**：对比 init 之后上限有没有被清成 0。 */
+        {
+            extern unsigned char g_eb_list_desc[];
+            extern unsigned char eb_space[];
+            volatile u8 *d = (volatile u8 *)(void *)g_eb_list_desc;
+            volatile u32 *q = (volatile u32 *)(void *)0x50001268u;
+            u32 k;
+            q[0] = 0xB6B6u;
+            for (k = 0u; k < 4u; k++) {
+                q[1u + k * 2u] = (u32)*(volatile u16 *)(void *)(d + k * 20u + 14u);
+                q[2u + k * 2u] = (u32)*(volatile u16 *)(void *)(d + k * 20u + 16u);
+            }
+            q[9]  = *(volatile u32 *)(void *)eb_space;
+            q[10] = *(volatile u32 *)(void *)((u8 *)eb_space + 4u);
+        }
         s3_ets_printf("[wifi] init 后的库状态 @%08x = %u\n",
                    (unsigned)(u32)(void *)wst, (unsigned)*wst);
 
