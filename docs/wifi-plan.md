@@ -43689,3 +43689,91 @@ EPC = osi_free+0x3e   PS=0x00060e10（EXCM=1，已进异常）
 2. 查 `ieee80211_sta_new_state+0x26` 那个 `callx8` 的目标来自哪个结构体字段
    （多半是 `ic->ic_sta` 的某个函数表，因为 profile 没配而没初始化）。
 3. 保持 `-DS3_NO_HANDOFF_CALL`，直到 profile 这条路打通。
+
+---
+
+## §2123-§2124 冲突变量拆解 + 补丁脚本自身的两个 bug
+
+### 1) `*(g_ic+16)`（ic_vap）**绝对不能改**
+
+§2120 为了骗过 `wl_cnx.c:1199` 的断言，把 `ic_vap` 强行写成 `new_bss`
+（一条 RC 记录）。真板后果：
+
+```
+ieee80211_sta_new_state(0x4204c9f8):
+  a5 = *(u32*)(vif+16)        ; vif 变成 RC 记录
+  a4 = *(u32*)(a5+152)        ; EXCVADDR = 0x8037e524  ⇒ 崩
+```
+
+已撤掉，`ic_vap` 保持 §2114 的 `g_ic+0x130`。
+
+### 2) 变量拆解：端口自己的 handoff 调用**有害**
+
+| 组合 | 日志行数 | 崩溃点 |
+|---|---|---|
+| handoff 开 + 改 ic_vap | 744 | `osi_free+0x3e` |
+| handoff 开 + 不改 ic_vap | 744 | — |
+| **handoff 关 + 不改 ic_vap** | **959（历史最好）** | `ieee80211_ioctl_process+0x97` |
+
+**`m f auth` 出现 2 次**（此前为 0/2），`m f assoc` 仍 0。
+⇒ 结论：**不要再从外部调库的 handoff**（`-DS3_NO_HANDOFF_CALL` 保持开启），
+让库自己的状态机跑。
+
+### 3) 崩溃点钉死：`l8ui a8, a2, 1`，`a2 = NULL`
+
+```
+ieee80211_ioctl_process (0x4203b150):
+  4203b153: bnez.n a2, 4203b16c     ; a2 != 0 正常
+  ...（NULL 分支，端口已补成 ret 0）...
+  4203b1e1: call8 pm_wake_done
+  4203b1e7: l8ui a8, a2, 1          ; ★ EXCCAUSE=0 EXCVADDR=0x1
+```
+
+### 4) ★★★ 补丁脚本的 bug（本轮真正的收获）
+
+`tools/patch_halinit.py` 里 `pm_wake_done` 那一段有两个独立错误：
+
+**(a) 匹配模式写死了 `l32r` 的立即数。**
+`PM_PAT = 36410081e2e1` —— 其中 `81 e2 e1` 是 `l32r a8, <g_pm>`，
+**立即数随每次构建变化**，所以本轮它静默地 `n_hit == 0`（走 `pass` 分支），
+`pm_wake_done` **根本没被补丁**，而日志里什么都不打，很容易误判成"已生效"。
+改成通配符正则：
+
+```python
+_pm = _re.compile(rb"\x36\x41\x00\x81..\x92\x28\x49", _re.S)
+```
+
+（注意 `objdump` 打印的是**字节反转**的十六进制：`492892` 实际字节是
+`92 28 49` —— 这里踩了一次坑。）
+
+**(b) 替换串长度写错，会把整个镜像撑坏。**
+原来写 `data[pos:pos+6] = bytes.fromhex("3641001df03df0")` ——
+**7 字节赋给 6 字节切片，Python 会插入并整体右移**，镜像长度 +1，
+bootloader 直接报
+
+```
+E esp_image: invalid segment length 0xc32c3f
+E boot: Factory app partition is not bootable
+```
+
+然后无限重启（抓包里看到 7735 行"日志暴涨"，其实是反复重启，别被行数骗了）。
+已加 `assert len(_new6) == 6`，替换体用 `3641001df000`
+（`entry a1,32` + `retw.n` + 1 字节 padding，**保留 a2**）。
+
+### 当前状态
+
+- 镜像有效、单次启动、959 行。
+- `m f auth` = 2、`m f assoc` = 0、`connect status` = 3。
+- 仍崩在 `ieee80211_ioctl_process+0x97`（`a2 = NULL`）。
+- RTC：`EXCCAUSE=0 EXCVADDR=0x00000001 EPC=0x4203b1e7`。
+
+### 下一轮
+
+`a2` 在 `0x4203b1e7` 处为 NULL，但入口 `bnez.n a2` 已保证非 NULL，
+且 `call8 pm_wake_done` 走窗口 ABI **不会**覆盖调用方的 `a2`
+（所以刚才那个 `pm_wake_done` 补丁不是解药）。
+需要把 `0x4203b16c`→`0x4203b1e7` 之间所有 `a2` 的写入点列出来
+（`objdump -d --start-address=0x4203b16c --stop-address=0x4203b1f0`），
+找出哪条指令把它清零；若确认是库自身的 `mov.n a2, a10` 之类的
+"拿返回值当消息指针"，就在 `0x4203b1e7` 处把 `l8ui a8, a2, 1`
+补成 `movi.n a8, 0`（`0c 08 00`），让流程继续而不崩。

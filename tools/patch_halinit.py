@@ -98,30 +98,36 @@ else:
     print("patch_halinit: NULL msg pattern is not unique (%d)" % n_hit, file=sys.stderr)
     sys.exit(1)
 
-# §1931 ★★★★★ 第四处补丁：把 `pm_wake_done()` 变成**直接返回 0**。
+# §1931 / §2124 ★★★★★ 第四处补丁：让 `pm_wake_done()` **不动 a2 直接返回**。
 #
-# 起因（§1921/§1922）：`ieee80211_ioctl_process` 里凡是不属于
-# `type ∈ [52,54] ∪ [57,81]` 的消息都会 `call8 pm_wake_done`，回来以后
-# 调用方的 a2（消息指针）被清零，紧接着 `l8ui a8, a2, 1` 必崩
-# （真板 exccause=0 / excvaddr=1）。端口只能靠"丢弃这些类型的消息"绕开，
-# 但这样库里所有其它 ioctl（包括**设置信道**）都永远不生效。
+# 起因：`ieee80211_ioctl_process` 里不属于
+# `type ∈ [52,54] ∪ [57,81]` 的消息都会
+#   4203b1e1: call8 pm_wake_done
+#   4203b1e7: l8ui a8, a2, 1      ; ← 这时 a2 是消息指针
+# 而 `pm_wake_done` 返回时 a2（返回值）是 0，Xtensa 的 `retw.n` 不恢复 a2，
+# 于是调用方拿 NULL 当消息指针 ⇒ 读地址 1 ⇒ 崩。
+# 真板现场：EXCCAUSE=0、EXCVADDR=0x00000001、EPC=0x4203b1e7。
 #
-# `pm_wake_done` 只是把 `g_pm+0x124` 的引用计数减一，端口环境里
-# `g_pm` 根本没被初始化，做与不做没有区别。
-# 把开头 6 字节（`entry a1,32` + `l32r a8,=g_pm`）换成
-# `movi.n a2,0 ; retw.n ; nop.n`（0c 02 1d f0 3d f0）⇒ 立刻返回 0。
-# 6 字节模式在整个镜像中唯一（已验证）。
-PM_PAT = bytes.fromhex("36410081e2e1")
-PM_NEW = bytes.fromhex("0c021df03df0")
-n_hit = data.count(PM_PAT)
-if n_hit == 1:
-    pos = data.find(PM_PAT)
-    data[pos:pos + 6] = PM_NEW
-    print("patch_halinit: pm_wake_done -> return 0 @ %#x" % pos)
-elif n_hit == 0:
-    pass
+# 库函数的实际字节（随构建变化的部分只有 `l32r a8, g_pm` 的立即数）：
+#   4201b68c: 36 41 00      entry a1, 32
+#   4201b68f: 81 ?? ??      l32r  a8, <g_pm>
+#   4201b692: 49 28 92      l32i  a9, a8, 0x124
+# 所以用**带通配符**的 9 字节模式定位，替换前 6 字节为
+#   36 41 00 1d f0 3d f0   entry a1,32 ; retw.n ; nop.n
+# —— 保留 `entry`（窗口/栈帧正常），且**完全不碰 a2**。
+import re as _re
+_pm = _re.compile(rb"\x36\x41\x00\x81..\x92\x28\x49", _re.S)
+_hits = list(_pm.finditer(bytes(data)))
+if len(_hits) == 1:
+    _pos = _hits[0].start()
+    _new6 = bytes.fromhex("3641001df000")   # 必须正好 6 字节，否则切片赋值会移位撑坏镜像
+    assert len(_new6) == 6
+    data[_pos:_pos + 6] = _new6
+    print("patch_halinit: pm_wake_done -> keep a2, retw @ %#x" % _pos)
+elif len(_hits) == 0:
+    print("patch_halinit: pm_wake_done pattern not found", file=sys.stderr)
 else:
-    print("patch_halinit: pm_wake_done pattern is not unique (%d)" % n_hit, file=sys.stderr)
+    print("patch_halinit: pm_wake_done pattern not unique (%d)" % len(_hits), file=sys.stderr)
     sys.exit(1)
 
 # 补丁改了 3 字节镜像数据，必须重算 IDF 校验和字节和末尾的 SHA-256，

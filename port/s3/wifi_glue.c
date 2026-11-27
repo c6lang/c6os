@@ -5585,19 +5585,14 @@ int s3_handoff_probe(void)
     g_s3_diag[21] = (u32)*(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu);
     g_s3_diag[22] = (u32)bid[0] | ((u32)bid[1] << 8) | ((u32)bid[2] << 16)
                   | ((u32)bid[3] << 24);
-    /* §2120 ★★★★★ **反向对齐：把 `*(g_ic+16)` 设成 `new_bss`。**
-     * 断言是 `new_bss != *(g_ic+16)` 就自杀（两处拷贝：0x420483e0 / 0x42048564，
-     * 都是 `j` 自旋）。库自己会把 `g_cnxMgr+0xf40` 写成它分配的结构体
-     * （真板见过 0x3fccc8a4），而 `*(g_ic+16)` 一直是 0x3fcd5554 —— 两者不等。
-     * 与其反复追库的赋值时机，不如在调用前直接把 `ic_vap` 对齐到 `new_bss`。 */
-    {
-        extern unsigned char g_ic[];
-        u32 nb = *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf40u);
-        if (nb >= 0x3F000000u && nb < 0x40000000u) {
-            *(volatile u32 *)(void *)(g_ic + 16u) = nb;
-            g_s3_diag[24] = nb;
-        }
-    }
+    /* §2123 ★★★★★ **绝对不要改 `*(g_ic+16)`（ic_vap）。**
+     * §2120 曾把 `ic_vap` 强行对齐到 `new_bss`（一条 RC 记录）来骗过
+     * `wl_cnx.c:1199` 的断言，结果真板崩在
+     *   `ieee80211_sta_new_state`(0x4204c9f8):
+     *     a5 = *(u32*)(vif+16);  a4 = *(u32*)(a5+152);
+     *   EXCVADDR = 0x8037e524 —— vif 被换成了 RC 记录，
+     *   `+16` 后面全是垃圾 ⇒ 立即崩。
+     * `ic_vap` 是 net80211 的 vif，必须保持 §2114 的 `g_ic+0x130`。 */
 #ifdef S3_NO_HANDOFF_CALL
     (void)cnx_do_handoff_internal; (void)slot;
 #else
