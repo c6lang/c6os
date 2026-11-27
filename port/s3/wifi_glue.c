@@ -3942,6 +3942,78 @@ void s3_eb_reset_counts(void)
 }
 
 #ifdef S3_WITH_WIFI
+#ifdef S3_EB_REBUILD
+/* §2027 eb 池重建（放 `.flash.text`：IRAM 零余量）。 */
+__attribute__((section(".flash.text")))
+void s3_eb_rebuild(void)
+{
+    extern void s3_eb_reset_counts(void);
+    extern int esf_buf_setup(void);
+    extern int s3_ets_printf(const char *, ...);
+    int sr;
+    s3_eb_reset_counts();
+    sr = esf_buf_setup();
+    *(volatile u32 *)(void *)0x500003C0u = (u32)sr;
+    s3_ets_printf("[cone] r=%d\n", sr);
+}
+#endif
+
+#ifdef S3_PROBE_MGTFRAME
+/* §2024 ★★★★★ **最浅上下文**下探 `ieee80211_getmgtframe`。
+ * 能成功 ⇒ §2014 的"调用链太深导致失败"假设成立，把库的发帧动作搬到这一层，
+ * 库的整个连接状态机就活了（这是唯一能救活库侧发送的杠杆点）。
+ * 必须放 `.flash.text`：IRAM 已零余量（上一版内联进函数导致溢出 28 字节）。 */
+__attribute__((section(".flash.text")))
+void s3_probe_getmgt(void)
+{
+    extern int ieee80211_getmgtframe(void *o, int a, int b);
+    extern int s3_ets_printf(const char *, ...);
+    u32 o = 0u;
+    int rr = ieee80211_getmgtframe(&o, 24, 6);
+    *(volatile u32 *)(void *)0x500003C0u = (u32)rr;
+    *(volatile u32 *)(void *)0x500003C4u = o;
+    s3_ets_printf("[cone] r=%d\n", rr);
+}
+#endif
+
+#ifdef S3_TOPAUTH
+/* §2025 ★★★★★ **在顶层上下文调库的发帧接口。**
+ *
+ * §2024 已证明：`ieee80211_getmgtframe` 在**浅上下文**（本函数入口，第 103 行）
+ * 返回 **0x3FCC6B00 成功**，而在扫描循环的深层上下文里恒返回 0。
+ * ⇒ 库的发帧链路本身是好的，只是**调用深度**的问题。
+ * 所以把"发认证帧"搬到 `s3_wifi_associate` 的**结尾**（同样是最浅层），
+ * 直接调库的 `ieee80211_send_mgmt(node, 0xB0, 0x00010000)`：
+ * 它会走 auth_construct → getmgtframe → ic_ebuf_alloc 的**完整库路径**，
+ * 帧的每一个字节（含 RSN/能力字段）都由库自己填，比端口手拼的正确得多。
+ * node 来自 RTC（`tbl[2]` 回调在 `ap found` 时写下）。
+ * 必须放 `.flash.text`：IRAM 零余量。 */
+__attribute__((section(".flash.text")))
+void s3_top_send_auth(void)
+{
+    extern int ieee80211_send_mgmt(void *n, int t, int a);
+    extern int s3_ets_printf(const char *, ...);
+#ifdef S3_EB_REBUILD
+    { extern void s3_eb_rebuild(void); s3_eb_rebuild(); }
+#endif
+#ifdef S3_PROBE_MGTFRAME
+    { extern void s3_probe_getmgt(void); s3_probe_getmgt(); }
+#endif
+    {
+    u32 np = *(volatile u32 *)(void *)0x500003E4u;
+    if (np == 0u) {
+        np = *(volatile u32 *)(void *)0x500003F0u;
+    }
+    if (np != 0u) {
+        *(volatile u32 *)(void *)0x500003E8u =
+            (u32)ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
+        s3_ets_printf("[cone] r=%d\n",
+                      (int)*(volatile u32 *)(void *)0x500003E8u);
+    }
+    }
+}
+#endif
+
 u32 s3_wifi_associate(const char *ssid, const char *pass)
 {
     /* 320 字节全零：wifi_sta_config_t 现在约 184 字节，但不同 IDF 版本会变长。
@@ -4664,6 +4736,23 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
 #endif
         cnx_start_handoff_cb((void *)0);
     }
+#endif
+#ifdef S3_EB_REBUILD
+    /* §2027 ★★★★★ **扫描把 eb 池耗光了，重新建池。**
+     * 证据（§2024/§2026）：同一个函数、同一个深度，
+     * 入口处 `ieee80211_getmgtframe` 返回 0x3FCC6B00（成功），
+     * 扫描结束处返回 0（失败）⇒ 不是调用深度，是**资源被扫描吃光**。
+     * `esf_buf_setup_static` 的 used(+14) 只增不减，capacity(+16) 很小（4），
+     * 所以先 `s3_eb_reset_counts()` 清 used，再重跑 `esf_buf_setup()` 补池。 */
+    { extern void s3_eb_rebuild(void); s3_eb_rebuild(); }
+#endif
+#ifdef S3_PROBE_MGTFRAME
+    /* §2026 同一深度、扫描之后再探一次：若这里失败而入口处成功，
+     * 就说明不是"调用深度"，而是**扫描把 eb 池/相关状态用光了**。 */
+    { extern void s3_probe_getmgt(void); s3_probe_getmgt(); }
+#endif
+#ifdef S3_TOPAUTH
+    { extern void s3_top_send_auth(void); s3_top_send_auth(); }
 #endif
     return (u32)r5;
 }
@@ -6121,6 +6210,18 @@ void s3_timer_sweep(void)
                 fr[24] = 0u; fr[25] = 0u;   /* alg = Open */
                 fr[26] = 1u; fr[27] = 0u;   /* seq = 1 */
                 fr[28] = 0u; fr[29] = 0u;   /* status = 0 */
+                /* §2023 记录**发送瞬间**的信道管理器状态：扫描在跳信道，
+                 * 如果 home/current 不是 6，帧不会真的上天。
+                 * g_chm = *(u32*)0x3fcef850，+80 = home、+82 = current。 */
+                {
+                    u32 chmp = *(volatile u32 *)(void *)0x3fcef850u;
+                    u32 hc = 0u;
+                    if (chmp != 0u) {
+                        hc = (u32)*(volatile u8 *)(void *)(chmp + 80u)
+                           | ((u32)*(volatile u8 *)(void *)(chmp + 82u) << 8);
+                    }
+                    *(volatile u32 *)(void *)0x500003C8u = hc;
+                }
                 *(volatile u16 *)(void *)(d + 22u) = 6u;
                 *(volatile u32 *)(void *)0x500003E8u =
                     (u32)((s3_tx_fn)(void *)0x400056acu)(eb, 0u);

@@ -42107,3 +42107,48 @@ GDB 复核：`g_ic+0x1a8` 延迟队列**空**、一次性标志 RTC 0x500003F4 =
 
 **下一轮**：确认 AP 的 AUTH 应答是否被收到（RX 侧按 subtype 0xB0 过滤），
 收到后用同样的方式自建 ASSOC REQ 发出去。
+
+### §2023–2028 ★★★★★ **eb 池才是真凶；发送失败不是调用深度，是资源**
+
+#### §2023 发送瞬间的信道是对的
+把 `g_chm`（0x3fcef850）+80(home)/+82(current) 在**发帧那一瞬间**记到
+RTC 0x500003C8：真板读回 **0x00000606** ⇒ home=6、current=6 ✓。
+扫描在跳信道这件事没有坑到我们，帧是在正确的信道上交给 MAC 的。
+
+#### §2024 ★ 同一个函数，入口成功、出口失败
+在 `s3_wifi_associate()` **入口**（最浅上下文）调
+`ieee80211_getmgtframe(&o, 24, 6)` → **返回 0x3FCC6B00（成功）**。
+§2014 曾把这个函数判成"不可用"，其实它是好的。
+
+#### §2026 ★ 扫描结束处再探 → **失败（0）**
+同一个函数、同一个深度，扫描之后就成了 0。
+⇒ **不是调用深度**（§2024 的假设被推翻），是**扫描把资源吃光了**。
+
+#### §2027 资源是什么：eb 池
+`esf_buf_setup_static` 的描述符里 `used(+14)` 只增不减、`capacity(+16)` 极小（4）。
+每 `getmgtframe` 一次就消耗一格，几次之后就永久 NULL。
+`esf_buf_reset_counts()` 只清 used，**从没把 capacity 抬回去**（§2020）。
+重跑 `esf_buf_setup()` 是个候选修复，但真板日志给出了更根本的原因 ↓
+
+#### §2028 ★★★★★ **库自己的 eb 池根本没建起来**
+真板日志结尾（connect 之后）：
+```
+[v3]wifi|Init data frame dynamic rx buffer num: 1157657381   ← 0x45030C65 垃圾值
+[heap] 分配失败 n=600
+[v2]wifi|esf_buf_setup_static: alloc eb fail(1070362016)
+```
+- `esf_buf_setup_static` **失败了** ⇒ 所有 eb 池都是空的 ⇒
+  `getmgtframe` 必然失败 ⇒ 库发不出任何管理帧。
+- 失败的直接原因是 **WiFi 堆分配不出 600 字节**（WiFi 堆 56KB 已被吃干）。
+
+**已排除**：配置 blob 本身是对的。GDB 读 `g_wifi_cfg_blob`(0x3fcc5eec)：
+`+48=10 (static_rx) / +52=32 (dynamic_rx) / +56=1 (tx_buf_type) /
++60=8 (static_tx) / +64=32 (dynamic_tx) / +144=0x1F2F3F4F (magic)` 全部正确。
+所以那个 1157657381 **不来自配置结构**，是 `g_ic` 里某个字段没被初始化
+（或 `ic_esf_alloc` 失败后残留）。
+
+**结论**：下一轮的靶心是**让 `esf_buf_setup_static` 成功** ——
+要么把 WiFi 堆做大 / 提前腾出 600 字节，要么把
+`ic->ic_rxbuf_num` 这类"垃圾字段"在 init 后强制写成正常值（0/8）。
+只要 eb 池建起来，库的发帧链（§2024 已证入口可用）就活了，
+整个连接状态机（auth→assoc→4-way）就都由库自己跑。
