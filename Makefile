@@ -1069,7 +1069,7 @@ X86S_C6    := $(X86S_MAIN) kernel/task.c6 kernel/tick.c6 \
 
 # personality 的 bring-up 目标（L1 ring3 / L2 ELF）不链接调度器，
 # 免得带入 port_cur_ctx 之类的调度钩子。
-ifneq ($(filter user elf g0 g0n g1 g1f g2 fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 net ip ping udp tcp iso fatw alp chrome g4,$(X86S_NAME)),)
+ifneq ($(filter user elf g0 g0n g1 g1f g2 fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 net ip ping udp tcp iso fatw alp chrome g4 g5,$(X86S_NAME)),)
 X86S_C6    := $(X86S_MAIN)
 endif
 
@@ -1082,7 +1082,7 @@ X86S_C6        += kernel/vfs.c6 kernel/romfs.c6 kernel/ramfs.c6 \
                   kernel/fsapi.c6 kernel/blkdev.c6 kernel/fatfs.c6 kernel/heap.c6
 # vfs 走的是"精简对象列表"，里面本来就有 mmu.o/ata.o；只有默认完整内核目标
 # 才需要额外补这两个（重复传同一个 .o 会 multiple definition）。
-ifneq ($(filter user elf fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 net ip ping udp tcp iso fatw alp chrome g4,$(X86S_NAME)),)
+ifneq ($(filter user elf fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 net ip ping udp tcp iso fatw alp chrome g4 g5,$(X86S_NAME)),)
 X86S_OBJ_EXTRA :=
 else
 X86S_OBJ_EXTRA := $(X86S_DIR)/obj/mmu.o $(X86S_DIR)/obj/ata.o $(X86S_DIR)/obj/fwcfg.o
@@ -1125,7 +1125,7 @@ X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
 endif
 
 # L2/L3 载荷：再多带磁盘、ELF64 加载器与 initramfs。
-ifneq ($(filter elf g0 g0n g1 g1f g2 fs dyn vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 net ip ping udp tcp iso fatw chrome g4,$(X86S_NAME)),)
+ifneq ($(filter elf g0 g0n g1 g1f g2 fs dyn vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 net ip ping udp tcp iso fatw chrome g4 g5,$(X86S_NAME)),)
 X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
               $(X86S_DIR)/obj/console.o $(X86S_DIR)/obj/irq.o \
               $(X86S_DIR)/obj/irq_asm.o $(X86S_DIR)/obj/libc.o \
@@ -2536,8 +2536,28 @@ $(CHROME_ROOT)/usr/bin/c6chrome-display: $(G3_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)
 	cp $(G3_ELF) $@
 
+# G5：guest 里的最小 Wayland 合成器。$(G4_ELF) 就是独立 main 的 c6wl
+# （G4 的演示客户端是另一个二进制，不跟着进 rootfs）。
+$(CHROME_ROOT)/usr/bin/c6wl: $(G4_ELF) $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $(G4_ELF) $@
+
+# G5 诊断探针：比对 mmap 与 pread 的文件内容（怀疑文件页映射串页）。
+C6MMTEST_SRC := tests/c6mmtest.c
+C6MMTEST_ELF := $(X86)/c6mmtest.elf
+
+$(C6MMTEST_ELF): $(C6MMTEST_SRC)
+	@mkdir -p $(dir $@)
+	gcc -static -Os -s -o $@ $<
+
+$(CHROME_ROOT)/usr/bin/c6mmtest: $(C6MMTEST_ELF) $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $(C6MMTEST_ELF) $@
+
 $(CHROME_CPIO): $(CHROME_ROOT)/.extracted $(CHROME_MARK) \
-	$(CHROME_ROOT)/usr/bin/c6chrome-display tools/mk-initramfs.py
+	$(CHROME_ROOT)/usr/bin/c6chrome-display $(CHROME_ROOT)/usr/bin/c6wl \
+	$(CHROME_ROOT)/usr/bin/c6mmtest \
+	tools/mk-initramfs.py
 	python3 tools/mk-initramfs.py $@ $(CHROME_ROOT)
 
 $(CHROME_DISK): $(CHROME_CPIO)
@@ -2553,7 +2573,23 @@ x86-chrome: caps-check-x86 $(CD0_BIN) $(CHROME_CPIO)
 		C6OS_NET=1 C6_DEFS=-DC6OS_CHROME=1 $(CHROME_KER)
 	python3 tools/mkiso.py --boot $(CD0_BIN) --kernel $(CHROME_KER) -o $(CHROME_ISO)
 
-check-linuxabi-g0-rootfs: x86-chrome $(CHROME_DISK)
+# 真正跑 guest Chrome 需要 ISO + 第二块盘（rootfs.img 走 fw_cfg）。
+x86-chrome-run: x86-chrome $(CHROME_DISK)
+
+# G5：同一套 Chrome rootfs，内核换成 C6OS_G5（c6wl + Chrome on Wayland）。
+G5_KER := $(X86)/g5/flat.bin
+G5_ISO := $(X86)/g5/g5.iso
+
+x86-g5: caps-check-x86 $(CD0_BIN) $(CHROME_CPIO)
+	@rm -rf $(X86)/g5
+	@mkdir -p $(X86)/g5
+	$(MAKE) X86S_NAME=g5 X86S_MAIN=tests/t_iso_alpine.c6 LINUX_ABI=1 C6OS_VFS=1 \
+		C6OS_NET=1 C6_DEFS=-DC6OS_G5=1 $(G5_KER)
+	python3 tools/mkiso.py --boot $(CD0_BIN) --kernel $(G5_KER) -o $(G5_ISO)
+
+x86-g5-run: x86-g5 $(CHROME_DISK)
+
+check-linuxabi-g0-rootfs: x86-chrome-run
 	@set -e; \
 	 log=$$(mktemp /tmp/check-chrome.XXXXXX.log); \
 	 set +e; \
@@ -2920,7 +2956,12 @@ check-linuxabi-g1: x86-g1 x86-g1f
 		-boot c -nographic -serial stdio -monitor none -no-reboot 2>&1 \
 		| tr -d '\r' > $$log2 || true; \
 	 grep -q "^PASS: g1futex" $$log2 || { echo "FAIL: linuxabi-g1 (futex)"; tail -40 $$log2; exit 1; }; \
-	 echo "PASS: linuxabi-g1（futex 作用域 + memfd/seals/mremap/madvise/1TB）"
+	 bash tools/check-linuxabi-g1-chrome.sh; \
+	 echo "PASS: linuxabi-g1（futex 作用域 + memfd/seals/mremap/madvise/1TB + headless dump-dom）"
+
+# C1 单独入口：只跑 guest Chrome `--headless=new --dump-dom`（G1-8，见 docs §6）。
+check-linuxabi-g1-chrome:
+	@bash tools/check-linuxabi-g1-chrome.sh
 
 # G2：/dev/fb0（1280x800 XRGB8888，mmap 共享扫描缓冲）+ /dev/input/event0
 # （24B input_event + 注入 + poll）。判定只看串口里测试自己打的 PASS 行。
@@ -4152,3 +4193,17 @@ lwipcheck:
 	   $(LWIP_HOST_SRCS) port/s3/lwip/sys_arch.c \
 	   port/s3/lwip/host/arch_stub.c tests/sys_arch_host_test.c
 	./$(LWIP_HOST_DIR)/sys_arch_test
+
+# ---- G5：Chrome on Wayland（C3/C4）验收 -----------------------------------
+# 快速验收与 30 分钟长稳各自独立；脚本当前是 RED（guest Chrome 仍崩溃）。
+.PHONY: check-linuxabi-g5 check-linuxabi-g5-long x86-g5 x86-g5-run
+check-linuxabi-g5:
+	@bash tools/check-linuxabi-g5.sh
+
+check-linuxabi-g5-long:
+	@bash tools/check-linuxabi-g5-long.sh
+
+# ---- G6：性能收口（单次 QEMU + 串口标记阈值） ---------------------------
+.PHONY: perf-linuxabi-g6
+perf-linuxabi-g6:
+	@bash tools/perf-linuxabi-g6.sh

@@ -60,7 +60,7 @@ _start:
     movl %eax, %cr3
 
     movl %cr4, %eax
-    orl $0x20, %eax            /* PAE */
+    orl $0x620, %eax           /* PAE | OSFXSR | OSXMMEXCPT */
     movl %eax, %cr4
 
     movl $0xC0000080, %ecx     /* EFER */
@@ -69,6 +69,8 @@ _start:
     wrmsr
 
     movl %cr0, %eax
+    andl $0xFFFFFFF3, %eax     /* 清 EM/TS */
+    orl $0x10002, %eax         /* WP | MP */
     orl $0x80000001, %eax      /* PG | PE */
     movl %eax, %cr0
 

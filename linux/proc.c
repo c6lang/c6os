@@ -8,6 +8,7 @@
 #include <c6os/linux_abi.h>
 #include <c6os/linux_proc.h>
 #include <c6os/linux_dev.h>
+#include <c6os/linux_vma.h>
 #include <c6os/port.h>
 
 /* LX_ARG_MAX / LX_ARG_BYTES 见 linux_abi.h（elf64.c 压栈时也用同一份）。 */
@@ -77,6 +78,22 @@ static void pdec_(u32 v)
         port_putc((int)b[k]);
     }
 }
+
+/* TEMP proc 调试：定位 fork/clone 崩溃时打印子进程初始 RIP/RSP。 */
+#ifndef C6OS_DEBUG_PROC
+#define C6OS_DEBUG_PROC 0
+#endif
+
+#if C6OS_DEBUG_PROC
+static void phex_(u64 v)
+{
+    int i;
+
+    for (i = 15; i >= 0; i--) {
+        port_putc("0123456789abcdef"[(v >> (u8)(4 * i)) & 0xfull]);
+    }
+}
+#endif
 
 /* 汇编侧（port/x86_64/user_entry.S） */
 extern void lx_ctx_switch(u64 *save_sp, u64 new_sp);
@@ -201,6 +218,7 @@ static int slot_alloc_(void)
         if (p != (LxProc *)0 && p->state == LX_P_FREE) {
             mem_zero_((u8 *)p, (u64)sizeof(*p));
             p->kstack_top = (u64)g_proc[i].kstk + LX_KSTACK_SIZE;
+            port_fpu_init(p->fx_state);
             return (int)i;
         }
     }
@@ -228,6 +246,7 @@ static int slot_alloc_(void)
         g_proc[i].p = p;
         g_proc[i].kstk = ks;
         p->kstack_top = (u64)ks + LX_KSTACK_SIZE;
+        port_fpu_init(p->fx_state);
         return (int)i;
     }
     return -1;
@@ -437,6 +456,8 @@ static void switch_to_(int next)
         c->brk = lx_brk_get();
         c->mmap_top = lx_mmap_top_get();
         sync_to_leader_(c);                /* 再刷给组长（线程共享） */
+        /* 用户态 XMM/x87 是线程私有上下文；被抢占/让出时先把活状态存回 PCB。 */
+        port_fpu_save(c->fx_state);
     }
     g_cur = next;
     sync_from_leader_(p);                  /* 上 CPU 前从组长取最新的 */
@@ -459,6 +480,7 @@ static void switch_to_(int next)
      * 统一等 lx_syscall() 出口投递，那儿拿到的 rax 才是真正返回值。 */
     (void)p->irq_frame;
     x86_resume_frame = (u64)(&p->f);
+    port_fpu_restore(p->fx_state);         /* 上 CPU 前装载该线程的 XMM/x87 */
     if (c == (LxProc *)0) {
         return;
     }
@@ -540,6 +562,35 @@ static void stall_check_(LxProc *c)
          * 或者当前进程压根没阻塞：都不该动别人的状态。 */
         return;
     }
+#if C6OS_DEBUG_PROC
+    {
+        static u64 stall_last_tick;
+        u32 di;
+
+        /* 按 PIT tick 限速：200Hz 下 400 tick ≈ 2 秒，卡死时只定期打一行。 */
+        if (stall_last_tick == 0ull ||
+            (u64)g_irq_ticks - stall_last_tick >= 400ull) {
+            stall_last_tick = (u64)g_irq_ticks;
+            port_puts("[stall] st:1=READY 2=RUN 3=ZOMBIE 4=BLOCK 5=STOP; w:5=VFORK");
+            for (di = 0u; di < g_proc_cap; di++) {
+                LxProc *sq = g_proc[di].p;
+
+                if (sq == (LxProc *)0 || sq->state == LX_P_FREE) {
+                    continue;
+                }
+                port_puts(" pid=");
+                pdec_(sq->pid);
+                port_puts(" st=");
+                pdec_(sq->state);
+                port_puts(" w=");
+                pdec_(sq->wait_kind);
+                port_puts(" vf=");
+                pdec_(sq->vfork_child);
+            }
+            port_puts("\n");
+        }
+    }
+#endif
     for (i = 0u; i < g_proc_cap; i++) {
         LxProc *q = g_proc[i].p;
 
@@ -1068,6 +1119,39 @@ LxProc *lx_proc_find(i64 pid)
     return (LxProc *)0;
 }
 
+/* CLONE_VFORK：子进程 exec 成功或退出时唤醒父进程。
+ * 这是一个**完成量**而不是边沿事件：子进程可能在父进程还没进 block 之前
+ * 就已经 exec 完（定时器抢占窗口），所以 vfork_child 的清零必须无条件
+ * 生效，父进程的等待循环只认这个标志。 */
+static void vfork_wake_(u32 child_pid)
+{
+    LxProc *ch = lx_proc_find((i64)child_pid);
+    LxProc *par;
+
+    if (ch == (LxProc *)0) {
+        return;
+    }
+    par = lx_proc_find((i64)ch->ppid);
+    if (par != (LxProc *)0 && par->vfork_child == child_pid) {
+#if C6OS_DEBUG_PROC
+        port_puts("[vfork] wake child=");
+        pdec_(child_pid);
+        port_puts(" par=");
+        pdec_(par->pid);
+        port_puts(" pst=");
+        pdec_(par->state);
+        port_puts("\n");
+#endif
+        par->vfork_child = 0u;
+        if (par->wait_kind == LX_WAIT_VFORK) {
+            par->wait_kind = LX_WAIT_NONE;
+        }
+        if (par->state == LX_P_BLOCK) {
+            par->state = LX_P_READY;
+        }
+    }
+}
+
 void lx_proc_wake(LxProc *p)
 {
     if (p->state == LX_P_BLOCK) {
@@ -1305,6 +1389,8 @@ void lx_proc_exit(u64 code)
     c->state = LX_P_ZOMBIE;
     c->stopsig = 0u;                       /* 停止态退出：不再报 stop */
     c->wait_kind = LX_WAIT_NONE;
+    /* CLONE_VFORK 子进程在 exec 前就退出（exec 失败/_exit）：父进程必须醒。 */
+    vfork_wake_(c->pid);
     /* 注意：AS 的最后一个引用留到父进程 wait4 收尸时才放（见 wait4）。
      * SIGCHLD 的 si_code 必须精确到"怎么结束的"：shell 靠 WIFSIGNALED 分支
      * 决定回显什么，笼统报 SI_USER 会让它把"被信号杀"当成正常退出。 */
@@ -1372,6 +1458,10 @@ u64 lx_proc_fork(LxRegs *r)
         port_as_destroy(as);
         return (u64)0 - LX_ENOMEM;
     }
+    if (lx_vma_copy(as, par->as) != 0) {
+        port_as_destroy(as);
+        return (u64)0 - LX_ENOMEM;
+    }
     ch = g_proc[slot].p;                   /* slot_alloc_ 已清零并填好 kstack_top */
     ch->pid = (u32)g_pid_next;
     g_pid_next++;
@@ -1395,9 +1485,23 @@ u64 lx_proc_fork(LxRegs *r)
     ch->f.r.rax = 0ull;                   /* fork 在子进程里返回 0 */
     ch->f.user_rsp = pf->user_rsp;
     ch->fs_base = par->fs_base;
+    /* FPU/SSE 状态随 fork 复制：Linux 下子进程看到的是父进程当前 XMM/x87。 */
+    port_fpu_save(par->fx_state);
+    mem_copy_(ch->fx_state, par->fx_state, 512ull);
     ch->started = 0u;
     lx_sig_fork(ch, par);
     ch->state = LX_P_READY;
+#if C6OS_DEBUG_PROC
+    port_puts("[fork] ");
+    pdec_(par->pid);
+    port_puts("->");
+    pdec_(ch->pid);
+    port_puts(" rsp=");
+    phex_(ch->f.user_rsp);
+    port_puts(" rip=");
+    phex_(ch->f.r.rcx);
+    port_puts("\n");
+#endif
     {
         u64 k_;
 
@@ -1943,6 +2047,15 @@ u64 lx_proc_execve(u64 upath, u64 uargv, u64 uenvp, LxRegs *r)
     r->rbx = 0ull;
     r->rax = 0ull;
     ((LxFrame *)r)->user_rsp = rsp;
+#if C6OS_DEBUG_PROC
+    port_puts("[exec] pid=");
+    pdec_(cur_()->pid);
+    port_puts(" path=");
+    port_puts(path);
+    port_puts("\n");
+#endif
+    /* CLONE_VFORK 的约定：execve 成功即释放父进程（不需要等新程序跑起来）。 */
+    vfork_wake_(cur_()->pid);
     return 0ull;
 
 fail:
@@ -3998,6 +4111,13 @@ i64 lx_proc_poll(u64 ufds, u64 nfds, i64 timeout)
         u32 tty = 0u;                  /* 这轮轮询里有没有终端 fd */
         u32 has_sock = 0u;             /* 这轮轮询里有没有 socket fd（M24） */
 
+        /* 同进程的其它线程可能在本 poll 阻塞期间 fork：port_as_copy 会把
+         * 父进程所有可写页重新标成 COW。内核直接写 revents 前必须再校验并
+         * 私有化一遍，否则 CR0.WP=1 下会从内核态踩只读页触发 #PF。 */
+        if (nfds != 0ull &&
+            lx_user_ok(ufds, nfds * 8ull, C6OS_PROT_R | C6OS_PROT_W) == 0) {
+            return n_((u64)LX_EFAULT);
+        }
         if (C6OS_NET) {
             lx_net_pump();             /* 轮询式网卡：收 ARP 应答/DNS 响应 */
         }
@@ -4280,16 +4400,21 @@ u64 lx_proc_write(u64 fd, u64 ubuf, u64 len)
 
 /* ---- L7：线程创建 / 退出 / futex ----------------------------------------- */
 
-/* clone(CLONE_VM)：新线程共享页表，只在 clone 给的栈上跑。 */
+/* clone(CLONE_VM)：新线程共享页表，只在 clone 给的栈上跑。
+ * CLONE_VFORK：vfork/posix_spawn 语义 —— 子进程暂时共享页表，父进程挂起，
+ * 直到子进程 execve（换新 AS）或退出才返回。 */
 u64 lx_proc_clone_thread(LxRegs *r, u64 flags, u64 child_stack, u64 ptid,
                          u64 ctid, u64 tls)
 {
     LxProc *par = cur_();
+    LxFrame *pf = (LxFrame *)r;
     LxProc *ch;
     u32 tid;
     int slot;
+    int is_vfork = ((flags & LX_CLONE_VFORK) != 0ull) ? 1 : 0;
+    u64 i;
 
-    if (par == (LxProc *)0 || child_stack == 0ull) {
+    if (par == (LxProc *)0 || (child_stack == 0ull && is_vfork == 0)) {
         return (u64)0 - LX_EINVAL;
     }
     slot = slot_alloc_();
@@ -4300,24 +4425,81 @@ u64 lx_proc_clone_thread(LxRegs *r, u64 flags, u64 child_stack, u64 ptid,
     ch->pid = (u32)g_pid_next;
     g_pid_next++;
     tid = ch->pid;
-    ch->tgid = par->tgid;
-    ch->ppid = par->ppid;
+    if (is_vfork != 0) {
+        /* 完成量必须在子进程变 READY 之前置位：否则 200Hz 定时器可能在
+         * 父进程进 block 之前抢占它，子进程先 exec 完就把边沿唤醒丢了。 */
+        par->vfork_child = tid;
+        par->wait_kind = LX_WAIT_VFORK;
+    }
+    if (is_vfork != 0) {
+        /* vfork 子进程是独立进程（新线程组），只是暂时与父进程共享 AS。 */
+        ch->tgid = ch->pid;
+        ch->ppid = par->pid;
+        ch->pgid = par->pgid;
+        ch->sid = par->sid;
+    } else {
+        ch->tgid = par->tgid;
+        ch->ppid = par->ppid;
+    }
     ch->as = par->as;                      /* 共享页表：不复制 */
-    port_as_ref(ch->as);                   /* 线程组每个成员持一个引用 */
+    port_as_ref(ch->as);                   /* 线程组 / vfork 进程各持一个引用 */
     ch->brk = par->brk;
     ch->mmap_top = par->mmap_top;
     ch->f.r = *r;                          /* 继承父线程的陷入帧 */
     ch->f.r.rax = 0ull;                    /* 线程里 clone 返回 0 */
-    ch->f.user_rsp = child_stack;          /* 跑在 clone 给的栈上 */
+    ch->f.user_rsp = ((is_vfork != 0) && child_stack == 0ull) ? pf->user_rsp
+                                                              : child_stack;
     ch->state = LX_P_READY;
     ch->started = 0u;
+#if C6OS_DEBUG_PROC
+    port_puts(is_vfork != 0 ? "[vfork] " : "[clone] ");
+    pdec_(par->pid);
+    port_puts("->");
+    pdec_(tid);
+    port_puts(" tgid=");
+    pdec_(ch->tgid);
+    port_puts(" rsp=");
+    phex_(ch->f.user_rsp);
+    port_puts(" rip=");
+    phex_(ch->f.r.rcx);
+    port_puts(" flags=");
+    phex_(flags);
+    port_puts("\n");
+#endif
     ch->clear_tid = ((flags & LX_CLONE_CHILD_CLEARTID) != 0ull) ? ctid : 0ull;
     ch->fs_base = ((flags & LX_CLONE_SETTLS) != 0ull) ? tls : par->fs_base;
+    /* 新线程/子进程的 FPU/SSE 初值继承创建者当前状态（之后各自独立切换）。 */
+    port_fpu_save(par->fx_state);
+    mem_copy_(ch->fx_state, par->fx_state, 512ull);
     lx_sig_fork(ch, par);                  /* 继承 handler/屏蔽，清挂起 */
-    /* 线程共享**同一个** fd 表对象（ref+1），不复制数组：同一线程组里一个线程
-     * open 出来的 fd，另一个线程立刻能看到；关闭也是整组生效。 */
-    ch->fd = par->fd;
-    lx_fdtab_ref(ch->fd);
+    if (is_vfork != 0) {
+        /* vfork 子进程是 fork 语义：fd 表复制，避免它 exec 前 close 影响父进程；
+         * 底层文件描述仍随复制共享（同一 open file description）。 */
+        ch->fd = lx_fdtab_copy(par->fd);
+        if (ch->fd == (LxFdTab *)0) {
+            ch->state = LX_P_FREE;
+            ch->pid = 0u;
+            port_as_unref(ch->as);
+            ch->as = 0ull;
+            par->vfork_child = 0u;
+            if (par->wait_kind == LX_WAIT_VFORK) {
+                par->wait_kind = LX_WAIT_NONE;
+            }
+            return (u64)0 - LX_ENOMEM;
+        }
+        for (i = 0ull; i < (u64)ch->fd->cap; i++) {
+            if (ch->fd->ent[i].node == LX_FD_NONE) {
+                continue;
+            }
+            pipe_ref_(&ch->fd->ent[i]);
+            lx_fs_ref_ent(&ch->fd->ent[i]);
+        }
+    } else {
+        /* 线程共享**同一个** fd 表对象（ref+1），不复制数组：同一线程组里一个
+         * 线程 open 出来的 fd，另一个线程立刻能看到；关闭也是整组生效。 */
+        ch->fd = par->fd;
+        lx_fdtab_ref(ch->fd);
+    }
     setup_trampoline_(ch);
     if (ptid != 0ull && lx_user_ok(ptid, 4ull, C6OS_PROT_W) != 0) {
         *(u32 *)ptid = tid;
@@ -4326,7 +4508,16 @@ u64 lx_proc_clone_thread(LxRegs *r, u64 flags, u64 child_stack, u64 ptid,
         lx_user_ok(ctid, 4ull, C6OS_PROT_W) != 0) {
         *(u32 *)ctid = tid;
     }
-    lx_proc_yield();                       /* 先让新线程跑一段 */
+    if (is_vfork != 0) {
+        /* Linux vfork：父进程必须挂起，直到子进程 execve 或 exit。
+         * 只认 vfork_child 这个完成量；被信号误唤醒会继续睡。 */
+        while (par->vfork_child != 0u) {
+            par->wait_kind = LX_WAIT_VFORK;
+            lx_proc_block();
+        }
+    } else {
+        lx_proc_yield();                   /* 先让新线程跑一段 */
+    }
     return (u64)tid;
 }
 

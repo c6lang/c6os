@@ -62,6 +62,43 @@ static void put_dec(u64 v)
     }
 }
 
+/* 内存调试埋点：默认关闭，`-DC6OS_DEBUG_MM=1` 打开。
+ * 只记 >=1MB 的 mmap/mprotect 和落在 V8 sandbox 高地址区间的调用，避免刷屏。 */
+#ifndef C6OS_DEBUG_MM
+#define C6OS_DEBUG_MM 0
+#endif
+
+#if C6OS_DEBUG_MM
+#define MM_CAGE_LO 0x10000000000ull
+#define MM_CAGE_HI 0x20000000000ull
+
+static int mm_interesting(u64 addr, u64 len)
+{
+    return (len >= 0x100000ull) ||
+           (addr >= MM_CAGE_LO && addr < MM_CAGE_HI) ||
+           (addr + len >= MM_CAGE_LO && addr + len < MM_CAGE_HI);
+}
+
+static void mm_log(const char *op, u64 addr, u64 len, u64 a, u64 b)
+{
+    LxProc *p = lx_cur_proc();
+
+    port_puts("[mm] ");
+    port_puts(op);
+    port_puts(" pid=");
+    put_dec((p != (LxProc *)0) ? (u64)p->pid : 0ull);
+    port_puts(" addr=");
+    put_hex(addr);
+    port_puts(" len=");
+    put_hex(len);
+    port_puts(" a=");
+    put_hex(a);
+    port_puts(" b=");
+    put_hex(b);
+    port_puts("\n");
+}
+#endif
+
 void lx_proc_init(u64 as, u64 brk_start)
 {
     g_as = as;
@@ -297,6 +334,16 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     if (n == 0ull) {
         return neg(LX_EINVAL);
     }
+#if C6OS_DEBUG_MM
+    if (mm_interesting(addr, len)) {
+        mm_log("mmap", addr, len, prot, flags);
+        port_puts("[mm]   fd=");
+        put_dec(fd);
+        port_puts(" off=");
+        put_hex(off);
+        port_puts("\n");
+    }
+#endif
     if ((prot & 2ull) != 0ull) {
         perm |= C6OS_PROT_W;
     }
@@ -330,6 +377,11 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         lx_vma_remove(g_as, at, at + n);   /* 覆盖映射：旧记账先作废 */
         (void)port_as_unmap(g_as, at, n);  /* 惰性映射下旧页不会自己消失 */
     }
+#if C6OS_DEBUG_MM
+    if (mm_interesting(at, n)) {
+        mm_log("mmap-at", at, n, prot, flags);
+    }
+#endif
     if (mf != (LxFile *)0 && mf->kind == LX_FD_DEV && mf->dev != 0u) {
         /* G2：设备 mmap 走 ops（/dev/fb0 把扫描缓冲的物理页直接挂进页表）。
          * VMA 只在这里做临时描述：设备回调不能改地址，只能映射 [start,end)。 */
@@ -403,8 +455,18 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         if (dev_map != 0) {               /* 设备页已经挂上：回滚用户引用 */
             (void)port_as_unmap(g_as, at, n);
         }
+#if C6OS_DEBUG_MM
+        if (mm_interesting(at, n)) {
+            mm_log("mmap-fail", at, n, prot, flags);
+        }
+#endif
         return neg(LX_ENOMEM);            /* 区间冲突/记账 OOM */
     }
+#if C6OS_DEBUG_MM
+    if (mm_interesting(at, n)) {
+        mm_log("mmap-ok", at, n, prot, flags);
+    }
+#endif
     return at;
 }
 
@@ -807,6 +869,12 @@ void lx_syscall_do(LxRegs *r)
         {
             u64 end = a0 + ((a1 + 4095ull) & ~4095ull);
 
+#if C6OS_DEBUG_MM
+            if (mm_interesting(a0, a1)) {
+                mm_log("mprotect", a0, a1, a2, 0ull);
+            }
+#endif
+
             /* 先过 VMA：Linux 对"保护一段没映射的地址"返回 ENOMEM。只改页表
              * 而不管记账，会让后续 munmap/栈增长按旧属性判断。 */
             if (lx_vma_protect(g_as, a0, end, (u32)a2) != 0) {
@@ -814,9 +882,18 @@ void lx_syscall_do(LxRegs *r)
                 return;
             }
             /* 再改已存在的 PTE。惰性页没有 PTE 可改：VMA 记账成功就算成功，
-             * 页会在缺页时按新 prot 生成（Linux 对未触碰页同样不做事）。 */
-            (void)port_as_protect(g_as, a0, (a1 + 4095ull) & ~4095ull,
-                                  (u32)a2);
+             * 页会在缺页时按新 prot 生成（Linux 对未触碰页同样不做事）。
+             * port_as_protect 缺页时跳过继续；只有 COW 私有化分配失败（-3）
+             * 才是真 ENOMEM。 */
+            {
+                int prc = port_as_protect(g_as, a0, (a1 + 4095ull) & ~4095ull,
+                                          (u32)a2);
+
+                if (prc == -3) {
+                    r->rax = neg(LX_ENOMEM);
+                    return;
+                }
+            }
             r->rax = 0ull;
         }
         return;
@@ -1133,8 +1210,13 @@ void lx_syscall_do(LxRegs *r)
         return;
 
     case LX_SYS_fork:
-    case LX_SYS_vfork:
         r->rax = lx_proc_fork(r);
+        return;
+
+    case LX_SYS_vfork:
+        /* 真 vfork：CLONE_VM|CLONE_VFORK，父进程挂起到子进程 exec/exit。 */
+        r->rax = lx_proc_clone_thread(r, LX_CLONE_VM | LX_CLONE_VFORK,
+                                      0ull, 0ull, 0ull, 0ull);
         return;
 
     case LX_SYS_clone:

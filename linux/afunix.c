@@ -35,6 +35,7 @@ typedef struct {
     u32 off;                          /* STREAM：已经读走的字节数（部分读保留） */
     u32 used;
     u32 nfd;                          /* 附带的 fd 个数 */
+    u32 sender_pid;                   /* 发送方 pid（SO_PASSCRED → SCM_CREDENTIALS） */
     LxFile fds[UNIX_PASS_MAX];        /* fd 状态副本 */
 } UnixMsg;
 
@@ -54,7 +55,8 @@ typedef struct {
     u32  count;
     u32  used;
     u32  refs;                       /* 持有对象的 fd 数（dup2/fork/exec 各算一份） */
-    u32  shut_rd;                    /* shutdown(SHUT_RD/SHUT_RDWR)：本端读关闭 */
+    u32  owner_pid;                  /* 创建该 socket 的进程 pid（SO_PEERCRED 用） */
+    u32  passcred;                   /* SO_PASSCRED：recvmsg 附带 SCM_CREDENTIALS */    u32  shut_rd;                    /* shutdown(SHUT_RD/SHUT_RDWR)：本端读关闭 */
     u32  shut_wr;                    /* shutdown(SHUT_WR/SHUT_RDWR)：本端写关闭 */
     u64  pending[UNIX_BACKLOG];      /* STREAM listen：待 accept 的对端 id */
     u32  phead;
@@ -130,6 +132,7 @@ static u64 unix_obj_new_(u64 type, u64 peer)
     if (i >= g_unix_cap) { return (u64)0 - LX_ENOMEM; }
     {
         UnixSock *s = &g_unix[i];
+        LxProc *cp = lx_cur_proc();
 
         s->used = 1u;
         s->bound = 0u;
@@ -138,6 +141,7 @@ static u64 unix_obj_new_(u64 type, u64 peer)
         s->type = (u32)type;
         s->listening = 0u;
         s->peer = peer;
+        s->owner_pid = (cp != (LxProc *)0) ? cp->pid : 0u;
         s->head = 0u; s->tail = 0u; s->count = 0u;
         s->refs = 0u;
         s->shut_rd = 0u;
@@ -401,6 +405,9 @@ static u64 unix_connect_stream_(UnixSock *s, UnixSock *t)
         u64 server_end = unix_new_obj_(t, me);
 
         if ((i64)server_end < 0) { return server_end; }
+        /* 服务端接受端继承监听 socket 的属主，这样客户端 getsockopt
+         * (SO_PEERCRED) 看到的是服务端进程的 pid。 */
+        g_unix[server_end].owner_pid = t->owner_pid;
         s->peer = server_end;
         s->listener = (u64)(t - g_unix);
         t->pending[t->ptail] = server_end;
@@ -485,6 +492,7 @@ static int unix_enq_(UnixSock *s, const u8 *buf, u32 len,
     m->off = 0u;
     m->used = 1u;
     m->nfd = (nfd > UNIX_PASS_MAX) ? UNIX_PASS_MAX : nfd;
+    m->sender_pid = (lx_cur_proc() != (LxProc *)0) ? lx_cur_proc()->pid : 0u;
     for (i = 0u; i < m->nfd; i++) { m->fds[i] = pass[i]; }
     s->tail = (s->tail + 1u) % UNIX_QDEPTH;
     s->count++;
@@ -754,6 +762,9 @@ u64 lx_unix_recvmsg(u64 fd, u64 umsg, u64 flags)
         u64 got;
         LxFile pass[UNIX_PASS_MAX];
         u32 pass_nfd = 0u;
+        /* 必须在消费消息前取：DGRAM/STREAM 都会把 head 推进，事后再读
+         * 就是下一条消息（或空槽）的发送方，凭据会变成 pid=0。 */
+        u32 msg_pid = (s->count != 0u) ? s->q[s->head].sender_pid : 0u;
 
         if (s->type == 1u) {
             /* STREAM：字节流，跨消息合并；带 fd 的消息收下后停，cmsg 对齐 */
@@ -783,28 +794,70 @@ u64 lx_unix_recvmsg(u64 fd, u64 umsg, u64 flags)
             pos += k;
         }
         n = (int)got;
-        /* SCM_RIGHTS：安装附带的 fd 到接收方表 */
+        /* SCM_RIGHTS：安装附带的 fd 到接收方表。
+         * Linux 语义：msg_controllen 是**输出**长度。没有 cmsg 时必须清零，
+         * 否则调用方会把输入容量当有效长度，去解析未初始化的控制缓冲
+         * （Chrome 的 socket.cc 就因此读到 0xAAAAAAAA 的假 cmsghdr）。 */
         ctl = *(const u64 *)(umsg + 32ull);
         ctllen = *(const u64 *)(umsg + 40ull);
-        if (pass_nfd != 0u && ctl != 0ull &&
-            ctllen >= UNIX_CMSG_DATA + pass_nfd * 4ull &&
-            lx_user_ok(ctl, ctllen, C6OS_PROT_W) != 0) {
-            u8 c[UNIX_CMSG_DATA];
-            u32 k;
+        *(u64 *)(umsg + 40ull) = 0ull;
+        {
+            u64 off = 0ull;
 
-            for (k = 0u; k < UNIX_CMSG_DATA; k++) { c[k] = 0u; }
-            *(u64 *)c = (u64)(UNIX_CMSG_DATA + pass_nfd * 4ull);
-            *(u32 *)(c + 8ull) = 1u;        /* SOL_SOCKET */
-            *(u32 *)(c + 12ull) = 1u;       /* SCM_RIGHTS */
-            for (k = 0u; k < UNIX_CMSG_DATA; k++) { *(u8 *)(ctl + k) = c[k]; }
-            for (k = 0u; k < pass_nfd; k++) {
-                u64 nfd = lx_unix_fd_install(&pass[k]);
+            if (pass_nfd != 0u && ctl != 0ull && ctllen != 0ull) {
+                u64 maxfds;
+                u32 nwrite;
+                u32 k;
+                u8 c[UNIX_CMSG_DATA];
 
-                if ((i64)nfd >= 0) {
-                    *(u32 *)(ctl + UNIX_CMSG_DATA + (u64)k * 4ull) = (u32)nfd;
+                if (lx_user_ok(ctl, ctllen, C6OS_PROT_W) == 0) {
+                    port_kfree((void *)buf);
+                    return (u64)0 - LX_EFAULT;
+                }
+                maxfds = (ctllen >= UNIX_CMSG_DATA) ?
+                         ((ctllen - UNIX_CMSG_DATA) / 4ull) : 0ull;
+                nwrite = (pass_nfd < maxfds) ? pass_nfd : (u32)maxfds;
+                if (nwrite != 0u) {
+                    for (k = 0u; k < UNIX_CMSG_DATA; k++) { c[k] = 0u; }
+                    *(u64 *)c = (u64)(UNIX_CMSG_DATA + nwrite * 4ull);
+                    *(u32 *)(c + 8ull) = 1u;    /* SOL_SOCKET */
+                    *(u32 *)(c + 12ull) = 1u;   /* SCM_RIGHTS */
+                    for (k = 0u; k < UNIX_CMSG_DATA; k++) { *(u8 *)(ctl + k) = c[k]; }
+                    for (k = 0u; k < nwrite; k++) {
+                        u64 nfd = lx_unix_fd_install(&pass[k]);
+
+                        /* 安装失败（fd 表满等）：Linux 在 cmsg 里放 -1 并置
+                         * MSG_CTRUNC。pass[] 只是发送方 fd 状态的快照，sendmsg
+                         * 时没有额外增引用，因此失败无需再回收。 */
+                        *(u32 *)(ctl + UNIX_CMSG_DATA + (u64)k * 4ull) =
+                            ((i64)nfd >= 0) ? (u32)nfd : 0xffffffffu;
+                    }
+                    /* 下一条 cmsg 必须 8 字节对齐 */
+                    off = (UNIX_CMSG_DATA + (u64)nwrite * 4ull + 7ull) & ~7ull;
+                    *(u64 *)(umsg + 40ull) = UNIX_CMSG_DATA + (u64)nwrite * 4ull;
+                }
+                if (nwrite < pass_nfd) {
+                    *(u32 *)(umsg + 48ull) |= 8u;   /* MSG_CTRUNC */
                 }
             }
-            *(u64 *)(umsg + 40ull) = UNIX_CMSG_DATA + pass_nfd * 4ull;
+            /* SO_PASSCRED：Linux 在开启后每次 recvmsg 都附带发送方凭据。
+             * Chromium 的 mojo 通道靠它校验对端身份，缺了会打
+             * "socket.cc: missing credentials" 并让 IPC 建链失败。 */
+            if (s->passcred != 0u) {
+                if (ctl == 0ull || ctllen < off + UNIX_CMSG_DATA + 12ull) {
+                    *(u32 *)(umsg + 48ull) |= 8u;   /* MSG_CTRUNC */
+                } else {
+                    u8 *c2 = (u8 *)(ctl + off);
+
+                    *(u64 *)c2 = (u64)(UNIX_CMSG_DATA + 12ull);
+                    *(u32 *)(c2 + 8ull) = 1u;    /* SOL_SOCKET */
+                    *(u32 *)(c2 + 12ull) = 2u;   /* SCM_CREDENTIALS */
+                    *(u32 *)(c2 + 16ull) = msg_pid;
+                    *(u32 *)(c2 + 20ull) = 0u;   /* uid：C6 只有 root */
+                    *(u32 *)(c2 + 24ull) = 0u;   /* gid */
+                    *(u64 *)(umsg + 40ull) = off + UNIX_CMSG_DATA + 12ull;
+                }
+            }
         }
     }
     port_kfree((void *)buf);
@@ -832,6 +885,49 @@ u64 lx_unix_close(u64 fd)
     if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
     unix_drop_((u64)(s - g_unix));
     return 0ull;
+}
+
+/* SO_PEERCRED：x86-64 struct ucred { pid_t pid; uid_t uid; gid_t gid; } = 12B。
+ * Chrome/Mojo 用它确认对端身份；以前 getsockopt 对所有查询都回 len=0，
+ * socket.cc 于是报 "missing credentials" 并让 renderer 走 CHECK/ImmediateCrash。 */
+u64 lx_unix_peercred(u64 fd, u64 ubuf, u64 uoptlen)
+{
+    UnixSock *s = unix_fd_(fd);
+    UnixSock *peer;
+    u32 pid;
+
+    if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
+    if (lx_user_ok(ubuf, 12ull, C6OS_PROT_W) == 0 ||
+        lx_user_ok(uoptlen, 4ull, C6OS_PROT_W) == 0) {
+        return (u64)0 - LX_EFAULT;
+    }
+    peer = (s->peer != ~0ull) ? unix_at_(s->peer) : (UnixSock *)0;
+    pid = (peer != (UnixSock *)0) ? peer->owner_pid : s->owner_pid;
+    *(u32 *)ubuf = pid;
+    *(u32 *)(ubuf + 4ull) = 0u;
+    *(u32 *)(ubuf + 8ull) = 0u;
+    *(u32 *)uoptlen = 12u;
+    return 0ull;
+}
+
+/* SO_PASSCRED：开启后，每次 recvmsg 都附带发送方的 SCM_CREDENTIALS。
+ * Chromium 的 mojo/进程间通道靠它校验对端身份；缺了会报
+ * "socket.cc: missing credentials" 并让 IPC 建链失败。 */
+u64 lx_unix_set_passcred(u64 fd, u64 on)
+{
+    UnixSock *s = unix_fd_(fd);
+
+    if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
+    s->passcred = (on != 0ull) ? 1u : 0u;
+    return 0ull;
+}
+
+u64 lx_unix_get_passcred(u64 fd)
+{
+    UnixSock *s = unix_fd_(fd);
+
+    if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
+    return (u64)s->passcred;
 }
 
 u16 lx_unix_poll(u64 id)

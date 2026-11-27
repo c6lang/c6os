@@ -32,6 +32,7 @@
 #define LX_WAIT_TTY   2u
 #define LX_WAIT_CHILD 3u
 #define LX_WAIT_FUTEX 4u
+#define LX_WAIT_VFORK 5u
 
 /* wait4 选项（Linux x86-64 的真实位值） */
 #define LX_WNOHANG     1u
@@ -198,6 +199,7 @@ typedef struct LxProc {
     u32 pgid;                     /* 进程组（B1：以前 setpgid 跟 chdir 共用一个 case） */
     u32 sid;                      /* 会话 */
     u32 wait_kind;                /* 阻塞原因（LX_WAIT_*），跨系统调用有效 */
+    u32 vfork_child;              /* CLONE_VFORK：父进程在等哪个子进程 exec/exit */
     u32 stopsig;                  /* 停止它的信号：LX_P_STOP 时有效（=报告给父进程的 WSTOPSIG） */
     u32 resumed;                  /* 已用 SIGCONT 续过：下次上报走 WIFCONTINUED 而不是静默丢弃 */
     u32 job_pad;
@@ -211,6 +213,11 @@ typedef struct LxProc {
     u64 rlim_max[LX_NLIMITS];     /* M51：rlim_max（硬上限） */
     i32 nice;                     /* getpriority/setpriority 的 nice 值 */
     u32 proc_pad;
+    u32 exc_streak;               /* 连续无法解析的异常次数：>=3 直接按 SIGSEGV 杀 */
+    u32 fpu_pad;
+    /* 用户态 FXSAVE 区（512B，必须 16 字节对齐）。抢占式多线程下 XMM/x87
+     * 是进程私有上下文：少了它，一个线程的 SSE 运算会被另一个线程改掉。 */
+    u8 fx_state[512] __attribute__((aligned(16)));
 } LxProc;
 
 /* 进程表与调度（linux/proc.c） */
@@ -306,6 +313,9 @@ u64      lx_unix_sendto(u64 fd, u64 ubuf, u64 len, u64 uaddr, u64 ulen);
 u64      lx_unix_recvfrom(u64 fd, u64 ubuf, u64 len, u64 uaddr, u64 uaddrlen);
 u64      lx_unix_close(u64 fd);
 u64      lx_unix_shutdown(u64 fd, u64 how);      /* SHUT_RD/WR/RDWR 半关闭 */
+u64      lx_unix_peercred(u64 fd, u64 ubuf, u64 uoptlen);  /* SO_PEERCRED */
+u64      lx_unix_set_passcred(u64 fd, u64 on);             /* SO_PASSCRED */
+u64      lx_unix_get_passcred(u64 fd);
 /* AF_UNIX 对象的 fd 引用计数：dup2/fork/exec/SCM_RIGHTS 各加一份，
  * 最后一份 close 才断开对端并回收对象。 */
 void     lx_unix_ref(u64 id);

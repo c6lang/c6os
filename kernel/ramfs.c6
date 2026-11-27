@@ -12,13 +12,18 @@
 #include "c6os/vfs.h"
 #include "c6os/heap.h"
 #include "c6os/string.h"
+#include "c6os/port.h"
 #include "los/los_fs.h"
 
 #define RAMFS_MAX_NODES  32
 #define RAMFS_NAME_MAX   32
 
-#define RAMFS_MAX_MOUNTS 2
-#define RAMFS_ARENA_SIZE (8u * 1024u)
+#define RAMFS_MAX_MOUNTS 3
+/* Chrome 的 profile / /dev/shm 需要真实可写空间；原来 8KB 的静态 arena
+ * 连一份 Linux 用户目录都放不下，statfs 的 f_bavail 也永远是 0。
+ * 改成挂载时从 PMM 大块分配（port_kmalloc 的大对象路径），不占内核 .bss，
+ * 内核镜像仍然留在 0xA0000 以下。 */
+#define RAMFS_ARENA_SIZE (64u * 1024u * 1024u)
 
 #define RAMFS_NONE 0xffffffffu
 
@@ -43,7 +48,7 @@ typedef struct {
     u32 nodes;
     RamfsNode n[RAMFS_MAX_NODES];
     OsHeap heap;
-    u8 arena[RAMFS_ARENA_SIZE];
+    u8 *arena;              /* 挂载时从 PMM 大块分配 */
 } Ramfs;
 
 static Ramfs g_ramfs[RAMFS_MAX_MOUNTS] = {0};
@@ -236,6 +241,11 @@ int ramfs_mount(OsMount *m, void *data)
     pv = &g_ramfs[slot];
     (void)memset((void *)pv, 0, sizeof(*pv));
     pv->used = 1u;
+    pv->arena = (u8 *)port_kmalloc((u64)RAMFS_ARENA_SIZE);
+    if (pv->arena == (u8 *)0) {
+        pv->used = 0u;
+        return 0 - OS_E_NOMEM;
+    }
     os_heap_init(&pv->heap, (void *)pv->arena, (u32)RAMFS_ARENA_SIZE);
 
     /* 根目录 */
@@ -254,7 +264,15 @@ int ramfs_mount(OsMount *m, void *data)
 
 int ramfs_umount(OsMount *m)
 {
-    (void)m;
+    Ramfs *pv = (m != (OsMount *)0) ? (Ramfs *)m->priv : (Ramfs *)0;
+
+    if (pv != (Ramfs *)0) {
+        if (pv->arena != (u8 *)0) {
+            port_kfree((void *)pv->arena);
+        }
+        (void)memset((void *)pv, 0, sizeof(*pv));
+        m->priv = (void *)0;
+    }
     return 0;
 }
 

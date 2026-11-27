@@ -151,6 +151,7 @@
 #define LX_CLONE_FS              0x00000200ull
 #define LX_CLONE_FILES           0x00000400ull
 #define LX_CLONE_SIGHAND         0x00000800ull
+#define LX_CLONE_VFORK           0x00004000ull
 #define LX_CLONE_THREAD          0x00010000ull
 #define LX_CLONE_SETTLS          0x00080000ull
 #define LX_CLONE_PARENT_SETTID   0x00100000ull

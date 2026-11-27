@@ -126,16 +126,48 @@ static const char kScript[] =
  * 验收脚本再用 QEMU screendump 看 VBE 面板。 */
 static const char kScript[] =
     "export XDG_RUNTIME_DIR=/tmp; "
-    "rm -rf /tmp/c6chrome-dump /tmp/c6chrome-profile; "
+    "rm -rf /tmp/chrome; "
     "echo chrome-version-start; "
     "/usr/lib/chromium/chromium --version; "
     "echo chrome-version-done; "
-    "echo chrome-display-start; "
-    "/usr/bin/c6chrome-display --chrome=/usr/lib/chromium/chromium "
-    "--url='data:text/html,%3Cbody%20style%3D%22background%3A%23ff0000%22%3Ehello%3C/body%3E' "
-    "--fb=/dev/fb0 --frames=1; "
-    "echo chrome-display-done; "
+    "echo chrome-headless-start; "
+    "/usr/lib/chromium/chromium --headless=new --no-sandbox --disable-gpu "
+    "--disable-dev-shm-usage --disable-breakpad --disable-crash-reporter "
+    "--no-first-run --no-default-browser-check --enable-logging=stderr --v=0 "
+    "--user-data-dir=/tmp/chrome --disk-cache-dir=/tmp/chrome/cache "
+    "--dump-dom \"data:text/html,<h1>hi</h1>\"; "
+    "echo chrome-headless-rc=$?; "
     "echo chrome-done";
+#elif defined(C6OS_G5)
+/* G5（C3）：c6wl 先行，Chrome 以 --ozone-platform=wayland 连上去显示到 fb0。
+ * 标记契约与 tools/check-linuxabi-g5.sh 对齐：
+ *   g5-ready            —— Chrome 起来并稳定 10s 后（脚本开始 screendump）
+ *   g5-rss=<KB>         —— 每 10s 一次，长稳脚本用
+ *   g5-done             —— Chrome 退出（提前退出会被判失败）
+ * 测试页：红底 + keydown 改绿，供 ppm_check 的区域色/差分断言。 */
+static const char kScript[] =
+    "export XDG_RUNTIME_DIR=/run/user/0; "
+    "mkdir -p /run/user/0 /dev/shm; chmod 700 /run/user/0; "
+    "rm -rf /tmp/chrome; "
+    "echo g5-compositor-start; "
+    "/usr/bin/c6wl --socket=/run/user/0/wayland-0 --fb=/dev/fb0 "
+    "--input=/dev/input/event0 --width=800 --height=600 & "
+    "sleep 2; "
+    "echo g5-compositor-up; "
+    "/usr/lib/chromium/chromium --ozone-platform=wayland --no-sandbox "
+    "--disable-gpu --disable-dev-shm-usage --disable-breakpad "
+    "--disable-crash-reporter --no-first-run --no-default-browser-check "
+    "--user-data-dir=/tmp/chrome --disk-cache-dir=/tmp/chrome/cache "
+    "--window-size=800,600 --enable-logging=stderr --v=0 "
+    "\"data:text/html;base64,PGJvZHkgc3R5bGU9Im1hcmdpbjowO2JhY2tncm91bmQ6I2ZmMDAwMCI+PHNjcmlwdD5hZGRFdmVudExpc3RlbmVyKCJrZXlkb3duIiwoKT0+ZG9jdW1lbnQuYm9keS5zdHlsZS5iYWNrZ3JvdW5kPSIjMDBmZjAwIik8L3NjcmlwdD48L2JvZHk+\" & "
+    "CHROME_PID=$!; "
+    "sleep 10; "
+    "echo g5-ready; "
+    "while kill -0 $CHROME_PID 2>/dev/null; do "
+    "rss=$(awk '/VmRSS/{print $2}' /proc/$CHROME_PID/status 2>/dev/null); "
+    "[ -n \"$rss\" ] && echo g5-rss=$rss; "
+    "sleep 10; done; "
+    "echo g5-done";
 #else
 /* 交给 Alpine /bin/sh 的脚本，作为 `sh -c` 的第三个 argv。
  *

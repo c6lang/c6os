@@ -153,6 +153,12 @@ void port_user_enter(u64 as, u64 rip, u64 rsp, u64 arg);
 void port_user_set_fsbase(u64 va);
 u64  port_user_get_fsbase(void);
 
+/* 用户态 FPU/SSE 上下文（512B FXSAVE 区，16 字节对齐）。
+ * 进程切换必须成对 save/restore；init 会把 CPU 置成默认状态并落一份快照。 */
+void port_fpu_save(void *area);
+void port_fpu_restore(const void *area);
+void port_fpu_init(void *area);
+
 /* port_as_map 的保护位 */
 #define C6OS_PROT_R 0x1u
 #define C6OS_PROT_W 0x2u

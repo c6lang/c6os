@@ -93,14 +93,113 @@ int x86_exc_dump(LxRegs *r, u64 cr2)
 
         if ((e & 1u) != 0u) {
             if (port_pf_resolve(cr2, e) != 0) {
+                if ((p[3] & 3ull) != 3ull) {
+                    port_puts("[kpf] fixed err=");
+                    dbg_hex(p[1]);
+                    port_puts(" cr2=");
+                    dbg_hex(cr2);
+                    port_puts(" rip=");
+                    dbg_hex(p[2]);
+                    port_puts(" rsp=");
+                    dbg_hex(p[5]);
+                    port_puts(" cs=");
+                    dbg_hex(p[3]);
+                    port_puts(" rfl=");
+                    dbg_hex(p[4]);
+                    port_puts("\n");
+                }
+                lx_cur_proc()->exc_streak = 0u;   /* 修好了：连续计数清零 */
                 return 1;
             }
         } else if (lx_vma_fault(port_as_current(), cr2) != 0) {
+            if ((p[3] & 3ull) != 3ull) {
+                port_puts("[kpf] vmfix err=");
+                dbg_hex(p[1]);
+                port_puts(" cr2=");
+                dbg_hex(cr2);
+                port_puts(" rip=");
+                dbg_hex(p[2]);
+                port_puts("\n");
+            }
+            lx_cur_proc()->exc_streak = 0u;
             return 1;
         }
     }
     /* L6：用户态踩到 #PF/#GP/#UD/#DE/#AC 时先看能不能变成信号投递出去。 */
     if (lx_cur_proc() != (LxProc *)0 && (p[3] & 3ull) == 3ull) {
+        {
+            /* 无法就地修复的异常：只打一行关键信息（vec/err/cr2/rip/进程/VMA），
+             * 这是定位用户态崩溃的唯一现场。 */
+            LxProc *cp = lx_cur_proc();
+            LxVma *fv = (p[0] == 14ull) ?
+                        lx_vma_find(port_as_current(), cr2) : (LxVma *)0;
+
+            /* Linux 的 force_sigsegv 语义：处理不了的异常连续砸同一个进程
+             * 3 次，说明信号 handler 自己也救不回来（Chrome 的 crash handler
+             * 会无限重入）。到此为止，按默认动作杀掉，别刷屏也别耗死机器。 */
+            if (cp->exc_streak >= 2u) {
+                port_puts("\n[lx] 连续无法解析异常，强制 SIGSEGV pid=");
+                dbg_dec((u64)cp->pid);
+                port_puts(" vec=");
+                dbg_dec(p[0]);
+                port_puts(" cr2=");
+                dbg_hex(cr2);
+                port_puts(" rip=");
+                dbg_hex(p[2]);
+                port_puts("\n");
+                lx_proc_exit_sig((u32)LX_SIGSEGV);
+            }
+            cp->exc_streak++;
+
+            port_puts("\n[lx] exc vec=");
+            dbg_dec(p[0]);
+            port_puts(" err=");
+            dbg_hex(p[1]);
+            port_puts(" cr2=");
+            dbg_hex(cr2);
+            port_puts(" rip=");
+            dbg_hex(p[2]);
+            port_puts(" pid=");
+            dbg_dec((u64)cp->pid);
+            port_puts(" tgid=");
+            dbg_dec((u64)cp->tgid);
+            port_puts(" ppid=");
+            dbg_dec((u64)cp->ppid);
+            port_puts(" rsp=");
+            dbg_hex(p[5]);
+            port_puts(" rax=");
+            dbg_hex(r->rax);
+            port_puts(" exe=");
+            port_puts(cp->exe);
+            if (fv != (LxVma *)0) {
+                port_puts(" vma=");
+                dbg_hex(fv->start);
+                port_puts("-");
+                dbg_hex(fv->end);
+                port_puts(" prot=");
+                dbg_dec((u64)fv->prot);
+                port_puts(" flags=");
+                dbg_hex((u64)fv->flags);
+            } else {
+                port_puts(" vma=none");
+            }
+            {
+                u64 si;
+
+                port_puts("\n    stack:");
+                /* 用户 RSP 可能已经指向没映射的地址：先让 VMA 校验/补页，
+                 * 不合法就别读，否则内核自己 #PF 把现场彻底毁掉。 */
+                if (lx_user_ok(p[5], 80ull, C6OS_PROT_R) != 0) {
+                    for (si = 0ull; si < 10ull; si++) {
+                        port_puts(" ");
+                        dbg_hex(*(const u64 *)(p[5] + si * 8ull));
+                    }
+                } else {
+                    port_puts(" <unmapped>");
+                }
+            }
+            port_puts("\n");
+        }
         if (lx_sig_deliver_exc(lx_cur_proc(), r, cr2, (u32)p[0]) != 0) {
             return 1;
         }
@@ -119,6 +218,14 @@ int x86_exc_dump(LxRegs *r, u64 cr2)
     dbg_hex(p[5]);
     port_puts(" rflags=");
     dbg_hex(p[4]);
+    port_puts("\n   retframe:");
+    {
+        u64 ri;
+        for (ri = 5ull; ri < 10ull; ri++) {
+            port_puts(" ");
+            dbg_hex(p[ri]);
+        }
+    }
     port_puts("\n   rax=");
     dbg_hex(r->rax);
     port_puts(" rcx=");
@@ -194,6 +301,26 @@ void port_linux_arch_init(void)
 {
     u64 base;
     u32 limit;
+    u64 cr0;
+    u64 cr4;
+
+    /* 用户态 SSE：CPU 必须允许 FXSAVE/FXRSTOR。
+     *   CR0.MP=1，清 EM/TS；CR4.OSFXSR|OSXMMEXCPT。
+     * stage1.S 已经设过，但 boot.S 这条老入口没有 —— 在 C 里统一兜底一次，
+     * 两个启动路径都不会漏。 */
+    __asm__ __volatile__("movq %%cr0, %0" : "=r"(cr0));
+    cr0 |= (1ull << 1) | (1ull << 16);      /* MP | WP */
+    cr0 &= ~((1ull << 2) | (1ull << 3));    /* 清 EM/TS */
+    __asm__ __volatile__("movq %0, %%cr0" : : "r"(cr0));
+    __asm__ __volatile__("movq %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ull << 9) | (1ull << 10);      /* OSFXSR | OSXMMEXCPT */
+    __asm__ __volatile__("movq %0, %%cr4" : : "r"(cr4));
+    {
+        u32 mxcsr = 0x1f80u;
+
+        __asm__ __volatile__("fninit");     /* 进用户态前 CPU 的 x87 状态清干净 */
+        __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr));
+    }
 
     /* ---- GDT ---- */
     g_gdt[0] = 0ull;
@@ -221,7 +348,12 @@ void port_linux_arch_init(void)
         int i;
 
         for (i = 0; i < 32; i++) {
-            x86_idt_set(i, (void (*)(void))x86_exc_table[i], 0u);
+            /* #BP(int3) 和 #OF 是用户态可执行的软件异常：DPL 必须为 3，
+             * 否则 CPL3 执行 int3 会先撞 #GP（error 0x1a），Chrome 的
+             * ImmediateCrash/int3 sled 就会被误报成 #GP。 */
+            u8 dpl = (i == 3 || i == 4) ? 3u : 0u;
+
+            x86_idt_set(i, (void (*)(void))x86_exc_table[i], dpl);
         }
     }
     x86_idt_set(0x80, x86_int80_entry, 3u);
@@ -236,7 +368,13 @@ void port_linux_arch_init(void)
         lo |= 1u;                                  /* EFER.SCE */
         wrmsr(0xc0000080u, lo, hi);
 
-        wrmsr(0xc0000081u, 0x00080000u, 0x00180000u);   /* STAR */
+        /* STAR：bits 47:32 = syscall 后的内核 CS，bits 63:48 = 用户 CS 基。
+         * 以前把内核 CS 写成了 lo 的 0x00080000（那是 bits 19，长模式不认），
+         * 于是 STAR[47:32]=0：每次 syscall 内核都跑在 CS=0 下。平时看不出来
+         * （64 位段的基址为 0），但只要在 syscall 上下文里再出错、要 iretq 回
+         * CS=0，就 #GP(0)，随后连锁三重故障。G4 的 `iretq` #GP、以及 Chrome
+         * 信号帧写入时的崩溃都由此而来。 */
+        wrmsr(0xc0000081u, 0x00080000u, 0x00180008u);   /* STAR */
         wrmsr(0xc0000082u, (u32)(ent & 0xffffffffull), (u32)(ent >> 32));  /* LSTAR */
         wrmsr(0xc0000084u, 0x600u, 0u);                 /* SFMASK: 清 IF|DF */
     }
@@ -307,4 +445,36 @@ u64 port_user_get_fsbase(void)
 
     rdmsr32(0xc0000100u, &lo, &hi);
     return ((u64)hi << 32) | (u64)lo;
+}
+
+/* ---- 用户态 FPU/SSE 上下文 -------------------------------------------------
+ * FXSAVE 区 512 字节，必须 16 字节对齐。内核本身用 -mno-sse 编译，不碰 XMM，
+ * 所以切换时保存的一定是"用户最后一条 SSE 指令"的状态。 */
+void port_fpu_save(void *area)
+{
+    __asm__ __volatile__("fxsave (%0)" : : "r"(area) : "memory");
+}
+
+void port_fpu_restore(const void *area)
+{
+    __asm__ __volatile__("fxrstor (%0)" : : "r"(area) : "memory");
+}
+
+/* 默认状态：x87 清空、MXCSR 复位（0x1F80），并立刻落一份快照。
+ * 暂存区放静态 16 字节对齐 BSS：FXSAVE/FXRSTOR 对未对齐地址会 #GP，
+ * 不能依赖内核栈局部变量的动态对齐。 */
+static u8 g_fpu_tmp[512] __attribute__((aligned(16)));
+
+void port_fpu_init(void *area)
+{
+    u8 *tmp = g_fpu_tmp;
+    u32 mxcsr = 0x1f80u;
+
+    /* 调用点可能正在某个进程的 syscall 里（fork 分配新槽位），不能把当前
+     * CPU 的 XMM/x87 冲掉：先存现场，构造好默认快照，再原样恢复。 */
+    port_fpu_save(tmp);
+    __asm__ __volatile__("fninit");
+    __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr));
+    port_fpu_save(area);
+    port_fpu_restore(tmp);
 }

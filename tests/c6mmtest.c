@@ -1,0 +1,135 @@
+/* c6mmtest：mmap(PROT_READ, MAP_PRIVATE) 与 pread() 的内容一致性探针。
+ *
+ * 背景：G5 里 Chrome 的 zygote 子进程在 0x8663a91 收到 #BP（int3），按 ELF
+ * 段偏移换算那条指令在文件里是 `call *%r15` 的末字节 0xd7，不可能是 int3。
+ * 怀疑内核把文件页映射到了错误位置（页缓存 key 丢 offset、COW 写回源页、
+ * 共享页跨进程串页等），于是同一条指令在不同进程里内容不同。这个程序用
+ * 两条独立路径逐页比对同一文件：
+ *   - mmap 只读映射（内核缺页 + 页缓存）
+ *   - pread()（VFS 读）
+ * 一致打印 OK，不一致打印 mismatch 细节并返回 2。
+ *
+ * 用法：c6mmtest [/path/to/file]（默认 /usr/lib/chromium/chromium） */
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define PAGE 4096ul
+/* 采样步长（页）。220MB/16 ≈ 13.7k 页，guest 里几十秒内能跑完。 */
+#define STEP 16ull
+
+int main(int argc, char **argv)
+{
+    const char *path = (argc > 1) ? argv[1] : "/usr/lib/chromium/chromium";
+    unsigned char buf[PAGE];
+    struct stat st;
+    unsigned long long n;
+    unsigned long long pages;
+    unsigned long long bad = 0ull;
+    unsigned long long checked = 0ull;
+    unsigned long long i;
+    int fd;
+    unsigned char *m;
+
+    /* guest 的 stdout 不是 tty 时是全缓冲，崩溃/abort 会把最后几行全丢掉，
+     * 诊断程序必须逐行可见。 */
+    setvbuf(stdout, (char *)0, _IONBF, 0u);
+
+    fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        printf("mmtest: 打不开 %s\n", path);
+        return 1;
+    }
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        printf("mmtest: stat 失败\n");
+        close(fd);
+        return 1;
+    }
+    n = (unsigned long long)st.st_size;
+    pages = (n + PAGE - 1ull) / PAGE;
+    m = mmap((void *)0, (size_t)n, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED) {
+        printf("mmtest: mmap 失败 n=%llu\n", n);
+        close(fd);
+        return 1;
+    }
+    printf("mmtest: path=%s size=%llu pages=%llu\n", path, n, pages);
+    fflush(stdout);
+
+    /* 1) 采样逐页比对（步长 STEP 页）。 */
+    for (i = 0ull; i < pages; i += STEP) {
+        unsigned long long off = i * PAGE;
+        size_t len = (size_t)((n - off > PAGE) ? PAGE : (n - off));
+        size_t k;
+        ssize_t got = pread(fd, buf, len, (off_t)off);
+
+        if (got != (ssize_t)len) {
+            printf("mmtest: pread 短读 off=%llu got=%ld want=%zu\n",
+                   off, (long)got, len);
+            close(fd);
+            return 1;
+        }
+        checked++;
+        if (memcmp(buf, m + off, len) != 0) {
+            for (k = 0u; k < len; k++) {
+                if (buf[k] != m[off + k]) {
+                    printf("mmtest: MISMATCH off=%llu(0x%llx) file=%02x map=%02x\n",
+                           off + (unsigned long long)k,
+                           off + (unsigned long long)k,
+                           (unsigned)buf[k], (unsigned)m[off + k]);
+                    break;
+                }
+            }
+            bad++;
+            if (bad >= 8ull) {
+                break;
+            }
+        }
+    }
+
+    /* 2) 关键页：Chrome 崩溃 vaddr 0x8663a91 落在 LOAD#3（p_offset=0xfc8000,
+     *    p_vaddr=0xfc9000），所以文件偏移 = 0x8663a91 - 0x1000 = 0x8662a91。
+     *    按文件顺序取整页比对，并打印那个字节本身。 */
+    {
+        unsigned long long page = 0x8662000ull;
+        unsigned long long keyoff = 0x8662a90ull;
+        size_t len = PAGE;
+
+        if (page + PAGE <= n) {
+            if (pread(fd, buf, len, (off_t)page) != (ssize_t)len) {
+                printf("mmtest: 关键页 pread 失败\n");
+                close(fd);
+                return 1;
+            }
+            checked++;
+            if (memcmp(buf, m + page, len) != 0) {
+                size_t k;
+
+                for (k = 0u; k < len; k++) {
+                    if (buf[k] != m[page + k]) {
+                        printf("mmtest: KEY-MISMATCH off=0x%llx file=%02x map=%02x\n",
+                               page + (unsigned long long)k,
+                               (unsigned)buf[k], (unsigned)m[page + k]);
+                        break;
+                    }
+                }
+                bad++;
+            }
+            printf("mmtest: keybyte[0x%llx] file=%02x map=%02x\n", keyoff,
+                   (unsigned)buf[keyoff - page],
+                   (unsigned)m[keyoff]);
+        }
+    }
+
+    munmap(m, (size_t)n);
+    close(fd);
+    if (bad != 0ull) {
+        printf("mmtest: FAIL 不一致页=%llu 已检查=%llu\n", bad, checked);
+        return 2;
+    }
+    printf("mmtest: OK 已检查=%llu 页\n", checked);
+    return 0;
+}

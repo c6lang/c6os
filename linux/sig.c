@@ -452,6 +452,9 @@ int lx_sig_deliver_exc(LxProc *p, LxRegs *r, u64 cr2, u32 vec)
     } else if (vec == 13u) {                /* #GP */
         sig = (u32)LX_SIGSEGV;
         code = (u32)LX_SI_KERNEL;
+    } else if (vec == 3u) {                 /* #BP：用户 int3 */
+        sig = (u32)LX_SIGTRAP;
+        code = 1u;                          /* TRAP_BRKPT */
     } else if (vec == 0u) {                 /* #DE */
         sig = (u32)LX_SIGFPE;
         code = 1u;

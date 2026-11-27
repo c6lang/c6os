@@ -49,6 +49,8 @@ int    lx_vma_fault_range(u64 as, u64 start, u64 end, u32 prot);
 int    lx_vma_add(u64 as, u64 start, u64 end, u32 prot, u32 flags, u64 off);
 /* 删/拆区间（不碰页表；调用者负责 port_as_unmap）。 */
 void   lx_vma_remove(u64 as, u64 start, u64 end);
+/* fork：把 src 的整条链深拷贝到 dst（页表由 port_as_copy 负责）。 */
+int    lx_vma_copy(u64 dst_as, u64 src_as);
 /* 只改区间内的权限（必要时拆段）。返回 0；整段没有 VMA 覆盖返回 -1。 */
 int    lx_vma_protect(u64 as, u64 start, u64 end, u32 prot);
 /* 把 VMA 链格式化成 /proc/self/maps 文本；返回写入字节数。 */

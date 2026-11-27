@@ -38,6 +38,8 @@
 #define IDX2(va) (((va) >> 21) & 0x1ffull)
 #define IDX1(va) (((va) >> 12) & 0x1ffull)
 
+static void put_hex(u32 v);
+
 /* boot16.S 收集的 E820 表：count@0x5000，条目@0x5010（24B/条）。 */
 #define E820_COUNT (*(volatile u32 *)0x5000u)
 #define E820_ENTRY(pa, i) (*(volatile u64 *)((pa) + (u64)(i) * 24ull))
@@ -154,6 +156,11 @@ u64 port_phys_alloc(void)
         f++;
         scanned++;
     }
+    port_puts("[oom] pmm alloc failed free_kb=");
+    put_hex((u32)((g_free * PAGE_SZ) / 1024ull));
+    port_puts(" total_kb=");
+    put_hex((u32)((g_total_frames * PAGE_SZ) / 1024ull));
+    port_puts("\n");
     return 0;
 }
 
@@ -972,6 +979,12 @@ int port_as_unmap(u64 as, u64 vaddr, u64 bytes)
  * 返回 1 = 已处理（slot 里没有 COW 了）；0 = 本来就是私有页或没内存。
  * mprotect 必须先走这一步：否则"改权限"与 COW 软件位会互相打架
  * （例如 PROT_READ 之后又 PROT_WRITE，会把共享页直接变成可写）。 */
+/* 把 slot 上的 COW 页私有化。**这是"为写而破 COW"**：无论复制还是
+ * 引用已降到 1，都必须顺手把 PTE_W 置上。以前只清 COW 位不置 W，会留下
+ * "present、只读、无 COW"的页：之后 port_pf_resolve 不再认它，用户一写
+ * 就变成无法解析的 SIGSEGV（Chrome 线程栈就是这样被打死的）。
+ * 返回 1 = 已处理（slot 里没有 COW 了）；0 = 本来就是私有页或没内存。
+ * mprotect 会先走这一步再按目标权限改 PTE。 */
 static int cow_break_(u64 *slot)
 {
     u64 e = *slot;
@@ -985,11 +998,18 @@ static int cow_break_(u64 *slot)
         return 0;
     }
     if (phys_refs_(pa) <= 1u) {
-        *slot = e & ~PTE_COW;
+        *slot = (e & ~PTE_COW) | PTE_W;
         return 1;
     }
     npa = port_phys_alloc();
     if (npa == 0ull) {
+        port_puts("[oom] cow_break pa=");
+        put_hex((u32)(pa >> 12));
+        port_puts(" refs=");
+        put_hex(phys_refs_(pa));
+        port_puts(" free_kb=");
+        put_hex((u32)((g_free * PAGE_SZ) / 1024ull));
+        port_puts("\n");
         return 0;
     }
     src = (u8 *)port_phys_map(pa);
@@ -998,7 +1018,7 @@ static int cow_break_(u64 *slot)
         dst[k] = src[k];
     }
     port_phys_put(pa);
-    *slot = (npa & PTE_ADDR) | (e & 0xfffull & ~PTE_COW) | (e & PTE_NX);
+    *slot = (npa & PTE_ADDR) | (e & 0xfffull & ~PTE_COW) | PTE_W | (e & PTE_NX);
     return 1;
 }
 
@@ -1018,21 +1038,21 @@ int port_as_protect(u64 as, u64 vaddr, u64 bytes, u32 prot)
         u64 e;
 
         if ((p4[IDX4(va)] & PTE_P) == 0ull) {
-            return -2;
+            continue;                      /* 惰性页还没有 PTE：VMA 记账才是权威 */
         }
         p3 = tbl(p4[IDX4(va)]);
         if ((p3[IDX3(va)] & PTE_P) == 0ull) {
-            return -2;
+            continue;
         }
         p2 = tbl(p3[IDX3(va)]);
         e = p2[IDX2(va)];
         if ((e & (PTE_P | PTE_PS)) != PTE_P) {
-            return -2;
+            continue;
         }
         p1 = tbl(e);
         e = p1[IDX1(va)];
         if ((e & (PTE_P | PTE_U)) != (PTE_P | PTE_U)) {
-            return -2;
+            continue;
         }
         if ((e & PTE_COW) != 0ull) {
             /* 共享页先私有化：mprotect 的"意图权限"要落在独占页上，否则
@@ -1092,12 +1112,18 @@ int port_as_user_range_ok(u64 as, u64 vaddr, u64 len, u32 prot)
         if ((e & (PTE_P | PTE_U)) != (PTE_P | PTE_U)) {
             return 0;
         }
-        /* COW 页在 OS 看来是可写的：写会走 #PF 私有化。调用方（copy_to_user
-         * 的前置校验）不该因此判 EFAULT —— fork 之后 wait4 写状态失败、父进程
-         * 收不到尸，就是漏了这条。 */
-        if ((prot & C6OS_PROT_W) != 0u && (e & PTE_W) == 0ull &&
-            (e & PTE_COW) == 0ull) {
-            return 0;
+        /* COW 页必须在**内核写之前**私有化：CR0.WP=1 下内核写只读页也会
+         * #PF；这里主动 cow_break 掉，copy_to_user/信号帧写入才不会踩共享页。 */
+        if ((prot & C6OS_PROT_W) != 0u) {
+            if ((e & PTE_COW) != 0ull) {
+                if (cow_break_(&p1[IDX1(va)]) == 0) {
+                    return 0;             /* 没内存：调用方给 EFAULT */
+                }
+                e = p1[IDX1(va)];
+            }
+            if ((e & PTE_W) == 0ull) {
+                return 0;
+            }
         }
         if ((prot & C6OS_PROT_X) != 0u && (e & PTE_NX) != 0ull) {
             return 0;
@@ -1198,7 +1224,7 @@ int port_pf_resolve(u64 va, u32 err)
     u64 *p1;
     u64 e;
 
-    if ((err & 7u) != 7u) {               /* 必须是 present + write + user */
+    if ((err & 3u) != 3u) {               /* 必须是 present + write；内核写同样处理 */
         return 0;
     }
     if ((p4[IDX4(va)] & PTE_P) == 0ull) {

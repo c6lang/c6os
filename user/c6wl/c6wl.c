@@ -43,6 +43,7 @@ typedef struct {
     int      w, h, stride, format;
     int      has_buffer;
     uint32_t buffer_id;
+    int      released;      /* wl_buffer：已发过 release，防重复 */
     int      configured;
     uint32_t pending_callbacks[8];
     int      ncallbacks;
@@ -148,7 +149,7 @@ static void r_str(Reader *r, char *out, size_t cap)
     r->off += (len + 3u) & ~3u;
 }
 
-static uint32_t r_array_len(Reader *r)
+static uint32_t __attribute__((unused)) r_array_len(Reader *r)
 {
     uint32_t n = r_u32(r);
     r->off += (n + 3u) & ~3u;
@@ -243,9 +244,14 @@ static void ev_global(uint32_t registry, uint32_t name, const char *iface, uint3
 static void ev_done(uint32_t callback)
 {
     uint8_t b[4];
+    uint8_t d[4];
     size_t o = 0;
+    size_t od = 0;
     put_u32(b, &o, ++g_serial);
-    send_msg(callback, 0, b, o);
+    send_msg(callback, 0, b, o);                  /* wl_callback.done */
+    put_u32(d, &od, callback);
+    send_msg(1u, 1, d, od);                       /* wl_display.delete_id */
+    obj_del(callback);
 }
 
 static void ev_configure(WlObj *xs, WlObj *tl)
@@ -253,8 +259,8 @@ static void ev_configure(WlObj *xs, WlObj *tl)
     if (getenv("C6WL_DEBUG")) dprintf(2, "EV configure xs=%u tl=%u\n", xs?xs->id:0, tl?tl->id:0);
     uint8_t b[128];
     size_t o = 0;
-    put_u32(b, &o, ++g_serial);
-    send_msg(xs ? xs->id : 0, 0, b, o);           /* xdg_surface.configure */
+    /* xdg-shell 要求 xdg_surface.configure 是配置序列的最后一个事件：
+     * 先发 toplevel.configure（无 serial），再发 surface.configure(serial)。 */
     if (tl) {
         o = 0;
         put_i32(b, &o, (int32_t)g_width);
@@ -262,6 +268,10 @@ static void ev_configure(WlObj *xs, WlObj *tl)
         put_array_empty(b, &o);
         send_msg(tl->id, 0, b, o);                /* xdg_toplevel.configure */
     }
+    if (!xs) return;
+    o = 0;
+    put_u32(b, &o, ++g_serial);
+    send_msg(xs->id, 0, b, o);                    /* xdg_surface.configure */
 }
 
 static void ev_seat_caps(WlObj *seat)
@@ -287,11 +297,37 @@ static void ev_output(WlObj *out)
     put_i32(b, &o, 1);                            /* transform normal */
     send_msg(out->id, 0, b, o);                   /* geometry */
     o = 0;
-    put_u32(b, &o, 0);                            /* flags current */
+    put_u32(b, &o, 1u);                           /* WL_OUTPUT_MODE_CURRENT */
     put_i32(b, &o, (int32_t)g_width); put_i32(b, &o, (int32_t)g_height);
     put_i32(b, &o, 60000);
     send_msg(out->id, 1, b, o);                   /* mode */
     o = 0; put_u32(b, &o, 1); send_msg(out->id, 2, b, o); /* done */
+}
+
+static void ev_buffer_release(uint32_t buffer)
+{
+    WlObj *b = obj_get(buffer);
+    if (!b || b->type != C6WL_T_BUFFER || b->released) return;
+    b->released = 1;
+    send_msg(buffer, 0, NULL, 0);                 /* wl_buffer.release */
+}
+
+static void ev_surface_enter(WlObj *surf, WlObj *out)
+{
+    uint8_t b[4];
+    size_t o = 0;
+    if (getenv("C6WL_DEBUG")) dprintf(2, "EV enter surf=%u out=%u\n", surf->id, out->id);
+    put_u32(b, &o, out->id);
+    send_msg(surf->id, 0, b, o);                  /* wl_surface.enter */
+}
+
+static void ev_surface_leave(WlObj *surf, WlObj *out)
+{
+    uint8_t b[4];
+    size_t o = 0;
+    if (getenv("C6WL_DEBUG")) dprintf(2, "EV leave surf=%u out=%u\n", surf->id, out->id);
+    put_u32(b, &o, out->id);
+    send_msg(surf->id, 1, b, o);                  /* wl_surface.leave */
 }
 
 /* ---- 合成 ---- */
@@ -355,6 +391,27 @@ static WlObj *surface_toplevel(WlObj *s)
     return NULL;
 }
 
+static WlObj *first_output(void)
+{
+    int i;
+    for (i = 0; i < g_nobj; i++) {
+        if (g_obj[i].type == C6WL_T_OUTPUT) return &g_obj[i];
+    }
+    return NULL;
+}
+
+/* buffer 对象即将销毁时，清掉 surface 上对它的引用，避免 id 复用后误 release。 */
+static void surface_forget_buffer(uint32_t buffer)
+{
+    int i;
+    for (i = 0; i < g_nobj; i++) {
+        if (g_obj[i].type == C6WL_T_SURFACE && g_obj[i].buffer_id == buffer) {
+            g_obj[i].buffer_id = 0;
+            g_obj[i].has_buffer = 0;
+        }
+    }
+}
+
 static void composite(WlObj *surf)
 {
     WlObj *buf = obj_get(surf->buffer_id);
@@ -389,6 +446,7 @@ static void composite(WlObj *surf)
         munmap(src, map_len ? map_len : 1u);
     }
     fb_present();
+    ev_buffer_release(buf->id);                   /* 已拷入 canvas/fb，归还 buffer */
     g_frames++;
     if (g_max_frames > 0 && g_frames >= g_max_frames) {
         g_running = 0;
@@ -471,7 +529,11 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
     case C6WL_T_COMPOSITOR:
         if (opcode == 0) {                           /* create_surface */
             uint32_t id = r_u32(r);
-            obj_new(id, C6WL_T_SURFACE, o->id);
+            WlObj *s = obj_new(id, C6WL_T_SURFACE, o->id);
+            WlObj *out;
+            if (!s) break;
+            out = first_output();
+            if (out) ev_surface_enter(s, out);       /* P1-1 */
         }
         break;
     case C6WL_T_SHM:
@@ -523,38 +585,73 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
         }
         break;
     case C6WL_T_XDG_SURFACE:
-        if (opcode == 1) {                           /* get_toplevel */
+        if (opcode == 0) {                           /* destroy */
+            uint32_t xsid = o->id;
+            int i = 0;
+            while (i < g_nobj) {
+                if (g_obj[i].type == C6WL_T_XDG_TOPLEVEL &&
+                    g_obj[i].parent == xsid) {
+                    obj_del(g_obj[i].id);
+                } else {
+                    i++;
+                }
+            }
+            obj_del(xsid);
+        } else if (opcode == 1) {                    /* get_toplevel */
             uint32_t id = r_u32(r);
             obj_new(id, C6WL_T_XDG_TOPLEVEL, o->id);
-            {
-                WlObj *s = obj_get(o->parent);
-                WlObj *tl = obj_get(id);
-                if (s && tl) ev_configure(o, tl);
-            }
         } else if (opcode == 4) {                    /* ack_configure */
             r_u32(r);
         }
         break;
     case C6WL_T_XDG_TOPLEVEL:
         /* set_title/app_id/... 忽略；move/resize 也无窗口管理器 */
+        if (opcode == 0) obj_del(o->id);             /* destroy */
         break;
     case C6WL_T_SURFACE:
-        if (opcode == 1) {                           /* attach */
+        if (opcode == 0) {                           /* destroy */
+            WlObj *out = first_output();
+            uint32_t sid = o->id;
+            uint32_t bid = o->buffer_id;
+            uint32_t cbs[8];
+            int ncb = o->ncallbacks;
+            int i;
+            if (out) ev_surface_leave(o, out);       /* P1-1 */
+            if (bid) ev_buffer_release(bid);
+            if (ncb > (int)(sizeof(cbs) / sizeof(cbs[0])))
+                ncb = (int)(sizeof(cbs) / sizeof(cbs[0]));
+            memcpy(cbs, o->pending_callbacks, sizeof(cbs[0]) * (size_t)ncb);
+            o->ncallbacks = 0;
+            for (i = 0; i < ncb; i++) ev_done(cbs[i]);
+            obj_del(sid);
+        } else if (opcode == 1) {                    /* attach */
             uint32_t bid = r_u32(r);
             r_i32(r); r_i32(r);
+            if (bid != 0) {
+                WlObj *nb = obj_get(bid);
+                if (nb && nb->type == C6WL_T_BUFFER) nb->released = 0;
+            }
+            if (o->buffer_id != 0 && o->buffer_id != bid) {
+                ev_buffer_release(o->buffer_id);     /* 旧 buffer 被替换 */
+            }
             o->buffer_id = bid;
             o->has_buffer = bid != 0;
         } else if (opcode == 2) {                    /* damage */
             r_i32(r); r_i32(r); r_i32(r); r_i32(r);
         } else if (opcode == 3) {                    /* frame */
             uint32_t id = r_u32(r);
+            obj_new(id, C6WL_T_CALLBACK, o->id);
             if (o->ncallbacks < (int)(sizeof(o->pending_callbacks) / sizeof(uint32_t))) {
                 o->pending_callbacks[o->ncallbacks++] = id;
+            } else {
+                ev_done(id);                         /* 队列满：立即完成，避免客户端卡住 */
             }
-            obj_new(id, C6WL_T_CALLBACK, o->id);
         } else if (opcode == 6) {                    /* commit */
             WlObj *xs = surface_xdg(o);
             WlObj *tl = surface_toplevel(o);
+            /* 初始 configure 只等该 xdg_surface 的首次 commit：正常是
+             * buffer-less 的初始化 commit；若客户端先 commit 后建
+             * xdg_surface，则第一次带 buffer 的 commit 也算首次。 */
             if (xs && !o->configured) {
                 ev_configure(xs, tl);
                 o->configured = 1;
@@ -578,18 +675,23 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
                 }
                 composite(o);
                 {
+                    uint32_t cbs[8];
+                    int ncb = o->ncallbacks;
                     int i;
-                    for (i = 0; i < o->ncallbacks; i++) {
-                        WlObj *cb = obj_get(o->pending_callbacks[i]);
-                        if (cb) ev_done(cb->id);
-                    }
+                    if (ncb > (int)(sizeof(cbs) / sizeof(cbs[0])))
+                        ncb = (int)(sizeof(cbs) / sizeof(cbs[0]));
+                    memcpy(cbs, o->pending_callbacks, sizeof(cbs[0]) * (size_t)ncb);
                     o->ncallbacks = 0;
+                    for (i = 0; i < ncb; i++) ev_done(cbs[i]);
                 }
             }
         }
         break;
     case C6WL_T_BUFFER:
-        if (opcode == 0) obj_del(o->id);
+        if (opcode == 0) {
+            surface_forget_buffer(o->id);
+            obj_del(o->id);
+        }
         break;
     case C6WL_T_SUBCOMPOSITOR:
         if (opcode == 0) {
@@ -793,11 +895,13 @@ int main(int argc, char **argv)
     }
     signal(SIGPIPE, SIG_IGN);
     (void)obj_new(1u, C6WL_T_DISPLAY, 0u);
-    g_canvas = calloc((size_t)g_width * g_height, 4u);
-    if (!g_canvas) die("calloc");
     if (open_fb(fbpath) != 0 && !g_out) {
         die("open fb");
     }
+    /* open_fb 会按 /dev/fb0 的 FBIOGET_VSCREENINFO 覆盖 g_width/g_height，
+     * canvas 必须在那之后再分配，避免 fb 实际尺寸大于命令行参数时越界。 */
+    g_canvas = calloc((size_t)g_width * g_height, 4u);
+    if (!g_canvas) die("calloc");
     server_socket(sockpath);
     dprintf(1, "c6wl: listening on %s (%ux%u)\n", sockpath, g_width, g_height);
     g_client = accept(g_fd, NULL, NULL);

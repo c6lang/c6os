@@ -245,6 +245,49 @@ int lx_vma_add(u64 as, u64 start, u64 end, u32 prot, u32 flags, u64 off)
     return 0;
 }
 
+/* fork：子进程拿到一份和父进程完全一样的 VMA 链。页表由 port_as_copy 复制，
+ * 但 VMA 是 linux/ 层的记账，必须自己深拷贝 —— 漏了它，子进程的第一次缺页
+ * 就会因为"地址没有 VMA"而变成 SIGSEGV（Chrome zygote → renderer 正是这样）。 */
+int lx_vma_copy(u64 dst_as, u64 src_as)
+{
+    VmaEnt *se;
+    VmaEnt *de;
+    LxVma *c;
+    LxVma *prev = (LxVma *)0;
+
+    if (dst_as == src_as) {
+        return 0;                          /* 线程共享同一 AS：不用复制 */
+    }
+    de = ent_get(dst_as, 1);
+    if (de == (VmaEnt *)0) {
+        return -1;
+    }
+    if (de->head != (LxVma *)0) {
+        return -1;                         /* 目标已有记账：不是新 AS */
+    }
+    se = ent_get(src_as, 0);
+    if (se == (VmaEnt *)0) {
+        return 0;                          /* 源没有 VMA：空链 */
+    }
+    for (c = se->head; c != (LxVma *)0; c = c->next) {
+        LxVma *n = (LxVma *)port_kmalloc((u64)sizeof(LxVma));
+
+        if (n == (LxVma *)0) {
+            lx_vma_free_all(dst_as);
+            return -1;
+        }
+        *n = *c;
+        n->next = (LxVma *)0;
+        if (prev != (LxVma *)0) {
+            prev->next = n;
+        } else {
+            de->head = n;
+        }
+        prev = n;
+    }
+    return 0;
+}
+
 void lx_vma_remove(u64 as, u64 start, u64 end)
 {
     VmaEnt *e = ent_get(as, 0);
@@ -335,43 +378,53 @@ int lx_vma_protect(u64 as, u64 start, u64 end, u32 prot)
         }
         found = 1;
         if (cur->start < start) {
+            /* [cur->start, start) 保留旧权限；[start, end) 改成新权限；
+             * [end, cur->end) 如果还有，必须恢复成**旧**权限。 */
+            u32 oldprot = cur->prot;
             LxVma *tail = (LxVma *)port_kmalloc((u64)sizeof(LxVma));
+            LxVma *r = (LxVma *)0;
 
-            if (tail != (LxVma *)0) {
-                *tail = *cur;
-                tail->start = start;
-                tail->prot = prot;
-                tail->next = nx;
-                cur->end = start;
-                cur->next = tail;
-                if (end < tail->end) {           /* 洞再切一刀 */
-                    LxVma *r = (LxVma *)port_kmalloc((u64)sizeof(LxVma));
-
-                    if (r != (LxVma *)0) {
-                        *r = *tail;
-                        r->start = end;
-                        r->prot = tail->prot;
-                        r->next = nx;
-                        tail->prot = prot;
-                        tail->end = end;
-                        tail->next = r;
-                    }
-                }
-                cur = tail->next;
-            } else {
-                cur = nx;
+            if (tail == (LxVma *)0) {
+                return -1;                  /* ENOMEM：链保持原样 */
             }
+            if (end < cur->end) {           /* 洞再切一刀 */
+                r = (LxVma *)port_kmalloc((u64)sizeof(LxVma));
+                if (r == (LxVma *)0) {
+                    port_kfree(tail);
+                    return -1;
+                }
+            }
+            *tail = *cur;
+            tail->start = start;
+            tail->file_off = cur->file_off + (start - cur->start);
+            tail->prot = prot;
+            tail->next = nx;
+            cur->end = start;
+            cur->next = tail;
+            if (r != (LxVma *)0) {
+                *r = *tail;
+                r->start = end;
+                r->file_off = tail->file_off + (end - start);
+                r->prot = oldprot;          /* 曾经的 bug：这里复制成了新 prot */
+                r->next = nx;
+                tail->prot = prot;
+                tail->end = end;
+                tail->next = r;
+            }
+            cur = tail->next;
         } else if (cur->end > end) {             /* 砍尾部 */
             LxVma *r = (LxVma *)port_kmalloc((u64)sizeof(LxVma));
 
-            if (r != (LxVma *)0) {
-                *r = *cur;
-                r->start = end;
-                r->next = nx;
-                cur->end = end;
-                cur->prot = prot;
-                cur->next = r;
+            if (r == (LxVma *)0) {
+                return -1;
             }
+            *r = *cur;
+            r->start = end;
+            r->file_off = cur->file_off + (end - cur->start);
+            r->next = nx;
+            cur->end = end;
+            cur->prot = prot;
+            cur->next = r;
             cur = nx;
         } else {                                 /* 整段在区间内 */
             cur->prot = prot;

@@ -755,7 +755,7 @@ PASS: linuxabi-g0（rootfs 内 chromium --version = 131.x；sysinfo ≥ 2.9 GB�
 | G1-5 大虚拟保留/共享匿名 | `tests/linux/g1map.c` | 1 TB `PROT_NONE` 保留失败；`MAP_SHARED` + `MAP_ANON` 不共享 |
 | G1-6 TCP/SAL 扩容 | `tests/linux/g1sock.c` | 第 5 条 TCP 连接 `EMFILE` |
 | G1-7 POSIX 记录锁 | `tests/linux/g1fcntl.c` | `F_SETLK` 返回 `EINVAL`；SQLite 初始化失败 |
-| G1-8 Chrome headless | `tools/check-linuxabi-g1.sh` | Chrome 启动即 ENOSYS/崩溃 |
+| G1-8 Chrome headless | `tools/check-linuxabi-g1-chrome.sh` | Chrome 启动即 ENOSYS/崩溃 |
 
 **实现任务**
 
@@ -1116,7 +1116,7 @@ echo 'PASS: linuxabi-gN（...）'
 | 目标 | 命令 | PASS 串/判据 |
 |---|---|---|
 | G0 底座 | `make check-linuxabi-g0` | `PASS: linuxabi-g0（...）` |
-| G1 headless | `make check-linuxabi-g1` | `PASS: linuxabi-g1（futex/memfd/mremap/dump-dom）` |
+| G1 headless | `make check-linuxabi-g1` | `PASS: linuxabi-g1（futex/memfd/mremap + headless dump-dom 含 <h1>）` |
 | G2 fb/evdev | `make check-linuxabi-g2` | `PASS: linuxabi-g2（fb 色块 + KEY_A）` |
 | G3 kiosk | `make check-linuxabi-g3` | `PASS: linuxabi-g3（页面中心色 + 输入后变色）` |
 | G4 合成器 | `make check-linuxabi-g4` | `PASS: linuxabi-g4（wl_demo 像素）` |
