@@ -41773,3 +41773,43 @@ callx8 a2                 ; ★ 真正的发送
 调用约定确认（`cnx_auth_timeout_process` 里的 `call8`）：
 `ieee80211_sta_new_state(&g_ic, state, flags, …)`，其中第二参在
 ctnip 里是 0、第三参 0x200；`a3 < 8` 时按状态名表 `0x3fcb59a8` 打印。
+
+### §1999 ★★★★★ 在 `cnx_connect_next_ap()` 之后主动驱动库定时器 ⇒ 890 → **960 行**
+
+`cnx_connect_next_ap` 本身只是**登记定时器**
+（`osi_timer_setfn(…, cnx_connect_next_ap_timeout, …)`），
+真正的 `Try to connect / ap found` 是定时器到期后才发生的。
+在调用之后加：
+```c
+for (kk = 0; kk < 40; kk++) {
+    s3_ets_timer_dispatch();
+    s3_timer_sweep();
+    if (*(volatile u32*)0x500003E4 != 0) break;
+}
+```
+真板：串口 **890 → 960 行**（+70），无崩溃，程序继续跑到
+`[wifi] connect=0` / `[osi] start+scan 之后` / `[evt] …` 之后，
+日志里连续出现 `[v2]wifi|m f probe req l=0`（probe 请求在被反复构造）。
+`[tx]` 仍为 4 ⇒ 帧还没真正发出去，但状态机的推进明显更远了。
+
+### §2000 回调表早退顺序的坑（本次修复反而变差，已回退）
+
+`s3_wpa_cb_install()` 原来是：
+```c
+if (*(u32*)(g_ic + 0x1b4) != 0) return;   // 已装过就早退
+for (k…) tbl[k] = 0;
+tbl[1] = …;
+tbl[2] = …;                                // §1988 新加的 +8
+*(u32*)(g_ic + 0x1b4) = tbl;
+```
+早退在填表**之前** ⇒ 新加的 `tbl[2]` 从来没被写进去。
+把早退挪到填表之后重跑：**960 → 840 行**，且 `[cone]` 仍只有 3 次
+（说明 `+8` 回调根本没被走到，之前"返回 0/非 0 有区别"的判断
+其实来自 `tbl[1]` 那条路径）。**已回退，保持 960 行基线。**
+
+### §2001 第 72 轮结束时的最佳配置
+
+```
+S3_HANDOFF_VIF + S3_CONNECT_NEXT_AP + S3_AUTH_PUSH2（+ 定时器驱动循环）
+```
+串口 **960 行**，无崩溃。`S3_DRIVE_CONNECT` 仍未开（开了反而更短）。

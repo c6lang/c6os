@@ -2881,7 +2881,7 @@ __attribute__((section(".flash.text")))
 __attribute__((section(".flash.text")))
 static int s3_wpa_cb_ret0(void) { return 0; }
 
-#ifdef S3_AUTH_PUSH
+#if defined(S3_AUTH_PUSH) || defined(S3_AUTH_PUSH2)
 /* §1992 ★★★★★ **把状态机直接推到 AUTH（1）。**
  * 这个桩就是 `*(u32*)(g_ic+0x1b4)+8` 那个回调（真板 `ap found` 之后被
  * `callx8` 调用，参数 a10 = bss+4 = bssid 指针）。
@@ -2906,6 +2906,23 @@ static int s3_auth_push(void *bssid)
      * 之前写在那里读到的是假值。改用 RTC 慢内存传指针。 */
     *(volatile u32 *)(void *)0x500003E4u = (u32)(void *)((unsigned char *)bssid - 4);
     return 0;                       /* 0 = 让库继续（§1989） */
+}
+
+/* §1999 在端口浅层上下文里推状态机（RTC 指针由上面的回调写入）。 */
+__attribute__((section(".flash.text")))
+int s3_auth_push_now(void)
+{
+    extern unsigned char g_ic[];
+    extern int s3_call_win_a4(void *fn, void *a0, void *a1, void *a2, void *a3);
+    extern void ieee80211_sta_new_state(void);
+    u32 bp = *(volatile u32 *)(void *)0x500003E4u;
+    *(volatile u32 *)(void *)0x500003E4u = 0u;
+    s3_ets_printf("[cone] r=%d\n", (int)bp);        /* 复用已有格式串，省 DRAM */
+    *(volatile u32 *)(void *)0x500003E8u = (u32)s3_call_win_a4(
+        (void *)&ieee80211_sta_new_state,
+        (void *)g_ic, (void *)1, (void *)bp, (void *)0);
+    s3_ets_printf("[cone] r=%d\n", (int)*(volatile u32 *)(void *)0x500003E8u);
+    return 1;
 }
 #endif
 
@@ -2950,14 +2967,20 @@ void s3_wpa_cb_install(void)
         *(volatile u32 *)0x3fcef8c0u = (u32)(void *)&s3_ioctl_guard;
     }
 #endif
+    /* §2000 ★★★★★ **早退检查必须放在填表之后！**
+     * 原先是 `if (*(g_ic+0x1b4) != 0) return;` 在最前面 ——
+     * `wifi_init_process` 早就装过一次表，于是后面新加的 `tbl[2]`
+     * （§1988 的 +8 槽位）**一次都没被写进去**，
+     * 真板表现为"回调只有 old 版本"：`[cone]` 只打 3 次、
+     * RTC 0x500003E4 永远是 0。 */
     if (*(volatile u32 *)(void *)(g_ic + 0x1b4u) != 0u) { return; }
     for (k = 0u; k < (S3_WIFI_CB_RESERVE / 4u); k++) { tbl[k] = 0u; }
     tbl[1] = (u32)(void *)&s3_wpa_cb_ret0;     /* +4：会被直接 callx8 的槽位 */
     /* §1989 真板实测：这个回调返回**非 0 会走黑名单**（`add bssid … to
      * blacklist` + `remove … from rc list` + `connect status 1 -> -1`），
      * 返回 **0** 才是成功路径（`beqz a10, 0x42048c58`）。 */
-#ifdef S3_AUTH_PUSH
-    tbl[2] = (u32)(void *)&s3_auth_push;       /* +8：§1992 推到 AUTH */
+#if defined(S3_AUTH_PUSH) || defined(S3_AUTH_PUSH2)
+    tbl[2] = (u32)(void *)&s3_auth_push;       /* +8：§1992 只记 BSS 指针 */
 #else
     tbl[2] = (u32)(void *)&s3_wpa_cb_ret0;     /* +8：§1988 发 AUTH 的入口 */
 #endif
@@ -6369,6 +6392,30 @@ void s3_scan_iter(u32 i)
                 (void)__real_set_channel_rfpll_freq(6u);
                 g_s3_diag[36] = (u32)s3_call_win_a2((void *)&cnx_connect_next_ap, 0);
                 s3_ets_printf("[cone] r=%d\n", (int)g_s3_diag[36]);
+#ifdef S3_AUTH_PUSH2
+                /* §1999 `cnx_connect_next_ap` 只是**挂了定时器**
+                 * （`osi_timer_setfn(cnx_connect_next_ap_timeout)`），
+                 * 真正的 `Try to connect / ap found` 是定时器到期后才发生的
+                 * （真板日志里它在 `[scand] i=50` 之后）。
+                 * 所以这里主动把定时器驱动起来，等回调把 BSS 指针
+                 * 写进 RTC 0x500003E4（§1994 的 s3_auth_push），
+                 * 再在端口自己的浅层上下文里推状态机（§1993 证明
+                 * 不能在库回调内部推 —— 会窗口溢出）。 */
+                {
+                    extern void s3_ets_timer_dispatch(void);
+                    extern void s3_timer_sweep(void);
+                    extern int s3_auth_push_now(void);
+                    u32 kk;
+                    for (kk = 0u; kk < 40u; kk++) {
+                        s3_ets_timer_dispatch();
+                        s3_timer_sweep();
+                        if (*(volatile u32 *)(void *)0x500003E4u != 0u) { break; }
+                    }
+                    if (*(volatile u32 *)(void *)0x500003E4u != 0u) {
+                        (void)s3_auth_push_now();
+                    }
+                }
+#endif
 #ifdef S3_AUTH_PUSH
                 /* §1993 回到端口上下文（浅层）再推状态机到 AUTH。 */
                 if (*(volatile u32 *)(void *)0x500003E4u != 0u) {
