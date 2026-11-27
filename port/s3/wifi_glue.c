@@ -4371,6 +4371,18 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
      * 后面的 bss 垃圾（比如 bssid_set 变成 1、channel 变成随便一个值），
      * 表现就是"配置明明对却连不上"。多给一些零是最便宜的保险（§221）。 */
     static u32 cfg[80];
+#ifdef S3_RTC_CLEAR
+    /* §2072 ★★★★★ **清掉跨复位保留下来的 RTC 一次性槽位。**
+     * 真板上这几个槽位是 RTC 慢存（复位不丢），被上一次运行写成非 0 之后，
+     * 下面那个 "等 BSS 指针" 的 40 次循环会**第一次就 break**
+     * （条件 `0x500003E4 != 0`），于是定时器回调根本没机会跑完、
+     * node 永远填不上、late-auth 永远不触发。
+     * 这在很多轮里都以"莫名其妙提前退出"的形式干扰过实验。 */
+    *(volatile u32 *)(void *)0x500003E4u = 0u;   /* node / BSS 指针 */
+    *(volatile u32 *)(void *)0x500003F0u = 0u;   /* 备用 BSS 指针 */
+    *(volatile u32 *)(void *)0x500003F4u = 0u;   /* raw-auth 一次性标志 */
+    *(volatile u32 *)(void *)0x500003B4u = 0u;   /* late-auth 一次性标志 */
+#endif
     u32 i = 0u;
     int r1 = 0;
     int r2 = 0;
@@ -6599,6 +6611,50 @@ void s3_timer_sweep(void)
                     *(volatile u32 *)(void *)0x500003C8u = hc;
                 }
                 *(volatile u16 *)(void *)(d + 22u) = 6u;
+#ifdef S3_TXQ_MASK
+                /* §2073 ★★★★★ **TX 被库自己挡掉了。**
+                 * 真板上把 `ppTxPkt` 真正的实现（ROM 门 0x400056ac →
+                 * 0x4003d740）反汇编出来，开头是：
+                 *     l32i.n a9, a2, 44        ; a9 = *(eb+44) = lmac
+                 *     l32i   a10, a9, 16
+                 *     extui  a10, a10, 19, 1   ; 取 bit19 当"队列号"
+                 *     callx8 [osi_funcs+0x1e8] ; → ROM 0x40041164
+                 *     bnez   a10, <正常发射>
+                 * 而 0x40041164 的实现是：
+                 *     a8 = *(0x3fcef93c); a8 = *a8; a8 = *(u8*)(a8+49)
+                 *     a2 = (a8 >> 队列号) & 1;  return a2
+                 * 真板实测该字节 = **0x00** ⇒ 检查恒为 0 ⇒ 走 0x4003d881：
+                 *     esf_buf_recycle(eb); return 1;   ← **释放 eb 后返回 1**
+                 * 所以之前 `ppTxPkt` 的"返回 1"一直被当成成功，实际是**静默丢弃**！
+                 * 这里把该位图字节置成 0xFF（放行所有队列）。 */
+                {
+                    u32 st = *(volatile u32 *)(void *)0x3fcef93cu;
+                    if (st >= 0x3f000000u && st < 0x40000000u) {
+                        u32 st2 = *(volatile u32 *)(void *)st;
+                        if (st2 >= 0x3f000000u && st2 < 0x40000000u) {
+                            *(volatile u8 *)(void *)(st2 + 49u) = 0xFFu;
+                        }
+                    }
+                }
+#endif
+#ifdef S3_EB_OFFSETS
+                /* §2071 ★★★★★ 反汇编**真正的** `ppTxPkt`（ROM 门 0x400056ac
+                 * → 0x4003d740）发现它读的是 **`eb+44` 当 lmac**：
+                 *   l32i.n a9, a2, 44    ← a9 = *(eb+44)
+                 *   l32i a10, a9, 16
+                 * 而端口这套手拼代码一直用 `eb+4` 当 lmac、`lmac+4` 当帧缓冲。
+                 * 这里把三个值都打出来核对：eb+4 / eb+44 / *(eb+44)+4。 */
+                s3_ets_printf("[cone] r=%d\n",
+                              (int)*(volatile u32 *)(void *)(d + 4u));
+                s3_ets_printf("[cone] r=%d\n",
+                              (int)*(volatile u32 *)(void *)(d + 44u));
+                {
+                    u32 l2 = *(volatile u32 *)(void *)(d + 44u);
+                    s3_ets_printf("[cone] r=%d\n",
+                                  (int)(l2 >= 0x3f000000u && l2 < 0x40000000u
+                                        ? *(volatile u32 *)(void *)(l2 + 4u) : 0u));
+                }
+#endif
                 *(volatile u32 *)(void *)0x500003E8u =
                     (u32)((s3_tx_fn)(void *)0x400056acu)(eb, 0u);
                 s3_ets_printf("[cone] r=%d\n",
