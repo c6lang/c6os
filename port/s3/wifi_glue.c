@@ -6044,7 +6044,14 @@ int s3_wifi_scan(void)
         ctry[0] = 'C'; ctry[1] = 'N'; ctry[2] = 0;
         ctry[3] = 1;    /* schan */
         ctry[4] = 13;   /* nchan */
-        ctry[5] = 0;    /* max_tx_power */
+        /* §2249 ★★★★★ **原来这里是 0。**
+         *
+         * `wifi_country_t.max_tx_power` 的单位是 0.25 dBm，
+         * IDF 的常用值是 0x50（80 = 20 dBm）。写 0 等于把最大发射功率
+         * 限制到 0 —— 如果库据此配置 PHY，帧到了 MAC 也不会有任何辐射，
+         * 正好解释"RX 能收到 398 个信标、TX 却完全没人回应"。
+         * 这里改成 20 dBm。 */
+        ctry[5] = (u8)0x50;    /* max_tx_power = 80 * 0.25dBm = 20dBm */
         /* ctry[8..11] = policy (enum, 4 bytes) = 1 = MANUAL */
         ctry[8] = 1;
         s3_ets_printf("[country] set=%d\n", esp_wifi_set_country((const void *)ctry));
@@ -7735,6 +7742,35 @@ void s3_timer_sweep(void)
         extern int os_task_delay(u32 ticks);
         (void)os_task_delay(1u);
     }
+#endif
+#ifdef S3_DMA_EN_CLR
+    /* §2251 ★★★★★ **关掉 `wDev_ProcessFiq` 的早期返回门。**
+     *
+     * 反汇编 `wDev_ProcessFiq`(0x42023c94) 开头：
+     *     a8 = hal_mac_is_dma_enable();      // = *(u32*)0x60035128
+     *     bnez a10, →   跳过 hal_mac_interrupt_get_event
+     * 真板 `0x60035128 = 0x001fe000`（非 0）⇒ **MAC 事件被完全跳过**
+     * ⇒ 只查 PWR ⇒ 都没有就提前返回 ⇒ 库的 RX/TX 分派从不执行。
+     *
+     * 以前单独清过这个寄存器，但那时**事件本身就是 0**，看不出效果。
+     * §2250 已经把中断使能掩码补全（事件现在 100/100 次非零），
+     * 这里再把这个门关掉，两者配合才可能让库真正处理事件。 */
+    *(volatile u32 *)(void *)0x60035128u = 0u;
+#endif
+#ifdef S3_MACEV_ALLEN
+    /* §2250 ★★★★★ **决定性诊断：把所有 MAC 中断使能位全部打开。**
+     *
+     * 现状：RX 明明能收到 398 个信标（硬件在工作），
+     * 而 `0x60033C3C`（MAC 事件）100 次采样恒 0、使能恒 `0x0400061F`。
+     * 如果把这些位全置 1 之后事件出现了 ⇒ 是**使能掩码缺位**；
+     * 如果仍然恒 0 ⇒ MAC 的事件生成根本没在跑（更深的问题）。 */
+    /* §2250 全开实验确认"事件确实会出现"（实测 macev[2]=0x19a879e0），
+     * 但全开会中断风暴（日志 952→260 行）。这里改成只打开低位
+     * （RX/TX 完成一类的常用事件）+ 保留默认的 bit26。 */
+#ifndef S3_MACEV_MASK
+#define S3_MACEV_MASK 0x0400FFFFu
+#endif
+    *(volatile u32 *)(void *)0x60033C38u = (u32)S3_MACEV_MASK;
 #endif
 #ifdef S3_MACEV_SAMPLE
     {
