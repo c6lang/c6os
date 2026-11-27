@@ -42927,3 +42927,57 @@ return (a9 < a8) ? 1 : 0
 做法：查 `wdev_funcs_init`(0x42023974) 里给 +212 赋的是哪个符号，
 与真板读到的 0x40381c40 对照；若库本意是 `ppMapWaitTxq`，
 说明 ROM `ppTxPkt` 用的是另一套约定，应改走 `ppMapWaitTxq`。
+
+#### §2100 **`ppMapTxQueue` 为什么返回 0 —— 完整链条（本轮最有价值的结论）**
+`wdev_funcs_init`(0x42023a38) 里的槽位赋值已逐一核对，**端口这张表是对的**：
+```
+0x42023bb5: s32i a2, a10, 204   ; = ppSearchTxframe (0x4000567c)
+0x42023bbb: s32i a2, a10, 208   ; = ppSearchTxQueue (0x40005670)
+0x42023bc1: s32i a2, a10, 212   ; = ppMapTxQueue    (0x40381c40) ★
+0x42023bc7: s32i a2, a10, 216   ; = ppProcTxSecFrame(0x40381dd8)
+0x42023bcd: s32i a2, a10, 220   ; = lmacIsIdle      (0x40005334)
+0x42023bdf: s32i a2, a10, 232   ; = lmacSetTxFrame  (0x403835f4)
+```
+`ppMapTxQueue` 的**返回**只有两处（0x40381cb4 → 0；0x40381d14 → 1），中间那段
+`movi.n a2,7` 是写 `lmac+4` 的 TID，不是返回（§2097 已更正）。而它的收尾是：
+```
+40381ce1: call8 pm_on_data_tx(q, tid)
+40381ce6: mov.n a2, a7              ; ★ 默认返回 a7 = *(u32*)(eb+36)
+40381ce8: beqz  a10, 40381dae       ; **pm 返回 0 ⇒ 直接返回 a7**
+40381ceb: a3 = g_mesh_is_started
+40381cf1: bnez.n a3, 40381d14       ; 非零 ⇒ 返回 1
+40381d09: a3 = *(u16*)(lmac+2); bbci a3,0,40381d14  ; bit0 清 ⇒ 返回 1
+```
+`pm_on_data_tx`(0x40383ca0) → `pm_tx_data_process`(0x40383a24) 的第一段就是**三重开关**：
+```
+40383a35: a5 = g_mesh_is_started(0x3fcbc008); beqz a5, → 返回 0
+40383a40: a4 = g_mesh_is_root   (0x3fcbc000); bnez a4, → 返回 0   ★
+40383a4b: a2 = g_mesh_init_ps_type(0x3fcbc004); beqz a2, → 返回 0
+```
+**真板实测（本基线）：`started=1`(端口设的)、`root=1`(端口 `S3_MESH_ROOT_HACK` 设的)、
+`ps_type=0` ⇒ 三重里第 2、3 条都不满足 ⇒ `pm_on_data_tx`=0 ⇒
+`ppMapTxQueue` 返回 `*(eb+36)`(也是 0) ⇒ ROM `ppTxPkt` 只认**正好 1** ⇒
+走 0x4003d867 静默返回 0、**不入队**。**这就是"108 次 `[cone] r=0`、三条软件
+队列全空、TXQ 恒 0"的完整解释。**
+
+#### §2101 **强行打开 PM 路径会崩**（`S3_PM_FORCE`，默认关）
+把三项摆成 `root=0, started=1, ps_type=3` 后，`pm_tx_data_process` 真的往下走了
+（日志里新出现 `[pmoff] a=42032a30 b=0 r=0`），但随即崩溃：
+```
+_vec_default：magic=0xBAD0 EXCCAUSE=0 EXCVADDR=0
+EPC1=0x00060610  a2=0x80383caf
+```
+`a2=0x80383caf` 的高位 `0x8` 是 `callx8` 的窗口增量编码 ⇒ **非法调用目标**
+（低 24 位正好落在 `pm_on_data_tx` 内）。说明 `ps_type=3` 会让库进入
+没被初始化过的 mesh PS 代码。⇒ **已用 `#ifdef S3_PM_FORCE` 关掉，回到基线（955 行 / `ev=b`）。**
+
+#### §2102 结论与下一步
+- 手工 eb + `ppTxPkt` 这条路**走不通**：只要不是 mesh 模式，`pm_tx_data_process`
+  就必然返回 0，`ppMapTxQueue` 必然返回 0，帧必然被静默丢弃。
+- 唯一正确的入口是**库自己的** `ieee80211_send_mgmt` → `ieee80211_mgmt_output`
+  → `ppTxPkt` 那条链——它内部会把 `eb+36`/`+44`(lmac) 等字段摆对。
+  端口现在已经在调 `ieee80211_send_mgmt(np, 0xB0, ...)` 并返回 1，
+  **但 `np`(ieee80211_node) 仍是 `cnx_bss_alloc` 造的空壳，导致 mgmt_output 内部早退**。
+- **下一步（唯一）**：不要再去修 TX 队列，回到**接收侧**——让库的 `bss_list`
+  真正填上（`scan_get_ap_num` > 0），这样 `cnx_bss_alloc` 才能拿到真正的 node，
+  `ieee80211_send_mgmt` 才会走完整的 mgmt_output → ppTxPkt 链。

@@ -3045,6 +3045,46 @@ void s3_ic_mode_bits(void *cfg)
                       (u32)((volatile u32 *)0x50000F40u)[0]);
         /* §1706 `[prev2]` 已删（子相位使命完成）。 */
         *(volatile u32 *)0x50001FF0u = 0u;
+#ifdef S3_MESH_STARTED
+    /* §2100 ★★★★★ **让 `ppMapTxQueue` 返回 1（成功入队）。**
+     * 反汇编 `ppMapTxQueue`(0x40381c40) 的收尾（0x40381ce1..0x40381d16）：
+     *   40381ce1: call8 pm_on_data_tx
+     *   40381ce6: mov.n a2, a7            ; 默认返回 a7 = *(u32*)(eb+36)
+     *   40381ce8: beqz  a10, 40381dae     ; pm_on_data_tx 返回 0 ⇒ 返回 a7
+     *   40381ceb: a3 = g_mesh_is_started
+     *   40381cf1: bnez.n a3, 40381d14     ; ★ **非零 ⇒ 直接返回 1**
+     *   40381d14: movi.n a2, 1
+     * 而 ROM `ppTxPkt` 只认 **正好 1** 才会把 eb 链进队列并返回 0；
+     * 其它值都走 0x4003d867 `movi a2,0; retw.n`（静默、不入队）。
+     * 真板 `g_mesh_is_started`(0x3fcbc008) 实测为 **0**，再加上手工 eb 的
+     * `+36` 也是 0 ⇒ `ppMapTxQueue` 返回 0 ⇒ 帧永远入不了队（§2093 实测
+     * 三条软件队列全空）。
+     * 这里把 `g_mesh_is_started` 置 1 —— 它只影响映射阶段的返回值，
+     * 不参与后面 `lmacTxFrame` 的取帧逻辑。 */
+    /* §2100 ★★★★★ 让 `pm_tx_data_process` 走到"非 0"分支。
+     * 反汇编 `pm_tx_data_process`(0x40383a24)：
+     *   40383a35: l8ui a5, a2, 0        ; a2 = g_mesh_is_started(0x3fcbc008)
+     *   40383a38: beqz.n a5, 40383a61   ; **started==0 ⇒ 返回 0**
+     *   40383a40: l8ui a4, a2, 0        ; a2 = g_mesh_is_root(0x3fcbc000)
+     *   40383a46: bnez.n a4, 40383a61   ; **root!=0 ⇒ 返回 0**
+     *   40383a4b: l32i a2, g_mesh_init_ps_type(0x3fcbc004)
+     *   40383a4d: beqz a2, 40383a61     ; **ps_type==0 ⇒ 返回 0**
+     * 只要它返回 0，`ppMapTxQueue` 就在 0x40381ce8 返回 `a7 = *(u32*)(eb+36)`，
+     * 而 ROM `ppTxPkt` 只认**正好 1**，于是帧被静默丢弃。
+     * 端口此前的 `S3_MESH_ROOT_HACK` 把 root 置成 1，反而堵死了这条路。
+     * ⇒ 三项必须同时满足：started=1、**root=0**、ps_type!=0。 */
+#ifdef S3_PM_FORCE
+    {
+        extern unsigned char g_mesh_is_root;
+        extern unsigned char g_mesh_is_started;
+        extern unsigned int g_mesh_init_ps_type;
+        g_mesh_is_root = 0u;
+        g_mesh_is_started = 1u;
+        g_mesh_init_ps_type = 3u;
+    }
+#endif
+#endif
+
     }
     extern unsigned char g_ic[];
     volatile unsigned char *b;
@@ -6798,6 +6838,20 @@ void s3_timer_sweep(void)
                  * 这里把它打出来核实手工 eb 该字段是不是 0。 */
                 s3_ets_printf("[cone] r=%d\n",
                               (int)*(volatile u32 *)(void *)(d + 36u));
+#endif
+                /* §2100 ★★★★★ 发帧前把 PM 三开关摆对（细节见 `s3_ic_mode_bits`）。
+                 * `S3_MESH_ROOT_HACK` 在关联阶段必须把 root 置 1，否则走不到这里；
+                 * 但 `pm_tx_data_process`(0x40383a24) 看到 root!=0 就返回 0
+                 * ⇒ `ppMapTxQueue` 返回 `*(eb+36)`(=0) ⇒ ROM `ppTxPkt` 静默丢帧。
+                 * 所以只在本帧发送前清零。 */
+#ifdef S3_PM_FORCE
+                {
+                    extern unsigned char g_mesh_is_root, g_mesh_is_started;
+                    extern unsigned int g_mesh_init_ps_type;
+                    *(volatile u8 *)&g_mesh_is_root = 0u;
+                    *(volatile u8 *)&g_mesh_is_started = 1u;
+                    *(volatile u32 *)&g_mesh_init_ps_type = 3u;
+                }
 #endif
                 *(volatile u32 *)(void *)0x500003E8u =
                     (u32)((s3_tx_fn)(void *)0x400056acu)(eb, 0u);
