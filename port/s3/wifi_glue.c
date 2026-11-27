@@ -4680,6 +4680,62 @@ void s3_tx_probe(void)
  * 帧的每一个字节（含 RSN/能力字段）都由库自己填，比端口手拼的正确得多。
  * node 来自 RTC（`tbl[2]` 回调在 `ap found` 时写下）。
  * 必须放 `.flash.text`：IRAM 零余量。 */
+/* §2278 ★★★★★★ **完全绕开库的分配器，直调 `ppTxPkt` 发一帧 AUTH。**
+ *
+ * §2276 已闭环：`ic_ebuf_alloc`(ROM 0x40005ad8) 恒返回 0
+ * ⇒ 库构造不出任何管理帧 ⇒ AUTH/ASSOC 从未开始。
+ * 而端口对这条链的每一环都已单独验证过：
+ *   eb 布局      : eb+4 = wrapper, wrapper+4 = 帧数据, eb+22 = 长度
+ *   ppTxPkt 入队 : ROM 0x400056ac，返回 true
+ *   AC 排空      : `g_s3_drain=100` 证明每轮都在排
+ *   lmacTxFrame  : 会走到 `hal_mac_tx_set_ppdu` 写 PLCP/TXOP 寄存器
+ *
+ * 这里用端口自己的 `osi_malloc` 造这三个结构，帧内容按 802.11 AUTH
+ * 逐字节写好（fc=0xB0 / alg=0 / seq=1 / status=0），然后直接入 AC0。
+ * 每 16 轮发一次，避免刷爆队列。 */
+__attribute__((section(".flash.text"), noinline))
+int s3_direct_send_auth(void)
+{
+    extern void *osi_malloc(u32 n);
+    extern int ppTxPkt(void *eb, int ac);
+    static const u8 ap[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+    static const u8 sta[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc4 };
+    volatile u32 *r = (volatile u32 *)(void *)0x50001DC0u;  /* 合法 RTC 区 */
+    u8 *eb;
+    u8 *wr;
+    u8 *frm;
+    u32 k;
+    int rv;
+
+    eb  = (u8 *)osi_malloc(64u);
+    wr  = (u8 *)osi_malloc(16u);
+    frm = (u8 *)osi_malloc(64u);
+    r[0] = r[0] + 1u;
+    if (eb == 0 || wr == 0 || frm == 0) { r[1] = r[1] + 1u; return -1; }
+    for (k = 0u; k < 64u; k++) { eb[k] = 0u; frm[k] = 0u; }
+    for (k = 0u; k < 16u; k++) { wr[k] = 0u; }
+    /* 802.11 AUTH 帧（30 字节） */
+    frm[0] = 0xB0u; frm[1] = 0x00u;          /* frame control */
+    frm[2] = 0x00u; frm[3] = 0x00u;          /* duration */
+    for (k = 0u; k < 6u; k++) { frm[4u + k] = ap[k]; }      /* DA */
+    for (k = 0u; k < 6u; k++) { frm[10u + k] = sta[k]; }    /* SA */
+    for (k = 0u; k < 6u; k++) { frm[16u + k] = ap[k]; }     /* BSSID */
+    frm[22] = 0x00u; frm[23] = 0x00u;        /* seq */
+    frm[24] = 0x00u; frm[25] = 0x00u;        /* auth alg = open */
+    frm[26] = 0x01u; frm[27] = 0x00u;        /* auth seq = 1 */
+    frm[28] = 0x00u; frm[29] = 0x00u;        /* status = 0 */
+    /* eb / wrapper 布局（同 ieee80211_getmgtframe 的约定） */
+    *(volatile u32 *)(void *)(wr + 4u)  = (u32)frm;
+    *(volatile u32 *)(void *)(eb + 4u)  = (u32)wr;
+    *(volatile u16 *)(void *)(eb + 22u) = 30u;
+    *(volatile u32 *)(void *)(eb + 40u) = 0u;
+    rv = ppTxPkt((void *)eb, 0);
+    r[2] = (u32)rv;
+    r[3] = (u32)eb;
+    if (rv != 0) { r[4] = r[4] + 1u; }
+    return rv;
+}
+
 __attribute__((section(".flash.text")))
 void s3_top_send_auth(void)
 {
@@ -7904,6 +7960,13 @@ void s3_timer_sweep(void)
 #define S3_MACEV_MASK 0x0400FFFFu
 #endif
     *(volatile u32 *)(void *)0x60033C38u = (u32)S3_MACEV_MASK;
+#endif
+#ifdef S3_DIRECT_AUTH
+    /* §2278 每 16 轮用端口自建 eb 直发一帧 AUTH（完全不经过库的分配器）。 */
+    if (g_s3_diag[32] >= 20u && (g_s3_diag[32] % 16u) == 0u) {
+        extern int s3_direct_send_auth(void);
+        (void)s3_direct_send_auth();
+    }
 #endif
 #ifdef S3_MACEV_SAMPLE
     {
