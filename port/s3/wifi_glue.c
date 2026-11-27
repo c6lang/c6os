@@ -4698,22 +4698,39 @@ int s3_direct_send_auth(void)
 {
     extern void *osi_malloc(u32 n);
     extern int ppTxPkt(void *eb, int ac);
+    extern void *ic_ebuf_alloc(u32 a, u32 b, u32 c);
     static const u8 ap[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
     static const u8 sta[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc4 };
-    volatile u32 *r = (volatile u32 *)(void *)0x50001DC0u;  /* 合法 RTC 区 */
+    /* §2279 用 RTC 有效区（0x50001C80~，在 8KB 之内）做诊断。 */
+    volatile u32 *r = (volatile u32 *)(void *)0x50001C80u;
     u8 *eb;
     u8 *wr;
     u8 *frm;
     u32 k;
     int rv;
 
-    eb  = (u8 *)osi_malloc(64u);
-    wr  = (u8 *)osi_malloc(16u);
+    /* §2280 ★★★★★ **用库自己的 `ic_ebuf_alloc(0,2,128)` 拿一个合法 eb。**
+     *
+     * §2279 已证明：端口用 `osi_malloc` 自造的 eb 虽然布局看着对，
+     * 但 `ppTxPkt` 返回 0（拒绝），说明库对 eb 还有我们看不到的要求。
+     * 而 §2263 的参数隔离实验证明 **type 2 的 `ic_ebuf_alloc(0,2,128)`
+     * 是成功的**（返回 0x3FCC9E38）—— 只有 type 3 失败。
+     *
+     * 所以这里改用它：先拿一个库认可的 eb（type 2，别管它本来是给
+     * 多大的帧准备的），然后把我们自己的 AUTH 帧指针塞进它的
+     * wrapper（`eb+4` 指向的结构里 `+4` 是帧数据指针）。
+     * 这样 eb 是库的、帧是我们的，两边都成立。 */
+    eb  = (u8 *)ic_ebuf_alloc(0u, 2u, 128u);
+    wr  = 0;
     frm = (u8 *)osi_malloc(64u);
+    if (eb != 0) {
+        /* 库的 eb+4 已经指向它自己的 wrapper，沿用那个 wrapper。 */
+        wr = (u8 *)*(volatile u32 *)(void *)(eb + 4u);
+    }
     r[0] = r[0] + 1u;
     if (eb == 0 || wr == 0 || frm == 0) { r[1] = r[1] + 1u; return -1; }
-    for (k = 0u; k < 64u; k++) { eb[k] = 0u; frm[k] = 0u; }
-    for (k = 0u; k < 16u; k++) { wr[k] = 0u; }
+    if (eb == 0 || wr == 0) { r[1] = r[1] + 1u; return -1; }
+    for (k = 0u; k < 64u; k++) { frm[k] = 0u; }
     /* 802.11 AUTH 帧（30 字节） */
     frm[0] = 0xB0u; frm[1] = 0x00u;          /* frame control */
     frm[2] = 0x00u; frm[3] = 0x00u;          /* duration */
@@ -4724,16 +4741,26 @@ int s3_direct_send_auth(void)
     frm[24] = 0x00u; frm[25] = 0x00u;        /* auth alg = open */
     frm[26] = 0x01u; frm[27] = 0x00u;        /* auth seq = 1 */
     frm[28] = 0x00u; frm[29] = 0x00u;        /* status = 0 */
-    /* eb / wrapper 布局（同 ieee80211_getmgtframe 的约定） */
+    /* 只替换 wrapper 里的帧数据指针，eb 本身完全由库分配。 */
     *(volatile u32 *)(void *)(wr + 4u)  = (u32)frm;
-    *(volatile u32 *)(void *)(eb + 4u)  = (u32)wr;
     *(volatile u16 *)(void *)(eb + 22u) = 30u;
-    *(volatile u32 *)(void *)(eb + 40u) = 0u;
-    rv = ppTxPkt((void *)eb, 0);
-    r[2] = (u32)rv;
+    r[0] = r[0] + 1u;
     r[3] = (u32)eb;
-    if (rv != 0) { r[4] = r[4] + 1u; }
+#ifdef S3_DIRECT_AUTH_TX
+    /* §2281 依次试 4 个 AC，把每个 AC 的返回值记在 r[5..8]。 */
+    {
+        int ac = (int)(r[0] & 3u);
+        rv = ppTxPkt((void *)eb, ac);
+        r[5u + (u32)ac] = (u32)rv;
+        r[2] = (u32)rv;
+        if (rv != 0) { r[4] = r[4] + 1u; }
+    }
     return rv;
+#else
+    /* §2279 隔离实验：只构造、不入队 —— 先确认构造本身不破坏流程。 */
+    (void)ppTxPkt;
+    return 0;
+#endif
 }
 
 __attribute__((section(".flash.text")))
