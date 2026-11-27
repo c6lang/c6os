@@ -40026,3 +40026,25 @@ make tls12check
 
 ⇒ 在 ISR 上下文里推进内核 tick **不安全**（会打乱调度/超时队列）。已回退，
 只保留 dispatch 里那一次。**当前基线 = 865 行、tfir=11** ✓。
+
+### §1909~§1912 ★★★★★ 找到源码 bug：`s3_connect_prep()` 竟是**嵌套函数**
+
+- §1909：`wifi_sta_get_prof_password()` = `(*g_wifi_nvs) + 47`，
+  真板 `g_wifi_nvs = 0x3fcd5c80`（有效 ✓）⇒ **STA profile 是存在的** ✓，
+  不是"密码没配"的问题。
+- §1910 ★★★★★ **源码 bug**：`s3_connect_prep()` 被写成了
+  `s3_scan_iter()` 的**嵌套函数**（历史编辑把 `s3_scan_iter` 的函数体
+  截断成 3 行、没闭合大括号，后面的 `s3_connect_prep` 就被 GCC 当成嵌套函数）。
+  GCC 允许嵌套函数但**不导出符号** ⇒ 任何外部调用都
+  `undefined reference to s3_connect_prep`（本轮实测链接报错）。
+  **⇒ §1892 起写的所有 prep 逻辑（假 vif、mesh 标志、g_cnxMgr+0xf3e、
+  cnx_connect_next_ap 直调）从来没有生效过。**
+  这也解释了为什么这几轮"改了没变化"。
+- §1911：把 prep **内联**到真正的 connect 调用点（`i==50` 那段）之后
+  编译通过、不崩，但库里随即把 `g_ic+116` **清回 0** ✗ ——只设一次没用。
+- §1912：改成在 `s3_wifi_isr_poll()` 里**持续维持**（写的是假 vif 指针
+  `g_ic+0x150`，不是常数 1）：**又崩**（865→209 行）✗
+  ⇒ 即使是"像指针"的假 vif，库也会解引用它的内部字段，假结构不可行 ✗。
+  真 vif 只能由库自己的 init 建出来。
+
+**当前基线 865 行**（时间基修复版，tfir=11）。
