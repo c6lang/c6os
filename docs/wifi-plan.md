@@ -41521,3 +41521,40 @@ cnx_do_handoff_internal(0x3fcd6b4c)
    让 AUTH 的重传/超时定时器真正跑起来；
 3. 顺便确认 `0x3fcd6b4c` 处的 6 字节是否真是 `dc:d8:7c:5a:7a:46`
    （用 GDB 读，别再靠库日志）。
+
+### §1982 `cnx_start_handoff_cb` 会主动 `Send disconnect event`
+
+真板日志（handoff 返回 1 之后立刻跟着）：
+```
+[cone] r=1
+[v4]wifi|handoff_cb: status=1070355280
+[v4]wifi|Send disconnect event, reason=1070355280
+```
+⇒ 它内部的 `pm_wake_done()` + 状态检查会把刚建立的连接断掉。
+默认不调用（`S3_HANDOFF_CB_TOO` 门控）。
+
+### §1983 打开 timer 分发 / 把 handoff 提前到 `_cnx_start_connect_without_scan()` 之前 —— 都无效
+
+| 试验 | 行数 | 结论 |
+|---|---|---|
+| handoff 在 without_scan **之后**（§1981 基线） | 884 | 无崩溃、无 disconnect |
+| 去掉 `S3_NO_TIMER_DISPATCH`（打开库 timer） | 884 | 无变化 |
+| handoff 提到 `_cnx_start_connect_without_scan()` **之前** | 882 | 无变化 |
+
+**已回退到 884 行基线**（`git checkout`）。
+
+### §1984 当前卡点（很明确，就差一步）
+
+`cnx_do_handoff_internal(0x3fcd6b4c)` 返回 **1**，但：
+- `esp_wifi_scan_get_ap_records` 读出来是 **8 条全 0**（`[apl] rr=0 n=8`），
+- 而扫描循环里 `esp_wifi_scan_get_ap_num` 在 i=40 时是 **510**；
+- `new_bss=0x0, cur_bss=0x0` —— 连接状态机找不到 BSS。
+
+⇒ **扫描表在 i=40 到 i=50 之间被清空了**（`_cnx_start_connect_without_scan`
+里的 `scan_hidden_ssid(0)`/`gScanStruct[68]=2` 是最大嫌疑，但把它提前/推后
+都不改变结果 ⇒ 也可能是 `S3_AP_DUMP`/`S3_AP_LIST` 读的**记录格式**不对，
+`n=8` 本身就是 `esp_wifi_scan_get_ap_records` 传进去的请求数）。
+
+**下一步最该做的**：用 GDB 在真板**运行时**读 `0x3fcd6b4c` 的 6 字节，
+确认种子槽里到底是不是 `dc:d8:7c:5a:7a:46`；如果不是，说明 `s3_seed_rc()`
+写的槽被库覆盖了，应该改成**在 handoff 前一刻**直接写这个槽。
