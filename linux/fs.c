@@ -2705,6 +2705,24 @@ static u64 fs_openat(u64 dirfd, u64 upath, u64 flags)
             return fd;
         }
         vfd = vfs_open_(vpath, flags);
+        /* LOCK 文件一次性诊断：不管成败都打出来（含 flags），用于判断
+         * LevelDB/SharedProtoDB 到底有没有先带 O_CREAT 创建它。 */
+        {
+            u64 ln = slen_(vpath);
+
+            if (ln >= 4ull && vpath[ln - 4ull] == 'L' && vpath[ln - 3ull] == 'O' &&
+                vpath[ln - 2ull] == 'C' && vpath[ln - 1ull] == 'K') {
+                char nb[12];
+
+                port_puts("[fs] LOCK ");
+                port_puts((vfd >= 0) ? "ok " : "FAIL ");
+                port_puts(vpath);
+                port_puts(" flags=");
+                proc_u32_(((u32)flags) & 0xffffu, nb);
+                port_puts(nb);
+                port_puts("\n");
+            }
+        }
         if (vfd < 0) {
             char nb[12];
 
