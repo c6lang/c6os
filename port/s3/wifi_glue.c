@@ -652,12 +652,38 @@ static void *osi_malloc(u32 n)
         *(volatile u32 *)0x50000744u = *(volatile u32 *)0x50000744u + 1u;
         return 0;
     }
-    want = (n + 15u) & ~15u;
+    /* §2061 ★★★★★ **给每次分配多留 32 字节余量。**
+     * 真板实测：堆在偏移 ~34848 / ~35168 处**反复**被写成 `magic = 0x10000`
+     * （应为 0x57484646），两次的快照都停在同一量级 ⇒ 库里有**越界写**，
+     * 越界长度不大（正好压到下一块的头）。把 want 抬到 n+32 并 16 对齐，
+     * 让这点越界落在本块内部，不再破坏后继块头。代价约 50×32 = 1.6KB。 */
+    want = (n + 15u + 32u) & ~15u;
     wh_ensure();
     b = (WhBlk *)S3_WIFI_HEAP_BASE;
     end = S3_WIFI_HEAP_BASE + S3_WIFI_HEAP_SIZE;
     /* 防御：节点必须整个落在堆数组内，否则会把数组外的邻居当成块头。 */
-    while (((u32)b + (u32)sizeof(WhBlk) <= end) && b->magic == WH_MAGIC) {
+    while ((u32)b + (u32)sizeof(WhBlk) <= end) {
+        /* §2060 ★★★★★ **自愈**：真板实测堆遍历在偏移 35168 处中断，
+         * 那里的块头 magic 变成 0x10000（应为 0x57484646）—— 被**越界写踩坏**了。
+         * 后果是后面 21984 字节（57152-35168）**全部不可达**，
+         * 空闲统计恒为 0，`[heap] 分配失败 n=132`，
+         * `ic_ebuf_alloc`/`zalloc` 全返回 NULL ⇒ AUTH 帧构造不出来。
+         * 链表到 35168 为止的 50 个块都是完整链接的，说明被踩坏的那一块
+         * 本来就是**空闲块**（它的头部紧跟在第 50 个已用块之后）。
+         * 所以这里直接把它重新登记成覆盖剩余空间的空闲块，安全地找回这 22KB。 */
+        if (b->magic != WH_MAGIC) {
+            u32 pos = (u32)b - S3_WIFI_HEAP_BASE;
+            if (pos + (u32)sizeof(WhBlk) + 64u < (S3_WIFI_HEAP_SIZE)) {
+                b->magic = WH_MAGIC;
+                b->size  = S3_WIFI_HEAP_SIZE - pos - (u32)sizeof(WhBlk);
+                b->used  = 0u;
+                b->pad   = 0u;
+                *(volatile u32 *)0x50000750u =
+                    *(volatile u32 *)0x50000750u + 1u;   /* 自愈次数 */
+            } else {
+                break;
+            }
+        }
         if (b->used == 0u && b->size >= want) {
             /* 够大就切一块出来 */
             if (b->size >= want + sizeof(WhBlk) + 16u) {
@@ -685,6 +711,51 @@ static void *osi_malloc(u32 n)
     }
     return 0;
 }
+
+#ifdef S3_HEAP_STAT
+/* §2059 量化端口私有堆的耗尽程度：遍历所有块，统计空闲总字节、最大空闲块、
+ * 已用总字节。放 `.flash.text`（IRAM 零余量）。
+ * 打印复用 `"[cone] r=%d\n"`（新增格式串会导致 `S3 BSS/stack collision`）。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_heap_stat(void)
+{
+    extern int s3_ets_printf(const char *fmt, ...);
+    WhBlk *b = (WhBlk *)S3_WIFI_HEAP_BASE;
+    u32 end = S3_WIFI_HEAP_BASE + S3_WIFI_HEAP_SIZE;
+    u32 freeb = 0u;
+    u32 maxb = 0u;
+    u32 usedb = 0u;
+    u32 n = 0u;
+    wh_ensure();
+    while ((u32)b + (u32)sizeof(WhBlk) <= end) {
+        if (b->magic != WH_MAGIC) {
+            u32 pos = (u32)b - S3_WIFI_HEAP_BASE;
+            if (pos + (u32)sizeof(WhBlk) + 64u < S3_WIFI_HEAP_SIZE) {
+                b->magic = WH_MAGIC;
+                b->size  = S3_WIFI_HEAP_SIZE - pos - (u32)sizeof(WhBlk);
+                b->used  = 0u;
+                b->pad   = 0u;
+            } else { break; }
+        }
+        if (b->used == 0u) {
+            freeb = freeb + b->size;
+            if (b->size > maxb) { maxb = b->size; }
+        } else {
+            usedb = usedb + b->size;
+        }
+        n = n + 1u;
+        if (n > 4000u) { break; }
+        if ((u32)b + (u32)sizeof(WhBlk) + b->size > end) { break; }
+        b = (WhBlk *)((u8 *)b + sizeof(WhBlk) + b->size);
+    }
+    s3_ets_printf("[cone] r=%d\n", (int)freeb);   /* 空闲总字节 */
+    s3_ets_printf("[cone] r=%d\n", (int)usedb);   /* 已用总字节 */
+    /* 遍历中断的位置和当时读到的 magic —— 用来判断是"走到头"还是"块头被踩坏" */
+    s3_ets_printf("[cone] r=%d\n", (int)((u32)b - S3_WIFI_HEAP_BASE));
+    s3_ets_printf("[cone] r=%d\n", (int)b->magic);
+    s3_ets_printf("[cone] r=%d\n", (int)n);
+}
+#endif
 
 /* §2030 ★★★★★ **端口自己的 RX 帧扫描器 —— 第一次能"看见"收到的 802.11 帧。**
  *
@@ -4230,6 +4301,10 @@ void s3_top_send_auth(void)
     if (np == 0u) {
         np = *(volatile u32 *)(void *)0x500003F0u;
     }
+#ifdef S3_HEAP_STAT
+    { extern void s3_heap_stat(void); s3_heap_stat(); }
+#endif
+    s3_ets_printf("[cone] r=%d\n", (int)np);   /* §2062 node 指针是否有效 */
     if (np != 0u) {
 #ifdef S3_CLEAR_AP
         /* §2056 ★★★★★ **先释放扫描结果再发认证。**
