@@ -40983,3 +40983,23 @@ exccause=0 excvaddr=0x48
 `wifi_set_config_process`(0x4203d238) 即可看出：
 如果它把 ssid/password 写进 `g_wifi_nvs+0x???`，而 connect 读的是
 `g_cnxMgr+0x???`，那中间缺的就是"把 config 同步到 cnx"这一步。
+
+### §1953 GDB `find`：DRAM 里只有一份 SSID/密码
+
+直接影响最小的一次取证（不用改代码、不用重烧）：
+
+```
+(gdb) find 0x3f000000, 0x3fcf0000, "weforpay"
+0x3fc9ec6b
+(gdb) find 0x3f000000, 0x3fcf0000, "Qq123456"
+0x3fc9ed00
+```
+
+⇒ 整块 DRAM 里 **只有一处** `weforpay.com`、**一处** 密码（相差 0x95 字节）。
+如果是"端口填的 cfg + 库自己存的一份"，应该有**两份**。
+⇒ 印证 §1950：`wifi_set_config_process` 虽然被调了（§1951），
+但配置**没有落进库的 STA 存储**（否则会多出一份拷贝）。
+
+**下一步（最省事的一条）**：反汇编 `wifi_set_config_process`(0x4203d238)，
+看它在什么条件下才真正写 STA 配置（很可能要求 `g_ic` 的 netif/接口已
+attach，或要求 `msg[8]` 的 ifx == 对应接口号），把缺失的前置条件补上。
