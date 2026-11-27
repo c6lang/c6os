@@ -40561,3 +40561,35 @@ g_s3_diag[29] = 11    （主动 lmacProcessRxSucData 次数）
 下一步：查 `esp_wifi_set_channel` 的消息到底有没有被 ppTask 消费
 （在 `s3_ioctl_wrap_real` 里记 msg[0] 类型计数），或者直接调
 库内部的 `wifi_set_channel_process(msg)` 把信道强制设上。
+
+### §1933 ppTask 到底处理了哪些 ioctl：12 条，类型只有 0/3/5
+
+在 `s3_ioctl_wrap_real` 里加计数器（`g_s3_diag[37]` 次数、`[38]` 最近类型、
+`[39]` 类型位图）。真板跑完：
+
+```
+diag[37] = 12         ← ppTask 一共分发了 12 条 ioctl
+diag[38] = 3          ← 最后一条类型 3
+diag[39] = 0x29       ← 类型位图 = {0, 3, 5}
+```
+
+⇒ **ppTask 的 ioctl 分发是真在工作的**（扫描消息类型 5 ✓，§1617 也是 5），
+但整场只有 12 条，而且**没有任何 `0x0A/0x0B` 类消息**——
+`esp_wifi_set_channel(6,0)` 返回 0 却既没进这个队列，也没改库状态。
+
+### §1934 信道探针：`chm_get_current_channel()` 的返回值不是信道
+
+想绕过 `esp_wifi_get_channel`（它一个字节都不写）直接问库：
+
+```
+[chm] cur=1070422254   (= 0x3FCD591E，明显是个指针)
+```
+⇒ 这个符号要么签名带参数（`chm_get_current_channel(chm*)`），要么走了
+call0/windowed 不一致的入口，**不能直接调**。
+
+同时确认端口早就在修的 `g_chm->op_state`：`[chm] p=3fcd589c st=255`（0xff ✓）。
+
+**当前状态**：ioctl 通路已经全通（这是本轮的实质突破），
+剩下 `esp_wifi_set_channel` 这条消息为什么没到 ppTask 还没查清。
+下一步：反汇编 `esp_wifi_set_channel`，看它是往哪个 ppq 投消息、
+消息码是多少，再决定是补投递还是直接调 `wifi_set_channel_process(msg)`。

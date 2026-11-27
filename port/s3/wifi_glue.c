@@ -5888,6 +5888,16 @@ void s3_timer_sweep(void)
                                 icp != 0 ? icp[3] : 0u);
               }
           }
+#ifdef S3_CHM_PROBE
+          /* §1934 直接问库的信道管理器：`esp_wifi_get_channel` 可能根本不写
+           * 输出参数（端口注释 §1523 早就发现了），所以 `p/c=255` 不代表
+           * 信道没设上。这里直接调 `chm_get_current_channel()` 看真值。 */
+          {
+              extern int chm_get_current_channel(void);
+              int cc = chm_get_current_channel();
+              s3_ets_printf("[chm] cur=%d\n", cc);
+          }
+#endif
           /* §1672 `[mc]` 打印已删：它占的 IRAM 用来放
            * `s3_apply_mode_cfg` 的调用（实测 st_mode 位 = 0x03 已验证过）。 */
           { extern unsigned char eb_space[];
@@ -7089,6 +7099,15 @@ int s3_ioctl_wrap_real(void *msg)
     (void)msg;
     return 0;
 #endif
+    /* §1933 记录 ppTask 分发过来的 ioctl 消息类型：
+     * [37]=总次数、[38]=最近类型、[39]=类型位图（type<32）。
+     * 用来回答"`esp_wifi_set_channel` 的消息到底有没有到 ppTask"。 */
+    {
+        u32 t = (msg != 0) ? (u32)*(volatile unsigned char *)msg : 0xFFu;
+        g_s3_diag[37] = g_s3_diag[37] + 1u;
+        g_s3_diag[38] = t;
+        if (t < 32u) { g_s3_diag[39] = g_s3_diag[39] | (1u << t); }
+    }
 #ifdef S3_IOCTL_TYPE_FILTER
     /* §1922 只放行不会走 `pm_wake_done` 的消息类型（见 §1921 现场）。 */
     if (msg != 0) {
