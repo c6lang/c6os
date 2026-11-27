@@ -838,8 +838,6 @@ void s3_rx_scan_mgmt(void)
      * 而我们从来没有置过它 ⇒ `ppTxPkt` 把帧排进队列、返回 true，
      * MAC 却永远不会真的发射（真板 `ev` 里从来没有 TX 事件位）。
      * 这里每轮都补一次（库的 `ic_disable_tx` 会清它）。 */
-    *(volatile u32 *)(void *)0x60033084u =
-        *(volatile u32 *)(void *)0x60033084u | 1u;
     d = 0x3fc00000u | (*(volatile u32 *)(void *)0x60033088u & 0xFFFFFu);
     g_rx_grab[6] = d;
     if (d < 0x3fc80000u || d >= 0x3fcf0000u) { return; }
