@@ -8221,11 +8221,32 @@ void s3_timer_sweep(void)
                  * 这里手动补：先使能 TXQ，再显式 set_ppdu 触发。 */
                 {
                     extern void hal_mac_txq_enable(u32 q);
-                    extern int hal_mac_tx_set_ppdu(void *e, u32 x);
+                    extern int hal_mac_tx_set_ppdu(void *st, u32 x);
+                    extern volatile u32 g_s3_ppdu_ret;
+                    extern volatile u32 g_s3_ppdu_q;
                     u32 q;
-                    for (q = 0u; q < 6u; q++) { hal_mac_txq_enable(q); }
-                    *(volatile u32 *)(void *)0x500003C0u =
-                        (u32)hal_mac_tx_set_ppdu(eb, 0u);
+                    /* §2470 ★★★★★ **原来这里是 `hal_mac_tx_set_ppdu(eb, 0)`，
+                     * 参数类型是错的。**
+                     *
+                     * 反汇编 `hal_mac_tx_set_ppdu`(0x42026304) 及其下游
+                     * `mac_tx_set_plcp1`(0x42027160) 得到真实契约：
+                     *     a13 = *(a2)          ; 结构体**首字**才是 eb
+                     *     a11 = *(a13 + 44)    ; → 帧描述符
+                     *     len = *(u16*)(a13+22) & 0xFFF
+                     *     b4  = *(u8*)(a2 + 4) ; 格式/速率
+                     * 也就是说 a2 是一个「首字指向 eb」的外壳结构体，
+                     * 直接把 eb 传进去会让它把 `*(eb+0)` 当 eb 用、
+                     * 再取 `+44` 得到垃圾 → 必然无效。
+                     * 这解释了此前 S3_TX_KICK 为什么没有任何效果。 */
+                    {
+                        u32 st[8];
+                        u32 k;
+                        for (k = 0u; k < 8u; k++) { st[k] = 0u; }
+                        st[0] = (u32)eb;      /* 首字 = eb */
+                        for (k = 0u; k < 6u; k++) { hal_mac_txq_enable(k); }
+                        g_s3_ppdu_ret = (u32)hal_mac_tx_set_ppdu((void *)st, 0u);
+                        g_s3_ppdu_q = *(volatile u32 *)(void *)0x60033d00u;
+                    }
                 }
 #endif
             }
@@ -11012,6 +11033,15 @@ void __wrap_ieee80211_send_setup(u32 a1, u32 a2, u32 a3, u32 a4,
 extern u32 __real_ic_tx_pkt(u32);
 volatile u32 g_s3_txret = 0u;      /* §715: ppTxPkt 返回值（非 0 = TX 被拒） */
 volatile u32 s3_lmac_tx_n = 0u;    /* §2469: lmacTxFrame 被调用次数（蹦床统计） */
+volatile u32 g_s3_ppdu_ret = 0u;   /* §2470: hal_mac_tx_set_ppdu 返回值 */
+volatile u32 g_s3_ppdu_q   = 0u;   /* §2470: 调用后 0x60033d00 的值 */
+/* §2471 ★★★★★ **决定性测量：字节到底有没有上空中。**
+ * IDF 实测（docs/evidence/regs-idf-activity-diff.txt）里
+ * `0x60033d50`/`0x60033d54` 在收发过程中暴涨（0x2322 → 0x2871b），
+ * 是 MAC 的收发字节/符号计数器。这里在单次 TX 前后各取一次快照：
+ * 若两者相等 ⇒ 这一帧连一个字节都没上射频。 */
+volatile u32 g_s3_byte_pre[2]  = {0u, 0u};
+volatile u32 g_s3_byte_post[2] = {0u, 0u};
 /* §2134 `ic_tx_pkt` 返回值分布（4 桶）。
  * ROM `ppTxPkt` 的**丢帧路径返回 1**（`0x4003d881: movi a2,1`），
  * 所以只看 `g_s3_txret` 的最后一个值意义不大。分桶记录就能回答
@@ -11113,6 +11143,9 @@ int __wrap_ic_tx_pkt(u32 a)
      * TX 描述符（症状）。
      *
      * 这里在发帧前把这两处对齐到 IDF 的值。 */
+    /* §2471 取"发送前"的 MAC 字节计数器 */
+    g_s3_byte_pre[0] = *(volatile u32 *)(void *)0x60033d50u;
+    g_s3_byte_pre[1] = *(volatile u32 *)(void *)0x60033d54u;
     r = __real_ic_tx_pkt(a);
     {
         u32 p0 = *(volatile u32 *)(void *)0x60033a00u;
@@ -11147,6 +11180,9 @@ int __wrap_ic_tx_pkt(u32 a)
             g_s3_txeb[10] = *(volatile u32 *)(void *)(d_ + 24u);
         }
     }
+    /* §2471 单次 TX 前后的 MAC 收发字节计数器快照 */
+    g_s3_byte_post[0] = *(volatile u32 *)(void *)0x60033d50u;
+    g_s3_byte_post[1] = *(volatile u32 *)(void *)0x60033d54u;
     g_s3_txret = (u32)r;
 
     /* §2469 ★★★★★ **用蹦床精确统计 lmacTxFrame 是否被调用。**
