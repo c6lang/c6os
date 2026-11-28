@@ -826,10 +826,15 @@ u64 lx_unix_recvmsg(u64 fd, u64 umsg, u64 flags)
     u8 *buf;
     u32 i;
     int n;
+    int nb;
 
     if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
     if (s->shut_rd != 0u) { return 0ull; }
-    (void)flags;
+    /* MSG_DONTWAIT(0x40)：libwayland/Chrome 的事件线程用它做"非阻塞读"，
+     * 以前这里整个忽略 flags，于是 MSG_DONTWAIT 的调用也会在内核里睡住 ——
+     * Chrome 的 Wayland 事件线程就卡在 recvmsg 里，主线程等它派发 global
+     * 事件，两边互等（G5 里"收到 registry 回包却一个 bind 都不发"）。 */
+    nb = ((flags & 0x40ull) != 0ull) ? 1 : 0;
     if (lx_user_ok(umsg, 56ull, C6OS_PROT_R) == 0) { return (u64)0 - LX_EFAULT; }
     iov = *(const u64 *)(umsg + 16ull);
     niov = *(const u64 *)(umsg + 24ull);
@@ -851,7 +856,7 @@ u64 lx_unix_recvmsg(u64 fd, u64 umsg, u64 flags)
         if (t == (UnixSock *)0 || t->shut_wr != 0u) {
             return 0ull;
         }
-        if (f != (LxFile *)0 && (f->oflags & LX_O_NONBLOCK) != 0u) {
+        if (nb != 0 || (f != (LxFile *)0 && (f->oflags & LX_O_NONBLOCK) != 0u)) {
             return (u64)0 - LX_EAGAIN;
         }
         lx_proc_set_wait(LX_WAIT_PIPE);

@@ -105,6 +105,47 @@ static int self_test(void)
     return (n == 24) ? 0 : -1;
 }
 
+/* 起一个 c6wl（合成器）。返回子进程 pid，失败返回 -1。 */
+static pid_t start_c6wl(void)
+{
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        execl("/usr/bin/c6wl", "c6wl",
+              "--socket=/run/user/0/wayland-0", "--fb=/dev/fb0",
+              "--input=/dev/input/event0", "--width=800", "--height=600",
+              (char *)0);
+        perror("g5spawn: exec c6wl");
+        _exit(127);
+    }
+    return pid;
+}
+
+/* 用真正的 libwayland 客户端（Alpine 的 wayland-info）验一遍握手：
+ * 它 bind 全部 global 并打印。c6wl 目前只 accept 一个客户端，所以探完要
+ * 重启 c6wl 再给 Chrome 用。 */
+static void wl_probe(void)
+{
+    pid_t pid;
+    int st = 0;
+
+    if (access("/usr/bin/wayland-info", X_OK) != 0) {
+        printf("wlprobe: wayland-info 不在 rootfs 里，跳过\n");
+        return;
+    }
+    pid = fork();
+    if (pid == 0) {
+        execl("/usr/bin/wayland-info", "wayland-info", (char *)0);
+        perror("g5spawn: exec wayland-info");
+        _exit(127);
+    }
+    if (pid > 0) {
+        (void)waitpid(pid, &st, 0);
+        printf("wlprobe: wayland-info exit=%d\n",
+               WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    }
+}
+
 int main(void)
 {
     pid_t c6wl;
@@ -121,15 +162,7 @@ int main(void)
      * 用来确认 Chrome 到底走到了哪一步（registry.bind? shm? xdg?）。 */
     setenv("C6WL_DEBUG", "1", 1);
 
-    c6wl = fork();
-    if (c6wl == 0) {
-        execl("/usr/bin/c6wl", "c6wl",
-              "--socket=/run/user/0/wayland-0", "--fb=/dev/fb0",
-              "--input=/dev/input/event0", "--width=800", "--height=600",
-              (char *)0);
-        perror("g5spawn: exec c6wl");
-        _exit(127);
-    }
+    c6wl = start_c6wl();
     if (c6wl < 0) {
         perror("g5spawn: fork c6wl");
         return 1;
@@ -137,6 +170,16 @@ int main(void)
     printf("g5-compositor-up\n");
 
     sleep(2);
+    wl_probe();
+    /* 探针用掉了唯一的 accept 槽位：重启合成器再交给 Chrome。 */
+    kill(c6wl, SIGKILL);
+    (void)waitpid(c6wl, &st, 0);
+    c6wl = start_c6wl();
+    if (c6wl < 0) {
+        perror("g5spawn: fork c6wl(2)");
+        return 1;
+    }
+    sleep(1);
     printf("g5-ready\n");
 
     chrome = fork();
@@ -146,7 +189,7 @@ int main(void)
         setenv("WAYLAND_DEBUG", "1", 1);
         execl("/usr/lib/chromium/chromium", "chromium",
               "--ozone-platform=wayland", "--no-sandbox",
-              "--single-process",
+              "--single-process", "--in-process-gpu", "--no-zygote",
               "--disable-gpu", "--disable-dev-shm-usage", "--disable-breakpad",
               "--disable-crash-reporter", "--no-first-run",
               "--no-default-browser-check",

@@ -1798,3 +1798,93 @@ fork 出来的是另一张），`ep_drop_fd_`/`ep_release_` 都按 owner 过滤 
 子进程 close 自己的 epfd 也不会把父进程还在用的 epoll 销毁。
 
 回归：`check-linuxabi-g4-guest` PASS、`check-linuxabi-g5-dom` PASS。
+
+### D.13 MSG_DONTWAIT 被忽略：libwayland 的非阻塞读在内核里睡住
+
+**症状**：G5 里 Chrome 连上 c6wl、`get_registry`/`sync` 都发得出去，内核侧也确认
+`recvmsg` 把 `wl_registry#2.global` 原样交给了 Chrome（`[uxg] n=0x40 oid=0x02`），
+但 libwayland 一条 `<-` 都不打、一个 `bind` 都不发，整机静默。
+
+**根因**：`linux/afunix.c` 的 `lx_unix_recvmsg` 里 `(void)flags;` —— 完全忽略
+`MSG_DONTWAIT(0x40)`。libwayland 的事件线程用 `recvmsg(fd, MSG_DONTWAIT)` 做
+"非阻塞读"，数据还没到时**应该在用户态拿到 EAGAIN**、回去等 epoll；实际却在
+内核里 `lx_proc_block()` 睡住，事件线程再也回不到 epoll，主线程等它派发 global
+事件 → 两边互等。
+
+**修法**：`flags & MSG_DONTWAIT` 与 `O_NONBLOCK` 同等处理，没数据直接
+`-EAGAIN`。
+
+**证据**（同一条命令前后对比）：
+- 修之前：c6wl 只收到 2 条请求（`get_registry`、`sync`），WAYLAND_DEBUG 只有两条 `->`。
+- 修之后：Chrome 依次 bind `wl_compositor` / `wl_shm` / `wl_seat` / `wl_output` /
+  `xdg_wm_base` / `wl_subcompositor` / `wl_data_device_manager`，随后
+  `get_data_device`、`get_keyboard`、`get_pointer`、`create_surface`、
+  `wl_shm.create_pool(fd=29, 4096)` 全部发出。
+
+### D.14 c6wl 多客户端 + 初始 configure 时机
+
+修完 D.13 之后暴露出来的两个合成器侧问题：
+
+1. **c6wl 只能服务一个客户端**。Chrome 会开第二条 `wl_display` 连接（浏览器进程
+   一条、GPU/viz 一条）。以前 `accept()` 一次、对象表也只有一份：第二条连接要么
+   被挤掉、要么把第一条丢掉，第二条连接永远握不上手。
+   修法：`C6WL_MAX_CLI(4)` 个客户端槽 + **每客户端独立对象表**
+   （`g_objs[cli][512]`，`cli_use()/cli_done()` 切换），主循环 poll
+   `监听 socket + 所有客户端 fd + 输入`，新连接随时 accept，断开只回收那个槽位；
+   pointer/keyboard 记住 owner 客户端，输入只发给它。
+
+2. **初始 configure 发得太晚**。以前在 `wl_surface` 首次 commit 时才发
+   `xdg_toplevel.configure` + `xdg_surface.configure(serial)`。Chrome 的
+   Ozone/Wayland 要**先**拿到初始 configure 才肯建第一个 shm buffer、才提交第一帧
+   —— 两边互等，窗口永远不出现。修法：`xdg_surface.get_toplevel` 里立刻发一次
+   （对齐 weston/mutter 的行为），首次 commit 的兜底逻辑保留。
+
+### D.15 用真正的 libwayland 客户端验证内核路径（wayland-info 探针）
+
+为了把"内核 socket/epoll 路径"和"Chrome 自己的用法"分开，rootfs 里加了
+`wayland-utils`，`tests/g5spawn.c` 每次启动先起 c6wl、跑一遍
+`/usr/bin/wayland-info`（Alpine 的 musl 版 libwayland 客户端），再重启 c6wl 交给
+Chrome。guest 内实测：
+
+```
+interface: 'wl_compositor',  version: 4, name: 1
+interface: 'wl_shm',         version: 1, name: 2
+interface: 'wl_seat',        version: 5, name: 3
+interface: 'wl_output',      version: 3, name: 4
+interface: 'xdg_wm_base',    version: 2, name: 5
+interface: 'wl_subcompositor', version: 1, name: 6
+interface: 'wl_data_device_manager', version: 3, name: 7
+wlprobe: wayland-info exit=0
+```
+
+即：内核的 AF_UNIX + epoll + SCM_RIGHTS 路径对**真 libwayland 客户端**是通的，
+问题只可能在 Chrome 的用法/合成器协议的边角上。这条探针现在是 G5 的常驻自检。
+
+### D.16 当前卡点：Chrome 的 GTK 图标断言（下一步）
+
+Wayland 路线上 Chrome 现在能 bind 完全部 global、创建 surface、创建 shm pool，
+但随后在同一进程里死于 GTK：
+
+```
+Gtk:ERROR:../gtk/gtkiconhelper.c:495:ensure_surface_for_gicon:
+        assertion failed (error == NULL):
+        Failed to load /org/gtk/libgtk/icons/16x16/status/image-missing.png
+Bail out! Gtk:ERROR:...
+```
+
+即 Chrome 在 Wayland 下仍初始化了 GTK（用于窗口图标/system theme），GTK 去加载
+自己 GResource 里的 PNG 图标失败 → `g_assert` → abort → crashpad 收尸
+（日志里的 `[ptrace] attach ...` 全是 crashpad 在 attach）。
+
+可疑点按优先级：
+1. rootfs 里 `gdk-pixbuf` 只有 ani/bmp/gif/icns/ico/pnm/qtif/tga/tiff/xbm/xpm
+   十一个 loader，**没有 `loaders.cache`**；png/jpeg 是否真以 builtin 形式编进
+   `libgdk_pixbuf-2.0.so`（`png_process_data` 等符号在，倾向于是）需要实测。
+2. GTK 的图标 PNG 在 libgtk 的 `.gresource` 段里，若文件映射（D.8 的 file-hole
+   兜底）把数据页映射成零页，解码必然失败 —— 用 guest 内
+   `gdk-pixbuf-thumbnailer` 单独验一次就能二分。
+3. 也可以直接不让 Chrome 用 GTK（`--gtk-version=0` / 去掉 GTK 图标路径），
+   但那是绕开而不是修复。
+
+G5-FB（截图）路线仍然卡在 renderer 的 `clock_gettime` 忙循环（D.11 里记的现象，
+本轮 epoll 归属修复后未消失）。

@@ -49,12 +49,28 @@ typedef struct {
     int      ncallbacks;
 } WlObj;
 
-static WlObj g_obj[512];
+/* 多客户端：Chrome 会开两条 wl_display 连接（浏览器进程一条、GPU/viz 一条），
+ * 以前只 accept 一个、对象表也只有一份，第二条连接要么被丢在 backlog 里、要么
+ * 把第一条挤掉（G5 里表现为"Chrome bind 完 wl_compositor/wl_shm/wl_seat 之后
+ * 第二个 wl_display 一开始握手就卡住，永远没有 surface 上屏"）。
+ *
+ * 对象表按客户端分开：每个客户端有独立的 id 空间（都从 1 开始），当前正在处理
+ * 的客户端由 cli_use()/cli_done() 切换，dispatch/发送代码本身不用改。 */
+#define C6WL_MAX_CLI 4
+#define C6WL_OBJ_MAX 512
+static WlObj g_objs[C6WL_MAX_CLI][C6WL_OBJ_MAX];
+static int g_nobjs[C6WL_MAX_CLI];
+static int g_cfd[C6WL_MAX_CLI];
+static int g_ncli;
+static int g_cur;
+static WlObj *g_obj = g_objs[0];
 static int g_nobj;
 static uint32_t g_serial;
 static int g_input_fd = -1;
 static uint32_t g_pointer_id;
 static uint32_t g_keyboard_id;
+static int g_pointer_cli = -1;   /* pointer/keyboard 各自属于哪个客户端（输入按客户端发） */
+static int g_keyboard_cli = -1;
 static uint32_t g_surface_id;
 static int g_fd_pending = -1;
 static int g_ptr_x = 640;
@@ -77,10 +93,26 @@ static void die(const char *m)
     exit(2);
 }
 
+/* 切到客户端 i 的对象表（dispatch 期间所有 obj_new/obj_get 都作用在它上面）。 */
+static void cli_use(int i)
+{
+    if (i < 0 || i >= C6WL_MAX_CLI) return;
+    g_cur = i;
+    g_client = g_cfd[i];
+    g_obj = g_objs[i];
+    g_nobj = g_nobjs[i];
+}
+
+/* 处理完一个客户端：把它新建的对象数存回去。 */
+static void cli_done(void)
+{
+    if (g_cur >= 0 && g_cur < C6WL_MAX_CLI) g_nobjs[g_cur] = g_nobj;
+}
+
 static WlObj *obj_new(uint32_t id, uint32_t type, uint32_t parent)
 {
     WlObj *o;
-    if (g_nobj >= (int)(sizeof(g_obj) / sizeof(g_obj[0]))) {
+    if (g_nobj >= C6WL_OBJ_MAX) {
         return NULL;
     }
     o = &g_obj[g_nobj++];
@@ -516,7 +548,7 @@ static void on_bind(WlObj *reg, Reader *r)
 static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
 {
     WlObj *o = obj_get(oid);
-    if (getenv("C6WL_DEBUG")) dprintf(2, "REQ oid=%u op=%u type=%u\n", oid, opcode, o ? o->type : 0);
+    if (getenv("C6WL_DEBUG")) dprintf(2, "REQ cli=%d oid=%u op=%u type=%u\n", g_cur, oid, opcode, o ? o->type : 0);
     if (!o) return;
     switch (o->type) {
     case C6WL_T_DISPLAY:
@@ -618,7 +650,17 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
             obj_del(xsid);
         } else if (opcode == 1) {                    /* get_toplevel */
             uint32_t id = r_u32(r);
-            obj_new(id, C6WL_T_XDG_TOPLEVEL, o->id);
+            WlObj *tl = obj_new(id, C6WL_T_XDG_TOPLEVEL, o->id);
+
+            /* 初始 configure 在 get_toplevel 之后立刻发（xdg-shell 的常规做法）。
+             * 以前只在 wl_surface 首次 commit 时才发，Chrome 的 Ozone/Wayland
+             * 却要等初始 configure 才肯创建第一个 shm buffer、才提交第一帧 ——
+             * 两边互等，G5 就永远看不到窗口（对齐 mesa/weston 的行为：客户端
+             * 还没 commit 也要先给配置）。 */
+            if (!o->configured) {
+                ev_configure(o, tl);
+                o->configured = 1;
+            }
         } else if (opcode == 4) {                    /* ack_configure */
             r_u32(r);
         }
@@ -733,10 +775,12 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
             uint32_t id = r_u32(r);
             obj_new(id, C6WL_T_POINTER, o->id);
             g_pointer_id = id;
+            g_pointer_cli = g_cur;
         } else if (opcode == 1) {                    /* get_keyboard */
             uint32_t id = r_u32(r);
             WlObj *k = obj_new(id, C6WL_T_KEYBOARD, o->id);
             g_keyboard_id = id;
+            g_keyboard_cli = g_cur;
             if (k) {
                 /* 内置 US keymap：EVDEV 的 keycode 偏移 8 后映射到 XKB keycode，
                  * 这里只发一个最小 keymap，Chrome 拿它做键位解释。 */
@@ -806,6 +850,12 @@ static int open_fb(const char *path)
 
 static void input_handle(const struct input_event *ev)
 {
+    /* 输入事件只发给拥有 pointer/keyboard 的那个客户端 */
+    if (g_pointer_cli >= 0 && g_cfd[g_pointer_cli] >= 0) {
+        cli_use(g_pointer_cli);
+    } else if (g_keyboard_cli >= 0 && g_cfd[g_keyboard_cli] >= 0) {
+        cli_use(g_keyboard_cli);
+    }
     if (ev->type == EV_REL && g_pointer_id != 0u) {
         if (ev->code == REL_X) g_ptr_x += ev->value;
         if (ev->code == REL_Y) g_ptr_y += ev->value;
@@ -913,7 +963,11 @@ int main(int argc, char **argv)
         sockpath = sockbuf;
     }
     signal(SIGPIPE, SIG_IGN);
+    for (i = 0; i < C6WL_MAX_CLI; i++) g_cfd[i] = -1;
+    g_cur = 0;
+    cli_use(0);
     (void)obj_new(1u, C6WL_T_DISPLAY, 0u);
+    cli_done();
     if (open_fb(fbpath) != 0 && !g_out) {
         die("open fb");
     }
@@ -923,22 +977,33 @@ int main(int argc, char **argv)
     if (!g_canvas) die("calloc");
     server_socket(sockpath);
     dprintf(1, "c6wl: listening on %s (%ux%u)\n", sockpath, g_width, g_height);
-    g_client = accept(g_fd, NULL, NULL);
-    if (g_client < 0) die("accept");
-    dprintf(1, "c6wl: client connected\n");
-
     while (g_running) {
-        struct pollfd pf[2];
-        int nf = 1;
+        struct pollfd pf[C6WL_MAX_CLI + 2];
+        int slot[C6WL_MAX_CLI + 2];      /* pf 下标 -> 客户端下标 */
+        int nf = 0;
+        int li;
+        int ii = -1;
         int pr;
+        int i;
 
-        pf[0].fd = g_client;
-        pf[0].events = POLLIN;
-        pf[0].revents = 0;
+        pf[nf].fd = g_fd;                /* 监听 socket：新客户端随时接 */
+        pf[nf].events = POLLIN;
+        pf[nf].revents = 0;
+        li = nf;
+        nf++;
+        for (i = 0; i < C6WL_MAX_CLI; i++) {
+            if (g_cfd[i] < 0) continue;
+            pf[nf].fd = g_cfd[i];
+            pf[nf].events = POLLIN;
+            pf[nf].revents = 0;
+            slot[nf] = i;
+            nf++;
+        }
         if (g_input_fd >= 0) {
             pf[nf].fd = g_input_fd;
             pf[nf].events = POLLIN;
             pf[nf].revents = 0;
+            ii = nf;
             nf++;
         }
         pr = poll(pf, (nfds_t)nf, 500);
@@ -947,10 +1012,56 @@ int main(int argc, char **argv)
             break;
         }
         if (pr == 0) continue;
-        if ((pf[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-            if (client_read_() != 0) break;
+        if ((pf[li].revents & POLLIN) != 0) {
+            int c = accept(g_fd, NULL, NULL);
+            int k = -1;
+
+            for (i = 0; i < C6WL_MAX_CLI; i++) {
+                if (g_cfd[i] < 0) { k = i; break; }
+            }
+            if (c < 0) {
+                /* 没接住就算了 */
+            } else if (k < 0) {
+                dprintf(2, "c6wl: 客户端太多，拒绝 fd=%d\n", c);
+                close(c);
+            } else {
+                g_cfd[k] = c;
+                g_nobjs[k] = 0;
+                g_ncli++;
+                cli_use(k);
+                (void)obj_new(1u, C6WL_T_DISPLAY, 0u);
+                cli_done();
+                dprintf(1, "c6wl: client %d connected (fd=%d)\n", k, c);
+            }
         }
-        if (nf > 1 && (pf[1].revents & POLLIN) != 0) {
+        for (i = 0; i < nf; i++) {
+            int cli;
+
+            if (i == li || i == ii) continue;
+            if ((pf[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
+            cli = slot[i];
+            cli_use(cli);
+            if (client_read_() != 0) {
+                int k;
+
+                /* 该客户端断开：关掉它的对象 fd 和连接，其它客户端继续服务 */
+                for (k = 0; k < g_nobj; k++) {
+                    if (g_obj[k].fd >= 0) close(g_obj[k].fd);
+                }
+                g_nobj = 0;
+                g_nobjs[cli] = 0;
+                close(g_cfd[cli]);
+                g_cfd[cli] = -1;
+                if (g_ncli > 0) g_ncli--;
+                g_fd_pending = -1;
+                if (g_pointer_cli == cli) { g_pointer_cli = -1; g_pointer_id = 0u; }
+                if (g_keyboard_cli == cli) { g_keyboard_cli = -1; g_keyboard_id = 0u; }
+                dprintf(1, "c6wl: client %d disconnected\n", cli);
+            } else {
+                cli_done();
+            }
+        }
+        if (ii >= 0 && (pf[ii].revents & POLLIN) != 0) {
             struct input_event ev[32];
             ssize_t r = read(g_input_fd, ev, sizeof(ev));
             ssize_t k;
@@ -964,7 +1075,9 @@ int main(int argc, char **argv)
         dprintf(1, "c6wl: output %s (%d frames)\n", g_out, g_frames);
     }
     if (g_fb) munmap(g_fb, g_fb_len);
-    close(g_client);
+    for (i = 0; i < C6WL_MAX_CLI; i++) {
+        if (g_cfd[i] >= 0) close(g_cfd[i]);
+    }
     close(g_fd);
     unlink(sockpath);
     free(g_canvas);

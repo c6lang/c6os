@@ -2542,7 +2542,7 @@ $(CHROME_ROOT)/bin/busybox: $(CHROME_ROOT)/.extracted
 # rootfs 内，tarball 更新时随目录一起消失，包变化会重新计算。
 $(CHROME_MARK): $(CHROME_ROOT)/.extracted tools/fetch-apk.py Makefile
 	@python3 tools/fetch-apk.py --root $(CHROME_ROOT) --cache $(ALPINE_PKG_CACHE) \
-		--base $(ALPINE_REPO) --marker $@ chromium chromium-swiftshader
+		--base $(ALPINE_REPO) --marker $@ chromium chromium-swiftshader wayland-utils
 
 $(CHROME_ROOT)/usr/bin/c6chrome-display: $(G3_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)
