@@ -1769,3 +1769,32 @@ syscall，也不是调度 starvation（推迟抢占已在 syscall 出口补上�
 - 私有 syscall `0x2c6`：`g5shot --dump` / `--dump-periodic`；
 - dump 里的 `l64`（64 条 syscall 环）+ 线程名 + `fkey/fdl` 阻塞点；
 - `[fm]` 文件 mmap、`[um]` 页表 unmap、`[ux]` AF_UNIX 对象表。
+
+### D.12 epoll 归属 bug：子进程 close(fd) 会摘掉父进程的 epoll 注册
+
+**症状**：G5 Wayland 路线上 Chrome 连上 c6wl、发出 `get_registry`+`sync`、
+**也确实收到了**回包（内核侧 `[uxg] n=0x40 oid=0x02 pid=8` 证明 recvmsg 把
+wl_registry#2 的 global 事件原样交给了 Chrome），但 libwayland 一条
+`<-` 都不打、Chrome 一个 bind 都不发，然后整机静默。
+
+**根因**（`linux/proc.c` 的 `ep_drop_fd_`）：close(fd) 时按 **fd 号**在
+**全局所有 epoll 对象**里摘注册，可 fd 号是"每个 fd 表"独立的：
+
+```
+子进程 close(3)  →  ep_drop_fd_(3)
+                  →  把父进程 epoll 里注册的 fd 3 也删了
+```
+
+Chrome/libwayland 的事件循环全靠 epoll 等 Wayland fd，注册被别的进程/线程的
+close 顺手清掉之后，epoll_wait 永远返回 0（超时），事件再也派发不出去。
+
+**自检**（`tests/g5spawn.c` 里的 `self_test()`，每次 G5 启动都跑）：
+socketpair → fork（子进程 200ms 后写 24 字节）→ 父进程 epoll_wait(3000ms) →
+recvmsg。修之前：`epoll_wait=0 revents=0`（明明有数据却超时）；
+修之后：`epoll_wait=1 revents=1`、`recvmsg=24`。
+
+**修法**：`LxEpoll` 记录 `owner_tab`（创建者的 fd 表指针；线程共享同一张表，
+fork 出来的是另一张），`ep_drop_fd_`/`ep_release_` 都按 owner 过滤 ——
+子进程 close 自己的 epfd 也不会把父进程还在用的 epoll 销毁。
+
+回归：`check-linuxabi-g4-guest` PASS、`check-linuxabi-g5-dom` PASS。

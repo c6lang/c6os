@@ -2952,8 +2952,8 @@ u64 lx_proc_sendfile(u64 outfd, u64 infd, u64 uoff, u64 count)
     return done;
 }
 
-static void ep_release_(u64 id);   /* M20：定义在 epoll 块，close 里释放注册表 */
-static u32  ep_drop_fd_(u32 fd);   /* close(fd) 时从所有 epoll 注册里摘掉它 */
+static void ep_release_(u64 id, u64 owner);  /* close 里释放注册表（仅创建者） */
+static u32  ep_drop_fd_(u64 owner, u32 fd); /* close(fd) 时摘掉**本进程**的注册 */
 static u16 poll_events_(LxProc *p, i32 fd);  /* M20：epoll_wait 复用，定义在下方 */
 /* ET 用：取 fd 对应管道的写代数（新数据到达会 +1）；非管道返回 0。 */
 static u64 fd_gen_(LxProc *p, i32 fd)
@@ -3033,7 +3033,7 @@ u64 lx_proc_close(u64 fd)
     }
     /* 先摘 epoll 注册再释放对象：否则 fd 号被复用后 epoll_wait 会拿旧 data
      * 去通知已析构的对象（见 ep_drop_fd_ 的注释）。 */
-    (void)ep_drop_fd_((u32)fd);
+    (void)ep_drop_fd_((p != (LxProc *)0) ? (u64)(p->fd) : 0ull, (u32)fd);
     if (fe->kind == LX_FD_SOCK) {
         (void)lx_sock_close(fe->node);
         fe->node = LX_FD_NONE;
@@ -3056,7 +3056,7 @@ u64 lx_proc_close(u64 fd)
         return 0ull;
     }
     if (fe->kind == LX_FD_EPOLL) {
-        ep_release_(fe->pos);
+        ep_release_(fe->pos, (p != (LxProc *)0) ? (u64)(p->fd) : 0ull);
         fe->node = LX_FD_NONE;
         fe->kind = LX_FD_FILE;
         wake_all_();
@@ -3744,6 +3744,7 @@ typedef struct {
     u32 n;
     u32 cap;
     u32 used;
+    u64 owner_tab;      /* 创建者所属的 fd 表指针（线程间共享，fork 后不同） */
 } LxEpoll;
 
 static LxEpoll *g_ep;
@@ -3758,11 +3759,17 @@ static LxEpoll *ep_at_(u64 id)
 }
 
 /* close(fd) 时释放注册表；定义在 epoll 块，由前置声明供 lx_proc_close 调用。 */
-static void ep_release_(u64 id)
+static void ep_release_(u64 id, u64 owner)
 {
     LxEpoll *ep = ep_at_(id);
 
     if (ep == (LxEpoll *)0) {
+        return;
+    }
+    /* 只有创建者的 fd 表才能销毁这个 epoll：fork 出来的子进程拿到的只是
+     * 一份 fd 表拷贝（epfd 指向同一个全局对象），它 close 自己的 epfd 不
+     * 应该把父进程还在用的 epoll 一起释放掉。 */
+    if (owner != 0ull && ep->owner_tab != 0ull && ep->owner_tab != owner) {
         return;
     }
     if (ep->items != (LxEpItem *)0) {
@@ -3782,7 +3789,7 @@ static void ep_release_(u64 id)
  * `entry.interests[0]` 被堆里的残渣（恰好是 .text 地址）覆盖，防御性拷贝
  * 做 AddRef 时 `incl (%rdi)` 写只读代码页 → #PF(err=7) 崩溃。
  * 修在这里之后，关闭的 fd 不会再出现在 epoll 事件里。 */
-static u32 ep_drop_fd_(u32 fd)
+static u32 ep_drop_fd_(u64 owner, u32 fd)
 {
     u32 i;
     u32 dropped = 0u;
@@ -3795,6 +3802,13 @@ static u32 ep_drop_fd_(u32 fd)
         u32 k = 0u;
 
         if (ep->used == 0u || ep->items == (LxEpItem *)0) {
+            continue;
+        }
+        /* fd 号是**每个 fd 表**独立的：子进程 close(3) 绝不能把父进程
+         * epoll 里注册的 fd 3 摘掉。以前这里不分归属，导致 fork 之后父进程
+         * 的 epoll 注册被悄悄清空（G5 里 Chrome/libwayland 的 epoll 等不到
+         * Wayland 回包、事件循环空转，根因就在这儿）。 */
+        if (ep->owner_tab != 0ull && owner != 0ull && ep->owner_tab != owner) {
             continue;
         }
         while (k < ep->n) {
@@ -3869,6 +3883,9 @@ u64 lx_epoll_create1(u64 flags)
         ent->pos = (u64)i;
         ent->is_dir = 0u;
         ent->kind = LX_FD_EPOLL;
+        if (ep_at_(ent->pos) != (LxEpoll *)0) {
+            ep_at_(ent->pos)->owner_tab = (u64)(p->fd);
+        }
         ent->flags = (flags & 0x80000ull) ? LX_FD_CLOEXEC : 0u;
         ent->oflags = 0u;
     }
@@ -3973,6 +3990,20 @@ u64 lx_epoll_wait(u64 efd, u64 uevents, u64 maxevents, i64 timeout)
     if (have_deadline) {
         deadline = port_cycles() + (u64)timeout * 1000000ull;
     }
+    {
+        static u32 g_epin_n;
+
+        if (g_epin_n < 10u) {
+            g_epin_n++;
+            port_puts("[epin] efd=");
+            pdec_(efd);
+            port_puts(" max=");
+            pdec_(maxevents);
+            port_puts(" to=");
+            pdec_((u64)((timeout < 0) ? ~0ull : (u64)timeout));
+            port_puts("\n");
+        }
+    }
     for (;;) {
         u64 out = 0ull;
         u32 k;
@@ -3999,6 +4030,32 @@ u64 lx_epoll_wait(u64 efd, u64 uevents, u64 maxevents, i64 timeout)
             /* 身份已变（fd 被 close 后又被复用）：静默摘掉，绝不报警。
              * 这是 H2 类的"陈旧的 data 指针"根因，见 ep_ident_ 的注释。 */
             if (it->ident == 0ull || ep_ident_(p, it->fd) != it->ident) {
+                static u32 g_epdrop_n;
+
+                if (g_epdrop_n < 8u) {
+                    const LxFile *fdg = lx_fdtab_get(p->fd, (u64)it->fd);
+                    u64 vv[4];
+                    u32 vi;
+                    int sh;
+                    const char *hexd = "0123456789abcdef";
+
+                    g_epdrop_n++;
+                    vv[0] = (u64)it->fd;
+                    vv[1] = it->ident;
+                    vv[2] = ep_ident_(p, it->fd);
+                    vv[3] = (fdg != (const LxFile *)0) ? fdg->node : ~0ull;
+                    port_puts("[epd]");
+                    for (vi = 0u; vi < 4u; vi++) {
+                        port_puts((vi == 0u) ? " fd=" : (vi == 1u) ? " id=" :
+                                  (vi == 2u) ? " now=" : " node=");
+                        for (sh = 36; sh >= 0; sh -= 4) {
+                            port_putc((int)hexd[(vv[vi] >> (u32)sh) & 15ull]);
+                        }
+                    }
+                    port_puts(" kind=");
+                    pdec_((u64)((fdg != (const LxFile *)0) ? fdg->kind : 999u));
+                    port_puts("\n");
+                }
                 if (k >= ep->n || ep->n == 0u) {
                     break;                 /* 表在本轮被改小：重来一轮 */
                 }
@@ -4052,6 +4109,26 @@ u64 lx_epoll_wait(u64 efd, u64 uevents, u64 maxevents, i64 timeout)
         }
         if (out > 0ull || timeout == 0) {
             return out;
+        }
+        {
+            static u32 g_epdbg_n;
+
+            if (g_epdbg_n < 12u) {
+                g_epdbg_n++;
+                port_puts("[ep] n=");
+                pdec_((u64)ep->n);
+                if (ep->n != 0u) {
+                    port_puts(" fd0=");
+                    pdec_((u64)(u32)ep->items[0].fd);
+                    port_puts(" rev0=");
+                    pdec_((u64)poll_events_(p, ep->items[0].fd));
+                    port_puts(" ev0=");
+                    pdec_((u64)ep->items[0].events);
+                }
+                port_puts(" live=");
+                pdec_((u64)(u32)others_live_(g_cur));
+                port_puts("\n");
+            }
         }
         if (have_deadline && port_cycles() >= deadline) {
             return 0ull;

@@ -6,24 +6,104 @@
  * 任务机制；fork+exec 本身是经过验证可用的（`sh -c '...'` 就靠它）。
  *
  * 行为：
- *   1) fork → exec c6wl（Wayland 合成器，前台子进程）
- *   2) sleep 2 让 socket 就绪
- *   3) 打印 g5-ready（验收脚本看到它后开始 screendump）
- *   4) fork → exec Chrome（--ozone-platform=wayland，单进程模式）
- *   5) 等 Chrome 退出，打印 chrome-exit=<code>，kill c6wl，打印 g5-done
+ *   1) 自检 epoll 唤醒 + recvmsg（把内核问题和 Chrome 问题分开）
+ *   2) fork → exec c6wl（Wayland 合成器，前台子进程）
+ *   3) sleep 2 让 socket 就绪
+ *   4) 打印 g5-ready（验收脚本看到它后开始 screendump）
+ *   5) fork → exec Chrome（--ozone-platform=wayland，单进程模式）
+ *   6) 等 Chrome 退出，打印 chrome-exit=<code>，kill c6wl，打印 g5-done
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <signal.h>
+#include <time.h>
 #include <sys/wait.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <sys/syscall.h>
 
 static const char *kUrl =
     "data:text/html;base64,"
     "PGJvZHkgc3R5bGU9Im1hcmdpbjowO2JhY2tncm91bmQ6I2ZmMDAwMCI+PHNjcmlwdD5hZGRFdmVu"
     "dExpc3RlbmVyKCJrZXlkb3duIiwoKT0+ZG9jdW1lbnQuYm9keS5zdHlsZS5iYWNrZ3JvdW5kPSIj"
     "MDBmZjAwIik8L3NjcmlwdD48L2JvZHk+";
+
+/* 自检：复现 Chrome/libwayland 的等待机制 —— epoll 阻塞等 + recvmsg 收。
+ * 子进程 sleep 200ms 后往 socketpair 写 24 字节；父进程先 epoll_wait（阻塞），
+ * 被唤醒后 recvmsg。若这里卡住/收不到，就是内核的 epoll 唤醒或 recvmsg 路径
+ * 有问题，而不是 Chrome 的问题。 */
+static int self_test(void)
+{
+    int sv[2];
+    int ep;
+    pid_t pid;
+    char buf[64];
+    struct epoll_event ev;
+    struct epoll_event out;
+    struct iovec iov;
+    struct msghdr mh;
+    ssize_t n = -1;
+    int rc;
+
+    {
+        struct timespec t1;
+        struct timespec t2;
+        struct timespec sl;
+        long dms;
+
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        sl.tv_sec = 0;
+        sl.tv_nsec = 100000000L;
+        (void)nanosleep(&sl, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &t2);
+        dms = (long)((t2.tv_sec - t1.tv_sec) * 1000L +
+                     (t2.tv_nsec - t1.tv_nsec) / 1000000L);
+        printf("selftest: mono_delta_ms=%ld (expect ~100) t1=%ld.%09ld\n",
+               dms, (long)t1.tv_sec, (long)t1.tv_nsec);
+    }
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        printf("selftest: socketpair failed\n");
+        return -1;
+    }
+    pid = fork();
+    if (pid == 0) {
+        struct timespec ts;
+
+        close(sv[0]);
+        ts.tv_sec = 0;
+        ts.tv_nsec = 200000000L;
+        (void)nanosleep(&ts, NULL);
+        n = write(sv[1], "0123456789abcdef01234567", 24);
+        printf("selftest: child wrote %d\n", (int)n);
+        _exit(0);
+    }
+    close(sv[1]);
+    ep = epoll_create1(0);
+    ev.events = EPOLLIN;
+    ev.data.fd = sv[0];
+    if (ep < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, sv[0], &ev) != 0) {
+        printf("selftest: epoll setup failed\n");
+        return -1;
+    }
+    memset(&out, 0, sizeof(out));
+    rc = epoll_wait(ep, &out, 1, 3000);
+    printf("selftest: epoll_wait=%d revents=%x\n", rc, (unsigned)out.events);
+    memset(&mh, 0, sizeof(mh));
+    iov.iov_base = buf;
+    iov.iov_len = sizeof(buf);
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    n = recvmsg(sv[0], &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    printf("selftest: recvmsg=%d ctl=%llu\n", (int)n,
+           (unsigned long long)mh.msg_controllen);
+    (void)waitpid(pid, NULL, 0);
+    close(sv[0]);
+    close(ep);
+    return (n == 24) ? 0 : -1;
+}
 
 int main(void)
 {
@@ -32,6 +112,11 @@ int main(void)
     int st = 0;
 
     setvbuf(stdout, (char *)0, _IONBF, 0u);
+    (void)self_test();
+    /* 让内核每 5 秒 dump 一次全线程状态（私有 syscall 0x2c6，最多 12 次）：
+     * Wayland 这条路上 Chrome 发完 get_registry+sync 就不再 bind，需要看
+     * 稳定状态下每个线程到底卡在哪。 */
+    (void)syscall(0x2c6, 0, 1, 0, 0, 0, 0);
     /* c6wl 自带的请求日志：打开后每个 Wayland 请求都会打到 stderr，
      * 用来确认 Chrome 到底走到了哪一步（registry.bind? shm? xdg?）。 */
     setenv("C6WL_DEBUG", "1", 1);
@@ -56,6 +141,9 @@ int main(void)
 
     chrome = fork();
     if (chrome == 0) {
+        /* libwayland 自带的消息级调试：Chrome 侧看到/发出每一条 Wayland
+         * 消息都会打到 stderr，用来判断"回包是否被客户端正确解析"。 */
+        setenv("WAYLAND_DEBUG", "1", 1);
         execl("/usr/lib/chromium/chromium", "chromium",
               "--ozone-platform=wayland", "--no-sandbox",
               "--single-process",
@@ -66,6 +154,7 @@ int main(void)
               "--disk-cache-dir=/tmp/chrome/cache",
 
               "--window-size=800,600", "--enable-logging=stderr", "--v=1",
+              "--vmodule=ozone*=3,wayland*=3,*/ui/ozone/*=3",
               kUrl, (char *)0);
         perror("g5spawn: exec chrome");
         _exit(127);
