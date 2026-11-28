@@ -120,6 +120,7 @@ void lx_dev_init(void)
     (void)lx_dev_register("dev/random", &g_rand_ops, (void *)0);
     (void)lx_dev_register("dev/urandom", &g_rand_ops, (void *)0);
     lx_fb_init();
+    lx_drm_init();
     lx_evdev_init();
 }
 

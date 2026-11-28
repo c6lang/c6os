@@ -2542,3 +2542,79 @@ g6-zerocopy-hit=304282/634705（47.9%）   g6-rss-max-kb=1152352（1.10 GB，已
 | `g6-rss-max-kb` | 1902124 | ≤ 1572864 | ❌（装载器共享后能到 1152352） |
 | `g6-zerocopy-hit` | 318/496386 | > 90% | ❌（同上，47.9%） |
 | `g6-tcp-max` | 0 | ≥ 256 | ❌（环回 TCP 未通） |
+
+### D.31 G7 落地：/dev/dri/card0（dumb buffer + page flip）转绿
+
+G7 的目标（§5.3）不是 Chrome 的 `ozone-platform=drm`（那要 GBM/EGL），而是给
+**合成器**一个 page-flip 后端。这一轮实现并验收通过。
+
+#### D.31.1 设计
+
+```
+用户态 (tests/g7drm.c)
+  open("/dev/dri/card0")
+    → ioctl VERSION / GETRESOURCES / GETCONNECTOR / GETENCODER
+    → ioctl CREATE_DUMB(800x600x32)   # 内核 port_phys_alloc_pages 出一块物理连续页
+    → ioctl MAP_DUMB                  # 返回 mmap 偏移 0
+    → mmap(size, RW, SHARED)          # drm_mmap_ 逐页 ref + 映射进用户空间
+    → 用户态直接在 dumb buffer 里画
+    → ioctl ADDFB2 → SETCRTC → PAGE_FLIP
+内核 (linux/drm.c)
+  SETCRTC/PAGE_FLIP → 把 dumb buffer 缩放 blit 到 fb0 画布 → lx_fb_flush()
+                    → VBE 面板（复用 G2b 的 32bpp 缩放输出）
+```
+
+**ioctl 方言**：为了不把 DRM 的十几种结构体全搬进来，本后端用一个 96 字节的
+通用参数块 `C6DrmIoctl`（`p1..p4` + `v[0..7]` + 保留 `r[4]`），ioctl 号
+统一是 `_IOWR('d', nr, 96) = 0xc060_64_nn`，nr 0..8 依次对应上面九个动作；
+每个字段的含义在 `linux/drm.c` 里逐个注释，`tests/g7drm.c` 与它逐字节对齐。
+
+**内存语义**（和 /dev/fb0 一致）：dumb buffer 由驱动长期持有一份引用；用户
+mmap 时逐页 `port_phys_ref`，munmap/进程退出由 `port_as_unmap` 的
+`port_phys_put` 抵消，所以用户映射消失后缓冲仍在，不会被还给 PMM。
+
+**fb0 复用**：把 `C6FBIOFLUSH` 里的缩放 blit 抽成 `fb_blit_panel_()`，
+新增 `lx_fb_canvas()`（拿画布地址/宽高/行跨度）与 `lx_fb_flush()`（整屏推
+面板），G7 的 page-flip 与 G2b 的 flush 走同一条输出路径。
+
+#### D.31.2 验收证据
+
+`tools/check-linuxabi-g7.sh`（= `make check-linuxabi-g7`）：
+
+```
+$ G5_SKIP_BUILD=1 bash tools/check-linuxabi-g7.sh
+PASS: ppm 800x600
+PASS: linuxabi-g7（/dev/dri/card0 dumb buffer + page flip：屏幕上是 dumb buffer 的绿色）
+G7: artifacts=build/x86/artifacts/g7-20261128-185622
+```
+
+guest 串口（`g7-*/serial.log`）逐项：
+
+```
+g7-start
+g7-version=1.0.0 name=c6drm
+g7-resources fbs=0 crtcs=1 connectors=1 encoders=0
+g7-connector id=1 enc=1 connected=1 mode=800x600
+g7-dumb handle=1 pitch=3200 size=1920000
+g7-filled
+g7-fb=1
+g7-setcrtc-ok
+g7-pageflip cookie=1
+g7-done
+g7-rc=0
+```
+
+屏幕断言用 QEMU screendump：整屏 800x600 的绿底（`(0,255,0)`）加中间一块
+200x150 的红方块 —— 红方块有两个作用：① 让 `nonblank` 检查（整屏单色会被判
+"没有画面"）通过；② 证明用户态真的写进了 dumb buffer，而不是显示了一块空缓冲。
+
+#### D.31.3 回归
+
+同一内核（含 `linux/drm.c` 与 fb 重构）重跑：**G5-FB PASS**、G4 PASS。
+
+#### D.31.4 还没做的
+
+- `ATOMIC`/`PAGE_FLIP_EVENT` 的异步语义（现在是同步 blit，够合成器用）；
+- 多块 dumb buffer / GEM handle → 名字的 `GEM_CLOSE`/`FLINK`（本后端只支持
+  一块缓冲，够验收"合成器 page-flip 不撕裂"）；
+- 真正的 vsync 同步（现在由 QEMU 的 `-vga std` 面板节奏决定）。

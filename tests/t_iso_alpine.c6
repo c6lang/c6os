@@ -120,6 +120,16 @@ static const char kScript[] =
     "echo g4-start; "
     "/usr/bin/c6g4demo --socket=/tmp/wayland-0; "
     "echo g4-done";
+#elif defined(C6OS_G7)
+/* G7（DRM/KMS）：跑 /usr/bin/g7drm，把 dumb buffer 翻到屏幕上，
+ * 门限 scripts 用 QEMU screendump 断言绿色。 */
+static const char kScript[] =
+    "export XDG_RUNTIME_DIR=/tmp; "
+    "export HOME=/tmp; "
+    "mkdir -p /tmp /dev/dri; "
+    "echo g7-start; "
+    "/usr/bin/g7drm; echo g7-rc=$?; "
+    "echo g7-done";
 #elif defined(C6OS_G6)
 /* G6（性能收口）：跑 /usr/bin/g6bench，它把五个标记打到串口，门限脚本
  * tools/perf-linuxabi-g6.sh 只认这些标记（docs D.22）。 */

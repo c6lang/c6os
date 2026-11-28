@@ -467,6 +467,20 @@ static void fmap_cache_put_(const char *path, u64 off, u64 pa)
     }
 }
 
+/* ELF 装载器（内核自己的映像装载，不走 sys_mmap2）也要能查/填这张表：
+ * 同一个二进制被多个进程 exec 时，第二个进程起就能直接共享第一个进程
+ * 已经拷好的只读段页。off 是文件内偏移。 */
+u64 lx_fmap_page_get(u32 node, u64 off)
+{
+    return fmap_cache_get_((const char *)0,
+                           (u64)node + ((off & ~4095ull) << 20));
+}
+
+void lx_fmap_page_put(u32 node, u64 off, u64 pa)
+{
+    fmap_cache_put_((const char *)0, (u64)node + ((off & ~4095ull) << 20), pa);
+}
+
 static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 {
     u64 at = addr;

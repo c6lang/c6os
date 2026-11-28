@@ -166,6 +166,27 @@ static u16 fb_poll_(struct LxOsFile *f, u16 events)
     return (u16)LX_POLLOUT;                 /* 帧缓冲永远可写 */
 }
 
+/* 把整块扫描缓冲缩放到 VBE 面板（C6FBIOFLUSH 与 G7 的 page-flip 共用）。 */
+static void fb_blit_panel_(LxFb *fb)
+{
+    u32 dy;
+    u32 dx;
+
+    if (fb == (LxFb *)0 || g_panel.pa == 0ull || g_panel.bpp != 32u ||
+        g_panel.kmap == (u8 *)0) {
+        return;
+    }
+    for (dy = 0u; dy < g_panel.h; dy++) {
+        u32 sy = (u32)(((u64)dy * (u64)fb->var.yres) / (u64)g_panel.h);
+        u32 *src = (u32 *)(fb->kmap + (u64)sy * (u64)fb->line);
+        u8 *dst = g_panel.kmap + (u64)dy * (u64)g_panel.line;
+        for (dx = 0u; dx < g_panel.w; dx++) {
+            u32 sx = (u32)(((u64)dx * (u64)fb->var.xres) / (u64)g_panel.w);
+            ((u32 *)dst)[dx] = src[sx];
+        }
+    }
+}
+
 static i64 fb_ioctl_(struct LxOsFile *f, u32 req, u64 arg)
 {
     LxFb *fb = (f != (struct LxOsFile *)0) ? (LxFb *)f->fh : (LxFb *)0;
@@ -223,20 +244,7 @@ static i64 fb_ioctl_(struct LxOsFile *f, u32 req, u64 arg)
         }
         /* 有 VBE 面板就做一次 32bpp 缩放 blit；没有面板就是纯 RAM 帧缓冲，
          * flush 是合法的空操作（G2 测试在无显示环境下也走这条）。 */
-        if (g_panel.pa != 0ull && g_panel.bpp == 32u && g_panel.kmap != (u8 *)0) {
-            u32 dy;
-            u32 dx;
-
-            for (dy = 0u; dy < g_panel.h; dy++) {
-                u32 sy = (u32)(((u64)dy * (u64)fb->var.yres) / (u64)g_panel.h);
-                u32 *src = (u32 *)(fb->kmap + (u64)sy * (u64)fb->line);
-                u8 *dst = g_panel.kmap + (u64)dy * (u64)g_panel.line;
-                for (dx = 0u; dx < g_panel.w; dx++) {
-                    u32 sx = (u32)(((u64)dx * (u64)fb->var.xres) / (u64)g_panel.w);
-                    ((u32 *)dst)[dx] = src[sx];
-                }
-            }
-        }
+        fb_blit_panel_(fb);
         return 0;
     }
     return -(i64)LX_ENOTTY;
@@ -425,4 +433,27 @@ void lx_fb_init(void)
     }
     (void)lx_dev_register("dev/fb0", &g_fb_ops, (void *)&g_fb);
     port_puts("fb: /dev/fb0 1280x800 XRGB8888（4MB 物理连续扫描缓冲）\n");
+}
+
+/* G7（DRM/KMS 后端）用：拿 fb0 的画布，再把整屏推到面板。 */
+u8 *lx_fb_canvas(u32 *w, u32 *h, u32 *line)
+{
+    if (g_fb.pa == 0ull) {
+        return (u8 *)0;
+    }
+    if (w != (u32 *)0) {
+        *w = g_fb.var.xres;
+    }
+    if (h != (u32 *)0) {
+        *h = g_fb.var.yres;
+    }
+    if (line != (u32 *)0) {
+        *line = g_fb.line;
+    }
+    return g_fb.kmap;
+}
+
+void lx_fb_flush(void)
+{
+    fb_blit_panel_(&g_fb);
 }
