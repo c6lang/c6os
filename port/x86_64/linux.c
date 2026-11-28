@@ -96,6 +96,7 @@ int x86_exc_dump(LxRegs *r, u64 cr2)
              * 零拷贝 COW"（共享只读缓存页 → 复制私有页，G6）。 */
             if (port_pf_resolve(cr2, e) != 0 ||
                 lx_vma_cow(port_as_current(), cr2) != 0) {
+#ifdef C6OS_PF_DEBUG
                 if ((p[3] & 3ull) != 3ull) {
                     port_puts("[kpf] fixed err=");
                     dbg_hex(p[1]);
@@ -111,10 +112,12 @@ int x86_exc_dump(LxRegs *r, u64 cr2)
                     dbg_hex(p[4]);
                     port_puts("\n");
                 }
+#endif
                 lx_cur_proc()->exc_streak = 0u;   /* 修好了：连续计数清零 */
                 return 1;
             }
         } else if (lx_vma_fault(port_as_current(), cr2) != 0) {
+#ifdef C6OS_PF_DEBUG
             if ((p[3] & 3ull) != 3ull) {
                 port_puts("[kpf] vmfix err=");
                 dbg_hex(p[1]);
@@ -124,6 +127,7 @@ int x86_exc_dump(LxRegs *r, u64 cr2)
                 dbg_hex(p[2]);
                 port_puts("\n");
             }
+#endif
             lx_cur_proc()->exc_streak = 0u;
             return 1;
         }
