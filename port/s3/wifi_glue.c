@@ -11158,6 +11158,7 @@ int __wrap_ic_tx_pkt(u32 a)
      * pp_ctx 指针存放于 0x3fcef944（不硬编码表地址，运行时读，避免漂移）。
      * 把那一项换成 s3_lmac_tx_tramp（汇编，只动 a8/a9，
      * 参数 a2..a7 与栈原样保留），既能计数又不改变行为。 */
+#ifdef S3_LMAC_TRAMP
     {
         extern void lmacTxFrame(void *eb, int q);   /* 与既有声明同签名 */
         extern volatile u32 s3_lmac_tx_n;
@@ -11170,6 +11171,7 @@ int __wrap_ic_tx_pkt(u32 a)
             }
         }
     }
+#endif
     if (r < 0) { g_s3_txr[3]++; }
     else if (r == 0) { g_s3_txr[0]++; }
     else if (r == 1) { g_s3_txr[1]++; }
