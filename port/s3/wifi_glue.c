@@ -8917,6 +8917,15 @@ void s3_timer_sweep(void)
                          * 调一次 `hal_mac_txq_enable` —— 端口再补全是多余且有害的。
                          * 这里只保留 set_ppdu。 */
                         (void)k;
+#ifdef S3_MATCH_D8
+                        /* §2532 **把 `0x600330D8` 写成 IDF 已连接状态的确切值。**
+                         * 阳性对照（docs/evidence/idf-connected-state.txt）：
+                         *   IDF   0x600330D8 = 0x7960
+                         *   我们  0x600330D8 = 0x7265（多 bit0/2/9，缺 bit8/11）
+                         * 之前只补过缺的两位（§2492，无效），
+                         * 这次连多出来的三位一起清掉，与参考完全一致。 */
+                        *(volatile u32 *)(void *)0x600330d8u = 0x7960u;
+#endif
 #ifdef S3_TX_BIT0_LATE
                         /* §2488 ★★★★★ **发射前最后一刻补设 MAC 的 TX 总开关。**
                          *
