@@ -75,13 +75,13 @@ run_one g5-in "G5IN_SKIP_BUILD=1 timeout 400 bash tools/check-linuxabi-g5-in.sh"
 run_one g6 "G6_SKIP_BUILD=1 G6_TIMEOUT=400 timeout 620 bash tools/perf-linuxabi-g6.sh" || BAD=1
 run_one g7 "G7_SKIP_BUILD=1 timeout 400 bash tools/check-linuxabi-g7.sh" || BAD=1
 run_one g8 "G8_SKIP_BUILD=1 G8_TIMEOUT=120 G8_SLEEP=1 timeout 300 bash tools/check-linuxabi-g8.sh" || BAD=1
-run_one g1-chrome "G1_SKIP_BUILD=1 timeout 400 bash tools/check-linuxabi-g1-chrome.sh" existing-red || true
+run_one g1-chrome "G1_SKIP_BUILD=1 timeout 400 bash tools/check-linuxabi-g1-chrome.sh" || BAD=1
 run_one host-g8 "timeout 300 make check-host-g8" || BAD=1
 run_one s3-image "timeout 900 make s3" || BAD=1
 
 say ""
 if [ "$BAD" = "0" ]; then
-    say "PASS: G 线（G2/G3/G4/G5/G5-fb/G5-in/G6/G7/G8 + 宿主 G8 + S3 镜像；G1 为既有红）artifacts=$ART"
+    say "PASS: G 线（G0/G1/G2/G3/G4/G5/G5-fb/G5-in/G6/G7/G8 + 宿主 G8 + S3 镜像）artifacts=$ART"
     exit 0
 fi
 say "FAIL: G 线有项目失败（明细见 $SUM）artifacts=$ART"
