@@ -2856,6 +2856,9 @@ extern void intr_matrix_set(u32 cpu, u32 src, u32 intr);
 static void (*s_wifi_isr_fn[8])(void *arg);
 static void *s_wifi_isr_arg[8];
 
+/* §2347 中断里要调的"晚绑定"函数指针（IRAM 侧只做一次间接调用）。 */
+void (*g_isr_poll_late)(void) = 0;
+
 extern volatile u32 g_s3_diag[40];   /* §1343：扩到 20 项，避开 [8] ISR 计数器和越界的 [12] */   /* §699: 前置声明（定义在文件末尾） */
 /* §715: PWR 事件寄存器（0x60035118）从未测过。wDev_ProcessFiq 的 TBTT/TSF
  * 定时器事件从 PWR 取（a5=0x1e → wdev_process_tbtt；a6=0x1e0 → tsf_timer）。
@@ -2915,6 +2918,9 @@ static int osi_set_isr(int n, void *fn, void *arg)
     s3_ets_printf("[setisr] n=%d fn=%x arg=%x\n", n, (u32)fn, (u32)arg);
     rec2(IRQ_RING_BASE, p[16], (u32)n, (u32)fn);
     if (n >= 0 && n < 8) { s_wifi_isr_fn[n] = (void (*)(void *))fn; s_wifi_isr_arg[n] = arg; }
+    /* §2347 **一旦库注册了 ISR，就把它挂到中断路径上。** */
+    /* §2348 **不在这里挂** —— 库在 boot 早期就会注册 ISR，
+     * 但那时调它必崩（实测 193 行）。改为在 WiFi 初始化完成后统一挂。 */
     return 0;
 }
 
@@ -3599,6 +3605,16 @@ static u32 s_isr_poll_n;
  * 这里把库通过 `_set_isr(n, fn, arg)` 装进来的 ISR 直接调一遍。
  * 放 flash，由 `s3_delay_advance`（每 10 tick）和扫描循环调用。 */
 __attribute__((section(".flash.text")))
+
+extern void s3_wifi_isr_poll(void);   /* §2348 前置声明 */
+
+/* §2348 WiFi 初始化完成后调用，把轮询函数挂到中断路径上。 */
+__attribute__((section(".flash.text")))
+void s3_wifi_isr_attach(void)
+{
+    g_isr_poll_late = s3_wifi_isr_poll;
+}
+
 void s3_wifi_isr_poll(void)
 {
     int i;
@@ -5178,6 +5194,10 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
         (void)esp_wifi_set_storage(1);
         (void)esp_wifi_set_mode(1);
         s3_ets_printf("[wifi] start=%d\n", esp_wifi_start());
+        /* §2349 ★★★★★ **WiFi 启动之后，把库注册的 ISR 挂到硬件中断路径上。**
+         * 这是评审（docs/ARCH-REVIEW.md）建议的第一步：
+         * 让 TX-done 这类"硬件发完后回报的事件"终于有人去读。 */
+        { extern void s3_wifi_isr_attach(void); s3_wifi_isr_attach(); }
         (void)s3_wifi_scan();
         return 0xFFFFFFFFu;
     }

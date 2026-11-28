@@ -27,6 +27,9 @@ u32 s3_ccount_now(void)
     return cc;
 }
 
+/* §2347 中断里要调的"晚绑定"函数指针（IRAM 侧只做一次间接调用）。 */
+extern void (*g_isr_poll_late)(void);
+
 void s3_irq_set_hook(void (*fn)(void))
 {
     g_hook = fn;
@@ -524,6 +527,10 @@ void *s3_timer_irq(u32 frame_sp)
 #endif
 #endif /* S3_TICK_DEFER */
     s3_isr_mark(5u);
+    /* §2347 **让库注册的 ISR 第一次从硬件中断路径被调用**
+     * （评审 docs/ARCH-REVIEW.md 建议的最小改动）。
+     * 用函数指针做晚绑定，IRAM 侧只多一次间接调用。 */
+    if (g_isr_poll_late != 0) { g_isr_poll_late(); }
     if (g_hook != 0) {
         g_hook();
     }
