@@ -342,7 +342,7 @@ int s3_chain_valid(void)
      *（0x3FC00000~0x40000000，与 `s3_chain_valid` 原来的上界一致）。 */
     for (i = 0u; i < 2u; i++) {
         u32 nxt;
-        if (prev < 0x3FC00000u || prev >= 0x40000000u) { return 0; }
+        if (prev < 0x3FCB0000u || prev >= 0x40000000u) { return 0; }
         nxt = *(volatile u32 *)(void *)(prev - 12u);
         if (nxt <= prev || nxt >= 0x40000000u) { return 0; }
         prev = nxt;

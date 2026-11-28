@@ -633,6 +633,8 @@ _vec_level1:
     or      a10, a10, a11        /* INTLEVEL = 7（>= XCHAL_EXCM_LEVEL=3） */
     wsr     a10, ps
     rsync
+    /* §2315 注：试过在这里同时设 `a9`/`a13`（`_win_ovf8` 用 a9、`_win_ovf12` 用 a13），
+     * 真板反而从 279 行降到 260 行 ⇒ 不是这两个寄存器的问题，已回退。 */
     addi    a1, a1, 256          /* **sp 上移到帧外**，spill 槽落空闲栈 */
     and     a12, a12, a12
     rotw    3
