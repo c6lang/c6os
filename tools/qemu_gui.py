@@ -727,6 +727,41 @@ def _cli_monitor(args):
     return 0
 
 
+def _cli_qmp(args):
+    """向 QMP socket 发一条 execute（先握手 qmp_capabilities）。"""
+    import socket as _sock
+
+    def rd(f):
+        line = f.readline()
+        if not line:
+            raise SystemExit("qmp: 连接被关闭")
+        return line.strip()
+
+    sk = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+    sk.settimeout(args.timeout)
+    sk.connect(args.socket)
+    f = sk.makefile("rwb")
+    greet = rd(f)
+    print(greet)
+    f.write(b'{"execute":"qmp_capabilities"}\n')
+    f.flush()
+    while True:
+        line = rd(f)
+        print(line)
+        if b'"return"' in line:
+            break
+    cmd = '{"execute":"%s"}' % args.execute
+    f.write((cmd + "\n").encode())
+    f.flush()
+    while True:
+        line = rd(f)
+        print(line)
+        if b'"return"' in line or b'"error"' in line:
+            break
+    sk.close()
+    return 0
+
+
 def _cli_ppm(args):
     p = PPM.read(args.file)
     if args.info:
@@ -767,6 +802,12 @@ def main(argv=None):
     p.add_argument("--serial-log")
     p.add_argument("--quit", action="store_true")
     p.set_defaults(func=_cli_monitor)
+
+    p = sub.add_parser("qmp", help="向 QMP socket 发 execute")
+    p.add_argument("--socket", required=True)
+    p.add_argument("--execute", required=True)
+    p.add_argument("--timeout", type=float, default=10.0)
+    p.set_defaults(func=_cli_qmp)
 
     p = sub.add_parser("ppm", help="检查 PPM 像素")
     p.add_argument("--file", required=True)

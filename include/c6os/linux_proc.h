@@ -96,7 +96,8 @@
 #define LX_PROC_inotify_events  13u
 #define LX_PROC_inotify_inst    14u
 #define LX_PROC_self_maps       15u
-#define LX_PROC_MAX       LX_PROC_self_maps
+#define LX_PROC_pwr_state       16u   /* /sys/power/state（G8：写 "mem" 触发 S3） */
+#define LX_PROC_MAX       LX_PROC_pwr_state
 
 /* 内核栈上的陷入帧：15 个通用寄存器（与 LxRegs 同序）+ 用户 RSP。
  * 顺序必须与 port/x86_64/user_entry.S 的压栈顺序逐字节一致，
@@ -440,7 +441,11 @@ LxFdTab *lx_fs_get_fdtab(void);                    /* 登记进程时接管兜�
 void lx_fs_release_vfs(LxFile *f);                 /* 按 fd 槽回收 VFS 句柄 */
 void lx_fs_ref_ent(const LxFile *f);               /* dup2：加一份句柄引用 */
 void lx_proc_ref_ent(const LxFile *f);             /* SCM_RIGHTS：句柄层引用 +1 */
-void lx_unix_dbg(u64 id, u64 *peer, u64 *count, u64 *shut);   /* 看门狗诊断 */
+void lx_unix_dbg(u64 id, u64 *peer, u64 *count, u64 *shut);
+
+/* G8：S3 挂起/恢复（linux/pm.c）。返回 0 = 已恢复；负数 = 失败原因。 */
+int  lx_pm_suspend(void);
+u64  lx_pm_suspend_count(void);   /* 看门狗诊断 */
 void lx_unix_dump_all(void);                                   /* 看门狗：整表诊断 */
 void lx_proc_dump_all(void);       /* 按需 dump 全进程/线程（私有 syscall 0x2c6） */
 void lx_proc_dump_later(u64 secs); /* N 秒后 dump（私有 syscall 0x2c6 带参数） */

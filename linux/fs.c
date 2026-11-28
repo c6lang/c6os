@@ -2414,6 +2414,9 @@ static u32 proc_gen_(u32 id, u32 pid, char **out)
     g_procf[id].size = 0u;
     switch (id) {
     case LX_PROC_meminfo:   g_procf[id].size = proc_meminfo_(b); break;
+    case LX_PROC_pwr_state:                        /* G8：可写节点，内容只是提示 */
+        g_procf[id].size = pcat_(b, 0u, "mem\nfreeze\nstandby\n");
+        break;
     case LX_PROC_uptime:    g_procf[id].size = proc_uptime_(b); break;
     case LX_PROC_cpuinfo:   g_procf[id].size = proc_cpuinfo_(b); break;
     case LX_PROC_stat:      g_procf[id].size = proc_stat_(b); break;
@@ -2534,6 +2537,7 @@ static u32 proc_id_(const char *s, u32 *pid)
     if (seq_(s, "proc/sys/vm/overcommit_ratio") == 1) return LX_PROC_sys_ovc_ratio;
     if (seq_(s, "proc/sys/vm/max_map_count") == 1) return LX_PROC_sys_maxmapcount;
     if (seq_(s, "proc/self/maps") == 1) return LX_PROC_self_maps;
+    if (seq_(s, "sys/power/state") == 1) return LX_PROC_pwr_state;
 
     q = proc_pfx_(s, "proc/");
     if (q == (const char *)0) {
@@ -2749,6 +2753,28 @@ static u64 fs_openat(u64 dirfd, u64 upath, u64 flags)
         }
         fd_set(fd, LX_FD_ROOT, 1u, LX_FD_FILE, flags);
         return fd;
+    }
+    /* G8：/sys/power/state 是唯一一个"可写"的虚拟节点（写 "mem" 触发 S3）。
+     * 目录项（/sys、/sys/power）先不建 —— shell 的 `>` 重定向直接 open 全路径，
+     * 不需要 readdir。 */
+    if (s[0] == 's' && s[1] == 'y' && s[2] == 's' && s[3] == '/') {
+        u32 pid = 0u;
+        u32 id = proc_id_(s, &pid);
+
+        if (id == LX_PROC_pwr_state) {
+            char *pb = (char *)0;
+
+            if (proc_gen_(id, 0u, &pb) != 0u && pb != (char *)0) {
+                fd = fd_alloc();
+                if (fd == LX_FD_NONE) {
+                    return (u64)0 - LX_EMFILE;
+                }
+                fd_set(fd, (u64)id, 0u, LX_FD_PROC, flags);
+                g_fd[fd].pos = 0ull;
+                return fd;
+            }
+        }
+        return (u64)0 - LX_ENOENT;
     }
     if (s[0] == 'p' && s[1] == 'r' && s[2] == 'o' && s[3] == 'c') {
         u32 pid = 0u;
@@ -3242,6 +3268,32 @@ u64 lx_fs_write(u64 fd, u64 ubuf, u64 len)
 
     if (f == 0) {
         return (u64)0 - LX_EBADF;
+    }
+    /* G8：/sys/power/state。Linux 语义是"写 mem 就把整机挂到 RAM"，这里
+     * 同步执行（挂起期间本进程就是被冻住的那个，恢复后继续 write 返回）。 */
+    if (f->kind == LX_FD_PROC && f->node == LX_PROC_pwr_state) {
+        char mode[16];
+        u64 n = (len < (u64)sizeof mode - 1ull) ? len : (u64)sizeof mode - 1ull;
+        u64 i;
+        int rc;
+
+        if (lx_user_ok(ubuf, n, C6OS_PROT_R) == 0) {
+            return (u64)0 - LX_EFAULT;
+        }
+        for (i = 0ull; i < n; i++) {
+            mode[i] = *(const char *)(ubuf + i);
+        }
+        mode[n] = '\0';
+        /* 只认 "mem"（允许行尾换行/空白）；其它状态明确不支持。 */
+        if (mode[0] == 'm' && mode[1] == 'e' && mode[2] == 'm') {
+            rc = lx_pm_suspend();
+            if (rc != 0) {
+                return (u64)0 - LX_EIO;
+            }
+            f->pos += len;
+            return len;
+        }
+        return (u64)0 - LX_EINVAL;
     }
     /* 任何写都可能让"按路径缓存的只读映射页"过期：写完整片丢掉，下一次
      * mmap 重新从文件填。读多写少的 .so 不受影响（这里只对写 fd 生效）。 */
