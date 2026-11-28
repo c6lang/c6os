@@ -11112,6 +11112,19 @@ volatile u32 g_s3_byte_post[2] = {0u, 0u};
  * ⇒ 若 [3] 里的 0xC0 位消失 ⇒ 硬件消费了队列（TX 真的启动了）；
  *    若仍在     ⇒ 硬件根本没动过它。 */
 volatile u32 g_s3_qen[4] = {0u, 0u, 0u, 0u};
+/* §2481 ★★★★★ **管理帧速率扫描。**
+ * `mac_tx_set_plcp1` 用 `*(u8*)(desc+12)` 决定 PLCP 速率。
+ * 实测发送前它是 **6**（若 0..7 对应 OFDM 6/9/12/18/24/36/48/54 Mbps，
+ * 那 6 就是 48 Mbps）。管理帧通常用 1 Mbps，而 48 Mbps 要求 OFDM
+ * 链路完全正常 —— 如果 PHY 的 OFDM 发射有问题、只有 CCK 可用，
+ * 就会出现"MAC 消费了队列、空口上却无可解码帧"。
+ *
+ * 这里每次发送换一个候选编码，用真实回包来判定哪个可用：
+ *   g_s3_rate_i   = 已发送次数
+ *   g_s3_qen[1]   = 本次使用的速率编码
+ *   g_s3_qen[2]   = 本次使用的表项下标
+ *   g_s3_qen[3]   = 一旦收到回包就记下当时的下标+1（0 = 还没收到） */
+volatile u32 g_s3_rate_i = 0u;
 /* §2134 `ic_tx_pkt` 返回值分布（4 桶）。
  * ROM `ppTxPkt` 的**丢帧路径返回 1**（`0x4003d881: movi a2,1`），
  * 所以只看 `g_s3_txret` 的最后一个值意义不大。分桶记录就能回答
@@ -11251,8 +11264,31 @@ int __wrap_ic_tx_pkt(u32 a)
             {
                 u32 ds_ = *(volatile u32 *)(void *)(e_ + 44u);
                 if (ds_ >= 0x3f000000u && ds_ < 0x40000000u) {
-                    g_s3_qen[1] = (u32)*(volatile u8 *)(void *)(ds_ + 12u);
-                    g_s3_qen[2] = *(volatile u32 *)(void *)(ds_ + 8u);
+#ifdef S3_RATE_SWEEP
+                    /* §2481 速率扫描：覆盖两种可能的编码空间。
+                     * 实测（8 次发送、9 个候选各一次）没有任何一个换到回包
+                     * ⇒ 速率不是唯一的阻塞点。默认关闭，避免污染正常路径。 */
+                    extern volatile u32 g_s3_rate_i;
+                    static const unsigned char rt[9] = {
+                        6u, 0u, 1u, 2u, 3u, 32u, 33u, 34u, 35u
+                    };
+                    u32 ri_ = g_s3_rate_i % 9u;
+                    g_s3_rate_i = g_s3_rate_i + 1u;
+                    g_s3_qen[1] = (u32)rt[ri_];
+                    g_s3_qen[2] = ri_;
+                    *(volatile unsigned char *)(void *)(ds_ + 12u) = rt[ri_];
+#else
+                    u32 ri_ = 0u;
+                    g_s3_qen[1] = (u32)*(volatile unsigned char *)(void *)(ds_ + 12u);
+#endif
+                    /* 收到回包就把当时的下标记下来。
+                     * §2482 订正：原来用 `(u8*)g_wifi_heap_mem + 55200-128+16+4`
+                     * 重算地址，实测读出 0x016DE1E0（那是 TXQ 寄存器的值），
+                     * 说明 g_wifi_heap_mem 不是可直接当数组基址用的对象。
+                     * 改用与 RX 扫描同一套宏 S3_RX_GRAB[1]。 */
+                    if (g_s3_qen[3] == 0u) {
+                        if (S3_RX_GRAB[1] != 0u) { g_s3_qen[3] = ri_ + 1u; }
+                    }
                 }
             }
             if (fb_ >= 0x3f000000u && fb_ < 0x40000000u) {
