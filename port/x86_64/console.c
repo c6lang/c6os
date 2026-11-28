@@ -177,9 +177,13 @@ u32 port_virtual_tick(void)
 
 void port_delay_ms(u32 ms)
 {
-    u64 end = rdtsc() + (u64)ms * 1000000ull;
+    /* TSC 已经标定过：port_cycles() 的计数口径是**纳秒**（见 irq.c 的
+     * tsc_calibrate_）。以前这里拿 raw TSC 按 1GHz 估（ms * 1000000），
+     * 真机 TSC 标定出 2.2GHz 之后所有延时都短了一半多 —— tsig 的
+     * 200×1ms 循环 ~90ms 就跑完，Chrome 的超时时序也会跟着偏。 */
+    u64 end = port_cycles() + (u64)ms * 1000000ull;
 
-    while (rdtsc() < end) {
+    while (port_cycles() < end) {
         __asm__ __volatile__("pause");
     }
 }

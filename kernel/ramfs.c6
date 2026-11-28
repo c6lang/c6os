@@ -12,13 +12,18 @@
 #include "c6os/vfs.h"
 #include "c6os/heap.h"
 #include "c6os/string.h"
+#include "c6os/port.h"
 #include "los/los_fs.h"
 
-#define RAMFS_MAX_NODES  32
-#define RAMFS_NAME_MAX   32
+#define RAMFS_MAX_NODES  8192
+#define RAMFS_NAME_MAX   48
 
-#define RAMFS_MAX_MOUNTS 2
-#define RAMFS_ARENA_SIZE (8u * 1024u)
+#define RAMFS_MAX_MOUNTS 3
+/* Chrome 的 profile / /dev/shm 需要真实可写空间；原来 8KB 的静态 arena
+ * 连一份 Linux 用户目录都放不下，statfs 的 f_bavail 也永远是 0。
+ * 改成挂载时从 PMM 大块分配（port_kmalloc 的大对象路径），不占内核 .bss，
+ * 内核镜像仍然留在 0xA0000 以下。 */
+#define RAMFS_ARENA_SIZE (128u * 1024u * 1024u)
 
 #define RAMFS_NONE 0xffffffffu
 
@@ -41,9 +46,11 @@ typedef struct {
 typedef struct {
     u32 used;
     u32 nodes;
-    RamfsNode n[RAMFS_MAX_NODES];
+    /* 节点表放内核堆：以前内联在结构体里，3 个挂载点 × RAMFS_MAX_NODES
+     * 直接把 .bss 撑到越过 0xA0000 的 VGA/BIOS hole。挂载时分配。 */
+    RamfsNode *n;
     OsHeap heap;
-    u8 arena[RAMFS_ARENA_SIZE];
+    u8 *arena;              /* 挂载时从 PMM 大块分配 */
 } Ramfs;
 
 static Ramfs g_ramfs[RAMFS_MAX_MOUNTS] = {0};
@@ -53,6 +60,9 @@ static Ramfs g_ramfs[RAMFS_MAX_MOUNTS] = {0};
 static int ramfsslot_alloc_(Ramfs *pv)
 {
     u32 i = 1u;                            /* 0 号永远是根 */
+    char nb[12] = {0};
+    u32 v = 0u;
+    u32 k = 0u;
 
     while (i < (u32)RAMFS_MAX_NODES) {
         if (pv->n[i].used == 0u) {
@@ -60,6 +70,19 @@ static int ramfsslot_alloc_(Ramfs *pv)
         }
         i++;
     }
+    /* 节点表满：Chrome 一个 profile 就能建出上千个文件，1024 个节点
+     * 很容易打满（表现为 open(O_CREAT) 回 ENOMEM，Chrome 报
+     * "Creating shared memory in /tmp/... failed: Out of memory"）。 */
+    port_puts("[ramfs] 节点表满 max=");
+    v = (u32)RAMFS_MAX_NODES;
+    while (v != 0u && k < 11u) {
+        nb[k++] = (char)('0' + (int)(v % 10u));
+        v /= 10u;
+    }
+    while (k > 0u) {
+        port_putc(nb[--k]);
+    }
+    port_puts("\n");
     return 0 - OS_E_NOMEM;
 }
 
@@ -198,6 +221,11 @@ static int ramfsensure_(Ramfs *pv, u32 idx, u32 need)
     if (p == (u8 *)0) {
         return 0 - OS_E_NOMEM;
     }
+    /* 新扩出来的那段是重新分配得到的内存：必须清零，否则 ftruncate 之后
+     * 文件尾部的"空洞"会读到堆里的残渣（Linux 的稀疏文件语义是读到 0）。 */
+    if (ncap > cap) {
+        (void)memset((void *)(p + cap), 0, (size_t)(ncap - cap));
+    }
     pv->n[idx].data = p;
     pv->n[idx].cap = ncap;
     return 0;
@@ -236,6 +264,17 @@ int ramfs_mount(OsMount *m, void *data)
     pv = &g_ramfs[slot];
     (void)memset((void *)pv, 0, sizeof(*pv));
     pv->used = 1u;
+    pv->n = (RamfsNode *)port_kmalloc((u64)(RAMFS_MAX_NODES * sizeof(RamfsNode)));
+    if (pv->n == (RamfsNode *)0) {
+        pv->used = 0u;
+        return 0 - OS_E_NOMEM;
+    }
+    (void)memset((void *)pv->n, 0, (u64)(RAMFS_MAX_NODES * sizeof(RamfsNode)));
+    pv->arena = (u8 *)port_kmalloc((u64)RAMFS_ARENA_SIZE);
+    if (pv->arena == (u8 *)0) {
+        pv->used = 0u;
+        return 0 - OS_E_NOMEM;
+    }
     os_heap_init(&pv->heap, (void *)pv->arena, (u32)RAMFS_ARENA_SIZE);
 
     /* 根目录 */
@@ -254,7 +293,15 @@ int ramfs_mount(OsMount *m, void *data)
 
 int ramfs_umount(OsMount *m)
 {
-    (void)m;
+    Ramfs *pv = (m != (OsMount *)0) ? (Ramfs *)m->priv : (Ramfs *)0;
+
+    if (pv != (Ramfs *)0) {
+        if (pv->arena != (u8 *)0) {
+            port_kfree((void *)pv->arena);
+        }
+        (void)memset((void *)pv, 0, sizeof(*pv));
+        m->priv = (void *)0;
+    }
     return 0;
 }
 
@@ -333,7 +380,22 @@ int ramfs_read(OsMount *m, void *fh, u32 pos, void *buf, u32 len)
         n = len;
     }
     if (n > 0u) {
-        (void)memcpy(buf, (const void *)(pv->n[idx].data + pos), (size_t)n);
+        u32 cap = pv->n[idx].cap;
+        u32 from = pos;
+        u32 got = 0u;
+
+        /* ftruncate 只记 size、不预先分配（Linux 稀疏文件）。落在已分配
+         * 缓冲区之外的部分必须回 0，不能读堆残渣，也不能解引用 NULL。 */
+        if (from < cap) {
+            got = cap - from;
+            if (got > n) {
+                got = n;
+            }
+            (void)memcpy(buf, (const void *)(pv->n[idx].data + from), (size_t)got);
+        }
+        if (got < n) {
+            (void)memset((void *)((u8 *)buf + got), 0, (size_t)(n - got));
+        }
     }
     return (int)n;
 }
@@ -465,8 +527,15 @@ int ramfs_mkdir(OsMount *m, const char *rel)
     }
     int idx = 0;
 
-    if (pv == (Ramfs *)0 || rel[0] == '\0') {
+    if (pv == (Ramfs *)0) {
         return 0 - OS_E_INVAL;
+    }
+    if (rel[0] == '\0') {
+        /* rel 为空 = 挂载点本身（mount_of_ 的结果），它已经存在。
+         * Linux 对已存在的目录 mkdir 要返回 EEXIST；返回 EINVAL 会让
+         * base::CreateDirectory 逐级建父目录时整条失败（Chrome 报
+         * “Failed To Create Data Directory” 就是卡在 mkdir("/tmp")）。 */
+        return 0 - OS_E_EXIST;
     }
     idx = ramfswalk_(pv, rel, 1u, 1u);
     if (idx < 0) {
@@ -597,16 +666,25 @@ int ramfs_truncate(OsMount *m, const char *rel, u32 size)
         ramfsdrop_(pv, (u32)idx);
         return 0;
     }
-    rc = ramfsensure_(pv, (u32)idx, size);
-    if (rc != 0) {
-        return rc;
-    }
+    /* 稀疏语义：只记逻辑大小，不立刻分配。以前按 size 一次性 ensure + 清零，
+     * Chrome 给 shm ftruncate 几十 MB 就直接 ENOMEM，报
+     * "ftruncate() failed: Out of memory" 然后整个 shm 不可用。 */
     if (size > pv->n[idx].size) {
-        (void)memset((void *)(pv->n[idx].data + pv->n[idx].size), 0,
-                     (size_t)(size - pv->n[idx].size));
+        u32 cap = pv->n[idx].cap;
+        u32 from = pv->n[idx].size;
+
+        if (from < cap) {
+            u32 to = size;
+
+            if (to > cap) {
+                to = cap;
+            }
+            (void)memset((void *)(pv->n[idx].data + from), 0, (size_t)(to - from));
+        }
     }
+    rc = 0;
     pv->n[idx].size = size;
-    return 0;
+    return rc;
 }
 
 /* statfs：数据区就是内核堆 arena（ramfs 每个挂载点一份），

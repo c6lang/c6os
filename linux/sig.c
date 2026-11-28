@@ -56,6 +56,17 @@ static void zero_(u64 base, u64 n)
     }
 }
 
+/* 16 位定宽十六进制（调试打印地址用） */
+static void put_hex_(u64 v)
+{
+    static const char hx[] = "0123456789abcdef";
+    i32 i;
+
+    for (i = 15; i >= 0; i--) {
+        port_putc(hx[(v >> (u32)(i * 4)) & 0xfull]);
+    }
+}
+
 static void put_dec_(u64 v)
 {
     char b[24];
@@ -237,6 +248,14 @@ void lx_sig_send_one(LxProc *t, u32 sig, int to_group)
     if (t == (LxProc *)0 || t->state == LX_P_FREE) {
         return;
     }
+    /* sig == 0 是 kill(pid, 0) 的"只探测存在性"，绝不能落到下面
+     * `1 << (sig - 1)` —— 0-1 无符号回绕后 x86 只取低 6 位，等于置了
+     * bit 63，于是这个"探测"变成给目标挂一个 SIGRTMAX(64)，默认动作
+     * 直接杀进程。Chrome/crashpad 大量用 kill(pid,0) 探活，实测一次
+     * 探测就让 38 个进程以 sig=64 集体被杀。 */
+    if (sig == 0u || sig >= (u32)LX_NSIG) {
+        return;
+    }
     if (sig == (u32)LX_SIGKILL) {
         lx_proc_exit_sig(sig);
         return;
@@ -272,13 +291,66 @@ void lx_sig_send_one(LxProc *t, u32 sig, int to_group)
  * 只是兜底——比如有人先装了 handler、又把它改回 SIG_DFL。 */
 static int default_(LxProc *p, u32 sig)
 {
-    (void)p;
     if (sig == (u32)LX_SIGCHLD || sig == (u32)LX_SIGCONT ||
         sig == (u32)LX_SIGWINCH || sig == (u32)LX_SIGURG) {
         return 1;
     }
     port_puts("\n[lx] 进程被信号终止 sig=");
     put_dec_((u64)sig);
+    if (p != (LxProc *)0) {
+        port_puts(" pid=");
+        put_dec_((u64)p->pid);
+        port_puts(" rsp=");
+        put_hex_(p->f.user_rsp);
+        /* 用户态 RBP 回溯：Chrome 官方构建保留帧指针，于是能拿到
+         * abort()/LOG(FATAL) 的调用链 —— 崩溃点在 .text 里的地址本身
+         * 没有符号，但用返回地址可以反查出是哪个 NOTREACHED 站点。 */
+        {
+            u64 bp = p->f.r.rbp;
+            u32 d;
+
+            port_puts("\n    rbp=");
+            put_hex_(bp);
+            port_puts(" bt:");
+            for (d = 0u; d < 18u && bp >= 0x10000ull && bp < 0x800000000000ull; d++) {
+                u64 nbp;
+                u64 ret;
+
+                if (lx_user_ok(bp, 16ull, C6OS_PROT_R) == 0) {
+                    break;
+                }
+                nbp = *(const u64 *)bp;
+                ret = *(const u64 *)(bp + 8ull);
+                port_puts(" ");
+                put_hex_(ret);
+                if (nbp <= bp) {
+                    break;
+                }
+                bp = nbp;
+            }
+            /* 帧指针链不可用时退化为"扫用户栈找代码地址"：Chrome 的
+             * abort() 链一定在栈上留下若干返回地址。 */
+            if (d < 3u) {
+                u64 sp = p->f.user_rsp;
+                u32 k;
+
+                port_puts(" scan:");
+                for (k = 0u; k < 192u; k++) {
+                    u64 v;
+
+                    if (lx_user_ok(sp + (u64)k * 8ull, 8ull, C6OS_PROT_R) == 0) {
+                        break;
+                    }
+                    v = *(const u64 *)(sp + (u64)k * 8ull);
+                    if ((v >= 0x100000ull && v < 0x10000000ull) ||
+                        (v >= 0x700000000000ull)) {
+                        port_puts(" ");
+                        put_hex_(v);
+                    }
+                }
+            }
+        }
+    }
     port_puts("\n");
     lx_proc_exit_sig(sig);                  /* 不返回 */
     return 1;
@@ -411,6 +483,25 @@ static int deliver_(LxProc *p, SigView *v, u32 code, u32 force)
     }
     p->sig_pending &= ~(1ull << (sig - 1u));
 
+    /* M60：被调试的进程先经过 signal-delivery-stop（Linux 语义）。
+     * 调试者用 wait4 看到这次停下、读寄存器/内存，然后 PTRACE_CONT：
+     *   带信号 → 按 Linux 投递它（keep == sig）；
+     *   不带（sig=0）→ 这个信号被吞掉。
+     * 必须放在 handler 判定**之前**：被跟踪时连默认忽略的信号也会停下，
+     * 崩溃现场（SIGSEGV/SIGTRAP）更不能先被 handler 改掉。 */
+    if (p->tracer_pid != 0u) {
+        u32 keep = (u32)lx_ptrace_signal_stop(p, v->r, *v->rip, *v->rsp,
+                                              *v->rfl, sig);
+
+        if (keep == 0u) {
+            return 1;                       /* 调试者要求丢弃这个信号 */
+        }
+        if (keep != sig) {
+            p->sig_pending |= 1ull << (keep - 1u);   /* 换了信号：下一轮再投 */
+            return 1;
+        }
+    }
+
     h = p->sa[sig].handler;
     if (h == LX_SIG_IGN) {
         return 1;                           /* 忽略掉了，算处理完 */
@@ -452,6 +543,9 @@ int lx_sig_deliver_exc(LxProc *p, LxRegs *r, u64 cr2, u32 vec)
     } else if (vec == 13u) {                /* #GP */
         sig = (u32)LX_SIGSEGV;
         code = (u32)LX_SI_KERNEL;
+    } else if (vec == 3u) {                 /* #BP：用户 int3 */
+        sig = (u32)LX_SIGTRAP;
+        code = 1u;                          /* TRAP_BRKPT */
     } else if (vec == 0u) {                 /* #DE */
         sig = (u32)LX_SIGFPE;
         code = 1u;

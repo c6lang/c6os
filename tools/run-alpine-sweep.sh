@@ -22,7 +22,7 @@ attempt=0
 
 while [ "$attempt" -lt 3 ]; do
     attempt=$((attempt + 1))
-    qemu-system-x86_64 -m 256M -cdrom "$iso" -boot d \
+    qemu-system-x86_64 -accel kvm -cpu host -m 256M -cdrom "$iso" -boot d \
         -drive format=raw,file="$data",if=ide \
         -nographic -serial stdio -monitor none -no-reboot \
         -nic user,model=e1000 > "$log" 2>&1 &

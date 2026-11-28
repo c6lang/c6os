@@ -32,6 +32,7 @@
 #define LX_WAIT_TTY   2u
 #define LX_WAIT_CHILD 3u
 #define LX_WAIT_FUTEX 4u
+#define LX_WAIT_VFORK 5u
 
 /* wait4 选项（Linux x86-64 的真实位值） */
 #define LX_WNOHANG     1u
@@ -39,6 +40,10 @@
 #define LX_WCONTINUED  8u
 #define LX_WEXITED     4u                 /* waitid: WEXITED */
 #define LX_WNOWAIT     0x1000000u         /* waitid: WNOWAIT（不收尸） */
+/* __WALL：crashpad / gdb / strace 都用 wait4(pid, &st, __WALL, 0) 等调试事件。
+ * 我们的等待语义是"进程表里全局扫描"，不需要 __WCLONE 那一套，但选项位必须
+ * 认，否则直接 EINVAL（这就是 crashpad 之前拿不到 stop 的第一个原因）。 */
+#define LX_WALL        0x40000000u
 
 /* 作业控制 / SIGCHLD 的 si_code */
 #define LX_CLD_EXITED    1
@@ -182,6 +187,13 @@ typedef struct LxProc {
     u64 set_tid;              /* set_tid_address / clone 的 CLEARTID 地址 */
     u64 clear_tid;
     u64 futex_key;            /* 阻塞时等的是哪个 futex（地址空间 + 用户地址） */
+    u64 futex_deadline;       /* 带超时的 FUTEX_WAIT 截止时刻（port_cycles 纳秒）；0=无限 */
+    u32 futex_timedout;       /* 到点由 lx_proc_alarm_check 置位，futex 返回 ETIMEDOUT */
+    u64 blk_deadline;         /* poll/epoll/select 的阻塞超时（port_cycles 口径） */
+    u32 dbg_wait;             /* 看门狗用：1=poll 2=epoll 0=无 */
+    u32 dbg_n;                /* dbg_fds/dbg_ev 的有效条数 */
+    u32 dbg_fds[6];           /* (fd << 8) | kind */
+    u32 dbg_ev[6];            /* (events << 8) | rev */
     u64 sig_mask;                 /* 屏蔽字（bit sig-1） */
     u64 sig_pending;              /* 挂起（bit sig-1） */
     u64 alt_sp;                   /* sigaltstack */
@@ -198,6 +210,7 @@ typedef struct LxProc {
     u32 pgid;                     /* 进程组（B1：以前 setpgid 跟 chdir 共用一个 case） */
     u32 sid;                      /* 会话 */
     u32 wait_kind;                /* 阻塞原因（LX_WAIT_*），跨系统调用有效 */
+    u32 vfork_child;              /* CLONE_VFORK：父进程在等哪个子进程 exec/exit */
     u32 stopsig;                  /* 停止它的信号：LX_P_STOP 时有效（=报告给父进程的 WSTOPSIG） */
     u32 resumed;                  /* 已用 SIGCONT 续过：下次上报走 WIFCONTINUED 而不是静默丢弃 */
     u32 job_pad;
@@ -211,11 +224,37 @@ typedef struct LxProc {
     u64 rlim_max[LX_NLIMITS];     /* M51：rlim_max（硬上限） */
     i32 nice;                     /* getpriority/setpriority 的 nice 值 */
     u32 proc_pad;
+    u32 exc_streak;               /* 连续无法解析的异常次数：>=3 直接按 SIGSEGV 杀 */
+    u32 fpu_pad;
+    /* M60：ptrace 调试通道（linux/ptrace.c）。
+     * 进程表槽位是清零分配的，所以新进程天然"没被跟踪"。
+     *   tracer_pid      调试者 pid（0 = 没被跟踪）
+     *   ptrace_stop     1 = 有一个"停下"事件还没交给调试者
+     *   ptrace_seen     wait4 已经上报过这次 stop（Linux 每个 stop 只报一次）
+     *   ptrace_snap     ptrace_regs 里有一份停下瞬间的用户寄存器现场
+     *   ptrace_in_stop  正卡在信号投递点的等待循环里（CONT 带的信号才有效）
+     *   ptrace_regs     struct user_regs_struct 快照（x86-64 固定 27 个 qword） */
+    u32 tracer_pid;
+    u32 ptrace_stop;
+    u32 ptrace_seen;
+    u32 ptrace_snap;
+    u32 ptrace_in_stop;
+    u32 ptrace_resume_sig;
+    u32 ptrace_opts;
+    u32 ptrace_pad;
+    u64 ptrace_regs[27];
+    /* 用户态 FXSAVE 区（512B，必须 16 字节对齐）。抢占式多线程下 XMM/x87
+     * 是进程私有上下文：少了它，一个线程的 SSE 运算会被另一个线程改掉。 */
+    u8 fx_state[512] __attribute__((aligned(16)));
+    /* 一次性诊断：本进程最近 16 个 syscall 号（exit_group 时打印）。 */
+    u32 sc_ring[16];
+    u32 sc_pos;
 } LxProc;
 
 /* 进程表与调度（linux/proc.c） */
 void     lx_proc_attach(u64 as, u64 brk);      /* 把当前上下文登记成 0 号进程 */
 u64      lx_proc_exe(char *out, u64 cap);      /* /proc/self/exe 当前路径 */
+u64      lx_proc_exe_pid(u32 pid, char *out, u64 cap); /* /proc/<pid>/exe */
 LxProc  *lx_cur_proc(void);
 u32      lx_proc_list(u32 *out, u32 cap);        /* M58：活进程 pid 列表，给 /proc 目录用 */
 void     lx_proc_yield(void);                  /* 系统调用末尾让出一次 */
@@ -230,6 +269,7 @@ int      lx_proc_wait_intr(void);              /* 自旋等待收尾：1=该返�
 int      lx_proc_sig_pending(void);            /* 有未屏蔽的待投递信号？ */
 void     lx_proc_exit(u64 code);               /* 不返回 */
 void     lx_sched_tick(void);
+void     lx_sched_yield(void);
 u64      lx_proc_fork(LxRegs *r);
 u64      lx_proc_wait4(i64 pid, u64 ustatus, u64 options, u64 urusage);
 u64      lx_proc_waitid(u64 idtype, u64 id, u64 uinfo, u64 options, u64 urusage);
@@ -306,6 +346,9 @@ u64      lx_unix_sendto(u64 fd, u64 ubuf, u64 len, u64 uaddr, u64 ulen);
 u64      lx_unix_recvfrom(u64 fd, u64 ubuf, u64 len, u64 uaddr, u64 uaddrlen);
 u64      lx_unix_close(u64 fd);
 u64      lx_unix_shutdown(u64 fd, u64 how);      /* SHUT_RD/WR/RDWR 半关闭 */
+u64      lx_unix_peercred(u64 fd, u64 ubuf, u64 uoptlen);  /* SO_PEERCRED */
+u64      lx_unix_set_passcred(u64 fd, u64 on);             /* SO_PASSCRED */
+u64      lx_unix_get_passcred(u64 fd);
 /* AF_UNIX 对象的 fd 引用计数：dup2/fork/exec/SCM_RIGHTS 各加一份，
  * 最后一份 close 才断开对端并回收对象。 */
 void     lx_unix_ref(u64 id);
@@ -342,12 +385,31 @@ void     lx_sched_preempt(void);
 u64      lx_proc_clone_thread(LxRegs *r, u64 flags, u64 child_stack, u64 ptid,
                               u64 ctid, u64 tls);
 u64      lx_proc_set_tid_address(u64 ptr);
-u64      lx_futex(u64 uaddr, u32 op, u32 val, u64 utime);
+u64      lx_futex(u64 uaddr, u32 op, u32 val, u64 utime, u64 uaddr2, u64 val3);
 u32      lx_proc_tgid(void);
 u32      lx_proc_tid(void);
 LxProc  *lx_proc_find(i64 pid);
 void     lx_proc_wake(LxProc *p);
 void     lx_proc_wake_all(void);      /* G2：设备（evdev）有数据/空间时唤醒等待者 */
+/* M60：以 LX_P_STOP 状态让出 CPU，直到被 SIGCONT / PTRACE_CONT 置回 READY。
+ * 和 lx_proc_block() 的唯一区别是状态字：停止态不进 pick_next_，wait4 的
+ * WUNTRACED/__WALL 分支也认它。 */
+void     lx_proc_block_stop(void);
+
+/* ---- M60：ptrace（linux/ptrace.c）--------------------------------------
+ * 系统调用号（x86-64）放在这里和实现一起，因为 ptrace 的请求号/结构布局
+ * 本身就是这份实现的一部分。 */
+#define LX_SYS_ptrace 101
+#define LX_PTRACE_REGS_N 27u              /* struct user_regs_struct 的 qword 数 */
+
+/* ptrace(2)：req/pid/addr/data 都是系统调用原样传进来的四个参数。
+ * 返回值遵循 Linux 约定（0 / 正向数据 / 负 errno）。 */
+u64  lx_ptrace(u64 req, i64 pid, u64 addr, u64 data);
+/* 信号投递点（linux/sig.c 的 deliver_）在真正投递之前调用：
+ * 若当前进程被跟踪，就把现场交给调试者并停住，直到 PTRACE_CONT。
+ * 返回续行时要投递的信号号（0 = 调试者要求吞掉）。 */
+int  lx_ptrace_signal_stop(LxProc *p, const LxRegs *r, u64 rip, u64 rsp,
+                           u64 rflags, u32 sig);
 
 /* L6 信号（linux/sig.c） */
 void lx_sig_reset(LxProc *p);
@@ -375,6 +437,7 @@ void lx_fs_set_fdtab(LxFdTab *t);                  /* linux/fs.c */
 LxFdTab *lx_fs_get_fdtab(void);                    /* 登记进程时接管兜底表 */
 void lx_fs_release_vfs(LxFile *f);                 /* 按 fd 槽回收 VFS 句柄 */
 void lx_fs_ref_ent(const LxFile *f);               /* dup2：加一份句柄引用 */
+void lx_proc_ref_ent(const LxFile *f);             /* SCM_RIGHTS：句柄层引用 +1 */
 void lx_fs_ref_fdtab(LxFdTab *t);                  /* fork：新表逐槽加引用 */
 /* M15：写类/属性类 syscall（linux/fs.c；sys.c 只做分派） */
 u64  lx_fs_mkdirat(u64 dirfd, u64 upath, u64 mode);

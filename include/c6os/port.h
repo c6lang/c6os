@@ -111,6 +111,8 @@ u64  port_phys_total_kb(void);
 u64  port_phys_free_kb(void);
 /* 连续 n 页物理帧（页对齐起点，失败返回 0）与直接映射窗口基址。 */
 u64  port_phys_alloc_pages(u64 n);
+u64  port_phys_free_count(void);
+u64  port_phys_total_count(void);
 void port_phys_free_pages(u64 pa, u64 n);
 u64  port_dmap_base(void);
 
@@ -152,6 +154,12 @@ void port_user_enter(u64 as, u64 rip, u64 rsp, u64 arg);
 /* 用户线程的 FS 基址（x86-64 TLS 走 FS）。 */
 void port_user_set_fsbase(u64 va);
 u64  port_user_get_fsbase(void);
+
+/* 用户态 FPU/SSE 上下文（512B FXSAVE 区，16 字节对齐）。
+ * 进程切换必须成对 save/restore；init 会把 CPU 置成默认状态并落一份快照。 */
+void port_fpu_save(void *area);
+void port_fpu_restore(const void *area);
+void port_fpu_init(void *area);
 
 /* port_as_map 的保护位 */
 #define C6OS_PROT_R 0x1u

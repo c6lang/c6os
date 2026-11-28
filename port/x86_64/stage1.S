@@ -49,7 +49,7 @@ _start:
 
     movl %cr0, %eax
     andl $0xFFFFFFF3, %eax    /* 清 EM/TS */
-    orl $0x2, %eax            /* MP */
+    orl $0x10002, %eax        /* WP | MP：COW 只读页连内核写也要走 #PF */
     movl %eax, %cr0
 
     movl $0xC0000080, %ecx

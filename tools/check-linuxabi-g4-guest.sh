@@ -10,7 +10,7 @@ rm -f "$PPM" "$MON"
 cleanup() { [ -n "${QPID:-}" ] && kill "$QPID" 2>/dev/null || true; rm -f "$MON" "$SER"; }
 trap cleanup EXIT INT TERM
 make -s x86-g4guest
-qemu-system-x86_64 -m 512M -cdrom build/x86/g4.iso -boot d \
+qemu-system-x86_64 -accel kvm -cpu host -m 512M -cdrom build/x86/g4.iso -boot d \
     -vga std -display none -serial file:"$SER" \
     -monitor unix:"$MON",server,nowait -no-reboot >/dev/null 2>&1 &
 QPID=$!

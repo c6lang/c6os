@@ -37,6 +37,8 @@ typedef struct LxVma {
 void   lx_vma_init(void);
 /* 找到包含 va 的 VMA；没有返回 0。 */
 LxVma *lx_vma_find(u64 as, u64 va);
+/* 该地址空间 VMA 链表的头（按地址升序）；没有返回 0。 */
+LxVma *lx_vma_first(u64 as);
 /* [start,end) 是否被 VMA 整段覆盖（mprotect/msync 用）。 */
 int    lx_vma_covered(u64 as, u64 start, u64 end);
 /* 缺页补页：惰性 anon 页 / 栈向下增长。返回 1 = 页已就位，原指令可重试；
@@ -49,6 +51,8 @@ int    lx_vma_fault_range(u64 as, u64 start, u64 end, u32 prot);
 int    lx_vma_add(u64 as, u64 start, u64 end, u32 prot, u32 flags, u64 off);
 /* 删/拆区间（不碰页表；调用者负责 port_as_unmap）。 */
 void   lx_vma_remove(u64 as, u64 start, u64 end);
+/* fork：把 src 的整条链深拷贝到 dst（页表由 port_as_copy 负责）。 */
+int    lx_vma_copy(u64 dst_as, u64 src_as);
 /* 只改区间内的权限（必要时拆段）。返回 0；整段没有 VMA 覆盖返回 -1。 */
 int    lx_vma_protect(u64 as, u64 start, u64 end, u32 prot);
 /* 把 VMA 链格式化成 /proc/self/maps 文本；返回写入字节数。 */

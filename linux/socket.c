@@ -55,6 +55,8 @@ u64 lx_sock_socketpair(u64 domain, u64 type, u64 proto, u64 usockvec)
 #define LX_SOCK_DGRAM   2u
 #define LX_SOCK_RAW     3u
 #define LX_SOL_SOCKET   1u
+#define LX_SO_PEERCRED  17u
+#define LX_SO_PASSCRED  16u
 #define LX_SOCK_MAX     64u
 
 /* M64：TCP 层 setsockopt 的 optname。C6 的 TCP 没有 Nagle/keepalive 可调，
@@ -546,6 +548,9 @@ u64 lx_sock_setsockopt(u64 fd, u64 level, u64 optname, u64 uval, u64 optlen)
      * 不能拿它去调 SalSetSockOpt（会 EBADF）。Crashpad 启动时对
      * socketpair 设 SO_PASSCRED，这里按“选项存在但不生效”返回成功。 */
     if (f->kind == LX_FD_UNIX) {
+        if (optname == LX_SO_PASSCRED) {
+            return lx_unix_set_passcred(fd, (u64)(val != 0));
+        }
         return 0ull;
     }
     (void)optname;                            /* SAL 目前只有一个通用 setopt */
@@ -557,6 +562,23 @@ u64 lx_sock_getsockopt(u64 fd, u64 level, u64 optname, u64 uval, u64 uoptlen)
     LxFile *f = lxs_get_(fd);
 
     if (f == (LxFile *)0) { return (u64)0 - LX_EBADF; }
+    if (f->kind == LX_FD_UNIX && level == LX_SOL_SOCKET &&
+        optname == LX_SO_PEERCRED) {
+        return lx_unix_peercred(fd, uval, uoptlen);
+    }
+    if (f->kind == LX_FD_UNIX && level == LX_SOL_SOCKET &&
+        optname == LX_SO_PASSCRED) {
+        u64 on = lx_unix_get_passcred(fd);
+
+        if ((i64)on < 0) { return on; }
+        if (lx_user_ok(uval, 4ull, C6OS_PROT_W) == 0 ||
+            lx_user_ok(uoptlen, 4ull, C6OS_PROT_W) == 0) {
+            return (u64)0 - LX_EFAULT;
+        }
+        *(u32 *)uval = (u32)(on != 0ull);
+        *(u32 *)uoptlen = 4u;
+        return 0ull;
+    }
     (void)level; (void)optname; (void)uval;
     /* 没有对应查询：长度写 0、成功返回（比 ENOPROTOOPT 更兼容探测代码）。 */
     if (lx_user_ok(uoptlen, 4ull, C6OS_PROT_W) != 0) {

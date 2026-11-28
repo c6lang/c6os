@@ -5,6 +5,7 @@
 #
 # 用法：make check-linuxabi-all
 # 说明：每个 check 目标内部已有 timeout，这里只做编排与汇总。
+#       G5 长稳（30 min 浸泡）不在此列：单独跑 `make check-linuxabi-g5-long`。
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
@@ -72,6 +73,8 @@ check-linuxabi-m56
 check-linuxabi-m57
 check-linuxabi-m58
 check-linuxabi-m59
+check-linuxabi-g5
+perf-linuxabi-g6
 "
 
 pass=0

@@ -62,6 +62,43 @@ static void put_dec(u64 v)
     }
 }
 
+/* 内存调试埋点：默认关闭，`-DC6OS_DEBUG_MM=1` 打开。
+ * 只记 >=1MB 的 mmap/mprotect 和落在 V8 sandbox 高地址区间的调用，避免刷屏。 */
+#ifndef C6OS_DEBUG_MM
+#define C6OS_DEBUG_MM 0
+#endif
+
+#if C6OS_DEBUG_MM
+#define MM_CAGE_LO 0x10000000000ull
+#define MM_CAGE_HI 0x20000000000ull
+
+static int mm_interesting(u64 addr, u64 len)
+{
+    return (len >= 0x100000ull) ||
+           (addr >= MM_CAGE_LO && addr < MM_CAGE_HI) ||
+           (addr + len >= MM_CAGE_LO && addr + len < MM_CAGE_HI);
+}
+
+static void mm_log(const char *op, u64 addr, u64 len, u64 a, u64 b)
+{
+    LxProc *p = lx_cur_proc();
+
+    port_puts("[mm] ");
+    port_puts(op);
+    port_puts(" pid=");
+    put_dec((p != (LxProc *)0) ? (u64)p->pid : 0ull);
+    port_puts(" addr=");
+    put_hex(addr);
+    port_puts(" len=");
+    put_hex(len);
+    port_puts(" a=");
+    put_hex(a);
+    port_puts(" b=");
+    put_hex(b);
+    port_puts("\n");
+}
+#endif
+
 void lx_proc_init(u64 as, u64 brk_start)
 {
     g_as = as;
@@ -280,14 +317,74 @@ static u64 sys_brk(u64 want)
     return g_brk;
 }
 
+/* mmap 标志位补充（公共 ABI 头里没有的，只在本文件用）。
+ * MAP_NORESERVE 与 MAP_POPULATE/MAP_LOCKED 一样是性能提示：本内核没有 swap、
+ * 也没有预分配语义，接受即可（Chrome/PartitionAlloc 会带 MAP_NORESERVE）。
+ * MAP_FIXED_NOREPLACE 必须实现：冲突时按 Linux 返回 EEXIST，PartitionAlloc
+ * 的地址池预留（SystemPageAllocator::MapFixedNoReserve）依赖这个返回值——
+ * 当成普通提示返回别的地址，它会以为预留成功，之后 CHECK 地址不匹配。 */
+#define LX_MAP_NORESERVE        0x4000ull
+#define LX_MAP_FIXED_NOREPLACE  0x100000ull
+
+/* [start,end) 是否与任何 VMA 相交（不只是首末页）。 */
+static int mmap_overlaps_(u64 start, u64 end)
+{
+    LxVma *v = lx_vma_first(g_as);
+
+    while (v != (LxVma *)0) {
+        if (v->start < end && start < v->end) {
+            return 1;
+        }
+        v = v->next;
+    }
+    return 0;
+}
+
+/* first-fit：在 VMA 链表里找第一个 >= n 的空洞（map 区以下）。
+ * 返回 0 表示没有合适的洞。 */
+static u64 mmap_pick_free_(u64 n)
+{
+    u64 base = (u64)C6OS_LINUX_MMAP_BASE;
+    LxVma *v = lx_vma_first(g_as);
+    LxVma *prev = (LxVma *)0;
+    u64 at = 0ull;
+
+    while (v != (LxVma *)0) {
+        if (v->start >= base) {          /* 比 mmap 区还高：跳过 */
+            v = v->next;
+            continue;
+        }
+        if (prev != (LxVma *)0 && v->start > prev->end &&
+            v->start - prev->end >= n) {
+            return v->start - n;
+        }
+        prev = v;
+        v = v->next;
+    }
+    if (prev != (LxVma *)0 && base > prev->end && base - prev->end >= n) {
+        at = base - n;
+    }
+    if (at == 0ull) {
+        u64 bot = (prev != (LxVma *)0) ? prev->start : base;
+
+        if (bot >= n + 0x100000ull) {
+            at = bot - n;
+        }
+    }
+    return at;
+}
+
 static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 {
     u64 at = addr;
     u64 n = (len + 4095ull) & ~4095ull;
     /* 文件映射要让内核把文件内容写进这些页，所以先一律给 W；
-     * 真正的只读/RELRO/W^X 收窄等 mprotect 落地后再说（见 docs §6）。 */
-    u64 perm = C6OS_PROT_R | C6OS_PROT_W;
+     * 真正的只读/RELRO/W^X 收窄等 mprotect 落地后再说（见 docs §6）。
+     * PROT_NONE 例外：那是 guard page（PartitionAlloc 的 pool 间隔），必须
+     * 保持不可访问，否则越界写不触发 SIGSEGV。 */
+    u64 perm = ((prot & 7ull) == 0ull) ? 0ull : (C6OS_PROT_R | C6OS_PROT_W);
     u32 vf = ((flags & LX_MAP_ANONYMOUS) != 0ull) ? LX_VM_ANON : LX_VM_FILE;
+    u32 no_replace = 0u;
     LxFile *mf = (LxFile *)0;
     LxProc *mp = lx_cur_proc();
     int dev_map = 0;
@@ -297,6 +394,16 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     if (n == 0ull) {
         return neg(LX_EINVAL);
     }
+#if C6OS_DEBUG_MM
+    if (mm_interesting(addr, len)) {
+        mm_log("mmap", addr, len, prot, flags);
+        port_puts("[mm]   fd=");
+        put_dec(fd);
+        port_puts(" off=");
+        put_hex(off);
+        port_puts("\n");
+    }
+#endif
     if ((prot & 2ull) != 0ull) {
         perm |= C6OS_PROT_W;
     }
@@ -315,21 +422,72 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
             return neg(LX_EBADF);
         }
     }
-    if ((flags & LX_MAP_FIXED) != 0ull && at != 0ull) {
+    /* MAP_NORESERVE 在 flags 里被忽略（见上面的注释）：不拒绝未知提示位。 */
+    if ((flags & LX_MAP_FIXED_NOREPLACE) != 0ull) {
+        if ((flags & LX_MAP_FIXED) != 0ull) {
+            return neg(LX_EINVAL);        /* 两个语义互斥的标志 */
+        }
+        no_replace = 1u;
+    }
+    if (at != 0ull && at + n < at) {
+        return neg(LX_ENOMEM);
+    }
+    if (no_replace != 0u && at != 0ull) {
+        u64 probe;
+
+        at &= ~4095ull;
+        for (probe = at; probe < at + n; probe += 4096ull) {
+            if (lx_vma_find(g_as, probe) != (LxVma *)0) {
+                return neg(LX_EEXIST);    /* 提示地址已被占用：Linux 语义 */
+            }
+        }
+    } else if ((flags & LX_MAP_FIXED) != 0ull && at != 0ull) {
         at &= ~4095ull;                   /* ld.so 先探地址，再 MAP_FIXED 回来 */
     } else if (at == 0ull) {
-        if (g_mmap_top < n) {
+        /* first-fit：VMA 链表按地址升序，扫一遍找第一个 >= n 的空洞。
+         *   - 中间空洞：相邻两个 VMA 之间 [prev->end, cur->start)
+         *   - 顶部空洞：最高 VMA 之上 [highest->end, C6OS_LINUX_MMAP_BASE)
+         *   - 底部空洞：最低 VMA 之下
+         * 以前纯 bump（只降不升）会让交错的 mmap/munmap 泄漏地址空间，
+         * tests/mstress.c 能复现到 ENOMEM。 */
+        at = mmap_pick_free_(n);
+        if (at == 0ull) {
             return neg(LX_ENOMEM);
         }
-        g_mmap_top -= n;
-        at = g_mmap_top;
+        if (at < g_mmap_top) {
+            g_mmap_top = at;
+        }
     } else {
         at &= ~4095ull;
+        /* 非 MAP_FIXED 的 addr 在 Linux 上只是"提示"：被占用就换地方。
+         * Chromium 会给 V8 code range 之类传 0xd640000000 这种大提示，
+         * 被占用时我们必须自选地址，否则它按 ENOMEM 处理 → 上层 OOM →
+         * 线程 IMMEDIATE_CRASH（G5 里 0x68a0fbe 那条链就是这么来的）。
+         *
+         * 关键：必须查**整个区间**有没有被占用，不能只查首末两页。
+         * Chrome 的 PartitionAlloc/V8 会拿一个覆盖了主程序 bss 的提示
+         * （例如 cr2=0xd612664 那片 .bss），只查首末页会漏掉中间已经存在的
+         * 段，于是把主二进制的 .bss 页覆盖成 PROT_NONE 匿名映射：浏览器线程
+         * 下一次访问 .bss 就吃 SIGSEGV（观测到的 exc vec=14 err=0 + 立即
+         * sig=5 终止），shared memory 段也跟着坏掉。 */
+        if (mmap_overlaps_(at, at + n) != 0) {
+            u64 alt = mmap_pick_free_(n);
+
+            if (alt == 0ull) {
+                return neg(LX_ENOMEM);
+            }
+            at = alt;
+        }
     }
-    if ((flags & LX_MAP_FIXED) != 0ull && at != 0ull) {
+    if ((flags & LX_MAP_FIXED) != 0ull && no_replace == 0u && at != 0ull) {
         lx_vma_remove(g_as, at, at + n);   /* 覆盖映射：旧记账先作废 */
         (void)port_as_unmap(g_as, at, n);  /* 惰性映射下旧页不会自己消失 */
     }
+#if C6OS_DEBUG_MM
+    if (mm_interesting(at, n)) {
+        mm_log("mmap-at", at, n, prot, flags);
+    }
+#endif
     if (mf != (LxFile *)0 && mf->kind == LX_FD_DEV && mf->dev != 0u) {
         /* G2：设备 mmap 走 ops（/dev/fb0 把扫描缓冲的物理页直接挂进页表）。
          * VMA 只在这里做临时描述：设备回调不能改地址，只能映射 [start,end)。 */
@@ -359,6 +517,38 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
                 return neg(LX_ENOMEM);
             }
             port_phys_ref(shm_pa + k * 4096ull);
+        }
+    } else if ((flags & LX_MAP_ANONYMOUS) != 0ull &&
+               (vf & LX_VM_SHARED) != 0u) {
+        /* MAP_SHARED|MAP_ANONYMOUS：这块内存在 fork 之后必须父子**共享**。
+         * 惰性补页在 fork 后各给一页新的零页，父子立刻分叉 —— Chrome 的
+         * base::SharedMemory 在没有 memfd 的路径上就用它装
+         * PersistentMemoryAllocator，子进程读到的头部全零，直接报
+         * "Corruption detected in shared-memory segment"。
+         * 这里一次性建好页并打 PTE_SHARED（port_as_copy 看到 SHARED 不 COW）。 */
+        u64 q;
+
+        vf = (u32)(vf & ~LX_VM_LAZY);
+        for (q = 0ull; q < n; q += 4096ull) {
+            u64 pa = port_phys_alloc();
+            u8 *kp;
+            u64 k;
+
+            if (pa == 0ull) {
+                (void)port_as_unmap(g_as, at, q);
+                return neg(LX_ENOMEM);
+            }
+            kp = (u8 *)port_phys_map(pa);
+            for (k = 0ull; k < 4096ull; k++) {
+                kp[k] = 0u;
+            }
+            if (port_as_map(g_as, at + q, pa, 4096ull,
+                            perm | C6OS_PROT_SHARED) != 0) {
+                port_phys_free_pages(pa, 1ull);
+                (void)port_as_unmap(g_as, at, q);
+                return neg(LX_ENOMEM);
+            }
+            port_phys_ref(pa);
         }
     } else if ((flags & LX_MAP_ANONYMOUS) != 0ull) {
         /* 惰性：只记账，第一次访问由 #PF 补零页（M13-2b-3）。malloc 的 arena、
@@ -403,8 +593,18 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         if (dev_map != 0) {               /* 设备页已经挂上：回滚用户引用 */
             (void)port_as_unmap(g_as, at, n);
         }
+#if C6OS_DEBUG_MM
+        if (mm_interesting(at, n)) {
+            mm_log("mmap-fail", at, n, prot, flags);
+        }
+#endif
         return neg(LX_ENOMEM);            /* 区间冲突/记账 OOM */
     }
+#if C6OS_DEBUG_MM
+    if (mm_interesting(at, n)) {
+        mm_log("mmap-ok", at, n, prot, flags);
+    }
+#endif
     return at;
 }
 
@@ -469,6 +669,32 @@ static u64 sys_mremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags,
         return neg(LX_ENOMEM);             /* 共享/文件映射暂不搬移 */
     }
     if ((flags & LX_MREMAP_MAYMOVE) == 0ull) {
+        /* Linux 允许"原地长大"：只要 [old_addr+osz, old_addr+nsz) 里没有任何
+         * 已存在的映射，就直接把这段 VMA 延长、新页按需/预映补上。
+         * Chromium 启动早期会反复 mremap(stack_page, 0x1000, 0x2000, 0)
+         * （flags=0，没有 MAYMOVE）——不实现这条每次都会 ENOMEM，上层按
+         * OOM 处理就会走 PartitionAlloc 的 OnNoMemoryInternal →
+         * IMMEDIATE_CRASH（G5 里线程 rip=0x68a0fbe 那个崩溃）。 */
+        if (nsz > osz) {
+            if (old_addr + nsz <= v->end) {
+                /* 新范围本来就在同一个 VMA 里（Chrome 会对栈的子区间做
+                 * mremap(0x1000→0x2000)），Linux 上直接成功。 */
+                return old_addr;
+            }
+            if (lx_vma_find(g_as, old_addr + osz) == (LxVma *)0) {
+                u64 old_off = v->file_off;
+
+                lx_vma_remove(g_as, old_addr, old_addr + osz);
+                if (lx_vma_add(g_as, old_addr, old_addr + nsz, prot,
+                               (u32)vf, old_off) != 0) {
+                    return neg(LX_ENOMEM);
+                }
+                (void)lx_vma_fault_range(g_as, old_addr + osz,
+                                         old_addr + nsz,
+                                         C6OS_PROT_R | C6OS_PROT_W);
+                return old_addr;
+            }
+        }
         return neg(LX_ENOMEM);             /* 没有原地扩展路径 */
     }
     if (osz > 0x40000000ull || nsz > 0x40000000ull) {
@@ -505,37 +731,75 @@ static u64 sys_mremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags,
 static u64 sys_madvise(u64 addr, u64 len, u64 advice)
 {
     u64 n = (len + 4095ull) & ~4095ull;
+    u64 end;
+    u64 at;
     LxVma *v;
 
     if ((addr & 4095ull) != 0ull) {
         return neg(LX_EINVAL);
     }
-    if (n == 0ull) {
+    if (len == 0ull) {
         return 0ull;
     }
-    if (addr + n < addr) {
+    end = addr + n;
+    if (end < addr) {
         return neg(LX_EINVAL);
     }
-    v = lx_vma_find(g_as, addr);
-    if (v == (LxVma *)0) {
-        return neg(LX_ENOMEM);
-    }
-    if (advice == 4ull || advice == 8ull) {   /* DONTNEED / FREE */
-        if ((v->flags & LX_VM_SHARED) != 0u ||
-            (v->flags & LX_VM_FILE) != 0u) {
-            return neg(LX_EINVAL);
+    /* Linux 要求整段已映射，中间有洞返回 ENOMEM（Chrome 对返回值做检查）。 */
+    at = addr;
+    while (at < end) {
+        v = lx_vma_find(g_as, at);
+        if (v == (LxVma *)0) {
+            return neg(LX_ENOMEM);
         }
-        (void)port_as_unmap(g_as, addr, n > (v->end - addr) ? (v->end - addr) : n);
+        at = (v->end < end) ? v->end : end;
+    }
+    if (advice == 8ull) {                     /* MADV_FREE：允许延迟回收，不动 */
         return 0ull;
     }
-    return 0ull;                              /* NORMAL/WILLNEED/RANDOM/SEQUENTIAL */
+    if (advice != 4ull) {                     /* WILLNEED/NORMAL/HUGEPAGE/... 提示 */
+        return 0ull;
+    }
+    /* MADV_DONTNEED：
+     *   匿名私有页丢掉 → 再访问必须读到 0。这里把页表项拆掉并把 VMA 重新
+     *   标成 LAZY，#PF 时补零页（以前只 unmap、VMA 没有 LAZY 标志，非 mmap
+     *   来源的段丢了页就直接 SIGSEGV）。
+     *   文件/共享映射的页保留（DONTNEED 是提示，允许"不丢"）；若真丢了，
+     *   本内核没有页缓存，下次访问读不回文件内容。以前这里对文件映射返回
+     *   EINVAL，glibc/PartitionAlloc 的 DiscardSystemPages 会当成失败。 */
+    at = addr;
+    while (at < end) {
+        u64 e;
+
+        v = lx_vma_find(g_as, at);
+        if (v == (LxVma *)0) {
+            break;                            /* 上面已校验过，防御性退出 */
+        }
+        e = (v->end < end) ? v->end : end;
+        if ((v->flags & (LX_VM_FILE | LX_VM_SHARED)) == 0u) {
+            (void)port_as_unmap(g_as, at, e - at);
+            v->flags |= LX_VM_LAZY;
+        }
+        at = e;
+    }
+    return 0ull;
 }
 
 static 
+
 void lx_syscall_do(LxRegs *r)
 {
     u64 nr = r->rax;
     u64 a0 = r->rdi;
+
+    {
+        LxProc *scp = lx_cur_proc();
+
+        if (scp != (LxProc *)0) {
+            scp->sc_ring[scp->sc_pos & 15u] = (u32)nr;
+            scp->sc_pos++;
+        }
+    }
     u64 a1 = r->rsi;
     u64 a2 = r->rdx;
     u64 a3 = r->r10;
@@ -708,7 +972,10 @@ void lx_syscall_do(LxRegs *r)
         r->rax = lx_fs_access(a0, a1);
         return;
     case LX_SYS_faccessat:
-        /* faccessat(dirfd, path, mode, flags) */
+    case LX_SYS_faccessat2:
+        /* faccessat(dirfd, path, mode, flags)；faccessat2 只多一个 flags，
+         * 语义相同。Chrome 131 会调 439，以前 ENOSYS 会让它的文件检查
+         * 走异常分支。 */
         r->rax = lx_fs_faccessat(a0, a1, a2, a3);
         return;
     case LX_SYS_fchdir:
@@ -745,14 +1012,45 @@ void lx_syscall_do(LxRegs *r)
 
     case LX_SYS_exit:                      /* 只结束当前线程 */
         if (lx_proc_tgid() == lx_proc_tid()) {
+            LxProc *scp = lx_cur_proc();
+            u32 k;
+
             port_puts("\n[lx] exit(");
             put_dec(a0);
             port_puts(") —— 用户进程正常结束\n");
+            port_puts("[sc] exit pid=");
+            put_hex((scp != (LxProc *)0) ? (u64)scp->pid : 0ull);
+            port_puts(" last16:");
+            for (k = 0u; k < 16u; k++) {
+                port_puts(" ");
+                put_hex((scp != (LxProc *)0)
+                            ? (u64)scp->sc_ring[(scp->sc_pos + k) & 15u]
+                            : 0ull);
+            }
+            port_puts("\n");
         }
         lx_proc_exit(a0);                  /* 不返回 */
         return;
 
     case LX_SYS_exit_group:                /* 整组退出 */
+        {
+            u32 k;
+
+            LxProc *scp = lx_cur_proc();
+
+            port_puts("[sc] pid=");
+            put_hex((scp != (LxProc *)0) ? (u64)scp->pid : 0ull);
+            port_puts(" tgid=");
+            put_hex((scp != (LxProc *)0) ? (u64)scp->tgid : 0ull);
+            port_puts(" last16:");
+            for (k = 0u; k < 16u; k++) {
+                port_puts(" ");
+                put_hex((scp != (LxProc *)0)
+                            ? (u64)scp->sc_ring[(scp->sc_pos + k) & 15u]
+                            : 0ull);
+            }
+            port_puts("\n");
+        }
         lx_proc_exit_group(a0);            /* 不返回 */
         return;
 
@@ -762,6 +1060,24 @@ void lx_syscall_do(LxRegs *r)
 
     case LX_SYS_mmap:
         r->rax = sys_mmap(a0, a1, a2, a3, a4, a5);
+        /* 失败诊断：PartitionAlloc 把任意一次分配失败变成整个线程的
+         * IMMEDIATE_CRASH（OnNoMemoryInternal），所以每次 ENOMEM 都要能
+         * 在串口里看到参数，否则只能靠猜是哪笔分配失败。 */
+        if ((i64)r->rax < 0) {
+            port_puts("[mm] mmap fail addr=");
+            put_hex(a0);
+            port_puts(" len=");
+            put_hex(a1);
+            port_puts(" prot=");
+            put_hex(a2);
+            port_puts(" flags=");
+            put_hex(a3);
+            port_puts(" fd=");
+            put_dec(a4);
+            port_puts(" ret=");
+            put_hex(r->rax);
+            port_puts("\n");
+        }
         return;
 
     case LX_SYS_pread64:
@@ -796,16 +1112,50 @@ void lx_syscall_do(LxRegs *r)
         return;
 
     case LX_SYS_munmap:
-        /* 先作废记账再还页：反过来会让缺页在"页已还、VMA 还在"的窗口里
-         * 重新分配页，把 munmap 变成空操作。 */
-        lx_vma_remove(g_as, a0, a0 + ((a1 + 4095ull) & ~4095ull));
-        (void)port_as_unmap(g_as, a0, (a1 + 4095ull) & ~4095ull);
-        r->rax = 0ull;
+        {
+            u64 mn = (a1 + 4095ull) & ~4095ull;
+
+            /* 先作废记账再还页：反过来会让缺页在"页已还、VMA 还在"的窗口里
+             * 重新分配页，把 munmap 变成空操作。 */
+            lx_vma_remove(g_as, a0, a0 + mn);
+            (void)port_as_unmap(g_as, a0, mn);
+            /* 顶部回收（LIFO 场景）：mmap 的地址空间是向下增长的 bump
+             * 分配器，贴顶部的 unmap 把指针提回去。并发/交错场景下还不够
+             * （见 tests/mstress.c 的复现），但先把最常见的一档修掉。 */
+            if (a0 + mn == g_mmap_top) {
+                g_mmap_top = a0;
+            }
+            r->rax = 0ull;
+        }
         return;
 
     case LX_SYS_mprotect:
         {
-            u64 end = a0 + ((a1 + 4095ull) & ~4095ull);
+            u64 mlen = (a1 + 4095ull) & ~4095ull;
+            u64 end;
+
+            /* Linux 语义：addr 必须页对齐（否则 EINVAL）；prot 只认低 3 位 +
+             * PROT_SEM(0x8)/PROT_GROWSDOWN/PROT_GROWSUP；len=0 直接成功。 */
+            if ((a0 & 4095ull) != 0ull ||
+                (a2 & ~0x0300010full) != 0ull) {
+                r->rax = neg(LX_EINVAL);
+                return;
+            }
+            if (a1 == 0ull) {
+                r->rax = 0ull;
+                return;
+            }
+            end = a0 + mlen;
+            if (end < a0) {
+                r->rax = neg(LX_ENOMEM);
+                return;
+            }
+
+#if C6OS_DEBUG_MM
+            if (mm_interesting(a0, a1)) {
+                mm_log("mprotect", a0, a1, a2, 0ull);
+            }
+#endif
 
             /* 先过 VMA：Linux 对"保护一段没映射的地址"返回 ENOMEM。只改页表
              * 而不管记账，会让后续 munmap/栈增长按旧属性判断。 */
@@ -814,9 +1164,18 @@ void lx_syscall_do(LxRegs *r)
                 return;
             }
             /* 再改已存在的 PTE。惰性页没有 PTE 可改：VMA 记账成功就算成功，
-             * 页会在缺页时按新 prot 生成（Linux 对未触碰页同样不做事）。 */
-            (void)port_as_protect(g_as, a0, (a1 + 4095ull) & ~4095ull,
-                                  (u32)a2);
+             * 页会在缺页时按新 prot 生成（Linux 对未触碰页同样不做事）。
+             * port_as_protect 缺页时跳过继续；只有 COW 私有化分配失败（-3）
+             * 才是真 ENOMEM。PROT_NONE 把 PTE 改成不可访问，之后任何访问走
+             * #PF → SIGSEGV（PartitionAlloc 的 guard page 依赖这个）。 */
+            {
+                int prc = port_as_protect(g_as, a0, mlen, (u32)a2);
+
+                if (prc == -3) {
+                    r->rax = neg(LX_ENOMEM);
+                    return;
+                }
+            }
             r->rax = 0ull;
         }
         return;
@@ -1133,8 +1492,13 @@ void lx_syscall_do(LxRegs *r)
         return;
 
     case LX_SYS_fork:
-    case LX_SYS_vfork:
         r->rax = lx_proc_fork(r);
+        return;
+
+    case LX_SYS_vfork:
+        /* 真 vfork：CLONE_VM|CLONE_VFORK，父进程挂起到子进程 exec/exit。 */
+        r->rax = lx_proc_clone_thread(r, LX_CLONE_VM | LX_CLONE_VFORK,
+                                      0ull, 0ull, 0ull, 0ull);
         return;
 
     case LX_SYS_clone:
@@ -1246,6 +1610,13 @@ void lx_syscall_do(LxRegs *r)
 
     case LX_SYS_sigaltstack:
         r->rax = lx_sig_altstack(a0, a1);
+        return;
+
+    /* M60：ptrace。crashpad 在 guest 里 attach 崩溃进程、读寄存器与栈，
+     * 这是把 renderer 的真实崩溃调用栈打出来的唯一通道。
+     * 实现与请求号见 linux/ptrace.c；a1 是 i64（-1 也有意义）。 */
+    case LX_SYS_ptrace:
+        r->rax = lx_ptrace(a0, (i64)a1, a2, a3);
         return;
 
     case LX_SYS_kill:
@@ -1538,7 +1909,15 @@ void lx_syscall_do(LxRegs *r)
                 ms = 1000ull;              /* 上限：这只是个超时兜底 */
             }
             if (ms > 0ull) {
-                port_delay_ms((u32)ms);
+                /* 按 1ms 切片，每片让调度器跑一次：以前整段都在内核里硬等，
+                 * 多线程程序里别的线程会被活活饿死（tests/tsig.c 里
+                 * pthread_create 就是这么挂住的）。 */
+                u64 k;
+
+                for (k = 0ull; k < ms; k++) {
+                    port_delay_ms(1u);
+                    lx_sched_yield();
+                }
             }
         }
         r->rax = 0ull;
@@ -1625,7 +2004,12 @@ void lx_syscall_do(LxRegs *r)
                 ms = 10000ull;             /* 上限：别让 test 把 QEMU 挂太久 */
             }
             if (ms > 0ull) {
-                port_delay_ms((u32)ms);
+                u64 k;
+
+                for (k = 0ull; k < ms; k++) {
+                    port_delay_ms(1u);
+                    lx_sched_yield();
+                }
             }
         }
         r->rax = 0ull;
@@ -1689,8 +2073,37 @@ void lx_syscall_do(LxRegs *r)
         r->rax = 0ull;
         return;
 
+    case LX_SYS_capget:
+        /* capget(header, data)：单用户内核没有 capability 模型，按
+         * “version 3 (0x20080522)、全部 capability 为 0”回。Chromium 的
+         * sandbox/linux/services/credentials.cc 会先 capget 再 capset，
+         * 拿 ENOSYS 就直接 CHECK 崩（multiprocess 下子进程就是这么死的）。 */
+        if (a0 == 0ull || a1 == 0ull ||
+            lx_user_ok(a0, 8ull, C6OS_PROT_W) == 0 ||
+            lx_user_ok(a1, 24ull, C6OS_PROT_W) == 0) {
+            r->rax = neg(LX_EINVAL);
+            return;
+        }
+        *(u32 *)a0 = 0x20080522u;
+        *(u32 *)(a0 + 4ull) = 0u;
+        {
+            u64 ci;
+
+            for (ci = 0ull; ci < 24ull; ci++) {
+                *(u8 *)(a1 + ci) = 0u;
+            }
+        }
+        r->rax = 0ull;
+        return;
+    case LX_SYS_capset:
+        /* 接受任意 capability 设置：没有权限模型就不拦。 */
+        r->rax = 0ull;
+        return;
+
     case LX_SYS_futex:
-        r->rax = lx_futex(a0, (u32)a1, (u32)a2, a3);
+        /* futex(uaddr, op, val, timeout, uaddr2, val3)：6 个参数都要传，
+         * REQUEUE/CMP_REQUEUE 的 uaddr2/val3 要用。 */
+        r->rax = lx_futex(a0, (u32)a1, (u32)a2, a3, a4, a5);
         return;
 
     case LX_SYS_madvise:
@@ -1699,6 +2112,19 @@ void lx_syscall_do(LxRegs *r)
 
     case LX_SYS_mremap:
         r->rax = sys_mremap(a0, a1, a2, a3, a4);
+        if ((i64)r->rax < 0) {
+            port_puts("[mm] mremap fail old=");
+            put_hex(a0);
+            port_puts(" oldlen=");
+            put_hex(a1);
+            port_puts(" newlen=");
+            put_hex(a2);
+            port_puts(" flags=");
+            put_hex(a3);
+            port_puts(" ret=");
+            put_hex(r->rax);
+            port_puts("\n");
+        }
         return;
 
     case LX_SYS_memfd_create:
@@ -1719,12 +2145,26 @@ void lx_syscall_do(LxRegs *r)
         return;
 
     case LX_SYS_sched_getaffinity:
-        if (a2 < 8ull || lx_user_ok(a1, 8ull, C6OS_PROT_W) == 0) {
+        /* sched_getaffinity(pid, cpusetsize, mask)！注意参数顺序：a1 是
+         * **长度**、a2 才是 mask 指针。以前写成 a1=mask/a2=size，Chrome 每次
+         * 调都是 EINVAL，它于是认为可用 CPU 数未知/为 0 —— 线程池
+         * (ThreadPoolInstance) 直接不工作，renderer 子线程连不上，
+         * 15s 后 ChildThreadImpl::EnsureConnected() 失败退出（single-process
+         * 下表现为 chrome 干净退出 rc=0 但 --dump-dom 什么也没输出）。 */
+        if (a1 < 8ull || lx_user_ok(a2, 8ull, C6OS_PROT_W) == 0) {
             r->rax = neg(LX_EINVAL);
             return;
         }
-        *(u64 *)a1 = 1ull;                 /* 单 CPU */
+        *(u64 *)a2 = 1ull;                 /* 单 CPU */
         r->rax = 8ull;
+        return;
+    case LX_SYS_sched_setaffinity:
+        /* sched_setaffinity(pid, cpusetsize, mask)：单 CPU 下直接成功。 */
+        if (a1 != 0ull && a1 < 8ull) {
+            r->rax = neg(LX_EINVAL);
+            return;
+        }
+        r->rax = 0ull;
         return;
 
     /* ---- M19：busybox applet 矩阵暴露的 syscall 缺口 ---- */
@@ -1871,14 +2311,21 @@ void lx_syscall_do(LxRegs *r)
 }
 
 /* 系统调用出口：所有处理完（含阻塞返回）之后统一让出一次 CPU。 */
+/* 一次性诊断：记录失败的系统调用（只看前 30 条），用于定位 busybox
+ * `&` 后台任务建立阶段到底哪一步失败。 */
+static u32 g_fail_log;
+
 void lx_syscall(LxRegs *r)
 {
     LxProc *p = lx_cur_proc();
+    u64 nr0 = r->rax;
+
 
     if (lx_tty_enabled() != 0u) {
         (void)lx_tty_pump();             /* 串口是轮询的：系统调用就是我们的"中断" */
     }
     lx_syscall_do(r);
+    (void)g_fail_log;
     /* L6：系统调用返回前投递挂起的信号（把 iret 帧改成"进 handler"）。
      * 系统调用帧就是完整 LxFrame（LxRegs 是它的第一个成员）。 */
     if (p != (LxProc *)0) {

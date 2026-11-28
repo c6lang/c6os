@@ -12,7 +12,10 @@
  * （M9-3）。后端目前只有 romfs（只读）；ramfs 见 docs/todo.md M9-1。 */
 
 #define OS_MAX_MOUNTS  8
-#define OS_MAX_FILES   32
+/* 96 太小：Chrome 一个 browser 进程同时开着的 profile/cache/leveldb/shm
+ * 文件轻松过百，VFS 句柄表一满 open(O_CREAT) 就回 ENOMEM，Chrome 报
+ * "Creating shared memory in /tmp/... failed: Out of memory" 然后 CHECK 崩。 */
+#define OS_MAX_FILES   1024
 #define OS_FS_TYPE_MAX 8
 
 
@@ -105,6 +108,8 @@ int ramfs_truncate(OsMount *m, const char *rel, u32 size);
 int ramfs_statfs(OsMount *m, LosFsStatFs *st);
 
 extern OsMount g_os_mounts[OS_MAX_MOUNTS];
-extern OsFile  g_os_files[OS_MAX_FILES];
+/* 文件句柄表改成运行时堆分配（1024 × sizeof(OsFile) 内联会把内核镜像
+ * 顶过 0xA0000 的 VGA/BIOS hole）。用之前由 os_vfs_file_alloc 懒初始化。 */
+extern OsFile *g_os_files;
 
 #endif

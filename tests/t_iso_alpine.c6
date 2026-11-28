@@ -126,16 +126,103 @@ static const char kScript[] =
  * 验收脚本再用 QEMU screendump 看 VBE 面板。 */
 static const char kScript[] =
     "export XDG_RUNTIME_DIR=/tmp; "
-    "rm -rf /tmp/c6chrome-dump /tmp/c6chrome-profile; "
+    "rm -rf /tmp/chrome; "
     "echo chrome-version-start; "
     "/usr/lib/chromium/chromium --version; "
     "echo chrome-version-done; "
-    "echo chrome-display-start; "
-    "/usr/bin/c6chrome-display --chrome=/usr/lib/chromium/chromium "
-    "--url='data:text/html,%3Cbody%20style%3D%22background%3A%23ff0000%22%3Ehello%3C/body%3E' "
-    "--fb=/dev/fb0 --frames=1; "
-    "echo chrome-display-done; "
+    "echo tsig-start; "
+    "/usr/bin/tsig; echo tsig-rc=$?; "
+    "echo tthr-start; "
+    "/usr/bin/tthr; echo tthr-rc=$?; "
+    "rm -rf /tmp/sp; "
+    "echo sp-mkdir-rc=$(mkdir /tmp/sp 2>&1; echo $?); "
+    "echo sp-ls=$(ls -ld /tmp/sp 2>&1); "
+    "echo sp-testw=$(test -w /tmp/sp && echo W || echo NOW); "
+    "echo sp-touch-rc=$(touch /tmp/sp/x 2>&1; echo $?); "
+    "echo sp-chmod-rc=$(chmod 700 /tmp/sp 2>&1; echo $?); "
+    "echo sp-statw=$(stat -c %a /tmp/sp 2>&1); "
+    "echo tdev-start; "
+    "/usr/bin/tdev; echo tdev-rc=$?; "
+    "echo tfutex-start; "
+    "/usr/bin/tfutex; echo tfutex-rc=$?; "
+    "echo '<html><body><h1>hi</h1></body></html>' > /tmp/hi.html; "
+    "echo chrome-sp-start; "
+    "timeout 90 /usr/lib/chromium/chromium --headless=new --no-sandbox --single-process --disable-gpu "
+    "--ozone-platform=headless --disable-dev-shm-usage --disable-breakpad --no-first-run "
+    "--no-default-browser-check --user-data-dir=/tmp/sp --enable-logging=stderr --v=1 "
+    "--virtual-time-budget=3000 --dump-dom \"file:///tmp/hi.html\"; "
+    "echo chrome-sp-rc=$?; "
+    "echo chrome-headless-start; "
+    "timeout 60 /usr/lib/chromium/chromium --headless=new --no-sandbox --disable-gpu --ozone-platform=headless --in-process-gpu --no-zygote "
+    "--disable-dev-shm-usage --disable-breakpad --disable-crash-reporter --no-first-run --no-default-browser-check "
+    "--user-data-dir=/tmp/chrome --disk-cache-dir=/tmp/chrome/cache --enable-logging=stderr --v=0 "
+    "--virtual-time-budget=3000 --dump-dom \"data:text/html,<h1>hi</h1>\"; "
+    "echo chrome-headless-rc=$?; "
+    "echo mreuse-start; "
+    "/usr/bin/mreuse; echo mreuse-rc=$?; "
+    "echo mstress-start; "
+    "/usr/bin/mstress; echo mstress-rc=$?; "
+    "echo mkdir-default-rc=$(mkdir -p /tmp/chrome/Default 2>&1; echo $?); "
+    "echo nested-mkdir=$(mkdir /tmp/z1 2>&1 && mkdir /tmp/z1/z2 2>&1; echo $?); "
+    "echo dd-mkdir=$(mkdir /tmp/chrome/Default 2>&1; echo $?); "
+    "echo dd-touch=$(touch /tmp/chrome/.org.chromium.Chromium.abc123 2>&1; echo $?); "
+    "echo dd-rm=$(rm -f /tmp/chrome/.org.chromium.Chromium.abc123 2>&1; echo $?); "
+    "echo dd-ls=$(ls -l /tmp/chrome 2>&1 | head -4); "
+    "echo nested-ls=$(ls -l /tmp/z1 2>&1 | head -3); "
+    "echo singleton-listing-start; "
+    "ls -l /tmp/chrome/ 2>&1 | head -8; "
+    "echo singleton-listing-end; "
     "echo chrome-done";
+#elif defined(C6OS_G5)
+/* G5（C3）：c6wl 先行，Chrome 以 --ozone-platform=wayland 连上去显示到 fb0。
+ * 标记契约与 tools/check-linuxabi-g5.sh 对齐：
+ *   g5-ready            —— Chrome 起来并稳定 10s 后（脚本开始 screendump）
+ *   g5-rss=<KB>         —— 每 10s 一次，长稳脚本用
+ *   g5-done             —— Chrome 退出（提前退出会被判失败）
+ * 测试页：红底 + keydown 改绿，供 ppm_check 的区域色/差分断言。 */
+static const char kScript[] =
+    "export XDG_RUNTIME_DIR=/run/user/0; "
+    "mkdir -p /run/user/0 /dev/shm; chmod 700 /run/user/0; "
+    "rm -rf /tmp/chrome; "
+    "echo g5-compositor-start; "
+    "/usr/bin/g5spawn; echo g5spawn-rc=$?; "
+    "echo g5-done";
+#elif defined(C6OS_ALPINE_PROCFMT)
+/* G5 排查：把 /proc 原文原样 dump 到串口，交给 tests/proc_format_check.py
+ * 按 Linux 真实格式逐字段断言。Chrome 启动早期会严格解析这些文件，
+ * 字段缺失/顺序错/十六进制没补零都可能让解析器 CHECK 崩。 */
+static const char kScript[] =
+    "echo procfmt-alive; "
+    "echo @@PROC-MAPS-BEGIN@@; cat /proc/self/maps; echo @@PROC-MAPS-END@@; "
+    "echo @@PROC-STATUS-BEGIN@@; cat /proc/self/status; echo @@PROC-STATUS-END@@; "
+    "echo @@PROC-STAT-BEGIN@@; cat /proc/self/stat; echo @@PROC-STAT-END@@; "
+    "echo @@PROC-COMM-BEGIN@@; cat /proc/self/comm; echo @@PROC-COMM-END@@; "
+    "echo @@PROC-CMDLINE-BEGIN@@; od -An -tx1 /proc/self/cmdline; "
+    "echo @@PROC-CMDLINE-END@@; "
+    "echo @@PROC-AUXV-BEGIN@@; od -An -tx1 /proc/self/auxv; "
+    "echo @@PROC-AUXV-END@@; "
+    "echo @@PROC-SMAPS-BEGIN@@; cat /proc/self/smaps; echo @@PROC-SMAPS-END@@; "
+    "echo @@PROC-CPUINFO-BEGIN@@; cat /proc/cpuinfo; echo @@PROC-CPUINFO-END@@; "
+    "echo @@PROC-MEMINFO-BEGIN@@; cat /proc/meminfo; echo @@PROC-MEMINFO-END@@; "
+    "echo @@PROC-VERSION-BEGIN@@; cat /proc/version; echo @@PROC-VERSION-END@@; "
+    "echo @@PROC-TASKDIR-BEGIN@@; ls /proc/$$/task; "
+    "echo @@PROC-TASKDIR-END@@; "
+    "echo @@PROC-TASKDETAIL-BEGIN@@; "
+    "for t in /proc/$$/task/*; do echo TASKID:$t; cat $t/comm; cat $t/stat; "
+    "cat $t/status; done; "
+    "echo @@PROC-TASKDETAIL-END@@; "
+    "echo @@PROC-FDDIR-BEGIN@@; ls -l /proc/$$/fd; echo @@PROC-FDDIR-END@@; "
+    "echo @@PROC-FDLINK-BEGIN@@; "
+    "for f in 0 1 2; do echo FDLINK:/proc/$$/fd/$f; "
+    "readlink /proc/$$/fd/$f; done; "
+    "echo @@PROC-FDLINK-END@@; "
+    "echo @@PROC-SYSKERNEL-BEGIN@@; "
+    "cat /proc/sys/kernel/randomize_va_space; "
+    "cat /proc/sys/kernel/pid_max; "
+    "cat /proc/sys/kernel/threads-max; "
+    "cat /proc/sys/kernel/ns_last_pid; "
+    "echo @@PROC-SYSKERNEL-END@@; "
+    "echo procfmt-done";
 #else
 /* 交给 Alpine /bin/sh 的脚本，作为 `sh -c` 的第三个 argv。
  *

@@ -1363,6 +1363,9 @@ int fatfs_mkdir(OsMount *m, const char *rel)
     if (m == (OsMount *)0 || rel == (const char *)0) {
         return 0 - OS_E_INVAL;
     }
+    if (rel[0] == '\0') {
+        return 0 - OS_E_EXIST;             /* 挂载点本身已存在（Linux 语义） */
+    }
     v = (FatVol *)m->priv;
     return fat_add_dent_(v, rel, (u32)FAT_ATTR_DIR, &clus, &dir, &slot);
 }

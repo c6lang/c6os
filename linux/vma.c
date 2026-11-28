@@ -23,6 +23,12 @@ static void vma_on_as_free(u64 as);
 
 void lx_vma_init(void)
 {
+    /* AS 释放回调必须**无条件**注册。lx_vma_init 是在 lx_exec_build 之后
+     * 才被 lx_proc_init 调到的，那时 ent_get 已经把 g_ent 懒分配好了；早退
+     * 会把注册一起跳过，AS 真正拆掉时 VMA 账目就还不掉。PML4 物理地址被
+     * 下一个 AS 复用后，lx_vma_copy 会撞上这些陈旧条目并返回 -1，fork 变成
+     * ENOMEM（sh 打 can't fork 后以 2 退出，F 段反复 fork 到六十来条就断）。 */
+    port_as_set_free_hook(vma_on_as_free);
     if (g_ent != (VmaEnt *)0) {
         return;
     }
@@ -67,6 +73,13 @@ static VmaEnt *ent_get(u64 as, int create)
     g_ent[g_n].head = (LxVma *)0;
     g_n++;
     return &g_ent[g_n - 1ull];
+}
+
+LxVma *lx_vma_first(u64 as)
+{
+    VmaEnt *e = ent_get(as, 0);
+
+    return (e == (VmaEnt *)0) ? (LxVma *)0 : e->head;
 }
 
 LxVma *lx_vma_find(u64 as, u64 va)
@@ -139,9 +152,20 @@ int lx_vma_fault(u64 as, u64 va)
     LxVma *v = lx_vma_find(as, va);
 
     if (v != (LxVma *)0) {
-        if ((v->flags & LX_VM_LAZY) == 0u) {
-            return 0;                     /* 页本该在：真异常，交给信号 */
+        /* PROT_NONE（mprotect 过的 guard page / mmap(PROT_NONE) 预留）：任何
+         * 访问都必须 SIGSEGV。不能在这里补一页 prot=0 的"零页"——那会变成
+         * present 页，第二次写访问走 COW 路径反而变成可写，guard 就失效了。 */
+        if (v->prot == 0u) {
+            return 0;
         }
+        if ((v->flags & LX_VM_LAZY) == 0u &&
+            (v->flags & LX_VM_FILE) != 0u) {
+            return 0;                     /* 文件映射的页本该在：真异常 */
+        }
+        /* 匿名/堆/栈 VMA：非 present 就是按需补页。栈 VMA 建的时候是
+         * ANON|STACK（flags=5，没有 LAZY），以前这里一律 return 0，于是
+         * Chrome 多进程里 renderer 写栈上还没碰过的页就吃 SIGSEGV
+         * （exc vec=14 err=6 cr2=0x7ffffffdd000，cr2 明明在 VMA 里）。 */
         return (port_as_map_zero(as, pg, v->prot) == 0) ? 1 : 0;
     }
     v = stack_growable(as, va);
@@ -245,6 +269,49 @@ int lx_vma_add(u64 as, u64 start, u64 end, u32 prot, u32 flags, u64 off)
     return 0;
 }
 
+/* fork：子进程拿到一份和父进程完全一样的 VMA 链。页表由 port_as_copy 复制，
+ * 但 VMA 是 linux/ 层的记账，必须自己深拷贝 —— 漏了它，子进程的第一次缺页
+ * 就会因为"地址没有 VMA"而变成 SIGSEGV（Chrome zygote → renderer 正是这样）。 */
+int lx_vma_copy(u64 dst_as, u64 src_as)
+{
+    VmaEnt *se;
+    VmaEnt *de;
+    LxVma *c;
+    LxVma *prev = (LxVma *)0;
+
+    if (dst_as == src_as) {
+        return 0;                          /* 线程共享同一 AS：不用复制 */
+    }
+    de = ent_get(dst_as, 1);
+    if (de == (VmaEnt *)0) {
+        return -1;
+    }
+    if (de->head != (LxVma *)0) {
+        return -1;                         /* 目标已有记账：不是新 AS */
+    }
+    se = ent_get(src_as, 0);
+    if (se == (VmaEnt *)0) {
+        return 0;                          /* 源没有 VMA：空链 */
+    }
+    for (c = se->head; c != (LxVma *)0; c = c->next) {
+        LxVma *n = (LxVma *)port_kmalloc((u64)sizeof(LxVma));
+
+        if (n == (LxVma *)0) {
+            lx_vma_free_all(dst_as);
+            return -1;
+        }
+        *n = *c;
+        n->next = (LxVma *)0;
+        if (prev != (LxVma *)0) {
+            prev->next = n;
+        } else {
+            de->head = n;
+        }
+        prev = n;
+    }
+    return 0;
+}
+
 void lx_vma_remove(u64 as, u64 start, u64 end)
 {
     VmaEnt *e = ent_get(as, 0);
@@ -335,43 +402,53 @@ int lx_vma_protect(u64 as, u64 start, u64 end, u32 prot)
         }
         found = 1;
         if (cur->start < start) {
+            /* [cur->start, start) 保留旧权限；[start, end) 改成新权限；
+             * [end, cur->end) 如果还有，必须恢复成**旧**权限。 */
+            u32 oldprot = cur->prot;
             LxVma *tail = (LxVma *)port_kmalloc((u64)sizeof(LxVma));
+            LxVma *r = (LxVma *)0;
 
-            if (tail != (LxVma *)0) {
-                *tail = *cur;
-                tail->start = start;
-                tail->prot = prot;
-                tail->next = nx;
-                cur->end = start;
-                cur->next = tail;
-                if (end < tail->end) {           /* 洞再切一刀 */
-                    LxVma *r = (LxVma *)port_kmalloc((u64)sizeof(LxVma));
-
-                    if (r != (LxVma *)0) {
-                        *r = *tail;
-                        r->start = end;
-                        r->prot = tail->prot;
-                        r->next = nx;
-                        tail->prot = prot;
-                        tail->end = end;
-                        tail->next = r;
-                    }
-                }
-                cur = tail->next;
-            } else {
-                cur = nx;
+            if (tail == (LxVma *)0) {
+                return -1;                  /* ENOMEM：链保持原样 */
             }
+            if (end < cur->end) {           /* 洞再切一刀 */
+                r = (LxVma *)port_kmalloc((u64)sizeof(LxVma));
+                if (r == (LxVma *)0) {
+                    port_kfree(tail);
+                    return -1;
+                }
+            }
+            *tail = *cur;
+            tail->start = start;
+            tail->file_off = cur->file_off + (start - cur->start);
+            tail->prot = prot;
+            tail->next = nx;
+            cur->end = start;
+            cur->next = tail;
+            if (r != (LxVma *)0) {
+                *r = *tail;
+                r->start = end;
+                r->file_off = tail->file_off + (end - start);
+                r->prot = oldprot;          /* 曾经的 bug：这里复制成了新 prot */
+                r->next = nx;
+                tail->prot = prot;
+                tail->end = end;
+                tail->next = r;
+            }
+            cur = tail->next;
         } else if (cur->end > end) {             /* 砍尾部 */
             LxVma *r = (LxVma *)port_kmalloc((u64)sizeof(LxVma));
 
-            if (r != (LxVma *)0) {
-                *r = *cur;
-                r->start = end;
-                r->next = nx;
-                cur->end = end;
-                cur->prot = prot;
-                cur->next = r;
+            if (r == (LxVma *)0) {
+                return -1;
             }
+            *r = *cur;
+            r->start = end;
+            r->file_off = cur->file_off + (end - cur->start);
+            r->next = nx;
+            cur->end = end;
+            cur->prot = prot;
+            cur->next = r;
             cur = nx;
         } else {                                 /* 整段在区间内 */
             cur->prot = prot;
@@ -381,44 +458,205 @@ int lx_vma_protect(u64 as, u64 start, u64 end, u32 prot)
     return (found != 0) ? 0 : -1;
 }
 
+/* 十六进制输出（width 是**最少**位数：Linux 的 %08lx 会零填充）。 */
+static u32 vhex_(char *buf, u32 o, u32 cap, u64 v, u32 width)
+{
+    static const char hx[] = "0123456789abcdef";
+    u32 digits = 1u;
+    u32 i;
+    u64 t = v;
+
+    while (t >= 16ull) {
+        t >>= 4;
+        digits++;
+    }
+    if (digits < width) {
+        digits = width;
+    }
+    for (i = 0u; i < digits && o < cap; i++) {
+        buf[o++] = hx[(v >> (u32)((digits - 1u - i) * 4u)) & 0xfu];
+    }
+    return o;
+}
+
+static u32 vcat_(char *buf, u32 o, u32 cap, const char *s)
+{
+    while (*s != '\0' && o < cap) {
+        buf[o++] = *s++;
+    }
+    return o;
+}
+
+static u32 vnum_(char *buf, u32 o, u32 cap, u64 v)
+{
+    char tmp[24];
+    u32 n = 0u;
+
+    if (v == 0ull) {
+        if (o < cap) { buf[o++] = '0'; }
+        return o;
+    }
+    while (v != 0ull) {
+        tmp[n++] = (char)('0' + (u32)(v % 10ull));
+        v /= 10ull;
+    }
+    while (n > 0u && o < cap) {
+        buf[o++] = tmp[--n];
+    }
+    return o;
+}
+
+/* 一行 maps 头：起始-结束 权限 offset dev inode（路径按 proc(5) 允许省略）。
+ * Linux 的格式串是 "%08lx-%08lx %4s %08lx %02x:%02x %lu %s\n" —— 之前这里
+ * 把 dev 打在了 offset 的位置、inode 又当成 dev，ProcMapsIterator 直接解析
+ * 错位（Chrome 启动早期会读它）。 */
+static u32 vma_hdr_(const LxVma *c, char *buf, u32 o, u32 cap)
+{
+    u64 off = ((c->flags & LX_VM_FILE) != 0u) ? c->file_off : 0ull;
+
+    o = vhex_(buf, o, cap, c->start, 16u);
+    if (o < cap) { buf[o++] = '-'; }
+    o = vhex_(buf, o, cap, c->end, 16u);
+    if (o < cap) { buf[o++] = ' '; }
+    if (o < cap) { buf[o++] = (c->prot & 1u) ? 'r' : '-'; }
+    if (o < cap) { buf[o++] = (c->prot & 2u) ? 'w' : '-'; }
+    if (o < cap) { buf[o++] = (c->prot & 4u) ? 'x' : '-'; }
+    if (o < cap) { buf[o++] = ((c->flags & LX_VM_SHARED) != 0u) ? 's' : 'p'; }
+    if (o < cap) { buf[o++] = ' '; }
+    o = vhex_(buf, o, cap, off, 8u);
+    /* inode 后面必须有空格：crashpad 的 memory_map.cc 用 GetDelim(' ') 取
+     * inode，紧接着 GetDelim('\n') 取路径，少了这个空格它会一路读到下一行，
+     * StringToNumber("0\n7fff...-...") 失败 → "format error" → 整个 minidump
+     * 放弃。真实 Linux 的 "…%02x:%02x %lu %s\n" 在空路径下就是 "0 \n"。 */
+    o = vcat_(buf, o, cap, " 00:00 0 ");
+    /* Linux 给特殊匿名段起名字：主线程栈是 "[stack]"，brk 区是 "[heap]"。
+     * 少了 [stack] 时 Crashpad 的 ProcessReaderLinux 报 "no stack mapping"，
+     * minidump 里没有栈 → 崩溃报告不可用。 */
+    if ((c->flags & LX_VM_STACK) != 0u) {
+        o = vcat_(buf, o, cap, "[stack]");
+    } else if ((c->flags & LX_VM_HEAP) != 0u) {
+        o = vcat_(buf, o, cap, "[heap]");
+    }
+    if (o < cap) { buf[o++] = '\n'; }
+    return o;
+}
+
 u32 lx_vma_maps(u64 as, char *buf, u32 cap)
 {
     VmaEnt *e = ent_get(as, 0);
     LxVma *c;
     u32 o = 0u;
-    static const char hx[] = "0123456789abcdef";
-    u32 i;
 
     if (e == (VmaEnt *)0) return 0u;
     for (c = e->head; c != (LxVma *)0; c = c->next) {
-        u64 vals[2] = { c->start, c->end };
-        u32 vi;
-        for (vi = 0; vi < 2u; vi++) {
-            for (i = 0u; i < 16u && o < cap; i++) {
-                buf[o++] = hx[(vals[vi] >> (u32)((15u - i) * 4u)) & 0xFu];
-            }
-            if (vi == 0u && o < cap) buf[o++] = '-';
+        if (o + 48u >= cap) {
+            break;                     /* 保证整行落盘，不写半行 */
         }
-        if (o + 6u < cap) {
-            buf[o++] = ' ';
-            buf[o++] = (c->prot & 1u) ? 'r' : '-';
-            buf[o++] = (c->prot & 2u) ? 'w' : '-';
-            buf[o++] = (c->prot & 4u) ? 'x' : '-';
-            buf[o++] = (c->flags & LX_VM_SHARED) ? 's' : 'p';
-            buf[o++] = ' ';
+        o = vma_hdr_(c, buf, o, cap);
+    }
+    if (o < cap) buf[o] = '\0';
+    return o;
+}
+
+/* /proc/self/status 的 Vm* 统计（字节）。power-of-two 近似：Rss 用映射长度，
+ * 本内核还没有按 VMA 统计驻留页的账本。 */
+void lx_vma_account(u64 as, u64 *vmsize, u64 *vmdata, u64 *vmstk,
+                    u64 *vmexe, u64 *vmlib)
+{
+    VmaEnt *e = ent_get(as, 0);
+    LxVma *c;
+    u64 sz = 0ull;
+    u64 data = 0ull;
+    u64 stk = 0ull;
+    u64 exe = 0ull;
+    u64 lib = 0ull;
+
+    if (vmsize != (u64 *)0) { *vmsize = 0ull; }
+    if (vmdata != (u64 *)0) { *vmdata = 0ull; }
+    if (vmstk != (u64 *)0) { *vmstk = 0ull; }
+    if (vmexe != (u64 *)0) { *vmexe = 0ull; }
+    if (vmlib != (u64 *)0) { *vmlib = 0ull; }
+    if (e == (VmaEnt *)0) {
+        return;
+    }
+    for (c = e->head; c != (LxVma *)0; c = c->next) {
+        u64 len = c->end - c->start;
+
+        sz += len;
+        if ((c->flags & LX_VM_STACK) != 0u) {
+            stk += len;
         }
-        if (o + 7u < cap) {
-            buf[o++] = '0'; buf[o++] = '0'; buf[o++] = ':';
-            buf[o++] = '0'; buf[o++] = '0'; buf[o++] = ' ';
+        if ((c->prot & 4u) != 0u) {
+            exe += len;
         }
-        if (o + 3u < cap) {
-            buf[o++] = '0'; buf[o++] = ' '; buf[o++] = ' ';
+        if ((c->flags & LX_VM_FILE) != 0u) {
+            lib += len;
         }
-        {
-            const char *tag = (c->flags & LX_VM_FILE) ? "/file" : "[anon]";
-            while (*tag != '\0' && o + 1u < cap) buf[o++] = *tag++;
+        if ((c->prot & 2u) != 0u && (c->flags & LX_VM_STACK) == 0u) {
+            data += len;
         }
-        if (o + 1u < cap) buf[o++] = '\n';
+    }
+    if (vmsize != (u64 *)0) { *vmsize = sz; }
+    if (vmdata != (u64 *)0) { *vmdata = data; }
+    if (vmstk != (u64 *)0) { *vmstk = stk; }
+    if (vmexe != (u64 *)0) { *vmexe = exe; }
+    if (vmlib != (u64 *)0) { *vmlib = lib; }
+}
+
+/* /proc/self/smaps：每个 VMA 一段，头行与 maps 相同，后跟 Linux 的统计字段。
+ * 值都是"按映射长度"的近似值（没有逐页驻留账本），字段名/顺序/单位对齐
+ * proc(5)——解析器（含 Chrome 的 SmapsParser）按字段名取值，不会因为数值
+ * 近似而崩。 */
+u32 lx_vma_smaps(u64 as, char *buf, u32 cap)
+{
+    VmaEnt *e = ent_get(as, 0);
+    LxVma *c;
+    u32 o = 0u;
+
+    if (e == (VmaEnt *)0) return 0u;
+    for (c = e->head; c != (LxVma *)0; c = c->next) {
+        u64 kb = (c->end - c->start + 1023ull) / 1024ull;
+        u64 anon = ((c->flags & LX_VM_FILE) == 0u) ? kb : 0ull;
+        u64 flags = 0ull;
+        const char *vmf;
+
+        if (o + 900u >= cap) {
+            break;
+        }
+        o = vma_hdr_(c, buf, o, cap);
+        o = vcat_(buf, o, cap, "Size:");
+        o = vnum_(buf, o, cap, kb);
+        o = vcat_(buf, o, cap, " kB\nKernelPageSize:        4 kB\n"
+                                 "MMUPageSize:           4 kB\nRss:");
+        o = vnum_(buf, o, cap, kb);
+        o = vcat_(buf, o, cap, " kB\nPss:");
+        o = vnum_(buf, o, cap, kb);
+        o = vcat_(buf, o, cap,
+                  " kB\nPss_Dirty:             0 kB\n"
+                  "Shared_Clean:          0 kB\nShared_Dirty:          0 kB\n"
+                  "Private_Clean:         0 kB\nPrivate_Dirty:");
+        o = vnum_(buf, o, cap, kb);
+        o = vcat_(buf, o, cap, " kB\nReferenced:");
+        o = vnum_(buf, o, cap, kb);
+        o = vcat_(buf, o, cap, " kB\nAnonymous:");
+        o = vnum_(buf, o, cap, anon);
+        o = vcat_(buf, o, cap,
+                  " kB\nLazyFree:              0 kB\n"
+                  "AnonHugePages:         0 kB\nShmemPmdMapped:        0 kB\n"
+                  "FilePmdMapped:         0 kB\nShared_Hugetlb:        0 kB\n"
+                  "Private_Hugetlb:       0 kB\nSwap:                  0 kB\n"
+                  "SwapPss:               0 kB\nLocked:                0 kB\n"
+                  "THPeligible:           0\nProtectionKey:         0\n"
+                  "VmFlags: ");
+        if ((c->prot & 1u) != 0u) { o = vcat_(buf, o, cap, "rd "); }
+        if ((c->prot & 2u) != 0u) { o = vcat_(buf, o, cap, "wr "); }
+        if ((c->prot & 4u) != 0u) { o = vcat_(buf, o, cap, "ex "); }
+        if ((c->flags & LX_VM_SHARED) != 0u) { o = vcat_(buf, o, cap, "sh "); }
+        if ((c->flags & LX_VM_LAZY) != 0u) { flags |= 1ull; }
+        (void)flags;
+        vmf = "mr mw me";
+        o = vcat_(buf, o, cap, vmf);
+        if (o < cap) { buf[o++] = '\n'; }
     }
     if (o < cap) buf[o] = '\0';
     return o;

@@ -151,6 +151,7 @@
 #define LX_CLONE_FS              0x00000200ull
 #define LX_CLONE_FILES           0x00000400ull
 #define LX_CLONE_SIGHAND         0x00000800ull
+#define LX_CLONE_VFORK           0x00004000ull
 #define LX_CLONE_THREAD          0x00010000ull
 #define LX_CLONE_SETTLS          0x00080000ull
 #define LX_CLONE_PARENT_SETTID   0x00100000ull
@@ -162,9 +163,12 @@
 #define LX_SYS_madvise       28
 #define LX_SYS_prctl        157
 #define LX_SYS_sched_getaffinity 204
+#define LX_SYS_sched_setaffinity 203
 #define LX_SYS_rt_sigreturn   15
 #define LX_SYS_kill           62
 #define LX_SYS_tgkill         234
+#define LX_SYS_capget        125
+#define LX_SYS_capset        126
 #define LX_SYS_futex         202
 
 /* 信号编号（x86-64 Linux 原值） */
@@ -318,6 +322,7 @@
 #define LX_SYS_fchdir       81
 #define LX_SYS_readlink     89
 #define LX_SYS_faccessat    269
+#define LX_SYS_faccessat2   439     /* 同 faccessat，多一个 flags 参数 */
 #define LX_SYS_accept4      288
 #define LX_SOCK_CLOEXEC     0x80000u
 #define LX_SOCK_NONBLOCK    0x800u
@@ -383,6 +388,7 @@
 #define LX_ESRCH   3
 #define LX_E2BIG   7
 #define LX_EINTR   4
+#define LX_ETIMEDOUT 110
 #define LX_ENOTDIR 20
 #define LX_ENAMETOOLONG 36
 #define LX_EISDIR  21
