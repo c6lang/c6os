@@ -655,6 +655,13 @@ _vec_level1:
     movi    a10, 0xFFFF
     wsr     a10, windowstart
     isync
+    /* §2327 ★★★★★ **突破：rotw 之前把 WINDOWSTART 设成全 1。**
+     * 硬件认为 16 个窗口全部"活着"⇒ 没有可分配的窗口 ⇒ `rotw` 不触发
+     * 窗口溢出 ⇒ **完全不需要 `[sp-12]` 帧链**。
+     * 真板：297 → 371 行、tick 36 → 87、崩溃从内存踩踏变成未处理中断。 */
+    movi    a10, 0xFFFF
+    wsr     a10, windowstart
+    isync
     addi    a1, a1, 256          /* **sp 上移到帧外**，spill 槽落空闲栈 */
     /* §2318 试过把 a9/a13/a0 都指到帧外空闲区，实测无变化(仍是 297 行)，已回退。 */
     and     a12, a12, a12
