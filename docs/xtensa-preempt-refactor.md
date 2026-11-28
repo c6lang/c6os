@@ -1542,3 +1542,48 @@ interrupt = 0x00018000   → **CPU 中断 15 和 16 处于 pending！**
 ★ 完整定位  EXCCAUSE=9 = CPU 中断 16（级别 2）→ _vec_lvl2 自旋
 下一修法    windowless 处理器 + `wsr intclear` 清 CPU 级 pending
 ```
+
+## 四十四、§2341-§2342 windowless 处理器 + intclear 也未成功
+
+**按 §2340 的定位，实现了"彻底 windowless"的处理器
+（`wsr a0, excsave1` 引导 → `wsr intclear` → `rfwu`，不碰栈、不用 entry）：**
+
+| 版本 | 行数 | 问题 |
+|---|---|---|
+| `intclear = 0xFF` | 199 | **把定时器（CPU int 0）也清了，tick 停住** |
+| `intclear = 0x10000`（只清 int16） | 157 | 更差 |
+| 回退（纯 §2327） | 297~371 | 最优 |
+
+**⇒ `wsr intclear` 这条路走不通。**
+
+**可能的解释：**
+- CPU 级的 pending 不是靠 `intclear` 清的（Xtensa 的 `intclear` 语义可能是
+  "屏蔽本次、直到重新 intenable"，而不是清 pending）；
+- 或者清掉 int16 的 pending 让某个外设永远卡在 pending 状态，
+  反而破坏了它的正常流程。
+
+### 本次会话（第 163 轮）最终状态
+
+**★ 完整诊断链（这是最大的价值）：**
+
+```
+EXCCAUSE=9
+  ← CPU 中断 16（级别 2，0x600C4040=2）处于 pending（interrupt=0x18000）
+  ← 落进 _vec_lvl2 → _vec_lvl_common
+  ← 那里是"闪背光 N 下后 j 4b 自旋"的调试处理器
+```
+
+**而 WiFi MAC 本身在 CPU 中断 0 / level 1（`_vec_level1`，一直是通的，
+`rx=8` 为证）—— 所以这个 level-2 中断与 WiFi 无关，
+很可能是某个外设（外设 1~15 都映射到 CPU 中断 16）。**
+
+**⇒ 要修它，需要先查清"是哪个外设"在触发 CPU 中断 16
+（读 `0x600C2000 + n*4` 找映射到 16 的那个 n，再看它的状态寄存器），
+而不是继续在向量处理器上打补丁。**
+
+```
+稳定基线   S3_NO_PREEMPT=1 → 1267 行、m f auth=0、工作区干净
+抢占最优   去掉开关 + WINDOWSTART=0xFFFF → 297~371 行、tick 36~87
+完整诊断   EXCCAUSE=9 = CPU 中断 16(级别2) → _vec_lvl2 自旋
+下一目标   查清哪个外设触发 CPU 中断 16
+```
