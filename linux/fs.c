@@ -4,6 +4,20 @@
 #include "c6os/linux_proc.h"
 #include "c6os/linux_dev.h"
 #include "c6os/linux_vma.h"
+#if !C6OS_VFS
+/* 没有 VFS 的 personality 里 os_str_cpy 不存在，但 shm 段命名还要用它：
+ * 给一个等价的最小实现（截断 + 补 NUL），避免 G0 这类构建编不过。 */
+static void os_str_cpy(char *d, const char *s, u32 cap)
+{
+    u32 i = 0u;
+
+    while (i + 1u < cap && s[i] != '\0') {
+        d[i] = s[i];
+        i++;
+    }
+    d[i] = '\0';
+}
+#endif
 #if C6OS_NET
 #include "los/net.h"
 #endif
@@ -466,6 +480,8 @@ static int norm_(const char *in, char *out, u64 cap)
  * 这里补一个 linux 层的引用计数（slot 号索引）：只有最后一个引用关掉时才
  * 清 g_vpath、丢掉共享页缓存；文件关闭仍然每次都通知 VFS 层（它自己也有计数）。
  */
+#if C6OS_VFS
+/* 这层的引用计数只服务 VFS slot（vfd），没有 VFS 的 personality（G0 等）不编。 */
 static u32 *g_vref;                 /* slot -> linux 层引用数 */
 
 static u64 vmap_init_(void)
@@ -497,6 +513,18 @@ static int vref_dec_(u64 slot)
     }
     return (g_vref[slot] == 0u) ? 1 : 0;
 }
+#else
+static void vref_inc_(u64 slot)
+{
+    (void)slot;
+}
+
+static int vref_dec_(u64 slot)
+{
+    (void)slot;
+    return 1;                              /* 没有 VFS：永远当"最后一个引用" */
+}
+#endif /* C6OS_VFS */
 
 /* MAP_SHARED 的 VFS 文件页缓存：**按路径**索引。
  * 以前按 VFS slot 索引 —— slot 只在一个进程内唯一，父子进程各自 open 同一
@@ -552,6 +580,7 @@ static ShmFile *shm_file_slot_(const char *path)
 /* mmap(MAP_SHARED) 用：返回 memfd/ramfs 节点数据的页对齐物理基址。 */
 static int node_ram_grow_(u32 idx, u64 need);
 
+#if C6OS_VFS
 int lx_fs_shared_pa(u64 fd, u64 off, u64 len, u64 *out_pa, u64 *out_pages)
 {
     LxFile *f = lx_fdtab_get(lx_cur_proc() ? lx_cur_proc()->fd : (LxFdTab *)0, fd);
@@ -654,6 +683,15 @@ int lx_fs_shared_pa(u64 fd, u64 off, u64 len, u64 *out_pa, u64 *out_pages)
     *out_pages = (len + 4095ull) >> 12;
     return 0;
 }
+#else
+/* 没有 VFS 的 personality（G0 等）：MAP_SHARED 直接退化成私有拷贝，
+ * 调用方看到 -1 就走原来的逐页分配路径。 */
+int lx_fs_shared_pa(u64 fd, u64 off, u64 len, u64 *out_pa, u64 *out_pages)
+{
+    (void)fd; (void)off; (void)len; (void)out_pa; (void)out_pages;
+    return -1;
+}
+#endif /* C6OS_VFS */
 
 /* M57：节点数据统一访问 —— 运行时节点用 ram_data，固件 cpio 节点走物理映射。 */
 static const u8 *node_data_(u32 i);
@@ -3515,6 +3553,10 @@ const char *lx_fs_fd_path(u64 fd)
 {
     LxFile *f = fd_get(fd);
 
+#if !C6OS_VFS
+    (void)f;
+    return (const char *)0;              /* 没有 VFS：没有"路径"这个概念 */
+#else
     if (vpath_init_() == 0) {
         return (const char *)0;          /* 路径表没建起来：退化成无路径 */
     }
@@ -3523,6 +3565,7 @@ const char *lx_fs_fd_path(u64 fd)
         return g_vpath[(u32)f->node];
     }
     return (const char *)0;
+#endif /* C6OS_VFS */
 }
 
 u64 lx_fs_fd_size(u64 fd)

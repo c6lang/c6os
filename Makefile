@@ -1426,6 +1426,11 @@ run-x86-user: x86-user
 check-linuxabi-all:
 	@bash tools/check-linuxabi-all.sh
 
+# G 线（GUI/Chrome）单独的统一验收：G2~G8 + 宿主 G8 + S3 镜像，G1 记为既有红。
+.PHONY: check-g-line-all
+check-g-line-all:
+	@bash tools/check-g-line-all.sh
+
 # L1 验收：真跑一遍"进 ring3 → int 0x80 → 退出"通路，按输出判定。
 check-linuxabi: x86-user
 	@timeout 20 qemu-system-x86_64 -m 256M \

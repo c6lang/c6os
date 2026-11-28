@@ -312,6 +312,7 @@ u64 lx_unix_bind(u64 fd, u64 uaddr, u64 ulen)
      * int3;ud2 蹦床，也就是 G5 里 browser 的 0x65d7bf6 崩溃）。以前这里
      * 只在内存表里记名字（"不落真实 VFS"），stat 直接失败。这里先把节点
      * 建出来，mode 由随后的 chmod 收窄。 */
+#if C6OS_VFS
     if (abstract == 0u && path[0] == '/') {
         INT32 nfd = LOS_FsOpen((const CHAR *)path,
                                (UINT32)(LOS_O_CREAT | LOS_O_RDWR));
@@ -325,6 +326,11 @@ u64 lx_unix_bind(u64 fd, u64 uaddr, u64 ulen)
             port_puts(" node-fail\n");
         }
     }
+#else
+    /* 没有 VFS 的 personality（G0 等）：没有文件系统可"落节点"，只保留
+     * 内存里的路径表（unix_by_path_ 仍然能按名字找到它）。 */
+    (void)path;
+#endif
     return 0ull;
 }
 
