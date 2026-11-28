@@ -3484,3 +3484,97 @@ PASS: linuxabi-g5-in（evdev 按键 → keyprobe 收 a 整屏刷绿）
 - G1（headless dump-dom）仍旧红：退回基线也一样红（超时/OOM 两种表现），
   根因是"Chrome 把所有 .so 映射进去 + 内核页缓存钉页"合计超过 3GB 物理内存。
   和 G6 是同一个内存账本，属于下一步"惰性映射 + 缓存回收联动"的活。
+
+### D.46 **G5 输入转绿**：焦点给错了窗口 —— Chrome 有多个 toplevel，enter/按键喂给了非页面窗口
+
+D.36~D.43 一直把 G5 的输入问题记成"Chrome 内部丢键"，并用 CDP 绕路
+（D.38：pipe+single-process 崩、多进程太慢、TCP 自连接不通）。这一轮换了取证
+方式：**先证明 Chrome 到底读没读我们发的事件**，结论是它读了、也处理了，
+但事件被路由到了错误的窗口。
+
+#### D.46.1 三个取证工具（都留在树里）
+
+| 工具 | 作用 |
+| --- | --- |
+| `C6WL_CLICK_ONLY=1` | 收到按键时只发指针 enter/motion/button，**不转发键盘** —— 用来把"指针路"和"键盘路"分开看 |
+| 私有 syscall `0x2d2` | 某个 unix socket fd **本端**队列里还有多少字节 |
+| 私有 syscall `0x2d3` | `[本端队列, 对端队列, 对端 shut_wr]` —— 对端队列就是"对端还没读走的事件字节数" |
+
+对端队列实测（一次点击后）：
+
+```
+WLDBG t0   own=0 peer=3  shutdown=0     ← 事件刚发完，Chrome 侧积压 3 字节
+WLDBG t300 own=2 peer=0  shutdown=0     ← 300ms 后 Chrome 已经读空
+WLDBG t1s  own=2 peer=0  shutdown=0
+```
+
+⇒ **Chrome 的事件循环是活的，读得也很及时**。之前"按键前 EV composite 6 次、
+按键后 0 次"不能推出"Chrome 丢键"，只能推出"没有触发重绘"。
+
+#### D.46.2 Chrome 侧的协议日志：它收下了，但当成"拖拽窗口边框"
+
+Chrome 自带 libwayland 协议日志（`--enable-logging=stderr --v=1` 下按
+`WAYLAND_DEBUG` 口径打到串口）。点一次（光标 640,400，窗口 1280x800）：
+
+```
+[3838554] wl_pointer#14.enter(31, wl_surface#3, 640.00000000, 400.00000000)
+[3838558] wl_pointer#14.motion(32, 0.00000000, 640.00000000)
+[3838561]  -> wl_shm_pool#17.create_buffer(new id wl_buffer#38, 16704, 16, 15, 64, 0)
+[3838580]  -> wl_pointer#14.set_cursor(31, wl_surface#15, 1, 7)      ← 真做了光标 surface
+[3838590] wl_pointer#14.button(33, 0, 272, 1)                        ← 收到左键按下
+[3838605]  -> xdg_toplevel#19.resize(wl_seat#6, 33, 4)               ← 却去拖边框（edge=4）
+```
+
+`(640,400)` 是 1280x800 的正中间，却被判成"右下角边框" ⇒ Chrome 认为这个
+press 落在**非客户区**。原因是：`wl_pointer.enter` 指向的 `wl_surface#3` 与它
+真正路由点击的 `xdg_toplevel#19` **不是同一个窗口**。Chrome 的 Wayland 后端
+同时存在多个 toplevel（应用窗口 + 错误页/对话框等），焦点一旦落到小的那个，
+按键就全被那个窗口吃掉，页面 renderer 永远收不到 —— 这和 D.36 "按键后 0 次
+composite" 完全吻合。
+
+#### D.46.3 根因与修法
+
+旧焦点启发式（D.36 起）：`g_fullscreen_surf` → 否则"最后提交的 surface" →
+再 `surface_root()`。实测这个选择**在多次运行间都不稳定**（历史 artifact 里
+`EV kb-focus surf=` 出现过 3、14、15 三种值），取决于 Chrome 内部提交顺序。
+
+新规则：**输入焦点给"上屏面积最大"的那个 surface**（页面窗口必然铺满屏幕，
+对话框/错误页小得多），再取它的根 surface：
+
+```c
+static uint64_t g_surf_area[256];          /* composite() 里记录每个 surface 的像素面积 */
+static uint32_t input_target_surface(void) /* 取面积最大的、仍存活的 surface */
+{
+    ... return surface_root(best);
+}
+/* kb_focus_surface() 与指针点击序列都先用它选目标 */
+```
+
+同一轮还修了两个真实协议 bug（都在 `user/c6wl/c6wl.c`）：
+
+1. `xdg_toplevel.configure` 的 states 数组：`ACTIVATED` 的枚举值是 **4**，
+   以前写成 3（= `RESIZING`）。窗口永远不是"激活"状态，Aura 就不会把键盘
+   事件转给 renderer。
+2. `wl_pointer` 在 v5 起每个事件组后必须跟一条 `wl_pointer.frame`，以前完全
+   没发 —— Chromium 的 `WaylandPointer` 会把事件攒着等 frame。现在按客户端
+   bind 的 seat 版本（`g_seat_ver >= 5`）补发。
+
+#### D.46.4 验收
+
+```
+$ G5_SKIP_BUILD=1 G5_TIMEOUT=220 bash tools/check-linuxabi-g5.sh
+PASS: linuxabi-g5（Chrome Wayland 窗口 + 键盘输入改变页面）
+```
+
+- 焦点稳定落在 `surf=15`（页面窗口），不再是 3/14/15 飘；
+- 门限脚本的断言：按键后 640x400 区域内 `#00ff00` 占比 ≥ 0.35（页面
+  `keydown` → 背景改绿），实测通过；
+- 复核命令（同一镜像、同一门限）：`build/x86/artifacts/g5-20261128-222228`。
+
+#### D.46.5 顺带查清的两件事
+
+- G5 的"输入"不再需要 CDP 绕路：Wayland 这条路是通的，缺的只是焦点归属。
+- 指针点击被 Chrome 当成 `xdg_toplevel.resize` 的现象仍在（`wl_surface#3` 与
+  `xdg_toplevel#19` 不是同一个窗口）。键盘已经转绿，指针这一项记进遗留：
+  下一步让 compositor 把 enter/按键/按钮都发到同一目标 surface，并把
+  `xdg_toplevel` 的 `set_window_geometry` 对齐。
