@@ -980,7 +980,13 @@ void s3_rx_scan_mgmt(void)
                     if (ok) { naut++; }
                 }
             }
-            if (seof != 0u || nx == dd || nx == 0u) { break; }
+            /* §2509 ★★★★★ **`suc_eof` 不是"链结束"，而是"这个包的最后一个描述符"。**
+             * 上轮就是因为在这里 break，`[23]` 恒为 1。
+             * 真板实测 0x3FCC9E38 处 dw0 = 0xC01B0640：
+             *   size=1600 length=432 err_eof=0 suc_eof=1 owner=1
+             * —— 一个完全合法的描述符。所以链在 `next` 上，必须一直跟。 */
+            (void)seof;
+            if (nx == dd || nx == 0u) { break; }
             dd = nx;
         }
         g_rx_grab[23] = nad;   /* 走过的描述符数 */
@@ -2496,6 +2502,9 @@ volatile u32 g_s3_pp_txdone   = 0u;
 volatile u32 g_s3_txbit0      = 0u;   /* §2488: 发射前补设 TX 使能位次数 */
 volatile u32 g_s3_clkbits     = 0u;   /* §2492: 补设 0x600330d8 bit8/11 次数 */
 volatile u32 g_s3_chan_rc     = 0xFFFFFFFFu; /* §2498: esp_wifi_set_channel(6) 返回值 */
+volatile u32 g_s3_scan_rc     = 0xFFFFFFFFu; /* §2508: esp_wifi_scan_start 返回值 */
+volatile u32 g_s3_scan_ap     = 0xFFFFFFFFu; /* §2508: 扫到的 AP 数 */
+volatile u32 g_s3_scan_ar     = 0xFFFFFFFFu; /* §2508: esp_wifi_scan_get_ap_num 返回值 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -3266,7 +3275,21 @@ void s3_node_fix_bssid(void *p, u32 n)
 }
 #endif
 
-static u32 osi_free_heap_size(void) { return S3_WIFI_HEAP_SIZE / 2u; }
+/* §2510 ★★★★★ **不能再用"堆大小的一半"糊弄库。**
+ *
+ * 真板日志：
+ *     Init data frame dynamic rx buffer num: 0
+ *     Init static rx mgmt buffer num: 0
+ *     Init management short buffer num: 0
+ * 而配置里 `dynamic_rx_buf_num = 8`。库并不是照抄配置，
+ * 而是**根据这个槽位报告的"可用堆"来估算能分配几个**。
+ * 原来返回 `S3_WIFI_HEAP_SIZE / 2`（约 27KB），库据此算出 **0 个**，
+ * 于是 RX 只有 4 个静态缓冲，描述符链 4 个就结束（实测 next=0），
+ * 收满之后再没有地方存帧 —— 库永远看不到任何帧，扫描 0 个 AP。
+ *
+ * 这里返回真实堆大小。即使库乐观地多申请，我们的分配器也会
+ * 按实际空闲优雅地返回失败，不会破坏内存。 */
+static u32 osi_free_heap_size(void) { return S3_WIFI_HEAP_SIZE; }
 
 /* ---- 中断相关槽位：先做成"记录 + 空实现"，用来判断库到底用不用（§216）----
  *
@@ -4037,6 +4060,22 @@ void s3_prefill_menuconfig(void)
         g_wifi_initcfg[8]  = 6u;      /* rx_ba_win          */
         g_wifi_initcfg[10] = 0x2BU;   /* beacon_max_len     */
         g_wifi_initcfg[11] = 16u;     /* mgmt_sbuf_num      */
+#ifdef S3_RX_BUF_MORE
+        /* §2511 ★★★★★ **把静态 RX 缓冲从 4 增到 12。**
+         *
+         * 真板实测 RX 描述符链只有 **4** 个，且最后一个 `next=0`
+         * （不是环形）：
+         *   desc0 @3fcc9e48 dw0=c01e8640 buf=3fcc9ea8 next=3fcc9e54
+         *   desc1 @3fcc9e54 ... next=3fcc9e60
+         *   desc2 @3fcc9e60 ... next=3fcc9e6c
+         *   desc3 @3fcc9e6c ... next=00000000     ← 链到此为止
+         * 而配置里 `static_rx_buf_num = 4`（实测 [0]=4 确实对应它）。
+         * 4 个 × 1600B 收满之后 DMA 没有下一个描述符可用 ⇒
+         * **收到的帧再也进不了内存** ⇒ 库永远看不到帧 ⇒ 扫描 0 个 AP。
+         *
+         * 这里直接把静态缓冲加多，验证"链变长 ⇒ 库能看到帧"。 */
+        g_wifi_initcfg[0] = 12u;      /* static_rx_buf_num */
+#endif
     }
     s3_ets_printf("[mcpre] rx=%u dynrx=%u type=%u\n",
                   (unsigned)mc[0], (unsigned)mc[1], (unsigned)mc[2]);
