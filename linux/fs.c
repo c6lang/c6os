@@ -3243,6 +3243,15 @@ u64 lx_fs_write(u64 fd, u64 ubuf, u64 len)
     if (f == 0) {
         return (u64)0 - LX_EBADF;
     }
+    /* 任何写都可能让"按路径缓存的只读映射页"过期：写完整片丢掉，下一次
+     * mmap 重新从文件填。读多写少的 .so 不受影响（这里只对写 fd 生效）。 */
+    if (f->kind == LX_FD_FILE || f->kind == LX_FD_VFS) {
+        const char *wp = lx_fs_fd_path(fd);
+
+        if (wp != (const char *)0) {
+            lx_fmap_invalidate(wp);
+        }
+    }
 #if C6OS_VFS
     if (f->kind == LX_FD_VFS) {
         int n;
@@ -4140,7 +4149,14 @@ u64 lx_fs_unlinkat(u64 dirfd, u64 upath, u64 flags)
 #endif
     }
 #if C6OS_VFS
-    return vfs_errno_(LOS_FsUnlink((const CHAR *)abspath));
+    {
+        u64 r = vfs_errno_(LOS_FsUnlink((const CHAR *)abspath));
+
+        /* 删掉之后同名文件可能立刻被重新创建：缓存必须整片失效，否则新文件
+         * 会读到旧页（LevelDB/SQLite 的写临时文件 + rename/unlink 模式）。 */
+        lx_fmap_invalidate(abspath);
+        return r;
+    }
 #else
     return (u64)0 - LX_EROFS;
 #endif
@@ -4163,6 +4179,14 @@ u64 lx_fs_renameat(u64 odirfd, u64 oldpath, u64 ndirfd, u64 newpath)
     {
         u64 r = vfs_errno_(LOS_FsRename((const CHAR *)from, (const CHAR *)to));
 
+        /* rename 会同时改变 from 和 to 两个路径背后的内容：两边都失效
+         * （Chrome 的 ImportantFileWriter 是"写临时文件 + rename"，目标文件
+         * 可能已经被 mmap 过）。 */
+        if ((i64)r == 0) {
+            lx_fmap_invalidate(from);
+            lx_fmap_invalidate(to);
+            return r;
+        }
         if ((i64)r == (i64)(0u - (u64)LX_EEXIST)) {
             /* POSIX：rename 必须原地覆盖已存在的目标文件。底层 VFS 直接回
              * EEXIST —— Chrome 的 ImportantFileWriter 用
@@ -4176,6 +4200,10 @@ u64 lx_fs_renameat(u64 odirfd, u64 oldpath, u64 ndirfd, u64 newpath)
                 (void)LOS_FsUnlink((const CHAR *)to);
                 r = vfs_errno_(LOS_FsRename((const CHAR *)from, (const CHAR *)to));
             }
+        }
+        if ((i64)r == 0) {
+            lx_fmap_invalidate(from);
+            lx_fmap_invalidate(to);
         }
         return r;
     }
@@ -4194,7 +4222,12 @@ u64 lx_fs_truncate(u64 upath, u64 len)
         return (u64)0 - (u64)(-rc);
     }
 #if C6OS_VFS
-    return vfs_errno_(LOS_FsTruncate((const CHAR *)abspath, (UINT32)len));
+    {
+        u64 r = vfs_errno_(LOS_FsTruncate((const CHAR *)abspath, (UINT32)len));
+
+        lx_fmap_invalidate(abspath);      /* 截断之后页内容/长度都变了 */
+        return r;
+    }
 #else
     (void)abspath; (void)len;
     return (u64)0 - LX_EROFS;

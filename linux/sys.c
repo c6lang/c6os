@@ -378,6 +378,14 @@ static u64 mmap_pick_free_(u64 n)
  * g_fmap_pages = 总页数，g_fmap_shared = 走零拷贝共享的页数；
  * 私有系统调用 0x2c8 把它们交给 userspace（tests/g6bench.c）。 */
 static u64 g_fmap_pages;
+/* 跨 open 共享的开关（私有 syscall 0x2ca）。默认关：Chrome 在共享打开时
+ * 会在截图路径上 SIGSEGV（详见 docs D.38/D.39），而 g6bench 的自检需要
+ * 打开它才能真正测到"共享 + COW"。*/
+static u32 g_fmap_pathkey;
+/* 缓存 8 路探测仍满时只能丢弃这一页（等价于"没共享成"）。Chrome 一次要
+ * 映射 ~50 万页，而表只有 65536 槽 —— 这个计数器是判断"共享为什么没效果"
+ * 的直接证据。 */
+static u64 g_fmap_drop;
 static u64 g_fmap_shared;
 static u64 g_fmap_ro_maps;
 
@@ -399,6 +407,7 @@ void lx_fmap_note(u64 shared_pages, u64 total_pages)
 typedef struct {
     u64 key;                 /* 0 = 空槽；否则是 hash(path, off) | 1 */
     u64 pa;
+    u64 pk;                  /* hash(path, 0)：文件被写/截断时按它整片失效 */
 } FmapEnt;
 
 static FmapEnt *g_fmap_cache;
@@ -457,12 +466,39 @@ static void fmap_cache_put_(const char *path, u64 off, u64 pa)
 
         if (e->key == 0ull) {
             port_phys_ref(pa);           /* 缓存自己持有一份引用 */
+            e->pk = fmap_hash_(path, 0ull);
             e->key = key;
             e->pa = pa;
             return;
         }
         if (e->key == key) {
             return;
+        }
+    }
+    g_fmap_drop++;
+}
+
+/* 文件被写/截断之后必须整片失效：缓存键是 (路径, 页偏移)，内容换了键不变，
+ * 复用旧页就是"读到别人上一版的数据"。实测（g6bench 的 fmap 自检）：
+ * 重写同一个文件后再映射，读到的是旧内容；Chrome 的 /tmp 缓存文件正是
+ * "写完再 mmap"，这类脏页会直接把它的数据结构读成垃圾。 */
+void lx_fmap_invalidate(const char *path)
+{
+    u64 pk;
+    u32 i;
+
+    if (g_fmap_cache == (FmapEnt *)0 || path == (const char *)0) {
+        return;
+    }
+    pk = fmap_hash_(path, 0ull);
+    for (i = 0u; i < (u32)FMAP_CACHE_MAX; i++) {
+        FmapEnt *e = &g_fmap_cache[i];
+
+        if (e->key != 0ull && e->pk == pk) {
+            port_phys_free_pages(e->pa, 1ull);   /* 还掉缓存那一份引用 */
+            e->key = 0ull;
+            e->pk = 0ull;
+            e->pa = 0ull;
         }
     }
 }
@@ -669,6 +705,8 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         const char *fpath = (const char *)0;
         u64 fnode = ~0ull;
         int ro_only = 0;
+        const char *fkey = (const char *)0;
+        u64 fko = 0ull;
         static u32 g_fmap_n;
 
         if (g_fmap_n < 40u) {
@@ -708,6 +746,12 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
          * 时只读"根本挑不出映射。这里统一把缓存页只读映射，第一次写由
          * lx_vma_fault 的文件页 COW 路径复制一份私有页。 */
         ro_only = ((vf & LX_VM_SHARED) == 0u) && (fnode != ~0ull);
+        /* 缓存键：fnode 是每次 open 新分配的槽位号，同一个 .so 换个进程再
+         * open 必然 miss（318/496386 就是它）；开关打开后改用路径哈希，
+         * 跨 open 才能命中。 */
+        {
+            fkey = (g_fmap_pathkey != 0u) ? fpath : (const char *)0;
+        }
         if (ro_only) {
             g_fmap_ro_maps++;
         }
@@ -717,7 +761,11 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
             u64 k;
 
             if (ro_only) {
-                u64 cpa = fmap_cache_get_((const char *)0, fnode + ((off + p) << 20));
+                u64 cpa;
+
+                fko = (fkey != (const char *)0) ? (off + p)
+                                                : (fnode + ((off + p) << 20));
+                cpa = fmap_cache_get_(fkey, fko);
 
                 if (cpa != 0ull) {
                     if (port_as_map(g_as, at + p, cpa, 4096ull,
@@ -752,7 +800,7 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
             if (ro_only) {
                 /* 放进缓存，并且本进程也按只读映射这一页：以后谁写都会 COW，
                  * 不会把共享的缓存页写脏。 */
-                fmap_cache_put_((const char *)0, fnode + ((off + p) << 20), pa);
+                fmap_cache_put_(fkey, fko, pa);
                 if (port_as_map(g_as, at + p, pa, 4096ull,
                                 perm & ~C6OS_PROT_W) != 0) {
                     return neg(LX_ENOMEM);
@@ -1345,6 +1393,15 @@ void lx_syscall_do(LxRegs *r)
              * port_as_protect 缺页时跳过继续；只有 COW 私有化分配失败（-3）
              * 才是真 ENOMEM。PROT_NONE 把 PTE 改成不可访问，之后任何访问走
              * #PF → SIGSEGV（PartitionAlloc 的 guard page 依赖这个）。 */
+            /* 加 W 之前把"共享的只读文件缓存页"私有化：这些页可能同时被
+             * 别的进程映射（G6 零拷贝），直接置 W 会让写入漏到别人那里。 */
+            if ((a2 & C6OS_PROT_W) != 0ull) {
+                u64 pg;
+
+                for (pg = a0; pg < end; pg += 4096ull) {
+                    (void)lx_vma_cow(g_as, pg);
+                }
+            }
             {
                 int prc = port_as_protect(g_as, a0, mlen, (u32)a2);
 
@@ -2333,6 +2390,15 @@ void lx_syscall_do(LxRegs *r)
             ((u64 *)a0)[2] = g_fmap_ro_maps;
             r->rax = 0ull;
         }
+        return;
+
+    case 0x2cbull:                     /* 私有：共享缓存因满丢弃的页数 */
+        r->rax = g_fmap_drop;
+        return;
+
+    case 0x2caull:                     /* 私有：跨 open 共享文件页开关 */
+        g_fmap_pathkey = (a0 != 0ull) ? 1u : 0u;
+        r->rax = 0ull;
         return;
 
     case 0x2c6ull:                     /* 私有：dump 全进程/线程状态 */

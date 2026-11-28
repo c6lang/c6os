@@ -491,6 +491,7 @@ u64  lx_fs_mknodat(u64 dirfd, u64 upath, u64 mode, u64 dev);
 u64  lx_fs_write(u64 fd, u64 ubuf, u64 len);
 u64  lx_fs_getdents64(u64 fd, u64 ubuf, u64 len);
 int  lx_vma_cow(u64 as, u64 va);
+void lx_fmap_invalidate(const char *path);
 void lx_fmap_note(u64 shared_pages, u64 total_pages);
 u64  lx_fmap_page_get(u32 node, u64 off);
 void lx_fmap_page_put(u32 node, u64 off, u64 pa);
