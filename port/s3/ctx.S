@@ -282,6 +282,24 @@ s3_spill_windows:
      * 比整机卡死好得多，而且坏值被记下来可以直接看出是哪个帧坏了。 */
     movi    a6, 16
     bgeu    a5, a6, 43f             /* WINDOWBASE >= 16 ⇒ 非法 */
+    /* §2412 ★★★★★★ **补上注释里声明了、但代码里从来没写的"4 的倍数"校验。**
+     *
+     * 上面 §470 的注释白纸黑字写着"还必须校验 WINDOWBASE 是 4 的倍数"，
+     * 并记录了 §468 的实测：`windowbase = 0xa (=10)` 非 4 倍数，
+     * 而 §464 只查了 `< 16`，10 能通过 ⇒ 照样崩。
+     * **但那段校验从来没被真正写进来** —— 这里只有 `< 16` 一条。
+     *
+     * 本轮真板又抓到同族的一例（PM 绕过实验触发的崩溃现场，读自
+     * `0x50000100`）：
+     *   exccause = 29 (StoreProhibited)   excvaddr = 0x90119ac0
+     *   windowbase = 9   ← 非 4 倍数，且 < 16 ⇒ 被当前代码放行
+     *   windowstart = 0xaaaa
+     * 写这种值进去，`wsr windowbase` 自身就会进异常，后续任何
+     * `entry`/`retw` 都会算出野指针（0x90119ac0 就是这么来的）。
+     *
+     * 两次实测都是"非 4 倍数、但 < 16"，所以这条校验必须补。 */
+    extui   a6, a5, 0, 2
+    bnez    a6, 43f                 /* WINDOWBASE 非 4 倍数 ⇒ 非法 */
     /* §470 ★★ 还必须校验"WINDOWBASE 是 4 的倍数"。
      * Xtensa 硬不变式：windowbase 必须 4 对齐 —— 它同时也是 WINDOWSTART
      * 的右移量，要求 `(WINDOWSTART >> WINDOWBASE) & 1 == 1`。
