@@ -2707,6 +2707,8 @@ volatile u32 g_s3_late_desc   = 0u;         /* §2554: 遍历到的描述符数 
 volatile u32 g_s3_late_auth   = 0u;         /* §2554: 结构合法的 AUTH 应答数 */
 volatile u32 g_s3_late_head   = 0u;         /* §2554: 遍历时的链头 */
 volatile u32 g_s3_late_tick   = 0u;         /* §2554: 触发时的 sweep 计数 */
+volatile u32 g_s3_late_beacon = 0u;         /* §2559: 目标 AP 的信标数 */
+volatile u32 g_s3_late_beacon_any = 0u;     /* §2560: 任意 AP 的信标数 */
 volatile u32 g_s3_txfrm[8]    = {0u,0u,0u,0u,0u,0u,0u,0u}; /* §2555: 待发 AUTH 帧字节 */
 volatile u32 g_s3_tp_set      = 0xFFFFFFFFu; /* §2556: set_max_tx_power 返回值 */
 volatile u32 g_s3_tp_get      = 0xFFFFFFFFu; /* §2556: get_max_tx_power 返回值 */
@@ -4360,6 +4362,7 @@ void s3_late_walk(void)
     static u32 s_late_done, s_late_tick;
     extern volatile u32 g_s3_late_n, g_s3_late_desc, g_s3_late_auth;
     extern volatile u32 g_s3_late_head, g_s3_late_tick;
+    extern volatile u32 g_s3_late_beacon, g_s3_late_beacon_any;
     static const u8 apw3[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
     u32 head, dd, k3;
     s_late_tick = s_late_tick + 1u;
@@ -4381,6 +4384,20 @@ void s3_late_walk(void)
         if ((dw0 & (1u << 28)) == 0u && len >= 30u && len <= 1600u
             && buf >= 0x3fc88000u && buf < 0x3fcf0000u) {
             b3 = (volatile u8 *)buf;
+            /* §2559 ★★★★★ **数目标 AP 的信标 —— 判定"在不在 6 信道"。**
+             * 这是此前无法验证的前提：若一个都收不到，说明射频不在 ch6；
+             * 若能收到，说明信道正确、RX 正常，问题就纯在 TX。 */
+            if (b3[0] == 0x80u && b3[1] == 0x00u && len >= 34u) {
+                u32 q4;
+                /* §2560 **任何 AP 的信标（广播 addr1）—— 若这个也是 0，
+                 * 说明 RX 根本没在交付真实帧；若 > 0 而目标 AP 为 0，
+                 * 说明我们不在 6 信道。 */
+                if (b3[4] == 0xffu && b3[5] == 0xffu && b3[6] == 0xffu) {
+                    g_s3_late_beacon_any = g_s3_late_beacon_any + 1u;
+                }
+                for (q4 = 0u; q4 < 6u; q4++) { if (b3[16u + q4] != apw3[q4]) { break; } }
+                if (q4 == 6u) { g_s3_late_beacon = g_s3_late_beacon + 1u; }
+            }
             if (b3[0] == 0xB0u && b3[1] == 0x00u) {
                 int ok = 1;
                 for (q3 = 0u; q3 < 6u; q3++) { if (b3[10u + q3] != apw3[q3]) { ok = 0; break; } }
