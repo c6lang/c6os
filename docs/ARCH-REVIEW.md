@@ -3559,3 +3559,54 @@ I (7019) samp: DST n=0        ← 全程没有采到任何一个非零值
 `CONFIG_LOG_MAXIMUM_LEVEL` 目前是 3，需要改成 5），
 **以及 `cnx_connect_next_ap` / `cnx_auth_timeout_process` 的调用时序
 —— 看连接流程是在哪一步被判定失败并回退到扫描的。**
+
+### 59. ★★★ 端口现有的"踢发射"手段是伪造队列消息，且连它都没生效（§2465）
+
+检查了已启用的 `S3_PP_TXSTART`：
+
+```c
+#ifdef S3_PP_TXSTART
+    {
+        extern int s3_pp_nudge(u32 v);
+        u32 v;
+        for (v = 0u; v <= 3u; v++) { (void)s3_pp_nudge(v); }
+        S3_RX_GRAB[5] = *(volatile u32 *)0x60033d00u;
+    }
+#endif
+```
+
+而 `s3_pp_nudge()` 是往 PP 队列里塞一个**伪造的 4 字节消息**
+（内容就是 `g_s3_diag[34]` 的值），指望 PP 任务把它当成 TX 命令。
+
+**⇒ 这不是真正的"启动发射"机制，只是一个猜测性注入。**
+
+**而且它连生效都没有**：
+
+- PP 队列实测 `count = 0`（一直空）
+- `_queue_msg_waiting` 被调 **405** 次
+- `_queue_recv` **0** 次
+
+**⇒ 如果伪造消息真的进过队列，`_queue_msg_waiting` 至少会有一次返回非 0
+并紧接着触发 `_queue_recv`。两者都没有 ⇒ 这些注入要么没被调用，
+要么没真正入队。**
+
+**⇒ 结论：端口现有的"踢发射"手段是无效的猜测，
+不能作为"已经尝试过启动 TX"的证据。
+真正需要的是找到 IDF 里那个把 0x60033d00 描述符交给硬件的动作。**
+
+### 60. 关于用库日志做差分这条路（§2466，已试，不可行）
+
+一度设想：给 IDF 参考固件打开 `esp_log_level_set("wifi", VERBOSE)`，
+让它和 c6LOS 打**同一套库日志**，两份轨迹一对比就能看出端口漏了哪一步。
+
+实际试过（`CONFIG_LOG_MAXIMUM_LEVEL` 改 5 + 运行时设 VERBOSE）后：
+
+```
+抓到的 "wifi|" 库日志行数 = 0
+```
+
+**⇒ 预编译库的 verbose 日志在编译期就被裁掉了，
+运行时开不出来。这条路不可行，已回退相关改动**（sdkconfig 与源码均已还原）。
+
+**注**：c6LOS 侧能看到 `[v4]wifi|perform scan: ...` 这类日志，
+是端口自己那套日志通道打出来的，不代表库里有同样的 strings 可用。
