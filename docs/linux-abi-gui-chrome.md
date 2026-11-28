@@ -3974,3 +3974,31 @@ PASS: linuxabi-g0（sysinfo/procfs 真实内存 + 1500 节点；-m 3072）
 
 ⇒ 现在 G 线里只剩 **G1（headless dump-dom 的 OOM，既有红）** 一条，根因与专项
 计划见 D.52.1。
+
+### D.54 G1 的 OOM 与页缓存**无关**：cached_pages=0
+
+为了让 G1 有据可查，把 OOM 打印补了一格（`port/x86_64/mmu.c`）：
+
+```
+[oom] pmm alloc failed free_kb=00000000 total_kb=002fef80 cached_pages=00000000
+```
+
+`cached_pages` 恒为 0 —— **G1 这个镜像里页缓存一页都没进过**（说明它的
+Chrome 流程走的是匿名内存/read 拷贝，不是共享的文件映射）。所以：
+
+- D.44/D.45 的页缓存安全阀、D.52 的 OOM 自救、本轮的"缓存页预算"（300k 页
+  ≈1.2GB，`FMAP_CACHE_MAX_PAGES`，加上之后 G6 仍 PASS、参数为
+  `refused=0`）**都不可能修好 G1**；
+- G1 的 3GB 是被 Chrome 自己的匿名内存吃干的，要修得做**页回收 / overcommit
+  策略**（换出、按需拒绝、或给 headless 流程换一套更省的地方），那是独立专项。
+
+结论：G1 保持既有红，原因从"页缓存钉页"修正为"Chrome 匿名内存 + 无回收器"。
+这条也解释了为什么 D.45.1 的基线对照里"退回 a7629cc 是超时"而不是 OOM：
+基线不做零拷贝共享，Chrome 走的是另一条（更慢的）路径。
+
+#### 本轮新增（与 G1 无关，但值得留着）
+
+- `FMAP_CACHE_MAX_PAGES = 300000`（≈1.2GB）：缓存钉页有了硬上限，超过就不再
+  收新页（惰性映射随之退回急切映射，语义不变）。G6 复跑 PASS、`refused=0`，
+  说明正常流程根本到不了上限，它只是防止极端场景把池子挤爆。
+- OOM 打印带上 `cached_pages`：以后再遇到"内存去哪了"，一眼能排除页缓存。

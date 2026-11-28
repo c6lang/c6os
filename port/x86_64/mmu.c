@@ -173,6 +173,12 @@ u64 port_phys_alloc(void)
     put_hex((u32)((g_free * PAGE_SZ) / 1024ull));
     port_puts(" total_kb=");
     put_hex((u32)((g_total_frames * PAGE_SZ) / 1024ull));
+    {
+        extern u64 lx_fmap_cached_pages(void);
+
+        port_puts(" cached_pages=");
+        put_hex((u32)lx_fmap_cached_pages());
+    }
     port_puts("\n");
     return 0;
 }

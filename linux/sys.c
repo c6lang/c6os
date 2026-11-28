@@ -428,6 +428,8 @@ void lx_fmap_note(u64 shared_pages, u64 total_pages)
  * 否则缺页会落到零页；Chrome 要 ~49.7 万页，所以给到 100 万槽
  * （24B × 1M = 24MB 连续物理页；分配失败时惰性映射自动退化成急切映射）。 */
 #define FMAP_CACHE_MAX 1048576u
+/* 真正能同时钉住多少页（24MB 的表只是哈希槽，不是页预算）。300k 页 ≈ 1.2GB。 */
+#define FMAP_CACHE_MAX_PAGES 300000ull
 
 typedef struct {
     u64 key;                 /* 0 = 空槽；否则是 hash(path, off) | 1 */
@@ -485,6 +487,14 @@ static int fmap_cache_put_(const char *path, u64 off, u64 pa)
         if (g_fmap_cache == (FmapEnt *)0) {
             return 0;
         }
+    }
+    /* 页数预算：缓存会把文件页一直钉住（进程退出也不放），无上限时
+     * Chrome 一个 headless 流程就能把它喂到 2GB 级，把 3GB 的池子挤爆
+     * （G1 的 OOM）。到这里就"不再收新页"，惰性映射随之退回急切映射 —— 
+     * 语义不变，只是零拷贝命中率封顶。 */
+    if (g_fmap_used >= (u64)FMAP_CACHE_MAX_PAGES) {
+        g_fmap_refused++;
+        return 0;
     }
     if (port_phys_free_kb() < 200000ull) {
         /* 水位不足：缓存是加速器不是权威，这一页不进缓存（调用方按"放不进"
