@@ -3319,7 +3319,16 @@ WIFI_WRAP := -Wl,--wrap=wifi_menuconfig_init -Wl,--wrap=misc_nvs_init \
 ifdef S3_TARGET_BSSID
 WIFI_WRAP += -Wl,--wrap=cnx_add_rc
 WIFI_WRAP += -Wl,--wrap=ieee80211_send_setup -Wl,--wrap=ieee80211_send_mgmt
-WIFI_WRAP += -Wl,--defsym=__wrap_ieee80211_send_mgmt=s3_wrap_send_mgmt
+# §2493 ★★★★★ **去掉这个别名。**
+# 它把 `__wrap_ieee80211_send_mgmt` 指到端口的 `s3_wrap_send_mgmt`
+# （只有 g_s3_diag[36/37] 两个计数 + 前 6 次打印），
+# 于是 `build/lwip/liblwip.a` 里那份**记录 subtype 掩码、信道**的
+# `__wrap_ieee80211_send_mgmt` 被整个丢弃。
+# 真板实测：`g_s3_mgmt_diag[0]=0`、`[1]=0`（从未被调用），
+# 而 `g_s3_diag[36]` 才是在涨的那个 —— 正是这个名字替换造成的。
+# 端口的 s3_wrap_send_mgmt 不含任何帧修正（§2474 的修正在
+# __wrap_ic_tx_pkt 里，那条 wrap 有效），所以去掉别名是安全的。
+#WIFI_WRAP += -Wl,--defsym=__wrap_ieee80211_send_mgmt=s3_wrap_send_mgmt
 WIFI_WRAP += -Wl,--wrap=sta_recv_mgmt
 # §2259 让端口的 __wrap_ieee80211_getmgtframe 能截到库内部的调用，
 # 从而把"分配成功/失败"记进 RTC 0x500003C0/0x500003C4。

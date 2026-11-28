@@ -855,7 +855,12 @@ void s3_ppq_count(void *h, void *item)
 __attribute__((section(".flash.text")))
 void s3_rx_scan_mgmt(void)
 {
-    static const u8 own[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc4 };
+    /* §2494 ★★★★★ **own[] 必须与硬件对齐后的 MAC 一致。**
+     * 端口 §2128 把硬件 MAC 对齐成 `...:c5`（`0x60033000/04`），
+     * 库据此也用 `...:c5` 作 SA；但这里判断"给我的帧"用的却是
+     * `...:c4` ⇒ **AP 的 AUTH 应答即使进了 RX 环，也永远匹配不上**。
+     * 这足以解释 `RX_GRAB[1]` / `[12]` 长期恒 0。 */
+    static const u8 own[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc5 };
     u32 d;
     u32 n;
     /* [0] = 被调用次数（用来确认这条路径真的在跑）  [6] = 环基址 */
@@ -948,6 +953,29 @@ void s3_rx_scan_mgmt(void)
                 }
                 if (f0 == 0xB0u) {
                     g_rx_grab[10] = g_rx_grab[10] + 1u;    /* AUTH 帧 */
+                    /* §2495 ★★★★★ **按 §2480 的纪律做结构校验后再计数。**
+                     * 原始 0xB0 计数已被证明含大量文本残留误报
+                     * （缓冲区里的 ASCII "Montar" 之类）。
+                     * 真实管理帧的 addr3 一定是 BSSID，AUTH 的 addr2 是源。
+                     *   [13] addr3 == 目标 AP BSSID 的 AUTH 帧  ⇒ 空口上真有 AUTH
+                     *   [14] addr2 == 本机 MAC 的 AUTH 帧        ⇒ 这些 AUTH 是**我们发的**
+                     * 若 [14] > 0，就说明 TX 其实一直在辐射（自环回）。 */
+                    {
+                        static const u8 apb[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+                        u32 v;
+                        for (v = 0u; v < 6u; v++) {
+                            if (b[i + 16u + v] != apb[v]) { break; }
+                        }
+                        if (v == 6u) {
+                            g_rx_grab[13] = g_rx_grab[13] + 1u;
+                        }
+                        for (v = 0u; v < 6u; v++) {
+                            if (b[i + 10u + v] != own[v]) { break; }
+                        }
+                        if (v == 6u) {
+                            g_rx_grab[14] = g_rx_grab[14] + 1u;
+                        }
+                    }
                     /* §2479 ★★★★★ **把收到的 AUTH 帧的地址字段存下来。**
                      * 105 个 AUTH 帧进了 RX，但"发给本机"的计数是 0。
                      * 怀疑本机真实 MAC 与帧里的地址对不上（帧 SA 实测是
