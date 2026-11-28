@@ -441,6 +441,11 @@ int lx_exec_prepare(u64 as, u64 img_pa, u64 img_size, const char *path);
 int lx_exec_preparev(u64 as, u64 img_pa, u64 img_size, const char *path,
                      const char *const *argv, u32 argc);
 void lx_exec_arg1(const char *a);
+int lx_exec_build_node(u64 as, u64 img_pa, u64 img_size, const char *path,
+                      const char *const *argv, u32 argc,
+                      const char *const *envp, u32 envc,
+                      u64 *o_entry, u64 *o_rsp, u64 *o_brk, u32 node);
+
 int lx_exec_build(u64 as, u64 img_pa, u64 img_size, const char *path,
                   const char *const *argv, u32 argc,
                   const char *const *envp, u32 envc,
@@ -487,6 +492,8 @@ u64  lx_fs_write(u64 fd, u64 ubuf, u64 len);
 u64  lx_fs_getdents64(u64 fd, u64 ubuf, u64 len);
 int  lx_vma_cow(u64 as, u64 va);
 void lx_fmap_note(u64 shared_pages, u64 total_pages);
+u64  lx_fmap_page_get(u32 node, u64 off);
+void lx_fmap_page_put(u32 node, u64 off, u64 pa);
 
 u64  lx_fs_fd_size(u64 fd);
 const char *lx_fs_fd_path(u64 fd);
