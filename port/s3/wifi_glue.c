@@ -912,6 +912,25 @@ void s3_rx_scan_mgmt(void)
 #ifndef S3_RX_LOOP_MAX
 #define S3_RX_LOOP_MAX 32u
 #endif
+#ifdef S3_SCAN_DWELL_FIX
+    { extern volatile u32 g_s3_dwell_fix;
+    /* §2520 ★★★★★★★ **把扫描的 `active_min` 从 0 改成非 0。**
+     *
+     * 反汇编 `scan_reset_default_app_params`（0x42032650）：
+     *     a8 = 0x3FCD78CC            ; = app_scan_params + 28，真正的扫描参数结构
+     *     a8[0] = 0                  ; active_min  ← ★ 被写成 0
+     *     a8[4] = 120                ; active_max
+     *     a8[8] = 0x168 (360)        ; passive
+     *     *(u8*)(a8+12) = 30         ; chan_dwell
+     *
+     * **最小驻留时间是 0 ⇒ 扫描在每个信道上停留 0 毫秒**
+     * ⇒ 什么也收不到 ⇒ `scannum` 恒为 1（只有端口手工塞的那条）
+     * ⇒ `perform scan: chan<0,0>, dur<0,0>` 正是这个结果。
+     *
+     * 这里周期性地把它补成 120（与 active_max 一致）。 */
+    *(volatile u32 *)(void *)0x3FCD78CCu = 120u;
+    g_s3_dwell_fix = g_s3_dwell_fix + 1u; }
+#endif
 #ifdef S3_CLR_35128
     /* §2515 ★★★★★★★ **把 `0x60035128` 清零，让库自己的 ISR 处理 MAC 事件。**
      *
@@ -2614,6 +2633,7 @@ volatile u32 g_s3_scan_ap     = 0xFFFFFFFFu; /* §2508: 扫到的 AP 数 */
 volatile u32 g_s3_scan_ar     = 0xFFFFFFFFu; /* §2508: esp_wifi_scan_get_ap_num 返回值 */
 volatile u32 g_s3_ring_n      = 0u;         /* §2514: 闭合环时的描述符个数 */
 volatile u32 g_s3_clr35128    = 0u;         /* §2515: 清 0x60035128 的次数 */
+volatile u32 g_s3_dwell_fix   = 0u;         /* §2520: 补 active_min 的次数 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
