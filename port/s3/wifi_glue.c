@@ -2634,6 +2634,7 @@ volatile u32 g_s3_scan_ar     = 0xFFFFFFFFu; /* §2508: esp_wifi_scan_get_ap_num
 volatile u32 g_s3_ring_n      = 0u;         /* §2514: 闭合环时的描述符个数 */
 volatile u32 g_s3_clr35128    = 0u;         /* §2515: 清 0x60035128 的次数 */
 volatile u32 g_s3_dwell_fix   = 0u;         /* §2520: 补 active_min 的次数 */
+volatile u32 g_s3_scan_force_rc = 0xFFFFFFFFu; /* §2522: 强制扫描的返回值 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -6670,6 +6671,32 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
  *   msg[20..] = 44 字节扫描配置
  */
 __attribute__((section(".flash.text")))
+#ifdef S3_SCAN_FORCE
+/* §2522 ★★★★★ **直接调用库的扫描处理函数启动一次扫描。**
+ *
+ * 真板证据：
+ *   `g_s3_real_scan_msg = 0`   ← 端口从未捕获到真实扫描消息
+ *   全项目 `pp_post` 只有 3 个 call8 引用 ⇒ 库的队列路径基本没被使用
+ *   `perform scan: ss_state=0x0, chan<0,0>, dur<0,0>` ⇒ 扫描状态机从未启动
+ *   ⇒ `scannum` 恒为 1（只有端口手工塞的那条）
+ *
+ * 这里不再等消息，自己构造一条并把库的处理函数直接调起来。
+ * 消息首字节是扫描消息码（§1617 反汇编确认 `esp_wifi_scan_start` 投递的
+ * 首字是 5），参数区按既有格式填 6 信道与非 0 驻留。 */
+__attribute__((section(".flash.text"), noinline))
+int s3_scan_force(void)
+{
+    extern int __real_wifi_scan_start_process(void *msg);
+    u32 m[24];
+    u32 k;
+    for (k = 0u; k < 24u; k++) { m[k] = 0u; }
+    ((u8 *)(void *)m)[0] = 5u;      /* 扫描消息码 */
+    ((u8 *)(void *)m)[8] = 6u;      /* channel = 6 */
+    ((u8 *)(void *)m)[9] = 0u;      /* secondary = none */
+    return __real_wifi_scan_start_process((void *)m);
+}
+#endif
+
 #ifdef S3_LOCK_CH6_MSG
 /* §1832 构造一条"设置扫描参数"消息（码 0x66，channel 在 msg+8）并直接
  * 调 `wifi_set_scan_params_process` —— 把库的扫描锁到 6 信道。
@@ -7266,7 +7293,16 @@ int s3_wifi_scan(void)
      * 100 / 150 / 500 / 30。缓冲**复用已有的 64 字节 scan cfg 尾部**，
      * 不新增栈（否则 BSS/栈碰撞）。 */
     { S3_ST(11u); }
+#ifndef S3_QUIET_SCANLOG
     s3_ets_printf("[wifi] scan_start=%d\n", r);
+#endif
+#ifdef S3_SCAN_FORCE
+    {
+        extern int s3_scan_force(void);
+        extern volatile u32 g_s3_scan_force_rc;
+        g_s3_scan_force_rc = (u32)(int)s3_scan_force();
+    }
+#endif
     /* §§1170：直接处理扫描消息（绕开 ppTask）。
      * `g_s3_real_scan_msg` 是 `__wrap_pp_post` 里既有的捕获（`m[0]==0x305`）。
      * §1169 把 `_wifi_int_disable/restore` 改成空操作后，`__real_pp_post` 的时序窗口
