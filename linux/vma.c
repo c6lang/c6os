@@ -186,6 +186,26 @@ int lx_vma_cow(u64 as, u64 va)
     return 1;
 }
 
+/* 给文件映射区间记上文件身份（页缓存键用的路径串，内核常驻） */
+int lx_vma_attach_file(u64 as, u64 start, u64 end, const char *path)
+{
+    VmaEnt *e = ent_get(as, 0);
+    LxVma *cur;
+    int hit = 0;
+
+    if (e == (VmaEnt *)0) {
+        return -1;
+    }
+    for (cur = e->head; cur != (LxVma *)0; cur = cur->next) {
+        if (cur->start == start && cur->end == end) {
+            cur->fpath = path;
+            hit = 1;
+            break;
+        }
+    }
+    return hit ? 0 : -1;
+}
+
 int lx_vma_fault(u64 as, u64 va)
 {
     u64 pg = va & ~4095ull;
@@ -197,6 +217,27 @@ int lx_vma_fault(u64 as, u64 va)
          * present 页，第二次写访问走 COW 路径反而变成可写，guard 就失效了。 */
         if (v->prot == 0u) {
             return 0;
+        }
+        if ((v->flags & (LX_VM_FILE | LX_VM_LAZY)) ==
+            (LX_VM_FILE | LX_VM_LAZY)) {
+            /* 惰性文件映射：页在 mmap 时已经填进页缓存，这里只查缓存挂页
+             * （纯页表操作）。万一没命中，降级成零页并计数 —— 以前这里对
+             * "VMA 在、页不在"的文件段就是映射零页兜底的。 */
+            u64 pa = 0ull;
+
+            if (v->fpath != (const char *)0) {
+                pa = lx_fmap_page_get_lazy(v->fpath,
+                                           v->file_off + (pg - v->start));
+            }
+            if (pa != 0ull) {
+                if (port_as_map(as, pg, pa, 4096ull,
+                                v->prot & ~C6OS_PROT_W) == 0) {
+                    return 1;
+                }
+                port_phys_free_pages(pa, 1ull);
+                return 0;
+            }
+            return (port_as_map_zero(as, pg, v->prot) == 0) ? 1 : 0;
         }
         if ((v->flags & LX_VM_LAZY) == 0u &&
             (v->flags & LX_VM_FILE) != 0u) {
@@ -276,7 +317,9 @@ int lx_vma_fault_range(u64 as, u64 start, u64 end, u32 prot)
             if ((v->prot & prot) != prot) {
                 return -1;                /* 权限不足：让上层给 EFAULT */
             }
-            if (port_as_map_zero(as, va, v->prot) != 0) {
+            /* 匿名惰性页补零页；文件惰性页按页缓存补页（lx_vma_fault 分派）。
+             * 内核读写用户缓冲也会走这里。 */
+            if (lx_vma_fault(as, va) == 0) {
                 return -1;
             }
         }

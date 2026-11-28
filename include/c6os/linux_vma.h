@@ -30,6 +30,7 @@ typedef struct LxVma {
     u32 prot;                    /* C6OS_PROT_* */
     u32 flags;                   /* LX_VM_* */
     u64 file_off;                /* 文件映射的文件偏移（字节） */
+    const char *fpath;           /* 惰性文件映射：页缓存键用的路径（内核串） */
     struct LxVma *next;
 } LxVma;
 
@@ -44,6 +45,7 @@ int    lx_vma_covered(u64 as, u64 start, u64 end);
 /* 缺页补页：惰性 anon 页 / 栈向下增长。返回 1 = 页已就位，原指令可重试；
  * 0 = 这不是"VMA 承诺过的地址"，交给信号/异常路径。 */
 int    lx_vma_fault(u64 as, u64 va);
+int    lx_vma_attach_file(u64 as, u64 start, u64 end, const char *path);
 /* 内核 copy_*_user 前的补页：把区间内的惰性页补上。0 成功，-1 有页不在 VMA
  * 或权限不足。 */
 int    lx_vma_fault_range(u64 as, u64 start, u64 end, u32 prot);
