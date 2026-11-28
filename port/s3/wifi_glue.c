@@ -4788,6 +4788,8 @@ int s3_direct_send_auth(void)
      * 真板实测我们拿到的 eb：`*(*(eb+44)+16) = 0` ⇒ bit19 = 0 ⇒ 必然被拒。
      * 这里把它置起来。 */
     *(volatile u32 *)(void *)(wr + 16u) |= (1u << 19);
+    /* §2296 `ppTxPkt` 后面还要 `*(eb+26) == 1`（真板我们是 3）。 */
+    *(volatile unsigned char *)(void *)(eb + 26u) = 1u;
     r[0] = r[0] + 1u;
     r[3] = (u32)eb;
 #ifdef S3_DIRECT_AUTH_TX
