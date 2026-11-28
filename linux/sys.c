@@ -2404,6 +2404,7 @@ void lx_syscall(LxRegs *r)
     if (p != (LxProc *)0) {
         p->in_syscall = 0u;
     }
+    lx_proc_preempt_deferred();      /* 安全点：补上定时器里推迟的抢占 */
     (void)g_fail_log;
     /* L6：系统调用返回前投递挂起的信号（把 iret 帧改成"进 handler"）。
      * 系统调用帧就是完整 LxFrame（LxRegs 是它的第一个成员）。 */

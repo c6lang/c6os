@@ -445,6 +445,7 @@ void lx_unix_dump_all(void);                                   /* 看门狗：�
 void lx_proc_dump_all(void);       /* 按需 dump 全进程/线程（私有 syscall 0x2c6） */
 void lx_proc_dump_later(u64 secs); /* N 秒后 dump（私有 syscall 0x2c6 带参数） */
 void lx_proc_dump_periodic(void);  /* 每 5s dump 一次，最多 4 次 */
+void lx_proc_preempt_deferred(void);  /* 系统调用出口：补上推迟的抢占 */
 void lx_fs_ref_fdtab(LxFdTab *t);                  /* fork：新表逐槽加引用 */
 /* M15：写类/属性类 syscall（linux/fs.c；sys.c 只做分派） */
 u64  lx_fs_mkdirat(u64 dirfd, u64 upath, u64 mode);
