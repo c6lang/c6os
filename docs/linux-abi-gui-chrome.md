@@ -1370,9 +1370,8 @@ read-only”，所以验收不再挂那块盘。
 `chromium`（alpine 131 静态 musl 版）已经能走到**浏览器主循环**：
 
 - `chromium --version` → 正常；
-- `--headless=new --single-process …` → 完成 profile 初始化、装好
-  component/第一方集合数据库、启动 GAIA/network service，稳定跑约 1 秒后
-  被官方构建里的 `NOTREACHED()` 打断（单进程模式下等于浏览器整体死亡）；
+- `--headless=old --single-process --disable-gpu --dump-dom file:///tmp/hi.html`
+  → **成功打印渲染后的 DOM**（见 D.6 / `make check-linuxabi-g5-dom`）；
 - `--headless=new --in-process-gpu --no-zygote …`（多进程）→ 共享内存修好之后
   能跑满 800 行日志：zygote 派生出 GPU/renderer 子进程、Code Cache/LevelDB/
   segmentation_platform 都正常打开，`Corruption detected` 归零；GPU 子进程在
@@ -1452,3 +1451,56 @@ grep -n 'chrome-sp-rc\|h1>hi\|NOTREACHED' /tmp/chrome.log
 
 G4 验收（`c6wl` + `wl_demo` 合成上屏）在所有上述改动后仍为 PASS；
 G5（Chrome 首帧上屏）仍未通过。
+
+### D.6 G5-DOM 达成：Chrome 131 在客户机里真的渲染出 DOM
+
+状态：**绿**。验收命令（KVM 必带）：
+
+```sh
+make -s check-linuxabi-g5-dom          # 或 G5_SKIP_BUILD=1 bash tools/check-linuxabi-g5-dom.sh
+```
+
+输出（串口日志里的证据）：
+
+```
+--- 客户机内 Chrome 131 的 --dump-dom 输出 ---
+<html><head></head><body><h1>hi</h1>
+</body></html>
+PASS: linuxabi-g5-dom（guest 内 Chrome 131 渲染并 dump 出 <h1>hi</h1>）
+```
+
+**卡了很久的根因**：Chrome 131 即使带 `--disable-gpu`，headless 仍会初始化
+ANGLE/SwANGLE，而 SwANGLE 的后端是 **Vulkan**。alpine 的 `chromium` 包**不带**
+SwiftShader ICD（只有 `libvulkan.so.1` 加载器），于是：
+
+```
+ERR vk_renderer.cpp:181 (VerifyExtensionsPresent): Extension not supported: VK_KHR_surface
+ERROR gl_display.cc(497) eglInitialize: Internal Vulkan error (-7)
+ERROR gl_display.cc(801) Initialization of all EGL display types failed
+FATAL check.cc(381) Check failed: false. NOTREACHED ...
+```
+
+单进程模式下这条 FATAL 直接带走整个浏览器；多进程模式下带走 GPU 进程，页面
+永远拿不到合成器。之前反复怀疑的内核 ABI 缺口（VMA/mmap/exec/shm）其实已经
+修完了，最后这一环是**根文件系统缺一个包**。
+
+**修法**：chrome rootfs 的 apk 清单从 `chromium` 改成
+`chromium chromium-swiftshader`（community 仓库，版本与 chromium 严格对应：
+131.0.6778.108-r0）。这个包只装两个文件：
+
+```
+/usr/lib/chromium/libvk_swiftshader.so
+/usr/lib/chromium/vk_swiftshader_icd.json
+```
+
+ANGLE 通过后者找到 SwiftShader 的 Vulkan ICD，`eglInitialize` 成功，Vulkan
+错误消失，DOM 正常渲染。
+
+**顺带确认没被带偏的两件事**（都在这一轮之前修好，缺一不可）：
+- 多线程进程被 `timeout` 杀掉后，父进程收不到 wait —— 现在 `chrome-sp-rc=`
+  能正常打印；
+- Chrome 的 `/tmp` 共享内存段（`--disable-dev-shm-usage`）跨进程串味 ——
+  `Corruption detected in shared-memory segment` 归零（D.5 第 2 条）。
+
+**仍然没绿**：G5 的“首帧像素上屏”（c6wl + Chrome on Wayland + screendump），
+那是另一条路径（Ozone/Wayland 合成），与本文的 DOM 渲染验收相互独立。

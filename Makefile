@@ -2542,7 +2542,7 @@ $(CHROME_ROOT)/bin/busybox: $(CHROME_ROOT)/.extracted
 # rootfs 内，tarball 更新时随目录一起消失，包变化会重新计算。
 $(CHROME_MARK): $(CHROME_ROOT)/.extracted tools/fetch-apk.py Makefile
 	@python3 tools/fetch-apk.py --root $(CHROME_ROOT) --cache $(ALPINE_PKG_CACHE) \
-		--base $(ALPINE_REPO) --marker $@ chromium
+		--base $(ALPINE_REPO) --marker $@ chromium chromium-swiftshader
 
 $(CHROME_ROOT)/usr/bin/c6chrome-display: $(G3_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)
@@ -2680,6 +2680,13 @@ x86-chrome: caps-check-x86 $(CD0_BIN) $(CHROME_CPIO)
 
 # 真正跑 guest Chrome 需要 ISO + 第二块盘（rootfs.img 走 fw_cfg）。
 x86-chrome-run: x86-chrome $(CHROME_DISK)
+
+# G5-DOM 验收：guest 里的 Chrome 131 渲染并 --dump-dom 输出 <h1>hi</h1>。
+# （SwANGLE 需要 SwiftShader ICD，rootfs 里的 chromium-swiftshader 包提供。）
+check-linuxabi-g5-dom: x86-chrome-run
+	@G5_SKIP_BUILD=1 bash tools/check-linuxabi-g5-dom.sh
+
+.PHONY: check-linuxabi-g5-dom
 
 # G5：同一套 Chrome rootfs，内核换成 C6OS_G5（c6wl + Chrome on Wayland）。
 G5_KER := $(X86)/g5/flat.bin
