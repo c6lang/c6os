@@ -257,7 +257,20 @@ void lx_sig_send_one(LxProc *t, u32 sig, int to_group)
         return;
     }
     if (sig == (u32)LX_SIGKILL) {
-        lx_proc_exit_sig(sig);
+        /* SIGKILL 必须杀**目标**，不是调用者。以前这里直接 lx_proc_exit_sig(sig)
+         * ——它在 cur_() 上生效，于是 `kill(pid, SIGKILL)` 把发信号的人自己干掉
+         * （G5 的 g5shot 超时 kill 子进程时把自己杀了，shell 报 Killed/137）。
+         * 目标不在当前 CPU 上时只能挂成 pending，等它自己下次被调度时死。 */
+        LxProc *cp = lx_cur_proc();
+
+        if (t == cp) {
+            lx_proc_exit_sig(sig);
+            return;
+        }
+        t->killed = 1u;
+        t->sig_pending |= 1ull << (sig - 1u);
+        t->sig_code[sig] = (u32)LX_SI_USER;
+        lx_proc_wake(t);
         return;
     }
     if (sig == (u32)LX_SIGSTOP || sig == (u32)LX_SIGTSTP || sig == (u32)LX_SIGTTIN ||

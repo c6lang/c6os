@@ -467,16 +467,12 @@ static int norm_(const char *in, char *out, u64 cap)
  * 清 g_vpath、丢掉共享页缓存；文件关闭仍然每次都通知 VFS 层（它自己也有计数）。
  */
 static u32 *g_vref;                 /* slot -> linux 层引用数 */
-static u64 *g_shmpa;                /* slot -> MAP_SHARED 页缓存物理基址 */
-static u64 *g_shmpg;                /* slot -> 页数 */
 
 static u64 vmap_init_(void)
 {
     if (g_vref == (u32 *)0) {
         g_vref = (u32 *)port_kcalloc((u64)OS_MAX_FILES, (u64)sizeof(u32));
-        g_shmpa = (u64 *)port_kcalloc((u64)OS_MAX_FILES, (u64)sizeof(u64));
-        g_shmpg = (u64 *)port_kcalloc((u64)OS_MAX_FILES, (u64)sizeof(u64));
-        if (g_vref == (u32 *)0 || g_shmpa == (u64 *)0 || g_shmpg == (u64 *)0) {
+        if (g_vref == (u32 *)0) {
             return 0ull;
         }
     }
@@ -502,16 +498,55 @@ static int vref_dec_(u64 slot)
     return (g_vref[slot] == 0u) ? 1 : 0;
 }
 
-static void shm_slot_drop_(u64 slot)
+/* MAP_SHARED 的 VFS 文件页缓存：**按路径**索引。
+ * 以前按 VFS slot 索引 —— slot 只在一个进程内唯一，父子进程各自 open 同一
+ * 路径会拿到不同 slot，于是两边各分到一批物理页，共享内存立刻分叉
+ * （多进程 Chrome 的 persistent_memory_allocator 又报 Corruption）。
+ * 页缓存不回收：容量上限 SHM_FILE_MAX 个文件，进程退出也不释放（简单、无别名）。 */
+#define SHM_FILE_MAX 48u
+#define SHM_PATH_MAX 120u
+
+typedef struct {
+    char path[SHM_PATH_MAX];
+    u64  pa;
+    u64  pages;
+} ShmFile;
+
+static ShmFile *g_shmfile;
+static u32 g_shmfile_n;
+
+static ShmFile *shm_file_slot_(const char *path)
 {
-    if (slot >= (u64)OS_MAX_FILES || g_shmpa == (u64 *)0) {
-        return;
+    u32 i;
+
+    if (g_shmfile == (ShmFile *)0) {
+        g_shmfile = (ShmFile *)port_kcalloc((u64)SHM_FILE_MAX,
+                                            (u64)sizeof(ShmFile));
+        if (g_shmfile == (ShmFile *)0) {
+            return (ShmFile *)0;
+        }
     }
-    if (g_shmpa[slot] != 0ull) {
-        port_phys_free_pages(g_shmpa[slot], g_shmpg[slot]);
-        g_shmpa[slot] = 0ull;
-        g_shmpg[slot] = 0ull;
+    for (i = 0u; i < SHM_FILE_MAX; i++) {
+        if (g_shmfile[i].path[0] != '\0' && seq_(g_shmfile[i].path, path) != 0) {
+            return &g_shmfile[i];
+        }
     }
+    for (i = 0u; i < SHM_FILE_MAX; i++) {
+        if (g_shmfile[i].path[0] == '\0') {
+            (void)os_str_cpy(g_shmfile[i].path, path, SHM_PATH_MAX);
+            return &g_shmfile[i];
+        }
+    }
+    /* 表满：轮转复用第 (n++ % MAX) 项（Chrome 典型只有几个 shm 段）。 */
+    i = g_shmfile_n % SHM_FILE_MAX;
+    g_shmfile_n++;
+    if (g_shmfile[i].pa != 0ull) {
+        port_phys_free_pages(g_shmfile[i].pa, g_shmfile[i].pages);
+    }
+    g_shmfile[i].pa = 0ull;
+    g_shmfile[i].pages = 0ull;
+    (void)os_str_cpy(g_shmfile[i].path, path, SHM_PATH_MAX);
+    return &g_shmfile[i];
 }
 
 /* mmap(MAP_SHARED) 用：返回 memfd/ramfs 节点数据的页对齐物理基址。 */
@@ -523,12 +558,17 @@ int lx_fs_shared_pa(u64 fd, u64 off, u64 len, u64 *out_pa, u64 *out_pages)
 
     if (f != (LxFile *)0 && f->kind == LX_FD_VFS &&
         f->node < LX_VDIR_BASE && f->node < (u64)OS_MAX_FILES) {
-        u64 slot = f->node;
         u64 need = off + ((len != 0ull) ? len : 4096ull);
         u64 fsz = lx_fs_fd_size(fd);
         u64 pages;
         u64 k;
+        ShmFile *sf;
+        const char *vpath = (g_vpath != (char (*)[LOS_FS_PATH_MAX])0)
+                            ? g_vpath[(u32)f->node] : "";
 
+        if (vpath[0] == '\0') {
+            return -1;                     /* 路径已经没了：退化成私有拷贝 */
+        }
         if (fsz > need) {
             need = fsz;
         }
@@ -539,7 +579,11 @@ int lx_fs_shared_pa(u64 fd, u64 off, u64 len, u64 *out_pa, u64 *out_pages)
         if (vmap_init_() == 0ull) {
             return -1;
         }
-        if (g_shmpg[slot] < pages) {
+        sf = shm_file_slot_(vpath);
+        if (sf == (ShmFile *)0) {
+            return -1;
+        }
+        if (sf->pages < pages) {
             u64 newpa = port_phys_alloc_pages(pages);
             u8 *kp;
 
@@ -550,9 +594,9 @@ int lx_fs_shared_pa(u64 fd, u64 off, u64 len, u64 *out_pa, u64 *out_pages)
             for (k = 0ull; k < pages * 4096ull; k++) {
                 kp[k] = 0u;
             }
-            if (g_shmpa[slot] != 0ull) {
-                u8 *op = (u8 *)port_phys_map(g_shmpa[slot]);
-                u64 n = g_shmpg[slot] * 4096ull;
+            if (sf->pa != 0ull) {
+                u8 *op = (u8 *)port_phys_map(sf->pa);
+                u64 n = sf->pages * 4096ull;
 
                 for (k = 0ull; k < n; k++) {
                     kp[k] = op[k];
@@ -566,11 +610,13 @@ int lx_fs_shared_pa(u64 fd, u64 off, u64 len, u64 *out_pa, u64 *out_pages)
                 }
                 (void)lx_fs_pread_k(fd, (u64)kp, n, 0ull);
             }
-            shm_slot_drop_(slot);
-            g_shmpa[slot] = newpa;
-            g_shmpg[slot] = pages;
+            if (sf->pa != 0ull) {
+                port_phys_free_pages(sf->pa, sf->pages);
+            }
+            sf->pa = newpa;
+            sf->pages = pages;
         }
-        *out_pa = g_shmpa[slot] + off;
+        *out_pa = sf->pa + off;
         *out_pages = ((len != 0ull) ? len : 4096ull) >> 12;
         if (*out_pages == 0ull) {
             *out_pages = 1ull;
@@ -3532,7 +3578,6 @@ void lx_fs_release_vfs(LxFile *f)
     } else {
         (void)LOS_FsClose((INT32)f->node);
         if (vref_dec_(f->node) != 0) {
-            shm_slot_drop_(f->node);
             if (f->node < (u64)OS_MAX_FILES &&
                 g_vpath != (char (*)[LOS_FS_PATH_MAX])0) {
                 g_vpath[(u32)f->node][0] = '\0';

@@ -428,6 +428,10 @@ static u64 unix_connect_stream_(UnixSock *s, UnixSock *t)
         /* 服务端接受端继承监听 socket 的属主，这样客户端 getsockopt
          * (SO_PEERCRED) 看到的是服务端进程的 pid。 */
         g_unix[server_end].owner_pid = t->owner_pid;
+        /* backlog 本身持一份引用：accept 之前不能靠"fd 才引用"，
+         * 否则连接被对端提前关掉时这个对象会被回收，listener 的 pending
+         * 队列里留下悬空 id（G5 里 accept 看不到连接就是这个链）。 */
+        g_unix[server_end].refs = 1u;
         s->peer = server_end;
         s->listener = (u64)(t - g_unix);
         t->pending[t->ptail] = server_end;
@@ -441,9 +445,11 @@ static u64 unix_connect_stream_(UnixSock *s, UnixSock *t)
 u64 lx_unix_accept(u64 fd, u64 uaddr, u64 uaddrlen)
 {
     UnixSock *s = unix_fd_(fd);
+    u64 sid;
 
     if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
     if (s->type != 1u || s->listening == 0u) { return (u64)0 - LX_EINVAL; }
+    sid = (u64)(s - g_unix);
     while (s->pcount == 0u) {
         LxFile *f = lx_fdtab_get(lx_cur_proc()->fd, fd);
 
@@ -452,6 +458,11 @@ u64 lx_unix_accept(u64 fd, u64 uaddr, u64 uaddrlen)
         }
         lx_proc_set_wait(LX_WAIT_PIPE);
         lx_proc_block();
+        /* 阻塞期间 g_unix 可能被 unix_obj_new_ 扩容搬家，旧指针会悬空
+         * （c6wl 的 accept() 就是这样永远看不到新连接：读的是被释放的旧表）。
+         * 每轮都按 id 重新解析。 */
+        s = unix_at_(sid);
+        if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
     }
     {
         u64 server_end = s->pending[s->phead];
@@ -461,6 +472,8 @@ u64 lx_unix_accept(u64 fd, u64 uaddr, u64 uaddrlen)
         s->phead = (s->phead + 1u) % UNIX_BACKLOG;
         s->pcount--;
         cfd = unix_fd_of_obj_(server_end, 0ull);
+        /* unix_fd_of_obj_ 已经给 fd 加了一份引用，这里放掉 backlog 的那份 */
+        unix_drop_(server_end);
         if ((i64)cfd < 0) { return cfd; }
         /* 接受端与客户端对象互相绑定（都用对象 id） */
         if (se != (UnixSock *)0) {
@@ -543,15 +556,26 @@ u64 lx_unix_sendto(u64 fd, u64 ubuf, u64 len, u64 uaddr, u64 ulen)
      * wget 就永远收不到完整的 HTTPS 响应。 */
     f = lx_fdtab_get(lx_cur_proc()->fd, fd);
     nb = (f != (LxFile *)0 && (f->oflags & LX_O_NONBLOCK) != 0u) ? 1 : 0;
-    for (;;) {
-        rc = unix_enq_(t, kbuf, (u32)len, (const LxFile *)0, 0u);
-        if (rc == 0) { break; }
-        if (nb != 0 || t->shut_rd != 0u) {
-            port_kfree((void *)kbuf);
-            return (u64)0 - ((nb != 0) ? LX_EAGAIN : LX_EPIPE);
+    {
+        u64 pid2 = (t != (UnixSock *)0) ? (u64)(t - g_unix) : ~0ull;
+
+        for (;;) {
+            if (t == (UnixSock *)0) {
+                port_kfree((void *)kbuf);
+                return (u64)0 - LX_EPIPE;
+            }
+            rc = unix_enq_(t, kbuf, (u32)len, (const LxFile *)0, 0u);
+            if (rc == 0) {
+                break;
+            }
+            if (nb != 0 || t->shut_rd != 0u) {
+                port_kfree((void *)kbuf);
+                return (u64)0 - ((nb != 0) ? LX_EAGAIN : LX_EPIPE);
+            }
+            lx_proc_set_wait(LX_WAIT_PIPE);
+            lx_proc_block();
+            t = (pid2 != ~0ull) ? unix_at_(pid2) : (UnixSock *)0;
         }
-        lx_proc_set_wait(LX_WAIT_PIPE);
-        lx_proc_block();
     }
     port_kfree((void *)kbuf);
     return len;
@@ -597,10 +621,12 @@ u64 lx_unix_recvfrom(u64 fd, u64 ubuf, u64 len, u64 uaddr, u64 uaddrlen)
     UnixSock *s = unix_fd_(fd);
     UnixMsg *m;
     u32 n;
+    u64 sid3;
 
     if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
     if (s->shut_rd != 0u) { return 0ull; }
     if (lx_user_ok(ubuf, len, C6OS_PROT_W) == 0) { return (u64)0 - LX_EFAULT; }
+    sid3 = (u64)(s - g_unix);
     while (s->count == 0u) {
         LxFile *f = lx_fdtab_get(lx_cur_proc()->fd, fd);
         UnixSock *t = (s->peer != ~0ull) ? unix_at_(s->peer) : (UnixSock *)0;
@@ -618,6 +644,9 @@ u64 lx_unix_recvfrom(u64 fd, u64 ubuf, u64 len, u64 uaddr, u64 uaddrlen)
         }
         lx_proc_set_wait(LX_WAIT_PIPE);
         lx_proc_block();
+        s = unix_at_(sid3);
+        if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
+        t = (s->peer != ~0ull) ? unix_at_(s->peer) : (UnixSock *)0;
     }
     if (s->type == 1u) {                   /* STREAM：字节流，跨消息合并 */
         LxFile pass[UNIX_PASS_MAX];
@@ -651,6 +680,7 @@ u64 lx_unix_sendmsg(u64 fd, u64 umsg, u64 flags)
     LxFile pass[UNIX_PASS_MAX];
     u32 nfd = 0u;
     u32 i;
+    u64 tid2 = ~0ull;
     int rc;
 
     if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
@@ -699,6 +729,7 @@ u64 lx_unix_sendmsg(u64 fd, u64 umsg, u64 flags)
         }
     }
     t = s->peer != ~0ull ? unix_at_(s->peer) : (UnixSock *)0;
+    tid2 = (t != (UnixSock *)0) ? (u64)(t - g_unix) : ~0ull;
     if (t == (UnixSock *)0) { return (u64)0 - LX_ECONNREFUSED; }
     buf = (u8 *)port_kcalloc(1ull, total ? total : 1ull);
     if (buf == (u8 *)0) { return (u64)0 - LX_ENOMEM; }
@@ -725,12 +756,17 @@ u64 lx_unix_sendmsg(u64 fd, u64 umsg, u64 flags)
         int nb = (f != (LxFile *)0 && (f->oflags & LX_O_NONBLOCK) != 0u) ? 1 : 0;
 
         while (rc != 0) {
-            if (nb != 0 || t->shut_rd != 0u) {
+            if (nb != 0 || t == (UnixSock *)0 || t->shut_rd != 0u) {
                 port_kfree((void *)buf);
                 return (u64)0 - ((nb != 0) ? LX_EAGAIN : LX_EPIPE);
             }
             lx_proc_set_wait(LX_WAIT_PIPE);
             lx_proc_block();
+            t = (tid2 != ~0ull) ? unix_at_(tid2) : (UnixSock *)0;
+            if (t == (UnixSock *)0) {
+                port_kfree((void *)buf);
+                return (u64)0 - LX_EPIPE;
+            }
             rc = unix_enq_(t, buf, (u32)total, pass, nfd);
         }
     }
@@ -741,6 +777,7 @@ u64 lx_unix_sendmsg(u64 fd, u64 umsg, u64 flags)
 u64 lx_unix_recvmsg(u64 fd, u64 umsg, u64 flags)
 {
     UnixSock *s = unix_fd_(fd);
+    u64 sid5;
     u64 iov, niov, ctl, ctllen, total = 0ull;
     u8 *buf;
     u32 i;
@@ -761,6 +798,7 @@ u64 lx_unix_recvmsg(u64 fd, u64 umsg, u64 flags)
     /* Wayland/CDP 常把 8KB 缓冲交给 recvmsg，而每个 Unix 消息槽只有 4KB；
      * Linux 语义是短读而不是 EINVAL。 */
     if (total > UNIX_MSG_MAX) { total = UNIX_MSG_MAX; }
+    sid5 = (u64)(s - g_unix);
     while (s->count == 0u) {
         LxFile *f = lx_fdtab_get(lx_cur_proc()->fd, fd);
         UnixSock *t = (s->peer != ~0ull) ? unix_at_(s->peer) : (UnixSock *)0;
@@ -774,6 +812,8 @@ u64 lx_unix_recvmsg(u64 fd, u64 umsg, u64 flags)
         }
         lx_proc_set_wait(LX_WAIT_PIPE);
         lx_proc_block();
+        s = unix_at_(sid5);
+        if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
     }
     buf = (u8 *)port_kcalloc(1ull, total ? total : 1ull);
     if (buf == (u8 *)0) { return (u64)0 - LX_ENOMEM; }
@@ -948,6 +988,55 @@ u64 lx_unix_get_passcred(u64 fd)
 
     if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
     return (u64)s->passcred;
+}
+
+/* 看门狗用：把整张 unix socket 对象表打出来（卡死时看谁在等谁）。
+ * 一行一个还活着的对象：id / refs / peer / owner / listening / 队列 / shut / path。 */
+void lx_unix_dump_all(void)
+{
+    extern void port_puts(const char *);
+    extern void port_putc(int);
+    static const char hexd[] = "0123456789abcdef";
+    u32 i;
+    u32 shown = 0u;
+
+    if (g_unix == (UnixSock *)0) {
+        return;
+    }
+    for (i = 0u; i < g_unix_cap && shown < 24u; i++) {
+        UnixSock *s = &g_unix[i];
+        u64 vals[5];
+        u32 vi;
+        u32 k;
+
+        if (s->used == 0u) {
+            continue;
+        }
+        shown++;
+        vals[0] = (u64)i;
+        vals[1] = (u64)s->refs;
+        vals[2] = s->peer;
+        vals[3] = (u64)s->owner_pid;
+        vals[4] = (u64)s->count;
+        port_puts("[ux] id=");
+        for (vi = 0u; vi < 5u; vi++) {
+            int sh;
+
+            for (sh = (vi == 2u) ? 60 : 28; sh >= 0; sh -= 4) {
+                port_putc((int)hexd[(vals[vi] >> (u32)sh) & 15ull]);
+            }
+            port_puts((vi == 0u) ? " refs=" : (vi == 1u) ? " peer=" :
+                      (vi == 2u) ? " owner=" : (vi == 3u) ? " cnt=" : " lst=");
+        }
+        port_puts((s->listening != 0u) ? "1" : "0");
+        port_puts(" sh=");
+        port_putc('0' + (int)(((s->shut_wr << 1) | s->shut_rd) & 15u));
+        port_puts(" p=");
+        for (k = 0u; k < UNIX_PATH_MAX && s->path[k] != '\0' && k < 28u; k++) {
+            port_putc((int)s->path[k]);
+        }
+        port_puts("\n");
+    }
 }
 
 /* 看门狗用：把某个 unix socket 对象的连接关系打出来。

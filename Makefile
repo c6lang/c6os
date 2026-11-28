@@ -1069,7 +1069,7 @@ X86S_C6    := $(X86S_MAIN) kernel/task.c6 kernel/tick.c6 \
 
 # personality 的 bring-up 目标（L1 ring3 / L2 ELF）不链接调度器，
 # 免得带入 port_cur_ctx 之类的调度钩子。
-ifneq ($(filter user elf g0 g0n g1 g1f g2 fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5,$(X86S_NAME)),)
+ifneq ($(filter user elf g0 g0n g1 g1f g2 fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5 g5fb,$(X86S_NAME)),)
 X86S_C6    := $(X86S_MAIN)
 endif
 
@@ -1082,7 +1082,7 @@ X86S_C6        += kernel/vfs.c6 kernel/romfs.c6 kernel/ramfs.c6 \
                   kernel/fsapi.c6 kernel/blkdev.c6 kernel/fatfs.c6 kernel/heap.c6
 # vfs 走的是"精简对象列表"，里面本来就有 mmu.o/ata.o；只有默认完整内核目标
 # 才需要额外补这两个（重复传同一个 .o 会 multiple definition）。
-ifneq ($(filter user elf fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5,$(X86S_NAME)),)
+ifneq ($(filter user elf fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5 g5fb,$(X86S_NAME)),)
 X86S_OBJ_EXTRA :=
 else
 X86S_OBJ_EXTRA := $(X86S_DIR)/obj/mmu.o $(X86S_DIR)/obj/ata.o $(X86S_DIR)/obj/fwcfg.o
@@ -1125,7 +1125,7 @@ X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
 endif
 
 # L2/L3 载荷：再多带磁盘、ELF64 加载器与 initramfs。
-ifneq ($(filter elf g0 g0n g1 g1f g2 fs dyn vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw chrome g4 g5,$(X86S_NAME)),)
+ifneq ($(filter elf g0 g0n g1 g1f g2 fs dyn vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw chrome g4 g5 g5fb,$(X86S_NAME)),)
 X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
               $(X86S_DIR)/obj/console.o $(X86S_DIR)/obj/irq.o \
               $(X86S_DIR)/obj/irq_asm.o $(X86S_DIR)/obj/libc.o \
@@ -2634,6 +2634,19 @@ $(CHROME_ROOT)/usr/bin/tfutex: $(TFUTEX_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)
 	cp $(TFUTEX_ELF) $@
 
+G5SHOT_SRC := tests/g5shot.c
+G5SHOT_ELF := $(X86)/g5shot.elf
+
+$(G5SHOT_ELF): $(G5SHOT_SRC)
+	@mkdir -p $(dir $@)
+	# -fno-stack-protector：guest 里 fork 出来的父进程会被内核某处破坏栈 canary
+	# （见 tests/tgroup.c 的同一现象），本程序不需要 canary，先关掉。
+	gcc -static -Os -s -fno-stack-protector -o $@ $< -lz
+
+$(CHROME_ROOT)/usr/bin/g5shot: $(G5SHOT_ELF) $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $(G5SHOT_ELF) $@
+
 TGROUP_SRC := tests/tgroup.c
 TGROUP_ELF := $(X86)/tgroup.elf
 
@@ -2660,7 +2673,7 @@ $(CHROME_CPIO): $(CHROME_ROOT)/.extracted $(CHROME_MARK) \
 	$(CHROME_ROOT)/usr/bin/c6chrome-display $(CHROME_ROOT)/usr/bin/c6wl \
 	$(CHROME_ROOT)/usr/bin/c6mmtest $(CHROME_ROOT)/usr/bin/g5spawn \
 	$(CHROME_ROOT)/usr/bin/mstress $(CHROME_ROOT)/usr/bin/mreuse $(CHROME_ROOT)/usr/bin/tsig $(CHROME_ROOT)/usr/bin/tthr $(CHROME_ROOT)/usr/bin/tfutex \
-	$(CHROME_ROOT)/usr/bin/tgroup \
+	$(CHROME_ROOT)/usr/bin/tgroup $(CHROME_ROOT)/usr/bin/g5shot \
 	$(CHROME_ROOT)/usr/bin/tdev \
 	tools/mk-initramfs.py
 	python3 tools/mk-initramfs.py $@ $(CHROME_ROOT)
@@ -2698,6 +2711,25 @@ x86-g5: caps-check-x86 $(CD0_BIN) $(CHROME_CPIO)
 	$(MAKE) X86S_NAME=g5 X86S_MAIN=tests/t_iso_alpine.c6 LINUX_ABI=1 C6OS_VFS=1 \
 		C6OS_NET=1 C6_DEFS=-DC6OS_G5=1 $(G5_KER)
 	python3 tools/mkiso.py --boot $(CD0_BIN) --kernel $(G5_KER) -o $(G5_ISO)
+
+# G5 首帧上屏（截图路径）：Chrome --headless=old --screenshot → g5shot 解码 PNG
+# 并缩放写 /dev/fb0。验收：tools/check-linuxabi-g5-fb.sh。
+G5FB_KER := $(X86)/g5fb/flat.bin
+G5FB_ISO := $(X86)/g5fb/g5fb.iso
+
+x86-g5fb: caps-check-x86 $(CD0_BIN) $(CHROME_CPIO)
+	@rm -rf $(X86)/g5fb
+	@mkdir -p $(X86)/g5fb
+	$(MAKE) X86S_NAME=g5fb X86S_MAIN=tests/t_iso_alpine.c6 LINUX_ABI=1 C6OS_VFS=1 \
+		C6OS_NET=1 C6_DEFS=-DC6OS_G5FB=1 $(G5FB_KER)
+	python3 tools/mkiso.py --boot $(CD0_BIN) --kernel $(G5FB_KER) -o $(G5FB_ISO)
+
+x86-g5fb-run: x86-g5fb $(CHROME_DISK)
+
+check-linuxabi-g5-fb: x86-g5fb-run
+	@G5_SKIP_BUILD=1 bash tools/check-linuxabi-g5-fb.sh
+
+.PHONY: x86-g5fb x86-g5fb-run check-linuxabi-g5-fb
 
 x86-g5-run: x86-g5 $(CHROME_DISK)
 
