@@ -4722,9 +4722,30 @@ int s3_direct_send_auth(void)
      * 多大的帧准备的），然后把我们自己的 AUTH 帧指针塞进它的
      * wrapper（`eb+4` 指向的结构里 `+4` 是帧数据指针）。
      * 这样 eb 是库的、帧是我们的，两边都成立。 */
-    /* §2291 **改用 type 3**（§2287 已修好它的上限）。
-     * 库自己也是用 type 3 装 32 字节以内的管理帧。 */
-    eb  = (u8 *)ic_ebuf_alloc(0u, 3u, 32u);
+    /* §2292 ★★★★★ **补上限与分配必须紧挨着，中间不插任何调用。**
+     *
+     * §2291 的直发版本在 5 次里全失败，而 §2287 里"补完上限立刻分配"
+     * 是成功的 ⇒ 上限会被库在两者之间重置。这里把两步放在同一条直线上，
+     * 并把分配失败那一刻的 `desc3+14/+16` 一起记进 RTC，把"谁清的"钉死。 */
+    {
+        extern unsigned char g_eb_list_desc[];
+        volatile u8 *d = (volatile u8 *)(void *)g_eb_list_desc;
+        volatile u32 *q = (volatile u32 *)(void *)0x500016F0u;
+        /* §2293 ★★★★★ **`used`（+14）只增不减，必须一起清零。**
+         *
+         * §2292 真板取证：分配失败那一刻 `desc3.used = 16 == limit = 16`
+         * ⇒ 池子是被**用完**的，不是被禁用的。
+         * 而 `esf_buf_recycle` 只在少数路径上归还，扫描/关联期间分配的
+         * 从来不还 ⇒ used 单调上涨，很快撞上限。
+         * 这里在分配前把 used 清零、把上限设成 16，然后立刻分配。 */
+        *(volatile unsigned short *)(void *)(d + 60u + 14u) = 0u;
+        *(volatile unsigned short *)(void *)(d + 60u + 16u) = 16u;
+        eb = (u8 *)ic_ebuf_alloc(0u, 3u, 32u);
+        q[0] = 0xF0F0u;
+        q[1] = (u32)*(volatile unsigned short *)(void *)(d + 60u + 14u);  /* used */
+        q[2] = (u32)*(volatile unsigned short *)(void *)(d + 60u + 16u);  /* limit */
+        q[3] = (u32)eb;
+    }
     wr  = 0;
     frm = (u8 *)osi_malloc(64u);
     if (eb != 0) {
