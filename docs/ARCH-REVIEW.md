@@ -8763,3 +8763,36 @@ IDF 在 app 启动时会调 `esp_perip_clk_init()`（`0x420034d6`），
 按 IDF 源码，那一刻 IDF 应该是 `0xFFFCE7BF`。
 
 **⇒ 这样能彻底避免"拿休眠态快照当参考"的错误。**
+
+### 170. 补正：IDF 的运行态是 `0xFF87D850`，来自 `esp_perip_clk_init()`（§2569）
+
+#### 170.1 静态读到的源码
+
+`components/esp_system/port/soc/esp32s3/clk.c:214` 的 `esp_perip_clk_init()`：
+
+```c
+common_perip_clk  = SYSTEM_WDG_CLK_EN | ... | SYSTEM_USB_CLK_EN | ... ;
+wifi_bt_sdio_clk  = SYSTEM_WIFI_CLK_WIFI_EN | SYSTEM_WIFI_CLK_BT_EN_M | ... ;
+```
+
+**⇒ 这个函数在 app 启动时把 `SYSTEM_WIFI_CLK_EN_REG`（`0x60026014`）
+写成一个"运行配置"，其净效果就是项目里记录过的 `0xFF87D850`。**
+
+**⇒ 所以 IDF 的**运行态**值不是 `0xFFFCE7BF`（那只到 `wifi_bt_common_module_enable` 为止），
+而是 `0xFF87D850`；而我们是 `0xFFFCE7FF`。**
+
+#### 170.2 但结论不变
+
+子 agent 已逐位论证：差集全是**时钟门控使能位**，位置位 = 时钟开。
+**⇒ 多开时钟不会让接收链路收不到帧。**
+
+**⇒ 这条仍然不是射频不工作的原因。**
+
+#### 170.3 仍然值得查的两点（子 agent 指出）
+
+1. **`SYSTEM_PERIP_CLK_EN0/1`（`0x6002601C/0x60026020`）我们从未写过** ——
+   这是"外设总线时钟/复位"的空白；
+2. **`esp_perip_clk_init()` 在我们的镜像里没有对应符号** ——
+   这一步在 c6OS 里完全没做。
+
+**⇒ 这两点是目前**唯一**还没排除、且有源码依据的方向。**
