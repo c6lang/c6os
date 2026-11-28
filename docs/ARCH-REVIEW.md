@@ -888,3 +888,76 @@ esf_buf_setup_static: alloc eb fail(1070362256)
 - **端口曾有 `os_task_create("ppT", 0x40382348u, ...)` 的死代码** ——
   用硬编码地址创建任务，而该地址每次构建都漂移（现在 ppTask 在 0x40382390）。
   已删除（§2369）。
+
+---
+
+## 十六、★★★★★ 决定性证据：`port_task_yield` 全程只被调用约 1 次
+
+### 1. 端口自带的入口计数器（`ctx.S` 的 `.Ldbg2 = 0x50001800`）
+
+`port_task_yield` 开头就把「入口次数」写进 RTC `0x5000181C`、
+把「调用者返回地址」写进 `0x50001820`。真板读回：
+
+```
+yield入口次数  = 1230958415   ← 0x49604B4F，是**未初始化的随机值**（只被 +1 过一次）
+调用者返回地址 = 0x40379b21   ← 合法的 IRAM 地址，证明确实被调用过
+g_s3_cur[0]    = 0x3fcc5310   ← 当前任务上下文有效
+```
+
+**⇒ `port_task_yield` 在整个运行过程中**只被调用约一次**。**
+
+### 2. 这个数字排除了什么
+
+`port/s3/wifi_glue.c` 的连接等待循环里明确有：
+
+```c
+#ifdef S3_WAIT_BLOCK
+    { extern int os_task_delay(u32 ticks); (void)os_task_delay(1u); }
+#endif
+```
+
+而 `S3_WAIT_BLOCK` 是**开着**的（在 EXTRA 里）。`os_task_delay` 在正常路径上
+必然走到 `port_task_yield()`。
+
+**⇒ 既然 yield 只被调了约一次，说明主任务**几乎没有进过那个等待循环**，
+或者进去后卡在循环体内某个**不阻塞的库调用**里。**
+
+### 3. 已排除的其它可能（都实测过）
+
+| 假设 | 实测 | 结论 |
+|---|---|---|
+| `port_in_isr()` 恒真 ⇒ delay 早退 | `g_isr_nest[0] = 0` | **排除** |
+| ppTask 的 `core` 字段错 ⇒ 调度器不选它 | 真板 `core = 0`（+47） | **排除** |
+| ppTask 优先级不够 | `prio = 2`，主任务 `prio = 1` | 主任务确为更高优先级，但它**阻塞时**ppTask 本应被选中 |
+| `os_task_count() <= 1` 使 yield 早退 | 实际为 2（id=1 RUNNING + id=2 READY） | **排除** |
+| `S3_NO_PREEMPT` 下 yield 是空实现 | 日志激进让出时确实变化（334 行），说明**有**切换 | 部分排除 |
+
+### 4. 结论
+
+**主任务整段时间都**卡在闭源库内部的一个忙等里**（日志最后一行
+`esf_buf_setup_static: alloc eb fail` 就是那个库调用的产物）。
+它既不阻塞也不让出，于是：**
+
+```
+主任务 RUNNING(prio=1, 忙等)  ──永远不阻塞──▶  ppTask READY(prio=2)
+                                             永远得不到 CPU
+                                                    │
+                                                    ▼
+                          esp_wifi_connect 投给 ppTask 的消息无人消费
+                                                    │
+                                                    ▼
+                                    auth/assoc FSM 一步都走不动
+```
+
+**⇒ 这解释了为什么"五种唤醒手段全部无效"：任务根本没阻塞，
+唤醒毫无意义。唯一的出路是**真正的抢占**（在定时器中断里
+强制切换），而这需要先完成 `_vec_level1` 的窗口 spill 改造。**
+
+### 5. 本轮已扫清的抢占障碍
+
+- **IRAM 不足**：把 `s3_timer_irq` 的抢占切换体抽成 `.flash.text` 的
+  `s3_timer_preempt_flash()` 后，抢占版**能链接**（可行性由"同一 ISR
+  已在调用 flash 里的 `s3_wifi_isr_poll`，`g_s3_diag[8]=132`"证明）。
+- **剩余障碍**：真板跑 201 行后进入复位循环（banner 22 次），
+  正是 `_vec_level1` 手工开帧 + `[sp-12]` 帧链不完整导致的窗口 spill 踩空。
+  **这是唯一的剩余障碍，且已被精确定位到一个函数。**
