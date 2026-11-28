@@ -3648,3 +3648,56 @@ D.46 之后 G0~G7 里只剩 G1（既有红，见 D.45.1）和 G8。G8 一直是"
 7. 按键触发：`lx_evdev_push()` 里认 `KEY_POWER/KEY_SLEEP`；
 8. `tools/check-linuxabi-g8.sh`：QEMU 侧用 QMP `system_wakeup` 触发唤醒，断言
    chrome pid 不变、fb 内容哈希一致、时间戳 ±1 tick；真机侧再说。
+
+### D.48 `make s3` 链接修回来了 —— G8 真机验收的第一块挡路石
+
+D.47.4 记的那笔"既有失败"，这轮补掉了。`make s3` 现在能出镜像：
+
+```
+$ make s3
+Merged 1 ELF section.
+Successfully created ESP32-S3 image.
+chkimg: OK（2 个 flash 段，文件偏移 == LMA）
+$ ls -l build/s3/c6os.elf build/s3/c6os.bin
+-rwxr-xr-x 209388 build/s3/c6os.elf
+-rw-r--r-- 105792 build/s3/c6os.bin
+$ make check-host-g8
+PASS: t_display565（RGB565 转换 + 最近邻缩放）
+```
+
+#### D.48.1 实际缺 19 个符号，不是 1 个
+
+重新完整链接后 `ld` 报出来的是 19 个（D.47.4 用旧 .o 做差集只看到 7 个，因为
+其余符号在那个时点的 .o 里还没被拉起来）：
+
+```
+数据（wifi_glue.c 里按 `extern unsigned char x[]` 使用）：
+  g_ic  g_wifi_nvs  g_wifi_menuconfig  g_eb_list_desc
+函数（IDF 入口 / wifi_glue 的 process 壳）：
+  esp_wifi_set_config  esp_wifi_set_mode  ieee80211_timer_do_process
+  s3_w2c_queue_recv  wifi_init_process  wifi_set_config_process
+  wifi_set_mode_process  wifi_start_process
+--wrap 目标：
+  __real_ieee80211_regdomain_check_channel  __real_ieee80211_send_setup
+  __real_ieee80211_timer_process  __real_ppTask
+  __real_scan_bitmap_to_channel_list  __real_set_channel_rfpll_freq
+  __real_wDev_AppendRxBlocks
+```
+
+#### D.48.2 桩怎么写才安全
+
+全部加在 `port/s3/wifi_stub.c` 的 `#if !defined(S3_WITH_WIFI)` 段里 —— 真 WiFi
+镜像（`S3_WITH_WIFI`）整段排除，绝不和闭源库的强符号抢；数据符号按调用方的
+`extern unsigned char x[]` 口径给足缓冲区（`g_ic/g_wifi_nvs/g_wifi_menuconfig`
+各 4KB、`g_eb_list_desc` 1KB），函数一律返回失败值，绝不假装成功
+（`esp_wifi_start()` 返回 -1 的老约定保持一致）。
+
+#### D.48.3 现在的边界
+
+- ✅ `make s3` 出 `c6os.elf` / `c6os.bin`，`chkimg` 通过；
+- ✅ 宿主单测 `check-host-g8` 仍 PASS；
+- ⛔ 仍**没有**：`/sys/power/state`、全局冻结器、ACPI PM1a/RTC 唤醒源、
+  evdev→挂起按键、`tools/check-linuxabi-g8.sh`（D.47.6 的第 3~8 步）。
+
+也就是说：G8 从"连镜像都链不出来"推进到"镜像能出、显示复用的宿主单测能过"，
+真机/休眠那一半仍是下一步的活。
