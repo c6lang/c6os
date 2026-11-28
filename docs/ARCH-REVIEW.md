@@ -658,3 +658,93 @@ pp_sig_cnt[0..3] = 192 192 192 192   ← 0xC0 = 未初始化填充
 **修 `os_task_wake_first` 的匹配逻辑 —— 让它在扫描时能按
 `wait_obj` + `wait_kind` 找到以 state=BLOCKED 挂着的任务。
 这是内核层修复，不是端口补丁。**
+
+---
+
+## 十三、ppTask 生命周期实测：进入一次，永不返回（§2361-§2364）
+
+### 1. 用端口自带的入口探针确认
+
+**`S3_PP_TRACE` 会把 ppTask 入口换成 `/`+`s3_pp_task_entry`，
+进入时 `g_s3_diag[35]++`，返回时写 `0xEEEE0000`。**
+
+```
+g_s3_diag[35] = 1              ← ppTask 入口**只执行过一次**
+g_s3_diag[36] = 0x3fcd4f48     ← 是 arg，不是 0xEEEE0000 ⇒ **它没有返回**
+```
+
+**⇒ ppTask 作为任务确实启动了（不是没建），但进去之后**再也没出来**。**
+
+### 2. 四种唤醒手段全部无效（真板逐一验证）
+
+| 手段 | 结果 |
+|---|---|
+| `os_task_wake_first(q, 6, 0)`（内核原本就在调） | 返回 0，`g_s3_diag[13] = 0` |
+| `os_task_wake_first_id(q, 6, 0)`（显式测量） | 返回 0，**一次都没成功过** |
+| `os_task_wake_all(q, 0)` | 无效，`[35]` 仍是 1 |
+| `os_task_resume(2)`（按 id 强制，触发 20 次） | 无效，`[35]` 仍是 1 |
+| `w_ticks(FOREVER) → 2 tick`（靠超时自唤醒） | 无效，`[35]` 仍是 1 |
+
+**而任务的阻塞状态明确无误：**
+
+```
+g_tasks[1] (id=2):
+  +8   = ppTask 入口地址（与 nm 一致）
+  +24  = 2                     id = 2
+  +28  = 0xC6A50001            存活
+  +44  = 0x00040202            prio=2, state=4 = OS_TASK_BLOCKED
+  +48  = 0x6                   wait_kind = 6 = Q_WAIT_GET
+  +56  = &xphyQueue->q          wait_obj 与 put 传入的指针**完全一致**
+```
+
+**⇒ 任务状态、等待类型、等待对象全都正确，四种唤醒 API 全唤不醒。
+这是内核 `os_task_wake_first` / 阻塞队列实现的缺陷，端口层绕不过去。**
+
+### 3. 队列本身是健康的
+
+```
+WQ.magic = 0x51554531 ✓    WOsQueue.magic = 0x51E5C6A5 ✓
+buf / cap=416 / item_size=8 都正常
+```
+
+**但出现一个**内部矛盾**：任务阻塞在队列上时，队列的 `waiters_get` 却是 0。
+按 `fast.c` 的 `os_queue_get_item`，阻塞在 `os_task_block_wait()` 期间
+`waiters_get` 必须 >= 1。这个矛盾说明阻塞登记和等待计数不是同一套状态。**
+
+### 4. ★★★ 本轮唯一的功能性进展：**去掉端口的"手动泵"反而更好**
+
+**端口原本用 `s3_pp_task_pump(budget)` 在**主任务上下文里直接 call** ppTask 入口。
+反汇编证明 ppTask 是死循环（`4038250c: beqz a4, 403823be` 跳回 recv），
+内联调用它本质上必然挂死或空转。**
+
+**去掉 `-DS3_PP_PUMP` 后的真板对比：**
+
+| 配置 | 日志行数 | `m f auth` |
+|---|---|---|
+| 有泵 | 1214 | **0** |
+| **无泵** | **1249~1251** | **1** ← 库首次构造出认证相关帧 |
+
+**而且日志里出现了 `WiFi Try to connect with next matched AP` ——
+连接状态机第一次走到这一步。**
+
+**⇒ 结论：手动泵一直在**破坏** ppTask 的正常运行。应保持关闭。**
+
+### 5. 现在的完整状态
+
+```
+硬件 → 中断 → 库ISR          ✅ diag[8]=132
+库ISR → 投消息 → 队列        ✅ 269 次压入/弹出，队列健康
+ppTask 任务被创建            ✅ id=2, entry=ppTask, stack=16384
+ppTask 作为任务运行          ⚠️ 进入 1 次后永久阻塞
+ppTask 被唤醒                ❌ 四种内核 API 全部无效
+库构造认证帧                 ✅ m f auth=1（去掉泵之后）
+关联成功                     ❌ m f assoc=0
+```
+
+### 6. 唯一剩下的路
+
+**内核的阻塞队列唤醒必须修。这不是端口补丁能解决的 ——
+需要让 `os_task_wake_first(obj, kind, result)` 能按
+`wait_obj + wait_kind + state==BLOCKED` 找到任务并把它转为 READY。
+
+**在修好之前，ppTask 只能进入一次，WiFi 不可能完成关联。**

@@ -1147,7 +1147,16 @@ static u32 s3_init_noblock(void)
 
 static u32 w_ticks(u32 t)
 {
+#ifdef S3_TICK_WAKE
+    /* §2364 ★★★★★ 绕开内核的对象唤醒缺陷：真板实测
+     * os_task_wake_first / wake_first_id / wake_all / os_task_resume
+     * 全都唤不醒阻塞在队列上的 ppTask（任务 wait_kind=6 且
+     * wait_obj 与 put 传入的指针完全一致，仍返回 0）。
+     * 改成"永远等待 → 2 tick 超时"，让 ppTask 靠定时器自己醒来再排空队列。 */
+    return (t == C6_FOREVER) ? 2u : t;
+#else
     return (t == C6_FOREVER) ? 0u : t;
+#endif
 }
 
 /* ---- 信号量 ---- */
@@ -7494,6 +7503,20 @@ extern int __real_pp_create_task(void);
 __attribute__((section(".flash.text")))
 void s3_timer_sweep(void)
 {
+    /* §2363 ★★★★★ **内核的 os_task_wake_first/wake_all 都唤不醒阻塞在队列上的
+     * ppTask（真板实测：任务 wait_kind=6/wait_obj=队列 却找不到）。
+     * 这里在任务上下文里，只用"队列有积压就按 id 强制 resume"这一个手段兜底。 */
+    {
+        extern int os_task_resume(u32);
+        extern volatile u32 g_s3_diag[];
+        u32 q_ = *(volatile u32 *)(void *)0x3fcef904u;
+        if (q_ >= 0x3f000000u && q_ < 0x40000000u) {
+            if (*(volatile u32 *)(void *)(q_ + 28u) != 0u) {
+                g_s3_diag[17] = g_s3_diag[17] + 1u;
+                (void)os_task_resume(2u);
+            }
+        }
+    }
     extern void ieee80211_timer_do_process(void *msg);
     extern volatile u32 g_s3_diag[];
     u8 tmsg[8];

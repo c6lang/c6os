@@ -65,7 +65,13 @@ int os_sem_post(OsSem *s) {
     if (s->magic != SEM_MAGIC) { fl_unlock(st); return -1; }
     if (s->waiters == 0u) {
         if (s->count < s->max) s->count++;
-    } else if (os_task_wake_first(s, 1u, 0) == 0) {
+    } else {
+        extern unsigned int os_task_wake_first_id(void *, unsigned char, int);
+        extern volatile unsigned int g_s3_diag[40];
+        unsigned int wid = os_task_wake_first_id(s, 1u, 0);
+        g_s3_diag[14] = wid;                    /* §2361 信号量最后唤醒到的 id */
+        if (wid != 0u) { g_s3_diag[15] = g_s3_diag[15] + 1u; }   /* 成功唤醒次数 */
+        if (wid == 0u) { g_s3_diag[16] = g_s3_diag[16] + 1u; }   /* 失败次数 */
         if (s->count < s->max) s->count++;
     }
     fl_unlock(st);
@@ -219,7 +225,11 @@ int os_queue_try_put_item(OsQueue *q, const void *item) {
           extern volatile unsigned int g_s3_diag[40];
           unsigned int wid = os_task_wake_first_id(q, Q_WAIT_GET, 0);
           g_s3_diag[12] = wid;                  /* §2360 最后一次唤醒到的任务 id */
-          if (wid != 0u) { g_s3_diag[13] = g_s3_diag[13] + 1u; } }
+          if (wid != 0u) { g_s3_diag[13] = g_s3_diag[13] + 1u; }
+          /* §2362 ★★★★★ 内核 os_task_wake_first 在任务确实阻塞时仍返回 0。
+           * 用 wake_all 强制把该队列上的所有等待者唤醒。 */
+          { extern void os_task_wake_all(void *, int);
+            os_task_wake_all(q, 0); } }
         r = 0;
     }
     fl_unlock(st);
