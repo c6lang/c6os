@@ -6302,6 +6302,22 @@ void s3_set_scan_params(void *buf)
             int rr = wifi_set_scan_params_process((void *)msg);
             s3_ets_printf("[sp] r=%d ch=%u sec=%u\n", rr,
                           (unsigned)msg[8], (unsigned)msg[9]);
+            /* §2402 ★★★★★ 反汇编 `scan_set_default_params`（0x42031f10）
+             * 证明：它只给 `+4/+8/+12` 补默认值（120/360/30），
+             * **`+0`(min_dwell) 没有补默认值的分支**，入参为 0 就原样
+             * 拷进全局 `app_scan_params[0]` ⇒ min_dwell 恒为 0。
+             * 这里在函数返回后补正（post-hoc，但作用于同一全局，
+             * 必须在真正 perform scan 之前完成）。 */
+            if (rr == 0) {
+                extern unsigned char app_scan_params[];
+                volatile u32 *aps = (volatile u32 *)(void *)app_scan_params;
+                u32 mn = aps[0];
+                u32 mx = aps[1];
+
+                if (mn == 0u) {
+                    aps[0] = (mx != 0u && mx < 120u) ? mx : 120u;
+                }
+            }
         }
     }
 }
