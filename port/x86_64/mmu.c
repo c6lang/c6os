@@ -824,6 +824,84 @@ static void unmap_leaf_(u64 as, u64 va)
     p1[IDX1(va)] = 0ull;
 }
 
+/* 数一个地址空间里"真正挂着物理页"的用户页数（G6 的 RSS 用）。
+ * 以前 /proc/<pid>/status 的 VmRSS 直接拿 VmSize 顶替，Chrome 这种保留了几百
+ * GB 虚拟地址的进程会报出天文数字，量不了内存。这里走一遍 4 级页表：
+ * PML4 → PDPT → PD → PT，只数 present 且 U/S=1 的 4K 页（大页按 2 MB/1 GB 折算）。 */
+u64 port_as_present_pages(u64 as)
+{
+    u64 *pml4;
+    u64 n = 0ull;
+    u32 i4;
+    u32 i3;
+    u32 i2;
+    u32 i1;
+
+    if (as == 0ull) {
+        return 0ull;
+    }
+    pml4 = (u64 *)port_phys_map(as & ~0xfffull);
+    if (pml4 == (u64 *)0) {
+        return 0ull;
+    }
+    for (i4 = 0u; i4 < 512u; i4++) {
+        u64 e4 = pml4[i4];
+        u64 *pdpt;
+
+        if ((e4 & 1ull) == 0ull) {
+            continue;
+        }
+        pdpt = (u64 *)port_phys_map(e4 & 0x000ffffffffff000ull);
+        if (pdpt == (u64 *)0) {
+            continue;
+        }
+        for (i3 = 0u; i3 < 512u; i3++) {
+            u64 e3 = pdpt[i3];
+            u64 *pd;
+
+            if ((e3 & 1ull) == 0ull) {
+                continue;
+            }
+            if ((e3 & 0x80ull) != 0ull) {          /* 1 GB 大页 */
+                if ((e3 & 4ull) != 0ull) {
+                    n += 262144ull;
+                }
+                continue;
+            }
+            pd = (u64 *)port_phys_map(e3 & 0x000ffffffffff000ull);
+            if (pd == (u64 *)0) {
+                continue;
+            }
+            for (i2 = 0u; i2 < 512u; i2++) {
+                u64 e2 = pd[i2];
+                u64 *pt;
+
+                if ((e2 & 1ull) == 0ull) {
+                    continue;
+                }
+                if ((e2 & 0x80ull) != 0ull) {      /* 2 MB 大页 */
+                    if ((e2 & 4ull) != 0ull) {
+                        n += 512ull;
+                    }
+                    continue;
+                }
+                pt = (u64 *)port_phys_map(e2 & 0x000ffffffffff000ull);
+                if (pt == (u64 *)0) {
+                    continue;
+                }
+                for (i1 = 0u; i1 < 512u; i1++) {
+                    u64 e1 = pt[i1];
+
+                    if ((e1 & 1ull) != 0ull) {
+                        n++;
+                    }
+                }
+            }
+        }
+    }
+    return n;
+}
+
 int port_as_map(u64 as, u64 vaddr, u64 paddr, u64 bytes, u32 prot)
 {
     u64 off = 0;

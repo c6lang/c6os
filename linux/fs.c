@@ -1973,6 +1973,9 @@ static u32 proc_status_(char *b, u32 pid)
     o = pvkb_(b, o, vmsize);
     o = pcat_(b, o, "\nVmLck: 0 kB\nVmPin: 0 kB\nVmHWM:");
     o = pvkb_(b, o, vmsize);
+    /* 这里保持"近似值"（= VmSize）：/proc/<pid>/status 是热路径（Chrome 启动
+     * 期会反复读），不能每次都走一遍页表。真实 RSS 走私有系统调用 0x2c9
+     * （按需采样，见 tests/g6bench.c）。 */
     o = pcat_(b, o, "\nVmRSS:");
     o = pvkb_(b, o, vmsize);
     o = pcat_(b, o, "\nRssAnon:");
