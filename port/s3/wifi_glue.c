@@ -8061,6 +8061,27 @@ void s3_timer_sweep(void)
         if (c3 != 0) { r[5] = r[5] + 1u; }
     }
 #endif
+#ifdef S3_EB_LIMIT_SWEEP
+    /* §2287 ★★★★★ **每轮扫掠都补一次 eb 描述符上限。**
+     *
+     * §2286 已把 ROM 的 `ic_ebuf_alloc` 四层调用链全部挖通，
+     * 最终分配器只检查两件事：`desc+16`（上限）非 0、`desc+14`（已用）< 上限。
+     * 而把上限填好的 `s3_prep_desc_cnt()` 只在 init 之前和
+     * `s3_eb_rebuild()`（扫描之后）各跑一次 —— **扫描期间上限可能是 0**。
+     * 这里每轮补写一次（只写 +16、不动 used），然后立刻探一次分配。 */
+    {
+        extern unsigned char g_eb_list_desc[];
+        volatile u8 *d = (volatile u8 *)(void *)g_eb_list_desc;
+        /* §2288 ★★★★★ **只把 type 3 的上限抬高，别的不动。**
+         *
+         * 原状态：desc3 是 `used=4 == limit=4` —— 是**被耗尽**，不是被禁用。
+         * 而 §2286 反汇编 ROM 确认分配器只检查 `limit != 0 && used < limit`。
+         * 把所有 11 个描述符的上限都抬到 64 会把 57KB 的端口堆撑爆
+         * （真板 `[heap] 分配失败 n=1700`）。
+         * 认证帧只用 type 3，所以只给它 16 个位置就够了。 */
+        *(volatile unsigned short *)(void *)(d + 3u * 20u + 16u) = 16u;
+    }
+#endif
 #ifdef S3_MACEV_SAMPLE
     {
         extern volatile u32 g_s3_macev[6];
