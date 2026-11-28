@@ -334,8 +334,16 @@ int s3_chain_valid(void)
      *（`[sp-48, sp-4)`）走到第 3 跳就断 ⇒ 真板 `EPC1=0xffffffd0`(-48)。
      * 这里一路验到帧链尽头（连续 6 跳都合法才算安全）。 */
     prev = sp;
+    /* §2314 ★★★★★ **带范围保护的深链校验。**
+     *
+     * §2313 的 6 跳版本反而更差（142 行 vs 278 行），原因是链短时
+     * `prev-12` 本身就越界读（`prev` 已经跑到栈外）。
+     * 这里在**每次解引用之前**先确认 `prev` 落在合法栈区
+     *（0x3FC00000~0x40000000，与 `s3_chain_valid` 原来的上界一致）。 */
     for (i = 0u; i < 2u; i++) {
-        u32 nxt = *(volatile u32 *)(void *)(prev - 12u);
+        u32 nxt;
+        if (prev < 0x3FC00000u || prev >= 0x40000000u) { return 0; }
+        nxt = *(volatile u32 *)(void *)(prev - 12u);
         if (nxt <= prev || nxt >= 0x40000000u) { return 0; }
         prev = nxt;
     }
