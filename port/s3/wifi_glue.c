@@ -934,6 +934,34 @@ void s3_rx_scan_mgmt(void)
       *(volatile u32 *)(void *)0x60035128u = 0u;
       g_s3_clr35128 = g_s3_clr35128 + 1u; }
 #endif
+#ifdef S3_TXQ_CLEAR
+    /* §2541 ★★★★★★★ **模拟 TX-done 的软件清理。**
+     *
+     * 新推论（推翻 §2538 的解释）：
+     *   - 只有**端口**的代码直接引用 `0x60033D00/08`
+     *     （`hal_mac_txq_enable` 是动态算地址，不出现在字面量里）；
+     *   - 该寄存器低 30 位在每次发送后 **+12**
+     *     （§2490：`c06d0dd4 → c06d0de0`），12 正好是一个描述符的大小；
+     *   ⇒ 低 30 位很可能是**硬件自己推进的 DMA 指针/计数**，
+     *     而不是"我们写坏的地址"。
+     *
+     * 那 valid 位（bit31）一直不干净，更可能是**没人负责清它** ——
+     * 真实流程里 TX-done 中断 → 软件清 valid → 条目回收。
+     * IDF 那边是 0（已被软件清掉），我们这边一直是 0xC0…（没人清）。
+     *
+     * ⇒ 若 TX-done 处理缺失，库就永远不知道 AUTH 已经发完，
+     *   状态机卡在"AUTH 已提交"不再前进 ⇒ 永远不会有 ASSOC。
+     *
+     * 这里**手动模拟那次清理**：把 bit31/30 清掉。
+     * 若库随后自己往下走（出现 ASSOC），就证明缺的是 TX-done 处理。 */
+    {
+        extern volatile u32 g_s3_txq_clr;
+        if ((*(volatile u32 *)(void *)0x60033d00u & 0x80000000u) != 0u) {
+            *(volatile u32 *)(void *)0x60033d00u &= 0x3FFFFFFFu;
+            g_s3_txq_clr = g_s3_txq_clr + 1u;
+        }
+    }
+#endif
 #ifdef S3_ALIGN_CFG13
     /* §2535 ★★★★★ **把 13 个"0 / 非 0"结构性差异的寄存器对齐到 IDF。**
      *
@@ -2656,6 +2684,7 @@ volatile u32 g_s3_conn_yield  = 0u;         /* §2536: connect 后让出次数 *
 volatile u32 g_s3_txq_nz      = 0u;         /* §2538: TXQ 非 0 采样数 */
 volatile u32 g_s3_txq_z       = 0u;         /* §2538: TXQ 为 0 采样数 */
 volatile u32 g_s3_txq_fl      = 0u;         /* §2538: TXQ 非0→0 次数 */
+volatile u32 g_s3_txq_clr     = 0u;         /* §2541: 手动模拟 TX-done 清理次数 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
