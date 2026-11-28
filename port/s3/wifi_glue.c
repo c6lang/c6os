@@ -905,7 +905,7 @@ void s3_rx_scan_mgmt(void)
      * 这里每轮都补一次（库的 `ic_disable_tx` 会清它）。 */
     d = 0x3fc00000u | (*(volatile u32 *)(void *)0x60033088u & 0xFFFFFu);
     g_rx_grab[6] = d;
-    if (d < 0x3fc80000u || d >= 0x3fcf0000u) { return; }
+    if (d < 0x3fc88000u || d >= 0x3fcf0000u) { return; }
 #ifdef S3_RX_WALK
 #define S3_RX_LOOP_MAX 0u
 #endif
@@ -945,12 +945,12 @@ void s3_rx_scan_mgmt(void)
         extern volatile u32 g_s3_ring_n;
         static unsigned char s_ring_done;
         u32 head = 0x3fc00000u | (*(volatile u32 *)(void *)0x60033088u & 0xFFFFFu);
-        if (s_ring_done == 0u && head >= 0x3fc80000u && head < 0x3fcf0000u) {
+        if (s_ring_done == 0u && head >= 0x3fc88000u && head < 0x3fcf0000u) {
             u32 dd = head, k, cnt = 0u;
             for (k = 0u; k < 32u; k++) {
                 u32 nx;
                 cnt++;
-                if (dd < 0x3fc80000u || dd >= 0x3fcf0000u) { break; }
+                if (dd < 0x3fc88000u || dd >= 0x3fcf0000u) { break; }
                 nx = *(volatile u32 *)(void *)(dd + 8u);
                 if (nx == 0u) {
                     *(volatile u32 *)(void *)(dd + 8u) = head;   /* ★ 闭环 */
@@ -994,7 +994,7 @@ void s3_rx_scan_mgmt(void)
             u32 dw0, len, eeof, seof, own_, buf, nx;
             volatile u8 *b;
             u32 q;
-            if (dd < 0x3fc80000u || dd >= 0x3fcf0000u || (dd & 3u) != 0u) { break; }
+            if (dd < 0x3fc88000u || dd >= 0x3fcf0000u || (dd & 3u) != 0u) { break; }
             dw0  = *(volatile u32 *)(void *)dd;
             len  = (dw0 >> 12) & 0xFFFu;
             eeof = (dw0 >> 28) & 1u;
@@ -1030,7 +1030,7 @@ void s3_rx_scan_mgmt(void)
              * 然后：addr3 与最近 8 个出现过的地址之一相同 ⇒ `[31]` 计数
              * （这一条是"排除垃圾"的关键）。 */
             if (eeof == 0u && len >= 34u && len <= 1600u
-                && buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
+                && buf >= 0x3fc88000u && buf < 0x3fcf0000u) {
                 b = (volatile u8 *)buf;
                 if (b[0] == 0x80u && b[1] == 0x00u
                     && b[4] == 0xffu && b[5] == 0xffu && b[6] == 0xffu
@@ -1109,7 +1109,7 @@ void s3_rx_scan_mgmt(void)
     /* §2502：开了 S3_RX_WALK 就把这套失效的字节搜索停掉（上限设 0）。 */
     for (n = 0u; n < S3_RX_LOOP_MAX; n++) {
         u32 buf = *(volatile u32 *)(void *)(d + 4u);
-        if (buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
+        if (buf >= 0x3fc88000u && buf < 0x3fcf0000u) {
             volatile u8 *b = (volatile u8 *)buf;
             u32 i;
 #ifdef S3_RX_WIDE
@@ -7005,11 +7005,11 @@ static int s3_ring_match(u32 want_ch, const char *needle, u32 slot)
      *  解引用得到 0x3fcae590 = ieee80211_ethbroadcast，不是环）。
      * 用之前先校验 desc->next == desc+12。 */
     d = 0x3fc00000u | (*(volatile u32 *)0x60033088u & 0xFFFFFu);
-    if (d < 0x3fc80000u || d >= 0x3fcf0000u) { return 0; }
+    if (d < 0x3fc88000u || d >= 0x3fcf0000u) { return 0; }
     if (*(volatile u32 *)(void *)(d + 8u) != (d + 12u)) { return 0; }
     for (k = 0u; k < 10u; k++) {
         u32 buf = *(volatile u32 *)(void *)(d + 4u);
-        if (buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
+        if (buf >= 0x3fc88000u && buf < 0x3fcf0000u) {
             if (s3_buf_has(buf, needle) != 0) {
                 dg[slot] = want_ch;
                 dg[2] = *(volatile u32 *)(void *)(d + 4u);   /* 命中时的 buffer 指针 */
@@ -7018,7 +7018,7 @@ static int s3_ring_match(u32 want_ch, const char *needle, u32 slot)
             }
         }
         d = *(volatile u32 *)(void *)(d + 8u);
-        if (d < 0x3fc80000u || d >= 0x3fcf0000u) { break; }
+        if (d < 0x3fc88000u || d >= 0x3fcf0000u) { break; }
     }
     return hit;
 }
@@ -7387,11 +7387,11 @@ int s3_wifi_scan(void)
         /* §1826 不要校验 `next == d+12`：`0x60033088` 指向的可能是
          * **环尾**描述符（它的 next 是 0 或回绕），校验会直接放弃搜索。
          * 只要地址在 DRAM 里就搜，next 合法才继续走。 */
-        if (d >= 0x3fc80000u && d < 0x3fcf0000u) {
+        if (d >= 0x3fc88000u && d < 0x3fcf0000u) {
             u32 k;
             for (k = 0u; k < 10u; k++) {
                 u32 buf = *(volatile u32 *)(void *)(d + 4u);
-                if (buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
+                if (buf >= 0x3fc88000u && buf < 0x3fcf0000u) {
                     if (s3_buf_has(buf, (const char *)S3_WIFI_SSID) != 0) {
                         g_s3_diag[12] = 1u;
                         g_s3_diag[13] = g_s3_diag[11];   /* 命中时的信道 */
@@ -7405,7 +7405,7 @@ int s3_wifi_scan(void)
                     if (s3_buf_has(buf, "CMCC") != 0) { g_s3_diag[35] = 1u; }
                 }
                 d = *(volatile u32 *)(void *)(d + 8u);
-                if (d < 0x3fc80000u || d >= 0x3fcf0000u) { break; }
+                if (d < 0x3fc88000u || d >= 0x3fcf0000u) { break; }
             }
         }
     }
@@ -11215,7 +11215,7 @@ int s3_msg_valid(void *msg)
     u32 m0 = (u32)msg;
     u32 code = *(volatile u32 *)(void *)m0;
     u32 h = *(volatile u32 *)(void *)(m0 + 4u);
-    if (m0 < 0x3fc80000u || m0 >= 0x3fcf0000u) { return 0; }
+    if (m0 < 0x3fc88000u || m0 >= 0x3fcf0000u) { return 0; }
     if (code > 110u) { return 0; }
     if (h >= 0x40370000u && h < 0x40400000u) { return 1; }   /* IRAM（含我们的 wrapper） */
     if (h >= 0x42000000u && h < 0x43000000u) { return 1; }   /* flash */
@@ -11232,7 +11232,7 @@ int s3_ioctl_guard(void *msg)
     /* §1820 **指针合法性检查**：真板崩溃点一直是 `l8ui a8, a2, 1`
      * （EXCVADDR=1）⇒ 消息指针是 0 或很小。除了 0 也要挡掉非 DRAM 指针
      * （消息只能来自我们自己的 WiFi 堆）。 */
-    if (m < 0x3fc80000u || m >= 0x3fcf0000u) { return -1; }
+    if (m < 0x3fc88000u || m >= 0x3fcf0000u) { return -1; }
 #ifdef S3_PP_VALIDATE
     /* §1895 处理函数/码号不合法就丢弃：真板 ppTask 崩溃点
      * （epc1=0x42039f0b，在 ieee80211_ioctl_process 里）就是被一条
@@ -11511,7 +11511,7 @@ void __wrap_ieee80211_send_probereq(u32 a1, u32 a2, u32 a3, u32 a4,
      * （生命周期覆盖整个 WiFi 会话）。 */
     {
         u32 vif = (a1 != 0u) ? a1 : (u32)g_s3_diag[28];
-        if (vif >= 0x3fc80000u && vif < 0x3fcf0000u &&
+        if (vif >= 0x3fc88000u && vif < 0x3fcf0000u &&
             *(volatile u32 *)(void *)vif == 0u) {
             extern unsigned char g_ic[];
             *(volatile u32 *)(void *)vif = (u32)(void *)g_ic;
@@ -11557,7 +11557,7 @@ void s3_replay_probe(void)
         u8 *fr = (u8 *)(void *)pa[1];
         for (q = 0u; q < 8u; q++) { mac[q] = 0u; }
         (void)ets_efuse_get_mac(mac);
-        if (fr != 0 && pa[1] >= 0x3fc80000u && pa[1] < 0x3fcf0000u) {
+        if (fr != 0 && pa[1] >= 0x3fc88000u && pa[1] < 0x3fcf0000u) {
             for (q = 0u; q < 6u; q++) { fr[10u + q] = mac[q]; }
         }
     }
@@ -11598,7 +11598,7 @@ void __wrap_ieee80211_send_setup(u32 a1, u32 a2, u32 a3, u32 a4,
         g_s3_diag[36] = ((u32)(unsigned long)__builtin_return_address(0)) & 0x3FFFFFFFu;
         /* §1849 记录**帧内容**：fc 字节 + SA（帧偏移 10..15）——
          * 判断发出去的是 auth/assoc/probe，以及 SA 是否为 0。 */
-        if (a2 != 0u && a2 >= 0x3fc80000u && a2 < 0x3fcf0000u) {
+        if (a2 != 0u && a2 >= 0x3fc88000u && a2 < 0x3fcf0000u) {
             g_s3_diag[35] = (u32)*(volatile u8 *)(void *)a2;
             g_s3_diag[37] = *(volatile u32 *)(void *)(a2 + 10u);
             g_s3_diag[38] = (u32)*(volatile u16 *)(void *)(a2 + 14u);
