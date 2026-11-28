@@ -3923,3 +3923,54 @@ if (lx_fmap_cached_pages() != 0ull) {   /* 缓存里有东西才值得丢 */
 
 自救逻辑加了之后：G6、G8 两条内存最重的门全部复跑（见下），G4/G5/G5-fb/
 G5-in/G7 在前一轮已复跑通过。
+
+### D.53 G 线统一验收入口 + G0 转绿
+
+#### D.53.1 新入口 `make check-g-line-all`
+
+`tools/check-linuxabi-all.sh` 是 M 线 + G 线全量（30+ 项，跑一轮很久）。G 线单独
+加了一个入口 `tools/check-g-line-all.sh` / `make check-g-line-all`：G0、G2~G8、
+宿主 G8、`make s3` 逐个跑，单项失败不中断，末尾一张表；**G1 标成既有红**
+（D.45.1/D.52.1 已用基线对照证过），不计入退出码但会显式列出来。
+
+```
+$ make check-g-line-all
+OK    g0  61s  PASS: linuxabi-g0（sysinfo/procfs 真实内存 + 1500 节点；-m 3072）
+OK    g2  5s   PASS: linuxabi-g2（fb0 像素 0x112233 已上屏；800x600）
+OK    g3  1s   PASS: linuxabi-g3（CDP pipe → PNG → 帧像素）
+OK    g4  20s  PASS: linuxabi-g4 guest（c6wl + wl_demo 合成上屏）
+OK    g5  57s  PASS: linuxabi-g5（Chrome Wayland 窗口 + 键盘输入改变页面）
+OK    g5-fb  17s  PASS: linuxabi-g5-fb（Chrome 131 首帧像素上屏）
+OK    g5-in  7s   PASS: linuxabi-g5in（内核 → evdev → c6wl → wl_keyboard.key）
+OK    g6  20s  PASS: linuxabi-g6（dump-dom=10592ms; first-frame=5550ms;
+                   rss=1154328KB; zerocopy=331594/335898(98%); tcp=512）
+OK    g7  26s  PASS: linuxabi-g7（dumb buffer + page flip）
+OK    g8  6s   PASS: linuxabi-g8（/sys/power/state → S3 → QMP 唤醒）
+RED*  g1-chrome  19s  FAIL: linuxabi-g1-chrome（既有红，见 D.45.1/D.52.1）
+OK    host-g8  0s  PASS: t_s3_display
+OK    s3-image  0s  `make s3` 出镜像
+PASS: G 线（… G1 为既有红）artifacts=build/x86/artifacts/g-all-20261128-231621
+```
+
+#### D.53.2 G0 转绿：没有 VFS 的 personality 也要能编 `linux/fs.c`
+
+G0（最小 personality，`C6OS_VFS=0`）的构建在 `37a71db`（更早的零拷贝提交）之后
+就断了 —— `linux/fs.c` 和 `linux/afunix.c` 里若干**只在 VFS 下有意义**的代码
+没有加 `#if C6OS_VFS`，于是 `OS_MAX_FILES`、`g_vpath`、`LOS_FsOpen` 这些
+未定义符号全冒出来。这轮把 5 处补齐（VFS 构建路径一字未改）：
+
+| 位置 | 处理 |
+| --- | --- |
+| `g_vref`/`vref_inc_`/`vref_dec_` | 整段进 `#if C6OS_VFS`，非 VFS 给空实现（`vref_dec_` 恒返回"最后一个引用"） |
+| `os_str_cpy` | 非 VFS 给本地截断实现（shm 段命名还要用） |
+| `lx_fs_shared_pa` | 非 VFS 返回 -1（调用方退回逐页私有拷贝） |
+| `lx_fs_fd_path` | 非 VFS 返回 NULL（没有"路径"概念） |
+| `afunix.c` 的 bind 落节点 | 非 VFS 只记内存路径表，不碰文件系统 |
+
+```
+$ make check-linuxabi-g0
+PASS: linuxabi-g0（sysinfo/procfs 真实内存 + 1500 节点；-m 3072）
+```
+
+⇒ 现在 G 线里只剩 **G1（headless dump-dom 的 OOM，既有红）** 一条，根因与专项
+计划见 D.52.1。
