@@ -3782,3 +3782,66 @@ PASS: linuxabi-g8（/sys/power/state 写 mem → ACPI S3 → QMP 唤醒 → 进�
 能打出来、紧接着就炸）。同一个镜像里 `write(2)` 一切正常，`g6`/`g5in` 镜像里
 `printf` 也正常 ⇒ 疑似某个 `stat/fstat` 结构填充尺寸或 stdio 初始化路径的问题，
 与 G8 无关但值得单独查。探针改成纯 `write` 后 G8 链路全通。
+
+### D.50 G8 落地（二）：evdev 电源键 = 第二个挂起入口
+
+D.49 只做了 `/sys/power/state` 这一条入口；这轮把"按键 → 挂起"也接上了，
+两条入口走**同一个** `lx_pm_suspend()`。
+
+#### D.50.1 接在哪
+
+`linux/evdev.c` 的 `ev_inject_()`（TDD 注入通道，也是 x86 i8042 最终汇入的
+`lx_evdev_push()` 的上游）：
+
+```c
+    lx_evdev_push((u16)EV_KEY, code, (i32)value);
+    lx_evdev_push((u16)EV_SYN, (u16)SYN_REPORT, 0);
+    /* G8：电源键直接触发 S3。只在按下沿做，且必须在事件入队**之后** */
+    if (value == 1 && (code == KEY_POWER || code == KEY_SLEEP)) {
+        (void)lx_pm_suspend();
+    }
+```
+
+两个细节是有意为之的：
+
+1. **先入队再挂起**：挂起期间用户态读不到 evdev 队列，恢复后这批事件仍在，
+   应用不会觉得"吞了一个按键"；
+2. **只在按下沿**（`value == 1`）：松开沿不重复触发挂起。
+
+`KEY_POWER=116` / `KEY_SLEEP=142` 是 Linux input 的**键码**（不是 PS/2 扫描码），
+和 `C6EVIOCINJECT` 注入的 `struct input_event` 同一口径。
+
+#### D.50.2 探针与门限
+
+`tests/g8probe.c` 加了第二段：`open("/dev/input/event0", O_WRONLY)` →
+`ioctl(C6EVIOCINJECT, {EV_KEY, KEY_POWER, 1})` → 打印 `g8-key-resumed` /
+`g8-key-done`。`tools/check-linuxabi-g8.sh` 相应地加了第 6 段：等
+`g8-key-arming` → `system_wakeup` → 等 `g8-key-done`。
+
+```
+$ bash tools/check-linuxabi-g8.sh
+G8: 探针准备挂起（g8-arming）
+G8: g8-power-state=mem|freeze|standby|
+G8: 提示：QEMU 报 running（PIIX4 不支持 guest 发起 S3，见 D.49.3）
+G8: 已发送 QMP system_wakeup
+G8: 已从 S3 恢复（g8-done）
+G8: 电源键探针准备注入 KEY_POWER
+G8: evdev KEY_POWER 注入 → 挂起 → 唤醒 链路已覆盖
+G8: pid=4 前后一致，墙钟 delta=0s（QEMU 未真正挂起，只验连续性）
+PASS: linuxabi-g8（…；artifacts=build/x86/artifacts/g8-20261128-225433）
+```
+
+#### D.50.3 G8 还差什么（更新 D.47.6）
+
+| 步 | 内容 | 状态 |
+| --- | --- | --- |
+| 1 | 补 `__real_*` 桩，`make s3` 出镜像 | ✅ D.48 |
+| 2 | 拆清"显示复用 / ACPI S3"两个 G8 | ✅ D.47 |
+| 3 | fb0 → S3 面板真的可达（Xtensa 编 `linux/fb.c` 或把 `os_display_present` 挂到 GUI 任务） | ⛔ 仍未做 |
+| 4 | `/sys/power/state` 可写节点 | ✅ D.49 |
+| 5 | PM 核心（冻结/恢复/时基/fb 重放） | ✅ D.49（单 CPU 不需要冻结器） |
+| 6 | 唤醒源：ACPI 协商 + RTC alarm / 串口 | 部分：ACPI 使能已写，唤醒目前靠宿主 QMP `system_wakeup`；RTC alarm 未编程 |
+| 7 | evdev `KEY_POWER/KEY_SLEEP` → 挂起 | ✅ D.50 |
+| 8 | `tools/check-linuxabi-g8.sh` + Makefile 目标 | ✅ D.49/D.50 |
+
+剩下的是第 3 步（S3 板级上屏）和第 6 步的后半（RTC alarm 自唤醒），以及真机取证。

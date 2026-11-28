@@ -15,6 +15,7 @@
  */
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <errno.h>
 
@@ -132,5 +133,46 @@ int main(void)
     out_num((int)getpid());
     out("\n");
     out("g8-done\n");
+
+    /* 第二段：走 evdev 电源键（C6EVIOCINJECT 注入 KEY_POWER），验证
+     * "按键 → 挂起 → 恢复"和 /sys/power/state 是同一条内核路径。 */
+    {
+        struct input_event {
+            long sec;
+            long usec;
+            unsigned short type;
+            unsigned short code;
+            int value;
+        } ev;
+        int dfd;
+
+        out("g8-key-arming\n");
+        dfd = open("/dev/input/event0", O_WRONLY);
+        if (dfd < 0) {
+            out("g8-key-open-fail errno=");
+            out_num(errno);
+            out("\n");
+            return 1;
+        }
+        ev.sec = 0;
+        ev.usec = 0;
+        ev.type = 1;              /* EV_KEY */
+        ev.code = 116;            /* KEY_POWER */
+        ev.value = 1;
+        if (ioctl(dfd, 0x401845f0ul, &ev) != 0) {   /* C6EVIOCINJECT */
+            out("g8-key-inject-fail errno=");
+            out_num(errno);
+            out("\n");
+            (void)close(dfd);
+            return 1;
+        }
+        (void)close(dfd);
+        out("g8-key-resumed ts=");
+        out_num((long)time(0));
+        out(" pid=");
+        out_num((int)getpid());
+        out("\n");
+    }
+    out("g8-key-done\n");
     return 0;
 }
