@@ -2708,6 +2708,10 @@ volatile u32 g_s3_late_auth   = 0u;         /* §2554: 结构合法的 AUTH 应�
 volatile u32 g_s3_late_head   = 0u;         /* §2554: 遍历时的链头 */
 volatile u32 g_s3_late_tick   = 0u;         /* §2554: 触发时的 sweep 计数 */
 volatile u32 g_s3_txfrm[8]    = {0u,0u,0u,0u,0u,0u,0u,0u}; /* §2555: 待发 AUTH 帧字节 */
+volatile u32 g_s3_tp_set      = 0xFFFFFFFFu; /* §2556: set_max_tx_power 返回值 */
+volatile u32 g_s3_tp_get      = 0xFFFFFFFFu; /* §2556: get_max_tx_power 返回值 */
+volatile u32 g_s3_tp_val      = 0xFFFFFFFFu; /* §2556: get 读回的功率值 */
+volatile u32 g_s3_pa_probe    = 0u;          /* §2556: PA 使能相关探针 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -9549,7 +9553,20 @@ void s3_timer_sweep(void)
     {
         extern int esp_wifi_set_max_tx_power(int p);
         int tp = esp_wifi_set_max_tx_power(80);
-        *(volatile u32 *)(void *)0x50001EA0u = (u32)tp;
+        *(volatile u32 *)(void *)0x50001EA0u = (u32)tp;   /* 旧的 RTC 记录，不可信 */
+        /* §2556 ★★★★★ **把 TX 功率"设进去"和"读回来"都记到 .bss。**
+         * §153 已排除所有软件因素、AP 仍不回应 ⇒ 怀疑射频没辐射出去。
+         * 第一步先确认发射功率是否真的被设置：设 80（20dBm）后读回。 */
+        {
+            extern int esp_wifi_get_max_tx_power(void *out);
+            extern volatile u32 g_s3_tp_set, g_s3_tp_get, g_s3_tp_val;
+            g_s3_tp_set = (u32)(int)tp;
+            {
+                u8 tpv = 0u;
+                g_s3_tp_get = (u32)(int)esp_wifi_get_max_tx_power((void *)&tpv);
+                g_s3_tp_val = (u32)tpv;
+            }
+        }
     }
 #endif
 #ifdef S3_MACEV_SAMPLE
