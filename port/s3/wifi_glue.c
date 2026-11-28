@@ -912,6 +912,58 @@ void s3_rx_scan_mgmt(void)
 #ifndef S3_RX_LOOP_MAX
 #define S3_RX_LOOP_MAX 32u
 #endif
+#ifdef S3_CLR_35128
+    /* §2515 ★★★★★★★ **把 `0x60035128` 清零，让库自己的 ISR 处理 MAC 事件。**
+     *
+     * 端口 §1760 早就反汇编出这条闸门（`wDev_ProcessFiq` 0x420221cc）：
+     *     callx8 hal_mac_is_dma_enable       ; 读 0x60035128
+     *     bnez   a10, +0x20                  ; **非 0 就整段跳过 MAC 事件**
+     * 真板 `0x60035128 = 0x001fe000`（非 0）
+     * ⇒ 库的 ISR **每次都被这个闸门挡掉**，MAC 事件寄存器从不被读
+     * ⇒ RX 帧永远进不了 802.11 层 ⇒ 库看不到任何帧 ⇒ 扫描为空。
+     *
+     * 与 §2513 的描述符证据完全吻合：12 个描述符全部 owner=1，
+     * DMA 收下的帧没有人来"认领"。这里先把它清掉再观察。 */
+    { extern volatile u32 g_s3_clr35128;
+      *(volatile u32 *)(void *)0x60035128u = 0u;
+      g_s3_clr35128 = g_s3_clr35128 + 1u; }
+#endif
+#ifdef S3_RX_RING
+    /* §2514 ★★★★★★★ **把 RX 描述符链闭合成环。**
+     *
+     * 反汇编确认两个前提都已满足：
+     *   `hal_mac_rx_enable()`   : `*(u32*)0x60033084 |= (1<<31)`   ← 已置
+     *   `hal_mac_rx_set_base(a2)`: `*(u32*)0x60033088 = a2`        ← 库已设
+     * 真板实测 `0x60033088 = 0x000C9E38` → `0x3FCC9E38`，正是描述符链头。
+     *
+     * **但链尾的 `next` 是 0**（真板 dump：desc3 next=00000000）——
+     * DMA 需要的是一条**环形**链，链尾必须指回链头，否则它不会处理任何描述符。
+     * 这也正是 `owner` 恒 1、`[24] 有效帧 = 0` 的直接原因。
+     *
+     * 这里把链尾的 `next` 接回链头。只做一次（静态标志）。 */
+    {
+        extern volatile u32 g_s3_ring_n;
+        static unsigned char s_ring_done;
+        u32 head = 0x3fc00000u | (*(volatile u32 *)(void *)0x60033088u & 0xFFFFFu);
+        if (s_ring_done == 0u && head >= 0x3fc80000u && head < 0x3fcf0000u) {
+            u32 dd = head, k, cnt = 0u;
+            for (k = 0u; k < 32u; k++) {
+                u32 nx;
+                cnt++;
+                if (dd < 0x3fc80000u || dd >= 0x3fcf0000u) { break; }
+                nx = *(volatile u32 *)(void *)(dd + 8u);
+                if (nx == 0u) {
+                    *(volatile u32 *)(void *)(dd + 8u) = head;   /* ★ 闭环 */
+                    g_s3_ring_n = cnt;
+                    s_ring_done = 1u;
+                    break;
+                }
+                if (nx == head) { g_s3_ring_n = cnt; s_ring_done = 1u; break; }
+                dd = nx;
+            }
+        }
+    }
+#endif
 #ifdef S3_RX_WALK
     /* §2502 ★★★★★★★ **正确的 RX DMA 描述符链遍历。**
      *
@@ -950,6 +1002,18 @@ void s3_rx_scan_mgmt(void)
             buf  = *(volatile u32 *)(void *)(dd + 4u);
             nx   = *(volatile u32 *)(void *)(dd + 8u);
             nad++;
+            /* §2516 ★★★★★ **owner 方向和"有效性"都要再校验。**
+             *
+             * 改成 owner==1 之后 `[24]` 变成 32，但把缓冲区内容 dump 出来是
+             *     fc 65 98 ab 04 0f 01 40 / ce 33 97 59 6d e0 61 63 / ...
+             * **随机字节，是堆里未初始化的垃圾，不是 802.11 帧。**
+             * 所以「owner==1 就是有效帧」也是误报——两种极性都只是把垃圾数进来。
+             *
+             * 真正的结论：**DMA 从未向这些缓冲写过任何东西**，
+             * `length` 字段同样是残留值（148/108/104/136）。
+             *
+             * 有效性必须靠**帧内容**判定（见 §2517 的判据），
+             * 这里恢复 owner==0，并保持 `[24]` 仅作参考。 */
             if (own_ == 0u && eeof == 0u && len >= 24u && len <= 1600u
                 && buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
                 b = (volatile u8 *)buf;
@@ -2505,6 +2569,8 @@ volatile u32 g_s3_chan_rc     = 0xFFFFFFFFu; /* §2498: esp_wifi_set_channel(6) 
 volatile u32 g_s3_scan_rc     = 0xFFFFFFFFu; /* §2508: esp_wifi_scan_start 返回值 */
 volatile u32 g_s3_scan_ap     = 0xFFFFFFFFu; /* §2508: 扫到的 AP 数 */
 volatile u32 g_s3_scan_ar     = 0xFFFFFFFFu; /* §2508: esp_wifi_scan_get_ap_num 返回值 */
+volatile u32 g_s3_ring_n      = 0u;         /* §2514: 闭合环时的描述符个数 */
+volatile u32 g_s3_clr35128    = 0u;         /* §2515: 清 0x60035128 的次数 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
