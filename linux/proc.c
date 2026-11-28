@@ -1289,6 +1289,15 @@ void lx_sched_preempt(void)
     if (c == (LxProc *)0 || c->state != LX_P_RUN) {
         return;
     }
+    /* syscall 入口已经 sti（否则整机在 ring0 自旋时静默），但**不能**在
+     * 系统调用执行到一半时从定时器 IRQ 切走：内核大量路径不是可重入的
+     * （VMA 链、页表、fd 表都在中途状态），IRQ 切换会踩坏它们 —— G5 里
+     * Chrome 的 GPU 线程每轮崩在不同位置就是这个味道。
+     * 定时器账（alarm/超时/看门狗）照常推进，只是不切任务；真正的阻塞点
+     * （lx_proc_block/port_idle/显式 yield）依旧能正常切换。 */
+    if (c->in_syscall != 0u) {
+        return;
+    }
     g_irq_ticks++;
     g_slice++;
     if (g_slice < LX_SLICE_TICKS) {

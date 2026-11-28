@@ -1707,3 +1707,42 @@ G5 长时间"整机静默死掉"（没有 `[wd]`、没有定时器、没有任�
 
 **回归**：本轮改动后 `check-linuxabi-g4-guest` 与 `check-linuxabi-g5-dom` 均
 PASS（开中断没有破坏既有路径）。
+
+### D.10 中断护栏：定时器 IRQ 不再在系统调用中途切任务
+
+D.9 打开 syscall 期间的中断之后，Chrome 由"整机静默"变成"每轮崩在不同地方"
+（V8 cage 里读缺页、取指缺页、musl 里空指针+0x40）。原因是协作式内核的**隐含
+前提**：内核态只在显式点（`lx_proc_block`/`port_idle`/`yield`）切任务；一旦定时器
+IRQ 在系统调用执行到一半时切走，VMA 链、页表、fd 表这些"半更新状态"会被别的
+进程看到。
+
+修法：`LxProc.in_syscall`（进 syscall 置 1、返回前清 0），
+`lx_sched_preempt()` 看到它就只做 `lx_proc_alarm_check()`（定时器账照常推进）、
+**不切任务**。真正的阻塞点依旧能切（`lx_proc_block` 现在是显式切换）。
+
+效果：同样的 g5fb 跑，**再没有任何 SIGSEGV/缺页崩溃**，而且能看到完整的 GPU 栈：
+
+```
+[st] pid=21 nm=Chrome_InProcGp   [st] pid=30 nm=Chrome_InProcGp
+[st] pid=31 nm=ANGLE-Submit      [st] pid=33 nm=VizCompositorTh (RUN)
+[st] pid=37 nm=GpuMemoryThread   [st] pid=42 nm=Compositor
+```
+
+`ANGLE-Submit` 线程出现 ⇒ SwANGLE/SwiftShader 已经初始化成功（chromium-swiftshader
+的 ICD 生效）；viz 合成器线程在跑。也就是说 G5 的"GL 起不来"这一层已经通了。
+
+`make check-linuxabi-g5-fb` 仍然 RED，但卡点已经换了一层：
+
+- Chrome 进程不再崩溃、GPU/ANGLE/viz 线程都在；
+- `--screenshot` 始终不落盘（等不到"首帧完成"信号），
+  `--virtual-time-budget`、`--run-all-compositor-stages-before-draw`、
+  `--deterministic-mode`、`--timeout` 都试过，行为不变；
+- 下一步要看的是 **viz 的首帧完成路径**：`DisplayCompositor` 的
+  `SwapBuffers`→`DidReceiveSwapBuffersAck`、`SharedImage` 的
+  `gpu_memory_buffer`（我们的 guest 走 `/tmp` 共享内存或 memfd）、以及
+  `gfx::GpuFence`/`sync_file` 的语义。线程快照里它们都停在 futex 上，说明
+  等的是 Chrome 内部的条件变量，而不是内核缺 syscall。
+
+调试脚手架（都保留在仓库里）：`g5shot --dump` / `--dump-periodic`（私有 syscall
+0x2c6）、看门狗与 dump 里的线程名、`[fm]` 文件 mmap 跟踪、`[um]` 页表 unmap 跟踪、
+`[ux]` AF_UNIX 对象表。
