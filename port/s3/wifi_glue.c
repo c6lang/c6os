@@ -4415,6 +4415,25 @@ void s3_late_walk(void)
 
 void s3_wifi_isr_poll(void)
 {
+#ifdef S3_PHY_ALIGN
+    /* §2561 ★★★★★★★★ **把 PHY 使能区对齐到 IDF 已连接状态。**
+     *
+     * 阳性对照（docs/evidence/idf-connected-state.txt 第四批）：
+     *
+     *   寄存器        IDF（已连接、正常工作）   我们
+     *   0x6002600C    0x00000000              0x10000002  ← bit1 = phy_wifi_enable_set(1)
+     *   0x60026010    0x00000000              0x000f000b
+     *   0x60026014    0xfffce030              0xfffce7ff
+     *   0x60026018    0x00000000              0x00003e08
+     *
+     * §2559/§2560 已证明我们的射频**收不到任何真实帧**
+     * （64 个描述符里 0 个信标），而 IDF 用同一块板、同一套库正常。
+     * ⇒ 这几个"多出来的位"很可能就是射频没真正进入工作状态的原因。 */
+    *(volatile u32 *)(void *)0x6002600Cu = 0x00000000u;
+    *(volatile u32 *)(void *)0x60026010u = 0x00000000u;
+    *(volatile u32 *)(void *)0x60026014u = 0xFFFCE030u;
+    *(volatile u32 *)(void *)0x60026018u = 0x00000000u;
+#endif
 #ifdef S3_LATE_WALK
     { extern void s3_late_walk(void); s3_late_walk(); }
 #endif
