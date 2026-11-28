@@ -2080,3 +2080,42 @@ _win_unf8 (windowed 分支):
 在 `_vec_default` 里把 **a0..a15、windowstart、windowbase、ps、sar**
 全部落到 RTC（现在只落了 exccause/excvaddr/epc1），
 才能判断到底是被谁的写操作破坏的。
+
+### 9. 崩溃现场已锁死为同一组值（§2412-§2413）
+
+连续两次独立实验（PM 绕过 / PM 绕过 + windowbase 4 对齐校验）
+读到的 `_vec_default` 现场**逐字节相同**：
+
+```
+标记         = 0000bad0
+exccause     = 29          StoreProhibited
+excvaddr     = 90119ac0
+epc1         = 40378e03    port_core_id 里的 `rsr.prid a8`
+ps           = 00060711
+windowbase   = 9           **非 4 倍数，4 窗口下合法值只能是 0..3**
+windowstart  = 0000aaaa
+```
+
+**结论 1：`windowbase = 9` 不是 ctx.S 恢复路径写进去的。**
+§2412 在 `port_save/restore` 里补了「4 的倍数」校验
+（注释 §470 早就声明要校验，但代码里从来只有 `< 16` 一条），
+崩溃现场**没有任何变化** ⇒ 这条路径不是肇事者。
+（校验本身仍应保留：它与注释一致，且能挡住 §468 记录过的
+`windowbase = 0xa` 那一类帧内坏值。）
+
+**结论 2：`epc1` 与 `exccause` 的组合物理上不自洽。**
+`0x40378e03` 是 `rsr.prid a8` —— 一条只写寄存器、不碰内存的指令，
+不可能产生 StoreProhibited。加上 `excvaddr = 0x90119ac0` 这种
+既非栈（`0x3fcxxxxx`）也非数据段的地址，最合理的解释是
+**异常发生时的现场本身已被破坏**（双异常 / 栈指针已野）。
+
+**结论 3：这条线要继续，必须先在 `_vec_default` 里补录
+`a0..a15`、`windowstart`、`windowbase`（后两个已有）以及 `sar`，
+特别是 **a1(sp)**。** 现在只有 5 个寄存器值，无法判断是谁把
+现场踩坏的；有了 a1 就能判断是不是**栈溢出**（wifi 主任务栈
+只有 12288，而 `[ctx] 栈池不够` 说明栈池已无空间再扩）。
+
+**⇒ 下一步最有价值的实验：把 wifi 主任务栈从 12288 抬到 16384
+（需要先在栈池里腾出 4096，或把 `g_stack_pool` 也搬到
+`_stack_top` 之上），看崩溃是否消失。**若消失，说明是栈溢出；
+若现场变了，说明进入新的失败模式。
