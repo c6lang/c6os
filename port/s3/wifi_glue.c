@@ -2688,6 +2688,7 @@ volatile u32 g_s3_txq_clr     = 0u;         /* §2541: 手动模拟 TX-done 清�
 volatile u32 g_s3_ev_or       = 0u;         /* §2543: MAC 事件位采样按位或 */
 volatile u32 g_s3_ev_nz       = 0u;         /* §2543: MAC 事件寄存器非 0 次数 */
 volatile u32 g_s3_ev_hist[8]  = {0u,0u,0u,0u,0u,0u,0u,0u}; /* §2543: 低 8 位直方图 */
+volatile u32 g_s3_ev_clr      = 0u;         /* §2546: 清 MAC 事件次数 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -9085,6 +9086,31 @@ void s3_timer_sweep(void)
                          *   g_s3_txq_z  = 为 0 的次数
                          *   g_s3_txq_fl = 从非 0 变 0 的次数（= MAC 消费了）
                          * 若 fl 恒为 0，说明 MAC 从未清理这个条目。 */
+#ifdef S3_MACEV_CLEAR
+    /* §2546 ★★★★★★★ **读走并清零 MAC 事件寄存器，并把使能掩码对齐 IDF。**
+     *
+     * IDF 侧 400 万次采样实测：事件寄存器几乎总是 0（仅 3 次非 0），
+     * bit5/14/22 出现后**立刻被 ISR 清掉**，bit7 完全不出现。
+     * 而 c6LOS 长期停在 `0x80`/`0x01004020`、从不清零
+     * ⇒ 没有任何软件在读走 MAC 事件（§2545）。
+     *
+     * 这里手动补上这一步：
+     *   ① 读 `0x60033C3C`，非 0 就按 W1C 语义写回（置 1 的位才会被清）；
+     *   ② 把使能掩码 `0x60033C38` 对齐 IDF 的 `0x0400001F`
+     *      （我们原来是 `0x0400861F`，多开了 bit9/bit15）。
+     *
+     * 判据：若寄存器回到 0 且 `m f assoc` 出现，就证明缺的正是这一环。 */
+    {
+        extern volatile u32 g_s3_ev_clr;
+        volatile u32 *evp = (volatile u32 *)(void *)0x60033C3Cu;
+        u32 ev = *evp;
+        if (ev != 0u) {
+            *evp = ev;
+            g_s3_ev_clr = g_s3_ev_clr + 1u;
+        }
+        *(volatile u32 *)(void *)0x60033C38u = 0x0400001Fu;
+    }
+#endif
 #ifdef S3_MACEV_SAMPLE2
                         /* §2543 ★★★★★★★ **直接观察 MAC 的中断事件寄存器。**
                          *
