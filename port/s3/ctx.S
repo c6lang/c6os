@@ -105,6 +105,26 @@
 55:
     .endm
 
+/* §2301 ★★★★★ **供中断抢占路径调用的整圈窗口 spill。**
+ *
+ * §235 关掉定时器抢占的理由是"Xtensa 只有 4 个窗口，在中断里直接切走会让
+ * 另一个任务轮转窗口文件，回来时祖先窗口已被覆盖，retw 用错 a0"。
+ * 而第 114 轮（§2237）已经把 S3_SPILL_ALL 这个"整圈 spill"修好并稳定启用，
+ * 只是它当时只用在了**显式切换**（port_task_switch）里 ——
+ * 定时器中断走的是另一条路（irq.c 的 s3_timer_irq → os_sched_preempt_ctx），
+ * 那里从来没 spill 过。
+ *
+ * 这里把同一个宏包成一个普通函数，让 C 侧可以在切换前调一次。
+ * `entry` 会轮转窗口，所以被调者看到的 a4/a10/a11/a12 是自己的，
+ * 宏把它们 clobber 掉不影响调用者（调用者的寄存器在上一圈窗口里）。 */
+    .global s3_spill_windows
+    .type   s3_spill_windows, @function
+    .align  4
+s3_spill_windows:
+    entry   a1, 16
+    S3_SPILL_ALL
+    retw.n
+
 /* 把当前帧（a1 指向）恢复：EPC/PS + a0/a2..a15，然后 rfe。 */
     .macro  RESTORE_FRAME
     /* WINDOWSTART 恢复策略（混合版，§246）：

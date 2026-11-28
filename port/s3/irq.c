@@ -549,6 +549,15 @@ void *s3_timer_irq(u32 frame_sp)
         if (cur == 0) {
             return 0;
         }
+        /* §2302 ★★★★★ **切走之前先把整圈窗口 spill 到各自栈帧。**
+         *
+         * §235 当初禁抢占就是因为"中断里切走会毁掉祖先窗口"。而 §2237
+         * 已经把整圈 spill（S3_SPILL_ALL）修好并稳定用在了显式切换路径上，
+         * 只是这条中断路径从来没做过。
+         * 这里补上：spill 之后寄存器文件里不再有"只属于被打断任务"的活窗口，
+         * 换个任务去轮转窗口文件也不会踩掉它们的祖先。
+         * 必须在**读 cur/next 之后、真正 port_set_cur_ctx 之前**做。 */
+        { extern void s3_spill_windows(void); s3_spill_windows(); }
         next = os_sched_preempt_ctx();
         g_sw_try = g_sw_try + 1u;
         if (next == 0 || next == cur) {
