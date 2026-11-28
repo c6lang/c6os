@@ -2685,6 +2685,9 @@ volatile u32 g_s3_txq_nz      = 0u;         /* §2538: TXQ 非 0 采样数 */
 volatile u32 g_s3_txq_z       = 0u;         /* §2538: TXQ 为 0 采样数 */
 volatile u32 g_s3_txq_fl      = 0u;         /* §2538: TXQ 非0→0 次数 */
 volatile u32 g_s3_txq_clr     = 0u;         /* §2541: 手动模拟 TX-done 清理次数 */
+volatile u32 g_s3_ev_or       = 0u;         /* §2543: MAC 事件位采样按位或 */
+volatile u32 g_s3_ev_nz       = 0u;         /* §2543: MAC 事件寄存器非 0 次数 */
+volatile u32 g_s3_ev_hist[8]  = {0u,0u,0u,0u,0u,0u,0u,0u}; /* §2543: 低 8 位直方图 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -9082,6 +9085,39 @@ void s3_timer_sweep(void)
                          *   g_s3_txq_z  = 为 0 的次数
                          *   g_s3_txq_fl = 从非 0 变 0 的次数（= MAC 消费了）
                          * 若 fl 恒为 0，说明 MAC 从未清理这个条目。 */
+#ifdef S3_MACEV_SAMPLE2
+                        /* §2543 ★★★★★★★ **直接观察 MAC 的中断事件寄存器。**
+                         *
+                         * §141.1 的结论是"缺的是如何观察 TX-done"。
+                         * 而 TX-done 在 ESP32 上是一个 **MAC 中断事件位**，
+                         * 落点就是 `0x60033C3C`（`hal_mac_interrupt_get_event`
+                         * 读的正是它）。
+                         *
+                         * 这里在 `hal_mac_tx_set_ppdu` 之后紧凑采样 256 遍：
+                         *   g_s3_ev_or   = 所有采样值的按位或（出现过哪些位）
+                         *   g_s3_ev_nz   = 非 0 的采样次数
+                         *   g_s3_ev_hist[8] = 低 8 位各自出现的次数
+                         * 只要 `ev_or` 里出现任何位，就说明 MAC 确实报告过事件
+                         * —— 那是本项目从未拿到过的证据。 */
+                        {
+                            extern volatile u32 g_s3_ev_or, g_s3_ev_nz;
+                            extern volatile u32 g_s3_ev_hist[8];
+                            volatile u32 *evp = (volatile u32 *)(void *)0x60033C3Cu;
+                            u32 kk2, bi;
+                            for (kk2 = 0u; kk2 < 256u; kk2++) {
+                                u32 v = *evp;
+                                if (v != 0u) {
+                                    g_s3_ev_nz = g_s3_ev_nz + 1u;
+                                    g_s3_ev_or = g_s3_ev_or | v;
+                                    for (bi = 0u; bi < 8u; bi++) {
+                                        if ((v & (1u << bi)) != 0u) {
+                                            g_s3_ev_hist[bi] = g_s3_ev_hist[bi] + 1u;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+#endif
                         {
                             extern volatile u32 g_s3_txq_nz, g_s3_txq_z, g_s3_txq_fl;
                             volatile u32 *tq = (volatile u32 *)(void *)0x60033d00u;
