@@ -2652,6 +2652,7 @@ volatile u32 g_s3_dwell_fix   = 0u;         /* §2520: 补 active_min 的次数 
 volatile u32 g_s3_scan_force_rc = 0xFFFFFFFFu; /* §2522: 强制扫描的返回值 */
 volatile u32 g_s3_yield_n     = 0u;         /* §2525: 扫描后让出的次数 */
 volatile u32 g_s3_poll_rc     = 0xFFFFFFFFu; /* §2526: 扫描轮询结果 */
+volatile u32 g_s3_conn_yield  = 0u;         /* §2536: connect 后让出次数 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -6441,6 +6442,26 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
         r5 = esp_wifi_connect_internal();
         *wth_c = saved_c;
         s3_ets_printf("[wifi] connect=%d\n", r5);
+#ifdef S3_CONNECT_YIELD
+        /* §2536 ★★★★★ **connect 之后也让出，让库的异步链把关联走完。**
+         *
+         * §2525 证明让出时库的异步处理确实会跑（扫描那一步 scannum 1→0），
+         * 但那次只给**扫描**加了让出，**连接这一段没有** ——
+         * 而 AUTH→ASSOC 正是需要定时器推进的异步链。
+         * 判据用库自己的管理帧计数 g_s3_mgmt_diag[1] 的 bit1(=ASSOC)，
+         * 这是唯一被验证有效的插桩（33 个调用点）。 */
+        {
+            extern int os_task_delay(u32 ticks);
+            extern volatile unsigned int g_s3_mgmt_diag[4];
+            extern volatile u32 g_s3_conn_yield;
+            u32 yk;
+            for (yk = 0u; yk < 100u; yk++) {
+                os_task_delay(5u);
+                g_s3_conn_yield = g_s3_conn_yield + 1u;
+                if ((g_s3_mgmt_diag[1] & 2u) != 0u) { break; }
+            }
+        }
+#endif
         /* §2035 ★★★★★ **发送块必须放在这次 scan 之前。**
          * 真板日志证明：`connect=0` 之后紧接的 `(void)s3_wifi_scan()`
          * 会让库走到 `esf_buf_setup_static: alloc eb fail` 并**再也回不来**
@@ -6486,6 +6507,29 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
 #endif
         (void)s3_wifi_scan();
         cnx_connect_next_ap();
+#ifdef S3_CONNECT_YIELD
+        /* §2536 ★★★★★ **在真正触发关联的那条路径之后让出。**
+         *
+         * 之前把让出挂在 `esp_wifi_connect_internal()` 后面，
+         * 实测那个计数恒 0 ⇒ **那条路径根本没执行**，
+         * 而 AUTH 却照样发出去了（掩码 bit0=1、总数 2）。
+         * ⇒ 真正触发关联的是这里：端口直接调用的 `cnx_connect_next_ap()`。
+         *
+         * AUTH→ASSOC 需要库的定时器推进（异步链），
+         * 所以让出可能让库把关联走完。判据用库自己的
+         * `g_s3_mgmt_diag[1]` bit1(=ASSOC) —— 唯一验证有效的插桩。 */
+        {
+            extern int os_task_delay(u32 ticks);
+            extern volatile unsigned int g_s3_mgmt_diag[4];
+            extern volatile u32 g_s3_conn_yield;
+            u32 yk;
+            for (yk = 0u; yk < 100u; yk++) {
+                os_task_delay(5u);
+                g_s3_conn_yield = g_s3_conn_yield + 1u;
+                if ((g_s3_mgmt_diag[1] & 2u) != 0u) { break; }
+            }
+        }
+#endif
 
     }
 #elif defined(S3_CONNECT_FIRST)
@@ -6565,6 +6609,19 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
 #else
         extern void cnx_connect_next_ap(void);
         cnx_connect_next_ap();
+#ifdef S3_CONNECT_YIELD
+        {
+            extern int os_task_delay(u32 ticks);
+            extern volatile unsigned int g_s3_mgmt_diag[4];
+            extern volatile u32 g_s3_conn_yield;
+            u32 yk;
+            for (yk = 0u; yk < 100u; yk++) {
+                os_task_delay(5u);
+                g_s3_conn_yield = g_s3_conn_yield + 1u;
+                if ((g_s3_mgmt_diag[1] & 2u) != 0u) { break; }
+            }
+        }
+#endif
 #endif
     }
 #endif
