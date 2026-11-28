@@ -632,6 +632,8 @@ int main(int argc, char **argv)
     (void)fmap_share_stress();
     /* 自检跑完把共享关掉再起 Chrome：共享 + 惰性页还没做，Chrome 用默认
      * 那条路（D.40.4 记了打开后的实测）。 */
+    /* 自检跑完把共享关掉再起 Chrome：Chrome 这个 workload 下共享并不能提升
+     * 命中（子进程是 fork 继承映射，不重新 mmap，见 D.41），先保持默认。 */
     (void)syscall(0x2ca, 0, 0, 0, 0, 0, 0);
 
     /* 1) dump-dom：冷启动到 DOM 打印完 */
@@ -687,6 +689,8 @@ int main(int argc, char **argv)
     if (syscall(0x2c8, zc, 0, 0, 0, 0, 0) == 0) {
         printf("g6-zerocopy-hit=%llu/%llu\n", zc[0], zc[1]);
         printf("g6-ro-maps=%llu\n", zc[2]);
+        printf("g6-fmap-nopath=%llu\n", (unsigned long long)syscall(0x2cc,
+               0, 0, 0, 0, 0, 0));
         printf("g6-fmap-cache-drop=%llu\n", (unsigned long long)syscall(0x2cb,
                0, 0, 0, 0, 0, 0));
     } else {

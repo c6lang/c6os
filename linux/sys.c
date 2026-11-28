@@ -386,6 +386,9 @@ static u32 g_fmap_pathkey;
  * 映射 ~50 万页，而表只有 65536 槽 —— 这个计数器是判断"共享为什么没效果"
  * 的直接证据。 */
 static u64 g_fmap_drop;
+/* 打开共享但拿不到路径（fpath==0）的映射次数：这类 mmap 只能退回 per-open
+ * 键，等于没共享。用来解释"开关开了但命中率不动"。 */
+static u64 g_fmap_nopath;
 static u64 g_fmap_shared;
 static u64 g_fmap_ro_maps;
 
@@ -402,6 +405,11 @@ void lx_fmap_note(u64 shared_pages, u64 total_pages)
  * 拷贝；未命中的页在拷贝之后放进来。只在 PROT_READ 且非 MAP_SHARED 的映射上
  * 生效（.so 的代码段/只读数据段），PROT_WRITE 的 .data 仍然逐页拷贝。
  * 表满就不再插入（退化成老路径），不回收——和现有 ShmFile 页缓存一致。 */
+/* 槽数 = 能同时记住多少个"文件页"（24B/项）。实测：Chrome 一次要映射
+ * ~49.7 万页，65536 槽装不满它的零头，但**加大到 262144 之后命中数一点没
+ * 变**（862，见 D.41）—— 因为命中要求"同一文件页被再次 mmap"，而 Chrome 的
+ * 子进程是 fork 继承映射、不重新 mmap，所以这个 workload 里根本没有复用。
+ * 真正该降的是 RSS（需要惰性映射），不是这个比值。 */
 #define FMAP_CACHE_MAX 65536u
 
 typedef struct {
@@ -751,6 +759,9 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
          * 跨 open 才能命中。 */
         {
             fkey = (g_fmap_pathkey != 0u) ? fpath : (const char *)0;
+            if (fkey == (const char *)0 && g_fmap_pathkey != 0u) {
+                g_fmap_nopath++;
+            }
         }
         if (ro_only) {
             g_fmap_ro_maps++;
@@ -2390,6 +2401,10 @@ void lx_syscall_do(LxRegs *r)
             ((u64 *)a0)[2] = g_fmap_ro_maps;
             r->rax = 0ull;
         }
+        return;
+
+    case 0x2ccull:                     /* 私有：开了共享却拿不到路径的映射数 */
+        r->rax = g_fmap_nopath;
         return;
 
     case 0x2cbull:                     /* 私有：共享缓存因满丢弃的页数 */
