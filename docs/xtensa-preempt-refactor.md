@@ -1274,3 +1274,67 @@ level-7 到底代表什么（读中断矩阵 + `0x60033C34` 的源位）。**
 已排除     levels 2~7 真处理器（三种实现都更差：315/285/279 行）
 下一目标   直接读 _vec_default 记的现场，确认 EXCCAUSE=9 的真正来源
 ```
+
+## 三十八、§2334 ★★★★★★ **决定性诊断：EXCCAUSE=9 是 NMI 在 spill 窗口期内触发**
+
+**直接读 `_vec_default` 记下的完整现场（`0x50000100`）：**
+
+```
+0x50000100 = 0x0000bad0   magic（_vec_default 标记）
+0x50000104 = 0x00000009   EXCCAUSE = 9（Interrupt）
+0x50000108 = 0x42014d5e   EPC1（合法代码地址）
+0x50000110 = 0x00060a17   **PS：INTLEVEL=7, EXCM=1, OWB=10**
+0x50000120 = 0x0000ffff   **我的 WINDOWSTART=0xFFFF 还在生效**
+```
+
+**⇒ 三条结论：**
+
+1. **崩溃发生在**我的 spill 内部**（`PS.INTLEVEL=7` 正是 spill 里设的）。**
+2. **`INTLEVEL=7` 时普通中断全被屏蔽 ⇒ 触发的是 **NMI（level 7）**，
+   而 `intenable` 的 bit6 正是 ROM 留着的 level-7 ⇒ **它就是 WiFi MAC**。**
+3. **此时 `WINDOWSTART = 0xFFFF`（16 个窗口全标记为 live）
+   ⇒ NMI 的处理器**分配不到窗口** ⇒ 窗口溢出在 NMI 上下文里无法处理
+   ⇒ `EXCCAUSE=9`。**
+
+### 这解释了"为什么装了真处理器反而更差"
+
+**真处理器本身就是 windowed 代码（`entry`/`call8`），
+在 `WINDOWSTART=0xFFFF` 的窗口期内它同样分配不到窗口 ⇒ 一样崩，
+而且多消耗了时间、让 NMI 更容易落进那个窗口。**
+
+### 正确的修法（下一轮）
+
+**`WINDOWSTART=0xFFFF` 的窗口期必须**尽可能短**，
+并且在窗口期内**屏蔽 level-7（NMI）**：**
+
+```asm
+    /* 进入 spill 前：保存 intenable，清掉 bit6（level-7） */
+    rsr     a11, intenable
+    s32i    a11, a1, 56          /* 借帧槽暂存 */
+    movi    a12, -65             /* ~0x40 */
+    and     a11, a11, a12
+    wsr     a11, intenable
+    rsync
+    /* 设 WINDOWSTART=0xFFFF → rotw → 立刻归一化 */
+    ...
+    /* 恢复 intenable */
+    l32i    a11, a1, 56
+    wsr     a11, intenable
+    rsync
+```
+
+**关键：`wsr intenable` 不需要窗口，所以它在 NMI 屏蔽期里是安全的。**
+
+**⇒ 这是本会话最接近"通了"的一条路：**
+**只要把 NMI 的窗口期屏蔽住，`EXCCAUSE=9` 就应该消失，
+抢占版的 371 行有望继续增长。**
+
+### 第 160 轮最终状态
+
+```
+稳定基线   S3_NO_PREEMPT=1 → 1267 行、m f auth=0
+抢占最优   去掉开关 + WINDOWSTART=0xFFFF → 371 行、tick=87
+          + 库的 scan 状态机真的在跑
+已精确定位 EXCCAUSE=9 = NMI(level-7，WiFi MAC) 在 WINDOWSTART=0xFFFF 期间触发
+下一修法   在窗口期内用 intenable 屏蔽 bit6（不需窗口，安全）
+```
