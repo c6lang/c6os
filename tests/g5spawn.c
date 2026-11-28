@@ -58,7 +58,7 @@ int main(void)
     if (chrome == 0) {
         execl("/usr/lib/chromium/chromium", "chromium",
               "--ozone-platform=wayland", "--no-sandbox",
-              "--single-process", "--in-process-gpu", "--no-zygote",
+              "--single-process",
               "--disable-gpu", "--disable-dev-shm-usage", "--disable-breakpad",
               "--disable-crash-reporter", "--no-first-run",
               "--no-default-browser-check",

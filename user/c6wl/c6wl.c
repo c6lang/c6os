@@ -169,6 +169,7 @@ static void send_msg(uint32_t oid, uint16_t opcode, const void *body, size_t n)
     hdr[1] = wl_word((uint32_t)total, opcode);
     memcpy(buf, hdr, 8u);
     if (n) memcpy(buf + 8u, body, n);
+    if (getenv("C6WL_DEBUG")) dprintf(2, "SND oid=%u op=%u n=%u\n", oid, opcode, (unsigned)n);
     {
         size_t off = 0;
         while (off < total) {

@@ -1118,10 +1118,10 @@ void lx_proc_dump_all(void)
                 }
             }
         }
-        port_puts(" l16:");
-        for (k = 0u; k < 16u; k++) {
+        port_puts(" l64:");
+        for (k = 0u; k < 64u; k++) {
             port_puts(" ");
-            wd_hex_(q->sc_ring[(q->sc_pos + k) & 15u]);
+            wd_hex_(q->sc_ring[(q->sc_pos + k) & 63u]);
         }
         port_puts("\n");
     }
