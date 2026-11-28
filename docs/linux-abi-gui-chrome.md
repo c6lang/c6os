@@ -1640,3 +1640,8 @@ get_registry/sync，字符串编码也已按协议修正）。
 - `MAP_SHARED|MAP_ANONYMOUS` 跨 fork 共享（PTE_SHARED 不参与 COW）；
 - VFS 文件 `MAP_SHARED` 用**路径键**的连续物理页页缓存（slot 键会让不同进程
   各拿一份）。
+
+**仍未修**：fork 出来的父进程偶发 `*** stack smashing detected ***`
+（glibc 内部 canary 被破坏，`tests/tgroup.c` 是最小复现，G5-FB 里 g5shot 也会中）。
+它不影响 Chrome/DOM 路径，但会让"父进程等子进程"类脚本偶发 134 退出，需要单独
+定位（怀疑与 fork 的 COW/信号帧恢复有关）。
