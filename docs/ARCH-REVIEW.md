@@ -8892,3 +8892,95 @@ m f auth   = 1             ← 库正常工作（不像写 0xFFFCE030 那样崩�
 **⇒ 剩下的可能性已经非常少，
 并且都指向"PHY 库内部在 `register_chipv7_phy` 期间的某个初始化步骤"，
 而那部分端口无法从外部控制。**
+
+### 173. ★★★★★★★ 子 agent 的 PHY 移植配方（逐条对照，含两处已修）
+
+（本节由并行子 agent 独立完成：反汇编 IDF 与我们的镜像逐指令比对，
+并逐条对照 IDF 源码。结论是**可直接执行**的。）
+
+#### 173.1 最高优先级的发现：我们缺 `PHY_INIT_MODEM_CLOCK_REQUIRED_BITS` 的 bit11
+
+**IDF 里这是一条**硬性断言**：**
+
+```c
+/* components/esp_phy/esp32s3/include/phy_init_deps.h:9 */
+#define PHY_INIT_MODEM_CLOCK_REQUIRED_BITS 0x788F8F
+/* components/esp_phy/src/phy_init.c:338 */
+assert(phy_module_has_clock_bits(PHY_INIT_MODEM_CLOCK_REQUIRED_BITS));
+```
+
+**我们的值：**
+
+```
+0xFFFCE030 | 0x78078F | 0x400000 | 0x40 = 0xFFFCE7FF
+0xFFFCE7FF & 0x788F8F = 0x78878F        ← 正好缺 bit11
+```
+
+**`0x788F8F` = `0x78078F`(共用) | `0x400000`(PHY) | `0x8000`(RNG) | `0x800`(BT baseband)**
+
+- 前两组 IDF 自己写；
+- `0x8000` 复位默认已是 1；
+- **bit11 在 IDF 上由二级 bootloader 留下，我们是 esptool 直接启动 ⇒ 从来没有过。**
+
+**⇒ 已修复**（`port/s3/win_island.c`，加一行 `*clk |= 0x800u;`）。
+真板验证：
+
+```
+0x60026014 = 0xFFFCEFFF
+v & 0x788F8F = 0x00788F8F   ← **第一次满足 IDF 的断言条件**
+```
+
+#### 173.2 第二处硬错误：BT 复位的时序反了
+
+**IDF（`components/esp_hw_support/periph_ctrl.c`）：**
+
+```
+phy_module_enable()  → 0x60026018 &= ~0x3E08      ← 初始化**之前**释放
+phy_module_disable() → 0x60026018 |=  0x3E08      ← 初始化**之后**恢复
+```
+
+**端口原来：在 `register_chipv7_phy()` **之前**就 `|= 0x3E08`，
+等于**把 BT BB/MAC 一直按在复位里做初始化** —— IDF 从不这样。**
+
+**⇒ 已按 IDF 时序改写**（初始化前清、后用 flash 助手恢复）。
+
+#### 173.3 其余对照结论（重要，避免走回头路）
+
+| 项 | 结论 |
+|---|---|
+| `phy_init_param_set(1)` 没调 | **不是根因**：反汇编证明 `phy_param[0x2A7]` 只有两处读取，动作都是 `phy_wifi_enable_set(0)`，而我们随后置了 1 |
+| `register_chipv7_phy` 返回 1 的重试 | **建议删掉**：IDF 根本不看返回值；用同一份 cal 再跑一次全量 init 只会把半初始化的 PHY 再揉一遍 |
+| `S3_PHY_CAL_MODE=2`(FULL) | IDF 默认是 `PARTIAL(0)`；FULL 冷启动本来就容易 `ESP_CAL_DATA_CHECK_FAIL` |
+| cal 结构的 MAC 偏移 | IDF 是 `cal+4`；主路径写对了，但**诊断路径 `s3_phy_cal_set_mac()` 写到 offset 0..5**（会覆盖 version 字段） |
+| `_phy_disable` 未配对 | IDF 还要 `phy_close_rf()` + `phy_xpd_tsens()` + `&= ~0x78078F`；我们只做了 `phy_wifi_enable_set(0)` |
+
+#### 173.4 ★★★★★ 最大剩余嫌疑：BBPLL / regi2c 完全缺失
+
+**IDF 在 bootloader + `esp_clk_init()` 里做的 P2 步骤，
+端口**完全没有做**：**
+
+- `rtc_clk_bbpll_configure(40MHz, 480MHz)` 的 **regi2c 序列**
+  （MODE_HF / OC_REF_DIV / OC_DIV_7_0=4 / OC_DR1 / OC_DR3 /
+  OC_DCUR=3 / OC_VCO_DBIAS=3）；
+- `bbpll_calibration_start/is_done/stop`；
+- `SYSTEM_CPU_PER_CONF(0x600C0010)` BIT(2) = 1（PLL_480M）。
+
+**⇒ 全工程 grep 不到任何 `0x600C0010` / `regi2c` 写。**
+
+**⇒ 如果 BBPLL 没有正确配置到 480MHz，
+`register_chipv7_phy` 仍可能返回 0，但**射频本振不对 ⇒ 收不到任何帧** ——
+这与我们的现象完全吻合，而且解释了为什么所有寄存器层面的对齐都无效。**
+
+#### 173.5 另一个独立 Bug
+
+`tools/build-wifi-current.sh:6` 的 `-DS3_XTAL_HZ=240000000`
+与 40MHz 晶振不符（IDF 里 `assert(rtc_clk_xtal_freq_get() == SOC_XTAL_FREQ_40M)`）。
+若这个常量被当作"每秒 tick 数"用，scan dwell/超时会整体差 6 倍。
+
+#### 173.6 建议的实验顺序（每次只改一条）
+
+1. ~~`0x60026014 |= 0x800`~~ —— **已做，断言满足，但射频仍未活**；
+2. ~~`0x60026018` 时序~~ —— **已做，射频仍未活**；
+3. **补 BBPLL / regi2c**（下一步，工作量最大但嫌疑最高）；
+4. `phy_init_param_set(1)` + 删重试 + `CAL_MODE` 回 0；
+5. 补 `_phy_disable` 的配对语义。

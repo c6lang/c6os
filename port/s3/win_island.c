@@ -233,6 +233,24 @@ static void s3_win_phy_clock_enable(void)
     *clk = *clk | 0x78078Fu;
     *clk = *clk | 0x400000u;
     *clk = *clk | 0x40u;              /* §610: SYSCON_CLK_320M_OEN */
+    /* §2572 ★★★★★★★ **补上 bit11 = SYSTEM_BT_BASEBAND_EN。**
+     *
+     * 依据（IDF 源码，不是快照猜测）：
+     *   components/esp_phy/esp32s3/include/phy_init_deps.h:9
+     *       #define PHY_INIT_MODEM_CLOCK_REQUIRED_BITS 0x788F8F
+     *   components/esp_phy/src/phy_init.c:338
+     *       assert(phy_module_has_clock_bits(PHY_INIT_MODEM_CLOCK_REQUIRED_BITS));
+     *
+     * 我们的值：0xFFFCE030 | 0x78078F | 0x400000 | 0x40 = 0xFFFCE7FF
+     * 而  0xFFFCE7FF & 0x788F8F = 0x78878F   ← **正好缺 bit11**
+     *
+     * 0x788F8F = 0x78078F(共用时钟) | 0x400000(PHY) | 0x8000(RNG) | 0x800(BT baseband)
+     * 前两组 IDF 自己写；0x8000 复位默认已是 1；
+     * **bit11 在 IDF 上由二级 bootloader 留下，我们是 esptool 直接启动 ⇒ 从来没有过。**
+     *
+     * S3 是 combo PHY，WiFi/BT 共享 BB 数据通路 ——
+     * "MAC 全部正常、RX 一个真信标都收不到"与之吻合。 */
+    *clk = *clk | 0x800u;
 }
 
 /* PHY 初始化会动内部 USB PHY（IDF 里由 phy_bbpll_en_usb 之类处理），
@@ -323,6 +341,16 @@ u32 s3_win_scan_dram(u32 start, u32 end, u32 *out, u32 max)
  */
 static void s3_win_phy_clock_enable(void);
 
+#ifdef S3_PHY_RST_TIMING
+/* §2573 IDF `phy_module_disable()`：PHY 初始化完成后重新 assert BT 复位位。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_phy_rst_restore(void)
+{
+    volatile u32 *rr = (volatile u32 *)(void *)0x60026018u;
+    *rr = *rr | 0x3E08u;
+}
+#endif
+
 static void s3_win_phy_power_on(void)
 {
     volatile u32 *pwc = (volatile u32 *)0x60008090u;   /* RTC_CNTL_DIG_PWC */
@@ -358,7 +386,17 @@ static void s3_win_phy_power_on(void)
      * 若这些位是"解除复位"语义，清 0 就等于把所有 WiFi 子模块
      * 一直按在复位里 —— MAC 表现在为 0、事件寄存器恒 0 全都说得通。
      * 这里补上 IDF 的那个值。 */
+#ifdef S3_PHY_RST_TIMING
+    /* §2573 ★★★★★ **按 IDF 的时序：PHY 初始化期间这些位必须是 0。**
+     * IDF periph_ctrl.c: phy_module_enable() 清 0x3E08（初始化前），
+     *                    phy_module_disable() 置回（初始化后）。
+     * 端口原来是在 register_chipv7_phy 之前就 |= 0x3E08，
+     * 等于把 BT BB/MAC 一直按在复位里做初始化 —— IDF 从不这样。
+     * 0x3E08 = BTBB_RST|RW_BTMAC|RW_BTLP|RW_BTMAC_REG|RW_BTLP_REG|BTBB_REG */
+    *rst = *rst & ~0x3E08u;
+#else
     *rst = *rst | 0x3E08u;
+#endif
 #endif
     /* §288：BBPLL 上电。IDF 的二级 bootloader 在 rtc_clk_init() 里会调
      * clk_ll_bbpll_enable()，把 RTC_CNTL_OPTIONS0 的三个 FORCE_PD 清掉：
@@ -545,8 +583,13 @@ int s3_win_phy_enable(void)
         s3_ets_printf("[phy] register_chipv7_phy rc=%d\n", rc);
         if (rc == 1) {
             rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
-            s3_ets_printf("[phy] register_chipv7_phy retry rc=%d\n", rc);
+            { int r2_ = rc; (void)r2_; }   /* §2573 诊断打印已删（省 IRAM 12 字节） */
         }
+#ifdef S3_PHY_RST_TIMING
+        /* §2573 IDF 在 PHY 初始化**之后**由 phy_module_disable() 重新 assert。
+         * 体量放 flash（IRAM 余量≈0）。 */
+        { extern void s3_phy_rst_restore(void); s3_phy_rst_restore(); }
+#endif
         if (rc == 0) {
             s_phy_calibrated = 1u;
         }
