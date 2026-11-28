@@ -3428,15 +3428,32 @@ u64 lx_fs_copy_file_range(u64 fd_in, u64 uoff_in, u64 fd_out,
 /* 文件描述符背后的 VFS 节点号（一个打开文件在 VFS 层唯一）。G6 的只读文件页
  * 缓存用它当键的一部分：比路径便宜，也不用管路径表有没有建起来。
  * 返回 ~0ull 表示不是普通文件。 */
+/* 暴露 fd 的种类，给 mmap 的分类诊断用（文件映射为什么没走缓存）。 */
+u64 lx_fs_fd_kind(u64 fd)
+{
+    LxFile *f = fd_get(fd);
+
+    return (f == (LxFile *)0) ? ~0ull : (u64)f->kind;
+}
+
 u64 lx_fs_fd_node(u64 fd)
 {
     LxFile *f = fd_get(fd);
 
     /* 常规文件是 LX_FD_FILE（0），走 VFS 的是 LX_FD_VFS（3）；两种都返回
-     * node。Chrome 的 .so 是前者 —— 一开始只认后者，零拷贝一次都没命中。 */
-    if (f != (LxFile *)0 &&
-        (f->kind == LX_FD_FILE || f->kind == LX_FD_VFS) &&
-        f->node < LX_VDIR_BASE) {
+     * node。Chrome 的 .so 是前者 —— 一开始只认后者，零拷贝一次都没命中。
+     *
+     * 注意 LX_FD_FILE 的 node 是 **fs_find 的下标**，initramfs 里文件上千个时
+     * 轻松超过 LX_VDIR_BASE(0x100)：以前一刀切 `< LX_VDIR_BASE` 把它们全判死，
+     * 实测 Chrome 的 3350 次文件 mmap 里 3349 次都"认不出 node"，零拷贝和惰性
+     * 映射因此从未生效（D.44）。目录类 node（LX_VDIR_BASE 起）用 is_dir 排掉。 */
+    if (f == (LxFile *)0 || f->is_dir != 0u) {
+        return ~0ull;
+    }
+    if (f->kind == LX_FD_FILE) {
+        return f->node;
+    }
+    if (f->kind == LX_FD_VFS && f->node < LX_VDIR_BASE) {
         return f->node;
     }
     return ~0ull;

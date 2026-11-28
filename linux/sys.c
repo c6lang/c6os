@@ -390,6 +390,13 @@ static u64 g_fmap_drop;
  * 零拷贝的正确定义应该是"没有被私有复制的文件页比例"（D.41.3），而不是
  * "缓存命中率"——命中率取决于 workload 会不会重复 mmap 同一页。 */
 static u64 g_fmap_copies;
+/* 惰性文件映射缺页但页缓存里没有（不该发生；发生了就是数据错误，要显式统计） */
+static u64 g_fmap_lazy_miss;
+static u64 g_fmap_lazy_maps;
+static u64 g_fmap_nonro;             /* 没能走缓存的私有文件映射次数 */
+static u64 g_fmap_sharedmaps;        /* MAP_SHARED 的文件映射次数 */
+static u64 g_fmap_nofnode;           /* fnode 认不出来的文件映射次数 */         /* 建成惰性文件映射的 mmap 次数 */
+static u64 g_fmap_lazy_faults;       /* 由缺页补上来的页数 */
 /* 打开共享但拿不到路径（fpath==0）的映射次数：这类 mmap 只能退回 per-open
  * 键，等于没共享。用来解释"开关开了但命中率不动"。 */
 static u64 g_fmap_nopath;
@@ -414,7 +421,10 @@ void lx_fmap_note(u64 shared_pages, u64 total_pages)
  * 变**（862，见 D.41）—— 因为命中要求"同一文件页被再次 mmap"，而 Chrome 的
  * 子进程是 fork 继承映射、不重新 mmap，所以这个 workload 里根本没有复用。
  * 真正该降的是 RSS（需要惰性映射），不是这个比值。 */
-#define FMAP_CACHE_MAX 65536u
+/* 槽数 = 能同时记住多少个"文件页"。惰性映射要求"每一页都在缓存里"，
+ * 否则缺页会落到零页；Chrome 要 ~49.7 万页，所以给到 100 万槽
+ * （24B × 1M = 24MB 连续物理页；分配失败时惰性映射自动退化成急切映射）。 */
+#define FMAP_CACHE_MAX 1048576u
 
 typedef struct {
     u64 key;                 /* 0 = 空槽；否则是 hash(path, off) | 1 */
@@ -460,7 +470,8 @@ static u64 fmap_cache_get_(const char *path, u64 off)
     return 0ull;
 }
 
-static void fmap_cache_put_(const char *path, u64 off, u64 pa)
+/* 放进页缓存；成功返回 1（表满丢弃返回 0，调用方要据此决定能不能走惰性映射） */
+static int fmap_cache_put_(const char *path, u64 off, u64 pa)
 {
     u64 key;
     u32 i;
@@ -469,7 +480,7 @@ static void fmap_cache_put_(const char *path, u64 off, u64 pa)
         g_fmap_cache = (FmapEnt *)port_kcalloc((u64)FMAP_CACHE_MAX,
                                                (u64)sizeof(FmapEnt));
         if (g_fmap_cache == (FmapEnt *)0) {
-            return;
+            return 0;
         }
     }
     key = fmap_hash_(path, off);
@@ -481,13 +492,14 @@ static void fmap_cache_put_(const char *path, u64 off, u64 pa)
             e->pk = fmap_hash_(path, 0ull);
             e->key = key;
             e->pa = pa;
-            return;
+            return 1;
         }
         if (e->key == key) {
-            return;
+            return 1;
         }
     }
     g_fmap_drop++;
+    return 0;
 }
 
 /* 文件被写/截断之后必须整片失效：缓存键是 (路径, 页偏移)，内容换了键不变，
@@ -518,6 +530,30 @@ void lx_fmap_invalidate(const char *path)
             e->pa = 0ull;
         }
     }
+}
+
+/* 惰性文件映射缺页时取页：**只查页缓存**，不做任何文件 I/O —— 缺页可能
+ * 发生在持锁/异常栈上下文里，在里面走 VFS 会重入（D.43 就是被这个打死的）。
+ * 页在 mmap 时已经由安全上下文填进缓存了；万一被丢弃，这里记一次 miss 并
+ * 由调用方降级成零页，绝不静默。 */
+u64 lx_fmap_page_get_lazy(const char *path, u64 off)
+{
+    u64 cpa;
+
+    if (path == (const char *)0) {
+        g_fmap_lazy_miss++;
+        return 0ull;
+    }
+    cpa = fmap_cache_get_(path, off & ~4095ull);
+    if (cpa == 0ull) {
+        g_fmap_lazy_miss++;
+        return 0ull;
+    }
+    port_phys_ref(cpa);
+    g_fmap_shared++;
+    g_fmap_pages++;
+    g_fmap_lazy_faults++;
+    return cpa;
 }
 
 /* ELF 装载器（内核自己的映像装载，不走 sys_mmap2）也要能查/填这张表：
@@ -722,6 +758,7 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         const char *fpath = (const char *)0;
         u64 fnode = ~0ull;
         int ro_only = 0;
+        int lazy_file = 0;
         const char *fkey = (const char *)0;
         u64 fko = 0ull;
         static u32 g_fmap_n;
@@ -762,6 +799,96 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
          * 映射 .so 时都带 PROT_WRITE，之后才 mprotect 收权（D.29），按"mmap
          * 时只读"根本挑不出映射。这里统一把缓存页只读映射，第一次写由
          * lx_vma_fault 的文件页 COW 路径复制一份私有页。 */
+        /* 惰性文件映射（D.43.3）：先把内容**填进页缓存**（这里能安全做 I/O），
+         * 但这一版先不挂进本进程页表；缺页时只查缓存挂页，不碰文件系统。
+         * 只要有一页放不进缓存就整体退回急切映射（绝不能留半张映射）。 */
+        lazy_file = ((vf & LX_VM_SHARED) == 0u) && (fnode != ~0ull) &&
+                    (g_fmap_pathkey != 0u) && (fpath != (const char *)0);
+        if (lazy_file) {
+            u64 lp = 0ull;
+            int bad = 0;
+
+            while (lp < n) {
+                u64 lko = off + lp;
+                u64 lpa;
+                u8 *lkp;
+                u64 lk;
+
+                if (fmap_cache_get_(fpath, lko) != 0ull) {
+                    lp += 4096ull;
+                    continue;
+                }
+                lpa = port_phys_alloc();
+                if (lpa == 0ull) {
+                    bad = 1;
+                    break;
+                }
+                lkp = (u8 *)port_phys_map(lpa);
+                lk = 0ull;
+                while (lk < 4096ull) {
+                    lkp[lk] = 0;
+                    lk++;
+                }
+                if (lko < fsz) {
+                    u64 cnt = fsz - lko;
+
+                    if (cnt > 4096ull) {
+                        cnt = 4096ull;
+                    }
+                    (void)lx_fs_pread_k(fd, (u64)lkp, cnt, lko);
+                }
+                if (fmap_cache_put_(fpath, lko, lpa) == 0) {
+                    port_phys_free_pages(lpa, 1ull);
+                    bad = 1;
+                    break;
+                }
+                port_phys_free_pages(lpa, 1ull);   /* 缓存已持一份引用 */
+                lp += 4096ull;
+            }
+            if (bad == 0) {
+                u32 lvf = (u32)(vf | LX_VM_LAZY);
+
+                if (lx_vma_add(g_as, at, at + n, (u32)perm, lvf, off) != 0) {
+                    return neg(LX_ENOMEM);
+                }
+                (void)lx_vma_attach_file(g_as, at, at + n, fpath);
+                g_fmap_lazy_maps++;
+                return at;
+            }
+            /* 缓存装不下：落到下面的急切映射（缓存里已有的页会直接命中） */
+        }
+        if ((vf & LX_VM_SHARED) != 0u) {
+            g_fmap_sharedmaps++;
+        } else if (fnode == ~0ull) {
+            g_fmap_nofnode++;
+            {
+                static u32 nn;
+
+                if (nn < 8u) {
+                    u64 info[3];
+
+                    nn++;
+                    info[0] = fd;
+                    info[1] = lx_fs_fd_kind(fd);
+                    info[2] = (u64)lx_fs_fd_node(fd);
+                    port_puts("[nf] fd/kind/node=");
+                    {
+                        u32 vi;
+                        int sh;
+
+                        for (vi = 0u; vi < 3u; vi++) {
+                            for (sh = 28; sh >= 0; sh -= 4) {
+                                port_putc("0123456789abcdef"[
+                                    (info[vi] >> (u32)sh) & 15ull]);
+                            }
+                            port_putc(vi == 2u ? '\n' : '/');
+                        }
+                    }
+                }
+            }
+        } else {
+            g_fmap_nonro++;               /* 占位：下面 ro_only 才算缓存映射 */
+        }
         ro_only = ((vf & LX_VM_SHARED) == 0u) && (fnode != ~0ull);
         /* 缓存键：fnode 是每次 open 新分配的槽位号，同一个 .so 换个进程再
          * open 必然 miss（318/496386 就是它）；开关打开后改用路径哈希，
@@ -2410,6 +2537,31 @@ void lx_syscall_do(LxRegs *r)
             ((u64 *)a0)[2] = g_fmap_ro_maps;
             r->rax = 0ull;
         }
+        return;
+
+    case 0x2d0ull:                     /* 私有：文件映射分类 [nofnode, shared, cache] */
+        if (lx_user_ok(a0, 24ull, C6OS_PROT_W) == 0) {
+            r->rax = neg(LX_EFAULT);
+        } else {
+            ((u64 *)a0)[0] = g_fmap_nofnode;
+            ((u64 *)a0)[1] = g_fmap_sharedmaps;
+            ((u64 *)a0)[2] = g_fmap_ro_maps;
+            r->rax = 0ull;
+        }
+        return;
+
+    case 0x2cfull:                     /* 私有：惰性文件映射统计 [maps, faults] */
+        if (lx_user_ok(a0, 16ull, C6OS_PROT_W) == 0) {
+            r->rax = neg(LX_EFAULT);
+        } else {
+            ((u64 *)a0)[0] = g_fmap_lazy_maps;
+            ((u64 *)a0)[1] = g_fmap_lazy_faults;
+            r->rax = 0ull;
+        }
+        return;
+
+    case 0x2ceull:                     /* 私有：惰性映射缺页未命中页缓存的次数 */
+        r->rax = g_fmap_lazy_miss;
         return;
 
     case 0x2cdull:                     /* 私有：文件页被私有副本化的次数 */

@@ -700,6 +700,30 @@ int main(int argc, char **argv)
             printf("g6-zerocopy-hit=%llu/%llu\n", hit, total);
         }
         printf("g6-ro-maps=%llu\n", zc[2]);
+        {
+            unsigned long long cls[3] = {0ull, 0ull, 0ull};
+
+            (void)syscall(0x2d0, (unsigned long long)(unsigned long)cls, 0, 0,
+                          0, 0, 0);
+            printf("g6-fmap-cls-nofnode=%llu\n",
+                   (unsigned long long)cls[0]);
+            printf("g6-fmap-cls-shared=%llu\n",
+                   (unsigned long long)cls[1]);
+            printf("g6-fmap-cls-cached=%llu\n",
+                   (unsigned long long)cls[2]);
+        }
+        {
+            unsigned long long lz[2] = {0ull, 0ull};
+
+            (void)syscall(0x2cf, (unsigned long long)(unsigned long)lz, 0, 0, 0,
+                          0, 0);
+            printf("g6-fmap-lazy-maps=%llu\n",
+                   (unsigned long long)lz[0]);
+            printf("g6-fmap-lazy-faults=%llu\n",
+                   (unsigned long long)lz[1]);
+        }
+        printf("g6-fmap-lazy-miss=%llu\n", (unsigned long long)syscall(0x2ce,
+               0, 0, 0, 0, 0, 0));
         printf("g6-fmap-nopath=%llu\n", (unsigned long long)syscall(0x2cc,
                0, 0, 0, 0, 0, 0));
         printf("g6-fmap-cache-drop=%llu\n", (unsigned long long)syscall(0x2cb,

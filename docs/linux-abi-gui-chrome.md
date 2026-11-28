@@ -3318,3 +3318,111 @@ g6-fmap-stress=0x1
 g6-fmap-copies=790  g6-zerocopy-hit=496196/496986  g6-first-frame-rc=0
 g6-dump-dom-ms ok   g6-tcp-max=512   g6-rss-max-kb=1902364（>1572864）
 ```
+
+### D.44 **G6 转绿**：`lx_fs_fd_node` 把 initramfs 文件全判死，零拷贝/惰性映射从未生效
+
+D.42 之后 G6 只剩 `rss` 一行红，D.43 的惰性映射第一版又撞上"缺页里做 I/O"。
+这一轮换了思路：**先问"为什么共享对 Chrome 一点用都没有"**，答案就是根因。
+
+#### D.44.1 3350 次文件 mmap 里 3349 次"认不出文件身份"
+
+在 mmap 的文件分支里加分类计数（私有 syscall `0x2d0`）：
+
+```
+g6-fmap-cls-nofnode=3350      ← fnode == ~0：不进缓存、也不建惰性映射
+g6-fmap-cls-shared=32         ← MAP_SHARED
+g6-fmap-cls-cached=144        ← 真正走了缓存/惰性
+```
+
+再给 nofnode 那支打一条 `[nf] fd/kind/node=` 诊断，第一次就打在脸上：
+
+```
+[nf] fd/kind/node=00000003/00000000/ffffffff      ← fd=3, kind=0(LX_FD_FILE), node=~0
+```
+
+`kind` 明明是 `LX_FD_FILE`，`lx_fs_fd_node()` 却返回 `~0`。原因在它那个守卫：
+
+```c
+/* 旧代码 */
+if (f->kind == LX_FD_FILE || f->kind == LX_FD_VFS) {
+    if (f->node < LX_VDIR_BASE) {        /* 0x100 */
+        return f->node;
+    }
+}
+```
+
+`LX_FD_FILE` 的 `node` 是 **fs_find 的数组下标**（initramfs 里一个文件一个下标），
+而 Chrome 的 rootfs 里有上千个文件 —— 下标早就超过 `0x100`。`LX_VDIR_BASE`
+本来只用来区分"目录类合成 node"，不该拿来卡普通文件。
+
+⇒ **零拷贝缓存和惰性映射对 Chrome 的 .so 从来没有生效过一次**：3350 次文件
+mmap 全都走了"逐页分配 + 从文件读"的老路，497k 页 × 4KB 就是那 1.9GB RSS。
+
+#### D.44.2 修法
+
+```c
+if (f == (LxFile *)0 || f->is_dir != 0u) {
+    return ~0ull;                        /* 目录类合成 node 用 is_dir 排掉 */
+}
+if (f->kind == LX_FD_FILE) {
+    return f->node;                      /* 下标可以 >= 0x100 */
+}
+if (f->kind == LX_FD_VFS && f->node < LX_VDIR_BASE) {
+    return f->node;                      /* VFS 句柄 0..31 */
+}
+```
+
+#### D.44.3 惰性文件映射（按 D.43.3 的安全版）
+
+修完身份之后，按"缺页里绝不碰文件系统"的要求重做：
+
+1. `mmap`（`ro_only` + 有路径）**仍然把内容急切填进页缓存**（安全上下文做
+   I/O），但**不挂进本进程页表**，只建 `LX_VM_FILE|LX_VM_LAZY` 的 VMA 并用
+   `lx_vma_attach_file()` 记上路径；只要有一页放不进缓存就整体退回旧行为；
+2. 缺页时 `lx_fmap_page_get_lazy()` **只查页缓存**（纯页表搬运），未命中记
+   `g_fmap_lazy_miss`（私有 syscall `0x2ce`）并降级成零页，绝不静默；
+3. `lx_vma_fault_range()`（内核读写用户缓冲走的路径）统一转 `lx_vma_fault()`，
+   文件惰性页也能被补上。
+
+#### D.44.4 验收：G6 全绿
+
+```
+$ bash tools/perf-linuxabi-g6.sh
+PASS: linuxabi-g6（dump-dom=10904ms; first-frame=3466ms;
+                   rss=1153260KB; zerocopy=324557/328653(98%); tcp=512）
+```
+
+| 指标 | 门限 | 修前 | 修后 |
+| --- | --- | --- | --- |
+| `dump-dom` | ≤60000ms | 11037ms | **10904ms** |
+| `first-frame` | ≤30000ms | 8971ms | **3466ms**（首次变快：页不再全量落页） |
+| `rss` | ≤1572864KB | 1902708KB | **1153260KB** |
+| `zerocopy` | >90% | 0.17%（口径错） | **98%**（324557/328653） |
+| `tcp` | ≥256 | 512 | **512** |
+
+RSS 从 1.90GB 降到 1.13GB：497k 页文件页现在只是页缓存里的一份，进程只把
+**真正访问过**的页挂进页表（328653 页里 98% 直接映射缓存页，私有副本只有
+790 页）。
+
+#### D.44.5 回归
+
+同一轮内核改动（fd_node / mmap / 缺页 / fd 分类）之后：
+
+```
+PASS: linuxabi-g4 guest（c6wl + wl_demo 合成上屏；800x600 screendump 像素）
+PASS: linuxabi-g5-fb（Chrome 131 首帧像素上屏：fb0 采样到红色测试页）
+PASS: linuxabi-g7（/dev/dri/card0 dumb buffer + page flip：屏幕上是 dumb buffer 的绿色）
+```
+
+#### D.44.6 留下的诊断（都保留）
+
+| 私有 syscall | 含义 |
+| --- | --- |
+| `0x2c8` | `[零拷贝页, 总页, 走缓存的映射数]` |
+| `0x2ca` | 跨 open 共享 + 惰性文件映射开关（默认开） |
+| `0x2cb` | 缓存满丢弃的页数 |
+| `0x2cc` | 开了共享但拿不到路径的映射数 |
+| `0x2cd` | 文件页被私有副本化的次数（零拷贝口径用） |
+| `0x2ce` | 惰性映射缺页未命中页缓存的次数（应为 0~个位数） |
+| `0x2cf` | `[惰性映射次数, 缺页补页数]` |
+| `0x2d0` | 文件映射分类 `[认不出 fnode, MAP_SHARED, 走缓存]` |
