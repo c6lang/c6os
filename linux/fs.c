@@ -3243,6 +3243,15 @@ u64 lx_fs_write(u64 fd, u64 ubuf, u64 len)
     if (f == 0) {
         return (u64)0 - LX_EBADF;
     }
+    /* 任何写都可能让"按路径缓存的只读映射页"过期：写完整片丢掉，下一次
+     * mmap 重新从文件填。读多写少的 .so 不受影响（这里只对写 fd 生效）。 */
+    if (f->kind == LX_FD_FILE || f->kind == LX_FD_VFS) {
+        const char *wp = lx_fs_fd_path(fd);
+
+        if (wp != (const char *)0) {
+            lx_fmap_invalidate(wp);
+        }
+    }
 #if C6OS_VFS
     if (f->kind == LX_FD_VFS) {
         int n;

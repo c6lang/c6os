@@ -2980,3 +2980,105 @@ g6-tcp-max=512
    再映射，校验内容；能复现"数据被换"，就能在 Chrome 之外定位。
 3. 上面两条绿了之后，再按 D.37.3 的 2/3 步（路径键、惰性映射）推进，目标
    `rss ≤ 1.5GB`、`zerocopy ≥ 90%`。
+
+### D.39 零拷贝共享：靠自检找出两个真 bug，共享+COW 现在能过自检，但 Chrome 仍不能用
+
+D.38 说"先在 Chrome 之外复现"。这一轮做完了：自检扩成 5 条子检查，**一次就
+把两个真 bug 抓了出来**，修完之后共享路径自检全绿；但 Chrome 打开共享仍然崩，
+所以共享用一个私有 syscall 开关控制，默认关。
+
+#### D.39.1 自检的 5 条子检查（`tests/g6bench.c: fmap_share_stress()`）
+
+全部在 `Chrome 启动之前`跑，秒级出结果，串口标记：
+
+| 位 | 检查 | 说明 |
+| --- | --- | --- |
+| 0 | `g6-fmap-loop` | 同一进程 `mmap→校验→munmap` 循环 30 次 |
+| 1 | `g6-fmap-cow-*` | 子进程写（COW），另一个进程必须读到原内容 |
+| 2 | `g6-fmap-mp-*` | `mprotect(PROT_WRITE)` 之后写，另一个进程必须读到原内容 |
+| 3 | 文件内容 | 上面所有写都不能落到文件里 |
+| 4 | `g6-fmap-rewrite` | **文件重写之后**再映射，必须读到新内容 |
+
+第一次跑（路径键共享打开）：`g6-fmap-stress=0x7`（bit0/1/2 全红）。把顺序
+调整成"先测 COW、最后测重写"之后，落点就唯一了：
+
+```
+g6-fmap-share=ok
+g6-fmap-loop=0            ← mmap/munmap 引用计数没问题
+g6-fmap-rewrite=72        ← 只有它红：重写文件后再映射读到了旧内容
+g6-fmap-stress=0x10
+```
+
+#### D.39.2 bug 1：`mprotect` 加 W 时没把共享缓存页私有化
+
+`port_as_protect()` 只认 `PTE_COW` 软件位，而文件缓存页是"普通只读 PTE"，
+于是 `mprotect(PROT_WRITE)` 直接给共享页置了 W —— 一个进程写进去，别的进程
+立刻看到脏数据（Chrome 的 .data/RELRO 段正是 `mmap(R) → mprotect(RW) → 写重定位`
+这个顺序）。修法（`linux/sys.c`，`LX_SYS_mprotect`，在 `port_as_protect` 之前）：
+
+```c
+if ((a2 & C6OS_PROT_W) != 0ull) {
+    for (pg = a0; pg < end; pg += 4096ull) {
+        (void)lx_vma_cow(g_as, pg);      /* 共享只读页 → 私有页 */
+    }
+}
+```
+
+修完自检里 bit2 立刻转绿（`g6-fmap-mp-*` 不再报错）。
+
+#### D.39.3 bug 2：文件被写/截断后缓存不失效（读到自己上一版的数据）
+
+缓存键是 `(路径, 页偏移)`，内容换了键不变，旧页就一直被复用。实测就是
+`g6-fmap-rewrite=72`。修法两步：
+
+1. `FmapEnt` 加 `pk = hash(path, 0)`，新增 `lx_fmap_invalidate(path)`：
+   把该路径的所有缓存页整片丢掉（同时还掉缓存持有的那一份物理页引用）；
+2. `lx_fs_write()` 一进来就按 fd 路径调它（写才失效，读多写少的 `.so`
+   一个字节都不用多跑）。
+
+`Chrome` 的 `/tmp` 缓存文件正是"写完再 mmap"，这条 bug 在共享打开时足以让
+它把数据结构读成垃圾。
+
+#### D.39.4 修完之后：共享路径自检全绿
+
+```
+g6-fmap-share=ok
+g6-fmap-loop=0
+g6-fmap-stress=0x0        ← 5 条子检查全过（共享打开状态下）
+```
+
+#### D.39.5 但 Chrome 打开共享仍然崩：先用开关隔离
+
+自检全绿之后仍把共享对 Chrome 打开，跑完整 G6：
+
+```
+g6-fmap-stress=0x0
+g6-first-frame-rc=-1                      ← 截图失败
+g6-zerocopy-hit=666/64986                 ← 只映射了 6.5 万页就死了
+[lx] exc vec=14 err=5 cr2=0x0 rip=0x7f0000062d2c pid=12 ppid=4 → sig=11
+```
+
+两个子进程（ppid=4）在**同一个 rip** 上空指针崩溃，和 D.38.2 完全一样；自检
+覆盖的 5 种形态（含 mprotect 与重写）都过了，说明还差一种 Chrome 独有的形态
+（嫌疑：`fork` 之后再 `execve` 的页表克隆、或者 `/dev/shm` 的 MAP_SHARED 页与
+文件页混用）。
+
+于是把"跨 open 共享"做成私有 syscall 开关（`0x2ca`，`g_fmap_pathkey`），
+**默认关**；`g6bench` 在跑自检时打开、跑完关掉，Chrome 用默认（旧的 per-open
+键）跑。这样：内核能力被真正测到，门限也不会因为 Chrome 崩而全红。
+
+当前 G6 一行（默认关）：
+
+```
+g6-fmap-share=ok  g6-fmap-loop=0  g6-fmap-stress=0x0
+g6-dump-dom-ms=8761  g6-first-frame-rc=0
+g6-rss-max-kb=1899176  g6-zerocopy-hit=854/496962  g6-tcp-max=512
+```
+
+#### D.39.6 下一步
+
+1. 给自检加 **fork+execve** 和 **MAP_SHARED 文件页 + 私有映射混用** 两种形态，
+   把 Chrome 那种崩法在自检里复现出来；
+2. 复现之后修内核，再把 `0x2ca` 默认打开；
+3. 打开之后才有意义去谈 `rss ≤ 1.5GB` 和 `zerocopy ≥ 90%`（现在共享没开，
+   这两个数字必然还是 1.9GB / 0.17%）。

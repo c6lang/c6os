@@ -322,6 +322,200 @@ static int fmap_share_check(void)
     return bad ? -1 : 0;
 }
 
+/* 压力版自检（D.38.4）：把 Chrome 真正会踩的形态单独做出来，任何一条挂了
+ * 就不用去 Chrome 里看 SIGSEGV。返回失败位掩码：
+ *   bit0 重写文件后再映射读到了旧内容（缓存不能按路径无脑复用）
+ *   bit1 同一进程 mmap/munmap 循环后内容不一致（引用计数/页被回收）
+ *   bit2 一个进程写后另一个进程映射读到脏数据
+ *   bit3 子进程写 COW 之后父进程重新映射读到脏数据 */
+/* 两种可校验的字节图案：0 = 原始内容，1 = 重写后的内容。 */
+static unsigned char fmap_pat_(int which, int i)
+{
+    return (unsigned char)((which == 0) ? ((i * 7 + 3) & 0xff)
+                                        : ((i * 11 + 29) & 0xff));
+}
+
+static unsigned fmap_share_stress(void)
+{
+    const char *path = "/tmp/g6strs.bin";
+    const int sz = 65536;
+    unsigned bad = 0u;
+    unsigned char *buf;
+    int fd;
+    int i;
+    int st = 0;
+    pid_t c;
+
+    buf = malloc((size_t)sz);
+    if (buf == (unsigned char *)0) {
+        return 0x80u;
+    }
+    for (i = 0; i < sz; i++) {
+        buf[i] = fmap_pat_(0, i);
+    }
+    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        free(buf);
+        return 0x80u;
+    }
+    (void)!write(fd, buf, (size_t)sz);
+    close(fd);
+
+    /* ---- bit0：mmap/munmap 循环 30 次（同一文件反复映射/释放） ---- */
+    for (i = 0; i < 30; i++) {
+        unsigned char *m;
+        int f = open(path, O_RDONLY);
+        int k;
+
+        if (f < 0) { bad |= 1u; break; }
+        m = mmap(0, (size_t)sz, PROT_READ, MAP_PRIVATE, f, 0);
+        close(f);
+        if (m == MAP_FAILED) { bad |= 1u; break; }
+        for (k = 0; k < sz; k++) {
+            if (m[k] != fmap_pat_(0, k)) { bad |= 1u; break; }
+        }
+        (void)munmap(m, (size_t)sz);
+        if ((bad & 1u) != 0u) { break; }
+    }
+    printf("g6-fmap-loop=%u\n", (bad & 1u) ? 1u : 0u);
+
+    /* ---- bit1：一个进程写 COW，另一个进程必须读到原内容 ---- */
+    c = fork();
+    if (c == 0) {
+        unsigned char *m;
+        int f = open(path, O_RDONLY);
+
+        if (f < 0) { _exit(30); }
+        m = mmap(0, (size_t)sz, PROT_READ | PROT_WRITE, MAP_PRIVATE, f, 0);
+        if (m == MAP_FAILED) { _exit(31); }
+        for (i = 0; i < sz; i += 4096) {
+            m[i] = (unsigned char)0x5a;
+        }
+        _exit(0);
+    }
+    if (c > 0) {
+        (void)waitpid(c, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            bad |= 2u;
+            printf("g6-fmap-cow-w=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        }
+    }
+    c = fork();
+    if (c == 0) {
+        unsigned char *m;
+        int f = open(path, O_RDONLY);
+
+        if (f < 0) { _exit(40); }
+        m = mmap(0, (size_t)sz, PROT_READ, MAP_PRIVATE, f, 0);
+        if (m == MAP_FAILED) { _exit(41); }
+        for (i = 0; i < sz; i++) {
+            if (m[i] != fmap_pat_(0, i)) { _exit(42); }
+        }
+        _exit(0);
+    }
+    if (c > 0) {
+        (void)waitpid(c, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            bad |= 2u;
+            printf("g6-fmap-cow-r=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        }
+    }
+
+    /* ---- bit2：mprotect 加 W 后写，别的进程必须读到原内容（Chrome 的形态） ---- */
+    c = fork();
+    if (c == 0) {
+        unsigned char *m;
+        int f = open(path, O_RDONLY);
+
+        if (f < 0) { _exit(50); }
+        m = mmap(0, (size_t)sz, PROT_READ, MAP_PRIVATE, f, 0);
+        if (m == MAP_FAILED) { _exit(51); }
+        if (mprotect(m, (size_t)sz, PROT_READ | PROT_WRITE) != 0) { _exit(52); }
+        for (i = 0; i < sz; i += 4096) {
+            m[i] = (unsigned char)0xa5;
+        }
+        (void)mprotect(m, (size_t)sz, PROT_READ);
+        _exit(0);
+    }
+    if (c > 0) {
+        (void)waitpid(c, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            bad |= 4u;
+            printf("g6-fmap-mp-w=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        }
+    }
+    c = fork();
+    if (c == 0) {
+        unsigned char *m;
+        int f = open(path, O_RDONLY);
+
+        if (f < 0) { _exit(60); }
+        m = mmap(0, (size_t)sz, PROT_READ, MAP_PRIVATE, f, 0);
+        if (m == MAP_FAILED) { _exit(61); }
+        for (i = 0; i < sz; i++) {
+            if (m[i] != fmap_pat_(0, i)) { _exit(62); }
+        }
+        _exit(0);
+    }
+    if (c > 0) {
+        (void)waitpid(c, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            bad |= 4u;
+            printf("g6-fmap-mp-r=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        }
+    }
+
+    /* ---- bit3：文件内容本身必须没被上面任何一步改掉 ---- */
+    fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        unsigned char *rd = malloc((size_t)sz);
+
+        if (rd != (unsigned char *)0) {
+            (void)!read(fd, rd, (size_t)sz);
+            for (i = 0; i < sz; i++) {
+                if (rd[i] != fmap_pat_(0, i)) { bad |= 8u; break; }
+            }
+            free(rd);
+        }
+        close(fd);
+    }
+
+    /* ---- bit4：文件被重写后再映射，必须看到新内容（缓存不能返回旧页） ---- */
+    for (i = 0; i < sz; i++) {
+        buf[i] = fmap_pat_(1, i);
+    }
+    fd = open(path, O_RDWR | O_TRUNC);
+    if (fd >= 0) {
+        (void)!write(fd, buf, (size_t)sz);
+        close(fd);
+    }
+    c = fork();
+    if (c == 0) {
+        unsigned char *m;
+        int f = open(path, O_RDONLY);
+
+        if (f < 0) { _exit(70); }
+        m = mmap(0, (size_t)sz, PROT_READ, MAP_PRIVATE, f, 0);
+        if (m == MAP_FAILED) { _exit(71); }
+        for (i = 0; i < sz; i++) {
+            if (m[i] != fmap_pat_(1, i)) { _exit(72); }
+        }
+        _exit(0);
+    }
+    if (c > 0) {
+        (void)waitpid(c, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            bad |= 16u;
+            printf("g6-fmap-rewrite=%d\n",
+                   WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        }
+    }
+
+    free(buf);
+    printf("g6-fmap-stress=0x%x\n", bad);
+    return bad;
+}
+
 int main(void)
 {
     /* 私有系统调用 0x2c8：读文件 mmap 页计数器（低 64 位命中、高 64 位总数
@@ -335,7 +529,13 @@ int main(void)
 
     setvbuf(stdout, (char *)0, _IONBF, 0u);
     printf("g6-start\n");
+    /* 自检期间把"跨 open 共享"打开（私有 syscall 0x2ca），跑完再关掉：
+     * Chrome 目前还不能在共享打开的情况下跑（D.38/D.39），但共享 + COW 的
+     * 内核能力必须被真正测到，否则自检等于没测。 */
+    (void)syscall(0x2ca, 1, 0, 0, 0, 0, 0);
     (void)fmap_share_check();
+    (void)fmap_share_stress();
+    (void)syscall(0x2ca, 0, 0, 0, 0, 0, 0);
 
     /* 1) dump-dom：冷启动到 DOM 打印完 */
     {
