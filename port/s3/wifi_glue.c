@@ -2290,15 +2290,40 @@ int s3_pp_timer_enqueue(u32 msg)
     return 0;
 }
 
+/* §2486 ★★★★★ 定时器层的可信计数（.bss，不受 RTC/g_s3_diag 复用影响）
+ * 背景：本会话已四次被"共享 g_s3_diag 槽位 / RTC 垃圾值"误导，
+ * 因此凡是关键判据一律用独立 .bss 变量。 */
+volatile u32 g_s3_timer_n = 0u;     /* ieee80211_timer_do_process 调用次数 */
+volatile u32 g_s3_ets_disp = 0u;    /* s3_ets_timer_dispatch 调用次数 */
+volatile u32 g_s3_ets_fire = 0u;    /* ets 定时器真正到期的次数 */
+volatile u32 g_s3_ets_act  = 0u;    /* 当前处于 active 状态的定时器数 */
+volatile u32 g_s3_ets_arm  = 0u;    /* osi_timer_arm_ms 成功武装次数 */
+volatile u32 g_s3_ets_armf = 0u;    /* osi_timer_arm_ms 找不到槽位(fail)次数 */
+/* §2487 ★★★★★ **TX-done 计数 —— 判定"射频到底有没有真的发出去"的最终判据。**
+ *
+ * 端口 190+ 轮里从未观测过 TX-done。这是关键缺口：
+ * §2473 用"队列项被消费"推断"MAC 确实 DMA 了"，但那只能证明
+ * MAC 取走了描述符，不能证明射频产生了可解码的能量。
+ *
+ * 判据（阳性对照充分）：
+ *   lmacTxDone 被调用  ⇒ MAC 完成了发送（含 ACK 处理）⇒ 射频发过
+ *   lmacTxDone 恒为 0  ⇒ 帧停在 DMA/PHY 里，从没发出去
+ * ppProcTxDone 同理（PP 层的完成回调）。 */
+volatile u32 g_s3_lmac_txdone = 0u;
+volatile u32 g_s3_pp_txdone   = 0u;
+volatile u32 g_s3_txbit0      = 0u;   /* §2488: 发射前补设 TX 使能位次数 */
+
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
 {
     extern volatile u32 g_s3_diag[];
+    extern volatile u32 g_s3_timer_n;
     extern void ieee80211_timer_do_process(void *msg);
     u32 m = g_s3_diag[24];
     if (m != 0u) {
         g_s3_diag[24] = 0u;
         g_s3_diag[25] = g_s3_diag[25] + 1u;
+        g_s3_timer_n = g_s3_timer_n + 1u;
         ieee80211_timer_do_process((void *)m);
     }
 }
@@ -2328,11 +2353,32 @@ int __wrap_cnx_auth_timeout(void *arg)
 }
 
 __attribute__((section(".flash.text")))
+__attribute__((section(".flash.text")))
 int __wrap_cnx_auth_timeout_process(void *arg)
 {
     extern volatile u32 g_s3_auth_to_p;
     g_s3_auth_to_p = g_s3_auth_to_p + 1u;
     return __real_cnx_auth_timeout_process(arg);
+}
+
+
+/* §2487 TX-done 包装（见 g_s3_lmac_txdone 的注释） */
+extern void __real_lmacTxDone(void);
+__attribute__((section(".flash.text")))
+void __wrap_lmacTxDone(void)
+{
+    extern volatile u32 g_s3_lmac_txdone;
+    g_s3_lmac_txdone = g_s3_lmac_txdone + 1u;
+    __real_lmacTxDone();
+}
+
+extern void __real_ppProcTxDone(void);
+__attribute__((section(".flash.text")))
+void __wrap_ppProcTxDone(void)
+{
+    extern volatile u32 g_s3_pp_txdone;
+    g_s3_pp_txdone = g_s3_pp_txdone + 1u;
+    __real_ppProcTxDone();
 }
 
 #ifdef S3_PP_TRACE
@@ -4208,7 +4254,11 @@ static void osi_timer_arm_ms(void *t, u32 ms, int repeat)
     S3EtsTimer *e = s3_ets_find(t, 1);
     u32 ticks = (ms + 9u) / 10u;             /* 1 tick = 10ms */
     if (ticks == 0u) { ticks = 1u; }
-    if (e == 0) { return; }
+    if (e == 0) {
+        { extern volatile u32 g_s3_ets_armf; g_s3_ets_armf = g_s3_ets_armf + 1u; }
+        return;
+    }
+    { extern volatile u32 g_s3_ets_arm; g_s3_ets_arm = g_s3_ets_arm + 1u; }
     s3_ets_arm_n = s3_ets_arm_n + 1u;
     if (s3_ets_arm_n <= 24u) {
         if (0) s3_ets_printf("[tarm] t=%x ms=%u rep=%d ticks=%u fn=%x\n",
@@ -4283,10 +4333,18 @@ void s3_ets_timer_dispatch(void)
                * 格式串还占 DRAM（BSS 反复顶到栈界）。只保留计数。 */ }
         }
     }
+    { extern volatile u32 g_s3_ets_disp, g_s3_ets_act;
+      u32 na = 0u, k;
+      for (k = 0u; k < S3_ETS_TIMER_MAX; k++) {
+          if (s3_ets_timers[k].active != 0u) na++;
+      }
+      g_s3_ets_disp = g_s3_ets_disp + 1u;
+      g_s3_ets_act = na; }
     while (i < S3_ETS_TIMER_MAX) {
         S3EtsTimer *e = &s3_ets_timers[i];
         if (e->active != 0u && e->expire != 0u && (i32)(now - e->expire) >= 0) {
             void (*fn)(void *) = e->fn;
+            { extern volatile u32 g_s3_ets_fire; g_s3_ets_fire = g_s3_ets_fire + 1u; }
             g_s3_diag[7]++;   /* §698: 记录 timer 实际触发次数 */
             void *arg = e->arg;
             if (e->period != 0u) { e->expire = e->expire + e->period; }
@@ -8333,6 +8391,21 @@ void s3_timer_sweep(void)
                          * 调一次 `hal_mac_txq_enable` —— 端口再补全是多余且有害的。
                          * 这里只保留 set_ppdu。 */
                         (void)k;
+#ifdef S3_TX_BIT0_LATE
+                        /* §2488 ★★★★★ **发射前最后一刻补设 MAC 的 TX 总开关。**
+                         *
+                         * 端口 §2047 早就发现 `0x60033084` 的 bit0 是 TX 使能，
+                         * 但那次写是在 `s3_wifi_bringup` 里**只做一次**，
+                         * 而库的 `ic_disable_tx` 之后会把它清掉。
+                         * 本构建实测：`0x60033084 = 0x80000000`
+                         * （只有 bit31=RX，**bit0(TX) = 0**）。
+                         *
+                         * 现在有了可信判据（§2487 的 `lmacTxDone`），
+                         * 可以在**真正提交 PPDU 之前**补这一位，
+                         * 再看 MAC 是否终于报告发送完成。 */
+                        *(volatile u32 *)(void *)0x60033084u |= 1u;
+                        g_s3_txbit0 = g_s3_txbit0 + 1u;
+#endif
                         g_s3_ppdu_ret = (u32)hal_mac_tx_set_ppdu((void *)st, 0u);
                         g_s3_ppdu_q = *(volatile u32 *)(void *)0x60033d00u;
                     }
