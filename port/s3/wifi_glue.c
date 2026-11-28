@@ -632,6 +632,11 @@ static u32 glue_ret0(void)
  *   `l32i a8, a8, 0x168` 且 vaddr=0x168，即 a8 是 0
  * （某个 i2c 函数表指针没分配出来）。库在 PHY 阶段就要这么多堆。
  * 48KB 是"能装下库"与"给主栈留够"之间的折中。 */
+/* §2400 第二段堆：兜住主堆失败的小分配（实测 EB 相关失败是 24 字节级别） */
+#define S3_EXT_HEAP_WORDS 8704u
+static u32 g_ext_heap[S3_EXT_HEAP_WORDS] __attribute__((section(".extheap"), aligned(16)));
+static u32 g_ext_off = 0u;
+static u32 g_ext_used = 0u;
 static u32 g_wifi_heap_mem[13800];   /* §2033 14336->14320：给 .bss 匀出 64 字节 */      /* §1626 56KB->96KB：_bss_end 与 DRAM 顶之间还有约 91KB 空闲 */
 #define S3_WIFI_HEAP_BASE ((u32)g_wifi_heap_mem)
 /* §1773：**最后 128 字节留给 WPA 回调表**（见 s3_wpa_cb_install），
@@ -655,6 +660,24 @@ static void wh_ensure(void)
     b->used  = 0u;
     b->pad   = 0u;
     g_wh_ready = 1;
+}
+
+__attribute__((section(".flash.text"), noinline))
+void *s3_ext_alloc(u32 n)
+{
+    u32 w = (n + 15u) & ~15u;
+
+    if (w == 0u) { return 0; }
+    if (S3_EXT_HEAP_WORDS * 4u - g_ext_off < w + 16u) { return 0; }
+    {
+        u32 base = g_ext_off;
+        u32 *hdr = (u32 *)(void *)((u8 *)g_ext_heap + base);
+
+        hdr[0] = 0u; hdr[1] = 0u; hdr[2] = 1u; hdr[3] = 0u;
+        g_ext_off = g_ext_off + 16u + w;
+        g_ext_used = g_ext_used + 1u;
+        return (void *)((u8 *)g_ext_heap + base + 16u);
+    }
 }
 
 static void *osi_malloc(u32 n)
@@ -725,11 +748,7 @@ static void *osi_malloc(u32 n)
      * 在第一次失败时打一行，方便判断要不要扩堆。 */
     *(volatile u32 *)0x50000748u = *(volatile u32 *)0x50000748u + 1u;
     *(volatile u32 *)0x5000074cu = n;
-    if (*(volatile u32 *)0x50000748u == 1u) {
-        extern int s3_ets_printf(const char *fmt, ...);
-        s3_ets_printf("[heap] 分配失败 n=%u\n", (unsigned)n);
-    }
-    return 0;
+    return s3_ext_alloc(n);
 }
 
 #ifdef S3_HEAP_STAT

@@ -317,7 +317,9 @@ $(BUILD)/obj/start.o: port/s3/start.S
 # 把栈挪到 DRAM 坏区(0x3FCD9500+)以下，给闭源 PHY 的深调用用。
 S3_STACK_TOP ?= 0x3FCEF000
 S3_IMG_FLAGS ?=
-S3_STACK_LD := -Wl,--defsym=S3_STACK_TOP=$(S3_STACK_TOP)
+S3_EXT_HEAP_ADDR ?= 0x3FCDA000
+S3_STACK_LD := -Wl,--defsym=S3_STACK_TOP=$(S3_STACK_TOP) \
+               -Wl,--defsym=S3_EXT_HEAP_ADDR=$(S3_EXT_HEAP_ADDR)
 # §289：应用基址。0 = 我们的镜像自己当二级 bootloader（ROM 直接引导，历史默认）；
 # 0x20000 = 交给 IDF 真正的二级 bootloader 引导（先刷 bootloader@0x0 + 分区表@0x8000）。
 S3_APP_BASE ?= 0x0
