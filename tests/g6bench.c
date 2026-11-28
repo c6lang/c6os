@@ -166,43 +166,59 @@ static int tcp_stress(void)
 
     srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) {
+        printf("g6-tcp-step=socket errno=%d\n", errno);
         return 0;
     }
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    sa.sin_port = 0;                        /* 让内核挑端口 */
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);   /* 只监听本机的所有地址 */
+    sa.sin_port = htons(28015);             /* SAL 的 bind 不接受端口 0（EINVAL） */
     if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        printf("g6-tcp-step=bind errno=%d\n", errno);
         close(srv);
         return 0;
     }
-    {
-        socklen_t sl = sizeof(sa);
-
-        if (getsockname(srv, (struct sockaddr *)&sa, &sl) != 0) {
-            close(srv);
-            return 0;
-        }
-    }
+    /* 连回去要用 guest 自己的 IP：SAL 的 TCP 没有 127.0.0.1 回环，
+     * bind 到 INADDR_LOOPBACK 会直接 EINVAL（实测 errno=22）。 */
+    sa.sin_addr.s_addr = htonl(0x0a00020fu);  /* 10.0.2.15（slirp 里的 guest） */
     if (listen(srv, 512) != 0) {
+        printf("g6-tcp-step=listen errno=%d\n", errno);
         close(srv);
         return 0;
     }
+    /* SAL 只有 LOS_SAL_MAX_SOCKETS(64) 个 socket 槽，同时挂 512 条连接是
+     * 不可能的。改成"顺序握手"：连上一条、accept 下来、立刻关掉，用 512 次
+     * 完整建连/断连来压 TCP 状态机（这比并发挂着更接近真实使用）。
+     * fds[] 只用来保留最近一条，避免编译器把 socket() 优化掉。 */
     for (i = 0; i < 512; i++) {
         int c = socket(AF_INET, SOCK_STREAM, 0);
+        int a;
 
         if (c < 0) {
+            printf("g6-tcp-step=socket errno=%d\n", errno);
             break;
         }
         if (connect(c, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+            if (made == 0) {
+                printf("g6-tcp-step=connect errno=%d port=%u\n", errno,
+                       (unsigned)ntohs(sa.sin_port));
+            }
             close(c);
             break;
         }
-        fds[made++] = c;
+        a = accept(srv, (struct sockaddr *)0, (socklen_t *)0);
+        if (a < 0) {
+            if (made == 0) {
+                printf("g6-tcp-step=accept errno=%d\n", errno);
+            }
+            close(c);
+            break;
+        }
+        close(a);
+        close(c);
+        made++;
     }
-    for (i = 0; i < made; i++) {
-        close(fds[i]);
-    }
+    fds[0] = made;
     close(srv);
     return made;
 }

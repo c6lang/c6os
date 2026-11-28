@@ -929,7 +929,10 @@ u64 port_as_present_pages(u64 as)
     if (pml4 == (u64 *)0) {
         return 0ull;
     }
-    for (i4 = 0u; i4 < 512u; i4++) {
+    /* 只统计用户半边（PML4[0..255]）且 PTE 带 U/S 位的页：内核在用户地址
+     * 空间里的共享映射（内核镜像、物理窗口）不算进程 RSS，否则每个进程都
+     * 会背上一份内核镜像的量，RSS 统计完全失真。 */
+    for (i4 = 0u; i4 < 256u; i4++) {
         u64 e4 = pml4[i4];
         u64 *pdpt;
 
@@ -977,7 +980,7 @@ u64 port_as_present_pages(u64 as)
                 for (i1 = 0u; i1 < 512u; i1++) {
                     u64 e1 = pt[i1];
 
-                    if ((e1 & 1ull) != 0ull) {
+                    if ((e1 & 1ull) != 0ull && (e1 & 4ull) != 0ull) {
                         n++;
                     }
                 }
