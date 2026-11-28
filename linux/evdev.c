@@ -30,6 +30,67 @@
 #define KEY_A        30u
 #define KEY_Z        44u
 #define KEY_SPACE    57u
+/* PS/2 set-1 → Linux keycode 需要的其余键（include/uapi/linux/input-event-codes.h
+ * 里的数值，只抄用得到的）。 */
+#define KEY_ESC         1u
+#define KEY_1           2u
+#define KEY_2           3u
+#define KEY_3           4u
+#define KEY_4           5u
+#define KEY_5           6u
+#define KEY_6           7u
+#define KEY_7           8u
+#define KEY_8           9u
+#define KEY_9          10u
+#define KEY_0          11u
+#define KEY_MINUS      12u
+#define KEY_EQUAL      13u
+#define KEY_BACKSPACE  14u
+#define KEY_TAB        15u
+#define KEY_Q          16u
+#define KEY_W          17u
+#define KEY_E          18u
+#define KEY_R          19u
+#define KEY_T          20u
+#define KEY_Y          21u
+#define KEY_U          22u
+#define KEY_I          23u
+#define KEY_O          24u
+#define KEY_P          25u
+#define KEY_LEFTBRACE  26u
+#define KEY_RIGHTBRACE 27u
+#define KEY_LEFTCTRL   29u
+#define KEY_S          31u
+#define KEY_D          32u
+#define KEY_F          33u
+#define KEY_G          34u
+#define KEY_H          35u
+#define KEY_J          36u
+#define KEY_K          37u
+#define KEY_L          38u
+#define KEY_SEMICOLON  39u
+#define KEY_APOSTROPHE 40u
+#define KEY_GRAVE      41u
+#define KEY_LEFTSHIFT  42u
+#define KEY_BACKSLASH  43u
+#define KEY_X          45u
+#define KEY_C          46u
+#define KEY_V          47u
+#define KEY_B          48u
+#define KEY_N          49u
+#define KEY_M          50u
+#define KEY_COMMA      51u
+#define KEY_DOT        52u
+#define KEY_SLASH      53u
+#define KEY_RIGHTSHIFT 54u
+#define KEY_KPASTERISK 55u
+#define KEY_LEFTALT    56u
+#define KEY_CAPSLOCK   58u
+#define KEY_UP         103u
+#define KEY_LEFT       105u
+#define KEY_RIGHT      106u
+#define KEY_DOWN       108u
+#define KEY_KPENTER    96u
 
 #define REL_X        0u
 #define REL_Y        1u
@@ -146,6 +207,100 @@ static i64 ev_write_(struct LxOsFile *f, const void *buf, u64 len)
     (void)buf;
     (void)len;
     return -(i64)LX_EINVAL;                 /* 用户不能伪造输入事件 */
+}
+
+/* ---- PS/2 键盘（i8042 IRQ1）------------------------------------------
+ * port 层只负责读 0x60 并把字节丢过来；这里做 set-1 扫描码 → Linux keycode
+ * 的翻译，再按 input 子系统的约定发 KEY 事件 + SYN_REPORT。只覆盖 G2/G5
+ * 需要的键（字母/数字/常用符号/回车/空格/Esc/Tab/退格/方向键），其它键
+ * 直接丢掉——evdev 的按键位图也只声明了这几个。 */
+static const u16 g_sc1_map[0x40] = {
+    0u,        KEY_ESC,   KEY_1,     KEY_2,      KEY_3,     KEY_4,
+    KEY_5,     KEY_6,     KEY_7,     KEY_8,      KEY_9,     KEY_0,
+    KEY_MINUS, KEY_EQUAL, KEY_BACKSPACE, KEY_TAB,
+    KEY_Q,     KEY_W,     KEY_E,     KEY_R,      KEY_T,     KEY_Y,
+    KEY_U,     KEY_I,     KEY_O,     KEY_P,      KEY_LEFTBRACE, KEY_RIGHTBRACE,
+    KEY_ENTER, KEY_LEFTCTRL,
+    KEY_A,     KEY_S,     KEY_D,     KEY_F,      KEY_G,     KEY_H,
+    KEY_J,     KEY_K,     KEY_L,     KEY_SEMICOLON, KEY_APOSTROPHE, KEY_GRAVE,
+    KEY_LEFTSHIFT, KEY_BACKSLASH,
+    KEY_Z,     KEY_X,     KEY_C,     KEY_V,      KEY_B,     KEY_N,
+    KEY_M,     KEY_COMMA, KEY_DOT,   KEY_SLASH,  KEY_RIGHTSHIFT,
+    KEY_KPASTERISK, KEY_LEFTALT, KEY_SPACE, KEY_CAPSLOCK,
+};
+
+void os_kbd_scancode(u8 sc)
+{
+    static u8 ext;
+    u16 code;
+    u32 value;
+
+    if (sc == 0xE0u) {                     /* 扩展键前缀（方向键等） */
+        ext = 1u;
+        return;
+    }
+    if (sc == 0xE1u) {                     /* Pause 之类，忽略整串 */
+        ext = 0u;
+        return;
+    }
+    if (ext != 0u) {
+        ext = 0u;
+        code = 0u;
+        switch (sc) {
+        case 0x48: code = KEY_UP; break;
+        case 0x50: code = KEY_DOWN; break;
+        case 0x4B: code = KEY_LEFT; break;
+        case 0x4D: code = KEY_RIGHT; break;
+        case 0x1C: code = KEY_KPENTER; break;
+        default: break;
+        }
+        if (code == 0u) {
+            return;
+        }
+    } else {
+        u8 make = (u8)(sc & 0x7Fu);
+
+        if (make >= 0x40u) {
+            return;
+        }
+        code = g_sc1_map[make];
+        if (code == 0u) {
+            return;
+        }
+    }
+    value = ((sc & 0x80u) != 0u) ? 0u : 1u;   /* bit7 = 断码（松开） */
+    {
+        /* 诊断：只打前 16 个事件，确认 IRQ1 → evdev 这条线通了。 */
+        static u32 kbd_log_n;
+
+        if (kbd_log_n < 16u) {
+            char nb[12];
+            u32 v;
+
+            kbd_log_n++;
+            port_puts("[kbd] sc=");
+            v = (u32)sc;
+            nb[0] = "0123456789abcdef"[(v >> 4) & 15u];
+            nb[1] = "0123456789abcdef"[v & 15u];
+            nb[2] = '\0';
+            port_puts(nb);
+            port_puts(" code=");
+            v = (u32)code;
+            nb[0] = "0123456789abcdef"[(v >> 12) & 15u];
+            nb[1] = "0123456789abcdef"[(v >> 8) & 15u];
+            nb[2] = "0123456789abcdef"[(v >> 4) & 15u];
+            nb[3] = "0123456789abcdef"[v & 15u];
+            nb[4] = '\0';
+            port_puts(nb);
+            port_puts(" val=");
+            nb[0] = (char)('0' + (int)value);
+            nb[1] = '\0';
+            port_puts(nb);
+            port_puts("\n");
+        }
+    }
+    lx_evdev_push((u16)EV_KEY, code, (i32)value);
+    lx_evdev_push((u16)EV_SYN, (u16)SYN_REPORT, 0);
 }
 
 static u16 ev_poll_(struct LxOsFile *f, u16 events)

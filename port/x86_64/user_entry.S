@@ -73,6 +73,9 @@ x86_int80_entry:
     popq %rcx
     popq %rbx
     popq %rax
+    /* int 0x80 返回：RFLAGS 是 CPU 压的那一份，同样补 IF=1。这时的栈顶是
+     * RIP、CS、RFLAGS，RFLAGS 在 16(%rsp)。 */
+    orq $0x200, 16(%rsp)
     iretq
 
 /* ---- 原生 Linux 系统调用通道：syscall 指令（MSR_LSTAR）----
@@ -138,6 +141,11 @@ x86_ret_to_user:
     popq %rcx
     popq %rbx
     popq %rax                            /* 系统调用返回值 */
+    /* 用户态必须永远带 IF=1：内核里大段路径是 cli 的（信号帧重建、fork 出来的
+     * 首帧、被抢占后 resume 的帧都可能是 RFLAGS=0 的初值）。少了这一位，进程
+     * 回到 ring3 就再也收不到定时器中断 —— 整机静默失去抢占/键盘/超时（G5 带
+     * 数据盘启动时 chrome 就是这样：没有任何 [tick]，键盘 IRQ 也不来）。 */
+    orq $0x200, %r11                     /* RFLAGS |= IF */
     pushq $0x23                          /* SS  = 用户数据 | 3 */
     pushq 8(%rsp)                        /* 用户 RSP：帧顶那格，压了 SS 后偏移 8 */
     pushq %r11                           /* RFLAGS（用户原值） */
