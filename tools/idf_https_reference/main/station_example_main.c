@@ -196,6 +196,14 @@ static void snap_all(uint32_t *dst)
     }
 }
 
+/* 记录 0x60033d00（TX 描述符地址寄存器）出现过的所有不同非零值。
+ * 目的：看 IDF 真正使用的 TX 描述符地址落在哪个内存区
+ * （内部 RAM 0x3f… / 外部 0xc0… / flash 0x40…），
+ * 再和 c6LOS 里那个恒定的 0xc06d0dd4 对比。 */
+#define DST_N 8
+static uint32_t g_dst[DST_N];
+static volatile int g_dst_n = 0;
+
 static void samp_task(void *arg)
 {
     (void)arg;
@@ -203,6 +211,18 @@ static void samp_task(void *arg)
         if (g_samp_enable != 0) {
             snap_all(g_wact);
             g_samp_n++;
+            {
+                uint32_t v = *(volatile uint32_t *)0x60033d00u;
+                if (v != 0u) {
+                    int seen = 0;
+                    for (int k = 0; k < g_dst_n; k++) {
+                        if (g_dst[k] == v) { seen = 1; break; }
+                    }
+                    if (!seen && g_dst_n < DST_N) {
+                        g_dst[g_dst_n++] = v;
+                    }
+                }
+            }
         }
         vTaskDelay(1);   /* 必须真正让出 CPU，忙等会饿死 IDLE0 触发看门狗 */
     }
@@ -221,6 +241,10 @@ static void samp_dump(void)
         }
     }
     ESP_LOGI("samp", "WDIFF end n=%d", n);
+    for (int k = 0; k < g_dst_n; k++) {
+        ESP_LOGI("samp", "DST %08x", (unsigned)g_dst[k]);
+    }
+    ESP_LOGI("samp", "DST n=%d", g_dst_n);
 }
 
 static esp_err_t http_event_handler(esp_http_client_event_t *evt)
