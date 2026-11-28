@@ -187,6 +187,29 @@ static const char kScript[] =
     "echo g5-compositor-start; "
     "/usr/bin/g5spawn; echo g5spawn-rc=$?; "
     "echo g5-done";
+#elif defined(C6OS_G5FB)
+/* G5 首帧上屏（截图路径）：Chrome 用官方 --headless=old --screenshot 渲染首帧，
+ * 由 /usr/bin/g5shot 解码 PNG 并缩放到 /dev/fb0。
+ * 标记契约与 tools/check-linuxabi-g5-fb.sh 对齐：
+ *   g5fb-shot=  （PNG 解出来的尺寸）
+ *   g5fb-fb=    （fb0 几何）
+ *   g5fb-done   （像素已经写进 fb0，脚本可以 screendump 了） */
+static const char kScript[] =
+    "export XDG_RUNTIME_DIR=/run/user/0; "
+    "mkdir -p /run/user/0 /tmp; chmod 700 /run/user/0; rm -rf /tmp/g5shot; "
+    "echo g5fb-start; "
+    "rm -f /tmp/g5shot.png; "
+    "/usr/lib/chromium/chromium --headless=old --no-sandbox --single-process "
+    "--disable-gpu --disable-dev-shm-usage --disable-breakpad --disable-crash-reporter "
+    "--no-first-run --no-default-browser-check --user-data-dir=/tmp/g5shot "
+    "--window-size=800,600 --screenshot=/tmp/g5shot.png --virtual-time-budget=4000 "
+    "\"data:text/html;base64,PGJvZHkgc3R5bGU9Im1hcmdpbjowO2JhY2tncm91bmQ6I2ZmMDAwMCI+"
+    "PHNjcmlwdD5hZGRFdmVudExpc3RlbmVyKCJrZXlkb3duIiwoKT0+ZG9jdW1lbnQuYm9keS5zdHlsZS5i"
+    "YWNrZ3JvdW5kPSIjMDBmZjAwIik8L3NjcmlwdD48L2JvZHk+\"; echo chrome-shot-rc=$?; "
+    "/usr/bin/g5shot /tmp/g5shot.png; echo g5fb-rc=$?; "
+    "echo g5fb-script-done; "
+    "sleep 6; "
+    "echo g5-done";
 #elif defined(C6OS_ALPINE_PROCFMT)
 /* G5 排查：把 /proc 原文原样 dump 到串口，交给 tests/proc_format_check.py
  * 按 Linux 真实格式逐字段断言。Chrome 启动早期会严格解析这些文件，

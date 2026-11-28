@@ -64,6 +64,7 @@ int main(void)
               "--no-default-browser-check",
               "--user-data-dir=/tmp/chrome",
               "--disk-cache-dir=/tmp/chrome/cache",
+
               "--window-size=800,600", "--enable-logging=stderr", "--v=1",
               kUrl, (char *)0);
         perror("g5spawn: exec chrome");

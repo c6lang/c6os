@@ -36,7 +36,8 @@ static void die(const char *m)
 static void put_u32(uint8_t *b, size_t *o, uint32_t v) { memcpy(b + *o, &v, 4u); *o += 4u; }
 static void put_str(uint8_t *b, size_t *o, const char *s)
 {
-    uint32_t n = (uint32_t)strlen(s) + 1u;
+    /* 协议：长度不含 NUL，按 4 字节对齐填充（与 c6wl 的 put_str 一致）。 */
+    uint32_t n = (uint32_t)strlen(s);
     size_t pad = (4u - (n & 3u)) & 3u;
     put_u32(b, o, n);
     memcpy(b + *o, s, n);
@@ -107,7 +108,12 @@ static void r_str(Rx *r, char *s, size_t cap)
 {
     uint32_t n = r_u32(r);
     size_t i;
+
     for (i = 0; i + 1u < cap && i < n; i++) s[i] = (char)r->b[r->off + i];
+    /* Wayland 的 string 长度**不含** NUL，必须自己按长度收尾。
+     * 以前靠 c6wl 多发一个 NUL（put_str 的 bug）才碰巧 strcmp 成功，
+     * c6wl 修成协议正确后这里就拿到未初始化尾巴，G4 直接卡住。 */
+    if (i < cap) { s[i] = 0; }
     s[cap - 1u] = 0;
     r->off += (n + 3u) & ~3u;
 }

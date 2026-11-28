@@ -1096,6 +1096,7 @@ static void wd_check_(void)
         }
         port_puts("\n");
     }
+    lx_unix_dump_all();            /* 卡死时：谁在等谁，先看 AF_UNIX 对象表 */
 }
 
 void lx_proc_alarm_check(void)

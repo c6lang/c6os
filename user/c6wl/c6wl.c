@@ -145,6 +145,9 @@ static void r_str(Reader *r, char *out, size_t cap)
     for (i = 0; i + 1u < cap && i < len; i++) {
         out[i] = (char)r->p[r->off + i];
     }
+    /* Wayland string 的长度不含 NUL：必须按长度自己收尾，否则 strcmp 会读到
+     * 未初始化的尾巴（wl_demo 把 put_str 修成协议正确后，G4 立刻卡住）。 */
+    if (i < cap) { out[i] = 0; }
     out[cap ? cap - 1u : 0] = 0;
     r->off += (len + 3u) & ~3u;
 }
@@ -216,9 +219,14 @@ static void send_msg_fd(uint32_t oid, uint16_t opcode, const void *body, size_t 
 
 static void put_u32(uint8_t *b, size_t *o, uint32_t v) { memcpy(b + *o, &v, 4); *o += 4; }
 static void put_i32(uint8_t *b, size_t *o, int32_t v) { memcpy(b + *o, &v, 4); *o += 4; }
+/* Wayland 线上格式的 string：u32 长度（**不含** NUL）+ 字节 + 4 字节对齐填充。
+ * 以前写成 strlen+1（把 NUL 也算进去），长度是 4 的倍数的名字（例如
+ * "wl_subcompositor"，16 字节）会多发 4 字节，客户端 libwayland 收到
+ * 尺寸不符的 global 事件后直接进协议错误状态：read 之后再也不发 bind 请求，
+ * Chrome 就永远停在 Wayland 初始化里（G5 卡了很久的真凶）。 */
 static void put_str(uint8_t *b, size_t *o, const char *s)
 {
-    uint32_t n = (uint32_t)strlen(s) + 1u;
+    uint32_t n = (uint32_t)strlen(s);
     size_t pad = (4u - (n & 3u)) & 3u;
     put_u32(b, o, n);
     memcpy(b + *o, s, n);
@@ -505,10 +513,12 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
     case C6WL_T_DISPLAY:
         if (opcode == 0) {                           /* sync */
             uint32_t id = r_u32(r);
+
             WlObj *cb = obj_new(id, C6WL_T_CALLBACK, 0);
             if (cb) ev_done(cb->id);
         } else if (opcode == 1) {                    /* get_registry */
             uint32_t id = r_u32(r);
+
             WlObj *reg;
             if (id == 0) return;
             reg = obj_new(id, C6WL_T_REGISTRY, 0);
