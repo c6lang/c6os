@@ -494,6 +494,7 @@ int  lx_vma_cow(u64 as, u64 va);
 void lx_fmap_invalidate(const char *path);
 void lx_fmap_note_copy(void);
 u64  lx_fmap_page_get_lazy(const char *path, u64 off);
+void lx_fmap_drop_all(void);
 void lx_fmap_note(u64 shared_pages, u64 total_pages);
 u64  lx_fmap_page_get(u32 node, u64 off);
 void lx_fmap_page_put(u32 node, u64 off, u64 pa);

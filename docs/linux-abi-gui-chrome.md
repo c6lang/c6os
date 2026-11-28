@@ -3426,3 +3426,61 @@ PASS: linuxabi-g7（/dev/dri/card0 dumb buffer + page flip：屏幕上是 dumb b
 | `0x2ce` | 惰性映射缺页未命中页缓存的次数（应为 0~个位数） |
 | `0x2cf` | `[惰性映射次数, 缺页补页数]` |
 | `0x2d0` | 文件映射分类 `[认不出 fnode, MAP_SHARED, 走缓存]` |
+
+### D.45 页缓存的安全阀：内存告急就退让，绝不因缓存而 OOM
+
+D.44 打开了 Chrome 文件页的共享（3350 次 mmap 里绝大部分终于认得出文件身份），
+代价是**页缓存会把文件页一直钉住**：缓存是全局的，进程退出也不释放。
+`check-linuxabi-g1-chrome.sh`（headless dump-dom）因此被压死：
+
+```
+[cp][oom] pmm alloc failed free_kb=00000000 total_kb=002fef80
+Error loading shared library libavutil.so.58: Out of memory
+```
+
+#### D.45.1 先确认"是不是我弄坏的"
+
+把 D.44 的三个文件退回 `a7629cc`（修之前）重跑同一个门：
+
+```
+FAIL: linuxabi-g1-chrome（dump-dom 未在 300s 内结束（Chrome 卡住或崩溃））
+```
+
+⇒ **G1 在这次改动之前就已经是红的**（退回后是超时，现在是 OOM），不是 D.44
+引入的回归；它和 D.41.4 记的"495k 页 × 4KB ≈ 1.9GB"是同一笔账。按纪律记一行，
+不当成本轮的活。
+
+#### D.45.2 不过反正缓存该有安全阀
+
+缓存**只是加速器，不是权威**：任何时候丢掉它，语义都还成立 —— 已经映射出去
+的页各自持有自己那份引用。于是加了三道阀门：
+
+1. **水位**：`port_phys_free_kb() < 200MB` 时 `fmap_cache_put_()` 直接拒收
+   （返回 0），调用方按"放不进缓存"退回逐页私有映射；
+2. **自救**：mmap 填页 / COW 里 `port_phys_alloc()` 失败时先
+   `lx_fmap_drop_all()`（把整表引用还回去）再重试一次；
+3. **可观测**：私有 syscall `0x2d1` 返回 `[整表丢弃次数, 水位拒收页数]`，
+   `g6bench` 打成 `g6-fmap-drops-full=` / `g6-fmap-refused=`。
+
+```c
+void lx_fmap_drop_all(void)      /* 逐项 port_phys_free_pages(pa,1) 后清空 */
+```
+
+#### D.45.3 验收（安全阀加上之后）
+
+```
+PASS: linuxabi-g6（dump-dom=13766ms; first-frame=5736ms; rss=1155440KB;
+                   zerocopy=331594/335898(98%); tcp=512）
+PASS: linuxabi-g5-fb（Chrome 131 首帧像素上屏）
+PASS: linuxabi-g4 guest（c6wl + wl_demo 合成上屏）
+PASS: linuxabi-g5-in（evdev 按键 → keyprobe 收 a 整屏刷绿）
+```
+
+`rss` 仍然 1.13GB、`zerocopy` 仍然 98% —— 安全阀在正常路径上不触发，
+只在真没内存时兜底。
+
+#### D.45.4 遗留
+
+- G1（headless dump-dom）仍旧红：退回基线也一样红（超时/OOM 两种表现），
+  根因是"Chrome 把所有 .so 映射进去 + 内核页缓存钉页"合计超过 3GB 物理内存。
+  和 G6 是同一个内存账本，属于下一步"惰性映射 + 缓存回收联动"的活。

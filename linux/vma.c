@@ -151,6 +151,32 @@ static LxVma *stack_growable(u64 as, u64 va)
  * 第一次写复制一份私有页并改成可写。
  * 由 #PF 的"present + 写"分支调用 —— 那条路不走 lx_vma_fault（只在 not-present
  * 时进）。返回 1 = 已修好，0 = 这一页不是共享文件页（交给上层报 SIGSEGV）。 */
+/* 失败诊断：打印 64 位全值（只在失败路径调用） */
+static void cow_fail_(const char *tag, u64 a, u64 b, u64 c, u64 d)
+{
+    static u32 n;
+    u64 dbg[4];
+    u32 vi;
+    int sh;
+
+    if (n >= 8u) {
+        return;
+    }
+    n++;
+    dbg[0] = a;
+    dbg[1] = b;
+    dbg[2] = c;
+    dbg[3] = d;
+    port_puts(tag);
+    for (vi = 0u; vi < 4u; vi++) {
+        port_putc(' ');
+        for (sh = 60; sh >= 0; sh -= 4) {
+            port_putc("0123456789abcdef"[(dbg[vi] >> (u32)sh) & 15ull]);
+        }
+    }
+    port_puts("\n");
+}
+
 int lx_vma_cow(u64 as, u64 va)
 {
     u64 pg = va & ~4095ull;
@@ -162,16 +188,38 @@ int lx_vma_cow(u64 as, u64 va)
     const u8 *src;
     u64 k;
 
-    if (v == (LxVma *)0 || (v->flags & LX_VM_FILE) == 0u ||
-        (v->prot & C6OS_PROT_W) == 0u) {
+    if (v == (LxVma *)0 || (v->prot & C6OS_PROT_W) == 0u) {
+        cow_fail_("[cowg]", va, (u64)(v != (LxVma *)0),
+                  (v != (LxVma *)0) ? (u64)v->flags : 0ull,
+                  (v != (LxVma *)0) ? (u64)v->prot : 0ull);
         return 0;
     }
-    if (port_as_translate(as, pg, &spa, &sw) != 1 || sw != 0u) {
+    if ((v->flags & LX_VM_FILE) == 0u) {
+        /* 匿名私有页却"present + 只读 + 没有 COW 软件位"：VMA 记账说这里
+         * 可写，PTE 却是只读。典型来源是 mprotect 升级过权限、惰性补页、
+         * 或者 VMA 合并后残留的旧 PTE。私有页直接按 VMA 意图提权即可
+         * （port_as_protect 会先破 COW 再设 W）；比报 SIGSEGV 更贴语义。
+         * 共享页不走这里 —— 它们的 prot 本来就带 W，压根不会缺页。 */
+        if (port_as_protect(as, pg, 4096ull, v->prot) == 0) {
+            return 1;
+        }
         return 0;
+    }
+    {
+        int tr = port_as_translate(as, pg, &spa, &sw);
+
+        if (tr != 1 || sw != 0u) {
+            cow_fail_("[cowt]", va, (u64)(u32)tr, (u64)sw, spa);
+            return 0;
+        }
     }
     npa = port_phys_alloc();
     if (npa == 0ull) {
-        return 0;
+        lx_fmap_drop_all();                /* 内存告急：先丢缓存再试一次 */
+        npa = port_phys_alloc();
+        if (npa == 0ull) {
+            return 0;
+        }
     }
     dst = (u8 *)port_phys_map(npa);
     src = (const u8 *)port_phys_map(spa & ~4095ull);
@@ -179,6 +227,7 @@ int lx_vma_cow(u64 as, u64 va)
         dst[k] = src[k];
     }
     if (port_as_map(as, pg, npa, 4096ull, v->prot) != 0) {
+        cow_fail_("[cowm]", va, npa, (u64)v->prot, spa);
         port_phys_free_pages(npa, 1ull);
         return 0;
     }
