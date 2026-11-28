@@ -11011,6 +11011,7 @@ void __wrap_ieee80211_send_setup(u32 a1, u32 a2, u32 a3, u32 a4,
 }
 extern u32 __real_ic_tx_pkt(u32);
 volatile u32 g_s3_txret = 0u;      /* §715: ppTxPkt 返回值（非 0 = TX 被拒） */
+volatile u32 s3_lmac_tx_n = 0u;    /* §2469: lmacTxFrame 被调用次数（蹦床统计） */
 /* §2134 `ic_tx_pkt` 返回值分布（4 桶）。
  * ROM `ppTxPkt` 的**丢帧路径返回 1**（`0x4003d881: movi a2,1`），
  * 所以只看 `g_s3_txret` 的最后一个值意义不大。分桶记录就能回答
@@ -11147,6 +11148,28 @@ int __wrap_ic_tx_pkt(u32 a)
         }
     }
     g_s3_txret = (u32)r;
+
+    /* §2469 ★★★★★ **用蹦床精确统计 lmacTxFrame 是否被调用。**
+     *
+     * `lmacTxFrame`(0x403816fc) 在链接产物里**没有任何直接调用点**
+     * （objdump 只有它自己的定义），它只能经由 pp_ctx 函数表调用 ——
+     * 表项实测在 `pp_ctx + 0x80`。
+     *
+     * pp_ctx 指针存放于 0x3fcef944（不硬编码表地址，运行时读，避免漂移）。
+     * 把那一项换成 s3_lmac_tx_tramp（汇编，只动 a8/a9，
+     * 参数 a2..a7 与栈原样保留），既能计数又不改变行为。 */
+    {
+        extern void lmacTxFrame(void *eb, int q);   /* 与既有声明同签名 */
+        extern volatile u32 s3_lmac_tx_n;
+        extern void s3_lmac_tx_tramp(void);
+        u32 ctx_ = *(volatile u32 *)(void *)0x3fcef944u;
+        if (ctx_ >= 0x3f000000u && ctx_ < 0x40000000u) {
+            volatile u32 *slot = (volatile u32 *)(void *)(ctx_ + 0x80u);
+            if (*slot == (u32)(void *)&lmacTxFrame) {
+                *slot = (u32)(void *)&s3_lmac_tx_tramp;
+            }
+        }
+    }
     if (r < 0) { g_s3_txr[3]++; }
     else if (r == 0) { g_s3_txr[0]++; }
     else if (r == 1) { g_s3_txr[1]++; }

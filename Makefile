@@ -107,6 +107,7 @@ S3_OBJ_WIFI := $(BUILD)/obj/idf_shim.o \
            $(BUILD)/obj/win_island.o $(BUILD)/obj/win_bridge.o \
            $(BUILD)/obj/irampad.o $(BUILD)/obj/phy_init_data.o \
            $(BUILD)/obj/wifi_glue.o $(BUILD)/obj/wifi_stub.o \
+           $(BUILD)/obj/lmac_tramp.o \
            $(BUILD)/obj/wpa_crypto.o
 
 # 真正链闭源 WiFi 库（libnet80211/libpp）时才需要监管域数据表
@@ -296,6 +297,10 @@ $(BUILD)/obj/irq.o: port/s3/irq.c
 $(BUILD)/obj/irq_asm.o: port/s3/irq.S
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) -mabi=$(S3_ABI) -c $< -o $@
+
+$(BUILD)/obj/lmac_tramp.o: port/s3/lmac_tramp.S
+	@mkdir -p $(BUILD)/obj
+	$(XTGCC) -mabi=$(S3_SHIM_ABI) -mtext-section-literals $(S3_CDEFS) -c $< -o $@
 
 $(BUILD)/obj/ctx_asm.o: port/s3/ctx.S
 	@mkdir -p $(BUILD)/obj
