@@ -174,56 +174,55 @@ static char g_body[768];
 static int g_body_len = 0;
 
 /* ===================================================================
- * 寄存器采样插桩（与 c6LOS 端口对照用）
+ * 寄存器全量差分插桩（与 c6LOS 端口对照用）
  *
- * 目的：c6LOS 端口里 TX 始终不辐射，而本固件在同一块板子上能正常
- * 收发。之前只有"空闲态"快照，状态差异污染了对比。这里在 HTTPS
- * 抓取期间每 500us 采一次关键 MAC/PHY 寄存器，并在 MAC 事件寄存器
- * 非零时保存整组快照 —— 得到的是**真实发射活动期间**的寄存器值。
+ * 把 0x60033000..0x60033eff 这 1024 个字采两遍：
+ *   A) 已连上但还没开始抓取（空闲、且已关省电）
+ *   B) HTTPS 抓取进行中（真有收发活动）
+ * 只打印**两次不同**的字，从而直接找出"只在收发活动时变化"的寄存器，
+ * 再回 c6LOS 里检查它们 —— 比人工猜寄存器名高效得多。
  * =================================================================== */
-#define SAMP_N 22
-static const uint32_t samp_addr[SAMP_N] = {
-    0x60033c00, 0x60033c34, 0x60033c38, 0x60033c3c,
-    0x60033d00, 0x60033d04, 0x60033d08, 0x60033d10,
-    0x60033d14, 0x60033d18, 0x60033d4c, 0x60033d58,
-    0x60033100, 0x60033120, 0x60033130, 0x60033140,
-    0x60033150, 0x60033160, 0x60033c60, 0x60033a00,
-    0x60033088, 0x60033a3c,
-};
-static uint32_t g_samp_ev[SAMP_N];    /* 首次见到事件时的快照 */
-static uint32_t g_samp_last[SAMP_N];  /* 最后一次快照 */
-static volatile int g_samp_ev_ok = 0;
+#define WBASE 0x60033000u
+#define WN    1024
+static uint32_t g_widle[WN];
+static uint32_t g_wact[WN];
+static volatile int g_samp_enable = 0;
 static volatile uint32_t g_samp_n = 0;
 
-static volatile int g_samp_enable = 0;
+static void snap_all(uint32_t *dst)
+{
+    for (int i = 0; i < WN; i++) {
+        dst[i] = *(volatile uint32_t *)(WBASE + (uint32_t)i * 4u);
+    }
+}
+
 static void samp_task(void *arg)
 {
     (void)arg;
     for (;;) {
         if (g_samp_enable != 0) {
-            volatile uint32_t ev = *(volatile uint32_t *)0x60033c3cu;
-            uint32_t *dst = ((ev != 0u) && (g_samp_ev_ok == 0)) ? g_samp_ev : g_samp_last;
-            for (int i = 0; i < SAMP_N; i++) {
-                dst[i] = *(volatile uint32_t *)samp_addr[i];
-            }
-            if ((ev != 0u) && (g_samp_ev_ok == 0)) {
-                g_samp_ev_ok = 1;
-            }
+            snap_all(g_wact);
             g_samp_n++;
         }
-        /* 必须真正让出 CPU：忙等会把 IDLE0 饿死并触发看门狗。 */
-        vTaskDelay(1);
+        vTaskDelay(1);   /* 必须真正让出 CPU，忙等会饿死 IDLE0 触发看门狗 */
     }
 }
 
 static void samp_dump(void)
 {
-    ESP_LOGI("samp", "samples=%u ev_ok=%d", (unsigned)g_samp_n, g_samp_ev_ok);
-    for (int i = 0; i < SAMP_N; i++) {
-        ESP_LOGI("samp", "SAMP %08x ev=%08x last=%08x",
-                 (unsigned)samp_addr[i], (unsigned)g_samp_ev[i], (unsigned)g_samp_last[i]);
+    int n = 0;
+    ESP_LOGI("samp", "WDIFF begin samples=%u", (unsigned)g_samp_n);
+    for (int i = 0; i < WN; i++) {
+        if (g_widle[i] != g_wact[i]) {
+            ESP_LOGI("samp", "WDIFF %08x idle=%08x act=%08x",
+                     (unsigned)(WBASE + (uint32_t)i * 4u),
+                     (unsigned)g_widle[i], (unsigned)g_wact[i]);
+            n++;
+        }
     }
+    ESP_LOGI("samp", "WDIFF end n=%d", n);
 }
+
 static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 {
     if (evt->event_id == HTTP_EVENT_ON_DATA && g_body_len < 600) {
@@ -237,7 +236,10 @@ static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 }
 static void https_qq_task(void *arg)
 {
-    g_samp_enable = 1;   /* 已连接，开始采样 */
+    vTaskDelay(pdMS_TO_TICKS(200));
+    snap_all(g_widle);          /* A) 空闲常开态 */
+    ESP_LOGI("samp", "idle snap ok");
+    g_samp_enable = 1;          /* 之后由采样任务持续刷新 B) 活动态 */
     esp_http_client_config_t cfg = {
         .url = "https://qq.com/",
         .method = HTTP_METHOD_GET,
