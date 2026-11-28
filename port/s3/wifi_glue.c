@@ -5008,6 +5008,18 @@ int s3_direct_send_auth(void)
 __attribute__((section(".flash.text")))
 void s3_top_send_auth(void)
 {
+    /* §2438 ★★★ **发送前先记一次 TX 队列寄存器**（RTC 0x50001F00 起），
+     * 判断 0x60033d00/04/08/14 是发送前就已脏、还是发送后才变脏（见 §2437）。
+     * 若发送前 d14 已是 1（IDF 空闲态是 0），即"卡住的 owner/pending 位"，
+     * MAC 会永远等一个不会完成的描述符 —— 正好解释帧已入队却无 TX-done。 */
+    {
+        volatile u32 *r = (volatile u32 *)(void *)0x50001F00u;
+        r[0] = *(volatile u32 *)(void *)0x60033d00u;
+        r[1] = *(volatile u32 *)(void *)0x60033d04u;
+        r[2] = *(volatile u32 *)(void *)0x60033d08u;
+        r[3] = *(volatile u32 *)(void *)0x60033d14u;
+        r[7] = r[7] + 1u;
+    }
     extern int ieee80211_send_mgmt(void *n, int t, int a);
     extern int s3_ets_printf(const char *, ...);
 #ifdef S3_BSS_SEED
