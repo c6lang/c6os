@@ -4415,6 +4415,18 @@ void s3_late_walk(void)
 
 void s3_wifi_isr_poll(void)
 {
+#ifdef S3_SYSCON14
+    /* §2566 ★★★★★ **只改 `0x60026014` 的低位，隔离变量。**
+     *
+     * §2561 的 PHY 对齐实验同时写了 4 个寄存器，
+     * 其中把 `0x6002600C` 清 0 等于把 WiFi PHY 关掉（库随即停止工作），
+     * 所以那次不能说明 `0x60026014` 有没有用。
+     *
+     * 这里只把 `0x60026014` 写成 IDF 已连接状态的值
+     * `0xFFFCE030`（我们原来是 `0xFFFCE7FF`，差别在低位：
+     * 我们 bit0-10 全置 1，IDF 只有 bit4/bit5）。 */
+    *(volatile u32 *)(void *)0x60026014u = 0xFFFCE030u;
+#endif
 #ifdef S3_PHY_ALIGN
     /* §2561 ★★★★★★★★ **把 PHY 使能区对齐到 IDF 已连接状态。**
      *
