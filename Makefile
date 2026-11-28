@@ -2661,6 +2661,13 @@ $(CHROME_ROOT)/usr/bin/g5shot: $(G5SHOT_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)
 	cp $(G5SHOT_ELF) $@
 
+# G5 输入：c6wl 发给客户端的 xkb keymap。带 include 的最小 keymap 要靠客户端
+# 自己展开 /usr/share/X11/xkb，任何一层解析失败 Chrome 都会静默丢键；这里放
+# 一份宿主 xkbcomp 展开好的自包含 keymap（tests/keymap_us.xkb）。
+$(CHROME_ROOT)/usr/share/c6wl/keymap.xkb: tests/keymap_us.xkb $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $< $@
+
 TGROUP_SRC := tests/tgroup.c
 TGROUP_ELF := $(X86)/tgroup.elf
 
@@ -2689,6 +2696,7 @@ $(CHROME_CPIO): $(CHROME_ROOT)/.extracted $(CHROME_MARK) \
 	$(CHROME_ROOT)/usr/bin/mstress $(CHROME_ROOT)/usr/bin/mreuse $(CHROME_ROOT)/usr/bin/tsig $(CHROME_ROOT)/usr/bin/tthr $(CHROME_ROOT)/usr/bin/tfutex \
 	$(CHROME_ROOT)/usr/bin/tgroup $(CHROME_ROOT)/usr/bin/g5shot \
 	$(CHROME_ROOT)/usr/bin/tdev \
+	$(CHROME_ROOT)/usr/share/c6wl/keymap.xkb \
 	tools/mk-initramfs.py
 	python3 tools/mk-initramfs.py $@ $(CHROME_ROOT)
 
