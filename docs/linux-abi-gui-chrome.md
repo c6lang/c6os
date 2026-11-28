@@ -2167,3 +2167,63 @@ ICU 数据、swiftshader 等几十个 .so 读一遍，多进程还要各拷一�
 2. 只读文件页缓存（零拷贝）→ 先把 `g6-zerocopy-hit` 拉过 90%；
 3. 再回头看 `dump-dom` / `first-frame` 的绝对值，必要时减少启动期的同步点；
 4. G6-net（环回 TCP）单独一轮，不阻塞 1~3。
+
+### D.23 i8042 键盘：从 QEMU sendkey 到 wl_keyboard.key（G5 输入这半的前半段）
+
+D.20 之后 G5 只剩第二阶段：`sendkey a` 之后页面背景要从红变绿。以前这条链路
+根本不存在 —— 内核里 `/dev/input/event0` 只有 G2 的私有注入 ioctl，没有
+i8042/IRQ1 真硬件驱动，QEMU 的扫描码直接掉在地上。
+
+#### D.23.1 实现
+
+| 位置 | 内容 |
+| --- | --- |
+| `port/x86_64/irq.S` | `irq1_stub`：不切任务，保存调用者寄存器后 `call x86_kbd_irq` |
+| `port/x86_64/irq.c` | `x86_irq_init()` 里把 IDT 的 0x21 门换成 `irq1_stub`；标准 8042 初始化（等输入缓冲空 → `0xAE` 使能第一端口 → 读配置字节 → 置位 IRQ1 使能、清"禁止键盘时钟"→ 写回）；解除 PIC 的 IRQ1 掩码。`x86_kbd_irq()` 读 0x60、EOI、交给 evdev；定时器 IRQ 里保留一个输出缓冲轮询兜底 |
+| `linux/evdev.c` | `os_kbd_scancode()`：set-1 扫描码 → Linux keycode（字母/数字/常用符号/回车/空格/Esc/Tab/退格/方向键 + 0xE0 前缀），发 `EV_KEY` + `SYN_REPORT`；前 16 条打 `[kbd] sc=xx code=xxxx val=N` |
+| `port/x86_64/user_entry.S` | 返回用户态统一 `RFLAGS \|= IF`（见 D.23.2） |
+| `user/c6wl/c6wl.c` | 按键到达时如果当前上屏 surface 还没收到过 `wl_keyboard.enter`，补 enter + modifiers（见 D.23.3） |
+
+#### D.23.2 两个坑
+
+1. **带数据盘启动时 IRQ1 是被掩着的。** 现场探针（第一个系统调用里读
+   `inb(0x21)` 与 RFLAGS）打出 `[irq] if=1 imr=fe`：IF 是开的，但 PIC 主片
+   掩码回到了 `0xFE`（只有 IRQ0），定时器 `[tick]` 一条都没有。也就是说
+   `-drive if=ide data.img` 那条启动路径在后期把中断状态重置了。
+   修法：`x86_irq_late_init()`，在**第一个系统调用**时重新装 0x21 门并解除
+   IRQ1 掩码。刻意不动 IRQ0/PIT —— 定时器/抢占"复活"会改变整个调度行为，
+   和 G5 的验证互相干扰，那是另一件要单独查的事（记在这里）。
+2. **int 0x80 / syscall 返回用户态时必须带 IF=1。** 内核里大段路径是 `cli`
+   的（信号帧重建、fork 出来的首帧、被抢占后 resume 的帧初值都可能是
+   RFLAGS=0），少了这一位，进程回到 ring3 就再也收不到定时器/键盘中断。
+   `x86_ret_to_user` 与 int80 的 `iretq` 前各补一次 `RFLAGS |= 0x200`。
+
+#### D.23.3 wl_keyboard.enter 的时机
+
+`c6wl` 以前只在"带 buffer 的 commit"里发 `wl_keyboard.enter`。G5 的应用窗口
+只提交一次（之后是 GPU 侧另一条连接在提交），而键盘对象是在那次提交**之后**
+才 `get_keyboard` 的 —— 于是那个窗口永远收不到 enter，按键到了客户端却被
+丢掉（WAYLAND_DEBUG 里能看到 `wl_keyboard#3.key(30,0,30,1)`，页面纹丝不动）。
+
+修法：按键到达时，如果"当前上屏的 surface"还没发过 enter，就先补
+`wl_keyboard.enter` + `wl_keyboard.modifiers`，再发 key。
+
+#### D.23.4 当前进度与剩余
+
+已经打通并验证（`build/x86/artifacts/g5-20261128-164638/serial.log`）：
+
+```
+[kbd] sc=1e code=001e val=1        # 内核 evdev 收到 'a' 按下
+SND oid=3 op=3 n=16                # c6wl 发 wl_keyboard.key
+wl_keyboard#3.key(30, 0, 30, 1)    # 客户端侧确实收到了
+```
+
+首帧像素断言仍然是绿的（红底页 465195 个纯红像素）。**还差最后一段**：按键到
+了 Chrome 的 wl_keyboard，页面背景还没变绿。下一步要查的两件事：
+
+- 焦点落在哪个窗口：Chrome 有多个 wl_surface（浏览器窗口/GPU 侧），按键可能
+  被送进了不是应用窗口的那个；`wl_keyboard.enter` 的目标 surface 要跟
+  `xdg_toplevel` 的 activated 状态对上；
+- xkb keymap：c6wl 发的是最小 `xkb_keycodes { include "evdev+aliases(qwerty)" }`
+  文本（169 B）。Chrome 用 xkbcommon 编译失败时会静默丢键，需要把 keymap 换成
+  完整的 `xkb_keymap` 文本（至少在宿主上用 xkbcomp 验证一遍能被解析）。
