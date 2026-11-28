@@ -541,3 +541,120 @@ ppTask 的上下文可能不同）。**
 成果        ISR 首次从硬件中断路径运行、531 条消息投递确认
             ppTask 入口确认、WINDOWSTART=0xFFFF 抢占突破
 ```
+
+---
+
+## 十二、★★★★★ 最终根因：内核的"阻塞任务唤醒"是断的（§2360）
+
+### 完整证据链（全部真板读取，符号地址每次重取）
+
+**1. ppTask 的任务确实被创建了**
+
+```
+g_tasks[1] (id=2):
+  +8   = 0x403823a0   ← 入口就是 ppTask（与 nm 的符号一致）
+  +24  = 0x2          ← id = 2
+  +28  = 0xC6A50001   ← OS_TASK_MAGIC，存活
+  +32  = 0x4000       ← stack_size = 16384
+  +44  = 0x00040202   ← prio=2, state=0x04 = OS_TASK_BLOCKED
+  +48  = 0x6          ← wait_kind = 6 = Q_WAIT_GET
+  +56  = 0x3fcc6fac   ← wait_obj = &xphyQueue->q  ← **正是那个队列**
+```
+
+**创建时打印 `[task] 建后 id=2 st=1 tot=16` —— `st=1` 就是 `OS_TASK_READY`。**
+**⇒ 任务建成功了，不是没建。**
+
+**2. 队列完全健康**
+
+```
+xphyQueue = 0x3fcc6fa8
+  WOsQueue @+4: buf=0x3fcc7008 isz=8 cap=416
+                head=269 tail=269 count=0
+                magic=0x51E5C6A5 (QUEUE_MAGIC ✓)
+                waiters_get=0 waiters_put=0
+  WQ.magic @+44 = 0x51554531 (WQ_MAGIC ✓)
+```
+
+**269 次压入 + 269 次弹出 —— 队列本身工作得好好的。**
+
+**3. ★ 致命矛盾：任务说自己在等队列，队列说没人等**
+
+```
+ppTask: wait_kind=6, wait_obj=&q->q   ← 阻塞在这个队列上
+队列:   waiters_get = 0               ← 但等待者计数是 0
+```
+
+**`fast.c` 的 `os_queue_get_item` 是这样写的：**
+```c
+q->waiters_get++;
+r = os_task_block_prepare(q, timeout, Q_WAIT_GET, 0u);
+fl_unlock(st);
+if (r != 0) { q->waiters_get--; return r; }
+r = os_task_block_wait();      ← 阻塞在这里时 waiters_get 必须 >= 1
+q->waiters_get--;
+```
+
+**⇒ 任务处于 BLOCKED 且 wait_obj 指向队列时，`waiters_get` 不可能是 0。**
+**⇒ 这个矛盾只有一种解释：任务不是（或不只是）通过 `os_queue_get_item` 阻塞的。**
+
+**4. ★★★ 决定性测量：唤醒函数从来没找到过任何任务**
+
+**在 `os_queue_try_put_item` 里把 `os_task_wake_first_id()` 的返回值记下来：**
+
+```c
+unsigned int wid = os_task_wake_first_id(q, Q_WAIT_GET, 0);
+g_s3_diag[12] = wid;                       /* 最后唤醒到的 id */
+if (wid != 0u) { g_s3_diag[13]++; }        /* 成功唤醒次数 */
+```
+
+**真板结果：**
+```
+g_s3_diag[12] = 0      ← 最后一次也是 0
+g_s3_diag[13] = 0      ← **一次都没成功唤醒过**
+g_s3_diag[8]  = 132    ← ISR 确实跑了 132 次（对照，说明诊断是活的）
+```
+
+**⇒ 消息一条条压进队列，每次压入都调用唤醒函数，
+但唤醒函数**每次都返回 0**（没找到任何等待者）。**
+
+**5. ppTask 从未处理过任何一条消息**
+
+```
+pp_sig_cnt[0..3] = 192 192 192 192   ← 0xC0 = 未初始化填充
+                                ↑ ppTask 的分派路径从未执行
+```
+
+**（反汇编确认：ppTask 在 `403823dc` 处对 `pp_sig_cnt[code]` 自增。）**
+
+### 结论
+
+**整条链路的断点精确到一条内核缺陷：**
+
+```
+硬件 → 中断 → 库ISR → 投消息(269次) → 队列(健康) → 唤醒函数(每次返回0) → ✗ ppTask 永远醒不来
+                                                        ↑ **断在这里**
+```
+
+**`os_task_wake_first(q, Q_WAIT_GET, 0)` 在任务确实以
+`wait_kind=6 / wait_obj=&q->q` 阻塞的情况下仍然返回 0 ——
+这不是端口能绕过去的，是内核 `os_task_wake_first` 的实现问题。**
+
+### 这也解释了为什么"加大泵的预算"没用
+
+**反汇编 ppTask 发现它是**死循环**：**
+
+```asm
+403823c1: beqi a10, 1, 403823c7   ; recv 返回 1 才算成功
+403823c4: j 40382500              ; 失败 → 错误路径
+...
+4038250c: beqz a4, 403823be       ; a4==0 就跳回 recv ← **永不返回**
+```
+
+**⇒ 端口用 `s3_pp_task_pump()` 内联 call ppTask 这条路，本质上是错的：
+要么挂死，要么空转。ppTask 只能作为任务运行。**
+
+### 下一步（唯一正确的方向）
+
+**修 `os_task_wake_first` 的匹配逻辑 —— 让它在扫描时能按
+`wait_obj` + `wait_kind` 找到以 state=BLOCKED 挂着的任务。
+这是内核层修复，不是端口补丁。**

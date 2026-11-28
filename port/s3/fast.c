@@ -215,7 +215,11 @@ int os_queue_try_put_item(OsQueue *q, const void *item) {
         q->tail++;
         if (q->tail == q->cap) q->tail = 0;
         q->count++;
-        (void)os_task_wake_first(q, Q_WAIT_GET, 0);   /* §1872 同上 */
+        { extern unsigned int os_task_wake_first_id(void *, unsigned char, int);
+          extern volatile unsigned int g_s3_diag[40];
+          unsigned int wid = os_task_wake_first_id(q, Q_WAIT_GET, 0);
+          g_s3_diag[12] = wid;                  /* §2360 最后一次唤醒到的任务 id */
+          if (wid != 0u) { g_s3_diag[13] = g_s3_diag[13] + 1u; } }
         r = 0;
     }
     fl_unlock(st);

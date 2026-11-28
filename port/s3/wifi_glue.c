@@ -631,7 +631,7 @@ static u32 glue_ret0(void)
  *   `l32i a8, a8, 0x168` 且 vaddr=0x168，即 a8 是 0
  * （某个 i2c 函数表指针没分配出来）。库在 PHY 阶段就要这么多堆。
  * 48KB 是"能装下库"与"给主栈留够"之间的折中。 */
-static u32 g_wifi_heap_mem[12000];   /* §2033 14336->14320：给 .bss 匀出 64 字节 */      /* §1626 56KB->96KB：_bss_end 与 DRAM 顶之间还有约 91KB 空闲 */
+static u32 g_wifi_heap_mem[13800];   /* §2033 14336->14320：给 .bss 匀出 64 字节 */      /* §1626 56KB->96KB：_bss_end 与 DRAM 顶之间还有约 91KB 空闲 */
 #define S3_WIFI_HEAP_BASE ((u32)g_wifi_heap_mem)
 /* §1773：**最后 128 字节留给 WPA 回调表**（见 s3_wpa_cb_install），
  * 这样表不需要新的 BSS（DRAM 已零余量），也不占 IRAM。 */
@@ -2445,6 +2445,7 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
     }
     s3_ets_printf("[task] 库建任务 fn=%08x id=%d stack=%u prio=%u(->%u)\n",
                (unsigned)(u32)fn, id, (unsigned)stack, (unsigned)prio, (unsigned)p);
+    { extern void s3_task_postdiag(int); s3_task_postdiag((int)id); }
     if (id < 0) { return 0; }
     /* 句柄用稳定的表下标，和 _task_get_current_task() 同一口径 */
     if (handle != 0) { *(u32 *)handle = s3_w2c_slot_of_id((u32)id); }
@@ -2454,6 +2455,15 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
     if (g_wifi_task_n < 4u) { g_wifi_task_ids[g_wifi_task_n] = (u32)id; g_wifi_task_n = g_wifi_task_n + 1u; }
     return 1;
 }
+__attribute__((section(".flash.text"), noinline))
+void s3_task_postdiag(int id)
+{
+    extern u32 os_task_probe(u32, u32);
+    extern u32 os_task_total(void);
+    s3_ets_printf("[task] 建后 id=%d st=%u tot=%u\n",
+                  id, (unsigned)os_task_probe((u32)id, 0u), (unsigned)os_task_total());
+}
+
 static void osi_task_delete(void *h) { (void)s3_w2c_task_delete((u32)h); }
 static u32 osi_task_get_current_task(void) { return s3_w2c_current_task(); }
 static u32 osi_task_ms_to_tick(u32 ms)
@@ -3608,20 +3618,6 @@ __attribute__((section(".flash.text")))
 
 extern void s3_wifi_isr_poll(void);   /* §2348 前置声明 */
 
-/* §2357 延迟到"entry 已记录"之后再建 ppTask 任务。 */
-static int s_pp_created = 0;
-__attribute__((section(".flash.text")))
-static void s3_pp_try_create(void)
-{
-    extern int os_task_create(const char *, void (*)(void *), void *, unsigned, int);
-    extern volatile u32 g_s3_pptask_entry;
-    extern u8 *S3_DBG_PTR;
-    if (s_pp_created != 0) { return; }
-    if (g_s3_pptask_entry == 0u) { return; }
-    s_pp_created = 1;
-    (void)os_task_create("ppT", (void (*)(void *))0x40382348u, 0, 8192u, 2);
-}
-
 /* §2348 WiFi 初始化完成后调用，把轮询函数挂到中断路径上。 */
 __attribute__((section(".flash.text")))
 void s3_wifi_isr_attach(void)
@@ -3679,7 +3675,6 @@ void s3_wifi_isr_poll(void)
      * `sta_is_wpa3_enabled` 读 0+72=0x48 崩）。每次泵都补一次。 */
     { extern void s3_wpa_cb_install(void); s3_wpa_cb_install(); }
 #endif
-    s3_pp_try_create();
     for (i = 0; i < 4; i++) {
         if (s_wifi_isr_fn[i] != 0) {
             s_wifi_isr_fn[i](s_wifi_isr_arg[i]);
