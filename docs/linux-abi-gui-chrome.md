@@ -2009,3 +2009,93 @@ Unrecognized image file format (gdk-pixbuf-error-quark, 3)
   `--in-process-gpu` 让 GPU 线程在独立进程里跑（我们有 fork/exec 与
   `/proc` 支持，代价是 rootfs 里需要有 `chrome_crashpad_handler` 之外的
   子进程生命周期支持）。
+
+### D.20 G5 首帧像素上屏：Chrome on Wayland 的红底页面真的出现在屏幕上
+
+`tools/check-linuxabi-g5.sh` 从"首帧像素断言失败"前进到"键盘输入像素断言
+失败"—— 也就是说**第一阶段（Wayland 窗口显示我们的页面）已经通过**：
+screendump 里 region 80,120,640x400 有 465195 个 `(255,0,0)` 像素，页面里
+`document.title="RED-PAGE-OK"` 也从 c6wl 的 `set_title` 日志里看到了，证明
+页面不是"画了张图"，而是真的在 Chrome 里加载并执行了。
+
+#### D.20.1 最误导人的现场：两个窗口 + HOME
+
+在修好之前，串口里同时出现三条 `set_title`：
+
+```
+xdg_toplevel#22.set_title("Untitled - Chromium")
+xdg_toplevel#22.set_title("Profile error occurred")
+xdg_toplevel#??.set_title("data:text/html;base64,PGJvZHkg...")   # 我们的页面
+```
+
+页面标题都变成 `RED-PAGE-OK` 了（JS 执行了），屏幕上却永远是白底 + 顶部几行
+文字。原因是 Chrome 在没有可写 HOME 时会**额外开一个 "Profile error occurred"
+窗口**盖在应用窗口上，`c6wl` 没有窗口管理器、只按 commit 顺序合成，最后画的
+那个窗口就是屏幕内容。
+
+修复：G5 的 guest 脚本里 `export HOME=/root; mkdir -p /root; chmod 700 /root`。
+同样的 profile 错误在 `--user-data-dir=/tmp/chrome` 已经给了可写目录时仍然
+出现 —— 说明 Chrome 的 profile 初始化还会用到 `$HOME` 下的路径，不能只靠
+`--user-data-dir`。
+
+#### D.20.2 全屏窗口：configure 必须带 states，合成必须有窗口策略
+
+两个独立问题，都在 `user/c6wl/c6wl.c`：
+
+1. **configure 的 states 数组以前永远发空数组。** `xdg_toplevel.configure` 的
+   第三个参数是 `array<uint32>`，空数组是合法的，但 Chrome `--kiosk` 会先
+   `set_fullscreen`，然后等一个**带 FULLSCREEN 状态**的 configure 才创建/提交
+   首帧。在那之前它只做 buffer-less commit，屏幕上什么都没有。
+   现在 `set_fullscreen`(opcode 11) / `unset_fullscreen`(12) 会回一条
+   `xdg_toplevel.configure(w,h,[FULLSCREEN,ACTIVATED])` + `xdg_surface.configure`。
+   现场串口：
+
+   ```
+   REQ cli=0 oid=17 op=3 type=12          # xdg_surface.commit
+   REQ cli=0 oid=18 op=11 type=13         # xdg_toplevel.set_fullscreen
+   EV fullscreen=1 tl=18 surf=3
+   EV configure xs=17 tl=18
+   SND oid=18 op=0 n=20                   # w,h,array_len=8,2*state
+   SND oid=17 op=0 n=4                    # xdg_surface.configure(serial)
+   ```
+
+2. **没有窗口管理器就得有一个"谁上屏"的策略。** c6wl 以前对任何带 buffer 的
+   commit 都 `composite()`，谁最后 commit 谁上屏。现在记录"请求全屏的那个
+   wl_surface"（kiosk 应用窗口），优先合成它；但在它出第一帧之前允许别的窗口
+   先上屏，避免黑屏。这条策略是 G5 能看到红底页面的必要条件：Chrome 的
+   profile 错误窗口在应用窗口之前就 commit 过 buffer。
+
+#### D.20.3 启动参数与"页面真的跑了吗"的探针
+
+`tests/g5spawn.c` 现在用：
+
+```
+--ozone-platform=wayland --no-sandbox --single-process --in-process-gpu
+--no-zygote --disable-gpu --disable-dev-shm-usage --disable-breakpad
+--disable-crash-reporter --no-first-run --no-default-browser-check
+--profile-directory=Default --kiosk
+--user-data-dir=/tmp/chrome --disk-cache-dir=/tmp/chrome/cache
+--window-size=800,600 --app=<data:text/html;base64,...>
+```
+
+`--app=URL` + `--kiosk` 只开一个全屏应用窗口（没有标签栏 / NTP / profile
+picker），把"我们的页面"钉在屏幕上；`--profile-directory=Default` 跳过 profile
+picker。测试页面加了 `document.title="RED-PAGE-OK"`：Chrome 的 Wayland 后端会
+把它变成 `xdg_toplevel.set_title`，从 c6wl 的请求日志就能确认页面 JS 真的跑了，
+不用靠猜。
+
+#### D.20.4 门限时间：浏览器模式首帧要 20~30 s
+
+从 `g5-ready`（c6wl 就绪、Chrome 即将启动）到 Chrome 真的提交第一个带
+buffer 的 commit，实测 20~30 s（headless 路径是 1~2 s，完全不同的量级）。
+门限原来 8 s 的 settle 根本等不到首帧，现在
+`G5_SETTLE_SECONDS` 默认 40、`G5_KEY_SETTLE_SECONDS` 默认 8。只改等待时间，
+`ppm_check.py` 的断言一个字没动。
+
+#### D.20.5 剩下的一半：QEMU `sendkey` 到不了 guest
+
+第二阶段 `python3 tools/qemu_gui.py monitor --sendkey a` 之后页面背景没有变绿。
+内核里 `/dev/input/event0` 是 `linux/evdev.c` 的虚拟键盘，只有 G2 的私有注入
+ioctl（`C6EVIOCINJECT`），**没有 i8042/IRQ1 真硬件驱动**（文档里的 G2b）。
+QEMU 的 `sendkey` 走 PS/2 控制器，没人读 0x60 端口，扫描码直接丢掉。所以
+G5 的另一半是"实现 i8042 键盘 → evdev → c6wl wl_keyboard"，见 D.21。
