@@ -924,6 +924,24 @@ void s3_rx_scan_mgmt(void)
                     && b[i + 6u] == 0xffu) {
                     g_rx_grab[7] = g_rx_grab[7] + 1u;
                 }
+                /* §2443 ★★★★★ **统计所有 probe response（子类型 0x50），
+                 * 完全不看目的地址。**
+                 *
+                 * 这是判断"TX 到底有没有辐射"的决定性诊断：
+                 *   - 若这里计数 > 0 ⇒ 我们的 probe request 真的发到空口了、
+                 *     AP 也回应了 ⇒ 问题在 MAC 地址/硬件过滤，不是 TX。
+                 *   - 若恒为 0 ⇒ TX 确实不辐射（与 MAC 事件无 TX 位一致）。
+                 * 之前 [1] 的判据要求"目的地址 == 写死的 own[6]"，若实际
+                 * STA MAC 与那个常数不同，就会永远漏掉。 */
+                if (f0 == 0x50u) {
+                    volatile u32 *pr = (volatile u32 *)(void *)0x50001F10u;
+                    pr[0] = pr[0] + 1u;
+                    if (pr[0] == 1u) { pr[1] = *(volatile u32 *)(void *)(b + i); }
+                }
+                if (f0 == 0xB0u) {
+                    volatile u32 *au = (volatile u32 *)(void *)0x50001F18u;
+                    au[0] = au[0] + 1u;
+                }
                 if ((f0 & 0x0cu) != 0u) { continue; }
                 for (q = 0u; q < 6u; q++) {
                     if (b[i + 4u + q] != own[q]) { break; }
