@@ -1,8 +1,15 @@
 # c6LOS + ESP32-S3 WiFi：完整接手文档
 
-> 本文档是 155 轮排查的最终汇总。读完这一份就能理解全部现状、证据和下一步。
+> 本文档是 160 轮排查的最终汇总。读完这一份就能理解全部现状、证据和下一步。
 > 详细逐轮记录见 `docs/wifi-plan.md`（184 节）；
-> 实时性重构见 `docs/xtensa-preempt-refactor.md`（809 行）。
+> 实时性重构见 `docs/xtensa-preempt-refactor.md`（40 章 / 1412 行）。
+>
+> **最新进展（第 160 轮）**：
+> - 抢占突破 `WINDOWSTART=0xFFFF`：297~371 行、tick 36~87，
+>   **库的 scan 状态机真的在跑**（协作式从未出现）
+> - 决定性诊断：`EXCCAUSE=9` = NMI(level-7=WiFi MAC) 在窗口期分配不到窗口
+> - 三次实验证明：屏蔽/恢复/给 NMI 装处理器**全部更差** ⇒ 保持全 1 最优
+> - WiFi 仍卡在 MAC 的 TX 完成（ROM/PHY），需外部空口旁听
 
 ---
 
