@@ -934,6 +934,34 @@ void s3_rx_scan_mgmt(void)
       *(volatile u32 *)(void *)0x60035128u = 0u;
       g_s3_clr35128 = g_s3_clr35128 + 1u; }
 #endif
+#ifdef S3_ALIGN_CFG13
+    /* §2535 ★★★★★ **把 13 个"0 / 非 0"结构性差异的寄存器对齐到 IDF。**
+     *
+     * 用 `docs/evidence/regs-idf-activity-diff.txt`（IDF 的 idle/active 对照，
+     * 不是单次快照）与真板逐项比较，只有 13 项是结构性差异
+     * （一方为 0、另一方非 0）。其中两组看起来是**我们缺失的配置**：
+     *
+     *   IDF=0x11 / 0x1C / 0x01   (0x600332EC/F0/F4)  我们=0
+     *   IDF=0x01 / 0x06 / 0x1C   (0x60033D2C/D34/D38) 我们=0
+     *   IDF=0x30                 (0x60033D84)         我们=0
+     * 另一组（0x60033298..B0）IDF=0 而我们是**垃圾值**
+     * （0xFFFFFFFF / 0x91FF673C / 0xA6003953），像是从未初始化。
+     *
+     * ⇒ 这里按 IDF 的值把它们全部写成一致。 */
+    *(volatile u32 *)(void *)0x60033298u = 0u;
+    *(volatile u32 *)(void *)0x6003329Cu = 0u;
+    *(volatile u32 *)(void *)0x600332A0u = 0u;
+    *(volatile u32 *)(void *)0x600332A4u = 0u;
+    *(volatile u32 *)(void *)0x600332B0u = 0u;
+    *(volatile u32 *)(void *)0x600332ECu = 0x11u;
+    *(volatile u32 *)(void *)0x600332F0u = 0x1Cu;
+    *(volatile u32 *)(void *)0x600332F4u = 0x01u;
+    *(volatile u32 *)(void *)0x60033C68u = 0u;
+    *(volatile u32 *)(void *)0x60033D2Cu = 0x01u;
+    *(volatile u32 *)(void *)0x60033D34u = 0x06u;
+    *(volatile u32 *)(void *)0x60033D38u = 0x1Cu;
+    *(volatile u32 *)(void *)0x60033D84u = 0x30u;
+#endif
 #ifdef S3_RX_RING
     /* §2514 ★★★★★★★ **把 RX 描述符链闭合成环。**
      *
