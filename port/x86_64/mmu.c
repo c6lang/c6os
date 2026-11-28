@@ -177,6 +177,19 @@ void port_phys_ref(u64 pa)
 }
 
 /* 计数归零才真正回 free list；对未分配/保留帧幂等（防 double free）。 */
+/* 把一帧"钉住"：引用计数拉满，之后无论多少次映射/解除映射都不会归零释放。
+ * 给 initramfs 这类常驻内存、但 PMM 里引用计数是 0 的页用（ELF 装载器把只读段
+ * 直接共享映射出去时必须钉住，否则进程退出时 munmap 会把它还给 free list）。 */
+void port_phys_pin(u64 pa)
+{
+    u64 f = pa >> 12;
+
+    if (g_ref == (u8 *)0 || f >= g_ref_bytes || f < 4ull || bmp_get(f) == 0) {
+        return;
+    }
+    g_ref[f] = 255u;
+}
+
 void port_phys_put(u64 pa)
 {
     u64 f = pa >> 12;

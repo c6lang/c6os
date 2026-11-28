@@ -381,6 +381,14 @@ static u64 g_fmap_pages;
 static u64 g_fmap_shared;
 static u64 g_fmap_ro_maps;
 
+/* ELF 装载器把只读段直接共享映射出去时，也把页数记进同一组计数器，
+ * G6 的命中率才算得全。 */
+void lx_fmap_note(u64 shared_pages, u64 total_pages)
+{
+    g_fmap_shared += shared_pages;
+    g_fmap_pages += total_pages;
+}
+
 /* ---- 只读文件页缓存（G6 零拷贝）---------------------------------------
  * 键 = (路径, 页偏移) 的哈希。命中的页直接只读映射进新进程，省掉一次 4 KB
  * 拷贝；未命中的页在拷贝之后放进来。只在 PROT_READ 且非 MAP_SHARED 的映射上

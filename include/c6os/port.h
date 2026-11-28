@@ -113,6 +113,7 @@ u64  port_phys_free_kb(void);
 u64  port_phys_alloc_pages(u64 n);
 u64  port_phys_free_count(void);
 u64  port_phys_total_count(void);
+void port_phys_pin(u64 pa);
 void port_phys_free_pages(u64 pa, u64 n);
 u64  port_dmap_base(void);
 
