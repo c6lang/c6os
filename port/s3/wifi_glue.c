@@ -8452,7 +8452,14 @@ void s3_timer_sweep(void)
      *（`g_s3_txr=8`、`g_s3_drain=76`、MAC 事件恒 `0x79e0` 没有 TX 位）。
      *
      * 每轮补一次 20 dBm（80 × 0.25dBm），防止被别处清掉。 */
-    if (g_s3_diag[32] == 2u) {
+    /* §2433 ★★★★★★ **去掉 `g_s3_diag[32] == 2u` 这个条件。**
+     * 真板实测该诊断槽 = **100**，永远不等于 2 ⇒
+     * 下面最关键的那次 `esp_wifi_set_max_tx_power(80)` **从未执行过**。
+     * 而 §2323 的注释已经把后果写得很清楚：功率停在 0 时，
+     * 帧会被 MAC 排进队列、PLCP/TXOP 也写了，但空口上没有任何辐射 ——
+     * 与本轮实测（信道=6、RX 收到 297 个信标、TX 入队 7 次、
+     * 却收不到任何回给我们的帧）完全吻合。 */
+    {
         extern int esp_wifi_set_max_tx_power(int p);
         int tp = esp_wifi_set_max_tx_power(80);
         *(volatile u32 *)(void *)0x50001EA0u = (u32)tp;
