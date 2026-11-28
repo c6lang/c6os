@@ -342,3 +342,77 @@ S3_NO_PREEMPT=1  →  1267 行日志、m f auth=0、m f assoc=0、rx=8（稳定�
 ISR 只要负责"把 spill 做完 + 把 a1 换成目标帧"，剩下的交给它。**
 
 **当前基线：`S3_NO_PREEMPT=1`、1267 行、`m f auth`=0、工作区干净。**
+
+---
+
+## 十一、第 139 轮：复用 `RESTORE_FRAME` 的方案（技术上正确，但还差一步）
+
+**验证了 ISR 帧与 `RESTORE_FRAME` 的布局**完全一致**（逐偏移核对）：**
+
+| 帧偏移 | ISR 写的（`irq.S`） | `RESTORE_FRAME` 读的（`ctx.S`） |
+|---|---|---|
+| 0..56 | a0..a15 | a0..a15 |
+| 60 | EPC1 | EPC1 |
+| 64 | PS | PS |
+| 68 | WINDOWSTART | WINDOWSTART |
+| 72 | WINDOWBASE | WINDOWBASE |
+| **76** | **`a1+128`（自描述 sp）** | **恢复后的 sp** |
+
+**⇒ 结论：中断换任务时完全不需要自己写恢复逻辑，把 `a1` 换成目标帧后
+`j s3_restore_from_frame` 即可（该标签加在 `port_task_switch_c0` 的
+`RESTORE_FRAME` 前，**共享同一份代码**）。**
+
+**过程中遇到并解决的问题：**
+- 一开始新建了一个 `s3_restore_from_frame` 函数 ⇒ **IRAM 溢出 288 字节**
+  （`RESTORE_FRAME` 宏很大）。改为在已有函数里加标签共享 ⇒ 构建通过。
+- 标签必须在 `RESTORE_FRAME` 宏**定义之后**，否则汇编器报
+  `unknown opcode or format name 'restore_frame'`。
+
+**真板结果：仍然崩，又回到 `EXCCAUSE=28`、`EPC1=0xfffffff4`（-12）。**
+
+**⇒ 说明 spill 与 `RESTORE_FRAME` 的组合里，**spill 之后的那次 `rfe`
+仍然踩到了窗口溢出处理器**。下一步要查：
+`RESTORE_FRAME` 里 `wsr windowstart/windowbase` 的写入与 spill 归一化后的
+状态之间是否还有一次不匹配（`RESTORE_FRAME` 的写回校验在 `ctx.S:241-295`，
+它会先验 `(WS>>WB)&1==1` 和 `WB%4==0`，不合法就归一化 —— 归一化本身可能就是问题）。**
+
+---
+
+## 十二、给接手者的最短路径（强烈建议）
+
+**不要再自己拼 spill + 恢复。最省事且最可靠的做法是：**
+
+> **把 `_vec_level1` 的整个"换任务"分支改成一次 `call0` 到一个 C 函数，
+> 让这个 C 函数直接调用现成的 `port_task_switch(next_ctx)`。**
+
+**理由：**
+- `port_task_switch` 是**唯一被验证过能正确换任务的函数**（协作式路径一直在用）；
+- 它内部已经把 spill、帧保存、WS/WB 校验、`rfe` 全部串好了；
+- ISR 只需要保证"调用它时栈和寄存器是可切的"，而不是重新实现一遍。
+
+**具体形态（伪代码）：**
+
+```asm
+    call8   s3_timer_irq
+    beqz    a10, 2f
+    /* a10 = 目标 ctx；把它交给 port_task_switch，永不返回 */
+    mov     a2, a10
+    j       port_task_switch
+```
+
+**风险**：`port_task_switch` 是 `call8` 尾跳形态（`a0` 带 CALLINC），
+从 ISR 直接尾跳可能需要调整 `a0`/`a2` 的约定（见 `ctx.S` 的 §884-§929 注释）。
+**但这是唯一"复用已验证代码"的方向，比自己重写靠谱得多。**
+
+---
+
+## 十三、当前状态（本轮结束）
+
+```
+基线：S3_NO_PREEMPT=1 → 1267 行、m f auth=0、m f assoc=0、rx=8（稳定）
+工作区：干净（所有实验代码已 git checkout 回退）
+分析：docs/xtensa-preempt-refactor.md（本文）+ docs/wifi-plan.md §2301–§2310
+```
+
+**关键成果：把"为什么 IDF 能、c6OS 不能"从"不知道"变成了
+"三个可逐个验证的具体缺陷"，其中**决定性那个（EXCM 跳过 spill）已确认**。**
