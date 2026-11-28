@@ -1015,6 +1015,8 @@ static u64 g_dump_at_tick;
 /* 定时 dump：guest 先调一次，之后在第 N 秒（200Hz tick）打一份全线程快照。
  * 用来观察"正在前台跑的 Chrome"卡在哪个线程，不需要把 Chrome 放后台
  * （guest 的 sh 在后台任务里会去 open /dev/null，那条路目前会失败）。 */
+static u32 g_preempt_deferred;   /* 系统调用里被推迟的一次抢占 */
+
 static u32 g_dump_periodic;
 static u64 g_dump_next;
 static u32 g_dump_count;
@@ -1161,7 +1163,7 @@ void lx_proc_alarm_check(void)
         g_dump_at_tick = 0ull;
         lx_proc_dump_all();
     }
-    if (g_dump_periodic != 0u && g_dump_count < 4u &&
+    if (g_dump_periodic != 0u && g_dump_count < 12u &&
         port_cycles() >= g_dump_next) {
         g_dump_count++;
         g_dump_next = port_cycles() + 5000000000ull;
@@ -1296,6 +1298,11 @@ void lx_sched_preempt(void)
      * 定时器账（alarm/超时/看门狗）照常推进，只是不切任务；真正的阻塞点
      * （lx_proc_block/port_idle/显式 yield）依旧能正常切换。 */
     if (c->in_syscall != 0u) {
+        /* 记下"该抢了"，等系统调用出口再让一次 CPU（那里是安全点）。
+         * 不这样做的话，频繁 clock_gettime 的忙循环线程永远在系统调用里遇到
+         * 中断，切片计数永远不推进 → 它一个人把整机占满（G5 里 in-process
+         * renderer 就是这样让 viz 出不了帧的）。 */
+        g_preempt_deferred = 1u;
         return;
     }
     g_irq_ticks++;
@@ -1308,6 +1315,15 @@ void lx_sched_preempt(void)
     resched_();
     c->irq_frame = 0u;
     (void)before;
+}
+
+/* 系统调用出口调用：把被推迟的抢占补上（安全点切换）。 */
+void lx_proc_preempt_deferred(void)
+{
+    if (g_preempt_deferred != 0u) {
+        g_preempt_deferred = 0u;
+        lx_proc_yield();
+    }
 }
 
 void lx_proc_set_wait(u32 kind)
