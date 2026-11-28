@@ -1645,3 +1645,65 @@ get_registry/sync，字符串编码也已按协议修正）。
 （glibc 内部 canary 被破坏，`tests/tgroup.c` 是最小复现，G5-FB 里 g5shot 也会中）。
 它不影响 Chrome/DOM 路径，但会让"父进程等子进程"类脚本偶发 134 退出，需要单独
 定位（怀疑与 fork 的 COW/信号帧恢复有关）。
+
+### D.9 关键突破：系统调用期间关中断
+
+G5 长时间"整机静默死掉"（没有 `[wd]`、没有定时器、没有任何日志、Chrome 也不再
+前进）的真正原因，既不是 Chrome 的 GPU 通道，也不是锁的问题，而是：
+
+**x86-64 的 `syscall` 指令进入内核时会把 RFLAGS.IF 清零**，而
+`port/x86_64/user_entry.S` 的两个入口（`syscall` 与 `int 0x80`）都没有重新
+`sti`。于是**整个系统调用执行期间都没有定时器中断**：
+
+- 协作式调度只在"从 ring3 返回"或 `port_idle()` 里发生；
+- 任何在 ring0 里循环等待的路径（`lx_unix_accept` 的重试、poll 里"泵网卡"的
+  `continue`、futex 等）都会让整机永久停摆：抢占、超时、看门狗、定时器全部失效。
+
+修法：两个入口在换好内核栈、压好寄存器帧之后立刻 `sti`。IRQ 存帧走
+`g_sched_sp` 那一套，与 ring3 抢占是同一机制，安全。
+
+效果（同一份 chrome 镜像）：
+
+| 指标 | 修前 | 修后 |
+| --- | --- | --- |
+| 串口日志行数（g5fb 一次跑） | 68 | 247–354 |
+| 定时全线程 dump 次数 | 0 | 7 |
+| 能否看到 Chrome 各线程角色 | 否 | 是（`GpuMain`/`VizCompositor`/`NetworkService`/`Chrome_IOThread`…） |
+
+配套还加了两个观测能力（都在本仓库里，长期保留）：
+
+- `prctl(PR_SET_NAME)` 真的存线程名，`/proc/<pid>/comm` 与看门狗/dump 都显示它；
+- 私有系统调用 `0x2c6`：`g5shot --dump` 立即 dump、`--dump-periodic` 每 5 秒
+  dump 一次（最多 4 次）。**不要用后台任务跑 Chrome**：guest 的 sh 在后台任务里
+  会去 `open("/dev/null")`，这条路目前会失败（另外 fork 出来的父进程还会偶发
+  栈 canary 误报）。
+
+#### D.9.1 修好中断之后暴露出来的**真正**阻塞：GPU 线程崩溃
+
+现在能稳定看到 `GpuMain`（Chrome 的 GPU 线程）在启动早期 **SIGSEGV 死掉**，
+这正是"`Failed to send GpuControl.CreateCommandBuffer` + `not dlopen libEGL`"
+的根源（GPU 线程都死了，自然轮不到 GL 初始化）：
+
+```
+[lx] exc vec=14 err=...4 cr2=0x13cffb2d9400 rip=0x13cffb295ab2 pid=21 tgid=7
+     vma=0x13cffb2d6000-... prot=1 flags=2（FILE）
+```
+
+- 第一轮：读**文件映射 VMA 里未落页的地址**（err=4，读，页不在）——
+  `lx_vma_fault` 对"FILE 且非 LAZY"的 VMA 会按设计判成真异常 → SIGSEGV；
+- 加了"文件空洞补零页"兜底之后，崩溃位置变成 `err=0x14`（取指缺页）、再到
+  `cr2=0x40`（musl 里空指针 +0x40）——**每轮位置都不一样**，说明是更一般的
+  内存/COW 类问题，而不是某一个固定映射写错。
+
+下一步方向（按优先级）：
+
+1. `mmap` 的文件段为什么会缺页：cage 区（0x13cf_xxxxxxxx）里 `flags=FILE` 的
+   VMA 是哪个 `mmap` 建的、为什么没走"逐页预拷"分支（`[um]` 监视器已经在
+   `port_as_unmap` 里就位，可以直接看谁把页撤掉/从未建过）；
+2. `fork` 的 COW 与 `port_as_copy`：栈 canary 误报（`tests/tgroup.c`）与偶发
+   SIGSEGV 很可能是同一处（fork 后父/子页表或 TLB 没刷干净）；
+3. 这些修好之后，`--screenshot` 与 Wayland 两条路应当同时前进（GPU 线程能初始化
+   SwANGLE，viz 才能出帧）。
+
+**回归**：本轮改动后 `check-linuxabi-g4-guest` 与 `check-linuxabi-g5-dom` 均
+PASS（开中断没有破坏既有路径）。

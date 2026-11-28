@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -258,6 +259,24 @@ int main(int argc, char **argv)
      *   带参数：只解码 + 上屏。guest 里由 kScript 分两步跑——先让 shell 直接
      *   执行 chrome（不经本进程 fork），因为 fork 出来的父进程目前会被内核
      *   某处破坏栈 canary（tests/tgroup.c 同源，见 docs D.8）。 */
+    if (argc > 1 && strcmp(argv[1], "--dump-periodic") == 0) {
+        long rc = (long)syscall(0x2c6, 0, 1, 0, 0, 0, 0);
+
+        printf("g5shot: dump-periodic rc=%ld\n", rc);
+        return 0;
+    }
+    if (argc > 2 && strcmp(argv[1], "--dump-later") == 0) {
+        long rc = (long)syscall(0x2c6, (long)atoi(argv[2]), 0, 0, 0, 0, 0);
+
+        printf("g5shot: dump-later rc=%ld\n", rc);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--dump") == 0) {
+        /* 触发内核 dump 全进程/线程状态（看门狗用的同一份），用于定位 Chrome
+         * 卡在哪个线程（线程名来自 prctl(PR_SET_NAME)）。 */
+        (void)syscall(0x2c6, 0, 0, 0, 0, 0, 0);
+        return 0;
+    }
     if (argc > 1) {
         if (read_file(argv[1], &png, &png_len) != 0) {
             printf("g5shot: png-missing %s\n", argv[1]);
