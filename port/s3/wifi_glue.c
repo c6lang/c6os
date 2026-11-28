@@ -8146,6 +8146,22 @@ void s3_timer_sweep(void)
         *(volatile unsigned short *)(void *)(d + 3u * 20u + 16u) = 16u;
     }
 #endif
+#ifdef S3_SET_TXPOWER
+    /* §2323 ★★★★★ **显式设置最大发射功率。**
+     *
+     * 端口从头到尾没调过 `esp_wifi_set_max_tx_power`（它在 0x420467fc，
+     * 是库导出的真函数）。如果 PHY 的发射功率因为某种原因停在 0，
+     * 帧会被 MAC 排进队列、PLCP/TXOP 寄存器也写了，但**空口上没有任何辐射**
+     * ⇒ 既没有 TX-done 事件、AP 也不会回应 —— 与真板现象完全吻合
+     *（`g_s3_txr=8`、`g_s3_drain=76`、MAC 事件恒 `0x79e0` 没有 TX 位）。
+     *
+     * 每轮补一次 20 dBm（80 × 0.25dBm），防止被别处清掉。 */
+    if (g_s3_diag[32] == 2u) {
+        extern int esp_wifi_set_max_tx_power(int p);
+        int tp = esp_wifi_set_max_tx_power(80);
+        *(volatile u32 *)(void *)0x50001EA0u = (u32)tp;
+    }
+#endif
 #ifdef S3_MACEV_SAMPLE
     {
         extern volatile u32 g_s3_macev[6];
