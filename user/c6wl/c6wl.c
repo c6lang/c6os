@@ -26,6 +26,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <sys/syscall.h>
 #include "wire.h"
 
 #ifndef C6FBIOFLUSH
@@ -211,6 +212,11 @@ static uint32_t __attribute__((unused)) r_array_len(Reader *r)
     return n;
 }
 
+/* 客户端 bind 的 seat 版本（wl_pointer 的版本不会超过它）。v5 起每个
+ * 事件组后面必须跟一个 wl_pointer.frame，否则 Chromium 的 WaylandPointer
+ * 会把事件攒着等 frame，等于全部丢光。 */
+static uint32_t g_seat_ver;
+
 static void send_msg(uint32_t oid, uint16_t opcode, const void *body, size_t n)
 {
     uint8_t buf[WL_MAX_MSG];
@@ -233,6 +239,13 @@ static void send_msg(uint32_t oid, uint16_t opcode, const void *body, size_t n)
             }
             off += (size_t)w;
         }
+    }
+}
+
+static void ptr_frame(void)
+{
+    if (g_seat_ver >= 5u && g_pointer_id != 0u) {
+        send_msg(g_pointer_id, 5u, (const void *)0, 0u);
     }
 }
 
@@ -303,8 +316,8 @@ static void put_states(uint8_t *b, size_t *o, int fullscreen)
     uint32_t st[2];
     int n = 0;
 
-    if (fullscreen) st[n++] = 1u;         /* XDG_TOPLEVEL_STATE_FULLSCREEN */
-    st[n++] = 3u;                         /* XDG_TOPLEVEL_STATE_ACTIVATED */
+    if (fullscreen) st[n++] = 2u;         /* XDG_TOPLEVEL_STATE_FULLSCREEN（枚举值 2） */
+    st[n++] = 4u;                         /* XDG_TOPLEVEL_STATE_ACTIVATED（枚举值 4） */
     put_u32(b, o, (uint32_t)n * 4u);
     for (int i = 0; i < n; i++) put_u32(b, o, st[i]);
 }
@@ -499,10 +512,21 @@ static void surface_forget_buffer(uint32_t buffer)
     }
 }
 
+/* 每个 surface 最后一次上屏的像素面积：输入焦点要给它，而不是给最后
+ * 提交的那个（Chrome 会多开窗口，比如错误对话框就比页面小得多）。 */
+static uint64_t g_surf_area[256];
+static uint32_t g_surf_w[256];
+static uint32_t g_surf_h[256];
+
 static void composite(WlObj *surf)
 {
     WlObj *buf = obj_get(surf->buffer_id);
     if (!buf || buf->fd < 0) return;
+    if ((uint64_t)buf->w * (uint64_t)buf->h > g_surf_area[surf->id & 255u]) {
+        g_surf_area[surf->id & 255u] = (uint64_t)buf->w * (uint64_t)buf->h;
+        g_surf_w[surf->id & 255u] = buf->w;
+        g_surf_h[surf->id & 255u] = buf->h;
+    }
     {
         uint32_t x, y;
         size_t map_len = (size_t)buf->stride * (size_t)buf->h + buf->offset;
@@ -567,6 +591,9 @@ static void on_bind(WlObj *reg, Reader *r)
             send_msg(id, 0, b, k);
         }
     } else if (strcmp(iface, "wl_seat") == 0) {
+        if (ver > g_seat_ver) {
+            g_seat_ver = ver;
+        }
         o = obj_new(id, C6WL_T_SEAT, 0);
         ev_seat_caps(o);
     } else if (strcmp(iface, "wl_output") == 0) {
@@ -1066,14 +1093,50 @@ static uint32_t surface_root(uint32_t id)
     return id;
 }
 
+/* 真正显示页面的 surface：上屏面积最大的那个。Chrome 的 Wayland 后端会
+ * 同时存在多个 xdg_toplevel（应用窗口 + 对话框/错误页），把 enter/按键发给
+ * 对话框那一个时，事件全被那个窗口吃掉，renderer 永远收不到 —— 这就是
+ * "键盘按了没反应、DOM 不变"的直接原因。 */
+static uint32_t input_target_surface(void)
+{
+    uint32_t i;
+    uint32_t best = 0u;
+    uint64_t best_area = 0ull;
+
+    for (i = 0u; i < 256u; i++) {
+        uint32_t oid = i;
+
+        if (g_surf_area[i] == 0ull) {
+            continue;
+        }
+        if (obj_get(oid) == (WlObj *)0) {
+            continue;
+        }
+        if (g_surf_area[i] > best_area) {
+            best_area = g_surf_area[i];
+            best = oid;
+        }
+    }
+    if (best == 0u) {
+        return 0u;
+    }
+    return surface_root(best);
+}
+
 static void kb_focus_surface(void)
 {
     unsigned i;
     /* 焦点要给"应用窗口"，不是"最后提交的那个 surface"：Chrome 会同时提交
      * 多个 surface（应用窗口 + 其它 WebUI 窗口），后者拿到 enter 时按键就
      * 进了没有内容的那个窗口。kiosk 应用窗口（请求过全屏的那个）优先。 */
-    if (g_fullscreen_surf != 0u) {
-        g_surface_id = g_fullscreen_surf;
+    {
+        uint32_t tgt = input_target_surface();
+
+        if (tgt != 0u) {
+            g_surface_id = tgt;
+        } else if (g_fullscreen_surf != 0u) {
+            g_surface_id = g_fullscreen_surf;
+        }
     }
     /* 焦点 surface 必须是根（toplevel）surface：子 surface 上 enter 时
      * Chrome 找不到对应的 WaylandWindow，按键会被丢掉。 */
@@ -1142,6 +1205,7 @@ static void input_handle(const struct input_event *ev)
             put_i32(b, &o, (int32_t)(g_ptr_x << 8));
             put_i32(b, &o, (int32_t)(g_ptr_y << 8));
             send_msg(g_pointer_id, 2, b, o);     /* wl_pointer.motion */
+        ptr_frame();
         }
         return;
     }
@@ -1152,6 +1216,7 @@ static void input_handle(const struct input_event *ev)
         put_u32(b, &o, (uint32_t)BTN_LEFT);
         put_u32(b, &o, ev->value ? 1u : 0u);
         send_msg(g_pointer_id, 3, b, o);         /* wl_pointer.button */
+        ptr_frame();
         return;
     }
     if (ev->type == EV_KEY && g_keyboard_id != 0u) {
@@ -1160,33 +1225,68 @@ static void input_handle(const struct input_event *ev)
 
         /* 诊断：按键之前先给指针一次"点击"，看 Chrome 是不是要 pointer-down
          * 才会把窗口激活（Aura 的 click-to-focus）。 */
-        if (getenv("C6WL_CLICK_FOCUS") && g_pointer_id != 0u) {
+        if ((getenv("C6WL_CLICK_FOCUS") || getenv("C6WL_CLICK_ONLY")) &&
+            g_pointer_id != 0u) {
             uint8_t pb[24]; size_t po;
+            uint32_t tgt = input_target_surface();
 
+            if (tgt != 0u) {
+                g_surface_id = tgt;
+            }
             po = 0;
             put_u32(pb, &po, ++g_serial);
             put_u32(pb, &po, g_surface_id);
             put_i32(pb, &po, (int32_t)(g_ptr_x << 8));
             put_i32(pb, &po, (int32_t)(g_ptr_y << 8));
             send_msg(g_pointer_id, 0, pb, po);       /* wl_pointer.enter */
+            ptr_frame();
             po = 0;
             put_u32(pb, &po, ++g_serial);
             put_u32(pb, &po, 0u);
             put_i32(pb, &po, (int32_t)(g_ptr_x << 8));
             put_i32(pb, &po, (int32_t)(g_ptr_y << 8));
             send_msg(g_pointer_id, 2, pb, po);       /* wl_pointer.motion */
+            ptr_frame();
             po = 0;
             put_u32(pb, &po, ++g_serial);
             put_u32(pb, &po, 0u);
             put_u32(pb, &po, 0x110u);                /* BTN_LEFT */
             put_u32(pb, &po, 1u);
             send_msg(g_pointer_id, 3, pb, po);       /* wl_pointer.button down */
+            ptr_frame();
             po = 0;
             put_u32(pb, &po, ++g_serial);
             put_u32(pb, &po, 0u);
             put_u32(pb, &po, 0x110u);
             put_u32(pb, &po, 0u);
             send_msg(g_pointer_id, 3, pb, po);       /* wl_pointer.button up */
+            ptr_frame();
+        }
+        /* 诊断：只要指针事件、不转发键盘 —— 用来分辨"Chrome 的 Wayland 输入
+         * 整条路都死了"还是"只有键盘这一路丢了"。 */
+        if (getenv("C6WL_CLICK_ONLY")) {
+            /* 诊断：事件发完之后隔一会儿看 Chrome 到底读没读 —— 0x2d2 返回
+             * 本进程某个 fd 的 unix 收包队列剩余字节数。队列一直不空就是
+             * "对端事件循环冻住了"，立刻变空就是"读了但丢了"。 */
+            {
+                unsigned long long q[3] = {0ull, 0ull, 0ull};
+
+                (void)syscall(0x2d3, (long)g_client,
+                              (long)(unsigned long)q, 0, 0, 0, 0);
+                dprintf(2, "WLDBG t0 own=%llu peer=%llu shutdown=%llu\n",
+                        q[0], q[1], q[2]);
+                usleep(300000);
+                (void)syscall(0x2d3, (long)g_client,
+                              (long)(unsigned long)q, 0, 0, 0, 0);
+                dprintf(2, "WLDBG t300 own=%llu peer=%llu shutdown=%llu\n",
+                        q[0], q[1], q[2]);
+                usleep(700000);
+                (void)syscall(0x2d3, (long)g_client,
+                              (long)(unsigned long)q, 0, 0, 0, 0);
+                dprintf(2, "WLDBG t1s own=%llu peer=%llu shutdown=%llu\n",
+                        q[0], q[1], q[2]);
+            }
+            return;
         }
         kb_focus_surface();
         for (i = 0u; i < g_nkb; i++) {

@@ -1163,7 +1163,7 @@ void lx_proc_alarm_check(void)
         g_dump_at_tick = 0ull;
         lx_proc_dump_all();
     }
-    if (g_dump_periodic != 0u && g_dump_count < 12u &&
+    if (g_dump_periodic != 0u && g_dump_count < 100u &&
         port_cycles() >= g_dump_next) {
         g_dump_count++;
         g_dump_next = port_cycles() + 5000000000ull;

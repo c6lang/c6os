@@ -2577,6 +2577,56 @@ void lx_syscall_do(LxRegs *r)
         }
         return;
 
+    case 0x2d3ull:                     /* 私有：[本端队列, 对端队列, 对端shut_wr] */
+    {
+        LxFile *uf = lx_fdtab_get(lx_cur_proc()->fd, a0);
+
+        if (uf == (LxFile *)0 || uf->kind != LX_FD_UNIX ||
+            lx_user_ok(a1, 24ull, C6OS_PROT_W) == 0) {
+            r->rax = neg(LX_EINVAL);
+        } else {
+            u64 peer = 0ull;
+            u64 cnt = 0ull;
+            u64 shut = 0ull;
+
+            lx_unix_dbg(uf->node, &peer, &cnt, &shut);
+            ((u64 *)a1)[0] = cnt;
+            if (peer != ~0ull && peer != 0ull) {
+                u64 p2 = 0ull;
+                u64 c2 = 0ull;
+                u64 s2 = 0ull;
+
+                lx_unix_dbg(peer, &p2, &c2, &s2);
+                ((u64 *)a1)[1] = c2;
+                ((u64 *)a1)[2] = s2;
+            } else {
+                ((u64 *)a1)[1] = 0ull;
+                ((u64 *)a1)[2] = 0ull;
+            }
+            r->rax = 0ull;
+        }
+        return;
+    }
+
+    case 0x2d2ull:                     /* 私有：某 fd 的 unix 收包队列里还有多少字节 */
+    {
+        LxFile *uf = lx_fdtab_get(lx_cur_proc()->fd, a0);
+
+        if (uf == (LxFile *)0) {
+            r->rax = neg(LX_EBADF);
+        } else if (uf->kind != LX_FD_UNIX) {
+            r->rax = neg(LX_EINVAL);
+        } else {
+            u64 peer = 0ull;
+            u64 cnt = 0ull;
+            u64 shut = 0ull;
+
+            lx_unix_dbg(uf->node, &peer, &cnt, &shut);
+            r->rax = cnt;
+        }
+        return;
+    }
+
     case 0x2d1ull:                     /* 私有：页缓存自救 [整表丢弃, 水位拒收] */
         if (lx_user_ok(a0, 16ull, C6OS_PROT_W) == 0) {
             r->rax = neg(LX_EFAULT);
