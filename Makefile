@@ -1091,7 +1091,7 @@ X86S_C6    := $(X86S_MAIN) kernel/task.c6 kernel/tick.c6 \
 
 # personality 的 bring-up 目标（L1 ring3 / L2 ELF）不链接调度器，
 # 免得带入 port_cur_ctx 之类的调度钩子。
-ifneq ($(filter user elf g0 g0n g1 g1f g2 fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5 g5fb g6 g7 g5in,$(X86S_NAME)),)
+ifneq ($(filter user elf g0 g0n g1 g1f g2 fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5 g5fb g6 g7 g5in g8,$(X86S_NAME)),)
 X86S_C6    := $(X86S_MAIN)
 endif
 
@@ -1104,7 +1104,7 @@ X86S_C6        += kernel/vfs.c6 kernel/romfs.c6 kernel/ramfs.c6 \
                   kernel/fsapi.c6 kernel/blkdev.c6 kernel/fatfs.c6 kernel/heap.c6
 # vfs 走的是"精简对象列表"，里面本来就有 mmu.o/ata.o；只有默认完整内核目标
 # 才需要额外补这两个（重复传同一个 .o 会 multiple definition）。
-ifneq ($(filter user elf fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5 g5fb g6 g7 g5in,$(X86S_NAME)),)
+ifneq ($(filter user elf fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5 g5fb g6 g7 g5in g8,$(X86S_NAME)),)
 X86S_OBJ_EXTRA :=
 else
 X86S_OBJ_EXTRA := $(X86S_DIR)/obj/mmu.o $(X86S_DIR)/obj/ata.o $(X86S_DIR)/obj/fwcfg.o
@@ -1143,11 +1143,12 @@ X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
               $(X86S_DIR)/obj/vma.o \
               $(X86S_DIR)/obj/socket.o $(X86S_DIR)/obj/afunix.o \
               $(X86S_DIR)/obj/pty.o $(X86S_DIR)/obj/dev.o \
-              $(X86S_DIR)/obj/fb.o $(X86S_DIR)/obj/evdev.o $(X86S_DIR)/obj/drm.o
+              $(X86S_DIR)/obj/fb.o $(X86S_DIR)/obj/evdev.o $(X86S_DIR)/obj/drm.o \
+              $(X86S_DIR)/obj/pm.o
 endif
 
 # L2/L3 载荷：再多带磁盘、ELF64 加载器与 initramfs。
-ifneq ($(filter elf g0 g0n g1 g1f g2 fs dyn vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw chrome g4 g5 g5fb g6 g7 g5in,$(X86S_NAME)),)
+ifneq ($(filter elf g0 g0n g1 g1f g2 fs dyn vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw chrome g4 g5 g5fb g6 g7 g5in g8,$(X86S_NAME)),)
 X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
               $(X86S_DIR)/obj/console.o $(X86S_DIR)/obj/irq.o \
               $(X86S_DIR)/obj/irq_asm.o $(X86S_DIR)/obj/libc.o \
@@ -1159,7 +1160,8 @@ X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
               $(X86S_DIR)/obj/proc.o $(X86S_DIR)/obj/tty.o $(X86S_DIR)/obj/vma.o \
               $(X86S_DIR)/obj/socket.o $(X86S_DIR)/obj/afunix.o $(X86S_DIR)/obj/fdt.o \
               $(X86S_DIR)/obj/pty.o $(X86S_DIR)/obj/dev.o \
-              $(X86S_DIR)/obj/fb.o $(X86S_DIR)/obj/evdev.o $(X86S_DIR)/obj/drm.o
+              $(X86S_DIR)/obj/fb.o $(X86S_DIR)/obj/evdev.o $(X86S_DIR)/obj/drm.o \
+              $(X86S_DIR)/obj/pm.o
 endif
 
 # M13-1：页框/地址空间生命周期（只接 port 层与 MMU，不接调度器/磁盘）。
@@ -1355,6 +1357,10 @@ $(X86S_DIR)/obj/fs.o: linux/fs.c
 	clang $(X86CFLAGS) -Iinclude -c -o $@ $<
 
 $(X86S_DIR)/obj/proc.o: linux/proc.c
+	@mkdir -p $(X86S_DIR)/obj
+	clang $(X86CFLAGS) -Iinclude -c -o $@ $<
+
+$(X86S_DIR)/obj/pm.o: linux/pm.c
 	@mkdir -p $(X86S_DIR)/obj
 	clang $(X86CFLAGS) -Iinclude -c -o $@ $<
 
@@ -2723,6 +2729,17 @@ $(CHROME_ROOT)/usr/bin/g6bench: $(G6BENCH_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)
 	cp $(G6BENCH_ELF) $@
 
+# G8：/sys/power/state + ACPI S3 的验收探针。
+G8PROBE_ELF := $(X86)/g8probe.elf
+
+$(G8PROBE_ELF): tests/g8probe.c
+	@mkdir -p $(dir $@)
+	gcc -static -Os -s -fno-stack-protector -o $@ $<
+
+$(CHROME_ROOT)/usr/bin/g8probe: $(G8PROBE_ELF) $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $(G8PROBE_ELF) $@
+
 # G7：/dev/dri/card0 的最小 DRM/KMS 客户端。
 G7DRM_ELF := $(X86)/g7drm.elf
 
@@ -2770,6 +2787,7 @@ $(CHROME_CPIO): $(CHROME_ROOT)/.extracted $(CHROME_MARK) \
 	$(CHROME_ROOT)/usr/bin/tgroup $(CHROME_ROOT)/usr/bin/g5shot \
 	$(CHROME_ROOT)/usr/bin/tdev $(CHROME_ROOT)/usr/bin/g6bench \
 	$(CHROME_ROOT)/usr/bin/g7drm $(CHROME_ROOT)/usr/bin/wl_keyprobe \
+	$(CHROME_ROOT)/usr/bin/g8probe \
 	$(CHROME_ROOT)/usr/share/c6wl/keymap.xkb \
 	tools/mk-initramfs.py
 	python3 tools/mk-initramfs.py $@ $(CHROME_ROOT)
@@ -2797,6 +2815,11 @@ check-linuxabi-g7: x86-g7-run
 	@G5_SKIP_BUILD=1 bash tools/check-linuxabi-g7.sh
 
 .PHONY: check-linuxabi-g7
+
+check-linuxabi-g8: x86-g8-run
+	@G8_SKIP_BUILD=1 bash tools/check-linuxabi-g8.sh
+
+.PHONY: check-linuxabi-g8
 
 check-linuxabi-g5-dom: x86-chrome-run
 	@G5_SKIP_BUILD=1 bash tools/check-linuxabi-g5-dom.sh
@@ -2835,6 +2858,18 @@ x86-g7: caps-check-x86 $(CD0_BIN) $(CHROME_CPIO)
 	$(MAKE) X86S_NAME=g7 X86S_MAIN=tests/t_iso_alpine.c6 LINUX_ABI=1 C6OS_VFS=1 \
 		C6OS_NET=1 C6_DEFS=-DC6OS_G7=1 $(G7_KER)
 	python3 tools/mkiso.py --boot $(CD0_BIN) --kernel $(G7_KER) -o $(G7_ISO)
+
+G8_KER := $(X86)/g8/flat.bin
+G8_ISO := $(X86)/g8/g8.iso
+
+x86-g8: caps-check-x86 $(CD0_BIN) $(CHROME_CPIO)
+	@rm -rf $(X86)/g8
+	@mkdir -p $(X86)/g8
+	$(MAKE) X86S_NAME=g8 X86S_MAIN=tests/t_iso_alpine.c6 LINUX_ABI=1 C6OS_VFS=1 \
+		C6OS_NET=1 C6_DEFS=-DC6OS_G8=1 $(G8_KER)
+	python3 tools/mkiso.py --boot $(CD0_BIN) --kernel $(G8_KER) -o $(G8_ISO)
+
+x86-g8-run: x86-g8 $(CHROME_DISK)
 
 x86-g7-run: x86-g7 $(CHROME_DISK)
 

@@ -3701,3 +3701,84 @@ PASS: t_display565（RGB565 转换 + 最近邻缩放）
 
 也就是说：G8 从"连镜像都链不出来"推进到"镜像能出、显示复用的宿主单测能过"，
 真机/休眠那一半仍是下一步的活。
+
+### D.49 G8 落地（一）：`/sys/power/state` + ACPI S3 挂起/恢复 + 门限脚本
+
+D.47.6 的 8 步里，这轮把第 4、5、6（部分）、7（部分）、8 做了，第 3 步（S3 板级
+显示复用）留给真机。
+
+#### D.49.1 可写虚拟节点 `/sys/power/state`
+
+- 路径解析：`linux/fs.c:proc_id_()` 加 `sys/power/state → LX_PROC_pwr_state`；
+  `fs_openat()` 新增一个 `sys/` 前缀分支（这是全内核**唯一**可写的虚拟文件）；
+- 内容：`proc_gen_()` 生成 `mem / freeze / standby` 三行（Linux 语义的"候选
+  状态"）；
+- 写入：`lx_fs_write()` 里认这个 fd 的 `node`，只接受 `"mem"`，其它返回 `EINVAL`
+  —— 写成功要等真正恢复之后才返回（内核同步执行挂起），和 Linux 的
+  `echo mem > /sys/power/state` 行为一致。
+- `LX_PROC_pwr_state` 放在 `LX_PROC_MAX`（procfs 基础 id 上界）里，所以
+  `g_procf[]` 与所有 `LX_PROC_MAX + N` 的本地 id 一起自动顺延，不会越界。
+
+#### D.49.2 PM 核心 `linux/pm.c`
+
+```
+lx_pm_suspend():
+  ACPI 使能   outb(0xB2, ACPI_ENABLE=0xA0) + 轮询 PM1a_CNT.SCI_EN（短轮询）
+  记录墙钟    port_wallclock_sec()（CMOS RTC，不是 TSC）
+  进 S3      outw(0x604, SLP_TYP=5<<10 | SLP_EN)
+  ---- hypervisor 挂起；恢复后从下一条指令继续 ----
+  恢复        打印 slept（RTC 差值）、lx_fb_flush() 整屏重放、lx_proc_wake_all()
+```
+
+不需要冻结用户态的理由写在文件头：单 CPU + 协作式调度，挂起发生在写
+`/sys/power/state` 的**系统调用上下文**里，内核不会切出去，用户态根本没机会跑。
+SMP 才需要冻结器（D.47.6 第 5 步的后半）。
+
+#### D.49.3 QEMU 侧的真实边界（重要，别被自己骗了）
+
+第一版把"睡了 2 秒"当成 S3 成功的证据，其实是假象：ACPI 使能后的 SCI_EN 轮询
+写了 200000 次 `inw(0x604)`，每次都是一次 VM exit，**正好耗掉约 2 秒**，RTC 差值
+就显示出 2s。把轮询降到 2000 次后，`slept` 立刻回到 0 —— 真相是 **QEMU 的
+pc(i440fx)/PIIX4 不会因为 guest 写 PM1a_CNT 进入 `RUN_STATE_SUSPENDED`**：
+
+| 写 PM1a_CNT | 读回 | QEMU 状态 |
+| --- | --- | --- |
+| `SLP_TYP=5, SLP_EN` | `0x1400`（SLP_TYP 记住、SLP_EN 被自动清） | `running` |
+| `SLP_TYP=3, SLP_EN` | `0x0c00`（同上） | `running` |
+| `SLP_TYP=0, SLP_EN` | —— | **VM 直接退出**（同一寄存器、同一条 outw 路径有效） |
+
+⇒ 端口和写入路径都是对的，S3 是被模拟器/机型能力挡住的（PIIX4 的 S3 需要
+SMM/ACPI 协商，QEMU 只在有 SMM 的机型上走那条路）。所以门限脚本里这一项
+**降级成信息打印**，硬断言只保留"进程身份 + 墙钟不倒退 + 节点语义"，
+真机/支持 S3 的机型上再打开 `SUSPENDED=1` 分支去断言"墙钟跨过挂起时长"。
+
+#### D.49.4 门限脚本 `tools/check-linuxabi-g8.sh`
+
+```
+$ bash tools/check-linuxabi-g8.sh
+G8: 探针准备挂起（g8-arming）
+G8: g8-power-state=mem|freeze|standby|
+G8: 提示：QEMU 报 running（PIIX4 不支持 guest 发起 S3，见 D.49.3）
+G8: 已发送 QMP system_wakeup
+G8: 已从 S3 恢复（g8-done）
+G8: pid=4 前后一致，墙钟 delta=0s（QEMU 未真正挂起，只验连续性）
+PASS: linuxabi-g8（/sys/power/state 写 mem → ACPI S3 → QMP 唤醒 → 进程与墙钟连续；…）
+```
+
+组成：
+
+| 件 | 作用 |
+| --- | --- |
+| `tests/g8probe.c`（新） | guest 探针：读节点内容 → 打 `g8-arming` → 写 `mem` → 醒来打 `g8-resumed`/`g8-done`。**只用 write(2)，不碰 stdio**（见下） |
+| `tests/t_iso_alpine.c6` 的 `C6OS_G8` | guest 脚本：`/usr/bin/g8probe` |
+| `Makefile` `x86-g8` / `x86-g8-run` | 新镜像（复用 chrome rootfs） |
+| `tools/qemu_gui.py qmp` | 新子命令：QMP 握手 + 发 `query-status` / `system_wakeup` |
+| `tools/check-linuxabi-g8.sh` | 门限：等 arming → 查状态 → `system_wakeup` → 断言 pid/墙钟 |
+
+#### D.49.5 顺手记一个待查
+
+探针第一版用 `printf` 打标记，**静态 glibc 在 g8 镜像里第一条 printf 就报
+`*** stack smashing detected ***`**（canary 被踩，`g8-probe-main` 的裸 write
+能打出来、紧接着就炸）。同一个镜像里 `write(2)` 一切正常，`g6`/`g5in` 镜像里
+`printf` 也正常 ⇒ 疑似某个 `stat/fstat` 结构填充尺寸或 stdio 初始化路径的问题，
+与 G8 无关但值得单独查。探针改成纯 `write` 后 G8 链路全通。
