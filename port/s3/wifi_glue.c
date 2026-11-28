@@ -642,7 +642,7 @@ static u32 glue_ret0(void)
 static u32 g_ext_heap[S3_EXT_HEAP_WORDS] __attribute__((section(".extheap"), aligned(16)));
 static u32 g_ext_off = 0u;
 static u32 g_ext_used = 0u;
-static u32 g_wifi_heap_mem[13800];   /* §2033 14336->14320：给 .bss 匀出 64 字节 */      /* §1626 56KB->96KB：_bss_end 与 DRAM 顶之间还有约 91KB 空闲 */
+static u32 g_wifi_heap_mem[16000];   /* §2033 14336->14320：给 .bss 匀出 64 字节 */      /* §1626 56KB->96KB：_bss_end 与 DRAM 顶之间还有约 91KB 空闲 */
 #define S3_WIFI_HEAP_BASE ((u32)g_wifi_heap_mem)
 /* §1773：**最后 128 字节留给 WPA 回调表**（见 s3_wpa_cb_install），
  * 这样表不需要新的 BSS（DRAM 已零余量），也不占 IRAM。 */
