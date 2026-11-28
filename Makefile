@@ -1537,13 +1537,22 @@ x86-g4guest: caps-check-x86 $(CD0_BIN) $(G4_CPIO)
 
 # ---- G8：宿主单测（XRGB8888 → RGB565 缩放，S3 显示后端的那一步纯逻辑）----
 G8_HOST_TEST := build/host/t_display565
+G8_HOST_TEST2 := build/host/t_s3_display
 
 $(G8_HOST_TEST): tests/host/t_display565.c rt/display565.c
 	@mkdir -p $(dir $@)
 	gcc -O2 -o $@ tests/host/t_display565.c rt/display565.c -Iinclude
 
-check-host-g8: $(G8_HOST_TEST)
+# port/s3/display.c（os_display_present）也上宿主测：面板入口换成抓帧桩，
+# 断言推给 240x240 RGB565 面板的内容（缩放/stride/颜色/非法参数）。
+$(G8_HOST_TEST2): tests/host/t_s3_display.c port/s3/display.c rt/display565.c
+	@mkdir -p $(dir $@)
+	gcc -O2 -o $@ tests/host/t_s3_display.c port/s3/display.c \
+		rt/display565.c -Iinclude
+
+check-host-g8: $(G8_HOST_TEST) $(G8_HOST_TEST2)
 	./$(G8_HOST_TEST)
+	./$(G8_HOST_TEST2)
 
 .PHONY: check-host-g8
 

@@ -3845,3 +3845,48 @@ PASS: linuxabi-g8（…；artifacts=build/x86/artifacts/g8-20261128-225433）
 | 8 | `tools/check-linuxabi-g8.sh` + Makefile 目标 | ✅ D.49/D.50 |
 
 剩下的是第 3 步（S3 板级上屏）和第 6 步的后半（RTC alarm 自唤醒），以及真机取证。
+
+### D.51 G8 落地（三）：fb0 画布 → S3 面板那座桥，先补上可验证的两端
+
+D.47.6 的第 3 步说"`os_display_present` 是死代码"。这轮做两件事：把它的行为
+用宿主单测锁住，并给它一个 S3 构建里的调用点。
+
+#### D.51.1 宿主单测 `tests/host/t_s3_display.c`（新，PASS）
+
+直接编译 **`port/s3/display.c`**（不是只测 `rt/display565.c`），把面板入口
+`s3_lcd_blit` 换成一个抓帧桩，于是能在没有 S3 硬件的机器上断言"最终推给
+240x240 RGB565 面板的缓冲区内容"：
+
+| 用例 | 断言 |
+| --- | --- |
+| 240x240 源（1:1） | 上半红 → `0xF800`，右下 → `0x001F` |
+| 480x480 源（最近邻缩小 2x） | 左上红、右下蓝 |
+| 每行多 16 字节填充（stride） | 首/末像素都是纯绿 `0x07E0`（填充没被当像素） |
+| 非法参数（px=NULL / w=0） | 一帧都不调 `s3_lcd_blit` |
+
+```
+$ make check-host-g8
+./build/host/t_display565
+PASS: t_display565（RGB565 转换 + 最近邻缩放）
+./build/host/t_s3_display
+PASS: t_s3_display（fb0 画布 → 240x240 RGB565 面板：1:1/2x/stride/非法参数）
+```
+
+#### D.51.2 S3 侧的调用点
+
+`tests/t_s3_gui.c6` 加了 `g8_present_phase()`：造一张 16x16 的 XRGB8888 画布，
+调 `os_display_present(canvas, 16, 16, 64)` 让桥缩放到 240x240 推屏，串口打
+`s3gui-g8-present=16x16->240x240 ok`。这样 `os_display_present` 在 S3 构建里
+不再是"只有定义没有调用者"。
+
+#### D.51.3 两个已知约束（都记下来，别踩第二次）
+
+1. **这个测试本来链不过**：`make S3_MAIN=tests/t_s3_gui.c6 s3` 在改动前就
+   `region DRAM overflowed by 48704 bytes`（既有失败，不是本轮引入）；加了
+   16x16 画布后变成 49760（多 1056 字节）。要真机跑这个测试，得先给它腾
+   DRAM（`LEAN=1` 或砍 WiFi glue），属于既有工程债。
+2. **桥的静态帧是 115KB**：`port/s3/display.c` 里的 `g_s3_frame[240*240]` 是
+   u16 全帧缓冲。面板驱动已经支持 `s3_lcd_blit_rect(fb, fb_w, x, y, w, h)`
+   （`fb` 是整帧、`fb_w` 是行宽、`y` 是绝对行），所以下一步如果 RAM 紧，可以
+   按行带流式转换 + `blit_rect` 逐带推屏，把 115KB 降到几 KB。这一条留作
+   优化项，不影响本轮的验收结论。

@@ -15,6 +15,7 @@
 #include "c6os/gfx.h"
 #include "c6os/task.h"
 #include "c6os/tick.h"
+#include "c6os/display.h"
 
 #define W 240u
 #define H 240u
@@ -132,9 +133,37 @@ static void btn_task(void *arg)
     }
 }
 
+/* G8：fb0 的 XRGB8888 画布 → 240x240 RGB565 面板这条桥（port/s3/display.c 的
+ * os_display_present）在 S3 构建里**必须有调用者**，否则它就是死代码 ——
+ * 这一阶段就是它的真机调用点：造一张 16x16 的 XRGB8888 画布，让桥缩放到
+ * 240x240 推屏，串口打标记作为证据（画布选得小是为了不再加重本测试本来就
+ * 存在的 DRAM 溢出：基线 `make S3_MAIN=tests/t_s3_gui.c6 s3` 已超 48704 字节）。 */
+static u32 g_g8_canvas[16u * 16u];
+
+static void g8_present_phase(void)
+{
+    u32 y = 0u;
+    u32 x = 0u;
+
+    for (y = 0u; y < 16u; y++) {
+        for (x = 0u; x < 16u; x++) {
+            /* 四象限：红/绿/蓝/白，缩放到面板上肉眼可辨 */
+            u32 q = ((y < 8u) ? 0u : 2u) + ((x < 8u) ? 0u : 1u);
+            u32 rgb = (q == 0u) ? 0x00ff0000u :
+                      (q == 1u) ? 0x0000ff00u :
+                      (q == 2u) ? 0x000000ffu : 0x00ffffffu;
+
+            g_g8_canvas[y * 16u + x] = rgb;
+        }
+    }
+    os_display_present(g_g8_canvas, 16u, 16u, 16u * 4u);
+    pstr("s3gui-g8-present=16x16->240x240 ok\n");
+}
+
 static void gui_task(void *arg)
 {
     (void)arg;
+    g8_present_phase();
     for (;;) {
         u32 c0 = (u32)port_cycles();
         u32 c1 = 0;
