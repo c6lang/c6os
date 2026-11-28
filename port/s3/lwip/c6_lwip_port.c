@@ -124,6 +124,7 @@ void *__wrap_sta_recv_mgmt(void *a, void *b, void *c, void *d, void *e, void *f)
  * 之前复用的 g_lwip_stage[2]/[3]/[4] 会被 sys_arch.c 用线程指针覆盖
  * （`g_lwip_stage[3] = (unsigned int)thread_arg`），结论不可信。 */
 volatile unsigned int g_s3_mgmt_diag[4] = { 0u, 0u, 0u, 0u };
+volatile unsigned int g_s3_auth_frm[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
 
 extern void *__real_ieee80211_send_mgmt(void *buf, int subtype, int extra);
 void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
@@ -135,6 +136,29 @@ void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
     if (subtype == 160 || subtype == 0xa0) { g_s3_mgmt_diag[1] |= 4u; }
     g_lwip_stage[2]++;                       /* mgmt 帧发送总次数 */
     if (subtype == 176 || subtype == 0xb0) {
+        /* §2537 ★★★★★ **把库自己构造的 AUTH 帧字节原样存下来。**
+         *
+         * §2536 已确认：这 2 个 AUTH 是**库自己**发的（端口的手工 connect
+         * 路径全是死代码）。既然库主动发了 AUTH 而 AP 不回应，
+         * 最便宜的一步就是**看看库构造的帧到底对不对** —— 这一步从未做过。
+         *
+         * AUTH 帧只有 30 字节：
+         *   +0  FC = B0 00        +4  addr1 = AP BSSID
+         *   +10 addr2 = STA       +16 addr3 = AP BSSID
+         *   +24 auth 算法(2B)=0   +26 auth 序号(2B)=1   +28 状态码(2B)=0
+         * 存前 8 个字（32 字节）到 g_s3_auth_frm[]。
+         *
+         * 注意：这里 dump 的是 `buf`，它是**库的帧缓冲**（可能就是 eb）。
+         * 若 `buf` 不是指向 802.11 帧头，dump 出来会明显不像帧，
+         * 那本身也是一个重要信息（说明 wrapper 拿到的不是帧首）。 */
+        {
+            extern volatile unsigned int g_s3_auth_frm[8];
+            if (buf != (void *)0) {
+                volatile unsigned int *bw = (volatile unsigned int *)buf;
+                unsigned int q;
+                for (q = 0u; q < 8u; q++) { g_s3_auth_frm[q] = bw[q]; }
+            }
+        }
         /* §863: AUTH 构造瞬间记录 g_chm home/current，判定是否被 chm_is_at_home_channel
          * 延迟入队。打包进 stage[2] 高 16 位：bit16..23=home, bit24..31=current。 */
         unsigned int chmp = *(volatile unsigned int *)0x3fcef850u;
