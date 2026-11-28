@@ -71,6 +71,12 @@ static uint32_t g_pointer_id;
 static uint32_t g_keyboard_id;
 static int g_pointer_cli = -1;   /* pointer/keyboard 各自属于哪个客户端（输入按客户端发） */
 static int g_keyboard_cli = -1;
+static int g_surface_cli = -1;   /* 当前上屏 surface 属于哪个客户端 */
+/* Chrome 在同一个连接上会建多个 wl_keyboard（不同 seat/不同子系统各一个），
+ * 只往最后一个发，按键常常落在它不用的那个对象上被丢掉。这里把所有键盘对象
+ * 都记下来，按键逐个发。 */
+static uint32_t g_kb_ids[4];
+static unsigned g_nkb;
 static uint32_t g_surface_id;
 static int g_fd_pending = -1;
 static int g_ptr_x = 640;
@@ -753,7 +759,11 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
                 o->configured = 1;
             }
             if (o->has_buffer) {
+                if (getenv("C6WL_DEBUG") && g_surface_id != o->id)
+                    dprintf(2, "EV composite cli=%d surf=%u (was %u cli=%d)\n",
+                            g_cur, o->id, g_surface_id, g_surface_cli);
                 g_surface_id = o->id;
+                g_surface_cli = g_cur;
                 if (g_pointer_id != 0u) {
                     uint8_t pb[20]; size_t po = 0;
                     put_u32(pb, &po, ++g_serial);
@@ -825,6 +835,12 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
             WlObj *k = obj_new(id, C6WL_T_KEYBOARD, o->id);
             g_keyboard_id = id;
             g_keyboard_cli = g_cur;
+            if (g_nkb < (unsigned)(sizeof(g_kb_ids) / sizeof(g_kb_ids[0]))) {
+                g_kb_ids[g_nkb++] = id;
+            }
+            if (getenv("C6WL_DEBUG"))
+                dprintf(2, "EV get_keyboard cli=%d kb=%u surf_cli=%d surf=%u\n",
+                        g_cur, id, g_surface_cli, g_surface_id);
             if (k) {
                 /* 内置 US keymap：EVDEV 的 keycode 偏移 8 后映射到 XKB keycode，
                  * 这里只发一个最小 keymap，Chrome 拿它做键位解释。 */
@@ -907,6 +923,16 @@ static void kb_focus_surface(void)
         g_kb_enter_surf == g_surface_id) {
         return;
     }
+    /* 先把窗口"激活"一遍：Chrome 认为窗口是前台窗口才会把键盘事件转给
+     * renderer（没有 ACTIVATED 时按键会在浏览器进程里被丢掉）。 */
+    {
+        WlObj *sf = obj_get(g_surface_id);
+        WlObj *xs = (sf != (WlObj *)0) ? surface_xdg(sf) : (WlObj *)0;
+
+        if (xs != (WlObj *)0) {
+            ev_configure(xs, surface_toplevel(sf));
+        }
+    }
     o = 0;
     put_u32(b, &o, ++g_serial);
     put_u32(b, &o, g_surface_id);
@@ -959,14 +985,28 @@ static void input_handle(const struct input_event *ev)
         return;
     }
     if (ev->type == EV_KEY && g_keyboard_id != 0u) {
-        uint8_t b[16]; size_t o = 0;
+        uint8_t b[16]; size_t o;
+        unsigned i;
 
         kb_focus_surface();
+        for (i = 0u; i < g_nkb; i++) {
+            o = 0;
+            put_u32(b, &o, ++g_serial);
+            put_u32(b, &o, 0u);
+            put_u32(b, &o, (uint32_t)ev->code);
+            put_u32(b, &o, ev->value ? 1u : 0u);
+            send_msg(g_kb_ids[i], 3, b, o);      /* wl_keyboard.key */
+        }
+        if (g_nkb != 0u) {
+            goto key_done;
+        }
+        o = 0;
         put_u32(b, &o, ++g_serial);
         put_u32(b, &o, 0u);
         put_u32(b, &o, (uint32_t)ev->code);
         put_u32(b, &o, ev->value ? 1u : 0u);
         send_msg(g_keyboard_id, 3, b, o);        /* wl_keyboard.key */
+key_done:;
     }
 }
 
