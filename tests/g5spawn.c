@@ -31,8 +31,9 @@ static const char *kUrl =
     "PGJvZHkgc3R5bGU9Im1hcmdpbjowO2JhY2tncm91bmQ6I2ZmMDAwMCI+PGgxIHN0eWxl"
     "PSJjb2xvcjojMDAwO2ZvbnQ6NzAwIDQ4cHggc2Fucy1zZXJpZjttYXJnaW46MCI+aGk8"
     "L2gxPjxzY3JpcHQ+ZG9jdW1lbnQudGl0bGU9IlJFRC1QQUdFLU9LIjthZGRFdmVudExp"
-    "c3RlbmVyKCJrZXlkb3duIiwoKT0+ZG9jdW1lbnQuYm9keS5zdHlsZS5iYWNrZ3JvdW5k"
-    "PSIjMDBmZjAwIik8L3NjcmlwdD48L2JvZHk+";
+    "c3RlbmVyKCJrZXlkb3duIixlPT57ZG9jdW1lbnQudGl0bGU9IktFWS0iK2Uua2V5O2Rv"
+    "Y3VtZW50LmJvZHkuc3R5bGUuYmFja2dyb3VuZD0iIzAwZmYwMCJ9KTs8L3NjcmlwdD48"
+    "L2JvZHk+";
 
 /* 自检：复现 Chrome/libwayland 的等待机制 —— epoll 阻塞等 + recvmsg 收。
  * 子进程 sleep 200ms 后往 socketpair 写 24 字节；父进程先 epoll_wait（阻塞），

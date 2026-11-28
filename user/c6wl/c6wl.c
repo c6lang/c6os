@@ -337,6 +337,15 @@ static void ev_configure(WlObj *xs, WlObj *tl)
         put_i32(b, &o, (int32_t)g_width);
         put_i32(b, &o, (int32_t)g_height);
         put_states(b, &o, g_fullscreen);
+        if (getenv("C6WL_DEBUG")) {
+            size_t z;
+
+            dprintf(2, "EV tl-cfg tl=%u w=%u h=%u fs=%d bytes=",
+                    tl->id, g_width, g_height, g_fullscreen);
+            for (z = 0; z < o; z++)
+                dprintf(2, "%02x", (unsigned)b[z]);
+            dprintf(2, "\n");
+        }
         send_msg(tl->id, 0, b, o);                /* xdg_toplevel.configure */
     }
     if (!xs) return;
@@ -679,10 +688,12 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
              * 却要等初始 configure 才肯创建第一个 shm buffer、才提交第一帧 ——
              * 两边互等，G5 就永远看不到窗口（对齐 mesa/weston 的行为：客户端
              * 还没 commit 也要先给配置）。 */
-            if (!o->configured) {
-                ev_configure(o, tl);
-                o->configured = 1;
-            }
+            /* 先发一条"提前的" configure（Chrome 拿到尺寸才会去分配 buffer），
+             * 但**不置 configured**：xdg-shell 要求初始 configure 出现在客户端
+             * 首次 commit 之后，提前发的那条 Chrome 可能按协议丢弃（现场表现为
+             * 它永远看不到 ACTIVATED 状态、按键不往 renderer 转）。所以
+             * commit 那条路径保留，保证 commit 之后一定再发一条合法的。 */
+            ev_configure(o, tl);
         } else if (opcode == 4) {                    /* ack_configure */
             r_u32(r);
         }
@@ -844,18 +855,38 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
             if (k) {
                 /* 内置 US keymap：EVDEV 的 keycode 偏移 8 后映射到 XKB keycode，
                  * 这里只发一个最小 keymap，Chrome 拿它做键位解释。 */
-                static const char map[] =
-                    "xkb_keymap {\n"
-                    "xkb_keycodes { include \"evdev+aliases(qwerty)\" };\n"
-                    "xkb_types { include \"complete\" };\n"
-                    "xkb_compat { include \"complete\" };\n"
-                    "xkb_symbols { include \"pc+us\" };\n"
-                    "};\n";
-                int fd = memfd_create("c6wl-keymap", 0);
+                /* 优先用 rootfs 里宿主 xkbcomp 展开好的自包含 keymap：
+                 * 带 include 的最小 keymap 要靠客户端自己的 xkbcommon 去
+                 * /usr/share/X11/xkb 展开，失败时 Chrome 会静默丢键。 */
+                static char map[65536];
+                static size_t maplen;
+                int fd;
+                int mf;
+
+                if (maplen == 0u) {
+                    mf = open("/usr/share/c6wl/keymap.xkb", O_RDONLY);
+                    if (mf >= 0) {
+                        ssize_t got = read(mf, map, sizeof(map) - 1u);
+                        close(mf);
+                        if (got > 0) maplen = (size_t)got;
+                    }
+                    if (maplen == 0u) {
+                        static const char mini[] =
+                            "xkb_keymap {\n"
+                            "xkb_keycodes { include \"evdev+aliases(qwerty)\" };\n"
+                            "xkb_types { include \"complete\" };\n"
+                            "xkb_compat { include \"complete\" };\n"
+                            "xkb_symbols { include \"pc+us\" };\n"
+                            "};\n";
+                        memcpy(map, mini, sizeof(mini));
+                        maplen = sizeof(mini);
+                    }
+                }
+                fd = memfd_create("c6wl-keymap", 0);
                 if (fd >= 0) {
                     uint8_t b[1024]; size_t z = 0;
-                    off_t sz = (off_t)sizeof(map);
-                    if (write(fd, map, sizeof(map)) < 0) { /* ignore */ }
+                    off_t sz = (off_t)maplen;
+                    if (write(fd, map, maplen) < 0) { /* ignore */ }
                     /* wl_keyboard.keymap(format, fd, size)：fd 走 SCM_RIGHTS */
                     put_u32(b, &z, 1u);            /* XKB_V1 */
                     put_u32(b, &z, (uint32_t)sz);
