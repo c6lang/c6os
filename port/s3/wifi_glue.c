@@ -2689,6 +2689,8 @@ volatile u32 g_s3_ev_or       = 0u;         /* §2543: MAC 事件位采样按位
 volatile u32 g_s3_ev_nz       = 0u;         /* §2543: MAC 事件寄存器非 0 次数 */
 volatile u32 g_s3_ev_hist[8]  = {0u,0u,0u,0u,0u,0u,0u,0u}; /* §2543: 低 8 位直方图 */
 volatile u32 g_s3_ev_clr      = 0u;         /* §2546: 清 MAC 事件次数 */
+volatile u32 g_s3_isr_call    = 0u;         /* §2548: 库 ISR 被调用次数 */
+volatile u32 g_s3_ev_clr40    = 0u;         /* §2549: 写 0x60033C40 清事件次数 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -4378,6 +4380,13 @@ void s3_wifi_isr_poll(void)
 #endif
     for (i = 0; i < 4; i++) {
         if (s_wifi_isr_fn[i] != 0) {
+            /* §2548 ★★★★★ **ISR 到底有没有被调用？**
+             * `[setisr]` 证明库注册了 `wDev_ProcessFiq`，
+             * 端口每 10 tick 泵一次；但 MAC 事件寄存器仍长期挂着不清（§2545）。
+             * 要么泵没跑到这里，要么 ISR 提前返回。
+             * 这里在调用点计数，直接回答第一个问题。 */
+            { extern volatile u32 g_s3_isr_call;
+              g_s3_isr_call = g_s3_isr_call + 1u; }
             s_wifi_isr_fn[i](s_wifi_isr_arg[i]);
             s_isr_poll_n++;
         }
@@ -9086,6 +9095,28 @@ void s3_timer_sweep(void)
                          *   g_s3_txq_z  = 为 0 的次数
                          *   g_s3_txq_fl = 从非 0 变 0 的次数（= MAC 消费了）
                          * 若 fl 恒为 0，说明 MAC 从未清理这个条目。 */
+#ifdef S3_MACEV_CLR40
+    /* §2549 ★★★★★★★ **用正确的寄存器清除 MAC 事件。**
+     *
+     * 反汇编得到（§2548）：
+     *     hal_mac_interrupt_get_event : 读 0x60033C3C
+     *     hal_mac_interrupt_clr_event : **写 0x60033C40**
+     *         `*(u32*)0x60033C40 = a2;`   ← a2 就是要清的位图
+     *
+     * §2546 之前写回 `0x60033C3C` 完全写错了寄存器，所以清不掉。
+     *
+     * 这里按正确语义做：读出事件位图 → 写到 0x60033C40 清掉。
+     * 判据：① `0x60033C3C` 是否回到 0；
+     *       ② 库是否开始推进（`m f assoc` 是否出现）。 */
+    {
+        extern volatile u32 g_s3_ev_clr40;
+        u32 ev = *(volatile u32 *)(void *)0x60033C3Cu;
+        if (ev != 0u) {
+            *(volatile u32 *)(void *)0x60033C40u = ev;
+            g_s3_ev_clr40 = g_s3_ev_clr40 + 1u;
+        }
+    }
+#endif
 #ifdef S3_MACEV_CLEAR
     /* §2546 ★★★★★★★ **读走并清零 MAC 事件寄存器，并把使能掩码对齐 IDF。**
      *
