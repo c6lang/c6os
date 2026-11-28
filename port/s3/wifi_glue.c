@@ -855,12 +855,15 @@ void s3_ppq_count(void *h, void *item)
 __attribute__((section(".flash.text")))
 void s3_rx_scan_mgmt(void)
 {
-    /* §2494 ★★★★★ **own[] 必须与硬件对齐后的 MAC 一致。**
-     * 端口 §2128 把硬件 MAC 对齐成 `...:c5`（`0x60033000/04`），
-     * 库据此也用 `...:c5` 作 SA；但这里判断"给我的帧"用的却是
-     * `...:c4` ⇒ **AP 的 AUTH 应答即使进了 RX 环，也永远匹配不上**。
-     * 这足以解释 `RX_GRAB[1]` / `[12]` 长期恒 0。 */
-    static const u8 own[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc5 };
+    /* §2497 ★★★ **own[] 必须与硬件寄存器实测值一致。**
+     *
+     * §2494 曾按 §2128 的注释把它改成 `...:c5`，但本轮直接读
+     *   `0x60033000 = 0xECA28DCC`、`0x60033004 = 0x0000C499`
+     * ⇒ 硬件 MAC 实际是 **`...:99:c4`**（`S3_MAC_ALIGN` 并未开启，
+     * §2128 那段代码没有编进去）。改成 `...:c5` 反而让判据全错。
+     *
+     * 教训：这类"本机地址"必须以寄存器实测为准，不能按历史注释猜。 */
+    static const u8 own[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc4 };
     u32 d;
     u32 n;
     /* [0] = 被调用次数（用来确认这条路径真的在跑）  [6] = 环基址 */
@@ -928,6 +931,69 @@ void s3_rx_scan_mgmt(void)
                     && b[i + 4u] == 0xffu && b[i + 5u] == 0xffu
                     && b[i + 6u] == 0xffu) {
                     g_rx_grab[7] = g_rx_grab[7] + 1u;
+                    /* §2496 ★★★★★ **信标的 BSSID 是不是我们那个 AP？**
+                     *
+                     * `[7]` 从来没校验过 BSSID —— 它只要求
+                     * `f0==0x80` 且 addr1==ff:ff:ff，所以**任何** AP 的信标
+                     * 都会计入。若那 396 个来自别的信道上的别的 AP，
+                     * 就说明 **PHY 根本不在 6 信道** —— 那么发往
+                     * dc:d8:7c:5a:7a:46 的 AUTH 在空口上根本没有对象，
+                     * AP 当然永远不会回应。
+                     *
+                     * `[15]` = BSSID == 目标 AP 的信标数。
+                     *   > 0 ⇒ 在正确信道上（RX 侧）
+                     *   == 0 ⇒ **信道不对**，这是此前从未验证过的前提 */
+                    {
+                        static const u8 apb2[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+                        u32 v2;
+                        for (v2 = 0u; v2 < 6u; v2++) {
+                            if (b[i + 16u + v2] != apb2[v2]) { break; }
+                        }
+                        if (v2 == 6u) {
+                            g_rx_grab[15] = g_rx_grab[15] + 1u;
+                        }
+                        /* §2500 ★★★★★ **最严格的 AUTH 帧结构校验。**
+                         *
+                         * §2499 证明 `[7]/[15]` 也含污染：前 4 个"信标"里
+                         * 有 3 个的 addr3 是 `0xECA28DCC`（**我们自己的 MAC**）。
+                         * 所以必须逐字段校验整帧：
+                         *   +0  = 0xB0 (AUTH)      +1 = 0x00 (flags)
+                         *   +4  addr1 = AP BSSID   +10 addr2 = 本机 MAC
+                         *   +16 addr3 = AP BSSID
+                         *   +24 auth 算法 = 0 (Open)
+                         *   +26 auth 序号 = 1
+                         *   +28 状态码 = 0
+                         * 七项全中才计数 `[20]`；并把第一条命中的
+                         * 24 字节头后半段存进 `[21]` 供人工核对。 */
+                        {
+                            static const u8 mean[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc4 };
+                            int ok = 1;
+                            u32 v3;
+                            if (b[i] != 0xB0u || b[i + 1u] != 0x00u) { ok = 0; }
+                            if (ok) { for (v3 = 0u; v3 < 6u; v3++) { if (b[i + 4u + v3] != apb2[v3]) { ok = 0; break; } } }
+                            if (ok) { for (v3 = 0u; v3 < 6u; v3++) { if (b[i + 10u + v3] != mean[v3]) { ok = 0; break; } } }
+                            if (ok) { for (v3 = 0u; v3 < 6u; v3++) { if (b[i + 16u + v3] != apb2[v3]) { ok = 0; break; } } }
+                            if (ok && (b[i + 24u] != 0u || b[i + 25u] != 0u)) { ok = 0; }
+                            if (ok && (b[i + 26u] != 1u || b[i + 27u] != 0u)) { ok = 0; }
+                            if (ok && (b[i + 28u] != 0u || b[i + 29u] != 0u)) { ok = 0; }
+                            if (ok) {
+                                g_rx_grab[20] = g_rx_grab[20] + 1u;
+                                if (g_rx_grab[20] == 1u) {
+                                    g_rx_grab[21] = *(volatile u32 *)(void *)(b + i + 24u);
+                                    g_rx_grab[22] = *(volatile u32 *)(void *)(b + i + 28u);
+                                }
+                            }
+                        }
+                        /* §2499 **把前 4 个信标的 raw BSSID 存下来**，
+                         * 用来排除"字节序/偏移搞错"导致 [15] 恒 0。 */
+                        if (g_rx_grab[7] <= 4u) {
+                            u32 slot = g_rx_grab[7];
+                            if (slot >= 1u && slot <= 4u) {
+                                g_rx_grab[15u + slot] =
+                                    *(volatile u32 *)(void *)(b + i + 16u);
+                            }
+                        }
+                    }
                 }
                 /* §2443 ★★★★★ **统计所有 probe response（子类型 0x50），
                  * 完全不看目的地址。**
@@ -2341,6 +2407,7 @@ volatile u32 g_s3_lmac_txdone = 0u;
 volatile u32 g_s3_pp_txdone   = 0u;
 volatile u32 g_s3_txbit0      = 0u;   /* §2488: 发射前补设 TX 使能位次数 */
 volatile u32 g_s3_clkbits     = 0u;   /* §2492: 补设 0x600330d8 bit8/11 次数 */
+volatile u32 g_s3_chan_rc     = 0xFFFFFFFFu; /* §2498: esp_wifi_set_channel(6) 返回值 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -2390,6 +2457,26 @@ int __wrap_cnx_auth_timeout_process(void *arg)
     return __real_cnx_auth_timeout_process(arg);
 }
 
+
+/* §2501 ★★★★★ **真实收包计数（RX 环扫描已被证明不可用，改用库自己的入口）。**
+ *
+ * §2500 证明端口那套"按固定偏移读 RX 环"的做法读到的是**任意内存**：
+ * `[20]`（完整结构校验后的 AUTH 帧）= 0，而 `[13]/[14]` 却是 684，
+ * 且 "信标"的 addr3 里出现 `0xECA28DCC`（我们自己的 MAC）。
+ * ⇒ `[1][7][9][10][12][13][14][15][20]` 全部作废。
+ *
+ * `ppRxPkt` 是 PP 层的收包入口，每收到一帧都会经过它。
+ * 用它计数才是"到底收到了几帧"的可信答案。 */
+volatile u32 g_s3_pprx = 0u;
+
+extern void __real_ppRxPkt(void *pkt, void *rxinfo, int is_ampdu);
+__attribute__((section(".flash.text")))
+void __wrap_ppRxPkt(void *pkt, void *rxinfo, int is_ampdu)
+{
+    extern volatile u32 g_s3_pprx;
+    g_s3_pprx = g_s3_pprx + 1u;
+    __real_ppRxPkt(pkt, rxinfo, is_ampdu);
+}
 
 /* §2487 TX-done 包装（见 g_s3_lmac_txdone 的注释） */
 extern void __real_lmacTxDone(void);
@@ -6553,6 +6640,28 @@ void s3_set_scan_params(void *buf)
             ((u8 *)prm6)[8] = 6u;
             (void)wifi_set_channel_process((void *)prm6);
             (void)__real_set_channel_rfpll_freq(6u);
+        }
+#endif
+#ifdef S3_SET_CHANNEL_API
+        /* §2498 ★★★★★ **用公开 API 把信道设到 6。**
+         *
+         * 本轮决定性发现（宽扫描 + 结构校验后）：
+         *   [13] addr3==AP BSSID 的 AUTH = 684
+         *   [14] addr2==本机 MAC 的 AUTH = 684
+         * 两者相等 ⇒ 那 684 个 AUTH 全是我们**自己发出去又被本机收回来**的
+         * ⇒ **TX 完全正常**（此前"TX 不辐射"是只扫 512 字节造成的假象）。
+         * 而 `[15]`（BSSID==目标 AP 的信标）= **0** ⇒ 目标 AP 一个信标都收不到
+         * ⇒ **射频不在 6 信道**，我们的 AUTH 在空口上根本没有对象。
+         *
+         * 这正是最后一道关卡：只要把射频真正调到 6 信道，
+         * AP 就能听到 AUTH、回 AUTH response，关联才可能成立。 */
+        {
+            /* 真板 `[ch] s=0 g=0 p=255 c=255` 说明 `esp_wifi_set_channel(6)`
+             * 返回 0 却一个字节都没写 ⇒ 库内部信道状态从未设置，
+             * 公开 API 走不通。这里绕过库直接驱动 RF PLL。 */
+            extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
+            extern volatile u32 g_s3_chan_rc;
+            g_s3_chan_rc = (u32)__real_set_channel_rfpll_freq(6u);
         }
 #endif
         msg[8] = 6u;                         /* channel = 6 */
