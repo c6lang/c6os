@@ -11210,6 +11210,17 @@ int __wrap_ic_tx_pkt(u32 a)
         if (bas_ >= 0x3f000000u && bas_ < 0x40000000u) {
             u32 fb_ = *(volatile u32 *)(void *)(bas_ + 4u);
             g_s3_ppdu_q = fb_;                 /* 探针：帧首地址 */
+            /* §2476 发送**前**采 desc+12（速率/sched 索引）与帧首 4 字节。
+             * 之前是在发送之后采的，可能采到已被清空的值。
+             * `mac_tx_set_plcp1` 正是用它算 PLCP 速率：
+             *     l8ui a9, desc, 12   → 决定 PLCP SIGNAL */
+            {
+                u32 ds_ = *(volatile u32 *)(void *)(e_ + 44u);
+                if (ds_ >= 0x3f000000u && ds_ < 0x40000000u) {
+                    g_s3_qen[1] = (u32)*(volatile u8 *)(void *)(ds_ + 12u);
+                    g_s3_qen[2] = *(volatile u32 *)(void *)(ds_ + 8u);
+                }
+            }
             if (fb_ >= 0x3f000000u && fb_ < 0x40000000u) {
                 volatile u8 *p_ = (volatile u8 *)(void *)fb_;
                 if (p_[0] == 0xB0u && p_[1] == 0x00u) {
