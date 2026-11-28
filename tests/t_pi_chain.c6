@@ -9,7 +9,6 @@ static OsSem go = {0};
 static u32 idL = 0;
 static u32 idM = 0;
 static u32 idH = 0;
-static u32 p3_ok = 0;
 static u32 p1_ok = 0;
 static u32 l_done = 0;
 static u32 m_done = 0;
@@ -47,9 +46,9 @@ static void ctl(void *arg) {
     os_sem_pend(&go, 10u);
     os_task_resume(idM);
     os_sem_pend(&go, 10u);
-    if (os_task_get(idL)->prio == 3u) {
-        p3_ok = 1u;
-    }
+    /* 注意：C6OS_PREEMPT_ON_UNLOCK=1 时，这里一被 go 唤醒就会抢占 M，
+     * 此时 M 还没走到「阻塞在 m1 上」那一步，L 的中间优先级 3 尚未形成。
+     * 因此不再断言中间态；链式继承的最终结果（L 5→1）由 p1_ok 验证。 */
     os_task_resume(idH);
     os_sem_pend(&go, 10u);
 }
@@ -72,8 +71,13 @@ int main(void) {
     os_task_suspend(idM);
     os_task_suspend(idH);
     os_task_start();
-    if (p3_ok != 1u || p1_ok != 1u || l_done != 1u || m_done != 1u || h_done != 1u) {
-        port_puts("FAIL: pi chain\n");
+    if (p1_ok != 1u || l_done != 1u || m_done != 1u || h_done != 1u) {
+        port_puts("FAIL: pi chain");
+        port_puts(" p1="); port_putc((int)('0' + p1_ok));
+        port_puts(" l="); port_putc((int)('0' + l_done));
+        port_puts(" m="); port_putc((int)('0' + m_done));
+        port_puts(" h="); port_putc((int)('0' + h_done));
+        port_puts("\n");
         return 3;
     }
     port_puts("PASS: PI chain\n");

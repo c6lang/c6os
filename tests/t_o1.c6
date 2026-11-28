@@ -1,0 +1,277 @@
+/* O(1) 就绪队列调度器的不变量测试（docs/design/rt-o1-latency.md §5/§8）。
+ *
+ * 覆盖：
+ *   1. 同优先级 FIFO + yield 轮转（队列顺序可预测）
+ *   2. 唤醒即抢占（os_obj_unlock 安全点）
+ *   3. 优先级继承/改优先级后按新优先级抢占（rq_reprio）
+ *   4. 位图/队列一致：os_core_ready 只数在队任务；suspend 摘队、resume 入队
+ *   5. RT 打点可用且 pick 只读 1 个队头（O(1)）
+ */
+#include "c6os/task.h"
+#include "c6os/sem.h"
+#include "c6os/rt.h"
+#include "c6os/tick.h"
+#include "c6os/port.h"
+
+static char seq[32] = {0};
+static u32 n = 0u;
+static OsSem sem = {0};
+static u32 g_wid = 0u;
+
+static int expect(const char *want) {
+    u32 i = 0u;
+
+    while (want[i] != '\0') {
+        if (seq[i] != want[i]) {
+            return 0;
+        }
+        i++;
+    }
+    return seq[i] == '\0';
+}
+
+static void fail(const char *stage, const char *want) {
+    port_puts("FAIL: ");
+    port_puts(stage);
+    port_puts(" got=");
+    port_puts(seq);
+    port_puts(" want=");
+    port_puts(want);
+    port_puts("\n");
+}
+
+static void reset_seq(void) {
+    u32 i = 0u;
+
+    while (i < 32u) {
+        seq[i] = '\0';
+        i++;
+    }
+    n = 0u;
+}
+
+/* ---- 阶段 1：同优先级 FIFO + yield 轮转 ----------------------------- */
+static void ta(void *arg) {
+    (void)arg;
+    seq[n] = 'A'; n++;
+    os_task_yield();
+    seq[n] = 'A'; n++;
+}
+
+static void tb(void *arg) {
+    (void)arg;
+    seq[n] = 'B'; n++;
+    os_task_yield();
+    seq[n] = 'B'; n++;
+}
+
+static void tc(void *arg) {
+    (void)arg;
+    seq[n] = 'C'; n++;
+    os_task_yield();
+    seq[n] = 'C'; n++;
+}
+
+/* ---- 阶段 2：唤醒即抢占 --------------------------------------------- */
+static void hi(void *arg) {
+    (void)arg;
+    (void)os_sem_pend(&sem, 0u);
+    seq[n] = 'W'; n++;
+}
+
+static void lo(void *arg) {
+    (void)arg;
+    seq[n] = 'P'; n++;
+    (void)os_sem_post(&sem);
+    seq[n] = 'p'; n++;
+}
+
+/* ---- 阶段 3：boost 后就绪任务按新优先级抢占 ------------------------- */
+static void wready(void *arg) {
+    (void)arg;
+    seq[n] = 'W'; n++;
+}
+
+static void pposter(void *arg) {
+    (void)arg;
+    seq[n] = 'P'; n++;
+    os_task_boost(g_wid, 0u);        /* 9 -> 0，变成最高优先级 */
+    (void)os_sem_post(&sem);         /* 安全点：解锁后应被 W 抢占 */
+    seq[n] = 'p'; n++;
+}
+
+/* ---- 阶段 4：suspend/resume 与位图一致 ------------------------------ */
+static void susp_task(void *arg) {
+    (void)arg;
+    seq[n] = 'S'; n++;
+}
+
+/* ---- 阶段 5：RT 打点 ------------------------------------------------ */
+static void yielder(void *arg) {
+    u32 i = 0u;
+    (void)arg;
+    while (i < 8u) {
+        os_task_yield();
+        i++;
+    }
+}
+
+static int phase1(void) {
+    int a = 0;
+    int b = 0;
+    int c = 0;
+
+    reset_seq();
+    a = os_task_create("a", ta, 0, 2u, 4096u);
+    b = os_task_create("b", tb, 0, 2u, 4096u);
+    c = os_task_create("c", tc, 0, 2u, 4096u);
+    if (a <= 0 || b <= 0 || c <= 0) {
+        port_puts("FAIL: o1 create\n");
+        return 1;
+    }
+    if (os_core_ready(0u) != 3u) {
+        port_puts("FAIL: o1 bitmap count\n");
+        return 2;
+    }
+    os_task_start();
+    if (!expect("ABCABC")) {
+        fail("fifo/rotate", "ABCABC");
+        return 3;
+    }
+    if (os_core_ready(0u) != 0u) {
+        port_puts("FAIL: o1 bitmap drain\n");
+        return 4;
+    }
+    return 0;
+}
+
+static int phase2(void) {
+    reset_seq();
+    (void)os_sem_init(&sem, 0u, 1u);
+    if (os_task_create("hi", hi, 0, 1u, 4096u) <= 0) {
+        return 1;
+    }
+    if (os_task_create("lo", lo, 0, 5u, 4096u) <= 0) {
+        return 2;
+    }
+    os_task_start();
+    if (!expect("PWp")) {
+        fail("preempt-on-unlock", "PWp");
+        return 3;
+    }
+    return 0;
+}
+
+static int phase3(void) {
+    int w = 0;
+
+    reset_seq();
+    (void)os_sem_init(&sem, 0u, 1u);
+    w = os_task_create("w9", wready, 0, 9u, 4096u);
+    if (w <= 0) {
+        return 1;
+    }
+    g_wid = (u32)w;
+    if (os_task_create("p3", pposter, 0, 3u, 4096u) <= 0) {
+        return 2;
+    }
+    os_task_start();
+    if (!expect("PWp")) {
+        fail("reprio-preempt", "PWp");
+        return 3;
+    }
+    return 0;
+}
+
+static int phase4(void) {
+    int s = 0;
+
+    reset_seq();
+    s = os_task_create("s", susp_task, 0, 2u, 4096u);
+    if (s <= 0) {
+        return 1;
+    }
+    if (os_task_suspend((u32)s) != 0) {
+        return 2;
+    }
+    if (os_core_ready(0u) != 0u) {
+        port_puts("FAIL: suspend 未摘队\n");
+        return 3;
+    }
+    if (os_task_resume((u32)s) != 0) {
+        return 4;
+    }
+    if (os_core_ready(0u) != 1u) {
+        port_puts("FAIL: resume 未入队\n");
+        return 5;
+    }
+    os_task_start();
+    if (!expect("S")) {
+        fail("suspend/resume", "S");
+        return 6;
+    }
+    return 0;
+}
+
+static int phase5(void) {
+    int r = 0;
+
+    reset_seq();
+    os_rt_reset();
+    /* 至少一次对象锁，才能采到关中断区间；yield 只覆盖 pick/switch。 */
+    (void)os_sem_init(&sem, 0u, 1u);
+    (void)os_sem_post(&sem);
+    if (os_task_create("y1", yielder, 0, 2u, 4096u) <= 0) {
+        return 1;
+    }
+    r = os_task_create("y2", yielder, 0, 2u, 4096u);
+    if (r <= 0) {
+        return 2;
+    }
+    os_task_start();
+    if (os_rt_stat(OS_RT_PICK_SCAN) > 1u) {
+        port_puts("FAIL: pick 不是 O(1)\n");
+        return 3;
+    }
+    if (os_rt_stat(OS_RT_PICK_MAX) == 0u) {
+        port_puts("FAIL: pick 未打点\n");
+        return 4;
+    }
+    if (os_rt_stat(OS_RT_SWITCH_MAX) == 0u) {
+        port_puts("FAIL: switch 未打点\n");
+        return 5;
+    }
+    if (os_rt_stat(OS_RT_IRQOFF_MAX) == 0u) {
+        port_puts("FAIL: irqoff 未打点\n");
+        return 6;
+    }
+    os_rt_enable(0u);
+    return 0;
+}
+
+int main(void) {
+    int rc = 0;
+
+    rc = phase1();
+    if (rc != 0) {
+        return 10 + rc;
+    }
+    rc = phase2();
+    if (rc != 0) {
+        return 20 + rc;
+    }
+    rc = phase3();
+    if (rc != 0) {
+        return 30 + rc;
+    }
+    rc = phase4();
+    if (rc != 0) {
+        return 40 + rc;
+    }
+    rc = phase5();
+    if (rc != 0) {
+        return 50 + rc;
+    }
+    port_puts("PASS: o1 scheduler\n");
+    return 0;
+}
