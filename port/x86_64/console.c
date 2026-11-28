@@ -95,6 +95,128 @@ void port_init(void)
 
 static u8 g_last_cr;
 
+/* ---- VGA 文本控制台（80x25，物理 0xB8000） ------------------------------
+ * stage1 把 0..4MB 恒等映射了（见 mmu.c「内核低端 0..4MB identity」），
+ * 0xB8000 正好落在里面，所以这里按恒等地址直接写显存，不经过
+ * port_phys_map() 的 DMAP 窗口——控制台必须比 mmu 初始化更早可用。
+ * QEMU 上这是真 VGA 显存；c6simc6 里是普通 RAM，由 src/vga.c6 渲染成
+ * canvas 上的 80x25 文本画面（web/index.html 的「VGA 显示」面板）。
+ * 串口输出保留：两个控制台同时有输出，xterm 和 VGA 都能看。 */
+#define VGA_TXT      ((volatile u16 *)(u64)0xB8000u)
+#define VGA_COLS     80u
+#define VGA_ROWS     25u
+#define VGA_CRT_I    0x3D4u
+#define VGA_CRT_D    0x3D5u
+#define VGA_ATTR     0x0700u     /* 黑底浅灰：属性字节 */
+#define VGA_BLANK    0x0720u     /* 空格 + 属性 */
+
+static u32 g_vga_row;
+static u32 g_vga_col;
+static u32 g_vga_ready;
+static u32 g_vga_esc;            /* ANSI 转义序列过滤状态 */
+
+static void vga_cursor_(void)
+{
+    u32 pos = g_vga_row * VGA_COLS + g_vga_col;
+
+    outb(VGA_CRT_I, 0x0Fu);
+    outb(VGA_CRT_D, (u8)(pos & 0xffu));
+    outb(VGA_CRT_I, 0x0Eu);
+    outb(VGA_CRT_D, (u8)((pos >> 8) & 0xffu));
+}
+
+static void vga_scroll_(void)
+{
+    u32 i;
+
+    for (i = 0; i < (VGA_ROWS - 1u) * VGA_COLS; i++) {
+        VGA_TXT[i] = VGA_TXT[i + VGA_COLS];
+    }
+    for (i = (VGA_ROWS - 1u) * VGA_COLS; i < VGA_ROWS * VGA_COLS; i++) {
+        VGA_TXT[i] = (u16)VGA_BLANK;
+    }
+    g_vga_row = VGA_ROWS - 1u;
+}
+
+static void vga_init_(void)
+{
+    u32 i;
+
+    if (g_vga_ready != 0u) {
+        return;
+    }
+    g_vga_ready = 1u;
+    g_vga_row = 0u;
+    g_vga_col = 0u;
+    for (i = 0; i < VGA_ROWS * VGA_COLS; i++) {
+        VGA_TXT[i] = (u16)VGA_BLANK;
+    }
+    /* 光标形状：扫描线 14..15，和 vgacon 的默认值一致。不写的话 CRTC 0x0A
+     * 的 0x20 位可能处于「光标关闭」状态。 */
+    outb(VGA_CRT_I, 0x0Au);
+    outb(VGA_CRT_D, 0x0Eu);
+    outb(VGA_CRT_I, 0x0Bu);
+    outb(VGA_CRT_D, 0x0Fu);
+    vga_cursor_();
+}
+
+static void vga_newline_(void)
+{
+    g_vga_col = 0u;
+    if (g_vga_row + 1u >= VGA_ROWS) {
+        vga_scroll_();
+    } else {
+        g_vga_row++;
+    }
+}
+
+static void vga_putc_(u8 c)
+{
+    if (g_vga_ready == 0u) {
+        vga_init_();
+    }
+    /* ANSI 转义序列不上屏：文本控制台没有颜色，原样打出来就是一堆
+     * ^[[1;32m。ESC [ 后跟 0x40..0x7E 的终止符。 */
+    if (g_vga_esc == 1u) {
+        g_vga_esc = (c == (u8)'[') ? 2u : 0u;
+        return;
+    }
+    if (g_vga_esc == 2u) {
+        if (c >= 0x40u && c <= 0x7Eu) {
+            g_vga_esc = 0u;
+        }
+        return;
+    }
+    if (c == 0x1Bu) {
+        g_vga_esc = 1u;
+        return;
+    }
+    if (c == (u8)'\n') {
+        vga_newline_();
+    } else if (c == (u8)'\r') {
+        g_vga_col = 0u;
+    } else if (c == (u8)'\b') {
+        if (g_vga_col > 0u) {
+            g_vga_col--;
+        }
+    } else if (c == (u8)'\t') {
+        g_vga_col = (g_vga_col + 8u) / 8u * 8u;
+        if (g_vga_col >= VGA_COLS) {
+            vga_newline_();
+        }
+    } else if (c >= 0x20u) {
+        VGA_TXT[g_vga_row * VGA_COLS + g_vga_col] =
+            (u16)(VGA_ATTR | (u32)c);
+        g_vga_col++;
+        if (g_vga_col >= VGA_COLS) {
+            vga_newline_();
+        }
+    } else {
+        return;                  /* 其它控制字符忽略 */
+    }
+    vga_cursor_();
+}
+
 static void putc_raw(u8 c)
 {
     u32 guard = 0;
@@ -119,6 +241,8 @@ void port_putc(int ch)
         putc_raw('\r');
     }
     putc_raw(c);
+    /* VGA 文本控制台：LF 的 CR 由 vga_putc_ 自己处理，所以传原始字节。 */
+    vga_putc_(c);
     g_last_cr = (u8)(c == '\r' ? 1u : 0u);
 }
 
