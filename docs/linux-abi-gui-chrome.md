@@ -2385,3 +2385,41 @@ c6wl 之前根本没有这个扩展，请求直接丢掉 → Chrome 的窗口永
 - G4：**PASS**（`PASS: ppm 800x600`）；
 - G5 首帧像素：仍绿（`465195` 个纯红像素）；
 - G5 键盘断言：仍红，卡在 D.26.3。
+
+### D.27 G5 输入：三个新判据都把问题钉在"浏览器不处理键盘"上
+
+D.26 之后又做了三组对照实验，全部失败，但把范围钉死了：
+
+| 实验 | 预期（如果浏览器处理键盘） | 实际 |
+| --- | --- | --- |
+| `sendkey ctrl-w` | `xdg_surface.destroy`（关标签/关窗口） | 没有任何 destroy |
+| `sendkey ctrl-shift-i` | 新开 DevTools 窗口（新 `create_surface`/`get_toplevel`） | 没有新窗口 |
+| `wl_keyboard.enter` 固定发给 kiosk 全屏窗口 | 焦点落在应用窗口 | 无效 |
+| 按键前补 pointer enter/motion/button（`C6WL_CLICK_FOCUS`，默认关闭） | 点击激活窗口 | 无效 |
+
+结论：**Chrome 的浏览器进程整体不处理键盘事件**（不只是 renderer 缺焦点），
+而内核→合成器→客户端这一路每段都有证据。剩下的排查必须在 Chrome 进程内部，
+建议下一位接手的人从这里开始：
+
+1. `wayland_keyboard.cc` / `wayland_event_source.cc` 在本版 Chrome 里**没有
+   VLOG**（二进制里只有文件名，没有可用日志点），所以 `--vmodule` 拿不到信息；
+   要么换带调试符号/`--enable-logging` 更细的构建，要么用 ptrace 断点；
+2. 检查 Chrome 的 `WaylandEventSource` 是否把事件发给了"当前 focus window"：
+   `ui::PlatformEventSource::DispatchEvent` 只会把 KeyEvent 送给注册在
+   dispatcher 链里的 `PlatformEventDispatcher`，而 `WaylandWindow` 只有在
+   收到 `OnKeyboardEnter` 且自身处于 active 状态时才会进入这条链；
+3. 备选方案：给 Chrome 打一个极小的补丁（`--ozone-platform=wayland` 下把
+   seat 的键盘事件直接投给 `WaylandToplevelWindow`），或者在合成器里把
+   `wl_keyboard.enter` 的 serial 与 `xdg_surface.configure` 的 serial 对齐
+   （有些实现要求 enter 的 serial 来自最近一次 configure/输入事件）。
+
+#### D.27.1 这一轮唯一的"新产物"：首帧截图
+
+`build/x86/artifacts/g5-wayland-first-frame.png`（800x600，从 QEMU
+screendump 的 PPM 转 PNG）：Chrome 的 Wayland 窗口 87.5% 是纯红
+`(255,0,0)`（我们的测试页），顶部约 70 px 是 Chrome 自己的窗口条/提示条；
+`g5-wayland-after-key.png` 与它逐像素一致 —— 按键没有产生任何重绘。
+
+#### D.27.2 回归
+
+- G4：**PASS**；G5-DOM：**PASS**（D.24）；G5-FB：**PASS**；G5 首帧像素：**绿**。

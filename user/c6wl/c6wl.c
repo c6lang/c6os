@@ -1016,6 +1016,12 @@ static int open_fb(const char *path)
  * 补一次 enter + modifiers。 */
 static void kb_focus_surface(void)
 {
+    /* 焦点要给"应用窗口"，不是"最后提交的那个 surface"：Chrome 会同时提交
+     * 多个 surface（应用窗口 + 其它 WebUI 窗口），后者拿到 enter 时按键就
+     * 进了没有内容的那个窗口。kiosk 应用窗口（请求过全屏的那个）优先。 */
+    if (g_fullscreen_surf != 0u) {
+        g_surface_id = g_fullscreen_surf;
+    }
     uint8_t b[32];
     size_t o;
 
@@ -1088,6 +1094,36 @@ static void input_handle(const struct input_event *ev)
         uint8_t b[16]; size_t o;
         unsigned i;
 
+        /* 诊断：按键之前先给指针一次"点击"，看 Chrome 是不是要 pointer-down
+         * 才会把窗口激活（Aura 的 click-to-focus）。 */
+        if (getenv("C6WL_CLICK_FOCUS") && g_pointer_id != 0u) {
+            uint8_t pb[24]; size_t po;
+
+            po = 0;
+            put_u32(pb, &po, ++g_serial);
+            put_u32(pb, &po, g_surface_id);
+            put_i32(pb, &po, (int32_t)(g_ptr_x << 8));
+            put_i32(pb, &po, (int32_t)(g_ptr_y << 8));
+            send_msg(g_pointer_id, 0, pb, po);       /* wl_pointer.enter */
+            po = 0;
+            put_u32(pb, &po, ++g_serial);
+            put_u32(pb, &po, 0u);
+            put_i32(pb, &po, (int32_t)(g_ptr_x << 8));
+            put_i32(pb, &po, (int32_t)(g_ptr_y << 8));
+            send_msg(g_pointer_id, 2, pb, po);       /* wl_pointer.motion */
+            po = 0;
+            put_u32(pb, &po, ++g_serial);
+            put_u32(pb, &po, 0u);
+            put_u32(pb, &po, 0x110u);                /* BTN_LEFT */
+            put_u32(pb, &po, 1u);
+            send_msg(g_pointer_id, 3, pb, po);       /* wl_pointer.button down */
+            po = 0;
+            put_u32(pb, &po, ++g_serial);
+            put_u32(pb, &po, 0u);
+            put_u32(pb, &po, 0x110u);
+            put_u32(pb, &po, 0u);
+            send_msg(g_pointer_id, 3, pb, po);       /* wl_pointer.button up */
+        }
         kb_focus_surface();
         for (i = 0u; i < g_nkb; i++) {
             o = 0;
