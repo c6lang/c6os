@@ -37,6 +37,13 @@ typedef struct OsTask {
     u64 run_cycles;            /* 累计运行周期（port_cycles 口径） */
     u32 switches;              /* 被调度次数 */
     char name[C6OS_NAME_MAX];
+    /* O(1) 就绪队列（C6OS_READY_QUEUE=1）：同优先级 FIFO 双向链。
+     * 不变量见 docs/design/rt-o1-latency.md §5.2：
+     *   READY/RUNNING <=> ready_on==1；RUNNING 必须是所在优先级队列的队头。 */
+    struct OsTask *ready_next;
+    struct OsTask *ready_prev;
+    u32 ready_on;
+    u32 ready_at;              /* 变 READY 的周期戳（RT 统计） */
 } OsTask;
 
 int os_task_create(const char *name, OsTaskEntry entry, void *arg,

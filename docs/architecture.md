@@ -213,12 +213,21 @@ struct OsWait {
 
 ## 7. 调度器
 
-- 就绪位图 `u32 ready_bit` + `ready[32]` 环形双向链；选最高优先级用 `clz`。
-- 同优先级：时间片轮转，默认 `C6OS_TIMESLICE=10` tick；只由 tick 递减。
-- 抢占点：tick ISR、`post`/`event` 唤醒、`os_task_resume`、更高优先级任务创建。
-- 主动让出：`os_task_yield()` → `port_yield()`（S3：`syscall`/软件中断；sim：`swapcontext`）。
-- 空闲任务：优先级 31，`port_idle()`（S3：`waiti 0`；sim：推进虚拟时钟）。
-- SMP：`cur` 每核一份；就绪队列分片 + IPI（M8，单核 M0–M7）。
+- 就绪结构：每核一张 `u32 g_ready_bits[core]` 位图（第 p 位 = 优先级 p 非空），
+  每个优先级一条双向 FIFO（`g_ready_head/tail[core][p]`，节点用 `ready_next/ready_prev`）；
+  选择最高优先级 = `ctz32(bits)`，**O(1)**，与任务数无关。
+- 不变量：`READY/RUNNING <=> ready_on==1`；RUNNING 仍在就绪队列里且必须是所在队列队头，
+  摘除/改优先级/轮转都只动常数个指针。
+- 同优先级：时间片轮转，默认 `C6OS_TIMESLICE=10` tick；`os_sched_tick` 递减，
+  到期且该优先级队列长度 > 1 时把队头挪到队尾并置 `need_resched`，切入时重置。
+- 抢占点：tick ISR 退出（`os_sched_preempt_ctx` 只做 pick）、对象锁释放的安全点
+  （`os_obj_unlock` 最外层，`C6OS_PREEMPT_ON_UNLOCK`，S3 默认关）、
+  更高优先级任务被唤醒/创建时置 `need_resched`。
+- 主动让出：`os_task_yield()` → 本优先级队列内 rotate → `port_task_yield()`
+  （S3：`syscall`/软件中断；sim：`swapcontext`）。
+- 空闲：`sched_pick` 返回 0 时 `port_idle()`（S3：`waiti 0`；host：推进虚拟时钟）。
+- SMP：`g_cur_arr[core]`、`g_ready_bits[core]`、`g_need_resched[core]` 均按核隔离；
+  跨核搬家只允许 RUNNING/SUSP 且先摘后插（M8 前不启用双核）。
 
 内核给 port 的调度入口：
 

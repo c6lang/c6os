@@ -130,3 +130,28 @@ LiteOS-M 经 LX6→LX7 移植后在 ESP32-S3 上运行（`bench/liteos_m_s3`，C
 - `os_task_yield` 在 S3 单任务时直接返回（无其它 READY 任务）。
 
 限制：S3 目前按单核跑；双核需要正确的 PRID 读取和 S32C1I 原子锁。yield 的“单任务 no-op”是合法语义，但对比多任务抢占时应另测。
+
+## 8. 本轮 O(1) 调度改造后的 host 实测（2026-06）
+
+`make run-rt-host`（`tests/t_rt.c6`，N=20000，单位 `port_cycles()`；host 是 rdtsc，
+**不是 ns**）：
+
+| 指标 | min | avg | max |
+|---|---:|---:|---:|
+| sem wake（高优先级等待者被 post 唤醒） | 21,630 | 26,398 | 96,473 |
+| ctx switch（同优先级 yield） | 14,614 | 16,298 | 80,555 |
+| tick 处理 | — | 314/次 | — |
+
+`./build/host/t_o1` 额外断言（不变量 + RT 打点）：
+
+- `OS_RT_PICK_SCAN <= 1`：pick 只读一个队头，与就绪任务数无关；
+- `PICK_MAX` / `SWITCH_MAX` / `IRQOFF_MAX` 均有采样（说明打点生效）；
+- 同优先级 FIFO 顺序 `ABCABC`、唤醒即抢占 `PWp`、改优先级后抢占 `PWp`、
+  suspend 摘队 / resume 入队、`os_core_ready` 计数一致。
+
+口径提醒：
+
+- 这些都是 host 数字，`swapcontext` + 信号模拟与 S3 的 CCOUNT 不可直接比较；
+- S3 数字仍是 §6.2 的历史数据，本轮**没有真板**，不能据此宣称 S3 微秒级指标；
+- x86 qemu（`make run-x86-tick`）只验证真 IRQ 下 tick/切换能跑通，未取统计。
+

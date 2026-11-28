@@ -126,7 +126,9 @@ int os_mutex_pend(OsMutex *m, u32 timeout) {
 
     /* §1419：**先做地址范围预检**。闭源 WiFi 库偶尔会传进一个垃圾指针
      * （真板实测 `0x60400`），此时下面的 `m->magic` 会直接 LoadStoreError，
-     * 把整个系统打死在 `_vec_default`。只接受内部 DRAM 与 RTC 慢速内存。 */
+     * 把整个系统打死在 `_vec_default`。只接受内部 DRAM 与 RTC 慢速内存。
+     * 非 S3 port 的地址空间完全不同（host/x86/rv32），必须跳过这段。 */
+#if defined(C6OS_S3)
     {
         u32 p = (u32)m;
         int ok = 0;
@@ -136,6 +138,7 @@ int os_mutex_pend(OsMutex *m, u32 timeout) {
             return -1;
         }
     }
+#endif
     if (m == 0 || m->magic != MUTEX_MAGIC) {
         return -1;
     }

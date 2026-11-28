@@ -102,10 +102,10 @@ S3 真板历史（CCOUNT @40MHz；本轮硬件不在线未重跑）：
 
 | 机制 | c6os | LiteOS-M |
 |---|---|---|
-| 调度器 | 16 槽任务表 + 32 位就绪位图；同优先级轮转 | 每优先级就绪链表 + 位图；同优先级时间片 |
+| 调度器 | 每优先级 FIFO + 每核 32 位优先级位图，`ctz` 选队头，pick 为 O(1)；同优先级时间片轮转（RUNNING 留在队内且为队头） | 每优先级就绪链表 + 位图；同优先级时间片 |
 | tick | 100Hz，超时队列按 deadline 排序 | 可配置 tick；tickless 可停 SysTick |
 | 上下文切换 | rv32 汇编保存 ra/s0-s11/sp；S3 80B 陷阱帧 | 各 arch 手写 `context_switch`，通常更精简 |
-| ISR→任务 | 唤醒后由 IRQ 退出路径切换；S3 实测 avg 74.8µs | 提供 `LOS_TaskSwitchInfoGet`/CPUP 统计；公开 MIPS 数据 4.73µs IRQ 响应 |
+| ISR→任务 | 唤醒后由 IRQ 退出路径切换；任务上下文 post 在对象锁释放点立即切换（S3 默认关，待真板验证 windowed ABI）；S3 历史实测 avg 74.8µs | 提供 `LOS_TaskSwitchInfoGet`/CPUP 统计；公开 MIPS 数据 4.73µs IRQ 响应 |
 | 优先级继承 | mutex PI，带环检测 | mutex 支持 PI（具体实现随版本） |
 | SMP | 实验性静态分区 + 跨核 sem | 主流单核 MCU；SMP 不是其定位 |
 

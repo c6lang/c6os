@@ -2,17 +2,42 @@
 #include "c6os/log.h"
 #include "c6os/panic.h"
 #include "c6os/port.h"
+#include "c6os/rt.h"
 #include "c6os/tick.h"
 #include "c6os/timer.h"
 #include "c6os/timeout.h"
 
-/* M1 调度器：16 槽静态池 + 优先级位图 + 同优先级轮转。
+/* 调度器：16 槽静态池 + 每核就绪位图 + 每优先级 FIFO（O(1) 选择）。
+ * 设计见 docs/design/rt-o1-latency.md；不变量见 §5.2。
  * 协作 port 用 yield 触发调度；tick 时间片/抢占在抢占 port 接入。 */
 
 OsTask g_tasks[C6OS_MAX_TASKS] = {0};   /* §1334 */
 static u32 g_next_id = 1;
-static u32 g_rr_arr[C6OS_MAX_CORES] = {0};
 static OsTask *g_cur_arr[C6OS_MAX_CORES] = {0};
+
+/* ---- O(1) 就绪队列 ----------------------------------------------------
+ * 位图第 p 位 = 优先级 p 非空；head/tail 是同优先级双向 FIFO。
+ * RUNNING 任务仍留在队列里且必须是队头（I2）：这样摘除/改优先级/轮转
+ * 都只是常数次指针操作，不需要额外的运行队列。 */
+static u32 g_ready_bits[C6OS_MAX_CORES];
+static OsTask *g_ready_head[C6OS_MAX_CORES][C6OS_PRIOS];
+static OsTask *g_ready_tail[C6OS_MAX_CORES][C6OS_PRIOS];
+static u32 g_ready_total[C6OS_MAX_CORES];   /* 在队任务数（观测用，非 pick 路径） */
+static u32 g_need_resched[C6OS_MAX_CORES];
+
+/* ---- RT 统计（OS_RT_*，见 include/c6os/rt.h） ------------------------- */
+#if C6OS_RT_STATS
+static u64 g_rt_stats[OS_RT_N];
+static u32 g_rt_on = 1u;
+static u32 g_rt_irq_depth[C6OS_MAX_CORES];
+static u32 g_rt_irq_t0[C6OS_MAX_CORES];
+static u32 g_rt_tick_prev[C6OS_MAX_CORES];
+static u32 g_rt_tick_have[C6OS_MAX_CORES];
+#endif
+
+static void sched_maybe_preempt(void);
+static OsTask *sched_pick(u32 core);
+
 /* S3 专有的诊断埋点（写 RTC 慢存 / 读 xtensa ctx 内部布局）。其它 port 没有
  * 这些地址和布局，宏不开时整段不编译 —— 否则 host/x86/rv32 会在非法地址上
  * 直接崩（或链接时缺 port_cur_ctx/port_snapshot/port_switch_trace）。 */
@@ -34,25 +59,60 @@ void os_task_set_mutex_release_hook(void (*fn)(u32 id)) {
 }
 
 static volatile u32 g_obj_lock = 0;
+static u32 g_obj_depth[C6OS_MAX_CORES];   /* 对象锁嵌套深度：只在最外层解锁后抢占 */
 
 u32 os_obj_lock(void) {
     u32 st = port_irq_save();
+    u32 core = port_core_id() & (u32)(C6OS_MAX_CORES - 1);
 
-#if defined(C6OS_S3)
-    /* 单核 S3：关中断即可保护对象；避免每次 CAS 的函数调用开销。 */
-    return st;
-#else
+    g_obj_depth[core] = g_obj_depth[core] + 1u;
+#if !defined(C6OS_S3)
     while (port_atomic_cas(&g_obj_lock, 0u, 1u) == 0u) {
     }
-    return st;
 #endif
+#if C6OS_RT_STATS
+    {
+        if (g_rt_on != 0u) {
+            if (g_rt_irq_depth[core] == 0u) {
+                g_rt_irq_t0[core] = (u32)port_cycles();
+            }
+            g_rt_irq_depth[core] = g_rt_irq_depth[core] + 1u;
+        }
+    }
+#endif
+    return st;
 }
 
 void os_obj_unlock(u32 state) {
+    u32 core = port_core_id() & (u32)(C6OS_MAX_CORES - 1);
+
+#if C6OS_RT_STATS
+    {
+        if (g_rt_on != 0u && g_rt_irq_depth[core] != 0u) {
+            g_rt_irq_depth[core] = g_rt_irq_depth[core] - 1u;
+            if (g_rt_irq_depth[core] == 0u) {
+                u32 d = (u32)port_cycles() - g_rt_irq_t0[core];
+                g_rt_stats[OS_RT_IRQOFF_LAST] = (u64)d;
+                if ((u64)d > g_rt_stats[OS_RT_IRQOFF_MAX]) {
+                    g_rt_stats[OS_RT_IRQOFF_MAX] = (u64)d;
+                }
+            }
+        }
+    }
+#endif
+    if (g_obj_depth[core] != 0u) {
+        g_obj_depth[core] = g_obj_depth[core] - 1u;
+    }
 #if !defined(C6OS_S3)
     g_obj_lock = 0;
 #endif
     port_irq_restore(state);
+#if C6OS_PREEMPT_ON_UNLOCK
+    /* 嵌套锁的内层不抢占：调用方可能还在改多个对象（如 mutex 释放链）。 */
+    if (g_obj_depth[core] == 0u) {
+        sched_maybe_preempt();
+    }
+#endif
 }
 
 static void task_release_locks(u32 id) {
@@ -61,19 +121,230 @@ static void task_release_locks(u32 id) {
     }
 }
 
-/* 每核当前任务/轮转游标：SMP 下按 hart 隔离，单核时下标恒 0。 */
+/* ---- RT 统计助手 ------------------------------------------------------ */
+#if C6OS_RT_STATS
+static void rt_max(u32 idx, u32 v) {
+    if ((u64)v > g_rt_stats[idx]) {
+        g_rt_stats[idx] = (u64)v;
+    }
+}
+
+static void rt_wake_settle(OsTask *t) {
+    if (g_rt_on == 0u || t->ready_at == 0u) {
+        return;
+    }
+    {
+        u32 d = (u32)port_cycles() - t->ready_at;
+        g_rt_stats[OS_RT_WAKE_LAST] = (u64)d;
+        rt_max(OS_RT_WAKE_MAX, d);
+    }
+    t->ready_at = 0u;
+}
+#else
+#define rt_wake_settle(t) ((void)0)
+#endif
+
+/* ---- 就绪队列原语（全部常数次指针操作，调用者保证关中断/在 ISR 里）----
+ * 不变量：READY/RUNNING <=> ready_on==1；RUNNING 必须是所在队列队头。 */
+
+static void rq_insert_tail(OsTask *t) {
+    u32 core = (u32)t->core & (u32)(C6OS_MAX_CORES - 1);
+    u32 p = (u32)t->prio;
+
+    if (t->ready_on != 0u) {
+        return;
+    }
+    t->ready_prev = g_ready_tail[core][p];
+    t->ready_next = 0;
+    if (g_ready_tail[core][p] != 0) {
+        g_ready_tail[core][p]->ready_next = t;
+    } else {
+        g_ready_head[core][p] = t;
+    }
+    g_ready_tail[core][p] = t;
+    g_ready_bits[core] = g_ready_bits[core] | (1u << p);
+    t->ready_on = 1u;
+    g_ready_total[core] = g_ready_total[core] + 1u;
+}
+
+static void rq_insert_front(OsTask *t) {
+    u32 core = (u32)t->core & (u32)(C6OS_MAX_CORES - 1);
+    u32 p = (u32)t->prio;
+
+    if (t->ready_on != 0u) {
+        return;
+    }
+    t->ready_next = g_ready_head[core][p];
+    t->ready_prev = 0;
+    if (g_ready_head[core][p] != 0) {
+        g_ready_head[core][p]->ready_prev = t;
+    } else {
+        g_ready_tail[core][p] = t;
+    }
+    g_ready_head[core][p] = t;
+    g_ready_bits[core] = g_ready_bits[core] | (1u << p);
+    t->ready_on = 1u;
+    g_ready_total[core] = g_ready_total[core] + 1u;
+}
+
+static void rq_remove(OsTask *t) {
+    u32 core = 0u;
+    u32 p = 0u;
+
+    if (t->ready_on == 0u) {
+        return;
+    }
+    core = (u32)t->core & (u32)(C6OS_MAX_CORES - 1);
+    p = (u32)t->prio;
+    if (t->ready_prev != 0) {
+        t->ready_prev->ready_next = t->ready_next;
+    } else {
+        g_ready_head[core][p] = t->ready_next;
+    }
+    if (t->ready_next != 0) {
+        t->ready_next->ready_prev = t->ready_prev;
+    } else {
+        g_ready_tail[core][p] = t->ready_prev;
+    }
+    t->ready_prev = 0;
+    t->ready_next = 0;
+    t->ready_on = 0u;
+    if (g_ready_total[core] > 0u) {
+        g_ready_total[core] = g_ready_total[core] - 1u;
+    }
+    if (g_ready_head[core][p] == 0) {
+        g_ready_bits[core] = g_ready_bits[core] & ~(1u << p);
+    }
+}
+
+/* 队头挪队尾；单节点队列不动（避免空切换）。 */
+static void rq_rotate_head(OsTask *t) {
+    u32 core = 0u;
+    u32 p = 0u;
+    OsTask *head = 0;
+    OsTask *next = 0;
+
+    if (t->ready_on == 0u) {
+        return;
+    }
+    core = (u32)t->core & (u32)(C6OS_MAX_CORES - 1);
+    p = (u32)t->prio;
+    head = g_ready_head[core][p];
+    if (head != t) {
+        return;
+    }
+    next = head->ready_next;
+    if (next == 0) {
+        return;
+    }
+    g_ready_head[core][p] = next;
+    next->ready_prev = 0;
+    g_ready_tail[core][p]->ready_next = head;
+    head->ready_prev = g_ready_tail[core][p];
+    head->ready_next = 0;
+    g_ready_tail[core][p] = head;
+}
+
+/* 改优先级：摘除 -> 改 prio -> 插到新队列队头（继承期间不能被同优先级插队）。 */
+static void rq_reprio(OsTask *t, u32 prio) {
+    u32 on = t->ready_on;
+    u32 core = (u32)t->core & (u32)(C6OS_MAX_CORES - 1);
+
+    if (on != 0u) {
+        rq_remove(t);
+    }
+    t->prio = (u8)prio;
+    if (on != 0u) {
+        rq_insert_front(t);
+    }
+    /* 改优先级后重新比较队头：可能变得更高（抢占当前）或更低（让出）。 */
+    if (core == (port_core_id() & (u32)(C6OS_MAX_CORES - 1)) &&
+        g_cur_arr[core] != 0 && g_cur_arr[core]->state == (u8)OS_TASK_RUNNING) {
+        OsTask *best = sched_pick(core);
+
+        if (best != 0 && best != g_cur_arr[core]) {
+            g_need_resched[core] = 1u;
+        }
+    }
+}
+
+/* 4-bit ctz 表：32 位最多 8 次查表，与任务数无关。 */
+static const u8 g_ctz4[16] = { 4u, 0u, 1u, 0u, 2u, 0u, 1u, 0u,
+                               3u, 0u, 1u, 0u, 2u, 0u, 1u, 0u };
+
+static u32 ctz32(u32 x) {
+    u32 n = 0;
+    u32 v = x;
+
+    while (n < 32u) {
+        u32 nib = v & 15u;
+        if (nib != 0u) {
+            return n + (u32)g_ctz4[nib];
+        }
+        v = v >> 4;
+        n = n + 4u;
+    }
+    return 32u;
+}
+
+/* O(1)：只读位图和队头，不扫任务表。 */
+static OsTask *sched_pick(u32 core) {
+    u32 bits = 0u;
+#if C6OS_RT_STATS
+    u32 t0 = 0u;
+    if (g_rt_on != 0u) {
+        t0 = (u32)port_cycles();
+    }
+#endif
+
+    core = core & (u32)(C6OS_MAX_CORES - 1);
+    bits = g_ready_bits[core];
+    if (bits == 0u) {
+#if C6OS_RT_STATS
+        g_rt_stats[OS_RT_PICK_SCAN] = 0u;
+#endif
+        return 0;
+    }
+    {
+        OsTask *t = g_ready_head[core][ctz32(bits)];
+#if C6OS_RT_STATS
+        g_rt_stats[OS_RT_PICK_SCAN] = 1u;   /* 只读 1 个队头，O(1) */
+        if (t0 != 0u) {
+            rt_max(OS_RT_PICK_MAX, (u32)port_cycles() - t0);
+        }
+#endif
+        return t;
+    }
+}
+
+/* 每核当前任务：SMP 下按 hart 隔离，单核时下标恒 0。 */
 #define g_core (port_core_id() & (u32)(C6OS_MAX_CORES - 1))
-#define g_rr (g_rr_arr[g_core])
 #define g_cur (g_cur_arr[g_core])
 
 static void make_ready(OsTask *t) {
+    u32 core = 0u;
 #if defined(C6OS_S3_DIAG)
     *(volatile u32 *)0x50000D8Cu = *(volatile u32 *)0x50000D8Cu + 1u;
 #endif
     if (t->suspend_cnt > 0u) {
         t->state = (u8)OS_TASK_SUSP;
+        return;
+    }
+    if (t->ready_on == 0u) {
+#if C6OS_RT_STATS
+        if (g_rt_on != 0u) {
+            t->ready_at = (u32)port_cycles();
+        }
+#endif
+        t->state = (u8)OS_TASK_READY;
+        rq_insert_tail(t);
     } else {
         t->state = (u8)OS_TASK_READY;
+    }
+    core = (u32)t->core & (u32)(C6OS_MAX_CORES - 1);
+    if (g_cur_arr[core] != 0 && g_cur_arr[core]->state == (u8)OS_TASK_RUNNING &&
+        (u32)t->prio < (u32)g_cur_arr[core]->prio) {
+        g_need_resched[core] = 1u;
     }
 }
 
@@ -92,61 +363,6 @@ static void unblock(OsTask *t, int result) {
     t->delay_left = 0;
     (void)os_timeout_cancel(t->id);
     make_ready(t);
-}
-
-static u32 ctz32(u32 x) {
-    u32 n = 0;
-
-    while ((x & 1u) == 0u) {
-        x = x >> 1;
-        n++;
-    }
-    return n;
-}
-
-static OsTask *sched_pick(u32 core) {
-    u32 i = 0;
-    OsTask *best = 0;
-    u32 best_idx = 0;
-
-    u32 other_idx = 0;
-    OsTask *other = 0;
-
-    while (i < (u32)C6OS_MAX_TASKS) {
-        u32 idx = (g_rr + i) % (u32)C6OS_MAX_TASKS;
-        OsTask *c = &g_tasks[idx];
-
-        if (c->state == (u8)OS_TASK_READY && (u32)c->core == core) {
-            if (best == 0 || (u32)c->prio < (u32)best->prio) {
-                best = c;
-                best_idx = idx;
-            }
-            /* §1503 ★★★ **除自己以外**的最优候选。
-             *
-             * 原来本函数只按"prio 数值最小"挑，而我们的 WiFi 主任务是
-             * prio=1（全场最小）⇒ `os_task_yield_force()` 把它放回 READY
-             * 之后，这里**又挑回它自己**，ppTask(prio2)/tcpip(prio2)
-             * 永远拿不到 CPU。真板证据：tcpip 线程创建成功（句柄 3）
-             * 却连入口第一行都没执行；`[tks]` 三个任务同时 READY。
-             * 主动让出时必须换成别人跑。 */
-            if (c != g_cur_arr[core]) {
-                if (other == 0 || (u32)c->prio < (u32)other->prio) {
-                    other = c;
-                    other_idx = idx;
-                }
-            }
-        }
-        i++;
-    }
-    if (best == 0) {
-        return 0;
-    }
-    if (best == g_cur_arr[core] && other != 0) {
-        g_rr = (other_idx + 1u) % (u32)C6OS_MAX_TASKS;
-        return other;
-    }
-    g_rr = (best_idx + 1u) % (u32)C6OS_MAX_TASKS;
-    return best;
 }
 
 int os_task_create_on(u32 core, const char *name, OsTaskEntry entry, void *arg,
@@ -191,6 +407,16 @@ int os_task_create_on(u32 core, const char *name, OsTaskEntry entry, void *arg,
     t->stack_size = stack_size;
     t->slice = (u32)C6OS_TIMESLICE;
     t->delay_left = 0;
+    t->wait_obj = 0;
+    t->wait_kind = 0;
+    t->wait_result = 0;
+    t->wait_arg = 0;
+    t->wait_bits = 0;
+    t->suspend_cnt = 0;
+    t->ready_next = 0;
+    t->ready_prev = 0;
+    t->ready_on = 0;
+    t->ready_at = 0;
     t->ctx = port_task_ctx_create(entry, arg, stack_size);
 #ifdef S3_ONE_ABI
     port_switch_trace(7u, (u32)t->id, (u32)(void *)t->ctx);
@@ -207,7 +433,11 @@ int os_task_create_on(u32 core, const char *name, OsTaskEntry entry, void *arg,
     t->name[i] = '\0';
     t->run_cycles = 0u;
     t->switches = 0u;
-    t->state = (u8)OS_TASK_READY;
+    {
+        u32 st = port_irq_save();
+        make_ready(t);
+        port_irq_restore(st);
+    }
     return (int)t->id;
 }
 
@@ -218,12 +448,15 @@ int os_task_create(const char *name, OsTaskEntry entry, void *arg,
 
 int os_task_set_prio(u32 id, u32 prio) {
     OsTask *t = os_task_get(id);
+    u32 st = 0u;
 
     if (t == 0 || prio >= (u32)C6OS_PRIOS) {
         return -1;
     }
-    t->prio = (u8)prio;
+    st = port_irq_save();
+    rq_reprio(t, prio);
     t->base_prio = (u8)prio;
+    port_irq_restore(st);
     if (t == g_cur) {
         os_task_yield();
     }
@@ -264,20 +497,10 @@ u32 os_task_core(u32 id) {
     return (u32)t->core;
 }
 
-/* 某核可运行任务数（READY/RUNNING），用于观测与负载均衡。 */
+/* 某核可运行任务数（READY/RUNNING），用于观测与负载均衡。
+ * RUNNING 也留在就绪队列里（I2），所以直接读入队计数。 */
 u32 os_core_ready(u32 core) {
-    u32 i = 0;
-    u32 n = 0;
-
-    while (i < (u32)C6OS_MAX_TASKS) {
-        OsTask *t = &g_tasks[i];
-        if ((u32)t->core == core &&
-            (t->state == (u8)OS_TASK_READY || t->state == (u8)OS_TASK_RUNNING)) {
-            n++;
-        }
-        i++;
-    }
-    return n;
+    return g_ready_total[core & (u32)(C6OS_MAX_CORES - 1)];
 }
 
 int os_task_set_core(u32 id, u32 core) {
@@ -289,7 +512,13 @@ int os_task_set_core(u32 id, u32 core) {
     if (t->state != (u8)OS_TASK_RUNNING && t->state != (u8)OS_TASK_SUSP) {
         return -1; /* READY/BLOCKED 任务不允许跨核搬家（避免双核同时选中） */
     }
-    t->core = (u8)core;
+    if (t->ready_on != 0u) {
+        rq_remove(t);
+        t->core = (u8)core;
+        rq_insert_front(t);
+    } else {
+        t->core = (u8)core;
+    }
     return 0;
 }
 
@@ -303,13 +532,21 @@ int os_task_delete(u32 id) {
     os_task_wake_join(id);
     task_release_locks(id);
     if (t == g_cur) {
+        u32 st = port_irq_save();
+        rq_remove(t);
         t->state = (u8)OS_TASK_DEAD;
+        port_irq_restore(st);
         port_task_yield();
         return 0;
     }
     /* 先让其他核不再选中它，再释放 ctx。 */
-    t->state = (u8)OS_TASK_FREE;
-    t->magic = 0u;
+    {
+        u32 st = port_irq_save();
+        rq_remove(t);
+        t->state = (u8)OS_TASK_FREE;
+        t->magic = 0u;
+        port_irq_restore(st);
+    }
     if (t->ctx != 0) {
         port_task_ctx_free(t->ctx);
         t->ctx = 0;
@@ -323,6 +560,7 @@ int os_task_block_prepare(void *obj, u32 timeout, u8 kind, u32 arg) {
     if (g_cur == 0 || port_in_isr() != 0u) {
         return -1;
     }
+#if defined(C6OS_S3_DIAG)
     {
         volatile u32 *bc = (volatile u32 *)0x50000EA0u;
         u32 bv = bc[0];
@@ -332,9 +570,12 @@ int os_task_block_prepare(void *obj, u32 timeout, u8 kind, u32 arg) {
         bc[2] = timeout;
         bc[3] = (u32)kind;
     }
+#endif
     if (g_sched_lock[core] != 0u) {
+#if defined(C6OS_S3_DIAG)
         { volatile u32 *bc = (volatile u32 *)0x50000EA0u;
           u32 bv = bc[4]; if (bv > 100000u) { bv = 0u; } bc[4] = bv + 1u; }
+#endif
         return -4; /* 调度锁内不允许阻塞 */
     }
 #if defined(C6OS_S3_DIAG)
@@ -402,6 +643,7 @@ int os_task_block_prepare(void *obj, u32 timeout, u8 kind, u32 arg) {
         g_cur->delay_left = 0;
         return -3;
     }
+    rq_remove(g_cur);
     g_cur->state = (u8)OS_TASK_BLOCKED;
     g_waiters = g_waiters + 1u;
 #if defined(C6OS_S3_DIAG)
@@ -431,7 +673,9 @@ int os_task_block_wait(void) {
      * 真板现场：`[delay] ticks=1 t=1` 之后永远没有 `[sdel]`。
      *
      * 在这里消费，就能让它人阻塞时推进时间。 */
+#if defined(C6OS_S3)
     { extern void s3_tick_consume(void); s3_tick_consume(); }
+#endif
     port_task_yield();
     return g_cur->wait_result;
 }
@@ -557,32 +801,43 @@ void os_task_wake_all(void *obj, int result) {
 
 int os_task_suspend(u32 id) {
     OsTask *t = os_task_get(id);
+    u32 yield = 0;
+    u32 st = 0u;
 
     if (t == 0) {
         return -1;
     }
+    st = port_irq_save();
     t->suspend_cnt = t->suspend_cnt + 1u;
     if (t->suspend_cnt == 1u) {
         if (t->state == (u8)OS_TASK_READY || t->state == (u8)OS_TASK_RUNNING) {
+            rq_remove(t);
             t->state = (u8)OS_TASK_SUSP;
             if (t == g_cur) {
-                port_task_yield();
+                yield = 1u;
             }
         }
+    }
+    port_irq_restore(st);
+    if (yield != 0u) {
+        port_task_yield();
     }
     return 0;
 }
 
 int os_task_resume(u32 id) {
     OsTask *t = os_task_get(id);
+    u32 st = 0u;
 
     if (t == 0 || t->suspend_cnt == 0u) {
         return -1;
     }
+    st = port_irq_save();
     t->suspend_cnt = t->suspend_cnt - 1u;
     if (t->suspend_cnt == 0u && t->state == (u8)OS_TASK_SUSP) {
-        t->state = (u8)OS_TASK_READY;
+        make_ready(t);
     }
+    port_irq_restore(st);
     return 0;
 }
 
@@ -599,15 +854,19 @@ void os_task_boost(u32 id, u32 prio) {
     OsTask *t = os_task_get(id);
 
     if (t != 0 && prio < (u32)t->prio) {
-        t->prio = (u8)prio;
+        u32 st = port_irq_save();
+        rq_reprio(t, prio);
+        port_irq_restore(st);
     }
 }
 
 void os_task_restore(u32 id) {
     OsTask *t = os_task_get(id);
 
-    if (t != 0) {
-        t->prio = t->base_prio;
+    if (t != 0 && (u32)t->prio != (u32)t->base_prio) {
+        u32 st = port_irq_save();
+        rq_reprio(t, (u32)t->base_prio);
+        port_irq_restore(st);
     }
 }
 
@@ -628,6 +887,62 @@ extern u32 os_tick_advance1(void);
 extern u32 os_timeout_pending(void);
 extern u32 os_timer_pending(void);
 
+/* ---- 超时 / 软定时器：ISR 内联与下半部共用 --------------------------- */
+static void sched_run_timeouts(u32 now) {
+    u32 id = 0;
+
+    if (os_timeout_pending() == 0u) {
+        return;
+    }
+    while (os_timeout_pop_expired(now, &id) != 0) {
+        OsTask *t = os_task_get(id);
+#if defined(C6OS_S3_DIAG)
+        g_dbg_to_fires = g_dbg_to_fires + 1;
+        if (g_dbg_to_fires < 0xFFFFFFFFu) {
+            *(volatile u32 *)0x50001600u = g_dbg_to_fires;
+        }
+#endif
+        if (t != 0 && t->state == (u8)OS_TASK_BLOCKED) {
+            unblock(t, -2);
+        }
+    }
+}
+
+static void sched_run_timers(void) {
+    if (os_timer_pending() != 0u) {
+        os_timer_tick();
+    }
+}
+
+/* ---- 下半部：ISR 只置位，超时/软定时器在安全点执行（§6.3）----------- */
+static volatile u32 g_bh_pending[C6OS_MAX_CORES];
+
+void os_bh_raise(u32 bits) {
+    u32 core = port_core_id() & (u32)(C6OS_MAX_CORES - 1);
+    g_bh_pending[core] = g_bh_pending[core] | bits;
+}
+
+u32 os_bh_pending(void) {
+    u32 core = port_core_id() & (u32)(C6OS_MAX_CORES - 1);
+    return g_bh_pending[core];
+}
+
+void os_bh_run(void) {
+    u32 core = port_core_id() & (u32)(C6OS_MAX_CORES - 1);
+    u32 bits = g_bh_pending[core];
+
+    if (bits == 0u) {
+        return;
+    }
+    g_bh_pending[core] = 0u;
+    if ((bits & OS_BH_TIMEOUT) != 0u) {
+        sched_run_timeouts((u32)os_tick_get());
+    }
+    if ((bits & OS_BH_TIMER) != 0u) {
+        sched_run_timers();
+    }
+}
+
 void os_sched_tick(void) {
     u32 now = 0;
     u32 id = 0;
@@ -637,6 +952,26 @@ void os_sched_tick(void) {
     if (port_core_id() != 0u) {
         return;
     }
+#endif
+#if C6OS_RT_STATS
+    {
+        u32 core = port_core_id() & (u32)(C6OS_MAX_CORES - 1);
+        u32 cyc = (u32)port_cycles();
+
+        if (g_rt_on != 0u && g_rt_tick_have[core] != 0u) {
+            u32 d = cyc - g_rt_tick_prev[core];
+            g_rt_stats[OS_RT_TICK_LAST] = (u64)d;
+            rt_max(OS_RT_TICK_MAX, d);
+        }
+        g_rt_tick_prev[core] = cyc;
+        g_rt_tick_have[core] = 1u;
+    }
+#endif
+    (void)id;
+#if !defined(C6OS_S3)
+    /* S3 的 ISR 自己推进 g_c6os_ticks（port/s3/irq.c:456）；其它 port 的
+     * tick 入口就是 os_sched_tick 本身，必须在这里加一。 */
+    os_tick_advance(1u);
 #endif
     now = os_tick_advance1();
 #if defined(C6OS_S3_DIAG)
@@ -652,46 +987,61 @@ void os_sched_tick(void) {
 #endif
     }
 #endif
-    if (os_timeout_pending() != 0u) {
-        while (os_timeout_pop_expired(now, &id) != 0) {
-            OsTask *t = os_task_get(id);
-#if defined(C6OS_S3_DIAG)
-            g_dbg_to_fires = g_dbg_to_fires + 1;
-            if (g_dbg_to_fires < 0xFFFFFFFFu) {
-                *(volatile u32 *)0x50001600u = g_dbg_to_fires;
+    /* 时间片：只碰当前任务，常数操作。RUNNING 一定在队头（I2）。 */
+    {
+        u32 core = port_core_id() & (u32)(C6OS_MAX_CORES - 1);
+        OsTask *c = g_cur_arr[core];
+
+        if (c != 0 && c->state == (u8)OS_TASK_RUNNING) {
+            if (c->slice > 0u) {
+                c->slice = c->slice - 1u;
             }
-#endif
-            if (t != 0 && t->state == (u8)OS_TASK_BLOCKED) {
-                unblock(t, -2);
+            if (c->slice == 0u) {
+                u32 had_other = (c->ready_next != 0) ? 1u : 0u;
+
+                if (had_other != 0u) {
+                    rq_rotate_head(c);
+                }
+                c->slice = (u32)C6OS_TIMESLICE;
+                if (had_other != 0u) {
+                    g_need_resched[core] = 1u;
+                }
             }
         }
     }
-    if (os_timer_pending() != 0u) {
-        os_timer_tick();
-    }
+#if C6OS_TICK_SPLIT
+    os_bh_raise(OS_BH_TIMEOUT | OS_BH_TIMER);
+#else
+    sched_run_timeouts(now);
+    sched_run_timers();
+#endif
 }
 
 void *os_sched_preempt_ctx(void) {
     OsTask *t = 0;
     u32 core = port_core_id() & (u32)(C6OS_MAX_CORES - 1);
 
-    if (g_cur == 0 || g_sched_lock[core] != 0u) {
-        return g_cur != 0 ? g_cur->ctx : 0;
+    if (g_cur_arr[core] == 0 || g_sched_lock[core] != 0u) {
+        return g_cur_arr[core] != 0 ? g_cur_arr[core]->ctx : 0;
     }
-    if (g_cur->state == (u8)OS_TASK_RUNNING) {
-        make_ready(g_cur);
-    }
-    t = sched_pick(g_core);
+    /* 当前任务已在就绪队列里（I2），这里只做选择，不再重复入队。 */
+    t = sched_pick(core);
     if (t == 0) {
-        t = g_cur;
+        t = g_cur_arr[core];
     }
-    if (t != g_cur) {
-        g_cur = t;
-    }
+    if (t != g_cur_arr[core]) {
+        if (g_cur_arr[core]->state == (u8)OS_TASK_RUNNING) {
+            g_cur_arr[core]->state = (u8)OS_TASK_READY;
+        }
+        g_cur_arr[core] = t;
 #if defined(C6OS_S3_DIAG)
-    port_switch_trace(2u, t->id, (u32)(void *)t->ctx);       /* ISR 抢占切换 */
+        port_switch_trace(2u, t->id, (u32)(void *)t->ctx);       /* ISR 抢占切换 */
 #endif
-    t->state = (u8)OS_TASK_RUNNING;
+        t->state = (u8)OS_TASK_RUNNING;
+        t->slice = (u32)C6OS_TIMESLICE;
+        rt_wake_settle(t);
+        g_need_resched[core] = 0u;
+    }
     return t->ctx;
 }
 
@@ -699,7 +1049,11 @@ void os_task_start_core(u32 core) {
     u32 me = core & (u32)(C6OS_MAX_CORES - 1);
 
     while (1) {
-        OsTask *t = sched_pick(me);
+        OsTask *t = 0;
+#if C6OS_TICK_SPLIT
+        os_bh_run();
+#endif
+        t = sched_pick(me);
 #if defined(C6OS_S3_DIAG)
         if (t != 0) {
             /* §374：**调度热路径上不留任何 RTC 诊断写**。
@@ -747,6 +1101,8 @@ void os_task_start_core(u32 core) {
         port_switch_trace(1u, t->id, (u32)(void *)t->ctx);   /* 主循环切换 */
 #endif
         t->state = (u8)OS_TASK_RUNNING;
+        t->slice = (u32)C6OS_TIMESLICE;
+        rt_wake_settle(t);
         g_switch_count = g_switch_count + 1u;
         {
             u64 t0 = port_cycles();
@@ -755,12 +1111,20 @@ void os_task_start_core(u32 core) {
             port_task_ctx_check(t->ctx);
 #endif
             port_task_switch(t->ctx);
-            t->run_cycles = t->run_cycles + (port_cycles() - t0);
+            {
+                u64 t1 = port_cycles();
+                t->run_cycles = t->run_cycles + (t1 - t0);
+#if C6OS_RT_STATS
+                rt_max(OS_RT_SWITCH_MAX, (u32)(t1 - t0));
+#endif
+            }
             t->switches = t->switches + 1u;
             port_leave_task();
         }
+        /* 切回主循环时任务仍在就绪队列里（yield 已 rotate / block 已摘除），
+         * 不再重复入队；防御性把 RUNNING 改回 READY 即可。 */
         if (t->state == (u8)OS_TASK_RUNNING) {
-            make_ready(t);
+            t->state = (u8)OS_TASK_READY;
         }
         if (t->state == (u8)OS_TASK_DEAD) {
             port_task_ctx_free(t->ctx);
@@ -771,7 +1135,6 @@ void os_task_start_core(u32 core) {
         }
     }
     g_cur_arr[me] = 0;
-    g_rr_arr[me] = 0;
 }
 
 void os_task_start(void) {
@@ -799,12 +1162,16 @@ void os_task_yield(void) {
     if (g_cur == 0 || g_sched_lock[core] != 0u) {
         return;
     }
+    if (g_cur->state != (u8)OS_TASK_RUNNING) {
+        return;
+    }
 #if defined(C6OS_S3)
     if (os_task_count() <= 1u) {
         return;
     }
 #endif
-    make_ready(g_cur);
+    rq_rotate_head(g_cur);          /* 同优先级下一个拿 CPU */
+    g_cur->slice = (u32)C6OS_TIMESLICE;
     port_task_yield();
 }
 
@@ -822,16 +1189,88 @@ void os_task_yield_force(void) {
     if (g_cur == 0) {
         return;
     }
-    make_ready(g_cur);
+    if (g_cur->state != (u8)OS_TASK_RUNNING) {
+        return;
+    }
+    rq_rotate_head(g_cur);
+    g_cur->slice = (u32)C6OS_TIMESLICE;
     port_task_yield();
 }
+
+/* 安全点：对象锁已释放、中断已恢复。只在「有更高优先级就绪」时切换。 */
+static void sched_maybe_preempt(void) {
+    u32 core = port_core_id() & (u32)(C6OS_MAX_CORES - 1);
+
+    if (g_cur_arr[core] == 0 || g_need_resched[core] == 0u) {
+        return;
+    }
+    if (g_sched_lock[core] != 0u || port_in_isr() != 0u) {
+        return;
+    }
+    if (g_cur_arr[core]->state != (u8)OS_TASK_RUNNING) {
+        return;
+    }
+    g_need_resched[core] = 0u;
+    os_task_yield_force();
+}
+
+/* ---- RT 统计 API（include/c6os/rt.h）--------------------------------- */
+#if C6OS_RT_STATS
+void os_rt_reset(void) {
+    u32 i = 0;
+
+    while (i < (u32)OS_RT_N) {
+        g_rt_stats[i] = 0u;
+        i++;
+    }
+    i = 0;
+    while (i < (u32)C6OS_MAX_CORES) {
+        g_rt_irq_depth[i] = 0u;
+        g_rt_irq_t0[i] = 0u;
+        g_rt_tick_have[i] = 0u;
+        g_rt_tick_prev[i] = 0u;
+        i++;
+    }
+    g_rt_on = 1u;
+}
+
+u64 os_rt_stat(u32 which) {
+    return (which < (u32)OS_RT_N) ? g_rt_stats[which] : 0u;
+}
+
+void os_rt_enable(u32 on) {
+    g_rt_on = (on != 0u) ? 1u : 0u;
+}
+
+u32 os_rt_enabled(void) {
+    return g_rt_on;
+}
+#else
+void os_rt_reset(void) {
+}
+
+u64 os_rt_stat(u32 which) {
+    (void)which;
+    return 0u;
+}
+
+void os_rt_enable(u32 on) {
+    (void)on;
+}
+
+u32 os_rt_enabled(void) {
+    return 0u;
+}
+#endif
 
 void os_task_delay(u32 ticks) {
     if (g_cur == 0) {
         return;
     }
     /* §1076：在任务上下文里补 tick（实现放 flash，IRAM 只多一条 call0）。 */
+#if defined(C6OS_S3)
     { extern void s3_tick_consume(void); s3_tick_consume(); }
+#endif
     if (port_in_isr() != 0u) {
         os_panic("delay in ISR");
         return;
@@ -848,6 +1287,7 @@ void os_task_delay(u32 ticks) {
     if (ticks == 0xFFFFFFFFu) {
         (void)os_timeout_cancel(g_cur->id);
         g_cur->delay_left = 0u;
+        rq_remove(g_cur);
         g_cur->state = (u8)OS_TASK_BLOCKED;
         port_task_yield();
         return;
@@ -897,6 +1337,7 @@ void os_task_delay(u32 ticks) {
         return;
     }
 #endif
+    rq_remove(g_cur);
     g_cur->state = (u8)OS_TASK_BLOCKED;
     port_task_yield();
 }
@@ -904,7 +1345,10 @@ void os_task_delay(u32 ticks) {
 void os_task_exit(void) {
     if (g_cur != 0) {
         u32 id = g_cur->id;
+        u32 st = port_irq_save();
+        rq_remove(g_cur);
         g_cur->state = (u8)OS_TASK_DEAD;
+        port_irq_restore(st);
         os_task_wake_join(id);
         task_release_locks(id);
     }

@@ -17,6 +17,35 @@
 #ifndef C6OS_TIMESLICE
 #define C6OS_TIMESLICE 10
 #endif
+
+/* ---- 实时性开关（见 docs/design/rt-o1-latency.md）----------------------
+ * READY_QUEUE=1：就绪位图 + 每优先级 FIFO（O(1) 选择）。旧扫描实现已删除，
+ *               只接受 1（置 0 会编译失败）。
+ * PREEMPT_ON_UNLOCK=1：任务上下文 post 唤醒更高优先级任务后，在对象锁释放点
+ *                     立即切换（不再等下一个 tick）。S3 默认 0：切换点落在
+ *                     windowed flash 代码里，需先验证 w2c.S 的窗口溢出
+ *                     （docs/design/rt-o1-latency.md §10/R2），属于 P2。
+ * TICK_SPLIT=1：tick ISR 只做计数/时间片，超时与软定时器移到下半部。
+ * RT_STATS=1：记录 pick/switch/wake/irqoff/tick 的 max/last。 */
+#ifndef C6OS_READY_QUEUE
+#define C6OS_READY_QUEUE 1
+#endif
+#if C6OS_READY_QUEUE != 1
+#error "C6OS_READY_QUEUE=0 的旧扫描调度器已删除（见 docs/design/rt-o1-latency.md）"
+#endif
+#ifndef C6OS_PREEMPT_ON_UNLOCK
+#if defined(C6OS_S3)
+#define C6OS_PREEMPT_ON_UNLOCK 0
+#else
+#define C6OS_PREEMPT_ON_UNLOCK 1
+#endif
+#endif
+#ifndef C6OS_TICK_SPLIT
+#define C6OS_TICK_SPLIT 0
+#endif
+#ifndef C6OS_RT_STATS
+#define C6OS_RT_STATS 1
+#endif
 #ifndef C6OS_STACK_DEFAULT
 #define C6OS_STACK_DEFAULT 8192
 #endif
