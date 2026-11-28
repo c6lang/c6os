@@ -76,6 +76,7 @@ static int g_surface_cli = -1;   /* 当前上屏 surface 属于哪个客户端 *
  * 只往最后一个发，按键常常落在它不用的那个对象上被丢掉。这里把所有键盘对象
  * 都记下来，按键逐个发。 */
 static uint32_t g_kb_ids[4];
+static uint32_t g_kb_enter[4];      /* 每个 wl_keyboard 各自"已经 enter 过的 surface" */
 static unsigned g_nkb;
 static uint32_t g_surface_id;
 static int g_fd_pending = -1;
@@ -1016,6 +1017,7 @@ static int open_fb(const char *path)
  * 补一次 enter + modifiers。 */
 static void kb_focus_surface(void)
 {
+    unsigned i;
     /* 焦点要给"应用窗口"，不是"最后提交的那个 surface"：Chrome 会同时提交
      * 多个 surface（应用窗口 + 其它 WebUI 窗口），后者拿到 enter 时按键就
      * 进了没有内容的那个窗口。kiosk 应用窗口（请求过全屏的那个）优先。 */
@@ -1025,8 +1027,7 @@ static void kb_focus_surface(void)
     uint8_t b[32];
     size_t o;
 
-    if (g_keyboard_id == 0u || g_surface_id == 0u ||
-        g_kb_enter_surf == g_surface_id) {
+    if (g_nkb == 0u || g_surface_id == 0u) {
         return;
     }
     /* 先把窗口"激活"一遍：Chrome 认为窗口是前台窗口才会把键盘事件转给
@@ -1039,18 +1040,27 @@ static void kb_focus_surface(void)
             ev_configure(xs, surface_toplevel(sf));
         }
     }
-    o = 0;
-    put_u32(b, &o, ++g_serial);
-    put_u32(b, &o, g_surface_id);
-    put_array_empty(b, &o);
-    send_msg(g_keyboard_id, 1, b, o);        /* wl_keyboard.enter */
-    o = 0;
-    put_u32(b, &o, ++g_serial);
-    put_u32(b, &o, 0u);                      /* depressed */
-    put_u32(b, &o, 0u);                      /* latched */
-    put_u32(b, &o, 0u);                      /* locked */
-    put_u32(b, &o, 0u);                      /* group */
-    send_msg(g_keyboard_id, 4, b, o);        /* wl_keyboard.modifiers */
+    /* enter + modifiers 必须发给**每一个** wl_keyboard：Chrome 会 bind 两个
+     * 键盘对象（主输入 + IME/子 seat），只给最后一个发 enter 时，真正处理
+     * 输入的那个对象永远没有焦点，按键就静默丢掉。 */
+    for (i = 0u; i < g_nkb; i++) {
+        if (g_kb_enter[i] == g_surface_id) {
+            continue;
+        }
+        o = 0;
+        put_u32(b, &o, ++g_serial);
+        put_u32(b, &o, g_surface_id);
+        put_array_empty(b, &o);
+        send_msg(g_kb_ids[i], 1, b, o);      /* wl_keyboard.enter */
+        o = 0;
+        put_u32(b, &o, ++g_serial);
+        put_u32(b, &o, 0u);                  /* depressed */
+        put_u32(b, &o, 0u);                  /* latched */
+        put_u32(b, &o, 0u);                  /* locked */
+        put_u32(b, &o, 0u);                  /* group */
+        send_msg(g_kb_ids[i], 4, b, o);      /* wl_keyboard.modifiers */
+        g_kb_enter[i] = g_surface_id;
+    }
     g_kb_enter_surf = g_surface_id;
     if (getenv("C6WL_DEBUG"))
         dprintf(2, "EV kb-focus surf=%u\n", g_surface_id);

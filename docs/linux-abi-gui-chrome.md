@@ -2618,3 +2618,43 @@ g7-rc=0
 - 多块 dumb buffer / GEM handle → 名字的 `GEM_CLOSE`/`FLINK`（本后端只支持
   一块缓冲，够验收"合成器 page-flip 不撕裂"）；
 - 真正的 vsync 同步（现在由 QEMU 的 `-vga std` 面板节奏决定）。
+
+### D.32 G5 输入：enter 现在发给每个 wl_keyboard，但按键仍不进 renderer
+
+D.27 之后又找到一个**真实缺陷**并修掉：`kb_focus_surface()` 原来只给
+`g_keyboard_id`（最后 bind 的那个 wl_keyboard）发 `enter` + `modifiers`。
+Chrome 在某些启动路径下会 bind **两个** wl_keyboard 对象（主输入 + IME），
+只给最后一个发 enter 时，真正处理输入的那个对象永远没有焦点。
+
+修法：给 `g_kb_ids[]` 里**每个** wl_keyboard 分别记录"已 enter 过的 surface"
+（`g_kb_enter[]`），surface 变化时逐个发 `enter` + `modifiers`。
+
+修完后这一轮的客户端日志已经"教科书正确"：
+
+```
+wl_keyboard#3.enter(41, wl_surface#15, array[0])     ← 焦点进的是应用窗口
+wl_keyboard#3.key(35, 0, 30, 1)                     ← 按下 a
+wl_keyboard#3.key(37, 0, 30, 0)                     ← 抬起
+EV composite cli=0 surf=15                          ← 15 就是被合成上屏的应用窗口
+```
+
+**但页面仍然不变**（`KEY-a` 探针不触发、Ctrl+W / Ctrl+Shift+I 也无反应）。
+综合 D.24–D.27 与这一轮的证据，客户端侧该做到的都做到了：
+
+| 环节 | 证据 |
+| --- | --- |
+| 内核 i8042 → evdev | `[kbd] sc=1e code=001e val=1` |
+| evdev → 合成器 | `SND oid=3 op=3 n=16` |
+| 合成器 → 客户端 | `wl_keyboard#3.key(35, 0, 30, 1)` |
+| 焦点 | `wl_keyboard#3.enter(41, wl_surface#15)`，15 就是上屏窗口 |
+| keymap | 46 KB 自包含 xkb keymap 已送达 |
+
+剩下唯一没验证的环节在 Chrome 进程**内部**：`WaylandKeyboard::Key` →
+`WaylandEventSource` → `WaylandWindow::OnKeyboardEnter` 认不认这个 surface
+（`#15` 可能是 toplevel 的**子** surface 而不是 root surface，Chrome 只在
+root surface 上建立"键盘焦点窗口"）。下一位接手的排查手段建议用 ptrace
+在 `WaylandEventSource::OnKeyboardKeyEvent` 下断点，或者干脆给 Chrome 打一个
+最小补丁把 key 事件直接投给 `WaylandToplevelWindow`。
+
+（本版 Chrome 的 `wayland_keyboard.cc` / `wayland_event_source.cc` 没有 VLOG，
+`--vmodule` 拿不到任何信息，这也是为什么只能从协议侧逼近。）
