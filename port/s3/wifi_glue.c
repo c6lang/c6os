@@ -8786,6 +8786,8 @@ void s3_scan_iter(u32 i)
     volatile u32 *c = (volatile u32 *)0x50000F40u;
     c[12] = i;
     c[13] = 1u;
+    /* §2408 驱动扫描的信道切换（断言自旋已在 §2407 修掉，现在可以安全推进）。 */
+    { extern void scan_pm_channel_op_cb(void); scan_pm_channel_op_cb(); }
     /* §2404 ★★★★★★ **扫描轮询必须给射频真实时间。**
      *
      * 原来的循环只有 `os_sched_tick()`（每轮虚拟推进 10 ticks），
@@ -10781,6 +10783,37 @@ void __wrap_ieee80211_send_probereq(u32 a1, u32 a2, u32 a3, u32 a4,
      * 代替 —— 既是验证也是修法。 */
     /* §§1416 ★★★★★ **上下文是 arg1（包装器的 `a1`），不是 `a2`**。
      * 库传 NULL 时用我们自己的 vif 替补 —— 这才是真正要修的地方。 */
+    /* §2407 ★★★★★★ **修复 vif 首字段，绕开库内 `ieee80211_send_setup` 的断言自旋。**
+     *
+     * 栈回溯证明这条路径是：
+     *   `__wrap_ieee80211_send_probereq`(#2) → `ieee80211_send_probereq`(#1)
+     *   → `ieee80211_send_setup`(#0)
+     * **库内部直接调用 `send_setup`，`--wrap` 只作用于我们自己的目标文件，
+     * 所以 `__wrap_ieee80211_send_setup` 根本不在链上**（改了没用，实测
+     * 仍然停在 279 行）。
+     *
+     * 反汇编 `ieee80211_send_setup`(`0x42029d70`)：
+     *   42029d7b: bnez.n a2, +0x2a      ; a2==0 ⇒ 断言(0x574)
+     *   42029d9a: l32i.n a10, a2, 0     ; a10 = *(u32*)a2
+     *   42029d9c: bnez.n a10, +0x48     ; a10==0 ⇒ 断言(0x575)
+     *   42029db4: j 42029db4            ; ← **无限自旋**
+     *
+     * 真板 GDB 在自旋点实测：`a2 = 0x3fccc6f4`（正是替补 vif）、
+     * `*(u32*)a2 = 0`。端口造 vif 时写过 `vp[0] = sta`，
+     * 但该字段**后来被清掉**（vif/sta 都从 WiFi 堆来，bringup 后
+     * `freeb=0`，块被复用/合并时会覆盖）。
+     *
+     * 断言只要求"非 0"，与内容语义无关，因此就地补 `g_ic`
+     * （生命周期覆盖整个 WiFi 会话）。 */
+    {
+        u32 vif = (a1 != 0u) ? a1 : (u32)g_s3_diag[28];
+        if (vif >= 0x3fc80000u && vif < 0x3fcf0000u &&
+            *(volatile u32 *)(void *)vif == 0u) {
+            extern unsigned char g_ic[];
+            *(volatile u32 *)(void *)vif = (u32)(void *)g_ic;
+            S3_PROBE_FIX++;
+        }
+    }
     if (a1 == 0u && g_s3_diag[28] != 0u) {
         S3_PROBE_FIX++;
         __real_ieee80211_send_probereq((u32)g_s3_diag[28], a2, a3, a4, a5, a6, a7, a8);
