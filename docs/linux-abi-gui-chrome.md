@@ -1555,8 +1555,8 @@ c6wl 那边连 `c6wl: client connected` 都没打印 —— Chrome 根本没走�
 | G3 kiosk CDP | `check-linuxabi-g3.sh` | 绿 | host CDP 出帧 |
 | G4 c6wl 合成器 | `check-linuxabi-g4-guest.sh` | **绿** | wl_demo 红底上屏 + screendump 像素 |
 | G5-DOM | `make check-linuxabi-g5-dom` | **绿** | guest 内 Chrome 131 `--dump-dom` 输出 `<h1>hi</h1>` |
-| G5 首帧（Wayland 交互） | `make check-linuxabi-g5` | 红 | Chrome registry 往返后不再发 bind（见下） |
-| G5 首帧（截图路径） | `make check-linuxabi-g5-fb` | 红 | Chrome 停在 GPU channel，`--screenshot` 等不到帧 |
+| G5 首帧（Wayland 交互） | `make check-linuxabi-g5` | **半绿** | 首帧像素断言已过（screendump 有 465195 个纯红像素，见 D.20）；键盘输入那半待 i8042（D.21） |
+| G5 首帧（截图路径） | `make check-linuxabi-g5-fb` | **绿** | Chrome `--headless=old --screenshot` 出 PNG，g5shot 解码 + `C6FBIOFLUSH` 上屏（D.17） |
 | G6 性能 | `check-linuxabi-g5-long.sh` | 未开始 | 依赖 G5 |
 | G7 DRM/KMS | — | 未开始 | 设计见 D.8.4 |
 | G8 S3 休眠 | — | 未开始 | 设计见 D.8.5 |
