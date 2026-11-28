@@ -6219,7 +6219,31 @@ int s3_phy_rssi(void)
 __attribute__((section(".flash.text")))
 void s3_set_scan_params(void *buf)
 {
-    (void)buf;
+    /* §2403 ★★★★★★ **扫描驻留时间一直是 0 —— 这才是"扫到 0 个 AP"的直接原因。**
+     *
+     * 库自己的日志把入参原样打出来：
+     *   `ssid=?, channel=0, hidden=0, type=?, active=<0,0>, passive=0`
+     *   `home_channel_dwell_time=0`
+     *   `perform scan: ss_state=0x0, chan<0,0>, dur<0,0>`
+     * **驻留 0ms ⇒ 射频不在任何信道上停留 ⇒ 收不到信标 ⇒ AP 列表空。**
+     *
+     * 字段照 IDF `wifi_scan_config_t`（esp_wifi_types_generic.h:241-252）：
+     *   +16 active.min(u32) / +20 active.max(u32)
+     *   +24 passive(u32)    / +28 home_chan_dwell_time(u8)
+     * 与既有代码 `cfg[32..33]`=ghz_2_channels、`cfg[36..39]`=ghz_5_channels
+     * 完全吻合（那个布局已被 §1467/§690 独立验证）。
+     *
+     * 取值照 IDF 默认，也与 `scan_set_default_params` 反汇编出来的
+     * 120/360/30 一致。写在这里是**零 IRAM 成本**（本函数在 .flash.text），
+     * 放在调用点则会让 IRAM 溢出 32 字节。 */
+    if (buf != 0) {
+        volatile u8 *c = (volatile u8 *)buf;
+
+        c[16] = 120u; c[17] = 0u; c[18] = 0u; c[19] = 0u;
+        c[20] = 120u; c[21] = 0u; c[22] = 0u; c[23] = 0u;
+        c[24] = 0x68u; c[25] = 0x01u; c[26] = 0u; c[27] = 0u;
+        c[28] = 30u;
+    }
     u32 *sp;
     /* §1622 ★★★★★ 反汇编 `esp_wifi_set_scan_parameters`：它同样是**投递消息**
      * （码 102、处理函数 `wifi_set_scan_params_process`、参数在 msg+20 起
@@ -6551,6 +6575,23 @@ int s3_wifi_scan(void)
     /* §1616 ★★★★ 顺序修正：`esp_wifi_set_scan_parameters()` 必须在
      * `esp_wifi_scan_start()` **之前**调用，否则对本次扫描无效
      * （§1613 就是错放在后面 ⇒ 扫描仍按驻留 0 跑）。 */
+    /* §2403 ★★★★★★ **扫描驻留时间一直是 0 —— 这才是"扫到 0 个 AP"的直接原因。**
+     *
+     * 库自己的日志把入参原样打出来：
+     *   `ssid=?, channel=0, hidden=0, type=?, active=<0,0>, passive=0`
+     *   `home_channel_dwell_time=0`
+     *   `perform scan: ss_state=0x0, chan<0,0>, dur<0,0>`
+     * **驻留 0ms ⇒ 射频根本没在每个信道上停留 ⇒ 收不到任何信标。**
+     *
+     * 字段按 IDF `wifi_scan_config_t`（esp_wifi_types_generic.h:241-252）：
+     *   +16 active.min(u32) / +20 active.max(u32)
+     *   +24 passive(u32)    / +28 home_chan_dwell_time(u8)
+     * 与既有代码 `cfg[32..33]`=ghz_2_channels、`cfg[36..39]`=ghz_5_channels
+     * 完全吻合（该布局已被 §1467/§690 独立验证过）。
+     *
+     * 取值照 IDF 默认：active min/max = 120ms，passive = 360ms，
+     * home_dwell = 30ms（与 `scan_set_default_params` 反汇编出来的
+     * 120/360/30 一致）。 */
     { extern void s3_set_scan_params(void *buf); s3_set_scan_params(cfg); }
     /* §1834 信道锁定改在 flash 的 `s3_set_scan_params()` 里做
      * （只多两个字节赋值，IRAM 零成本；这里原来那次调用会撑爆 IRAM）。 */
@@ -8745,6 +8786,28 @@ void s3_scan_iter(u32 i)
     volatile u32 *c = (volatile u32 *)0x50000F40u;
     c[12] = i;
     c[13] = 1u;
+    /* §2404 ★★★★★★ **扫描轮询必须给射频真实时间。**
+     *
+     * 原来的循环只有 `os_sched_tick()`（每轮虚拟推进 10 ticks），
+     * 60 轮下来"虚拟时间"过了 6 秒，可**射频工作在真实时间**：
+     * 一次全信道扫描（14 信道 × 120ms ≈ 1.7s）根本还没走完，
+     * 虚拟超时就先到了 ⇒ 判定"扫到 0 个 AP"。
+     *
+     * 真板铁证：`scan_get_ap_num=0 num=0` 之后流程继续跑，
+     * 等真实时间过去，`scannum`（`0x3fcd55d2`，**注意每次构建地址会漂**）
+     * 最终变成 **1** —— 说明 AP 确实被扫到了，只是轮询得太早。
+     *
+     * `s3_real_wait_ms()` 内部每 1ms 泵一次 MAC 事件
+     * （`s3_wifi_isr_poll`），所以等待期间接收链路照常推进。
+     * 60 轮 × 25ms ≈ 1.5s，与全信道扫描时长匹配。 */
+    /* **必须是会让出的延迟，不能忙等。**
+     * `s3_real_wait_ms()` 是死循环读 ccount 的忙等，在**协作式**调度下
+     * 会把 WiFi 驱动任务彻底饿死 —— 实测给它 7.2 秒真实时间，
+     * 扫描依然一步都不推进（轮询期间 `scannum` 恒 0，
+     * 一退出循环立刻变 1，因为这时才轮到驱动任务跑）。
+     * `os_task_delay()` 会把当前任务真正阻塞掉，调度器切到
+     * WiFi 驱动任务，扫描才真正往前走。 */
+    { extern int os_task_delay(u32 ticks); (void)os_task_delay(5u); }
 
 /* §1891 ★★★★ **扫描期间也要 drain 定时器消息。**
      * 库的扫描进度（dwell / scan-timeout）全靠 `pp_post(7, msg)` 的定时器消息
