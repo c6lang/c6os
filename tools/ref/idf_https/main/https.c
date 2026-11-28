@@ -79,6 +79,43 @@ static void https_task(void *arg)
     vTaskDelete(NULL);
 }
 
+/* §2545 ★★★★★ **采样 MAC 中断事件寄存器 `0x60033C3C`。**
+ *
+ * c6LOS 侧实测：每次发送后该寄存器稳定读到 `0x00000080`（bit 7），
+ * 而且**从不清零**；IDF 在已连接状态下读到 0。
+ *
+ * 但中断使能掩码 `0x60033C38` 里 **bit7 并没有被使能**，
+ * 所以还不能断定它是"被处理的 TX-done 事件"——也可能只是状态位。
+ *
+ * 本采样器在 IDF 侧做同样的事：后台任务紧凑采样，
+ * 记录按位或、非 0 次数、低 16 位直方图，最后打印。
+ * 结果将决定 bit7 是"状态位"还是"我们这边的异常"。 */
+static volatile unsigned int s_ev_or, s_ev_nz;
+static volatile unsigned int s_ev_hist[16];
+static void ev_sampler(void *arg)
+{
+    (void)arg;
+    volatile unsigned int *evp = (volatile unsigned int *)0x60033C3C;
+    int n;
+    for (n = 0; n < 4000000; n++) {
+        unsigned int v = *evp;
+        if (v != 0u) {
+            int b;
+            s_ev_nz = s_ev_nz + 1u;
+            s_ev_or = s_ev_or | v;
+            for (b = 0; b < 16; b++) {
+                if ((v & (1u << b)) != 0u) { s_ev_hist[b] = s_ev_hist[b] + 1u; }
+            }
+        }
+    }
+    printf("[ev] or=%08x nz=%u\n", s_ev_or, s_ev_nz);
+    printf("[ev] hist:");
+    { int b; for (b = 0; b < 16; b++) { printf(" %u", (unsigned)s_ev_hist[b]); } }
+    printf("\n[ev] 0x60033C38(mask)=%08x\n",
+           *(volatile unsigned int *)0x60033C38);
+    vTaskDelete(NULL);
+}
+
 void app_main(void)
 {
     esp_err_t r = nvs_flash_init();
@@ -110,6 +147,7 @@ void app_main(void)
 
     b = xEventGroupWaitBits(s_eg, GOT_IP | FAILED, pdFALSE, pdFALSE, pdMS_TO_TICKS(30000));
     if ((b & GOT_IP) == 0) { printf("[w] 关联/取 IP 失败\n"); return; }
+    xTaskCreate(ev_sampler, "evs", 4096, NULL, 3, NULL);
     xTaskCreate(https_task, "https", 16384, NULL, 5, NULL);
     vTaskDelay(pdMS_TO_TICKS(60000));
 }
