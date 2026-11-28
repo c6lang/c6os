@@ -2636,6 +2636,7 @@ volatile u32 g_s3_clr35128    = 0u;         /* §2515: 清 0x60035128 的次数 
 volatile u32 g_s3_dwell_fix   = 0u;         /* §2520: 补 active_min 的次数 */
 volatile u32 g_s3_scan_force_rc = 0xFFFFFFFFu; /* §2522: 强制扫描的返回值 */
 volatile u32 g_s3_yield_n     = 0u;         /* §2525: 扫描后让出的次数 */
+volatile u32 g_s3_poll_rc     = 0xFFFFFFFFu; /* §2526: 扫描轮询结果 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -6687,6 +6688,31 @@ void s3_scan_yield(void)
 }
 #endif
 
+#ifdef S3_SCAN_POLL
+/* §2526 ★★★★★ **事件驱动：让出 → 查库状态 → 到位就继续。**
+ *
+ * §2525 证明让出之后库的异步链确实会跑（`scannum` 从 1 变 0，
+ * 说明库自己清掉了结果表），但固定让 1 秒不够它走完一轮扫描
+ * （`scan end` 出现 0 次）。
+ *
+ * 这里改成**轮询**：每次让出 5 tick，然后查一次 `scannum`，
+ * 一旦 > 0 就认为库真的建出了 AP 记录并立刻返回；
+ * 最多等 60 轮（约 3 秒）。返回值为用掉的轮数，
+ * 这样"有没有等到"和"等了多久"都能直接从真板读到。 */
+__attribute__((section(".flash.text"), noinline))
+u32 s3_scan_poll(void)
+{
+    extern int os_task_delay(u32 ticks);
+    extern unsigned short scannum;
+    u32 k;
+    for (k = 0u; k < 60u; k++) {
+        os_task_delay(5u);
+        if (scannum > 1u) { return k + 1u; }
+    }
+    return 100u + scannum;   /* 没等到：100 + 最后的 scannum */
+}
+#endif
+
 #ifdef S3_SCAN_FORCE
 /* §2522 ★★★★★ **直接调用库的扫描处理函数启动一次扫描。**
  *
@@ -7310,7 +7336,12 @@ int s3_wifi_scan(void)
      * 这里在扫描启动之后让出若干次，让 ppTask 与定时器真正推进，
      * 然后再读结果。判据很干净：让出之后 `scannum` 若 > 1，
      * 就证明"运行模型"才是缺的那一环。 */
+#ifdef S3_SCAN_POLL
+    { extern u32 s3_scan_poll(void); extern volatile u32 g_s3_poll_rc;
+      g_s3_poll_rc = s3_scan_poll(); }
+#else
     { extern void s3_scan_yield(void); s3_scan_yield(); }
+#endif
 #endif
     /* §1613 ★★★★★ 库日志实测：
      *   `Reset scan defaults in ms : min,max,passive,chan_dwell :(0,0,0,0)`
