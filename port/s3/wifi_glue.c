@@ -1844,6 +1844,16 @@ void s3_real_wait_ms(u32 ms)
              * 一次 tick 都不推 ⇒ WiFi auth/assoc 超时永不触发。
              * 这里在任务上下文(WOE=1)里推，与 s3_scan_iter 一致。 */
             { extern void os_sched_tick(void); os_sched_tick(); }
+            /* §2421 ★★★★★★ **每 1ms 泵一次 WiFi 库的 ETS 定时器。**
+             * WiFi 状态机（auth/assoc 的超时与重发）靠库自己的 ETS 定时器
+             * 回调推进，入口是 s3_ets_timer_dispatch() + s3_timer_sweep()。
+             * 端口只在 s3_scan_iter 和 S3_AUTH_PUSH2 的等待循环里泵过它们，
+             * 关联等待(s3_wifi_wait_connected)这条路上一次都没泵 ⇒
+             * 状态机停在 AUTH 不动、一个 auth 帧都不发。 */
+            { extern void s3_ets_timer_dispatch(void);
+              extern void s3_timer_sweep(void);
+              s3_ets_timer_dispatch();
+              s3_timer_sweep(); }
         }
     }
 }
@@ -3323,6 +3333,7 @@ int s3_seed_bss_list(void)
     if (*pTail == 0u) *pTail = (u32)pHead;   /* 空表：尾 = &head */
     *(volatile u32 *)(void *)(*pTail) = (u32)rec;
     *pTail = (u32)rec;
+
     /* §2179 ★★★★★ **原来这里是硬编码 `0x3fcd5B06`，地址是错的。**
      *
      * `scan_get_apnum()`(0x42031260) 反汇编只有两条有效指令：
