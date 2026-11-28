@@ -2653,6 +2653,9 @@ volatile u32 g_s3_scan_force_rc = 0xFFFFFFFFu; /* §2522: 强制扫描的返回�
 volatile u32 g_s3_yield_n     = 0u;         /* §2525: 扫描后让出的次数 */
 volatile u32 g_s3_poll_rc     = 0xFFFFFFFFu; /* §2526: 扫描轮询结果 */
 volatile u32 g_s3_conn_yield  = 0u;         /* §2536: connect 后让出次数 */
+volatile u32 g_s3_txq_nz      = 0u;         /* §2538: TXQ 非 0 采样数 */
+volatile u32 g_s3_txq_z       = 0u;         /* §2538: TXQ 为 0 采样数 */
+volatile u32 g_s3_txq_fl      = 0u;         /* §2538: TXQ 非0→0 次数 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -9038,6 +9041,31 @@ void s3_timer_sweep(void)
 #endif
                         g_s3_ppdu_ret = (u32)hal_mac_tx_set_ppdu((void *)st, 0u);
                         g_s3_ppdu_q = *(volatile u32 *)(void *)0x60033d00u;
+#ifdef S3_TXQ_SAMPLE
+                        /* §2538 ★★★★★ **发送瞬间紧凑采样 TXQ 寄存器。**
+                         *
+                         * 已知：IDF 在发送完成后 `0x60033D00` 会回到 0，
+                         * 而我们的长期停在 `0xC0…`（valid 位一直置着）。
+                         * 但两者采样时机不同（§2533 的告诫），
+                         * 所以这里在 `hal_mac_tx_set_ppdu` **紧后面**
+                         * 紧凑采样 256 次，统计：
+                         *   g_s3_txq_nz = 非 0 的次数
+                         *   g_s3_txq_z  = 为 0 的次数
+                         *   g_s3_txq_fl = 从非 0 变 0 的次数（= MAC 消费了）
+                         * 若 fl 恒为 0，说明 MAC 从未清理这个条目。 */
+                        {
+                            extern volatile u32 g_s3_txq_nz, g_s3_txq_z, g_s3_txq_fl;
+                            volatile u32 *tq = (volatile u32 *)(void *)0x60033d00u;
+                            u32 kk, prev = *tq;
+                            for (kk = 0u; kk < 256u; kk++) {
+                                u32 v = *tq;
+                                if (v != 0u) { g_s3_txq_nz = g_s3_txq_nz + 1u; }
+                                else { g_s3_txq_z = g_s3_txq_z + 1u; }
+                                if (prev != 0u && v == 0u) { g_s3_txq_fl = g_s3_txq_fl + 1u; }
+                                prev = v;
+                            }
+                        }
+#endif
                     }
                 }
 #endif
