@@ -177,6 +177,19 @@ void port_phys_ref(u64 pa)
 }
 
 /* 计数归零才真正回 free list；对未分配/保留帧幂等（防 double free）。 */
+/* 把一帧"钉住"：引用计数拉满，之后无论多少次映射/解除映射都不会归零释放。
+ * 给 initramfs 这类常驻内存、但 PMM 里引用计数是 0 的页用（ELF 装载器把只读段
+ * 直接共享映射出去时必须钉住，否则进程退出时 munmap 会把它还给 free list）。 */
+void port_phys_pin(u64 pa)
+{
+    u64 f = pa >> 12;
+
+    if (g_ref == (u8 *)0 || f >= g_ref_bytes || f < 4ull || bmp_get(f) == 0) {
+        return;
+    }
+    g_ref[f] = 255u;
+}
+
 void port_phys_put(u64 pa)
 {
     u64 f = pa >> 12;
@@ -828,6 +841,78 @@ static void unmap_leaf_(u64 as, u64 va)
  * 以前 /proc/<pid>/status 的 VmRSS 直接拿 VmSize 顶替，Chrome 这种保留了几百
  * GB 虚拟地址的进程会报出天文数字，量不了内存。这里走一遍 4 级页表：
  * PML4 → PDPT → PD → PT，只数 present 且 U/S=1 的 4K 页（大页按 2 MB/1 GB 折算）。 */
+/* 查一个用户地址当前挂到哪个物理页，以及它是不是可写（G6 的文件页 COW 用）。
+ * 返回 1 = present，0 = 没挂。 */
+int port_as_translate(u64 as, u64 va, u64 *out_pa, u32 *out_writable)
+{
+    u64 *pml4;
+    u64 *pdpt;
+    u64 *pd;
+    u64 *pt;
+    u64 e;
+
+    if (as == 0ull) {
+        return 0;
+    }
+    pml4 = (u64 *)port_phys_map(as & ~0xfffull);
+    if (pml4 == (u64 *)0) {
+        return 0;
+    }
+    e = pml4[(va >> 39) & 511ull];
+    if ((e & 1ull) == 0ull) {
+        return 0;
+    }
+    pdpt = (u64 *)port_phys_map(e & 0x000ffffffffff000ull);
+    if (pdpt == (u64 *)0) {
+        return 0;
+    }
+    e = pdpt[(va >> 30) & 511ull];
+    if ((e & 1ull) == 0ull) {
+        return 0;
+    }
+    if ((e & 0x80ull) != 0ull) {                 /* 1 GB 大页 */
+        if (out_pa != (u64 *)0) {
+            *out_pa = (e & 0x000fffffc0000000ull) | (va & 0x3fffffffull);
+        }
+        if (out_writable != (u32 *)0) {
+            *out_writable = (u32)((e >> 1) & 1ull);
+        }
+        return 1;
+    }
+    pd = (u64 *)port_phys_map(e & 0x000ffffffffff000ull);
+    if (pd == (u64 *)0) {
+        return 0;
+    }
+    e = pd[(va >> 21) & 511ull];
+    if ((e & 1ull) == 0ull) {
+        return 0;
+    }
+    if ((e & 0x80ull) != 0ull) {                 /* 2 MB 大页 */
+        if (out_pa != (u64 *)0) {
+            *out_pa = (e & 0x000fffffffe00000ull) | (va & 0x1fffffull);
+        }
+        if (out_writable != (u32 *)0) {
+            *out_writable = (u32)((e >> 1) & 1ull);
+        }
+        return 1;
+    }
+    pt = (u64 *)port_phys_map(e & 0x000ffffffffff000ull);
+    if (pt == (u64 *)0) {
+        return 0;
+    }
+    e = pt[(va >> 12) & 511ull];
+    if ((e & 1ull) == 0ull) {
+        return 0;
+    }
+    if (out_pa != (u64 *)0) {
+        *out_pa = e & 0x000ffffffffff000ull;
+    }
+    if (out_writable != (u32 *)0) {
+        *out_writable = (u32)((e >> 1) & 1ull);
+    }
+    return 1;
+}
+
 u64 port_as_present_pages(u64 as)
 {
     u64 *pml4;

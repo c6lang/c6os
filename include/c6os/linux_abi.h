@@ -429,6 +429,7 @@ u64 lx_elf_image_size(u64 img_pa, u64 max_bytes);
 
 /* L2/L4：装载一个 ELF64 映像到 as。ET_EXEC 忽略 base（vaddr 即绝对地址），
  * ET_DYN（PIE / ld.so）所有地址加 base。 */
+u64 lx_elf_image(u32 node, u64 pa, u64 size);
 int lx_elf_load(u64 as, u64 img_pa, u64 img_size, u64 base,
                 u64 *o_entry, u64 *o_phdr, u64 *o_phnum, u64 *o_phentsize,
                 u64 *o_brk_end);
@@ -484,8 +485,12 @@ u64  lx_fs_linkat(u64 olddirfd, u64 oldpath, u64 newdirfd, u64 newpath);
 u64  lx_fs_mknodat(u64 dirfd, u64 upath, u64 mode, u64 dev);
 u64  lx_fs_write(u64 fd, u64 ubuf, u64 len);
 u64  lx_fs_getdents64(u64 fd, u64 ubuf, u64 len);
+int  lx_vma_cow(u64 as, u64 va);
+void lx_fmap_note(u64 shared_pages, u64 total_pages);
+
 u64  lx_fs_fd_size(u64 fd);
 const char *lx_fs_fd_path(u64 fd);
+u64 lx_fs_fd_node(u64 fd);
 u64  lx_fs_pread(u64 fd, u64 ubuf, u64 len, u64 off);
 u64  lx_fs_pwrite(u64 fd, u64 ubuf, u64 len, u64 off);
 u64  lx_fs_preadv(u64 fd, u64 uiov, u64 cnt, u64 off);
