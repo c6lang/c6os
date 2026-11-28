@@ -1542,3 +1542,101 @@ c6wl 那边连 `c6wl: client connected` 都没打印 —— Chrome 根本没走�
 下一步（给下一次继续的人）：在 Chrome 侧用 `--v=2` + `strace` 等价物定位
 "主线程等对象 8 时，谁应该写它"；或先把 `--no-zygote --in-process-gpu` 之外的
 `--single-process` 关掉再比一次（pid=9 那条链就是 fork 出来的子进程）。
+
+### D.8 G 线现状矩阵与 G5/G6/G7/G8 设计
+
+#### D.8.1 现状矩阵（本轮结束）
+
+| 关卡 | 验收命令 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| G0 底座 | `make x86-chrome-run` / `check-linuxabi-g0-rootfs` | 绿 | guest 内 `chromium --version` |
+| G1 headless | `check-linuxabi-g1-chrome.sh` | 绿 | 进程/线程/futex/信号 ABI |
+| G2 fb0/evdev | `check-linuxabi-g2.sh` | 绿 | `/dev/fb0` + `/dev/input/event0` |
+| G3 kiosk CDP | `check-linuxabi-g3.sh` | 绿 | host CDP 出帧 |
+| G4 c6wl 合成器 | `check-linuxabi-g4-guest.sh` | **绿** | wl_demo 红底上屏 + screendump 像素 |
+| G5-DOM | `make check-linuxabi-g5-dom` | **绿** | guest 内 Chrome 131 `--dump-dom` 输出 `<h1>hi</h1>` |
+| G5 首帧（Wayland 交互） | `make check-linuxabi-g5` | 红 | Chrome registry 往返后不再发 bind（见下） |
+| G5 首帧（截图路径） | `make check-linuxabi-g5-fb` | 红 | Chrome 停在 GPU channel，`--screenshot` 等不到帧 |
+| G6 性能 | `check-linuxabi-g5-long.sh` | 未开始 | 依赖 G5 |
+| G7 DRM/KMS | — | 未开始 | 设计见 D.8.4 |
+| G8 S3 休眠 | — | 未开始 | 设计见 D.8.5 |
+
+#### D.8.2 G5 剩余阻塞的唯一根因：GPU channel 起不来
+
+两条路（Wayland 交互 / `--screenshot`）都卡在同一个地方，证据链：
+
+1. Chrome 日志停在
+   `WARNING:viz_main_impl.cc(85) VizNullHypothesis is disabled` 紧跟
+   `ERROR:command_buffer_proxy_impl.cc(131) ContextResult::kTransientFailure:
+   Failed to send GpuControl.CreateCommandBuffer`；
+2. 之后**再也没有** GL/EGL 日志；用临时的 `.so` open 跟踪确认 Chrome 的 GPU
+   线程**从未尝试** `dlopen` `libEGL.so` / `libGLESv2.so` /
+   `libvk_swiftshader.so`（所以不是我们的动态加载器问题，也不是
+   chromium-swiftshader 缺失——那个已经装进 rootfs，G5-DOM 就是靠它跑通的）；
+3. 没有致命信号、没有内核异常；系统仍在正常调度（看门狗不触发）——即 GPU
+   线程**正常退出**或挂在用户态等待，browser 在等一个永远不会来的帧。
+
+因此下一步（尚未完成）应该按这个顺序排查：
+
+- 给 GPU 线程的创建路径加可观测性：跑
+  `--enable-logging=stderr --v=1 --vmodule=gpu_channel*=3,gpu_init*=3,thread*=2`
+  （注意本环境下 Chrome 日志在 dbus 之后会突然安静，改用 `--log-file` 落盘 +
+  guest 里 `tail` 取回，或者先修掉 Chrome stderr 被 crashpad 接管的问题）；
+- 如果确认 `GpuInit` 在 `InitializeGLNoExtensionsOneOff` 之前就返回 false，重点
+  查 `--disable-gpu` 下 Chrome 选择的 software-GL 路径（`gpu/ipc/service/
+  gpu_init.cc` 的 `kGLImplementationDisabled` 分支）以及 viz 的
+  `GpuServiceImpl` 是否被要求出帧；
+- 若需要 GL 真正初始化，guest 侧已具备条件：SwANGLE + `chromium-swiftshader`
+  的 ICD 都在 rootfs 里，`--headless=old --dump-dom` 能跑通证明 V8/layout 链路
+  完全正常，缺的只是 viz/合成器的 GPU 通道。
+
+#### D.8.3 G5 的首帧上屏设计（截图路径，已实现脚手架）
+
+`tests/g5shot.c` + `tools/check-linuxabi-g5-fb.sh` 已经就绪：
+
+1. guest 里 shell 直接跑
+   `chromium --headless=old --screenshot=/tmp/g5shot.png <红色测试页>`；
+2. `/usr/bin/g5shot /tmp/g5shot.png` 解 PNG（zlib inflate + filter 0..4）并按
+   fb 分辨率最近邻缩放写 `/dev/fb0`（支持 32/24/16bpp）；
+3. 验收脚本等 `g5fb-done` 后 QEMU screendump，用 `ppm_check.py` 断言红色测试页
+   占比 ≥ 35%。
+
+只要 D.8.2 的 GPU channel 修好，这条验收就会自然转绿；之后再回到
+`--ozone-platform=wayland` 的交互路径（c6wl 侧已确认能 accept、能收发
+get_registry/sync，字符串编码也已按协议修正）。
+
+#### D.8.4 G7（DRM/KMS）设计要点
+
+目标：把 c6wl 的输出从 `/dev/fb0` 换成 DRM/KMS，走 page flip。
+
+- udev/DRM 设备节点：`/dev/dri/card0`，`DRM_IOCTL_MODE_GETRESOURCES` /
+  `GETCONNECTOR` / `GETENCODER` / `CREATE_DUMB` / `MAP_DUMB` / `ADDFB` /
+  `PAGE_FLIP`；内核侧只需实现 `ioctl` 直通（VirtIO-GPU 或 VBE 后端）；
+- 现行 c6wl 已有 `open_fb()`/canvas 抽象，替换为 `backend_drm.c`：dumb buffer
+  双缓冲 + page flip 回调驱动下一帧；
+- 验收：`check-linuxabi-g7.sh` 用 `modetest`/自写 probe 断言 page flip 计数递增
+  + screendump 与 dumb buffer 内容一致。
+
+#### D.8.5 G8（S3 休眠）设计要点
+
+- 入口：guest 内 `echo mem > /sys/power/state`（需补 `/sys/power/state` 节点）；
+- 内核侧：冻结用户态（现有 STOP 状态机可复用）→ 保存设备状态（VBE/fb、串口、
+  定时器）→ `hlt` 等待唤醒源（QEMU 的 RTC alarm 或串口字符）；
+- 唤醒后：恢复时钟基准（TSC 标定值仍在）、重放 fb 内容、把冻结的进程置回
+  READY；
+- 验收：`check-linuxabi-g8.sh` 记录 S3 前后 `chrome` 的 pid 不变、fb 内容一致、
+  时间戳连续（允许 ±1 tick）。
+
+#### D.8.6 本轮顺带修掉的 ABI/内核问题（都影响 G 线）
+
+- `kill(SIGKILL)` 以前杀调用者（`lx_sig_send_one` 直接对 `cur_()` 退出）；
+- 协作式内核里 ring0 的\"阻塞\"不能直接返回（`resched_` 现在 `port_idle()` 睡到
+  下一个 tick），否则 accept/poll 的 while 循环会空转把整机拖死；
+- `lx_unix_accept/read/write/sendmsg/recvmsg` 在 `lx_proc_block()` 期间持有的
+  `UnixSock*` 会因 `g_unix` 扩容而悬空，全部改成按 id 重新解析；
+- backlog 里的 server end 补引用（refs=1），accept 成功后转交；
+- SCM_RIGHTS 的引用只加在接收侧（发送侧再加就双份，对端永远等不到 EOF）；
+- Wayland string 长度不含 NUL：c6wl `put_str`/`r_str` 与 wl_demo 同步修正；
+- `MAP_SHARED|MAP_ANONYMOUS` 跨 fork 共享（PTE_SHARED 不参与 COW）；
+- VFS 文件 `MAP_SHARED` 用**路径键**的连续物理页页缓存（slot 键会让不同进程
+  各拿一份）。
