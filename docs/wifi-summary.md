@@ -205,3 +205,39 @@ MAC 事件会来了、库会处理了、认证帧能收到并交给库了。**
 | `regs-c6los.txt` | c6LOS 同区寄存器 |
 | `regs-idf-txq.txt` | IDF 的 TXQ/PLCP 寄存器区 |
 | `regs-idf-phy.txt` / `regs-c6los-phy.txt` | PHY 区（IDF 那份因 modem sleep 不可信，见 §2204） |
+
+
+---
+
+## 八、另一条线：c6OS 实时性重构（用户第 130 轮后要求）
+
+**背景**：用户问"其它操作系统为什么可以跑这个 WiFi 库""c6OS 的实时性不是废了"。
+
+**答案**：IDF/FreeRTOS 有完整可用的窗口上下文切换；c6OS 因为
+`S3_NO_PREEMPT=1` 退化成**协作式调度**（只在 sem/queue/delay 上切换），
+定时器抢占不可用。
+
+**已推进的**（详见 `docs/xtensa-preempt-refactor.md`，809 行）：
+
+| 指标 | 起点 | 现在 |
+|---|---|---|
+| 抢占运行时日志 | 66 行（PHY 阶段就崩） | **297 行** |
+| 内核 `tick` | 0 | **36** |
+| 任务切换 | 不可用 | **`[tks] n=2 10101 20202`（真的在切换）** |
+
+**6 个已定位的缺陷**：
+
+1. ★ **`S3_SPILL_ALL` 查 `PS.EXCM`(bit4)、置位就跳过整个 spill**
+   —— 而中断里 EXCM 恒为 1 ⇒ **spill 从来没执行过**（决定性根因）
+2. `_win_ovf12` 帧链断时算出 `-48`（已加兜底）
+3. 链校验门：帧链不完整就跳过这一 tick 的抢占（不崩）
+4. 栈区下界收紧到 `0x3FCB0000`
+5. `rfe` 只从 `PS.OWB` 恢复 `WINDOWBASE`，**不碰 `WINDOWSTART`**
+6. **目标帧里的 EPC 本身是正确的**（`0x40379b21`），
+   是恢复过程中被冲成垃圾 —— 已用 RTC 取证确认
+
+**剩余**：`wsr windowstart` 在切换路径上本身会触发窗口异常
+（`EPC1=0xfffffff0`），需要改用 `rotw` 定位到目标 WB 后再设单比特，
+或干脆不碰 WS、靠 `rfe` 后的首次 `retw` 走欠载恢复。
+
+**稳定基线**：`S3_NO_PREEMPT=1` → 1267 行、`m f auth`=0，工作区干净。
