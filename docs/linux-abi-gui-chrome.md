@@ -1746,3 +1746,26 @@ IRQ 在系统调用执行到一半时切走，VMA 链、页表、fd 表这些"�
 调试脚手架（都保留在仓库里）：`g5shot --dump` / `--dump-periodic`（私有 syscall
 0x2c6）、看门狗与 dump 里的线程名、`[fm]` 文件 mmap 跟踪、`[um]` 页表 unmap 跟踪、
 `[ux]` AF_UNIX 对象表。
+
+### D.11 两条出图路径的当前卡点（本轮收尾）
+
+**A. `--screenshot`（headless=old，单进程）**：GPU 栈全活（见 D.10），但
+`--screenshot` 永不落盘。60 秒周期 dump 显示：一个
+`Chrome_InProcRe`（in-process renderer）线程**常驻 RUN**，其余 40 多个线程
+全部阻塞在 futex/poll；它的 64 条系统调用环是
+`clock_gettime ×11, futex, clock_gettime…, lseek, read` 的稳定循环
+（`0xe4 0xe4 … 0xca … 0x08 0x00`）——是 Chrome 自己的忙等，不是内核缺
+syscall，也不是调度 starvation（推迟抢占已在 syscall 出口补上）。
+
+**B. `--ozone-platform=wayland`（g5spawn）**：把 `--in-process-gpu
+--no-zygote` 去掉之后 Chrome 能连上 c6wl 并发出
+`get_registry(op=1)` + `sync(op=0)`，随后**不再发 bind**；c6wl 侧
+`SND`/`REQ` 都由 `C6WL_DEBUG` 打出来了，可以直接对照"回包有没有写出去"。
+同一份代码不同轮次表现不同（有一轮 Chrome 连都没连上），说明启动路径仍有
+不确定性，需要按"回包是否送达 + Chrome 是否处理"两段来分段定位。
+
+排查用的脚手架（保留）：
+- `C6WL_DEBUG=1` → c6wl 打 `REQ oid/op` 与 `SND oid/op/n`；
+- 私有 syscall `0x2c6`：`g5shot --dump` / `--dump-periodic`；
+- dump 里的 `l64`（64 条 syscall 环）+ 线程名 + `fkey/fdl` 阻塞点；
+- `[fm]` 文件 mmap、`[um]` 页表 unmap、`[ux]` AF_UNIX 对象表。

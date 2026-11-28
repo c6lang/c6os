@@ -825,7 +825,7 @@ void lx_syscall_do(LxRegs *r)
         LxProc *scp = lx_cur_proc();
 
         if (scp != (LxProc *)0) {
-            scp->sc_ring[scp->sc_pos & 15u] = (u32)nr;
+            scp->sc_ring[scp->sc_pos & 63u] = (u32)nr;
             scp->sc_pos++;
         }
     }
