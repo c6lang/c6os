@@ -382,6 +382,10 @@ static u64 g_fmap_pages;
  * 会在截图路径上 SIGSEGV（详见 docs D.38/D.39），而 g6bench 的自检需要
  * 打开它才能真正测到"共享 + COW"。*/
 static u32 g_fmap_pathkey;
+/* 缓存 8 路探测仍满时只能丢弃这一页（等价于"没共享成"）。Chrome 一次要
+ * 映射 ~50 万页，而表只有 65536 槽 —— 这个计数器是判断"共享为什么没效果"
+ * 的直接证据。 */
+static u64 g_fmap_drop;
 static u64 g_fmap_shared;
 static u64 g_fmap_ro_maps;
 
@@ -471,6 +475,7 @@ static void fmap_cache_put_(const char *path, u64 off, u64 pa)
             return;
         }
     }
+    g_fmap_drop++;
 }
 
 /* 文件被写/截断之后必须整片失效：缓存键是 (路径, 页偏移)，内容换了键不变，
@@ -2385,6 +2390,10 @@ void lx_syscall_do(LxRegs *r)
             ((u64 *)a0)[2] = g_fmap_ro_maps;
             r->rax = 0ull;
         }
+        return;
+
+    case 0x2cbull:                     /* 私有：共享缓存因满丢弃的页数 */
+        r->rax = g_fmap_drop;
         return;
 
     case 0x2caull:                     /* 私有：跨 open 共享文件页开关 */

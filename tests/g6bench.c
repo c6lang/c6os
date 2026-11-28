@@ -480,6 +480,67 @@ static unsigned fmap_share_stress(void)
         close(fd);
     }
 
+    /* ---- bit5：fork 之后 execve，新进程重新映射同一文件（Chrome 子进程形态） ---- */
+    c = fork();
+    if (c == 0) {
+        execl("/usr/bin/g6bench", "g6bench", "--fmap-exec", path, (char *)0);
+        _exit(127);
+    }
+    if (c > 0) {
+        (void)waitpid(c, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            bad |= 32u;
+            printf("g6-fmap-exec=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        }
+    }
+
+    /* ---- bit6：rename 覆盖之后必须看到新文件的内容（写路径不走 write） ---- */
+    {
+        const char *tmp = "/tmp/g6strs.new";
+        int tfd = open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
+
+        if (tfd >= 0) {
+            for (i = 0; i < sz; i++) {
+                buf[i] = fmap_pat_(1, i);
+            }
+            (void)!write(tfd, buf, (size_t)sz);
+            close(tfd);
+            if (rename(tmp, path) == 0) {
+                c = fork();
+                if (c == 0) {
+                    unsigned char *m;
+                    int f = open(path, O_RDONLY);
+
+                    if (f < 0) { _exit(80); }
+                    m = mmap(0, (size_t)sz, PROT_READ, MAP_PRIVATE, f, 0);
+                    if (m == MAP_FAILED) { _exit(81); }
+                    for (i = 0; i < sz; i++) {
+                        if (m[i] != fmap_pat_(1, i)) { _exit(82); }
+                    }
+                    _exit(0);
+                }
+                if (c > 0) {
+                    (void)waitpid(c, &st, 0);
+                    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                        bad |= 64u;
+                        printf("g6-fmap-rename=%d\n",
+                               WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+                    }
+                }
+                /* 内容现在是 PAT_B，后面 bit4 的期望也要跟着换 —— 直接把
+                 * bit4 挪到 rename 之前，这里补一个 PAT_B 的重写还原。 */
+                for (i = 0; i < sz; i++) {
+                    buf[i] = fmap_pat_(0, i);
+                }
+                tfd = open(path, O_RDWR | O_TRUNC);
+                if (tfd >= 0) {
+                    (void)!write(tfd, buf, (size_t)sz);
+                    close(tfd);
+                }
+            }
+        }
+    }
+
     /* ---- bit4：文件被重写后再映射，必须看到新内容（缓存不能返回旧页） ---- */
     for (i = 0; i < sz; i++) {
         buf[i] = fmap_pat_(1, i);
@@ -516,8 +577,42 @@ static unsigned fmap_share_stress(void)
     return bad;
 }
 
-int main(void)
+/* exec 形态的子进程入口：Chrome 的渲染/GPU 子进程都是 fork 之后 execve
+ * 出来的，它们的地址空间是"新建 + 重新映射"，和自检里"父进程里 fork 出来直接
+ * mmap"不是一条路径。用自己再 exec 一次来测这条路径（argv[1] 是暗号）。 */
+static int fmap_exec_child(const char *path)
 {
+    unsigned char *m;
+    int f;
+
+    if (path == (const char *)0) {
+        return 2;
+    }
+    f = open(path, O_RDONLY);
+    if (f < 0) {
+        return 2;
+    }
+    m = mmap(0, 32768, PROT_READ, MAP_PRIVATE, f, 0);
+    if (m == MAP_FAILED) {
+        return 3;
+    }
+    {
+        int i;
+
+        for (i = 0; i < 32768; i++) {
+            if (m[i] != fmap_pat_(0, i)) {
+                return 5;
+            }
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 2 && strcmp(argv[1], "--fmap-exec") == 0) {
+        return fmap_exec_child(argv[2]);
+    }
     /* 私有系统调用 0x2c8：读文件 mmap 页计数器（低 64 位命中、高 64 位总数
      * 放在用户给的 u64[2] 里）。内核没实现时返回负值，这里按 0/0 打。 */
     unsigned long long zc[3];
@@ -535,6 +630,8 @@ int main(void)
     (void)syscall(0x2ca, 1, 0, 0, 0, 0, 0);
     (void)fmap_share_check();
     (void)fmap_share_stress();
+    /* 自检跑完把共享关掉再起 Chrome：共享 + 惰性页还没做，Chrome 用默认
+     * 那条路（D.40.4 记了打开后的实测）。 */
     (void)syscall(0x2ca, 0, 0, 0, 0, 0, 0);
 
     /* 1) dump-dom：冷启动到 DOM 打印完 */
@@ -590,6 +687,8 @@ int main(void)
     if (syscall(0x2c8, zc, 0, 0, 0, 0, 0) == 0) {
         printf("g6-zerocopy-hit=%llu/%llu\n", zc[0], zc[1]);
         printf("g6-ro-maps=%llu\n", zc[2]);
+        printf("g6-fmap-cache-drop=%llu\n", (unsigned long long)syscall(0x2cb,
+               0, 0, 0, 0, 0, 0));
     } else {
         printf("g6-zerocopy-hit=0/0\n");
     }

@@ -3082,3 +3082,92 @@ g6-rss-max-kb=1899176  g6-zerocopy-hit=854/496962  g6-tcp-max=512
 2. 复现之后修内核，再把 `0x2ca` 默认打开；
 3. 打开之后才有意义去谈 `rss ≤ 1.5GB` 和 `zerocopy ≥ 90%`（现在共享没开，
    这两个数字必然还是 1.9GB / 0.17%）。
+
+### D.40 bug 3（rename/unlink/truncate 不失效）—— 这条才是 Chrome 崩的真正原因
+
+D.39 之后自检 5 条全绿，但 Chrome 打开共享仍崩。这一轮给自检补了第 6 条，
+一次就抓到：**`rename()` 覆盖文件之后，缓存还在发旧页**。
+
+#### D.40.1 自检第 6 条：`g6-fmap-rename`
+
+流程：写一个临时文件（内容 B）→ `rename(tmp, path)` 覆盖 → 子进程 `mmap` 校验。
+第一次跑就是红的：
+
+```
+g6-fmap-share=ok
+g6-fmap-loop=0
+g6-fmap-rename=82          ← 子进程读到的是旧内容（A），不是 B
+g6-fmap-stress=0x40
+```
+
+原因是缓存只挂在"写"这一条路上（D.39.3 的 `lx_fs_write` 钩子），而
+**rename/unlink/truncate 都不经过 write**。Chrome 恰恰重度使用这个模式：
+`ImportantFileWriter`（Local State / Preferences / LevelDB MANIFEST）、
+LevelDB 的 `.log → .ldb` 都是"写临时文件 + rename"，这些文件随后会被 mmap，
+读到上一版内容就是"指针字段是垃圾"——正好解释 D.38.2 那个
+`cr2=0x0`、`rip` 固定、两个子进程同时 SIGSEGV 的形态。
+
+#### D.40.2 修法：四条路径统一失效
+
+`linux/fs.c` 里 `lx_fs_write`（已有）、`lx_fs_renameat`（from/to 两个路径）、
+`lx_fs_unlinkat`、`lx_fs_truncate`、`lx_fs_ftruncate` 全部调
+`lx_fmap_invalidate(path)`。失效是整路径的：把一个文件的缓存页全丢掉
+（`port_phys_free_pages` 还掉缓存那一份引用）。
+
+修完：
+
+```
+g6-fmap-share=ok  g6-fmap-loop=0  g6-fmap-stress=0x0
+```
+
+6 条子检查（loop / COW / mprotect-COW / 文件内容 / exec / rename）+ 重写检查全过，
+**而且是在共享打开的状态下**。
+
+#### D.40.3 打开共享跑 Chrome：第一次不再崩
+
+把开关（`0x2ca`）对 Chrome 也打开，完整跑 G6：
+
+```
+g6-dump-dom-ms=12644   g6-first-frame-rc=0      ← Chrome 活下来了
+g6-rss-max-kb=1900532  g6-zerocopy-hit=862/496986  g6-tcp-max=512
+```
+
+对比 D.38.2 的"两个子进程同一 rip 崩"，rename 失效这一条就是它要命的根因。
+但**指标几乎没动**，原因很明确：
+
+#### D.40.4 为什么不涨：缓存只有 65536 槽，Chrome 要 49.7 万页
+
+新增私有 syscall `0x2cb` 读"缓存满而丢弃"的计数：
+
+```
+g6-fmap-cache-drop=16314
+```
+
+`FMAP_CACHE_MAX = 65536`（256MB 页），而 Chrome 一次要映射 ~49.7 万页
+（约 1.9GB）。表满了之后 `fmap_cache_put_` 8 路探测失败就丢弃，于是**绝大多数
+页根本没进缓存**，第二个进程再来映射时照样 miss —— 命中率自然还是 0.17%。
+同理 RSS 也不会降：现在的实现是**急切映射**（mmap 时逐页分配 + 拷内容），
+共享与否每个进程都实打实占了那么多页。
+
+#### D.40.5 当前状态与下一步
+
+现在（默认关共享，自检打开）G6 一行：
+
+```
+g6-fmap-share=ok  g6-fmap-loop=0  g6-fmap-stress=0x0
+g6-dump-dom-ms=11284  g6-first-frame-rc=0
+g6-rss-max-kb=1903160  g6-zerocopy-hit=862/496986
+g6-fmap-cache-drop=16314   g6-tcp-max=512
+```
+
+下一步（顺序固定）：
+
+1. **缓存容量 + 淘汰**：`FMAP_CACHE_MAX` 提到能装下 Chrome 的只读页量级
+   （元数据 24B/页，100 万页 = 24MB，得先用 `port_kcalloc` 验证内核堆够不够；
+   不够就做 2 级表/按 inode 分组），或者干脆改成"按文件+偏移的页表挂链"，
+   不再用固定哈希表。
+2. **惰性文件映射**：`ro_only` 的映射不立刻落页，只记 VMA；缺页时先查缓存，
+   命中就映射同一物理页（这是"零拷贝"的真正含义），未命中再从文件读。
+   RSS 于是只算真正访问过的页。
+3. 上面两条做完再把 `0x2ca` 默认打开，才有资格谈
+   `rss ≤ 1.5GB` / `zerocopy ≥ 90%`。
