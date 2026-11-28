@@ -27,7 +27,7 @@
 |---|---|
 | PHY/射频初始化、RX | 396 个信标/轮稳定收到；raw 帧内容可解 |
 | WiFi bringup | `[wifi] bringup rc=0`，复位仅 1 次 |
-| 扫描 | `scan end: status=0`，信道/参数正确 |
+| 扫描 | `scan end: arg=0x0, status=0, ss_state=0x0`，信道/参数正确（但 `scan_get_ap_num=0`：AP 记录没建出来，这是另一个已知缺口，AUTH 走的是端口手工构造的帧，不依赖它） |
 | 帧构造 | AUTH 帧逐字节反解正确（FC/addr1/addr2/addr3/体） |
 | 交给 PP 层 | `ppTxPkt` 被调用 8 次 |
 | **真正提交** | `desc+24` 有 MAC 时间戳（只有提交分支才写） |
