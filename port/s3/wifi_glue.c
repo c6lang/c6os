@@ -2088,6 +2088,12 @@ static int osi_queue_send(void *qh, void *item, u32 ticks)
         return 0;
     }
 
+#ifdef S3_QCOUNT
+    /* §2551 ★★★★★ **PP 队列投递/消费计数（.bss，可信）。**
+     * §2550 定位到链路断在 `pp_post → PP 队列 → PP 任务消费`。
+     * 这里数 put 与 get 的次数：若 put 远多于 get，就是消费者没在跑。 */
+    { extern volatile u32 g_s3_qput; g_s3_qput = g_s3_qput + 1u; }
+#endif
     if (ticks == 0u) {
         r = s3_w2c_queue_try_put((void *)&q->q, item);
     } else {
@@ -2556,6 +2562,9 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
         c[4] = q->q.count;
         c[5] = (u32)item;
     }
+#ifdef S3_QCOUNT
+    { extern volatile u32 g_s3_qget; g_s3_qget = g_s3_qget + 1u; }
+#endif
     if (ticks == 0u) {
         r = s3_w2c_queue_try_get((void *)&q->q, item);
     } else {
@@ -2691,6 +2700,8 @@ volatile u32 g_s3_ev_hist[8]  = {0u,0u,0u,0u,0u,0u,0u,0u}; /* §2543: 低 8 位�
 volatile u32 g_s3_ev_clr      = 0u;         /* §2546: 清 MAC 事件次数 */
 volatile u32 g_s3_isr_call    = 0u;         /* §2548: 库 ISR 被调用次数 */
 volatile u32 g_s3_ev_clr40    = 0u;         /* §2549: 写 0x60033C40 清事件次数 */
+volatile u32 g_s3_qput        = 0u;         /* §2551: 队列投递次数 */
+volatile u32 g_s3_qget        = 0u;         /* §2551: 队列消费次数 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
