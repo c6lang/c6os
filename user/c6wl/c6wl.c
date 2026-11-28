@@ -79,6 +79,9 @@ static int g_fd = -1;
 static int g_client = -1;
 static int g_running = 1;
 static uint32_t g_width = 1280, g_height = 800;
+static int g_fullscreen;   /* Chrome --kiosk 会 set_fullscreen，必须回 configure 带该状态 */
+static uint32_t g_fullscreen_surf;  /* 请求全屏的 wl_surface：只有它是可见窗口 */
+static int g_fullscreen_painted;    /* 全屏窗口已经出过帧 */
 static uint32_t *g_canvas;
 static uint32_t *g_fb;
 static size_t g_fb_len;
@@ -279,6 +282,18 @@ static void put_array_empty(uint8_t *b, size_t *o)
 {
     put_u32(b, o, 0);
 }
+/* xdg-toplevel 的 states 是 uint32 数组：数组长度（字节数）后跟元素。
+ * 0=maximized 1=fullscreen 2=resizing 3=activated 4=tiled_left ... */
+static void put_states(uint8_t *b, size_t *o, int fullscreen)
+{
+    uint32_t st[2];
+    int n = 0;
+
+    if (fullscreen) st[n++] = 1u;         /* XDG_TOPLEVEL_STATE_FULLSCREEN */
+    st[n++] = 3u;                         /* XDG_TOPLEVEL_STATE_ACTIVATED */
+    put_u32(b, o, (uint32_t)n * 4u);
+    for (int i = 0; i < n; i++) put_u32(b, o, st[i]);
+}
 
 static void ev_global(uint32_t registry, uint32_t name, const char *iface, uint32_t ver)
 {
@@ -314,7 +329,7 @@ static void ev_configure(WlObj *xs, WlObj *tl)
         o = 0;
         put_i32(b, &o, (int32_t)g_width);
         put_i32(b, &o, (int32_t)g_height);
-        put_array_empty(b, &o);
+        put_states(b, &o, g_fullscreen);
         send_msg(tl->id, 0, b, o);                /* xdg_toplevel.configure */
     }
     if (!xs) return;
@@ -666,8 +681,27 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
         }
         break;
     case C6WL_T_XDG_TOPLEVEL:
-        /* set_title/app_id/... 忽略；move/resize 也无窗口管理器 */
-        if (opcode == 0) obj_del(o->id);             /* destroy */
+        /* set_title/app_id/... 忽略；move/resize 也无窗口管理器。
+         * 但 set_fullscreen/unset_fullscreen 必须处理：Chrome --kiosk 会先请求
+         * 全屏，然后等一个带 FULLSCREEN 状态的 configure 才肯创建/提交首帧
+         * （不然一直 buffer-less commit，屏幕上什么都没有）。 */
+        if (opcode == 0) {
+            obj_del(o->id);                          /* destroy */
+        } else if (opcode == 11 || opcode == 12) {    /* set/unset_fullscreen */
+            WlObj *xs = obj_get(o->parent);
+            int want = (opcode == 11) ? 1 : 0;
+
+            if (want != g_fullscreen) {
+                WlObj *sf = xs ? obj_get(xs->parent) : (WlObj *)0;
+
+                g_fullscreen = want;
+                g_fullscreen_surf = (want && sf) ? sf->id : 0u;
+                if (getenv("C6WL_DEBUG"))
+                    dprintf(2, "EV fullscreen=%d tl=%u surf=%u\n",
+                            want, o->id, g_fullscreen_surf);
+                if (xs) ev_configure(xs, o);
+            }
+        }
         break;
     case C6WL_T_SURFACE:
         if (opcode == 0) {                           /* destroy */
@@ -734,7 +768,16 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
                     put_array_empty(kb, &ko);
                     send_msg(g_keyboard_id, 1, kb, ko);  /* enter */
                 }
-                composite(o);
+                /* 没有窗口管理器，屏幕上只能画一个窗口：优先请求全屏的那个
+                 * （kiosk 应用窗口）。但在它出第一帧之前不能黑屏，所以全屏窗口
+                 * 还没画过时先让别的窗口上屏。 */
+                if (g_fullscreen_surf == 0u || g_fullscreen_surf == o->id) {
+                    composite(o);
+                    if (g_fullscreen_surf != 0u && o->id == g_fullscreen_surf)
+                        g_fullscreen_painted = 1;
+                } else if (!g_fullscreen_painted) {
+                    composite(o);
+                }
                 {
                     uint32_t cbs[8];
                     int ncb = o->ncallbacks;

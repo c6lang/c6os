@@ -22,8 +22,11 @@ cd "$(dirname "$0")/.."
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
 G5_MEM="${G5_MEM:-3072}"
 G5_TIMEOUT="${G5_TIMEOUT:-300}"        # 文档 §7.7：quick 300s
-G5_SETTLE_SECONDS="${G5_SETTLE_SECONDS:-8}"
-G5_KEY_SETTLE_SECONDS="${G5_KEY_SETTLE_SECONDS:-2}"
+# Chrome 在浏览器模式下要跑完 profile/网络/合成器初始化才提交第一帧，实测
+# 从 g5-ready 到首帧约 20~30 s（headless 快得多）。8 s 会在 Chrome 还没画出
+# 东西时就 screendump，断言必然失败；给到 40 s 并把按键后的等待也放宽。
+G5_SETTLE_SECONDS="${G5_SETTLE_SECONDS:-40}"
+G5_KEY_SETTLE_SECONDS="${G5_KEY_SETTLE_SECONDS:-8}"
 G5_WIDTH="${G5_WIDTH:-800}"
 G5_HEIGHT="${G5_HEIGHT:-600}"
 G5_READY_MARKER="${G5_READY_MARKER:-g5-ready}"

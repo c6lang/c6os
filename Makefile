@@ -2548,7 +2548,7 @@ $(CHROME_MARK): $(CHROME_ROOT)/.extracted tools/fetch-apk.py Makefile
 	@# update-mime-database 生成。gdk-pixbuf 的 loader 选择走 GIO mime
 	@# sniffing（libgdk_pixbuf 依赖 g_content_type_guess），缺 magic 时连
 	@# 合法 PNG 都报 "Unrecognized image file format"，GTK 图标加载因此
-	@# g_assert，Chrome 整个进程 abort（D.16/D.17）。这里在宿主上用
+	@# g_assert，Chrome 整个进程 abort（D.16/D.18）。这里在宿主上用
 	@# rootfs 自带的 musl loader 跑一次生成，目标机不用再跑。
 	@test -x $(CHROME_ROOT)/usr/bin/update-mime-database || \
 		{ echo "FAIL: rootfs 缺 update-mime-database（shared-mime-info）"; exit 1; }
