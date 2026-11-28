@@ -181,8 +181,8 @@ static const char kScript[] =
  *   g5-done             —— Chrome 退出（提前退出会被判失败）
  * 测试页：红底 + keydown 改绿，供 ppm_check 的区域色/差分断言。 */
 static const char kScript[] =
-    "export XDG_RUNTIME_DIR=/run/user/0; "
-    "mkdir -p /run/user/0 /dev/shm; chmod 700 /run/user/0; "
+    "export XDG_RUNTIME_DIR=/run/user/0; export HOME=/root; "
+    "mkdir -p /run/user/0 /dev/shm /tmp /root; chmod 700 /run/user/0 /root; "
     "rm -rf /tmp/chrome; "
     "echo g5-compositor-start; "
     "/usr/bin/g5spawn; echo g5spawn-rc=$?; "

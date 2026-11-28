@@ -30,8 +30,9 @@ static const char *kUrl =
     "data:text/html;base64,"
     "PGJvZHkgc3R5bGU9Im1hcmdpbjowO2JhY2tncm91bmQ6I2ZmMDAwMCI+PGgxIHN0eWxl"
     "PSJjb2xvcjojMDAwO2ZvbnQ6NzAwIDQ4cHggc2Fucy1zZXJpZjttYXJnaW46MCI+aGk8"
-    "L2gxPjxzY3JpcHQ+YWRkRXZlbnRMaXN0ZW5lcigia2V5ZG93biIsKCk9PmRvY3VtZW50"
-    "LmJvZHkuc3R5bGUuYmFja2dyb3VuZD0iIzAwZmYwMCIpPC9zY3JpcHQ+PC9ib2R5Pg==";
+    "L2gxPjxzY3JpcHQ+ZG9jdW1lbnQudGl0bGU9IlJFRC1QQUdFLU9LIjthZGRFdmVudExp"
+    "c3RlbmVyKCJrZXlkb3duIiwoKT0+ZG9jdW1lbnQuYm9keS5zdHlsZS5iYWNrZ3JvdW5k"
+    "PSIjMDBmZjAwIik8L3NjcmlwdD48L2JvZHk+";
 
 /* 自检：复现 Chrome/libwayland 的等待机制 —— epoll 阻塞等 + recvmsg 收。
  * 子进程 sleep 200ms 后往 socketpair 写 24 字节；父进程先 epoll_wait（阻塞），
@@ -225,25 +226,36 @@ int main(void)
     sleep(1);
     printf("g5-ready\n");
 
-    chrome = fork();
-    if (chrome == 0) {
-        /* libwayland 自带的消息级调试：Chrome 侧看到/发出每一条 Wayland
-         * 消息都会打到 stderr，用来判断"回包是否被客户端正确解析"。 */
-        setenv("WAYLAND_DEBUG", "1", 1);
-        execl("/usr/lib/chromium/chromium", "chromium",
-              "--ozone-platform=wayland", "--no-sandbox",
-              "--single-process", "--in-process-gpu", "--no-zygote",
-              "--disable-gpu", "--disable-dev-shm-usage", "--disable-breakpad",
-              "--disable-crash-reporter", "--no-first-run",
-              "--no-default-browser-check",
-              "--user-data-dir=/tmp/chrome",
-              "--disk-cache-dir=/tmp/chrome/cache",
+    /* --app=<url> + --kiosk：只开一个全屏应用窗口，没有标签栏/NTP/profile
+     * picker，是把"我们的页面"钉在屏幕上最省事的方式。HOME 必须指向一个
+     * 可写目录（kScript 里 export HOME=/root）：HOME 不可写时 Chrome 会建出
+     * "Profile error occurred" 窗口盖住应用窗口，页面照样加载、JS 照样跑，
+     * 但屏幕上永远看不到它（D.20）。 */
+    {
+        static char app_arg[1024];
 
-              "--window-size=800,600", "--enable-logging=stderr", "--v=1",
-              "--vmodule=ozone*=3,wayland*=3,*/ui/ozone/*=3",
-              kUrl, (char *)0);
-        perror("g5spawn: exec chrome");
-        _exit(127);
+        (void)snprintf(app_arg, sizeof(app_arg), "--app=%s", kUrl);
+        chrome = fork();
+        if (chrome == 0) {
+            /* libwayland 自带的消息级调试：Chrome 侧看到/发出每一条 Wayland
+             * 消息都会打到 stderr，用来判断"回包是否被客户端正确解析"。 */
+            setenv("WAYLAND_DEBUG", "1", 1);
+            execl("/usr/lib/chromium/chromium", "chromium",
+                  "--ozone-platform=wayland", "--no-sandbox",
+                  "--single-process", "--in-process-gpu", "--no-zygote",
+                  "--disable-gpu", "--disable-dev-shm-usage",
+                  "--disable-breakpad", "--disable-crash-reporter",
+                  "--no-first-run", "--no-default-browser-check",
+                  "--profile-directory=Default", "--kiosk",
+                  "--user-data-dir=/tmp/chrome",
+                  "--disk-cache-dir=/tmp/chrome/cache",
+                  "--window-size=800,600",
+                  "--enable-logging=stderr", "--v=1",
+                  "--vmodule=ozone*=3,wayland*=3,*/ui/ozone/*=3,profile*=3",
+                  app_arg, (char *)0);
+            perror("g5spawn: exec chrome");
+            _exit(127);
+        }
     }
     if (chrome < 0) {
         perror("g5spawn: fork chrome");
