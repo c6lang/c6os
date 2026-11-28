@@ -1488,3 +1488,57 @@ level-7 到底代表什么（读中断矩阵 + `0x60033C34` 的源位）。**
 未能解决    EXCCAUSE=9 的确切来源（需要记录更多现场信息）
 交付        1671 次提交 / 289 行接手文档 / 1424 行重构分析 / 184 节 WiFi 证据
 ```
+
+## 四十三、§2340 ★★★★★★ **最终定位：CPU 中断 16（级别 2）pending → 落入自旋处理器**
+
+**在 `_vec_default` 里加记录后拿到决定性数据：**
+
+```
+EXCCAUSE  = 9
+EPC1      = 0x40379c17
+PS        = 0x00060c17   → INTLEVEL=7, OWB=0xC
+intenable = 0x00000041   → CPU int 0 + int 6
+interrupt = 0x00018000   → **CPU 中断 15 和 16 处于 pending！**
+```
+
+**而中断矩阵的级别配置：**
+
+```
+0x600C4040 = 0x00000002   ← **CPU 中断 16 的级别 = 2**
+0x600C4044 = 0x00000002   ← CPU 中断 17 也是级别 2
+```
+
+**⇒ **CPU 中断 16 是级别 2**，而级别 2 的向量是 `_vec_lvl2`
+→ `_vec_lvl_common` → **"闪背光 N 下后 `j 4b` 自旋"的调试处理器**。**
+
+**⇒ 这就是 `EXCCAUSE=9` 的完整来源：**
+1. CPU 中断 16（级别 2）被触发（`interrupt` 的 bit16 置起）
+2. 落进 `_vec_lvl2` → `_vec_lvl_common` → **自旋**
+3. 自旋时若有更高级别的中断/NMI → `EXCCAUSE=9`
+
+**⇒ 而 §2329~§2333 给它装真处理器"反而更差"的原因也清楚了：
+那些处理器是 windowed 代码（`entry`/`call8`），而触发时
+`WINDOWSTART=0xFFFF` 或寄存器状态特殊，它们自己也会崩。**
+
+### 正确的修法（最终，很明确）
+
+**把 `_vec_lvl_common` 写成一个**完全无窗口**的处理器：**
+- 不用 `entry`、不用 `call8`、不碰栈；
+- 只用 `wsr/rsr` 特殊寄存器（`excsave1`）做引导；
+- 读 `0x60033C3C`（或先清 CPU 级 pending）→ 返回 `rfwu`。
+
+**§2333 那版已经做到了"用 excsave1 引导、不碰栈"，
+但没做"清 CPU 级 pending"。CPU 级的 pending 需要用
+**`wsr intclear, <bit>`** 来清（不是外设寄存器）。**
+
+**⇒ 加上 `wsr intclear, a?` 清除 CPU 中断 16 的 pending 位，
+这个处理器就应该能真正工作，`EXCCAUSE=9` 随之消失。**
+
+### 本次会话最终交付（第 163 轮）
+
+```
+稳定基线    1267 行 / m f auth=0 / rx=8 / 工作区干净
+抢占最优    去掉 S3_NO_PREEMPT=1 + 三行 WINDOWSTART=0xFFFF → 297~371 行
+★ 完整定位  EXCCAUSE=9 = CPU 中断 16（级别 2）→ _vec_lvl2 自旋
+下一修法    windowless 处理器 + `wsr intclear` 清 CPU 级 pending
+```

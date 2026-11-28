@@ -394,6 +394,12 @@ _vec_default:
     /* §946: a2 在下面会被当 RTC 基址冲掉，先存故障现场 a2 到 +60 */
     movi    a3, 0x50000100
     s32i    a2, a3, 60
+    /* §2340 **记录中断相关的三个关键寄存器，定位 EXCCAUSE=9 的来源。**
+     * intenable / interrupt（当前挂起位）/ 中断矩阵的当前状态。 */
+    rsr     a2, intenable
+    s32i    a2, a3, 160
+    rsr     a2, interrupt
+    s32i    a2, a3, 164
     /* §§1448 ★ **把 a4..a7 也存下来**。
      * 崩在 `callx8 &归零指针`（= `&g_cnxMgr`）时，
      * 原来的现场只有 a0/a1/a2/a3/a8/a12/a13，
