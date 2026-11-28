@@ -21,6 +21,9 @@
 
 #define EV_SYN       0u
 #define EV_KEY       1u
+/* G8：Linux input 的电源/睡眠键码（evdev 定义，不是 PS/2 扫描码） */
+#define KEY_POWER    116
+#define KEY_SLEEP    142
 #define EV_REL       2u
 #define EV_ABS       3u
 
@@ -355,6 +358,13 @@ void os_kbd_scancode(u8 sc)
     }
     lx_evdev_push((u16)EV_KEY, code, (i32)value);
     lx_evdev_push((u16)EV_SYN, (u16)SYN_REPORT, 0);
+    /* G8：电源键直接触发 S3（和 /sys/power/state 走同一个入口）。
+     * 只在按下沿做，且必须在事件入队**之后** —— 挂起期间用户态读不到队列，
+     * 恢复后按键事件仍然在，应用不会觉得"丢了一个键"。 */
+    if ((u16)EV_KEY == (u16)EV_KEY && value == 1 &&
+        (code == KEY_POWER || code == KEY_SLEEP)) {
+        (void)lx_pm_suspend();
+    }
 }
 
 static u16 ev_poll_(struct LxOsFile *f, u16 events)

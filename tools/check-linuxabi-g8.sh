@@ -160,6 +160,36 @@ RES_TS="$(printf '%s' "$RES_LINE" | sed -n 's/.*ts=\([0-9]*\).*/\1/p')"
 [ -n "$ARM_TS" ] && [ -n "$RES_TS" ] || fail "解析不到挂起/恢复时间戳"
 [ "$RES_TS" -ge "$ARM_TS" ] || \
     fail "墙钟倒退（挂起前 $ARM_TS，恢复后 $RES_TS）"
+# ---- 6) 第二段：evdev 电源键 → 挂起 → 唤醒 ---------------------------
+set +e
+python3 tools/qemu_gui.py wait-serial \
+    --file "$SER" --match 'g8-key-arming' \
+    --fail-on 'g8-key-open-fail|g8-key-inject-fail|Kernel panic|PANIC|Oops:' \
+    --timeout "${G8_KEY_TIMEOUT:-60}" --pid "$QPID" >"$ART/key-arm.txt" 2>"$ART/key-arm.err"
+KARM_RC=$?
+set -e
+case "$KARM_RC" in
+    0) echo "G8: 电源键探针准备注入 KEY_POWER" ;;
+    2) fail "电源键阶段失败（$(head -n 1 "$ART/key-arm.err")）" ;;
+    3) echo "G8: 提示：没有进入电源键阶段（跳过）" ;;
+    *) fail "串口等待器异常 rc=$KARM_RC（$(head -n 1 "$ART/key-arm.err")）" ;;
+esac
+if [ "$KARM_RC" = "0" ]; then
+    sleep "$SLEEP"
+    python3 tools/qemu_gui.py qmp --socket "$QMP" --execute system_wakeup \
+        >"$ART/key-wakeup.log" 2>&1 || true
+    set +e
+    python3 tools/qemu_gui.py wait-serial \
+        --file "$SER" --match 'g8-key-done' \
+        --fail-on 'g8-key-inject-fail|Kernel panic|PANIC|Oops:' \
+        --timeout "${G8_WAKE_TIMEOUT:-60}" --pid "$QPID" \
+        >"$ART/key-done.txt" 2>"$ART/key-done.err"
+    KDONE_RC=$?
+    set -e
+    [ "$KDONE_RC" = "0" ] || fail "电源键挂起后没有恢复（$(head -n 1 "$ART/key-done.err")）"
+    echo "G8: evdev KEY_POWER 注入 → 挂起 → 唤醒 链路已覆盖"
+fi
+
 DELTA=$((RES_TS - ARM_TS))
 if [ "${SUSPENDED:-0}" = "1" ]; then
     # 真的进了 S3：墙钟必须跨过挂起时长（RTC 在挂起期间继续走）。
