@@ -691,16 +691,7 @@ u64 lx_unix_sendmsg(u64 fd, u64 umsg, u64 flags)
                         u32 fdesc = *(const u32 *)(c + UNIX_CMSG_DATA + (u64)i * 4ull);
                         LxFile *f = lx_fdtab_get(lx_cur_proc()->fd, fdesc);
 
-                        if (f != (LxFile *)0) {
-                            /* 传出去的 fd 是 dup：必须给 linux 层/VFS 层加引用，
-                             * 否则发送方一 close，slot 就被回收复用，接收方手里
-                             * 的 fd 会指到别人身上（Chrome 的共享内存段就是这么
-                             * 串味的：同一个 node 对应了四个不同文件）。 */
-                            pass[nfd] = *f;
-                            lx_fs_ref_ent(&pass[nfd]);
-                            lx_proc_ref_ent(&pass[nfd]);
-                            nfd++;
-                        }
+                        if (f != (LxFile *)0) { pass[nfd++] = *f; }
                     }
                 }
                 c += clen;
@@ -957,6 +948,24 @@ u64 lx_unix_get_passcred(u64 fd)
 
     if (s == (UnixSock *)0) { return (u64)0 - LX_EBADF; }
     return (u64)s->passcred;
+}
+
+/* 看门狗用：把某个 unix socket 对象的连接关系打出来。
+ * peer/count/shut_wr/shut_rd 四个数就能判断"对端是不是已经死了却没报 HUP"。 */
+void lx_unix_dbg(u64 id, u64 *peer, u64 *count, u64 *shut)
+{
+    UnixSock *s = unix_at_(id);
+
+    if (peer != (u64 *)0) {
+        *peer = (s != (UnixSock *)0) ? s->peer : ~0ull;
+    }
+    if (count != (u64 *)0) {
+        *count = (s != (UnixSock *)0) ? (u64)s->count : 0ull;
+    }
+    if (shut != (u64 *)0) {
+        *shut = (s != (UnixSock *)0) ?
+                (((u64)s->shut_wr << 1) | (u64)s->shut_rd) : 0ull;
+    }
 }
 
 u16 lx_unix_poll(u64 id)

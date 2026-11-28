@@ -1028,7 +1028,12 @@ static void wd_check_(void)
     }
     g_wd_last = now;
     g_wd_prints++;
-    port_puts("\n[wd] 5s 没有上下文切换，各进程状态：\n");
+    port_puts("\n[wd] 5s 没有上下文切换，当前在跑 pid=");
+    pdec_((g_cur >= 0 && (u32)g_cur < g_proc_cap && g_proc[g_cur].p != (LxProc *)0) ?
+          (u64)g_proc[g_cur].p->pid : 0ull);
+    port_puts("（g_cur=");
+    pdec_((u64)((g_cur < 0) ? 0xffffu : (u32)g_cur));
+    port_puts("）各进程状态：\n");
     for (i = 0u; i < g_proc_cap; i++) {
         LxProc *q = g_proc[i].p;
 
@@ -1063,6 +1068,25 @@ static void wd_check_(void)
                 pdec_(q->dbg_ev[j] >> 8);
                 port_puts("r");
                 pdec_(q->dbg_ev[j] & 0xffu);
+                if ((q->dbg_fds[j] & 0xffu) == LX_FD_UNIX) {
+                    u64 peer = 0ull;
+                    u64 cnt2 = 0ull;
+                    u64 shut = 0ull;
+                    const LxFile *uf = lx_fdtab_get(q->fd,
+                                                   (u64)(q->dbg_fds[j] >> 8));
+
+                    if (uf != (LxFile *)0) {
+                        lx_unix_dbg(uf->node, &peer, &cnt2, &shut);
+                    }
+                    port_puts(" n");
+                    pdec_((uf != (LxFile *)0) ? uf->node : 0ull);
+                    port_puts(" p");
+                    pdec_(peer);
+                    port_puts(" c");
+                    pdec_(cnt2);
+                    port_puts(" s");
+                    pdec_(shut);
+                }
             }
         }
         port_puts(" l16:");
@@ -1136,14 +1160,23 @@ static void resched_(void)
         c->state = LX_P_READY;
     }
     next = pick_next_(g_cur);
-    if (next < 0) {
+    while (next < 0) {
         /* 没人可跑：先把"死锁"变成"活锁"，再让当前进程体面地失败，
          * 而不是永远卡在 emit_next 里空转（见 stall_check_ 的说明）。 */
         stall_check_(c);
-        if (c->state == LX_P_READY) {
+        if (c->state != LX_P_BLOCK) {
             c->state = LX_P_RUN;
+            return;
         }
-        return;
+        /* 当前进程是真的阻塞住了（accept/poll/futex 的 while 循环），而且没有
+         * 别人可跑。**这里绝不能直接返回**：协作式内核里 ring0 的空转不会再有
+         * 抢占点，整机就再也调度不动了 —— G5 里 c6wl 的 accept() 正是这样把
+         * Chrome 饿死（看门狗抓到"当前在跑 pid=6"、5 秒零切换）。
+         * 正确做法是让 CPU 睡到下一个 tick 再重新挑：到点的 futex/poll 超时、
+         * alarm/itimer/timerfd 都是在 tick 里把进程置回 READY 的。 */
+        port_idle();
+        lx_proc_alarm_check();
+        next = pick_next_(g_cur);
     }
     switch_to_(next);
 }
@@ -2864,8 +2897,9 @@ void lx_unix_fd_acquire(u32 node, u32 kind)
         lx_unix_ref((u64)node);
         return;
     }
-    if (kind == LX_FD_PIPE_R || kind == LX_FD_PIPE_W) {
-        pipe_ref_(&tmp);
+    if (kind == LX_FD_PIPE_R || kind == LX_FD_PIPE_W || kind == LX_FD_DEV ||
+        kind == LX_FD_SOCK) {
+        pipe_ref_(&tmp);          /* 管道端点 / 设备句柄 / SAL socket 各持一份 */
     }
 }
 
@@ -2883,7 +2917,15 @@ u64 lx_unix_fd_install(const LxFile *src)
         return (u64)0 - LX_EMFILE;
     }
     p->fd->ent[fd] = *src;
-    lx_unix_fd_acquire((u32)src->node, src->kind);
+    /* 接收方也要持一份句柄引用：Linux 里 SCM_RIGHTS 传 fd 等价于 dup。
+     * 以前只对 unix socket / 管道加了引用，VFS 文件（/tmp 共享内存段）和
+     * 设备 fd 漏了 —— 发送方一 close，slot 立刻被回收复用，接收方的 fd 就
+     * 指到别的文件上（Chrome 的共享内存段串味）。 */
+    if (src->kind == LX_FD_VFS) {
+        lx_fs_ref_ent(&p->fd->ent[fd]);
+    } else {
+        lx_unix_fd_acquire((u32)src->node, src->kind);
+    }
     return fd;
 }
 

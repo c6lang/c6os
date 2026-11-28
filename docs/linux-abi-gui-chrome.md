@@ -1504,3 +1504,41 @@ ANGLE 通过后者找到 SwiftShader 的 Vulkan ICD，`eglInitialize` 成功，V
 
 **仍然没绿**：G5 的“首帧像素上屏”（c6wl + Chrome on Wayland + screendump），
 那是另一条路径（Ozone/Wayland 合成），与本文的 DOM 渲染验收相互独立。
+
+### D.7 G5（Chrome 首帧上屏）仍红：浏览器模式早期就自锁
+
+`make check-linuxabi-g5-dom` 已经是绿的（D.6），但 `--ozone-platform=wayland`
+的**浏览器模式**还起不来。看门狗（`[wd] 5s`）给出的现场：
+
+```
+[wd] 5s 没有上下文切换，当前在跑 pid=6（c6wl，卡在 accept）
+[wd] pid=7  tgid=7  st=4 wait=1 W=1 f23k11e1r4 n8 p9 c0 s0
+[wd] pid=12 tgid=7  st=4 wait=1 W=1 f8k1e1r0 f7k11e1r0 n6 p5 c0 s2
+[wd] pid=9  tgid=9  st=4 wait=1 W=2 f6k5e1r0 f5k11e8193r4 n2 p1 c0 s0
+```
+
+（`n/p/c/s` = socket 对象号 / peer 对象号 / 队列消息数 / shut 位，本轮新加的诊断。）
+
+读法：Chrome 主线程在等 AF_UNIX 对象 8（peer=9）的 POLLIN，而 9 的持有者
+（pid=9 或更早就 fork 出去又退出的 crashpad/zygote 子进程）自己在等对象 2
+（peer=1）；整条链上没有任何人有"到点就会就绪"的定时器，于是谁也不再被唤醒。
+c6wl 那边连 `c6wl: client connected` 都没打印 —— Chrome 根本没走到连 Wayland
+的那一步，所以**这不是合成器的错**，是浏览器自身在早期 IPC 上自锁。
+
+顺带修掉的两个内核侧真问题（都在本轮）：
+
+1. **协作式内核里 ring0 的"阻塞"不能直接返回**。`resched_()` 在"没人可跑"时
+   以前直接 return，于是 `lx_proc_block()` 的调用方（accept/poll/futex 的
+   while 循环）在 ring0 空转 —— 再没有任何抢占点，整机再也调度不动。
+   现在改成 `port_idle()`（sti; hlt）睡到下一个 tick，醒来重查
+   `pick_next_()`，到点的 futex/poll 超时与 alarm/timerfd 正是在 tick 里置
+   READY 的。G5 里 c6wl 的 `accept()` 就是被这个卡住整机 5 秒零切换的。
+2. **SCM_RIGHTS 的引用归属要收敛到接收侧**。`lx_unix_fd_install()` 已经通过
+   `lx_unix_fd_acquire()` 给 socket/管道加引用，发送侧再 ref 一次就变成两份，
+   对端永远等不到 EOF。现在：发送侧只做 `pass[nfd++] = *f` 快照，接收侧按
+   kind 分派（VFS 走 `lx_fs_ref_ent`，其余走 `lx_unix_fd_acquire`），并把
+   `LX_FD_DEV`/`LX_FD_SOCK` 也纳入 acquire。
+
+下一步（给下一次继续的人）：在 Chrome 侧用 `--v=2` + `strace` 等价物定位
+"主线程等对象 8 时，谁应该写它"；或先把 `--no-zygote --in-process-gpu` 之外的
+`--single-process` 关掉再比一次（pid=9 那条链就是 fork 出来的子进程）。
