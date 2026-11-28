@@ -2227,3 +2227,51 @@ wl_keyboard#3.key(30, 0, 30, 1)    # 客户端侧确实收到了
 - xkb keymap：c6wl 发的是最小 `xkb_keycodes { include "evdev+aliases(qwerty)" }`
   文本（169 B）。Chrome 用 xkbcommon 编译失败时会静默丢键，需要把 keymap 换成
   完整的 `xkb_keymap` 文本（至少在宿主上用 xkbcomp 验证一遍能被解析）。
+
+### D.24 G5 输入：链路已通到客户端，卡在 Chrome 侧的按键投递
+
+D.23 之后，输入链路的每一段都有串口证据（`build/x86/artifacts/g5-*/serial.log`）：
+
+```
+[kbd] sc=1e code=001e val=1              # 内核：i8042 → evdev
+SND oid=3 op=3 n=16                      # c6wl：wl_keyboard.key 发出
+[ 1202024.520] wl_keyboard#3.key(36, 0, 30, 1)   # 客户端（libwayland）收到
+```
+
+也就是说"扫描码 → evdev → 合成器 → wl_keyboard → Chrome 的 libwayland"全通，
+**卡在最后一跳：Chrome 收到 key 之后没有把事件送进 renderer**（首帧之后屏幕上
+再没有新的 buffer attach —— 页面根本没重绘）。
+
+这一轮为这一跳做过的尝试与结论：
+
+1. **多个 wl_keyboard 对象**：Chrome 在同一个 `wl_display` 连接上会建多个
+   keyboard（现场 `EV get_keyboard cli=0 kb=7`、`kb=12`）。以前只往最后一个发；
+   现在把所有键盘对象都记下来、按键逐个发。**没有解决问题**，但排除了"发错
+   对象"。
+2. **不是多连接串台**：所有权诊断显示键盘与上屏 surface 属于同一个客户端
+   （`EV get_keyboard cli=0` / `EV composite cli=0 surf=14`）。
+3. **发 enter 前先激活窗口**：在 `wl_keyboard.enter` 之前把该 surface 的
+   `xdg_toplevel.configure` 再发一次（带 ACTIVATED）。仍然没变。
+4. **configure 的 states 编码是对的**：c6wl 的 `EV tl-cfg` 诊断把实际字节打出来
+   过 —— `... 08000000 01000000 03000000`（length=8、FULLSCREEN、ACTIVATED），
+   协议层没问题；但 Chrome 的
+   `HandleToplevelConfigureWithOrigin states=[ maximized; ...]` 日志从来没出现
+   过 fullscreen/activated，这一点仍然是最大的疑点（下一步要看 Chrome 到底怎么
+   解释这条 configure，以及它的窗口激活状态从哪来）。
+
+#### D.24.1 下一步（按优先级）
+
+- 用 `--vmodule=*ozone*wayland*=3,*/ui/platform_window/*=3` 打开 Chrome 的窗口
+  状态日志，确认 `PlatformWindow::Show/Activate` 有没有被调用；
+- 检查 xkb keymap：c6wl 发的是带 `include` 的 169 B 文本，靠客户端的
+  `/usr/share/X11/xkb` 展开（rootfs 里数据齐全）。可以换成宿主 `xkbcomp -xkb`
+  展开好的自包含 keymap（约 46 KB），排除"xkbcommon 编译失败静默丢键"；
+- 若最后确认是 Chrome 自身的焦点策略，就改用 `--app` 窗口 + 显式
+  `xdg_toplevel.set_fullscreen` 之外的激活路径（`xdg_activation_v1`，我们目前
+  没实现这个扩展）。
+
+#### D.24.2 本轮顺带确认的回归
+
+- G4（c6wl 合成器）：**PASS**（`PASS: ppm 800x600`）；
+- G5-DOM：**PASS**（`PASS: linuxabi-g5-dom（guest 内 Chrome 131 渲染并 dump 出 <h1>hi</h1>）`）；
+- G5 首帧像素：仍然绿（红底页 465195 个纯红像素）。
