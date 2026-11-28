@@ -559,6 +559,35 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
          * 数据写丢（ld.so 的 .dynamic 就是这么被写成全零的）。 */
         u64 fsz = lx_fs_fd_size(fd);
         u64 p = 0ull;
+        static u32 g_fmap_n;
+
+        if (g_fmap_n < 40u) {
+            static const char hexd[] = "0123456789abcdef";
+            u64 vals[3];
+            u32 vi;
+            int sh;
+
+            g_fmap_n++;
+            vals[0] = at;
+            vals[1] = n;
+            vals[2] = off;
+            port_puts("[fm]");
+            for (vi = 0u; vi < 3u; vi++) {
+                port_puts((vi == 0u) ? " at=" : (vi == 1u) ? " n=" : " off=");
+                for (sh = 36; sh >= 0; sh -= 4) {
+                    port_putc((int)hexd[(vals[vi] >> (u32)sh) & 15ull]);
+                }
+            }
+            port_puts(" sz=");
+            {
+                u64 v = fsz;
+
+                for (sh = 36; sh >= 0; sh -= 4) {
+                    port_putc((int)hexd[(v >> (u32)sh) & 15ull]);
+                }
+            }
+            port_puts("\n");
+        }
 
         while (p < n) {
             u64 pa = port_phys_alloc();
@@ -2368,7 +2397,13 @@ void lx_syscall(LxRegs *r)
     if (lx_tty_enabled() != 0u) {
         (void)lx_tty_pump();             /* 串口是轮询的：系统调用就是我们的"中断" */
     }
+    if (p != (LxProc *)0) {
+        p->in_syscall = 1u;
+    }
     lx_syscall_do(r);
+    if (p != (LxProc *)0) {
+        p->in_syscall = 0u;
+    }
     (void)g_fail_log;
     /* L6：系统调用返回前投递挂起的信号（把 iret 帧改成"进 handler"）。
      * 系统调用帧就是完整 LxFrame（LxRegs 是它的第一个成员）。 */
