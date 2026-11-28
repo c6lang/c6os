@@ -1835,6 +1835,15 @@ void s3_real_wait_ms(u32 ms)
             /* §1885 每毫秒顺手 drain 一次 ppq==7 定时器消息（auth/assoc 超时
              * 就是靠这条消息驱动的；ppTask 死了，只能我们自己跑）。 */
             { extern void s3_pp_timer_drain(void); s3_pp_timer_drain(); }
+            /* §2419 ★★★★★★ **在任务上下文里推进内核 tick（每 1ms）。**
+             * `S3_TICK_DEFER` 把定时器 ISR 里的 os_sched_tick() 整段编译掉了
+             * （ISR 上会崩：os_sched_tick 的 entry a1,144 需要窗口溢出，
+             * 而 ISR 路径 PS.WOE 可能为 0 ⇒ exccause=0 非法指令，见 irq.c:495）。
+             * 代价是内核超时永不处理。扫描能完成是因为 s3_scan_iter 每轮
+             * 显式调了 os_sched_tick()×10；而等待关联的循环只调本函数，
+             * 一次 tick 都不推 ⇒ WiFi auth/assoc 超时永不触发。
+             * 这里在任务上下文(WOE=1)里推，与 s3_scan_iter 一致。 */
+            { extern void os_sched_tick(void); os_sched_tick(); }
         }
     }
 }
