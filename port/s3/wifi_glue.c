@@ -906,7 +906,95 @@ void s3_rx_scan_mgmt(void)
     d = 0x3fc00000u | (*(volatile u32 *)(void *)0x60033088u & 0xFFFFFu);
     g_rx_grab[6] = d;
     if (d < 0x3fc80000u || d >= 0x3fcf0000u) { return; }
-    for (n = 0u; n < 32u; n++) {
+#ifdef S3_RX_WALK
+#define S3_RX_LOOP_MAX 0u
+#endif
+#ifndef S3_RX_LOOP_MAX
+#define S3_RX_LOOP_MAX 32u
+#endif
+#ifdef S3_RX_WALK
+    /* §2502 ★★★★★★★ **正确的 RX DMA 描述符链遍历。**
+     *
+     * §91 已经证明：下面那个循环不是"读 RX 环"，而是
+     * "在 8KB 任意内存里按字节找像帧的片段"——
+     * 它读到的 684 个 AUTH 帧经整帧结构校验后**一个都不成立**。
+     *
+     * 描述符布局取自 IDF 权威定义
+     * `components/esp_hal_dma/include/hal/dma_types.h`：
+     *
+     *   +0  dw0 : size:12 | length:12 | res:4 | err_eof:28 | res:29
+     *             | suc_eof:30 | owner:31
+     *   +4  buffer  (指针)
+     *   +8  next    (下一个描述符)
+     *
+     * 判据：
+     *   owner == 0        DMA 已把这块交给 CPU（可以读）
+     *   err_eof == 0      无接收错误
+     *   24 <= length <= 1600
+     *   buffer 落在 DRAM
+     * 并且**只在 [buffer, buffer+length) 范围内**解析，绝不越界。 */
+    {
+        static const u8 apw[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+        u32 dd = d, k;
+        u32 nad = 0u, nfr = 0u, nbea = 0u, naut = 0u, nus = 0u;
+        for (k = 0u; k < 32u; k++) {
+            u32 dw0, len, eeof, seof, own_, buf, nx;
+            volatile u8 *b;
+            u32 q;
+            if (dd < 0x3fc80000u || dd >= 0x3fcf0000u || (dd & 3u) != 0u) { break; }
+            dw0  = *(volatile u32 *)(void *)dd;
+            len  = (dw0 >> 12) & 0xFFFu;
+            eeof = (dw0 >> 28) & 1u;
+            seof = (dw0 >> 30) & 1u;
+            own_ = (dw0 >> 31) & 1u;
+            buf  = *(volatile u32 *)(void *)(dd + 4u);
+            nx   = *(volatile u32 *)(void *)(dd + 8u);
+            nad++;
+            if (own_ == 0u && eeof == 0u && len >= 24u && len <= 1600u
+                && buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
+                b = (volatile u8 *)buf;
+                nfr++;
+                /* 信标：必须在 length 内，且 addr3 == 目标 AP BSSID */
+                if (len >= 34u && b[0] == 0x80u && b[1] == 0x00u) {
+                    for (q = 0u; q < 6u; q++) {
+                        if (b[16u + q] != apw[q]) { break; }
+                    }
+                    if (q == 6u) { nbea++; }
+                }
+                /* addr1 == 本机 MAC（真正"发给我们的帧"） */
+                if (len >= 22u) {
+                    for (q = 0u; q < 6u; q++) {
+                        if (b[4u + q] != own[q]) { break; }
+                    }
+                    if (q == 6u) { nus++; }
+                }
+                /* AUTH 整帧结构校验（同 §2500 的七项） */
+                if (len >= 30u && b[0] == 0xB0u && b[1] == 0x00u) {
+                    int ok = 1;
+                    for (q = 0u; q < 6u; q++) { if (b[4u + q] != apw[q]) { ok = 0; break; } }
+                    if (ok) { for (q = 0u; q < 6u; q++) { if (b[10u + q] != own[q]) { ok = 0; break; } } }
+                    if (ok) { for (q = 0u; q < 6u; q++) { if (b[16u + q] != apw[q]) { ok = 0; break; } } }
+                    if (ok && (b[24] != 0u || b[25] != 0u)) { ok = 0; }
+                    if (ok && (b[26] != 1u || b[27] != 0u)) { ok = 0; }
+                    if (ok && (b[28] != 0u || b[29] != 0u)) { ok = 0; }
+                    if (ok) { naut++; }
+                }
+            }
+            if (seof != 0u || nx == dd || nx == 0u) { break; }
+            dd = nx;
+        }
+        g_rx_grab[23] = nad;   /* 走过的描述符数 */
+        g_rx_grab[24] = nfr;   /* owner=0 且长度合法的帧数 */
+        g_rx_grab[25] = nbea;  /* addr3==目标 AP 的信标 */
+        g_rx_grab[26] = naut;  /* 整帧结构合法的 AUTH */
+        g_rx_grab[27] = nus;   /* addr1==本机 MAC 的帧 */
+        g_rx_grab[28] = *(volatile u32 *)(void *)0x60033d50u;
+        g_rx_grab[29] = *(volatile u32 *)(void *)0x60033d54u;
+        g_rx_grab[30] = *(volatile u32 *)(void *)0x60033088u;
+    }
+#endif
+    /* §2502：开了 S3_RX_WALK 就把这套失效的字节搜索停掉（上限设 0）。 */
+    for (n = 0u; n < S3_RX_LOOP_MAX; n++) {
         u32 buf = *(volatile u32 *)(void *)(d + 4u);
         if (buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
             volatile u8 *b = (volatile u8 *)buf;
