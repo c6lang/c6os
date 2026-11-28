@@ -7,7 +7,7 @@
  *
  * 行为：
  *   1) 自检 epoll 唤醒 + recvmsg（把内核问题和 Chrome 问题分开）
- *   2) gdk-pixbuf PNG 解码自检（rootfs 的 mime 数据库回归，见 D.17）
+ *   2) gdk-pixbuf PNG 解码自检（rootfs 的 mime 数据库回归，见 D.18）
  *   3) fork → exec c6wl（Wayland 合成器，前台子进程）
  *   4) sleep 2 让 socket 就绪
  *   5) 打印 g5-ready（验收脚本看到它后开始 screendump）
@@ -107,7 +107,7 @@ static int self_test(void)
     return (n == 24) ? 0 : -1;
 }
 
-/* gdk-pixbuf PNG 解码自检（D.17 回归）：
+/* gdk-pixbuf PNG 解码自检（D.18 回归）：
  * G5 的 Chrome 即使在 --ozone-platform=wayland 下也会初始化 GTK，GTK 从
  * libgtk 的 .gresource.gtk 段加载内置 PNG 图标，走 gdk-pixbuf。Alpine 的
  * gdk-pixbuf 编译时开了 GIO mime sniffing（libgdk_pixbuf 依赖
@@ -195,7 +195,7 @@ int main(void)
 
     setvbuf(stdout, (char *)0, _IONBF, 0u);
     (void)self_test();
-    /* GTK 图标加载的前置条件：guest 里 gdk-pixbuf 能认出 PNG（D.17）。 */
+    /* GTK 图标加载的前置条件：guest 里 gdk-pixbuf 能认出 PNG（D.18）。 */
     gprobe();
     /* 让内核每 5 秒 dump 一次全线程状态（私有 syscall 0x2c6，最多 12 次）：
      * Wayland 这条路上 Chrome 发完 get_registry+sync 就不再 bind，需要看

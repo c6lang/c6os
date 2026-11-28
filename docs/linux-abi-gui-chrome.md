@@ -1889,102 +1889,6 @@ Bail out! Gtk:ERROR:...
 G5-FB（截图）路线仍然卡在 renderer 的 `clock_gettime` 忙循环（D.11 里记的现象，
 本轮 epoll 归属修复后未消失）。
 
-### D.17 D.16 根因：rootfs 缺 `shared-mime-info` 的编译产物（gdk-pixbuf 走 GIO mime sniffing）
-
-D.16 的 GTK 断言不是一个 GTK 的边角 bug，也不是文件映射坏了，而是
-**Chrome rootfs 里根本没有 `/usr/share/mime/magic`**：Alpine 的
-`libgdk_pixbuf-2.0.so` 编译时开了 GIO mime sniffing，选 loader 之前要先让 GIO
-认出 `image/png`；GIO 的 magic 数据库来自 `shared-mime-info` 包，而 apk 里只有
-XML，`magic`/`mime.cache` 是 post-install trigger 用 `update-mime-database`
-生成的 —— `tools/fetch-apk.py` 只解包、不执行 trigger，于是 rootfs 里只有
-`usr/share/mime/packages/freedesktop.org.xml`，没有任何编译产物。认不出 MIME
-→ 没有 loader 匹配 → `GDK_PIXBUF_ERROR_UNKNOWN_TYPE`（"Unrecognized image
-file format"）→ GTK 图标加载失败 → `g_assert_no_error` → `Bail out!` → Chrome
-abort。日志里 crashpad 的 `[ptrace] attach ...` 是 abort 之后的收尸，是结果不是原因。
-
-二分过程（每条都能单独复现）：
-
-1. **guest 内解一张普通 PNG 也失败**。`tests/g5spawn.c` 的探针用 rootfs 自带
-   `gdk-pixbuf-thumbnailer` 解 `/usr/share/icons/hicolor/16x16/apps/chromium.png`
-   （磁盘文件，不经过 GResource）：
-
-   ```
-   ** (gdk-pixbuf-thumbnailer:8): WARNING **: Could not thumbnail
-      '.../chromium.png': Couldn't recognize the image file format for file
-      ".../chromium.png"
-   gprobe: thumbnailer[file] exit=1
-   ```
-
-   说明问题在"格式识别/loader 选择"，与 GResource、与 GTK 都无关。
-
-2. **资源数据本身是好的**。同一探针解析 `libgtk-3.so.0` 的 ELF 段表，把
-   `.gresource.gtk` 分别 `mmap` 和 `pread` 后逐字节比对：
-
-   ```
-   gprobe: gres off=0x493dc8 sz=2330008 map_magic=47566172 pre_magic=47566172
-   gprobe: gres diff=0/2330008
-   gprobe: png_sig map=218 pre=218 first_map=0x3e88 first_pre=0x3e88
-   gprobe: first_res_png len=462
-   gprobe: wrote /tmp/gpres.png 462/462
-   ```
-
-   映射和读文件 100% 一致、218 个 PNG 签名都在、切出来的第一张就是完整 PNG。
-   D.16 可疑点 2（file-hole 零页）排除。
-
-3. **同一份 rootfs 在宿主上能解码**（用 rootfs 的 musl loader 直接跑）：
-
-   ```
-   $ LD=build/x86/alpine/chrome/root/lib/ld-musl-x86_64.so.1
-   $ $LD --library-path .../lib:.../usr/lib .../usr/bin/gdk-pixbuf-thumbnailer \
-         .../chromium.png /tmp/x.png        # RC=0，输出 256x256 RGBA PNG
-   ```
-
-   且把 loader 目录和 `loaders.cache` 都指到不存在的位置仍然 RC=0 ——
-   png 是 builtin，**loaders.cache 与 png loader 缺失不是原因**（D.16 可疑点 1 证伪）。
-
-4. **反转实验坐实 MIME 数据库**。同一二进制、同一 rootfs，在宿主上把
-   GIO 的数据目录指空：`XDG_DATA_DIRS=/nonexistent` → 复现 guest 的
-
-   ```
-   Could not thumbnail '.../chromium.png': 识别文件“...”的图像文件格式失败
-   ```
-
-   （中文 locale 下就是同一句 "Couldn't recognize the image file format"）；
-   把 `XDG_DATA_DIRS` 指回 rootfs 的 `usr/share`（先跑一次
-   `update-mime-database` 生成 `magic`）→ 同一条命令 RC=0 解码成功。
-   `nm -D libgdk_pixbuf-2.0.so.0.4200.12` 里 `g_content_type_guess` /
-   `g_content_type_from_mime_type` / `g_content_type_equals` 都是未定义符号，
-   证实这个 build 的 loader 选择走 GIO 而不是纯 magic bytes。
-
-**修法（构建期补齐，guest 不用跑任何东西）**：`Makefile` 的 `$(CHROME_MARK)`
-规则在 `fetch-apk.py` 解包之后，用 rootfs 自带的 musl loader 在宿主上跑一次
-`usr/bin/update-mime-database usr/share/mime`，并断言 `magic` 已生成；包列表里
-显式加上 `shared-mime-info`。这样从干净 tarball 重建也会自动补上，Chrome rootfs
-的 initramfs 条目从 2479 涨到 3411（多出来的就是 mime 数据库）。
-
-**验证**：
-
-- `tests/g5spawn.c` 保留了这条最小回归探针（`gprobe:` 前缀）：每次 G5 启动先用
-  rootfs 自带的 thumbnailer 解一张真实 PNG，修复后 serial 里是
-
-  ```
-  gprobe: gdk-pixbuf png decode ok (exit=0)
-  ```
-
-- 修复后的 G5 serial 里 **`Gtk:ERROR` / `Bail out!` / crashpad `[ptrace] attach`
-  全部消失**，Chrome 越过 GTK 初始化继续 Wayland：GTK 主循环线程（`gmain`）出现、
-  完成 `xdg_toplevel#18.configure` 交互、`wl_surface#3.attach(nil,0,0)` +
-  `wl_surface#3.commit()` + `xdg_surface#17.configure`、设置页面标题等（见
-  G.5 的 `g5-20261128-133813` 与 `g5-20261128-133933` 两份 artifacts）。
-
-**本轮没有解决、但已经和本卡点分开的**：Chrome 在 8s（验收脚本的 settle 时间）
-内还没有提交第一帧 shm buffer，45s settle 的诊断跑里依旧没有红色测试页
-（`region-color ... ratio 0.000`），约 90s 后收到 `[lx] exc vec=3`（int3，
-Chrome 自己 `BreakDebugger`/CHECK 路径触发，crashpad 随后 attach）——这是
-"Wayland 首帧/Browser 主线程"这条线上的下一个卡点，不是 GTK 图标加载问题；
-`--gtk-version=0` 之类的绕法不再需要。
-
-
 ### D.17 G5-FB 转绿：Chrome 131 在客户机里真的把首帧画到了 fb0
 
 `tools/check-linuxabi-g5-fb.sh` 从红转绿（`PASS: linuxabi-g5-fb（Chrome 131
@@ -2050,6 +1954,21 @@ Unrecognized image file format (gdk-pixbuf-error-quark, 3)
    trigger（`update-mime-database`），而 `tools/fetch-apk.py` 只解包、不跑
    trigger —— 所以 rootfs 里没有 `magic`，连合法 PNG 都认不出来。
 
+本轮补的三条证据（都可单独复现，把剩余可能性排除干净）：
+
+- guest 内用 rootfs 自带 `gdk-pixbuf-thumbnailer` 解**磁盘上的**
+  `/usr/share/icons/hicolor/16x16/apps/chromium.png` 同样失败
+  （`Couldn't recognize the image file format`）——与 GResource、与 GTK 无关；
+- 同一个探针把 `libgtk-3.so.0` 的 `.gresource.gtk` 分别 `mmap` 和 `pread`
+  逐字节比对：`gres diff=0/2330008`，PNG 签名 `map=218 pre=218`，切出的第
+  一张 PNG（462 B）完整 —— 文件页映射/串页彻底排除；
+- 宿主上用同一份 rootfs 做反转实验：`XDG_DATA_DIRS=/nonexistent` 复现同样
+  报错；指回 rootfs 的 `usr/share`（先生成 `magic`）后同一命令 RC=0 解码
+  成功。`nm -D libgdk_pixbuf-2.0.so.0.4200.12` 里 `g_content_type_guess` /
+  `g_content_type_from_mime_type` / `g_content_type_equals` 均为未定义符号，
+  坐实走的是 GIO mime sniffing；把 loader 目录和 `loaders.cache` 一起指空
+  仍能解码，"缺 png 模块/cache"也被证伪。
+
 修复（`Makefile` 的 `CHROME_MARK` 规则）：把 `shared-mime-info` 加进依赖闭包，
 在**宿主**上用 rootfs 自带的 musl loader 跑一次
 `update-mime-database $(CHROME_ROOT)/usr/share/mime`，并断言生成的 `magic`
@@ -2063,7 +1982,7 @@ Unrecognized image file format (gdk-pixbuf-error-quark, 3)
 
 ### D.19 G5 剩余卡点：Chrome 建了窗口但不 attach 真实 buffer
 
-修复 GTK 之后（`build/x86/artifacts/g5-20261128-133246` 起）现场变成：
+修复 GTK 之后（`build/x86/artifacts/g5-20261128-133813` 起）现场变成：
 
 ```
 -> wl_shm#5.create_pool(new id wl_shm_pool#16, fd 72, 2304)   # 小 pool（cursor/空窗口）
