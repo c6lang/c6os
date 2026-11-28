@@ -211,7 +211,7 @@ int main(void)
 {
     /* 私有系统调用 0x2c8：读文件 mmap 页计数器（低 64 位命中、高 64 位总数
      * 放在用户给的 u64[2] 里）。内核没实现时返回负值，这里按 0/0 打。 */
-    unsigned long long zc[2];
+    unsigned long long zc[3];
     long rss_max = 0;
     int rc = -1;
     long long dump_ms;
@@ -270,8 +270,10 @@ int main(void)
 
     zc[0] = 0ull;
     zc[1] = 0ull;
+    zc[2] = 0ull;
     if (syscall(0x2c8, zc, 0, 0, 0, 0, 0) == 0) {
         printf("g6-zerocopy-hit=%llu/%llu\n", zc[0], zc[1]);
+        printf("g6-ro-maps=%llu\n", zc[2]);
     } else {
         printf("g6-zerocopy-hit=0/0\n");
     }

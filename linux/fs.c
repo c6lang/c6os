@@ -3414,6 +3414,22 @@ u64 lx_fs_copy_file_range(u64 fd_in, u64 uoff_in, u64 fd_out,
     return done;
 }
 
+/* 文件描述符对应的 VFS 路径（内部指针，文件开着就有效）。
+ * G6 的只读文件页缓存要按 (路径, 页偏移) 共享物理页，需要这个。 */
+const char *lx_fs_fd_path(u64 fd)
+{
+    LxFile *f = fd_get(fd);
+
+    if (vpath_init_() == 0) {
+        return (const char *)0;          /* 路径表没建起来：退化成无路径 */
+    }
+    if (f != (LxFile *)0 && f->kind == LX_FD_VFS && f->node < LX_VDIR_BASE &&
+        f->node < (u64)OS_MAX_FILES) {
+        return g_vpath[(u32)f->node];
+    }
+    return (const char *)0;
+}
+
 u64 lx_fs_fd_size(u64 fd)
 {
     LxFile *f = fd_get(fd);

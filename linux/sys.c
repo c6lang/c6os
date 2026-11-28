@@ -379,6 +379,85 @@ static u64 mmap_pick_free_(u64 n)
  * 私有系统调用 0x2c8 把它们交给 userspace（tests/g6bench.c）。 */
 static u64 g_fmap_pages;
 static u64 g_fmap_shared;
+static u64 g_fmap_ro_maps;
+
+/* ---- 只读文件页缓存（G6 零拷贝）---------------------------------------
+ * 键 = (路径, 页偏移) 的哈希。命中的页直接只读映射进新进程，省掉一次 4 KB
+ * 拷贝；未命中的页在拷贝之后放进来。只在 PROT_READ 且非 MAP_SHARED 的映射上
+ * 生效（.so 的代码段/只读数据段），PROT_WRITE 的 .data 仍然逐页拷贝。
+ * 表满就不再插入（退化成老路径），不回收——和现有 ShmFile 页缓存一致。 */
+#define FMAP_CACHE_MAX 16384u
+
+typedef struct {
+    u64 key;                 /* 0 = 空槽；否则是 hash(path, off) | 1 */
+    u64 pa;
+} FmapEnt;
+
+static FmapEnt *g_fmap_cache;
+
+static u64 fmap_hash_(const char *path, u64 off)
+{
+    u64 h = 1469598103934665603ull;      /* FNV-1a */
+
+    while (path != (const char *)0 && *path != '\0') {
+        h ^= (u64)(u8)*path;
+        h *= 1099511628211ull;
+        path++;
+    }
+    h ^= off;
+    h *= 1099511628211ull;
+    return (h != 0ull) ? h : 1ull;
+}
+
+static u64 fmap_cache_get_(const char *path, u64 off)
+{
+    u64 key;
+    u32 i;
+
+    if (g_fmap_cache == (FmapEnt *)0) {
+        return 0ull;
+    }
+    key = fmap_hash_(path, off);
+    for (i = 0u; i < 8u; i++) {
+        FmapEnt *e = &g_fmap_cache[(u32)((key + (u64)i) % (u64)FMAP_CACHE_MAX)];
+
+        if (e->key == 0ull) {
+            return 0ull;
+        }
+        if (e->key == key) {
+            return e->pa;
+        }
+    }
+    return 0ull;
+}
+
+static void fmap_cache_put_(const char *path, u64 off, u64 pa)
+{
+    u64 key;
+    u32 i;
+
+    if (g_fmap_cache == (FmapEnt *)0) {
+        g_fmap_cache = (FmapEnt *)port_kcalloc((u64)FMAP_CACHE_MAX,
+                                               (u64)sizeof(FmapEnt));
+        if (g_fmap_cache == (FmapEnt *)0) {
+            return;
+        }
+    }
+    key = fmap_hash_(path, off);
+    for (i = 0u; i < 8u; i++) {
+        FmapEnt *e = &g_fmap_cache[(u32)((key + (u64)i) % (u64)FMAP_CACHE_MAX)];
+
+        if (e->key == 0ull) {
+            port_phys_ref(pa);           /* 缓存自己持有一份引用 */
+            e->key = key;
+            e->pa = pa;
+            return;
+        }
+        if (e->key == key) {
+            return;
+        }
+    }
+}
 
 static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 {
@@ -565,6 +644,8 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
          * 数据写丢（ld.so 的 .dynamic 就是这么被写成全零的）。 */
         u64 fsz = lx_fs_fd_size(fd);
         u64 p = 0ull;
+        const char *fpath = (const char *)0;
+        int ro_only = 0;
         static u32 g_fmap_n;
 
         if (g_fmap_n < 40u) {
@@ -595,11 +676,35 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
             port_puts("\n");
         }
 
+        fpath = lx_fs_fd_path(fd);
+        /* 只读判定必须看用户给的 Linux prot（1=R/2=W/4=X）：perm 在开头就被
+         * 设成 R|W 了（内核内部按"可读写"建页），拿 perm 判永远是 false。 */
+        ro_only = ((prot & 2ull) == 0ull) && ((vf & LX_VM_SHARED) == 0u) &&
+                  (fpath != (const char *)0) && fpath[0] != '\0';
+        if (ro_only) {
+            g_fmap_ro_maps++;
+        }
         while (p < n) {
-            u64 pa = port_phys_alloc();
+            u64 pa;
             u8 *kpg;
             u64 k;
 
+            if (ro_only) {
+                u64 cpa = fmap_cache_get_(fpath, off + p);
+
+                if (cpa != 0ull) {
+                    if (port_as_map(g_as, at + p, cpa, 4096ull,
+                                    perm & ~C6OS_PROT_W) != 0) {
+                        return neg(LX_ENOMEM);
+                    }
+                    port_phys_ref(cpa);
+                    g_fmap_shared++;
+                    g_fmap_pages++;
+                    p += 4096ull;
+                    continue;
+                }
+            }
+            pa = port_phys_alloc();
             if (pa == 0ull) {
                 return neg(LX_ENOMEM);
             }
@@ -621,6 +726,9 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
                 return neg(LX_ENOMEM);
             }
             g_fmap_pages++;
+            if (ro_only) {
+                fmap_cache_put_(fpath, off + p, pa);
+            }
             p += 4096ull;
         }
     }
@@ -2184,15 +2292,12 @@ void lx_syscall_do(LxRegs *r)
     }
 
     case 0x2c8ull:                     /* 私有：文件 mmap 页计数（G6） */
-        if (lx_user_ok(a0, 16ull, C6OS_PROT_W) == 0) {
+        if (lx_user_ok(a0, 24ull, C6OS_PROT_W) == 0) {
             r->rax = neg(LX_EFAULT);
         } else {
-            u64 outv[2];
-
-            outv[0] = g_fmap_shared;
-            outv[1] = g_fmap_pages;
-            ((u64 *)a0)[0] = outv[0];
-            ((u64 *)a0)[1] = outv[1];
+            ((u64 *)a0)[0] = g_fmap_shared;
+            ((u64 *)a0)[1] = g_fmap_pages;
+            ((u64 *)a0)[2] = g_fmap_ro_maps;
             r->rax = 0ull;
         }
         return;
