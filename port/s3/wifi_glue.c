@@ -1843,17 +1843,23 @@ void s3_real_wait_ms(u32 ms)
              * 显式调了 os_sched_tick()×10；而等待关联的循环只调本函数，
              * 一次 tick 都不推 ⇒ WiFi auth/assoc 超时永不触发。
              * 这里在任务上下文(WOE=1)里推，与 s3_scan_iter 一致。 */
-            { extern void os_sched_tick(void); os_sched_tick(); }
-            /* §2421 ★★★★★★ **每 1ms 泵一次 WiFi 库的 ETS 定时器。**
-             * WiFi 状态机（auth/assoc 的超时与重发）靠库自己的 ETS 定时器
-             * 回调推进，入口是 s3_ets_timer_dispatch() + s3_timer_sweep()。
-             * 端口只在 s3_scan_iter 和 S3_AUTH_PUSH2 的等待循环里泵过它们，
-             * 关联等待(s3_wifi_wait_connected)这条路上一次都没泵 ⇒
-             * 状态机停在 AUTH 不动、一个 auth 帧都不发。 */
-            { extern void s3_ets_timer_dispatch(void);
-              extern void s3_timer_sweep(void);
-              s3_ets_timer_dispatch();
-              s3_timer_sweep(); }
+            /* §2427 ★★★★★ **改用内核认可的正式 tick 泵。**
+             *
+             * 端口的完整设计是：定时器 ISR 只把 RTC `0x50001580`
+             * (`S3_TICK_PEND`) 加 1，任务上下文再调 `s3_tick_consume()`
+             * 把它消费掉 —— 该函数内部会跑 `os_sched_tick()`，
+             * 并按 `S3_TIMER_DISPATCH` 顺带泵 `s3_ets_timer_dispatch()`，
+             * 每次封顶 8 个 tick（console.c:588）。
+             *
+             * 问题是它原来**只在空闲任务**（kernel/task.c6:727）和
+             * `s3_advance_ticks` 里被调；WiFi 主体忙等时空闲任务跑不到，
+             * 于是 pending tick 一直堆着，内核超时不处理 ⇒
+             * auth/assoc 状态机不推进。
+             *
+             * 这里在忙等的 1ms 节点上补一次，等价于"让空闲任务有机会跑"，
+             * 且全部发生在任务上下文（`EXCM=0`），不会触发
+             * `entry` 非法指令那一族问题。 */
+            { extern void s3_tick_consume(void); s3_tick_consume(); }
         }
     }
 }
