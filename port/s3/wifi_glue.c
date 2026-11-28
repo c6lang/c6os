@@ -2702,6 +2702,12 @@ volatile u32 g_s3_isr_call    = 0u;         /* §2548: 库 ISR 被调用次数 *
 volatile u32 g_s3_ev_clr40    = 0u;         /* §2549: 写 0x60033C40 清事件次数 */
 volatile u32 g_s3_qput        = 0u;         /* §2551: 队列投递次数 */
 volatile u32 g_s3_qget        = 0u;         /* §2551: 队列消费次数 */
+volatile u32 g_s3_late_n      = 0u;         /* §2554: 来自 AP 的 AUTH 帧数 */
+volatile u32 g_s3_late_desc   = 0u;         /* §2554: 遍历到的描述符数 */
+volatile u32 g_s3_late_auth   = 0u;         /* §2554: 结构合法的 AUTH 应答数 */
+volatile u32 g_s3_late_head   = 0u;         /* §2554: 遍历时的链头 */
+volatile u32 g_s3_late_tick   = 0u;         /* §2554: 触发时的 sweep 计数 */
+volatile u32 g_s3_txfrm[8]    = {0u,0u,0u,0u,0u,0u,0u,0u}; /* §2555: 待发 AUTH 帧字节 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -4339,8 +4345,58 @@ void s3_wifi_isr_attach(void)
     g_isr_poll_late = s3_wifi_isr_poll;
 }
 
+#ifdef S3_LATE_WALK
+/* §2554 **延迟 + 内容校验的 RX 遍历（独立 flash 函数，由 isr_poll 触发）。**
+ * 只找一件事：**AP 回给我们的 AUTH 应答**（结构严格校验）。
+ * 放到 `s3_wifi_isr_poll` 里调用 —— 那个函数实测被调用 5264 次，
+ * 而原来的宿主函数只跑了几十次，导致遍历从未触发。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_late_walk(void)
+{
+    static u32 s_late_done, s_late_tick;
+    extern volatile u32 g_s3_late_n, g_s3_late_desc, g_s3_late_auth;
+    extern volatile u32 g_s3_late_head, g_s3_late_tick;
+    static const u8 apw3[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+    u32 head, dd, k3;
+    s_late_tick = s_late_tick + 1u;
+    if (s_late_done != 0u || s_late_tick < 500u) { return; }
+    s_late_done = 1u;
+    head = 0x3fc00000u | (*(volatile u32 *)(void *)0x60033088u & 0xFFFFFu);
+    g_s3_late_head = head;
+    g_s3_late_tick = s_late_tick;
+    dd = head;
+    for (k3 = 0u; k3 < 64u; k3++) {
+        u32 dw0, len, buf, nx, q3;
+        volatile u8 *b3;
+        if (dd < 0x3fc88000u || dd >= 0x3fcf0000u || (dd & 3u) != 0u) { break; }
+        dw0 = *(volatile u32 *)(void *)dd;
+        len = (dw0 >> 12) & 0xFFFu;
+        buf = *(volatile u32 *)(void *)(dd + 4u);
+        nx  = *(volatile u32 *)(void *)(dd + 8u);
+        g_s3_late_desc = g_s3_late_desc + 1u;
+        if ((dw0 & (1u << 28)) == 0u && len >= 30u && len <= 1600u
+            && buf >= 0x3fc88000u && buf < 0x3fcf0000u) {
+            b3 = (volatile u8 *)buf;
+            if (b3[0] == 0xB0u && b3[1] == 0x00u) {
+                int ok = 1;
+                for (q3 = 0u; q3 < 6u; q3++) { if (b3[10u + q3] != apw3[q3]) { ok = 0; break; } }
+                if (ok) { for (q3 = 0u; q3 < 6u; q3++) { if (b3[16u + q3] != apw3[q3]) { ok = 0; break; } } }
+                if (ok && (b3[28u] != 0u || b3[29u] != 0u)) { ok = 0; }
+                if (ok) { g_s3_late_auth = g_s3_late_auth + 1u; }
+                g_s3_late_n = g_s3_late_n + 1u;
+            }
+        }
+        if (nx == dd || nx == 0u) { break; }
+        dd = nx;
+    }
+}
+#endif
+
 void s3_wifi_isr_poll(void)
 {
+#ifdef S3_LATE_WALK
+    { extern void s3_late_walk(void); s3_late_walk(); }
+#endif
     int i;
 #ifdef S3_PROBE_SHALLOW
     /* §2057 ★★★★★ **验证"调用深度"假设**（§2024 的记录）。
@@ -12212,6 +12268,16 @@ int __wrap_ic_tx_pkt(u32 a)
                 volatile u8 *p_ = (volatile u8 *)(void *)fb_;
                 if (p_[0] == 0xB0u && p_[1] == 0x00u) {
                     g_s3_ppdu_ret = 0xA5A5A5A5u;  /* 探针：确实命中了 AUTH 帧 */
+                    /* §2555 ★★★★★ **把真实待发 AUTH 帧的字节原样存下来。**
+                     * §2554 已确认 AP 从不回应（RX 环里 64 个描述符全查、0 个
+                     * 来自 AP 的 0xB0 帧）。既然 TX 完成（bit7）、信道对、
+                     * BSSID 对，就只剩"帧内容有问题"这一种可能。
+                     * 这里存前 32 字节，供逐字段核对。 */
+                    {
+                        extern volatile u32 g_s3_txfrm[8];
+                        u32 q5;
+                        for (q5 = 0u; q5 < 8u; q5++) { g_s3_txfrm[q5] = p_[q5 * 4u] | ((u32)p_[q5 * 4u + 1u] << 8) | ((u32)p_[q5 * 4u + 2u] << 16) | ((u32)p_[q5 * 4u + 3u] << 24); }
+                    }
                     p_[26] = 1u; p_[27] = 0u;     /* 事务序号 = 1 */
                     p_[28] = 0u; p_[29] = 0u;     /* 状态码 = 0 */
                     /* §2475 ★★★ **订正：`eb+22` 不是 PPDU 长度。**
