@@ -8432,3 +8432,77 @@ m f auth = 0      （之前是 1）
 
 **未解决的：** PHY/RF 使能序列里还有一步没做对 ——
 具体是哪一步，需要按 IDF 的 `esp_phy_enable` 逐句对照。
+
+### 162. ★★★★★★ 找到具体缺失的步骤：modem 时钟依赖树（§2563）
+
+#### 162.1 读了 IDF 的源码（本地就有）
+
+`components/esp_phy/src/phy_init.c` 的 `esp_phy_enable()`：
+
+```c
+if (phy_get_modem_flag() == 0) {
+    esp_phy_common_clock_enable();                     // ①
+    phy_module_enable();                               // ②
+    assert(phy_module_has_clock_bits(PHY_INIT_MODEM_CLOCK_REQUIRED_BITS));  // ③ ★
+    if (!s_is_phy_calibrated) { esp_phy_load_cal_and_init(); }
+    else                      { phy_wakeup_init(); }
+}
+```
+
+其中：
+
+```c
+esp_phy_common_clock_enable() → wifi_bt_common_module_enable()
+                              → modem_clock_module_enable(PERIPH_PHY_MODULE)   // S3
+                              → modem_clock_device_enable(MODEM_CLOCK_instance(), deps)
+```
+
+**⇒ 第 ③ 步是一句 **assert**：
+它要求 PHY 的**依赖时钟位**全部置上，而这些位是由
+`modem_clock_module_enable(PERIPH_PHY_MODULE)` 按**依赖树**逐个打开的。**
+
+#### 162.2 为什么这一条特别可疑
+
+- 端口 **§2170** 早就记录过时钟位不一致：
+  `0x600330D8` IDF = `0x7960`，我们 = `0x7265`（缺 bit8/bit11）；
+- 那次只是"补了缺的两位"，**没有走依赖树**；
+- 而 IDF 用 `assert` 来保证这一步 —— 说明**它是必须的**，
+  不是可选的优化；
+- §2559/§2560 已经证明我们的射频完全不工作。
+
+**⇒ 三者指向同一处：PHY 的 modem 时钟依赖没有完整打开。**
+
+#### 162.3 我们的 PHY 使能钩子做了什么
+
+`port/s3/win_island.c` 的 `s3_win_phy_enable()`：
+
+```
+s3_win_phy_power_on();
+phy_bbpll_en_usb(1);
+phy_get_romfunc_addr(); / phy_get_romfuncs();
+register_chipv7_phy(s3_phy_init_data, &g_phy_cal, mode);   （首次）
+phy_wakeup_init();                                          （后续）
+```
+
+**⇒ **没有任何一步等价于 `modem_clock_module_enable(PERIPH_PHY_MODULE)`**，
+也没有任何断言去检查依赖时钟位。**
+
+#### 162.4 下一步（非常具体）
+
+1. **找出 S3 上 `modem_clock_device_enable()` 最终写的寄存器/位**
+   （在 `components/esp_hw_support/modem_clock.c` 的 LL 层）；
+2. **在端口里补上同样的置位**；
+3. 然后用 §2559 的判据检验：**RX 环里能否收到任意 AP 的信标**。
+
+**⇒ 这是目前唯一一条有源码依据、且能直接用现有判据验证的路径。**
+
+### 163. 本轮（222）总结
+
+| 项 | 结果 |
+|---|---|
+| RF PLL 锁 6 信道（PHY 修正后） | 无效 |
+| 关闭校准注入、自校准 | 校准成功但射频仍不工作 |
+| IDF `esp_phy_enable` 源码对照 | **定位到缺失步骤：modem 时钟依赖**（§2563） |
+
+**⇒ 项目现在有了一个非常具体的待办：
+按 IDF 的方式打开 PHY 的 modem 时钟依赖。**
