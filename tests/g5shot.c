@@ -27,6 +27,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+
+#ifndef C6FBIOFLUSH
+struct c6_fb_rect { uint32_t x, y, w, h; };
+#define C6FBIOFLUSH _IOW('F', 0x10, struct c6_fb_rect)
+#endif
 #include <sys/syscall.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -259,6 +264,9 @@ int main(int argc, char **argv)
      *   带参数：只解码 + 上屏。guest 里由 kScript 分两步跑——先让 shell 直接
      *   执行 chrome（不经本进程 fork），因为 fork 出来的父进程目前会被内核
      *   某处破坏栈 canary（tests/tgroup.c 同源，见 docs D.8）。 */
+    /* 串口控制台下 stdout 常常是全缓冲：进程一 abort，之前所有 printf 都丢，
+     * 排查时看不到到底走到哪一步。这里强制无缓冲。 */
+    (void)setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && strcmp(argv[1], "--dump-periodic") == 0) {
         long rc = (long)syscall(0x2c6, 0, 1, 0, 0, 0, 0);
 
@@ -297,6 +305,33 @@ int main(int argc, char **argv)
     }
     free(png);
     printf("g5fb-shot=%ux%u\n", sw, sh);
+    {
+        size_t k;
+        size_t np = (size_t)sw * (size_t)sh;
+        unsigned long sr = 0ul;
+        unsigned long sg = 0ul;
+        unsigned long sb = 0ul;
+        unsigned mr = 0u;
+        unsigned mg = 0u;
+        unsigned mb = 0u;
+
+        for (k = 0u; k < np; k++) {
+            unsigned r = rgb[k * 3u + 0u];
+            unsigned g = rgb[k * 3u + 1u];
+            unsigned b = rgb[k * 3u + 2u];
+
+            sr += r; sg += g; sb += b;
+            if (r > mr) { mr = r; }
+            if (g > mg) { mg = g; }
+            if (b > mb) { mb = b; }
+        }
+        if (np != 0u) {
+            printf("g5fb-px avg=%lu,%lu,%lu max=%u,%u,%u n=%lu\n",
+                   sr / (unsigned long)np, sg / (unsigned long)np,
+                   sb / (unsigned long)np, mr, mg, mb, (unsigned long)np);
+        }
+    }
+    fflush(stdout);
 
     fb = open("/dev/fb0", O_RDWR);
     if (fb < 0) { perror("g5shot: open /dev/fb0"); free(rgb); return 1; }
@@ -352,6 +387,21 @@ int main(int argc, char **argv)
         }
     }
     munmap(mem, fb_len);
+    /* fb0 只是 RAM 扫描缓冲；要真正出现在屏幕上（QEMU screendump 采样的是
+     * VBE 面板）必须再 C6FBIOFLUSH 一次，把脏矩形缩放到物理 LFB。 */
+    {
+        struct c6_fb_rect r;
+
+        r.x = 0u;
+        r.y = 0u;
+        r.w = vi.xres;
+        r.h = vi.yres;
+        if (ioctl(fb, C6FBIOFLUSH, &r) != 0) {
+            perror("g5shot: C6FBIOFLUSH");
+        } else {
+            printf("g5fb-flush=%ux%u\n", r.w, r.h);
+        }
+    }
     close(fb);
     free(rgb);
     printf("g5fb-done\n");
