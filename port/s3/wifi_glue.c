@@ -4722,7 +4722,9 @@ int s3_direct_send_auth(void)
      * 多大的帧准备的），然后把我们自己的 AUTH 帧指针塞进它的
      * wrapper（`eb+4` 指向的结构里 `+4` 是帧数据指针）。
      * 这样 eb 是库的、帧是我们的，两边都成立。 */
-    eb  = (u8 *)ic_ebuf_alloc(0u, 2u, 128u);
+    /* §2291 **改用 type 3**（§2287 已修好它的上限）。
+     * 库自己也是用 type 3 装 32 字节以内的管理帧。 */
+    eb  = (u8 *)ic_ebuf_alloc(0u, 3u, 32u);
     wr  = 0;
     frm = (u8 *)osi_malloc(64u);
     if (eb != 0) {
@@ -4752,7 +4754,8 @@ int s3_direct_send_auth(void)
     /* §2281 依次试 4 个 AC，把每个 AC 的返回值记在 r[5..8]。 */
     {
         int ac = (int)(r[0] & 3u);
-        rv = ppTxPkt((void *)eb, ac);
+        /* 按库的方式：`ic_tx_pkt(eb)` 就是 `ppTxPkt(eb, 1)`。 */
+        rv = ppTxPkt((void *)eb, 1);
         r[5u + (u32)ac] = (u32)rv;
         r[2] = (u32)rv;
         if (rv != 0) { r[4] = r[4] + 1u; }
