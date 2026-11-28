@@ -2275,3 +2275,57 @@ SND oid=3 op=3 n=16                      # c6wl：wl_keyboard.key 发出
 - G4（c6wl 合成器）：**PASS**（`PASS: ppm 800x600`）；
 - G5-DOM：**PASS**（`PASS: linuxabi-g5-dom（guest 内 Chrome 131 渲染并 dump 出 <h1>hi</h1>）`）；
 - G5 首帧像素：仍然绿（红底页 465195 个纯红像素）。
+
+### D.25 G5 输入：keymap 排除、按键探针证明"没到 renderer"
+
+沿 D.24 继续，这一轮把两个嫌疑逐个排除：
+
+#### D.25.1 xkb keymap：换成宿主展开的自包含版本（仍不是原因）
+
+c6wl 原来发的是 169 B 的"带 include"最小 keymap，要靠客户端自己的 xkbcommon
+去 `/usr/share/X11/xkb` 展开；任何一层解析失败，Chrome 都会**静默丢键**而不报
+错。现在：
+
+- `tests/keymap_us.xkb`：宿主 `xkbcomp -xkb` 展开好的自包含 keymap（46271 B）；
+- Makefile 装到 rootfs 的 `/usr/share/c6wl/keymap.xkb`，并进 cpio 依赖；
+- c6wl 优先读它发给客户端，读不到才退回内置最小 keymap；
+- 串口现场：`wl_keyboard#12.keymap(1, fd 25, 46271)` —— 46 KB 确实送到了。
+
+**页面依旧不变**，所以 keymap 不是原因（但这份自包含 keymap 保留：它去掉了
+对客户端 xkb 数据目录的隐式依赖，属于该有的健壮性）。
+
+#### D.25.2 判据：按键有没有到 renderer
+
+测试页的 keydown 现在先执行 `document.title = "KEY-" + e.key` 再改背景色。
+标题走 `xdg_toplevel.set_title`，在合成器日志里能直接看到 —— 这是"renderer
+到底收没收到按键"的判据。
+
+结果：按键之后 `set_title` **从来没有**出现 `KEY-a`，只有最初的
+`RED-PAGE-OK`。所以：
+
+- 不是"重绘/提交没发生"（D.24 的猜测），而是**按键根本没进 renderer**；
+- keymap、多 wl_keyboard、多连接、configure 的 states 编码（`EV tl-cfg` 打出
+  的实际字节是 `...080000000100000003000000`，len=8/FULLSCREEN/ACTIVATED，
+  协议正确）都已排除。
+
+#### D.25.3 剩下的嫌疑：Chrome 的窗口激活状态
+
+Chrome 自己的日志（`--vmodule=ozone*=3,wayland*=3`）里，
+`HandleToplevelConfigureWithOrigin` 永远打成
+`states=[ maximized; tiled_edges: <none>]`，一次 fullscreen/activated 都没有，
+而且它自己发过 `xdg_toplevel.unset_maximized`。也就是说 Chrome 的
+ozone/wayland 内部把窗口当成"maximized 且未激活"，按键因此不会转给 renderer。
+
+下一轮要顺着这条状态机查：
+
+1. Chrome 的 `WaylandToplevelWindow` 在什么条件下把 configure 判成 maximized
+   （是否与"configure 尺寸 == 输出尺寸"有关）；
+2. 是否需要 `xdg_activation_v1`（我们还没实现）或者一次显式的
+   `set_fullscreen`/`unset_maximized` 往返；
+3. 必要时给 c6wl 加一个可配置的 "window state" 开关（kiosk=fullscreen /
+   normal），把 Chrome 的状态钉死再验证。
+
+#### D.25.4 回归
+
+- G4：**PASS**（`PASS: ppm 800x600`，configure 多发一条没有影响 demo 客户端）；
+- G5 首帧像素：仍绿；G5 的键盘断言仍红，就卡在 D.25.3。
