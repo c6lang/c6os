@@ -691,7 +691,16 @@ u64 lx_unix_sendmsg(u64 fd, u64 umsg, u64 flags)
                         u32 fdesc = *(const u32 *)(c + UNIX_CMSG_DATA + (u64)i * 4ull);
                         LxFile *f = lx_fdtab_get(lx_cur_proc()->fd, fdesc);
 
-                        if (f != (LxFile *)0) { pass[nfd++] = *f; }
+                        if (f != (LxFile *)0) {
+                            /* 传出去的 fd 是 dup：必须给 linux 层/VFS 层加引用，
+                             * 否则发送方一 close，slot 就被回收复用，接收方手里
+                             * 的 fd 会指到别人身上（Chrome 的共享内存段就是这么
+                             * 串味的：同一个 node 对应了四个不同文件）。 */
+                            pass[nfd] = *f;
+                            lx_fs_ref_ent(&pass[nfd]);
+                            lx_proc_ref_ent(&pass[nfd]);
+                            nfd++;
+                        }
                     }
                 }
                 c += clen;

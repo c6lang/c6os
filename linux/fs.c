@@ -451,6 +451,69 @@ static int norm_(const char *in, char *out, u64 cap)
     return 0;
 }
 
+/* ---- VFS（/tmp、/dev/shm）文件的跨进程共享与生命周期 ----------------------
+ *
+ * LX_FD_VFS 的 node 就是内核 VFS 的 slot 号，slot 会被复用。以前 open 出来的
+ * 每个 fd、以及 SCM_RIGHTS 传出去的副本，从来没有在 linux 层记过引用：
+ *   - 发送方 close 之后 slot 立刻被回收（g_vpath 被清空、文件被 LOS_FsClose），
+ *     接收方手里的 fd 仍指着这个 slot —— 日志里同一个 node=8 先后对应
+ *     /tmp/.org.chromium.Chromium.{IEfEKC,IAGiGD,IkiaLD,NnfcOB} 四个文件，
+ *     跨进程传过去的 fd 还会出现 path=? ；
+ *   - 于是 MAP_SHARED 共享内存段（Chrome 带 --disable-dev-shm-usage 时放在
+ *     /tmp）根本没法给"同一个文件"找同一批物理页，子进程读到旧副本，
+ *     persistent_memory_allocator 报 Corruption detected in shared-memory。
+ *
+ * 这里补一个 linux 层的引用计数（slot 号索引）：只有最后一个引用关掉时才
+ * 清 g_vpath、丢掉共享页缓存；文件关闭仍然每次都通知 VFS 层（它自己也有计数）。
+ */
+static u32 *g_vref;                 /* slot -> linux 层引用数 */
+static u64 *g_shmpa;                /* slot -> MAP_SHARED 页缓存物理基址 */
+static u64 *g_shmpg;                /* slot -> 页数 */
+
+static u64 vmap_init_(void)
+{
+    if (g_vref == (u32 *)0) {
+        g_vref = (u32 *)port_kcalloc((u64)OS_MAX_FILES, (u64)sizeof(u32));
+        g_shmpa = (u64 *)port_kcalloc((u64)OS_MAX_FILES, (u64)sizeof(u64));
+        g_shmpg = (u64 *)port_kcalloc((u64)OS_MAX_FILES, (u64)sizeof(u64));
+        if (g_vref == (u32 *)0 || g_shmpa == (u64 *)0 || g_shmpg == (u64 *)0) {
+            return 0ull;
+        }
+    }
+    return 1ull;
+}
+
+static void vref_inc_(u64 slot)
+{
+    if (slot < (u64)OS_MAX_FILES && vmap_init_() != 0ull) {
+        g_vref[slot]++;
+    }
+}
+
+/* 返回 1 表示这是最后一个引用（调用方负责清 g_vpath 与共享页缓存）。 */
+static int vref_dec_(u64 slot)
+{
+    if (slot >= (u64)OS_MAX_FILES || vmap_init_() == 0ull) {
+        return 1;
+    }
+    if (g_vref[slot] > 0u) {
+        g_vref[slot]--;
+    }
+    return (g_vref[slot] == 0u) ? 1 : 0;
+}
+
+static void shm_slot_drop_(u64 slot)
+{
+    if (slot >= (u64)OS_MAX_FILES || g_shmpa == (u64 *)0) {
+        return;
+    }
+    if (g_shmpa[slot] != 0ull) {
+        port_phys_free_pages(g_shmpa[slot], g_shmpg[slot]);
+        g_shmpa[slot] = 0ull;
+        g_shmpg[slot] = 0ull;
+    }
+}
+
 /* mmap(MAP_SHARED) 用：返回 memfd/ramfs 节点数据的页对齐物理基址。 */
 static int node_ram_grow_(u32 idx, u64 need);
 
@@ -458,6 +521,62 @@ int lx_fs_shared_pa(u64 fd, u64 off, u64 len, u64 *out_pa, u64 *out_pages)
 {
     LxFile *f = lx_fdtab_get(lx_cur_proc() ? lx_cur_proc()->fd : (LxFdTab *)0, fd);
 
+    if (f != (LxFile *)0 && f->kind == LX_FD_VFS &&
+        f->node < LX_VDIR_BASE && f->node < (u64)OS_MAX_FILES) {
+        u64 slot = f->node;
+        u64 need = off + ((len != 0ull) ? len : 4096ull);
+        u64 fsz = lx_fs_fd_size(fd);
+        u64 pages;
+        u64 k;
+
+        if (fsz > need) {
+            need = fsz;
+        }
+        if (need == 0ull) {
+            need = 4096ull;
+        }
+        pages = (need + 4095ull) >> 12;
+        if (vmap_init_() == 0ull) {
+            return -1;
+        }
+        if (g_shmpg[slot] < pages) {
+            u64 newpa = port_phys_alloc_pages(pages);
+            u8 *kp;
+
+            if (newpa == 0ull) {
+                return -1;
+            }
+            kp = (u8 *)port_phys_map(newpa);
+            for (k = 0ull; k < pages * 4096ull; k++) {
+                kp[k] = 0u;
+            }
+            if (g_shmpa[slot] != 0ull) {
+                u8 *op = (u8 *)port_phys_map(g_shmpa[slot]);
+                u64 n = g_shmpg[slot] * 4096ull;
+
+                for (k = 0ull; k < n; k++) {
+                    kp[k] = op[k];
+                }
+            }
+            if (fsz > 0ull) {
+                u64 n = (fsz + 4095ull) & ~4095ull;
+
+                if (n > pages * 4096ull) {
+                    n = pages * 4096ull;
+                }
+                (void)lx_fs_pread_k(fd, (u64)kp, n, 0ull);
+            }
+            shm_slot_drop_(slot);
+            g_shmpa[slot] = newpa;
+            g_shmpg[slot] = pages;
+        }
+        *out_pa = g_shmpa[slot] + off;
+        *out_pages = ((len != 0ull) ? len : 4096ull) >> 12;
+        if (*out_pages == 0ull) {
+            *out_pages = 1ull;
+        }
+        return 0;
+    }
     if (f == (LxFile *)0 || f->kind != LX_FD_FILE || f->node >= (u64)g_nodes) {
         return -1;
     }
@@ -2796,6 +2915,7 @@ static u64 fs_openat(u64 dirfd, u64 upath, u64 flags)
             (void)os_str_cpy(g_vpath[vfd], vpath, (u32)LOS_FS_PATH_MAX);
         }
         fd_set(fd, (u64)vfd, (u32)vfs_is_dir_(vpath), LX_FD_VFS, flags);
+        vref_inc_((u64)vfd);
         return fd;
     }
 #endif
@@ -3375,6 +3495,7 @@ void lx_fs_ref_ent(const LxFile *f)
 #if C6OS_VFS
     if (f->node < LX_VDIR_BASE) {
         os_vfs_file_dup((int)f->node);
+        vref_inc_(f->node);
     }
 #endif
 }
@@ -3410,8 +3531,12 @@ void lx_fs_release_vfs(LxFile *f)
         }
     } else {
         (void)LOS_FsClose((INT32)f->node);
-        if (f->node < (u64)OS_MAX_FILES && g_vpath != (char (*)[LOS_FS_PATH_MAX])0) {
-            g_vpath[(u32)f->node][0] = '\0';
+        if (vref_dec_(f->node) != 0) {
+            shm_slot_drop_(f->node);
+            if (f->node < (u64)OS_MAX_FILES &&
+                g_vpath != (char (*)[LOS_FS_PATH_MAX])0) {
+                g_vpath[(u32)f->node][0] = '\0';
+            }
         }
     }
 #endif

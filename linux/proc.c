@@ -2628,6 +2628,15 @@ static void pipe_ref_(const LxFile *fe)
     }
 }
 
+/* SCM_RIGHTS 传出去的 fd 是 dup：句柄层的引用（管道端点/设备/socket）也要 +1，
+ * 否则发送方 close 会把管道端点或设备句柄释放掉。lx_fs_ref_ent 只覆盖 VFS。 */
+void lx_proc_ref_ent(const LxFile *fe)
+{
+    if (fe != (const LxFile *)0) {
+        pipe_ref_(fe);
+    }
+}
+
 u64 lx_proc_pipe2(u64 ufds, u64 flags)
 {
     LxProc *p = cur_();

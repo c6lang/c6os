@@ -1404,7 +1404,7 @@ read-only”，所以验收不再挂那块盘。
    - 用带符号的 `chromium` + `--enable-logging=stderr --v=1` 复现（推荐）；
    - 或给 `int3` 现场做用户态栈回溯（`x86_exc_dump` 已加 `as=/curas=/vmas:`
      片段，`default_()` 已加 `rbp=`+栈扫描）。
-2. **C6OS VFS 的 slot 复用让 `/tmp` 共享内存段串味**（新发现，证据确凿）：
+2. **C6OS VFS 的 slot 复用让 `/tmp` 共享内存段串味**（已修）：
    Chrome 带 `--disable-dev-shm-usage` 时把共享内存放在
    `/tmp/.org.chromium.Chromium.XXXX`（走 `LX_FD_VFS`）。同一个 `f->node`
    （= VFS slot 号）在日志里先后对应
@@ -1413,8 +1413,18 @@ read-only”，所以验收不再挂那块盘。
    已经被清空）。也就是说 **一个进程 close 之后 slot 被回收复用，而另一个
    进程手里的 fd 仍指向这个 slot**，文件身份因此错乱。任何按 slot 做键的
    页缓存都会把不同文件混到同一批物理页上（本轮试过，仍然 Corruption，
-   已回退）。下一步要修的是 `kernel/vfs.c6` 的 `open`/`close` 引用计数：
    slot 必须等最后一个引用（含 SCM_RIGHTS 复制出去的那份）关掉才回收。
+   **修法（已在 linux 层落地，不动 `kernel/vfs.c6`）**：
+   - `lx_fs_shared_pa()` 给 `LX_FD_VFS` 文件按 slot 建一块连续物理页当
+     `MAP_SHARED` 页缓存，同一文件的所有映射共享它；
+   - 新增 linux 层 slot 引用计数 `g_vref[]`：`open` 建 fd 时 +1、
+     `lx_fs_ref_ent()`（dup/fork/SCM_RIGHTS）时 +1、close 时 -1；
+     只有最后一个引用关掉才清 `g_vpath`、丢页缓存（以前**每次** close 都清，
+     所以跨进程的 fd 会看到 `path=?`）；
+   - `lx_unix_sendmsg()` 的 SCM_RIGHTS 路径以前只是 `pass[nfd++] = *f`
+     裸拷结构体，现在补 `lx_fs_ref_ent()` + `lx_proc_ref_ent()`
+     （后者新增，把 `pipe_ref_` 的管道端点/设备/socket 引用暴露出来）。
+   实测：多进程 headless 跑满 800 行日志、`Corruption detected` 归零。
 3. **致命信号打整组线程后父进程收不到**：`timeout 90 chromium` 触发 SIGTERM，
    内核逐个线程打印 `sig=15`（38 条，最后是组长），之后 `wait4` 不再返回，
    脚本停在 `chrome-sp-start` 后面。`tests/tgroup.c` 是最小复现（fork 的子进程
