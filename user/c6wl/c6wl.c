@@ -79,6 +79,9 @@ static uint32_t g_kb_ids[4];
 static uint32_t g_kb_enter[4];      /* 每个 wl_keyboard 各自"已经 enter 过的 surface" */
 static unsigned g_nkb;
 static uint32_t g_surface_id;
+/* subsurface → parent（定义在 kb_focus_surface 之前，dispatch 里先用）。 */
+static void sub_parent_set(uint32_t child, uint32_t parent);
+static uint32_t surface_root(uint32_t id);
 static int g_fd_pending = -1;
 static int g_ptr_x = 640;
 static int g_ptr_y = 400;
@@ -838,8 +841,11 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
     case C6WL_T_SUBCOMPOSITOR:
         if (opcode == 0) {
             uint32_t id = r_u32(r), surf = r_u32(r), parent = r_u32(r);
-            (void)surf; (void)parent;
             obj_new(id, C6WL_T_DUMMY, o->id);
+            /* 记下父子关系：键盘焦点必须落在 toplevel 的根 surface 上，
+             * 落在 subsurface 上时 Chrome 的 WaylandEventSource 找不到对应
+             * 的 WaylandWindow（FromWlSurface 返回空），按键会被静默丢掉。 */
+            sub_parent_set(surf, parent);
         }
         break;
     case C6WL_T_DATA_MGR:
@@ -1015,6 +1021,51 @@ static int open_fb(const char *path)
  * （之后都是 GPU 侧的另一条连接在提交），键盘对象又是在它提交之后才 bind 的，
  * 于是那个窗口永远没收到 enter —— 按键到了客户端却被丢掉。这里在按键到达时
  * 补一次 enter + modifiers。 */
+/* subsurface → parent surface（Wayland 的 subsurface 可以有嵌套）。 */
+static uint32_t g_sub_parent[128];
+static uint32_t g_sub_child[128];
+static unsigned g_nsub;
+
+static void sub_parent_set(uint32_t child, uint32_t parent)
+{
+    unsigned i;
+
+    for (i = 0u; i < g_nsub; i++) {
+        if (g_sub_child[i] == child) {
+            g_sub_parent[i] = parent;
+            return;
+        }
+    }
+    if (g_nsub < (unsigned)(sizeof(g_sub_child) / sizeof(g_sub_child[0]))) {
+        g_sub_child[g_nsub] = child;
+        g_sub_parent[g_nsub] = parent;
+        g_nsub++;
+    }
+}
+
+/* 沿着 subsurface 链往上找到根 surface（toplevel 的那个）。 */
+static uint32_t surface_root(uint32_t id)
+{
+    unsigned depth;
+
+    for (depth = 0u; depth < 8u; depth++) {
+        unsigned i;
+        uint32_t up = 0u;
+
+        for (i = 0u; i < g_nsub; i++) {
+            if (g_sub_child[i] == id) {
+                up = g_sub_parent[i];
+                break;
+            }
+        }
+        if (up == 0u || up == id) {
+            break;
+        }
+        id = up;
+    }
+    return id;
+}
+
 static void kb_focus_surface(void)
 {
     unsigned i;
@@ -1024,6 +1075,9 @@ static void kb_focus_surface(void)
     if (g_fullscreen_surf != 0u) {
         g_surface_id = g_fullscreen_surf;
     }
+    /* 焦点 surface 必须是根（toplevel）surface：子 surface 上 enter 时
+     * Chrome 找不到对应的 WaylandWindow，按键会被丢掉。 */
+    g_surface_id = surface_root(g_surface_id);
     uint8_t b[32];
     size_t o;
 

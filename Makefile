@@ -1078,7 +1078,7 @@ X86S_C6    := $(X86S_MAIN) kernel/task.c6 kernel/tick.c6 \
 
 # personality 的 bring-up 目标（L1 ring3 / L2 ELF）不链接调度器，
 # 免得带入 port_cur_ctx 之类的调度钩子。
-ifneq ($(filter user elf g0 g0n g1 g1f g2 fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5 g5fb g6 g7,$(X86S_NAME)),)
+ifneq ($(filter user elf g0 g0n g1 g1f g2 fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5 g5fb g6 g7 g5in,$(X86S_NAME)),)
 X86S_C6    := $(X86S_MAIN)
 endif
 
@@ -1091,7 +1091,7 @@ X86S_C6        += kernel/vfs.c6 kernel/romfs.c6 kernel/ramfs.c6 \
                   kernel/fsapi.c6 kernel/blkdev.c6 kernel/fatfs.c6 kernel/heap.c6
 # vfs 走的是"精简对象列表"，里面本来就有 mmu.o/ata.o；只有默认完整内核目标
 # 才需要额外补这两个（重复传同一个 .o 会 multiple definition）。
-ifneq ($(filter user elf fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5 g5fb g6 g7,$(X86S_NAME)),)
+ifneq ($(filter user elf fs dyn mem vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw alp chrome g4 g5 g5fb g6 g7 g5in,$(X86S_NAME)),)
 X86S_OBJ_EXTRA :=
 else
 X86S_OBJ_EXTRA := $(X86S_DIR)/obj/mmu.o $(X86S_DIR)/obj/ata.o $(X86S_DIR)/obj/fwcfg.o
@@ -1134,7 +1134,7 @@ X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
 endif
 
 # L2/L3 载荷：再多带磁盘、ELF64 加载器与 initramfs。
-ifneq ($(filter elf g0 g0n g1 g1f g2 fs dyn vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw chrome g4 g5 g5fb g6 g7,$(X86S_NAME)),)
+ifneq ($(filter elf g0 g0n g1 g1f g2 fs dyn vfs m9 m15 m16 m17 m18 m20 m21 m22 m23 m24 m25 m27 m35 m38 m39 m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m50 m51 m52 m53 m54 m55 m56 m57 m59 m60 net ip ping udp tcp iso fatw chrome g4 g5 g5fb g6 g7 g5in,$(X86S_NAME)),)
 X86S_OBJ   := $(addprefix $(X86S_DIR)/obj/,$(notdir $(X86S_C6:.c6=.o))) \
               $(X86S_DIR)/obj/console.o $(X86S_DIR)/obj/irq.o \
               $(X86S_DIR)/obj/irq_asm.o $(X86S_DIR)/obj/libc.o \
@@ -2617,6 +2617,18 @@ $(CHROME_ROOT)/usr/bin/g5spawn: $(G5SPAWN_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)
 	cp $(G5SPAWN_ELF) $@
 
+# G5 输入隔离探针：自带 fork c6wl 的最小 Wayland 客户端（收键后刷绿）。
+WLKP_SRC := tests/wl_keyprobe.c
+WLKP_ELF := $(X86)/wl_keyprobe.elf
+
+$(WLKP_ELF): $(WLKP_SRC) user/c6wl/wire.h
+	@mkdir -p $(dir $@)
+	gcc -static -Os -s -o $@ $<
+
+$(CHROME_ROOT)/usr/bin/wl_keyprobe: $(WLKP_ELF) $(CHROME_ROOT)/.extracted
+	@mkdir -p $(@D)
+	cp $(WLKP_ELF) $@
+
 # 并发压测：多线程 malloc/free + mutex + mmap/munmap，查内存完整性。
 MSTRESS_SRC := tests/mstress.c
 MSTRESS_ELF := $(X86)/mstress.elf
@@ -2744,7 +2756,7 @@ $(CHROME_CPIO): $(CHROME_ROOT)/.extracted $(CHROME_MARK) \
 	$(CHROME_ROOT)/usr/bin/mstress $(CHROME_ROOT)/usr/bin/mreuse $(CHROME_ROOT)/usr/bin/tsig $(CHROME_ROOT)/usr/bin/tthr $(CHROME_ROOT)/usr/bin/tfutex \
 	$(CHROME_ROOT)/usr/bin/tgroup $(CHROME_ROOT)/usr/bin/g5shot \
 	$(CHROME_ROOT)/usr/bin/tdev $(CHROME_ROOT)/usr/bin/g6bench \
-	$(CHROME_ROOT)/usr/bin/g7drm \
+	$(CHROME_ROOT)/usr/bin/g7drm $(CHROME_ROOT)/usr/bin/wl_keyprobe \
 	$(CHROME_ROOT)/usr/share/c6wl/keymap.xkb \
 	tools/mk-initramfs.py
 	python3 tools/mk-initramfs.py $@ $(CHROME_ROOT)
@@ -2779,6 +2791,20 @@ check-linuxabi-g5-dom: x86-chrome-run
 .PHONY: check-linuxabi-g5-dom
 
 # G5：同一套 Chrome rootfs，内核换成 C6OS_G5（c6wl + Chrome on Wayland）。
+# G5 输入隔离：只跑我们自己的 wl_keyprobe（不跑 Chrome），用来判定
+# "内核/合成器这一段是否真的把按键送到了客户端"。
+G5IN_KER := $(X86)/g5in/flat.bin
+G5IN_ISO := $(X86)/g5in/g5in.iso
+
+x86-g5in: caps-check-x86 $(CD0_BIN) $(CHROME_CPIO)
+	@rm -rf $(X86)/g5in
+	@mkdir -p $(X86)/g5in
+	$(MAKE) X86S_NAME=g5in X86S_MAIN=tests/t_iso_alpine.c6 LINUX_ABI=1 \
+		C6OS_VFS=1 C6OS_NET=1 C6_DEFS=-DC6OS_G5IN=1 $(G5IN_KER)
+	python3 tools/mkiso.py --boot $(CD0_BIN) --kernel $(G5IN_KER) -o $(G5IN_ISO)
+
+x86-g5in-run: x86-g5in $(CHROME_DISK)
+
 G5_KER := $(X86)/g5/flat.bin
 G5_ISO := $(X86)/g5/g5.iso
 

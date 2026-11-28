@@ -2756,3 +2756,88 @@ PML4 只看 `[0..255]`（用户半边）、末级 PTE 必须带 U/S 位。
 一起下来。D.30 当时的共享实现能到 `304282/634705` 命中 + RSS 1.15 GB，但
 第二轮 Chrome 会吃光内存 —— 疑点在 `port_phys_pin` 的引用计数语义与对齐大块
 分配，D.30.2 列了复查顺序，留作下一步。
+
+### D.36 G5 输入：把"内核/合成器"和"Chrome 内部"彻底分开，并给出丢键的最后证据
+
+这一轮换了打法：不再靠 Chrome 的日志猜，而是**写一个我们自己的最小 Wayland
+客户端**（`tests/wl_keyprobe.c`）走完全相同的协议，把责任范围一刀切开。
+
+#### D.36.1 探针：合成器这条链是好的（新增门限，已转绿）
+
+`tests/wl_keyprobe.c` 自带 fork c6wl，bind compositor/shm/seat/xdg_wm_base，
+`wl_seat.get_keyboard` 建 wl_keyboard，第一帧整屏红后打印 `keyprobe-ready`；
+收到 `wl_keyboard.key(code=30, state=1)` 后整屏刷绿并打印 `keyprobe-green`。
+
+`tools/check-linuxabi-g5-in.sh`（= `make check-linuxabi-g5in`）：
+
+```
+$ bash tools/check-linuxabi-g5-in.sh
+G5IN: 探针窗口已上屏（keyprobe-ready）
+G5IN: 已发送 sendkey a
+G5IN: 探针收到按键并重绘（keyprobe-green）
+G5IN: 按键后屏幕已变绿
+PASS: linuxabi-g5in（内核 → evdev → c6wl → wl_keyboard.key 这条链是好的）
+```
+
+串口证据（`g5in-*/serial.log`）：
+
+```
+keyprobe-keymap format=1 size=46271      ← 自包含 xkb keymap 送到了
+keyprobe-enter serial=3 surface=7        ← 焦点进的是 toplevel 根表面
+keyprobe-key serial=8 time=0 code=30 state=1   ← 'a' 按下
+keyprobe-key serial=12 time=0 code=30 state=0  ← 'a' 抬起
+keyprobe-green
+```
+
+**结论**：`sendkey a` → i8042 → evdev → c6wl → `wl_keyboard.key` 全程无损，
+且焦点 surface 正确。G5 的输入问题**不在我们这一侧**。
+
+#### D.36.2 顺手修掉的两个真缺陷
+
+1. **evdev 全局单队列 → 改成每个打开实例一份队列**（Linux 语义）。
+   以前第二个读者（比如想接 CDP 输入桥的程序）会把事件从 c6wl 嘴里吃掉。
+   `linux/evdev.c` 现在有 `g_ev_open[8]`，`lx_evdev_push()` 广播到每个 in_use
+   槽位，`ev_close_` 回收。
+2. **合成器的键盘焦点改走 subsurface 的根 surface**。c6wl 以前把
+   `wl_subcompositor.get_subsurface` 当成空对象（父子关系直接丢），焦点可能
+   落在子表面上，而 Chrome 的 `WaylandEventSource` 只认 toplevel 的根表面。
+   现在记 `g_sub_parent[]`，`kb_focus_surface()` 先 `surface_root()` 再发
+   `enter`/`modifiers`（并且**每个** wl_keyboard 都发）。
+
+#### D.36.3 Chrome 丢键的最后证据：按键之后**一帧都不再出**
+
+对 G5 最新一次跑（`build/x86/artifacts/g5-20261128-192255`）做帧计数：
+
+```
+按键前 EV composite 次数：6
+按键后 EV composite 次数：0     ← Chrome 完全没有重绘
+```
+
+而客户端侧日志里 `wl_keyboard#13.key(35, 0, 30, 1)` 明明已经送到。按键如果真的
+进了 renderer、页面 keydown 改了背景，Chrome 必然提交新帧 → 屏幕上就会变绿。
+**一帧都没有 ⇒ 事件在 Chrome 进程内部就被丢掉了**（`WaylandEventSource`
+拿不到焦点窗口直接 return，且这一版 Chrome 在这里没有 VLOG）。
+
+#### D.36.4 试过并放弃的两条"绕开 Chrome 的 Wayland 输入"的路
+
+目标是把 `evdev → CDP Input.dispatchKeyEvent → DOM` 打通（这是浏览器自己提供
+的输入通道，也是 DevTools 驱动的官方方式）。两条传输都撞上了本项目的坑：
+
+| 方案 | 结果 |
+| --- | --- |
+| `--remote-debugging-pipe`（fds 3/4）+ `--single-process` | Chrome 启动即 `int3`（`vec=3`，`sig=5`）崩溃；去掉 `--single-process` 就不崩，但多进程 Chrome 在 guest 里慢到跑不动 |
+| `--remote-debugging-port=9222` + 自己写的 WebSocket 客户端 | guest 连**自己**的 IP：`connect()` 立刻返回 0（本内核是异步 connect），随后 `write()` 拿到 `ENOTCONN`；加重试后能写进去，但读不到任何 HTTP 响应 |
+
+第二条暴露了内核 TCP 的一个真实缺口：**本机地址的 TCP 自连接数据通路不通**
+（`IpOutput` 里虽然有 `dst == nif->ip → IpInput` 的环回短路，`TcpSockConnect`
+发完 SYN 就返回，握手/数据面在自连接场景没走通）。`g6-tcp-max=512` 能过是因为
+压力测试只要求 connect+accept，不要求收发数据。
+
+⇒ 想用 CDP 这条路，先得把内核 TCP 的自连接收发修通（下一步的独立课题，
+D.34 的 TCP 压力测试是它的现成回归）。
+
+#### D.36.5 当前状态
+
+- ✅ `make check-linuxabi-g5in`：输入链（内核 → evdev → 合成器 → 客户端）
+- ❌ `make check-linuxabi-g5` 的键盘阶段：Chrome 内部丢键（证据见 D.36.3）
+- 想做绿只剩两条路：① 给 Chrome 打补丁/换版本，② 修内核 TCP 自连接后走 CDP。

@@ -141,6 +141,60 @@ typedef struct {
 
 static LxEvdev g_ev;
 
+/* Linux 的 evdev 是**每个打开实例一份队列**：多个读者（合成器 c6wl 和 CDP
+ * 输入桥 g5keysend）各自看到完整的事件流，谁都不抢谁的。以前全局只有一条
+ * 队列，第二个读者会把事件从第一个读者嘴里吃掉。 */
+#define EV_MAX_OPEN 8
+typedef struct {
+    LxEvdev q;
+    int in_use;
+} LxEvOpen;
+static LxEvOpen g_ev_open[EV_MAX_OPEN];
+
+/* 取这次 open 的私有队列：第一次用时从槽位里分配并挂到 f->fh 上。 */
+static LxEvdev *ev_slot_(struct LxOsFile *f)
+{
+    unsigned i;
+
+    if (f == (struct LxOsFile *)0) {
+        return (LxEvdev *)0;
+    }
+    if (f->fh != (void *)0 && f->fh != (void *)&g_ev) {
+        return (LxEvdev *)f->fh;
+    }
+    for (i = 0u; i < EV_MAX_OPEN; i++) {
+        if (g_ev_open[i].in_use == 0) {
+            u64 z;
+
+            g_ev_open[i].in_use = 1;
+            for (z = 0ull; z < (u64)sizeof(g_ev_open[i].q); z++) {
+                ((u8 *)&g_ev_open[i].q)[z] = 0u;
+            }
+            f->fh = (void *)&g_ev_open[i].q;
+            return &g_ev_open[i].q;
+        }
+    }
+    /* 槽位用完了：退化成共享队列（至少还能工作，只是会和别人抢）。 */
+    f->fh = (void *)&g_ev;
+    return &g_ev;
+}
+
+static void ev_close_(struct LxOsFile *f)
+{
+    unsigned i;
+
+    if (f == (struct LxOsFile *)0) {
+        return;
+    }
+    for (i = 0u; i < EV_MAX_OPEN; i++) {
+        if ((void *)&g_ev_open[i].q == f->fh) {
+            g_ev_open[i].in_use = 0;
+            break;
+        }
+    }
+    f->fh = (void *)0;
+}
+
 _Static_assert(sizeof(LxInputEvent) == EV_SIZE, "input_event ABI");
 _Static_assert(sizeof(LxInputId) == 8, "input_id ABI");
 _Static_assert(sizeof(LxInputAbsinfo) == 24, "input_absinfo ABI");
@@ -174,7 +228,7 @@ static void ev_copy_in_(LxInputEvent *dst, const u8 *src)
 
 static i64 ev_read_(struct LxOsFile *f, void *buf, u64 len)
 {
-    LxEvdev *e = (f != (struct LxOsFile *)0) ? (LxEvdev *)f->fh : (LxEvdev *)0;
+    LxEvdev *e = ev_slot_(f);
     u64 take;
     u64 max;
     u64 i;
@@ -305,7 +359,7 @@ void os_kbd_scancode(u8 sc)
 
 static u16 ev_poll_(struct LxOsFile *f, u16 events)
 {
-    LxEvdev *e = (f != (struct LxOsFile *)0) ? (LxEvdev *)f->fh : (LxEvdev *)0;
+    LxEvdev *e = ev_slot_(f);
 
     (void)events;
     if (e != (LxEvdev *)0 && e->count != 0u) {
@@ -314,21 +368,32 @@ static u16 ev_poll_(struct LxOsFile *f, u16 events)
     return 0u;
 }
 
+static void ev_push_one_(LxEvdev *e, const LxInputEvent *ev)
+{
+    if (e == (LxEvdev *)0 || e->count >= EV_QMAX) {
+        return;
+    }
+    e->q[e->tail] = *ev;
+    e->tail = (e->tail + 1u) % EV_QMAX;
+    e->count++;
+}
+
 void lx_evdev_push(u16 type, u16 code, i32 value)
 {
     LxInputEvent ev;
+    unsigned i;
 
-    if (g_ev.count >= EV_QMAX) {
-        return;
-    }
     ev.sec = port_wallclock_sec();
     ev.usec = (port_cycles() / 1000ull) % 1000000ull;
     ev.type = type;
     ev.code = code;
     ev.value = value;
-    g_ev.q[g_ev.tail] = ev;
-    g_ev.tail = (g_ev.tail + 1u) % EV_QMAX;
-    g_ev.count++;
+    /* 广播：每个打开实例都收到一份（Linux evdev 的语义）。 */
+    for (i = 0u; i < EV_MAX_OPEN; i++) {
+        if (g_ev_open[i].in_use != 0) {
+            ev_push_one_(&g_ev_open[i].q, &ev);
+        }
+    }
     lx_proc_wake_all();
 }
 
@@ -400,7 +465,7 @@ static void ev_bits_(u32 ev, u8 *bits, u32 n)
 
 static i64 ev_ioctl_(struct LxOsFile *f, u32 req, u64 arg)
 {
-    LxEvdev *e = (f != (struct LxOsFile *)0) ? (LxEvdev *)f->fh : (LxEvdev *)0;
+    LxEvdev *e = ev_slot_(f);
     u32 nr;
     u32 len;
     u32 i;
@@ -505,7 +570,7 @@ static const OsFileOps g_ev_ops = {
     ev_poll_,
     ev_ioctl_,
     (i64 (*)(struct LxOsFile *, struct LxVma *))0,
-    (void (*)(struct LxOsFile *))0,
+    ev_close_,
 };
 
 void lx_evdev_init(void)
