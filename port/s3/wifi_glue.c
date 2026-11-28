@@ -2971,14 +2971,50 @@ static void *osi_wifi_zalloc(u32 n)
     /* §§1117：esp_wifi_init_internal 在 wifi_init_in_caller_task 之后
      * 调 osi[93]=_wifi_zalloc(24)，之后才调 ieee80211_ioctl。
      * 打印能分辨它是不是卡在这里。 */
+#ifdef S3_ZALLOC_LOG_N
     s3_ets_printf("[zalloc] n=%u\n", (unsigned)n);
+#endif
     OSI_HIT(93);
     {
         void *r = osi_calloc(1u, n);
         s3_ets_printf("[zalloc] -> %08x\n", (unsigned)(u32)r);
+#ifdef S3_NODE_BSSID
+        /* §2485 ★★★★★ **给库分配出来的 24 字节对象补上 BSSID。**
+         * 体量全部放在 .flash.text 助手（IRAM 余量≈0，见 §2415）。
+         * 详见 s3_node_fix_bssid 的注释。 */
+        { extern void s3_node_fix_bssid(void *p, u32 n);
+          s3_node_fix_bssid(r, n); }
+#endif
         return r;
     }
 }
+
+#ifdef S3_NODE_BSSID
+/* §2485 ★★★★★ **给库分配出来的 24 字节对象补上 BSSID。**
+ *
+ * 真板日志给出的链条：
+ *     [zalloc] n=24 -> 3fcc7f5c
+ *     wifi|Try to connect with next matched AP
+ *     wifi|ap found, mac=0:0:0:0:0:0      ← 全零
+ *     wifi|m f auth                        ← 之后没有下文
+ * 反汇编 "ap found, mac=" 那处（0x4204a675..）确认：
+ * 它从**对象 +4..+9** 读 6 个字节当作 MAC。
+ *
+ * 猜测：`osi_wifi_zalloc(24)` 出来的就是那个连接节点，
+ * 而它的 BSSID 字段没被填 ⇒ 库拿着全零 BSSID 去关联，
+ * 于是 AUTH 目标非法、`cnx_auth_timeout` 一次都不触发（§2483）。
+ *
+ * 这里对 24 字节对象补写 BSSID。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_node_fix_bssid(void *p, u32 n)
+{
+    if (n == 24u && p != (void *)0) {
+        volatile unsigned char *q = (volatile unsigned char *)p;
+        q[4] = 0xDCu; q[5] = 0xD8u; q[6] = 0x7Cu;
+        q[7] = 0x5Au; q[8] = 0x7Au; q[9] = 0x46u;
+    }
+}
+#endif
 
 static u32 osi_free_heap_size(void) { return S3_WIFI_HEAP_SIZE / 2u; }
 
