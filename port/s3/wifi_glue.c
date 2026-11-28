@@ -2496,7 +2496,21 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
      * 改成：第一个建出来的库任务就当作 ppTask 记下来。 */
     {
         extern volatile u32 g_s3_pptask_entry;
-        g_s3_pptask_entry = (u32)fn;
+        /* §2450 ★★★★★★ **只接受"像代码"的入口地址。**
+         *
+         * 原来是无条件记录，于是**最后创建的库任务**会覆盖前面记下的
+         * ppTask 入口。真板实测当前值是 `0x3fcd0984`（一个 RAM 地址），
+         * 而 `s3_pp_task_pump()` 的守卫要求入口落在
+         * `[0x40300000, 0x43000000)` ⇒ 泵从此直接返回 -1，
+         * **ppTask 再也不跑 ⇒ TX 状态机（lmacProcessTxStartData /
+         * lmacProcessTxComplete）无人推进 ⇒ 帧排出去后永远不发射。**
+         *
+         * 这与全部实测吻合：RX 完全正常（397 个信标）、
+         * `ppTxPkt` 返回 0（正常入队路径）、PLCP 区始终为空、
+         * MAC 事件永不含 TX 完成位。 */
+        if ((u32)fn >= 0x40300000u && (u32)fn < 0x43000000u) {
+            g_s3_pptask_entry = (u32)fn;
+        }
     }
 #endif
 #ifdef S3_PP_BIG_STACK
@@ -7764,7 +7778,20 @@ void s3_timer_sweep(void)
          * 这里每 8 轮扫掠让出一次 CPU，给它排空队列的机会。 */
         { extern volatile u32 g_s3_pp_pump_n;
           g_s3_pp_pump_n = g_s3_pp_pump_n + 1u;
-          if ((g_s3_pp_pump_n & 255u) == 0u) {
+          /* §2451 ★★★★★★ **让出频率 256 -> 8。**
+           *
+           * 上面 `os_task_resume(2u)` 只把 PP 任务置为 READY；
+           * 在 `S3_NO_PREEMPT` 下它必须等当前任务让出才会真正运行。
+           * 而原来让出的条件是 `pump_n & 255 == 0` ——
+           * 真板实测总泵次数只有 **100**，**一次都没到过 256**，
+           * 所以 PP 任务一次都没跑起来 ⇒ 库的 TX 状态机
+           * （lmacProcessTxStartData / lmacProcessTxComplete）
+           * 无人推进 ⇒ 帧入队后永远不发射。
+           *
+           * 这与全部实测吻合：RX 正常（397 信标）、ppTxPkt 返回 0、
+           * PLCP 区始终为空、MAC 事件永不含 TX 完成位、
+           * 100 轮内 0 个 probe response。改成每 8 次让出一次。 */
+          if ((g_s3_pp_pump_n & 7u) == 0u) {
               extern void port_task_yield(void);
               port_task_yield();
           } }
@@ -11059,7 +11086,29 @@ int __wrap_ic_tx_pkt(u32 a)
         extern u32 s3_tx_chan_probe(void);
         g_s3_diag[17] = s3_tx_chan_probe();
     }
+    /* §2448 ★★★★★ **在真正调用 ppTxPkt 的前后各采一次 PLCP 区。**
+     *
+     * `hal_mac_tx_set_ppdu` 是把一帧的 PLCP 头/时长写进
+     * `0x60033a00` 区的地方，也就是"这一帧真的要上空中了"的临门一脚。
+     * 空闲时该区为 0。若在我们调用 `ppTxPkt` 的前后该区**都保持 0**，
+     * 就证明 PHY 层根本没有为本帧准备过 PPDU ⇒ TX 卡在 ppTxPkt 内部。
+     * RTC 0x50001F20 起：+0 调用次数、+4 前、+8 后、+12 前、+16 后。 */
+    {
+        g_s3_txr[0] = *(volatile u32 *)(void *)0x60033a00u;   /* 前 */
+        g_s3_txr[1] = *(volatile u32 *)(void *)0x60033a3cu;
+    }
     r = __real_ic_tx_pkt(a);
+    {
+        u32 p0 = *(volatile u32 *)(void *)0x60033a00u;
+        u32 p3 = *(volatile u32 *)(void *)0x60033a3cu;
+        g_s3_txr[2] = p0;                                     /* 后 */
+        g_s3_txr[3] = p3;
+        /* §2449 统计：调用后 PLCP 区是否曾出现过非 0（= PHY 为本帧
+         * 准备过 PPDU）。全 0 则说明 ppTxPkt 内部根本没走到
+         * hal_mac_tx_set_ppdu。计数放在 g_s3_drain[] 里。 */
+        if ((p0 | p3) != 0u) { g_s3_txeb[6] = g_s3_txeb[6] + 1u; }
+        g_s3_txeb[7] = g_s3_txeb[7] + 1u;
+    }
     g_s3_txret = (u32)r;
     if (r < 0) { g_s3_txr[3]++; }
     else if (r == 0) { g_s3_txr[0]++; }
