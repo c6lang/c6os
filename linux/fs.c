@@ -3416,6 +3416,23 @@ u64 lx_fs_copy_file_range(u64 fd_in, u64 uoff_in, u64 fd_out,
 
 /* 文件描述符对应的 VFS 路径（内部指针，文件开着就有效）。
  * G6 的只读文件页缓存要按 (路径, 页偏移) 共享物理页，需要这个。 */
+/* 文件描述符背后的 VFS 节点号（一个打开文件在 VFS 层唯一）。G6 的只读文件页
+ * 缓存用它当键的一部分：比路径便宜，也不用管路径表有没有建起来。
+ * 返回 ~0ull 表示不是普通文件。 */
+u64 lx_fs_fd_node(u64 fd)
+{
+    LxFile *f = fd_get(fd);
+
+    /* 常规文件是 LX_FD_FILE（0），走 VFS 的是 LX_FD_VFS（3）；两种都返回
+     * node。Chrome 的 .so 是前者 —— 一开始只认后者，零拷贝一次都没命中。 */
+    if (f != (LxFile *)0 &&
+        (f->kind == LX_FD_FILE || f->kind == LX_FD_VFS) &&
+        f->node < LX_VDIR_BASE) {
+        return f->node;
+    }
+    return ~0ull;
+}
+
 const char *lx_fs_fd_path(u64 fd)
 {
     LxFile *f = fd_get(fd);

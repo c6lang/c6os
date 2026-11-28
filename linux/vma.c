@@ -146,6 +146,44 @@ static LxVma *stack_growable(u64 as, u64 va)
     return (LxVma *)0;
 }
 
+/* 文件映射页的写保护下降级（G6 零拷贝）：页表里这一页是只读的共享缓存页，
+ * 第一次写复制一份私有页并改成可写。
+ * 由 #PF 的"present + 写"分支调用 —— 那条路不走 lx_vma_fault（只在 not-present
+ * 时进）。返回 1 = 已修好，0 = 这一页不是共享文件页（交给上层报 SIGSEGV）。 */
+int lx_vma_cow(u64 as, u64 va)
+{
+    u64 pg = va & ~4095ull;
+    LxVma *v = lx_vma_find(as, va);
+    u64 spa = 0ull;
+    u32 sw = 0u;
+    u64 npa;
+    u8 *dst;
+    const u8 *src;
+    u64 k;
+
+    if (v == (LxVma *)0 || (v->flags & LX_VM_FILE) == 0u ||
+        (v->prot & C6OS_PROT_W) == 0u) {
+        return 0;
+    }
+    if (port_as_translate(as, pg, &spa, &sw) != 1 || sw != 0u) {
+        return 0;
+    }
+    npa = port_phys_alloc();
+    if (npa == 0ull) {
+        return 0;
+    }
+    dst = (u8 *)port_phys_map(npa);
+    src = (const u8 *)port_phys_map(spa & ~4095ull);
+    for (k = 0ull; k < 4096ull; k++) {
+        dst[k] = src[k];
+    }
+    if (port_as_map(as, pg, npa, 4096ull, v->prot) != 0) {
+        port_phys_free_pages(npa, 1ull);
+        return 0;
+    }
+    return 1;
+}
+
 int lx_vma_fault(u64 as, u64 va)
 {
     u64 pg = va & ~4095ull;

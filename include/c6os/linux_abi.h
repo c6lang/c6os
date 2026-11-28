@@ -484,8 +484,11 @@ u64  lx_fs_linkat(u64 olddirfd, u64 oldpath, u64 newdirfd, u64 newpath);
 u64  lx_fs_mknodat(u64 dirfd, u64 upath, u64 mode, u64 dev);
 u64  lx_fs_write(u64 fd, u64 ubuf, u64 len);
 u64  lx_fs_getdents64(u64 fd, u64 ubuf, u64 len);
+int  lx_vma_cow(u64 as, u64 va);
+
 u64  lx_fs_fd_size(u64 fd);
 const char *lx_fs_fd_path(u64 fd);
+u64 lx_fs_fd_node(u64 fd);
 u64  lx_fs_pread(u64 fd, u64 ubuf, u64 len, u64 off);
 u64  lx_fs_pwrite(u64 fd, u64 ubuf, u64 len, u64 off);
 u64  lx_fs_preadv(u64 fd, u64 uiov, u64 cnt, u64 off);

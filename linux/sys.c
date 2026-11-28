@@ -386,7 +386,7 @@ static u64 g_fmap_ro_maps;
  * 拷贝；未命中的页在拷贝之后放进来。只在 PROT_READ 且非 MAP_SHARED 的映射上
  * 生效（.so 的代码段/只读数据段），PROT_WRITE 的 .data 仍然逐页拷贝。
  * 表满就不再插入（退化成老路径），不回收——和现有 ShmFile 页缓存一致。 */
-#define FMAP_CACHE_MAX 16384u
+#define FMAP_CACHE_MAX 65536u
 
 typedef struct {
     u64 key;                 /* 0 = 空槽；否则是 hash(path, off) | 1 */
@@ -645,6 +645,7 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         u64 fsz = lx_fs_fd_size(fd);
         u64 p = 0ull;
         const char *fpath = (const char *)0;
+        u64 fnode = ~0ull;
         int ro_only = 0;
         static u32 g_fmap_n;
 
@@ -677,10 +678,14 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         }
 
         fpath = lx_fs_fd_path(fd);
+        fnode = lx_fs_fd_node(fd);
         /* 只读判定必须看用户给的 Linux prot（1=R/2=W/4=X）：perm 在开头就被
          * 设成 R|W 了（内核内部按"可读写"建页），拿 perm 判永远是 false。 */
-        ro_only = ((prot & 2ull) == 0ull) && ((vf & LX_VM_SHARED) == 0u) &&
-                  (fpath != (const char *)0) && fpath[0] != '\0';
+        /* 可共享 = 私有文件映射 + 有路径。注意**不看 prot**：Chrome/ld.so
+         * 映射 .so 时都带 PROT_WRITE，之后才 mprotect 收权（D.29），按"mmap
+         * 时只读"根本挑不出映射。这里统一把缓存页只读映射，第一次写由
+         * lx_vma_fault 的文件页 COW 路径复制一份私有页。 */
+        ro_only = ((vf & LX_VM_SHARED) == 0u) && (fnode != ~0ull);
         if (ro_only) {
             g_fmap_ro_maps++;
         }
@@ -690,7 +695,7 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
             u64 k;
 
             if (ro_only) {
-                u64 cpa = fmap_cache_get_(fpath, off + p);
+                u64 cpa = fmap_cache_get_((const char *)0, fnode + ((off + p) << 20));
 
                 if (cpa != 0ull) {
                     if (port_as_map(g_as, at + p, cpa, 4096ull,
@@ -722,13 +727,19 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
                 }
                 (void)lx_fs_pread_k(fd, (u64)kpg, cnt, off + p);
             }
-            if (port_as_map(g_as, at + p, pa, 4096ull, perm) != 0) {
+            if (ro_only) {
+                /* 放进缓存，并且本进程也按只读映射这一页：以后谁写都会 COW，
+                 * 不会把共享的缓存页写脏。 */
+                fmap_cache_put_((const char *)0, fnode + ((off + p) << 20), pa);
+                if (port_as_map(g_as, at + p, pa, 4096ull,
+                                perm & ~C6OS_PROT_W) != 0) {
+                    return neg(LX_ENOMEM);
+                }
+                port_phys_ref(pa);
+            } else if (port_as_map(g_as, at + p, pa, 4096ull, perm) != 0) {
                 return neg(LX_ENOMEM);
             }
             g_fmap_pages++;
-            if (ro_only) {
-                fmap_cache_put_(fpath, off + p, pa);
-            }
             p += 4096ull;
         }
     }

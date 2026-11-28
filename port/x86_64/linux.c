@@ -92,7 +92,10 @@ int x86_exc_dump(LxRegs *r, u64 cr2)
         u32 e = (u32)p[1];
 
         if ((e & 1u) != 0u) {
-            if (port_pf_resolve(cr2, e) != 0) {
+            /* present + 写：先按内核自己的 COW 表修；修不了再试"文件映射页的
+             * 零拷贝 COW"（共享只读缓存页 → 复制私有页，G6）。 */
+            if (port_pf_resolve(cr2, e) != 0 ||
+                lx_vma_cow(port_as_current(), cr2) != 0) {
                 if ((p[3] & 3ull) != 3ull) {
                     port_puts("[kpf] fixed err=");
                     dbg_hex(p[1]);
