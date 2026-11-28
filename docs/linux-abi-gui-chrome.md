@@ -1888,3 +1888,205 @@ Bail out! Gtk:ERROR:...
 
 G5-FB（截图）路线仍然卡在 renderer 的 `clock_gettime` 忙循环（D.11 里记的现象，
 本轮 epoll 归属修复后未消失）。
+
+### D.17 D.16 根因：rootfs 缺 `shared-mime-info` 的编译产物（gdk-pixbuf 走 GIO mime sniffing）
+
+D.16 的 GTK 断言不是一个 GTK 的边角 bug，也不是文件映射坏了，而是
+**Chrome rootfs 里根本没有 `/usr/share/mime/magic`**：Alpine 的
+`libgdk_pixbuf-2.0.so` 编译时开了 GIO mime sniffing，选 loader 之前要先让 GIO
+认出 `image/png`；GIO 的 magic 数据库来自 `shared-mime-info` 包，而 apk 里只有
+XML，`magic`/`mime.cache` 是 post-install trigger 用 `update-mime-database`
+生成的 —— `tools/fetch-apk.py` 只解包、不执行 trigger，于是 rootfs 里只有
+`usr/share/mime/packages/freedesktop.org.xml`，没有任何编译产物。认不出 MIME
+→ 没有 loader 匹配 → `GDK_PIXBUF_ERROR_UNKNOWN_TYPE`（"Unrecognized image
+file format"）→ GTK 图标加载失败 → `g_assert_no_error` → `Bail out!` → Chrome
+abort。日志里 crashpad 的 `[ptrace] attach ...` 是 abort 之后的收尸，是结果不是原因。
+
+二分过程（每条都能单独复现）：
+
+1. **guest 内解一张普通 PNG 也失败**。`tests/g5spawn.c` 的探针用 rootfs 自带
+   `gdk-pixbuf-thumbnailer` 解 `/usr/share/icons/hicolor/16x16/apps/chromium.png`
+   （磁盘文件，不经过 GResource）：
+
+   ```
+   ** (gdk-pixbuf-thumbnailer:8): WARNING **: Could not thumbnail
+      '.../chromium.png': Couldn't recognize the image file format for file
+      ".../chromium.png"
+   gprobe: thumbnailer[file] exit=1
+   ```
+
+   说明问题在"格式识别/loader 选择"，与 GResource、与 GTK 都无关。
+
+2. **资源数据本身是好的**。同一探针解析 `libgtk-3.so.0` 的 ELF 段表，把
+   `.gresource.gtk` 分别 `mmap` 和 `pread` 后逐字节比对：
+
+   ```
+   gprobe: gres off=0x493dc8 sz=2330008 map_magic=47566172 pre_magic=47566172
+   gprobe: gres diff=0/2330008
+   gprobe: png_sig map=218 pre=218 first_map=0x3e88 first_pre=0x3e88
+   gprobe: first_res_png len=462
+   gprobe: wrote /tmp/gpres.png 462/462
+   ```
+
+   映射和读文件 100% 一致、218 个 PNG 签名都在、切出来的第一张就是完整 PNG。
+   D.16 可疑点 2（file-hole 零页）排除。
+
+3. **同一份 rootfs 在宿主上能解码**（用 rootfs 的 musl loader 直接跑）：
+
+   ```
+   $ LD=build/x86/alpine/chrome/root/lib/ld-musl-x86_64.so.1
+   $ $LD --library-path .../lib:.../usr/lib .../usr/bin/gdk-pixbuf-thumbnailer \
+         .../chromium.png /tmp/x.png        # RC=0，输出 256x256 RGBA PNG
+   ```
+
+   且把 loader 目录和 `loaders.cache` 都指到不存在的位置仍然 RC=0 ——
+   png 是 builtin，**loaders.cache 与 png loader 缺失不是原因**（D.16 可疑点 1 证伪）。
+
+4. **反转实验坐实 MIME 数据库**。同一二进制、同一 rootfs，在宿主上把
+   GIO 的数据目录指空：`XDG_DATA_DIRS=/nonexistent` → 复现 guest 的
+
+   ```
+   Could not thumbnail '.../chromium.png': 识别文件“...”的图像文件格式失败
+   ```
+
+   （中文 locale 下就是同一句 "Couldn't recognize the image file format"）；
+   把 `XDG_DATA_DIRS` 指回 rootfs 的 `usr/share`（先跑一次
+   `update-mime-database` 生成 `magic`）→ 同一条命令 RC=0 解码成功。
+   `nm -D libgdk_pixbuf-2.0.so.0.4200.12` 里 `g_content_type_guess` /
+   `g_content_type_from_mime_type` / `g_content_type_equals` 都是未定义符号，
+   证实这个 build 的 loader 选择走 GIO 而不是纯 magic bytes。
+
+**修法（构建期补齐，guest 不用跑任何东西）**：`Makefile` 的 `$(CHROME_MARK)`
+规则在 `fetch-apk.py` 解包之后，用 rootfs 自带的 musl loader 在宿主上跑一次
+`usr/bin/update-mime-database usr/share/mime`，并断言 `magic` 已生成；包列表里
+显式加上 `shared-mime-info`。这样从干净 tarball 重建也会自动补上，Chrome rootfs
+的 initramfs 条目从 2479 涨到 3411（多出来的就是 mime 数据库）。
+
+**验证**：
+
+- `tests/g5spawn.c` 保留了这条最小回归探针（`gprobe:` 前缀）：每次 G5 启动先用
+  rootfs 自带的 thumbnailer 解一张真实 PNG，修复后 serial 里是
+
+  ```
+  gprobe: gdk-pixbuf png decode ok (exit=0)
+  ```
+
+- 修复后的 G5 serial 里 **`Gtk:ERROR` / `Bail out!` / crashpad `[ptrace] attach`
+  全部消失**，Chrome 越过 GTK 初始化继续 Wayland：GTK 主循环线程（`gmain`）出现、
+  完成 `xdg_toplevel#18.configure` 交互、`wl_surface#3.attach(nil,0,0)` +
+  `wl_surface#3.commit()` + `xdg_surface#17.configure`、设置页面标题等（见
+  G.5 的 `g5-20261128-133813` 与 `g5-20261128-133933` 两份 artifacts）。
+
+**本轮没有解决、但已经和本卡点分开的**：Chrome 在 8s（验收脚本的 settle 时间）
+内还没有提交第一帧 shm buffer，45s settle 的诊断跑里依旧没有红色测试页
+（`region-color ... ratio 0.000`），约 90s 后收到 `[lx] exc vec=3`（int3，
+Chrome 自己 `BreakDebugger`/CHECK 路径触发，crashpad 随后 attach）——这是
+"Wayland 首帧/Browser 主线程"这条线上的下一个卡点，不是 GTK 图标加载问题；
+`--gtk-version=0` 之类的绕法不再需要。
+
+
+### D.17 G5-FB 转绿：Chrome 131 在客户机里真的把首帧画到了 fb0
+
+`tools/check-linuxabi-g5-fb.sh` 从红转绿（`PASS: linuxabi-g5-fb（Chrome 131
+首帧像素上屏：fb0 采样到红色测试页）`）。三个改动缺一不可，每一条都是先看到
+现场才定位的：
+
+1. **必须去掉 `--deterministic-mode` / `--run-all-compositor-stages-before-draw`。**
+   deterministic mode 打开的是 `BeginFrameControl`，合成器改成"等浏览器侧显式
+   送 BeginFrame"，客户机里这个 BeginFrame 永远不来，renderer 就死在一个
+   `clock_gettime`（syscall 0xe4）忙循环里 —— D.8.2/D.11 记的"GPU channel 卡住"
+   就是这个现象。去掉后走正常的定时 BeginFrame 源，`--headless=old
+   --screenshot` 在 20 s 内产出 PNG（串口里是 Chrome 自己打的
+   `2799 bytes written to file /tmp/g5shot.png`）。
+2. **`g5shot` 写完 `/dev/fb0` 之后必须 `ioctl(C6FBIOFLUSH)`。** `/dev/fb0` 是
+   PMM 里的 RAM 扫描缓冲（1280x800 XRGB8888），QEMU `screendump` 采的是 boot16
+   设出来的 VBE 面板（800x600）；只有 `C6FBIOFLUSH` 会把脏矩形缩放 blit 到物理
+   LFB。少了这一步 screendump 永远是 `(0,0,0)` 480000 像素。
+3. **测试页要有可见内容。** `tools/ppm_check.py --nonblank` 要求画面不是单一
+   颜色，纯红底页面永远过不了；页面改成红底 + 顶部黑色 `hi` 标题（在采样区域
+   80,120,640,400 之外），红色占比仍远超 0.35，`keydown` 改背景色的行为不变。
+
+另外 `g5shot` 的 stdout 改成无缓冲（`_IONBF`）：串口控制台下 printf 是全缓冲
+的，进程一崩，之前所有诊断输出都会丢，"看不到输出"曾被误读成"没跑起来"。
+
+当前证据链（`build/x86/artifacts/g5fb-*/serial.log`）：
+
+```
+g5fb-shot=800x600
+g5fb-px avg=255,0,0 max=255,0,0 n=480000     # 客户机自己解出来的截图是纯红
+g5fb-flush=1280x800                          # C6FBIOFLUSH 成功
+g5fb-done
+g5fb-rc=0
+```
+
+之后 QEMU `screendump` 出来的 `g5fb.ppm` 是 800x600 全 `(255,0,0)`，门限断言
+（非单色 + 区域红占比）通过。**至此"Chrome 渲染出的像素真的上屏"这条链路
+（Chrome → PNG → g5shot → /dev/fb0 → C6FBIOFLUSH → VBE LFB → QEMU 采样）
+第一次全通。**
+
+### D.18 G5（Wayland 浏览器模式）的 GTK abort 已修：rootfs 缺 shared-mime-info
+
+现象（D.16）：Chrome 在 `--ozone-platform=wayland` 下仍会初始化 GTK，GTK 从
+`libgtk` 的 gresource 里取内置 PNG 图标时 gdk-pixbuf 报
+
+```
+Unrecognized image file format (gdk-pixbuf-error-quark, 3)
+-> Gtk:ERROR:gtkiconhelper.c:495 -> Bail out! -> abort
+```
+
+排查结论（三步，前两步都是排除法）：
+
+1. 宿主侧 `gresource extract libgtk-3.so.0.2411.32
+   /org/gtk/libgtk/icons/16x16/status/image-missing.png` 得到的 PNG 是好的
+   （576 B，PNG magic 正常），rootfs 里的 `chromium.png` 也是好的（662 B）——
+   文件内容没坏，不是文件页映射串页；
+2. Alpine 的 gdk-pixbuf 把 PNG/JPEG **编进核心库**（`libgdk_pixbuf` 直接
+   `DT_NEEDED libpng16.so.16 / libjpeg.so.8`，`nm -D` 有 40 个 png 符号），
+   loaders 目录里本来就没有 png/jpeg 模块 —— "缺 png loader"不成立；
+3. 真凶：Alpine 的 gdk-pixbuf 开了 **GIO mime sniffing**（依赖
+   `g_content_type_guess`），选 loader 前必须先由共享 MIME 数据库认出
+   `image/png`。`shared-mime-info` 包只装 XML，编译产物
+   `/usr/share/mime/{magic,mime.cache,globs2}` 依赖 apk 的 post-install
+   trigger（`update-mime-database`），而 `tools/fetch-apk.py` 只解包、不跑
+   trigger —— 所以 rootfs 里没有 `magic`，连合法 PNG 都认不出来。
+
+修复（`Makefile` 的 `CHROME_MARK` 规则）：把 `shared-mime-info` 加进依赖闭包，
+在**宿主**上用 rootfs 自带的 musl loader 跑一次
+`update-mime-database $(CHROME_ROOT)/usr/share/mime`，并断言生成的 `magic`
+非空；目标机不再跑任何东西。`tests/g5spawn.c` 增加 `gprobe()`：每次 G5 启动先
+用 rootfs 的 `gdk-pixbuf-thumbnailer` 真解一张 PNG，把这类"rootfs 打包回归"
+在启动阶段就暴露（`gprobe: gdk-pixbuf png decode ok/FAIL`）。
+
+效果：`Gtk:ERROR` 计数从每条必现降到 0，Chrome 能走到 `g5-ready`，在 c6wl 上
+完成 `wl_compositor/wl_shm/wl_seat/wl_output/xdg_wm_base` 绑定、`create_surface`
+→ `get_xdg_surface` → `get_toplevel` → buffer-less 的首次 `commit`。
+
+### D.19 G5 剩余卡点：Chrome 建了窗口但不 attach 真实 buffer
+
+修复 GTK 之后（`build/x86/artifacts/g5-20261128-133246` 起）现场变成：
+
+```
+-> wl_shm#5.create_pool(new id wl_shm_pool#16, fd 72, 2304)   # 小 pool（cursor/空窗口）
+-> wl_surface#3.attach(nil, 0, 0)                             # 只 attach nil
+-> xdg_wm_base#8.get_xdg_surface(new id xdg_surface#21, wl_surface#19)
+-> xdg_surface#21.get_toplevel(new id xdg_toplevel#22)
+-> wl_surface#19.commit()
+```
+
+即：窗口和 xdg 握手都做了，`attach` 的永远是 `nil`，从没有真实 `wl_buffer`，
+所以 c6wl 没有东西可画，screendump 仍是全黑。c6wl 这边已经每个
+`commit` 都会在 `!has_buffer` 时补 `xdg_surface.configure`（D.14 的"get_toplevel
+立刻发"保留，双保险），`wl_shm.format(ARGB8888/XRGB8888)` 也已经在 `bind`
+之后就发；所以下一步要查的不是协议时序，而是 **Chrome 侧的合成器为什么不产帧**：
+
+- 同一份代码在 `--headless=old` 下能出 PNG（D.17），说明 renderer/合成器本身
+  是好的，差别只在"有没有 Wayland 窗口"这条输出路径；
+- 现场里 `[st]` 线程快照显示若干线程的 syscall 环几乎全是 `0xe4`
+  （`clock_gettime`），且 `HangWatcher` 一直存在——要继续分清楚是正常
+  MessagePump 空转，还是 viz/GPU 线程在等一个永远不会完成的任务；
+- 候选方向：`--single-process --in-process-gpu` 在浏览器模式下把 viz 也塞进
+  主进程，配合 `--disable-gpu` 可能走到"没有可用 GL"的降级分支上卡住；可以试
+  `--disable-gpu-compositing`、`--use-gl=disabled`、或者干脆去掉
+  `--in-process-gpu` 让 GPU 线程在独立进程里跑（我们有 fork/exec 与
+  `/proc` 支持，代价是 rootfs 里需要有 `chrome_crashpad_handler` 之外的
+  子进程生命周期支持）。
