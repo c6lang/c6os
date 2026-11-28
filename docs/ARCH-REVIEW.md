@@ -748,3 +748,81 @@ ppTask 被唤醒                ❌ 四种内核 API 全部无效
 `wait_obj + wait_kind + state==BLOCKED` 找到任务并把它转为 READY。
 
 **在修好之前，ppTask 只能进入一次，WiFi 不可能完成关联。**
+
+---
+
+## 十四、★★★★ 调度层面的最终定位（§2365-§2368）
+
+### 1. 三个任务的真实状态（真板读取 `g_tasks`）
+
+```
+slot 0: id=1 state=2 (RUNNING) prio=1 entry=s3_win_wifi_main_task
+slot 1: id=2 state=1 (READY)   prio=2 entry=s3_pp_task_entry
+slot 2: id=3 state=0 (FREE)
+```
+
+**⇒ 主任务一直在 RUNNING（prio=1），ppTask 一直 READY（prio=2）。
+在 `S3_NO_PREEMPT=1` 的**协作式**调度下，ppTask 永远轮不上。**
+
+### 2. 主任务为什么不让出
+
+**`port/s3/win_island.c` 里两处纯自旋：**
+
+```c
+/* s3_win_wifi_main_task() 末尾 */
+*(volatile unsigned int *)0x50001200u = rc;
+for (;;) { }                    ← ① 纯自旋，永不让出
+```
+
+**① 已修：改成 `for (;;) { (void)s3_w2c_task_delay(1u); }`**
+
+**但真板验证显示主任务仍在 `state=2`，说明它还在 `s3_win_wifi_main()`
+**内部**没返回 —— 所以①不是当前的瓶颈。**
+
+### 3. 协作模式下的让出根本不起作用（实测）
+
+**在 `s3_timer_sweep` 里加 `port_task_yield()`，三种频率的实测：**
+
+| 让出频率 | 日志行数 | ppTask 状态 |
+|---|---|---|
+| 每 4 轮 | 334（严重破坏） | **仍是 READY** |
+| 每 64 轮 | 1251（无影响，扫掠总共只跑 100 次） | READY |
+| 每 256 轮 | 1251 | READY |
+
+**⇒ 即使激进让出把日志压到 334 行，ppTask **依然是 READY 不被调度**。
+`port_task_yield()` 在 `S3_NO_PREEMPT` 下不做任务切换。**
+
+### 4. 唯一的正解：打开抢占 —— 但代价明确
+
+**去掉 `S3_NO_PREEMPT=1` 后链接失败：**
+
+```
+region `IRAM' overflowed by 128 bytes
+```
+
+**128 字节是抢占路径的 IRAM 代码量。但**真正的障碍不是这 128 字节**，
+而是 `port/s3/irq.c` 里那段注释写清楚的架构问题：**
+
+> Xtensa 只有 4 个窗口，windowed 调用链在深度 ≤3 时祖先窗口还活在寄存器文件里；
+> 在中断里直接切走 = 让另一个任务去轮转窗口文件 ⇒ 回来时祖先窗口已被覆盖，
+> `retw` 用错 a0（真板上表现为 cause=0/29、a0 垃圾、a1 变成 0x3fcb95f2）。
+
+**⇒ 打开抢占必须同时完成"中断里安全 spill 整圈窗口"的改造。
+这正是 `docs/ARCH-REVIEW.md` 第一章评审里列的第一项缺失能力。**
+
+### 5. 本轮的功能性收益（已入库）
+
+| 改动 | 效果 |
+|---|---|
+| **去掉 `S3_PP_PUMP`（手动泵）** | 日志 1214 → **1251** 行；`m f auth` **0 → 1** |
+| `w_ticks` 增加 `S3_TICK_WAKE`（forever→2 tick） | 让 ppTask 的 recv 能返回，不再永久卡死 |
+| `s3_win_wifi_main_task` 末尾不再纯自旋 | 主流程返回后不再独占 CPU |
+| `s3_recv_cwrap` 增加消息探针 | 首次测得 ppTask 收到的消息码=3、handler=0x3fcd0524 |
+
+**ppTask 现在能成功收到消息（`[21]=1`，返回码 1），但收完一条就变 READY 饿死。**
+
+### 结论
+
+**WiFi 的最后一道墙已经从"消息投递"精确定位到"协作式调度饿死 ppTask"。
+越过它需要打开抢占 + 完成中断内的窗口 spill —— 这是内核级重构，
+不是端口补丁。**

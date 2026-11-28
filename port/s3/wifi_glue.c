@@ -1864,9 +1864,23 @@ int s3_recv_ret(int r, void *item)
 #ifdef S3_RECV_CWRAP
 /* §1536：`_queue_recv` 的普通 windowed C 包装（可重入）。 */
 int osi_queue_recv_body(void *qh, void *item, u32 ticks);
+__attribute__((section(".flash.text"), noinline))
+static void s3_recv_probe(int r, void *item)
+{
+    extern volatile u32 g_s3_diag[];
+    g_s3_diag[18] = (u32)r;
+    if (r == 1 && item != 0) {
+        g_s3_diag[19] = *(volatile u32 *)item;
+        g_s3_diag[20] = *(volatile u32 *)(void *)((u8 *)item + 4u);
+        g_s3_diag[21] = g_s3_diag[21] + 1u;
+    }
+}
 int s3_recv_cwrap(void *qh, void *item, u32 ticks)
 {
-    return osi_queue_recv_body(qh, item, ticks);
+    int r = osi_queue_recv_body(qh, item, ticks);
+    /* §2365 ppTask 唯一调用的入口，记录它真正拿到的消息（探测体放 flash 省 IRAM） */
+    s3_recv_probe(r, item);
+    return r;
 }
 #endif
 
@@ -7516,6 +7530,16 @@ void s3_timer_sweep(void)
                 (void)os_task_resume(2u);
             }
         }
+        /* §2366 ★★★★★ 真板实测：ppTask 唯一一次 recv 成功后就变成 READY
+         * （state=1）但 switches=0 —— 因为 S3_NO_PREEMPT=1 是**协作式**调度，
+         * 主任务不让出，READY 的 ppTask 永远轮不上。
+         * 这里每 8 轮扫掠让出一次 CPU，给它排空队列的机会。 */
+        { extern volatile u32 g_s3_pp_pump_n;
+          g_s3_pp_pump_n = g_s3_pp_pump_n + 1u;
+          if ((g_s3_pp_pump_n & 255u) == 0u) {
+              extern void port_task_yield(void);
+              port_task_yield();
+          } }
     }
     extern void ieee80211_timer_do_process(void *msg);
     extern volatile u32 g_s3_diag[];

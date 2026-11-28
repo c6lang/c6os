@@ -1038,7 +1038,11 @@ void s3_win_wifi_main_task(void *arg)
     rc = s3_win_wifi_main();
     /* 结果写进 RTC（窗口ed 里不能直接调 call0 的 s3_beacon） */
     *(volatile unsigned int *)0x50001200u = rc;
-    for (;;) { }
+    /* §2367 ★★★★★ 这里原来是 `for (;;) { }` —— 纯自旋、永不让出。
+     * 真板实测：主任务 prio=1 一直 RUNNING，ppTask(prio=2) 状态 READY
+     * 但 switches=0，永远轮不上（S3_NO_PREEMPT=1 是协作式调度）。
+     * 改成每轮主动延时 1 tick，ppTask 才有机会消费 xphyQueue 里的消息。 */
+    for (;;) { (void)s3_w2c_task_delay(1u); }
 }
 
 /* ---- windowed 调用链跨任务切换的压力实验 --------------------------------
