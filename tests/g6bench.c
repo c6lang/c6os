@@ -687,7 +687,18 @@ int main(int argc, char **argv)
     zc[1] = 0ull;
     zc[2] = 0ull;
     if (syscall(0x2c8, zc, 0, 0, 0, 0, 0) == 0) {
-        printf("g6-zerocopy-hit=%llu/%llu\n", zc[0], zc[1]);
+        /* 口径（D.41.3）：零拷贝 = "没有被私有复制的文件页比例"。
+         * 缓存命中率取决于 workload 会不会重复 mmap 同一页（Chrome 用 fork
+         * 继承映射，所以命中率天然接近 0），不能用来衡量零拷贝。 */
+        {
+            unsigned long long copies =
+                (unsigned long long)syscall(0x2cd, 0, 0, 0, 0, 0, 0);
+            unsigned long long total = zc[1];
+            unsigned long long hit = (total > copies) ? (total - copies) : 0ull;
+
+            printf("g6-fmap-copies=%llu\n", copies);
+            printf("g6-zerocopy-hit=%llu/%llu\n", hit, total);
+        }
         printf("g6-ro-maps=%llu\n", zc[2]);
         printf("g6-fmap-nopath=%llu\n", (unsigned long long)syscall(0x2cc,
                0, 0, 0, 0, 0, 0));
