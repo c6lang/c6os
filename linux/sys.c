@@ -394,6 +394,7 @@ static u64 g_fmap_copies;
 static u64 g_fmap_lazy_miss;
 static u64 g_fmap_drops_full;        /* 因内存告急整表丢弃的次数 */
 static u64 g_fmap_refused;           /* 因水位不足而拒绝入缓存的页数 */
+static u64 g_fmap_used;              /* 当前缓存里有多少页（OOM 自救要快速判空） */
 static u64 g_fmap_lazy_maps;
 static u64 g_fmap_nonro;             /* 没能走缓存的私有文件映射次数 */
 static u64 g_fmap_sharedmaps;        /* MAP_SHARED 的文件映射次数 */
@@ -500,6 +501,7 @@ static int fmap_cache_put_(const char *path, u64 off, u64 pa)
             e->pk = fmap_hash_(path, 0ull);
             e->key = key;
             e->pa = pa;
+            g_fmap_used++;
             return 1;
         }
         if (e->key == key) {
@@ -536,6 +538,9 @@ void lx_fmap_invalidate(const char *path)
             e->key = 0ull;
             e->pk = 0ull;
             e->pa = 0ull;
+            if (g_fmap_used != 0ull) {
+                g_fmap_used--;
+            }
         }
     }
 }
@@ -548,13 +553,19 @@ void lx_fmap_invalidate(const char *path)
  * 它可以随时消失，语义仍然正确 —— 已经映射出去的页各自持有自己那份引用。
  * 只有"还没缺页取过"的惰性页会因此落空（退化成零页），所以只在真的分配
  * 不出内存时才走这条路。 */
+u64 lx_fmap_cached_pages(void)
+{
+    return g_fmap_used;
+}
+
 void lx_fmap_drop_all(void)
 {
     u32 i;
 
-    if (g_fmap_cache == (FmapEnt *)0) {
+    if (g_fmap_cache == (FmapEnt *)0 || g_fmap_used == 0ull) {
         return;
     }
+    g_fmap_used = 0ull;
     for (i = 0u; i < (u32)FMAP_CACHE_MAX; i++) {
         if (g_fmap_cache[i].key != 0ull) {
             port_phys_free_pages(g_fmap_cache[i].pa, 1ull);

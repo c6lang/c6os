@@ -3890,3 +3890,36 @@ PASS: t_s3_display（fb0 画布 → 240x240 RGB565 面板：1:1/2x/stride/非法
    （`fb` 是整帧、`fb_w` 是行宽、`y` 是绝对行），所以下一步如果 RAM 紧，可以
    按行带流式转换 + `blit_rect` 逐带推屏，把 115KB 降到几 KB。这一条留作
    优化项，不影响本轮的验收结论。
+
+### D.52 分配不到页框时先丢页缓存（通用自救）+ G1 仍是既有红
+
+D.45 只在"内核自己填文件页"的地方做了丢缓存重试，`clone`/COW/页表分配这些
+port 路径照样直接看到 `free_kb=0`。这轮把自救下沉到 `port_phys_alloc()`：
+
+```c
+/* port/x86_64/mmu.c，扫不到空页框时 */
+if (lx_fmap_cached_pages() != 0ull) {   /* 缓存里有东西才值得丢 */
+    lx_fmap_drop_all();
+    return port_phys_alloc();           /* 重扫一遍 */
+}
+/* 还不行才是真 OOM */
+```
+
+为此 `linux/sys.c` 给缓存加了 `g_fmap_used` 计数（put 时 ++、单条失效和整表
+丢弃时 --），`lx_fmap_cached_pages()` 让 port 层 O(1) 判断"值不值得丢"。
+
+#### D.52.1 G1 依旧是既有红，但失败形态变了
+
+`check-linuxabi-g1-chrome.sh` 仍是 `chrome-headless-rc=139`，串口里还有 171 次
+`[oom] pmm alloc failed`，崩溃点从"COW 取页失败"变成"not-present 写缺页
+（`err=0x6 cr2=0x7efffd7f8000`）修不好"。
+
+结论不变：**G1 在 `a7629cc` 基线（本轮所有改动之前）就是红的**（D.45.1 已用
+基线对照证过：退回后是 300 秒超时，现在是 OOM/缺页），根子是 headless Chrome
+在这套内存模型下要 3GB 级物理页，而内核没有回收器（只有"丢页缓存"这一档）。
+这条留给"页回收 + 惰性映射联动"的专项，不挡 G 线其它门。
+
+#### D.52.2 回归
+
+自救逻辑加了之后：G6、G8 两条内存最重的门全部复跑（见下），G4/G5/G5-fb/
+G5-in/G7 在前一轮已复跑通过。
