@@ -3578,3 +3578,73 @@ PASS: linuxabi-g5（Chrome Wayland 窗口 + 键盘输入改变页面）
   `xdg_toplevel#19` 不是同一个窗口）。键盘已经转绿，指针这一项记进遗留：
   下一步让 compositor 把 enter/按键/按钮都发到同一目标 surface，并把
   `xdg_toplevel` 的 `set_window_geometry` 对齐。
+
+### D.47 G8 现状审计（本轮只读盘点，未动实现）
+
+D.46 之后 G0~G7 里只剩 G1（既有红，见 D.45.1）和 G8。G8 一直是"可选"且语义
+含糊，这一轮先把现状钉死，免得下一轮再猜。
+
+#### D.47.1 文档里有两个"G8"
+
+| 位置 | 内容 | 本质 |
+| --- | --- | --- |
+| `docs` §G8（:908-912） | fb0/evdev 的 `OsFileOps` 接到 `port/s3/panel.c`（RGB565、`C6FBIOFLUSH`）；验收：S3 屏上跑 `t_s3_gui` 等价程序 + fb0 写像素 | **ESP32-S3 显示复用** |
+| `docs` D.8.5（:1620-1628） | `echo mem > /sys/power/state` → 冻结用户态 → 保存设备状态 → `hlt` 等唤醒 → 恢复；验收：`check-linuxabi-g8.sh` 断言 S3 前后 chrome pid 不变、fb 内容一致、时间戳 ±1 tick | **ACPI S3 休眠** |
+
+两件事同名不同物，文档从未说明关系；`tools/check-linuxabi-g8.sh` **不存在**
+（`tools/` 只有 g1~g7），Makefile 只有宿主单测 `check-host-g8`（`Makefile:1539`）。
+
+#### D.47.2 显示复用：只到"交叉编译通过 + 宿主单测 PASS"
+
+- 纯逻辑在 `rt/display565.c`，宿主单测 `tests/host/t_display565.c` 实跑 PASS；
+- S3 后端 `port/s3/display.c:18-29`（`os_display_present` → `s3_lcd_blit`）在
+  `S3_OBJ_FULL`（`Makefile:100-105`）里，交叉编译过；
+- 但唯一的调用点 `linux/fb.c:174-186` 是**死代码**：`linux/fb.c` 只有 x86 的
+  编译规则（`Makefile:1397`），Xtensa 构建根本不编它。
+
+#### D.47.3 ACPI S3 休眠：零实现
+
+- 没有 `/sys`：`linux/fs.c:4675` 的 `root_names[]` 只有 `meminfo…sys…self`
+  （`sys` 是 `/proc/sys` 的目录项），`include/c6os/linux_proc.h:59-74` 无
+  `LX_FD_SYS`；`linux/fs.c:2513 proc_id_()` 只映射 `proc/...`；
+- 没有 ACPI：全仓 `0x604|PM1a|SLP_TYP` 0 命中；
+- 没有全局冻结器：只有按 pid 的 `LX_P_STOP`（`linux/proc.c:790`、`:1370`）；
+- 没有 RTC alarm：`port/x86_64/console.c:23-36` 只有 `cmos_read_`；
+- `port_idle()` 只有 `sti; hlt`（`port/x86_64/console.c:136-141`）。
+
+#### D.47.4 `make s3` 的链接失败是既有问题，且不止一个符号
+
+- 目标链：`Makefile:130 s3` → `Makefile:380-383` 链接 `$(S3_OBJ)`；
+- `port/s3/wifi_glue.c:5851` 无条件定义 `__wrap_ieee80211_send_setup` 并引用
+  `__real_ieee80211_send_setup`；`port/s3/wifi_stub.c` 只补了 12 个
+  `__real_*` 桩，**缺 7 个**：
+  `__real_ieee80211_regdomain_check_channel`、`__real_ieee80211_send_setup`、
+  `__real_ieee80211_timer_process`、`__real_ppTask`、
+  `__real_scan_bitmap_to_channel_list`、`__real_set_channel_rfpll_freq`、
+  `__real_wDev_AppendRxBlocks`；
+- 引入提交 `e0bd750`（2026-11-24，wrap 改造）没同步补桩；G8 的显示改动
+  `4105231` 没碰 WiFi —— **既有失败，与本轮无关**，但挡在所有真机验收之前。
+
+#### D.47.5 evdev → S3 按键挂起：没有实现
+
+- x86 侧所有按键都汇到 `linux/evdev.c:381 lx_evdev_push()`（i8042 在
+  `port/x86_64/irq.c:330`、注入在 `linux/evdev.c:477`），里面没有挂起分支；
+- `linux/evdev.c:29-33` 只定义 `KEY_ENTER/KEY_A/KEY_Z/KEY_SPACE`，全仓无
+  `KEY_POWER/KEY_SLEEP`；
+- S3 板级三键在 `port/s3/button.c:133 s3_btn_take_event()`，只有测试消费
+  （`tests/t_s3_gui.c6:121`），且 S3 构建不编 `linux/evdev.c`（`Makefile:1401`
+  只有 x86 规则）。
+
+#### D.47.6 下一轮 G8 的落地顺序（按依赖）
+
+1. 补 7 个 `__real_*` 桩，让 `make s3` 回到能出 `c6os.elf`（`port/s3/wifi_stub.c`）；
+2. 拆编号：显示复用（ESP32-S3）与 ACPI S3 休眠分开写进文档与状态表；
+3. 让 fb0→面板可达：给 Xtensa 编 `linux/fb.c`，或把 `os_display_present`
+   直接挂到 S3 GUI 任务；
+4. `/sys/power/state`：`linux/fs.c` 加 `LX_FD_SYS` 与可写节点；
+5. PM 核心 `lx_pm_suspend()/lx_pm_resume()`：全局冻结（复用 `LX_P_STOP`）、
+   保存 fb 画布（`C6FBIOFLUSH`）、保存时基；
+6. 唤醒源：ACPI PM1a_CNT(0x604) + RTC alarm / 串口字符，`port_idle()` 配套；
+7. 按键触发：`lx_evdev_push()` 里认 `KEY_POWER/KEY_SLEEP`；
+8. `tools/check-linuxabi-g8.sh`：QEMU 侧用 QMP `system_wakeup` 触发唤醒，断言
+   chrome pid 不变、fb 内容哈希一致、时间戳 ±1 tick；真机侧再说。
