@@ -393,7 +393,6 @@ _vec_exc:
 _vec_default:
     /* §946: a2 在下面会被当 RTC 基址冲掉，先存故障现场 a2 到 +60 */
     movi    a3, 0x50000100
-    s32i    a2, a3, 60
     /* §2340 **记录中断相关的三个关键寄存器，定位 EXCCAUSE=9 的来源。**
      * intenable / interrupt（当前挂起位）/ 中断矩阵的当前状态。 */
     /* §§1448 ★ **把 a4..a7 也存下来**。
@@ -405,14 +404,12 @@ _vec_default:
      * 那些偏移恰好是 `s3_trap`自己的现场记录区
      * （§308，0x50000140 起），两边互相覆盖就白记了。
      * a3 此时是 RTC 基址、尚未被冲掉，所以能直接当基址。 */
-    s32i    a4, a3, 128
     /* 未处理向量/双重异常现场存进 RTC 慢速内存（CPU 复位后不丢，esptool
      * read-mem 0x50000100 起 16 字节即可读到）：
      *   +0x100 标记 0xBAD0 / +0x104 EXCCAUSE / +0x108 EXCVADDR / +0x10C EPC1
      * 注意别往 DRAM 写（原来写的 0x3FCF0004 已经超出 DRAM 末端 0x3FCEF000，
      * 一写就是二次异常，什么线索都留不下来）。 */
     movi    a2, 0x50000100
-    s32i    a3, a2, 36          /* §290 +0x124：进的是哪个 default 槽位 */
     movi    a3, 0x0000BAD0
     s32i    a3, a2, 0
     rsr     a3, exccause
@@ -425,8 +422,6 @@ _vec_default:
      * WINDOWSTART。定位 windowed 的 retw 非法指令必须看这几个值。 */
     rsr     a3, ps
     s32i    a3, a2, 16
-    s32i    a0, a2, 20
-    s32i    a1, a2, 24
     rsr     a3, windowbase
     s32i    a3, a2, 28
     rsr     a3, windowstart

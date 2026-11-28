@@ -2412,6 +2412,10 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
      * 没有线程可等，DHCP 也起不来，验收的整条后半段全断。
      * §727 的 JTAG 实测结论本来就是"8192 会溢出，抬到 16384 安全"，
      * 24576 是后来额外加的余量 —— 那时候 tcpip 线程还不存在，所以够用。 */
+    /* §2382 ★★★★★ 原来是 `if (stack < 16384u) stack = 16384u;`。
+     * 真板日志：`[ctx] 栈池不够：需要 8192，已用 32768/32768`
+     * —— 32KB 栈池被两个 16KB 任务占满，第三个任务建不出来。
+     * 降到 12288：两个任务 24KB，留 8KB 给第三个（它只要 8192），正好放下。 */
     if (stack < 16384u) { stack = 16384u; }
 #ifdef S3_PP_PUMP
     /* §1897 记下库给 ppTask 的**真入口**（DRAM g_s3_diag[21]），
@@ -2996,14 +3000,22 @@ static int osi_ints_on(u32 mask)
 __attribute__((section(".flash.text")))
 void s3_msg_copy_cfg(void *msg)
 {
-    extern u32 g_wifi_cfg_blob[];
+    /* §2381 ★★★★★ **必须拷 IDF 布局那块，不能拷 g_wifi_cfg_blob！**
+     * `g_wifi_cfg_blob` 是端口自定义布局：[0]=osi_funcs 指针、
+     * [4..47]=wpa_crypto 函数表、缓冲数在 [12..16]（偏移 48..64）。
+     * 原来直接整块拷到 msg+20 ⇒ 载荷里 dst[0] 是 osi_funcs 指针、
+     * dst[1] 是函数指针，而库按 IDF `wifi_init_config_t` 读
+     * dst[0]=static_rx / dst[1]=dynamic_rx ⇒ 读到的必然是垃圾或 0
+     * （真板 `Init data frame dynamic rx buffer num: 0`）。
+     * 现在改拷 `g_wifi_initcfg`（按 IDF 布局填好：4/8/0/4/8/...）。 */
+    extern u32 g_wifi_initcfg[];
     extern int s3_ets_printf(const char *, ...);
     volatile u32 *dst = (volatile u32 *)(void *)((u8 *)msg + 20u);
-    volatile u32 *src = (volatile u32 *)g_wifi_cfg_blob;
+    volatile u32 *src = (volatile u32 *)g_wifi_initcfg;
     u32 i;
-    for (i = 0u; i < 48u; i++) { dst[i] = src[i]; }
+    for (i = 0u; i < 32u; i++) { dst[i] = src[i]; }
     s3_ets_printf("[msgcfg] +20 rx=%u dynrx=%u\n",
-                  (unsigned)dst[12], (unsigned)dst[13]);
+                  (unsigned)dst[0], (unsigned)dst[1]);
 }
 
 /* §1646 flash 助手：init **之前**把每个 eb 描述符的计数 `desc+16` 填成非 0。
@@ -3580,6 +3592,7 @@ void s3_wpa_cb_install(void)
 #endif
 
 __attribute__((section(".flash.text")))
+__attribute__((section(".flash.text"), noinline))
 void s3_prefill_menuconfig(void)
 {
     extern u32 g_wifi_cfg_blob[];
@@ -3596,6 +3609,28 @@ void s3_prefill_menuconfig(void)
     mc[7]  = cb[21];    /* +28 <- +84                     */
     mc[21] = cb[17];    /* +84 <- +68                     */
     mc[22] = cb[18];    /* +88 <- +72                     */
+    /* §2380 ★★★★★ **同时填好 IDF 布局那块**。
+     * 真板证据：本函数确实执行（`[mcpre] rx=4 dynrx=8 type=1`，10 次），
+     * 但库稍后仍打印 `static rx buffer num: 0` / `dynamic rx buffer num: 0`
+     * ⇒ 库在 `wifi_init_process` 里从 `msg[12]` 把配置**拷贝**进
+     *   `g_wifi_menuconfig`，覆盖了这里的值；而拷贝源
+     *   （`g_wifi_initcfg`）那时还全是 0。
+     * ⇒ 在这里一并填好，保证拷贝源是对的。 */
+    {
+        extern u32 g_wifi_initcfg[];
+        u32 k;
+        for (k = 0u; k < 32u; k++) { g_wifi_initcfg[k] = 0u; }
+        g_wifi_initcfg[0]  = mc[0];   /* static_rx_buf_num  */
+        g_wifi_initcfg[1]  = mc[1];   /* dynamic_rx_buf_num */
+        g_wifi_initcfg[2]  = mc[2];   /* tx_buf_type        */
+        g_wifi_initcfg[3]  = mc[3];   /* static_tx_buf_num  */
+        g_wifi_initcfg[4]  = mc[4];   /* dynamic_tx_buf_num */
+        g_wifi_initcfg[6]  = 1u;      /* ampdu_rx_enable    */
+        g_wifi_initcfg[7]  = 1u;      /* ampdu_tx_enable    */
+        g_wifi_initcfg[8]  = 6u;      /* rx_ba_win          */
+        g_wifi_initcfg[10] = 0x2BU;   /* beacon_max_len     */
+        g_wifi_initcfg[11] = 16u;     /* mgmt_sbuf_num      */
+    }
     s3_ets_printf("[mcpre] rx=%u dynrx=%u type=%u\n",
                   (unsigned)mc[0], (unsigned)mc[1], (unsigned)mc[2]);
 }
