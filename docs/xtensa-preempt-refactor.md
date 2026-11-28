@@ -245,3 +245,81 @@ FreeRTOS 里 ppTask 能跑，本环境下 ppTask 虽然能被调度（`st=4`）
 
 **当前已回退到 `S3_NO_PREEMPT=1` 稳定基线（1267 行 / `m f auth`=0）。**
 **`irq.S` 里两处改动都以注释形式保留了完整分析和开关点。**
+
+---
+
+## 八、第 138 轮：第三个关键点 —— `WINDOWSTART` 与目标任务的 `WINDOWBASE` 必须匹配
+
+**按 §七 的线索继续，把 `j 44f` 去掉启用 WINDOWSTART 恢复 ⇒ `EPC1` 从
+`0x01dd4020` 变成 `0`，仍然崩。**
+
+**于是重新推导恢复侧的硬不变式：**
+
+> **Xtensa 要求 `(WINDOWSTART >> WINDOWBASE) & 1 == 1`**
+> （当前窗口必须是"活"的）。
+
+**而现在的时序是：**
+
+1. spill 结束 ⇒ `WINDOWSTART` 被归一化成 `1 << (spill 那一刻的 WB)`
+2. `l32i a1, a10, 64` ⇒ 切到**目标任务**的帧
+3. `rfe` ⇒ 从**目标的 `PS.OWB`** 装回 `WINDOWBASE`
+
+**⇒ 第 1 步的 WS 是按"A 的 WB"算的，第 3 步的 WB 却是"B 的 WB" ——
+两者不匹配就违反上面那条不变式，B 的 `retw` 立刻走窗口欠载。**
+
+**已尝试的修法（§2308）：切到目标帧之后，用**目标自己的**
+`帧[72]`（WINDOWBASE）重设 `WINDOWSTART = 1 << WB`：**
+
+```asm
+    l32i    a1, a10, 64
+    l32i    a11, a1, 72          /* 目标自己的 WB */
+    movi    a12, 16
+    bgeu    a11, a12, 66f        /* 越界保护 */
+    movi    a12, 1
+    ssl     a11
+    sll     a12, a12
+    wsr     a12, windowstart
+    isync
+66:
+```
+
+**真板结果：`EPC1` 仍是 `0`。⇒ 还有别的因素。**
+
+---
+
+## 九、当前准确状态（交接给下一轮）
+
+### 已经确认并修好的（两条真 Bug）
+
+| # | 内容 | 状态 |
+|---|---|---|
+| 1 | **`S3_SPILL_ALL` 查 `PS.EXCM`(bit4) 并在置位时跳过整个 spill** ⇒ 中断里从未真正 spill 过 | ✅ 已定位，IDF 形态的重写代码已写好并验证"spill 确实执行了"（崩溃性质从溢出处理器崩变成野跳） |
+| 2 | `rfe` 只恢复 `WINDOWBASE`、**不碰 `WINDOWSTART`** | ✅ 已定位 |
+
+### 仍然没解决的
+
+**恢复侧还有一处不对：切到目标任务后 `rfe` 落点仍是 0。**
+
+**下一步建议（优先级从高到低）：**
+
+1. **对比 `port_task_switch` 的成功路径** —— 它是能工作的（协作式下正常切换）。
+   把它的 `RESTORE_FRAME` 与 ISR 的恢复段逐行对照，
+   特别是：它**在 `rfe` 前是显式 `wsr windowstart/windowbase` 的**
+   （`ctx.S` §457 那段），而 ISR 走的是 `j 44f` 跳过去。
+   **最直接的做法：让 ISR 的换任务分支干脆跳到 `RESTORE_FRAME` 那套代码，
+   而不是自己再写一遍恢复逻辑。**
+2. 用 RTC（`0x50000000`–`0x50001FFF`，见 `docs/wifi-plan.md` §2272）
+   在切走/切回两处各拍一张 (ctx, SP, WS, WB, PS, EPC)，对比差值。
+3. 检查 `PS.OWB`：`_vec_level1` 保存 PS 时是 `movi a3,-32; and a2,a2,a3`
+   （清掉低 5 位 = INTLEVEL+EXCM），**但 `rfe` 是从这个 PS 装 WB 的** ——
+   如果清掉的部分包含 OWB（bit8..11），`rfe` 装回的 WB 就是 0。
+   **这一条非常可疑，建议先查。**
+
+### 可回退基线
+
+```
+S3_NO_PREEMPT=1  →  1267 行日志、m f auth=0、m f assoc=0、rx=8（稳定）
+```
+
+`port/s3/irq.S` 已 `git checkout` 回已提交版本，工作区干净。
+所有分析都在本文档与 `docs/wifi-plan.md` §2301–§2308。
