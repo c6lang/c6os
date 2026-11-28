@@ -6688,6 +6688,38 @@ void s3_scan_yield(void)
 }
 #endif
 
+#ifdef S3_SCAN_PARAM_FIX
+/* §2527 ★★★★★★★ **把扫描参数写进 `gScanStruct` 的正确偏移。**
+ *
+ * 用 IDF 镜像的符号表交叉验证后，两份结构的真实关系是：
+ *
+ *     IDF  : app_scan_params=0x3fc9f0cc  gScanStruct=0x3fc9f0dc  （差 0x10）
+ *     c6LOS: app_scan_params=0x3fcd78b0  gScanStruct=0x3fcd78c0  （差 0x10）
+ *
+ * ⇒ `app_scan_params` 就是 **16 字节**，`gScanStruct` 紧跟其后。
+ * 之前算的"app_scan_params+28"其实是 **`gScanStruct+12`**，
+ * 而那里正是 `scan_reset_default_app_params` 写 0 的 `active_min`：
+ *
+ *     gScanStruct+12 = active_min  ← 被写成 0（本函数要修的就是它）
+ *     gScanStruct+16 = active_max  = 120
+ *     gScanStruct+20 = passive     = 360
+ *     gScanStruct+24 = chan_dwell  = 30
+ *
+ * 之前不生效的原因：写在周期扫描里，而扫描启动时
+ * `scan_reset_default_app_params` 又把它清回 0。
+ * 这里改成**扫描启动之后立刻写**，并且写在 `.flash.text` 里省 IRAM。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_scan_param_fix(void)
+{
+    extern unsigned char gScanStruct[];
+    volatile u32 *g = (volatile u32 *)(void *)gScanStruct;
+    g[3] = 120u;    /* +12 active_min  */
+    g[4] = 120u;    /* +16 active_max  */
+    g[5] = 360u;    /* +20 passive     */
+    g[6] = 30u;     /* +24 chan_dwell  */
+}
+#endif
+
 #ifdef S3_SCAN_POLL
 /* §2526 ★★★★★ **事件驱动：让出 → 查库状态 → 到位就继续。**
  *
@@ -7336,11 +7368,16 @@ int s3_wifi_scan(void)
      * 这里在扫描启动之后让出若干次，让 ppTask 与定时器真正推进，
      * 然后再读结果。判据很干净：让出之后 `scannum` 若 > 1，
      * 就证明"运行模型"才是缺的那一环。 */
+#ifdef S3_SCAN_PARAM_FIX
+    { extern void s3_scan_param_fix(void); s3_scan_param_fix(); }
+#endif
 #ifdef S3_SCAN_POLL
     { extern u32 s3_scan_poll(void); extern volatile u32 g_s3_poll_rc;
       g_s3_poll_rc = s3_scan_poll(); }
 #else
+#ifdef S3_SCAN_YIELD
     { extern void s3_scan_yield(void); s3_scan_yield(); }
+#endif
 #endif
 #endif
     /* §1613 ★★★★★ 库日志实测：
