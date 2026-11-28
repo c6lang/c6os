@@ -577,7 +577,8 @@ void s3_cap_scan_msg(u32 d)
         u32 fn = *(volatile u32 *)(void *)(d + 4u);
         if (fn == (u32)(void *)&wifi_init_process &&
             *(volatile u32 *)(void *)(d + 12u) == 0u) {
-            *(volatile u32 *)(void *)(d + 12u) = (u32)(void *)g_wifi_cfg_blob;
+            { extern void *s3_initcfg_ptr(void);
+              *(volatile u32 *)(void *)(d + 12u) = (u32)s3_initcfg_ptr(); }
             /* §1746 不再新起格式串（DRAM 零余量）：直接记 RTC 槽 0x50001218，
              * 跨复位可读，用来确认补丁真的命中过。 */
             *(volatile u32 *)0x50001218u = (u32)(void *)g_wifi_cfg_blob;
@@ -4369,7 +4370,48 @@ void s3_wifi_osi_init(void)
 /* §1660 ★ 只用到 148 字节（最后一个字段了 wcfg(144) magic），
  * 原来开 64 个 u32(256B) 白占 96 字节 DRAM；DRAM 顶已到硬限
  * （超一点就 `S3 BSS/stack collision`），缩到 40 个 u32(160B)。 */
-u32 g_wifi_cfg_blob[40];
+u32 g_wifi_cfg_blob[128];
+/* §2379 ★★★★★ **库要的是 IDF 的 `wifi_init_config_t`，不是我们那套布局！**
+ *
+ * 证据链：`msg[12]` 指向 `g_wifi_cfg_blob`，而该块的布局是端口自定的
+ * （[0]=osi_funcs 指针、[4..47]=wpa_crypto 函数表、缓冲数在 +48/+52/+60/+64）。
+ * 库按 IDF 布局去读：static_rx@+0、dynamic_rx@+4、tx_buf_type@+8、
+ * static_tx@+12、dynamic_tx@+16 ——
+ *   +0 读到的是 osi_funcs **指针**，+4 起读到的是函数指针
+ *   ⇒ 真板日志 `Init data frame dynamic rx buffer num: 1070338432`（堆地址）
+ *   ⇒ 扩到 512 字节全零后变成 `num: 0`（不再越界，但也不是我们要的值）
+ * ⇒ 结论：必须**另建一块按 IDF 布局排的配置**专门喂 msg[12]。
+ *
+ * IDF `wifi_init_config_t` 前面几个字段（都是 int）：
+ *   +0  static_rx_buf_num      +4  dynamic_rx_buf_num
+ *   +8  tx_buf_type            +12 static_tx_buf_num
+ *   +16 dynamic_tx_buf_num     +20 csi_enable
+ *   +24 ampdu_rx_enable        +28 ampdu_tx_enable
+ *   +32 rx_ba_win              +36 wifi_task_core_id
+ *   +40 beacon_max_len         +44 mgmt_sbuf_num
+ *   +48 feature_caps           +52 sta_disconnected_pm
+ *   +56 espnow_max_encrypt_num +60 magic
+ */
+u32 g_wifi_initcfg[32];
+
+__attribute__((section(".flash.text"), noinline))
+void *s3_initcfg_ptr(void)
+{
+    u32 i;
+
+    for (i = 0u; i < 32u; i++) { g_wifi_initcfg[i] = 0u; }
+    g_wifi_initcfg[0]  = 4u;    /* static_rx_buf_num  */
+    g_wifi_initcfg[1]  = 8u;    /* dynamic_rx_buf_num */
+    g_wifi_initcfg[2]  = 0u;    /* tx_buf_type: 静态  */
+    g_wifi_initcfg[3]  = 4u;    /* static_tx_buf_num  */
+    g_wifi_initcfg[4]  = 8u;    /* dynamic_tx_buf_num */
+    g_wifi_initcfg[6]  = 1u;    /* ampdu_rx_enable    */
+    g_wifi_initcfg[7]  = 1u;    /* ampdu_tx_enable    */
+    g_wifi_initcfg[8]  = 6u;    /* rx_ba_win          */
+    g_wifi_initcfg[10] = 0x2BU; /* beacon_max_len     */
+    g_wifi_initcfg[11] = 16u;   /* mgmt_sbuf_num      */
+    return (void *)g_wifi_initcfg;
+}
 
 void *s3_wifi_cfg_ptr(void) { return (void *)g_wifi_cfg_blob; }
 
@@ -5327,8 +5369,14 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
                * ⇒ 它从 msg[12] 指向的结构里读那七组缓冲数。
                * 所以这里应传**我们自己构造的 cfg 块**。 */
               {
-                  extern u32 g_wifi_cfg_blob[];
-                  rm[3] = (u32)(void *)g_wifi_cfg_blob;
+                  /* §2379 ★★★★★ **必须用 IDF 布局那块，不能用 g_wifi_cfg_blob！**
+                   * 后者是端口自定的布局（[0]=osi_funcs 指针、[4..47]=wpa_crypto
+                   * 函数表、缓冲数在 +48/+52/+60/+64），而库按 IDF
+                   * `wifi_init_config_t` 读（static_rx@+0、dynamic_rx@+4 …）
+                   * ⇒ 读到的是函数指针/堆地址，真板日志
+                   *   `Init data frame dynamic rx buffer num: 1070338432`。 */
+                  extern void *s3_initcfg_ptr(void);
+                  rm[3] = (u32)s3_initcfg_ptr();
 #ifdef S3_CFG_INTO_MSG
                   /* §1644 ★★★★ 库打印的 "Init static rx buffer num: 0" 读的
                    * 不是 `g_wifi_menuconfig`（我们预填成 10/32 后日志依旧 0），
@@ -7011,6 +7059,9 @@ u32 s3_wifi_bringup(void)
      *   components/esp_wifi/Kconfig                各 CONFIG_ESP_WIFI_* 的 default
      *   components/esp_wifi/esp32s3/esp_adapter.c   官方 OSI 表
      * 偏移见 include/c6os/wifi_osi.h 里 wifi_init_config_t 的布局。          */
+    /* §2379 **无条件先把 IDF 布局那块配置填好**（原来只在两个条件分支里
+     * 传它，实测从没执行到，库一直读到全零 ⇒ static/dynamic 都打印 0）。 */
+    { extern void *s3_initcfg_ptr(void); (void)s3_initcfg_ptr(); }
     wcfg(0u,   (u32)(void *)&g_wifi_osi_funcs);   /* osi_funcs */
     /* wpa_crypto_funcs @4..47：官方实现在
      * wpa_supplicant/src/crypto/crypto_ops.c 的 g_wifi_default_wpa_crypto_funcs，

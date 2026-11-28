@@ -1103,3 +1103,65 @@ Wu2[v3]wifi|Init data frame dynamic rx buffer num: 1070338432   ← 垃圾（堆
    要么找出谁把 55KB 吃光了（`[cone]` 显示 `freeb=0`）。
 2. 修 `g_wifi_cfg_blob` 的字段偏移，让 `dynamic rx buffer num`
    稳定读成我们设的值。
+
+---
+
+## 十九、配置块布局错误（§2378-§2379）
+
+### 1. 已确认的进展
+
+`g_wifi_cfg_blob` 从 **40 字（160 字节）扩到 128 字（512 字节）**后：
+
+| | 改前 | 改后 |
+|---|---|---|
+| 库打印的 `Init data frame dynamic rx buffer num` | `1070338432`（0x3FCB87C0，**堆指针**） | `0` |
+
+**⇒ 越界读取消除了。** 原因：`g_wifi_cfg_blob` 只有 160 字节，而库按
+IDF `wifi_init_config_t` 的偏移去读（`static_rx@+0`、`dynamic_rx@+4`、
+`static_tx@+12`…），读到 **+180 处正好是 `g_s3_first_msg`（一个堆指针）**
+—— 与 0x3FCB87C0 完全吻合。扩到 512 字节后那段落在清零区，于是读成 0。
+
+### 2. 尚未解决：字段偏移对不上
+
+端口的 `g_wifi_cfg_blob` 布局是**自定义**的：
+
+```
++0    osi_funcs 指针
++4..47 wpa_crypto 函数表（44 字节）
++48   static_rx_buf_num   ← wcfg(48, 4)
++52   dynamic_rx_buf_num  ← wcfg(52, 8)
++56   tx_buf_type         ← wcfg(56, 1)
++60   static_tx_buf_num   ← wcfg(60, 4)
++64   dynamic_tx_buf_num  ← wcfg(64, 8)
+```
+
+而库期望 IDF 布局（都是 int）：
+
+```
++0 static_rx  +4 dynamic_rx  +8 tx_buf_type  +12 static_tx  +16 dynamic_tx
+```
+
+**⇒ 两套布局完全不同，库从 +0 读到的是 osi_funcs 指针、从 +4 读到的是
+wpa_crypto 函数指针 ⇒ 缓冲数量必然是垃圾。**
+
+**已尝试的修法**：新建 `g_wifi_initcfg[32]` 按 IDF 布局填好
+（4/8/0/4/8/…），并在三处把它传给 `msg[12]`：
+① `wifi_init_process` 调用前的 `rm[3]`、② `_queue_send` 嗅探补丁、
+③ 在 `s3_wifi_bringup` 里无条件预填一次。
+
+**结果：库仍然打印 `static rx buffer num: 0` / `dynamic rx buffer num: 0`。**
+说明 `msg[12]` 这条路径**不是**库读取配置的实际来源 —— 库很可能在
+`esp_wifi_init_internal` 里就把配置**拷贝**进了自己的全局
+（`g_wifi_menuconfig`），之后只读那份拷贝。下一步应直接在
+`s3_prefill_menuconfig()` 里按 **IDF 布局**写 `g_wifi_menuconfig`：
+
+```c
+mc[0] = 4;   /* static_rx_buf_num  */
+mc[1] = 8;   /* dynamic_rx_buf_num */
+mc[2] = 0;   /* tx_buf_type 静态   */
+mc[3] = 4;   /* static_tx_buf_num  */
+mc[4] = 8;   /* dynamic_tx_buf_num */
+```
+
+（现在 `s3_prefill_menuconfig` 是 `mc[0]=cb[12]; mc[1]=cb[13];` ——
+从自定义布局搬，搬的是错的位置。）
