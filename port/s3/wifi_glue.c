@@ -8243,7 +8243,21 @@ void s3_timer_sweep(void)
                         u32 k;
                         for (k = 0u; k < 8u; k++) { st[k] = 0u; }
                         st[0] = (u32)eb;      /* 首字 = eb */
-                        for (k = 0u; k < 6u; k++) { hal_mac_txq_enable(k); }
+                        /* §2473 ★★★★★ **不再由端口乱碰 TXQ 使能位。**
+                         *
+                         * `hal_mac_txq_enable(q)` 反汇编（0x40381654）只是
+                         *     reg = (0xC0067A1 - q) << 3      ; = 0x60033D08 - q*8
+                         *     *(u32*)reg |= 0xC0000000
+                         * 它**只置最高两位**、不写任何描述符。
+                         *
+                         * 而原来这里 `for (k = 0; k < 6; k++)`：
+                         *   q=4 → 0x60033CE8    q=5 → 0x60033CE0
+                         * 这两个地址是**完全不同的寄存器**，
+                         * 把它们的最高两位置 1 等于凭空空改 MAC 状态。
+                         * 而且 `lmacTxFrame` 内部本来就会对**正确的那个队列**
+                         * 调一次 `hal_mac_txq_enable` —— 端口再补全是多余且有害的。
+                         * 这里只保留 set_ppdu。 */
+                        (void)k;
                         g_s3_ppdu_ret = (u32)hal_mac_tx_set_ppdu((void *)st, 0u);
                         g_s3_ppdu_q = *(volatile u32 *)(void *)0x60033d00u;
                     }
@@ -8662,6 +8676,19 @@ void s3_timer_sweep(void)
                                 if (st == 0u || st == 3u || st == 4u) {
                                     g_s3_drain[1]++;
                                     lmacTxFrame((void *)eb2, ac);
+#ifdef S3_QEN_ONE
+                                    /* §2473 只对持有该帧的队列使能一次，并记录前后值 */
+                                    {
+                                        extern void hal_mac_txq_enable(u32 q);
+                                        extern volatile u32 g_s3_qen[4];
+                                        volatile u32 *qr = (volatile u32 *)(void *)
+                                            (0x60033d08u - (u32)ac * 8u);
+                                        g_s3_qen[0] = (u32)ac;
+                                        g_s3_qen[1] = *qr;
+                                        hal_mac_txq_enable((u32)ac);
+                                        g_s3_qen[2] = *qr;
+                                    }
+#endif
 #ifdef S3_TXQ_ENABLE
                                     /* §2208 ★★★★★ **TXQ 使能位从来没被置过。**
                                      * `hal_mac_txq_enable(q)`(0x4038163c) 反汇编：
@@ -11042,6 +11069,15 @@ volatile u32 g_s3_ppdu_q   = 0u;   /* §2470: 调用后 0x60033d00 的值 */
  * 若两者相等 ⇒ 这一帧连一个字节都没上射频。 */
 volatile u32 g_s3_byte_pre[2]  = {0u, 0u};
 volatile u32 g_s3_byte_post[2] = {0u, 0u};
+/* §2473 ★★★★★ **判定 MAC 到底有没有"消费"被使能的 TXQ。**
+ * 判据：`hal_mac_txq_enable(q)` 只是把 `0x60033D08 - q*8` 的最高两位置 1。
+ *   g_s3_qen[0] = q
+ *   g_s3_qen[1] = 使能前该寄存器的值
+ *   g_s3_qen[2] = 使能后的值（应含 0xC0…）
+ *   g_s3_qen[3] = **下一次发送发生时**该寄存器的值
+ * ⇒ 若 [3] 里的 0xC0 位消失 ⇒ 硬件消费了队列（TX 真的启动了）；
+ *    若仍在     ⇒ 硬件根本没动过它。 */
+volatile u32 g_s3_qen[4] = {0u, 0u, 0u, 0u};
 /* §2134 `ic_tx_pkt` 返回值分布（4 桶）。
  * ROM `ppTxPkt` 的**丢帧路径返回 1**（`0x4003d881: movi a2,1`），
  * 所以只看 `g_s3_txret` 的最后一个值意义不大。分桶记录就能回答
@@ -11143,6 +11179,58 @@ int __wrap_ic_tx_pkt(u32 a)
      * TX 描述符（症状）。
      *
      * 这里在发帧前把这两处对齐到 IDF 的值。 */
+#ifdef S3_QEN_ONE
+    /* §2473 上一次使能过的队列，现在还是使能状态吗？ */
+    {
+        extern volatile u32 g_s3_qen[4];
+        if (g_s3_qen[0] < 4u) {
+            g_s3_qen[3] = *(volatile u32 *)(void *)(0x60033d08u - g_s3_qen[0] * 8u);
+        }
+    }
+#endif
+    /* §2474 ★★★★★ **修正 AUTH 帧的事务序号与状态码。**
+     *
+     * 真板转储（§2473）发现库 `ieee80211_send_mgmt` 建出来的 AUTH 帧是：
+     *     偏移 24,25 = 00 00    算法 Open      ✓
+     *     偏移 26,27 = 00 00    事务序号 = 0   ✗ 应为 1
+     *     偏移 28,29 = 01 00    状态码 = 1     ✗ 应为 0
+     * 而端口自己的原始造帧路径（S3_RAW_AUTH_FIXED）写的是
+     *     fr[26]=1、fr[27]=0、fr[28]=0、fr[29]=0   ← 正确
+     * 说明**问题出在库里建的那一帧**。
+     *
+     * 一个「序号=0、状态=失败」的 AUTH 帧是非法报文，AP 必然忽略 ——
+     * 这与"队列被硬件消费（0xc16ddc60→0x016ddc60）却没有任何回包"
+     * 完全吻合。
+     *
+     * 帧缓冲链：eb → *(eb+4) → *(bas+4) = 帧首（实测首字节 0xB0）。
+     * 这里在真正调用 `__real_ic_tx_pkt` 之前把 6 字节认证体改对。 */
+    {
+        u32 e_ = a;
+        u32 bas_ = *(volatile u32 *)(void *)(e_ + 4u);
+        if (bas_ >= 0x3f000000u && bas_ < 0x40000000u) {
+            u32 fb_ = *(volatile u32 *)(void *)(bas_ + 4u);
+            g_s3_ppdu_q = fb_;                 /* 探针：帧首地址 */
+            if (fb_ >= 0x3f000000u && fb_ < 0x40000000u) {
+                volatile u8 *p_ = (volatile u8 *)(void *)fb_;
+                if (p_[0] == 0xB0u && p_[1] == 0x00u) {
+                    g_s3_ppdu_ret = 0xA5A5A5A5u;  /* 探针：确实命中了 AUTH 帧 */
+                    p_[26] = 1u; p_[27] = 0u;     /* 事务序号 = 1 */
+                    p_[28] = 0u; p_[29] = 0u;     /* 状态码 = 0 */
+                    /* §2475 ★★★ **订正：`eb+22` 不是 PPDU 长度。**
+                     *
+                     * 我一度以为 `l16ui a8, eb, 22` 取的是 PPDU 总长，
+                     * 于是把它改成 30。实测"改前 = 6、改后 = 30"，
+                     * 而真实 AUTH 帧是 24(头) + 6(体) = 30 字节 ——
+                     * 也就是说：
+                     *     *(u16 *)(eb + 20) = 24   ← **头长**
+                     *     *(u16 *)(eb + 22) =  6   ← **体长**（不是总长！）
+                     * 两个字段本来就是对的，改它反而把帧写坏。
+                     * ⇒ 此处的修改已撤销；长度字段无需干预。 */
+                    g_s3_qen[1] = (u32)*(volatile u16 *)(void *)(e_ + 22u);
+                }
+            }
+        }
+    }
     /* §2471 取"发送前"的 MAC 字节计数器 */
     g_s3_byte_pre[0] = *(volatile u32 *)(void *)0x60033d50u;
     g_s3_byte_pre[1] = *(volatile u32 *)(void *)0x60033d54u;
