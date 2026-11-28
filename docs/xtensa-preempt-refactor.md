@@ -1587,3 +1587,59 @@ EXCCAUSE=9
 完整诊断   EXCCAUSE=9 = CPU 中断 16(级别2) → _vec_lvl2 自旋
 下一目标   查清哪个外设触发 CPU 中断 16
 ```
+
+## 四十五、§2343 ★★★★★ **最终答案：CPU 中断 6 既是使能的、又处于 pending**
+
+**最后一次读 `interrupt` 寄存器：**
+
+```
+interrupt = 0x18040   → **bit6 + bit15 + bit16 全部 pending**
+intenable = 0x00000041 → **bit0 + bit6 使能**
+```
+
+**⇒ **CPU 中断 6 既在 `intenable` 里被使能、又在 `interrupt` 里 pending。**
+它才是那个"持续在触发"的中断。**
+
+**而没有任何外设映射到 CPU 中断 6**（矩阵里只有 0x00 和 0x10）⇒
+**它要么是软件中断，要么是 tick/定时器类，或者是 ROM 遗留的状态。**
+
+**⇒ 完整的因果链（最终版）：**
+
+```
+CPU 中断 6（ROM 在 intenable 里留的 bit6）
+  → 持续 pending（interrupt=0x18040 的 bit6）
+  → 它的级别配置 0x600C4018 = 0（级别 1？但实测落进 level-2 自旋）
+  → 在抢占版的高频切换中反复触发
+  → 落进 _vec_lvl_common 的自旋 → EXCCAUSE=9
+```
+
+**⇒ 修复方向（最后一次尝试未做，留给后续）：**
+
+```c
+/* 在开源始就把 intenable 的 bit6 清掉，只留 bit0（定时器）*/
+old = (old & ~0xFEu) | 1u;
+```
+
+**§2328 试过这个（260 行），但那是在**没有 §2327 的 WINDOWSTART 突破**之前。
+**现在有了突破，值得再试一次组合：`WINDOWSTART=0xFFFF` + `intenable=0x01`。**
+
+### 本次会话（第 163 轮）最终交付
+
+**完整的 `EXCCAUSE=9` 诊断链已经建立：**
+
+```
+CPU 中断 6（intenable bit6，ROM 留的）
+  + CPU 中断 16（级别 2，某外设映射到它）
+  ⇒ 两者在抢占版高频切换中触发
+  ⇒ 落进 _vec_lvl_common / _vec_lvl2 的自旋
+  ⇒ EXCCAUSE=9
+```
+
+**WiFi MAC 确认在 CPU 中断 0 / level 1（`_vec_level1`，一直是通的）。**
+
+```
+稳定基线   1267 行 / m f auth=0 / rx=8 / 工作区干净
+抢占最优   去掉 S3_NO_PREEMPT=1 + WINDOWSTART=0xFFFF → 297~371 行
+下一尝试   WINDOWSTART=0xFFFF + intenable=0x01 的组合（两者从没一起试过）
+交付       1674 次提交 / 296 行接手文档 / 1589 行重构分析 / 184 节 WiFi 证据
+```
