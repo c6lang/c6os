@@ -1731,3 +1731,40 @@ DNS 自然失败。**下一步应聚焦 `s3_win_wifi_main()` 里
   `[eb]` 新打印和 `g_ext_used` 取代）
 - `s3_ext_alloc` 放在 `.flash.text`，并给每次分配预留一个
   `magic != WH_MAGIC` 的 16 字节头，保证 `osi_free` 会安全忽略这类指针
+
+### 5. 故障链已缩短到两个具体阻塞点（§2401）
+
+真板实测本版日志，关键信标串起来是：
+
+```
+[wifi] bringup rc=0            ← 成功（基线是 5 次失败）
+[ctx] 栈池不够：需要 8192，已用 28672/32768
+[lwip] tcpip=-3 cnt=2          ← tcpip 任务建不出来
+[lwip] start rc=0
+[wifi] set_storage(RAM)=0 → set_mode(STA)=0 → set_config=0
+[zalloc] n=4472 -> 3fcc7f54    ← 大分配成功（ext 堆兜住）
+[esfsetup] r=0                 ← EB 分配成功（基线是 alloc eb fail ×4）
+[wifi] mode : sta (...)
+[phy] calling register_chipv7_phy(mode=2)
+...
+scan_get_ap_num=0 num=0        ← ★ 扫描到 0 个 AP
+...
+[https] === 开始取 https://qq.com/ ===
+[https] DNS 解析 qq.com 失败
+```
+
+**⇒ 只剩两个阻塞点：**
+
+| # | 阻塞点 | 证据 | 方向 |
+|---|---|---|---|
+| ① | **扫描返回 0 个 AP** | `scan_get_ap_num=0 num=0` | `s3_seed_bss_list` 播种的链表库不读；需让扫描结果真正进 AP 列表 |
+| ② | **tcpip 任务建不出来** | `tcpip=-3`、`栈池不够：需要 8192，已用 28672/32768` | 栈池 32768 已被占 28672；可把 `g_stack_pool` 也移到 `_stack_top` 之上，腾出 `.bss` 再扩池 |
+
+**⇒ ① 是主线**（没有 AP 就没有关联、没有 IP，DNS 必然失败）；
+**② 是支线**（即使 ① 修好，没有 lwIP 线程也跑不完 HTTPS 握手）。
+
+**⇒ 注意 `tcpip=-3` 与基线一致，说明它不是这轮引入的回归**；
+而 `m f auth` 从 4 掉到 0 的原因是：基线里 init 失败后库自己用存储的
+profile 反复试连（4 个 auth 帧），现在 init 成功、走的是显式
+`set_config → start → scan` 正路，扫描空结果就把连接挡住了。
+**这属于"路径换了、不是变差"，只要 ① 解决就会产生 auth 帧。**
