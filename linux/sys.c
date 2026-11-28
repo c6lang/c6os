@@ -374,6 +374,12 @@ static u64 mmap_pick_free_(u64 n)
     return at;
 }
 
+/* G6：文件映射页计数（只读文件页缓存落地前先去量"到底拷了多少页"）。
+ * g_fmap_pages = 总页数，g_fmap_shared = 走零拷贝共享的页数；
+ * 私有系统调用 0x2c8 把它们交给 userspace（tests/g6bench.c）。 */
+static u64 g_fmap_pages;
+static u64 g_fmap_shared;
+
 static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 {
     u64 at = addr;
@@ -614,6 +620,7 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
             if (port_as_map(g_as, at + p, pa, 4096ull, perm) != 0) {
                 return neg(LX_ENOMEM);
             }
+            g_fmap_pages++;
             p += 4096ull;
         }
     }
@@ -2161,6 +2168,32 @@ void lx_syscall_do(LxRegs *r)
             r->rax = neg(LX_EFAULT);
         } else {
             r->rax = lx_fs_memfd_create((const char *)a0, (u32)a1);
+        }
+        return;
+
+    case 0x2c9ull:                     /* 私有：进程真实 RSS 页数（G6） */
+    {
+        LxProc *pp = (a0 == 0ull) ? lx_cur_proc() : lx_proc_find((u32)a0);
+
+        if (pp == (LxProc *)0) {
+            r->rax = neg(LX_ESRCH);
+        } else {
+            r->rax = port_as_present_pages(pp->as);
+        }
+        return;
+    }
+
+    case 0x2c8ull:                     /* 私有：文件 mmap 页计数（G6） */
+        if (lx_user_ok(a0, 16ull, C6OS_PROT_W) == 0) {
+            r->rax = neg(LX_EFAULT);
+        } else {
+            u64 outv[2];
+
+            outv[0] = g_fmap_shared;
+            outv[1] = g_fmap_pages;
+            ((u64 *)a0)[0] = outv[0];
+            ((u64 *)a0)[1] = outv[1];
+            r->rax = 0ull;
         }
         return;
 

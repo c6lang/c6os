@@ -120,6 +120,17 @@ static const char kScript[] =
     "echo g4-start; "
     "/usr/bin/c6g4demo --socket=/tmp/wayland-0; "
     "echo g4-done";
+#elif defined(C6OS_G6)
+/* G6（性能收口）：跑 /usr/bin/g6bench，它把五个标记打到串口，门限脚本
+ * tools/perf-linuxabi-g6.sh 只认这些标记（docs D.22）。 */
+static const char kScript[] =
+    "export XDG_RUNTIME_DIR=/tmp; "
+    "export HOME=/tmp; "
+    "mkdir -p /tmp; "
+    "rm -rf /tmp/g6-dom /tmp/g6-shot; "
+    "echo g6-bench-start; "
+    "/usr/bin/g6bench; echo g6-bench-rc=$?; "
+    "echo g6-done";
 #elif defined(C6OS_CHROME)
 /* G0-4/G3：Chrome rootfs 从第二块盘/fw_cfg 装载，先验版本，再跑 CDP
  * 显示客户端把一帧写到 /dev/fb0。--frames=1 让客户端拿到第一帧后退出，
@@ -584,7 +595,7 @@ void os_main(void)
 
     /* 3. 可写数据盘 → /data（容器里能落盘）
      * Chrome rootfs 测试不接 FAT 数据盘（IDE 主盘位留给 rootfs），跳过。 */
-#if defined(C6OS_CHROME) || defined(C6OS_G4)
+#if defined(C6OS_CHROME) || defined(C6OS_G4) || defined(C6OS_G6)
     port_puts("  /data: 本目标未接数据盘（跳过）\n");
 #else
     rc = (INT32)LOS_DeviceRegister("ata0", 512u, 32768u, blk_rd_cb, blk_wr_cb);

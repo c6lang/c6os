@@ -32,7 +32,7 @@ G6_TCP_MIN="${G6_TCP_MIN:-256}"
 G6_TIMEOUT="${G6_TIMEOUT:-300}"
 G6_MEM="${G6_MEM:-3072}"
 G6_QEMU_BIN="${G6_QEMU_BIN:-${QEMU_BIN:-qemu-system-x86_64}}"
-G6_ISO="${G6_ISO:-build/x86/alpine/chrome/chrome.iso}"
+G6_ISO="${G6_ISO:-build/x86/g6/g6.iso}"
 G6_ROOTFS="${G6_ROOTFS:-build/x86/alpine/chrome/rootfs.img}"
 
 TS="$(date +%Y%m%d-%H%M%S)"
@@ -131,9 +131,9 @@ command -v "$G6_QEMU_BIN" >/dev/null 2>&1 || fail "找不到 $G6_QEMU_BIN"
 
 # ---- 构建（与 G5 相同的 Chrome 镜像） -----------------------------------
 if [ "${G6_SKIP_BUILD:-0}" = "1" ]; then
-    echo "G6: 跳过 make x86-chrome（G6_SKIP_BUILD=1）"
+    echo "G6: 跳过 make x86-g6-run（G6_SKIP_BUILD=1）"
 else
-    if ! make x86-chrome >"$ART/build.log" 2>&1; then
+    if ! make x86-g6-run >"$ART/build.log" 2>&1; then
         fail "make x86-chrome 失败（日志 $ART/build.log）"
     fi
 fi

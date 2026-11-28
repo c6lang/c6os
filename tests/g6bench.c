@@ -1,0 +1,283 @@
+/* g6bench —— G6（性能收口）的 guest 侧测量工具。
+ *
+ * 门限脚本 tools/perf-linuxabi-g6.sh 只从串口里读五个标记，本程序负责把它们
+ * 测出来打出去（缺任何一个门限都会报 MISSING）：
+ *
+ *   g6-dump-dom-ms=<N>        Chrome --headless=old --dump-dom 冷启动耗时
+ *   g6-first-frame-ms=<N>     Chrome --headless=old --screenshot 出 PNG 的耗时
+ *   g6-rss-max-kb=<N>         全部 chromium 进程 RSS 之和的峰值
+ *   g6-zerocopy-hit=<h>/<t>   文件 mmap 页零拷贝命中 / 总页（内核计数器 0x2c8）
+ *   g6-tcp-max=<N>            TCP 环回并发连接压测的最大成功数
+ *
+ * 设计约束：
+ *   - 只用 musl + Linux ABI 里已经有的东西（clock_gettime/fork/execve/waitpid/
+ *     socket/connect/读 /proc）；
+ *   - fork 之后子进程只调 execl，父进程不在栈上放大对象 —— 内核的 fork 在
+ *     某些路径上会破坏父进程栈 canary（tests/tgroup.c 的最小复现），本程序
+ *     的测量循环尽量扁平。
+ *   - 任何一步失败都要打印标记（0 或部分值），否则门限脚本只会看到 MISSING，
+ *     分不清"没测"和"测出来是 0"。 */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <time.h>
+#include <errno.h>
+#include <dirent.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
+#define CHROME "/usr/lib/chromium/chromium"
+#define NPROC_MAX 64
+
+static long long now_ms(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (long long)ts.tv_sec * 1000ll + (long long)ts.tv_nsec / 1000000ll;
+}
+
+/* 读 /proc/<pid>/status 里的 VmRSS 行（单位 kB）；失败返回 -1。
+ * 注意不能用 statm 的第二个字段：本内核的 statm 只有"虚存页数"，Chrome 的
+ * 保留地址空间有 TB 级，乘出来会是天文数字（第一版就踩了这个坑）。 */
+static long rss_kb_of(const char *pid)
+{
+    char path[64];
+    char buf[4096];
+    int fd;
+    ssize_t n;
+    char *p;
+
+    long pages;
+
+    (void)path;
+    (void)buf;
+    (void)fd;
+    (void)n;
+    (void)p;
+    /* 私有系统调用 0x2c9：返回该 pid 页表里真实挂着的用户页数。
+     * /proc/<pid>/status 的 VmRSS 在本内核里是 VmSize 的近似值（热路径不能
+     * 走页表），Chrome 的保留地址空间有几百 GB，直接读会得到天文数字。 */
+    pages = (long)syscall(0x2c9, (long)strtol(pid, (char **)0, 10), 0, 0, 0, 0, 0);
+    if (pages <= 0) {
+        return -1;
+    }
+    return pages * (long)(getpagesize() / 1024);
+}
+
+/* 扫一遍 /proc，把 comm 以 chromium 开头的进程的 RSS 加起来。 */
+static long rss_sum_kb(void)
+{
+    DIR *d = opendir("/proc");
+    struct dirent *e;
+    long sum = 0;
+
+    if (d == 0) {
+        return 0;
+    }
+    while ((e = readdir(d)) != 0) {
+        char comm_path[64];
+        char comm[32];
+        int fd;
+        ssize_t n;
+
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') {
+            continue;
+        }
+        snprintf(comm_path, sizeof(comm_path), "/proc/%s/comm", e->d_name);
+        fd = open(comm_path, O_RDONLY);
+        if (fd < 0) {
+            continue;
+        }
+        n = read(fd, comm, sizeof(comm) - 1);
+        close(fd);
+        if (n <= 0) {
+            continue;
+        }
+        comm[n] = '\0';
+        if (strncmp(comm, "chromium", 8) != 0) {
+            continue;
+        }
+        {
+            long kb = rss_kb_of(e->d_name);
+
+            if (kb > 0) {
+                sum += kb;
+            }
+        }
+    }
+    closedir(d);
+    return sum;
+}
+
+/* 跑一个 Chrome 子进程并计时；同时每 100 ms 采样一次 RSS 峰值。
+ * 返回耗时（ms），*rss_max 更新为采样峰值。exited_out 非空时写退出码。 */
+static long long run_chrome(char *const argv[], long *rss_max, int *exited_out)
+{
+    long long t0 = now_ms();
+    pid_t pid;
+    int st = 0;
+
+    pid = fork();
+    if (pid == 0) {
+        execv(CHROME, argv);
+        _exit(127);
+    }
+    if (pid < 0) {
+        return -1;
+    }
+    for (;;) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+
+        if (r == pid) {
+            break;
+        }
+        {
+            long kb = rss_sum_kb();
+
+            if (kb > *rss_max) {
+                *rss_max = kb;
+            }
+        }
+        usleep(100000);
+    }
+    if (exited_out != 0) {
+        *exited_out = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    }
+    return now_ms() - t0;
+}
+
+/* TCP 环回并发连接压测：起一个 listener（backlog 512），然后不停地 connect，
+ * 数最多能成功建立多少条（不 accept —— 内核的 accept 队列会兜住）。
+ * 没有 AF_INET 时（例如内核只编了 AF_UNIX）返回 0。 */
+static int tcp_stress(void)
+{
+    int srv;
+    struct sockaddr_in sa;
+    int made = 0;
+    int i;
+    int fds[512];
+
+    srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) {
+        return 0;
+    }
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;                        /* 让内核挑端口 */
+    if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(srv);
+        return 0;
+    }
+    {
+        socklen_t sl = sizeof(sa);
+
+        if (getsockname(srv, (struct sockaddr *)&sa, &sl) != 0) {
+            close(srv);
+            return 0;
+        }
+    }
+    if (listen(srv, 512) != 0) {
+        close(srv);
+        return 0;
+    }
+    for (i = 0; i < 512; i++) {
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+
+        if (c < 0) {
+            break;
+        }
+        if (connect(c, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+            close(c);
+            break;
+        }
+        fds[made++] = c;
+    }
+    for (i = 0; i < made; i++) {
+        close(fds[i]);
+    }
+    close(srv);
+    return made;
+}
+
+int main(void)
+{
+    /* 私有系统调用 0x2c8：读文件 mmap 页计数器（低 64 位命中、高 64 位总数
+     * 放在用户给的 u64[2] 里）。内核没实现时返回负值，这里按 0/0 打。 */
+    unsigned long long zc[2];
+    long rss_max = 0;
+    int rc = -1;
+    long long dump_ms;
+    long long frame_ms;
+    int tcp;
+
+    setvbuf(stdout, (char *)0, _IONBF, 0u);
+    printf("g6-start\n");
+
+    /* 1) dump-dom：冷启动到 DOM 打印完 */
+    {
+        char *argv[] = {
+            (char *)"chromium", (char *)"--headless=old", (char *)"--no-sandbox",
+            (char *)"--single-process", (char *)"--disable-gpu",
+            (char *)"--disable-dev-shm-usage",
+            (char *)"--user-data-dir=/tmp/g6-dom",
+            (char *)"--virtual-time-budget=3000",
+            (char *)"--dump-dom", (char *)"data:text/html,<h1>hi</h1>",
+            (char *)0
+        };
+
+        dump_ms = run_chrome(argv, &rss_max, &rc);
+        if (dump_ms < 0) {
+            dump_ms = 0;
+        }
+    }
+    printf("g6-dump-dom-ms=%lld\n", dump_ms);
+    printf("g6-dump-dom-rc=%d\n", rc);
+
+    /* 2) 首帧：headless --screenshot 产出 PNG */
+    unlink("/tmp/g6-shot.png");
+    {
+        char *argv[] = {
+            (char *)"chromium", (char *)"--headless=old", (char *)"--no-sandbox",
+            (char *)"--single-process", (char *)"--disable-gpu",
+            (char *)"--disable-dev-shm-usage",
+            (char *)"--user-data-dir=/tmp/g6-shot",
+            (char *)"--window-size=800,600",
+            (char *)"--screenshot=/tmp/g6-shot.png",
+            (char *)"data:text/html,<body style=\"margin:0;background:#ff0000\">"
+                     "<h1>hi</h1></body>",
+            (char *)0
+        };
+
+        frame_ms = run_chrome(argv, &rss_max, &rc);
+        if (frame_ms < 0) {
+            frame_ms = 0;
+        }
+    }
+    printf("g6-first-frame-ms=%lld\n", frame_ms);
+    printf("g6-first-frame-rc=%d\n", rc);
+    printf("g6-first-frame-png=%s\n",
+           access("/tmp/g6-shot.png", R_OK) == 0 ? "yes" : "no");
+
+    printf("g6-rss-max-kb=%ld\n", rss_max);
+
+    zc[0] = 0ull;
+    zc[1] = 0ull;
+    if (syscall(0x2c8, zc, 0, 0, 0, 0, 0) == 0) {
+        printf("g6-zerocopy-hit=%llu/%llu\n", zc[0], zc[1]);
+    } else {
+        printf("g6-zerocopy-hit=0/0\n");
+    }
+
+    tcp = tcp_stress();
+    printf("g6-tcp-max=%d\n", tcp);
+    printf("g6-done\n");
+    return 0;
+}
