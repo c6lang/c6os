@@ -92,6 +92,7 @@ u32 os_jitter_p99(void)
 }
 
 volatile u32 g_sw_try;
+volatile u32 g_sw_bad;   /* §2312 因帧链不完整而跳过抢占的次数 */
 volatile u32 g_sw_done;
 
 static void s3_timer_rearm(void)
@@ -557,12 +558,23 @@ void *s3_timer_irq(u32 frame_sp)
          * 这里补上：spill 之后寄存器文件里不再有"只属于被打断任务"的活窗口，
          * 换个任务去轮转窗口文件也不会踩掉它们的祖先。
          * 必须在**读 cur/next 之后、真正 port_set_cur_ctx 之前**做。 */
-        { extern void s3_spill_windows(void); s3_spill_windows(); }
         next = os_sched_preempt_ctx();
         g_sw_try = g_sw_try + 1u;
         if (next == 0 || next == cur) {
             return 0;
         }
+        /* §2312 ★★★★★ **链不完整就跳过这一 tick 的抢占（不崩）。**
+         *
+         * 整圈 spill 依赖一条在当前栈上完整可走的 `[sp-12]` 帧链
+         *（窗口溢出处理器每条都要 `l32e a0,a1,-12`）。
+         * 而 c6OS 的 `_vec_level1` 是手工 `addi a1,a1,-128` 开帧，
+         * 只写了"被中断的 sp"这一格，再往上没有链 ⇒ 从某些深度 spill 必然踩空
+         *（真板 `EPC1=0xfffffff4`）。
+         *
+         * 协作式路径的 `S3_BODY_SPILL` 就是这么处理的：先 `s3_chain_valid()`
+         * 验 2 跳，链断了**就不切**。这里照做 —— 宁可这一 tick 不抢占，
+         * 也不能把板子搞死。链有效时抢占照常发生。 */
+        { extern int s3_chain_valid(void); if (s3_chain_valid() == 0) { g_sw_bad = g_sw_bad + 1u; return 0; } }
         g_sw_done = g_sw_done + 1u;
         port_set_cur_ctx(next);
         return next;
