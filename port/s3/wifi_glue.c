@@ -8601,9 +8601,18 @@ void s3_timer_sweep(void)
 #endif
           /* §1672 `[mc]` 打印已删：它占的 IRAM 用来放
            * `s3_apply_mode_cfg` 的调用（实测 st_mode 位 = 0x03 已验证过）。 */
-          { extern unsigned char eb_space[];
-            volatile u32 *ebs = (volatile u32 *)(void *)eb_space;
-            s3_ets_printf("[eb] %x %x %x %x\n", ebs[0], ebs[1], ebs[2], ebs[3]); }
+          /* §2397 ★★★★ **原来这里读 `eb_space`，那是缓冲区内存本体
+           * （只有 192 字节），前 16 字节在未使用时本来就是 0 ——
+           * 于是永远打印 `[eb] 0 0 0 0`，把人误导成「EB 池为空」，
+           * 实际上它根本不反映池的状态。
+           * 真正反映空闲 EB 的是 `g_eb_list_desc`：`[0]` 是空闲链头指针，
+           * `[6]` 是缓冲大小（实测 0x2000）。GDB 实测：
+           *   空闲链头为 0 ⇒ 确实一个空闲 EB 都没有（这次结论是对的，
+           *   但依据换成了正确的那个字段）。 */
+          { extern unsigned char g_eb_list_desc[];
+            volatile u32 *ebd = (volatile u32 *)(void *)g_eb_list_desc;
+            s3_ets_printf("[eb] free_list=%x size=%x cnt=%x\n",
+                          (unsigned)ebd[0], (unsigned)ebd[6], (unsigned)ebd[4]); }
           s3_ets_printf("[tx] n=%u tx=%u ret=%x ss=%u probe=%u irq=%u til=%u rssi=%d\n",
                         (u32)g_s3_diag[32], (u32)g_s3_diag[5],
                         (u32)g_s3_txret, (u32)g_s3_diag[6],
