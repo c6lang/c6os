@@ -2904,3 +2904,79 @@ g6-rss-max-kb=1898232 g6-zerocopy-hit=318/496386      g6-tcp-max=512
 
 三步里第 1 步是前提：**没有文件页 COW，共享就是崩溃源**（这一轮已经用实测
 证明了这一点，代价是一次 G6 跑）。
+
+### D.38 G6 零拷贝：加了隔离自检，两种修法都失败，剩下的嫌疑锁定在"引用计数/换页表克隆"
+
+D.37 定位到"缓存键用每次 open 都变的 fnode"，并计划三步走。这一轮把第一步
+（文件页 COW）做了一半、第二步（路径键）也试了，结论是**还不能开共享**。
+
+#### D.38.1 隔离自检（新增，已进 g6bench，基线通过）
+
+不想再靠 Chrome 的崩溃去反推内核，先在 `tests/g6bench.c` 里加一个**只测内核**
+的自检 `fmap_share_check()`，在跑 Chrome 之前执行：
+
+1. 写一个 32KB 的 `/tmp/g6share.bin`（内容可校验）；
+2. fork 子进程 A：`mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE)` → 校验内容 → 逐页写；
+3. fork 子进程 B：`mmap(PROT_READ, MAP_PRIVATE)` → 逐页校验。
+
+A 的写入必须只有它自己看得见，B 必须读到原始内容。串口标记：
+
+```
+g6-fmap-share=ok                 ← 基线（不开跨 open 共享）就是这样
+```
+
+这个自检的价值在于：以后改共享/COW，不用先跑 4 分钟的 Chrome 才知道有没有
+写坏；`make x86-g6-run` 起来 2 秒就能看到 ok/BAD。
+
+#### D.38.2 第二种修法：mprotect 加 W 之前先 COW（也已回退）
+
+D.37 的共享一旦打开就崩，怀疑是 `mprotect(PROT_WRITE)` 直接给共享缓存页置了
+W 位（`port_as_protect` 只认 `PTE_COW` 软件位，而缓存页没有这个位），于是补了：
+
+```c
+/* linux/sys.c: LX_SYS_mprotect，port_as_protect 之前 */
+if ((a2 & C6OS_PROT_W) != 0ull) {
+    for (pg = a0; pg < end; pg += 4096ull) {
+        (void)lx_vma_cow(g_as, pg);      /* 共享只读页 → 私有页 */
+    }
+}
+```
+
+和路径键一起打开后，**崩溃特征一模一样**（不是"更少崩一点"）：
+
+```
+g6-fmap-share=ok                 ← 隔离自检仍然通过
+g6-zerocopy-hit=138/64426        ← 总页数还是 64426：Chrome 还是很早死
+g6-first-frame-rc=-1
+[lx] exc vec=14 err=5 cr2=0x0 rip=0x7f0000062d2c pid=5 ppid=4  → sig=11
+[lx] exc vec=14 err=5 cr2=0x0 rip=0x7f0000062d2c pid=6 ppid=4  → sig=11
+```
+
+两个 chrome 子进程在**同一个 rip** 上以 `cr2=0`（用户态空指针、err 的 P|U 位
+说明页是 present 但用户不可读）崩掉。这种"两个进程、同一地址、数据像被换成了
+别人的东西"的形态，指向**共享出去的页被回收后又被重新分配**，而不是权限问题。
+隔离自检测不到它，是因为自检没有走 Chrome 的 `mmap → munmap → 再 mmap`
+高频循环，也没有 exec/换页表克隆。
+
+#### D.38.3 回退后的基线（本轮结束状态）
+
+两个改动都回退（`git checkout -- linux/sys.c`），只保留自检：
+
+```
+g6-fmap-share=ok
+g6-dump-dom-ms=13816            （同机并行跑别的任务，比历史 1984~4674ms 慢）
+g6-first-frame-rc=0
+g6-rss-max-kb=1899464
+g6-zerocopy-hit=326/496402
+g6-tcp-max=512
+```
+
+#### D.38.4 下一步（顺序已按本轮的失败修正）
+
+1. **引用计数审计**：把"缓存页 put 时 ref 一次 + 每次 map ref 一次"和
+   `port_as_unmap`/`port_phys_free_pages` 的释放条件逐个对齐，确认 munmap 之后
+   缓存页仍然活着（这是 D.38.2 那个崩溃形态的头号嫌疑）。
+2. **给自检加压力形态**：同一文件 `mmap→写→munmap` 循环 N 次 + fork/exec 子进程
+   再映射，校验内容；能复现"数据被换"，就能在 Chrome 之外定位。
+3. 上面两条绿了之后，再按 D.37.3 的 2/3 步（路径键、惰性映射）推进，目标
+   `rss ≤ 1.5GB`、`zerocopy ≥ 90%`。
