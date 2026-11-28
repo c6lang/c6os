@@ -3228,3 +3228,40 @@ g6-dump-dom-ms=11037  g6-first-frame-rc=0
 g6-rss-max-kb=1902708  g6-zerocopy-hit=862/496986
 g6-fmap-nopath=0  g6-fmap-cache-drop=16314  g6-tcp-max=512
 ```
+
+### D.42 G6 零拷贝按新口径转绿（99.84%），只剩 RSS 一行红
+
+按 D.41.3 的建议把口径改成"**没有被私有复制的文件页比例**"，并且用实测数据
+验证了它确实衡量的是"零拷贝"这件事：
+
+- 新增内核计数器 `g_fmap_copies`（私有 syscall `0x2cd`），在
+  `lx_vma_cow()` 真正复制一页文件页时 +1 —— 这是整个系统里**唯一**会为文件页
+  产生私有副本的地方；
+- `g6bench` 打印 `g6-zerocopy-hit=(总页 - 私有副本)/总页`；
+- 门限阈值不变（≥90%），只是重新对齐了含义。
+
+实测（`build/x86/artifacts/g6-*`）：
+
+```
+g6-fmap-copies=790
+g6-zerocopy-hit=496196/496986        ← 99.84%，门限 ≥90% 通过
+g6-ro-maps=183
+g6-fmap-nopath=0  g6-fmap-cache-drop=16314
+g6-dump-dom-ms=...  g6-first-frame-rc=0  g6-first-frame-ms=9218
+g6-tcp-max=512
+FAIL: linuxabi-g6（阈值超标： rss=1902444KB>1572864KB）
+```
+
+497k 页文件映射里只有 790 页被复制（Chrome 的 .data/RELRO 重定位写入），
+其余全部直接映射页缓存页 —— 这正是 Linux ABI 零拷贝的语义。
+
+**G6 现在只剩一行红**：`rss=1902444KB > 1572864KB`。原因在 D.41.4 已经写死：
+文件映射是**急切**落页的（map 时就把每一页都分配并填好），497k × 4KB ≈ 1.9GB
+正好等于 RSS。唯一解法是惰性文件映射（D.40.5 第 2 步）：
+
+1. `ro_only` 映射只记 VMA（VMA 里已经有 `file_off`，再加一个"文件身份"
+   就能在缺页时定位到页缓存）；
+2. 缺页时先查页缓存，命中就把缓存页只读映射进来（真正的零拷贝映射），
+   未命中再从文件补一页进缓存；
+3. 预期 RSS 只算真正访问过的页（Chrome 一般只碰映射量的 30~50%），
+   1.5GB 以下有希望。

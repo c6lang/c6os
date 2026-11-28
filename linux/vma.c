@@ -1,6 +1,7 @@
 #include "c6os/types.h"
 #include "c6os/port.h"
 #include "c6os/linux_vma.h"
+#include "c6os/linux_abi.h"
 
 /* VMA 表：AS 句柄 → VMA 链头。
  *
@@ -150,8 +151,6 @@ static LxVma *stack_growable(u64 as, u64 va)
  * 第一次写复制一份私有页并改成可写。
  * 由 #PF 的"present + 写"分支调用 —— 那条路不走 lx_vma_fault（只在 not-present
  * 时进）。返回 1 = 已修好，0 = 这一页不是共享文件页（交给上层报 SIGSEGV）。 */
-static u32 g_cowdbg;
-
 int lx_vma_cow(u64 as, u64 va)
 {
     u64 pg = va & ~4095ull;
@@ -163,24 +162,6 @@ int lx_vma_cow(u64 as, u64 va)
     const u8 *src;
     u64 k;
 
-    if (g_cowdbg < 24u) {
-        g_cowdbg++;
-        port_puts("[cowi]");
-        port_puts((v == (LxVma *)0) ? " no-vma"
-                  : ((v->flags & LX_VM_FILE) == 0u) ? " not-file" : " file");
-        port_puts((v != (LxVma *)0 && (v->prot & C6OS_PROT_W) != 0u) ? " W" : " no-W");
-        {
-            u64 ipa = 0ull;
-            u32 iw = 0u;
-            int tr = (v != (LxVma *)0) ? port_as_translate(as, pg, &ipa, &iw) : -1;
-
-            port_puts(" tr=");
-            port_putc((int)('0' + (tr + 1)));
-            port_puts(" sw=");
-            port_putc((int)('0' + (int)iw));
-        }
-        port_puts("\n");
-    }
     if (v == (LxVma *)0 || (v->flags & LX_VM_FILE) == 0u ||
         (v->prot & C6OS_PROT_W) == 0u) {
         return 0;
@@ -201,6 +182,7 @@ int lx_vma_cow(u64 as, u64 va)
         port_phys_free_pages(npa, 1ull);
         return 0;
     }
+    lx_fmap_note_copy();                   /* 一页文件页变成了私有副本 */
     return 1;
 }
 

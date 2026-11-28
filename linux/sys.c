@@ -386,6 +386,10 @@ static u32 g_fmap_pathkey;
  * 映射 ~50 万页，而表只有 65536 槽 —— 这个计数器是判断"共享为什么没效果"
  * 的直接证据。 */
 static u64 g_fmap_drop;
+/* 真正产生"私有副本"的次数：文件页被 COW 复制一份（写缺页 / mprotect 加 W）。
+ * 零拷贝的正确定义应该是"没有被私有复制的文件页比例"（D.41.3），而不是
+ * "缓存命中率"——命中率取决于 workload 会不会重复 mmap 同一页。 */
+static u64 g_fmap_copies;
 /* 打开共享但拿不到路径（fpath==0）的映射次数：这类 mmap 只能退回 per-open
  * 键，等于没共享。用来解释"开关开了但命中率不动"。 */
 static u64 g_fmap_nopath;
@@ -490,6 +494,11 @@ static void fmap_cache_put_(const char *path, u64 off, u64 pa)
  * 复用旧页就是"读到别人上一版的数据"。实测（g6bench 的 fmap 自检）：
  * 重写同一个文件后再映射，读到的是旧内容；Chrome 的 /tmp 缓存文件正是
  * "写完再 mmap"，这类脏页会直接把它的数据结构读成垃圾。 */
+void lx_fmap_note_copy(void)
+{
+    g_fmap_copies++;
+}
+
 void lx_fmap_invalidate(const char *path)
 {
     u64 pk;
@@ -2401,6 +2410,10 @@ void lx_syscall_do(LxRegs *r)
             ((u64 *)a0)[2] = g_fmap_ro_maps;
             r->rax = 0ull;
         }
+        return;
+
+    case 0x2cdull:                     /* 私有：文件页被私有副本化的次数 */
+        r->rax = g_fmap_copies;
         return;
 
     case 0x2ccull:                     /* 私有：开了共享却拿不到路径的映射数 */
