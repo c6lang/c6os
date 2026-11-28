@@ -1281,3 +1281,48 @@ ASSERT(_stack_limit <= _stack_top, "S3 BSS/stack collision")
 代码/数据越过它就起不来"。
 
 **⇒ DRAM 是真正的硬天花板，栈池、WiFi 堆、.bss 三者只能此消彼长。**
+
+---
+
+## 二十二、配置字段偏移：一个被证伪的假设（§2384）
+
+### 1. 诱人的证据
+
+真板日志里出现过：
+
+```
+[v3]wifi|Init data frame dynamic rx buffer num: 1
+[v2]wifi|esf_buf_setup_static: alloc eb fail(1070362772)
+```
+
+我们的 `+56` 写的是 `tx_buf_type = 1`，而库打印 `dynamic rx buffer num: 1`
+—— **看起来像是库把 `+56` 当作 `dynamic_rx_buf_num` 读**，即
+`wpa_crypto_funcs_t` 比假设的大 4 字节、所有缓冲数字段整体后移 4。
+
+### 2. 实验与结果
+
+把 `wcfg` 的六个偏移**整体 +4**（48→52、52→56、56→60、
+60→64、64→68、68→72），并同步把 `s3_prefill_menuconfig` 的
+`mc[0..4] = cb[12..16]` 改成 `cb[13..17]`。
+
+**结果：日志从 5563 行掉到 92 行，`m f auth` 从 4 掉到 0。假设被证伪。**
+
+### 3. 正确解读
+
+`dynamic rx buffer num: 1` 出现在**第 1250 行**（很晚的第 3 轮 init），
+而前两轮（第 124/300 行附近）打印的是 `0`。
+同一份配置块在不同轮次读出不同值 ⇒ **库在多轮 init 之间会改自己的
+配置副本**，不能据此反推结构体布局。
+
+### 4. 已排除的其它可能
+
+- `g_wifi_menuconfig` 地址确认无误：`g_wifi_menuconfig_ptr ==
+  &g_wifi_menuconfig == 0x3fcd5ce8`，GDB 读内容为 `[4, 8, 8, 0, 4]`
+  —— **static_rx=4 / dynamic_rx=8 确实写进去了**。
+- 执行顺序无误：`[mcpre] rx=4 dynrx=8 type=1`（第 74/113 行）
+  **早于**库打印（第 124 行）。
+- 消息载荷无误：`[msgcfg] +20 rx=4 dynrx=8`。
+- 运行时 `g_wifi_cfg_blob` 内容无误：`counts +48..+68 = 4 8 1 4 8`。
+
+**⇒ 配置在三个地方都是对的，库读出来仍是 0 ⇒ 库读的是它自己的一份
+内部副本，而那份副本的初始化路径我们还没找到。这是下一轮的首要目标。**
