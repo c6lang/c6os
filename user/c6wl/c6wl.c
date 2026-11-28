@@ -142,11 +142,14 @@ static void r_str(Reader *r, char *out, size_t cap)
     uint32_t len = r_u32(r);
     size_t i;
     if (r->off + len > r->n) len = 0;
+    /* 长度含 NUL：最多拷 len-1 个字符，自己补结尾（对"不含 NUL"的旧编码
+     * 也容忍，拷满 len 个字符后照样收尾）。 */
     for (i = 0; i + 1u < cap && i < len; i++) {
-        out[i] = (char)r->p[r->off + i];
+        char c = (char)r->p[r->off + i];
+
+        if (c == 0) { break; }
+        out[i] = c;
     }
-    /* Wayland string 的长度不含 NUL：必须按长度自己收尾，否则 strcmp 会读到
-     * 未初始化的尾巴（wl_demo 把 put_str 修成协议正确后，G4 立刻卡住）。 */
     if (i < cap) { out[i] = 0; }
     out[cap ? cap - 1u : 0] = 0;
     r->off += (len + 3u) & ~3u;
@@ -227,7 +230,12 @@ static void put_i32(uint8_t *b, size_t *o, int32_t v) { memcpy(b + *o, &v, 4); *
  * Chrome 就永远停在 Wayland 初始化里（G5 卡了很久的真凶）。 */
 static void put_str(uint8_t *b, size_t *o, const char *s)
 {
-    uint32_t n = (uint32_t)strlen(s);
+    /* Wayland 协议：string 的长度**包含**结尾的 NUL，数据也带 NUL，再按 4
+     * 字节对齐填充。libwayland 的 decoder 会硬检查 `p[size-1] == '\0'`，
+     * 不带 NUL 的字符串会让整条消息被丢弃（G5 里 Chrome 收到 7 个 global
+     * 后一个都不 bind，就是这里：长度不含 NUL，且长度恰好是 4 的倍数时
+     * 连填充的零都没有）。 */
+    uint32_t n = (uint32_t)strlen(s) + 1u;
     size_t pad = (4u - (n & 3u)) & 3u;
     put_u32(b, o, n);
     memcpy(b + *o, s, n);

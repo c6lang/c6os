@@ -529,6 +529,29 @@ static int unix_enq_(UnixSock *s, const u8 *buf, u32 len,
     for (i = 0u; i < m->nfd; i++) { m->fds[i] = pass[i]; }
     s->tail = (s->tail + 1u) % UNIX_QDEPTH;
     s->count++;
+    {
+        static u32 g_uw_n;
+
+        if (g_uw_n < 24u) {
+            const char *hexd = "0123456789abcdef";
+            u64 vals[3];
+            u32 vi;
+            int sh;
+
+            g_uw_n++;
+            vals[0] = (u64)(s - g_unix);
+            vals[1] = (u64)len;
+            vals[2] = (lx_cur_proc() != (LxProc *)0) ? (u64)lx_cur_proc()->pid : 0ull;
+            port_puts("[uxw]");
+            for (vi = 0u; vi < 3u; vi++) {
+                port_puts((vi == 0u) ? " obj=" : (vi == 1u) ? " len=" : " pid=");
+                for (sh = 36; sh >= 0; sh -= 4) {
+                    port_putc((int)hexd[(vals[vi] >> (u32)sh) & 15ull]);
+                }
+            }
+            port_puts("\n");
+        }
+    }
     lx_unix_wake();                        /* 唤醒阻塞在 recvmsg/recvfrom 的对端 */
     return 0;
 }
@@ -611,6 +634,27 @@ static u32 unix_stream_take_(UnixSock *s, u8 *dst, u32 cap,
         }
     }
     if (total != 0u) {
+        static u32 g_ur_n;
+
+        if (g_ur_n < 24u) {
+            const char *hexd = "0123456789abcdef";
+            u64 vals[3];
+            u32 vi;
+            int sh;
+
+            g_ur_n++;
+            vals[0] = (u64)(s - g_unix);
+            vals[1] = (u64)total;
+            vals[2] = (lx_cur_proc() != (LxProc *)0) ? (u64)lx_cur_proc()->pid : 0ull;
+            port_puts("[uxr]");
+            for (vi = 0u; vi < 3u; vi++) {
+                port_puts((vi == 0u) ? " obj=" : (vi == 1u) ? " len=" : " pid=");
+                for (sh = 36; sh >= 0; sh -= 4) {
+                    port_putc((int)hexd[(vals[vi] >> (u32)sh) & 15ull]);
+                }
+            }
+            port_puts("\n");
+        }
         lx_unix_wake();                /* 腾出槽位：唤醒等写空间的阻塞 send */
     }
     return total;
@@ -847,6 +891,25 @@ u64 lx_unix_recvmsg(u64 fd, u64 umsg, u64 flags)
             u64 j;
 
             if (lx_user_ok(base, k, C6OS_PROT_W) == 0) {
+                static u32 g_uxe_n;
+
+                if (g_uxe_n < 8u) {
+                    const char *hexd = "0123456789abcdef";
+                    u64 v = base;
+                    int sh;
+
+                    g_uxe_n++;
+                    port_puts("[uxe] base=");
+                    for (sh = 36; sh >= 0; sh -= 4) {
+                        port_putc((int)hexd[(v >> (u32)sh) & 15ull]);
+                    }
+                    port_puts(" k=");
+                    v = k;
+                    for (sh = 36; sh >= 0; sh -= 4) {
+                        port_putc((int)hexd[(v >> (u32)sh) & 15ull]);
+                    }
+                    port_puts("\n");
+                }
                 port_kfree((void *)buf);
                 return (u64)0 - LX_EFAULT;
             }
@@ -921,6 +984,29 @@ u64 lx_unix_recvmsg(u64 fd, u64 umsg, u64 flags)
         }
     }
     port_kfree((void *)buf);
+    {
+        static u32 g_uxg_n;
+
+        if (g_uxg_n < 12u) {
+            const char *hexd = "0123456789abcdef";
+            u64 vals[3];
+            u32 vi;
+            int sh;
+
+            g_uxg_n++;
+            vals[0] = (u64)(u32)n;
+            vals[1] = (n > 0) ? (u64)(*(const u32 *)&buf[0]) : 0ull;
+            vals[2] = (lx_cur_proc() != (LxProc *)0) ? (u64)lx_cur_proc()->pid : 0ull;
+            port_puts("[uxg]");
+            for (vi = 0u; vi < 3u; vi++) {
+                port_puts((vi == 0u) ? " n=" : (vi == 1u) ? " oid=" : " pid=");
+                for (sh = 28; sh >= 0; sh -= 4) {
+                    port_putc((int)hexd[(vals[vi] >> (u32)sh) & 15ull]);
+                }
+            }
+            port_puts("\n");
+        }
+    }
     return (u64)n;
 }
 
