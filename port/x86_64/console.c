@@ -93,7 +93,9 @@ void port_init(void)
     x86_irq_init();
 }
 
-void port_putc(int ch)
+static u8 g_last_cr;
+
+static void putc_raw(u8 c)
 {
     u32 guard = 0;
 
@@ -103,7 +105,21 @@ void port_putc(int ch)
             return;
         }
     }
-    outb(COM1, (u8)(ch & 0xff));
+    outb(COM1, c);
+}
+
+void port_putc(int ch)
+{
+    u8 c = (u8)(ch & 0xff);
+
+    /* 控制台是裸 UART，没有 tty 层的 ONLCR：只发 LF 时终端只下移不回列，
+     * 内核日志和用户态输出会混成锯齿状。这里按 uart_console_write 的做法
+     * 在 LF 前补 CR；已经是 CRLF 的流靠 g_last_cr 去重。 */
+    if (c == '\n' && g_last_cr == 0u) {
+        putc_raw('\r');
+    }
+    putc_raw(c);
+    g_last_cr = (u8)(c == '\r' ? 1u : 0u);
 }
 
 int port_getc(void)
