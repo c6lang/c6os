@@ -243,17 +243,18 @@ int main(void)
             setenv("WAYLAND_DEBUG", "1", 1);
             execl("/usr/lib/chromium/chromium", "chromium",
                   "--ozone-platform=wayland", "--no-sandbox",
+                  app_arg,
                   "--single-process", "--in-process-gpu", "--no-zygote",
                   "--disable-gpu", "--disable-dev-shm-usage",
                   "--disable-breakpad", "--disable-crash-reporter",
                   "--no-first-run", "--no-default-browser-check",
-                  "--profile-directory=Default", "--kiosk",
+                  "--profile-directory=Default",
                   "--user-data-dir=/tmp/chrome",
                   "--disk-cache-dir=/tmp/chrome/cache",
                   "--window-size=800,600",
                   "--enable-logging=stderr", "--v=1",
-                  "--vmodule=ozone*=3,wayland*=3,*/ui/ozone/*=3,profile*=3",
-                  app_arg, (char *)0);
+                  "--vmodule=ozone*=3,wayland*=3,wayland_event_source=3,event_source=3,*/ui/events/*=3,profile*=3",
+                  (char *)0);
             perror("g5spawn: exec chrome");
             _exit(127);
         }
