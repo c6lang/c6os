@@ -13,6 +13,7 @@
 #define C6WL_NAME_XDG_WM     5u
 #define C6WL_NAME_SUBCOMP    6u
 #define C6WL_NAME_DATA_MGR   7u
+#define C6WL_NAME_ACTIVATION 8u
 
 /* wl_shm format */
 #define WL_SHM_FORMAT_ARGB8888 0u
@@ -37,6 +38,8 @@ enum {
     C6WL_T_CALLBACK,
     C6WL_T_SUBCOMPOSITOR,
     C6WL_T_DATA_MGR,
+    C6WL_T_ACTIVATION,
+    C6WL_T_ACT_TOKEN,
     C6WL_T_DUMMY
 };
 

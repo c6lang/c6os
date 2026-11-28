@@ -85,7 +85,10 @@ static int g_fd = -1;
 static int g_client = -1;
 static int g_running = 1;
 static uint32_t g_width = 1280, g_height = 800;
-static uint32_t g_kb_enter_surf;   /* 最后一次给客户端发过 wl_keyboard.enter 的 surface */
+static uint32_t g_kb_enter_surf;
+static uint32_t g_active_surf;     /* 通过 xdg_activation 请求激活的 surface */
+static uint32_t g_act_token_surf;  /* xdg_activation_token_v1.set_surface 记下的 surface */
+static unsigned g_activation_pending;  /* 客户端请求过激活，但当时还没有窗口 */   /* 最后一次给客户端发过 wl_keyboard.enter 的 surface */
 static int g_fullscreen;   /* Chrome --kiosk 会 set_fullscreen，必须回 configure 带该状态 */
 static uint32_t g_fullscreen_surf;  /* 请求全屏的 wl_surface：只有它是可见窗口 */
 static int g_fullscreen_painted;    /* 全屏窗口已经出过帧 */
@@ -569,6 +572,8 @@ static void on_bind(WlObj *reg, Reader *r)
         obj_new(id, C6WL_T_XDG_WM, 0);
     } else if (strcmp(iface, "wl_subcompositor") == 0) {
         obj_new(id, C6WL_T_SUBCOMPOSITOR, 0);
+    } else if (strcmp(iface, "xdg_activation_v1") == 0) {
+        obj_new(id, C6WL_T_ACTIVATION, 0);
     } else if (strcmp(iface, "wl_data_device_manager") == 0) {
         obj_new(id, C6WL_T_DATA_MGR, 0);
     } else {
@@ -602,6 +607,7 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
                 ev_global(id, C6WL_NAME_XDG_WM, "xdg_wm_base", 2);
                 ev_global(id, C6WL_NAME_SUBCOMP, "wl_subcompositor", 1);
                 ev_global(id, C6WL_NAME_DATA_MGR, "wl_data_device_manager", 3);
+                ev_global(id, C6WL_NAME_ACTIVATION, "xdg_activation_v1", 1);
             }
         }
         break;
@@ -793,6 +799,15 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
                 /* 没有窗口管理器，屏幕上只能画一个窗口：优先请求全屏的那个
                  * （kiosk 应用窗口）。但在它出第一帧之前不能黑屏，所以全屏窗口
                  * 还没画过时先让别的窗口上屏。 */
+                if (g_activation_pending != 0u) {
+                    WlObj *xs = surface_xdg(o);
+
+                    g_activation_pending = 0u;
+                    g_active_surf = o->id;
+                    if (xs != (WlObj *)0) {
+                        ev_configure(xs, surface_toplevel(o));
+                    }
+                }
                 if (g_fullscreen_surf == 0u || g_fullscreen_surf == o->id) {
                     composite(o);
                     if (g_fullscreen_surf != 0u && o->id == g_fullscreen_surf)
@@ -831,6 +846,60 @@ static void dispatch(uint32_t oid, uint16_t opcode, Reader *r, int fd)
             uint32_t id = r_u32(r), seat = r_u32(r);
             (void)seat;
             obj_new(id, C6WL_T_DUMMY, o->id);
+        }
+        break;
+    case C6WL_T_ACTIVATION:
+        if (opcode == 0) {                        /* get_activation_token */
+            uint32_t id = r_u32(r);
+
+            obj_new(id, C6WL_T_ACT_TOKEN, o->id);
+        } else if (opcode == 1) {                 /* activate(token, surface) */
+            uint32_t tok = r_u32(r);
+            uint32_t sid = r_u32(r);
+            WlObj *sf;
+
+            if (sid == 0u) {
+                sid = g_act_token_surf;           /* 有的客户端只在 token 上设 surface */
+            }
+            if (sid == 0u) {
+                /* xdg_activation 允许 surface=NULL（"激活这个应用"）：挑一个
+                 * 合理的窗口——优先 kiosk 全屏窗口，其次当前上屏的那个。 */
+                sid = (g_fullscreen_surf != 0u) ? g_fullscreen_surf : g_surface_id;
+            }
+            if (sid == 0u) {
+                /* 窗口还没提交过：先记下"这个应用要激活"，等它出第一帧再补。 */
+                g_activation_pending = 1u;
+            }
+            sf = obj_get(sid);
+
+            if (getenv("C6WL_DEBUG"))
+                dprintf(2, "EV activate tok=%u surf=%u\n", tok, sid);
+            /* 把该 surface 标成激活：重发一条带 ACTIVATED 的 configure，并把
+             * 键盘焦点给它。没有窗口管理器时，这是 Chrome 拿到"窗口是前台
+             * 窗口"的唯一途径（否则按键不会转给 renderer）。 */
+            if (sf != (WlObj *)0) {
+                WlObj *xs = surface_xdg(sf);
+
+                g_surface_id = sid;
+                g_active_surf = sid;
+                if (xs != (WlObj *)0) {
+                    ev_configure(xs, surface_toplevel(sf));
+                }
+            }
+        }
+        break;
+    case C6WL_T_ACT_TOKEN:
+        if (opcode == 3) {                        /* commit：回 done(serial) */
+            uint8_t b[8]; size_t z = 0;
+
+            put_u32(b, &z, ++g_serial);
+            send_msg(o->id, 0, b, z);             /* xdg_activation_token_v1.done */
+        } else if (opcode == 2) {                 /* set_surface(surface) */
+            g_act_token_surf = r_u32(r);
+            if (getenv("C6WL_DEBUG"))
+                dprintf(2, "EV act-token surf=%u\n", g_act_token_surf);
+        } else {
+            (void)r_u32(r);                       /* set_serial/set_app_id */
         }
         break;
     case C6WL_T_DUMMY:
