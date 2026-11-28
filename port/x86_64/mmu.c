@@ -907,12 +907,37 @@ u64 port_as_current(void)
     return cur_as_();
 }
 
+/* 临时诊断（G5）：Chrome 的 GPU 线程在 V8 cage 里读到"VMA 在、页不在"的地址。
+ * 盯住 [0x13cff0000, 0x13d0000000) 这段的 unmap，打印调用者返回地址，
+ * 找出是谁把页撤掉的（VMA 还留着）。 */
+static u32 g_um_watch_n;
+
 int port_as_unmap(u64 as, u64 vaddr, u64 bytes)
 {
     u64 off = 0;
 
     if (as == 0ull) {
         return -1;
+    }
+    if (vaddr < 0x13d0000000ull && vaddr + bytes > 0x13cff0000ull &&
+        g_um_watch_n < 40u) {
+        static const char hexd[] = "0123456789abcdef";
+        u64 vals[3];
+        u32 vi;
+
+        g_um_watch_n++;
+        vals[0] = vaddr;
+        vals[1] = bytes;
+        vals[2] = (u64)(unsigned long)__builtin_return_address(0);
+        port_puts("[um]");
+        for (vi = 0u; vi < 3u; vi++) {
+            int sh;
+
+            for (sh = 36; sh >= 0; sh -= 4) {
+                port_putc((int)hexd[(vals[vi] >> (u32)sh) & 15ull]);
+            }
+            port_puts((vi == 0u) ? " len=" : (vi == 1u) ? " lr=" : "\n");
+        }
     }
     /* 1TB 的 PROT_NONE 映射 munmap 时不能逐 4KB 空转 2.6 亿次。
      * 按页表层级跳：PML4/PDPT/PD 缺项时整段（512GB/1GB/2MB）跳过。 */

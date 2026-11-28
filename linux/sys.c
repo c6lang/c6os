@@ -2135,9 +2135,53 @@ void lx_syscall_do(LxRegs *r)
         }
         return;
 
-    case LX_SYS_prctl:
-        r->rax = 0ull;                     /* 只影响性能/命名，忽略 */
+    case 0x2c6ull:                     /* 私有：dump 全进程/线程状态 */
+        if (a1 != 0ull) {
+            lx_proc_dump_periodic();
+        } else if (a0 == 0ull) {
+            lx_proc_dump_all();
+        } else {
+            lx_proc_dump_later(a0);
+        }
+        r->rax = 0ull;
         return;
+
+    case LX_SYS_prctl: {
+        /* PR_SET_NAME=15 / PR_GET_NAME=16 必须真的存：Chrome 给每个线程命名，
+         * 看门狗和 /proc/<pid>/comm 靠它区分 GpuMain / VizCompositor 等角色。 */
+        LxProc *pp = lx_cur_proc();
+
+        if (a0 == 15ull && pp != (LxProc *)0 && a1 != 0ull &&
+            lx_user_ok(a1, 1ull, C6OS_PROT_R) != 0) {
+            u32 k;
+
+            for (k = 0u; k + 1u < (u32)sizeof pp->name; k++) {
+                char c = 0;
+
+                if (lx_user_ok(a1 + (u64)k, 1ull, C6OS_PROT_R) == 0) {
+                    break;
+                }
+                c = *(const char *)(a1 + (u64)k);
+                pp->name[k] = c;
+                if (c == '\0') {
+                    break;
+                }
+            }
+            pp->name[sizeof pp->name - 1u] = '\0';
+            r->rax = 0ull;
+        } else if (a0 == 16ull && pp != (LxProc *)0 && a1 != 0ull &&
+                   lx_user_ok(a1, 16ull, C6OS_PROT_W) != 0) {
+            u32 k;
+
+            for (k = 0u; k < (u32)sizeof pp->name; k++) {
+                *(char *)(a1 + (u64)k) = pp->name[k];
+            }
+            r->rax = 0ull;
+        } else {
+            r->rax = 0ull;                 /* 其余 prctl：只影响性能，忽略 */
+        }
+        return;
+    }
 
     case LX_SYS_sched_yield:
         lx_proc_yield();                   /* 协作式调度：真让一次 CPU */

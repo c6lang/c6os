@@ -1007,28 +1007,51 @@ static void wd_hex_(u64 v)
     }
 }
 
-static void wd_check_(void)
+/* 按需 dump 全进程/线程状态（私有系统调用 0x2c6 触发；看门狗也用同一份）。
+ * 线程名来自 prctl(PR_SET_NAME)：Chrome 会命名成 GpuMain / VizCompositor /
+ * Chrome_IOThread …，卡死时一眼能看出卡在哪个角色上。 */
+static u64 g_dump_at_tick;
+
+/* 定时 dump：guest 先调一次，之后在第 N 秒（200Hz tick）打一份全线程快照。
+ * 用来观察"正在前台跑的 Chrome"卡在哪个线程，不需要把 Chrome 放后台
+ * （guest 的 sh 在后台任务里会去 open /dev/null，那条路目前会失败）。 */
+static u32 g_dump_periodic;
+static u64 g_dump_next;
+static u32 g_dump_count;
+
+/* 周期性 dump：Chrome 那种"前台跑着卡住"的场景，只能让内核自己定期打快照
+ * （guest 里把 Chrome 放后台会踩到 sh 的 /dev/null 问题，fork 出来的父进程
+ * 又会中栈 canary 的招）。 */
+void lx_proc_dump_periodic(void)
 {
-    u64 now = port_cycles();
+    g_dump_periodic = 1u;
+    g_dump_count = 0u;
+    g_dump_next = port_cycles() + 5000000000ull;
+    port_puts("[st] periodic dump on\n");
+}
+
+void lx_proc_dump_later(u64 secs)
+{
+    /* 用 port_cycles（ns 口径）而不是 tick 计数：机器全阻塞时 CPU 睡在
+     * port_idle() 里，ring3 的抢占路径不再跑，g_irq_ticks 会停住，
+     * 定时 dump 永远等不到。 */
+    g_dump_at_tick = port_cycles() + ((secs != 0ull) ? (secs * 1000000000ull) : 1ull);
+    port_puts("[st] dump armed at ns=");
+    pdec_(g_dump_at_tick);
+    port_puts(" now=");
+    pdec_(port_cycles());
+    port_puts("\n");
+    if (secs == 0ull) {
+        lx_proc_dump_all();
+    }
+}
+
+void lx_proc_dump_all(void)
+{
     u32 i;
     u32 k;
 
-    if (g_wd_last == 0ull) {
-        g_wd_last = now;
-        g_wd_switch = g_switch_total;
-        return;
-    }
-    if (g_switch_total != g_wd_switch) {
-        g_wd_switch = g_switch_total;
-        g_wd_last = now;
-        return;
-    }
-    if ((now - g_wd_last) < 5000000000ull || g_wd_prints >= 3u) {
-        return;
-    }
-    g_wd_last = now;
-    g_wd_prints++;
-    port_puts("\n[wd] 5s 没有上下文切换，当前在跑 pid=");
+    port_puts("\n[st] dump 当前在跑 pid=");
     pdec_((g_cur >= 0 && (u32)g_cur < g_proc_cap && g_proc[g_cur].p != (LxProc *)0) ?
           (u64)g_proc[g_cur].p->pid : 0ull);
     port_puts("（g_cur=");
@@ -1040,8 +1063,12 @@ static void wd_check_(void)
         if (q == (LxProc *)0 || q->state == LX_P_FREE) {
             continue;
         }
-        port_puts("[wd] pid=");
+        port_puts("[st] pid=");
         pdec_(q->pid);
+        if (q->name[0] != '\0') {
+            port_puts(" nm=");
+            port_puts(q->name);
+        }
         port_puts(" tgid=");
         pdec_(q->tgid);
         port_puts(" st=");
@@ -1096,7 +1123,32 @@ static void wd_check_(void)
         }
         port_puts("\n");
     }
-    lx_unix_dump_all();            /* 卡死时：谁在等谁，先看 AF_UNIX 对象表 */
+    lx_unix_dump_all();
+}
+
+static void wd_check_(void)
+{
+    u64 now = port_cycles();
+    u32 i;
+    u32 k;
+
+    if (g_wd_last == 0ull) {
+        g_wd_last = now;
+        g_wd_switch = g_switch_total;
+        return;
+    }
+    if (g_switch_total != g_wd_switch) {
+        g_wd_switch = g_switch_total;
+        g_wd_last = now;
+        return;
+    }
+    if ((now - g_wd_last) < 5000000000ull || g_wd_prints >= 3u) {
+        return;
+    }
+    g_wd_last = now;
+    g_wd_prints++;
+    lx_proc_dump_all();
+
 }
 
 void lx_proc_alarm_check(void)
@@ -1105,6 +1157,16 @@ void lx_proc_alarm_check(void)
     u32 i;
 
     lx_timerfd_check();       /* M21：timerfd 到期与 alarm 共用检查点 */
+    if (g_dump_at_tick != 0ull && port_cycles() >= g_dump_at_tick) {
+        g_dump_at_tick = 0ull;
+        lx_proc_dump_all();
+    }
+    if (g_dump_periodic != 0u && g_dump_count < 4u &&
+        port_cycles() >= g_dump_next) {
+        g_dump_count++;
+        g_dump_next = port_cycles() + 5000000000ull;
+        lx_proc_dump_all();
+    }
     for (i = 0u; i < g_proc_cap; i++) {
         LxProc *q = g_proc[i].p;
         u32 w;
@@ -1799,6 +1861,12 @@ static void exe_inherit_(LxProc *dst, const LxProc *src)
 {
     u32 i;
 
+    for (i = 0u; i + 1u < (u32)sizeof(dst->name); i++) {
+        dst->name[i] = src->name[i];
+        if (dst->name[i] == '\0') {
+            break;
+        }
+    }
     for (i = 0u; i + 1u < (u32)sizeof(dst->exe); i++) {
         dst->exe[i] = src->exe[i];
         if (dst->exe[i] == '\0') {
@@ -3973,6 +4041,12 @@ u64 lx_epoll_wait(u64 efd, u64 uevents, u64 maxevents, i64 timeout)
         if (tty == 0u) {
             /* 和 poll/select 同理：socket 只有本进程能泵网卡，不能 block。 */
             if (has_sock) {
+                /* 网卡是轮询式的，只有本进程能泵它，所以不能像管道那样睡；
+                 * 但**也不能在 ring0 空转**：那样协作式内核里再没有任何
+                 * 调度点/alarm 检查点（g5fb 里 Chrome 卡在 GPU 通道后整机
+                 * 静默、看门狗和定时 dump 都不再触发就是这个原因）。
+                 * 每轮让出一次 CPU，定时器/超时/看门狗都能继续走。 */
+                lx_proc_yield();
                 continue;
             }
             if (!others_live_(g_cur)) { return 0ull; }

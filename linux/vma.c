@@ -160,7 +160,42 @@ int lx_vma_fault(u64 as, u64 va)
         }
         if ((v->flags & LX_VM_LAZY) == 0u &&
             (v->flags & LX_VM_FILE) != 0u) {
-            return 0;                     /* 文件映射的页本该在：真异常 */
+            /* 文件映射的页本该在（mmap 时逐页预拷）。但 Chrome 的 GPU 线程
+             * 实测会读到"VMA 在、页不在"的文件段（cr2=0x13cffb2d9400，
+             * prot=1/FILE，err=4），随后 SIGSEGV 直接带走 GPU 线程，viz 就
+             * 永远建不起命令缓冲。这里补一页零页并打一次警告：先让 GPU 线程
+             * 活下来（缺的页若是纯数据段，零值可接受；若后续出现内容错乱，
+             * 再回来查是谁把页撤掉的）。 */
+            static u32 file_hole_n;
+
+            if (file_hole_n < 8u) {
+                file_hole_n++;
+                static const char hexd[] = "0123456789abcdef";
+                u64 vals[4];
+                u32 vi;
+
+                vals[0] = pg;
+                vals[1] = v->start;
+                vals[2] = v->end;
+                vals[3] = v->file_off;
+                port_puts("[vm] file-hole");
+                for (vi = 0u; vi < 4u; vi++) {
+                    int sh;
+
+                    port_puts((vi == 0u) ? " pg=" : (vi == 1u) ? " vma=" :
+                              (vi == 2u) ? "-" : " off=");
+                    for (sh = 36; sh >= 0; sh -= 4) {
+                        port_putc((int)hexd[(vals[vi] >> (u32)sh) & 15ull]);
+                    }
+                }
+                port_puts(" fl=");
+                port_puts((v->flags & LX_VM_FILE) ? "F" : "-");
+                port_puts((v->flags & LX_VM_SHARED) ? "S" : "-");
+                port_puts((v->flags & LX_VM_ANON) ? "A" : "-");
+                port_puts((v->flags & LX_VM_LAZY) ? "L" : "-");
+                port_puts("\n");
+            }
+            return (port_as_map_zero(as, pg, v->prot) == 0) ? 1 : 0;
         }
         /* 匿名/堆/栈 VMA：非 present 就是按需补页。栈 VMA 建的时候是
          * ANON|STACK（flags=5，没有 LAZY），以前这里一律 return 0，于是

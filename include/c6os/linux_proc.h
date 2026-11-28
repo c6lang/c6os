@@ -206,6 +206,7 @@ typedef struct LxProc {
     LxSigAction sa[LX_NSIG];
     char cwd[96];                 /* 当前目录（不带前导 '/'，空串=根）：必须跟进程走 */
     char exe[128];                /* /proc/self/exe：execve 的真实路径 */
+    char name[16];                /* prctl(PR_SET_NAME)：线程名（看门狗诊断用） */
     LxFdTab *fd;                  /* 动态 fd 表：线程组共享，fork 时复制 */
     u32 pgid;                     /* 进程组（B1：以前 setpgid 跟 chdir 共用一个 case） */
     u32 sid;                      /* 会话 */
@@ -440,6 +441,9 @@ void lx_fs_ref_ent(const LxFile *f);               /* dup2：加一份句柄引�
 void lx_proc_ref_ent(const LxFile *f);             /* SCM_RIGHTS：句柄层引用 +1 */
 void lx_unix_dbg(u64 id, u64 *peer, u64 *count, u64 *shut);   /* 看门狗诊断 */
 void lx_unix_dump_all(void);                                   /* 看门狗：整表诊断 */
+void lx_proc_dump_all(void);       /* 按需 dump 全进程/线程（私有 syscall 0x2c6） */
+void lx_proc_dump_later(u64 secs); /* N 秒后 dump（私有 syscall 0x2c6 带参数） */
+void lx_proc_dump_periodic(void);  /* 每 5s dump 一次，最多 4 次 */
 void lx_fs_ref_fdtab(LxFdTab *t);                  /* fork：新表逐槽加引用 */
 /* M15：写类/属性类 syscall（linux/fs.c；sys.c 只做分派） */
 u64  lx_fs_mkdirat(u64 dirfd, u64 upath, u64 mode);

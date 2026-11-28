@@ -56,6 +56,7 @@ x86_int80_entry:
     pushq %r14
     pushq %r15
     movq %rsp, %rdi
+    sti                                  /* 同上：int 0x80 也要开中断 */
     call x86_syscall_dispatch
     popq %r15
     popq %r14
@@ -101,6 +102,14 @@ x86_syscall_entry:
     pushq %r14
     pushq %r15
     movq %rsp, %rdi                      /* &LxRegs */
+    /* syscall 指令进入时 CPU 会把 IF 清 0（x86-64 规范），而内核里很多路径会
+     * 阻塞/自旋（accept/poll/futex/网络 pump）。不在这里开中断，整个系统调用
+     * 期间就再没有定时器 tick：看门狗、futex/poll 超时、抢占全都停摆，一旦
+     * 某个线程在 ring0 里自旋，整机就"静默死掉"（G5 里 Chrome 卡在 GPU 通道
+     * 后没有任何日志、没有 [wd]、连定时 dump 都不触发，就是这条）。
+     * 内核栈此时已经切换好、寄存器帧也已压好，开中断是安全的（IRQ 存帧走
+     * g_sched_sp 那套，和 ring3 抢占是同一个机制）。 */
+    sti
     call x86_syscall_dispatch
 /* 返回用户态的唯一出口：RSP 指向一个 LxFrame（15 个通用寄存器 + 用户 RSP）。
  * 系统调用返回与 x86_resume_user 共用这段，保证只有一份恢复逻辑。

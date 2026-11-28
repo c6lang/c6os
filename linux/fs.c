@@ -1791,6 +1791,19 @@ static void proc_u32_(u32 v, char *out);
 /* 进程 comm：Linux 的 task->comm 是执行文件名 basename，最长 15 字符。 */
 static u32 comm_of_(const LxProc *p, char *out, u32 cap)
 {
+    /* prctl(PR_SET_NAME) 设过名字就用它（Chrome/Chromium 把线程命名成
+     * Chrome_IOThread / VizCompositor / GpuMain …，/proc 和看门狗都靠这个
+     * 分辨线程角色）。没设过才退回 exe 的 basename。 */
+    if (p != (LxProc *)0 && p->name[0] != '\0') {
+        u32 k = 0u;
+
+        while (p->name[k] != '\0' && k + 1u < cap && k < 15u) {
+            out[k] = p->name[k];
+            k++;
+        }
+        out[k] = '\0';
+        return k;
+    }
     const char *base = (p != (LxProc *)0) ? p->exe : "";
     const char *s;
     u32 n = 0u;
