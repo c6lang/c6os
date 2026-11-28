@@ -2099,3 +2099,71 @@ buffer 的 commit，实测 20~30 s（headless 路径是 1~2 s，完全不同的�
 ioctl（`C6EVIOCINJECT`），**没有 i8042/IRQ1 真硬件驱动**（文档里的 G2b）。
 QEMU 的 `sendkey` 走 PS/2 控制器，没人读 0x60 端口，扫描码直接丢掉。所以
 G5 的另一半是"实现 i8042 键盘 → evdev → c6wl wl_keyboard"，见 D.21。
+
+### D.22 G6（性能收口）详细设计：量什么、怎么量、先修哪一段
+
+G6 的门限脚本 `tools/perf-linuxabi-g6.sh` 是**先写的**（TDD 入口条件），它只
+从串口里读 5 个标记，阈值可用环境变量覆盖：
+
+| 标记 | 含义 | 门限 |
+| --- | --- | --- |
+| `g6-dump-dom-ms=<N>` | Chrome `--headless=old --dump-dom` 冷启动耗时 | ≤ 60000 |
+| `g6-first-frame-ms=<N>` | 首帧耗时（headless `--screenshot` 出 PNG） | ≤ 30000 |
+| `g6-rss-max-kb=<N>` | 全部 chromium 进程 RSS 之和的峰值 | ≤ 1572864 |
+| `g6-zerocopy-hit=<h>/<t>` | 文件 mmap 页零拷贝命中 / 总页数 | > 90% |
+| `g6-tcp-max=<N>` | TCP 256 并发连接压测的最大成功数 | ≥ 256 |
+
+#### D.22.1 现状：150 MB 是"拷"出来的
+
+`linux/sys.c` 的 `sys_mmap2` 对文件映射是**逐页拷贝**：每 4 KB 分配一个新页，
+`lx_fs_pread_k` 把文件内容读进去再挂页表。Chrome 起一次要把 libchrome.so、
+ICU 数据、swiftshader 等几十个 .so 读一遍，多进程还要各拷一份 —— 这正是
+"启动时 150 MB 拷贝"的来源，也是 G6 里唯一有明显结构性收益的一段。
+
+#### D.22.2 零拷贝设计：只读文件页按 (路径, 页偏移) 共享
+
+关键观察：Chrome 映射 .so 的方式是 `PROT_READ|MAP_PRIVATE`（代码段/只读数据）
+和 `PROT_READ|PROT_WRITE|MAP_PRIVATE`（.data/.bss）。前者内容**永远不会被写**，
+可以直接把同一块物理页只读映射给所有进程；后者必须保留逐页拷贝。
+
+- 新增"只读文件页缓存"：键 `(path_hash, page_off)`，值 `{pa, refs}`，容量上限
+  32768 页（128 MB）；表满时新页不进缓存（退化成现在的拷贝路径，不阻塞）。
+- `sys_mmap2` 的文件循环里：若 `prot` 不含写、且不是 MAP_SHARED，先查缓存；
+  命中就把缓存页 `port_as_map(..., 只读)` 进去并记账（`shared_pages++`）；
+  未命中就走原来的分配 + `pread` 路径，成功后把这一页放进缓存（`pages++`）。
+- 计数器：`g_fmap_pages`（总页数）、`g_fmap_shared`（零拷贝页数），通过**私有
+  系统调用 0x2c8**（arg0 = `u64 out[2]` 用户缓冲）读出，不引入新的 /proc 节点。
+- 生命周期：缓存页只增不减（和现有 `ShmFile` 页缓存一致，"简单、无别名"），
+  上限 128 MB 对 3 GB 的客户机是可接受的；真要做回收再说。
+
+预期：.so 的只读段占启动文件映射的绝大多数页，零拷贝命中率 > 90% 是可达的；
+`g6-dump-dom-ms` / `g6-first-frame-ms` 也会明显下降（少一次 150 MB 的 memcpy）。
+
+#### D.22.3 RSS 与"两个进程以上"的测量
+
+`g6bench`（guest 侧）在跑 Chrome 的同时每 100 ms 扫一遍 `/proc/<pid>/statm`，
+把所有 `comm` 以 `chromium` 开头的进程 RSS 相加取峰值，最后打印
+`g6-rss-max-kb=`。D.8.6 的 "fork 后父进程偶发 stack smashing" 会让这类
+"父进程等子进程"的脚本偶发 134 退出，`g6bench` 要避免在 fork 后继续用大栈
+帧（子进程只调 `execl`，父进程不在栈上放大对象）。
+
+#### D.22.4 TCP 是 G6 的真缺口，先如实记账
+
+内核目前只有 AF_UNIX（`linux/socket.c` + `linux/afunix.c`），**没有 TCP/IP
+栈**，`g6-tcp-max` 只能是 0。这一项不是调优问题而是真功能，独立成 G6-net：
+
+- 最小环回 TCP：`socket(AF_INET, SOCK_STREAM)`、`bind/listen/connect/accept`、
+  `setsockopt(SO_REUSEADDR)`、`send/recv` 的有序可靠字节流（无窗口缩放、无
+  SACK、固定 MSS、环回不丢包），够 Chrome 的 loopback 连接与压测用；
+- 278 个并发连接的资源上限（fd 表、socket 表、TIME_WAIT 折半）要一起调；
+- 验收沿用同一个 `g6-tcp-max` 标记，做到 256 后门限自然转绿。
+
+在它落地之前，`g6bench` 会打印真实的 `g6-tcp-max=0`（或 AF_UNIX 压测值），
+门限会红 —— 这是**已知且已记账**的缺口，不允许用改阈值的方式掩盖。
+
+#### D.22.5 施工顺序
+
+1. `g6bench` + 0x2c8 计数器 + `C6OS_G6` 脚本（先让门限能跑出真实数字）；
+2. 只读文件页缓存（零拷贝）→ 先把 `g6-zerocopy-hit` 拉过 90%；
+3. 再回头看 `dump-dom` / `first-frame` 的绝对值，必要时减少启动期的同步点；
+4. G6-net（环回 TCP）单独一轮，不阻塞 1~3。
