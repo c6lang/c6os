@@ -2469,3 +2469,53 @@ BSS 指针变成了**非法值 1**，重发分支要求
 **⇒ 下一步：让重发分支不依赖那个会变脏的 RTC 指针 ——
 直接在端口里保存一份**自己的** BSS 指纹（MAC+SSID 静态数组），
 重发时用它构造 AUTH。这样重发次数才真的会上去。**
+
+### 24. 无条件重发 AUTH：推进更远但进入复位循环（§2426，已回退）
+
+因为重发守卫被那个"会变成 1 的 RTC 指针"拦掉，改成**无条件**调用
+`s3_top_send_auth()`（该函数自己 `cnx_bss_alloc` 建 BSS，不依赖指针）。
+
+真板结果：
+
+| 指标 | 有守卫 | 无条件 |
+|---|---|---|
+| 日志行数 | 1307 | **4791** |
+| 复位次数 | **1** | **7** |
+| `[tx]` | tx=7 probe=6 | tx=7 probe=6（**没变**）|
+| `connect status` | 0 -> 0 | 0 -> 0 |
+
+**⇒ 日志涨到 4791 行说明流程确实被推得更远，但进入 7 次复位循环，
+且 `tx` 一点没涨 —— 说明"多发几次 AUTH"这条路没有真的增加空口发送。**
+
+崩溃现场仍是 `EXCM=1` 下的非法指令族：
+
+```
+exccause = 0        IllegalInstruction
+epc1     = 0x4037da2f   ← ROM `memcmp` 里的 `l8ui a10,a10,0`（一条 load！）
+ps       = 0x00060c10   ← bit4 EXCM = 1
+windowbase = 4
+```
+
+**⇒ `epc1` 指向一条 load、`exccause` 却是"非法指令" ⇒ 仍属
+**现场不自洽的双异常**。这类"从异常/中断上下文调 windowed C 代码"的
+问题（`entry` 在 `EXCM=1` 下非法）是同一个根因族，
+§2419 修掉的是其中最明确的一条（`os_sched_tick`），
+**这条 memcmp 的调用点还没找到。**
+
+**⇒ 已回退无条件重发，保留 `-DS3_AUTH_REPEAT`（1308 行 / 1 次复位，
+略优于原基线 1291 行）。**
+
+### 25. 本轮最终状态
+
+```
+构建：tools/build-wifi-current.sh（已含 -DS3_TICK_DEFER、-DS3_AUTH_REPEAT）
+真板：1308 行日志、复位 1 次（仅初始启动）
+      [wifi] bringup rc=0        ✅
+      [esfsetup] r=0             ✅
+      scan end: status=0  ×7     ✅ 扫描稳定完成
+      ap found（MAC 曾为 0）
+      connect status 0 -> 0      ❌ 仍未关联
+      [https] DNS 解析失败        ❌ 无 IP
+```
+
+**⇒ 目标（取到 `https://www.qq.com` 页面）未达成。**
