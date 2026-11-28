@@ -1372,7 +1372,12 @@ read-only”，所以验收不再挂那块盘。
 - `chromium --version` → 正常；
 - `--headless=new --single-process …` → 完成 profile 初始化、装好
   component/第一方集合数据库、启动 GAIA/network service，稳定跑约 1 秒后
-  被官方构建里的 `NOTREACHED()` 打断。
+  被官方构建里的 `NOTREACHED()` 打断（单进程模式下等于浏览器整体死亡）；
+- `--headless=new --in-process-gpu --no-zygote …`（多进程）→ 共享内存修好之后
+  能跑满 800 行日志：zygote 派生出 GPU/renderer 子进程、Code Cache/LevelDB/
+  segmentation_platform 都正常打开，`Corruption detected` 归零；GPU 子进程在
+  SwANGLE→Vulkan 初始化失败（`vk_renderer.cpp VerifyExtensionsPresent`，
+  guest 里没有 Vulkan ICD）之后同样撞 `NOTREACHED()`。
 
 本轮定位与修好的（都在 `96d62ca` 之后）：
 
