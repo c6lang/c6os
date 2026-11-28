@@ -1326,3 +1326,91 @@ ASSERT(_stack_limit <= _stack_top, "S3 BSS/stack collision")
 
 **⇒ 配置在三个地方都是对的，库读出来仍是 0 ⇒ 库读的是它自己的一份
 内部副本，而那份副本的初始化路径我们还没找到。这是下一轮的首要目标。**
+
+---
+
+## 二十三、对照 IDF 真实头文件核查配置（§2385-§2388）
+
+IDF 源码在本机 `/media/winger/inst_26/esp/esp-idf`，这一轮**直接对照头文件**
+逐字段核算，不再靠推断。
+
+### 1. `wifi_init_config_t` 布局：**端口是对的**
+
+`components/esp_wifi/include/esp_wifi.h:97-124`：
+
+```c
+typedef struct {
+    wifi_osi_funcs_t*      osi_funcs;          /* +0        */
+    wpa_crypto_funcs_t     wpa_crypto_funcs;   /* +4, 44B   */
+    int static_rx_buf_num;                     /* +48       */
+    int dynamic_rx_buf_num;                    /* +52       */
+    int tx_buf_type;                           /* +56       */
+    int static_tx_buf_num;                     /* +60       */
+    int dynamic_tx_buf_num;                    /* +64       */
+    ... 13 个 int ...                          /* +68..+116 */
+    uint64_t feature_caps;                     /* +120      */
+    bool sta_disconnected_pm;                  /* +128      */
+    int espnow_max_encrypt_num;                /* +132      */
+    int tx_hetb_queue_num;                     /* +136      */
+    bool dump_hesigb_enable;                   /* +140      */
+    int magic;                                 /* +144  ★   */
+} wifi_init_config_t;
+```
+
+`wpa_crypto_funcs_t`（`esp_wifi_crypto_types.h:395-407`）= `size`(4) +
+`version`(4) + **9 个函数指针**(36) = **44 字节** ⇒ 缓冲数确实从 **+48** 开始，
+`magic` 确实在 **+144**。
+
+**⇒ 端口 `port/s3/wifi_glue.c` 里的偏移全部正确**，
+`wcfg(144u, 0x1F2F3F4Fu)` 也和 `WIFI_INIT_CONFIG_MAGIC = 0x1F2F3F4F`
+（`esp_wifi.h:189`）一致。
+
+### 2. 运行时 magic 已确认正确 —— 所以不是"配置被拒"
+
+真板打印：`B2 cfg@3fcc5fb0 osi=3fcc63fc magic@144=1f2f3f4f`
+
+**⇒ magic 正确、osi_funcs 非空、缓冲数 `4 8 1 4 8`（GDB 实测）。**
+**⇒ 库仍然把 6 个缓冲数全打印成 0，说明它读的既不是这块配置、
+也不是 `g_wifi_menuconfig`（那份我们写进去也是 `4 8 …`）。**
+**这一点的成因仍未查明 —— 库内部持有另一份副本。**
+
+### 3. `scannum` 假设被证伪
+
+端口注释一直声称 `scan_get_apnum()` 的实现是
+`return *(u16*)&scannum;`（`scannum` 在 `0x3fcd5b7a`）。
+
+本轮实测：
+
+- 真实符号 `scannum` 在 **`0x3fcd563a`**（不是 `0x3fcd5b7a`）
+- 运行时值 **= 0**
+- 在调用 `esp_wifi_scan_get_ap_num()` **之前**把 `scannum` 钉成 `1`
+  再调用，**返回值仍是 0**
+
+**⇒ `esp_wifi_scan_get_ap_num()` 不读这个符号。假设被证伪。**
+（顺带：该函数的真实签名是 `int esp_wifi_scan_get_ap_num(unsigned short *)`，
+端口先前按 `unsigned*` 声明过，是错的。）
+
+### 4. AP 记录的播种：机制是对的，但没人用
+
+`[heap] 分配失败 n=132` —— 55KB 的 WiFi 堆连 132 字节都拿不出。
+`s3_seed_bss_list()` 要用 `am(96u)` 从这块堆取 96 字节，必然失败。
+改用**静态 96 字节**（`_bss_end` 到 `_stack_top` 还有 258 字节余量）后：
+
+- GDB 实测链表头 `g_ic+0x130 = 0x3fcc6758`，尾 `g_ic+0x134` 相同 ⇒ **挂上了**
+- `s_seed_rec` 内容 `00 00 00 00 dc d8 7c 5a 7a 46` ⇒ **BSSID 正确**
+
+**⇒ 播种成功，但库打印的仍是 `ap found, mac=0:0:0:0:0:0`、
+`scan_get_ap_num=0 num=0` ⇒ 库根本不遍历这条链表。**
+
+### 5. 这些改动全部回退
+
+改完实测日志从 5563 行掉到 5533 行（`auth` 持平 4、`assoc` 仍 0），
+没有带来收益，**已全部 `git checkout` 回退**，基线保持
+**5563 行 / `m f auth`=4**。
+
+### 6. 结论
+
+`assoc=0` 的直接原因是**库认为扫不到任何 AP**（`scan_get_ap_num=0`），
+而它既不读 `scannum`、也不遍历 `g_ic+0x130`。要继续推进，
+必须先找到库**自己的扫描结果状态**存在哪里 —— 建议下一轮直接在
+`esp_wifi_scan_get_ap_num`（库内符号）的反汇编里看它读哪个地址。
