@@ -602,6 +602,57 @@ _vec_level1:
     mov     a9, a1               /* §896：call8 后 callee 的 a1 = caller 的 a9 */
     call8   s3_timer_irq
     beqz    a10, 2f              /* 返回值也在 a10（callee 的 a2） */
+    /* §2305 ★★★★★ **整圈窗口 spill —— 定时器抢占的安全前提。**
+     *
+     * 位置是**唯一正确**的那个：`s3_timer_irq` 已经正常返回（它内部所有
+     * `retw` 都做完了），此刻马上要 `l32i a1,a10,64` 换栈并最终 `rfe`，
+     * **此后不再有任何 `retw`** —— 这正是 `S3_SPILL_ALL` 能用的前提
+     *（它结尾把 WINDOWSTART 归一化成 1<<WINDOWBASE，之后无法穿链返回）。
+     *
+     * spill 会毁 a4/a8/a10/a11/a12，其中 **a10 装着目标任务 ctx**，
+     * 所以先存进帧槽 36（它本来就存 a10），spill 完再取回。 */
+    s32i    a10, a1, 36
+    /* 窗口溢出处理器要用 `a9` 找帧（`l32e a0,a9,-12`），
+     * 而 `s3_timer_irq` 返回后 a9 是它留下的值 —— 必须显式设成本帧。 */
+    mov     a9, a1
+    rsr     a8, ps
+    extui   a10, a8, 4, 1
+    bnez    a10, 55f
+    l32r    a4, .Lwsc
+    rsr     a10, epc1
+    s32i    a10, a4, 16
+    s32i    a8, a4, 20
+    movi    a10, -32
+    and     a10, a10, a8
+    movi    a11, 1
+    slli    a11, a11, 18
+    addi    a11, a11, 7
+    or      a10, a10, a11
+    wsr     a10, ps
+    rsync
+    and     a12, a12, a12
+    rotw    3
+    and     a12, a12, a12
+    rotw    3
+    and     a12, a12, a12
+    rotw    3
+    and     a12, a12, a12
+    rotw    3
+    and     a12, a12, a12
+    rotw    4
+    wsr     a8, ps
+    rsync
+    rsr     a10, windowbase
+    movi    a11, 1
+    ssl     a10
+    sll     a11, a11
+    wsr     a11, windowstart
+    isync
+    l32i    a10, a4, 16
+    wsr     a10, epc1
+    l32i    a8, a4, 20
+55:
+    l32i    a10, a1, 36
     l32i    a1, a10, 64
     j       2f
 #endif
@@ -755,6 +806,7 @@ port_irq_restore:
      *
      * 放宽到**整个 DRAM**：仍然能抓住 sp=0 / 落进 IROM 的真损坏，
      * 但不再误杀库任务。 */
+    .literal .Lwsc,    g_win_scratch
     .literal .Lstklo,  0x3FC00000
     .literal .Lstkhi,  0x40000000
     .literal .Lsprec,  0x500018C0
