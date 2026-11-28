@@ -987,8 +987,9 @@ void s3_rx_scan_mgmt(void)
      * 并且**只在 [buffer, buffer+length) 范围内**解析，绝不越界。 */
     {
         static const u8 apw[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+        static u8 s_bssid_hist[8][6];
         u32 dd = d, k;
-        u32 nad = 0u, nfr = 0u, nbea = 0u, naut = 0u, nus = 0u;
+        u32 nad = 0u, nfr = 0u, nbea = 0u, naut = 0u, nus = 0u, nrep = 0u;
         for (k = 0u; k < 32u; k++) {
             u32 dw0, len, eeof, seof, own_, buf, nx;
             volatile u8 *b;
@@ -1014,10 +1015,51 @@ void s3_rx_scan_mgmt(void)
              *
              * 有效性必须靠**帧内容**判定（见 §2517 的判据），
              * 这里恢复 owner==0，并保持 `[24]` 仅作参考。 */
-            if (own_ == 0u && eeof == 0u && len >= 24u && len <= 1600u
+            /* §2518 ★★★★★ **内容级 RX 判据（不再靠 owner 位）。**
+             *
+             * §2516 证明两种 owner 极性都只会把堆垃圾数进来，
+             * 所以改用**帧内容**本身来判断，而且要求"同一个 BSSID 反复出现"
+             * ——真实环境里同一个 AP 的信标会一遍又一遍地来，
+             * 未初始化的随机字节不可能连续多帧给出同一个 6 字节地址。
+             *
+             * 判据（全部满足才算一帧真信标）：
+             *   f0 == 0x80 && f1 == 0x00        （beacon，协议版本 0）
+             *   addr1 == ff:ff:ff:ff:ff:ff      （广播）
+             *   addr3 首字节 bit0 == 0          （单播 BSSID）
+             *   addr3 不是全 0 / 全 ff
+             * 然后：addr3 与最近 8 个出现过的地址之一相同 ⇒ `[31]` 计数
+             * （这一条是"排除垃圾"的关键）。 */
+            if (eeof == 0u && len >= 34u && len <= 1600u
                 && buf >= 0x3fc80000u && buf < 0x3fcf0000u) {
                 b = (volatile u8 *)buf;
+                if (b[0] == 0x80u && b[1] == 0x00u
+                    && b[4] == 0xffu && b[5] == 0xffu && b[6] == 0xffu
+                    && b[7] == 0xffu && b[8] == 0xffu && b[9] == 0xffu
+                    && (b[16] & 1u) == 0u
+                    && !(b[16]==0u && b[17]==0u && b[18]==0u && b[19]==0u && b[20]==0u && b[21]==0u)
+                    && !(b[16]==0xffu && b[17]==0xffu && b[18]==0xffu
+                         && b[19]==0xffu && b[20]==0xffu && b[21]==0xffu)) {
+                u32 h, hit = 0u;
                 nfr++;
+                for (h = 0u; h < 8u; h++) {
+                    u32 q2, same = 1u;
+                    for (q2 = 0u; q2 < 6u; q2++) {
+                        if (s_bssid_hist[h][q2] != b[16u + q2]) { same = 0u; break; }
+                    }
+                    if (same == 1u) { hit = 1u; break; }
+                }
+                if (hit == 1u) { nrep++; }
+                else {
+                    for (h = 7u; h > 0u; h--) {
+                        u32 q2;
+                        for (q2 = 0u; q2 < 6u; q2++) {
+                            s_bssid_hist[h][q2] = s_bssid_hist[h - 1u][q2];
+                        }
+                    }
+                    { u32 q2;
+                      for (q2 = 0u; q2 < 6u; q2++) { s_bssid_hist[0][q2] = b[16u + q2]; } }
+                }
+                }
                 /* 信标：必须在 length 内，且 addr3 == 目标 AP BSSID */
                 if (len >= 34u && b[0] == 0x80u && b[1] == 0x00u) {
                     for (q = 0u; q < 6u; q++) {
@@ -1061,6 +1103,7 @@ void s3_rx_scan_mgmt(void)
         g_rx_grab[28] = *(volatile u32 *)(void *)0x60033d50u;
         g_rx_grab[29] = *(volatile u32 *)(void *)0x60033d54u;
         g_rx_grab[30] = *(volatile u32 *)(void *)0x60033088u;
+        g_rx_grab[31] = nrep;   /* §2518: 同一 BSSID 复现的真信标数 */
     }
 #endif
     /* §2502：开了 S3_RX_WALK 就把这套失效的字节搜索停掉（上限设 0）。 */
