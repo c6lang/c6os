@@ -631,7 +631,7 @@ static u32 glue_ret0(void)
  *   `l32i a8, a8, 0x168` 且 vaddr=0x168，即 a8 是 0
  * （某个 i2c 函数表指针没分配出来）。库在 PHY 阶段就要这么多堆。
  * 48KB 是"能装下库"与"给主栈留够"之间的折中。 */
-static u32 g_wifi_heap_mem[14320];   /* §2033 14336->14320：给 .bss 匀出 64 字节 */      /* §1626 56KB->96KB：_bss_end 与 DRAM 顶之间还有约 91KB 空闲 */
+static u32 g_wifi_heap_mem[12000];   /* §2033 14336->14320：给 .bss 匀出 64 字节 */      /* §1626 56KB->96KB：_bss_end 与 DRAM 顶之间还有约 91KB 空闲 */
 #define S3_WIFI_HEAP_BASE ((u32)g_wifi_heap_mem)
 /* §1773：**最后 128 字节留给 WPA 回调表**（见 s3_wpa_cb_install），
  * 这样表不需要新的 BSS（DRAM 已零余量），也不占 IRAM。 */
@@ -3608,6 +3608,20 @@ __attribute__((section(".flash.text")))
 
 extern void s3_wifi_isr_poll(void);   /* §2348 前置声明 */
 
+/* §2357 延迟到"entry 已记录"之后再建 ppTask 任务。 */
+static int s_pp_created = 0;
+__attribute__((section(".flash.text")))
+static void s3_pp_try_create(void)
+{
+    extern int os_task_create(const char *, void (*)(void *), void *, unsigned, int);
+    extern volatile u32 g_s3_pptask_entry;
+    extern u8 *S3_DBG_PTR;
+    if (s_pp_created != 0) { return; }
+    if (g_s3_pptask_entry == 0u) { return; }
+    s_pp_created = 1;
+    (void)os_task_create("ppT", (void (*)(void *))0x40382348u, 0, 8192u, 2);
+}
+
 /* §2348 WiFi 初始化完成后调用，把轮询函数挂到中断路径上。 */
 __attribute__((section(".flash.text")))
 void s3_wifi_isr_attach(void)
@@ -3665,6 +3679,7 @@ void s3_wifi_isr_poll(void)
      * `sta_is_wpa3_enabled` 读 0+72=0x48 崩）。每次泵都补一次。 */
     { extern void s3_wpa_cb_install(void); s3_wpa_cb_install(); }
 #endif
+    s3_pp_try_create();
     for (i = 0; i < 4; i++) {
         if (s_wifi_isr_fn[i] != 0) {
             s_wifi_isr_fn[i](s_wifi_isr_arg[i]);
@@ -5198,6 +5213,27 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
          * 这是评审（docs/ARCH-REVIEW.md）建议的第一步：
          * 让 TX-done 这类"硬件发完后回报的事件"终于有人去读。 */
         { extern void s3_wifi_isr_attach(void); s3_wifi_isr_attach(); }
+        /* §2356 ★★★★★ **给 ppTask 建一个真正能被 c6OS 调度的任务。**
+         *
+         * §2354 的决定性数据：531 条消息已经投进 ppTask 的队列、
+         * 32 个消息码全部出现过，但**没有代码去消费它们**。
+         * 而 `ppTask`（`0x40382348`）是死循环，只能作为任务运行。
+         *
+         * 端口原来把库的两个任务都映射到 `osi_task_create` 里的一处，
+         * 真板日志显示只建了 1 个任务（stack=16384）—— ppTask 那个
+         * 要么被合并、要么从没真正跑到循环里。
+         *
+         * 这里直接按库请求的规格补建一个：入口 = ppTask、栈 = 16384、prio = 2。 */
+        {
+            extern int os_task_create(const char *, void (*)(void *), void *, unsigned, int);
+            extern volatile u32 g_s3_pptask_entry;
+            static int s_pp_created = 0;
+            if (s_pp_created == 0 && g_s3_pptask_entry != 0u) {
+                int r = os_task_create("ppT", (void (*)(void *))0x40382348u, 0, 8192u, 2);
+                s_pp_created = 1;
+                s3_ets_printf("[ppt] create=%d entry=%x\n", r, (unsigned)g_s3_pptask_entry);
+            }
+        }
         (void)s3_wifi_scan();
         return 0xFFFFFFFFu;
     }
