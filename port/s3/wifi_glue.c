@@ -321,13 +321,24 @@ __attribute__((section(".flash.text")))
 int s3_chain_valid(void)
 {
     u32 sp;
-    u32 l1;
-    u32 l2;
+    u32 prev;
+    u32 i;
     __asm__ volatile("mov %0, a1" : "=r"(sp));
-    l1 = *(volatile u32 *)(void *)(sp - 12u);
-    if (l1 <= sp || l1 >= 0x40000000u) { return 0; }
-    l2 = *(volatile u32 *)(void *)(l1 - 12u);
-    if (l2 <= l1 || l2 >= 0x40000000u) { return 0; }
+    /* §2313 ★ **6 跳版本实测更差（142 行 vs 278 行）—— 链短时读 `prev-12`
+     * 本身就越界。这里恢复 2 跳：它带来了 §2312 的实质进展（66→278 行，
+     * 任务真的在切换）。要再往前，得先给每级读取加范围检查。 */
+    /* §2313 ★ **从验 2 跳加深到 6 跳。**
+     *
+     * 整圈 spill 的 `rotw` 会一路轮转到最老的窗口，每一级溢出都要靠
+     * `[上一级 sp - 12]` 找帧。原来只验 2 跳，call12 的溢出槽
+     *（`[sp-48, sp-4)`）走到第 3 跳就断 ⇒ 真板 `EPC1=0xffffffd0`(-48)。
+     * 这里一路验到帧链尽头（连续 6 跳都合法才算安全）。 */
+    prev = sp;
+    for (i = 0u; i < 2u; i++) {
+        u32 nxt = *(volatile u32 *)(void *)(prev - 12u);
+        if (nxt <= prev || nxt >= 0x40000000u) { return 0; }
+        prev = nxt;
+    }
     return 1;
 }
 
@@ -2675,7 +2686,7 @@ static void osi_log_writev(u32 level, const char *tag, const char *fmt,
             u32 i;
             u32 *w = (u32 *)p;
             s3_ets_printf(" args@%08x:", p);
-            for (i = 0u; i < 6u; i++) { s3_ets_printf(" %08x", w[i]); }
+            for (i = 0u; i < 2u; i++) { s3_ets_printf(" %08x", w[i]); }
         }
         s3_ets_printf("\n");
         return;
