@@ -212,3 +212,36 @@ FreeRTOS 里 ppTask 能跑，本环境下 ppTask 虽然能被调度（`st=4`）
 - **WiFi**：闭源库的任务/消息模型在无抢占内核下的适配（另一条线）
 
 修好抢占**有助于** WiFi（库任务能真正运行），但不保证。
+
+---
+
+## 七、第 137 轮进展：`rfe` 不恢复 `WINDOWSTART`（第二个关键发现）
+
+**修好 spill（§2306）之后，崩溃从 `EPC1=-12` 变成 `EPC1=0x01dd4020`（野跳）。**
+
+**顺着查恢复侧，发现 `_vec_level1` 的恢复段里有一句：**
+
+```asm
+    /* §900 全 windowed ABI：IDF 的 _xt_user_exit 在 rfe 前**不碰**窗口 CSR，
+     * rfe 自己按 PS.OWB 恢复 WINDOWBASE。 */
+    j       44f                    ← **直接跳过整段 WINDOWSTART/WINDOWBASE 恢复**
+    l32i    a2, a1, 68             ← 再也到不了
+```
+
+**⇒ 那条注释只对 `WINDOWBASE` 成立：按 Xtensa ISA，`rfe` 从 `PS.OWB`
+恢复 **WINDOWBASE**，**完全不碰 WINDOWSTART**。**
+
+**而整圈 spill 恰恰把 `WINDOWSTART` 归一化成了"只剩当前窗口"。
+不恢复目标任务的 `WINDOWSTART`，它的 `retw` 就会因缺位走窗口欠载、
+从没写过的溢出记录里恢复 ⇒ 野跳。**
+
+**尝试：注释掉 `j 44f` 启用那段恢复。真板结果 `EPC1` 从 `0x01dd4020`
+变成 `0x00000000` —— 仍然崩，说明帧偏移 68 里存的值在那个时点不可用
+（`_vec_level1` 保存它时 `WINDOWSTART` 可能已经是错的）。**
+
+**⇒ 下一步要查：`_vec_level1` 保存 68/72 的**时机**是否正确
+（它在 spill **之前**保存，而 spill 会改变 WINDOWSTART；
+正确的做法可能是 spill **之后**再保存，或者干脆保存"目标任务该有的值"）。**
+
+**当前已回退到 `S3_NO_PREEMPT=1` 稳定基线（1267 行 / `m f auth`=0）。**
+**`irq.S` 里两处改动都以注释形式保留了完整分析和开关点。**

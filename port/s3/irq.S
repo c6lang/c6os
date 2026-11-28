@@ -690,7 +690,19 @@ _vec_level1:
      * 的结果 desync（WB 被写两次，WS 却不是同一套状态），被中断的 windowed
      * 函数 `retw` 就落到错的物理窗口上 —— 真板表现为 printf 的 retw 拿到
      * a0=1（等于任务帧的 a4 槽）后 cause=0。直接跳到寄存器恢复段。 */
-    j       44f
+    /* §2307 ★★★★★ **必须恢复 WINDOWSTART —— `rfe` 只恢复 WINDOWBASE。**
+     *
+     * 原来这里有一句 `j 44f` 直接跳过整段，理由写的是
+     * "IDF 的 _xt_user_exit 在 rfe 前不碰窗口 CSR，rfe 自己按 PS.OWB 恢复"。
+     * **但那句话只对 WINDOWBASE 成立**：按 Xtensa ISA，`rfe` 从 PS.OWB
+     * 恢复 WINDOWBASE，**完全不碰 WINDOWSTART**。
+     *
+     * 而 §2306 的整圈 spill 恰恰把 WINDOWSTART 归一化成了"只剩当前窗口"。
+     * 不把它恢复成目标任务自己的值，目标任务的 `retw` 就会因为
+     * WINDOWSTART 里缺位而走窗口欠载、从没写过的溢出记录里恢复 ⇒ 野跳。
+     * 真板症状正是 `EPC1 = 0x01dd4020` 这种非代码地址。
+     * 所以这里**必须**写回帧里保存的 WINDOWSTART/WINDOWBASE。 */
+    /* j       44f */
     l32i    a2, a1, 68
     beqz    a2, 44f                 /* 68 == 0 ⇒ 没写过，别碰窗口 */
     l32i    a3, a1, 72
