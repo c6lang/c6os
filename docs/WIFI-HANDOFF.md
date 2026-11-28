@@ -264,3 +264,26 @@ bash tools/build-wifi-current.sh
    这一条修好，抢占就通了，WiFi 也就有了真正的基础
 2. 外部空口旁听
 3. 换板子
+
+
+---
+
+## 十一、第 160 轮决定性诊断：抢占的最后一个卡点
+
+**`EXCCAUSE=9` 的真实来源（读 `_vec_default` 现场确认）：**
+
+```
+PS = 0x00060a17  → INTLEVEL=7（正是 spill 里设的）
+WINDOWSTART = 0xFFFF（正我设的"全 live"）
+EXCCAUSE = 9
+```
+
+> **NMI（level-7 = WiFi MAC，`intenable` 的 bit6 由 ROM 留着）
+> 在 `WINDOWSTART=0xFFFF` 期间触发 —— 此时 16 个窗口全标记为 live，
+> NMI 的处理器分配不到窗口 ⇒ 窗口溢出在 NMI 上下文无法处理。**
+
+**反直觉的发现：屏蔽这个 NMI 反而更差（297 vs 371 行）
+⇒ **这个中断是有益的，不能屏蔽**。**
+
+**⇒ 正确解法：`WINDOWSTART=0xFFFF` 的窗口期压到最短（只有 rotw 那 5 条指令），
+恢复值按当前 WB 精确计算。这是最后一步。**
