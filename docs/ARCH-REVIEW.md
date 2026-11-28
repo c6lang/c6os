@@ -7743,3 +7743,79 @@ hal_mac_interrupt_clr_event : **写 0x60033C40**
 **⇒ 唯一还能做的：用 IDF 的镜像反汇编 `wDev_ProcessFiq` 对这些位的处理分支，
 逐个反推它们的含义**（IDF 镜像里同一个函数是完整的，
 且 IDF 运行时这些位是 0，可以对照哪些分支因为它们是 0 而被跳过）。
+
+### 148. ★★★★★★★★★ 解开 bit 7：它就是 **TX 完成**（§2550）
+
+**这是本阶段最重要的一个符号级发现。**
+
+#### 148.1 反汇编 IDF 镜像的 `wDev_ProcessFiq`，拿到完整分派表
+
+```asm
+a2 = hal_mac_interrupt_get_event()        ; 读 0x60033C3C
+call8 hal_mac_interrupt_clr_event         ; ISR 自己会清
+call8 hal_pwr_interrupt_get_event / clr
+call8 wdev_process_tbtt
+call8 wdev_process_tsf_timer
+
+bnone a2, 1<<21        → skip ; else pp_post(14, ...)
+a3 = 0x401 << 14       ; bits 14, 24
+bnone a2, a3           → skip ; else **lmacProcessRxSucData**
+bbci  a2, 7            → skip ; else **lmacPostTxComplete**      ★★★
+bbci  a2, 19           → skip ; else **lmacProcessAllTxTimeout**
+bbsi  a2, 8            → ...
+```
+
+**⇒ 结论：**
+
+| 位 | 处理函数 | 含义 |
+|---|---|---|
+| 7 | **`lmacPostTxComplete`** | **发送完成** |
+| 14 / 24 | `lmacProcessRxSucData` | 收到数据 |
+| 19 | `lmacProcessAllTxTimeout` | 发送超时 |
+| 21 | `pp_post(14, …)` | — |
+
+#### 148.2 这与我们所有的观测完全吻合
+
+1. **c6LOS 在发送后稳定看到 bit7 = `0x00000080`**（§2542 的采样）
+   **⇒ TX 确实完成了，MAC 也把"发送完成"事件置了起来**；
+2. 该事件一直挂着、清不掉（§2549）⇒ 说明**处理它的那条链没有走完**；
+3. `lmacPostTxComplete` 是 **ROM 函数**（`0x40005358`），它做的是
+   **往 PP 队列投一条消息**；
+4. 而"消息投进队列"之后需要 **PP 任务**去消费 ——
+   我们此前测到 `pp_task_hdl = 2` 只是"创建成功"，
+   全项目 `pp_post` 只有 **3 个调用点**（§2536）。
+
+**⇒ 所以链路是：**
+
+```
+MAC 完成发送 → 事件 bit7 → ISR 分派 lmacPostTxComplete
+  → pp_post(投递到 PP 队列)
+  → ❓ PP 任务消费
+  → ppProcTxDone
+  → 库状态机推进（重试计数/AUTH 超时/下一步 ASSOC）
+```
+
+**⇒ 断点在**最后三环**：`pp_post` 是否真的投了？PP 任务是否真的在消费？**
+
+#### 148.3 为什么这条发现重要
+
+**前面的结论一直是"TX 可能没发出去"。现在可以确定：**
+
+> **TX 是完成的**（MAC 置了 bit7 = lmacPostTxComplete 的输入条件）。
+> 卡住的是"发送完成之后的通知链"。
+
+**⇒ 这把问题从"射频/PHY"彻底移到了"PP 队列 ↔ PP 任务"这一段，
+而这一段正好是 c6OS 任务/队列集成的核心。**
+
+#### 148.4 下一步（非常具体）
+
+1. **确认 `lmacPostTxComplete` 有没有被调用**：
+   它在 ROM（`0x40005358`），`--wrap` 拦不到，
+   但可以**在 ISR 分派处观察**（例如记录 bit7 出现的次数 vs PP 队列入队次数）；
+2. **确认 PP 队列的深度变化**：
+   若投递了但队列深度一直不减 ⇒ **PP 任务没在消费**；
+3. 若 PP 任务没在跑：查它的调度（`pp_task_hdl = 2` 是 id，
+   协作式调度下它必须被显式让出才能运行 ——
+   而端口主流程 `os_task_delay` 之后它应该是能跑的）。
+
+**⇒ 这三步做完，"关联为什么走不下去"就有确定答案了。**
