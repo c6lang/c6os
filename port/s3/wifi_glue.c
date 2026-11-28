@@ -2312,6 +2312,7 @@ volatile u32 g_s3_ets_armf = 0u;    /* osi_timer_arm_ms 找不到槽位(fail)次
 volatile u32 g_s3_lmac_txdone = 0u;
 volatile u32 g_s3_pp_txdone   = 0u;
 volatile u32 g_s3_txbit0      = 0u;   /* §2488: 发射前补设 TX 使能位次数 */
+volatile u32 g_s3_clkbits     = 0u;   /* §2492: 补设 0x600330d8 bit8/11 次数 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -8406,6 +8407,16 @@ void s3_timer_sweep(void)
                         *(volatile u32 *)(void *)0x60033084u |= 1u;
                         g_s3_txbit0 = g_s3_txbit0 + 1u;
 #endif
+#ifdef S3_CLK_BITS
+                        /* §2492 **补上 IDF 有、我们缺的两个时钟/使能位。**
+                         * 同一块板、同一批寄存器、IDF 已连接成功：
+                         *   IDF   `0x600330d8` = 0x00007960 = bit{5,6,8,11,12,13,14}
+                         *   c6LOS `0x600330d8` = 0x00007265 = bit{0,2,5,6,9,12,13,14}
+                         * 我们缺 bit8(0x100) 和 bit11(0x800)。
+                         * §2488 已排除 bit0(TX 总开关)，这里试这两位的组合。 */
+                        *(volatile u32 *)(void *)0x600330d8u |= 0x900u;
+                        g_s3_clkbits = g_s3_clkbits + 1u;
+#endif
                         g_s3_ppdu_ret = (u32)hal_mac_tx_set_ppdu((void *)st, 0u);
                         g_s3_ppdu_q = *(volatile u32 *)(void *)0x60033d00u;
                     }
@@ -8835,6 +8846,18 @@ void s3_timer_sweep(void)
                                         g_s3_qen[1] = *qr;
                                         hal_mac_txq_enable((u32)ac);
                                         g_s3_qen[2] = *qr;
+#ifdef S3_QEN_MATCH
+                                        /* §2491 ★★★★★ **队列不匹配。**
+                                         * 真板实测：
+                                         *   端口使能的 ac = 0  → 0x60033D08 (q0)
+                                         *   set_ppdu 改的是      0x60033D00 (q1) = 0x006d0e20
+                                         * 帧落在 **q1**，端口却去使能 **q0**。
+                                         * §2490 又证明 IDF 的 q1 寄存器发送后清零、
+                                         * 我们的从不被取走 ⇒ 这里补使能 q1。 */
+                                        g_s3_qen[3] = *(volatile u32 *)(void *)0x60033d00u;
+                                        hal_mac_txq_enable(1u);
+                                        g_s3_qen[3] = *(volatile u32 *)(void *)0x60033d00u;
+#endif
                                     }
 #endif
 #ifdef S3_TXQ_ENABLE
