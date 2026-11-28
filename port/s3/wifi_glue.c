@@ -633,7 +633,12 @@ static u32 glue_ret0(void)
  * （某个 i2c 函数表指针没分配出来）。库在 PHY 阶段就要这么多堆。
  * 48KB 是"能装下库"与"给主栈留够"之间的折中。 */
 /* §2400 第二段堆：兜住主堆失败的小分配（实测 EB 相关失败是 24 字节级别） */
-#define S3_EXT_HEAP_WORDS 8704u
+/* §2417 ★ 34816 -> 20000 字节。真板实测 ext_off 峰值 **12480 字节**
+ * （22 次分配），原有 8704 字（34816 字节）里有 22KB 是闲置的。
+ * 把起点从 0x3FCDA000 上移到 0x3FCDD800、终点仍受 ROM 数据区
+ * 0x3FCE2820 限制 ⇒ 最大只能 0x5020=20512 字节，取 20000。
+ * 腾出的 0x4000 字节全部给主上下文栈（3594 -> 18698 字节）。 */
+#define S3_EXT_HEAP_WORDS 5000u
 static u32 g_ext_heap[S3_EXT_HEAP_WORDS] __attribute__((section(".extheap"), aligned(16)));
 static u32 g_ext_off = 0u;
 static u32 g_ext_used = 0u;
@@ -6219,6 +6224,11 @@ int s3_phy_rssi(void)
 __attribute__((section(".flash.text")))
 void s3_set_scan_params(void *buf)
 {
+    {   /* §2417 诊断：记录本函数所在栈指针，判断 WiFi 流程跑在主栈还是任务栈 */
+        u32 sp_here = (u32)(unsigned long)&sp_here;
+        g_s3_diag[30] = sp_here;
+        g_s3_diag[31] = sp_here >> 20;
+    }
     /* §2403 ★★★★★★ **扫描驻留时间一直是 0 —— 这才是"扫到 0 个 AP"的直接原因。**
      *
      * 库自己的日志把入参原样打出来：
