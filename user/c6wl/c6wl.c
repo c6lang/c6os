@@ -79,6 +79,7 @@ static int g_fd = -1;
 static int g_client = -1;
 static int g_running = 1;
 static uint32_t g_width = 1280, g_height = 800;
+static uint32_t g_kb_enter_surf;   /* 最后一次给客户端发过 wl_keyboard.enter 的 surface */
 static int g_fullscreen;   /* Chrome --kiosk 会 set_fullscreen，必须回 configure 带该状态 */
 static uint32_t g_fullscreen_surf;  /* 请求全屏的 wl_surface：只有它是可见窗口 */
 static int g_fullscreen_painted;    /* 全屏窗口已经出过帧 */
@@ -891,6 +892,38 @@ static int open_fb(const char *path)
     return 0;
 }
 
+/* 把键盘焦点交给"当前上屏的那个 surface"。
+ * Chrome 只有在收到某个 wl_surface 的 wl_keyboard.enter 之后才会把按键送进
+ * 那个窗口；而 enter 只在"带 buffer 的 commit"里发。G5 的应用窗口只提交一次
+ * （之后都是 GPU 侧的另一条连接在提交），键盘对象又是在它提交之后才 bind 的，
+ * 于是那个窗口永远没收到 enter —— 按键到了客户端却被丢掉。这里在按键到达时
+ * 补一次 enter + modifiers。 */
+static void kb_focus_surface(void)
+{
+    uint8_t b[32];
+    size_t o;
+
+    if (g_keyboard_id == 0u || g_surface_id == 0u ||
+        g_kb_enter_surf == g_surface_id) {
+        return;
+    }
+    o = 0;
+    put_u32(b, &o, ++g_serial);
+    put_u32(b, &o, g_surface_id);
+    put_array_empty(b, &o);
+    send_msg(g_keyboard_id, 1, b, o);        /* wl_keyboard.enter */
+    o = 0;
+    put_u32(b, &o, ++g_serial);
+    put_u32(b, &o, 0u);                      /* depressed */
+    put_u32(b, &o, 0u);                      /* latched */
+    put_u32(b, &o, 0u);                      /* locked */
+    put_u32(b, &o, 0u);                      /* group */
+    send_msg(g_keyboard_id, 4, b, o);        /* wl_keyboard.modifiers */
+    g_kb_enter_surf = g_surface_id;
+    if (getenv("C6WL_DEBUG"))
+        dprintf(2, "EV kb-focus surf=%u\n", g_surface_id);
+}
+
 static void input_handle(const struct input_event *ev)
 {
     /* 输入事件只发给拥有 pointer/keyboard 的那个客户端 */
@@ -927,6 +960,8 @@ static void input_handle(const struct input_event *ev)
     }
     if (ev->type == EV_KEY && g_keyboard_id != 0u) {
         uint8_t b[16]; size_t o = 0;
+
+        kb_focus_surface();
         put_u32(b, &o, ++g_serial);
         put_u32(b, &o, 0u);
         put_u32(b, &o, (uint32_t)ev->code);

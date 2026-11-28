@@ -57,6 +57,31 @@ irq_resume:
     popq %rax
     iretq
 
+/* IRQ1（PS/2 键盘）：不切任务，只把扫描码交给 C 侧。
+ * 帧布局与 irq0_stub 无关，进出对称即可；CPU 已经压了 SS/RSP/RFLAGS/CS/RIP。 */
+.globl irq1_stub
+irq1_stub:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    call x86_kbd_irq
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    iretq
+
 .globl port_irq_save
 port_irq_save:
     pushfq

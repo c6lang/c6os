@@ -27,6 +27,15 @@ __attribute__((weak)) void *g_sched_sp;
 __attribute__((weak)) void os_sched_tick(void) {}
 
 extern void irq0_stub(void);
+extern void irq1_stub(void);
+
+/* PS/2 键盘（IRQ1）：真正解析扫描码的是 linux/evdev.c 的 os_kbd_scancode()
+ * （它要把 set-1 扫描码翻成 Linux keycode 再塞进 evdev 队列）。port 层不认识
+ * 键盘语义，用弱符号兜底，guest 内核里被 evdev.c 的强符号覆盖。 */
+__attribute__((weak)) void os_kbd_scancode(u8 sc)
+{
+    (void)sc;
+}
 
 static void outb(u16 port, u8 v)
 {
@@ -161,6 +170,60 @@ static void tsc_calibrate_(void)
     g_ns_mul = (1000000000ull << 32) / hz;
 }
 
+/* 8042 的每次命令/数据写都要先等输入缓冲空（状态位 1），否则字节会被丢掉：
+ * 丢一次"写配置字节"就会把键盘时钟位（bit4）留在"禁止"上，之后 QEMU 的
+ * sendkey 一个扫描码都进不来。 */
+static void kbd_wait_write_(void)
+{
+    u32 i;
+
+    for (i = 0u; i < 100000u; i++) {
+        if ((inb(0x64u) & 0x02u) == 0u) {
+            return;
+        }
+    }
+}
+
+static void kbd_wait_read_(void)
+{
+    u32 i;
+
+    for (i = 0u; i < 100000u; i++) {
+        if ((inb(0x64u) & 0x01u) != 0u) {
+            return;
+        }
+    }
+}
+
+static void kbd_hw_init_(void)
+{
+    u8 st;
+    u8 cfg;
+
+    st = inb(0x64u);
+    while ((inb(0x64u) & 0x01u) != 0u) {
+        (void)inb(0x60u);             /* 清空上电残留的输出缓冲 */
+    }
+    kbd_wait_write_();
+    outb(0x64u, 0xAEu);               /* 使能第一端口（键盘） */
+    kbd_wait_write_();
+    outb(0x64u, 0x20u);               /* 读 8042 配置字节 */
+    kbd_wait_read_();
+    cfg = inb(0x60u);
+    port_puts("[kbd] 8042 st=");
+    port_putc((int)"0123456789abcdef"[(st >> 4) & 15u]);
+    port_putc((int)"0123456789abcdef"[st & 15u]);
+    port_puts(" cfg=");
+    port_putc((int)"0123456789abcdef"[(cfg >> 4) & 15u]);
+    port_putc((int)"0123456789abcdef"[cfg & 15u]);
+    port_puts("\n");
+    cfg = (u8)((cfg | 0x01u) & (u8)~0x10u);   /* 开键盘中断、开键盘时钟 */
+    kbd_wait_write_();
+    outb(0x64u, 0x60u);               /* 写回配置字节 */
+    kbd_wait_write_();
+    outb(0x60u, cfg);
+}
+
 void x86_irq_init(void)
 {
     u32 i = 0;
@@ -173,6 +236,12 @@ void x86_irq_init(void)
     g_idtp.base = (u64)&g_idt[0];
     __asm__ __volatile__("lidt %0" : : "m"(g_idtp));
     pic_remap();
+    /* IRQ1 = PS/2 键盘：IDT 里所有向量先都指向 irq0_stub，这里把 0x21 换成
+     * 专用 stub；再打开 8042 第一端口、清配置字节里的"禁止键盘时钟"位、
+     * 打开键盘中断，最后解除 PIC 的 IRQ1 掩码。 */
+    gate(0x21, irq1_stub);
+    kbd_hw_init_();
+    outb(0x21u, (u8)(inb(0x21u) & (u8)~0x02u));
     pit_init();
     tsc_calibrate_();      /* 标定 TSC：就在开中断之前，不受调度干扰 */
     __asm__ __volatile__("sti");
@@ -323,8 +392,42 @@ void port_leave_task(void)
     g_in_task = 0u;
 }
 
+/* IRQ1 入口：读 8042 输出缓冲、EOI、交给 evdev。 */
+/* 迟到的中断补救：带数据盘启动的路径会把 PIC 掩码重置回 0xFE，IRQ1 从此
+ * 被掩掉 —— 键盘一个扫描码都进不来（D.23 的现场）。第一个系统调用时补一次：
+ * 重新装 0x21 的门、解除 IRQ1 掩码。刻意不碰 IRQ0/PIT：定时器/抢占在那条
+ * 启动路径上本来就不 tick，把它"复活"是另一件事，会和 G5 的验证互相干扰。 */
+void x86_irq_late_init(void)
+{
+    gate(0x21, irq1_stub);
+    outb(0x21u, (u8)(inb(0x21u) & (u8)~0x02u));
+}
+
+void x86_kbd_irq(void)
+{
+    u8 sc = inb(0x60u);
+
+    outb(0x20u, 0x20u);               /* EOI master PIC */
+    os_kbd_scancode(sc);
+}
+
 int x86_irq_handler(void)
 {
+    /* 诊断/兜底：IRQ1 没来时靠定时器轮询 8042 输出缓冲。
+     * 串口里 [kbd-poll] 出现而 [kbd] 不出现，就说明是 IRQ 路由的问题。 */
+    while ((inb(0x64u) & 0x01u) != 0u) {
+        u8 sc = inb(0x60u);
+        static u32 poll_n;
+
+        if (poll_n < 8u) {
+            poll_n++;
+            port_puts("[kbd-poll] sc=");
+            port_putc((int)"0123456789abcdef"[(sc >> 4) & 15u]);
+            port_putc((int)"0123456789abcdef"[sc & 15u]);
+            port_puts("\n");
+        }
+        os_kbd_scancode(sc);
+    }
     os_sched_tick();
     outb(0x20u, 0x20u);
     if (g_in_task != 0u && g_cur_ctx != 0) {

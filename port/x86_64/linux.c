@@ -388,8 +388,19 @@ static void rdmsr32(u32 msr, u32 *lo, u32 *hi)
 }
 
 /* int 0x80 与 syscall 两条通道都汇到这里；语义在 linux/sys.c。 */
+void x86_irq_late_init(void);
+
 void x86_syscall_dispatch(LxRegs *r)
 {
+    /* 第一次系统调用时补一次中断状态：带数据盘启动的路径会把 PIC 掩码重置成
+     * 0xFE（IRQ1 被掩掉），键盘从此收不到任何扫描码（见 D.23）。幂等、只在
+     * 首个系统调用里做一次。 */
+    static u32 late_done;
+
+    if (late_done == 0u) {
+        late_done = 1u;
+        x86_irq_late_init();
+    }
     lx_syscall(r);
 }
 
