@@ -2032,3 +2032,51 @@ epc1     = 0x40378e03  （`port_core_id` 里的 `rsr.prid a8`）
    这是**唯一能根治 ⑦ 且不动调度器**的方向，应优先做。
 2. 若 1 无法定位，再考虑限制扫描路径的调用深度（例如只扫单信道 6，
    把 14 信道的深度遍历压成 1 次）。
+
+### 8. 两处更正 + 一个排除性结论（§2411）
+
+**更正 1：`exccause = 29` 是 `StoreProhibited`（写非法地址），
+不是 `LOAD_STORE_ERROR`。** Xtensa 上 `LoadStoreError` 是 3，
+28/29 分别是 LoadProhibited / StoreProhibited。
+
+**更正 2：`_win_ovf8` / `_win_unf8` 的手写汇编是**正确的**，
+与本机 IDF 权威实现（`components/xtensa/xtensa_vectors.S` 的
+`_WindowOverflow8` / `_WindowUnderflow8`）**逐条一致**：
+
+```
+_win_ovf8 (windowed 分支，我们的 == IDF 的):
+    s32e a0, a9, -16
+    l32e a0, a1, -12     ← 这条不是笔误：取 call[j-1] 的 sp
+    s32e a1, a9, -12        用于定位 call[j] 的帧尾
+    s32e a2, a9,  -8
+    s32e a3, a9,  -4
+    s32e a4, a0, -32
+    s32e a5, a0, -28
+    s32e a6, a0, -24
+    s32e a7, a0, -20
+    rfwo
+
+_win_unf8 (windowed 分支):
+    l32e a0, a9, -16
+    l32e a1, a9, -12
+    l32e a2, a9,  -8
+    l32e a7, a1, -12     ← 同理，取 call[i-1] 的 sp
+    l32e a3, a9,  -4
+    l32e a4, a7, -32
+    ...
+    rfwu
+```
+
+**⇒ 我曾怀疑 `l32e a0, a1, -12` 是覆盖 a0 的 bug，对照 IDF 后确认
+这是 windowed ABI 的标准写法。这个排除很有价值：窗口溢出的
+**手写汇编不是**当前崩溃的原因，不必再往这个方向查。**
+
+**⇒ 那么 `exccause=29`(StoreProhibited) + `excvaddr=0x90119ac0` +
+`epc1` 落在 `rsr.prid`（一条不会写内存的指令）这组自相矛盾的证据，
+更可能是**异常现场本身已被破坏**（例如栈指针或窗口基址错乱），
+而不是一条普通的空指针写。
+
+**⇒ 下一轮若要继续追这条线，最有效的取证是：**
+在 `_vec_default` 里把 **a0..a15、windowstart、windowbase、ps、sar**
+全部落到 RTC（现在只落了 exccause/excvaddr/epc1），
+才能判断到底是被谁的写操作破坏的。
