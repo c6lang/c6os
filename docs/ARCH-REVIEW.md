@@ -1027,3 +1027,79 @@ interrupt   = 0x00018000     ← bit15/16 挂起
 修 `_vec_level1` 的窗口 spill——把 `_vec_level1` 手工 `addi a1,a1,-128`
 的开帧改成**完整可走的 `[sp-12]` 帧链**，使 `S3_SPILL_ALL` 的窗口溢出
 处理器能安全地把整圈窗口写回任务栈。**
+
+---
+
+## 十八、★★★★★★ 把异常向量的死自旋改成"记录+复位"后：1251 → **5558 行**
+
+### 1. 改动（`port/s3/irq.S` 的 `_vec_default` 收尾）
+
+```asm
+1:
+    j       1b              ← 原来是**永久自旋**
+```
+
+改成：
+
+```asm
+    movi    a2, 0x60008000  /* RTC_CNTL_OPTIONS0 */
+    movi    a3, -1
+    s32i    a3, a2, 0       /* SW_SYS_RST(bit31) ⇒ 受控复位 */
+2:
+    waiti   0
+    j       2b
+```
+
+**（为腾出 12 字节 IRAM，同时删掉了 `_vec_default` 里两条纯诊断的
+`rsr intenable` / `rsr interrupt` 存储 —— 它们的值已经取到过，
+记录在第十七章。）**
+
+### 2. 效果（真板实测）
+
+| 指标 | 改前 | 改后 |
+|---|---|---|
+| 日志行数 | 1251 | **5558** |
+| `m f auth` | 1 | **4** |
+| bringup 尝试次数 | 1 | **5** |
+| 板上重启次数 | 1 | **30** |
+
+**⇒ 双重异常仍然会发生，但板子不再**永久**卡住：它记录现场、复位、
+重新尝试，每次都能比上次多走一点。**
+
+### 3. 故障点精确定位
+
+重启前最后几行永远是：
+
+```
+[wifi] scan_get_ap_num=0 num=0
+[zalloc] n=24
+Wu2[v3]wifi|Init data frame dynamic rx buffer num: 1070338432   ← 垃圾（堆地址）
+[v2]wifi|esf_buf_setup_static: alloc eb fail(1070362292)
+→ 然后双重异常 → 复位
+```
+
+**⇒ 双重异常是 `esf_buf_setup_static` **分配失败后库的错误路径**触发的。
+只要这个分配成功，异常就不会发生。所以根因收敛到一条：
+**WiFi 堆里拿不出 `(static_rx + static_tx) × 缓冲大小` 的连续空间。***
+
+### 4. 已排除的两个方向
+
+- **堆尾 RX 暂存区越界**：把 `S3_WIFI_CB_RESERVE` 从 128 加到 512，
+  块链断裂位置**完全不变**（仍是 `n=15`）⇒ 不是尾部溢出。
+- **堆太小**：`g_wifi_heap_mem` 加到 15000/16000 都会
+  `S3 BSS/stack collision` ⇒ 55KB 已是 DRAM 的硬上限。
+
+### 5. 配置块确实被库读取（对照实验证明）
+
+把 `wcfg(48u)`（static_rx_buf_num）从 4 改成 2 后，库打印的
+`dynamic rx buffer num` 从**垃圾值 1070338432 变成 0** ——
+数字随我们的配置改变而改变，说明库**确实在读 `g_wifi_cfg_blob`**，
+之前读到堆地址是块内字段偏移错位或写入时序问题，不是"读错了结构"。
+
+### 6. 下一步
+
+1. 让 `esf_buf_setup_static` 能成功：既然堆不能再大，就要么
+   减少静态缓冲数（已验证 static_rx=2 会退到 92 行，需配合其它调整），
+   要么找出谁把 55KB 吃光了（`[cone]` 显示 `freeb=0`）。
+2. 修 `g_wifi_cfg_blob` 的字段偏移，让 `dynamic rx buffer num`
+   稳定读成我们设的值。
