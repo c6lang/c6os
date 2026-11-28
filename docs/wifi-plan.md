@@ -48424,3 +48424,39 @@ EPC1     = 0x00000000     ← **返回地址被毁，跳到 0**
 **⇒ 本轮最终选择：保留协作式调度（`S3_NO_PREEMPT=1`），
 基线 1267 行 / `m f auth`=0 稳定。**
 **`irq.S` 里那段内联 spill 已用注释封存（不参与编译），作为将来的起点。**
+
+---
+
+## §2306 ★★★★★★ 深度分析：端口 `S3_SPILL_ALL` 在中断里**是空操作**
+
+**逐行对照 `esp-idf/components/xtensa/xtensa_context.S` 的 `_xt_context_save`
+与 `xt_asm_utils.h` 的 `SPILL_ALL_WINDOWS`，找到三处差异，
+其中第一处是**三次尝试全失败的根因**：**
+
+```asm
+/* 端口 port/s3/ctx.S 的 S3_SPILL_ALL 开头 */
+    rsr     a8, ps
+    extui   a10, a8, 4, 1        ← **bit4 = EXCM**
+    bnez    a10, 55f             ← **EXCM 置位就直接跳过整个 spill！**
+```
+
+**而**中断上下文里 `PS.EXCM` 恒为 1**（异常模式屏蔽）。
+⇒ **端口那个 spill 在中断路径上一次都没真正执行过。**
+⇒ 三次尝试（§2302/§2303/§2305）的崩溃全部源于此：
+窗口文件根本没被保存，切走后立刻踩坏。**
+
+**另两处差异：**
+- IDF 在 spill 前用 `addi sp, sp, XT_STK_FRMSZ` 把 **sp 上移到帧之外**，
+  让溢出槽落在空闲栈上；端口直接在帧区 spill（会盖掉刚存的现场）。
+- IDF 显式保存/恢复 `EPC1`（spill 触发的溢出异常会改它）。
+
+**已按 IDF 形态重写 `_vec_level1` 换任务分支里的 spill（`port/s3/irq.S`），
+真板效果：**
+
+```
+修复前：EPC1 = 0xfffffff4 (-12)   ← 溢出处理器取址踩空
+修复后：EPC1 = 0x01dd4020         ← **spill 成功了**，剩下的是恢复侧野跳
+```
+
+**⇒ 崩溃性质变了，说明 spill 这一环已经打通。**
+**详细分析、接手清单与可回退基线见新文档 `docs/xtensa-preempt-refactor.md`。**

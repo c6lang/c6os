@@ -1,0 +1,214 @@
+# c6OS 定时器抢占重构：深度分析
+
+> 目标：把 `S3_NO_PREEMPT=1` 去掉，恢复时间片抢占（实时性）。
+> 现状：**分析完成，修复进行到一半** —— 已修掉最关键的 `EXCM` 空操作 bug，
+> spill 现在真的会执行；剩下上下文恢复阶段的一次野跳。
+> 协作者从本文档接手即可，基线始终可回退到 `S3_NO_PREEMPT=1`。
+
+---
+
+## 一、为什么其它操作系统可以（回答"为什么 IDF/FreeRTOS 能跑"）
+
+Xtensa 的 windowed ABI 是**硬件窗口寄存器**：64 个物理寄存器分成 16 个"窗口"，
+`call8` 自动轮转 `WINDOWBASE`，让被调者看到一组新的 a0..a15。
+同时 `WINDOWSTART` 是一个位图，标记哪些窗口当前"活着"。
+
+**难点在于上下文切换**：任务 A 被切走时，它的寄存器可能还散落在物理窗口文件里，
+必须先把它们**溢出（spill）到 A 自己的栈上**，否则任务 B 一轮转就会覆盖掉。
+
+**FreeRTOS/IDF 的做法**（`components/xtensa/xtensa_context.S` 的
+`_xt_context_save`，已在本文档中逐行核对）：
+
+```asm
+    /* 1. 保存当前窗口的 a0..a15 到异常帧（这一步 hardware 已经做了一部分） */
+    s32i a2, sp, XT_STK_A2
+    ...
+    /* 2. 清 EXCM、置 WOE、INTLEVEL 提到 XCHAL_EXCM_LEVEL
+     *    —— 窗口溢出异常必须使能，否则 spill 的 rotw 不生效 */
+    rsr  a2, PS
+    movi a0, PS_INTLEVEL_MASK
+    and  a3, a2, a0
+    bgeui a3, XCHAL_EXCM_LEVEL, 1f
+    movi a3, XCHAL_EXCM_LEVEL
+1:  movi a0, PS_UM | PS_WOE
+    or   a3, a3, a0
+    wsr  a3, ps
+    rsr  a0, EPC1                /* spill 会改 EPC1，先存 */
+    /* 3. **sp 上移到帧之外**，让溢出槽落在空闲栈上 */
+    addi sp, sp, XT_STK_FRMSZ
+    SPILL_ALL_WINDOWS
+    addi sp, sp, -XT_STK_FRMSZ
+    /* 4. 恢复 PS / EPC1 */
+    wsr  a2, PS
+    rsync
+    wsr  a0, EPC1
+```
+
+**而 `SPILL_ALL_WINDOWS` 宏本体（`components/xtensa/include/xt_asm_utils.h`）
+就是一串 `rotw`：**
+
+```asm
+    and a12, a12, a12
+    rotw 3
+    and a12, a12, a12
+    rotw 3
+    and a12, a12, a12
+    rotw 3
+    and a12, a12, a12
+    rotw 3
+    and a12, a12, a12
+    rotw 4
+```
+
+**⇒ 关键结论：spill 的**指令序列**和端口里的 `S3_SPILL_ALL` 一模一样，
+差别全在**它前后的环境准备**。**
+
+---
+
+## 二、端口 `S3_SPILL_ALL` 的三处致命差异
+
+逐条对照 `port/s3/ctx.S` 的宏：
+
+| 项 | IDF 正确做法 | 端口 `S3_SPILL_ALL` |
+|---|---|---|
+| **PS 检查** | 清 EXCM、置 WOE、提 INTLEVEL | **`extui a10, a8, 4, 1` + `bnez a10, 55f`** —— 查的是 **bit4 = EXCM**，置位就**跳过整个 spill** |
+| **sp 位置** | `addi sp, sp, XT_STK_FRMSZ` 把 sp **上移**到帧外 | 直接在帧区 spill |
+| **EPC1** | `rsr a0, EPC1` 存、spill 后 `wsr` 恢复 | 存进 `g_win_scratch` 再恢复（这条是对的） |
+
+### ★ 第一条就是根因
+
+**中断上下文里 `PS.EXCM` 恒为 1**（异常模式屏蔽）。
+于是端口的 spill 在中断里**一次都没真正执行过** —— `bnez a10, 55f` 直接跳到宏尾。
+
+这也解释了三次尝试为什么全失败：
+
+| 尝试 | 位置 | 现象 |
+|---|---|---|
+| §2302 | C 处理函数里的抢占点前 | `EPC1=0xfffffff4` |
+| §2303 | `_vec_level1` 帧刚建好处 | `EPC1=0` |
+| §2305 | 换任务分支里（+`a9=a1`） | `EPC1=0xfffffff4` |
+
+**因为 spill 全是空操作，窗口文件根本没被保存，切走后立刻踩坏。**
+
+### 第二条同样重要
+
+即使在 `port_task_switch`（PS.WOE=0、EXCM=0 的正常上下文）里能跑，
+它也是**在帧区里 spill** 的。而溢出槽落在"被 spill 的那个窗口的调用者 sp 下方"，
+直接压在帧上就会**用溢出数据盖掉自己刚存好的现场**。
+IDF 用 `addi sp, sp, XT_STK_FRMSZ` 把 sp 上移到帧外，正是为了躲开这一点。
+
+---
+
+## 三、已完成的修复（`port/s3/irq.S`，已提交）
+
+在 `_vec_level1` 的换任务分支里（`call8 s3_timer_irq` 返回、`l32i a1,a10,64` 之前），
+按 IDF 的形态内联了一次完整的 spill：
+
+```asm
+    beqz    a10, 2f              /* C 已返回、内部 retw 全做完 */
+    s32i    a10, a1, 36          /* 目标任务 ctx（spill 会毁 a10） */
+    rsr     a8, ps
+    s32i    a8, a1, 52
+    rsr     a9, epc1
+    s32i    a9, a1, 44
+    movi    a10, -32
+    and     a10, a10, a8         /* 清 INTLEVEL|EXCM */
+    movi    a11, 1
+    slli    a11, a11, 18         /* WOE */
+    or      a10, a10, a11
+    movi    a11, 7
+    or      a10, a10, a11        /* INTLEVEL=7 */
+    wsr     a10, ps
+    rsync
+    addi    a1, a1, 256          /* **sp 上移到帧外** */
+    and     a12, a12, a12
+    rotw    3
+    ... （4×rotw3 + rotw4，与 IDF 相同）
+    addi    a1, a1, -256
+    l32r    a4, .Lwsc
+    l32i    a10, a4, 16
+    l32i    a8, a1, 52
+    wsr     a8, ps               /* 恢复 PS */
+    rsync
+    l32i    a9, a1, 44
+    wsr     a9, epc1             /* 恢复 EPC1 */
+    rsync
+    l32i    a10, a1, 36
+    l32i    a1, a10, 64
+    j       2f
+```
+
+### 实测效果（重要进展）
+
+```
+修复前（三次尝试）：EPC1 = 0xfffffff4 (=-12)  ← 溢出处理器取址踩空
+修复后：            EPC1 = 0x01dd4020         ← **spill 成功了**，野跳到垃圾地址
+```
+
+**⇒ 崩溃性质变了：从"窗口溢出处理器崩"变成"切到目标任务时跳飞"。
+这说明 spill 这一环已经通了，剩下的是恢复侧。**
+
+---
+
+## 四、下一步（接手清单）
+
+### 4.1 首要怀疑：`WINDOWSTART` 归一化与恢复不一致
+
+spill 的 `rotw` 序列结束后，`WINDOWSTART` 已经变成"只剩当前窗口"。
+而 `port_task_switch` 的恢复侧（`ctx.S` 的 `RESTORE_FRAME`）会：
+- 把帧里存的 `WINDOWSTART`（`帧+68`）**整个写回**
+- 把帧里存的 `WINDOWBASE`（`帧+72`）写回
+
+**⇒ 但 ISR 帧里的 68/72 是**被打断时**的值（由 `_vec_level1` 保存），
+不是 spill 之后的值。两者不一致，`rfe` 装回后 `retw` 就落到错窗口。**
+
+**要查**：`_vec_level1` 保存 68/72 的时机，与 spill 之后实际寄存器状态的差异。
+
+### 4.2 建议的调试手段（已验证可用）
+
+```bash
+# 用合法 RTC 地址记录现场（0x50000000-0x50001FFF 才有效！见 docs/wifi-plan.md §2272）
+# 在 2f 之前把 next ctx / sp / WINDOWSTART / WINDOWBASE 记进 RTC，
+# 崩溃后 GDB 直接读，对比"打算恢复什么"和"实际恢复成什么"
+```
+
+### 4.3 可回退的基线
+
+```
+S3_NO_PREEMPT=1 → 1267 行日志、m f auth=0、m f assoc=0、rx=8（稳定）
+```
+
+**`port/s3/irq.S` 里那段 IDF 形态的 spill 当前被注释封存（`S3_NO_PREEMPT` 下不编译），
+改 `tools/build-wifi-current.sh` 去掉 `S3_NO_PREEMPT=1` 即可启用。**
+
+---
+
+## 五、对 c6OS 实时性的准确评价
+
+| 维度 | 现状 |
+|---|---|
+| 协作式调度（sem/queue pend、delay） | ✅ **完全可用**，切换经 `w2c.S` 的 spill 壳，安全 |
+| 定时器抢占 / 时间片轮转 | ❌ **当前不可用**（`S3_NO_PREEMPT=1`） |
+| 中断响应延迟 | ✅ 中断照常进（`_vec_level1` 跑过 5~7 次） |
+| CPU 密集型任务 | ⚠️ 会饿死同优先级任务 |
+
+**⇒ 不是"废了"，而是**退化成协作式调度**。
+对事件驱动型负载（任务都在 sem/queue 上阻塞）足够用；
+对硬实时（需要确定性时间片）不够。
+
+**⇒ 而且这条路是**通的** —— IDF 的实现就在眼前，差异只有三处，
+其中最关键的那处（EXCM 空操作）本轮已经修好。**
+
+---
+
+## 六、对 WiFi 目标的影响（顺带说明）
+
+**即使抢占修好，WiFi 也未必能通。** 当前 WiFi 的卡点是
+"MAC 从不产生 TX-done 事件"（`docs/wifi-plan.md` §2299）。
+FreeRTOS 里 ppTask 能跑，本环境下 ppTask 虽然能被调度（`st=4`）
+但消息队列是空的、状态机不推进。**两者是不同层面的问题：**
+
+- **抢占**：内核调度能力（本文档的主题）
+- **WiFi**：闭源库的任务/消息模型在无抢占内核下的适配（另一条线）
+
+修好抢占**有助于** WiFi（库任务能真正运行），但不保证。
