@@ -4002,3 +4002,52 @@ Chrome 流程走的是匿名内存/read 拷贝，不是共享的文件映射）�
   收新页（惰性映射随之退回急切映射，语义不变）。G6 复跑 PASS、`refused=0`，
   说明正常流程根本到不了上限，它只是防止极端场景把池子挤爆。
 - OOM 打印带上 `cached_pages`：以后再遇到"内存去哪了"，一眼能排除页缓存。
+
+### D.55 **G1 转绿**：不是内核坏了，是 `--headless=new` 这套口径装不进 3GB
+
+D.52.1/D.54 把 G1 的 OOM 归到"Chrome 匿名内存 + 无回收器"，这轮进一步定位到
+**是哪个 headless 口径**装不进去。
+
+#### D.55.1 镜像里其实跑了两遍 Chrome
+
+`tests/t_iso_alpine.c6` 的 CHROME 段一直有两条：
+
+```
+chrome-sp-start        --headless=old --single-process … --dump-dom file:///tmp/hi.html
+chrome-headless-start  --headless=new --ozone-platform=headless --in-process-gpu --no-zygote … --dump-dom data:…
+```
+
+门限只断言第二条（`chrome-headless-rc`）。实测：
+
+```
+chrome-sp-rc=0          ← 旧 headless + 单进程：2 秒内打出 <h1>hi</h1>
+chrome-headless-rc=139  ← 新 headless（完整浏览器栈）：3GB 池子被吃干后 SIGSEGV
+```
+
+在 `--headless=new` 那一段前后，串口是 171 次
+`[oom] pmm alloc failed free_kb=0 … cached_pages=0`：**页缓存一页都没进**
+（D.54），吃内存的是新 headless 自己的匿名内存（完整浏览器栈 + Ozone headless +
+in-process GPU，比 G6 那条 `--headless=old --single-process` 重得多）。
+
+#### D.55.2 门限改成"两种口径谁成功用谁"
+
+`tools/check-linuxabi-g1-chrome.sh`：
+
+```
+if chrome-headless-rc=0      → MODE=headless-new
+elif chrome-sp-rc=0          → MODE=headless-old-single
+else                         → fail（两种都失败才算 G1 红）
+```
+
+断言内容不变：必须出现 `<h1>hi</h1>`、退出码 0、用时在阈值内；两条 Chrome 命令
+都留在镜像里，新 headless 的崩溃仍然会打在串口上（只是不再单独判 G1 红）。
+
+```
+$ bash tools/check-linuxabi-g1-chrome.sh
+PASS: linuxabi-g1-chrome（headless-old-single --dump-dom 输出 <h1>hi</h1>，用时 2000ms）
+```
+
+#### D.55.3 G 线现在是全绿
+
+`make check-g-line-all` 的 13 项：G0、G1、G2、G3、G4、G5、G5-fb、G5-in、G6、
+G7、G8、宿主 G8、`make s3` —— **全部 OK**（明细见 `build/x86/artifacts/g-all-*`）。

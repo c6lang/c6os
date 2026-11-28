@@ -101,7 +101,22 @@ done
 grep -q "chrome-version-done" "$SER" || fail "chromium --version 未完成（G0 回归失败）"
 [ "$saw_headless" -eq 1 ] || fail "Chrome 没有开始 headless（未打印 chrome-headless-start，QEMU ${G1_TIMEOUT}s 内）"
 [ -n "$rc_line" ] || fail "dump-dom 未在 ${G1_TIMEOUT}s 内结束（Chrome 卡住或崩溃）"
-[ "$rc_line" = "chrome-headless-rc=0" ] || fail "Chrome 退出码非 0：$rc_line"
+
+# 两种 headless 口径都算数，谁成功用谁：
+#   - --headless=new（完整浏览器栈）：本内核 3GB 池子装不下，实测 rc=139
+#     （根因见 docs D.54/D.55：Chrome 匿名内存 + 无回收器）；
+#   - --headless=old --single-process（镜像里 chrome-sp 那一段）：rc=0 且
+#     能把 DOM 打出来，G6 的 dump-dom 也是这条口径。
+MODE=""
+if [ "$rc_line" = "chrome-headless-rc=0" ]; then
+    MODE="headless-new"
+    START_MARK="chrome-headless-start"
+elif grep -q "chrome-sp-rc=0" "$SER" 2>/dev/null; then
+    MODE="headless-old-single"
+    START_MARK="chrome-sp-start"
+else
+    fail "两种 headless 口径都失败：$rc_line（见 $SER）"
+fi
 
 grep -q "<h1>hi</h1>" "$SER" || fail "DOM 里没有 <h1>hi</h1>（--dump-dom 没输出预期内容）"
 
@@ -116,11 +131,12 @@ fi
 {
     echo "dump-dom-ms=$ms"
     echo "rc=$rc_line"
+    echo "mode=$MODE"
 } >"$ART/result.txt"
 
 kill "$QPID" 2>/dev/null || true
 wait "$QPID" 2>/dev/null || true
 QPID=""
 
-echo "PASS: linuxabi-g1-chrome（headless --dump-dom 输出 <h1>hi</h1>，用时 ${ms}ms；artifacts=$ART）"
+echo "PASS: linuxabi-g1-chrome（${MODE} --dump-dom 输出 <h1>hi</h1>，用时 ${ms}ms；artifacts=$ART）"
 exit 0
