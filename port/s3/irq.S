@@ -702,7 +702,7 @@ _vec_level1:
      * WINDOWSTART 里缺位而走窗口欠载、从没写过的溢出记录里恢复 ⇒ 野跳。
      * 真板症状正是 `EPC1 = 0x01dd4020` 这种非代码地址。
      * 所以这里**必须**写回帧里保存的 WINDOWSTART/WINDOWBASE。 */
-    /* j       44f */
+    j       44f
     l32i    a2, a1, 68
     beqz    a2, 44f                 /* 68 == 0 ⇒ 没写过，别碰窗口 */
     l32i    a3, a1, 72
