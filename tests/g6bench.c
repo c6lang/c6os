@@ -705,6 +705,26 @@ int main(int argc, char **argv)
 
             (void)syscall(0x2d0, (unsigned long long)(unsigned long)cls, 0, 0,
                           0, 0, 0);
+            {
+                unsigned long long sf[2] = {0ull, 0ull};
+
+                (void)syscall(0x2d1, (unsigned long long)(unsigned long)sf, 0,
+                              0, 0, 0, 0);
+                printf("g6-fmap-drops-full=%llu\n",
+                       (unsigned long long)sf[0]);
+                printf("g6-fmap-refused=%llu\n",
+                       (unsigned long long)sf[1]);
+            }
+            {
+                unsigned long long sf[2] = {0ull, 0ull};
+
+                (void)syscall(0x2d1, (unsigned long long)(unsigned long)sf, 0,
+                              0, 0, 0, 0);
+                printf("g6-fmap-drops-full=%llu\n",
+                       (unsigned long long)sf[0]);
+                printf("g6-fmap-refused=%llu\n",
+                       (unsigned long long)sf[1]);
+            }
             printf("g6-fmap-cls-nofnode=%llu\n",
                    (unsigned long long)cls[0]);
             printf("g6-fmap-cls-shared=%llu\n",

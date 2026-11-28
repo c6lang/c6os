@@ -392,6 +392,8 @@ static u64 g_fmap_drop;
 static u64 g_fmap_copies;
 /* 惰性文件映射缺页但页缓存里没有（不该发生；发生了就是数据错误，要显式统计） */
 static u64 g_fmap_lazy_miss;
+static u64 g_fmap_drops_full;        /* 因内存告急整表丢弃的次数 */
+static u64 g_fmap_refused;           /* 因水位不足而拒绝入缓存的页数 */
 static u64 g_fmap_lazy_maps;
 static u64 g_fmap_nonro;             /* 没能走缓存的私有文件映射次数 */
 static u64 g_fmap_sharedmaps;        /* MAP_SHARED 的文件映射次数 */
@@ -483,6 +485,12 @@ static int fmap_cache_put_(const char *path, u64 off, u64 pa)
             return 0;
         }
     }
+    if (port_phys_free_kb() < 200000ull) {
+        /* 水位不足：缓存是加速器不是权威，这一页不进缓存（调用方按"放不进"
+         * 退回逐页私有映射），免得把内存彻底耗干。 */
+        g_fmap_refused++;
+        return 0;
+    }
     key = fmap_hash_(path, off);
     for (i = 0u; i < 8u; i++) {
         FmapEnt *e = &g_fmap_cache[(u32)((key + (u64)i) % (u64)FMAP_CACHE_MAX)];
@@ -536,6 +544,28 @@ void lx_fmap_invalidate(const char *path)
  * 发生在持锁/异常栈上下文里，在里面走 VFS 会重入（D.43 就是被这个打死的）。
  * 页在 mmap 时已经由安全上下文填进缓存了；万一被丢弃，这里记一次 miss 并
  * 由调用方降级成零页，绝不静默。 */
+/* 把整张页缓存丢掉（把缓存那份引用还回去）。缓存只是加速器：内存告急时
+ * 它可以随时消失，语义仍然正确 —— 已经映射出去的页各自持有自己那份引用。
+ * 只有"还没缺页取过"的惰性页会因此落空（退化成零页），所以只在真的分配
+ * 不出内存时才走这条路。 */
+void lx_fmap_drop_all(void)
+{
+    u32 i;
+
+    if (g_fmap_cache == (FmapEnt *)0) {
+        return;
+    }
+    for (i = 0u; i < (u32)FMAP_CACHE_MAX; i++) {
+        if (g_fmap_cache[i].key != 0ull) {
+            port_phys_free_pages(g_fmap_cache[i].pa, 1ull);
+            g_fmap_cache[i].key = 0ull;
+            g_fmap_cache[i].pk = 0ull;
+            g_fmap_cache[i].pa = 0ull;
+        }
+    }
+    g_fmap_drops_full++;
+}
+
 u64 lx_fmap_page_get_lazy(const char *path, u64 off)
 {
     u64 cpa;
@@ -820,6 +850,10 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
                 }
                 lpa = port_phys_alloc();
                 if (lpa == 0ull) {
+                    lx_fmap_drop_all();        /* 内存告急：丢缓存再试一次 */
+                    lpa = port_phys_alloc();
+                }
+                if (lpa == 0ull) {
                     bad = 1;
                     break;
                 }
@@ -927,6 +961,10 @@ static u64 sys_mmap2(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
                 }
             }
             pa = port_phys_alloc();
+            if (pa == 0ull) {
+                lx_fmap_drop_all();            /* 内存告急：丢缓存再试一次 */
+                pa = port_phys_alloc();
+            }
             if (pa == 0ull) {
                 return neg(LX_ENOMEM);
             }
@@ -2535,6 +2573,16 @@ void lx_syscall_do(LxRegs *r)
             ((u64 *)a0)[0] = g_fmap_shared;
             ((u64 *)a0)[1] = g_fmap_pages;
             ((u64 *)a0)[2] = g_fmap_ro_maps;
+            r->rax = 0ull;
+        }
+        return;
+
+    case 0x2d1ull:                     /* 私有：页缓存自救 [整表丢弃, 水位拒收] */
+        if (lx_user_ok(a0, 16ull, C6OS_PROT_W) == 0) {
+            r->rax = neg(LX_EFAULT);
+        } else {
+            ((u64 *)a0)[0] = g_fmap_drops_full;
+            ((u64 *)a0)[1] = g_fmap_refused;
             r->rax = 0ull;
         }
         return;

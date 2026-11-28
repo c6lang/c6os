@@ -114,6 +114,34 @@ int x86_exc_dump(LxRegs *r, u64 cr2)
                 lx_cur_proc()->exc_streak = 0u;   /* 修好了：连续计数清零 */
                 return 1;
             }
+            {
+                /* 写缺页两边都没修好：把 VMA 记下来，否则只能看到一个
+                 * 裸 cr2（G1 的 0x7eff... 就是这么来的）。 */
+                static u32 cown;
+                LxVma *cv = lx_vma_find(port_as_current(), cr2);
+
+                if (cown < 8u) {
+                    cown++;
+                    port_puts("[cowf] cr2=");
+                    dbg_hex(cr2);
+                    if (cv == (LxVma *)0) {
+                        port_puts(" vma=none\n");
+                    } else {
+                        port_puts(" vma=");
+                        dbg_hex(cv->start);
+                        port_puts("-");
+                        dbg_hex(cv->end);
+                        port_puts(" prot=");
+                        dbg_hex((u64)cv->prot);
+                        port_puts(" fl=");
+                        port_puts((cv->flags & LX_VM_FILE) ? "F" : "-");
+                        port_puts((cv->flags & LX_VM_SHARED) ? "S" : "-");
+                        port_puts((cv->flags & LX_VM_ANON) ? "A" : "-");
+                        port_puts((cv->flags & LX_VM_LAZY) ? "L" : "-");
+                        port_puts("\n");
+                    }
+                }
+            }
         } else if (lx_vma_fault(port_as_current(), cr2) != 0) {
             if ((p[3] & 3ull) != 3ull) {
                 port_puts("[kpf] vmfix err=");
