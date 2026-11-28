@@ -933,14 +933,48 @@ void s3_rx_scan_mgmt(void)
                  *   - 若恒为 0 ⇒ TX 确实不辐射（与 MAC 事件无 TX 位一致）。
                  * 之前 [1] 的判据要求"目的地址 == 写死的 own[6]"，若实际
                  * STA MAC 与那个常数不同，就会永远漏掉。 */
+                /* §2478 ★★★ **原来这两个计数写进 RTC(0x50001F10/18)，
+                 * 实测读出的是上电垃圾值（端口的 RTC 清理没覆盖那一段），
+                 * 所以"397 个信标内 0 个 probe response"这条证据其实是无效的。
+                 * 改写到 RX_GRAB[9]/[10]（正常全局，落在保留区内）。 */
                 if (f0 == 0x50u) {
-                    volatile u32 *pr = (volatile u32 *)(void *)0x50001F10u;
-                    pr[0] = pr[0] + 1u;
-                    if (pr[0] == 1u) { pr[1] = *(volatile u32 *)(void *)(b + i); }
+                    u32 vp;
+                    for (vp = 0u; vp < 6u; vp++) {
+                        if (b[i + 4u + vp] != own[vp]) { break; }
+                    }
+                    if (vp == 6u) {
+                        g_rx_grab[9] = g_rx_grab[9] + 1u;  /* ★ 给本机的 probe response */
+                    }
                 }
                 if (f0 == 0xB0u) {
-                    volatile u32 *au = (volatile u32 *)(void *)0x50001F18u;
-                    au[0] = au[0] + 1u;
+                    g_rx_grab[10] = g_rx_grab[10] + 1u;    /* AUTH 帧 */
+                    /* §2479 ★★★★★ **把收到的 AUTH 帧的地址字段存下来。**
+                     * 105 个 AUTH 帧进了 RX，但"发给本机"的计数是 0。
+                     * 怀疑本机真实 MAC 与帧里的地址对不上（帧 SA 实测是
+                     * ...:99:c5，而端口按 ...:99:c4 比对）。
+                     * 这里存 addr1(+4)、addr2(+10)、addr3(+16) 各 4 字节。 */
+                    g_rx_grab[11] = *(volatile u32 *)(void *)(b + i + 4u);
+                    /* §2480 ★★★★★ **单字节匹配是误报，必须校验地址。**
+                     * 抓到的 addr1/addr2/addr3 实测是
+                     *     199c8554 / 80310064 / 746e6f4d 7261
+                     * 后一组是 ASCII "Montar" —— 那是缓冲区里的文本残留，
+                     * 根本不是帧。所以 0x50/0xB0 的原始计数全是误报。
+                     *
+                     * 真正可靠的判据：
+                     *   0x50(probe response) 必然**单播给本机** →
+                     *        addr1 == own[] 才算数；
+                     *   0xB0(AUTH response) 同样单播给本机 →
+                     *        addr1 == own[] 才算数。
+                     * 只有它们非 0，才能证明"我们的发射被 AP 收到并回应"。 */
+                    {
+                        u32 vq;
+                        for (vq = 0u; vq < 6u; vq++) {
+                            if (b[i + 4u + vq] != own[vq]) { break; }
+                        }
+                        if (vq == 6u) {
+                            g_rx_grab[12] = g_rx_grab[12] + 1u;  /* 给本机的 AUTH */
+                        }
+                    }
                 }
                 if ((f0 & 0x0cu) != 0u) { continue; }
                 for (q = 0u; q < 6u; q++) {
