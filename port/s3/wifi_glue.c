@@ -4415,6 +4415,22 @@ void s3_late_walk(void)
 
 void s3_wifi_isr_poll(void)
 {
+#ifdef S3_WIFI_CLK_IDF
+    /* §2571 ★★★★★ **把 `0x60026014` 写成 IDF 运行态的值 `0xFF87D850`。**
+     *
+     * 与之前几次"抄值"不同的关键点（子 agent 逆向纠正）：
+     *   - 之前抄的 `0xFFFCE030` 是**复位默认值**（IDF 采样时 PHY 关着）；
+     *   - `0xFFFCExxx` 系列也写过，都失败；
+     *   - 而 `0xFF87D850` 是 IDF **真正运行态**的值，
+     *     来源是 `esp_perip_clk_init()`（S3 `clk.c:214`）：
+     *       wifi_bt_sdio_clk = SYSTEM_WIFI_CLK_WIFI_EN
+     *                        | SYSTEM_WIFI_CLK_BT_EN_M | ...
+     *   - 我们的镜像里**没有** `esp_perip_clk_init` 的等价物，
+     *     所以这个值从来没被写过。
+     *
+     * 判据：写完 RX 环里能否收到任意 AP 的信标（§2559 的成熟判据）。 */
+    *(volatile u32 *)(void *)0x60026014u = 0xFF87D850u;
+#endif
 #ifdef S3_SYSCON14
     /* §2566 ★★★★★ **只改 `0x60026014` 的低位，隔离变量。**
      *
