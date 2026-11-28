@@ -2329,3 +2329,59 @@ ozone/wayland 内部把窗口当成"maximized 且未激活"，按键因此不会
 
 - G4：**PASS**（`PASS: ppm 800x600`，configure 多发一条没有影响 demo 客户端）；
 - G5 首帧像素：仍绿；G5 的键盘断言仍红，就卡在 D.25.3。
+
+### D.26 G5 输入：Chrome 自己请求了激活（xdg_activation），但按键仍然丢在 host 侧
+
+这一轮的现场把范围又缩小了一圈：
+
+#### D.26.1 浏览器整体都不处理按键，不只是 renderer
+
+用 QEMU `sendkey ctrl-w` 做了个判据：如果浏览器拿到了按键，它会当成"关闭
+标签页"处理，合成器这边就能看到 `xdg_surface.destroy`。结果是**没有任何
+destroy**；内核侧 `[kbd] sc=1d/11`（Ctrl 和 W）都到了 evdev，客户端侧也能看到
+`wl_keyboard#3.key`。所以按键停在 Chrome 的 host（Aura）层，连加速键都没跑
+——这是一条"窗口没被激活 → 事件没有 focus 目标"的典型症状。
+
+#### D.26.2 Chrome 确实在请求激活，而 c6wl 以前把这个请求掉在地上
+
+串口里抓到（`xdg_activation_v1` 是我们新加的 global）：
+
+```
+EV activate tok=20 surf=0
+EV activate tok=25 surf=0
+```
+
+Chrome 在启动早期通过 `xdg_activation_v1` 请求激活窗口，参数是
+`activate(token, surface=NULL)`（"激活这个应用"，surface 由合成器决定）。
+c6wl 之前根本没有这个扩展，请求直接丢掉 → Chrome 的窗口永远不是 active →
+按键被丢。
+
+现在 c6wl 实现的最小 `xdg_activation_v1`：
+
+- global `xdg_activation_v1` v1；`get_activation_token` 建 token 对象；
+  `set_serial`/`set_app_id`/`set_surface` 记录（surface 记在
+  `g_act_token_surf`）；`commit` 回 `done(serial)`；
+- `activate(token, surface)`：surface 为空时优先选 kiosk 全屏窗口，其次当前
+  上屏 surface；如果那时还没有任何窗口，记 `g_activation_pending`，等第一个
+  带 buffer 的 commit 时补一条带 ACTIVATED 的 `xdg_toplevel.configure`；
+- 顺便把该 surface 记成 `g_active_surf`。
+
+#### D.26.3 还没通，下一步的判据
+
+激活请求接住之后按键仍然不生效。剩下要查的都在 Chrome 进程里（串口看不到）：
+
+- `WaylandKeyboard::Key` → `WaylandEventSource::OnKeyboardKeyEvent` 是否被调用
+  （需要 `--vmodule=wayland_event_source=3`，本轮试过但该文件没有 VLOG）；
+- `WaylandToplevelWindow` 收到 ACTIVATED 后有没有调
+  `delegate_->OnActivationChanged(true)`；如果没有，是 protocol 版本/状态位
+  的问题（我们的字节是 `...04000000 03000000` = len=4、state=3，协议正确）；
+- 兜底方案：给 Chrome 传 `--ozone-platform=x11` 之外的第二条路（headless 新
+  模式）不满足"Wayland 窗口"要求，所以最终还是要解决激活；
+- 另一个可试的方向：在合成器里实现 `wl_seat` 的 `wl_keyboard.repeat_info`、
+  以及在 enter 之后立刻再发一次 modifiers（Chrome 的 XKB 状态机对顺序敏感）。
+
+#### D.26.4 回归
+
+- G4：**PASS**（`PASS: ppm 800x600`）；
+- G5 首帧像素：仍绿（`465195` 个纯红像素）；
+- G5 键盘断言：仍红，卡在 D.26.3。
