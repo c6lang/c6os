@@ -2542,7 +2542,21 @@ $(CHROME_ROOT)/bin/busybox: $(CHROME_ROOT)/.extracted
 # rootfs 内，tarball 更新时随目录一起消失，包变化会重新计算。
 $(CHROME_MARK): $(CHROME_ROOT)/.extracted tools/fetch-apk.py Makefile
 	@python3 tools/fetch-apk.py --root $(CHROME_ROOT) --cache $(ALPINE_PKG_CACHE) \
-		--base $(ALPINE_REPO) --marker $@ chromium chromium-swiftshader wayland-utils
+		--base $(ALPINE_REPO) --marker $@ chromium chromium-swiftshader wayland-utils shared-mime-info
+	@# apk 只解包文件，不执行 .trigger。shared-mime-info 包里只有 XML，
+	@# 编译后的 /usr/share/mime/{magic,mime.cache,globs2} 要靠
+	@# update-mime-database 生成。gdk-pixbuf 的 loader 选择走 GIO mime
+	@# sniffing（libgdk_pixbuf 依赖 g_content_type_guess），缺 magic 时连
+	@# 合法 PNG 都报 "Unrecognized image file format"，GTK 图标加载因此
+	@# g_assert，Chrome 整个进程 abort（D.16/D.17）。这里在宿主上用
+	@# rootfs 自带的 musl loader 跑一次生成，目标机不用再跑。
+	@test -x $(CHROME_ROOT)/usr/bin/update-mime-database || \
+		{ echo "FAIL: rootfs 缺 update-mime-database（shared-mime-info）"; exit 1; }
+	$(CHROME_ROOT)/lib/ld-musl-x86_64.so.1 \
+		--library-path $(CHROME_ROOT)/lib:$(CHROME_ROOT)/usr/lib \
+		$(CHROME_ROOT)/usr/bin/update-mime-database $(CHROME_ROOT)/usr/share/mime
+	@test -s $(CHROME_ROOT)/usr/share/mime/magic || \
+		{ echo "FAIL: /usr/share/mime/magic 未生成"; exit 1; }
 
 $(CHROME_ROOT)/usr/bin/c6chrome-display: $(G3_ELF) $(CHROME_ROOT)/.extracted
 	@mkdir -p $(@D)

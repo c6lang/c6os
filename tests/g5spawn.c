@@ -7,11 +7,12 @@
  *
  * 行为：
  *   1) 自检 epoll 唤醒 + recvmsg（把内核问题和 Chrome 问题分开）
- *   2) fork → exec c6wl（Wayland 合成器，前台子进程）
- *   3) sleep 2 让 socket 就绪
- *   4) 打印 g5-ready（验收脚本看到它后开始 screendump）
- *   5) fork → exec Chrome（--ozone-platform=wayland，单进程模式）
- *   6) 等 Chrome 退出，打印 chrome-exit=<code>，kill c6wl，打印 g5-done
+ *   2) gdk-pixbuf PNG 解码自检（rootfs 的 mime 数据库回归，见 D.17）
+ *   3) fork → exec c6wl（Wayland 合成器，前台子进程）
+ *   4) sleep 2 让 socket 就绪
+ *   5) 打印 g5-ready（验收脚本看到它后开始 screendump）
+ *   6) fork → exec Chrome（--ozone-platform=wayland，单进程模式）
+ *   7) 等 Chrome 退出，打印 chrome-exit=<code>，kill c6wl，打印 g5-done
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,6 +107,45 @@ static int self_test(void)
     return (n == 24) ? 0 : -1;
 }
 
+/* gdk-pixbuf PNG 解码自检（D.17 回归）：
+ * G5 的 Chrome 即使在 --ozone-platform=wayland 下也会初始化 GTK，GTK 从
+ * libgtk 的 .gresource.gtk 段加载内置 PNG 图标，走 gdk-pixbuf。Alpine 的
+ * gdk-pixbuf 编译时开了 GIO mime sniffing（libgdk_pixbuf 依赖
+ * g_content_type_guess），选 loader 前要先由 GIO 认出 "image/png"；而
+ * shared-mime-info 的编译产物 /usr/share/mime/magic 不在 apk 里（要靠
+ * post-install trigger 生成）。rootfs 缺它时连合法 PNG 都报
+ * "Unrecognized image file format"，GTK 图标断言直接 abort 掉 Chrome。
+ * 这里每次启动先用 rootfs 自带的 thumbnailer 解一张真实 PNG，把这类
+ * rootfs 打包回归在 G5 启动阶段就暴露出来（Makefile 的 CHROME_MARK 规则
+ * 负责在构建时生成 mime 数据库）。 */
+static void gprobe(void)
+{
+    static const char *icon =
+        "/usr/share/icons/hicolor/16x16/apps/chromium.png";
+    pid_t pid;
+    int st = 0;
+
+    if (access("/usr/bin/gdk-pixbuf-thumbnailer", X_OK) != 0 ||
+        access(icon, R_OK) != 0) {
+        printf("gprobe: thumbnailer/icon 不在 rootfs 里，跳过\n");
+        return;
+    }
+    pid = fork();
+    if (pid == 0) {
+        execl("/usr/bin/gdk-pixbuf-thumbnailer", "gdk-pixbuf-thumbnailer",
+              icon, "/tmp/gp.png", (char *)0);
+        _exit(127);
+    }
+    if (pid < 0) {
+        printf("gprobe: fork thumbnailer 失败\n");
+        return;
+    }
+    (void)waitpid(pid, &st, 0);
+    printf("gprobe: gdk-pixbuf png decode %s (exit=%d)\n",
+           (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? "ok" : "FAIL",
+           WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+}
+
 /* 起一个 c6wl（合成器）。返回子进程 pid，失败返回 -1。 */
 static pid_t start_c6wl(void)
 {
@@ -155,6 +195,8 @@ int main(void)
 
     setvbuf(stdout, (char *)0, _IONBF, 0u);
     (void)self_test();
+    /* GTK 图标加载的前置条件：guest 里 gdk-pixbuf 能认出 PNG（D.17）。 */
+    gprobe();
     /* 让内核每 5 秒 dump 一次全线程状态（私有 syscall 0x2c6，最多 12 次）：
      * Wayland 这条路上 Chrome 发完 get_registry+sync 就不再 bind，需要看
      * 稳定状态下每个线程到底卡在哪。 */
