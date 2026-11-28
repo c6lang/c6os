@@ -156,6 +156,19 @@ u64 port_phys_alloc(void)
         f++;
         scanned++;
     }
+    /* 分配不到页框时给"页缓存"一次自救机会：它只是加速器，随时可以整表丢
+     * 掉（D.45/D.44）。丢掉之后重扫一遍，能起来就不算 OOM。
+     * 以前只在内核自己填文件页的地方重试，clone/COW 这类 port 路径照样
+     * 直接看到 free_kb=0 —— G1（headless dump-dom）就是死在这里。 */
+    {
+        extern void lx_fmap_drop_all(void);
+        extern u64 lx_fmap_cached_pages(void);
+
+        if (lx_fmap_cached_pages() != 0ull) {
+            lx_fmap_drop_all();
+            return port_phys_alloc();
+        }
+    }
     port_puts("[oom] pmm alloc failed free_kb=");
     put_hex((u32)((g_free * PAGE_SZ) / 1024ull));
     port_puts(" total_kb=");
