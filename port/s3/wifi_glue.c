@@ -2312,21 +2312,26 @@ void s3_pp_timer_drain(void)
 extern int __real_cnx_auth_timeout(void *arg);
 extern int __real_cnx_auth_timeout_process(void *arg);
 
+/* §2483 ★★★ **这两个计数原来写在 RTC(0x50001450/60)，
+ * 实测读出的是上电垃圾值（0xA4B9…/0xD73C…）——端口的 RTC 清理
+ * 只覆盖 4 个特定槽位，根本没管这一段。
+ * 本会话已经因此被骗了四次，全部改到 .bss 全局，永不再受 RTC 影响。 */
+volatile u32 g_s3_auth_to   = 0u;   /* cnx_auth_timeout 次数 */
+volatile u32 g_s3_auth_to_p = 0u;   /* cnx_auth_timeout_process 次数 */
+
 __attribute__((section(".flash.text")))
 int __wrap_cnx_auth_timeout(void *arg)
 {
-    volatile u32 *d = (volatile u32 *)0x50001450u;
-    d[0] = d[0] + 1u;
-    d[1] = (u32)(void *)arg;
+    extern volatile u32 g_s3_auth_to;
+    g_s3_auth_to = g_s3_auth_to + 1u;
     return __real_cnx_auth_timeout(arg);
 }
 
 __attribute__((section(".flash.text")))
 int __wrap_cnx_auth_timeout_process(void *arg)
 {
-    volatile u32 *d = (volatile u32 *)0x50001460u;
-    d[0] = d[0] + 1u;
-    d[1] = (u32)(void *)arg;
+    extern volatile u32 g_s3_auth_to_p;
+    g_s3_auth_to_p = g_s3_auth_to_p + 1u;
     return __real_cnx_auth_timeout_process(arg);
 }
 

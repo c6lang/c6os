@@ -4505,3 +4505,107 @@ MAC 取走队列项之后，射频侧没有产生任何**可被其他设备解�
 
 **⇒ 因此本轮不再产出新的"候选清单"，而是把结论固定在
 "软件侧每一环都已验证通过"。**
+
+### 75. 初始化序列审计：`esp_wifi_set_config` 从未被调用（§2484）
+
+#### 75.1 做法
+
+把端口对 IDF 公开配置 API 的调用情况逐个点清（这是"序列层面"的审计，
+不需要硬件）：
+
+| API | 调用处 |
+|---|---|
+| `esp_wifi_set_mode` | 2 |
+| **`esp_wifi_set_config`** | **0** ← |
+| `esp_wifi_start` | 5 |
+| `esp_wifi_connect` | 1 |
+| `esp_wifi_set_ps` | 0 |
+| `esp_wifi_set_protocol` | 0 |
+| `esp_wifi_set_bandwidth` | 0 |
+
+**⇒ IDF 的标准 STA 流程是：
+`init → set_mode → **set_config** → start → connect`。
+端口缺了 `set_config` 这一步。**
+
+#### 75.2 端口是怎么替代的
+
+端口用 `S3_PROFILE_FIX` **直接改 NVS 里的配置内存块**：
+
+```c
+p[4] = 12;                                   /* SSID 长度 */
+for (k = 0; k < 12; k++) p[8 + k] = "weforpay.com"[k];
+p[144] = 6; p[145] = 1; p[146] = 1;          /* 信道/其它 */
+for (k = 0; k < 6; k++) p[147 + k] = bssid[k];
+```
+
+**⇒ 它把 SSID/BSSID 写进去了，但绕过了 API。
+API 除了存配置，还会驱动配置生效、刷新内部的 station 节点。**
+
+#### 75.3 为什么这一轮没有直接改成调用 API
+
+`wifi_sta_config_t` 在 IDF v6.0.1 里的布局相当复杂
+（32B SSID + 64B 密码 + 枚举 + `bool bssid_set` + 6B bssid +
+`uint16 listen_interval` + 枚举 + `wifi_scan_threshold_t` + 位域 + …），
+手写一份字节级映射的风险明显高于收益。
+
+**而且日志显示库的 connect 流程其实跑起来了：**
+```
+wifi|connect status 0 -> 0
+wifi|ap found, mac=0:0:0:0:0:0
+wifi|m f auth
+```
+**⇒ 所以"缺 set_config"是事实，但它不是当前唯一的、也不是已证实的断点。**
+
+### 76. ★★★★★ 可信测量：库的 AUTH 超时处理从未触发（§2483）
+
+#### 76.1 又一次被 RTC 坑到
+
+端口把 `cnx_auth_timeout` / `cnx_auth_timeout_process` 的计数
+写在 RTC `0x50001450` / `0x50001460`。实测读出：
+
+```
+次数 = 2763919626 (0xA4B9…)
+arg  = 0x5566fc2f
+```
+
+**⇒ 又是上电垃圾值。端口的 RTC 清理只覆盖 4 个特定槽位
+（`0x500003E4/3F0/3F4/3B4`），根本没管 `0x50001450` 那一段。**
+
+**⇒ 这已经是本会话第四次因为 RTC 垃圾值得出错误判断。
+（不能整块清 8KB：ESP32 的 PHY 校准数据也可能在 RTC 里。）**
+
+#### 76.2 修法：改到 .bss
+
+```c
+volatile u32 g_s3_auth_to   = 0u;
+volatile u32 g_s3_auth_to_p = 0u;
+
+int __wrap_cnx_auth_timeout(void *arg)
+{
+    g_s3_auth_to++;
+    return __real_cnx_auth_timeout(arg);
+}
+```
+
+#### 76.3 可信的读数与推论
+
+```
+★ cnx_auth_timeout 次数         = 0
+★ cnx_auth_timeout_process 次数 = 0
+```
+
+**⇒ 在 IDF 里，STA 发出 AUTH 而对方不回应时，
+1 秒后 `cnx_auth_timeout` 必然触发（并重试）。
+这里**整整一轮 78 次发送、0 次超时**。**
+
+**⇒ 推论：库自己的关联状态机**从来没有进入"等待 AUTH 响应"的状态**。
+我们观测到的那几帧 AUTH，是端口手工路径
+（`s3_direct_send_auth`，BSSID 硬编码，帧内容已按 §2474 修正）发出去的，
+而不是库的 connect 流程发的。**
+
+**⇒ 这把问题又推进了一层：**
+- 之前：帧发了、没人回。
+- 现在：**端口手工帧发了没人回；而库的 connect 流程压根没走到发 AUTH 那一步。**
+
+**⇒ 下一步该查的不再是射频，而是"库的 connect 状态机为什么停在
+『ap found（BSSID 全零）』之后不再前进"。**
