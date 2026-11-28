@@ -2756,3 +2756,227 @@ PML4 只看 `[0..255]`（用户半边）、末级 PTE 必须带 U/S 位。
 一起下来。D.30 当时的共享实现能到 `304282/634705` 命中 + RSS 1.15 GB，但
 第二轮 Chrome 会吃光内存 —— 疑点在 `port_phys_pin` 的引用计数语义与对齐大块
 分配，D.30.2 列了复查顺序，留作下一步。
+
+### D.36 G5 输入：把"内核/合成器"和"Chrome 内部"彻底分开，并给出丢键的最后证据
+
+这一轮换了打法：不再靠 Chrome 的日志猜，而是**写一个我们自己的最小 Wayland
+客户端**（`tests/wl_keyprobe.c`）走完全相同的协议，把责任范围一刀切开。
+
+#### D.36.1 探针：合成器这条链是好的（新增门限，已转绿）
+
+`tests/wl_keyprobe.c` 自带 fork c6wl，bind compositor/shm/seat/xdg_wm_base，
+`wl_seat.get_keyboard` 建 wl_keyboard，第一帧整屏红后打印 `keyprobe-ready`；
+收到 `wl_keyboard.key(code=30, state=1)` 后整屏刷绿并打印 `keyprobe-green`。
+
+`tools/check-linuxabi-g5-in.sh`（= `make check-linuxabi-g5in`）：
+
+```
+$ bash tools/check-linuxabi-g5-in.sh
+G5IN: 探针窗口已上屏（keyprobe-ready）
+G5IN: 已发送 sendkey a
+G5IN: 探针收到按键并重绘（keyprobe-green）
+G5IN: 按键后屏幕已变绿
+PASS: linuxabi-g5in（内核 → evdev → c6wl → wl_keyboard.key 这条链是好的）
+```
+
+串口证据（`g5in-*/serial.log`）：
+
+```
+keyprobe-keymap format=1 size=46271      ← 自包含 xkb keymap 送到了
+keyprobe-enter serial=3 surface=7        ← 焦点进的是 toplevel 根表面
+keyprobe-key serial=8 time=0 code=30 state=1   ← 'a' 按下
+keyprobe-key serial=12 time=0 code=30 state=0  ← 'a' 抬起
+keyprobe-green
+```
+
+**结论**：`sendkey a` → i8042 → evdev → c6wl → `wl_keyboard.key` 全程无损，
+且焦点 surface 正确。G5 的输入问题**不在我们这一侧**。
+
+#### D.36.2 顺手修掉的两个真缺陷
+
+1. **evdev 全局单队列 → 改成每个打开实例一份队列**（Linux 语义）。
+   以前第二个读者（比如想接 CDP 输入桥的程序）会把事件从 c6wl 嘴里吃掉。
+   `linux/evdev.c` 现在有 `g_ev_open[8]`，`lx_evdev_push()` 广播到每个 in_use
+   槽位，`ev_close_` 回收。
+2. **合成器的键盘焦点改走 subsurface 的根 surface**。c6wl 以前把
+   `wl_subcompositor.get_subsurface` 当成空对象（父子关系直接丢），焦点可能
+   落在子表面上，而 Chrome 的 `WaylandEventSource` 只认 toplevel 的根表面。
+   现在记 `g_sub_parent[]`，`kb_focus_surface()` 先 `surface_root()` 再发
+   `enter`/`modifiers`（并且**每个** wl_keyboard 都发）。
+
+#### D.36.3 Chrome 丢键的最后证据：按键之后**一帧都不再出**
+
+对 G5 最新一次跑（`build/x86/artifacts/g5-20261128-192255`）做帧计数：
+
+```
+按键前 EV composite 次数：6
+按键后 EV composite 次数：0     ← Chrome 完全没有重绘
+```
+
+而客户端侧日志里 `wl_keyboard#13.key(35, 0, 30, 1)` 明明已经送到。按键如果真的
+进了 renderer、页面 keydown 改了背景，Chrome 必然提交新帧 → 屏幕上就会变绿。
+**一帧都没有 ⇒ 事件在 Chrome 进程内部就被丢掉了**（`WaylandEventSource`
+拿不到焦点窗口直接 return，且这一版 Chrome 在这里没有 VLOG）。
+
+#### D.36.4 试过并放弃的两条"绕开 Chrome 的 Wayland 输入"的路
+
+目标是把 `evdev → CDP Input.dispatchKeyEvent → DOM` 打通（这是浏览器自己提供
+的输入通道，也是 DevTools 驱动的官方方式）。两条传输都撞上了本项目的坑：
+
+| 方案 | 结果 |
+| --- | --- |
+| `--remote-debugging-pipe`（fds 3/4）+ `--single-process` | Chrome 启动即 `int3`（`vec=3`，`sig=5`）崩溃；去掉 `--single-process` 就不崩，但多进程 Chrome 在 guest 里慢到跑不动 |
+| `--remote-debugging-port=9222` + 自己写的 WebSocket 客户端 | guest 连**自己**的 IP：`connect()` 立刻返回 0（本内核是异步 connect），随后 `write()` 拿到 `ENOTCONN`；加重试后能写进去，但读不到任何 HTTP 响应 |
+
+第二条暴露了内核 TCP 的一个真实缺口：**本机地址的 TCP 自连接数据通路不通**
+（`IpOutput` 里虽然有 `dst == nif->ip → IpInput` 的环回短路，`TcpSockConnect`
+发完 SYN 就返回，握手/数据面在自连接场景没走通）。`g6-tcp-max=512` 能过是因为
+压力测试只要求 connect+accept，不要求收发数据。
+
+⇒ 想用 CDP 这条路，先得把内核 TCP 的自连接收发修通（下一步的独立课题，
+D.34 的 TCP 压力测试是它的现成回归）。
+
+#### D.36.5 当前状态
+
+- ✅ `make check-linuxabi-g5in`：输入链（内核 → evdev → 合成器 → 客户端）
+- ❌ `make check-linuxabi-g5` 的键盘阶段：Chrome 内部丢键（证据见 D.36.3）
+- 想做绿只剩两条路：① 给 Chrome 打补丁/换版本，② 修内核 TCP 自连接后走 CDP。
+
+### D.37 G6 的 RSS/零拷贝：根因定位到"每次 open 都换身份"，以及为什么改完会崩
+
+这一轮把 D.35 留下的两行红（`rss=1902212KB`、`zerocopy=318/496386`）追到了根因。
+
+#### D.37.1 零拷贝几乎不命中的原因：缓存键用了"每次 open 都会变"的身份
+
+`linux/sys.c` 的私有文件映射会走 `fmap_cache_get_()/put_()`，键算的是
+
+```
+fnode + ((off + p) << 20)        /* fnode = lx_fs_fd_node(fd) */
+```
+
+而 `lx_fs_fd_node()` 返回的是**本进程本 fd 的槽位号**（`linux/fs.c:2992`
+`fd_set(fd, (u64)idx, ...)`，`idx` 是每次 `open()` 新分配的）。于是同一个
+`.so` 被第二个进程（甚至同进程第二次）打开时键完全不同 ⇒ 永远 miss，
+每次都重新分配页框、重新 `lx_fs_pread_k` 拷一份。这同时解释了两个数字：
+
+```
+zerocopy-hit = 318/496386     ← 只有极少数"真共享"（memfd）命中
+rss          = 1902212 KB     ≈ 496386 × 4KB    ← 每页都落成私有副本
+```
+
+`fmap_hash_()` 本来就支持把**路径**混进键（`linux/sys.c:406`，参数名就叫
+`path`，只是调用点一直传 NULL），所以修法看起来只有两行：调用点改传
+`fpath`，键换成 `(fpath, off+p)`。
+
+#### D.37.2 但这版改法会崩：共享了页却没有能用的 COW
+
+实测（改完后 `make x86-g6-run` + `perf-linuxabi-g6.sh`）：
+
+```
+g6-zerocopy-hit=130/64410     ← 总页数从 496386 掉到 64410：Chrome 提前死了
+g6-first-frame-rc=-1          ← 截图失败
+```
+
+也就是说"命中"是上去了，但**共享出去的只读页被写坏/写丢**，Chrome 在
+第一帧就崩。这与 D.30.2 记的 `exc vec=14 err=6`、`first-frame-rc=-1`
+是同一类问题：把缓存页只读映射给多个进程之后，**写缺页的 COW 路径没有把
+"共享缓存页"这一类页正确复制**（`lx_vma_fault_range()` 目前只处理
+`LX_VM_LAZY` 的匿名段，文件页不在其中；`linux/vma.c:257`）。
+
+因此这个两行改动被**回退**了（`git checkout -- linux/sys.c`），基线恢复到：
+
+```
+g6-dump-dom-ms=1984   g6-first-frame-rc=0
+g6-rss-max-kb=1898232 g6-zerocopy-hit=318/496386      g6-tcp-max=512
+```
+
+#### D.37.3 下一步（顺序不能颠倒）
+
+1. **先做文件页的写缺页 COW**：`lx_vma_fault_range()`/`lx_vma_fault()` 要能
+   处理 `LX_VM_FILE` 段 —— 命中缓存页就"分配新页 + 拷缓存页内容 + 标可写"，
+   未命中就按 `file_off` 从文件补。这一步单独做完，G4/G5 必须仍然全绿。
+2. **再把 mmap 的键换成路径哈希**（D.37.1 的两行），此时共享才是安全的；
+   预期 `zerocopy-hit` 从 318 涨到总页数的 3/4 量级（第一个进程仍要落页）。
+3. **最后做惰性文件映射**才能把 RSS 压到 1.5GB 以下：第 2 步之后，只要
+   "缓存已由前一个进程填过"，就把新映射记成 `LX_VM_FILE | LX_VM_LAZY`
+   不立刻落页，缺页时直接映射缓存页（命中率天然 100%）。RSS 只算真正访问
+   过的页，4 个进程不再各抄一份 475MB。
+
+三步里第 1 步是前提：**没有文件页 COW，共享就是崩溃源**（这一轮已经用实测
+证明了这一点，代价是一次 G6 跑）。
+
+### D.38 G6 零拷贝：加了隔离自检，两种修法都失败，剩下的嫌疑锁定在"引用计数/换页表克隆"
+
+D.37 定位到"缓存键用每次 open 都变的 fnode"，并计划三步走。这一轮把第一步
+（文件页 COW）做了一半、第二步（路径键）也试了，结论是**还不能开共享**。
+
+#### D.38.1 隔离自检（新增，已进 g6bench，基线通过）
+
+不想再靠 Chrome 的崩溃去反推内核，先在 `tests/g6bench.c` 里加一个**只测内核**
+的自检 `fmap_share_check()`，在跑 Chrome 之前执行：
+
+1. 写一个 32KB 的 `/tmp/g6share.bin`（内容可校验）；
+2. fork 子进程 A：`mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE)` → 校验内容 → 逐页写；
+3. fork 子进程 B：`mmap(PROT_READ, MAP_PRIVATE)` → 逐页校验。
+
+A 的写入必须只有它自己看得见，B 必须读到原始内容。串口标记：
+
+```
+g6-fmap-share=ok                 ← 基线（不开跨 open 共享）就是这样
+```
+
+这个自检的价值在于：以后改共享/COW，不用先跑 4 分钟的 Chrome 才知道有没有
+写坏；`make x86-g6-run` 起来 2 秒就能看到 ok/BAD。
+
+#### D.38.2 第二种修法：mprotect 加 W 之前先 COW（也已回退）
+
+D.37 的共享一旦打开就崩，怀疑是 `mprotect(PROT_WRITE)` 直接给共享缓存页置了
+W 位（`port_as_protect` 只认 `PTE_COW` 软件位，而缓存页没有这个位），于是补了：
+
+```c
+/* linux/sys.c: LX_SYS_mprotect，port_as_protect 之前 */
+if ((a2 & C6OS_PROT_W) != 0ull) {
+    for (pg = a0; pg < end; pg += 4096ull) {
+        (void)lx_vma_cow(g_as, pg);      /* 共享只读页 → 私有页 */
+    }
+}
+```
+
+和路径键一起打开后，**崩溃特征一模一样**（不是"更少崩一点"）：
+
+```
+g6-fmap-share=ok                 ← 隔离自检仍然通过
+g6-zerocopy-hit=138/64426        ← 总页数还是 64426：Chrome 还是很早死
+g6-first-frame-rc=-1
+[lx] exc vec=14 err=5 cr2=0x0 rip=0x7f0000062d2c pid=5 ppid=4  → sig=11
+[lx] exc vec=14 err=5 cr2=0x0 rip=0x7f0000062d2c pid=6 ppid=4  → sig=11
+```
+
+两个 chrome 子进程在**同一个 rip** 上以 `cr2=0`（用户态空指针、err 的 P|U 位
+说明页是 present 但用户不可读）崩掉。这种"两个进程、同一地址、数据像被换成了
+别人的东西"的形态，指向**共享出去的页被回收后又被重新分配**，而不是权限问题。
+隔离自检测不到它，是因为自检没有走 Chrome 的 `mmap → munmap → 再 mmap`
+高频循环，也没有 exec/换页表克隆。
+
+#### D.38.3 回退后的基线（本轮结束状态）
+
+两个改动都回退（`git checkout -- linux/sys.c`），只保留自检：
+
+```
+g6-fmap-share=ok
+g6-dump-dom-ms=13816            （同机并行跑别的任务，比历史 1984~4674ms 慢）
+g6-first-frame-rc=0
+g6-rss-max-kb=1899464
+g6-zerocopy-hit=326/496402
+g6-tcp-max=512
+```
+
+#### D.38.4 下一步（顺序已按本轮的失败修正）
+
+1. **引用计数审计**：把"缓存页 put 时 ref 一次 + 每次 map ref 一次"和
+   `port_as_unmap`/`port_phys_free_pages` 的释放条件逐个对齐，确认 munmap 之后
+   缓存页仍然活着（这是 D.38.2 那个崩溃形态的头号嫌疑）。
+2. **给自检加压力形态**：同一文件 `mmap→写→munmap` 循环 N 次 + fork/exec 子进程
+   再映射，校验内容；能复现"数据被换"，就能在 Chrome 之外定位。
+3. 上面两条绿了之后，再按 D.37.3 的 2/3 步（路径键、惰性映射）推进，目标
+   `rss ≤ 1.5GB`、`zerocopy ≥ 90%`。

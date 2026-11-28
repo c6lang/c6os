@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -223,6 +224,104 @@ static int tcp_stress(void)
     return made;
 }
 
+/* 文件页共享（零拷贝）的隔离自检：两个子进程先后 mmap 同一个文件，
+ * 一个写（走 COW）、另一个读，最后比对"文件内容没被写脏 + 读到的就是
+ * 文件内容"。Chrome 里这条路一开就 SIGSEGV，把内核这个能力单独拎出来测，
+ * 不牵扯浏览器的任何逻辑。 */
+static int fmap_share_check(void)
+{
+    const char *path = "/tmp/g6share.bin";
+    unsigned char pat[512];
+    int fd;
+    int i;
+    pid_t a;
+    pid_t b;
+    int st = 0;
+    int bad = 0;
+
+    for (i = 0; i < (int)sizeof(pat); i++) {
+        pat[i] = (unsigned char)(i * 7 + 3);
+    }
+    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        printf("g6-fmap-share=skip-open\n");
+        return 0;
+    }
+    for (i = 0; i < 64; i++) {
+        if (write(fd, pat, sizeof(pat)) != (ssize_t)sizeof(pat)) {
+            printf("g6-fmap-share=skip-write\n");
+            close(fd);
+            return 0;
+        }
+    }
+    close(fd);
+
+    a = fork();
+    if (a == 0) {
+        unsigned char *m;
+        int f = open(path, O_RDONLY);
+
+        if (f < 0) {
+            _exit(2);
+        }
+        m = mmap(0, 32768, PROT_READ | PROT_WRITE, MAP_PRIVATE, f, 0);
+        if (m == MAP_FAILED) {
+            _exit(3);
+        }
+        for (i = 0; i < (int)32768; i++) {
+            if (m[i] != pat[i % (int)sizeof(pat)]) {
+                _exit(4);                  /* 映射内容就不对 */
+            }
+        }
+        for (i = 0; i < (int)32768; i += 4096) {
+            m[i] = (unsigned char)0xa5;    /* 写：必须是私有 COW */
+        }
+        _exit(0);
+    }
+    if (a < 0) {
+        printf("g6-fmap-share=skip-fork\n");
+        return 0;
+    }
+    (void)waitpid(a, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        bad = 1;
+        printf("g6-fmap-share-writer=%d\n",
+               WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    }
+
+    b = fork();
+    if (b == 0) {
+        unsigned char *m;
+        int f = open(path, O_RDONLY);
+
+        if (f < 0) {
+            _exit(2);
+        }
+        m = mmap(0, 32768, PROT_READ, MAP_PRIVATE, f, 0);
+        if (m == MAP_FAILED) {
+            _exit(3);
+        }
+        for (i = 0; i < (int)32768; i++) {
+            if (m[i] != pat[i % (int)sizeof(pat)]) {
+                _exit(5);                  /* 被别的进程写脏了 */
+            }
+        }
+        _exit(0);
+    }
+    if (b < 0) {
+        printf("g6-fmap-share=skip-fork2\n");
+        return 0;
+    }
+    (void)waitpid(b, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        bad = 1;
+        printf("g6-fmap-share-reader=%d\n",
+               WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    }
+    printf("g6-fmap-share=%s\n", bad ? "BAD" : "ok");
+    return bad ? -1 : 0;
+}
+
 int main(void)
 {
     /* 私有系统调用 0x2c8：读文件 mmap 页计数器（低 64 位命中、高 64 位总数
@@ -236,6 +335,7 @@ int main(void)
 
     setvbuf(stdout, (char *)0, _IONBF, 0u);
     printf("g6-start\n");
+    (void)fmap_share_check();
 
     /* 1) dump-dom：冷启动到 DOM 打印完 */
     {

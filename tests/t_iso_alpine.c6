@@ -208,6 +208,16 @@ static const char kScript[] =
     "echo g5-compositor-start; "
     "/usr/bin/g5spawn; echo g5spawn-rc=$?; "
     "echo g5-done";
+#elif defined(C6OS_G5IN)
+/* G5 输入隔离：只跑 /usr/bin/wl_keyprobe（它自己 fork c6wl）。探针收到 'a'
+ * 按下后把窗口刷绿并打印 keyprobe-green，验收脚本据此判定"内核+合成器
+ * 这一段是好的"。 */
+static const char kScript[] =
+    "export XDG_RUNTIME_DIR=/run/user/0; export HOME=/root; "
+    "mkdir -p /run/user/0 /dev/shm /tmp /root; chmod 700 /run/user/0 /root; "
+    "echo g5in-start; "
+    "/usr/bin/wl_keyprobe; echo g5in-rc=$?; "
+    "echo g5in-done";
 #elif defined(C6OS_G5FB)
 /* G5 首帧上屏（截图路径）：Chrome 用官方 --headless=old --screenshot 渲染首帧，
  * 由 /usr/bin/g5shot 解码 PNG 并缩放到 /dev/fb0。
