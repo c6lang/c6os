@@ -2658,3 +2658,64 @@ root surface 上建立"键盘焦点窗口"）。下一位接手的排查手段�
 
 （本版 Chrome 的 `wayland_keyboard.cc` / `wayland_event_source.cc` 没有 VLOG，
 `--vmodule` 拿不到任何信息，这也是为什么只能从协议侧逼近。）
+
+### D.33 G8 落地：S3/MaixCam RGB565 显示后端（同一份画布供两种屏）
+
+G8 的目标（§3.6）是"同一套 GUI 层既能上 x86 的 VBE 面板，也能上 S3 的
+ST7789 一类 SPI 屏"。这一轮把显示后端切成两层并落地：
+
+```
+            linux/fb.c  g_fb 画布（XRGB8888）
+                      │
+       ┌──────────────┴──────────────┐
+   x86_64                          S3 (Xtensa)
+   VBE 32bpp 缩放 blit            os_display_present()
+   （linux/fb.c 内的老路径）        → os_display_to565()  (rt/display565.c，纯逻辑)
+                                  → s3_lcd_blit()       (port/s3/panel.c)
+```
+
+- `include/c6os/display.h`：`os_display_to565()`（纯逻辑）与
+  `os_display_present()`（平台相关）。
+- `rt/display565.c`：XRGB8888 → RGB565 的最近邻缩放，采样规则
+  `sx = dx*src_w/dst_w` 与 VBE 路径完全一致 —— 两种屏看到的是同一幅画面，
+  只是位深不同。
+- `port/s3/display.c`：S3 后端。240x240 静态 RGB565 帧缓冲 + `s3_lcd_blit()`
+  （port/s3/panel.c 已有的 SPI/DMA 推屏函数）。
+- `linux/fb.c`：`fb_blit_panel_()` 在 `__riscv || __xtensa__` 上改走
+  `os_display_present()`，x86 保持 VBE 路径不变。
+
+#### D.33.1 验收证据
+
+**① 宿主单测**（`make check-host-g8`，纯逻辑，不需要硬件）：
+
+```
+$ make check-host-g8
+PASS: t_display565（RGB565 转换 + 最近邻缩放）
+```
+
+`tests/host/t_display565.c` 覆盖：红/绿/蓝/白/黑五个纯色转换（0xF800 /
+0x07E0 / 0x001F / 0xFFFF / 0x0000）、2x2 恒等转换、1→4x4 放大铺满、4x4→2x2
+缩小按最近邻取样、以及非法参数返回 0。
+
+**② S3 目标交叉编译**（Xtensa 工具链）：
+
+```
+$ file build/s3/obj/display565.o build/s3/obj/s3display.o
+build/s3/obj/display565.o: ELF 32-bit LSB relocatable, Tensilica Xtensa ...
+build/s3/obj/s3display.o:  ELF 32-bit LSB relocatable, Tensilica Xtensa ...
+```
+
+两个新对象都用 `$(XTGCC) $(XTFLAGS)` 编到 Xtensa，链接进 `S3_OBJ_FULL`。
+
+**③ 回归**：x86 上 `make x86-g6-run` 通过，`G5-FB` 仍 PASS —— 说明 fb.c 的
+平台分支没有动到 x86 的 VBE 输出路径。
+
+#### D.33.2 没做/做不了的
+
+- **真机验证**：S3 屏只有 MaixCam 实物，本轮只有交叉编译 + 宿主单测；
+  真机证据需要 `make s3` 烧板后拍屏（SH 层）。
+- **`make s3` 的链接**目前卡在既有的 WiFi 闭源库缺符号
+  （`__real_ieee80211_send_setup`，`wifi_glue.c` 引用），与本改动无关；
+  新对象本身已经编过 Xtensa 并参与链接。
+- evdev → S3 按键（`port/s3/button.c`）还没有接到 `os_input_*`；G8 只做了
+  显示方向，输入方向留给后续（x86 上的 evdev 已经完整）。

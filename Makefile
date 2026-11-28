@@ -100,7 +100,8 @@ S3_OBJ_CORE := $(BUILD)/obj/start.o \
 S3_OBJ_FULL := $(BUILD)/obj/shell.o $(BUILD)/obj/cobs.o \
            $(BUILD)/obj/panel.o $(BUILD)/obj/s3fast.o \
            $(BUILD)/obj/button.o $(BUILD)/obj/i2s.o $(BUILD)/obj/gfx.o \
-           $(BUILD)/obj/dash.o $(BUILD)/obj/core1.o
+           $(BUILD)/obj/dash.o $(BUILD)/obj/core1.o \
+           $(BUILD)/obj/display565.o $(BUILD)/obj/s3display.o
 
 # IDF 闭源库的 ABI 桥与胶水：始终保留
 S3_OBJ_WIFI := $(BUILD)/obj/idf_shim.o \
@@ -180,6 +181,14 @@ $(BUILD)/obj/button.o: port/s3/button.c
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
 
 $(BUILD)/obj/i2s.o: port/s3/i2s.c
+	@mkdir -p $(BUILD)/obj
+	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+
+$(BUILD)/obj/display565.o: rt/display565.c
+	@mkdir -p $(BUILD)/obj
+	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+
+$(BUILD)/obj/s3display.o: port/s3/display.c
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
 
@@ -1506,6 +1515,18 @@ x86-g4guest: caps-check-x86 $(CD0_BIN) $(G4_CPIO)
 		C6OS_VFS=1 C6OS_NET=0 C6_DEFS=-DC6OS_G4=1 $(G4_KER)
 	python3 tools/mkiso.py --boot $(CD0_BIN) --kernel $(G4_KER) \
 		--rootfs $(G4_CPIO) --rootfs-dst 0x02000000 -o $(G4_ISO)
+
+# ---- G8：宿主单测（XRGB8888 → RGB565 缩放，S3 显示后端的那一步纯逻辑）----
+G8_HOST_TEST := build/host/t_display565
+
+$(G8_HOST_TEST): tests/host/t_display565.c rt/display565.c
+	@mkdir -p $(dir $@)
+	gcc -O2 -o $@ tests/host/t_display565.c rt/display565.c -Iinclude
+
+check-host-g8: $(G8_HOST_TEST)
+	./$(G8_HOST_TEST)
+
+.PHONY: check-host-g8
 
 # ---- G3：CDP 显示客户端（普通静态 Linux ELF；宿主 gcc 链接 zlib）----
 G3_SRC := user/c6chrome-display.c

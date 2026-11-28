@@ -15,6 +15,8 @@
 #include "c6os/linux_abi.h"
 #include "c6os/linux_vma.h"
 #include "c6os/linux_dev.h"
+#include "c6os/display.h"
+#include "c6os/panel.h"
 
 #define FB_W        1280u
 #define FB_H        800u
@@ -172,10 +174,21 @@ static void fb_blit_panel_(LxFb *fb)
     u32 dy;
     u32 dx;
 
+#if defined(__riscv) || defined(__xtensa__)
+    /* G8：S3/MaixCam 这类裸机平台没有 VBE，画布交给 port/s3/display.c 的
+     * RGB565 后端（os_display_to565 + s3_lcd_blit）。x86 上没有这个符号，
+     * 走下面的 VBE 缩放 blit。 */
+    if (fb != (LxFb *)0 && fb->kmap != (u8 *)0) {
+        os_display_present((const u32 *)fb->kmap, fb->var.xres, fb->var.yres,
+                           fb->line);
+    }
+    return;
+#else
     if (fb == (LxFb *)0 || g_panel.pa == 0ull || g_panel.bpp != 32u ||
         g_panel.kmap == (u8 *)0) {
         return;
     }
+#endif
     for (dy = 0u; dy < g_panel.h; dy++) {
         u32 sy = (u32)(((u64)dy * (u64)fb->var.yres) / (u64)g_panel.h);
         u32 *src = (u32 *)(fb->kmap + (u64)sy * (u64)fb->line);
