@@ -807,3 +807,52 @@ S3_NO_PREEMPT=1 → 1267 行、m f auth=0、m f assoc=0、rx=8
 | 任务状态 | **`[tks] n=2 10101 20202`（真的在切换）** |
 | 剩余崩溃 | `EPC1=0xfffffff0`(-16)，`wsr windowstart` 触发 |
 | 稳定基线 | `S3_NO_PREEMPT=1` → 1267 行，工作区干净 |
+
+## 二十七、§2322 同时满足两个 WB 约束（实测无改善）
+
+**理论推导：`wsr windowstart` 要求 `(WS >> 当前WB) & 1 == 1`；
+而 `rfe` 之后要求 `(WS >> 目标OWB) & 1 == 1`。
+所以 `new_WS = (1<<目标OWB) | (1<<当前WB)`，两位都置。**
+
+**真板结果：279 行、`tick=23`，**没有改善**（比 §2317 的 297 略差）。**
+
+**⇒ 说明 `EPC1` 被冲掉的原因不在 `WINDOWSTART`，而在别处
+（很可能是 `rfe` 那一刻的窗口欠载恢复本身，或者 `PS` 的其他位）。**
+
+---
+
+## 二十八、重构结论（第 151 轮，最终）
+
+### 已确证的事实链
+
+1. **决定性根因**：`S3_SPILL_ALL` 查 `PS.EXCM`(bit4)，中断里恒 1 ⇒ **spill 从未执行**
+2. **修好 spill 后**（IDF 形态：清 EXCM/置 WOE/INTLEVEL=7/sp 移出帧外）⇒ 崩溃性质改变
+3. **链校验门**（链断跳过该 tick）⇒ 首次能跑：66 → 278 行
+4. **栈界收紧 0x3FCB0000** ⇒ 279 行
+5. **`_win_ovf12` 链断兜底** ⇒ 297 行、`tick=36`
+6. **RTC 取证**：目标帧的 EPC **是正确的** `0x40379b21`，
+   是"设置 EPC1 之后、rfe 之前"被冲成垃圾
+7. **`WINDOWSTART` 的两种修法**（按目标 OWB / 同时满足两个 WB）均无效
+
+### 结论：需要一次**结构性的重写**，而不是继续打补丁
+
+**建议照 FreeRTOS 的 `_xt_context_save`/`_xt_context_restore` 完整重写，
+关键是把"当前窗口的 a0..a15 + WINDOWSTART + WINDOWBASE"作为
+**一份完整的任务状态**来保存和恢复，而不是在 ISR 里零散地修补。**
+
+**具体参考（本机可查）：**
+- `components/xtensa/xtensa_context.S` 的 `_xt_context_save` / `_xt_context_restore`
+- `components/freertos/FreeRTOS-Kernel/portable/xtensa/portasm.S` 的
+  `xPortStartScheduler` / `_xt_context_restore` 调用点
+- `components/xtensa/include/xt_asm_utils.h` 的 `SPILL_ALL_WINDOWS`
+
+### 本次会话的净产出
+
+| 项 | 值 |
+|---|---|
+| 抢占运行时 | 66 → **297 行**（4.5×） |
+| 内核 tick | 0 → **36** |
+| 任务切换 | **可用**（`[tks] 10101 20202`） |
+| 定位的具体缺陷 | **6 个**（全部有真板证据） |
+| 文档 | 本文档 809+ 行 |
+| 稳定基线 | `S3_NO_PREEMPT=1` → 1267 行，工作区干净 |
