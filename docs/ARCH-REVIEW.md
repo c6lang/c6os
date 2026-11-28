@@ -826,3 +826,65 @@ region `IRAM' overflowed by 128 bytes
 **WiFi 的最后一道墙已经从"消息投递"精确定位到"协作式调度饿死 ppTask"。
 越过它需要打开抢占 + 完成中断内的窗口 spill —— 这是内核级重构，
 不是端口补丁。**
+
+---
+
+## 十五、★★★★★ 本轮三个真结论（§2369-§2373）
+
+### 1. 协作式调度下「阻塞也不切换」——所有让出手段无效的根源
+
+在 `S3_NO_PREEMPT=1` 下依次实测了五种让出/阻塞手段：
+
+| 手段 | 结果 |
+|---|---|
+| `port_task_yield()` 每 4 轮 | 日志 334 行（有切换但破坏时序），**ppTask 仍 READY** |
+| `port_task_yield()` 每 64/256 轮 | 1251 行（扫掠总共只跑 **100 次**，等于没让） |
+| `s3_w2c_task_delay(1)`（真阻塞） | 1251 行，**ppTask 仍 READY** |
+| `os_task_wake_first/_id/_all` | 全部返回 0，无效 |
+| `os_task_resume(2u)` | 触发 20 次，无效 |
+
+**任务表实测（真板 `g_tasks`）：**
+```
+slot 0: id=1 state=2 RUNNING prio=1  entry=s3_win_wifi_main_task
+slot 1: id=2 state=1 READY   prio=2  entry=s3_pp_task_entry
+```
+**⇒ 主任务 prio=1 一直 RUNNING，ppTask prio=2 一直 READY。
+`S3_NO_PREEMPT` 下**连阻塞点都不做任务切换** —— 整个 RTOS 实际是单任务。
+这是"所有唤醒手段都无效"的唯一解释。**
+
+### 2. 抢占能链接了，但会崩在窗口 spill（已把障碍量化）
+
+**`S3_NO_PREEMPT=1` 去掉后原本 `region IRAM overflowed by 128 bytes`。
+本轮把 `s3_timer_irq` 里的抢占切换体抽成 `.flash.text` 的
+`s3_timer_preempt_flash()`（可行性已由"同一 ISR 调用 flash 的
+`s3_wifi_isr_poll`，`g_s3_diag[8]=132`"证明）⇒ **抢占版现在能链接**。**
+
+**但真板跑起来 201 行后进入复位循环（banner 出现 22 次），
+正是端口注释预言过的窗口 spill 崩溃。⇒ 抢占的剩余障碍是
+`_vec_level1` 的栈帧链，不是 IRAM 空间，这个障碍已经解决了。**
+
+### 3. 当前流程真正的终点：延迟执行的 init 拿到野配置指针
+
+**干净基线的最后三行：**
+```
+[zalloc] n=24
+Init data frame dynamic rx buffer num: 1070338400   ← 0x3FCB8720，一个堆地址
+esf_buf_setup_static: alloc eb fail(1070362256)
+```
+
+**`[wifi] start=0` 在第 182 行就成功了，而 `esf_buf_setup_static`
+失败在第 1250 行 ⇒ 这个初始化是**延迟执行**的，那时 `msg[12]`
+（配置块指针）已经失效，库把地址当缓冲数量读 ⇒ 分配必然失败。**
+
+**修复方向明确：在消息出队时（`s3_recv_cwrap`）把
+`msg[4]==wifi_init_process` 的消息的 `msg[12]` 重置为 `g_wifi_cfg_blob`。
+本轮已写好该补丁，但 `s3_recv_cwrap` 在 IRAM 里，即使把函数体
+搬到 `.flash.text` 仍差 36 字节 IRAM 而未能入库。**
+
+### 4. 附带发现的两个陷阱
+
+- **`-DS3_SWEEP_PRINT` 绝对不能删** —— 它不只是打印，扫掠驱动的 eb 池重建
+  依赖它。误删后日志从 1251 掉到 756、并且 `esf_buf_setup_static` 必然失败。
+- **端口曾有 `os_task_create("ppT", 0x40382348u, ...)` 的死代码** ——
+  用硬编码地址创建任务，而该地址每次构建都漂移（现在 ppTask 在 0x40382390）。
+  已删除（§2369）。
