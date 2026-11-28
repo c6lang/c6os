@@ -4749,8 +4749,16 @@ int s3_direct_send_auth(void)
     wr  = 0;
     frm = (u8 *)osi_malloc(64u);
     if (eb != 0) {
-        /* 库的 eb+4 已经指向它自己的 wrapper，沿用那个 wrapper。 */
-        wr = (u8 *)*(volatile u32 *)(void *)(eb + 4u);
+        /* §2295 ★★★★★ **`ppTxPkt` 用的是 `*(eb+44)`，不是 `*(eb+4)`！**
+         *
+         * 反汇编 `ppTxPkt` 真身（0x4003d740）：
+         *     a9  = *(u32 *)(eb + 44)
+         *     a10 = *(u32 *)(a9 + 16)          ; 准入位 bit19
+         * 真板实测：`eb+4`  = 0x3fcd4488
+         *           `eb+44` = 0x3fcd4494      ← **两个不同的结构**
+         * 之前一直往 `eb+4` 那一份写，`ppTxPkt` 读的是 `eb+44` 那一份
+         * ⇒ 改的完全不是它看的那个 ⇒ 入队必然失败。 */
+        wr = (u8 *)*(volatile u32 *)(void *)(eb + 44u);
     }
     r[0] = r[0] + 1u;
     if (eb == 0 || wr == 0 || frm == 0) { r[1] = r[1] + 1u; return -1; }
@@ -4769,6 +4777,17 @@ int s3_direct_send_auth(void)
     /* 只替换 wrapper 里的帧数据指针，eb 本身完全由库分配。 */
     *(volatile u32 *)(void *)(wr + 4u)  = (u32)frm;
     *(volatile u16 *)(void *)(eb + 22u) = 30u;
+    /* §2294 ★★★★★ **`ppTxPkt` 的准入位：wrapper+16 的 bit19 必须为 1。**
+     *
+     * 反汇编 `ppTxPkt` 真身（0x4003d740，GDB 从 ROM 直接读的）：
+     *     a9  = *(u32 *)(eb + 44)        ; wrapper
+     *     a10 = *(u32 *)(a9 + 16)
+     *     extui a10, a10, 19, 1          ; bit19
+     *     bnez a10, → 正常入队
+     *     → 否则跳到 0x4003d881（失败返回 0）
+     * 真板实测我们拿到的 eb：`*(*(eb+44)+16) = 0` ⇒ bit19 = 0 ⇒ 必然被拒。
+     * 这里把它置起来。 */
+    *(volatile u32 *)(void *)(wr + 16u) |= (1u << 19);
     r[0] = r[0] + 1u;
     r[3] = (u32)eb;
 #ifdef S3_DIRECT_AUTH_TX
