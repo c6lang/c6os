@@ -2635,6 +2635,7 @@ volatile u32 g_s3_ring_n      = 0u;         /* §2514: 闭合环时的描述符�
 volatile u32 g_s3_clr35128    = 0u;         /* §2515: 清 0x60035128 的次数 */
 volatile u32 g_s3_dwell_fix   = 0u;         /* §2520: 补 active_min 的次数 */
 volatile u32 g_s3_scan_force_rc = 0xFFFFFFFFu; /* §2522: 强制扫描的返回值 */
+volatile u32 g_s3_yield_n     = 0u;         /* §2525: 扫描后让出的次数 */
 
 __attribute__((section(".flash.text")))
 void s3_pp_timer_drain(void)
@@ -6671,6 +6672,21 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
  *   msg[20..] = 44 字节扫描配置
  */
 __attribute__((section(".flash.text")))
+#ifdef S3_SCAN_YIELD
+/* §2525 **让出 CPU，让库的 ppTask 与定时器推进**（体量放 flash，省 IRAM）。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_scan_yield(void)
+{
+    extern int os_task_delay(u32 ticks);
+    extern volatile u32 g_s3_yield_n;
+    u32 yk;
+    for (yk = 0u; yk < 20u; yk++) {
+        os_task_delay(5u);
+        g_s3_yield_n = g_s3_yield_n + 1u;
+    }
+}
+#endif
+
 #ifdef S3_SCAN_FORCE
 /* §2522 ★★★★★ **直接调用库的扫描处理函数启动一次扫描。**
  *
@@ -7155,7 +7171,7 @@ int s3_wifi_scan(void)
         ctry[5] = (u8)0x50;    /* max_tx_power = 80 * 0.25dBm = 20dBm */
         /* ctry[8..11] = policy (enum, 4 bytes) = 1 = MANUAL */
         ctry[8] = 1;
-        s3_ets_printf("[country] set=%d\n", esp_wifi_set_country((const void *)ctry));
+        { int crc2 = esp_wifi_set_country((const void *)ctry); (void)crc2; }
     }
 #endif
 #ifdef S3_SCAN_CHAN39
@@ -7282,6 +7298,19 @@ int s3_wifi_scan(void)
 #else
     r = esp_wifi_scan_start((const void *)cfg, 0);
 #endif
+#endif
+#ifdef S3_SCAN_YIELD
+    /* §2525 ★★★★★ **调完扫描后主动让出 CPU。**
+     *
+     * §114 定位到：库需要的是"事件驱动 + 定时器推进"的运行方式，
+     * 而端口用一次性同步流程替代了它 —— 每个"发出去等回调"的环节
+     * 都无法完成。当前构建是 `S3_NO_PREEMPT=1` 纯协作式，
+     * 主流程不让出，库的 ppTask（实测状态 READY）就永远拿不到 CPU。
+     *
+     * 这里在扫描启动之后让出若干次，让 ppTask 与定时器真正推进，
+     * 然后再读结果。判据很干净：让出之后 `scannum` 若 > 1，
+     * 就证明"运行模型"才是缺的那一环。 */
+    { extern void s3_scan_yield(void); s3_scan_yield(); }
 #endif
     /* §1613 ★★★★★ 库日志实测：
      *   `Reset scan defaults in ms : min,max,passive,chan_dwell :(0,0,0,0)`
