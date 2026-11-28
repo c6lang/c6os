@@ -4075,6 +4075,18 @@ void s3_prefill_menuconfig(void)
          *
          * 这里直接把静态缓冲加多，验证"链变长 ⇒ 库能看到帧"。 */
         g_wifi_initcfg[0] = 12u;      /* static_rx_buf_num */
+        /* §2512 ★★★★★ **真正该改的是 `g_wifi_menuconfig`，不是 `g_wifi_initcfg`。**
+         *
+         * 真板实测 `0x3fcd7fc0 = g_wifi_menuconfig = {4, 8, 0, 4, 8, 0}`，
+         * 而 `esf_buf_setup` 反汇编明确读的是
+         *     a14 = *(u16*)(0x3fcd7fc0 + 4)      ← 动态 RX 缓冲 = 8
+         * 也就是说**库的 eb 分配直接读 menuconfig，
+         * 根本不看我们送进 init 消息里的那份拷贝**。
+         * 之前改 `g_wifi_initcfg[0]` 自然毫无效果（链一直是 4）。
+         *
+         * 这里把 menuconfig 的静态 RX 缓冲从 4 提到 16
+         * ⇒ 描述符链应当从 4 个变成 16 个。 */
+        mc[0] = 12u;
 #endif
     }
     s3_ets_printf("[mcpre] rx=%u dynrx=%u type=%u\n",
