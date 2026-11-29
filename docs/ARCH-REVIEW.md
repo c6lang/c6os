@@ -13872,3 +13872,25 @@ if (q != 6) continue;                       // ← 广播信标在这里被丢�
 **目标状态**：c6LOS 仍未达成 `GOT_IP` + `status=200` + `<title>腾讯网</title>`。
 **但同板 IDF 参考固件完整成功**（本会话多次复现），证明硬件/AP/凭据/网络
 完全正常，问题 100% 在 c6LOS 端口的 windowed ABI + 闭源库交互深处。
+
+### §2825 ★★★★ 第272轮：TX 路径计数器全 0（关键，供子代理）
+
+GDB 读运行时计数器：
+```
+0x3fcc6d18 g_s3_txbit0      = 0
+0x3fcc6d1c g_s3_pp_txdone   = 0
+0x3fcc6d20 g_s3_lmac_txdone = 0
+0x60033084 = 0x80000000 (TX bit0=0)
+```
+⇒ **c6LOS 从未真正发起任何发送**（连 AUTH 都没提交到 MAC）。
+所以 §2821/§2822 的"TX bit0=0 导致不发射"其实是**结果而非根因**：
+根本没有发送动作，`S3_TX_BIT0_LATE`（在 PPDU 提交前补位）这段
+代码也不会执行。真正的卡点仍在**更上游**：库的连接 FSM 从没决定
+要发 AUTH（`m f auth`=0）。
+
+**修正后的因果链**：
+库 FSM 没发 AUTH ← 没收到/没认出目标 AP 的 beacon（RX 分派）
+或 BSS/凭据状态不对。TX bit0 是下游症状，单独补它无效。
+
+下一轮方向：**不要**再单独做 TX bit0 实验；聚焦库 FSM 为什么
+不调用 `ieee80211_send_auth` / `cnx_connect_next_ap`。
