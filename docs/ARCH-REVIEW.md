@@ -13208,3 +13208,42 @@ c6LOS：`base=0x3fccabdc`，只有 **4 个描述符**，缓冲 `0x3fccac50` 起�
 直接对照 IDF 的 `wDev_Rxbuf_Init` / `wDev_AppendRxBlocks` 反汇编，
 把 c6LOS 的 RX 环**扩容到 10 个描述符**，基址改到 `0x3fceeccc` 一类
 IDF 风格地址，并让库自己重链（不要我们的 rearm/闭环补丁）。
+
+### §2780 ★★★★ 第266轮终局：RX 环 4→12 也不够，真正断点在更早
+
+子代理逆向确认三条候选：①RX 环 4→10/12；②`S3_SCAN_CB_FN` 扫描回调；
+③`esp_event_post` 空桩（真板上 `esp_event_post()` 是 return 0 的空函数，
+所以即使有扫描结果也没人收 `SCAN_DONE`）。IDF 同板扫描得 23 个 AP
+（目标 ch6/−57），c6LOS 得 0。
+
+**实测①（已验证，结果否证）：**
+- `S3_RX_BUF_MORE` 从未开过。打开后 `g_wifi_menuconfig[0]` 从 4 → **12**，
+  GDB 实测 `0x3fcd8d88 = 0x0000000c`（确实生效，库日志的 `num: 0`
+  只是打印时机早于 prefill）。
+- RX 描述符链从 4 个扩到 **12 个且闭环**（末 `next=0x3fccabf0` 回到头，
+  缓冲步长 0x680）：
+  ```
+  3fccabf0: c0138640 buf=3fccacb0 next=3fccabfc
+  3fccabfc: c004c640 buf=3fccb330 next=3fccac08
+  ...
+  3fccac74: c00b8640 buf=3fccf430 next=3fccabf0  ← 闭环
+  ```
+- 但 `g_rxblk_cnt` **仍为 0**，`beacon_any=0`，`assoc=0`。
+- 缓冲前 4 个仍是固定堆模板 `a5 20 45 10 / a4 20 3a 10 / 00*7`，
+  后两个虽是"新随机数据"但首字节 `04 3b 15 bf` / `bf ff 9c b1`
+  **不是合法 FC0**（beacon 应为 `0x50 0x00`）⇒ 仍不是真帧。
+
+**`S3_MENUCONFIG_INIT` 会让固件在 boot 阶段挂死**
+（SHA-256 校验失败后卡在 "Disabling RNG early entropy source"），已撤销。
+`__wrap_wifi_menuconfig_init` 从未被调用 ⇒ 库走的是内部 vtable 直调，
+`--wrap` 对它也无效。
+
+### §2781 结论与下一轮唯一方向
+
+**RX 环扩容、寄存器对齐、REARM、RSSI 都试过了，RX 始终零帧。**
+剩下两个**还没试且可能真有因果**的开关：
+1. `S3_SCAN_CB_FN`：扫描回调注册。只开它，预期 `[tarm] fn≠0`、`dur>0`、出现 AP；
+2. `esp_event_post` 空桩：即使 RX 有帧，也无 `SCAN_DONE` 事件送达扫描状态机。
+
+**下一轮先单变量开 `S3_SCAN_CB_FN`**（成本最低、子代理明确点名），
+若 AP 仍为 0，再实现一个真实的 `esp_event_post` 收 `SCAN_DONE`。
