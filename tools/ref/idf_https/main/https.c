@@ -9,6 +9,7 @@
 #include "freertos/event_groups.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
+#include "esp_phy_init.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -107,6 +108,34 @@ static void snap_dump(const char *tag, const char *when, const unsigned int *v)
 /* §2682 与 c6LOS 端口**完全相同**的"抓有效缓冲区"逻辑。 */
 unsigned char g_idf_buf[216];
 static volatile unsigned bp_addr, bp_len, bp_n;
+/* §2737 ★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★
+ * **把 IDF 存在 NVS 里的 PHY 校准数据读出来打印**。
+ * 1904 字节 = version[4] + mac[6] + opaque[1894]。
+ * 这是 IDF 与本端口**唯一还没被比对过的东西**：
+ * 校准产生的 DC offset / IQ imbalance / 增益表系数全在这里面。
+ * 若差异明显，就可以把它直接硬编码进 c6LOS 的 g_phy_cal，
+ * 用 PARTIAL 模式复用 IDF 的校准结果。 */
+static void caldump(void)
+{
+    esp_phy_calibration_data_t *c = (esp_phy_calibration_data_t *)calloc(1, sizeof(esp_phy_calibration_data_t));
+    if (!c) { printf("[cal] alloc fail\n"); return; }
+    esp_err_t e = esp_phy_load_cal_data_from_nvs(c);
+    printf("[cal] load_from_nvs rc=%d size=%u\n", e, (unsigned)sizeof(esp_phy_calibration_data_t));
+    if (e == ESP_OK) {
+        const uint8_t *p = (const uint8_t *)c;
+        printf("[cal] version=%02x%02x%02x%02x mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+               p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]);
+        for (unsigned i = 0; i < sizeof(esp_phy_calibration_data_t); i += 16) {
+            printf("[cal]%04x:", i);
+            for (unsigned j = 0; j < 16 && i + j < sizeof(esp_phy_calibration_data_t); j++) {
+                printf(" %02x", p[i + j]);
+            }
+            printf("\n");
+        }
+    }
+    free(c);
+}
+
 /* §2707 ★★★★★ **让 IDF 自己把收到的帧字节打出来**，
  * 用于判断"从描述符缓冲读帧"这个方法本身对不对。 */
 static volatile int g_promisc_n;
@@ -177,11 +206,25 @@ static void rxdesc_dump(const char *tag)
     unsigned base = 0x3FC00000u | (head & 0xFFFFFu);
     int i;
     printf("[d] %s: 0x60033088=%08x base=%08x\n", tag, head, base);
-    for (i = 0; i < 6; i++) {
-        volatile unsigned int *d = (volatile unsigned int *)(void *)(base + (unsigned)i * 12u);
-        unsigned c = d[0], buf = d[1], nx = d[2];
-        printf("[d]   desc%d ctrl=%08x owner=%u len=%u(%u) buf=%08x next=%08x\n",
-               i, c, (c >> 31) & 1u, (c >> 12) & 0xFFFu, (c >> 12) & 0xFFFu, buf, nx);
+    {
+        unsigned dd = base, nd = 0;
+        while (nd < 40) {
+            volatile unsigned int *d = (volatile unsigned int *)(void *)dd;
+            unsigned c = d[0], buf = d[1], nx = d[2];
+            unsigned len = (c >> 12) & 0xFFFu;
+            printf("[d]   d%u ctrl=%08x owner=%u len=%u suc_eof=%u buf=%08x next=%08x",
+                   nd, c, (c >> 31) & 1u, len, (c >> 30) & 1u, buf, nx);
+            if (len >= 30 && len <= 1200 && buf >= 0x3FC00000u && buf < 0x3FD00000u) {
+                volatile unsigned char *b = (volatile unsigned char *)buf;
+                printf(" : %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x %02x%02x%02x%02x%02x%02x",
+                       b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
+                       b[10], b[11], b[12], b[13], b[14], b[15]);
+            }
+            printf("\n");
+            nd++;
+            if (nx == dd || nx < 0x3FC00000u || nx >= 0x3FD00000u) { printf("[d]   (终止) 描述符总数=%u\n", nd); break; }
+            dd = nx;
+        }
     }
 }
 
@@ -220,6 +263,7 @@ static void h(void *arg, esp_event_base_t base, int32_t id, void *data)
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         printf("[w] GOT_IP " IPSTR " gw " IPSTR "\n", IP2STR(&e->ip_info.ip), IP2STR(&e->ip_info.gw));
         rxdesc_dump("GOT_IP(已关联)");
+        caldump();
         rxbuf_grab();
         xEventGroupSetBits(s_eg, GOT_IP);
     }

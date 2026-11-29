@@ -758,8 +758,27 @@ int s3_win_phy_enable(void)
 #endif
         rc = 0;
     } else {
+#ifdef S3_USE_IDF_CAL
+        {   /* §2738 ★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★
+             * **直接使用 IDF 在本板校准后存进 NVS 的真实校准数据。**
+             * 见 port/s3/phy_cal_idf.c（1904 字节，cal 导出 rc=0）。
+             *
+             * 为什么这是最后一个变量：数字寄存器（19+41 项）、
+             * regi2c 的 0x63/0x66 两个可读块、PHY 使能链 8 个调用
+             * 都已逐项对齐，而 RX 仍只产出均匀随机字节。
+             * 唯一没被比对过的状态就是这份校准系数。 */
+            extern const unsigned char s3_phy_cal_idf[1904];
+            volatile unsigned char *dst = (volatile unsigned char *)(void *)&g_phy_cal;
+            u32 ci;
+            for (ci = 0u; ci < 1904u; ci++) { dst[ci] = s3_phy_cal_idf[ci]; }
+            /* PARTIAL(0)：让库使用已存的校准数据，而不是重新校准。 */
+            rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, 0);
+            s3_ets_printf("[phy] IDF-CAL inject, PARTIAL rc=%d\n", rc);
+        }
+#else
         rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
         s3_ets_printf("[phy] register_chipv7_phy rc=%d\n", rc);
+#endif
         if (rc == 1) {
             rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
             { int r2_ = rc; (void)r2_; }   /* §2573 诊断打印已删（省 IRAM 12 字节） */

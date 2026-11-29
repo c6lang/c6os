@@ -105,7 +105,7 @@ S3_OBJ_FULL := $(BUILD)/obj/shell.o $(BUILD)/obj/cobs.o \
 # IDF 闭源库的 ABI 桥与胶水：始终保留
 S3_OBJ_WIFI := $(BUILD)/obj/idf_shim.o \
            $(BUILD)/obj/win_island.o $(BUILD)/obj/win_bridge.o \
-           $(BUILD)/obj/irampad.o $(BUILD)/obj/phy_init_data.o \
+           $(BUILD)/obj/irampad.o $(BUILD)/obj/phy_init_data.o $(BUILD)/obj/phy_cal_idf.o \
            $(BUILD)/obj/wifi_glue.o $(BUILD)/obj/wifi_stub.o \
            $(BUILD)/obj/lmac_tramp.o \
            $(BUILD)/obj/wpa_crypto.o
@@ -252,6 +252,11 @@ $(BUILD)/obj/w2c.o: port/s3/w2c.S
 
 $(BUILD)/obj/phy_init_data.o: port/s3/phy_init_data.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
+	$(XTGCC) -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
+
+$(BUILD)/obj/phy_cal_idf.o: port/s3/phy_cal_idf.c $(S3_HDRS)
+	@mkdir -p $(BUILD)/obj
+	$(XTGCC) -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
 	$(XTGCC) -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
 
 $(BUILD)/obj/marks.o: port/s3/marks.c $(S3_HDRS)

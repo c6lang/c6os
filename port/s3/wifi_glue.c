@@ -2717,6 +2717,10 @@ volatile u32 g_s3_rxst[6];  /* §2698 */
 volatile u32 g_s3_xtal[4];  /* §2704 */
 volatile unsigned char g_s3_g2[64]; volatile u32 g_s3_g2len=0u, g_s3_g2n=0u, g_s3_g2ctrl=0u;  /* §2705 */
 volatile u32 g_s3_pll[2][10]; volatile u32 g_s3_pll_st=0u; volatile u32 g_s3_pll_bit7[3];  /* §2727/§2728 */
+volatile u32 g_s3_phyen[3];  /* §2739 */
+volatile u32 g_s3_rxp[8];    /* §2740 RX DMA 活性 */
+volatile u32 g_s3_rxa[6];    /* §2744 重新装备统计 */
+volatile u32 g_s3_rxfix[4];  /* §2746 RX 基址修正 */
 volatile u32 g_s3_late_desc   = 0u;         /* §2554: 遍历到的描述符数 */
 volatile u32 g_s3_late_auth   = 0u;         /* §2554: 结构合法的 AUTH 应答数 */
 volatile u32 g_s3_late_head   = 0u;         /* §2554: 遍历时的链头 */
@@ -3167,6 +3171,13 @@ static int osi_phy_enable(void)
         int rc = (s3_win_phy_enable_hook() == 0) ? 0 : -1;
 #ifdef S3_PHY_WIFI_SET
         if (rc == 0) { phy_wifi_enable_set(1); }
+        {   /* §2739 **记录 osi_phy_enable 的执行与 rc**。
+             * 之前 rc 恒为 1 ⇒ `phy_wifi_enable_set(1)` 从未执行过。 */
+            extern volatile u32 g_s3_phyen[3];
+            g_s3_phyen[0] = g_s3_phyen[0] + 1u;
+            g_s3_phyen[1] = (u32)rc;
+            if (rc == 0) { g_s3_phyen[2] = g_s3_phyen[2] + 1u; }
+        }
 #endif
         return rc;
     }
@@ -4387,18 +4398,112 @@ void s3_wifi_isr_attach(void)
 __attribute__((section(".flash.text"), noinline))
 void s3_late_walk(void)
 {
-    static u32 s_late_done, s_late_tick;
+    /* §2740 ★★★★★ **RX DMA 活性判定（只测描述符缓冲，不测整片堆）。**
+     *
+     * §AF 的涂色实验看到 243 字节被改写 —— 但那可能是 **TX** 写进同一片堆
+     * 的，并不能证明 RX DMA 在交付。这里改成：
+     *   T0(tick 500) 记录每个描述符的 dw0、链地址、缓冲前 64 字节哈希
+     *   T1(tick 1000) 重算并逐字节比对
+     * 判据：
+     *   若 dw0 变化=0 且缓冲差异=0 ⇒ RX DMA **完全没有跑**，问题是 DMA 没启动；
+     *   若 dw0 在变(owner 翻转) ⇒ DMA 在循环，但交付的内容无效 ⇒ 射频/解调问题。 */
+    static u32 s_tick, s_stage;
+    static u32 s_dw0[64], s_ad[64], s_h0[64];
+    extern volatile u32 g_s3_rxp[8];
     extern volatile u32 g_s3_late_n, g_s3_late_desc, g_s3_late_auth;
     extern volatile u32 g_s3_late_head, g_s3_late_tick;
     extern volatile u32 g_s3_late_beacon, g_s3_late_beacon_any;
     static const u8 apw3[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
-    u32 head, dd, k3;
-    s_late_tick = s_late_tick + 1u;
-    if (s_late_done != 0u || s_late_tick < 500u) { return; }
-    s_late_done = 1u;
+    u32 head, dd, k3, nd;
+    s_tick = s_tick + 1u;
+    if (s_stage == 0u) { if (s_tick < 500u) { return; } }
+    else if (s_stage == 1u) { if (s_tick < 1000u) { return; } }
+    else { return; }
+
     head = 0x3fc00000u | (*(volatile u32 *)(void *)0x60033088u & 0xFFFFFu);
     g_s3_late_head = head;
-    g_s3_late_tick = s_late_tick;
+    g_s3_late_tick = s_tick;
+
+    if (s_stage == 0u) {
+        s_stage = 1u;
+        g_s3_rxp[0] = 1u;
+        dd = head; nd = 0u;
+        for (k3 = 0u; k3 < 64u; k3++) {
+            u32 dw0, buf, nx, q3, h0;
+            volatile u8 *b3;
+            if (dd < 0x3fc88000u || dd >= 0x3fcf0000u || (dd & 3u) != 0u) { break; }
+            dw0 = *(volatile u32 *)(void *)dd;
+            buf = *(volatile u32 *)(void *)(dd + 4u);
+            nx  = *(volatile u32 *)(void *)(dd + 8u);
+            s_ad[nd] = dd; s_dw0[nd] = dw0;
+            h0 = 2166136261u;
+            if (buf >= 0x3fc88000u && buf < 0x3fcf0000u) {
+                b3 = (volatile u8 *)buf;
+                for (q3 = 0u; q3 < 64u; q3++) { h0 = (h0 ^ (u32)b3[q3]) * 16777619u; }
+            } else { h0 = 0u; }
+            s_h0[nd] = h0;
+            nd = nd + 1u;
+            if (nx == dd || nx == 0u) { break; }
+            dd = nx;
+        }
+        g_s3_rxp[1] = nd;
+        g_s3_late_desc = nd;
+        return;
+    }
+
+    /* T1：比对 */
+    s_stage = 2u;
+    g_s3_rxp[0] = 2u;
+    g_s3_rxp[2] = 0u; g_s3_rxp[3] = 0u; g_s3_rxp[4] = 0u;
+    g_s3_rxp[5] = 0u; g_s3_rxp[6] = 0u; g_s3_rxp[7] = 0u;
+    for (k3 = 0u; k3 < 64u; k3++) {
+        u32 dw0, buf, nx, q3, h0, du;
+        volatile u8 *b3;
+        dd = s_ad[k3];
+        if (dd < 0x3fc88000u || dd >= 0x3fcf0000u) { break; }
+        dw0 = *(volatile u32 *)(void *)dd;
+        buf = *(volatile u32 *)(void *)(dd + 4u);
+        nx  = *(volatile u32 *)(void *)(dd + 8u);
+        if (dw0 != s_dw0[k3]) { g_s3_rxp[2] = g_s3_rxp[2] + 1u; }
+        if ((dw0 & (1u << 31)) != 0u) { g_s3_rxp[5] = g_s3_rxp[5] + 1u; }
+        if ((dw0 & (1u << 30)) != 0u) { g_s3_rxp[6] = g_s3_rxp[6] + 1u; }
+        du = (dw0 >> 12) & 0xFFFu;
+        if (du >= 30u && du <= 1600u) { g_s3_rxp[7] = g_s3_rxp[7] + 1u; }
+        h0 = 2166136261u;
+        if (buf >= 0x3fc88000u && buf < 0x3fcf0000u) {
+            b3 = (volatile u8 *)buf;
+            for (q3 = 0u; q3 < 64u; q3++) { h0 = (h0 ^ (u32)b3[q3]) * 16777619u; }
+            {   /* §2741 **把前 2 帧的原始字节和长度抓进 .bss 供 GDB 读** */
+                extern volatile u32 g_s3_ring[32][4];
+                extern volatile u32 g_s3_pll[2][10];
+                volatile u8 *dst = (volatile u8 *)(void *)g_s3_ring;
+                {   /* §2743 **前 6 个描述符的三元组 (dw0, buf, next)** ——
+                     * 直接看 buf 是否重复、长度是否稳定。 */
+                    volatile u32 *dv = (volatile u32 *)(void *)g_s3_ring;
+                    if (k3 < 6u) {
+                        dv[k3 * 3u + 0u] = dw0;
+                        dv[k3 * 3u + 1u] = buf;
+                        dv[k3 * 3u + 2u] = nx;
+                    }
+                }
+                /* §2742 **同一长度的不同实例是否共享 MAC 头**：
+                 * 真帧（同一 AP 的信标）头部应高度相似；随机内容则完全不相似。 */
+                static const u8 pick[6] = { 0u, 4u, 8u, 1u, 5u, 12u };
+                u32 pi;
+                for (pi = 0u; pi < 6u; pi++) {
+                    if (k3 == (u32)pick[pi]) {
+                        u32 base = 192u + pi * 32u;
+                        for (q3 = 0u; q3 < 32u; q3++) { dst[base + q3] = b3[q3]; }
+                    }
+                }
+                if (k3 < 10u) { g_s3_pll[0][k3] = du; }
+                else if (k3 < 20u) { g_s3_pll[1][k3 - 10u] = du; }
+            }
+        } else { h0 = 0u; }
+        if (s_h0[k3] != h0) { g_s3_rxp[3] = g_s3_rxp[3] + 1u; }
+        if (nx == dd || nx == 0u) { break; }
+    }
+    /* 内容判定：T1 时再走一遍旧的信标/认证统计 */
     dd = head;
     for (k3 = 0u; k3 < 64u; k3++) {
         u32 dw0, len, buf, nx, q3;
@@ -4408,34 +4513,68 @@ void s3_late_walk(void)
         len = (dw0 >> 12) & 0xFFFu;
         buf = *(volatile u32 *)(void *)(dd + 4u);
         nx  = *(volatile u32 *)(void *)(dd + 8u);
-        g_s3_late_desc = g_s3_late_desc + 1u;
         if ((dw0 & (1u << 28)) == 0u && len >= 30u && len <= 1600u
             && buf >= 0x3fc88000u && buf < 0x3fcf0000u) {
             b3 = (volatile u8 *)buf;
-            /* §2559 ★★★★★ **数目标 AP 的信标 —— 判定"在不在 6 信道"。**
-             * 这是此前无法验证的前提：若一个都收不到，说明射频不在 ch6；
-             * 若能收到，说明信道正确、RX 正常，问题就纯在 TX。 */
             if (b3[0] == 0x80u && b3[1] == 0x00u && len >= 34u) {
-                u32 q4;
-                /* §2560 **任何 AP 的信标（广播 addr1）—— 若这个也是 0，
-                 * 说明 RX 根本没在交付真实帧；若 > 0 而目标 AP 为 0，
-                 * 说明我们不在 6 信道。 */
                 if (b3[4] == 0xffu && b3[5] == 0xffu && b3[6] == 0xffu) {
                     g_s3_late_beacon_any = g_s3_late_beacon_any + 1u;
                 }
-                for (q4 = 0u; q4 < 6u; q4++) { if (b3[16u + q4] != apw3[q4]) { break; } }
-                if (q4 == 6u) { g_s3_late_beacon = g_s3_late_beacon + 1u; }
+                for (q3 = 0u; q3 < 6u; q3++) { if (b3[16u + q3] != apw3[q3]) { break; } }
+                if (q3 == 6u) { g_s3_late_beacon = g_s3_late_beacon + 1u; }
             }
-            if (b3[0] == 0xB0u && b3[1] == 0x00u) {
-                int ok = 1;
-                for (q3 = 0u; q3 < 6u; q3++) { if (b3[10u + q3] != apw3[q3]) { ok = 0; break; } }
-                if (ok) { for (q3 = 0u; q3 < 6u; q3++) { if (b3[16u + q3] != apw3[q3]) { ok = 0; break; } } }
-                if (ok && (b3[28u] != 0u || b3[29u] != 0u)) { ok = 0; }
-                if (ok) { g_s3_late_auth = g_s3_late_auth + 1u; }
-                g_s3_late_n = g_s3_late_n + 1u;
-            }
+            if (b3[0] == 0xB0u && b3[1] == 0x00u) { g_s3_late_n = g_s3_late_n + 1u; }
         }
         if (nx == dd || nx == 0u) { break; }
+        dd = nx;
+    }
+    (void)g_s3_late_auth;
+}
+#endif
+
+#ifdef S3_RX_REARM
+/* §2744 ★★★★★★★★★ **像 IDF 驱动那样消费并重新装备 RX 描述符。**
+ *
+ * 依据（同板 IDF 真值，本次实测）：
+ *   IDF `0x60033088` 指向的链，快照里每个描述符都是 **空闲态**
+ *   `ctrl=0x80640640`（owner=1, suc_eof=0, size=length=1600）——
+ *   驱动消费完立即重新装备，所以永远看不到 suc_eof=1。
+ *   c6LOS 则**四个描述符全部停在完成态**（suc_eof=1、长度不等）
+ *   ⇒ 一旦链里 4 个都被填满，硬件就再也交不出新帧，
+ *      我们一直读到的是**启动最早期（PHY 尚未校准完）那 4 个垃圾帧**。
+ *
+ * 这里做最小驱动：把完成的描述符取走（记录前 32 字节 + 长度），
+ * 然后写回 `0x80640640` 重新装备。若随后取到的内容变成合法 802.11 帧，
+ * 就证明射频与解调一直是好的，缺的只是消费循环。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_rx_rearm(void)
+{
+    extern volatile u32 g_s3_rxa[6];
+    u32 head, dd, k;
+    head = 0x3fc00000u | (*(volatile u32 *)(void *)0x60033088u & 0xFFFFFu);
+    if (head < 0x3fc80000u || head >= 0x3fd00000u || (head & 3u) != 0u) { return; }
+    dd = head;
+    for (k = 0u; k < 16u; k++) {
+        volatile u32 *d = (volatile u32 *)(void *)dd;
+        u32 c = d[0], buf = d[1], nx = d[2];
+        g_s3_rxa[1] = g_s3_rxa[1] + 1u;
+        if ((c & (1u << 30)) != 0u) {
+            u32 len = (c >> 12) & 0xFFFu;
+            g_s3_rxa[0] = g_s3_rxa[0] + 1u;
+            g_s3_rxa[2] = len;
+            if ((c & (1u << 28)) == 0u && len >= 30u && len <= 1600u
+                && buf >= 0x3fc80000u && buf < 0x3fd00000u) {
+                volatile u8 *b = (volatile u8 *)(void *)buf;
+                volatile u8 *o = (volatile u8 *)(void *)g_s3_ring;
+                u32 i;
+                g_s3_rxa[3] = g_s3_rxa[3] + 1u;
+                for (i = 0u; i < 32u; i++) { o[i] = b[i]; }
+                g_s3_rxa[4] = (u32)b[0] | ((u32)b[1] << 8);
+            }
+            d[0] = 0x80640640u;          /* 重新装备为空闲态 */
+            g_s3_rxa[5] = g_s3_rxa[5] + 1u;
+        }
+        if (nx == dd || nx == 0u || nx < 0x3fc80000u || nx >= 0x3fd00000u) { break; }
         dd = nx;
     }
 }
@@ -4443,6 +4582,66 @@ void s3_late_walk(void)
 
 void s3_wifi_isr_poll(void)
 {
+#ifdef S3_RXBASE_FIX
+    {   /* §2746 ★★★★★ **RX 基址指向了全 0 内存。**
+         *
+         * 真板实测：`0x60033088`（hal_mac_rx_set_base 写的就是它）
+         *   = 0x3FCCA5F8，而该处内存全 0（ctrl=0 ⇒ size=0/owner=0）。
+         * 真实的 RX 环在 `wDevCtrl+8`（库分配给 RX 的块）：
+         *   0x3FCCAA2C → 描述符从 +4 起，ctrl 都是空闲态 `0x80640640`，
+         *   4 个一串、链尾 next=0。
+         * 基址与实际环不一致 ⇒ DMA 读到 size=0 的描述符，一帧也不会搬。
+         * 这里把基址（和当前描述符指针）改到真实环首。 */
+        extern volatile u32 g_s3_rxfix[4];
+        static u32 s_fx;
+        s_fx = s_fx + 1u;
+        if ((s_fx & 0x3Fu) == 0x20u) {
+            u32 blk = *(volatile u32 *)(void *)0x3FCBBBCCu;   /* wDevCtrl+0 */
+            u32 blk8 = *(volatile u32 *)(void *)0x3FCBBBD4u;  /* wDevCtrl+8 */
+            u32 cur = *(volatile u32 *)(void *)0x60033088u;
+            u32 hd = 0u, k;
+            volatile u32 *q = (volatile u32 *)(void *)blk8;
+            for (k = 0u; k < 8u; k++) {
+                if (q[k] == 0x80640640u) { hd = blk8 + k * 4u; break; }
+            }
+            g_s3_rxfix[0] = cur;
+            g_s3_rxfix[1] = blk8;
+            g_s3_rxfix[2] = hd;
+            if (hd >= 0x3fc88000u && hd < 0x3fcf0000u && hd != cur) {
+                *(volatile u32 *)(void *)0x60033084u = 0u;    /* 先关 RX */
+                *(volatile u32 *)(void *)0x60033088u = hd;    /* 写正确基址 */
+                *(volatile u32 *)(void *)0x6003308Cu = hd;    /* 当前描述符复位 */
+                *(volatile u32 *)(void *)0x60033084u = 0x80000000u;
+                g_s3_rxfix[3] = g_s3_rxfix[3] + 1u;
+            }
+            (void)blk;
+        }
+    }
+#endif
+#ifdef S3_RX_REARM
+    { extern void s3_rx_rearm(void); s3_rx_rearm(); }
+    {   /* §2745 **采样 mac_rxbuf_init 应写的 4 个 MAC 寄存器** */
+        extern volatile u32 g_s3_snap_a[9];
+        static u32 s_smp;
+        s_smp = s_smp + 1u;
+        if ((s_smp & 0xFFu) == 0x80u) {
+            g_s3_snap_a[0] = *(volatile u32 *)(void *)0x60033C5Cu;
+            g_s3_snap_a[1] = *(volatile u32 *)(void *)0x60033C60u;
+            g_s3_snap_a[2] = *(volatile u32 *)(void *)0x60033C64u;
+            g_s3_snap_a[3] = *(volatile u32 *)(void *)0x60033080u;
+            g_s3_snap_a[4] = *(volatile u32 *)(void *)0x60033084u;
+            {   /* §2747 **MAC 中断使能族**：hal_enable_mac 写 0x60033c34，
+                 * hal_disable_mac 把它清零。若这里为 0，MAC 事件永不产生。 */
+                extern volatile u32 g_s3_snap_b[9];
+                g_s3_snap_b[0] = *(volatile u32 *)(void *)0x60033C34u;
+                g_s3_snap_b[1] = *(volatile u32 *)(void *)0x60033C38u;
+                g_s3_snap_b[2] = *(volatile u32 *)(void *)0x60033C24u;
+                g_s3_snap_b[3] = *(volatile u32 *)(void *)0x60033C00u;
+                g_s3_snap_b[4] = *(volatile u32 *)(void *)0x60033C3Cu;
+            }
+        }
+    }
+#endif
 #ifdef S3_PLLCHK
     {   /* §2727 ★★★★★★★★★★★★★★★★★★★★★★★★★★★ **RF PLL 到底有没有被编程？**
          * 依据：RSSI -106~-119 = 噪底（IDF 同板 -52）⇒ 射频完全没收到信号；
