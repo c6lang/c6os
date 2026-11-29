@@ -14247,3 +14247,29 @@ a4 = 0 (是标志位，不是对象指针) ⇒ §2837 把 a4 当对象是误导�
 
 监督者确认环境已恢复：工作区干净、无实验 flag、无残留 gdb/openocd 进程、
 板子 `rst:0x7=0 rst:0xc=0 scan1=17`（2000 行），证据可信。
+
+### §2849 s3_rc_rec 实现交叉验证（第272轮，供 sub-14）
+
+`s3_rc_rec()`（wifi_glue.c:7742）：
+```
+static unsigned char *s_rec;          ← 已缓存指针
+if (s_rec) return s_rec;
+am = g_osi_funcs_p+0x174 (库 malloc)
+r = am(0x3c8);  memset(r,0,0x3c8);
+*(u32*)r = r;                          ← +0 自指针
+r[4..9] = dc:d8:7c:5a:7a:46           ← BSSID 正确
+r[171]=6(ch), r[172]=0;
+s_rec = r; return r;
+```
+⇒ 记录由**库的 osi_malloc** 分配（0x3c8），BSSID 写入正确（印证 §2847）。
+
+**关键推论**：因为记录来自库堆，库在连接流程里（`cnx_remove_rc` /
+`cnx_find_bss` 或 OSI free）很可能把它 free/zero 了，而 `s_rec` 仍指向
+已释放内存 ⇒ GDB 减速时能读到正确值，自由运行时读到全零/崩溃。
+
+**最直接的修复方向**（供 sub-14）：把 `s3_rc_rec()` 的缓冲从库的
+`osi_malloc(0x3c8)` 改成**端口自己的常驻静态缓冲**
+（如 `static unsigned char s_rc_static[0x3c8]`），这样库无法通过 free
+槽释放它。注意：库内部若对该指针调 osi_free，可能对非库堆指针报错——
+需观察是否引入新异常。若直接改有风险，也可做"双缓冲"：保留库分配
+满足库语义，同时维护端口副本，在 handoff 前把库记录的 BSSID 重新写回。
