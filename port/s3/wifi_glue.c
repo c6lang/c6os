@@ -2718,6 +2718,7 @@ volatile u32 g_s3_rssi_c6     = 0u;          /* §2583: ch6 的 RSSI */
 volatile u32 g_s3_rssi_c13    = 0u;          /* §2583: ch13 的 RSSI */
 volatile u32 g_s3_snap_a[9]   = {0u,0u,0u,0u,0u,0u,0u,0u,0u}; /* §2586: SYSCON 快照 */
 volatile u32 g_s3_snap_b[9]   = {0u,0u,0u,0u,0u,0u,0u,0u,0u}; /* §2586: WiFi MAC 快照 */
+volatile u32 g_s3_rf_reinit_n = 0u;          /* §2591: rf_init 补调次数 */
 volatile u32 g_s3_pa_probe    = 0u;          /* §2556: PA 使能相关探针 */
 
 __attribute__((section(".flash.text")))
@@ -4420,6 +4421,23 @@ void s3_late_walk(void)
 
 void s3_wifi_isr_poll(void)
 {
+#ifdef S3_RF_REINIT
+    /* §2591 ★★★★★★★ **扫描前补调一次 `rf_init()`（判决性实验 H）。**
+     * 子 agent 6 审计：`register_chipv7_phy` 整条链在 c6LOS 里全部执行，
+     * 唯一无法用数字寄存器证伪的是 `rf_init` 里那 106 个 PHY 内部 I2C 写
+     * 是否真的落地；而 `rom_open_i2c_xpd`（RF XPD 上电）整条路径只出现一次，
+     * 之后 `phy_wakeup_init()` 不会重新上电 ⇒ 只要那一次没落地就全盘失效。 */
+    {
+        extern void rf_init(void);
+        extern volatile u32 g_s3_rf_reinit_n;
+        static u32 s_rf_redo;
+        if (s_rf_redo == 0u) {
+            s_rf_redo = 1u;
+            rf_init();
+            g_s3_rf_reinit_n = g_s3_rf_reinit_n + 1u;
+        }
+    }
+#endif
 #ifdef S3_CHAN_RSSI_PROBE
     /* §2583 ★★★★★ **判定 PHY 到底有没有真的调到某个信道。**
      *
