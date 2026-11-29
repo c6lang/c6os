@@ -1,0 +1,134 @@
+#include "c6os/config.h"
+#include "c6os/tick.h"
+#include "wasm_abi.h"
+#include "wasm_sched.h"
+
+/* wasm 版 syscall 分发：参数来自线性内存，返回值是 Linux 风格的 -errno。
+ * 宿主只提供 env.c6_wasm_write(ptr,len) / env.c6_wasm_read(ptr,len) /
+ * env.c6_wasm_now() / env.c6_wasm_exit(code) 四个导入。 */
+
+extern i32 c6_wasm_write(u32 ptr, u32 len);
+extern i32 c6_wasm_read(u32 ptr, u32 len);
+extern i64 c6_wasm_now(void);
+extern void c6_wasm_exit(i32 code);
+
+static u32 g_brk = WASM_BRK_BASE;
+static i32 g_exit_code = 0;
+
+#define WASM_NS_PER_SEC 1000000000ll
+#define WASM_NS_PER_TICK ((u64)WASM_NS_PER_SEC / (u64)C6OS_TICK_HZ)
+
+i32 wasm_syscall_exit_code(void) {
+    return g_exit_code;
+}
+
+static int range_ok(u32 ptr, u32 len) {
+    if (len == 0u) {
+        return 1;
+    }
+    if (ptr >= WASM_MEM_LIMIT) {
+        return 0;
+    }
+    if (len > (WASM_MEM_LIMIT - ptr)) {
+        return 0;
+    }
+    return 1;
+}
+
+/* nr/a0..a5 都是 i64（Linux long 的宽度）；指针参数在线性内存里。 */
+i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
+    (void)a3;
+    (void)a4;
+    (void)a5;
+    if (nr == (i64)WASM_LX_SYS_write) {
+        i32 fd = (i32)a0;
+        u32 len = (u32)a2;
+        if (fd != 1 && fd != 2) {
+            return (i64)(-WASM_EBADF);
+        }
+        if (range_ok((u32)a1, len) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        return (i64)c6_wasm_write((u32)a1, len);
+    }
+    if (nr == (i64)WASM_LX_SYS_read) {
+        i32 fd = (i32)a0;
+        u32 len = (u32)a2;
+        if (fd != 0) {
+            return (i64)(-WASM_EBADF);
+        }
+        if (range_ok((u32)a1, len) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        return (i64)c6_wasm_read((u32)a1, len);
+    }
+    if (nr == (i64)WASM_LX_SYS_clock_gettime) {
+        WasmTimespec *ts = (WasmTimespec *)(void *)(u32)a1;
+        i64 ns = 0;
+        if (range_ok((u32)a1, (u32)sizeof(WasmTimespec)) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if ((i32)a0 == WASM_CLOCK_REALTIME) {
+            ns = c6_wasm_now();
+        } else if ((i32)a0 == WASM_CLOCK_MONOTONIC) {
+            ns = (i64)os_tick_get() * (i64)WASM_NS_PER_TICK;
+        } else {
+            return (i64)(-WASM_EINVAL);
+        }
+        ts->tv_sec = ns / WASM_NS_PER_SEC;
+        ts->tv_nsec = ns % WASM_NS_PER_SEC;
+        return 0;
+    }
+    if (nr == (i64)WASM_LX_SYS_nanosleep) {
+        WasmTimespec *req = (WasmTimespec *)(void *)(u32)a0;
+        u64 ns = 0;
+        u64 ticks = 0;
+        u64 rem = 0;
+        if (range_ok((u32)a0, (u32)sizeof(WasmTimespec)) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if (req->tv_sec < 0 || req->tv_nsec < 0 ||
+            req->tv_nsec >= (i64)WASM_NS_PER_SEC) {
+            return (i64)(-WASM_EINVAL);
+        }
+        ns = (u64)req->tv_sec * (u64)WASM_NS_PER_SEC + (u64)req->tv_nsec;
+        ticks = ns / WASM_NS_PER_TICK;
+        rem = ns % WASM_NS_PER_TICK;
+        if (rem != 0u) {
+            ticks = ticks + 1u;
+        }
+        if (ticks == 0u) {
+            ticks = 1u;
+        }
+        if (ticks > 0xFFFFFFFFull) {
+            return (i64)(-WASM_EINVAL);
+        }
+        /* 协作模型没有原生栈切换：无法在 syscall 中间挂起任务函数，
+         * 因此 nanosleep 以推进虚拟时钟实现，任务随即跑完本段。 */
+        os_tick_advance((u32)ticks);
+        return 0;
+    }
+    if (nr == (i64)WASM_LX_SYS_brk) {
+        u32 want = (u32)a0;
+        if (want == 0u) {
+            return (i64)g_brk;
+        }
+        if (want < WASM_BRK_BASE || want > WASM_BRK_LIMIT) {
+            return (i64)(-WASM_ENOMEM);
+        }
+        g_brk = want;
+        return (i64)g_brk;
+    }
+    if (nr == (i64)WASM_LX_SYS_exit) {
+        g_exit_code = (i32)a0;
+        wasm_task_exit();
+        return 0;
+    }
+    if (nr == (i64)WASM_LX_SYS_getpid) {
+        return 1;
+    }
+    if (nr == (i64)WASM_LX_SYS_close) {
+        return 0;
+    }
+    return (i64)(-WASM_ENOSYS);
+}

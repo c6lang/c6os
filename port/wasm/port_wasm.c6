@@ -1,0 +1,133 @@
+#include "c6os/config.h"
+#include "c6os/panic.h"
+#include "c6os/port.h"
+#include "c6os/tick.h"
+#include "wasm_abi.h"
+
+/* wasm 端口层：纯 c6，无 inline asm、无特权指令、无 64 位 VA。
+ * tick/console/内存原语落到宿主导入：
+ *   env.c6_wasm_write(ptr,len) / env.c6_wasm_now() / env.c6_wasm_exit(code)
+ *   env.memset / env.memmove（clang 降级出来的 libc 调用由 harness 提供）
+ * 协作任务切换和调度循环在 c6os_wasm.c6，本文件只管宿主面。 */
+
+extern i32 c6_wasm_write(u32 ptr, u32 len);
+extern i64 c6_wasm_now(void);
+extern void c6_wasm_exit(i32 code);
+
+static u32 g_in_isr = 0;
+
+void port_init(void) {
+    g_in_isr = 0;
+}
+
+void port_core_bind_self(void) {
+}
+
+u32 port_core_id(void) {
+    return 0;
+}
+
+void port_idle(void) {
+}
+
+u32 port_virtual_tick(void) {
+    return 1u;
+}
+
+void port_panic_halt(void) {
+    c6_wasm_exit(70);
+}
+
+void port_qemu_exit(void) {
+    c6_wasm_exit(0);
+}
+
+void port_reboot(void) {
+    c6_wasm_exit(0);
+}
+
+void port_mark(u32 v) {
+    (void)v;
+}
+
+u32 port_in_isr(void) {
+    return g_in_isr;
+}
+
+void port_isr_enter(void) {
+    g_in_isr = 1u;
+}
+
+void port_isr_exit(void) {
+    g_in_isr = 0u;
+}
+
+void os_test_set_isr(u32 v) {
+    (void)v;
+}
+
+void port_sim_preempt_start(void) {
+}
+
+u32 port_atomic_cas(volatile u32 *p, u32 expect, u32 want) {
+    u32 old = *p;
+    if (old == expect) {
+        *p = want;
+    }
+    return old;
+}
+
+u64 port_cycles(void) {
+    return os_tick_get() * (u64)C6OS_TICK_HZ;
+}
+
+u64 port_wallclock_sec(void) {
+    return (u64)(c6_wasm_now() / 1000000000ll);
+}
+
+u32 port_irq_save(void) {
+    return g_in_isr;
+}
+
+void port_irq_restore(u32 state) {
+    (void)state;
+}
+
+void port_putc(int ch) {
+    char b[1] = {0};
+    b[0] = (char)ch;
+    (void)c6_wasm_write((u32)(void *)&b[0], 1u);
+}
+
+void port_puts(const char *s) {
+    u32 n = 0;
+    while (s[n] != '\0') {
+        n = n + 1u;
+    }
+    if (n != 0u) {
+        (void)c6_wasm_write((u32)(void *)s, n);
+    }
+}
+
+void port_delay_ms(u32 ms) {
+    (void)ms;
+}
+
+void port_diag_dump(void) {
+}
+
+void port_snapshot(void) {
+}
+
+void port_switch_trace(u32 tag, u32 id, u32 ctx) {
+    (void)tag;
+    (void)id;
+    (void)ctx;
+}
+
+void os_panic(const char *msg) {
+    port_puts("c6os wasm panic: ");
+    port_puts(msg);
+    port_putc('\n');
+    c6_wasm_exit(70);
+}

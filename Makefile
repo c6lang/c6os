@@ -4561,3 +4561,36 @@ check-linuxabi-g5-long:
 .PHONY: perf-linuxabi-g6
 perf-linuxabi-g6:
 	@bash tools/perf-linuxabi-g6.sh
+
+# ---------------------------------------------------------------------------
+# P2：c6os wasm 内核最小骨架（见 docs/wasm-backend-design.md）
+# 内核源（kernel/task.c6 等）保持只读；port/wasm 补宿主导入与协作调度桩，
+# abi/wasm-linux 补 wasm32 的 syscall 号/布局，tools/wasm-run 是 node 宿主。
+# c6c 必须支持 --target=wasm32-unknown-unknown（P0 验证：无 module asm）。
+WASM_BUILD   := build/wasm-core
+WASM_C6      ?= $(C6_ROOT)/tcc/c6
+WASM_CLANG   ?= clang
+WASM_NODE    ?= node
+WASM_C6FLAGS := --target=wasm32-unknown-unknown -nostdlib -Iinclude \
+                -Iabi/wasm-linux -Iport/wasm --emit-llvm
+WASM_CLANGFLAGS := --target=wasm32-unknown-unknown -nostdlib -Wl,--no-entry \
+                -Wl,--allow-undefined -Wl,--initial-memory=2097152 \
+                -Wl,--export=memory \
+                -Wl,--export=c6os_init -Wl,--export=c6os_tick \
+                -Wl,--export=c6os_run -Wl,--export=c6os_tick_count \
+                -Wl,--export=c6os_yield_count
+WASM_SRCS := kernel/tick.c6 \
+             port/wasm/port_wasm.c6 port/wasm/c6os_wasm.c6 \
+             abi/wasm-linux/wasm_syscall.c6 tests/wasm/wasm_core_main.c6
+WASM_LLS  := $(patsubst %.c6,$(WASM_BUILD)/%.ll,$(WASM_SRCS))
+
+$(WASM_BUILD)/%.ll: %.c6
+	@mkdir -p $(dir $@)
+	$(WASM_C6) $(WASM_C6FLAGS) -o $@ $< >$@.log 2>&1 || { cat $@.log; exit 1; }
+
+$(WASM_BUILD)/c6os.wasm: $(WASM_LLS)
+	$(WASM_CLANG) $(WASM_CLANGFLAGS) -o $@ $(WASM_LLS)
+
+.PHONY: check-wasm-core
+check-wasm-core: $(WASM_BUILD)/c6os.wasm
+	$(WASM_NODE) tools/wasm-run/run-wasm-core.js $<

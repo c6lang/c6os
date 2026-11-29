@@ -1,0 +1,131 @@
+#include "c6os/tick.h"
+#include "wasm_abi.h"
+#include "wasm_sched.h"
+
+/* P2 最小测试任务：写一行到宿主 -> 读时钟 -> tick/nanosleep -> 读宿主输入
+ * -> brk -> 错误路径 -> exit(0)。所有系统调用走 abi/wasm-linux 的
+ * wasm_syscall()，不碰 LxRegs / x86-64 地址。 */
+
+extern void c6_wasm_exit(i32 code);
+extern i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5);
+
+static const char s_hello[] = "c6os wasm core: hello\n";
+static const char s_ticks[] = "c6os wasm core: ticks=";
+static const char s_clock_bad[] = "c6os wasm core: clock=bad\n";
+static const char s_clock_ok[] = "c6os wasm core: clock=ok\n";
+static const char s_sleep[] = "c6os wasm core: sleep=2\n";
+static const char s_after[] = "c6os wasm core: tick_after_sleep=";
+static const char s_echo[] = "c6os wasm core: echo=";
+static const char s_brk_ok[] = "c6os wasm core: brk=ok\n";
+static const char s_brk_bad[] = "c6os wasm core: brk=bad\n";
+static const char s_badfd_ok[] = "c6os wasm core: badfd=ok\n";
+static const char s_badfd_bad[] = "c6os wasm core: badfd=bad\n";
+static const char s_nl[] = "\n";
+
+static void emit(const char *s, u32 n) {
+    (void)wasm_syscall((i64)WASM_LX_SYS_write, (i64)1,
+                       (i64)(u32)(void *)s, (i64)n, 0, 0, 0);
+}
+
+/* 小整数十进制化，避免依赖宿主 libc 的 sprintf。 */
+static void emit_dec(u32 v) {
+    char rev[12] = {0};
+    char out[12] = {0};
+    u32 n = 0;
+    u32 i = 0;
+    if (v == 0u) {
+        rev[0] = '0';
+        n = 1;
+    } else {
+        while (v != 0u && n < 10u) {
+            rev[n] = (char)('0' + (v % 10u));
+            v = v / 10u;
+            n = n + 1u;
+        }
+    }
+    while (i < n) {
+        out[i] = rev[n - 1u - i];
+        i = i + 1u;
+    }
+    emit(&out[0], n);
+}
+
+static void wasm_core_task(void *arg) {
+    WasmTimespec ts = {0, 0};
+    WasmTimespec req = {0, 0};
+    char buf[32] = {0};
+    i64 r = 0;
+    i64 b0 = 0;
+    i64 b1 = 0;
+    u32 ticks0 = 0;
+    u32 ticks1 = 0;
+    (void)arg;
+
+    emit(&s_hello[0], (u32)sizeof(s_hello) - 1u);
+
+    ticks0 = (u32)os_tick_get();
+    emit(&s_ticks[0], (u32)sizeof(s_ticks) - 1u);
+    emit_dec(ticks0);
+    emit(&s_nl[0], 1u);
+
+    r = wasm_syscall((i64)WASM_LX_SYS_clock_gettime,
+                     (i64)WASM_CLOCK_REALTIME, (i64)(u32)(void *)&ts,
+                     0, 0, 0, 0);
+    if (r == 0 && ts.tv_sec > 0 && ts.tv_nsec >= 0 &&
+        ts.tv_nsec < 1000000000ll) {
+        emit(&s_clock_ok[0], (u32)sizeof(s_clock_ok) - 1u);
+    } else {
+        emit(&s_clock_bad[0], (u32)sizeof(s_clock_bad) - 1u);
+    }
+
+    req.tv_sec = 0;
+    req.tv_nsec = 20000000ll;        /* 2 tick @ C6OS_TICK_HZ=100 */
+    r = wasm_syscall((i64)WASM_LX_SYS_nanosleep, (i64)(u32)(void *)&req,
+                     0, 0, 0, 0, 0);
+    if (r == 0) {
+        emit(&s_sleep[0], (u32)sizeof(s_sleep) - 1u);
+    }
+    ticks1 = (u32)os_tick_get();
+    emit(&s_after[0], (u32)sizeof(s_after) - 1u);
+    emit_dec(ticks1);
+    emit(&s_nl[0], 1u);
+
+    r = wasm_syscall((i64)WASM_LX_SYS_read, (i64)0,
+                     (i64)(u32)(void *)&buf[0], (i64)sizeof(buf),
+                     0, 0, 0);
+    if (r > 0) {
+        emit(&s_echo[0], (u32)sizeof(s_echo) - 1u);
+        emit(&buf[0], (u32)r);
+        if (buf[(u32)r - 1u] != '\n') {
+            emit(&s_nl[0], 1u);
+        }
+    }
+
+    b0 = wasm_syscall((i64)WASM_LX_SYS_brk, 0, 0, 0, 0, 0, 0);
+    b1 = wasm_syscall((i64)WASM_LX_SYS_brk, b0 + 64, 0, 0, 0, 0, 0);
+    r = wasm_syscall((i64)WASM_LX_SYS_brk, (i64)0x300000, 0, 0, 0, 0, 0);
+    if (b1 == b0 + 64 && r == (i64)(-WASM_ENOMEM)) {
+        emit(&s_brk_ok[0], (u32)sizeof(s_brk_ok) - 1u);
+    } else {
+        emit(&s_brk_bad[0], (u32)sizeof(s_brk_bad) - 1u);
+    }
+
+    r = wasm_syscall((i64)WASM_LX_SYS_write, (i64)99,
+                     (i64)(u32)(void *)&s_hello[0], 1u, 0, 0, 0);
+    if (r == (i64)(-WASM_EBADF)) {
+        emit(&s_badfd_ok[0], (u32)sizeof(s_badfd_ok) - 1u);
+    } else {
+        emit(&s_badfd_bad[0], (u32)sizeof(s_badfd_bad) - 1u);
+    }
+
+    (void)wasm_syscall((i64)WASM_LX_SYS_exit, 0, 0, 0, 0, 0, 0);
+    return;
+}
+
+/* c6os_init() 显式调用这个 hook（不用构造器，见 P0 约束②）。 */
+void c6os_app_init(void) {
+    int id = wasm_task_create("wasm-core", wasm_core_task, 0, 8u, 4096u);
+    if (id < 0) {
+        c6_wasm_exit(2);
+    }
+}

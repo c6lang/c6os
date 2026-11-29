@@ -1,0 +1,181 @@
+#include "c6os/config.h"
+#include "c6os/port.h"
+#include "c6os/tick.h"
+#include "wasm_abi.h"
+#include "wasm_sched.h"
+
+/* wasm 内核骨架导出面。构造器在裸 wasm 里只在首次导出函数调用时执行
+ *（P0 约束②），所以这里不用构造器，JS 显式调用 c6os_init()。
+ *
+ * 调度模型：每个任务函数跑一段后 return（或 yield），控制权回到本循环；
+ * 没有原生栈切换、没有抢占、没有 LxRegs。时间由 kernel/tick.c6 的
+ * os_tick_get()/os_tick_advance() 推进，阻塞任务的 wake tick 到期即就绪。 */
+
+#define WASM_TASK_MAX 8u
+
+static WasmTaskEntry g_entries[WASM_TASK_MAX];
+static void *g_args[WASM_TASK_MAX];
+static u32 g_states[WASM_TASK_MAX];
+static u32 g_wake[WASM_TASK_MAX];
+static u32 g_ids[WASM_TASK_MAX];
+static u32 g_current = 0;          /* 槽号 + 1；0 = 调度循环 */
+static u32 g_last = 0;
+static u32 g_next_id = 1;
+static u32 g_yields = 0;
+
+extern void c6os_app_init(void);
+
+int wasm_task_create(const char *name, WasmTaskEntry entry, void *arg,
+                     u32 prio, u32 stack_size) {
+    u32 i = 0;
+    (void)name;
+    (void)prio;
+    (void)stack_size;
+    while (i < WASM_TASK_MAX) {
+        if (g_states[i] == WASM_TASK_FREE) {
+            g_entries[i] = entry;
+            g_args[i] = arg;
+            g_states[i] = WASM_TASK_READY;
+            g_wake[i] = 0;
+            g_ids[i] = g_next_id;
+            g_next_id = g_next_id + 1u;
+            return (int)g_ids[i];
+        }
+        i = i + 1u;
+    }
+    return -2;
+}
+
+void wasm_task_yield(void) {
+    g_yields = g_yields + 1u;
+    g_current = 0;
+}
+
+void wasm_task_delay(u32 ticks) {
+    u32 i = 0;
+    if (g_current == 0u) {
+        return;
+    }
+    i = g_current - 1u;
+    g_states[i] = WASM_TASK_BLOCKED;
+    g_wake[i] = (u32)os_tick_get() + ticks;
+    g_current = 0;
+}
+
+void wasm_task_exit(void) {
+    if (g_current != 0u) {
+        g_states[g_current - 1u] = WASM_TASK_DEAD;
+        g_current = 0;
+    }
+}
+
+u32 wasm_task_self(void) {
+    return g_current;
+}
+
+u32 wasm_task_count(void) {
+    u32 i = 0;
+    u32 n = 0;
+    while (i < WASM_TASK_MAX) {
+        if (g_states[i] != WASM_TASK_FREE && g_states[i] != WASM_TASK_DEAD) {
+            n = n + 1u;
+        }
+        i = i + 1u;
+    }
+    return n;
+}
+
+u32 wasm_task_state(u32 idx) {
+    if (idx >= WASM_TASK_MAX) {
+        return WASM_TASK_FREE;
+    }
+    return g_states[idx];
+}
+
+static u32 task_pick(void) {
+    u32 k = 0;
+    u32 i = 0;
+    while (k < WASM_TASK_MAX) {
+        i = (g_last + k) % WASM_TASK_MAX;
+        if (g_states[i] == WASM_TASK_READY) {
+            g_last = i + 1u;
+            return i + 1u;
+        }
+        k = k + 1u;
+    }
+    return 0;
+}
+
+static void sched_wake(u32 now) {
+    u32 i = 0;
+    while (i < WASM_TASK_MAX) {
+        if (g_states[i] == WASM_TASK_BLOCKED &&
+            (i32)(now - g_wake[i]) >= 0) {
+            g_states[i] = WASM_TASK_READY;
+        }
+        i = i + 1u;
+    }
+}
+
+void wasm_sched_run(void) {
+    for (;;) {
+        u32 now = (u32)os_tick_get();
+        u32 pick = 0;
+        u32 i = 0;
+        u32 alive = 0;
+
+        sched_wake(now);
+        pick = task_pick();
+        if (pick == 0u) {
+            while (i < WASM_TASK_MAX) {
+                if (g_states[i] != WASM_TASK_FREE &&
+                    g_states[i] != WASM_TASK_DEAD) {
+                    alive = 1u;
+                }
+                i = i + 1u;
+            }
+            if (alive == 0u) {
+                break;
+            }
+            /* 所有任务都在睡：空闲分支推进时间，直到超时唤醒。 */
+            os_tick_advance(1u);
+            continue;
+        }
+        i = pick - 1u;
+        g_current = pick;
+        g_states[i] = WASM_TASK_RUNNING;
+        g_entries[i](g_args[i]);
+        g_current = 0;
+        if (g_states[i] == WASM_TASK_RUNNING) {
+            g_states[i] = WASM_TASK_READY;
+        }
+        if (g_states[i] == WASM_TASK_DEAD) {
+            g_states[i] = WASM_TASK_FREE;
+            g_entries[i] = 0;
+            g_args[i] = 0;
+        }
+    }
+    g_current = 0;
+}
+
+u32 c6os_yield_count(void) {
+    return g_yields;
+}
+
+void c6os_init(void) {
+    port_init();
+    c6os_app_init();
+}
+
+void c6os_tick(void) {
+    os_tick_advance(1u);
+}
+
+i32 c6os_run(void) {
+    wasm_sched_run();
+    return wasm_syscall_exit_code();
+}
+
+u64 c6os_tick_count(void) {
+    return os_tick_get();
+}
