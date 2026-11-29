@@ -1,0 +1,15 @@
+// Minimal bare-@syscall probe: no libc / std runtime dependencies except the
+// compiler-injected entry. Emits uya_syscall3(...) in the C99 output.
+export fn main() i32 {
+    const msg: *byte = "wasm-uya-payload\n";
+    const msg_len: i64 = 17;
+    // Linux x86-64 SYS_write = 1; the number is just an integer to the shim.
+    const r: !i64 = @syscall(1 as i64, 1 as i64, msg as i64, msg_len);
+    const n: i64 = r catch {
+        return 1;
+    };
+    if n != msg_len {
+        return 2;
+    }
+    return 0;
+}
