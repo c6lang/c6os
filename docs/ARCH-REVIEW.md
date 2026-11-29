@@ -13894,3 +13894,26 @@ GDB 读运行时计数器：
 
 下一轮方向：**不要**再单独做 TX bit0 实验；聚焦库 FSM 为什么
 不调用 `ieee80211_send_auth` / `cnx_connect_next_ap`。
+
+### §2826 ★★★★★ 第272轮：g_cnxMgr 全 0（连接管理器未初始化）
+
+GDB halted 读：
+```
+g_cnxMgr@0x3fcd8ef0:  全 0 (前 64 字节全 0)
+g_sta_connected_flag@0x3fcbc529 = 0
+```
+`g_cnxMgr` 是库的连接管理器（FSM 状态、rc 链表、new_bss 都在它里面，
+§9887 注释提到 `*(g_cnxMgr+0xf40)=new_bss`）。**全 0 说明库的连接
+管理器根本没被初始化**——这直接解释了为什么 `connect status 0->0`
+恒定、从不发 AUTH。
+
+对比：IDF 同板 `wifi_init()` 会分配并初始化 cnxMgr。c6LOS 虽然
+`g_ic` 已分配（§1089），但 cnxMgr 可能为 0。
+
+**供 sub-9 的方向**：
+1. 查库里初始化 cnxMgr 的函数（`nm | grep -iE 'cnx_init|cnxMgr.*init|wl_cnx_init'`），
+   反汇编看它何时被调用、c6LOS 是否漏调。
+2. 对比 IDF 初始化顺序：`esp_wifi_init` 内部会建 cnxMgr；c6LOS 的
+   `s3_wifi_bringup` 可能跳过了这一步（直接调 `wifi_init_process`）。
+3. 若找到初始化函数，在 flash 侧补调一次，验证 `g_cnxMgr` 非零 +
+   `m f auth` 是否出现。
