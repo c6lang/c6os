@@ -15093,3 +15093,17 @@ c6LOS 无任何 state 推进日志。差异仍在 AUTH 帧的 ACK/AP 响应环�
 
 剩余是**纯工程量的硬骨头**：实现 IDF 式完整中断上下文（或直装
 `xt_set_interrupt_handler` 等价向量），非简单开关可解。
+
+### §2933 第277轮交叉验证：c6LOS 无 Xtensa 向量表机制
+
+`nm` 对比：
+- IDF ELF：`_xt_interrupt_table@0x3fc97e58`（D）、
+  `xt_set_interrupt_handler@0x4209fe58`（T）均存在。
+- c6LOS ELF：**两者都不存在**，源码也无 `xt_set_interrupt_handler`、
+  `xt_interrupt_table` 定义。
+
+⇒ sub-25 建议的"直装 `xt_set_interrupt_handler` 等价向量"备选需要
+从头实现整套 Xtensa 中断分派（向量表 + 共享 ISR + 上下文保存），
+工程量很大。**更可行的是复用现有 `irq.S:620` 的 IDF 式 spill 机制**
+（整圈 spill + EPC1/PS 保存 + WOE/INTLEVEL 设置），在 `_vec_level1`
+调用库 FIQ 前后做完整上下文保存/恢复。这是 sub-26 的任务重点。
