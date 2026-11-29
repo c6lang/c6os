@@ -14144,3 +14144,23 @@ cnx_connect_next_ap_timeout → ieee80211_timer_process(7,25,0)
 重新构建烧录，验证 `ap found` 的 BSSID 是否变成 dc:d8:7c:5a:7a:46。
 注意：这个开关会让所有 24 字节 zalloc 对象都被写 BSSID，可能有副作用，
 但与 ppq=7 分发（S3_TIMER_MSG_NO_DROP）组合前先单独验证它本身不引入 rst:0xc。
+
+### §2842 修正 §2837：handoff 的 a3=g_ic 不是 g_cnxMgr
+
+反汇编 0x4204b608（handoff helper）开头精确确认：
+```
+4204b60b l32r a4, g_cnxMgr (3fcd8ef0)
+4204b60e l32r a3, g_ic     (3fcd801c)
+4204b624 l32i a4, a3, 116  ← *(g_ic+116), 不是 g_cnxMgr+0x74!
+4204b627 mov  a2, a10      ← a2 来自 cnx_clear_blacklist 返回值
+```
+⇒ §2837 把 a3 误认成 g_cnxMgr，正确是 **g_ic**。修正播种目标分析。
+
+`cnx_find_bss`（0x4204b124 起）关键指令：
+```
+a2=wifi_sta_get_prof_password → l8ui a2,a10,0 → l32i a2,a2,116
+l8ui a2,a6,62  ; a6=g_cnxMgr → 计数=g_cnxMgr+0xf3e
+movi a3,147    ; profile BSSID 偏移
+```
+这些与 sub-9/11 播种的 profile+147 / g_cnxMgr+0xf28 一致但都无效，
+说明 `ap found` 打印用的对象来自另一条链（GDB 断点抓 a2 最直接，sub-12 在做）。

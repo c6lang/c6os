@@ -11881,7 +11881,12 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
          * （真板：同步版本日志变多但仍无 auth 帧、tx 恒 4）。
          * 改成先入我们的环（RTC 0x50001740），由主循环在锁外 drain。 */
         extern int s3_pp_timer_enqueue(u32 msg);
+#ifdef S3_TIMER_MSG_NO_DROP
+        /* 诊断实验：信箱满也同步分发 ppq=7，避免 cnx timer 消息被整条丢弃 */
+        s3_pp_timer_enqueue(data);
+#else
         if (s3_pp_timer_enqueue(data) != 0) { return 0; }
+#endif
         { extern void ieee80211_timer_do_process(void *msg);
           ieee80211_timer_do_process((void *)data); }
         return 0;
