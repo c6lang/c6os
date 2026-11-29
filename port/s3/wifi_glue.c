@@ -4700,7 +4700,15 @@ void s3_wifi_isr_poll(void)
                 }
             }
         }
-        if ((s_fx & 0x3Fu) == 0x20u) {
+        /* §2804 ★★★★★ **门控掉整个 §2774/§2753 RX 环实验。**
+         * 真板第一次异常现场(0x50001900)：cause=0x22(StoreProhibited),
+         * epc1=0x420130ab, excvaddr=0x0f00054b —— 正是本段
+         * `u32 blk8 = *(u32*)0x3FCBBBD4` 读到 rc11GSchedTbl 垃圾
+         * (GDB: 0x3fcbbbd4 = 0x0f00004b)后当指针 q 解引用所致。
+         * 真正的 wDevCtrl 符号每次构建漂移(本构建 0x3fcbbd9c)，
+         * 硬编码永远错。且这些实验(§2766/§2774/§2753)早已被否证，
+         * 直接短路以消除每 ~1 秒一次的致命异常源。 */
+        if (0u && (s_fx & 0x3Fu) == 0x20u) {
             /* §2774 ★ 原先硬编码 0x3FCBBBCC 是**错的**：本构建里那是
              * rc11GSchedTbl(调度表)，读出来全是速率表垃圾。真正的
              * wDevCtrl = 0x3FCBBD40（nm 确认），其 +0/+8 = 0x3fccabf0。 */
