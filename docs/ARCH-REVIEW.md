@@ -13704,3 +13704,22 @@ GDB halted 时刻读：
 IDF `3c3c=0`），确认 c6LOS 的 0x01004020 是"有未处理事件"还是"已处理
 残留"。重点看 `hal_mac_interrupt_get_event` 实际读哪个寄存器、事件位
 0x4020 是否需要显式清除。这可能是 RX 管理帧进不了库的真正卡点。
+
+### §2814 ★★★★ 反汇编确认事件读取路径（第271轮）
+
+当前构建符号（地址会漂移，务必 nm）：
+```
+wDev_ProcessFiq=0x42025b8c  hal_mac_interrupt_get_event=0x42027b88
+hal_mac_interrupt_clr_event=0x42027b98
+```
+`hal_mac_interrupt_get_event`（0x42027b88）反汇编**只有 3 条有效指令**：
+```
+l32r a2, 0x60033C3C ; memw ; l32i.n a2,a2,0 ; retw.n  → return *(u32*)0x60033C3C
+```
+`hal_mac_interrupt_clr_event`（0x42027b98）：`*(u32*)0x60033C40 = a2`。
+
+⇒ §2813 的疑问解答：事件**确实在产生并被库读取**（`0x60033C3C=0x01004020`
+非 0），清除寄存器是 `0x60033C40`（不是 0x60033C3C）。问题不在事件读取，
+而在 `wDev_ProcessFiq` 内部的**分派**：RX 帧没走到 `sta_recv_mgmt`。
+供 sub-6 聚焦：查 `wDev_ProcessFiq` 在拿到非零事件后，
+`lmacProcessRxSucData` 是否被调用、RX 描述符里的帧是否被识别为管理帧。
