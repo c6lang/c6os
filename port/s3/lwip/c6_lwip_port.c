@@ -132,6 +132,25 @@ void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
     g_s3_mgmt_diag[0] = g_s3_mgmt_diag[0] + 1u;
     g_s3_mgmt_diag[2] = (unsigned int)subtype;
     if (subtype == 176 || subtype == 0xb0) { g_s3_mgmt_diag[1] |= 1u; }
+#ifdef S3_BLOCK_AUTH_TX
+    /* §2603 ★★★★★★★★ **干净版判决实验：只拦 AUTH 发送，不改扫描。**
+     *
+     * 用户提问："是不是 RX 依赖 TX 的正确性？"
+     * §197 的"去掉 BSS 播种"版本把**扫描**也一起去掉了（`ap found=0`），
+     * 无法区分"RX 被 TX 阻塞"与"RX 从未上线"。
+     *
+     * 这里保留播种与扫描（RX 正常上线），**只让 AUTH 帧发不出去**：
+     * 库拿不到帧 ⇒ 不会有任何 802.11 发送；
+     * 但扫描流程、RF 调谐、RX 全部照常。
+     *
+     * 判据：RX 环里能否收到信标。
+     *   能收到 ⇒ 确实是"TX 把 RX 拖坏了" ⇒ **用户假设成立**；
+     *   仍为 0 ⇒ RX 自身没工作 ⇒ 假设否证。 */
+    if (subtype == 176 || subtype == 0xb0) {
+        g_s3_mgmt_diag[3] = g_s3_mgmt_diag[3] + 1u;   /* 拦截次数 */
+        return (void *)0;
+    }
+#endif
     if (subtype == 32 || subtype == 0x20) { g_s3_mgmt_diag[1] |= 2u; }
     if (subtype == 160 || subtype == 0xa0) { g_s3_mgmt_diag[1] |= 4u; }
     g_lwip_stage[2]++;                       /* mgmt 帧发送总次数 */

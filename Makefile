@@ -3727,6 +3727,13 @@ LWIP_CF   := -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common \
 ifdef S3_TARGET_BSSID
 LWIP_CF   += -DS3_TARGET_BSSID
 endif
+# §2603 判决实验：`c6_lwip_port.c` 是用 LWIP_CF 编的（不是 S3_CDEFS），
+# 所以这里的开关必须单独加到这个变量上，否则 `#ifdef` 永远不生效。
+# 注意：`S3_BLOCK_AUTH_TX` 是**编译宏**（在 $(S3_CDEFS) 字符串里），
+# 不是 make 变量 ⇒ 必须用 findstring 判断，`ifdef` 恒为假。
+ifneq ($(findstring S3_BLOCK_AUTH_TX,$(S3_CDEFS)),)
+LWIP_CF   += -DS3_BLOCK_AUTH_TX
+endif
 LWIP_SRCS := $(wildcard $(LWIP_SRC)/core/*.c) \
              $(wildcard $(LWIP_SRC)/core/ipv4/*.c) \
              $(wildcard $(LWIP_SRC)/api/*.c) \
