@@ -13841,3 +13841,34 @@ if (q != 6) continue;                       // ← 广播信标在这里被丢�
 
 ⇒ sub-8 实验 A（去 DMAEN_FIX 让 0x60035128 保持 0）基准正确。
 若 A 后 `sta_recv_mgmt>0` 但无 auth，实验 B 加 TX_BIT0_LATE 是合理下一步。
+
+### §2823 第271轮收尾：DMA 闸门清零实验否证（sub-8）
+
+实验 A（去掉 `-DS3_DMAEN_FIX`、保留 `-DS3_DMA_EN_CLR`，让 0x60035128 保持 0）：
+- GDB 确认 `0x60035128=0x00000000`（清零生效）
+- 但 `sta_recv_mgmt`/`m f auth`/`m f assoc`/`GOT_IP`/`status=200` 仍全 0
+- `rst:0xc`=0（无重启）
+⇒ **§2821 的因果链不完整**：清 DMA 闸门是必要但非充分条件。
+库事件处理卡点更深（在 `lmacProcessRxSucData` 内部对 RX 描述符的分派），
+外加 TX bit0=0 的独立问题。实验 B（TX_BIT0_LATE）因 A 未成功未做。
+
+所有实验改动已回退，`/tmp/build-extra.sh` 与固件恢复基线，工作区干净。
+（环境插曲：`/home/winger/c6/tcc/c6` 编译器被外部 cmake 重配置删除，
+已从源码 `make -C /home/winger/c6/tcc c6` 重建，RC=0。）
+
+### §2824 第271轮最终状态与目标交接
+
+**已验证解决**（本轮实质进展）：
+1. 52 次 `rst:0xc` 异常重启根源——硬编码 `0x3FCBBBD4` 野指针——消除，
+   系统首次稳定跑满 55 秒（§2804）。
+2. 扫描计数 0→1（`scan_get_ap_num=1` ×17），库能看到目标 AP（§2812）。
+
+**仍未解决**（关联环节）：
+- `sta_recv_mgmt`/`auth`/`assoc`/`GOT_IP`/`status=200` 全 0。
+- 卡点：RX 帧进不了库的 802.11 层（`lmacProcessRxSucData` 分派），
+  且 `0x60033084` TX bit0=0（`S3_TX_BIT0_LATE` 未启用，MAC 不发射）。
+- 多次子代理攻坚（sub-6/7/8）均 PARTIAL/BLOCKED；无单点可解。
+
+**目标状态**：c6LOS 仍未达成 `GOT_IP` + `status=200` + `<title>腾讯网</title>`。
+**但同板 IDF 参考固件完整成功**（本会话多次复现），证明硬件/AP/凭据/网络
+完全正常，问题 100% 在 c6LOS 端口的 windowed ABI + 闭源库交互深处。
