@@ -14045,3 +14045,41 @@ GDB 单次读 `g_c6os_ticks@0x3fcbd030 = 5191`（ccount=2926051825）。
   可能的解释：绝大多数 active timer（18 个）的 expire 被设成了很大的值
   或已触发后 expire=0 但 active 未清；或 `cnx_connect_next_ap_timeout`
   的 expire 计算有误。供 sub-10 继续查，不要只盯"tick 推进慢"。
+
+### §2835 ★★★★★★★★ 第272轮决定性突破：timer 消息 ppq=7 被信箱丢弃
+
+**Target 1 查明**（sub-10，GDB 硬件断点铁证）：
+`cnx_connect_next_ap_timeout` 回调**确实触发**——`hb *0x4204a0f8` 命中，
+调用栈 `s3_ets_timer_dispatch → s3_timer_sweep → s3_scan_iter`。
+OSI timer 子系统正常（arm=30、fire=23、disp=260万，ms=0 钳到 1 tick 正确）。
+§2833 的"回调饿死"假设**部分错误**：回调在跑，卡点在回调之后。
+
+**真正瓶颈**（wifi_glue.c:11878-11888）：
+```
+cnx_connect_next_ap_timeout → ieee80211_timer_process(7,25,0)
+  → __wrap_pp_post(ppq=7)
+    → if (s3_pp_timer_enqueue(data) != 0) return 0;   ← 单槽信箱满则整条丢弃
+```
+`g_s3_diag[24]` 被 MAC 事件累加器占用（wifi_glue.c:5267），单槽信箱几乎
+总是满 ⇒ id=25 的 timer 消息被丢 ⇒ `ieee80211_timer_do_process` /
+`g_timer_info[25]`(handler 0x4201a234) / `cnx_connect_next_ap_timeout_process`
+从不执行 ⇒ `Try to connect`=0。
+
+**单变量实验**（`S3_TIMER_MSG_NO_DROP`：信箱满也同步分发 ppq=7）：
+- `Try to connect` 0→3、`ap found` 0→3 ⇒ **瓶颈确认解除**
+- 但 `ap found, mac=0:0:0:0:0:0`（BSSID 全零）后异常复位 `rst:0xc`=5
+  （Saved PC 0x4037a1e9 = `_vec_default`），auth/assoc/GOT_IP 仍 0
+- 按"引入 rst:0xc 立即回退"约束已撤销。**监督者复测基线确认**
+  `try=0 apfound=0 auth=0 gotip=0 rst:0xc=0 scan1=17`，工作区干净。
+
+### §2836 下一轮交接（最后卡点）
+
+1. **修零 BSSID 崩溃**：`ap found` 打出全零 BSSID，handoff 用它发 AUTH 时崩。
+   `g_cnxMgr+0xf28` 与 profile BSSID 播种均不足（sub-9 否证）。
+   需反汇编 `0x4204b608` → `cnx_find_bss`（本构建约 0x4204b168），
+   确认实际 RC 表基址/偏移，在**真正被读的那条 RC 记录**里播种
+   `dc:d8:7c:5a:7a:46`。
+2. 然后重新启用 ppq=7 无条件分发（可做成不依赖 `g_s3_diag[24]` 的
+   独立信箱槽，避免与 MAC 事件累加器冲突）。
+3. 验证链：`Try to connect` → `ap found`(正确 BSSID) → `m f auth` →
+   assoc → `GOT_IP` → `status=200` + `<title>腾讯网</title>`。
