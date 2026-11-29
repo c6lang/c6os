@@ -13400,3 +13400,39 @@ OPTIONS0、PHY enable）都已与 IDF 对齐，但混杂回调仍零响应。
 **目标未达成，保持 active。** 若要在本任务内交付，剩余轮次唯一可行路径
 是直接采用 IDF 已验证的 WiFi+HTTPS 路径（`tools/ref/idf_https` 同板
 `status=200`、`title=腾讯网`），而不是继续修 c6LOS 的 PHY。
+
+### §2793 ★★★★★ **第270轮重大发现：52 次 RTC_SW_CPU_RST 才是零帧的直接原因**
+
+抓 55 秒 UART，复位原因统计：
+```
+rst:0x1 (power-on) × 1
+rst:0xc (RTC_SW_CPU_RST) × 52     ← 系统每 ~1 秒软件重启一次！
+```
+每次重启后的日志序列：
+```
+[phy] IDF-CAL inject PARTIAL rc=0 → [wst] after phy_enable=1
+→ W1 bringup → [wifi] init ... → ... 约 1 秒后 → 重启
+```
+⇒ 系统**从未稳定运行超过 1 秒**，当然来不及完成扫描/关联/DHCP/HTTPS。
+之前所有"寄存器对齐仍零帧"的观察，都是在反复重启的噪声上做的，
+**不能证明 RF 死了** —— 这是方法学上的根本修正。
+
+**崩溃现场**（从 `0x50000100` 读出，GDB）：
+```
+magic=0xbad0  exccause=0x1d(LoadStorePIFAddrError)
+excvaddr=0x8200c116  epc1=0x40378e03
+a1=0x8bd945d0  windowbase=9(非4倍数!)  windowstart=0xaaaa
+```
+`Saved PC` 在 `_vec_default+0x2c` 自循环，它往 `0x60008000` 写 -1 后
+`waiti` 死等，最终触发 `RTC_SW_CPU_RST`。
+
+`ctx.S` 的窗口恢复兜底分支（43:）已存在且正确（记录到 `0x50000680`
+并归一化 WS=1/WB=0），但 `0x50000680` 全 0 ⇒ **崩溃不在这条路径**，
+是别处非法写了 windowbase（windowed ABI 与闭源库任务交互的深层问题）。
+
+### §2794 下一轮唯一方向
+
+**停止把"零帧"归因于 RF/PHY。** 现在真正的第一优先级是：
+**让系统不重启**。用 GDB 在 `_vec_default` 入口下断点/读 `exccause` 与
+调用栈，定位谁写坏了 windowbase（9 非 4 倍数）与 WS(0xaaaa)。
+一旦系统能稳定运行 10 秒以上，再重新评估 RX —— 之前的 RF 结论都要作废。
