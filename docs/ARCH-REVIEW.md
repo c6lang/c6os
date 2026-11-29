@@ -14083,3 +14083,22 @@ cnx_connect_next_ap_timeout → ieee80211_timer_process(7,25,0)
    独立信箱槽，避免与 MAC 事件累加器冲突）。
 3. 验证链：`Try to connect` → `ap found`(正确 BSSID) → `m f auth` →
    assoc → `GOT_IP` → `status=200` + `<title>腾讯网</title>`。
+
+### §2837 handoff BSSID 来源链交叉验证（第272轮，供 sub-11）
+
+反汇编 handoff 附近（当前构建 0x4204b611-0x4204b68c，落在
+`cnx_remove_rc` 符号区）：
+```
+4204b624 l32i a4, a3, 116       ; a4 = *(a3+0x74)   ← RC 记录指针来源!
+4204b611 l32i a2, a4, 0         ; a2 = *(a4+0)
+4204b679 l8ui a4, a2, 9         ; 读 a2+4..9 作为 BSSID 字节
+4204b67c l8ui a14,a2, 4
+...
+```
+⇒ **handoff 实际读的 RC 记录指针是 `*(a3+0x74)`（a3 疑为 g_cnxMgr），
+不是 sub-9 播种的 `g_cnxMgr+0xf28`**。这解释了为何之前播种 BSSID
+无效——播错了位置。
+
+**供 sub-11**：确认 a3 是否为 g_cnxMgr；若是，正确的播种目标是
+`*(g_cnxMgr+0x74)` 指向的记录 +4..9，写入 dc:d8:7c:5a:7a:46。
+注意偏移 0x74=116 与 sub-9 试的 0xf28 完全不同。
