@@ -13571,3 +13571,24 @@ WiFi 问题；之前所有"RF 坏了/寄存器不对"的结论建立在每 1 秒
   相关调用点 `wifi_glue.c:8516-8517` 和 `9657-9663`。
 - §2179 注释说历史上 `scannum` 硬编码地址错过 0x74 字节，现已按符号写。
   应确认当前构建写入后 `scan_get_apnum()` 读回一致。
+
+### §2807 ★★★★ GDB 实证：seed 在运行时其实生效了（第271轮）
+
+在稳定运行 55 秒后的 halted 时刻读库内部状态：
+```
+g_ic+0x130(head) = 0x3fcd55e4   g_ic+0x134(tail) = 0x3fcd55e4  ← 链表非空!
+scannum@0x3fcd86d2 = 1          ← scan_get_apnum() 应返回 1!
+g_ic+0x1e9 = 0x02               ← >=2 门槛满足, esp_wifi_scan_get_ap_num 走 scan_get_apnum
+seed 记录 @0x3fcd55e4: BSSID dc:d8:7c:5a:7a:46 ✓  SSID weforpay.com ✓
+                       ch=6(+43) ✓  RSSI=0xc8(-56)(+45) ✓
+```
+`scan_get_apnum()` 反汇编确认只是 `return *(u16*)scannum`（0x420331d0）。
+
+⇒ **矛盾**：UART 打印 `[wifi] scan_get_ap_num=0 num=0` 发生在**更早的启动阶段**
+（那时 seed 尚未生效或刚被库清空），但**运行时此刻 seed 已生效、链表完整、
+scannum=1**。这是典型的**时序错位**：打印/关联决策发生在 seed 生效之前，
+或库在扫描完成后清空链表、之后 seed 又补回。
+
+**下一步方向**（供 sub-5）：把"检查 scan_get_ap_num 并据此决定是否 connect"
+的时机，挪到 seed 生效之后；或在 connect 前再 `s3_seed_bss_list()` 一次
+并立即读回验证。注意不要在库清空链表的窗口里做决策。
