@@ -13917,3 +13917,31 @@ g_sta_connected_flag@0x3fcbc529 = 0
    `s3_wifi_bringup` 可能跳过了这一步（直接调 `wifi_init_process`）。
 3. 若找到初始化函数，在 flash 侧补调一次，验证 `g_cnxMgr` 非零 +
    `m f auth` 是否出现。
+
+### §2827 ★★★★★ 第272轮：esp_wifi_connect_internal 的精确 early-return 条件
+
+反汇编 `esp_wifi_connect_internal`@0x420465cc（当前构建）：
+```
+420465d2 call8 wifi_init_completed
+420465d8 beqz a10, 0x42046610        ← init 未完成 → early return
+420465da l32r a2, g_ic ; addmi a2,a2,0x100 ; l8ui a8,a2,233
+                                        ; ⇒ a8 = *(g_ic+0x1E9)
+420465e6 bltui a8, 2, 0x42046610     ← ★ 状态字节 <2 → early return!
+420465e9 callx8 osi_malloc(24)        ; 分配 msg
+420465fb beqz a10, 0x42046610        ; 分配失败 → return
+420465fd msg.fn = wifi_connect_process; msg.type=3
+4204660b call8 ieee80211_ioctl        ; ← 真正下发 connect
+```
+⇒ **connect 真正下发的硬门槛是 `*(g_ic+0x1E9) >= 2`**。
+§2807 在 55 秒后的运行时读到该字节=0x02（满足），但 §2811 日志显示
+connect 在 L182（扫描/seed 之前）发生——**那时的 0x1E9 极可能 <2，
+connect 被 early return 掉**。这就是"connect status 0->0 且从不发 AUTH"
+的直接机制。
+
+**供 sub-9**：验证 connect 时刻的 `g_ic+0x1E9` 值。若 <2，
+修法是**在 connect 之前先把该状态字节置 2**（sub-5 的 §2812 已在
+扫描尾部 i≥45 补过，但那发生在 L1215 之后，太晚）。需要在
+`esp_wifi_connect_internal` 被调用前（L182 之前）补状态字节。
+
+结合 §2826（g_cnxMgr 全 0）：两者可能同源——wifi_init 阶段状态机
+没走完，导致 0x1E9<2 且 cnxMgr 未分配。
