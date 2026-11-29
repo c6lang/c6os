@@ -15261,3 +15261,11 @@ wdevProcessRxSucDataAll。三组实测：
 **目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。`goal-1` 保持 active。
 同板 IDF 完整成功，硬件/AP/凭据正常。
 **完整根因链**：软件层全穷尽否证 + PHY 参数全对齐 + TX-done=Collision/ShortRetryFail + AP 不 ACK ⇒ 需空口抓包定位物理原因，或重新审视架构。
+
+### §2968 第279轮交叉验证：TXQ 静默丢弃位图地址
+
+静态确认 `S3_TXQ_MASK`（未启用）写的位图字节地址：
+`a8 = *(u32*)0x3fcef93c; a8 = *a8; *(u8*)(a8+49) = 0xFF`
+——注释 §2080 强调"只解两层"，之前多解一层写进无关结构致 §2078 崩溃。
+当前 build 里 `S3_TXQ_MASK` 未启用，`S3_ALLOW_ALL_Q`(9701)、
+`S3_QEN_MATCH`(10483) 在不同代码位置，是否触及同一字节待 sub-31 验证。
