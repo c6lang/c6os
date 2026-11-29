@@ -15150,3 +15150,29 @@ RX 帧进入（62 条 `[rxd]`）——**事件通路打通**！但 18~40× `rst:
   即 IDF 式整圈 spill 的完整实现，可复用。
 - Makefile 修复（bfd10ac）仍正确：现在 `irq.S` 能收到 `S3_CDEFS`，
   若实验往 .S 里加 `#ifdef S3_xxx` 就会真正生效。
+
+### §2943-§2947 第277轮 sub-27：Makefile修复验证成功，局部spill否证
+
+**前提验证成功**：加无害探针 `-DS3_ASM_PROBE` 后，编译命令确认
+`-DS3_ASM_PROBE` 真正进入 irq.S，`nm` 出现 `s3_asm_probe_ok@0x4037a3b8`
+⇒ Makefile `bfd10ac` 修复生效，汇编开关现在真的可用。
+
+**局部 spill 实验**（`-DS3_ISR_SPILL -DS3_ISR_DISPATCH_WIFI`，只在 WiFi
+挂起时调 FIQ 前做整圈 spill，用空闲帧槽 80/84/88/92 保存 WS/WB/PS/EPC1）：
+`rst:0xc=57`、无 cone0、无 RX、无 assoc/GOT_IP，比基线更差。
+GDB 故障记录 `0x500018C0 = 50000e00 00000001 4037b252 00060010 00000004 00004015 0000bad2`：
+`0xBAD2` = `_vec_level1` 坏 SP 陷阱标记，**进中断前 sp 已是
+0x50000e00（外设地址而非 DRAM）**；Saved PC=0x4037b252、PS=0x60010、
+WB=4、WS=0x4015。⇒ 库 FIQ 的 windowed 深调用链把物理 a1 踩坏，
+单纯 spill 未能保护帧指针（与 sub-25 一致）。
+
+**结论**：局部 spill 方向实测否证。剩余方向：
+- 在 ISR 入口就切换**独立系统栈**，并在整条库 FIQ 调用链期间用
+  `g_ctx_tmp_sp` 锁住帧指针（全局藏匿须覆盖 call8 链，而非仅 spill 块）；
+- 或实现 IDF 式完整 `_xt_context_save` + 向量表（工程量大）。
+
+已恢复基线（`rst:c=0 tx=9 scan1=17`，工作区干净），Makefile 修复保留。
+
+### §2948 第277轮最终状态
+**目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
+`goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
