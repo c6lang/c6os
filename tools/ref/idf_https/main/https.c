@@ -107,6 +107,26 @@ static void snap_dump(const char *tag, const char *when, const unsigned int *v)
 /* §2682 与 c6LOS 端口**完全相同**的"抓有效缓冲区"逻辑。 */
 unsigned char g_idf_buf[216];
 static volatile unsigned bp_addr, bp_len, bp_n;
+/* §2697 ★★★★★ IDF 侧：周期性采样 RX DMA 相关寄存器，
+ * 重点是 0x6003308C（RX 当前描述符指针）会不会变成 0。 */
+volatile unsigned g_idf_stat[8];
+static void rxstat_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        unsigned nx = *(volatile unsigned int *)(void *)0x6003308Cu;
+        unsigned hb = *(volatile unsigned int *)(void *)0x60033088u;
+        unsigned dm = *(volatile unsigned int *)(void *)0x60035128u;
+        g_idf_stat[0]++;                 /* 采样次数 */
+        if (nx == 0u) { g_idf_stat[1]++; }
+        else          { g_idf_stat[2]++; }
+        g_idf_stat[3] = nx;              /* 最近值 */
+        g_idf_stat[4] = hb & 0xFFFFFu;   /* 环基址低 20 位 */
+        g_idf_stat[5] = dm;              /* hal_mac_is_dma_enable 读的寄存器 */
+        vTaskDelay(1);
+    }
+}
+
 static void rxbuf_grab(void)
 {
     unsigned hb = *(volatile unsigned int *)(void *)0x60033088u;
@@ -263,6 +283,8 @@ static void ev_sampler(void *arg)
 
 void app_main(void)
 {
+    xTaskCreate(rxstat_task, "rxstat", 3072, NULL, 5, NULL);
+
     esp_err_t r = nvs_flash_init();
     EventBits_t b;
 

@@ -2703,6 +2703,7 @@ volatile u32 g_s3_ev_clr40    = 0u;         /* §2549: 写 0x60033C40 清事件�
 volatile u32 g_s3_qput        = 0u;         /* §2551: 队列投递次数 */
 volatile u32 g_s3_qget        = 0u;         /* §2551: 队列消费次数 */
 volatile u32 g_s3_late_n      = 0u;         /* §2554: 来自 AP 的 AUTH 帧数 */
+volatile u32 g_s3_rxst[6];  /* §2698 */
 volatile u32 g_s3_late_desc   = 0u;         /* §2554: 遍历到的描述符数 */
 volatile u32 g_s3_late_auth   = 0u;         /* §2554: 结构合法的 AUTH 应答数 */
 volatile u32 g_s3_late_head   = 0u;         /* §2554: 遍历时的链头 */
@@ -4726,10 +4727,52 @@ void s3_wifi_isr_poll(void)
          * 已回退（避免把 MAC DMA 状态改坏）。 */
         /* §1763 ★ 先保证 RX DMA 有当前描述符：真板读到 `rxdscrnext=0`
          * ⇒ DMA 即使收到帧也写不进内存（没有 RX_SUCCESS 事件）。 */
+#ifdef S3_DMAEN_FIX
+        /* §2699 ★★★★★★★★★★★★★★★★ **核心修复**：
+         *
+         * 与 IDF 逐位同相位对比发现：
+         *   IDF   : 0x60035128 = 0x001FE000
+         *   c6LOS : 0x60035128 = 0x00000000     ← 错！
+         *
+         * 而库里 `wDev_ProcessFiq` 的第一条就是
+         *     callx8 hal_mac_is_dma_enable     ; 读 0x60035128
+         *     bnez   a10, +0x20
+         * 端口此前把这条解释成"非零就跳过 MAC 事件"（§1760），
+         * 方向反了：a10 非零才是**正常路径**。
+         * 结果我们一直让它走"跳过"分支 ⇒ MAC 事件恒 0 ⇒ RX 帧
+         * 永远进不了 802.11 层（这才是 `ev=0` 的真正原因）。
+         *
+         * 每次泵都把它补回 IDF 的工作值。 */
+        {
+            static u32 s_dmfix = 0u;
+            if (*(volatile u32 *)(void *)0x60035128u != 0x001FE000u) {
+                *(volatile u32 *)(void *)0x60035128u = 0x001FE000u;
+                s_dmfix = s_dmfix + 1u;
+            }
+        }
+#endif
+#ifdef S3_RX_STAT
+        /* §2698 ★★★★★ **与 IDF 完全同构的分布统计**：不补写，只观察。 */
+        {
+            static u32 s_st = 0u;
+            s_st = s_st + 1u;
+            if ((s_st & 0x1Fu) == 0u) {
+                extern volatile u32 g_s3_rxst[6];
+                u32 nxv = *rxn;
+                g_s3_rxst[0] = g_s3_rxst[0] + 1u;
+                if (nxv == 0u) { g_s3_rxst[1] = g_s3_rxst[1] + 1u; }
+                else           { g_s3_rxst[2] = g_s3_rxst[2] + 1u; }
+                g_s3_rxst[3] = nxv;
+                g_s3_rxst[4] = rxbase & 0xFFFFFu;
+                g_s3_rxst[5] = *(volatile u32 *)(void *)0x60035128u;
+            }
+        }
+#else
         if (*rxn == 0u && rxbase != 0u) {
             *rxn = rxbase;
             g_s3_diag[23] = g_s3_diag[23] + 1u;
         }
+#endif
         g_s3_diag[26] = *rxn;
 
         if (ev != 0u) {
