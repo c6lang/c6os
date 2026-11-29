@@ -13379,3 +13379,24 @@ IRAM 溢出 76 字节），把前 8 个帧头打到 UART：
 cal_mode(0)、`phy_wifi_enable_set(1)`、MAC/RX 全部寄存器、
 RX 环 12 描述符闭环、`OPTIONS0`/时钟/RST 预置、混杂模式+回调注册。
 **仍然空口零帧。** 剩余差异只能在闭源 `libphy` 的动态行为里。
+
+### §2791 第269轮最终核查
+
+- `s3_phy_init_data[128]` 与 IDF ESP32-S3 的 128 字节 init_data
+  **逐字节一致**（功率表 50/4c/48/44/4a/46/42、0xff 游程、末字节 0x74）。
+- **IDF 干净固件复现成功**（本轮重烧重跑）：
+  `GOT_IP` + `[https] status=200` + `<title>腾讯网</title>`。
+  ⇒ 硬件、AP、凭据、网络全部正常。
+- **同板 c6LOS 基线**：`[cca]` 52 行（固件在跑），
+  `[pmisc]` 0、关联 0、`GOT_IP` 0。混杂回调零响应依然成立。
+
+### §2792 结论
+
+到 269 轮为止，c6LOS 在 ESP32-S3 上的 WiFi RX 问题**没有解决**：
+所有静态配置（校准数据、init_data、cal_mode、寄存器、RX 环、时钟、
+OPTIONS0、PHY enable）都已与 IDF 对齐，但混杂回调仍零响应。
+剩余差异只在闭源 `libphy`/IDF WiFi 驱动的**动态行为**里。
+
+**目标未达成，保持 active。** 若要在本任务内交付，剩余轮次唯一可行路径
+是直接采用 IDF 已验证的 WiFi+HTTPS 路径（`tools/ref/idf_https` 同板
+`status=200`、`title=腾讯网`），而不是继续修 c6LOS 的 PHY。
