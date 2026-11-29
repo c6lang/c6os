@@ -14206,3 +14206,44 @@ depc=0x40379d58 (s3_trap 入口)
 - 无 `GOT_IP` / `status=200` / `<title>腾讯网</title>`。
 
 **目标未达成，保持 active。** 同板 IDF 参考固件完整成功，硬件/AP/凭据正常。
+
+### §2847 ★★★★★★★★★★ 第272轮范式转换：BSSID 本来就是正确的！
+
+sub-13 用 GDB 硬件断点（在当前打印点 `hb *0x4204b679`，注意地址漂移）
+**命中**并抓到铁证：
+```
+a2 = 0x3fcd4874    ← 传给 cnx_remove_rc/handoff 的 BSS 记录
+                     (s3_rc_rec() 经 osi_malloc(0x3c8) 分配,
+                      = g_wifi_heap_mem+52896)
+x/16bx a2 = 74 48 cd 3f | dc d8 7c 5a 7a 46 00 00 ...
+            ↑+0..3 自指针   ↑+4..9 = dc:d8:7c:5a:7a:46  ★★★ 正确!
+bt: #0 0x4204b679 → #1 cnx_connect_next_ap_timeout_process(0x4204b96e)
+    → #2 0x4201a25f → #3 ieee80211_timer_do_process → #4 __wrap_pp_post
+    → #5 ieee80211_timer_process
+a4 = 0 (是标志位，不是对象指针) ⇒ §2837 把 a4 当对象是误导，已作废。
+```
+
+**范式转换结论**：
+- **BSSID 从来不缺**：`s3_rc_rec()` 的记录里 `dc:d8:7c:5a:7a:46` 已就位。
+- 之前所有"播种 BSSID"（g_cnxMgr+0xf28 / profile+147 / 24字节 zalloc /
+  S3_NODE_BSSID）的实验方向**全部是错的**，理应无效（都已否证）。
+- 自由运行时 `ap found, mac=0:0:0:0:0:0` + 崩溃，而 **GDB 减速时 BSSID 正确**
+  ⇒ 这是**时序竞态**：记录在 `cnx_connect_next_ap_timeout_process` →
+  `cnx_remove_rc` 传递途中被提前 free/zero，或被另一条 `cnx_find_bss` 路径
+  换成了清零记录。
+
+### §2848 下一步（唯一正确方向）
+
+**不要再播种 BSSID。** 正确修复是：
+保护 `s3_rc_rec()` 的记录指针，让它安全穿过
+`cnx_connect_next_ap_timeout_process` → `cnx_remove_rc`，防止在打印/发 AUTH
+之前被 free/清零。具体：
+1. 找到谁在 free/zero 这条记录（可能是 `cnx_clear_blacklist` /
+   `cnx_find_bss` 的另一分支，或 OSI free 槽）。
+2. 在 flash 侧对该记录做一份**持久副本**或延迟释放，使 handoff 全程读到
+   正确的 `dc:d8:7c:5a:7a:46`。
+3. 配合 ppq=7 分发（S3_TIMER_MSG_NO_DROP）验证：
+   `ap found` 正确 BSSID + `m f auth`>0 + `rst:0xc`=0。
+
+监督者确认环境已恢复：工作区干净、无实验 flag、无残留 gdb/openocd 进程、
+板子 `rst:0x7=0 rst:0xc=0 scan1=17`（2000 行），证据可信。
