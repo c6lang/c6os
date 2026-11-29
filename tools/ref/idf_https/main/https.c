@@ -104,6 +104,36 @@ static void snap_dump(const char *tag, const char *when, const unsigned int *v)
  * 若 IDF 上 owner 会翻转、长度会变化 ⇒ 我们的测量方法是对的，
  *   c6LOS 上"owner 恒为 1、零帧"就是**真的收不到**；
  * 若 IDF 上也恒为 1 ⇒ 测量方法错了，之前所有"收不到"的结论都要推翻。 */
+/* §2682 与 c6LOS 端口**完全相同**的"抓有效缓冲区"逻辑。 */
+unsigned char g_idf_buf[216];
+static volatile unsigned bp_addr, bp_len, bp_n;
+static void rxbuf_grab(void)
+{
+    unsigned hb = *(volatile unsigned int *)(void *)0x60033088u;
+    unsigned dd = 0x3FC00000u | (hb & 0xFFFFFu);
+    int i;
+    for (i = 0; i < 8; i++) {
+        volatile unsigned *d;
+        unsigned c, b, n, l;
+        if (dd < 0x3fc88000u || dd >= 0x3fcf0000u) { break; }
+        d = (volatile unsigned *)(void *)dd;
+        c = d[0]; b = d[1]; n = d[2];
+        l = (c >> 12) & 0xFFFu;
+        if (l > 40u && l < 1600u && b >= 0x3fc88000u && b < 0x3fcf0000u) {
+            bp_addr = b; bp_len = l; bp_n++;
+            /* 把前 216 字节抄到静态数组，供外部读取 */
+            {
+                volatile unsigned char *sp = (volatile unsigned char *)b;
+                int k;
+                for (k = 0; k < 216; k++) { g_idf_buf[k] = sp[k]; }
+            }
+            return;
+        }
+        if (n == dd || n == 0u) { break; }
+        dd = n;
+    }
+}
+
 static void rxdesc_dump(const char *tag)
 {
     unsigned head = *(volatile unsigned int *)(void *)0x60033088u;
@@ -151,6 +181,7 @@ static void h(void *arg, esp_event_base_t base, int32_t id, void *data)
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         printf("[w] GOT_IP " IPSTR " gw " IPSTR "\n", IP2STR(&e->ip_info.ip), IP2STR(&e->ip_info.gw));
         rxdesc_dump("GOT_IP(已关联)");
+        rxbuf_grab();
         xEventGroupSetBits(s_eg, GOT_IP);
     }
 }
