@@ -15302,3 +15302,31 @@ MAC/信道/PHY 参数/TXQ 门）与物理参数层（速率/PLCP/时序/功率�
 **剩余堵点**：闭源 PHY 段「LMAC→PPDU 上射频」与 IDF 的差异，
 需 IDF 对照/射频侧观测（空口抓包/SDR）才能进一步定位——超出当前
 软件工具集。此问题已收敛到闭源库/PHY 交互的最深一层。
+
+### §2976-§2981 ★★★★★★★★★★ 第279轮 sub-32：PHY 数据零差异但调用链有具体缺失
+
+**数据层完全排除**：PHY init data(128B)、cal_data(1904B) 在源码、
+c6 ELF、IDF ELF/NVS dump 间逐字节 **0 差异**。TX 故障不来自 PHY 字节。
+
+**调用链三处具体差异**：
+1. **`phy_init_param_set(1)` 从未调用**（最实质）：IDF
+   `esp_phy_load_cal_and_init`@0x42012048 在 calloc 前调用它（S3
+   `SOC_PHY_COMBO_MODULE=1`，param=1=combo module）；c6LOS ELF 有符号
+   @0x42052204 但**零调用者**。
+2. **`phy_track_pll_init`/`phy_track_pll` 缺失**：IDF 首校准后调 init、
+   每次 enable 调 track（CONFIG_ESP_PHY_DISABLE_PLL_TRACK 未设）；
+   c6LOS ELF/libphy_win.a 均无此符号（只在 IDF libesp_phy.a）。
+3. MAC 偏移 bug：`win_island.c:199` `c[i]=mac[i]` 应为 `c[4+i]=mac[i]`
+   （IDF 结构 version[4]@0x00、mac[6]@0x04）；S3_USE_IDF_CAL 路径
+   整份覆盖 1904B 所以现网无害，fallback 会踩坏 version 头。
+4. 构建不可复现：`S3_USE_IDF_CAL` 只在 win_island.c:761 的 #ifdef，
+   Makefile 无；当前靠临时 S3_CDEFS 传入，直接 make 会退回全零
+   g_phy_cal + S3_PHY_CAL_MODE=2(FULL)。Makefile:3860 注释说默认
+   PARTIAL(0) 但代码 #define 2。
+
+### §2982 下一轮最高优先级实验
+1. 在 `register_chipv7_phy` 前补 `phy_init_param_set(1)`（符号已在
+   libphy_win.a，可直接链入）——最易验证；
+2. 固化 `-DS3_USE_IDF_CAL` 到 Makefile:3352 WIFI_CDEFS；
+3. 修 `c[4+i]=mac[i]`；
+4. 评估移植 `phy_track_pll*`（非一行，最后）。
