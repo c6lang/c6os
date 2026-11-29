@@ -9490,3 +9490,71 @@ c6LOS = 0x7F83FA8F
 3. **某个只读状态位反映的"未达到的状态"**（如 `0x60008098`）。
 
 **⇒ 三条都超出当前可观测范围。**
+
+### 187. ★★★★★★★ 子 agent 6 审计：射频通路上「IDF 执行而 c6LOS 不执行」的函数集合 = **空**（§2591）
+
+#### 187.1 它先纠正了三个错误前提
+
+| 前提 | 实测 |
+|---|---|
+| `phy_param_track_tot` 从未被调用 | ❌ **反了**，c6LOS 明确调了（`win_island.c:652`） |
+| `phy_track_pll*` 没调，可能是根因 | ❌ c6LOS 里**根本没链接**这两个符号；而 IDF 里它俩的真实作用就是"立刻调一次 `phy_param_track_tot`"，c6LOS 已用等价的一行替代 |
+| `phy_digital_regs_load/store` 没调 | ❌ 它们是 **deep-sleep 保存/恢复的 memcpy 包装**，**首次标定路径根本不执行** |
+
+#### 187.2 `register_chipv7_phy()` 的内部链**全部执行**
+
+逐条核对（c6LOS `0x420524bc`，含跳转目标）：
+
+`get_chip_version` → `pwr_limit_force` → `phy_get_romfunc_addr`
+→ `rom_phy_dis_hw_set_freq` → `rom_i2c_master_reset`
+→ `register_chipv7_phy_init_param`（首次）→ `phy_rfcal_data_check`
+→ **`rf_init()`** → **`bb_init()`** → `get_temp_init`
+→ `rf_cal_data_backup` → `chip_v7_set_chan_offset`
+→ **`rom_phy_bbpll_cal(0)`** → `0x6001CD0C = 23`
+→ `rom_i2c_readReg(99,1)` → `phy_param[229]=1`
+→ **`rom_phy_en_hw_set_freq()`**
+
+**其中 `rf_init` 是唯一的"射频前端上电"点：**
+`bias_reg_set(1)`（PHY 内部 I2C reg 106 的 ~106 个子写）
+→ `rom_open_i2c_xpd`（**RF XPD 上电**）→ `rom_i2cmst_reg_init`
+→ `rom_fe_reg_init` → `rom_pbus_*`。
+
+**`bb_init` 里 RX 相关的也都跑了：**
+`phy_rx_table_init`、`rfrx_sat_rst`、`phy_check_rx_sat`、
+**`set_rx_gain_table(0x985,0)`**、`rom_phy_reg_init`、`rx_11b_opt(1)`、`rom_disable_agc`。
+
+#### 187.3 反向证据
+
+**`phy_wakeup_init` 在 IDF 镜像里 0 个调用者，在 c6LOS 里反而被调用**
+⇒ c6LOS 的执行面比 IDF **只多不少**。
+
+**⇒ "少调了某个 PHY 函数"这条线，到此**可以判定关闭**。**
+
+#### 187.4 它给出的新假设 H（唯一剩下的、无法用数字寄存器证伪的一环）
+
+> **`rf_init()` 里那 106 个 PHY 内部 I2C（regi2c）写，在 c6LOS 上可能没有真正落地。**
+
+**理由：**
+
+1. 射频通路上 IDF 执行的函数 c6LOS 全执行 ——
+   **唯一无法用 APB 寄存器证伪的**就是 PHY 内部 I2C 的模拟配置；
+2. 这些写**不落在 `0x6003xxxx` 数字寄存器空间**，
+   写失败时 `0x60026014` / `0x60033000` / 全部同锚点寄存器**依旧正确**
+   —— 与"数字侧全对、零帧"的观测完全吻合；
+3. **`rom_open_i2c_xpd`（RF XPD 上电）整条路径只出现一次**，
+   之后 `phy_wakeup_init()` 只重写频率、**不会重新上电**
+   ⇒ 只要那一次没落地，整场运行都救不回来。
+
+#### 187.5 判决性实验（下一次应该做的）
+
+**扫描前再调一次 `rf_init()`**（只重跑模拟配置，不动数字表/BBPLL/信道管理）：
+
+| 组 | 改动 | 判据（64 描述符环里的信标数） | 结论 |
+|---|---|---|---|
+| A（现状） | 无 | 0 | 基线 |
+| B | 扫描前补一次 `rf_init()` | **> 0** | **H 成立，根因锁定"模拟侧未配置"** |
+| B | 同上 | 仍 0 | H 否决 |
+
+**⇒ 本轮尝试实施这个实验时，因为把代码块误插到文件作用域（而非函数体内）
+导致编译失败，已回退。下一次应按 `s3_wifi_isr_poll` 函数体内的
+`#ifdef S3_LATE_WALK` 处插入。**
