@@ -2,6 +2,7 @@
  * 目的：①证明这块板/这套 AP 能拿到页面（真板基准）；
  *      ②拿到 DNS/TLS/HTTP 的正确行为，作为 c6LOS 端口对照。 */
 #include <string.h>
+#include "esp_rom_regi2c.h"
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -91,6 +92,19 @@ static void snap_dump(const char *tag, const char *when, const unsigned int *v)
         if (i + 3 < SNAP_N) {
             unsigned int a3 = s_snap_addr[i + 3] & 0xfffffu;
             printf(" %05x=%08x", a3, v[i + 3]);
+        }
+        printf("\n");
+    }
+}
+
+/* ★ §2620 读 PHY 内部 I2C（regi2c）—— 唯一能触及模拟侧的手段 */
+static void regi2c_dump(void)
+{
+    static const unsigned char blk[6] = { 0x63, 0x66, 0x06, 0x00, 0x60, 0x05 };
+    for (int b = 0; b < 6; b++) {
+        printf("[r2c] blk=%02x:", (unsigned)blk[b]);
+        for (int r = 0; r < 16; r++) {
+            printf(" %02x", (unsigned)esp_rom_regi2c_read(blk[b], 0, (uint8_t)r));
         }
         printf("\n");
     }
@@ -234,6 +248,7 @@ void app_main(void)
      * 这里只等它出现后再打印，避免在事件任务栈上做 printf。 */
     xEventGroupWaitBits(s_eg, EV_SNAP_B, pdFALSE, pdFALSE, pdMS_TO_TICKS(2000));
     snap_dump("B", "STA_START entry, before esp_wifi_connect()", s_snapB);
+    regi2c_dump();
 
     b = xEventGroupWaitBits(s_eg, GOT_IP | FAILED, pdFALSE, pdFALSE, pdMS_TO_TICKS(30000));
     if ((b & GOT_IP) == 0) { printf("[w] 关联/取 IP 失败\n"); return; }

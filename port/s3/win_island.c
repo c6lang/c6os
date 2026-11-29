@@ -388,6 +388,43 @@ void s3_rtc98_set(void)
 }
 #endif
 
+#ifdef S3_R2C_FIX
+/* §2621 ★★★★★★★★★ **把 PHY 内部 I2C（block 0x63）的 3 个寄存器对齐到 IDF 的值。**
+ *
+ * IDF（同板、能正常关联）与 c6LOS 的 regi2c 实测对比：
+ *   blk 0x63: IDF = 17 f3 00 31 91 11 ...
+ *             c6LOS = 17 f3 00 30 BB BB ...
+ *   blk 0x66: 两边完全一致
+ *
+ * ⇒ **差异就在 block 0x63 的 reg 3/4/5**，这正是 PHY 的模拟配置区。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_r2c_fix(void)
+{
+    extern void rom_i2c_writeReg(unsigned char, unsigned char, unsigned char, unsigned char);
+    rom_i2c_writeReg(0x63u, 0u, 3u, 0x31u);
+    rom_i2c_writeReg(0x63u, 0u, 4u, 0x91u);
+    rom_i2c_writeReg(0x63u, 0u, 5u, 0x11u);
+}
+#endif
+
+#ifdef S3_REGI2C_SNAP
+/* §2620 ★★★★★★★★ **读 PHY 内部 I2C（regi2c）寄存器** —— 唯一能触及模拟侧的手段。
+ * 签名: uint8_t rom_i2c_readReg(uint8_t block, uint8_t host_id, uint8_t reg_add) */
+__attribute__((section(".flash.text"), noinline))
+void s3_regi2c_snap(void)
+{
+    extern volatile u32 g_s3_r2c[6][16];
+    extern unsigned char rom_i2c_readReg(unsigned char, unsigned char, unsigned char);
+    static const unsigned char blk[6] = { 0x63u, 0x66u, 0x06u, 0x00u, 0x60u, 0x05u };
+    u32 b, r;
+    for (b = 0u; b < 6u; b++) {
+        for (r = 0u; r < 16u; r++) {
+            g_s3_r2c[b][r] = (u32)rom_i2c_readReg(blk[b], 0u, (unsigned char)r);
+        }
+    }
+}
+#endif
+
 #ifdef S3_SNAP_PHY
 /* §2586 ★★★★★ **在 `register_chipv7_phy()` 返回点做寄存器快照。**
  *
@@ -406,6 +443,12 @@ void s3_snap_phy(void)
     u32 i;
     for (i = 0u; i < 9u; i++) { g_s3_snap_a[i] = a[i]; }
     for (i = 0u; i < 9u; i++) { g_s3_snap_b[i] = b[i]; }
+#ifdef S3_R2C_FIX
+    { extern void s3_r2c_fix(void); s3_r2c_fix(); }
+#endif
+#ifdef S3_REGI2C_SNAP
+    { extern void s3_regi2c_snap(void); s3_regi2c_snap(); }
+#endif
 }
 #endif
 

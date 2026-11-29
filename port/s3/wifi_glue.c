@@ -2718,6 +2718,7 @@ volatile u32 g_s3_rssi_c6     = 0u;          /* §2583: ch6 的 RSSI */
 volatile u32 g_s3_rssi_c13    = 0u;          /* §2583: ch13 的 RSSI */
 volatile u32 g_s3_snap_a[9]   = {0u,0u,0u,0u,0u,0u,0u,0u,0u}; /* §2586: SYSCON 快照 */
 volatile u32 g_s3_phy_path   = 0u;          /* §2608: 1=register 2=wakeup */
+volatile u32 g_s3_r2c[6][16];                       /* §2620 */
 volatile u32 g_s3_ring[32][4];                      /* §2613 */
 volatile u32 g_s3_ring_i = 0u;                         /* §2613 */
 volatile u32 g_s3_ring_go = 0u;                        /* §2613 */
