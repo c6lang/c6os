@@ -14781,3 +14781,46 @@ GDB 对照（稳定态）：c6LOS `3080=10000000 3084=80000000
 `goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
 剩余卡点集中在 PP 层消费 RX/TX-done 的 windowed ABI 交互，
 简单开关/掩码/单次放行均已否证。
+
+### §2891-§2895 ★★★★★★★★★★ 第275轮子代理 sub-20：JTAG 抓到决定性冻结点
+
+**核心突破**：放行 ppq=23（TX-done）后用 JTAG halt 抓到：
+```
+PC = 0x42024650  (j self 自旋 @ rcReachRetryLimit+0x34c)
+调用栈：
+  #0 rcReachRetryLimit+128
+  #1 lmacProcessShortRetryFail
+  #2 lmacProcessCollision
+  #3 lmacProcessTxError
+  #4 lmacProcessTxComplete @0x40382f54
+  #5 ppTask @0x40382200
+```
+符号实证：`rcReachRetryLimit@0x42024304`、`lmacProcessShortRetryFail@0x4202291c`、
+`lmacProcessCollision@0x42022ccc`、`lmacProcessTxError@0x42022fcc`。
+对照 IDF ELF 同位置也有 `j self` —— 这是**官方库的 TX 重传耗尽
+retry-limit 断言自旋**，不是随机崩溃。
+
+**关键修正**：
+- 只放行一次 ppq=25（RX-done）→ **不冻结**，日志 1749 行、
+  `cone0=126 tx=9 rst:c=0`，但无 assoc/GOT_IP。§2887 的"单次放行
+  ppq25 冻结"结论被推翻——真正导致冻结的是 ppq=23（TX-done）。
+- 只放行一次 ppq=23 → 每次 `rst:0xc`（TX-done 错误状态触发断言）。
+- 把断言自旋改 `retw.n` 跳过 → `rst:0xc=35`、仍无 GOT_IP（跳过无效）。
+
+**排除项**：全局状态全部有效（`wDevCtrl_ptr=0x3fcbbe7c`、
+`pp_ctx/pp_wdev_funcs=0x3fcc7b60`、`xphyQueue=0x3fcc80e0`），
+ppTask 已进入（321 次 recv），不是"状态未初始化"。两处 handler
+调用只传 `a10=ppq` 不读 data，确认 data=0 是约定信号值。
+
+**根因链条更新**：
+1. AUTH 构造成功并入队（§2862）。
+2. TX-done(ppq=23) 携带**错误状态**：collision → short retry fail
+   → retry-limit 断言自旋。⇒ **帧发出后 AP 没有 ACK**。
+3. 这是物理层/TX 帧质量问题（不是 PP 层消息投递问题）。
+
+### §2896 下一轮方向
+
+放弃 pp_post 放行/自旋补丁路线（全部否证）。转向：
+- 查 `hal_mac_get_txq_state(2)` 返回的错误码与 TXQ/PMD 状态寄存器，
+  对比 IDF 同板运行态；
+- 或查 TX 帧本身（AUTH 帧内容/时序/功率/信道）为何 AP 不 ACK。
