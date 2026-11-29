@@ -14824,3 +14824,34 @@ ppTask 已进入（321 次 recv），不是"状态未初始化"。两处 handler
 - 查 `hal_mac_get_txq_state(2)` 返回的错误码与 TXQ/PMD 状态寄存器，
   对比 IDF 同板运行态；
 - 或查 TX 帧本身（AUTH 帧内容/时序/功率/信道）为何 AP 不 ACK。
+
+### §2897-§2900 ★★★★★★★★★★ 第275轮 sub-21 + MAC 差异根因浮现
+
+sub-21 JTAG 实测（决定性）：
+- AUTH 帧 30 字节逐字段合法：`b0 00 | 00 00 | dc d8 7c 5a 7a 46
+  | cc 8d a2 ec 99 c5 | dc d8 7c 5a 7a 46 | 10 00 | ...`
+  —— **源 MAC 是 `...:c5`**！
+- `hal_mac_get_txq_state(2)=3`（0x60033cb0&0xF）→ TxError 分派；
+  PMD `q0=0x00af4001(err=4)`、`q1/q2=0`。
+- 重传参数 `lmacConfMib+21=0x20`(32)，与 IDF 一致；PHY/TXOP/CCA
+  全部对齐 IDF。⇒ 帧合法、PHY 对齐，但 MAC 仍报 TxError/Collision。
+
+**根因浮现（MAC 地址差 1）**：
+- 硬件 efuse MAC / IDF 成功用 MAC = `cc:8d:a2:ec:99:c4`；
+- GDB 实测 `0x60033000=0xECA28DCC 0x60033004=0x0000C499`（c4），
+  `esp_wifi_get_mac` 也返回 `...:c4`；
+- **但库构造的 AUTH 帧 SA 是 `...:c5`**（注释 §2128 早已记录：
+  "库的 SA/BSSID 是 ...:c5，硬件 MAC 却是 ...:c4 ⇒ AP 把 auth 应答
+  发给 ...:c5，硬件按 ...:c4 过滤 ⇒ 单播帧全被硬件丢掉"，
+  这是 80+ 轮的老大难）。
+- AP 只认 c4（IDF 用 c4 成功），c6LOS 库用 c5 发帧 ⇒ AP 拒绝 ACK
+  ⇒ collision/short retry fail ⇒ retry-limit 自旋（§2891）。完美闭环。
+
+`S3_MAC_ALIGN` 开关（把硬件 MAC 改成 c5 对齐库）曾实验但"无效"
+（§2128），但那是在 AUTH 构造打通**之前**，条件已变，值得重做。
+
+### §2901 下一轮最高优先级实验
+
+1. `S3_MAC_ALIGN`（硬件改 c5 对齐库的 SA）——重做，看单播 RX/assoc；
+2. 若无效，反向修：让库用 c4（找库派生 c5 的位置，可能 node/BSS
+   或 `s3_base_mac`+1），对齐硬件/AP 的 c4。
