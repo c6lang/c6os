@@ -14620,3 +14620,28 @@ xphyQueue@0x3fcef904 = 0x3fcc80cc (队列句柄非0)
 在 `/tmp/build-extra.sh` 的 EXTRA 加 `-DS3_PP_PUMP`，验证：
 `s3_pp_task_pump()` 是否开始泵 ppTask → `lmacTxDone`/`ppRxPkt` 是否变非 0
 → assoc/GOT_IP 是否出现。注意 IRAM/栈影响，若引入 `rst:0xc` 回退。
+
+### §2874 ★★★★★★★★★★ 第273轮子代理 sub-19：PP 层断裂根因 SOLVED
+
+反汇编铁证（基于最新构建，含 ROM ELF + IDF ELF 对照）：
+- `wDev_ProcessFiq`@0x42025cac 的 DMA 闸门 `bnez` 与 **IDF 逐条相同**
+  ⇒ 闸门非零不是差异（我 §2870 的清零实验无效，得到解释）。
+- ROM `lmacProcessRxSucData`@0x4004086c：`pp_post(25, data=0)`；
+  ROM `lmacPostTxComplete`@0x40040880：`pp_post(23, data=0)`。
+- c6LOS `wdev_funcs_init` 把 pp_post 指针改成 `__wrap_pp_post`@0x4037dc6c，
+  而它 `beqz a3 → return 0` **无条件丢弃 data==0 的消息**。
+- IDF ROM `pp_post`@0x4003d1fc 对 data==0 **照常入队**。
+- ppTask 分派表：index23→lmacProcessTxComplete, index25→
+  wdevProcessRxSucDataAll；消息被吞 ⇒ 这两者从不执行 ⇒
+  `ppRxPkt=0`、`lmacTxDone=0`、AUTH 入队后无 TX-done/无 AP 响应。
+
+⇒ **根因 SOLVED**：`__wrap_pp_post` 吞掉了 ROM 的 RX/TX 完成信号(23/25, data=0)。
+这与 §2872 的 `S3_PP_PUMP` 未启用是两条**独立断链**，需分别修复。
+
+### §2875 最小验证实验（下一步）
+
+`wifi_glue.c:11916` 把 `if (data == 0u) { return 0; }` 收窄为：
+`if (data == 0u && ppq != 23u && ppq != 25u) { return 0; }`
+（保留 ppq=6 ioctl 空指针保护）。验证 `lmacTxDone`/ppTask 是否恢复。
+注意 `ppRxPkt` 计数可能因 libpp 内直调绕过 --wrap 仍为 0，以
+`wdevProcessRxSucDataAll`/PP 队列 consume 为准。
