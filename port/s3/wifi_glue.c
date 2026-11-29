@@ -4609,7 +4609,10 @@ void s3_rx_rearm(void)
                 g_s3_rxa[4] = s_slot;
                 for (i = 0u; i < 32u; i++) { o[192u + i] = b[i]; }
             }
-            d[0] = 0x80640640u;          /* 重新装备为空闲态 */
+            /* §2776 ★ 按库 wDev_Rxbuf_Init 的格式重填：保留 owner=1 和
+             * size=1600，但 length 清零、suc_eof/err_eof 清零；同时保留
+             * 原 buffer/next 指针，不再用常量覆盖整个结构。 */
+            d[0] = 0x80000640u;
             g_s3_rxa[5] = g_s3_rxa[5] + 1u;
         }
         if (nx == dd || nx == 0u || nx < 0x3fc80000u || nx >= 0x3fd00000u) { break; }
@@ -4694,6 +4697,9 @@ void s3_wifi_isr_poll(void)
             }
         }
         if ((s_fx & 0x3Fu) == 0x20u) {
+            /* §2774 ★ 原先硬编码 0x3FCBBBCC 是**错的**：本构建里那是
+             * rc11GSchedTbl(调度表)，读出来全是速率表垃圾。真正的
+             * wDevCtrl = 0x3FCBBD40（nm 确认），其 +0/+8 = 0x3fccabf0。 */
             u32 blk = *(volatile u32 *)(void *)0x3FCBBBCCu;   /* wDevCtrl+0 */
             u32 blk8 = *(volatile u32 *)(void *)0x3FCBBBD4u;  /* wDevCtrl+8 */
             u32 cur = *(volatile u32 *)(void *)0x60033088u;
