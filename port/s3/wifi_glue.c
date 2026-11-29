@@ -2713,6 +2713,9 @@ volatile u32 g_s3_txfrm[8]    = {0u,0u,0u,0u,0u,0u,0u,0u}; /* §2555: 待发 AUT
 volatile u32 g_s3_tp_set      = 0xFFFFFFFFu; /* §2556: set_max_tx_power 返回值 */
 volatile u32 g_s3_tp_get      = 0xFFFFFFFFu; /* §2556: get_max_tx_power 返回值 */
 volatile u32 g_s3_tp_val      = 0xFFFFFFFFu; /* §2556: get 读回的功率值 */
+volatile u32 g_s3_rssi_c1     = 0u;          /* §2583: ch1 的 RSSI */
+volatile u32 g_s3_rssi_c6     = 0u;          /* §2583: ch6 的 RSSI */
+volatile u32 g_s3_rssi_c13    = 0u;          /* §2583: ch13 的 RSSI */
 volatile u32 g_s3_pa_probe    = 0u;          /* §2556: PA 使能相关探针 */
 
 __attribute__((section(".flash.text")))
@@ -4415,6 +4418,41 @@ void s3_late_walk(void)
 
 void s3_wifi_isr_poll(void)
 {
+#ifdef S3_CHAN_RSSI_PROBE
+    /* §2583 ★★★★★ **判定 PHY 到底有没有真的调到某个信道。**
+     *
+     * `phy_get_rssi()` 实测返回 -83/-92/-124 dBm ——
+     * 说明接收链的模拟前端是活的（否则会是 0 或正数）。
+     * 但收不到任何信标，怀疑**PHY 实际没调谐到 6 信道**。
+     *
+     * 做法：把 RF PLL 分别设到 1/6/13 信道，各读一次 RSSI 并存下来。
+     *   - 三个值明显不同 ⇒ 调谐真的生效了（那就要往天线/距离上找）；
+     *   - 三个值完全相同 ⇒ **RF PLL 没有被真正驱动**，这才是根因。 */
+    {
+        /* §2584 ★★★★★ **改用正确的 `phy_set_freq(频率MHz, 偏移)`。**
+         *
+         * 反汇编证明：
+         *   phy_set_freq(a2, a3) → set_channel_rfpll_freq(phy_param[243], a2&0xFFFF, sext(a3,15))
+         *   phy_set_freq 传入的是**频率（MHz）**，不是信道号。
+         *
+         * 而端口原来调的是 `set_channel_rfpll_freq(6)` ——
+         * 那是三参数函数，只传一个 ⇒ 另外两个是垃圾值，
+         * 等于用随机参数编程 RF PLL。
+         *
+         * 2437 = 信道 6；2412 = 信道 1；2472 = 信道 13。 */
+        extern void phy_set_freq(unsigned int freq, int offset);
+        extern int phy_get_rssi(void);
+        extern volatile u32 g_s3_rssi_c1, g_s3_rssi_c6, g_s3_rssi_c13;
+        u32 kk3;
+        /* §2584 **只保留"用正确频率把射频锁到信道 6"这件事。**
+         * RSSI 探针已删除：实测三个频率读回的 RSSI 完全相同（-83），
+         * 说明 `phy_get_rssi()` 返回的很可能是"上一次收到包"的缓存值，
+         * 没有 RX 就不更新 ⇒ **它不能用来判断调谐是否生效**（判据不成立）。 */
+        phy_set_freq(2437u, 0);    /* 信道 6 */
+        (void)phy_get_rssi;
+        (void)kk3;
+    }
+#endif
 #ifdef S3_WIFI_CLK_IDF
     /* §2571 ★★★★★ **把 `0x60026014` 写成 IDF 运行态的值 `0xFF87D850`。**
      *

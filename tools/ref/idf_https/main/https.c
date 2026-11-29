@@ -21,10 +21,88 @@
 static EventGroupHandle_t s_eg;
 #define GOT_IP 0x01
 #define FAILED 0x02
+#define EV_SNAP_B 0x04
+
+/* ===== 同锚点寄存器快照（IDF 参考侧）====================================
+ *
+ * 背景：c6LOS 侧在 `register_chipv7_phy()` 返回那一刻 dump 同一批寄存器，
+ *       做逐位差分。项目历史上抄到的是一组「PHY 关闭之后」的终值，
+ *       四次抄值全部失败 —— 所以采样点必须能证明当时 PHY 是开着还是关着。
+ *
+ * 本文件在两处采样，共用同一张地址表和同一段代码：
+ *
+ *   时刻 A：`esp_wifi_init()` 返回之后、`esp_wifi_start()` 之前
+ *           （任务书要求的最自然点。IDF 的 PHY 由 WiFi blob 通过
+ *             os_funcs->phy_enable 打开，`esp_wifi_init()` 里只做了
+ *             `esp_phy_modem_init()`；这一份是否已 PHY-on 可以看
+ *             0x60026014 的 bit 0..7/0x78078F，正好当判据。）
+ *
+ *   时刻 B：`WIFI_EVENT_STA_START` 处理函数入口、**尚未** `esp_wifi_connect()`
+ *           （== PHY 初始化已完成、WiFi 还没开始关联。这是 IDF 侧最接近
+ *             c6LOS「register_chipv7_phy() 返回那一点」的可挂位置。）
+ *
+ * 判读：`esp_phy_common_clock_enable()` 对 0x60026014 或 0x78078F，
+ *       PHY-on 时约 0xFFFCE7BF；PHY-off 复位默认 0xFFFCE030。
+ *
+ * 直接按固定地址读，不依赖任何未声明的寄存器宏；每行 4 个值。 */
+#define SNAP_N (9 + 9 + 41)
+
+static const unsigned int s_snap_addr[SNAP_N] = {
+    /* 0x60026000..0x60026020：SYSCON（modem 时钟门控、BB/MAC 复位、PHY 模块电源） */
+    0x60026000u, 0x60026004u, 0x60026008u, 0x6002600cu, 0x60026010u,
+    0x60026014u, 0x60026018u, 0x6002601cu, 0x60026020u,
+    /* 0x60033000..0x60033020：WiFi MAC */
+    0x60033000u, 0x60033004u, 0x60033008u, 0x6003300cu, 0x60033010u,
+    0x60033014u, 0x60033018u, 0x6003301cu, 0x60033020u,
+    /* 0x60008000..0x600080a0：RTC_CNTL（整块 41 个字，步长 4） */
+    0x60008000u, 0x60008004u, 0x60008008u, 0x6000800cu, 0x60008010u,
+    0x60008014u, 0x60008018u, 0x6000801cu, 0x60008020u, 0x60008024u,
+    0x60008028u, 0x6000802cu, 0x60008030u, 0x60008034u, 0x60008038u,
+    0x6000803cu, 0x60008040u, 0x60008044u, 0x60008048u, 0x6000804cu,
+    0x60008050u, 0x60008054u, 0x60008058u, 0x6000805cu, 0x60008060u,
+    0x60008064u, 0x60008068u, 0x6000806cu, 0x60008070u, 0x60008074u,
+    0x60008078u, 0x6000807cu, 0x60008080u, 0x60008084u, 0x60008088u,
+    0x6000808cu, 0x60008090u, 0x60008094u, 0x60008098u, 0x6000809cu,
+    0x600080a0u,
+};
+
+/* 两份静态快照：A = esp_wifi_init() 之后，B = STA_START 入口（关联之前） */
+static unsigned int s_snapA[SNAP_N];
+static unsigned int s_snapB[SNAP_N];
+
+static void snap_take(unsigned int *dst)
+{
+    int i;
+    for (i = 0; i < SNAP_N; i++) {
+        dst[i] = *(volatile unsigned int *)s_snap_addr[i];
+    }
+}
+
+static void snap_dump(const char *tag, const char *when, const unsigned int *v)
+{
+    int i;
+    printf("[snap] ==== %s: %s ====\n", tag, when);
+    for (i = 0; i < SNAP_N; i += 4) {
+        unsigned int a0 = s_snap_addr[i] & 0xfffffu;
+        unsigned int a1 = s_snap_addr[i + 1] & 0xfffffu;
+        unsigned int a2 = s_snap_addr[i + 2] & 0xfffffu;
+        printf("[snap] %s %05x=%08x %05x=%08x %05x=%08x",
+               tag, a0, v[i], a1, v[i + 1], a2, v[i + 2]);
+        if (i + 3 < SNAP_N) {
+            unsigned int a3 = s_snap_addr[i + 3] & 0xfffffu;
+            printf(" %05x=%08x", a3, v[i + 3]);
+        }
+        printf("\n");
+    }
+}
 
 static void h(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        /* 时刻 B：PHY 已初始化完成（esp_wifi_start 内部已 enable），
+         * 但还没有调 esp_wifi_connect()，即"关联开始之前"。 */
+        snap_take(s_snapB);
+        xEventGroupSetBits(s_eg, EV_SNAP_B);
         printf("[w] STA_START -> connect\n");
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -132,6 +210,13 @@ void app_main(void)
         wifi_init_config_t ic = WIFI_INIT_CONFIG_DEFAULT();
         ESP_ERROR_CHECK(esp_wifi_init(&ic));
     }
+    /* 时刻 A：esp_wifi_init() 已返回，esp_wifi_start() 还没调。
+     * 此时 0x60026014 若仍是 0xFFFCE030（bit0..7/0x78078F 为 0），
+     * 说明 IDF 的 PHY 是到 esp_wifi_start() 才 enable 的，
+     * 差分应以时刻 B 为准。 */
+    snap_take(s_snapA);
+    snap_dump("A", "esp_wifi_init() returned, before esp_wifi_start()", s_snapA);
+
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, h, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, h, NULL, NULL));
     {
@@ -144,6 +229,11 @@ void app_main(void)
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
     }
     ESP_ERROR_CHECK(esp_wifi_start());
+
+    /* 时刻 B 已在 STA_START 处理函数里（esp_wifi_connect 之前）采好；
+     * 这里只等它出现后再打印，避免在事件任务栈上做 printf。 */
+    xEventGroupWaitBits(s_eg, EV_SNAP_B, pdFALSE, pdFALSE, pdMS_TO_TICKS(2000));
+    snap_dump("B", "STA_START entry, before esp_wifi_connect()", s_snapB);
 
     b = xEventGroupWaitBits(s_eg, GOT_IP | FAILED, pdFALSE, pdFALSE, pdMS_TO_TICKS(30000));
     if ((b & GOT_IP) == 0) { printf("[w] 关联/取 IP 失败\n"); return; }
