@@ -13685,3 +13685,22 @@ GOT_IP=0  status=200=0  m f assoc=0  [pmisc]=0
 RX 管理帧从未进 802.11 层（`sta_recv_mgmt`=0），库未发 AUTH/ASSOC。
 `if (r != 0 || num == 0)` 下游决策仍读 IRAM 里的旧值 0（需把 flash
 侧结果写回 g_s3_scan_ar/g_s3_scan_rc，IRAM 预算内移除一处旧诊断调用）。
+
+### §2813 ★★★★ 第271轮交叉验证：MAC 事件寄存器非 0（供 sub-6）
+
+GDB halted 时刻读：
+```
+0x60033C3C = 0x01004020   ← 非 0! 有 MAC 事件挂起（RX 相关位 0x4020）
+0x60033080 = 0x10000000   ← IDF 同锚点正常值
+```
+⇒ 与 sub-5 "MAC 事件寄存器恒 0" 的报告**矛盾**。事件**在产生**，
+问题更可能是：事件没有被 `wDev_ProcessFiq` 正确消费/分派，或
+`hal_mac_interrupt_get_event` 读的是**另一个**寄存器/位掩码
+（§2112 注释说真入口是 `wDev_ProcessFiq` 0x420236b4，通过
+`hal_mac_interrupt_get_event` 0x420256e0 / `hal_pwr_interrupt_get_event`
+0x4202676c 读事件，不是 0x60033C3C）。
+
+**建议 sub-6**：对比 IDF 同锚点的 `0x60033C3C`（ARCH-REVIEW §2771
+IDF `3c3c=0`），确认 c6LOS 的 0x01004020 是"有未处理事件"还是"已处理
+残留"。重点看 `hal_mac_interrupt_get_event` 实际读哪个寄存器、事件位
+0x4020 是否需要显式清除。这可能是 RX 管理帧进不了库的真正卡点。
