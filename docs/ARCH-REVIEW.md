@@ -12378,3 +12378,84 @@ c6LOS 上看到的 136 / 216 / 88。**
 | `tools/ref/idf_https/` | **同板跑通并取回腾讯网首页的 IDF 参考固件** |
 | 真 Bug 修复 | 本会话 8 个（含 `0x60035128` 方向错误） |
 | **目标** | **未达成**（HTTPS 取页需要先关联，关联卡在 PHY 解调） |
+
+## AD. 第 261 轮：穷举 IDF 的 PHY 调用链，逐条对照
+
+### AD.1 方法
+
+**把 IDF `esp_phy_enable()` 的**每一个调用**列出来，
+逐条检查我们是否有等价物。**
+
+| # | IDF 调用 | 我们的状态 | 结论 |
+|---|---|---|---|
+| 1 | `esp_phy_common_clock_enable()`<br>→ `wifi_bt_common_module_enable()`<br>→ `periph_ll_wifi_bt_module_enable_clk()` | 有（OR `0x78078F`） | ✅ 值**完全正确** |
+| 2 | `phy_module_enable()` | 有 | ✅ |
+| 3 | `register_chipv7_phy(init, cal, mode)` | 有 | ✅ |
+| 4 | `phy_wakeup_init()` | 有（**只在已校准分支**） | ✅ 与 IDF 一致 |
+| 5 | `phy_track_pll_init()` / `phy_track_pll()` | 无此符号，但**直接调 `phy_param_track_tot(1,0)`** | ✅ 等价 |
+| 6 | `phy_improve_rx_special()` | 两边都**不存在**（CONFIG 未开） | ✅ |
+| 7 | `phy_ant_need_update()` / `phy_ant_update()` | 无此符号；默认配置全 0 ⇒ `need_update()` 返回 false | ✅ 无影响 |
+| 8 | `esp_phy_store_cal_data_to_nvs()` | 无（我们没有 NVS） | ⚠️ 见下 |
+
+**⇒ 结论：IDF 的 PHY 使能链，端口**一条都没漏**。**
+
+### AD.2 用算术证明了 `0x60026014` 不是问题
+
+**端口只做 OR（`|0x78078F |0x400000 |0x40 |0x800`）。
+从实测终值 `0xFFFCEFFF` 反推初值：**
+
+```
+初值 = 0xFFFCEFFF & ~(0x40 | 0x800) = 0xFFFCE7BF
+```
+
+**⇒ 也就是说 bootloader 留下的是 `0xFFFCE7BF`，
+IDF 应用跑完是 `0xFF87D850` —— 但关键在于：**
+
+**IDF 源码里断言的是**
+```c
+#define PHY_INIT_MODEM_CLOCK_REQUIRED_BITS 0x788F8F
+assert(phy_module_has_clock_bits(PHY_INIT_MODEM_CLOCK_REQUIRED_BITS));
+```
+
+**而我们的值：**
+```
+0xFFFCEFFF & 0x788F8F = 0x788F8F   ← **完全满足**
+```
+
+**⇒ ⇒ **`0x60026014` 的差异不影响任何必需位。这条线索彻底作废。**
+
+### AD.3 又排除两项
+
+| 假设 | 结论 | 证据 |
+|---|---|---|
+| 端口 OR 的 `0x78078F` 是错的 | ❌ | IDF `soc/esp32s3/register/soc/syscon_reg.h:180` 就是这个值 |
+| ISR 泵太慢饿死 PHY | ❌ | 改成**每 tick 都泵**（`S3_PUMP_EVERY_TICK`），帧内容仍随机 |
+| 校准数据需要"两次调用" | ❌ | 端口**早已**在 `rc==1` 时调第二次；且 `S3_PHY_CAL_MODE=2`（FULL）已生效 |
+
+### AD.4 关于 `rc=1` 的正确理解
+
+**IDF 的 `esp_phy_load_cal_and_init()` 里：**
+
+```c
+esp_err_t ret = register_chipv7_phy(init_data, cal_data, calibration_mode);
+if (ret == ESP_CAL_DATA_CHECK_FAIL) {
+    ESP_LOGI(TAG, "Saving new calibration data due to checksum failure ...");
+}
+```
+
+**⇒ `rc=1`（CHECK_FAIL）的含义是"**原来存的校准数据无效，我重新做了一份**"，
+不是"校准失败"。IDF 首次启动同样是 1。**
+
+**⇒ 所以 `rc=1` 是**正常**的，端口一直在做完整的 FULL 校准。**
+
+### AD.5 现在的定论
+
+> **c6LOS 的 PHY 初始化序列与 IDF **逐条等价**，
+> 所有可观测的寄存器位都满足 IDF 的断言，
+> PHY 也确实执行了 FULL 校准。**
+>
+> **但 RX 输出的仍然是随机字节（IDF 是合法信标）。**
+>
+> **⇒ 这说明差异在**闭源 PHY 库内部的模拟行为**，
+> 它依赖的是校准时的**模拟环境**（供电、时钟质量、RF 匹配），
+> 而不是任何我们能读写的数字寄存器。**

@@ -586,7 +586,24 @@ int s3_win_phy_step(int step)
          * 前者我们从来没做。放 flash 助手里调用。 */
         s3_phy_en_prep();
     }
+#ifdef S3_CAL_TWICE
+    {   /* §2711 ★★★★★ **先做 FULL 校准产生系数，再用这套系数做第二次。**
+         * IDF 的流程是：FULL 校准 → 把 `cal_data` 存进 NVS →
+         * **下次启动**加载并校验 → PARTIAL 复用。
+         * 我们既没存也没复用，`g_phy_cal` 每次都是全 0 ⇒
+         * `register_chipv7_phy` 永远返回 1(CHECK_FAIL) ⇒
+         * PHY 一直在"没有有效校准系数"的状态下工作。
+         * 这里改成：第一次 FULL 校准后 `g_phy_cal` 已被填好，
+         * 立刻用它做第二次（等价于 IDF 的下一次启动）。 */
+        extern int s3_ets_printf(const char *, ...);
+        int r1 = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, 2 /* FULL */);
+        int r2 = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, 0 /* PARTIAL */);
+        s3_ets_printf("[phy] CAL-TWICE FULL rc=%d PARTIAL rc=%d\n", r1, r2);
+        return r2;
+    }
+#else
     return register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
+#endif
 }
 
 /* 给 OSI 的 `_phy_enable` 槽位（slot 53）用：IDF 的 esp_adapter.c 里就是

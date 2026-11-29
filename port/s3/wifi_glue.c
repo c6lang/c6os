@@ -2172,7 +2172,17 @@ void s3_delay_advance(u32 ticks)
         extern void s3_wifi_isr_poll(void);
         static u32 n = 0u;
         n = n + 1u;
+#ifdef S3_PUMP_EVERY_TICK
+        /* §2710 ★★★★★ **每 tick 都泵一次**。
+         * 原先是每 10 tick 一次 ⇒ 若 tick=1ms 只有 100Hz，
+         * 而 WiFi 每帧都需要 PHY/MAC 的 AGC、频偏跟踪与 RX 处理跟进。
+         * 泵太慢会把 PHY 的模拟跟踪饿死 ⇒ 解调单元在错误的工作点上
+         * 跑 ⇒ 能量检测能触发、解调结果却是噪声（正是实测症状）。 */
+        (void)n;
+        s3_wifi_isr_poll();
+#else
         if ((n % 10u) == 0u) { s3_wifi_isr_poll(); }
+#endif
     }
 #endif
 
