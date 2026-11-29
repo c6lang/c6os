@@ -14937,3 +14937,23 @@ rst:c=0 scan1=17` —— 与基线完全相同。TX 总开关不是瓶颈。
 `goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
 剩余：需要空口抓包等更底层的观测手段（超出当前工具集），
 或重新审视端口与库交互架构的根本性差异。
+
+### §2909-§2912 sub-22 静态逆向 SOLVED：AUTH 帧 SA=c5 的精确链路
+
+反汇编铁证：
+- `_read_mac` 槽位 = `osi_funcs+0xDC`（index 55），全 ELF 仅 2 处调用，
+  都在 `wifi_init_process`：`0x4203f9d7`（type=0 → `g_ic+0x20e`=c4）、
+  `0x4203f9e5`（type=1 → `g_ic+0x208`=c5）。
+- `ieee80211_mgmt_output@0x4202bb31-bb45`：`a2=*(g_ic+16)`（BSS 节点），
+  `a10=(a5 != *(g_ic+16)) ? 1 : 0` ⇒ AUTH 节点不等于该节点，走 **iface=1**
+  → `wifi_get_macaddr(1, &local[16])` 取 `g_ic+0x208`=c5
+  → `ieee80211_send_setup` 写 `frame+10` (SA) = c5。
+- 其他 MAC 源（efuse/NVS/wDevCtrl）已排除；`_read_mac(type=1)` 是唯一 c5 源。
+
+这与监督者 §2904 的实验互相印证：`S3_MAC_FORCE_STA`（让 type=1 返回 c4）
+确实把帧 SA 从 c5 改成 c4（GDB 实证），**但 assoc 仍无**——
+⇒ MAC 差 1 是真缺陷，但不是 assoc 失败的充分原因。
+
+**更精准的修复点**：`ieee80211_mgmt_output` 的 `a5 != *(g_ic+16)` 判断
+导致选 iface=1。如果让 AUTH 路径选 iface=0（STA MAC c4），更贴近
+IDF 语义。待验证。
