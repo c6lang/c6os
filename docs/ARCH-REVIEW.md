@@ -14387,3 +14387,28 @@ sub-15 用 `__wrap_wifi_log` 运行时钩子（自由运行，非 GDB）抓到�
 （`grep -rn "LIB_PRINTF\|wp_vfmt\|__wrap_wifi_log" port/`），确认它是否
 破坏了 a2-a5 或错误用了 varargs。修这个可能同时解决"打印全零"和
 "sta_new_state 野写崩溃"两个问题，进而让 AUTH 真正发出。
+
+### §2856 wifi_log 反汇编交叉验证（第272轮，供 sub-16）
+
+`wifi_log`@0x42032cb8 反汇编：
+```
+42032cb8 entry a1,112               (保存自己用到的寄存器)
+42032cc4 s32i a6,a1,64 ; s32i a7,a1,68   (手动收集 varargs 前两个到栈)
+42032ccd callx8 memcpy              (打包 varargs)
+42032cd0 l32r a3,g_osi_funcs_p
+42032cf9 callx8 a10                 (通过 OSI 回调输出日志)
+```
+⇒ `wifi_log` 是库自己的日志实现，手动收集 varargs 后经 OSI 回调输出，
+它 `entry a1,112` 保存自身寄存器。**按 Xtensa windowed ABI，call8 被调用者
+可以破坏 a2-a5（参数/返回值寄存器）**——所以 `ieee80211_sta_new_state`
+在 `call8 wifi_log` 后用 a5（§2855 的 `s32i a3,a5,152`）本身就有风险。
+
+但 IDF 用同一批库、同一源码，其 `ieee80211_sta_new_state` 却能正常工作
+⇒ 差异应在**编译器代码生成 / ABI 克隆实现**（c6LOS 用旧 tcc c6，
+IDF 用官方 xtensa-esp-elf-gcc）。这可能是更深层的工具链问题，
+不是简单的寄存器保存 bug。
+
+**放宽假设**（供 sub-16）：不要只盯 `wifi_log` 钩子；崩溃也可能是
+栈帧/windowbase 状态（wb=0xe 非4倍数）在多次异常后累积损坏的结果。
+优先抓**第一次异常**（0x50001900）的真实 PC 与 exccause，而不是
+二次异常的 epc1=0x4204eac2。
