@@ -15241,3 +15241,23 @@ wdevProcessRxSucDataAll。三组实测：
 
 **剩余**：物理层原因未明（需空口抓包/频谱仪/SDR），或重新审视
 端口与库交互架构的根本差异。此问题已超越纯软件可调范畴。
+
+### §2961-§2966 ★★★★★★ 第278轮 sub-30：速率字段长期误读被修正 + 物理层穷尽
+
+**决定性修正**：文档 §69/§73 把 `desc+12=6` 解释为"48Mbps OFDM"是**错的**。`__wrap_ic_tx_pkt` 发完帧后又把 `g_s3_qen[1]` 覆盖成 `eb+22`（AUTH 帧体长度 6）。用带 +1 哨兵实验读真正的 `desc+12`，得 `qen[2]=1` ⇒ 原始速率字节 **= 0 = IDF `WIFI_PHY_RATE_1M_L`（1Mbps 长前导）**，正是管理帧规范速率。⇒ "AP 不支持 c6LOS 速率"假设不成立，此前 9 种速率扫描全建立在错误判据上。
+
+**物理四项单变量实测**（均无 assoc/GOT_IP、rst:c=0、tx=9）：
+- AUTH 速率→0（no-op）、→11（6M OFDM）：无变化。
+- `hal_mac_enable_low_rate(0xFFFFFFFF)` 补 CCK 低速率表：无变化。
+- 发送前插 ~10ms 时序缓冲（IDF 式）：无变化。
+- 数值对照：功率 `set_max_tx_power(80)` 返回 0、`tp_val=0x50`（20dBm），`0x6001c08c=0x03fff9ef` 接近 IDF `0x03fff9ff`；PLCP `0x60033800/804=0x00030000`，IDF 活动态 `0x60033a00/3c=0` 与 c6LOS 同为 0（PLCP 零值不是判据）；CCA 两边均 191。
+
+⇒ **速率/PLCP/时序/功率四项与 IDF 全部对齐，AP 仍不 ACK**。
+软件与 PHY 参数侧已完全穷尽。剩余只能靠空口抓包/SDR 确认帧是否真的辐射及 AP 是否回 ACK（超出当前工具集）。
+
+已恢复基线（`cone0=126 tx=9 rst:c=0 rst:7=0 scan1=17`，工作区干净）。
+
+### §2967 第278轮最终状态（目标交接）
+**目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。`goal-1` 保持 active。
+同板 IDF 完整成功，硬件/AP/凭据正常。
+**完整根因链**：软件层全穷尽否证 + PHY 参数全对齐 + TX-done=Collision/ShortRetryFail + AP 不 ACK ⇒ 需空口抓包定位物理原因，或重新审视架构。
