@@ -15543,3 +15543,31 @@ B 修复 = 给 MAC FIQ 装带完整 Xtensa windowed-ABI 上下文保存的向量
 新证据（AP 会回 ACK）把根因锁定为 c6LOS 的 MAC FIQ 从未由硬件中断派发
 → 事件悬挂 → RX/TX 分派链全死；修复卡在 windowed ABI 完整上下文
 （已知触发 rst:0xc）。这是纯工程硬骨头，非单变量可调。
+
+### §3023-§3028 第280轮 sub-38：IDF 完整中断机制移植 NO-GO（内核级重构）
+
+静态评估 IDF `xt_set_interrupt_handler` 移植可行性，结论 **NO-GO**：
+IDF 机制是四层联动，不能只装一张表——
+1. `xt_set_interrupt_handler` 只写 `_xt_interrupt_table`；
+2. 派发在 `xtensa_vectors.S:304-319`（find_ms_setbit→callx4 handler）；
+3. 但派发只在 `XT_RTOS_INT_ENTER` 后安全 → `_frxt_int_enter` →
+   `_xt_context_save`（完整寄存器+SPILL_ALL_WINDOWS+切专用 `port_IntStack`）；
+4. 退出走 `XT_RTOS_INT_EXIT` 由 RTOS 决定是否切任务。
+
+c6LOS 缺整套地基：`_vec_level1` 是自定义 128B 帧 + EXCSAVE2/3 借用 +
+alloca 复用 + RESTORE_FRAME/rfe，非标准 ISR 帧；全 windowed +
+S3_NO_PREEMPT 协作式调度，与 IDF 的 rfe+惰性窗口恢复语义不兼容；
+无系统栈、无 INT_ENTER/EXIT 等价、中断矩阵需重接。
+
+之前所有局部版本（sub-24/25/27 的 call8 桥/level-2/局部 spill）
+都 rst:c/坏 SP，正印证缺完整上下文切换。要做需同时改向量入口、
+任务上下文表示、退出/调度、矩阵路由、专用 ISR 栈——内核级重构，
+超出单变量/30分钟/不改flash分区的作业边界。
+
+未改源码、未烧分区表；基线重烧确认 `cone0=126 tx=9 rst:c=0`、
+`bin md5=a301de390db559ade76c4981f1837a38`（未变）、git 干净。
+
+### §3029 第280轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+根因（§3017）明确：MAC FIQ 从未由硬件中断派发，RX 投递链整体死；
+修复需内核级中断子系统重构（已超当前作业边界）。软件单变量路径全部穷尽。
