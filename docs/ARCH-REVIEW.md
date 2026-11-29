@@ -14957,3 +14957,17 @@ rst:c=0 scan1=17` —— 与基线完全相同。TX 总开关不是瓶颈。
 **更精准的修复点**：`ieee80211_mgmt_output` 的 `a5 != *(g_ic+16)` 判断
 导致选 iface=1。如果让 AUTH 路径选 iface=0（STA MAC c4），更贴近
 IDF 语义。待验证。
+
+### §2913 第276轮：g_cnxMgr 状态检查（未连接但数据已就绪）
+
+GDB 读 `g_cnxMgr@0x3fcd8f98`：
+- `+0=0x12`、`+12..+24` 含目标 BSSID `dc:d8:7c:5a:7a:46` 与 SSID
+  `weforpay.com` 字符（`6577467a 70726f66 632e796a 00006d6f`）；
+- `+48=0x060c0000`（信道相关）、`g_sta_connected_flag=0x18000000`（未连接）。
+
+⇒ 连接管理器的目标 AP 数据（SSID/BSSID）已正确填充，不是"找不到 AP"
+问题；状态停在 AUTH（与 sub-20 的 TX-done 错误状态自旋一致）。
+
+IDF 对照事件序列：`state: init -> auth (0xb0)` → 10ms 后
+`auth -> assoc (0x0)` → `assoc -> run` → GOT_IP；AP 迅速回 AUTH response。
+c6LOS 无任何 state 推进日志。差异仍在 AUTH 帧的 ACK/AP 响应环节。
