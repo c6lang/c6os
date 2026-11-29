@@ -2704,6 +2704,8 @@ volatile u32 g_s3_qput        = 0u;         /* §2551: 队列投递次数 */
 volatile u32 g_s3_qget        = 0u;         /* §2551: 队列消费次数 */
 volatile u32 g_s3_late_n      = 0u;         /* §2554: 来自 AP 的 AUTH 帧数 */
 volatile u32 g_s3_rxst[6];  /* §2698 */
+volatile u32 g_s3_xtal[4];  /* §2704 */
+volatile unsigned char g_s3_g2[64]; volatile u32 g_s3_g2len=0u, g_s3_g2n=0u, g_s3_g2ctrl=0u;  /* §2705 */
 volatile u32 g_s3_late_desc   = 0u;         /* §2554: 遍历到的描述符数 */
 volatile u32 g_s3_late_auth   = 0u;         /* §2554: 结构合法的 AUTH 应答数 */
 volatile u32 g_s3_late_head   = 0u;         /* §2554: 遍历时的链头 */
@@ -4727,6 +4729,52 @@ void s3_wifi_isr_poll(void)
          * 已回退（避免把 MAC DMA 状态改坏）。 */
         /* §1763 ★ 先保证 RX DMA 有当前描述符：真板读到 `rxdscrnext=0`
          * ⇒ DMA 即使收到帧也写不进内存（没有 RX_SUCCESS 事件）。 */
+#ifdef S3_GRAB2
+    {   /* §2705 抓一帧真实缓冲内容（单槽、无计数器，避免插桩自伤）。 */
+        extern volatile unsigned char g_s3_g2[64];
+        extern volatile u32 g_s3_g2len, g_s3_g2n, g_s3_g2ctrl;
+        static u32 s_g2;
+        s_g2 = s_g2 + 1u;
+        if ((s_g2 & 0x3FFu) == 0u) {
+            u32 hb7 = *(volatile u32 *)(void *)0x60033088u;
+            u32 dd7 = 0x3FC00000u | (hb7 & 0xFFFFFu);
+            u32 i7;
+            for (i7 = 0u; i7 < 8u; i7++) {
+                u32 c7, b7, n7, l7, k7;
+                volatile u8 *sp7;
+                if (dd7 < 0x3fc88000u || dd7 >= 0x3fcf0000u) { break; }
+                c7 = *(volatile u32 *)(void *)dd7;
+                b7 = *(volatile u32 *)(void *)(dd7 + 4u);
+                n7 = *(volatile u32 *)(void *)(dd7 + 8u);
+                l7 = (c7 >> 12) & 0xFFFu;
+                if (l7 > 40u && l7 < 1600u && b7 >= 0x3fc88000u && b7 < 0x3fcf0000u) {
+                    sp7 = (volatile u8 *)b7;
+                    for (k7 = 0u; k7 < 64u; k7++) { g_s3_g2[k7] = sp7[k7]; }
+                    g_s3_g2len = l7; g_s3_g2ctrl = c7; g_s3_g2n = 1u;
+                    break;
+                }
+                if (n7 == dd7 || n7 == 0u) { break; }
+                dd7 = n7;
+            }
+        }
+    }
+#endif
+#ifdef S3_XTAL
+    {   /* §2704 ★★★★★ **PHY 的晶振频率配置了吗？**
+         * 若 ets_get_xtal_freq() 返回 0 或错值，整个解调都会是垃圾，
+         * 但能量检测仍会触发 ⇒ 正好是"长度乱、内容乱"的症状。 */
+        extern volatile u32 g_s3_xtal[4];
+        extern u32 ets_get_xtal_freq(void);
+        static u32 s_xt;
+        s_xt = s_xt + 1u;
+        if ((s_xt & 0xFFu) == 0u) {
+            g_s3_xtal[0] = ets_get_xtal_freq();
+            g_s3_xtal[1] = *(volatile u32 *)(void *)0x60026014u;  /* WIFI_CLK_EN */
+            g_s3_xtal[2] = *(volatile u32 *)(void *)0x60008000u;  /* RTC_CNTL 区 */
+            g_s3_xtal[3] = *(volatile u32 *)(void *)0x60026000u;  /* BB 区首寄存器 */
+        }
+    }
+#endif
 #ifdef S3_DMAEN_FIX
         /* §2699 ★★★★★★★★★★★★★★★★ **核心修复**：
          *

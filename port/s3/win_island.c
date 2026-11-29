@@ -205,7 +205,15 @@ void s3_phy_cal_set_mac(void *cal)
 /* 校准模式：0 = PHY_RF_CAL_PARTIAL（上电后的常规路径，轻）
  *           2 = PHY_RF_CAL_FULL（首次/换环境用，耗时长、电流大） */
 #ifndef S3_PHY_CAL_MODE
-#define S3_PHY_CAL_MODE 0
+#define S3_PHY_CAL_MODE 2
+/* §2706 ★★★★★ **与 IDF 首启动行为对齐**：
+ * IDF 的 `esp_phy_load_cal_and_init()` 里
+ *     err = esp_phy_load_cal_data_from_nvs(cal_data);
+ *     if (err != ESP_OK) { calibration_mode = PHY_RF_CAL_FULL; }
+ * 也就是说**没有已存校准数据时用 FULL**。我们没有 NVS，
+ * 所以正确的等价物是 FULL(2) 而不是 PARTIAL(0)。
+ * （实测两者都返回 `rc=1`=ESP_CAL_DATA_CHECK_FAIL，IDF 首次启动也是 1，
+ *   所以 rc=1 不是故障。） */
 #endif
 
 /* IDF 在 register_chipv7_phy() 之前必须先给 modem 开时钟（见 esp_phy/src/phy_init.c
