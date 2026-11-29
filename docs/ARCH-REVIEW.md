@@ -14360,3 +14360,30 @@ sub-15 用 `__wrap_wifi_log` 运行时钩子（自由运行，非 GDB）抓到�
 
 监督者确认环境已完全恢复：工作区干净、Makefile 无 `--wrap=wifi_log`、
 代码无钩子、无实验 flag、基线 `rst:0x7=0 rst:0xc=0 scan1=17`。证据可信。
+
+### §2855 ★★★★★★ 第272轮关键静态分析：崩溃指令紧跟 wifi_log 调用
+
+精确反汇编崩溃 PC 附近（当前构建）：
+```
+4204ea5c <ieee80211_sta_new_state>:
+4204eab8: s32i  a9, a1, 80
+4204eabe: call8 42032cb8 <wifi_log>      ← 调用日志
+4204eac1: mov.n  a10, a3
+4204eac3: s32i   a3, a5, 152             ← ★ 崩溃点: 向 a5+152 写
+4204eac9: call8  sta_update_power_off_reset_flag
+```
+`epc1=0x4204eac2`（§2845）正落在这条 `s32i a3,a5,152` 上；
+`excvaddr=0x8037e7f8` = 错误的 `a5`（代码地址当数据）。
+
+**推论（供 sub-16）**：`a5` 是 Xtensa windowed ABI 的**调用者保存寄存器
+(a2-a5 是参数/返回值寄存器)**。它在 `call8 wifi_log` **之前**被赋值，
+调用返回后已被破坏 ⇒ 写 `a5+152` 野地址 ⇒ StoreProhibited + 双重异常。
+
+这与 §2853 的 `ap found` 全零打印 bug（wifi_log/wp_vfmt 变参传递）**同源**：
+都是端口对 `wifi_log` → `LIB_PRINTF`/`wp_vfmt` 的替换/钩子没有遵守 ABI
+（既没正确传递 va_list，又破坏了 a2-a5 调用者寄存器）。
+
+**最高优先级验证**：检查端口对 `LIB_PRINTF`/`wp_vfmt`/`wifi_log` 的替换
+（`grep -rn "LIB_PRINTF\|wp_vfmt\|__wrap_wifi_log" port/`），确认它是否
+破坏了 a2-a5 或错误用了 varargs。修这个可能同时解决"打印全零"和
+"sta_new_state 野写崩溃"两个问题，进而让 AUTH 真正发出。
