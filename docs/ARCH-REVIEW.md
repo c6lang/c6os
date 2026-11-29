@@ -14855,3 +14855,25 @@ sub-21 JTAG 实测（决定性）：
 1. `S3_MAC_ALIGN`（硬件改 c5 对齐库的 SA）——重做，看单播 RX/assoc；
 2. 若无效，反向修：让库用 c4（找库派生 c5 的位置，可能 node/BSS
    或 `s3_base_mac`+1），对齐硬件/AP 的 c4。
+
+### §2901 第275轮：S3_MAC_ALIGN 重做仍否证
+
+在 AUTH 打通后的新条件下重做 `-DS3_MAC_ALIGN`（硬件 MAC 从 c4 改 c5
+对齐库的 SA）。GDB 确认 `0x60033004=0x0000C599`（硬件已是 c5）。
+实测：日志 2083 行（略增）、`cone0=133`、出现 `ap found`，但
+`assoc=0 gotip=0`，且引入 `rst:0xc=1`（Saved PC=0x4037a1e9）。
+⇒ 单靠对齐硬件 MAC 到 c5 不能让 AP 回 AUTH/推进 assoc，且带来复位。
+已撤销、恢复基线（`cone0=125 tx=8 rst:c=0 scan1=17`，工作区干净）。
+
+**MAC 差 1 问题的新解读**：改硬件为 c5 后 AP 仍不 ACK，说明 AP 侧
+绑定的 STA MAC 可能是 c4（取决于 connect 时提交的身份），两边无法
+同时满足——**真正的修复应是让库统一用 c4**（硬件/AP 的真实地址），
+而不是让硬件迁就库的 c5。需定位库派生 c5 的源头（可能 node 结构或
+`ieee80211_auth_construct` 的 self addr），强制改成 c4。
+
+### §2902 第275轮最终状态
+
+**目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
+`goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
+剩余方向：让库的 SA 从 c5 改为 c4（对齐硬件/AP），这是 MAC 差 1
+问题的正确方向，本轮的"硬件迁就库"反向实验已否证。
