@@ -107,6 +107,23 @@ static void snap_dump(const char *tag, const char *when, const unsigned int *v)
 /* §2682 与 c6LOS 端口**完全相同**的"抓有效缓冲区"逻辑。 */
 unsigned char g_idf_buf[216];
 static volatile unsigned bp_addr, bp_len, bp_n;
+/* §2707 ★★★★★ **让 IDF 自己把收到的帧字节打出来**，
+ * 用于判断"从描述符缓冲读帧"这个方法本身对不对。 */
+static volatile int g_promisc_n;
+static void promisc_cb(void *buf, wifi_promiscuous_pkt_type_t type)
+{
+    const wifi_promiscuous_pkt_t *p = (const wifi_promiscuous_pkt_t *)buf;
+    if (g_promisc_n < 3) {
+        int n = g_promisc_n;
+        g_promisc_n = n + 1;
+        printf("[promisc%d] type=%d sig_len=%d rate=%d  hdr: %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\n",
+               n, (int)type, p->rx_ctrl.sig_len, p->rx_ctrl.rate,
+               p->payload[0], p->payload[1], p->payload[2], p->payload[3],
+               p->payload[4], p->payload[5], p->payload[6], p->payload[7],
+               p->payload[8], p->payload[9], p->payload[10], p->payload[11]);
+    }
+}
+
 /* §2697 ★★★★★ IDF 侧：周期性采样 RX DMA 相关寄存器，
  * 重点是 0x6003308C（RX 当前描述符指针）会不会变成 0。 */
 volatile unsigned g_idf_stat[8];
@@ -188,7 +205,9 @@ static void h(void *arg, esp_event_base_t base, int32_t id, void *data)
         snap_take(s_snapB);
         xEventGroupSetBits(s_eg, EV_SNAP_B);
         rxdesc_dump("STA_START(关联前)");
-        printf("[w] STA_START -> connect\n");
+        esp_wifi_set_promiscuous_rx_cb(promisc_cb);
+        esp_wifi_set_promiscuous(true);
+        printf("[w] STA_START -> connect (promisc on)\n");
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         static int n;
