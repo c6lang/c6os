@@ -162,20 +162,21 @@ static int https_get(const char *host, const char *path, char *out, int cap)
 /* 供 win_island.c 的 S3_WITH_HTTPS 分支调用；返回 0 表示成功拿到页面数据 */
 int c6_https_demo(void)
 {
-    /* §957: 4096 → 2048。读循环的退出条件是 `total >= cap - 2048`，所以
-     * cap=4096 时实际上也只攒到 2048 字节就 break 了，多出的 2KB 纯浪费；
-     * 而 OSI 堆只有 48KB（wifi_glue.c 的 g_wifi_heap_mem[12288]）、库自己还要用。
-     * 打印只取前 700 字节，2048 完全够。省下的 2KB 留给 TLS 缓冲。 */
-    char *page = (char *)malloc(704);
+    /* §2897: 704 → 4096。qq.com 的 HTTP 响应头本身就可能超过 700 字节，
+     * 旧值 704 会让 `\r\n\r\n` 之后的 body（含 <title>腾讯网</title>）
+     * 被截掉，验收看不到标题。读循环按 cap-2048 提前 break 的逻辑
+     * 只在 cap>=2048 时成立，此前 cap=704 实为无符号下溢、靠 32 轮上限退出。
+     * 加大到 4096 既能容纳完整响应头+body 开头，又与读循环的 2048 步长自洽。 */
+    char *page = (char *)malloc(4096);
 
     net__tls12_hs__tls12_trace = 1;
     if (page == 0) {
         printf("[https] 页缓冲申请失败\n");
         return -1;
     }
-    memset(page, 0, 704);
+    memset(page, 0, 4096);
     printf("[https] === 开始取 https://qq.com/ ===\n");
-    if (https_get("qq.com", "/", page, 704) <= 0) {
+    if (https_get("qq.com", "/", page, 4096) <= 0) {
         printf("[https] 失败\n");
         return -1;
     }
