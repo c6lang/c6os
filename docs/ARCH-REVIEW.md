@@ -14032,3 +14032,16 @@ g_s3_ets_arm  @0x3fcc6d28 = 0x1e (30 次 arm)
    是否 ≈ 100 tick（10ms/tick）。若增量远小于 100，就是根因。
 3. 修法方向：让 `s3_w2c_tick_get()` 返回基于 ccount 的真实 tick，
    而不是被任务调度节流的虚拟 tick。
+
+### §2834 tick 变量交叉验证（第272轮，注意局限）
+
+GDB 单次读 `g_c6os_ticks@0x3fcbd030 = 5191`（ccount=2926051825）。
+- 远超 §1906 记录的"虚拟 tick 只到 418" ⇒ §1906 的 ccount 修复**可能已生效**，
+  虚拟时钟确实在推进（5191 tick ≈ 52 秒，与 55 秒运行吻合）。
+- 局限：尝试两次读增量时，第一次 `monitor halt` 后板子一直停住
+  （两次 ccount 完全相同），无法测出实时增量；已 `monitor resume` 恢复。
+- **与 §2833 的表面矛盾**：tick 在推进（5191）但 dispatch 260 万次仅
+  23 次到期 ⇒ 若 timer 的 expire 也按同一时钟算，不该这么低。
+  可能的解释：绝大多数 active timer（18 个）的 expire 被设成了很大的值
+  或已触发后 expire=0 但 active 未清；或 `cnx_connect_next_ap_timeout`
+  的 expire 计算有误。供 sub-10 继续查，不要只盯"tick 推进慢"。
