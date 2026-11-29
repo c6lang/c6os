@@ -13830,3 +13830,14 @@ if (q != 6) continue;                       // ← 广播信标在这里被丢�
 （保留 -DS3_DMA_EN_CLR），让 0x60035128 保持 0，验证：
 `sta_recv_mgmt`/`m f auth`/`m f assoc` 是否 > 0，且 rst:0xc 仍 0。
 若有效，再加 `-DS3_TX_BIT0_LATE` 验证 TX。
+
+### §2822 build 开关核对（第271轮，供 sub-8）
+
+`/tmp/build-extra.sh` 确认：
+- `-DS3_DMA_EN_CLR` 与 `-DS3_DMAEN_FIX` **确实同时存在**（§2821 矛盾属实）
+- `-DS3_TX_BIT0_LATE` **未启用**（§9885 发帧前补 TX bit0 的代码不生效）
+- `-DS3_TX_KICK` 已启用，但 §9845 注释说"此前 S3_TX_KICK 为什么没有任何效果"
+- `S3_DMA_EN_CLR` 的清零在 `s3_rx_scan_mgmt` 每泵执行（10165 行）
+
+⇒ sub-8 实验 A（去 DMAEN_FIX 让 0x60035128 保持 0）基准正确。
+若 A 后 `sta_recv_mgmt>0` 但无 auth，实验 B 加 TX_BIT0_LATE 是合理下一步。
