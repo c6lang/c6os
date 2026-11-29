@@ -13436,3 +13436,30 @@ a1=0x8bd945d0  windowbase=9(非4倍数!)  windowstart=0xaaaa
 **让系统不重启**。用 GDB 在 `_vec_default` 入口下断点/读 `exccause` 与
 调用栈，定位谁写坏了 windowbase（9 非 4 倍数）与 WS(0xaaaa)。
 一旦系统能稳定运行 10 秒以上，再重新评估 RX —— 之前的 RF 结论都要作废。
+
+### §2795-§2797 第270轮：52 次异常重启的深挖
+
+- 试过让 `port_core_id()` 不再读 PRID（崩溃 `epc1=0x40378e03` 正是
+  `port_core_id+3` 的 `rsr.prid`），**重启次数不变**（仍 52 次）⇒ 不是根因，
+  已撤销。
+- 试过禁用 `s3_wifi_isr_poll` 里的"关 RX→写基址→开 RX"踢活（崩溃
+  `epc1=0x420130af` 落在这段里），**重启次数不变** ⇒ 也不是根因，已撤销。
+- **崩溃现场在变**：
+  - 第一次：`exccause=0x1d`, `epc1=0x40378e03`, `wb=9`, `ws=0xaaaa`
+  - 第二次：`exccause=0x00`, `epc1=0x420130af`, `wb=0xc`, `ws=0x1400`
+  ⇒ 不是单一 bug，而是**多个 windowed ABI/任务切换异常交替触发**。
+- 期间发现一次 flash 布局错乱（分区表指向 `factory@0x10000` 却把
+  c6LOS 烧在 `0x20000`，`esp_image: invalid segment length`），
+  已用 `/tmp/bootloader-16mb.bin` + `/tmp/pt-20000.bin` 重新恢复。
+
+### §2798 结论与交接
+
+**系统每 ~1 秒因未处理异常重启 52 次**，这是零帧的直接原因；
+此前 269 轮关于"RF/寄存器/描述符"的结论全部建立在反复重启的噪声上，
+**必须作废并重测**。但异常源在 windowed ABI 与闭源库任务交互的深处，
+两个明确的单点候选（PRID 读取、DMA 踢活）都已否证。
+
+下一轮若继续，唯一有价值的动作是：
+**用 GDB 在 `_vec_default` 设置硬件断点，抓第一次异常的 `exccause`/
+`depc`/调用栈并定位第一个非法写 windowbase 的地方**，而不是继续
+PHY/寄存器实验。若无法在剩余轮次解决，应如实报告目标未达成。
