@@ -228,6 +228,36 @@ static void rxdesc_dump(const char *tag)
     }
 }
 
+/* §2771 ★ MAC/RX 寄存器真值对照：c6LOS 侧已经量过这些地址，
+ * 但从来没有在**同一块板、同一个固件正常工作**的时刻读到过 IDF 的值。
+ * 这里在 STA_START(关联前)、GOT_IP(关联后) 以及收帧期间各打一遍。 */
+static void macreg_dump(const char *tag)
+{
+    printf("[mreg] %s: 3c34=%08x 3c38=%08x 3c24=%08x 3c00=%08x 3c3c=%08x\n", tag,
+           *(volatile unsigned *)(void *)0x60033C34u,
+           *(volatile unsigned *)(void *)0x60033C38u,
+           *(volatile unsigned *)(void *)0x60033C24u,
+           *(volatile unsigned *)(void *)0x60033C00u,
+           *(volatile unsigned *)(void *)0x60033C3Cu);
+    printf("[mreg] %s: 3c5c=%08x 3c60=%08x 3c64=%08x 3080=%08x 3084=%08x\n", tag,
+           *(volatile unsigned *)(void *)0x60033C5Cu,
+           *(volatile unsigned *)(void *)0x60033C60u,
+           *(volatile unsigned *)(void *)0x60033C64u,
+           *(volatile unsigned *)(void *)0x60033080u,
+           *(volatile unsigned *)(void *)0x60033084u);
+    printf("[mreg] %s: 3088=%08x 308c=%08x 3090=%08x 3094=%08x 3098=%08x 35128=%08x\n", tag,
+           *(volatile unsigned *)(void *)0x60033088u,
+           *(volatile unsigned *)(void *)0x6003308Cu,
+           *(volatile unsigned *)(void *)0x60033090u,
+           *(volatile unsigned *)(void *)0x60033094u,
+           *(volatile unsigned *)(void *)0x60033098u,
+           *(volatile unsigned *)(void *)0x60035128u);
+    {
+        extern int phy_get_cca(void);
+        printf("[mreg] %s: cca=%d\n", tag, phy_get_cca());
+    }
+}
+
 static void regi2c_dump(void)
 {
     static const unsigned char blk[6] = { 0x63, 0x66, 0x06, 0x00, 0x60, 0x05 };
@@ -248,6 +278,7 @@ static void h(void *arg, esp_event_base_t base, int32_t id, void *data)
         snap_take(s_snapB);
         xEventGroupSetBits(s_eg, EV_SNAP_B);
         rxdesc_dump("STA_START(关联前)");
+        macreg_dump("STA_START(关联前)");
         esp_wifi_set_promiscuous_rx_cb(promisc_cb);
         esp_wifi_set_promiscuous(true);
         printf("[w] STA_START -> connect (promisc on)\n");
@@ -263,6 +294,7 @@ static void h(void *arg, esp_event_base_t base, int32_t id, void *data)
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         printf("[w] GOT_IP " IPSTR " gw " IPSTR "\n", IP2STR(&e->ip_info.ip), IP2STR(&e->ip_info.gw));
         rxdesc_dump("GOT_IP(已关联)");
+        macreg_dump("GOT_IP(已关联)");
         caldump();
         rxbuf_grab();
         xEventGroupSetBits(s_eg, GOT_IP);
@@ -302,6 +334,7 @@ static void https_task(void *arg)
             printf("\n[https] OK body=%d bytes\n", total);
         }
     }
+    macreg_dump("HTTPS_DONE(收帧之后)");
     esp_http_client_cleanup(c);
     printf("[https] done\n");
     vTaskDelete(NULL);

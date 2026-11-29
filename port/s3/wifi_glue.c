@@ -3575,6 +3575,7 @@ static void *s_wifi_isr_arg[8];
 void (*g_isr_poll_late)(void) = 0;
 
 extern volatile u32 g_s3_diag[40];   /* §1343：扩到 20 项，避开 [8] ISR 计数器和越界的 [12] */   /* §699: 前置声明（定义在文件末尾） */
+volatile u32 g_rxblk_cnt;   /* §2772 独立计数：diag[39] 被 8 处复用，不能当收帧计数 */
 /* §715: PWR 事件寄存器（0x60035118）从未测过。wDev_ProcessFiq 的 TBTT/TSF
  * 定时器事件从 PWR 取（a5=0x1e → wdev_process_tbtt；a6=0x1e0 → tsf_timer）。
  * 扫描 dwells 靠这些定时器推进；如果 PWR 一直为 0，就是"定时器没跑"。 */
@@ -4648,6 +4649,12 @@ void s3_wifi_isr_poll(void)
                           *(volatile u32 *)(void *)0x60033088u,
                           *(volatile u32 *)(void *)0x60033084u,
                           g_s3_rxfix[1], g_s3_rxfix[2]);
+            extern volatile u32 g_rxblk_cnt;
+    s3_ets_printf("[fix2] 3080=%08x 3c34=%08x 3c38=%08x 3c24=%08x rxblk=%u\n",
+                          *(volatile u32 *)(void *)0x60033080u,
+                          *(volatile u32 *)(void *)0x60033C34u,
+                          *(volatile u32 *)(void *)0x60033C38u,
+                          *(volatile u32 *)(void *)0x60033C24u, g_rxblk_cnt);
         }
         {   /* §2766 ★★★★★ **直接修链尾 + 踢活。**
              * 实测 rxdscrnext(0x6003308C) 绝大多数时刻是 0，
@@ -4672,6 +4679,13 @@ void s3_wifi_isr_poll(void)
                     /* 只写 0x6003308C 不生效（踢完立刻又变 0）⇒ 走完整重启：
                      * 关 RX → 重写基址/当前指针 → 开 RX，让 DMA 重新读链。 */
                     *(volatile u32 *)(void *)0x60033084u = 0u;
+                    /* §2771 ★ IDF 同板真值：0x60033080 关联后是 `10000000`，
+                     * 而 c6LOS 是 `1000000C` —— 多出 bit2-3。`mac_rxbuf_init`
+                     * 本来会清低 8 位，说明是**后来**被置上的。这两位的
+                     * 语义很可能是 RX flush/stop，置上后 DMA 不再取描述符。
+                     * 按 IDF 真值清掉低 4 位。 */
+                    *(volatile u32 *)(void *)0x60033080u =
+                        *(volatile u32 *)(void *)0x60033080u & ~0x0000000Fu;
                     *(volatile u32 *)(void *)0x60033088u = bs;
                     *(volatile u32 *)(void *)0x6003308Cu = bs;
                     *(volatile u32 *)(void *)0x60033084u = 0x80000000u;
@@ -12504,7 +12518,9 @@ int __wrap_wDev_AppendRxBlocks(void *a, void *b, void *c, void *d)
 {
     extern int s3_ets_printf(const char *, ...);
     extern volatile u32 g_s3_diag[];
+    extern volatile u32 g_rxblk_cnt;
     int r = __real_wDev_AppendRxBlocks(a, b, c, d);
+    g_rxblk_cnt = g_rxblk_cnt + 1u;
     g_s3_diag[39] = g_s3_diag[39] + 1u;      /* §1578 收帧计数（复用诊断槽） */
     if (g_s3_diag[39] <= 5u) {
         s3_ets_printf("[rxblk] #%u r=%d\n", (u32)g_s3_diag[39], r);
