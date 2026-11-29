@@ -13649,3 +13649,21 @@ profile 是擦除态（SSID/BSSID 全 0）。若 sub-5 卡在凭据问题，可�
 `connect status 0->0` 且无 `ap found`/auth，问题更可能在
 **connect 的触发时机/库的 BSS 链表状态**，而非凭据本身。
 供 sub-5 交叉验证。
+
+### §2811 ★★★★★ connect 时序铁证（第271轮）
+
+稳定日志行号顺序：
+```
+L109:  [wifi] set_config=0
+L182:  [v4]wifi|connect status 0 -> 0     ← connect 在扫描循环之前!
+L1215: [v4]wifi|connect status 0 -> 0
+L1754: [wifi] scan_get_ap_num=0 num=0     ← 扫描循环结束后才统计
+L1929: [wifi] 关联超时（15000 ms）
+```
+⇒ **库在 `set_config`/`start` 阶段就自动 connect 了，那时 BSS 链表为空**，
+所以没有 `ap found`、没有 auth/assoc。`S3_CONNECT_IN_LOOP`（扫描后 connect）
+形同虚设——`conn_done` 那一支可能根本没执行，或执行时库已经处于
+连接中状态而早退。§8510 注释描述的"库先连接、后统计"完全命中。
+
+**下一步方向**：阻止库过早 connect（或在 connect 之前完成 seed），
+关键是让 seed 发生在 L182 之前，而不是 L1215 之后的扫描循环里。
