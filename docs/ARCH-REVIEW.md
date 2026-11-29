@@ -13783,3 +13783,20 @@ sub-6 按反汇编校正了 `S3_RX_FEED` 的 eb/wrapper 布局：
 构造**只读副本**喂库，**不要写 ni+152/ni+228**，先只验证
 `sta_recv_mgmt>0`；随后把 `wifi_glue.c:8581` 的 `if (r != 0 || num == 0)`
 改为优先读 flash 侧已写入的 `g_s3_scan_ar`/`g_s3_scan_rc`。
+
+### §2820 RX 管理帧筛选逻辑交叉验证（第271轮，供 sub-7）
+
+`wifi_glue.c:1333-1340` 现有筛选：
+```
+if ((f0 & 0x0cu) != 0u) continue;          // 只留 type=0 管理帧
+for q in 0..5: if (b[i+4+q] != own[q]) break;  // addr1 == 本机 MAC
+if (q != 6) continue;                       // ← 广播信标在这里被丢弃!
+```
+802.11 帧布局：`b[i+0..1]`=frame control(f0,f1)，`b[i+4..9]`=addr1(目的)，
+`b[i+10..15]`=addr2(源)，`b[i+16..21]`=addr3(BSSID)。
+广播信标 addr1 = ff:ff:ff:ff:ff:ff ≠ 本机 MAC ⇒ 被 `continue` 丢弃，
+这就是 sub-6 "候选帧=0" 的直接原因。
+
+**sub-7 方案确认可行**：放宽这段筛选，对 `f0==0x80` 的 beacon 用
+`addr3`（b[i+16..21]）== dc:d8:7c:5a:7a:46 校验 BSSID，构造只读副本
+喂库。注意 `f0 & 0x0c` 对 beacon(0x80) = 0，已满足 type=0。
