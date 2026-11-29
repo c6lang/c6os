@@ -14102,3 +14102,23 @@ cnx_connect_next_ap_timeout → ieee80211_timer_process(7,25,0)
 **供 sub-11**：确认 a3 是否为 g_cnxMgr；若是，正确的播种目标是
 `*(g_cnxMgr+0x74)` 指向的记录 +4..9，写入 dc:d8:7c:5a:7a:46。
 注意偏移 0x74=116 与 sub-9 试的 0xf28 完全不同。
+
+### §2838-§2839 第272轮子代理 sub-11：ppq=7 可无歧义解除，但零 BSSID 崩溃
+
+- ppq=7 瓶颈**已可无歧义解除**（`Try to connect` 0→4）。
+- 但 handoff 实际读取的记录**不是** `g_cnxMgr+0xf28` 数组中的任何一条：
+  播种数组全部条目、强制槽 0、写 profile+147 均**未改变打印值**（全零 BSSID）。
+- 日志线索：`ap found` 前紧邻 `[zalloc] -> 3fcc8db8` / `3fcc8f98`
+  ⇒ 怀疑 handler `g_timer_info[25]`(0x4201a234) 在调用 handoff 前
+  **重新 zalloc/清零了 BSS 记录**，覆盖了我们播的种子。
+- 实验数据：`Try=4`/`ap found=4`，但 BSSID=`0:0:0:0:0:0`，
+  `auth/assoc/GOT_IP/status=200`=0，`rst:0xc`=4（崩溃换进展，
+  不满足成功判据）。已回退，工作区干净。
+
+### §2840 下一轮唯一方向（监督者亲自执行）
+
+**用 GDB 硬件断点在 `0x4204b679`（ap found 打印点）当场抓 `a2` 寄存器
+值与来源**，核对零 BSSID 记录的真实分配路径；重点看
+`ieee80211_timer_do_process` → handler `g_timer_info[25]`(0x4201a234)
+是否在 handoff 前 zalloc + memset BSS。在此之前任何 ppq=7 开启
+都会以 `rst:0xc` 换进展。
