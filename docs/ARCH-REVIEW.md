@@ -14472,3 +14472,40 @@ S3_HEAP_SELFHEAL:   0 (未启用!)
 2. 再启用动态缓冲 8→64 的开关，验证 type3 池不再耗尽。
 3. 若堆遍历损坏仍存在，启用堆自愈。
 这三条都直接指向 `getmgtframe` 返回 NULL 的根因，比泛泛"扩容 eb 池"更精确。
+
+### §2862-§2864 ★★★★★★★★★★ 第272轮里程碑：AUTH 构造打通（eb 池耗尽修复）
+
+sub-17 坐实并修复了 `ieee80211_send_mgmt` 返回 1（AUTH 构造失败）的根因：
+
+**根因**：`S3_EB_LIMIT_SWEEP` 给 idx3（管理帧）eb 描述符写的上限是 **16**，
+扫描 632/686 个 AP 期间 `used` 涨到 16=limit ⇒ `ic_ebuf_alloc(0,3,32)`
+返回 NULL ⇒ `getmgtframe` 失败 ⇒ AUTH 构造不出。
+实证：limit=16 时 `[ebx] u=16,l=16`；limit=64 时 `u=33,l=64`（不耗尽）。
+
+**关键澄清**：`m f auth` 是 `auth_construct` 在 getmgtframe **失败**时打的
+失败日志，成功时不出现！之前 272 轮把 `m f auth` 当成功判据是完全反的。
+真正的成功判据是 `ieee80211_send_mgmt` 返回 0 + `[cone] r=0`。
+
+**修复**（已提交到代码）：
+1. `wifi_glue.c:10307` idx3 eb 上限 16→64（不预分配、不动其它描述符，
+   避免撑爆 57KB 堆）。
+2. 新增 `S3_AUTH_PUSH_CB_ONLY`：保留 `s3_auth_push` 记录 node 的回调，
+   去掉会触发 windowed 崩溃的 `s3_auth_push_now` 状态推送
+   （后者经 `s3_call_win_a4(ieee80211_sta_new_state,...)` 崩溃，§2857）。
+3. build 脚本固化有效配置：`-DS3_AUTH_PUSH2` → `-DS3_AUTH_PUSH_CB_ONLY`。
+
+**监督者复测**（固化配置，可复现）：
+```
+[cone] r=0 ×126 (send_mgmt 成功)   [cone] r=1 ×255 (仍有失败)
+[ebx] u=3,l=64 (send时)   tx=9   rst:0xc=0 rst:0x7=0 scan1=17
+assoc=0 GOT_IP=0 status=200=0
+```
+⇒ **AUTH 已构造并入队发送**，无崩溃、系统稳定。`r=1` 残存说明 eb 仍有
+波动，且 assoc/GOT_IP 属于 **AUTH 发出后 AP 响应/状态机推进的下一层问题**。
+
+### §2865 下一轮方向
+
+不再属于 eb 池耗尽。聚焦：AUTH 发出后为何没有 assoc？
+- AP 是否回应了 AUTH（查 RX 环 / `[rxprobe]` / `[pmisc]`）
+- 库状态机是否推进到 assoc（查 g_cnxMgr / `sta_recv_mgmt`）
+- `r=1` 的 255 次失败：eb 是否偶发耗尽（可能需更大 limit 或及时归还）

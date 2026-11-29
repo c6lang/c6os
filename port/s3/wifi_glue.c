@@ -4167,7 +4167,7 @@ __attribute__((section(".flash.text")))
 __attribute__((section(".flash.text")))
 static int s3_wpa_cb_ret0(void) { return 0; }
 
-#if defined(S3_AUTH_PUSH) || defined(S3_AUTH_PUSH2)
+#if defined(S3_AUTH_PUSH) || defined(S3_AUTH_PUSH2) || defined(S3_AUTH_PUSH_CB_ONLY)
 /* §1992 ★★★★★ **把状态机直接推到 AUTH（1）。**
  * 这个桩就是 `*(u32*)(g_ic+0x1b4)+8` 那个回调（真板 `ap found` 之后被
  * `callx8` 调用，参数 a10 = bss+4 = bssid 指针）。
@@ -4265,7 +4265,7 @@ void s3_wpa_cb_install(void)
     /* §1989 真板实测：这个回调返回**非 0 会走黑名单**（`add bssid … to
      * blacklist` + `remove … from rc list` + `connect status 1 -> -1`），
      * 返回 **0** 才是成功路径（`beqz a10, 0x42048c58`）。 */
-#if defined(S3_AUTH_PUSH) || defined(S3_AUTH_PUSH2)
+#if defined(S3_AUTH_PUSH) || defined(S3_AUTH_PUSH2) || defined(S3_AUTH_PUSH_CB_ONLY)
     tbl[2] = (u32)(void *)&s3_auth_push;       /* +8：§1992 只记 BSS 指针 */
 #else
     tbl[2] = (u32)(void *)&s3_wpa_cb_ret0;     /* +8：§1988 发 AUTH 的入口 */
@@ -6533,8 +6533,41 @@ void s3_top_send_auth(void)
          * 里的 `ieee80211_getmgtframe`（= `roundup2(30,4)` → `ic_ebuf_alloc(0,3,32)`）
          * 恒返回 NULL ⇒ `ieee80211_send_mgmt` 返回 1，AUTH 帧从未构造出来。
          * 先清空 AP 列表，把 eb 还给池子，再看 send_mgmt 的返回值是否变 0。 */
-        { extern int esp_wifi_clear_ap_list(void); (void)esp_wifi_clear_ap_list(); }
+        { extern int esp_wifi_clear_ap_list(void);
+          int cr = esp_wifi_clear_ap_list();
+          s3_ets_printf("[ebd] clear=%d\n", cr); }
 #endif
+        /* §2861 一次性打印**真正被库使用**的 eb 描述符状态（两个候选基址）：
+         * 发 AUTH 前若 desc3 的 used>=limit 或空闲链头为 0，
+         * 就坐实 getmgtframe→ic_ebuf_alloc 返回 NULL 的机制。 */
+        {
+            extern unsigned char g_eb_list_desc[];
+            extern unsigned char *g_eb_list_desc_ptr;
+            static u8 s_ebd_done;
+            volatile unsigned char *bs[2];
+            u32 p;
+            u32 bi, k;
+            if (s_ebd_done == 0u) {
+                s_ebd_done = 1u;
+                p = (u32)g_eb_list_desc_ptr;
+                bs[0] = (volatile unsigned char *)(void *)g_eb_list_desc;
+                bs[1] = (volatile unsigned char *)(void *)p;
+                s3_ets_printf("[ebd] sym=%x ptr=%x\n",
+                              (unsigned)(u32)(void *)g_eb_list_desc, (unsigned)p);
+                for (bi = 0u; bi < 2u; bi++) {
+                    if (bs[bi] == 0) { continue; }
+                    for (k = 2u; k <= 4u; k++) {
+                        volatile unsigned char *d = bs[bi] + k * 20u;
+                        s3_ets_printf("[ebd] b%u i%u head=%x used=%u lim=%u type=%u\n",
+                                      (unsigned)bi, (unsigned)k,
+                                      (unsigned)*(volatile u32 *)(void *)d,
+                                      (unsigned)*(volatile u16 *)(void *)(d + 14u),
+                                      (unsigned)*(volatile u16 *)(void *)(d + 16u),
+                                      (unsigned)d[8]);
+                    }
+                }
+            }
+        }
         *(volatile u32 *)(void *)0x500003E8u =
             (u32)ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
         s3_ets_printf("[cone] r=%d\n",
@@ -10274,8 +10307,11 @@ void s3_timer_sweep(void)
          * 而 §2286 反汇编 ROM 确认分配器只检查 `limit != 0 && used < limit`。
          * 把所有 11 个描述符的上限都抬到 64 会把 57KB 的端口堆撑爆
          * （真板 `[heap] 分配失败 n=1700`）。
-         * 认证帧只用 type 3，所以只给它 16 个位置就够了。 */
-        *(volatile unsigned short *)(void *)(d + 3u * 20u + 16u) = 16u;
+         * §2863 真板实测：扫描期间 `used` 从 3 涨到 **16 = limit**，
+         * 也就是说 16 个位置在 632/686 个 AP 的扫描中会被全部占满，
+         * `ic_ebuf_alloc(0,3,32)` 恰好在发 AUTH 的时刻返回 0。
+         * 只把 idx3 上限抬到 64（不预分配内存、不动其它描述符）。 */
+        *(volatile unsigned short *)(void *)(d + 3u * 20u + 16u) = 64u;
     }
 #endif
 #ifdef S3_SET_TXPOWER
@@ -10603,9 +10639,32 @@ void s3_timer_sweep(void)
            *   空闲链头为 0 ⇒ 确实一个空闲 EB 都没有（这次结论是对的，
            *   但依据换成了正确的那个字段）。 */
           { extern unsigned char g_eb_list_desc[];
+            extern unsigned char *g_eb_list_desc_ptr;
+            static u32 s_ebx_n;
             volatile u32 *ebd = (volatile u32 *)(void *)g_eb_list_desc;
             s3_ets_printf("[eb] free_list=%x size=%x cnt=%x\n",
-                          (unsigned)ebd[0], (unsigned)ebd[6], (unsigned)ebd[4]); }
+                          (unsigned)ebd[0], (unsigned)ebd[6], (unsigned)ebd[4]);
+            /* §2862 每 25 轮打印真实库基址（g_eb_list_desc_ptr）与符号基址
+             * 的 idx3 描述符，区分「池耗尽」与「写错基址」。 */
+            if ((s_ebx_n++ % 25u) == 0u) {
+                u32 p = (u32)g_eb_list_desc_ptr;
+                volatile unsigned char *d1 =
+                    (volatile unsigned char *)(void *)g_eb_list_desc + 60u;
+                volatile unsigned char *d2 =
+                    p != 0u ? (volatile unsigned char *)(void *)p + 60u : 0;
+                s3_ets_printf("[ebx] n=%u p=%x sym(head=%x,u=%u,l=%u,t=%u) "
+                              "ptr(head=%x,u=%u,l=%u,t=%u)\n",
+                              (u32)g_s3_diag[32], (unsigned)p,
+                              (unsigned)*(volatile u32 *)(void *)d1,
+                              (unsigned)*(volatile u16 *)(void *)(d1 + 14u),
+                              (unsigned)*(volatile u16 *)(void *)(d1 + 16u),
+                              (unsigned)d1[8],
+                              d2 != 0 ? (unsigned)*(volatile u32 *)(void *)d2 : 0u,
+                              d2 != 0 ? (unsigned)*(volatile u16 *)(void *)(d2 + 14u) : 0u,
+                              d2 != 0 ? (unsigned)*(volatile u16 *)(void *)(d2 + 16u) : 0u,
+                              d2 != 0 ? (unsigned)d2[8] : 0u);
+            }
+          }
           s3_ets_printf("[tx] n=%u tx=%u ret=%x ss=%u probe=%u irq=%u til=%u rssi=%d\n",
                         (u32)g_s3_diag[32], (u32)g_s3_diag[5],
                         (u32)g_s3_txret, (u32)g_s3_diag[6],
