@@ -351,6 +351,20 @@ void s3_mac_hw_set(void)
 }
 #endif
 
+#ifdef S3_RTC98
+/* §2588 ★★★★★★★ **按 IDF 同锚点快照补 `0x60008098`。**
+ * 同锚点差分（41 项 RTC_CNTL 逐项比对）：
+ *   0x60008098 : IDF = 0x4007EE00   我们 = **0**
+ *   0x60008090 (DIG_PWC) / 0x60008094 (DIG_ISO) : 两边一致
+ * 其余 35 项一致 ⇒ **这是我们全 0、IDF 有值的唯一一处**，
+ * 且位于 RTC_CNTL 的模拟/偏置控制区，很可能与 RF 前端上电相关。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_rtc98_set(void)
+{
+    *(volatile u32 *)(void *)0x60008098u = 0x4007EE00u;
+}
+#endif
+
 #ifdef S3_SNAP_PHY
 /* §2586 ★★★★★ **在 `register_chipv7_phy()` 返回点做寄存器快照。**
  *
@@ -609,6 +623,9 @@ int s3_win_phy_enable(void)
      * 很可能让 RF 校准结果无效。
      * 端口原来是在周期扫描里才写（太晚）。 */
     { extern void s3_mac_hw_set(void); s3_mac_hw_set(); }
+#endif
+#ifdef S3_RTC98
+    { extern void s3_rtc98_set(void); s3_rtc98_set(); }
 #endif
 #ifndef S3_QUIET_PHY
     s3_ets_printf("[phy] calling register_chipv7_phy(mode=%d)\n", (int)S3_PHY_CAL_MODE);
