@@ -4573,7 +4573,7 @@ void s3_rx_rearm(void)
                 g_s3_rxa[3] = g_s3_rxa[3] + 1u;
                 /* §2757 ★ **UART 直打**：GDB 读被地址漂移反复坑过，
                  * 打印不受影响。只打前 4 帧，避免刷屏干扰时序。 */
-                if (g_s3_rxa[3] <= 4u) {
+                if (b[0] != 0xEFu || b[1] != 0xBEu || b[2] != 0xADu || b[3] != 0xDEu) {
                     extern int s3_ets_printf(const char *, ...);
                     s3_ets_printf("[rxd] n=%u ctrl=%08x buf=%08x nex=%08x dl=%u "
                                   "b=%02x %02x %02x %02x %02x %02x %02x %02x "
@@ -4581,6 +4581,10 @@ void s3_rx_rearm(void)
                                   g_s3_rxa[3], c, (u32)buf, nx, len,
                                   b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],
                                   b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]);
+                    s3_ets_printf("[rxd+] %02x %02x %02x %02x %02x %02x %02x %02x "
+                                  "%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                                  b[16],b[17],b[18],b[19],b[20],b[21],b[22],b[23],
+                                  b[24],b[25],b[26],b[27],b[28],b[29],b[30],b[31]);
                 }
                 /* §2751 ★ **连续 8 帧各存一个槽位**：不能只看首帧。
                  * 槽 = 24 字节，长度另存 g_s3_pll（本构建未启用）。
@@ -4643,7 +4647,14 @@ void s3_wifi_isr_poll(void)
             if (hd >= 0x3fc88000u && hd < 0x3fcf0000u && hd != cur) {
                 *(volatile u32 *)(void *)0x60033084u = 0u;    /* 先关 RX */
                 *(volatile u32 *)(void *)0x60033088u = hd;    /* 写正确基址 */
-                *(volatile u32 *)(void *)0x6003308Cu = hd;    /* 当前描述符复位 */
+                *(volatile u32 *)(void *)0x6003308Cu = hd;
+                /* §2760 ★ **清 rxdscrlast 的粘性完成标志。**
+                 * 实测 0x60033090 长期是 `010caa60`（bit24 置位）。若它是
+                 * "硬件已完成"的粘性位，DMA 会认为自己早已完成而不再搬运。
+                 * 从未有人清过它 —— 单变量实验：清零。 */
+                *(volatile u32 *)(void *)0x60033090u = 0u;
+                *(volatile u32 *)(void *)0x60033094u = 0u;
+                *(volatile u32 *)(void *)0x60033098u = 0u;    /* 当前描述符复位 */
                 *(volatile u32 *)(void *)0x60033084u = 0x80000000u;
                 g_s3_rxfix[3] = g_s3_rxfix[3] + 1u;
                 /* §2748 ★★★★★ **把 WiFi 射频重新打开。**
