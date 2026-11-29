@@ -13247,3 +13247,66 @@ IDF 风格地址，并让库自己重链（不要我们的 rearm/闭环补丁）
 
 **下一轮先单变量开 `S3_SCAN_CB_FN`**（成本最低、子代理明确点名），
 若 AP 仍为 0，再实现一个真实的 `esp_event_post` 收 `SCAN_DONE`。
+
+### §2782 ★★★★★ **第267轮：混杂回调零响应 —— 空口零帧的直接证据**
+
+IDF 同板固件靠 `esp_wifi_set_promiscuous_rx_cb()` 注册的回调立刻看到信标
+（`[promisc0] ... hdr: 50 00 3a 01 ...`）；c6LOS 之前只调
+`esp_wifi_set_promiscuous(1)` 而**从未注册回调**，所以"开了混杂也没帧"
+的结论是方法错误。
+
+本轮在 `S3_PROMISC` 分支里注册 `s3_promisc_cb()`（放 `.flash.text` 避免
+IRAM 溢出 76 字节），把前 8 个帧头打到 UART：
+
+```
+[promisc] r=0        ← 混杂模式打开成功
+[pmisc] ...          ← 一行都没有（55 秒）
+```
+
+⇒ **混杂回调从未被调用，空中一帧都没进到 MAC**。这是比之前所有
+"描述符里没帧/suc_eof 是假的/rxblk=0"都更上游、更硬的证据：
+问题不在过滤、不在描述符链、不在协议栈，而在 **RF/基带 → MAC** 这一段。
+
+### §2783 **PHY enable 相关代码确认已编入，但计数读回恒 0**
+
+- 反汇编 `osi_phy_enable@0x4037c0a8` 确认 `phy_wifi_enable_set(1)` 与
+  `g_s3_phyen[0]++` 都编进了：
+  `4037c0df: call8 s3_win_phy_enable_hook`、
+  `4037c0ea: movi a10,1`、`4037c0ed: callx8 phy_wifi_enable_set`、
+  `4037c0f9: l32i a9,[g_s3_phyen]`、`4037c100: s32i a9+1,[g_s3_phyen]`。
+- `s3_win_phy_enable_hook` 链接的是 `win_island.c:615` 的真实现
+  （带 printf、`call8 s3_win_phy_enable`），不是 `wifi_stub.c:28` 的 -1 桩。
+- 但 GDB 反复读 `g_s3_phyen@0x3fcc6ba0` 都是全 0，而 UART 日志里
+  "OSI _phy_enable 回调进入"出现 104 次。
+  ⇒ 计数写入的 D 段与 GDB halt 后读到的镜像不一致（可能重定位/复位），
+  **这个计数值不可作为证据**；此前基于它说"PHY 没开"的推断作废。
+
+### §2784 本轮最终结论
+
+- 空口零帧已由混杂回调直接证实（§2782）。
+- 校准数据逐字节与 IDF 一致（`c7020000` + 本机 MAC，1904 字节，rc=0）。
+- RX 环已扩到 12 个且闭环，`menuconfig[0]=12` 实测生效。
+- MAC/RX 全部寄存器与 IDF 同板真值一致（`3080=10000000`、
+  `3c34=19a8f9e0`、`308c` 会推进）。
+- `phy_wifi_enable_set(1)` 确实在 OSI enable 路径里被调用。
+- **仍然零帧** ⇒ 剩余唯一未解释的是闭源 `libphy`/`register_chipv7_phy`
+  的**运行时状态**（RX 前端增益/AGC/天线开关），这部分在 c6LOS 里
+  与 IDF 唯一已知的差别是 **调用顺序与 enable/disable 频率**：
+  IDF 由 `esp_phy_enable()` 在 `ppTask`/scan 的每个相位按需调用；
+  c6LOS 的 `osi_phy_disable()` 无条件 `phy_wifi_enable_set(0)`，
+  且扫描期间 enable/disable 反复交替。
+
+### §2785 给下一轮的交接（唯一方向）
+
+**不要再改寄存器、描述符、事件桩或回调。** 下一轮做一次
+**PHY 生命周期对齐实验**：临时把 `osi_phy_disable()` 改成空函数
+（不再 `phy_wifi_enable_set(0)`），让 PHY 全程保持 enable，
+然后用混杂回调判据（`[pmisc]` 是否出现）判断：
+- 出现帧 ⇒ 根因是 disable/enable 反复交替，进一步做细粒度相位对齐；
+- 仍零帧 ⇒ 根因在 `register_chipv7_phy` 的调用参数/时机，
+  只能从 IDF `esp_phy_enable` 的完整调用序列逐条镜像。
+
+### §2786 §2785 实验已否证
+
+把 `osi_phy_disable()` 改成空函数（PHY 全程 enable）后重跑：
+`[pmisc]` 仍 **0 行**、`assoc=0`。⇒ enable/disable 交替不是根因，改动已撤销。

@@ -3171,7 +3171,11 @@ static int osi_phy_enable(void)
         extern void phy_wifi_enable_set(unsigned char enable);
         int rc = (s3_win_phy_enable_hook() == 0) ? 0 : -1;
 #ifdef S3_PHY_WIFI_SET
-        if (rc == 0) { phy_wifi_enable_set(1); }
+        /* §2783 ★★★★★ **无条件重开 PHY**：`osi_phy_disable()` 每次都会
+         * `phy_wifi_enable_set(0)`，扫描/省电反复调它；而 rc 恒 1 让
+         * 原来的 `if (rc==0)` 永远不执行 ⇒ PHY 长期关闭，混杂回调零响应。
+         * IDF 的 enable 路径不看 rc，直接开。 */
+        phy_wifi_enable_set(1);
         {   /* §2739 **记录 osi_phy_enable 的执行与 rc**。
              * 之前 rc 恒为 1 ⇒ `phy_wifi_enable_set(1)` 从未执行过。 */
             extern volatile u32 g_s3_phyen[3];
@@ -6643,6 +6647,13 @@ void s3_hw_start_once(void)
             extern int esp_wifi_set_promiscuous_filter(void *f);
             unsigned int m_ = 0xFu;         /* mgmt|ctrl|data|misc */
             (void)esp_wifi_set_promiscuous_filter((void *)&m_);
+            /* §2782 ★ **注册真正的混杂回调**：IDF 靠它同板立刻看到信标。
+             * 之前只开混杂模式却从不注册回调，自然一帧都取不到，
+             * 之前"混杂开了也没帧"的结论作废。 */
+            {
+                extern void s3_promisc_cb_install(void);
+                s3_promisc_cb_install();
+            }
             (void)esp_wifi_set_promiscuous(1);
         }
 #endif
@@ -13416,3 +13427,23 @@ int hexstr2bin(const char *hex, u8 *buf, u32 len)
  * 实际就是 `const char *WIFI_EVENT = "WIFI_EVENT";` 的 4 字节指针。
  * 闭源库把它当指针比较/透传，我们的事件桩不解引用，给个合法指针即可。 */
 const char *WIFI_EVENT = "WIFI_EVENT";
+
+/* §2782 混杂回调：把前 8 个帧的头部直接打到 UART，不依赖描述符读取。 */
+volatile u32 g_promisc_cnt;
+__attribute__((section(".flash.text"), noinline))
+void s3_promisc_cb(void *buf, int type)
+{
+    extern int s3_ets_printf(const char *, ...);
+    unsigned char *p = (unsigned char *)buf;
+    u32 n = ++g_promisc_cnt;
+    if (n <= 8u) {
+        s3_ets_printf("[pmisc] n=%u t=%d hdr: %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x\n",
+                      n, type, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]);
+    }
+}
+__attribute__((section(".flash.text"), noinline))
+void s3_promisc_cb_install(void)
+{
+    extern int esp_wifi_set_promiscuous_rx_cb(void *cb);
+    (void)esp_wifi_set_promiscuous_rx_cb((void *)s3_promisc_cb);
+}
