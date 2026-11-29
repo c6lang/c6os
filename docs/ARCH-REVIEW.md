@@ -14164,3 +14164,45 @@ movi a3,147    ; profile BSSID 偏移
 ```
 这些与 sub-9/11 播种的 profile+147 / g_cnxMgr+0xf28 一致但都无效，
 说明 `ap found` 打印用的对象来自另一条链（GDB 断点抓 a2 最直接，sub-12 在做）。
+
+### §2843-§2845 第272轮收官：S3_NODE_BSSID 实验否证 + 板子 flash 破坏恢复
+
+**实验（干净基线 + `-DS3_NODE_BSSID -DS3_TIMER_MSG_NO_DROP`）**：
+```
+Try to connect=4  ap found=4  auth=0  assoc=0  GOT_IP=0  status=200=0
+rst:0xc=4  rst:0x7=0  scan1=17  (日志 5831 行)
+ap found, mac=0:0:0:0:0:0   ← 仍然全零！
+```
+⇒ **§2841 假设否证**：`s3_node_fix_bssid()` 补的那个 24 字节 zalloc 对象
+**不是** `ap found` 打印所用的对象。但有个新线索：`ap found` 后紧邻
+`[zalloc] -> 3fcc8db4`，`[tx] tx=8`（比基线 tx=2 高）⇒ 帧确实在发。
+
+**崩溃现场**（GDB 读 `0x50000100` / `0x50001900`）：
+```
+first-exc: cause=0x120(double-exc + cause 0x20), epc1=0x4204eac2
+           excvaddr=0x8037e7f8 (代码地址当数据访问)
+           windowbase=0xe(非4倍数), windowstart=0x5500
+depc=0x40379d58 (s3_trap 入口)
+```
+`epc1` 反汇编落在 `ieee80211_sta_new_state` 附近 ⇒ 又是 windowed ABI
+异常（与 §2818 同族）。
+
+**环境插曲**：中断 sub-12 后发现 flash 被破坏
+（`Invalid image block`, `0x8000` 读出 ASCII 文本，`rst:0x7` 看门狗循环）。
+用 `esptool write-flash 0x0 bootloader + 0x8000 pt-20000 + 0x20000 c6os.bin`
+完整重烧恢复；基线复测 `rst:0x7=0 rst:0xc=0 scan1=17`，工作区干净。
+
+### §2846 第272轮最终状态与目标交接
+
+**本会话累计已验证解决**：
+1. 52 次 `rst:0xc` 异常重启根源消除，系统稳定跑满 55 秒（§2804）。
+2. 扫描计数 0→1（§2812）。
+3. 连接 FSM 瓶颈定位到 ppq=7 信箱丢弃（§2835），解除可得 `Try to connect`/`ap found`。
+
+**仍未解决（最后卡点）**：
+- `ap found` BSSID 全零 → 发 AUTH 时触发 windowed ABI 异常（`rst:0xc`）。
+- 播种 `g_cnxMgr+0xf28` / profile+147 / 24字节 zalloc 对象均无效；
+  `ap found` 读的对象来源未明（sub-12 的 GDB 断点诊断未完成）。
+- 无 `GOT_IP` / `status=200` / `<title>腾讯网</title>`。
+
+**目标未达成，保持 active。** 同板 IDF 参考固件完整成功，硬件/AP/凭据正常。
