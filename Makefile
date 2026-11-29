@@ -301,7 +301,7 @@ $(BUILD)/obj/irq.o: port/s3/irq.c
 
 $(BUILD)/obj/irq_asm.o: port/s3/irq.S
 	@mkdir -p $(BUILD)/obj
-	$(XTGCC) -mabi=$(S3_ABI) -c $< -o $@
+	$(XTGCC) -mabi=$(S3_ABI) $(S3_CDEFS) -c $< -o $@
 
 $(BUILD)/obj/lmac_tramp.o: port/s3/lmac_tramp.S
 	@mkdir -p $(BUILD)/obj
