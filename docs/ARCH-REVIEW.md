@@ -14670,3 +14670,25 @@ xphyQueue@0x3fcef904 = 0x3fcc80cc (队列句柄非0)
 
 **目标仍未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
 `goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
+
+### §2878 第273轮实验：S3_PP_PUMP 启用因 IRAM 溢出 12 字节失败
+
+尝试加 `-DS3_PP_PUMP`（§2872 发现的未启用开关）→ 链接失败：
+```
+ld: region 'IRAM' overflowed by 12 bytes
+```
+记录 `g_s3_pptask_entry` 的代码（wifi_glue.c:3025-3055）在 IRAM 段，
+而当前 IRAM 余量≈0，无法直接容纳。需要先腾出 ≥12 字节 IRAM
+（移除一处不重要的 IRAM 诊断打印/把某段移到 .flash.text），
+再启用 PP_PUMP —— 这是叠加改动，本轮未继续。已恢复基线
+（`cone0=126 tx=9 rst:c=0 scan1=17`，工作区干净）。
+
+### §2879 第273轮最终交接
+
+**已定位的两条独立断链**（均有现成修复但因深层约束无法直接启用）：
+1. `S3_PP_PUMP` 未启用 → ppTask 从未被泵；启用则 IRAM 溢出 12 字节（需先腾空间）。
+2. `__wrap_pp_post` 吞掉 ROM 的 ppq=23/25 完成信号；放行则早期冻结
+   （data=0 是约定信号，需配套 PP 层状态就绪）。
+
+**目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
+`goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
