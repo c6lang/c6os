@@ -15411,3 +15411,37 @@ TX-done 走 Success、assoc/GOT_IP。
 **sub-34 现实评估**：只再投入一轮做 core1 实验；若仍 Collision/ShortRetryFail，
 软件侧才真正穷尽，需第二台设备空口旁听。验收无捷径（GOT_IP/腾讯网日志
 均出自 IDF，不算 c6LOS 达成）。
+
+### §3000-§3003 ★★★★★★★★ 第279轮 sub-35：core1 原生 ppTask 实验（最后软件路径）否证
+
+实施 sub-34 建议的完整方案（ppTask 迁 core1、LEAN 加回 core1.o、
+启动 core1 调度器、关掉 core0 重复消费）：
+- **成功启动**：`[c1] ppid=2 core=1 ready1=1`、`[c1d] cnt=0 sw=28 core=1`
+  —— ppTask 确实由 core1 调度器运行 28 次并保持在 core1。
+- **但仍停摆**：`[p2] state=2 RUNNING` 后不再切换，`[tx]` 恒为 4
+  （比手动驱动的 9 更低），无 MAC TX-done 位、`assoc/GOT_IP/status=200`
+  全 0，无 `rst:0xc/7`。
+
+⇒ 两核独立窗口绕开了 windowed 破坏，但库消息循环本身在 c6LOS 端口
+仍不推进 TX 状态机。**这是 279 轮后最后一个架构上未测的软件路径，
+现已实测否证——软件侧真正穷尽。**
+
+按纪律：实验代码（S3_PP_CORE1 门控）与 core1.c 栈改动全部回退，
+恢复干净基线重烧确认 `cone0=126 tx=9 rst:c=0 scan1=17`。
+
+### §3004 第279轮最终状态与目标交接（诚实结论）
+
+**目标未达成**：c6LOS 自身从未出现 `GOT_IP 192.168.68.120` /
+`[https] status=200` / `<title>腾讯网</title>`。`goal-1` 保持 active。
+
+**软件侧已完全穷尽**（279 轮）：所有寄存器/开关/库调用/中断/双核/
+PHY 参数路径均已单变量实测否证；TX-done 恒 TxError/Collision/
+ShortRetryFail。同板 IDF 完整成功——硬件/AP/凭据/RF 无缺陷。
+
+**剩余必要手段（超出当前工具集）**：
+1. 第二台设备空口旁听，确认 AP 是否回 AUTH/ACK（sub-34 漏洞 D：
+   "AP 不 ACK"是推断非观测）；
+2. 同板分时切 IDF 固件做运行态寄存器精细对照（有 flash 风险）。
+
+**诚实评估**：这是一个需要额外硬件/更高权限观测才能继续的问题，
+纯软件侧已无路可走。不应把 IDF 成功当作 c6LOS 达成（违反验收）。
