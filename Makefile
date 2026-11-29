@@ -4624,6 +4624,14 @@ $(WASM_LOAD_BUILD)/c6os.wasm: $(WASM_LOAD_LLS)
 check-wasm-load: $(WASM_LOAD_BUILD)/c6os.wasm $(FAKE_AGENT_WASM)
 	$(WASM_NODE) tools/wasm-run/run-wasm-load.js $< $(FAKE_AGENT_WASM)
 
+# ---- B0：GitHub Pages 语义（无 COOP/COEP）下的静态页 + SAB + Worker ------
+# tools/wasm-browser/serve.mjs 故意不发 COOP/COEP；web/coi-serviceworker.js
+# 负责补头并 reload 一次，web/host-worker.js 在专用 Worker 里用 SAB +
+# Atomics.wait 跑 c6os.wasm + fake_agent.wasm。浏览器是 chromium headless。
+.PHONY: check-wasm-browser-offline
+check-wasm-browser-offline: $(WASM_LOAD_BUILD)/c6os.wasm $(FAKE_AGENT_WASM)
+	$(WASM_NODE) tools/wasm-browser/check-offline.mjs
+
 # ---- P5：真实 uya-agent.wasm 在 c6os wasm 后端跑 `hi`（真实 LLM 回复） ----
 # 配置在 run-agent.sh 运行时 source ~/opencode-suppurt.conf，绝不入库；
 # 若 agent wasm 不存在，run-agent.mjs 只读复用 P1b 的构建脚本生成。

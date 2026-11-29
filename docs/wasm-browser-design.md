@@ -1,0 +1,82 @@
+# 浏览器 / GitHub Pages 跑 TUI agent（设计稿 v0）
+
+> 目标：在**纯静态**页面上运行 TUI 版 uya-agent —— c6os.wasm（Linux ABI 后端）+
+> uya-agent.wasm 都在浏览器里执行，页面可直接部署到 **GitHub Pages**。
+> 沿用上一阶段成果：`docs/wasm-backend-design.md`（c6os wasm 后端、动态装载、
+> syscall 语义、真实 `hi` 请求已验收）。
+
+## 0. 先说结论（两个硬约束）
+
+1. **同步 syscall 需要阻塞**。uya-agent 的 C99 产物把 Linux syscall 编成同步
+   `uya_syscallN(...) -> i64`，宿主 import 必须当场返回。浏览器主线程不能阻塞
+   （`Atomics.wait` 禁用），所以 must-run-in：**专用 Web Worker + SharedArrayBuffer
+   + `Atomics.wait`**。而 SAB 需要跨源隔离（COOP/COEP）；**GitHub Pages 不能设置
+   自定义响应头** → 用 `coi-serviceworker` 方案：注册 SW、由 SW 给响应补
+   `Cross-Origin-Opener-Policy: same-origin` / `Cross-Origin-Embedder-Policy:
+   require-corp`，然后 reload 一次启用。备选：Asyncify（`wasm-opt --asyncify`）
+   或 Chrome JSPI，作为 COI 不可用时的降级。
+2. **浏览器没有裸 TCP/DNS**。uya-agent 自带 TLS，它需要的是**字节流 socket**。
+   浏览器只能 WebSocket/fetch。因此需要一个 **WebSocket ↔ TCP 中继服务**（与
+   GitHub Pages 分离；可部署在 Cloudflare Worker / Deno Deploy / 任意小主机）。
+   页面里 relay URL 可配置；本地验收用 node 中继。DNS 用 **DoH over fetch**
+   （1.1.1.1/cloudflare-dns.com 支持 CORS），不再依赖 UDP 53。
+   明确：**只靠 GitHub Pages 自身无法连外网**；页面静态托管可以，转发必须另有一个
+   relay。这一点在验收与文档里都要写死。
+
+## 1. 架构
+
+```
+浏览器页面（静态，GitHub Pages）
+┌─────────────────────────────────────────────────────────────┐
+│ 主线程: index.html + xterm.js + 设置面板(localStorage)       │
+│   ↕ SAB 环形缓冲（键盘字节/终端输出/窗口尺寸/控制）           │
+│ 专用 Worker: c6os.wasm + uya-agent.wasm + browser-host.js    │
+│   ├─ 同步 syscall → import → 阻塞在 Atomics.wait              │
+│   ├─ 异步代理（net worker 或主线程）:                          │
+│   │    · socket/connect → WebSocket(relay) → TCP 隧道         │
+│   │    · DNS → fetch DoH → DNS 应答（喂回 UDP sendto/recvfrom）│
+│   │    · fs → OPFS/IndexedDB/内存 VFS（无真文件系统）         │
+│   └─ TTY: TCGETS/TCSETS/TIOCGWINSZ/WINSZ 由 shim 模拟         │
+└─────────────────────────────────────────────────────────────┘
+                 │ wss://relay/connect?host=opencode.ai&port=443
+                 ▼
+        WebSocket↔TCP 中继（独立部署）
+```
+
+- 动态装载保持现状：c6os.wasm 的 `c6os_module_load/start/step/exit` 装载
+  uya-agent.wasm；agent 的 `env.uya_wasm_syscall` 转发到 `lx_syscall_wasm`。
+- 跨线性内存拷贝复用 node 阶段的约定（scratch 区 + `memcpy`）。
+- TUI 的终端仿真在页面侧：xterm.js（MIT，vendor 进静态站）或自研最小 ANSI。
+
+## 2. 分解与验收（每步可独立复现）
+
+| 任务 | 内容 | 验收命令 / 期望 |
+|---|---|---|
+| **B0** 静态页 + COI + Worker/SAB | `web/index.html`、`web/coi-serviceworker.js`、`web/host-worker.js`；普通 HTTP（无 COOP/COEP）下 SW 生效、SAB 可用；离线跑 c6os+agent（虚拟 FS、无网络）到首个 syscall / `--tui-demo` 输出 | `make check-wasm-browser-offline` → chromium headless 抓到 `B0-OK` |
+| **B1** WebSocket↔TCP 中继 + DoH | `tools/ws-relay/`：node WS 服务器按连接桥到 TCP；协议文档；DoH 解析器 | `make check-relay` → node 客户端经 WS 对 `opencode.ai:443` 完成 TLS 握手/HTTP 响应，末行 `relay-ok` |
+| **B2** 浏览器网络接入 | 把 B1 的 WS 客户端与 DoH 接进 `web/host-worker.js`；跑真实 uya-agent 一次性 `hi`（headless，无 TUI） | `make check-wasm-browser-hi` → 真实非空 LLM 回复，脱敏日志 |
+| **B3** TUI 页面 | xterm.js 渲染 + 键盘输入 + TIOCGWINSZ/resize；`--tui` 起屏；输入 `hi` 回车拿到回复 | `make check-wasm-browser-tui` → 屏幕快照/文本断言含回复 |
+| **B4** GitHub Pages 打包 | `make wasm-pages` → `web/dist/`（index+SW+wasm+xterm+配置）；用"Pages 语义"静态服务器（无自定义头、缓存头）验收；部署文档 | `make check-wasm-pages` → 从 `web/dist/` 加载 TUI 并跑通 `hi` |
+| **B5** 文档与安全 | API key 只存浏览器 localStorage、不入库；relay 部署说明；已知边界（无 fork/exec、无 PTY、无真 FS） | `docs/wasm-browser.md` 评审 + 仓库 secret 扫描 |
+
+## 3. 风险与对策
+
+- **COI 在 GitHub Pages 的可靠性**：coi-serviceworker 首次加载要 reload；SW 更新
+  有缓存窗口。对策：页面显示"正在启用隔离"状态，失败时提示降级路径（JSPI/Asyncify）。
+- **relay 是单点**：必须由用户部署；提供 Cloudflare Worker 与 node 两种实现。
+  relay 只看到 TLS 密文，不接触明文/密钥。
+- **API key 暴露面**：只存 localStorage、只发送到 opencode.ai（经 TLS 隧道）；
+  页面不写入 URL/日志；文档提示公共电脑风险。
+- **TUI 依赖的 syscall**：`ioctl`（TCGETS/TCSETS/TIOCGWINSZ/TIOCSWINSZ）、`read`
+  阻塞、`poll`、`futex`、`epoll`；页面侧用 SAB 事件实现。若 agent 启 TUI 时
+  依赖 fork/exec（web 模式有，TUI 模式应无），先 stub 并在 UI 显示"工具不可用"。
+- **17MB wasm**：Pages 单文件上限足够；首屏下载慢 → service worker 缓存 +
+  显示进度；`wasm-opt -Oz` 可选优化。
+- **无真文件系统**：会话/工作区用 OPFS 或 IndexedDB；`/etc/resolv.conf`、
+  `/etc/hosts` 等用虚拟文件喂给 agent。
+
+## 4. 明确不做
+
+- 在页面里跑 fork/exec 子进程、PTY、bwrap 沙箱（浏览器没有进程）。
+- 要求 GitHub Pages 提供 COOP/COEP 或 TCP 出口（静态托管做不到）。
+- 修改 uya-agent / Uya 编译器源码（继续走生成的 C 后处理与 shim）。
