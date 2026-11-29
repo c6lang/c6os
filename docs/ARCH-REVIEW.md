@@ -14412,3 +14412,34 @@ IDF 用官方 xtensa-esp-elf-gcc）。这可能是更深层的工具链问题，
 栈帧/windowbase 状态（wb=0xe 非4倍数）在多次异常后累积损坏的结果。
 优先抓**第一次异常**（0x50001900）的真实 PC 与 exccause，而不是
 二次异常的 epc1=0x4204eac2。
+
+### §2857-§2859 第272轮子代理 sub-16：崩溃真因与 AUTH 构造失败
+
+**第一异常现场**（GDB 读 `0x50001900`，非二次残留）：
+```
+cause=0x1c (LoadStoreAlignment)
+epc1=0x4204c1a6  → mgd_probe_send_timeout_process+0x46 (l16ui a2,a2,40)
+excvaddr=0x128   ← *(vif+228) 是垃圾值
+windowbase=0xb   ← 非4倍数
+```
+**崩溃触发链**：每次 `rst:0xc` 前紧邻 `[cone] r=1070418036`
+（= `s3_auth_push_now` 打印 node 指针 `0x3fcd4874`），随即
+`s3_call_win_a4(ieee80211_sta_new_state, g_ic, 1, bp, 0)` 后崩溃。
+
+**单变量实验**：
+- 定时器 id 只放行 id=25：`rst:0xc` 仍 5 ⇒ probe timer 非主因。
+- **去掉 `-DS3_AUTH_PUSH2`**：`rst:0xc` 从 5→**0**，`Try to connect`=2、
+  `ap found`=2，但 `m f auth`/`assoc`/`GOT_IP` 仍 0
+  ⇒ 端口自己的 AUTH 状态推送是崩溃源，去掉后稳定但 AUTH 没发。
+- 保留回调、只禁用状态推送（`S3_AUTH_PUSH_CB_ONLY`）：`rst:0xc`=0、
+  auth=0 ⇒ **库自身也没走通 AUTH 构造/`ieee80211_send_mgmt` 路径**。
+
+**已恢复干净基线**（工作区空、`rst:0xc=0 rst:0x7=0 scan1=17`）。
+
+### §2860 下一轮唯一方向
+
+1. **查 `ieee80211_getmgtframe` / `ieee80211_send_mgmt` 为何返回 0**
+   （sub-16 明确指出）：反汇编这两个函数，找返回 0 的前置条件，
+   用 GDB 读条件值。这是 AUTH 构造失败的直接卡点。
+2. 端口 `S3_AUTH_PUSH2` 的 `s3_call_win_a4` 崩溃需绕开
+   （去 flag 可稳定但无 AUTH），最终要在不崩溃的前提下让库发 AUTH。
