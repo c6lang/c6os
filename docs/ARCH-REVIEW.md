@@ -13614,3 +13614,19 @@ profile 指针可能是 `g_wifi_nvs+4` 的 `0x02540000`，见 §2808 附注）�
 
 稳定系统日志佐证：有 `connect status 0->0` 但**完全没有** `ap found`/
 `m f auth`/`m f assoc` ⇒ connect 被调用了但库因凭据为空没发 AUTH。
+
+### §2809 IDF 正规凭据路径参考（第271轮）
+
+IDF `tools/ref/idf_https/main/https.c:408-414` 用正规 API：
+```
+wifi_config_t wc; memset(&wc,0,sizeof(wc));
+strcpy(wc.sta.ssid, "weforpay.com"); strcpy(wc.sta.password, ...);
+wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+esp_wifi_set_mode(WIFI_MODE_STA);
+esp_wifi_set_config(WIFI_IF_STA, &wc);
+esp_wifi_start();  → STA_START 事件里 esp_wifi_connect()
+```
+c6LOS 走手写 profile（`S3_PROFILE_FIX/REAPPLY`），§2808 GDB 读回运行时
+profile 是擦除态（SSID/BSSID 全 0）。若 sub-5 卡在凭据问题，可考虑
+直接调库的 `esp_wifi_set_config` 等价函数（符号见
+`nm build/wifi/c6os.elf | grep set_config`），而不是继续手写偏移。
