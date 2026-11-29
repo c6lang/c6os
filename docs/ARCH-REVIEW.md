@@ -15004,3 +15004,36 @@ c6LOS 无任何 state 推进日志。差异仍在 AUTH 帧的 ACK/AP 响应环�
    派发到 `s3_wifi_isr_dispatch` → `wDev_ProcessFiq`；
 2. 去掉轮询对 `0x60035128=0x1FE000` 的强制写入（让 FIQ 能读事件）；
 3. 验证：单次手动调用 `s3_wifi_isr_poll()` 后 `0x60033C3C` 是否归零。
+
+### §2919-§2922 ★★★★★★★★★★★★ 第276轮 sub-24：硬件派发方向实测确认有效（事件归零）
+
+三个单变量实验（`s3_timer_irq` ISR 内直调 / 桥 `s3_win_call_wifi_isr` /
+去掉 INTR_REAL）：
+- **关键突破**：MAC 事件寄存器 `0x60033C3C` 从基线恒
+  `0x01004020` 变为 **`0x00000000`**（`[cca] stat=00000000`）！
+  ⇒ **在 ISR 侧派发确实让库 FIQ 读走/清掉了事件**——架构修复方向正确。
+- 但 `rst:0xc`=33/57/57，Saved PC=`0x4037a1ed`（`_vec_level1+1`，
+  非对齐 PC ⇒ a0/窗口被毁）。桥接函数（保存/恢复 WINDOWBASE/PS）
+  不能消除窗口破坏；去掉 INTR_REAL 后仍崩 ⇒ 崩溃来自 ISR 内调
+  windowed 库 ISR 本身，不是中断风暴。
+- 无 assoc/GOT_IP。全部实验已回退、基线恢复
+  （`cone0=126 tx=9 rst:c=0 scan1=17`，工作区干净）。
+
+### §2923 下一道硬门槛与方向
+
+硬件派发有效（事件归零）已实证；剩余是 **Xtensa windowed ABI 在
+中断上下文调用库 ISR 的窗口/帧链破坏**。方向：
+1. 重构 `_vec_level1` 的窗口 spill/帧链（port/s3/irq.S:455），
+   使 ISR 调用 windowed 函数时 a0/windowbase 正确保存/恢复；
+2. 或把 MAC 中断挂到**独立 level-2 向量**，在 call0 栈上走桥
+   `s3_win_call_wifi_isr`（port/s3/win_bridge.S:1269），
+   避免 level-1 中断帧与库 ISR 窗口冲突。
+
+这是纯 ABI/汇编层面的可解问题，且已有明确验证判据
+（`0x60033C3C` 归零 + `rst:0xc=0` + assoc/GOT_IP）。
+
+### §2924 第276轮最终状态
+
+**目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
+`goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
+本轮最大进展：定位根本架构差异（sub-23）+ 实证硬件派发有效使事件归零（sub-24）。
