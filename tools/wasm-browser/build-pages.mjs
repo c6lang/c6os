@@ -7,6 +7,7 @@
  *   web/dist/
  *     index.html           (TUI page: web/index-tui.html)
  *     tui.js host-worker.js net-worker.js coi-serviceworker.js
+ *     config.js            (generated __B3_DEFAULTS__, never an API key)
  *     vendor/xterm/{xterm.js,xterm.css,LICENSE,VERSION}
  *     wasm/c6os.wasm       (build/wasm-load, kernel + host shims)
  *     wasm/uya-agent.wasm  (build/wasm-probe/uya-full, real 17 MB agent)
@@ -16,8 +17,15 @@
  * build/wasm-probe/uya-full/agent.wasm; the Makefile target runs
  * tools/wasm-probe/uya-full/run.sh first when that file is missing.
  *
- * No API key travels through this script: the pages are pure static assets and
- * the browser keeps the runtime settings in localStorage.
+ * Optional page defaults come from the environment and are written to
+ * config.js:
+ *   PAGES_RELAY_URL=wss://relay.example.com/public
+ *   PAGES_BASE_URL=https://api.example.com/v1/
+ *   PAGES_MODEL=model-name
+ *   PAGES_API_TYPE=openai-completions
+ * http(s) relay URLs are accepted here and normalized to ws(s) by the page.
+ * No API key env var is read or written: the browser keeps runtime settings in
+ * localStorage, and config.js only ever contains the public defaults.
  *
  * Usage:
  *   node tools/wasm-browser/build-pages.mjs [--root web/dist] [--quiet]
@@ -39,6 +47,7 @@ const AGENT_WASM = process.env.PAGES_AGENT_WASM ||
 const FILES = [
   ['index-tui.html', 'index.html'],
   ['tui.js', 'tui.js'],
+  ['config.js', 'config.js'],
   ['host-worker.js', 'host-worker.js'],
   ['net-worker.js', 'net-worker.js'],
   ['coi-serviceworker.js', 'coi-serviceworker.js'],
@@ -48,11 +57,77 @@ const FILES = [
   ['vendor/xterm/VERSION', 'vendor/xterm/VERSION'],
 ];
 
-/* Page text files scanned for absolute URLs / CDN references. */
-const TEXT_FILES = ['index.html', 'tui.js', 'host-worker.js', 'net-worker.js',
-  'coi-serviceworker.js'];
+/* Page text files scanned for absolute URLs / CDN references.  The generated
+ * config.js is included too, so a bad PAGES_* value cannot smuggle a CDN or a
+ * root-relative asset reference into the deployed site. */
+const TEXT_FILES = ['index.html', 'tui.js', 'config.js', 'host-worker.js',
+  'net-worker.js', 'coi-serviceworker.js'];
+
+/* Environment variables that become window.__B3_DEFAULTS__.  A key is
+ * deliberately absent: the site can prefill a relay/base/model, never a secret. */
+const PAGE_DEFAULT_VARS = [
+  {
+    key: 'relayUrl', name: 'PAGES_RELAY_URL',
+    protocols: ['ws:', 'wss:', 'http:', 'https:'],
+    expected: 'ws://, wss://, http:// or https://',
+  },
+  {
+    key: 'baseUrl', name: 'PAGES_BASE_URL',
+    protocols: ['http:', 'https:'],
+    expected: 'http:// or https://',
+  },
+  { key: 'model', name: 'PAGES_MODEL' },
+  { key: 'apiType', name: 'PAGES_API_TYPE' },
+];
 
 function log(...args) { console.log('[pages-build]', ...args); }
+
+/* Validate the four supported PAGES_* values before touching dist.  Empty
+ * means "not preset"; anything else must be a clean absolute URL (relay/base)
+ * or a whitespace-free literal (model/apiType).  Throwing here keeps the
+ * previous dist intact and makes the CLI exit 1. */
+function resolvePageDefaults(env = process.env) {
+  const defaults = {};
+  for (const spec of PAGE_DEFAULT_VARS) {
+    const raw = env[spec.name];
+    if (raw === undefined || raw === null || raw === '') continue;
+    const value = String(raw);
+    if (/\s/.test(value)) {
+      throw new Error(spec.name + ' must not contain whitespace or newlines: ' +
+        JSON.stringify(value));
+    }
+    if (spec.protocols) {
+      let parsed;
+      try {
+        parsed = new URL(value);
+      } catch (_) {
+        throw new Error(spec.name + ' must be a parseable absolute URL using ' +
+          spec.expected + ': ' + JSON.stringify(value));
+      }
+      if (!spec.protocols.includes(parsed.protocol)) {
+        throw new Error(spec.name + ' must use ' + spec.expected + ' (got ' +
+          JSON.stringify(parsed.protocol) + '): ' + JSON.stringify(value));
+      }
+      if (!parsed.host) {
+        throw new Error(spec.name + ' must include a host: ' + JSON.stringify(value));
+      }
+    }
+    defaults[spec.key] = value;
+  }
+  return defaults;
+}
+
+function configScript(defaults) {
+  return 'window.__B3_DEFAULTS__ = Object.freeze(' +
+    JSON.stringify(defaults) + ');';
+}
+
+function summarizeDefaults(defaults) {
+  return 'relay=' + (defaults.relayUrl || '(none)') +
+    ' base=' + (defaults.baseUrl || '(none)') +
+    ' model=' + (defaults.model || '(none)') +
+    ' apiType=' + (defaults.apiType || '(none)');
+}
 
 async function statFile(file, label, minBytes) {
   let st;
@@ -100,6 +175,10 @@ export async function buildPages(options = {}) {
   const dist = path.resolve(options.dist || DEFAULT_DIST);
   const quiet = Boolean(options.quiet);
 
+  // Validate (and snapshot) the page defaults first: an invalid URL or a stray
+  // newline must fail before dist is removed or any file is written.
+  const defaults = resolvePageDefaults(options.env || process.env);
+
   await statFile(C6OS_WASM, 'c6os.wasm kernel', 10000);
   await statFile(AGENT_WASM, 'real uya-agent.wasm', 1000000);
   for (const [src] of FILES) {
@@ -114,6 +193,15 @@ export async function buildPages(options = {}) {
   for (const [src, dst] of FILES) {
     await copyFile(path.join(WEB, src), path.join(dist, dst), dst);
   }
+  // Overwrite the committed empty shell with the build's public defaults.
+  // Even with no PAGES_* environment this emits `{}` so the deployed page
+  // always has a config.js (and never a key).
+  const configText = configScript(defaults);
+  const configPath = path.join(dist, 'config.js');
+  await fsp.writeFile(configPath, configText);
+  log('defaults: ' + summarizeDefaults(defaults));
+  log('config.js (' + Buffer.byteLength(configText) + ' B)');
+
   await copyFile(C6OS_WASM, path.join(dist, 'wasm', 'c6os.wasm'), 'wasm/c6os.wasm');
   await copyFile(AGENT_WASM, path.join(dist, 'wasm', 'uya-agent.wasm'), 'wasm/uya-agent.wasm');
 
@@ -142,6 +230,7 @@ export async function buildPages(options = {}) {
   }
   return {
     dist,
+    defaults,
     files: FILES.map(([, dst]) => dst),
     c6osBytes: kernel.size,
     agentBytes: agent.size,

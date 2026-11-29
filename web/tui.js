@@ -32,6 +32,79 @@
   const LEGACY_STORE_KEY = 'b3-config';
   const DEFAULT_AGENT = 'wasm/uya-agent.wasm';
 
+  // Build-time defaults written by tools/wasm-browser/build-pages.mjs into
+  // config.js.  They may contain a public relay/base/model/apiType, never a
+  // key.  Keep the read defensive: a missing or foreign config.js must degrade
+  // to the plain first-run settings panel, not break the page.
+  const PAGE_DEFAULTS = (window.__B3_DEFAULTS__ &&
+    typeof window.__B3_DEFAULTS__ === 'object') ? window.__B3_DEFAULTS__ : {};
+
+  function pageDefaultText(name) {
+    const value = PAGE_DEFAULTS[name];
+    return typeof value === 'string' ? value.trim() : '';
+  }
+
+  // Users may paste a bare host, an http(s) URL or even a complete
+  // /connect?host=... tunnel URL.  Only a real ws(s) base URL survives:
+  // https->wss, http->ws, trailing slashes removed and a /connect suffix plus
+  // its query stripped (net-worker appends /connect?... itself).  Anything
+  // with an unacceptable scheme (javascript:, data:, ftp:, ...) becomes ''.
+  function normalizeRelayUrl(value) {
+    if (typeof value !== 'string') return '';
+    let text = value.trim();
+    if (!text || /\s/.test(text)) return '';
+    if (text.slice(0, 2) === '//') {
+      text = 'wss:' + text;
+    } else if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(text)) {
+      // No scheme delimiter yet: bare host, optionally with :port and path.
+      text = 'wss://' + text;
+    }
+    let parsed;
+    try { parsed = new URL(text); } catch (_) { return ''; }
+    let protocol;
+    if (parsed.protocol === 'https:') protocol = 'wss:';
+    else if (parsed.protocol === 'http:') protocol = 'ws:';
+    else if (parsed.protocol === 'wss:' || parsed.protocol === 'ws:') protocol = parsed.protocol;
+    else return '';
+    if (!parsed.host) return '';
+    let pathname = parsed.pathname || '';
+    while (pathname.length > 1 && pathname.endsWith('/')) {
+      pathname = pathname.slice(0, -1);
+    }
+    if (pathname.endsWith('/connect')) {
+      pathname = pathname.slice(0, -'/connect'.length);
+      while (pathname.length > 1 && pathname.endsWith('/')) {
+        pathname = pathname.slice(0, -1);
+      }
+      parsed.search = '';
+    }
+    if (pathname === '/') pathname = '';
+    return protocol + '//' + parsed.host + pathname + (parsed.search || '');
+  }
+
+  const PAGE_RELAY_URL = normalizeRelayUrl(PAGE_DEFAULTS.relayUrl);
+  const PAGE_BASE_URL = pageDefaultText('baseUrl');
+  const PAGE_MODEL = pageDefaultText('model');
+  const PAGE_API_TYPE = pageDefaultText('apiType');
+
+  // Fill base/model/apiType from the build defaults when the explicit config
+  // lacks them.  UYA_AGENT_API_KEY is intentionally never filled.
+  function withPageEnvDefaults(source) {
+    const out = Object.assign({}, source && typeof source === 'object' ? source : {});
+    const fill = (key, fallback) => {
+      if (!fallback) return;
+      const current = out[key];
+      if (current === undefined || current === null ||
+          String(current).trim() === '') {
+        out[key] = fallback;
+      }
+    };
+    fill('UYA_AGENT_BASE_URL', PAGE_BASE_URL);
+    fill('UYA_AGENT_MODEL', PAGE_MODEL);
+    fill('UYA_AGENT_API', PAGE_API_TYPE);
+    return out;
+  }
+
   function readStore(key) {
     let raw = null;
     try { raw = localStorage.getItem(key); } catch (_) { return null; }
@@ -65,15 +138,21 @@
 
   // A stored panel object {relayUrl, baseUrl, model, apiKey, apiType, …} is
   // converted to the internal shape; an already-internal object (env+) passes
-  // through so an injected harness/legacy value keeps working.
+  // through so an injected harness/legacy value keeps working.  An empty
+  // explicit relay falls back to the build default.
   function configFromStore(stored) {
-    if (stored.env && typeof stored.env === 'object') return stored;
+    if (stored.env && typeof stored.env === 'object') {
+      return Object.assign({}, stored, {
+        relayUrl: normalizeRelayUrl(stored.relayUrl) || PAGE_RELAY_URL,
+        env: withPageEnvDefaults(stored.env),
+      });
+    }
     return {
       mode: 'tui',
-      relayUrl: stored.relayUrl || '',
+      relayUrl: normalizeRelayUrl(stored.relayUrl) || PAGE_RELAY_URL,
       agentUrl: stored.agentUrl || DEFAULT_AGENT,
       dohEndpoints: Array.isArray(stored.dohEndpoints) ? stored.dohEndpoints : [],
-      env: envFromPanel(stored),
+      env: withPageEnvDefaults(envFromPanel(stored)),
       argv: ['uya-agent', '--tui'],
       cols: stored.cols,
       rows: stored.rows,
@@ -90,9 +169,9 @@
     }
     const cfg = {
       mode: 'tui',
-      relayUrl: params.get('relay') || '',
+      relayUrl: normalizeRelayUrl(params.get('relay')) || PAGE_RELAY_URL,
       agentUrl: params.get('agent') || DEFAULT_AGENT,
-      env,
+      env: withPageEnvDefaults(env),
     };
     if (params.get('doh')) cfg.dohEndpoints = [params.get('doh')];
     if (params.get('timeout')) cfg.timeoutMs = Number(params.get('timeout'));
@@ -123,11 +202,11 @@
   }
 
   const cfg = rawCfg || {};
-  const env = Object.assign({}, envFromPanel(cfg),
-    (cfg.env && typeof cfg.env === 'object') ? cfg.env : {});
+  const env = withPageEnvDefaults(Object.assign({}, envFromPanel(cfg),
+    (cfg.env && typeof cfg.env === 'object') ? cfg.env : {}));
   const config = {
     mode: 'tui',
-    relayUrl: String(cfg.relayUrl || ''),
+    relayUrl: normalizeRelayUrl(cfg.relayUrl) || PAGE_RELAY_URL,
     dohEndpoints: Array.isArray(cfg.dohEndpoints) ? cfg.dohEndpoints.map(String) : [],
     agentUrl: String(cfg.agentUrl || DEFAULT_AGENT),
     env,
@@ -222,6 +301,8 @@
   const settingsForm = $('settings-form');
   const settingsHint = $('settings-hint');
   const openSettingsBtn = $('open-settings');
+  const PRESET_RELAY_NOTE =
+    'relay 已预置，只需填 API key；也可改成自己的 relay。';
 
   function field(id) { return $(id); }
   function fieldValue(id) {
@@ -236,13 +317,14 @@
   function prefillSettings() {
     const stored = readStore(PAGES_STORE_KEY) || {};
     const storedEnv = (stored.env && typeof stored.env === 'object') ? stored.env : {};
-    fieldSet('set-relay', stored.relayUrl || config.relayUrl || '');
+    fieldSet('set-relay', normalizeRelayUrl(stored.relayUrl) ||
+      config.relayUrl || PAGE_RELAY_URL);
     fieldSet('set-base', stored.baseUrl || storedEnv.UYA_AGENT_BASE_URL ||
-      env.UYA_AGENT_BASE_URL || '');
+      env.UYA_AGENT_BASE_URL || PAGE_BASE_URL);
     fieldSet('set-model', stored.model || storedEnv.UYA_AGENT_MODEL ||
-      env.UYA_AGENT_MODEL || '');
+      env.UYA_AGENT_MODEL || PAGE_MODEL);
     fieldSet('set-api', stored.apiType || storedEnv.UYA_AGENT_API ||
-      env.UYA_AGENT_API || 'openai-completions');
+      env.UYA_AGENT_API || PAGE_API_TYPE || 'openai-completions');
     // A stored key is never rendered into the DOM: the password input stays
     // empty and an empty submit keeps the existing value.
     const keyEl = field('set-key');
@@ -257,9 +339,12 @@
   function showSettings(message) {
     if (!settingsEl) return;
     prefillSettings();
-    if (settingsHint) settingsHint.textContent = message || '';
+    if (settingsHint) {
+      settingsHint.textContent = message ||
+        (PAGE_RELAY_URL ? PRESET_RELAY_NOTE : '');
+    }
     settingsEl.hidden = false;
-    const first = field('set-relay');
+    const first = PAGE_RELAY_URL ? field('set-key') : field('set-relay');
     if (first) first.focus();
   }
 
@@ -273,8 +358,10 @@
       ? previous.env : {};
     const apiKey = fieldValue('set-key') || previous.apiKey ||
       previousEnv.UYA_AGENT_API_KEY || '';
+    const rawRelay = String(fieldValue('set-relay')).trim();
+    const normalizedRelay = normalizeRelayUrl(rawRelay);
     const panel = {
-      relayUrl: String(fieldValue('set-relay')).trim(),
+      relayUrl: normalizedRelay || (rawRelay ? '' : PAGE_RELAY_URL),
       baseUrl: String(fieldValue('set-base')).trim(),
       model: String(fieldValue('set-model')).trim(),
       apiKey: String(apiKey || ''),
@@ -284,7 +371,7 @@
     };
     const complete = Boolean(
       panel.relayUrl && panel.baseUrl && panel.model && panel.apiKey);
-    return { panel, complete };
+    return { panel, complete, relayInvalid: Boolean(rawRelay && !normalizedRelay) };
   }
 
   if (openSettingsBtn) {
@@ -294,11 +381,19 @@
   if (settingsForm) {
     settingsForm.addEventListener('submit', function (event) {
       event.preventDefault();
-      const { panel, complete } = panelFromForm();
-      if (!complete) {
+      const { panel, complete, relayInvalid } = panelFromForm();
+      if (relayInvalid) {
         if (settingsHint) {
           settingsHint.textContent =
-            '请填写 Relay URL、Base URL、Model 和 API key（API 类型默认 openai-completions）。';
+            'Relay URL 无效：请填 ws://、wss://、http://、https:// 或裸域名。';
+        }
+        return;
+      }
+      if (!complete) {
+        if (settingsHint) {
+          settingsHint.textContent = PAGE_RELAY_URL
+            ? '请填写 API key（relay 已预置；Base URL / Model 也可修改）。'
+            : '请填写 Relay URL、Base URL、Model 和 API key（API 类型默认 openai-completions）。';
         }
         return;
       }
@@ -482,10 +577,14 @@
     setState('COI-OK');
     if (panelRequired && !configComplete) {
       // GitHub Pages first run: ask for relay/API settings *before* the wasm
-      // worker starts (a real request is impossible without them).
+      // worker starts (a real request is impossible without them).  A build
+      // may already provide relay/base/model, so only the key is missing.
       setState('CONFIG');
-      showSettings('首次使用：请填写 Relay URL、Base URL、Model、API key 后保存。' +
-        '设置只保存在本浏览器 localStorage，不会写入 URL / 日志 / 仓库。');
+      showSettings(PAGE_RELAY_URL
+        ? PRESET_RELAY_NOTE +
+          '设置只保存在本浏览器 localStorage，不会写入 URL / 日志 / 仓库。'
+        : '首次使用：请填写 Relay URL、Base URL、Model、API key 后保存。' +
+          '设置只保存在本浏览器 localStorage，不会写入 URL / 日志 / 仓库。');
       return;
     }
     hideSettings();

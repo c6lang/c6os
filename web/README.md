@@ -11,6 +11,7 @@
 web/dist/
   index.html                  TUI 页面（来源 web/index-tui.html）
   tui.js                      xterm + SAB 页面侧逻辑
+  config.js                   构建时生成的 __B3_DEFAULTS__（默认 {}）
   host-worker.js              c6os.wasm + uya-agent.wasm 执行体
   net-worker.js               WebSocket relay + 浏览器 DoH（嵌套 Worker）
   coi-serviceworker.js        补 COOP/COEP，启用 SharedArrayBuffer
@@ -58,6 +59,39 @@ make wasm-pages
 node tools/wasm-browser/serve-pages.mjs --port 8080
 # 打开 http://127.0.0.1:8080/c6os/
 ```
+
+## 预置 relay（可选）
+
+GitHub Pages 首屏可以预填站点内置的 relay/Base URL/Model，让用户**只填
+API key**。默认值在构建时用环境变量注入，不写进源码：
+
+```sh
+PAGES_RELAY_URL='wss://relay.ersunfu.cn/public' \
+PAGES_BASE_URL='https://opencode.ai/zen/go/v1/' \
+PAGES_MODEL='hy4-flash-free' \
+make wasm-pages
+```
+
+- 支持的变量：`PAGES_RELAY_URL`、`PAGES_BASE_URL`、`PAGES_MODEL`、
+  `PAGES_API_TYPE`。relay 接受 `ws://`、`wss://`、`http://`、`https://`
+  绝对 URL，base 只接受 `http://` / `https://`；任何包含空白或换行、或无法
+  解析/协议不符的值都会让构建 **exit 1**，且在清空 `web/dist/` 之前就失败。
+- 非空值会写进 `web/dist/config.js`：
+  `window.__B3_DEFAULTS__ = Object.freeze({relayUrl, baseUrl, model, apiType})`；
+  没有设置环境变量时内容是 `{}`。构建日志只打印
+  `defaults: relay=… base=… model=… apiType=…`，从不打印 key。
+- 页面里显式配置优先：URL query / `window.__B3_CONFIG__` / localStorage
+  中的显式值大于构建默认值；显式 relay 为空时才回退到内置 relay。
+- 设置面板会自动预填内置 relay/base/model，relay 输入框也接受裸域名
+  （如 `relay.ersunfu.cn/public`）或 `https://…`，页面会归一化成 `wss://…`；
+  粘贴完整的 `/connect?host=…&port=…` URL 也可以，页面会剥掉 `/connect`
+  和 query，避免拼两次。
+- **API key 绝不预置**：`config.js` 里只有公开的 relay/base/model/apiType，
+  key 仍由用户在本机 localStorage 输入。公开的 `/public` 入口
+  （例如 `wss://relay.ersunfu.cn/public`）是**限流 + Origin 白名单**的
+  演示用出口，**不是认证**：不要把它当私有 relay，滥用时可直接在服务器
+  下线该 location。
+- 不设置这些变量时，构建和部署行为与原来完全一致。
 
 ## 部署到 GitHub Pages
 
@@ -118,6 +152,7 @@ socket**。`net-worker.js` 因此通过 WebSocket 连接一个独立部署的
   （混合内容会被浏览器拦截）。
 - relay 只转发 TLS 密文，**不终止 TLS、看不到 API key 和请求明文**。
 - 在页面右上角 **设置** 里填 relay URL；本地验收用 `ws://127.0.0.1:8787`。
+  构建时的 `PAGES_RELAY_URL` 只是把它预填到设置面板。
 - DNS 由浏览器用 DoH（`cloudflare-dns.com` / `1.1.1.1`，两者都带 CORS）解析，
   不需要 relay 转发 UDP 53。
 
@@ -141,8 +176,11 @@ socket**。`net-worker.js` 因此通过 WebSocket 连接一个独立部署的
 
 - 设置面板的 **Relay URL / Base URL / Model / API key / API 类型** 只写入当前
   站点源的 `localStorage`（键名 `c6os.pages.config`）。
-- 页面不会把 key 写进 URL、console、DOM 文本或构建产物；已保存时密码输入框
-  保持为空，留空提交表示沿用原值；Worker 发布诊断前会再次脱敏。
+- 页面不会把 key 写进 URL、console、DOM 文本或构建产物；构建时的
+  `PAGES_*` 只接受公开的 relay/base/model/apiType，没有 key 变量。
+  `config.js` 即使预置了默认值也不含 secret。
+- 已保存 key 时密码输入框保持为空，留空提交表示沿用原值；Worker 发布诊断前
+  会再次脱敏。
 - 清除站点数据（DevTools → Application → Storage → Clear site data）即可删除。
 - 同一浏览器配置文件/同源页面的脚本可以读到 localStorage 里的 key。公共电脑、
   共享浏览器配置或不可信的第三方脚本环境下不要保存真实 key。
