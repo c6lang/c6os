@@ -6672,7 +6672,7 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
      * 若它返回 0 或正数，说明 RF 接收链根本没在工作。 */
     {
         extern int phy_get_rssi(void);
-        s3_ets_printf("[hs] d14=%x rssi=%d PWC=%x CLK=%x\n",
+        if (0) s3_ets_printf("[hs] d14=%x rssi=%d PWC=%x CLK=%x\n",
             *(volatile u32 *)0x60033d14u, phy_get_rssi(),
             *(volatile u32 *)0x60008090u, *(volatile u32 *)0x60026014u);
     }

@@ -341,6 +341,29 @@ u32 s3_win_scan_dram(u32 start, u32 end, u32 *out, u32 max)
  */
 static void s3_win_phy_clock_enable(void);
 
+#ifdef S3_RTC_PRE
+/* §2605 ★★★★★★★ **在 PHY 初始化之前把 RTC_CNTL 的时钟源寄存器设成 IDF 的值。**
+ *
+ * §2604 的决定性发现：RX 数字链路完好，但模拟侧送来的是噪声
+ * ⇒ 模拟前端没有有效信号，最可能是**本振/时钟源配置不对**。
+ *
+ * 同锚点差分显示 `0x60008000` (OPTIONS0) 差异最大：
+ *   IDF  = 0x1C008080   （时钟源/晶振配置）
+ *   我们 = 0x7F83FA8F
+ *
+ * §2597 曾在**运行时**把这几个寄存器写成 IDF 的值 —— 无效，
+ * 因为 PHY 的模拟标定（`rf_init` → `bb_init`）**在此之前**就已经用旧值算完了。
+ *
+ * **这次在 `register_chipv7_phy()` 之前写。** */
+__attribute__((section(".flash.text"), noinline))
+void s3_rtc_pre_set(void)
+{
+    *(volatile u32 *)(void *)0x60008000u = 0x1C008080u;  /* OPTIONS0 */
+    *(volatile u32 *)(void *)0x60008034u = 0x00400000u;
+    *(volatile u32 *)(void *)0x60008040u = 0x00000200u;
+}
+#endif
+
 #ifdef S3_MAC_IN_PHY
 /* §2587 **把 MAC 写进硬件寄存器 0x60033000/04**（体量放 flash，IRAM 余量≈0）。 */
 __attribute__((section(".flash.text"), noinline))
@@ -623,6 +646,9 @@ int s3_win_phy_enable(void)
      * 很可能让 RF 校准结果无效。
      * 端口原来是在周期扫描里才写（太晚）。 */
     { extern void s3_mac_hw_set(void); s3_mac_hw_set(); }
+#endif
+#ifdef S3_RTC_PRE
+    { extern void s3_rtc_pre_set(void); s3_rtc_pre_set(); }
 #endif
 #ifdef S3_RTC98
     { extern void s3_rtc98_set(void); s3_rtc98_set(); }
