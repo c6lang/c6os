@@ -15344,3 +15344,27 @@ assoc/gotip=0 rst:c=0 scan1=17 rxd=30`，与基线完全相同。
 PHY 数据零差异、phy_init_param_set 补齐无效；剩余 sub-32 指出的
 `phy_track_pll` 缺失（需从 IDF libesp_phy.a 移植，非一行可补）
 与 MAC 偏移 fallback bug（现网 S3_USE_IDF_CAL 路径无害）。
+
+### §2985-§2989 第279轮 sub-33：phy_track_pll 穷尽（PHY 层完全排除）
+
+- **决定性**：c6LOS `libphy_win.a` 的 `phy_track.o` 与 IDF `libphy.a`
+  **逐字节相同**（11148B，md5 `44fb0771b050a9ef4d5eafbf6e80ce3d`）；
+  `phy_param_track_tot` 已在 c6LOS ELF@0x42052004，且 §700 已有等价
+  一行 `phy_param_track_tot(1,0)`（§9500）。"缺失符号"前提不成立，
+  立即跟踪效果早已等价覆盖，只差周期 1s 那一半。
+- 实验1：`s3_tick_isr_tail` 在本配置下无调用点，计数源恒 0，代码没跑到。
+- 实验2：改用 `g_c6os_ticks` 作时基 → `rst:0xc` 反复复位，无 `[trk]`/assoc，
+  立即回退。周期跟踪需 IDF 式 esp_timer 任务上下文+PHY 锁，当前上下文
+  直接调会崩；温漂对"开机数秒 AP 不 ACK"解释力弱（§191.4）。
+
+⇒ **PHY 层完全排除**（init/cal 数据零差异、phy_init_param_set 无效、
+phy_track.o 逐字节相同）。根因仍在闭源 PHY 的 LMAC→PPDU 上射频段。
+
+已恢复基线（`cone0=126 tx=9 rst:c=0 scan1=17`，工作区干净）。
+
+### §2990 第279轮最终状态（目标交接）
+**目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。`goal-1` 保持 active。
+同板 IDF 完整成功，硬件/AP/凭据正常。
+**软件层 + PHY 数据/参数/跟踪逻辑全部穷尽**。剩余只有：
+① 空口抓包/SDR 观测帧是否真的辐射（需额外硬件，当前只有一块板）；
+② 同一块板分时切 IDF 固件做运行态寄存器精细对照（历史上做过，但有 flash 风险）。
