@@ -13630,3 +13630,22 @@ c6LOS 走手写 profile（`S3_PROFILE_FIX/REAPPLY`），§2808 GDB 读回运行�
 profile 是擦除态（SSID/BSSID 全 0）。若 sub-5 卡在凭据问题，可考虑
 直接调库的 `esp_wifi_set_config` 等价函数（符号见
 `nm build/wifi/c6os.elf | grep set_config`），而不是继续手写偏移。
+
+### §2810 ★★★★ set_config 成功但 profile 擦除：两套凭据存储不一致（第271轮）
+
+稳定日志：
+```
+[wifi] set_storage(RAM)=0
+[wifi] set_mode(STA)=0
+[wifi] set_config=0        ← 库返回成功
+```
+但 §2808 GDB 读 `g_wifi_nvs` 指向的 profile 运行时全 0。
+`esp_wifi_set_config`（0x42046bec）反汇编显示它用
+`g_osi_funcs_p+0x174` 分配 **208 字节**并走库自己的存储路径，
+与 c6LOS 手写 `S3_PROFILE_FIX/REAPPLY` 写的 `s_wifi_nvs` 结构**不是同一份**。
+
+⇒ 结论：凭据其实已通过正规 API 成功下发给库（`set_config=0`），
+`S3_PROFILE_REAPPLY` 写 `g_wifi_nvs` 那份是无用功（甚至可能干扰）。
+`connect status 0->0` 且无 `ap found`/auth，问题更可能在
+**connect 的触发时机/库的 BSS 链表状态**，而非凭据本身。
+供 sub-5 交叉验证。
