@@ -15330,3 +15330,17 @@ c6 ELF、IDF ELF/NVS dump 间逐字节 **0 差异**。TX 故障不来自 PHY 字
 2. 固化 `-DS3_USE_IDF_CAL` 到 Makefile:3352 WIFI_CDEFS；
 3. 修 `c[4+i]=mac[i]`；
 4. 评估移植 `phy_track_pll*`（非一行，最后）。
+
+### §2983 第279轮：phy_init_param_set(1) 实验否证
+
+在 `s3_win_phy_enable` 的 register_chipv7_phy 前补
+`phy_init_param_set(1)`（sub-32 发现的 IDF 有/c6 零调用差异，
+符号已在 libphy_win.a，编译 RC=0）。实测：`cone0=126 tx=9
+assoc/gotip=0 rst:c=0 scan1=17 rxd=30`，与基线完全相同。
+⇒ 这个 PHY combo 参数缺失不是 AP 不 ACK 的原因。已撤销恢复基线。
+
+### §2984 第279轮最终状态
+**目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。`goal-1` 保持 active。
+PHY 数据零差异、phy_init_param_set 补齐无效；剩余 sub-32 指出的
+`phy_track_pll` 缺失（需从 IDF libesp_phy.a 移植，非一行可补）
+与 MAC 偏移 fallback bug（现网 S3_USE_IDF_CAL 路径无害）。
