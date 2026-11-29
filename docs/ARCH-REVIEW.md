@@ -13741,3 +13741,13 @@ l32r a2, 0x60033C3C ; memw ; l32i.n a2,a2,0 ; retw.n  → return *(u32*)0x60033C
 **`lmacProcessRxSucData` 内部**：它没把 RX 描述符里的帧识别/送进
 `sta_recv_mgmt`。建议 sub-6 反汇编 `lmacProcessRxSucData`@0x4000537c
 （ROM 地址），看它如何读 RX 环、什么条件下调用 `sta_recv_mgmt`。
+
+### §2816 HTTPS demo 链路核查（第271轮）
+
+`port/s3/c6_https_demo.c` 链路完整：DNS→socket→connect(:443)→TLS1.2握手
+→GET /→打印 body（`\r\n\r\n` 之后），有自己的 TLS 实现。
+潜在问题：`page` 缓冲仅 704 字节，而 qq.com 响应头很长（IDF 实测
+content_len=133986）；若 header 超过 700 字节，`sep+4` 之后可能没有
+body，`<title>` 看不到。但**只有在关联打通、HTTPS 真正返回后才会显现**，
+当前阶段（DNS 失败）不是瓶颈。若后续 HTTPS 返回 200 却无 title，
+需扩大缓冲或分段读取跳过 header。
