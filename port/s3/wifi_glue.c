@@ -2717,6 +2717,7 @@ volatile u32 g_s3_rssi_c1     = 0u;          /* §2583: ch1 的 RSSI */
 volatile u32 g_s3_rssi_c6     = 0u;          /* §2583: ch6 的 RSSI */
 volatile u32 g_s3_rssi_c13    = 0u;          /* §2583: ch13 的 RSSI */
 volatile u32 g_s3_snap_a[9]   = {0u,0u,0u,0u,0u,0u,0u,0u,0u}; /* §2586: SYSCON 快照 */
+volatile u32 g_s3_phy_path   = 0u;          /* §2608: 1=register 2=wakeup */
 volatile u32 g_s3_snap_b[9]   = {0u,0u,0u,0u,0u,0u,0u,0u,0u}; /* §2586: WiFi MAC 快照 */
 volatile u32 g_s3_rf_reinit_n = 0u;          /* §2591: rf_init 补调次数 */
 volatile u32 g_s3_pa_probe    = 0u;          /* §2556: PA 使能相关探针 */
@@ -4362,6 +4363,7 @@ void s3_wifi_isr_attach(void)
  * 只找一件事：**AP 回给我们的 AUTH 应答**（结构严格校验）。
  * 放到 `s3_wifi_isr_poll` 里调用 —— 那个函数实测被调用 5264 次，
  * 而原来的宿主函数只跑了几十次，导致遍历从未触发。 */
+
 __attribute__((section(".flash.text"), noinline))
 void s3_late_walk(void)
 {

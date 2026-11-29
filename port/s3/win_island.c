@@ -663,9 +663,15 @@ int s3_win_phy_enable(void)
      * 我们以前直接把 rc=1 带回去 —— 于是 hal_init()（在库回调之前跑）看到的
      * 是**还没初始化好的 RF**，它的 0x60033d14 bit0 握手就永远不完成。
      * 现在先重试两次，让 PHY 在 esp_wifi_init_internal 之前就真的 ready。 */
+#ifdef S3_SNAP_PHY
+    { extern volatile u32 g_s3_phy_path; g_s3_phy_path = (s_phy_calibrated != 0u) ? 2u : 1u; }
+#endif
     if (s_phy_calibrated != 0u) {
         s3_ets_printf("[phy] phy_wakeup_init（已校准，跳过重复标定）\n");
         phy_wakeup_init();
+#ifdef S3_SNAP_PHY
+        { extern void s3_snap_phy(void); s3_snap_phy(); }
+#endif
         rc = 0;
     } else {
         rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
