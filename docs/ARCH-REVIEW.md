@@ -13800,3 +13800,33 @@ if (q != 6) continue;                       // ← 广播信标在这里被丢�
 **sub-7 方案确认可行**：放宽这段筛选，对 `f0==0x80` 的 beacon 用
 `addr3`（b[i+16..21]）== dc:d8:7c:5a:7a:46 校验 BSSID，构造只读副本
 喂库。注意 `f0 & 0x0c` 对 beacon(0x80) = 0，已满足 type=0。
+
+### §2821 ★★★★★★★★ 第271轮重大发现：DMA 闸门两派代码互相打架（供下一轮）
+
+`0x60035128`（`hal_mac_is_dma_enable` 读的 DMA 闸门）有**两派相反代码且都启用**：
+- `S3_DMA_EN_CLR`(§2251, wifi_glue.c:10160, **已启用**)：
+  `0x60035128 = 0`（清 0 让库读 MAC 事件）
+- `S3_DMAEN_FIX`(§2699, wifi_glue.c:5217, **已启用**)：
+  `if != 0x001FE000: 0x60035128 = 0x001FE000`（恢复 IDF 值，称"非零是正常路径"）
+
+**GDB 实测当前 = 0x001FE000** ⇒ `S3_DMAEN_FIX` 占优，清零被覆盖。
+
+**反汇编铁证**（§2815）：
+```
+42025b9c callx8 hal_mac_is_dma_enable   ; 返回 *(u32*)0x60035128
+42025ba2 bnez.n a10, 42025bac           ; 非零 → 跳到 42025bac
+42025ba7 call8 hal_mac_interrupt_get_event  ; ← 被跳过!
+```
+⇒ **`S3_DMAEN_FIX`(§2699) 的结论是错的**：`bnez` 非零确实是"跳过事件读取"。
+必须清 0 才能让库读 `0x60033C3C`。而当前 `0x60033C3C=0x01004020`（有事件）
+却 `sta_recv_mgmt=0`，完全吻合"事件未被读取"。
+
+**另一个独立问题**：`0x60033084=0x80000000`，TX 位 bit0=0。
+`S3_TX_BIT0_LATE`（§2488，发帧前补 bit0）**未启用**，所以 MAC 从不发射。
+即使 RX 修好，没有 TX 也收不到 auth/assoc 响应。
+
+**下一轮最高优先级实验（单变量）**：
+在 `/tmp/build-extra.sh` 的 `S3_CDEFS` 里**去掉 -DS3_DMAEN_FIX**
+（保留 -DS3_DMA_EN_CLR），让 0x60035128 保持 0，验证：
+`sta_recv_mgmt`/`m f auth`/`m f assoc` 是否 > 0，且 rst:0xc 仍 0。
+若有效，再加 `-DS3_TX_BIT0_LATE` 验证 TX。
