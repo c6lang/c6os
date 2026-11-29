@@ -13945,3 +13945,40 @@ connect 被 early return 掉**。这就是"connect status 0->0 且从不发 AUTH
 
 结合 §2826（g_cnxMgr 全 0）：两者可能同源——wifi_init 阶段状态机
 没走完，导致 0x1E9<2 且 cnxMgr 未分配。
+
+### §2828-§2830 第272轮子代理 sub-9：库连接 FSM 卡在"超时回调从未触发"
+
+**FSM 反汇编定位**（地址每次构建漂移，以实测轮次为准）：
+- `cnx_connect_next_ap` **不直接发 AUTH**：只做
+  `timer_disarm/done/setfn(cnx_connect_next_ap_timeout)/arm`，挂一个超时回调。
+- 真正推进认证的是 `cnx_connect_next_ap_timeout_process`
+  （漂移后 0x4204b980）：先打 `Try to connect with next matched AP`，
+  再调 handoff helper（0x4204b634）→ `cnx_find_bss`（0x4204b168）
+  比对 profile+147 的 BSSID 与 `g_cnxMgr+0xf28` RC 表项 +4..9，
+  命中才打 `ap found` 并继续。
+- **基线 55s：`Try to connect` / `ap found` 全 0** ⇒ FSM 卡在
+  "超时回调从未触发" ⇒ `ieee80211_send_mgmt(AUTH)` 从没被调用。
+  TX 计数器全 0（§2825）是下游结果。
+
+**三个单变量实验（均 55s 真板，全部回退）**：
+1. 补写 profile+0=1（`wifi_connect_process` 的 `&0xfd==1` 门，c6LOS/IDF
+   反汇编一致）：回读 p0=1，但 auth/assoc/mgmt/gotip 仍全 0，rst:c=0
+   ⇒ **不是根因**。
+2. 直调 `cnx_connect_next_ap_timeout_process(0)`：`Try to connect` 5×、
+   `ap found` 5×，但 BSSID 是垃圾 `0:0:c6e50002:4d545831:0:0`，
+   auth 仍 0，且 **rst:0xc=5**（异常复位）。
+3. 直调前把 `s3_rc_rec()` 槽和 profile BSSID 都写成
+   `dc:d8:7c:5a:7a:46`（回读 `rc=3fcd48a4 b=dcd8 p=dcd8`）：
+   `ap found` 仍打同样垃圾 BSSID，auth 仍 0，rst:c=5
+   ⇒ handoff 取到的**不是我们播种的 RC 记录**。
+
+### §2831 下一轮交接（精确、可验证）
+
+1. **查 `cnx_connect_next_ap_timeout` 为何从不 arm/触发**：
+   OSI timer 槽 224/228/232/236，`cnx_connect_next_ap` 以 **ms=0** arm。
+   IDF 同板成功路径里这个 timer 必然触发。对比 IDF 的 timer arm
+   参数（尤其 ms=0 是否被 c6LOS 的 OSI timer 实现当成"立即/禁用"）。
+2. **查 `cnx_find_bss` 实际返回的 RC 记录指针来源**：即使
+   `g_cnxMgr+0xf28` 与 profile BSSID 都正确，`ap found` 仍打垃圾
+   BSSID 并崩溃——说明 handoff 读的是另一个 RC 表/偏移。
+3. 这两条是关联失败的最后卡点；稳定性与扫描（0→1）已解决。
