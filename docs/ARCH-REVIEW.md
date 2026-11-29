@@ -15380,3 +15380,34 @@ phy_track.o 逐字节相同）。根因仍在闭源 PHY 的 LMAC→PPDU 上射�
 
 ⇒ 闭源库内容本身与 IDF 一致；差异在链接布局 + 端口驱动方式，
 这两者涉及整个端口架构，非单变量可调。
+
+### §2992-§2998 ★★★★★★★★★★★★ 第279轮 sub-34 对抗性复核：找到未测路径
+
+**收敛结论的四个漏洞**：
+- A（最关键）："TX-done handler 任何上下文都断言"被过度外推——实测的是
+  ISR 侧派发 + `__wrap_pp_post` 同步直调（非原生消息循环、错误 data/
+  队列状态），**从没在库自己的 ppTask 原生上下文测过**。软件侧未穷尽。
+- B："软件穷尽"漏掉第二核。`C6OS_MAX_CORES=2`、`os_task_create_on`、
+  `s3_core1_start_mode(1)`、`t_s3_smp.c6` 都在，但库任务恒建在 core0
+  （`ARCH-REVIEW.md` 全文 `core1|第二核` 命中 0）。从未迁移过。
+- C：IRAM vs flash 差异是**链接脚本分段路由**（c6LOS `link.ld:141`
+  `*(SORT_BY_NAME(.wifi*))` 把 `.wifiextrairam` 扫进 IRAM；IDF 放 flash），
+  不是 ABI 转换固有结果，可单变量改。"不可改"判断错误。
+- D："AP 不 ACK"是推断（本地 MAC 没收到 ACK）而非空口观测，不能排除
+  ACK 已发出但 c6LOS RX/事件通路漏掉。
+
+### §2999 唯一未测高价值路径：core1 原生 ppTask
+让库自己的 ppTask 在 core1 由内核调度器原生运行（两核独立窗口寄存器/
+栈，天然绕开 windowed 窗口破坏），保留 core0 bringup/手动驱动。
+实施：① new windowed→call0 壳暴露 `os_task_create_on`/`os_task_set_core`，
+在 `osi_task_create` 识别 ppTask（fn∈[0x40300000,0x43000000)）后设 core1；
+② Makefile LEAN 加回 `core1.o`；③ ppTask 句柄拿到后 `s3_core1_start_mode(1)`；
+④ 单变量关掉 S3_SYNC_PP_POST/S3_PP_PUMP/手动泵，让 RX/TX-done 只由
+core1 真 ppTask 消费。判据：core==1、g_s3_pprx/lmacTxDone非0、
+TX-done 走 Success、assoc/GOT_IP。
+
+次要路径：改 link.ld 把 `.wifiextrairam` 路由到 flash（低收益）。
+
+**sub-34 现实评估**：只再投入一轮做 core1 实验；若仍 Collision/ShortRetryFail，
+软件侧才真正穷尽，需第二台设备空口旁听。验收无捷径（GOT_IP/腾讯网日志
+均出自 IDF，不算 c6LOS 达成）。
