@@ -24,5 +24,7 @@ void wasm_task_exit(void);
 u32  wasm_task_self(void);
 u32  wasm_task_count(void);
 u32  wasm_task_state(u32 idx);
+/* 由 wasm_task_create 返回的 id 反查任务槽号（0=未找到）；P3 用登记模块任务。 */
+u32  wasm_task_slot_of(int id);
 
 #endif /* C6OS_WASM_SCHED_H */

@@ -4578,7 +4578,11 @@ WASM_CLANGFLAGS := --target=wasm32-unknown-unknown -nostdlib -Wl,--no-entry \
                 -Wl,--export=memory \
                 -Wl,--export=c6os_init -Wl,--export=c6os_tick \
                 -Wl,--export=c6os_run -Wl,--export=c6os_tick_count \
-                -Wl,--export=c6os_yield_count
+                -Wl,--export=c6os_yield_count \
+                -Wl,--export=lx_syscall_wasm \
+                -Wl,--export=c6os_module_load -Wl,--export=c6os_module_start \
+                -Wl,--export=c6os_module_exit -Wl,--export=c6os_module_count \
+                -Wl,--export=c6os_module_state
 WASM_SRCS := kernel/tick.c6 \
              port/wasm/port_wasm.c6 port/wasm/c6os_wasm.c6 \
              abi/wasm-linux/wasm_syscall.c6 tests/wasm/wasm_core_main.c6
@@ -4594,3 +4598,28 @@ $(WASM_BUILD)/c6os.wasm: $(WASM_LLS)
 .PHONY: check-wasm-core
 check-wasm-core: $(WASM_BUILD)/c6os.wasm
 	$(WASM_NODE) tools/wasm-run/run-wasm-core.js $<
+
+# ---- P3：动态装载 + 宿主 shim 生命周期 -------------------------------
+# 复用同一套内核/syscall 源，仅替换 app hook；假 agent 由 clang 直接编 wasm32。
+WASM_LOAD_BUILD := build/wasm-load
+WASM_LOAD_SRCS := $(filter-out tests/wasm/wasm_core_main.c6,$(WASM_SRCS)) \
+                  tests/wasm/wasm_load_main.c6
+WASM_LOAD_LLS := $(patsubst %.c6,$(WASM_LOAD_BUILD)/%.ll,$(WASM_LOAD_SRCS))
+FAKE_AGENT_WASM := $(WASM_LOAD_BUILD)/fake_agent.wasm
+
+$(WASM_LOAD_BUILD)/%.ll: %.c6
+	@mkdir -p $(dir $@)
+	$(WASM_C6) $(WASM_C6FLAGS) -o $@ $< >$@.log 2>&1 || { cat $@.log; exit 1; }
+
+$(FAKE_AGENT_WASM): tests/wasm/fake_agent.c
+	@mkdir -p $(dir $@)
+	$(WASM_CLANG) --target=wasm32-unknown-unknown -nostdlib -Wl,--no-entry \
+		-Wl,--allow-undefined -Wl,--initial-memory=131072 \
+		-Wl,--export=memory -Wl,--export=agent_step -o $@ $<
+
+$(WASM_LOAD_BUILD)/c6os.wasm: $(WASM_LOAD_LLS)
+	$(WASM_CLANG) $(WASM_CLANGFLAGS) -o $@ $(WASM_LOAD_LLS)
+
+.PHONY: check-wasm-load
+check-wasm-load: $(WASM_LOAD_BUILD)/c6os.wasm $(FAKE_AGENT_WASM)
+	$(WASM_NODE) tools/wasm-run/run-wasm-load.js $< $(FAKE_AGENT_WASM)

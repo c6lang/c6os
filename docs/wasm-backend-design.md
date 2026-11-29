@@ -111,6 +111,14 @@
   启动器（系统 uya 的 stdlib 缺 `DnsWaitPump`）；生成 C 需后处理（fakeinc、移除 6 处
   x86 内联汇编、`__builtin_return_address`）。
 
+**P5 启动约定**：P1b 的 harness 把 `uya_win_envp` 等 extern 一律返回 0，只能跑到首个
+syscall。真跑 `"hi"` 时，宿主必须在 agent.wasm 线性内存里写入 argv/envp 字符串与
+NULL 结尾的 `char*[]`，让 `uya_win_envp()` 返回该数组地址；env 内容在运行时从
+`~/opencode-suppurt.conf` 解析（只读、绝不入库），至少包含 `UYA_AGENT_BASE_URL`、
+`UYA_AGENT_API_KEY`、`UYA_AGENT_MODEL`、`UYA_AGENT_API`、`UYA_AGENT_CONTEXT_WINDOW`。
+`argv` 至少要能让入口把 `"hi"` 当 prompt（headless 路径，不用 TUI/PTY）。
+x-opencode-session 头由 uya-agent 自己生成，shim 不得剥掉。
+
 **统一接口约定**：uya-agent.wasm 只导入 `env.uya_wasm_syscall(nr,a1..a6)->i64`；
 宿主 shim `tools/wasm-host/imports.mjs` 的 `makeImports({c6os})` 优先把它转发给
 c6os.wasm 导出 `lx_syscall_wasm(nr,a1..a6)`，未提供时用 JS 默认实现（供 P4 独立验收）。

@@ -3,20 +3,55 @@
 #include "wasm_abi.h"
 #include "wasm_sched.h"
 
-/* wasm 版 syscall 分发：参数来自线性内存，返回值是 Linux 风格的 -errno。
- * 宿主只提供 env.c6_wasm_write(ptr,len) / env.c6_wasm_read(ptr,len) /
- * env.c6_wasm_now() / env.c6_wasm_exit(code) 四个导入。 */
+/* wasm 版 Linux ABI syscall 分发。参数 nr/a0..a5 都是 i64（Linux long 宽度），
+ * 指针参数在线性内存里，返回值沿用 Linux 的 -errno 约定。
+ *
+ * 宿主导入面（env 模块）：
+ *   c6_wasm_write/read/now/exit          —— P2 控制台与时钟
+ *   c6_wasm_socket_open/connect/send/recv/sendto/recvfrom/
+ *   poll_get/getsockopt/close            —— P3 网络，委托 port/wasm 设备层
+ *   c6_wasm_fs_open/read/write/close/fstat/lseek/getcwd —— P3 文件
+ * 不在 c6 内嵌 wasm 解释器；动态装载由宿主 instantiate 导入完成。 */
 
 extern i32 c6_wasm_write(u32 ptr, u32 len);
 extern i32 c6_wasm_read(u32 ptr, u32 len);
 extern i64 c6_wasm_now(void);
 extern void c6_wasm_exit(i32 code);
 
-static u32 g_brk = WASM_BRK_BASE;
-static i32 g_exit_code = 0;
+extern i32 c6_wasm_socket_open(i32 domain, i32 type, i32 protocol);
+extern i32 c6_wasm_socket_connect(i32 fd, u32 addr, u32 addrlen);
+extern i32 c6_wasm_socket_send(i32 fd, u32 buf, u32 len, i32 flags);
+extern i32 c6_wasm_socket_recv(i32 fd, u32 buf, u32 len, i32 flags);
+extern i32 c6_wasm_socket_sendto(i32 fd, u32 buf, u32 len, i32 flags,
+                                 u32 addr, u32 addrlen);
+extern i32 c6_wasm_socket_recvfrom(i32 fd, u32 buf, u32 len, i32 flags,
+                                   u32 addr, u32 addrlenp);
+extern u32 c6_wasm_poll_get(i32 fd);
+extern i32 c6_wasm_getsockopt(i32 fd, i32 level, i32 optname,
+                              u32 val, u32 lenp);
+extern i32 c6_wasm_socket_close(i32 fd);
+
+extern i32 c6_wasm_fs_open(i32 dirfd, u32 path, u32 pathlen,
+                           i32 flags, u32 mode);
+extern i32 c6_wasm_fs_read(i32 fd, u32 buf, u32 len);
+extern i32 c6_wasm_fs_write(i32 fd, u32 buf, u32 len);
+extern i32 c6_wasm_fs_close(i32 fd);
+extern i32 c6_wasm_fs_fstat(i32 fd, u32 st);
+extern i64 c6_wasm_fs_lseek(i32 fd, i64 off, i32 whence);
+extern i32 c6_wasm_fs_getcwd(u32 buf, u32 len);
 
 #define WASM_NS_PER_SEC 1000000000ll
 #define WASM_NS_PER_TICK ((u64)WASM_NS_PER_SEC / (u64)C6OS_TICK_HZ)
+
+#define FD_FREE   0u
+#define FD_STDIO  1u
+#define FD_FILE   2u
+#define FD_SOCKET 3u
+
+static u32 g_brk = WASM_BRK_BASE;
+static i32 g_exit_code = 0;
+/* fd 命名空间：0/1/2 是 stdio，宿主 fs/socket 导入返回的 fd 登记在这里。 */
+static u32 g_fd_kind[WASM_FD_MAX];
 
 i32 wasm_syscall_exit_code(void) {
     return g_exit_code;
@@ -35,32 +70,246 @@ static int range_ok(u32 ptr, u32 len) {
     return 1;
 }
 
+static void fd_mark(i32 fd, u32 kind) {
+    if (fd >= 0 && (u32)fd < WASM_FD_MAX) {
+        g_fd_kind[(u32)fd] = kind;
+    }
+}
+
+static u32 fd_kind(i32 fd) {
+    if (fd < 0 || (u32)fd >= WASM_FD_MAX) {
+        return FD_FREE;
+    }
+    if (fd <= 2) {
+        return FD_STDIO;
+    }
+    return g_fd_kind[(u32)fd];
+}
+
+/* 线性内存中的 C 字符串长度；找不到结尾返回 -1（=> EFAULT）。 */
+static i32 cstr_len(u32 ptr, u32 limit) {
+    u8 *p = (u8 *)(void *)ptr;
+    u32 n = 0;
+    while (n < limit) {
+        if (p[n] == 0u) {
+            return (i32)n;
+        }
+        n = n + 1u;
+    }
+    return -1;
+}
+
 /* nr/a0..a5 都是 i64（Linux long 的宽度）；指针参数在线性内存里。 */
 i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
-    (void)a3;
-    (void)a4;
     (void)a5;
     if (nr == (i64)WASM_LX_SYS_write) {
         i32 fd = (i32)a0;
         u32 len = (u32)a2;
-        if (fd != 1 && fd != 2) {
+        u32 kind = fd_kind(fd);
+        if (kind == FD_FREE) {
             return (i64)(-WASM_EBADF);
         }
         if (range_ok((u32)a1, len) == 0) {
             return (i64)(-WASM_EFAULT);
         }
-        return (i64)c6_wasm_write((u32)a1, len);
+        if (kind == FD_STDIO) {
+            if (fd != 1 && fd != 2) {
+                return (i64)(-WASM_EBADF);
+            }
+            return (i64)c6_wasm_write((u32)a1, len);
+        }
+        if (kind == FD_FILE) {
+            return (i64)c6_wasm_fs_write(fd, (u32)a1, len);
+        }
+        return (i64)c6_wasm_socket_send(fd, (u32)a1, len, (i32)a3);
     }
     if (nr == (i64)WASM_LX_SYS_read) {
         i32 fd = (i32)a0;
         u32 len = (u32)a2;
-        if (fd != 0) {
+        u32 kind = fd_kind(fd);
+        if (kind == FD_FREE) {
             return (i64)(-WASM_EBADF);
         }
         if (range_ok((u32)a1, len) == 0) {
             return (i64)(-WASM_EFAULT);
         }
-        return (i64)c6_wasm_read((u32)a1, len);
+        if (kind == FD_STDIO) {
+            if (fd != 0) {
+                return (i64)(-WASM_EBADF);
+            }
+            return (i64)c6_wasm_read((u32)a1, len);
+        }
+        if (kind == FD_FILE) {
+            return (i64)c6_wasm_fs_read(fd, (u32)a1, len);
+        }
+        return (i64)c6_wasm_socket_recv(fd, (u32)a1, len, (i32)a3);
+    }
+    if (nr == (i64)WASM_LX_SYS_openat) {
+        i32 dirfd = (i32)a0;
+        i32 n = 0;
+        i32 fd = 0;
+        if (dirfd != WASM_AT_FDCWD && fd_kind(dirfd) != FD_FILE) {
+            return (i64)(-WASM_EBADF);
+        }
+        n = cstr_len((u32)a1, 4096u);
+        if (n < 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        fd = c6_wasm_fs_open(dirfd, (u32)a1, (u32)n, (i32)a2, (u32)a3);
+        if (fd >= 0) {
+            fd_mark(fd, FD_FILE);
+        }
+        return (i64)fd;
+    }
+    if (nr == (i64)WASM_LX_SYS_close) {
+        i32 fd = (i32)a0;
+        u32 kind = fd_kind(fd);
+        if (kind == FD_FREE) {
+            return (i64)(-WASM_EBADF);
+        }
+        fd_mark(fd, FD_FREE);
+        if (kind == FD_STDIO) {
+            return 0;
+        }
+        if (kind == FD_FILE) {
+            return (i64)c6_wasm_fs_close(fd);
+        }
+        return (i64)c6_wasm_socket_close(fd);
+    }
+    if (nr == (i64)WASM_LX_SYS_socket) {
+        i32 fd = c6_wasm_socket_open((i32)a0, (i32)a1, (i32)a2);
+        if (fd >= 0) {
+            fd_mark(fd, FD_SOCKET);
+        }
+        return (i64)fd;
+    }
+    if (nr == (i64)WASM_LX_SYS_connect) {
+        i32 fd = (i32)a0;
+        if (fd_kind(fd) != FD_SOCKET) {
+            return (i64)(-WASM_EBADF);
+        }
+        if ((u32)a2 < (u32)sizeof(WasmSockAddr)) {
+            return (i64)(-WASM_EINVAL);
+        }
+        if (range_ok((u32)a1, (u32)a2) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        return (i64)c6_wasm_socket_connect(fd, (u32)a1, (u32)a2);
+    }
+    if (nr == (i64)WASM_LX_SYS_send || nr == (i64)WASM_LX_SYS_recv) {
+        i32 fd = (i32)a0;
+        u32 len = (u32)a2;
+        if (fd_kind(fd) != FD_SOCKET) {
+            return (i64)(-WASM_EBADF);
+        }
+        if (range_ok((u32)a1, len) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if (nr == (i64)WASM_LX_SYS_send) {
+            return (i64)c6_wasm_socket_send(fd, (u32)a1, len, (i32)a3);
+        }
+        return (i64)c6_wasm_socket_recv(fd, (u32)a1, len, (i32)a3);
+    }
+    if (nr == (i64)WASM_LX_SYS_sendto) {
+        i32 fd = (i32)a0;
+        u32 len = (u32)a2;
+        if (fd_kind(fd) != FD_SOCKET) {
+            return (i64)(-WASM_EBADF);
+        }
+        if (range_ok((u32)a1, len) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if ((u32)a5 != 0u) {
+            if ((u32)a5 < (u32)sizeof(WasmSockAddr) ||
+                range_ok((u32)a4, (u32)a5) == 0) {
+                return (i64)(-WASM_EFAULT);
+            }
+        }
+        return (i64)c6_wasm_socket_sendto(fd, (u32)a1, len, (i32)a3,
+                                          (u32)a4, (u32)a5);
+    }
+    if (nr == (i64)WASM_LX_SYS_recvfrom) {
+        i32 fd = (i32)a0;
+        u32 len = (u32)a2;
+        u32 addrlen = 0;
+        if (fd_kind(fd) != FD_SOCKET) {
+            return (i64)(-WASM_EBADF);
+        }
+        if (range_ok((u32)a1, len) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if ((u32)a5 != 0u) {
+            if (range_ok((u32)a5, (u32)sizeof(u32)) == 0) {
+                return (i64)(-WASM_EFAULT);
+            }
+            addrlen = *(u32 *)(void *)(u32)a5;
+            if (addrlen < (u32)sizeof(WasmSockAddr) ||
+                range_ok((u32)a4, addrlen) == 0) {
+                return (i64)(-WASM_EFAULT);
+            }
+        }
+        return (i64)c6_wasm_socket_recvfrom(fd, (u32)a1, len, (i32)a3,
+                                            (u32)a4, (u32)a5);
+    }
+    if (nr == (i64)WASM_LX_SYS_poll) {
+        WasmPollFd *fds = (WasmPollFd *)(void *)(u32)a0;
+        u32 nfds = (u32)a1;
+        u32 i = 0;
+        u32 ready = 0;
+        if (nfds > (WASM_MEM_LIMIT / (u32)sizeof(WasmPollFd))) {
+            return (i64)(-WASM_EINVAL);
+        }
+        if (range_ok((u32)a0, nfds * (u32)sizeof(WasmPollFd)) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        /* 协作模型不能在 syscall 中间挂起：这里做一次非阻塞快照；
+         * P4 可以把 c6_wasm_poll_get 升级为带超时的宿主等待。 */
+        (void)a2;
+        while (i < nfds) {
+            u32 mask = c6_wasm_poll_get(fds[i].fd);
+            u32 want = (u32)fds[i].events;
+            u32 got = mask & (want | WASM_POLLERR | WASM_POLLHUP |
+                              WASM_POLLNVAL);
+            fds[i].revents = (u16)got;
+            if (got != 0u) {
+                ready = ready + 1u;
+            }
+            i = i + 1u;
+        }
+        return (i64)ready;
+    }
+    if (nr == (i64)WASM_LX_SYS_getsockopt) {
+        u32 valp = (u32)a3;
+        u32 lenp = (u32)a4;
+        if (valp != 0u && range_ok(valp, (u32)sizeof(i32)) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if (lenp != 0u && range_ok(lenp, (u32)sizeof(u32)) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        return (i64)c6_wasm_getsockopt((i32)a0, (i32)a1, (i32)a2,
+                                       valp, lenp);
+    }
+    if (nr == (i64)WASM_LX_SYS_fstat) {
+        if (fd_kind((i32)a0) == FD_FREE) {
+            return (i64)(-WASM_EBADF);
+        }
+        if (range_ok((u32)a1, (u32)sizeof(WasmStat)) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        return (i64)c6_wasm_fs_fstat((i32)a0, (u32)a1);
+    }
+    if (nr == (i64)WASM_LX_SYS_lseek) {
+        if (fd_kind((i32)a0) != FD_FILE) {
+            return (i64)(-WASM_EBADF);
+        }
+        return c6_wasm_fs_lseek((i32)a0, a1, (i32)a2);
+    }
+    if (nr == (i64)WASM_LX_SYS_getcwd) {
+        if (range_ok((u32)a0, (u32)a1) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        return (i64)c6_wasm_fs_getcwd((u32)a0, (u32)a1);
     }
     if (nr == (i64)WASM_LX_SYS_clock_gettime) {
         WasmTimespec *ts = (WasmTimespec *)(void *)(u32)a1;
@@ -77,6 +326,28 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         }
         ts->tv_sec = ns / WASM_NS_PER_SEC;
         ts->tv_nsec = ns % WASM_NS_PER_SEC;
+        return 0;
+    }
+    if (nr == (i64)WASM_LX_SYS_gettimeofday) {
+        WasmTimeval *tv = (WasmTimeval *)(void *)(u32)a0;
+        i64 ns = 0;
+        if ((u32)a0 == 0u) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if (range_ok((u32)a0, (u32)sizeof(WasmTimeval)) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        /* 第二参 struct timezone 可为 null；若非 null，线性内存里清零。 */
+        if ((u32)a1 != 0u) {
+            if (range_ok((u32)a1, 2u * (u32)sizeof(i32)) == 0) {
+                return (i64)(-WASM_EFAULT);
+            }
+            *(i32 *)(void *)(u32)a1 = 0;
+            *(i32 *)(void *)((u32)a1 + (u32)sizeof(i32)) = 0;
+        }
+        ns = c6_wasm_now();
+        tv->tv_sec = ns / WASM_NS_PER_SEC;
+        tv->tv_usec = (ns % WASM_NS_PER_SEC) / 1000ll;
         return 0;
     }
     if (nr == (i64)WASM_LX_SYS_nanosleep) {
@@ -103,6 +374,14 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         if (ticks > 0xFFFFFFFFull) {
             return (i64)(-WASM_EINVAL);
         }
+        if ((u32)a1 != 0u) {
+            WasmTimespec *out = (WasmTimespec *)(void *)(u32)a1;
+            if (range_ok((u32)a1, (u32)sizeof(WasmTimespec)) == 0) {
+                return (i64)(-WASM_EFAULT);
+            }
+            out->tv_sec = 0;
+            out->tv_nsec = 0;
+        }
         /* 协作模型没有原生栈切换：无法在 syscall 中间挂起任务函数，
          * 因此 nanosleep 以推进虚拟时钟实现，任务随即跑完本段。 */
         os_tick_advance((u32)ticks);
@@ -124,11 +403,15 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         wasm_task_exit();
         return 0;
     }
-    if (nr == (i64)WASM_LX_SYS_getpid) {
-        return 1;
-    }
-    if (nr == (i64)WASM_LX_SYS_close) {
-        return 0;
+    if (nr == (i64)WASM_LX_SYS_getpid || nr == (i64)WASM_LX_SYS_gettid) {
+        u32 self = wasm_task_self();
+        return (i64)(self == 0u ? 1u : self);
     }
     return (i64)(-WASM_ENOSYS);
+}
+
+/* 宿主 shim 的统一入口：uya-agent.wasm 只导入 env.uya_wasm_syscall，
+ * JS 侧做跨 linear memory 拷贝后调用本导出（见 wasm-backend-design.md §3.5）。 */
+i64 lx_syscall_wasm(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
+    return wasm_syscall(nr, a0, a1, a2, a3, a4, a5);
 }

@@ -9,9 +9,19 @@
  *
  * 调度模型：每个任务函数跑一段后 return（或 yield），控制权回到本循环；
  * 没有原生栈切换、没有抢占、没有 LxRegs。时间由 kernel/tick.c6 的
- * os_tick_get()/os_tick_advance() 推进，阻塞任务的 wake tick 到期即就绪。 */
+ * os_tick_get()/os_tick_advance() 推进，阻塞任务的 wake tick 到期即就绪。
+ *
+ * P3 动态装载：宿主 instantiate 导入返回 host id；c6 侧只登记 u32 id 到
+ * 任务槽，不解析 wasm 字节码。模块执行通过 c6_wasm_module_step(host_id)
+ * 回到宿主，模块内的 syscall 再经 lx_syscall_wasm 回到本分发层。 */
 
 #define WASM_TASK_MAX 8u
+#define WASM_MODULE_MAX 4u
+
+#define MOD_FREE   0u
+#define MOD_LOADED 1u
+#define MOD_RUNNING 2u
+#define MOD_DONE   3u
 
 static WasmTaskEntry g_entries[WASM_TASK_MAX];
 static void *g_args[WASM_TASK_MAX];
@@ -22,6 +32,20 @@ static u32 g_current = 0;          /* 槽号 + 1；0 = 调度循环 */
 static u32 g_last = 0;
 static u32 g_next_id = 1;
 static u32 g_yields = 0;
+
+/* 模块登记表（全 u32，避开 c6 wasm32 IR 的指针字段布局问题）。 */
+static u32 g_mod_ids[WASM_MODULE_MAX];     /* c6 侧模块 id */
+static u32 g_mod_host[WASM_MODULE_MAX];    /* 宿主 instantiate 返回的 id */
+static u32 g_mod_state[WASM_MODULE_MAX];
+static u32 g_mod_task[WASM_TASK_MAX];      /* 槽号 -> 模块下标 + 1 */
+static u32 g_next_mod_id = 1;
+
+/* 宿主导入：动态装载/生命周期；模块字节码不进入 c6 解释器。 */
+extern i32 c6_wasm_module_load(i32 name_ptr, i32 name_len,
+                               i32 bytes_ptr, i32 bytes_len);
+extern i32 c6_wasm_module_start(i32 host_id, i32 argc, i32 argv_ptr);
+extern i32 c6_wasm_module_step(i32 host_id);
+extern i32 c6_wasm_module_exit(i32 host_id, i32 code);
 
 extern void c6os_app_init(void);
 
@@ -92,6 +116,21 @@ u32 wasm_task_state(u32 idx) {
     return g_states[idx];
 }
 
+u32 wasm_task_slot_of(int id) {
+    u32 i = 0;
+    if (id <= 0) {
+        return 0;
+    }
+    while (i < WASM_TASK_MAX) {
+        if (g_ids[i] == (u32)id && g_states[i] != WASM_TASK_FREE &&
+            g_states[i] != WASM_TASK_DEAD) {
+            return i + 1u;
+        }
+        i = i + 1u;
+    }
+    return 0;
+}
+
 static u32 task_pick(void) {
     u32 k = 0;
     u32 i = 0;
@@ -156,6 +195,151 @@ void wasm_sched_run(void) {
         }
     }
     g_current = 0;
+}
+
+static int mem_range_ok(i32 ptr, i32 len) {
+    if (len < 0 || ptr < 0) {
+        return 0;
+    }
+    if ((u32)ptr >= WASM_MEM_LIMIT || (u32)len > (WASM_MEM_LIMIT - (u32)ptr)) {
+        return 0;
+    }
+    return 1;
+}
+
+static u32 mod_find(i32 id) {
+    u32 i = 0;
+    if (id <= 0) {
+        return 0;
+    }
+    while (i < WASM_MODULE_MAX) {
+        if (g_mod_state[i] != MOD_FREE && g_mod_ids[i] == (u32)id) {
+            return i + 1u;
+        }
+        i = i + 1u;
+    }
+    return 0;
+}
+
+/* 模块任务：由 start 登记到 P2 任务槽；每次调度跑一段宿主侧模块代码。 */
+static void wasm_module_task(void *arg) {
+    u32 slot = wasm_task_self();
+    u32 idx = 0;
+    i32 r = 0;
+    (void)arg;
+    if (slot == 0u || slot > WASM_TASK_MAX) {
+        return;
+    }
+    idx = g_mod_task[slot - 1u];
+    if (idx == 0u) {
+        wasm_task_exit();
+        return;
+    }
+    r = c6_wasm_module_step((i32)g_mod_host[idx - 1u]);
+    if (r == 0 || r < 0) {
+        g_mod_state[idx - 1u] = MOD_DONE;
+        g_mod_task[slot - 1u] = 0;
+        wasm_task_exit();
+    } else {
+        wasm_task_yield();
+    }
+}
+
+i32 c6os_module_load(i32 name_ptr, i32 name_len, i32 bytes_ptr,
+                     i32 bytes_len) {
+    i32 host_id = 0;
+    u32 i = 0;
+    if (mem_range_ok(name_ptr, name_len) == 0 ||
+        mem_range_ok(bytes_ptr, bytes_len) == 0 || bytes_len <= 0) {
+        return (i32)(-WASM_EFAULT);
+    }
+    host_id = c6_wasm_module_load(name_ptr, name_len, bytes_ptr, bytes_len);
+    if (host_id <= 0) {
+        return host_id;
+    }
+    while (i < WASM_MODULE_MAX) {
+        if (g_mod_state[i] == MOD_FREE) {
+            g_mod_ids[i] = g_next_mod_id;
+            g_mod_host[i] = (u32)host_id;
+            g_mod_state[i] = MOD_LOADED;
+            g_next_mod_id = g_next_mod_id + 1u;
+            return (i32)g_mod_ids[i];
+        }
+        i = i + 1u;
+    }
+    (void)c6_wasm_module_exit(host_id, (i32)(-WASM_ENOMEM));
+    return (i32)(-WASM_ENOMEM);
+}
+
+i32 c6os_module_start(i32 id, i32 argc, i32 argv_ptr) {
+    u32 idx = mod_find(id);
+    i32 r = 0;
+    i32 tid = 0;
+    u32 slot = 0;
+    if (idx == 0u || g_mod_state[idx - 1u] != MOD_LOADED) {
+        return (i32)(-WASM_EINVAL);
+    }
+    if (argc < 0 || (argc > 0 && mem_range_ok(argv_ptr, argc * 4) == 0)) {
+        return (i32)(-WASM_EFAULT);
+    }
+    r = c6_wasm_module_start((i32)g_mod_host[idx - 1u], argc, argv_ptr);
+    if (r < 0) {
+        return r;
+    }
+    tid = wasm_task_create("wasm-module", wasm_module_task, 0, 8u, 4096u);
+    slot = wasm_task_slot_of(tid);
+    if (slot == 0u) {
+        (void)c6_wasm_module_exit((i32)g_mod_host[idx - 1u],
+                                  (i32)(-WASM_ENOMEM));
+        g_mod_state[idx - 1u] = MOD_FREE;
+        return (i32)(-WASM_ENOMEM);
+    }
+    g_mod_task[slot - 1u] = idx;
+    g_mod_state[idx - 1u] = MOD_RUNNING;
+    return 0;
+}
+
+i32 c6os_module_exit(i32 id, i32 code) {
+    u32 idx = mod_find(id);
+    i32 r = 0;
+    u32 i = 0;
+    if (idx == 0u) {
+        return (i32)(-WASM_EINVAL);
+    }
+    r = c6_wasm_module_exit((i32)g_mod_host[idx - 1u], code);
+    while (i < WASM_TASK_MAX) {
+        if (g_mod_task[i] == idx) {
+            g_mod_task[i] = 0;
+            if (g_current == i + 1u) {
+                wasm_task_exit();
+            }
+        }
+        i = i + 1u;
+    }
+    g_mod_state[idx - 1u] = MOD_FREE;
+    g_mod_ids[idx - 1u] = 0;
+    g_mod_host[idx - 1u] = 0;
+    return r;
+}
+
+u32 c6os_module_count(void) {
+    u32 i = 0;
+    u32 n = 0;
+    while (i < WASM_MODULE_MAX) {
+        if (g_mod_state[i] != MOD_FREE) {
+            n = n + 1u;
+        }
+        i = i + 1u;
+    }
+    return n;
+}
+
+u32 c6os_module_state(i32 id) {
+    u32 idx = mod_find(id);
+    if (idx == 0u) {
+        return MOD_FREE;
+    }
+    return g_mod_state[idx - 1u];
 }
 
 u32 c6os_yield_count(void) {

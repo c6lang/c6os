@@ -1,37 +1,65 @@
 #ifndef C6OS_WASM_ABI_H
 #define C6OS_WASM_ABI_H
 
-/* wasm32 版 Linux ABI 常量（P2 最小集）。
+/* wasm32 版 Linux ABI 常量与结构布局（P2 最小集 + P3 hi 路径）。
  *
  * syscall 号与 include/c6os/linux_abi.h 的 LX_SYS_* 逐项一致（x86-64 Linux 号），
- * 但参数不再来自 LxRegs：wasm 下 nr/a0..a5 由 wasm_syscall() 显式传入，
+ * 但参数不再来自 LxRegs：wasm 下 nr/a0..a5 由 lx_syscall_wasm() 显式传入，
  * 指针参数直接从线性内存取，返回值沿用 Linux 的 -errno 约定。
  *
  * 布局常量必须是 32 位值：include/c6os/config.h 里的
- * C6OS_LINUX_STACK_TOP=0x7fffffffe000ull 等 64 位 VA 在 wasm32 上不可用
- * （见 tools/wasm-probe/c6/FINDINGS.md 约束③）。
+ * C6OS_LINUX_STACK_TOP=0x7fffffffe000ull 等 64 位 VA 在 wasm32 上不可用。
  */
+
 #include "c6os/types.h"
 
 /* ---- 系统调用号（等同 linux_abi.h 的 LX_SYS_*）------------------------ */
 #ifndef LX_SYS_read
-#define LX_SYS_read            0
-#define LX_SYS_write           1
-#define LX_SYS_close           3
-#define LX_SYS_brk            12
-#define LX_SYS_nanosleep      35
-#define LX_SYS_exit           60
-#define LX_SYS_clock_gettime 228
-#define LX_SYS_getpid         39
+#define LX_SYS_read             0
+#define LX_SYS_write            1
+#define LX_SYS_close            3
+#define LX_SYS_fstat            5
+#define LX_SYS_poll             7
+#define LX_SYS_lseek            8
+#define LX_SYS_brk             12
+#define LX_SYS_nanosleep       35
+#define LX_SYS_getpid          39
+#define LX_SYS_socket          41
+#define LX_SYS_connect         42
+#define LX_SYS_send            44
+#define LX_SYS_recv            45
+#define LX_SYS_sendto          46
+#define LX_SYS_recvfrom        47
+#define LX_SYS_getsockopt      55
+#define LX_SYS_exit            60
+#define LX_SYS_getcwd          79
+#define LX_SYS_gettimeofday    96
+#define LX_SYS_openat         257
+#define LX_SYS_clock_gettime  228
+#define LX_SYS_gettid         186
 #endif
 #define WASM_LX_SYS_read          LX_SYS_read
 #define WASM_LX_SYS_write         LX_SYS_write
 #define WASM_LX_SYS_close         LX_SYS_close
+#define WASM_LX_SYS_fstat         LX_SYS_fstat
+#define WASM_LX_SYS_poll          LX_SYS_poll
+#define WASM_LX_SYS_lseek         LX_SYS_lseek
 #define WASM_LX_SYS_brk           LX_SYS_brk
 #define WASM_LX_SYS_nanosleep     LX_SYS_nanosleep
-#define WASM_LX_SYS_exit          LX_SYS_exit
-#define WASM_LX_SYS_clock_gettime LX_SYS_clock_gettime
 #define WASM_LX_SYS_getpid        LX_SYS_getpid
+#define WASM_LX_SYS_socket        LX_SYS_socket
+#define WASM_LX_SYS_connect       LX_SYS_connect
+#define WASM_LX_SYS_send          LX_SYS_send
+#define WASM_LX_SYS_recv          LX_SYS_recv
+#define WASM_LX_SYS_sendto        LX_SYS_sendto
+#define WASM_LX_SYS_recvfrom      LX_SYS_recvfrom
+#define WASM_LX_SYS_getsockopt    LX_SYS_getsockopt
+#define WASM_LX_SYS_exit          LX_SYS_exit
+#define WASM_LX_SYS_getcwd        LX_SYS_getcwd
+#define WASM_LX_SYS_gettimeofday  LX_SYS_gettimeofday
+#define WASM_LX_SYS_openat        LX_SYS_openat
+#define WASM_LX_SYS_clock_gettime LX_SYS_clock_gettime
+#define WASM_LX_SYS_gettid        LX_SYS_gettid
 
 /* ---- errno（负值返回；号码同 Linux x86-64）---------------------------- */
 #ifndef LX_EBADF
@@ -40,31 +68,106 @@
 #define LX_ENOMEM  12
 #define LX_EINVAL  22
 #define LX_ENOSYS  38
+#define LX_EAGAIN  11
+#define LX_ENOENT  2
+#define LX_EACCES  13
+#define LX_EINPROGRESS 115
+#define LX_ENOTCONN 107
 #endif
-#define WASM_EBADF  LX_EBADF
-#define WASM_EFAULT LX_EFAULT
-#define WASM_ENOMEM LX_ENOMEM
-#define WASM_EINVAL LX_EINVAL
-#define WASM_ENOSYS LX_ENOSYS
+#define WASM_EBADF      LX_EBADF
+#define WASM_EFAULT     LX_EFAULT
+#define WASM_ENOMEM     LX_ENOMEM
+#define WASM_EINVAL     LX_EINVAL
+#define WASM_ENOSYS     LX_ENOSYS
+#define WASM_EAGAIN     LX_EAGAIN
+#define WASM_ENOENT     LX_ENOENT
+#define WASM_EACCES     LX_EACCES
+#define WASM_EINPROGRESS LX_EINPROGRESS
+#define WASM_ENOTCONN   LX_ENOTCONN
 
-/* ---- 结构布局（主机 harness 按同一布局读写线性内存）------------------ */
-/* wasm32 的 i64 仍是 64 位；timespec 用 sec/nsec 两个 i64，共 16 字节。 */
+/* ---- 常用 Linux 标志位 ------------------------------------------------ */
+#define WASM_AF_INET      2
+#define WASM_AF_INET6     10
+#define WASM_SOCK_STREAM  1
+#define WASM_SOCK_DGRAM   2
+#define WASM_SOL_SOCKET   1
+#define WASM_SO_ERROR     4
+#define WASM_AT_FDCWD     (-100)
+#define WASM_O_RDONLY     0
+#define WASM_O_WRONLY     1
+#define WASM_O_RDWR       2
+#define WASM_O_CREAT     0x40
+#define WASM_O_TRUNC     0x200
+#define WASM_O_APPEND    0x400
+#define WASM_SEEK_SET     0
+#define WASM_SEEK_CUR     1
+#define WASM_SEEK_END     2
+#define WASM_POLLIN       0x0001u
+#define WASM_POLLPRI      0x0002u
+#define WASM_POLLOUT      0x0004u
+#define WASM_POLLERR      0x0008u
+#define WASM_POLLHUP      0x0010u
+#define WASM_POLLNVAL     0x0020u
+
+/* ---- 结构布局（宿主 harness 按同一布局读写线性内存）------------------ */
+/* wasm32 的 i64 仍是 64 位；timespec/timeval 用两个 i64，共 16 字节。 */
 typedef struct WasmTimespec {
     i64 tv_sec;
     i64 tv_nsec;
 } WasmTimespec;
+
+typedef struct WasmTimeval {
+    i64 tv_sec;
+    i64 tv_usec;
+} WasmTimeval;
+
+/* struct sockaddr_in: 16 字节，addr 用网络字节序的 u32。 */
+typedef struct WasmSockAddr {
+    u16 sin_family;
+    u16 sin_port;
+    u32 sin_addr;
+    u8  sin_zero[8];
+} WasmSockAddr;
+
+/* struct pollfd: fd(i32) + events(i16) + revents(i16) = 8 字节。 */
+typedef struct WasmPollFd {
+    i32 fd;
+    u16 events;
+    u16 revents;
+} WasmPollFd;
+
+/* Linux x86-64 struct stat（144 字节）。P5 如改用 wasm32 musl 布局，
+ * 需要同步调整宿主 fs_fstat 填充侧；字段宽度在这里显式固定。 */
+typedef struct WasmStat {
+    i64 st_dev;
+    i64 st_ino;
+    i64 st_nlink;
+    u32 st_mode;
+    u32 st_uid;
+    u32 st_gid;
+    u32 __pad0;
+    i64 st_rdev;
+    i64 st_size;
+    i64 st_blksize;
+    i64 st_blocks;
+    WasmTimespec st_atim;
+    WasmTimespec st_mtim;
+    WasmTimespec st_ctim;
+    i64 __unused[3];
+} WasmStat;
 
 #define WASM_CLOCK_REALTIME  0
 #define WASM_CLOCK_MONOTONIC 1
 
 /* ---- 32 位线性内存布局 ------------------------------------------------
  * 与 wasm-ld 的 --initial-memory 一致；栈由 lld 自己放在高位，
- * 这里的 WASM_STACK_TOP 只是给上层使用的 wasm 专用 32 位常量，
- * 不做 inttoptr / 不拿它当 x86 的栈基址。brk 从 1 MiB 起向上 bump。
+ * 这里的 WASM_STACK_TOP 只是给上层使用的 wasm 专用 32 位常量。
+ * brk 从 1 MiB 起向上 bump；0x150000+ 留给 JS 宿主做跨内存拷贝暂存区。
  */
 #define WASM_MEM_LIMIT  0x200000u   /* 2 MiB 初始线性内存 */
 #define WASM_BRK_BASE   0x100000u
 #define WASM_BRK_LIMIT  0x140000u
 #define WASM_STACK_TOP  0x1F0000u
+#define WASM_FD_MAX     256u
 
 #endif /* C6OS_WASM_ABI_H */

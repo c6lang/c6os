@@ -57,6 +57,28 @@ const imports = {
       // 只记录，不抛异常：诊断路径下让 wasm 继续返回，宿主统一判定退出码。
     },
     __c6_th_join_all: () => {},
+    // P3 新增的宿主委托导入：P2 测试任务不会调用，给出确定性的 ENOSYS 桩，
+    // 保证本 harness 仍能链接含完整 hi 路径分发的 c6os.wasm。
+    c6_wasm_socket_open: () => -38,
+    c6_wasm_socket_connect: () => -38,
+    c6_wasm_socket_send: () => -38,
+    c6_wasm_socket_recv: () => -38,
+    c6_wasm_socket_sendto: () => -38,
+    c6_wasm_socket_recvfrom: () => -38,
+    c6_wasm_socket_close: () => -38,
+    c6_wasm_poll_get: () => 0,
+    c6_wasm_getsockopt: () => -38,
+    c6_wasm_fs_open: () => -38,
+    c6_wasm_fs_read: () => -38,
+    c6_wasm_fs_write: () => -38,
+    c6_wasm_fs_close: () => -38,
+    c6_wasm_fs_fstat: () => -38,
+    c6_wasm_fs_lseek: () => -38n,
+    c6_wasm_fs_getcwd: () => -38,
+    c6_wasm_module_load: () => -38,
+    c6_wasm_module_start: () => -38,
+    c6_wasm_module_step: () => -38,
+    c6_wasm_module_exit: () => -38,
   },
 };
 

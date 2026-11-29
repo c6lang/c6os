@@ -1,0 +1,6 @@
+#include "wasm_abi.h"
+
+/* P3 动态装载测试的应用 hook：P2 的 wasm_core_main.c6 不参与本二进制链接，
+ * 模块由 JS harness 在 c6os_init() 之后通过 c6os_module_load/start/exit 驱动。 */
+void c6os_app_init(void) {
+}
