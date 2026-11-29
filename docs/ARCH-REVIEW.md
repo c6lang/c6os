@@ -15138,3 +15138,15 @@ RX 帧进入（62 条 `[rxd]`）——**事件通路打通**！但 18~40× `rst:
 ### §2940 第277轮最终状态
 **目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
 `goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
+
+### §2942 第277轮交叉验证：汇编侧无现成 S3_ 开关
+
+修复 Makefile 后静态复查：
+- `port/s3/irq.S` 只有 `#ifdef __XTENSA_CALL0_ABI__`（9 处），
+  **没有任何 `#ifdef S3_` 开关**。所以 sub-26 提到的
+  `S3_ISR_SPILL`/`S3_ISR_SYSSTACK` 是实验时临时加入、已撤销。
+  ⇒ 汇编侧实验必须**直接编辑 .S 文件**或复用现成宏，不能靠 build 脚本 `-D`。
+- `port/s3/w2c.S` 有现成宏 `WIN_SPILL`(95/215)、`W2C_SPILL`(115)，
+  即 IDF 式整圈 spill 的完整实现，可复用。
+- Makefile 修复（bfd10ac）仍正确：现在 `irq.S` 能收到 `S3_CDEFS`，
+  若实验往 .S 里加 `#ifdef S3_xxx` 就会真正生效。
