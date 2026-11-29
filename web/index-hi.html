@@ -468,8 +468,21 @@
 
     status.step = 'reply-check';
     if (!reply) { fail('real agent produced an empty reply', common); return; }
-    if (result.writtenBytes < 1000) {
-      fail('agent wrote only ' + result.writtenBytes + ' bytes; not a real request', common);
+    // The one-shot CLI (`uya-agent hi`) prints just the answer, so the old
+    // ">=1000 bytes on stdout" proxy rejected a perfectly real exchange.
+    // Require the guest's *own* socket traffic instead: it proves the reply
+    // came from the network rather than from a local echo.
+    const socketExchange = common.syscalls.includes(42) &&
+      (common.syscalls.includes(44) || common.syscalls.includes(45));
+    if (!socketExchange || common.net.wsOpened < 1) {
+      fail('agent produced a reply without a guest socket exchange (syscalls=' +
+        common.syscalls.join(',') + ', wsOpened=' + common.net.wsOpened +
+        ', wrote=' + result.writtenBytes + ' bytes)', common);
+      return;
+    }
+    if (reply.length < 8) {
+      fail('agent reply is too short to be a real answer (' +
+        reply.length + ' chars)', common);
       return;
     }
     if (lifecycle.doneState !== 3 || lifecycle.trapped) {

@@ -7,11 +7,24 @@
  * 指针参数在线性内存里，返回值沿用 Linux 的 -errno 约定。
  *
  * 宿主导入面（env 模块）：
- *   c6_wasm_write/read/now/exit          —— P2 控制台与时钟
+ *   c6_wasm_write/read/now/exit          —— 控制台与时钟
  *   c6_wasm_socket_open/connect/send/recv/sendto/recvfrom/
- *   poll_get/getsockopt/close            —— P3 网络，委托 port/wasm 设备层
- *   c6_wasm_fs_open/read/write/close/fstat/lseek/getcwd —— P3 文件
- * 不在 c6 内嵌 wasm 解释器；动态装载由宿主 instantiate 导入完成。 */
+ *   poll_get/getsockopt/close            —— 网络，委托 port/wasm 设备层
+ *   c6_wasm_fs_open/read/write/close/fstat/lseek/getcwd —— 文件
+ * 不在 c6 内嵌 wasm 解释器；动态装载由宿主 instantiate 导入完成。
+ *
+ * P6（TUI 页）补的三块：
+ *   1. **真实 fd 表**：fd 是"描述符"，对象（object）单独记账。dup(32)/dup2(33)/
+ *      dup3(292) 复制的是描述符，close 只在最后一个描述符消失时才真正关对象；
+ *      dup(1) 拿到的私有输出 fd 与 fd 1 指向同一个终端对象，写它照样进控制台。
+ *   2. **ioctl(16)**：TCGETS/TCSETS 在 c6 侧维护一份 termios（raw 模式的读改写
+ *      有来有回）；TIOCGWINSZ/TIOCSWINSZ 是纯 ABI 通道 —— 浏览器宿主在把 syscall
+ *      转进来之前就用 SAB 里的窗口尺寸应答（见 web/host-worker.js），这里只给
+ *      没有 SAB 的宿主（node harness / 自测）一个确定的 80×24 兜底。
+ *   3. **rt_sigaction(13)/rt_sigprocmask(14)**：成功 no-op。TUI 装处理器是为了
+ *      "被打断时还原终端"，浏览器里没有真信号，装不上也不该让 TUI 起不来；
+ *      保存处置没有意义（见 agent 的 sigx_set 只检查返回值）。
+ */
 
 extern i32 c6_wasm_write(u32 ptr, u32 len);
 extern i32 c6_wasm_read(u32 ptr, u32 len);
@@ -43,15 +56,29 @@ extern i32 c6_wasm_fs_getcwd(u32 buf, u32 len);
 #define WASM_NS_PER_SEC 1000000000ll
 #define WASM_NS_PER_TICK ((u64)WASM_NS_PER_SEC / (u64)C6OS_TICK_HZ)
 
-#define FD_FREE   0u
-#define FD_STDIO  1u
-#define FD_FILE   2u
-#define FD_SOCKET 3u
+/* ---- fd 表 / 对象表 --------------------------------------------------- */
+/* 描述符只是 0..WASM_FD_MAX-1 的整数；真正被复制、被关闭的是"对象"。
+ * g_fd_obj[fd] = 对象号（0 = 该描述符空闲）；别名描述符只加 g_obj_refs。 */
+#define OBJ_FREE   0u
+#define OBJ_STDIN  1u
+#define OBJ_TTY    2u
+#define OBJ_FILE   3u
+#define OBJ_SOCKET 4u
 
 static u32 g_brk = WASM_BRK_BASE;
 static i32 g_exit_code = 0;
-/* fd 命名空间：0/1/2 是 stdio，宿主 fs/socket 导入返回的 fd 登记在这里。 */
-static u32 g_fd_kind[WASM_FD_MAX];
+
+static u32 g_fd_obj[WASM_FD_MAX];
+static u32 g_obj_kind[WASM_OBJ_MAX];
+static u32 g_obj_refs[WASM_OBJ_MAX];
+static i32 g_obj_hostfd[WASM_OBJ_MAX];
+static u32 g_obj_nonblock[WASM_OBJ_MAX];
+static u32 g_fd_ready = 0u;
+
+/* 最近一次 TCSETS 写进来的 termios（TCGETS 优先返回它）。布局 = 4×u32 +
+ * c_line(1) + c_cc[32] + pad(3) + 2×u32，共 60 字节。 */
+static u8 g_tty_termios[WASM_TERMIOS_SIZE];
+static u32 g_tty_termios_set = 0u;
 
 i32 wasm_syscall_exit_code(void) {
     return g_exit_code;
@@ -70,20 +97,138 @@ static int range_ok(u32 ptr, u32 len) {
     return 1;
 }
 
-static void fd_mark(i32 fd, u32 kind) {
-    if (fd >= 0 && (u32)fd < WASM_FD_MAX) {
-        g_fd_kind[(u32)fd] = kind;
+static void fd_table_init(void) {
+    u32 i = 0;
+    if (g_fd_ready != 0u) {
+        return;
     }
+    while (i < WASM_FD_MAX) {
+        g_fd_obj[i] = 0u;
+        i = i + 1u;
+    }
+    i = 0;
+    while (i < WASM_OBJ_MAX) {
+        g_obj_kind[i] = OBJ_FREE;
+        g_obj_refs[i] = 0u;
+        g_obj_hostfd[i] = -1;
+        g_obj_nonblock[i] = 0u;
+        i = i + 1u;
+    }
+    g_obj_kind[1] = OBJ_STDIN;
+    g_obj_kind[2] = OBJ_TTY;
+    g_obj_kind[3] = OBJ_TTY;
+    g_obj_refs[1] = 1u;
+    g_obj_refs[2] = 1u;
+    g_obj_refs[3] = 1u;
+    g_fd_obj[0] = 1u;
+    g_fd_obj[1] = 2u;
+    g_fd_obj[2] = 3u;
+    g_fd_ready = 1u;
 }
 
-static u32 fd_kind(i32 fd) {
+static u32 obj_alloc(u32 kind, i32 hostfd) {
+    u32 i = 1u;
+    while (i < WASM_OBJ_MAX) {
+        if (g_obj_kind[i] == OBJ_FREE) {
+            g_obj_kind[i] = kind;
+            g_obj_refs[i] = 1u;
+            g_obj_hostfd[i] = hostfd;
+            g_obj_nonblock[i] = 0u;
+            return i;
+        }
+        i = i + 1u;
+    }
+    return 0u;
+}
+
+/* 宿主返回新 fd（open/socket）时登记对象。 */
+static void fd_mark(i32 fd, u32 kind) {
+    fd_table_init();
     if (fd < 0 || (u32)fd >= WASM_FD_MAX) {
-        return FD_FREE;
+        return;
     }
-    if (fd <= 2) {
-        return FD_STDIO;
+    if (g_fd_obj[(u32)fd] != 0u) {
+        /* 宿主 fd 号是单调递增的（浏览器宿主从不回收号），正常不会撞；
+         * 真撞了就以新对象为准，免得旧记录把新文件的写路由到错误的宿主 fd。 */
+        g_fd_obj[(u32)fd] = 0u;
     }
-    return g_fd_kind[(u32)fd];
+    g_fd_obj[(u32)fd] = obj_alloc(kind, fd);
+}
+
+/* 描述符 -> 对象；0 = 无效。 */
+static u32 fd_obj(i32 fd) {
+    fd_table_init();
+    if (fd < 0 || (u32)fd >= WASM_FD_MAX) {
+        return 0u;
+    }
+    return g_fd_obj[(u32)fd];
+}
+
+static u32 obj_kind(i32 fd) {
+    u32 obj = fd_obj(fd);
+    if (obj == 0u) {
+        return OBJ_FREE;
+    }
+    return g_obj_kind[obj];
+}
+
+/* 分配一个"空闲描述符"。Linux 挑最小可用序号；这里为了不和宿主宿主 fd 号
+ * （从 3 起单调递增）打架，从表顶往下找。dup 出来的号只在本内核里使用，
+ * 对 guest 完全合法（fd 255 是普通 fd）。 */
+static i32 fd_alloc_desc(void) {
+    u32 fd = WASM_FD_MAX;
+    fd_table_init();
+    while (fd > 0u) {
+        fd = fd - 1u;
+        if (fd < 4u) {
+            break;
+        }
+        if (g_fd_obj[fd] == 0u) {
+            return (i32)fd;
+        }
+    }
+    return (i32)(-WASM_EMFILE);
+}
+
+/* 关掉一个描述符（不检查有效性）。 */
+static i32 fd_close_desc(i32 fd) {
+    u32 obj = fd_obj(fd);
+    if (obj == 0u) {
+        return (i32)(-WASM_EBADF);
+    }
+    g_fd_obj[(u32)fd] = 0u;
+    g_obj_refs[obj] = g_obj_refs[obj] - 1u;
+    if (g_obj_refs[obj] == 0u) {
+        u32 kind = g_obj_kind[obj];
+        i32 hostfd = g_obj_hostfd[obj];
+        g_obj_kind[obj] = OBJ_FREE;
+        g_obj_hostfd[obj] = -1;
+        if (kind == OBJ_FILE) {
+            return (i32)c6_wasm_fs_close(hostfd);
+        }
+        if (kind == OBJ_SOCKET) {
+            return (i32)c6_wasm_socket_close(hostfd);
+        }
+    }
+    return 0;
+}
+
+/* dup/dup2/dup3 的公共落点：把 oldfd 的对象接到 newfd 上（newfd 必须已空）。 */
+static i32 fd_dup_assign(i32 oldfd, i32 newfd) {
+    u32 obj = fd_obj(oldfd);
+    if (obj == 0u) {
+        return (i32)(-WASM_EBADF);
+    }
+    if (newfd < 0 || (u32)newfd >= WASM_FD_MAX) {
+        return (i32)(-WASM_EBADF);
+    }
+    fd_table_init();
+    if (g_fd_obj[(u32)newfd] != 0u) {
+        return (i32)(-WASM_EBADF);
+    }
+    g_fd_obj[(u32)newfd] = obj;
+    g_obj_refs[obj] = g_obj_refs[obj] + 1u;
+    return newfd;
 }
 
 /* 线性内存中的 C 字符串长度；找不到结尾返回 -1（=> EFAULT）。 */
@@ -99,72 +244,217 @@ static i32 cstr_len(u32 ptr, u32 limit) {
     return -1;
 }
 
+/* ---- termios / winsize ------------------------------------------------ */
+static void termios_reset(u8 *t) {
+    u32 i = 0;
+    while (i < WASM_TERMIOS_SIZE) {
+        t[i] = 0u;
+        i = i + 1u;
+    }
+    /* 一个"行式终端"的默认值：ICRNL + IXON；OPOST|ONLCR；CS8|CREAD|B38400；
+     * ISIG|ICANON|ECHO|ECHOE|ECHOK|IEXTEN。agent 的 tty_raw_on 只清位再写回，
+     * 所以这里给的是**未 raw** 的样子（与真终端 TCGETS 一致）。 */
+    *(u32 *)(void *)(t + 0) = WASM_IFLAG_ICRNL | WASM_IFLAG_IXON;
+    *(u32 *)(void *)(t + 4) = 0x0005u;                  /* OPOST | ONLCR */
+    *(u32 *)(void *)(t + 8) = 0x00bfu;                  /* CS8|CREAD|B38400 */
+    *(u32 *)(void *)(t + 12) = WASM_LFLAG_ISIG | WASM_LFLAG_ICANON |
+                               WASM_LFLAG_ECHO | WASM_LFLAG_IEXTEN | 0x70u;
+    t[16] = 0u;                                         /* c_line */
+    t[17u + WASM_CC_VMIN] = 1u;                         /* VMIN = 1 */
+    t[17u + WASM_CC_VTIME] = 0u;                        /* VTIME = 0 */
+}
+
+static void winsize_fill(u32 ptr, u16 rows, u16 cols) {
+    WasmWinSize *ws = (WasmWinSize *)(void *)ptr;
+    ws->ws_row = rows;
+    ws->ws_col = cols;
+    ws->ws_x = 0u;
+    ws->ws_y = 0u;
+}
+
+/* ---- 控制台对象的读写 ------------------------------------------------ */
+static i32 obj_read(u32 obj, u32 buf, u32 len) {
+    u32 kind = g_obj_kind[obj];
+    if (kind == OBJ_STDIN || kind == OBJ_TTY) {
+        return (i32)c6_wasm_read(buf, len);
+    }
+    if (kind == OBJ_FILE) {
+        return (i32)c6_wasm_fs_read(g_obj_hostfd[obj], buf, len);
+    }
+    if (kind == OBJ_SOCKET) {
+        return (i32)c6_wasm_socket_recv(g_obj_hostfd[obj], buf, len, 0);
+    }
+    return (i32)(-WASM_EBADF);
+}
+
+static i32 obj_write(u32 obj, u32 buf, u32 len, i32 flags) {
+    u32 kind = g_obj_kind[obj];
+    if (kind == OBJ_TTY || kind == OBJ_STDIN) {
+        return (i32)c6_wasm_write(buf, len);
+    }
+    if (kind == OBJ_FILE) {
+        return (i32)c6_wasm_fs_write(g_obj_hostfd[obj], buf, len);
+    }
+    if (kind == OBJ_SOCKET) {
+        return (i32)c6_wasm_socket_send(g_obj_hostfd[obj], buf, len, flags);
+    }
+    return (i32)(-WASM_EBADF);
+}
+
+/* 终端/字符设备的 stat：只填 st_nlink=1、st_mode=S_IFCHR|0666，其余为 0。
+ * （宿主 fs_fstat 只认 0/1/2，dup 出来的终端 fd 不能交给它。） */
+static void fill_chr_stat(u32 ptr) {
+    u8 *p = (u8 *)(void *)ptr;
+    u32 i = 0;
+    while (i < 144u) {
+        p[i] = 0u;
+        i = i + 1u;
+    }
+    *(u32 *)(void *)(ptr + 16u) = 1u;
+    *(u32 *)(void *)(ptr + 24u) = 0x2000u | 0x1b6u;  /* S_IFCHR | 0666 */
+}
+
 /* nr/a0..a5 都是 i64（Linux long 的宽度）；指针参数在线性内存里。 */
 i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     (void)a5;
+    fd_table_init();
     if (nr == (i64)WASM_LX_SYS_write) {
         i32 fd = (i32)a0;
+        u32 obj = fd_obj(fd);
         u32 len = (u32)a2;
-        u32 kind = fd_kind(fd);
-        if (kind == FD_FREE) {
+        if (obj == 0u) {
             return (i64)(-WASM_EBADF);
         }
         if (range_ok((u32)a1, len) == 0) {
             return (i64)(-WASM_EFAULT);
         }
-        if (kind == FD_STDIO) {
-            if (fd != 1 && fd != 2) {
-                return (i64)(-WASM_EBADF);
-            }
-            return (i64)c6_wasm_write((u32)a1, len);
-        }
-        if (kind == FD_FILE) {
-            return (i64)c6_wasm_fs_write(fd, (u32)a1, len);
-        }
-        return (i64)c6_wasm_socket_send(fd, (u32)a1, len, (i32)a3);
+        return (i64)obj_write(obj, (u32)a1, len, (i32)a3);
     }
     if (nr == (i64)WASM_LX_SYS_read) {
         i32 fd = (i32)a0;
+        u32 obj = fd_obj(fd);
         u32 len = (u32)a2;
-        u32 kind = fd_kind(fd);
-        if (kind == FD_FREE) {
+        if (obj == 0u) {
             return (i64)(-WASM_EBADF);
         }
         if (range_ok((u32)a1, len) == 0) {
             return (i64)(-WASM_EFAULT);
         }
-        if (kind == FD_STDIO) {
-            if (fd != 0) {
-                return (i64)(-WASM_EBADF);
-            }
-            return (i64)c6_wasm_read((u32)a1, len);
-        }
-        if (kind == FD_FILE) {
-            return (i64)c6_wasm_fs_read(fd, (u32)a1, len);
-        }
-        return (i64)c6_wasm_socket_recv(fd, (u32)a1, len, (i32)a3);
+        return (i64)obj_read(obj, (u32)a1, len);
     }
-    /* dup(2)：wasm 的 fd 表由宿主导入持有，fd 编号在 guest 关闭自己的副本后
-     * 仍然有效。直接把同一个编号交回去，足以覆盖 dup+close 的常见用法（node
-     * P5 宿主也是如此）；若要真正复制，需要新增一个宿主导入。 */
+    /* dup/dup2/dup3：复制**描述符**，对象引用计数 +1。 */
     if (nr == (i64)WASM_LX_SYS_dup) {
-        if (fd_kind((i32)a0) == FD_FREE) {
+        i32 oldfd = (i32)a0;
+        i32 newfd = 0;
+        if (fd_obj(oldfd) == 0u) {
             return (i64)(-WASM_EBADF);
         }
-        return (i64)(i32)a0;
+        newfd = fd_alloc_desc();
+        if (newfd < 0) {
+            return (i64)newfd;
+        }
+        return (i64)fd_dup_assign(oldfd, newfd);
     }
-    /* fcntl(2)：agent 的 socket 层只用到非阻塞开关。浏览器里的 socket 本来就是
-     * 非阻塞的，所以 F_SETFL 直接成功，F_GETFL 返回普通读写标志位即可。 */
+    if (nr == (i64)WASM_LX_SYS_dup2 || nr == (i64)WASM_LX_SYS_dup3) {
+        i32 oldfd = (i32)a0;
+        i32 newfd = (i32)a1;
+        if (nr == (i64)WASM_LX_SYS_dup3 && (i32)a2 != 0) {
+            return (i64)(-WASM_EINVAL);
+        }
+        if (fd_obj(oldfd) == 0u) {
+            return (i64)(-WASM_EBADF);
+        }
+        if (newfd < 0 || (u32)newfd >= WASM_FD_MAX) {
+            return (i64)(-WASM_EBADF);
+        }
+        if (fd_obj(newfd) != 0u) {
+            if (nr == (i64)WASM_LX_SYS_dup3 && newfd == oldfd) {
+                return (i64)(-WASM_EINVAL);
+            }
+            if (newfd == oldfd) {
+                return (i64)newfd;   /* dup2(fd, fd) 合法，原样返回 */
+            }
+            (void)fd_close_desc(newfd);
+        }
+        return (i64)fd_dup_assign(oldfd, newfd);
+    }
+    /* ioctl(16)：终端属性 + 窗口尺寸。 */
+    if (nr == (i64)WASM_LX_SYS_ioctl) {
+        i32 fd = (i32)a0;
+        u32 req = (u32)a1;
+        u32 arg = (u32)a2;
+        u32 kind = obj_kind(fd);
+        if (kind == OBJ_FREE) {
+            return (i64)(-WASM_EBADF);
+        }
+        if (req == WASM_TCGETS || req == WASM_TCSETS) {
+            if (kind != OBJ_TTY && kind != OBJ_STDIN) {
+                return (i64)(-WASM_ENOTTY);
+            }
+            if (arg == 0u || range_ok(arg, WASM_TERMIOS_SIZE) == 0) {
+                return (i64)(-WASM_EFAULT);
+            }
+            if (req == WASM_TCGETS) {
+                u8 *dst = (u8 *)(void *)arg;
+                u32 i = 0;
+                if (g_tty_termios_set == 0u) {
+                    termios_reset(g_tty_termios);
+                    g_tty_termios_set = 1u;
+                }
+                while (i < WASM_TERMIOS_SIZE) {
+                    dst[i] = g_tty_termios[i];
+                    i = i + 1u;
+                }
+            } else {
+                u8 *src = (u8 *)(void *)arg;
+                u32 i = 0;
+                while (i < WASM_TERMIOS_SIZE) {
+                    g_tty_termios[i] = src[i];
+                    i = i + 1u;
+                }
+                g_tty_termios_set = 1u;
+            }
+            return 0;
+        }
+        if (req == WASM_TIOCGWINSZ) {
+            if (arg == 0u || range_ok(arg, (u32)sizeof(WasmWinSize)) == 0) {
+                return (i64)(-WASM_EFAULT);
+            }
+            winsize_fill(arg, (u16)WASM_WINSIZE_DEF_ROWS,
+                         (u16)WASM_WINSIZE_DEF_COLS);
+            return 0;
+        }
+        if (req == WASM_TIOCSWINSZ) {
+            if (arg == 0u || range_ok(arg, (u32)sizeof(WasmWinSize)) == 0) {
+                return (i64)(-WASM_EFAULT);
+            }
+            return 0;
+        }
+        return (i64)(-WASM_ENOTTY);
+    }
+    /* 浏览器里没有真信号：装处理器/改掩码一律成功。TUI 只检查返回值。 */
+    if (nr == (i64)WASM_LX_SYS_rt_sigaction) {
+        return 0;
+    }
+    if (nr == (i64)WASM_LX_SYS_rt_sigprocmask) {
+        return 0;
+    }
+    /* fcntl(2)：非阻塞开关记在对象上（dup 出来的描述符共享同一对象）。 */
     if (nr == (i64)WASM_LX_SYS_fcntl) {
         i32 fd = (i32)a0;
         i32 cmd = (i32)a1;
-        if (fd_kind(fd) == FD_FREE) {
+        u32 obj = fd_obj(fd);
+        if (obj == 0u) {
             return (i64)(-WASM_EBADF);
         }
         if (cmd == WASM_F_GETFL) {
+            if (g_obj_nonblock[obj] != 0u) {
+                return (i64)(WASM_O_RDWR | WASM_O_NONBLOCK);
+            }
             return (i64)WASM_O_RDWR;
         }
         if (cmd == WASM_F_SETFL) {
+            g_obj_nonblock[obj] = ((u32)a2 & (u32)WASM_O_NONBLOCK) != 0u ? 1u : 0u;
             return 0;
         }
         return (i64)(-WASM_EINVAL);
@@ -173,7 +463,7 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         i32 dirfd = (i32)a0;
         i32 n = 0;
         i32 fd = 0;
-        if (dirfd != WASM_AT_FDCWD && fd_kind(dirfd) != FD_FILE) {
+        if (dirfd != WASM_AT_FDCWD && obj_kind(dirfd) != OBJ_FILE) {
             return (i64)(-WASM_EBADF);
         }
         n = cstr_len((u32)a1, 4096u);
@@ -182,35 +472,28 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         }
         fd = c6_wasm_fs_open(dirfd, (u32)a1, (u32)n, (i32)a2, (u32)a3);
         if (fd >= 0) {
-            fd_mark(fd, FD_FILE);
+            fd_mark(fd, OBJ_FILE);
         }
         return (i64)fd;
     }
     if (nr == (i64)WASM_LX_SYS_close) {
         i32 fd = (i32)a0;
-        u32 kind = fd_kind(fd);
-        if (kind == FD_FREE) {
+        if (fd_obj(fd) == 0u) {
             return (i64)(-WASM_EBADF);
         }
-        fd_mark(fd, FD_FREE);
-        if (kind == FD_STDIO) {
-            return 0;
-        }
-        if (kind == FD_FILE) {
-            return (i64)c6_wasm_fs_close(fd);
-        }
-        return (i64)c6_wasm_socket_close(fd);
+        return (i64)fd_close_desc(fd);
     }
     if (nr == (i64)WASM_LX_SYS_socket) {
         i32 fd = c6_wasm_socket_open((i32)a0, (i32)a1, (i32)a2);
         if (fd >= 0) {
-            fd_mark(fd, FD_SOCKET);
+            fd_mark(fd, OBJ_SOCKET);
         }
         return (i64)fd;
     }
     if (nr == (i64)WASM_LX_SYS_connect) {
         i32 fd = (i32)a0;
-        if (fd_kind(fd) != FD_SOCKET) {
+        u32 obj = fd_obj(fd);
+        if (obj == 0u || g_obj_kind[obj] != OBJ_SOCKET) {
             return (i64)(-WASM_EBADF);
         }
         if ((u32)a2 < (u32)sizeof(WasmSockAddr)) {
@@ -219,26 +502,29 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         if (range_ok((u32)a1, (u32)a2) == 0) {
             return (i64)(-WASM_EFAULT);
         }
-        return (i64)c6_wasm_socket_connect(fd, (u32)a1, (u32)a2);
+        return (i64)c6_wasm_socket_connect(g_obj_hostfd[obj], (u32)a1, (u32)a2);
     }
     if (nr == (i64)WASM_LX_SYS_send || nr == (i64)WASM_LX_SYS_recv) {
         i32 fd = (i32)a0;
         u32 len = (u32)a2;
-        if (fd_kind(fd) != FD_SOCKET) {
+        u32 obj = fd_obj(fd);
+        if (obj == 0u || g_obj_kind[obj] != OBJ_SOCKET) {
             return (i64)(-WASM_EBADF);
         }
         if (range_ok((u32)a1, len) == 0) {
             return (i64)(-WASM_EFAULT);
         }
         if (nr == (i64)WASM_LX_SYS_send) {
-            return (i64)c6_wasm_socket_send(fd, (u32)a1, len, (i32)a3);
+            return (i64)c6_wasm_socket_send(g_obj_hostfd[obj], (u32)a1, len,
+                                            (i32)a3);
         }
-        return (i64)c6_wasm_socket_recv(fd, (u32)a1, len, (i32)a3);
+        return (i64)c6_wasm_socket_recv(g_obj_hostfd[obj], (u32)a1, len, (i32)a3);
     }
     if (nr == (i64)WASM_LX_SYS_sendto) {
         i32 fd = (i32)a0;
         u32 len = (u32)a2;
-        if (fd_kind(fd) != FD_SOCKET) {
+        u32 obj = fd_obj(fd);
+        if (obj == 0u || g_obj_kind[obj] != OBJ_SOCKET) {
             return (i64)(-WASM_EBADF);
         }
         if (range_ok((u32)a1, len) == 0) {
@@ -250,14 +536,15 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
                 return (i64)(-WASM_EFAULT);
             }
         }
-        return (i64)c6_wasm_socket_sendto(fd, (u32)a1, len, (i32)a3,
-                                          (u32)a4, (u32)a5);
+        return (i64)c6_wasm_socket_sendto(g_obj_hostfd[obj], (u32)a1, len,
+                                          (i32)a3, (u32)a4, (u32)a5);
     }
     if (nr == (i64)WASM_LX_SYS_recvfrom) {
         i32 fd = (i32)a0;
         u32 len = (u32)a2;
         u32 addrlen = 0;
-        if (fd_kind(fd) != FD_SOCKET) {
+        u32 obj = fd_obj(fd);
+        if (obj == 0u || g_obj_kind[obj] != OBJ_SOCKET) {
             return (i64)(-WASM_EBADF);
         }
         if (range_ok((u32)a1, len) == 0) {
@@ -273,8 +560,8 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
                 return (i64)(-WASM_EFAULT);
             }
         }
-        return (i64)c6_wasm_socket_recvfrom(fd, (u32)a1, len, (i32)a3,
-                                            (u32)a4, (u32)a5);
+        return (i64)c6_wasm_socket_recvfrom(g_obj_hostfd[obj], (u32)a1, len,
+                                            (i32)a3, (u32)a4, (u32)a5);
     }
     if (nr == (i64)WASM_LX_SYS_poll) {
         WasmPollFd *fds = (WasmPollFd *)(void *)(u32)a0;
@@ -287,14 +574,26 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         if (range_ok((u32)a0, nfds * (u32)sizeof(WasmPollFd)) == 0) {
             return (i64)(-WASM_EFAULT);
         }
-        /* 协作模型不能在 syscall 中间挂起：这里做一次非阻塞快照；
-         * P4 可以把 c6_wasm_poll_get 升级为带超时的宿主等待。 */
         (void)a2;
         while (i < nfds) {
-            u32 mask = c6_wasm_poll_get(fds[i].fd);
+            u32 mask = 0u;
+            u32 obj = fd_obj((i32)fds[i].fd);
             u32 want = (u32)fds[i].events;
-            u32 got = mask & (want | WASM_POLLERR | WASM_POLLHUP |
-                              WASM_POLLNVAL);
+            u32 got = 0u;
+            if (obj == 0u) {
+                fds[i].revents = (u16)WASM_POLLNVAL;
+                i = i + 1u;
+                continue;
+            }
+            /* 对象 -> 宿主的 poll 查询号：标准输入/终端都问 fd 0（是否有键），
+             * 文件/socket 用宿主持有的真实 fd 号。超时等待也在宿主侧（见
+             * c6_wasm_poll_get 的实现）：只有"只在等 fd 0"时才允许真等。 */
+            if (g_obj_kind[obj] == OBJ_FILE || g_obj_kind[obj] == OBJ_SOCKET) {
+                mask = c6_wasm_poll_get(g_obj_hostfd[obj]);
+            } else {
+                mask = c6_wasm_poll_get(0);
+            }
+            got = mask & (want | WASM_POLLERR | WASM_POLLHUP | WASM_POLLNVAL);
             fds[i].revents = (u16)got;
             if (got != 0u) {
                 ready = ready + 1u;
@@ -306,29 +605,41 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     if (nr == (i64)WASM_LX_SYS_getsockopt) {
         u32 valp = (u32)a3;
         u32 lenp = (u32)a4;
+        u32 obj = fd_obj((i32)a0);
+        if (obj == 0u || g_obj_kind[obj] != OBJ_SOCKET) {
+            return (i64)(-WASM_EBADF);
+        }
         if (valp != 0u && range_ok(valp, (u32)sizeof(i32)) == 0) {
             return (i64)(-WASM_EFAULT);
         }
         if (lenp != 0u && range_ok(lenp, (u32)sizeof(u32)) == 0) {
             return (i64)(-WASM_EFAULT);
         }
-        return (i64)c6_wasm_getsockopt((i32)a0, (i32)a1, (i32)a2,
+        return (i64)c6_wasm_getsockopt(g_obj_hostfd[obj], (i32)a1, (i32)a2,
                                        valp, lenp);
     }
     if (nr == (i64)WASM_LX_SYS_fstat) {
-        if (fd_kind((i32)a0) == FD_FREE) {
+        u32 obj = fd_obj((i32)a0);
+        u32 kind = 0u;
+        if (obj == 0u) {
             return (i64)(-WASM_EBADF);
         }
         if (range_ok((u32)a1, (u32)sizeof(WasmStat)) == 0) {
             return (i64)(-WASM_EFAULT);
         }
-        return (i64)c6_wasm_fs_fstat((i32)a0, (u32)a1);
+        kind = g_obj_kind[obj];
+        if (kind == OBJ_TTY || kind == OBJ_STDIN) {
+            fill_chr_stat((u32)a1);
+            return 0;
+        }
+        return (i64)c6_wasm_fs_fstat(g_obj_hostfd[obj], (u32)a1);
     }
     if (nr == (i64)WASM_LX_SYS_lseek) {
-        if (fd_kind((i32)a0) != FD_FILE) {
+        u32 obj = fd_obj((i32)a0);
+        if (obj == 0u || g_obj_kind[obj] != OBJ_FILE) {
             return (i64)(-WASM_EBADF);
         }
-        return c6_wasm_fs_lseek((i32)a0, a1, (i32)a2);
+        return c6_wasm_fs_lseek(g_obj_hostfd[obj], a1, (i32)a2);
     }
     if (nr == (i64)WASM_LX_SYS_getcwd) {
         if (range_ok((u32)a0, (u32)a1) == 0) {
@@ -436,7 +747,7 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
 }
 
 /* 宿主 shim 的统一入口：uya-agent.wasm 只导入 env.uya_wasm_syscall，
- * JS 侧做跨 linear memory 拷贝后调用本导出（见 wasm-backend-design.md §3.5）。 */
+ * JS 侧做跨线性内存拷贝后调用本导出（见 wasm-backend-design.md §3.5）。 */
 i64 lx_syscall_wasm(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     return wasm_syscall(nr, a0, a1, a2, a3, a4, a5);
 }

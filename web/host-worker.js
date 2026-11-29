@@ -31,15 +31,27 @@
 'use strict';
 
 /* ------------------------------------------------------------------------- */
-/* UI SAB layout (unchanged since B0)                                        */
+/* UI SAB layout                                                             */
 /* ------------------------------------------------------------------------- */
-const CTRL_INTS = 16;
+/* B3 adds two regions to the B0/B2 layout (the old pages only ever read the
+ * offsets they are told about, so growing the SAB is backwards compatible):
+ *
+ *   IN   page -> worker keyboard bytes (xterm `onData` / `__tuiType`)
+ *   DIAG worker -> page diagnostics; in TUI mode the worker's own log lines
+ *        must NOT be mixed into the terminal byte stream, so they get their
+ *        own ring and the page prints them to the console instead.
+ */
+const CTRL_INTS = 20;
 const CTRL_BYTES = CTRL_INTS * 4;
 const OUT_CAP = 256 * 1024;
 const STATUS_CAP = 128 * 1024;
+const IN_CAP = 64 * 1024;
+const DIAG_CAP = 64 * 1024;
 const OUT_OFF = CTRL_BYTES;
 const STATUS_OFF = OUT_OFF + OUT_CAP;
-const SAB_SIZE = STATUS_OFF + STATUS_CAP;
+const IN_OFF = STATUS_OFF + STATUS_CAP;
+const DIAG_OFF = IN_OFF + IN_CAP;
+const SAB_SIZE = DIAG_OFF + DIAG_CAP;
 
 const I_STATE = 0;
 const I_HEAD = 1;
@@ -49,6 +61,18 @@ const I_STATUS_LEN = 4;
 const I_WAITS = 5;
 const I_ACK_TIMEOUTS = 6;
 const I_PROGRESS = 7;
+const I_IN_HEAD = 8;   // producer (page) writes; increments by bytes pushed
+const I_IN_TAIL = 9;   // consumer (worker) writes; page reads for flow control
+const I_WS_ROWS = 10;  // TIOCGWINSZ row count, written by the page
+const I_WS_COLS = 11;  // TIOCGWINSZ column count, written by the page
+const I_IN_EOF = 12;   // page saw the terminal close
+const I_DIAG_HEAD = 13;
+const I_DIAG_TAIL = 14;
+const I_WIN_READS = 15;      // uya_win_read calls / bytes delivered
+const I_WIN_READ_BYTES = 16;
+const I_READ_CALLS = 17;     // sys_read(0) calls / bytes delivered
+const I_READ_BYTES = 18;
+const I_POLL_CALLS = 19;     // c6_wasm_poll_get calls
 
 const STATE_RUNNING = 1;
 const STATE_OK = 2;
@@ -109,6 +133,8 @@ const sab = new SharedArrayBuffer(SAB_SIZE);
 const ctrl = new Int32Array(sab, 0, CTRL_INTS);
 const out = new Uint8Array(sab, OUT_OFF, OUT_CAP);
 const statusArea = new Uint8Array(sab, STATUS_OFF, STATUS_CAP);
+const inRing = new Uint8Array(sab, IN_OFF, IN_CAP);
+const diagRing = new Uint8Array(sab, DIAG_OFF, DIAG_CAP);
 
 let kernelModule = null;
 let kernelInstance = null;
@@ -124,6 +150,7 @@ const syscallTrace = [];
 let syscallCount = 0;
 
 const writtenRaw = [];
+let writtenBytes = 0;
 const modules = new Map();
 let nextModuleId = 1;
 
@@ -137,7 +164,7 @@ self.onmessage = (event) => {
   if (msg.type !== 'b2-config') return;
   if (cfg) return;
   cfg = normalizeConfig(msg.config || {});
-  mode = cfg.mode === 'real' ? 'real' : 'b0';
+  mode = cfg.mode;
   configResolve(cfg);
 };
 
@@ -150,28 +177,36 @@ function normalizeConfig(raw) {
       env[String(key)] = String(value);
     }
   }
+  const requestedMode = String((raw && raw.mode) || 'b0');
+  const modeOut = requestedMode === 'real' || requestedMode === 'tui'
+    ? requestedMode : 'b0';
   const argv = Array.isArray(raw.argv) && raw.argv.length
-    ? raw.argv.map(String) : ['uya-agent', 'hi'];
+    ? raw.argv.map(String)
+    : (modeOut === 'tui' ? ['uya-agent', '--tui'] : ['uya-agent', 'hi']);
   return {
-    mode: raw.mode === 'real' ? 'real' : 'b0',
+    mode: modeOut,
     relayUrl: String(raw.relayUrl || ''),
     dohEndpoints: Array.isArray(raw.dohEndpoints) ? raw.dohEndpoints.map(String) : [],
     agentUrl: String(raw.agentUrl || 'wasm/agent.wasm'),
     env,
     argv,
+    rows: Number(raw.rows) > 0 ? Math.floor(Number(raw.rows)) : 0,
+    cols: Number(raw.cols) > 0 ? Math.floor(Number(raw.cols)) : 0,
     home: String(raw.home || '/home/user'),
     workspace: String(raw.workspace || '/home/user/workspace'),
     files: raw.files && typeof raw.files === 'object' ? raw.files : {},
   };
 }
 
-function logTag() { return mode === 'real' ? 'b2' : 'b0'; }
+function isRealMode() { return mode === 'real' || mode === 'tui'; }
+function isTui() { return mode === 'tui'; }
+function logTag() { return mode === 'tui' ? 'tui' : (mode === 'real' ? 'b2' : 'b0'); }
 
 /* ------------------------------------------------------------------------- */
 /* Secrets: everything published outside this worker is redacted              */
 /* ------------------------------------------------------------------------- */
 function secretValues() {
-  if (mode !== 'real' || !cfg) return [];
+  if (!isRealMode() || !cfg) return [];
   const values = [];
   const env = cfg.env || {};
   for (const key of Object.keys(env)) {
@@ -230,7 +265,14 @@ function waitAck(targetHead, timeoutMs) {
 
 function say(text) {
   // Redact before the bytes can reach the page DOM / DevTools console.
-  const safe = mode === 'real' ? redactAll(text) : String(text);
+  const safe = isRealMode() ? redactAll(text) : String(text);
+  if (isTui()) {
+    // TUI: diagnostics must not land in the terminal ring (they would be
+    // written into xterm between frames and corrupt the screen), so they go to
+    // a separate ring the page prints to its console.
+    diagWrite(enc.encode('\n[host] ' + safe));
+    return;
+  }
   const bytes = enc.encode(safe);
   let off = 0;
   while (off < bytes.length) {
@@ -249,6 +291,192 @@ function say(text) {
     waitAck(head + n, 10000);
     off += n;
   }
+}
+
+/* Terminal bytes -> OUT ring.  No decode/re-encode: ANSI frames and UTF-8 text
+ * must reach xterm byte-for-byte.  Secrets are still scrubbed at byte level
+ * (the API key must never be able to appear on the screen, even if the agent
+ * echoed a request). */
+const secretBytesCache = { sig: '', list: [] };
+function secretByteList() {
+  const values = secretValues();
+  const sig = values.join('\u0000');
+  if (secretBytesCache.sig === sig) return secretBytesCache.list;
+  secretBytesCache.sig = sig;
+  secretBytesCache.list = values.map((v) => enc.encode(v)).filter((b) => b.length >= 4);
+  return secretBytesCache.list;
+}
+
+function replaceBytes(hay, needle, repl) {
+  if (!needle.length) return hay;
+  let outBuf = null;
+  let copied = 0;
+  let i = 0;
+  while (i <= hay.length - needle.length) {
+    let hit = true;
+    for (let k = 0; k < needle.length; k++) {
+      if (hay[i + k] !== needle[k]) { hit = false; break; }
+    }
+    if (!hit) { i++; continue; }
+    if (!outBuf) outBuf = [];
+    if (i > copied) outBuf.push(hay.subarray(copied, i));
+    outBuf.push(repl);
+    i += needle.length;
+    copied = i;
+  }
+  if (!outBuf) return hay;
+  if (copied < hay.length) outBuf.push(hay.subarray(copied));
+  let total = 0;
+  for (const part of outBuf) total += part.length;
+  const joined = new Uint8Array(total);
+  let off = 0;
+  for (const part of outBuf) { joined.set(part, off); off += part.length; }
+  return joined;
+}
+
+function termWrite(bytes) {
+  if (!bytes.length) return;
+  let data = bytes;
+  const secrets = secretByteList();
+  if (secrets.length) {
+    const repl = enc.encode('<redacted>');
+    for (const secret of secrets) data = replaceBytes(data, secret, repl);
+  }
+  let off = 0;
+  while (off < data.length) {
+    const head = Atomics.load(ctrl, I_HEAD);
+    const ack = Atomics.load(ctrl, I_ACK);
+    const free = OUT_CAP - (head - ack);
+    if (free <= 0) {
+      waitAck(head, 5000);
+      continue;
+    }
+    const n = Math.min(data.length - off, free, 32768);
+    for (let i = 0; i < n; i++) out[(head + i) % OUT_CAP] = data[off + i];
+    Atomics.store(ctrl, I_HEAD, head + n);
+    Atomics.notify(ctrl, I_HEAD);
+    waitAck(head + n, 10000);
+    off += n;
+  }
+}
+
+/* Diagnostics ring: best effort, drop on overflow (never block the worker). */
+function diagWrite(bytes) {
+  let off = 0;
+  while (off < bytes.length) {
+    const head = Atomics.load(ctrl, I_DIAG_HEAD);
+    const tail = Atomics.load(ctrl, I_DIAG_TAIL);
+    const free = DIAG_CAP - (head - tail);
+    if (free <= 0) return;
+    const n = Math.min(bytes.length - off, free);
+    for (let i = 0; i < n; i++) diagRing[(head + i) % DIAG_CAP] = bytes[off + i];
+    Atomics.store(ctrl, I_DIAG_HEAD, head + n);
+    off += n;
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* TUI: keyboard input ring + window size                                    */
+/* ------------------------------------------------------------------------- */
+const READ_WAIT_MAX_MS = 300000;
+let stdinNonblocking = false;
+let stdinEofSeen = false;
+
+function inputPending() {
+  const head = Atomics.load(ctrl, I_IN_HEAD);
+  const tail = Atomics.load(ctrl, I_IN_TAIL);
+  return Math.max(0, head - tail);
+}
+
+function inputEof() {
+  return stdinEofSeen || Atomics.load(ctrl, I_IN_EOF) === 1;
+}
+
+/* Copy up to `len` keyboard bytes out of the SAB rings into guest memory.
+ *
+ * `mem` defaults to the *kernel's* linear memory: the c6os `read()` bridge
+ * copies into its own scratch page and then copyOut()s to the agent.  The
+ * Win32 console shim (`uya_win_read`) is called with an **agent** pointer
+ * instead and must pass the agent memory view — mixing the two silently
+ * filled the wrong buffer and returned 0 bytes forever. */
+function inputRead(ptr, len, mem) {
+  if (!len || !ptr) return 0;
+  const head = Atomics.load(ctrl, I_IN_HEAD);
+  const tail = Atomics.load(ctrl, I_IN_TAIL);
+  const avail = Math.max(0, Math.min(head - tail, IN_CAP));
+  if (avail <= 0) return 0;
+  const n = Math.min(len, avail);
+  const dst = mem || kernelMem();
+  if (ptr < 0 || ptr + n > dst.length) return E.EFAULT;
+  for (let i = 0; i < n; i++) dst[ptr + i] = inRing[(tail + i) % IN_CAP];
+  Atomics.store(ctrl, I_IN_TAIL, tail + n);
+  Atomics.notify(ctrl, I_IN_TAIL);
+  return n;
+}
+
+function inputsBlockingWait(deadline) {
+  for (;;) {
+    if (inputPending() > 0) return true;
+    if (inputEof()) return false;
+    const remain = deadline - Date.now();
+    if (remain <= 0) return false;
+    const head = Atomics.load(ctrl, I_IN_HEAD);
+    countWait(Atomics.wait(ctrl, I_IN_HEAD, head, Math.min(remain, 250)));
+  }
+}
+
+/* Win32 console size for the wasm agent (wincon_size): out[0]=cols,
+ * out[1]=rows, nonzero return = success.  The page owns the real size. */
+function agentWinSize(outPtr) {
+  if (!isTui()) return 1;
+  const ptr = num(outPtr) >>> 0;
+  if (!ptr || ptr + 8 > agentBytes().length) return 0;
+  const size = ttyWindowSize();
+  const view = agentView();
+  view.setInt32(ptr, size.cols, true);
+  view.setInt32(ptr + 4, size.rows, true);
+  return 1;
+}
+
+/* Win32 console read for the wasm agent (wincon_read): >0 bytes copied,
+ * 0 = real EOF, -1 = no data this round.  timeout_ms > 0 may block; the TUI's
+ * tui_poll_keys() passes its wait budget and expects -1 on timeout. */
+function agentWinRead(bufPtr, cap, timeoutMs) {
+  if (!isTui()) return -1;
+  const ptr = num(bufPtr) >>> 0;
+  const max = Math.min(num(cap) | 0, 4096);
+  if (!ptr || max <= 0 || ptr + max > agentBytes().length) return -1;
+  const calls = (Atomics.add(ctrl, I_WIN_READS, 1) + 1);
+  const first = inputRead(ptr, max, agentBytes());
+  if (first > 0) {
+    Atomics.add(ctrl, I_WIN_READ_BYTES, first);
+    if (calls <= 5 || calls % 200 === 0) {
+      say('[tui] win_read #' + calls + ' cap=' + max + ' timeout=' + (num(timeoutMs) | 0) +
+        ' -> ' + first + '\n');
+    }
+    return first;
+  }
+  if (inputEof()) return 0;
+  const wait = num(timeoutMs) | 0;
+  if (wait <= 0) return -1;
+  const deadline = Date.now() + Math.min(wait, READ_WAIT_MAX_MS);
+  if (!inputsBlockingWait(deadline)) return inputEof() ? 0 : -1;
+  const got = inputRead(ptr, max, agentBytes());
+  if (got > 0) {
+    Atomics.add(ctrl, I_WIN_READ_BYTES, got);
+    return got;
+  }
+  return inputEof() ? 0 : -1;
+}
+
+function ttyWindowSize() {
+  let rows = Atomics.load(ctrl, I_WS_ROWS);
+  let cols = Atomics.load(ctrl, I_WS_COLS);
+  if (!(rows > 0)) rows = 24;
+  if (!(cols > 0)) cols = 80;
+  if (rows > 512) rows = 512;
+  if (cols > 512) cols = 512;
+  return { rows, cols };
 }
 
 function progress(code) {
@@ -451,7 +679,7 @@ function seedVfs(config) {
   const home = config.home || '/home/user';
   const workspace = config.workspace || home + '/workspace';
   vfsMkdir('/');
-  for (const dir of ['/etc', '/tmp', '/home', home, workspace,
+  for (const dir of ['/etc', '/tmp', '/dev', '/home', home, workspace,
     home + '/.uya-agent', home + '/.config', home + '/.cache', '/etc/ssl', '/etc/ssl/certs']) {
     vfsMkdir(dir);
   }
@@ -462,6 +690,10 @@ function seedVfs(config) {
     'nameserver 127.0.0.1\noptions timeout:5 attempts:2\n');
   vfsPut('/etc/hosts', '127.0.0.1 localhost\n::1 localhost\n');
   vfsPut('/etc/hostname', 'c6os-wasm\n');
+  // TUI 首次请求时 tls_noise_mute 会把 fd 2 重定向到 /dev/null（dup2 往返）。
+  // 没有这个字符设备时 open 失败，TLS 的 [HS] 噪声会直接刷进 TUI 帧。
+  vfsPut('/dev/null', '', S_IFCHR | 0o666);
+  vfs.get('/dev/null').nullDevice = true;
   if (config.files && typeof config.files === 'object') {
     for (const name of Object.keys(config.files)) {
       const value = config.files[name];
@@ -520,7 +752,10 @@ function fsOpen(dirfd, pathPtr, pathLen, flags, openMode) {
     const dirRec = openFiles.get(dirfd);
     if (dirRec && dirRec.path) base = dirRec.dir ? dirRec.path : dirname(dirRec.path);
   }
-  const path = normPath(base, raw);
+  let path = normPath(base, raw);
+  // wincon_null_device() returns "NUL" for the Windows target this wasm agent
+  // is built for; treat it as the same writable-and-discard char device.
+  if (/^nul(::|$)/i.test(raw.trim())) path = '/dev/null';
   noteFsPath(path);
   fsStats.opens++;
   let ent = vfs.get(path);
@@ -567,6 +802,7 @@ function fsRead(fd, bufPtr, len) {
   fsStats.reads++;
   const ent = vfs.get(rec.path);
   if (!ent) return E.EIO;
+  if (ent.nullDevice) return 0;         // /dev/null: EOF forever
   const remain = ent.data.length - rec.pos;
   if (remain <= 0) return 0;
   const n = Math.min(Math.max(0, len), remain);
@@ -584,6 +820,11 @@ function fsWrite(fd, bufPtr, len) {
   const ent = vfs.get(rec.path);
   if (!ent) return E.EIO;
   const n = Math.max(0, len);
+  if (ent.nullDevice) {
+    // /dev/null: accept and discard (tls_noise_mute writes its noise here).
+    if (n && bufPtr >>> 0) kread(bufPtr, Math.min(n, 1 << 20));
+    return n;
+  }
   const data = kread(bufPtr, n);
   const pos = rec.append ? ent.data.length : rec.pos;
   const size = Math.max(ent.data.length, pos + data.length);
@@ -692,13 +933,21 @@ function buildStagedEnv() {
   for (const key of ENV_KEYS) {
     if (env[key] !== undefined) stagedEnv[key] = env[key];
   }
-  // Non-secret defaults for the headless one-shot path (never API settings).
-  if (stagedEnv.UYA_AGENT_TUI === undefined) stagedEnv.UYA_AGENT_TUI = '0';
-  if (stagedEnv.UYA_AGENT_TITLE === undefined) stagedEnv.UYA_AGENT_TITLE = '0';
-  if (stagedEnv.NO_COLOR === undefined) stagedEnv.NO_COLOR = '1';
+  // Non-secret defaults (never API settings).  TUI mode must look like a real
+  // xterm: TERM=xterm-256color, colors on (NO_COLOR must be *absent*: the agent
+  // treats its presence as "no color"), UYA_AGENT_TUI=1.
+  if (isTui()) {
+    if (stagedEnv.UYA_AGENT_TUI === undefined) stagedEnv.UYA_AGENT_TUI = '1';
+    if (stagedEnv.UYA_AGENT_TITLE === undefined) stagedEnv.UYA_AGENT_TITLE = '1';
+    if (stagedEnv.TERM === undefined) stagedEnv.TERM = 'xterm-256color';
+  } else {
+    if (stagedEnv.UYA_AGENT_TUI === undefined) stagedEnv.UYA_AGENT_TUI = '0';
+    if (stagedEnv.UYA_AGENT_TITLE === undefined) stagedEnv.UYA_AGENT_TITLE = '0';
+    if (stagedEnv.NO_COLOR === undefined) stagedEnv.NO_COLOR = '1';
+    if (stagedEnv.TERM === undefined) stagedEnv.TERM = 'dumb';
+  }
   if (stagedEnv.HOME === undefined) stagedEnv.HOME = (cfg && cfg.home) || '/home/user';
   if (stagedEnv.PATH === undefined) stagedEnv.PATH = '/bin:/usr/bin';
-  if (stagedEnv.TERM === undefined) stagedEnv.TERM = 'dumb';
   if (stagedEnv.LANG === undefined) stagedEnv.LANG = 'C.UTF-8';
   if (stagedEnv.UYA_AGENT_WORKSPACE === undefined && cfg && cfg.workspace) {
     stagedEnv.UYA_AGENT_WORKSPACE = cfg.workspace;
@@ -847,12 +1096,16 @@ function makeAgentEnv() {
     env: {
       uya_wasm_syscall: (...args) => agentSyscall(args),
       uya_win_envp: () => agentEnvpPtr,
-      uya_win_prepare: () => 0,
+      // The wasm agent is built with the Windows funnel (shim.c defines
+      // UYA_TARGET_WINDOWS), so the TUI's terminal probe/read/size go through
+      // these Win32-console shims, not Linux ioctl/read.  In TUI mode stdin is
+      // the xterm-backed SAB ring, which is exactly a console with VT input.
+      uya_win_prepare: () => (isTui() ? 1 : 0),
       uya_win_restore: () => {},
-      uya_win_is_console: () => 0,
-      uya_win_read: () => -1,
-      uya_win_size: () => 1,
-      uya_win_timer_period: () => 16,
+      uya_win_is_console: () => (isTui() ? 1 : 0),
+      uya_win_read: (bufPtr, cap, timeoutMs) => agentWinRead(bufPtr, cap, timeoutMs),
+      uya_win_size: (outPtr) => agentWinSize(outPtr),
+      uya_win_timer_period: () => (isTui() ? 1 : 16),
       uya_win_clip_kind: () => 0,
       uya_win_clip_text: () => 0,
       uya_win_clip_dib: () => 0,
@@ -899,6 +1152,7 @@ function makeAgentEnv() {
 /* Cross-linear-memory syscall bridge: agent -> c6os lx_syscall_wasm         */
 /* ------------------------------------------------------------------------- */
 let pollCtx = null;
+const syscallErrLogged = Object.create(null);
 
 function recordSyscall(nr, ret) {
   syscallCount++;
@@ -909,7 +1163,11 @@ function recordSyscall(nr, ret) {
     syscalls.push({ nr, ret: ret | 0 });
     say('[b0] agent_syscall nr=' + nr + ' ret=' + (ret | 0) + '\n');
   } else if (syscallCounts[nr] === 1 || ret < 0 && ret !== E.EAGAIN) {
-    say('[b2] syscall ' + (SYSNAMES[nr] || nr) + '(' + nr + ') -> ' + (ret | 0) + '\n');
+    // First hit of every number, then at most a few error repeats: the diag
+    // ring feeds the page console, so a retry loop must not drown the UI.
+    if (syscallCounts[nr] === 1 || (syscallErrLogged[nr] = (syscallErrLogged[nr] || 0) + 1) <= 2) {
+      say('[' + logTag() + '] syscall ' + (SYSNAMES[nr] || nr) + '(' + nr + ') -> ' + (ret | 0) + '\n');
+    }
   }
 }
 
@@ -970,6 +1228,69 @@ function agentSyscall(rawArgs) {
   if (nr === LX.SIGALTSTACK) {
     recordSyscall(nr, 0);
     return 0n;
+  }
+
+  // clock_gettime: answer from the browser clock.  c6os's CLOCK_MONOTONIC is
+  // os_tick_get(), which only advances when the scheduler ticks — while the
+  // agent runs a long turn that counter is frozen, so deadline loops in the TUI
+  // would never expire.  time(2) is a host clock, so this is the right owner.
+  if (nr === 228) {
+    const clk = n(0);
+    const ptr = n(1) >>> 0;
+    let ns = 0n;
+    if (clk === 0) ns = BigInt(Date.now()) * 1000000n;
+    else if (clk === 1) ns = BigInt(Math.round(performance.now() * 1e6));
+    else if (clk === 4) ns = BigInt(Date.now()) * 1000000n; // CLOCK_MONOTONIC_RAW-ish
+    else {
+      recordSyscall(nr, E.EINVAL);
+      return BigInt(E.EINVAL);
+    }
+    const buf = agentBytes();
+    if (!ptr || ptr + 16 > buf.length) {
+      recordSyscall(nr, E.EFAULT);
+      return BigInt(E.EFAULT);
+    }
+    const view = agentView();
+    const sec = ns / 1000000000n;
+    const nsec = ns % 1000000000n;
+    view.setBigInt64(ptr, sec, true);
+    view.setBigInt64(ptr + 8, nsec, true);
+    recordSyscall(nr, 0);
+    return 0n;
+  }
+
+  // ioctl(16): the browser page owns the window size, so TIOCGWINSZ/TIOCSWINSZ
+  // are answered here straight from the SAB (xterm knows cols/rows; c6os
+  // cannot import the SAB without breaking the fixed kernel import surface).
+  // TCGETS/TCSETS fall through to c6os, which keeps a termios image.
+  if (nr === 16) {
+    const fd = n(0);
+    const req = u32(a[1]);
+    const arg = n(2);
+    const TTY = { TCGETS: 0x5401, TCSETS: 0x5402, GWINSZ: 0x5413, SWINSZ: 0x5414 };
+    let ioctlRet = null;
+    if (req === TTY.GWINSZ || req === TTY.SWINSZ) {
+      const buf = agentBytes();
+      if (arg <= 0 || arg + 8 > buf.length) {
+        ioctlRet = E.EFAULT;
+      } else if (req === TTY.GWINSZ) {
+        const size = ttyWindowSize();
+        const view = agentView();
+        view.setUint16(arg, size.rows, true);
+        view.setUint16(arg + 2, size.cols, true);
+        view.setUint16(arg + 4, 0, true);
+        view.setUint16(arg + 6, 0, true);
+        ioctlRet = 0;
+      } else {
+        let rows = agentView().getUint16(arg, true);
+        let cols = agentView().getUint16(arg + 2, true);
+        if (rows > 0 && rows <= 512) Atomics.store(ctrl, I_WS_ROWS, rows);
+        if (cols > 0 && cols <= 512) Atomics.store(ctrl, I_WS_COLS, cols);
+        ioctlRet = 0;
+      }
+      recordSyscall(nr, ioctlRet);
+      return BigInt(ioctlRet);
+    }
   }
 
   switch (nr) {
@@ -1038,6 +1359,15 @@ function agentSyscall(rawArgs) {
       }
       break;
     }
+    case 16: { // ioctl: TCGETS/TCSETS forward to c6os via kernel scratch
+      if (n(2) && n(2) + 60 <= agentBytes().length) {
+        copyIn(2, 60, C6.A);
+        set[2] = BigInt(C6.A);
+      } else {
+        set[2] = 0n;
+      }
+      break;
+    }
     case 35: // nanosleep
       copyIn(0, 16, C6.A);
       set[0] = BigInt(C6.A);
@@ -1075,6 +1405,14 @@ function agentSyscall(rawArgs) {
     say('[b2] kernel trap nr=' + nr + ': ' + ((err && err.message) || err) + '\n');
   }
   const rv = num(ret);
+
+  if (nr === 16 && rv === 0 && u32(a[1]) === 0x5401 && n(2) && n(2) + 60 <= agentBytes().length) {
+    copyOut(2, 60, C6.A);  // TCGETS wrote the termios image into kernel scratch
+  }
+  if (nr === 72) {
+    // Mirror fcntl's O_NONBLOCK on stdin so the host read can answer EAGAIN.
+    if (n(0) === 0 && n(1) === 4) stdinNonblocking = (n(2) & 0x800) !== 0;
+  }
 
   switch (nr) {
     case 0: case 45:
@@ -1128,7 +1466,29 @@ function findAgentCstrEnd(ptr) {
 /* c6os host imports                                                         */
 /* ------------------------------------------------------------------------- */
 function c6PollGet(fd) {
-  if (fd >= 0 && fd <= 2) return 0; // stdin/stdout never block the guest here
+  const pollCalls = Atomics.add(ctrl, I_POLL_CALLS, 1) + 1;
+  if (pollCalls <= 5 || pollCalls % 500 === 0) {
+    say('[tui] poll_get #' + pollCalls + ' fd=' + fd + ' nfds=' +
+      (pollCtx ? pollCtx.nfds : '-') + ' timeout=' + (pollCtx ? pollCtx.timeout : '-') +
+      ' pending=' + inputPending() + '\n');
+  }
+  if (fd === 0) {
+    // TUI: stdin readiness comes from the SAB input ring.  Only a poll that
+    // waits on stdin alone may actually block (the agent's tty_read_stdin does
+    // exactly poll(fd 0, timeout) then read), so idle TUI loops sleep here
+    // instead of spinning.  B0/B2 keep the old "stdin never ready" answer.
+    if (!isTui()) return 0;
+    if (inputPending() > 0) return 0x1;
+    if (inputEof()) return 0x1 | 0x10;
+    if (!pollCtx || pollCtx.nfds !== 1 || pollCtx.timeout === 0) return 0;
+    const rawTimeout = pollCtx.timeout;
+    const deadline = rawTimeout < 0
+      ? Date.now() + READ_WAIT_MAX_MS
+      : Date.now() + Math.max(0, rawTimeout);
+    if (inputsBlockingWait(deadline)) return 0x1;
+    return inputEof() ? (0x1 | 0x10) : 0;
+  }
+  if (fd === 1 || fd === 2) return 0x4; // a terminal is always writable
   if (fdKinds.get(fd) === 'file') return 0x5; // regular files are always ready
   const view = kernelView();
   let events = 0x5;
@@ -1150,7 +1510,7 @@ function c6PollGet(fd) {
 function kernelSocket(ring) {
   const name = functionNameOfSocket(ring);
   return (...args) => {
-    if (mode !== 'real' || netBroken) return -38;
+    if (!isRealMode() || netBroken) return -38;
     return socketImport(name, args);
   };
 }
@@ -1320,12 +1680,52 @@ function makeKernelImports() {
       const total = kernelMem().length;
       if (p < 0 || n < 0 || p + n > total) return E.EFAULT;
       const chunk = kernelMem().slice(p, p + n);
+      if (isTui()) {
+        // Raw terminal bytes (ANSI frames, UTF-8) go straight to the page's
+        // xterm; only a bounded tail is kept for diagnostics.
+        termWrite(chunk);
+        writtenRaw.push(chunk);
+        if (writtenBytes > 4 * 1024 * 1024) {
+          while (writtenRaw.length > 1 && writtenBytes > 4 * 1024 * 1024) {
+            writtenBytes -= writtenRaw[0].length;
+            writtenRaw.shift();
+          }
+        }
+        writtenBytes += chunk.length;
+        return n;
+      }
       writtenRaw.push(chunk);
+      writtenBytes += chunk.length;
       const text = writeDecoder.decode(chunk);
       say(text);
       return n;
     },
-    c6_wasm_read: () => 0,
+    c6_wasm_read: (p, n) => {
+      if (!isTui()) return 0;
+      const calls = Atomics.add(ctrl, I_READ_CALLS, 1) + 1;
+      // Blocking tty read: the guest only reaches this after poll(0) reported
+      // POLLIN, but a genuine blocking read must still wait instead of
+      // returning 0 (EOF) — the agent treats 0 on stdin as "terminal gone".
+      if (n <= 0) return 0;
+      const deadline = Date.now() + READ_WAIT_MAX_MS;
+      for (;;) {
+        const got = inputRead(p, n);
+        if (got > 0) {
+          Atomics.add(ctrl, I_READ_BYTES, got);
+          if (calls <= 5 || calls % 100 === 0) {
+            say('[tui] sys_read(0) #' + calls + ' len=' + n + ' -> ' + got + '\n');
+          }
+          return got;
+        }
+        if (got < 0) return got;
+        stdinEofSeen = stdinEof();
+        if (stdinEofSeen) return 0;
+        if (stdinNonblocking) return E.EAGAIN;
+        if (!inputsBlockingWait(deadline)) {
+          return stdinNonblocking ? E.EAGAIN : 0;
+        }
+      }
+    },
     c6_wasm_now: () => BigInt(Date.now()) * 1000000n,
     c6_wasm_exit: (code) => {
       hostExitCode = Number(code);
@@ -1339,22 +1739,22 @@ function makeKernelImports() {
     c6_wasm_socket_sendto: (...a) => kernelSocket('sendto')(...a),
     c6_wasm_socket_recvfrom: (...a) => kernelSocket('recvfrom')(...a),
     c6_wasm_socket_close: (...a) => kernelSocket('close')(...a),
-    c6_wasm_poll_get: (fd) => (mode === 'real' ? c6PollGet(fd) : 0),
-    c6_wasm_getsockopt: (...a) => (mode === 'real' ? socketImport('getsockopt', a) : -38),
+    c6_wasm_poll_get: (fd) => (isRealMode() ? c6PollGet(fd) : 0),
+    c6_wasm_getsockopt: (...a) => (isRealMode() ? socketImport('getsockopt', a) : -38),
 
-    c6_wasm_fs_open: (...a) => (mode === 'real' ? fsOpen(...a) : -38),
-    c6_wasm_fs_read: (...a) => (mode === 'real' ? fsRead(...a) : -38),
-    c6_wasm_fs_write: (...a) => (mode === 'real' ? fsWrite(...a) : -38),
-    c6_wasm_fs_close: (...a) => (mode === 'real' ? fsClose(...a) : -38),
-    c6_wasm_fs_fstat: (...a) => (mode === 'real' ? fsFstat(...a) : -38),
-    c6_wasm_fs_lseek: (...a) => (mode === 'real' ? fsLseek(...a) : -38n),
-    c6_wasm_fs_getcwd: (...a) => (mode === 'real' ? fsGetcwd(...a) : -38),
+    c6_wasm_fs_open: (...a) => (isRealMode() ? fsOpen(...a) : -38),
+    c6_wasm_fs_read: (...a) => (isRealMode() ? fsRead(...a) : -38),
+    c6_wasm_fs_write: (...a) => (isRealMode() ? fsWrite(...a) : -38),
+    c6_wasm_fs_close: (...a) => (isRealMode() ? fsClose(...a) : -38),
+    c6_wasm_fs_fstat: (...a) => (isRealMode() ? fsFstat(...a) : -38),
+    c6_wasm_fs_lseek: (...a) => (isRealMode() ? fsLseek(...a) : -38n),
+    c6_wasm_fs_getcwd: (...a) => (isRealMode() ? fsGetcwd(...a) : -38),
 
     c6_wasm_module_load: (namePtr, nameLen, bytesPtr, bytesLen) => {
       let name = '';
       try {
         name = cstrFromMemory(kernelMem(), namePtr, nameLen);
-        const real = mode === 'real';
+        const real = isRealMode();
         let bytes;
         if (real) {
           bytes = pendingRealBytes;
@@ -1394,7 +1794,7 @@ function makeKernelImports() {
       if (!rec) return E.EBADF;
       try {
         const argv = [];
-        if (mode === 'real') {
+        if (isRealMode()) {
           for (let i = 0; i < argc; i++) {
             const p = kernelView().getUint32(argvPtr + i * 4, true);
             argv.push(cstrFromMemory(kernelMem(), p, 4096));
@@ -1405,7 +1805,7 @@ function makeKernelImports() {
             argv.push(cstrFromMemory(kernelMem(), p, 4096));
           }
         }
-        if (mode === 'real') {
+        if (isRealMode()) {
           stageAgentArgvEnv(rec, argv.length ? argv : cfg.argv);
         } else {
           const ag = new Uint8Array(rec.instance.exports.memory.buffer);
@@ -1524,7 +1924,19 @@ function extractReply(chunks) {
       try { value = JSON.parse('"' + match[1] + '"'); } catch (_) { value = match[1]; }
       if (value && value[0] !== '[') contents.push(String(value));
     }
-    if (contents.length) reply = contents.join('');
+    if (contents.length) {
+      reply = contents.join('');
+    } else {
+      // Last resort: the one-shot path prints the model answer to stdout as
+      // plain text.  Drop the worker's own bracketed diagnostics and the
+      // echoed prompt, then keep the trailing answer block.
+      const lines = whole.split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length >= 2)
+        .filter((line) => !/^\[(host|b2|b0|tui|task|check)\]/.test(line))
+        .filter((line) => !/^(hi|hello)$/i.test(line));
+      if (lines.length) reply = lines.slice(-3).join(' ');
+    }
   }
   reply = redactAll(reply)
     .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
@@ -1550,9 +1962,10 @@ async function main() {
       new Promise((resolve) => setTimeout(() => resolve(null), 2000)),
     ]);
     if (!cfg) cfg = normalizeConfig({ mode: 'b0' });
-    mode = cfg.mode === 'real' ? 'real' : 'b0';
+    mode = cfg.mode;
   }
   progress(10);
+  if (mode === 'tui') return mainTui(t0);
   if (mode === 'real') return mainReal(t0);
   return mainB0(t0);
 }
@@ -1853,6 +2266,172 @@ async function mainReal(t0) {
   finish(STATE_OK, result);
 }
 
+/* ------------------------------------------------------------------------- */
+/* B3: interactive TUI session (long-running, keyboard over SAB)             */
+/* ------------------------------------------------------------------------- */
+async function mainTui(t0) {
+  say('[tui] host worker: crossOriginIsolated=' + self.crossOriginIsolated +
+    ' SharedArrayBuffer=' + (typeof SharedArrayBuffer === 'function') +
+    ' ready=' + handshakeReady + '\n');
+  progress(11);
+  const env = cfg.env || {};
+  if (!env.UYA_AGENT_BASE_URL || !env.UYA_AGENT_API_KEY) {
+    say('[tui] no API config injected (BASE_URL/API_KEY missing)\n');
+    finish(STATE_OK, {
+      ok: false, kind: 'b3', mode: 'tui', skip: true, noEgress: true,
+      reason: 'config incomplete (UYA_AGENT_BASE_URL / UYA_AGENT_API_KEY missing)',
+      crossOriginIsolated: self.crossOriginIsolated,
+      sharedArrayBuffer: typeof SharedArrayBuffer === 'function',
+      envKeys: Object.keys(env),
+      handshakeReady,
+      elapsedMs: Math.round(performance.now() - t0),
+    });
+    return;
+  }
+  if (!cfg.relayUrl) throw new Error('TUI mode requires a relay URL (ws:// or wss://)');
+
+  const kernelFile = await fetchWasm('c6os.wasm');
+  progress(12);
+  const agentFile = await fetchWasm(cfg.agentUrl);
+  progress(13);
+  const kernelBytes = kernelFile.bytes;
+  const agentBytes = agentFile.bytes;
+  if (agentBytes.byteLength < 1000000) {
+    throw new Error('refusing a tiny agent.wasm (' + agentBytes.byteLength + ' B); build it with ' +
+      'bash tools/wasm-probe/uya-full/run.sh');
+  }
+  const magic = new Uint8Array(kernelBytes, 0, 4);
+  if (magic[0] !== 0x00 || magic[1] !== 0x61 || magic[2] !== 0x73 || magic[3] !== 0x6d) {
+    throw new Error('c6os.wasm has a bad magic');
+  }
+  kernelModule = new WebAssembly.Module(kernelBytes);
+  const kernelExports = WebAssembly.Module.exports(kernelModule).map((e) => e.name);
+  const required = ['memory', 'c6os_init', 'c6os_run', 'lx_syscall_wasm',
+    'c6os_module_load', 'c6os_module_start', 'c6os_module_exit',
+    'c6os_module_count', 'c6os_module_state'];
+  const missing = required.filter((name) => !kernelExports.includes(name));
+  if (missing.length) throw new Error('c6os missing exports: ' + missing.join(','));
+  const imports = makeKernelImports();
+  for (const imp of WebAssembly.Module.imports(kernelModule)) {
+    if (imp.module !== 'env') throw new Error('unexpected import module ' + imp.module);
+    if (!Object.prototype.hasOwnProperty.call(imports.env, imp.name)) {
+      imports.env[imp.name] = () => -38;
+      say('[tui] fallback import env.' + imp.name + ' -> -ENOSYS\n');
+    }
+  }
+  kernelInstance = new WebAssembly.Instance(kernelModule, imports);
+  kernelInstance.exports.c6os_init();
+  progress(14);
+  say('[tui] c6os_init=ok\n');
+
+  seedVfs(cfg);
+  await startNetWorker({ relayUrl: cfg.relayUrl, dohEndpoints: cfg.dohEndpoints });
+  progress(15);
+  say('[tui] net worker ready relay=' + cfg.relayUrl + '\n');
+
+  pendingRealBytes = new Uint8Array(agentBytes);
+  const name = enc.encode('uya-agent');
+  kernelMem().set(name, C6.NAME);
+  kernelMem().set(new Uint8Array([0, 0, 0, 0]), C6.MODULE_BYTES);
+  const id = Number(kernelInstance.exports.c6os_module_load(C6.NAME, name.length, C6.MODULE_BYTES, 4));
+  progress(16);
+  if (!(id > 0)) throw new Error('c6os_module_load returned ' + id);
+  if (Number(kernelInstance.exports.c6os_module_count()) !== 1) throw new Error('module not registered');
+  const loadedState = Number(kernelInstance.exports.c6os_module_state(id));
+  if (loadedState !== 1) throw new Error('bad loaded state ' + loadedState);
+
+  const argv = cfg.argv && cfg.argv.length ? cfg.argv : ['uya-agent', '--tui'];
+  let textOff = C6.ARGV_TEXT;
+  for (let i = 0; i < argv.length; i++) {
+    const bytes = enc.encode(argv[i] + '\0');
+    kernelMem().set(bytes, textOff);
+    kernelView().setUint32(C6.ARGV_PTRS + i * 4, textOff, true);
+    textOff += bytes.length;
+  }
+  const startRc = Number(kernelInstance.exports.c6os_module_start(id, argv.length, C6.ARGV_PTRS));
+  progress(17);
+  if (startRc !== 0) throw new Error('c6os_module_start returned ' + startRc);
+  const runningState = Number(kernelInstance.exports.c6os_module_state(id));
+  if (runningState !== 2) throw new Error('bad running state ' + runningState);
+
+  if (!Atomics.load(ctrl, I_WS_ROWS) || !Atomics.load(ctrl, I_WS_COLS)) {
+    const size = ttyWindowSize();
+    Atomics.store(ctrl, I_WS_ROWS, size.rows);
+    Atomics.store(ctrl, I_WS_COLS, size.cols);
+  }
+  publishStatus({
+    ok: true, kind: 'b3', mode: 'tui', phase: 'agent-start',
+    crossOriginIsolated: self.crossOriginIsolated,
+    agentBytes: agentBytes.byteLength, argv,
+    winsize: ttyWindowSize(),
+    envKeys: Object.keys(env), handshakeReady,
+    elapsedMs: Math.round(performance.now() - t0),
+  });
+  progress(18);
+  say('[tui] agent started argv=' + JSON.stringify(argv) +
+    ' winsize=' + JSON.stringify(ttyWindowSize()) + '\n');
+
+  // Blocks for the whole interactive session: the guest's TUI loop returns
+  // only when it quits (Ctrl-C twice) or the page dies with the renderer.
+  const runCode = Number(kernelInstance.exports.c6os_run());
+  const doneState = Number(kernelInstance.exports.c6os_module_state(id));
+  progress(19);
+  const exitRc = Number(kernelInstance.exports.c6os_module_exit(id, 0));
+  const countAfterExit = Number(kernelInstance.exports.c6os_module_count());
+
+  let net = null;
+  if (netConfigOk && !netBroken) {
+    try {
+      const statsReply = netRequest(NET_CMD.STATS, [], null, 15000);
+      net = JSON.parse(new TextDecoder().decode(statsReply.buf));
+    } catch (err) {
+      net = { error: String((err && err.message) || err) };
+    }
+  }
+  const output = redactAll(writeDecoder.decode(concatBytes(writtenRaw)));
+  const result = {
+    ok: true,
+    kind: 'b3',
+    mode: 'tui',
+    crossOriginIsolated: self.crossOriginIsolated,
+    sharedArrayBuffer: typeof SharedArrayBuffer === 'function',
+    c6osUrl: kernelFile.url,
+    agentUrl: agentFile.url,
+    agentBytes: agentBytes.byteLength,
+    lifecycle: {
+      loadedState, runningState, doneState, runCode, startRc, exitRc,
+      moduleCountAfterExit: countAfterExit,
+      hostModulesAfterExit: modules.size,
+      hostExitCode,
+      agentRc: agentRec ? (agentRec.agentRc | 0) : null,
+      trapped: agentRec ? (agentRec.trapped || null) : null,
+      mmapCount: agentRec ? agentRec.mmapCount : 0,
+      mmapBytes: agentRec ? agentRec.mmapBytes : 0,
+    },
+    envKeys: Object.keys(stagedEnv),
+    argv: agentRec ? agentRec.argv : argv,
+    syscallNumbers,
+    syscallCounts,
+    syscallTrace,
+    syscallCount,
+    net,
+    fs: {
+      opens: fsStats.opens, reads: fsStats.reads, writes: fsStats.writes,
+      missing: fsStats.missing, paths: fsStats.paths,
+      entries: vfs.size, cwd: fsStats.cwd,
+    },
+    writtenBytes: writtenBytes,
+    outputTail: output.slice(-3000),
+    winsize: ttyWindowSize(),
+    atomicsWaitCalls: waitCalls,
+    ackTimeouts,
+    handshakeReady,
+    elapsedMs: Math.round(performance.now() - t0),
+  };
+  say('[tui] session ended syscalls=' + syscallNumbers.join(',') + '\n');
+  finish(STATE_OK, result);
+}
+
 function reportFatal(err) {
   const message = String((err && err.message) || err);
   const stack = err && err.stack ? String(err.stack) : null;
@@ -1870,7 +2449,7 @@ function reportFatal(err) {
   progress(80);
   finish(STATE_ERR, {
     ok: false,
-    kind: mode === 'real' ? 'b2' : 'b0',
+    kind: mode === 'tui' ? 'b3' : (mode === 'real' ? 'b2' : 'b0'),
     mode,
     crossOriginIsolated: (typeof self !== 'undefined') ? self.crossOriginIsolated : false,
     error: message,
@@ -1905,6 +2484,10 @@ self.postMessage({
     outCap: OUT_CAP,
     statusOff: STATUS_OFF,
     statusCap: STATUS_CAP,
+    inOff: IN_OFF,
+    inCap: IN_CAP,
+    diagOff: DIAG_OFF,
+    diagCap: DIAG_CAP,
     indexes: {
       state: I_STATE,
       head: I_HEAD,
@@ -1914,6 +2497,18 @@ self.postMessage({
       waits: I_WAITS,
       ackTimeouts: I_ACK_TIMEOUTS,
       progress: I_PROGRESS,
+      inHead: I_IN_HEAD,
+      inTail: I_IN_TAIL,
+      wsRows: I_WS_ROWS,
+      wsCols: I_WS_COLS,
+      inEof: I_IN_EOF,
+      diagHead: I_DIAG_HEAD,
+      diagTail: I_DIAG_TAIL,
+      winReads: I_WIN_READS,
+      winReadBytes: I_WIN_READ_BYTES,
+      readCalls: I_READ_CALLS,
+      readBytes: I_READ_BYTES,
+      pollCalls: I_POLL_CALLS,
     },
     states: { running: STATE_RUNNING, ok: STATE_OK, error: STATE_ERR },
   },

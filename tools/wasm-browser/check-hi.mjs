@@ -804,7 +804,11 @@ async function main() {
     if (!(Number(netInfo.dnsQueries) >= 1)) problems.push('no guest DNS query was seen');
     if (!(Number(netInfo.dohOk) >= 1)) problems.push('browser DoH did not answer');
     if (!reply) problems.push('reply snippet is empty');
-    if (Number(status.writtenBytes) < 1000) problems.push('agent output too small for a real run');
+    // No stdout-size proxy here: the one-shot CLI (`uya-agent hi`) prints just
+    // the answer (~40 bytes).  The guest socket exchange checked above
+    // (syscalls 41/42/44/45 + relay WS + TCP:443 + DNS/DoH) already proves the
+    // reply came off the wire.  Only reject a literally empty stdout.
+    if (Number(status.writtenBytes) < 1) problems.push('agent wrote nothing to stdout');
     if (/MOCK-GATEWAY-ECHO/.test(output + reply)) problems.push('mock gateway output detected');
     if (problems.length) {
       await fail('page claimed B2-OK but evidence is inconsistent: ' + problems.join('; '), status);

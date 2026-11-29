@@ -4661,3 +4661,20 @@ check-relay:
 .PHONY: check-wasm-browser-hi
 check-wasm-browser-hi: $(WASM_LOAD_BUILD)/c6os.wasm
 	$(WASM_NODE) tools/wasm-browser/check-hi.mjs
+
+# ---- B3：真实 uya-agent.wasm 的完整 TUI 在浏览器里跑起来 ------------------
+# 页面 web/index-tui.html + web/tui.js 用本地 vendored 的 xterm.js（6.0.0，
+# MIT，web/vendor/xterm/，绝不走 CDN）渲染全屏 TUI：
+# 键盘字节 page → SAB 输入环 → Worker 里的 read(0)；终端字节 Worker → SAB
+# 输出环 → term.write；窗口变化写 SAB winsize → 内核 TIOCGWINSZ。
+# TUI 需要的 dup/dup2、ioctl(TCGETS/TCSETS/TIOCGWINSZ)、sigaction、阻塞
+# read(0)/poll(0)、/dev/null 由 abi/wasm-linux + web/host-worker.js 补齐。
+# API 配置由 tools/wasm-browser/check-tui.mjs 在运行时 source
+# ~/opencode-suppurt.conf 并经 CDP 注入；不落盘、不打印、不入库。
+# 脚本会等 TUI 首帧，敲 `hi⏎`（CDP 键盘；必要时退回 __tuiType 并显式记录），
+# 断言 xterm buffer 里出现真实回复，截图 build/wasm-browser/tui.png。
+# 外部不可达时末行为 `SKIP: no egress (...)`（exit 0）；成功末行为 B3-OK。
+# TIMEOUT 可用 B3_TIMEOUT_MS 调大（17 MB 编译 + 实例化 + 一次 LLM 往返）。
+.PHONY: check-wasm-browser-tui
+check-wasm-browser-tui: $(WASM_LOAD_BUILD)/c6os.wasm
+	$(WASM_NODE) tools/wasm-browser/check-tui.mjs

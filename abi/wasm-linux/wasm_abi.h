@@ -22,7 +22,11 @@
 #define LX_SYS_poll             7
 #define LX_SYS_lseek            8
 #define LX_SYS_brk             12
+#define LX_SYS_rt_sigaction    13
+#define LX_SYS_rt_sigprocmask 14
+#define LX_SYS_ioctl           16
 #define LX_SYS_dup             32
+#define LX_SYS_dup2            33
 #define LX_SYS_nanosleep       35
 #define LX_SYS_getpid          39
 #define LX_SYS_socket          41
@@ -39,6 +43,7 @@
 #define LX_SYS_openat         257
 #define LX_SYS_clock_gettime  228
 #define LX_SYS_gettid         186
+#define LX_SYS_dup3           292
 #endif
 #define WASM_LX_SYS_read          LX_SYS_read
 #define WASM_LX_SYS_write         LX_SYS_write
@@ -47,7 +52,12 @@
 #define WASM_LX_SYS_poll          LX_SYS_poll
 #define WASM_LX_SYS_lseek         LX_SYS_lseek
 #define WASM_LX_SYS_brk           LX_SYS_brk
+#define WASM_LX_SYS_rt_sigaction  LX_SYS_rt_sigaction
+#define WASM_LX_SYS_rt_sigprocmask LX_SYS_rt_sigprocmask
+#define WASM_LX_SYS_ioctl         LX_SYS_ioctl
 #define WASM_LX_SYS_dup           LX_SYS_dup
+#define WASM_LX_SYS_dup2          LX_SYS_dup2
+#define WASM_LX_SYS_dup3          LX_SYS_dup3
 #define WASM_LX_SYS_nanosleep     LX_SYS_nanosleep
 #define WASM_LX_SYS_getpid        LX_SYS_getpid
 #define WASM_LX_SYS_socket        LX_SYS_socket
@@ -77,6 +87,8 @@
 #define LX_EACCES  13
 #define LX_EINPROGRESS 115
 #define LX_ENOTCONN 107
+#define LX_ENOTTY  25
+#define LX_EINTR    4
 #endif
 #define WASM_EBADF      LX_EBADF
 #define WASM_EFAULT     LX_EFAULT
@@ -88,6 +100,8 @@
 #define WASM_EACCES     LX_EACCES
 #define WASM_EINPROGRESS LX_EINPROGRESS
 #define WASM_ENOTCONN   LX_ENOTCONN
+#define WASM_ENOTTY     LX_ENOTTY
+#define WASM_EINTR      LX_EINTR
 
 /* ---- 常用 Linux 标志位 ------------------------------------------------ */
 #define WASM_AF_INET      2
@@ -115,6 +129,41 @@
 #define WASM_POLLERR      0x0008u
 #define WASM_POLLHUP      0x0010u
 #define WASM_POLLNVAL     0x0020u
+
+/* ---- tty / ioctl（P6：TUI 页需要的终端语义）-------------------------- */
+/* Linux x86-64 的请求号，与 include/c6os/linux_abi.h、agent 的 term/tty.uya
+ * 和我们自己的 web 页保持一致（三处抄错都会表现为「静默什么都不做」）。 */
+#define WASM_TCGETS       0x5401u
+#define WASM_TCSETS       0x5402u
+#define WASM_TIOCGWINSZ   0x5413u
+#define WASM_TIOCSWINSZ   0x5414u
+
+/* Linux x86-64 termios：4×u32 + c_line + c_cc[32] + 3 pad + 2×u32 = 60 字节。
+ * wasm 侧只关心 c_iflag/c_lflag 的低 32 位与 c_cc 的两个下标，所以整份 layout
+ * 只要字节数对得上就够了。 */
+#define WASM_TERMIOS_SIZE  60u
+
+/* struct winsize：4×u16 = 8 字节（ws_row, ws_col, ws_x, ws_y）。 */
+typedef struct WasmWinSize {
+    u16 ws_row;
+    u16 ws_col;
+    u16 ws_x;
+    u16 ws_y;
+} WasmWinSize;
+
+/* 默认 80×24：没有 SAB 窗口尺寸的宿主（node harness、独立内核测试）也能让
+ * TIOCGWINSZ 有确定值，屏幕不会是 0×0。 */
+#define WASM_WINSIZE_DEF_ROWS 24u
+#define WASM_WINSIZE_DEF_COLS 80u
+
+#define WASM_LFLAG_ISIG   0x0001u
+#define WASM_LFLAG_ICANON 0x0002u
+#define WASM_LFLAG_ECHO   0x0008u
+#define WASM_LFLAG_IEXTEN 0x8000u
+#define WASM_IFLAG_ICRNL  0x0100u
+#define WASM_IFLAG_IXON   0x0400u
+#define WASM_CC_VTIME     5u
+#define WASM_CC_VMIN      6u
 
 /* ---- 结构布局（宿主 harness 按同一布局读写线性内存）------------------ */
 /* wasm32 的 i64 仍是 64 位；timespec/timeval 用两个 i64，共 16 字节。 */
@@ -176,5 +225,9 @@ typedef struct WasmStat {
 #define WASM_BRK_LIMIT  0x140000u
 #define WASM_STACK_TOP  0x1F0000u
 #define WASM_FD_MAX     256u
+/* 描述符背后的"对象"表（dup/dup2 复制描述符、对象单独计引用；见
+ * wasm_syscall.c6 的 fd 表注释）。 */
+#define WASM_OBJ_MAX    128u
+#define WASM_EMFILE     24
 
 #endif /* C6OS_WASM_ABI_H */

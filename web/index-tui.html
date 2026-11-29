@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>c6os wasm B3 — TUI</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="vendor/xterm/xterm.css">
+<style>
+  :root { color-scheme: dark; --bg:#0d1117; --panel:#161b22; --fg:#e6edf3;
+          --dim:#8b949e; --ok:#3fb950; --bad:#f85149; --warn:#d29922; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:14px 18px 22px; background:var(--bg); color:var(--fg);
+         font:13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  h1 { font-size:16px; margin:0 0 2px; }
+  .sub { color:var(--dim); margin-bottom:10px; }
+  #banner { display:inline-block; padding:3px 9px; border-radius:6px;
+            background:#21262d; border:1px solid #30363d; font-weight:700; }
+  #banner.b3-ok { color:var(--ok); border-color:var(--ok); }
+  #banner.b3-fail { color:var(--bad); border-color:var(--bad); }
+  #banner.b3-skip { color:var(--warn); border-color:var(--warn); }
+  #banner.wait_coi, #banner.running, #banner.coi-ok { color:var(--warn); }
+  .rowline { display:flex; gap:16px; flex-wrap:wrap; color:var(--dim);
+             margin:8px 0 10px; }
+  .rowline b { color:var(--fg); font-weight:600; }
+  #termwrap { background:#000; border:1px solid #30363d; border-radius:8px;
+              padding:6px; display:inline-block; }
+  #term { width:1042px; height:632px; }
+  details { margin-top:10px; color:var(--dim); }
+  pre { margin:6px 0 0; white-space:pre-wrap; word-break:break-word;
+        max-height:12em; overflow:auto; color:#c9d1d9; }
+</style>
+<script src="coi-serviceworker.js"></script>
+</head>
+<body>
+<h1>c6os / uya-agent.wasm — B3 交互 TUI（xterm.js）</h1>
+<div class="sub">真实 17 MB agent.wasm 在 c6os wasm 后端跑 <code>--tui</code>；
+键盘字节走 SAB → Worker，终端字节回写 xterm，窗口尺寸走 TIOCGWINSZ。</div>
+<div>状态：<span id="banner">BOOT</span>
+  <span class="rowline" style="display:inline-flex;margin-left:14px">
+    <span>cols=<b id="kv-cols">-</b></span>
+    <span>rows=<b id="kv-rows">-</b></span>
+    <span>syscalls=<b id="kv-syscalls">-</b></span>
+    <span>waits=<b id="kv-waits">-</b></span>
+    <span>termBytes=<b id="kv-bytes">-</b></span>
+  </span>
+</div>
+<div id="termwrap"><div id="term"></div></div>
+<details><summary>host diagnostics（Worker 诊断环，已脱敏）</summary>
+  <pre id="diag"></pre></details>
+
+<script src="vendor/xterm/xterm.js"></script>
+<script src="tui.js"></script>
+</body>
+</html>
