@@ -14509,3 +14509,54 @@ assoc=0 GOT_IP=0 status=200=0
 - AP 是否回应了 AUTH（查 RX 环 / `[rxprobe]` / `[pmisc]`）
 - 库状态机是否推进到 assoc（查 g_cnxMgr / `sta_recv_mgmt`）
 - `r=1` 的 255 次失败：eb 是否偶发耗尽（可能需更大 limit 或及时归还）
+
+### §2866-§2868 第272轮子代理 sub-18：PP 层从未收到帧/TX-done（新底层卡点）
+
+实测（`nm` 确认 wrap 生效后注入计数器）：
+```
+g_s3_lmac_txdone = 0   (全程无 TX-done)
+g_s3_pprx        = 0   (ppRxPkt 从未被调用)
+g_s3_auth_rx     = 0   (无 fc=0xB0 的 AUTH response 进 PP)
+RX_GRAB[1]       = 0   (RX 环无 addr1==本机MAC 的帧)
+[cone] r=0 ×126 (AUTH send_mgmt 成功) 但 tx=9 后不再增长
+connect status 0->0, assoc=0, GOT_IP=0, rst:0xc=0
+```
+⇒ `[cone] r=0`/`tx=9` 只证明帧被构造入队，**不证明空口发出或 AP 收到**。
+根因判断：`wDev_ProcessFiq` → `lmacProcessRxSucData`/`lmacTxDone` 分派链
+从未走通；ppTask 停在 `wk=6`。
+
+**GDB 交叉验证（监督者）**：
+```
+0x60035128 (DMA gate / hal_mac_is_dma_enable) = 0x001FE000 (非0!)
+0x60033C3C (MAC events) = 0x01004020 (有事件)
+0x60033C40 (clear) = 0
+0x60033084 = 0x80000000
+```
+§2815 反汇编确认 `wDev_ProcessFiq` 开头 `bnez hal_mac_is_dma_enable`
+→ 非零**跳过** `hal_mac_interrupt_get_event`。当前闸门非 0 ⇒ 事件被跳过，
+与 `lmacTxDone=0`/`ppRxPkt=0` 完全吻合。
+
+**注意**：§2823 曾否证"清 0x60035128"（当时 mgmt 仍 0），但那是在
+AUTH 构造打通**之前**；现在 AUTH 已发出，条件变了，该实验值得重做。
+本轮尝试去掉 `-DS3_DMAEN_FIX`（保留 CLR）时，构建因编译器
+`/home/winger/c6/tcc/c6` 被外部 cmake 删除而失败（错误 127），
+已 `make -C /home/winger/c6/tcc c6` 重建（RC=0），build 脚本恢复基线、
+固件重烧验证：工作区干净、`cone0=126 rst:c=0 scan1=17`。
+
+### §2869 第272轮最终状态与目标交接
+
+**本会话累计已验证解决的里程碑**：
+1. 52 次异常重启根源消除，系统稳定（§2804）。
+2. 扫描 0→1（§2812）。
+3. ppq=7 timer 消息丢弃定位并解除（§2835）。
+4. 双重范式转换：BSSID 本正确、全零是日志假象（§2847/§2853）。
+5. **AUTH 构造打通**：eb 池 idx3 上限 16→64 + `S3_AUTH_PUSH_CB_ONLY`，
+   `ieee80211_send_mgmt` 返回 0、无崩溃（§2862，已提交）。
+
+**仍未解决（最底层卡点）**：
+- MAC 事件 → PP 层投递链断裂：`lmacTxDone=0`、`ppRxPkt=0`，
+  `0x60035128` DMA 闸门非 0 导致 `wDev_ProcessFiq` 跳过事件读取。
+- 因此 AUTH 帧入队但空口未确认、AP 未回应，assoc/GOT_IP 全 0。
+
+**目标未达成**：无 `GOT_IP` / `status=200` / `<title>腾讯网</title>`。
+`goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
