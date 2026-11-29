@@ -98,6 +98,26 @@ static void snap_dump(const char *tag, const char *when, const unsigned int *v)
 }
 
 /* ★ §2620 读 PHY 内部 I2C（regi2c）—— 唯一能触及模拟侧的手段 */
+/* §2669 ★★★★★★★★★ **验证测量方法本身**：在 IDF（能正常工作）上做与
+ * c6LOS 端口完全相同的"RX 描述符 owner 统计"。
+ *
+ * 若 IDF 上 owner 会翻转、长度会变化 ⇒ 我们的测量方法是对的，
+ *   c6LOS 上"owner 恒为 1、零帧"就是**真的收不到**；
+ * 若 IDF 上也恒为 1 ⇒ 测量方法错了，之前所有"收不到"的结论都要推翻。 */
+static void rxdesc_dump(const char *tag)
+{
+    unsigned head = *(volatile unsigned int *)(void *)0x60033088u;
+    unsigned base = 0x3FC00000u | (head & 0xFFFFFu);
+    int i;
+    printf("[d] %s: 0x60033088=%08x base=%08x\n", tag, head, base);
+    for (i = 0; i < 6; i++) {
+        volatile unsigned int *d = (volatile unsigned int *)(void *)(base + (unsigned)i * 12u);
+        unsigned c = d[0], buf = d[1], nx = d[2];
+        printf("[d]   desc%d ctrl=%08x owner=%u len=%u(%u) buf=%08x next=%08x\n",
+               i, c, (c >> 31) & 1u, (c >> 12) & 0xFFFu, (c >> 12) & 0xFFFu, buf, nx);
+    }
+}
+
 static void regi2c_dump(void)
 {
     static const unsigned char blk[6] = { 0x63, 0x66, 0x06, 0x00, 0x60, 0x05 };
@@ -117,6 +137,7 @@ static void h(void *arg, esp_event_base_t base, int32_t id, void *data)
          * 但还没有调 esp_wifi_connect()，即"关联开始之前"。 */
         snap_take(s_snapB);
         xEventGroupSetBits(s_eg, EV_SNAP_B);
+        rxdesc_dump("STA_START(关联前)");
         printf("[w] STA_START -> connect\n");
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -129,6 +150,7 @@ static void h(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         printf("[w] GOT_IP " IPSTR " gw " IPSTR "\n", IP2STR(&e->ip_info.ip), IP2STR(&e->ip_info.gw));
+        rxdesc_dump("GOT_IP(已关联)");
         xEventGroupSetBits(s_eg, GOT_IP);
     }
 }
