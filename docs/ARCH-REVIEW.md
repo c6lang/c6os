@@ -14273,3 +14273,25 @@ s_rec = r; return r;
 槽释放它。注意：库内部若对该指针调 osi_free，可能对非库堆指针报错——
 需观察是否引入新异常。若直接改有风险，也可做"双缓冲"：保留库分配
 满足库语义，同时维护端口副本，在 handoff 前把库记录的 BSSID 重新写回。
+
+### §2850 osi_free 实现交叉验证（第272轮，供 sub-14）
+
+`osi_free`（wifi_glue.c:1433）：
+```
+hdr = p - sizeof(WhBlk);
+if (hdr->magic != WH_MAGIC) return;
+hdr->used = 0u; wh_merge(hdr);     ← 只标记空闲+合并, 不清零内容
+```
+⇒ 单纯 free **不会**把记录 BSSID 变成全零。§2847 的"自由运行时全零"
+更可能是：
+1. 记录被 free 后**重新分配**给别的用途并被 `memset` 清零（如
+   `s3_rc_rec` 外的 0x3c8 分配，或库的 bss/节点分配）；或
+2. handoff 走了另一条分支（`cnx_find_bss` 返回不同记录），那条记录
+   是全零的；或
+3. `ap found` 打印时读的寄存器不是 a2（GDB 断点时 a2 正确，但自由
+   运行时编译器/时序差异读了另一个未初始化的槽）。
+
+**建议 sub-14**：用 `__wrap_osi_malloc`/`osi_free` 的命中记录
+（OSI_HIT(44) 已有计数）确认 0x3c8 块是否被重复分配；或最直接——
+把 `s3_rc_rec()` 的缓冲改成端口静态常驻（§2849），这样即使库 free
+也不会被复用清零。
