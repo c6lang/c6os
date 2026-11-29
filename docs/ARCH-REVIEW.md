@@ -15626,3 +15626,26 @@ response，说明 **c6LOS 的 AUTH 根本没真正发射**（AP 没收到自然�
 根因重新锁定为 **A（AUTH 帧未真正辐射到空口）**：TXQ `0x60033d14=1`
 只读卡死、无真实 TX-done、sniffer 模式下 RX 环无 ACK/AUTH resp。
 修复需查 TXQ d14 卡死（帧入队但 MAC 未发射），而非 RX 过滤/中断派发。
+
+### §3043-§3049 第281轮 sub-40：TXQ d14 假设被证伪（重要纠错）
+
+上一轮 §3037-§3042 推断"d14=1 卡死致 AUTH 未辐射"是**错的**：
+- `0x60033d14` 语义（反汇编 `hal_init@0x420245d4`）：**bit1=软件 kick、
+  bit0=硬件 ready 应答**。`1` 是正常 MAC-ready 值——IDF 已关联且真
+  收发时也是 `1`（docs/evidence/regs-idf-active-tx.txt:19）。早期
+  "IDF=0/c6LOS=1"对比取自 WIFI_PS_MIN_MODEM 休眠态快照，§54.1 已作废。
+- 真板实证：周期写 `d14|=2` 后读回 `0`，下周期又回 `1`——**活的握手**，
+  不是只读卡死。`-DS3_D14_REKICK` 实验：`tx=9` 不变、无 ACK/AUTH resp、
+  `rst:c=0`，kick 方向否定，已回退。
+
+⇒ 根因回到 MAC 消费 TXQ / TX-done 中断派发链：TX 条目 valid 位从不被
+清、MAC 事件 OR 0x79e0 永不含 TX 位、放行 TX-done 走进 retry 断言
+（§2891）。这是需 RTOS 级 windowed-ABI 中断地基重构的方向（sub-38/39
+已证超作业边界），或第二台设备空口旁听确认 c6LOS 是否真辐射。
+
+### §3050 第281轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+本轮纠错：d14=1 是正常值非卡死，上一轮"A主因/d14卡死"推断被推翻。
+当前确定性结论仍停在第280轮：MAC FIQ 未派发→RX/TX 分派链死，
+修复需多周内核级中断重构。软件单变量路径全部穷尽。
+基线恢复：`cone0=126 tx=9 rst:c=0`、bin md5 未变、git 干净。
