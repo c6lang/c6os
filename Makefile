@@ -4704,3 +4704,24 @@ wasm-pages: $(WASM_LOAD_BUILD)/c6os.wasm
 .PHONY: check-wasm-pages
 check-wasm-pages: wasm-pages
 	$(WASM_NODE) tools/wasm-browser/check-pages.mjs
+
+# ---- B5：收尾门禁：仓库 secret 扫描 + 浏览器线一键全量验收 -------------------
+# check-wasm-secrets 只扫描工作树（跳过 .git/、build/、web/dist/、
+# node_modules/、符号链接与二进制文件），匹配 oc_sk_* / UYA_AGENT_API_KEY=*
+# / Bearer * 三种真实 key 形态；文档/测试中显式标注的假样例不算 secret。
+# 命中时逐条打印 path:line: 前 6 字符+长度（不打印完整 key）并以 1 退出；
+# 干净时末行固定为 PASS: no wasm secrets。可重复运行，不写入任何文件。
+.PHONY: check-wasm-secrets
+check-wasm-secrets:
+	$(WASM_NODE) tools/wasm-browser/scan-secrets.mjs
+
+# check-wasm-browser-all 按 core → load → relay → offline → hi → tui → pages
+# 的顺序依次依赖七个已有目标，任一失败 make 立即停止。hi/tui/pages 需要出网：
+# 环境不可达时各子目标自行打印 `SKIP: no egress (...)` 并 0 退出（跳过原因见
+# 对应子目标输出），整链仍视为通过；全部走完时末行固定为
+# PASS: wasm browser all。
+.PHONY: check-wasm-browser-all
+check-wasm-browser-all: check-wasm-core check-wasm-load check-relay \
+	check-wasm-browser-offline check-wasm-browser-hi \
+	check-wasm-browser-tui check-wasm-pages
+	@echo "PASS: wasm browser all"
