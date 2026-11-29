@@ -13362,3 +13362,20 @@ IRAM 溢出 76 字节），把前 8 个帧头打到 UART：
    逐条对比 IDF 与 c6LOS 的 `phy_wifi_enable_set` 内部写序列。
 
 **任何进一步的寄存器微调都没有依据，不应再试。**
+
+### §2790 第268-269轮：RTC/OPTIONS0 在 PHY 标定前对齐也否证
+
+- 发现 IDF 真板 `0x60008000 (OPTIONS0)=0x1C008080`，c6LOS 是
+  `0x7F83FA8F`。端口里有 `s3_rtc_pre_set()` 专门在
+  `register_chipv7_phy()` **之前**写 IDF 值，开关名是 **`S3_RTC_PRE`**
+  （不是 `S3_RTC_PRE_SET`，第一次试错开关名，已纠正）。
+- 打开 `S3_RTC_PRE` 后 UART 实测 `OPTIONS0=1c008080`（多数相位），
+  说明写入确实生效且在标定前。
+- 但混杂回调 `[pmisc]` 仍 **0 行**、`assoc=0`。固件本体正常
+  （`[cca]`/`[promisc]`/`[swp]` 各 52 行，`ev=79e0` 非 0）。
+  ⇒ RTC/晶振 OPTIONS0 不是根因，改动已撤销。
+
+**至此 IDF 与 c6LOS 在以下层面已全部对齐**：校准数据（逐字节）、
+cal_mode(0)、`phy_wifi_enable_set(1)`、MAC/RX 全部寄存器、
+RX 环 12 描述符闭环、`OPTIONS0`/时钟/RST 预置、混杂模式+回调注册。
+**仍然空口零帧。** 剩余差异只能在闭源 `libphy` 的动态行为里。

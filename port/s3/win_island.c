@@ -774,6 +774,7 @@ int s3_win_phy_enable(void)
             /* PARTIAL(0)：让库使用已存的校准数据，而不是重新校准。 */
             rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, 0);
             s3_ets_printf("[phy] IDF-CAL inject, PARTIAL rc=%d\n", rc);
+            /* §2790 打印实际使用的 cal_mode，确认没有再被 mode=2 覆盖 */
         }
 #else
         rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
