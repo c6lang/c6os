@@ -14645,3 +14645,28 @@ xphyQueue@0x3fcef904 = 0x3fcc80cc (队列句柄非0)
 （保留 ppq=6 ioctl 空指针保护）。验证 `lmacTxDone`/ppTask 是否恢复。
 注意 `ppRxPkt` 计数可能因 libpp 内直调绕过 --wrap 仍为 0，以
 `wdevProcessRxSucDataAll`/PP 队列 consume 为准。
+
+### §2876 第273轮实验：pp_post 放行 ppq=23/25 触发早期冻结
+
+按 §2875 把 `__wrap_pp_post` 的 `if (data==0) return 0` 收窄为
+`if (data==0 && ppq!=23 && ppq!=25) return 0`（放行 RX/TX 完成信号）。
+实测：日志从基线 1756 行骤降到 **267 行**，系统早期冻结，
+`ev` 从基线 `0x...` 变成 `0x79e0`（MAC 事件被处理了——行为明显变化，
+印证 sub-19 根因正确），但 `tx=2`（比基线 9 低）、无 assoc/GOT_IP、
+`rst:0xc=0`（冻结而非崩溃）。
+
+⇒ 说明 ROM 的 `pp_post(25/23, 0)` 中 `data=0` 不是"空消息"而是
+**约定的信号值**，但 ppTask 侧 `wdevProcessRxSucDataAll`/`lmacProcessTxComplete`
+需要配套的全局状态/缓冲已就绪；在无准备时放行会让库进入异常路径而冻结。
+简单放行无效且有害，已撤销改动、恢复基线（工作区干净、
+`cone0=126 tx=9 rst:c=0 scan1=17`）。
+
+### §2877 第273轮最终状态
+
+**根因已清晰**（两条独立断链）：
+1. `S3_PP_PUMP` 未启用 → ppTask 入口未记录 → ppTask 主循环从未被手动泵（§2872）。
+2. `__wrap_pp_post` 吞掉 ROM 的 RX/TX 完成信号 ppq=23/25（§2874，sub-19 SOLVED）。
+两者都在 windowed ABI + 闭源库交互的深层，简单放开均触发冻结/崩溃。
+
+**目标仍未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
+`goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
