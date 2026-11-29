@@ -13463,3 +13463,27 @@ a1=0x8bd945d0  windowbase=9(非4倍数!)  windowstart=0xaaaa
 **用 GDB 在 `_vec_default` 设置硬件断点，抓第一次异常的 `exccause`/
 `depc`/调用栈并定位第一个非法写 windowbase 的地方**，而不是继续
 PHY/寄存器实验。若无法在剩余轮次解决，应如实报告目标未达成。
+
+### §2799-§2800 第270轮：GDB 硬件断点抓到异常栈，但仍无法定点修复
+
+在 `_vec_default` 设硬件断点，抓到一次完整命中：
+```
+pc=0x4037a1c6  exccause=29(StoreProhibited)  depc=0x403783fb(_win_unf4+0x1b)
+#1 0x4200c136   #2 port_cur_ctx   #3 s3_timer_irq   #4 _vec_level1
+```
+`port_cur_ctx` 在 `0x4037939b` `call8 port_core_id`，异常 PC 落在
+`_win_unf4` ⇒ 窗口展开失败。试着在 `port_cur_ctx()` 里直接取
+`g_s3_cur[0]`（跳过 `port_core_id` 调用），**重启仍 52 次** ⇒ 否证并撤销
+（栈回溯里的 `port_cur_ctx` 可能只是异常后不可靠的回溯假象）。
+
+### §2801 阶段结论（务必交接）
+
+- **确认的直接原因**：55 秒内 52 次 `RTC_SW_CPU_RST`，系统从未稳定运行
+  超过 1 秒 ⇒ 之前 269 轮所有 RF/寄存器/描述符结论都建立在重启噪声上，
+  不能作为"RF 死了"的证据。
+- **异常源**：windowed ABI 与闭源库任务/定时器中断交互的深层问题，
+  崩溃现场多变（`exccause` 29/0、`depc` `403783fb`/`420130af`、
+  `windowbase` 9/0xc），至少两个候选单点（PRID 读取、DMA 踢活、
+  `port_cur_ctx` 调用）均已否证。
+- **目标状态**：c6LOS 仍未达成 `GOT_IP` + `status=200` + `<title>腾讯网</title>`。
+  但 **IDF 参考固件同板稳定成功**（本轮已复现），证明硬件/AP/凭据完全正常。
