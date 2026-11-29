@@ -144,6 +144,31 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         }
         return (i64)c6_wasm_socket_recv(fd, (u32)a1, len, (i32)a3);
     }
+    /* dup(2)：wasm 的 fd 表由宿主导入持有，fd 编号在 guest 关闭自己的副本后
+     * 仍然有效。直接把同一个编号交回去，足以覆盖 dup+close 的常见用法（node
+     * P5 宿主也是如此）；若要真正复制，需要新增一个宿主导入。 */
+    if (nr == (i64)WASM_LX_SYS_dup) {
+        if (fd_kind((i32)a0) == FD_FREE) {
+            return (i64)(-WASM_EBADF);
+        }
+        return (i64)(i32)a0;
+    }
+    /* fcntl(2)：agent 的 socket 层只用到非阻塞开关。浏览器里的 socket 本来就是
+     * 非阻塞的，所以 F_SETFL 直接成功，F_GETFL 返回普通读写标志位即可。 */
+    if (nr == (i64)WASM_LX_SYS_fcntl) {
+        i32 fd = (i32)a0;
+        i32 cmd = (i32)a1;
+        if (fd_kind(fd) == FD_FREE) {
+            return (i64)(-WASM_EBADF);
+        }
+        if (cmd == WASM_F_GETFL) {
+            return (i64)WASM_O_RDWR;
+        }
+        if (cmd == WASM_F_SETFL) {
+            return 0;
+        }
+        return (i64)(-WASM_EINVAL);
+    }
     if (nr == (i64)WASM_LX_SYS_openat) {
         i32 dirfd = (i32)a0;
         i32 n = 0;

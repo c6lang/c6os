@@ -197,6 +197,8 @@
     worker.onmessageerror = function () {
       if (!finished) fail('worker message could not be deserialized');
     };
+    // B0 is the offline compatibility mode of the same shared host worker.
+    worker.postMessage({ type: 'b2-config', config: { mode: 'b0' } });
   }
 
   function attach(msg) {

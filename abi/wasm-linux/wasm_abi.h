@@ -22,6 +22,7 @@
 #define LX_SYS_poll             7
 #define LX_SYS_lseek            8
 #define LX_SYS_brk             12
+#define LX_SYS_dup             32
 #define LX_SYS_nanosleep       35
 #define LX_SYS_getpid          39
 #define LX_SYS_socket          41
@@ -32,6 +33,7 @@
 #define LX_SYS_recvfrom        47
 #define LX_SYS_getsockopt      55
 #define LX_SYS_exit            60
+#define LX_SYS_fcntl           72
 #define LX_SYS_getcwd          79
 #define LX_SYS_gettimeofday    96
 #define LX_SYS_openat         257
@@ -45,6 +47,7 @@
 #define WASM_LX_SYS_poll          LX_SYS_poll
 #define WASM_LX_SYS_lseek         LX_SYS_lseek
 #define WASM_LX_SYS_brk           LX_SYS_brk
+#define WASM_LX_SYS_dup           LX_SYS_dup
 #define WASM_LX_SYS_nanosleep     LX_SYS_nanosleep
 #define WASM_LX_SYS_getpid        LX_SYS_getpid
 #define WASM_LX_SYS_socket        LX_SYS_socket
@@ -55,6 +58,7 @@
 #define WASM_LX_SYS_recvfrom      LX_SYS_recvfrom
 #define WASM_LX_SYS_getsockopt    LX_SYS_getsockopt
 #define WASM_LX_SYS_exit          LX_SYS_exit
+#define WASM_LX_SYS_fcntl         LX_SYS_fcntl
 #define WASM_LX_SYS_getcwd        LX_SYS_getcwd
 #define WASM_LX_SYS_gettimeofday  LX_SYS_gettimeofday
 #define WASM_LX_SYS_openat        LX_SYS_openat
@@ -99,6 +103,9 @@
 #define WASM_O_CREAT     0x40
 #define WASM_O_TRUNC     0x200
 #define WASM_O_APPEND    0x400
+#define WASM_O_NONBLOCK  0x800
+#define WASM_F_GETFL     3
+#define WASM_F_SETFL     4
 #define WASM_SEEK_SET     0
 #define WASM_SEEK_CUR     1
 #define WASM_SEEK_END     2

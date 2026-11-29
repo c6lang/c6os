@@ -4648,3 +4648,16 @@ check-wasm-uya-live: $(WASM_LOAD_BUILD)/c6os.wasm
 .PHONY: check-relay
 check-relay:
 	$(WASM_NODE) tools/ws-relay/check.mjs
+
+# ---- B2：真实 uya-agent.wasm 在浏览器里跑通一次真实 `hi` -----------------
+# 页面 web/index-hi.html → web/host-worker.js（c6os + 真实 agent，Atomics.wait）
+# → 嵌套 web/net-worker.js（WebSocket↔TCP relay + 浏览器侧 DoH）。
+# API 配置由 tools/wasm-browser/check-hi.mjs 在运行时 source
+# ~/opencode-suppurt.conf 并经 CDP 注入页面；不落盘、不打印、不入库。
+# 真实 agent.wasm 约为 17 MB，默认来自 build/wasm-probe/uya-full/；
+# 若缺失先执行：bash tools/wasm-probe/uya-full/run.sh
+# 外部不可达时末行为 `SKIP: no egress (...)`（exit 0）；成功末行为 B2-OK。
+# TIMEOUT 可用 B2_TIMEOUT_MS 调大（17 MB 编译 + 实例化不是瞬时的）。
+.PHONY: check-wasm-browser-hi
+check-wasm-browser-hi: $(WASM_LOAD_BUILD)/c6os.wasm
+	$(WASM_NODE) tools/wasm-browser/check-hi.mjs

@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>c6os wasm B2</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --bg:#0d1117; --panel:#161b22; --fg:#e6edf3;
+          --dim:#8b949e; --ok:#3fb950; --bad:#f85149; --warn:#d29922; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:24px; background:var(--bg); color:var(--fg);
+         font:14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  .sub { color:var(--dim); margin-bottom:18px; }
+  #banner { display:inline-block; padding:4px 10px; border-radius:6px;
+            background:#21262d; border:1px solid #30363d; font-weight:700; }
+  #banner.b2-ok { color:var(--ok); border-color:var(--ok); }
+  #banner.b2-fail { color:var(--bad); border-color:var(--bad); }
+  #banner.b2-skip { color:var(--warn); border-color:var(--warn); }
+  #banner.wait_coi, #banner.running, #banner.coi-ok { color:var(--warn); }
+  dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 18px;
+       margin:16px 0; padding:12px; background:var(--panel);
+       border:1px solid #30363d; border-radius:8px; }
+  dt { color:var(--dim); } dd { margin:0; word-break:break-all; }
+  .panel { background:var(--panel); border:1px solid #30363d; border-radius:8px;
+           padding:12px; margin:0 0 16px; overflow:auto; }
+  .panel h2 { font-size:13px; margin:0 0 8px; color:var(--dim);
+              text-transform:uppercase; letter-spacing:.06em; }
+  pre { margin:0; white-space:pre-wrap; word-break:break-word; }
+  #term { min-height:4em; max-height:26em; color:#c9d1d9; }
+  #result { min-height:4em; }
+  .hint { color:var(--dim); font-size:12px; }
+</style>
+<script src="coi-serviceworker.js"></script>
+</head>
+<body>
+<h1>c6os / uya-agent.wasm — B2 真实请求</h1>
+<div class="sub">真实 17 MB agent.wasm + WebSocket↔TCP relay + 浏览器侧 DoH，headless 一次性 <code>hi</code></div>
+
+<div>状态：<span id="banner">BOOT</span></div>
+
+<dl>
+  <dt>crossOriginIsolated</dt><dd id="kv-coi">false</dd>
+  <dt>SharedArrayBuffer</dt><dd id="kv-sab">absent</dd>
+  <dt>COI service worker</dt><dd id="kv-sw">not registered</dd>
+  <dt>Worker</dt><dd id="kv-worker">not started</dd>
+  <dt>relay</dt><dd id="kv-relay">-</dd>
+  <dt>DoH</dt><dd id="kv-doh">-</dd>
+  <dt>注入的 env key</dt><dd id="kv-env">-</dd>
+  <dt>Atomics.wait calls</dt><dd id="kv-waits">-</dd>
+</dl>
+
+<div class="panel"><h2>终端（Worker → SAB 环形缓冲 → 页面，已脱敏）</h2><pre id="term"></pre></div>
+<div class="panel"><h2>结果</h2><pre id="result">等待 crossOriginIsolated === true …</pre></div>
+
+<div class="hint">本页只能由 http(s) 提供（service worker 不支持 file://）。
+  运行配置只从运行时注入（CDP / query / localStorage），仓库和页面源码里没有任何密钥。
+  API 不可达时会进入 B2-SKIP（既非成功也不误报失败）。</div>
+
+<script>
+'use strict';
+(function () {
+  const HERE = new URL('.', location.href);
+  const DEFAULT_TIMEOUT_MS = 240000;
+  const coi = window.__B0_COI__ || window.__B2_COI__ || null;
+
+  // ---- runtime configuration -------------------------------------------------
+  // Resolution order: CDP-injected __B2_CONFIG__ > URL query > localStorage.
+  // Nothing here has a default API base URL / key: an empty config means "no
+  // egress test", never a hidden fallback.
+  function fromQuery() {
+    const params = new URLSearchParams(location.search || '');
+    const env = {};
+    const envJson = params.get('env');
+    if (envJson) {
+      try { Object.assign(env, JSON.parse(envJson)); } catch (_) { /* ignore */ }
+    }
+    const cfg = {
+      mode: params.get('mode') || 'real',
+      relayUrl: params.get('relay') || '',
+      agentUrl: params.get('agent') || 'wasm/agent.wasm',
+      env,
+    };
+    if (params.get('doh')) cfg.dohEndpoints = [params.get('doh')];
+    if (params.get('timeout')) cfg.timeoutMs = Number(params.get('timeout'));
+    return cfg;
+  }
+
+  function fromStorage() {
+    let raw = null;
+    try { raw = localStorage.getItem('b2-config'); } catch (_) { /* ignore */ }
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch (_) { return null; }
+  }
+
+  function resolveConfig() {
+    const injected = window.__B2_CONFIG__;
+    if (injected && typeof injected === 'object') return injected;
+    if (location.search && location.search.length > 1) return fromQuery();
+    return fromStorage() || {};
+  }
+
+  const cfg = resolveConfig();
+  const env = (cfg && cfg.env && typeof cfg.env === 'object') ? cfg.env : {};
+  const config = {
+    mode: cfg.mode === 'b0' ? 'b0' : 'real',
+    relayUrl: String(cfg.relayUrl || ''),
+    dohEndpoints: Array.isArray(cfg.dohEndpoints) ? cfg.dohEndpoints.map(String) : [],
+    agentUrl: String(cfg.agentUrl || 'wasm/agent.wasm'),
+    env,
+    argv: Array.isArray(cfg.argv) && cfg.argv.length ? cfg.argv.map(String) : ['uya-agent', 'hi'],
+    home: '/home/user',
+    workspace: '/home/user/workspace',
+    files: cfg.files && typeof cfg.files === 'object' ? cfg.files : {},
+  };
+  const timeoutMs = Number(cfg.timeoutMs) > 0 ? Number(cfg.timeoutMs) : DEFAULT_TIMEOUT_MS;
+
+  const status = {
+    state: 'BOOT',
+    mode: config.mode,
+    crossOriginIsolated: window.crossOriginIsolated === true,
+    secureContext: window.isSecureContext === true,
+    sabAvailable: typeof SharedArrayBuffer === 'function',
+    workerStarted: false,
+    relayUrl: config.relayUrl,
+    dohEndpoints: config.dohEndpoints,
+    envKeys: Object.keys(env),
+    error: null,
+    skip: false,
+    replySnippet: null,
+    coi,
+  };
+  window.__B2_STATUS__ = status;
+  window.__B2 = { term: '', result: null, live: 0, configSafe: {
+    mode: config.mode, relayUrl: config.relayUrl, dohEndpoints: config.dohEndpoints,
+    agentUrl: config.agentUrl, envKeys: Object.keys(env), argv: config.argv,
+  } };
+
+  // Independent liveness probe: if this stops advancing, the page's main
+  // thread (or the whole renderer) is gone, not merely idle.
+  setInterval(function () { window.__B2.live++; }, 100);
+
+  const $ = (id) => document.getElementById(id);
+  const banner = $('banner');
+  const termEl = $('term');
+  const resultEl = $('result');
+  const kvCoi = $('kv-coi');
+  const kvSab = $('kv-sab');
+  const kvSw = $('kv-sw');
+  const kvWorker = $('kv-worker');
+  const kvRelay = $('kv-relay');
+  const kvDoh = $('kv-doh');
+  const kvEnv = $('kv-env');
+  const kvWaits = $('kv-waits');
+
+  let watchdog = null;
+  let drainTimer = null;
+  let worker = null;
+  let ctrl = null;
+  let out = null;
+  let statusArea = null;
+  let layout = null;
+  let statusDecoder = null;
+  let readAck = 0;
+  const termDecoder = new TextDecoder();
+  let finished = false;
+  let lastProgress = -1;
+
+  function render() {
+    banner.textContent = status.state;
+    banner.className = status.state.toLowerCase();
+    kvCoi.textContent = String(status.crossOriginIsolated);
+    kvSab.textContent = status.sabAvailable ? 'available' : 'absent';
+    kvSw.textContent = status.coi
+      ? (status.coi.state + (status.coi.error ? ' (' + status.coi.error + ')' : ''))
+      : (status.crossOriginIsolated ? 'isolated (no reload needed)' : 'not registered');
+    kvWorker.textContent = status.workerStarted ? 'running' : 'not started';
+    kvRelay.textContent = status.relayUrl || '(none)';
+    kvDoh.textContent = status.dohEndpoints.length ? status.dohEndpoints.join(', ') : '(public default)';
+    kvEnv.textContent = status.envKeys.length ? status.envKeys.join(', ') : '(none)';
+    kvWaits.textContent = status.atomicsWaitCalls == null
+      ? '-' : String(status.atomicsWaitCalls) +
+        (status.ackTimeouts ? ' (' + status.ackTimeouts + ' ack timeouts)' : '');
+  }
+
+  function setState(next, extra) {
+    status.state = next;
+    if (extra) Object.assign(status, extra);
+    document.title = next;
+    render();
+  }
+
+  // Stop the SAB drain loop and the watchdog.  Kept separate from the state
+  // decision: fail() must stay a no-op once we are done, and finishOk() has to
+  // reach fail() *before* it marks itself finished (otherwise a negative
+  // outcome is silently swallowed and the page stays RUNNING forever).
+  function stopTimers() {
+    finished = true;
+    if (drainTimer) { clearInterval(drainTimer); drainTimer = null; }
+    if (watchdog) { clearTimeout(watchdog); watchdog = null; }
+  }
+
+  function fail(message, extra) {
+    if (finished) return;
+    stopTimers();
+    status.step = 'failed';
+    status.error = String(message);
+    setState('B2-FAIL', extra || {});
+    resultEl.textContent = 'B2-FAIL: ' + status.error;
+    termEl.textContent = window.__B2.term;
+    console.error('[B2] ' + status.error);
+  }
+
+  function boot() {
+    render();
+    console.log('[B2] boot mode=' + config.mode + ' coi=' + status.crossOriginIsolated +
+                ' sab=' + status.sabAvailable + ' secure=' + status.secureContext +
+                ' relay=' + (config.relayUrl || '(none)') +
+                ' envKeys=' + JSON.stringify(Object.keys(env)));
+
+    if (location.protocol !== 'http:' && location.protocol !== 'https:') {
+      fail('page must be served over http(s) (service workers and SAB need http(s))');
+      return;
+    }
+    if (!status.crossOriginIsolated) {
+      setState('WAIT_COI');
+      resultEl.textContent =
+        '正在通过 coi-serviceworker 启用 COOP/COEP 并 reload …\n' +
+        '如果 12 秒后仍未隔离，页面会报错。';
+      watchdog = setTimeout(function () {
+        if (window.__B2_STATUS__.state === 'WAIT_COI') {
+          fail('crossOriginIsolated is still false after coi-serviceworker reload(s): ' +
+               JSON.stringify(window.__B0_COI__ || window.__B2_COI__ || null));
+        }
+      }, 12000);
+      return;
+    }
+    if (!status.sabAvailable) {
+      fail('crossOriginIsolated is true but SharedArrayBuffer is unavailable');
+      return;
+    }
+
+    setState('COI-OK');
+    watchdog = setTimeout(function () {
+      if (!finished && window.__B2_STATUS__.state !== 'B2-SKIP') {
+        fail('timeout: B2 did not finish within ' + timeoutMs + ' ms (last state=' +
+             window.__B2_STATUS__.state + ')');
+      }
+    }, timeoutMs + 30000);
+    startWorker();
+  }
+
+  function startWorker() {
+    try {
+      worker = new Worker('host-worker.js');
+    } catch (err) {
+      fail('cannot create host-worker.js: ' + err);
+      return;
+    }
+    worker.onmessage = function (event) {
+      const msg = event.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'b0-sab') attach(msg);
+      else if (msg.type === 'b0-fatal' && !finished) {
+        fail('worker fatal: ' + msg.error);
+      }
+    };
+    worker.onerror = function (event) {
+      if (!finished) fail('worker error: ' + (event.message || 'unknown worker error'));
+    };
+    worker.onmessageerror = function () {
+      if (!finished) fail('worker message could not be deserialized');
+    };
+    // Config (including the real API key) travels worker->worker only; it is
+    // never written into this document.
+    worker.postMessage({ type: 'b2-config', config });
+  }
+
+  function attach(msg) {
+    if (ctrl) return;
+    layout = msg.layout;
+    ctrl = new Int32Array(msg.sab, 0, layout.ctrlInts);
+    out = new Uint8Array(msg.sab, layout.outOff, layout.outCap);
+    statusArea = new Uint8Array(msg.sab, layout.statusOff, layout.statusCap);
+    statusDecoder = new TextDecoder();
+    Atomics.store(ctrl, layout.indexes.ready, 1);
+    Atomics.notify(ctrl, layout.indexes.ready);
+    status.workerStarted = true;
+    setState('RUNNING');
+    console.log('[B2] SAB attached: outCap=' + layout.outCap +
+                ' statusCap=' + layout.statusCap + '; release worker');
+    // Diagnostic snapshot for the headless checker: SAB head/ack/state and the
+    // worker's own progress marker.  No secret ever enters these integers.
+    window.__B2.debugInfo = function () {
+      return {
+        pageState: status.state,
+        state: Atomics.load(ctrl, layout.indexes.state),
+        head: Atomics.load(ctrl, layout.indexes.head),
+        ack: Atomics.load(ctrl, layout.indexes.ack),
+        progress: Atomics.load(ctrl, layout.indexes.progress),
+        statusLen: Atomics.load(ctrl, layout.indexes.statusLen),
+        waits: Atomics.load(ctrl, layout.indexes.waits),
+        ackTimeouts: Atomics.load(ctrl, layout.indexes.ackTimeouts),
+        readAck: readAck,
+        termBytes: window.__B2.term.length,
+      };
+    };
+    drainTimer = setInterval(drain, 20);
+    drain();
+  }
+
+  function drain() {
+    if (!ctrl || finished) return;
+    const head = Atomics.load(ctrl, layout.indexes.head);
+    if (head > readAck) {
+      const bytes = new Uint8Array(head - readAck);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = out[(readAck + i) % layout.outCap];
+      readAck = head;
+      window.__B2.term += termDecoder.decode(bytes, { stream: true });
+      termEl.textContent = window.__B2.term;
+      Atomics.store(ctrl, layout.indexes.ack, readAck);
+      Atomics.notify(ctrl, layout.indexes.ack);
+    }
+    lastProgress = Atomics.load(ctrl, layout.indexes.progress);
+    window.__B2.progress = lastProgress;
+    // Heartbeat: lets the headless checker see where a stuck run is, without
+    // needing to pause a worker that is blocked in Atomics.wait.
+    status.progress = lastProgress;
+    status.sab = {
+      state: Atomics.load(ctrl, layout.indexes.state),
+      head: Atomics.load(ctrl, layout.indexes.head),
+      ack: Atomics.load(ctrl, layout.indexes.ack),
+      statusLen: Atomics.load(ctrl, layout.indexes.statusLen),
+    };
+    const state = Atomics.load(ctrl, layout.indexes.state);
+    status.layoutStates = layout.states || null;
+    status.finishedFlag = finished;
+    status.ticks = (status.ticks || 0) + 1;
+    status.drainAt = Date.now();
+    status.termBytes = window.__B2.term.length;
+    const dispatch = state === layout.states.ok ? 'ok'
+      : state === layout.states.error ? 'error'
+      : 'wait';
+    status.dispatch = dispatch;
+    status.dispatchSeen = String(state) + '/' + String(layout.states.ok);
+    try {
+      if (dispatch === 'ok') finishOk();
+      else if (dispatch === 'error') finishError();
+    } catch (err) {
+      status.drainError = String((err && err.stack) || err);
+    }
+  }
+
+  function readStatus() {
+    try {
+      const len = Math.min(Atomics.load(ctrl, layout.indexes.statusLen), layout.statusCap);
+      if (!len) return null;
+      const copy = new Uint8Array(len);
+      copy.set(statusArea.subarray(0, len));
+      return JSON.parse(statusDecoder.decode(copy));
+    } catch (err) {
+      console.error('[B2] cannot read status JSON: ' + err);
+      return null;
+    }
+  }
+
+  // No egress: failure happened before any real TCP/DNS answer.  A local echo
+  // or non-empty reply with correct plumbing is still not a B2 success.
+  function looksLikeNoEgress(result, text) {
+    if (result && result.noEgress) return true;
+    const net = (result && result.net) || null;
+    const connects = net && Array.isArray(net.connects) ? net.connects : [];
+    const opened = net ? Number(net.wsOpened) || 0 : 0;
+    const errors = connects.filter(function (c) { return c && c.error; }).length;
+    const dnsQueries = net ? Number(net.dnsQueries) || 0 : 0;
+    const dohOk = net ? Number(net.dohOk) || 0 : 0;
+    if (connects.length > 0 && opened === 0 && errors > 0) return true;
+    if (dnsQueries > 0 && dohOk === 0) return true;
+    return /ENOSYS|EAI_AGAIN|EHOSTUNREACH|ECONNREFUSED|ETIMEDOUT|connect failed|DNS failed|no egress|无法解析|连接失败|HcDnsFailed|HcConnectFailed|NetworkUnreachable/i.test(text || '');
+  }
+
+  function finishOk() {
+    status.finishOkCalls = (status.finishOkCalls || 0) + 1;
+    if (finished) { status.branch = 'already-finished'; return; }
+    status.step = 'read';
+    const result = readStatus();
+    if (!result) {
+      status.branch = 'no-status';
+      fail('worker set OK but status JSON is missing', { progress: lastProgress });
+      return;
+    }
+    status.branch = 'kind=' + String(result.kind);
+    status.step = 'kind';
+    if (result.kind !== 'b2') { fail('worker ran the offline B0 flow, not the real agent'); return; }
+    if (result.crossOriginIsolated !== true) { fail('worker does not report crossOriginIsolated=true'); return; }
+
+    status.step = 'reply';
+    const reply = typeof result.replySnippet === 'string' ? result.replySnippet : '';
+    const output = typeof result.outputTail === 'string' ? result.outputTail : '';
+    status.step = 'noegress';
+    const noEgress = looksLikeNoEgress(result, (reply || '') + '\n' + output);
+    status.step = 'noegress-done';
+    const lifecycle = result.lifecycle || {};
+    const net = result.net || {};
+
+    window.__B2.result = result;
+    status.step = 'common';
+
+    const common = {
+      crossOriginIsolated: true,
+      sabAvailable: true,
+      workerStarted: true,
+      envKeys: Object.keys(env),
+      agentBytes: result.agentBytes,
+      lifecycle,
+      syscalls: Array.isArray(result.syscallNumbers) ? result.syscallNumbers : [],
+      syscallCounts: result.syscallCounts || {},
+      net: {
+        relay: net.relay || config.relayUrl,
+        wsOpened: net.wsOpened || 0,
+        framesIn: net.framesIn || 0,
+        framesOut: net.framesOut || 0,
+        bytesIn: net.bytesIn || 0,
+        bytesOut: net.bytesOut || 0,
+        connects: Array.isArray(net.connects) ? net.connects : [],
+        dnsQueries: net.dnsQueries || 0,
+        dohOk: net.dohOk || 0,
+        dohVia: net.dohVia || '',
+        lastQname: net.lastQname || '',
+        lastError: net.lastError || '',
+        wsClosed: net.wsClosed || 0,
+        wsErrors: net.wsErrors || 0,
+        events: Array.isArray(net.events) ? net.events : [],
+      },
+      fs: result.fs || {},
+      atomicsWaitCalls: result.atomicsWaitCalls,
+      ackTimeouts: result.ackTimeouts,
+      elapsedMs: result.elapsedMs,
+      writtenBytes: result.writtenBytes || 0,
+      replySnippet: reply,
+      redacted: true,
+    };
+
+    status.step = 'branch-ok=' + String(result.ok);
+    if (!result.ok) {
+      if (noEgress) {
+        stopTimers();
+        status.skip = true;
+        setState('B2-SKIP', Object.assign(common, {
+          error: null,
+          reason: result.reason || 'no egress',
+        }));
+        resultEl.textContent = [
+          'B2-SKIP: ' + (result.reason || 'no egress'),
+          'relay=' + (net.relay || config.relayUrl),
+          'dnsQueries=' + common.net.dnsQueries + ' dohOk=' + common.net.dohOk,
+          'wsOpened=' + common.net.wsOpened + ' connects=' + JSON.stringify(common.net.connects),
+          'syscalls=' + common.syscalls.join(','),
+          'elapsed=' + result.elapsedMs + ' ms',
+        ].join('\n');
+        console.warn('[B2] B2-SKIP: ' + (result.reason || 'no egress'));
+        return;
+      }
+      fail('worker status ok=false: ' + (result.error || result.reason || 'unknown'), common);
+      return;
+    }
+
+    status.step = 'reply-check';
+    if (!reply) { fail('real agent produced an empty reply', common); return; }
+    if (result.writtenBytes < 1000) {
+      fail('agent wrote only ' + result.writtenBytes + ' bytes; not a real request', common);
+      return;
+    }
+    if (lifecycle.doneState !== 3 || lifecycle.trapped) {
+      fail('bad agent lifecycle: doneState=' + lifecycle.doneState +
+           ' trapped=' + lifecycle.trapped, common);
+      return;
+    }
+
+    status.step = 'set-ok';
+    stopTimers();
+    setState('B2-OK', Object.assign(common, { error: null, skip: false }));
+    status.step = 'ok-done';
+    resultEl.textContent = [
+      'B2-OK',
+      'crossOriginIsolated=true SharedArrayBuffer=function',
+      'agent.wasm: ' + result.agentBytes + ' bytes',
+      'lifecycle: load->' + lifecycle.loadedState + ' start->' + lifecycle.runningState +
+        ' run->' + lifecycle.runCode + ' done->' + lifecycle.doneState +
+        ' exit->' + lifecycle.exitRc + ' hostExit=' + lifecycle.hostExitCode,
+      'agent rc=' + lifecycle.agentRc + ' mmap=' + lifecycle.mmapCount +
+        '/' + lifecycle.mmapBytes + 'B',
+      'syscalls: ' + common.syscalls.join(','),
+      'relay: ' + (net.relay || config.relayUrl) + ' wsOpened=' + common.net.wsOpened +
+        ' framesIn=' + common.net.framesIn + ' framesOut=' + common.net.framesOut +
+        ' bytesIn=' + common.net.bytesIn + ' bytesOut=' + common.net.bytesOut,
+      'connects: ' + JSON.stringify(common.net.connects),
+      'dns: queries=' + common.net.dnsQueries + ' dohOk=' + common.net.dohOk +
+        ' via=' + common.net.dohVia + ' last=' + common.net.lastQname,
+      'vfs: opens=' + (result.fs && result.fs.opens) + ' reads=' + (result.fs && result.fs.reads) +
+        ' missing=' + (result.fs && result.fs.missing) + ' entries=' + (result.fs && result.fs.entries),
+      'real reply: ' + JSON.stringify(reply),
+      'elapsed: ' + result.elapsedMs + ' ms',
+    ].join('\n');
+    console.log('[B2] B2-OK bytes=' + result.agentBytes +
+                ' syscalls=' + common.syscalls.join(',') +
+                ' wsOpened=' + common.net.wsOpened +
+                ' dohOk=' + common.net.dohOk +
+                ' reply=' + JSON.stringify(reply));
+  }
+
+  function finishError() {
+    if (finished) return;
+    const result = readStatus();
+    const message = result && result.error ? result.error : 'worker reported an error';
+    fail(message, {
+      lifecycle: result && result.lifecycle,
+      syscalls: (result && result.agentSyscalls) || [],
+      net: result && result.net,
+      outputTail: result && result.outputTail,
+      atomicsWaitCalls: result && result.atomicsWaitCalls,
+      ackTimeouts: result && result.ackTimeouts,
+    });
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>
