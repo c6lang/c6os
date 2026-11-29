@@ -341,6 +341,37 @@ u32 s3_win_scan_dram(u32 start, u32 end, u32 *out, u32 max)
  */
 static void s3_win_phy_clock_enable(void);
 
+#ifdef S3_MAC_IN_PHY
+/* §2587 **把 MAC 写进硬件寄存器 0x60033000/04**（体量放 flash，IRAM 余量≈0）。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_mac_hw_set(void)
+{
+    *(volatile u32 *)(void *)0x60033000u = 0xECA28DCCu;
+    *(volatile u32 *)(void *)0x60033004u = 0x0000C499u;
+}
+#endif
+
+#ifdef S3_SNAP_PHY
+/* §2586 ★★★★★ **在 `register_chipv7_phy()` 返回点做寄存器快照。**
+ *
+ * 与 IDF 侧插桩（子 agent 4，`tools/ref/idf_https/main/https.c`，
+ * 锚点 = STA_START 入口、`esp_wifi_connect()` 之前）对齐，
+ * 用来做**同锚点差分**（此前所有"跨相位快照"都导致过误判）。
+ *
+ * 19 项：0x60026000..0x60026020（9）、0x60033000..0x60033020（9）、
+ * 外加 0x6002600C 已在其中。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_snap_phy(void)
+{
+    extern volatile u32 g_s3_snap_a[9], g_s3_snap_b[9];
+    volatile u32 *a = (volatile u32 *)(void *)0x60026000u;
+    volatile u32 *b = (volatile u32 *)(void *)0x60033000u;
+    u32 i;
+    for (i = 0u; i < 9u; i++) { g_s3_snap_a[i] = a[i]; }
+    for (i = 0u; i < 9u; i++) { g_s3_snap_b[i] = b[i]; }
+}
+#endif
+
 #ifdef S3_PHY_RST_TIMING
 /* §2573 IDF `phy_module_disable()`：PHY 初始化完成后重新 assert BT 复位位。 */
 __attribute__((section(".flash.text"), noinline))
@@ -566,7 +597,22 @@ int s3_win_phy_enable(void)
                (unsigned)*(volatile u32 *)0x60008094u,
                (unsigned)*(volatile u32 *)0x60026014u,
                (unsigned)*(volatile u32 *)0x60026018u);
+#ifdef S3_MAC_IN_PHY
+    /* §2587 ★★★★★★★ **在 PHY 初始化之前把 MAC 写进硬件寄存器。**
+     *
+     * 同锚点差分（IDF 侧插桩 vs c6LOS 侧快照，锚点都是 PHY 初始化返回那一刻）：
+     *   IDF : 0x60033000 = 0xECA28DCC, 0x60033004 = 0x0000C499
+     *   我们: 0x60033000 = 0x00000000, 0x60033004 = 0x00000000
+     *
+     * **IDF 在校准时 MAC 寄存器里已有 MAC 地址，我们是 0。**
+     * 而 PHY 的校准结构体里 MAC 就在 offset 4 —— 校准期间硬件寄存器为 0，
+     * 很可能让 RF 校准结果无效。
+     * 端口原来是在周期扫描里才写（太晚）。 */
+    { extern void s3_mac_hw_set(void); s3_mac_hw_set(); }
+#endif
+#ifndef S3_QUIET_PHY
     s3_ets_printf("[phy] calling register_chipv7_phy(mode=%d)\n", (int)S3_PHY_CAL_MODE);
+#endif
     /* ④ 主入口（IDF 的 esp_phy_load_cal_and_init 里就直接是这一句；
      *    register_chipv7_phy_init_param() 只在 esp32c2 的 ROM ld 里出现过，
      *    IDF 的 S3 流程从不调它，我们也不调 —— 少一个"自己发明的调用"。 */
@@ -589,6 +635,9 @@ int s3_win_phy_enable(void)
         /* §2573 IDF 在 PHY 初始化**之后**由 phy_module_disable() 重新 assert。
          * 体量放 flash（IRAM 余量≈0）。 */
         { extern void s3_phy_rst_restore(void); s3_phy_rst_restore(); }
+#endif
+#ifdef S3_SNAP_PHY
+        { extern void s3_snap_phy(void); s3_snap_phy(); }
 #endif
         if (rc == 0) {
             s_phy_calibrated = 1u;

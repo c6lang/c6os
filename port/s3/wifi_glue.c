@@ -2716,6 +2716,8 @@ volatile u32 g_s3_tp_val      = 0xFFFFFFFFu; /* §2556: get 读回的功率值 *
 volatile u32 g_s3_rssi_c1     = 0u;          /* §2583: ch1 的 RSSI */
 volatile u32 g_s3_rssi_c6     = 0u;          /* §2583: ch6 的 RSSI */
 volatile u32 g_s3_rssi_c13    = 0u;          /* §2583: ch13 的 RSSI */
+volatile u32 g_s3_snap_a[9]   = {0u,0u,0u,0u,0u,0u,0u,0u,0u}; /* §2586: SYSCON 快照 */
+volatile u32 g_s3_snap_b[9]   = {0u,0u,0u,0u,0u,0u,0u,0u,0u}; /* §2586: WiFi MAC 快照 */
 volatile u32 g_s3_pa_probe    = 0u;          /* §2556: PA 使能相关探针 */
 
 __attribute__((section(".flash.text")))
@@ -6061,6 +6063,20 @@ void s3_hw_start_once(void)
          * 缺了它们，帧能一路走到 `hal_mac_tx_set_ppdu`，但空口上发不出去，
          * 表现就是"帧完美、入了队列、AP 从不回应"（§2166-§2169）。 */
         *(volatile u32 *)(void *)0x600330d8u |= 0x220u;
+#endif
+#ifdef S3_MAC_IDF
+    /* §2585 ★★★★★★★ **按 IDF 同锚点快照写 MAC 地址寄存器。**
+     *
+     * IDF 参考固件在「PHY 已开、尚未关联」那一刻（子 agent 插桩实测）：
+     *   0x60033000 = 0xECA28DCC
+     *   0x60033004 = 0x0000C499        ⇒ MAC = CC:8D:A2:EC:99:C4（本机）
+     *
+     * 而 c6LOS 同一时刻这两处是 **0**。
+     *
+     * 注意：端口以前的 `S3_MAC_ALIGN` 写的是 `...C5`（库的口径），
+     * 而 IDF 写的是 `...C4` —— **差一位，这就是那次实验无效的原因**。 */
+    *(volatile u32 *)(void *)0x60033000u = 0xECA28DCCu;
+    *(volatile u32 *)(void *)0x60033004u = 0x0000C499u;
 #endif
 #ifdef S3_MAC_ALIGN
         /* §2128 ★★★★★ **硬件 MAC 对齐到库认为的 STA 地址。**
