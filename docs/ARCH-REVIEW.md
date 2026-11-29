@@ -13758,3 +13758,28 @@ body，`<title>` 看不到。但**只有在关联打通、HTTPS 真正返回后�
 并透传返回值。发 AUTH 的前置条件全在库内部 `esp_wifi_connect_internal`，
 不在端口层。供 sub-6：关联失败的根因需从库内部 FSM（BSS 链表 + 凭据 +
 `cnx_connect_next_ap`）查，而非端口 connect 调用本身。
+
+### §2818-§2819 第271轮子代理 sub-6 关联攻坚（PARTIAL，改动已撤销）
+
+sub-6 按反汇编校正了 `S3_RX_FEED` 的 eb/wrapper 布局：
+- `sta_recv_mgmt`@0x4205038c：frame = `*(eb+4)+4` → 帧体从 wrapper+24 起
+- `ni` 从已否证的 RTC 96字节 bss 记录改为库真正 vap `*(g_ic+16)`
+  （依据 `ieee80211_mlme_connect_bss`@0x42050eb4）
+
+**实测**：`sta_recv_mgmt`/`auth`/`assoc`/`GOT_IP`/`status=200` 全 0，
+`scan_get_ap_num=1`×17，`rst:0xc`=0（无回归，系统稳定 1958 行）。
+
+**关键结论**：
+1. 喂帧分支**一次都没命中**——扫描器里 `addr1==本机MAC` 且
+   `f0∈{0xB0,0x00,0x10}` 的候选帧为 0；RX 环里只有**广播信标**
+   （`g_rx_grab[7]` 判据）。即硬件确实收到帧（信标），只是没进库。
+2. **直接喂广播信标会触发 `rst:0xc`**，已回退 ⇒ 怀疑
+   `ni+152=2` / `ni+228=bss` 两个写是崩溃源。sub-6 保留的改动里
+   恰好含这两个写（潜在定时炸弹），**监督者已撤销，恢复干净基线**。
+
+**最有希望的下一步**（sub-6 建议 + 监督者判断）：
+在 flash 侧放宽 `S3_RX_FEED` 帧筛选，对通过严格结构校验
+（f0=0x80、f1=0、addr3==dc:d8:7c:5a:7a:46、长度合法）的**广播信标**
+构造**只读副本**喂库，**不要写 ni+152/ni+228**，先只验证
+`sta_recv_mgmt>0`；随后把 `wifi_glue.c:8581` 的 `if (r != 0 || num == 0)`
+改为优先读 flash 侧已写入的 `g_s3_scan_ar`/`g_s3_scan_rc`。
