@@ -13723,3 +13723,21 @@ l32r a2, 0x60033C3C ; memw ; l32i.n a2,a2,0 ; retw.n  → return *(u32*)0x60033C
 而在 `wDev_ProcessFiq` 内部的**分派**：RX 帧没走到 `sta_recv_mgmt`。
 供 sub-6 聚焦：查 `wDev_ProcessFiq` 在拿到非零事件后，
 `lmacProcessRxSucData` 是否被调用、RX 描述符里的帧是否被识别为管理帧。
+
+### §2815 wDev_ProcessFiq 分派路径反汇编（第271轮，供 sub-6）
+
+`wDev_ProcessFiq`@0x42025b8c 关键指令：
+```
+42025ba2 bnez a10, +0x20     ← hal_mac_is_dma_enable() 返回0则不跳(已知)
+42025ba7 call8 hal_mac_interrupt_get_event  → a10 = 0x60033C3C = 0x01004020(非0)
+42025baf call8 hal_pwr_interrupt_get_event
+42025bb7 beqz a8, 0x42025c28 ← 两个事件都为0才早退；非0则继续分派
+42025bbf call8 hal_mac_interrupt_clr_event   (清 0x60033C40)
+42025bf5 callx8 __wrap_pp_post
+42025c04 callx8 lmacProcessRxSucData (0x4000537c) ← RX帧处理入口
+42025c0d callx8 lmacPostTxComplete
+```
+⇒ 分派路径完整，`lmacProcessRxSucData` 会被调用。问题定位到
+**`lmacProcessRxSucData` 内部**：它没把 RX 描述符里的帧识别/送进
+`sta_recv_mgmt`。建议 sub-6 反汇编 `lmacProcessRxSucData`@0x4000537c
+（ROM 地址），看它如何读 RX 环、什么条件下调用 `sta_recv_mgmt`。
