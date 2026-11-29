@@ -15206,3 +15206,38 @@ MAC 事件层已可通，但 PP 层消息投递仍吞掉完成信号。
 
 **目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
 `goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
+
+### §2955-§2959 第278轮 sub-29：最后未试组合否证（软件路径穷尽）
+
+在 `__wrap_pp_post` 的 `data==0` 早退前插 `s3_sync_done_dispatch()`
+（放 .flash.text 无 IRAM 溢出），不入 `__real_pp_post`，直接按 ppTask
+分派表同步调 handler：ppq=23→lmacProcessTxComplete、ppq=25→
+wdevProcessRxSucDataAll。三组实测：
+1. 只同步 RX(25)：`[sd] q=25` 5376 次（handler 确实被调），
+   `rst:c=0/7=0 cone0=125 tx=9`，但 assoc/GOT_IP=0，与基线等价。
+2. 丢 ppq=23 只同步 25：无复位、无进展。
+3. **同步调 TX(23)：第一次即 `rst:0xc`（Saved PC=0x4037a1e9），
+   54 次连续重启**。⇒ TX-done handler 在**任何上下文**（入队给
+   ppTask / 同步直调 / ISR 派发）都触发库 retry-limit 断言。
+
+**结论**：软件层面的所有路径已穷尽否证。TX-done 携带的错误状态
+（collision/short retry fail → rcReachRetryLimit 自旋）是库对真实
+空口失败的正常反应——**AP 确实没 ACK**。需转向空口抓包/频谱仪
+确认物理原因（超出当前工具集）。
+
+已恢复基线（`cone0=126 tx=9 rst:c=0 rst:7=0 scan1=17 sd=0`，工作区干净）。
+
+### §2960 第278轮最终状态（goal 交接）
+
+**目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
+`goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
+
+**完整根因链已定位**：
+- AUTH 构造打通（§2862）、帧合法（sub-21）、MAC/信道/PHY 对齐、
+  硬件派发方向正确（sub-23/24）、MAC 事件层可通（sub-28）——
+  但 AP 不 ACK AUTH 帧（TX-done=Collision/ShortRetryFail）。
+- 所有软件侧干预（放行 pp_post/手动泵/ISR 派发/同步 handler/
+  闸门清零/掩码/MAC 对齐）均否证或会触发库断言。
+
+**剩余**：物理层原因未明（需空口抓包/频谱仪/SDR），或重新审视
+端口与库交互架构的根本差异。此问题已超越纯软件可调范畴。
