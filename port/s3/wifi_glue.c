@@ -4571,13 +4571,34 @@ void s3_rx_rearm(void)
                 static u32 s_slot;
                 u32 i;
                 g_s3_rxa[3] = g_s3_rxa[3] + 1u;
+                /* §2757 ★ **UART 直打**：GDB 读被地址漂移反复坑过，
+                 * 打印不受影响。只打前 4 帧，避免刷屏干扰时序。 */
+                if (g_s3_rxa[3] <= 4u) {
+                    extern int s3_ets_printf(const char *, ...);
+                    s3_ets_printf("[rxd] n=%u ctrl=%08x buf=%08x nex=%08x dl=%u "
+                                  "b=%02x %02x %02x %02x %02x %02x %02x %02x "
+                                  "%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                                  g_s3_rxa[3], c, (u32)buf, nx, len,
+                                  b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],
+                                  b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]);
+                }
                 /* §2751 ★ **连续 8 帧各存一个槽位**：不能只看首帧。
                  * 槽 = 24 字节，长度另存 g_s3_pll（本构建未启用）。
                  * 目的：判断"偏移 16..22 七个 0x00 + 0x80"是否在所有帧上稳定。 */
                 if (s_slot < 8u) {
                     u32 base = s_slot * 24u;
                     for (i = 0u; i < 24u; i++) { o[base + i] = b[i]; }
-                    if (s_slot < 10u) { g_s3_pll[0][s_slot] = len; }
+                    if (s_slot < 8u) {
+                        u32 z0 = 1u, i2;
+                        g_s3_pll[0][s_slot] = len;
+                        for (i2 = 16u; i2 <= 22u; i2++) {
+                            if (b[i2] != 0u) { z0 = 0u; }
+                        }
+                        g_s3_pll[1][s_slot] = ((((u32)b[15]) & 0xFFu) << 24)
+                                            | ((((u32)b[23]) & 0xFFu) << 16)
+                                            | ((((u32)b[0]) & 0xFFu) << 8)
+                                            | z0;
+                    }
                 }
                 s_slot = s_slot + 1u;
                 g_s3_rxa[4] = s_slot;
