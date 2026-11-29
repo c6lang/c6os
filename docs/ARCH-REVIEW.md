@@ -14122,3 +14122,25 @@ cnx_connect_next_ap_timeout → ieee80211_timer_process(7,25,0)
 `ieee80211_timer_do_process` → handler `g_timer_info[25]`(0x4201a234)
 是否在 handoff 前 zalloc + memset BSS。在此之前任何 ppq=7 开启
 都会以 `rst:0xc` 换进展。
+
+### §2841 ★★★★★ 第272轮重大发现：现成的 BSSID 修复开关 S3_NODE_BSSID 从未启用
+
+仓库里**已有** `s3_node_fix_bssid()`（wifi_glue.c:3520），专门给
+`osi_wifi_zalloc` 出来的 24 字节对象 +4..9 写正确 BSSID
+`dc:d8:7c:5a:7a:46`，注释 §2485 明确说这是"ap found 打印全零 BSSID"的修复。
+调用点在 wifi_glue.c:3496，但**受 `#ifdef S3_NODE_BSSID` 控制**。
+
+**GDB/构建核对**：`/tmp/build-extra.sh` 里**没有 `-DS3_NODE_BSSID`**
+（`grep -c` = 0）⇒ 这个修复从未编进固件！
+
+这完美解释了 sub-11/sub-12 观察到的现象：
+- `[zalloc] -> 3fcc8db8` 出来的 24 字节对象 BSSID 全零
+- `ap found, mac=0:0:0:0:0:0`
+- handoff 播种 g_cnxMgr+0xf28 / profile+147 都无效——因为真正被读的
+  是这个 zalloc 对象 +4..9，而修复代码没编进去。
+
+**下一轮最高优先级实验（单变量，监督者建议）**：
+在 `/tmp/build-extra.sh` 的 EXTRA 里加 `-DS3_NODE_BSSID`，
+重新构建烧录，验证 `ap found` 的 BSSID 是否变成 dc:d8:7c:5a:7a:46。
+注意：这个开关会让所有 24 字节 zalloc 对象都被写 BSSID，可能有副作用，
+但与 ppq=7 分发（S3_TIMER_MSG_NO_DROP）组合前先单独验证它本身不引入 rst:0xc。
