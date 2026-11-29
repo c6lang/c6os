@@ -75,6 +75,18 @@
 - **无真文件系统**：会话/工作区用 OPFS 或 IndexedDB；`/etc/resolv.conf`、
   `/etc/hosts` 等用虚拟文件喂给 agent。
 
+## 3.9 验收结果（B0–B4，实测）
+
+| 目标 | 末行 | 证据 |
+|---|---|---|
+| `make check-wasm-browser-offline` | `B0-OK` | 无 COOP/COEP 的静态站，coi-serviceworker 补头后 `crossOriginIsolated=true`、SAB 可用、`Atomics.wait` 15 次 |
+| `make check-relay` | `relay-ok` | WS↔TCP echo、并发 Duplex、DoH 解析、经 relay 的 TLS CN=opencode.ai + HTTP 200 |
+| `make check-wasm-browser-hi` | `B2-OK` | 真实 agent 生命周期 + `SOCKET/CONNECT/SEND/RECV`，真实回复 `Hi! What can I help you with today?` |
+| `make check-wasm-browser-tui` | `B3-OK` | xterm 120×36 TUI 首帧、CDP 键盘输入 `hi`（inHead 0→3）、真实回复、截图 `build/wasm-browser/tui.png` |
+| `make check-wasm-pages` | `B4-OK` | `web/dist/` 在 `/c6os/` 子路径、无自定义头 Pages 语义下首跑弹设置面板、注入配置后 TUI + 真实回复、截图 `build/wasm-browser/pages.png`、secret 扫描干净 |
+
+使用/部署/安全/已知边界见 [wasm-browser.md](wasm-browser.md)。
+
 ## 4. 明确不做
 
 - 在页面里跑 fork/exec 子进程、PTY、bwrap 沙箱（浏览器没有进程）。
