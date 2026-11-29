@@ -656,6 +656,14 @@ int s3_win_phy_enable(void)
 #ifdef S3_SNAP_PHY
         { extern void s3_snap_phy(void); s3_snap_phy(); }
 #endif
+#ifdef S3_MAC_IN_PHY
+        /* §2596 ★★★★★ **PHY 初始化之后再写一次 MAC。**
+         * 真板实测：写在 `register_chipv7_phy()` **之前**的那次，
+         * 在启动 1 秒后读回已经是 0 —— 库在初始化过程中把它清掉了。
+         * 而 IDF 同锚点读到的 0x60033000/04 = 0xECA28DCC / 0x0000C499
+         * 一直保持。这里补一次"初始化之后"的写入。 */
+        { extern void s3_mac_hw_set(void); s3_mac_hw_set(); }
+#endif
         if (rc == 0) {
             s_phy_calibrated = 1u;
         }
