@@ -13982,3 +13982,26 @@ connect 被 early return 掉**。这就是"connect status 0->0 且从不发 AUTH
    `g_cnxMgr+0xf28` 与 profile BSSID 都正确，`ap found` 仍打垃圾
    BSSID 并崩溃——说明 handoff 读的是另一个 RC 表/偏移。
 3. 这两条是关联失败的最后卡点；稳定性与扫描（0→1）已解决。
+
+### §2832 ★★★★★ 第272轮：timer 被 arm 30 次但回调不触发（修正 sub-9 的假设）
+
+GDB 运行时读：
+```
+g_s3_ets_arm  @0x3fcc6d28 = 0x1e (30 次 arm 成功)
+g_s3_ets_armf @0x3fcc6d24 = 0    (无槽位失败)
+```
+`osi_timer_arm_ms`（wifi_glue.c:5495）确认 ms=0 已被处理：
+`ticks=(ms+9)/10; if(ticks==0) ticks=1;` — **不是 ms=0 被禁用的问题**。
+
+§1906 注释实证：`g_s3_diag[33]`（dispatch 调用）=169204 次，
+但真正触发回调只有 5 次，虚拟 tick 只走到 418（≈4秒）⇒ 库的定时器
+"迟到甚至永不触发"，**连接超时→发 auth 的异步链没机会跑**。
+
+**⇒ 修正 sub-9 的目标 1**：问题不在 `timer_arm`（已成功 30 次），
+而在 **`s3_ets_timer_dispatch` 的到期判据 / tick 推进**。
+`e->expire = s3_w2c_tick_get() + ticks`，若 `s3_w2c_tick_get()` 推进太慢
+或 expire 比较有问题，回调就永不触发。
+
+**下一轮方向**：查 `s3_ets_timer_dispatch` 实现（`grep -n s3_ets_timer_dispatch`），
+对比 `e->expire` 与当前 tick 的判断；确认 `s3_w2c_tick_get()` 是否
+按真实时间推进（§1906 已改成 ccount，但实测虚拟 tick 仍只到 418）。
