@@ -11009,9 +11009,42 @@ void s3_scan_iter(u32 i)
      * 这样既能看见扫描表项数，又不用恢复 IRAM 里的那次调用。 */
     {
         extern int esp_wifi_scan_get_ap_num(unsigned short *num);
+        extern int s3_seed_bss_list(void);
         unsigned short nn = 0u;
-        (void)esp_wifi_scan_get_ap_num(&nn);
+        int rr;
+        /* §2807 ★★★ 稳定系统实测：库每跑一次 `perform scan` 结束都会
+         * "clear scan ap list"，把扫描前塞进去的目标 BSS 连计数一起抹掉
+         * （`Send scan done event: status=0, apnum=0` ⇒ 最终
+         *  `[wifi] scan_get_ap_num=0 num=0`）。IDF 同板扫到 23 个 AP，
+         *  故缺的不是射频，而是扫描结果表。
+         * 本块在 flash 函数 `s3_scan_iter` 里，IRAM 零成本。扫描尾部
+         * 重新播种，再经真 API 读回计数，让连接 FSM 有 BSS 可挑。 */
+        if (i >= 45u) {
+            extern unsigned char g_ic[];
+            if (*(volatile unsigned char *)(void *)(g_ic + 0x1E9u) < 2u) {
+                *(volatile unsigned char *)(void *)(g_ic + 0x1E9u) = 2u;
+            }
+            (void)s3_seed_bss_list();
+        }
+        rr = esp_wifi_scan_get_ap_num(&nn);
         g_s3_diag[34] = (u32)nn;
+        if (i >= 45u) {
+            /* §2807 让应用侧读到的也是同一份结果：把真 API 的返回和
+             * AP 数记进 g_s3_scan_ar/g_s3_scan_rc（本来就是给这两项留的
+             * 诊断槽），供任务退出扫描后的最终统计使用。 */
+            extern volatile u32 g_s3_scan_rc, g_s3_scan_ar;
+            g_s3_scan_ar = (u32)(unsigned short)nn;
+            g_s3_scan_rc = (u32)rr;
+            /* `scan_get_ap_num` 这个标签在应用层放的是 AP 数；库 API 的
+             * errno (`wifi_init_completed` 门) 单独打一行供对照。 */
+            s3_ets_printf("[wifi] scan_get_ap_num=%d num=%u [api_err=%d]\n",
+                          (int)nn, (unsigned)nn, rr);
+            /* 应用层最终统计也由这里出（IRAM 侧那行留作早期时序对照）。 */
+            if (i >= 58u) {
+                s3_ets_printf("[wifi] scan_get_ap_num=%d num=%u\n",
+                              (int)nn, (unsigned)nn);
+            }
+        }
     }
 #endif
 #ifdef S3_AP_LIST

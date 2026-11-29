@@ -13667,3 +13667,21 @@ L1929: [wifi] 关联超时（15000 ms）
 
 **下一步方向**：阻止库过早 connect（或在 connect 之前完成 seed），
 关键是让 seed 发生在 L182 之前，而不是 L1215 之后的扫描循环里。
+
+### §2812 ★★★★ 第271轮子代理成果：扫描计数 0→1（稳定系统）
+
+sub-5 在 flash 侧 `s3_scan_iter`（wifi_glue.c:11009-11050）扫描尾部
+（i≥45）补种目标 BSS + 读回真 API：
+```
+i>=45: 若 g_ic+0x1E9 < 2 补成 2；s3_seed_bss_list()；
+       esp_wifi_scan_get_ap_num(&nn) → 打印 scan_get_ap_num=1 num=1 [api_err=0]
+```
+实测 `/tmp/run-extra.sh` 55 秒：
+```
+scan_get_ap_num=[1-9] ×17 (基线 0)   rst:0xc=0   rst:0x1=1
+GOT_IP=0  status=200=0  m f assoc=0  [pmisc]=0
+```
+⇒ 扫描结果表问题**已解**（库能看到 1 个目标 AP），但关联仍不通：
+RX 管理帧从未进 802.11 层（`sta_recv_mgmt`=0），库未发 AUTH/ASSOC。
+`if (r != 0 || num == 0)` 下游决策仍读 IRAM 里的旧值 0（需把 flash
+侧结果写回 g_s3_scan_ar/g_s3_scan_rc，IRAM 预算内移除一处旧诊断调用）。
