@@ -14573,3 +14573,23 @@ GDB 确认 `0x60035128=0x00000000`（清零生效），`0x60033C3C=0x01004020`�
 问题不在 `0x60035128` 的值本身（IDF 正常值也是 0x001FE000），
 而在更下游的分派/回调机制（sub-19 正在做纯静态逆向分析）。
 已恢复基线 build 脚本。
+
+### §2871 ppTask 保活机制交叉验证（第273轮，供 sub-19）
+
+`/tmp/build-extra.sh`：`S3_KEEP_PPTASK`=1、`S3_TICK_WAKE`=1 均已启用。
+但运行时 ppTask 仍停在 `wk=6`（日志 `[p2] st=1 wk=6 wo=0`）。
+
+代码注释（§2364, wifi_glue.c:1587）：`os_task_wake_first/ wake_all/
+os_task_resume` 全唤不醒 wait_kind=6 的 ppTask（即使 wait_obj 与 put 指针
+完全一致也返回 0），改成"永远等待→2 tick 超时"让它靠定时器醒来排空队列。
+§1876：ppTask 主循环 `403823b9: beqi a10,1` 检测 recv 返回值，
+非 1 就 `retw` 退出，整个库此后再无消息处理。
+
+⇒ **矛盾**：保活开关已开，但 ppTask 仍卡在 wk=6。可能：
+1. 2-tick 超时让 ppTask 醒来但 recv 返回 0 → 触发 §1876 退出条件；
+2. ppTask 已退出（`retw`），`wk=6` 是残留状态；
+3. 队列句柄 `xphyQueue` 仍为 NULL，即使 `s3_recv_fix_qh` 回退也拿不到消息。
+
+**建议 sub-19**：反汇编 ppTask 主循环 `0x403823b6` 附近，确认 `wk=6`
+时它是阻塞等待、已退出、还是空转；检查 `0x50000F40[0]`（body 进入次数）
+和 xphyQueue 句柄值。这可能是 MAC 事件 → PP 层断裂的真正根因。
