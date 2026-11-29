@@ -14443,3 +14443,32 @@ windowbase=0xb   ← 非4倍数
    用 GDB 读条件值。这是 AUTH 构造失败的直接卡点。
 2. 端口 `S3_AUTH_PUSH2` 的 `s3_call_win_a4` 崩溃需绕开
    （去 flag 可稳定但无 AUTH），最终要在不崩溃的前提下让库发 AUTH。
+
+### §2861 ★★★★★ 第272轮交叉验证：三个 eb 池修复开关都未启用（供 sub-17）
+
+`/tmp/build-extra.sh` 开关核对：
+```
+S3_EB_REBUILD:      1 (已启用)
+S3_EB_LIMIT_SWEEP:  1 (已启用)
+S3_PREP_DESC:       0 (未启用!)
+S3_DYNAMIC_TX:      0 (未启用!)
+S3_HEAP_SELFHEAL:   0 (未启用!)
+```
+代码注释明确指出这三个未启用的修复都是 AUTH 构造的前提：
+- §2261（`s3_prep_desc_cnt`，wifi_glue.c:6107）：`s3_prep_desc_cnt()` 把
+  描述符上限从库初始化的 **4** 改成 64，但"**全文件只有定义、没有调用点**"。
+  上限=4 ⇒ `esf_buf_alloc_dynamic` 第 5 次分配返回 NULL ⇒
+  `ic_ebuf_alloc` 恒失败 ⇒ `ieee80211_auth_construct` 打 `m f auth` 后放弃。
+  真板从最浅上下文调 `ic_ebuf_alloc(0,3,32)` 也返回 0，证明是池子真耗尽。
+- §2264：动态 TX 缓冲数 `g_wifi_menuconfig+4=8`，type3 池被耗尽且从不归还；
+  必须在 `esf_buf_setup()` **之前**改成 64。
+- §2060（堆自愈）：堆遍历在偏移 35168 处 magic 被踩坏成 0x10000，
+  导致后面 22KB 不可达、空闲恒 0，`[heap] 分配失败 n=132`，
+  `ic_ebuf_alloc`/`zalloc` 全返回 NULL。自愈逻辑已写但开关未启用。
+
+**建议 sub-17 优先验证**：
+1. 先启用 `S3_PREP_DESC`（若宏名不同，直接确保 `s3_prep_desc_cnt()`
+   在 `esf_buf_setup` 前被调用），验证 `ic_ebuf_alloc(0,3,32)` 是否不再返回 0。
+2. 再启用动态缓冲 8→64 的开关，验证 type3 池不再耗尽。
+3. 若堆遍历损坏仍存在，启用堆自愈。
+这三条都直接指向 `getmgtframe` 返回 NULL 的根因，比泛泛"扩容 eb 池"更精确。
