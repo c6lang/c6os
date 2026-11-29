@@ -2716,6 +2716,7 @@ volatile u32 g_s3_late_n      = 0u;         /* §2554: 来自 AP 的 AUTH 帧数
 volatile u32 g_s3_rxst[6];  /* §2698 */
 volatile u32 g_s3_xtal[4];  /* §2704 */
 volatile unsigned char g_s3_g2[64]; volatile u32 g_s3_g2len=0u, g_s3_g2n=0u, g_s3_g2ctrl=0u;  /* §2705 */
+volatile u32 g_s3_pll[2][10]; volatile u32 g_s3_pll_st=0u; volatile u32 g_s3_pll_bit7[3];  /* §2727/§2728 */
 volatile u32 g_s3_late_desc   = 0u;         /* §2554: 遍历到的描述符数 */
 volatile u32 g_s3_late_auth   = 0u;         /* §2554: 结构合法的 AUTH 应答数 */
 volatile u32 g_s3_late_head   = 0u;         /* §2554: 遍历时的链头 */
@@ -4442,6 +4443,70 @@ void s3_late_walk(void)
 
 void s3_wifi_isr_poll(void)
 {
+#ifdef S3_PLLCHK
+    {   /* §2727 ★★★★★★★★★★★★★★★★★★★★★★★★★★★ **RF PLL 到底有没有被编程？**
+         * 依据：RSSI -106~-119 = 噪底（IDF 同板 -52）⇒ 射频完全没收到信号；
+         * 而此前已发现 reg4/reg5 写不进去。若 RF PLL 的 I2C 写根本没生效，
+         * 本振就停在 boot 时的频率上 —— MAC 以为在 ch6，实际在别处 ⇒
+         * 能量检测能触发、解调出来的全是噪声。
+         * 方法：分别设 2412MHz 和 2462MHz，各 dump 一次 regi2c block1。 */
+        extern void phy_set_freq(unsigned int freq, int offset);
+        extern unsigned int rom_i2c_readReg(unsigned int block, unsigned int host_id, unsigned int reg);
+        extern volatile u32 g_s3_pll[2][10];
+        extern volatile u32 g_s3_pll_st;
+        extern void rom_i2c_writeReg(unsigned char, unsigned char, unsigned char, unsigned char);
+        static u32 s_pc;
+        s_pc = s_pc + 1u;
+        if ((s_pc & 0x1FFu) == 0x80u) {
+            u32 k;
+            phy_set_freq(2412u, 0);
+            for (k = 0u; k < 10u; k++) { g_s3_pll[0][k] = rom_i2c_readReg(0x63u, 0u, k); }
+            g_s3_pll_st = 1u;
+        }
+        /* §2729 ★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★
+         * **持续把 RF PLL 保持在 ch6 并补上 bit7。**
+         * 实测：`rom_i2c_writeReg(0x63,0,4, v|0x80)` 回读确实变成 0x91
+         * —— **与 IDF 的值完全一致**。§2630/§2631「写不动」的结论是错的。
+         * 此前只补一次，库下一次调 `phy_set_freq` 就把它清掉了。
+         * 改成每次泵都检查，同时把频率拉回热点所在的 2437MHz。 */
+        if ((s_pc & 0x3Fu) == 0u) {
+            extern volatile u32 g_s3_pll_bit7[3];
+            u32 v4;
+            phy_set_freq(2437u, 0);
+            v4 = rom_i2c_readReg(0x63u, 0u, 4u);
+            if ((v4 & 0x80u) == 0u) {
+                rom_i2c_writeReg(0x63u, 0u, 4u, (unsigned char)(v4 | 0x80u));
+                g_s3_pll_bit7[0] = v4;
+                g_s3_pll_bit7[1] = rom_i2c_readReg(0x63u, 0u, 4u);
+                g_s3_pll_bit7[2] = g_s3_pll_bit7[2] + 1u;
+            }
+            {   u32 v5 = rom_i2c_readReg(0x63u, 0u, 5u);
+                if ((v5 & 0x80u) == 0u) {
+                    rom_i2c_writeReg(0x63u, 0u, 5u, (unsigned char)(v5 | 0x80u));
+                }
+            }
+        }
+        if ((s_pc & 0x1FFu) == 0x180u) {
+            u32 k;
+            phy_set_freq(2437u, 0);
+            for (k = 0u; k < 10u; k++) { g_s3_pll[1][k] = rom_i2c_readReg(0x63u, 0u, k); }
+            /* §2728 ★★★★★ **给 reg4 补上 IDF 有而我们没有的 bit7(0x80)**：
+             * IDF reg4=0x91（bit7 置位），我们 2462MHz 时 reg4=0x11（无 bit7）。
+             * 该位很可能就是 RF PLL 的使能/锁定位 —— 缺了它本振锁不住，
+             * 于是 RSSI 只有噪底（-119），解调出来全是随机字节。 */
+            {   u32 v4 = rom_i2c_readReg(0x63u, 0u, 4u);
+                rom_i2c_writeReg(0x63u, 0u, 4u, (unsigned char)(v4 | 0x80u));
+                g_s3_pll_bit7[0] = v4;
+                g_s3_pll_bit7[1] = rom_i2c_readReg(0x63u, 0u, 4u);   /* 回读确认 */
+            }
+            {   u32 v5 = rom_i2c_readReg(0x63u, 0u, 5u);
+                rom_i2c_writeReg(0x63u, 0u, 5u, (unsigned char)(v5 | 0x80u));
+                g_s3_pll_bit7[2] = rom_i2c_readReg(0x63u, 0u, 5u);
+            }
+            g_s3_pll_st = 2u;
+        }
+    }
+#endif
 #ifdef S3_CLK_IDF
     /* §2639 ★★★★★★★★ **把 WiFi/PHY 时钟使能寄存器写成 IDF 的原值。**
      *
