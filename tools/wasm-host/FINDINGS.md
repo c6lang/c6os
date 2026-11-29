@@ -68,3 +68,62 @@ opencode.ai -> 104.18.11.66 (A via UDP 53 192.168.68.1, query=opencode.ai)
 3. 共享内存：本 shim 的 `setMemory/getMemory` 可对接同一块 `WebAssembly.Memory`；若 c6os 自行持有内存，则转发后无需再设置。
 4. 若最终 guest 自带 Uya 纯 C TLS，保留 `socket/connect/send/recv/poll/getsockopt` 即可，`SETTLS` 扩展仅用于本任务的最小 guest。
 5. 进程/PTY 类 syscall 仍退化；uya-agent 的 shell/MCP 工具需要 P2/P3 的 spawn 导入才能工作，不影响纯聊天路径。
+
+## 5. P5：真实 uya-agent.wasm 在 c6os 后端跑通 `hi`
+
+### 新增文件
+
+- `tools/wasm-host/run-agent.mjs`：加载 `build/wasm-load/c6os.wasm` 与
+  `build/wasm-probe/uya-full/agent.wasm`，用 `c6os_module_load/start/step/exit`
+  真实加载并执行 agent；缺失 agent wasm 时只读调用
+  `bash tools/wasm-probe/uya-full/run.sh` 生成。
+- `tools/wasm-host/run-agent.sh`：运行时 `source "$HOME/opencode-suppurt.conf"`
+  （不写入仓库、日志或回复），随后 `exec node run-agent.mjs`。
+- `Makefile` 新增 `check-wasm-uya-live`（依赖 `c6os.wasm`）。
+
+### 关键实现点
+
+- agent 的 `env.uya_wasm_syscall` 经 `makeImports` 的宿主桥转到
+  `c6.exports.lx_syscall_wasm`；所有跨 linear memory 的 I/O 缓冲区、
+  `timespec/timeval/pollfd/stat/sockaddr/路径` 在 c6 scratch 区复制。
+- P3 syscall 表未覆盖的 Linux 号在宿主桥补齐：`mmap(9)/mprotect(10)/munmap(11)`
+  用 bump allocator + `memory.grow(512)`；`getcwd(79)`、`open(2)/access(21)`、
+  `dup(32)`、`sigaltstack(83)`、`setsockopt(54)` 直接桥接。
+- agent 的 DNS 查询不带 EDNS0 OPT，本机 resolver 静默丢包；用独立 Worker 运行
+  本地 UDP-53 中继，把请求交给 P4a `dns.mjs`（带 OPT 的原始 UDP 53）后按
+  **非压缩 DNS answer name** 回包（agent 自带解析器对压缩指针处理有差异）。
+  中继必须在 Worker 中：主线程在 `Atomics.wait` 中无法处理 dgram 回调。
+- `net-worker.mjs` 的 `CMD.RECV` 在队列空时短暂等待（而不是立刻 `-EAGAIN`），
+  让 libuv 有机会刷新 UDP 发包；TCP `attach()` 清除前一次直连失败的 `s.err`，
+  避免 HTTP CONNECT 代理隧道建好后仍返回旧的 `ECONNREFUSED`。
+- `imports.mjs` 的 `SYS.RECV/RECVFROM` 以 `a[2]` 作为缓冲区长度（遵循 Linux
+  ABI），避免把 TLS 分片按 agent 请求的 5 字节读成整包造成越界写。
+- `x-opencode-session` 由 agent 自己生成，宿主未剥离；`UYA_AGENT_BASE_URL`
+  使用 `https://opencode.ai/zen/go/v1/` + `chat/completions`。
+- 回复提取优先取 handshake 之后的小块写入并拼接，日志/回复全程脱敏；
+  出口不可达时打印 `SKIP: no egress` 并以 0 退出。
+
+### 实测
+
+```
+$ make check-wasm-core && make check-wasm-load && bash tools/wasm-host/run.sh \
+  && make check-wasm-uya-live
+...
+PASS: wasm host net
+...
+module_step id=1 rc=0
+syscalls=GETTID:186,mmap:9,nr79:79,nr2:2,munmap:11,nr83:83[bridge],WRITE:1,nr21:21,GETTIMEOFDAY:96,nr32:32[bridge],CLOSE:3,SOCKET:41,CONNECT:42,SETSOCKOPT:54[bridge],SEND:44,RECV:45,nr72:72,READ:0
+reply snippet: Hi! Howcan I help you today?
+PASS: wasm uya-agent hi (reply: Hi! Howcan I help you today?)
+```
+
+回复为真实 LLM 输出（非 mock，非网关 echo）；秘钥、session、token 均未写入
+仓库、日志或回复。完整验收链退出码 0。
+
+### 仍需后续处理
+
+- agent 的 `open/read` 类文件桥仍有部分路径为 `ENOENT`（resolv.conf、TOFU 等），
+  聊天路径已通过 DNS 覆盖与默认配置绕过；完整文件语义需要 P3 扩展导入。
+- `sigaction`、PTY/TUI、子进程/工具调用仍为 stub，不影响纯 `hi` 路径。
+- 回复片段按 agent 分片输出拼接，词间空格偶有缺失（如 `Hi! Howcan ...`）；
+  不影响真实回复判定。

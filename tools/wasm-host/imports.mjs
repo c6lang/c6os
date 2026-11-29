@@ -337,7 +337,7 @@ export function makeImports(options = {}) {
       }
       case SYS.RECV: {
         const e = entry(n(a[0]), 'socket');
-        const r = rpc(CMD.RECV, [e.fd, Math.min(u32(a[1]), TARGET.CAP)]);
+        const r = rpc(CMD.RECV, [e.fd, Math.min(u32(a[2]), TARGET.CAP)]);
         if (r.ret > 0) put(a[1], r.buf.subarray(0, r.ret));
         return r.ret;
       }
@@ -350,7 +350,7 @@ export function makeImports(options = {}) {
       }
       case SYS.RECVFROM: {
         const e = entry(n(a[0]), 'socket');
-        const r = rpc(CMD.RECVFROM, [e.fd, Math.min(u32(a[1]), TARGET.CAP), n(a[5])]);
+        const r = rpc(CMD.RECVFROM, [e.fd, Math.min(u32(a[2]), TARGET.CAP), n(a[5])]);
         if (r.ret >= 0 && r.buf.length >= 4) {
           const port = r.buf.readUInt32BE(0);
           const end = r.buf.indexOf(0, 4);

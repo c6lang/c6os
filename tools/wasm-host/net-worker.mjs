@@ -159,6 +159,7 @@ async function connectProxy(proxy, host, port, wantTls, servername) {
   return { sock: secured, rest: header.rest };
 }
 function attach(s, sock, prefix) {
+  s.err = 0; // a failed direct attempt must not poison a successful proxy tunnel
   s.socket = sock;
   if (prefix && prefix.length) { try { sock.unshift(prefix); } catch { /* best effort */ } }
   sock.on('data', chunk => { s.rx.push(chunk); });
@@ -273,6 +274,13 @@ async function dispatch(cmd, a, req) {
     }
     case CMD.RECV: {
       const s = sockOf(a[0]);
+      // The agent's TLS reader treats EAGAIN as a fatal transport error, so
+      // wait briefly for the peer's flight instead of returning immediately.
+      // This also lets libuv flush UDP writes for guests that spin on recv().
+      const deadline = Date.now() + 5000;
+      while (!s.rx.length && !s.err && !s.eof && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
       const item = s.rx[0];
       if (item) {
         const data = Buffer.isBuffer(item) ? item : item.data;

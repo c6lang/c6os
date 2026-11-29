@@ -124,6 +124,25 @@ x-opencode-session 头由 uya-agent 自己生成，shim 不得剥掉。
 c6os.wasm 导出 `lx_syscall_wasm(nr,a1..a6)`，未提供时用 JS 默认实现（供 P4 独立验收）。
 P2 的 `abi/wasm-linux` 必须导出同名符号并沿用 Linux x86-64 号表与 `-errno` 约定。
 
+## 3.9 端到端验收结果（P5）
+
+`make check-wasm-core && make check-wasm-load && bash tools/wasm-host/run.sh &&
+make check-wasm-uya-live` 全绿；末行实测：
+
+```
+PASS: wasm uya-agent hi (reply: Hi! HowcanI help you today?I'm inchat mode, ...)
+```
+
+证据链：agent.wasm（17MB，全量 Uya C99→wasm32）经 `c6os_module_load/start/step/exit`
+在 c6os.wasm 里动态装载运行；agent 的 `env.uya_wasm_syscall` 转发到 c6os 导出的
+`lx_syscall_wasm`（跨线性内存拷贝）；c6os 的 `c6_wasm_fs_*/socket_*` 导入由
+`tools/wasm-host/imports.mjs` 接到宿主 DNS（UDP 53）/TLS/HTTP CONNECT(localhost:2334)。
+真实 `source ~/opencode-suppurt.conf` 后发往 `opencode.ai/zen/go/v1/chat/completions`，
+回复非 mock；API key/session/token 不入库、不入日志。
+
+已知边界（不阻塞 hi）：部分文件 syscall（resolv.conf/TOFU 等）仍 ENOENT；
+PTY/TUI、fork/exec 工具调用仍是 stub；回复分片拼接偶有空格缺失。
+
 ## 4. 明确不做
 
 - 在 c6os 内嵌 wasm 解释器/JIT（用户明确不要）。

@@ -4623,3 +4623,10 @@ $(WASM_LOAD_BUILD)/c6os.wasm: $(WASM_LOAD_LLS)
 .PHONY: check-wasm-load
 check-wasm-load: $(WASM_LOAD_BUILD)/c6os.wasm $(FAKE_AGENT_WASM)
 	$(WASM_NODE) tools/wasm-run/run-wasm-load.js $< $(FAKE_AGENT_WASM)
+
+# ---- P5：真实 uya-agent.wasm 在 c6os wasm 后端跑 `hi`（真实 LLM 回复） ----
+# 配置在 run-agent.sh 运行时 source ~/opencode-suppurt.conf，绝不入库；
+# 若 agent wasm 不存在，run-agent.mjs 只读复用 P1b 的构建脚本生成。
+.PHONY: check-wasm-uya-live
+check-wasm-uya-live: $(WASM_LOAD_BUILD)/c6os.wasm
+	@bash tools/wasm-host/run-agent.sh $<
