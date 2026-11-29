@@ -96,6 +96,26 @@
 - **网络**：宿主 socket 导入 demeanor 与 Linux errno 的映射要逐条核对；P4 用本地
   mock 网关验，再验真实 HTTPS。
 
+## 3.5 实测进展（P0/P1/P1b，均已单独提交）
+
+- **P0**：`bash tools/wasm-probe/c6/run.sh` → `wasm-c6-ok`。`c6 --emit-llvm → clang
+  --target=wasm32 → node` 可行；本机 `/home/winger/c6/tcc/c6` 已支持
+  `--target=wasm32-unknown-unknown`，为 P2 首选编译器。坑：x86-64 `module asm`、
+  `ptrtoint` 静态初始化器被拒、构造器仅在首次调用导出函数时执行、指针 32 位。
+- **P1**：`bash tools/wasm-probe/uya/run.sh` → `wasm-uya-syscall-ok`。最小 Uya 程序经
+  `--c99` → wasm32，`@syscall` 落成 `uya_syscallN`，经 `uya_windows_syscall` 导入
+  `env.uya_wasm_syscall(nr,a1..a6)` 到 JS，实测 nr=1/write 的 payload 正确。
+- **P1b**：`bash tools/wasm-probe/uya-full/run.sh` → `wasm-uya-full-ok`。
+  **全量 uya-agent（196 个 .uya，35MB 单 TU C）编成 17MB wasm**，node 实例化并跑到
+  首个 syscall（nr=186/gettid）。必须用 agent 自带 `/home/winger/uya-agent/uya/bin/uya`
+  启动器（系统 uya 的 stdlib 缺 `DnsWaitPump`）；生成 C 需后处理（fakeinc、移除 6 处
+  x86 内联汇编、`__builtin_return_address`）。
+
+**统一接口约定**：uya-agent.wasm 只导入 `env.uya_wasm_syscall(nr,a1..a6)->i64`；
+宿主 shim `tools/wasm-host/imports.mjs` 的 `makeImports({c6os})` 优先把它转发给
+c6os.wasm 导出 `lx_syscall_wasm(nr,a1..a6)`，未提供时用 JS 默认实现（供 P4 独立验收）。
+P2 的 `abi/wasm-linux` 必须导出同名符号并沿用 Linux x86-64 号表与 `-errno` 约定。
+
 ## 4. 明确不做
 
 - 在 c6os 内嵌 wasm 解释器/JIT（用户明确不要）。
