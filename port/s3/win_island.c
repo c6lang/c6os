@@ -401,9 +401,15 @@ __attribute__((section(".flash.text"), noinline))
 void s3_r2c_fix(void)
 {
     extern void rom_i2c_writeReg(unsigned char, unsigned char, unsigned char, unsigned char);
+    extern volatile u32 g_s3_r2c_wr[4];
+    extern unsigned char rom_i2c_readReg(unsigned char, unsigned char, unsigned char);
     rom_i2c_writeReg(0x63u, 0u, 3u, 0x31u);
     rom_i2c_writeReg(0x63u, 0u, 4u, 0x91u);
     rom_i2c_writeReg(0x63u, 0u, 5u, 0x11u);
+    g_s3_r2c_wr[0] = (u32)rom_i2c_readReg(0x63u, 0u, 3u);
+    g_s3_r2c_wr[1] = (u32)rom_i2c_readReg(0x63u, 0u, 4u);
+    g_s3_r2c_wr[2] = (u32)rom_i2c_readReg(0x63u, 0u, 5u);
+    g_s3_r2c_wr[3] = 0xA5A5A5A5u;   /* 标记：写入+回读确实执行过 */
 }
 #endif
 
@@ -443,9 +449,6 @@ void s3_snap_phy(void)
     u32 i;
     for (i = 0u; i < 9u; i++) { g_s3_snap_a[i] = a[i]; }
     for (i = 0u; i < 9u; i++) { g_s3_snap_b[i] = b[i]; }
-#ifdef S3_R2C_FIX
-    { extern void s3_r2c_fix(void); s3_r2c_fix(); }
-#endif
 #ifdef S3_REGI2C_SNAP
     { extern void s3_regi2c_snap(void); s3_regi2c_snap(); }
 #endif
@@ -695,6 +698,12 @@ int s3_win_phy_enable(void)
 #endif
 #ifdef S3_RTC98
     { extern void s3_rtc98_set(void); s3_rtc98_set(); }
+#endif
+#ifdef S3_R2C_FIX
+    /* §2622 ★★★★★★★★★ **在 PHY 初始化之前**写这 3 个模拟寄存器。
+     * 注意：这段**不能**放在 `#ifndef S3_QUIET_PHY` 里
+     * （S3_QUIET_PHY 开着时会被整段编译掉 —— 第一次就是这么失效的）。 */
+    { extern void s3_r2c_fix(void); s3_r2c_fix(); }
 #endif
 #ifndef S3_QUIET_PHY
     s3_ets_printf("[phy] calling register_chipv7_phy(mode=%d)\n", (int)S3_PHY_CAL_MODE);
