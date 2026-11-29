@@ -24,6 +24,63 @@
   const coi = window.__B0_COI__ || window.__B2_COI__ || window.__B3_COI__ || null;
   const DEFAULT_TIMEOUT_MS = 300000;
 
+  // GitHub Pages build (B4): the API/relay settings live only in this browser.
+  // The stored object never contains DOM/log/URL copies of the API key, and
+  // the key input is always rendered empty (a stored key is kept by idling the
+  // field).  Runtime harnesses may pre-seed the same key through CDP.
+  const PAGES_STORE_KEY = 'c6os.pages.config';
+  const LEGACY_STORE_KEY = 'b3-config';
+  const DEFAULT_AGENT = 'wasm/uya-agent.wasm';
+
+  function readStore(key) {
+    let raw = null;
+    try { raw = localStorage.getItem(key); } catch (_) { return null; }
+    if (!raw) return null;
+    try {
+      const value = JSON.parse(raw);
+      return value && typeof value === 'object' ? value : null;
+    } catch (_) { return null; }
+  }
+
+  function envFromPanel(panel) {
+    const out = {};
+    if (!panel || typeof panel !== 'object') return out;
+    const put = (key, value) => {
+      if (value === undefined || value === null) return;
+      const text = String(value).trim();
+      if (text) out[key] = text;
+    };
+    put('UYA_AGENT_BASE_URL', panel.baseUrl);
+    put('UYA_AGENT_API_KEY', panel.apiKey);
+    put('UYA_AGENT_MODEL', panel.model);
+    put('UYA_AGENT_API', panel.apiType);
+    put('UYA_AGENT_CONTEXT_WINDOW', panel.contextWindow);
+    put('UYA_AGENT_REASONING_EFFORT', panel.reasoningEffort);
+    put('UYA_AGENT_PROVIDER', panel.provider);
+    put('UYA_AGENT_TITLE', panel.title);
+    put('UYA_AGENT_WORKSPACE', panel.workspace);
+    put('UYA_AGENT_TUI', panel.tui);
+    return out;
+  }
+
+  // A stored panel object {relayUrl, baseUrl, model, apiKey, apiType, …} is
+  // converted to the internal shape; an already-internal object (env+) passes
+  // through so an injected harness/legacy value keeps working.
+  function configFromStore(stored) {
+    if (stored.env && typeof stored.env === 'object') return stored;
+    return {
+      mode: 'tui',
+      relayUrl: stored.relayUrl || '',
+      agentUrl: stored.agentUrl || DEFAULT_AGENT,
+      dohEndpoints: Array.isArray(stored.dohEndpoints) ? stored.dohEndpoints : [],
+      env: envFromPanel(stored),
+      argv: ['uya-agent', '--tui'],
+      cols: stored.cols,
+      rows: stored.rows,
+      timeoutMs: stored.timeoutMs,
+    };
+  }
+
   function fromQuery() {
     const params = new URLSearchParams(location.search || '');
     const env = {};
@@ -34,7 +91,7 @@
     const cfg = {
       mode: 'tui',
       relayUrl: params.get('relay') || '',
-      agentUrl: params.get('agent') || 'wasm/agent.wasm',
+      agentUrl: params.get('agent') || DEFAULT_AGENT,
       env,
     };
     if (params.get('doh')) cfg.dohEndpoints = [params.get('doh')];
@@ -46,27 +103,33 @@
     return cfg;
   }
 
-  function fromStorage() {
-    let raw = null;
-    try { raw = localStorage.getItem('b3-config'); } catch (_) { /* ignore */ }
-    if (!raw) return null;
-    try { return JSON.parse(raw); } catch (_) { return null; }
+  const injectedConfig = window.__B3_CONFIG__;
+  const injected = Boolean(injectedConfig && typeof injectedConfig === 'object');
+  const hasQuery = Boolean(location.search && location.search.length > 1);
+  let configSource = 'none';
+  let rawCfg = {};
+  if (injected) {
+    configSource = 'injected';
+    rawCfg = injectedConfig;
+  } else if (hasQuery) {
+    configSource = 'query';
+    rawCfg = fromQuery();
+  } else {
+    const stored = readStore(PAGES_STORE_KEY) || readStore(LEGACY_STORE_KEY);
+    if (stored) {
+      configSource = 'storage';
+      rawCfg = configFromStore(stored);
+    }
   }
 
-  function resolveConfig() {
-    const injected = window.__B3_CONFIG__;
-    if (injected && typeof injected === 'object') return injected;
-    if (location.search && location.search.length > 1) return fromQuery();
-    return fromStorage() || {};
-  }
-
-  const cfg = resolveConfig();
-  const env = (cfg && cfg.env && typeof cfg.env === 'object') ? cfg.env : {};
+  const cfg = rawCfg || {};
+  const env = Object.assign({}, envFromPanel(cfg),
+    (cfg.env && typeof cfg.env === 'object') ? cfg.env : {});
   const config = {
     mode: 'tui',
     relayUrl: String(cfg.relayUrl || ''),
     dohEndpoints: Array.isArray(cfg.dohEndpoints) ? cfg.dohEndpoints.map(String) : [],
-    agentUrl: String(cfg.agentUrl || 'wasm/agent.wasm'),
+    agentUrl: String(cfg.agentUrl || DEFAULT_AGENT),
     env,
     argv: Array.isArray(cfg.argv) && cfg.argv.length
       ? cfg.argv.map(String) : ['uya-agent', '--tui'],
@@ -77,6 +140,15 @@
     cols: Number(cfg.cols) > 0 ? Number(cfg.cols) : 0,
   };
   const timeoutMs = Number(cfg.timeoutMs) > 0 ? Number(cfg.timeoutMs) : DEFAULT_TIMEOUT_MS;
+  const configComplete = Boolean(
+    config.relayUrl.trim() &&
+    env.UYA_AGENT_BASE_URL &&
+    env.UYA_AGENT_API_KEY &&
+    env.UYA_AGENT_MODEL);
+  // Only the localStorage (Pages) path gates on the panel; an injected/query
+  // config always proceeds so the B3 harness and dev URLs keep their behavior
+  // (the worker itself reports SKIP when an injected config is incomplete).
+  const panelRequired = !injected && !hasQuery;
 
   const status = {
     state: 'BOOT',
@@ -88,6 +160,8 @@
     relayUrl: config.relayUrl,
     dohEndpoints: config.dohEndpoints,
     envKeys: Object.keys(env),
+    configSource,
+    configComplete,
     argv: config.argv,
     error: null,
     skip: false,
@@ -140,7 +214,122 @@
   // ---- config safety echo (no values, only key names) ----------------------
   console.log('[B3] boot relay=' + (config.relayUrl || '(none)') +
     ' envKeys=' + JSON.stringify(Object.keys(env)) +
+    ' source=' + configSource + ' complete=' + configComplete +
     ' argv=' + JSON.stringify(config.argv));
+
+  // ---- GitHub Pages settings panel (localStorage only) ---------------------
+  const settingsEl = $('settings');
+  const settingsForm = $('settings-form');
+  const settingsHint = $('settings-hint');
+  const openSettingsBtn = $('open-settings');
+
+  function field(id) { return $(id); }
+  function fieldValue(id) {
+    const el = field(id);
+    return el && el.value !== undefined ? el.value : '';
+  }
+  function fieldSet(id, value) {
+    const el = field(id);
+    if (el) el.value = value === undefined || value === null ? '' : String(value);
+  }
+
+  function prefillSettings() {
+    const stored = readStore(PAGES_STORE_KEY) || {};
+    const storedEnv = (stored.env && typeof stored.env === 'object') ? stored.env : {};
+    fieldSet('set-relay', stored.relayUrl || config.relayUrl || '');
+    fieldSet('set-base', stored.baseUrl || storedEnv.UYA_AGENT_BASE_URL ||
+      env.UYA_AGENT_BASE_URL || '');
+    fieldSet('set-model', stored.model || storedEnv.UYA_AGENT_MODEL ||
+      env.UYA_AGENT_MODEL || '');
+    fieldSet('set-api', stored.apiType || storedEnv.UYA_AGENT_API ||
+      env.UYA_AGENT_API || 'openai-completions');
+    // A stored key is never rendered into the DOM: the password input stays
+    // empty and an empty submit keeps the existing value.
+    const keyEl = field('set-key');
+    if (keyEl) {
+      keyEl.value = '';
+      const hasKey = Boolean(stored.apiKey || storedEnv.UYA_AGENT_API_KEY ||
+        env.UYA_AGENT_API_KEY);
+      keyEl.placeholder = hasKey ? '已保存（留空保持不变）' : '粘贴 API key';
+    }
+  }
+
+  function showSettings(message) {
+    if (!settingsEl) return;
+    prefillSettings();
+    if (settingsHint) settingsHint.textContent = message || '';
+    settingsEl.hidden = false;
+    const first = field('set-relay');
+    if (first) first.focus();
+  }
+
+  function hideSettings() {
+    if (settingsEl) settingsEl.hidden = true;
+  }
+
+  function panelFromForm() {
+    const previous = readStore(PAGES_STORE_KEY) || {};
+    const previousEnv = (previous.env && typeof previous.env === 'object')
+      ? previous.env : {};
+    const apiKey = fieldValue('set-key') || previous.apiKey ||
+      previousEnv.UYA_AGENT_API_KEY || '';
+    const panel = {
+      relayUrl: String(fieldValue('set-relay')).trim(),
+      baseUrl: String(fieldValue('set-base')).trim(),
+      model: String(fieldValue('set-model')).trim(),
+      apiKey: String(apiKey || ''),
+      apiType: String(fieldValue('set-api')).trim() || 'openai-completions',
+      agentUrl: previous.agentUrl || config.agentUrl || DEFAULT_AGENT,
+      dohEndpoints: Array.isArray(previous.dohEndpoints) ? previous.dohEndpoints : [],
+    };
+    const complete = Boolean(
+      panel.relayUrl && panel.baseUrl && panel.model && panel.apiKey);
+    return { panel, complete };
+  }
+
+  if (openSettingsBtn) {
+    openSettingsBtn.addEventListener('click', function () { showSettings(''); });
+  }
+
+  if (settingsForm) {
+    settingsForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      const { panel, complete } = panelFromForm();
+      if (!complete) {
+        if (settingsHint) {
+          settingsHint.textContent =
+            '请填写 Relay URL、Base URL、Model 和 API key（API 类型默认 openai-completions）。';
+        }
+        return;
+      }
+      try {
+        localStorage.setItem(PAGES_STORE_KEY, JSON.stringify(panel));
+      } catch (err) {
+        if (settingsHint) {
+          settingsHint.textContent = '浏览器禁止 localStorage，无法保存设置：' + err;
+        }
+        return;
+      }
+      // The secret lives in localStorage from here on; never leave a copy in
+      // the live DOM while the page reloads.
+      fieldSet('set-key', '');
+      hideSettings();
+      location.reload();
+    });
+  }
+
+  const clearSettingsBtn = $('set-clear');
+  if (clearSettingsBtn) {
+    clearSettingsBtn.addEventListener('click', function () {
+      try {
+        localStorage.removeItem(PAGES_STORE_KEY);
+        localStorage.removeItem(LEGACY_STORE_KEY);
+      } catch (_) { /* ignore */ }
+      fieldSet('set-key', '');
+      hideSettings();
+      location.reload();
+    });
+  }
 
   let worker = null;
   let ctrl = null;
@@ -291,6 +480,15 @@
       return;
     }
     setState('COI-OK');
+    if (panelRequired && !configComplete) {
+      // GitHub Pages first run: ask for relay/API settings *before* the wasm
+      // worker starts (a real request is impossible without them).
+      setState('CONFIG');
+      showSettings('首次使用：请填写 Relay URL、Base URL、Model、API key 后保存。' +
+        '设置只保存在本浏览器 localStorage，不会写入 URL / 日志 / 仓库。');
+      return;
+    }
+    hideSettings();
     startWorker();
   }
 

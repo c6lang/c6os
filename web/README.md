@@ -1,0 +1,160 @@
+# web/ — 浏览器 TUI agent 与 GitHub Pages 部署
+
+这个目录是 c6os wasm Linux ABI 后端的浏览器前端：真实 `uya-agent.wasm`
+（约 17 MB）在专用 Worker 里跑 `--tui`，xterm.js 负责终端渲染，键盘/终端
+字节通过 SharedArrayBuffer 与 Worker 往返。
+
+`make wasm-pages` 会把站点装配到 **`web/dist/`**（已由 `web/.gitignore` 排除，
+不要提交构建产物）：
+
+```text
+web/dist/
+  index.html                  TUI 页面（来源 web/index-tui.html）
+  tui.js                      xterm + SAB 页面侧逻辑
+  host-worker.js              c6os.wasm + uya-agent.wasm 执行体
+  net-worker.js               WebSocket relay + 浏览器 DoH（嵌套 Worker）
+  coi-serviceworker.js        补 COOP/COEP，启用 SharedArrayBuffer
+  vendor/xterm/{xterm.js,xterm.css,LICENSE,VERSION}
+  wasm/c6os.wasm              build/wasm-load/c6os.wasm
+  wasm/uya-agent.wasm         build/wasm-probe/uya-full/agent.wasm（只复制，不重编）
+  .nojekyll                   关闭 GitHub Pages 的 Jekyll 处理
+```
+
+所有页面内引用都是相对路径（`./tui.js`、`vendor/...`、`wasm/...`），页面和
+Service Worker 都能在项目页子路径 `https://<user>.github.io/<repo>/` 下工作，
+不依赖 `/wasm/` 之类的根路径 alias，也没有 CDN。
+
+## 构建
+
+```sh
+make wasm-pages
+```
+
+- 只复制 `build/wasm-load/c6os.wasm` 和 `build/wasm-probe/uya-full/agent.wasm`；
+  后者缺失时目标会先执行一次 `bash tools/wasm-probe/uya-full/run.sh`（只读复用
+  P1b 构建，不会每次重编 17 MB）。
+- 目标可重复执行，结果幂等（构建前清空 `web/dist/`）。
+- 页面源码里没有 API key；密钥只在浏览器运行时输入。
+
+本地验收（GitHub Pages 语义：无 COOP/COEP 自定义头、无根路径 alias、
+未知路径 404）：
+
+```sh
+make check-wasm-pages
+```
+
+它会用 `tools/wasm-browser/serve-pages.mjs` 在 `http://127.0.0.1:<port>/c6os/`
+提供 `web/dist/`，起本地 relay（出网默认经 `http://127.0.0.1:2334`，可用
+`RELAY_PROXY` 覆盖），source `~/opencode-suppurt.conf` 后经 CDP 把配置注入
+**localStorage**；验收首跑「缺配置先弹设置面板」、COI 生效、TUI 首帧、`hi` +
+回车后的真实回复（非 mock），截图 `build/wasm-browser/pages.png`，并扫描
+`web/dist/` 与页面源码无 API key 模式。成功末行是 `B4-OK`；外部不可达时打印
+`SKIP: no egress (...)` 并以 0 退出。
+
+手动本地预览：
+
+```sh
+make wasm-pages
+node tools/wasm-browser/serve-pages.mjs --port 8080
+# 打开 http://127.0.0.1:8080/c6os/
+```
+
+## 部署到 GitHub Pages
+
+GitHub Pages 只做静态托管：**页面可以放在 Pages，relay 必须单独部署**（见下节）。
+推荐用独立的 `gh-pages` 分支部署，避免把 17 MB 构建产物混进主分支历史。
+
+### 方式 A：gh-pages 分支（推荐）
+
+```sh
+make wasm-pages
+
+# 在仓库外准备一份只含静态页面的目录
+rm -rf /tmp/c6os-pages
+cp -a web/dist /tmp/c6os-pages
+cd /tmp/c6os-pages
+git init -q
+git add -A
+git commit -qm "deploy c6os wasm agent"
+git push -f git@github.com:<user>/<repo>.git HEAD:gh-pages
+```
+
+然后在仓库 **Settings → Pages**：
+
+- Source: **Deploy from a branch**
+- Branch: **gh-pages**，目录 **/ (root)**
+- 保存后访问 `https://<user>.github.io/<repo>/`
+
+`.nojekyll` 已经是 `web/dist/` 的一部分，部署时要一起推送；否则 Pages 会走
+Jekyll，可能忽略/改写文件。
+
+### 方式 B：main 分支的 `/docs`
+
+```sh
+make wasm-pages
+rm -rf docs-pages
+cp -a web/dist docs-pages   # 再按仓库约定把内容放到 main:/docs
+git add docs && git commit -m "deploy c6os wasm agent to Pages"
+git push
+```
+
+Settings → Pages → Source: Deploy from a branch → Branch: **main** / 目录
+**/docs**。
+
+注意：本仓库的 `docs/` 放着设计文档，**不要**直接把 `web/dist/` 覆盖上去；
+`/docs` 方式更适合独立部署仓库或专门放站点的分支。若必须在本仓库使用
+`main:/docs`，请先确认不会覆盖已有文档（例如改名/迁移后再启用 Pages）。
+
+### 为什么 relay 不能放在 Pages
+
+浏览器的页面没有裸 TCP/DNS 出口，而 uya-agent 自带 TLS、需要一条**字节流
+socket**。`net-worker.js` 因此通过 WebSocket 连接一个独立部署的
+**WebSocket ↔ TCP 中继**（`tools/ws-relay/relay-server.mjs`），协议见
+`tools/ws-relay/PROTOCOL.md`。GitHub Pages 只返回静态文件，不能运行这个进程，
+也不能设置 TCP 转发。
+
+- relay 部署在任意可出网的小主机 / Cloudflare Worker / Deno Deploy 上，
+  用 TLS 反代暴露成 `wss://relay.example.com`；HTTPS 页面只能用 `wss://`
+  （混合内容会被浏览器拦截）。
+- relay 只转发 TLS 密文，**不终止 TLS、看不到 API key 和请求明文**。
+- 在页面右上角 **设置** 里填 relay URL；本地验收用 `ws://127.0.0.1:8787`。
+- DNS 由浏览器用 DoH（`cloudflare-dns.com` / `1.1.1.1`，两者都带 CORS）解析，
+  不需要 relay 转发 UDP 53。
+
+### 子路径与跨源隔离（COI）
+
+- 站点在 `https://<user>.github.io/<repo>/` 这种**项目页子路径**下运行：
+  所有资源相对引用，Service Worker 用 `new URL('./', location.href)` 计算
+  scope（`/<repo>/`），不要加 `<base href="/">` 或硬编码 `/wasm/`。
+- GitHub Pages **不能**发送 `Cross-Origin-Opener-Policy` /
+  `Cross-Origin-Embedder-Policy`，而 `SharedArrayBuffer` 需要跨源隔离。
+  `coi-serviceworker.js` 先注册、由 SW 给同源响应补这两个头，然后整页
+  reload 一次；第二次加载 `crossOriginIsolated === true` 后才启动 wasm。
+  首次访问出现一次自动刷新是正常的。
+- 如果浏览器禁用 Service Worker、隐私模式或策略阻止注册，页面会停在
+  `WAIT_COI`/报错，不会假装成功。
+- 部署新版本后如果仍是旧页面，强刷一次或清除该站点的 Service Worker 缓存
+  （DevTools → Application → Service Workers → Update/Unregister）。
+- 未知文件返回 404 是 Pages 语义；不要依赖 relay 之外的服务器路由。
+
+## API key 与安全
+
+- 设置面板的 **Relay URL / Base URL / Model / API key / API 类型** 只写入当前
+  站点源的 `localStorage`（键名 `c6os.pages.config`）。
+- 页面不会把 key 写进 URL、console、DOM 文本或构建产物；已保存时密码输入框
+  保持为空，留空提交表示沿用原值；Worker 发布诊断前会再次脱敏。
+- 清除站点数据（DevTools → Application → Storage → Clear site data）即可删除。
+- 同一浏览器配置文件/同源页面的脚本可以读到 localStorage 里的 key。公共电脑、
+  共享浏览器配置或不可信的第三方脚本环境下不要保存真实 key。
+- relay 看不到明文 key；但**浏览器到 LLM API 的 TLS 由页面内的 agent 完成**，
+  key 只发往你配置的 Base URL。请自行确认 Base URL 可信。
+
+## 已知边界
+
+- 没有 fork/exec、PTY、真实文件系统：agent 的会话/工作区走内存 VFS
+  （`/home/user`、`/etc/resolv.conf`、`/dev/null` 等由 `host-worker.js` 提供）。
+- 浏览器没有 UDP/DNS：DoH 结果由 `net-worker.js` 重编码成 DNS wire 应答。
+- 17 MB 的 `uya-agent.wasm` 首次下载较慢；Pages 单文件上限足够，但请耐心等待
+  首帧。构建/验收超时可用 `B4_TIMEOUT_MS`、`B4_REPLY_TIMEOUT_MS` 调大。
+- 出口不可达（relay 连不上 / DoH 被挡 / 配置缺失）时验收打印
+  `SKIP: no egress (...)`，不会用 mock 回复冒充成功。

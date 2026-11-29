@@ -74,7 +74,8 @@ function resolveRequestPath(pathname, root, wasmDir, agentDir) {
   let base = root;
   let rel = pathname.replace(/^\/+/, '');
   if (pathname.startsWith('/wasm/')) {
-    base = pathname === '/wasm/agent.wasm' ? agentDir : wasmDir;
+    base = (pathname === '/wasm/agent.wasm' || pathname === '/wasm/uya-agent.wasm')
+      ? agentDir : wasmDir;
     rel = pathname.slice('/wasm/'.length);
   } else if (pathname.startsWith('/build/wasm-load/')) {
     base = wasmDir;

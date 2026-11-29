@@ -4678,3 +4678,29 @@ check-wasm-browser-hi: $(WASM_LOAD_BUILD)/c6os.wasm
 .PHONY: check-wasm-browser-tui
 check-wasm-browser-tui: $(WASM_LOAD_BUILD)/c6os.wasm
 	$(WASM_NODE) tools/wasm-browser/check-tui.mjs
+
+# ---- B4：GitHub Pages 静态站点（web/dist）与项目页子路径验收 ----------------
+# `make wasm-pages` 只复制已构建的 17 MB build/wasm-probe/uya-full/agent.wasm，
+# 绝不重新生成；仅在缺失时调用 P1b 的只读构建脚本。
+# 页面内资源全部用相对路径，同一棵树可部署在 https://<user>.github.io/<repo>/
+# 子路径；.nojekyll 关闭 Jekyll；无 CDN、无 /wasm/ 根 alias。
+PAGES_AGENT_WASM := build/wasm-probe/uya-full/agent.wasm
+.PHONY: wasm-pages
+wasm-pages: $(WASM_LOAD_BUILD)/c6os.wasm
+	@if [ ! -f $(PAGES_AGENT_WASM) ]; then \
+		echo "[wasm-pages] $(PAGES_AGENT_WASM) missing; building it once via tools/wasm-probe/uya-full/run.sh"; \
+		bash tools/wasm-probe/uya-full/run.sh; \
+	fi
+	$(WASM_NODE) tools/wasm-browser/build-pages.mjs
+
+# check-wasm-pages 用 tools/wasm-browser/serve-pages.mjs 以 /c6os/ 子路径提供
+# web/dist（模拟 GitHub 项目页：无 COOP/COEP 头、无 /wasm/ alias、无测试端点、
+# .nojekyll 下未知路径 404），起本地 relay（出网经 RELAY_PROXY，默认自动探测
+# http://127.0.0.1:2334）与 chromium headless；配置由 check-pages.mjs 在运行时
+# source ~/opencode-suppurt.conf 后经 CDP 注入 localStorage（首跑还验证
+# “缺配置先弹设置面板”）。断言 COI + TUI 首帧 + hi⏎ 的真实回复（非 mock），
+# 截图 build/wasm-browser/pages.png，并扫描 web/dist 与页面源码无 key 模式。
+# 成功末行 B4-OK；外部不可达时 SKIP: no egress（exit 0）。
+.PHONY: check-wasm-pages
+check-wasm-pages: wasm-pages
+	$(WASM_NODE) tools/wasm-browser/check-pages.mjs
