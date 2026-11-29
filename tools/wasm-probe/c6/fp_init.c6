@@ -1,0 +1,3 @@
+static int seven(void) { return 7; }
+int (*fp)(void) = seven;
+int main(void) { return fp(); }
