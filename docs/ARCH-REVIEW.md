@@ -15037,3 +15037,29 @@ c6LOS 无任何 state 推进日志。差异仍在 AUTH 帧的 ACK/AP 响应环�
 **目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
 `goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
 本轮最大进展：定位根本架构差异（sub-23）+ 实证硬件派发有效使事件归零（sub-24）。
+
+### §2925-§2929 第276轮 sub-25：level-2 向量方案实测
+
+方向 A（独立 level-2 向量 + call0 桥）实测：
+- level-2 中断号 19（`XCHAL_INTLEVEL2_MASK=0x00380000`），向量按 IDF
+  `_Level2Vector` 模式（wsr excsave2 → call0 → rfi 2）。IRAM 溢出 164B，
+  `wp_vfmt` 移 flash 解决。
+- 第一次：冻结于 `_vec_level1` 坏 sp 自旋（`PC=0x4037a2f1`），
+  `EPC1=0x4037a146`（`call0 s3_win_call_wifi_isr` 下一条）、`a1=0`
+  ——深 windowed 链把物理 a1 踩成 0。
+- 修复：帧指针藏进全局 `g_ctx_tmp_sp`（ctx.S 同款手法）→ 不再冻结
+  （2554 行），但 **10 次 `rst:0xc`**（watchdog 复位循环），
+  无 `[cca] stat=`、无 assoc/GOT_IP。
+- 结论：level-2 向量 + call0 桥**可行**（中断进桥、方向正确），
+  但两个独立障碍：①物理 a1 覆盖（已用全局藏帧指针解）；
+  ②库 FIQ 在 ISR 上下文仍复位循环——需 IDF 式完整
+  `XT_RTOS_INT_ENTER` 上下文保存+spill+系统栈切换，或直装向量。
+
+已恢复基线（`rst:c=0 tx=9 git status 干净`）。
+
+### §2930 未验证的现成开关（监督者下一步）
+
+`S3_MACEV_CLR40`（wifi_glue.c:9947）：在**任务上下文**读 `0x60033C3C`
+→ 写 `0x60033C40` 正确清事件（§2549）。当前未启用。这是绕开 ISR
+窗口问题的最简单路径：任务上下文调 FIQ 是安全的（不崩），只要清掉
+事件位，库分派可能恢复。下一步单变量验证。
