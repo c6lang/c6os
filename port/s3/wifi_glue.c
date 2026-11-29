@@ -2721,6 +2721,7 @@ volatile u32 g_s3_phyen[3];  /* §2739 */
 volatile u32 g_s3_rxp[8];    /* §2740 RX DMA 活性 */
 volatile u32 g_s3_rxa[6];    /* §2744 重新装备统计 */
 volatile u32 g_s3_rxfix[4];  /* §2746 RX 基址修正 */
+volatile u32 g_s3_dscr[8];   /* §2752 rxdscrnext/last 历史 */
 volatile u32 g_s3_late_desc   = 0u;         /* §2554: 遍历到的描述符数 */
 volatile u32 g_s3_late_auth   = 0u;         /* §2554: 结构合法的 AUTH 应答数 */
 volatile u32 g_s3_late_head   = 0u;         /* §2554: 遍历时的链头 */
@@ -4566,10 +4567,21 @@ void s3_rx_rearm(void)
                 && buf >= 0x3fc80000u && buf < 0x3fd00000u) {
                 volatile u8 *b = (volatile u8 *)(void *)buf;
                 volatile u8 *o = (volatile u8 *)(void *)g_s3_ring;
+                extern volatile u32 g_s3_pll[2][10];
+                static u32 s_slot;
                 u32 i;
                 g_s3_rxa[3] = g_s3_rxa[3] + 1u;
-                for (i = 0u; i < 32u; i++) { o[i] = b[i]; }
-                g_s3_rxa[4] = (u32)b[0] | ((u32)b[1] << 8);
+                /* §2751 ★ **连续 8 帧各存一个槽位**：不能只看首帧。
+                 * 槽 = 24 字节，长度另存 g_s3_pll（本构建未启用）。
+                 * 目的：判断"偏移 16..22 七个 0x00 + 0x80"是否在所有帧上稳定。 */
+                if (s_slot < 8u) {
+                    u32 base = s_slot * 24u;
+                    for (i = 0u; i < 24u; i++) { o[base + i] = b[i]; }
+                    if (s_slot < 10u) { g_s3_pll[0][s_slot] = len; }
+                }
+                s_slot = s_slot + 1u;
+                g_s3_rxa[4] = s_slot;
+                for (i = 0u; i < 32u; i++) { o[192u + i] = b[i]; }
             }
             d[0] = 0x80640640u;          /* 重新装备为空闲态 */
             g_s3_rxa[5] = g_s3_rxa[5] + 1u;
@@ -4613,6 +4625,35 @@ void s3_wifi_isr_poll(void)
                 *(volatile u32 *)(void *)0x6003308Cu = hd;    /* 当前描述符复位 */
                 *(volatile u32 *)(void *)0x60033084u = 0x80000000u;
                 g_s3_rxfix[3] = g_s3_rxfix[3] + 1u;
+                /* §2748 ★★★★★ **把 WiFi 射频重新打开。**
+                 * `osi_phy_disable()` 的实现就是 `phy_wifi_enable_set(0)`，
+                 * 而库在 wifi_stop / 扫描切换 / 省电路径上会调它。只要它
+                 * 在 `phy_wifi_enable_set(1)` 之后跑过一次，射频就是关的：
+                 * 能量检测仍会触发（描述符有长度）但解调只输出噪声 —— 正是
+                 * 我们观测到的全部现象。这里每轮都重断言打开。 */
+                { extern void phy_wifi_enable_set(unsigned char enable);
+                  phy_wifi_enable_set(1); }
+                /* §2753 ★★★★★ **把链尾接回环首。**
+                 * 实测 rxdscrnext/last 连续 4 次采样全同(0xCA6C/0xAA90)
+                 * ⇒ DMA 已停住。原因：链尾 next=0，硬件走到最后一项就停，
+                 * 而 IDF 是靠驱动每帧重新链接（所以 IDF 的快照里链尾 next=0
+                 * 也照样工作）。我们的库不重链 ⇒ 必须自己闭合。
+                 * 关RX期间改链，避免硬件同时读。 */
+                {
+                    u32 dd2 = hd, k2;
+                    for (k2 = 0u; k2 < 16u; k2++) {
+                        volatile u32 *d2 = (volatile u32 *)(void *)dd2;
+                        u32 nx2 = d2[2];
+                        if (nx2 == hd) { break; }
+                        if (nx2 == 0u || nx2 < 0x3fc88000u || nx2 >= 0x3fcf0000u) {
+                            d2[2] = hd;              /* ★ 闭环 */
+                            g_s3_rxfix[1] = 0xC1050000u | k2;
+                            break;
+                        }
+                        dd2 = nx2;
+                    }
+                }
+                g_s3_rxfix[0] = 0xABCD0000u | g_s3_rxfix[3];
             }
             (void)blk;
         }
@@ -4638,6 +4679,18 @@ void s3_wifi_isr_poll(void)
                 g_s3_snap_b[2] = *(volatile u32 *)(void *)0x60033C24u;
                 g_s3_snap_b[3] = *(volatile u32 *)(void *)0x60033C00u;
                 g_s3_snap_b[4] = *(volatile u32 *)(void *)0x60033C3Cu;
+                g_s3_snap_b[5] = *(volatile u32 *)(void *)0x60033090u;  /* rxdscrlast */
+                g_s3_snap_b[6] = *(volatile u32 *)(void *)0x60033094u;
+                g_s3_snap_b[7] = *(volatile u32 *)(void *)0x60033098u;
+                g_s3_snap_b[8] = *(volatile u32 *)(void *)0x6003308Cu;  /* rxdscrnext */
+                {   /* §2752 **rxdscrnext 的历史**：连续 4 次采样若全相同，
+                     * 说明 DMA 已经停住；有变化才说明在持续收帧。 */
+                    extern volatile u32 g_s3_dscr[8];
+                    static u32 s_dq;
+                    g_s3_dscr[(s_dq & 3u) * 2u + 0u] = *(volatile u32 *)(void *)0x6003308Cu;
+                    g_s3_dscr[(s_dq & 3u) * 2u + 1u] = *(volatile u32 *)(void *)0x60033090u;
+                    s_dq = s_dq + 1u;
+                }
             }
         }
     }
