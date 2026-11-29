@@ -14728,3 +14728,32 @@ ld: region 'IRAM' overflowed by 12 bytes
 
 **目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
 `goal-1` 保持 active。
+
+### §2887 第275轮：单次放行 ppq=25 仍冻结（排除队列累积假设）
+
+为区分"消息本身有害"与"消息累积溢出"，实验只放行**第一次**
+`pp_post(23/25, data=0)`（静态 once 标志），并把 `wp_vfmt` 移到
+`.flash.text` 腾 IRAM（本实验新增代码溢出 IRAM 20 字节）。
+实测：`[once] allow ppq=25` 恰好 1 次，但日志仍从基线 1786 行
+骤降到 **272 行早期冻结**（`tx=2`、无 assoc/GOT_IP、`rst:c=0`）。
+
+⇒ **结论**：即使只有**一条** RX-done 消息进队，ppTask 消费时
+`wdevProcessRxSucDataAll(0)` 就冻结。不是队列累积问题，而是
+c6LOS 的 ppTask 处理 RX-done 消息的路径本身有缺陷（状态/初始化
+与 IDF 不同）。sub-19 的 IDF 对照显示 ROM 同构，差异必在更深处的
+端口初始化或 windowed ABI 交互。
+
+已撤销全部实验改动、恢复基线（工作区干净、`cone0=126 tx=9
+rst:c=0 scan1=17`）。`wp_vfmt` 移 flash 经验证可行（腾出 707 字节
+IRAM），可作为后续需要 IRAM 时的备选手段，本轮未保留。
+
+### §2888 第275轮最终状态
+
+**根因链条已完整定位但未修复**：
+1. AUTH 构造打通（§2862，已提交）——`send_mgmt=0`。
+2. PP 层断裂：`__wrap_pp_post` 吞 ppq=23/25（§2874）；
+   放行则 ppTask 消费 RX-done 冻结（§2876/§2887）。
+3. 手动泵 ppTask 路线全否证（§2886）——与手动驱动冲突。
+
+**目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
+`goal-1` 保持 active。
