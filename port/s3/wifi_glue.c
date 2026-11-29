@@ -2718,6 +2718,9 @@ volatile u32 g_s3_rssi_c6     = 0u;          /* §2583: ch6 的 RSSI */
 volatile u32 g_s3_rssi_c13    = 0u;          /* §2583: ch13 的 RSSI */
 volatile u32 g_s3_snap_a[9]   = {0u,0u,0u,0u,0u,0u,0u,0u,0u}; /* §2586: SYSCON 快照 */
 volatile u32 g_s3_phy_path   = 0u;          /* §2608: 1=register 2=wakeup */
+volatile u32 g_s3_ring[32][4];                      /* §2613 */
+volatile u32 g_s3_ring_i = 0u;                         /* §2613 */
+volatile u32 g_s3_ring_go = 0u;                        /* §2613 */
 volatile u32 g_s3_snap_b[9]   = {0u,0u,0u,0u,0u,0u,0u,0u,0u}; /* §2586: WiFi MAC 快照 */
 volatile u32 g_s3_rf_reinit_n = 0u;          /* §2591: rf_init 补调次数 */
 volatile u32 g_s3_pa_probe    = 0u;          /* §2556: PA 使能相关探针 */
@@ -4423,6 +4426,35 @@ void s3_late_walk(void)
 
 void s3_wifi_isr_poll(void)
 {
+#ifdef S3_RING_LOG
+    /* §2613 ★★★★★ **只写环形日志，不做任何其它事**（避免自伤）。*/
+    {
+        extern volatile u32 g_s3_ring[32][4], g_s3_ring_i, g_s3_ring_go;
+        static u32 s_rk;
+        s_rk = s_rk + 1u;
+        if (s_rk >= 0x1000u && g_s3_ring_go == 0u && g_s3_ring_i < 32u) {
+            volatile u32 *hd = (volatile u32 *)(void *)(0x3fc00000u |
+                               (*(volatile u32 *)(void *)0x60033088u & 0xFFFFFu));
+            u32 k;
+            for (k = 0u; k < 64u; k++) {
+                u32 w = hd[0];
+                volatile u32 *bf = (volatile u32 *)(void *)hd[1];
+                if ((w & 0x80000000u) != 0u &&
+                    (u32)bf >= 0x3fc88000u && (u32)bf <= 0x3fcf0000u) {
+                    g_s3_ring[g_s3_ring_i][0] = w;      /* 描述符 dw0 */
+                    g_s3_ring[g_s3_ring_i][1] = bf[0];  /* 缓冲区前 4 字节 */
+                    g_s3_ring[g_s3_ring_i][2] = bf[1];
+                    g_s3_ring[g_s3_ring_i][3] = (u32)bf;
+                    g_s3_ring_i = g_s3_ring_i + 1u;
+                    if (g_s3_ring_i >= 32u) { break; }
+                }
+                hd = (volatile u32 *)(void *)hd[2];
+                if ((u32)hd < 0x3fc88000u || (u32)hd > 0x3fcf0000u) { break; }
+            }
+            g_s3_ring_go = 1u;
+        }
+    }
+#endif
 #ifdef S3_RF_REINIT
     /* §2591 ★★★★★★★ **扫描前补调一次 `rf_init()`（判决性实验 H）。**
      * 子 agent 6 审计：`register_chipv7_phy` 整条链在 c6LOS 里全部执行，
