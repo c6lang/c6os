@@ -15445,3 +15445,20 @@ ShortRetryFail。同板 IDF 完整成功——硬件/AP/凭据/RF 无缺陷。
 
 **诚实评估**：这是一个需要额外硬件/更高权限观测才能继续的问题，
 纯软件侧已无路可走。不应把 IDF 成功当作 c6LOS 达成（违反验收）。
+
+### §3005 第279轮：RX 环位置 + MAC 过滤器对比（均否证）
+
+静态 + GDB 对比 IDF/c6LOS 寄存器：
+- RX 环基址 `0x60033088`：c6LOS `0x000cad1c`→`0x3fccad1c`（内部SRAM）、
+  IDF `0x000eeccc`→`0x3fceeccc`（PSRAM），但 IDF 数据 buf 也在 SRAM
+  (`3fcabd40`)，c6LOS 能收 397 信标 ⇒ RX 通路本身工作，非根因。
+- MAC 过滤器 `0x600330d8..e4`：c6LOS `0x7265`、IDF `0x7960`
+  （缺 bit5/bit9、多 bit0/bit2）。`S3_RXFILTER_IDF`(未启用) 写 0x7960。
+  实测启用：`rxd=41`(基线34) 略增，但 `assoc/gotip=0 rst:c=0` 与基线同
+  ⇒ 过滤器不是单播帧丢失的根因。已撤销恢复基线。
+
+### §3006 第279轮最终状态（诚实结论）
+**目标未达成**：c6LOS 自身从未出现 `GOT_IP`/`status=200`/`<title>腾讯网</title>`。
+`goal-1` 保持 active。软件侧（含 core1 最后路径）与 PHY 参数、RX 环、
+MAC 过滤器全部穷尽否证。剩余必须靠第二台设备空口旁听或 IDF 分时运行态
+对照（超当前工具集/有 flash 风险）。不应把 IDF 成功当作 c6LOS 达成。
