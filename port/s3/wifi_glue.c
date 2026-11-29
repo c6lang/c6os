@@ -4677,6 +4677,22 @@ void s3_wifi_isr_poll(void)
          * ⇒ auth 帧永远构造不出来（这就是 tx 恒 4 的最终源头）。
          * 这里改成：只要 RX DMA 的当前描述符指针变了，就自己调一次
          * `lmacProcessRxSucData()`，把帧灌进 802.11 层。 */
+#ifdef S3_RX_ALWAYS
+        /* §2692 ★★★★★★★★★★★★ **每次都处理，不再依赖"指针变化"。**
+         *
+         * 真板实测：
+         *   diag[23]（rxn 补写次数）= 18042
+         *   diag[29]（lmacProcessRxSucData 调用）= **20**
+         * ⇒ `0x6003308C` 大部分时间是 0、被端口反复补写回基址，
+         *   "指针变化"几乎不触发 ⇒ 802.11 层只被喂了 20 次，
+         *   而 DMA 一直往环里写 ⇒ 帧被反复覆盖丢弃。
+         * 这就是"缓冲内容前后不一致、且全是残留"的原因。 */
+        {
+            extern void lmacProcessRxSucData(void);
+            lmacProcessRxSucData();
+            g_s3_diag[29] = g_s3_diag[29] + 1u;
+        }
+#else
         {
             static u32 s_last_rxn = 0u;
             u32 rn = *rxn;
@@ -4689,6 +4705,7 @@ void s3_wifi_isr_poll(void)
                 }
             }
         }
+#endif
 #endif
         /* §1766 ★★★ **MAC 可能整段都在 doze（省电）状态。**
          * ROM 有 `wdev_mac_wakeup`(0x400058ec)/`wdev_mac_sleep`(0x400058f8)，
