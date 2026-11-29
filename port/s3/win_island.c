@@ -422,10 +422,17 @@ void s3_regi2c_snap(void)
     extern volatile u32 g_s3_r2c[6][16];
     extern unsigned char rom_i2c_readReg(unsigned char, unsigned char, unsigned char);
     static const unsigned char blk[6] = { 0x63u, 0x66u, 0x06u, 0x00u, 0x60u, 0x05u };
-    u32 b, r;
+    extern volatile u32 g_s3_r2c_h[4][6];
+    u32 b, r, h;
     for (b = 0u; b < 6u; b++) {
         for (r = 0u; r < 16u; r++) {
             g_s3_r2c[b][r] = (u32)rom_i2c_readReg(blk[b], 0u, (unsigned char)r);
+        }
+    }
+    /* §2625 ★★★★★ **host_id 维度对照**：确认差异不是"读错了 host"造成的。 */
+    for (h = 0u; h < 4u; h++) {
+        for (r = 0u; r < 6u; r++) {
+            g_s3_r2c_h[h][r] = (u32)rom_i2c_readReg(0x63u, (unsigned char)h, (unsigned char)r);
         }
     }
 }
