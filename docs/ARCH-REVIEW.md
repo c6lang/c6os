@@ -13751,3 +13751,10 @@ content_len=133986）；若 header 超过 700 字节，`sep+4` 之后可能没�
 body，`<title>` 看不到。但**只有在关联打通、HTTPS 真正返回后才会显现**，
 当前阶段（DNS 失败）不是瓶颈。若后续 HTTPS 返回 200 却无 title，
 需扩大缓冲或分段读取跳过 header。
+
+### §2817 esp_wifi_connect 转发确认（第271轮）
+
+`esp_wifi_connect`@0x4037db3c 只是 `callx8 esp_wifi_connect_internal`（0x420465cc）
+并透传返回值。发 AUTH 的前置条件全在库内部 `esp_wifi_connect_internal`，
+不在端口层。供 sub-6：关联失败的根因需从库内部 FSM（BSS 链表 + 凭据 +
+`cnx_connect_next_ap`）查，而非端口 connect 调用本身。
