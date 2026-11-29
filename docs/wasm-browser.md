@@ -77,6 +77,28 @@ GitHub Pages 只返回静态文件，**不能**开 TCP 出口。页面需要另�
 - 协议：`wss://relay.example.com/connect?host=<目标>&port=<目标端口>`，二进制帧
   与 TCP 字节流双向透传；relay **不终止 TLS**，看不到 API key/请求明文。
 
+### 已部署的参考 relay（深圳，2026-11-30）
+
+在 `sz.ersunfu.cn` 上部署了一份参考 relay（与旧的 c6sim SLIP 网关
+`wss://wss.ersunfu.cn/ws` 无关，二者协议不兼容）：
+
+- 公网入口：`wss://relay.ersunfu.cn/<TOKEN>`（页面设置里填这个完整值；
+  `net-worker` 会自动再拼 `/connect?host=...&port=...`）。
+- 健康检查：`https://relay.ersunfu.cn/<TOKEN>/health`。
+- 原生客户端/脚本：`wss://relay.ersunfu.cn/<TOKEN>/connect?host=...&port=...`。
+- 后端：`/opt/uya-relay/`（静态 Node 22 + `relay-server.mjs`/`netutil.mjs`），
+  systemd `uya-relay.service` 只监听 `127.0.0.1:8795`；nginx
+  `/etc/nginx/conf.d/relay.ersunfu.cn.conf` 用 `*.ersunfu.cn` 通配符证书做 TLS
+  终止与 WebSocket 升级。
+- 安全：URL 里是 128 位随机 token（不入库，页面只存 localStorage）；nginx 只
+  转发带 token 的 `/connect`，并按 Origin 白名单（`https://c6lang.github.io`、
+  `http://localhost:*`、`http://127.0.0.1:*`）限制浏览器来源，每 IP 最多 4 条
+  隧道。token 泄漏时改 nginx 里的 token 路径并 `systemctl reload nginx` 即可
+  轮换。
+- 实测（2026-11-30）：`wss://…/<TOKEN>/connect?host=opencode.ai&port=443`
+  → TLS 证书 `CN=opencode.ai` → `HTTP/1.1 200`；带允许 Origin 的握手 `101`，
+  非白名单 Origin `403`。
+
 ## 3. 部署到 GitHub Pages
 
 完整步骤见 [web/README.md](../web/README.md)。要点：

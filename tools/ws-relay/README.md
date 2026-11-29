@@ -113,6 +113,30 @@ host firewall so the relay process is only reachable from the reverse proxy.
 Note that an unauthenticated relay is an open TCP egress; put auth/rate limits
 in the reverse proxy, or keep `RELAY_ORIGINS` narrow.
 
+### Reference deployment (Shenzhen host, 2026-11-30)
+
+A working instance is deployed next to the old c6sim gateway; the two are not
+interchangeable (c6sim's `wss://wss.ersunfu.cn/ws` speaks SLIP, this relay
+speaks raw TCP bytes):
+
+- Page setting / relay base: `wss://relay.ersunfu.cn/<TOKEN>` (the page appends
+  `/connect?host=...&port=...`).
+- Health: `https://relay.ersunfu.cn/<TOKEN>/health`.
+- Native client: `wss://relay.ersunfu.cn/<TOKEN>/connect?host=...&port=...`.
+- Backend: static Node 22 under `/opt/uya-relay/`, systemd `uya-relay.service`
+  (DynamicUser, listens on `127.0.0.1:8795`); nginx vhost
+  `/etc/nginx/conf.d/relay.ersunfu.cn.conf` terminates TLS with the existing
+  `*.ersunfu.cn` wildcard certificate, forwards only the token-scoped
+  `/connect` location, enforces an Origin allowlist for browsers and limits
+  each IP to 4 concurrent tunnels.
+- The token is a 128-bit random path segment; keep it in browser localStorage /
+  the page settings, never in the repository. Rotate it by replacing the path
+  in the nginx vhost and reloading nginx.
+
+Verified from a normal client: WSS → TCP → TLS (`CN=opencode.ai`) →
+`HTTP/1.1 200`; allowed Origin handshake returns `101`, non-allowlisted
+Origin returns `403`.
+
 ### Deno Deploy / Deno host
 
 Deno can implement the same contract with `Deno.serve` + `Deno.upgradeWebSocket`
