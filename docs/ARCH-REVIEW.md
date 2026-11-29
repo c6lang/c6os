@@ -13553,3 +13553,21 @@ UART: 1935 行, [cca] ×164
 ⇒ 稳定之后问题回到"扫描收不到 AP"这个原始命题。这才是真正要解的
 WiFi 问题；之前所有"RF 坏了/寄存器不对"的结论建立在每 1 秒重启的
 噪声上，必须全部重测。IDF 同板扫描 23 个 AP 并成功关联，硬件正常。
+
+### §2806 ★★★★ 稳定系统扫描状态澄清（第271轮，供 sub-5 参考）
+
+- `[scand] i=50 num=694` 里的 **`num` 不是扫描 AP 数**，是循环/yield 迭代计数
+  （`wifi_glue.c:8445` 格式 `i=%d r=%d num=%u yld=%u...`）。`r=0` 才是
+  `esp_wifi_scan_get_ap_num` 返回值；最终 `[wifi] scan_get_ap_num=0 num=0`
+  才是真实结果（0 个 AP）。**不要被 694 误导**。
+- `S3_SEED_BSS` 在 `/tmp/build-extra.sh` 里**已启用**
+  （`-DS3_SEED_BSS -DS3_SEED_BEFORE_CONNECT -DS3_BSS_SEED`），
+  `s3_seed_bss_list()`（wifi_glue.c:3929）会往库扫描链表塞一条正确的
+  目标 AP（BSSID dc:d8:7c:5a:7a:46, SSID weforpay.com, ch6, RSSI -56, WPA2）
+  并给 `scannum+1`。但最终 `scan_get_ap_num=0` ⇒ **seed 的结果被库清掉了**。
+- §10820 注释原文："`esp_wifi_scan_get_ap_num` 就是 0（扫描完成时库把结果表清掉了）"。
+  ⇒ 下一步重点查 **seed 的调用时机**：是否在 `esp_wifi_scan_start` 之后、
+  库完成扫描清空链表之前；或需要在扫描完成后、connect 之前再 seed 一次。
+  相关调用点 `wifi_glue.c:8516-8517` 和 `9657-9663`。
+- §2179 注释说历史上 `scannum` 硬编码地址错过 0x74 字节，现已按符号写。
+  应确认当前构建写入后 `scan_get_apnum()` 读回一致。
