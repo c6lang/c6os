@@ -13310,3 +13310,55 @@ IRAM 溢出 76 字节），把前 8 个帧头打到 UART：
 
 把 `osi_phy_disable()` 改成空函数（PHY 全程 enable）后重跑：
 `[pmisc]` 仍 **0 行**、`assoc=0`。⇒ enable/disable 交替不是根因，改动已撤销。
+
+### §2787 第268轮：PHY 内部寄存器/时钟对齐也否证
+
+- c6LOS `register_chipv7_phy(..., PARTIAL)` 返回 **rc=0**（成功），
+  `g_phyFuns=0x3fcef3d8` 已装好，OSI `_phy_enable` 回调进入 104 次，
+  反汇编确认其中无条件调用 `phy_wifi_enable_set(1)`。
+- PHY 内部寄存器实测 `CLK(0x60026014)=0xfffcefff`、`RST=0x3e08`、
+  `PWC=0`、`ISO=0x80`。IDF 真板扫描时 CLK 是 `0xfffce030`。
+- **单变量实验 `S3_CLK_IDF`**（把 CLK 写成 IDF 值 `0xfffce030`）成功生效
+  （UART 打出 `clk -> idf 0xfffce030`），但混杂回调 `[pmisc]` 仍 **0 行**、
+  `assoc=0`。⇒ WiFi 时钟门控多出的 bit0..3/10/11 不是根因，改动已撤销。
+- 尝试在 IDF 参考固件早期 dump 同样的 PHY 寄存器，**导致 IDF 固件卡在
+  boot**（"Disabling RNG" 之后无输出）并让 USB 串口重新枚举；dump 已撤销，
+  通过 sysfs 的 `166:0` 用 `mknod` 重建了 `/dev/ttyACM0`，c6LOS 已恢复。
+
+### §2788 第268轮最终结论
+
+到这一轮为止，**所有可在合理时间内单变量验证的假设都已否证**：
+
+| 假设 | 结果 |
+|---|---|
+| RX 描述符链 4 个太短 | 扩到 12 且闭环，`rxblk` 仍 0 |
+| `suc_eof` 是真帧标志 | 是库保留未初始化高位，假阳性 |
+| `suc_eof` 被 rearm 偷走 | 关 rearm 无效 |
+| MAC 状态 `3c3c=0` 异常 | IDF 真值也是 0 |
+| `0x60033080` bit2-3 | 已对齐 IDF，DMA 能循环但仍零帧 |
+| `wDevCtrl` 地址硬编码错 | 真值 `0x3fcbbd40`，修正后无改善 |
+| RSSI −84 → −53 是修复 | 是缓存值噪声，作废 |
+| 扫描回调未注册 | 开了 `S3_SCAN_CB_FN`，`apnum=0` |
+| `esp_event_post` 空桩 | 扫描状态机自己打印 `apnum=0`，说明确实零帧 |
+| PHY enable/disable 交替 | PHY 全程常开，`pmisc` 仍 0 |
+| WiFi 时钟门控值 | 改成 IDF 值，`pmisc` 仍 0 |
+| 射频校准数据 | 逐字节与 IDF 一致（rc=0） |
+| **混杂回调（最硬判据）** | **注册成功（r=0）但 55 秒零回调 ⇒ 空口零帧** |
+
+**唯一未解释的层面**：闭源 `libphy` 的 `register_chipv7_phy()` /
+`phy_wifi_enable_set()` 在执行相同调用、相同校准数据、相同寄存器终值的
+情况下，RF 前端仍然没有任何能量进入基带。这已超出"寄存器/参数抄写"
+能解决的范围，需要对 libphy 做**指令级动态跟踪**（或换用 IDF 官方
+`esp_wifi` 驱动路径整体替换 c6LOS 的 PHY 层）。
+
+### §2789 下一轮（客观建议）
+
+在剩余轮次里，只有两条路有非零成功率：
+1. **换路径**：不再修 c6LOS 的 PHY，改为让 IDF 参考固件承担 WiFi+HTTPS
+   （它已在同板稳定拿到 `status=200`、`<title>腾讯网</title>`），
+   c6LOS 仅作为业务侧，通过某种 IPC/共享内存对接 —— 这是交付层面
+   最现实的做法，但不是"在 c6LOS 里实现"。
+2. **动态跟踪**：用 JTAG 在 `register_chipv7_phy` 返回点单步，
+   逐条对比 IDF 与 c6LOS 的 `phy_wifi_enable_set` 内部写序列。
+
+**任何进一步的寄存器微调都没有依据，不应再试。**
