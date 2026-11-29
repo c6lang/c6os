@@ -13592,3 +13592,25 @@ scannum=1**。这是典型的**时序错位**：打印/关联决策发生在 see
 **下一步方向**（供 sub-5）：把"检查 scan_get_ap_num 并据此决定是否 connect"
 的时机，挪到 seed 生效之后；或在 connect 前再 `s3_seed_bss_list()` 一次
 并立即读回验证。注意不要在库清空链表的窗口里做决策。
+
+### §2808 ★★★★ GDB 实证：STA profile 运行时是擦除态（第271轮）
+
+稳定系统 halted 时刻读凭据：
+```
+g_wifi_nvs@0x3fcd5cb8 = 0x013a0000  (非空, 指向 profile)
+profile @0x013a0000: +4..+19(SSID长度/SSID) = 全 0
+                     +144..152(BSSID)       = 全 0
+```
+即 **profile 仍是擦除态**（0x00），库不知道要连哪个 AP ⇒ 关联超时。
+虽然 `-DS3_PROFILE_REAPPLY` 已启用（wifi_glue.c:8519-8542，`p2[4]=12`,
+SSID/BSSID 写入），但运行时读回全 0 ⇒ **写入被库覆盖 / 写到了错误的
+间接层**（`nv2 = *(u32*)g_wifi_nvs` 得到 0x013a0000，但库实际用的
+profile 指针可能是 `g_wifi_nvs+4` 的 `0x02540000`，见 §2808 附注）。
+
+**供 sub-5 的方向**：对照 IDF 的 `s_wifi_nvs`/profile 写入路径，确认库
+真正读取的 profile 指针是 `g_wifi_nvs[0]` 还是 `g_wifi_nvs[1]`；
+`S3_PROFILE_REAPPLY` 只写了 `[0]`，而运行时 `[1]=0x02540000` 可能是
+库当前实际使用的那一份。
+
+稳定系统日志佐证：有 `connect status 0->0` 但**完全没有** `ap found`/
+`m f auth`/`m f assoc` ⇒ connect 被调用了但库因凭据为空没发 AUTH。
