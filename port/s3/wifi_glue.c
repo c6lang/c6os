@@ -4429,6 +4429,24 @@ void s3_late_walk(void)
 
 void s3_wifi_isr_poll(void)
 {
+#ifdef S3_CLK_IDF
+    /* §2639 ★★★★★★★★ **把 WiFi/PHY 时钟使能寄存器写成 IDF 的原值。**
+     *
+     * 同锚点差分:
+     *   IDF   `0x60026014` = `ff87d850`
+     *   c6LOS `0x60026014` = `fffcefff`
+     *
+     * 差异位: IDF 置了 bit12/bit23，我们置了 bit13，还有若干位不同。
+     * 之前把它当作"无害"，但它是**时钟使能**寄存器 ——
+     * 缺时钟的 PHY 子块不会工作。 */
+    {
+        static u32 s_ck;
+        s_ck = s_ck + 1u;
+        if (s_ck == 0x100u) {
+            *(volatile u32 *)(void *)0x60026014u = 0xFF87D850u;
+        }
+    }
+#endif
 #ifdef S3_RING_LOG
     /* §2613 ★★★★★ **只写环形日志，不做任何其它事**（避免自伤）。*/
     {
