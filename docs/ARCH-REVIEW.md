@@ -14593,3 +14593,30 @@ os_task_resume` 全唤不醒 wait_kind=6 的 ppTask（即使 wait_obj 与 put �
 **建议 sub-19**：反汇编 ppTask 主循环 `0x403823b6` 附近，确认 `wk=6`
 时它是阻塞等待、已退出、还是空转；检查 `0x50000F40[0]`（body 进入次数）
 和 xphyQueue 句柄值。这可能是 MAC 事件 → PP 层断裂的真正根因。
+
+### §2872 ★★★★★★ 第273轮重大发现：S3_PP_PUMP 未启用 → ppTask 从未被泵
+
+GDB + 静态交叉验证：
+```
+g_s3_pptask_entry @0x3fcc6388 = 0
+库建任务 fn=0x42010ed4 (= s3_pp_task_entry), id=2, stack=16384, prio=29->2
+0x50000F40[0] = 0x140 (ppTask body 进入过 320 次)
+xphyQueue@0x3fcef904 = 0x3fcc80cc (队列句柄非0)
+```
+**矛盾根源**：记录 `g_s3_pptask_entry` 的代码在 `#ifdef S3_PP_PUMP` 里
+（wifi_glue.c:3025-3055），而 `/tmp/build-extra.sh` 里
+**`S3_PP_PUMP` 未启用（grep=0）** ⇒ 入口从未记录 ⇒
+`s3_pp_task_pump()`（wifi_glue.c:12497）守卫 `e<0x40300000` 直接返回 -1
+⇒ **ppTask 主循环从未被手动泵过**。
+
+§3037 注释铁证：ppTask 不跑 → TX 状态机
+（`lmacProcessTxStartData`/`lmacProcessTxComplete`）无人推进
+→ 帧排入队列后永远不发射 → `lmacTxDone=0`、`ppRxPkt=0`（sub-18 实测）。
+这与所有观测完美吻合，且解释为何 AUTH 构造成功（`send_mgmt=0`）
+却 `tx` 停在 9、AP 无响应、assoc/GOT_IP=0。
+
+### §2873 下一轮最高优先级实验
+
+在 `/tmp/build-extra.sh` 的 EXTRA 加 `-DS3_PP_PUMP`，验证：
+`s3_pp_task_pump()` 是否开始泵 ppTask → `lmacTxDone`/`ppRxPkt` 是否变非 0
+→ assoc/GOT_IP 是否出现。注意 IRAM/栈影响，若引入 `rst:0xc` 回退。
