@@ -15107,3 +15107,34 @@ c6LOS 无任何 state 推进日志。差异仍在 AUTH 帧的 ACK/AP 响应环�
 工程量很大。**更可行的是复用现有 `irq.S:620` 的 IDF 式 spill 机制**
 （整圈 spill + EPC1/PS 保存 + WOE/INTLEVEL 设置），在 `_vec_level1`
 调用库 FIQ 前后做完整上下文保存/恢复。这是 sub-26 的任务重点。
+
+### §2934-§2938 ★★★★★★ 第277轮 sub-26：Makefile 隐藏陷阱（汇编开关从未生效）
+
+**决定性方法论发现**：`Makefile:302-304` 的 `irq_asm.o` 规则是
+```
+$(BUILD)/obj/irq_asm.o: port/s3/irq.S
+	$(XTGCC) -mabi=$(S3_ABI) -c $< -o $@
+```
+**没有传 `$(S3_CDEFS)`**！所以此前所有通过 build 脚本加的
+`-DS3_ISR_SPILL`/`-DS3_ISR_SYSSTACK` 等汇编侧开关**从未进入 irq.S**
+——前两轮"spill 版本"实测其实是 pure ISR-dispatch 复现。
+⇒ 以后任何汇编侧开关必须直接写进 `.S`，或先修这条规则。
+
+**真正启用 spill 的结果**：无条件启用 irq.S 的 IDF 式整圈 spill +
+帧指针全局藏匿后，启动阶段即 69× `rst:0xc`（Saved PC=0x4037a1ed），
+无扫描。IRAM 溢出 108B 可用 `wp_vfmt` 移 flash 解，但 ABI 问题未解。
+
+**纯硬件派发（C 侧 flag）**：事件 `0x60033C3C` 归零（`stat=00000000`）、
+RX 帧进入（62 条 `[rxd]`）——**事件通路打通**！但 18~40× `rst:0xc`、
+无 assoc/GOT_IP。⇒ 卡点确认在库 FIQ 的 ISR 上下文，不是事件通路。
+
+已恢复基线（`rst:c=0 tx=9 scanend=8 git status 干净`）。
+
+### §2939 下一轮方向
+1. 先修 `Makefile:302-304` 让 `irq_asm.o` 收到 `$(S3_CDEFS)`；
+2. 隔离 spill 的哪条不变量破坏启动（EPC1/WS 恢复 vs 帧链）；
+3. 或实现真正的 Xtensa 向量表 + 完整 IDF 式 ISR 帧 + per-ISR 系统栈。
+
+### §2940 第277轮最终状态
+**目标未达成**：`GOT_IP`/`status=200`/`<title>腾讯网</title>` 全无。
+`goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
