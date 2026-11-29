@@ -15598,3 +15598,31 @@ windowed ABI 边界无法靠单向量/局部 spill/系统栈解决——库 FIQ 
 **目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0。
 根因（MAC FIQ 未派发→RX 链死）与修复障碍（windowed ABI 需 RTOS
 级中断地基重构）均已实证确定。软件侧单变量/内核补丁全部穷尽。
+
+### §3037-§3041 第281轮：sniffer模式放开硬件过滤实验（关键区分）
+
+新根因理解下（AP会回AUTH resp），做从未试过的组合：`-DS3_SNIFFER`
+（走 else 分支 `hal_sniffer_enable()` 清 bit0..3 放开硬件过滤）
++ 已启用的 `S3_RX_FEED`。
+实测：`rxd=553`（基线34，暴增16倍）、`irq=360`（基线~90）、
+日志2813行——**放开过滤后更多帧确实进了 RX 环**！但
+`assoc/gotip=0 rst:c=0`，无进展。
+
+GDB/日志深挖 RX 环内容：`[rxd]` 帧全是 beacon(fc=0x80)/数据噪声
+（dl=348-480），**没有 fc=b0(AUTH resp)、没有 dl≈10 的 ACK 短帧**、
+没有 RX_FEED 诊断输出。
+
+⇒ **关键推断**：既然 sniffer 模式能收到所有空中帧但仍无 ACK/AUTH
+response，说明 **c6LOS 的 AUTH 根本没真正发射**（AP 没收到自然不回）。
+这印证 sub-37 的 A（AUTH未辐射，`0x60033d14=1` TXQ只读卡死）才是
+主因，而非 B（单播RX漏收）——之前 B 的证据（g_rx_grab=0）是因为
+没有帧可收，不是过滤掉了。IDF sniffer 抓到的 ACK/AUTH resp 是 IDF
+自己发 AUTH 后 AP 回的，不能套用到 c6LOS。
+
+已撤销实验、恢复基线（`cone0=126 tx=9 rst:c=0 scan1=17`，工作区干净）。
+
+### §3042 第281轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+根因重新锁定为 **A（AUTH 帧未真正辐射到空口）**：TXQ `0x60033d14=1`
+只读卡死、无真实 TX-done、sniffer 模式下 RX 环无 ACK/AUTH resp。
+修复需查 TXQ d14 卡死（帧入队但 MAC 未发射），而非 RX 过滤/中断派发。
