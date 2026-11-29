@@ -4638,3 +4638,13 @@ check-wasm-browser-offline: $(WASM_LOAD_BUILD)/c6os.wasm $(FAKE_AGENT_WASM)
 .PHONY: check-wasm-uya-live
 check-wasm-uya-live: $(WASM_LOAD_BUILD)/c6os.wasm
 	@bash tools/wasm-host/run-agent.sh $<
+
+# ---- B1：浏览器网络接入：WebSocket↔TCP 中继 + DoH ----------------------
+# relay 只做字节隧道，不终止 TLS；静态页（GitHub Pages）本身没有 TCP 出口，
+# relay 必须单独部署。默认先直连，出网被阻断时可用本机代理：
+#   RELAY_PROXY=http://localhost:2334 make check-relay
+# 本地 echo + DoH 必须通过；外部 TLS/HTTP 不可达时打印 SKIP: no egress，
+# 成功路径末行固定为 relay-ok。
+.PHONY: check-relay
+check-relay:
+	$(WASM_NODE) tools/ws-relay/check.mjs
