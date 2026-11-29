@@ -15481,3 +15481,43 @@ ESP32-S3（/dev/ttyACM0），超出工具集。软件侧与寄存器对照均穷
 ### §3008 最终诚实结论
 c6LOS 自身从未达成验收（GOT_IP/status=200/腾讯网全 0）。
 `goal-1` 保持 active，未标记完成、未标记 blocked（仍在评估可行路径）。
+
+### §3009-§3015 ★★★★★★★★★★★★★ 第279轮 sub-36：IDF promiscuous 空口旁听——"AP不ACK"被证伪
+
+用户提出"修改 IDF 代码来试试"，sub-36 据此做 IDF 侧对照实验（只改
+promiscuous 回调，不碰关联流程），用**单板 IDF 的混杂模式做空口旁听**。
+
+**铁证（/tmp/cap-idf-exp2.txt，本机 MAC cc:8d:a2:ec:99:c4）**：
+```
+I (1658) wifi:state: init -> auth (0xb0)
+[pr] #22 fc=d4 st=d ACK  a1=cc8da2ec99c4 ... TO_OURS
+[pr] #23 fc=d4 st=d ACK  a1=cc8da2ec99c4 ... TO_OURS
+[pr] #24 fc=b0 st=b AUTH a1=cc8da2ec99c4 a2=dcd87c5a7a46 ... TO_OURS
+I (1688) wifi:state: auth -> assoc (0x0)
+[pr] #40 fc=10 st=1 ASSOC_RESP a1=cc8da2ec99c4 ... TO_OURS
+[w] GOT_IP 192.168.68.120 ; status=200 ; <title>腾讯网</title>
+[sniff] 累计: ACK->ours=31 AUTHresp->ours=1 ASSOCresp->ours=1 ours-TX=0
+```
+`fc=d4`(ACK)/`fc=b0`(AUTH resp) 的 addr1 都是本机 MAC，`ours-TX=0`
+（混杂不回环本机发射）⇒ **AP 确实回 ACK、确实回 AUTH response 和
+ASSOC response**。sub-34 漏洞 D（"'AP不ACK'是推断非观测"）被**直接证伪**：
+此前 279 轮"TX-done=Collision/ShortRetryFail ⇒ AP不ACK"的推论是错的。
+
+**根因重新收敛**（两个可能，需区分）：
+1. c6LOS 的 AUTH 帧**根本没真正辐射**（TXQ d14=1 只读卡死、
+   无真实 TX-done）——之前 sub-31 说"帧被LMAC取走"可能只到 MAC 层，
+   未真正上射频；2. AUTH 辐射了、AP 也回了，但 c6LOS 的 RX/事件通路
+   **漏收单播帧**（本地 MAC 从未收到 ACK/AUTH resp）。
+彻底区分需第二台设备旁听 c6LOS；但单板分时实验显示前者证据更强。
+
+**操作与恢复**：IDF 改版 bin 烧 0x10000 → 抓包 → 完整恢复
+bootloader@0x0 + pt-20000@0x8000 + c6os.bin@0x20000；重启确认
+factory @0x20000、cone0=126 tx=9 rst:c=0、git 干净。诊断源码留
+/tmp/https.c.exp2-sniffer.c，仓库 https.c 还原。
+
+### §3016 下一步方向（推翻旧假设后的新起点）
+既往所有"AP不ACK/物理层/Collision"分析与补救（速率/功率/MAC/过滤器/
+RX环/PHY参数）的前提被推翻，不要再基于"AP不ACK"做实验。新方向：
+- 用 IDF sniffer 旁听 c6LOS 发帧（需第二台设备，或复用同一板分时）；
+- 或集中确认 c6LOS 的 AUTH 是否上射频（TXQ d14=1 卡死的来源）；
+- 或检查 c6LOS 的单播 RX 过滤（既然 AP 会回，为何本地收不到）。
