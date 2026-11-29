@@ -15368,3 +15368,15 @@ phy_track.o 逐字节相同）。根因仍在闭源 PHY 的 LMAC→PPDU 上射�
 **软件层 + PHY 数据/参数/跟踪逻辑全部穷尽**。剩余只有：
 ① 空口抓包/SDR 观测帧是否真的辐射（需额外硬件，当前只有一块板）；
 ② 同一块板分时切 IDF 固件做运行态寄存器精细对照（历史上做过，但有 flash 风险）。
+
+### §2991 第279轮交叉验证：库链接差异
+
+- c6LOS `WIFI_LIBS` 直接链 IDF 官方 `libpp.a`/`libnet80211.a`；只有
+  libphy 被转成 windowed 版 `libphy_win.a`（由 `libphy.a` 重建）。
+- `lmacProcessTxComplete`：c6LOS 在 `0x403830e0`（IRAM/ROM 区），
+  IDF 在 `0x420991f8`（flash 映射区）。库代码相同但链接段/地址不同
+  —— windowed ABI 转换的副作用，非轻易可改。
+- sub-33 已证 `phy_track.o` 在 libphy_win.a 与 IDF libphy.a 逐字节相同。
+
+⇒ 闭源库内容本身与 IDF 一致；差异在链接布局 + 端口驱动方式，
+这两者涉及整个端口架构，非单变量可调。
