@@ -14971,3 +14971,36 @@ GDB 读 `g_cnxMgr@0x3fcd8f98`：
 IDF 对照事件序列：`state: init -> auth (0xb0)` → 10ms 后
 `auth -> assoc (0x0)` → `assoc -> run` → GOT_IP；AP 迅速回 AUTH response。
 c6LOS 无任何 state 推进日志。差异仍在 AUTH 帧的 ACK/AP 响应环节。
+
+### §2914-§2917 ★★★★★★★★★★★★ 第276轮 sub-23：根本性架构差异（硬件中断未派发）
+
+双 ELF 静态对照铁证：
+
+**IDF（成功）**：`ic_set_interrupt_handler`@0x4205be20 → OSI 表 +8/+16/+20
+→ `osi_set_intr`(source=2/0) + `osi_set_isr(0, wDev_ProcessFiq)` +
+`osi_ints_on(1)`。`set_isr_wrapper`@0x4209cf94 → `xt_set_interrupt_handler`
+@0x4209fe58 → 把 FIQ 装进 `_xt_interrupt_table`@0x3fc97e58。
+⇒ MAC 硬件中断**真正触发** `wDev_ProcessFiq` → 读/清 `0x60033C3C/40`
+→ 处理 RX/TX-done → assoc→GOT_IP。
+
+**c6LOS（失败）**：`osi_set_isr`@0x4037c70c **只写 s_wifi_isr_fn[] 数组**，
+不写任何向量表；`_vec_level1`@0x4037a1ec **只调 s3_timer_irq**，不查
+`s_wifi_isr_fn`；桥接函数 `s3_win_call_wifi_isr`@0x4037b89c 确实
+`call8 s3_wifi_isr_dispatch`，但**全 ELF 无调用者**。
+⇒ `wDev_ProcessFiq` 只能靠任务轮询 `s3_wifi_isr_dispatch` 调用，
+且轮询自己在 0x420131cd 把 `0x60035128` 强制写成 `0x001FE000`
+（保证 DMA gate 永远非零）⇒ FIQ 每次 `bnez` 跳过事件读取
+⇒ `0x60033C3C=0x01004020` 永久悬挂 ⇒ 无 RX/TX-done ⇒ 无 assoc。
+
+**这解释了此前所有否证**：
+- 清 DMA gate（§2870）无效——轮询会立刻写回非零；
+- pp_post 放行（§2876/§2887）冻结——没有 FIQ 正确处理事件，
+  PP 层状态不对；
+- 手动泵 ppTask（§2886）冻结——没有硬件 FIQ 的根本驱动。
+
+### §2918 最小修复建议（下一轮最高优先级）
+1. 在 `_vec_level1` 中按 `ipend&1/&3` 调用已有桥接函数
+   `s3_win_call_wifi_isr`（windowed→call8），让 MAC 硬件中断真正
+   派发到 `s3_wifi_isr_dispatch` → `wDev_ProcessFiq`；
+2. 去掉轮询对 `0x60035128=0x1FE000` 的强制写入（让 FIQ 能读事件）；
+3. 验证：单次手动调用 `s3_wifi_isr_poll()` 后 `0x60033C3C` 是否归零。
