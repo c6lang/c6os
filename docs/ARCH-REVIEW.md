@@ -14877,3 +14877,34 @@ sub-21 JTAG 实测（决定性）：
 `goal-1` 保持 active。同板 IDF 完整成功，硬件/AP/凭据正常。
 剩余方向：让库的 SA 从 c5 改为 c4（对齐硬件/AP），这是 MAC 差 1
 问题的正确方向，本轮的"硬件迁就库"反向实验已否证。
+
+### §2903-§2904 ★★★★ 第276轮：MAC 差 1 修复后仍无 assoc（关键否证）
+
+实验 `-DS3_MAC_FORCE_STA`：让 `osi_read_mac()`（wifi_glue.c:3403，
+通过 `OSI_SET(_read_mac,...)` 注册到库）对所有 type 都返回 c4。
+
+**GDB 实证修复成功**：
+```
+AUTH 帧 0x3fce0d00: b0 00 00 00 | dc d8 7c 5a 7a 46 |
+                    cc 8d a2 ec 99 c4 | ...    ← SA 已变成 c4！
+硬件 MAC 0x60033000 = ecca28dcc 0000c499       ← c4
+```
+⇒ SA 确实来自 `osi_read_mac(type=1)`，且已成功对齐硬件/AP 的 c4。
+
+**但结果**：`cone0=126 tx=9 assoc=0 gotip=0 authdone=0 rst:c=0 scan1=17`
+—— **与基线完全相同**。修好 MAC 差 1 后 AP 仍不 ACK/不推进 assoc。
+
+⇒ **MAC 差 1 不是 assoc 失败的根因**（虽是真实缺陷，已记录）。真正的
+collision/short-retry 另有原因。sub-22 正在做纯静态逆向确认 MAC 路径，
+本实验已给出更直接的答案（路径确认且否证其为根因）。
+
+已撤销实验、恢复基线（`cone0=126 tx=9 rst:c=0 scan1=17`，工作区干净）。
+
+### §2905 第276轮剩余方向
+
+既然帧合法（sub-21）、MAC 对齐（本轮）、PHY/重传参数对齐（sub-21）、
+PP 层放行会冻结（sub-20），问题可能在于：
+- 帧**实际没有真正发射**到空口（MAC 的 collision 标志是虚假的，
+  源于 TX 描述符/DMA kick 未真正启动）；
+- 或信道不匹配（扫描跳信道后 AUTH 在非 6 信道发出，§2023 的 g_chm 检查）；
+- 或需要空口抓包才能定位（sub-21 的 REMAINING）。
