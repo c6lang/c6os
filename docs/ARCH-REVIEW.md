@@ -14295,3 +14295,37 @@ hdr->used = 0u; wh_merge(hdr);     ← 只标记空闲+合并, 不清零内容
 （OSI_HIT(44) 已有计数）确认 0x3c8 块是否被重复分配；或最直接——
 把 `s3_rc_rec()` 的缓冲改成端口静态常驻（§2849），这样即使库 free
 也不会被复用清零。
+
+### §2851 第272轮实验：s3_rc_rec 改静态缓冲否证 + 打印点精确确认
+
+实验（`-DS3_TIMER_MSG_NO_DROP` + `s3_rc_rec()` 改用端口 `.bss` 静态缓冲）：
+```
+Try=4  ap found=4  BSSID 仍 0:0:0:0:0:0  auth=0  rst:0xc=5
+```
+⇒ 静态缓冲**无效**：`ap found` 读的对象不是 `s3_rc_rec()` 的记录。
+已撤销改动，基线复测 `rst:0xc=0 rst:0x7=0 scan1=17`，工作区干净。
+
+**打印点精确确认**（反汇编 0x4204b679-0x4204b6a1，当前构建）：
+```
+4204b679 l8ui a4, a2, 9   ; 读 BSSID[5]
+4204b67c l8ui a14,a2, 4   ; BSSID[0]
+4204b67f l8ui a15,a2, 5   ; BSSID[1]
+4204b684 l8ui a4, a2, 8   ; BSSID[4]
+4204b68c l8ui a4, a2, 7
+4204b693 l8ui a4, a2, 6
+4204b6a1 call8 wifi_log    ; ap found, mac=%02x...
+```
+⇒ 打印确实读 `a2+4..9`；`a2` 在 0x4204b627 由 `mov a2,a10` 得到。
+而 `a10` 是 timeout_process（0x4204b95f `movi a10,1` 后调 wifi_log）
+调用 handoff 时传给 0x4204b608 的参数——**a10 经过 wifi_log 后不稳定**。
+GDB 减速时 a2 恰好指向正确记录（§2847），自由运行时指向全零对象。
+这是 windowed ABI 参数传递 + 库调用的深层时序问题。
+
+### §2852 目标达成评估（第272轮）
+
+**距离目标仍差三大步**：`ap found`(正确BSSID) → `m f auth`/assoc →
+DHCP `GOT_IP` → HTTPS `status=200`+腾讯网。当前卡在第一步的
+windowed ABI 时序竞态，且多次子代理攻坚（sub-6~sub-14）均 PARTIAL/
+BLOCKED。同板 IDF 参考固件完整成功，证明硬件/AP/凭据完全正常。
+
+目标未达成，`goal-1` 保持 active。
