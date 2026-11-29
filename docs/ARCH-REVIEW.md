@@ -14005,3 +14005,30 @@ g_s3_ets_armf @0x3fcc6d24 = 0    (无槽位失败)
 **下一轮方向**：查 `s3_ets_timer_dispatch` 实现（`grep -n s3_ets_timer_dispatch`），
 对比 `e->expire` 与当前 tick 的判断；确认 `s3_w2c_tick_get()` 是否
 按真实时间推进（§1906 已改成 ccount，但实测虚拟 tick 仍只到 418）。
+
+### §2833 ★★★★★ 第272轮铁证：dispatch 260 万次仅 23 次到期
+
+GDB 运行时读（55 秒基线）：
+```
+g_s3_ets_disp @0x3fcc6d34 = 0x0027d35d (2,608,733 次 dispatch)
+g_s3_ets_fire @0x3fcc6d30 = 0x00000017 (23 次真正触发)
+g_s3_ets_act  @0x3fcc6d2c = 0x00000012 (18 个 active timer)
+g_s3_ets_arm  @0x3fcc6d28 = 0x1e (30 次 arm)
+```
+⇒ 99.999% 的 dispatch 调用没有到期项。`s3_ets_timer_dispatch`
+（wifi_glue.c:5550）的到期判据是 `(i32)(now - e->expire) >= 0`，
+`now = s3_w2c_tick_get()`。若 `s3_w2c_tick_get()` 推进太慢
+（§1906 注释：虚拟 tick 整轮才 418≈4 秒，实际跑了 30 秒），
+则大量 timer 的 expire 永远到不了。
+
+**这直接解释了 `cnx_connect_next_ap_timeout` 为何不触发**：
+它 arm 了（在 30 次里），但 `now` 追不上它的 expire，回调饿死。
+
+**下一步方向（供 sub-10）**：
+1. 读 `s3_w2c_tick_get()` / `s3_tick_sync()` 实现，确认它是否真的按
+   ccount 真实时间推进；§1906 声称已改成 ccount，但实测虚拟 tick
+   仍只到 418 ⇒ 改动可能没生效或 ccount 读数不对。
+2. 直接验证：GDB 读 `s3_w2c_tick_get()` 当前值，等 1 秒再读，看增量
+   是否 ≈ 100 tick（10ms/tick）。若增量远小于 100，就是根因。
+3. 修法方向：让 `s3_w2c_tick_get()` 返回基于 ccount 的真实 tick，
+   而不是被任务调度节流的虚拟 tick。
