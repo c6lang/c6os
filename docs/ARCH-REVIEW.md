@@ -15571,3 +15571,30 @@ S3_NO_PREEMPT 协作式调度，与 IDF 的 rfe+惰性窗口恢复语义不兼�
 **目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
 根因（§3017）明确：MAC FIQ 从未由硬件中断派发，RX 投递链整体死；
 修复需内核级中断子系统重构（已超当前作业边界）。软件单变量路径全部穷尽。
+
+### §3030-§3035 第280轮 sub-39：内核级中断派发完整尝试仍失败
+
+实现了 Path A 完整方案（此前所有局部方案的集大成）：
+- 独立 `_vec_lvl2` 向量 + 4KB 系统栈（放 extheap 洞避开 BSS 溢出）
+- 完整 EPS2/EPC2/a2–a15/SAR/WB/WS 保存
+- IDF 式 `SPILL_ALL_WINDOWS`（wp_vfmt 移 flash 解 IRAM 252B 溢出）
+- `call8 s3_wifi_isr_dispatch` 桥 + `rfi 2`
+- MAC source 0 → CPU int 19、enable bit19
+两轮真板实测（含 a9=a1 修复）均 **57× `rst:0xc`**，
+Saved PC=`0x4037a1f1`(`_vec_level1+5`)，无 `[cca]`/promisc/assoc，
+控制台文本损坏。全部回退。
+
+⇒ **决定性结论**：完整实现所有"局部方案"要素后仍失败，
+windowed ABI 边界无法靠单向量/局部 spill/系统栈解决——库 FIQ 的
+深 call8 链无论从哪个入口向量都会破坏窗口帧。真正需要
+**多层 RTOS 中断地基**（TCB 系统栈记账 + INT_ENTER/EXIT 等价的
+上下文切换 + 兼容 S3_NO_PREEMPT 协作调度的退出 + 中断矩阵重接），
+这是多周重构 + JTAG 窗口状态跟踪的工程，超出当前作业范围。
+
+基线恢复：`cone0=126 tx=9 rst:c=0 scan1=17`，
+`bin md5=a301de390db559ade76c4981f1837a38`（未变），git 干净。
+
+### §3036 第280轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0。
+根因（MAC FIQ 未派发→RX 链死）与修复障碍（windowed ABI 需 RTOS
+级中断地基重构）均已实证确定。软件侧单变量/内核补丁全部穷尽。
