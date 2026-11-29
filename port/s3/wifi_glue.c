@@ -4632,6 +4632,53 @@ void s3_wifi_isr_poll(void)
         extern volatile u32 g_s3_rxfix[4];
         static u32 s_fx;
         s_fx = s_fx + 1u;
+        /* §2764 ★ **CCA / RSSI 直打**：如果 CCA 从不置位，说明射频能量
+         * 根本没进基带 —— 瓶颈就在 RF/PHY，而不是 MAC/DMA/描述符。
+         * 每 32 次泵打一行（约 1 秒一次），不刷屏。 */
+        if ((s_fx & 0x1Fu) == 0u) {
+            extern int phy_get_cca(void);
+            extern int phy_get_rssi(void);
+            extern int s3_ets_printf(const char *, ...);
+            s3_ets_printf("[cca] n=%u cca=%d rssi=%d stat=%08x nxt=%08x lst=%08x\n",
+                          s_fx, phy_get_cca(), phy_get_rssi(),
+                          *(volatile u32 *)(void *)0x60033C3Cu,
+                          *(volatile u32 *)(void *)0x6003308Cu,
+                          *(volatile u32 *)(void *)0x60033090u);
+            s3_ets_printf("[fix] base=%08x rxen=%08x tail=%08x kick=%u\n",
+                          *(volatile u32 *)(void *)0x60033088u,
+                          *(volatile u32 *)(void *)0x60033084u,
+                          g_s3_rxfix[1], g_s3_rxfix[2]);
+        }
+        {   /* §2766 ★★★★★ **直接修链尾 + 踢活。**
+             * 实测 rxdscrnext(0x6003308C) 绝大多数时刻是 0，
+             * 而 rxdscrlast(0x60033090) 恒定 = 0x3FCCABA0(bit24)。
+             * ⇒ 硬件走完 0x3FCCABA0 这个描述符、读到它的 next==0 就停了。
+             * 不猜、不遍历整条链：直接把**硬件自己指出的那个描述符**的
+             * next 接回环首，再把 next 指针写回环首把 DMA 踢活。 */
+            u32 b0 = *(volatile u32 *)(void *)0x60033088u;
+            u32 bs = 0x3FC00000u | (b0 & 0x000FFFFFu);
+            if (bs >= 0x3FC80000u && bs < 0x3FCF0000u) {
+                u32 ls = *(volatile u32 *)(void *)0x60033090u;
+                u32 li = ls & 0x000FFFFFu;
+                if (li >= 0x80u) {
+                    volatile u32 *lt = (volatile u32 *)(void *)(0x3FC00000u | li);
+                    u32 nx = lt[2];
+                    if (nx == 0u) {
+                        lt[2] = bs;
+                        g_s3_rxfix[1] = 0xC1050000u | li;
+                    }
+                }
+                if (*(volatile u32 *)(void *)0x6003308Cu == 0u) {
+                    /* 只写 0x6003308C 不生效（踢完立刻又变 0）⇒ 走完整重启：
+                     * 关 RX → 重写基址/当前指针 → 开 RX，让 DMA 重新读链。 */
+                    *(volatile u32 *)(void *)0x60033084u = 0u;
+                    *(volatile u32 *)(void *)0x60033088u = bs;
+                    *(volatile u32 *)(void *)0x6003308Cu = bs;
+                    *(volatile u32 *)(void *)0x60033084u = 0x80000000u;
+                    g_s3_rxfix[2] = g_s3_rxfix[2] + 1u;
+                }
+            }
+        }
         if ((s_fx & 0x3Fu) == 0x20u) {
             u32 blk = *(volatile u32 *)(void *)0x3FCBBBCCu;   /* wDevCtrl+0 */
             u32 blk8 = *(volatile u32 *)(void *)0x3FCBBBD4u;  /* wDevCtrl+8 */
@@ -4652,9 +4699,10 @@ void s3_wifi_isr_poll(void)
                  * 实测 0x60033090 长期是 `010caa60`（bit24 置位）。若它是
                  * "硬件已完成"的粘性位，DMA 会认为自己早已完成而不再搬运。
                  * 从未有人清过它 —— 单变量实验：清零。 */
-                *(volatile u32 *)(void *)0x60033090u = 0u;
-                *(volatile u32 *)(void *)0x60033094u = 0u;
-                *(volatile u32 *)(void *)0x60033098u = 0u;    /* 当前描述符复位 */
+                /* §2765：§2760 的清零已撤回 —— 实测清零后 rxdscrnext
+                 * 反复变成 0（DMA 没有下一个描述符），而 0x60033094/98
+                 * 是 rxdscrlast 的镜像，清零很可能打断了硬件自己的推进。
+                 * 保留注释作为记录，不再执行。 */    /* 当前描述符复位 */
                 *(volatile u32 *)(void *)0x60033084u = 0x80000000u;
                 g_s3_rxfix[3] = g_s3_rxfix[3] + 1u;
                 /* §2748 ★★★★★ **把 WiFi 射频重新打开。**
