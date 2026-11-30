@@ -1,0 +1,1059 @@
+#!/usr/bin/env node
+/*
+ * Live GitHub Pages acceptance for the wasm Alpine BusyBox TTY.
+ *
+ *   node tools/wasm-browser/check-pages-alpine-live.mjs
+ *   PAGES_URL=https://c6lang.github.io/c6os/ \
+ *     node tools/wasm-browser/check-pages-alpine-live.mjs
+ *
+ * Unlike check-pages-alpine.mjs (static dist layout) and
+ * tools/wasm-alpine-pages/browser/check-browser-tty.mjs (local COOP/COEP
+ * server), this script talks to the deployed site and proves:
+ *
+ *   1. the live document is the Alpine TTY page: its <title> contains
+ *      "Alpine", it loads alpine-page.js (not the legacy tui.js), and the
+ *      published image.json + image/bin/busybox match their sha256;
+ *   2. a fresh headless Chromium with the network cache disabled reaches the
+ *      page, coi-serviceworker.js registers itself, the page reloads and the
+ *      document becomes crossOriginIsolated === true (GitHub Pages cannot send
+ *      COOP/COEP itself);
+ *   3. the page starts the live alpine-worker.bundle.js as a DedicatedWorker,
+ *      which downloads the real image and runs the real wasm ash; its BusyBox
+ *      banner and "/ #" prompt arrive through the SAB output ring;
+ *   4. `echo ALPINE-WASM-OK` typed through window.__ALPINE.type() produces an
+ *      exact guest output line (the echoed command line is rejected), and
+ *      `ls /bin` output contains busybox.
+ *
+ * Every assertion comes from the live deployment or the real guest's output;
+ * there is no static fallback text.  The first visit can take a moment to
+ * register the service worker, so the isolation wait is 120 s, followed by one
+ * cache-bypassing reload and a shorter second wait if needed.
+ *
+ * Success ends with exactly:  PASS: live GitHub Pages Alpine TTY
+ * Failure prints CDP errors, page console output, Worker errors and the
+ * terminal tail, then exits 1.
+ *
+ * Env:
+ *   PAGES_URL=...                  default https://c6lang.github.io/c6os/
+ *   CHROMIUM=/usr/bin/chromium
+ *   PAGES_RELOAD_TIMEOUT_MS=120000 first service-worker/reload budget
+ *   PAGES_RELOAD_RETRY_MS=60000    second budget after one cache-less reload
+ *   PAGES_PROMPT_TIMEOUT_MS=120000 wait for banner + prompt
+ *   PAGES_COMMAND_TIMEOUT_MS=30000 wait for each guest command
+ */
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { promises as fsp } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const CHROMIUM = process.env.CHROMIUM || '/usr/bin/chromium';
+const EXPECTED_ECHO = 'ALPINE-WASM-OK';
+const BANNER_RE = /BusyBox v\d+\.\d+\.\d+/;
+const PROMPT_RE = /\/ #/;
+const CDP_COMMAND_TIMEOUT_MS = 30000;
+
+function envInt(name, fallback) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+function normalizePagesUrl(raw) {
+  let url;
+  try {
+    url = new URL(String(raw));
+  } catch (error) {
+    throw new Error('PAGES_URL is not a valid URL: ' + raw);
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error('PAGES_URL must be http(s), got ' + url.protocol);
+  }
+  if (!url.pathname.endsWith('/')) url.pathname += '/';
+  return url.href;
+}
+
+const PAGES_URL = normalizePagesUrl(
+  process.env.PAGES_URL || 'https://c6lang.github.io/c6os/'
+);
+const RELOAD_TIMEOUT_MS = envInt('PAGES_RELOAD_TIMEOUT_MS', 120000);
+const RELOAD_RETRY_MS = envInt('PAGES_RELOAD_RETRY_MS', 60000);
+const PROMPT_TIMEOUT_MS = envInt('PAGES_PROMPT_TIMEOUT_MS', 120000);
+const COMMAND_TIMEOUT_MS = envInt('PAGES_COMMAND_TIMEOUT_MS', 30000);
+const LIVE_FETCH_TIMEOUT_MS = envInt('PAGES_LIVE_FETCH_TIMEOUT_MS', 45000);
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const log = (...args) => console.log('[pages-live]', ...args);
+const sha256 = (buffer) => createHash('sha256').update(buffer).digest('hex');
+
+function truncate(text, max) {
+  const value = String(text == null ? '' : text);
+  return value.length > max
+    ? value.slice(0, max) + '\n... <' + (value.length - max) + ' chars>'
+    : value;
+}
+
+function linesOf(text) {
+  return String(text || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/, ''));
+}
+
+function tailLines(text, max) {
+  return linesOf(text).slice(-max).join('\n');
+}
+
+/* ---- live deployment preflight (Node, no browser, no cache) -------------- */
+
+async function fetchLive(url, label) {
+  let response;
+  try {
+    response = await fetch(url, {
+      cache: 'no-store',
+      redirect: 'follow',
+      headers: {
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
+        'User-Agent': 'c6os-live-pages-check/1',
+      },
+      signal: AbortSignal.timeout(LIVE_FETCH_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new Error('GET ' + label + ' failed: ' +
+      ((error && error.message) || error) + ' (' + url + ')');
+  }
+  let body;
+  try {
+    body = Buffer.from(await response.arrayBuffer());
+  } catch (error) {
+    throw new Error('GET ' + label + ' body failed: ' +
+      ((error && error.message) || error));
+  }
+  if (!response.ok) {
+    throw new Error('GET ' + label + ' -> HTTP ' + response.status + ' (' + url + ')');
+  }
+  return {
+    url,
+    status: response.status,
+    contentType: String(response.headers.get('content-type') || ''),
+    body,
+  };
+}
+
+async function checkLiveDeployment() {
+  const page = await fetchLive(PAGES_URL, 'page document');
+  const html = page.body.toString('utf8');
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  if (!titleMatch) {
+    throw new Error('live page has no <title>: ' + PAGES_URL);
+  }
+  const title = titleMatch[1].replace(/\s+/g, ' ').trim();
+  if (!/Alpine/i.test(title)) {
+    throw new Error('live <title> is ' + JSON.stringify(title) +
+      '; expected it to contain "Alpine"');
+  }
+  if (!/alpine-page\.js/i.test(html)) {
+    throw new Error('live page does not load alpine-page.js (not the Alpine TTY page)');
+  }
+  if (/tui\.js/i.test(html)) {
+    throw new Error('live page still loads tui.js (legacy TUI leaked into the root page)');
+  }
+  if (!/coi-serviceworker\.js/i.test(html)) {
+    throw new Error('live page does not load coi-serviceworker.js');
+  }
+  log('live document: HTTP ' + page.status + ', ' + page.body.length +
+    ' bytes, <title>=' + JSON.stringify(title));
+
+  const manifestRes = await fetchLive(
+    new URL('image.json', PAGES_URL).href, 'image.json');
+  let manifest;
+  try {
+    manifest = JSON.parse(manifestRes.body.toString('utf8'));
+  } catch (error) {
+    throw new Error('live image.json is not valid JSON: ' +
+      ((error && error.message) || error));
+  }
+  if (!manifest || manifest.format !== 'wasm-linux-alpine-image/1' ||
+      !Array.isArray(manifest.entries) || manifest.entries.length === 0) {
+    throw new Error('live image.json is not a wasm-linux-alpine-image/1 manifest');
+  }
+  const busyboxEntry = manifest.entries.find((entry) =>
+    entry && entry.kind === 'file' && entry.path === '/bin/busybox');
+  const busyboxMeta = manifest.busybox || busyboxEntry || {};
+  const busyboxBytes = Number(busyboxMeta.bytes);
+  const busyboxSha256 = String(
+    busyboxMeta.sha256 || (busyboxEntry && busyboxEntry.sha256) || '').toLowerCase();
+  if (!Number.isInteger(busyboxBytes) || busyboxBytes <= 0) {
+    throw new Error('live image.json has no valid busybox size: ' +
+      JSON.stringify(busyboxMeta.bytes));
+  }
+  if (!/^[0-9a-f]{64}$/.test(busyboxSha256)) {
+    throw new Error('live image.json has no valid busybox sha256: ' +
+      JSON.stringify(busyboxMeta.sha256 || ''));
+  }
+  if (!busyboxEntry) {
+    throw new Error('live image.json has no /bin/busybox file entry');
+  }
+
+  const busyboxRes = await fetchLive(
+    new URL('image/bin/busybox', PAGES_URL).href, 'image/bin/busybox');
+  const actualBusyboxBytes = busyboxRes.body.length;
+  const actualBusyboxSha256 = sha256(busyboxRes.body);
+  if (actualBusyboxBytes !== busyboxBytes) {
+    throw new Error('live image/bin/busybox is ' + actualBusyboxBytes +
+      ' bytes, image.json says ' + busyboxBytes);
+  }
+  if (actualBusyboxSha256 !== busyboxSha256) {
+    throw new Error('live image/bin/busybox sha256 ' + actualBusyboxSha256 +
+      ' != image.json ' + busyboxSha256);
+  }
+  log('live image: ' + manifest.entries.length + ' entries, busybox ' +
+    busyboxBytes + ' bytes sha256 ' + busyboxSha256);
+
+  const bundleRes = await fetchLive(
+    new URL('alpine-worker.bundle.js', PAGES_URL).href,
+    'alpine-worker.bundle.js');
+  const bundleBytes = bundleRes.body.length;
+  if (bundleBytes < 100000) {
+    throw new Error('live alpine-worker.bundle.js is only ' + bundleBytes + ' bytes');
+  }
+  if (!/javascript/i.test(bundleRes.contentType)) {
+    throw new Error('live alpine-worker.bundle.js content-type is ' +
+      JSON.stringify(bundleRes.contentType));
+  }
+  log('live worker bundle: HTTP ' + bundleRes.status + ', ' + bundleBytes +
+    ' bytes, ' + bundleRes.contentType);
+
+  // The legacy TUI page is not part of the Alpine TTY acceptance; report it
+  // when present but do not fail an otherwise healthy Alpine deployment.
+  let agentBytes = null;
+  try {
+    const agentRes = await fetchLive(new URL('agent.html', PAGES_URL).href, 'agent.html');
+    if (!/text\/html/i.test(agentRes.contentType)) {
+      throw new Error('content-type is ' + JSON.stringify(agentRes.contentType));
+    }
+    agentBytes = agentRes.body.length;
+    log('live agent.html: HTTP ' + agentRes.status + ', ' + agentBytes +
+      ' bytes (legacy TUI page still published)');
+  } catch (error) {
+    log('note: live agent.html unavailable (not part of this acceptance): ' +
+      ((error && error.message) || error));
+  }
+
+  return {
+    entries: manifest.entries.length,
+    busyboxBytes,
+    busyboxSha256,
+    bundleBytes,
+    agentBytes,
+  };
+}
+
+/* ---- minimal CDP client --------------------------------------------------- */
+
+function parseConsoleArg(arg) {
+  if (!arg) return '';
+  if (arg.value !== undefined) {
+    return typeof arg.value === 'string' ? arg.value : JSON.stringify(arg.value);
+  }
+  if (arg.unserializableValue !== undefined) return arg.unserializableValue;
+  if (arg.description) return arg.description;
+  return arg.type || '?';
+}
+
+function connectCdp(wsUrl) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    const pending = new Map();
+    const listeners = new Map();
+    let nextId = 1;
+    let opened = false;
+    let closed = false;
+
+    const api = {
+      send(method, params = {}) {
+        if (closed) return Promise.reject(new Error('CDP socket closed before ' + method));
+        const id = nextId++;
+        return new Promise((res, rej) => {
+          const timer = setTimeout(() => {
+            pending.delete(id);
+            rej(new Error('CDP timeout: ' + method));
+          }, CDP_COMMAND_TIMEOUT_MS);
+          pending.set(id, {
+            resolve: (value) => { clearTimeout(timer); res(value); },
+            reject: (error) => { clearTimeout(timer); rej(error); },
+          });
+          ws.send(JSON.stringify({ id, method, params }));
+        });
+      },
+      on(method, fn) {
+        if (!listeners.has(method)) listeners.set(method, []);
+        listeners.get(method).push(fn);
+      },
+      close() {
+        try { ws.close(); } catch { /* ignore */ }
+      },
+    };
+
+    ws.addEventListener('open', () => {
+      opened = true;
+      resolve(api);
+    });
+    ws.addEventListener('error', () => {
+      if (!opened) reject(new Error('DevTools websocket error'));
+    });
+    ws.addEventListener('close', () => {
+      closed = true;
+      for (const entry of pending.values()) entry.reject(new Error('CDP socket closed'));
+      pending.clear();
+    });
+    ws.addEventListener('message', (event) => {
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      if (message.id) {
+        const entry = pending.get(message.id);
+        if (!entry) return;
+        pending.delete(message.id);
+        if (message.error) {
+          entry.reject(new Error(message.error.message || JSON.stringify(message.error)));
+        } else {
+          entry.resolve(message.result);
+        }
+      } else if (message.method) {
+        for (const fn of listeners.get(message.method) || []) {
+          try {
+            fn(message.params || {});
+          } catch (error) {
+            console.error('[pages-live] listener error: ' + error);
+          }
+        }
+      }
+    });
+  });
+}
+
+async function waitDevToolsPort(profileDir, timeoutMs) {
+  const file = path.join(profileDir, 'DevToolsActivePort');
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const text = await fsp.readFile(file, 'utf8');
+      const port = parseInt(text.split(/\r?\n/)[0], 10);
+      if (Number.isInteger(port) && port > 0) return port;
+    } catch { /* not written yet */ }
+    await sleep(50);
+  }
+  throw new Error('chromium did not write DevToolsActivePort within ' + timeoutMs + 'ms');
+}
+
+async function waitPageTarget(port, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch('http://127.0.0.1:' + port + '/json/list');
+      if (response.ok) {
+        const list = await response.json();
+        const page = list.find((target) =>
+          target.type === 'page' && target.webSocketDebuggerUrl);
+        if (page) return page;
+      }
+      lastError = new Error('/json/list -> HTTP ' + response.status);
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(100);
+  }
+  throw new Error('no page target from DevTools: ' +
+    ((lastError && lastError.message) || 'timeout'));
+}
+
+async function evalInPage(cdp, expression) {
+  const result = await cdp.send('Runtime.evaluate', {
+    expression,
+    returnByValue: true,
+    awaitPromise: false,
+    userGesture: true,
+  });
+  if (result && result.exceptionDetails) {
+    return { __exception: result.exceptionDetails.text || 'exception' };
+  }
+  return result && result.result ? result.result.value : undefined;
+}
+
+/*
+ * Records the document.title sequence from document-start.  The page driver
+ * sets document.title to its state ("BOOT", "RUNNING", ...), so the static
+ * <title> from the served HTML is only visible to an observer installed
+ * before the module script runs.
+ */
+const TITLE_OBSERVER_SOURCE = `(() => {
+  'use strict';
+  if (window.__PAGES_TITLE_LOG) return;
+  window.__PAGES_TITLE_LOG = [];
+  const record = () => {
+    let title = '';
+    try { title = String(document.title || ''); } catch (error) { return; }
+    const list = window.__PAGES_TITLE_LOG;
+    if (title && list[list.length - 1] !== title) list.push(title.slice(0, 200));
+  };
+  try {
+    new MutationObserver(record).observe(document, {
+      childList: true, subtree: true, characterData: true
+    });
+  } catch (error) { /* engines without MutationObserver */ }
+  record();
+  document.addEventListener('DOMContentLoaded', record);
+  window.addEventListener('load', record);
+})();`;
+
+const PROBE_EXPR = `(() => {
+  const alpine = window.__ALPINE || null;
+  let status = null;
+  let statusError = null;
+  let text = '';
+  let textLen = 0;
+  if (alpine) {
+    try { status = alpine.status(); }
+    catch (error) { statusError = String((error && error.message) || error); }
+    try { text = String(alpine.termText() || ''); }
+    catch (error) { text = ''; }
+    textLen = text.length;
+    text = text.slice(-200000);
+  }
+  let controller = null;
+  try {
+    controller = navigator.serviceWorker && navigator.serviceWorker.controller
+      ? navigator.serviceWorker.controller.scriptURL : null;
+  } catch (error) { controller = null; }
+  return JSON.stringify({
+    href: String(location.href),
+    title: String(document.title || ''),
+    titleLog: Array.isArray(window.__PAGES_TITLE_LOG)
+      ? window.__PAGES_TITLE_LOG.slice(-12) : [],
+    hasAlpine: !!alpine,
+    coi: window.crossOriginIsolated === true,
+    sab: typeof SharedArrayBuffer === 'function',
+    b0: window.__B0_COI__ || null,
+    swController: controller,
+    userAgent: String(navigator.userAgent || ''),
+    status: status,
+    statusError: statusError,
+    text: text,
+    textLen: textLen
+  });
+})()`;
+
+async function probe(cdp) {
+  const raw = await evalInPage(cdp, PROBE_EXPR);
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function probeSafe(cdp) {
+  try {
+    return await probe(cdp);
+  } catch {
+    return null;
+  }
+}
+
+function describeProbe(value) {
+  if (!value) return 'no probe (page context not available yet)';
+  const status = value.status || {};
+  return 'href=' + JSON.stringify(value.href) + ' coi=' + value.coi +
+    ' hasAlpine=' + value.hasAlpine + ' title=' + JSON.stringify(value.title) +
+    ' state=' + JSON.stringify(status.state) +
+    ' stage=' + JSON.stringify(status.stage) +
+    ' b0=' + JSON.stringify(value.b0) +
+    ' swController=' + JSON.stringify(value.swController);
+}
+
+function findGuestOutputLine(text, expected) {
+  /*
+   * Guest output can start on the same line as the shell prompt: ash writes
+   * "/ # " without a newline and a command's first output byte follows it.
+   * Strip a leading prompt before comparing, while still rejecting the echoed
+   * "echo <word>" command line.
+   */
+  return linesOf(text).filter((line) => {
+    const value = line.replace(/^.*?\/ #\s*/, '').trim();
+    return value === expected;
+  });
+}
+
+function findLine(text, regex) {
+  return linesOf(text).filter((line) => regex.test(line));
+}
+
+/*
+ * Return only guest output produced after `mark` (an absolute transcript
+ * length measured before typing).  Probe transcripts are tail-capped, so map
+ * the absolute mark into the returned window.
+ */
+function freshText(value, mark) {
+  const text = String(value.text || '');
+  const dropped = Math.max(0, Number(value.textLen || text.length) - text.length);
+  return text.slice(Math.max(0, mark - dropped));
+}
+
+async function waitFor(cdp, predicate, timeoutMs, label) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = null;
+  let nextNote = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    try {
+      last = await probe(cdp);
+      if (last && last.status && last.status.state === 'FAILED') {
+        throw new Error('page FAILED: ' + (last.status.error || '<no error>') +
+          (last.status.workerError && last.status.workerError.stack
+            ? '\n' + last.status.workerError.stack
+            : ''));
+      }
+      if (last && predicate(last)) return last;
+    } catch (error) {
+      if (String((error && error.message) || error).startsWith('page FAILED')) {
+        throw error;
+      }
+      lastError = error;
+    }
+    if (Date.now() >= nextNote) {
+      log('still waiting for ' + label + ' (' +
+        Math.max(0, Math.round((deadline - Date.now()) / 1000)) + 's left): ' +
+        describeProbe(last));
+      nextNote += 5000;
+    }
+    await sleep(150);
+  }
+  throw new Error('timeout waiting for ' + label + ' after ' + timeoutMs +
+    'ms: ' + describeProbe(last) +
+    (last ? '\nterminal tail:\n' + truncate(tailLines(last.text, 30), 3000) : '') +
+    (lastError ? '\nlast probe error: ' + ((lastError && lastError.message) || lastError) : ''));
+}
+
+async function waitForIsolation(cdp, timeoutMs, label) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = null;
+  let nextNote = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    try {
+      last = await probe(cdp);
+      if (last && last.b0) {
+        const state = String(last.b0.state || '');
+        if (state === 'gave-up' || state === 'register-failed' ||
+            state === 'insecure-context' || state === 'no-service-worker') {
+          const error = new Error('coi-serviceworker ' + state + ': ' +
+            (last.b0.error || '<no error>'));
+          error.coiFatal = true;
+          throw error;
+        }
+      }
+      if (last && last.hasAlpine && last.coi) return last;
+    } catch (error) {
+      if (error && error.coiFatal) throw error;
+      lastError = error;
+    }
+    if (Date.now() >= nextNote) {
+      log('waiting for cross-origin isolation (' + label + ', ' +
+        Math.max(0, Math.round((deadline - Date.now()) / 1000)) + 's left): ' +
+        describeProbe(last));
+      nextNote += 5000;
+    }
+    await sleep(150);
+  }
+  const error = new Error('timeout waiting for crossOriginIsolated after ' +
+    timeoutMs + 'ms (' + label + '): ' + describeProbe(last) +
+    (last ? '\nterminal tail:\n' + truncate(tailLines(last.text, 20), 2000) : '') +
+    (lastError ? '\nlast probe error: ' + ((lastError && lastError.message) || lastError) : ''));
+  error.coiTimeout = true;
+  throw error;
+}
+
+async function ensureIsolation(cdp) {
+  try {
+    return await waitForIsolation(cdp, RELOAD_TIMEOUT_MS, 'first load');
+  } catch (firstError) {
+    if (firstError && !firstError.coiFatal && !firstError.coiTimeout) throw firstError;
+    const before = await probeSafe(cdp);
+    log('cross-origin isolation not reached on the first pass: ' +
+      ((firstError && firstError.message) || firstError));
+    log('first pass probe: ' + describeProbe(before));
+    log('retrying once with a cache-bypassing reload (up to ' +
+      RELOAD_RETRY_MS + 'ms)');
+    try {
+      await cdp.send('Page.reload', { ignoreCache: true });
+    } catch (error) {
+      throw new Error('Page.reload failed: ' +
+        ((error && error.message) || error) + ' (after: ' +
+        ((firstError && firstError.message) || firstError) + ')');
+    }
+    try {
+      return await waitForIsolation(cdp, RELOAD_RETRY_MS, 'retry');
+    } catch (secondError) {
+      secondError.message += '\n(after one retry; first pass: ' +
+        ((firstError && firstError.message) || firstError) + ')';
+      throw secondError;
+    }
+  }
+}
+
+async function typeInPage(cdp, text) {
+  const expression =
+    '(() => { try { return window.__ALPINE.type(' + JSON.stringify(text) + '); } ' +
+    'catch (error) { return "ERR:" + error; } })()';
+  return evalInPage(cdp, expression);
+}
+
+async function typeWithCdp(cdp, text) {
+  await evalInPage(cdp, 'window.__ALPINE ? window.__ALPINE.focus() : false');
+  for (const char of text) {
+    if (char === '\r' || char === '\n') {
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyDown', key: 'Enter', code: 'Enter',
+        windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+        text: '\r', unmodifiedText: '\r',
+      });
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyUp', key: 'Enter', code: 'Enter',
+        windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+      });
+      continue;
+    }
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyDown', key: char, text: char, unmodifiedText: char,
+    });
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyUp', key: char,
+    });
+  }
+}
+
+async function runGuestCommand(cdp, command, mark, matcher, label) {
+  const typed = await typeInPage(cdp, command);
+  if (typeof typed === 'string' && typed.startsWith('ERR:')) {
+    throw new Error('window.__ALPINE.type() failed: ' + typed);
+  }
+  log('typed via window.__ALPINE.type(' + JSON.stringify(command) +
+    ') -> bytes queued=' + JSON.stringify(typed));
+  try {
+    return await waitFor(
+      cdp,
+      (value) => value.hasAlpine && value.status &&
+        matcher(freshText(value, mark)),
+      COMMAND_TIMEOUT_MS,
+      label
+    );
+  } catch (firstError) {
+    log('window.__ALPINE.type() produced no ' + label +
+      '; falling back to CDP key events');
+    await typeWithCdp(cdp, command);
+    try {
+      return await waitFor(
+        cdp,
+        (value) => value.hasAlpine && value.status &&
+          matcher(freshText(value, mark)),
+        COMMAND_TIMEOUT_MS,
+        label + ' (CDP keys)'
+      );
+    } catch (secondError) {
+      secondError.message += '\n(first attempt via __ALPINE.type(): ' +
+        ((firstError && firstError.message) || firstError) + ')';
+      throw secondError;
+    }
+  }
+}
+
+/* ---- main ---------------------------------------------------------------- */
+
+async function main() {
+  const startedAt = Date.now();
+  let chromium = null;
+  let cdp = null;
+  let profileDir = null;
+  const consoleLines = [];
+  const chromiumLog = [];
+  const networkFailures = [];
+  const requestUrls = new Map();
+  const mainFrameNavigations = [];
+
+  const cleanup = async () => {
+    if (cdp) cdp.close();
+    if (chromium) {
+      try { chromium.kill('SIGKILL'); } catch { /* ignore */ }
+      if (chromium.exitCode === null && chromium.signalCode === null) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 3000);
+          chromium.once('exit', () => { clearTimeout(timer); resolve(); });
+        });
+      }
+    }
+    if (profileDir) {
+      try {
+        await fsp.rm(profileDir, { recursive: true, force: true });
+      } catch { /* ignore */ }
+    }
+  };
+
+  const dumpDiagnostics = async (lastProbe) => {
+    console.error('[pages-live] page console (last 60):');
+    if (!consoleLines.length) console.error('[pages-live]   <none>');
+    for (const line of consoleLines.slice(-60)) {
+      console.error('[pages-live]   ' + truncate(line, 900));
+    }
+    console.error('[pages-live] network failures (last 20):');
+    if (!networkFailures.length) console.error('[pages-live]   <none>');
+    for (const failure of networkFailures.slice(-20)) {
+      console.error('[pages-live]   ' + truncate(JSON.stringify(failure), 900));
+    }
+    console.error('[pages-live] chromium stderr/stdout (tail):');
+    const tail = chromiumLog.slice(-20);
+    if (!tail.length) console.error('[pages-live]   <none>');
+    for (const line of tail) console.error('[pages-live]   ' + truncate(line, 900));
+    if (!lastProbe) return;
+    console.error('[pages-live] page probe:');
+    console.error(truncate(JSON.stringify({
+      href: lastProbe.href,
+      title: lastProbe.title,
+      titleLog: lastProbe.titleLog,
+      crossOriginIsolated: lastProbe.coi,
+      sharedArrayBuffer: lastProbe.sab,
+      serviceWorker: lastProbe.b0,
+      serviceWorkerController: lastProbe.swController,
+      navigations: mainFrameNavigations,
+    }, null, 2), 6000));
+    console.error('[pages-live] window.__ALPINE.status():');
+    console.error(truncate(JSON.stringify(lastProbe.status, null, 2), 10000));
+    if (lastProbe.statusError) {
+      console.error('[pages-live] status() error: ' + lastProbe.statusError);
+    }
+    const workerLog = (lastProbe.status && lastProbe.status.workerLog) || [];
+    if (workerLog.length) {
+      console.error('[pages-live] worker log (tail):');
+      for (const line of workerLog.slice(-20)) {
+        console.error('[pages-live]   ' + truncate(line, 900));
+      }
+    }
+    console.error('[pages-live] terminal tail:');
+    console.error(truncate(tailLines(lastProbe.text, 40), 5000));
+  };
+
+  try {
+    await fsp.access(CHROMIUM, 0o1).catch(() => {
+      throw new Error('chromium not executable: ' + CHROMIUM +
+        ' (set CHROMIUM=/path/to/chromium)');
+    });
+
+    log('pages url: ' + PAGES_URL);
+    const live = await checkLiveDeployment();
+
+    profileDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'pages-alpine-live-'));
+    const args = [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu',
+      '--disable-dev-shm-usage',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-background-networking',
+      '--disable-component-update',
+      '--disable-sync',
+      '--disable-extensions',
+      '--mute-audio',
+      '--window-size=1280,900',
+      '--remote-allow-origins=*',
+      '--remote-debugging-port=0',
+      '--user-data-dir=' + profileDir,
+      'about:blank',
+    ];
+    chromium = spawn(CHROMIUM, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    chromium.stdout.on('data', (buffer) => {
+      for (const line of String(buffer).split(/\r?\n/)) {
+        if (line.trim()) chromiumLog.push('stdout: ' + line);
+      }
+    });
+    chromium.stderr.on('data', (buffer) => {
+      for (const line of String(buffer).split(/\r?\n/)) {
+        if (line.trim()) chromiumLog.push('stderr: ' + line);
+      }
+    });
+    chromium.once('error', (error) => chromiumLog.push('spawn error: ' + error.message));
+
+    const devtoolsPort = await waitDevToolsPort(profileDir, 20000);
+    const version = await (await fetch(
+      'http://127.0.0.1:' + devtoolsPort + '/json/version')).json();
+    log('chromium pid=' + chromium.pid + ' devtools port=' + devtoolsPort);
+    log('chromium: ' + version.Browser);
+
+    const target = await waitPageTarget(devtoolsPort, 10000);
+    cdp = await connectCdp(target.webSocketDebuggerUrl);
+
+    cdp.on('Runtime.consoleAPICalled', (params) => {
+      const line = '[page:' + (params.type || 'log') + '] ' +
+        (params.args || []).map(parseConsoleArg).join(' ');
+      consoleLines.push(line);
+      log(truncate(line, 1000));
+    });
+    cdp.on('Runtime.exceptionThrown', (params) => {
+      const details = params.exceptionDetails || {};
+      const text = (details.exception && details.exception.description) ||
+        details.text || 'uncaught exception';
+      const line = '[page:exception] ' + text;
+      consoleLines.push(line);
+      console.error('[pages-live] ' + truncate(line, 1000));
+    });
+    cdp.on('Log.entryAdded', (params) => {
+      const entry = params.entry || {};
+      const line = '[page:' + (entry.level || 'log') + '] ' + (entry.text || '') +
+        (entry.url ? ' ' + entry.url : '');
+      consoleLines.push(line);
+      if (entry.level === 'error') console.error('[pages-live] ' + truncate(line, 1000));
+      else log(truncate(line, 1000));
+    });
+    cdp.on('Page.frameNavigated', (params) => {
+      const frame = params.frame || {};
+      if (!frame.parentId && frame.url && frame.url !== 'about:blank') {
+        mainFrameNavigations.push(frame.url);
+        log('main-frame navigation #' + mainFrameNavigations.length + ': ' + frame.url);
+      }
+    });
+    cdp.on('Network.requestWillBeSent', (params) => {
+      if (params.requestId && params.request && params.request.url) {
+        requestUrls.set(params.requestId, params.request.url);
+        if (requestUrls.size > 1000) {
+          const oldest = requestUrls.keys().next().value;
+          requestUrls.delete(oldest);
+        }
+      }
+    });
+    cdp.on('Network.loadingFailed', (params) => {
+      networkFailures.push({
+        type: params.type || '?',
+        errorText: params.errorText || '?',
+        blockedReason: params.blockedReason || null,
+        url: requestUrls.get(params.requestId) || null,
+        canceled: params.canceled === true,
+      });
+      if (networkFailures.length > 100) networkFailures.shift();
+    });
+    cdp.on('ServiceWorker.workerVersionUpdated', (params) => {
+      for (const versionInfo of params.versions || []) {
+        log('service worker version: ' + JSON.stringify({
+          scriptURL: versionInfo.scriptURL,
+          status: versionInfo.status,
+          runningStatus: versionInfo.runningStatus,
+        }));
+      }
+    });
+    cdp.on('ServiceWorker.workerErrorReported', (params) => {
+      const message = (params.errorMessage && params.errorMessage.errorMessage) || '?';
+      const line = '[service-worker:error] ' + message;
+      consoleLines.push(line);
+      console.error('[pages-live] ' + truncate(line, 1000));
+    });
+
+    await cdp.send('Runtime.enable');
+    await cdp.send('Log.enable');
+    await cdp.send('Page.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+    try {
+      await cdp.send('Network.clearBrowserCache');
+    } catch { /* optional */ }
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: TITLE_OBSERVER_SOURCE,
+    });
+    try {
+      await cdp.send('ServiceWorker.enable');
+    } catch (error) {
+      log('ServiceWorker domain unavailable: ' +
+        ((error && error.message) || error));
+    }
+
+    const navigation = await cdp.send('Page.navigate', { url: PAGES_URL });
+    if (navigation && navigation.errorText) {
+      log('Page.navigate reported: ' + navigation.errorText);
+    }
+    log('navigated; waiting for coi-serviceworker reload and ' +
+      'crossOriginIsolated (first budget ' + RELOAD_TIMEOUT_MS + 'ms)');
+
+    const isolated = await ensureIsolation(cdp);
+    const currentUrl = new URL(isolated.href);
+    const wantedUrl = new URL(PAGES_URL);
+    if (currentUrl.origin !== wantedUrl.origin ||
+        !currentUrl.pathname.startsWith(wantedUrl.pathname)) {
+      throw new Error('page settled on ' + isolated.href + ', expected ' + PAGES_URL);
+    }
+    log('page url: ' + isolated.href);
+    log('crossOriginIsolated: ' + isolated.coi +
+      ' (sharedArrayBuffer=' + isolated.sab + ')');
+    log('document title now: ' + JSON.stringify(isolated.title));
+    log('title log: ' + JSON.stringify(isolated.titleLog));
+    if (!isolated.titleLog.some((title) => /Alpine/i.test(String(title)))) {
+      log('note: the page driver overwrites document.title with its state; ' +
+        'the served <title> ' + JSON.stringify(isolated.title) +
+        ' was checked live before navigation');
+    }
+    log('service worker: controller=' + JSON.stringify(isolated.swController) +
+      ' reloads=' + JSON.stringify(isolated.b0) +
+      ' navigations=' + mainFrameNavigations.length);
+
+    const ready = await waitFor(
+      cdp,
+      (value) => value.hasAlpine && value.coi && value.status &&
+        value.status.worker === true &&
+        BANNER_RE.test(value.text) && PROMPT_RE.test(value.text),
+      PROMPT_TIMEOUT_MS,
+      'real BusyBox banner and / # prompt'
+    );
+    const status = ready.status;
+    const env = status.workerEnv || {};
+
+    if (status.worker !== true) throw new Error('page status.worker is false');
+    if (env.crossOriginIsolated !== true) {
+      throw new Error('worker is not cross-origin isolated: ' + JSON.stringify(env));
+    }
+    if (env.hasWindow !== false) {
+      throw new Error('Alpine is not running in a Worker: scope=' +
+        JSON.stringify(env.scope) + ' hasWindow=' + JSON.stringify(env.hasWindow));
+    }
+    if (env.sharedArrayBuffer !== true) {
+      throw new Error('SharedArrayBuffer is unavailable inside the Worker');
+    }
+    log('worker scope: ' + env.scope + ' (hasWindow=' + env.hasWindow +
+      ', crossOriginIsolated=' + env.crossOriginIsolated +
+      ', sharedArrayBuffer=' + env.sharedArrayBuffer + ')');
+    log('worker location: ' + env.location);
+    log('worker UA: ' + (env.userAgent || 'n/a'));
+    log('tty: ' + status.cols + 'x' + status.rows +
+      '; hostExec=' + JSON.stringify(status.options && status.options.hostExec));
+
+    const bannerLine = findLine(ready.text, BANNER_RE).slice(-1)[0];
+    log('guest banner: ' + JSON.stringify(String(bannerLine || '').trim()));
+    const promptLine = findLine(ready.text, PROMPT_RE).slice(-1)[0];
+    log('guest prompt: ' + JSON.stringify(String(promptLine || '').trim()));
+
+    const workerImage = status.image || {};
+    const workerBusybox = workerImage.busybox || {};
+    if (Number.isInteger(workerImage.entries) && workerImage.entries !== live.entries) {
+      throw new Error('worker installed ' + workerImage.entries +
+        ' image entries, live manifest has ' + live.entries);
+    }
+    if (!workerBusybox.sha256) {
+      log('warning: worker image metadata has no busybox sha256; ' +
+        'using the live manifest value');
+    } else if (String(workerBusybox.sha256).toLowerCase() !== live.busyboxSha256) {
+      throw new Error('worker busybox sha256 ' + workerBusybox.sha256 +
+        ' != live image/bin/busybox ' + live.busyboxSha256);
+    }
+    if (Number.isInteger(workerBusybox.bytes) &&
+        workerBusybox.bytes !== live.busyboxBytes) {
+      throw new Error('worker busybox bytes ' + workerBusybox.bytes +
+        ' != live image/bin/busybox ' + live.busyboxBytes);
+    }
+    log('image: entries=' + (workerImage.entries || '?') +
+      ' files=' + (workerImage.files || '?') +
+      ' links=' + (workerImage.links || '?') +
+      ' copiedBytes=' + (workerImage.copiedBytes || '?') +
+      ' busybox=' + JSON.stringify({
+        bytes: workerBusybox.bytes || live.busyboxBytes,
+        sha256: workerBusybox.sha256 || live.busyboxSha256,
+      }));
+
+    // ---- command 1: echo (exact guest output line, not the echo) ----------
+    const beforeEcho = await probeSafe(cdp);
+    const echoMark = beforeEcho ? beforeEcho.textLen : ready.textLen;
+    // window.__ALPINE.type('echo ALPINE-WASM-OK\r')
+    const echoCommand = 'echo ' + EXPECTED_ECHO + '\r';
+    const echoProbe = await runGuestCommand(
+      cdp,
+      echoCommand,
+      echoMark,
+      (text) => findGuestOutputLine(text, EXPECTED_ECHO).length > 0,
+      'guest output line ' + EXPECTED_ECHO
+    );
+    const echoLines = findGuestOutputLine(freshText(echoProbe, echoMark), EXPECTED_ECHO);
+    if (!echoLines.length) {
+      throw new Error('no exact guest output line ' + EXPECTED_ECHO);
+    }
+    log('assertion: exact guest output line ' + JSON.stringify(EXPECTED_ECHO) +
+      ' (raw line ' + JSON.stringify(echoLines.slice(-1)[0].trim()) +
+      '; echoed command rejected)');
+
+    // ---- command 2: ls /bin ----------------------------------------------
+    const beforeLs = await probeSafe(cdp);
+    const lsMark = beforeLs ? beforeLs.textLen : echoProbe.textLen;
+    const lsProbe = await runGuestCommand(
+      cdp,
+      'ls /bin\r',
+      lsMark,
+      (text) => findLine(text, /\bbusybox\b/).length > 0,
+      'ls /bin guest output containing busybox'
+    );
+    const lsLines = findLine(freshText(lsProbe, lsMark), /\bbusybox\b/);
+    if (!lsLines.length) throw new Error('ls /bin output does not contain busybox');
+    log('assertion: ls /bin guest output contains busybox: ' +
+      JSON.stringify(lsLines.slice(-2).map((line) => line.trim())));
+
+    // ---- evidence ---------------------------------------------------------
+    const final = await probeSafe(cdp) || lsProbe;
+    const finalStatus = final.status || status;
+    const finalEnv = finalStatus.workerEnv || env;
+    const guestOutBytes = Number(finalStatus.guestOutBytes ||
+      (finalStatus.stats && finalStatus.stats.guestOutBytes) || 0);
+    const guestInBytes = Number(finalStatus.guestInBytes ||
+      (finalStatus.stats && finalStatus.stats.guestInBytes) || 0);
+    if (!(guestOutBytes > 0)) {
+      throw new Error('guest output byte counter is not positive: ' +
+        JSON.stringify(finalStatus.guestOutBytes));
+    }
+    log('page url: ' + final.href);
+    log('crossOriginIsolated: window=' + final.coi +
+      ' worker=' + finalEnv.crossOriginIsolated);
+    log('worker scope: ' + finalEnv.scope +
+      ' (hasWindow=' + finalEnv.hasWindow +
+      ', sharedArrayBuffer=' + finalEnv.sharedArrayBuffer + ')');
+    log('service worker: controller=' + JSON.stringify(final.swController) +
+      ' state=' + JSON.stringify(final.b0));
+    log('image sha256: ' + (workerBusybox.sha256 || live.busyboxSha256) +
+      ' (busybox ' + (workerBusybox.bytes || live.busyboxBytes) + ' bytes)');
+    log('guest bytes: in=' + guestInBytes + ' out=' + guestOutBytes +
+      ' readCalls=' + finalStatus.readCalls +
+      ' waitCalls=' + finalStatus.waitCalls);
+    log('worker stages: ' + JSON.stringify(finalStatus.stage));
+    log('guest stats: ' + JSON.stringify(finalStatus.stats || null));
+    log('terminal tail:');
+    const transcriptTail = tailLines(final.text, 30).trimEnd();
+    if (transcriptTail) console.log(transcriptTail);
+
+    await cleanup();
+    console.log('PASS: live GitHub Pages Alpine TTY');
+    return 0;
+  } catch (error) {
+    const reason = (error && (error.stack || error.message)) || String(error);
+    let lastProbe = null;
+    try {
+      if (cdp) lastProbe = await probe(cdp);
+    } catch { /* ignore */ }
+    await dumpDiagnostics(lastProbe);
+    console.error('[pages-live] elapsed ' +
+      ((Date.now() - startedAt) / 1000).toFixed(1) + 's');
+    console.error('[pages-live] FAIL: ' + reason);
+    await cleanup();
+    return 1;
+  }
+}
+
+main()
+  .then((code) => process.exit(code))
+  .catch((error) => {
+    console.error('[pages-live] fatal: ' + ((error && error.stack) || error));
+    console.error('FAIL: live GitHub Pages Alpine TTY');
+    process.exit(1);
+  });
