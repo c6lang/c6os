@@ -1485,22 +1485,25 @@ static void *osi_zalloc(u32 n)            { return osi_calloc(1u, n); }
  * 内核对象布局在这里按值内嵌（OsSem/OsQueue/OsEvent 都是纯 POD，字段与
  * include/c6os/{sem,queue,event}.h 完全一致）。                               */
 typedef struct { u32 count; u32 max; u32 magic; u32 waiters; } WOsSem;
-/* §2241 ★★★★★ **c6 内核里的 `OsQueue` 比 C 端口这份定义多 4 字节。**
+/* §2705 ★★★★★ **队列字段布局必须与内核 `OsQueue` 完全一致。**
  *
- * 反汇编 `os_queue_init_ex`（0x42014d4c，c6 编译产物，
- * 强符号，覆盖了 port/s3/fast.c 里的同名弱符号）实测写入偏移：
- *     +0  buf       +8  item_size   +12 cap
- *     +16 head      +20 tail        +24 count
- *     +28 **magic** +32 waiters_get +36 waiters_put
- * 而 C 端口这份定义算出来的是 magic@+24。
+ * 反汇编**当前链接进来的** `os_queue_init_ex`（0x42016a4c，call0 强符号，
+ * 覆盖了 port/s3/fast.c 里的弱符号）实测写入偏移：
+ *     +0  buf          +4  item_size    +8  cap
+ *     +12 head         +16 tail         +20 count
+ *     +24 **magic**    +28 waiters_get  +32 waiters_put
+ * ⇒ `OsQueue` 是 **36 字节**、magic 在 +24，**没有** pad4。
  *
- * 结果：端口的 `WQ` 是 36 字节的 `WOsQueue`，内核按 40 字节操作 ——
- * `q->q.magic` 落在 +28/+32 两处不同的位置 ⇒ 内核认为队列 magic 非法
- * ⇒ `os_queue_get_item()` 直接拒绝 ⇒ **ppTask 永远拿不到消息**
- * （真板实测队列里堆了 31 条，recv 成功次数恒 0）。
+ * §2241 当年读错了偏移，以为"内核比端口多 4 字节"于是在 buf 后补了 pad4，
+ * 方向正好反了：补上之后端口读 item_size/cap/count/magic 全部后移 4 字节
+ * （真板实测 `q->q.count` 读出来就是内核放在 +24 的 magic 0x51E5C6A5），
+ * 所有队列诊断与判定因此失真。本轮按实测布局删掉 pad4。
  *
- * 修法：补一个 4 字节占位，让布局与内核一致。 */
-typedef struct { u8 *buf; u32 pad4; u32 item_size; u32 cap; u32 head; u32 tail;
+ * 真板核对（xphyQueue=0x3fcc75fc，&q->q=q+4）：
+ *   +4 buf=3fcc765c  +8 item_size=8  +12 cap=416(0x1a0)
+ *   +16 head=0  +20 tail=1  +24 count=1  +28 magic=0x51e5c6a5  ✔
+ * 也就是说 init 消息一直**留在队列里**没被取走 —— 正是本轮的环形等待。 */
+typedef struct { u8 *buf; u32 item_size; u32 cap; u32 head; u32 tail;
                  u32 count; u32 magic; u32 waiters_get; u32 waiters_put; } WOsQueue;
 typedef struct { u32 bits; u32 magic; } WOsEvent;
 typedef struct { u32 owner; u32 count; u32 magic; } WOsMutex;
@@ -1936,6 +1939,19 @@ static u32 g_sp_n = 0u;
 static u32 g_rc_n = 0u;
 static u32 g_fr_n = 0u;
 static u32 g_gr_n = 0u;
+/* §2706 ★★★★★ **windowed 队列桥返回后不能再用调用者寄存器里的 q/item。**
+ *
+ * 真板取证（本轮）：主任务 `pp_post(6, init_msg)` 成功后唤醒阻塞在
+ * `s3_w2c_queue_get` 里的 ppTask，桥返回时窗口状态坍缩 ——
+ * `a5`(=q) 变 0、`a1` 变 0x60000、WB=14/WS=0x4000，随后
+ * `0x4037d694: l32i.n a10,a5,28`（读 q->q.count）LoadProhibited
+ * （EXCVADDR=0x1c），板子停在坏 sp 闸门 0x4037a301。
+ *
+ * 因此凡是"桥调用之后还要用"的值，一律先落到 .bss —— 内存不受窗口轮转
+ * 影响。队列指针也一起存，重试路径不再从寄存器取。 */
+static u32 g_recv_cnt_pre = 0u;
+static u32 g_recv_item_v  = 0u;
+static u32 g_recv_q_v     = 0u;
 volatile u32 g_recv_seq = 0u;
 #ifdef S3_WIFI_NOBLOCK
 u32 g_wifi_noblock = 1u;   /* §916: 编译期打开，测试"windowed 深调用链阻塞即崩"假说 */
@@ -2578,11 +2594,21 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
         c[3] = (u32)(void *)q;
         c[4] = q->q.count;
         c[5] = (u32)item;
+        g_recv_cnt_pre = q->q.count;
+        g_recv_item_v  = (u32)item;
+        g_recv_q_v     = (u32)(void *)&q->q;
     }
 #ifdef S3_QCOUNT
     { extern volatile u32 g_s3_qget; g_s3_qget = g_s3_qget + 1u; }
 #endif
-    if (ticks == 0u) {
+    /* §2706 ★★★★★ **ppTask 绝不能在深窗口的队列桥上阻塞。**
+     *
+     * 真板取证：主任务 put 成功后 ppTask 从阻塞的 `s3_w2c_queue_get` 返回，
+     * 窗口状态坍缩（a5=q=0、a1=0x60000），紧接着的诊断读 q->q.count 就
+     * LoadProhibited。改成**非阻塞 try**（普通 W2C 壳，内部不切任务），
+     * 空队列由 s3_recv_retry() 用 delay 轮询 —— 完全绕开"阻塞桥返回"
+     * 这条已经证伪的路径。非 ppTask 调用者仍走原来的阻塞语义。 */
+    if (ticks == 0u || s3_w2c_current_task() == 2u) {
         r = s3_w2c_queue_try_get((void *)&q->q, item);
     } else {
         r = s3_w2c_queue_get((void *)&q->q, item, w_ticks(ticks));
@@ -2591,6 +2617,7 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
         volatile u32 *c = (volatile u32 *)0x50000EE0u;
         u32 v = c[6]; if (v > 1000000u) { v = 0u; } c[6] = v + 1u;
         c[7] = (u32)(int)r;
+        c[8] = g_recv_q_v;
     }
     /* §1875 ★★★★ **ppTask 到底收到了什么？** 记进 RTC 0x50000C00（flash 助手，
      * 零 IRAM 成本）：[0]=计数 [1+2k]=item[0](sig) [2+2k]=item[4](msg)，
@@ -2612,7 +2639,7 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
         {
             u32 kk4 = (kk & 3u) * 4u;
             gd[kk4]      = (u32)(int)r;
-            gd[kk4 + 1u] = q->q.count;
+            gd[kk4 + 1u] = g_recv_cnt_pre;   /* §2706 桥返回后不再解引用 q */
             gd[kk4 + 2u] = s3_w2c_current_task();
             gd[kk4 + 3u] = *(volatile u32 *)0x3fcef904u;
         }
@@ -2653,7 +2680,8 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
 #ifdef S3_KEEP_PPTASK
     if (r != 0 && ticks != 0u) {
         extern int s3_recv_retry(void *kq, void *item, u32 ticks);
-        r = s3_recv_retry((void *)&q->q, item, ticks);
+        /* §2706 队列指针/出参一律从 .bss 取，不再依赖桥返回后的寄存器 */
+        r = s3_recv_retry((void *)g_recv_q_v, (void *)g_recv_item_v, ticks);
     }
 #endif
     /* §1878 这里原来写 QDIAG[1..3]（-r/ticks/count），失败信息已由
@@ -2870,20 +2898,26 @@ void s3_pp_task_entry(void *arg)
     g_s3_diag[36] = 0xEEEE0000u;         /* 退出了 */
 }
 
-/* §1878 阻塞式 recv 失败后的重试（flash，零 IRAM 成本）。 */
+/* §2706 ★★★★★ 阻塞式 recv 失败后的重试（flash，零 IRAM 成本）。
+ *
+ * **不再调用阻塞版 `s3_w2c_queue_get`**：真板取证显示 ppTask 从那条
+ * 阻塞桥返回时窗口坍缩（a5=q=0、a1=0x60000 ⇒ 随后 LoadProhibited）。
+ * 改成"非阻塞 try + delay 让出"的纯轮询：
+ *   · try_get 内部不切任务（只拿对象锁 + rsil），返回路径是干净的；
+ *   · delay 是早就被真板验证过的阻塞桥（深度也够），用它把 CPU 让出去。
+ * 循环**不设上限**：ppTask 一旦退出整个协议栈就停摆，宁可让它带着
+ * delay 空转（其它任务照常跑），也不能让它返回失败。 */
 __attribute__((section(".flash.text")))
 int s3_recv_retry(void *kq, void *item, u32 ticks)
 {
-    extern int s3_w2c_queue_get(void *q, void *item, u32 ticks);
+    extern int s3_w2c_queue_try_get(void *q, void *out);
     extern int s3_w2c_task_delay(u32 ticks);
-    u32 n = 0u;
     int r;
+    (void)ticks;
     for (;;) {
-        s3_w2c_task_delay(1);
-        r = s3_w2c_queue_get(kq, item, ticks);
+        r = s3_w2c_queue_try_get(kq, item);
         if (r == 0) { return 0; }
-        n = n + 1u;
-        if (n >= 60000u) { return r; }   /* 约 1 分钟还不行才真正返回失败 */
+        s3_w2c_task_delay(1);
     }
 }
 
