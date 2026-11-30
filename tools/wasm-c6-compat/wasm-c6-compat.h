@@ -17,7 +17,10 @@
  *      the link).
  *   3) llvm-link.c refers to s1->llvm_compile_only.  That field exists
  *      only when TCC_TARGET_LLVM is defined; this build keeps the common
- *      llvm_emit_only field, so alias the name at compile time.
+ *      llvm_emit_only field, so alias the name at compile time.  A separate
+ *      LLVM-backend object is compiled with -DTCC_TARGET_LLVM (where both
+ *      fields really exist) and therefore sets WASM_C6_COMPAT_NO_LLVM_ALIAS
+ *      to suppress that alias.
  *
  * execvp/setjmp/longjmp/sem_* are declared by the musl headers and are
  * provided by the wasm32-linux sysroot's libc.a, so the link resolves them
@@ -39,6 +42,8 @@ pid_t fork(void);
 #endif
 
 /* llvm-link.c:191 (TCC_TARGET_LLVM-only field name). */
+#ifndef WASM_C6_COMPAT_NO_LLVM_ALIAS
 #define llvm_compile_only llvm_emit_only
+#endif
 
 #endif /* WASM_C6_COMPAT_H */
