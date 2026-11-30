@@ -16068,3 +16068,28 @@ TX-done/sched 空指针卡死（与 vif+228 修复互补的另一障碍）；
 **目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
 两个互补修复已保留（ic_set_trc 初始化 RC 槽 + vif+228 绑定合法 node），
 剩余共同障碍仍是真实硬件 TX-done 中断/sched 附着（多周 RTOS 地基重构）。
+
+### §3155-§3159 第291轮 sub-54：最终集成实验（附着成功但apnum=0阻断点）
+
+三修复（ic_set_trc+vif+228+rcGetSched 直调）同时启用实验：
+- `S3_RC_ATTACH` 编译器直调 `rcGetSched(trc=0x3fcd0c30,inst=0x3fcef308)`：
+  `inst+28: 0x300→0x3fcbbe67`（合法 sched）、`rst:0xc=0`、
+  `sched is null=0` —— **RC 附着链路首次完整走通**。
+- **但** `vif+228=0x100` 未绑定：本轮 `apnum=0`、`s3_auth_push` 回调
+  未触发（RTC E4=0），强制路径的两种 node 替身方案都触发
+  `rst:0xc`(_vec_default, PC=0x4037a1e9) ⇒ 撤销。
+- `our_tx_eb=0`、TX 停在 tx=8、`connect status 0→0`、无 assoc/GOT_IP。
+
+结论：即使 rcGetSched 附着成功，没有真实 AUTH 帧（ap-found 未触发、
+node 未绑定）仍走不到 lmacProcessTxSuccess，TX-done 状态机必须真实
+硬件中断驱动——与 sub-49/51 完全一致。
+
+**监督者决定不提交此实验代码**：`S3_RC_ATTACH` 依赖硬编码运行态地址
+（0x3fcef860 trc 表、0x3ff1ee58 instance），跨构建漂移、脆弱且无功能
+收益；两个通用基础设施修复（ic_set_trc/vif+228）已足够。已回退实验
+代码、重烧基线确认。
+
+### §3160 第291轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+根因最终确认不变：必须真实硬件 TX-done 中断 + ap-found 真实 node 绑定
+（需多周 RTOS 地基重构/稳定 AP 扫描）。所有软件单变量与集成路径穷尽。
