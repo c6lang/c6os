@@ -439,12 +439,14 @@ R7 证明了 guest make 能在源树里编译，V1 的 GitHub HTTPS clone 也单
 5. 仍不宣称 uya-agent 已自己驱动这套命令：若没有 agent tool loop，报告
    `agent-driven V3: not yet`，只把脚本化单会话标为 V1-V3 scripted。
 
-### R8 实跑结果（2026-，脚本化单会话，file://）
+### R8 实跑结果（脚本化单会话）
+
+默认 `file://` 入口实跑（当前 HEAD 为 `0ccbdc9`）：
 
 ```
 $ node tools/wasm-v4/check-vps-session.mjs
 PASS: V1 guest git clone via host spawn bridge (allow=["git"]),
-  HEAD=b7bf063598e1dc2cd4df50b1822d0a1c8ef061b0
+  HEAD=0ccbdc9c9aa0c1644af8f4b487aae692289ae951
 PASS: V2 guest make check-wasm-core in the cloned tree
   (c6 x5, ll-link x5, merge x1, validate x1), 127639 byte c6os.wasm
 PASS: V3 guest validator + host oracle in the same guest root
@@ -470,16 +472,16 @@ PASS: V1-V3 scripted single-session clone+build inside wasm-linux
   `WASM_GUEST`/`wasm` 计数与 `kernel/tick.c6` 是否存在；不会覆盖上游
   Makefile 来冒充通过。
 
-### R8 HTTPS 实跑结果
+### R8 HTTPS 实跑结果（代理环境）
 
-本地提交已快进推送到 `origin/main`（`1820f57`），随后在代理环境跑完整
-HTTPS 单会话：
+`origin/main` 已包含 R7/R8 提交（当前远端 HEAD
+`0ccbdc9c9aa0c1644af8f4b487aae692289ae951`），用本机代理跑完整 HTTPS：
 
 ```
 $ https_proxy=http://127.0.0.1:2334 \
   node tools/wasm-v4/check-vps-session.mjs --https
 PASS: V1 guest git clone via host spawn bridge (allow=["git"]),
-  HEAD=1820f57ce37f767b73d3e4ff277217654aa03ca6
+  HEAD=0ccbdc9c9aa0c1644af8f4b487aae692289ae951
 PASS: V2 guest make check-wasm-core in the cloned tree
   (c6 x5, ll-link x5, merge x1, validate x1), 127639 byte c6os.wasm
 PASS: V3 guest validator + host oracle in the same guest root
@@ -488,12 +490,15 @@ PASS: V1-V3 scripted single-session clone+build inside wasm-linux
 
 - clone 的 URL 是真实 `https://github.com/c6lang/c6os.git`；HEAD 由 guest
   git 解析，并与 clone 的 `.git` 实际 HEAD 交叉校验。
+- 同一条 `--https` 命令在清空标准代理环境变量后，本轮实测以
+  `BLOCKED at stage clone`（rc=3）结束：一次是 native git 连接
+  github.com:443 超时，另一次环境报 TLS 连接中断。因此只确认“代理可达时
+  HTTPS 全链通过”，不宣称无代理直连；脚本对无网络/无代理保留 BLOCKED，
+  不伪造 PASS。
 - V2 的每个 TU 都由 guest 内 `/bin/c6.wasm` 生成 IR，guest ll-link/merge/
   validate 完成；`native tool spawn log: ""`。
-- `--https` 在没有出网/代理时仍以 `BLOCKED at stage clone` 结束；本轮实测
-  用了本机代理，不把“有代理”冒充“无网络也能跑”。若克隆到的 HEAD 缺少
-  `WASM_GUEST=1` 配方，则改报 `BLOCKED at stage guest-make`，不覆盖上游
-  Makefile 来冒充通过。
+- 若克隆到的 HEAD 缺少 `WASM_GUEST=1` 配方，脚本改报
+  `BLOCKED at stage guest-make`，不覆盖上游 Makefile 来冒充通过。
 - 仍未达成的是 **agent-driven V3**：这套命令由脚本驱动，uya-agent 自己
   还没有发起 shell 工具循环；core 仍是 host oracle only，V4 未宣称。
 
