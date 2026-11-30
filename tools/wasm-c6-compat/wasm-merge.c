@@ -24,15 +24,21 @@
  *     modules' data to a disjoint region and rewrite their data offsets AND
  *     the i32.const/i64.const address immediates in their code by the same
  *     delta (c6 IR pointer constants are zero-extended i64 values too);
+ *   - shift every dynamic call_indirect table index of a module by that
+ *     module's table base in the merged table, by emitting an explicit
+ *     i32.const <base> / i32.add immediately before the call_indirect, and
+ *     remap its type index; code-section and body lengths are re-encoded;
  *   - preserve exported names, deduplicate only the shared `memory` export,
  *     and report a real collision as an error.
  *
  * SCOPE, STATED HONESTLY: this is a bounded transformer for the module subset
  * the guest linker emits.  code bodies are decoded instruction-by-instruction
  * for the MVP opcode set; post-MVP opcodes, imported memories/tables,
- * computed call_indirect table indices (whose index base would need a
- * runtime add after table merging), passive segments and non-constant data
- * offsets are rejected with named diagnostics rather than silently mangled.
+ * passive segments and non-constant data offsets are rejected with named
+ * diagnostics rather than silently mangled.  A computed call_indirect index
+ * is an ordinary table-relative index and is relocated with an explicit
+ * runtime add; only a non-zero table immediate (multi-table extension) is
+ * rejected.
  * Pointer constants are identified by the emitting linker's data-address
  * range; an integer literal that happens to land in that range is treated as
  * an address, which is the unavoidable ambiguity of a stripped wasm binary.
@@ -963,9 +969,26 @@ static Buf rewrite_expr(const uint8_t *p, size_t len, const Module *m, int is_co
 			bput(&out, op); wu32(&out, m->funcmap[x]);
 			break;
 		}
-		case 0x11:
-			die("%s: unsupported call_indirect (computed table-index relocation)", m->path);
+		case 0x11: {
+			uint32_t ti = ru32(&r);
+			uint8_t tbl = rbyte(&r);
+			if (ti >= m->ntype)
+				die("%s: call_indirect type index out of bounds", m->path);
+			if (tbl != 0)
+				die("%s: call_indirect table index out of bounds", m->path);
+			/* The source index addresses the module's own table, whose
+			 * element segment was moved to m->tablebase in the merged
+			 * table.  Add the base to the computed index on the stack,
+			 * immediately before the call, preserving the call arguments
+			 * underneath it.  Re-encoding here also fixes the body size
+			 * and the enclosing code-section size. */
+			if (m->tablebase) {
+				bput(&out, 0x41); ws64(&out, (int64_t)m->tablebase);
+				bput(&out, 0x6a); /* i32.add */
+			}
+			bput(&out, op); wu32(&out, m->typemap[ti]); bput(&out, 0);
 			break;
+		}
 		case 0x20: case 0x21: case 0x22: {
 			uint32_t x = ru32(&r);
 			bput(&out, op); wu32(&out, x);

@@ -228,6 +228,51 @@ socket/DNS、PTY/作业控制、dlopen、强制配额与块设备语义。没有
 4. **验收边界不变**：`make check-wasm-core` 在 guest 内 `hostExec` 关闭完整
    退出 0 才可宣布目标完成；本轮之前 goal 保持 active。
 
+## 第 4 轮后续计划（R6）
+
+1. **补齐 c6os IR 覆盖**：在已通过的 `wasm_core_main.ll` 与 `tick.ll` 之外，
+   把 `port_wasm.c6`、`c6os_wasm.c6`、`wasm_syscall.c6` 三个真实 TU 也在 guest
+   内翻译为合法 wasm；逐项报告 unsupported 指令与计数，禁止跳过指令。
+2. **guest 多模块合并**：实现一个 guest 内的 wasm 模块合并器（解析多个已翻译
+   wasm 的 type/function/global/export/import/code/data，解析跨模块引用并
+   产出单个合法 wasm），目标是把 5 个 TU 的译文合并成一个可验证模块。
+   这不等同于 clang/LLD，但能验证 guest 自链接的可行性。
+3. **guest 全链验收**：构造 `hostExec` 关闭的 `make check-wasm-core` 等价检查：
+   guest c6 `--emit-llvm` → guest IR→wasm → guest 合并 → guest 结构验证 →
+   guest 运行核心导出。若任一环失败，必须给出精确失败环节，不得跳过。
+4. **完成判据不变**：只有 guest 内完整跑通并产出 `c6os.wasm` 才可宣布目标
+   完成；此前 goal 保持 active。
+
+## R6 当前进展与剩余阻塞
+
+`node tools/wasm-c6-compat/check-wasm-merge.mjs` PASS：guest 内 4 模块
+（core/tick/extra/fp）合并后，`fp_call_through(20,22)=42`，合并器确实把
+`call_indirect` 的模块内表索引按 `tablebase` 重定位；畸形输入仍逐项报错，
+native 工具 spawn 日志为空。`check-guest-wasm-core.mjs` 也已走通
+c6os 5 TU 的 guest 翻译、合并和 guest 结构验证：
+
+```
+wasm-merge: 5 modules -> /c6os.wasm (121578 bytes, 78 defined funcs, 20 data segs)
+wasm-validate: PASS: wasm-validate: c6os
+```
+
+但全链仍未 PASS：host oracle 调用合并后的 `c6os_run()` 会无限循环（用
+`tools/wasm-run/run-wasm-core.js` 对同一 `c6os.wasm` 复现，10s 超时），
+没有输出 `c6os wasm core: hello`。根因不是数据段或 wasm 结构，而是
+**跨模块函数指针的 table base 归属**：
+
+- `wasm_core_main.ll` 用 `ptrtoint ptr @wasm_core_task to i64` 把任务入口
+  物化为 wasm table 索引，传给 `c6os_wasm` 的 `wasm_task_create` 保存；
+- `c6os_wasm` 的 `wasm_sched_run` 在**另一个模块**里执行 `call_indirect`；
+- 当前合并器只在调用点加“调用者模块”的 `tablebase`，不知道指针来自
+  `wasm_core_main`，于是调度到错误函数并进入死循环。
+
+下一步修复必须把函数指针在**物化点**（`ptrtoint ptr @func`）就重定位，而
+不是只在调用点加重定位；这需要 `wasm-ll-link` 输出函数指针常量位置元数据，
+`wasm-merge` 按该模块的 `tablebase` 改写，并同步更新 `check-wasm-merge` 的
+断言。修复前不得把“5 TU 可翻译/可合并/可结构验证”当成全核运行通过，也
+不得用 host oracle 超时冒充 PASS。
+
 ## 风险
 
 - wasm 单实例无真实 fork COW；线程需要 shared memory + futex + TLS 切换，
