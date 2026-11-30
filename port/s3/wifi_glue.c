@@ -2209,6 +2209,9 @@ void s3_delay_advance(u32 ticks)
     /* §1745：每 10 tick 把库装的 WiFi ISR 调一遍（见 s3_wifi_isr_poll）。 */
     {
         extern void s3_wifi_isr_poll(void);
+        /* §NEW：ISR 侧只置 pending（中断里不能进 windowed 代码），
+         * 这里把它的待办一起消费掉，保证"ISR 想轮询"不会丢。 */
+        extern volatile u32 g_isr_poll_pend;
         static u32 n = 0u;
         n = n + 1u;
 #ifdef S3_PUMP_EVERY_TICK
@@ -2218,9 +2221,13 @@ void s3_delay_advance(u32 ticks)
          * 泵太慢会把 PHY 的模拟跟踪饿死 ⇒ 解调单元在错误的工作点上
          * 跑 ⇒ 能量检测能触发、解调结果却是噪声（正是实测症状）。 */
         (void)n;
+        g_isr_poll_pend = 0u;
         s3_wifi_isr_poll();
 #else
-        if ((n % 10u) == 0u) { s3_wifi_isr_poll(); }
+        if (((n % 10u) == 0u) || (g_isr_poll_pend != 0u)) {
+            g_isr_poll_pend = 0u;
+            s3_wifi_isr_poll();
+        }
 #endif
     }
 #endif
@@ -2296,6 +2303,8 @@ void s3_real_wait_ms(u32 ms)
         if ((t - t0) >= span) { break; }
         if ((t - tp) >= 240000u) {
             tp = t;
+            /* §NEW：消费 ISR 侧置的 pending（ISR 里不能进 windowed 代码）。 */
+            { extern volatile u32 g_isr_poll_pend; g_isr_poll_pend = 0u; }
             s3_wifi_isr_poll();
             /* §1885 每毫秒顺手 drain 一次 ppq==7 定时器消息（auth/assoc 超时
              * 就是靠这条消息驱动的；ppTask 死了，只能我们自己跑）。 */

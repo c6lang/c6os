@@ -29,6 +29,17 @@ u32 s3_ccount_now(void)
 
 /* §2347 中断里要调的"晚绑定"函数指针（IRAM 侧只做一次间接调用）。 */
 extern void (*g_isr_poll_late)(void);
+/* §NEW call0→windowed 桥（port/s3/win_bridge.S）。g_isr_poll_late 指向的
+ * `s3_wifi_isr_poll` 是 windowed 编译（开场 `entry a1,48`），而本文件用
+ * `-mabi=call0` 编译，直接 `g_isr_poll_late()` 会被编成 `callx0`
+ * （CALLINC=0、窗口不旋转）⇒ 被调者的 `entry` 在中断上下文(EXCM=1)里抛异常
+ * ⇒ double exception ⇒ `_vec_default` ⇒ rst:0xc 软复位循环。 */
+extern void s3_win_call_isr_poll(void (*fn)(void));
+/* §NEW ISR→任务上下文的"库 ISR 轮询待办"位：ISR 只写它（纯内存 store，
+ * 不跨 ABI、不碰窗口），由任务上下文里已有的泵消费并真正调用
+ * `s3_wifi_isr_poll()`（见 port/s3/wifi_glue.c 的 s3_delay_advance /
+ * s3_real_wait_ms）。 */
+volatile u32 g_isr_poll_pend;
 
 void s3_irq_set_hook(void (*fn)(void))
 {
@@ -600,7 +611,30 @@ void *s3_timer_irq(u32 frame_sp)
     /* §2347 **让库注册的 ISR 第一次从硬件中断路径被调用**
      * （评审 docs/ARCH-REVIEW.md 建议的最小改动）。
      * 用函数指针做晚绑定，IRAM 侧只多一次间接调用。 */
-    if (g_isr_poll_late != 0) { g_isr_poll_late(); }
+    /* §NEW ★★★★★ **本 ISR 里绝不能进 windowed 代码**（连合法桥也不行）。
+     *
+     * 迭代实测（真板 GDB，0x50000100）：
+     *   ① 旧写法 `g_isr_poll_late()` = call0 里 `callx0` 进 windowed 的
+     *     `s3_wifi_isr_poll`（`entry a1,48`）：double exception，
+     *     depc = s3_wifi_isr_poll 的 entry、epc1=0x40378c39(port_putc+0x29)、
+     *     ps=0x00060010(EXCM=1)、windowbase=0xa、windowstart=0x550。
+     *   ② 改走 `s3_win_call_isr_poll` 桥（PS.WOE=1 + `a9=sp` + `callx8`，
+     *     与真板已验证的 s3_win_call_timer_dispatch 同款）：**现场一字不变**,
+     *     depc 仍然 = s3_wifi_isr_poll 的 entry(0x42013664)、cause=0。
+     *   ⇒ 结论：`entry` 在本端口的 level-1 中断上下文里根本不能执行
+     *     （`_vec_level1` 用 `rotw -1` 借寄存器，窗口账目不是 windowed ABI
+     *     期望的"call8 之后"状态；EXCM=1 又让任何窗口事件升级成
+     *     double exception）。与 ABI 用什么 call 无关，所以桥也救不了。
+     *
+     * 现在的做法：ISR 侧**只置一个 pending 位**（纯内存写，零 ABI 跨越），
+     * 真正的 `s3_wifi_isr_poll()` 由任务上下文里已有的泵执行 ——
+     * `s3_delay_advance()`（每 10 tick）和 `s3_real_wait_ms()`（每 1ms）
+     * 早就无条件在调它（§1745/§1845），所以轮询频率不受影响。 */
+    if (g_isr_poll_late != 0) { g_isr_poll_pend = 1u; }
+#ifdef S3_ISR_POLL_BRIDGE
+    /* 实验开关：保留"从 ISR 走桥"这条路径用于对照（会复位，别开）。 */
+    if (g_isr_poll_late != 0) { s3_win_call_isr_poll(g_isr_poll_late); }
+#endif
     if (g_hook != 0) {
         g_hook();
     }
