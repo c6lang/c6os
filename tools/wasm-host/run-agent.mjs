@@ -703,8 +703,52 @@ function ensureAgentWasm() {
       while (e < buf.length && buf[e] !== 0 && e - s < cap) e++;
       return buf.subarray(s, e).toString('utf8');
     };
+    // PROTOTYPE ONLY: optional explicit host spawn bridge for the patched
+    // full agent (tools/wasm-probe/uya-full/guest-exec-patch.py).  The default
+    // agent artifact never imports this, and unpatched builds are unaffected.
+    // It is enabled only when UYA_GUEST_EXEC_ROOT points at a staged guest
+    // root; otherwise it returns -ENOSYS, preserving the old behaviour.
+    const ENOSYS = 38;
+    const GUEST_EXEC_RUN = path.join(ROOT, 'tools/wasm-host/guest-exec-run.mjs');
+    const writeGuestCString = (ptr, cap, bytes) => {
+      const p = ptr >>> 0;
+      const c = num(cap);
+      if (!p || c <= 0) return;
+      const mem = new Uint8Array(agentInstance.exports.memory.buffer);
+      const n = Math.min(bytes.length, c - 1);
+      mem.set(bytes.subarray(0, n), p);
+      mem[p + n] = 0;
+    };
+    const guestExec = (cmdPtr, cwdPtr, outPtr, outCap, errPtr, errCap) => {
+      const root = process.env.UYA_GUEST_EXEC_ROOT;
+      if (!root) return -ENOSYS;
+      if (!fs.existsSync(root)) {
+        console.error('[guest-exec] UYA_GUEST_EXEC_ROOT does not exist: ' + root);
+        return -1;
+      }
+      const cmd = cstr(cmdPtr, 65536);
+      const cwd = cstr(cwdPtr, 4096) || '/';
+      if (!cmd) return -1;
+      const req = JSON.stringify({
+        root, cwd, cmd, allowGit: cmd.includes('git clone'),
+      });
+      const r = spawnSync(process.execPath, [GUEST_EXEC_RUN, req], {
+        encoding: null, timeout: 5 * 60 * 1000, maxBuffer: 32 * 1024 * 1024,
+      });
+      const stdout = r.stdout && r.stdout.length ? r.stdout : Buffer.alloc(0);
+      const stderr = r.stderr && r.stderr.length ? r.stderr : Buffer.alloc(0);
+      writeGuestCString(outPtr, outCap, stdout);
+      writeGuestCString(errPtr, errCap, stderr);
+      const rc = r.error ? -1 : (typeof r.status === 'number' ? r.status : -1);
+      // Never log the command text or any environment value.
+      console.error('[guest-exec] rc=' + rc + ' out=' + stdout.length +
+                    'B err=' + stderr.length + 'B');
+      return rc;
+    };
     const env = {
       uya_wasm_syscall: (...args) => agentSyscall(args),
+      uya_guest_exec: (cmdPtr, cwdPtr, outPtr, outCap, errPtr, errCap) =>
+        guestExec(cmdPtr, cwdPtr, outPtr, outCap, errPtr, errCap),
       uya_win_envp: () => agentEnvpPtr,
       uya_win_prepare: () => ttyPrepare(),
       uya_win_restore: () => { ttyRestore(); },

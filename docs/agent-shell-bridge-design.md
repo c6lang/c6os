@@ -67,7 +67,31 @@ guest root/tool 安装逻辑，不把 host shell 冒充 guest。
    `PASS: wasm uya-agent run_shell via guest bridge`，失败用
    `BLOCKED at stage ...`，不得用 PARTIAL 冒充 PASS。
 
-## 4. 风险
+## 4. R9a 原型状态（2026-11-30）
+
+已实现一个**不进入默认 artifact**的 guest-exec 原型：
+
+- `tools/wasm-probe/uya-full/guest-exec-patch.py` 只替换
+  `sh_run_foreground()` 函数体，保留签名和调用点，改为
+  `env.uya_guest_exec(cmd, cwd, out, outcap, err, errcap)`；
+- `tools/wasm-probe/uya-full/build-guest-exec.sh` 生成
+  `build/wasm-probe/uya-full/agent-guest-exec.wasm`（17045496 B，
+  imports 含 `env.uya_guest_exec`，导出 `memory`/`__main_argc_argv`）；
+- `tools/wasm-host/guest-exec-run.mjs` 在独立的 node 进程中用
+  wasm-linux guest `/bin/sh -c` 执行命令；
+- `tools/wasm-host/run-agent.mjs` 提供 `uya_guest_exec`，只有显式设置
+  `UYA_GUEST_EXEC_ROOT` 时才执行，否则返回 `-ENOSYS`。
+
+真实 LLM 冒烟证据（`/tmp/guest-exec-live.log`）：
+agent 的 `bash` 工具调用走到 `[guest-exec] rc=0 out=15B`，界面输出
+`✓ Bash ... exit 0`，最终回答包含 `exact stdout: agent-guest-ok`。
+这说明工具执行链已通；但该次 `run-agent.mjs` 仍因最终回复提取过严而
+打印 `FAIL: no non-empty real LLM reply`，正在修，尚不能作为验收通过。
+
+边界：这是 **host/guest bridge（V1-V3 档）**，不是真 fork/exec，也不是
+V4；默认 agent artifact 不含该补丁。
+
+## 5. 风险
 
 - 生成 C 的单 TU 结构很大，替换 `sh_run_foreground` 的签名/结构体字段
   必须与 `Buf` 布局一致；先用最小编译验证。
