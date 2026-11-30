@@ -1,24 +1,27 @@
-# wasm32-linux Alpine subset manifest (coreutils echo / cat / ls)
+# wasm32-linux Alpine subset manifest (coreutils echo / cat / ls / mkdir / rm / cp / mv / printf / test)
 
 This manifest records a **bounded, reproducible** Alpine-subset cross-build:
-three unmodified upstream coreutils 9.5 applets (`echo`, `cat`, `ls`) compiled
-from the exact source pinned by `tools/wasm-alpine-v4/pins.env` and run under
-`tools/wasm-linux/linux-host.mjs`.  It does **not** claim that a full Alpine
-package, apk/abuild, `apk add`, fork/exec or signal delivery works in the guest.
+nine unmodified upstream coreutils 9.5 applets (`echo`, `cat`, `ls`, `mkdir`,
+`rm`, `cp`, `mv`, `printf`, `test`) compiled from the exact source pinned by
+`tools/wasm-alpine-v4/pins.env` and run under `tools/wasm-linux/linux-host.mjs`.
+It does **not** claim that a full Alpine package, apk/abuild, `apk add`,
+fork/exec or signal delivery works in the guest.
 
 ## Package choice and justification
 
 `coreutils` was chosen over adding a new aports pin because `pins.env` already
-records its 3.20-stable APKBUILD source URL and sha512, and because these three
-applets are useful with the existing BusyBox ash shell (`echo` for output,
-`cat` for reading files, `ls` for listing) without needing subprocesses.
+records its 3.20-stable APKBUILD source URL and sha512.  The nine applets cover
+the read-only core (`echo`, `cat`, `ls`) plus the file-mutating commands real
+make recipes need (`mkdir`, `cp`, `mv`, `rm`) and two control-flow primitives
+(`printf`, `test`).  All nine run as standalone wasm32-linux images; none needs
+a host subprocess, so the recipe shell can `execve()` them from the guest VFS.
 
 The pinned APKBUILD's `build()` calls `abuild`-provided variables and needs
 host `-dev` packages (`acl-dev`, `attr-dev`, `utmps-dev`, `openssl-dev`) plus
 `perl`; none are available for a wasm32 cross build.  Therefore the script
 **reuses the APKBUILD pin** (fetched from the exact aports commit, checked
 field-by-field against `pins.env`, including the unused renameat2 patch
-digest) and cross-builds the three applets directly from the pinned upstream
+digest) and cross-builds the nine applets directly from the pinned upstream
 tarball.  No host package tooling is faked.
 
 ## Provenance / pins (all from `pins.env`, unchanged)
@@ -31,7 +34,8 @@ tarball.  No host package tooling is faked.
   `2ca0deac4dc10a80fd0c6fd131252e99d457fd03b7bd626a6bc74fe5a0529c0a3d48ce1f5da1d3b3a7a150a1ce44f0fbb6b68a6ac543dfd5baa3e71f5d65401c`.
 - Unused local patch `renameat2-fakeroot.patch` sha512:
   `a0317f6f42a0f821c6ec6745ff0f6be4ed9d2330ef1f886947a80a0f24dcddc6a28660c1d661da996577cc26b02c095a8aa058e553050acf90bce445ab07136a`
-  (verified on every run; it only affects the `cp` reflink path).
+  (verified on every run; it only affects the `cp` reflink/fakeroot path and
+  is deliberately NOT applied — `cp` uses the ordinary read/write path).
 - Sysroot: existing `build/wasm-linux/sysroot` (tombl/musl wasm32 pin from
   `pins.env`); compiler-rt: wasi-sdk 2x `wasm32` builtins archive; never
   rebuilt here.
@@ -89,28 +93,76 @@ Generated-source fixes, all confined to the pristine scratch tree:
 
 ## Artifacts and verification
 
-- `build/wasm-alpine-v4/subset/{echo,cat,ls}.wasm`
+- `build/wasm-alpine-v4/subset/{echo,cat,ls,mkdir,rm,cp,mv,printf,test}.wasm`
 - `build/wasm-alpine-v4/coreutils-subset.log`,
   `build/wasm-alpine-v4/subset/subset.stamp`
-- Import surface for all three: exactly `linux.syscall` and
-  `linux.get_thread_area`; exports include `_start` and memory.
-- Smoke tests (`WASM_LINUX_CWD=/`, fresh `--root` with `hello.txt` and `sub/`):
+- Import surface checked for **all nine** modules: exactly `linux.syscall` and
+  `linux.get_thread_area`; every module exports `_start` and memory.
+- Smoke tests run each applet as a separate wasm32-linux process under
+  `linux-host.mjs`, with `WASM_LINUX_CWD=/` and a fresh `--root` initially
+  containing only `hello.txt` (`COREUTILS_OK\n`) and `sub/`.  Commands are
+  issued in the order shown; `\n` and `\t` denote literal bytes.
 
-| command | rc | stdout |
+| guest command | rc | exact stdout bytes |
 | --- | --- | --- |
-| `echo hello from echo` | 0 | `hello from echo` |
-| `cat /hello.txt` | 0 | `COREUTILS_OK` |
-| `ls -1 /` | 0 | `hello.txt` newline `sub` |
+| `echo hello from echo` | 0 | `hello from echo\n` |
+| `cat /hello.txt` | 0 | `COREUTILS_OK\n` |
+| `ls -1 /` | 0 | `hello.txt\nsub\n` |
+| `mkdir /work` | 0 | (empty) |
+| `cp /hello.txt /work/copy.txt` | 0 | (empty) |
+| `ls -1 /work` | 0 | `copy.txt\n` |
+| `cat /work/copy.txt` | 0 | `COREUTILS_OK\n` |
+| `mv /work/copy.txt /work/moved.txt` | 0 | (empty) |
+| `cat /work/moved.txt` | 0 | `COREUTILS_OK\n` |
+| `rm /work/moved.txt` | 0 | (empty) |
+| `rm -r /work` | 0 | (empty) |
+| `printf '%s\n' PRINTF_OK` | 0 | `PRINTF_OK\n` |
+| `printf 'a\tb\n'` | 0 | `a\tb\n` |
+| `test -f /hello.txt` | 0 | (empty) |
+| `test -f /no-such-file` | 1 | (empty) |
+| `test 1 -eq 2` | 1 | (empty) |
 
-The script checks these outputs byte-for-byte (ignoring the trailing newline
-when comparing via command substitution) and fails if any import or rc differs.
-It is idempotent/cached: the stamp covers pins, script, sysroot, builtins and
-toolchain versions; `WASM_ALPINE_SUBSET_FORCE=1` rebuilds from a pristine tree.
+Beyond stdout/rc, the script asserts the host-visible VFS effects: `/work`
+exists after `mkdir`; `/work/copy.txt` byte-matches `hello.txt` after `cp`;
+the source is gone and `/work/moved.txt` still byte-matches after `mv`; the
+file is gone after `rm`; the directory is gone after `rm -r`.  Every stdout is
+compared with `cmp` against the exact expected bytes (no command-substitution
+newline stripping), stderr must be empty, the rc must equal the value in the
+table, and stderr containing a wasm trap (`RuntimeError:`,
+`null function or function signature mismatch`, `unreachable executed`) is a
+hard failure.  The `test` cases prove rc=1 is a real exit status, not a trap.
+
+The build is idempotent/cached: the stamp covers pins, script, sysroot, builtins
+and toolchain versions; `WASM_ALPINE_SUBSET_FORCE=1` rebuilds from a pristine
+tree.  Each rebuild re-extracts the sha512-verified tarball.
+
+## Honest limitations
+
+- These are standalone statically linked wasm images, not an installed Alpine
+  package: no `apk`/`abuild`, no `/usr/bin` layout, no dynamic loader.
+- The VFS implements path/stat/read/write/create/unlink/rename, not permissions
+  or ownership semantics: no real `chmod`/`chown`/ACL enforcement, no suid,
+  no hard-link semantics beyond what the host VFS provides.  `mkdir` mode
+  bits are accepted but not enforced beyond the VFS's directory model.
+- No process spawn: `fork`/`clone` return `-ENOSYS`; the applets never need
+  a subprocess in the tested paths.  `cp` uses the ordinary read/write copy
+  path — reflink/`copy_file_range` and the APKBUILD's fakeroot renameat2 patch
+  are neither available nor applied.  `mv` uses rename within one VFS; a
+  cross-device fallback is not exercised.
+- Signal handling is stubbed in the compat object (the host delivers no
+  signals into the guest), so `test`/`printf`/file applets have no observable
+  signal behaviour.
+- `test` is verified only for the `-f` predicate and numeric `-eq`; its full
+  POSIX predicate matrix is not claimed here.
+- A wasm trap is never reported as success: bash's documented exit-time trap
+  (see the section below) is a separate build and is not part of this subset.
 
 ## Reproduce
 
 ```
 tools/wasm-alpine-v4/build-subset.sh
+# clean rebuild from the verified tarball:
+WASM_ALPINE_SUBSET_FORCE=1 tools/wasm-alpine-v4/build-subset.sh
 ```
 
 No `git` commands, no repository edits outside `tools/wasm-alpine-v4/`, and no

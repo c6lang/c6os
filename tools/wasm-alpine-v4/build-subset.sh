@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 #
-# Reproducible Alpine-subset cross-build: coreutils 9.5 `echo`, `cat`, `ls`
-# to wasm32-linux, smoke-tested under tools/wasm-linux/linux-host.mjs.
+# Reproducible Alpine-subset cross-build: coreutils 9.5 `echo`, `cat`, `ls`,
+# `mkdir`, `rm`, `cp`, `mv`, `printf`, `test` to wasm32-linux, smoke-tested
+# under tools/wasm-linux/linux-host.mjs.
 #
 # Scope / justification (see SUBSET-MANIFEST.md):
 #   Alpine's coreutils APKBUILD at the pins.env aports commit is fetched and
 #   byte-checked, but its build() needs abuild plus host -dev packages
 #   (acl, attr, utmps, openssl) and `perl`, none of which exist in this wasm
 #   cross environment.  We therefore reuse the APKBUILD's *source pin* and
-#   digest, then cross-build three unmodified upstream applets directly from
+#   digest, then cross-build nine unmodified upstream applets directly from
 #   the pinned tarball with the exact flags recorded in SUBSET-MANIFEST.md.
 #   No apk/abuild is emulated and no other coreutils program is claimed.
 #
@@ -63,7 +64,7 @@ COMPAT_H="${BIN}/wasm-coreutils-compat.h"
 COMPAT_C="${BIN}/wasm-coreutils-compat.c"
 COMPAT_OBJ="${BIN}/wasm-coreutils-compat.o"
 HOST_TRIPLE="wasm32-unknown-linux-musl"
-APPLETS=(echo cat ls)
+APPLETS=(echo cat ls mkdir rm cp mv printf test)
 
 MUSL_CC="${MUSL_CC:-clang}"
 MUSL_LD="${MUSL_LD:-}"
@@ -110,7 +111,7 @@ fetch_url() {
   echo "${proxy_used}"
 }
 
-echo "wasm-alpine-v4: coreutils ${APK_COREUTILS_PKGVER} subset (echo, cat, ls) -> wasm32-linux"
+echo "wasm-alpine-v4: coreutils ${APK_COREUTILS_PKGVER} subset (${APPLETS[*]}) -> wasm32-linux"
 echo "  build root: ${BUILD_ROOT}"
 
 # ---------------------------------------------------------------------------
@@ -146,7 +147,8 @@ echo "  aports    : ${APK_APORTS_COMMIT} (${APK_APORTS_BRANCH}) APKBUILD verifie
 echo "  coreutils : ${apk_ver}-r${apk_rel} sha512 ${apk_sha512}"
 
 # The APKBUILD's only local source is a fakeroot renameat2 patch used by cp;
-# verify the pinned copy but do not apply it to echo/cat/ls.
+# verify the pinned copy but do not apply it (cp builds without it and the
+# guest host has no fakeroot renameat2).
 PATCH_URL="https://raw.githubusercontent.com/alpinelinux/aports/${APK_APORTS_COMMIT}/main/coreutils/${APK_COREUTILS_LOCAL_SOURCES}"
 PATCH="${CACHE}/coreutils-${APK_COREUTILS_LOCAL_SOURCES}.${APK_APORTS_COMMIT}"
 proxy_note="$(fetch_url "${PATCH_URL}" "${PATCH}")"
@@ -473,7 +475,7 @@ EOS
     || die "config.h unlocked-stdio fix did not apply"
 
   # Automake only builds generated headers as part of `all`; ask it for the
-  # BUILT_SOURCES list so the three applets get a complete header set.
+  # BUILT_SOURCES list so every applet gets a complete header set.
   printf 'print-built:\n\t@echo $(BUILT_SOURCES)\n' > "${BIN}/coreutils-print.mk"
   built_sources="$( cd "${SRC}" && make -s -f Makefile -f "${BIN}/coreutils-print.mk" print-built )"
   [ -n "${built_sources}" ] || die "could not expand BUILT_SOURCES"
@@ -508,9 +510,16 @@ EOS
 fi
 
 # ---------------------------------------------------------------------------
- # Acceptance: import surface + exact-output smoke tests under linux-host.mjs.
+# Acceptance: import surface + byte-exact smoke tests under linux-host.mjs.
+# Every applet (not just the first three) is checked for imports/exports;
+# the smoke cases assert exact stdout bytes, exact exit codes, empty stderr
+# and host-visible VFS effects.  A wasm trap is never accepted as success.
 # ---------------------------------------------------------------------------
 PHASE=verify
+import_pair_args=()
+for p in "${APPLETS[@]}"; do
+  import_pair_args+=("${p}" "${OUT_DIR}/${p}.wasm")
+done
 node -e '
 const fs = require("fs");
 const allowed = new Set(["linux.syscall", "linux.get_thread_area"]);
@@ -529,36 +538,90 @@ for (const [prog, wasm] of Object.entries(Object.fromEntries(process.argv.slice(
   if (!names.has("_start")) { console.error(`FAIL: ${prog}: missing _start`); process.exit(1); }
   if (!exports.some(e => e.kind === "memory")) { console.error(`FAIL: ${prog}: no memory export`); process.exit(1); }
 }
-' echo "${OUT_DIR}/echo.wasm" cat "${OUT_DIR}/cat.wasm" ls "${OUT_DIR}/ls.wasm" \
-  || die "module import/export check failed"
+' "${import_pair_args[@]}" || die "module import/export check failed"
 
 smoke_root="$(mktemp -d "${TMPDIR:-/tmp}/wasm-coreutils-smoke.XXXXXX")"
 trap 'rc=$?; rm -rf "${smoke_root:-}"; if [ "$rc" -ne 0 ]; then echo "ERROR: build-subset failed in phase: ${PHASE} (exit ${rc})" >&2; fi' EXIT
 printf 'COREUTILS_OK\n' > "${smoke_root}/hello.txt"
 mkdir -p "${smoke_root}/sub"
 
+# run_smoke <label> <prog> <expected_rc> <expected_stdout_bytes> [args...]
+# The expected stdout is a shell string of the *exact* bytes (use $'...' for
+# newlines/tabs); it is compared with cmp, not with command substitution.
 run_smoke() {
-  local prog="$1" rc=0
-  shift
+  local label="$1" prog="$2" want_rc="$3" want_out="$4" rc=0
+  local outf="${OUT_DIR}/smoke-${label}.stdout"
+  local errf="${OUT_DIR}/smoke-${label}.stderr"
+  local expf="${OUT_DIR}/smoke-${label}.expected"
+  shift 4
   WASM_LINUX_ROOT="${smoke_root}" WASM_LINUX_CWD=/ WASM_LINUX_HOST_QUIET=1 \
     node "${HOST_JS}" --root "${smoke_root}" "${OUT_DIR}/${prog}.wasm" "$@" \
-    >"${OUT_DIR}/smoke-${prog}.stdout" 2>"${OUT_DIR}/smoke-${prog}.stderr" \
-    || rc=$?
-  echo "  smoke     : ${prog} $* -> exit ${rc}, stdout: $(cat "${OUT_DIR}/smoke-${prog}.stdout")"
-  [ "${rc}" -eq 0 ] || { tail -n 20 "${OUT_DIR}/smoke-${prog}.stderr" >&2; die "${prog} smoke failed with exit ${rc}"; }
-  return 0
+    >"${outf}" 2>"${errf}" || rc=$?
+
+  printf '%s' "${want_out}" > "${expf}"
+  if ! cmp -s "${outf}" "${expf}"; then
+    echo "---- ${label} actual stdout bytes ----" >&2
+    od -An -c "${outf}" >&2
+    die "${label}: stdout bytes differ from expected"
+  fi
+  if grep -qF -e 'null function or function signature mismatch' -e 'RuntimeError:' \
+       -e 'unreachable executed' "${errf}"; then
+    tail -n 20 "${errf}" >&2
+    die "${label}: guest trapped; refusing to accept it as success"
+  fi
+  if [ -s "${errf}" ]; then
+    tail -n 20 "${errf}" >&2
+    die "${label}: unexpected stderr"
+  fi
+  [ "${rc}" -eq "${want_rc}" ] \
+    || die "${label}: exit ${rc} != expected ${want_rc}"
+  echo "  smoke     : ${label} (${prog} $*) -> exit ${rc}, stdout $(wc -c < "${outf}") bytes"
 }
 
-run_smoke echo hello from echo
-got="$(cat "${OUT_DIR}/smoke-echo.stdout")"
-[ "${got}" = "hello from echo" ] || die "echo stdout '${got}' != 'hello from echo'"
+# assert_guest_file <guest_path> <exact_bytes>: the VFS is host-visible.
+assert_guest_file() {
+  local guest_path="$1" want="$2" host_path="${smoke_root}$1"
+  local expf="${OUT_DIR}/smoke-expected.tmp"
+  [ -f "${host_path}" ] || die "guest file ${guest_path} is not visible at ${host_path}"
+  printf '%s' "${want}" > "${expf}"
+  cmp -s "${host_path}" "${expf}" || die "guest file ${guest_path} content mismatch"
+}
 
-run_smoke cat /hello.txt
-got="$(cat "${OUT_DIR}/smoke-cat.stdout")"
-[ "${got}" = "COREUTILS_OK" ] || die "cat stdout '${got}' != 'COREUTILS_OK'"
+# Read-only applets first; the root listing must be byte-exact before the
+# smoke root is mutated.
+run_smoke echo-read echo 0 $'hello from echo\n' hello from echo
+run_smoke cat-hello cat 0 $'COREUTILS_OK\n' /hello.txt
+run_smoke ls-root ls 0 $'hello.txt\nsub\n' -1 /
 
-run_smoke ls -1 /
-got="$(cat "${OUT_DIR}/smoke-ls.stdout")"
-[ "${got}" = "$(printf 'hello.txt\nsub')" ] || die "ls stdout '${got}' != 'hello.txt, sub'"
+# Create a directory, write a file into it via cp, and verify both the guest
+# listing and the host-visible bytes.
+run_smoke mkdir-work mkdir 0 '' /work
+[ -d "${smoke_root}/work" ] || die "mkdir /work left no directory on the host"
+run_smoke cp-file cp 0 '' /hello.txt /work/copy.txt
+assert_guest_file /work/copy.txt $'COREUTILS_OK\n'
+run_smoke ls-work ls 0 $'copy.txt\n' -1 /work
+run_smoke cat-copy cat 0 $'COREUTILS_OK\n' /work/copy.txt
 
-echo "PASS: coreutils 9.5 echo/cat/ls build and run under linux-host.mjs"
+# Move it: guest rename must remove the source and preserve the bytes.
+run_smoke mv-file mv 0 '' /work/copy.txt /work/moved.txt
+[ ! -e "${smoke_root}/work/copy.txt" ] || die "mv left the source file behind"
+assert_guest_file /work/moved.txt $'COREUTILS_OK\n'
+run_smoke cat-moved cat 0 $'COREUTILS_OK\n' /work/moved.txt
+
+# Remove the file, then the now-empty directory (rm -r uses unlinkat with
+# AT_REMOVEDIR through the guest VFS).
+run_smoke rm-file rm 0 '' /work/moved.txt
+[ ! -e "${smoke_root}/work/moved.txt" ] || die "rm left the file behind"
+run_smoke rm-dir rm 0 '' -r /work
+[ ! -d "${smoke_root}/work" ] || die "rm -r left the directory behind"
+
+# printf: exact stdout bytes including escapes; exit 0.
+run_smoke printf-s printf 0 $'PRINTF_OK\n' '%s\n' PRINTF_OK
+run_smoke printf-esc printf 0 $'a\tb\n' 'a\tb\n'
+
+# test: both truth values must be real exit codes (0 and 1), never a trap.
+run_smoke test-true test 0 '' -f /hello.txt
+run_smoke test-missing test 1 '' -f /no-such-file
+run_smoke test-false test 1 '' 1 -eq 2
+
+echo "PASS: coreutils 9.5 ${APPLETS[*]} build and run under linux-host.mjs"
