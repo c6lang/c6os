@@ -128,3 +128,23 @@ windowed 临界区地基（P1b 不改善 assoc/GOT_IP），而在**闭源 LMAC/P
 ⇒ 第2-4轮所有软件状态差异假设（coex/CCA、AP 模式残留、+0x214 清零者）
 全部关闭；collision 定位在闭源 LMAC/PHY↔空口（TX-done 到达、nibble=4、
 重传耗尽），软件层不可达，需 SDR 空口证据。工程软件侧取证穷尽。
+
+## 第5轮取证（sub-65）：运行时 TX/IC/RC 字段批量对比 —— 软件层穷尽
+
+- 从 IDF/c6 ELF objdump 提取 18 项决定 TxSuccess/sched 附着的字段，
+  用 hptw=1 集成构建 + 真板只读 GDB 逐项读回对比：
+  `our_instances_ptr`/instance q0-q4 各偏移、`lmacConfMib`、
+  `trc_ctl`、`g_per_conn_trc` 句柄 11 字段、`g_ic` 模式位等——
+  **所有可静态确定的 IDF 期望字段逐值对齐**；仅 `instance[8]/[11]`
+  差异是同一库代码的运行时重传迁移，非初始化差异。
+- 唯一动态差异 = `pmd0 nibble=4`（collision 根因，闭源 LMAC/PHY↔空口）。
+  hptw 日志 2×`sched is null`、无 assoc/GOT_IP。无字段可单变量对齐。
+
+⇒ 软件字段层面穷尽。第1-5轮所有角度（地基/OSI槽/TX链/coex/AP标志/
++0x214/运行时字段）均无 c6 特有的软件差异可修；瓶颈在闭源
+LMAC/PHY↔空口（PPDU 是否辐射、AP 为何不 ACK），需 SDR 空口证据。
+工程软件侧结论闭合。
+
+**环境注记（与本次改动无关，并发会话所致）**：`/home/winger/c6/tcc/c6`
+symlink 被切到 0.6.7、`build/wifi/c6os.bin/.elf` 被清理；板上仍运行
+健康基线（cone0=126/tx=9/rst:c=0/apfound=1）、git 干净。未追查、未重建。
