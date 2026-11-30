@@ -110,3 +110,21 @@ PASS: wasm-linux Alpine TTY in GitHub Pages
 - Pages 单文件 100 MB 限制满足；镜像应远小于此。
 - 这是 **wasm32-linux 用户态镜像**，不是“完整 Alpine 发行版”；报告必须
   按第 1 节边界写明。
+
+## 7. 线上反馈修正（2026-12-01）
+
+线上验收后用户反馈两点，作为第二轮验收：
+
+1. **输入不回显**。guest 的三个 std fd 不是真实 PTY（`TCSETS` 返回
+   `ENOTTY`，ash 没有行编辑/回显），页面此前把按键直接塞进输入环，所以屏幕
+   上看不到自己打的字。修正放在**页面侧行编辑/本地回显**：可打印字符立即
+   显示、退格删除、Enter 显示换行并把整行发给 guest；不伪造 guest 输出。
+2. **可用命令少**。wasm BusyBox 镜像只有 23 个 applet
+   (`ash awk cat cut echo false grep head ls mkdir printf pwd rm sed sh sort
+   stat tail touch tr true uname wc`)，没有 `apk`/`vi`/`git`/`wget`。这是
+   当前静态 wasm 基础镜像的真实边界，不能靠页面伪装；页面加 `help` 命令和
+   可见说明，明确列出可用 applet 与缺失项。
+
+验收：本地 headless Chromium 必须断言“输入命令行出现在终端里”，再执行
+`echo`/`ls /bin`；线上 Pages 用同样断言重跑。成功末行仍为
+`PASS: live GitHub Pages Alpine TTY`。

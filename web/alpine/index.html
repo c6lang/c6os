@@ -30,7 +30,8 @@
 	#err { margin-top:12px; padding:10px 12px; border:1px solid var(--bad);
 	       border-radius:8px; background:#1b1113; color:#ffb4ab;
 	       white-space:pre-wrap; word-break:break-word; }
-	footer { margin-top:12px; color:var(--dim); }
+	footer { margin-top:12px; color:var(--dim); max-width:1000px; }
+	footer p { margin:6px 0; }
 	footer code { color:var(--fg); }
 </style>
 <!-- GitHub Pages cannot send COOP/COEP; this registers itself only when the
@@ -55,9 +56,20 @@
 <div id="termwrap"><div id="term"></div></div>
 <pre id="err" hidden></pre>
 <footer>
-	Keyboard bytes go to a SharedArrayBuffer input ring; guest fd 0 blocks
-	(<code>Atomics.wait</code>) until you type. Guest fd 1/2 bytes come back
-	through the output ring. Click the terminal if it is not focused.
+	<p>
+		Input is edited by this page: printable characters are echoed locally and
+		buffered until Enter sends the whole line through the SharedArrayBuffer
+		input ring. The guest has no PTY line discipline, so it cannot echo for
+		you. Guest fd 1/2 bytes come back through the output ring; click the
+		terminal if it is not focused.
+	</p>
+	<p>
+		<code>help</code> (or <code>?</code>) shows the 23 BusyBox applets in this
+		minimal image, and <code>busybox --list</code> is the guest's own list.
+		<code>apk</code>, <code>vi</code>, <code>git</code> and <code>wget</code>
+		are not part of this wasm base image. <code>clear</code> clears the screen
+		locally. Local echo and the help text are page UI, not guest output.
+	</p>
 </footer>
 <script type="module" src="./alpine-page.js"></script>
 </body>

@@ -1,18 +1,27 @@
 /*
  * Page driver for the wasm-alpine browser TTY.
  *
- *   xterm.js  <->  SharedArrayBuffer rings  <->  alpine-worker.bundle.js
+ *   xterm.js  <->  page line editor  ->  SAB input ring  ->  alpine-worker
  *
- * Keyboard bytes (term.onData) are pushed into the input ring; the Worker's
- * guest fd 0 blocks in Atomics.wait for them.  Guest fd 1/2 bytes are drained
+ * The guest's std fd is a fake tty with no line discipline: TCSETS returns
+ * ENOTTY and ash therefore does NOT echo what it reads.  Keyboard input is
+ * handled by a page-side line buffer first (local echo, erase, history,
+ * Enter), and only complete lines are pushed into the input ring where the
+ * Worker's guest fd 0 blocks in Atomics.wait.  Guest fd 1/2 bytes are drained
  * from the output ring into xterm, and the page acknowledges the tail so a
  * fast guest can never overrun the ring.  Resize writes columns/rows into the
  * SAB control block, where the Worker's process.stdout.columns getter and the
  * TIOCGWINSZ ioctl read them.
  *
+ * Local echo is terminal UI, not fabricated guest output:
+ *   termText()/guestText() -> only bytes actually received from the guest
+ *   screenText()           -> what the terminal displays (local echo + guest)
+ *   localEchoText()        -> raw local writes, for diagnostics
+ *
  * window.__ALPINE is the headless acceptance surface:
  *   termText()  -> everything actually received from the guest
- *   type(text)  -> feed text as if typed (CR is normalised to LF, like ICRNL)
+ *   screenText()-> rendered terminal text, including the page's local echo
+ *   type(text)  -> feed text through the same line editor (CR enters a line)
  *   status()    -> plain-object snapshot (worker stages, image, counters, errors)
  *   resize(), focus(), close()
  */
@@ -29,6 +38,16 @@ import {
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
 	const MAX_TRANSCRIPT = 1024 * 1024;
+	const MAX_LOCAL_ECHO = 64 * 1024;
+	const MAX_HISTORY = 200;
+	const SCREEN_LINES = 600;
+
+	/* The 23 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
+	const APPLETS = [
+		'ash', 'awk', 'cat', 'cut', 'echo', 'false', 'grep', 'head', 'ls',
+		'mkdir', 'printf', 'pwd', 'rm', 'sed', 'sh', 'sort', 'stat', 'tail',
+		'touch', 'tr', 'true', 'uname', 'wc',
+	];
 
 	const banner = document.getElementById('banner');
 	const errBox = document.getElementById('err');
@@ -53,42 +72,9 @@ import {
 		stage: 'boot',
 		workerLog: [],
 		error: null,
-	};
-
-	window.__ALPINE = {
-		termText,
-		type(text) {
-			return pushInput(String(text == null ? '' : text));
-		},
-		status() {
-			if (ctrl) {
-				// Live counters straight from the shared ring, not a stale
-				// Worker message: this is the evidence the checker prints.
-				status.sabAttached = true;
-				status.guestOutBytes = Atomics.load(ctrl, I.GUEST_OUT_BYTES);
-				status.guestInBytes = Atomics.load(ctrl, I.GUEST_IN_BYTES);
-				status.readCalls = Atomics.load(ctrl, I.READ_CALLS);
-				status.waitCalls = Atomics.load(ctrl, I.WAIT_CALLS);
-				status.outAckBytes = Atomics.load(ctrl, I.OUT_ACK_BYTES);
-				status.guestState = Atomics.load(ctrl, I.GUEST_STATE);
-			}
-			return JSON.parse(JSON.stringify(status));
-		},
-		resize(cols, rows) {
-			return applySize(Number(cols) || status.cols, Number(rows) || status.rows, true);
-		},
-		focus() {
-			try {
-				term.focus();
-				return true;
-			} catch {
-				return false;
-			}
-		},
-		close() {
-			return closeInput();
-		},
-		layout: TTY_LAYOUT,
+		localEchoBytes: 0,
+		submittedLines: 0,
+		helpCount: 0,
 	};
 
 	let ctrl = null;
@@ -99,8 +85,15 @@ import {
 	let drainTimer = null;
 	let transcript = '';
 	let pendingInput = [];
-	let decoderPending = false;
 	let finished = false;
+	let inputClosed = false;
+
+	// ---- page-side line editor state ----------------------------------------
+	let lineText = '';
+	let localEcho = '';
+	const history = [];
+	let historyIndex = 0;
+	let historyDraft = '';
 
 	// ---- terminal ------------------------------------------------------------
 	const term = new Terminal({
@@ -132,7 +125,7 @@ import {
 	termEl.addEventListener('mousedown', () => term.focus());
 
 	term.onData((data) => {
-		pushInput(data);
+		handleInput(data);
 	});
 	term.onResize(({ cols, rows }) => {
 		status.cols = cols;
@@ -146,6 +139,62 @@ import {
 			Atomics.notify(ctrl, I.RESIZE_SEQ);
 		}
 	});
+
+	// ---- acceptance API ------------------------------------------------------
+	window.__ALPINE = {
+		termText() {
+			return transcript;
+		},
+		guestText() {
+			return transcript;
+		},
+		screenText() {
+			return screenText();
+		},
+		localEchoText() {
+			return localEcho;
+		},
+		pendingLine() {
+			return lineText;
+		},
+		history() {
+			return history.slice();
+		},
+		type(text) {
+			return handleInput(String(text == null ? '' : text));
+		},
+		status() {
+			if (ctrl) {
+				// Live counters straight from the shared ring, not a stale
+				// Worker message: this is the evidence the checker prints.
+				status.sabAttached = true;
+				status.guestOutBytes = Atomics.load(ctrl, I.GUEST_OUT_BYTES);
+				status.guestInBytes = Atomics.load(ctrl, I.GUEST_IN_BYTES);
+				status.readCalls = Atomics.load(ctrl, I.READ_CALLS);
+				status.waitCalls = Atomics.load(ctrl, I.WAIT_CALLS);
+				status.outAckBytes = Atomics.load(ctrl, I.OUT_ACK_BYTES);
+				status.guestState = Atomics.load(ctrl, I.GUEST_STATE);
+			}
+			status.lineLength = lineText.length;
+			status.historyEntries = history.length;
+			return JSON.parse(JSON.stringify(status));
+		},
+		resize(cols, rows) {
+			return applySize(Number(cols) || status.cols, Number(rows) || status.rows, true);
+		},
+		focus() {
+			try {
+				term.focus();
+				return true;
+			} catch {
+				return false;
+			}
+		},
+		close() {
+			return closeInput();
+		},
+		layout: TTY_LAYOUT,
+	};
 
 	// ---- status / diagnostics ------------------------------------------------
 	function note(message) {
@@ -227,14 +276,207 @@ import {
 
 	window.addEventListener('resize', () => applySize(0, 0, false));
 
+	// ---- page-side line editing / local echo ---------------------------------
+	//
+	// The guest cannot echo for us (no PTY line discipline, TCSETS -> ENOTTY),
+	// so the page owns the visible line.  Nothing written here is reported by
+	// termText()/guestText(); only screenText() sees it.  Enter submits the
+	// whole buffered line through the SAB, exactly once.
+	function localWrite(text) {
+		const value = String(text);
+		localEcho += value;
+		if (localEcho.length > MAX_LOCAL_ECHO) {
+			localEcho = localEcho.slice(-Math.floor(MAX_LOCAL_ECHO * 0.75));
+		}
+		status.localEchoBytes = (status.localEchoBytes || 0) + value.length;
+		term.write(value);
+	}
+
+	function handleInput(data) {
+		const text = String(data == null ? '' : data);
+		let queued = 0;
+		for (let i = 0; i < text.length;) {
+			const code = text.codePointAt(i);
+			const ch = String.fromCodePoint(code);
+			i += ch.length;
+			if (ch === '\x1b') {
+				const escape = readEscape(text, i - 1);
+				i = escape.end;
+				handleEscape(escape.sequence);
+				continue;
+			}
+			if (ch === '\r' || ch === '\n') {
+				queued += submitLine();
+				continue;
+			}
+			if (ch === '\x7f' || ch === '\b') {
+				eraseLastCodePoint();
+				continue;
+			}
+			if (ch === '\x03') {
+				interruptLine();
+				continue;
+			}
+			if (ch === '\x04') {
+				queued += eofByte();
+				continue;
+			}
+			if (code < 0x20) {
+				// Tab and the other C0 controls have no local editor meaning;
+				// never print them as characters.
+				continue;
+			}
+			appendChar(ch);
+		}
+		return queued;
+	}
+
+	/* Read one ANSI escape sequence starting at text[start] (an ESC). */
+	function readEscape(text, start) {
+		const limit = Math.min(text.length, start + 32);
+		let i = start + 1;
+		if (i >= limit) return { sequence: text.slice(start, i), end: i };
+		const next = text.codePointAt(i);
+		if (next === 0x5b) { // CSI: ESC [ params/finals
+			i += 1;
+			while (i < limit) {
+				const code = text.codePointAt(i);
+				if (code >= 0x40 && code <= 0x7e) {
+					i += 1;
+					break;
+				}
+				if (code < 0x20 || code > 0x7e) break;
+				i += 1;
+			}
+			return { sequence: text.slice(start, i), end: i };
+		}
+		if (next === 0x4f) { // SS3: ESC O <final>
+			i += 2;
+			if (i > text.length) i = text.length;
+			return { sequence: text.slice(start, i), end: i };
+		}
+		i += 1;
+		return { sequence: text.slice(start, i), end: i };
+	}
+
+	function handleEscape(sequence) {
+		// Arrow keys are consumed here, never treated as printable text.
+		if (sequence === '\x1b[A' || sequence === '\x1bOA') {
+			historyPrevious();
+			return;
+		}
+		if (sequence === '\x1b[B' || sequence === '\x1bOB') {
+			historyNext();
+			return;
+		}
+		// Left/right, delete, home/end, bracketed-paste markers and anything
+		// else are deliberately ignored: the simple line buffer has no cursor.
+	}
+
+	function appendChar(ch) {
+		lineText += ch;
+		historyIndex = history.length;
+		historyDraft = '';
+		localWrite(ch);
+	}
+
+	function eraseLastCodePoint() {
+		if (!lineText) return;
+		const chars = Array.from(lineText);
+		chars.pop();
+		lineText = chars.join('');
+		historyIndex = history.length;
+		historyDraft = '';
+		localWrite('\b \b');
+	}
+
+	function redrawLine(next) {
+		const chars = Array.from(lineText);
+		for (let i = 0; i < chars.length; i++) localWrite('\b \b');
+		lineText = next;
+		if (lineText) localWrite(lineText);
+	}
+
+	function historyPrevious() {
+		if (!history.length) return;
+		if (historyIndex === history.length) historyDraft = lineText;
+		if (historyIndex > 0) historyIndex -= 1;
+		redrawLine(history[historyIndex] || '');
+	}
+
+	function historyNext() {
+		if (historyIndex >= history.length) return;
+		historyIndex += 1;
+		redrawLine(historyIndex === history.length
+			? historyDraft
+			: (history[historyIndex] || ''));
+	}
+
+	function submitLine() {
+		const submitted = lineText;
+		lineText = '';
+		historyIndex = history.length;
+		historyDraft = '';
+		localWrite('\r\n');
+		status.submittedLines = (status.submittedLines || 0) + 1;
+		if (submitted) {
+			if (history[history.length - 1] !== submitted) history.push(submitted);
+			if (history.length > MAX_HISTORY) history.shift();
+		}
+		historyIndex = history.length;
+
+		if (submitted === 'help' || submitted === '?') {
+			showHelp();
+			// The guest never saw "help": send a bare newline so the real ash
+			// runs an empty line and prints its real prompt again.
+			return sendToGuest('\n');
+		}
+		if (submitted === 'clear') {
+			term.clear();
+			return sendToGuest('\n');
+		}
+		return sendToGuest(submitted + '\n');
+	}
+
+	function showHelp() {
+		status.helpCount = (status.helpCount || 0) + 1;
+		localWrite([
+			'[help] local page help for this wasm BusyBox TTY.',
+			'  BusyBox applets in this image (' + APPLETS.length + '):',
+			'    ash awk cat cut echo false grep head ls mkdir printf pwd rm',
+			'    sed sh sort stat tail touch tr true uname wc',
+			'  Ask the guest itself: busybox --list   (or: ls /bin)',
+			'  Not in this wasm base image: apk vi git wget',
+			'  Keys: Enter submits; Backspace edits; Up/Down history;',
+			'        Ctrl+C cancels the line; Ctrl+D sends EOF to the guest.',
+			'  clear clears this screen locally; help or ? shows this text.',
+			'',
+		].join('\r\n'));
+	}
+
+	function interruptLine() {
+		lineText = '';
+		historyIndex = history.length;
+		historyDraft = '';
+		localWrite('^C\r\n');
+		sendToGuest('\x03');
+	}
+
+	function eofByte() {
+		// Ctrl+D on an empty line sends the EOF byte to the guest; it does not
+		// close the SAB input ring (__ALPINE.close() remains the explicit EOF).
+		if (lineText) return 0;
+		return sendToGuest('\x04');
+	}
+
 	// ---- input ring ----------------------------------------------------------
 	/**
-	 * Feed bytes to the guest.  xterm reports Enter as CR; the guest's fake
-	 * tty has no ICRNL translation, so map CR/CRLF to LF (exactly what the
-	 * terminal driver would have delivered).  Nothing is echoed here: the
-	 * guest ash line editor echoes what it reads.
+	 * Feed bytes to the guest.  Line editing has already happened; this only
+	 * normalizes Enter's CR to LF (the fake tty has no ICRNL) and handles
+	 * backpressure without splitting a UTF-8 sequence.
 	 */
-	function pushInput(text) {
+	function sendToGuest(text) {
+		if (inputClosed) return 0;
 		const normalized = String(text).replace(/\r\n?/g, '\n');
 		if (!ctrl) {
 			pendingInput.push(normalized);
@@ -271,13 +513,14 @@ import {
 		const queued = pendingInput;
 		pendingInput = [];
 		for (const chunk of queued) {
-			if (typeof chunk === 'string') pushInput(chunk);
+			if (typeof chunk === 'string') sendToGuest(chunk);
 			else pushBytes(chunk);
 		}
 	}
 
 	function closeInput() {
-		if (!ctrl) return false;
+		if (!ctrl || inputClosed) return false;
+		inputClosed = true;
 		Atomics.store(ctrl, I.IN_CLOSED, 1);
 		Atomics.notify(ctrl, I.IN_HEAD);
 		note('page closed the guest input (EOF)');
@@ -326,8 +569,20 @@ import {
 		}
 	}
 
-	function termText() {
-		return transcript;
+	function screenText() {
+		try {
+			const buffer = term.buffer.active;
+			const total = buffer.length;
+			const start = Math.max(0, total - SCREEN_LINES);
+			const lines = [];
+			for (let i = start; i < total; i++) {
+				const row = buffer.getLine(i);
+				lines.push(row ? row.translateToString(true) : '');
+			}
+			return lines.join('\n');
+		} catch {
+			return '';
+		}
 	}
 
 	// ---- worker --------------------------------------------------------------

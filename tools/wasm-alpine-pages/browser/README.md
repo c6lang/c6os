@@ -8,12 +8,46 @@
 
 ```
 alpine.html / alpine-page.js
-  xterm.js  ──onData──▶  SAB 输入环 ──▶  fs-shim readSync(fd 0) ──▶ guest ash
+  xterm.js ──onData──▶ 页面行缓冲/本地回显 ──Enter──▶ SAB 输入环 ──▶ guest ash
   xterm.write ◀─ drain ── SAB 输出环 ◀── fs-shim writeSync(fd 1/2) ◀── guest
                                    Worker: alpine-worker.bundle.js
                                    = entry-worker + fs/process shims + memfs
                                      + tools/wasm-linux/{linux-host,vfs}.mjs
 ```
+
+## 输入、本地回显与可用命令
+
+Guest 的 std fd 不是真实 PTY：没有 line discipline，`TCSETS` 返回 `ENOTTY`，
+BusyBox ash 也就**不会**回显它读到的内容。所以回显由页面自己完成：
+
+- 可打印字符立即 `term.write(ch)` 显示并进入页面行缓冲；
+- Backspace（`\x7f`/`\b`）按 code point 删除缓冲末尾并 `\b \b` 擦屏；
+- Enter 显示 `\r\n`，把整行 + `\n` **一次**送入 SAB 输入环，清空行缓冲并记录
+  历史；Up/Down 可取历史（简单实现，不处理行内光标）；
+- Ctrl+C 显示 `^C\r\n`、清空缓冲并向 guest 发送 `\x03`；
+- 空缓冲的 Ctrl+D 向 guest 发送 `\x04`，但**不**关闭 SAB（关闭输入仍是
+  `__ALPINE.close()` 的显式 EOF 语义）；
+- 方向键/ANSI 控制序列由页面消费，不当作普通字符回显。
+
+本地回显和本地帮助只是页面 UI，不是伪造的 guest 输出：
+`__ALPINE.termText()` / `guestText()` 仍只包含真实从 SAB 输出环收到的 guest
+字节；`__ALPINE.screenText()` 才包含本地回显后的完整屏幕。
+
+`help` / `?` 是整行匹配的**页面本地**命令：显示以 `[help]` 开头的说明（23 个
+applet、`busybox --list`、以及 `apk`/`vi`/`git`/`wget` 不在该 wasm 基础镜像），
+然后只向 guest 发送一个空行，让真实 ash 重新打印提示符。`clear` 也是本地
+`term.clear()`，随后发空行恢复提示符。`help`/`clear` 不会被送进 guest，因此
+不会出现 `sh: help: not found` 之类的假输出。
+
+镜像只有下列 **23** 个 BusyBox applet（均为 `/bin/<name> -> busybox`）：
+
+```
+ash awk cat cut echo false grep head ls mkdir printf pwd
+rm sed sh sort stat tail touch tr true uname wc
+```
+
+没有 `apk`、`vi`、`git`、`wget`，也没有动态链接包集；页面不会、也不能把缺失
+命令伪装成可用。要确认 guest 自己的清单，运行 `busybox --list` 或 `ls /bin`。
 
 ## 复现
 
@@ -24,8 +58,17 @@ node tools/wasm-alpine-pages/browser/check-browser-tty.mjs
 
 第二条在真实 headless Chromium（`/usr/bin/chromium`，CDP 驱动）里启动页面，
 等待真实 ash 横幅/提示符 `/ #`，用 `window.__ALPINE.type('echo ALPINE-WASM-OK\r')`
-断言出现**独立的一行** `ALPINE-WASM-OK`（排除命令回显），再 `ls /bin` 断言输出
-含 `busybox`；最后关闭输入环，断言 guest EOF 退出 `rc=0`。末行：
+断言：
+
+1. 终端屏幕上出现页面本地回显的命令行 `echo ALPINE-WASM-OK`；
+2. 同时存在一条**独立**的 guest 输出行 `ALPINE-WASM-OK`（不是命令回显）；
+3. `help\r` 出现页面本地 `[help]`、23 个 applet、`busybox --list` 和
+   `apk`/`vi`/`git`/`wget` 缺失说明，且 `[help]` 不出现在 guest transcript；
+4. 随后 `ls /bin` 仍由 guest 执行并输出含 `busybox`；
+5. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
+
+末尾打印完整终端屏幕尾部（含命令行回显和 `[help]`）与 guest-only transcript，
+末行是：
 
 ```
 PASS: wasm-alpine browser TTY
@@ -54,9 +97,6 @@ PASS: wasm-alpine browser TTY
 2. 已存在的 `tools/wasm-alpine-image/image`（要求含 `bin/busybox` 与 `bin/sh`）；
 3. 否则从 `build/wasm-linux/sh-async.wasm` 生成最小镜像。
 
-applet：`ash awk cat cut echo false grep head ls mkdir printf pwd rm sed sh
-sort stat tail touch tr true uname wc`（均为 busybox symlink）。
-
 镜像里两个不显眼但必要的项：
 
 - `proc/self/exe -> ../../bin/busybox`：BusyBox ash 的
@@ -71,16 +111,16 @@ sort stat tail touch tr true uname wc`（均为 busybox symlink）。
 一个 `SharedArrayBuffer`：64 B 控制字（16×Int32）+ 8 KiB 输入环 + 256 KiB
 输出环；环大小是 2 的幂，用 head/tail 计数与 mask 访问。
 
-- 输入：页面写环并 `Atomics.store/notify(IN_HEAD)`；Worker 的 `readSync(0)` 在
-  `Atomics.wait(IN_HEAD)` 上阻塞，只有页面 `__ALPINE.close()` 置
-  `IN_CLOSED` 后才返回 EOF（空环绝不冒充 EOF）。
+- 输入：页面的行编辑器把**完整行**写环并 `Atomics.store/notify(IN_HEAD)`；
+  Worker 的 `readSync(0)` 在 `Atomics.wait(IN_HEAD)` 上阻塞，只有页面
+  `__ALPINE.close()` 置 `IN_CLOSED` 后才返回 EOF（空环绝不冒充 EOF）。
 - 输出：Worker 写满输出环后 `Atomics.wait(OUT_TAIL)`，页面 drain 后发布
   `OUT_TAIL` 并 notify；页面消失时置 `PAGE_CLOSED`，Worker 以 EPIPE 结束而
   不是永久阻塞。
 - 几何：页面把 cols/rows 写进控制字；`process.stdout.columns/rows` 与
   `TIOCGWINSZ` 都读同一份数据，`term.onResize`/窗口 resize 即时更新。
 - 计数器（`guestOutBytes`/`guestInBytes`/`readCalls`/`waitCalls`/`outAckBytes`）
-  只统计真实过环的字节，验收时直接打印。
+  只统计真实过环的字节；`localEchoBytes` 只统计页面本地写的字符，二者不混用。
 
 `alpine.html` 用 `coi-serviceworker.js`（未隔离时自动注册并 reload）兜底；
 本地 checker 的 HTTP server 直接发
@@ -107,7 +147,8 @@ require-corp`，所以 `crossOriginIsolated === true`、SAB 可用。
   `{ enabled: false }`；所有 shell 输出都来自 wasm guest 的 `write(2)`。
 - 没有 PTY/job control/会话与进程组；终端的三个 std fd 由 `process.stdin/
   stdout/stderr.isTTY` + `TCGETS/TIOCGWINSZ` 模拟，足够 ash 交互，
-  `tcsetattr` 在 std fd 上返回 `ENOTTY`。
+  `tcsetattr` 在 std fd 上返回 `ENOTTY`。这正是页面必须自己做行编辑/回显的
+  原因，也是 `help` 只能由页面本地提供的原因。
 - **`exit` builtin 会触发 guest trap**：`sh-async.wasm` 的 ash 用 `longjmp`
   实现 `exit`，Asyncify 无法跨过该 `longjmp`（wasm `unreachable`）。页面会显示
   真实的 Worker 错误并停止；正确结束会话的方式是关闭输入（EOF，验证为
@@ -125,8 +166,8 @@ require-corp`，所以 `crossOriginIsolated === true`、SAB 可用。
 | `tty-state.mjs` | Worker 侧阻塞读/流控写/计数 |
 | `tty-layout.mjs` | 页面/Worker 共用的 SAB 布局与视图 |
 | `process-shim.mjs` | `process` polyfill；stdio `isTTY`/`columns`/`rows` 来自 TTY |
-| `alpine.html` / `alpine-page.js` | xterm 页面、输入/输出/缩放桥、`window.__ALPINE` |
-| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收 |
+| `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、SAB 输入/输出/缩放桥、`window.__ALPINE` |
+| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 本地 help + EOF） |
 | `crypto/child_process/url/buffer/events/stream` shim | 浏览器没有的 Node 内置模块（`globals-install`/`inject-*` 同 spike） |
 
 依赖 `esbuild`/`memfs`/`path-browserify`/`buffer` 只装在
