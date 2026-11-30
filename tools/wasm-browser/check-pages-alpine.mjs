@@ -1,22 +1,30 @@
 #!/usr/bin/env node
 /* Static acceptance for the Alpine-rooted Pages tree.
  *
- *   node tools/wasm-browser/check-pages-alpine.mjs --root /tmp/alpine-dist
+ *   node tools/wasm-browser/check-pages-alpine.mjs
+ *   node tools/wasm-browser/check-pages-alpine.mjs --root web/alpine
+ *   node tools/wasm-browser/check-pages-alpine.mjs --root web/dist
  *
  * No browser and no network are required.  It proves, against the assembled
- * dist directory, that:
- *   1. dist/index.html is the wasm Alpine BusyBox TTY page, references only
+ * directory, that:
+ *   1. index.html is the wasm Alpine BusyBox TTY page, references only
  *      relative local assets, and has no root-absolute reference or CDN;
  *   2. the Alpine page runtime assets, the image manifest, image/bin/busybox,
- *      vendor/xterm/xterm.js and coi-serviceworker.js are present;
+ *      image/usr/bin/apk, the local /repo/wasm wasm package repository, and
+ *      (for a full Pages dist) vendor/xterm/xterm.js and coi-serviceworker.js
+ *      are present;
  *   2a. index.html, the page's tty-layout import and its Worker URL all carry
  *      the same ASSET_VERSION query, so a new page cannot reuse a stale
  *      cached Worker (the page/Worker cache-skew bug);
- *   3. the legacy uya-agent TUI is still published as agent.html;
- *   4. image.json's busybox bytes/sha256 match the actual image file;
- *   5. a plain static HTTP server returns 200 for /, /alpine-worker.bundle.js,
- *      /image.json, /image/bin/busybox and /agent.html, with the expected
- *      bytes (the same relative-URL semantics GitHub Pages uses).
+ *   3. image.json's busybox/apk/repo entries match the published files by
+ *      size and sha256, /etc/apk/arch is wasm32, and the hello package is a
+ *      gzip-compressed wasm-only package (never an x86 ELF);
+ *   4. the page help names the real 41 BusyBox applets, /usr/bin/apk and
+ *      /repo/wasm, and says official x86_64 packages are not usable;
+ *   5. the legacy uya-agent TUI is still published as agent.html when this is
+ *      a full web/dist tree (web/alpine itself is only the Alpine source);
+ *   6. a plain static HTTP server returns 200 for the page, bundle, manifest,
+ *      busybox, apk, repo index/package, with the expected bytes.
  *
  * Success ends with exactly:  PASS: Alpine Pages layout
  * Failure prints the reason and exits 1; the script is read-only and safe to
@@ -30,28 +38,42 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
-const DEFAULT_ROOT = path.join(REPO_ROOT, 'web', 'dist');
+const WEB = path.join(REPO_ROOT, 'web');
+const DEFAULT_ROOT = path.join(WEB, 'alpine');
+const EXPECTED_ASSET_VERSION = '4';
+const EXPECTED_APPLET_COUNT = 41;
 
-/* Files the integrated Pages root must publish.  (xterm.css is not listed
- * here but index.html's <link> is resolved below, so a missing stylesheet is
- * caught as a broken relative reference.) */
-const REQUIRED_FILES = [
+/* Files every Alpine tree must publish.  xterm and coi-serviceworker live at
+ * the Pages root and are verified there for a source tree. */
+const ALPINE_REQUIRED_FILES = [
   'index.html',
-  'agent.html',
   'alpine-page.js',
   'alpine-worker.bundle.js',
+  'tty-layout.mjs',
   'image.json',
   'image/bin/busybox',
+  'image/usr/bin/apk',
+  'image/etc/apk/arch',
+  'image/lib/apk/db/installed',
+  'image/repo/wasm/wasm32/APKINDEX.tar.gz',
+  'image/repo/wasm/wasm32/hello-1.0-r0.apk',
+];
+const DIST_EXTRA_FILES = [
+  'agent.html',
   'vendor/xterm/xterm.js',
   'coi-serviceworker.js',
 ];
 
-const HTTP_PATHS = [
+const ALPINE_HTTP_PATHS = [
   '/',
+  '/alpine-page.js',
   '/alpine-worker.bundle.js',
+  '/tty-layout.mjs',
   '/image.json',
   '/image/bin/busybox',
-  '/agent.html',
+  '/image/usr/bin/apk',
+  '/image/repo/wasm/wasm32/APKINDEX.tar.gz',
+  '/image/repo/wasm/wasm32/hello-1.0-r0.apk',
 ];
 
 const MIME = {
@@ -62,6 +84,8 @@ const MIME = {
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.wasm': 'application/wasm',
+  '.gz': 'application/gzip',
+  '.apk': 'application/octet-stream',
   '.txt': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
   '.png': 'image/png',
@@ -76,6 +100,10 @@ const log = (...args) => console.log('[pages-alpine]', ...args);
 
 function contentType(file) {
   return MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
+}
+
+function fail(message) {
+  throw new Error(message);
 }
 
 async function readJson(file, label) {
@@ -103,8 +131,13 @@ async function requireFile(root, rel, minBytes) {
   return st;
 }
 
+function hasWasmMagic(buffer) {
+  return buffer.length >= 4 && buffer[0] === 0x00 && buffer[1] === 0x61 &&
+    buffer[2] === 0x73 && buffer[3] === 0x6d;
+}
+
 /* index.html must be self-contained and portable under a project subpath. */
-async function checkAlpinePage(root) {
+async function checkAlpinePage(root, dist) {
   const file = path.join(root, 'index.html');
   const html = await fsp.readFile(file, 'utf8');
   if (!/alpine-page\.js/i.test(html)) {
@@ -122,6 +155,15 @@ async function checkAlpinePage(root) {
   }
   if (/https?:\/\/(?:cdn|unpkg|cdnjs|jsdelivr)\./i.test(html)) {
     throw new Error('index.html references a CDN');
+  }
+  if (!/\b41\b/.test(html)) {
+    throw new Error('index.html does not state the real 41-applet count');
+  }
+  if (!/\/usr\/bin\/apk/.test(html) || !/\/repo\/wasm/.test(html)) {
+    throw new Error('index.html does not document /usr/bin/apk and /repo/wasm');
+  }
+  if (/23 BusyBox applets/i.test(html)) {
+    throw new Error('index.html still carries the stale 23-applet help text');
   }
 
   const refs = [];
@@ -144,9 +186,15 @@ async function checkAlpinePage(root) {
     }
     const rel = value.replace(/^\.\//, '').split(/[?#]/)[0];
     if (!rel) continue;
-    const target = path.resolve(root, rel);
-    if (!isInside(root, target)) {
-      throw new Error('index.html reference escapes the root: ' + value);
+    let base = root;
+    if (!dist && (rel === 'coi-serviceworker.js' ||
+        rel.startsWith('vendor/xterm/'))) {
+      // These two are shared Pages-root assets, not copied into web/alpine.
+      base = WEB;
+    }
+    const target = path.resolve(base, rel);
+    if (!isInside(base, target)) {
+      throw new Error('index.html reference escapes its root: ' + value);
     }
     const st = await fsp.stat(target).catch(() => null);
     if (!st || !st.isFile()) {
@@ -159,7 +207,7 @@ async function checkAlpinePage(root) {
 }
 
 /* Page driver: relative ES-module imports and relative Worker URL. */
-async function checkAlpineScript(root) {
+async function checkAlpineScript(root, dist, html) {
   const file = path.join(root, 'alpine-page.js');
   const script = await fsp.readFile(file, 'utf8');
   const versionMatch = script.match(/\bASSET_VERSION\s*=\s*['"]([^'"]+)['"]/);
@@ -167,6 +215,11 @@ async function checkAlpineScript(root) {
     throw new Error('alpine-page.js does not declare ASSET_VERSION');
   }
   const assetVersion = versionMatch[1];
+  if (assetVersion !== EXPECTED_ASSET_VERSION) {
+    throw new Error('alpine-page.js ASSET_VERSION=' + assetVersion +
+      ', expected ' + EXPECTED_ASSET_VERSION +
+      ' (index/page/tty-layout/Worker must be bumped together)');
+  }
   if (/https?:\/\/(?:cdn|unpkg|cdnjs|jsdelivr)\./i.test(script)) {
     throw new Error('alpine-page.js references a CDN');
   }
@@ -192,10 +245,20 @@ async function checkAlpineScript(root) {
     throw new Error('alpine-page.js must version its Worker URL with ' +
       'ASSET_VERSION');
   }
-  const html = await fsp.readFile(path.join(root, 'index.html'), 'utf8');
   if (!html.includes('alpine-page.js?v=' + assetVersion)) {
     throw new Error('index.html must load alpine-page.js?v=' + assetVersion +
       ' (page and Worker cache versions must match)');
+  }
+  if (!script.includes('/repo/wasm') || !/apk-tools 2\.14\.13/.test(script) ||
+      !/Official Alpine x86_64 packages are NOT usable/.test(script)) {
+    throw new Error('alpine-page.js help does not describe apk/repo/x86 limits');
+  }
+  const appletMatch = /const APPLETS\s*=\s*\[([\s\S]*?)\];/.exec(script);
+  if (!appletMatch) throw new Error('alpine-page.js has no APPLETS array');
+  const applets = [...appletMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+  if (applets.length !== EXPECTED_APPLET_COUNT) {
+    throw new Error('alpine-page.js lists ' + applets.length +
+      ' BusyBox applets, expected ' + EXPECTED_APPLET_COUNT);
   }
   const workerRe = /new\s+Worker\s*\(\s*['"]([^'"]+)['"]/;
   const worker = workerRe.exec(script);
@@ -216,10 +279,10 @@ async function checkAlpineScript(root) {
   const workerValue = worker
     ? worker[1]
     : 'alpine-worker.bundle.js?v=' + assetVersion;
-  return { imports: specifiers, worker: workerValue, assetVersion };
+  return { imports: specifiers, worker: workerValue, assetVersion, applets };
 }
 
-/* image.json must describe the busybox file that was actually published. */
+/* image.json must describe the files that were actually published. */
 async function checkImage(root) {
   const manifestPath = path.join(root, 'image.json');
   const manifest = await readJson(manifestPath, 'image.json');
@@ -233,41 +296,121 @@ async function checkImage(root) {
   }
   const files = manifest.entries.filter((entry) =>
     entry && entry.kind === 'file');
-  const busyboxEntry = files.find((entry) => entry.path === '/bin/busybox');
+  const fileEntry = (guestPath) =>
+    files.find((entry) => entry.path === guestPath);
+
+  async function checkManifestFile(guestPath, label, minBytes) {
+    const entry = fileEntry(guestPath);
+    if (!entry) throw new Error('image.json has no ' + guestPath + ' file entry');
+    const rel = entry.url || ('image' + guestPath);
+    if (rel.startsWith('/') || path.isAbsolute(rel)) {
+      throw new Error(label + ' URL must stay relative: ' + rel);
+    }
+    const file = path.resolve(root, rel);
+    if (!isInside(root, file)) {
+      throw new Error(label + ' URL escapes the root: ' + rel);
+    }
+    const st = await requireFile(root, rel, minBytes);
+    if (Number.isInteger(entry.bytes) && st.size !== entry.bytes) {
+      throw new Error(rel + ' is ' + st.size + ' bytes, image.json says ' +
+        entry.bytes);
+    }
+    const bytes = await fsp.readFile(file);
+    const digest = String(entry.sha256 || '').toLowerCase();
+    if (digest && sha256(bytes) !== digest) {
+      throw new Error(rel + ' sha256 ' + sha256(bytes) + ' != image.json ' + digest);
+    }
+    return { entry, rel, file, bytes, bytesLength: st.size };
+  }
+
+  const busyboxEntry = fileEntry('/bin/busybox');
   if (!busyboxEntry) {
     throw new Error('image.json has no /bin/busybox file entry');
   }
-  const busybox = manifest.busybox || {};
-  if (busybox.path && busybox.path !== '/bin/busybox') {
-    throw new Error('image.json busybox.path is ' + busybox.path);
+  const busybox = await checkManifestFile('/bin/busybox', 'busybox', 100000);
+  const busyboxMeta = manifest.busybox || {};
+  if (busyboxMeta.path && busyboxMeta.path !== '/bin/busybox') {
+    throw new Error('image.json busybox.path is ' + busyboxMeta.path);
   }
-  const bytes = Number.isInteger(busybox.bytes) ? busybox.bytes : busyboxEntry.bytes;
-  const digest = String(busybox.sha256 || busyboxEntry.sha256 || '').toLowerCase();
-  if (!Number.isInteger(bytes) || bytes <= 0) {
+  const busyboxBytes = Number.isInteger(busyboxMeta.bytes)
+    ? busyboxMeta.bytes : busyboxEntry.bytes;
+  const busyboxSha = String(busyboxMeta.sha256 || busyboxEntry.sha256 || '')
+    .toLowerCase();
+  if (!Number.isInteger(busyboxBytes) || busyboxBytes <= 0) {
     throw new Error('image.json has an invalid busybox size: ' +
-      JSON.stringify(bytes));
+      JSON.stringify(busyboxBytes));
   }
-  if (!/^[0-9a-f]{64}$/.test(digest)) {
+  if (!/^[0-9a-f]{64}$/.test(busyboxSha)) {
     throw new Error('image.json has an invalid busybox sha256: ' +
-      JSON.stringify(digest));
+      JSON.stringify(busyboxSha));
   }
-  const file = path.join(root, 'image', 'bin', 'busybox');
-  const st = await requireFile(root, 'image/bin/busybox', 100000);
-  if (st.size !== bytes) {
-    throw new Error('image/bin/busybox is ' + st.size +
-      ' bytes, image.json says ' + bytes);
+  if (busybox.bytesLength !== busyboxBytes) {
+    throw new Error('image/bin/busybox is ' + busybox.bytesLength +
+      ' bytes, image.json says ' + busyboxBytes);
   }
-  const actual = sha256(await fsp.readFile(file));
-  if (actual !== digest) {
-    throw new Error('image/bin/busybox sha256 ' + actual +
-      ' != image.json ' + digest);
+  if (sha256(busybox.bytes) !== busyboxSha) {
+    throw new Error('image/bin/busybox sha256 ' + sha256(busybox.bytes) +
+      ' != image.json ' + busyboxSha);
   }
+
+  const apk = await checkManifestFile('/usr/bin/apk', 'apk', 100000);
+  if (!hasWasmMagic(apk.bytes)) throw new Error('/usr/bin/apk is not wasm');
+  const apkMeta = manifest.apk || {};
+  if (apkMeta.path !== '/usr/bin/apk') {
+    throw new Error('image.json apk.path is ' + JSON.stringify(apkMeta.path));
+  }
+  if (apkMeta.version !== 'apk-tools 2.14.13-r0') {
+    throw new Error('image.json apk.version is ' + JSON.stringify(apkMeta.version));
+  }
+  if (Number.isInteger(apkMeta.bytes) && apk.bytesLength !== apkMeta.bytes) {
+    throw new Error('image/usr/bin/apk is ' + apk.bytesLength +
+      ' bytes, image.json says ' + apkMeta.bytes);
+  }
+  if (apkMeta.sha256 && sha256(apk.bytes) !== String(apkMeta.sha256).toLowerCase()) {
+    throw new Error('image/usr/bin/apk sha256 does not match image.json');
+  }
+
+  const repoIndex = await checkManifestFile(
+    '/repo/wasm/wasm32/APKINDEX.tar.gz', 'repo index', 1);
+  const repoPackage = await checkManifestFile(
+    '/repo/wasm/wasm32/hello-1.0-r0.apk', 'hello package', 1);
+  const repo = manifest.repo || {};
+  if (repo.path !== '/repo/wasm') {
+    throw new Error('image.json repo.path is ' + JSON.stringify(repo.path));
+  }
+  if (!repo.index || repo.index.path !== '/repo/wasm/wasm32/APKINDEX.tar.gz') {
+    throw new Error('image.json repo.index is missing or wrong');
+  }
+  if (!Array.isArray(repo.packages) ||
+      !repo.packages.some((pkg) => pkg.name === 'hello' &&
+        pkg.path === '/repo/wasm/wasm32/hello-1.0-r0.apk')) {
+    throw new Error('image.json repo.packages has no hello wasm package');
+  }
+  if (repoPackage.bytes[0] !== 0x1f || repoPackage.bytes[1] !== 0x8b) {
+    throw new Error('hello-1.0-r0.apk is not gzip-compressed');
+  }
+
+  const arch = await checkManifestFile('/etc/apk/arch', 'apk arch', 1);
+  if (arch.bytes.toString('utf8').trim() !== 'wasm32') {
+    throw new Error('/etc/apk/arch is not wasm32');
+  }
+  const installed = await checkManifestFile(
+    '/lib/apk/db/installed', 'apk installed db', 0);
+  if (!installed.entry) throw new Error('/lib/apk/db/installed is missing');
+
   return {
     manifest,
     entries: manifest.entries.length,
     files: files.length,
-    busyboxBytes: st.size,
-    busyboxSha256: actual,
+    busyboxBytes: busybox.bytesLength,
+    busyboxSha256: sha256(busybox.bytes),
+    apkBytes: apk.bytesLength,
+    apkSha256: sha256(apk.bytes),
+    repoIndexBytes: repoIndex.bytesLength,
+    repoPackageBytes: repoPackage.bytesLength,
+    applets: Number.isInteger(manifest.busybox &&
+      manifest.busybox.applets && manifest.busybox.applets.length)
+      ? manifest.busybox.applets.length : null,
   };
 }
 
@@ -334,11 +477,12 @@ function httpGet(url) {
   });
 }
 
-async function checkHttp(root, image) {
+async function checkHttp(root, image, dist) {
   const server = await startStaticServer(root);
   const checks = [];
+  const paths = dist ? [...ALPINE_HTTP_PATHS, '/agent.html'] : ALPINE_HTTP_PATHS;
   try {
-    for (const rel of HTTP_PATHS) {
+    for (const rel of paths) {
       const result = await httpGet(server.url + rel);
       if (result.status !== 200) {
         throw new Error('GET ' + rel + ' -> HTTP ' + result.status);
@@ -363,6 +507,11 @@ async function checkHttp(root, image) {
           throw new Error('GET /alpine-worker.bundle.js content-type is ' +
             (result.headers['content-type'] || '<none>'));
         }
+      } else if (rel === '/alpine-page.js' || rel === '/tty-layout.mjs') {
+        if (!/javascript/i.test(result.headers['content-type'] || '')) {
+          throw new Error('GET ' + rel + ' content-type is ' +
+            (result.headers['content-type'] || '<none>'));
+        }
       } else if (rel === '/image.json') {
         const manifest = JSON.parse(result.body.toString('utf8'));
         if (!manifest || !Array.isArray(manifest.entries)) {
@@ -375,6 +524,25 @@ async function checkHttp(root, image) {
         }
         if (sha256(result.body) !== image.busyboxSha256) {
           throw new Error('GET /image/bin/busybox sha256 mismatch');
+        }
+      } else if (rel === '/image/usr/bin/apk') {
+        if (result.body.length !== image.apkBytes) {
+          throw new Error('GET /image/usr/bin/apk length ' +
+            result.body.length + ' != ' + image.apkBytes);
+        }
+        if (sha256(result.body) !== image.apkSha256) {
+          throw new Error('GET /image/usr/bin/apk sha256 mismatch');
+        }
+        if (!hasWasmMagic(result.body)) {
+          throw new Error('GET /image/usr/bin/apk is not wasm');
+        }
+      } else if (rel === '/image/repo/wasm/wasm32/hello-1.0-r0.apk') {
+        if (result.body.length !== image.repoPackageBytes) {
+          throw new Error('GET ' + rel + ' length ' + result.body.length +
+            ' != ' + image.repoPackageBytes);
+        }
+        if (result.body[0] !== 0x1f || result.body[1] !== 0x8b) {
+          throw new Error('GET ' + rel + ' is not gzip-compressed');
         }
       } else if (rel === '/agent.html') {
         if (!/text\/html/i.test(result.headers['content-type'] || '')) {
@@ -394,33 +562,48 @@ export async function checkPagesAlpine(options = {}) {
   const quiet = Boolean(options.quiet);
   const st = await fsp.stat(root).catch(() => null);
   if (!st || !st.isDirectory()) {
-    throw new Error('dist root is not a directory: ' + root);
+    throw new Error('Alpine root is not a directory: ' + root);
   }
+  const dist = options.dist === true ||
+    (options.dist !== false && await fsp.stat(path.join(root, 'agent.html'))
+      .then((entry) => entry.isFile()).catch(() => false));
 
+  const required = dist
+    ? [...ALPINE_REQUIRED_FILES, ...DIST_EXTRA_FILES]
+    : ALPINE_REQUIRED_FILES;
   const files = [];
-  for (const rel of REQUIRED_FILES) {
+  for (const rel of required) {
     const fileStat = await requireFile(root, rel);
     files.push(rel + '=' + fileStat.size + 'B');
   }
-  const page = await checkAlpinePage(root);
-  const script = await checkAlpineScript(root);
+
+  const html = await fsp.readFile(path.join(root, 'index.html'), 'utf8');
+  const page = await checkAlpinePage(root, dist);
+  const script = await checkAlpineScript(root, dist, html);
   const image = await checkImage(root);
-  const httpChecks = await checkHttp(root, image);
+  if (image.applets !== EXPECTED_APPLET_COUNT) {
+    throw new Error('image.json lists ' + image.applets +
+      ' BusyBox applets, expected ' + EXPECTED_APPLET_COUNT);
+  }
+  const httpChecks = await checkHttp(root, image, dist);
 
   if (!quiet) {
-    log('root: ' + root);
+    log('root: ' + root + ' (' + (dist ? 'Pages dist' : 'web/alpine source') + ')');
     log('required: ' + files.join(' '));
     log('index: Alpine TTY page, relative assets=' + page.refs.join(','));
     log('page script: imports=' + (script.imports.join(',') || '(none)') +
       ' worker=' + (script.worker || '(none)') +
-      ' assetVersion=' + script.assetVersion);
+      ' assetVersion=' + script.assetVersion +
+      ' applets=' + script.applets.length);
     log('image: ' + image.entries + ' entries, ' + image.files +
-      ' files, busybox ' + image.busyboxBytes + ' B sha256 ' +
-      image.busyboxSha256);
+      ' files, busybox ' + image.busyboxBytes + ' B, apk ' +
+      image.apkBytes + ' B (' + EXPECTED_ASSET_VERSION + '), ' +
+      'repo hello ' + image.repoPackageBytes + ' B');
     log('http: ' + httpChecks.join(' '));
   }
   return {
     root,
+    dist,
     files,
     page,
     script,
@@ -429,6 +612,9 @@ export async function checkPagesAlpine(options = {}) {
       files: image.files,
       busyboxBytes: image.busyboxBytes,
       busyboxSha256: image.busyboxSha256,
+      apkBytes: image.apkBytes,
+      apkSha256: image.apkSha256,
+      repoPackageBytes: image.repoPackageBytes,
     },
     http: httpChecks,
   };
@@ -447,9 +633,13 @@ function parseCli(argv) {
       opts.root = path.resolve(value);
     } else if (arg === '--quiet') {
       opts.quiet = true;
+    } else if (arg === '--dist') {
+      opts.dist = true;
+    } else if (arg === '--source') {
+      opts.dist = false;
     } else if (arg === '--help' || arg === '-h') {
       console.log('usage: node tools/wasm-browser/check-pages-alpine.mjs ' +
-        '[--root DIR] [--quiet]');
+        '[--root DIR] [--dist|--source] [--quiet]');
       process.exit(0);
     } else {
       console.error('unknown argument: ' + arg);

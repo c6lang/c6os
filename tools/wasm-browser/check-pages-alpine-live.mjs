@@ -12,7 +12,8 @@
  *
  *   1. the live document is the Alpine TTY page: its <title> contains
  *      "Alpine", it loads alpine-page.js (not the legacy tui.js), and the
- *      published image.json + image/bin/busybox match their sha256;
+ *      published image.json + image/bin/busybox + image/usr/bin/apk +
+ *      repo/wasm wasm package match their sha256;
  *   2. a fresh headless Chromium with the network cache disabled reaches the
  *      page, coi-serviceworker.js registers itself, the page reloads and the
  *      document becomes crossOriginIsolated === true (GitHub Pages cannot send
@@ -24,12 +25,17 @@
  *      the page's terminal screen (screenText()/localEchoText()) while the
  *      guest transcript (termText()) still carries an independent, exact
  *      ALPINE-WASM-OK output line and never the echoed command line;
- *   5. `help` is page-local UI: screenText() shows "[help]", the 23 BusyBox
- *      applets and the apk/vi/git/wget note (newer builds also list ps/top),
- *      while termText() contains no "[help]" at all; `ls /bin` still returns
- *      busybox from the real guest;
+ *   5. `help` is page-local UI: screenText() shows "[help]", the real 41
+ *      BusyBox applets, /usr/bin/apk, /repo/wasm and the "official x86_64
+ *      packages are not usable" note, while termText() contains no "[help]"
+ *      at all; `ls /bin` still returns busybox from the real guest;
  *   6. `ls /` lists the image roots, `cd /home` then `pwd` prints `/home`
- *      without a can't-cd/RuntimeError/trap line, and `ls /home` still works.
+ *      without a can't-cd/RuntimeError/trap line, and `ls /home` still works;
+ *   7. the integrated apk lifecycle runs online: `apk --version`,
+ *      `apk add --root / --allow-untrusted --repository /repo/wasm hello`
+ *      prints "Installing hello (1.0-r0)", `hello` prints
+ *      "hello from wasm apk", `apk info` lists hello, and `apk del hello`
+ *      prints "Purging hello (1.0-r0)".
  *
  * Every assertion comes from the live deployment or the real guest's output;
  * there is no static fallback text.  The first visit can take a moment to
@@ -60,6 +66,14 @@ const EXPECTED_ECHO = 'ALPINE-WASM-OK';
 const BANNER_RE = /BusyBox v\d+\.\d+\.\d+/;
 const PROMPT_RE = /\/ #/;
 const CDP_COMMAND_TIMEOUT_MS = 30000;
+const EXPECTED_APPLET_COUNT = 41;
+const EXPECTED_ASSET_VERSION = '4';
+const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
+const APK_ADD_COMMAND =
+  'apk add --root / --allow-untrusted --repository /repo/wasm hello';
+const APK_INSTALL_RE = /\(1\/1\) Installing hello \(1\.0-r0\)/;
+const APK_PURGE_RE = /\(1\/1\) Purging hello \(1\.0-r0\)/;
+const HELLO_LINE = 'hello from wasm apk';
 
 function envInt(name, fallback) {
   const value = Number(process.env[name]);
@@ -92,6 +106,11 @@ const LIVE_FETCH_TIMEOUT_MS = envInt('PAGES_LIVE_FETCH_TIMEOUT_MS', 45000);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (...args) => console.log('[pages-live]', ...args);
 const sha256 = (buffer) => createHash('sha256').update(buffer).digest('hex');
+const hasWasmMagic = (buffer) => buffer.length >= 4 &&
+  buffer[0] === 0x00 && buffer[1] === 0x61 && buffer[2] === 0x73 &&
+  buffer[3] === 0x6d;
+const isGzip = (buffer) => buffer.length >= 2 &&
+  buffer[0] === 0x1f && buffer[1] === 0x8b;
 
 function truncate(text, max) {
   const value = String(text == null ? '' : text);
@@ -219,6 +238,89 @@ async function checkLiveDeployment() {
   log('live image: ' + manifest.entries.length + ' entries, busybox ' +
     busyboxBytes + ' bytes sha256 ' + busyboxSha256);
 
+  const apkEntry = manifest.entries.find((entry) =>
+    entry && entry.kind === 'file' && entry.path === '/usr/bin/apk');
+  const apkMeta = manifest.apk || apkEntry || {};
+  if (!apkEntry || apkMeta.path !== '/usr/bin/apk') {
+    throw new Error('live image.json has no /usr/bin/apk entry');
+  }
+  if (apkMeta.version !== 'apk-tools 2.14.13-r0') {
+    throw new Error('live image apk version is ' +
+      JSON.stringify(apkMeta.version));
+  }
+  const apkBytes = Number(apkMeta.bytes || apkEntry.bytes);
+  const apkSha256 = String(apkMeta.sha256 || apkEntry.sha256 || '').toLowerCase();
+  if (!Number.isInteger(apkBytes) || apkBytes <= 0 ||
+      !/^[0-9a-f]{64}$/.test(apkSha256)) {
+    throw new Error('live image.json has invalid apk bytes/sha256');
+  }
+  const apkRes = await fetchLive(
+    new URL('image/usr/bin/apk', PAGES_URL).href, 'image/usr/bin/apk');
+  if (apkRes.body.length !== apkBytes || sha256(apkRes.body) !== apkSha256) {
+    throw new Error('live image/usr/bin/apk does not match image.json ' +
+      '(' + apkRes.body.length + ' B, sha256 ' + sha256(apkRes.body) + ')');
+  }
+  if (!hasWasmMagic(apkRes.body)) {
+    throw new Error('live image/usr/bin/apk is not a wasm binary');
+  }
+  log('live apk: ' + apkBytes + ' bytes sha256 ' + apkSha256 +
+    ' (' + apkMeta.version + ')');
+
+  const repoIndexEntry = manifest.entries.find((entry) =>
+    entry && entry.kind === 'file' &&
+    entry.path === '/repo/wasm/wasm32/APKINDEX.tar.gz');
+  const repoPackageEntry = manifest.entries.find((entry) =>
+    entry && entry.kind === 'file' &&
+    entry.path === '/repo/wasm/wasm32/hello-1.0-r0.apk');
+  if (!repoIndexEntry || !repoPackageEntry || !manifest.repo ||
+      manifest.repo.path !== '/repo/wasm') {
+    throw new Error('live image.json has no /repo/wasm wasm package repo');
+  }
+  const repoIndexRes = await fetchLive(
+    new URL('image/repo/wasm/wasm32/APKINDEX.tar.gz', PAGES_URL).href,
+    'repo wasm APKINDEX.tar.gz');
+  const repoPackageRes = await fetchLive(
+    new URL('image/repo/wasm/wasm32/hello-1.0-r0.apk', PAGES_URL).href,
+    'repo hello-1.0-r0.apk');
+  if (repoIndexRes.body.length !== Number(repoIndexEntry.bytes)) {
+    throw new Error('live APKINDEX.tar.gz size does not match image.json');
+  }
+  if (repoPackageRes.body.length !== Number(repoPackageEntry.bytes) ||
+      (repoPackageEntry.sha256 &&
+        sha256(repoPackageRes.body) !==
+          String(repoPackageEntry.sha256).toLowerCase())) {
+    throw new Error('live hello-1.0-r0.apk size/sha256 does not match image.json');
+  }
+  if (!isGzip(repoPackageRes.body)) {
+    throw new Error('live hello-1.0-r0.apk is not gzip-compressed');
+  }
+  log('live repo: /repo/wasm index ' + repoIndexRes.body.length +
+    ' B, hello-1.0-r0.apk ' + repoPackageRes.body.length + ' B (wasm payload)');
+
+  const pageJsRes = await fetchLive(
+    new URL('alpine-page.js', PAGES_URL).href, 'alpine-page.js');
+  const pageJs = pageJsRes.body.toString('utf8');
+  const assetVersionMatch = /\bASSET_VERSION\s*=\s*['"]([^'"]+)['"]/
+    .exec(pageJs);
+  const assetVersion = assetVersionMatch && assetVersionMatch[1];
+  if (assetVersion !== EXPECTED_ASSET_VERSION) {
+    throw new Error('live alpine-page.js ASSET_VERSION=' +
+      JSON.stringify(assetVersion) + ', expected ' + EXPECTED_ASSET_VERSION);
+  }
+  if (!html.includes('alpine-page.js?v=' + assetVersion) ||
+      !pageJs.includes("'./tty-layout.mjs?v=" + assetVersion + "'") ||
+      !pageJs.includes("workerUrl: 'alpine-worker.bundle.js?v=' + ASSET_VERSION")) {
+    throw new Error('live page/tty-layout/Worker cache versions disagree at v=' +
+      assetVersion);
+  }
+  if (!pageJs.includes('/repo/wasm') ||
+      !/apk-tools 2\.14\.13/.test(pageJs) ||
+      !/Official Alpine x86_64 packages are NOT usable/.test(pageJs)) {
+    throw new Error('live help does not describe the wasm apk repo and x86 limits');
+  }
+  log('live page script: ASSET_VERSION=' + assetVersion +
+    ' (index + tty-layout import + Worker URL all v=' + assetVersion + ')');
+
   const bundleRes = await fetchLive(
     new URL('alpine-worker.bundle.js', PAGES_URL).href,
     'alpine-worker.bundle.js');
@@ -253,8 +355,12 @@ async function checkLiveDeployment() {
     entries: manifest.entries.length,
     busyboxBytes,
     busyboxSha256,
+    apkBytes,
+    apkSha256,
+    repoPackageBytes: repoPackageRes.body.length,
     bundleBytes,
     agentBytes,
+    assetVersion,
   };
 }
 
@@ -1019,6 +1125,16 @@ async function main() {
       throw new Error('worker busybox bytes ' + workerBusybox.bytes +
         ' != live image/bin/busybox ' + live.busyboxBytes);
     }
+    const workerApk = workerImage.apk || {};
+    if (Number.isInteger(workerApk.bytes) && workerApk.bytes !== live.apkBytes) {
+      throw new Error('worker apk bytes ' + workerApk.bytes +
+        ' != live image/usr/bin/apk ' + live.apkBytes);
+    }
+    if (workerApk.sha256 &&
+        String(workerApk.sha256).toLowerCase() !== live.apkSha256) {
+      throw new Error('worker apk sha256 ' + workerApk.sha256 +
+        ' != live image/usr/bin/apk ' + live.apkSha256);
+    }
     log('image: entries=' + (workerImage.entries || '?') +
       ' files=' + (workerImage.files || '?') +
       ' links=' + (workerImage.links || '?') +
@@ -1026,6 +1142,10 @@ async function main() {
       ' busybox=' + JSON.stringify({
         bytes: workerBusybox.bytes || live.busyboxBytes,
         sha256: workerBusybox.sha256 || live.busyboxSha256,
+      }) +
+      ' apk=' + JSON.stringify({
+        bytes: workerApk.bytes || live.apkBytes,
+        sha256: workerApk.sha256 || live.apkSha256,
       }));
 
     // ---- command 1: echo (page local echo + independent guest output) ------
@@ -1099,28 +1219,39 @@ async function main() {
         if (!value.hasAlpine || !value.status) return false;
         const screen = String(value.screen || '');
         return screen.includes('[help]') &&
-          /BusyBox applets in this image \(23\):/.test(screen) &&
-          /Not in this wasm base image:.*\bapk\b.*\bvi\b.*\bgit\b.*\bwget\b/
-            .test(screen) &&
+          new RegExp('BusyBox applets in this image \\(' +
+            EXPECTED_APPLET_COUNT + '\\):').test(screen) &&
+          /apk-tools 2\.14\.13/.test(screen) &&
+          /\/repo\/wasm/.test(screen) &&
+          /Official Alpine x86_64 packages are NOT usable/.test(screen) &&
+          /\bgit\b/.test(screen) && /\bwget\b/.test(screen) &&
           String(value.localEcho || '').includes('help') &&
           String(value.pendingLine || '') === '';
       },
       COMMAND_TIMEOUT_MS,
-      'page-local [help] with 23 applets and the apk/vi/git/wget note'
+      'page-local [help] with ' + EXPECTED_APPLET_COUNT +
+        ' applets, apk, /repo/wasm and the x86_64 note'
     );
     const helpScreen = String(helpProbe.screen || '');
     const helpHeaderLine = findLine(
       helpScreen, /BusyBox applets in this image \(\d+\):/).slice(-1)[0] || '';
-    if (!/\(23\):/.test(helpHeaderLine)) {
-      throw new Error('local help does not list 23 applets: ' +
-        JSON.stringify(helpHeaderLine.trim()));
+    if (!new RegExp('\\(' + EXPECTED_APPLET_COUNT + '\\):').test(helpHeaderLine)) {
+      throw new Error('local help does not list ' + EXPECTED_APPLET_COUNT +
+        ' applets: ' + JSON.stringify(helpHeaderLine.trim()));
     }
+    const helpApkLine = findLine(
+      helpScreen, /apk-tools 2\.14\.13/).slice(-1)[0] || '';
+    const helpRepoLine = findLine(helpScreen, /\/repo\/wasm/).slice(-1)[0] || '';
+    const helpX86Line = findLine(
+      helpScreen, /Official Alpine x86_64 packages are NOT usable/).slice(-1)[0] || '';
     const helpMissingLine = findLine(
-      helpScreen,
-      /Not in this wasm base image:.*\bapk\b.*\bvi\b.*\bgit\b.*\bwget\b/
-    ).slice(-1)[0] || '';
+      helpScreen, /Not in this image:.*\bgit\b.*\bwget\b/).slice(-1)[0] || '';
+    if (!helpApkLine || !helpRepoLine || !helpX86Line) {
+      throw new Error('local help does not explain apk, /repo/wasm and x86 limits: ' +
+        JSON.stringify(tailLines(helpScreen, 30)));
+    }
     if (!helpMissingLine) {
-      throw new Error('local help does not explain apk/vi/git/wget: ' +
+      throw new Error('local help does not explain the missing git/wget: ' +
         JSON.stringify(tailLines(helpScreen, 30)));
     }
     if (String(helpProbe.text || '').includes('[help]')) {
@@ -1133,7 +1264,10 @@ async function main() {
         JSON.stringify(helpGuestCommandLines.slice(-1)[0].trim()));
     }
     log('assertion: screenText() shows page-local [help] with ' +
-      JSON.stringify(helpHeaderLine.trim()) + ' and ' +
+      JSON.stringify(helpHeaderLine.trim()) + ', ' +
+      JSON.stringify(helpApkLine.trim()) + ', ' +
+      JSON.stringify(helpRepoLine.trim()) + ', ' +
+      JSON.stringify(helpX86Line.trim()) + ' and ' +
       JSON.stringify(helpMissingLine.trim()));
     log('assertion: guest transcript (termText) contains no [help] and never ' +
       'received the "help" line (page-local UI only)');
@@ -1251,8 +1385,108 @@ async function main() {
     log('assertion: ls /home guest output contains user: ' +
       JSON.stringify(homeLines.slice(-2).map((line) => line.trim())));
 
+    // ---- command 7: apk --version ----------------------------------------
+    const beforeApkVersion = await probeSafe(cdp);
+    const apkVersionMark = beforeApkVersion
+      ? beforeApkVersion.textLen : homeProbe.textLen;
+    const apkVersionProbe = await runGuestCommand(
+      cdp,
+      'apk --version\r',
+      apkVersionMark,
+      (text) => findGuestOutputLine(text, APK_VERSION).length > 0,
+      'apk --version line ' + JSON.stringify(APK_VERSION)
+    );
+    const apkVersionFresh = freshText(apkVersionProbe, apkVersionMark);
+    if (/RuntimeError|VfsError|not found|can't execute/.test(apkVersionFresh)) {
+      throw new Error('apk --version reported a shell/trap failure: ' +
+        truncate(tailLines(apkVersionFresh, 20), 2500));
+    }
+    log('assertion: apk --version -> ' + JSON.stringify(
+      findGuestOutputLine(apkVersionFresh, APK_VERSION).slice(-1)[0].trim()));
+
+    // ---- command 8: apk add hello ----------------------------------------
+    const beforeApkAdd = await probeSafe(cdp);
+    const apkAddMark = beforeApkAdd ? beforeApkAdd.textLen : apkVersionProbe.textLen;
+    const apkAddProbe = await runGuestCommand(
+      cdp,
+      APK_ADD_COMMAND + '\r',
+      apkAddMark,
+      (text) => linesOf(text).some((line) => APK_INSTALL_RE.test(line)),
+      'apk add "Installing hello (1.0-r0)"'
+    );
+    const apkAddFresh = freshText(apkAddProbe, apkAddMark);
+    if (!/OK:\s+\d+\s+MiB in 1 packages/.test(apkAddFresh)) {
+      throw new Error('apk add did not print "OK: ... in 1 packages"; tail:\n' +
+        truncate(tailLines(apkAddFresh, 25), 2500));
+    }
+    if (/RuntimeError|VfsError|unable to select|not found/.test(apkAddFresh)) {
+      throw new Error('apk add reported a failure: ' +
+        truncate(tailLines(apkAddFresh, 25), 2500));
+    }
+    log('assertion: apk add line ' + JSON.stringify(
+      linesOf(apkAddFresh).find((line) => APK_INSTALL_RE.test(line)).trim()) +
+      ' plus "OK: ... in 1 packages"');
+
+    // ---- command 9: hello (unpacked wasm payload) ------------------------
+    const beforeHello = await probeSafe(cdp);
+    const helloMark = beforeHello ? beforeHello.textLen : apkAddProbe.textLen;
+    const helloProbe = await runGuestCommand(
+      cdp,
+      'hello\r',
+      helloMark,
+      (text) => findGuestOutputLine(text, HELLO_LINE).length > 0,
+      'hello output ' + JSON.stringify(HELLO_LINE)
+    );
+    const helloFresh = freshText(helloProbe, helloMark);
+    if (/not found|can't execute|RuntimeError|VfsError/.test(helloFresh)) {
+      throw new Error('hello reported a shell/trap failure: ' +
+        truncate(tailLines(helloFresh, 20), 2500));
+    }
+    log('assertion: hello printed ' + JSON.stringify(
+      findGuestOutputLine(helloFresh, HELLO_LINE).slice(-1)[0].trim()));
+
+    // ---- command 10: apk info lists hello --------------------------------
+    const beforeApkInfo = await probeSafe(cdp);
+    const apkInfoMark = beforeApkInfo ? beforeApkInfo.textLen : helloProbe.textLen;
+    const apkInfoProbe = await runGuestCommand(
+      cdp,
+      'apk info\r',
+      apkInfoMark,
+      (text) => findGuestOutputLine(text, 'hello').length > 0,
+      'apk info output listing hello'
+    );
+    const apkInfoFresh = freshText(apkInfoProbe, apkInfoMark);
+    if (/RuntimeError|VfsError|not found|can't execute/.test(apkInfoFresh)) {
+      throw new Error('apk info reported a shell/trap failure: ' +
+        truncate(tailLines(apkInfoFresh, 20), 2500));
+    }
+    log('assertion: apk info listed hello');
+
+    // ---- command 11: apk del hello ---------------------------------------
+    const beforeApkDel = await probeSafe(cdp);
+    const apkDelMark = beforeApkDel ? beforeApkDel.textLen : apkInfoProbe.textLen;
+    const apkDelProbe = await runGuestCommand(
+      cdp,
+      'apk del hello\r',
+      apkDelMark,
+      (text) => linesOf(text).some((line) => APK_PURGE_RE.test(line)),
+      'apk del "Purging hello (1.0-r0)"'
+    );
+    const apkDelFresh = freshText(apkDelProbe, apkDelMark);
+    if (!/OK:\s+\d+\s+MiB in 0 packages/.test(apkDelFresh)) {
+      throw new Error('apk del did not print "OK: ... in 0 packages"; tail:\n' +
+        truncate(tailLines(apkDelFresh, 25), 2500));
+    }
+    if (/RuntimeError|VfsError|not found|can't execute/.test(apkDelFresh)) {
+      throw new Error('apk del reported a shell/trap failure: ' +
+        truncate(tailLines(apkDelFresh, 25), 2500));
+    }
+    log('assertion: apk del line ' + JSON.stringify(
+      linesOf(apkDelFresh).find((line) => APK_PURGE_RE.test(line)).trim()) +
+      ' plus "OK: ... in 0 packages"');
+
     // ---- evidence ---------------------------------------------------------
-    const final = await probeSafe(cdp) || homeProbe;
+    const final = await probeSafe(cdp) || apkDelProbe;
     const finalStatus = final.status || status;
     const finalEnv = finalStatus.workerEnv || env;
     const guestOutBytes = Number(finalStatus.guestOutBytes ||
@@ -1281,25 +1515,56 @@ async function main() {
     const finalScreen = String(final.screen || '');
     const finalEchoScreen = findPromptCommandLine(finalScreen, echoCommand);
     const finalHelpScreen = findLine(
-      finalScreen, /BusyBox applets in this image \(23\):/);
+      finalScreen,
+      new RegExp('BusyBox applets in this image \\(' +
+        EXPECTED_APPLET_COUNT + '\\):'));
     const finalRootScreen = findPromptCommandLine(finalScreen, 'ls /');
     const finalCdScreen = findPromptCommandLine(finalScreen, 'cd /home');
     const finalPwdScreen = findPromptCommandLine(finalScreen, 'pwd');
+    const finalApkVersionScreen = findLine(
+      finalScreen, new RegExp(escapeRegExp(APK_VERSION)));
+    const finalApkAddScreen = findLine(finalScreen, APK_INSTALL_RE);
+    const finalHelloScreen = findLine(
+      finalScreen, new RegExp(escapeRegExp(HELLO_LINE)));
+    const finalApkDelScreen = findLine(finalScreen, APK_PURGE_RE);
     if (!finalEchoScreen.length || !finalHelpScreen.length ||
         !finalRootScreen.length || !finalCdScreen.length ||
-        !finalPwdScreen.length) {
+        !finalPwdScreen.length || !finalApkVersionScreen.length ||
+        !finalApkAddScreen.length || !finalHelloScreen.length ||
+        !finalApkDelScreen.length) {
       throw new Error('final screenText() no longer shows the local command ' +
-        'line echo, [help], ls /, cd /home and pwd: ' +
-        JSON.stringify(tailLines(finalScreen, 40)));
+        'line echo, [help], ls /, cd /home, pwd and the apk lifecycle: ' +
+        JSON.stringify(tailLines(finalScreen, 60)));
     }
     const finalGuestEcho = findPromptCommandLine(
       String(final.text || ''), echoCommand);
     const finalGuestHelp = String(final.text || '').includes('[help]');
+    const finalGuestApkVersion = findLine(
+      String(final.text || ''), new RegExp(escapeRegExp(APK_VERSION)));
+    const finalGuestApkAdd = findLine(String(final.text || ''), APK_INSTALL_RE);
+    const finalGuestHello = findGuestOutputLine(
+      String(final.text || ''), HELLO_LINE);
+    const finalGuestApkDel = findLine(String(final.text || ''), APK_PURGE_RE);
     if (finalGuestEcho.length || finalGuestHelp) {
       throw new Error('guest transcript leaked page-local UI: echoedCommand=' +
         JSON.stringify(finalGuestEcho.slice(-1)) +
         ' [help]=' + finalGuestHelp);
     }
+    if (!finalGuestApkVersion.length || !finalGuestApkAdd.length ||
+        !finalGuestHello.length || !finalGuestApkDel.length) {
+      throw new Error('guest transcript lost the apk lifecycle output: ' +
+        JSON.stringify({
+          version: finalGuestApkVersion.length,
+          install: finalGuestApkAdd.length,
+          hello: finalGuestHello.length,
+          purge: finalGuestApkDel.length,
+        }));
+    }
+    log('assertion: apk lifecycle present in the guest transcript: ' +
+      JSON.stringify(finalGuestApkVersion.slice(-1)[0].trim()) + ', ' +
+      JSON.stringify(finalGuestApkAdd.slice(-1)[0].trim()) + ', ' +
+      JSON.stringify(finalGuestHello.slice(-1)[0].trim()) + ', ' +
+      JSON.stringify(finalGuestApkDel.slice(-1)[0].trim()));
     log('assertion: 包含本地命令行回显 ' +
       JSON.stringify(finalEchoScreen.slice(-1)[0].trim()) +
       ' on screenText(); page-local [help] ' +
@@ -1308,7 +1573,9 @@ async function main() {
     log('assertion: screenText() kept ls /, cd /home and pwd local echoes; ' +
       'guest transcript kept the independent output line ' +
       JSON.stringify(EXPECTED_ECHO) + ', ls /bin busybox, ls / roots, ' +
-      'cd/pwd /home and ls /home user; no local echo/[help] leaked');
+      'cd/pwd /home, ls /home user, and the real apk lifecycle ' +
+      '(version, Installing hello, hello from wasm apk, Purging hello); ' +
+      'no local echo/[help] leaked');
     log('screen tail (screenText, includes local command line echo + page help):');
     const screenTail = tailLines(finalScreen, 80).trimEnd();
     if (screenTail) console.log(screenTail);

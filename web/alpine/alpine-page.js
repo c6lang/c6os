@@ -30,7 +30,7 @@ import {
 	TTY_INDEX as I,
 	attachTtyViews,
 	createTtySab,
-} from './tty-layout.mjs?v=2';
+} from './tty-layout.mjs?v=4';
 
 (() => {
 	'use strict';
@@ -42,7 +42,7 @@ import {
 	 * index.html must load alpine-page.js?v=<this value>, and the page imports
 	 * tty-layout.mjs and starts the Worker with the same version.
 	 */
-	const ASSET_VERSION = '2';
+	const ASSET_VERSION = '4';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
@@ -51,11 +51,13 @@ import {
 	const MAX_HISTORY = 200;
 	const SCREEN_LINES = 600;
 
-	/* The 23 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
+	/* The 41 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
 	const APPLETS = [
-		'ash', 'awk', 'cat', 'cut', 'echo', 'false', 'grep', 'head', 'ls',
-		'mkdir', 'printf', 'pwd', 'rm', 'sed', 'sh', 'sort', 'stat', 'tail',
-		'touch', 'tr', 'true', 'uname', 'wc',
+		'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'du', 'echo', 'env',
+		'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less', 'ls',
+		'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
+		'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
+		'vi', 'wc', 'which', 'xargs',
 	];
 
 	const banner = document.getElementById('banner');
@@ -451,12 +453,21 @@ import {
 	function showHelp() {
 		status.helpCount = (status.helpCount || 0) + 1;
 		localWrite([
-			'[help] local page help for this wasm BusyBox TTY.',
+			'[help] local page help for this wasm Alpine TTY.',
 			'  BusyBox applets in this image (' + APPLETS.length + '):',
-			'    ash awk cat cut echo false grep head ls mkdir printf pwd rm',
-			'    sed sh sort stat tail touch tr true uname wc',
-			'  Ask the guest itself: busybox --list   (or: ls /bin)',
-			'  Not in this wasm base image: apk vi git wget ps top',
+			'    ash awk cat clear cut date df du echo env false find free',
+			'    grep gzip head kill less ls mkdir mount printf ps pwd rm',
+			'    sed sh sleep sort stat tail tar top touch tr true uname vi',
+			'    wc which xargs',
+			'  apk (separate static wasm binary): /usr/bin/apk, apk-tools 2.14.13.',
+			'    apk --version',
+			'    apk add --root / --allow-untrusted --repository /repo/wasm hello',
+			'    hello; apk info; apk del hello',
+			'  Local wasm package repo: /repo/wasm (hello-1.0-r0.apk, wasm payload).',
+			'  Official Alpine x86_64 packages are NOT usable here: no network,',
+			'    no TLS/signature chain, and x86 ELF cannot run in this wasm guest.',
+			'  Ask the guest itself: busybox --list   (or: ls /bin; ls /usr/bin)',
+			'  Not in this wasm image: git wget',
 			'  Keys: Enter submits; Backspace edits; Up/Down history;',
 			'        Ctrl+C cancels the line; Ctrl+D sends EOF to the guest.',
 			'  clear clears this screen locally; help or ? shows this text.',

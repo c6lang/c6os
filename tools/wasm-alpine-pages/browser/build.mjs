@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /*
- * Build the wasm-alpine browser TTY bundle, minimal image and static site.
+ * Build the wasm-alpine browser TTY bundle, image and static site.
  *
  *   node tools/wasm-alpine-pages/browser/build.mjs
  *
  * Outputs (all under build/, nothing is committed):
  *   build/wasm-alpine-pages/browser/alpine-worker.bundle.js
- *   build/wasm-alpine-pages/browser/image/          minimal BusyBox image
+ *   build/wasm-alpine-pages/browser/image/          BusyBox + apk + local repo
  *   build/wasm-alpine-pages/browser/image.json      image manifest
  *   build/wasm-alpine-pages/browser/build-info.json sizes + sha256 evidence
  *   build/wasm-alpine-pages/browser/site/           what check-browser-tty.mjs
@@ -17,9 +17,12 @@
  * exactly like tools/wasm-alpine-pages/spike.  The bundle contains the real,
  * unmodified tools/wasm-linux/linux-host.mjs + vfs.mjs.
  *
- * Image reuse: build/wasm-alpine-image/image (or WASM_ALPINE_IMAGE) is used
- * when present; otherwise a minimal image is generated from
- * build/wasm-linux/sh-async.wasm (BusyBox v1.38.0, ash + 41 applet names).
+ * Image: build/wasm-alpine-image/image (or WASM_ALPINE_IMAGE) is used when it
+ * is complete (bin/busybox, bin/sh, usr/bin/apk, repo/wasm/wasm32/).  When it
+ * is absent or stale, this script runs tools/wasm-alpine-image/build-image.sh,
+ * the canonical builder that also generates the wasm apk repository.  There is
+ * no second, apk-less minimal-image path: the browser page and the Node image
+ * checker always see the same guest root.
  */
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -37,13 +40,15 @@ const BUNDLE = path.join(BUILD_ROOT, 'alpine-worker.bundle.js');
 const IMAGE_MANIFEST = path.join(BUILD_ROOT, 'image.json');
 const BUILD_INFO = path.join(BUILD_ROOT, 'build-info.json');
 const ENTRY = path.join(HERE, 'entry-worker.mjs');
-const SH_WASM = path.join(REPO_ROOT, 'build', 'wasm-linux', 'sh-async.wasm');
+const BUILD_IMAGE_SH = path.join(
+	REPO_ROOT, 'tools', 'wasm-alpine-image', 'build-image.sh');
 const XTERM_DIR = path.join(REPO_ROOT, 'web', 'vendor', 'xterm');
 const COI_SCRIPT = path.join(REPO_ROOT, 'web', 'coi-serviceworker.js');
 const DEPS_DIR = process.env.WASM_ALPINE_DEPS_DIR || '/tmp/alpine-spike-deps';
 const DEPS_MODULES = path.join(DEPS_DIR, 'node_modules');
 
-/* BusyBox applets verified to exist in build/wasm-linux/sh-async.wasm. */
+/* BusyBox applets verified to exist in build/wasm-linux/sh-async.wasm.
+ * apk is a separate standalone wasm binary at /usr/bin/apk, not an applet. */
 const APPLETS = [
 	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'du', 'echo', 'env',
 	'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less', 'ls',
@@ -51,6 +56,10 @@ const APPLETS = [
 	'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
 	'vi', 'wc', 'which', 'xargs',
 ];
+
+const APK_VERSION = 'apk-tools 2.14.13-r0';
+const REPO_INDEX = '/repo/wasm/wasm32/APKINDEX.tar.gz';
+const REPO_PACKAGE = '/repo/wasm/wasm32/hello-1.0-r0.apk';
 
 const log = (...args) => console.log('[build-browser]', ...args);
 
@@ -137,23 +146,34 @@ function browserNodeShims(deps) {
 
 /* ---- image --------------------------------------------------------------- */
 
-function findExistingImage() {
+function completeImage(candidate) {
+	if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) {
+		return 'not a directory';
+	}
+	for (const rel of ['bin/busybox', 'bin/sh', 'usr/bin/apk',
+		REPO_INDEX, REPO_PACKAGE]) {
+		if (!fs.existsSync(path.join(candidate, rel))) return 'missing /' + rel;
+	}
+	return null;
+}
+
+function candidateImages() {
 	const candidates = [];
 	if (process.env.WASM_ALPINE_IMAGE) {
 		candidates.push(path.resolve(process.env.WASM_ALPINE_IMAGE));
 	}
 	candidates.push(path.join(REPO_ROOT, 'build', 'wasm-alpine-image', 'image'));
 	candidates.push(path.join(REPO_ROOT, 'tools', 'wasm-alpine-image', 'image'));
-	for (const candidate of candidates) {
-		if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) continue;
-		const busybox = path.join(candidate, 'bin', 'busybox');
-		const shell = path.join(candidate, 'bin', 'sh');
-		if (!fs.existsSync(busybox)) {
-			log('ignoring image ' + candidate + ': no bin/busybox');
-			continue;
-		}
-		if (!fs.existsSync(shell)) {
-			log('ignoring image ' + candidate + ': no bin/sh');
+	return [...new Set(candidates)];
+}
+
+function findExistingImage() {
+	for (const candidate of candidateImages()) {
+		const problem = completeImage(candidate);
+		if (problem) {
+			if (fs.existsSync(candidate)) {
+				log('ignoring image ' + relative(candidate) + ': ' + problem);
+			}
 			continue;
 		}
 		return candidate;
@@ -161,63 +181,108 @@ function findExistingImage() {
 	return null;
 }
 
-function generateMinimalImage() {
-	if (!fs.existsSync(SH_WASM)) {
-		fail(
-			'missing ' + relative(SH_WASM) + '; build the async BusyBox first ' +
-			'(e.g. node tools/wasm-v4/check-v4.mjs --build-only, or copy it from ' +
-			'build/wasm-linux/)'
-		);
+function buildCanonicalImage() {
+	if (!fs.existsSync(BUILD_IMAGE_SH)) {
+		fail('missing image builder: ' + relative(BUILD_IMAGE_SH));
 	}
-	rmrf(IMAGE_DIR);
-	mkdirp(path.join(IMAGE_DIR, 'bin'));
-	const busybox = fs.readFileSync(SH_WASM);
-	writeFile(path.join(IMAGE_DIR, 'bin', 'busybox'), busybox, 0o755);
-	for (const applet of APPLETS) {
-		const link = path.join(IMAGE_DIR, 'bin', applet);
-		try {
-			fs.unlinkSync(link);
-		} catch {
-			// fresh directory: nothing to replace
-		}
-		fs.symlinkSync('busybox', link);
+	log('running ' + relative(BUILD_IMAGE_SH) +
+		' to build a complete BusyBox + apk + /repo/wasm image');
+	const result = spawnSync('bash', [BUILD_IMAGE_SH], {
+		cwd: REPO_ROOT,
+		stdio: 'inherit',
+		env: process.env,
+	});
+	if (result.error) {
+		fail('could not run build-image.sh: ' + result.error.message);
 	}
+	if (result.status !== 0) {
+		fail('build-image.sh exited with status ' + result.status);
+	}
+}
 
-	writeFile(
-		path.join(IMAGE_DIR, 'etc', 'profile'),
-		[
-			'# Minimal wasm-linux Alpine image profile.',
-			'export PATH=/bin:/usr/bin',
-			'export HOME=/home/user',
-			"export PS1='/ # '",
-			'',
-		].join('\n'),
-		0o644
-	);
-	writeFile(
-		path.join(IMAGE_DIR, 'etc', 'passwd'),
-		[
-			'root:x:0:0:root:/root:/bin/sh',
-			'user:x:1000:1000:user:/home/user:/bin/sh',
-			'',
-		].join('\n'),
-		0o644
-	);
-	writeFile(path.join(IMAGE_DIR, 'etc', 'hostname'), 'alpine-wasm\n', 0o644);
-	// memfs has no device nodes: /dev/null is a zero-length regular file.  The
-	// guest can open/read it (EOF) and redirect into it; the file simply grows.
-	writeFile(path.join(IMAGE_DIR, 'dev', 'null'), '', 0o666);
-	mkdirp(path.join(IMAGE_DIR, 'root'));
-	mkdirp(path.join(IMAGE_DIR, 'home', 'user'));
-	mkdirp(path.join(IMAGE_DIR, 'tmp'));
-	mkdirp(path.join(IMAGE_DIR, 'proc'));
-	// /proc itself is a live virtual mount in linux-host.mjs; nothing is baked
-	// into the image (ash re-execs /proc/self/exe through the VFS provider).
+function buildImage() {
+	let existing = findExistingImage();
+	if (!existing) {
+		buildCanonicalImage();
+		existing = findExistingImage();
+	}
+	if (!existing) {
+		fail('build-image.sh did not produce a complete image with /usr/bin/apk ' +
+			'and /repo/wasm');
+	}
+	log('reusing image: ' + relative(existing));
 
-	return {
-		source: relative(SH_WASM),
-		sourceKind: 'generated-minimal-image',
+	const source = {
+		path: existing,
+		source: relative(existing),
+		sourceKind: 'reused-tools-image',
 	};
+	const entries = walkImage(source.path);
+	const busyboxEntry = entries.find((entry) => entry.path === '/bin/busybox');
+	if (!busyboxEntry || busyboxEntry.kind !== 'file') {
+		fail('image has no regular /bin/busybox: ' + source.source);
+	}
+	const apkEntry = entries.find((entry) => entry.path === '/usr/bin/apk');
+	if (!apkEntry || apkEntry.kind !== 'file') {
+		fail('image has no regular /usr/bin/apk: ' + source.source);
+	}
+	const repoIndexEntry = entries.find((entry) => entry.path === REPO_INDEX);
+	const repoPkgEntry = entries.find((entry) => entry.path === REPO_PACKAGE);
+	if (!repoIndexEntry || repoIndexEntry.kind !== 'file' ||
+		!repoPkgEntry || repoPkgEntry.kind !== 'file') {
+		fail('image has no local wasm apk repository at /repo/wasm/wasm32');
+	}
+	const busyboxBytes = fs.readFileSync(path.join(source.path, 'bin', 'busybox'));
+	const apkBytes = fs.readFileSync(path.join(source.path, 'usr/bin/apk'));
+	const indexBytes = fs.readFileSync(path.join(source.path, REPO_INDEX));
+	const pkgBytes = fs.readFileSync(path.join(source.path, REPO_PACKAGE));
+	const manifest = {
+		format: 'wasm-linux-alpine-image/1',
+		generatedAt: new Date().toISOString(),
+		source: source.source,
+		sourceKind: source.sourceKind,
+		busybox: {
+			path: '/bin/busybox',
+			bytes: busyboxBytes.length,
+			sha256: sha256(busyboxBytes),
+			applets: APPLETS,
+		},
+		apk: {
+			path: '/usr/bin/apk',
+			bytes: apkBytes.length,
+			sha256: sha256(apkBytes),
+			version: APK_VERSION,
+			arch: 'wasm32',
+			signed: false,
+		},
+		repo: {
+			path: '/repo/wasm',
+			arch: 'wasm32',
+			index: {
+				path: REPO_INDEX,
+				bytes: indexBytes.length,
+				sha256: sha256(indexBytes),
+			},
+			packages: [{
+				name: 'hello',
+				version: '1.0-r0',
+				path: REPO_PACKAGE,
+				bytes: pkgBytes.length,
+				sha256: sha256(pkgBytes),
+				payload: 'wasm32',
+			}],
+		},
+		entries,
+	};
+	const manifestText = JSON.stringify(manifest, null, '\t') + '\n';
+	writeFile(IMAGE_MANIFEST, manifestText, 0o644);
+	log('image manifest: ' + relative(IMAGE_MANIFEST) + ' (' + entries.length + ' entries, ' +
+		entries.filter((entry) => entry.kind === 'file').length + ' files)');
+	log('image apk: /usr/bin/apk ' + apkBytes.length + ' B sha256 ' +
+		sha256(apkBytes) + ' (' + APK_VERSION + ')');
+	log('image repo: ' + REPO_INDEX + ' ' + indexBytes.length + ' B, ' +
+		'hello-1.0-r0.apk ' + pkgBytes.length + ' B (wasm payload, no ELF)');
+	return { source, manifest, manifestText, entries };
 }
 
 function walkImage(root) {
@@ -260,53 +325,6 @@ function walkImage(root) {
 			a.path.localeCompare(b.path);
 	});
 	return entries;
-}
-
-function buildImage() {
-	const existing = findExistingImage();
-	let source = null;
-	if (existing) {
-		source = {
-			path: existing,
-			source: relative(existing),
-			sourceKind: 'reused-tools-image',
-		};
-		log('reusing image: ' + relative(existing));
-	} else {
-		const generated = generateMinimalImage();
-		source = {
-			path: IMAGE_DIR,
-			source: generated.source,
-			sourceKind: generated.sourceKind,
-		};
-		log('generated minimal image: ' + relative(IMAGE_DIR) +
-			' (' + fs.statSync(path.join(IMAGE_DIR, 'bin', 'busybox')).size + ' byte busybox)');
-	}
-
-	const entries = walkImage(source.path);
-	const busyboxEntry = entries.find((entry) => entry.path === '/bin/busybox');
-	if (!busyboxEntry || busyboxEntry.kind !== 'file') {
-		fail('image has no regular /bin/busybox: ' + source.source);
-	}
-	const busyboxBytes = fs.readFileSync(path.join(source.path, 'bin', 'busybox'));
-	const manifest = {
-		format: 'wasm-linux-alpine-image/1',
-		generatedAt: new Date().toISOString(),
-		source: source.source,
-		sourceKind: source.sourceKind,
-		busybox: {
-			path: '/bin/busybox',
-			bytes: busyboxBytes.length,
-			sha256: sha256(busyboxBytes),
-			applets: APPLETS,
-		},
-		entries,
-	};
-	const manifestText = JSON.stringify(manifest, null, '\t') + '\n';
-	writeFile(IMAGE_MANIFEST, manifestText, 0o644);
-	log('image manifest: ' + relative(IMAGE_MANIFEST) + ' (' + entries.length + ' entries, ' +
-		entries.filter((entry) => entry.kind === 'file').length + ' files)');
-	return { source, manifest, manifestText, entries };
 }
 
 /* ---- site ---------------------------------------------------------------- */
@@ -443,6 +461,11 @@ async function main() {
 			manifestSha256: sha256(image.manifestText),
 			busyboxBytes: image.manifest.busybox.bytes,
 			busyboxSha256: image.manifest.busybox.sha256,
+			apkBytes: image.manifest.apk.bytes,
+			apkSha256: image.manifest.apk.sha256,
+			apkVersion: image.manifest.apk.version,
+			repoIndexBytes: image.manifest.repo.index.bytes,
+			repoPackageBytes: image.manifest.repo.packages[0].bytes,
 		},
 		site: {
 			dir: relative(SITE_DIR),
@@ -454,6 +477,10 @@ async function main() {
 
 	log('image source: ' + info.image.source + ' (' + info.image.sourceKind + ')');
 	log('busybox: ' + info.image.busyboxBytes + ' bytes sha256=' + info.image.busyboxSha256);
+	log('apk: ' + info.image.apkBytes + ' bytes sha256=' + info.image.apkSha256 +
+		' (' + info.image.apkVersion + ')');
+	log('repo: hello-1.0-r0.apk ' + info.image.repoPackageBytes +
+		' bytes, index ' + info.image.repoIndexBytes + ' bytes');
 	log('image manifest sha256: ' + info.image.manifestSha256);
 	log('build info: ' + relative(BUILD_INFO));
 	log('site entry: ' + relative(path.join(SITE_DIR, 'alpine.html')));

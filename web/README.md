@@ -1,10 +1,11 @@
 # web/ — 浏览器 Pages 站点（Alpine TTY 根页面 + 旧 TUI）
 
 这个目录是 c6os wasm Linux ABI 后端的浏览器前端。GitHub Pages 的根页面
-（`index.html`）是 **wasm Alpine BusyBox TTY**：预构建的 Alpine
-基础镜像/子集（源码在 `web/alpine/`），不是 apk 包集，也不是模拟器。原有的
-uya-agent TUI（真实 `uya-agent.wasm` 约 17 MB 在专用 Worker 里跑 `--tui`）
-保留在 **`agent.html`**。
+（`index.html`）是 **wasm Alpine BusyBox + apk TTY**：预构建的 wasm 基础用户态
+（源码和生成资产在 `web/alpine/`），包含 41 个 BusyBox applet、真实的
+`apk-tools 2.14.13-r0`（wasm32）和本地 `/repo/wasm` 仓库；它不是官方完整
+Alpine，也不是模拟器。原有的 uya-agent TUI（真实 `uya-agent.wasm` 约 17 MB
+在专用 Worker 里跑 `--tui`）保留在 **`agent.html`**。
 
 两个页面都用 xterm.js 渲染，键盘/终端字节通过 SharedArrayBuffer 与 Worker
 往返。所有页面内引用都是相对路径，可在项目页子路径
@@ -18,10 +19,10 @@ alias，也没有 CDN。
 web/dist/
   index.html                  Alpine TTY 页面（来源 web/alpine/index.html）
   alpine-page.js              Alpine 页面 xterm + SAB 驱动
-  alpine-worker.bundle.js     Worker：真实 linux-host/vfs + 最小 BusyBox 镜像
+  alpine-worker.bundle.js     Worker：真实 linux-host/vfs + 41 applet + apk 完整镜像
   tty-layout.mjs              页面/Worker 共用的 SAB 布局
-  image.json                  Alpine 镜像清单（目录/文件/symlink + sha256）
-  image/**                    清单里的普通文件（image/bin/busybox、dev/null、etc/*）
+  image.json                  Alpine 镜像清单（目录/文件/symlink + apk/repo 元数据 + sha256）
+  image/**                    清单里的普通文件（busybox、usr/bin/apk、etc/apk、lib/apk/db、repo/wasm）
   agent.html                  旧 uya-agent TUI 页面（来源 web/index-tui.html）
   tui.js                      旧 TUI 的 xterm + SAB 页面侧逻辑
   config.js                   构建时生成的 __B3_DEFAULTS__（默认 {}，旧 TUI 使用）
@@ -49,7 +50,11 @@ make wasm-pages
   P1b 构建，不会每次重编 17 MB）。
 - Alpine 资产（`web/alpine/index.html`、bundle、`image.json`、`image/**`）
   是已提交的预构建产物，本构建只复制、不重编；构建前会校验 `image.json`
-  里每个文件的字节数/sha256，失败时不会清空旧 `web/dist/`。
+  里每个文件（`bin/busybox`、`usr/bin/apk`、`repo/wasm/**` 等）的字节数/
+  sha256，失败时不会清空旧 `web/dist/`。资产源头是
+  `bash tools/wasm-alpine-image/build-image.sh` →
+  `node tools/wasm-alpine-pages/browser/build.mjs` →
+  `node tools/wasm-alpine-pages/browser/install-web.mjs`。
 - `web/index-tui.html` 始终输出为 `agent.html`，旧 TUI 能力不随根页面切换而
   删除。
 - 目标可重复执行，结果幂等（构建前清空 `web/dist/`）。
@@ -63,9 +68,11 @@ node tools/wasm-browser/check-pages-alpine.mjs --root web/dist
 # 末行：PASS: Alpine Pages layout
 ```
 
-它会检查根 `index.html` 是 Alpine TTY 页、资源全部相对、`image.json` 中
-busybox 的字节数/sha256 与实体一致、`agent.html` 存在，并用本地 HTTP server
-取 `/`、bundle、`image.json`、busybox、`agent.html` 均为 200。
+它会检查根 `index.html` 是 Alpine TTY 页、资源全部相对、页面/Worker/
+`tty-layout` 的 `ASSET_VERSION` 一致、`image.json` 中 busybox/apk/
+`repo/wasm` 的字节数/sha256 与实体一致、`etc/apk/arch=wasm32`、
+`agent.html` 存在，并用本地 HTTP server 取 `/`、bundle、`image.json`、
+busybox、apk、repo index/package、`agent.html` 均为 200。
 
 完整 TUI 验收（GitHub Pages 语义：无 COOP/COEP 自定义头、无根路径 alias、
 未知路径 404）：

@@ -5015,7 +5015,7 @@ var require_Node = __commonJS({
     var process_1 = require_process();
     var buffer_1 = require_buffer3();
     var fs_node_utils_1 = require_lib2();
-    var { S_IFMT: S_IFMT2, S_IFDIR: S_IFDIR2, S_IFREG, S_IFLNK: S_IFLNK2, S_IFCHR: S_IFCHR2 } = fs_node_utils_1.constants;
+    var { S_IFMT: S_IFMT2, S_IFDIR: S_IFDIR2, S_IFREG: S_IFREG2, S_IFLNK: S_IFLNK2, S_IFCHR: S_IFCHR2 } = fs_node_utils_1.constants;
     var getuid = () => process_1.default.getuid?.() ?? 0;
     var getgid = () => process_1.default.getgid?.() ?? 0;
     var EMPTY_BUFFER = (0, buffer_1.bufferAllocUnsafe)(0);
@@ -5127,7 +5127,7 @@ var require_Node = __commonJS({
         this.mode = property;
       }
       isFile() {
-        return (this.mode & S_IFMT2) === S_IFREG;
+        return (this.mode & S_IFMT2) === S_IFREG2;
       }
       isDirectory() {
         return (this.mode & S_IFMT2) === S_IFDIR2;
@@ -5313,7 +5313,7 @@ var require_Link = __commonJS({
     exports.Link = void 0;
     var fs_node_utils_1 = require_lib2();
     var fanout_1 = require_fanout();
-    var { S_IFREG } = fs_node_utils_1.constants;
+    var { S_IFREG: S_IFREG2 } = fs_node_utils_1.constants;
     var Link = class _Link {
       get steps() {
         return this._steps;
@@ -5346,7 +5346,7 @@ var require_Link = __commonJS({
       getNode() {
         return this.node;
       }
-      createChild(name, node = this.vol.createNode(S_IFREG | 438)) {
+      createChild(name, node = this.vol.createNode(S_IFREG2 | 438)) {
         const link = new _Link(this.vol, this, name);
         link.setNode(node);
         if (node.isDirectory()) {
@@ -6790,7 +6790,7 @@ var require_Stats = __commonJS({
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.Stats = void 0;
     var fs_node_utils_1 = require_lib2();
-    var { S_IFMT: S_IFMT2, S_IFDIR: S_IFDIR2, S_IFREG, S_IFBLK, S_IFCHR: S_IFCHR2, S_IFLNK: S_IFLNK2, S_IFIFO, S_IFSOCK } = fs_node_utils_1.constants;
+    var { S_IFMT: S_IFMT2, S_IFDIR: S_IFDIR2, S_IFREG: S_IFREG2, S_IFBLK, S_IFCHR: S_IFCHR2, S_IFLNK: S_IFLNK2, S_IFIFO, S_IFSOCK } = fs_node_utils_1.constants;
     var Stats = class _Stats {
       static build(node, bigint = false) {
         const stats = new _Stats();
@@ -6829,7 +6829,7 @@ var require_Stats = __commonJS({
         return this._checkModeProperty(S_IFDIR2);
       }
       isFile() {
-        return this._checkModeProperty(S_IFREG);
+        return this._checkModeProperty(S_IFREG2);
       }
       isBlockDevice() {
         return this._checkModeProperty(S_IFBLK);
@@ -6861,7 +6861,7 @@ var require_Dirent = __commonJS({
     Object.defineProperty(exports, "__esModule", { value: true });
     exports.Dirent = void 0;
     var fs_node_utils_1 = require_lib2();
-    var { S_IFMT: S_IFMT2, S_IFDIR: S_IFDIR2, S_IFREG, S_IFBLK, S_IFCHR: S_IFCHR2, S_IFLNK: S_IFLNK2, S_IFIFO, S_IFSOCK } = fs_node_utils_1.constants;
+    var { S_IFMT: S_IFMT2, S_IFDIR: S_IFDIR2, S_IFREG: S_IFREG2, S_IFBLK, S_IFCHR: S_IFCHR2, S_IFLNK: S_IFLNK2, S_IFIFO, S_IFSOCK } = fs_node_utils_1.constants;
     var Dirent = class _Dirent {
       constructor() {
         this.name = "";
@@ -6885,7 +6885,7 @@ var require_Dirent = __commonJS({
         return this._checkModeProperty(S_IFDIR2);
       }
       isFile() {
-        return this._checkModeProperty(S_IFREG);
+        return this._checkModeProperty(S_IFREG2);
       }
       isBlockDevice() {
         return this._checkModeProperty(S_IFBLK);
@@ -14976,6 +14976,7 @@ var openFlags = Object.freeze({
 });
 var S_IFMT = 61440;
 var S_IFDIR = 16384;
+var S_IFREG = 32768;
 var S_IFLNK = 40960;
 var S_IFCHR = 8192;
 var NS_PER_SEC = 1000000000n;
@@ -14998,11 +14999,23 @@ function clampBig(value, min, max) {
   if (value > max) return max;
   return value;
 }
+function syntheticIno(guestPath) {
+  let h = 2166136261;
+  for (let i = 0; i < guestPath.length; i++) {
+    h ^= guestPath.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0 & 2147483647 || 1;
+}
 var Vfs = class {
   /**
    * @param {object} [options]
    * @param {string} [options.root] host directory exported as guest "/"
    * @param {string} [options.cwd] initial guest cwd (default "/")
+   * @param {object|null} [options.procfs] virtual /proc provider.  It exposes
+   *        lookup(pid, guestPath, {follow}) -> node|null and is implemented
+   *        in linux-host.mjs from the live guest process table.
+   * @param {number|null} [options.procPid] guest pid owning this view
    */
   constructor(options = {}) {
     const root = import_node_path.default.resolve(options.root ?? process.cwd());
@@ -15018,6 +15031,8 @@ var Vfs = class {
       throw new Error(`wasm-linux cwd must be an absolute guest path, got ${this.cwd}`);
     }
     this.cwd = this._normalizeGuest(this.cwd).guest;
+    this.procfs = options.procfs ?? null;
+    this.procPid = options.procPid ?? null;
     this.fds = [
       { kind: "std", hostFd: 0, guestPath: null, refs: 1, cloexec: false },
       { kind: "std", hostFd: 1, guestPath: null, refs: 1, cloexec: false },
@@ -15110,7 +15125,10 @@ var Vfs = class {
   flagsOf(fd) {
     const desc = this._get(fd);
     if (desc.kind === "file") return desc.flags >>> 0;
-    if (desc.kind === "dir") return openFlags.RDONLY | openFlags.DIRECTORY;
+    if (desc.kind === "procfile") return (desc.flags ?? openFlags.RDONLY) >>> 0;
+    if (desc.kind === "dir" || desc.kind === "procdir") {
+      return openFlags.RDONLY | openFlags.DIRECTORY;
+    }
     if (desc.kind === "opath") return openFlags.RDONLY | openFlags.PATH | (desc.isDir ? openFlags.DIRECTORY : 0);
     return openFlags.RDONLY;
   }
@@ -15157,18 +15175,33 @@ var Vfs = class {
     const desc = this._get(dirfd);
     if (desc.kind === "file" || desc.kind === "std") throw new VfsError(errno.ENOTDIR);
     if (desc.kind === "opath" && !desc.isDir) throw new VfsError(errno.ENOTDIR);
+    if (desc.kind === "procdir" || desc.kind === "opath" && desc.procNode) {
+      return {
+        host: desc.hostPath ?? this.root,
+        guest: desc.guestPath,
+        parts: desc.guestPath === "/" ? [] : desc.guestPath.slice(1).split("/")
+      };
+    }
     return {
       host: desc.hostPath,
       guest: desc.guestPath,
       parts: desc.guestPath === "/" ? [] : desc.guestPath.slice(1).split("/")
     };
   }
+  _isProcPath(guestPath) {
+    return guestPath === "/proc" || guestPath.startsWith("/proc/");
+  }
   /**
    * Resolve a guest path.  `follow` (default true) decides whether the final
    * component may be a symlink; the sandbox check always uses host realpath,
    * so a link escaping the root is EACCES instead of a host escape.
    *
-   * @returns {{hostPath: string, guestPath: string}}
+   * A virtual /proc lookup happens before touching the host filesystem and
+   * returns `{hostPath: null, guestPath, proc: node}`.  Followed symlinks in
+   * /proc are answered with a `redirect` node that is resolved as a normal
+   * guest path (e.g. /proc/self/exe -> /bin/busybox).
+   *
+   * @returns {{hostPath: string|null, guestPath: string, proc?: object}}
    */
   resolve(dirfd, raw, options = {}) {
     if (typeof raw !== "string") throw new VfsError(errno.EINVAL);
@@ -15196,6 +15229,18 @@ var Vfs = class {
     }
     const hostPath = parts.length ? import_node_path.default.join(baseHost, ...parts) : baseHost;
     const guestPath = "/" + guestBase.concat(parts).join("/");
+    if (this.procfs) {
+      const node = this.procfs.lookup(this.procPid, guestPath, { follow });
+      if (node) {
+        if (node.kind === "redirect") {
+          return this.resolve(AT_FDCWD, node.path, { follow: true });
+        }
+        return { hostPath: null, guestPath, proc: node };
+      }
+      if (this._isProcPath(guestPath)) {
+        throw new VfsError(errno.ENOENT, `no such proc entry: ${guestPath}`);
+      }
+    }
     this._checkSandbox(hostPath, follow);
     return { hostPath, guestPath };
   }
@@ -15281,6 +15326,37 @@ var Vfs = class {
       ctimeNsec: 0
     };
   }
+  /** struct kstat for a node produced by the /proc provider. */
+  _procKstat(node, guestPath) {
+    const isDir = node.kind === "dir";
+    const isLink = node.kind === "link";
+    let size;
+    if (node.size !== void 0) size = Number(node.size);
+    else if (isLink) size = import_buffer.Buffer.byteLength(node.target || "");
+    else if (node.content !== void 0) size = import_buffer.Buffer.byteLength(node.content);
+    else size = 0;
+    const mode = node.mode ?? (isDir ? S_IFDIR | 365 : isLink ? S_IFLNK | 511 : S_IFREG | 292);
+    const now = Math.floor(Date.now() / 1e3);
+    const timeSec = node.timeSec ?? now;
+    return {
+      dev: 0n,
+      ino: BigInt(node.ino ?? syntheticIno(guestPath)),
+      mode: mode >>> 0,
+      nlink: isDir ? 2 : 1,
+      uid: 0,
+      gid: 0,
+      rdev: 0n,
+      size: BigInt(size),
+      blksize: 4096,
+      blocks: BigInt(Math.ceil(size / 512)),
+      atimeSec: timeSec,
+      atimeNsec: 0,
+      mtimeSec: timeSec,
+      mtimeNsec: 0,
+      ctimeSec: timeSec,
+      ctimeNsec: 0
+    };
+  }
   _statOrThrow(hostPath, follow = true) {
     try {
       return follow ? fs_shim_default.statSync(hostPath, { bigint: true }) : fs_shim_default.lstatSync(hostPath, { bigint: true });
@@ -15299,6 +15375,12 @@ var Vfs = class {
   fstat(fd) {
     const desc = this._get(fd);
     if (desc.kind === "std") return this._syntheticStdKstat();
+    if (desc.kind === "procfile" || desc.kind === "procdir") {
+      return this._procKstat(desc.procNode, desc.guestPath);
+    }
+    if (desc.kind === "opath" && desc.procNode) {
+      return this._procKstat(desc.procNode, desc.guestPath);
+    }
     if (desc.kind === "file") {
       try {
         return this.kstatFromStats(fs_shim_default.fstatSync(desc.hostFd, { bigint: true }));
@@ -15317,9 +15399,76 @@ var Vfs = class {
     }
     const follow = !(flags & AT_SYMLINK_NOFOLLOW);
     const target = this.resolve(dirfd, raw, { follow });
+    if (target.proc) return this._procKstat(target.proc, target.guestPath);
     return this.kstatFromStats(this._statOrThrow(target.hostPath, follow));
   }
   /* ---- open / read / write ------------------------------------------- */
+  /** Open an object answered by the virtual /proc provider. */
+  _openProc(target, flags) {
+    const node = target.proc;
+    const acc = flags & openFlags.ACCMODE;
+    const wantDir = !!(flags & openFlags.DIRECTORY);
+    const wantPath = !!(flags & openFlags.PATH);
+    const cloexec = !!(flags & openFlags.CLOEXEC);
+    if (node.kind === "link") {
+      throw new VfsError(errno.ELOOP);
+    }
+    if (node.kind === "dir") {
+      if (acc !== openFlags.RDONLY || flags & openFlags.TRUNC) {
+        throw new VfsError(errno.EISDIR);
+      }
+      if (wantPath) {
+        return this._alloc({
+          kind: "opath",
+          hostPath: null,
+          guestPath: target.guestPath,
+          procNode: node,
+          isDir: true,
+          refs: 1,
+          cloexec
+        });
+      }
+      return this._alloc({
+        kind: "procdir",
+        hostPath: null,
+        guestPath: target.guestPath,
+        procNode: node,
+        offset: 0,
+        entries: null,
+        refs: 1,
+        cloexec
+      });
+    }
+    if (wantDir) throw new VfsError(errno.ENOTDIR);
+    if (flags & openFlags.CREAT && flags & openFlags.EXCL) {
+      throw new VfsError(errno.EEXIST);
+    }
+    if (acc !== openFlags.RDONLY || flags & (openFlags.TRUNC | openFlags.APPEND)) {
+      throw new VfsError(errno.EACCES, `read-only proc file: ${target.guestPath}`);
+    }
+    if (wantPath) {
+      return this._alloc({
+        kind: "opath",
+        hostPath: null,
+        guestPath: target.guestPath,
+        procNode: node,
+        isDir: false,
+        refs: 1,
+        cloexec
+      });
+    }
+    return this._alloc({
+      kind: "procfile",
+      hostPath: null,
+      guestPath: target.guestPath,
+      procNode: node,
+      content: import_buffer.Buffer.isBuffer(node.content) ? node.content : import_buffer.Buffer.from(node.content ?? ""),
+      flags,
+      position: 0,
+      refs: 1,
+      cloexec
+    });
+  }
   /**
    * @param {number} dirfd AT_FDCWD or a directory fd
    * @param {string} raw guest path
@@ -15333,6 +15482,7 @@ var Vfs = class {
     const wantPath = !!(flags & openFlags.PATH);
     const nofollow = !!(flags & openFlags.NOFOLLOW);
     const target = this.resolve(dirfd, raw, { follow: !nofollow });
+    if (target.proc) return this._openProc(target, flags);
     let stats = this._statOrNull(target.hostPath, !nofollow);
     if (nofollow && stats && modeType(stats.mode) === S_IFLNK) {
       throw new VfsError(errno.ELOOP);
@@ -15429,7 +15579,18 @@ var Vfs = class {
         throw asVfsError(err);
       }
     }
-    if (desc.kind === "dir") throw new VfsError(errno.EISDIR);
+    if (desc.kind === "procfile") {
+      if ((desc.flags & openFlags.ACCMODE) === openFlags.WRONLY) {
+        throw new VfsError(errno.EBADF);
+      }
+      const left = desc.content.length - desc.position;
+      if (left <= 0) return 0;
+      const n = Math.min(len, left);
+      desc.content.copy(buffer, 0, desc.position, desc.position + n);
+      desc.position += n;
+      return n;
+    }
+    if (desc.kind === "dir" || desc.kind === "procdir") throw new VfsError(errno.EISDIR);
     if (desc.kind !== "file") throw new VfsError(errno.EBADF);
     if ((desc.flags & openFlags.ACCMODE) === openFlags.WRONLY) throw new VfsError(errno.EBADF);
     if (desc.position > MAX_POSITION) throw new VfsError(errno.EOVERFLOW);
@@ -15458,7 +15619,10 @@ var Vfs = class {
       }
       return len;
     }
-    if (desc.kind === "dir") throw new VfsError(errno.EISDIR);
+    if (desc.kind === "procfile") {
+      throw new VfsError(errno.EBADF, `read-only proc file: ${desc.guestPath}`);
+    }
+    if (desc.kind === "dir" || desc.kind === "procdir") throw new VfsError(errno.EISDIR);
     if (desc.kind !== "file") throw new VfsError(errno.EBADF);
     if ((desc.flags & openFlags.ACCMODE) === openFlags.RDONLY) throw new VfsError(errno.EBADF);
     try {
@@ -15485,7 +15649,7 @@ var Vfs = class {
   llseek(fd, offset, whence) {
     const desc = this._get(fd);
     if (desc.kind === "std" || desc.kind === "opath") throw new VfsError(errno.ESPIPE);
-    if (desc.kind === "dir") {
+    if (desc.kind === "dir" || desc.kind === "procdir") {
       if (whence === 0) {
         if (offset < 0n) throw new VfsError(errno.EINVAL);
         desc.offset = Number(clampBig(offset, 0n, BigInt(MAX_POSITION)));
@@ -15513,7 +15677,7 @@ var Vfs = class {
     else if (whence === 2) {
       let size;
       try {
-        size = fs_shim_default.fstatSync(desc.hostFd, { bigint: true }).size;
+        size = desc.kind === "procfile" ? BigInt(desc.content.length) : fs_shim_default.fstatSync(desc.hostFd, { bigint: true }).size;
       } catch (err) {
         throw asVfsError(err);
       }
@@ -15527,6 +15691,26 @@ var Vfs = class {
   /* ---- directories --------------------------------------------------- */
   _dirEntries(desc) {
     if (desc.entries) return desc.entries;
+    if (desc.kind === "procdir") {
+      const node = desc.procNode ?? this.procfs?.lookup(this.procPid, desc.guestPath, { follow: true });
+      if (!node || node.kind !== "dir") {
+        throw new VfsError(errno.ENOENT, `no such proc directory: ${desc.guestPath}`);
+      }
+      const dirIno = BigInt(node.ino ?? syntheticIno(desc.guestPath));
+      const entries2 = [
+        { name: ".", d_type: 4, ino: dirIno },
+        { name: "..", d_type: 4, ino: 0n }
+      ];
+      for (const entry of node.entries ?? []) {
+        entries2.push({
+          name: entry.name,
+          d_type: entry.d_type ?? 8,
+          ino: BigInt(entry.ino ?? syntheticIno(desc.guestPath + "/" + entry.name))
+        });
+      }
+      desc.entries = entries2;
+      return entries2;
+    }
     let dirStats;
     let parentStats;
     let names;
@@ -15571,7 +15755,9 @@ var Vfs = class {
    */
   getdents(fd, maxBytes, encode) {
     const desc = this._get(fd);
-    if (desc.kind !== "dir") throw new VfsError(desc.kind === "file" ? errno.ENOTDIR : errno.EBADF);
+    if (desc.kind !== "dir" && desc.kind !== "procdir") {
+      throw new VfsError(desc.kind === "file" ? errno.ENOTDIR : errno.EBADF);
+    }
     if (desc.offset === 0) desc.entries = null;
     const entries = this._dirEntries(desc);
     const chunks = [];
@@ -15595,6 +15781,7 @@ var Vfs = class {
   /* ---- mutation ------------------------------------------------------ */
   mkdirat(dirfd, raw, mode) {
     const target = this.resolve(dirfd, raw, { follow: false });
+    if (target.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${target.guestPath}`);
     try {
       fs_shim_default.mkdirSync(target.hostPath, { mode: mode & 4095 });
     } catch (err) {
@@ -15604,6 +15791,7 @@ var Vfs = class {
   }
   unlinkat(dirfd, raw, flags) {
     const target = this.resolve(dirfd, raw, { follow: false });
+    if (target.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${target.guestPath}`);
     try {
       if (flags & AT_REMOVEDIR) fs_shim_default.rmdirSync(target.hostPath);
       else fs_shim_default.unlinkSync(target.hostPath);
@@ -15615,6 +15803,9 @@ var Vfs = class {
   renameat(olddirfd, oldRaw, newdirfd, newRaw) {
     const oldTarget = this.resolve(olddirfd, oldRaw, { follow: false });
     const newTarget = this.resolve(newdirfd, newRaw, { follow: false });
+    if (oldTarget.proc || newTarget.proc) {
+      throw new VfsError(errno.EROFS, "/proc is read-only");
+    }
     try {
       fs_shim_default.renameSync(oldTarget.hostPath, newTarget.hostPath);
     } catch (err) {
@@ -15622,9 +15813,32 @@ var Vfs = class {
     }
     return 0;
   }
+  chmodat(dirfd, raw, mode, flags) {
+    const nofollow = !!(flags & AT_SYMLINK_NOFOLLOW);
+    const target = this.resolve(dirfd, raw, { follow: !nofollow });
+    if (target.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${target.guestPath}`);
+    const stats = this._statOrThrow(target.hostPath, !nofollow);
+    if (nofollow && modeType(stats.mode) === S_IFLNK) {
+      throw new VfsError(errno.ENOTSUP);
+    }
+    try {
+      fs_shim_default.chmodSync(target.hostPath, mode & 4095);
+    } catch (err) {
+      throw asVfsError(err);
+    }
+    return 0;
+  }
+  chownat(dirfd, raw, uid, gid, flags) {
+    const nofollow = !!(flags & AT_SYMLINK_NOFOLLOW);
+    const target = this.resolve(dirfd, raw, { follow: !nofollow });
+    if (target.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${target.guestPath}`);
+    this._statOrThrow(target.hostPath, !nofollow);
+    return 0;
+  }
   symlinkat(targetRaw, newdirfd, linkRaw) {
     if (typeof targetRaw !== "string" || targetRaw.length === 0) throw new VfsError(errno.ENOENT);
     const link = this.resolve(newdirfd, linkRaw, { follow: false });
+    if (link.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${link.guestPath}`);
     const storedTarget = targetRaw.startsWith("/") ? import_node_path.default.join(this.root, targetRaw) : targetRaw;
     try {
       fs_shim_default.symlinkSync(storedTarget, link.hostPath);
@@ -15635,6 +15849,10 @@ var Vfs = class {
   }
   readlinkat(dirfd, raw) {
     const target = this.resolve(dirfd, raw, { follow: false });
+    if (target.proc) {
+      if (target.proc.kind !== "link") throw new VfsError(errno.EINVAL);
+      return import_buffer.Buffer.from(target.proc.target);
+    }
     let value;
     try {
       value = fs_shim_default.readlinkSync(target.hostPath);
@@ -15650,6 +15868,14 @@ var Vfs = class {
     if (amode & ~7) throw new VfsError(errno.EINVAL);
     const follow = !(flags & AT_SYMLINK_NOFOLLOW);
     const target = this.resolve(dirfd, raw, { follow });
+    if (target.proc) {
+      const node = target.proc;
+      const perms = node.mode ?? (node.kind === "dir" ? 365 : node.kind === "link" ? 511 : 292);
+      if (amode & 2 && !(perms & 146)) throw new VfsError(errno.EACCES);
+      if (amode & 4 && !(perms & 292)) throw new VfsError(errno.EACCES);
+      if (amode & 1 && !(perms & 73)) throw new VfsError(errno.EACCES);
+      return 0;
+    }
     if (amode === 0) {
       if (!this._statOrNull(target.hostPath, follow)) throw new VfsError(errno.ENOENT);
       return 0;
@@ -15676,6 +15902,11 @@ var Vfs = class {
   }
   chdir(raw) {
     const target = this.resolve(AT_FDCWD, raw, { follow: true });
+    if (target.proc) {
+      if (target.proc.kind !== "dir") throw new VfsError(errno.ENOTDIR);
+      this.cwd = target.guestPath;
+      return 0;
+    }
     const stats = this._statOrThrow(target.hostPath, true);
     if (modeType(stats.mode) !== S_IFDIR) throw new VfsError(errno.ENOTDIR);
     this.cwd = target.guestPath;
@@ -15685,6 +15916,10 @@ var Vfs = class {
     const desc = this._get(fd);
     if (desc.kind === "file" || desc.kind === "std") throw new VfsError(errno.ENOTDIR);
     if (desc.kind === "opath" && !desc.isDir) throw new VfsError(errno.ENOTDIR);
+    if (desc.kind === "procdir" || desc.kind === "opath" && desc.procNode?.kind === "dir") {
+      this.cwd = desc.guestPath;
+      return 0;
+    }
     const stats = this._statOrThrow(desc.hostPath, true);
     if (modeType(stats.mode) !== S_IFDIR) throw new VfsError(errno.ENOTDIR);
     this.cwd = desc.guestPath;
@@ -15693,7 +15928,7 @@ var Vfs = class {
   /* ---- misc fs ops --------------------------------------------------- */
   fsync(fd) {
     const desc = this._get(fd);
-    if (desc.kind === "dir" || desc.kind === "opath") return 0;
+    if (desc.kind === "dir" || desc.kind === "opath" || desc.kind === "procdir" || desc.kind === "procfile") return 0;
     if (desc.kind !== "file") throw new VfsError(errno.EINVAL);
     try {
       fs_shim_default.fsyncSync(desc.hostFd);
@@ -15704,7 +15939,7 @@ var Vfs = class {
   }
   ftruncate(fd, length) {
     const desc = this._get(fd);
-    if (desc.kind === "dir") throw new VfsError(errno.EISDIR);
+    if (desc.kind === "dir" || desc.kind === "procdir") throw new VfsError(errno.EISDIR);
     if (desc.kind !== "file") throw new VfsError(errno.EINVAL);
     if ((desc.flags & openFlags.ACCMODE) === openFlags.RDONLY) throw new VfsError(errno.EINVAL);
     if (length < 0n) throw new VfsError(errno.EINVAL);
@@ -15720,6 +15955,7 @@ var Vfs = class {
     if (length < 0n) throw new VfsError(errno.EINVAL);
     if (length > BigInt(MAX_POSITION)) throw new VfsError(errno.EOVERFLOW);
     const target = this.resolve(AT_FDCWD, raw, { follow: true });
+    if (target.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${target.guestPath}`);
     const stats = this._statOrThrow(target.hostPath, true);
     if (modeType(stats.mode) === S_IFDIR) throw new VfsError(errno.EISDIR);
     try {
@@ -15745,12 +15981,16 @@ var Vfs = class {
     let follow = true;
     if (raw === null || raw === "") {
       const desc = this._get(dirfd);
-      if (desc.kind === "std") return 0;
+      if (desc.kind === "std" || desc.kind === "procfile" || desc.kind === "procdir") {
+        return 0;
+      }
       hostPath = desc.hostPath;
       follow = false;
     } else {
       follow = !(flags & AT_SYMLINK_NOFOLLOW);
-      hostPath = this.resolve(dirfd, raw, { follow }).hostPath;
+      const target = this.resolve(dirfd, raw, { follow });
+      if (target.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${target.guestPath}`);
+      hostPath = target.hostPath;
     }
     const now = Date.now() / 1e3;
     let current;
@@ -15935,6 +16175,330 @@ function clockNow(clk) {
   const ms = Date.now();
   return [BigInt(Math.floor(ms / 1e3)), BigInt(ms % 1e3 * 1e6)];
 }
+var GUEST_MEM_TOTAL = 2 * 1024 * 1024 * 1024;
+var USER_HZ = 100;
+var SYSINFO_SIZE = 312;
+function procIno(guestPath) {
+  let h = 2166136261;
+  for (let i = 0; i < guestPath.length; i++) {
+    h ^= guestPath.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0 & 2147483647 || 1;
+}
+function procfsMemoryBytes(p) {
+  try {
+    const mem = p.ex?.[p.memoryExport.name];
+    return mem ? mem.buffer.byteLength : 0;
+  } catch {
+    return 0;
+  }
+}
+function createProcfs(host) {
+  function liveProcs() {
+    const out = [];
+    for (const p of host.processes.values()) {
+      if (p.state === "replaced" || p.reaped) continue;
+      out.push(p);
+    }
+    out.sort((a, b) => a.pid - b.pid);
+    return out;
+  }
+  function findProc(pid) {
+    const p = host.processes.get(pid);
+    if (!p || p.state === "replaced" || p.reaped) return null;
+    return p;
+  }
+  function commOf(p) {
+    const raw = (p.execPath || p.argv?.[0] || "?").split("/").filter(Boolean).pop() || "?";
+    return raw.replace(/[()\s]/g, "_").slice(0, 15);
+  }
+  function stateOf(p) {
+    if (p.state === "done" || p.exitCode !== null) return "Z";
+    if (p.state === "blocked") return "S";
+    return "R";
+  }
+  function stateText(p) {
+    const ch = stateOf(p);
+    return `${ch} (${ch === "R" ? "running" : ch === "S" ? "sleeping" : "zombie"})`;
+  }
+  function startTicks(p) {
+    const ns = (p.startNs ?? host.bootNs) - host.bootNs;
+    return Math.max(0, Number(ns / 10000000n));
+  }
+  function uptimeNs() {
+    return process.hrtime.bigint() - host.bootNs;
+  }
+  function uptimeSec() {
+    return Number(uptimeNs()) / 1e9;
+  }
+  function cpuSec() {
+    return host.sched.cpuNs / 1e9;
+  }
+  function loadAverages() {
+    const now = process.hrtime.bigint();
+    const dt = Number(now - host.sched.loadAtNs) / 1e9;
+    host.sched.loadAtNs = now;
+    let nr = 0;
+    for (const p of host.processes.values()) {
+      if (p.state === "running" || p.state === "runnable") nr++;
+    }
+    const step = (old, halfLife) => {
+      const decay = dt > 0 ? Math.exp(-dt / halfLife) : 1;
+      return old * decay + nr * (1 - decay);
+    };
+    host.sched.load = [
+      step(host.sched.load[0], 60),
+      step(host.sched.load[1], 300),
+      step(host.sched.load[2], 900)
+    ];
+    return host.sched.load;
+  }
+  function info() {
+    const live = liveProcs();
+    let used = 0;
+    for (const p of live) used += procfsMemoryBytes(p);
+    const totalKb = Math.floor(GUEST_MEM_TOTAL / 1024);
+    const freeKb = Math.max(0, totalKb - Math.floor(used / 1024));
+    return {
+      uptimeSec: uptimeSec(),
+      cpuSec: cpuSec(),
+      loads: loadAverages(),
+      totalBytes: GUEST_MEM_TOTAL,
+      freeBytes: freeKb * 1024,
+      procs: live.length,
+      created: host.sched.created,
+      syscalls: host.sched.syscalls,
+      lastPid: host.nextPid - 1
+    };
+  }
+  function meminfoText() {
+    const i = info();
+    const kb = (bytes) => Math.floor(bytes / 1024);
+    return [
+      `MemTotal:       ${kb(i.totalBytes)} kB`,
+      `MemFree:        ${kb(i.freeBytes)} kB`,
+      `MemAvailable:   ${kb(i.freeBytes)} kB`,
+      "Buffers:        0 kB",
+      "Cached:         0 kB",
+      "SwapCached:     0 kB",
+      "Active:         0 kB",
+      "Inactive:       0 kB",
+      "SwapTotal:      0 kB",
+      "SwapFree:       0 kB",
+      "Dirty:          0 kB",
+      "Writeback:      0 kB",
+      "Shmem:          0 kB",
+      "SReclaimable:   0 kB"
+    ].join("\n") + "\n";
+  }
+  function statText() {
+    const i = info();
+    const totalTicks = Math.max(0, Math.floor(i.uptimeSec * USER_HZ));
+    const userTicks = Math.min(totalTicks, Math.floor(i.cpuSec * USER_HZ));
+    const idleTicks = Math.max(0, totalTicks - userTicks);
+    let running = 0;
+    let blocked = 0;
+    for (const p of host.processes.values()) {
+      if (p.state === "running" || p.state === "runnable") running++;
+      else if (p.state === "blocked") blocked++;
+    }
+    return [
+      `cpu  ${userTicks} 0 0 ${idleTicks} 0 0 0 0`,
+      `cpu0 ${userTicks} 0 0 ${idleTicks} 0 0 0 0`,
+      `intr ${i.syscalls} 0 0 0 0 0 0 0 0 0`,
+      `ctxt ${i.syscalls}`,
+      `btime ${Math.floor(Date.now() / 1e3 - i.uptimeSec)}`,
+      `processes ${i.created}`,
+      `procs_running ${running}`,
+      `procs_blocked ${blocked}`
+    ].join("\n") + "\n";
+  }
+  function statusText(p) {
+    const mem = p.state === "done" ? 0 : procfsMemoryBytes(p);
+    const kb = Math.floor(mem / 1024);
+    return [
+      `Name:	${commOf(p)}`,
+      "Umask:	0022",
+      `State:	${stateText(p)}`,
+      `Tgid:	${p.pid}`,
+      "Ngid:	0",
+      `Pid:	${p.pid}`,
+      `PPid:	${p.parentPid || 0}`,
+      "TracerPid:	0",
+      "Uid:	0	0	0	0",
+      "Gid:	0	0	0	0",
+      `FDSize:	${p.vfs.fds.filter(Boolean).length}`,
+      "Groups:	",
+      `VmSize:	${p.state === "done" ? 0 : kb} kB`,
+      `VmRSS:	${p.state === "done" ? 0 : kb} kB`,
+      "VmData:	0 kB",
+      "VmStk:	0 kB",
+      "VmExe:	0 kB",
+      "VmLib:	0 kB",
+      "Threads:	1",
+      "SigQ:	0/1024",
+      "SigPnd:	0000000000000000",
+      "ShdPnd:	0000000000000000",
+      "SigBlk:	0000000000000000",
+      "SigIgn:	0000000000000000",
+      "SigCgt:	0000000000000000",
+      "CapInh:	0000000000000000",
+      "CapPrm:	0000000000000000",
+      "CapEff:	0000000000000000",
+      "CapBnd:	0000000000000000",
+      "Seccomp:	0",
+      "Cpus_allowed:	1",
+      "Cpus_allowed_list:	0",
+      "voluntary_ctxt_switches:	0",
+      "nonvoluntary_ctxt_switches:	0"
+    ].join("\n") + "\n";
+  }
+  function statLine(p) {
+    const mem = p.state === "done" ? 0 : procfsMemoryBytes(p);
+    const ticks = startTicks(p);
+    const rssPages = Math.ceil(mem / 65536);
+    return [
+      `${p.pid} (${commOf(p)}) ${stateOf(p)} ${p.parentPid || 0}`,
+      `${p.pid} ${p.pid} 0 -1 0`,
+      "0 0 0 0 0 0 0 0",
+      // minflt..cstime (fields 10-17)
+      "20 0 1 0",
+      // priority, nice, num_threads, itrealvalue
+      ticks,
+      mem,
+      rssPages,
+      "18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0"
+    ].join(" ") + "\n";
+  }
+  function cmdlineOf(p) {
+    const argv = p.argv ?? [];
+    if (!argv.length) return import_buffer.Buffer.alloc(0);
+    return import_buffer.Buffer.from(argv.join("\0") + "\0");
+  }
+  function mapsText(p) {
+    if (typeof p.guestMaps === "function") return p.guestMaps();
+    const size = Math.max(0, procfsMemoryBytes(p));
+    return `00000000-${size.toString(16).padStart(8, "0")} rw-p 00000000 00:00 0 [wasm-memory]
+`;
+  }
+  function dirNode(path3, entries, inoPath) {
+    return {
+      kind: "dir",
+      ino: procIno(inoPath ?? path3),
+      entries: entries.map((name) => ({
+        name,
+        d_type: name === "self" || name === "thread-self" ? 10 : 0,
+        ino: procIno(path3 + "/" + name)
+      }))
+    };
+  }
+  function fileNode(path3, content) {
+    return { kind: "file", ino: procIno(path3), content: import_buffer.Buffer.isBuffer(content) ? content : import_buffer.Buffer.from(content) };
+  }
+  function linkNode(path3, target) {
+    return { kind: "link", ino: procIno(path3), target };
+  }
+  const ROOT_FILES = ["uptime", "meminfo", "loadavg", "version", "stat", "mounts"];
+  const PID_FILES = ["stat", "status", "cmdline", "comm", "maps"];
+  const PID_LINKS = ["exe", "cwd", "root"];
+  function lookup(callerPid, guestPath, options = {}) {
+    const follow = options.follow !== false;
+    if (guestPath === "/proc") {
+      const names = ["self", "thread-self", ...ROOT_FILES];
+      for (const p2 of liveProcs()) names.push(String(p2.pid));
+      const node = dirNode("/proc", names);
+      node.entries = node.entries.map((e) => ({
+        ...e,
+        d_type: e.name === "self" || e.name === "thread-self" ? 10 : ROOT_FILES.includes(e.name) ? 8 : 4
+      }));
+      return node;
+    }
+    if (!guestPath.startsWith("/proc/")) return null;
+    const segs = guestPath.slice("/proc/".length).split("/").filter(Boolean);
+    if (!segs.length) return null;
+    if (segs.length === 1 && ROOT_FILES.includes(segs[0])) {
+      const path4 = "/proc/" + segs[0];
+      switch (segs[0]) {
+        case "uptime": {
+          const i = info();
+          const idle = Math.max(0, i.uptimeSec - i.cpuSec);
+          return fileNode(path4, `${i.uptimeSec.toFixed(2)} ${idle.toFixed(2)}
+`);
+        }
+        case "meminfo":
+          return fileNode(path4, meminfoText());
+        case "loadavg": {
+          const i = info();
+          let running = 0;
+          for (const p2 of host.processes.values()) {
+            if (p2.state === "running" || p2.state === "runnable") running++;
+          }
+          return fileNode(
+            path4,
+            `${i.loads.map((n) => n.toFixed(2)).join(" ")} ${running}/${i.procs} ${i.lastPid}
+`
+          );
+        }
+        case "version":
+          return fileNode(
+            path4,
+            "Linux version 6.0.0-wasm32 (wasm-linux@wasm32) (clang) #1 SMP wasm32\n"
+          );
+        case "stat":
+          return fileNode(path4, statText());
+        case "mounts":
+          return fileNode(path4, "rootfs / rootfs rw,relatime 0 0\n");
+        default:
+          return null;
+      }
+    }
+    if (segs[0] === "self" || segs[0] === "thread-self") {
+      if (!callerPid) return null;
+      if (segs.length === 1) {
+        if (!follow) return linkNode("/proc/" + segs[0], String(callerPid));
+        segs[0] = String(callerPid);
+      } else {
+        segs[0] = String(callerPid);
+      }
+    }
+    if (!/^\d+$/.test(segs[0])) return null;
+    const pid = Number(segs[0]);
+    const p = findProc(pid);
+    if (!p) return null;
+    if (segs.length === 1) {
+      return dirNode(`/proc/${pid}`, [...PID_LINKS, ...PID_FILES].sort());
+    }
+    if (segs.length !== 2) return null;
+    const name = segs[1];
+    const path3 = `/proc/${pid}/${name}`;
+    switch (name) {
+      case "stat":
+        return fileNode(path3, statLine(p));
+      case "status":
+        return fileNode(path3, statusText(p));
+      case "cmdline":
+        return fileNode(path3, cmdlineOf(p));
+      case "comm":
+        return fileNode(path3, commOf(p) + "\n");
+      case "maps":
+        return fileNode(path3, mapsText(p));
+      case "exe": {
+        const target = p.execPath || p.argv?.[0] || "/bin/busybox";
+        return follow ? { kind: "redirect", path: target } : linkNode(path3, target);
+      }
+      case "cwd": {
+        const target = p.vfs.getcwd();
+        return follow ? { kind: "redirect", path: target } : linkNode(path3, target);
+      }
+      case "root":
+        return follow ? { kind: "redirect", path: "/" } : linkNode(path3, "/");
+      default:
+        return null;
+    }
+  }
+  return { lookup, info, GUEST_MEM_TOTAL };
+}
 function runWasm(wasmPath, options = {}) {
   const argv = options.argv ?? [import_node_path2.default.basename(wasmPath)];
   const guestEnv = options.env ?? {};
@@ -15973,14 +16537,21 @@ function runWasm(wasmPath, options = {}) {
     "asyncify_stop_rewind",
     "asyncify_get_state"
   ];
+  const bootNs = process.hrtime.bigint();
   const host = {
     processes: /* @__PURE__ */ new Map(),
     nextPid: 2,
     // Forked/exec'd children are *runnable*, not running: the guest is
     // single-threaded, so a blocking pipe read or wait4 on this host
     // cooperatively advances them instead of pretending they finished.
-    runnable: []
+    runnable: [],
+    bootNs,
+    // Live scheduler accounting backing /proc/stat, /proc/uptime and
+    // sysinfo(2).  cpuNs is wall time actually spent inside guest code.
+    sched: { created: 0, syscalls: 0, cpuNs: 0, load: [0, 0, 0], loadAtNs: bootNs }
   };
+  const procfs = createProcfs(host);
+  vfs.procfs = procfs;
   const PIPE_MAX = 64 * 1024 * 1024;
   function pipeEndCount(pipe, endpoint) {
     let n = 0;
@@ -16114,7 +16685,12 @@ function runWasm(wasmPath, options = {}) {
     }
   }
   function cloneVfs(src) {
-    const copy = new Vfs({ root: src.root, cwd: src.getcwd() });
+    const copy = new Vfs({
+      root: src.root,
+      cwd: src.getcwd(),
+      procfs: src.procfs ?? null,
+      procPid: src.procPid ?? null
+    });
     copy.fds = src.fds.map((desc) => {
       if (!desc) return null;
       if (desc.kind === "std") return desc;
@@ -16153,6 +16729,8 @@ function runWasm(wasmPath, options = {}) {
   function createProcess(spec) {
     const proc = makeProcess({ ...spec, pid: spec.pid ?? host.nextPid++ });
     host.processes.set(proc.pid, proc);
+    host.sched.created++;
+    if (proc.vfs.procfs) proc.vfs.procPid = proc.pid;
     return proc;
   }
   function sysWaitStatus(proc, pid, statusPtr, options2) {
@@ -16221,12 +16799,14 @@ function runWasm(wasmPath, options = {}) {
     let bytes2;
     let module2;
     let guestPath = req.path;
+    let execPath = req.path;
     for (const candidate of [req.path, execResolvePath(proc, req, env)]) {
       try {
         const target = proc.vfs.resolve(-100, candidate);
         bytes2 = fs_shim_default.readFileSync(target.hostPath);
         module2 = new WebAssembly.Module(bytes2);
         guestPath = candidate;
+        execPath = target.guestPath ?? candidate;
         break;
       } catch {
       }
@@ -16242,7 +16822,9 @@ function runWasm(wasmPath, options = {}) {
       vfs: vfs2,
       argv: req.argv?.length ? req.argv : [guestPath],
       env,
-      startMode: "normal"
+      startMode: "normal",
+      startNs: proc.startNs,
+      execPath
     });
     next.signalMask = proc.signalMask;
     next.children = proc.children;
@@ -16273,6 +16855,7 @@ function runWasm(wasmPath, options = {}) {
       let code = 0;
       let signal = 0;
       let replaced = false;
+      const cpuStart = process.hrtime.bigint();
       try {
         proc.start();
         code = proc.exitCode ?? 0;
@@ -16285,6 +16868,8 @@ function runWasm(wasmPath, options = {}) {
         } else if (proc.pid !== 1) {
           code = 0;
         } else throw err;
+      } finally {
+        host.sched.cpuNs += Number(process.hrtime.bigint() - cpuStart);
       }
       if (replaced) return void 0;
       if (proc.blockedPipe) {
@@ -16327,7 +16912,10 @@ function runWasm(wasmPath, options = {}) {
           parentPid: proc.pid,
           snapshot: snap,
           startMode: "rewind",
-          forkReturn: 0
+          forkReturn: 0,
+          // fork(2) keeps the executable identity: ash re-execs
+          // bb_busybox_exec_path (/proc/self/exe) in its children.
+          execPath: proc.execPath
         });
         child.signalTable = new Map(
           [...proc.signalTable].map(([sig, act]) => [sig, { ...act }])
@@ -16379,6 +16967,8 @@ function runWasm(wasmPath, options = {}) {
     const proc = {
       pid: spec.pid,
       parentPid: spec.parentPid ?? 0,
+      startNs: spec.startNs ?? process.hrtime.bigint(),
+      execPath: spec.execPath ?? "/" + (String(argv2?.[0] ?? "wasm").split("/").filter(Boolean).pop() || "wasm"),
       module: module2,
       bytes: bytes2,
       vfs: vfs2,
@@ -16423,6 +17013,7 @@ function runWasm(wasmPath, options = {}) {
     let mmapNext = 0;
     const mappings = /* @__PURE__ */ new Map();
     let freeRanges = [];
+    const flockOwners = /* @__PURE__ */ new Map();
     function memory() {
       const mem = instance?.exports?.[memoryExport2.name];
       if (!(mem instanceof WebAssembly.Memory)) {
@@ -17041,9 +17632,34 @@ function runWasm(wasmPath, options = {}) {
       }
       return total;
     }
+    function sysFlock(fd, op) {
+      fd = asI32(fd);
+      op = asI32(op);
+      const desc = vfs2._get(fd);
+      const key = desc.hostPath ?? `guest-fd:${fd}`;
+      const LOCK_SH = 1, LOCK_EX = 2, LOCK_NB = 4, LOCK_UN = 8;
+      if (op & LOCK_UN) {
+        if (flockOwners.get(key) === fd) flockOwners.delete(key);
+        return 0;
+      }
+      if ((op & (LOCK_SH | LOCK_EX)) === 0) return -errno.EINVAL;
+      const owner = flockOwners.get(key);
+      if (owner !== void 0 && owner !== fd) {
+        return op & LOCK_NB ? -errno.EAGAIN : 0;
+      }
+      flockOwners.set(key, fd);
+      return 0;
+    }
     function sysClose(fd) {
+      fd = asI32(fd);
       if (closePipeFd(fd)) return 0;
-      return vfs2.close(asI32(fd));
+      let key = `guest-fd:${fd}`;
+      try {
+        key = vfs2._get(fd).hostPath ?? key;
+      } catch {
+      }
+      if (flockOwners.get(key) === fd) flockOwners.delete(key);
+      return vfs2.close(fd);
     }
     function sysLlseek(fd, high, low, resultPtr, whence) {
       if (isPipeFd(fd)) return -errno.ESPIPE;
@@ -17140,6 +17756,28 @@ function runWasm(wasmPath, options = {}) {
       const fields = ["Linux", "wasm-linux", "6.0.0-wasm32", "#1 SMP wasm-linux", "wasm32", ""];
       fields.forEach((field, index) => buf.write(field, index * 65, 64, "utf8"));
       putBytes(ptr, buf);
+      return 0;
+    }
+    function sysSysinfo(ptr) {
+      checkRange(ptr, SYSINFO_SIZE);
+      const info = procfs.info();
+      const dv = view();
+      const u32 = (off, value) => dv.setUint32(asU32(ptr) + off, value >>> 0, true);
+      u32(0, Math.floor(info.uptimeSec));
+      for (let i = 0; i < 3; i++) {
+        u32(4 + i * 4, Math.floor(info.loads[i] * 65536));
+      }
+      u32(16, info.totalBytes);
+      u32(20, info.freeBytes);
+      u32(24, 0);
+      u32(28, 0);
+      u32(32, 0);
+      u32(36, 0);
+      dv.setUint16(asU32(ptr) + 40, info.procs & 65535, true);
+      dv.setUint16(asU32(ptr) + 42, 0, true);
+      u32(44, 0);
+      u32(48, 0);
+      u32(52, 1);
       return 0;
     }
     function sysGetrandom(ptr, len, flags) {
@@ -17881,6 +18519,39 @@ function runWasm(wasmPath, options = {}) {
           return vfs2.symlinkat(readGuestString(a1), asI32(a2), readGuestString(a3));
         case 38:
           return vfs2.renameat(asI32(a1), readGuestString(a2), asI32(a3), readGuestString(a4));
+        case 32:
+          return sysFlock(a1, a2);
+        /* Extended attributes are not represented by the exported host
+         * tree.  apk-tools treats ENOTSUP/ENODATA as "no xattrs" and only
+         * needs flistxattr/fgetxattr for package file hashing. */
+        case 5:
+        // setxattr
+        case 6:
+        // lsetxattr
+        case 7:
+        // fsetxattr
+        case 14:
+        // removexattr
+        case 15:
+        // lremovexattr
+        case 16:
+          return -errno.ENOTSUP;
+        case 8:
+        // getxattr
+        case 9:
+        // lgetxattr
+        case 10:
+          return -errno.ENODATA;
+        case 11:
+        // listxattr
+        case 12:
+        // llistxattr
+        case 13:
+          return 0;
+        case 53:
+          return vfs2.chmodat(asI32(a1), readGuestString(a2), asI32(a3), asI32(a4));
+        case 54:
+          return vfs2.chownat(asI32(a1), readGuestString(a2), asI32(a3), asI32(a4), asI32(a5));
         case 45:
           return vfs2.truncate(readGuestString(a1), joinLoHi(a2, a3));
         case 46:
@@ -18014,6 +18685,8 @@ function runWasm(wasmPath, options = {}) {
           return sysClockGettime32(a1, a2);
         case 169:
           return sysGettimeofday(a1);
+        case 179:
+          return sysSysinfo(a1);
         case 403:
           return sysClockGettime64(a1, a2);
         /* ---- memory ---- */
@@ -18056,6 +18729,7 @@ function runWasm(wasmPath, options = {}) {
       return n;
     }
     function syscall(nr, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0) {
+      host.sched.syscalls++;
       if (asyncify && proc.ex.asyncify_get_state() === 2) {
         proc.ex.asyncify_stop_rewind();
       }
@@ -18084,7 +18758,8 @@ function runWasm(wasmPath, options = {}) {
           env: guestEnv2,
           parentPid: proc.pid,
           snapshot: snap,
-          startMode: "normal"
+          startMode: "normal",
+          execPath: proc.execPath
         });
         child.signalTable = new Map(
           [...proc.signalTable].map(([sig, act]) => [sig, { ...act }])
@@ -18142,21 +18817,39 @@ function runWasm(wasmPath, options = {}) {
       initAsyncifyArea(proc);
     }
     proc.start = start;
+    proc.guestMaps = () => {
+      const end = byteLength();
+      const hex = (n) => (n >>> 0).toString(16).padStart(8, "0");
+      return `${hex(0)}-${hex(end)} rw-p 00000000 00:00 0 [wasm-linear-memory]
+`;
+    };
     return proc;
   }
+  const rootGuestExe = (() => {
+    if (options.exePath) return options.exePath;
+    const rel = import_node_path2.default.relative(vfs.root, import_node_path2.default.resolve(wasmPath));
+    if (rel && !rel.startsWith("..") && !import_node_path2.default.isAbsolute(rel)) {
+      return "/" + rel.split(import_node_path2.default.sep).join("/");
+    }
+    return "/" + import_node_path2.default.basename(wasmPath);
+  })();
   const root = createProcess({
     pid: 1,
     bytes,
     module,
     vfs,
     argv,
-    env: guestEnv
+    env: guestEnv,
+    execPath: rootGuestExe
   });
   runProcess(root);
-  while (root.state !== "done" && root.state !== "replaced" && host.runnable.length) {
+  let finalRoot = root;
+  while (finalRoot.state === "replaced" && finalRoot.replacedBy) finalRoot = finalRoot.replacedBy;
+  while (finalRoot.state !== "done" && host.runnable.length) {
     pump();
+    while (finalRoot.state === "replaced" && finalRoot.replacedBy) finalRoot = finalRoot.replacedBy;
   }
-  return root.termSignal ? 128 + root.termSignal : root.exitCode ?? 0;
+  return finalRoot.termSignal ? 128 + finalRoot.termSignal : finalRoot.exitCode ?? 0;
 }
 var invokedAsCli = process.argv[1] && import.meta.url === pathToFileURL(import_node_path2.default.resolve(process.argv[1])).href;
 if (invokedAsCli) {
@@ -18166,16 +18859,19 @@ if (invokedAsCli) {
   const guestArgs = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === "--root") {
-      root = args[++i];
+    if (!moduleArg) {
+      if (arg === "--root") {
+        root = args[++i];
+        continue;
+      }
+      if (arg.startsWith("--root=")) {
+        root = arg.slice("--root=".length);
+        continue;
+      }
+      moduleArg = arg;
       continue;
     }
-    if (arg.startsWith("--root=")) {
-      root = arg.slice("--root=".length);
-      continue;
-    }
-    if (!moduleArg) moduleArg = arg;
-    else guestArgs.push(arg);
+    guestArgs.push(arg);
   }
   if (!moduleArg) {
     console.error("usage: node tools/wasm-linux/linux-host.mjs [--root DIR] <module.wasm> [args...]");
@@ -18396,16 +19092,9 @@ async function main() {
         return "ERR: " + error2.message;
       }
     })(),
-    exeLink: (() => {
+    busyboxBytes: (() => {
       try {
-        return fs_shim_default.readlinkSync("/proc/self/exe");
-      } catch (error2) {
-        return "ERR: " + error2.message;
-      }
-    })(),
-    exeBytes: (() => {
-      try {
-        return fs_shim_default.readFileSync("/proc/self/exe").byteLength;
+        return fs_shim_default.readFileSync("/bin/busybox").byteLength;
       } catch (error2) {
         return "ERR: " + error2.message;
       }
@@ -18419,9 +19108,9 @@ async function main() {
     })()
   };
   post({ type: "stage", stage: "image-verified", probe });
-  if (probe.exeBytes !== installed.busybox.bytes) {
+  if (!installed.busybox || probe.busyboxBytes !== installed.busybox.bytes) {
     throw new Error(
-      "/proc/self/exe did not read back the busybox image: " + probe.exeBytes + " vs " + installed.busybox.bytes
+      "/bin/busybox did not read back the image: " + probe.busyboxBytes + " vs " + (installed.busybox && installed.busybox.bytes)
     );
   }
   __setGuestRoot("/");

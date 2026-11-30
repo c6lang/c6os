@@ -1,10 +1,11 @@
 # wasm-alpine 浏览器 BusyBox TTY
 
-纯 wasm 的 Alpine/BusyBox 交互终端：页面里的 xterm.js 通过 SharedArrayBuffer
+纯 wasm 的 Alpine/BusyBox + apk 交互终端：页面里的 xterm.js 通过 SharedArrayBuffer
 把键盘字节送进 DedicatedWorker，Worker 用**未修改的**
 `tools/wasm-linux/linux-host.mjs` + `vfs.mjs` 运行
-`build/wasm-linux/sh-async.wasm`（BusyBox v1.38.0，含 ash、fork/exec）。
-没有模拟器、没有远程后端、没有静态假文本。
+`build/wasm-linux/sh-async.wasm`（BusyBox v1.38.0，含 ash、fork/exec），并可从
+镜像里的 `/usr/bin/apk` 执行 `build/wasm-apk/apk.wasm`（apk-tools 2.14.13-r0，
+wasm32）管理本地 `/repo/wasm` 仓库。没有模拟器、没有远程后端、没有静态假文本。
 
 ```
 alpine.html / alpine-page.js
@@ -34,7 +35,8 @@ BusyBox ash 也就**不会**回显它读到的内容。所以回显由页面自�
 字节；`__ALPINE.screenText()` 才包含本地回显后的完整屏幕。
 
 `help` / `?` 是整行匹配的**页面本地**命令：显示以 `[help]` 开头的说明（41 个
-applet、`busybox --list`、以及 `apk`/`git`/`wget` 不在该 wasm 基础镜像），
+BusyBox applet、`busybox --list`、独立的 `/usr/bin/apk`、本地仓库
+`/repo/wasm`、官方 x86_64 包不可用的原因，以及缺失的 `git`/`wget`），
 然后只向 guest 发送一个空行，让真实 ash 重新打印提示符。`clear`
 也是本地 `term.clear()`，随后发空行恢复提示符。`help`/`clear` 不会被送进
 guest，因此不会出现 `sh: help: not found` 之类的假输出。
@@ -47,26 +49,53 @@ kill less ls mkdir mount printf ps pwd rm sed sh sleep sort stat tail tar top
 touch tr true uname vi wc which xargs
 ```
 
-没有 `apk`、`git`、`wget`，也没有动态链接包集；页面不会、也不能把缺失命令
-伪装成可用。`ps`/`top`/`free` 是真实的 BusyBox applet，读取由
-`linux-host.mjs` procfs 按当前 guest 进程表/内存模型生成的 `/proc`，不是页面
-静态文本。要确认 guest 自己的清单，运行 `busybox --list` 或 `ls /bin`。
+`apk` 不在这 41 个 applet 里：它是镜像中独立的静态 wasm 二进制
+`/usr/bin/apk`（apk-tools 2.14.13-r0），配套 `/etc/apk/{arch,world,repositories}`、
+已初始化的 `/lib/apk/db/*` 和本地仓库 `/repo/wasm/wasm32/{APKINDEX.tar.gz,
+hello-1.0-r0.apk}`。guest 中可以真实执行：
+
+```sh
+apk --version
+apk add --root / --allow-untrusted --repository /repo/wasm hello
+hello
+apk info
+apk del hello
+```
+
+包 payload 是 wasm32（`/usr/bin/hello` 输出 `hello from wasm apk`），不是 x86
+ELF。**官方 Alpine x86_64 仓库不可用**：没有网络/TLS、没有签名链（本地仓库用
+`--allow-untrusted`），且 x86 ELF 无法在 wasm guest 执行。`git`/`wget` 仍不在
+镜像里；页面不会、也不能把缺失命令伪装成可用。`ps`/`top`/`free` 是真实的
+BusyBox applet，读取由 `linux-host.mjs` procfs 按当前 guest 进程表/内存模型
+生成的 `/proc`，不是页面静态文本。要确认 guest 自己的清单，运行
+`busybox --list` 或 `ls /bin; ls /usr/bin`。
 
 ## 复现
 
 ```sh
+# 前置：build/wasm-linux/sh-async.wasm 与 build/wasm-apk/apk.wasm 已生成
+bash tools/wasm-alpine-image/build-image.sh
+node tools/wasm-alpine-image/check-image.mjs
 node tools/wasm-alpine-pages/browser/build.mjs
+node tools/wasm-alpine-pages/browser/install-web.mjs
 node tools/wasm-alpine-pages/browser/check-browser-tty.mjs
 ```
 
-第二条在真实 headless Chromium（`/usr/bin/chromium`，CDP 驱动）里启动页面，
-等待真实 ash 横幅/提示符 `/ #`，用 `window.__ALPINE.type('echo ALPINE-WASM-OK\r')`
-断言：
+`build.mjs` 要求完整镜像（`bin/busybox`、`bin/sh`、`usr/bin/apk`、
+`repo/wasm/wasm32/APKINDEX.tar.gz`、`hello-1.0-r0.apk`）；缺失时会尝试运行
+`bash tools/wasm-alpine-image/build-image.sh`，失败则明确退出，不会再生成
+一个没有 apk 的“最小镜像”。`install-web.mjs` 把生成产物复制到 `web/alpine/`，
+包括 `image/**` 和 `image.json`，并校验 bundle/manifest 的 sha256 以及版本一致。
+
+`check-browser-tty.mjs` 在真实 headless Chromium（`/usr/bin/chromium`，
+CDP 驱动）里启动页面，等待真实 ash 横幅/提示符 `/ #`，用
+`window.__ALPINE.type()` 和 CDP 键事件断言：
 
 1. 终端屏幕上出现页面本地回显的命令行 `echo ALPINE-WASM-OK`；
 2. 同时存在一条**独立**的 guest 输出行 `ALPINE-WASM-OK`（不是命令回显）；
-3. `help\r` 出现页面本地 `[help]`、41 个 applet、`busybox --list` 和
-   `apk`/`git`/`wget` 缺失说明，且 `[help]` 不出现在 guest transcript；
+3. `help\r` 出现页面本地 `[help]`、41 个 BusyBox applet、`busybox --list`、
+   `/usr/bin/apk`、`/repo/wasm`、官方 x86_64 不可用说明和 `git`/`wget`
+   缺失说明，且 `[help]` 不出现在 guest transcript；
 4. 随后 `ls /bin` 仍由 guest 执行并输出含 `busybox`；
 5. `ls /` 由 guest 列出镜像根目录 `bin`/`dev`/`etc`/`home`/`proc`/`root`/`tmp`；
 6. `cd /home` 后 `pwd` 输出 `/home`，`ls /home` 输出 `user`（没有
@@ -74,13 +103,19 @@ node tools/wasm-alpine-pages/browser/check-browser-tty.mjs
 7. `ps` 输出真实 pid 1 行（`1 root ... R/S`，不是静态文本），
    `top -b -n 1` 输出 `Mem:`/`CPU:`/`PID PPID` 标题行，`free` 输出
    `Mem:`/`Swap:` 行；三者都读实时 `/proc`，没有 `RuntimeError`/trap；
-8. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
+8. `apk --version` 输出 `apk-tools 2.14.13-r0, compiled for wasm32.`；
+   `apk add --root / --allow-untrusted --repository /repo/wasm hello` 输出
+   `(1/1) Installing hello (1.0-r0)` 和 `OK: ... in 1 packages`；
+   `hello` 输出 `hello from wasm apk`；`apk info` 列出 `hello`；
+   `apk del hello` 输出 `(1/1) Purging hello (1.0-r0)` 和
+   `OK: ... in 0 packages`；
+9. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
 
-末尾打印完整终端屏幕尾部（含命令行回显、`[help]` 和 ps/top/free 输出）与
-guest-only transcript，末行是：
+末尾打印完整终端屏幕尾部（含命令行回显、`[help]`、ps/top/free 与 apk 生命周期）
+与 guest-only transcript，末行是：
 
 ```
-PASS: wasm-alpine fuller userland
+PASS: wasm-alpine 41-applet apk userland
 ```
 
 失败时会打印页面 console、Worker 错误、完整 status JSON 和终端尾部并 `exit 1`。
@@ -95,26 +130,36 @@ PASS: wasm-alpine fuller userland
 | 路径 | 内容 |
 | --- | --- |
 | `alpine-worker.bundle.js` | esbuild 打出的 Worker bundle，含真实 `linux-host.mjs`+`vfs.mjs` |
-| `image/` | 最小镜像（`bin/busybox` + applet symlink + `etc/*` + `dev/null` + `home/user` + `tmp` + 空 `proc/`） |
-| `image.json` | 镜像清单：目录/普通文件/symlink、大小、sha256、guest 路径 |
-| `build-info.json` | bundle/镜像/busybox 的字节数与 sha256（checker 交叉校验） |
+| `image/` | 完整镜像（`bin/busybox` + applet symlink + `usr/bin/apk` + `etc/apk/*` + `lib/apk/db/*` + `repo/wasm/wasm32/*` + `etc/*` + `dev/null` + `home/user` + `tmp` + 空 `proc/`） |
+| `image.json` | 镜像清单：目录/普通文件/symlink、大小、sha256、guest 路径，以及 `apk`/`repo` 元数据 |
+| `build-info.json` | bundle/镜像/busybox/apk/repo 的字节数与 sha256（checker 交叉校验） |
 | `site/` | 本地验收站点：`alpine.html`、`alpine-page.js`、`tty-layout.mjs`、bundle、`image.json`+`image/`、`vendor/xterm/`、`coi-serviceworker.js` |
 
-镜像来源优先级：
+镜像来源优先级（每个候选都必须是**完整镜像**）：
 
 1. `WASM_ALPINE_IMAGE` 指定的目录；
-2. 已存在的 `build/wasm-alpine-image/image`（要求含 `bin/busybox` 与 `bin/sh`）；
+2. 已存在的 `build/wasm-alpine-image/image`；
 3. 旧的 `tools/wasm-alpine-image/image`；
-4. 否则从 `build/wasm-linux/sh-async.wasm` 生成最小镜像。
+4. 都不满足则运行 `bash tools/wasm-alpine-image/build-image.sh` 后重新检查。
 
-镜像里两个不显眼但必要的项：
+完整镜像的判据是同时存在 `bin/busybox`、`bin/sh`、`usr/bin/apk`、
+`repo/wasm/wasm32/APKINDEX.tar.gz` 与 `repo/wasm/wasm32/hello-1.0-r0.apk`。
+不再有“只复制 busybox、没有 apk”的降级路径。
+
+镜像里几个不显眼但必要的项：
 
 - `/proc` 在镜像里只是空目录；内容由 `linux-host.mjs` 的 `createProcfs()` 按
   当前 guest 进程表/内存模型动态生成。`/proc/self/exe` 因此不再需要镜像里的
   symlink：BusyBox ash 的 `FEATURE_SH_STANDALONE` 在 fork 后
   `execve("/proc/self/exe", argv)`，VFS 直接从 live 进程的 `execPath` 解析；
 - `dev/null` 是零长普通文件（memfs 没有设备节点），可读 EOF、可重定向，但写入
-  会让文件增长。
+  会让文件增长；
+- `/etc/apk/arch` 必须是 `wasm32`，`/etc/apk/repositories` 指向 `/repo/wasm`，
+  `/lib/apk/db/` 必须可写；镜像预置一个空但合法的 DB
+  （`installed`/`triggers`/`lock`/`scripts.tar`），因此 guest 里的
+  `apk add` 不需要 `--initdb`；
+- `/repo/wasm` 是本地静态文件仓库，`hello-1.0-r0.apk` 的 payload 是
+  `/usr/bin/hello`（wasm32）和 `/usr/share/hello/README`，不是 x86 ELF。
 
 ## TTY 协议（`tty-layout.mjs`，页面与 Worker 共用）
 
@@ -166,8 +211,13 @@ bump `ASSET_VERSION`，仅文档变更不需要。
 
 ## 边界（明确不是什么）
 
-- 这是 **wasm-linux Alpine 基础镜像**的 BusyBox TTY，不是 apk 包管理器/动态
-  链接包集；镜像只有上面 41 个 applet 和 `sh-async.wasm` 的静态链接 libc。
+- 这是 **wasm-linux Alpine 基础用户态 + apk-tools + 本地 wasm 仓库**，不是
+  官方完整 Alpine，也不是动态链接包集。镜像有上面 41 个 BusyBox applet、
+  `/usr/bin/apk`、`/repo/wasm` 中本地的 wasm 包，以及 `sh-async.wasm` 的
+  静态链接 libc。
+- `apk` 是真的 apk-tools，但只能读本地 `/repo/wasm`；没有 TLS、没有
+  签名链（`--allow-untrusted`），官方 Alpine x86_64 仓库不可用，也不能用
+  `apk add` 安装 x86 ELF。
 - 不是 uya-agent 页面，也不是 c6os TUI；与本仓库 `web/` 的现有页面互不影响。
 - 不是远程 TTY/模拟器：没有网络、没有 host spawn，`hostExec` 恒为
   `{ enabled: false }`；所有 shell 输出都来自 wasm guest 的 `write(2)`。
@@ -179,21 +229,22 @@ bump `ASSET_VERSION`，仅文档变更不需要。
   实现 `exit`，Asyncify 无法跨过该 `longjmp`（wasm `unreachable`）。页面会显示
   真实的 Worker 错误并停止；正确结束会话的方式是关闭输入（EOF，验证为
   `rc=0`）。这是该预构建镜像的既有问题，本目录不伪造成功。
-- Pages 自动部署未接入（按任务要求）；集成时需让 Pages 具备 COOP/COEP
+- 本轮未发布 GitHub Pages（按任务要求）；部署时需让 Pages 具备 COOP/COEP
   （`coi-serviceworker.js` 已随 site 复制）并把 `site/` 作为静态根。
 
 ## 文件
 
 | 文件 | 作用 |
 | --- | --- |
-| `build.mjs` | esbuild bundle、镜像生成/复用、`image.json`、site 组装、build-info |
+| `build.mjs` | esbuild bundle、完整镜像校验/复用或构建、`image.json`（含 apk/repo 元数据）、site 组装、build-info |
+| `install-web.mjs` | 把 `site/` 的 `index.html`/页面/bundle/tty-layout/`image.json`/`image/**` 同步到 `web/alpine/`，校验版本与 sha256 |
 | `entry-worker.mjs` | 收 SAB → fetch 镜像进 memfs → `runWasm('/bin/sh')` → 状态/统计消息 |
 | `fs-shim.mjs` | memfs + std fd 0/1/2 绑定 TTY 环 + root `/` 沙箱见证 |
 | `tty-state.mjs` | Worker 侧阻塞读/流控写/计数 |
 | `tty-layout.mjs` | 页面/Worker 共用的 SAB 布局与视图 |
 | `process-shim.mjs` | `process` polyfill；stdio `isTTY`/`columns`/`rows` 来自 TTY |
-| `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、SAB 输入/输出/缩放桥、`window.__ALPINE`；`ASSET_VERSION` 给页面/Worker/tty-layout 的 URL 加同版本查询串 |
-| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 本地 help + `ls /` 根目录 + `cd /home`/`pwd` + `ps`/`top -b -n 1`/`free` 实时 `/proc` + EOF） |
+| `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、SAB 输入/输出/缩放桥、`window.__ALPINE`；`ASSET_VERSION` 给页面/Worker/tty-layout 的 URL 加同版本查询串；`help` 列出 41 applet + apk + 本地仓库 |
+| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 41-applet help + `ls /` 根目录 + `cd /home`/`pwd` + `ps`/`top -b -n 1`/`free` 实时 `/proc` + apk add/hello/info/del + EOF） |
 | `crypto/child_process/url/buffer/events/stream` shim | 浏览器没有的 Node 内置模块（`globals-install`/`inject-*` 同 spike） |
 
 依赖 `esbuild`/`memfs`/`path-browserify`/`buffer` 只装在

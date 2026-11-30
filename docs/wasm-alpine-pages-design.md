@@ -13,7 +13,8 @@
 **非目标 / 明确不声称**：
 
 - 不是运行 x86-64 Alpine 包，也不是 Linux 内核/虚拟机；没有 qemu/v86。
-- 不声称 `apk`、动态加载器、`dlopen`、完整 Alpine 包仓库或任意 apk 安装。
+- 不声称官方 Alpine x86_64 包仓库、动态加载器、`dlopen` 或任意 apk 安装；
+  `apk` 只管理本地 wasm 仓库（无 TLS/签名链）。
 - 不声称完整 V4 自举；编译器/工具链仍受 [wasm-linux-alpine-v4-design.md]
   的缺口限制。
 - 不把 Node 的 `linux-host.mjs` 直接说成浏览器可用；必须通过浏览器适配层
@@ -25,23 +26,18 @@
 
 ```text
 image/
-  bin/busybox.wasm        # 实际文件（BusyBox ash + 多 applet，Asyncify）
-  bin/sh -> busybox.wasm  # 相对符号链接；ash applet
-  bin/ash -> busybox.wasm
-  bin/ls -> busybox.wasm
-  bin/cat -> busybox.wasm
-  bin/echo -> busybox.wasm
-  bin/mkdir -> busybox.wasm
-  bin/rm -> busybox.wasm
-  bin/cp -> busybox.wasm
-  bin/mv -> busybox.wasm
-  bin/test -> busybox.wasm
-  bin/printf -> busybox.wasm
-  bin/make.wasm           # 可选：GNU make wasm（Asyncify）
+  bin/busybox             # 实际文件（BusyBox ash + 41 applet，Asyncify）
+  bin/sh -> busybox       # 相对符号链接；其余 40 个 applet 同样由清单描述
+  usr/bin/apk             # apk-tools 2.14.13-r0（wasm32）实际文件
+  etc/apk/{arch,world,repositories}   # arch=wasm32；repositories=/repo/wasm
+  lib/apk/db/{installed,triggers,lock,scripts.tar}  # 可写的空 DB
+  repo/wasm/wasm32/APKINDEX.tar.gz
+  repo/wasm/wasm32/hello-1.0-r0.apk  # wasm payload
   etc/profile, etc/passwd, etc/hostname, etc/resolv.conf
   dev/null
   home/user
-  tmp/, var/tmp/
+  tmp/, var/tmp/, var/cache/apk/
+  proc/                   # 空目录，内容由 linux-host 动态生成
   image.json              # {version, builtFrom, files:[{path,mode,size,sha256}], symlinks}
 ```
 
@@ -69,34 +65,41 @@ image/
 
 ## 4. 页面
 
-- 新增 `web/alpine.html` + `web/alpine-tui.js`（复用 xterm.js / SAB 模式）。
-- 默认打开页面显示 **Alpine BusyBox TTY**；原 uya-agent TUI 保留链接
-  （`index-tui.html`），不删除现有功能。
-- 页面从相对路径加载 `alpine/host-worker.js` 和 `alpine/image/`，支持
-  GitHub Pages 项目子路径。
-- `tools/wasm-browser/build-pages.mjs` 复制 Alpine 资产；Pages 自动部署
-  workflow 复用已发布镜像，或首次手工发布镜像后再交给 workflow。
+- 页面源码在 `tools/wasm-alpine-pages/browser/{alpine.html,alpine-page.js}`，
+  构建后 `alpine.html` 原样变成 `index.html`。
+- 默认打开页面显示 **Alpine BusyBox + apk TTY**；原 uya-agent TUI 保留链接
+  （站点的 `agent.html`，来源 `web/index-tui.html`），不删除现有功能。
+- 页面从相对路径加载 `alpine-page.js`、`alpine-worker.bundle.js` 和
+  `image/`，支持 GitHub Pages 项目子路径。
+- `build.mjs` 生成 bundle/镜像清单/site，`install-web.mjs` 同步到
+  `web/alpine/`；`tools/wasm-browser/build-pages.mjs` 再把 `web/alpine/`
+  装配到 `web/dist/`。本轮不发布 Pages，部署由主流程执行。
 
 ## 5. 验收
 
 1. **镜像**：`node tools/wasm-alpine-image/check-image.mjs` 在 Node
-   `linux-host.mjs` 上跑 `/bin/sh -c 'echo ...; ls /; ...'` PASS，
-   manifest 校验和/文件类型/import 只含 `linux.*`。
+   `linux-host.mjs` 上跑 `/bin/sh -c 'echo ...; ls /; ...'`、`apk --version`、
+   `apk add ... hello`、`hello`、`apk info`、`apk del`，PASS；manifest
+   校验和/文件类型/import 只含 `linux.*`。
 2. **浏览器 spike**：headless Chromium 打开本地页面，看到 guest 的
    `hello` 输出（证明 bundle + memfs + stdio）。
 3. **浏览器 TTY**：headless Chromium 打开 `alpine.html`，等待 BusyBox
-   提示符，输入 `echo ALPINE-WASM-OK` 并看到输出；再执行
-   `busybox | head` 或 `ls /bin`；断言不是 uya-agent、不是静态假文本。
-4. **线上 Pages**：把同一页面/资产部署到 `gh-pages` 后，用真实
-   `https://c6lang.github.io/c6os/alpine.html` 重跑第 3 步；通过才可宣布
-   本目标完成。
+   提示符，输入 `echo ALPINE-WASM-OK` 并看到输出；执行
+   `ls /bin`、`ps`、`top -b -n 1`、`free`，以及完整的 apk 生命周期
+   （`apk add`/`hello`/`apk info`/`apk del`）；断言不是 uya-agent、
+   不是静态假文本。
+4. **线上 Pages**：主流程部署到 `gh-pages` 后，用真实 Pages URL 重跑第 3 步
+   （`check-pages-alpine-live.mjs`）；本轮不发布。
 5. 回归：`uya-agent` TUI 页面仍可加载（不要求 LLM 回复）；Pages
    自动部署 workflow 仍成功。
 
 成功末行统一为：
 
 ```text
-PASS: wasm-linux Alpine TTY in GitHub Pages
+PASS: wasm-linux Alpine image
+PASS: wasm-alpine 41-applet apk userland
+PASS: Alpine Pages layout
+PASS: live GitHub Pages Alpine TTY   # 部署后
 ```
 
 ## 6. 风险
@@ -119,11 +122,12 @@ PASS: wasm-linux Alpine TTY in GitHub Pages
    `ENOTTY`，ash 没有行编辑/回显），页面此前把按键直接塞进输入环，所以屏幕
    上看不到自己打的字。修正放在**页面侧行编辑/本地回显**：可打印字符立即
    显示、退格删除、Enter 显示换行并把整行发给 guest；不伪造 guest 输出。
-2. **可用命令少**。wasm BusyBox 镜像只有 23 个 applet
+2. **可用命令少（当时）**。那一轮的 wasm BusyBox 镜像只有 23 个 applet
    (`ash awk cat cut echo false grep head ls mkdir printf pwd rm sed sh sort
    stat tail touch tr true uname wc`)，没有 `apk`/`vi`/`git`/`wget`/`ps`/`top`。
-   这是当前静态 wasm 基础镜像的真实边界，不能靠页面伪装；页面加 `help` 命令和
-   可见说明，明确列出可用 applet 与缺失项。
+   这是当时静态 wasm 基础镜像的真实边界；页面加 `help` 命令和可见说明，
+   明确列出可用 applet 与缺失项。该边界已由第 8 节（41 applet + procfs）
+   和第 9 节（apk + 本地 wasm 仓库）继续缩小。
 
 验收：本地 headless Chromium 必须断言“输入命令行出现在终端里”，再执行
 `echo`/`ls /bin`；同时确认镜像根目录真的存在（`ls /` 列出 `bin`/`dev`/`etc`/
@@ -147,6 +151,25 @@ PASS: wasm-linux Alpine TTY in GitHub Pages
   `/proc/self` 是调用进程的别名，`/proc/self/exe` 从进程 `execPath` 解析，
   镜像不再需要 `proc/self/exe` symlink。
 - `ps`/`top -b -n 1`/`free` 在 Node host 与 headless Chromium 里都读到真实
-  guest 数据；浏览器 checker 的末行改为
+  guest 数据；当轮浏览器 checker 的末行是
   `PASS: wasm-alpine fuller userland`。
-- 仍未做：`apk`、动态链接、完整 Alpine 包集；这仍是 F2/F3 的范围。
+- 仍未做：动态链接/shared libc、官方 aports 包集；apk 本地仓库已由第 9 节
+  落地。
+
+## 9. F2 落地：apk-tools + 本地 wasm 仓库（2026-12-01）
+
+- `build/wasm-apk/apk.wasm` 是真实的 apk-tools 2.14.13-r0（静态 wasm32）；
+  `apk --version` 输出 `apk-tools 2.14.13-r0, compiled for wasm32.`。
+- 镜像新增 `/usr/bin/apk`、`/etc/apk/{arch,world,repositories}`、可写的
+  `/lib/apk/db/*`，以及本地仓库
+  `/repo/wasm/wasm32/{APKINDEX.tar.gz,hello-1.0-r0.apk}`。
+- `tools/wasm-apk/mkrepo.mjs` 生成 wasm-only 的 `hello-1.0-r0.apk`
+  （payload：`/usr/bin/hello` + README），`hello` 输出 `hello from wasm apk`。
+- 浏览器 `image.json` 带 `apk`/`repo` 元数据；`build.mjs` 不再生成无 apk 的
+  最小镜像，`install-web.mjs` 负责同步 `web/alpine/`，当前
+  `ASSET_VERSION=4`。
+- 验收：`check-image.mjs`、`check-browser-tty.mjs`、`check-pages-alpine.mjs`
+  均 PASS；浏览器末行 `PASS: wasm-alpine 41-applet apk userland`。线上
+  `check-pages-alpine-live.mjs` 已加入 apk 断言，部署后执行。
+- 边界不变：没有 TLS/签名链，官方 x86_64 包不可用，`git`/`wget` 仍缺失；
+  这不是官方完整 Alpine。

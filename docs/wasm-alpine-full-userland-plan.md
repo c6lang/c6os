@@ -2,12 +2,15 @@
 
 ## 0. 先澄清“完整 Alpine”的含义
 
-当前浏览器里的 Alpine 是 **wasm32-linux 的 BusyBox 基础镜像**：
+当前浏览器里的 Alpine 是 **wasm32-linux 的 BusyBox 基础镜像 + apk-tools +
+本地 wasm 仓库**：
 
 - F1 已有 41 个 BusyBox applet（含 `ps`、`top`、`free`、`vi` 与实时
-  `/proc`），但仍没有 `apk`、动态链接和官方 Alpine 包集；
+  `/proc`）；
+- F2 已加入真实的 `apk-tools 2.14.13-r0`（wasm32）和本地
+  `/repo/wasm` 仓库，可安装/删除 wasm payload 包；
 - 全部是静态 wasm32 二进制，经 `linux.syscall` 在 Worker 中执行；
-- 没有 x86 模拟器，也没有官方 Alpine 包仓库。
+- 没有 x86 模拟器，也没有官方 Alpine 包仓库；不能安装官方 x86_64 包。
 
 **不能直接把 Alpine 官方 x86_64 的 `.apk` 装进来运行**：`apk` 包里的
 `/bin/busybox`、`/usr/bin/*` 是 x86_64 ELF，wasm 宿主只能实例化
@@ -51,9 +54,11 @@ WebAssembly。要真正得到“完整 Alpine 用户态”，只有两条路：
   `1 root ... R` 行，`top -b -n 1` 有 `Mem:`/`CPU:`/`PID PPID`，`free`
   有 `Mem:`/`Swap:`。
 - 浏览器验收：headless Chromium 通过 `ps`、`top -b -n 1`、`free` 与原有
-  echo/help/ls/cd/EOF 断言，末行 `PASS: wasm-alpine fuller userland`。
-- 仍未做（F2/F3）：`apk` 本地仓库、动态链接/shared libc、官方 aports 包集。
-  本结果不能称为“官方完整 Alpine”。
+  echo/help/ls/cd/EOF 断言；当轮的末行是
+  `PASS: wasm-alpine fuller userland`，当前整合 apk 后的末行是
+  `PASS: wasm-alpine 41-applet apk userland`。
+- 仍未做：动态链接/shared libc、官方 aports 包集；apk 本地仓库已由 F2
+  落地。本结果不能称为“官方完整 Alpine”。
 
 ### F2. apk-tools（wasm）与 wasm 包仓库
 
@@ -65,6 +70,24 @@ WebAssembly。要真正得到“完整 Alpine 用户态”，只有两条路：
 - 验收：`apk --version`；`apk add hello` 后 guest 内出现文件并可执行；
   `apk del` 清理；不伪造签名/网络。
 - 明确：这仍不是官方 Alpine 仓库，不能 `apk add curl` 拿 x86 包。
+
+**F2 状态：已完成（2026-12-01，wasm apk + 本地 wasm 仓库）。** 实际结果：
+
+- `build/wasm-apk/apk.wasm`：apk-tools 2.14.13-r0，静态 wasm32；
+  `apk --version` 输出 `apk-tools 2.14.13-r0, compiled for wasm32.`。
+- 镜像新增 `/usr/bin/apk`、`/etc/apk/{arch,world,repositories}`、
+  已初始化的可写 `/lib/apk/db/{installed,triggers,lock,scripts.tar}`，以及
+  `/repo/wasm/wasm32/{APKINDEX.tar.gz,hello-1.0-r0.apk}`。
+- 本地仓库用 `tools/wasm-apk/mkrepo.mjs` 生成；`hello-1.0-r0.apk` 的 payload
+  是 wasm32 `/usr/bin/hello` 和数据文件，`hello` 输出 `hello from wasm apk`。
+- Node 验收：`node tools/wasm-alpine-image/check-image.mjs` 真实执行
+  `apk add --root / --allow-untrusted --repository /repo/wasm hello`、
+  `hello`、`apk info`、`apk del hello`，末行
+  `PASS: wasm-linux Alpine image`。
+- 浏览器验收：`check-browser-tty.mjs` 在 headless Chromium 里执行同一套
+  apk 生命周期，末行 `PASS: wasm-alpine 41-applet apk userland`。
+- 仍不做：TLS/官方仓库/签名链；包集只有本地 `hello`，`git`/`wget` 仍缺失。
+  不能把本结果称为“官方完整 Alpine”。
 
 ### F3. 更多用户态包
 
@@ -78,6 +101,16 @@ WebAssembly。要真正得到“完整 Alpine 用户态”，只有两条路：
 - 生成可加载镜像（manifest + 文件），页面 TTY 默认可 `ps/top/apk`。
 - Pages 自动部署和线上 headless Chromium 验收，必须包含 `ps`/`top` 与
   `apk add` 的真实输出。
+
+**F4 状态：镜像/页面整合已完成，线上部署待主流程执行。** 实际结果：
+
+- `build-image.sh` 生成完整镜像（41 applet + `/usr/bin/apk` + `/repo/wasm`）；
+- `build.mjs` 生成带 `apk`/`repo` 元数据的浏览器 `image.json`，`install-web.mjs`
+  同步到 `web/alpine/`，`ASSET_VERSION` 统一为 `4`；
+- 本地/静态检查：`check-image.mjs`、`check-browser-tty.mjs`、
+  `check-pages-alpine.mjs` 均 PASS；
+- `check-pages-alpine-live.mjs` 已扩展为线上验收 ps/top/free/apk，但本轮
+  不发布 Pages；部署后再跑。自动部署 workflow 未改。
 
 ## 2. 验收底线
 

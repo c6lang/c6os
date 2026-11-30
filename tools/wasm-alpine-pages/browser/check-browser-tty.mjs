@@ -16,19 +16,26 @@
  *      `echo ALPINE-WASM-OK`; the guest still produces a separate, real
  *      `ALPINE-WASM-OK` output line (not the command echo), and `ls /bin`
  *      lists busybox - all executed by the wasm guest;
- *   5. `help` is served by the page as a local `[help]` block (41 applets,
- *      busybox --list, missing apk/git/wget) that never enters the guest
- *      transcript, and the guest still runs `ls /bin` afterwards;
+ *   5. `help` is served by the page as a local `[help]` block (41 BusyBox
+ *      applets, busybox --list, apk + /repo/wasm, missing git/wget) that never
+ *      enters the guest transcript, and the guest still runs `ls /bin`
+ *      afterwards;
  *   6. the root directory is really populated in the Worker memfs: `ls /`
  *      lists the image roots (bin/dev/etc/home/proc/root/tmp), `cd /home`
  *      does not crash or trap, `pwd` then prints `/home`, and `ls /home`
  *      still runs; `ps`, `top -b -n 1` and `free` read the live guest /proc
- *      (real pid 1 row, Mem:/CPU: title rows), then `close()` keeps the EOF
- *      rc=0 semantics;
- *   7. page, tty-layout import and Worker URLs carry the same ASSET_VERSION
- *      query, so a stale cached Worker cannot silently pair with a new page.
+ *      (real pid 1 row, Mem:/CPU: title rows);
+ *   7. the integrated apk lifecycle is real guest execution, not page text:
+ *      `apk --version` prints apk-tools 2.14.13 for wasm32,
+ *      `apk add --root / --allow-untrusted --repository /repo/wasm hello`
+ *      prints `Installing hello (1.0-r0)`, `hello` runs the unpacked wasm
+ *      payload and prints `hello from wasm apk`, `apk info` lists hello, and
+ *      `apk del hello` prints `Purging hello (1.0-r0)`;
+ *   8. page, tty-layout import and Worker URLs carry the same ASSET_VERSION
+ *      query, so a stale cached Worker cannot silently pair with a new page;
+ *   9. then `close()` keeps the EOF rc=0 semantics.
  *
- * Success ends with exactly:  PASS: wasm-alpine fuller userland
+ * Success ends with exactly:  PASS: wasm-alpine 41-applet apk userland
  * Failure prints page console / Worker error / terminal tail and exits 1.
  */
 import { spawn, spawnSync } from 'node:child_process';
@@ -56,8 +63,14 @@ const COMMAND_TIMEOUT_MS =
 const EXPECTED_ECHO = 'ALPINE-WASM-OK';
 const EXPECTED_BANNER = 'BusyBox v1.38.0';
 const EXPECTED_APPLET_COUNT = 41;
-const EXPECTED_ASSET_VERSION = '3';
-const MISSING_APPLETS = ['apk', 'git', 'wget'];
+const EXPECTED_ASSET_VERSION = '4';
+const MISSING_APPLETS = ['git', 'wget'];
+const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
+const APK_ADD_COMMAND =
+	'apk add --root / --allow-untrusted --repository /repo/wasm hello';
+const APK_INSTALL_RE = /\(1\/1\) Installing hello \(1\.0-r0\)/;
+const APK_PURGE_RE = /\(1\/1\) Purging hello \(1\.0-r0\)/;
+const HELLO_LINE = 'hello from wasm apk';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (...args) => console.log('[check-tty]', ...args);
@@ -139,6 +152,11 @@ function verifyBuildInfo() {
 	const manifestText = fs.readFileSync(path.join(SITE_DIR, 'image.json'), 'utf8');
 	const manifest = JSON.parse(manifestText);
 	const busybox = fs.readFileSync(path.join(SITE_DIR, 'image', 'bin', 'busybox'));
+	const apk = fs.readFileSync(path.join(SITE_DIR, 'image', 'usr', 'bin', 'apk'));
+	const repoIndex = fs.readFileSync(
+		path.join(SITE_DIR, 'image', 'repo', 'wasm', 'wasm32', 'APKINDEX.tar.gz'));
+	const repoPackage = fs.readFileSync(
+		path.join(SITE_DIR, 'image', 'repo', 'wasm', 'wasm32', 'hello-1.0-r0.apk'));
 	const problems = [];
 	if (sha256(bundle) !== info.bundleSha256) problems.push('bundle sha256 mismatch');
 	if (bundle.length !== info.bundleBytes) problems.push('bundle size mismatch');
@@ -159,8 +177,34 @@ function verifyBuildInfo() {
 		entry.path === '/bin/sh' && entry.target === 'busybox')) {
 		problems.push('image has no /bin/sh -> busybox symlink');
 	}
+	if (!manifest.apk || manifest.apk.path !== '/usr/bin/apk') {
+		problems.push('image manifest has no /usr/bin/apk metadata');
+	} else {
+		if (apk.length !== manifest.apk.bytes) problems.push('site apk size mismatch');
+		if (sha256(apk) !== manifest.apk.sha256) problems.push('site apk sha256 mismatch');
+		if (manifest.apk.version !== 'apk-tools 2.14.13-r0') {
+			problems.push('image apk version=' + manifest.apk.version);
+		}
+	}
+	if (apk.length !== info.image.apkBytes) problems.push('build-info apk size mismatch');
+	if (sha256(apk) !== info.image.apkSha256) problems.push('build-info apk sha256 mismatch');
+	if (!manifest.repo || manifest.repo.path !== '/repo/wasm' ||
+		!Array.isArray(manifest.repo.packages) ||
+		!manifest.repo.packages.some((pkg) => pkg.name === 'hello' &&
+			pkg.path === '/repo/wasm/wasm32/hello-1.0-r0.apk')) {
+		problems.push('image manifest has no local /repo/wasm hello package');
+	}
+	if (repoIndex.length !== info.image.repoIndexBytes) {
+		problems.push('site repo index size mismatch');
+	}
+	if (repoPackage.length !== info.image.repoPackageBytes) {
+		problems.push('site repo package size mismatch');
+	}
+	if (repoPackage.length < 8 || repoPackage[0] !== 0x1f || repoPackage[1] !== 0x8b) {
+		problems.push('site hello package is not gzip-compressed');
+	}
 	if (problems.length) throw new Error('stale build: ' + problems.join(', '));
-	return { info, manifest, busybox };
+	return { info, manifest, busybox, apk };
 }
 
 /* ---- local HTTP server with COOP/COEP ------------------------------------ */
@@ -527,10 +571,14 @@ async function main() {
 		});
 
 		ensureBuild();
-		const { info, manifest, busybox } = verifyBuildInfo();
+		const { info, manifest, busybox, apk } = verifyBuildInfo();
 		log('build: bundle ' + info.bundleBytes + ' bytes sha256=' + info.bundleSha256);
 		log('build: busybox ' + busybox.length + ' bytes sha256=' +
 			info.image.busyboxSha256);
+		log('build: apk ' + apk.length + ' bytes sha256=' + info.image.apkSha256 +
+			' (' + info.image.apkVersion + ')');
+		log('build: repo hello-1.0-r0.apk ' + info.image.repoPackageBytes +
+			' bytes, index ' + info.image.repoIndexBytes + ' bytes');
 		log('build: image source=' + info.image.source + ' (' + info.image.sourceKind +
 			', ' + info.image.entries + ' entries)');
 		log('build: bundled real host inputs: ' + [
@@ -731,9 +779,16 @@ async function main() {
 			({ screen }) =>
 				findLine(screen, /^\s*\[help\]/).length > 0 &&
 				findLine(screen, /\bbusybox --list\b/).length > 0 &&
-				findLine(screen, /\bapk\b/).length > 0,
+				findLine(screen,
+					new RegExp('BusyBox applets in this image \\(' +
+						EXPECTED_APPLET_COUNT + '\\):')).length > 0 &&
+				findLine(screen, /\bapk\b/).length > 0 &&
+				findLine(screen, /\/repo\/wasm\b/).length > 0 &&
+				findLine(screen, /\bgit\b/).length > 0 &&
+				findLine(screen, /\bwget\b/).length > 0,
 			COMMAND_TIMEOUT_MS,
-			'page-local [help] text with busybox --list and apk'
+			'page-local [help] text with ' + EXPECTED_APPLET_COUNT +
+				' applets, apk and /repo/wasm'
 		);
 		const helpEcho = findCommandEchoLine(helpProbe.screen, 'help');
 		if (!helpEcho.length) {
@@ -742,9 +797,10 @@ async function main() {
 		}
 		log('assertion: local echo of ' + JSON.stringify('help') + ' -> ' +
 			JSON.stringify(helpEcho.slice(-1)[0].trim()));
-		if (!new RegExp('\\b' + EXPECTED_APPLET_COUNT + '\\b').test(helpProbe.screen)) {
+		if (!new RegExp('BusyBox applets in this image \\(' + EXPECTED_APPLET_COUNT +
+			'\\):').test(helpProbe.screen)) {
 			throw new Error('[help] does not state the ' + EXPECTED_APPLET_COUNT +
-				' applet count; screen tail:\n' +
+				'-applet BusyBox count; screen tail:\n' +
 				truncate(linesOf(helpProbe.screen).slice(-25).join('\n'), 2500));
 		}
 		for (const applet of MISSING_APPLETS) {
@@ -752,12 +808,24 @@ async function main() {
 				throw new Error('[help] does not mention missing applet ' + JSON.stringify(applet));
 			}
 		}
+		if (!/apk-tools 2\.14\.13/.test(helpProbe.screen) ||
+			!/\/repo\/wasm/.test(helpProbe.screen)) {
+			throw new Error('[help] does not explain the real apk binary and local wasm repo; ' +
+				'screen tail:\n' +
+				truncate(linesOf(helpProbe.screen).slice(-25).join('\n'), 2500));
+		}
+		if (!/Official Alpine x86_64 packages are NOT usable/.test(helpProbe.screen)) {
+			throw new Error('[help] does not state that official x86_64 packages are unusable');
+		}
+		if (/Not in this wasm base image:.*\bapk\b/.test(helpProbe.screen)) {
+			throw new Error('[help] still claims apk is missing from the image');
+		}
 		if (findLine(helpProbe.text, /\[help\]/).length) {
 			throw new Error('[help] leaked into the guest transcript; it must be local page text');
 		}
 		log('assertion: [help] is page-local (absent from guest transcript), lists ' +
-			EXPECTED_APPLET_COUNT + ' applets, and names ' +
-			MISSING_APPLETS.join('/'));
+			EXPECTED_APPLET_COUNT + ' BusyBox applets plus /usr/bin/apk and ' +
+			'/repo/wasm, and names missing ' + MISSING_APPLETS.join('/'));
 
 		// ---- command 3: ls /bin ---------------------------------------------
 		// The guest still has a live shell after the page-local help: the page
@@ -932,6 +1000,97 @@ async function main() {
 		}
 		log('assertion: free printed Mem:/Swap: rows');
 
+		// ---- command 10: apk --version -------------------------------------
+		await typeWithCdp(cdp, 'apk --version\r');
+		log('typed via CDP key events: "apk --version\\\\r"');
+		const apkVersionProbe = await waitFor(
+			cdp,
+			({ text }) => findGuestOutputLine(text, APK_VERSION).length > 0,
+			COMMAND_TIMEOUT_MS,
+			'apk --version line ' + JSON.stringify(APK_VERSION)
+		);
+		if (/RuntimeError|VfsError|not found|can't execute/.test(apkVersionProbe.text)) {
+			throw new Error('apk --version reported a shell/trap failure: ' +
+				truncate(apkVersionProbe.text.slice(-1500), 1500));
+		}
+		log('assertion: apk --version -> ' +
+			JSON.stringify(findGuestOutputLine(apkVersionProbe.text, APK_VERSION)
+				.slice(-1)[0].trim()));
+
+		// ---- command 11: apk add hello -------------------------------------
+		await typeWithCdp(cdp, APK_ADD_COMMAND + '\r');
+		log('typed via CDP key events: ' + JSON.stringify(APK_ADD_COMMAND));
+		const apkAddProbe = await waitFor(
+			cdp,
+			({ text }) => linesOf(text).some((line) => APK_INSTALL_RE.test(line)),
+			COMMAND_TIMEOUT_MS,
+			'apk add "Installing hello (1.0-r0)"'
+		);
+		if (!/OK:\s+\d+\s+MiB in 1 packages/.test(apkAddProbe.text)) {
+			throw new Error('apk add did not print "OK: ... in 1 packages"; tail:\n' +
+				truncate(linesOf(apkAddProbe.text).slice(-25).join('\n'), 2500));
+		}
+		if (/RuntimeError|VfsError|unable to select|not found/.test(apkAddProbe.text)) {
+			throw new Error('apk add reported a failure: ' +
+				truncate(apkAddProbe.text.slice(-1500), 1500));
+		}
+		log('assertion: apk add line ' + JSON.stringify(
+			linesOf(apkAddProbe.text).find((line) => APK_INSTALL_RE.test(line)).trim()) +
+			' plus "OK: ... in 1 packages"');
+
+		// ---- command 12: hello (the unpacked wasm payload) -----------------
+		await typeWithCdp(cdp, 'hello\r');
+		log('typed via CDP key events: "hello\\\\r"');
+		const helloProbe = await waitFor(
+			cdp,
+			({ text }) => findGuestOutputLine(text, HELLO_LINE).length > 0,
+			COMMAND_TIMEOUT_MS,
+			'hello output ' + JSON.stringify(HELLO_LINE)
+		);
+		if (/not found|can't execute|RuntimeError|VfsError/.test(helloProbe.text)) {
+			throw new Error('hello reported a shell/trap failure: ' +
+				truncate(helloProbe.text.slice(-1500), 1500));
+		}
+		log('assertion: hello printed ' +
+			JSON.stringify(findGuestOutputLine(helloProbe.text, HELLO_LINE)
+				.slice(-1)[0].trim()));
+
+		// ---- command 13: apk info lists hello ------------------------------
+		await typeWithCdp(cdp, 'apk info\r');
+		log('typed via CDP key events: "apk info\\\\r"');
+		const apkInfoProbe = await waitFor(
+			cdp,
+			({ text }) => findGuestOutputLine(text, 'hello').length > 0,
+			COMMAND_TIMEOUT_MS,
+			'apk info output listing hello'
+		);
+		if (/RuntimeError|VfsError|not found|can't execute/.test(apkInfoProbe.text)) {
+			throw new Error('apk info reported a shell/trap failure: ' +
+				truncate(apkInfoProbe.text.slice(-1500), 1500));
+		}
+		log('assertion: apk info listed hello');
+
+		// ---- command 14: apk del hello -------------------------------------
+		await typeWithCdp(cdp, 'apk del hello\r');
+		log('typed via CDP key events: "apk del hello\\\\r"');
+		const apkDelProbe = await waitFor(
+			cdp,
+			({ text }) => linesOf(text).some((line) => APK_PURGE_RE.test(line)),
+			COMMAND_TIMEOUT_MS,
+			'apk del "Purging hello (1.0-r0)"'
+		);
+		if (!/OK:\s+\d+\s+MiB in 0 packages/.test(apkDelProbe.text)) {
+			throw new Error('apk del did not print "OK: ... in 0 packages"; tail:\n' +
+				truncate(linesOf(apkDelProbe.text).slice(-25).join('\n'), 2500));
+		}
+		if (/RuntimeError|VfsError|not found|can't execute/.test(apkDelProbe.text)) {
+			throw new Error('apk del reported a shell/trap failure: ' +
+				truncate(apkDelProbe.text.slice(-1500), 1500));
+		}
+		log('assertion: apk del line ' + JSON.stringify(
+			linesOf(apkDelProbe.text).find((line) => APK_PURGE_RE.test(line)).trim()) +
+			' plus "OK: ... in 0 packages"');
+
 		// ---- graceful EOF (no `exit` builtin) -------------------------------
 		// The asyncified ash image traps on the `exit` builtin (its longjmp
 		// crosses Asyncify), but a real EOF makes it leave the shell cleanly.
@@ -978,7 +1137,7 @@ async function main() {
 		console.log(linesOf(transcript).slice(-25).join('\n'));
 
 		await cleanup();
-		console.log('PASS: wasm-alpine fuller userland');
+		console.log('PASS: wasm-alpine 41-applet apk userland');
 		return 0;
 	} catch (error) {
 		const reason = (error && error.message) || String(error);

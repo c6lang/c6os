@@ -12,23 +12,32 @@
  *   4. run through tools/wasm-linux/linux-host.mjs:
  *        bin/sh -c 'echo ALPINE-WASM-OK; echo $(awk ...6*7...); pwd;
  *                   ls /bin; cat /etc/hostname; echo IMAGE-DONE'
- *      from cwd /bin, requiring rc 0, stdout lines ALPINE-WASM-OK / 42 / /bin /
- *      c6os-wasm and no RuntimeError on stderr;
+ *      from cwd /bin, requiring rc 0 and the real output lines;
  *   5. run external applets bin/ls and bin/head -n 3 independently (rc 0);
  *   6. run ps/top -b -n 1/free and read /proc/self/stat + /proc/meminfo,
  *      requiring live rows/values (the old static /proc/self/exe link is gone);
- *   7. check bin/busybox --list matches the pinned 41-applet set.
+ *   7. check bin/busybox --list matches the pinned 41-applet set;
+ *   8. on a scratch copy of the image (never mutating the build artifact),
+ *      run the real integrated apk-tools lifecycle:
+ *        apk --version
+ *        apk add --root / --allow-untrusted --repository /repo/wasm hello
+ *        hello (the installed wasm payload, through PATH)
+ *        apk info / apk info -L hello
+ *        apk del hello, then apk info no longer lists it
+ *      Every command is a separate real wasm guest process; no JS mock and no
+ *      static text is used.
  *
  * Note on `$((6*7))`: the pinned BusyBox is configured with
  * CONFIG_FEATURE_SH_MATH unset, so ash rejects arithmetic expansion with
- * "support for $((arith)) is disabled".  The check therefore computes 42 with
+ * "support for $((arith) is disabled".  The check therefore computes 42 with
  * a real awk child (`echo $(awk 'BEGIN { print 6 * 7 }')`) instead of
- * hard-coding it.  Everything else follows the requested command verbatim.
+ * hard-coding it.
  *
  * Success ends with exactly: PASS: wasm-linux Alpine image
  * Failure exits 1 and prints the real stderr of the failed guest run.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -51,6 +60,9 @@ const MAKE_WASM = path.resolve(
 );
 
 const HOSTNAME = 'c6os-wasm';
+const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
+const HELLO_LINE = 'hello from wasm apk';
+const HELLO_PACKAGE = 'hello-1.0-r0';
 const APPLETS = [
 	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'du', 'echo', 'env',
 	'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less', 'ls',
@@ -68,6 +80,22 @@ function fail(message, detail) {
 function rel(p) {
 	return path.relative(REPO, p) || p;
 }
+
+const sha256 = (buffer) => crypto.createHash('sha256').update(buffer).digest('hex');
+
+/* ---- scratch copy (apk add/del must not mutate the built image) --------- */
+
+let scratchRoot = null;
+function cleanupScratch() {
+	if (!scratchRoot) return;
+	try {
+		fs.rmSync(scratchRoot, { recursive: true, force: true });
+	} catch {
+		/* best effort */
+	}
+	scratchRoot = null;
+}
+process.on('exit', cleanupScratch);
 
 /* ---- 1. build ---------------------------------------------------------- */
 
@@ -97,6 +125,9 @@ if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
 	fail('image.json has no "files" list');
 }
 if (!Array.isArray(manifest.symlinks)) fail('image.json has no "symlinks" list');
+if (!manifest.builtFrom.some((entry) => /apk\.wasm$/.test(entry))) {
+	fail('image.json builtFrom does not name apk.wasm');
+}
 
 let realRoot;
 try {
@@ -133,7 +164,7 @@ for (const entry of manifest.files) {
 	if (!Number.isInteger(mode) || (st.mode & 0o777) !== mode) {
 		fail(`${entry.path}: mode ${(st.mode & 0o777).toString(8)}, manifest says ${entry.mode}`);
 	}
-	const sha = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+	const sha = sha256(fs.readFileSync(abs));
 	if (sha !== entry.sha256) fail(`${entry.path}: sha256 mismatch`);
 }
 
@@ -175,10 +206,52 @@ for (const applet of APPLETS) {
 	if (!entry) fail(`missing applet symlink: ${link}`);
 	if (entry.target !== 'busybox') fail(`${link} -> ${entry.target}, expected busybox`);
 }
-for (const required of ['bin/busybox', 'etc/profile', 'etc/passwd', 'etc/hostname',
-	'etc/resolv.conf', 'dev/null']) {
+const REQUIRED_FILES = [
+	'bin/busybox',
+	'usr/bin/apk',
+	'etc/profile',
+	'etc/passwd',
+	'etc/hostname',
+	'etc/resolv.conf',
+	'etc/apk/arch',
+	'etc/apk/world',
+	'etc/apk/repositories',
+	'lib/apk/db/installed',
+	'lib/apk/db/scripts.tar',
+	'lib/apk/db/triggers',
+	'lib/apk/db/lock',
+	'repo/wasm/wasm32/APKINDEX.tar.gz',
+	'repo/wasm/wasm32/hello-1.0-r0.apk',
+	'dev/null',
+];
+for (const required of REQUIRED_FILES) {
 	if (!manifest.files.some((f) => f.path === required)) fail(`missing file: ${required}`);
 }
+for (const dir of ['bin', 'dev', 'etc', 'etc/apk', 'home', 'home/user', 'lib',
+	'lib/apk', 'lib/apk/db', 'proc', 'repo', 'repo/wasm', 'repo/wasm/wasm32',
+	'root', 'sbin', 'tmp', 'usr', 'usr/bin', 'var', 'var/cache', 'var/cache/apk',
+	'var/tmp']) {
+	const st = fs.statSync(path.join(IMAGE, dir), { throwIfNoEntry: false });
+	if (!st || !st.isDirectory()) fail(`missing image directory: /${dir}`);
+}
+const arch = fs.readFileSync(path.join(IMAGE, 'etc/apk/arch'), 'utf8').trim();
+if (arch !== 'wasm32') fail(`etc/apk/arch is ${JSON.stringify(arch)}, expected wasm32`);
+if (fs.readFileSync(path.join(IMAGE, 'etc/apk/world'), 'utf8').trim() !== '') {
+	fail('etc/apk/world must start empty');
+}
+const repositories = fs.readFileSync(path.join(IMAGE, 'etc/apk/repositories'), 'utf8')
+	.split('\n').map((line) => line.trim()).filter(Boolean);
+if (!repositories.includes('/repo/wasm')) {
+	fail('etc/apk/repositories does not name /repo/wasm');
+}
+const apkFile = path.join(IMAGE, 'usr/bin/apk');
+if (fs.statSync(apkFile).size < 100000) {
+	fail(`usr/bin/apk is only ${fs.statSync(apkFile).size} bytes`);
+}
+const helloPkg = path.join(IMAGE, 'repo/wasm/wasm32/hello-1.0-r0.apk');
+if (fs.readFileSync(helloPkg)[0] !== 0x1f) fail('hello package is not gzip-compressed');
+const repoIndex = path.join(IMAGE, 'repo/wasm/wasm32/APKINDEX.tar.gz');
+if (fs.statSync(repoIndex).size <= 0) fail('APKINDEX.tar.gz is empty');
 // /proc is a live virtual mount now; a baked-in /proc/self/exe would shadow
 // the real process view and lie about the executable.
 if (manifest.symlinks.some((s) => s.path === 'proc/self/exe')) {
@@ -211,6 +284,8 @@ function addWasm(abs, label) {
 for (const entry of manifest.files) addWasm(path.resolve(IMAGE, entry.path), entry.path);
 for (const entry of manifest.symlinks) addWasm(path.resolve(IMAGE, entry.path), entry.path);
 if (wasmModules.size === 0) fail('no wasm module found in the image');
+if (![...wasmModules.values()].includes('usr/bin/apk')) fail('usr/bin/apk is not a wasm module');
+if (![...wasmModules.values()].includes('bin/busybox')) fail('bin/busybox is not a wasm module');
 
 for (const [real, label] of wasmModules) {
 	let module;
@@ -234,9 +309,6 @@ for (const [real, label] of wasmModules) {
 	if (!names.has('_start')) fail(`${label}: does not export '_start'`);
 	if (!exports.some((e) => e.kind === 'memory')) fail(`${label}: exports no memory`);
 }
-if (![...wasmModules.values()].includes('bin/busybox')) {
-	fail('bin/busybox is not a wasm module');
-}
 
 /* ---- 4/5. run guests through linux-host.mjs ---------------------------- */
 
@@ -252,14 +324,15 @@ const code = runWasm(process.env.WAI_WASM, {
 process.exitCode = code;
 `;
 
-function runGuest(wasm, argv, { cwd = '/', env = {}, label = path.basename(wasm) } = {}) {
+function runGuest(wasm, argv, { cwd = '/', env = {}, root = IMAGE,
+	label = path.basename(wasm) } = {}) {
 	const childEnv = {
 		...process.env,
 		NODE_NO_WARNINGS: '1',
 		WAI_WASM: wasm,
 		WAI_ARGV: JSON.stringify(argv),
 		WAI_ENV: JSON.stringify(env),
-		WAI_ROOT: IMAGE,
+		WAI_ROOT: root,
 		WAI_CWD: cwd,
 	};
 	delete childEnv.WASM_LINUX_DEBUG;
@@ -288,6 +361,7 @@ const mainScript = [
 	"echo $(awk 'BEGIN { print 6 * 7 }')",
 	'pwd',
 	'ls /bin',
+	'ls /usr/bin',
 	'cat /etc/hostname',
 	// A trailing builtin avoids ash's EV_EXIT path for the last command, which
 	// traps in the Asyncify'd artifact for NOFORK/re-exec applets.
@@ -324,6 +398,9 @@ for (const applet of ['busybox', 'sh', 'ls', 'cat']) {
 	if (!mainLines.includes(applet)) {
 		fail(`'ls /bin' did not list ${applet}`, main.stdout);
 	}
+}
+if (!mainLines.includes('apk')) {
+	fail(`'ls /usr/bin' did not list apk`, main.stdout);
 }
 
 const head = runGuest(path.join(IMAGE, 'bin/head'), ['head', '-n', '3', '/etc/passwd'], {
@@ -427,11 +504,128 @@ const extra = actual.filter((a) => !APPLETS.includes(a));
 if (missing.length) fail(`busybox --list is missing: ${missing.join(', ')}`);
 if (extra.length) fail(`busybox --list has unexpected applets: ${extra.join(', ')}`);
 
+/* ---- 8. real apk-tools lifecycle on a scratch image --------------------- */
+
+function lineOf(text, regex) {
+	return (text || '').split('\n')
+		.map((line) => line.trim())
+		.find((line) => regex.test(line)) || '';
+}
+
+scratchRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wasm-alpine-apk-'));
+fs.cpSync(IMAGE, scratchRoot, { recursive: true, dereference: false });
+const scratchApk = path.join(scratchRoot, 'usr/bin/apk');
+const scratchSh = path.join(scratchRoot, 'bin/sh');
+const scratchHello = path.join(scratchRoot, 'usr/bin/hello');
+const apkEnv = { PATH: '/bin:/usr/bin', HOME: '/root', TERM: 'dumb' };
+
+const version = runGuest(scratchApk, ['apk', '--version'], {
+	cwd: '/', env: apkEnv, root: scratchRoot, label: 'apk --version',
+});
+if (version.status !== 0) {
+	fail(`apk --version exited with status ${version.status ?? 'signal'}`, version.stderr);
+}
+if ((version.stdout || '').trim() !== APK_VERSION) {
+	fail(`apk --version printed ${JSON.stringify((version.stdout || '').trim())}`,
+		`expected ${JSON.stringify(APK_VERSION)}`);
+}
+console.error(`check-image: apk --version -> ${APK_VERSION}`);
+
+const add = runGuest(scratchApk, ['apk', '--root', '/', '--allow-untrusted',
+	'--repository', '/repo/wasm', 'add', 'hello'], {
+	cwd: '/', env: apkEnv, root: scratchRoot, label: 'apk add hello',
+});
+if (add.status !== 0) {
+	fail(`apk add hello exited with status ${add.status ?? 'signal'}`,
+		`--- stdout ---\n${add.stdout || ''}--- stderr ---\n${add.stderr || ''}`);
+}
+const installLine = lineOf(add.stdout, /Installing hello \(1\.0-r0\)/);
+if (!installLine) fail('apk add did not print "Installing hello (1.0-r0)"', add.stdout);
+if (!/OK:\s+\d+\s+MiB in \d+ packages/.test(add.stdout || '')) {
+	fail('apk add did not print the OK summary', add.stdout);
+}
+console.error(`check-image: apk add -> ${installLine}`);
+
+if (!fs.existsSync(scratchHello)) fail('apk add did not unpack /usr/bin/hello');
+const installedHello = fs.readFileSync(scratchHello);
+if (installedHello.length < 8 || installedHello.subarray(0, 4).toString('hex') !== '0061736d') {
+	fail('/usr/bin/hello is not a wasm module');
+}
+const directHello = runGuest(scratchHello, ['hello'], {
+	cwd: '/', env: apkEnv, root: scratchRoot, label: '/usr/bin/hello',
+});
+if (directHello.status !== 0) {
+	fail(`/usr/bin/hello exited with status ${directHello.status ?? 'signal'}`, directHello.stderr);
+}
+if ((directHello.stdout || '').trim() !== HELLO_LINE) {
+	fail(`/usr/bin/hello printed ${JSON.stringify((directHello.stdout || '').trim())}`,
+		`expected ${JSON.stringify(HELLO_LINE)}`);
+}
+console.error(`check-image: hello -> ${HELLO_LINE}`);
+
+const shellHello = runGuest(scratchSh, ['sh', '-c', 'hello; echo HELLO-RC:$?'], {
+	cwd: '/', env: apkEnv, root: scratchRoot, label: 'sh -c hello',
+});
+if (shellHello.status !== 0) {
+	fail(`sh -c 'hello' exited with status ${shellHello.status ?? 'signal'}`, shellHello.stderr);
+}
+if (!(shellHello.stdout || '').includes(HELLO_LINE) ||
+	!(shellHello.stdout || '').includes('HELLO-RC:0')) {
+	fail('the guest shell could not run hello from PATH', shellHello.stdout);
+}
+console.error('check-image: guest PATH exec -> hello; echo HELLO-RC:0');
+
+const info = runGuest(scratchApk, ['apk', '--root', '/', 'info'], {
+	cwd: '/', env: apkEnv, root: scratchRoot, label: 'apk info',
+});
+if (info.status !== 0) fail(`apk info exited with status ${info.status ?? 'signal'}`, info.stderr);
+if (!(info.stdout || '').split('\n').map((line) => line.trim()).includes('hello')) {
+	fail('apk info does not list hello', info.stdout);
+}
+const infoL = runGuest(scratchApk, ['apk', '--root', '/', 'info', '-L', 'hello'], {
+	cwd: '/', env: apkEnv, root: scratchRoot, label: 'apk info -L hello',
+});
+if (infoL.status !== 0) fail(`apk info -L exited with status ${infoL.status ?? 'signal'}`, infoL.stderr);
+if (!(infoL.stdout || '').includes('usr/bin/hello')) {
+	fail('apk info -L hello does not list usr/bin/hello', infoL.stdout);
+}
+const installedDb = path.join(scratchRoot, 'lib/apk/db/installed');
+if (!fs.readFileSync(installedDb, 'utf8').includes('P:hello')) {
+	fail('/lib/apk/db/installed does not record P:hello');
+}
+console.error('check-image: apk info lists hello; apk info -L lists usr/bin/hello');
+
+const del = runGuest(scratchApk, ['apk', '--root', '/', 'del', 'hello'], {
+	cwd: '/', env: apkEnv, root: scratchRoot, label: 'apk del hello',
+});
+if (del.status !== 0) fail(`apk del hello exited with status ${del.status ?? 'signal'}`, del.stderr);
+const purgeLine = lineOf(del.stdout, /Purging hello \(1\.0-r0\)/);
+if (!purgeLine) fail('apk del did not print "Purging hello (1.0-r0)"', del.stdout);
+console.error(`check-image: apk del -> ${purgeLine}`);
+if (fs.existsSync(scratchHello)) fail('apk del left /usr/bin/hello behind');
+if (fs.existsSync(path.join(scratchRoot, 'usr/share/hello/README'))) {
+	fail('apk del left /usr/share/hello/README behind');
+}
+const infoAfter = runGuest(scratchApk, ['apk', '--root', '/', 'info'], {
+	cwd: '/', env: apkEnv, root: scratchRoot, label: 'apk info after del',
+});
+if (infoAfter.status !== 0) {
+	fail(`apk info after del exited with status ${infoAfter.status ?? 'signal'}`, infoAfter.stderr);
+}
+if ((infoAfter.stdout || '').split('\n').map((line) => line.trim()).includes('hello')) {
+	fail('apk info still lists hello after apk del', infoAfter.stdout);
+}
+if (fs.readFileSync(installedDb, 'utf8').includes('P:hello')) {
+	fail('/lib/apk/db/installed still records P:hello after apk del');
+}
+console.error('check-image: apk del removed /usr/bin/hello and the db record');
+
 /* ---- summary ----------------------------------------------------------- */
 
 console.error(
 	`check-image: ${manifest.files.length} files, ${manifest.symlinks.length} symlinks, ` +
-		`${wasmModules.size} wasm modules, ${actual.length} applets`
+		`${wasmModules.size} wasm modules, ${actual.length} applets, ` +
+		`apk ${fs.statSync(apkFile).size} B, hello.apk ${fs.statSync(helloPkg).size} B`
 );
 console.error(
 	`check-image: build/wasm-alpine-image/image ` +

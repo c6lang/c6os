@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="data:,">
-<title>wasm-linux Alpine BusyBox TTY</title>
+<title>wasm-linux Alpine BusyBox + apk TTY</title>
 <link rel="stylesheet" href="./vendor/xterm/xterm.css">
 <style>
 	:root { color-scheme: dark; --bg:#0d1117; --panel:#161b22; --fg:#e6edf3;
@@ -40,11 +40,12 @@
 <script src="./vendor/xterm/xterm.js"></script>
 </head>
 <body>
-<h1>wasm-linux Alpine BusyBox in the browser (pure wasm)</h1>
+<h1>wasm-linux Alpine BusyBox + apk in the browser (pure wasm)</h1>
 <div class="sub">
 	<span id="banner">BOOT</span>
-	&nbsp; real BusyBox v1.38.0 ash from
-	<code>build/wasm-linux/sh-async.wasm</code> running under
+	&nbsp; real BusyBox v1.38.0 ash plus real apk-tools 2.14.13 (wasm32) from
+	<code>build/wasm-linux/sh-async.wasm</code> and
+	<code>build/wasm-apk/apk.wasm</code>, running under
 	<code>tools/wasm-linux/linux-host.mjs</code> inside a Worker &mdash;
 	no emulator, no remote terminal.
 </div>
@@ -64,14 +65,20 @@
 		terminal if it is not focused.
 	</p>
 	<p>
-		<code>help</code> (or <code>?</code>) shows the 23 BusyBox applets in this
-		minimal image, and <code>busybox --list</code> is the guest's own list.
-		<code>apk</code>, <code>vi</code>, <code>git</code>, <code>wget</code>,
-		<code>ps</code> and <code>top</code>
-		are not part of this wasm base image. <code>clear</code> clears the screen
-		locally. Local echo and the help text are page UI, not guest output.
+		<code>help</code> (or <code>?</code>) shows the 41 BusyBox applets plus
+		the separate <code>apk</code> binary, and <code>busybox --list</code>
+		(or <code>ls /bin; ls /usr/bin</code>) is the guest's own list.
+		<code>/usr/bin/apk</code> is real apk-tools 2.14.13 (wasm32) and
+		<code>/repo/wasm</code> is a local wasm-only package repository:
+		<code>apk add --allow-untrusted --repository /repo/wasm hello</code>,
+		then <code>hello</code>, <code>apk info</code>, <code>apk del hello</code>.
+		Official Alpine x86_64 packages are not usable here: there is no
+		network/TLS or signature chain, and x86 ELF cannot run in this wasm
+		guest. <code>git</code> and <code>wget</code> are also absent.
+		<code>clear</code> clears the screen locally. Local echo and the help
+		text are page UI, not guest output.
 	</p>
 </footer>
-<script type="module" src="./alpine-page.js?v=2"></script>
+<script type="module" src="./alpine-page.js?v=4"></script>
 </body>
 </html>
