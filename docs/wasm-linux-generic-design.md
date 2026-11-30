@@ -147,6 +147,13 @@ hello 级；拆成可判定的台阶，避免用“能 clone”冒充“能自�
   内存 VFS 不够，V1 起必须落**块设备/持久文件系统**并设配额。
 - `git` 本身依赖 zlib/openssl/libcurl/shell/脚本；先做最小
   `git clone`/`checkout` 子集或静态 git，不要把“装一个 git 包”当完成。
+  `tombl/distro` 的 git 2.55.0 配方（MIT 构建脚本，git 本身 GPL-2.0）已经
+  证明 wasm32-linux 静态 git 可行：zlib/curl/openssl 全静态，`NO_MMAP`、
+  `NO_REGEX`、`NO_POSIX_GOODIES`、`NO_OPENSSL`，把 `run-command.c` 的
+  fork 路径改成 `posix_spawn`，以及 `core.packedGitLimit` 约 1 GiB。
+  关键依赖：**HTTPS clone 仍会 spawn `git-remote-https` 子进程**，所以
+  V1 绕不开 clone/execve/wait4（或其等价宿主桥）；没有子进程模型时只能先
+  做 `git init/add/commit`，不能宣称 clone 完成。
 - 最终命令建议固定为（避免口径漂移）：
   ```
   uya-agent --tui
