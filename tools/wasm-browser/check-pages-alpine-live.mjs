@@ -192,6 +192,35 @@ async function checkLiveDeployment() {
   log('live document: HTTP ' + page.status + ', ' + page.body.length +
     ' bytes, <title>=' + JSON.stringify(title));
 
+  /*
+   * Check the page script version before asserting apk/repo entries.  GitHub
+   * Pages/CDN can keep serving the previous release for a while after deploy;
+   * an old image.json legitimately has no /usr/bin/apk, which must not be
+   * reported as a checker/code regression.  Only once assetVersion is the
+   * expected value do the apk/repo assertions mean anything.
+   */
+  const pageJsRes = await fetchLive(
+    new URL('alpine-page.js', PAGES_URL).href, 'alpine-page.js');
+  const pageJs = pageJsRes.body.toString('utf8');
+  const assetVersionMatch = /\bASSET_VERSION\s*=\s*['"]([^'"]+)['"]/
+    .exec(pageJs);
+  const assetVersion = assetVersionMatch && assetVersionMatch[1];
+  if (assetVersion !== EXPECTED_ASSET_VERSION) {
+    throw new Error('live alpine-page.js ASSET_VERSION=' +
+      JSON.stringify(assetVersion) + ', expected ' + EXPECTED_ASSET_VERSION +
+      '; the deployment/CDN may still be serving the previous release. ' +
+      'Wait for the Pages build to finish or hard-refresh, then retry; ' +
+      'this is not a code/checker assertion failure.');
+  }
+  if (!html.includes('alpine-page.js?v=' + assetVersion) ||
+      !pageJs.includes("'./tty-layout.mjs?v=" + assetVersion + "'") ||
+      !pageJs.includes("workerUrl: 'alpine-worker.bundle.js?v=' + ASSET_VERSION")) {
+    throw new Error('live page/tty-layout/Worker cache versions disagree at v=' +
+      assetVersion);
+  }
+  log('live page script: ASSET_VERSION=' + assetVersion +
+    ' (index + tty-layout import + Worker URL all v=' + assetVersion + ')');
+
   const manifestRes = await fetchLive(
     new URL('image.json', PAGES_URL).href, 'image.json');
   let manifest;
@@ -297,29 +326,11 @@ async function checkLiveDeployment() {
   log('live repo: /repo/wasm index ' + repoIndexRes.body.length +
     ' B, hello-1.0-r0.apk ' + repoPackageRes.body.length + ' B (wasm payload)');
 
-  const pageJsRes = await fetchLive(
-    new URL('alpine-page.js', PAGES_URL).href, 'alpine-page.js');
-  const pageJs = pageJsRes.body.toString('utf8');
-  const assetVersionMatch = /\bASSET_VERSION\s*=\s*['"]([^'"]+)['"]/
-    .exec(pageJs);
-  const assetVersion = assetVersionMatch && assetVersionMatch[1];
-  if (assetVersion !== EXPECTED_ASSET_VERSION) {
-    throw new Error('live alpine-page.js ASSET_VERSION=' +
-      JSON.stringify(assetVersion) + ', expected ' + EXPECTED_ASSET_VERSION);
-  }
-  if (!html.includes('alpine-page.js?v=' + assetVersion) ||
-      !pageJs.includes("'./tty-layout.mjs?v=" + assetVersion + "'") ||
-      !pageJs.includes("workerUrl: 'alpine-worker.bundle.js?v=' + ASSET_VERSION")) {
-    throw new Error('live page/tty-layout/Worker cache versions disagree at v=' +
-      assetVersion);
-  }
   if (!pageJs.includes('/repo/wasm') ||
       !/apk-tools 2\.14\.13/.test(pageJs) ||
       !/Official Alpine x86_64 packages are NOT usable/.test(pageJs)) {
     throw new Error('live help does not describe the wasm apk repo and x86 limits');
   }
-  log('live page script: ASSET_VERSION=' + assetVersion +
-    ' (index + tty-layout import + Worker URL all v=' + assetVersion + ')');
 
   const bundleRes = await fetchLive(
     new URL('alpine-worker.bundle.js', PAGES_URL).href,
@@ -1245,7 +1256,7 @@ async function main() {
     const helpX86Line = findLine(
       helpScreen, /Official Alpine x86_64 packages are NOT usable/).slice(-1)[0] || '';
     const helpMissingLine = findLine(
-      helpScreen, /Not in this image:.*\bgit\b.*\bwget\b/).slice(-1)[0] || '';
+      helpScreen, /Not in this (?:wasm )?image:.*\bgit\b.*\bwget\b/).slice(-1)[0] || '';
     if (!helpApkLine || !helpRepoLine || !helpX86Line) {
       throw new Error('local help does not explain apk, /repo/wasm and x86 limits: ' +
         JSON.stringify(tailLines(helpScreen, 30)));
@@ -1469,8 +1480,9 @@ async function main() {
       cdp,
       'apk del hello\r',
       apkDelMark,
-      (text) => linesOf(text).some((line) => APK_PURGE_RE.test(line)),
-      'apk del "Purging hello (1.0-r0)"'
+      (text) => linesOf(text).some((line) => APK_PURGE_RE.test(line)) &&
+        /OK:\s+\d+\s+MiB in 0 packages/.test(text),
+      'apk del "Purging hello (1.0-r0)" plus "OK: ... in 0 packages"'
     );
     const apkDelFresh = freshText(apkDelProbe, apkDelMark);
     if (!/OK:\s+\d+\s+MiB in 0 packages/.test(apkDelFresh)) {
