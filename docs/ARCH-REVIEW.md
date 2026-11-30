@@ -15967,3 +15967,25 @@ ppTask 可稳定运行（sub-44）、但 rcGetSched 附着的最后一步**必�
 TX-done 中断**——c6LOS 缺该中断的完整向量/上下文地基，需多周 RTOS 重构。
 所有软件单变量路径（寄存器合成、消息合成、泵、过滤器、PHY、双核、内核
 补丁）全部穷尽否证。这是需要独立立项的系统工程的明确结论。
+
+### §3128-§3132 第287轮 sub-50：FCS/PLCP 物理层假设否证
+
+验证"FCS/PLCP 错误致 AP 静默丢弃"假设（最后一个未试物理层细节）：
+- GDB live dump @0x3fce0d00 AUTH 30B + tail `5b e5 ef be`；
+  CRC32(30B)=0x1E40F502≠tail ⇒ 非软件 FCS。
+- 反汇编 `hal_mac_tx_set_ppdu`/`mac_tx_set_plcp1`：硬件 FCS、
+  rate=0(1M 长前导)、sig_len=24+6=30 正确；desc word0=0
+  （无 FCS-append 位，硬件自动加）——PLCP/FCS 配置正确。
+- 真板无 ACK 短帧/assoc/GOT_IP，`rst:0xc=0`。
+
+⇒ FCS/PLCP 假设否证，不应再作为方向。所有物理层细节（速率/功率/
+PLCP/FCS/信道/MAC/过滤器）均对齐或已否证。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38、
+`cone0=126 tx=9 rst:c=0 scan1=17`、git 干净。
+
+### §3133 第287轮最终状态（诚实收敛）
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+根因链完全闭合：软件层、PHY 参数层、物理层帧结构（FCS/PLCP）全部穷尽
+对齐/否证；唯一剩余障碍是 rcGetSched 附着必须真实硬件 TX-done 中断
+（sub-49 决定性），需 windowed-ABI RTOS 中断地基重构（多周工程）。
