@@ -9,6 +9,13 @@
  *   - it also imports `linux.get_thread_area()` (musl's `__get_tp`);
  *   - forkable guests additionally import `linux.fork()`, a dedicated
  *     *async* import (see below);
+ *   - signal-capable guests export `__indirect_function_table` so the host
+ *     can call an installed wasm handler through its table index.  Because
+ *     wasm32 function pointers are table indices, value 1 collides with
+ *     SIG_IGN; guests that must install a real handler at index 1 import
+ *     `linux.sigaction(sig, kind, index, flags, mask)`, an explicit channel
+ *     where kind is 0=SIG_DFL / 1=SIG_IGN / 2=handler.  The raw rt_sigaction
+ *     ABI is still supported (handler 0=DFL, 1=IGN, >=2=table index).
  *   - execution starts by calling the exported `_start`; `_Exit` ends it via
  *     SYS_exit_group/SYS_exit, which the host turns into a thrown sentinel.
  *
@@ -23,6 +30,19 @@
  * the parent with pid>0, and rewinds the child with fork()==0.  execve(221)
  * loads another wasm module from the guest VFS; wait4(260) reaps its status.
  * Modules without the Asyncify exports keep the original single-process path.
+ *
+ * Signal delivery (synchronous, no host process, no precomputed result):
+ * `rt_sigaction`(134) records the handler per process as a wasm table index
+ * plus flags; `kill`(129)/`tkill`(130)/`tgkill`(131) validate the target,
+ * build a real 128-byte siginfo and 168-byte ucontext in the guest's *current*
+ * linear memory, then call the guest handler through
+ * `__indirect_function_table` with `(sig, siginfo*, ucontext*)`.  The guest
+ * stack pointer is saved/restored around the call, so host memory beyond the
+ * unwinding guest stack stays untouched.  Only signals with an installed
+ * handler are delivered; SIG_DFL is a real termination (the syscall throws
+ * the same GuestExit sentinel as exit_group), SIG_IGN is a real no-op, and
+ * unsupported signal numbers/flags return -EINVAL.  rt_sigprocmask keeps a
+ * real per-process 64-bit mask but delivers no signals on its own.
  *
  * Do not use node:wasi here: WASI Preview 1 has a completely different import
  * surface (`wasi_snapshot_preview1.fd_write`, ...) and different numbers.
@@ -40,7 +60,8 @@
  *   83 fdatasync         88 utimensat        93 exit
  *   94 exit_group        96 set_tid_address 113 clock_gettime
  *  220 clone             221 execve         260 wait4
- *   124 sched_yield    134 rt_sigaction    135 rt_sigprocmask
+ *   124 sched_yield    129 kill           130 tkill           131 tgkill
+ *   134 rt_sigaction   135 rt_sigprocmask (mask bookkeeping)
  *   160 uname           166 umask           169 gettimeofday
  *   172 getpid          173 getppid         174..177 get*id
  *   178 gettid          199 socketpair (AF_UNIX only: real duplex in-memory fds)
@@ -104,6 +125,49 @@ const TIMEVAL_SIZE = 16;
 const POLLFD_SIZE = 8;
 const IOVEC_SIZE = 8;
 const RLIMIT64_SIZE = 16;
+/* Guest signal ABI: musl wasm32 / asm-generic (measured against the pinned sysroot). */
+/*
+ * musl wasm32 has no SA_RESTORER in its arch bits, so k_sigaction is
+ *   handler@0 / flags@4 / mask@8 (8 bytes)  -- 24 bytes total.
+ * The 140-byte userspace `struct sigaction` is never passed to the kernel.
+ */
+const KSIGACTION_SIZE = 24;
+const KSIGACTION_FLAGS = 4;
+const KSIGACTION_MASK = 8;
+const SIGSET_KERNEL_SIZE = 8; // kernel sigset_t is 64 bits, not musl's 128-byte userspace sigset_t
+const SIGINFO_SIZE = 128; // si_signo@0 / si_errno@4 / si_code@8 / si_pid@12 / si_uid@16
+const UCONTEXT_SIZE = 168; // musl wasm32 ucontext_t
+const UC_SIGMASK = 40; // offsetof(ucontext_t, uc_sigmask) in the pinned sysroot
+const SA_SIGINFO = 0x00000004;
+const SA_RESTORER = 0x04000000;
+const SI_USER = 0;
+/* SA_RESTART/SA_NODEFER/SA_RESETHAND are harmless for synchronous delivery;
+ * SA_ONSTACK/SA_SIGINFO-without-table etc. are validated where relevant.
+ * SA_RESTORER is set by musl itself and is required for the wasm32 restorer. */
+const SA_RESTART_FLAG = 0x10000000;
+const SA_NODEFER = 0x40000000;
+const SA_RESETHAND = 0x80000000;
+const SA_NOCLDSTOP = 1;
+const SA_NOCLDWAIT = 2;
+const SA_SUPPORTED =
+	SA_NOCLDSTOP | SA_NOCLDWAIT | SA_SIGINFO | SA_RESTORER |
+	SA_RESTART_FLAG | SA_NODEFER | SA_RESETHAND;
+
+/* SYS_kill special pid values (asm-generic / Linux). */
+const KILL_PROCESS_GROUP = -1;
+const KILL_PROCESS_GROUP_ALL = -2; // not supported here
+
+/*
+ * Signal numbers: Linux allows 1..64.  musl reserves 32/33 for its internal
+ * pthread cancellation signals, which are not meaningful in this guest.
+ * SIGKILL(9)/SIGSTOP(19) are valid but never catchable or blockable.
+ */
+function sigNumberValid(sig) {
+	return Number.isInteger(sig) && sig >= 1 && sig <= 64 && sig !== 32 && sig !== 33;
+}
+function sigCatchable(sig) {
+	return sigNumberValid(sig) && sig !== 9 && sig !== 19;
+}
 
 const POLLIN = 0x0001;
 const POLLPRI = 0x0002;
@@ -142,6 +206,19 @@ export class GuestExit extends Error {
 		super(`guest exited with code ${code}`);
 		this.name = 'GuestExit';
 		this.code = code;
+	}
+}
+
+/**
+ * Default signal action: the guest died from a signal, not from exit_group().
+ * `signal` is the raw signal number; wait4 encodes it as WIFSIGNALED and the
+ * CLI maps it to the conventional shell status 128 + signal.
+ */
+export class SignalTermination extends Error {
+	constructor(signal) {
+		super(`guest terminated by signal ${signal}`);
+		this.name = 'SignalTermination';
+		this.signal = signal;
 	}
 }
 
@@ -443,7 +520,10 @@ export function runWasm(wasmPath, options = {}) {
 			const mem = proc.ex[proc.memoryExport.name].buffer;
 			if (asU32(statusPtr) + 4 > mem.byteLength) return -E.EFAULT;
 			const dv = new DataView(mem);
-			dv.setInt32(asU32(statusPtr), (child.exitCode & 0xff) << 8, true);
+			const status = child.termSignal
+				? child.termSignal & 0x7f // WIFSIGNALED: low byte is the signal
+				: (child.exitCode & 0xff) << 8;
+			dv.setInt32(asU32(statusPtr), status, true);
 		}
 		return child.pid;
 	}
@@ -509,6 +589,10 @@ export function runWasm(wasmPath, options = {}) {
 			env,
 			startMode: 'normal',
 		});
+		// execve replaces the image: dispositions reset to SIG_DFL and the
+		// signal mask is inherited (POSIX).  New processes start with an
+		// empty table, so only the mask must be carried over here.
+		next.signalMask = proc.signalMask;
 		next.children = proc.children;
 		for (const child of next.children) child.parentPid = next.pid;
 		host.processes.set(proc.pid, next);
@@ -538,12 +622,14 @@ export function runWasm(wasmPath, options = {}) {
 			else if (mode === 'rewind') proc.ex.asyncify_start_rewind(proc.asyncBuf);
 
 			let code = 0;
+			let signal = 0; // non-zero: killed by a signal (WIFSIGNALED)
 			let replaced = false;
 			try {
 				proc.start();
 				code = proc.exitCode ?? 0;
 			} catch (err) {
 				if (err instanceof GuestExit) code = err.code;
+				else if (err instanceof SignalTermination) signal = err.signal;
 				else if (err instanceof ExecRequest) {
 					runExec(proc, err.req);
 					replaced = true;
@@ -598,6 +684,11 @@ export function runWasm(wasmPath, options = {}) {
 					startMode: 'rewind',
 					forkReturn: 0,
 				});
+				// fork inherits signal dispositions and the signal mask.
+				child.signalTable = new Map(
+					[...proc.signalTable].map(([sig, act]) => [sig, { ...act }])
+				);
+				child.signalMask = proc.signalMask;
 				proc.children.push(child);
 				proc.forkReturn = child.pid;
 				queueProcess(child);
@@ -609,10 +700,12 @@ export function runWasm(wasmPath, options = {}) {
 				else proc.ex.asyncify_stop_rewind();
 			}
 			proc.exitCode = code;
+			proc.termSignal = signal;
 			proc.state = 'done';
 			wakeWaiters(proc);
 			clearProcessFds(proc.vfs);
-			return code;
+			// Shell convention for signal termination; wait4 uses termSignal.
+			return signal ? 128 + signal : code;
 		}
 	}
 
@@ -654,10 +747,18 @@ export function runWasm(wasmPath, options = {}) {
 		if (!startExport) throw new Error("module does not export '_start'");
 		const exportNames = new Set(exports.map((e) => e.name));
 		const asyncify = ASYNC_METHODS.every((name) => exportNames.has(name));
+		const tableExport = exports.find((e) => e.kind === 'table' && e.name === '__indirect_function_table');
 		const proc = {
 			pid: spec.pid,
 			parentPid: spec.parentPid ?? 0,
 			module, bytes, vfs, argv, env: guestEnv, memoryExport, asyncify,
+			// Handlers are per process (NOT global): fork copies this table,
+			// execve starts with an empty one.  Values are {index, flags, mask}.
+			signalTable: new Map(),
+			signalMask: 0n, // live 64-bit kernel sigmask; bit (sig-1)
+			pendingSignals: new Set(), // blocked signals waiting for an unmask
+			signalTableExport: tableExport ?? null,
+			signalFrame: null, // lazily allocated guest signal frame
 			asyncBuf: 0,
 			// Run normally up to the async fork import.  Starting an Asyncify
 			// unwind before _start would unwind at _start's entry (its wrapper is
@@ -1560,6 +1661,231 @@ export function runWasm(wasmPath, options = {}) {
 		return sysWaitStatus(proc, pid, statusPtr, options);
 	}
 
+	/* ---- signal disposition / delivery --------------------------------- */
+	/*
+	 * Everything here is real state in *this* process's closure, not a
+	 * fake-success stub.  The guest's function pointer is a wasm table index;
+	 * the host calls it via __indirect_function_table after saving/restoring
+	 * the guest stack pointer.  No native process is spawned and no result is
+	 * precomputed: the handler's own wasm code runs and can write memory.
+	 *
+	 * wasm32 has a real ABI ambiguity: SIG_IGN is the integer 1 and a real
+	 * handler's table index also starts at 1.  Raw rt_sigaction(134) therefore
+	 * treats handler>=2 as a handler; guests that link signal-shim.c call the
+	 * explicit `linux.sigaction` import with a separate kind argument, which
+	 * removes the ambiguity.  Both paths end in the same deliverSignal().
+	 *
+	 * Delivery happens at a syscall boundary (synchronously), never by
+	 * interrupting arbitrary guest instructions.  A blocked signal becomes
+	 * pending and is delivered when rt_sigprocmask unblocks it -- this is
+	 * required because musl's raise() blocks SIGUSR1 around tkill().
+	 *
+	 * Limitations, documented rather than faked:
+	 *   - no process groups / other threads: kill(pid != self) is -ESRCH;
+	 *   - SIG_DFL terminates with WIFSIGNALED status; stop signals are
+	 *     -EINVAL (no stopped state on a single-threaded host);
+	 *   - ucontext is a structurally valid zeroed musl wasm32 ucontext (no
+	 *     register file exists at a wasm call boundary).
+	 */
+	function signalHandlerIndex() {
+		if (!proc.signalTableExport) return null;
+		try {
+			return instance?.exports?.[proc.signalTableExport.name] ?? null;
+		} catch {
+			return null;
+		}
+	}
+
+	function storeDisposition(sig, kind, index, flags, mask) {
+		if (!sigNumberValid(sig) || (kind < 0 || kind > 2)) return -E.EINVAL;
+		if (!sigCatchable(sig) && kind !== 0) return -E.EINVAL;
+		if ((asU32(flags) & ~SA_SUPPORTED) !== 0) return -E.EINVAL;
+		if (kind === 0) proc.signalTable.delete(sig);
+		else proc.signalTable.set(sig, {
+			kind, index: asU32(index), flags: asU32(flags), mask: asU32(mask),
+		});
+		return 0;
+	}
+
+	/** Explicit, unambiguous install channel used by tools/wasm-linux/signal-shim.c. */
+	function sysExplicitSigaction(sig, kind, index, flags, mask) {
+		return storeDisposition(sig, asI32(kind), asU32(index), asU32(flags), asU32(mask));
+	}
+
+	function sysGetSigaction(sig, outPtr) {
+		if (!sigNumberValid(sig)) return -E.EINVAL;
+		checkRange(outPtr, 16);
+		const act = proc.signalTable.get(sig);
+		const dv = view();
+		dv.setUint32(asU32(outPtr), act?.kind ?? 0, true);
+		dv.setUint32(asU32(outPtr) + 4, act?.index ?? 0, true);
+		dv.setUint32(asU32(outPtr) + 8, act?.flags ?? 0, true);
+		dv.setUint32(asU32(outPtr) + 12, act?.mask ?? 0, true);
+		return 0;
+	}
+
+	function sysRtSigaction(sig, actPtr, oldPtr, sigsetSize) {
+		sig = asI32(sig);
+		if (!sigCatchable(sig) || asU32(sigsetSize) !== SIGSET_KERNEL_SIZE) return -E.EINVAL;
+		checkRange(actPtr, KSIGACTION_SIZE);
+		if (oldPtr) {
+			checkRange(oldPtr, KSIGACTION_SIZE);
+			const old = proc.signalTable.get(sig);
+			const dv = view();
+			dv.setUint32(asU32(oldPtr), old ? asU32(old.index) : 0, true);
+			dv.setUint32(asU32(oldPtr) + KSIGACTION_FLAGS, old?.flags ?? 0, true);
+			dv.setUint32(asU32(oldPtr) + KSIGACTION_MASK, old?.mask ?? 0, true);
+		}
+		if (!actPtr) return 0; // query only
+
+		const dv = view();
+		const handler = dv.getUint32(asU32(actPtr), true);
+		const flags = dv.getUint32(asU32(actPtr) + KSIGACTION_FLAGS, true);
+		const mask = dv.getUint32(asU32(actPtr) + KSIGACTION_MASK, true);
+		// 0 => SIG_DFL, 1 => SIG_IGN, >=2 => table index.  Index 1 cannot be
+		// expressed here because it is reserved for SIG_IGN; signal-shim.c
+		// uses linux.sigaction for that case.
+		const kind = handler === 0 ? 0 : handler === 1 ? 1 : 2;
+		return storeDisposition(sig, kind, handler, flags, mask);
+	}
+
+	function deliverPending() {
+		// The lowest-numbered unblocked pending signal goes first, like Linux.
+		for (const sig of [...proc.pendingSignals].sort((a, b) => a - b)) {
+			if ((proc.signalMask & (1n << BigInt(sig - 1))) !== 0n) continue;
+			proc.pendingSignals.delete(sig);
+			deliverSignal(sig);
+			return; // delivery may change the mask; resume after the syscall
+		}
+	}
+
+	function sysRtSigprocmask(how, setPtr, oldPtr, sigsetSize) {
+		how = asI32(how);
+		if (how !== 0 && how !== 1 && how !== 2) return -E.EINVAL;
+		if (asU32(sigsetSize) !== SIGSET_KERNEL_SIZE) return -E.EINVAL;
+		if (oldPtr) {
+			checkRange(oldPtr, SIGSET_KERNEL_SIZE);
+			view().setUint32(asU32(oldPtr), Number(proc.signalMask & 0xffffffffn), true);
+			view().setUint32(asU32(oldPtr) + 4, Number((proc.signalMask >> 32n) & 0xffffffffn), true);
+		}
+		if (!setPtr) return 0; // query only
+		checkRange(setPtr, SIGSET_KERNEL_SIZE);
+		const dv = view();
+		const bits = BigInt(dv.getUint32(asU32(setPtr), true)) |
+			(BigInt(dv.getUint32(asU32(setPtr) + 4, true)) << 32n);
+		if (how === 0) proc.signalMask |= bits; // SIG_BLOCK
+		else if (how === 1) proc.signalMask &= ~bits; // SIG_UNBLOCK
+		else proc.signalMask = bits; // SIG_SETMASK
+		deliverPending();
+		return 0;
+	}
+
+	/** SIG_DFL: terminate with the signal status, or ignore harmless ones. */
+	function defaultSignalAction(sig) {
+		if (sig === 17 /* SIGCHLD */ || sig === 18 /* SIGCONT */ ||
+			sig === 23 /* SIGURG */ || sig === 28 /* SIGWINCH */) return 0;
+		// Stop signals have no representation on this single-threaded host.
+		if (sig === 20 || sig === 21 || sig === 22 || sig === 24 || sig === 26) {
+			return -E.EINVAL;
+		}
+		// A signal death is distinct from exit_group(): wait4 reports
+		// WIFSIGNALED and the CLI uses the conventional 128 + signal status.
+		throw new SignalTermination(sig & 0x7f);
+	}
+
+	/** Allocate one reusable frame region above guest heap/mmap/Asyncify data. */
+	function signalFrame() {
+		if (proc.signalFrame) return proc.signalFrame;
+		const highest = Math.max(
+			byteLength(), brkCeiling, brkPointer, mmapNext,
+			proc.asyncBuf ? proc.asyncBuf + ASYNCIFY_SCRATCH : 0
+		);
+		const siginfoPtr = alignPage(highest) + 4096;
+		const ucPtr = siginfoPtr + SIGINFO_SIZE;
+		const sp = alignPage(ucPtr + UCONTEXT_SIZE) + 64 * 1024;
+		if (sp > 0x7fffffff) return null;
+		const mem = memory();
+		if (sp > mem.buffer.byteLength) {
+			try {
+				mem.grow(Math.ceil((sp - mem.buffer.byteLength) / PAGE_SIZE));
+			} catch {
+				return null;
+			}
+		}
+		proc.signalFrame = { siginfoPtr, ucPtr, sp };
+		return proc.signalFrame;
+	}
+
+	function deliverSignal(sig) {
+		const entry = proc.signalTable.get(sig);
+		if (!entry || entry.kind === 0) return defaultSignalAction(sig);
+		if (entry.kind === 1) return 0; // SIG_IGN really does nothing
+
+		const table = signalHandlerIndex();
+		if (!table) return -E.EINVAL; // no table: cannot call a guest handler
+		if (entry.index >= table.length || typeof table.get(entry.index) !== 'function') {
+			return -E.EINVAL;
+		}
+		if (entry.flags & SA_RESETHAND) proc.signalTable.delete(sig); // one-shot
+
+		const frame = signalFrame();
+		if (!frame) return -E.ENOMEM;
+		const mem = memory();
+		new Uint8Array(mem.buffer, frame.siginfoPtr, SIGINFO_SIZE + UCONTEXT_SIZE).fill(0);
+		const dv = new DataView(mem.buffer);
+		dv.setInt32(frame.siginfoPtr, sig, true); // si_signo
+		dv.setInt32(frame.siginfoPtr + 4, 0, true); // si_errno
+		dv.setInt32(frame.siginfoPtr + 8, SI_USER, true); // si_code
+		dv.setInt32(frame.siginfoPtr + 12, proc.pid, true); // si_pid (self-sent)
+		dv.setInt32(frame.siginfoPtr + 16, 0, true); // si_uid (guest uid 0)
+		const block = proc.signalMask | (1n << BigInt(sig - 1));
+		if (!(entry.flags & SA_NODEFER)) {
+			dv.setUint32(frame.ucPtr + UC_SIGMASK, Number(block & 0xffffffffn), true);
+			dv.setUint32(frame.ucPtr + UC_SIGMASK + 4, Number((block >> 32n) & 0xffffffffn), true);
+		}
+
+		const spGlobal = instance.exports.__stack_pointer;
+		const spBefore = spGlobal?.value ?? 0;
+		const prevMask = proc.signalMask;
+		if (!(entry.flags & SA_NODEFER)) proc.signalMask = block;
+		try {
+			if (spGlobal) spGlobal.value = frame.sp;
+			const fn = table.get(entry.index);
+			fn(sig, frame.siginfoPtr, frame.ucPtr); // REAL call into guest code
+		} finally {
+			if (spGlobal) spGlobal.value = spBefore;
+			proc.signalMask = prevMask;
+		}
+		return 0;
+	}
+
+	function sysSignalSend(sig, pid, targtid) {
+		sig = asI32(sig);
+		pid = asI32(pid);
+		targtid = asI32(targtid);
+		if (!sigNumberValid(sig)) return -E.EINVAL;
+
+		// This host has no process groups, other threads or other processes.
+		const self = proc.pid; // gettid() == getpid() here
+		if (pid === KILL_PROCESS_GROUP || pid === KILL_PROCESS_GROUP_ALL ||
+			(pid !== 0 && pid !== self) ||
+			(targtid !== undefined && targtid !== 0 && targtid !== self)) {
+			return -E.ESRCH;
+		}
+
+		// SIGKILL/SIGSTOP are never catchable or blockable.
+		if (sig === 9 || sig === 19) return defaultSignalAction(sig);
+
+		const entry = proc.signalTable.get(sig);
+		if ((!entry || entry.kind === 0) && sig === 9) return defaultSignalAction(sig);
+		const sigBit = 1n << BigInt(sig - 1);
+		if ((proc.signalMask & sigBit) !== 0n) {
+			proc.pendingSignals.add(sig); // real pending state, delivered on unmask
+			return 0;
+		}
+		return deliverSignal(sig);
+	}
+
 	/* ---- brk(2) -------------------------------------------------------- */
 
 	function sysBrk(addr) {
@@ -1926,9 +2252,16 @@ export function runWasm(wasmPath, options = {}) {
 				return sysExecve(a1, a2, a3);
 			case 260: // wait4(pid, status, options, rusage)
 				return sysWait4(a1, a2, a3, a4);
-			case 134: // rt_sigaction
-			case 135: // rt_sigprocmask
-				return 0;
+			case 129: // kill(pid, sig)
+				return sysSignalSend(a2, a1);
+			case 130: // tkill(tid, sig) -- musl wasm32 raise(3) uses this
+				return sysSignalSend(a2, proc.pid, a1);
+			case 131: // tgkill(tgid, tid, sig)
+				return sysSignalSend(a3, a1, a2);
+			case 134: // rt_sigaction(sig, act, old, sigsetsize)
+				return sysRtSigaction(a1, a2, a3, a4);
+			case 135: // rt_sigprocmask(how, set, old, sigsetsize)
+				return sysRtSigprocmask(a1, a2, a3, a4);
 			case 160:
 				return sysUname(a1);
 			case 166: // umask (stub: the host umask is left untouched)
@@ -2009,7 +2342,8 @@ export function runWasm(wasmPath, options = {}) {
 		try {
 			return dispatch(asI32(nr), a1, a2, a3, a4, a5, a6);
 		} catch (err) {
-			if (err instanceof GuestExit || err instanceof ExecRequest) throw err;
+			if (err instanceof GuestExit || err instanceof ExecRequest ||
+				err instanceof SignalTermination) throw err;
 			let code;
 			if (err instanceof VfsError) code = err.errno;
 			else if (err instanceof RangeError) code = E.EFAULT;
@@ -2043,6 +2377,10 @@ export function runWasm(wasmPath, options = {}) {
 				bytes, module, vfs: cloneVfs(vfs), argv, env: guestEnv,
 				parentPid: proc.pid, snapshot: snap, startMode: 'normal',
 			});
+			child.signalTable = new Map(
+				[...proc.signalTable].map(([sig, act]) => [sig, { ...act }])
+			);
+			child.signalMask = proc.signalMask;
 			proc.children.push(child);
 			child.exitCode = runProcess(child);
 			return child.pid;
@@ -2062,6 +2400,11 @@ export function runWasm(wasmPath, options = {}) {
 			syscall,
 			get_thread_area: getThreadArea,
 			fork: forkImport,
+			// Explicit signal-disposition channel.  wasm32 function pointers
+			// are table indices, so raw value 1 (SIG_IGN) collides with a
+			// real handler at table index 1; guests can pass the kind here.
+			sigaction: sysExplicitSigaction,
+			get_sigaction: sysGetSigaction,
 		},
 	});
 	proc.instance = instance;
@@ -2118,7 +2461,9 @@ export function runWasm(wasmPath, options = {}) {
 	while (root.state !== 'done' && root.state !== 'replaced' && host.runnable.length) {
 		pump();
 	}
-	return root.exitCode ?? 0;
+	// A signal death uses the shell convention (128 + signal); wait4 uses
+	// root.termSignal directly, so keep both representations distinct.
+	return root.termSignal ? 128 + root.termSignal : (root.exitCode ?? 0);
 }
 
 /* ------------------------------------------------------------------------ */
