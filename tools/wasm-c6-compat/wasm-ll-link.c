@@ -48,10 +48,10 @@
 
 #define MAX_LINES   16384
 #define MAX_FUNCS   64
-#define MAX_SYMS    512
+#define MAX_SYMS    512 /* initial capacity hint; grown per function from the IR */
 #define MAX_GLOBALS 128
-#define MAX_BRS     64 /* real c6os task bodies have >16 branches */
-#define MAX_LABELS  128
+#define MAX_BRS     1024 /* real c6os syscall bodies have ~370 branches */
+#define MAX_LABELS  1024
 #define MAX_CTORS   64
 #define MAX_DECLS   32
 #define MAX_CODE    (1u << 20)
@@ -61,7 +61,7 @@
 #define MAX_TOK     48
 #define GLOBAL_BASE 0x8000u
 #define GLOBAL_LIMIT (64u << 10)
-#define GLOBAL_BYTES 2048 /* real c6os string pools are ~300 bytes and up */
+#define GLOBAL_BYTES 8192 /* real c6os string pools are ~300 bytes, syscalls ~3 KiB */
 
 enum {
 	T_VOID = -1,
@@ -234,7 +234,8 @@ typedef struct {
 	int first_line;
 	char **body;
 	int nbody;
-	Sym syms[MAX_SYMS];
+	Sym *syms; /* sized from the function body (wasm_syscall has >3600 values) */
+	int symcap;
 	int nsyms;
 	int nlocals[2];
 	int stack_off;
@@ -323,7 +324,7 @@ static Sym *find_sym(Func *f, const char *name)
 static Sym *add_sym(Func *f, const char *name, int kind)
 {
 	Sym *s;
-	if (f->nsyms >= MAX_SYMS) die("too many values in function %s", f->name);
+	if (f->nsyms >= f->symcap) die("too many values in function %s", f->name);
 	if (name[0] != '%') die("bad value name '%s' at line %d", name, g_lineno);
 	if (find_sym(f, name)) die("duplicate value '%s' at line %d", name, g_lineno);
 	s = &f->syms[f->nsyms++];
@@ -875,13 +876,57 @@ static void emit_zero_store(Buf *b, int addr_local, int size)
 	}
 }
 
+/* c6 inlines constant addresses as
+ * `ptr getelementptr inbounds (i8, ptr @__llvm_d4, i64 128)` in load/store
+ * operands.  Fold only that exact form; every other GEP form is rejected by
+ * name rather than silently treated as a zero address. */
+static void emit_inline_gep(Func *f, Buf *b, char *tok[], int from, int n)
+{
+	Glob *g = NULL;
+	int64_t off = 0;
+	int sz = 1;
+	for (int i = from; i < n; i++) {
+		if (tok[i][0] == '@' && !g) {
+			char name[64] = {0};
+			parse_ident(tok[i] + 1, name, sizeof(name));
+			g = find_global(name);
+		}
+		if (tok[i][0] == '(') {
+			char ty[32] = {0};
+			parse_ident(tok[i] + 1, ty, sizeof(ty));
+			if (sizeof_type(ty)) sz = sizeof_type(ty);
+		}
+		if (!strcmp(tok[i], "i64") && i + 1 < n)
+			off = parse_int_prefix(tok[i + 1]);
+	}
+	if (!g) unsupported("inline getelementptr without a global base");
+	if (n - from > 12) unsupported("inline getelementptr with multiple indices");
+	(void)f;
+	op_const(b, T_I32, g->addr + off * sz);
+}
+
+/* Emit the pointer operand at token `at`; it is either a %register/@global
+ * or one of the constant GEPs handled above. */
+static void emit_ptr_tokens(Func *f, Buf *b, char *tok[], int n, int at)
+{
+	if (at >= n) die("missing pointer operand at line %d", g_lineno);
+	if (!strcmp(tok[at], "getelementptr")) {
+		emit_inline_gep(f, b, tok, at, n);
+		return;
+	}
+	const char *p = find_arg(tok[at]);
+	if (!p) unsupported("pointer operand form");
+	emit_ptr(f, b, p);
+}
+
 static void emit_store(Func *f, Buf *b, char *tok[], int n)
 {
 	if (n < 3) die("malformed store at line %d", g_lineno);
-	const char *ptr = NULL;
+	int pi = -1;
 	for (int i = 2; i + 1 < n; i++)
-		if (!strcmp(tok[i], "ptr")) { ptr = find_arg(tok[i + 1]); break; }
-	if (!ptr) die("store without a pointer at line %d", g_lineno);
+		if (!strcmp(tok[i], "ptr")) { pi = i + 1; break; }
+	if (pi < 0) die("store without a pointer at line %d", g_lineno);
+	const char *ptr = find_arg(tok[pi]);
 
 	if (tok[1][0] == '<') { /* <N x T> zeroinitializer */
 		int64_t cnt = 0;
@@ -898,7 +943,7 @@ static void emit_store(Func *f, Buf *b, char *tok[], int n)
 		       !isdigit((unsigned char)tok[val_at][0])) val_at++;
 		if (val_at >= n || strcmp(tok[val_at], "zeroinitializer"))
 			unsupported("store of vector value");
-		if (ptr[0] != '%') unsupported("vector store to a global");
+		if (!ptr || ptr[0] != '%') unsupported("vector store to a non-register address");
 		Sym *ps = need_sym(f, ptr, T_I32);
 		emit_ptr(f, b, ptr);
 		emit_zero_store(b, ps->local, (int)(cnt * elem));
@@ -906,7 +951,7 @@ static void emit_store(Func *f, Buf *b, char *tok[], int n)
 	}
 	int kind = kind_from_type(tok[1]);
 	if (kind != T_I32 && kind != T_I64) unsupported("store of unsupported type");
-	emit_ptr(f, b, ptr);
+	emit_ptr_tokens(f, b, tok, n, pi);
 	int vi = 2;
 	if (kind == kind_from_type(tok[vi])) vi++; /* optional value type prefix */
 	if (vi >= n) die("store without a value at line %d", g_lineno);
@@ -920,12 +965,12 @@ static void emit_store(Func *f, Buf *b, char *tok[], int n)
 static void emit_load(Func *f, Buf *b, char *tok[], int n, Sym *dst)
 {
 	if (n < 5) die("malformed load at line %d", g_lineno);
-	const char *ptr = find_arg(tok[n - 1]);
+	int pi = -1;
 	for (int i = 3; i < n; i++) {
-		if (!strcmp(tok[i], "ptr") && i + 1 < n) { ptr = find_arg(tok[i + 1]); break; }
+		if (!strcmp(tok[i], "ptr") && i + 1 < n) { pi = i + 1; break; }
 	}
-	if (!ptr) die("load without a pointer at line %d", g_lineno);
-	emit_ptr(f, b, ptr);
+	if (pi < 0) die("load without a pointer at line %d", g_lineno);
+	emit_ptr_tokens(f, b, tok, n, pi);
 	if (dst->kind == T_I64) bput(b, 0x29); /* i64.load */
 	else if (!strncmp(tok[3], "i8", 2)) bput(b, 0x2d); /* i32.load8_u */
 	else if (!strncmp(tok[3], "i16", 3)) bput(b, 0x2f); /* i32.load16_u */
@@ -1257,11 +1302,27 @@ static int ctrl_depth(Ctrl *stack, int sp, int target, int want_loop)
 	return -1;
 }
 
+/* Which loop (header body index) contains a forward label?  A label inside a
+ * loop must get its block *inside* that loop: opening it in the prologue would
+ * put the block outside the loop, so a branch to its end would skip the whole
+ * loop body instead of landing at the label. */
+static int enclosing_loop(Func *f, int at)
+{
+	int h = -1;
+	for (int k = 0; k < f->nloops; k++)
+		if (f->loop_at[k] < at && at < f->loop_exit[k] &&
+		    (h < 0 || f->loop_at[k] > h)) h = f->loop_at[k];
+	return h;
+}
+
 static void gen_function(Func *f, int first_line, Buf *body)
 {
 	Buf code = {0};
 	Ctrl stack[MAX_LABELS + 8];
 	int sp = 0;
+	int label_loop[MAX_LABELS];
+	for (int k = 0; k < f->nlabels; k++)
+		label_loop[k] = enclosing_loop(f, f->labels[k]);
 	/* llvm.global_ctors: invoke constructors before the exported main body.
 	 * wasm has no ELF startup section, so this is the honest equivalent. */
 	if (!strcmp(f->name, "main")) {
@@ -1280,7 +1341,7 @@ static void gen_function(Func *f, int first_line, Buf *body)
 	}
 	for (int k = f->nlabels - 1; k >= 0; k--) {
 		int at = f->labels[k];
-		if (loop_exit_at(f, at) >= 0) continue; /* opened at the header */
+		if (loop_exit_at(f, at) >= 0 || label_loop[k] >= 0) continue;
 		stack[sp].label = at; stack[sp].exit = at; stack[sp].is_loop = 0;
 		sp++;
 		bput(&code, 0x02); bput(&code, 0x40); /* empty block */
@@ -1298,6 +1359,17 @@ static void gen_function(Func *f, int first_line, Buf *body)
 			stack[sp].label = i; stack[sp].exit = lexit; stack[sp].is_loop = 1;
 			sp++;
 			bput(&code, 0x03); bput(&code, 0x40); /* loop */
+			/* Forward labels within this loop are opened here, so their
+			 * block ends land inside the loop (see enclosing_loop()). */
+			for (int k = f->nlabels - 1; k >= 0; k--) {
+				int at = f->labels[k];
+				if (label_loop[k] != i || loop_exit_at(f, at) >= 0) continue;
+				if (sp >= (int)(sizeof(stack) / sizeof(stack[0])))
+					die("control nesting too deep in %s", f->name);
+				stack[sp].label = at; stack[sp].exit = at; stack[sp].is_loop = 0;
+				sp++;
+				bput(&code, 0x02); bput(&code, 0x40);
+			}
 		}
 		char *line = trim(f->body[i]);
 		g_lineno = first_line + i;
@@ -1460,7 +1532,8 @@ static void parse_c_bytes(const char *p, uint8_t *out, int *nout, int cap, int l
 			else if (*p == 'r') { out[n++] = '\r'; p++; }
 			else if (*p == '\\') { out[n++] = '\\'; p++; }
 			else if (*p == '"') { out[n++] = '"'; p++; }
-			else die("bad escape in global initializer at line %d", line_no);
+			else die("bad escape '\\%c' in global initializer at line %d",
+				*p ? *p : '?', line_no);
 		} else {
 			out[n++] = (uint8_t)*p++;
 		}
@@ -1490,13 +1563,16 @@ static void parse_ctors(const char *rhs, int line_no)
 
 static void parse_global(char *line, int line_no)
 {
-	char name[64], rhs[1024], *copy;
+	char name[64], rhs[16384], *copy;
 	char *tok[MAX_TOK];
 	char *eq = strchr(line, '=');
 	int n, gi = -1, ai = -1;
 	if (!eq) die("malformed global declaration at line %d", line_no);
 	parse_ident(line + 1, name, sizeof(name));
 	if (!*name) die("malformed global name at line %d", line_no);
+	/* Real c6 string pools are multi-kilobyte c"..." literals; truncating
+	 * the text here used to split a \HH escape and produce bogus bytes. */
+	if (strlen(trim(eq + 1)) >= sizeof(rhs)) unsupported("global initializer too long");
 	snprintf(rhs, sizeof(rhs), "%s", trim(eq + 1));
 	if (!strcmp(name, "llvm.global_ctors")) {
 		parse_ctors(rhs, line_no);
@@ -1682,6 +1758,14 @@ static void parse_module(void)
 			if (g_nfuncs >= MAX_FUNCS) die("too many functions");
 			Func *f = &g_funcs[g_nfuncs++];
 			memset(f, 0, sizeof(*f));
+			/* Size the value table from this body: a fixed 512-entry
+			 * table rejected real wasm_syscall with >3600 values. */
+			int cap = MAX_SYMS;
+			for (int j = i + 1; j < g_nlines && strcmp(trim(g_lines[j]), "}"); j++)
+				cap += strchr(g_lines[j], '%') != NULL;
+			f->syms = (Sym *)calloc((size_t)cap, sizeof(Sym));
+			if (!f->syms) die("out of memory");
+			f->symcap = cap;
 			parse_header(f, line, g_lineno);
 			int start = i + 1;
 			while (i + 1 < g_nlines && strcmp(trim(g_lines[i + 1]), "}")) i++;

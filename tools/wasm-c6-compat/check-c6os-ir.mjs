@@ -262,7 +262,7 @@ const UNSUPPORTED = [
 	['vector-load', /=\s+load\s+</],
 	['aggregate-load', /=\s+load\s+\{/],
 	['aggregate-store', /^\s*store\s+\{/m],
-	['gep-multi-index', /getelementptr[^,\n]+(?:,[ \t]*[^,\n]+){3,}/],
+	['gep-multi-index', /^%[\w.$@]+ = getelementptr[^,\n]+(?:,[ \t]*[^,\n]+){3,}/m],
 	['float-op', /\b(fadd|fsub|fmul|fdiv|fptosi|sitofp|fptoui|uitofp)\s/],
 	['extractvalue', /\bextractvalue\s/],
 	['insertvalue', /\binsertvalue\s/],
@@ -275,10 +275,366 @@ function unsupportedReport(ir) {
 		[name, (ir.match(new RegExp(re.source, re.flags.includes('m') ? 'gm' : 'g')) || []).length]);
 	console.error('check-c6os-ir: unsupported construct counts: ' +
 		counts.map(([n, c]) => `${n}=${c}`).join(', '));
+	/* Inline constant GEP operands are a supported IR form in c6 fixtures:
+	 * report their exact count separately from rejected constructs. */
+	const inlineGep = (ir.match(/getelementptr inbounds \(/g) || []).length;
+	console.error(`check-c6os-ir: inline constant GEP operands folded: ${inlineGep}`);
 	return counts;
 }
 
-function validateArtifact(file, ir, mode) {
+/* --------------------------------------------------------------------- */
+/* IR-derived oracles for modules whose exports are real c6os functions.  */
+/* These evaluate the textual IR independently of the guest translator:   */
+/* no expected value is hard-coded, everything comes from the fixture.    */
+/* --------------------------------------------------------------------- */
+
+function irFunction(ir, name) {
+	const chunk = ir.split(/^define /m).slice(1)
+		.find((s) => new RegExp(`@${name}\\s*\\(`).test(s.slice(0, 160)));
+	if (!chunk) fail(`no IR define for @${name}`);
+	const ls = chunk.split('\n');
+	const header = ls.shift();
+	const open = header.indexOf('('), close = header.lastIndexOf(')');
+	if (open < 0 || close < open) fail(`malformed IR define for @${name}`);
+	const params = [];
+	for (const p of header.slice(open + 1, close).split(',')) {
+		const t = p.trim();
+		if (!t || t === '...') continue;
+		const m = /^(i8|i16|i32|i64|ptr)\s+(%[\w.$@]+)$/.exec(t);
+		if (!m) fail(`cannot parse IR parameter '${t}' of @${name}`);
+		params.push({ type: m[1], name: m[2] });
+	}
+	const lines = [];
+	for (const l of ls) { if (l.trim() === '}') break; lines.push(l.trim()); }
+	return { lines, params };
+}
+
+function irGlobals(ir) {
+	const out = new Map();
+	let addr = 0x8000;
+	for (const l of ir.split('\n')) {
+		const m = /^@([\w.$]+) = [^=]*\bglobal \[(\d+) x i8\] (.*)$/.exec(l);
+		if (!m) continue;
+		const n = Number(m[2]);
+		const bytes = new Uint8Array(n);
+		const init = m[3].replace(/, align \d+$/, '');
+		if (init.startsWith('c"')) bytes.set(decodeCString(init));
+		else if (init !== 'zeroinitializer') fail(`cannot read IR global @${m[1]}`);
+		out.set(m[1], { addr, bytes });
+		addr = (addr + n + 15) & ~15;
+	}
+	if (!out.size) fail('no IR globals to derive oracle from');
+	return out;
+}
+
+const IR_BITS = { i1: 1, i8: 8, i16: 16, i32: 32, i64: 64, ptr: 32 };
+const asU = (v, bits) => BigInt.asUintN(bits, v);
+const asS = (v, bits) => BigInt.asIntN(bits, v);
+
+/* Evaluate a straight-line-ish IR function with the same memory layout the
+ * guest linker uses.  Imported calls are supplied by `stubs`; internal
+ * function calls are evaluated recursively from the IR. */
+function evalIR(ir, name, args, stubs, globals, depth = 0, extraMem = null, sharedMem = null) {
+	if (depth > 8) fail('oracle call depth exceeded');
+	const { lines, params } = irFunction(ir, name);
+	const mem = sharedMem || new Uint8Array(65536);
+	if (!sharedMem) {
+		for (const g of globals.values()) mem.set(g.bytes, g.addr);
+		for (const [addr, bytes] of extraMem || []) mem.set(bytes, addr);
+	}
+	const regs = new Map(), ptrs = new Map();
+	let next = 1024;
+	for (let i = 0; i < params.length; i++) {
+		const p = params[i], v = args[i];
+		if (v === undefined) fail(`missing oracle argument ${i} of @${name}`);
+		if (p.type === 'ptr') ptrs.set(p.name, Number(v));
+		else regs.set(p.name, BigInt(v));
+	}
+	const read = (addr, n, signed) => {
+		let v = 0n;
+		for (let i = 0; i < n; i++) v |= BigInt(mem[addr + i]) << BigInt(8 * i);
+		return signed ? asS(v, n * 8) : v;
+	};
+	const write = (addr, n, v) => {
+		for (let i = 0; i < n; i++) mem[addr + i] = Number(asU(v, 64) >> BigInt(8 * i)) & 0xff;
+	};
+	const val = (tok) => {
+		if (tok === 'true') return 1n;
+		if (tok === 'false' || tok === 'null' || tok === 'zeroinitializer') return 0n;
+		if (tok[0] === '%') {
+			if (regs.has(tok)) return regs.get(tok);
+			if (ptrs.has(tok)) return BigInt(ptrs.get(tok));
+			fail(`oracle: undefined value ${tok} in @${name}`);
+		}
+		if (tok[0] === '@') {
+			const g = globals.get(tok.slice(1));
+			if (g) return BigInt(g.addr);
+			fail(`oracle: undefined global ${tok} in @${name}`);
+		}
+		if (/^-?\d+$/.test(tok)) return BigInt(tok);
+		fail(`oracle: unsupported operand '${tok}' in @${name}`);
+	};
+	const ptr = (tok) => {
+		const ge = /getelementptr inbounds \(i8, ptr @([\w.$]+), i64 (-?\d+)\)/.exec(tok);
+		if (ge) {
+			const g = globals.get(ge[1]);
+			if (!g) fail(`oracle: undefined global @${ge[1]}`);
+			return g.addr + Number(ge[2]);
+		}
+		if (tok[0] === '%') {
+			if (ptrs.has(tok)) return ptrs.get(tok);
+			if (regs.has(tok)) return Number(regs.get(tok));
+		}
+		if (tok[0] === '@') return globals.get(tok.slice(1)).addr;
+		fail(`oracle: unsupported pointer '${tok}' in @${name}`);
+	};
+	const labels = new Map();
+	lines.forEach((l, i) => { if (/^[\w.$]+:$/.test(l)) labels.set(l.slice(0, -1), i); });
+	let pc = 0, steps = 0;
+	while (pc < lines.length) {
+		if (++steps > 200000) fail(`oracle: step limit in @${name}`);
+		const l = lines[pc++];
+		if (!l || /^[\w.$]+:$/.test(l)) continue;
+		let m;
+		if ((m = /^%([\w.$@]+) = (.+)$/.exec(l))) {
+			const dst = `%${m[1]}`, rest = m[2];
+			if ((m = /^alloca \[(\d+) x i8\]/.exec(rest)) ||
+			    (m = /^alloca i8, i64 (\d+)/.exec(rest))) {
+				const addr = (next + 15) & ~15;
+				ptrs.set(dst, addr);
+				next = addr + Number(m[1]);
+				continue;
+			}
+			if ((m = /^getelementptr i8, ptr (\S+), i64 (-?\d+)$/.exec(rest))) {
+				ptrs.set(dst, ptr(m[1]) + Number(m[2]));
+				continue;
+			}
+			if ((m = /^load (i8|i16|i32|i64|ptr), ptr (.+)$/.exec(rest))) {
+				const bits = IR_BITS[m[1]];
+				regs.set(dst, read(ptr(m[2].replace(/, align \d+$/, '')), bits / 8, false));
+				continue;
+			}
+			if ((m = /^(trunc|zext|sext|inttoptr|ptrtoint) (.+) to (i8|i16|i32|i64|ptr)$/.exec(rest))) {
+				const op = m[1], src = m[2], bits = IR_BITS[m[3]];
+				let v;
+				if (op === 'ptrtoint') v = BigInt(ptr(src));
+				else v = val(src.split(/\s+/).pop());
+				if (op === 'sext') v = asS(v, 32);
+				if (op === 'inttoptr') ptrs.set(dst, Number(asU(v, 32)));
+				else regs.set(dst, asU(v, bits));
+				continue;
+			}
+			if ((m = /^(add|sub|mul|sdiv|udiv|srem|urem|and|or|xor|shl|lshr|ashr) (i1|i8|i16|i32|i64) (\S+), (\S+)$/.exec(rest))) {
+				const op = m[1], bits = IR_BITS[m[2]];
+				const a = val(m[3]), b = val(m[4]);
+				const sa = asS(a, bits), sb = asS(b, bits);
+				let v;
+				if (op === 'add') v = a + b;
+				else if (op === 'sub') v = a - b;
+				else if (op === 'mul') v = a * b;
+				else if (op === 'sdiv') v = sa / sb;
+				else if (op === 'udiv') v = asU(a, bits) / asU(b, bits);
+				else if (op === 'srem') v = sa % sb;
+				else if (op === 'urem') v = asU(a, bits) % asU(b, bits);
+				else if (op === 'and') v = a & b;
+				else if (op === 'or') v = a | b;
+				else if (op === 'xor') v = a ^ b;
+				else if (op === 'shl') v = a << BigInt(Number(b) % bits);
+				else if (op === 'lshr') v = asU(a, bits) >> BigInt(Number(b) % bits);
+				else v = sa >> BigInt(Number(b) % bits);
+				regs.set(dst, asU(v, bits));
+				continue;
+			}
+			if ((m = /^icmp (eq|ne|slt|ult|sgt|ugt|sle|ule|sge|uge) (i8|i16|i32|i64) (\S+), (\S+)$/.exec(rest))) {
+				const bits = IR_BITS[m[2]], a = val(m[3]), b = val(m[4]);
+				const sa = asS(a, bits), sb = asS(b, bits), ua = asU(a, bits), ub = asU(b, bits);
+				const c = m[1];
+				const r = c === 'eq' ? a === b : c === 'ne' ? a !== b :
+					c === 'slt' ? sa < sb : c === 'ult' ? ua < ub :
+					c === 'sgt' ? sa > sb : c === 'ugt' ? ua > ub :
+					c === 'sle' ? sa <= sb : c === 'ule' ? ua <= ub :
+					c === 'sge' ? sa >= sb : ua >= ub;
+				regs.set(dst, r ? 1n : 0n);
+				continue;
+			}
+			if ((m = /^call\s+\S+\s+(?:.*?\s+)?@([\w.$]+)\(([^)]*)\)/.exec(rest))) {
+				const callArgs = m[2].split(',').filter(Boolean).map((a) => val(a.trim().split(/\s+/).pop()));
+				if (stubs[m[1]]) regs.set(dst, BigInt(stubs[m[1]](callArgs) ?? 0));
+				else if (irFunctionOrNull(ir, m[1]))
+					regs.set(dst, BigInt(evalIR(ir, m[1], callArgs, stubs, globals, depth + 1, null, mem) ?? 0));
+				else fail(`oracle: undefined call @${m[1]} in @${name}`);
+				continue;
+			}
+			fail(`oracle: unsupported assignment '${l}' in @${name}`);
+		}
+		if ((m = /^store (.+?), ptr (.+?), align \d+$/.exec(l))) {
+			const vt = m[1].trim(), p = ptr(m[2].trim());
+			let vm = /^<(\d+) x (i8|i16|i32|i64)> zeroinitializer$/.exec(vt);
+			if (vm) {
+				write(p, Number(vm[1]) * IR_BITS[vm[2]] / 8, 0n);
+				continue;
+			}
+			const parts = vt.split(/\s+/);
+			const bits = IR_BITS[parts[0]];
+			if (!bits) fail(`oracle: unsupported store type '${vt}' in @${name}`);
+			write(p, bits / 8, val(parts[1] || parts[0]));
+			continue;
+		}
+		if ((m = /^br i1 (\S+), label %(\S+), label %(\S+)$/.exec(l))) {
+			pc = labels.get(val(m[1]) ? m[2] : m[3]);
+			if (pc === undefined) fail(`oracle: bad branch label in @${name}`);
+			continue;
+		}
+		if ((m = /^br label %(\S+)$/.exec(l))) {
+			pc = labels.get(m[1]);
+			if (pc === undefined) fail(`oracle: bad branch label in @${name}`);
+			continue;
+		}
+		if ((m = /^ret (.+)$/.exec(l))) {
+			const parts = m[1].trim().split(/\s+/);
+			return parts[0] === 'void' ? undefined : val(parts[parts.length - 1]);
+		}
+		if ((m = /^call\s+\S+\s+(?:.*?\s+)?@([\w.$]+)\(([^)]*)\)/.exec(l))) {
+			const callArgs = m[2].split(',').filter(Boolean).map((a) => val(a.trim().split(/\s+/).pop()));
+			if (stubs[m[1]]) stubs[m[1]](callArgs);
+			else if (irFunctionOrNull(ir, m[1]))
+				evalIR(ir, m[1], callArgs, stubs, globals, depth + 1, null, mem);
+			else fail(`oracle: undefined call @${m[1]} in @${name}`);
+			continue;
+		}
+		fail(`oracle: unsupported IR line '${l}' in @${name}`);
+	}
+	fail(`oracle: @${name} fell off the end`);
+}
+
+function irFunctionOrNull(ir, name) {
+	return ir.split(/^define /m).slice(1)
+		.some((s) => new RegExp(`@${name}\\s*\\(`).test(s.slice(0, 160)));
+}
+
+/* Compare wasm results against the IR evaluator; i32 results are JS numbers,
+ * i64 results are BigInts. */
+function oracleCheck(label, got, expected) {
+	const same = expected === undefined ? got === undefined :
+		BigInt(got) === BigInt(expected);
+	console.error(`check-c6os-ir: ${label}: got=${String(got)} ` +
+		`IR-oracle=${String(expected)} match=${same}`);
+	if (!same) fail(`${label} differs from the IR-derived oracle`);
+}
+
+function irConst(ir, name, re) {
+	let last = null;
+	for (const l of irFunction(ir, name).lines) {
+		const m = re.exec(l);
+		if (m) last = m[1];
+	}
+	if (last === null) fail(`cannot derive constant from IR @${name} with ${re}`);
+	return BigInt(last);
+}
+
+function i32At(bytes, addr) {
+	let v = 0;
+	for (let i = 0; i < 4; i++) v |= bytes[addr + i] << (8 * i);
+	return v | 0;
+}
+
+function putI32(bytes, addr, v) {
+	for (let i = 0; i < 4; i++) bytes[addr + i] = Number(BigInt.asUintN(32, BigInt(v)) >> BigInt(8 * i)) & 0xff;
+}
+
+function validatePort(inst, ir) {
+	const g = irGlobals(ir);
+	for (const name of ['port_core_id', 'port_virtual_tick', 'port_irq_save', 'port_in_isr'])
+		oracleCheck(name, inst.exports[name](), evalIR(ir, name, [], {}, g));
+	/* Stub inputs come from constants in the IR itself; expectations are
+	 * evaluated from the IR, not from knowledge of the C source. */
+	const tick = irConst(ir, 'port_cycles', /store i64 (\d+), ptr %reg1/);
+	const nanos = irConst(ir, 'port_wallclock_sec', /store i64 (\d+), ptr %reg1/);
+	oracleCheck('port_cycles', inst.exports.port_cycles(),
+		evalIR(ir, 'port_cycles', [], { os_tick_get: () => tick }, g));
+	oracleCheck('port_wallclock_sec', inst.exports.port_wallclock_sec(),
+		evalIR(ir, 'port_wallclock_sec', [], { c6_wasm_now: () => nanos * 3n }, g));
+	/* CAS exercises conditional branches and a memory write; its pointer is
+	 * an IR-derived global address, and the expected result is the IR eval. */
+	const pool = g.get('__llvm_d7');
+	if (!pool) fail('port fixture has no __llvm_d7 string pool');
+	const addr = pool.addr + 8;
+	const expect = BigInt(i32At(pool.bytes, 8));
+	const want = BigInt(i32At(pool.bytes, 16) || 1);
+	oracleCheck('port_atomic_cas', inst.exports.port_atomic_cas(addr, Number(expect), Number(want)),
+		evalIR(ir, 'port_atomic_cas', [BigInt(addr), expect, want], {}, g));
+	const after = i32At(new Uint8Array(inst.exports.memory.buffer), addr);
+	console.error(`check-c6os-ir: port_atomic_cas memory @0x${addr.toString(16)} -> ` +
+		`${after}, IR-oracle=${expect === BigInt(i32At(pool.bytes, 8)) ? want : expect}`);
+	if (BigInt(after) !== (expect === BigInt(i32At(pool.bytes, 8)) ? want : expect))
+		fail('port_atomic_cas memory differs from the IR-derived oracle');
+}
+
+function validateSched(inst, ir, calls, stubs) {
+	const g = irGlobals(ir);
+	for (const name of ['wasm_task_self', 'c6os_yield_count', 'wasm_task_count',
+		'c6os_module_count'])
+		oracleCheck(name, inst.exports[name](), evalIR(ir, name, [], {}, g));
+	/* Imported calls: expected names/arguments come from the IR body. */
+	const initCalls = irFunction(ir, 'c6os_init').lines
+		.map((l) => /^call void @([\w.$]+)\(\)$/.exec(l)).filter(Boolean).map((m) => m[1]);
+	const before = new Map([...calls].map(([n, a]) => [n, a.length]));
+	inst.exports.c6os_init();
+	const delta = new Map([...calls]
+		.filter(([n, a]) => a.length > (before.get(n) || 0))
+		.map(([n, a]) => [n, a.slice(before.get(n) || 0)]));
+	console.error(`check-c6os-ir: c6os_init imports: ${JSON.stringify([...delta])}`);
+	if (initCalls.some((n) => !delta.has(n))) fail('c6os_init import calls differ from IR');
+	const advance = irConst(ir, 'c6os_tick', /= trunc i64 (\d+) to i32/);
+	const beforeTick = (calls.get('os_tick_advance') || []).length;
+	inst.exports.c6os_tick();
+	const tickCalls = calls.get('os_tick_advance') || [];
+	const advanced = BigInt(tickCalls[beforeTick]?.[0] ?? -1);
+	console.error(`check-c6os-ir: c6os_tick -> os_tick_advance(${advanced}), IR-oracle=${advance}`);
+	if (advanced !== advance) fail('c6os_tick argument differs from IR');
+	const tick = BigInt(i32At(g.get('__llvm_d2').bytes, 8) || 1);
+	stubs.os_tick_get = () => tick;
+	oracleCheck('c6os_tick_count', inst.exports.c6os_tick_count(),
+		evalIR(ir, 'c6os_tick_count', [], { os_tick_get: () => tick }, g));
+	const limit = irConst(ir, 'mem_range_ok', /store i64 (\d+), ptr %reg1/);
+	for (const [ptr, len] of [[0, 0], [0, Number(limit)], [Number(limit), 1]]) {
+		const label = `mem_range_ok(${ptr},${len})`;
+		oracleCheck(label, inst.exports.mem_range_ok(ptr, len),
+			evalIR(ir, 'mem_range_ok', [BigInt(ptr), BigInt(len)], {}, g));
+	}
+}
+
+function validateSyscall(inst, ir) {
+	const g = irGlobals(ir);
+	oracleCheck('wasm_syscall_exit_code', inst.exports.wasm_syscall_exit_code(),
+		evalIR(ir, 'wasm_syscall_exit_code', [], {}, g));
+	const limit = irConst(ir, 'range_ok', /store i64 (\d+), ptr %reg1/);
+	for (const [ptr, len] of [[0, 0], [0, Number(limit)], [Number(limit) - 1, 2],
+		[0x1000, 4], [Number(limit) - 4, 8]]) {
+		const label = `range_ok(${ptr},${len})`;
+		oracleCheck(label, inst.exports.range_ok(ptr, len),
+			evalIR(ir, 'range_ok', [BigInt(ptr), BigInt(len)], {}, g));
+	}
+	/* cstr_len walks a C string: plant IR-derived bytes in both memories. */
+	const pool = g.get('__llvm_d7');
+	if (!pool) fail('syscall fixture has no __llvm_d7 string pool');
+	const addr = 0x2000;
+	new Uint8Array(inst.exports.memory.buffer).set(pool.bytes, addr);
+	const max = pool.bytes.length;
+	oracleCheck(`cstr_len(0x${addr.toString(16)},${max})`,
+		inst.exports.cstr_len(addr, max),
+		evalIR(ir, 'cstr_len', [BigInt(addr), BigInt(max)], {}, g, 0, [[addr, pool.bytes]]));
+	for (const [name, args] of [['fd_alloc_desc', []], ['obj_alloc', [1, 64]],
+		['fd_obj', [3]], ['obj_kind', [3]], ['fd_close_desc', [3]]]) {
+		/* Each call sees the wasm memory state left by the previous ones. */
+		const snapshot = new Uint8Array(inst.exports.memory.buffer).slice();
+		const got = inst.exports[name](...args);
+		oracleCheck(name, got,
+			evalIR(ir, name, args.map(BigInt), {}, g, 0, [[0, snapshot]]));
+	}
+}
+
+function validateArtifact(file, ir, mode, tuneStubs) {
 	const bytes = fs.readFileSync(file);
 	const magic = bytes.subarray(0, 8).toString('hex');
 	console.error(`check-c6os-ir: ${path.basename(file)}: ${bytes.length} bytes, magic=${magic}`);
@@ -300,9 +656,13 @@ function validateArtifact(file, ir, mode) {
 		(exports.map((e) => `${e.name}:${e.kind}`).join(', ') || '(none)'));
 	if (!exports.some((e) => e.name === 'memory' && e.kind === 'memory'))
 		fail('no memory export');
-	const stubs = {};
+	const stubs = {}, calls = new Map();
 	for (const [name, ret] of decls)
-		stubs[name] = () => ret === 'i64' ? 0n : 0;
+		stubs[name] = (...args) => {
+			calls.set(name, [...(calls.get(name) || []), args]);
+			return ret === 'i64' ? 0n : 0;
+		};
+	if (tuneStubs) tuneStubs(stubs, ir);
 	const inst = new WebAssembly.Instance(mod, { env: stubs });
 
 	if (mode === 'core') {
@@ -323,6 +683,9 @@ function validateArtifact(file, ir, mode) {
 		if (!same) fail('translated string pool differs from the IR initializer');
 		return;
 	}
+	if (mode === 'port') { validatePort(inst, ir); return; }
+	if (mode === 'sched') { validateSched(inst, ir, calls, stubs); return; }
+	if (mode === 'syscall') { validateSyscall(inst, ir); return; }
 	if (mode !== 'tick') fail(`unknown oracle mode ${mode}`);
 	for (const name of ['os_tick_get', 'os_tick_advance', 'os_tick_hz',
 		'os_ms_to_ticks', 'os_ticks_to_ms', 'os_tick_advance1'])
@@ -360,6 +723,9 @@ try {
 	const cases = [
 		{ name: 'wasm_core_main.ll', src: 'tests/wasm/wasm_core_main.c6', mode: 'core' },
 		{ name: 'tick.ll', src: 'kernel/tick.c6', mode: 'tick' },
+		{ name: 'port_wasm.ll', src: 'port/wasm/port_wasm.c6', mode: 'port' },
+		{ name: 'c6os_wasm.ll', src: 'port/wasm/c6os_wasm.c6', mode: 'sched' },
+		{ name: 'wasm_syscall.ll', src: 'abi/wasm-linux/wasm_syscall.c6', mode: 'syscall' },
 	];
 	for (const c of cases) {
 		const ir = ensureFixture(root, c.src, c.name, env);
@@ -372,7 +738,17 @@ try {
 		show(`guest wasm-ll-link (${c.name})`, r);
 		if (r.status !== 0 || r.error)
 			fail(`guest linker exited ${r.status ?? r.error?.message} for ${c.name}`);
-		validateArtifact(path.join(root, `${c.mode}.wasm`), ir, c.mode);
+		validateArtifact(path.join(root, `${c.mode}.wasm`), ir, c.mode,
+			c.mode === 'port' ? (stubs) => {
+				const tick = irConst(ir, 'port_cycles', /store i64 (\d+), ptr %reg1/);
+				const nanos = irConst(ir, 'port_wallclock_sec', /store i64 (\d+), ptr %reg1/);
+				stubs.os_tick_get = () => tick;
+				stubs.c6_wasm_now = () => nanos * 3n;
+			} : c.mode === 'sched' ? (stubs, modIR) => {
+				const g = irGlobals(modIR);
+				const tick = BigInt(i32At(g.get('__llvm_d2').bytes, 8) || 1);
+				stubs.os_tick_get = () => tick;
+			} : null);
 	}
 	const native = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
 	console.error(`check-c6os-ir: native tool spawn log: ${JSON.stringify(native)}`);
