@@ -148,3 +148,17 @@ LMAC/PHY↔空口（PPDU 是否辐射、AP 为何不 ACK），需 SDR 空口证�
 **环境注记（与本次改动无关，并发会话所致）**：`/home/winger/c6/tcc/c6`
 symlink 被切到 0.6.7、`build/wifi/c6os.bin/.elf` 被清理；板上仍运行
 健康基线（cone0=126/tx=9/rst:c=0/apfound=1）、git 干净。未追查、未重建。
+
+## 第4轮取证（sub-66）：TX 描述符发射参数静态清单
+
+纯静态分析（编译器缺失、未烧板、未改码）：
+- TX 描述符字段布局：rate 在 lmac+12，qidx 在 st+4；PLCP 寄存器
+  `base-q*0x4C`（0x600342F8/2FC/310/314/318），TXQ enable 在
+  `0x60033D08-q*8` bit30/31。
+- IDF AUTH 期望：rate=0x00(1M_L)、PLCP SIGNAL=0x0B<<6、LENGTH=30、
+  HT bit25=0、有效功率 20dBm(0x50)。早期 desc+12=6 是体长误当速率，已纠正。
+- **源码级唯一差异**：c6 端口 `S3_SET_TXPOWER`（BASE_CDEFS 默认启用）
+  显式调 `esp_wifi_set_max_tx_power(80)`，IDF 靠默认——有效值相同、调用
+  路径不同，列环境恢复后优先复核项。速率/天线无差异。
+- 产物 `/tmp/p4-txdesc-checklist.md`（166 行，14 项 GDB 只读对比清单）。
+- 限制：c6 ELF 被并发会话清理，无法反汇编 c6 侧。
