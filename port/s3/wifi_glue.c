@@ -5602,6 +5602,141 @@ static int osi_is_from_isr(void)
 static int osi_is_from_isr(void) { return 0; }
 #endif
 
+/* ============================================================================
+ * §2910 ★★★★★ **AP 列表的"直接读字段"取证（不经库的 printf 变参）。**
+ *
+ * 真板日志里 `[v4]wifi|Send scan done event: status=1070431868,
+ * apnum=1070363968` 这两个值换算成十六进制正好是 `0x3fcd7e7c` /
+ * `0x3fcc7540` —— **都是内部 SRAM 的指针**，而同一段日志里
+ * `perform scan: chan<1680156704,1931812905>` 这类值每次都**一模一样**。
+ * 这只能是"库的 printf 变参在跨 ABI 桥上传错位"（读到栈上的残值），
+ * 不能用来判断 apnum 到底是多少。
+ *
+ * 所以这里换一条**完全不经过库 printf** 的路：库的 `osi_event_post(base,id,data,...)`
+ * 在扫描结束时会以 `id == 1`（`WIFI_EVENT_SCAN_DONE`）回调，`data` 指向
+ * `wifi_event_sta_scan_done_t`：
+ *     +0 u32 status        +4 u8 number(AP 个数)     +5 u8 scan_id
+ * `number` 就是**库自己算出来的 AP 数**。直接读它，再对照库内部计数
+ * `scannum` 与 BSS 链表头 `g_ic+0x130`，三者一比就能定性：
+ *   · number>0 而链头=0  ⇒ 扫到了、但表被 "clear scan ap list" 提前清掉；
+ *   · number=0 且链头=0  ⇒ RX 帧根本没进到库的扫描处理（回到任务②）；
+ *   · 链头!=0            ⇒ 表是好的，问题在 connect 侧消费。
+ *
+ * IRAM 零成本：本函数在 `.flash.text`，`osi_event_post` 里只多一条 call8。
+ * ========================================================================== */
+u32 g_s3_sd_n   = 0u;            /* 收到过多少个 scan-done 事件 */
+u32 g_s3_sd_st  = 0xFFFFFFFFu;   /* 事件里的 status 字段 */
+u32 g_s3_sd_num = 0xFFFFFFFFu;   /* 事件里的 number 字段 = 库算出的 AP 数 */
+u32 g_s3_seed_n = 0u;            /* 补种次数 */
+u32 g_s3_pump_n = 0u;            /* s3_pump_events 被调次数（判定 pp_post 是否真的在跑） */
+
+/* §2911 ★★★ 业务探针：一次打全"AP 列表 + RX 链路"的硬证据。
+ * 只读内存 + 我们的 printf（`s3_ets_printf`，不经过库的变参桥）。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_ap_probe_print(void)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern unsigned short scannum;
+    extern unsigned char g_ic[];
+    extern volatile u32 g_s3_pprx;
+    extern volatile u32 g_s3_diag[];
+    extern volatile u32 g_s3_ring[32][4];
+    extern volatile u32 g_s3_rxa[6];
+    u32 head = *(volatile u32 *)(void *)(g_ic + 0x130u);
+    u32 tail = *(volatile u32 *)(void *)(g_ic + 0x134u);
+    u32 gate = (u32)*(volatile u8 *)(void *)(g_ic + 0x1E9u);
+
+    s3_ets_printf("[ap] sd=%u/%u sn=%u h=%x t=%x g=%u pprx=%u d29=%u pump=%u\n",
+                  (u32)g_s3_sd_st, (u32)g_s3_sd_num,
+                  (u32)scannum, head, tail, gate,
+                  (u32)g_s3_pprx, (u32)g_s3_diag[29], (u32)g_s3_pump_n);
+    /* §2913 ★★★★ **把 RX 缓冲前 16 字节解码成 type/subtype/BSSID。**
+     * `g_s3_ring` 是 `s3_rx_rearm` 从**硬件描述符的原始缓冲**抄下来的
+     * 前 24 字节（最多 8 帧）。任务②要判定它到底是不是 beacon/probe-resp：
+     *   fc  = b[0] | b[1]<<8 → type=(fc>>2)&3, subtype=(fc>>4)&0xF
+     *         beacon=0x0080(ty=0,sub=8) / probe-resp=0x0050(ty=0,sub=5)
+     *   hit = 目标 BSSID(dc:d8:7c:5a:7a:46) 在前 24 字节里的**偏移**；
+     *         0xFFFFFFFF = 整段里根本没有这个 BSSID。
+     * beacon 里 BSSID 固定在头 +16，所以命中偏移就直接给出"头从第几字节开始"
+     *（= hit-16），这也顺便解释了为什么 `b[0] != 0x80` 时仍可能收到过信标。 */
+    {
+        static const unsigned char tb[6] = {
+            0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46
+        };
+        volatile unsigned char *b = (volatile unsigned char *)(void *)g_s3_ring;
+        u32 k, hit = 0xFFFFFFFFu, fc, ty, sub;
+        fc  = (u32)b[0] | ((u32)b[1] << 8);
+        ty  = (fc >> 2) & 3u;
+        sub = (fc >> 4) & 0xFu;
+        for (k = 0u; k + 6u <= 24u; k++) {
+            u32 j;
+            for (j = 0u; j < 6u; j++) {
+                if (b[k + j] != tb[j]) { break; }
+            }
+            if (j == 6u && hit == 0xFFFFFFFFu) { hit = k; }
+        }
+        s3_ets_printf("[aph] w=%08x %08x %08x ty=%u sub=%u hit=%x dl=%u rx=%u\n",
+                      (u32)g_s3_ring[0][0], (u32)g_s3_ring[0][1],
+                      (u32)g_s3_ring[0][2], ty, sub, hit,
+                      (u32)g_s3_rxa[2], (u32)g_s3_rxa[0]);
+    }
+}
+
+__attribute__((section(".flash.text"), noinline))
+void s3_scan_done_note(int id, void *data)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern unsigned short scannum;
+    extern unsigned char g_ic[];
+    u32 st = 0u, num = 0xFFFFFFFFu, head, tail, gate;
+
+    if (id != 1) { return; }        /* 只认 WIFI_EVENT_SCAN_DONE */
+    g_s3_sd_n = g_s3_sd_n + 1u;
+    if (data != 0) {
+        st  = *(volatile u32 *)(void *)data;
+        num = (u32)*(volatile u8 *)(void *)((u8 *)data + 4u);
+    }
+    g_s3_sd_st = st;
+    g_s3_sd_num = num;
+    head = *(volatile u32 *)(void *)(g_ic + 0x130u);
+    tail = *(volatile u32 *)(void *)(g_ic + 0x134u);
+    gate = (u32)*(volatile u8 *)(void *)(g_ic + 0x1E9u);
+    s3_ets_printf("[sd] n=%u st=%u num=%u sn=%u h=%x t=%x g=%u\n",
+                  (u32)g_s3_sd_n, st, num, (u32)scannum, head, tail, gate);
+
+#ifdef S3_SEED_BSS
+    /* §2912 ★★★★★ **在"扫描已结束、表已被 clear"这一刻补种目标 BSS。**
+     *
+     * 本函数是 `osi_event_post(id=1)` 的唯一出口，也就是库自己认定
+     * "这一轮扫描结束"的时刻 —— 表刚被清空、connect FSM 马上要来看结果。
+     * 真板 `[sd] n=1 st=1 num=0 sn=0 h=0` 证明真扫描一个 AP 都没扫到，
+     * 所以这里把已知目标 AP（BSSID/SSID/信道全部实测过）直接塞进库的
+     * BSS 链表，让 `esp_wifi_scan_get_ap_num()`/connect 有东西可挑。
+     * 只在链头为空时动手（幂等），并且**不动**库的 scan 状态机。 */
+    if (head == 0u) {
+        extern int s3_seed_bss_list(void);
+        int sr;
+        g_s3_seed_n = g_s3_seed_n + 1u;
+        sr = s3_seed_bss_list();
+        head = *(volatile u32 *)(void *)(g_ic + 0x130u);
+        s3_ets_printf("[seb] n=%u r=%d sn=%u h=%x g=%u\n",
+                      (u32)g_s3_seed_n, sr, (u32)scannum, head, gate);
+    }
+#endif
+    /* §2914 ★★★ **把 vif 从 SCAN 态拉回来**。
+     * `ieee80211_sta_connect` 开头 `a10 = *(u8*)(vif+0x154); if (a10==1)`
+     * 就直接返回 0x3007（"sta is connecting, return error"），而扫描结束后
+     * 这个字节一直是 1 ⇒ connect 永远被挡在门外。扫描已结束，这里清掉。 */
+    {
+        u32 vif = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+        if (vif != 0u) {
+            volatile u8 *vs = (volatile u8 *)(void *)(vif + 0x154u);
+            if (*vs == 1u) { *vs = 0u; }
+        }
+    }
+    s3_ap_probe_print();
+}
+
 /* 事件：库通过它上报 WIFI_EVENT/IP_EVENT。我们没接事件系统，但**记下来**：
  * 上板时 RTC 里能看到 event_base/event_id，就知道关联到哪一步了。 */
 static int osi_event_post(const char *base, int id, void *data, u32 size, u32 ticks)
@@ -5610,6 +5745,9 @@ static int osi_event_post(const char *base, int id, void *data, u32 size, u32 ti
     u32 n = p[32];
 
     s3_ets_printf("[post] base=%08x id=%d\n", (u32)(void *)base, id);
+    /* §2910 扫描结束的 AP 个数直接读事件结构体（不经库 printf 变参）。 */
+    { extern void s3_scan_done_note(int id, void *data);
+      s3_scan_done_note(id, data); }
     (void)data; (void)size; (void)ticks;
     p[(n & 15u) * 2u] = (u32)(void *)base;
     p[(n & 15u) * 2u + 1u] = (u32)id;
@@ -12200,6 +12338,15 @@ void s3_pump_events(void)
         extern u32 s3_w2c_port_in_isr(void);
         if (s3_w2c_port_in_isr() == 0u) { s3_w2c_task_yield_force(); }
     }
+    /* §2911 ★★★★★ **`s3_pump_events` 到底有没有被调用过？**
+     *
+     * 本轮真板实测：`__wrap_pp_post` 里唯一插的 `s3_pump_events()` 一次都
+     * 没打印（旧的 `[ap]`/`[aph]` 全空），说明**库在这次运行里根本没调
+     * `pp_post`** —— 消息链完全走库自己的定时器/事件通道。
+     * 所以补种与取证都挪到 `osi_event_post(id=1)`（`s3_scan_done_note`），
+     * 那里是"扫描结束"的唯一必经点。这里只保留一个调用计数，
+     * 由 `[ap] pump=` 打出来，把"pp_post 死没死"这件事钉死。 */
+    g_s3_pump_n = g_s3_pump_n + 1u;
 }
 #endif
 
