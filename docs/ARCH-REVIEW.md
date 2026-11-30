@@ -15649,3 +15649,16 @@ response，说明 **c6LOS 的 AUTH 根本没真正发射**（AP 没收到自然�
 当前确定性结论仍停在第280轮：MAC FIQ 未派发→RX/TX 分派链死，
 修复需多周内核级中断重构。软件单变量路径全部穷尽。
 基线恢复：`cone0=126 tx=9 rst:c=0`、bin md5 未变、git 干净。
+
+### §3051-§3054 第282轮：S3_TXQ_CLEAR 清 TXQ valid 位否证
+
+在"MAC 消费 TXQ 条目"方向，启用未用过的 `S3_TXQ_CLEAR`（手动清
+`0x60033d00` bit31/30 模拟 TX-done 的 valid 清理，§2541）：
+实测 `cone0=126 tx=9 assoc/gotip=0 rst:c=0 rxd=72`——与基线相同。
+⇒ 单纯清 valid 位不足以让库推进；断点是更深层的 TX-done 中断
+派发链（sub-40 结论），非 TXQ 条目标志本身。已撤销恢复基线。
+
+### §3055 第282轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+根因仍锁定为 MAC FIQ/TX-done 派发链需多周 RTOS 中断地基重构。
+本轮否证 TXQ_CLEAR，软件单变量路径进一步穷尽。基线稳定、工作区干净。
