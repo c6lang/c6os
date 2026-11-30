@@ -15777,3 +15777,32 @@ msg[0]=9 对应 g_timer_info[9].handler=0 安全 no-op、msg[1]=0x5eed1234
 **目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
 **方向彻底改变**：不再是"实现完整 RTOS 中断地基"，而是"让 ppTask 消费
 正确消息"——已实证可行。剩余障碍是队列里危险消息导致 connect-timeout 崩溃。
+
+### §3086-§3092 ★★★★★★★★ 第284轮 sub-44：ppTask 稳定运行达成 + 完成消息障碍
+
+**实验 1（危险消息过滤 + 手动投递）——稳定性目标达成**：
+开关 `S3_S44`（补丁保留 /tmp/s44-experiment.patch，6241B）：
+1. `__wrap_pp_post` 丢弃全部 ppq=6 config/ioctl + 按 handler 丢 ioctl；
+2. `__real_ieee80211_ioctl_init` 把 g_config_func 改指向安全 no-op，
+   osi_queue_send 对 0x30A/0x30B/ioctl 再加一层过滤；
+3. timer_sweep 每 4 次投递 sub-43 式合法 ppq=7 timer 消息。
+结果：**15 次投递、15 次 `[tmr]` 分发、`rst:0xc=0`、connect timeout=0**，
+1984 行完整跑完 55 秒——sub-43 的"投递即崩溃"被消除，危险 ioctl
+分发确认为崩溃源。ppTask 可稳定运行！但无 assoc/GOT_IP。
+
+**实验 2（合成 ppq=23/25 完成消息）——冻结**：
+无论 data=0 还是 malloc 缓冲，第 1 次投递后冻结于 `[w1]wifi|sched is
+null`（388/404 行），无复位、无 assoc/GOT_IP。⇒ 完成回调处理函数需要
+ROM 真实完成消息的布局/调度上下文，合成消息不行（与 sub-29 一致）。
+
+**下一步**：基于实验 1 的稳定基础设施（过滤+投递），还原 ROM 真实
+RX/TX-done 消息布局——从 ROM 分派点/真实 eb 构造，而非合成 8B buffer。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38、
+`cone0=126 tx=9 rst:c=0 scan1=17`、git 干净。
+
+### §3093 第284轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+**重大进展**：ppTask 已能被稳定驱动（过滤危险 ioctl + 合法 timer 消息
+分发 15 次无崩溃）——这是 284 轮来首次让库消息循环稳定运行。剩余障碍是
+合成完成消息触发 sched is null，需真实 ROM 消息布局。
