@@ -17,17 +17,17 @@
 #include "lwip/netdb.h"
 #include "lwip/errno.h"
 
-/* ---- libtls.a 里 c6 模块导出的符号（名字就是 c6 的模块修饰名）---- */
-extern int  net__tls12_hs__tls12_state_size(void);
-extern int  net__tls12_hs__tls12_set_buffers(void *rec, int rec_cap, void *enc, int enc_cap,
+/* ---- libtls.a 里 c6 模块导出的符号（ctu 后端的裸 C ABI 名）---- */
+extern int  tls12_state_size(void);
+extern int  tls12_set_buffers(void *rec, int rec_cap, void *enc, int enc_cap,
                                             void *out, int out_cap, void *hsbuf, int hsbuf_cap);
-extern int  net__tls12_hs__tls12_start(void *st, int fd, const char *host,
+extern int  tls12_start(void *st, int fd, const char *host,
                                        unsigned long long seed);
-extern int  net__tls12_hs__tls12_handshake(void *st);
-extern int  net__tls12_hs__tls12_write_app(void *st, const void *p, int n);
-extern int  net__tls12_hs__tls12_read_app(void *st, void *p, int cap);
-extern int  net__tls12_hs__tls12_stage(void *st);
-extern int  net__tls12_hs__tls12_trace;
+extern int  tls12_handshake(void *st);
+extern int  tls12_write_app(void *st, const void *p, int n);
+extern int  tls12_read_app(void *st, void *p, int cap);
+extern int  tls12_stage(void *st);
+extern int  tls12_trace;
 
 /* 本地小工具：不引 strstr（freestanding 镜像里没有），只做一次子串查找 */
 static const char *find_str(const char *hay, const char *needle)
@@ -109,40 +109,40 @@ static int https_get(const char *host, const char *path, char *out, int cap)
             lwip_close(fd);
             return -1;
         }
-        (void)net__tls12_hs__tls12_set_buffers(s_tls_rec, 6400, s_tls_enc, 2048,
+        (void)tls12_set_buffers(s_tls_rec, 6400, s_tls_enc, 2048,
                                                s_tls_out, 1024, s_tls_hs, 6400);
     }
     if (s_tls_state == 0) {
-        s_tls_state = (unsigned char *)malloc((unsigned int)net__tls12_hs__tls12_state_size());
+        s_tls_state = (unsigned char *)malloc((unsigned int)tls12_state_size());
         if (s_tls_state == 0) {
             printf("[https] TLS 状态申请失败（%d 字节）\n",
-                   net__tls12_hs__tls12_state_size());
+                   tls12_state_size());
             lwip_close(fd);
             return -1;
         }
     }
-    if (!net__tls12_hs__tls12_start(s_tls_state, fd, host, 0x1122334455667788ull)) {
+    if (!tls12_start(s_tls_state, fd, host, 0x1122334455667788ull)) {
         printf("[https] ClientHello 发送失败\n");
         lwip_close(fd);
         return -1;
     }
-    if (!net__tls12_hs__tls12_handshake(s_tls_state)) {
-        printf("[https] TLS 握手失败，阶段=%d\n", net__tls12_hs__tls12_stage(s_tls_state));
+    if (!tls12_handshake(s_tls_state)) {
+        printf("[https] TLS 握手失败，阶段=%d\n", tls12_stage(s_tls_state));
         lwip_close(fd);
         return -1;
     }
-    printf("[https] TLS 握手完成（阶段=%d）\n", net__tls12_hs__tls12_stage(s_tls_state));
+    printf("[https] TLS 握手完成（阶段=%d）\n", tls12_stage(s_tls_state));
 
     snprintf(req, sizeof req,
              "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: c6los\r\n"
              "Accept: */*\r\nConnection: close\r\n\r\n", path, host);
-    if (net__tls12_hs__tls12_write_app(s_tls_state, req, (int)strlen(req)) <= 0) {
+    if (tls12_write_app(s_tls_state, req, (int)strlen(req)) <= 0) {
         printf("[https] 发送请求失败\n");
         lwip_close(fd);
         return -1;
     }
     for (rounds = 0; rounds < 32; rounds++) {
-        n = net__tls12_hs__tls12_read_app(s_tls_state, out + total,
+        n = tls12_read_app(s_tls_state, out + total,
                                           cap - total > 2048 ? 2048 : cap - total);
         if (n == -2 || n < 0) {
             break;
@@ -169,7 +169,7 @@ int c6_https_demo(void)
      * 加大到 4096 既能容纳完整响应头+body 开头，又与读循环的 2048 步长自洽。 */
     char *page = (char *)malloc(4096);
 
-    net__tls12_hs__tls12_trace = 1;
+    tls12_trace = 1;
     if (page == 0) {
         printf("[https] 页缓冲申请失败\n");
         return -1;

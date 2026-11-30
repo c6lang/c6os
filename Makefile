@@ -2,13 +2,15 @@
 # 用法：make C6_ROOT=/path/to/c6 s3
 
 C6_ROOT ?= $(HOME)/c6
-# c6 编译器：用 c6c（自举编译器，安装为 $(C6_ROOT)/tcc/c6 或 PATH 里的 c6c）。
+# c6 编译器：用 c6c（自举编译器）。注意：必须用安装路径调用（c6c 按 argv[0]
+# 推断自带头目录；经 $(C6_ROOT)/tcc/c6 这种符号链接调用会把 tcc/include 当成
+# 自带头，进而内联宿主 /usr/include，交叉编译报 _Float32 之类的错）。
 # 流程是 c6→C→xtensa-gcc，所以每条规则要显式给后端开关 `--emit-ctu`：
 # 它是 per-TU 的真 C ABI 后端（一个输入出一个 .c：纯 C、无 s_ 前缀、无 x86 asm、
 # 不带运行时、不需要 main），专供交叉编译用；`-c` 不是它要的写法，别加。
 # （老的 `--emit-c` 是 C99 后端，输出带运行时假设，这里不再用。）
 # `-o <目录>/` 由 c6c 展开成 `<目录>/<输入名>.c`（一个输入一个输出）。
-C6CC    ?= $(C6_ROOT)/tcc/c6
+C6CC    ?= $(HOME)/.local/bin/c6c
 C6_EMIT_C ?= --emit-ctu
 XTP     := $(HOME)/.c6os/toolchain/xtensa-esp-elf/bin/xtensa-esp32s3-elf-
 XTGCC   := $(XTP)gcc
@@ -135,7 +137,7 @@ S3_HDRS := $(wildcard include/c6os/*.h include/los/*.h)
 define S3_C_RULE
 $(BUILD)/c99/$(notdir $(1:.c6=.c)): $(1) $(S3_HDRS)
 	@mkdir -p $(BUILD)/c99
-	$(C6CC) -B $(C6_ROOT)/tcc -Iinclude -I$(C6_ROOT) $(S3_C6FLAGS) -DC6OS_S3_DIAG $(C6_EMIT_C) -o $(BUILD)/c99/ $(1)
+	$(C6CC) -Iinclude -I$(C6_ROOT) $(S3_C6FLAGS) -DC6OS_S3_DIAG $(C6_EMIT_C) -o $(BUILD)/c99/ $(1)
 	@sed -i -E 's/unsigned char (__c99_d[0-9]+)\[/unsigned char __attribute__((aligned(4))) \1[/g' $(BUILD)/c99/$(notdir $(1:.c6=.c))
 endef
 $(foreach src,$(S3_C6),$(eval $(call S3_C_RULE,$(src))))
@@ -3770,7 +3772,7 @@ $(LWIP_DIR)/liblwip.a: $(LWIP_OBJS)
 # 见 docs/wifi-plan.md §209。
 netcheck:
 	@mkdir -p $(BUILD)/netcheck
-	$(C6CC) -B $(C6_ROOT)/tcc -Iinclude -I$(C6_ROOT) -Iport/s3/lwip/posix \
+	$(C6CC) -Iinclude -I$(C6_ROOT) -Iport/s3/lwip/posix \
 		$(C6_EMIT_C) -o $(BUILD)/netcheck/ tests/t_s3_net.c6
 	@$(XTGCC) -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common -mlongcalls \
 		-Iport/s3/lwip -I$(LWIP_SRC)/include -c $(BUILD)/netcheck/t_s3_net.c -o $(BUILD)/netcheck/t_s3_net.o
@@ -3832,7 +3834,7 @@ $(TLS_DIR)/src/$(notdir $(1)): $(1) tools/c6_strip_tests.py
 	python3 tools/c6_strip_tests.py $$< $$@
 $(TLS_DIR)/c99/$(notdir $(basename $(1))).c: $(TLS_DIR)/src/$(notdir $(1)) $(S3_HDRS)
 	@mkdir -p $(TLS_DIR)/c99
-	$(C6CC) -B $(C6_ROOT)/tcc -Istdovr -Iinclude -I$(C6_ROOT) -Iport/s3/lwip/posix -I. \
+	$(C6CC) -Istdovr -Iinclude -I$(C6_ROOT) -Iport/s3/lwip/posix -I. \
 		$(C6_EMIT_C) -o $(TLS_DIR)/c99/ $$<
 $(TLS_DIR)/obj/$(notdir $(basename $(1))).o: $(TLS_DIR)/c99/$(notdir $(basename $(1))).c
 	@mkdir -p $(TLS_DIR)/obj

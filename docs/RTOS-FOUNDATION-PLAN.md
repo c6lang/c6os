@@ -174,3 +174,57 @@ symlink 被切到 0.6.7、`build/wifi/c6os.bin/.elf` 被清理；板上仍运行
 - 按收工纪律「既有失败记一行就走」，停止环境追查；symlink 已复原。
   后续需用户/维护者修复构建环境（让 c6c 支持目录输出，或改 Makefile
   生成规则为完整文件名）后才能继续真板验证。
+
+## 第5阶段：构建链迁移到 c6c `--emit-ctu`（已解除上节的环境阻塞）
+
+上节结论是"c6c 不支持 `-o 目录/`"。本轮把这条链彻底打通，**不再用 tcc
+的 C99 后端**（它产出的是 native VM 代码：`uint64_t` 调用约定、`s_` 前缀
+符号、x86_64 asm 块，与 32 位 xtensa 根本 ABI 不兼容）。
+
+### 编译器侧（/home/winger/c6，c6c 0.6.7，7 项修复）
+1. `-o <目录>/` 对 `-c` / `--emit-c` / `--emit-llvm` / `-S` 全部支持（原先只有
+   `--emit-ctu` 有目录展开）。
+2. `--emit-c -c` 无 main 时不再段错误（`pa_finish()` 无条件解引用 `PA_MAIN`）。
+3. ctu 输出不再残留 `__c6_module_decl("…");`（gcc 报 expected declaration）。
+4. ctu 剥掉顶层 `test "…" { … }` 块（行号用空行补齐），避免 test 代码进镜像。
+5. ctu 按 TU 做 include-once（同一个 `.c6` 被多次 import 不再重复展开：
+   353 条重复定义、`enum Limits` 出现 14 次的根因）。
+6. ctu 给深度 0 的 `struct/union X {…}` 补 `typedef struct X X;`（271 条错）；
+   若 TU 里已有同名函数则跳过（`struct stat` vs `int stat()`）。
+7. ctu 下降 UFCS：`r.next_u64()` → `next_u64(&r, …)`、`s->th.update(x)` →
+   `update(&s->th, x)`；同名方法挂在不同类型上时按接收者类型限定链接名
+   （`Sha256__init` / `AesGcm__init` …），enum 按文件区域加前缀避免撞名。
+
+### 工程侧（rtos-c6）
+- `Makefile`：`C6_EMIT_C ?= --emit-ctu`，`S3_C_RULE` 与 TLS 规则改为
+  "c6c 生成 C → xtensa-gcc 编 `.o`"两段式；生成的 C 一律 `-std=gnu17`
+  （ctu 会产出 `typedef int bool;`，C23 里 `bool` 是关键字）。
+- `stdovr/` 覆盖层：c6 的切片类型 `T[:]`、`int!error`/`boom()` 在 ctu 里
+  没有对应 C 形态，用同签名覆盖件绕开（`shuffle_int`、`sha1_hex`、
+  `hmac_sha1_hex`、去掉 `boom` 的 `err.c6`）。
+- `net/rsa_verify.c6` 的 `der_len` 改名 `rsa_der_len`（与 cert_parse 内联后撞名）。
+
+### 里程碑
+- **kernel 12/12 TU + TLS 12/12 TU 在 ctu 下 xtensa-gcc 零错误**
+  （TLS 错误数 990 → 148 → 28 → 0）。
+- 链接期取证（sub-80）：`multiple definition` 0 条、`undefined reference`
+  17 条（8 个符号），全部来自 `port/s3/c6_https_demo.c` 的 extern 仍写老
+  tcc 的模块修饰名 `net__tls12_hs__tls12_*`，而 ctu 产出裸 C ABI 名。
+- 用"补 tls12_hs.o + 改名对齐 + 单成员归档"的临时手段已产出
+  `c6os.bin` 717568 B、`chkimg: OK`，证明整链可行。
+
+### 两个已定位的收尾修（进行中）
+1. **C6CC 调用路径**：`C6CC ?= $(C6_ROOT)/tcc/c6`（符号链接）会让 c6c 按
+   argv[0] 把 `tcc/include`（老 tcc 头）当自带头，进而内联宿主
+   `/usr/include`，xtensa-gcc 报 4 条 `typedef float _Float32;` 类型错。
+   实测：经符号链接调用 → 生成 C 含 67 处 `/usr/include`、4 错；用
+   `~/.local/bin/c6c` 直接调用 → 0 处、0 错。修法：`C6CC` 改安装路径，
+   并去掉 c6c 命令行上的 `-B $(C6_ROOT)/tcc`（对 c6c 它只是加头搜索路径）。
+2. **demo 符号名**：`c6_https_demo.c` 的 8 个 extern 去掉
+   `net__tls12_hs__` 前缀，对齐 ctu 裸名。
+
+### 遗留（非当前阻塞）
+- TLS 12 个对象共 93 个全局符号，71 个跨对象重复（import 是文本内联，
+  各 TU 都带被导入模块的完整定义）。当前链接只拉 `tls12_hs.o` 一个成员
+  所以 0 冲突，但 `--whole-archive` 或多成员引用会炸。彻底修法：ctu 把
+  **非主 TU 区域**里的函数/文件级变量定义加 `static`（kernel 侧已是此行为）。
