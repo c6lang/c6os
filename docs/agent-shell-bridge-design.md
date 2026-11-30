@@ -1,0 +1,78 @@
+# uya-agent run_shell 的 wasm 宿主桥（R9）
+
+> 状态：设计 · 相关：[wasm-linux-alpine-v4-design.md](wasm-linux-alpine-v4-design.md)、
+> [wasm-backend-design.md](wasm-backend-design.md)
+
+## 1. 问题
+
+`uya-agent.wasm` 的工具表里有 `run_shell`（见生成的
+`build/wasm-probe/uya-full/agent.wasm.c`）。它的实现 `sh_run_foreground()`
+使用 `pipe2` + `fork` + 子进程 `execve("/bin/bash","-c",cmd)`，父进程
+`waitpid`/读管道。c6os 的 wasm 用户态本来就没有：
+
+- 真实 fork COW（单 wasm 实例、单线性内存）；
+- native `execve` 语义（只能加载 wasm 镜像，且需要进程模型）；
+- `pipe2` 的完整内核实现。
+
+因此纯聊天 `hi` 能跑，但 `run_shell` 只会走到 `fork()==-1` 或
+`execve()==-ENOSYS`，工具结果不会真正产生命令输出。R9 的目标不是伪造
+fork，而是给这条工具路径一个**显式 opt-in** 的宿主执行桥。
+
+## 2. 设计
+
+### 2.1 生成 C 的后处理注入
+
+不在 `/home/winger/uya` 或编译器源码里改；只在
+`tools/wasm-probe/uya-full/preprocess.py` 对生成 C 做后处理：
+
+1. 注入一个弱导入声明，例如
+   `extern int32_t uya_host_shell(const char *cmd, const char *cwd, uint8_t *out, int32_t out_cap, uint8_t *err, int32_t err_cap);`
+2. 用 `replace_fn()` 把 `sh_run_foreground` 替换为一个包装：
+   - 先调用 `uya_host_shell(...)`；
+   - 返回值 `>= 0` 表示宿主桥已处理，写入 `out_s`/`err_s` 后返回退出码；
+   - 返回 `-ENOSYS`（或未启用）时走原来的 `pipe2/fork` 代码路径。
+3. 桥默认关闭：`run-agent.mjs` 的 `uya_host_shell` 导入在
+   `UYA_WASM_SHELL_BRIDGE=1` 之前一律返回 `-ENOSYS`，确保默认行为不变。
+
+### 2.2 两个执行档位
+
+| 档位 | 命令在哪执行 | 用途 | 是否 V4 |
+|---|---|---|---|
+| R9a host-bridge | 宿主 `bash -lc`，显式 allow 列表 | 先证明 agent 工具循环能执行命令并回填结果 | 否 |
+| R9b guest-bridge | 一个 wasm-linux root 的 guest `/bin/sh -c`，可调用 guest git/make/c6 | 逼近最终验收 | 否（仍是 V1-V3 桥） |
+
+必须先完成 R9a；R9b 复用 `tools/wasm-linux/linux-host.mjs` 和 R8 的
+guest root/tool 安装逻辑，不把 host shell 冒充 guest。
+
+### 2.3 安全与边界
+
+- 只有显式 `UYA_WASM_SHELL_BRIDGE=1` 才启用；默认 `run_shell` 仍失败。
+- 命令 allow/deny 由宿主实现决定；不得把 API key、session、token 写入
+  agent 的 stdout/日志或仓库。
+- 输出缓冲区有上限，超限截断并标记，不能越界写 agent 线性内存。
+- 这不是 V4：没有真 fork COW、没有 dlopen/ptrace；报告必须写
+  `host-bridge` 或 `guest-bridge`，不能说“纯 wasm shell”。
+- 不改 Uya 编译器；`run.sh` 重新生成 `agent.gen.c` 后，
+  `preprocess.py` 的注入仍然可重复。
+
+## 3. 验收
+
+1. 新脚本用本地 mock LLM：第一轮返回 `run_shell` tool_call
+   `{"command":"echo AGENT-SHELL-OK"}`，第二轮返回 final；断言 agent
+   真的收到 `AGENT-SHELL-OK` 并结束。不能依赖真实模型随机行为。
+2. `UYA_WASM_SHELL_BRIDGE` 未设置时，同一 tool_call 返回失败，命令不执行。
+3. `node tools/wasm-probe/uya-full/run.sh` 可重建 agent.wasm；imports
+   只多出 `uya_host_shell`，纯 `hi` 路径不回归。
+4. 末行必须是 `PASS: wasm uya-agent run_shell via host bridge` 或
+   `PASS: wasm uya-agent run_shell via guest bridge`，失败用
+   `BLOCKED at stage ...`，不得用 PARTIAL 冒充 PASS。
+
+## 4. 风险
+
+- 生成 C 的单 TU 结构很大，替换 `sh_run_foreground` 的签名/结构体字段
+  必须与 `Buf` 布局一致；先用最小编译验证。
+- `run_shell` 的输出有 `cap`（`cfg->max_tool_out`）与超时参数，宿主桥必须
+  实现超时/截断，不能无限等待。
+- agent 的 TUI/headless 请求路径可能对工具结果格式敏感；mock LLM 测试要
+  覆盖 tool_call → tool result → final 的完整一轮。
+- 真实模型的安全/权限语义不能由宿主桥代替；它只是执行层。
