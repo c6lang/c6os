@@ -182,6 +182,28 @@ function validateArtifact(file, expected) {
 	if (got !== expected) fail(`main() returned ${got}, expected ${expected}`);
 }
 
+/* Full guest path for a new C source: c6 --emit-llvm -> guest linker ->
+ * host-side validation and exact main() result.  `expectIR` pins down the
+ * constructs the source must really produce (no hard-coded return value). */
+function guestCompile(root, name, source, env, expected, expectIR) {
+	fs.writeFileSync(path.join(root, `${name}.c`), source);
+	let r = guestRun(C6_WASM, root, ['--target=wasm32-unknown-unknown',
+		'--emit-llvm', `/${name}.c`, '-o', `/${name}.ll`], env);
+	show(`guest c6 --emit-llvm (${name})`, r);
+	if (r.status !== 0 || r.error)
+		fail(`guest c6 exited ${r.status ?? r.error?.message} for ${name}.c`);
+	const ir = fs.readFileSync(path.join(root, `${name}.ll`), 'utf8');
+	for (const needle of expectIR)
+		if (!ir.includes(needle)) fail(`${name}.ll lacks expected IR token ${JSON.stringify(needle)}`);
+	console.error(`check-ll-link: ${name}.ll: ${ir.length} bytes, ${expectIR.length} expected token(s)`);
+
+	r = guestRun(LINK_WASM, root, [`/${name}.ll`, '-o', `/${name}.wasm`], env);
+	show(`guest wasm-ll-link (${name})`, r);
+	if (r.status !== 0 || r.error)
+		fail(`guest linker exited ${r.status ?? r.error?.message} for ${name}.ll`);
+	validateArtifact(path.join(root, `${name}.wasm`), expected);
+}
+
 if (!fs.existsSync(C6_WASM)) {
 	console.error('check-ll-link: c6.wasm missing; running build-c6.sh (build phase)');
 	const b = spawnSync('bash', [BUILD_C6], { stdio: 'inherit', cwd: REPO_ROOT });
@@ -236,7 +258,41 @@ try {
 	if (fs.existsSync(path.join(root, 'bad.wasm'))) fail('failed link still produced a .wasm');
 	console.error(`check-ll-link: phi rejected with rc=${r.status}, no artifact written`);
 
-	/* ---- 5. prove no native compiler/linker ran during acceptance ------ */
+	/* ---- 5. file-scope global with initializer: @counter alias into a
+	 *        data segment; load/store through @counter must use that
+	 *        address, so a wrong segment offset changes main()'s result --- */
+	guestCompile(root, 'counter',
+		'int counter = 7;\nint main(void) { counter = counter + 5; return counter; }\n',
+		env, 12,
+		['@counter = alias', 'load i32, ptr @counter', 'store i32 %', 'add i32']);
+
+	/* ---- 6. 64-bit constant and i64 arithmetic / truncation ------------ */
+	guestCompile(root, 'wide',
+		'int main(void) { long long x = 4294967297LL; return (int)(x + 3LL); }\n',
+		env, 4,
+		['4294967297', 'add i64', 'trunc i64']);
+
+	/* ---- 7. a different unsupported instruction still fails by name ---- */
+	fs.writeFileSync(path.join(root, 'ptrtoint.ll'), [
+		'; deliberately unsupported IR',
+		'@g = global i32 7, align 4',
+		'',
+		'define i32 @main() {',
+		'entry:',
+		'  %x = ptrtoint ptr @g to i64',
+		'  ret i32 0',
+		'}',
+		'',
+	].join('\n'));
+	r = guestRun(LINK_WASM, root, ['/ptrtoint.ll', '-o', '/ptrtoint.wasm'], env);
+	show('guest wasm-ll-link (ptrtoint, expected failure)', r);
+	if (r.status === 0) fail('unsupported `ptrtoint` IR unexpectedly linked');
+	if (!/unsupported instruction 'ptrtoint'/.test(r.stderr || ''))
+		fail(`diagnostic does not name 'ptrtoint': ${JSON.stringify((r.stderr || '').slice(-400))}`);
+	if (fs.existsSync(path.join(root, 'ptrtoint.wasm'))) fail('failed link still produced a .wasm');
+	console.error(`check-ll-link: ptrtoint rejected with rc=${r.status}, no artifact written`);
+
+	/* ---- 8. prove no native compiler/linker ran during acceptance ------ */
 	const native = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
 	console.error(`check-ll-link: native tool spawn log: ${JSON.stringify(native)}`);
 	if (native.trim()) fail(`native tool was invoked on acceptance path: ${native.trim()}`);

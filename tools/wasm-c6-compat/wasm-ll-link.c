@@ -11,20 +11,26 @@
  *
  * Supported IR subset (deliberately narrow, everything else is a hard error
  * naming the offending opcode):
- *   module:  target datalayout/triple, @global declarations, declare lines,
+ *   module:  target datalayout/triple, `@... = global ...` with i8-array
+ *            byte-string / zero / integer initializers, `@... = alias ...`
+ *            (fixed offset from another global), declare lines,
  *            define <i32|i64|void> @name(<i32|i64 params>) { ... }
  *   body:    alloca (scalar/array), load, store (scalar or vector
- *            zeroinitializer), getelementptr (one constant/register index),
- *            trunc/zext/sext, add/sub/mul/sdiv/udiv/srem/urem/and/or/xor/
- *            shl/lshr/ashr, icmp eq/ne/lt/le/gt/ge with s/u variants,
- *            direct call of a function defined in the same module,
- *            unconditional forward `br label %X`, labels, ret.
- *   values:  %registers, integer literals (decimal or 0x), zeroinitializer,
- *            true/false/null.  Float types, phi, switch, indirect calls,
- *            global references and multi-block loops are rejected explicitly.
+ *            zeroinitializer), getelementptr (one constant/register index,
+ *            local or global base), trunc/zext/sext, add/sub/mul/sdiv/udiv/
+ *            srem/urem/and/or/xor/shl/lshr/ashr (i32 and i64),
+ *            icmp eq/ne/lt/le/gt/ge with s/u variants, direct call of a
+ *            function defined in the same module, unconditional forward
+ *            `br label %X`, labels, ret.
+ *   values:  %registers, integer literals (decimal or 0x, up to 64 bits),
+ *            global addresses `@name`, zeroinitializer, true/false/null.
+ *            Float types, phi, switch, indirect calls, appending globals and
+ *            multi-block loops are rejected explicitly.
  *
  * Pointer width is 32 bits, matching wasm32-linux and the `p:32:32` IR
- * datalayout emitted by guest c6 --target=wasm32-unknown-unknown.
+ * datalayout emitted by guest c6 --target=wasm32-unknown-unknown.  Globals
+ * live in the upper half of the single 64 KiB linear memory page, clear of
+ * the synthetic stack area used for allocas.
  */
 #include <stdio.h>
 #include <stdarg.h>
@@ -36,12 +42,16 @@
 #define MAX_LINES   16384
 #define MAX_FUNCS   64
 #define MAX_SYMS    512
+#define MAX_GLOBALS 128
 #define MAX_BRS     16
 #define MAX_CODE    (1u << 20)
 #define MAX_SRC     (8u << 20)
 #define STACK_BASE  1024u
 #define STACK_LIMIT (60u << 10)
 #define MAX_TOK     48
+#define GLOBAL_BASE 0x8000u
+#define GLOBAL_LIMIT (64u << 10)
+#define GLOBAL_BYTES 256
 
 enum {
 	T_VOID = -1,
@@ -126,11 +136,17 @@ static int tokenize(char *line, char *tok[], int maxtok)
 
 static const char *find_arg(const char *s)
 {
-	/* Return the first %register token in a token string. */
+	/* Return the first %register or @global token in a token string. */
 	const char *p = s;
 	while ((p = strchr(p, '%'))) {
 		char c = p[1];
-		if (isalnum((unsigned char)c) || c == '_' || c == '.') return p;
+		if (isalnum((unsigned char)c) || c == '_' || c == '.' || c == '@') return p;
+		p++;
+	}
+	p = s;
+	while ((p = strchr(p, '@'))) {
+		char c = p[1];
+		if (isalnum((unsigned char)c) || c == '_' || c == '.' || c == '$') return p;
 		p++;
 	}
 	return NULL;
@@ -145,6 +161,17 @@ static int parse_int(const char *s, int64_t *out)
 	if (end == s || *end) return 0;
 	*out = (int64_t)v;
 	return 1;
+}
+
+/* Like parse_int, but tolerate trailing punctuation such as the ')' in
+ * `getelementptr inbounds (i8, ptr @g, i64 0)`. */
+static int64_t parse_int_prefix(const char *s)
+{
+	char *end = NULL;
+	long long v;
+	if (!s || !*s) return 0;
+	v = strtoll(s, &end, 0);
+	return end == s ? 0 : (int64_t)v;
 }
 
 /* ------------------------------------------------------------------ */
@@ -181,14 +208,34 @@ typedef struct {
 	int nbr;
 } Func;
 
+typedef struct {
+	char name[64];
+	char alias[64]; /* non-empty for `@... = alias ...` */
+	int addr;
+	int addend;
+	int size;
+	int nbytes;
+	uint8_t bytes[GLOBAL_BYTES];
+} Glob;
+
 static char *g_lines[MAX_LINES];
 static int g_nlines;
 static Func g_funcs[MAX_FUNCS];
 static int g_nfuncs;
+static Glob g_globals[MAX_GLOBALS];
+static int g_nglobals;
+static int g_next_global = GLOBAL_BASE;
 
 static int is_ident_char(char c)
 {
 	return isalnum((unsigned char)c) || c == '_' || c == '.' || c == '$';
+}
+
+static void parse_ident(const char *p, char *out, size_t cap)
+{
+	size_t n = 0;
+	while (*p && is_ident_char(*p) && n + 1 < cap) out[n++] = *p++;
+	out[n] = '\0';
 }
 
 static Sym *find_sym(Func *f, const char *name)
@@ -210,6 +257,52 @@ static Sym *add_sym(Func *f, const char *name, int kind)
 	s->kind = kind;
 	s->local = -1;
 	return s;
+}
+
+static Glob *find_global(const char *name)
+{
+	for (int i = 0; i < g_nglobals; i++)
+		if (!strcmp(g_globals[i].name, name)) return &g_globals[i];
+	return NULL;
+}
+
+static Glob *add_global(const char *name, int size, int align)
+{
+	Glob *g;
+	if (g_nglobals >= MAX_GLOBALS) die("too many globals at line %d", g_lineno);
+	if (find_global(name)) die("duplicate global '@%s' at line %d", name, g_lineno);
+	g = &g_globals[g_nglobals++];
+	memset(g, 0, sizeof(*g));
+	snprintf(g->name, sizeof(g->name), "%s", name);
+	g->size = size;
+	if (size) {
+		int a = align > 0 ? align : 16;
+		int addr;
+		if (a & (a - 1)) die("unsupported global alignment %d at line %d", a, g_lineno);
+		addr = (g_next_global + a - 1) & ~(a - 1);
+		if (addr + size > GLOBAL_LIMIT)
+			die("global data exceeds linear memory at line %d", g_lineno);
+		g->addr = addr;
+		g_next_global = addr + size;
+	}
+	return g;
+}
+
+static void resolve_aliases(void)
+{
+	for (int i = 0; i < g_nglobals; i++) {
+		Glob *g = &g_globals[i];
+		Glob *t;
+		int add = g->addend;
+		if (!g->alias[0]) continue;
+		t = find_global(g->alias);
+		for (int hops = 0; hops < g_nglobals && t && t->alias[0]; hops++) {
+			add += t->addend;
+			t = find_global(t->alias);
+		}
+		if (!t) die("unresolved global alias '@%s'", g->alias);
+		g->addr = t->addr + add;
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -436,6 +529,28 @@ static Sym *need_sym(Func *f, const char *tok, int kind)
 	return s;
 }
 
+static int global_addr(const char *tok)
+{
+	Glob *g;
+	if (!tok || tok[0] != '@') die("not a global reference '%s'", tok ? tok : "(null)");
+	g = find_global(tok + 1);
+	if (!g) die("undefined global '%s' at line %d", tok, g_lineno);
+	return g->addr;
+}
+
+/* Emit an i32 pointer: either an alloca/GEP register or a global address. */
+static void emit_ptr(Func *f, Buf *b, const char *tok)
+{
+	if (!tok || !*tok) die("missing pointer in %s at line %d", f->name, g_lineno);
+	if (tok[0] == '%') {
+		Sym *s = need_sym(f, tok, T_I32);
+		op_local(b, 0x20, s->local);
+		return;
+	}
+	if (tok[0] == '@') { op_const(b, T_I32, global_addr(tok)); return; }
+	unsupported(tok);
+}
+
 static void emit_value(Func *f, Buf *b, const char *tok, int kind)
 {
 	if (!tok || !*tok) die("missing value in %s at line %d", f->name, g_lineno);
@@ -444,7 +559,7 @@ static void emit_value(Func *f, Buf *b, const char *tok, int kind)
 		op_local(b, 0x20, s->local);
 		return;
 	}
-	if (tok[0] == '@') unsupported("global reference");
+	if (tok[0] == '@') { op_const(b, kind, global_addr(tok)); return; }
 	if (!strcmp(tok, "zeroinitializer") || !strcmp(tok, "null") ||
 	    !strcmp(tok, "false")) { op_const(b, kind, 0); return; }
 	if (!strcmp(tok, "true")) { op_const(b, kind, 1); return; }
@@ -501,15 +616,15 @@ static void emit_store(Func *f, Buf *b, char *tok[], int n)
 		       !isdigit((unsigned char)tok[val_at][0])) val_at++;
 		if (val_at >= n || strcmp(tok[val_at], "zeroinitializer"))
 			unsupported("store of vector value");
+		if (ptr[0] != '%') unsupported("vector store to a global");
 		Sym *ps = need_sym(f, ptr, T_I32);
-		op_local(b, 0x20, ps->local);
+		emit_ptr(f, b, ptr);
 		emit_zero_store(b, ps->local, (int)(cnt * elem));
 		return;
 	}
 	int kind = kind_from_type(tok[1]);
 	if (kind != T_I32 && kind != T_I64) unsupported("store of unsupported type");
-	Sym *ps = need_sym(f, ptr, T_I32);
-	op_local(b, 0x20, ps->local);
+	emit_ptr(f, b, ptr);
 	int vi = 2;
 	if (kind == kind_from_type(tok[vi])) vi++; /* optional value type prefix */
 	if (vi >= n) die("store without a value at line %d", g_lineno);
@@ -532,8 +647,7 @@ static void emit_load(Func *f, Buf *b, char *tok[], int n, Sym *dst)
 		if (!strcmp(tok[i], "ptr") && i + 1 < n) { ptr = find_arg(tok[i + 1]); break; }
 	}
 	if (!ptr) die("load without a pointer at line %d", g_lineno);
-	Sym *ps = need_sym(f, ptr, T_I32);
-	op_local(b, 0x20, ps->local);
+	emit_ptr(f, b, ptr);
 	if (dst->kind == T_I64) bput(b, 0x29); /* i64.load */
 	else if (!strncmp(tok[3], "i8", 2)) bput(b, 0x2d); /* i32.load8_u */
 	else if (!strncmp(tok[3], "i16", 3)) bput(b, 0x2f); /* i32.load16_u */
@@ -546,8 +660,15 @@ static void emit_load(Func *f, Buf *b, char *tok[], int n, Sym *dst)
 static void emit_binary(Func *f, Buf *b, char *tok[], int n, const char *op, Sym *dst)
 {
 	if (n < 5) die("malformed %s at line %d", op, g_lineno);
-	emit_value(f, b, tok[3], dst->kind);
-	emit_value(f, b, tok[4], dst->kind);
+	/* LLVM binary ops carry their operand type first: `add i64 %a, %b`. */
+	int ai = 3;
+	int opkind = kind_from_type(tok[3]);
+	if (opkind == T_I32 || opkind == T_I64) ai = 4;
+	if (ai + 1 >= n) die("malformed %s at line %d", op, g_lineno);
+	if (opkind != T_I32 && opkind != T_I64) opkind = dst->kind;
+	if (opkind != dst->kind) unsupported("binary op width mismatch");
+	emit_value(f, b, tok[ai], opkind);
+	emit_value(f, b, tok[ai + 1], opkind);
 	int o32 = -1, o64 = -1;
 	if (!strcmp(op, "add")) { o32 = 0x6a; o64 = 0x7c; }
 	else if (!strcmp(op, "sub")) { o32 = 0x6b; o64 = 0x7d; }
@@ -589,8 +710,15 @@ static void emit_icmp(Func *f, Buf *b, char *tok[], int n, Sym *dst)
 {
 	if (n < 5) die("malformed icmp at line %d", g_lineno);
 	const char *cond = tok[3];
-	emit_value(f, b, tok[4], dst->kind);
-	emit_value(f, b, tok[5], dst->kind);
+	/* `icmp eq i64 %a, 0`: the operand width is the type token, not the
+	 * i32 type of the comparison result. */
+	int ai = 4;
+	int opkind = kind_from_type(tok[4]);
+	if (opkind == T_I32 || opkind == T_I64) ai = 5;
+	if (ai + 1 >= n) die("malformed icmp at line %d", g_lineno);
+	if (opkind != T_I32 && opkind != T_I64) opkind = T_I32;
+	emit_value(f, b, tok[ai], opkind);
+	emit_value(f, b, tok[ai + 1], opkind);
 	int o32 = -1, o64 = -1;
 	if (!strcmp(cond, "eq")) { o32 = 0x46; o64 = 0x51; }
 	else if (!strcmp(cond, "ne")) { o32 = 0x47; o64 = 0x52; }
@@ -603,7 +731,7 @@ static void emit_icmp(Func *f, Buf *b, char *tok[], int n, Sym *dst)
 	else if (!strcmp(cond, "sge")) { o32 = 0x4e; o64 = 0x59; }
 	else if (!strcmp(cond, "uge")) { o32 = 0x4f; o64 = 0x5a; }
 	else unsupported("icmp condition");
-	bput(b, dst->kind == T_I64 ? (uint8_t)o64 : (uint8_t)o32);
+	bput(b, opkind == T_I64 ? (uint8_t)o64 : (uint8_t)o32);
 	op_local(b, 0x21, dst->local);
 }
 
@@ -611,18 +739,38 @@ static void emit_gep(Func *f, Buf *b, char *tok[], int n, Sym *dst)
 {
 	if (n < 6) die("malformed getelementptr at line %d", g_lineno);
 	const char *base = NULL, *idx = NULL;
+	int base_at = -1, idx_at = -1, elem_at = -1;
 	for (int i = 2; i < n; i++) {
-		if (!strcmp(tok[i], "ptr") && i + 1 < n) { base = find_arg(tok[i + 1]); i++; continue; }
-		if (!base) continue;
-		if (!idx && (tok[i][0] == '%' || isdigit((unsigned char)tok[i][0]) || tok[i][0] == '-'))
-			idx = tok[i];
+		if (!strcmp(tok[i], "ptr") && i + 1 < n) {
+			base = find_arg(tok[i + 1]);
+			base_at = i;
+			if (i > 0) elem_at = i - 1; /* skip optional `inbounds` below */
+			break;
+		}
 	}
-	if (!base || !idx) unsupported("getelementptr form");
-	Sym *bs = need_sym(f, base, T_I32);
-	op_local(b, 0x20, bs->local);
-	emit_value(f, b, idx, T_I32);
-	int sz = sizeof_type(tok[3]);
+	if (!base) unsupported("getelementptr form");
+	/* `getelementptr inbounds i8, ptr @g, i64 4` has `inbounds` before the
+	 * element type; the type always sits immediately before `ptr`. */
+	if (elem_at >= 3 && !strcmp(tok[elem_at], "inbounds") && elem_at > 3) elem_at--;
+	for (int i = base_at + 2; i < n; i++) {
+		if (idx) {
+			if (!strcmp(tok[i], "align")) break;
+			if (tok[i][0] == '%' || tok[i][0] == '@' ||
+			    isdigit((unsigned char)tok[i][0]) || tok[i][0] == '-')
+				unsupported("getelementptr with multiple indices");
+			continue;
+		}
+		if (tok[i][0] == '%' || isdigit((unsigned char)tok[i][0]) || tok[i][0] == '-') {
+			idx = tok[i];
+			idx_at = i;
+		}
+	}
+	if (!idx) unsupported("getelementptr form");
+	(void)idx_at;
+	int sz = elem_at >= 3 ? sizeof_type(tok[elem_at]) : 0;
 	if (!sz) unsupported("getelementptr element type");
+	emit_ptr(f, b, base);
+	emit_value(f, b, idx, T_I32);
 	if (sz != 1) { bput(b, 0x41); sleb(b, sz); bput(b, 0x6c); }
 	bput(b, 0x6a); /* i32.add */
 	op_local(b, 0x21, dst->local);
@@ -733,7 +881,7 @@ static void gen_function(Func *f, int first_line, Buf *body)
 			Sym *dst = need_sym(f, tok[0], -1);
 			const char *op = tok[2];
 			if (!strcmp(op, "alloca") || !strcmp(op, "getelementptr")) {
-				/* already emitted as a constant/pointer in the prologue */
+				/* alloca addresses are emitted in the prologue */
 				if (!strcmp(op, "getelementptr")) emit_gep(f, &code, tok, n, dst);
 			} else if (!strcmp(op, "load")) emit_load(f, &code, tok, n, dst);
 			else if (!strcmp(op, "trunc") || !strcmp(op, "zext") || !strcmp(op, "sext"))
@@ -815,6 +963,107 @@ static void split_lines(char *src, size_t len)
 	}
 }
 
+/* Decode LLVM's c"..." byte-string literal (\HH hex escapes). */
+static void parse_c_bytes(const char *p, uint8_t *out, int *nout, int cap, int line_no)
+{
+	int n = 0;
+	while (*p && *p != '"') {
+		if (n >= cap) die("global initializer too long at line %d", line_no);
+		if (*p == '\\') {
+			p++;
+			if (isxdigit((unsigned char)p[0]) && isxdigit((unsigned char)p[1])) {
+				char hex[3] = { p[0], p[1], 0 };
+				out[n++] = (uint8_t)strtol(hex, NULL, 16);
+				p += 2;
+			} else if (*p == 'n') { out[n++] = '\n'; p++; }
+			else if (*p == 't') { out[n++] = '\t'; p++; }
+			else if (*p == 'r') { out[n++] = '\r'; p++; }
+			else if (*p == '\\') { out[n++] = '\\'; p++; }
+			else if (*p == '"') { out[n++] = '"'; p++; }
+			else die("bad escape in global initializer at line %d", line_no);
+		} else {
+			out[n++] = (uint8_t)*p++;
+		}
+	}
+	*nout = n;
+}
+
+static void parse_global(char *line, int line_no)
+{
+	char name[64], rhs[1024], *copy;
+	char *tok[MAX_TOK];
+	char *eq = strchr(line, '=');
+	int n, gi = -1, ai = -1;
+	if (!eq) die("malformed global declaration at line %d", line_no);
+	parse_ident(line + 1, name, sizeof(name));
+	if (!*name) die("malformed global name at line %d", line_no);
+	snprintf(rhs, sizeof(rhs), "%s", trim(eq + 1));
+	copy = (char *)malloc(strlen(rhs) + 1);
+	if (!copy) die("out of memory");
+	strcpy(copy, rhs);
+	n = tokenize(copy, tok, MAX_TOK);
+	for (int i = 0; i < n; i++) {
+		if (!strcmp(tok[i], "global") && gi < 0) gi = i;
+		if (!strcmp(tok[i], "alias") && ai < 0) ai = i;
+	}
+	if (gi >= 0) {
+		int size, align = 16, init_at, ty_is_array;
+		Glob *g;
+		int64_t cnt = 0, val = 0;
+		if (gi > 0 && !strcmp(tok[gi - 1], "appending"))
+			unsupported("appending global");
+		if (gi + 1 >= n) die("malformed global at line %d", line_no);
+		ty_is_array = tok[gi + 1][0] == '[';
+		if (ty_is_array) {
+			if (gi + 3 >= n || !parse_int(tok[gi + 1] + 1, &cnt) ||
+			    cnt <= 0 || cnt > GLOBAL_BYTES)
+				unsupported("global array type");
+			int es = sizeof_type(tok[gi + 3]);
+			if (!es || cnt * es > GLOBAL_BYTES) unsupported("global of unsupported type");
+			size = (int)(cnt * es);
+		} else if (!strcmp(tok[gi + 1], "i32")) size = 4;
+		else if (!strcmp(tok[gi + 1], "i64")) size = 8;
+		else unsupported("global of unsupported type");
+		for (int i = gi + 2; i + 1 < n; i++)
+			if (!strcmp(tok[i], "align")) {
+				int64_t a;
+				if (parse_int(tok[i + 1], &a) && a > 0 && a <= 4096)
+					align = (int)a;
+			}
+		g = add_global(name, size, align);
+		init_at = gi + (ty_is_array ? 4 : 2);
+		if (init_at >= n) { free(copy); return; } /* declared, no initializer */
+		if (tok[init_at][0] == 'c' && tok[init_at][1] == '"')
+			parse_c_bytes(tok[init_at] + 2, g->bytes, &g->nbytes, size, line_no);
+		else if (!strcmp(tok[init_at], "zeroinitializer"))
+			g->nbytes = size; /* bytes are already zero */
+		else if (parse_int(tok[init_at], &val)) {
+			for (int b = 0; b < size; b++)
+				g->bytes[b] = (uint8_t)((uint64_t)val >> (8 * b));
+			g->nbytes = size;
+		} else unsupported("global initializer");
+		free(copy);
+		return;
+	}
+	if (ai >= 0) {
+		const char *target = NULL;
+		Glob *g;
+		for (int i = ai + 1; i < n; i++)
+			if (tok[i][0] == '@') { target = tok[i]; break; }
+		if (!target) unsupported("global alias");
+		g = add_global(name, 0, 1);
+		parse_ident(target + 1, g->alias, sizeof(g->alias));
+		for (int i = ai + 1; i + 1 < n; i++)
+			if (!strcmp(tok[i], "i64")) {
+				g->addend = (int)parse_int_prefix(tok[i + 1]);
+				break;
+			}
+		free(copy);
+		return;
+	}
+	unsupported("global declaration form");
+}
+
 static void parse_header(Func *f, char *line, int line_no)
 {
 	char *at = strchr(line, '@');
@@ -884,9 +1133,11 @@ static void parse_module(void)
 		}
 		if (!strncmp(line, "target ", 7) || !strncmp(line, "declare ", 8) ||
 		    !strncmp(line, "attributes ", 11) || line[0] == '!' ||
-		    line[0] == '@' || line[0] == '}') continue;
+		    line[0] == '}') continue;
+		if (line[0] == '@') { parse_global(line, g_lineno); continue; }
 		unsupported(line[0] == ';' ? "comment" : line);
 	}
+	resolve_aliases();
 }
 
 static void write_module(const char *path, Buf *out)
@@ -945,6 +1196,24 @@ static void emit_module(Buf *out)
 		gen_function(f, f->first_line, &sec);
 	}
 	section(out, 10, &sec);
+	sec.len = 0;
+
+	/* data section: one active segment per initialized global */
+	int nseg = 0;
+	for (int i = 0; i < g_nglobals; i++) nseg += g_globals[i].nbytes > 0;
+	if (nseg) {
+		uleb(&sec, (uint64_t)nseg);
+		for (int i = 0; i < g_nglobals; i++) {
+			Glob *g = &g_globals[i];
+			if (!g->nbytes) continue;
+			uleb(&sec, 0); /* memory 0 */
+			bput(&sec, 0x41); sleb(&sec, g->addr); bput(&sec, 0x0b);
+			uleb(&sec, (uint64_t)g->nbytes);
+			bwrite(&sec, g->bytes, (size_t)g->nbytes);
+		}
+		section(out, 11, &sec);
+		sec.len = 0;
+	}
 	free(sec.p);
 }
 
@@ -979,8 +1248,8 @@ int main(int argc, char **argv)
 	Buf out = {0};
 	emit_module(&out);
 	write_module(outpath, &out);
-	fprintf(stderr, "wasm-ll-link: %s -> %s (%zu bytes, %d function(s))\n",
-		in, outpath, out.len, g_nfuncs);
+	fprintf(stderr, "wasm-ll-link: %s -> %s (%zu bytes, %d function(s), %d global(s))\n",
+		in, outpath, out.len, g_nfuncs, g_nglobals);
 	free(out.p);
 	free(src);
 	return 0;
