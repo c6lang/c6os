@@ -94,3 +94,22 @@ windowed 临界区地基（P1b 不改善 assoc/GOT_IP），而在**闭源 LMAC/P
 ⇒ **最后一个软件角度彻底闭合**：collision 是真实碰撞/重传耗尽，
 非配置差异、非 CCA、非 windowed 地基。瓶颈在闭源 LMAC/PHY↔空口
 （PPDU 是否辐射、AP 为何不 ACK），软件层不可达，需 SDR 空口抓包。
+
+## 第3轮取证（sub-63）：AP 模式残留假设证伪 + 新线索 +0x214 被清零
+
+- `ieee80211_hostap_send_beacon_process` 入口门 `g_ic+0x214==1` 或
+  (`+0x1e7==1&&+0x1e8!=0`) 在 c6 `0x4202e748` 与 IDF `0x4203ff34` 同形。
+- **决定性**：`wifi_init_process` c6 `0x4203f994` 与 IDF `0x4204bc48`
+  逐指令相同，都在 `memset(g_ic,0,0x2b4)` 后写 `+0x214=1`、`+0x1ea=1`。
+  ⇒ **纯 STA 的 IDF 同样把 +0x214 置 1**（接口初始化位），不是 AP 残留；
+  sub-56 对该位的解释不成立。
+- 真板 GDB：`+0x214=0`、`+0x1e7=0`、`+0x1e8=0`，vif+0x20=1（STA opmode），
+  `+0x1ea=1`；beacon 函数断点 0 命中、beacon 日志 0 ⇒
+  sub-56 的 "311× beacon not Tx done" 是旧强制集成实验副作用，非基线状态。
+- `S3_PURE_STA`（清 +0x214/+0x1e7/+0x1e8）与基线完全一致 ⇒ no-op。
+- `S3_POISON_USED_MSG`（毒化二次派发消息）→ 58×rst:0xc、apfound=0 ⇒
+  该路径不能靠毒化解决，已回退。
+
+**新线索（未解）**：`+0x214` init 置 1 但稳态读回 0 ⇒ c6LOS 的 IC 可能被
+`wifi_deinit`/init 消息二次派发路径清空，而 IDF 稳态应保持。需静态定位
+清零者（OpenOCD 硬件看门点资源不足）。这是当前唯一可查的软件状态差异。
