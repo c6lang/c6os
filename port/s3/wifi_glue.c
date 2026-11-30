@@ -868,6 +868,23 @@ void s3_rx_scan_mgmt(void)
     u32 n;
     /* [0] = 被调用次数（用来确认这条路径真的在跑）  [6] = 环基址 */
     g_rx_grab[0] = g_rx_grab[0] + 1u;
+    /* §3204 ★★★★★ **在扫掠上下文补发 AUTH。**
+     *
+     * `s3_fsm_kick_once` 在 scan-done 回调里跑（窗口深，且扫描正占着 EB 池），
+     * 那里 `ieee80211_send_mgmt` 返回 1（`getmgtframe`→`ic_ebuf_alloc` 失败）。
+     * 本函数在扫描等待循环里每轮都被调，紧接 kick 之后（真板 `[tx] n=1`
+     * 那一轮 EB 已回到 `used=1/64`），窗口也比 kick 浅 ——
+     * 所以在这里用 kick 留在 RTC 0x500003E4 的 node 重试，成功才清槽。 */
+    {
+        u32 np_r = *(volatile u32 *)(void *)0x500003E4u;
+        if (np_r >= 0x3f000000u && np_r < 0x40000000u
+            && *(volatile u32 *)(void *)np_r != 0u) {
+            extern int ieee80211_send_mgmt(void *n, int t, int a);
+            int ar_r = ieee80211_send_mgmt((void *)np_r, 0xB0, 0x00010000);
+            if (ar_r == 0) { *(volatile u32 *)(void *)0x500003E4u = 0u; }
+            s3_ets_printf("[kick] auth=%d\n", ar_r);
+        }
+    }
 #ifdef S3_AUTH_LATE
     /* §2064 ★★★★★ **等 node 真正就绪再发 AUTH**（内联在此 flash 函数里，
      * 不新增任何符号）。§2062 已证明：`s3_wifi_associate` 结尾那次发送
@@ -4002,9 +4019,31 @@ int s3_fsm_kick_once(void)
     np = *(volatile u32 *)(void *)0x500003E4u;         /* s3_auth_push 记的 node */
     s3_ets_printf("[kick] hcb=%d node=%x rc=%u\n", hr, np, rc);
     if (np != 0u) {
-        *(volatile u32 *)(void *)0x500003E4u = 0u;
+        if (np >= 0x3f000000u && np < 0x40000000u) {
+            /* §3202 node 头三个字：+0 自指针（send_mgmt 的判空条件）、
+             * +4 必须是 bssid[0..3] = dc:d8:7c:5a（0x5a7cd8dc）、
+             * +8 是 bssid[4..5] = 0x0000467a。打印出来可以一眼确认
+             * 库回调记下的就是目标 AP 的那条 RC 记录。 */
+            s3_ets_printf("[kick] n=%x %x %x\n",
+                          (unsigned)*(volatile u32 *)(void *)np,
+                          (unsigned)*(volatile u32 *)(void *)(np + 4u),
+                          (unsigned)*(volatile u32 *)(void *)(np + 8u));
+        }
         ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
-        s3_ets_printf("[kick] auth=%d\n", ar);
+        /* §3203 这里在 scan-done 回调的深窗口里，`getmgtframe` 很可能返回 0
+         * （真板 `[kick] auth=1`）⇒ **失败时保留 RTC 槽**，让
+         * s3_wifi_associate 在 scan 返回后的浅上下文重试（见那里）。 */
+        if (ar == 0) { *(volatile u32 *)(void *)0x500003E4u = 0u; }
+        {
+            /* §3202 AUTH 帧取证：lwip 侧的 `__wrap_ieee80211_send_mgmt`
+             * 在调 real send_mgmt 之前会把帧头 32B 存进 `g_s3_auth_frm[]`。
+             * f0=FC/时长、f1=addr1[0..3]（目标 BSSID 前 4 字节）、
+             * f2=addr1[4..5]+addr2[0..1]。f1==0x5a7cd8dc ⇒ 帧确实构造出来了。 */
+            extern volatile unsigned int g_s3_auth_frm[8];
+            s3_ets_printf("[kick] auth=%d f=%x %x %x %x\n", ar,
+                          (unsigned)g_s3_auth_frm[0], (unsigned)g_s3_auth_frm[1],
+                          (unsigned)g_s3_auth_frm[2], (unsigned)g_s3_auth_frm[3]);
+        }
     }
     /* §3200（本轮验证判据 3）★ `*g_wifi_nvs` 是"全局被踩"的哨兵：
      * 它是库的 profile 指针，正确值必须落在 DRAM（0x3fcb…/0x3fcc…/0x3fcd…），
@@ -4537,7 +4576,12 @@ static int s3_wpa_cb_dflt(void)
  *     *(u8*)(vif+152) = a3        ; 写入新状态
  * 状态 1 = AUTH ⇒ 库自己会构造并发送认证帧。 */
 __attribute__((section(".flash.text")))
-static int s3_auth_push(void *bssid)
+/* §3201 **非 static**：`s3_win_wifi_main` 在关联前会用
+ * `esp_wifi_register_wpa_cb_internal()` 注册它自己那张常驻回调表
+ * （`s_wpa_cb_zero`），必须能在那个 TU 里取到本函数的地址填进 slot2(+8)
+ * —— 否则 `s3_wpa_cb_install()` 早先装的表被整张换掉，
+ * 库 `callx8` 到的是"只返回 0"的 stub，RTC 0x500003E4 永远是 0。 */
+int s3_auth_push(void *bssid)
 {
     extern unsigned char g_ic[];
     extern unsigned char g_ic[];
@@ -8040,6 +8084,24 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
         }
 #endif
         (void)s3_wifi_scan();
+        /* §3203 ★★★★★ **scan 返回后的浅上下文补发 AUTH。**
+         *
+         * `s3_fsm_kick_once` 是在 scan-done 事件回调里被调的（窗口很深），
+         * 那里 `ieee80211_send_mgmt` → `auth_construct` → `ieee80211_getmgtframe`
+         * → `ic_ebuf_alloc(0,3,32)` 返回 0（真板 `[kick] auth=1`），
+         * 所以 kick 失败时故意**不清** RTC 0x500003E4。
+         * 现在 scan 已返回、栈回到 `s3_wifi_associate` 这一层（浅 4~5 个窗口），
+         * 用同一个 node 重试一次；成功才清槽，避免 late-auth 重复发。
+         * 格式串复用已有 "[kick] auth=%d"，不新增 DRAM。 */
+        {
+            u32 np2 = *(volatile u32 *)(void *)0x500003E4u;
+            if (np2 != 0u && np2 >= 0x3f000000u && np2 < 0x40000000u) {
+                extern int ieee80211_send_mgmt(void *n, int t, int a);
+                int ar2 = ieee80211_send_mgmt((void *)np2, 0xB0, 0x00010000);
+                if (ar2 == 0) { *(volatile u32 *)(void *)0x500003E4u = 0u; }
+                s3_ets_printf("[kick] auth=%d\n", ar2);
+            }
+        }
         cnx_connect_next_ap();
 #ifdef S3_CONNECT_YIELD
         /* §2536 ★★★★★ **在真正触发关联的那条路径之后让出。**

@@ -1231,8 +1231,28 @@ u32 s3_win_wifi_main(void)
                 for (k = 0u; k < 24u; k++) { s_wpa_cb_zero[k] = (u32)(void *)s3_wpa_cb_stub; }
                 s_wpa_cb_zero[18] = 0u;
             }
+            /* §3201 ★★★★★ **slot2(+8) 必须补成端口自己的 `s3_auth_push`。**
+             *
+             * 这张表是本 TU 注册、并且**整轮常驻**的那一张：后面的
+             * `s3_wpa_cb_install()` 看到 `g_ic+0x1b4 != 0` 就会直接早退，
+             * 不会再把 wifi_glue 那张带 s3_auth_push 的表装回来。
+             * 库在 `cnx_start_handoff_cb` 里的调用序列是
+             *   l32i a6,[g_ic+0x1b4]; l32i a6,[a6+8]; mov a10,bss+4; callx8 a6
+             * 只有 slot2 才把 node(`bssid-4`) 记进 RTC 0x500003E4。
+             * 之前这里填的是"只返回 0"的 stub，真板表现就是
+             *   `[kick] hcb=0 node=0` ⇒ 端口拿不到 node ⇒ AUTH 帧发不出去。
+             * 其余槽保持返回 0；word18(+0x48) **必须保持 0**——库的
+             * `sta_is_wpa3_enabled` 把它当布尔量读，非 0 会改走 SAE/WPA3。 */
+#if defined(S3_AUTH_PUSH) || defined(S3_AUTH_PUSH2) || defined(S3_AUTH_PUSH_CB_ONLY)
+            {
+                extern int s3_auth_push(void *bssid);
+                s_wpa_cb_zero[2] = (u32)(void *)&s3_auth_push;
+            }
+#endif
             s3_ets_printf("[wifi] register_wpa_cb=%d\n",
                        esp_wifi_register_wpa_cb_internal((void *)s_wpa_cb_zero));
+            s3_ets_printf("[reg] s2=%x t=%x\n", (unsigned)s_wpa_cb_zero[2],
+                          (unsigned)(u32)(void *)s_wpa_cb_zero);
             extern u32 s3_wifi_associate(const char *ssid, const char *pass);
             extern int s3_wifi_wait_connected(int ms);
             extern int c6_lwip_wait_ip(int ms);
