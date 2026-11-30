@@ -43,9 +43,10 @@
  *   124 sched_yield    134 rt_sigaction    135 rt_sigprocmask
  *   160 uname           166 umask           169 gettimeofday
  *   172 getpid          173 getppid         174..177 get*id
- *   178 gettid          214 brk             215 munmap
- *   222 mmap            226 mprotect        244 set_thread_area
- *   245 wasm_get_args   261 prlimit64       278 getrandom
+ *   178 gettid          199 socketpair (AF_UNIX only: real duplex in-memory fds)
+ *   214 brk             215 munmap          222 mmap
+ *   226 mprotect        244 set_thread_area 245 wasm_get_args
+ *   261 prlimit64       278 getrandom
  *   291 statx -> -ENOSYS (musl then falls back to fstat/newfstatat)
  *   403 clock_gettime64 412 utimensat_time64 414 ppoll_time64
  *   439 faccessat2
@@ -115,6 +116,21 @@ const POLLWRNORM = 0x0100;
 const TCGETS = 0x5401;
 const TIOCGWINSZ = 0x5413;
 const FIONREAD = 0x541b;
+
+/*
+ * Socket numbers are asm-generic / musl wasm32, NOT x86-64: the generated
+ * sysroot header has __NR_socketpair=199 (x86-64 would be 53).  Only AF_UNIX
+ * socketpair is implementable honestly here: it becomes two connected
+ * in-memory fd descriptions, so read/write/close/EOF are the real fd
+ * operations the guest already performs.  socket/connect/sendmsg/TCP/DNS stay
+ * ENOSYS rather than being faked.
+ */
+const SYS_SOCKETPAIR = 199;
+const AF_UNIX = 1; // AF_LOCAL on Linux
+const SOCK_STREAM = 1;
+const SOCK_DGRAM = 2;
+const SOCK_NONBLOCK = 0o4000;
+const SOCK_CLOEXEC = 0o20000000;
 
 const UTIME_NOW = 0x3fffffff;
 const UTIME_OMIT = 0x3ffffffe;
@@ -258,7 +274,12 @@ export function runWasm(wasmPath, options = {}) {
 		for (const p of host.processes.values()) {
 			if (p.state === 'done' || p.state === 'replaced') continue;
 			for (const desc of p.vfs.fds) {
-				if (desc && desc.kind === 'pipe' && desc.pipe === pipe && desc.endpoint === endpoint) n++;
+				if (!desc) continue;
+				if (desc.kind === 'pipe' && desc.pipe === pipe && desc.endpoint === endpoint) n++;
+				// A socketpair fd owns one read queue and one write queue; both
+				// sides must be counted or close/EOF would be a guess.
+				else if (desc.kind === 'socket' &&
+					(endpoint === 'read' ? desc.rpipe === pipe : desc.wpipe === pipe)) n++;
 			}
 		}
 		return n;
@@ -283,6 +304,7 @@ export function runWasm(wasmPath, options = {}) {
 			table.fds[fd] = null;
 			if (desc) {
 				if (desc.kind === 'pipe') pipes.add(desc.pipe);
+				else if (desc.kind === 'socket') pipes.add(desc.wpipe);
 				table._release(desc);
 			}
 		}
@@ -724,7 +746,8 @@ export function runWasm(wasmPath, options = {}) {
 
 	function isPipeFd(fd) {
 		try {
-			return vfs._get(fd).kind === 'pipe';
+			const kind = vfs._get(fd).kind;
+			return kind === 'pipe' || kind === 'socket';
 		} catch {
 			return false;
 		}
@@ -732,26 +755,69 @@ export function runWasm(wasmPath, options = {}) {
 
 	let pipeSeq = 0;
 
+	function newQueue(nonblock) {
+		return { id: ++pipeSeq, data: Buffer.alloc(0), blocked: new Set(), nonblock: !!nonblock };
+	}
+
 	function makePipe(flags) {
-		const pipe = { id: ++pipeSeq, data: Buffer.alloc(0), blocked: new Set() };
+		const pipe = newQueue(false);
 		const cloexec = !!(asI32(flags) & openFlags.CLOEXEC);
 		const readFd = vfs._alloc({ kind: 'pipe', endpoint: 'read', pipe, refs: 1, cloexec });
 		const writeFd = vfs._alloc({ kind: 'pipe', endpoint: 'write', pipe, refs: 1, cloexec });
 		return [readFd, writeFd];
 	}
 
-	function pipeRead(fd, ptr, len) {
+	/** One queue of a duplex socketpair fd: what it reads, or what it writes. */
+	function socketQueue(desc, endpoint) {
+		return endpoint === 'read' ? desc.rpipe : desc.wpipe;
+	}
+
+	function queueFor(fd, endpoint) {
 		const desc = vfs._get(fd);
-		if (desc.endpoint !== 'read') throw new VfsError(E.EBADF);
-		const pipe = desc.pipe;
-		if (pipe.data.length === 0) {
-			// Give any children that can write this pipe a chance to run
+		if (desc.kind === 'socket') return socketQueue(desc, endpoint);
+		if (desc.kind === 'pipe' && desc.endpoint === endpoint) return desc.pipe;
+		throw new VfsError(E.EBADF);
+	}
+
+	/*
+	 * AF_UNIX socketpair(2): two fds, each able to read what its peer writes.
+	 * Two of the existing byte queues are joined crosswise; no bytes are
+	 * manufactured, and dup/fork/close simply add or drop fd references to
+	 * those queues, so EOF/EPIPE are derived from live fd tables.
+	 */
+	function sysSocketpair(domain, type, protocol, fdsPtr) {
+		checkRange(fdsPtr, 8);
+		if (asI32(domain) !== AF_UNIX) return -E.EAFNOSUPPORT;
+		const flags = asI32(type);
+		const baseType = flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+		if (baseType !== SOCK_STREAM && baseType !== SOCK_DGRAM) return -E.ESOCKTNOSUPPORT;
+		if (asI32(protocol) !== 0) return -E.EPROTONOSUPPORT;
+		const cloexec = !!(flags & SOCK_CLOEXEC);
+		const nonblock = !!(flags & SOCK_NONBLOCK);
+		const a2b = newQueue(nonblock);
+		const b2a = newQueue(nonblock);
+		const fd0 = vfs._alloc({
+			kind: 'socket', rpipe: b2a, wpipe: a2b, refs: 1, cloexec, nonblock,
+		});
+		const fd1 = vfs._alloc({
+			kind: 'socket', rpipe: a2b, wpipe: b2a, refs: 1, cloexec, nonblock,
+		});
+		view().setInt32(asU32(fdsPtr), fd0, true);
+		view().setInt32(asU32(fdsPtr) + 4, fd1, true);
+		return 0;
+	}
+
+	function pipeRead(fd, ptr, len) {
+		const pipe = queueFor(fd, 'read');
+		if (pipe.data.length === 0 && !pipe.nonblock) {
+			// Give any children that can write this queue a chance to run
 			// before reporting EAGAIN/EOF, exactly like a blocking read on a
-			// real pipe would wait for a writer.
+			// real pipe/socket would wait for a writer.
 			pump(() => pipe.data.length > 0 || pipeEndCount(pipe, 'write') === 0);
 		}
 		if (pipe.data.length === 0) {
 			if (pipeEndCount(pipe, 'write') === 0) return 0; // real EOF
+			if (pipe.nonblock) return -E.EAGAIN;
 			if (proc.asyncify && !proc.blockedPipe) {
 				// Suspend this guest until a writer writes or closes.  The
 				// syscall import is Asyncify-instrumented, so unwinding here
@@ -769,23 +835,22 @@ export function runWasm(wasmPath, options = {}) {
 	}
 
 	function pipeWrite(fd, ptr, len) {
-		const desc = vfs._get(fd);
-		if (desc.endpoint !== 'write') throw new VfsError(E.EBADF);
-		if (pipeEndCount(desc.pipe, 'read') === 0) return -E.EPIPE;
+		const pipe = queueFor(fd, 'write');
+		if (pipeEndCount(pipe, 'read') === 0) return -E.EPIPE;
 		const bytes = getBytes(ptr, len);
-		if (desc.pipe.data.length + bytes.length > PIPE_MAX) return -E.EAGAIN;
-		desc.pipe.data = Buffer.concat([desc.pipe.data, bytes]);
-		wakePipeReaders(desc.pipe);
+		if (pipe.data.length + bytes.length > PIPE_MAX) return -E.EAGAIN;
+		pipe.data = Buffer.concat([pipe.data, bytes]);
+		wakePipeReaders(pipe);
 		return bytes.length;
 	}
 
 	function closePipeFd(fd) {
 		const desc = vfs._get(fd);
-		if (desc.kind !== 'pipe') return false;
+		if (desc.kind !== 'pipe' && desc.kind !== 'socket') return false;
 		vfs.fds[asI32(fd)] = null;
-		if (desc.endpoint === 'write' && pipeEndCount(desc.pipe, 'write') === 0) {
-			wakePipeReaders(desc.pipe);
-		}
+		const writeQueue = desc.kind === 'socket' ? desc.wpipe
+			: (desc.endpoint === 'write' ? desc.pipe : null);
+		if (writeQueue && pipeEndCount(writeQueue, 'write') === 0) wakePipeReaders(writeQueue);
 		return true;
 	}
 
@@ -1040,7 +1105,12 @@ export function runWasm(wasmPath, options = {}) {
 		let kstat;
 		if (isPipeFd(fd)) {
 			const desc = vfs._get(fd);
-			kstat = { ...vfs._syntheticStdKstat(), mode: 0o10000, size: BigInt(desc.pipe.data.length) };
+			const queue = desc.kind === 'socket' ? desc.rpipe : desc.pipe;
+			kstat = {
+				...vfs._syntheticStdKstat(),
+				mode: desc.kind === 'socket' ? 0o140000 : 0o10000,
+				size: BigInt(queue.data.length),
+			};
 		} else {
 			kstat = vfs.fstat(asI32(fd));
 		}
@@ -1186,6 +1256,7 @@ export function runWasm(wasmPath, options = {}) {
 		if (desc.kind === 'pipe') {
 			return desc.endpoint === 'read' ? desc.pipe.data.length : 0;
 		}
+		if (desc.kind === 'socket') return desc.rpipe.data.length;
 		if (desc.kind === 'std') {
 			if (desc.hostFd !== 0) return null; // stdout/stderr: write-only here
 			// Node has no portable non-blocking "bytes waiting" query on
@@ -1211,6 +1282,7 @@ export function runWasm(wasmPath, options = {}) {
 		if (desc.kind === 'pipe') {
 			return desc.endpoint === 'write' && pipeEndCount(desc.pipe, 'read') > 0;
 		}
+		if (desc.kind === 'socket') return pipeEndCount(desc.wpipe, 'read') > 0;
 		if (desc.kind === 'std') return desc.hostFd === 1 || desc.hostFd === 2;
 		// Regular files are always poll-writable (as on Linux); directory and
 		// O_PATH handles have no determined write readiness.
@@ -1282,8 +1354,9 @@ export function runWasm(wasmPath, options = {}) {
 			case 3: { // F_GETFL
 				if (isPipeFd(fd)) {
 					const desc = vfs._get(fd);
-					const base = desc.endpoint === 'read' ? openFlags.RDONLY : openFlags.WRONLY;
-					return base | (desc.statusFlags ?? 0);
+					const base = desc.kind === 'socket' ? openFlags.RDWR
+						: (desc.endpoint === 'read' ? openFlags.RDONLY : openFlags.WRONLY);
+					return base | (desc.statusFlags ?? 0) | (desc.nonblock ? openFlags.NONBLOCK : 0);
 				}
 				return vfs.flagsOf(fd);
 			}
@@ -1343,11 +1416,16 @@ export function runWasm(wasmPath, options = {}) {
 						}
 						if (isPipeFd(fd)) {
 							const d = vfs._get(asI32(fd));
-							if (d.endpoint === 'read' && pipeEndCount(d.pipe, 'write') === 0) {
-								revents |= POLLIN | POLLHUP;
-							}
-							if (d.endpoint === 'write' && pipeEndCount(d.pipe, 'read') === 0) {
-								revents |= POLLHUP;
+							if (d.kind === 'socket') {
+								if (pipeEndCount(d.rpipe, 'write') === 0) revents |= POLLIN | POLLHUP;
+								if (pipeEndCount(d.wpipe, 'read') === 0) revents |= POLLHUP;
+							} else {
+								if (d.endpoint === 'read' && pipeEndCount(d.pipe, 'write') === 0) {
+									revents |= POLLIN | POLLHUP;
+								}
+								if (d.endpoint === 'write' && pipeEndCount(d.pipe, 'read') === 0) {
+									revents |= POLLHUP;
+								}
 							}
 						}
 						if ((events & writeMask) && fdWritable(fd)) {
@@ -1802,6 +1880,8 @@ export function runWasm(wasmPath, options = {}) {
 				view().setInt32(asU32(a1) + 4, writeFd, true);
 				return 0;
 			}
+			case SYS_SOCKETPAIR: // socketpair(domain, type, protocol, fds[2])
+				return sysSocketpair(a1, a2, a3, a4);
 			case 61:
 				return sysGetdents64(a1, a2, a3);
 			case 62:
