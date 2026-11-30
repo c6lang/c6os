@@ -113,3 +113,18 @@ windowed 临界区地基（P1b 不改善 assoc/GOT_IP），而在**闭源 LMAC/P
 **新线索（未解）**：`+0x214` init 置 1 但稳态读回 0 ⇒ c6LOS 的 IC 可能被
 `wifi_deinit`/init 消息二次派发路径清空，而 IDF 稳态应保持。需静态定位
 清零者（OpenOCD 硬件看门点资源不足）。这是当前唯一可查的软件状态差异。
+
+## 第4轮取证（sub-64）：+0x214 清零者静态定位 —— 假设彻底关闭
+
+- 全量 objdump 扫描：c6 29 处 / IDF 14 处写 `g_ic+0x214`；唯一写 0
+  处 c6 `0x4202e7ed` 与 IDF `0x4203ffd9` **逐指令一致**（均在
+  `ieee80211_hostap_send_beacon_process` 入口）。其余均写 1。
+- `wifi_deinit` c6 `0x4203f986` / IDF `0x4204bc3d` 清 `+0x1e9`
+  （状态 3），**完全不碰 +0x214** ⇒ sub-63 的 deinit 假设不成立。
+- `+0x214=0` 是 beacon 门控的状态后果（该位只门控 beacon TX），
+  不能解释 collision；`S3_PURE_STA` 已证 no-op。
+- **不存在可单变量阻止的 c6 特有清零路径** ⇒ 无软件动作可做。
+
+⇒ 第2-4轮所有软件状态差异假设（coex/CCA、AP 模式残留、+0x214 清零者）
+全部关闭；collision 定位在闭源 LMAC/PHY↔空口（TX-done 到达、nibble=4、
+重传耗尽），软件层不可达，需 SDR 空口证据。工程软件侧取证穷尽。
