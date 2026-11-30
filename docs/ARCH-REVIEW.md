@@ -16189,3 +16189,38 @@ RC 槽、node 绑定、beacon 标志清理）全部穷尽并否证。已保留 3
 **目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
 根因从"硬件中断缺失"精确修正为"pp_post(23/25,data=0)信号被wrapper吞没+
 硬件TxError"——更具体但仍需多周 RTOS 上下文地基重构（超作业边界）。
+
+### §3183-§3188 第293轮 sub-58：精确放行 pp_post(23,data=0) → 最终闭合
+
+针对 sub-57 精确定位断点（__wrap_pp_post 吞 pp_post(23,data=0)）的
+针对性修复实验：
+- 变体 A（ISR 内放行）：`ppq==23&&data==0 → __real_pp_post(23,0)` →
+  **57× rst:0xc**（Saved PC=_vec_default）⇒ ISR 上下文调 pp_post 非法。
+- 变体 B（任务上下文 drain）：信号到达 ppTask，但
+  `sched is null` + j self 冻结（337/335 行），`m f auth=0`、trc bit23
+  未清、无 assoc/GOT_IP、`rst:0xc=0`。
+- 精确定位：`lmacProcessTxComplete` 按硬件 qidx0 **TxError(nibble=4)**
+  分发到 retry-fail → rcGetSched NULL → rcReachRetryLimit 自旋。
+  ic_set_trc/vif+228 就位仍不足；sub-19 早期冻结的前提差异未改变结论。
+
+⇒ 最终闭合：即使打通信号投递，硬件 TxError 状态使 AUTH 仍无法发出。
+所有 58 个子代理的软件单变量/集成路径全部穷尽。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38（wifi_glue.c=513979d9）、
+`cone0=126 tx=9 rst:c=0 apfound=1 sched null=0`、git 干净。
+
+### §3189 完整攻坚收官（293 轮最终结论）
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+
+最终根因（sub-57/58 精确定位）：`pp_post(23,data=0)` 信号投递 +
+硬件 TxError(nibble=4) 状态机 → rcGetSched 未附着 → rcReachRetryLimit
+自旋，AUTH 无法发出。修复需要 windowed-ABI 下"硬件 TX-done → ppTask
+→ rcGetSched 附着"的完整 RTOS 向量/上下文地基重构（多周独立立项工程），
+超出当前单变量作业边界。
+
+**已保留的通用基础设施修复（门控，默认构建不受影响）**：
+1. `S3_IC_SET_TRC`：ic_set_trc 初始化库 RC/trc 槽（trc+96 合法）；
+2. `S3_VIF_NODE_FIX`：vif+228 绑定合法 node + state=2(AUTH) 直调；
+3. 多个对抗性纠错与诊断归档（§ARCH-REVIEW 全程）。
+
+基线稳定、所有实验已回退、工作区干净。目标需独立立项后续工程。
