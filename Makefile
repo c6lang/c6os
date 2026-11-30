@@ -228,11 +228,17 @@ $(BUILD)/obj/abi_thunk.o: port/s3/abi_thunk.S
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) -mabi=call0 -c $< -o $@
 
-# -Wa,--no-transform 只加在**能通过编译**的 windowed 单元上（w2c.S / win_island.c）。
-# 原因：汇编器默认会把 retw 收窄成 retw.n，而窄格式在"需要窗口欠载"时是非法
-# 指令（真板 JTAG 实测：windowbase=3、windowstart=0x8、epc1=retw.n、cause=0）。
-# 关键洞察：**恢复执行后的第一次返回**必须是宽 retw —— 欠载会把下一层窗口填
-# 回来，之后各层的 retw.n 就都合法了。
+# -Wa,--no-transform 的作用范围（本轮真板 + 反汇编确认）：
+#   * 对**手写汇编**有效：gas 默认把 24bit `retw` 收窄成 16bit `retw.n`，
+#     关掉 transform 后保持宽格式；
+#   * 对**C 代码无效**：`-Os` 下 GCC 自己就直出 `retw.n`（看 `-S` 的 .s
+#     就有，不是汇编器改的），-Wa,--no-transform 救不了 C 函数尾。
+#     所以 C 单元的恢复点必须像 port/s3/wifi_win2.c 那样，在函数尾写
+#     `__asm__ __volatile__("retw")` 显式收尾。
+# 为什么需要宽 retw：窄 `retw.n` 不做窗口欠载检查，任务切回后祖先窗口还在
+# 栈里时它就是非法指令（真板 JTAG 实测：windowbase=3、windowstart=0x8、
+# epc1=retw.n、cause=0）。恢复执行后的**第一次返回**必须是宽 retw，欠载会把
+# 下一层窗口填回来，之后各层的 retw.n 就都合法了。
 # wifi_glue.c 加不了：它太大，关掉 transform 后分支偏移会越界（汇编报错）。
 # W2C 壳的两种实现（§231）：默认带着窗口 spill；S3_W2C_MIN=1 时换成极简版
 # （只 entry+callx0+retw，不做任何窗口操作），用来对照真板上的窗口相关故障。
@@ -283,10 +289,10 @@ $(BUILD)/obj/wifi_glue.o: port/s3/wifi_glue.c port/s3/wifi_win2.h $(S3_HDRS)
 	$(XTGCC) -mabi=$(S3_SHIM_ABI) $(S3_CDEFS) $(S3_SHIM_OPT) -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
 
 # §§NEW ★★★★★ **宽 retw 单元。**
-# windowed 函数尾的 `retw` 默认会被 gas 收窄成 `retw.n`，而窄格式不做窗口
-# 欠载检查：任务切回后祖先窗口还在栈里时，它就是非法指令（真板 cause=0、
-# pc=s3_ets_timer_dispatch+0xba 的 retw.n、ps.WOE=0/WINDOWSTART=0x6）。
-# wifi_glue.c **不能**整体加 -Wa,--no-transform：gas 一关 transform 就不再
+# 这里的 `-Wa,--no-transform` + 函数尾显式 `__asm__("retw")` 才有效：
+# 前者只管**汇编**不再把 24bit retw 收窄；C 代码在 -Os 下是 **GCC 自己**
+# 直出 `retw.n` 的（`-S` 可见），必须靠显式内联汇编收尾。
+# 不放宽整个 wifi_glue.c：gas 一关 transform 就不再
 # 做分支松弛，编译器直出的窄分支（bnez.n 等）位移越界就汇编报错（见 lwIP
 # 那段注释）。所以把恢复点上那批函数单独放这个小文件里，只对它关 transform。
 $(BUILD)/obj/wifi_win2.o: port/s3/wifi_win2.c port/s3/wifi_win2.h $(S3_HDRS)
