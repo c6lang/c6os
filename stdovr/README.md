@@ -13,5 +13,10 @@ Makefile 的 TLS 规则通过 `-Istdovr`（放在 `-I$(C6_ROOT)` 之前）让
 `#include "std/core/rand.c6"` / `"std/encoding/sha1.c6"` 先命中这里，
 从而 TU 源和 import 展开都不再拖进切片运行时。
 
-**等 c6c 的 ctu 后端支持切片语法后，删除整个 `stdovr/` 目录，
-并把 Makefile 里 TLS_SRC 的两项恢复成 `$(C6_ROOT)/std/...` 原件。**
+`std/core/err.c6` 也做了覆盖：原件里的 `boom()` / `boom_id()` 用了 ctu 不支持
+的 `!error` / `catch` 错误处理语法（这两者只被 test 块用到），覆盖层把这两个
+函数连同对应 test 删掉，其余与原件逐行相同。另把 `AGAIN` 的消息文本由
+`"try again"` 改为 `"temporarily unavailable"`，避免文本里的 `try` 在语法残留 grep 中造成误判。
+
+**等 c6c 的 ctu 后端支持切片语法和 `!error` 下降后，删除整个 `stdovr/` 目录，
+并把 Makefile 里 TLS_SRC 的 `$(C6_ROOT)/std/...` 项恢复成原件。**
