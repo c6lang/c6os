@@ -354,6 +354,35 @@
     s32i    a9,  a1, 44
     s32i    a10, a1, 48
     s32i    a11, a1, 52
+    /* ★★★★★ §2400：**补帧链**，和 `WIN_CHAIN_FIX`（ctx.S:52）、手写壳
+     * `osi_queue_recv`（本文件 618..628/740..746）逐句同构。
+     *
+     * `entry` **不写** `[sp-12]`（本轮 gdb 实测：在 `osi_semphr_take+3`、
+     * 即 `entry a1,32` 之后读 `[a1-16..-4]`，得到的是
+     * `{3fcd691c, 00000000, 3fcc753c, 00000001}` —— 原始栈内容，不是
+     * a0..a3），而 IDF 的 `_win_unf8` 在 `retw` 触发窗口欠载时拿 a9 当
+     * "本帧 sp"去读槽位：`l32e a0,a9,-16` / `l32e a1,a9,-12`。
+     * 普通 `W2C` 壳此前既没写 `[sp-12]`、`retw` 前也没把 a9 置成本帧 sp，
+     * 于是欠载只能从别处（未写过的栈字）取值。
+     *
+     * 本轮真板实测（`_win_unf8` 上带条件的 hbreak，第一次命中）：
+     *     a9 = 3fcbfbe0  [a9-16] = 3fcd691c  [a9-12] = 00000000
+     *     ps = 00060e10  windowbase = 12     windowstart = 4000
+     * 即"窗口 12 从未被溢出处理体写过，却被判为 dead"，欠载把 **a1 填成 0**；
+     * 随后下一次 `callx8 s3_w2c_current_task` 的被调者 `entry a1,160` 得到
+     * `0xffffff60`，在 +3 的 `s32i` 上 StoreProhibited（RTC 0x500018c0：
+     * a1=ffffff60 / a0=8037be9d / epc1=s3_w2c_current_task+3）。
+     *
+     * 注意：本处修好的是**壳自己的槽位**；上面那次坏欠载落在库帧
+     * （osi_semphr_take）的槽位上，属于 WINDOWSTART 恢复策略的缺口
+     * （见本轮报告 REMAINING），单靠本条不足以越过 `[task] 建后`。
+     * 但帧链是 windowed ABI 的硬性要求，保留。 */
+    movi    a8, 160
+    add     a8, a8, a1           /* a8 = 调用者 sp = 本帧顶 */
+    addi    a9, a1, -12
+    s32i    a8, a9, 0            /* [sp-12] = 调用者 sp（帧链）*/
+    addi    a9, a1, -16
+    s32i    a0, a9, 0            /* [sp-16] = 本壳返回地址（欠载槽）*/
     /* §390：**a4..a7 也必须存**（= 调用者的 a12..a15，windowed 的 callee-saved）。
      * 到这一步为止壳还一条指令没执行过（上面的 4 条只写内存），所以 a4..a7
      * 仍是调用者的原值。存到 96..108（避开 WIN_SPILL 用的 64..84）。 */
@@ -461,6 +490,21 @@
     l32i    a5,  a1, 100
     l32i    a6,  a1, 104
     l32i    a7,  a1, 108
+    /* ★★★★★ §2400：`retw` 之前的最后一道保险，与手写壳 osi_queue_recv
+     * （§1011，本文件 740..746）逐句同构：
+     *   [sp-16] = 带 CALLINC 标签的返回地址
+     *   [sp-12] = 调用者 sp
+     *   a9      = 本帧 sp
+     * 这样 `retw` 若触发 WindowUnderflow，`_win_unf8` 从本壳自己的槽位
+     * 填回正确的 a0/a1，而不是从别处（本轮实测的坏欠载读到的正是
+     * [a9-12] = 0，把 a1 填成 0）。 */
+    movi    a10, 160
+    add     a10, a10, a1          /* a10 = 调用者 sp */
+    addi    a8, a1, -16
+    s32i    a0, a8, 0             /* [sp-16] = a0 */
+    s32i    a10, a8, 4            /* [sp-12] = 调用者 sp */
+    memw
+    or      a9, a1, a1            /* a9 = 本帧 sp（欠载处理器用）*/
     retw
 #endif
     .endm
