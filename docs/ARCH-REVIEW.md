@@ -16155,3 +16155,37 @@ RC 槽、node 绑定、beacon 标志清理）全部穷尽并否证。已保留 3
 基础设施修复（门控，默认构建不受影响）：ic_set_trc、vif+228+state=2、
 以及多个对抗性纠错归档。**根因修复需独立立项的多周 RTOS 中断地基重构**，
 超出当前单变量作业边界。目标未达成，`goal-1` 保持 active。
+
+### §3175-§3181 ★★★★★★ 第293轮 sub-57：中断层验证 → 根因精确定位（修正此前描述）
+
+**修正此前"硬件 TX-done 中断缺失"的描述**：中断层完全正常！
+- 寄存器采样：`0x60033C3C=0x01004020→0`（事件被 ISR 读走并清）；
+  hook 采样 `macev=0x79e0` **含 bit7 (0x80) = TX-done 事件确实到达 ISR**；
+  安装 ISR `s_wifi_isr_fn[0]=wDev_ProcessFiq@0x42025cac`，调用 89→122/5.5s。
+- 反汇编 `wDev_ProcessFiq`：`hal_mac_interrupt_get_event` → clr →
+  `bbci a2,7 → lmacPostTxComplete@0x40005358`（TX 分支接线完整，非"只接 RX"）。
+
+**精确断点（指令级）**：
+- ROM `lmacPostTxComplete` 发 `pp_post(23, data=0)`；
+- 端口 `__wrap_pp_post@0x4037dc8b` 的 `beqz a3,+0x18`
+  （源码 `if (data==0u) return 0;`）**无条件吞掉该信号**；
+- 导致 `ppTask index23 → lmacProcessTxComplete → lmacProcessTxSuccess/
+  rcGetSched → ppProcTxDone(清 trc bit23)` 整段从不执行。
+- 硬件 qidx0 状态 nibble=4（**TxError**），即便放行也走
+  `lmacProcessTxError` 而非 TxSuccess。
+
+最小实验：GDB 劫持 PC 直调 `lmacProcessTxComplete` → txq 3→2（qidx0 清），
+但 trc bit23 仍 1、`m f auth` 无推进、无 assoc/GOT_IP、无 rst:c ⇒
+强制下游处理也不能恢复（因硬件 TxError 状态）。
+
+⇒ **最终根因（精确定位）**：`__wrap_pp_post` 吞没 `pp_post(23/25, data=0)`
+信号 + 硬件 TxError，而非中断向量/事件层。修复需独立立项：
+正确投递 pp_post data==0 信号（sub-19 早期放行致冻结，需配套 RTOS 上下文）。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38（wifi_glue.c=513979d9）、
+`cone0=126 tx=9 rst:c=0 apfound=1`、git 干净。
+
+### §3182 第293轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+根因从"硬件中断缺失"精确修正为"pp_post(23/25,data=0)信号被wrapper吞没+
+硬件TxError"——更具体但仍需多周 RTOS 上下文地基重构（超作业边界）。
