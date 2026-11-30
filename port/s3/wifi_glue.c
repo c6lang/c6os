@@ -9373,6 +9373,74 @@ int __wrap_misc_nvs_init(void)
     return __real_misc_nvs_init();
 }
 
+/* §2600 ★★★★★ **两处收口：menuconfig 被清零 + `g_wifi_nvs_cfg` 被释放。**
+ *
+ * 现场（GDB + 反汇编 ieee80211_nvs.o，不是猜的）：
+ *   `g_wifi_nvs`      @0x3fcbb13c = 0x3fcd7e74 (&s_wifi_nvs)  ← **不是 NULL**
+ *   `g_wifi_nvs_cfg`  @0x3fcd7e70 = 0                         ← 崩的就是它
+ *   `wifi_nvs_set+43: l8ui a14, a5, 33`（a5 = cfg + type*52），EXCVADDR=0x21
+ *   返回地址 0x8204025c = `wifi_set_mode_process+253`
+ * ⇒ ppTask 重放队列里的 0x30a(WIFI_SET_MODE) 消息时踩空。
+ *
+ * `g_wifi_nvs_cfg` 只由 `wifi_nvs_cfg_init()` 建、`wifi_nvs_deinit()` 释放：
+ * 第二次跑 `wifi_init_process` → `wifi_nvs_init()` → `wifi_nvs_load()` 失败
+ * → `wifi_deinit()` → `wifi_nvs_deinit()`（`wifi_deinit` 在 ioctl.o，跨目标
+ * 文件调用，可以 wrap）。表被释放后，后续 set 就 NULL+0x21。
+ *
+ * 第 ② 个缺陷同一现场：`wifi_init_process` 先 `wifi_nvs_init()` 再
+ * `wifi_lmac_init(msg[12])`，而 `wifi_lmac_init` 只读全局
+ * `g_wifi_menuconfig` 建 eb 池。`g_wifi_menuconfig` 在
+ * `esp_wifi_init_internal` 里被 `wifi_menuconfig_init()` **先 memset 104 字节**
+ * —— 我们在 `esp_wifi_init_internal` 之前做的预填因此全被清掉，库于是打印
+ * `Init static rx buffer num: 0` / `esf_buf_setup_static: alloc eb fail`。
+ * `wifi_nvs_init` 正好夹在这两步之间，把预填挪到这里就生效。 */
+__attribute__((section(".flash.text"), noinline))
+int __wrap_wifi_nvs_init(void)
+{
+    extern int __real_wifi_nvs_init(void);
+    extern void s3_prefill_menuconfig(void);
+    extern void s3_prep_desc_cnt(void);
+
+    /* 库刚 memset 过 g_wifi_menuconfig；在 `wifi_lmac_init` 读它之前重新填好。 */
+    s3_prefill_menuconfig();
+    /* eb 描述符的 (上限/已用) 计数也补一遍（deinit 后可能被清）。 */
+    s3_prep_desc_cnt();
+    return __real_wifi_nvs_init();
+}
+
+/* 兜底：表若已被 `wifi_nvs_deinit` 释放，`wifi_nvs_set` 会 NULL+0x21。
+ * `wifi_nvs_cfg_init()` 在“表已存在”时直接返回 0，只有表为空才重新 osi_malloc
+ * 并填好 86 个 item（item 的 data 指针是链接期写死的 &s_wifi_nvs+off，重建有效）。
+ * 只有在重建也失败时才跳过一次 set —— mode/config 的运行时状态由 IC/VIF
+ * 承担，NVS 只是持久化副本，跳过不影响扫描/关联。 */
+__attribute__((section(".flash.text"), noinline))
+int __wrap_wifi_nvs_set(unsigned int type, void *arg)
+{
+    extern int __real_wifi_nvs_set(unsigned int type, void *arg);
+    extern int wifi_nvs_cfg_init(void);
+    extern int s3_ets_printf(const char *, ...);
+
+    /* §2601 第二次 `wifi_init_process` 的 memset 会清掉 `g_ic+0x1b4` 的
+     * WPA 回调表指针。`wifi_set_mode_process`（本函数的上游）跑完就轮到
+     * 队列里的 SET_CONFIG，库在 `wifi_set_config_process` 里会
+     * `a8 = *(g_ic+0x1b4); l32i a9, a8, 0x48` —— a8==0 就是
+     * TRAP cause=0x1c vaddr=0x48（本轮真板现场，调用者 0x42041272）。
+     * 这里在 mode 落盘前把表补装回去（install 自己带非空早退）。 */
+    {
+        extern unsigned char g_ic[];
+        extern void s3_wpa_cb_install(void);
+        if (*(volatile u32 *)(void *)(g_ic + 0x1b4u) == 0u) {
+            s3_wpa_cb_install();
+        }
+    }
+    if (wifi_nvs_cfg_init() != 0) {
+        s3_ets_printf("[nvs] set(%u) skipped: cfg table unavailable\n",
+                      (unsigned)type);
+        return 0;
+    }
+    return __real_wifi_nvs_set(type, arg);
+}
+
 extern int __real_ic_create_wifi_task(void);
 #ifdef S3_WRAP_STA_CONNECT
 /* §1866 ★★★★ `ieee80211_sta_connect` 的入口/出口取证：
@@ -12102,6 +12170,18 @@ int s3_pp6_dispatch(u32 d)
         return -3;
     }
     { extern void s3_pp_note(u32 code); s3_pp_note(code); }   /* §1703 码环 */
+    /* §2602 ★★★★★ **调用前重新读 handler 再判一次。**
+     * 真板现场（本轮）：`[v3]wifi|mode : sta` 之后的 ppq==6 分发里
+     * `TRAP cause=0x14 pc=0 vaddr=0 a0=0x82015d1a` —— 返回地址正是
+     * `s3_pp6_dispatch` 里 `callx8 a4` 的下一条。a4 在入口处通过了
+     * `0x40370000..0x43000000` 的区间检查，却在 `s3_pp_note()`（一次
+     * call8）之后变成 0（mode 处理期间窗口被切换/消息被复用都会造成
+     * 寄存器/消息字段变化）。这里从消息里**重新读** `msg[4]` 并再判一次，
+     * 绝不对 0 发 callx8；不合法就交回原队列路径。 */
+    fn = *(volatile u32 *)(void *)(d + 4u);
+    if (fn < 0x40370000u || fn >= 0x43000000u) {
+        return -3;
+    }
     s_pp6_busy = 1u;
     r = ((s3_msg_fn)(void *)fn)((void *)d);
     s_pp6_busy = 0u;

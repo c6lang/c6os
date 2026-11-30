@@ -3339,7 +3339,8 @@ WIFI_WRAP := -Wl,--wrap=wifi_menuconfig_init -Wl,--wrap=misc_nvs_init \
              -Wl,--wrap=ppTask -Wl,--wrap=ieee80211_timer_process -Wl,--wrap=ieee80211_send_probereq -Wl,--wrap=ieee80211_regdomain_is_active_scan -Wl,--wrap=ieee80211_regdomain_check_channel -Wl,--wrap=scan_bitmap_to_channel_list -Wl,--wrap=wifi_set_channel_process -Wl,--defsym=__wrap_wifi_set_channel_process=s3_wrap_set_channel -Wl,--wrap=set_channel_rfpll_freq -Wl,--wrap=wDev_AppendRxBlocks \
              -Wl,--wrap=ic_tx_pkt \
              -Wl,--wrap=lmacTxDone -Wl,--wrap=ppProcTxDone \
-             -Wl,--wrap=ppRxPkt
+             -Wl,--wrap=ppRxPkt \
+             -Wl,--wrap=wifi_nvs_init -Wl,--wrap=wifi_nvs_set
 # §846: S3_TARGET_BSSID 时在 flash 侧 wrap get_ap_records，把扫描结果的 BSSID
 # 改成目标 weforpay.com（wifi_glue.c 保持字节不变，避免破坏脆弱的同步扫描）
 ifdef S3_TARGET_BSSID
