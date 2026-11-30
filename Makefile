@@ -2,13 +2,14 @@
 # 用法：make C6_ROOT=/path/to/c6 s3
 
 C6_ROOT ?= $(HOME)/c6
-# c6 编译器：默认用 c6 自己那份（$(C6_ROOT)/tcc/c6）。
-# 注意：新项目 c6c（/home/winger/c6/c6c/build/c6c）**不能**用来做这套构建 ——
-# 它只出 native ELF/汇编，没有"输出 C99 源码"的模式，而我们的流程是
-# c6→C99→xtensa-gcc。2026-11-16 老 c6 的可执行文件丢过一次，用
-#   make -C /home/winger/c6/tcc -j8 c6
-# 重新编出来即可。
+# c6 编译器：用 c6c（自举编译器，安装为 $(C6_ROOT)/tcc/c6 或 PATH 里的 c6c）。
+# 流程是 c6→C→xtensa-gcc，所以每条规则要显式给后端开关 `--emit-ctu`：
+# 它是 per-TU 的真 C ABI 后端（一个输入出一个 .c：纯 C、无 s_ 前缀、无 x86 asm、
+# 不带运行时、不需要 main），专供交叉编译用；`-c` 不是它要的写法，别加。
+# （老的 `--emit-c` 是 C99 后端，输出带运行时假设，这里不再用。）
+# `-o <目录>/` 由 c6c 展开成 `<目录>/<输入名>.c`（一个输入一个输出）。
 C6CC    ?= $(C6_ROOT)/tcc/c6
+C6_EMIT_C ?= --emit-ctu
 XTP     := $(HOME)/.c6os/toolchain/xtensa-esp-elf/bin/xtensa-esp32s3-elf-
 XTGCC   := $(XTP)gcc
 # Xtensa 的两种 ABI：call0（本项目原来的选择）/ windowed（IDF 的闭源 WiFi·PHY
@@ -134,14 +135,14 @@ S3_HDRS := $(wildcard include/c6os/*.h include/los/*.h)
 define S3_C_RULE
 $(BUILD)/c99/$(notdir $(1:.c6=.c)): $(1) $(S3_HDRS)
 	@mkdir -p $(BUILD)/c99
-	$(C6CC) -B $(C6_ROOT)/tcc -Iinclude -I$(C6_ROOT) $(S3_C6FLAGS) -DC6OS_S3_DIAG -c -o $(BUILD)/c99/ $(1)
+	$(C6CC) -B $(C6_ROOT)/tcc -Iinclude -I$(C6_ROOT) $(S3_C6FLAGS) -DC6OS_S3_DIAG $(C6_EMIT_C) -o $(BUILD)/c99/ $(1)
 	@sed -i -E 's/unsigned char (__c99_d[0-9]+)\[/unsigned char __attribute__((aligned(4))) \1[/g' $(BUILD)/c99/$(notdir $(1:.c6=.c))
 endef
 $(foreach src,$(S3_C6),$(eval $(call S3_C_RULE,$(src))))
 
 $(BUILD)/obj/%.o: $(BUILD)/c99/%.c
 	@mkdir -p $(BUILD)/obj
-	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(XTGCC) $(XTFLAGS) -std=gnu17 -Iinclude -c $< -o $@
 
 $(BUILD)/obj/s3fast.o: port/s3/fast.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
@@ -3770,7 +3771,7 @@ $(LWIP_DIR)/liblwip.a: $(LWIP_OBJS)
 netcheck:
 	@mkdir -p $(BUILD)/netcheck
 	$(C6CC) -B $(C6_ROOT)/tcc -Iinclude -I$(C6_ROOT) -Iport/s3/lwip/posix \
-		-c -o $(BUILD)/netcheck/ tests/t_s3_net.c6
+		$(C6_EMIT_C) -o $(BUILD)/netcheck/ tests/t_s3_net.c6
 	@$(XTGCC) -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common -mlongcalls \
 		-Iport/s3/lwip -I$(LWIP_SRC)/include -c $(BUILD)/netcheck/t_s3_net.c -o $(BUILD)/netcheck/t_s3_net.o
 	@echo "netcheck: OK（c6 头 + lwIP POSIX 层两侧都能编）"
@@ -3817,8 +3818,8 @@ tls12live:
 #   3) xtensa-gcc 按 -mabi=windowed 编成对象，归档成 build/wifi/tls/libtls.a。
 TLS_DIR   := $(WIFI_DIR)/tls
 TLS_SRC   := $(C6_ROOT)/std/core/types.c6 $(C6_ROOT)/std/core/bits.c6 \
-             $(C6_ROOT)/std/core/rand.c6 $(C6_ROOT)/std/encoding/aes.c6 \
-             $(C6_ROOT)/std/encoding/sha256.c6 $(C6_ROOT)/std/encoding/sha1.c6 \
+             stdovr/std/core/rand.c6 $(C6_ROOT)/std/encoding/aes.c6 \
+             $(C6_ROOT)/std/encoding/sha256.c6 stdovr/std/encoding/sha1.c6 \
              $(C6_ROOT)/std/net/x25519.c6 \
              net/aes_gcm.c6 net/tls12_prf.c6 net/rsa_verify.c6 \
              net/cert_parse.c6 net/tls12_hs.c6
@@ -3831,12 +3832,12 @@ $(TLS_DIR)/src/$(notdir $(1)): $(1) tools/c6_strip_tests.py
 	python3 tools/c6_strip_tests.py $$< $$@
 $(TLS_DIR)/c99/$(notdir $(basename $(1))).c: $(TLS_DIR)/src/$(notdir $(1)) $(S3_HDRS)
 	@mkdir -p $(TLS_DIR)/c99
-	$(C6CC) -B $(C6_ROOT)/tcc -Iinclude -I$(C6_ROOT) -Iport/s3/lwip/posix \
-		-c -o $(TLS_DIR)/c99/ $$<
+	$(C6CC) -B $(C6_ROOT)/tcc -Istdovr -Iinclude -I$(C6_ROOT) -Iport/s3/lwip/posix -I. \
+		$(C6_EMIT_C) -o $(TLS_DIR)/c99/ $$<
 $(TLS_DIR)/obj/$(notdir $(basename $(1))).o: $(TLS_DIR)/c99/$(notdir $(basename $(1))).c
 	@mkdir -p $(TLS_DIR)/obj
 	$(XTGCC) -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common \
-		-mlongcalls -mtext-section-literals -Iinclude -c $$< -o $$@
+		-std=gnu17 -mlongcalls -mtext-section-literals -Iinclude -c $$< -o $$@
 endef
 $(foreach src,$(TLS_SRC),$(eval $(call C6_TLS_RULES,$(src))))
 
