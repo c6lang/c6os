@@ -15806,3 +15806,46 @@ RX/TX-done 消息布局——从 ROM 分派点/真实 eb 构造，而非合成 8
 **重大进展**：ppTask 已能被稳定驱动（过滤危险 ioctl + 合法 timer 消息
 分发 15 次无崩溃）——这是 284 轮来首次让库消息循环稳定运行。剩余障碍是
 合成完成消息触发 sched is null，需真实 ROM 消息布局。
+
+### §3094-§3099 第284轮 sub-45：完成消息冻结源定位（PARTIAL）
+
+从当前 ELF 反汇编 `sched is null` 的 xref：字符串在 `.data`
+（`0x3fcb7d7d`，随构建漂移）被 `rcReachRetryLimit` 引用两处——`sched==0`
+和 `sched->28(byte)==0`；两处打印后都是** deliberate `j self` 死循环**
+（不是异常）。调用者为 `lmacProcessShortRetryFail`/`lmacProcessLongRetryFail`，
+由 ppTask index23 → `lmacProcessTxComplete` 按硬件 TXQ 状态位分发到
+`lmacProcessCtsTimeout`/retry-fail；`sched` 来自 `our_instances_ptr[0]+qidx*40`
+（GDB 冻结态实测 `our_instances_ptr[0]=0x3fcef308`、`our_tx_eb=0`）。
+
+单变量实验（基于 /tmp/s44-experiment.patch，开关 `/tmp/build-u.sh` / `/tmp/s45-run.sh`，
+实验源码留 `/tmp/s45-experiment-wifi_glue.c`）：
+1. **只投 ppq=25（RX-done）15 次：`rst:0xc=0`、无 sched is null、无 connect
+   timeout，ppTask 15 次分发成功**（`[cone] r=3025`×15）。⇒ 冻结与消息 data
+   布局无关，只在 TX-done(ppq=23) 路径；sub-19/20 的 "handler 不读 data" 得到
+   真板再确认。无 assoc/GOT_IP。
+2. 只投 ppq=23：第 1 次分发后 `[v1]wifi|sched is null` 并冻结；GDB 抓到 PC 停在
+   `rcReachRetryLimit` 的 `j self`（每次构建地址漂移，需重新 nm/objdump）。
+3. 预先把 instances 各槽 +28 字节置 1：依然冻结 ⇒ `sched` 并非该数组的
+   这些槽（或初始化时序更晚），此路无效。
+4. 直接把镜像里两处 `j self` 改成 `retw.n`（bin 偏移 = VMA-0x42000000；
+   改完必须像 tools/patch_halinit.py 一样重算 checksum 与末尾 SHA256）：
+   不再冻结，但改为 `rst:0xc` 复位，仍未 assoc/GOT_IP。
+
+**结论**：RX-done 消息可以稳定由 ppTask 分发；TX-done 的障碍是 RC 调度对象
+（`sched`）在 c6LOS 侧没有真实附着，而不是 ppq/data 布局。要推进必须先在
+库里建立真正的 TX sched/eb 上下文（多轮工程），不能靠合成消息。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38、`rst:c=0`、tx=9、git 干净。
+
+### §3100 第285轮监督者复核与结论
+
+监督者独立核查：sub-45 源码/脚本已全部回退、仅留文档改动（已审查准确）、
+bin md5=a301de390db559ade76c4981f1837a38 未变、`cone0=126 tx=9 rst:c=0`。
+
+**新证据链闭环**：RX-done(ppq=25) 可由 ppTask 稳定分发 15 次无崩溃，
+TX-done(ppq=23) 却触发 `rcReachRetryLimit` 的 `j self`（sched 未附着，
+`our_tx_eb=0`）。这把障碍从"ppTask 死了/消息布局错"精确收窄到
+**库的 TX RC 调度对象（`our_instances_ptr` 表项 +28、our_tx_eb）未初始化**
+——合成消息无法创建它，需要走 real tx path（lmacTxFrame→rcAttach）使之附着。
+
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
