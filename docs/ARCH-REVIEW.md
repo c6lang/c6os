@@ -15720,3 +15720,27 @@ windowed-ABI 中断地基重构（多周工程），非单变量可达。
 **重要纠错**：过去两轮的 txq_fl=0 / promisc_cnt=0 "决定性证据"均被推翻，
 根因从"MAC不消费TXQ/RX链死"修正为"库的完成回调分发未在任务上下文执行"。
 勿再用 txq_fl/promisc_cnt 作判据。基线干净、工作区 0 改动。
+
+### §3071-§3076 ★★★★★★ 第283轮 sub-42：直接启用混杂——RX分派链死被最终确认
+
+最小验证①（绕过死 ioctl，直接启用 promiscuous）：
+- `[pforce] b=0 a=1 w=1 r=0`：`wdev_set_promis(1)` 经 s3_call_win_a2
+  在任务上下文真实执行、返回0，库日志出现 `ic_enable_sniffer`。
+- GDB：`g_ic+0x1eb=1`、`wDevCtrl+48=1`、`pTxRx=0x3fcbb6f8`、
+  `promis_cb=0x42010e7c`(s3_promisc_cb)、`0x600330e4=0xf0e0`（硬件混杂已开）。
+- **但**：55s抓包 `g_promisc_cnt=0`、无 `[pmisc]` 日志，RX 环仍有568帧。
+  分派点 `0x40384d8c` 对已装回调是**无条件调用** ⇒ 该分派点从未执行
+  ⇒ **ppTask/库任务上下文整体不工作**（不是 ioctl worker 单一问题）。
+
+⇒ sub-41 的"ioctl worker 没跑"解释被进一步收窄：即使绕过 ioctl 直接
+启用混杂，库的 RX 分派仍不执行。根因最终确认回到 windowed-ABI RTOS
+地基（库的正常任务/中断上下文无法运行），修复需多周内核级重构。
+
+已撤销实验重烧：baseline md5 `a301de390db559ade76c4981f1837a38`、
+`cone0=126 tx=9 rst:c=0`、git 干净。
+
+### §3077 第283轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+根因链完全确定：库的 RX/TX 完成分派依赖其内部任务/中断上下文，
+c6LOS 的 windowed-ABI 内核未能提供该上下文（所有局部补丁均 rst:c）。
+这是多周 RTOS 中断地基工程，超出当前单变量作业边界。软件路径全部穷尽。
