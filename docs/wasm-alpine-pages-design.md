@@ -121,10 +121,13 @@ PASS: wasm-linux Alpine TTY in GitHub Pages
    显示、退格删除、Enter 显示换行并把整行发给 guest；不伪造 guest 输出。
 2. **可用命令少**。wasm BusyBox 镜像只有 23 个 applet
    (`ash awk cat cut echo false grep head ls mkdir printf pwd rm sed sh sort
-   stat tail touch tr true uname wc`)，没有 `apk`/`vi`/`git`/`wget`。这是
-   当前静态 wasm 基础镜像的真实边界，不能靠页面伪装；页面加 `help` 命令和
+   stat tail touch tr true uname wc`)，没有 `apk`/`vi`/`git`/`wget`/`ps`/`top`。
+   这是当前静态 wasm 基础镜像的真实边界，不能靠页面伪装；页面加 `help` 命令和
    可见说明，明确列出可用 applet 与缺失项。
 
 验收：本地 headless Chromium 必须断言“输入命令行出现在终端里”，再执行
-`echo`/`ls /bin`；线上 Pages 用同样断言重跑。成功末行仍为
+`echo`/`ls /bin`；同时确认镜像根目录真的存在（`ls /` 列出 `bin`/`dev`/`etc`/
+`home`/`proc`/`root`/`tmp`，`cd /home` 后 `pwd` 为 `/home`，`ls /home` 为
+`user`）。线上 Pages 用同样断言重跑；页面、`tty-layout` import 和 Worker 共享
+`ASSET_VERSION` 查询串，避免新页面配到浏览器缓存的旧 Worker。成功末行仍为
 `PASS: live GitHub Pages Alpine TTY`。

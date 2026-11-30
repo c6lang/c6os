@@ -17,9 +17,14 @@
  *      `ALPINE-WASM-OK` output line (not the command echo), and `ls /bin`
  *      lists busybox - all executed by the wasm guest;
  *   5. `help` is served by the page as a local `[help]` block (23 applets,
- *      busybox --list, missing apk/vi/git/wget) that never enters the guest
- *      transcript, and the guest still runs `ls /bin` afterwards; `close()`
- *      keeps the EOF rc=0 semantics.
+ *      busybox --list, missing apk/vi/git/wget/ps/top) that never enters the
+ *      guest transcript, and the guest still runs `ls /bin` afterwards;
+ *   6. the root directory is really populated in the Worker memfs: `ls /`
+ *      lists the image roots (bin/dev/etc/home/proc/root/tmp), `cd /home`
+ *      does not crash or trap, `pwd` then prints `/home`, and `ls /home`
+ *      still runs; `close()` keeps the EOF rc=0 semantics;
+ *   7. page, tty-layout import and Worker URLs carry the same ASSET_VERSION
+ *      query, so a stale cached Worker cannot silently pair with a new page.
  *
  * Success ends with exactly:  PASS: wasm-alpine browser TTY
  * Failure prints page console / Worker error / terminal tail and exits 1.
@@ -49,7 +54,8 @@ const COMMAND_TIMEOUT_MS =
 const EXPECTED_ECHO = 'ALPINE-WASM-OK';
 const EXPECTED_BANNER = 'BusyBox v1.38.0';
 const EXPECTED_APPLET_COUNT = 23;
-const MISSING_APPLETS = ['apk', 'vi', 'git', 'wget'];
+const EXPECTED_ASSET_VERSION = '2';
+const MISSING_APPLETS = ['apk', 'vi', 'git', 'wget', 'ps', 'top'];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (...args) => console.log('[check-tty]', ...args);
@@ -380,7 +386,7 @@ function linesOf(text) {
  */
 function findGuestOutputLine(text, expected) {
 	return linesOf(text).filter((line) => {
-		const value = line.replace(/^.*?\/ #\s*/, '').trim();
+		const value = line.replace(/^(?:.*?\/ #\s*)+/, '').trim();
 		return value === expected;
 	});
 }
@@ -388,7 +394,7 @@ function findGuestOutputLine(text, expected) {
 /* Match the locally echoed command line on the rendered screen. */
 function findCommandEchoLine(text, command) {
 	return linesOf(text).filter((line) => {
-		const value = line.replace(/^.*?\/ #\s*/, '').trim();
+		const value = line.replace(/^(?:.*?\/ #\s*)+/, '').trim();
 		return value === command;
 	});
 }
@@ -628,6 +634,17 @@ async function main() {
 			'shell prompt / #'
 		);
 		const status = promptProbe.status;
+		if (status.assetVersion !== EXPECTED_ASSET_VERSION) {
+			throw new Error('page assetVersion ' + JSON.stringify(status.assetVersion) +
+				' != expected ' + JSON.stringify(EXPECTED_ASSET_VERSION) +
+				'; bump index.html/page/Worker together');
+		}
+		if (!String(status.workerUrl || '').includes('?v=' + EXPECTED_ASSET_VERSION)) {
+			throw new Error('Worker URL is not versioned with ?v=' +
+				EXPECTED_ASSET_VERSION + ': ' + JSON.stringify(status.workerUrl));
+		}
+		log('asset version: ' + status.assetVersion + ' worker=' +
+			JSON.stringify(status.workerUrl));
 		log('worker: scope=' + ((status.workerEnv && status.workerEnv.scope) || '?') +
 			' window=' + ((status.workerEnv && status.workerEnv.hasWindow) || false) +
 			' coi=' + ((status.workerEnv && status.workerEnv.crossOriginIsolated) || false) +
@@ -770,6 +787,87 @@ async function main() {
 			log('note: ls /bin line did not also contain sh (column layout); ' +
 				'busybox + no fabrications is the assertion');
 		}
+
+		// ---- command 4: ls / (the image root must not be empty) -------------
+		// The Worker installs /bin /dev /etc /home /proc /root /tmp as real
+		// memfs directories.  An empty `ls /` means the manifest/install or the
+		// VFS getdents path lost them, so require the actual directory names.
+		const ROOT_ENTRIES = ['bin', 'dev', 'etc', 'home', 'proc', 'root', 'tmp'];
+		const rootCommand = 'ls /\r';
+		await typeWithCdp(cdp, rootCommand);
+		log('typed via CDP key events: ' + JSON.stringify(rootCommand));
+		const rootProbe = await waitFor(
+			cdp,
+			({ text }) => ROOT_ENTRIES.every((name) =>
+				findLine(text, new RegExp('\\b' + name + '\\b')).length > 0),
+			COMMAND_TIMEOUT_MS,
+			'ls / output listing ' + ROOT_ENTRIES.join(',')
+		);
+		const rootLines = linesOf(rootProbe.text).filter((line) =>
+			ROOT_ENTRIES.some((name) => new RegExp('\\b' + name + '\\b').test(line)));
+		log('assertion: ls / listed the image roots: ' +
+			JSON.stringify(rootLines.slice(-3)));
+		if (!findCommandEchoLine(rootProbe.screen, 'ls /').length) {
+			throw new Error('local echo of "ls /" not found on the terminal screen');
+		}
+
+		// ---- command 5: cd /home + pwd --------------------------------------
+		// cd must reach the real memfs directory; a failed chdir (or a Worker
+		// trap) leaves pwd at /home/user and/or puts the page into FAILED.
+		const cdCommand = 'cd /home\r';
+		await typeWithCdp(cdp, cdCommand);
+		log('typed via CDP key events: ' + JSON.stringify(cdCommand));
+		// Type pwd only after ash has printed the prompt for cd, like a person
+		// would; otherwise the local echo lands before the prompt and the row
+		// is a bare "pwd" instead of "/ # pwd".
+		await waitFor(
+			cdp,
+			({ screen }) => {
+				const rows = linesOf(screen);
+				const cdRow = rows.findIndex((line) =>
+					/\/ #\s*cd \/home\s*$/.test(line));
+				return cdRow >= 0 &&
+					rows.slice(cdRow + 1).some((line) => /\/ #\s*$/.test(line));
+			},
+			COMMAND_TIMEOUT_MS,
+			'ash prompt after cd /home'
+		);
+		const pwdCommand = 'pwd\r';
+		await typeWithCdp(cdp, pwdCommand);
+		log('typed via CDP key events: ' + JSON.stringify(pwdCommand));
+		const cdProbe = await waitFor(
+			cdp,
+			({ text }) => findGuestOutputLine(text, '/home').length > 0,
+			COMMAND_TIMEOUT_MS,
+			'pwd output /home after cd /home'
+		);
+		const chdirErrors = findLine(cdProbe.text,
+			/can't cd|No such file|not a directory|RuntimeError|trap/i);
+		if (chdirErrors.length) {
+			throw new Error('cd /home reported an error: ' +
+				JSON.stringify(chdirErrors.slice(-3)) + '\nscreen tail:\n' +
+				truncate(linesOf(cdProbe.screen).slice(-25).join('\n'), 2500));
+		}
+		if (!findCommandEchoLine(cdProbe.screen, 'cd /home').length ||
+			!findCommandEchoLine(cdProbe.screen, 'pwd').length) {
+			throw new Error('local echo of cd /home or pwd missing; screen tail:\n' +
+				truncate(linesOf(cdProbe.screen).slice(-25).join('\n'), 2500));
+		}
+		log('assertion: cd /home -> pwd printed ' +
+			JSON.stringify(findGuestOutputLine(cdProbe.text, '/home').slice(-1)[0].trim()));
+
+		// ---- command 6: ls /home (still alive after chdir) ------------------
+		const lsHomeCommand = 'ls /home\r';
+		await typeWithCdp(cdp, lsHomeCommand);
+		log('typed via CDP key events: ' + JSON.stringify(lsHomeCommand));
+		const lsHomeProbe = await waitFor(
+			cdp,
+			({ text }) => findLine(text, /\buser\b/).length > 0,
+			COMMAND_TIMEOUT_MS,
+			'ls /home output containing user'
+		);
+		log('assertion: ls /home output line(s): ' +
+			JSON.stringify(findLine(lsHomeProbe.text, /\buser\b/).slice(-2)));
 
 		// ---- graceful EOF (no `exit` builtin) -------------------------------
 		// The asyncified ash image traps on the `exit` builtin (its longjmp

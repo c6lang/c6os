@@ -9,6 +9,9 @@
  *      relative local assets, and has no root-absolute reference or CDN;
  *   2. the Alpine page runtime assets, the image manifest, image/bin/busybox,
  *      vendor/xterm/xterm.js and coi-serviceworker.js are present;
+ *   2a. index.html, the page's tty-layout import and its Worker URL all carry
+ *      the same ASSET_VERSION query, so a new page cannot reuse a stale
+ *      cached Worker (the page/Worker cache-skew bug);
  *   3. the legacy uya-agent TUI is still published as agent.html;
  *   4. image.json's busybox bytes/sha256 match the actual image file;
  *   5. a plain static HTTP server returns 200 for /, /alpine-worker.bundle.js,
@@ -159,6 +162,11 @@ async function checkAlpinePage(root) {
 async function checkAlpineScript(root) {
   const file = path.join(root, 'alpine-page.js');
   const script = await fsp.readFile(file, 'utf8');
+  const versionMatch = script.match(/\bASSET_VERSION\s*=\s*['"]([^'"]+)['"]/);
+  if (!versionMatch) {
+    throw new Error('alpine-page.js does not declare ASSET_VERSION');
+  }
+  const assetVersion = versionMatch[1];
   if (/https?:\/\/(?:cdn|unpkg|cdnjs|jsdelivr)\./i.test(script)) {
     throw new Error('alpine-page.js references a CDN');
   }
@@ -176,6 +184,19 @@ async function checkAlpineScript(root) {
       throw new Error('alpine-page.js import must be relative: ' + spec);
     }
   }
+  if (!specifiers.includes('./tty-layout.mjs?v=' + assetVersion)) {
+    throw new Error('alpine-page.js must import ./tty-layout.mjs?v=' +
+      assetVersion + '; got ' + JSON.stringify(specifiers));
+  }
+  if (!script.includes("workerUrl: 'alpine-worker.bundle.js?v=' + ASSET_VERSION")) {
+    throw new Error('alpine-page.js must version its Worker URL with ' +
+      'ASSET_VERSION');
+  }
+  const html = await fsp.readFile(path.join(root, 'index.html'), 'utf8');
+  if (!html.includes('alpine-page.js?v=' + assetVersion)) {
+    throw new Error('index.html must load alpine-page.js?v=' + assetVersion +
+      ' (page and Worker cache versions must match)');
+  }
   const workerRe = /new\s+Worker\s*\(\s*['"]([^'"]+)['"]/;
   const worker = workerRe.exec(script);
   if (worker) {
@@ -192,7 +213,10 @@ async function checkAlpineScript(root) {
       throw new Error('alpine-page.js Worker bundle is missing: ' + value);
     }
   }
-  return { imports: specifiers, worker: worker ? worker[1] : null };
+  const workerValue = worker
+    ? worker[1]
+    : 'alpine-worker.bundle.js?v=' + assetVersion;
+  return { imports: specifiers, worker: workerValue, assetVersion };
 }
 
 /* image.json must describe the busybox file that was actually published. */
@@ -388,7 +412,8 @@ export async function checkPagesAlpine(options = {}) {
     log('required: ' + files.join(' '));
     log('index: Alpine TTY page, relative assets=' + page.refs.join(','));
     log('page script: imports=' + (script.imports.join(',') || '(none)') +
-      ' worker=' + (script.worker || '(none)'));
+      ' worker=' + (script.worker || '(none)') +
+      ' assetVersion=' + script.assetVersion);
     log('image: ' + image.entries + ' entries, ' + image.files +
       ' files, busybox ' + image.busyboxBytes + ' B sha256 ' +
       image.busyboxSha256);

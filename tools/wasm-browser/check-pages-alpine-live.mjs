@@ -25,8 +25,11 @@
  *      guest transcript (termText()) still carries an independent, exact
  *      ALPINE-WASM-OK output line and never the echoed command line;
  *   5. `help` is page-local UI: screenText() shows "[help]", the 23 BusyBox
- *      applets and the apk/vi/git/wget note, while termText() contains no
- *      "[help]" at all; `ls /bin` still returns busybox from the real guest.
+ *      applets and the apk/vi/git/wget note (newer builds also list ps/top),
+ *      while termText() contains no "[help]" at all; `ls /bin` still returns
+ *      busybox from the real guest;
+ *   6. `ls /` lists the image roots, `cd /home` then `pwd` prints `/home`
+ *      without a can't-cd/RuntimeError/trap line, and `ls /home` still works.
  *
  * Every assertion comes from the live deployment or the real guest's output;
  * there is no static fallback text.  The first visit can take a moment to
@@ -507,7 +510,7 @@ function findGuestOutputLine(text, expected) {
    * "echo <word>" command line.
    */
   return linesOf(text).filter((line) => {
-    const value = line.replace(/^.*?\/ #\s*/, '').trim();
+    const value = line.replace(/^(?:.*?\/ #\s*)+/, '').trim();
     return value === expected;
   });
 }
@@ -1150,8 +1153,106 @@ async function main() {
     log('assertion: ls /bin guest output contains busybox: ' +
       JSON.stringify(lsLines.slice(-2).map((line) => line.trim())));
 
+    // ---- command 4: ls / (the deployed image root must not be empty) -----
+    const beforeRoot = await probeSafe(cdp);
+    const rootMark = beforeRoot ? beforeRoot.textLen : lsProbe.textLen;
+    const ROOT_ENTRIES = ['bin', 'dev', 'etc', 'home', 'proc', 'root', 'tmp'];
+    await typeWithCdp(cdp, 'ls /\r');
+    log('typed via CDP key events: "ls /\\\\r"');
+    const rootProbe = await waitFor(
+      cdp,
+      (value) => value.hasAlpine && value.status &&
+        ROOT_ENTRIES.every((name) =>
+          findLine(freshText(value, rootMark), new RegExp('\\b' + name + '\\b'))
+            .length > 0),
+      COMMAND_TIMEOUT_MS,
+      'ls / guest output listing ' + ROOT_ENTRIES.join(',')
+    );
+    const rootFresh = freshText(rootProbe, rootMark);
+    const missingRootEntries = ROOT_ENTRIES.filter((name) =>
+      !findLine(rootFresh, new RegExp('\\b' + name + '\\b')).length);
+    if (missingRootEntries.length) {
+      throw new Error('ls / is missing image roots ' +
+        JSON.stringify(missingRootEntries) + '; guest tail:\n' +
+        truncate(tailLines(rootFresh, 25), 2500));
+    }
+    if (!findPromptCommandLine(rootProbe.screen, 'ls /').length) {
+      throw new Error('local echo of "ls /" not found on the live screen; tail:\n' +
+        truncate(tailLines(rootProbe.screen, 30), 2500));
+    }
+    log('assertion: ls / listed ' + ROOT_ENTRIES.join(',') +
+      ' (guest lines ' +
+      JSON.stringify(findLine(rootFresh,
+        /\b(?:bin|dev|etc|home|proc|root|tmp)\b/)
+        .slice(-2).map((line) => line.trim())) + ')');
+
+    // ---- command 5: cd /home + pwd ---------------------------------------
+    const beforeCd = await probeSafe(cdp);
+    const cdMark = beforeCd ? beforeCd.textLen : rootProbe.textLen;
+    await typeWithCdp(cdp, 'cd /home\r');
+    log('typed via CDP key events: "cd /home\\\\r"');
+    // Type pwd only after ash has printed the prompt for cd, exactly like a
+    // person would; otherwise the local echo can land before the prompt and
+    // the screen row is a bare "pwd" rather than "/ # pwd".  Looking for a
+    // prompt-only row *after* the "/ # cd /home" row avoids matching the
+    // prompt that was already pending before cd was typed.
+    await waitFor(
+      cdp,
+      (value) => {
+        if (!value.hasAlpine || !value.status) return false;
+        const rows = linesOf(value.screen || '');
+        const cdRow = rows.findIndex((line) => /\/ #\s*cd \/home\s*$/.test(line));
+        return cdRow >= 0 &&
+          rows.slice(cdRow + 1).some((line) => /\/ #\s*$/.test(line));
+      },
+      COMMAND_TIMEOUT_MS,
+      'ash prompt after cd /home'
+    );
+    await typeWithCdp(cdp, 'pwd\r');
+    log('typed via CDP key events: "pwd\\\\r"');
+    const cdProbe = await waitFor(
+      cdp,
+      (value) => value.hasAlpine && value.status &&
+        findGuestOutputLine(freshText(value, cdMark), '/home').length > 0,
+      COMMAND_TIMEOUT_MS,
+      'pwd guest output /home after cd /home'
+    );
+    const cdFresh = freshText(cdProbe, cdMark);
+    const cdErrors = findLine(cdFresh,
+      /can't cd|No such file|not a directory|RuntimeError|trap/i);
+    if (cdErrors.length) {
+      throw new Error('cd /home reported an error or trap: ' +
+        JSON.stringify(cdErrors.slice(-3)) + '\nscreen tail:\n' +
+        truncate(tailLines(cdProbe.screen, 30), 2500));
+    }
+    if (!findPromptCommandLine(cdProbe.screen, 'cd /home').length ||
+        !findPromptCommandLine(cdProbe.screen, 'pwd').length) {
+      throw new Error('local echo of cd /home or pwd missing on the live ' +
+        'screen; tail:\n' + truncate(tailLines(cdProbe.screen, 30), 2500));
+    }
+    log('assertion: cd /home -> pwd guest line ' +
+      JSON.stringify(findGuestOutputLine(cdFresh, '/home').slice(-1)[0].trim()));
+
+    // ---- command 6: ls /home (the shell is still alive) ------------------
+    const beforeHome = await probeSafe(cdp);
+    const homeMark = beforeHome ? beforeHome.textLen : cdProbe.textLen;
+    await typeWithCdp(cdp, 'ls /home\r');
+    log('typed via CDP key events: "ls /home\\\\r"');
+    const homeProbe = await waitFor(
+      cdp,
+      (value) => value.hasAlpine && value.status &&
+        findLine(freshText(value, homeMark), /\buser\b/).length > 0,
+      COMMAND_TIMEOUT_MS,
+      'ls /home guest output containing user'
+    );
+    const homeFresh = freshText(homeProbe, homeMark);
+    const homeLines = findLine(homeFresh, /\buser\b/);
+    if (!homeLines.length) throw new Error('ls /home output does not contain user');
+    log('assertion: ls /home guest output contains user: ' +
+      JSON.stringify(homeLines.slice(-2).map((line) => line.trim())));
+
     // ---- evidence ---------------------------------------------------------
-    const final = await probeSafe(cdp) || lsProbe;
+    const final = await probeSafe(cdp) || homeProbe;
     const finalStatus = final.status || status;
     const finalEnv = finalStatus.workerEnv || env;
     const guestOutBytes = Number(finalStatus.guestOutBytes ||
@@ -1181,9 +1282,15 @@ async function main() {
     const finalEchoScreen = findPromptCommandLine(finalScreen, echoCommand);
     const finalHelpScreen = findLine(
       finalScreen, /BusyBox applets in this image \(23\):/);
-    if (!finalEchoScreen.length || !finalHelpScreen.length) {
+    const finalRootScreen = findPromptCommandLine(finalScreen, 'ls /');
+    const finalCdScreen = findPromptCommandLine(finalScreen, 'cd /home');
+    const finalPwdScreen = findPromptCommandLine(finalScreen, 'pwd');
+    if (!finalEchoScreen.length || !finalHelpScreen.length ||
+        !finalRootScreen.length || !finalCdScreen.length ||
+        !finalPwdScreen.length) {
       throw new Error('final screenText() no longer shows the local command ' +
-        'line echo and [help]: ' + JSON.stringify(tailLines(finalScreen, 40)));
+        'line echo, [help], ls /, cd /home and pwd: ' +
+        JSON.stringify(tailLines(finalScreen, 40)));
     }
     const finalGuestEcho = findPromptCommandLine(
       String(final.text || ''), echoCommand);
@@ -1198,9 +1305,10 @@ async function main() {
       ' on screenText(); page-local [help] ' +
       JSON.stringify(finalHelpScreen.slice(-1)[0].trim()) +
       ' is not in termText()');
-    log('assertion: guest transcript kept the independent output line ' +
-      JSON.stringify(EXPECTED_ECHO) + ' and ls /bin busybox; ' +
-      'no local echo/[help] leaked');
+    log('assertion: screenText() kept ls /, cd /home and pwd local echoes; ' +
+      'guest transcript kept the independent output line ' +
+      JSON.stringify(EXPECTED_ECHO) + ', ls /bin busybox, ls / roots, ' +
+      'cd/pwd /home and ls /home user; no local echo/[help] leaked');
     log('screen tail (screenText, includes local command line echo + page help):');
     const screenTail = tailLines(finalScreen, 80).trimEnd();
     if (screenTail) console.log(screenTail);

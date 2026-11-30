@@ -30,10 +30,19 @@ import {
 	TTY_INDEX as I,
 	attachTtyViews,
 	createTtySab,
-} from './tty-layout.mjs';
+} from './tty-layout.mjs?v=2';
 
 (() => {
 	'use strict';
+
+	/*
+	 * Bump this with any page/Worker behaviour change.  GitHub Pages caches
+	 * same-named assets for 10 minutes, so a new page must never reuse an
+	 * older Worker URL: the query string is a cache key, not decoration.
+	 * index.html must load alpine-page.js?v=<this value>, and the page imports
+	 * tty-layout.mjs and starts the Worker with the same version.
+	 */
+	const ASSET_VERSION = '2';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
@@ -60,7 +69,8 @@ import {
 	const status = {
 		state: 'BOOT',
 		worker: false,
-		workerUrl: 'alpine-worker.bundle.js',
+		assetVersion: ASSET_VERSION,
+		workerUrl: 'alpine-worker.bundle.js?v=' + ASSET_VERSION,
 		pageUrl: location.href,
 		userAgent: navigator.userAgent,
 		crossOriginIsolated: window.crossOriginIsolated === true,
@@ -446,7 +456,7 @@ import {
 			'    ash awk cat cut echo false grep head ls mkdir printf pwd rm',
 			'    sed sh sort stat tail touch tr true uname wc',
 			'  Ask the guest itself: busybox --list   (or: ls /bin)',
-			'  Not in this wasm base image: apk vi git wget',
+			'  Not in this wasm base image: apk vi git wget ps top',
 			'  Keys: Enter submits; Backspace edits; Up/Down history;',
 			'        Ctrl+C cancels the line; Ctrl+D sends EOF to the guest.',
 			'  clear clears this screen locally; help or ? shows this text.',

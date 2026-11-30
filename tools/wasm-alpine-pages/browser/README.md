@@ -34,10 +34,10 @@ BusyBox ash 也就**不会**回显它读到的内容。所以回显由页面自�
 字节；`__ALPINE.screenText()` 才包含本地回显后的完整屏幕。
 
 `help` / `?` 是整行匹配的**页面本地**命令：显示以 `[help]` 开头的说明（23 个
-applet、`busybox --list`、以及 `apk`/`vi`/`git`/`wget` 不在该 wasm 基础镜像），
-然后只向 guest 发送一个空行，让真实 ash 重新打印提示符。`clear` 也是本地
-`term.clear()`，随后发空行恢复提示符。`help`/`clear` 不会被送进 guest，因此
-不会出现 `sh: help: not found` 之类的假输出。
+applet、`busybox --list`、以及 `apk`/`vi`/`git`/`wget`/`ps`/`top` 不在该 wasm
+基础镜像），然后只向 guest 发送一个空行，让真实 ash 重新打印提示符。`clear`
+也是本地 `term.clear()`，随后发空行恢复提示符。`help`/`clear` 不会被送进
+guest，因此不会出现 `sh: help: not found` 之类的假输出。
 
 镜像只有下列 **23** 个 BusyBox applet（均为 `/bin/<name> -> busybox`）：
 
@@ -46,8 +46,9 @@ ash awk cat cut echo false grep head ls mkdir printf pwd
 rm sed sh sort stat tail touch tr true uname wc
 ```
 
-没有 `apk`、`vi`、`git`、`wget`，也没有动态链接包集；页面不会、也不能把缺失
-命令伪装成可用。要确认 guest 自己的清单，运行 `busybox --list` 或 `ls /bin`。
+没有 `apk`、`vi`、`git`、`wget`、`ps`、`top`，也没有动态链接包集；页面不会、
+也不能把缺失命令伪装成可用。要确认 guest 自己的清单，运行
+`busybox --list` 或 `ls /bin`。
 
 ## 复现
 
@@ -63,9 +64,13 @@ node tools/wasm-alpine-pages/browser/check-browser-tty.mjs
 1. 终端屏幕上出现页面本地回显的命令行 `echo ALPINE-WASM-OK`；
 2. 同时存在一条**独立**的 guest 输出行 `ALPINE-WASM-OK`（不是命令回显）；
 3. `help\r` 出现页面本地 `[help]`、23 个 applet、`busybox --list` 和
-   `apk`/`vi`/`git`/`wget` 缺失说明，且 `[help]` 不出现在 guest transcript；
+   `apk`/`vi`/`git`/`wget`/`ps`/`top` 缺失说明，且 `[help]` 不出现在 guest
+   transcript；
 4. 随后 `ls /bin` 仍由 guest 执行并输出含 `busybox`；
-5. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
+5. `ls /` 由 guest 列出镜像根目录 `bin`/`dev`/`etc`/`home`/`proc`/`root`/`tmp`；
+6. `cd /home` 后 `pwd` 输出 `/home`，`ls /home` 输出 `user`（没有
+   `can't cd`/trap）；
+7. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
 
 末尾打印完整终端屏幕尾部（含命令行回显和 `[help]`）与 guest-only transcript，
 末行是：
@@ -127,6 +132,22 @@ PASS: wasm-alpine browser TTY
 `Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy:
 require-corp`，所以 `crossOriginIsolated === true`、SAB 可用。
 
+## 页面/Worker 缓存版本
+
+Pages 对同名资源默认缓存 10 分钟，而页面（`alpine-page.js`）和 Worker
+（`alpine-worker.bundle.js`）是两个独立请求。新页面配到浏览器缓存的旧 Worker
+会让旧行为继续存在（例如旧 Worker 的根目录/切换目录问题），即使 echo/help 等
+页面本地 UI 已经更新。因此 `alpine-page.js` 顶部的 `ASSET_VERSION` 同时用于：
+
+- `index.html` 的 `alpine-page.js?v=<版本>`；
+- 页面的 `./tty-layout.mjs?v=<版本>` import；
+- Worker 的 `alpine-worker.bundle.js?v=<版本>`（`status.workerUrl`）；
+- `coi-serviceworker.js` 对受控导航请求使用 `cache: 'no-cache'`，让新的
+  `index.html` 尽快替换旧页面。
+
+版本号不一致时 `check-pages-alpine.mjs` 会失败；任何页面/Worker 行为变更都要
+bump `ASSET_VERSION`，仅文档变更不需要。
+
 ## 一个不在本目录修复的边界：`root: "/"` 与 Vfs 沙箱
 
 `Vfs._insideRoot()` 用 `realPath === root || realPath.startsWith(root + "/")`；
@@ -166,8 +187,8 @@ require-corp`，所以 `crossOriginIsolated === true`、SAB 可用。
 | `tty-state.mjs` | Worker 侧阻塞读/流控写/计数 |
 | `tty-layout.mjs` | 页面/Worker 共用的 SAB 布局与视图 |
 | `process-shim.mjs` | `process` polyfill；stdio `isTTY`/`columns`/`rows` 来自 TTY |
-| `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、SAB 输入/输出/缩放桥、`window.__ALPINE` |
-| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 本地 help + EOF） |
+| `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、SAB 输入/输出/缩放桥、`window.__ALPINE`；`ASSET_VERSION` 给页面/Worker/tty-layout 的 URL 加同版本查询串 |
+| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 本地 help + `ls /` 根目录 + `cd /home`/`pwd` + EOF） |
 | `crypto/child_process/url/buffer/events/stream` shim | 浏览器没有的 Node 内置模块（`globals-install`/`inject-*` 同 spike） |
 
 依赖 `esbuild`/`memfs`/`path-browserify`/`buffer` 只装在

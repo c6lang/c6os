@@ -29,7 +29,7 @@ ash awk cat cut echo false grep head ls mkdir printf pwd
 rm sed sh sort stat tail touch tr true uname wc
 ```
 
-没有 `apk`、`vi`、`git`、`wget`，也没有动态链接包集，不能 `apk add`。
+没有 `apk`、`vi`、`git`、`wget`、`ps`、`top`，也没有动态链接包集，不能 `apk add`。
 `busybox --list`（或 `ls /bin`）是 guest 自己的清单；页面不会把缺失命令伪装成
 可用。
 
@@ -108,6 +108,22 @@ node tools/wasm-browser/check-pages-alpine.mjs --root /tmp/alpine-dist
 子路径下；Pages 不能发 COOP/COEP，`coi-serviceworker.js` 会在首次访问时补齐
 跨源隔离并自动 reload 一次。
 
+## 缓存与版本
+
+Pages 对同名静态资源默认缓存 10 分钟。页面、`tty-layout.mjs` 和 Worker
+bundle 必须**同版本**，否则新页面可能配到浏览器缓存的旧 Worker，出现“命令
+能输入但根目录为空 / 切换目录失败”这类假故障。
+
+- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号：`index.html` 用
+  `alpine-page.js?v=<版本>`，页面 import `tty-layout.mjs?v=<版本>`，Worker
+  用 `alpine-worker.bundle.js?v=<版本>`；`check-pages-alpine.mjs` 会强制这三处
+  一致。
+- 任何页面/Worker 行为变更都要 bump `ASSET_VERSION`；只改文档不需要。
+- `coi-serviceworker.js` 对受控的导航请求使用 `cache: 'no-cache'`，让新的
+  `index.html` 尽快替换旧页面；普通子资源仍按版本化的 URL 正常缓存。
+- 若某个已打开的旧标签仍显示旧行为，先硬刷新（Ctrl+Shift+R）再试；新页面
+  不会连接旧版本号的 Worker URL。
+
 ## 边界
 
 - 镜像只有清单里的目录、23 个 BusyBox applet 和几个 `etc` 文件；没有
@@ -118,6 +134,6 @@ node tools/wasm-browser/check-pages-alpine.mjs --root /tmp/alpine-dist
   trap；结束会话请关闭输入（EOF，验证为 `rc=0`）。页面会如实显示错误，不
   伪造成功。
 - 本地回显、`[help]` 和 `clear` 都是页面 UI，不是 guest 命令输出；不要据此
-  声称镜像里有 `help`/`clear`/`apk`。
+  声称镜像里有 `help`/`clear`/`apk`/`ps`/`top`。
 - 完整构建/镜像来源说明见
   `tools/wasm-alpine-pages/browser/README.md`。
