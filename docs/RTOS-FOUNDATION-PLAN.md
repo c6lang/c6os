@@ -76,3 +76,21 @@ windowed 临界区地基（P1b 不改善 assoc/GOT_IP），而在**闭源 LMAC/P
 **工程调整**：P1b/P2 的地基重构假设被证伪——按证据不再投入高风险 ISR
 重写。已保留 P1 的 OSI 槽安全化基础设施（门控、零回归）。后续唯一有价值
 的方向是空口取证（需 SDR 设备，当前只有单板）。
+
+## 第2轮取证闭合（sub-62）：collision 子类 + coex/CCA 均无差异
+
+- `lmacProcessCollision@0x42022ccc`（c6）与 IDF `0x4205e188` **逐指令相同**，
+  函数内**无任何 CCA 寄存器/状态读取**。分派：pmd 低字节∈{1,3,4,5}
+  且第三参=0 → collision；其余 → AckTimeout（独立分支）。
+  真板 pmd0=0xa34001（低字节=0x01）→ collision → ShortRetryFail →
+  `rcReachRetryLimit@0x420243e0`（instance[11] 达 mib21=0x20=32 次重传耗尽）。
+- coex：c6LOS `_coex_init/_coex_enable=osi_stub_ok`；IDF `coex_init_wrapper`
+  同为 `movi a2,0; retw`（CONFIG_BT_ENABLED 未设）→ 无差异。
+  `hal_mac_tx_set_cca` 逐指令一致；`lmacConfMib` 48B 逐字节相同。
+- 真板 GDB：JTAG 栈确认 `#0 rcReachRetryLimit → #1 ShortRetryFail →
+  #2 Collision → #3 TxError → #4 TxComplete → #5 ppTask`，现场
+  `0x60033cb0=0x2`、`0x60033c50=0x0`（CCA 控制无差异位）。
+
+⇒ **最后一个软件角度彻底闭合**：collision 是真实碰撞/重传耗尽，
+非配置差异、非 CCA、非 windowed 地基。瓶颈在闭源 LMAC/PHY↔空口
+（PPDU 是否辐射、AP 为何不 ACK），软件层不可达，需 SDR 空口抓包。
