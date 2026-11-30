@@ -15,9 +15,16 @@
  *   3. the host only VALIDATES the artifact: magic, WebAssembly.validate(),
  *      imports subset, exports memory + main, instantiate with linux.* stubs
  *      and call main() expecting the integer returned by the guest IR;
- *   4. negative case: an IR file containing a `phi` instruction must make the
- *      guest linker exit nonzero, name `phi` in its diagnostic, and produce
- *      no output wasm.
+ *   4. negative cases: IR containing `phi`, `ptrtoint` of a data global or a
+ *      `switch` must make the guest linker exit nonzero, name the offending
+ *      instruction in its diagnostic, and produce no output wasm;
+ *   5. function pointers: c6 emits `ptrtoint ptr @add to i64`, an i64 stack
+ *      slot, `inttoptr` and `call i32 (i32, i32) %fp(...)`.  The guest linker
+ *      must emit a table + element section and a call_indirect with the
+ *      signature's type index; conditional `br i1` with icmp'd pointers must
+ *      select the right callee;
+ *   6. `@llvm.global_ctors` from `__attribute__((constructor))` must be
+ *      invoked before main (verified through a global side effect).
  *
  * Success ends with exactly: PASS: guest LLVM IR -> wasm linker inside wasm-linux
  */
@@ -57,6 +64,31 @@ function show(label, r) {
 			`, stdout=${JSON.stringify(r.stdout || '')}` +
 			`, stderr=${JSON.stringify((r.stderr || '').split('\n').filter(Boolean).slice(-5).join('\n'))}`
 	);
+}
+
+/* Section ids prove the artifact really carries a table + element segment,
+ * not just a hard-coded return value. */
+function sectionIds(bytes) {
+	const ids = [];
+	let p = 8; /* skip magic + version */
+	function leb() {
+		let v = 0, shift = 0, b;
+		do {
+			b = bytes[p++];
+			if (b === undefined) fail('truncated wasm section length');
+			v += (b & 0x7f) * 2 ** shift;
+			shift += 7;
+		} while (b & 0x80);
+		return v;
+	}
+	while (p < bytes.length) {
+		const id = bytes[p++];
+		const len = leb();
+		ids.push(id);
+		p += len;
+		if (p > bytes.length) fail('wasm section overflows the module');
+	}
+	return ids;
 }
 
 function resolveWasmLd() {
@@ -156,12 +188,17 @@ process.exit(code);
 `], { cwd: REPO_ROOT, encoding: 'utf8', env });
 }
 
-function validateArtifact(file, expected) {
+function validateArtifact(file, expected, opts = {}) {
 	const bytes = fs.readFileSync(file);
 	const magic = bytes.subarray(0, 8).toString('hex');
 	console.error(`check-ll-link: ${path.basename(file)}: ${bytes.length} bytes, magic=${magic}`);
 	if (magic !== '0061736d01000000') fail(`bad wasm magic/version: ${magic}`);
 	if (!WebAssembly.validate(bytes)) fail('WebAssembly.validate() === false');
+	const ids = sectionIds(bytes);
+	console.error(`check-ll-link: ${path.basename(file)} sections: ${ids.join(',')}`);
+	if (opts.expectSections)
+		for (const id of opts.expectSections)
+			if (!ids.includes(id)) fail(`${path.basename(file)} lacks wasm section ${id}`);
 	const mod = new WebAssembly.Module(bytes);
 	const imports = WebAssembly.Module.imports(mod);
 	console.error('check-ll-link: artifact imports: ' +
@@ -185,7 +222,7 @@ function validateArtifact(file, expected) {
 /* Full guest path for a new C source: c6 --emit-llvm -> guest linker ->
  * host-side validation and exact main() result.  `expectIR` pins down the
  * constructs the source must really produce (no hard-coded return value). */
-function guestCompile(root, name, source, env, expected, expectIR) {
+function guestCompile(root, name, source, env, expected, expectIR, opts = {}) {
 	fs.writeFileSync(path.join(root, `${name}.c`), source);
 	let r = guestRun(C6_WASM, root, ['--target=wasm32-unknown-unknown',
 		'--emit-llvm', `/${name}.c`, '-o', `/${name}.ll`], env);
@@ -201,7 +238,7 @@ function guestCompile(root, name, source, env, expected, expectIR) {
 	show(`guest wasm-ll-link (${name})`, r);
 	if (r.status !== 0 || r.error)
 		fail(`guest linker exited ${r.status ?? r.error?.message} for ${name}.ll`);
-	validateArtifact(path.join(root, `${name}.wasm`), expected);
+	validateArtifact(path.join(root, `${name}.wasm`), expected, opts);
 }
 
 if (!fs.existsSync(C6_WASM)) {
@@ -292,7 +329,68 @@ try {
 	if (fs.existsSync(path.join(root, 'ptrtoint.wasm'))) fail('failed link still produced a .wasm');
 	console.error(`check-ll-link: ptrtoint rejected with rc=${r.status}, no artifact written`);
 
-	/* ---- 8. prove no native compiler/linker ran during acceptance ------ */
+	/* ---- 8. function pointer call through an alloca'd slot -------------
+	 *        Real c6 IR: ptrtoint @add -> i64 stack slot -> inttoptr ->
+	 *        `call i32 (i32, i32) %reg(...)`.  A wrong table index or type
+	 *        index would trap or return the wrong integer. ------------- */
+	const TABLE_SECTIONS = [1, 3, 4, 5, 7, 9, 10, 11];
+	guestCompile(root, 'fp',
+		'int add(int a, int b) { return a + b; }\n' +
+		'int main(void) { int (*f)(int,int) = add; return f(20,22); }\n',
+		env, 42,
+		['ptrtoint ptr @add to i64', 'inttoptr i64',
+			'call i32 (i32, i32) %'],
+		{ expectSections: TABLE_SECTIONS });
+
+	/* ---- 9. function-pointer comparison + conditional branch ----------
+	 *        f=sub, so `f == add` is false and f(30,22) must be 8.  The
+	 *        wrong branch would return 99; a wrong call_indirect index
+	 *        would call add and return 52. ------------------------------ */
+	guestCompile(root, 'fpbranch',
+		'int add(int a, int b) { return a + b; }\n' +
+		'int sub(int a, int b) { return a - b; }\n' +
+		'int main(void) {\n' +
+		'  int (*f)(int,int) = sub;\n' +
+		'  if (f == add) return 99;\n' +
+		'  return f(30,22);\n' +
+		'}\n',
+		env, 8,
+		['ptrtoint ptr @sub to i64', 'icmp eq i32', 'br i1',
+			'inttoptr i64', 'call i32 (i32, i32) %'],
+		{ expectSections: TABLE_SECTIONS });
+
+	/* ---- 10. llvm.global_ctors is real c6 IR for constructor attrs ---- */
+	guestCompile(root, 'ctor',
+		'int g;\n' +
+		'__attribute__((constructor)) static void init(void) { g = 41; }\n' +
+		'int main(void) { return g + 1; }\n',
+		env, 42,
+		['@llvm.global_ctors = appending global', 'ptr @init', 'store i32 %', '@g'],
+		{ expectSections: TABLE_SECTIONS });
+
+	/* ---- 11. one more unsupported construct, named in the diagnostic --- */
+	fs.writeFileSync(path.join(root, 'switch.ll'), [
+		'; deliberately unsupported IR',
+		'define i32 @main() {',
+		'entry:',
+		'  %x = add i32 1, 2',
+		'  switch i32 %x, label %a [ i32 1, label %b ]',
+		'a:',
+		'  ret i32 1',
+		'b:',
+		'  ret i32 2',
+		'}',
+		'',
+	].join('\n'));
+	r = guestRun(LINK_WASM, root, ['/switch.ll', '-o', '/switch.wasm'], env);
+	show('guest wasm-ll-link (switch, expected failure)', r);
+	if (r.status === 0) fail('unsupported `switch` IR unexpectedly linked');
+	if (!/unsupported instruction 'switch'/.test(r.stderr || ''))
+		fail(`diagnostic does not name 'switch': ${JSON.stringify((r.stderr || '').slice(-400))}`);
+	if (fs.existsSync(path.join(root, 'switch.wasm'))) fail('failed link still produced a .wasm');
+	console.error(`check-ll-link: switch rejected with rc=${r.status}, no artifact written`);
+
+	/* ---- 12. prove no native compiler/linker ran during acceptance ------ */
 	const native = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
 	console.error(`check-ll-link: native tool spawn log: ${JSON.stringify(native)}`);
 	if (native.trim()) fail(`native tool was invoked on acceptance path: ${native.trim()}`);

@@ -13,19 +13,26 @@
  * naming the offending opcode):
  *   module:  target datalayout/triple, `@... = global ...` with i8-array
  *            byte-string / zero / integer initializers, `@... = alias ...`
- *            (fixed offset from another global), declare lines,
+ *            (fixed offset from another global), `llvm.global_ctors`
+ *            (constructors invoked at the start of main), declare lines,
  *            define <i32|i64|void> @name(<i32|i64 params>) { ... }
  *   body:    alloca (scalar/array), load, store (scalar or vector
  *            zeroinitializer), getelementptr (one constant/register index,
- *            local or global base), trunc/zext/sext, add/sub/mul/sdiv/udiv/
- *            srem/urem/and/or/xor/shl/lshr/ashr (i32 and i64),
- *            icmp eq/ne/lt/le/gt/ge with s/u variants, direct call of a
- *            function defined in the same module, unconditional forward
- *            `br label %X`, labels, ret.
+ *            local or global base), trunc/zext/sext/inttoptr/ptrtoint,
+ *            add/sub/mul/sdiv/udiv/srem/urem/and/or/xor/shl/lshr/ashr (i32
+ *            and i64), icmp eq/ne/lt/le/gt/ge with s/u variants, select,
+ *            direct call of a function defined in the same module, indirect
+ *            call through a register (real c6 emits `call i32 (i32, i32) %fp`),
+ *            conditional `br i1 %c, label %T, label %F`, unconditional
+ *            forward `br label %X`, labels, ret.
  *   values:  %registers, integer literals (decimal or 0x, up to 64 bits),
  *            global addresses `@name`, zeroinitializer, true/false/null.
- *            Float types, phi, switch, indirect calls, appending globals and
- *            multi-block loops are rejected explicitly.
+ *            Function pointers are represented as wasm table indices:
+ *            `ptrtoint ptr @f to i64` materialises the index, and an
+ *            indirect call emits `call_indirect` against table 0 with the
+ *            type index of the call's signature.  Float types, phi, switch,
+ *            appending globals other than llvm.global_ctors and multi-block
+ *            loops are rejected explicitly.
  *
  * Pointer width is 32 bits, matching wasm32-linux and the `p:32:32` IR
  * datalayout emitted by guest c6 --target=wasm32-unknown-unknown.  Globals
@@ -44,6 +51,8 @@
 #define MAX_SYMS    512
 #define MAX_GLOBALS 128
 #define MAX_BRS     16
+#define MAX_LABELS  128
+#define MAX_CTORS   64
 #define MAX_CODE    (1u << 20)
 #define MAX_SRC     (8u << 20)
 #define STACK_BASE  1024u
@@ -188,9 +197,23 @@ typedef struct {
 } Sym;
 
 typedef struct {
-	int at;   /* body index of the br */
-	int line; /* body index of its target label */
+	int at;      /* body index of the br */
+	int ntarg;   /* 1 for `br label`, 2 for `br i1 ... label, label` */
+	int targ[2]; /* body indices of its target labels */
 } Br;
+
+/* A wasm signature in the type section.  Function types are registered
+ * first, then any extra signature needed by an indirect call. */
+typedef struct {
+	int nparams;
+	int pkind[8];
+	int retkind;
+} Sig;
+
+typedef struct {
+	char name[64];
+	int prio;
+} Ctor;
 
 typedef struct {
 	char name[64];
@@ -206,6 +229,9 @@ typedef struct {
 	int stack_off;
 	Br brs[MAX_BRS];
 	int nbr;
+	int labels[MAX_LABELS]; /* sorted body indices of branch targets */
+	int nlabels;
+	int type_index;
 } Func;
 
 typedef struct {
@@ -225,6 +251,10 @@ static int g_nfuncs;
 static Glob g_globals[MAX_GLOBALS];
 static int g_nglobals;
 static int g_next_global = GLOBAL_BASE;
+static Sig g_sigs[MAX_FUNCS * 2];
+static int g_nsigs;
+static Ctor g_ctors[MAX_CTORS];
+static int g_nctors;
 
 static int is_ident_char(char c)
 {
@@ -266,6 +296,31 @@ static Glob *find_global(const char *name)
 	return NULL;
 }
 
+static int find_func(const char *name)
+{
+	for (int i = 0; i < g_nfuncs; i++)
+		if (!strcmp(g_funcs[i].name, name)) return i;
+	return -1;
+}
+
+static int find_or_add_type(int nparams, const int *pkind, int retkind)
+{
+	for (int i = 0; i < g_nsigs; i++) {
+		Sig *s = &g_sigs[i];
+		if (s->nparams != nparams || s->retkind != retkind) continue;
+		int same = 1;
+		for (int p = 0; p < nparams; p++)
+			if (s->pkind[p] != pkind[p]) { same = 0; break; }
+		if (same) return i;
+	}
+	if (g_nsigs >= (int)(sizeof(g_sigs) / sizeof(g_sigs[0]))) die("too wasm signature types");
+	Sig *s = &g_sigs[g_nsigs];
+	s->nparams = nparams;
+	s->retkind = retkind;
+	for (int p = 0; p < nparams; p++) s->pkind[p] = pkind[p];
+	return g_nsigs++;
+}
+
 static Glob *add_global(const char *name, int size, int align)
 {
 	Glob *g;
@@ -302,6 +357,88 @@ static void resolve_aliases(void)
 		}
 		if (!t) die("unresolved global alias '@%s'", g->alias);
 		g->addr = t->addr + add;
+	}
+}
+
+/* Parse the signature/target/arguments of a `call` line.  c6 emits direct
+ * calls as `call i32 @f(i32 %a, ...)` and indirect calls with an explicit
+ * function type: `call i32 (i32, i32) %fp(i32 %a, i32 %b)`. */
+typedef struct {
+	int retkind;
+	int nparams;
+	int pkind[8];
+	char target[64];
+	char args[512];
+} CallInfo;
+
+static void parse_call(const char *line, CallInfo *ci)
+{
+	/* Use the original line: tokenize() strips the argument-separating
+	 * commas, which parse_call needs to split the operand list. */
+	const char *c = strstr(line, "call ");
+	if (!c) die("malformed call at line %d", g_lineno);
+	char expr[1024] = {0};
+	snprintf(expr, sizeof(expr), "%s", c + strlen("call "));
+	char *closeall = strrchr(expr, ')');
+	if (closeall) closeall[1] = '\0'; /* drop trailing attributes/flags */
+	char *p = expr;
+	while (*p == ' ') p++;
+	char *q = p;
+	while (*q && *q != ' ') q++;
+	char rt[32] = {0};
+	size_t rl = (size_t)(q - p);
+	if (rl >= sizeof(rt)) die("malformed call at line %d", g_lineno);
+	memcpy(rt, p, rl);
+	ci->retkind = kind_from_type(rt);
+	if (ci->retkind != T_I32 && ci->retkind != T_I64 && ci->retkind != T_VOID)
+		unsupported("call of unsupported return type");
+	p = q;
+	while (*p == ' ') p++;
+	ci->nparams = 0;
+	int havesig = 0;
+	if (*p == '(') {
+		char *c = strchr(p, ')');
+		if (!c) die("malformed call at line %d", g_lineno);
+		char sig[256] = {0};
+		size_t sl = (size_t)(c - p - 1);
+		if (sl >= sizeof(sig)) die("call signature too long at line %d", g_lineno);
+		memcpy(sig, p + 1, sl);
+		char *save = NULL, *pa = strtok_r(sig, ",", &save);
+		while (pa) {
+			int k = kind_from_type(trim(pa));
+			if (k != T_I32 && k != T_I64) unsupported("call parameter of unsupported type");
+			if (ci->nparams >= 8) die("too many call arguments at line %d", g_lineno);
+			ci->pkind[ci->nparams++] = k;
+			pa = strtok_r(NULL, ",", &save);
+		}
+		havesig = 1;
+		p = c + 1;
+		while (*p == ' ') p++;
+	}
+	char *open = strchr(p, '(');
+	if (!open) die("malformed call arguments at line %d", g_lineno);
+	size_t tl = (size_t)(open - p);
+	while (tl && p[tl - 1] == ' ') tl--;
+	if (tl >= sizeof(ci->target)) die("call target too long at line %d", g_lineno);
+	memcpy(ci->target, p, tl);
+	ci->target[tl] = '\0';
+	char *last = strrchr(open, ')');
+	if (!last) die("malformed call arguments at line %d", g_lineno);
+	size_t al = (size_t)(last - open - 1);
+	if (al >= sizeof(ci->args)) die("call arguments too long at line %d", g_lineno);
+	memcpy(ci->args, open + 1, al);
+	ci->args[al] = '\0';
+	if (!havesig) {
+		if (ci->target[0] == '@') {
+			int fi = find_func(ci->target + 1);
+			if (fi < 0) {
+				fprintf(stderr, "wasm-ll-link: unsupported call target '%s' at line %d\n",
+					ci->target + 1, g_lineno);
+				exit(3);
+			}
+			ci->nparams = g_funcs[fi].nparams;
+			for (int i = 0; i < ci->nparams; i++) ci->pkind[i] = g_funcs[fi].pkind[i];
+		} else unsupported("call form");
 	}
 }
 
@@ -382,6 +519,8 @@ static void section(Buf *out, uint8_t id, Buf *payload)
 
 static int find_label(Func *f, const char *name)
 {
+	/* IR writes `br label %L1` but declares the block as `L1:`. */
+	if (*name == '%') name++;
 	for (int i = 0; i < f->nbody; i++) {
 		char *p = trim(f->body[i]);
 		size_t l = strlen(p);
@@ -389,6 +528,20 @@ static int find_label(Func *f, const char *name)
 			return i;
 	}
 	return -1;
+}
+
+static void add_label(Func *f, int at)
+{
+	int j;
+	for (int i = 0; i < f->nlabels; i++)
+		if (f->labels[i] == at) return;
+	if (f->nlabels >= MAX_LABELS) die("too many branch labels in %s", f->name);
+	j = f->nlabels++;
+	while (j > 0 && f->labels[j - 1] > at) {
+		f->labels[j] = f->labels[j - 1];
+		j--;
+	}
+	f->labels[j] = at;
 }
 
 static int alloca_size(char *tok[], int n)
@@ -424,14 +577,22 @@ static int result_kind(char *tok[], int n, const char *op)
 		if (k != T_I32 && k != T_I64) unsupported("load of unsupported type");
 		return k;
 	}
-	if (!strcmp(op, "trunc") || !strcmp(op, "zext") || !strcmp(op, "sext")) {
-		for (int i = 3; i < n; i++)
-			if (!strcmp(tok[i], "to") && i + 1 < n) {
+	if (!strcmp(op, "trunc") || !strcmp(op, "zext") || !strcmp(op, "sext") ||
+	    !strcmp(op, "ptrtoint") || !strcmp(op, "inttoptr")) {
+		for (int i = 3; i + 1 < n; i++)
+			if (!strcmp(tok[i], "to")) {
 				int k = kind_from_type(tok[i + 1]);
 				if (k != T_I32 && k != T_I64) unsupported("cast to unsupported type");
 				return k;
 			}
 		die("malformed cast at line %d", g_lineno);
+	}
+	if (!strcmp(op, "select")) {
+		for (int i = 3; i + 1 < n; i++) {
+			int k = kind_from_type(tok[i]);
+			if (k == T_I32 || k == T_I64) return k;
+		}
+		unsupported("select of unsupported type");
 	}
 	if (!strcmp(op, "call")) {
 		if (n < 4) die("malformed call at line %d", g_lineno);
@@ -469,19 +630,38 @@ static void analyze(Func *f, int first_line)
 			free(copy);
 			continue;
 		}
-		if (!strcmp(tok[0], "ret") || !strcmp(tok[0], "store") ||
-		    !strcmp(tok[0], "call")) {
+		if (!strcmp(tok[0], "ret") || !strcmp(tok[0], "store")) {
+			free(copy);
+			continue;
+		}
+		if (!strcmp(tok[0], "call")) {
+			CallInfo ci;
+			parse_call(line, &ci); /* rejects malformed / external calls */
 			free(copy);
 			continue;
 		}
 		if (!strcmp(tok[0], "br")) {
-			if (n < 3 || strcmp(tok[1], "label") || tok[2][0] != '%')
-				unsupported("br (only unconditional forward br label is supported)");
-			int target = find_label(f, tok[2]);
-			if (target < 0 || target <= i || f->nbr >= MAX_BRS)
-				unsupported("br (only forward labels are supported)");
+			int nt = 0, t[2] = {-1, -1};
+			if (n >= 3 && !strcmp(tok[1], "label") && tok[2][0] == '%') {
+				nt = 1;
+				t[0] = find_label(f, tok[2]);
+			} else if (n >= 7 && !strcmp(tok[1], "i1") &&
+			           !strcmp(tok[3], "label") && !strcmp(tok[5], "label")) {
+				nt = 2;
+				t[0] = find_label(f, tok[4]);
+				t[1] = find_label(f, tok[6]);
+			} else unsupported("br (only label and i1 conditional branches are supported)");
+			for (int j = 0; j < nt; j++) {
+				if (t[j] < 0 || t[j] <= i)
+					unsupported("br (only forward labels are supported)");
+				add_label(f, t[j]);
+			}
+			if (f->nbr >= MAX_BRS) die("too many branches in %s", f->name);
 			f->brs[f->nbr].at = i;
-			f->brs[f->nbr++].line = target;
+			f->brs[f->nbr].ntarg = nt;
+			f->brs[f->nbr].targ[0] = t[0];
+			f->brs[f->nbr].targ[1] = t[1];
+			f->nbr++;
 			free(copy);
 			continue;
 		}
@@ -489,6 +669,10 @@ static void analyze(Func *f, int first_line)
 			const char *op = tok[2];
 			int k = result_kind(tok, n, op);
 			Sym *s = add_sym(f, tok[0], k);
+			if (!strcmp(op, "call")) {
+				CallInfo ci;
+				parse_call(line, &ci);
+			}
 			if (!strcmp(op, "alloca")) {
 				int size = alloca_size(tok, n);
 				int addr = (f->stack_off + 15) & ~15u;
@@ -629,14 +813,10 @@ static void emit_store(Func *f, Buf *b, char *tok[], int n)
 	if (kind == kind_from_type(tok[vi])) vi++; /* optional value type prefix */
 	if (vi >= n) die("store without a value at line %d", g_lineno);
 	emit_value(f, b, tok[vi], kind);
-	int align = 2;
-	while (*tok[1] && !strncmp(tok[1], "i8", 2)) { align = 0; break; }
-	if (!strncmp(tok[1], "i16", 3)) align = 1;
 	if (kind == T_I64) { bput(b, 0x37); op_memarg(b, 3, 0); }
 	else if (!strncmp(tok[1], "i8", 2)) { bput(b, 0x3a); op_memarg(b, 0, 0); }
 	else if (!strncmp(tok[1], "i16", 3)) { bput(b, 0x3b); op_memarg(b, 1, 0); }
 	else { bput(b, 0x36); op_memarg(b, 2, 0); }
-	(void)align;
 }
 
 static void emit_load(Func *f, Buf *b, char *tok[], int n, Sym *dst)
@@ -703,6 +883,57 @@ static void emit_cast(Func *f, Buf *b, char *tok[], int n, const char *op, Sym *
 		bput(b, !strcmp(op, "sext") ? 0xac : 0xad);
 	else if (dst->kind == T_I32 && src_kind == T_I64)
 		bput(b, 0xa7); /* i32.wrap_i64 */
+	op_local(b, 0x21, dst->local);
+}
+
+/* Function pointers are wasm table indices.  c6 materialises them with
+ * `ptrtoint ptr @function to i64`; a data-global pointer is deliberately
+ * rejected so the unsupported case keeps its named diagnostic. */
+static void emit_ptrtoint(Func *f, Buf *b, char *tok[], int n, Sym *dst)
+{
+	const char *src = NULL;
+	for (int i = 3; i < n; i++) {
+		if (!strcmp(tok[i], "to")) break;
+		if (tok[i][0] == '@' || tok[i][0] == '%') { src = tok[i]; break; }
+	}
+	if (!src) die("malformed ptrtoint at line %d", g_lineno);
+	if (src[0] == '@') {
+		char name[64] = {0};
+		parse_ident(src + 1, name, sizeof(name));
+		int fi = find_func(name);
+		if (fi < 0) unsupported("ptrtoint");
+		op_const(b, T_I64, fi);
+	} else {
+		Sym *s = need_sym(f, src, T_I32);
+		op_local(b, 0x20, s->local);
+		bput(b, 0xad); /* i64.extend_i32_u */
+	}
+	op_local(b, 0x21, dst->local);
+}
+
+static void emit_inttoptr(Func *f, Buf *b, char *tok[], int n, Sym *dst)
+{
+	const char *src = NULL;
+	for (int i = 4; i < n; i++) {
+		if (!strcmp(tok[i], "to")) break;
+		if (tok[i][0] == '%' || isdigit((unsigned char)tok[i][0]) ||
+		    tok[i][0] == '-') { src = tok[i]; break; }
+	}
+	if (!src) die("malformed inttoptr at line %d", g_lineno);
+	int sk = kind_from_type(tok[3]);
+	emit_value(f, b, src, sk);
+	if (sk == T_I64 && dst->kind == T_I32) bput(b, 0xa7); /* i32.wrap_i64 */
+	else if (sk == T_I32 && dst->kind == T_I64) bput(b, 0xad);
+	op_local(b, 0x21, dst->local);
+}
+
+static void emit_select(Func *f, Buf *b, char *tok[], int n, Sym *dst)
+{
+	if (n < 9) die("malformed select at line %d", g_lineno);
+	emit_value(f, b, tok[4], T_I32);   /* condition */
+	emit_value(f, b, tok[6], dst->kind); /* true value */
+	emit_value(f, b, tok[8], dst->kind); /* false value */
+	bput(b, 0x1b); /* select */
 	op_local(b, 0x21, dst->local);
 }
 
@@ -776,41 +1007,12 @@ static void emit_gep(Func *f, Buf *b, char *tok[], int n, Sym *dst)
 	op_local(b, 0x21, dst->local);
 }
 
-static int find_func(const char *name)
+static void emit_call(Func *f, Buf *b, const char *line, Sym *dst)
 {
-	for (int i = 0; i < g_nfuncs; i++)
-		if (!strcmp(g_funcs[i].name, name)) return i;
-	return -1;
-}
-
-static void emit_call(Func *f, Buf *b, char *tok[], int n, Sym *dst)
-{
-	if (n < 4) die("malformed call at line %d", g_lineno);
-	const char *at = strchr(tok[3], '@');
-	if (!at) unsupported("call form");
-	char name[64] = {0};
-	size_t k = 0;
-	for (const char *p = at + 1; is_ident_char(*p) && k + 1 < sizeof(name); p++) name[k++] = *p;
-	int fi = find_func(name);
-	if (fi < 0) { fprintf(stderr, "wasm-ll-link: unsupported call target '%s' at line %d\n",
-		name, g_lineno); exit(3); }
-	Func *callee = &g_funcs[fi];
-	const char *open = strchr(tok[3], '(');
-	if (!open) die("malformed call arguments at line %d", g_lineno);
-	const char *close = strrchr(tok[3], ')');
-	if (!close) die("malformed call arguments at line %d", g_lineno);
-	/* Arguments may have overflowed into following tokens; join them. */
-	char args[512] = {0};
-	snprintf(args, sizeof(args), "%s", open + 1);
-	for (int i = 4; i < n; i++) {
-		size_t l = strlen(args);
-		if (l + strlen(tok[i]) + 2 >= sizeof(args)) die("call arguments too long");
-		snprintf(args + l, sizeof(args) - l, " %s", tok[i]);
-	}
-	char *endclose = strrchr(args, ')');
-	if (endclose) *endclose = '\0';
+	CallInfo ci;
+	parse_call(line, &ci);
 	char *save = NULL;
-	char *arg = strtok_r(args, ",", &save);
+	char *arg = strtok_r(ci.args, ",", &save);
 	int ai = 0;
 	while (arg) {
 		char *a = trim(arg);
@@ -820,19 +1022,67 @@ static void emit_call(Func *f, Buf *b, char *tok[], int n, Sym *dst)
 			char *sp = strpbrk(a, " \t");
 			if (sp) a = trim(sp);
 		}
-		if (ai >= callee->nparams) die("too many call arguments at line %d", g_lineno);
-		emit_value(f, b, a, callee->pkind[ai]);
+		if (ai >= ci.nparams) die("too many call arguments at line %d", g_lineno);
+		emit_value(f, b, a, ci.pkind[ai]);
 		ai++;
 		arg = strtok_r(NULL, ",", &save);
 	}
-	if (ai != callee->nparams) die("missing call arguments at line %d", g_lineno);
-	bput(b, 0x10); uleb(b, (uint64_t)fi);
+	if (ai != ci.nparams) die("missing call arguments at line %d", g_lineno);
+	int ti = find_or_add_type(ci.nparams, ci.pkind, ci.retkind);
+	if (ci.target[0] == '%') {
+		/* call_indirect takes the i32 table index on top of the args. */
+		emit_ptr(f, b, ci.target);
+		bput(b, 0x11); uleb(b, (uint64_t)ti); uleb(b, 0); /* table 0 */
+	} else if (ci.target[0] == '@') {
+		int fi = find_func(ci.target + 1);
+		if (fi < 0) {
+			fprintf(stderr, "wasm-ll-link: unsupported call target '%s' at line %d\n",
+				ci.target + 1, g_lineno);
+			exit(3);
+		}
+		bput(b, 0x10); uleb(b, (uint64_t)fi);
+	} else unsupported("call form");
 	if (dst) op_local(b, 0x21, dst->local);
+}
+
+static Br *br_at(Func *f, int at)
+{
+	for (int i = 0; i < f->nbr; i++)
+		if (f->brs[i].at == at) return &f->brs[i];
+	return NULL;
+}
+
+static int is_target_label(Func *f, int at)
+{
+	for (int i = 0; i < f->nlabels; i++)
+		if (f->labels[i] == at) return 1;
+	return 0;
+}
+
+/* A block is opened for every branch-target label, nested in reverse label
+ * order.  At a br, all still-open blocks with a label before the target are
+ * inside the target's block, so that count is the wasm branch depth. */
+static int br_depth(Func *f, int at, int target)
+{
+	int d = 0;
+	for (int i = 0; i < f->nlabels; i++)
+		if (f->labels[i] > at && f->labels[i] < target) d++;
+	return d;
 }
 
 static void gen_function(Func *f, int first_line, Buf *body)
 {
 	Buf code = {0};
+	/* llvm.global_ctors: invoke constructors before the exported main body.
+	 * wasm has no ELF startup section, so this is the honest equivalent. */
+	if (!strcmp(f->name, "main")) {
+		for (int c = 0; c < g_nctors; c++) {
+			int fi = find_func(g_ctors[c].name);
+			if (fi < 0) continue;
+			int ti = find_or_add_type(0, NULL, T_VOID);
+			bput(&code, 0x10); uleb(&code, (uint64_t)ti);
+		}
+	}
 	for (int i = 0; i < f->nsyms; i++) {
 		Sym *s = &f->syms[i];
 		if (s->is_alloca) {
@@ -840,7 +1090,10 @@ static void gen_function(Func *f, int first_line, Buf *body)
 			op_local(&code, 0x21, s->local);
 		}
 	}
-	int open_blocks = 0;
+	for (int k = f->nlabels - 1; k >= 0; k--) {
+		bput(&code, 0x02); bput(&code, 0x40); /* nested empty blocks */
+	}
+	int closed = 0;
 	for (int i = 0; i < f->nbody; i++) {
 		char *line = trim(f->body[i]);
 		g_lineno = first_line + i;
@@ -852,8 +1105,7 @@ static void gen_function(Func *f, int first_line, Buf *body)
 		if (!n) { free(copy); continue; }
 		size_t ll = strlen(tok[0]);
 		if (ll && tok[0][ll - 1] == ':') {
-			for (int bi = 0; bi < f->nbr; bi++)
-				if (f->brs[bi].line == i) { bput(&code, 0x0b); open_blocks--; }
+			if (is_target_label(f, i)) { bput(&code, 0x0b); closed++; }
 			free(copy);
 			continue;
 		}
@@ -869,14 +1121,26 @@ static void gen_function(Func *f, int first_line, Buf *body)
 			continue;
 		}
 		if (!strcmp(tok[0], "br")) {
-			bput(&code, 0x02); bput(&code, 0x40); /* block (empty type) */
-			bput(&code, 0x0c); uleb(&code, 0);    /* br 0: skip to the label */
-			open_blocks++;
+			Br *br = br_at(f, i);
+			if (!br) unsupported("br");
+			if (br->ntarg == 2) {
+				emit_value(f, &code, tok[2], T_I32);
+				bput(&code, 0x04); bput(&code, 0x40); /* if (void) */
+				/* +1: the if/else arm is itself a wasm block, so depth 0
+				 * would only exit the arm, not the target label's block. */
+				bput(&code, 0x0c); uleb(&code, (uint64_t)(br_depth(f, i, br->targ[0]) + 1));
+				bput(&code, 0x05); /* else */
+				bput(&code, 0x0c); uleb(&code, (uint64_t)(br_depth(f, i, br->targ[1]) + 1));
+				bput(&code, 0x0b); /* end if */
+			} else {
+				bput(&code, 0x0c);
+				uleb(&code, (uint64_t)br_depth(f, i, br->targ[0]));
+			}
 			free(copy);
 			continue;
 		}
 		if (!strcmp(tok[0], "store")) { emit_store(f, &code, tok, n); free(copy); continue; }
-		if (!strcmp(tok[0], "call")) { emit_call(f, &code, tok, n, NULL); free(copy); continue; }
+		if (!strcmp(tok[0], "call")) { emit_call(f, &code, line, NULL); free(copy); continue; }
 		if (n > 2 && !strcmp(tok[1], "=")) {
 			Sym *dst = need_sym(f, tok[0], -1);
 			const char *op = tok[2];
@@ -886,15 +1150,18 @@ static void gen_function(Func *f, int first_line, Buf *body)
 			} else if (!strcmp(op, "load")) emit_load(f, &code, tok, n, dst);
 			else if (!strcmp(op, "trunc") || !strcmp(op, "zext") || !strcmp(op, "sext"))
 				emit_cast(f, &code, tok, n, op, dst);
+			else if (!strcmp(op, "ptrtoint")) emit_ptrtoint(f, &code, tok, n, dst);
+			else if (!strcmp(op, "inttoptr")) emit_inttoptr(f, &code, tok, n, dst);
+			else if (!strcmp(op, "select")) emit_select(f, &code, tok, n, dst);
 			else if (!strcmp(op, "icmp")) emit_icmp(f, &code, tok, n, dst);
-			else if (!strcmp(op, "call")) emit_call(f, &code, tok, n, dst);
+			else if (!strcmp(op, "call")) emit_call(f, &code, line, dst);
 			else emit_binary(f, &code, tok, n, op, dst);
 			free(copy);
 			continue;
 		}
 		unsupported(tok[0]);
 	}
-	if (open_blocks) unsupported("br (unclosed forward branch)");
+	if (closed != f->nlabels) unsupported("br (unclosed forward branch)");
 	bput(&code, 0x0b); /* function end */
 	if (!strcmp(f->name, "main") && g_nfuncs == 1 && f->retkind != T_I32)
 		die("main must return i32");
@@ -988,6 +1255,26 @@ static void parse_c_bytes(const char *p, uint8_t *out, int *nout, int cap, int l
 	*nout = n;
 }
 
+/* `@llvm.global_ctors = appending global [N x { i32, ptr, ptr }] [...]`.
+ * Collect the constructor names and priorities; they are invoked from main. */
+static void parse_ctors(const char *rhs, int line_no)
+{
+	const char *p = rhs;
+	while ((p = strstr(p, "ptr @")) != NULL) {
+		p += 5;
+		char name[64] = {0};
+		parse_ident(p, name, sizeof(name));
+		if (!*name || !strcmp(name, "null")) { p += strlen(name); continue; }
+		if (g_nctors >= MAX_CTORS) die("too many global constructors at line %d", line_no);
+		int prio = 65535;
+		const char *q = strstr(rhs, "i32 ");
+		if (q) prio = (int)parse_int_prefix(q + 4);
+		snprintf(g_ctors[g_nctors].name, sizeof(g_ctors[g_nctors].name), "%s", name);
+		g_ctors[g_nctors++].prio = prio;
+		p += strlen(name);
+	}
+}
+
 static void parse_global(char *line, int line_no)
 {
 	char name[64], rhs[1024], *copy;
@@ -998,6 +1285,10 @@ static void parse_global(char *line, int line_no)
 	parse_ident(line + 1, name, sizeof(name));
 	if (!*name) die("malformed global name at line %d", line_no);
 	snprintf(rhs, sizeof(rhs), "%s", trim(eq + 1));
+	if (!strcmp(name, "llvm.global_ctors")) {
+		parse_ctors(rhs, line_no);
+		return;
+	}
 	copy = (char *)malloc(strlen(rhs) + 1);
 	if (!copy) die("out of memory");
 	strcpy(copy, rhs);
@@ -1073,10 +1364,15 @@ static void parse_header(Func *f, char *line, int line_no)
 	for (char *p = at + 1; is_ident_char(*p) && nl + 1 < sizeof(f->name); p++) f->name[nl++] = *p;
 	char *close = strrchr(line, ')');
 	if (!close) die("malformed define at line %d", line_no);
+	/* strtok_r inserts NULs, so never tokenise the line in place: the
+	 * parameter text between '(' and ')' must stay intact for parse_header. */
+	char rettmp[512] = {0};
 	char *ret = trim(line + strlen("define"));
+	if (strlen(ret) >= sizeof(rettmp)) die("define too long at line %d", line_no);
+	strcpy(rettmp, ret);
 	int rk = T_VOID;
 	char *rsave = NULL;
-	char *rtok = strtok_r(ret, " \t", &rsave);
+	char *rtok = strtok_r(rettmp, " \t", &rsave);
 	while (rtok) {
 		int k = kind_from_type(rtok);
 		if (k == T_I32 || k == T_I64 || k == T_VOID) rk = k;
@@ -1127,7 +1423,7 @@ static void parse_module(void)
 			if (i + 1 >= g_nlines) die("unterminated define at line %d", g_lineno);
 			f->nbody = i + 1 - start;
 			f->body = &g_lines[start];
-			f->first_line = start + 2; /* 1-based line of the first body line */
+			f->first_line = start + 1; /* 1-based line of the first body line */
 			analyze(f, f->first_line);
 			continue;
 		}
@@ -1137,6 +1433,16 @@ static void parse_module(void)
 		if (line[0] == '@') { parse_global(line, g_lineno); continue; }
 		unsupported(line[0] == ';' ? "comment" : line);
 	}
+	/* Install function signatures first; indirect calls add extra types. */
+	for (int i = 0; i < g_nfuncs; i++) {
+		Func *f = &g_funcs[i];
+		f->type_index = find_or_add_type(f->nparams, f->pkind, f->retkind);
+	}
+	for (int c = 0; c < g_nctors; c++)
+		for (int j = c + 1; j < g_nctors; j++)
+			if (g_ctors[j].prio < g_ctors[c].prio) {
+				Ctor t = g_ctors[c]; g_ctors[c] = g_ctors[j]; g_ctors[j] = t;
+			}
 	resolve_aliases();
 }
 
@@ -1151,26 +1457,35 @@ static void write_module(const char *path, Buf *out)
 static void emit_module(Buf *out)
 {
 	const uint8_t magic[8] = {0, 0x61, 0x73, 0x6d, 1, 0, 0, 0};
+	/* Generate code first: an indirect call may register an extra wasm type. */
+	Buf code = {0};
+	for (int i = 0; i < g_nfuncs; i++)
+		gen_function(&g_funcs[i], g_funcs[i].first_line, &code);
 	bwrite(out, magic, sizeof(magic));
 
 	Buf sec = {0};
-	/* type section: one signature per parsed function */
-	uleb(&sec, g_nfuncs);
-	for (int i = 0; i < g_nfuncs; i++) {
-		Func *f = &g_funcs[i];
+	/* type section */
+	uleb(&sec, (uint64_t)g_nsigs);
+	for (int i = 0; i < g_nsigs; i++) {
+		Sig *s = &g_sigs[i];
 		bput(&sec, 0x60);
-		uleb(&sec, (uint64_t)f->nparams);
-		for (int p = 0; p < f->nparams; p++) bput(&sec, f->pkind[p] == T_I64 ? 0x7e : 0x7f);
-		if (f->retkind == T_VOID) bput(&sec, 0);
-		else { bput(&sec, 1); bput(&sec, f->retkind == T_I64 ? 0x7e : 0x7f); }
+		uleb(&sec, (uint64_t)s->nparams);
+		for (int p = 0; p < s->nparams; p++) bput(&sec, s->pkind[p] == T_I64 ? 0x7e : 0x7f);
+		if (s->retkind == T_VOID) bput(&sec, 0);
+		else { bput(&sec, 1); bput(&sec, s->retkind == T_I64 ? 0x7e : 0x7f); }
 	}
 	section(out, 1, &sec);
 	sec.len = 0;
 
-	/* function section */
+	/* function section: one entry per defined function, by its type index */
 	uleb(&sec, g_nfuncs);
-	for (int i = 0; i < g_nfuncs; i++) uleb(&sec, (uint64_t)i);
+	for (int i = 0; i < g_nfuncs; i++) uleb(&sec, (uint64_t)g_funcs[i].type_index);
 	section(out, 3, &sec);
+	sec.len = 0;
+
+	/* table section: function pointers are indices into this table */
+	uleb(&sec, 1); bput(&sec, 0x70); bput(&sec, 0x00); uleb(&sec, g_nfuncs);
+	section(out, 4, &sec);
 	sec.len = 0;
 
 	/* memory section: one 64 KiB page */
@@ -1189,12 +1504,17 @@ static void emit_module(Buf *out)
 	section(out, 7, &sec);
 	sec.len = 0;
 
+	/* element section: initialise table 0 with every defined function */
+	uleb(&sec, 1); uleb(&sec, 0);
+	bput(&sec, 0x41); sleb(&sec, 0); bput(&sec, 0x0b);
+	uleb(&sec, g_nfuncs);
+	for (int i = 0; i < g_nfuncs; i++) uleb(&sec, (uint64_t)i);
+	section(out, 9, &sec);
+	sec.len = 0;
+
 	/* code section */
 	uleb(&sec, g_nfuncs);
-	for (int i = 0; i < g_nfuncs; i++) {
-		Func *f = &g_funcs[i];
-		gen_function(f, f->first_line, &sec);
-	}
+	bwrite(&sec, code.p, code.len);
 	section(out, 10, &sec);
 	sec.len = 0;
 
@@ -1214,6 +1534,7 @@ static void emit_module(Buf *out)
 		section(out, 11, &sec);
 		sec.len = 0;
 	}
+	free(code.p);
 	free(sec.p);
 }
 
