@@ -64,7 +64,10 @@
  *   134 rt_sigaction   135 rt_sigprocmask (mask bookkeeping)
  *   160 uname           166 umask           169 gettimeofday
  *   172 getpid          173 getppid         174..177 get*id
- *   178 gettid          199 socketpair (AF_UNIX only: real duplex in-memory fds)
+ *   178 gettid          198 socket (AF_INET/SOCK_DGRAM loopback only)
+ *   199 socketpair (AF_UNIX only: real duplex in-memory fds)
+ *   200 bind 203 connect 204 getsockname 205 getpeername
+ *   206 sendto 207 recvfrom 210 shutdown (AF_INET/UDP only)
  *   214 brk             215 munmap          222 mmap
  *   226 mprotect        244 set_thread_area 245 wasm_get_args
  *   261 prlimit64       278 getrandom
@@ -205,18 +208,63 @@ const SYS_PTY_PAIR = 1001;
 
 /*
  * Socket numbers are asm-generic / musl wasm32, NOT x86-64: the generated
- * sysroot header has __NR_socketpair=199 (x86-64 would be 53).  Only AF_UNIX
- * socketpair is implementable honestly here: it becomes two connected
- * in-memory fd descriptions, so read/write/close/EOF are the real fd
- * operations the guest already performs.  socket/connect/sendmsg/TCP/DNS stay
- * ENOSYS rather than being faked.
+ * sysroot header has __NR_socketpair=199 (x86-64 would be 53), socket=198,
+ * bind=200, connect=203, sendto=206, recvfrom=207.
+ *
+ * AF_UNIX socketpair becomes two connected in-memory fd descriptions, so
+ * read/write/close/EOF are the real fd operations the guest already performs.
+ * AF_INET is a real in-memory loopback datagram model: 16-byte sockaddr_in,
+ * port binding conflicts, per-socket datagram queues and source addresses are
+ * all guest-visible state.  SOCK_STREAM, sendmsg/recvmsg, socket options and
+ * DNS are NOT emulated: they return honest errors, never fake success.
  */
+const SYS_SOCKET = 198;
 const SYS_SOCKETPAIR = 199;
+const SYS_BIND = 200;
+const SYS_LISTEN = 201;
+const SYS_ACCEPT = 202;
+const SYS_CONNECT = 203;
+const SYS_GETSOCKNAME = 204;
+const SYS_GETPEERNAME = 205;
+const SYS_SENDTO = 206;
+const SYS_RECVFROM = 207;
+const SYS_SETSOCKOPT = 208;
+const SYS_GETSOCKOPT = 209;
+const SYS_SHUTDOWN = 210;
+const SYS_SENDMSG = 211;
+const SYS_RECVMSG = 212;
 const AF_UNIX = 1; // AF_LOCAL on Linux
+const AF_INET = 2;
 const SOCK_STREAM = 1;
 const SOCK_DGRAM = 2;
+const IPPROTO_UDP = 17;
 const SOCK_NONBLOCK = 0o4000;
 const SOCK_CLOEXEC = 0o20000000;
+/* sockaddr_in on musl wasm32: family@0 u16, port@2 BE u16, addr@4 BE u32. */
+const SOCKADDR_IN_SIZE = 16;
+const IN_ADDR_ANY = 0x00000000;
+const IN_ADDR_LOOPBACK = 0x7f000001;
+const UDP_FIRST_EPHEMERAL = 49152;
+const UDP_QUEUE_MAX = 1024 * 1024;
+
+/* Linux errno values absent from vfs.mjs's errno table (asm-generic). */
+const EI = Object.freeze({
+	ENOTSOCK: 88,
+	EPROTONOSUPPORT: 93,
+	ESOCKTNOSUPPORT: 94,
+	EOPNOTSUPP: 95,
+	EAFNOSUPPORT: 97,
+	EADDRINUSE: 98,
+	EADDRNOTAVAIL: 99,
+	ENOBUFS: 105,
+	EISCONN: 106,
+	ENOTCONN: 107,
+	ECONNREFUSED: 111,
+	EHOSTUNREACH: 113,
+});
+const SHUT_RD = 0;
+const SHUT_WR = 1;
+const SHUT_RDWR = 2;
 
 const UTIME_NOW = 0x3fffffff;
 const UTIME_OMIT = 0x3ffffffe;
@@ -391,23 +439,30 @@ export function runWasm(wasmPath, options = {}) {
 	/** execve closes every CLOEXEC fd; without this a fork/exec child's
 	 *  notification pipe would stay open and its parent would wait forever. */
 	function closeCloexecFds(table) {
+		const socks = new Set();
 		for (let fd = 0; fd < table.fds.length; fd++) {
 			const desc = table.fds[fd];
 			if (!desc || !desc.cloexec) continue;
 			table.fds[fd] = null;
+			if (desc.kind === 'inet') socks.add(desc.sock);
 			table._release(desc);
+		}
+		for (const sk of socks) {
+			if (inetFdCount(sk) === 0) wakeInetReaders(sk);
 		}
 	}
 
 	/** Process exit really closes its fds, which can be a pipe's last writer. */
 	function clearProcessFds(table) {
 		const pipes = new Set();
+		const socks = new Set();
 		for (let fd = 0; fd < table.fds.length; fd++) {
 			const desc = table.fds[fd];
 			table.fds[fd] = null;
 			if (desc) {
 				if (desc.kind === 'pipe') pipes.add(desc.pipe);
 				else if (desc.kind === 'socket') pipes.add(desc.wpipe);
+				else if (desc.kind === 'inet') socks.add(desc.sock);
 				else if (desc.kind === 'pty') {
 					pipes.add(desc.rpipe);
 					pipes.add(desc.wpipe);
@@ -417,6 +472,9 @@ export function runWasm(wasmPath, options = {}) {
 		}
 		// A process exit may have dropped the last writer of a pipe.
 		for (const pipe of pipes) wakePipeReaders(pipe);
+		for (const sk of socks) {
+			if (inetFdCount(sk) === 0) wakeInetReaders(sk);
+		}
 	}
 
 	function queueProcess(proc) {
@@ -442,6 +500,79 @@ export function runWasm(wasmPath, options = {}) {
 			queueProcess(proc);
 		}
 		pipe.blocked.clear();
+	}
+
+	/*
+	 * AF_INET loopback: sockets are in-memory objects shared by the fd
+	 * descriptions that reference them.  A port is bound only while at least
+	 * one live fd still points at its socket -- exactly like the pipe
+	 * writer/reader counts above, this is derived from the real fd tables
+	 * rather than from a "closed" flag a guest could leave stale after
+	 * dup/fork/exec.
+	 */
+	const inetSockets = new Set();
+	let udpNextPort = UDP_FIRST_EPHEMERAL;
+
+	function inetFdCount(sk) {
+		let n = 0;
+		for (const p of host.processes.values()) {
+			if (p.state === 'done' || p.state === 'replaced') continue;
+			for (const desc of p.vfs.fds) {
+				if (desc && desc.kind === 'inet' && desc.sock === sk) n++;
+			}
+		}
+		return n;
+	}
+
+	function isLoopbackAddr(addr) {
+		return addr === IN_ADDR_ANY || (addr >>> 24) === 127;
+	}
+
+	/** The source a loopback socket uses when bound to INADDR_ANY. */
+	function inetLocalAddr(sk) {
+		return sk.addr === IN_ADDR_ANY ? IN_ADDR_LOOPBACK : sk.addr;
+	}
+
+	function portInUse(port, addr) {
+		if (!port) return false;
+		for (const sk of inetSockets) {
+			if (sk.port !== port || inetFdCount(sk) === 0) continue;
+			if (addr === IN_ADDR_ANY || sk.addr === IN_ADDR_ANY || addr === sk.addr) return true;
+		}
+		return false;
+	}
+
+	/** Prefer an exact destination-address bind; otherwise the wildcard bind. */
+	function inetReceiver(port, addr) {
+		let wildcard = null;
+		for (const sk of inetSockets) {
+			if (sk.port !== port || sk.shutRD || inetFdCount(sk) === 0) continue;
+			if (sk.addr === addr) return sk;
+			if (sk.addr === IN_ADDR_ANY) wildcard = sk;
+		}
+		return wildcard;
+	}
+
+	function wakeInetReaders(sk) {
+		for (const proc of sk.blocked) {
+			proc.snapshot = proc.inetBlockSnapshot;
+			proc.inetBlockSnapshot = null;
+			queueProcess(proc);
+		}
+		sk.blocked.clear();
+	}
+
+	function inetAutoBind(sk) {
+		for (let i = 0; i <= 65535 - UDP_FIRST_EPHEMERAL; i++) {
+			const port = UDP_FIRST_EPHEMERAL + ((udpNextPort - UDP_FIRST_EPHEMERAL + i) %
+				(65536 - UDP_FIRST_EPHEMERAL));
+			if (!portInUse(port, sk.addr)) {
+				sk.port = port;
+				udpNextPort = port === 65535 ? UDP_FIRST_EPHEMERAL : port + 1;
+				return 0;
+			}
+		}
+		return -EI.ENOBUFS;
 	}
 
 	/** Advance runnable guest processes until the optional condition holds. */
@@ -685,6 +816,18 @@ export function runWasm(wasmPath, options = {}) {
 				return undefined;
 			}
 
+			if (proc.blockedInet) {
+				// An Asyncify guest blocked in recvfrom() resumes exactly where
+				// it stopped once a datagram arrives or the reader shuts down.
+				proc.inetBlockSnapshot = snapshotProcess(proc);
+				proc.ex.asyncify_stop_unwind();
+				proc.blockedInet.blocked.add(proc);
+				proc.blockedInet = null;
+				proc.state = 'blocked';
+				proc.startMode = 'rewind';
+				return undefined;
+			}
+
 			if (proc.waitingFor) {
 				// wait4() unwound while its child was still running on the
 				// pump stack.  Snapshot the exact spill state and resume when
@@ -878,7 +1021,7 @@ export function runWasm(wasmPath, options = {}) {
 	function isPipeFd(fd) {
 		try {
 			const kind = vfs._get(fd).kind;
-			return kind === 'pipe' || kind === 'socket' || kind === 'pty';
+			return kind === 'pipe' || kind === 'socket' || kind === 'pty' || kind === 'inet';
 		} catch {
 			return false;
 		}
@@ -918,11 +1061,11 @@ export function runWasm(wasmPath, options = {}) {
 	 */
 	function sysSocketpair(domain, type, protocol, fdsPtr) {
 		checkRange(fdsPtr, 8);
-		if (asI32(domain) !== AF_UNIX) return -E.EAFNOSUPPORT;
+		if (asI32(domain) !== AF_UNIX) return -EI.EAFNOSUPPORT;
 		const flags = asI32(type);
 		const baseType = flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
-		if (baseType !== SOCK_STREAM && baseType !== SOCK_DGRAM) return -E.ESOCKTNOSUPPORT;
-		if (asI32(protocol) !== 0) return -E.EPROTONOSUPPORT;
+		if (baseType !== SOCK_STREAM && baseType !== SOCK_DGRAM) return -EI.ESOCKTNOSUPPORT;
+		if (asI32(protocol) !== 0) return -EI.EPROTONOSUPPORT;
 		const cloexec = !!(flags & SOCK_CLOEXEC);
 		const nonblock = !!(flags & SOCK_NONBLOCK);
 		const a2b = newQueue(nonblock);
@@ -935,6 +1078,203 @@ export function runWasm(wasmPath, options = {}) {
 		});
 		view().setInt32(asU32(fdsPtr), fd0, true);
 		view().setInt32(asU32(fdsPtr) + 4, fd1, true);
+		return 0;
+	}
+
+	/* ---- AF_INET loopback datagram sockets ----------------------------- */
+
+	function inetNonblock(desc) {
+		return !!(desc.statusFlags & openFlags.NONBLOCK);
+	}
+
+	function inetDesc(fd) {
+		const desc = vfs._get(fd);
+		if (desc.kind !== 'inet') throw new VfsError(EI.ENOTSOCK);
+		return desc;
+	}
+
+	/** Guest struct sockaddr_in: 16 B, family LE, port/addr in network order. */
+	function readSockaddrIn(ptr, addrlen) {
+		if (!ptr || asI32(addrlen) < SOCKADDR_IN_SIZE) throw new VfsError(E.EINVAL);
+		const buf = getBytes(ptr, SOCKADDR_IN_SIZE);
+		if (buf.readUInt16LE(0) !== AF_INET) throw new VfsError(EI.EAFNOSUPPORT);
+		return { port: buf.readUInt16BE(2), addr: buf.readUInt32BE(4) };
+	}
+
+	function sockaddrIn(addr, port) {
+		const buf = Buffer.alloc(SOCKADDR_IN_SIZE);
+		buf.writeUInt16LE(AF_INET, 0);
+		buf.writeUInt16BE(port & 0xffff, 2);
+		buf.writeUInt32BE(addr >>> 0, 4);
+		return buf;
+	}
+
+	/** This host models loopback only; everything else is an honest error. */
+	function routeAddr(addr) {
+		if (addr === IN_ADDR_ANY) return IN_ADDR_LOOPBACK;
+		if ((addr >>> 24) !== 127) throw new VfsError(EI.EHOSTUNREACH);
+		return addr;
+	}
+
+	function sysSocket(domain, type, protocol) {
+		if (asI32(domain) !== AF_INET) return -EI.EAFNOSUPPORT;
+		const flags = asI32(type);
+		const baseType = flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+		// SOCK_STREAM would need a real listen/accept/byte-stream model.  Do
+		// not pretend a datagram queue is a TCP connection.
+		if (baseType !== SOCK_DGRAM) return -EI.ESOCKTNOSUPPORT;
+		const proto = asI32(protocol);
+		if (proto !== 0 && proto !== IPPROTO_UDP) return -EI.EPROTONOSUPPORT;
+		const sk = {
+			id: ++pipeSeq, port: 0, addr: IN_ADDR_ANY, peer: null,
+			shutRD: false, shutWR: false, queue: [], bytes: 0,
+			blocked: new Set(),
+		};
+		inetSockets.add(sk);
+		return vfs._alloc({
+			kind: 'inet', sock: sk, refs: 1,
+			cloexec: !!(flags & SOCK_CLOEXEC),
+			statusFlags: (flags & SOCK_NONBLOCK) ? openFlags.NONBLOCK : 0,
+		});
+	}
+
+	function sysBind(fd, addrPtr, addrlen) {
+		const desc = inetDesc(fd);
+		const sk = desc.sock;
+		const sa = readSockaddrIn(addrPtr, addrlen);
+		if (!isLoopbackAddr(sa.addr)) return -EI.EADDRNOTAVAIL;
+		if (sk.port) return -E.EINVAL; // Linux: rebinding a bound socket
+		sk.addr = sa.addr;
+		if (sa.port === 0) return inetAutoBind(sk);
+		if (sa.port < 1 || portInUse(sa.port, sa.addr)) return -EI.EADDRINUSE;
+		sk.port = sa.port;
+		return 0;
+	}
+
+	function sysConnect(fd, addrPtr, addrlen) {
+		const desc = inetDesc(fd);
+		const sk = desc.sock;
+		const sa = readSockaddrIn(addrPtr, addrlen);
+		if (!sa.port) return -E.EINVAL;
+		sk.peer = { addr: routeAddr(sa.addr), port: sa.port };
+		if (!sk.port) {
+			const rc = inetAutoBind(sk);
+			if (rc < 0) return rc;
+		}
+		return 0;
+	}
+
+	function writeSockaddr(addrPtr, addrlenPtr, addr, port) {
+		if (!addrPtr) return;
+		const sa = sockaddrIn(addr, port);
+		if (asU32(addrlenPtr)) {
+			const cap = getU32(addrlenPtr);
+			if (cap > 0) putBytes(addrPtr, sa.subarray(0, Math.min(cap, sa.length)));
+			view().setUint32(asU32(addrlenPtr), sa.length, true);
+		}
+	}
+
+	function sysGetsockname(fd, addrPtr, addrlenPtr) {
+		const sk = inetDesc(fd).sock;
+		writeSockaddr(addrPtr, addrlenPtr, sk.addr, sk.port);
+		return 0;
+	}
+
+	function sysGetpeername(fd, addrPtr, addrlenPtr) {
+		const sk = inetDesc(fd).sock;
+		if (!sk.peer) return -EI.ENOTCONN;
+		writeSockaddr(addrPtr, addrlenPtr, sk.peer.addr, sk.peer.port);
+		return 0;
+	}
+
+	/** Deliver one real datagram; no receiver is ECONNREFUSED, not success. */
+	function deliverDatagram(sk, bytes, dstAddr, dstPort) {
+		const dst = inetReceiver(dstPort, dstAddr);
+		if (!dst) return -EI.ECONNREFUSED;
+		if (dst.bytes + bytes.length > UDP_QUEUE_MAX) return -E.EAGAIN;
+		dst.queue.push({ data: bytes, addr: inetLocalAddr(sk), port: sk.port });
+		dst.bytes += bytes.length;
+		wakeInetReaders(dst);
+		return bytes.length;
+	}
+
+	function sysSendto(fd, ptr, len, flags, addrPtr, addrlen) {
+		len = asI32(len);
+		if (len < 0) return -E.EINVAL;
+		if (asI32(flags) !== 0) return -EI.EOPNOTSUPP;
+		const desc = inetDesc(fd);
+		const sk = desc.sock;
+		if (sk.shutWR) return -E.EPIPE;
+		let dstAddr;
+		let dstPort;
+		if (addrPtr) {
+			const sa = readSockaddrIn(addrPtr, addrlen);
+			if (!sa.port) return -E.EINVAL;
+			if (sk.peer) return -EI.EISCONN;
+			dstAddr = routeAddr(sa.addr);
+			dstPort = sa.port;
+		} else {
+			if (!sk.peer) return -EI.ENOTCONN;
+			dstAddr = sk.peer.addr;
+			dstPort = sk.peer.port;
+		}
+		const bytes = getBytes(ptr, len);
+		if (!sk.port) {
+			const rc = inetAutoBind(sk);
+			if (rc < 0) return rc;
+		}
+		return deliverDatagram(sk, bytes, dstAddr, dstPort);
+	}
+
+	function sysRecvfrom(fd, ptr, len, flags, srcPtr, addrlenPtr) {
+		len = asI32(len);
+		if (len < 0) return -E.EINVAL;
+		if (asI32(flags) !== 0) return -EI.EOPNOTSUPP;
+		const desc = inetDesc(fd);
+		const sk = desc.sock;
+		if (sk.shutRD) return 0; // real EOF after shutdown(SHUT_RD)
+		if (sk.queue.length === 0) {
+			pump(() => sk.queue.length > 0 || sk.shutRD);
+			if (sk.queue.length === 0) {
+				if (inetNonblock(desc)) return -E.EAGAIN;
+				if (proc.asyncify && !proc.blockedInet) {
+					proc.ex.asyncify_start_unwind(proc.asyncBuf);
+					proc.blockedInet = sk;
+					return -E.EAGAIN; // discarded: the guest is unwinding
+				}
+				return -E.EAGAIN; // no guest threads: honest "would block"
+			}
+		}
+		const pkt = sk.queue.shift();
+		sk.bytes -= pkt.data.length;
+		const n = Math.min(len, pkt.data.length);
+		putBytes(ptr, pkt.data.subarray(0, n));
+		writeSockaddr(srcPtr, addrlenPtr, pkt.addr, pkt.port);
+		return n; // datagram semantics: unread tail is discarded, like Linux
+	}
+
+	/** read(2)/write(2) are valid on a connected UDP socket. */
+	function inetWrite(fd, ptr, len) {
+		const desc = inetDesc(fd);
+		if (!desc.sock.peer) return -EI.ENOTCONN;
+		return sysSendto(fd, ptr, len, 0, 0, 0);
+	}
+
+	function inetRead(fd, ptr, len) {
+		return sysRecvfrom(fd, ptr, len, 0, 0, 0);
+	}
+
+	function sysShutdown(fd, how) {
+		const sk = inetDesc(fd).sock;
+		how = asI32(how);
+		if (how !== SHUT_RD && how !== SHUT_WR && how !== SHUT_RDWR) return -E.EINVAL;
+		if (how === SHUT_RD || how === SHUT_RDWR) {
+			sk.shutRD = true;
+			sk.queue.length = 0;
+			sk.bytes = 0;
+			wakeInetReaders(sk);
+		}
+		if (how === SHUT_WR || how === SHUT_RDWR) sk.shutWR = true;
 		return 0;
 	}
 
@@ -1065,8 +1405,15 @@ export function runWasm(wasmPath, options = {}) {
 
 	function closePipeFd(fd) {
 		const desc = vfs._get(fd);
-		if (desc.kind !== 'pipe' && desc.kind !== 'socket' && desc.kind !== 'pty') return false;
+		if (desc.kind !== 'pipe' && desc.kind !== 'socket' && desc.kind !== 'pty' &&
+			desc.kind !== 'inet') return false;
 		vfs.fds[asI32(fd)] = null;
+		if (desc.kind === 'inet') {
+			// A port stays bound only while an fd references the socket;
+			// dropping the last one also releases any blocked recvfrom.
+			if (inetFdCount(desc.sock) === 0) wakeInetReaders(desc.sock);
+			return true;
+		}
 		if (desc.kind === 'pty') {
 			// Both halves of the pair are duplex: dropping either fd can
 			// make the peer's read queue reach real EOF.
@@ -1237,10 +1584,10 @@ export function runWasm(wasmPath, options = {}) {
 	function sysWrite(fd, ptr, len) {
 		len = asI32(len);
 		if (len < 0) return -E.EINVAL;
-		if (isPipeFd(fd)) {
-			return vfs._get(fd).kind === 'pty'
-				? ptyWrite(fd, ptr, len) : pipeWrite(fd, ptr, len);
-		}
+		const kind = vfs._get(fd).kind;
+		if (kind === 'inet') return inetWrite(fd, ptr, len);
+		if (kind === 'pty') return ptyWrite(fd, ptr, len);
+		if (kind === 'pipe' || kind === 'socket') return pipeWrite(fd, ptr, len);
 		return vfs.write(asI32(fd), getBytes(ptr, len));
 	}
 
@@ -1249,6 +1596,8 @@ export function runWasm(wasmPath, options = {}) {
 		if (len < 0) return -E.EINVAL;
 		checkRange(ptr, len);
 		if (len === 0) return 0;
+		const kind = vfs._get(fd).kind;
+		if (kind === 'inet') return inetRead(fd, ptr, len);
 		if (isPipeFd(fd)) return pipeRead(fd, ptr, len);
 		const buf = Buffer.allocUnsafe(len);
 		const n = vfs.read(asI32(fd), buf);
@@ -1268,10 +1617,11 @@ export function runWasm(wasmPath, options = {}) {
 			if (bufLen === 0) continue;
 			let n;
 			try {
-				n = isPipeFd(fd)
-					? (vfs._get(fd).kind === 'pty'
-						? ptyWrite(fd, bufPtr, bufLen) : pipeWrite(fd, bufPtr, bufLen))
-					: vfs.write(asI32(fd), getBytes(bufPtr, bufLen));
+				const kind = vfs._get(fd).kind;
+				n = kind === 'inet' ? inetWrite(fd, bufPtr, bufLen)
+					: kind === 'pty' ? ptyWrite(fd, bufPtr, bufLen)
+						: isPipeFd(fd) ? pipeWrite(fd, bufPtr, bufLen)
+							: vfs.write(asI32(fd), getBytes(bufPtr, bufLen));
 				if (n < 0) throw new VfsError(-n);
 			} catch (err) {
 				if (total > 0) return total;
@@ -1297,7 +1647,9 @@ export function runWasm(wasmPath, options = {}) {
 			const buf = isPipeFd(fd) ? null : Buffer.allocUnsafe(bufLen);
 			let n;
 			try {
-				if (isPipeFd(fd)) {
+				if (vfs._get(fd).kind === 'inet') {
+					n = inetRead(fd, bufPtr, bufLen);
+				} else if (isPipeFd(fd)) {
 					n = pipeRead(fd, bufPtr, bufLen);
 				} else {
 					n = vfs.read(asI32(fd), buf);
@@ -1334,7 +1686,14 @@ export function runWasm(wasmPath, options = {}) {
 
 	function sysFstat(fd, statPtr) {
 		let kstat;
-		if (isPipeFd(fd)) {
+		if (vfs._get(fd).kind === 'inet') {
+			const sk = vfs._get(fd).sock;
+			kstat = {
+				...vfs._syntheticStdKstat(),
+				mode: 0o140000,
+				size: BigInt(sk.bytes),
+			};
+		} else if (isPipeFd(fd)) {
 			const desc = vfs._get(fd);
 			const queue = desc.kind === 'pipe' ? desc.pipe : desc.rpipe;
 			kstat = {
@@ -1489,6 +1848,7 @@ export function runWasm(wasmPath, options = {}) {
 			return desc.endpoint === 'read' ? desc.pipe.data.length : 0;
 		}
 		if (desc.kind === 'socket' || desc.kind === 'pty') return desc.rpipe.data.length;
+		if (desc.kind === 'inet') return desc.sock.shutRD ? 0 : desc.sock.bytes;
 		if (desc.kind === 'std') {
 			if (desc.hostFd !== 0) return null; // stdout/stderr: write-only here
 			// Node has no portable non-blocking "bytes waiting" query on
@@ -1517,6 +1877,7 @@ export function runWasm(wasmPath, options = {}) {
 		if (desc.kind === 'socket' || desc.kind === 'pty') {
 			return pipeEndCount(desc.wpipe, 'read') > 0;
 		}
+		if (desc.kind === 'inet') return !desc.sock.shutWR;
 		if (desc.kind === 'std') return desc.hostFd === 1 || desc.hostFd === 2;
 		// Regular files are always poll-writable (as on Linux); directory and
 		// O_PATH handles have no determined write readiness.
@@ -1618,7 +1979,7 @@ export function runWasm(wasmPath, options = {}) {
 			case 3: { // F_GETFL
 				if (isPipeFd(fd)) {
 					const desc = vfs._get(fd);
-					const base = (desc.kind === 'socket' || desc.kind === 'pty') ? openFlags.RDWR
+					const base = (desc.kind === 'socket' || desc.kind === 'pty' || desc.kind === 'inet') ? openFlags.RDWR
 						: (desc.endpoint === 'read' ? openFlags.RDONLY : openFlags.WRONLY);
 					return base | (desc.statusFlags ?? 0) | (desc.nonblock ? openFlags.NONBLOCK : 0);
 				}
@@ -1680,7 +2041,10 @@ export function runWasm(wasmPath, options = {}) {
 						}
 						if (isPipeFd(fd)) {
 							const d = vfs._get(asI32(fd));
-							if (d.kind === 'socket') {
+							if (d.kind === 'inet') {
+								// shutdown(SHUT_RD) is a real readable EOF here.
+								if (d.sock.shutRD) revents |= POLLIN;
+							} else if (d.kind === 'socket') {
 								if (pipeEndCount(d.rpipe, 'write') === 0) revents |= POLLIN | POLLHUP;
 								if (pipeEndCount(d.wpipe, 'read') === 0) revents |= POLLHUP;
 							} else {
@@ -2369,6 +2733,30 @@ export function runWasm(wasmPath, options = {}) {
 				view().setInt32(asU32(a1) + 4, writeFd, true);
 				return 0;
 			}
+			/* ---- AF_INET loopback (SOCK_DGRAM only) ---- */
+			case SYS_SOCKET:
+				return sysSocket(a1, a2, a3);
+			case SYS_BIND:
+				return sysBind(a1, a2, a3);
+			case SYS_CONNECT:
+				return sysConnect(a1, a2, a3);
+			case SYS_GETSOCKNAME:
+				return sysGetsockname(a1, a2, a3);
+			case SYS_GETPEERNAME:
+				return sysGetpeername(a1, a2, a3);
+			case SYS_SENDTO:
+				return sysSendto(a1, a2, a3, a4, a5, a6);
+			case SYS_RECVFROM:
+				return sysRecvfrom(a1, a2, a3, a4, a5, a6);
+			case SYS_SHUTDOWN:
+				return sysShutdown(a1, a2);
+			case SYS_LISTEN: // no stream sockets: honest EOPNOTSUPP
+			case SYS_ACCEPT:
+			case SYS_SETSOCKOPT: // no option state to back
+			case SYS_GETSOCKOPT:
+			case SYS_SENDMSG: // iovec/control-message ABI not implemented
+			case SYS_RECVMSG:
+				return -EI.EOPNOTSUPP;
 			case SYS_SOCKETPAIR: // socketpair(domain, type, protocol, fds[2])
 				return sysSocketpair(a1, a2, a3, a4);
 			case SYS_PTY_PAIR: // openpty shim: syscall(1001, fds[2], flags)
