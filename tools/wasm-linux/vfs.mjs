@@ -441,6 +441,7 @@ export class Vfs {
 	}
 
 	_checkParent(hostPath) {
+		if (hostPath === this.root) return;
 		let real;
 		try {
 			real = fs.realpathSync(path.dirname(hostPath));

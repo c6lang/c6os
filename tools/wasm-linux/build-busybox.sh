@@ -19,9 +19,12 @@
 #     (see resolve_builtins below; WASM_LINUX_COMPILER_RT overrides)
 #
 # Configuration: `make allnoconfig` followed by an explicit sed-enable list
-# (CONFIG_BUSYBOX/STATIC/LFS, SH_IS_NONE, and a fork-free applet set).  The
-# applet matrix needs no fork/exec, so L2 stays single-process; the only spawn-
-# related glue is the ENOSYS stub in busybox-compat/.
+# (CONFIG_BUSYBOX/STATIC/LFS, SH_IS_ASH, ash + its standalone builtins, and a
+# fork-free applet set).  The published busybox.wasm stays single-process and
+# imports only linux.syscall / linux.get_thread_area; check-busybox.mjs relies
+# on that.  The ENOSYS fork/vfork stubs in busybox-compat/ are *weak*, so a
+# recipe-shell relink can supply forkshim.c's real async linux.fork instead.
+# See tools/wasm-linux/check-make-recipe.mjs for that relink + Asyncify pass.
 #
 # Output (all under build/, which is .gitignored):
 #   build/wasm-linux/busybox.wasm      final module (_start + __heap_base)
@@ -77,11 +80,15 @@ HOSTCC="${HOSTCC:-cc}"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 FORCE="${WASM_LINUX_BUSYBOX_FORCE:-0}"
 
-# BusyBox applets that need no fork/exec/mmap/termios.  Keep this list in sync
+# BusyBox applets that need no host process spawn.  `ash` is included; the
+# `sh` applet name comes from CONFIG_SH_IS_ASH (there is no CONFIG_SH symbol).
+# With CONFIG_FEATURE_SH_STANDALONE the builtins (echo, printf, redirection)
+# run inside the shell, so `sh -c` needs no execve.  Keep this list in sync
 # with check-busybox.mjs (it asserts `busybox --list` contains every entry).
 APPLETS=(
   echo cat ls grep sed awk wc head tail true false printf uname stat
   cut sort tr mkdir rm touch pwd
+  ash
 )
 
 sha256_file() {
@@ -196,6 +203,7 @@ resolve_builtins() {
     "${BUILD_ROOT}/../wasm-alpine/toolchain/wasi-sdk/lib/clang/"*/lib/wasm32-unknown-wasip1/libclang_rt.builtins*.a \
     "${BUILD_ROOT}/../wasm-alpine/toolchain/wasi-sdk/lib/clang/"*/lib/wasm32-*/libclang_rt.builtins*.a \
     "${REPO_ROOT}/build/wasm-alpine/toolchain/wasi-sdk/lib/clang/"*/lib/wasm32-unknown-wasip1/libclang_rt.builtins*.a \
+    "${REPO_ROOT}/build/wasm-alpine/toolchain/wasi-sdk/lib/clang/"*/lib/wasm32-*/libclang_rt.builtins*.a \
     /usr/lib/llvm-*/lib/clang/*/lib/wasm32-unknown-wasip1/libclang_rt.builtins*.a \
     /usr/lib/llvm-*/lib/clang/*/lib/wasm32-*/libclang_rt.builtins*.a
   do
@@ -275,19 +283,22 @@ enable_config CONFIG_BUSYBOX
 enable_config CONFIG_STATIC
 enable_config CONFIG_LFS
 
-# shell: none (ash is L4).  SH_IS_* is a Kconfig choice, so replace the
-# allnoconfig default and drop the other members; leaving a stale
-# "# CONFIG_SH_IS_NONE is not set" next to "=y" makes oldconfig reject the
-# inconsistent choice state.
+# ash is the /bin/sh applet.  SH_IS_* is a Kconfig choice, so replace the
+# allnoconfig default with SH_IS_ASH and drop the other members; leaving a
+# stale "# CONFIG_SH_IS_NONE is not set" next to "=y" makes oldconfig reject
+# the inconsistent choice state.  CONFIG_FEATURE_SH_STANDALONE runs applets
+# as builtins inside ash, so `sh -c 'echo hi > file'` needs no execve/fork.
 sed -i \
-  -e 's/^CONFIG_SH_IS_ASH=y$/CONFIG_SH_IS_NONE=y/' \
-  -e 's/^CONFIG_SH_IS_HUSH=y$/CONFIG_SH_IS_NONE=y/' \
+  -e 's/^CONFIG_SH_IS_NONE=y$/CONFIG_SH_IS_ASH=y/' \
+  -e 's/^CONFIG_SH_IS_HUSH=y$/CONFIG_SH_IS_ASH=y/' \
   -e '/^# CONFIG_SH_IS_ASH is not set$/d' \
   -e '/^# CONFIG_SH_IS_HUSH is not set$/d' \
   -e '/^# CONFIG_SH_IS_NONE is not set$/d' \
   "${SRC}/.config"
-grep -qx 'CONFIG_SH_IS_NONE=y' "${SRC}/.config" \
-  || printf 'CONFIG_SH_IS_NONE=y\n' >> "${SRC}/.config"
+grep -qx 'CONFIG_SH_IS_ASH=y' "${SRC}/.config" \
+  || printf 'CONFIG_SH_IS_ASH=y\n' >> "${SRC}/.config"
+enable_config CONFIG_ASH
+enable_config CONFIG_FEATURE_SH_STANDALONE
 
 for applet in "${APPLETS[@]}"; do
   enable_config "CONFIG_${applet^^}"
@@ -307,7 +318,7 @@ if ! (cd "${SRC}" && yes '' | make -s oldconfig HOSTCC="${HOSTCC}") >"${OLDLOG}"
 fi
 set -o pipefail
 
-REQUIRED=(CONFIG_BUSYBOX CONFIG_STATIC CONFIG_LFS CONFIG_SH_IS_NONE)
+REQUIRED=(CONFIG_BUSYBOX CONFIG_STATIC CONFIG_LFS CONFIG_SH_IS_ASH CONFIG_ASH CONFIG_FEATURE_SH_STANDALONE)
 for applet in "${APPLETS[@]}"; do REQUIRED+=("CONFIG_${applet^^}"); done
 missing=()
 for sym in "${REQUIRED[@]}"; do

@@ -266,6 +266,34 @@ WASM_LINUX_HELLO=... WASM_LINUX_C6OS=... node tools/wasm-linux/run-c6os-hello.mj
 - L1 的固定 Makefile 目标（`check-wasm-linux-c6os-hello`）本轮未加，手工
   验收就是上面两条 `node ...`。
 
+## 进程：fork / execve / wait4（无宿主 spawn）
+
+`linux-host.mjs` 现在支持多实例 guest 进程：每个进程有自己的线性内存、
+libc 堆/mmap 记账、线程指针、fd 表与 cwd；fork 时克隆 fd 表（共享打开
+文件描述，因而共享读写位置）和 VFS 视图，快照线性内存 + 全部导出的
+global（至少包括 `__stack_pointer`）。
+
+**为什么多一个 `linux.fork` 导入**：Asyncify 只能在构建时被告知的导入处
+展开/回绕；普通 `linux.syscall` 导入不能事后变成挂起点。因此 fork 走一个
+专用 async 导入 `linux.fork()`，guest 侧由 `forkshim.c` 定义 `fork`/`vfork`，
+构建时用 `asyncify.mjs` 跑
+`wasm-opt --asyncify --pass-arg=asyncify-imports@linux.fork`；`clone(220)`
+这个同步系统调用本身仍返回 `-ENOSYS`。宿主在 Asyncify 展开态取快照，父进程
+回绕后拿到 pid>0，子进程拿到 0；`execve(221)` 从 guest VFS 读 wasm 模块并
+在同一宿主进程内实例化执行，`wait4(260)` 返回 `code<<8` 的 wait 状态。
+没有 `child_process` 参与。
+
+```sh
+node tools/wasm-linux/check-fork.mjs
+# 末行：PASS: wasm-linux fork/execve/wait4
+```
+
+该检查用真实 musl libc 包装（`fork`/`waitpid`/`execve`），把 `exec-test.wasm`
+放到临时 guest root 的 `/prog.wasm`，再由真实 `linux-host.mjs --root <tmp>`
+运行，断言子进程 `execve` 后退出 7、父进程 `wait4` 看到 status=1792。
+没有 Asyncify 导出的旧模块（hello/fs-test/busybox/git）仍走原来的
+单进程路径，导入列表不变。
+
 ## 明确不做 / 后续
 
 - **静态程序 only**：无动态链接、无 `dlopen`、无 `fork` COW、无真实信号；

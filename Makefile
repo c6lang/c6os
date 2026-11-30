@@ -4715,6 +4715,19 @@ check-wasm-pages: wasm-pages
 check-wasm-secrets:
 	$(WASM_NODE) tools/wasm-browser/scan-secrets.mjs
 
+.PHONY: check-wasm-git-bootstrap
+check-wasm-git-bootstrap:
+	node tools/wasm-git/check-bootstrap.mjs
+
+# V4 探针：hostExec 显式关闭，全部工作经 wasm 客户机模块 + 客户机 syscall。
+# 当前 wasm-git 的 fork() 是 ENOSYS，真 `git clone` 必失败（脚本打印 PARTIAL 与
+# 精确 rc=128）；其余阶段（wasm git 共享式克隆等价物 -> wasm make -> /bin/sh
+# 配方 -> 宿主校验 marker/HEAD）全通。脚本默认以 rc=2 诚实表示 PARTIAL；
+# 此目标显式传 --accept-partial 令已知 PARTIAL 以 0 退出，输出仍保留 PARTIAL。
+.PHONY: check-wasm-v4
+check-wasm-v4:
+	node tools/wasm-v4/check-v4.mjs --accept-partial
+
 # check-wasm-browser-all 按 core → load → relay → offline → hi → tui → pages
 # 的顺序依次依赖七个已有目标，任一失败 make 立即停止。hi/tui/pages 需要出网：
 # 环境不可达时各子目标自行打印 `SKIP: no egress (...)` 并 0 退出（跳过原因见

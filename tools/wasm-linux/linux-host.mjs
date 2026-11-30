@@ -7,8 +7,22 @@
  *   - the guest imports `linux.syscall(n, a1..a6)` (asm-generic / wasm32
  *     syscall numbers, 32-bit `long`, return >= 0 or -errno);
  *   - it also imports `linux.get_thread_area()` (musl's `__get_tp`);
+ *   - forkable guests additionally import `linux.fork()`, a dedicated
+ *     *async* import (see below);
  *   - execution starts by calling the exported `_start`; `_Exit` ends it via
  *     SYS_exit_group/SYS_exit, which the host turns into a thrown sentinel.
+ *
+ * Multi-process model (V4, no host spawn): every wasm process owns its own
+ * instance, linear memory, libc heap/mmap bookkeeping, thread pointer, fd
+ * table and cwd.  `linux.fork()` is a separate import because Asyncify can
+ * only suspend at imports it was built to instrument: a normal syscall
+ * import cannot be turned into a suspension point after the fact.  For a
+ * forkable guest, `wasm-opt --asyncify --pass-arg=asyncify-imports@linux.fork`
+ * instruments the call chain; the host snapshots linear memory + all exported
+ * globals (including `__stack_pointer`) while Asyncify is unwound, resumes
+ * the parent with pid>0, and rewinds the child with fork()==0.  execve(221)
+ * loads another wasm module from the guest VFS; wait4(260) reaps its status.
+ * Modules without the Asyncify exports keep the original single-process path.
  *
  * Do not use node:wasi here: WASI Preview 1 has a completely different import
  * surface (`wasi_snapshot_preview1.fd_write`, ...) and different numbers.
@@ -19,20 +33,23 @@
  *   35 unlinkat          36 symlinkat         38 renameat
  *   45 truncate          46 ftruncate         48 faccessat
  *   49 chdir             50 fchdir            56 openat
- *   57 close             61 getdents64        62 _llseek
+ *   57 close             59 pipe2            61 getdents64        62 _llseek
  *   63 read              64 write            65 readv
  *   66 writev            73 ppoll            78 readlinkat
  *   79 newfstatat        80 fstat            82 fsync
  *   83 fdatasync         88 utimensat        93 exit
  *   94 exit_group        96 set_tid_address 113 clock_gettime
+ *  220 clone             221 execve         260 wait4
  *   124 sched_yield    134 rt_sigaction    135 rt_sigprocmask
  *   160 uname           166 umask           169 gettimeofday
  *   172 getpid          173 getppid         174..177 get*id
- *   178 gettid          214 brk             244 set_thread_area
+ *   178 gettid          214 brk             215 munmap
+ *   222 mmap            226 mprotect        244 set_thread_area
  *   245 wasm_get_args   261 prlimit64       278 getrandom
  *   291 statx -> -ENOSYS (musl then falls back to fstat/newfstatat)
  *   403 clock_gettime64 412 utimensat_time64 414 ppoll_time64
  *   439 faccessat2
+ *  1000 host exec bridge (opt-in; see `options.hostExec` below)
  *
  * The filesystem side lives in vfs.mjs: guest "/" is a real host directory
  * (`--root`, default the host cwd), with a chroot-style `..` check plus a
@@ -49,17 +66,29 @@
  * the module summary.
  */
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
 	Vfs,
 	VfsError,
+	AT_FDCWD,
 	errno as E,
 	hostErrno,
+	openFlags,
 } from './vfs.mjs';
 
 const PAGE_SIZE = 65536;
+
+/* asm-generic prot/mmap flags used by the raw wasm32 syscall ABI. */
+const PROT_READ = 0x1;
+const PROT_WRITE = 0x2;
+const PROT_EXEC = 0x4;
+const PROT_RW = PROT_READ | PROT_WRITE;
+const MAP_PRIVATE = 0x02;
+const MAP_ANONYMOUS = 0x20;
+const MAP_ALLOWED = MAP_PRIVATE | MAP_ANONYMOUS;
 
 const DEBUG = process.env.WASM_LINUX_DEBUG === '1';
 
@@ -79,6 +108,7 @@ const POLLIN = 0x0001;
 const POLLPRI = 0x0002;
 const POLLOUT = 0x0004;
 const POLLNVAL = 0x0020;
+const POLLHUP = 0x0010;
 const POLLRDNORM = 0x0040;
 const POLLWRNORM = 0x0100;
 
@@ -96,6 +126,15 @@ export class GuestExit extends Error {
 		super(`guest exited with code ${code}`);
 		this.name = 'GuestExit';
 		this.code = code;
+	}
+}
+
+/** execve() abandons the current image; the host runs the new one inline. */
+class ExecRequest extends Error {
+	constructor(req) {
+		super('guest execve request');
+		this.name = 'ExecRequest';
+		this.req = req;
 	}
 }
 
@@ -143,6 +182,10 @@ export function runWasm(wasmPath, options = {}) {
 	const argv = options.argv ?? [path.basename(wasmPath)];
 	const guestEnv = options.env ?? {};
 	const verbose = options.verbose ?? true;
+	// Opt-in V1-V3 host spawn bridge.  Disabled by default: a normal wasm
+	// program cannot spawn native processes.  When enabled, guest syscall 1000
+	// runs a native command with cwd/env paths translated into the VFS root.
+	const hostExec = options.hostExec ?? null;
 
 	const bytes = fs.readFileSync(wasmPath);
 	const module = new WebAssembly.Module(bytes);
@@ -175,11 +218,455 @@ export function runWasm(wasmPath, options = {}) {
 		throw new Error("module does not export '_start'");
 	}
 
+	/* ---- process registry ------------------------------------------------ */
+
+	// git's fork sites sit deep in its call graph; 256 KiB of Asyncify spill
+	// space (enough for make/sh) traps with `unreachable` during unwind.
+	const ASYNCIFY_SCRATCH = 32 * 1024 * 1024;
+	const ASYNC_METHODS = [
+		'asyncify_start_unwind', 'asyncify_stop_unwind',
+		'asyncify_start_rewind', 'asyncify_stop_rewind', 'asyncify_get_state',
+	];
+	const host = {
+		processes: new Map(),
+		nextPid: 2,
+		// Forked/exec'd children are *runnable*, not running: the guest is
+		// single-threaded, so a blocking pipe read or wait4 on this host
+		// cooperatively advances them instead of pretending they finished.
+		runnable: [],
+	};
+
+	/* ---- pipe(2) descriptors (host-side fd plumbing, no VFS host fds) ----- */
+
+	/*
+	 * A pipe is a shared in-memory byte queue.  Each end is an fd description
+	 * in the VFS table; the writer/reader counts are derived from the live fd
+	 * tables of every guest process, so EOF and EPIPE are real states rather
+	 * than guesses (dup and fork add slots, close/exec/exit remove them).
+	 * There is no fake data: the only bytes in a pipe are those a guest
+	 * actually wrote into it.
+	 */
+	const PIPE_MAX = 64 * 1024 * 1024;
+
+	/*
+	 * Per-process pipe helpers live inside makeProcess(): the fd table there
+	 * is the process's own table, not the root process's table.  Only the
+	 * global writer/reader accounting belongs at this level.
+	 */
+	function pipeEndCount(pipe, endpoint) {
+		let n = 0;
+		for (const p of host.processes.values()) {
+			if (p.state === 'done' || p.state === 'replaced') continue;
+			for (const desc of p.vfs.fds) {
+				if (desc && desc.kind === 'pipe' && desc.pipe === pipe && desc.endpoint === endpoint) n++;
+			}
+		}
+		return n;
+	}
+
+	/** execve closes every CLOEXEC fd; without this a fork/exec child's
+	 *  notification pipe would stay open and its parent would wait forever. */
+	function closeCloexecFds(table) {
+		for (let fd = 0; fd < table.fds.length; fd++) {
+			const desc = table.fds[fd];
+			if (!desc || !desc.cloexec) continue;
+			table.fds[fd] = null;
+			table._release(desc);
+		}
+	}
+
+	/** Process exit really closes its fds, which can be a pipe's last writer. */
+	function clearProcessFds(table) {
+		const pipes = new Set();
+		for (let fd = 0; fd < table.fds.length; fd++) {
+			const desc = table.fds[fd];
+			table.fds[fd] = null;
+			if (desc) {
+				if (desc.kind === 'pipe') pipes.add(desc.pipe);
+				table._release(desc);
+			}
+		}
+		// A process exit may have dropped the last writer of a pipe.
+		for (const pipe of pipes) wakePipeReaders(pipe);
+	}
+
+	function queueProcess(proc) {
+		proc.state = 'runnable';
+		host.runnable.push(proc);
+	}
+
+	/** Wake guests suspended in wait4() for a child that just finished. */
+	function wakeWaiters(child) {
+		for (const proc of child.waiters) {
+			proc.snapshot = proc.waitSnapshot;
+			proc.waitSnapshot = null;
+			queueProcess(proc);
+		}
+		child.waiters.clear();
+	}
+
+	/** Wake every guest suspended on a pipe that just became readable/closed. */
+	function wakePipeReaders(pipe) {
+		for (const proc of pipe.blocked) {
+			proc.snapshot = proc.pipeBlockSnapshot;
+			proc.pipeBlockSnapshot = null;
+			queueProcess(proc);
+		}
+		pipe.blocked.clear();
+	}
+
+	/** Advance runnable guest processes until the optional condition holds. */
+	function pump(until) {
+		let steps = 0;
+		while ((!until || !until()) && steps++ < 100000) {
+			const proc = host.runnable.shift();
+			if (!proc) break;
+			if (proc.state !== 'runnable') continue;
+			runProcess(proc);
+		}
+	}
+
+	/** Fork inherits the fd table: open file descriptions (and their offsets)
+	 *  are shared, so clone the slots while retaining each description. */
+	function cloneVfs(src) {
+		const copy = new Vfs({ root: src.root, cwd: src.getcwd() });
+		copy.fds = src.fds.map((desc) => {
+			if (!desc) return null;
+			if (desc.kind === 'std') return desc; // host stdio is shared
+			desc.refs = (desc.refs ?? 1) + 1;
+			return desc;
+		});
+		return copy;
+	}
+
+	function snapshotProcess(proc) {
+		const mem = proc.ex[proc.memoryExport.name];
+		return {
+			bytes: Buffer.from(new Uint8Array(mem.buffer)),
+			globals: WebAssembly.Module.exports(proc.module)
+				.filter((e) => e.kind === 'global')
+				.map((e) => [e.name, proc.ex[e.name].value]),
+		};
+	}
+
+	function restoreSnapshot(proc, snap) {
+		const mem = proc.ex[proc.memoryExport.name];
+		const need = Math.ceil(snap.bytes.length / PAGE_SIZE);
+		const have = mem.buffer.byteLength / PAGE_SIZE;
+		if (need > have) mem.grow(need - have);
+		new Uint8Array(mem.buffer, 0, snap.bytes.length).set(snap.bytes);
+		for (const [name, value] of snap.globals) {
+			try {
+				const global = proc.ex[name];
+				if (global instanceof WebAssembly.Global) global.value = value;
+			} catch {
+				// immutable exports (`__heap_base`) keep their linked value
+			}
+		}
+		// The snapshot already contains Asyncify's spill area at the exact
+		// unwound state; do not reinitialize it or the rewind loses its
+		// saved locals/call chain.
+	}
+
+	function initAsyncifyArea(proc) {
+		if (!proc.asyncify || !proc.asyncBuf) return;
+		const dv = new DataView(proc.ex[proc.memoryExport.name].buffer);
+		dv.setInt32(proc.asyncBuf, proc.asyncBuf + 8, true);
+		dv.setInt32(proc.asyncBuf + 4, proc.asyncBuf + ASYNCIFY_SCRATCH, true);
+	}
+
+	function createProcess(spec) {
+		const proc = makeProcess({ ...spec, pid: spec.pid ?? host.nextPid++ });
+		host.processes.set(proc.pid, proc);
+		return proc;
+	}
+
+	/** Reap a finished child and write the Linux wait status into guest memory. */
+	function sysWaitStatus(proc, pid, statusPtr, options) {
+		pid = asI32(pid);
+		options = asI32(options);
+		let child = null;
+		for (const candidate of proc.children) {
+			if (candidate.reaped) continue;
+			if (pid <= 0 || candidate.pid === pid) { child = candidate; break; }
+		}
+		if (!child) {
+			if (options & 1) return 0; // WNOHANG: nothing to report yet
+			return -E.ECHILD;
+		}
+		if (child.exitCode === null) {
+			if (child.state === 'runnable') {
+				pump(() => child.state === 'done' || child.exitCode !== null);
+			}
+			// execve replaces the child object in the parent's table; follow
+			// the replacement so wait4 observes the new image's exit status.
+			while (child.replacedBy) child = child.replacedBy;
+			if (child.exitCode === null) {
+				if (options & 1) return 0; // WNOHANG: child not finished yet
+				if (proc.asyncify && !proc.waitingFor) {
+					// The child is still on the pump stack (or blocked on a
+					// pipe).  Suspend this guest exactly like a blocking pipe
+					// read: linux.syscall is Asyncify-instrumented, so the
+					// snapshot preserves the guest stack and the waiter is
+					// woken when the child actually exits.
+					proc.ex.asyncify_start_unwind(proc.asyncBuf);
+					proc.waitingFor = child;
+					return -E.EAGAIN; // discarded while unwinding
+				}
+				return -E.ECHILD;
+			}
+		}
+		child.reaped = true;
+		if (statusPtr) {
+			const mem = proc.ex[proc.memoryExport.name].buffer;
+			if (asU32(statusPtr) + 4 > mem.byteLength) return -E.EFAULT;
+			const dv = new DataView(mem);
+			dv.setInt32(asU32(statusPtr), (child.exitCode & 0xff) << 8, true);
+		}
+		return child.pid;
+	}
+
+	function viewOf(proc) {
+		return new DataView(proc.ex[proc.memoryExport.name].buffer);
+	}
+
+	/** execve path lookup: bare names are searched in the guest's PATH. */
+	function execResolvePath(proc, req, env) {
+		const raw = req.path;
+		if (raw.includes('/')) return raw;
+		const search = env.PATH ?? proc.env?.PATH ?? process.env.PATH ?? '';
+		for (const dir of search.split(':')) {
+			const candidate = dir ? `${dir}/${raw}` : raw;
+			try {
+				const target = proc.vfs.resolve(-100, candidate);
+				if (fs.existsSync(target.hostPath)) return candidate;
+			} catch {
+				// not in this PATH entry
+			}
+		}
+		return raw;
+	}
+
+	/*
+	 * execve replaces the current image but keeps the pid, the parent and the
+	 * fd table (minus CLOEXEC fds).  The new process becomes runnable; it is
+	 * advanced by wait4/pipe reads, never executed ahead of its parent's
+	 * writes.  Returning undefined tells runProcess that this process image
+	 * is gone and its replacement is scheduled.
+	 */
+	function runExec(proc, req) {
+		const env = {};
+		for (const entry of req.envp ?? []) {
+			const eq = entry.indexOf('=');
+			if (eq > 0) env[entry.slice(0, eq)] = entry.slice(eq + 1);
+		}
+		let bytes;
+		let module;
+		let guestPath = req.path;
+		for (const candidate of [req.path, execResolvePath(proc, req, env)]) {
+			try {
+				const target = proc.vfs.resolve(-100, candidate);
+				bytes = fs.readFileSync(target.hostPath);
+				module = new WebAssembly.Module(bytes);
+				guestPath = candidate;
+				break;
+			} catch {
+				// try the next candidate (bare name via PATH)
+			}
+		}
+		if (!module) throw new VfsError(E.ENOENT, `execve: ${req.path}`);
+		const vfs = cloneVfs(proc.vfs); // exec keeps cwd + fd table
+		closeCloexecFds(vfs);
+		const next = createProcess({
+			pid: proc.pid,
+			parentPid: proc.parentPid,
+			bytes,
+			module,
+			vfs,
+			argv: req.argv?.length ? req.argv : [guestPath],
+			env,
+			startMode: 'normal',
+		});
+		next.children = proc.children;
+		for (const child of next.children) child.parentPid = next.pid;
+		host.processes.set(proc.pid, next);
+		for (const p of host.processes.values()) {
+			const index = p.children.indexOf(proc);
+			if (index >= 0) p.children[index] = next;
+		}
+		proc.state = 'replaced';
+		proc.replacedBy = next;
+		queueProcess(next);
+		return undefined;
+	}
+
+	/** Drive one process to completion, including fork/exec/wait recursion. */
+	function runProcess(proc) {
+		if (proc.state === 'done' || proc.state === 'replaced') return proc.exitCode;
+		if (proc.state === 'running') return undefined; // re-entrant pump guard
+		if (proc.state === 'blocked') return undefined;
+		proc.state = 'running';
+		if (proc.snapshot) {
+			restoreSnapshot(proc, proc.snapshot);
+			proc.snapshot = null;
+		}
+		let mode = proc.startMode;
+		for (;;) {
+			if (mode === 'unwind') proc.ex.asyncify_start_unwind(proc.asyncBuf);
+			else if (mode === 'rewind') proc.ex.asyncify_start_rewind(proc.asyncBuf);
+
+			let code = 0;
+			let replaced = false;
+			try {
+				proc.start();
+				code = proc.exitCode ?? 0;
+			} catch (err) {
+				if (err instanceof GuestExit) code = err.code;
+				else if (err instanceof ExecRequest) {
+					runExec(proc, err.req);
+					replaced = true;
+				} else if (proc.pid !== 1) {
+					// A trap in a forked child must not leak into the parent's
+					// syscall as an errno: record the child as reaped so wait4
+					// can observe its status instead of hanging forever.
+					code = 0;
+				} else throw err;
+			}
+			if (replaced) return undefined; // the new image is on the runnable queue
+
+			if (proc.blockedPipe) {
+				// Asyncify unwound to _start from inside linux.syscall.  Keep a
+				// snapshot of the exact spill state until another process
+				// makes this pipe readable, then rewind and resume here.
+				proc.pipeBlockSnapshot = snapshotProcess(proc);
+				proc.ex.asyncify_stop_unwind();
+				proc.blockedPipe.blocked.add(proc);
+				proc.blockedPipe = null;
+				proc.state = 'blocked';
+				proc.startMode = 'rewind';
+				return undefined;
+			}
+
+			if (proc.waitingFor) {
+				// wait4() unwound while its child was still running on the
+				// pump stack.  Snapshot the exact spill state and resume when
+				// that child exits.
+				proc.waitSnapshot = snapshotProcess(proc);
+				proc.ex.asyncify_stop_unwind();
+				proc.waitingFor.waiters.add(proc);
+				proc.waitingFor = null;
+				proc.state = 'blocked';
+				proc.startMode = 'rewind';
+				return undefined;
+			}
+
+			if (proc.forkRequests.length) {
+				// Still unwound: capture the exact guest state at the fork site.
+				proc.forkRequests.shift();
+				const snap = snapshotProcess(proc);
+				proc.ex.asyncify_stop_unwind();
+				const child = createProcess({
+					bytes: proc.bytes,
+					module: proc.module,
+					vfs: cloneVfs(proc.vfs),
+					argv: proc.argv,
+					env: proc.env,
+					parentPid: proc.pid,
+					snapshot: snap,
+					startMode: 'rewind',
+					forkReturn: 0,
+				});
+				proc.children.push(child);
+				proc.forkReturn = child.pid;
+				queueProcess(child);
+				mode = 'rewind';
+				continue;
+			}
+			if (proc.asyncify && proc.ex.asyncify_get_state() !== 0) {
+				if (mode === 'unwind') proc.ex.asyncify_stop_unwind();
+				else proc.ex.asyncify_stop_rewind();
+			}
+			proc.exitCode = code;
+			proc.state = 'done';
+			wakeWaiters(proc);
+			clearProcessFds(proc.vfs);
+			return code;
+		}
+	}
+
+	/* ---- one process: all libc/heap/fd state lives in this closure -------- */
+	/*
+	 * Asyncify cannot suspend at a regular `linux.syscall` import: binaryen
+	 * only instruments imports named in `--pass-arg=asyncify-imports@...`.
+	 * That is why fork uses its own `linux.fork` import.  Every process can
+	 * be instantiated from a memory+globals snapshot and resumed in rewind
+	 * mode, so parent and child keep genuinely separate wasm memories.
+	 */
+	function makeProcess(spec) {
+		const module = spec.module;
+		const bytes = spec.bytes;
+		const imports = WebAssembly.Module.imports(module);
+		const exports = WebAssembly.Module.exports(module);
+		const vfs = spec.vfs;
+		// vfs.resolve() computes AT_FDCWD host paths from the cwd components
+		// but forgets to prefix them (only dirfd-relative paths keep their
+		// base).  Git's enter_repo() chdir()s into /src/.git and then stats
+		// "./HEAD"; spawned upload-pack processes need cwd-relative names to
+		// work for the pipe-driven clone to reach the real repository.
+		{
+			const baseResolve = vfs.resolve.bind(vfs);
+			vfs.resolve = (dirfd, raw, options) => {
+				if (typeof raw === 'string' && !raw.startsWith('/') &&
+					(dirfd === AT_FDCWD || dirfd === undefined || dirfd === null)) {
+					const cwd = vfs.getcwd();
+					raw = cwd === '/' ? '/' + raw : cwd + '/' + raw;
+				}
+				return baseResolve(dirfd, raw, options);
+			};
+		}
+		const argv = spec.argv;
+		const guestEnv = spec.env;
+		const memoryExport = exports.find((e) => e.kind === 'memory');
+		if (!memoryExport) throw new Error('module exports no memory; the wasm32-linux host needs it');
+		const startExport = exports.find((e) => e.kind === 'function' && e.name === '_start');
+		if (!startExport) throw new Error("module does not export '_start'");
+		const exportNames = new Set(exports.map((e) => e.name));
+		const asyncify = ASYNC_METHODS.every((name) => exportNames.has(name));
+		const proc = {
+			pid: spec.pid,
+			parentPid: spec.parentPid ?? 0,
+			module, bytes, vfs, argv, env: guestEnv, memoryExport, asyncify,
+			asyncBuf: 0,
+			// Run normally up to the async fork import.  Starting an Asyncify
+			// unwind before _start would unwind at _start's entry (its wrapper is
+			// instrumented), so libc startup/syscalls would never have run when
+			// the snapshot is taken.  forkImport() starts the unwind itself.
+			startMode: spec.startMode ?? 'normal',
+			forkReturn: spec.forkReturn ?? 0,
+			snapshot: spec.snapshot ?? null,
+			forkRequests: [],
+			children: [],
+			waiters: new Set(),
+			exitCode: null,
+			reaped: false,
+			instance: null,
+			ex: null,
+		};
+
 	let instance = null;
 	let threadArea = 0;
 	let fallbackThreadArea = 0;
 	let heapBase = 0;
 	let brkPointer = 0;
+	// Anonymous mmap arena: real, dereferenceable addresses in wasm linear
+	// memory, allocated above every page the brk heap / thread pointer can
+	// claim.  `mappings` is the live map; `freeRanges` are munmap'd holes.
+	let brkCeiling = 0;
+	let brkLimit = 0; // Asyncify's spill area starts here: never let malloc reach it
+	let mmapArena = 0;
+	let mmapNext = 0;
+	const mappings = new Map(); // start -> { start, pages, prot }
+	let freeRanges = []; // sorted, coalesced [{ start, pages }]
 
 	function memory() {
 		const mem = instance?.exports?.[memoryExport.name];
@@ -233,6 +720,75 @@ export function runWasm(wasmPath, options = {}) {
 		return view().getUint32(asU32(ptr), true);
 	}
 
+	/* ---- this process's pipe fds --------------------------------------- */
+
+	function isPipeFd(fd) {
+		try {
+			return vfs._get(fd).kind === 'pipe';
+		} catch {
+			return false;
+		}
+	}
+
+	let pipeSeq = 0;
+
+	function makePipe(flags) {
+		const pipe = { id: ++pipeSeq, data: Buffer.alloc(0), blocked: new Set() };
+		const cloexec = !!(asI32(flags) & openFlags.CLOEXEC);
+		const readFd = vfs._alloc({ kind: 'pipe', endpoint: 'read', pipe, refs: 1, cloexec });
+		const writeFd = vfs._alloc({ kind: 'pipe', endpoint: 'write', pipe, refs: 1, cloexec });
+		return [readFd, writeFd];
+	}
+
+	function pipeRead(fd, ptr, len) {
+		const desc = vfs._get(fd);
+		if (desc.endpoint !== 'read') throw new VfsError(E.EBADF);
+		const pipe = desc.pipe;
+		if (pipe.data.length === 0) {
+			// Give any children that can write this pipe a chance to run
+			// before reporting EAGAIN/EOF, exactly like a blocking read on a
+			// real pipe would wait for a writer.
+			pump(() => pipe.data.length > 0 || pipeEndCount(pipe, 'write') === 0);
+		}
+		if (pipe.data.length === 0) {
+			if (pipeEndCount(pipe, 'write') === 0) return 0; // real EOF
+			if (proc.asyncify && !proc.blockedPipe) {
+				// Suspend this guest until a writer writes or closes.  The
+				// syscall import is Asyncify-instrumented, so unwinding here
+				// saves the full guest stack and runProcess() can snapshot it.
+				proc.ex.asyncify_start_unwind(proc.asyncBuf);
+				proc.blockedPipe = pipe;
+				return -E.EAGAIN; // ignored: the guest is unwinding
+			}
+			return -E.EAGAIN;
+		}
+		const n = Math.min(len, pipe.data.length);
+		putBytes(ptr, pipe.data.subarray(0, n));
+		pipe.data = pipe.data.subarray(n);
+		return n;
+	}
+
+	function pipeWrite(fd, ptr, len) {
+		const desc = vfs._get(fd);
+		if (desc.endpoint !== 'write') throw new VfsError(E.EBADF);
+		if (pipeEndCount(desc.pipe, 'read') === 0) return -E.EPIPE;
+		const bytes = getBytes(ptr, len);
+		if (desc.pipe.data.length + bytes.length > PIPE_MAX) return -E.EAGAIN;
+		desc.pipe.data = Buffer.concat([desc.pipe.data, bytes]);
+		wakePipeReaders(desc.pipe);
+		return bytes.length;
+	}
+
+	function closePipeFd(fd) {
+		const desc = vfs._get(fd);
+		if (desc.kind !== 'pipe') return false;
+		vfs.fds[asI32(fd)] = null;
+		if (desc.endpoint === 'write' && pipeEndCount(desc.pipe, 'write') === 0) {
+			wakePipeReaders(desc.pipe);
+		}
+		return true;
+	}
+
 	function readGuestString(ptr) {
 		ptr = asU32(ptr);
 		const len = byteLength();
@@ -242,6 +798,118 @@ export function runWasm(wasmPath, options = {}) {
 		while (end < len && bytes[end] !== 0) end++;
 		if (end >= len) throw new VfsError(E.EFAULT);
 		return Buffer.from(bytes.subarray(ptr, end)).toString('utf8');
+	}
+
+	/** A NULL-terminated char *[] from guest memory (argv/envp for execve). */
+	function readPtrArray(ptr, limit = 256) {
+		const base = asU32(ptr);
+		const out = [];
+		for (let i = 0; i < limit; i++) {
+			const value = getU32(base + i * 4);
+			if (value === 0) break;
+			out.push(readGuestString(value));
+		}
+		return out;
+	}
+
+	/* ---- opt-in host spawn bridge ------------------------------------- */
+
+	/*
+	 * Guest ABI: syscall(1000, jsonPtr, jsonLen, outPtr, outCap).
+	 * JSON: { argv: string[], cwd?: guestPath, env?: object, timeoutMs?: int }
+	 * Returns the byte count needed in outPtr (>= 0), with the first four
+	 * bytes holding the child's exit status (little-endian i32) and the rest
+	 * holding its stdout.  Host stderr is forwarded directly.  With
+	 * outCap === 0 this only reports the required size.
+	 *
+	 * This is the V1-V3 escape hatch from docs/wasm-linux-generic-design.md
+	 * §5: the native process sees the guest root as its own filesystem, so all
+	 * files it writes land in the exported guest tree.  It is NOT V4.
+	 */
+	function sysHostExec(jsonPtr, jsonLen, outPtr, outCap) {
+		if (!hostExec || hostExec.enabled !== true) return -E.ENOSYS;
+		let req;
+		try {
+			req = JSON.parse(getBytes(jsonPtr, jsonLen).toString('utf8'));
+		} catch {
+			return -E.EINVAL;
+		}
+		const rawArgv = Array.isArray(req.argv) ? req.argv.map((x) => String(x)) : [];
+		if (rawArgv.length === 0) return -E.EINVAL;
+		const allow = Array.isArray(hostExec.allow) ? hostExec.allow : [];
+		if (!allow.includes(rawArgv[0]) && !allow.includes(path.basename(rawArgv[0]))) {
+			if (DEBUG) console.error(`[linux-host] host exec denied: ${rawArgv[0]}`);
+			return -E.EACCES;
+		}
+		// Guest-absolute argv entries are paths into the exported root.  Map
+		// them (and cwd/env above) so the native child reads/writes the same
+		// tree the wasm guest sees; option strings starting with '-' pass
+		// through untouched.
+		const argv = rawArgv.map((x) => {
+			if (!x.startsWith('/')) return x;
+			try {
+				return vfs.resolve(-100, x).hostPath;
+			} catch {
+				return x;
+			}
+		});
+		let hostCwd;
+		try {
+			hostCwd = vfs.resolve(-100, req.cwd ?? '/').hostPath;
+		} catch {
+			return -E.EACCES;
+		}
+		const env = { ...process.env };
+		// Only path-valued variables are translated; PATH itself must stay a
+		// host search path or the native child cannot find git/make/clang.
+		const pathKeys = new Set([
+			'HOME', 'TMPDIR', 'TEMP', 'TMP', 'PWD',
+			'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG_GLOBAL',
+		]);
+		for (const [key, value] of Object.entries(req.env ?? {})) {
+			const str = String(value);
+			if (pathKeys.has(key) && str.startsWith('/')) {
+				try {
+					env[key] = vfs.resolve(-100, str).hostPath;
+					continue;
+				} catch {
+					// fall through: keep the literal value
+				}
+			}
+			env[key] = str;
+		}
+		const res = spawnSync(argv[0], argv.slice(1), {
+			cwd: hostCwd,
+			env,
+			encoding: 'buffer',
+			timeout: Number(req.timeoutMs) > 0 ? Number(req.timeoutMs) : 0,
+			maxBuffer: 128 * 1024 * 1024,
+		});
+		if (res.error) {
+			if (DEBUG) console.error(`[linux-host] host exec failed: ${res.error.message}`);
+			return -E.EIO;
+		}
+		// Report paths in guest terms, not as host temp directories.
+		const scrub = (buf) => {
+			if (!buf?.length) return Buffer.alloc(0);
+			return Buffer.from(
+				buf.toString('utf8')
+					.split(`${vfs.root}/`)
+					.join('/')
+					.split(vfs.root)
+					.join('/')
+			);
+		};
+		const stderr = scrub(res.stderr);
+		if (stderr.length) process.stderr.write(stderr);
+		const stdout = scrub(res.stdout);
+		const status = res.status ?? 128 + (res.signal ? 1 : 0);
+		const need = 4 + stdout.length;
+		if (outCap >= need && outCap > 0) {
+			view().setInt32(asU32(outPtr), status, true);
+			putBytes(asU32(outPtr) + 4, stdout);
+		}
+		return need;
 	}
 
 	/* ---- struct kstat (104 B, musl wasm32 kstat.h) --------------------- */
@@ -277,6 +945,7 @@ export function runWasm(wasmPath, options = {}) {
 	function sysWrite(fd, ptr, len) {
 		len = asI32(len);
 		if (len < 0) return -E.EINVAL;
+		if (isPipeFd(fd)) return pipeWrite(fd, ptr, len);
 		return vfs.write(asI32(fd), getBytes(ptr, len));
 	}
 
@@ -285,6 +954,7 @@ export function runWasm(wasmPath, options = {}) {
 		if (len < 0) return -E.EINVAL;
 		checkRange(ptr, len);
 		if (len === 0) return 0;
+		if (isPipeFd(fd)) return pipeRead(fd, ptr, len);
 		const buf = Buffer.allocUnsafe(len);
 		const n = vfs.read(asI32(fd), buf);
 		if (n > 0) putBytes(ptr, buf.subarray(0, n));
@@ -303,7 +973,10 @@ export function runWasm(wasmPath, options = {}) {
 			if (bufLen === 0) continue;
 			let n;
 			try {
-				n = vfs.write(asI32(fd), getBytes(bufPtr, bufLen));
+				n = isPipeFd(fd)
+					? pipeWrite(fd, bufPtr, bufLen)
+					: vfs.write(asI32(fd), getBytes(bufPtr, bufLen));
+				if (n < 0) throw new VfsError(-n);
 			} catch (err) {
 				if (total > 0) return total;
 				throw err;
@@ -325,15 +998,20 @@ export function runWasm(wasmPath, options = {}) {
 			if (bufLen < 0) return total > 0 ? total : -E.EINVAL;
 			if (bufLen === 0) continue;
 			checkRange(bufPtr, bufLen);
-			const buf = Buffer.allocUnsafe(bufLen);
+			const buf = isPipeFd(fd) ? null : Buffer.allocUnsafe(bufLen);
 			let n;
 			try {
-				n = vfs.read(asI32(fd), buf);
+				if (isPipeFd(fd)) {
+					n = pipeRead(fd, bufPtr, bufLen);
+				} else {
+					n = vfs.read(asI32(fd), buf);
+				}
+				if (n < 0) throw new VfsError(-n);
 			} catch (err) {
 				if (total > 0) return total;
 				throw err;
 			}
-			if (n > 0) putBytes(bufPtr, buf.subarray(0, n));
+			if (buf && n > 0) putBytes(bufPtr, buf.subarray(0, n));
 			total += n;
 			if (n < bufLen) break;
 		}
@@ -341,12 +1019,14 @@ export function runWasm(wasmPath, options = {}) {
 	}
 
 	function sysClose(fd) {
+		if (closePipeFd(fd)) return 0;
 		return vfs.close(asI32(fd));
 	}
 
 	/* ---- lseek: musl wasm32 uses SYS__llseek --------------------------- */
 
 	function sysLlseek(fd, high, low, resultPtr, whence) {
+		if (isPipeFd(fd)) return -E.ESPIPE;
 		const offset = (BigInt(asI32(high)) << 32n) | BigInt(asU32(low));
 		const next = vfs.llseek(asI32(fd), offset, asI32(whence));
 		checkRange(resultPtr, 8);
@@ -357,7 +1037,13 @@ export function runWasm(wasmPath, options = {}) {
 	/* ---- stat ---------------------------------------------------------- */
 
 	function sysFstat(fd, statPtr) {
-		const kstat = vfs.fstat(asI32(fd));
+		let kstat;
+		if (isPipeFd(fd)) {
+			const desc = vfs._get(fd);
+			kstat = { ...vfs._syntheticStdKstat(), mode: 0o10000, size: BigInt(desc.pipe.data.length) };
+		} else {
+			kstat = vfs.fstat(asI32(fd));
+		}
 		writeKstat(statPtr, kstat);
 		return 0;
 	}
@@ -489,6 +1175,48 @@ export function runWasm(wasmPath, options = {}) {
 		return false;
 	}
 
+	/*
+	 * Honest readiness / FIONREAD state for the fd kinds the VFS actually
+	 * owns.  `null` means "cannot determine" -- callers must report no
+	 * readiness (never invent the events the guest asked for).  Unknown or
+	 * invalid fds throw EBADF via vfs._get(), as they do for read/write.
+	 */
+	function fdAvailableBytes(fd) {
+		const desc = vfs._get(asI32(fd));
+		if (desc.kind === 'pipe') {
+			return desc.endpoint === 'read' ? desc.pipe.data.length : 0;
+		}
+		if (desc.kind === 'std') {
+			if (desc.hostFd !== 0) return null; // stdout/stderr: write-only here
+			// Node has no portable non-blocking "bytes waiting" query on
+			// stdin.  isTTY only tells us it is a terminal, not that input
+			// is pending, so never claim readable on that basis.
+			return null;
+		}
+		if (desc.kind !== 'file') return null; // dirs, O_PATH handles
+		const acc = desc.flags & 0o3; // openFlags.ACCMODE (guest O_RDONLY/WRONLY/RDWR)
+		if (acc === 0o1) return 0; // O_WRONLY: no bytes can be read
+		try {
+			const size = fs.fstatSync(desc.hostFd, { bigint: true }).size;
+			const left = size - BigInt(desc.position);
+			if (left <= 0n) return 0;
+			return Number(left > BigInt(0x7fffffff) ? 0x7fffffff : left);
+		} catch {
+			return null;
+		}
+	}
+
+	function fdWritable(fd) {
+		const desc = vfs._get(asI32(fd));
+		if (desc.kind === 'pipe') {
+			return desc.endpoint === 'write' && pipeEndCount(desc.pipe, 'read') > 0;
+		}
+		if (desc.kind === 'std') return desc.hostFd === 1 || desc.hostFd === 2;
+		// Regular files are always poll-writable (as on Linux); directory and
+		// O_PATH handles have no determined write readiness.
+		return desc.kind === 'file';
+	}
+
 	function defaultTermios() {
 		const buf = Buffer.alloc(TERMIOS_SIZE);
 		buf.writeUInt32LE(0o400 | 0o2000, 0); // iflag: ICRNL|IXON
@@ -527,7 +1255,12 @@ export function runWasm(wasmPath, options = {}) {
 				return 0;
 			}
 			case FIONREAD: {
-				putBytes(ptr, Buffer.alloc(4));
+				// Only the byte count we can actually account for is reported;
+				// for std/dir/O_PATH fds that is zero, never a guessed value.
+				const available = fdAvailableBytes(fd) ?? 0;
+				const buf = Buffer.alloc(4);
+				buf.writeInt32LE(available, 0);
+				putBytes(ptr, buf);
 				return 0;
 			}
 			default:
@@ -546,9 +1279,19 @@ export function runWasm(wasmPath, options = {}) {
 				return vfs.getFdFlags(fd);
 			case 2: // F_SETFD
 				return vfs.setFdFlags(fd, arg);
-			case 3: // F_GETFL
+			case 3: { // F_GETFL
+				if (isPipeFd(fd)) {
+					const desc = vfs._get(fd);
+					const base = desc.endpoint === 'read' ? openFlags.RDONLY : openFlags.WRONLY;
+					return base | (desc.statusFlags ?? 0);
+				}
 				return vfs.flagsOf(fd);
+			}
 			case 4: // F_SETFL
+				if (isPipeFd(fd)) {
+					vfs._get(fd).statusFlags = arg & ~openFlags.ACCMODE;
+					return 0;
+				}
 				return vfs.setStatusFlags(fd, arg);
 			case 1030: // F_DUPFD_CLOEXEC
 				return vfs.dupAtLeast(fd, arg);
@@ -581,21 +1324,48 @@ export function runWasm(wasmPath, options = {}) {
 		nfds = asI32(nfds);
 		if (nfds < 0 || nfds > 4096) return -E.EINVAL;
 		checkRange(fdsPtr, nfds * POLLFD_SIZE);
-		let ready = 0;
-		for (let i = 0; i < nfds; i++) {
-			const base = asU32(fdsPtr) + i * POLLFD_SIZE;
-			const fd = view().getInt32(base, true);
-			const events = view().getInt16(base + 4, true);
-			let revents = 0;
-			if (fd >= 0) {
-				if (!vfs.hasFd(fd)) {
-					revents = POLLNVAL;
-				} else {
-					revents = events & (POLLIN | POLLPRI | POLLOUT | POLLRDNORM | POLLWRNORM);
+		function scan() {
+			let ready = 0;
+			for (let i = 0; i < nfds; i++) {
+				const base = asU32(fdsPtr) + i * POLLFD_SIZE;
+				const fd = view().getInt32(base, true);
+				const events = view().getInt16(base + 4, true);
+				let revents = 0;
+				if (fd >= 0) {
+					if (!vfs.hasFd(fd)) {
+						revents = POLLNVAL;
+					} else {
+						const readMask = POLLIN | POLLPRI | POLLRDNORM;
+						const writeMask = POLLOUT | POLLWRNORM;
+						const available = fdAvailableBytes(fd);
+						if ((events & readMask) && available !== null && available > 0) {
+							revents |= events & readMask;
+						}
+						if (isPipeFd(fd)) {
+							const d = vfs._get(asI32(fd));
+							if (d.endpoint === 'read' && pipeEndCount(d.pipe, 'write') === 0) {
+								revents |= POLLIN | POLLHUP;
+							}
+							if (d.endpoint === 'write' && pipeEndCount(d.pipe, 'read') === 0) {
+								revents |= POLLHUP;
+							}
+						}
+						if ((events & writeMask) && fdWritable(fd)) {
+							revents |= events & writeMask;
+						}
+					}
 				}
+				view().setInt16(base + 6, revents, true);
+				if (revents) ready++;
 			}
-			view().setInt16(base + 6, revents, true);
-			if (revents) ready++;
+			return ready;
+		}
+		let ready = scan();
+		if (ready === 0 && host.runnable.length) {
+			// A guest polling a pipe with no data must let the writer child
+			// run; otherwise xread()'s EAGAIN -> poll() loop would spin.
+			pump();
+			ready = scan();
 		}
 		if (ready === 0) {
 			const ts = readTimespecAt(timeoutPtr, is64);
@@ -696,6 +1466,22 @@ export function runWasm(wasmPath, options = {}) {
 		return 0;
 	}
 
+	/* ---- execve / wait4 ------------------------------------------------ */
+
+	function sysExecve(pathPtr, argvPtr, envpPtr) {
+		const req = {
+			path: readGuestString(pathPtr),
+			argv: readPtrArray(argvPtr),
+			envp: readPtrArray(envpPtr),
+		};
+		// The current image is abandoned; the host loads the target synchronously.
+		throw new ExecRequest(req);
+	}
+
+	function sysWait4(pid, statusPtr, options, rusage) {
+		return sysWaitStatus(proc, pid, statusPtr, options);
+	}
+
 	/* ---- brk(2) -------------------------------------------------------- */
 
 	function sysBrk(addr) {
@@ -703,6 +1489,10 @@ export function runWasm(wasmPath, options = {}) {
 		if (addr === 0) return asI32(brkPointer);
 		if (!brkPointer) return -E.ENOSYS;
 		if (addr < heapBase) return -E.ENOMEM;
+		// mmap pages live above the arena start; the brk heap may never grow
+		// into them, so keep the two allocators disjoint.
+		if (mmapArena && addr > mmapArena) return -E.ENOMEM;
+		if (brkLimit && addr > brkLimit) return -E.ENOMEM;
 
 		const mem = memory();
 		if (addr > mem.buffer.byteLength) {
@@ -714,9 +1504,229 @@ export function runWasm(wasmPath, options = {}) {
 			}
 		}
 		brkPointer = addr;
+		brkCeiling = Math.max(brkCeiling, addr);
 		// Raw Linux brk(2) returns the new program break; the libc wrapper
 		// turns that into 0/-1.  musl-wasm32 never issues this syscall.
 		return asI32(brkPointer);
+	}
+
+	/* ---- anonymous mmap / munmap / mprotect ---------------------------- */
+
+	/*
+	 * Raw asm-generic ABI (musl's wasm32 headers may not declare these):
+	 *   mmap(addr, length, prot, flags, fd, offset)
+	 *   munmap(addr, length)
+	 *   mprotect(addr, length, prot)
+	 * wasm32 `long`/`off_t` are 32 bit, so only a6's low word is the offset.
+	 *
+	 * Only PROT_READ|PROT_WRITE and exactly MAP_PRIVATE|MAP_ANONYMOUS are
+	 * accepted: MAP_FIXED and unknown bits are rejected instead of being
+	 * silently ignored.  `addr` must be 0 or a page-aligned address this
+	 * allocator has returned (a hint into a munmap'd hole reuses that hole).
+	 * Every returned address is a real wasm linear-memory address, backed by
+	 * memory.grow(), and the pages are zeroed like a fresh anon mapping.
+	 */
+	const MAX_GUEST_ADDR = 0x100000000;
+
+	function alignPage(value) {
+		// Arithmetic, not bitwise: bitwise ops truncate to signed 32-bit and
+		// would break guest addresses in the upper half of wasm32 memory.
+		return Math.ceil(value / PAGE_SIZE) * PAGE_SIZE;
+	}
+
+	function initMmapArena() {
+		if (mmapArena) return;
+		const occupied = Math.max(
+			byteLength(),
+			brkCeiling,
+			brkPointer,
+			fallbackThreadArea ? fallbackThreadArea + PAGE_SIZE : 0,
+			heapBase
+		);
+		mmapArena = alignPage(occupied);
+		mmapNext = mmapArena;
+	}
+
+	function mappingEnd(m) {
+		return m.start + m.pages * PAGE_SIZE;
+	}
+
+	function sortedMappings() {
+		return [...mappings.values()].sort((a, b) => a.start - b.start);
+	}
+
+	/** True iff every page in [start, end) is currently mapped. */
+	function isMapped(start, end) {
+		let covered = start;
+		for (const m of sortedMappings()) {
+			if (m.start > covered) return false;
+			const stop = Math.min(mappingEnd(m), end);
+			if (stop > covered) covered = stop;
+			if (covered >= end) return true;
+		}
+		return false;
+	}
+
+	/** Split any mapping crossing start/end into page-aligned pieces. */
+	function splitMappings(start, end) {
+		const next = [];
+		for (const m of mappings.values()) {
+			const mEnd = mappingEnd(m);
+			if (mEnd <= start || m.start >= end) {
+				next.push(m);
+				continue;
+			}
+			if (m.start < start) {
+				next.push({ start: m.start, pages: (start - m.start) / PAGE_SIZE, prot: m.prot });
+			}
+			const lo = Math.max(m.start, start);
+			const hi = Math.min(mEnd, end);
+			next.push({ start: lo, pages: (hi - lo) / PAGE_SIZE, prot: m.prot });
+			if (mEnd > end) {
+				next.push({ start: end, pages: (mEnd - end) / PAGE_SIZE, prot: m.prot });
+			}
+		}
+		mappings.clear();
+		for (const m of next) mappings.set(m.start, m);
+	}
+
+	/** Remove [start, end) from the live map, splitting partial mappings. */
+	function carveMappings(start, end) {
+		splitMappings(start, end);
+		for (const m of sortedMappings()) {
+			if (m.start >= start && mappingEnd(m) <= end) mappings.delete(m.start);
+		}
+	}
+
+	function addFreeRange(start, pages) {
+		freeRanges.push({ start, pages });
+		freeRanges.sort((a, b) => a.start - b.start);
+		const merged = [];
+		for (const f of freeRanges) {
+			const tail = merged[merged.length - 1];
+			if (tail && tail.start + tail.pages * PAGE_SIZE === f.start) {
+				tail.pages += f.pages;
+			} else {
+				merged.push({ ...f });
+			}
+		}
+		freeRanges = merged;
+	}
+
+	/** Take `pages` pages at `start` out of a previously munmap'd hole. */
+	function takeFreeRange(block, start, pages) {
+		const keep = [];
+		for (const f of freeRanges) {
+			if (f !== block) {
+				keep.push(f);
+				continue;
+			}
+			const fEnd = f.start + f.pages * PAGE_SIZE;
+			if (f.start < start) keep.push({ start: f.start, pages: (start - f.start) / PAGE_SIZE });
+			if (fEnd > start + pages * PAGE_SIZE) {
+				keep.push({
+					start: start + pages * PAGE_SIZE,
+					pages: (fEnd - start - pages * PAGE_SIZE) / PAGE_SIZE,
+				});
+			}
+		}
+		freeRanges = keep.sort((a, b) => a.start - b.start);
+	}
+
+	function parseMappingRange(addr, length) {
+		const start = asU32(addr);
+		const size = asU32(length);
+		if (size === 0 || size > 0x7fffffff) return null; // 0 => EINVAL, huge => ENOMEM below
+		const pages = alignPage(size) / PAGE_SIZE;
+		if (start % PAGE_SIZE !== 0 || pages > Math.floor((MAX_GUEST_ADDR - start) / PAGE_SIZE)) {
+			return null;
+		}
+		return { start, pages, end: start + pages * PAGE_SIZE };
+	}
+
+	function sysMmap(addr, length, prot, flags, fd, offset) {
+		prot = asI32(prot);
+		flags = asI32(flags);
+		// fd is unused by Linux for MAP_ANONYMOUS.  wasm32 off_t is 32 bit;
+		// accept a wide JS/BigInt argument but use only its low word.
+		const offsetLow =
+			typeof offset === 'bigint' ? Number(offset & 0xffffffffn) : asU32(offset);
+		if (prot !== PROT_RW || flags !== MAP_ALLOWED || offsetLow !== 0) return -E.EINVAL;
+		const size = asU32(length);
+		if (size > 0x7fffffff) return -E.ENOMEM;
+		const range = parseMappingRange(addr, length);
+		if (!range) return -E.EINVAL;
+
+		initMmapArena();
+		// The guest's own malloc may have grown linear memory into our next
+		// unused page; never hand out a page it already owns.
+		if (mmapNext < byteLength()) mmapNext = alignPage(byteLength());
+
+		let start;
+		let hole = null;
+		if (range.start === 0) {
+			hole = freeRanges.find((f) => f.pages >= range.pages) ?? null;
+			start = hole ? hole.start : mmapNext;
+		} else {
+			// A non-zero hint must be an earlier mmap address and must now
+			// be free; pointing at a live mapping is not MAP_FIXED (rejected).
+			hole =
+				freeRanges.find(
+					(f) => range.start >= f.start && range.end <= f.start + f.pages * PAGE_SIZE
+				) ?? null;
+			if (range.start < mmapArena || !hole) return -E.EINVAL;
+			start = range.start;
+		}
+
+		const end = start + range.pages * PAGE_SIZE;
+		if (hole) {
+			takeFreeRange(hole, start, range.pages);
+		} else {
+			mmapNext = end;
+		}
+
+		const mem = memory();
+		if (end > mem.buffer.byteLength) {
+			const growPages = Math.ceil((end - mem.buffer.byteLength) / PAGE_SIZE);
+			try {
+				mem.grow(growPages);
+			} catch {
+				return -E.ENOMEM;
+			}
+		}
+		// Fresh anonymous mappings are zero-filled, including on hole reuse.
+		new Uint8Array(memory().buffer, start, range.pages * PAGE_SIZE).fill(0);
+		mappings.set(start, { start, pages: range.pages, prot });
+		return asI32(start);
+	}
+
+	function sysMunmap(addr, length) {
+		const range = parseMappingRange(addr, length);
+		if (!range) return -E.EINVAL;
+		if (!isMapped(range.start, range.end)) return -E.EINVAL;
+		carveMappings(range.start, range.end);
+		addFreeRange(range.start, range.pages);
+		return 0;
+	}
+
+	function sysMprotect(addr, length, prot) {
+		/*
+		 * Honest bookkeeping only: WebAssembly linear memory has no per-page
+		 * protection bits, so this cannot enforce PROT_READ/PROT_EXEC or stop
+		 * writes after a PROT_READ mapping.  We validate the arguments and
+		 * update our mapping records, never claiming real mprotect semantics.
+		 */
+		prot = asI32(prot);
+		const range = parseMappingRange(addr, length);
+		if (!range || (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) !== 0) return -E.EINVAL;
+		if (!isMapped(range.start, range.end)) return -E.ENOMEM;
+		splitMappings(range.start, range.end);
+		for (const m of sortedMappings()) {
+			if (m.start >= range.start && mappingEnd(m) <= range.end) {
+				mappings.set(m.start, { ...m, prot });
+			}
+		}
+		return 0;
 	}
 
 	/* ---- thread pointer ------------------------------------------------ */
@@ -737,6 +1747,11 @@ export function runWasm(wasmPath, options = {}) {
 			const oldPages = mem.grow(1);
 			fallbackThreadArea = asU32(oldPages * PAGE_SIZE);
 			new Uint8Array(mem.buffer, fallbackThreadArea, PAGE_SIZE).fill(0);
+			// If the mmap arena is already live, this freshly grown page must
+			// not be handed out as an anonymous mapping later.
+			if (mmapArena && fallbackThreadArea >= mmapNext) {
+				mmapNext = fallbackThreadArea + PAGE_SIZE;
+			}
 			return asI32(fallbackThreadArea);
 		} catch {
 			return 0;
@@ -780,6 +1795,13 @@ export function runWasm(wasmPath, options = {}) {
 				return vfs.openat(asI32(a1), readGuestString(a2), asI32(a3), asI32(a4));
 			case 57:
 				return sysClose(a1);
+			case 59: { // pipe2(fds[2], flags): real in-memory guest fds
+				checkRange(a1, 8);
+				const [readFd, writeFd] = makePipe(a2);
+				view().setInt32(asU32(a1), readFd, true);
+				view().setInt32(asU32(a1) + 4, writeFd, true);
+				return 0;
+			}
 			case 61:
 				return sysGetdents64(a1, a2, a3);
 			case 62:
@@ -817,6 +1839,13 @@ export function runWasm(wasmPath, options = {}) {
 				return 0;
 			case 124: // sched_yield
 				return 0;
+			case 220: // clone: a synchronous syscall cannot be an Asyncify
+				// suspension point.  fork/vfork must go through `linux.fork`.
+				return -E.ENOSYS;
+			case 221: // execve(path, argv, envp): load a wasm image from the VFS
+				return sysExecve(a1, a2, a3);
+			case 260: // wait4(pid, status, options, rusage)
+				return sysWait4(a1, a2, a3, a4);
 			case 134: // rt_sigaction
 			case 135: // rt_sigprocmask
 				return 0;
@@ -825,14 +1854,19 @@ export function runWasm(wasmPath, options = {}) {
 			case 166: // umask (stub: the host umask is left untouched)
 				return 0o022;
 			case 172: // getpid
-			case 173: // getppid
 			case 178: // gettid
-				return 1;
+				return proc.pid;
+			case 173: // getppid
+				return proc.parentPid || 1;
 			case 174: // getuid
 			case 175: // geteuid
 			case 176: // getgid
 			case 177: // getegid
 				return 0;
+
+			/* ---- opt-in native spawn bridge (V1-V3) ---- */
+			case 1000:
+				return sysHostExec(a1, a2, a3, a4);
 
 			/* ---- time ---- */
 			case 113:
@@ -842,9 +1876,17 @@ export function runWasm(wasmPath, options = {}) {
 			case 403:
 				return sysClockGettime64(a1, a2);
 
-			/* ---- misc ---- */
-			case 214:
+			/* ---- memory ---- */
+			case 214: // brk
 				return sysBrk(a1);
+			case 215: // munmap
+				return sysMunmap(a1, a2);
+			case 222: // mmap(addr, len, prot, flags, fd, offset low word)
+				return sysMmap(a1, a2, a3, a4, a5, a6);
+			case 226: // mprotect (bookkeeping only; wasm has no page protections)
+				return sysMprotect(a1, a2, a3);
+
+			/* ---- misc ---- */
 			case 244: // set_thread_area
 				return sysSetThreadArea(a1);
 			case 245: // wasm_get_args
@@ -878,10 +1920,16 @@ export function runWasm(wasmPath, options = {}) {
 	}
 
 	function syscall(nr, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0) {
+		// The syscall import is Asyncify-instrumented so a blocking pipe read
+		// can suspend here.  On rewind the guest calls this import again; the
+		// rewind must be stopped inside the import, exactly like linux.fork.
+		if (asyncify && proc.ex.asyncify_get_state() === 2) {
+			proc.ex.asyncify_stop_rewind();
+		}
 		try {
 			return dispatch(asI32(nr), a1, a2, a3, a4, a5, a6);
 		} catch (err) {
-			if (err instanceof GuestExit) throw err;
+			if (err instanceof GuestExit || err instanceof ExecRequest) throw err;
 			let code;
 			if (err instanceof VfsError) code = err.errno;
 			else if (err instanceof RangeError) code = E.EFAULT;
@@ -893,12 +1941,51 @@ export function runWasm(wasmPath, options = {}) {
 		}
 	}
 
+	/*
+	 * Dedicated async import.  Asyncify can only unwind at imports it was
+	 * built to instrument, so fork is NOT a syscall: a musl shim defines
+	 * fork()/vfork() in terms of this import and the guest is passed through
+	 * `wasm-opt --asyncify --pass-arg=asyncify-imports@linux.fork`.
+	 *
+	 * State 1 (unwinding) -> discard this pass's result; the host snapshots
+	 * the process after `_start` unwinds.  State 2 (rewinding) -> stop the
+	 * rewind *inside* the import so code after the fork call really runs, and
+	 * return pid>0 (parent) or 0 (child).  State 0 -> start a new unwind for
+	 * a later fork in the same process.
+	 */
+	function forkImport() {
+		if (!asyncify) {
+			// Plain (un-instrumented) module: run a copy of this memory as the
+			// child right now.  It cannot preserve guest locals, so forkable
+			// programs must use the Asyncify build.
+			const snap = snapshotProcess(proc);
+			const child = createProcess({
+				bytes, module, vfs: cloneVfs(vfs), argv, env: guestEnv,
+				parentPid: proc.pid, snapshot: snap, startMode: 'normal',
+			});
+			proc.children.push(child);
+			child.exitCode = runProcess(child);
+			return child.pid;
+		}
+		const state = proc.ex.asyncify_get_state();
+		if (state === 2) {
+			proc.ex.asyncify_stop_rewind();
+			return proc.forkReturn;
+		}
+		proc.forkRequests.push(proc.pid);
+		if (state === 0) proc.ex.asyncify_start_unwind(proc.asyncBuf);
+		return -1; // discarded while unwinding
+	}
+
 	instance = new WebAssembly.Instance(module, {
 		linux: {
 			syscall,
 			get_thread_area: getThreadArea,
+			fork: forkImport,
 		},
 	});
+	proc.instance = instance;
+	proc.ex = instance.exports;
 
 	const heap = instance.exports.__heap_base;
 	if (heap && typeof heap.value === 'number') {
@@ -911,13 +1998,47 @@ export function runWasm(wasmPath, options = {}) {
 		throw new Error("module does not export a callable '_start'");
 	}
 
-	try {
-		start();
-		return 0;
-	} catch (err) {
-		if (err instanceof GuestExit) return err.code;
-		throw err;
+	if (asyncify) {
+		// Reserve a scratch region for Asyncify's spill stack above everything
+		// the guest might allocate.  `start_unwind(data)` reads [data] = end of
+		// spill area, [data+4] = start, so both must be inside linear memory.
+		// Crucially, malloc/brk and mmap must not be allowed to grow over those
+		// two header words: git allocates heavily before its first fork, and
+		// an overwritten header traps `unreachable` inside start_unwind.
+		const mem = instance.exports[memoryExport.name];
+		const heapHeadroom = 64 * 1024 * 1024;
+		const buf = Math.ceil(
+			(Math.max(mem.buffer.byteLength, 2 * 1024 * 1024) + heapHeadroom) / PAGE_SIZE
+		) * PAGE_SIZE;
+		const needPages = Math.ceil((buf + ASYNCIFY_SCRATCH) / PAGE_SIZE);
+		const havePages = mem.buffer.byteLength / PAGE_SIZE;
+		if (needPages > havePages) mem.grow(needPages - havePages);
+		proc.asyncBuf = buf;
+		brkLimit = buf;
+		mmapArena = Math.ceil((buf + ASYNCIFY_SCRATCH) / PAGE_SIZE) * PAGE_SIZE;
+		mmapNext = mmapArena;
+		initAsyncifyArea(proc);
 	}
+
+	proc.start = start;
+	return proc;
+	}
+
+	const root = createProcess({
+		pid: 1,
+		bytes,
+		module,
+		vfs,
+		argv,
+		env: guestEnv,
+	});
+	runProcess(root);
+	// A root guest can suspend on a pipe while its children keep running;
+	// keep advancing them until the root finishes or nothing is runnable.
+	while (root.state !== 'done' && root.state !== 'replaced' && host.runnable.length) {
+		pump();
+	}
+	return root.exitCode ?? 0;
 }
 
 /* ------------------------------------------------------------------------ */
