@@ -123,7 +123,40 @@ c6os 侧新增导出 `linux_syscall_wasm(nr,a1..a6)`（或让宿主 shim 把
 | L5 | `make check-wasm-linux-pthread` | 线程/互斥计数正确 |
 | 全局 | `make check-wasm-secrets` | `PASS: no wasm secrets` |
 
-## 5. 风险与明确不做
+## 5. 最终验收：c6os wasm VPS 自举
+
+用户追加（2026-11-30）：**验收标准是 uya-agent 能在 c6os 的 wasm
+用户态 VPS 里 `git clone` 本项目、编译并跑验证命令。** 这是终局门槛，不是
+hello 级；拆成可判定的台阶，避免用“能 clone”冒充“能自举”：
+
+| 台阶 | 必须发生的事 | 判定 |
+|---|---|---|
+| **V1 clone** | wasm guest 里有可用的 `git clone`（HTTPS + DNS），repo 落到**可写持久 FS**；`git log`/`git status` 在 guest 内正确 | `git clone https://github.com/c6lang/c6os.git /work/c6os` 后 `git -C /work/c6os rev-parse HEAD` 输出真实 SHA |
+| **V2 build** | guest 内有 `make` + 编译器，能真正产出目标（先选 `make check-wasm-core` 或等价小目标） | 编译命令退出 0，产物在 guest 内存在且可被后续命令使用 |
+| **V3 agent 自举** | uya-agent 在 TUI/脚本里完成 V1→V2→验证，不靠宿主 shell 手工步骤 | agent 一次会话里 `clone → cd → make → check` 成功，末行 PASS |
+| **V4 纯 wasm（目标）** | git/make/编译器都是 wasm 二进制，不靠宿主 spawn 的 native 工具 | 去掉宿主工具后 V1-V3 仍成立 |
+
+诚实标注：
+- **V1-V3 可能允许宿主 spawn 桥**（execve/wait4 → 宿主进程，文件仍落
+  guest FS），V4 不允许；验收报告必须写清当前在哪一档。
+- **编译器是最大不确定项**：c6 编译器目前是 native x86 二进制。若 c6
+  不能自举到 wasm，V2/V4 需要先把 c6 编到 wasm，或明确改验收目标为
+  “用 guest 内 wasm 工具链编译一个等价目标”（例如 wasm32-linux 的
+  hello/BusyBox），不能假装 c6 已自举。
+- repo 体量：pack 约 14 MiB、checkout 约 12 MiB；但构建产物可到几百 MB，
+  内存 VFS 不够，V1 起必须落**块设备/持久文件系统**并设配额。
+- `git` 本身依赖 zlib/openssl/libcurl/shell/脚本；先做最小
+  `git clone`/`checkout` 子集或静态 git，不要把“装一个 git 包”当完成。
+- 最终命令建议固定为（避免口径漂移）：
+  ```
+  uya-agent --tui
+  # 在 guest 里：
+  git clone https://github.com/c6lang/c6os.git /work/c6os
+  cd /work/c6os
+  make check-wasm-core   # 或 V2 明确选定的最小目标
+  ```
+
+## 6. 风险与明确不做
 
 - **c6os 2 MiB 内核内存 + 跨内存拷贝**：通用程序的大 I/O/mmap 需要新的
   共享内存/零拷贝桥，不能只在现有 C6 scratch 上硬塞。
