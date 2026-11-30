@@ -92,11 +92,26 @@
     rotw    4
     wsr     a8, ps
     rsync
-    /* normalize WS to single bit */
+    /* ★★★★★ 本轮（伪 WindowUnderflow）**根因修法**：这里原来写的是
+     *     WS = 1<<WINDOWBASE          （"只留当前窗口 live"）
+     * 这是**凭空捏造**的窗口状态：手工 `rotw` 整圈能触发溢出，但它只在
+     * "目标窗口确实 live" 时才落盘，而且落点由每一级窗口自己的 a9/a13
+     * 决定；本仓的核是 call0，祖先帧里有大量 a9/a13 不是"callee sp"，
+     * 于是**不是每个祖先窗口都被真的写进自己的槽位**。
+     * 一旦把它们的 WS 位清掉，库函数下一次 `retw` 就按 dead 去 fill
+     * 没写过的槽位 ⇒ `a1 = 0` ⇒ 伪 WindowUnderflow（真板：`_win_unf8`
+     * 的 `[a9-12]=0`、`WS=0x4000`、`WB=12`，宿主 osi_semphr_take）。
+     *
+     * 不变式：**只有真的 spill 过（溢出处理体写过槽位）的窗口才能标 dead**。
+     * 所以这里不再改写 WS 的祖先位，只把"当前窗口"这一位置上
+     *（硬件硬不变式 `(WS>>WB)&1==1`），其余交给硬件的溢出/欠载记账。
+     * IDF 的 `SPILL_ALL_WINDOWS` 本身也**不碰** WINDOWSTART，正是这个理由。 */
     rsr     a10, windowbase
-    movi    a11, 1
+    rsr     a11, windowstart
+    movi    a12, 1
     ssl     a10
-    sll     a11, a11
+    sll     a12, a12
+    or      a11, a11, a12
     wsr     a11, windowstart
     isync
     l32i    a10, a4, 16
@@ -345,7 +360,25 @@ s3_spill_windows:
     or      a7, a7, a6
     wsr     a7, ps
     rsync
-#ifdef S3_SPILL_SHELL
+    /* ★★★★★ 本轮（伪 WindowUnderflow）**根因修法**：
+     * 这一行原来被 `#ifdef S3_SPILL_SHELL` 切成"单比特"版（`WS = 1<<WB`），
+     * 而 `S3_SPILL_SHELL` **在最终构建里是定义的**（Makefile 的 S3_CDEFS），
+     * 于是 §910 已经证明有害的那条路径一直在跑，§910 的修法（写回帧里的
+     * 完整 WS）反而成了死代码。
+     *
+     * 后果正是本轮真板抓到的现场：`RESTORE_FRAME` 恢复一个被切走的任务时，
+     * 把 `WS` 写成 `1<<14`、`WB=14`，**凭空宣布所有祖先窗口 dead**；可这些
+     * 窗口的 a0/a1 槽位从没被溢出处理体写过（`_win_unf8` 读到的
+     * `[a9-12] = 0`，宿主 `osi_semphr_take` 的帧）。库函数第一次 `retw`
+     * 按 dead 去 fill 未写过的槽位 ⇒ `a1 = 0` ⇒ `entry a1,160` 得
+     * `0xffffff60` ⇒ `s32i` StoreProhibited（RTC 0x500018c0）。
+     *
+     * 不变的守则：**只有真的 spill 过（溢出处理体写过槽位）的窗口才能标 dead**。
+     * 帧里存的 WS 就是"该任务被切走那一刻硬件上真实生效的位型"—— 它是唯一
+     * 有资格被写回去的东西；`1<<WB` 是凭空捏造的状态。§910 已经用同一条
+     * 证据（单比特 ⇒ `_win_unf8` 拿 a1=0 当 sp）得出过同一结论，
+     * 这里把开关条件补对，让 §910 的代码真正参与编译。 */
+#if defined(S3_SPILL_SHELL) && defined(S3_WS_SINGLE_BIT)
     movi    a6, 1
     ssl     a5
     sll     a6, a6
@@ -376,6 +409,14 @@ s3_spill_windows:
      * 真活窗口，于是 `retw` 的欠载判断全乱，`a1` 被恢复成 0。
      *
      * 改回直接赋值，让 WS 精确等于"该任务被切走那一刻"的集合。 */
+    /* 本轮补：写之前先把"当前窗口"这一位置上。硬件硬不变式是
+     * `(WS >> WB) & 1 == 1`（见上面 §470 的校验）；帧里的 WS 是切走那一刻的
+     * 快照，若它与帧里的 WB 不再配套（中途 WB 被 call8 搬走而 WS 没跟着更新），
+     * 补这一位远好过让 `wsr windowbase` 落进非法组合。 */
+    movi    a6, 1
+    ssl     a5
+    sll     a6, a6
+    or      a3, a3, a6
     wsr     a3, windowstart
 #endif
     isync
