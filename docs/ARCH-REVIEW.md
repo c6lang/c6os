@@ -15744,3 +15744,36 @@ windowed-ABI 中断地基重构（多周工程），非单变量可达。
 根因链完全确定：库的 RX/TX 完成分派依赖其内部任务/中断上下文，
 c6LOS 的 windowed-ABI 内核未能提供该上下文（所有局部补丁均 rst:c）。
 这是多周 RTOS 中断地基工程，超出当前单变量作业边界。软件路径全部穷尽。
+
+### §3078-§3084 ★★★★★★★★★★★★★ 第284轮 sub-43：里程碑——ppTask 完全活着！
+
+手动往 xphyQueue 投递一条合法 ppq=7 timer 消息（osi_malloc(8)、
+msg[0]=9 对应 g_timer_info[9].handler=0 安全 no-op、msg[1]=0x5eed1234
+标记、投递前清 pp_sig_cnt[7]），经任务上下文 `__real_pp_post(7,msg)`。
+
+**铁证（/tmp/cap-mpost-final.txt，31 个周期）**：
+```
+[mpost] r=0 q=12->12 msg=3fcc8ed4 st=1 wk=6     ← 投递侧
+[mpost] PP-TASK-DISPATCH msg=3fcc8ed4 q=13 st=2 wk=6  ← 分派侧
+```
+统计 mpost=62、PP-TASK-DISPATCH=31。**ppTask 真的取走并分发了消息**，
+状态由 1(READY)→2(RUNNING)，`g_timer_func` 收到投递的消息指针。
+
+⇒ **sub-42"库任务上下文整体不工作"结论被彻底证伪**。ppTask 完全活着，
+之前所有失败是因为**从没成功投递过合法消息给它**（pp_post 被 wrap
+丢弃/过滤）。这是 284 轮来最关键的突破。
+
+**新问题**：每次投递后 `rst:0xc`×31（PC=0x4037a1e9 `_vec_default`，
+紧跟 `connect timeout`）——ppTask 唤醒后继续消费队列里**其余库消息**
+（可能是 ioctl/config 之类危险消息）进入异常。无 assoc/GOT_IP。
+
+**下一步**：①先过滤/清空队列里的危险消息（ioctl/config），再投递；
+②投递真正的 RX/TX-done(ppq=23/25) 或 AUTH 完成消息，争取 assoc/GOT_IP。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38、
+`cone0=126 tx=9 rst:c=0`、git 干净。
+
+### §3085 第284轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+**方向彻底改变**：不再是"实现完整 RTOS 中断地基"，而是"让 ppTask 消费
+正确消息"——已实证可行。剩余障碍是队列里危险消息导致 connect-timeout 崩溃。
