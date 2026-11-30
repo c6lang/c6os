@@ -461,15 +461,42 @@ PASS: V1-V3 scripted single-session clone+build inside wasm-linux
   实例化 guest 产物确认行为。
 - 报告明确 `agent-driven V3: not yet`：这是脚本化单会话，不是 uya-agent
   自己发起的工具循环；V4 也未宣称。
+- 较早的 HEAD 曾把 `build` 记录为指向另一个 worktree 的绝对符号链接
+  （`b7bf063` 已移除）。若照抄，guest 产物会写到本 root 之外；harness
+  现在会显式 unlink 该链接、由 guest `mkdir -p` 新建 `build/`，并用
+  `realpath` 断言 `.ll` / `.ll.wasm` / `c6os.wasm` 都落在本 root 内。
+- `--https` 若克隆到的 HEAD 缺少 `WASM_GUEST=1` 配方，脚本以
+  `BLOCKED at stage guest-make`（rc=3）结束并打印克隆 HEAD、Makefile 大小、
+  `WASM_GUEST`/`wasm` 计数与 `kernel/tick.c6` 是否存在；不会覆盖上游
+  Makefile 来冒充通过。
 
-### R8 HTTPS 当前状态
+### R8 HTTPS 实跑结果
 
-`git clone https://github.com/c6lang/c6os.git` 经显式 host spawn 桥单独
-实测 PASS（`check-bootstrap.mjs --https --v1-only`，HEAD
-`a2c50ac5…`）。但完整 `check-vps-session.mjs --https` 目前停在 V2：
-GitHub 远端 `main` 仍是 `a2c50ac5`，其 Makefile 还没有本地提交的
-`WASM_GUEST=1` 配方；本 worktree 领先远端 80 个提交。**在远端 main 更新
-前，不把 HTTPS 全链标为已达成**；离线 `file://` 单会话结果不受影响。
+本地提交已快进推送到 `origin/main`（`1820f57`），随后在代理环境跑完整
+HTTPS 单会话：
+
+```
+$ https_proxy=http://127.0.0.1:2334 \
+  node tools/wasm-v4/check-vps-session.mjs --https
+PASS: V1 guest git clone via host spawn bridge (allow=["git"]),
+  HEAD=1820f57ce37f767b73d3e4ff277217654aa03ca6
+PASS: V2 guest make check-wasm-core in the cloned tree
+  (c6 x5, ll-link x5, merge x1, validate x1), 127639 byte c6os.wasm
+PASS: V3 guest validator + host oracle in the same guest root
+PASS: V1-V3 scripted single-session clone+build inside wasm-linux
+```
+
+- clone 的 URL 是真实 `https://github.com/c6lang/c6os.git`；HEAD 由 guest
+  git 解析，并与 clone 的 `.git` 实际 HEAD 交叉校验。
+- V2 的每个 TU 都由 guest 内 `/bin/c6.wasm` 生成 IR，guest ll-link/merge/
+  validate 完成；`native tool spawn log: ""`。
+- `--https` 在没有出网/代理时仍以 `BLOCKED at stage clone` 结束；本轮实测
+  用了本机代理，不把“有代理”冒充“无网络也能跑”。若克隆到的 HEAD 缺少
+  `WASM_GUEST=1` 配方，则改报 `BLOCKED at stage guest-make`，不覆盖上游
+  Makefile 来冒充通过。
+- 仍未达成的是 **agent-driven V3**：这套命令由脚本驱动，uya-agent 自己
+  还没有发起 shell 工具循环；core 仍是 host oracle only，V4 未宣称。
+
 
 ## 风险
 
