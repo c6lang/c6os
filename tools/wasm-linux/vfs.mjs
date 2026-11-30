@@ -331,7 +331,22 @@ export class Vfs {
 	}
 
 	setFdFlags(fd, value) {
-		this._get(fd).cloexec = !!(value & 1);
+		const desc = this._get(fd);
+		/* FD_CLOEXEC is a per-fd flag, but the std descriptions are shared: a
+		 * fork clone reuses the same host-stdio description object, and dup()
+		 * shares it too.  Mutating that shared object makes one fd's flag
+		 * leak into every other fd/process pointing at the same description
+		 * (e.g. BusyBox ash saving fd 1 with F_DUPFD_CLOEXEC before a recipe
+		 * redirect kills stdout for every later child make spawns).  Copy the
+		 * std description before setting the flag; host stdio has no shared
+		 * file offset, so this keeps the clone semantics intact. */
+		if (desc.kind === 'std') {
+			const copy = { ...desc };
+			this.fds[fd] = copy;
+			copy.cloexec = !!(value & 1);
+			return 0;
+		}
+		desc.cloexec = !!(value & 1);
 		return 0;
 	}
 
