@@ -2884,6 +2884,11 @@ int __wrap_cnx_auth_timeout_process(void *arg)
  * `ppRxPkt` 是 PP 层的收包入口，每收到一帧都会经过它。
  * 用它计数才是"到底收到了几帧"的可信答案。 */
 volatile u32 g_s3_pprx = 0u;
+/* §3212 RX 取证专用计数（不与其他模块共用，避免像 g_s3_macev 那样被覆盖）：
+ *   [0] 完成描述符数  [1] 完成瞬间 0x60033C3C != 0 次数
+ *   [2] 完成瞬间 == 0 次数  [3] 事件按位或
+ *   [4] 事件驱动交给库(lmacProcessRxSucData)的次数  [5] rearm 兜底次数 */
+volatile u32 g_s3_rxo[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
 
 extern void __real_ppRxPkt(void *pkt, void *rxinfo, int is_ampdu);
 __attribute__((section(".flash.text")))
@@ -3964,6 +3969,63 @@ int s3_sta_cfg_apply(void *cfg, int setcfg_r)
  * （`osi_event_post(id=1)` → `s3_scan_done_note`）；IDF 自己也是在 scan done
  * 里调 `cnx_start_handoff_cb(ic, arg)`。于是本函数既可从 connect 调，也可
  * 直接从 scan-done 调。 */
+/* §3210 ★★★★★ **AUTH 发不出去的第一道闸：type-3 EB 池的 used 撞上限。**
+ *
+ * 反汇编 `ieee80211_getmgtframe`(0x420341bc) 得到**完整判据**（此前一直靠猜）：
+ *     n = roundup2(headroom + len, 4)
+ *     if (n > 0x100) type = 4; else if (n > 0x40) type = 2; else type = 3;
+ *     eb = ic_ebuf_alloc(0, type, n)
+ *     if (eb) { *frm = *(*(eb+4)+4) + headroom; *(u16*)(eb+22) = len; }
+ * AUTH 帧 headroom=24 + body=6 ⇒ n=32 ⇒ **type 3 / size 32**，与端口原先的
+ * `ic_ebuf_alloc(0,3,32)` 完全一致 ⇒ 池的选择没有错，返回 0 只能是**池耗尽**。
+ *
+ * 描述符表 `g_eb_list_desc` 初始值（.data 直读）证实布局为 **stride 20**：
+ *   +0 head   +8 u16 type   +14 u16 used   +16 u16 limit
+ * 于是 type 3 的描述符就在 `g_eb_list_desc + 60`（=20*3），和端口既有打印一致。
+ *
+ * 这里做两件事：
+ *   1) 首次调用时直接探一次 `ic_ebuf_alloc(0,3,32)` 并把 head/used/limit
+ *      一起打出来（回答「是池耗尽还是上下文深度」）；
+ *   2) 把 used 清零（上限抬到至少 16）。EB 的取用只从 head 空闲链上摘，
+ *      所以把记账计数清零不会让同一个 eb 被发两次，只是把**泄漏掉的**
+ *      配额还回来 —— 扫描期分配的 eb 从来没人 `esf_buf_recycle`。
+ */
+__attribute__((section(".flash.text"), noinline))
+void s3_eb_unstick(int do_print)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern unsigned char g_eb_list_desc[];
+    extern unsigned char *g_eb_list_desc_ptr;
+    u32 b = (u32)g_eb_list_desc_ptr;
+    volatile u8 *d;
+    u32 h, u, l, t3;
+
+    if (b < 0x3fc00000u || b >= 0x40000000u) { b = (u32)(void *)g_eb_list_desc; }
+    d = (volatile u8 *)(void *)(b + 60u);
+    h = *(volatile u32 *)(void *)d;
+    u = (u32)*(volatile u16 *)(void *)(d + 14u);
+    l = (u32)*(volatile u16 *)(void *)(d + 16u);
+    t3 = 0u;
+    if (do_print != 0) {
+        /* 一次性取证：**在 send_mgmt 之前**真实调一次分配。
+         * t3!=0 ⇒ 池没耗尽，失败在 send_mgmt 下游；
+         * t3==0 ⇒ 池耗尽（此时 u/l 会显示 u>=l 或 head==0）。 */
+        extern void *ic_ebuf_alloc(u32 a, u32 b2, u32 c);
+        t3 = (u32)ic_ebuf_alloc(0u, 3u, 32u);
+        s3_ets_printf("[ea] t3=%x h=%x u=%u l=%u t=%u\n",
+                      t3, h, u, l, (u32)d[8]);
+    }
+    /* 归还泄漏配额（只动记账，不动空闲链）。 */
+    *(volatile u16 *)(void *)(d + 14u) = 0u;
+    if (l < 16u) { *(volatile u16 *)(void *)(d + 16u) = 16u; }
+    if (do_print != 0) {
+        s3_ets_printf("[ea] u=%u l=%u h=%x\n",
+                      (u32)*(volatile u16 *)(void *)(d + 14u),
+                      (u32)*(volatile u16 *)(void *)(d + 16u),
+                      (u32)*(volatile u32 *)(void *)d);
+    }
+}
+
 __attribute__((section(".flash.text"), noinline))
 int s3_fsm_kick_once(void)
 {
@@ -4029,8 +4091,8 @@ int s3_fsm_kick_once(void)
                           (unsigned)*(volatile u32 *)(void *)(np + 4u),
                           (unsigned)*(volatile u32 *)(void *)(np + 8u));
         }
-        ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
-        /* §3203 这里在 scan-done 回调的深窗口里，`getmgtframe` 很可能返回 0
+        s3_eb_unstick(1);          /* §3210 先回收 type-3 EB 配额并取证 */
+        ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);        /* §3203 这里在 scan-done 回调的深窗口里，`getmgtframe` 很可能返回 0
          * （真板 `[kick] auth=1`）⇒ **失败时保留 RTC 槽**，让
          * s3_wifi_associate 在 scan 返回后的浅上下文重试（见那里）。 */
         if (ar == 0) { *(volatile u32 *)(void *)0x500003E4u = 0u; }
@@ -5096,6 +5158,27 @@ void s3_rx_rearm(void)
         g_s3_rxa[1] = g_s3_rxa[1] + 1u;
         if ((c & (1u << 30)) != 0u) {
             u32 len = (c >> 12) & 0xFFFu;
+            /* §3212 ★★★★★ **RX 根因判据：把"硬件完成了描述符"与"MAC 事件"绑在一起看。**
+             *
+             * 真板 `[rxd]` 里 `ctrl` 的 bit30(suc_eof)=1、长度 144..548、缓冲里
+             * 有数据 ⇒ **硬件确实在往 RX 环里写帧**；而同一时刻
+             * `0x60033C3C`（库 `hal_mac_interrupt_get_event` 读的那个寄存器）
+             * 恒为 0（`[cca] stat=00000000`、`[swp] ev=0`）。
+             * 这里在每个完成描述符的**当场**再读一次该寄存器：
+             *   evnz>0  ⇒ 事件是瞬时的、被每 10 tick 的轮询漏掉（读法/时机问题）；
+             *   evnz==0 ⇒ 硬件从不置这个位 ⇒ 我们读的事件寄存器/使能位不对，
+             *             不是"硬件没置 RX done"。
+             * 计数：
+             *   macev[0] = 完成描述符数      macev[1] = 当场 ev!=0 次数
+             *   macev[2] = 当场 ev==0 次数   macev[3] = ev 按位或 */
+            {
+                extern volatile u32 g_s3_rxo[8];
+                u32 e_ = *(volatile u32 *)(void *)0x60033C3Cu;
+                g_s3_rxo[0] = g_s3_rxo[0] + 1u;
+                g_s3_rxo[3] = g_s3_rxo[3] | e_;
+                if (e_ != 0u) { g_s3_rxo[1] = g_s3_rxo[1] + 1u; }
+                else          { g_s3_rxo[2] = g_s3_rxo[2] + 1u; }
+            }
             g_s3_rxa[0] = g_s3_rxa[0] + 1u;
             g_s3_rxa[2] = len;
             if ((c & (1u << 28)) == 0u && len >= 30u && len <= 1600u
@@ -5302,7 +5385,47 @@ void s3_wifi_isr_poll(void)
     }
 #endif
 #ifdef S3_RX_REARM
-    { extern void s3_rx_rearm(void); s3_rx_rearm(); }
+    /* §3213 ★★★★★ **RX 判据取证（只测量，不改行为）。**
+     *
+     * `s3_rx_rearm()` 在轮询最前面就把**已完成的描述符**当场重新装备
+     * （dw0 写回 0x80000640，清掉 suc_eof）⇒ 库的
+     * `lmacProcessRxSucData` 永远看不到完成描述符、`ppRxPkt` 恒 0。
+     * 本轮先只把「轮询时刻 0x60033C3C 是否非零」记下来：
+     *   · [4] > 0  ⇒ 事件确实会出现，只是被我们的轮询时机/自身 rearm 吃掉；
+     *   · [4] == 0 且 [0] (完成描述符数) > 0 ⇒ 完成事件不在这个寄存器，
+     *     或者已被 rearm 清掉。（先不做"交给库消费"的改动：
+     *     上一次尝试在 ROM `lmacProcessRxSucData` 里引出 TRAP，已撤回。） */
+    {
+        extern void s3_rx_rearm(void);
+        extern volatile u32 g_s3_rxo[8];
+        u32 evr_ = *(volatile u32 *)(void *)0x60033C3Cu;
+        if (evr_ != 0u) { g_s3_rxo[4] = g_s3_rxo[4] + 1u; }
+        s3_rx_rearm();
+        g_s3_rxo[5] = g_s3_rxo[5] + 1u;
+    }
+    /* §3212 ★★★ RX 一行判据（两次采样，看趋势）：完成描述符数 / 完成瞬间的
+     * MAC 事件 / 当前 RX 指针 / 环首描述符的 ctrl 与长度。 */
+    {
+        extern int s3_ets_printf(const char *, ...);
+        extern volatile u32 g_s3_rxo[8];
+        static u32 s_rv;
+        s_rv = s_rv + 1u;
+        if (s_rv == 32u || s_rv == 320u) {
+            u32 hb = *(volatile u32 *)(void *)0x60033088u;
+            u32 d0 = 0x3fc00000u | (hb & 0xFFFFFu);
+            u32 c0 = (d0 >= 0x3fc80000u && d0 < 0x3fd00000u)
+                   ? *(volatile u32 *)(void *)(void *)d0 : 0u;
+            s3_ets_printf("[rv] n=%u done=%u evnz=%u evz=%u evor=%x evnow=%x "
+                          "take=%u rearm=%u nxt=%08x lst=%08x d0=%08x dl=%u\n",
+                          s_rv, (u32)g_s3_rxo[0], (u32)g_s3_rxo[1],
+                          (u32)g_s3_rxo[2], (u32)g_s3_rxo[3],
+                          (u32)*(volatile u32 *)(void *)0x60033C3Cu,
+                          (u32)g_s3_rxo[4], (u32)g_s3_rxo[5],
+                          (u32)*(volatile u32 *)(void *)0x6003308Cu,
+                          (u32)*(volatile u32 *)(void *)0x60033090u,
+                          c0, (c0 >> 12) & 0xFFFu);
+        }
+    }
     {   /* §2745 **采样 mac_rxbuf_init 应写的 4 个 MAC 寄存器** */
         extern volatile u32 g_s3_snap_a[9];
         static u32 s_smp;
@@ -8097,6 +8220,7 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
             u32 np2 = *(volatile u32 *)(void *)0x500003E4u;
             if (np2 != 0u && np2 >= 0x3f000000u && np2 < 0x40000000u) {
                 extern int ieee80211_send_mgmt(void *n, int t, int a);
+                { extern void s3_eb_unstick(int); s3_eb_unstick(1); }
                 int ar2 = ieee80211_send_mgmt((void *)np2, 0xB0, 0x00010000);
                 if (ar2 == 0) { *(volatile u32 *)(void *)0x500003E4u = 0u; }
                 s3_ets_printf("[kick] auth=%d\n", ar2);
