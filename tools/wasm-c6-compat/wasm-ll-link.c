@@ -50,9 +50,10 @@
 #define MAX_FUNCS   64
 #define MAX_SYMS    512
 #define MAX_GLOBALS 128
-#define MAX_BRS     16
+#define MAX_BRS     64 /* real c6os task bodies have >16 branches */
 #define MAX_LABELS  128
 #define MAX_CTORS   64
+#define MAX_DECLS   32
 #define MAX_CODE    (1u << 20)
 #define MAX_SRC     (8u << 20)
 #define STACK_BASE  1024u
@@ -60,7 +61,7 @@
 #define MAX_TOK     48
 #define GLOBAL_BASE 0x8000u
 #define GLOBAL_LIMIT (64u << 10)
-#define GLOBAL_BYTES 256
+#define GLOBAL_BYTES 2048 /* real c6os string pools are ~300 bytes and up */
 
 enum {
 	T_VOID = -1,
@@ -215,6 +216,16 @@ typedef struct {
 	int prio;
 } Ctor;
 
+/* A `declare` becomes a wasm import (intrinsics are handled inline instead). */
+typedef struct {
+	char name[64];
+	int nparams;
+	int pkind[8];
+	int retkind;
+	int type_index;
+	int is_intrinsic;
+} Decl;
+
 typedef struct {
 	char name[64];
 	int nparams;
@@ -231,7 +242,12 @@ typedef struct {
 	int nbr;
 	int labels[MAX_LABELS]; /* sorted body indices of branch targets */
 	int nlabels;
+	int loop_at[MAX_LABELS];   /* body index of each backward-target label */
+	int loop_exit[MAX_LABELS]; /* one past its last latch instruction */
+	int nloops;
 	int type_index;
+	/* scratch locals for an inlined llvm.memset (added to the i32 group) */
+	int mem_ptr, mem_val, mem_len;
 } Func;
 
 typedef struct {
@@ -255,6 +271,35 @@ static Sig g_sigs[MAX_FUNCS * 2];
 static int g_nsigs;
 static Ctor g_ctors[MAX_CTORS];
 static int g_nctors;
+static Decl g_decls[MAX_DECLS];
+static int g_ndecls;
+
+static int nimports(void)
+{
+	int n = 0;
+	for (int i = 0; i < g_ndecls; i++) n += !g_decls[i].is_intrinsic;
+	return n;
+}
+
+static Decl *find_decl(const char *name)
+{
+	for (int i = 0; i < g_ndecls; i++)
+		if (!strcmp(g_decls[i].name, name)) return &g_decls[i];
+	return NULL;
+}
+
+/* Imports skip intrinsic declarations, so their wasm index is not the raw
+ * declaration index. */
+static int decl_import_index(const Decl *d)
+{
+	int idx = 0;
+	for (int i = 0; i < g_ndecls; i++) {
+		if (&g_decls[i] == d) return idx;
+		if (!g_decls[i].is_intrinsic) idx++;
+	}
+	die("declaration not found");
+	return -1;
+}
 
 static int is_ident_char(char c)
 {
@@ -431,13 +476,15 @@ static void parse_call(const char *line, CallInfo *ci)
 	if (!havesig) {
 		if (ci->target[0] == '@') {
 			int fi = find_func(ci->target + 1);
-			if (fi < 0) {
+			Decl *d = fi < 0 ? find_decl(ci->target + 1) : NULL;
+			if (fi < 0 && !d) {
 				fprintf(stderr, "wasm-ll-link: unsupported call target '%s' at line %d\n",
 					ci->target + 1, g_lineno);
 				exit(3);
 			}
-			ci->nparams = g_funcs[fi].nparams;
-			for (int i = 0; i < ci->nparams; i++) ci->pkind[i] = g_funcs[fi].pkind[i];
+			ci->nparams = fi >= 0 ? g_funcs[fi].nparams : d->nparams;
+			for (int i = 0; i < ci->nparams; i++)
+				ci->pkind[i] = fi >= 0 ? g_funcs[fi].pkind[i] : d->pkind[i];
 		} else unsupported("call form");
 	}
 }
@@ -652,8 +699,8 @@ static void analyze(Func *f, int first_line)
 				t[1] = find_label(f, tok[6]);
 			} else unsupported("br (only label and i1 conditional branches are supported)");
 			for (int j = 0; j < nt; j++) {
-				if (t[j] < 0 || t[j] <= i)
-					unsupported("br (only forward labels are supported)");
+				if (t[j] < 0)
+					unsupported("br to an undefined label");
 				add_label(f, t[j]);
 			}
 			if (f->nbr >= MAX_BRS) die("too many branches in %s", f->name);
@@ -687,16 +734,67 @@ static void analyze(Func *f, int first_line)
 		}
 		unsupported(tok[0]);
 	}
-	/* Assign wasm local indices: parameters first (implicit), then all i32
-	 * registers, then all i64 registers -- matching the declaration groups. */
-	int next = f->nparams;
-	for (int k = 0; k < 2; k++)
-		for (int i = 0; i < f->nsyms; i++) {
-			Sym *s = &f->syms[i];
-			if (s->is_param || s->kind != k) continue;
-			s->local = next++;
-			f->nlocals[k]++;
+	/* A label with a backward incoming edge is a loop header; its wasm `loop`
+	 * ends just after the last latch.  A forward entry into a loop is only
+	 * supported when the unconditional br sits immediately before the header
+	 * (plain fallthrough), so no wasm branch has to jump *into* a loop. */
+	for (int b = 0; b < f->nbr; b++) {
+		Br *br = &f->brs[b];
+		for (int j = 0; j < br->ntarg; j++) {
+			int t = br->targ[j];
+			if (t > br->at) continue;
+			int li = -1;
+			for (int k = 0; k < f->nloops; k++)
+				if (f->loop_at[k] == t) li = k;
+			if (li < 0) {
+				if (f->nloops >= MAX_LABELS) die("too many loops in %s", f->name);
+				li = f->nloops++;
+				f->loop_at[li] = t;
+				f->loop_exit[li] = br->at + 1;
+			} else if (br->at + 1 > f->loop_exit[li])
+				f->loop_exit[li] = br->at + 1;
 		}
+	}
+	for (int b = 0; b < f->nbr; b++) {
+		Br *br = &f->brs[b];
+		for (int j = 0; j < br->ntarg; j++) {
+			int t = br->targ[j];
+			int isloop = 0;
+			for (int k = 0; k < f->nloops; k++) isloop |= f->loop_at[k] == t;
+			if (t > br->at && isloop &&
+			    (br->ntarg != 1 || br->at + 1 != t))
+				unsupported("br into loop header (only fallthrough entry supported)");
+		}
+	}
+
+	/* Does this body call llvm.memset?  It is lowered inline and needs three
+	 * i32 scratch locals (inside the i32 declaration group). */
+	int needs_memset = 0;
+	for (int i = 0; i < f->nbody; i++)
+		if (strstr(f->body[i], "@llvm.memset.")) { needs_memset = 1; break; }
+
+	/* Assign wasm local indices: parameters first (implicit), then all i32
+	 * registers, then memset scratch slots, then i64 registers -- matching
+	 * the declaration groups emitted in gen_function(). */
+	int next = f->nparams;
+	for (int i = 0; i < f->nsyms; i++) {
+		Sym *s = &f->syms[i];
+		if (s->is_param || s->kind != T_I32) continue;
+		s->local = next++;
+		f->nlocals[T_I32]++;
+	}
+	if (needs_memset) {
+		f->mem_ptr = next++;
+		f->mem_val = next++;
+		f->mem_len = next++;
+		f->nlocals[T_I32] += 3;
+	}
+	for (int i = 0; i < f->nsyms; i++) {
+		Sym *s = &f->syms[i];
+		if (s->is_param || s->kind != T_I64) continue;
+		s->local = next++;
+		f->nlocals[T_I64]++;
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -896,6 +994,33 @@ static void emit_ptrtoint(Func *f, Buf *b, char *tok[], int n, Sym *dst)
 		if (!strcmp(tok[i], "to")) break;
 		if (tok[i][0] == '@' || tok[i][0] == '%') { src = tok[i]; break; }
 	}
+	/* Real c6 emits `ptrtoint ptr getelementptr inbounds (i8, ptr @g, i64 N)
+	 * to i64` for a string-pool address.  That is a constant data address,
+	 * not a function pointer: fold the GEP into one i64 constant. */
+	if (n > 5 && !strcmp(tok[4], "getelementptr")) {
+		Glob *g = NULL;
+		int64_t off = 0, sz = 1;
+		for (int i = 5; i < n; i++) {
+			char *at = strchr(tok[i], '@');
+			if (at && !g) {
+				char name[64] = {0};
+				parse_ident(at + 1, name, sizeof(name));
+				g = find_global(name);
+			}
+			char *par = strchr(tok[i], '(');
+			if (par && sz == 1) {
+				char ty[32] = {0};
+				parse_ident(par + 1, ty, sizeof(ty));
+				if (sizeof_type(ty)) sz = sizeof_type(ty);
+			}
+			if (!strcmp(tok[i], "i64") && i + 1 < n)
+				off = parse_int_prefix(tok[i + 1]);
+		}
+		if (!g) unsupported("ptrtoint");
+		op_const(b, T_I64, g->addr + off * sz);
+		op_local(b, 0x21, dst->local);
+		return;
+	}
 	if (!src) die("malformed ptrtoint at line %d", g_lineno);
 	if (src[0] == '@') {
 		char name[64] = {0};
@@ -1007,10 +1132,65 @@ static void emit_gep(Func *f, Buf *b, char *tok[], int n, Sym *dst)
 	op_local(b, 0x21, dst->local);
 }
 
+/* LLVM intrinsic operands are pure values, so the leading type token can be
+ * skipped without evaluating it. */
+static const char *arg_value(const char *a)
+{
+	const char *sp = strpbrk(a, " \t");
+	return sp ? trim((char *)sp) : a;
+}
+
+/* Lower `call void @llvm.memset.p0.i32(ptr %p, i8 %v, i32 %n, i1 ...)` to a
+ * real byte-store loop; no host stub and no silently skipped instruction. */
+static void emit_memset(Func *f, Buf *b, CallInfo *ci)
+{
+	char *save = NULL;
+	char *dst = strtok_r(ci->args, ",", &save);
+	char *val = dst ? strtok_r(NULL, ",", &save) : NULL;
+	char *len = val ? strtok_r(NULL, ",", &save) : NULL;
+	if (!dst || !val || !len || f->mem_len < 0)
+		die("malformed llvm.memset call at line %d", g_lineno);
+	emit_ptr(f, b, arg_value(trim(dst)));
+	op_local(b, 0x21, f->mem_ptr);
+	emit_value(f, b, arg_value(trim(val)), T_I32);
+	op_local(b, 0x21, f->mem_val);
+	emit_value(f, b, arg_value(trim(len)), T_I32);
+	op_local(b, 0x21, f->mem_len);
+	/* block $done / loop $again */
+	bput(b, 0x02); bput(b, 0x40);
+	bput(b, 0x03); bput(b, 0x40);
+	op_local(b, 0x20, f->mem_len);
+	bput(b, 0x45); /* i32.eqz */
+	bput(b, 0x04); bput(b, 0x40); /* if (void) */
+	bput(b, 0x0c); uleb(b, 1); /* br $done */
+	bput(b, 0x0b); /* end if */
+	op_local(b, 0x20, f->mem_ptr);
+	op_local(b, 0x20, f->mem_val);
+	bput(b, 0x3a); op_memarg(b, 0, 0); /* i32.store8 */
+	op_local(b, 0x20, f->mem_ptr);
+	bput(b, 0x41); sleb(b, 1); bput(b, 0x6a); op_local(b, 0x21, f->mem_ptr);
+	op_local(b, 0x20, f->mem_len);
+	bput(b, 0x41); sleb(b, 1); bput(b, 0x6b); op_local(b, 0x21, f->mem_len);
+	bput(b, 0x0c); uleb(b, 0); /* br $again */
+	bput(b, 0x0b); /* end loop */
+	bput(b, 0x0b); /* end block */
+}
+
 static void emit_call(Func *f, Buf *b, const char *line, Sym *dst)
 {
 	CallInfo ci;
 	parse_call(line, &ci);
+	if (ci.target[0] == '@' && !strncmp(ci.target + 1, "llvm.", 5)) {
+		if (!strncmp(ci.target + 1, "llvm.lifetime.", 14)) {
+			/* lifetime markers are allocator hints, not memory writes */
+			return;
+		}
+		if (!strncmp(ci.target + 1, "llvm.memset.", 12)) {
+			emit_memset(f, b, &ci);
+			return;
+		}
+		unsupported(ci.target + 1);
+	}
 	char *save = NULL;
 	char *arg = strtok_r(ci.args, ",", &save);
 	int ai = 0;
@@ -1035,12 +1215,16 @@ static void emit_call(Func *f, Buf *b, const char *line, Sym *dst)
 		bput(b, 0x11); uleb(b, (uint64_t)ti); uleb(b, 0); /* table 0 */
 	} else if (ci.target[0] == '@') {
 		int fi = find_func(ci.target + 1);
-		if (fi < 0) {
+		Decl *d = fi < 0 ? find_decl(ci.target + 1) : NULL;
+		if (fi < 0 && !d) {
 			fprintf(stderr, "wasm-ll-link: unsupported call target '%s' at line %d\n",
 				ci.target + 1, g_lineno);
 			exit(3);
 		}
-		bput(b, 0x10); uleb(b, (uint64_t)fi);
+		/* Imported functions occupy indices [0, nimports); defined ones
+		 * follow them, so a direct call to a local function is shifted. */
+		int idx = d ? decl_import_index(d) : fi + nimports();
+		bput(b, 0x10); uleb(b, (uint64_t)idx);
 	} else unsupported("call form");
 	if (dst) op_local(b, 0x21, dst->local);
 }
@@ -1052,35 +1236,39 @@ static Br *br_at(Func *f, int at)
 	return NULL;
 }
 
-static int is_target_label(Func *f, int at)
+/* One wasm control structure per branch target: a `block` for a forward-only
+ * label, a `loop` for a label with backward incoming edges.  Blocks are
+ * opened outermost-first before the body; loops open at their header so a
+ * backward br restarts at the header, not at the function prologue. */
+typedef struct { int label, exit, is_loop; } Ctrl;
+
+static int loop_exit_at(Func *f, int at)
 {
-	for (int i = 0; i < f->nlabels; i++)
-		if (f->labels[i] == at) return 1;
-	return 0;
+	for (int k = 0; k < f->nloops; k++)
+		if (f->loop_at[k] == at) return f->loop_exit[k];
+	return -1;
 }
 
-/* A block is opened for every branch-target label, nested in reverse label
- * order.  At a br, all still-open blocks with a label before the target are
- * inside the target's block, so that count is the wasm branch depth. */
-static int br_depth(Func *f, int at, int target)
+static int ctrl_depth(Ctrl *stack, int sp, int target, int want_loop)
 {
-	int d = 0;
-	for (int i = 0; i < f->nlabels; i++)
-		if (f->labels[i] > at && f->labels[i] < target) d++;
-	return d;
+	for (int i = sp - 1; i >= 0; i--)
+		if (stack[i].label == target && stack[i].is_loop == want_loop)
+			return sp - 1 - i;
+	return -1;
 }
 
 static void gen_function(Func *f, int first_line, Buf *body)
 {
 	Buf code = {0};
+	Ctrl stack[MAX_LABELS + 8];
+	int sp = 0;
 	/* llvm.global_ctors: invoke constructors before the exported main body.
 	 * wasm has no ELF startup section, so this is the honest equivalent. */
 	if (!strcmp(f->name, "main")) {
 		for (int c = 0; c < g_nctors; c++) {
 			int fi = find_func(g_ctors[c].name);
 			if (fi < 0) continue;
-			int ti = find_or_add_type(0, NULL, T_VOID);
-			bput(&code, 0x10); uleb(&code, (uint64_t)ti);
+			bput(&code, 0x10); uleb(&code, (uint64_t)(fi + nimports()));
 		}
 	}
 	for (int i = 0; i < f->nsyms; i++) {
@@ -1091,10 +1279,26 @@ static void gen_function(Func *f, int first_line, Buf *body)
 		}
 	}
 	for (int k = f->nlabels - 1; k >= 0; k--) {
-		bput(&code, 0x02); bput(&code, 0x40); /* nested empty blocks */
+		int at = f->labels[k];
+		if (loop_exit_at(f, at) >= 0) continue; /* opened at the header */
+		stack[sp].label = at; stack[sp].exit = at; stack[sp].is_loop = 0;
+		sp++;
+		bput(&code, 0x02); bput(&code, 0x40); /* empty block */
 	}
-	int closed = 0;
 	for (int i = 0; i < f->nbody; i++) {
+		/* Close structures whose region ended before this instruction. */
+		while (sp > 0 && stack[sp - 1].exit <= i) {
+			bput(&code, 0x0b); /* end */
+			sp--;
+		}
+		int lexit = loop_exit_at(f, i);
+		if (lexit >= 0) {
+			if (sp >= (int)(sizeof(stack) / sizeof(stack[0])))
+				die("control nesting too deep in %s", f->name);
+			stack[sp].label = i; stack[sp].exit = lexit; stack[sp].is_loop = 1;
+			sp++;
+			bput(&code, 0x03); bput(&code, 0x40); /* loop */
+		}
 		char *line = trim(f->body[i]);
 		g_lineno = first_line + i;
 		char *copy = (char *)malloc(strlen(line) + 1);
@@ -1105,9 +1309,8 @@ static void gen_function(Func *f, int first_line, Buf *body)
 		if (!n) { free(copy); continue; }
 		size_t ll = strlen(tok[0]);
 		if (ll && tok[0][ll - 1] == ':') {
-			if (is_target_label(f, i)) { bput(&code, 0x0b); closed++; }
 			free(copy);
-			continue;
+			continue; /* a label is a wasm control boundary, not an opcode */
 		}
 		if (!strcmp(tok[0], "ret")) {
 			if (n > 1 && strcmp(tok[1], "void")) {
@@ -1123,18 +1326,28 @@ static void gen_function(Func *f, int first_line, Buf *body)
 		if (!strcmp(tok[0], "br")) {
 			Br *br = br_at(f, i);
 			if (!br) unsupported("br");
+			int t0 = br->targ[0], t1 = br->targ[1];
+			/* Fallthrough into a loop header: the `loop` opens at the next
+			 * instruction, so no branch instruction is needed. */
+			if (br->ntarg == 1 && t0 == i + 1 && loop_exit_at(f, t0) >= 0) {
+				free(copy);
+				continue;
+			}
+			int d0 = ctrl_depth(stack, sp, t0, t0 <= i);
+			if (d0 < 0) unsupported("br target label out of scope");
 			if (br->ntarg == 2) {
+				int d1 = ctrl_depth(stack, sp, t1, t1 <= i);
+				if (d1 < 0) unsupported("br target label out of scope");
 				emit_value(f, &code, tok[2], T_I32);
 				bput(&code, 0x04); bput(&code, 0x40); /* if (void) */
-				/* +1: the if/else arm is itself a wasm block, so depth 0
-				 * would only exit the arm, not the target label's block. */
-				bput(&code, 0x0c); uleb(&code, (uint64_t)(br_depth(f, i, br->targ[0]) + 1));
+				/* +1: the if arm is itself a wasm block, so depth 0 would
+				 * only exit that arm, not the target control structure. */
+				bput(&code, 0x0c); uleb(&code, (uint64_t)(d0 + 1));
 				bput(&code, 0x05); /* else */
-				bput(&code, 0x0c); uleb(&code, (uint64_t)(br_depth(f, i, br->targ[1]) + 1));
+				bput(&code, 0x0c); uleb(&code, (uint64_t)(d1 + 1));
 				bput(&code, 0x0b); /* end if */
 			} else {
-				bput(&code, 0x0c);
-				uleb(&code, (uint64_t)br_depth(f, i, br->targ[0]));
+				bput(&code, 0x0c); uleb(&code, (uint64_t)d0);
 			}
 			free(copy);
 			continue;
@@ -1161,7 +1374,7 @@ static void gen_function(Func *f, int first_line, Buf *body)
 		}
 		unsupported(tok[0]);
 	}
-	if (closed != f->nlabels) unsupported("br (unclosed forward branch)");
+	while (sp > 0) { bput(&code, 0x0b); sp--; } /* close open control regions */
 	bput(&code, 0x0b); /* function end */
 	if (!strcmp(f->name, "main") && g_nfuncs == 1 && f->retkind != T_I32)
 		die("main must return i32");
@@ -1324,8 +1537,13 @@ static void parse_global(char *line, int line_no)
 		g = add_global(name, size, align);
 		init_at = gi + (ty_is_array ? 4 : 2);
 		if (init_at >= n) { free(copy); return; } /* declared, no initializer */
-		if (tok[init_at][0] == 'c' && tok[init_at][1] == '"')
-			parse_c_bytes(tok[init_at] + 2, g->bytes, &g->nbytes, size, line_no);
+		if (tok[init_at][0] == 'c' && tok[init_at][1] == '"') {
+			/* The byte string contains spaces: tokenize() split it, so
+			 * re-read the literal from the original declaration text. */
+			const char *lit = strstr(rhs, "c\"");
+			if (!lit) unsupported("global initializer");
+			parse_c_bytes(lit + 2, g->bytes, &g->nbytes, size, line_no);
+		}
 		else if (!strcmp(tok[init_at], "zeroinitializer"))
 			g->nbytes = size; /* bytes are already zero */
 		else if (parse_int(tok[init_at], &val)) {
@@ -1367,9 +1585,11 @@ static void parse_header(Func *f, char *line, int line_no)
 	/* strtok_r inserts NULs, so never tokenise the line in place: the
 	 * parameter text between '(' and ')' must stay intact for parse_header. */
 	char rettmp[512] = {0};
-	char *ret = trim(line + strlen("define"));
-	if (strlen(ret) >= sizeof(rettmp)) die("define too long at line %d", line_no);
-	strcpy(rettmp, ret);
+	/* Only the text before '@name(' is the return type; scanning the whole
+	 * define would let a parameter type (`i32 %a0`) override a void return. */
+	size_t rlen = (size_t)(at - (line + strlen("define")));
+	if (rlen >= sizeof(rettmp)) die("define too long at line %d", line_no);
+	memcpy(rettmp, line + strlen("define"), rlen);
 	int rk = T_VOID;
 	char *rsave = NULL;
 	char *rtok = strtok_r(rettmp, " \t", &rsave);
@@ -1407,6 +1627,51 @@ static void parse_header(Func *f, char *line, int line_no)
 	}
 }
 
+/* `declare i64 @wasm_syscall(i64, ...)` and `declare void @llvm.memset...`.
+ * Real c6os IR imports kernel/ABI functions this way; intrinsic declarations
+ * stay in the module but are lowered inline at their call sites. */
+static void parse_declare(char *line, int line_no)
+{
+	char *at = strchr(line, '@');
+	char *open = strchr(line, '(');
+	char *close = strrchr(line, ')');
+	Decl d;
+	char params[512] = {0};
+	char *save = NULL, *pa;
+	if (!at || !open || !close || open < at || close < open)
+		die("malformed declare at line %d", line_no);
+	memset(&d, 0, sizeof(d));
+	parse_ident(at + 1, d.name, sizeof(d.name));
+	if (!*d.name) die("malformed declare at line %d", line_no);
+	d.is_intrinsic = !strncmp(d.name, "llvm.", 5);
+	char rt[128] = {0};
+	size_t rl = (size_t)(at - line - strlen("declare"));
+	if (rl >= sizeof(rt)) die("declare too long at line %d", line_no);
+	memcpy(rt, line + strlen("declare"), rl);
+	char *rtok = strtok_r(rt, " \t", &save);
+	while (rtok) {
+		int k = kind_from_type(rtok);
+		if (k == T_I32 || k == T_I64 || k == T_VOID) d.retkind = k;
+		rtok = strtok_r(NULL, " \t", &save);
+	}
+	size_t plen = (size_t)(close - open - 1);
+	if (plen >= sizeof(params)) die("too many declare parameters at line %d", line_no);
+	memcpy(params, open + 1, plen);
+	save = NULL;
+	pa = strtok_r(params, ",", &save);
+	while (pa) {
+		int k = kind_from_type(trim(pa));
+		if (k != T_I32 && k != T_I64)
+			unsupported("declare parameter of unsupported type");
+		if (d.nparams >= 8) die("too many declare parameters at line %d", line_no);
+		d.pkind[d.nparams++] = k;
+		pa = strtok_r(NULL, ",", &save);
+	}
+	if (find_decl(d.name)) die("duplicate declaration '@%s' at line %d", d.name, line_no);
+	if (g_ndecls >= MAX_DECLS) die("too many declarations at line %d", line_no);
+	g_decls[g_ndecls++] = d;
+}
+
 static void parse_module(void)
 {
 	for (int i = 0; i < g_nlines; i++) {
@@ -1427,7 +1692,8 @@ static void parse_module(void)
 			analyze(f, f->first_line);
 			continue;
 		}
-		if (!strncmp(line, "target ", 7) || !strncmp(line, "declare ", 8) ||
+		if (!strncmp(line, "declare ", 8)) { parse_declare(line, g_lineno); continue; }
+		if (!strncmp(line, "target ", 7) ||
 		    !strncmp(line, "attributes ", 11) || line[0] == '!' ||
 		    line[0] == '}') continue;
 		if (line[0] == '@') { parse_global(line, g_lineno); continue; }
@@ -1437,6 +1703,10 @@ static void parse_module(void)
 	for (int i = 0; i < g_nfuncs; i++) {
 		Func *f = &g_funcs[i];
 		f->type_index = find_or_add_type(f->nparams, f->pkind, f->retkind);
+	}
+	for (int i = 0; i < g_ndecls; i++) {
+		Decl *d = &g_decls[i];
+		d->type_index = find_or_add_type(d->nparams, d->pkind, d->retkind);
 	}
 	for (int c = 0; c < g_nctors; c++)
 		for (int j = c + 1; j < g_nctors; j++)
@@ -1477,6 +1747,22 @@ static void emit_module(Buf *out)
 	section(out, 1, &sec);
 	sec.len = 0;
 
+	/* import section: declared (non-intrinsic) functions from real c6os IR */
+	int ni = nimports();
+	if (ni) {
+		uleb(&sec, (uint64_t)ni);
+		for (int i = 0; i < g_ndecls; i++) {
+			Decl *d = &g_decls[i];
+			if (d->is_intrinsic) continue;
+			uleb(&sec, 3); bwrite(&sec, "env", 3);
+			uleb(&sec, strlen(d->name)); bwrite(&sec, d->name, strlen(d->name));
+			bput(&sec, 0x00); /* function */
+			uleb(&sec, (uint64_t)d->type_index);
+		}
+		section(out, 2, &sec);
+		sec.len = 0;
+	}
+
 	/* function section: one entry per defined function, by its type index */
 	uleb(&sec, g_nfuncs);
 	for (int i = 0; i < g_nfuncs; i++) uleb(&sec, (uint64_t)g_funcs[i].type_index);
@@ -1499,7 +1785,7 @@ static void emit_module(Buf *out)
 	for (int i = 0; i < g_nfuncs; i++) {
 		size_t l = strlen(g_funcs[i].name);
 		uleb(&sec, l); bwrite(&sec, g_funcs[i].name, l);
-		bput(&sec, 0x00); uleb(&sec, (uint64_t)i);
+		bput(&sec, 0x00); uleb(&sec, (uint64_t)(i + ni));
 	}
 	section(out, 7, &sec);
 	sec.len = 0;
@@ -1508,7 +1794,7 @@ static void emit_module(Buf *out)
 	uleb(&sec, 1); uleb(&sec, 0);
 	bput(&sec, 0x41); sleb(&sec, 0); bput(&sec, 0x0b);
 	uleb(&sec, g_nfuncs);
-	for (int i = 0; i < g_nfuncs; i++) uleb(&sec, (uint64_t)i);
+	for (int i = 0; i < g_nfuncs; i++) uleb(&sec, (uint64_t)(i + ni));
 	section(out, 9, &sec);
 	sec.len = 0;
 
