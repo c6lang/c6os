@@ -85,8 +85,21 @@ guest root/tool 安装逻辑，不把 host shell 冒充 guest。
 真实 LLM 冒烟证据（`/tmp/guest-exec-live.log`）：
 agent 的 `bash` 工具调用走到 `[guest-exec] rc=0 out=15B`，界面输出
 `✓ Bash ... exit 0`，最终回答包含 `exact stdout: agent-guest-ok`。
-这说明工具执行链已通；但该次 `run-agent.mjs` 仍因最终回复提取过严而
-打印 `FAIL: no non-empty real LLM reply`，正在修，尚不能作为验收通过。
+这证明工具执行链已通；但首轮的 `run-agent.mjs` 仍因最终回复提取过严而
+打印 `FAIL: no non-empty real LLM reply`。该检测已修复（提交 `3eb993e`），
+并用真实 LLM 重跑通过：
+
+- 命令：`UYA_GUEST_EXEC_ROOT=/tmp/uya-guest-exec-root node
+  tools/wasm-host/run-agent.mjs build/wasm-load/c6os.wasm
+  build/wasm-probe/uya-full/agent-guest-exec.wasm -- --proxy "$UYA_AGENT_PROXY"
+  "Use the bash tool to run exactly: echo agent-guest-ok. Then report the exact stdout."`
+- 结果：`[guest-exec] rc=0 out=15B`，最终 `reply snippet` 含
+  `Exact stdout: agent-guest-ok`，`RUN_RC=0`，末尾
+  `PASS: wasm uya-agent hi`。日志保存在 `/tmp/r9a-final-live.log`。
+
+确定性 mock-LLM 测试尚未落地；上述真实 API 重跑是可重复的验收证据，
+但需要运行时注入 key。R9a 的下一步 R9b 是让 agent 在 guest 内驱动
+`git clone` + `make check-wasm-core`（host 只桥接 git，编译仍在 guest）。
 
 边界：这是 **host/guest bridge（V1-V3 档）**，不是真 fork/exec，也不是
 V4；默认 agent artifact 不含该补丁。
