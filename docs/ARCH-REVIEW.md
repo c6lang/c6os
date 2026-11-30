@@ -15932,3 +15932,38 @@ instance) 同样复位；只把 instance+28 置合法 0x3fcbbbd7 不复位但 TX
 ### §3120 第285轮最终状态
 **目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
 rc 槽初始化已修复并保留（门控），剩余需真实 TX-success 触发 rcGetSched 附着。
+
+### §3121-§3126 第286轮 sub-49：真实 TX-done 中断不可合成（决定性 BLOCKED）
+
+精确调用链反汇编（修正此前理解）：
+- `rcGetSched` 唯一直接调用点 `0x40383279` 不在 `lmacProcessTxSuccess
+  @0x40382a74` 内，而在 ROM 辅助 `0x4038320c`。
+- 真实入口：`ppTask index23 → lmacProcessTxComplete@0x403830e0（无参）
+  → hal_mac_get_txq_state(2) 读 0x60033cb0 低4位 → 检查
+  our_instances_ptr[0]+qidx*40+18==1 → hal_mac_get_txq_pmd 读
+  0x60034320-qidx*76 → status 半字节查跳转表 0x3fcb77b0，index0 才进
+  lmacProcessTxSuccess → rcGetSched 附着`。
+- rcGetSched 门控 `(instance[0]&0x2000008)==8` 写 trc+96→instance+28。
+- IDF 同机制（wdev_funcs_init 注册 rcGetSched 到 pp_wdev_funcs+16）。
+
+单变量实验（S3_S44+S3_S44_POST_COMP+S3_IC_SET_TRC+S3_S49）：
+投递 ppq=23 前合成"硬件 TX 完成"状态：`0x60033cac|=1`、
+`0x60034320=0`(status=0→TxSuccess)、`instance0+18=1`。
+真板：状态回读仍 **2**（bit0 未被硬件接受）、`rst:0xc`×18、
+Saved PC=0x4037a1e9(`_vec_default`)、`sched is null`=0、无 assoc/GOT_IP；
+GDB 硬件断点打在真实 lmacProcessTxSuccess 分支 `0x403830e1` 与
+`rcGetSched@0x4037fd68`，**120s 一次未命中**。
+
+⇒ 写 TXQ 状态/PMD 寄存器无法构造出库认可的 TX-done；rcGetSched 附着
+**只能由真实硬件 TX-done 中断驱动的状态迁移触发**——这需要完整 RTOS
+中断地基重构（sub-38/39 已证超作业边界），寄存器/消息合成均不可达。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38、`cone0=126 tx=9 rst:c=0`、git 干净。
+
+### §3127 第286轮最终状态（诚实收敛）
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+根因链完全闭合：AUTH 走真实发送路径、RC 槽已修复初始化（ic_set_trc）、
+ppTask 可稳定运行（sub-44）、但 rcGetSched 附着的最后一步**必须真实硬件
+TX-done 中断**——c6LOS 缺该中断的完整向量/上下文地基，需多周 RTOS 重构。
+所有软件单变量路径（寄存器合成、消息合成、泵、过滤器、PHY、双核、内核
+补丁）全部穷尽否证。这是需要独立立项的系统工程的明确结论。
