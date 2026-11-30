@@ -1,38 +1,46 @@
 #!/usr/bin/env node
 /*
- * R7 acceptance: the guest's own GNU make drives the full c6os wasm-core
- * chain inside wasm-linux, with the native host-spawn bridge disabled.
+ * R7 acceptance: the REAL guest `make check-wasm-core` inside wasm-linux.
  *
- *   guest make -f /Makefile.guest check-wasm-core-guest
- *     -> guest /bin/c6            five real c6os TUs -> genuine wasm32 LLVM IR
- *     -> guest /bin/wasm-ll-link  each .ll -> .wasm
- *     -> guest /bin/wasm-merge    five modules -> build/wasm-core/c6os.wasm
- *     -> guest /bin/wasm-validate structural validation of that exact artifact
+ * R6 proved the chain by calling guest c6 / wasm-ll-link / wasm-merge /
+ * wasm-validate directly from the harness.  R7 must prove the same chain is
+ * driven by a guest GNU make whose recipes are executed by a guest shell, all
+ * with the native host-spawn bridge explicitly disabled.
  *
- * The host does two things only:
- *   1. build phase: cross-compile the guest tool images (c6 via build-c6.sh if
- *      absent, plus wasm-ll-link / wasm-merge / wasm-validate) with the native
- *      wasm32 sysroot — the same recipe as the existing check-wasm-validate /
- *      check-wasm-merge scripts;
- *   2. final oracle: instantiate the guest-produced c6os.wasm to CONFIRM its
- *      exported behavior.  It never generates or repairs the artifact.
+ * Every guest phase runs as a wasm32-linux process under linux-host.mjs with
+ * `hostExec: { enabled: false }`; only the native BUILD phase below (which
+ * produces the wasm images the guest then executes) uses host clang/wasm-ld/
+ * wasm-opt.  That build phase is not part of the proof.
  *
- * Every guest phase runs through tools/wasm-linux/linux-host.mjs with
- * hostExec: { enabled: false }.  During that child process the host PATH holds
- * only shims that log and fail, so any native clang / wasm-ld / make / c6
- * spawn on the guest path is caught and reported.
+ * Guest process tree driven by this file:
  *
- * Stages in diagnostics:
- *   preflight, build-guest-tools, make-recipe, c6, ll-link, merge, validate,
- *   oracle, harness
+ *   /bin/make.wasm  check-wasm-core                 (GNU make 4.4.1, Asyncify)
+ *     -> /bin/sh  -c 'mkdir -p build/wasm-core/...'(BusyBox ash, Asyncify)
+ *     -> /bin/sh  -c '/bin/c6.wasm --emit-llvm ...'(per-TU .ll in build/wasm-core)
+ *     -> /bin/sh  -c 'for f in ...; /bin/wasm-ll-link.wasm ...'
+ *     -> /bin/wasm-merge.wasm  <5 .ll.wasm> -o build/wasm-core/c6os.wasm
+ *     -> /bin/wasm-validate.wasm  build/wasm-core/c6os.wasm
+ *                                  -> exact stdout `PASS: wasm-validate: c6os`
  *
- * Exit codes: 0 = PASS (exact last stdout line
- *                  `PASS: guest make check-wasm-core inside wasm-linux`),
- *             1 = FAIL at stage <stage> (an available stage actually failed),
- *             3 = BLOCKED at stage <stage> (missing capability / artifact).
- * No stage is skipped and no partial run is reported as PASS.
+ * The Makefile is the repository Makefile copied into the guest root:
+ * WASM_GUEST=1 selects the guest recipes.  In that mode the .ll rule calls
+ * WASM_C6=/bin/c6.wasm without the native `$@.log` redirection (under
+ * linux-host.mjs that redirect silences every later recipe, including the
+ * validator's PASS line), the per-TU ll-link loop and the merger use the guest
+ * images, and check-wasm-core ends with the guest validator.  No
+ * clang/wasm-ld/node appears in any guest recipe.
+ *
+ * After make returns, the host oracle ONLY instantiates the artifact the guest
+ * produced and confirms its exported behavior; it never builds or repairs it.
+ *
+ * Exit codes: 0 = every stage passed (exact PASS line below),
+ *             1 = an available stage actually failed (FAIL at stage <name>),
+ *             3 = BLOCKED at stage build-guest-tools (missing native build
+ *                 prerequisites; nothing is skipped or faked).
+ *
+ * Success ends with exactly:
+ *   PASS: guest make check-wasm-core inside wasm-linux
  */
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,41 +49,61 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../..');
-const TOOLS_DIR = path.join(REPO_ROOT, 'tools/wasm-c6-compat');
-const BUILD_ROOT = path.resolve(process.env.WASM_C6_BUILD_DIR || '/tmp/build/wasm-c6');
-const C6_WASM = path.join(BUILD_ROOT, 'c6.wasm');
-const LINK_C = path.join(TOOLS_DIR, 'wasm-ll-link.c');
-const LINK_WASM = path.join(BUILD_ROOT, 'wasm-ll-link.wasm');
-const MERGE_C = path.join(TOOLS_DIR, 'wasm-merge.c');
-const MERGE_WASM = path.join(BUILD_ROOT, 'wasm-merge.wasm');
-const VALIDATE_C = path.join(TOOLS_DIR, 'wasm-validate.c');
-const VALIDATE_WASM = path.join(BUILD_ROOT, 'wasm-validate.wasm');
-const BUILD_C6_SH = path.join(TOOLS_DIR, 'build-c6.sh');
-const TEMPLATE = path.join(HERE, 'Makefile.guest');
+const C6_TOOLS = path.join(REPO_ROOT, 'tools/wasm-c6-compat');
 const HOST_JS = path.join(REPO_ROOT, 'tools/wasm-linux/linux-host.mjs');
+const ASYNCIFY_JS = path.join(REPO_ROOT, 'tools/wasm-linux/asyncify.mjs');
+const FORKSHIM_C = path.join(REPO_ROOT, 'tools/wasm-linux/forkshim.c');
+const BUILD_C6_SH = path.join(C6_TOOLS, 'build-c6.sh');
+const BUILD_BUSYBOX_SH = path.join(REPO_ROOT, 'tools/wasm-linux/build-busybox.sh');
+const MAKE_RECIPE_CHECK = path.join(REPO_ROOT, 'tools/wasm-linux/check-make-recipe.mjs');
+const MAKE_FILE = path.join(REPO_ROOT, 'Makefile');
+
+const C6_BUILD = path.resolve(process.env.WASM_C6_BUILD_DIR || '/tmp/build/wasm-c6');
 const LINUX_BUILD = path.resolve(
 	process.env.WASM_LINUX_BUILD_DIR || path.join(REPO_ROOT, 'build/wasm-linux')
 );
-const BUSYBOX_WASM = path.join(LINUX_BUILD, 'busybox.wasm');
-const MAKE_WASM = path.join(LINUX_BUILD, 'make-recipe-async.wasm');
 const SYSROOT = path.join(LINUX_BUILD, 'sysroot');
-const REPO_MAKEFILE = path.join(REPO_ROOT, 'Makefile');
+
+const C6_WASM = path.join(C6_BUILD, 'c6.wasm');
+const LINK_C = path.join(C6_TOOLS, 'wasm-ll-link.c');
+const LINK_WASM = path.join(C6_BUILD, 'wasm-ll-link.wasm');
+const MERGE_C = path.join(C6_TOOLS, 'wasm-merge.c');
+const MERGE_WASM = path.join(C6_BUILD, 'wasm-merge.wasm');
+const VALIDATE_C = path.join(C6_TOOLS, 'wasm-validate.c');
+const VALIDATE_WASM = path.join(C6_BUILD, 'wasm-validate.wasm');
+
+const MAKE_WASM = path.join(LINUX_BUILD, 'make-recipe-async.wasm');
+const BUSYBOX_WASM = path.join(LINUX_BUILD, 'busybox.wasm');
+const BUSYBOX_SRC = path.join(LINUX_BUILD, 'busybox-src');
+const BUSYBOX_COMPAT_O = path.join(LINUX_BUILD, 'busybox-build/wasm-compat.o');
+const SH_WASM = path.join(LINUX_BUILD, 'sh-async.wasm');
+const SH_LINKED = path.join(LINUX_BUILD, 'sh-fork-linked.wasm');
+
 const CLANG = process.env.MUSL_CC || 'clang';
-const HOST_EXEC = Object.freeze({ enabled: false }); // explicit: no spawn bridge
-const IR_FLAGS = ['--target=wasm32-unknown-unknown', '-nostdlib',
-	'-Iinclude', '-Iabi/wasm-linux', '-Iport/wasm', '--emit-llvm'];
-const SOURCE_DIRS = ['include', 'abi/wasm-linux', 'port/wasm', 'tests/wasm', 'kernel'];
 const GUEST_ENV = Object.freeze({
 	HOME: '/home', TMPDIR: '/tmp', TZ: 'UTC', LANG: 'C', LC_ALL: 'C',
-	PATH: '/bin:/usr/bin',
+	PATH: '/bin',
+	/* Select the guest recipes in the repository Makefile; every tool is a
+	 * guest executable inside the exported wasm-linux root. */
+	WASM_GUEST: '1',
+	WASM_C6: '/bin/c6.wasm',
+	WASM_LL_LINK: '/bin/wasm-ll-link.wasm',
+	WASM_MERGE: '/bin/wasm-merge.wasm',
+	WASM_VALIDATE: '/bin/wasm-validate.wasm',
 });
-const GUEST_TOOL_BINARIES = ['/bin/c6', '/bin/wasm-ll-link', '/bin/wasm-merge',
-	'/bin/wasm-validate'];
+const HOST_TOOL_IMPORTS = ['linux.syscall', 'linux.get_thread_area'];
+const ASYNC_IMPORTS = ['linux.syscall', 'linux.fork', 'linux.get_thread_area'];
+const ASYNC_EXPORTS = [
+	'__stack_pointer:global', 'asyncify_get_state:function',
+	'asyncify_start_unwind:function', 'asyncify_stop_unwind:function',
+	'asyncify_start_rewind:function', 'asyncify_stop_rewind:function',
+];
 const NATIVE_TOOLS = ['clang', 'clang-19', 'clang-21', 'cc', 'gcc', 'g++',
 	'wasm-ld', 'ld.lld', 'llvm-nm', 'llvm-as', 'llvm-objcopy', 'wasm-opt',
-	'make', 'gmake', 'c6', 'node', 'nodejs', 'sh', 'bash'];
-const FORBIDDEN_RECIPE = /\b(clang|clang-[0-9]+|cc|gcc|g\+\+|wasm-ld|ld\.lld|llvm-[a-z0-9-]+|node|nodejs|bash|make|gmake)\b/i;
+	'make', 'gmake', 'c6', 'node', 'nodejs', 'bash'];
 const WASM_MAGIC = '0061736d01000000';
+const GUEST_BUILD = 'build/wasm-core';
+/* The five real c6os translation units, in Makefile WASM_SRCS order. */
 const TUS = [
 	{ src: 'kernel/tick.c6', slug: 'tick' },
 	{ src: 'port/wasm/port_wasm.c6', slug: 'port_wasm' },
@@ -91,25 +119,23 @@ const REQUIRED_EXPORTS = [
 
 let tempRoot = '';
 
-function cleanup() {
-	if (tempRoot) {
-		fs.rmSync(tempRoot, { recursive: true, force: true });
-		tempRoot = '';
-	}
-}
+/* ---- reporting --------------------------------------------------------- */
 
 function note(msg) {
 	console.error(`check-guest-make-core: ${msg}`);
 }
 
-function rel(p) {
-	return path.relative(REPO_ROOT, p) || '.';
-}
-
-function blocked(stage, reason) {
-	console.error(`BLOCKED at stage ${stage}: ${reason}`);
-	cleanup();
-	process.exit(3);
+function cleanup() {
+	if (tempRoot) {
+		if (process.env.WASM_GUEST_KEEP === '1') {
+			console.error(`check-guest-make-core: kept guest root ${tempRoot} ` +
+				'(WASM_GUEST_KEEP=1)');
+			tempRoot = '';
+			return;
+		}
+		fs.rmSync(tempRoot, { recursive: true, force: true });
+		tempRoot = '';
+	}
 }
 
 function fail(stage, msg) {
@@ -118,14 +144,89 @@ function fail(stage, msg) {
 	process.exit(1);
 }
 
+function blocked(stage, reason) {
+	console.error(`BLOCKED at stage ${stage}: ${reason}`);
+	cleanup();
+	process.exit(3);
+}
+
+function rel(p) {
+	return path.relative(REPO_ROOT, p) || '.';
+}
+
 function show(label, r) {
 	const err = (r.stderr || '').split('\n').filter(Boolean).slice(-6).join(' | ');
 	note(`${label} -> rc=${r.status ?? 'signal'}, ` +
-		`stdout=${JSON.stringify((r.stdout || '').slice(0, 300))}, ` +
-		`stderr=${JSON.stringify(err.slice(0, 900))}`);
+		`stdout=${JSON.stringify((r.stdout || '').slice(0, 500))}` +
+		`, stderr=${JSON.stringify(err.slice(0, 800))}`);
 }
 
-/* ---- native build phase: guest tool images only ------------------------ */
+/* ---- guest artifact naming -------------------------------------------- */
+
+function llRel(tu) {
+	return `${GUEST_BUILD}/${tu.src.replace(/\.c6$/, '.ll')}`;
+}
+
+function llWasmRel(tu) {
+	return `${llRel(tu)}.wasm`;
+}
+
+/* Guest-relative path -> host path inside the exported guest root. */
+function hostPathOf(root, guestRel) {
+	return path.join(root, ...guestRel.replace(/^\/+/, '').split('/'));
+}
+
+function moduleInfo(file) {
+	const m = new WebAssembly.Module(fs.readFileSync(file));
+	return {
+		imports: WebAssembly.Module.imports(m).map((i) => `${i.module}.${i.name}`),
+		exports: WebAssembly.Module.exports(m).map((e) => `${e.name}:${e.kind}`),
+	};
+}
+
+function isWasmModule(file) {
+	if (!fs.existsSync(file)) return false;
+	const bytes = fs.readFileSync(file);
+	return bytes.length >= 8 && bytes.subarray(0, 8).toString('hex') === WASM_MAGIC;
+}
+
+function requireGuestTool(file, label, { async = false } = {}) {
+	if (!fs.existsSync(file)) {
+		blocked('build-guest-tools', `${label} missing at ${rel(file)}`);
+	}
+	if (!WebAssembly.validate(fs.readFileSync(file))) {
+		fail('build-guest-tools', `${rel(file)} is not a valid wasm module`);
+	}
+	const info = moduleInfo(file);
+	const allowed = async ? ASYNC_IMPORTS : HOST_TOOL_IMPORTS;
+	for (const imp of info.imports) {
+		if (!allowed.includes(imp)) {
+			fail('build-guest-tools', `${label} has unexpected import ${imp}`);
+		}
+	}
+	if (!info.exports.includes('_start:function')) {
+		fail('build-guest-tools', `${label} does not export _start (${rel(file)})`);
+	}
+	if (async) {
+		if (!info.imports.includes('linux.fork')) {
+			fail('build-guest-tools', `${label} is not fork-capable (no linux.fork import)`);
+		}
+		for (const ex of ASYNC_EXPORTS) {
+			if (!info.exports.includes(ex)) {
+				fail('build-guest-tools', `${label} lacks Asyncify export ${ex}`);
+			}
+		}
+	}
+	return info;
+}
+
+/* ---- native build phase (never part of the guest proof) ---------------- */
+
+function runNative(cmd, args, opts = {}) {
+	const r = spawnSync(cmd, args, { encoding: 'utf8', cwd: REPO_ROOT, ...opts });
+	if (r.error) blocked('build-guest-tools', `cannot run ${cmd}: ${r.error.message}`);
+	return r;
+}
 
 function resolveWasmLd() {
 	if (process.env.MUSL_LD) return process.env.MUSL_LD;
@@ -138,43 +239,41 @@ function resolveWasmLd() {
 
 function findBuiltins() {
 	if (process.env.WASM_LINUX_COMPILER_RT) return process.env.WASM_LINUX_COMPILER_RT;
-	const roots = [];
-	const resdir = spawnSync(CLANG, ['--print-resource-dir'], { encoding: 'utf8' });
-	if ((resdir.stdout || '').trim()) roots.push((resdir.stdout || '').trim());
-	roots.push(process.env.WASI_SDK_PATH,
-		path.join(REPO_ROOT, 'build/wasm-alpine/toolchain/wasi-sdk'),
-		'/tmp/wasm-alpine/wasi-sdk-29', '/usr/lib/llvm-19');
-	const dirs = [];
-	for (const root of roots.filter(Boolean)) {
-		dirs.push(path.join(root, 'lib/wasm32-unknown-unknown'));
-		dirs.push(path.join(root, 'lib/wasm32-unknown-wasip1'));
-		try {
-			for (const d of fs.readdirSync(path.join(root, 'lib/clang'), { withFileTypes: true })) {
-				if (!d.isDirectory()) continue;
-				dirs.push(path.join(root, 'lib/clang', d.name, 'lib/wasm32-unknown-wasip1'));
-				dirs.push(path.join(root, 'lib/clang', d.name, 'lib/wasm32-unknown-unknown'));
+	const roots = ['/tmp/wasm-alpine/wasi-sdk-29/lib/clang',
+		path.join(REPO_ROOT, 'build/wasm-alpine/toolchain/wasi-sdk/lib/clang')];
+	for (const root of roots) {
+		if (!fs.existsSync(root)) continue;
+		for (const v of fs.readdirSync(root).sort()) {
+			const lib = path.join(root, v, 'lib');
+			if (!fs.existsSync(lib)) continue;
+			for (const t of fs.readdirSync(lib).sort()) {
+				const hit = path.join(lib, t, 'libclang_rt.builtins.a');
+				if (fs.existsSync(hit)) return hit;
 			}
-		} catch { /* optional */ }
-	}
-	for (const dir of dirs) {
-		if (!fs.existsSync(dir)) continue;
-		const hit = fs.readdirSync(dir).find((f) => /^libclang_rt\.builtins.*\.a$/.test(f));
-		if (hit) return path.join(dir, hit);
+		}
 	}
 	return '';
 }
 
-function buildGuestTool(src, out, label) {
-	if (fs.existsSync(out)) return;
+function requireSysroot() {
 	if (!fs.existsSync(path.join(SYSROOT, 'lib/libc.a')) ||
 	    !fs.existsSync(path.join(SYSROOT, 'lib/crt1.o'))) {
 		blocked('build-guest-tools',
-			`${label} missing and no musl wasm32 sysroot at ${rel(SYSROOT)}`);
+			`no musl wasm32 sysroot at ${rel(SYSROOT)}; run build-musl.sh first`);
 	}
+}
+
+/* Same cross-compile recipe as check-wasm-validate.mjs / check-guest-wasm-core.mjs. */
+function buildGuestTool(src, out, label) {
+	if (fs.existsSync(out)) {
+		note(`reusing ${rel(out)} (${fs.statSync(out).size} bytes)`);
+		return;
+	}
+	requireSysroot();
 	const builtins = findBuiltins();
 	if (!builtins) {
-		blocked('build-guest-tools',
-			`${label} missing and no wasm32 compiler-rt (set WASM_LINUX_COMPILER_RT)`);
+		blocked('build-guest-tools', 'no wasm32 compiler-rt builtins ' +
+			'(set WASM_LINUX_COMPILER_RT)');
 	}
 	const args = ['--target=wasm32', '-matomics', '-mbulk-memory', '-O2',
 		`--sysroot=${SYSROOT}`, `-fuse-ld=${resolveWasmLd()}`, '-nostdlib', '-static',
@@ -182,7 +281,7 @@ function buildGuestTool(src, out, label) {
 		'-Wl,--stack-first', '-Wl,-z,stack-size=1048576',
 		path.join(SYSROOT, 'lib/crt1.o'), src, builtins,
 		`-L${path.join(SYSROOT, 'lib')}`, '-lc', '-o', out];
-	const r = spawnSync(CLANG, args, { encoding: 'utf8', cwd: REPO_ROOT });
+	const r = runNative(CLANG, args);
 	note(`cross-compile ${label} -> rc=${r.status ?? 'signal'}`);
 	if (r.status !== 0 || r.error || !fs.existsSync(out)) {
 		blocked('build-guest-tools', `${label} cross-compile failed: ` +
@@ -190,116 +289,118 @@ function buildGuestTool(src, out, label) {
 	}
 }
 
-function ensureGuestTools() {
+function ensureC6() {
 	if (fs.existsSync(C6_WASM)) {
-		note(`guest c6 image: ${rel(C6_WASM)} (${fs.statSync(C6_WASM).size} bytes)`);
-	} else {
-		note(`guest c6 image missing; running tools/wasm-c6-compat/build-c6.sh ` +
-			'(native guest-tool build phase)');
-		const r = spawnSync('bash', [BUILD_C6_SH], {
-			cwd: REPO_ROOT, encoding: 'utf8', env: process.env, timeout: 600000,
-			maxBuffer: 64 * 1024 * 1024,
+		note(`reusing ${rel(C6_WASM)} (${fs.statSync(C6_WASM).size} bytes)`);
+		return;
+	}
+	note(`building guest c6 via ${rel(BUILD_C6_SH)} (native build phase)`);
+	const r = runNative('bash', [BUILD_C6_SH], {
+		stdio: 'inherit', timeout: 600000, maxBuffer: 64 * 1024 * 1024,
+	});
+	if (r.status !== 0 || !fs.existsSync(C6_WASM)) {
+		blocked('build-guest-tools', `build-c6.sh exited ${r.status ?? 'signal'}`);
+	}
+}
+
+function ensureMake() {
+	if (fs.existsSync(MAKE_WASM)) {
+		note(`reusing ${rel(MAKE_WASM)} (${fs.statSync(MAKE_WASM).size} bytes)`);
+		return;
+	}
+	note('building Asyncify make via tools/wasm-linux/check-make-recipe.mjs ' +
+		'(native build phase)');
+	const r = runNative(process.execPath, [MAKE_RECIPE_CHECK], {
+		stdio: 'inherit', timeout: 600000, maxBuffer: 64 * 1024 * 1024,
+	});
+	if (r.status !== 0 || !fs.existsSync(MAKE_WASM)) {
+		blocked('build-guest-tools', `cannot build ${rel(MAKE_WASM)} ` +
+			`(check-make-recipe.mjs exited ${r.status ?? 'signal'})`);
+	}
+}
+
+function objectFiles(dir) {
+	const out = [];
+	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+		if (entry.name === 'scripts') continue; // host kconfig objects
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) out.push(...objectFiles(full));
+		else if (entry.name.endsWith('.o')) out.push(full);
+	}
+	return out.sort();
+}
+
+/*
+ * Relink BusyBox with the strong fork/vfork from forkshim.c (imports the async
+ * `linux.fork`) and run the Asyncify pass, exactly like check-v4.mjs's
+ * ensureAsyncSh().  The plain busybox.wasm has honest ENOSYS stubs instead and
+ * therefore cannot run external recipe commands from ash.
+ */
+function ensureAsyncSh() {
+	if (fs.existsSync(SH_WASM)) {
+		const info = moduleInfo(SH_WASM);
+		if (info.imports.includes('linux.fork') &&
+		    info.exports.includes('asyncify_get_state:function') &&
+		    info.exports.includes('_start:function')) {
+			note(`reusing ${rel(SH_WASM)} (${fs.statSync(SH_WASM).size} bytes)`);
+			return;
+		}
+		note(`${rel(SH_WASM)} is not an Asyncify fork-capable sh; rebuilding`);
+	}
+	requireSysroot();
+	if (!fs.existsSync(BUSYBOX_WASM) || !fs.existsSync(BUSYBOX_SRC) ||
+	    !fs.existsSync(BUSYBOX_COMPAT_O)) {
+		note('BusyBox build tree missing; running build-busybox.sh (native build phase)');
+		const r = runNative('bash', [BUILD_BUSYBOX_SH], {
+			stdio: 'inherit', timeout: 900000, maxBuffer: 64 * 1024 * 1024,
+			env: { ...process.env, WASM_LINUX_BUSYBOX_FORCE: '1' },
 		});
-		show('build-c6.sh', { status: r.status, stdout: r.stdout, stderr: r.stderr });
-		if (r.error || r.status !== 0 || !fs.existsSync(C6_WASM)) {
-			blocked('build-guest-tools', `cannot build guest c6 image: ` +
-				(r.error?.message || r.stderr || '').slice(-400).replace(/\n/g, ' | '));
+		if (r.status !== 0 || !fs.existsSync(BUSYBOX_WASM)) {
+			blocked('build-guest-tools',
+				`build-busybox.sh exited ${r.status ?? 'signal'}`);
 		}
 	}
-	buildGuestTool(LINK_C, LINK_WASM, 'wasm-ll-link.wasm');
-	buildGuestTool(MERGE_C, MERGE_WASM, 'wasm-merge.wasm');
-	buildGuestTool(VALIDATE_C, VALIDATE_WASM, 'wasm-validate.wasm');
+	const objects = objectFiles(BUSYBOX_SRC);
+	if (!objects.length) {
+		blocked('build-guest-tools', `no BusyBox objects under ${rel(BUSYBOX_SRC)}`);
+	}
+	const builtins = findBuiltins();
+	if (!builtins) {
+		blocked('build-guest-tools', 'no wasm32 compiler-rt builtins ' +
+			'(set WASM_LINUX_COMPILER_RT)');
+	}
+	const commons = ['--target=wasm32', '-matomics', '-mbulk-memory',
+		`--sysroot=${SYSROOT}`, '-O2'];
+	const shimO = path.join(LINUX_BUILD, 'sh-forkshim.o');
+	let r = runNative(CLANG, [...commons, '-c', FORKSHIM_C, '-o', shimO]);
+	if (r.status !== 0) {
+		blocked('build-guest-tools',
+			`forkshim compile failed: ${(r.stderr || '').slice(-400)}`);
+	}
+	r = runNative(CLANG, [...commons, `-fuse-ld=${resolveWasmLd()}`, '-nostdlib',
+		'-static', '-Wl,--no-entry', '-Wl,--export=_start',
+		'-Wl,--export=__heap_base', '-Wl,--export=__stack_pointer',
+		'-Wl,--stack-first', '-Wl,-z,stack-size=1048576',
+		path.join(SYSROOT, 'lib/crt1.o'), BUSYBOX_COMPAT_O, shimO, ...objects,
+		path.join(BUSYBOX_SRC, 'libbb/lib.a'), builtins,
+		`-L${path.join(SYSROOT, 'lib')}`, '-lc', '-o', SH_LINKED]);
+	if (r.status !== 0) {
+		blocked('build-guest-tools',
+			`async ash relink failed: ${(r.stderr || '').slice(-400)}`);
+	}
+	r = runNative(process.execPath, [ASYNCIFY_JS, SH_LINKED, SH_WASM,
+		'--pass-arg=asyncify-imports@linux.fork,linux.syscall'], { stdio: 'inherit' });
+	if (r.status !== 0 || !fs.existsSync(SH_WASM)) {
+		blocked('build-guest-tools', `asyncify of ash exited ${r.status ?? 'signal'}`);
+	}
+	note(`built ${rel(SH_WASM)} (${fs.statSync(SH_WASM).size} bytes)`);
 }
 
-function requireGuestModule(file, label, stage = 'build-guest-tools') {
-	if (!fs.existsSync(file)) {
-		blocked(stage, `missing guest module ${rel(file)} (${label})`);
-	}
-	const bytes = fs.readFileSync(file);
-	if (!WebAssembly.validate(bytes)) {
-		fail(stage, `${rel(file)} (${label}) is not a valid wasm module`);
-	}
-	const mod = new WebAssembly.Module(bytes);
-	for (const imp of WebAssembly.Module.imports(mod)) {
-		if (!['linux.syscall', 'linux.get_thread_area'].includes(`${imp.module}.${imp.name}`)) {
-			fail(stage,
-				`unexpected import ${imp.module}.${imp.name} in ${rel(file)} (${label})`);
-		}
-	}
-}
+/* ---- guest execution ---------------------------------------------------- */
 
-function requireGuestMake(file) {
-	if (!fs.existsSync(file)) {
-		blocked('make-recipe',
-			`guest make image missing at ${rel(file)} (run tools/wasm-linux/check-make-recipe.mjs)`);
-	}
-	let mod;
-	try {
-		mod = new WebAssembly.Module(fs.readFileSync(file));
-	} catch (err) {
-		blocked('make-recipe', `${rel(file)} is not a valid wasm module: ${err.message}`);
-	}
-	const imports = WebAssembly.Module.imports(mod).map((i) => `${i.module}.${i.name}`);
-	for (const want of ['linux.fork', 'linux.syscall', 'linux.get_thread_area']) {
-		if (!imports.includes(want)) blocked('make-recipe', `${rel(file)} lacks import ${want}`);
-	}
-	const exports = WebAssembly.Module.exports(mod).map((e) => `${e.name}:${e.kind}`);
-	for (const want of ['__stack_pointer:global', 'asyncify_get_state:function']) {
-		if (!exports.includes(want)) blocked('make-recipe', `${rel(file)} lacks export ${want}`);
-	}
-}
-
-function requireGuestSh(file) {
-	if (!fs.existsSync(file)) {
-		blocked('preflight',
-			`guest /bin/sh image missing at ${rel(file)} (run tools/wasm-linux/build-busybox.sh)`);
-	}
-	const bytes = fs.readFileSync(file);
-	if (!WebAssembly.validate(bytes)) {
-		blocked('preflight', `${rel(file)} is not a valid wasm module`);
-	}
-	requireGuestModule(file, 'guest /bin/sh', 'preflight');
-}
-
-/* ---- guest Makefile template guards ----------------------------------- */
-
-function checkGuestTemplate(text) {
-	if (!/^check-wasm-core-guest:/m.test(text)) {
-		blocked('preflight', 'Makefile.guest has no check-wasm-core-guest target');
-	}
-	if (!/^WASM_BUILD\s*:=\s*build\/wasm-core\s*$/m.test(text)) {
-		blocked('preflight', 'Makefile.guest does not build into build/wasm-core');
-	}
-	if (!/c6os\.wasm/.test(text)) {
-		blocked('preflight', 'Makefile.guest never names c6os.wasm');
-	}
-	const recipes = text.split('\n').filter((line) => line.startsWith('\t'));
-	const seen = new Set();
-	for (const line of recipes) {
-		const cmd = line.replace(/^\t+/, '').replace(/^@/, '').trim();
-		if (!cmd || cmd.startsWith('#')) continue;
-		const first = cmd.split(/\s+/)[0];
-		if (!GUEST_TOOL_BINARIES.includes(first)) {
-			blocked('preflight',
-				`Makefile.guest recipe invokes "${first}", not one of ` +
-				GUEST_TOOL_BINARIES.join(', '));
-		}
-		const bad = FORBIDDEN_RECIPE.exec(cmd);
-		if (bad) {
-			blocked('preflight',
-				`Makefile.guest recipe mentions native tool "${bad[0]}": ${cmd}`);
-		}
-		seen.add(first);
-	}
-	for (const tool of GUEST_TOOL_BINARIES) {
-		if (!seen.has(tool)) {
-			blocked('preflight', `Makefile.guest never executes guest ${tool}`);
-		}
-	}
-}
-
-/* ---- throwaway guest root --------------------------------------------- */
-
+/* Shims make any native compiler/linker/make spawn fail loudly, and the
+ * spawned linux-host.mjs process gets this restricted PATH as process env, so
+ * a buggy host-side spawn is caught instead of silently succeeding. */
 function makeRestrictedEnv(root) {
 	const bin = path.join(root, 'no-native-tools');
 	fs.mkdirSync(bin, { recursive: true });
@@ -312,49 +413,13 @@ function makeRestrictedEnv(root) {
 	return { env: { ...process.env, PATH: bin }, log };
 }
 
-function guestPath(root, relPath) {
-	return path.join(root, relPath);
-}
-
-function prepareGuestRoot() {
-	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'guest-make-core-'));
-	for (const dir of ['bin', 'usr/bin', 'home', 'tmp', 'dev'])
-		fs.mkdirSync(path.join(root, dir), { recursive: true });
-	fs.writeFileSync(path.join(root, 'dev/null'), '');
-	for (const dir of SOURCE_DIRS) {
-		fs.cpSync(path.join(REPO_ROOT, dir), path.join(root, dir), { recursive: true });
-	}
-	fs.copyFileSync(TEMPLATE, path.join(root, 'Makefile.guest'));
-	const installs = [
-		['bin/sh', BUSYBOX_WASM],
-		['bin/make', MAKE_WASM],
-		['bin/c6', C6_WASM],
-		['bin/wasm-ll-link', LINK_WASM],
-		['bin/wasm-merge', MERGE_WASM],
-		['bin/wasm-validate', VALIDATE_WASM],
-	];
-	for (const [relPath, src] of installs) {
-		fs.copyFileSync(src, guestPath(root, relPath));
-		fs.chmodSync(guestPath(root, relPath), 0o755); // guest PATH lookup needs X_OK
-	}
-	/* Directories are harness-provided environment, so the guest Makefile
-	 * recipes only ever invoke the four chain tools. */
-	for (const tu of TUS) {
-		const ll = `build/wasm-core/${tu.src.replace(/\.c6$/, '.ll')}`;
-		fs.mkdirSync(path.dirname(guestPath(root, ll)), { recursive: true });
-	}
-	return root;
-}
-
-/* Every guest phase is a real wasm32-linux process with hostExec disabled. */
-function runGuestMake(root, env) {
-	const args = ['-f', '/Makefile.guest', 'check-wasm-core-guest'];
+function guestRun(wasm, root, args, hostEnv) {
 	const script = `
 import { runWasm } from ${JSON.stringify(HOST_JS)};
-const code = runWasm(${JSON.stringify(guestPath(root, 'bin/make'))}, {
+const code = runWasm(${JSON.stringify(wasm)}, {
   root: ${JSON.stringify(root)},
   cwd: '/',
-  argv: ['make', ...${JSON.stringify(args)}],
+  argv: ${JSON.stringify(args)},
   env: ${JSON.stringify(GUEST_ENV)},
   hostExec: { enabled: false },
   verbose: false,
@@ -362,16 +427,14 @@ const code = runWasm(${JSON.stringify(guestPath(root, 'bin/make'))}, {
 process.exit(code);
 `;
 	const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
-		cwd: REPO_ROOT, encoding: 'utf8', env, timeout: 240000,
-		maxBuffer: 64 * 1024 * 1024,
+		cwd: REPO_ROOT, encoding: 'utf8', env: hostEnv,
+		timeout: 600000, maxBuffer: 64 * 1024 * 1024,
 	});
-	if (r.error) {
-		fail('make-recipe', `cannot run guest make under linux-host.mjs: ${r.error.message}`);
-	}
+	if (r.error) fail('guest-make', `cannot launch linux-host.mjs: ${r.error.message}`);
 	return { status: r.status ?? 1, stdout: r.stdout || '', stderr: r.stderr || '' };
 }
 
-/* ---- artifact inspection ---------------------------------------------- */
+/* ---- checks ------------------------------------------------------------- */
 
 function genuineIR(ir) {
 	return ir.length > 200 &&
@@ -380,73 +443,46 @@ function genuineIR(ir) {
 		/^define .+ @/m.test(ir);
 }
 
-function inspectArtifacts(root) {
-	const state = {
-		missingLl: [], badLl: [], missingWasm: [], badWasm: [],
-		merged: guestPath(root, 'build/wasm-core/c6os.wasm'), mergedBytes: null,
-	};
-	for (const tu of TUS) {
-		const llRel = `build/wasm-core/${tu.src.replace(/\.c6$/, '.ll')}`;
-		const wasmRel = `build/wasm-core/${tu.src.replace(/\.c6$/, '.wasm')}`;
-		const ll = guestPath(root, llRel);
-		const wasm = guestPath(root, wasmRel);
-		if (!fs.existsSync(ll)) state.missingLl.push(llRel);
-		else if (!genuineIR(fs.readFileSync(ll, 'utf8'))) state.badLl.push(llRel);
-		if (!fs.existsSync(wasm)) {
-			state.missingWasm.push(wasmRel);
-			continue;
-		}
-		const bytes = fs.readFileSync(wasm);
-		const magicOk = bytes.length >= 8 &&
-			bytes.subarray(0, 8).toString('hex') === WASM_MAGIC;
-		let valid = false;
-		try { valid = magicOk && WebAssembly.validate(bytes); } catch { valid = false; }
-		if (!valid) state.badWasm.push(wasmRel);
+/* Classify a guest-make failure by the artifacts that were actually produced. */
+function classifyFailure(root, out) {
+	const lls = TUS.map((tu) => hostPathOf(root, llRel(tu)));
+	const logs = TUS.map((tu) => `${hostPathOf(root, llRel(tu))}.log`);
+	const lws = TUS.map((tu) => hostPathOf(root, llWasmRel(tu)));
+	const merged = hostPathOf(root, `${GUEST_BUILD}/c6os.wasm`);
+	const anyStarted = [...lls, ...logs, ...lws, merged].some((f) => fs.existsSync(f));
+	if (!anyStarted) {
+		return ['guest-make',
+			`make check-wasm-core exited ${out.status} before running any recipe; ` +
+			`stdout=${JSON.stringify(out.stdout.slice(-600))} ` +
+			`stderr=${JSON.stringify(out.stderr.slice(-800))}`];
 	}
-	if (fs.existsSync(state.merged)) state.mergedBytes = fs.readFileSync(state.merged);
-	return state;
+	const badLl = TUS.filter((_, i) => !fs.existsSync(lls[i]) ||
+		!genuineIR(fs.readFileSync(lls[i], 'utf8')));
+	if (badLl.length) {
+		const detail = badLl.map((tu) => {
+			const log = fs.existsSync(`${hostPathOf(root, llRel(tu))}.log`)
+				? fs.readFileSync(`${hostPathOf(root, llRel(tu))}.log`, 'utf8').slice(-400)
+				: '(no c6 log)';
+			return `${tu.src}: ${log.replace(/\n/g, ' | ')}`;
+		}).join('; ');
+		return ['c6', `guest c6 did not produce genuine wasm32 IR for ` +
+			`${badLl.map((tu) => tu.src).join(', ')}; ${detail}`];
+	}
+	const badLw = TUS.filter((_, i) => !isWasmModule(lws[i]));
+	if (badLw.length) {
+		return ['ll-link', `guest wasm-ll-link.wasm did not produce ` +
+			`${badLw.map((tu) => llWasmRel(tu)).join(', ')}`];
+	}
+	if (!isWasmModule(merged)) {
+		return ['merge', `guest wasm-merge.wasm did not produce ${GUEST_BUILD}/c6os.wasm`];
+	}
+	return ['validate', `make exited ${out.status} after ${GUEST_BUILD}/c6os.wasm ` +
+		`was produced; stdout=${JSON.stringify(out.stdout.slice(-800))} ` +
+		`stderr=${JSON.stringify(out.stderr.slice(-800))}`];
 }
 
-function diagnoseMakeFailure(state, r) {
-	const out = `${r.stdout}\n${r.stderr}`;
-	let stage = 'make-recipe';
-	if (out.includes('/bin/c6 --target=wasm32-unknown-unknown')) {
-		if (state.missingLl.length || state.badLl.length) stage = 'c6';
-		else if (state.missingWasm.length || state.badWasm.length) stage = 'll-link';
-		else if (!state.mergedBytes) stage = 'merge';
-		else stage = 'validate';
-	}
-	const detail = (r.stderr || '').split('\n').filter(Boolean).slice(-6).join(' | ');
-	fail(stage, `guest make -f /Makefile.guest check-wasm-core-guest exited ` +
-		`rc=${r.status}; ${detail.slice(0, 1200)}`);
-}
-
-function requireSuccessfulArtifacts(state, r) {
-	if (state.missingLl.length || state.badLl.length) {
-		fail('c6', `guest c6 did not produce genuine wasm32 IR for ` +
-			[...state.missingLl, ...state.badLl].join(', '));
-	}
-	if (state.missingWasm.length || state.badWasm.length) {
-		fail('ll-link', `guest wasm-ll-link did not produce a valid module for ` +
-			[...state.missingWasm, ...state.badWasm].join(', '));
-	}
-	if (!state.mergedBytes) {
-		fail('merge', 'guest wasm-merge left no build/wasm-core/c6os.wasm');
-	}
-	if (state.mergedBytes.subarray(0, 8).toString('hex') !== WASM_MAGIC) {
-		fail('merge', 'guest c6os.wasm does not start with the wasm magic');
-	}
-	if (!WebAssembly.validate(state.mergedBytes)) {
-		fail('merge', 'guest c6os.wasm is not a structurally valid wasm module');
-	}
-	if (!/^PASS: wasm-validate: c6os$/m.test(r.stdout)) {
-		fail('validate', 'guest wasm-validate stdout lacks ' +
-			'"PASS: wasm-validate: c6os": ' + JSON.stringify(r.stdout.slice(-400)));
-	}
-}
-
-/* ---- final host oracle: instantiate only, never generate -------------- */
-
+/* Host oracle: instantiate the guest-produced artifact only to CONFIRM its
+ * exported behavior; never used to build or repair it. */
 function hostOracle(bytes) {
 	const mod = new WebAssembly.Module(bytes);
 	const exported = WebAssembly.Module.exports(mod);
@@ -541,102 +577,165 @@ function hostOracle(bytes) {
 		nowCalls, exitCode, hostWrites: text.length };
 }
 
-/* ---- main -------------------------------------------------------------- */
+/* ---- main --------------------------------------------------------------- */
 
 function main() {
-	const makefileSha = crypto.createHash('sha256')
-		.update(fs.readFileSync(REPO_MAKEFILE)).digest('hex');
-
-	/* ---- stage: preflight -------------------------------------------- */
+	/* ---- stage 1: preflight ------------------------------------------- */
 	const missing = [];
-	for (const f of [HOST_JS, BUSYBOX_WASM, MAKE_WASM, LINK_C, MERGE_C, VALIDATE_C,
-		TEMPLATE, BUILD_C6_SH]) {
+	for (const f of [HOST_JS, ASYNCIFY_JS, FORKSHIM_C, MAKE_FILE, LINK_C,
+		MERGE_C, VALIDATE_C, BUILD_C6_SH]) {
 		if (!fs.existsSync(f)) missing.push(rel(f));
-	}
-	for (const dir of SOURCE_DIRS) {
-		if (!fs.existsSync(path.join(REPO_ROOT, dir))) missing.push(`${dir}/`);
 	}
 	for (const tu of TUS) {
 		if (!fs.existsSync(path.join(REPO_ROOT, tu.src))) missing.push(tu.src);
 	}
+	for (const d of ['include', 'abi/wasm-linux', 'port/wasm', 'tests/wasm', 'kernel']) {
+		if (!fs.existsSync(path.join(REPO_ROOT, d))) missing.push(`${d}/`);
+	}
 	if (missing.length) {
-		blocked('preflight', `missing prerequisites: ${[...new Set(missing)].join(', ')}`);
+		fail('preflight', `missing prerequisites: ${missing.join(', ')}`);
 	}
-	const template = fs.readFileSync(TEMPLATE, 'utf8');
-	checkGuestTemplate(template);
-	requireGuestMake(MAKE_WASM);
-	requireGuestSh(BUSYBOX_WASM);
-	note(`hostExec={enabled:false}; native PATH shims: ${NATIVE_TOOLS.join(', ')}`);
-
-	/* ---- stage: build-guest-tools (native images only) --------------- */
-	ensureGuestTools();
-	requireGuestModule(LINK_WASM, 'guest wasm-ll-link');
-	requireGuestModule(MERGE_WASM, 'guest wasm-merge');
-	requireGuestModule(VALIDATE_WASM, 'guest wasm-validate');
-	requireGuestModule(C6_WASM, 'guest c6');
-	note(`guest tools: c6=${fs.statSync(C6_WASM).size}B ` +
-		`ll-link=${fs.statSync(LINK_WASM).size}B merge=${fs.statSync(MERGE_WASM).size}B ` +
-		`validate=${fs.statSync(VALIDATE_WASM).size}B make=${fs.statSync(MAKE_WASM).size}B`);
-
-	/* ---- stage: guest make recipe ------------------------------------ */
-	tempRoot = prepareGuestRoot();
-	const root = tempRoot;
-	const { env, log } = makeRestrictedEnv(root);
-	const mergedBefore = fs.existsSync(guestPath(root, 'build/wasm-core/c6os.wasm'));
-	if (mergedBefore) fail('make-recipe', 'guest artifact exists before make (not a fresh build)');
-	note(`guest root ${rel(root)}; target check-wasm-core-guest; ` +
-		`guest cwd=/; PATH=${GUEST_ENV.PATH}`);
-	const started = Date.now();
-	const r = runGuestMake(root, env);
-	const elapsed = ((Date.now() - started) / 1000).toFixed(1);
-	show(`guest make check-wasm-core-guest (${elapsed}s)`, r);
-
-	const state = inspectArtifacts(root);
-	if (r.status !== 0) diagnoseMakeFailure(state, r);
-	requireSuccessfulArtifacts(state, r);
-
-	/* Prove the guest make itself drove each chain step. */
-	const drove = {
-		'/bin/c6': (r.stdout.match(/^\/bin\/c6 --target=wasm32-unknown-unknown/gm) || []).length,
-		'/bin/wasm-ll-link': (r.stdout.match(/^\/bin\/wasm-ll-link /gm) || []).length,
-		'/bin/wasm-merge': (r.stdout.match(/^\/bin\/wasm-merge /gm) || []).length,
-		'/bin/wasm-validate': (r.stdout.match(/^\/bin\/wasm-validate /gm) || []).length,
-	};
-	if (drove['/bin/c6'] < TUS.length || drove['/bin/wasm-ll-link'] < TUS.length ||
-	    drove['/bin/wasm-merge'] < 1 || drove['/bin/wasm-validate'] < 1) {
-		fail('make-recipe', 'guest make stdout does not show every expected recipe: ' +
-			JSON.stringify(drove));
-	}
-	for (const line of `${r.stdout}\n${r.stderr}`.split('\n')) {
-		if (/c6\.fptr|wasm-merge: .*modules ->|PASS: wasm-validate: c6os/.test(line)) {
-			note(`guest log: ${line.trim()}`);
+	/* The guest build uses the repository Makefile itself.  Fail loudly if the
+	 * WASM_GUEST branch is absent instead of silently running the native one. */
+	const makefileText = fs.readFileSync(MAKE_FILE, 'utf8');
+	const guestMarkers = [
+		/^WASM_GUEST\s*\?=\s*0\s*$/m,
+		/^ifeq \(\$\(WASM_GUEST\),1\)$/m,
+		/^\t\$\(WASM_VALIDATE\) \$</m,
+		/\$\(WASM_LL_LINK\)/,
+		/\$\(WASM_MERGE\)/,
+	];
+	for (const marker of guestMarkers) {
+		if (!marker.test(makefileText)) {
+			fail('preflight', `${rel(MAKE_FILE)} lacks the WASM_GUEST=1 guest ` +
+				`chain (missing ${marker}); restore the Makefile changes before running`);
 		}
 	}
-	note(`make recipes executed: c6=${drove['/bin/c6']} ` +
-		`ll-link=${drove['/bin/wasm-ll-link']} merge=${drove['/bin/wasm-merge']} ` +
-		`validate=${drove['/bin/wasm-validate']}`);
+	note(`hostExec=disabled; ${TUS.length} real c6os TUs; guest make from ${rel(MAKE_FILE)}`);
 
-	/* ---- stage: harness spawn audit ---------------------------------- */
-	const native = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
+	/* ---- stage 2: native build phase for the guest images ------------- */
+	ensureC6();
+	buildGuestTool(LINK_C, LINK_WASM, 'wasm-ll-link.wasm');
+	buildGuestTool(MERGE_C, MERGE_WASM, 'wasm-merge.wasm');
+	buildGuestTool(VALIDATE_C, VALIDATE_WASM, 'wasm-validate.wasm');
+	ensureMake();
+	ensureAsyncSh();
+	const c6Info = requireGuestTool(C6_WASM, 'c6.wasm');
+	const linkInfo = requireGuestTool(LINK_WASM, 'wasm-ll-link.wasm');
+	const mergeInfo = requireGuestTool(MERGE_WASM, 'wasm-merge.wasm');
+	const validateInfo = requireGuestTool(VALIDATE_WASM, 'wasm-validate.wasm');
+	const makeInfo = requireGuestTool(MAKE_WASM, 'make-recipe-async.wasm', { async: true });
+	const shInfo = requireGuestTool(SH_WASM, 'sh-async.wasm', { async: true });
+	const bbInfo = requireGuestTool(BUSYBOX_WASM, 'busybox.wasm');
+	note(`c6[${c6Info.imports.join(',')}] ll-link[${linkInfo.imports.join(',')}] ` +
+		`merge[${mergeInfo.imports.join(',')}] validate[${validateInfo.imports.join(',')}]`);
+	note(`make[${makeInfo.imports.join(',')}] sh[${shInfo.imports.join(',')}] ` +
+		`busybox[mkdir,cat]=${bbInfo.imports.join(',')}`);
+
+	/* ---- stage 3: fresh guest root ------------------------------------ */
+	tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'guest-make-core-'));
+	const root = tempRoot;
+	for (const d of ['include', 'abi/wasm-linux', 'port/wasm', 'tests/wasm', 'kernel']) {
+		fs.cpSync(path.join(REPO_ROOT, d), path.join(root, d), { recursive: true });
+	}
+	fs.copyFileSync(MAKE_FILE, path.join(root, 'Makefile'));
+	for (const d of ['bin', 'tmp', 'home', 'dev',
+		`${GUEST_BUILD}/kernel`, `${GUEST_BUILD}/port/wasm`,
+		`${GUEST_BUILD}/abi/wasm-linux`, `${GUEST_BUILD}/tests/wasm`]) {
+		fs.mkdirSync(hostPathOf(root, d), { recursive: true });
+	}
+	fs.writeFileSync(path.join(root, 'dev/null'), '');
+
+	const install = [
+		[C6_WASM, 'bin/c6.wasm'],
+		[LINK_WASM, 'bin/wasm-ll-link.wasm'],
+		[MERGE_WASM, 'bin/wasm-merge.wasm'],
+		[VALIDATE_WASM, 'bin/wasm-validate.wasm'],
+		[MAKE_WASM, 'bin/make.wasm'],
+		[SH_WASM, 'bin/sh'],
+		[BUSYBOX_WASM, 'bin/mkdir'],
+		[BUSYBOX_WASM, 'bin/cat'],
+	];
+	for (const [src, guestRel] of install) {
+		const dest = hostPathOf(root, guestRel);
+		fs.copyFileSync(src, dest);
+		fs.chmodSync(dest, 0o755); // guest PATH lookup checks X_OK
+	}
+	const { env: restrictedEnv, log: nativeLog } = makeRestrictedEnv(root);
+	note(`guest root ${rel(root)}; PATH=/bin; no-native-tools shims armed`);
+
+	/* ---- stage 4: the real guest make --------------------------------- */
+	const makeOut = guestRun(hostPathOf(root, 'bin/make.wasm'), root,
+		['make', 'check-wasm-core'], restrictedEnv);
+	show('guest make check-wasm-core', makeOut);
+	note('guest make stdout tail:\n' + (makeOut.stdout || '').split('\n')
+		.filter(Boolean).slice(-16).join('\n'));
+	if (makeOut.status !== 0) {
+		const [stage, msg] = classifyFailure(root, makeOut);
+		fail(stage, msg);
+	}
+
+	/* ---- stage 5: prove every recipe stage really ran ------------------ */
+	const echo = makeOut.stdout || '';
+	for (const [label, needle] of [
+		['guest c6 recipe', '/bin/c6.wasm'],
+		['guest ll-link recipe', '/bin/wasm-ll-link.wasm'],
+		['guest merge recipe', '/bin/wasm-merge.wasm'],
+		['guest validate recipe', '/bin/wasm-validate.wasm'],
+	]) {
+		if (!echo.includes(needle)) {
+			fail('guest-make', `make stdout lacks the ${label} (${needle}): ` +
+				JSON.stringify(echo.slice(-1200)));
+		}
+	}
+	for (const tu of TUS) {
+		const ll = hostPathOf(root, llRel(tu));
+		if (!fs.existsSync(ll)) fail('c6', `guest c6 did not write ${llRel(tu)}`);
+		if (!genuineIR(fs.readFileSync(ll, 'utf8'))) {
+			fail('c6', `${llRel(tu)} is not genuine wasm32 LLVM IR`);
+		}
+		note(`${llRel(tu)}: ${fs.statSync(ll).size} bytes (guest c6)`);
+	}
+	for (const tu of TUS) {
+		const lw = hostPathOf(root, llWasmRel(tu));
+		if (!isWasmModule(lw)) {
+			fail('ll-link', `guest wasm-ll-link.wasm wrote no wasm for ${llRel(tu)}`);
+		}
+		note(`${llWasmRel(tu)}: ${fs.statSync(lw).size} bytes (guest linker)`);
+	}
+	const mergedPath = hostPathOf(root, `${GUEST_BUILD}/c6os.wasm`);
+	if (!isWasmModule(mergedPath)) {
+		fail('merge', `guest wasm-merge.wasm wrote no wasm at ${GUEST_BUILD}/c6os.wasm`);
+	}
+	note(`${GUEST_BUILD}/c6os.wasm: ${fs.statSync(mergedPath).size} bytes (guest merger)`);
+
+	/* The validator ran as the make recipe; its exact stdout is the proof. */
+	if (!/^PASS: wasm-validate: c6os$/m.test(echo)) {
+		fail('validate', 'guest validator did not print ' +
+			`"PASS: wasm-validate: c6os"; make stdout=${JSON.stringify(echo.slice(-1200))}`);
+	}
+	note('guest validator printed exact line: PASS: wasm-validate: c6os');
+
+	/* ---- stage 6: no native tool touched the guest path ---------------- */
+	const native = fs.existsSync(nativeLog) ? fs.readFileSync(nativeLog, 'utf8') : '';
 	note(`native tool spawn log: ${JSON.stringify(native)}`);
-	if (native.trim()) fail('harness', `native tool invoked on guest path: ${native.trim()}`);
+	if (native.trim()) {
+		fail('guest-make', `native tool invoked on the guest path: ${native.trim()}`);
+	}
 
-	/* ---- stage: oracle (instantiate/check only, never generate) ------ */
-	note('host oracle instantiates the guest-produced artifact (no generation)');
-	const oracle = hostOracle(state.mergedBytes);
-	note(`artifact=build/wasm-core/c6os.wasm size=${state.mergedBytes.length} bytes ` +
-		`(host copy ${rel(state.merged)})`);
+	/* ---- stage 7: host oracle only instantiates the guest artifact ----- */
+	const bytes = fs.readFileSync(mergedPath);
+	const oracle = hostOracle(bytes);
+	const mod = new WebAssembly.Module(bytes);
+	const exports = WebAssembly.Module.exports(mod)
+		.map((e) => `${e.name}:${e.kind}`).join(', ');
+	note(`artifact=${GUEST_BUILD}/c6os.wasm size=${bytes.length} bytes`);
+	note(`exports=${exports}`);
 	note(`oracle: init=ok ticks_after_host=${oracle.ticksAfterHost} ` +
 		`tick_after_sleep=${oracle.tickAfterSleep} final_ticks=${oracle.finalTicks} ` +
 		`yields=${oracle.yields} now_calls=${oracle.nowCalls} exit=${oracle.exitCode} ` +
 		`host_writes=${oracle.hostWrites}B`);
-
-	const makefileAfter = crypto.createHash('sha256')
-		.update(fs.readFileSync(REPO_MAKEFILE)).digest('hex');
-	if (makefileAfter !== makefileSha)
-		fail('harness', 'repository Makefile changed during the guest build');
-	note(`repository Makefile untouched (sha256 ${makefileSha.slice(0, 12)}…)`);
-
+	note('hostExec=disabled; no native clang/wasm-ld/node/make/c6 was spawned by the guest');
 	cleanup();
 	console.log('PASS: guest make check-wasm-core inside wasm-linux');
 }
