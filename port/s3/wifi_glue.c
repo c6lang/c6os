@@ -2426,7 +2426,7 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
 #ifdef S3_YIELD_IN_RECV
     /* §§1468 ★★★★ **ppTask 饿死。**
      *
-     * 真板任务表取证（stride 0x70，+0x2C 为 {prio,base,state}）：
+     * 真板任务表取证（§3200 校正：stride **0x60**，状态字在 **+0x20**）：
      *   id1 : 0x00020202 → prio=2, state=2 (RUNNING)
      *   id2 : 0x00010202 → prio=2, state=1 (**READY 但从不被调度**)
      * 内核在 `S3_NO_PREEMPT` 下**不抢占**，当前任务不主动让出，
@@ -3076,10 +3076,26 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
      * 没有线程可等，DHCP 也起不来，验收的整条后半段全断。
      * §727 的 JTAG 实测结论本来就是"8192 会溢出，抬到 16384 安全"，
      * 24576 是后来额外加的余量 —— 那时候 tcpip 线程还不存在，所以够用。 */
-    /* §2382 ★★★★★ 原来是 `if (stack < 16384u) stack = 16384u;`。
-     * 真板日志：`[ctx] 栈池不够：需要 8192，已用 32768/32768`
-     * —— 32KB 栈池被两个 16KB 任务占满，第三个任务建不出来。
-     * 降到 12288：两个任务 24KB，留 8KB 给第三个（它只要 8192），正好放下。 */
+    /* §3200（本轮 A1）★＝真板否决了 8192 —— **保持 16384**。
+     *
+     * 台账（本轮实测，不是推算）：
+     *   - 任务书给的旧账：wifi 主任务 12288 + 库任务 16384 = 28672，
+     *     tcpip 再要 8192 ⇒ 36864 > S3_STACK_POOL(32768) ⇒ 第 3 次 create
+     *     返回 0（那条失败分支里的 s3_ets_printf 在脏窗口链上还会二次崩溃）。
+     *   - 但本轮**不开 tcpip**（-DS3_NO_TCPIP_TASK），实际只需要
+     *     12288 + 16384 + ppT(8192) = 36864? 不 —— 显式补建的 ppT 在本次
+     *     运行里 `g_s3_pptask_entry==0`，**没有被创建**（真板日志无 [ppt]），
+     *     所以实际峰值 = 12288 + 16384 = 28672 ≤ 32768，池子不缺。
+     *   - 把 clamp 降到 8192 之后真板**立刻炸**：库任务（id=2）在 bringup
+     *     阶段（`[ppq6] #5 c=31…` 打印途中）就异常，_vec_default →
+     *     RTC_SW_CPU_RST，55 秒内复位 65 次；RTC 现场 cause=6 @
+     *     __umoddi3、a1=0x3fcbfb60（wifi 主任务栈内），护栏 RTC
+     *     （0x500001E0）全 0 ⇒ **不是 canary 抓到的溢出**，而是 8KB 库栈
+     *     在深调用里把别人的帧/数据压坏。§727 早就测过"8192 不够"。
+     * 所以：**clamp 保持 16384**；池 32768 也**不涨**（DRAM 实测：
+     * _bss_end.._stack_top 只有 0x1E0E=7694B，涨 4KB 主栈只剩 3.5KB，
+     * 涨 8KB 直接链接期 ASSERT，见 ctx.c 的 S3_STACK_POOL 注释）。
+     * 栈够不够、谁在踩谁，交给本轮新增的 canary + [stk] 高水位去回答。 */
     if (stack < 16384u) { stack = 16384u; }
 #ifdef S3_PP_PUMP
     /* §1897 记下库给 ppTask 的**真入口**（DRAM g_s3_diag[21]），
@@ -3152,7 +3168,23 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
     s3_ets_printf("[task] 库建任务 fn=%08x id=%d stack=%u prio=%u(->%u)\n",
                (unsigned)(u32)fn, id, (unsigned)stack, (unsigned)prio, (unsigned)p);
     { extern void s3_task_postdiag(int); s3_task_postdiag((int)id); }
-    if (id < 0) { return 0; }
+    if (id < 0) {
+        /* A4（本轮）：**创建失败必须响**。以前只 `return 0`，调用方
+         *（闭源库的 osi_task_create 包装）看到 0 就以为"任务建好了"，
+         * 但那个任务从来没跑过 —— 表现成"某个线程凭空不工作"。
+         * RTC 槽在 ctx.c 的护栏块里：0x500001F4 = 次数，0x500001F8 = 想要的栈
+         *（见 port/s3/ctx.c 的 S3_STK_RTC 注释）。 */
+        {
+            volatile u32 *f = (volatile u32 *)0x500001F4u;
+
+            f[0] = f[0] + 1u;      /* 创建失败次数（S3_STK_RTC[5]） */
+            f[1] = stack;          /* 最后一次想要的栈（S3_STK_RTC[6]） */
+            /* 注意：f[2] 是 0x500001FC = S3_STK_RTC[7]（wifi 主任务高水位），
+             * 不能占。*/
+        }
+        s3_ets_printf("[tk] create fail want=%u\n", (unsigned)stack);
+        return 0;
+    }
     /* 句柄用稳定的表下标，和 _task_get_current_task() 同一口径 */
     if (handle != 0) { *(u32 *)handle = s3_w2c_slot_of_id((u32)id); }
     /* 试过"建完立即挂起、init 返回后再恢复"：不行 —— 挂起后
@@ -3964,6 +3996,22 @@ int s3_fsm_kick_once(void)
         *(volatile u32 *)(void *)0x500003E4u = 0u;
         ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
         s3_ets_printf("[kick] auth=%d\n", ar);
+    }
+    /* §3200（本轮验证判据 3）★ `*g_wifi_nvs` 是"全局被踩"的哨兵：
+     * 它是库的 profile 指针，正确值必须落在 DRAM（0x3fcb…/0x3fcc…/0x3fcd…），
+     * 一旦任务栈向下溢踩进 .bss，这里会出现 0xbaf… 这类**代码地址**
+     * （真板曾经读到 0xbaf11790，随后 ieee80211_send_probereq 拿
+     * `*g_wifi_nvs + 8` 当 SSID 源指针直接崩）。
+     * 连接推进之后打一次，复位后 grep `[nv]` 就能判定整轮有没有被踩。 */
+    {
+        static u32 s_nv_once = 0u;
+        extern unsigned char g_wifi_nvs[];
+
+        if (s_nv_once == 0u) {
+            s_nv_once = 1u;
+            s3_ets_printf("[nv] *g_wifi_nvs=%08x\n",
+                          (unsigned)*(volatile u32 *)(void *)g_wifi_nvs);
+        }
     }
     return hr;
 }
@@ -7418,7 +7466,12 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
             extern volatile u32 g_s3_pptask_entry;
             static int s_pp_created = 0;
             if (s_pp_created == 0 && g_s3_pptask_entry != 0u) {
-                int r = s3_w2c_task_create("ppT", (void *)0x40382348u, 0u, 8192u, 2u);
+                /* A1（本轮）★ **参数顺序原来是错的**：
+                 * 真实签名是 `s3_w2c_task_create(name, entry, arg, prio, stack)`，
+                 * 这里原来写 `(..., 0u, 8192u, 2u)` ⇒ prio=8192、stack=2
+                 * （stack 被 ctx.c 夹到 1024 字节，ppTask 一进深调用就爆栈）。
+                 * 正确：prio=2、stack=8192。 */
+                int r = s3_w2c_task_create("ppT", (void *)0x40382348u, 0u, 2u, 8192u);
                 s_pp_created = 1;
                 s3_ets_printf("[ppt] create=%d entry=%x\n", r, (unsigned)g_s3_pptask_entry);
             }
@@ -9204,8 +9257,9 @@ __attribute__((section(".flash.text")))
 /* §§1478 ★★★ **任务表全量打印**。
  * `g_tasks` 地址每次构建都变，已因地址错配误判过一次（§1471），
  * 直接在固件里打，没有地址歧义。
- * OsTask（stride 0x70）：+0=ctx, +8=入口, +0x1C=magic,
- * +0x20=栈大小, +0x28=delay_left, +0x2C={4 个字节}。 */
+ * OsTask（§3200 校正：stride **0x60**，g_tasks 大小 0x600/16 槽）：
+ * +0=ctx, +8=入口, +0x10=magic, +0x14=栈大小, +0x1C=delay_left,
+ * +0x20={prio,base_prio,state,core}, +0x2C=wait_result。 */
 
 
 int s3_wifi_wait_connected(int ms)
@@ -11382,14 +11436,17 @@ void s3_timer_sweep(void)
          * 格式串+printf 占的 DRAM 反复把 .bss 顶过栈界。 */
         { extern u32 g_c6os_ticks;
           s3_ets_printf("[tk] tick=%u\n", (u32)g_c6os_ticks); }
-        /* §1502 ★ tcpip 创建成功却从没跑过 —— 把每个任务的状态字
-         * （kernel/task.c6 的 +0x2C = {prio, base, state, core}）打出来。 */
+        /* §1502 ★ tcpip 创建成功却从没跑过 —— 把每个任务的状态字打出来。
+         * §3200（本轮 A6）：`g_tasks` 的大小是 0x600 / 16 槽 ⇒ **stride 0x60**，
+         * 状态字 {prio,base,state,core} 在 **+0x20**（不是旧代码以为的 +0x2C）。
+         * 旧代码按 0x70 索引、读 +0x2C（那是 wait_result），打印出来的东西
+         * 从第 1 个槽之后全是错位值。 */
         { extern unsigned char g_tasks[]; extern u32 s3_w2c_task_count(void);
           unsigned int k;
           s3_ets_printf("[tks] n=%u", s3_w2c_task_count());
           for (k = 0u; k < 6u; k++) {
-              u32 *tp = (u32 *)(void *)(g_tasks + k * 0x70u);
-              s3_ets_printf(" %x", tp[0x2Cu / 4u]);
+              u32 *tp = (u32 *)(void *)(g_tasks + k * 0x60u);
+              s3_ets_printf(" %x", tp[0x20u / 4u]);
           }
           s3_ets_printf("\n"); }
 

@@ -333,10 +333,17 @@ sys_thread_t sys_thread_new(const char *name, lwip_thread_fn thread,
         g_lwip_stage[5] = (unsigned int)t;
         { extern unsigned int os_task_count(void);
           s3_ets_printf("[lwip] tcpip=%d cnt=%u\n", t, os_task_count()); }
+        g_lwip_stage[4] = 0x542u;
+        g_next_task_windowed = saved;
+        if (t <= 0) {
+            /* A4（本轮）：**创建失败必须返回失败**。
+             * 原来无论 s3_w2c_task_create 返回什么都是 `return 1`，
+             * lwIP 永远以为线程已建 —— 于是 tcpip_init 成功、mbox 有人投、
+             * 任务却不存在，整条 TCP/IP 后半段静默停摆。 */
+            return (sys_thread_t)0;
+        }
+        return (sys_thread_t)1;
     }
-    g_lwip_stage[4] = 0x542u;
-    g_next_task_windowed = saved;
-    return 1;
 }
 
 #endif /* !NO_SYS */

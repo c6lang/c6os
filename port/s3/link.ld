@@ -188,6 +188,12 @@ SECTIONS
   _stack_top = S3_STACK_TOP;   /* 由 Makefile 用 --defsym 传入，永远有值 */
   _stack_limit = _bss_end + 0x800;   /* 2KB 护栏；大 bss 的构建（音频/图像）也能容下 */
   ASSERT(_stack_limit <= _stack_top, "S3 BSS/stack collision")
+  /* §3200（本轮 A1）：主栈（boot/ROM PHY 初始化用的那条，从 _stack_top 向下）
+   * **至少留 6KB 有效空间**。https 目标实测 _bss_end=0x3fcdb252、
+   * _stack_top=0x3fcdd000，只剩 0x1DAE=7598 字节；而 ctx.c 的 S3_STACK_POOL
+   * 已经算过"涨 4KB 池子就只剩 3.5KB 主栈"。以后谁再往 .bss/.data 里塞
+   * 全局数组，这里直接挡下来，而不是等到 PHY 初始化把主栈压穿。 */
+  ASSERT(_stack_limit + 0x1000 <= _stack_top, "S3 main stack < 6KB")
   ASSERT(_extheap_end <= 0x3FCE2820, "S3 extheap runs into ROM data")
 
   /* C 代码默认带 -fasynchronous-unwind-tables，会生成 .eh_frame；
