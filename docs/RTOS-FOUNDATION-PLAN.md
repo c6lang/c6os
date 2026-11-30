@@ -56,3 +56,23 @@
   `lmacTxDone+0x7d` 软件自旋（lmacIsIdle()==0，hptw=0 变体）、
   真临界区 rsil 致 67×rst:c（P1b windowed 地基）。
 - 默认构建零回归：`cone0=126 tx=9 rst:c=0 apfound=1`、bin md5 未变。
+
+## P3 取证结论（第3轮，sub-61）—— 工程方向重大调整
+
+**TX 提交链与 IDF 逐指令一致，P1b 地基重构不再投入**：
+- objdump 对比 `hal_mac_tx_set_ppdu`（c6 0x42027610 / IDF 0x42060fd4）、
+  `hal_mac_txq_enable`：opcode 相同；ROM `ppTxPkt`/`lmacRequestTxopQueue`
+  零 MMIO 写（只写 RAM 描述符）。真 DMA 寄存器写在 flash HAL，c6/IDF 一致。
+- `0x60033d14` 只被 hal_init/deinit 触碰，**非逐帧 kick**（推翻此前假设）。
+- GDB 真板：TXQ `0x60033d00=0xc06d524c`（valid+enable+desc 已装载）、
+  MAC 事件 `0x60033c3c=0x79e0`（TX-done 到达）、PMD q0 `(>>12)&0xF=4`。
+- nibble=4 = 已发生的发送尝试失败（collision/AckTimeout），**不是引擎未启动**。
+
+**结论**：软件 TX 链无差异、描述符已提交、TX-done 已到达 ⇒ 瓶颈不在
+windowed 临界区地基（P1b 不改善 assoc/GOT_IP），而在**闭源 LMAC/PHY↔
+空口边界**（PPDU 是否真的辐射、AP 为何不 ACK）。这需要 SDR 空口抓包，
+软件层不可达，属硬件/闭源层。
+
+**工程调整**：P1b/P2 的地基重构假设被证伪——按证据不再投入高风险 ISR
+重写。已保留 P1 的 OSI 槽安全化基础设施（门控、零回归）。后续唯一有价值
+的方向是空口取证（需 SDR 设备，当前只有单板）。
