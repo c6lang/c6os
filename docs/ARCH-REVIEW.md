@@ -15849,3 +15849,34 @@ TX-done(ppq=23) 却触发 `rcReachRetryLimit` 的 `j self`（sched 未附着，
 ——合成消息无法创建它，需要走 real tx path（lmacTxFrame→rcAttach）使之附着。
 
 **目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+
+### §3101-§3106 第285轮 sub-46：RC 附着点定位（eb+96 node 槽非法）
+
+反汇编铁证：
+- `ic_init@0x4201fcd0`→`lmacInit`→`lmacInitAc` 把
+  `our_instances_ptr[0]+ac*40+28` 写成 `0x300`；`rcAttach@0x420243b4`
+  只初始化速率表，**不写 our_tx_eb**。
+- **`rcGetSched@0x4037fe20` 才是真正附着点**：`a11=*(a2+96)`（a2=eb）、
+  `s32i.n a11,a3,28`（a3=instance），唯一调用者在 `lmacProcessTxSuccess
+  @0x40383279` ⇒ 附着依赖真实 TX-success，非 AUTH 构造本身。
+- IDF ELF 同样只有读 our_tx_eb、无写点 ⇒ 两边机制一致。
+
+GDB 基线：`our_tx_eb=0`、`instances0=0x3fcef308`、`inst0+18=1 +28=0x300`
+（sched 表已初始化为 0x300，冻结非默认值问题）。
+
+单变量实验：
+1. `-DS3_S46`：在真实 `__real_ic_tx_pkt` 后调 `rcGetSched(eb,instance)`
+   → `our_tx_eb=0x3fcd2160`**首次非 0**，但 `inst0+28=0xffffffff`
+   （eb+96 的 node 槽是非法对象 `0xffffffff`），仍 `sched is null` 冻结。
+   ⇒ AUTH 确实走真实 `ic_tx_pkt→ppTxPkt`，但 eb+96 未正确设置。
+2. 强行 `eb+96=eb`：冻结转移到 `ppProcessLifeTime` 的 j self ⇒ 破坏库状态，无效。
+
+**结论**：需从真实 TX-success 路径取得合法 node（eb+96，ROM `ppProcessTxQ`
+写入时机），而非合成/强改；本轮补丁不足以越过 rcReachRetryLimit 的 j self。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38、`cone0=126 tx=9 rst:c=0`、git 干净。
+
+### §3107 第285轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+根因进一步精确：eb+96 node 槽未正确设置致 RC 附着失败。这是库的真实
+TX-success 路径依赖，需在库发送链路上补齐 node 初始化（非单变量合成可达）。
