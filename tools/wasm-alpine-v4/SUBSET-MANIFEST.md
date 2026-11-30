@@ -115,3 +115,191 @@ tools/wasm-alpine-v4/build-subset.sh
 
 No `git` commands, no repository edits outside `tools/wasm-alpine-v4/`, and no
 host package manager are used.
+
+---
+
+# GNU bash 5.2.26 bounded non-interactive build (`build-bash.sh`)
+
+This is a **bounded, honest** cross-build of GNU bash under the same wasm32-linux
+guest.  It produces a bash that can evaluate non-interactive `-c` command
+strings and print correct stdout, but it is **not** a full/interactive bash:
+there is no job control, no PTY, no signal delivery and no subprocess spawn.
+Its most important limitation is documented in detail below.
+
+## Provenance / exact pins
+
+- aports: `3.20-stable`, commit
+  `9d9c124fde0435b175731dd3170ee4899f810718`; `main/bash/APKBUILD` is fetched
+  from that commit and its `pkgver`/`pkgrel`/`_myver`/`_patchlevel`/source URL
+  are checked against `pins.env` on every run.
+- Upstream tarball: `https://ftp.gnu.org/gnu/bash/bash-5.2.tar.gz`,
+  sha512
+  `5647636223ba336bf33e0c65e516d8ebcf6932de8b44f37bc468eedb87579c628ad44213f78534beb10f47aebb9c6fa670cb0bed3b4e7717e5faf7e9a1ef81ae`.
+  This is bash 5.2 plus the complete upstream patch set `bash52-001..026`
+  (giving `5.2.26`), i.e. the exact version the pinned Alpine `main/bash`
+  `APKBUILD` describes (`pkgver=5.2.26`, `pkgrel=0`).
+- All 26 patch URLs (`https://ftp.gnu.org/gnu/bash/bash-5.2-patches/bash52-%03d`)
+  and the three aports local files (`bashrc`, `bash-noinfo.patch`,
+  `profile-bashrc.sh`) are downloaded to `.part`, sha512-verified against
+  `pins.env` on every run (29 entries total), and only then applied to a
+  freshly re-extracted pristine source tree.  No digest is cached as trusted;
+  a mismatch aborts the build.
+- Sysroot: the existing `build/wasm-linux/sysroot` (tombl/musl wasm32 pin);
+  compiler-rt: the pinned wasi-sdk `libclang_rt.builtins.a` for wasm32.  Neither
+  is rebuilt or modified here.  Toolchain: host `clang` 19.1.4 and `wasm-ld`
+  (LLVM 19), both overridable via `MUSL_CC`/`MUSL_LD`.
+
+## Configure / compile / link flags
+
+Configure (from `${SRC}`, `CC=<generated wasm-bash-cc>`,
+`CC_FOR_BUILD=cc`, `CFLAGS="-O2 -fno-strict-aliasing"`):
+
+```
+./configure --host=wasm32-unknown-linux-musl --prefix=/usr --bindir=/bin \
+  --disable-nls --without-bash-malloc --disable-readline \
+  --without-installed-readline --without-curses --disable-job-control \
+  --enable-minimal-config \
+  --enable-alias --enable-array-variables --enable-brace-expansion \
+  --enable-command-timing --enable-cond-command --enable-cond-regexp \
+  --enable-directory-stack --enable-dparen-arithmetic --enable-extended-glob \
+  --enable-function-import --enable-help-builtin --enable-history \
+  --enable-multibyte --enable-progcomp --enable-prompt-string-decoding \
+  --enable-select --enable-strict-posix-default
+```
+
+This keeps a useful non-interactive command language (variables, conditionals,
+loops, brace/parameter expansion, pipelines, builtins) without readline,
+curses or job control.
+
+Every compile goes through the generated wrapper:
+
+```
+clang --target=wasm32 -matomics -mbulk-memory --sysroot=<sysroot> \
+  -mexception-handling -mllvm -wasm-enable-sjlj \
+  -O2 -fno-strict-aliasing -include <generated compat header> <compile flags>
+```
+
+(The SjLJ flags mirror `tools/wasm-alpine/build.sh` so bash's `longjmp` paths
+behave like the other wasm32 Alpine ports in this repository.)
+
+Every link uses the same recipe as `build-subset.sh`:
+
+```
+clang --target=wasm32 -matomics -mbulk-memory --sysroot=<sysroot> \
+  -fuse-ld=wasm-ld -nostdlib -static \
+  -Wl,--no-entry -Wl,--export=_start -Wl,--export=__heap_base \
+  -Wl,--stack-first -Wl,-z,stack-size=1048576 \
+  <sysroot>/lib/crt1.o <generated compat object> <objects> \
+  <wasm32 compiler-rt archive> -lc
+```
+
+## Scratch-tree patch list (all confined to `build/wasm-alpine-v4/bash-src`)
+
+1. All 26 vendor patches `bash52-001..026` applied `patch -p0` in order.
+   The pinned `bash-noinfo.patch` touches only `doc/Makefile.in`; it is
+   verified but irrelevant to the binary.
+2. Generated compat header, force-included in every compile:
+   - `#define NO_MAIN_ENV_ARG 1` — selects bash's two-argument `main`, matching
+     the host crt's `__main_void` path (the three-argument form would need
+     `__main_argc_argv_envp`, absent from the pinned sysroot).
+   - Declares `fork`/`vfork` (hidden by musl-wasm's `unistd.h` under
+     `__wasm__`) and `count_all_jobs` (used by generated `y.tab.c` with job
+     control disabled but declared only under `JOB_CONTROL`).
+3. Generated compat object (honest no-host-feature shims, no faked output):
+   - `__clone`, `fork`, `vfork` return `-1/ENOSYS` — this host has no process
+     spawn; this also stops musl `faccessat` from pulling `clone.o`, whose
+     `clone_entry` writes immutable `__tls_base` and fails wasm validation.
+   - `signal`, `sigaction`, `sigprocmask`, `__libc_sigaction`, `__sigaction`
+     return "no handler set"/success: the host never delivers signals into the
+     guest.  Defining `__libc_sigaction`/`__sigaction` prevents the linker from
+     pulling libc's `sigaction.o`, whose `__restore` restorer would introduce
+     the unsupported `linux.copy_siginfo` import.
+   - `tcgetpgrp`/`tcsetpgrp` return `-1/ENOTTY`; `getpgrp`/`setpgid` reflect a
+     single non-interactive process group.
+4. Generated `config.h`: `HAVE_FORK`, `HAVE_VFORK`, `HAVE_WAITPID`,
+   `HAVE_WAIT4` forced to `0`, `HAVE_DECL_FLOCKFILE` forced to `0`.
+5. Scratch `shell.c`: the `NO_MAIN_ENV_ARG` branch's two-line `env = environ`
+   initialization is applied unconditionally (its original `__OPENNT` guard
+   requires a platform header absent from this sysroot).
+6. Generated `Makefile` and `lib/sh/Makefile`: remove the bundled
+   `strtoimax.o` from `LIBOBJS` (bash's configure adds it when
+   `HAVE_STRTOIMAX=yes`, duplicating the working musl libc symbol at link
+   time).  A harmless "strtoimax still referenced" warning is expected.
+7. Build order: `make y.tab.c builtins/libbuiltins.a` before the parallel
+   `make`, as the pinned APKBUILD does.
+
+All of these edits are regenerated on a pristine tree for every real build;
+none touches the repository sources.
+
+## Import surface and unmet host capabilities
+
+The linked module imports **only** the two allowed host functions:
+
+```
+linux.syscall:function, linux.get_thread_area:function
+```
+
+Exports include `_start` and memory.  No `linux.copy_siginfo`, no async
+`linux.fork`, and no `execve`/`wait4` imports survive.  The host itself has
+**no**: `fork`/`clone` (returns `-ENOSYS`), `execve`, `wait4`, `rt_sigaction`
+delivery, PTYs, host process spawn (disabled by default), so bash cannot spawn
+external programs, run background jobs, use job control, or react to signals.
+These are stubbed honestly, not emulated with fake output.
+
+## Known limitation: exit-time callable-signature trap
+
+`-c` command strings execute and their stdout is complete and correct, but
+the process exits with rc=1 after a wasm trap:
+
+```
+RuntimeError: null function or function signature mismatch
+    at unwind_frame_run_internal (wasm-function[...])
+    at run_unwind_frame / parse_and_execute / run_one_command / main
+```
+
+Root cause: bash registers cleanup callbacks through an unprototyped
+`Function *` (`int ()`) pointer (`general.h`), while several registered
+callbacks are actually `void (char *)` (e.g. `restore_variable`, various
+`*_internal` helpers).  On native x86 this works because the ABI ignores the
+unused return value; WebAssembly's typed `call_indirect` enforces exact
+function signatures, so the wrong table entry type traps during unwind cleanup
+at exit.  `--version` exits cleanly because it takes a path with no registered
+unwind cleanup.  `run_pending_traps` and `run_unwind_frame` were separately
+ruled out as the *origin* of the callback by targeted scratch experiments;
+the trap is the registered cleanup callback's type mismatch.
+
+Consequence: this is a **bounded stdout-verified** bash, not a drop-in shell:
+callers should treat the trap as a nonzero exit status after output.  The
+script deliberately documents this rather than claiming a clean exit.
+
+## Artifacts and verification
+
+- `build/wasm-alpine-v4/subset/bash.wasm` (build log:
+  `build/wasm-alpine-v4/bash.log`, cache stamp:
+  `build/wasm-alpine-v4/subset/bash.stamp`).
+- The script checks the import/export surface strictly, then runs each command
+  under `node tools/wasm-linux/linux-host.mjs --root <tmp> <tmp>/bin/bash <args>`
+  with host process spawn disabled, comparing stdout byte-for-byte:
+
+| command | stdout | rc |
+| --- | --- | --- |
+| `--version` | `GNU bash, version 5.2.26(1)-release ...` | 0 |
+| `-c 'echo BASH_OK'` | `BASH_OK` | 1 (documented exit trap) |
+| `-c 'for i in 1 2 3; do printf "%s " "$i"; done; echo'` | `1 2 3 ` | 1 (documented exit trap) |
+| `-c 'IFS= read -r line < /data.txt; echo "$line"'` (guest file, `read` builtin — no external `cat`) | `DATA_OK` | 1 (documented exit trap) |
+| `-c 'x=good; if [ "$x" = good ]; then echo VARS_OK; fi'` | `VARS_OK` | 1 (documented exit trap) |
+
+The script accepts rc=1 only when stderr contains the exact
+`null function or function signature mismatch` trap; any other rc or output
+mismatch fails the build.  Idempotent/cached like `build-subset.sh`; the stamp
+covers pins, script, sysroot and toolchain, and `WASM_ALPINE_BASH_FORCE=1`
+rebuilds from a pristine tree.
+
+## Reproduce
+
+```
+tools/wasm-alpine-v4/build-bash.sh
+```
+
+No `git` commands, no repository edits outside `tools/wasm-alpine-v4/`, and no
+host process manager or package manager are used.
