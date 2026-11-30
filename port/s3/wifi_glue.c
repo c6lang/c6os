@@ -3785,6 +3785,198 @@ void s3_msg_copy_cfg(void *msg)
  *
  * 这里在 init 之后重新下发一次，并直接用截获的真消息指针调处理函数。
  * 放 flash 助手：IRAM 已零余量。 */
+
+/* §3150 ★★★★★ **把 STA 配置真正落进库自己的 profile（`*g_wifi_nvs`）并回读。**
+ *
+ * 本轮反汇编（libnet80211/libcore，`wifi_set_config_process` 0x420414d8）：
+ * 它最终调 0x4203ed10(profile, cfg)，按下列偏移写 `*g_wifi_nvs`：
+ *     +4    ssid 长度 (u32) = min(strnlen(cfg,32), 32)
+ *     +8    ssid[32]
+ *     +47   password[64]
+ *     +111  0 终止
+ *     +144  channel (u8)
+ *     +146  bssid_set (u8)
+ *     +147  bssid[6]
+ *     +154  listen_interval (u16)
+ * `ieee80211_sta_connect`(0x4203f32e) 读 +4/+144；`cnx_sta_connect_cmd`
+ * (0x4204cbf8) 与 `cnx_find_bss`(0x4204c33e) 还读 +146/+147。
+ *
+ * 为什么不直接调 `wifi_set_config_process`：它是 ppTask 的排队消息处理函数，
+ * 端口直调曾在 §1669 卡死；这里按同一布局写库的 profile（库之后所有分支
+ * 读到的就是这份），**写完再从 profile 回读**打印，保证不是只看局部变量。
+ * 另外把 `cnx_sta_connect_cmd` 快连分支的四道门一并打出来。 */
+/* §3152 配置副本：`cnx_sta_connect_cmd` 在第一次 connect 消费完 bssid 之后
+ * 会把 profile 里的 `bssid_set/bssid` **清掉**（真板证据：handoff 命中
+ * `mac=0:0:0:0:0:0`，即 profile 里已是全零）。所以留一份 110 字节的副本，
+ * handoff 之前重放一次，保证 `cnx_find_bss` 用 dc:d8:7c:5a:7a:46 去匹配。 */
+static unsigned char s3_cfg_saved[128];
+static u32 s3_cfg_saved_ok;
+
+__attribute__((section(".flash.text"), noinline))
+int s3_sta_cfg_apply(void *cfg, int setcfg_r)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern unsigned char g_wifi_nvs[];
+    extern unsigned char g_ic[];
+    extern unsigned char g_mesh_is_root, g_mesh_self_organized;
+    extern unsigned char g_cnxMgr[];
+    const volatile unsigned char *c = (const volatile unsigned char *)cfg;
+    volatile unsigned char *p;
+    u32 nv;
+    u32 len = 0u;
+    u32 i;
+    u32 v116;
+    u32 rc;
+    u32 was_set;
+    u32 was_ch;
+    u32 was_b0;
+    u32 was_sort;
+
+    if (cfg == 0) { return -1; }
+    nv = *(volatile u32 *)(void *)g_wifi_nvs;
+    if (nv == 0u) { s3_ets_printf("[cfg] prof=0 setcfg=%d\n", setcfg_r); return -2; }
+    p = (volatile unsigned char *)nv;
+
+    /* 保存副本（handoff 前用 s3_cfg_saved 重放） */
+    for (i = 0u; i < 128u; i++) { s3_cfg_saved[i] = c[i]; }
+    s3_cfg_saved_ok = 0x5A5A0001u;
+    was_set = (u32)p[146u];
+    was_ch = (u32)p[144u];
+    was_b0 = (u32)p[147u];
+    was_sort = (u32)p[0x35du];
+
+    while (len < 32u && c[len] != 0u) { len = len + 1u; }
+    *(volatile u32 *)(void *)(p + 4u) = len;
+    for (i = 0u; i < 32u; i++) { p[8u + i] = (i < len) ? c[i] : 0u; }
+    for (i = 0u; i < 64u; i++) { p[47u + i] = c[32u + i]; }
+    p[111u] = 0u;
+    p[144u] = c[107u];                        /* channel (cfg+107) */
+    p[145u] = 0u;
+    p[146u] = c[100u];                        /* bssid_set (cfg+100) */
+    for (i = 0u; i < 6u; i++) { p[147u + i] = c[101u + i]; }
+    *(volatile u16 *)(void *)(p + 154u) =
+        (u16)c[108u] | (u16)((u16)c[109u] << 8);
+    /* §3153 ★★★★★ **WPA2 分支的开关字节。**
+     * `cnx_find_bss`(0x4204c3de) 在密码非空时读 `profile[0x300+93]`：
+     *   == 0 → 走 "bssid_set + memcmp(profile+147, 记录+4)" 精确匹配；
+     *   != 0 → 走 0x4204c43c 的"按 RSSI 挑最佳记录"分支，
+     *          真板挑到的是库自己的全零 BSSID 记录
+     *          （`ap found, mac=0:0:0:0:0:0`）。
+     * 这个字节由 `wifi_set_config_process` 的映射函数从 `cfg+112`
+     * (sort_method) 写入；ppTask 不跑，所以我们直写 profile 时必须自己补。
+     * 顺带把 +0x35c(scan_method=cfg+96)、+0x35e(threshold.rssi=cfg+116) 对齐。 */
+    p[0x35cu] = c[96u];       /* scan_method  (FAST_SCAN=0) */
+    p[0x35du] = c[112u];      /* sort_method  (0 ⇒ bssid 精确匹配) */
+    p[0x35eu] = c[116u];      /* threshold.rssi */
+
+    s3_ets_printf("[cfg] setcfg=%d set=%u ch=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                  setcfg_r, (u32)p[146u], (u32)p[144u],
+                  (u32)p[147u], (u32)p[148u], (u32)p[149u],
+                  (u32)p[150u], (u32)p[151u], (u32)p[152u]);
+    /* 快连分支（0x4204cc10..0x4204cc6d）的门：
+     *   v116=*(g_ic+116) 必须非 0（mesh vif）→ 否则直接走扫描；
+     *   root 必须 0、self_organized 必须非 0、RC 表项数必须非 0。 */
+    v116 = *(volatile u32 *)(void *)((u32)(void *)g_ic + 116u);
+    rc = (u32)*(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu);
+    s3_ets_printf("[cfg] was=%u/%u/%x sort=%u/%u len=%u v116=%x rc=%u\n",
+                  was_set, was_ch, was_b0, was_sort, (u32)p[0x35du],
+                  (u32)*(volatile u32 *)(void *)(p + 4u),
+                  v116, rc);
+    return (int)(u32)p[146u];
+}
+
+/* §3151 ★★★★★ **connect + 连接 FSM 直推（放 flash，IRAM 零成本）。**
+ *
+ * 反汇编判定（IDF 6.0.1 闭源库，本镜像）：
+ *   `cnx_sta_connect_cmd` 里唯一"不扫描直接连"的分支是
+ *     0x4204cc3e:  a2 = *(u32*)(g_ic+116);  if (a2 == 0) → 扫描;
+ *     0x4204cc0d:  if (g_mesh_is_root) → 扫描;
+ *     0x4204cc1c:  if (!g_mesh_self_organized) → 扫描;
+ *     0x4204cc3b:  if (cnx_find_bss() == 0) → 扫描;
+ *   `g_ic+116` 是 **mesh vif**（`ieee80211_ifattach` 里清 0，只有
+ *   `ieee80211_mesh_quick_init` 才写它），STA 模式下恒 0
+ *   ⇒ 这是 mesh 专用路径，普通 STA 即使 bssid_set=1/channel=6 也一定
+ *     走 `scan_start`。所以这里走 §③ 的兜底：
+ *     用库自己的 scan-done 语义 `cnx_start_handoff_cb(ic, arg=0)`
+ *     （0x4204cb68，arg==0 时直调 0x4204c7f8 那个"选 AP + 握手"函数）
+ *     直接推进 FSM，绕开永不完成的内核扫描。
+ *   `cnx_connect_next_ap` 先武装超时链（v116==0 时它跳过 mesh 门）。
+ *
+ * 真板证实真正的连接入口不是本文件的 associate 分支，而是**扫描结束事件**
+ * （`osi_event_post(id=1)` → `s3_scan_done_note`）；IDF 自己也是在 scan done
+ * 里调 `cnx_start_handoff_cb(ic, arg)`。于是本函数既可从 connect 调，也可
+ * 直接从 scan-done 调。 */
+__attribute__((section(".flash.text"), noinline))
+int s3_fsm_kick_once(void)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern void s3_connect_prep(void);
+    extern void cnx_connect_next_ap(void);
+    /* 库里的原型是 `(struct ieee80211com *ic, void *arg)`（a3 才是 arg），
+     * 而本文件别处已有 `int cnx_start_handoff_cb(void *)` 的旧声明，
+     * 这里用同型声明 + 显式函数指针转换，避免 conflicting types。 */
+    extern int cnx_start_handoff_cb(void *);
+    typedef int (*s3_hcb2_fn)(void *ic, void *arg);
+    s3_hcb2_fn hcb2 = (s3_hcb2_fn)(void *)&cnx_start_handoff_cb;
+    extern int ieee80211_send_mgmt(void *node, int type, int arg);
+    extern unsigned char g_cnxMgr[];
+    int hr;
+    int ar;
+    u32 rc;
+    u32 np;
+    u32 v116;
+
+    {
+        extern unsigned char g_ic[];
+        v116 = *(volatile u32 *)(void *)((u32)(void *)g_ic + 116u);
+    }
+    /* §3152 ★★★★★ 先把 STA 配置**重放**进库 profile 再 handoff：
+     * 第一次 connect（start 后的自动连接）已经把 profile 里的
+     * bssid_set/bssid 清成 0，直接 handoff 会命中全零 BSSID
+     * （真板：`ap found, mac=0:0:0:0:0:0`）。重放后 [cfg] 会再打一行，
+     * 回读到的就是库即将用来匹配的值。 */
+    if (s3_cfg_saved_ok != 0u) {
+        extern int s3_sta_cfg_apply(void *cfg, int setcfg_r);
+        (void)s3_sta_cfg_apply((void *)(void *)s3_cfg_saved, -77);
+    }
+    s3_connect_prep();                    /* 补 RC 槽/计数、root=0、so=1 */
+    rc = (u32)*(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu);
+    /* §3154 ★★★★★ **handoff 必须紧跟 prep，中间不能插 `cnx_connect_next_ap`。**
+     * 真板顺序证据：prep 之后、handoff 之前调 `cnx_connect_next_ap()`，
+     * `cnx_find_bss` 命中的仍是库自己那条全零 BSSID 记录
+     * （`ap found, mac=0:0:0:0:0:0`）。它会把 `g_cnxMgr+0xf28` 的候选表
+     * 重建掉，端口刚写进去的种子槽（+4=dc:d8:7c:5a:7a:46）被冲走。
+     * 所以这里先 handoff（它自己会选 AP/握手/发 AUTH），再把
+     * `cnx_connect_next_ap` 放到后面只用于武装 connect-next 超时链。
+     * 同时把候选槽指针和它的 BSSID 打出来，证明 memcmp 用的是 dc:d8…。 */
+    {
+        u32 sl = *(volatile u32 *)(void *)((u8 *)g_cnxMgr + 0xf28u);
+        u32 b0 = (sl != 0u) ? (u32)*(volatile u8 *)(void *)(sl + 4u) : 0u;
+        u32 b1 = (sl != 0u) ? (u32)*(volatile u8 *)(void *)(sl + 5u) : 0u;
+        s3_ets_printf("[kick] sl=%x b=%02x:%02x rc=%u v116=%x\n",
+                      sl, b0, b1, rc, v116);
+    }
+    hr = hcb2((void *)0, (void *)0);   /* arg=0 → 直调 0x4204c7f8 */
+    cnx_connect_next_ap();                /* 之后才武装 connect-next 超时链 */
+    np = *(volatile u32 *)(void *)0x500003E4u;         /* s3_auth_push 记的 node */
+    s3_ets_printf("[kick] hcb=%d node=%x rc=%u\n", hr, np, rc);
+    if (np != 0u) {
+        *(volatile u32 *)(void *)0x500003E4u = 0u;
+        ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
+        s3_ets_printf("[kick] auth=%d\n", ar);
+    }
+    return hr;
+}
+
+__attribute__((section(".flash.text"), noinline))
+int s3_connect_and_kick(void)
+{
+    extern int esp_wifi_connect_internal(void);
+    int r = esp_wifi_connect_internal();
+    (void)s3_fsm_kick_once();
+    return r;
+}
+
 __attribute__((section(".flash.text")))
 int s3_apply_mode_cfg(void *cfg)
 {
@@ -3820,7 +4012,17 @@ int s3_apply_mode_cfg(void *cfg)
         r = mr;
     }
 #endif
-    (void)esp_wifi_set_config(0, cfg);       /* WIFI_IF_STA */
+    /* §3150 ★★★★★ **set_config 的返回值 + profile 落地回读。**
+     * `esp_wifi_set_config` 只是 `osi_malloc(208)` + memcpy(184) + 投消息
+     * （反汇编 0x42047e44），真正写 profile 的是 ppTask 里的
+     * `wifi_set_config_process`；ppTask 在扫描态会直接返回 0x3006
+     * （`vif+0x154==1` 那道门），所以必须由端口按同一布局落地。
+     * 落地后从 `*g_wifi_nvs` 回读，[cfg] 打印的是库里的最终值。 */
+    {
+        int sr = esp_wifi_set_config(0, cfg);    /* WIFI_IF_STA */
+        extern int s3_sta_cfg_apply(void *cfg, int setcfg_r);
+        (void)s3_sta_cfg_apply(cfg, sr);
+    }
 #ifndef S3_MODE_REAL
     if (g_s3_msg_mode != 0u) {
         int rm = wifi_set_mode_process((void *)g_s3_msg_mode);
@@ -5734,6 +5936,24 @@ void s3_scan_done_note(int id, void *data)
             if (*vs == 1u) { *vs = 0u; }
         }
     }
+#ifdef S3_SEED_BSS
+    /* §3151 ★★★★★ **在这里按 IDF 的 scan-done 语义推进连接 FSM。**
+     * 库里唯一"扫完就选 AP 并握手"的入口是 `cnx_start_handoff_cb(ic, arg)`：
+     *   arg != 0 → 只发事件；arg == 0 → 直调 0x4204c7f8（cnx_find_bss +
+     *   写 vif 信道/BSSID + 调 WPA 回调 + 生成 AUTH）。
+     * IDF 由 scan 模块的 done 回调调它；端口的 scan 回调被替换成了本函数，
+     * 所以这一步一直没人做 ⇒ 连接永远停在扫描。BSS 刚补种好（head!=0），
+     * `cnx_find_bss` 能用 profile 里的 bssid_set/bssid 命中它。
+     * 限制 3 次，避免 handoff 内部再起扫描时无限递归。 */
+    if (head != 0u) {
+        extern int s3_fsm_kick_once(void);
+        static u32 s3_kick_n;
+        if (s3_kick_n < 3u) {
+            s3_kick_n = s3_kick_n + 1u;
+            (void)s3_fsm_kick_once();
+        }
+    }
+#endif
     s3_ap_probe_print();
 }
 
@@ -7906,11 +8126,13 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
         volatile u32 *wth_c = (volatile u32 *)0x3fcd633cu;
         u32 saved_c = *wth_c;
         *wth_c = (u32)s3_w2c_current_task();
-        r5 = esp_wifi_connect_internal();
+        /* §3151: connect + 用库自己的 scan-done 语义直推 FSM
+         * （`s3_connect_and_kick` 在 flash，IRAM 只换了一个 call 目标）。 */
+        { extern int s3_connect_and_kick(void); r5 = s3_connect_and_kick(); }
         *wth_c = saved_c;
     }
 #else
-    r5 = esp_wifi_connect_internal();
+    { extern int s3_connect_and_kick(void); r5 = s3_connect_and_kick(); }
 #endif
 #ifndef S3_NO_CONNECT
     /* §2049 这条打印占 IRAM（call8 + 字面量）；把 r5 放进 g_s3_diag[34] 代替。 */
@@ -9560,7 +9782,18 @@ u32 esp_event_post(u32 a, int b, const void *c, u32 d, u32 e) { (void)a; (void)b
  * 关掉，否则会对着不存在的符号报 undefined reference。 */
 #ifdef S3_WITH_WIFI
 extern int esp_wifi_connect_internal(void);
-int esp_wifi_connect(void) { return esp_wifi_connect_internal(); }
+/* §3151 ★★★★★ **真板实际走的 connect 入口。**
+ * `s3_wifi_associate` 里那条 FORCE_SYNC_CONNECT 分支在本构建里没被执行到
+ * （真板日志：`[wifi] set_config=0` → `[mode] r=0` → `[cfg] set=1 ch=6` →
+ * `connect status 0 -> 0`，中间没有任何 `[kick]`），真正触发连接的是
+ * win_island 里的 `esp_wifi_connect()`，也就是这一个薄封装。
+ * 所以把 §3151 的"connect + scan-done 语义直推 FSM"挂在这里。
+ * 函数体仍是单次 call（IRAM 不增），新逻辑全在 flash 助手。 */
+int esp_wifi_connect(void)
+{
+    extern int s3_connect_and_kick(void);
+    return s3_connect_and_kick();
+}
 extern int esp_wifi_disconnect_internal(void);
 int esp_wifi_disconnect(void) { return esp_wifi_disconnect_internal(); }
 /* mesh_event.c: ESP_EVENT_DEFINE_BASE(MESH_EVENT) + post。我们没有事件循环，直接返回。 */
