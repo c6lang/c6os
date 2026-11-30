@@ -138,7 +138,43 @@ V4；默认 agent artifact 不含该补丁。
   `runner rc=1`，但 `check-agent-vps.mjs` 仍可用命令路由日志和 artifact 判定
   PASS。最终回复检测的通用修复仍待单独处理。
 
-## 6. 风险
+## 6. 最终验收：agent 驱动 HTTPS clone + guest 编译 + 验证
+
+已用真实 `uya-agent.wasm` 完成一次与最终验收同形的会话：
+
+```sh
+source ~/opencode-suppurt.conf
+export WASM_GUEST_KEEP=1
+node tools/wasm-v4/check-agent-vps.mjs --https
+```
+
+结果（`/tmp/r9b-https-agent.log`，exit 0）：
+
+- agent 第一轮 `bash`：`git clone https://github.com/c6lang/c6os.git /work/c6os`
+  → `native-git-clone rc=0`，clone 的 remote 就是 GitHub，HEAD
+  `4da68bb82a122e354459ab61cdf1ab84330e0175`；
+- agent 第二轮 `bash`：cwd `/work/c6os`，`make check-wasm-core`
+  → `guest-make rc=0`，guest make/c6/ll-link/merge/validate 全部在
+  guest wasm 内运行（`hostExec: disabled`）；
+- `PASS: wasm-validate: c6os`，产物
+  `/work/c6os/build/wasm-core/c6os.wasm` 为 127639 B、magic `0061736d`；
+- 末行 `PASS: agent-driven V1-V3 clone+build inside wasm-linux`。
+
+这满足最终验收的 **V1-V3 档**，并明确各环节的宿主桥位置：
+
+| 环节 | 在哪里执行 | 宿主桥 |
+|---|---|---|
+| HTTPS clone / DNS / TLS | 宿主 `git`（经显式 `https_proxy`） | 允许（V1） |
+| clone 落盘 | 导出的 guest root（可写、宿主目录持久化） | 只写 guest root |
+| make/c6/LLVM link/merge/validate | guest wasm-linux 内 | 禁止（`hostExec: disabled`） |
+| 最终 `wasm-validate` | guest wasm-linux 内 | 禁止 |
+
+边界（必须随验收一起声明）：静态链接；**没有**真 fork COW、`dlopen`、
+`ptrace`、guest TCP/DNS/TLS；不是 V4，V4 要求 clone 与 build 都在纯 guest
+wasm 内完成。确定性 mock/自动重试属于后续硬化项，不影响本次真实会话的
+PASS 证据。
+
+## 7. 风险
 
 - 生成 C 的单 TU 结构很大，替换 `sh_run_foreground` 的签名/结构体字段
   必须与 `Buf` 布局一致；先用最小编译验证。
