@@ -1,0 +1,6 @@
+# Minimal build context for tools/wasm-bundle/Dockerfile: only the assembled
+# bundle is needed.  BuildKit looks for <Dockerfile>.dockerignore next to -f.
+**
+!build
+!build/wasm-tty
+!build/wasm-tty/**
