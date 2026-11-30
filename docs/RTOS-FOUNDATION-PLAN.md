@@ -228,3 +228,44 @@ symlink 被切到 0.6.7、`build/wifi/c6os.bin/.elf` 被清理；板上仍运行
   各 TU 都带被导入模块的完整定义）。当前链接只拉 `tls12_hs.o` 一个成员
   所以 0 冲突，但 `--whole-archive` 或多成员引用会炸。彻底修法：ctu 把
   **非主 TU 区域**里的函数/文件级变量定义加 `static`（kernel 侧已是此行为）。
+
+## 第6阶段：c6c 迁移暴露的两类 ABI 缺陷（已修）与遗留
+
+迁移把所有 c6 源码改由 gcc 编译后，**ABI 组合的选择重新变成关键**。真板对照实验
+（同一源码树、同一套 windowed 闭源库）：
+
+| 配置 | 结果 |
+|---|---|
+| `S3_ABI=windowed` + `-DS3_ONE_ABI`（c6c/gcc） | `M5 tasks ok, starting scheduler` 后立刻 `_vec_default`，循环复位 |
+| `S3_ABI=call0` + `-DS3_ONE_ABI` | 更早失败：M1 icache 就窗口损坏（call0 直调 windowed `s3_win_config_icache_mode`） |
+| `S3_ABI=call0` + **无** `S3_ONE_ABI` | **不再复位**：M1→M5→`[wifimain]`→PHY 校准 rc=0→WiFi init |
+
+结论：**ctu 生成的代码无罪**；复位源于 windowed 内核与现有 `irq.S/ctx.S` call0
+窗口胶水不匹配。可工作的组合是"**内核查 `-mabi=call0`，端口层 windowed**"，这也是
+Makefile 的默认设计（`S3_ABI ?= call0`、`S3_SHIM_ABI ?= windowed`、`S3_LIBC_RENAME`
+与 `w2c.S` 桥都是为此存在）；`S3_ONE_ABI`（"全 windowed"）在 c6c 下不成立。
+
+### 缺陷一：跨 ABI 直调（29 处，已修，`d2b8032`）
+windowed 端口层直接 `call8`/`l32r+callx8` 调 kernel（call0）符号。真板症状：
+`osi_task_create` 的 `callx8` 返回地址变成 CALLINC 编码值 ⇒ `cause=0x14
+InstrFetchProhibited`。修法：按既有 `W2C` 模式补 12 个桥，85 行调用改走桥。
+**审计**：per-object 与链接后 ELF 双向复扫（221 个 call0 函数 / 3505 个 windowed
+函数）残留 0/0。
+
+### 缺陷二：`retw.n` 窗口欠载非法指令（已修，`51b4562`）
+`retw.n` 不检查窗口欠载，调用者窗口已被 spill 时执行即 `cause=0` IllegalInstruction
+（真板 `pc=s3_ets_timer_dispatch+0xba`）。**重要更正**：`-Wa,--no-transform` 只对
+汇编有效，Xtensa GCC 在 `-Os` 下自己直出 `retw.n`；必须靠手写汇编或显式
+`__asm__("retw")` 收尾。修法：新建 `port/s3/wifi_win2.c`（宽 retw 单元）搬入
+`s3_ets_timer_dispatch` / `s3_timer_dispatch_guarded`，`win_bridge.S` 新增
+`s3_win_call_timer_dispatch`（存 a0/a12..a15/PS → 开 PS.WOE → `l32r a8`+`callx8`
+→ 恢复 → `ret`），`console.c` 改走它（原先 `jx a9` 尾跳进 windowed 函数，a0 无窗口
+标签 ⇒ 立刻 exccause=0）。
+
+### 遗留（进行中）
+- `a1=0xffffff60` 坏 sp 进入 `s3_w2c_current_task`（`epc1=+0x3`，即 `entry` 后第一条
+  `s32i a0,a1,16`），调用点在 `osi_queue_recv_body` 的 RTC 环形诊断里 ⇒ 该函数也需
+  搬进宽 retw 单元并改走正确窗口桥。
+- 反向审计（call0 → windowed 的 `jx`/`callx0`/`callx8` 直调点）尚未系统化。
+- 深调用链发生窗口溢出时，新桥是否缺 `s3_call_windowed1` 那套帧链
+  （`[sp-12]=旧 sp`、`a9=sp`）待确认。
