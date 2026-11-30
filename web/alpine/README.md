@@ -165,6 +165,37 @@ bundle 必须**同版本**，否则新页面可能配到浏览器缓存的旧 Wo
 - 若某个已打开的旧标签仍显示旧行为，先硬刷新（Ctrl+Shift+R）再试；新页面
   不会连接旧版本号的 Worker URL。
 
+## 版权与许可证（重要）
+
+上游程序的版权不因编译成 wasm 而改变：`image/bin/busybox`、`/usr/bin/apk`
+等是本仓库在上游源码上构建的 wasm 二进制/衍生作品，继续受各自许可证约束。
+本镜像是**非官方 Alpine**（not official Alpine; not an official Alpine Linux
+release），与 Alpine Linux 项目无隶属或背书关系。
+
+| 组件 | 许可证 |
+| --- | --- |
+| BusyBox 1.38.0 | GPL-2.0-only |
+| apk-tools 2.14.13（含 libfetch） | GPL-2.0-only / libfetch BSD-3-Clause |
+| musl wasm32 端口（commit `637b0d25dafa7e4740357f25fb0b5e3949f1ed1f`） | MIT |
+| zlib 1.3.2 | Zlib |
+| `hello` 1.0-r0 | MIT（包元数据 `L:MIT`） |
+| c6 工具链（仅构建期，不进入镜像） | 按上游项目 |
+| 页面/Worker 与 `c6os.wasm` | Apache-2.0（仓库 `LICENSE`） |
+
+- 部署站点上的 NOTICE 与许可证全文在 `licenses/`（构建后复制到站点根
+  `licenses/`），入口是 [`licenses/NOTICE.md`](licenses/NOTICE.md)。
+- 完整合规说明（组件 pin、上游 URL/校验和、GPL-2.0 源码获取、书面 offer、
+  法律审查边界）见
+  [`../../docs/wasm-alpine-licensing.md`](../../docs/wasm-alpine-licensing.md)。
+- GPL-2.0 组件的对应源码 = 上表 pin 的上游 tarball + 本仓库的
+  `tools/wasm-linux/build-busybox.sh`、`tools/wasm-apk/build-apk.sh`/
+  `pins.env`、patch/compat/EVP shim 等构建脚本。需要机器可读源码副本时，
+  通过 <https://github.com/c6lang/c6os/issues> 提出；该书面 offer 自分发
+  之日起至少三年有效。
+- **本说明不是法律意见**（not legal advice）；商业分发前请做独立法律审查。
+- `licenses/` 是站点根静态资产，**不会**写进 guest 镜像清单 `image.json`；
+  检查脚本会强制这一点。
+
 ## 边界
 
 - 镜像只有清单里的目录、41 个 BusyBox applet、`/usr/bin/apk` 和本地

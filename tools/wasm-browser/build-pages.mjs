@@ -12,6 +12,7 @@
  *     tty-layout.mjs       (SAB layout shared by page and worker)
  *     image.json           (image manifest)
  *     image/**             (manifest-listed files, e.g. image/bin/busybox)
+ *     licenses/**          (NOTICE + upstream license texts; NOT guest image files)
  *     tui.js host-worker.js net-worker.js coi-serviceworker.js
  *     config.js            (generated __B3_DEFAULTS__, never an API key)
  *     vendor/xterm/{xterm.js,xterm.css,LICENSE,VERSION}
@@ -30,6 +31,10 @@
  * tools/wasm-alpine-pages/browser/build.mjs and committed as static files.
  * They are copied, never rebuilt here.  image.json is validated against the
  * files under web/alpine/image/ (size + sha256) before dist is touched.
+ *
+ * web/alpine/licenses/ is hand-maintained provenance material: the upstream
+ * license texts and the deployment NOTICE.  It is copied to dist/licenses/
+ * and is deliberately NOT part of image.json (the guest filesystem manifest).
  *
  * Optional page defaults come from the environment and are written to
  * config.js (the Alpine page does not read it; the legacy TUI does):
@@ -54,6 +59,7 @@ const REPO_ROOT = path.resolve(HERE, '..', '..');
 const WEB = path.join(REPO_ROOT, 'web');
 const ALPINE = path.join(WEB, 'alpine');
 const ALPINE_IMAGE = path.join(ALPINE, 'image');
+const ALPINE_LICENSES = path.join(ALPINE, 'licenses');
 const DEFAULT_DIST = path.join(WEB, 'dist');
 const C6OS_WASM = process.env.PAGES_C6OS_WASM ||
   path.join(REPO_ROOT, 'build', 'wasm-load', 'c6os.wasm');
@@ -82,6 +88,20 @@ const ALPINE_FILES = [
   ['alpine-worker.bundle.js', 'alpine-worker.bundle.js'],
   ['tty-layout.mjs', 'tty-layout.mjs'],
   ['image.json', 'image.json'],
+];
+
+/* License/NOTICE files are published at the Pages root for humans and for
+ * GPL-2.0/MIT/BSD/Zlib/Apache-2.0 notices.  They must never be treated as
+ * guest filesystem entries in image.json. */
+const LICENSE_FILES = [
+  'NOTICE.md',
+  'BusyBox-GPL-2.0.txt',
+  'apk-tools-GPL-2.0.txt',
+  'apk-tools-libfetch-BSD.txt',
+  'musl-MIT.txt',
+  'zlib.txt',
+  'hello-MIT.txt',
+  'c6os-Apache-2.0.txt',
 ];
 
 /* Page text files scanned for absolute URLs / CDN references.  The generated
@@ -207,6 +227,25 @@ async function verifyText(dir, rel) {
   return text;
 }
 
+/* A license/NOTICE file is not a guest filesystem object.  Catch a manifest
+ * that tries to smuggle licenses/ into the image (or a future automated edit
+ * that confuses the Pages-root asset with a guest path). */
+function assertManifestHasNoLicenses(manifest) {
+  for (const entry of (manifest && manifest.entries) || []) {
+    if (!entry) continue;
+    const guestPath = String(entry.path || '');
+    const url = String(entry.url || '');
+    if (/(?:^|\/)licenses(?:\/|$)/i.test(guestPath) ||
+        /(?:^|\/)licenses(?:\/|$)/i.test(url)) {
+      throw new Error('Alpine image manifest must not list licenses/ ' +
+        '(they are Pages-root static assets): ' + (guestPath || url));
+    }
+  }
+  if (manifest && manifest.licenses !== undefined) {
+    throw new Error('Alpine image manifest must not have a licenses section');
+  }
+}
+
 /* Read and cross-check the committed Alpine image manifest before dist is
  * removed.  Every manifest file must exist under web/alpine/, match its
  * recorded size and sha256, and keep its URL relative to the site root. */
@@ -231,6 +270,7 @@ async function loadAlpineManifest() {
   if (!Array.isArray(manifest.entries) || manifest.entries.length === 0) {
     throw new Error('Alpine image manifest has no entries');
   }
+  assertManifestHasNoLicenses(manifest);
   const files = manifest.entries.filter((entry) =>
     entry && entry.kind === 'file');
   const busyboxEntry = files.find((entry) => entry.path === '/bin/busybox');
@@ -310,11 +350,35 @@ async function verifyPageRoles(dist) {
   if (/\.\/tui\.js/.test(index)) {
     throw new Error('dist/index.html still loads ./tui.js (TUI page leaked into root)');
   }
+  if (!/licenses\//.test(index)) {
+    throw new Error('dist/index.html has no licenses/ link in its footer');
+  }
   const agent = await fsp.readFile(path.join(dist, 'agent.html'), 'utf8');
   if (!/\.\/tui\.js/.test(agent)) {
     throw new Error('dist/agent.html does not load ./tui.js ' +
       '(the legacy uya-agent TUI must stay reachable)');
   }
+}
+
+/* Copy the hand-maintained license/NOTICE files verbatim and verify them by
+ * sha256.  They are NOT added to image.json. */
+async function verifyLicenses(dist) {
+  const checks = [];
+  for (const rel of LICENSE_FILES) {
+    const src = await fsp.readFile(path.join(ALPINE_LICENSES, rel));
+    const dstFile = path.join(dist, 'licenses', rel);
+    let dst;
+    try {
+      dst = await fsp.readFile(dstFile);
+    } catch (_) {
+      throw new Error('dist licenses/' + rel + ' is missing');
+    }
+    if (sha256(src) !== sha256(dst)) {
+      throw new Error('dist licenses/' + rel + ' sha256 mismatch');
+    }
+    checks.push('licenses/' + rel + '=' + dst.length + 'B');
+  }
+  return checks;
 }
 
 export async function buildPages(options = {}) {
@@ -338,6 +402,9 @@ export async function buildPages(options = {}) {
   const imageDir = await fsp.stat(ALPINE_IMAGE).catch(() => null);
   if (!imageDir || !imageDir.isDirectory()) {
     throw new Error('Alpine image directory missing: ' + ALPINE_IMAGE);
+  }
+  for (const rel of LICENSE_FILES) {
+    await statFile(path.join(ALPINE_LICENSES, rel), 'Alpine license file', 500);
   }
   const alpine = await loadAlpineManifest();
 
@@ -364,6 +431,17 @@ export async function buildPages(options = {}) {
   log('image/ <- web/alpine/image (' + alpine.files.length + ' files, ' +
     alpine.manifest.entries.length + ' manifest entries, busybox ' +
     alpine.busybox.bytes + ' B)');
+
+  // License texts and the deployment NOTICE are Pages-root static assets.
+  // They are copied as one directory so a partial update cannot publish a
+  // NOTICE that refers to a missing license text.
+  await fsp.cp(ALPINE_LICENSES, path.join(dist, 'licenses'), {
+    recursive: true,
+    force: true,
+    dereference: false,
+  });
+  log('licenses/ <- web/alpine/licenses (' + LICENSE_FILES.length +
+    ' required files; not part of image.json)');
 
   // Overwrite the committed empty shell with the build's public defaults.
   // Even with no PAGES_* environment this emits `{}` so the deployed page
@@ -406,6 +484,7 @@ export async function buildPages(options = {}) {
         ' B, manifest says ' + entry.bytes + ' B');
     }
   }
+  const licenseChecks = await verifyLicenses(dist);
 
   const agent = await fsp.stat(path.join(dist, 'wasm', 'uya-agent.wasm'));
   const kernel = await fsp.stat(path.join(dist, 'wasm', 'c6os.wasm'));
@@ -425,6 +504,7 @@ export async function buildPages(options = {}) {
     log('alpine worker (' + workerBytes + ' B) + image.json (' +
       alpine.manifest.entries.length + ' entries) + image/bin/busybox (' +
       alpine.busybox.bytes + ' B, sha256 ' + alpine.busybox.sha256 + ')');
+    log('licenses/: ' + licenseChecks.join(' '));
     log('legacy TUI: tui.js + workers + config.js + vendored xterm + ' +
       'wasm/c6os.wasm (' + kernel.size + ' B) + wasm/uya-agent.wasm (' +
       agent.size + ' B)');
@@ -434,10 +514,11 @@ export async function buildPages(options = {}) {
     dist,
     defaults,
     files: [...FILES.map(([, dst]) => dst),
-      ...ALPINE_FILES.map(([, dst]) => dst), 'image/'],
+      ...ALPINE_FILES.map(([, dst]) => dst), 'licenses/', 'image/'],
     indexKind: 'wasm-alpine-tty',
     index: { kind: 'wasm-alpine-tty', file: 'index.html', source: 'web/alpine/index.html' },
     agent: { file: 'agent.html', source: 'web/index-tui.html' },
+    licenses: { dir: 'licenses/', files: LICENSE_FILES },
     alpine: {
       workerBytes,
       imageEntries: alpine.manifest.entries.length,

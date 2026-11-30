@@ -271,3 +271,34 @@ socket**。`net-worker.js` 因此通过 WebSocket 连接一个独立部署的
   首帧。构建/验收超时可用 `B4_TIMEOUT_MS`、`B4_REPLY_TIMEOUT_MS` 调大。
 - 出口不可达（relay 连不上 / DoH 被挡 / 配置缺失）时验收打印
   `SKIP: no egress (...)`，不会用 mock 回复冒充成功。
+
+## 许可证与 NOTICE（部署）
+
+`web/dist/` 除了页面、`image/**` 和 `wasm/**`，还会发布一个**站点根静态
+目录 `licenses/`**（来源 `web/alpine/licenses/`，由
+`tools/wasm-browser/build-pages.mjs` 原样复制）：
+
+```text
+web/dist/licenses/
+  NOTICE.md
+  BusyBox-GPL-2.0.txt
+  apk-tools-GPL-2.0.txt
+  apk-tools-libfetch-BSD.txt
+  musl-MIT.txt
+  zlib.txt
+  hello-MIT.txt
+  c6os-Apache-2.0.txt
+```
+
+- `licenses/` **不是 guest 镜像文件**：不要把它写进 `image.json`，也不要
+  放进 `image/**`。`check-pages-alpine.mjs` 会断言 `image.json` 没有把
+  `licenses/` 当成 guest 条目。
+- Alpine 根页面 footer 有 `licenses/` 短链接（`./licenses/NOTICE.md`），
+  不影响终端输入。
+- 构建前会校验 8 个许可证/NOTICE 文件存在（>= 500 B），构建后按 sha256
+  校验复制结果；`check-pages-alpine.mjs` 还会检查页面链接、GPL/MIT/Zlib/
+  Apache 文本和 NOTICE 里的真实 pin。
+- 完整合规说明（组件 pin、版权、GPL-2.0 源码获取与书面 offer、法律审查
+  边界）见 [`../docs/wasm-alpine-licensing.md`](../docs/wasm-alpine-licensing.md)。
+- 上游版权不因编译成 wasm 而改变；本镜像是**非官方 Alpine**，不是法律
+  意见，商业分发前请做独立法律审查。

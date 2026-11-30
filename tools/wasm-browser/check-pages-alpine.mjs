@@ -8,23 +8,29 @@
  * No browser and no network are required.  It proves, against the assembled
  * directory, that:
  *   1. index.html is the wasm Alpine BusyBox TTY page, references only
- *      relative local assets, and has no root-absolute reference or CDN;
+ *      relative local assets, has no root-absolute reference or CDN, and has
+ *      a footer link to licenses/;
  *   2. the Alpine page runtime assets, the image manifest, image/bin/busybox,
- *      image/usr/bin/apk, the local /repo/wasm wasm package repository, and
- *      (for a full Pages dist) vendor/xterm/xterm.js and coi-serviceworker.js
- *      are present;
+ *      image/usr/bin/apk, the local /repo/wasm wasm package repository,
+ *      the licenses/NOTICE + upstream license texts, and (for a full Pages
+ *      dist) vendor/xterm/xterm.js and coi-serviceworker.js are present;
  *   2a. index.html, the page's tty-layout import and its Worker URL all carry
  *      the same ASSET_VERSION query, so a new page cannot reuse a stale
  *      cached Worker (the page/Worker cache-skew bug);
  *   3. image.json's busybox/apk/repo entries match the published files by
- *      size and sha256, /etc/apk/arch is wasm32, and the hello package is a
- *      gzip-compressed wasm-only package (never an x86 ELF);
+ *      size and sha256, /etc/apk/arch is wasm32, the hello package is a
+ *      gzip-compressed wasm-only package (never an x86 ELF), and licenses/
+ *      is NOT listed as a guest image entry;
  *   4. the page help names the real 41 BusyBox applets, /usr/bin/apk and
  *      /repo/wasm, and says official x86_64 packages are not usable;
- *   5. the legacy uya-agent TUI is still published as agent.html when this is
+ *   5. the deployment NOTICE names the real pins (BusyBox 1.38.0, apk-tools
+ *      2.14.13, musl commit, zlib 1.3.2), the GPL-2.0-only source offer, and
+ *      the "not official Alpine" / "not legal advice" statements;
+ *   6. the legacy uya-agent TUI is still published as agent.html when this is
  *      a full web/dist tree (web/alpine itself is only the Alpine source);
- *   6. a plain static HTTP server returns 200 for the page, bundle, manifest,
- *      busybox, apk, repo index/package, with the expected bytes.
+ *   7. a plain static HTTP server returns 200 for the page, bundle, manifest,
+ *      busybox, apk, repo index/package, and every NOTICE/license file, with
+ *      the expected bytes.
  *
  * Success ends with exactly:  PASS: Alpine Pages layout
  * Failure prints the reason and exits 1; the script is read-only and safe to
@@ -43,6 +49,20 @@ const DEFAULT_ROOT = path.join(WEB, 'alpine');
 const EXPECTED_ASSET_VERSION = '4';
 const EXPECTED_APPLET_COUNT = 41;
 
+/* License/NOTICE files are Pages-root static assets, not guest files.  They
+ * are required in both the committed web/alpine source tree and a web/dist
+ * deployment; image.json must never list them. */
+const LICENSE_FILES = [
+  'licenses/NOTICE.md',
+  'licenses/BusyBox-GPL-2.0.txt',
+  'licenses/apk-tools-GPL-2.0.txt',
+  'licenses/apk-tools-libfetch-BSD.txt',
+  'licenses/musl-MIT.txt',
+  'licenses/zlib.txt',
+  'licenses/hello-MIT.txt',
+  'licenses/c6os-Apache-2.0.txt',
+];
+
 /* Files every Alpine tree must publish.  xterm and coi-serviceworker live at
  * the Pages root and are verified there for a source tree. */
 const ALPINE_REQUIRED_FILES = [
@@ -57,6 +77,7 @@ const ALPINE_REQUIRED_FILES = [
   'image/lib/apk/db/installed',
   'image/repo/wasm/wasm32/APKINDEX.tar.gz',
   'image/repo/wasm/wasm32/hello-1.0-r0.apk',
+  ...LICENSE_FILES,
 ];
 const DIST_EXTRA_FILES = [
   'agent.html',
@@ -74,6 +95,7 @@ const ALPINE_HTTP_PATHS = [
   '/image/usr/bin/apk',
   '/image/repo/wasm/wasm32/APKINDEX.tar.gz',
   '/image/repo/wasm/wasm32/hello-1.0-r0.apk',
+  ...LICENSE_FILES.map((rel) => '/' + rel),
 ];
 
 const MIME = {
@@ -164,6 +186,9 @@ async function checkAlpinePage(root, dist) {
   }
   if (/23 BusyBox applets/i.test(html)) {
     throw new Error('index.html still carries the stale 23-applet help text');
+  }
+  if (!/(?:href)\s*=\s*["']\.?\/?licenses\//i.test(html)) {
+    throw new Error('index.html has no licenses/ footer link');
   }
 
   const refs = [];
@@ -294,6 +319,20 @@ async function checkImage(root) {
   if (!Array.isArray(manifest.entries) || manifest.entries.length === 0) {
     throw new Error('image.json has no entries array');
   }
+  if (manifest.licenses !== undefined) {
+    throw new Error('image.json must not have a licenses section ' +
+      '(licenses/ is a Pages-root asset, not a guest file)');
+  }
+  for (const entry of manifest.entries) {
+    if (!entry) continue;
+    const guestPath = String(entry.path || '');
+    const url = String(entry.url || '');
+    if (/(?:^|\/)licenses(?:\/|$)/i.test(guestPath) ||
+        /(?:^|\/)licenses(?:\/|$)/i.test(url)) {
+      throw new Error('image.json lists licenses/ as a guest image file: ' +
+        (guestPath || url));
+    }
+  }
   const files = manifest.entries.filter((entry) =>
     entry && entry.kind === 'file');
   const fileEntry = (guestPath) =>
@@ -411,6 +450,65 @@ async function checkImage(root) {
     applets: Number.isInteger(manifest.busybox &&
       manifest.busybox.applets && manifest.busybox.applets.length)
       ? manifest.busybox.applets.length : null,
+  };
+}
+
+/* The license/NOTICE set is the deployed compliance surface.  Check that all
+ * files exist, the full GPL/MIT/Zlib/Apache texts are really there, and the
+ * NOTICE names the actual pins and the source offer. */
+async function checkLicenses(root) {
+  const texts = new Map();
+  for (const rel of LICENSE_FILES) {
+    await requireFile(root, rel, 500);
+    const text = await fsp.readFile(path.join(root, rel), 'utf8');
+    if (!text.trim()) throw new Error(rel + ' is empty');
+    texts.set(rel, text);
+  }
+
+  const notice = texts.get('licenses/NOTICE.md');
+  const noticeChecks = [
+    ['BusyBox 1.38.0', /BusyBox\s+1\.38\.0/],
+    ['apk-tools 2.14.13', /apk-tools\s+2\.14\.13/],
+    ['musl commit', /637b0d25dafa7e4740357f25fb0b5e3949f1ed1f/],
+    ['zlib 1.3.2', /zlib\s+1\.3\.2/i],
+    ['GPL-2.0-only', /GPL-2\.0-only/],
+    ['MIT', /\bMIT\b/],
+    ['not official Alpine', /not\s+(?:an\s+)?official\s+Alpine/i],
+    ['not legal advice', /not\s+legal\s+advice/i],
+    ['written source offer', /written\s+(?:source\s+)?offer/i],
+    ['source repository', /github\.com\/c6lang\/c6os/i],
+  ];
+  for (const [label, re] of noticeChecks) {
+    if (!re.test(notice)) {
+      throw new Error('licenses/NOTICE.md does not mention ' + label);
+    }
+  }
+
+  const gplNeedles = [
+    ['licenses/BusyBox-GPL-2.0.txt', /GNU GENERAL PUBLIC LICENSE/],
+    ['licenses/BusyBox-GPL-2.0.txt', /Version 2, June 1991/],
+    ['licenses/apk-tools-GPL-2.0.txt', /GNU GENERAL PUBLIC LICENSE/],
+    ['licenses/apk-tools-GPL-2.0.txt', /Version 2, June 1991/],
+    ['licenses/apk-tools-libfetch-BSD.txt', /Redistribution and use in source and binary forms/],
+    ['licenses/apk-tools-libfetch-BSD.txt', /Dag-Erling/],
+    ['licenses/musl-MIT.txt', /Permission is hereby granted/],
+    ['licenses/musl-MIT.txt', /Rich Felker/],
+    ['licenses/zlib.txt', /This software is provided 'as-is'/],
+    ['licenses/zlib.txt', /Jean-loup Gailly/],
+    ['licenses/hello-MIT.txt', /Permission is hereby granted/],
+    ['licenses/c6os-Apache-2.0.txt', /Apache License/],
+    ['licenses/c6os-Apache-2.0.txt', /Version 2\.0, January 2004/],
+  ];
+  for (const [rel, re] of gplNeedles) {
+    if (!re.test(texts.get(rel))) {
+      throw new Error(rel + ' does not contain the expected license text (' +
+        re + ')');
+    }
+  }
+
+  return {
+    files: LICENSE_FILES.slice(),
+    noticeBytes: Buffer.byteLength(notice, 'utf8'),
   };
 }
 
@@ -549,6 +647,16 @@ async function checkHttp(root, image, dist) {
           throw new Error('GET /agent.html content-type is ' +
             (result.headers['content-type'] || '<none>'));
         }
+      } else if (rel.startsWith('/licenses/')) {
+        if (!/text\/(?:plain|markdown)/i.test(
+          result.headers['content-type'] || '')) {
+          throw new Error('GET ' + rel + ' content-type is ' +
+            (result.headers['content-type'] || '<none>'));
+        }
+        if (rel === '/licenses/NOTICE.md' &&
+            !/not legal advice/i.test(result.body.toString('utf8'))) {
+          throw new Error('GET /licenses/NOTICE.md does not carry the NOTICE');
+        }
       }
     }
   } finally {
@@ -585,6 +693,7 @@ export async function checkPagesAlpine(options = {}) {
     throw new Error('image.json lists ' + image.applets +
       ' BusyBox applets, expected ' + EXPECTED_APPLET_COUNT);
   }
+  const licenses = await checkLicenses(root);
   const httpChecks = await checkHttp(root, image, dist);
 
   if (!quiet) {
@@ -599,6 +708,8 @@ export async function checkPagesAlpine(options = {}) {
       ' files, busybox ' + image.busyboxBytes + ' B, apk ' +
       image.apkBytes + ' B (' + EXPECTED_ASSET_VERSION + '), ' +
       'repo hello ' + image.repoPackageBytes + ' B');
+    log('licenses: ' + licenses.files.length + ' files, NOTICE ' +
+      licenses.noticeBytes + ' B (not a guest image entry)');
     log('http: ' + httpChecks.join(' '));
   }
   return {
@@ -607,6 +718,7 @@ export async function checkPagesAlpine(options = {}) {
     files,
     page,
     script,
+    licenses,
     image: {
       entries: image.entries,
       files: image.files,
