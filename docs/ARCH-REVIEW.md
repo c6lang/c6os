@@ -16093,3 +16093,29 @@ node 未绑定）仍走不到 lmacProcessTxSuccess，TX-done 状态机必须真�
 **目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
 根因最终确认不变：必须真实硬件 TX-done 中断 + ap-found 真实 node 绑定
 （需多周 RTOS 地基重构/稳定 AP 扫描）。所有软件单变量与集成路径穷尽。
+
+### §3161-§3166 第292轮 sub-55：ap-found时序可解，但MAC层铁证TX链停摆
+
+攻坚 ap-found 回调时序（最后一个软件层面假设）：
+- 基线：`ap found`×1（i=50 s3_connect_prep），但推状态函数被门控无消费者；
+- IC_SET_TRC+VIF_NODE_FIX 集成：库定时器链改变致 `no timer handle`、
+  回调 cb=0/E4=0（时序确实偶发）；
+- `S3_AUTH_TIMING` 直接推：`state->AUTH`、AUTH timer arm、
+  `[cone] r=1`（node 回退绑定 vif+228 成功），仍 auth timeout + rst:0xc×4；
+- **回调优先 + 下一轮消费 + sub-44**：`ap found`=4、`cb=1`（回调稳定命中）、
+  E4=0x3fcd1678 合法 node、AUTH timer 4/4 正常 arm —— **回调时序问题已解决**。
+  但 `m f auth=0`、`send_mgmt=0`、tx 恒8，
+  **MAC 自身日志 311× "previous beacon was not Tx done"**。
+
+⇒ MAC 层直接报告：连 beacon 都没完成 TX-done，AUTH 帧不可能发出。
+这是从 MAC 自身独立印证 sub-49/51/54 的最硬证据：必须真实硬件
+TX-done 中断/RTOS 向量上下文地基，软件回调时序与消息合成均不可达。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38（wifi_glue.c=513979d9）、
+`cone0=126 tx=9 rst:c=0 apfound=1`、git 干净。
+
+### §3167 第292轮最终状态（根因链完全闭合）
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+所有软件层（回调时序已解决、消息合成、寄存器、泵、过滤器、PHY、帧结构）
+与 MAC 层铁证（311× beacon not Tx done）一致指向：需多周 RTOS 中断
+地基重构。这是需独立立项的系统工程，非当前单变量作业可及。
