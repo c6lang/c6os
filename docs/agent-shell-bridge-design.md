@@ -104,7 +104,41 @@ agent 的 `bash` 工具调用走到 `[guest-exec] rc=0 out=15B`，界面输出
 边界：这是 **host/guest bridge（V1-V3 档）**，不是真 fork/exec，也不是
 V4；默认 agent artifact 不含该补丁。
 
-## 5. 风险
+## 5. R9b：agent 驱动的 clone+make（已通过，host git 桥）
+
+`tools/wasm-v4/check-agent-vps.mjs` 不再由宿主脚本代跑命令，而是：
+
+1. 在临时目录里铺好 guest root：guest `/bin/sh`、`make.wasm`、c6/ll-link/
+   merge/validate、busybox 工具；
+2. 启动 patched `agent-guest-exec.wasm`，给真实 uya-agent 一个两步提示；
+3. 只接受 agent 自己发出的两次 `bash` 工具调用：
+   - `git clone file://<repo> /work/c6os` → `native-git-clone`（V1 host git 桥）；
+   - `make check-wasm-core`，cwd=`/work/c6os` → `guest-make`
+     （guest make/c6/ll-link/merge/validate，`hostExec: disabled`）；
+4. 校验 `.git`、`PASS: wasm-validate: c6os`、以及
+   `build/wasm-core/c6os.wasm`（127639 B，magic `0061736d`）。
+
+已验证两次真实 LLM 会话：
+
+- `/tmp/check-agent-vps2.log`：`native-git-clone rc=0`、`guest-make rc=0`、
+  validator PASS、artifact 127639 B；末行
+  `PASS: agent-driven V1-V3 clone+build inside wasm-linux`；
+- `/tmp/r9b-self-check.log`：同一 harness 自跑，49 秒，exit 0，PASS，artifact
+  127639 B；guest clone 的 HEAD 为 `51232d6`。
+
+边界与已知问题：
+
+- 这是 **V1-V3（host git 桥）**：`git clone` 由宿主 git 执行，clone 结果写进
+  导出的 guest root；编译和校验全部在 guest wasm 内完成，没有 host spawn make。
+- 不是 V4：没有真 fork/exec，也没有纯 guest 的 TCP/DNS/git。
+- 真实 LLM 有随机性：一次验证跑里模型把 `git clone` 放进了 guest sh，
+  `guest-sh rc=126`、`guest-make rc=2`，harness 正确判 FAIL；目前依赖提示
+  词和两次成功样本，尚未加确定性 mock/自动重试。
+- harness 的断言不依赖 `run-agent.mjs` 的最终回复启发式；因此日志里可能出现
+  `runner rc=1`，但 `check-agent-vps.mjs` 仍可用命令路由日志和 artifact 判定
+  PASS。最终回复检测的通用修复仍待单独处理。
+
+## 6. 风险
 
 - 生成 C 的单 TU 结构很大，替换 `sh_run_foreground` 的签名/结构体字段
   必须与 `Buf` 布局一致；先用最小编译验证。
