@@ -72,6 +72,13 @@
  *   403 clock_gettime64 412 utimensat_time64 414 ppoll_time64
  *   439 faccessat2
  *  1000 host exec bridge (opt-in; see `options.hostExec` below)
+ *   1001 pty pair: syscall(1001, int fds[2], flags) -> {master, slave}
+ *        (host extension used by the guest openpty shim; no /dev/pts node)
+ *
+ * PTYs are real duplex fd descriptions sharing two in-memory byte queues.
+ * TCGETS/TCSETS* and TIOCGWINSZ/TIOCSWINSZ operate on per-pair state; ECHO
+ * and ICANON are honoured for master->slave input.  Job control (fg/bg,
+ * process groups, session leader and controlling terminal) is NOT supported.
  *
  * The filesystem side lives in vfs.mjs: guest "/" is a real host directory
  * (`--root`, default the host cwd), with a chroot-style `..` check plus a
@@ -177,9 +184,24 @@ const POLLHUP = 0x0010;
 const POLLRDNORM = 0x0040;
 const POLLWRNORM = 0x0100;
 
+/* Verified against the pinned musl wasm32 sysroot:
+ *   include/bits/ioctl.h: TCGETS/TCSETS/TCSETSW/TCSETSF, TIOCGWINSZ/TIOCSWINSZ
+ *   include/bits/termios.h: struct termios (60 bytes), ICANON, ECHO, VEOF
+ */
 const TCGETS = 0x5401;
+const TCSETS = 0x5402;
+const TCSETSW = 0x5403;
+const TCSETSF = 0x5404;
 const TIOCGWINSZ = 0x5413;
+const TIOCSWINSZ = 0x5414;
 const FIONREAD = 0x541b;
+const PTY_ICANON = 0x0002;
+const PTY_ECHO = 0x0008;
+const PTY_VEOF = 4;
+
+/* Host extension: obtain a real master/slave fd pair.  Linux has no openpty
+ * syscall, so the guest shim calls this instead of faking /dev/ptmx. */
+const SYS_PTY_PAIR = 1001;
 
 /*
  * Socket numbers are asm-generic / musl wasm32, NOT x86-64: the generated
@@ -357,6 +379,10 @@ export function runWasm(wasmPath, options = {}) {
 				// sides must be counted or close/EOF would be a guess.
 				else if (desc.kind === 'socket' &&
 					(endpoint === 'read' ? desc.rpipe === pipe : desc.wpipe === pipe)) n++;
+				// A pty fd is duplex, but it still owns one queue per
+				// direction; EOF/EPIPE must follow the live fd tables.
+				else if (desc.kind === 'pty' &&
+					(endpoint === 'read' ? desc.rpipe === pipe : desc.wpipe === pipe)) n++;
 			}
 		}
 		return n;
@@ -382,6 +408,10 @@ export function runWasm(wasmPath, options = {}) {
 			if (desc) {
 				if (desc.kind === 'pipe') pipes.add(desc.pipe);
 				else if (desc.kind === 'socket') pipes.add(desc.wpipe);
+				else if (desc.kind === 'pty') {
+					pipes.add(desc.rpipe);
+					pipes.add(desc.wpipe);
+				}
 				table._release(desc);
 			}
 		}
@@ -848,7 +878,7 @@ export function runWasm(wasmPath, options = {}) {
 	function isPipeFd(fd) {
 		try {
 			const kind = vfs._get(fd).kind;
-			return kind === 'pipe' || kind === 'socket';
+			return kind === 'pipe' || kind === 'socket' || kind === 'pty';
 		} catch {
 			return false;
 		}
@@ -875,7 +905,7 @@ export function runWasm(wasmPath, options = {}) {
 
 	function queueFor(fd, endpoint) {
 		const desc = vfs._get(fd);
-		if (desc.kind === 'socket') return socketQueue(desc, endpoint);
+		if (desc.kind === 'socket' || desc.kind === 'pty') return socketQueue(desc, endpoint);
 		if (desc.kind === 'pipe' && desc.endpoint === endpoint) return desc.pipe;
 		throw new VfsError(E.EBADF);
 	}
@@ -906,6 +936,94 @@ export function runWasm(wasmPath, options = {}) {
 		view().setInt32(asU32(fdsPtr), fd0, true);
 		view().setInt32(asU32(fdsPtr) + 4, fd1, true);
 		return 0;
+	}
+
+	/*
+	 * A PTY pair joins two of the same byte queues crosswise, plus real
+	 * per-pair termios/winsize state and a minimal line discipline.  There
+	 * are no host fds, no host processes and no precomputed bytes: master
+	 * writes become slave input (optionally echoed/canonical), slave writes
+	 * become master input, and closes really change the fd refcounts.
+	 */
+	let ptySeq = 0;
+
+	function appendQueue(queue, bytes) {
+		if (pipeEndCount(queue, 'read') === 0) return -E.EPIPE;
+		if (queue.data.length + bytes.length > PIPE_MAX) return -E.EAGAIN;
+		queue.data = Buffer.concat([queue.data, bytes]);
+		wakePipeReaders(queue);
+		return bytes.length;
+	}
+
+	function ptyInput(tty, bytes) {
+		const lflag = tty.termios.readUInt32LE(12);
+		const echo = (lflag & PTY_ECHO) !== 0;
+		const canonical = (lflag & PTY_ICANON) !== 0;
+		const veof = tty.termios[17 + PTY_VEOF];
+		let echoed = Buffer.alloc(0);
+		let delivered = Buffer.alloc(0);
+		for (const byte of bytes) {
+			const one = Buffer.from([byte]);
+			if (echo && byte !== veof) echoed = Buffer.concat([echoed, one]);
+			if (!canonical) {
+				delivered = Buffer.concat([delivered, one]);
+				continue;
+			}
+			if (byte === veof) {
+				delivered = Buffer.concat([delivered, tty.pending]);
+				tty.pending = Buffer.alloc(0);
+			} else {
+				tty.pending = Buffer.concat([tty.pending, one]);
+				if (byte === 10) {
+					delivered = Buffer.concat([delivered, tty.pending]);
+					tty.pending = Buffer.alloc(0);
+				}
+			}
+		}
+		if (echoed.length) {
+			const n = appendQueue(tty.b2a, echoed);
+			if (n < 0) return n;
+		}
+		if (delivered.length) return appendQueue(tty.a2b, delivered);
+		return bytes.length; // canonical mode may buffer a partial line
+	}
+
+	function sysPtyPair(fdsPtr, flags) {
+		checkRange(fdsPtr, 8);
+		const fl = asI32(flags) & ~(openFlags.CLOEXEC | openFlags.NONBLOCK);
+		if (fl !== 0) return -E.EINVAL;
+		const cloexec = !!(asI32(flags) & openFlags.CLOEXEC);
+		const nonblock = !!(asI32(flags) & openFlags.NONBLOCK);
+		const a2b = newQueue(nonblock); // master input -> slave
+		const b2a = newQueue(nonblock); // slave output -> master
+		const winsize = Buffer.alloc(WINSIZE_SIZE);
+		winsize.writeUInt16LE(24, 0);
+		winsize.writeUInt16LE(80, 2);
+		const tty = {
+			id: ++ptySeq, termios: defaultTermios(), winsize,
+			pending: Buffer.alloc(0), a2b, b2a,
+		};
+		const masterFd = vfs._alloc({
+			kind: 'pty', tty, endpoint: 'master', rpipe: b2a, wpipe: a2b,
+			refs: 1, cloexec, nonblock,
+		});
+		const slaveFd = vfs._alloc({
+			kind: 'pty', tty, endpoint: 'slave', rpipe: a2b, wpipe: b2a,
+			refs: 1, cloexec, nonblock,
+		});
+		view().setInt32(asU32(fdsPtr), masterFd, true);
+		view().setInt32(asU32(fdsPtr) + 4, slaveFd, true);
+		return 0;
+	}
+
+	function ptyWrite(fd, ptr, len) {
+		const desc = vfs._get(fd);
+		if (desc.kind !== 'pty') return pipeWrite(fd, ptr, len);
+		if (len === 0) return 0;
+		const bytes = getBytes(ptr, len);
+		return desc.endpoint === 'master'
+			? ptyInput(desc.tty, bytes)
+			: appendQueue(desc.wpipe, bytes);
 	}
 
 	function pipeRead(fd, ptr, len) {
@@ -947,8 +1065,16 @@ export function runWasm(wasmPath, options = {}) {
 
 	function closePipeFd(fd) {
 		const desc = vfs._get(fd);
-		if (desc.kind !== 'pipe' && desc.kind !== 'socket') return false;
+		if (desc.kind !== 'pipe' && desc.kind !== 'socket' && desc.kind !== 'pty') return false;
 		vfs.fds[asI32(fd)] = null;
+		if (desc.kind === 'pty') {
+			// Both halves of the pair are duplex: dropping either fd can
+			// make the peer's read queue reach real EOF.
+			for (const queue of [desc.rpipe, desc.wpipe]) {
+				if (pipeEndCount(queue, 'write') === 0) wakePipeReaders(queue);
+			}
+			return true;
+		}
 		const writeQueue = desc.kind === 'socket' ? desc.wpipe
 			: (desc.endpoint === 'write' ? desc.pipe : null);
 		if (writeQueue && pipeEndCount(writeQueue, 'write') === 0) wakePipeReaders(writeQueue);
@@ -1111,7 +1237,10 @@ export function runWasm(wasmPath, options = {}) {
 	function sysWrite(fd, ptr, len) {
 		len = asI32(len);
 		if (len < 0) return -E.EINVAL;
-		if (isPipeFd(fd)) return pipeWrite(fd, ptr, len);
+		if (isPipeFd(fd)) {
+			return vfs._get(fd).kind === 'pty'
+				? ptyWrite(fd, ptr, len) : pipeWrite(fd, ptr, len);
+		}
 		return vfs.write(asI32(fd), getBytes(ptr, len));
 	}
 
@@ -1140,7 +1269,8 @@ export function runWasm(wasmPath, options = {}) {
 			let n;
 			try {
 				n = isPipeFd(fd)
-					? pipeWrite(fd, bufPtr, bufLen)
+					? (vfs._get(fd).kind === 'pty'
+						? ptyWrite(fd, bufPtr, bufLen) : pipeWrite(fd, bufPtr, bufLen))
 					: vfs.write(asI32(fd), getBytes(bufPtr, bufLen));
 				if (n < 0) throw new VfsError(-n);
 			} catch (err) {
@@ -1206,10 +1336,11 @@ export function runWasm(wasmPath, options = {}) {
 		let kstat;
 		if (isPipeFd(fd)) {
 			const desc = vfs._get(fd);
-			const queue = desc.kind === 'socket' ? desc.rpipe : desc.pipe;
+			const queue = desc.kind === 'pipe' ? desc.pipe : desc.rpipe;
 			kstat = {
 				...vfs._syntheticStdKstat(),
-				mode: desc.kind === 'socket' ? 0o140000 : 0o10000,
+				mode: desc.kind === 'socket' ? 0o140000
+					: (desc.kind === 'pty' ? 0o020000 : 0o10000),
 				size: BigInt(queue.data.length),
 			};
 		} else {
@@ -1357,7 +1488,7 @@ export function runWasm(wasmPath, options = {}) {
 		if (desc.kind === 'pipe') {
 			return desc.endpoint === 'read' ? desc.pipe.data.length : 0;
 		}
-		if (desc.kind === 'socket') return desc.rpipe.data.length;
+		if (desc.kind === 'socket' || desc.kind === 'pty') return desc.rpipe.data.length;
 		if (desc.kind === 'std') {
 			if (desc.hostFd !== 0) return null; // stdout/stderr: write-only here
 			// Node has no portable non-blocking "bytes waiting" query on
@@ -1383,7 +1514,9 @@ export function runWasm(wasmPath, options = {}) {
 		if (desc.kind === 'pipe') {
 			return desc.endpoint === 'write' && pipeEndCount(desc.pipe, 'read') > 0;
 		}
-		if (desc.kind === 'socket') return pipeEndCount(desc.wpipe, 'read') > 0;
+		if (desc.kind === 'socket' || desc.kind === 'pty') {
+			return pipeEndCount(desc.wpipe, 'read') > 0;
+		}
 		if (desc.kind === 'std') return desc.hostFd === 1 || desc.hostFd === 2;
 		// Regular files are always poll-writable (as on Linux); directory and
 		// O_PATH handles have no determined write readiness.
@@ -1415,16 +1548,46 @@ export function runWasm(wasmPath, options = {}) {
 	function sysIoctl(fd, request, ptr) {
 		fd = asI32(fd);
 		request = asU32(request);
-		const hostFd = vfs.stdFd(fd);
+		const desc = vfs._get(fd);
+		const ptyDesc = desc.kind === 'pty' ? desc : null;
+		const hostFd = desc.kind === 'std' ? desc.hostFd : -1;
 		switch (request) {
 			case TCGETS: {
-				if (hostFd < 0 || !isTtyHostFd(hostFd)) return -E.ENOTTY;
+				if (ptyDesc) {
+					putBytes(ptr, ptyDesc.tty.termios);
+					return 0;
+				}
+				if (!isTtyHostFd(hostFd)) return -E.ENOTTY;
 				putBytes(ptr, defaultTermios());
 				return 0;
 			}
+			case TCSETS:
+			case TCSETSW:
+			case TCSETSF: {
+				// Store the guest's real bytes, per PTY pair.  Without a PTY
+				// there is no terminal state to change: never fake success.
+				if (!ptyDesc) return -E.ENOTTY;
+				checkRange(ptr, TERMIOS_SIZE);
+				ptyDesc.tty.termios = Buffer.from(getBytes(ptr, TERMIOS_SIZE));
+				if (request === TCSETSF) { // TCSAFLUSH: discard unread input
+					ptyDesc.tty.pending = Buffer.alloc(0);
+					ptyDesc.tty.a2b.data = Buffer.alloc(0);
+				}
+				return 0;
+			}
 			case TIOCGWINSZ: {
-				if (hostFd < 0) return -E.ENOTTY;
+				if (ptyDesc) {
+					putBytes(ptr, ptyDesc.tty.winsize);
+					return 0;
+				}
+				if (!isTtyHostFd(hostFd)) return -E.ENOTTY;
 				putBytes(ptr, ioctlWinsize());
+				return 0;
+			}
+			case TIOCSWINSZ: {
+				if (!ptyDesc) return -E.ENOTTY;
+				checkRange(ptr, WINSIZE_SIZE);
+				ptyDesc.tty.winsize = Buffer.from(getBytes(ptr, WINSIZE_SIZE));
 				return 0;
 			}
 			case FIONREAD: {
@@ -1455,7 +1618,7 @@ export function runWasm(wasmPath, options = {}) {
 			case 3: { // F_GETFL
 				if (isPipeFd(fd)) {
 					const desc = vfs._get(fd);
-					const base = desc.kind === 'socket' ? openFlags.RDWR
+					const base = (desc.kind === 'socket' || desc.kind === 'pty') ? openFlags.RDWR
 						: (desc.endpoint === 'read' ? openFlags.RDONLY : openFlags.WRONLY);
 					return base | (desc.statusFlags ?? 0) | (desc.nonblock ? openFlags.NONBLOCK : 0);
 				}
@@ -2208,6 +2371,8 @@ export function runWasm(wasmPath, options = {}) {
 			}
 			case SYS_SOCKETPAIR: // socketpair(domain, type, protocol, fds[2])
 				return sysSocketpair(a1, a2, a3, a4);
+			case SYS_PTY_PAIR: // openpty shim: syscall(1001, fds[2], flags)
+				return sysPtyPair(a1, a2);
 			case 61:
 				return sysGetdents64(a1, a2, a3);
 			case 62:
