@@ -33,12 +33,9 @@ LINUX_BUILD=${WASM_LINUX_BUILD_DIR:-$REPO/build/wasm-linux}
 SH_WASM=${WASM_LINUX_SH:-$LINUX_BUILD/sh-async.wasm}
 MAKE_WASM=${WASM_LINUX_MAKE:-$LINUX_BUILD/make-recipe-async.wasm}
 
-# Exactly the applets compiled into the pinned BusyBox build (23 total).
-# `ash` and `sh` are two names for the same applet.
-APPLETS=(
-	ash awk cat cut echo false grep head ls mkdir printf pwd rm sed sh
-	sort stat tail touch tr true uname wc
-)
+# Applets are enumerated from the copied BusyBox module itself (below), so
+# this list can never drift from what was actually compiled and linked.
+APPLETS=()
 
 die() {
 	printf 'FAIL: wasm-alpine-image: %s\n' "$*" >&2
@@ -68,7 +65,7 @@ json_escape() {
 
 rm -rf "$IMAGE"
 mkdir -p "$IMAGE/bin" "$IMAGE/etc" "$IMAGE/dev" "$IMAGE/home/user" \
-	"$IMAGE/tmp" "$IMAGE/var/tmp" "$IMAGE/usr/bin" "$IMAGE/proc/self"
+	"$IMAGE/root" "$IMAGE/tmp" "$IMAGE/var/tmp" "$IMAGE/usr/bin" "$IMAGE/proc"
 
 # ---- binaries -----------------------------------------------------------
 
@@ -80,17 +77,20 @@ if [ -f "$MAKE_WASM" ]; then
 	chmod 755 "$IMAGE/bin/make"
 fi
 
-# Relative symlinks: bin/<applet> -> busybox.  BusyBox dispatches on the
-# basename of argv[0], so no wrapper scripts are needed.
+# Enumerate the real applet table of the module just copied, through the same
+# wasm-linux host the guest runs on.  Relative symlinks bin/<applet> -> busybox
+# are enough because BusyBox dispatches on argv[0]'s basename.
+NODE_BIN=${NODE:-node}
+command -v "$NODE_BIN" >/dev/null 2>&1 || die "node is required to enumerate BusyBox applets"
+mapfile -t APPLETS < <(
+	WASM_LINUX_HOST_QUIET=1 "$NODE_BIN" "$REPO/tools/wasm-linux/linux-host.mjs" \
+		--root "$IMAGE" "$IMAGE/bin/busybox" --list
+)
+[ "${#APPLETS[@]}" -ge 23 ] || die "busybox --list returned ${#APPLETS[@]} applets (expected at least 23)"
 for applet in "${APPLETS[@]}"; do
-	ln -s busybox "$IMAGE/bin/$applet"
+	[ "$applet" = busybox ] && continue
+	ln -sf busybox "$IMAGE/bin/$applet"
 done
-
-# BusyBox ash re-executes itself via bb_busybox_exec_path (/proc/self/exe)
-# for applets that are not NOEXEC (cat, head, awk, ...).  linux-host's VFS is
-# a plain directory, so provide the path as a relative symlink to the real
-# module; without it those applets fail with `execve: /proc/self/exe`.
-ln -s ../../bin/busybox "$IMAGE/proc/self/exe"
 
 # ---- configuration files ------------------------------------------------
 

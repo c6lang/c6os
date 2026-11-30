@@ -7,10 +7,18 @@
  * lands outside the root is rejected with EACCES (this also covers symlinks
  * that point out of the tree).
  *
+ * A virtual /proc can be mounted on top of the host tree (options.procfs).
+ * It is *not* a host directory: lookup/readdir/readlink/stat are answered by
+ * the provider, and /proc is read-only.  Unknown names under /proc are ENOENT
+ * rather than falling through to the host's own /proc.  The provider in
+ * linux-host.mjs builds every file from the live guest process table,
+ * monotonic clocks and the host's memory counters -- there are no canned
+ * process lists.
+ *
  * Deliberate limits:
  *   - no inode model: fds remember host paths, so fstat/fchdir work but a
  *     rename of an already-open directory may leave a stale guest path;
- *   - no mount points, no permissions beyond what the host kernel enforces;
+ *   - no general mount table (the one virtual mount is /proc);
  *   - regular files are host fds with an explicit position (dup shares the
  *     description, so it also shares the position, like POSIX);
  *   - directories are host paths enumerated with readdirSync; getdents64
@@ -191,6 +199,16 @@ function clampBig(value, min, max) {
 	return value;
 }
 
+/** Stable, collision-resistant-enough inode for a virtual path. */
+function syntheticIno(guestPath) {
+	let h = 2166136261;
+	for (let i = 0; i < guestPath.length; i++) {
+		h ^= guestPath.charCodeAt(i);
+		h = Math.imul(h, 16777619);
+	}
+	return (h >>> 0) & 0x7fffffff || 1;
+}
+
 /* ---- Vfs --------------------------------------------------------------- */
 
 export class Vfs {
@@ -198,6 +216,10 @@ export class Vfs {
 	 * @param {object} [options]
 	 * @param {string} [options.root] host directory exported as guest "/"
 	 * @param {string} [options.cwd] initial guest cwd (default "/")
+	 * @param {object|null} [options.procfs] virtual /proc provider.  It exposes
+	 *        lookup(pid, guestPath, {follow}) -> node|null and is implemented
+	 *        in linux-host.mjs from the live guest process table.
+	 * @param {number|null} [options.procPid] guest pid owning this view
 	 */
 	constructor(options = {}) {
 		const root = path.resolve(options.root ?? process.cwd());
@@ -214,6 +236,8 @@ export class Vfs {
 			throw new Error(`wasm-linux cwd must be an absolute guest path, got ${this.cwd}`);
 		}
 		this.cwd = this._normalizeGuest(this.cwd).guest;
+		this.procfs = options.procfs ?? null;
+		this.procPid = options.procPid ?? null;
 
 		/** @type {Array<object|null>} fd slot -> file description */
 		this.fds = [
@@ -321,7 +345,10 @@ export class Vfs {
 	flagsOf(fd) {
 		const desc = this._get(fd);
 		if (desc.kind === 'file') return desc.flags >>> 0;
-		if (desc.kind === 'dir') return openFlags.RDONLY | openFlags.DIRECTORY;
+		if (desc.kind === 'procfile') return (desc.flags ?? openFlags.RDONLY) >>> 0;
+		if (desc.kind === 'dir' || desc.kind === 'procdir') {
+			return openFlags.RDONLY | openFlags.DIRECTORY;
+		}
 		if (desc.kind === 'opath') return openFlags.RDONLY | openFlags.PATH | (desc.isDir ? openFlags.DIRECTORY : 0);
 		return openFlags.RDONLY;
 	}
@@ -382,6 +409,15 @@ export class Vfs {
 		const desc = this._get(dirfd);
 		if (desc.kind === 'file' || desc.kind === 'std') throw new VfsError(errno.ENOTDIR);
 		if (desc.kind === 'opath' && !desc.isDir) throw new VfsError(errno.ENOTDIR);
+		if (desc.kind === 'procdir' || (desc.kind === 'opath' && desc.procNode)) {
+			// The host path is only a placeholder: proc lookups key off the
+			// guest path, which is still exact.
+			return {
+				host: desc.hostPath ?? this.root,
+				guest: desc.guestPath,
+				parts: desc.guestPath === '/' ? [] : desc.guestPath.slice(1).split('/'),
+			};
+		}
 		return {
 			host: desc.hostPath,
 			guest: desc.guestPath,
@@ -389,12 +425,21 @@ export class Vfs {
 		};
 	}
 
+	_isProcPath(guestPath) {
+		return guestPath === '/proc' || guestPath.startsWith('/proc/');
+	}
+
 	/**
 	 * Resolve a guest path.  `follow` (default true) decides whether the final
 	 * component may be a symlink; the sandbox check always uses host realpath,
 	 * so a link escaping the root is EACCES instead of a host escape.
 	 *
-	 * @returns {{hostPath: string, guestPath: string}}
+	 * A virtual /proc lookup happens before touching the host filesystem and
+	 * returns `{hostPath: null, guestPath, proc: node}`.  Followed symlinks in
+	 * /proc are answered with a `redirect` node that is resolved as a normal
+	 * guest path (e.g. /proc/self/exe -> /bin/busybox).
+	 *
+	 * @returns {{hostPath: string|null, guestPath: string, proc?: object}}
 	 */
 	resolve(dirfd, raw, options = {}) {
 		if (typeof raw !== 'string') throw new VfsError(errno.EINVAL);
@@ -427,6 +472,20 @@ export class Vfs {
 
 		const hostPath = parts.length ? path.join(baseHost, ...parts) : baseHost;
 		const guestPath = '/' + guestBase.concat(parts).join('/');
+
+		if (this.procfs) {
+			const node = this.procfs.lookup(this.procPid, guestPath, { follow });
+			if (node) {
+				if (node.kind === 'redirect') {
+					return this.resolve(AT_FDCWD, node.path, { follow: true });
+				}
+				return { hostPath: null, guestPath, proc: node };
+			}
+			if (this._isProcPath(guestPath)) {
+				throw new VfsError(errno.ENOENT, `no such proc entry: ${guestPath}`);
+			}
+		}
+
 		this._checkSandbox(hostPath, follow);
 		return { hostPath, guestPath };
 	}
@@ -519,6 +578,40 @@ export class Vfs {
 		};
 	}
 
+	/** struct kstat for a node produced by the /proc provider. */
+	_procKstat(node, guestPath) {
+		const isDir = node.kind === 'dir';
+		const isLink = node.kind === 'link';
+		let size;
+		if (node.size !== undefined) size = Number(node.size);
+		else if (isLink) size = Buffer.byteLength(node.target || '');
+		else if (node.content !== undefined) size = Buffer.byteLength(node.content);
+		else size = 0;
+		const mode = node.mode ?? (isDir
+			? S_IFDIR | 0o555
+			: isLink ? S_IFLNK | 0o777 : S_IFREG | 0o444);
+		const now = Math.floor(Date.now() / 1000);
+		const timeSec = node.timeSec ?? now;
+		return {
+			dev: 0n,
+			ino: BigInt(node.ino ?? syntheticIno(guestPath)),
+			mode: mode >>> 0,
+			nlink: isDir ? 2 : 1,
+			uid: 0,
+			gid: 0,
+			rdev: 0n,
+			size: BigInt(size),
+			blksize: 4096,
+			blocks: BigInt(Math.ceil(size / 512)),
+			atimeSec: timeSec,
+			atimeNsec: 0,
+			mtimeSec: timeSec,
+			mtimeNsec: 0,
+			ctimeSec: timeSec,
+			ctimeNsec: 0,
+		};
+	}
+
 	_statOrThrow(hostPath, follow = true) {
 		try {
 			return follow
@@ -543,6 +636,12 @@ export class Vfs {
 	fstat(fd) {
 		const desc = this._get(fd);
 		if (desc.kind === 'std') return this._syntheticStdKstat();
+		if (desc.kind === 'procfile' || desc.kind === 'procdir') {
+			return this._procKstat(desc.procNode, desc.guestPath);
+		}
+		if (desc.kind === 'opath' && desc.procNode) {
+			return this._procKstat(desc.procNode, desc.guestPath);
+		}
 		if (desc.kind === 'file') {
 			try {
 				return this.kstatFromStats(fs.fstatSync(desc.hostFd, { bigint: true }));
@@ -562,10 +661,86 @@ export class Vfs {
 		}
 		const follow = !(flags & AT_SYMLINK_NOFOLLOW);
 		const target = this.resolve(dirfd, raw, { follow });
+		if (target.proc) return this._procKstat(target.proc, target.guestPath);
 		return this.kstatFromStats(this._statOrThrow(target.hostPath, follow));
 	}
 
 	/* ---- open / read / write ------------------------------------------- */
+
+	/** Open an object answered by the virtual /proc provider. */
+	_openProc(target, flags) {
+		const node = target.proc;
+		const acc = flags & openFlags.ACCMODE;
+		const wantDir = !!(flags & openFlags.DIRECTORY);
+		const wantPath = !!(flags & openFlags.PATH);
+		const cloexec = !!(flags & openFlags.CLOEXEC);
+
+		if (node.kind === 'link') {
+			// resolve(follow:true) turns links into redirect/dir nodes, so a
+			// link here means O_NOFOLLOW was requested.
+			throw new VfsError(errno.ELOOP);
+		}
+		if (node.kind === 'dir') {
+			if (acc !== openFlags.RDONLY || (flags & openFlags.TRUNC)) {
+				throw new VfsError(errno.EISDIR);
+			}
+			if (wantPath) {
+				return this._alloc({
+					kind: 'opath',
+					hostPath: null,
+					guestPath: target.guestPath,
+					procNode: node,
+					isDir: true,
+					refs: 1,
+					cloexec,
+				});
+			}
+			return this._alloc({
+				kind: 'procdir',
+				hostPath: null,
+				guestPath: target.guestPath,
+				procNode: node,
+				offset: 0,
+				entries: null,
+				refs: 1,
+				cloexec,
+			});
+		}
+
+		if (wantDir) throw new VfsError(errno.ENOTDIR);
+		if ((flags & openFlags.CREAT) && (flags & openFlags.EXCL)) {
+			throw new VfsError(errno.EEXIST);
+		}
+		// Virtual /proc files are read-only; a write open is a real EACCES,
+		// exactly like a 0444 proc file on Linux.
+		if (acc !== openFlags.RDONLY || (flags & (openFlags.TRUNC | openFlags.APPEND))) {
+			throw new VfsError(errno.EACCES, `read-only proc file: ${target.guestPath}`);
+		}
+		if (wantPath) {
+			return this._alloc({
+				kind: 'opath',
+				hostPath: null,
+				guestPath: target.guestPath,
+				procNode: node,
+				isDir: false,
+				refs: 1,
+				cloexec,
+			});
+		}
+		return this._alloc({
+			kind: 'procfile',
+			hostPath: null,
+			guestPath: target.guestPath,
+			procNode: node,
+			content: Buffer.isBuffer(node.content)
+				? node.content
+				: Buffer.from(node.content ?? ''),
+			flags,
+			position: 0,
+			refs: 1,
+			cloexec,
+		});
+	}
 
 	/**
 	 * @param {number} dirfd AT_FDCWD or a directory fd
@@ -581,6 +756,8 @@ export class Vfs {
 		const nofollow = !!(flags & openFlags.NOFOLLOW);
 
 		const target = this.resolve(dirfd, raw, { follow: !nofollow });
+		if (target.proc) return this._openProc(target, flags);
+
 		let stats = this._statOrNull(target.hostPath, !nofollow);
 		if (nofollow && stats && modeType(stats.mode) === S_IFLNK) {
 			throw new VfsError(errno.ELOOP);
@@ -690,7 +867,18 @@ export class Vfs {
 				throw asVfsError(err);
 			}
 		}
-		if (desc.kind === 'dir') throw new VfsError(errno.EISDIR);
+		if (desc.kind === 'procfile') {
+			if ((desc.flags & openFlags.ACCMODE) === openFlags.WRONLY) {
+				throw new VfsError(errno.EBADF);
+			}
+			const left = desc.content.length - desc.position;
+			if (left <= 0) return 0;
+			const n = Math.min(len, left);
+			desc.content.copy(buffer, 0, desc.position, desc.position + n);
+			desc.position += n;
+			return n;
+		}
+		if (desc.kind === 'dir' || desc.kind === 'procdir') throw new VfsError(errno.EISDIR);
 		if (desc.kind !== 'file') throw new VfsError(errno.EBADF);
 		if ((desc.flags & openFlags.ACCMODE) === openFlags.WRONLY) throw new VfsError(errno.EBADF);
 		if (desc.position > MAX_POSITION) throw new VfsError(errno.EOVERFLOW);
@@ -722,7 +910,10 @@ export class Vfs {
 			}
 			return len;
 		}
-		if (desc.kind === 'dir') throw new VfsError(errno.EISDIR);
+		if (desc.kind === 'procfile') {
+			throw new VfsError(errno.EBADF, `read-only proc file: ${desc.guestPath}`);
+		}
+		if (desc.kind === 'dir' || desc.kind === 'procdir') throw new VfsError(errno.EISDIR);
 		if (desc.kind !== 'file') throw new VfsError(errno.EBADF);
 		if ((desc.flags & openFlags.ACCMODE) === openFlags.RDONLY) throw new VfsError(errno.EBADF);
 		try {
@@ -752,7 +943,7 @@ export class Vfs {
 		const desc = this._get(fd);
 		if (desc.kind === 'std' || desc.kind === 'opath') throw new VfsError(errno.ESPIPE);
 
-		if (desc.kind === 'dir') {
+		if (desc.kind === 'dir' || desc.kind === 'procdir') {
 			if (whence === 0 /* SEEK_SET */) {
 				if (offset < 0n) throw new VfsError(errno.EINVAL);
 				desc.offset = Number(clampBig(offset, 0n, BigInt(MAX_POSITION)));
@@ -782,7 +973,9 @@ export class Vfs {
 		else if (whence === 2) {
 			let size;
 			try {
-				size = fs.fstatSync(desc.hostFd, { bigint: true }).size;
+				size = desc.kind === 'procfile'
+					? BigInt(desc.content.length)
+					: fs.fstatSync(desc.hostFd, { bigint: true }).size;
 			} catch (err) {
 				throw asVfsError(err);
 			}
@@ -798,6 +991,26 @@ export class Vfs {
 
 	_dirEntries(desc) {
 		if (desc.entries) return desc.entries;
+		if (desc.kind === 'procdir') {
+			const node = desc.procNode ?? this.procfs?.lookup(this.procPid, desc.guestPath, { follow: true });
+			if (!node || node.kind !== 'dir') {
+				throw new VfsError(errno.ENOENT, `no such proc directory: ${desc.guestPath}`);
+			}
+			const dirIno = BigInt(node.ino ?? syntheticIno(desc.guestPath));
+			const entries = [
+				{ name: '.', d_type: 4, ino: dirIno },
+				{ name: '..', d_type: 4, ino: 0n },
+			];
+			for (const entry of node.entries ?? []) {
+				entries.push({
+					name: entry.name,
+					d_type: entry.d_type ?? 8,
+					ino: BigInt(entry.ino ?? syntheticIno(desc.guestPath + '/' + entry.name)),
+				});
+			}
+			desc.entries = entries;
+			return entries;
+		}
 		let dirStats;
 		let parentStats;
 		let names;
@@ -843,7 +1056,9 @@ export class Vfs {
 	 */
 	getdents(fd, maxBytes, encode) {
 		const desc = this._get(fd);
-		if (desc.kind !== 'dir') throw new VfsError(desc.kind === 'file' ? errno.ENOTDIR : errno.EBADF);
+		if (desc.kind !== 'dir' && desc.kind !== 'procdir') {
+			throw new VfsError(desc.kind === 'file' ? errno.ENOTDIR : errno.EBADF);
+		}
 		if (desc.offset === 0) desc.entries = null; // fresh snapshot per rewind/reopen
 		const entries = this._dirEntries(desc);
 		const chunks = [];
@@ -869,6 +1084,7 @@ export class Vfs {
 
 	mkdirat(dirfd, raw, mode) {
 		const target = this.resolve(dirfd, raw, { follow: false });
+		if (target.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${target.guestPath}`);
 		try {
 			fs.mkdirSync(target.hostPath, { mode: mode & 0o7777 });
 		} catch (err) {
@@ -879,6 +1095,7 @@ export class Vfs {
 
 	unlinkat(dirfd, raw, flags) {
 		const target = this.resolve(dirfd, raw, { follow: false });
+		if (target.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${target.guestPath}`);
 		try {
 			if (flags & AT_REMOVEDIR) fs.rmdirSync(target.hostPath);
 			else fs.unlinkSync(target.hostPath);
@@ -891,6 +1108,9 @@ export class Vfs {
 	renameat(olddirfd, oldRaw, newdirfd, newRaw) {
 		const oldTarget = this.resolve(olddirfd, oldRaw, { follow: false });
 		const newTarget = this.resolve(newdirfd, newRaw, { follow: false });
+		if (oldTarget.proc || newTarget.proc) {
+			throw new VfsError(errno.EROFS, '/proc is read-only');
+		}
 		try {
 			fs.renameSync(oldTarget.hostPath, newTarget.hostPath);
 		} catch (err) {
@@ -899,9 +1119,40 @@ export class Vfs {
 		return 0;
 	}
 
+	chmodat(dirfd, raw, mode, flags) {
+		const nofollow = !!(flags & AT_SYMLINK_NOFOLLOW);
+		const target = this.resolve(dirfd, raw, { follow: !nofollow });
+		if (target.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${target.guestPath}`);
+		const stats = this._statOrThrow(target.hostPath, !nofollow);
+		if (nofollow && modeType(stats.mode) === S_IFLNK) {
+			// Linux cannot chmod a symlink inode: fchmodat(SYMLINK_NOFOLLOW)
+			// reports EOPNOTSUPP instead of silently following the link.
+			throw new VfsError(errno.ENOTSUP);
+		}
+		try {
+			fs.chmodSync(target.hostPath, mode & 0o7777);
+		} catch (err) {
+			throw asVfsError(err);
+		}
+		return 0;
+	}
+
+	chownat(dirfd, raw, uid, gid, flags) {
+		const nofollow = !!(flags & AT_SYMLINK_NOFOLLOW);
+		const target = this.resolve(dirfd, raw, { follow: !nofollow });
+		if (target.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${target.guestPath}`);
+		// The exported host tree is a single-user filesystem: the guest sees
+		// euid 0 but the host process cannot change ownership.  Resolve and
+		// stat the path for the real errors (ENOENT/ENOTDIR/EACCES), then treat
+		// ownership as already represented instead of failing every install.
+		this._statOrThrow(target.hostPath, !nofollow);
+		return 0;
+	}
+
 	symlinkat(targetRaw, newdirfd, linkRaw) {
 		if (typeof targetRaw !== 'string' || targetRaw.length === 0) throw new VfsError(errno.ENOENT);
 		const link = this.resolve(newdirfd, linkRaw, { follow: false });
+		if (link.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${link.guestPath}`);
 		// Absolute guest targets are re-rooted so that following them stays
 		// inside the exported tree (readlinkat translates them back).
 		const storedTarget = targetRaw.startsWith('/') ? path.join(this.root, targetRaw) : targetRaw;
@@ -915,6 +1166,10 @@ export class Vfs {
 
 	readlinkat(dirfd, raw) {
 		const target = this.resolve(dirfd, raw, { follow: false });
+		if (target.proc) {
+			if (target.proc.kind !== 'link') throw new VfsError(errno.EINVAL);
+			return Buffer.from(target.proc.target);
+		}
 		let value;
 		try {
 			value = fs.readlinkSync(target.hostPath);
@@ -931,6 +1186,15 @@ export class Vfs {
 		if (amode & ~0o7) throw new VfsError(errno.EINVAL);
 		const follow = !(flags & AT_SYMLINK_NOFOLLOW);
 		const target = this.resolve(dirfd, raw, { follow });
+		if (target.proc) {
+			const node = target.proc;
+			const perms = node.mode ?? (node.kind === 'dir'
+				? 0o555 : node.kind === 'link' ? 0o777 : 0o444);
+			if ((amode & 0o2) && !(perms & 0o222)) throw new VfsError(errno.EACCES);
+			if ((amode & 0o4) && !(perms & 0o444)) throw new VfsError(errno.EACCES);
+			if ((amode & 0o1) && !(perms & 0o111)) throw new VfsError(errno.EACCES);
+			return 0;
+		}
 		if (amode === 0) {
 			if (!this._statOrNull(target.hostPath, follow)) throw new VfsError(errno.ENOENT);
 			return 0;
@@ -960,6 +1224,11 @@ export class Vfs {
 
 	chdir(raw) {
 		const target = this.resolve(AT_FDCWD, raw, { follow: true });
+		if (target.proc) {
+			if (target.proc.kind !== 'dir') throw new VfsError(errno.ENOTDIR);
+			this.cwd = target.guestPath;
+			return 0;
+		}
 		const stats = this._statOrThrow(target.hostPath, true);
 		if (modeType(stats.mode) !== S_IFDIR) throw new VfsError(errno.ENOTDIR);
 		this.cwd = target.guestPath;
@@ -970,6 +1239,10 @@ export class Vfs {
 		const desc = this._get(fd);
 		if (desc.kind === 'file' || desc.kind === 'std') throw new VfsError(errno.ENOTDIR);
 		if (desc.kind === 'opath' && !desc.isDir) throw new VfsError(errno.ENOTDIR);
+		if (desc.kind === 'procdir' || (desc.kind === 'opath' && desc.procNode?.kind === 'dir')) {
+			this.cwd = desc.guestPath;
+			return 0;
+		}
 		const stats = this._statOrThrow(desc.hostPath, true);
 		if (modeType(stats.mode) !== S_IFDIR) throw new VfsError(errno.ENOTDIR);
 		this.cwd = desc.guestPath;
@@ -980,7 +1253,8 @@ export class Vfs {
 
 	fsync(fd) {
 		const desc = this._get(fd);
-		if (desc.kind === 'dir' || desc.kind === 'opath') return 0;
+		if (desc.kind === 'dir' || desc.kind === 'opath' ||
+			desc.kind === 'procdir' || desc.kind === 'procfile') return 0;
 		if (desc.kind !== 'file') throw new VfsError(errno.EINVAL);
 		try {
 			fs.fsyncSync(desc.hostFd);
@@ -992,7 +1266,7 @@ export class Vfs {
 
 	ftruncate(fd, length) {
 		const desc = this._get(fd);
-		if (desc.kind === 'dir') throw new VfsError(errno.EISDIR);
+		if (desc.kind === 'dir' || desc.kind === 'procdir') throw new VfsError(errno.EISDIR);
 		if (desc.kind !== 'file') throw new VfsError(errno.EINVAL);
 		if ((desc.flags & openFlags.ACCMODE) === openFlags.RDONLY) throw new VfsError(errno.EINVAL);
 		if (length < 0n) throw new VfsError(errno.EINVAL);
@@ -1009,6 +1283,7 @@ export class Vfs {
 		if (length < 0n) throw new VfsError(errno.EINVAL);
 		if (length > BigInt(MAX_POSITION)) throw new VfsError(errno.EOVERFLOW);
 		const target = this.resolve(AT_FDCWD, raw, { follow: true });
+		if (target.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${target.guestPath}`);
 		const stats = this._statOrThrow(target.hostPath, true);
 		if (modeType(stats.mode) === S_IFDIR) throw new VfsError(errno.EISDIR);
 		try {
@@ -1035,12 +1310,16 @@ export class Vfs {
 		let follow = true;
 		if (raw === null || raw === '') {
 			const desc = this._get(dirfd);
-			if (desc.kind === 'std') return 0;
+			if (desc.kind === 'std' || desc.kind === 'procfile' || desc.kind === 'procdir') {
+				return 0;
+			}
 			hostPath = desc.hostPath;
 			follow = false;
 		} else {
 			follow = !(flags & AT_SYMLINK_NOFOLLOW);
-			hostPath = this.resolve(dirfd, raw, { follow }).hostPath;
+			const target = this.resolve(dirfd, raw, { follow });
+			if (target.proc) throw new VfsError(errno.EROFS, `/proc is read-only: ${target.guestPath}`);
+			hostPath = target.hostPath;
 		}
 
 		const now = Date.now() / 1000;

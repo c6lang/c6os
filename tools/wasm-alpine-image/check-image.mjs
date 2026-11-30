@@ -15,7 +15,9 @@
  *      from cwd /bin, requiring rc 0, stdout lines ALPINE-WASM-OK / 42 / /bin /
  *      c6os-wasm and no RuntimeError on stderr;
  *   5. run external applets bin/ls and bin/head -n 3 independently (rc 0);
- *   6. check bin/busybox --list matches the pinned 23-applet set.
+ *   6. run ps/top -b -n 1/free and read /proc/self/stat + /proc/meminfo,
+ *      requiring live rows/values (the old static /proc/self/exe link is gone);
+ *   7. check bin/busybox --list matches the pinned 41-applet set.
  *
  * Note on `$((6*7))`: the pinned BusyBox is configured with
  * CONFIG_FEATURE_SH_MATH unset, so ash rejects arithmetic expansion with
@@ -50,9 +52,11 @@ const MAKE_WASM = path.resolve(
 
 const HOSTNAME = 'c6os-wasm';
 const APPLETS = [
-	'ash', 'awk', 'cat', 'cut', 'echo', 'false', 'grep', 'head', 'ls',
-	'mkdir', 'printf', 'pwd', 'rm', 'sed', 'sh', 'sort', 'stat', 'tail',
-	'touch', 'tr', 'true', 'uname', 'wc',
+	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'du', 'echo', 'env',
+	'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less', 'ls',
+	'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
+	'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
+	'vi', 'wc', 'which', 'xargs',
 ];
 
 function fail(message, detail) {
@@ -174,6 +178,14 @@ for (const applet of APPLETS) {
 for (const required of ['bin/busybox', 'etc/profile', 'etc/passwd', 'etc/hostname',
 	'etc/resolv.conf', 'dev/null']) {
 	if (!manifest.files.some((f) => f.path === required)) fail(`missing file: ${required}`);
+}
+// /proc is a live virtual mount now; a baked-in /proc/self/exe would shadow
+// the real process view and lie about the executable.
+if (manifest.symlinks.some((s) => s.path === 'proc/self/exe')) {
+	fail('image still contains the static proc/self/exe symlink');
+}
+if (manifest.symlinks.some((s) => s.path.startsWith('proc/'))) {
+	fail('image must not bake proc/ entries (linux-host provides /proc)');
 }
 
 /* ---- 3. wasm module shape ---------------------------------------------- */
@@ -334,6 +346,71 @@ const ls = runGuest(path.join(IMAGE, 'bin/ls'), ['ls', '/bin'], {
 if (ls.status !== 0) fail(`bin/ls /bin exited with status ${ls.status ?? 'signal'}`, ls.stderr);
 if (!(ls.stdout || '').split('\n').includes('busybox')) {
 	fail('bin/ls /bin did not list busybox', ls.stdout);
+}
+
+/* ---- 6. procps applets against the live /proc -------------------------- */
+
+const ps = runGuest(path.join(IMAGE, 'bin/busybox'), ['busybox', 'ps'], {
+	cwd: '/',
+	env: guestEnv,
+	label: 'busybox ps',
+});
+if (ps.status !== 0) fail(`'busybox ps' exited with status ${ps.status ?? 'signal'}`, ps.stderr);
+const psRows = (ps.stdout || '').split('\n').filter((line) => line.trim() !== '');
+if (!psRows.some((line) => /^\s*1\s+root\s+\S+\s+[RSDZ]\b/.test(line))) {
+	fail(`'busybox ps' has no live pid 1 root row`, ps.stdout);
+}
+if (!psRows.some((line) => /\b(busybox|ps)\b/.test(line))) {
+	fail(`'busybox ps' rows have no command`, ps.stdout);
+}
+
+const top = runGuest(path.join(IMAGE, 'bin/busybox'), ['busybox', 'top', '-b', '-n', '1'], {
+	cwd: '/',
+	env: guestEnv,
+	label: 'busybox top -b -n 1',
+});
+if (top.status !== 0) fail(`'busybox top -b -n 1' exited with status ${top.status ?? 'signal'}`, top.stderr);
+if (!/^Mem:/m.test(top.stdout || '') || !/^CPU:/m.test(top.stdout || '') ||
+	!/^\s*PID\s+PPID\b/m.test(top.stdout || '')) {
+	fail(`'busybox top -b -n 1' is missing title/system rows`, top.stdout);
+}
+if (/can't open|RuntimeError|VfsError/.test(top.stderr || '')) {
+	fail(`'busybox top -b -n 1' reported a failure`, top.stderr);
+}
+
+const free = runGuest(path.join(IMAGE, 'bin/busybox'), ['busybox', 'free'], {
+	cwd: '/',
+	env: guestEnv,
+	label: 'busybox free',
+});
+if (free.status !== 0) fail(`'busybox free' exited with status ${free.status ?? 'signal'}`, free.stderr);
+if (!/^Mem:\s+\d+/m.test(free.stdout || '') || !/^Swap:\s+\d+/m.test(free.stdout || '')) {
+	fail(`'busybox free' did not print Mem:/Swap: rows`, free.stdout);
+}
+
+const procSelfStat = runGuest(path.join(IMAGE, 'bin/cat'), ['cat', '/proc/self/stat'], {
+	cwd: '/',
+	env: guestEnv,
+	label: 'cat /proc/self/stat',
+});
+if (procSelfStat.status !== 0) {
+	fail(`cat /proc/self/stat exited with status ${procSelfStat.status ?? 'signal'}`, procSelfStat.stderr);
+}
+if (!/^\d+ \([^)]+\) [RSDZ] /.test(procSelfStat.stdout || '')) {
+	fail('/proc/self/stat is not a live stat line', procSelfStat.stdout);
+}
+
+const procMeminfo = runGuest(path.join(IMAGE, 'bin/cat'), ['cat', '/proc/meminfo'], {
+	cwd: '/',
+	env: guestEnv,
+	label: 'cat /proc/meminfo',
+});
+if (procMeminfo.status !== 0) {
+	fail(`cat /proc/meminfo exited with status ${procMeminfo.status ?? 'signal'}`, procMeminfo.stderr);
+}
+const memTotal = /^MemTotal:\s+(\d+) kB/m.exec(procMeminfo.stdout || '');
+if (!memTotal || Number(memTotal[1]) <= 0) {
+	fail('/proc/meminfo has no positive MemTotal', procMeminfo.stdout);
 }
 
 /* ---- 6. applet inventory ----------------------------------------------- */

@@ -119,8 +119,9 @@ socket/DNS、PTY/作业控制、dlopen、强制配额与块设备语义。没有
   `linux.fork`，每进程快照线性内存与导出全局（尤其 `__stack_pointer`），
   guest VFS 内 `execve` 启动第二个 wasm，`wait4` 同步回收。`clone(220)`
   仍为 `-ENOSYS`。`node tools/wasm-linux/check-fork.mjs` PASS。
-- `build/wasm-linux/busybox.wasm` 已启用 `CONFIG_SH_IS_ASH`，23 个 applet，
-  提供 guest `/bin/sh`；`node tools/wasm-linux/check-make-recipe.mjs` PASS：
+- `build/wasm-linux/busybox.wasm` 已启用 `CONFIG_SH_IS_ASH`，41 个 applet
+  （F1 扩展后；含 `ps`/`top`/`free` 与实时 `/proc`），提供 guest
+  `/bin/sh`；`node tools/wasm-linux/check-make-recipe.mjs` PASS：
   GNU make 4.4.1 重链 `forkshim.c` 并 Asyncify 后，真实配方通过
   `fork → execve(/bin/sh) → write → exit_group → wait4` 执行成功（marker
   `built\n`，rc=0）；失败配方 rc=2 且报 `Error 1`，未假成功。

@@ -16,17 +16,19 @@
  *      `echo ALPINE-WASM-OK`; the guest still produces a separate, real
  *      `ALPINE-WASM-OK` output line (not the command echo), and `ls /bin`
  *      lists busybox - all executed by the wasm guest;
- *   5. `help` is served by the page as a local `[help]` block (23 applets,
- *      busybox --list, missing apk/vi/git/wget/ps/top) that never enters the
- *      guest transcript, and the guest still runs `ls /bin` afterwards;
+ *   5. `help` is served by the page as a local `[help]` block (41 applets,
+ *      busybox --list, missing apk/git/wget) that never enters the guest
+ *      transcript, and the guest still runs `ls /bin` afterwards;
  *   6. the root directory is really populated in the Worker memfs: `ls /`
  *      lists the image roots (bin/dev/etc/home/proc/root/tmp), `cd /home`
  *      does not crash or trap, `pwd` then prints `/home`, and `ls /home`
- *      still runs; `close()` keeps the EOF rc=0 semantics;
+ *      still runs; `ps`, `top -b -n 1` and `free` read the live guest /proc
+ *      (real pid 1 row, Mem:/CPU: title rows), then `close()` keeps the EOF
+ *      rc=0 semantics;
  *   7. page, tty-layout import and Worker URLs carry the same ASSET_VERSION
  *      query, so a stale cached Worker cannot silently pair with a new page.
  *
- * Success ends with exactly:  PASS: wasm-alpine browser TTY
+ * Success ends with exactly:  PASS: wasm-alpine fuller userland
  * Failure prints page console / Worker error / terminal tail and exits 1.
  */
 import { spawn, spawnSync } from 'node:child_process';
@@ -53,9 +55,9 @@ const COMMAND_TIMEOUT_MS =
 	Number(process.env.ALPINE_TTY_COMMAND_TIMEOUT_MS || 30000) || 30000;
 const EXPECTED_ECHO = 'ALPINE-WASM-OK';
 const EXPECTED_BANNER = 'BusyBox v1.38.0';
-const EXPECTED_APPLET_COUNT = 23;
-const EXPECTED_ASSET_VERSION = '2';
-const MISSING_APPLETS = ['apk', 'vi', 'git', 'wget', 'ps', 'top'];
+const EXPECTED_APPLET_COUNT = 41;
+const EXPECTED_ASSET_VERSION = '3';
+const MISSING_APPLETS = ['apk', 'git', 'wget'];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (...args) => console.log('[check-tty]', ...args);
@@ -100,10 +102,13 @@ function needsBuild() {
 		if (!fs.existsSync(file)) return 'source missing: ' + relative(file);
 		if (fs.statSync(file).mtimeMs > builtAt) return 'source newer: ' + relative(file);
 	}
-	const imageDir = process.env.WASM_ALPINE_IMAGE
-		? path.resolve(process.env.WASM_ALPINE_IMAGE)
-		: path.join(REPO_ROOT, 'tools', 'wasm-alpine-image', 'image');
-	if (fs.existsSync(imageDir) && fs.statSync(imageDir).isDirectory()) {
+	const imageDirs = [
+		process.env.WASM_ALPINE_IMAGE ? path.resolve(process.env.WASM_ALPINE_IMAGE) : null,
+		path.join(REPO_ROOT, 'build', 'wasm-alpine-image', 'image'),
+		path.join(REPO_ROOT, 'tools', 'wasm-alpine-image', 'image'),
+	].filter(Boolean);
+	for (const imageDir of imageDirs) {
+		if (!fs.existsSync(imageDir) || !fs.statSync(imageDir).isDirectory()) continue;
 		for (const entry of walkFiles(imageDir)) {
 			if (entry.mtimeMs > builtAt) return 'image newer: ' + relative(entry.file);
 		}
@@ -869,6 +874,64 @@ async function main() {
 		log('assertion: ls /home output line(s): ' +
 			JSON.stringify(findLine(lsHomeProbe.text, /\buser\b/).slice(-2)));
 
+		// ---- command 7: ps (live guest /proc) -------------------------------
+		const psCommand = 'ps\r';
+		await typeWithCdp(cdp, psCommand);
+		log('typed via CDP key events: ' + JSON.stringify(psCommand));
+		const psProbe = await waitFor(
+			cdp,
+			({ text }) => linesOf(text).some((line) =>
+				/^\s*1\s+root\s+\S+\s+[RSDZ]\b/.test(line)),
+			COMMAND_TIMEOUT_MS,
+			'ps output with a live pid 1 row'
+		);
+		const psRows = linesOf(psProbe.text).filter((line) =>
+			/^\s*1\s+root\s+\S+\s+[RSDZ]\b/.test(line));
+		if (!psRows.length) {
+			throw new Error('ps printed no live pid 1 row; screen tail:\n' +
+				truncate(linesOf(psProbe.screen).slice(-25).join('\n'), 2500));
+		}
+		if (/RuntimeError|VfsError|not found/.test(psProbe.text)) {
+			throw new Error('ps reported a shell/trap failure: ' +
+				truncate(psProbe.text.slice(-1500), 1500));
+		}
+		log('assertion: ps live row ' + JSON.stringify(psRows.slice(-1)[0].trim()));
+
+		// ---- command 8: top -b -n 1 ----------------------------------------
+		const topCommand = 'top -b -n 1\r';
+		await typeWithCdp(cdp, topCommand);
+		log('typed via CDP key events: ' + JSON.stringify(topCommand));
+		const topProbe = await waitFor(
+			cdp,
+			({ text }) =>
+				linesOf(text).some((line) => /Mem:\s+\d+K used/.test(line)) &&
+				linesOf(text).some((line) => /^CPU:/.test(line.trim())) &&
+				linesOf(text).some((line) => /^\s*PID\s+PPID\b/.test(line)),
+			COMMAND_TIMEOUT_MS,
+			'top -b -n 1 title/system rows'
+		);
+		if (/can't open|RuntimeError|VfsError|unrecognized option/.test(topProbe.text)) {
+			throw new Error('top -b -n 1 reported a failure: ' +
+				truncate(topProbe.text.slice(-1500), 1500));
+		}
+		log('assertion: top -b -n 1 printed Mem:/CPU:/PID header rows');
+
+		// ---- command 9: free ------------------------------------------------
+		const freeCommand = 'free\r';
+		await typeWithCdp(cdp, freeCommand);
+		log('typed via CDP key events: ' + JSON.stringify(freeCommand));
+		const freeProbe = await waitFor(
+			cdp,
+			({ text }) => /Mem:\s+\d+/.test(text) && /Swap:\s+\d+/.test(text),
+			COMMAND_TIMEOUT_MS,
+			'free Mem:/Swap: rows'
+		);
+		if (/can't open|RuntimeError|VfsError|not found/.test(freeProbe.text)) {
+			throw new Error('free reported a failure: ' +
+				truncate(freeProbe.text.slice(-1500), 1500));
+		}
+		log('assertion: free printed Mem:/Swap: rows');
+
 		// ---- graceful EOF (no `exit` builtin) -------------------------------
 		// The asyncified ash image traps on the `exit` builtin (its longjmp
 		// crosses Asyncify), but a real EOF makes it leave the shell cleanly.
@@ -915,7 +978,7 @@ async function main() {
 		console.log(linesOf(transcript).slice(-25).join('\n'));
 
 		await cleanup();
-		console.log('PASS: wasm-alpine browser TTY');
+		console.log('PASS: wasm-alpine fuller userland');
 		return 0;
 	} catch (error) {
 		const reason = (error && error.message) || String(error);

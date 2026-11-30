@@ -131,3 +131,22 @@ PASS: wasm-linux Alpine TTY in GitHub Pages
 `user`）。线上 Pages 用同样断言重跑；页面、`tty-layout` import 和 Worker 共享
 `ASSET_VERSION` 查询串，避免新页面配到浏览器缓存的旧 Worker。成功末行仍为
 `PASS: live GitHub Pages Alpine TTY`。
+
+## 8. F1 落地：更完整的 BusyBox + 实时 procfs（2026-12-01）
+
+第 7 节第 2 点列出的“命令少”在这一轮按 F1 子集推进，不再是最终边界：
+
+- `tools/wasm-linux/build-busybox.sh` 的 APPLETS 从 23 扩到 41，新增
+  `ps top free kill find tar gzip less vi clear sleep date env xargs which
+  du df mount`；42 个目标名全部编过，`busybox --list` 输出 41 行（含
+  `busybox` 自身）。排除项：无（没有编译失败的 applet 需要记录）。
+- `linux-host.mjs` 新增按 guest 进程表动态生成的 procfs：
+  `/proc/<pid>/{stat,status,cmdline,comm,maps,exe,cwd,root}`、
+  `/proc/meminfo`、`/proc/uptime`、`/proc/loadavg`、`/proc/version`；
+  rss 按 wasm32 musl 的 64 KiB 页换算，CPU/负载来自真实调度计数。
+  `/proc/self` 是调用进程的别名，`/proc/self/exe` 从进程 `execPath` 解析，
+  镜像不再需要 `proc/self/exe` symlink。
+- `ps`/`top -b -n 1`/`free` 在 Node host 与 headless Chromium 里都读到真实
+  guest 数据；浏览器 checker 的末行改为
+  `PASS: wasm-alpine fuller userland`。
+- 仍未做：`apk`、动态链接、完整 Alpine 包集；这仍是 F2/F3 的范围。

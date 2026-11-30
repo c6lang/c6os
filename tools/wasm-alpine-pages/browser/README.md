@@ -33,22 +33,24 @@ BusyBox ash 也就**不会**回显它读到的内容。所以回显由页面自�
 `__ALPINE.termText()` / `guestText()` 仍只包含真实从 SAB 输出环收到的 guest
 字节；`__ALPINE.screenText()` 才包含本地回显后的完整屏幕。
 
-`help` / `?` 是整行匹配的**页面本地**命令：显示以 `[help]` 开头的说明（23 个
-applet、`busybox --list`、以及 `apk`/`vi`/`git`/`wget`/`ps`/`top` 不在该 wasm
-基础镜像），然后只向 guest 发送一个空行，让真实 ash 重新打印提示符。`clear`
+`help` / `?` 是整行匹配的**页面本地**命令：显示以 `[help]` 开头的说明（41 个
+applet、`busybox --list`、以及 `apk`/`git`/`wget` 不在该 wasm 基础镜像），
+然后只向 guest 发送一个空行，让真实 ash 重新打印提示符。`clear`
 也是本地 `term.clear()`，随后发空行恢复提示符。`help`/`clear` 不会被送进
 guest，因此不会出现 `sh: help: not found` 之类的假输出。
 
-镜像只有下列 **23** 个 BusyBox applet（均为 `/bin/<name> -> busybox`）：
+镜像有下列 **41** 个 BusyBox applet（均为 `/bin/<name> -> busybox`）：
 
 ```
-ash awk cat cut echo false grep head ls mkdir printf pwd
-rm sed sh sort stat tail touch tr true uname wc
+ash awk cat clear cut date df du echo env false find free grep gzip head
+kill less ls mkdir mount printf ps pwd rm sed sh sleep sort stat tail tar top
+touch tr true uname vi wc which xargs
 ```
 
-没有 `apk`、`vi`、`git`、`wget`、`ps`、`top`，也没有动态链接包集；页面不会、
-也不能把缺失命令伪装成可用。要确认 guest 自己的清单，运行
-`busybox --list` 或 `ls /bin`。
+没有 `apk`、`git`、`wget`，也没有动态链接包集；页面不会、也不能把缺失命令
+伪装成可用。`ps`/`top`/`free` 是真实的 BusyBox applet，读取由
+`linux-host.mjs` procfs 按当前 guest 进程表/内存模型生成的 `/proc`，不是页面
+静态文本。要确认 guest 自己的清单，运行 `busybox --list` 或 `ls /bin`。
 
 ## 复现
 
@@ -63,20 +65,22 @@ node tools/wasm-alpine-pages/browser/check-browser-tty.mjs
 
 1. 终端屏幕上出现页面本地回显的命令行 `echo ALPINE-WASM-OK`；
 2. 同时存在一条**独立**的 guest 输出行 `ALPINE-WASM-OK`（不是命令回显）；
-3. `help\r` 出现页面本地 `[help]`、23 个 applet、`busybox --list` 和
-   `apk`/`vi`/`git`/`wget`/`ps`/`top` 缺失说明，且 `[help]` 不出现在 guest
-   transcript；
+3. `help\r` 出现页面本地 `[help]`、41 个 applet、`busybox --list` 和
+   `apk`/`git`/`wget` 缺失说明，且 `[help]` 不出现在 guest transcript；
 4. 随后 `ls /bin` 仍由 guest 执行并输出含 `busybox`；
 5. `ls /` 由 guest 列出镜像根目录 `bin`/`dev`/`etc`/`home`/`proc`/`root`/`tmp`；
 6. `cd /home` 后 `pwd` 输出 `/home`，`ls /home` 输出 `user`（没有
    `can't cd`/trap）；
-7. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
+7. `ps` 输出真实 pid 1 行（`1 root ... R/S`，不是静态文本），
+   `top -b -n 1` 输出 `Mem:`/`CPU:`/`PID PPID` 标题行，`free` 输出
+   `Mem:`/`Swap:` 行；三者都读实时 `/proc`，没有 `RuntimeError`/trap；
+8. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
 
-末尾打印完整终端屏幕尾部（含命令行回显和 `[help]`）与 guest-only transcript，
-末行是：
+末尾打印完整终端屏幕尾部（含命令行回显、`[help]` 和 ps/top/free 输出）与
+guest-only transcript，末行是：
 
 ```
-PASS: wasm-alpine browser TTY
+PASS: wasm-alpine fuller userland
 ```
 
 失败时会打印页面 console、Worker 错误、完整 status JSON 和终端尾部并 `exit 1`。
@@ -91,7 +95,7 @@ PASS: wasm-alpine browser TTY
 | 路径 | 内容 |
 | --- | --- |
 | `alpine-worker.bundle.js` | esbuild 打出的 Worker bundle，含真实 `linux-host.mjs`+`vfs.mjs` |
-| `image/` | 最小镜像（`bin/busybox` + applet symlink + `etc/*` + `dev/null` + `home/user` + `tmp` + `proc/self/exe`） |
+| `image/` | 最小镜像（`bin/busybox` + applet symlink + `etc/*` + `dev/null` + `home/user` + `tmp` + 空 `proc/`） |
 | `image.json` | 镜像清单：目录/普通文件/symlink、大小、sha256、guest 路径 |
 | `build-info.json` | bundle/镜像/busybox 的字节数与 sha256（checker 交叉校验） |
 | `site/` | 本地验收站点：`alpine.html`、`alpine-page.js`、`tty-layout.mjs`、bundle、`image.json`+`image/`、`vendor/xterm/`、`coi-serviceworker.js` |
@@ -99,15 +103,16 @@ PASS: wasm-alpine browser TTY
 镜像来源优先级：
 
 1. `WASM_ALPINE_IMAGE` 指定的目录；
-2. 已存在的 `tools/wasm-alpine-image/image`（要求含 `bin/busybox` 与 `bin/sh`）；
-3. 否则从 `build/wasm-linux/sh-async.wasm` 生成最小镜像。
+2. 已存在的 `build/wasm-alpine-image/image`（要求含 `bin/busybox` 与 `bin/sh`）；
+3. 旧的 `tools/wasm-alpine-image/image`；
+4. 否则从 `build/wasm-linux/sh-async.wasm` 生成最小镜像。
 
 镜像里两个不显眼但必要的项：
 
-- `proc/self/exe -> ../../bin/busybox`：BusyBox ash 的
-  `FEATURE_SH_STANDALONE` 在 fork 后用 `execve("/proc/self/exe", argv)` 运行
-  applet；`linux-host` 的 execve(221) 按 guest VFS 解析该路径，所以它必须真实
-  指向 busybox；
+- `/proc` 在镜像里只是空目录；内容由 `linux-host.mjs` 的 `createProcfs()` 按
+  当前 guest 进程表/内存模型动态生成。`/proc/self/exe` 因此不再需要镜像里的
+  symlink：BusyBox ash 的 `FEATURE_SH_STANDALONE` 在 fork 后
+  `execve("/proc/self/exe", argv)`，VFS 直接从 live 进程的 `execPath` 解析；
 - `dev/null` 是零长普通文件（memfs 没有设备节点），可读 EOF、可重定向，但写入
   会让文件增长。
 
@@ -162,7 +167,7 @@ bump `ASSET_VERSION`，仅文档变更不需要。
 ## 边界（明确不是什么）
 
 - 这是 **wasm-linux Alpine 基础镜像**的 BusyBox TTY，不是 apk 包管理器/动态
-  链接包集；镜像只有上面 23 个 applet 和 `sh-async.wasm` 的静态链接 libc。
+  链接包集；镜像只有上面 41 个 applet 和 `sh-async.wasm` 的静态链接 libc。
 - 不是 uya-agent 页面，也不是 c6os TUI；与本仓库 `web/` 的现有页面互不影响。
 - 不是远程 TTY/模拟器：没有网络、没有 host spawn，`hostExec` 恒为
   `{ enabled: false }`；所有 shell 输出都来自 wasm guest 的 `write(2)`。
@@ -188,7 +193,7 @@ bump `ASSET_VERSION`，仅文档变更不需要。
 | `tty-layout.mjs` | 页面/Worker 共用的 SAB 布局与视图 |
 | `process-shim.mjs` | `process` polyfill；stdio `isTTY`/`columns`/`rows` 来自 TTY |
 | `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、SAB 输入/输出/缩放桥、`window.__ALPINE`；`ASSET_VERSION` 给页面/Worker/tty-layout 的 URL 加同版本查询串 |
-| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 本地 help + `ls /` 根目录 + `cd /home`/`pwd` + EOF） |
+| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 本地 help + `ls /` 根目录 + `cd /home`/`pwd` + `ps`/`top -b -n 1`/`free` 实时 `/proc` + EOF） |
 | `crypto/child_process/url/buffer/events/stream` shim | 浏览器没有的 Node 内置模块（`globals-install`/`inject-*` 同 spike） |
 
 依赖 `esbuild`/`memfs`/`path-browserify`/`buffer` 只装在

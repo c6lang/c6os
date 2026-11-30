@@ -17,23 +17,31 @@
 #   - host clang / wasm-ld (LLVM 19); MUSL_CC / MUSL_LD / WASM_LINUX_AR override
 #   - a wasm32 compiler-rt builtins archive for the libc long-double helpers
 #     (see resolve_builtins below; WASM_LINUX_COMPILER_RT overrides)
+#   - wasm-opt (binaryen) for the Asyncify pass that makes the shell forkable
 #
 # Configuration: `make allnoconfig` followed by an explicit sed-enable list
-# (CONFIG_BUSYBOX/STATIC/LFS, SH_IS_ASH, ash + its standalone builtins, and a
-# fork-free applet set).  The published busybox.wasm stays single-process and
-# imports only linux.syscall / linux.get_thread_area; check-busybox.mjs relies
-# on that.  The ENOSYS fork/vfork stubs in busybox-compat/ are *weak*, so a
-# recipe-shell relink can supply forkshim.c's real async linux.fork instead.
-# See tools/wasm-linux/check-make-recipe.mjs for that relink + Asyncify pass.
+# (CONFIG_BUSYBOX/STATIC/LFS, SH_IS_ASH, ash + its standalone builtins, the
+# process/filesystem applets, and only the FEATURE_* symbols those applets need
+# at runtime).  The published busybox.wasm stays single-process and imports
+# only linux.syscall / linux.get_thread_area; check-busybox.mjs relies on that.
+# The ENOSYS fork/vfork stubs in busybox-compat/ are *weak*, so a second link
+# supplies forkshim.c's real async `linux.fork` import and runs it through
+# `wasm-opt --asyncify` (see tools/wasm-linux/check-make-recipe.mjs and
+# tools/wasm-v4/check-v4.mjs for the same recipe).  That second artifact is
+# what the Alpine image ships as /bin/busybox, so ash can fork/exec external
+# applets and ps/top/less/vi work instead of failing with ENOSYS.
 #
 # Output (all under build/, which is .gitignored):
-#   build/wasm-linux/busybox.wasm      final module (_start + __heap_base)
+#   build/wasm-linux/busybox.wasm      single-process module (_start +
+#                                      __heap_base), linux.syscall only
+#   build/wasm-linux/sh-async.wasm     same BusyBox objects + real fork,
+#                                      Asyncify-instrumented; image /bin/busybox
 #   build/wasm-linux/busybox-src/      extracted + configured source tree
-#   build/wasm-linux/busybox-build/    generated CC wrapper, compat object
+#   build/wasm-linux/busybox-build/    generated CC wrapper, compat objects
 #   build/wasm-linux/make.log          full make output (kept on failure too)
 #   build/wasm-linux/busybox.stamp     cache key (see below)
 #
-# Re-running is a cache hit when busybox.wasm and the stamp agree; set
+# Re-running is a cache hit when both wasm modules and the stamp agree; set
 # WASM_LINUX_BUSYBOX_FORCE=1 to force a clean re-extract and rebuild.
 #
 # Environment overrides:
@@ -43,6 +51,7 @@
 #                               then download it from busybox.net)
 #   WASM_LINUX_COMPILER_RT      wasm32 libclang_rt.builtins*.a
 #   WASM_LINUX_AR               llvm-ar for BusyBox archive building
+#   WASM_OPT                    binaryen wasm-opt (default wasm-opt)
 #   MUSL_CC / MUSL_LD           compiler / wasm-ld (defaults clang / wasm-ld)
 #   HOSTCC                      host compiler for BusyBox build helpers (cc)
 #   JOBS                        make parallelism (default nproc)
@@ -67,6 +76,8 @@ SYSROOT="${BUILD_ROOT}/sysroot"
 SRC="${BUILD_ROOT}/busybox-src"
 WORK="${BUILD_ROOT}/busybox-build"
 OUT="${BUILD_ROOT}/busybox.wasm"
+SH_LINKED="${BUILD_ROOT}/sh-fork-linked.wasm"
+SH_OUT="${BUILD_ROOT}/sh-async.wasm"
 LOG="${BUILD_ROOT}/make.log"
 STAMP="${BUILD_ROOT}/busybox.stamp"
 
@@ -77,6 +88,7 @@ BUSYBOX_URL="https://busybox.net/downloads/busybox-${BUSYBOX_VER}.tar.bz2"
 MUSL_CC="${MUSL_CC:-clang}"
 MUSL_LD="${MUSL_LD:-}"
 HOSTCC="${HOSTCC:-cc}"
+WASM_OPT="${WASM_OPT:-wasm-opt}"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 FORCE="${WASM_LINUX_BUSYBOX_FORCE:-0}"
 
@@ -85,10 +97,32 @@ FORCE="${WASM_LINUX_BUSYBOX_FORCE:-0}"
 # With CONFIG_FEATURE_SH_STANDALONE the builtins (echo, printf, redirection)
 # run inside the shell, so `sh -c` needs no execve.  Keep this list in sync
 # with check-busybox.mjs (it asserts `busybox --list` contains every entry).
+#
+# The first 23 entries are the original, single-process base image.  The rest
+# are still compiled by the same `make` and are present in *both* modules; the
+# fork-free ones (ps, free, top's batch mode, df, ...) also work in the
+# single-process busybox.wasm, while those that exec (less/vi/...) need the
+# Asyncify'd sh-async.wasm.  Applets that genuinely cannot be compiled are not
+# listed here: they must be reported as excluded rather than faked.
 APPLETS=(
   echo cat ls grep sed awk wc head tail true false printf uname stat
   cut sort tr mkdir rm touch pwd
   ash
+  ps top free kill
+  find tar gzip less vi clear sleep date env xargs which du df mount
+)
+
+# FEATURE_* symbols the applets above need at runtime.  Each depends on the
+# applet symbol that enable_applets already turned on; `make oldconfig` then
+# keeps them instead of dropping them to allnoconfig's "n" default.
+FEATURES=(
+  CONFIG_FEATURE_PS_WIDE
+  CONFIG_FEATURE_PS_LONG
+  CONFIG_FEATURE_TOP_CPU_USAGE_PERCENTAGE
+  CONFIG_FEATURE_TOP_CPU_GLOBAL_PERCENTS
+  CONFIG_FEATURE_TOP_DECIMALS
+  CONFIG_FEATURE_TAR_CREATE
+  CONFIG_FEATURE_GZIP_DECOMPRESS
 )
 
 sha256_file() {
@@ -158,6 +192,8 @@ echo "  sysroot   : ${SYSROOT}"
 # ---------------------------------------------------------------------------
 PHASE=toolchain
 command -v "${MUSL_CC}" >/dev/null 2>&1 || die "MUSL_CC '${MUSL_CC}' not found"
+command -v "${WASM_OPT}" >/dev/null 2>&1 \
+  || die "wasm-opt '${WASM_OPT}' not found (needed for sh-async.wasm; set WASM_OPT)"
 
 if [ -z "${MUSL_LD}" ]; then
   MUSL_LD="$(command -v wasm-ld 2>/dev/null || true)"
@@ -170,6 +206,7 @@ fi
 MUSL_LD="$(command -v "${MUSL_LD}")"
 echo "  compiler  : ${MUSL_CC} ($("${MUSL_CC}" --version 2>/dev/null | head -1))"
 echo "  linker    : ${MUSL_LD}"
+echo "  asyncify  : ${WASM_OPT} ($("${WASM_OPT}" --version 2>/dev/null | head -1))"
 
 LLVM_AR="${WASM_LINUX_AR:-}"
 if [ -z "${LLVM_AR}" ]; then
@@ -217,34 +254,39 @@ echo "  builtins  : ${RTLIB}"
 
 # ---------------------------------------------------------------------------
 # Cache check: rebuild only when the inputs (script, tarball, sysroot,
-# compat glue, builtins) changed.
+# compat/fork shim, builtins, applet list) changed.
 # ---------------------------------------------------------------------------
 SCRIPT_SHA="$(sha256_file "${BASH_SOURCE[0]}")"
 COMPAT_SHA="$(sha256_file "${COMPAT_DIR}/wasm-compat.h")$(sha256_file "${COMPAT_DIR}/wasm-compat.c")"
+FORKSHIM_SHA="$(sha256_file "${TOOLS_DIR}/forkshim.c")"
 
 compute_stamp() {
   echo "script_sha256: ${SCRIPT_SHA}"
   echo "tarball_sha256: ${TARBALL_SHA}"
   echo "compat_sha256: ${COMPAT_SHA}"
+  echo "forkshim_sha256: ${FORKSHIM_SHA}"
   echo "sysroot_libc: $(sha256_file "${SYSROOT}/lib/libc.a")"
   echo "sysroot_crt1: $(sha256_file "${SYSROOT}/lib/crt1.o")"
   echo "builtins: $(basename "${RTLIB}") $(sha256_file "${RTLIB}")"
   echo "musl_cc: $("${MUSL_CC}" --version 2>/dev/null | head -1)"
   echo "musl_ld: $("${MUSL_LD}" --version 2>/dev/null | head -1)"
+  echo "wasm_opt: $("${WASM_OPT}" --version 2>/dev/null | head -1)"
   echo "applets: ${APPLETS[*]}"
+  echo "features: ${FEATURES[*]}"
 }
 
 PHASE=cache
-if [ "${FORCE}" != "1" ] && [ -s "${OUT}" ] && [ -f "${STAMP}" ] \
+if [ "${FORCE}" != "1" ] && [ -s "${OUT}" ] && [ -s "${SH_OUT}" ] && [ -f "${STAMP}" ] \
    && [ "$(compute_stamp)" = "$(cat "${STAMP}")" ]; then
   echo "wasm-linux: cached busybox: ${OUT} ($(wc -c < "${OUT}") bytes)"
+  echo "wasm-linux: cached shell  : ${SH_OUT} ($(wc -c < "${SH_OUT}") bytes)"
   echo "wasm-linux: set WASM_LINUX_BUSYBOX_FORCE=1 to rebuild"
   exit 0
 fi
 
 if [ "${FORCE}" = "1" ]; then
   echo "  rebuild   : WASM_LINUX_BUSYBOX_FORCE=1"
-  rm -f "${OUT}" "${STAMP}"
+  rm -f "${OUT}" "${SH_OUT}" "${SH_LINKED}" "${STAMP}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -303,6 +345,9 @@ enable_config CONFIG_FEATURE_SH_STANDALONE
 for applet in "${APPLETS[@]}"; do
   enable_config "CONFIG_${applet^^}"
 done
+for feature in "${FEATURES[@]}"; do
+  enable_config "${feature}"
+done
 
 PHASE=oldconfig
 # BusyBox's Kconfig (Linux 2.6 era) re-prompts for every symbol under
@@ -320,6 +365,7 @@ set -o pipefail
 
 REQUIRED=(CONFIG_BUSYBOX CONFIG_STATIC CONFIG_LFS CONFIG_SH_IS_ASH CONFIG_ASH CONFIG_FEATURE_SH_STANDALONE)
 for applet in "${APPLETS[@]}"; do REQUIRED+=("CONFIG_${applet^^}"); done
+for feature in "${FEATURES[@]}"; do REQUIRED+=("${feature}"); done
 missing=()
 for sym in "${REQUIRED[@]}"; do
   grep -qx "${sym}=y" "${SRC}/.config" || missing+=("${sym}")
@@ -328,6 +374,7 @@ done
   || die "config did not enable: ${missing[*]} (see ${SRC}/.config)"
 if grep -qx 'CONFIG_NOMMU=y' "${SRC}/.config"; then die "CONFIG_NOMMU must stay off"; fi
 echo "  config    : $(grep -c '^CONFIG_.*=y' "${SRC}/.config") symbols, applets: ${APPLETS[*]}"
+echo "  features  : ${FEATURES[*]}"
 
 # ---------------------------------------------------------------------------
 # Generated cross-compiler wrappers.  BusyBox's scripts/trylink probes the
@@ -347,6 +394,11 @@ cat > "${WORK}/bin/zcc" <<'EOS'
 # Generated by tools/wasm-linux/build-busybox.sh: wasm32-linux cross CC.
 BASE=(--target=wasm32 -matomics -mbulk-memory --sysroot="$WASM_BB_SYSROOT"
       -fuse-ld="$WASM_BB_LD"
+      # The guest ABI is Linux (same syscalls, /proc, sysinfo), but clang's
+      # wasm32-unknown target does not predefine __linux__.  BusyBox keys its
+      # /proc-based ps/uptime/free code on it, so define it here just like a
+      # real Linux cross compiler would.
+      -D__linux__
       -I"$WASM_BB_COMPAT_DIR" -include "$WASM_BB_COMPAT_H"
       -Wno-implicit-function-declaration -Wno-int-conversion
       -Wno-incompatible-pointer-types -Wno-unused-value)
@@ -413,6 +465,50 @@ fi
 [ -s "${SRC}/busybox_unstripped" ] || die "make succeeded but ${SRC}/busybox_unstripped is missing"
 
 # ---------------------------------------------------------------------------
+# Forkable shell: relink the same objects with forkshim.c (strong fork/vfork
+# that imports the async linux.fork) instead of the weak ENOSYS stubs, export
+# __stack_pointer, then Asyncify exactly the two imports the host can suspend
+# on (linux.fork for fork/vfork, linux.syscall for blocking pipe reads/wait4).
+# This mirrors tools/wasm-linux/check-make-recipe.mjs and
+# tools/wasm-v4/check-v4.mjs; the resulting module is the image's /bin/busybox.
+# ---------------------------------------------------------------------------
+PHASE=async-shell
+FORKS_O="${WORK}/forkshim.o"
+"${WORK}/bin/zcc" -O2 -c "${TOOLS_DIR}/forkshim.c" -o "${FORKS_O}" \
+  2>"${WORK}/forkshim.log" \
+  || { cat "${WORK}/forkshim.log" >&2; die "compiling tools/wasm-linux/forkshim.c failed"; }
+
+# Every BusyBox object, excluding the host-side kconfig helper objects under
+# scripts/ (those are x86-64 and must not enter a wasm link).
+mapfile -t BUSYBOX_OBJECTS < <(
+  find "${SRC}" -name '*.o' -not -path "${SRC}/scripts/*" | LC_ALL=C sort
+)
+[ "${#BUSYBOX_OBJECTS[@]}" -gt 0 ] || die "no BusyBox object files found under ${SRC}"
+
+echo "wasm-linux: relinking ${#BUSYBOX_OBJECTS[@]} BusyBox objects with linux.fork"
+if ! "${MUSL_CC}" --target=wasm32 -matomics -mbulk-memory --sysroot="${SYSROOT}" -O2 \
+      -fuse-ld="${MUSL_LD}" -nostdlib -static \
+      -Wl,--no-entry -Wl,--export=_start -Wl,--export=__heap_base \
+      -Wl,--export=__stack_pointer \
+      -Wl,--stack-first -Wl,-z,stack-size=1048576 \
+      "${SYSROOT}/lib/crt1.o" "${WORK}/wasm-compat.o" "${FORKS_O}" \
+      "${BUSYBOX_OBJECTS[@]}" "${SRC}/libbb/lib.a" "${RTLIB}" \
+      -L"${SYSROOT}/lib" -lc -o "${SH_LINKED}" >"${WORK}/sh-link.log" 2>&1; then
+  echo "---- tail of ${WORK}/sh-link.log ----" >&2
+  tail -n 30 "${WORK}/sh-link.log" >&2 || true
+  die "forkable shell relink failed"
+fi
+if ! (cd "${WORK}" && "${WASM_OPT}" "${SH_LINKED}" --asyncify \
+      --pass-arg=asyncify-imports@linux.fork,linux.syscall \
+      -o "${SH_OUT}.tmp") >"${WORK}/sh-asyncify.log" 2>&1; then
+  echo "---- tail of ${WORK}/sh-asyncify.log ----" >&2
+  tail -n 30 "${WORK}/sh-asyncify.log" >&2 || true
+  die "wasm-opt --asyncify failed for ${SH_OUT}"
+fi
+mv "${SH_OUT}.tmp" "${SH_OUT}"
+echo "wasm-linux: forkable shell: ${SH_OUT} ($(wc -c < "${SH_OUT}") bytes)"
+
+# ---------------------------------------------------------------------------
 # Publish + stamp
 # ---------------------------------------------------------------------------
 PHASE=publish
@@ -422,8 +518,11 @@ compute_stamp > "${STAMP}.tmp"
 mv "${STAMP}.tmp" "${STAMP}"
 
 SIZE="$(wc -c < "${OUT}")"
+SH_SIZE="$(wc -c < "${SH_OUT}")"
 echo "wasm-linux: BusyBox ${BUSYBOX_VER} ready: ${OUT} (${SIZE} bytes)"
+echo "  shell     : ${SH_OUT} (${SH_SIZE} bytes, Asyncify fork/exec)"
 echo "  applets   : ${#APPLETS[@]} (${APPLETS[*]})"
-echo "  imports   : linux.syscall, linux.get_thread_area (verified by check-busybox.mjs)"
+echo "  imports   : busybox.wasm: linux.syscall, linux.get_thread_area"
+echo "              sh-async.wasm: + linux.fork (verified by check-busybox.mjs)"
 echo "  log       : ${LOG}"
 echo "  stamp     : ${STAMP}"

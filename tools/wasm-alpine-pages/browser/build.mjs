@@ -17,10 +17,9 @@
  * exactly like tools/wasm-alpine-pages/spike.  The bundle contains the real,
  * unmodified tools/wasm-linux/linux-host.mjs + vfs.mjs.
  *
- * Image reuse: if tools/wasm-alpine-image/image exists (or WASM_ALPINE_IMAGE
- * points at one) it is used as the image source; otherwise a minimal image is
- * generated from build/wasm-linux/sh-async.wasm (BusyBox v1.38.0, ash +
- * 20 applets).
+ * Image reuse: build/wasm-alpine-image/image (or WASM_ALPINE_IMAGE) is used
+ * when present; otherwise a minimal image is generated from
+ * build/wasm-linux/sh-async.wasm (BusyBox v1.38.0, ash + 41 applet names).
  */
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -46,9 +45,11 @@ const DEPS_MODULES = path.join(DEPS_DIR, 'node_modules');
 
 /* BusyBox applets verified to exist in build/wasm-linux/sh-async.wasm. */
 const APPLETS = [
-	'ash', 'awk', 'cat', 'cut', 'echo', 'false', 'grep', 'head', 'ls',
-	'mkdir', 'printf', 'pwd', 'rm', 'sed', 'sh', 'sort', 'stat', 'tail',
-	'touch', 'tr', 'true', 'uname', 'wc',
+	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'du', 'echo', 'env',
+	'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less', 'ls',
+	'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
+	'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
+	'vi', 'wc', 'which', 'xargs',
 ];
 
 const log = (...args) => console.log('[build-browser]', ...args);
@@ -141,6 +142,7 @@ function findExistingImage() {
 	if (process.env.WASM_ALPINE_IMAGE) {
 		candidates.push(path.resolve(process.env.WASM_ALPINE_IMAGE));
 	}
+	candidates.push(path.join(REPO_ROOT, 'build', 'wasm-alpine-image', 'image'));
 	candidates.push(path.join(REPO_ROOT, 'tools', 'wasm-alpine-image', 'image'));
 	for (const candidate of candidates) {
 		if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) continue;
@@ -208,12 +210,9 @@ function generateMinimalImage() {
 	mkdirp(path.join(IMAGE_DIR, 'root'));
 	mkdirp(path.join(IMAGE_DIR, 'home', 'user'));
 	mkdirp(path.join(IMAGE_DIR, 'tmp'));
-	mkdirp(path.join(IMAGE_DIR, 'proc', 'self'));
-	// BusyBox ash with FEATURE_SH_STANDALONE re-execs bb_busybox_exec_path
-	// ("/proc/self/exe") to run an applet after fork; point that at the real
-	// guest busybox.  Relative target so the image also works under a host
-	// prefix (the browser's memfs root is guest "/").
-	fs.symlinkSync('../../bin/busybox', path.join(IMAGE_DIR, 'proc', 'self', 'exe'));
+	mkdirp(path.join(IMAGE_DIR, 'proc'));
+	// /proc itself is a live virtual mount in linux-host.mjs; nothing is baked
+	// into the image (ash re-execs /proc/self/exe through the VFS provider).
 
 	return {
 		source: relative(SH_WASM),

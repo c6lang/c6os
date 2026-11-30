@@ -1,0 +1,19 @@
+Add a wasm32 default-architecture branch.
+
+apk-tools 2.14.13's apk_defines.h ends its architecture chain with
+`#error APK_DEFAULT_ARCH not detected` and has no wasm32 case, so a
+wasm32-linux cross build cannot compile without this branch.  "wasm32" is
+also the arch written to <root>/etc/apk/arch and to the local repository
+layout (<repo>/wasm32/APKINDEX.tar.gz).
+
+--- a/src/apk_defines.h
++++ b/src/apk_defines.h
+@@ -134,6 +134,8 @@
+ #define APK_DEFAULT_ARCH	"loongarchx32"
+ #elif defined(__loongarch__) && defined(__loongarch64) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+ #define APK_DEFAULT_ARCH	"loongarch64"
++#elif defined(__wasm32__)
++#define APK_DEFAULT_ARCH	"wasm32"
+ #else
+ #error APK_DEFAULT_ARCH not detected for this architecture
+ #endif

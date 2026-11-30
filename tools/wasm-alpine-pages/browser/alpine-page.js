@@ -42,7 +42,7 @@ import {
 	 * index.html must load alpine-page.js?v=<this value>, and the page imports
 	 * tty-layout.mjs and starts the Worker with the same version.
 	 */
-	const ASSET_VERSION = '2';
+	const ASSET_VERSION = '3';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
@@ -51,11 +51,13 @@ import {
 	const MAX_HISTORY = 200;
 	const SCREEN_LINES = 600;
 
-	/* The 23 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
+	/* The 41 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
 	const APPLETS = [
-		'ash', 'awk', 'cat', 'cut', 'echo', 'false', 'grep', 'head', 'ls',
-		'mkdir', 'printf', 'pwd', 'rm', 'sed', 'sh', 'sort', 'stat', 'tail',
-		'touch', 'tr', 'true', 'uname', 'wc',
+		'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'du', 'echo', 'env',
+		'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less', 'ls',
+		'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
+		'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
+		'vi', 'wc', 'which', 'xargs',
 	];
 
 	const banner = document.getElementById('banner');
@@ -453,10 +455,12 @@ import {
 		localWrite([
 			'[help] local page help for this wasm BusyBox TTY.',
 			'  BusyBox applets in this image (' + APPLETS.length + '):',
-			'    ash awk cat cut echo false grep head ls mkdir printf pwd rm',
-			'    sed sh sort stat tail touch tr true uname wc',
+			'    ash awk cat clear cut date df du echo env false find free',
+			'    grep gzip head kill less ls mkdir mount printf ps pwd rm',
+			'    sed sh sleep sort stat tail tar top touch tr true uname vi',
+			'    wc which xargs',
 			'  Ask the guest itself: busybox --list   (or: ls /bin)',
-			'  Not in this wasm base image: apk vi git wget ps top',
+			'  Not in this wasm base image: apk git wget',
 			'  Keys: Enter submits; Backspace edits; Up/Down history;',
 			'        Ctrl+C cancels the line; Ctrl+D sends EOF to the guest.',
 			'  clear clears this screen locally; help or ? shows this text.',

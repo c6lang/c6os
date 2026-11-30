@@ -9,7 +9,7 @@ manifest。
 
 | 路径 | 用途 | 说明 |
 | --- | --- | --- |
-| `build/wasm-linux/sh-async.wasm` | `bin/busybox` | BusyBox v1.38.0，含 ash 和 23 个 applet，Asyncify |
+| `build/wasm-linux/sh-async.wasm` | `bin/busybox` | BusyBox v1.38.0，含 ash 和 41 个 applet，Asyncify |
 | `build/wasm-linux/make-recipe-async.wasm` | `bin/make`（可选） | GNU make 的 Asyncify 版本；存在才复制 |
 
 `build/wasm-alpine-v4/subset/*.wasm`（coreutils 子集）没有放进镜像：applet
@@ -22,11 +22,14 @@ build/wasm-alpine-image/image/
 ├── bin/
 │   ├── busybox                 # sh-async.wasm, mode 755
 │   ├── make                    # 可选, make-recipe-async.wasm, mode 755
-│   ├── ash -> busybox          # 23 个相对 symlink
+│   ├── ash -> busybox          # 41 个相对 symlink
 │   ├── awk -> busybox
 │   ├── cat -> busybox
-│   ├── ...                     # cut echo false grep head ls mkdir printf pwd
-│   │                           # rm sed sh sort stat tail touch tr true uname wc
+│   ├── ...                     # clear cut date df du env find free gzip
+│   │                           # kill less mount ps sleep tar top which xargs
+│   │                           # 以及原来的 echo false grep head ls mkdir
+│   │                           # printf pwd rm sed sh sort stat tail touch
+│   │                           # tr true uname vi wc
 ├── etc/
 │   ├── profile                 # PATH=/bin:/usr/bin, PS1='\w \$ '
 │   ├── passwd                  # root (+ user)
@@ -34,16 +37,20 @@ build/wasm-alpine-image/image/
 │   └── resolv.conf
 ├── dev/null                    # 普通空文件, mode 666
 ├── home/user/
-├── proc/self/exe -> ../../bin/busybox
+├── root/
+├── proc/                       # 空目录；/proc 内容由 linux-host 的 procfs 虚拟提供
 ├── tmp/
 ├── var/tmp/
 ├── usr/bin/
 └── image.json                  # manifest（不登记自己）
 ```
 
-`proc/self/exe` 不是装饰：BusyBox ash 对非 `NOEXEC` applet（`cat`、`head`、
-`awk` 等）会 `execve("/proc/self/exe", ...)` 重新进入 BusyBox。宿主 VFS
-只是普通目录，没有这个 symlink 时它们会报 `execve: /proc/self/exe`。
+`proc/` 在磁盘上只是空目录，不再是镜像里的 symlink。Guest 的 `/proc` 由
+`tools/wasm-linux/linux-host.mjs` 的 `createProcfs()` 按**当前 guest 进程表**
+动态生成（`/proc/<pid>/stat|status|cmdline|comm|maps|exe|cwd|root`、
+`/proc/meminfo`、`/proc/uptime`、`/proc/loadavg`、`/proc/version` 等）；
+ash 的 `execve("/proc/self/exe")`、`ps`、`top`、`free` 都由此解析，没有静态
+写死的进程行或内存数字。
 
 ## image.json
 
@@ -56,8 +63,7 @@ build/wasm-alpine-image/image/
     {"path": "bin/busybox", "mode": "755", "size": 1009631, "sha256": "..."}
   ],
   "symlinks": [
-    {"path": "bin/ash", "target": "busybox"},
-    {"path": "proc/self/exe", "target": "../../bin/busybox"}
+    {"path": "bin/ash", "target": "busybox"}
   ]
 }
 ```
@@ -82,17 +88,20 @@ node tools/wasm-alpine-image/check-image.mjs
 - `WASM_LINUX_BUILD_DIR` / `WASM_LINUX_SH` / `WASM_LINUX_MAKE`：指定输入。
 - `WASM_ALPINE_SKIP_BUILD=1`：`check-image.mjs` 不重跑构建，直接校验现有镜像。
 
-`check-image.mjs` 做四件事：按 manifest 校验每个文件的 mode/size/sha256
+`check-image.mjs` 做五件事：按 manifest 校验每个文件的 mode/size/sha256
 与每个 symlink 的解析结果；确认镜像里每个 wasm 只 import `linux.*`
 （无 `env.*` / `wasi_*`）且导出 `_start` + memory；用
 `linux-host.mjs` 的 `runWasm` 跑 shell 和独立 applet；核对
-`busybox --list` 的 applet 集合。
+`busybox --list` 的 applet 集合；再跑 `ps`、`top -b -n 1`、`free` 并读取
+`/proc/self/stat` + `/proc/meminfo`，要求出现真实 pid 1 行、`Mem:`/`CPU:`/
+`PID PPID` 标题行和正的 `MemTotal`。
 
-## 已验证的 applet（23 个）
+## 已验证的 applet（41 个）
 
 ```
-ash awk cat cut echo false grep head ls mkdir printf pwd rm sed sh
-sort stat tail touch tr true uname wc
+ash awk cat clear cut date df du echo env false find free grep gzip head
+kill less ls mkdir mount printf ps pwd rm sed sh sleep sort stat tail tar
+top touch tr true uname vi wc which xargs
 ```
 
 check 主命令在 `cwd=/bin` 下执行：
@@ -114,7 +123,12 @@ echo IMAGE-DONE
 
 - **是 BusyBox/Alpine 基础镜像，不是 apk/动态链接/完整包集**：没有
   `/lib`、`/usr/lib`、musl 共享库、apk 数据库，也没有 shell 之外的
-  Alpine 工具。coreutils 子集没有并入。
+  Alpine 工具。coreutils 子集没有并入。`ps`/`top`/`free` 能工作，是因为
+  `linux-host.mjs` 提供按 guest 进程表生成的 procfs；它们不是静态文本，
+  但也不是 Linux 内核 procfs 的全量字段。
+- **`/proc` 是有限的虚拟视图**：只实现本镜像用到的 `/proc/<pid>/*`、`/proc/
+  {meminfo,uptime,loadavg,version,stat,mounts}`；写操作返回 `EROFS`，未知
+  路径返回 `ENOENT`。没有 `/proc/sys`、`/proc/net`、cgroup 等。
 - **不是浏览器实现**：只在 Node 的 `linux-host.mjs` 上验证；浏览器
   worker、内存 VFS、xterm 等属于其他工作，不在这里。
 - **没有网络/DNS**：`resolv.conf` 只是占位，host 未接通 DNS。

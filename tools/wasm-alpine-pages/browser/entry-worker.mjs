@@ -253,27 +253,25 @@ async function main() {
 	post({ type: 'meta', image: installed });
 
 	// Prove the bits the shell needs are really in memfs before starting it:
-	// /bin/sh is what runWasm('') reads, and ash re-execs /proc/self/exe for
-	// applets after fork, so both must resolve to the real busybox module.
+	// /bin/sh is what runWasm('/bin/sh') reads.  /proc/self/exe is no longer a
+	// memfs symlink; the in-Worker linux-host VFS resolves it from the live
+	// process table.
 	const probe = {
 		shLink: (() => {
 			try { return fs.readlinkSync('/bin/sh'); } catch (error) { return 'ERR: ' + error.message; }
 		})(),
-		exeLink: (() => {
-			try { return fs.readlinkSync('/proc/self/exe'); } catch (error) { return 'ERR: ' + error.message; }
-		})(),
-		exeBytes: (() => {
-			try { return fs.readFileSync('/proc/self/exe').byteLength; } catch (error) { return 'ERR: ' + error.message; }
+		busyboxBytes: (() => {
+			try { return fs.readFileSync('/bin/busybox').byteLength; } catch (error) { return 'ERR: ' + error.message; }
 		})(),
 		passwd: (() => {
 			try { return fs.readFileSync('/etc/passwd', 'utf8').split('\n')[0]; } catch (error) { return 'ERR: ' + error.message; }
 		})(),
 	};
 	post({ type: 'stage', stage: 'image-verified', probe });
-	if (probe.exeBytes !== installed.busybox.bytes) {
+	if (!installed.busybox || probe.busyboxBytes !== installed.busybox.bytes) {
 		throw new Error(
-			'/proc/self/exe did not read back the busybox image: ' + probe.exeBytes +
-			' vs ' + installed.busybox.bytes
+			'/bin/busybox did not read back the image: ' + probe.busyboxBytes +
+			' vs ' + (installed.busybox && installed.busybox.bytes)
 		);
 	}
 

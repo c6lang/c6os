@@ -329,6 +329,371 @@ function clockNow(clk) {
 	return [BigInt(Math.floor(ms / 1000)), BigInt((ms % 1000) * 1000000)];
 }
 
+/* ---- virtual /proc ------------------------------------------------------ */
+
+/*
+ * Bounded, live /proc provider.  It replaces the static `proc/self/exe`
+ * symlink from the image with a real view of this host's guest process table:
+ *
+ *   /proc/{self,thread-self,<pid>}/{stat,status,cmdline,comm,exe,cwd,root,maps}
+ *   /proc/{uptime,meminfo,loadavg,version,stat,mounts}
+ *
+ * Every number is measured or derived, never scripted:
+ *   - pids, ppid, state, argv and cwd come from host.processes;
+ *   - starttime/utime are guest-relative clocks and the accounted CPU time;
+ *   - vsize/rss are the process's actual wasm linear-memory size;
+ *   - MemTotal is the 2 GiB address-space budget advertised to the guest and
+ *     MemFree is that budget minus the live linear memories (this kernel has
+ *     no page cache, so Buffers/Cached/Swap are honestly zero);
+ *   - loadavg is an EWMA of the real runnable guest count, sampled when read.
+ *
+ * Functions that have no backing here (e.g. cross-process signal delivery)
+ * stay unsupported; nothing is papered over.
+ */
+const GUEST_MEM_TOTAL = 2 * 1024 * 1024 * 1024; // advertised wasm32 guest budget
+const USER_HZ = 100;
+const SYSINFO_SIZE = 312;
+
+function procIno(guestPath) {
+	let h = 2166136261;
+	for (let i = 0; i < guestPath.length; i++) {
+		h ^= guestPath.charCodeAt(i);
+		h = Math.imul(h, 16777619);
+	}
+	return (h >>> 0) & 0x7fffffff || 1;
+}
+
+function procfsMemoryBytes(p) {
+	try {
+		const mem = p.ex?.[p.memoryExport.name];
+		return mem ? mem.buffer.byteLength : 0;
+	} catch {
+		return 0;
+	}
+}
+
+function createProcfs(host) {
+	function liveProcs() {
+		const out = [];
+		for (const p of host.processes.values()) {
+			if (p.state === 'replaced' || p.reaped) continue;
+			out.push(p);
+		}
+		out.sort((a, b) => a.pid - b.pid);
+		return out;
+	}
+
+	function findProc(pid) {
+		const p = host.processes.get(pid);
+		if (!p || p.state === 'replaced' || p.reaped) return null;
+		return p;
+	}
+
+	function commOf(p) {
+		const raw = (p.execPath || p.argv?.[0] || '?').split('/').filter(Boolean).pop() || '?';
+		return raw.replace(/[()\s]/g, '_').slice(0, 15);
+	}
+
+	function stateOf(p) {
+		if (p.state === 'done' || p.exitCode !== null) return 'Z';
+		if (p.state === 'blocked') return 'S';
+		return 'R';
+	}
+
+	function stateText(p) {
+		const ch = stateOf(p);
+		return `${ch} (${ch === 'R' ? 'running' : ch === 'S' ? 'sleeping' : 'zombie'})`;
+	}
+
+	function startTicks(p) {
+		const ns = (p.startNs ?? host.bootNs) - host.bootNs;
+		return Math.max(0, Number(ns / 10000000n));
+	}
+
+	function uptimeNs() {
+		return process.hrtime.bigint() - host.bootNs;
+	}
+
+	function uptimeSec() {
+		return Number(uptimeNs()) / 1e9;
+	}
+
+	function cpuSec() {
+		return host.sched.cpuNs / 1e9;
+	}
+
+	function loadAverages() {
+		const now = process.hrtime.bigint();
+		const dt = Number(now - host.sched.loadAtNs) / 1e9;
+		host.sched.loadAtNs = now;
+		let nr = 0;
+		for (const p of host.processes.values()) {
+			if (p.state === 'running' || p.state === 'runnable') nr++;
+		}
+		const step = (old, halfLife) => {
+			const decay = dt > 0 ? Math.exp(-dt / halfLife) : 1;
+			return old * decay + nr * (1 - decay);
+		};
+		host.sched.load = [
+			step(host.sched.load[0], 60),
+			step(host.sched.load[1], 300),
+			step(host.sched.load[2], 900),
+		];
+		return host.sched.load;
+	}
+
+	function info() {
+		const live = liveProcs();
+		let used = 0;
+		for (const p of live) used += procfsMemoryBytes(p);
+		const totalKb = Math.floor(GUEST_MEM_TOTAL / 1024);
+		const freeKb = Math.max(0, totalKb - Math.floor(used / 1024));
+		return {
+			uptimeSec: uptimeSec(),
+			cpuSec: cpuSec(),
+			loads: loadAverages(),
+			totalBytes: GUEST_MEM_TOTAL,
+			freeBytes: freeKb * 1024,
+			procs: live.length,
+			created: host.sched.created,
+			syscalls: host.sched.syscalls,
+			lastPid: host.nextPid - 1,
+		};
+	}
+
+	function meminfoText() {
+		const i = info();
+		const kb = (bytes) => Math.floor(bytes / 1024);
+		return [
+			`MemTotal:       ${kb(i.totalBytes)} kB`,
+			`MemFree:        ${kb(i.freeBytes)} kB`,
+			`MemAvailable:   ${kb(i.freeBytes)} kB`,
+			'Buffers:        0 kB',
+			'Cached:         0 kB',
+			'SwapCached:     0 kB',
+			'Active:         0 kB',
+			'Inactive:       0 kB',
+			'SwapTotal:      0 kB',
+			'SwapFree:       0 kB',
+			'Dirty:          0 kB',
+			'Writeback:      0 kB',
+			'Shmem:          0 kB',
+			'SReclaimable:   0 kB',
+		].join('\n') + '\n';
+	}
+
+	function statText() {
+		const i = info();
+		const totalTicks = Math.max(0, Math.floor(i.uptimeSec * USER_HZ));
+		const userTicks = Math.min(totalTicks, Math.floor(i.cpuSec * USER_HZ));
+		const idleTicks = Math.max(0, totalTicks - userTicks);
+		let running = 0;
+		let blocked = 0;
+		for (const p of host.processes.values()) {
+			if (p.state === 'running' || p.state === 'runnable') running++;
+			else if (p.state === 'blocked') blocked++;
+		}
+		return [
+			`cpu  ${userTicks} 0 0 ${idleTicks} 0 0 0 0`,
+			`cpu0 ${userTicks} 0 0 ${idleTicks} 0 0 0 0`,
+			`intr ${i.syscalls} 0 0 0 0 0 0 0 0 0`,
+			`ctxt ${i.syscalls}`,
+			`btime ${Math.floor(Date.now() / 1000 - i.uptimeSec)}`,
+			`processes ${i.created}`,
+			`procs_running ${running}`,
+			`procs_blocked ${blocked}`,
+		].join('\n') + '\n';
+	}
+
+	function statusText(p) {
+		const mem = p.state === 'done' ? 0 : procfsMemoryBytes(p);
+		const kb = Math.floor(mem / 1024);
+		return [
+			`Name:\t${commOf(p)}`,
+			'Umask:\t0022',
+			`State:\t${stateText(p)}`,
+			`Tgid:\t${p.pid}`,
+			'Ngid:\t0',
+			`Pid:\t${p.pid}`,
+			`PPid:\t${p.parentPid || 0}`,
+			'TracerPid:\t0',
+			'Uid:\t0\t0\t0\t0',
+			'Gid:\t0\t0\t0\t0',
+			`FDSize:\t${p.vfs.fds.filter(Boolean).length}`,
+			'Groups:\t',
+			`VmSize:\t${p.state === 'done' ? 0 : kb} kB`,
+			`VmRSS:\t${p.state === 'done' ? 0 : kb} kB`,
+			'VmData:\t0 kB',
+			'VmStk:\t0 kB',
+			'VmExe:\t0 kB',
+			'VmLib:\t0 kB',
+			'Threads:\t1',
+			'SigQ:\t0/1024',
+			'SigPnd:\t0000000000000000',
+			'ShdPnd:\t0000000000000000',
+			'SigBlk:\t0000000000000000',
+			'SigIgn:\t0000000000000000',
+			'SigCgt:\t0000000000000000',
+			'CapInh:\t0000000000000000',
+			'CapPrm:\t0000000000000000',
+			'CapEff:\t0000000000000000',
+			'CapBnd:\t0000000000000000',
+			'Seccomp:\t0',
+			'Cpus_allowed:\t1',
+			'Cpus_allowed_list:\t0',
+			'voluntary_ctxt_switches:\t0',
+			'nonvoluntary_ctxt_switches:\t0',
+		].join('\n') + '\n';
+	}
+
+	function statLine(p) {
+		const mem = p.state === 'done' ? 0 : procfsMemoryBytes(p);
+		const ticks = startTicks(p);
+		// proc(5) expresses rss in system pages.  musl wasm32 reports a 64 KiB
+		// page size (the WebAssembly page), and BusyBox multiplies by it.
+		const rssPages = Math.ceil(mem / 65536);
+		return [
+			`${p.pid} (${commOf(p)}) ${stateOf(p)} ${p.parentPid || 0}`,
+			`${p.pid} ${p.pid} 0 -1 0`,
+			'0 0 0 0 0 0 0 0', // minflt..cstime (fields 10-17)
+			'20 0 1 0', // priority, nice, num_threads, itrealvalue
+			ticks,
+			mem,
+			rssPages,
+			'18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0',
+		].join(' ') + '\n';
+	}
+
+	function cmdlineOf(p) {
+		const argv = p.argv ?? [];
+		if (!argv.length) return Buffer.alloc(0);
+		return Buffer.from(argv.join('\0') + '\0');
+	}
+
+	function mapsText(p) {
+		if (typeof p.guestMaps === 'function') return p.guestMaps();
+		const size = Math.max(0, procfsMemoryBytes(p));
+		return `00000000-${size.toString(16).padStart(8, '0')} rw-p 00000000 00:00 0 [wasm-memory]\n`;
+	}
+
+	function dirNode(path, entries, inoPath) {
+		return {
+			kind: 'dir',
+			ino: procIno(inoPath ?? path),
+			entries: entries.map((name) => ({
+				name,
+				d_type: name === 'self' || name === 'thread-self' ? 10 : 0,
+				ino: procIno(path + '/' + name),
+			})),
+		};
+	}
+
+	function fileNode(path, content) {
+		return { kind: 'file', ino: procIno(path), content: Buffer.isBuffer(content) ? content : Buffer.from(content) };
+	}
+
+	function linkNode(path, target) {
+		return { kind: 'link', ino: procIno(path), target };
+	}
+
+	const ROOT_FILES = ['uptime', 'meminfo', 'loadavg', 'version', 'stat', 'mounts'];
+	const PID_FILES = ['stat', 'status', 'cmdline', 'comm', 'maps'];
+	const PID_LINKS = ['exe', 'cwd', 'root'];
+
+	function lookup(callerPid, guestPath, options = {}) {
+		const follow = options.follow !== false;
+		if (guestPath === '/proc') {
+			const names = ['self', 'thread-self', ...ROOT_FILES];
+			for (const p of liveProcs()) names.push(String(p.pid));
+			const node = dirNode('/proc', names);
+			node.entries = node.entries.map((e) => ({
+				...e,
+				d_type: e.name === 'self' || e.name === 'thread-self' ? 10
+					: ROOT_FILES.includes(e.name) ? 8 : 4,
+			}));
+			return node;
+		}
+		if (!guestPath.startsWith('/proc/')) return null;
+
+		const segs = guestPath.slice('/proc/'.length).split('/').filter(Boolean);
+		if (!segs.length) return null;
+
+		if (segs.length === 1 && ROOT_FILES.includes(segs[0])) {
+			const path = '/proc/' + segs[0];
+			switch (segs[0]) {
+				case 'uptime': {
+					const i = info();
+					const idle = Math.max(0, i.uptimeSec - i.cpuSec);
+					return fileNode(path, `${i.uptimeSec.toFixed(2)} ${idle.toFixed(2)}\n`);
+				}
+				case 'meminfo':
+					return fileNode(path, meminfoText());
+				case 'loadavg': {
+					const i = info();
+					let running = 0;
+					for (const p of host.processes.values()) {
+						if (p.state === 'running' || p.state === 'runnable') running++;
+					}
+					return fileNode(path,
+						`${i.loads.map((n) => n.toFixed(2)).join(' ')} ${running}/${i.procs} ${i.lastPid}\n`);
+				}
+				case 'version':
+					return fileNode(path,
+						'Linux version 6.0.0-wasm32 (wasm-linux@wasm32) (clang) #1 SMP wasm32\n');
+				case 'stat':
+					return fileNode(path, statText());
+				case 'mounts':
+					return fileNode(path, 'rootfs / rootfs rw,relatime 0 0\n');
+				default:
+					return null;
+			}
+		}
+
+		if (segs[0] === 'self' || segs[0] === 'thread-self') {
+			if (!callerPid) return null;
+			if (segs.length === 1) {
+				if (!follow) return linkNode('/proc/' + segs[0], String(callerPid));
+				segs[0] = String(callerPid);
+			} else {
+				segs[0] = String(callerPid);
+			}
+		}
+
+		if (!/^\d+$/.test(segs[0])) return null;
+		const pid = Number(segs[0]);
+		const p = findProc(pid);
+		if (!p) return null;
+
+		if (segs.length === 1) {
+			return dirNode(`/proc/${pid}`, [...PID_LINKS, ...PID_FILES].sort());
+		}
+		if (segs.length !== 2) return null;
+		const name = segs[1];
+		const path = `/proc/${pid}/${name}`;
+		switch (name) {
+			case 'stat': return fileNode(path, statLine(p));
+			case 'status': return fileNode(path, statusText(p));
+			case 'cmdline': return fileNode(path, cmdlineOf(p));
+			case 'comm': return fileNode(path, commOf(p) + '\n');
+			case 'maps': return fileNode(path, mapsText(p));
+			case 'exe': {
+				const target = p.execPath || p.argv?.[0] || '/bin/busybox';
+				return follow ? { kind: 'redirect', path: target } : linkNode(path, target);
+			}
+			case 'cwd': {
+				const target = p.vfs.getcwd();
+				return follow ? { kind: 'redirect', path: target } : linkNode(path, target);
+			}
+			case 'root':
+				return follow ? { kind: 'redirect', path: '/' } : linkNode(path, '/');
+			default: return null;
+		}
+	}
+
+	return { lookup, info, GUEST_MEM_TOTAL };
+}
+
+
 /**
  * Run a wasm32-linux module under the `linux.syscall` host.
  *
@@ -390,6 +755,7 @@ export function runWasm(wasmPath, options = {}) {
 		'asyncify_start_unwind', 'asyncify_stop_unwind',
 		'asyncify_start_rewind', 'asyncify_stop_rewind', 'asyncify_get_state',
 	];
+	const bootNs = process.hrtime.bigint();
 	const host = {
 		processes: new Map(),
 		nextPid: 2,
@@ -397,7 +763,14 @@ export function runWasm(wasmPath, options = {}) {
 		// single-threaded, so a blocking pipe read or wait4 on this host
 		// cooperatively advances them instead of pretending they finished.
 		runnable: [],
+		bootNs,
+		// Live scheduler accounting backing /proc/stat, /proc/uptime and
+		// sysinfo(2).  cpuNs is wall time actually spent inside guest code.
+		sched: { created: 0, syscalls: 0, cpuNs: 0, load: [0, 0, 0], loadAtNs: bootNs },
 	};
+
+	const procfs = createProcfs(host);
+	vfs.procfs = procfs;
 
 	/* ---- pipe(2) descriptors (host-side fd plumbing, no VFS host fds) ----- */
 
@@ -589,7 +962,12 @@ export function runWasm(wasmPath, options = {}) {
 	/** Fork inherits the fd table: open file descriptions (and their offsets)
 	 *  are shared, so clone the slots while retaining each description. */
 	function cloneVfs(src) {
-		const copy = new Vfs({ root: src.root, cwd: src.getcwd() });
+		const copy = new Vfs({
+			root: src.root,
+			cwd: src.getcwd(),
+			procfs: src.procfs ?? null,
+			procPid: src.procPid ?? null,
+		});
 		copy.fds = src.fds.map((desc) => {
 			if (!desc) return null;
 			if (desc.kind === 'std') return desc; // host stdio is shared
@@ -638,6 +1016,8 @@ export function runWasm(wasmPath, options = {}) {
 	function createProcess(spec) {
 		const proc = makeProcess({ ...spec, pid: spec.pid ?? host.nextPid++ });
 		host.processes.set(proc.pid, proc);
+		host.sched.created++;
+		if (proc.vfs.procfs) proc.vfs.procPid = proc.pid;
 		return proc;
 	}
 
@@ -726,12 +1106,17 @@ export function runWasm(wasmPath, options = {}) {
 		let bytes;
 		let module;
 		let guestPath = req.path;
+		let execPath = req.path;
 		for (const candidate of [req.path, execResolvePath(proc, req, env)]) {
 			try {
 				const target = proc.vfs.resolve(-100, candidate);
 				bytes = fs.readFileSync(target.hostPath);
 				module = new WebAssembly.Module(bytes);
 				guestPath = candidate;
+				// /proc/self/exe resolves through the VFS to the real guest
+				// path; preserve that identity for cmdline/comm instead of
+				// recording the magic link name.
+				execPath = target.guestPath ?? candidate;
 				break;
 			} catch {
 				// try the next candidate (bare name via PATH)
@@ -749,6 +1134,8 @@ export function runWasm(wasmPath, options = {}) {
 			argv: req.argv?.length ? req.argv : [guestPath],
 			env,
 			startMode: 'normal',
+			startNs: proc.startNs,
+			execPath,
 		});
 		// execve replaces the image: dispositions reset to SIG_DFL and the
 		// signal mask is inherited (POSIX).  New processes start with an
@@ -785,6 +1172,7 @@ export function runWasm(wasmPath, options = {}) {
 			let code = 0;
 			let signal = 0; // non-zero: killed by a signal (WIFSIGNALED)
 			let replaced = false;
+			const cpuStart = process.hrtime.bigint();
 			try {
 				proc.start();
 				code = proc.exitCode ?? 0;
@@ -800,6 +1188,9 @@ export function runWasm(wasmPath, options = {}) {
 					// can observe its status instead of hanging forever.
 					code = 0;
 				} else throw err;
+			} finally {
+				// Real guest CPU accounting for /proc/stat and sysinfo(2).
+				host.sched.cpuNs += Number(process.hrtime.bigint() - cpuStart);
 			}
 			if (replaced) return undefined; // the new image is on the runnable queue
 
@@ -856,6 +1247,9 @@ export function runWasm(wasmPath, options = {}) {
 					snapshot: snap,
 					startMode: 'rewind',
 					forkReturn: 0,
+					// fork(2) keeps the executable identity: ash re-execs
+					// bb_busybox_exec_path (/proc/self/exe) in its children.
+					execPath: proc.execPath,
 				});
 				// fork inherits signal dispositions and the signal mask.
 				child.signalTable = new Map(
@@ -924,6 +1318,8 @@ export function runWasm(wasmPath, options = {}) {
 		const proc = {
 			pid: spec.pid,
 			parentPid: spec.parentPid ?? 0,
+			startNs: spec.startNs ?? process.hrtime.bigint(),
+			execPath: spec.execPath ?? ('/' + (String(argv?.[0] ?? 'wasm').split('/').filter(Boolean).pop() || 'wasm')),
 			module, bytes, vfs, argv, env: guestEnv, memoryExport, asyncify,
 			// Handlers are per process (NOT global): fork copies this table,
 			// execve starts with an empty one.  Values are {index, flags, mask}.
@@ -963,6 +1359,10 @@ export function runWasm(wasmPath, options = {}) {
 	let mmapNext = 0;
 	const mappings = new Map(); // start -> { start, pages, prot }
 	let freeRanges = []; // sorted, coalesced [{ start, pages }]
+	// flock(2) is process-scoped here: one Node host runs one guest process at
+	// a time, so a real host-side flock would only ever contend with itself.
+	// Key by host path to at least reject two fds in this process.
+	const flockOwners = new Map(); // hostPath -> guest fd
 
 	function memory() {
 		const mem = instance?.exports?.[memoryExport.name];
@@ -1666,9 +2066,47 @@ export function runWasm(wasmPath, options = {}) {
 		return total;
 	}
 
+	/* ---- advisory locks ------------------------------------------------ */
+
+	/*
+	 * apk-tools opens lib/apk/db/lock and takes flock(LOCK_EX|LOCK_NB) before
+	 * writing the installed database.  A wasm guest has no kernel lock table,
+	 * and a Node host runs one guest at a time, so the honest emulation is a
+	 * per-host-process map keyed by host path: two guest fds in this process
+	 * conflict, a closed fd releases its claim, and LOCK_NB reports the
+	 * conflict instead of blocking forever.  Cross-process exclusion is not
+	 * provided; run one host per root.
+	 */
+	function sysFlock(fd, op) {
+		fd = asI32(fd);
+		op = asI32(op);
+		const desc = vfs._get(fd);
+		const key = desc.hostPath ?? `guest-fd:${fd}`;
+		const LOCK_SH = 1, LOCK_EX = 2, LOCK_NB = 4, LOCK_UN = 8;
+		if (op & LOCK_UN) {
+			if (flockOwners.get(key) === fd) flockOwners.delete(key);
+			return 0;
+		}
+		if ((op & (LOCK_SH | LOCK_EX)) === 0) return -E.EINVAL;
+		const owner = flockOwners.get(key);
+		if (owner !== undefined && owner !== fd) {
+			return op & LOCK_NB ? -E.EAGAIN : 0;
+		}
+		flockOwners.set(key, fd);
+		return 0;
+	}
+
 	function sysClose(fd) {
+		fd = asI32(fd);
 		if (closePipeFd(fd)) return 0;
-		return vfs.close(asI32(fd));
+		let key = `guest-fd:${fd}`;
+		try {
+			key = vfs._get(fd).hostPath ?? key;
+		} catch {
+			/* invalid fd: vfs.close() below returns the real EBADF */
+		}
+		if (flockOwners.get(key) === fd) flockOwners.delete(key);
+		return vfs.close(fd);
 	}
 
 	/* ---- lseek: musl wasm32 uses SYS__llseek --------------------------- */
@@ -1788,6 +2226,34 @@ export function runWasm(wasmPath, options = {}) {
 		const fields = ['Linux', 'wasm-linux', '6.0.0-wasm32', '#1 SMP wasm-linux', 'wasm32', ''];
 		fields.forEach((field, index) => buf.write(field, index * 65, 64, 'utf8'));
 		putBytes(ptr, buf);
+		return 0;
+	}
+
+	/*
+	 * sysinfo(2): musl's `struct sysinfo` is ILP32 on wasm32 (312 bytes).
+	 * BusyBox free/uptime/ps call this directly, so it must agree with the
+	 * /proc files above.
+	 */
+	function sysSysinfo(ptr) {
+		checkRange(ptr, SYSINFO_SIZE);
+		const info = procfs.info();
+		const dv = view();
+		const u32 = (off, value) => dv.setUint32(asU32(ptr) + off, value >>> 0, true);
+		u32(0, Math.floor(info.uptimeSec));
+		for (let i = 0; i < 3; i++) {
+			u32(4 + i * 4, Math.floor(info.loads[i] * 65536));
+		}
+		u32(16, info.totalBytes);
+		u32(20, info.freeBytes);
+		u32(24, 0); // sharedram
+		u32(28, 0); // bufferram
+		u32(32, 0); // totalswap
+		u32(36, 0); // freeswap
+		dv.setUint16(asU32(ptr) + 40, info.procs & 0xffff, true);
+		dv.setUint16(asU32(ptr) + 42, 0, true); // pad
+		u32(44, 0); // totalhigh
+		u32(48, 0); // freehigh
+		u32(52, 1); // mem_unit: bytes
 		return 0;
 	}
 
@@ -2712,6 +3178,30 @@ export function runWasm(wasmPath, options = {}) {
 				return vfs.symlinkat(readGuestString(a1), asI32(a2), readGuestString(a3));
 			case 38: // renameat
 				return vfs.renameat(asI32(a1), readGuestString(a2), asI32(a3), readGuestString(a4));
+			case 32: // flock(fd, operation)
+				return sysFlock(a1, a2);
+			/* Extended attributes are not represented by the exported host
+			 * tree.  apk-tools treats ENOTSUP/ENODATA as "no xattrs" and only
+			 * needs flistxattr/fgetxattr for package file hashing. */
+			case 5: // setxattr
+			case 6: // lsetxattr
+			case 7: // fsetxattr
+			case 14: // removexattr
+			case 15: // lremovexattr
+			case 16: // fremovexattr
+				return -E.ENOTSUP;
+			case 8: // getxattr
+			case 9: // lgetxattr
+			case 10: // fgetxattr
+				return -E.ENODATA;
+			case 11: // listxattr
+			case 12: // llistxattr
+			case 13: // flistxattr
+				return 0;
+			case 53: // fchmodat(dirfd, path, mode, flags)
+				return vfs.chmodat(asI32(a1), readGuestString(a2), asI32(a3), asI32(a4));
+			case 54: // fchownat(dirfd, path, uid, gid, flags)
+				return vfs.chownat(asI32(a1), readGuestString(a2), asI32(a3), asI32(a4), asI32(a5));
 			case 45: // truncate(path, low, high)
 				return vfs.truncate(readGuestString(a1), joinLoHi(a2, a3));
 			case 46: // ftruncate(fd, low, high)
@@ -2839,6 +3329,8 @@ export function runWasm(wasmPath, options = {}) {
 				return sysClockGettime32(a1, a2);
 			case 169:
 				return sysGettimeofday(a1);
+			case 179: // sysinfo(struct sysinfo *)
+				return sysSysinfo(a1);
 			case 403:
 				return sysClockGettime64(a1, a2);
 
@@ -2886,6 +3378,7 @@ export function runWasm(wasmPath, options = {}) {
 	}
 
 	function syscall(nr, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0) {
+		host.sched.syscalls++;
 		// The syscall import is Asyncify-instrumented so a blocking pipe read
 		// can suspend here.  On rewind the guest calls this import again; the
 		// rewind must be stopped inside the import, exactly like linux.fork.
@@ -2929,6 +3422,7 @@ export function runWasm(wasmPath, options = {}) {
 			const child = createProcess({
 				bytes, module, vfs: cloneVfs(vfs), argv, env: guestEnv,
 				parentPid: proc.pid, snapshot: snap, startMode: 'normal',
+				execPath: proc.execPath,
 			});
 			child.signalTable = new Map(
 				[...proc.signalTable].map(([sig, act]) => [sig, { ...act }])
@@ -2997,8 +3491,26 @@ export function runWasm(wasmPath, options = {}) {
 	}
 
 	proc.start = start;
+	// /proc/<pid>/maps: wasm linear memory is one real, contiguous mapping;
+	// there are no host pages behind individual guest ranges to describe.
+	proc.guestMaps = () => {
+		const end = byteLength();
+		const hex = (n) => (n >>> 0).toString(16).padStart(8, '0');
+		return `${hex(0)}-${hex(end)} rw-p 00000000 00:00 0 [wasm-linear-memory]\n`;
+	};
 	return proc;
 	}
+
+	// /proc/<pid>/exe should name the guest-visible executable path, not the
+	// host path the CLI was given.
+	const rootGuestExe = (() => {
+		if (options.exePath) return options.exePath;
+		const rel = path.relative(vfs.root, path.resolve(wasmPath));
+		if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+			return '/' + rel.split(path.sep).join('/');
+		}
+		return '/' + path.basename(wasmPath);
+	})();
 
 	const root = createProcess({
 		pid: 1,
@@ -3007,16 +3519,21 @@ export function runWasm(wasmPath, options = {}) {
 		vfs,
 		argv,
 		env: guestEnv,
+		execPath: rootGuestExe,
 	});
 	runProcess(root);
-	// A root guest can suspend on a pipe while its children keep running;
-	// keep advancing them until the root finishes or nothing is runnable.
-	while (root.state !== 'done' && root.state !== 'replaced' && host.runnable.length) {
+	// The root image itself can execve() (ash's last-command optimisation).
+	// Follow the replacement so its output/exit status are not dropped, then
+	// keep advancing children while the root is blocked on them.
+	let finalRoot = root;
+	while (finalRoot.state === 'replaced' && finalRoot.replacedBy) finalRoot = finalRoot.replacedBy;
+	while (finalRoot.state !== 'done' && host.runnable.length) {
 		pump();
+		while (finalRoot.state === 'replaced' && finalRoot.replacedBy) finalRoot = finalRoot.replacedBy;
 	}
 	// A signal death uses the shell convention (128 + signal); wait4 uses
-	// root.termSignal directly, so keep both representations distinct.
-	return root.termSignal ? 128 + root.termSignal : (root.exitCode ?? 0);
+	// finalRoot.termSignal directly, so keep both representations distinct.
+	return finalRoot.termSignal ? 128 + finalRoot.termSignal : (finalRoot.exitCode ?? 0);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -3031,16 +3548,22 @@ if (invokedAsCli) {
 	const guestArgs = [];
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i];
-		if (arg === '--root') {
-			root = args[++i];
+		// Host options are recognized only before the module.  Everything after
+		// the module path belongs to the guest, so `apk --root / ...` cannot
+		// silently change the host's sandbox root.
+		if (!moduleArg) {
+			if (arg === '--root') {
+				root = args[++i];
+				continue;
+			}
+			if (arg.startsWith('--root=')) {
+				root = arg.slice('--root='.length);
+				continue;
+			}
+			moduleArg = arg;
 			continue;
 		}
-		if (arg.startsWith('--root=')) {
-			root = arg.slice('--root='.length);
-			continue;
-		}
-		if (!moduleArg) moduleArg = arg;
-		else guestArgs.push(arg);
+		guestArgs.push(arg);
 	}
 
 	if (!moduleArg) {
