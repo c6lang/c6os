@@ -1,4 +1,4 @@
-# wasm32-linux L0：musl sysroot + 最小 `linux.syscall` 宿主
+# wasm32-linux L0/L1：musl sysroot + 最小 `linux.syscall` 宿主 + c6os 桥
 
 本目录落地 `docs/wasm-linux-generic-design.md` 的 **L0**：把通用 Linux C
 源码用 **musl 的 wasm32 端口**静态编到 `wasm32`，在一个 Node 最小宿主里
@@ -7,6 +7,9 @@
 ```
 hello wasm32-linux
 ```
+
+**L1**（本目录新增，见下文）把**同一个、一字不改的** `hello.wasm` 接到
+`build/wasm-load/c6os.wasm` 的 `lx_syscall_wasm` 上，输出仍是这一行。
 
 这不是 WASI。WASI Preview 1 的导入面是
 `wasi_snapshot_preview1.fd_write(...)`，号表/结构体与 Linux 完全不同；本目录
@@ -168,16 +171,110 @@ i64（c6os 现有的 `lx_syscall_wasm` 用 i64 是它自己的 ABI，接 L1 时�
 `write(1, ...)`。这不是 libc 的限制，只是本轮刻意保持宿主最小；L2 再补
 `ioctl`/`writev` 及文件 syscall。
 
+## L1：接到 c6os ABI（`run-c6os-hello.mjs`）
+
+L0 的 `hello.wasm` 与 `linux-host.mjs` 都不改；L1 只是换一个宿主：同一个
+wasm 模块的 `linux.syscall` 现在被翻译到 c6os 的 `lx_syscall_wasm`
+（x86-64 号表）。
+
+```sh
+node tools/wasm-linux/run-c6os-hello.mjs
+# stdout: hello wasm32-linux    （所有诊断在 stderr）
+
+node tools/wasm-linux/check-c6os-hello.mjs
+# 末行：PASS: wasm-linux c6os hello
+```
+
+`run-c6os-hello.mjs` 的步骤：
+
+1. 实例化 `build/wasm-load/c6os.wasm`，提供它声明的全部 23 个
+   `env.c6_wasm_*` 导入；fs/net/module-lifecycle 一律 `-ENOSYS`
+   （`c6_wasm_poll_get` 返回 0）。其中 `c6_wasm_write` 把 c6os 线性内存
+   `[p, p+n)` 写到 stdout，`c6_wasm_now` = `Date.now() * 1e6` ns，
+   `c6_wasm_exit` 只记录退出码。
+2. `c6os_init()`。
+3. 用 `linux.syscall` / `linux.get_thread_area` 实例化**同一个**
+   `hello.wasm` 并调 `_start`；每条 syscall 在宿主桥里按
+   asm-generic → x86-64 号翻译后进 `lx_syscall_wasm`。
+
+跨线性内存 I/O：c6os 只能解引用自己 2 MiB `WASM_MEM_LIMIT` 内的指针，所以
+`write` 先把 guest buffer 拷到 c6os scratch `0x180000`（超过 512 KiB 分块），
+再调用 `lx_syscall_wasm(1, fd, 0x180000, len, …)`；c6os 的 fd/console 对象
+再回调 `c6_wasm_write` → stdout。这条回路就是 L1 的“(经 c6os 的
+FD/console)”证据。
+
+翻译表（`run-c6os-hello.mjs` 的 `G` / `C6` 常量）：
+
+| guest nr | syscall | c6os nr | 桥行为 |
+|---|---|---|---|
+| 64 | `write` | 1 | guest buffer → scratch `0x180000` → `lx_syscall_wasm`；返回值透传 |
+| 113 | `clock_gettime` | 228 | c6os 填 16 B `WasmTimespec`，桥只回写两个 i32（musl 113 回落布局） |
+| 403 | `clock_gettime64` | 228 | 16 B time64 原样拷回 guest |
+| 172 | `getpid` | 39 | 透传返回值 |
+| 178 | `gettid` | 186 | 透传返回值 |
+| 93 / 94 | `exit` / `exit_group` | — | 本地记录退出码，抛哨兵展开 `_start` |
+| 244 | `set_thread_area` | — | 本地记录线程指针，返回 0 |
+| 96 | `set_tid_address` | — | 本地返回 1 |
+| 245 | `wasm_get_args` | — | 本地返回 0（guest 内存初始为 0 → argc=envc=0；hello 不用 argv） |
+| 214 | `brk` | — | 本地 guest 堆：以 `__heap_base` 为起点按需 `memory.grow`。**不转发** c6os `brk(12)`：c6os 的 `g_brk` 属于内核自己的线性内存，`musl-wasm32` 本身也用 `memory.grow`、从不发这个号 |
+| 其它 | — | — | `-ENOSYS`，保留 musl 的回落链；不按名字/号直接透传 |
+
+典型证据（`check-c6os-hello.mjs` 会断言并回显）：
+
+```
+[c6os-hello] c6os_init=ok memory=2097152
+[c6os-hello] syscall wasm_get_args(245)->0 local (zeroed args => argc=0)
+[c6os-hello] syscall set_thread_area(244)->0 local thread_area=0x4047c
+[c6os-hello] syscall set_tid_address(96)->1 local tid=1
+[c6os-hello] syscall write(64)->19 via c6os write(1)
+[c6os-hello] syscall exit_group(94)->0 local exit (unwinds _start)
+[c6os-hello] forwarded syscall count=1
+[c6os-hello] forwarded via c6os: write=1 (lx_syscall_wasm calls=1)
+[c6os-hello] c6_wasm_write calls=1 bytes=19 (this run=19)
+[c6os-hello] guest exit code=0
+```
+
+`forwarded syscall count > 0` 与 `c6_wasm_write calls > 0` 一起说明这条输出走
+的是 hello → `linux.syscall` → `lx_syscall_wasm` → c6os fd/console →
+宿主 `c6_wasm_write`，而不是 L0 宿主的直接 `fs.writeSync`。
+
+模块路径可用位置参数或环境变量覆盖：
+
+```sh
+node tools/wasm-linux/run-c6os-hello.mjs hello.wasm build/wasm-load/c6os.wasm
+WASM_LINUX_HELLO=... WASM_LINUX_C6OS=... node tools/wasm-linux/run-c6os-hello.mjs
+```
+
+`check-c6os-hello.mjs` 也支持 `WASM_LINUX_BUILD_DIR` / `WASM_LINUX_HELLO` /
+`WASM_LINUX_C6OS`；hello 缺失时会先跑 `check-hello.mjs`（含 sysroot 构建）。
+
+### L1 边界与实测偏差
+
+- 只覆盖 hello 的 syscall 子集；`read/openat/fstat/statx/...` 还没做结构
+  转换，桥直接返回 `-ENOSYS`，留给 L2。
+- `c6_wasm_write` 没有 fd 参数：c6os 把 fd 1/2 都映射到同一个 `OBJ_TTY`
+  对象，所以 L1 的 console 输出统一落 stdout，不复制 L0 的 fd 2→stderr 行为。
+- `exit`/`exit_group` 在宿主展开 `_start`，不经过 c6os 调度器；
+  `c6_wasm_exit` 已接上（只记录），hello 不会触发它。
+- **实测修正**：`set_tid_address` 必须返回非 0（这里取 1），
+  `linux.get_thread_area` 必须返回 `set_thread_area` 记录的线程指针。这一
+  musl pin 的 `__init_tp` 在二者任一返回 0 时会直接 trap（`unreachable`），
+  不能按“musl 只检查返回”简化成 0。L0 宿主本来就是这样实现的。
+- L1 **不改** `abi/wasm-linux/`、`tools/wasm-host/run-agent.mjs`、Makefile；
+  uya-agent 的 `env.uya_wasm_syscall` 路径逐字未动，回归命令仍以
+  `check-wasm-core/load/uya-live` 为准。
+- L1 的固定 Makefile 目标（`check-wasm-linux-c6os-hello`）本轮未加，手工
+  验收就是上面两条 `node ...`。
+
 ## 明确不做 / 后续
 
 - **静态程序 only**：无动态链接、无 `dlopen`、无 `fork` COW、无真实信号；
   只支持有源码、可静态链接的程序。
-- 本轮**不接 c6os**。下一步（L1）在 c6os 侧新增
-  `linux_syscall_wasm(nr, a1..a6)`（或宿主 shim）把 `linux.syscall` 的
-  asm-generic 号/结构翻译到现有 `lx_syscall_wasm`，先覆盖
-  write/exit/get_args/brk/clock，再按 L2 矩阵扩。
-- `Makefile` 本轮未改；L0 的手工验收命令就是
-  `node tools/wasm-linux/check-hello.mjs`，之后可加
-  `check-wasm-linux-hello` 目标。
+- L1 已接 c6os（见上）；下一步 L2 在同一个桥上补
+  `openat/fstat/statx/read/write/lseek/close/getcwd/getdents64` 与
+  `stat`/`time64` 结构转换，再编 BusyBox/coreutils 单进程矩阵。
+- `Makefile` 本轮未改：L0 的 `check-wasm-linux-hello` 与 L1 的
+  `check-wasm-linux-c6os-hello` 目标都还没接，当前按本文档手工跑
+  `node ...`（设计文档里的“先加脚本，后接 Makefile”）。
 - 不 vendor Linux 内核，也不提交 sysroot / wasm 二进制；两者都在
   `build/` 下按需生成。
