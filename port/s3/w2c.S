@@ -468,6 +468,15 @@
     addi    a1, a1, -128
     addi    a1, a1, -128
     addi    a1, a1, -128          /* 共 -512 */
+    /* ★★★★★ §NEW：`a9 = a1`（本壳当前 sp），理由同 §955 第 2 处。
+     *
+     * `callx0` 本身不用 a9，但被调的那条 call0 链里只要有一次 `call8`/`callx8`
+     * （本路径是 `s3_tick_consume` → `s3_win_call_timer_dispatch` → `callx8
+     * s3_ets_timer_dispatch`），被调者拿到的 `a1` 就取自**这一格 a9**。
+     * 不设它，它会是 `s3_win_spill` 留下的残值，windowed 被调者的 `entry`
+     * 帧就可能开进上游 W2C 壳自己的帧里，把壳保存的 callee-saved
+     * （`a14` = 调用者的 a6）写坏。 */
+    mov     a9, a1
     l32r    a8, 9b
     callx0  a8
     movi    a9, 512               /* 回退 -512（addi 立即数上限 127） */

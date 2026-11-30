@@ -1332,6 +1332,22 @@ s3_win_call_timer_dispatch:
     wsr     a12, ps
     rsync
     l32r    a8, 9b
+    /* ★★★★★ §NEW（`s3_delay_advance` 的 a6 被清 0 的根因修法，同 §955 第 3 处）
+     *
+     * 本桥是 **call0 风格**（`addi a1,a1,-32` 开帧、`ret` 返回），没有 `entry`，
+     * 所以它的 `a9` 不是本帧 sp —— 在真板上它继承了上游 W2C 壳里
+     * `s3_win_spill` 留下的残值。而 `callx8` 的被调者拿到的 `a1` **来自调用者的
+     * a9**，于是 `s3_ets_timer_dispatch` 的 `entry a1,32` 会把帧开在那个陈旧值上，
+     * 若它落在上游 W2C 壳自己的帧里（`[a1+24..52]` 存的是调用者的
+     * a4..a7/a0..a3，其中 `[a1+32]` = 调用者的 **a6**），就把调用者跨
+     * `call8` 保活的 callee-saved 寄存器写成 0。
+     *
+     * 真板现场：`s3_delay_advance` 把 RTC 指针 0x50000F7C 放在 a6（windowed
+     * ABI 的 callee-saved），跨 `call8 s3_w2c_tick_consume` 之后 a6=0，
+     * `pc=0x42013391` 的 `s32i a8,a6,0` 立刻 StoreProhibited（vaddr=0）。
+     * 修法与 §955 给 `s3_ets_printf_call0` 的完全一样：`callx8` 前显式
+     * `a9 = a1`，被调者的帧就稳定落在本桥帧之下。 */
+    mov     a9, a1
     callx8  a8
     l32i    a12, a1, 20
     wsr     a12, ps
