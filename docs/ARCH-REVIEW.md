@@ -16017,3 +16017,28 @@ PLCP/FCS/信道/MAC/过滤器）均对齐或已否证。
 **目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
 根因链最终闭合：直接附着可行但 TX-done 冻结对象仍需真实硬件 TX-done
 中断初始化，需 RTOS 中断地基重构。另记录 s3_call_win_a4 传参错位重要发现。
+
+### §3141-§3146 第290轮 sub-52：传参错位假设否证 + vif+228 垃圾指针定位
+
+验证"S3_AUTH_PUSH2 崩溃=s3_call_win_a4 传参错位"假设 → **否证**：
+- 签名纠错：`ieee80211_sta_new_state(ic, state, reason, reserved)`，
+  状态值 **2=AUTH**（旧代码传 1 其实是 SCAN）。编译器直调生成
+  标准 ABI（a10=ic,a11=state,a12/a13=0,call8）——传参正确。
+- 但直调仍每次崩溃（rst:0xc×5）：GDB cause=0x1c、`epc1=0x4204ec10`
+  （`ieee80211_sta_new_state+0x78` 的 `l8ui a10,a6,164`）、
+  `excvaddr=0x1a4` ⇒ `a6=*(vif+228)=0x100`（垃圾指针）。
+  与 §2857 的 excvaddr=0x128（同样 0x128-40=0x100）同源。
+
+⇒ 崩溃根因不是传参错位，而是**端口构造的 vif（g_ic+16/g_ic+0x130）
+的 +228 字段未指向合法 ieee80211_node，而是常量 0x100**。
+
+新修复方向：修复 vif+228 指向合法 node（绑定 bssid-node），再以
+state=2(AUTH) 重试状态推送，结合 sub-44 稳定化 + ic_set_trc 基础设施。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38、
+`cone0=126 tx=9 rst:c=0`、git 干净。
+
+### §3147 第290轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+新具体修复点：vif+228 node 指针（与 sub-49 的 TX-done 附着可能是同一
+node 缺失问题的两面）。
