@@ -19,6 +19,11 @@
   `https://<user>.github.io/<repo>/` 工作；COOP/COEP 由 `coi-serviceworker.js`
   在页面侧补（Pages 不能设头）。
 
+Pages 根页面现在是 **wasm Alpine BusyBox TTY**（`web/alpine/` 的预构建
+Alpine 基础镜像/子集，不是 apk 包集，也不是模拟器）；旧的 uya-agent TUI
+保留在站点的 **`/agent.html`**，`tools/wasm-browser/build-pages.mjs` 每次同时
+装配两者，`check-pages-alpine.mjs` 负责 Alpine 布局的静态验收。
+
 已验收的实测证据（截图在 `build/wasm-browser/`，产物不入库）：
 
 | 目标 | 末行 | 说明 |

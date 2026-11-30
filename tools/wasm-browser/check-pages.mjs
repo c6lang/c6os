@@ -1,6 +1,10 @@
 #!/usr/bin/env node
-/* B4 acceptance: deploy the browser TUI agent as a pure-static GitHub Pages
- * site and prove it works under *project-page* semantics.
+/* B4 acceptance: deploy the legacy browser TUI agent as a pure-static GitHub
+ * Pages site and prove it works under *project-page* semantics.
+ *
+ * The Pages root is now the wasm Alpine BusyBox TTY (validated separately by
+ * check-pages-alpine.mjs); this script exercises the old uya-agent TUI at
+ * /c6os/agent.html so that capability stays covered.
  *
  * Pipeline under test:
  *   web/dist/ (assembled by `make wasm-pages`)
@@ -65,7 +69,14 @@ const STORE_KEY = 'c6os.pages.config';
 const AGENT_URL = 'wasm/uya-agent.wasm';
 
 const EXPECTED_DIST = [
+  // Root page (Alpine TTY) and the legacy TUI page/worker assets.
   'index.html',
+  'agent.html',
+  'alpine-page.js',
+  'alpine-worker.bundle.js',
+  'tty-layout.mjs',
+  'image.json',
+  'image/bin/busybox',
   'tui.js',
   'host-worker.js',
   'net-worker.js',
@@ -458,16 +469,16 @@ async function assertDistTree() {
     throw new Error('web/dist/wasm/uya-agent.wasm is only ' + agent.size + ' B');
   }
 
-  const html = await fsp.readFile(path.join(DIST, 'index.html'), 'utf8');
-  if (!/\.\/tui\.js/.test(html)) throw new Error('dist index.html does not load ./tui.js');
+  const html = await fsp.readFile(path.join(DIST, 'agent.html'), 'utf8');
+  if (!/\.\/tui\.js/.test(html)) throw new Error('dist agent.html does not load ./tui.js');
   if (/(?:src|href)\s*=\s*["']\/(?!\/)/i.test(html)) {
-    throw new Error('dist index.html has a root-absolute src/href');
+    throw new Error('dist agent.html has a root-absolute src/href');
   }
   if (/https?:\/\/(?:cdn|unpkg|cdnjs|jsdelivr)\./i.test(html)) {
-    throw new Error('dist index.html references a CDN');
+    throw new Error('dist agent.html references a CDN');
   }
   if (html.includes('/c6os/')) {
-    throw new Error('dist index.html hardcodes the /c6os/ project prefix');
+    throw new Error('dist agent.html hardcodes the /c6os/ project prefix');
   }
   const refs = [];
   const re = /(?:src|href)\s*=\s*"([^"]+)"/gi;
@@ -480,10 +491,24 @@ async function assertDistTree() {
     refs.push(rel);
     const st = await fsp.stat(path.join(DIST, rel)).catch(() => null);
     if (!st || !st.isFile()) {
-      throw new Error('dist index.html references a missing local asset: ' + value);
+      throw new Error('dist agent.html references a missing local asset: ' + value);
     }
   }
-  checks.push('relative-assets=' + refs.join(','));
+  checks.push('agent-relative-assets=' + refs.join(','));
+
+  // The root page must be the Alpine TTY, not the legacy TUI.  The Alpine
+  // layout itself is checked in detail by check-pages-alpine.mjs.
+  const alpineHtml = await fsp.readFile(path.join(DIST, 'index.html'), 'utf8');
+  if (!/\.\/alpine-page\.js/.test(alpineHtml)) {
+    throw new Error('dist index.html does not load ./alpine-page.js');
+  }
+  if (/(?:src|href)\s*=\s*["']\/(?!\/)/i.test(alpineHtml)) {
+    throw new Error('dist index.html has a root-absolute src/href');
+  }
+  if (alpineHtml.includes('/c6os/')) {
+    throw new Error('dist index.html hardcodes the /c6os/ project prefix');
+  }
+  checks.push('index=alpine-tty');
 
   const tui = await fsp.readFile(path.join(DIST, 'tui.js'), 'utf8');
   const host = await fsp.readFile(path.join(DIST, 'host-worker.js'), 'utf8');
@@ -544,10 +569,20 @@ async function checkPagesServer(server) {
   const checks = [];
   const base = server.url.replace(/\/$/, '');
 
-  const page = await fetch(server.url, { cache: 'no-store' });
-  if (!page.ok) throw new Error('/c6os/ -> HTTP ' + page.status);
+  const rootPage = await fetch(server.url, { cache: 'no-store' });
+  if (!rootPage.ok) throw new Error('/c6os/ -> HTTP ' + rootPage.status);
+  const rootHtml = await rootPage.text();
+  if (!rootHtml.includes('./alpine-page.js')) {
+    throw new Error('/c6os/ is not the Alpine TTY page');
+  }
+  checks.push('/c6os/=200 alpine html');
+
+  const page = await fetch(server.url + 'agent.html', { cache: 'no-store' });
+  if (!page.ok) throw new Error('/c6os/agent.html -> HTTP ' + page.status);
   const ctype = page.headers.get('content-type') || '';
-  if (!/text\/html/.test(ctype)) throw new Error('/c6os/ content-type is ' + ctype);
+  if (!/text\/html/.test(ctype)) {
+    throw new Error('/c6os/agent.html content-type is ' + ctype);
+  }
   const isolation = [];
   page.headers.forEach((value, name) => {
     if (name === 'cross-origin-opener-policy' ||
@@ -559,8 +594,10 @@ async function checkPagesServer(server) {
     throw new Error('Pages server sent isolation headers: ' + isolation.join(', '));
   }
   const html = await page.text();
-  if (!html.includes('./tui.js')) throw new Error('/c6os/ is not the TUI page');
-  checks.push('/c6os/=200 html no-COOP/COEP');
+  if (!html.includes('./tui.js')) {
+    throw new Error('/c6os/agent.html is not the legacy TUI page');
+  }
+  checks.push('/c6os/agent.html=200 html no-COOP/COEP');
 
   const noSlash = await fetch(base, { redirect: 'manual', cache: 'no-store' });
   if (noSlash.status !== 301 || (noSlash.headers.get('location') || '') !== PREFIX + '/') {
@@ -973,7 +1010,7 @@ async function main() {
 
     // ---- first run: COI + missing-config panel ------------------------------
     let status = null;
-    const pageUrl = server.url;
+    const pageUrl = server.url + 'agent.html';
     await cdp.send('Page.navigate', { url: pageUrl });
     log('navigated to ' + pageUrl +
       ' with empty localStorage; expecting the COI reload + CONFIG panel');

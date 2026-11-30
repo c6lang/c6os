@@ -1,0 +1,4 @@
+# Minimal wasm-linux Alpine image profile.
+export PATH=/bin:/usr/bin
+export HOME=/home/user
+export PS1='/ # '

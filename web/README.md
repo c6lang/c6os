@@ -1,19 +1,32 @@
-# web/ — 浏览器 TUI agent 与 GitHub Pages 部署
+# web/ — 浏览器 Pages 站点（Alpine TTY 根页面 + 旧 TUI）
 
-这个目录是 c6os wasm Linux ABI 后端的浏览器前端：真实 `uya-agent.wasm`
-（约 17 MB）在专用 Worker 里跑 `--tui`，xterm.js 负责终端渲染，键盘/终端
-字节通过 SharedArrayBuffer 与 Worker 往返。
+这个目录是 c6os wasm Linux ABI 后端的浏览器前端。GitHub Pages 的根页面
+（`index.html`）是 **wasm Alpine BusyBox TTY**：预构建的 Alpine
+基础镜像/子集（源码在 `web/alpine/`），不是 apk 包集，也不是模拟器。原有的
+uya-agent TUI（真实 `uya-agent.wasm` 约 17 MB 在专用 Worker 里跑 `--tui`）
+保留在 **`agent.html`**。
+
+两个页面都用 xterm.js 渲染，键盘/终端字节通过 SharedArrayBuffer 与 Worker
+往返。所有页面内引用都是相对路径，可在项目页子路径
+`https://<user>.github.io/<repo>/` 下工作，不依赖 `/wasm/` 之类的根路径
+alias，也没有 CDN。
 
 `make wasm-pages` 会把站点装配到 **`web/dist/`**（已由 `web/.gitignore` 排除，
 不要提交构建产物）：
 
 ```text
 web/dist/
-  index.html                  TUI 页面（来源 web/index-tui.html）
-  tui.js                      xterm + SAB 页面侧逻辑
-  config.js                   构建时生成的 __B3_DEFAULTS__（默认 {}）
-  host-worker.js              c6os.wasm + uya-agent.wasm 执行体
-  net-worker.js               WebSocket relay + 浏览器 DoH（嵌套 Worker）
+  index.html                  Alpine TTY 页面（来源 web/alpine/index.html）
+  alpine-page.js              Alpine 页面 xterm + SAB 驱动
+  alpine-worker.bundle.js     Worker：真实 linux-host/vfs + 最小 BusyBox 镜像
+  tty-layout.mjs              页面/Worker 共用的 SAB 布局
+  image.json                  Alpine 镜像清单（目录/文件/symlink + sha256）
+  image/**                    清单里的普通文件（image/bin/busybox、dev/null、etc/*）
+  agent.html                  旧 uya-agent TUI 页面（来源 web/index-tui.html）
+  tui.js                      旧 TUI 的 xterm + SAB 页面侧逻辑
+  config.js                   构建时生成的 __B3_DEFAULTS__（默认 {}，旧 TUI 使用）
+  host-worker.js              旧 TUI：c6os.wasm + uya-agent.wasm 执行体
+  net-worker.js               旧 TUI：WebSocket relay + 浏览器 DoH（嵌套 Worker）
   coi-serviceworker.js        补 COOP/COEP，启用 SharedArrayBuffer
   vendor/xterm/{xterm.js,xterm.css,LICENSE,VERSION}
   wasm/c6os.wasm              build/wasm-load/c6os.wasm
@@ -21,9 +34,9 @@ web/dist/
   .nojekyll                   关闭 GitHub Pages 的 Jekyll 处理
 ```
 
-所有页面内引用都是相对路径（`./tui.js`、`vendor/...`、`wasm/...`），页面和
-Service Worker 都能在项目页子路径 `https://<user>.github.io/<repo>/` 下工作，
-不依赖 `/wasm/` 之类的根路径 alias，也没有 CDN。
+所有页面内引用都是相对路径（`./alpine-page.js`、`./tui.js`、`vendor/...`、
+`wasm/...`）；Alpine `image/**` 只随站点提供普通文件，applet symlink 由
+`image.json` 描述，不落地成实体文件。
 
 ## 构建
 
@@ -34,10 +47,27 @@ make wasm-pages
 - 只复制 `build/wasm-load/c6os.wasm` 和 `build/wasm-probe/uya-full/agent.wasm`；
   后者缺失时目标会先执行一次 `bash tools/wasm-probe/uya-full/run.sh`（只读复用
   P1b 构建，不会每次重编 17 MB）。
+- Alpine 资产（`web/alpine/index.html`、bundle、`image.json`、`image/**`）
+  是已提交的预构建产物，本构建只复制、不重编；构建前会校验 `image.json`
+  里每个文件的字节数/sha256，失败时不会清空旧 `web/dist/`。
+- `web/index-tui.html` 始终输出为 `agent.html`，旧 TUI 能力不随根页面切换而
+  删除。
 - 目标可重复执行，结果幂等（构建前清空 `web/dist/`）。
 - 页面源码里没有 API key；密钥只在浏览器运行时输入。
 
-本地验收（GitHub Pages 语义：无 COOP/COEP 自定义头、无根路径 alias、
+Alpine 根页面可以单独做无浏览器验收：
+
+```sh
+make wasm-pages
+node tools/wasm-browser/check-pages-alpine.mjs --root web/dist
+# 末行：PASS: Alpine Pages layout
+```
+
+它会检查根 `index.html` 是 Alpine TTY 页、资源全部相对、`image.json` 中
+busybox 的字节数/sha256 与实体一致、`agent.html` 存在，并用本地 HTTP server
+取 `/`、bundle、`image.json`、busybox、`agent.html` 均为 200。
+
+完整 TUI 验收（GitHub Pages 语义：无 COOP/COEP 自定义头、无根路径 alias、
 未知路径 404）：
 
 ```sh
@@ -47,9 +77,10 @@ make check-wasm-pages
 它会用 `tools/wasm-browser/serve-pages.mjs` 在 `http://127.0.0.1:<port>/c6os/`
 提供 `web/dist/`，起本地 relay（出网默认经 `http://127.0.0.1:2334`，可用
 `RELAY_PROXY` 覆盖），source `~/opencode-suppurt.conf` 后经 CDP 把配置注入
-**localStorage**；验收首跑「缺配置先弹设置面板」、COI 生效、TUI 首帧、`hi` +
-回车后的真实回复（非 mock），截图 `build/wasm-browser/pages.png`，并扫描
-`web/dist/` 与页面源码无 API key 模式。成功末行是 `B4-OK`；外部不可达时打印
+**localStorage**；验收导航到 `/c6os/agent.html`（根 `/c6os/` 现在是 Alpine
+TTY），验证「缺配置先弹设置面板」、COI 生效、TUI 首帧、`hi` + 回车后的真实
+回复（非 mock），截图 `build/wasm-browser/pages.png`，并扫描 `web/dist/` 与
+页面源码无 API key 模式。成功末行是 `B4-OK`；外部不可达时打印
 `SKIP: no egress (...)` 并以 0 退出。
 
 手动本地预览：
@@ -57,13 +88,15 @@ make check-wasm-pages
 ```sh
 make wasm-pages
 node tools/wasm-browser/serve-pages.mjs --port 8080
-# 打开 http://127.0.0.1:8080/c6os/
+# 根页面（Alpine TTY）：http://127.0.0.1:8080/c6os/
+# 旧 uya-agent TUI：  http://127.0.0.1:8080/c6os/agent.html
 ```
 
 ## 预置 relay（可选）
 
-GitHub Pages 首屏可以预填站点内置的 relay/Base URL/Model，让用户**只填
-API key**。默认值在构建时用环境变量注入，不写进源码：
+旧 TUI 页（`agent.html`）首屏可以预填站点内置的 relay/Base URL/Model，让用户
+**只填 API key**；Alpine 根页面不使用 `config.js`，它没有 relay/API 配置。
+默认值在构建时用环境变量注入，不写进源码：
 
 ```sh
 PAGES_RELAY_URL='wss://relay.ersunfu.cn/public' \
