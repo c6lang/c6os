@@ -15989,3 +15989,31 @@ PLCP/FCS/信道/MAC/过滤器）均对齐或已否证。
 根因链完全闭合：软件层、PHY 参数层、物理层帧结构（FCS/PLCP）全部穷尽
 对齐/否证；唯一剩余障碍是 rcGetSched 附着必须真实硬件 TX-done 中断
 （sub-49 决定性），需 windowed-ABI RTOS 中断地基重构（多周工程）。
+
+### §3134-§3139 ★★★★★★ 第289轮 sub-51：合法trc直接附着可行 + 桥传参错位重要发现
+
+**调用 ABI 纠错（重要，可能影响既往多个 windowed 桥实验）**：
+`s3_call_win_a4` 桥对 windowed 目标 `rcGetSched` **传参错位**（a2=fn 被搬到 a12，arg 落在 a2 而非 a10）⇒ inst+28 不变。改为**编译器直调** `rcGetSched(t,inst)` 后：
+- `inst0+28: 0x300 → 0x3fcbbe47`（合法 sched，附着成功！）
+- `rst:0xc` 从 17 降到 0（直调本身不崩）
+- trc+96=0x3fcbbc67（ic_set_trc 修复生效）
+
+⇒ 之前所有用 s3_call_win_a4 调 windowed 函数的实验（可能多个）
+判据需重新审视；直调（编译器生成 call8）才是正确方式。
+
+**但仍未达目标**：sub-44 投递 TX-done(ppq=23) 后仍 `sched is null`
+冻结于 `rcReachRetryLimit` 的 j self。反汇编确认第二处检查
+`l32i a8,a2,28; bnez...` 的冻结对象 **不是 inst0**（我们附着的那个），
+其 +28 为 0、`our_tx_eb=0`。尝试 mode1（trc=*(eb+36)、instance=
+*(eb+44)）及把 5 个实例槽/trc/eb 的 +28 全填合法 sched 指针，仍无效。
+
+⇒ **sub-49"必须真实硬件 TX-done"结论在正确前提下依然成立**，
+不是 trc 非法导致的过早结论。rcReachRetryLimit 冻结对象是另一个需
+真实硬件路径初始化的结构（+28 / our_tx_eb）。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38、`cone0=126 tx=9 rst:c=0`、git 干净。
+
+### §3140 第289轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+根因链最终闭合：直接附着可行但 TX-done 冻结对象仍需真实硬件 TX-done
+中断初始化，需 RTOS 中断地基重构。另记录 s3_call_win_a4 传参错位重要发现。
