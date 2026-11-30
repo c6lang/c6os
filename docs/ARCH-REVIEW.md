@@ -15685,3 +15685,38 @@ d00=c16de070  d08=016de390 (bit31/30=0)
 这与 sub-40 的"断点是 MAC 消费 TXQ/TX-done 链"一致，仍需内核级
 windowed-ABI 中断地基重构（多周工程），非单变量可达。
 基线恢复：`cone0=126 tx=9 rst:c=0`、git 干净。
+
+### §3062-§3069 ★★★★★★★★★★★★ 第283轮 sub-41 对抗性复验：两条"决定性证据"均被证伪
+
+**结论 1：`txq_fl=0` 是误读采样，撤销"MAC 从未消费 TXQ"结论**
+反汇编铁证：
+- `hal_mac_txq_enable@0x40381634`：q0→d08、q1→d00，置 bit31(enable)+bit30(valid)。
+- `hal_mac_set_txq_invalid@0x42027654`（0xbfffffff 清 bit31/30）、
+  `hal_mac_txq_disable@0x40383c94`（0x3fffffff）、`hal_mac_is_txq_valid/enabled` 测这两位
+  ⇒ bit31/30 是**软件管理的队列状态位**。
+- 低 30 位是硬件描述符指针/索引，软件从不构造；`hal_mac_tx_set_ppdu@
+  0x42027610` 根本不写 d00/08（§139.1"+12"归因错误）。
+- 采样代码(wifi_glue.c:10028)只采 `d00`(q1)，但端口使能的是 ac=0→`d08`；
+  判据"整个寄存器归0"因低30位常非零**结构上不可能发生**，fl≡0 是预期。
+- 实时反证：d00=0x16de070 d08=0x16de390（bit31/30 都是 0，**标志已被清过**），fl 仍 0。
+⇒ TX 流程其实走过，不能用 fl=0 当"未发射"证据。
+
+**结论 2：`g_promisc_cnt=0` 是误读，撤销"RX 链整体死"结论**
+- `ppRegisterPromisRxCallback@0x420204d8` 存回调到 pTxRx+0x3b0，RX 分派点
+  `0x40384d8c` 先调它；实测 `cb=0x42010e7c`=s3_promisc_cb 已装、init_state=3。
+- 但 `esp_wifi_set_promiscuous@0x42047bdc` 只发 ioctl cmd23 → `__wrap_pp_post(6,msg)`
+  投给死 pp 任务；真正设置 `g_ic+0x1eb`/调 `hal_sniffer_enable` 的 worker
+  `wifi_set_promis_process@0x4203f3a0` 从未执行。实测 `g_ic+0x1eb=0`。
+⇒ 软件混杂未生效，promisc_cnt=0 符合预期，不能反推 RX 链死。
+
+**根因修正**：库的**完成/回调分发**（TX-done 回调 + promisc ioctl worker）
+没在库任务上下文执行，而非 MAC 硬件不消费 TXQ。
+最小验证：①直接置 `g_ic+0x1eb=1` 并调 `wdev_set_promis(1)` 看 promisc_cnt；
+②正确队列 d08 上毫秒级窗口采 bit30/31 跃迁 + TX-done 回调计数；
+③第二台设备空口旁听（绝对证据）。
+
+### §3070 第283轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+**重要纠错**：过去两轮的 txq_fl=0 / promisc_cnt=0 "决定性证据"均被推翻，
+根因从"MAC不消费TXQ/RX链死"修正为"库的完成回调分发未在任务上下文执行"。
+勿再用 txq_fl/promisc_cnt 作判据。基线干净、工作区 0 改动。
