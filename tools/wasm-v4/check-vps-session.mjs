@@ -105,7 +105,12 @@ for (let i = 2; i < process.argv.length; i++) {
 	const arg = process.argv[i];
 	if (arg === '--source') {
 		const next = process.argv[++i];
-		if (!next || next.startsWith('--')) fail('harness', '--source requires a path');
+		/* Argument parsing runs before the guest root exists, so fail()'s
+		 * cleanup (which touches the root bookkeeping) must not be used here. */
+		if (!next || next.startsWith('--')) {
+			console.error('FAIL at stage harness: --source requires a path');
+			process.exit(1);
+		}
 		sourceArg = next;
 	} else if (arg.startsWith('--source=')) {
 		sourceArg = arg.slice('--source='.length);
