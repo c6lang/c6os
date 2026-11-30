@@ -165,6 +165,16 @@ socket/DNS、PTY/作业控制、dlopen、强制配额与块设备语义。没有
   均 PASS。未覆盖：真实信号投递、线程/futex、socket/DNS、PTY/作业控制、
   dlopen、64 位指针、完整 Alpine 包集与 guest 内最终链接器。
 
+## 后续缺口收敛（R2）
+
+上一轮已把 V4 的 clone→make→host check 打通，剩余工作集中在三处：
+1. Alpine 程序覆盖：在已验证的 BusyBox ash、coreutils echo/cat/ls 之外，
+   继续按 pin 重编 bash 等非交互程序，并逐项标注 job control/TTY 缺口。
+2. ABI 覆盖：pipe2/execve/wait4 已有真实实现；socketpair、信号投递、
+   PTY 仍待按“真实 fd/真实投递”标准补齐，禁止假成功 stub。
+3. 编译器闭环：c6 在 guest 内可做预处理、`-c`、`-ar`；`--emit-llvm`
+   与最终链接仍需验证/替代。没有 guest clang/LLD 前不得声称整链自举。
+
 ## 风险
 
 - wasm 单实例无真实 fork COW；线程需要 shared memory + futex + TLS 切换，
