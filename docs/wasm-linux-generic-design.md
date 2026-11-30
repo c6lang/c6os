@@ -187,9 +187,12 @@ hello 级；拆成可判定的台阶，避免用“能 clone”冒充“能自�
   路径型环境变量）映射进 guest root；`check-bootstrap.mjs` 在一个 guest root
   会话里完成 clone → wasm git 解析 HEAD → make → 验证。这个档位依赖宿主
   native 二进制，**不是 V4**。
-- 本环境 HTTPS 出网不可用（curl/GnuTLS 与沙箱代理均超时），所以 V1 的
-  clone 入口默认是本地 c6os 仓库的 `file://` URL，GitHub HTTPS 只能作为
-  `--https` 显式尝试项，不能宣称已验证。
+- V1 的 GitHub HTTPS 已在 2026-11-30 实测：经本机代理（`https_proxy`）
+  `node tools/wasm-git/check-bootstrap.mjs --https --v1-only` 输出
+  `PASS: V1 clone from https://github.com/c6lang/c6os.git (wasm guest ->
+  host spawn bridge), HEAD=a2c50ac55a9914833d86f688993d93330ea71f4b`，rc=0。
+  这次 clone 由 wasm guest 发起的宿主 spawn 桥执行 native git，**不是 V4
+  纯 wasm**；默认不带 `--https` 时仍用 `file://` 本地入口以保持可离线复现。
 - V4 的具体缺口：guest 内静态 curl/OpenSSL、真正的 `clone/execve/wait4/
   pipe2` 或 posix_spawn 桥、socket/getaddrinfo 网络链、wasm 化的 make 与
   编译器、持久块设备和配额；详见 `tools/wasm-git/README.md`。
