@@ -1184,8 +1184,26 @@ u32 s3_win_wifi_main(void)
         extern void c6_lwip_poll(void);
         extern u32  s3_w2c_task_delay(u32 ticks);
         static const unsigned char lwip_mac[6] = { 0xccu, 0x8du, 0xa2u, 0xecu, 0x99u, 0xc4u };
-        int irc = c6_lwip_start(lwip_mac);
+        int irc = 0;
         u32 n = 0u;
+
+#ifdef S3_NO_TCPIP_TASK
+        /* §2904 ★★★★★ **本轮不接 lwIP 的线程，只跑 WiFi 关联/扫描路径。**
+         *
+         * 真板取证（`[ppq6] … sb=0 sc=1` / `init=0` / `state=3` / `rc=0` 之后）：
+         * `c6_lwip_start()` 的第一句 `tcpip_init()` 内部就 `sys_thread_new("tcpip")`
+         * → `s3_w2c_task_create` + 新建窗口化任务 → 该任务第一次
+         * `retw.n` 就 `TRAP cause=0 pc=s3_ets_printf`、`a0=s_thread_thunk`。
+         * 这正是"新任务第一次被调度就崩"的已知缺陷（`port_task_ctx_create`/
+         * `port_task_switch`），本轮明确不修。
+         * 另一条约束：`port/s3/lwip/*` 是用 `LWIP_CF` 编的，`-DS3_NO_TCPIP_TASK`
+         * 传不到 `sys_arch.c`（Makefile 里只给 `S3_BLOCK_AUTH_TX` 做了桥接），
+         * 所以这里直接从**调用点**跳过 lwIP，扫描/关联这一段一点都不依赖它。 */
+        s3_ets_printf("[lwip] skipped (S3_NO_TCPIP_TASK)\n");
+        (void)lwip_mac;
+#else
+        irc = c6_lwip_start(lwip_mac);
+#endif
 
         s3_ets_printf("[lwip] start rc=%d\n", irc);
         {
@@ -1233,17 +1251,21 @@ u32 s3_win_wifi_main(void)
                 extern int c6_lwip_start_dhcp(void);
 
                 WSTAGE(0x1022u);
-                (void)c6_lwip_start_dhcp();
+                s3_ets_printf("[wifi] 已关联（DHCP 见下）\n");
                 s3_wifi_dump_osi("关联成功");
                 s3_wifi_dump_events("关联成功");
+#ifndef S3_NO_TCPIP_TASK
+                (void)c6_lwip_start_dhcp();
                 if (c6_lwip_wait_ip(20000) != 0) {
                     WSTAGE(0x1023u);
                     c6_lwip_print_ip();
                 } else {
                     s3_ets_printf("[lwip] DHCP 超时\n");
                 }
+#endif
             }
         }
+#ifndef S3_NO_TCPIP_TASK
         while (n < 2000u) {          /* 先跑一段，让 DHCP/DNS 有机会动起来 */
             c6_lwip_poll();
             s3_w2c_task_delay(1u);
@@ -1259,6 +1281,9 @@ u32 s3_win_wifi_main(void)
             s3_ets_printf("[https] demo rc=%d\n", hrc);
             WSTAGE(0x1020u);
         }
+#endif
+#else
+        (void)n;
 #endif
     }
 #endif

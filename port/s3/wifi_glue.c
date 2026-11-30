@@ -12030,6 +12030,111 @@ void s3_pump_events(void)
 
 extern int wifi_start_process(void);
 
+/* §2900 ★★★★★ **ppq==6 消息在 `pp_post` 调用点同步分发（绕开 ppTask）。**
+ *
+ * 起点取证：`esp_wifi_init_internal` 把 init 消息 `pp_post(6,msg)` 投进
+ * xphyQueue 之后立刻 `_semphr_take(msg[16], portMAX_DELAY)`；ppTask 从不消费，
+ * 而本端口的 `portMAX_DELAY` 被映射成 2 tick ⇒ 那次 take **超时**返回，
+ * `msg[12]` 里还是入参（配置指针），不是处理结果 ⇒ init 恒判失败。
+ *
+ * ppTask 对 ppq==6 的分发就是 `g_config_func(msg)`。库的
+ * `ieee80211_ioctl_process`（0x4203e054）原文做三件事：
+ *   1) `msg[4](msg)`            —— 调消息自带的 handler；
+ *   2) `msg[12] = 返回值`        —— 主任务 take 成功时读的就是它；
+ *   3) `_semphr_give(msg[16])`   —— 把 WSem.count 从 0 变 1，唤醒等待者。
+ * **但这三个动作在真板镜像里被 `tools/patch_halinit.py` 关掉了**（详见
+ * `s3_pp6_dispatch()` 里的字节取证），所以这里直接按原文语义做一遍 ——
+ * handler 仍由库提供，本端只做 dispatch。主任务那次 take 立即成功并拿到
+ * 真结果（init=0）。
+ *
+ * 两条纪律：
+ *  - 分发成功后**绝不**再调 `__real_pp_post`：`ieee80211_ioctl_process`
+ *    在 bit1==0 时会 free 消息，bit1==1 时由 `ieee80211_ioctl` 的调用者 free，
+ *    再入队就是野指针（旧证据：队列里躺着的那两条 init 消息谁也没取走）。
+ *  - 重入闸门：handler 里可能再 `pp_post(6,...)`，那种情况返回 -2 交回原队列
+ *    路径，绝不递归分发（否则 init 链会自己套自己）。
+ *
+ * 计数器放 .bss（_bss_end 距 _stack_top 还有 ~6.6KB 余量，见 link.ld），
+ * 代码放 flash：IRAM 侧只多一次 call8。 */
+static u32 s_pp6_busy = 0u;
+u32 g_s3_pp6_n = 0u;
+u32 g_s3_pp6_reentry = 0u;
+
+__attribute__((section(".flash.text")))
+int s3_pp6_dispatch(u32 d)
+{
+    extern int s3_ets_printf(const char *, ...);
+    typedef int (*s3_msg_fn)(void *);
+    u32 code, fn, fl, sm, sb = 0u, sc = 0u;
+    int r;
+
+    if (d == 0u) { return -1; }
+    if (s_pp6_busy != 0u) {
+        /* handler 内部又投了一条 ppq==6：交回 __real_pp_post，不做递归分发。 */
+        g_s3_pp6_reentry = g_s3_pp6_reentry + 1u;
+        return -2;
+    }
+    /* 消息在处理过程中可能被 free，先把诊断要用的字段读出来。 */
+    code = *(volatile u32 *)(void *)d;
+    fn   = *(volatile u32 *)(void *)(d + 4u);
+    fl   = (u32)*(volatile u8 *)(void *)(d + 1u);   /* bit0 同步 / bit1 不free */
+    sm   = *(volatile u32 *)(void *)(d + 16u);      /* 完成信号量 */
+    /* §2902 ★★★★★ **不走 `ieee80211_ioctl_process`，直接调 handler。**
+     *
+     * 真板取证（`build/wifi/c6os.bin` 0x4203e054 起的**已打补丁**字节）：
+     *   · `tools/patch_halinit.py` 第二处补丁把
+     *     0x4203e0b2 `l32i.n a3,a2,4 / mov.n a10,a2 / callx8 a3`
+     *     换成 `movi.n a2,0 ; mov.n a10,a2 ; nop` ⇒ **handler 根本不会被调**，
+     *     函数直接返回 0；
+     *   · 第五处补丁又把 0x4203e0e8 的 `call8 pm_wake_done` 换成 `retw.n`
+     *     ⇒ 连 `msg[12] = ret` 和 give 信号量都跳过。
+     * 这就是 `[ppq6] … r=0 … m12=<配置指针>`（`m12` 没被写）的原因：
+     * 库的 ioctl 分发在这份镜像里是**被禁用**的。
+     *
+     * 所以这里照 `ieee80211_ioctl_process` 的原始语义（反汇编 0x4203e0eb
+     * 起）在 flash 里重做那三步：
+     *   1) `msg[12] = msg[4](msg)`      ← 主任务 take 成功后读的就是它；
+     *   2) `(msg[1] & 3) == 3` 时 `_semphr_give(msg[16])` ⇒ WSem.count 0→1；
+     *   3) `(msg[1] & 2) == 0` 时由分发者 `_free(msg)`（bit1==1 由调用者 free）。
+     * handler 由库提供（`msg[4]`），本端只负责调用/dispatch，绝不替它实现。 */
+    if (fn < 0x40370000u || fn >= 0x43000000u) {
+        /* handler 不是代码地址：交回原队列路径（ppTask/泵），不在这里崩。 */
+        return -3;
+    }
+    { extern void s3_pp_note(u32 code); s3_pp_note(code); }   /* §1703 码环 */
+    s_pp6_busy = 1u;
+    r = ((s3_msg_fn)(void *)fn)((void *)d);
+    s_pp6_busy = 0u;
+    *(volatile u32 *)(void *)(d + 12u) = (u32)r;    /* 1) 结果写回 msg[12] */
+    if ((fl & 2u) != 0u) {
+        if ((fl & 3u) == 3u && sm != 0u) {           /* 2) 放完成信号量 */
+            /* §2903 验收取证：`OsSem.count` 是对象的第一个字。
+             * give 之前是 0、之后是 1 —— 主任务随后那次
+             * `_semphr_take(msg[16], -1)` 因此**立刻成功**，
+             * 不再走"portMAX_DELAY→2 tick 超时"（wait_result=-2）那条路。 */
+            sb = *(volatile u32 *)(void *)sm;
+            (void)osi_semphr_give((void *)sm);
+            sc = *(volatile u32 *)(void *)sm;
+        }
+    } else {
+        osi_free((void *)d);                         /* 3) 分发者负责 free */
+    }
+    g_s3_pp6_n = g_s3_pp6_n + 1u;
+    if (g_s3_pp6_n <= 6u) {
+        /* §2901 诊断：handler 的返回值就是 `msg[12]`（= `ieee80211_ioctl`
+         * 返回给主任务的值）。init 那条消息若返回非 0，`esp_wifi_init_internal`
+         * 会走 deinit 分支并把状态写回 1 —— 所以必须把 r 抓出来。
+         * `sb`/`sc` 是完成信号量 give 前/后的 `count`（验收要求 0→1）。 */
+        u32 m12 = 0u;
+        if ((fl & 2u) != 0u) { m12 = *(volatile u32 *)(void *)(d + 12u); }
+        s3_ets_printf("[ppq6] #%u c=%x f=%x r=%d fl=%x s=%x m12=%x sb=%u sc=%u\n",
+                      (unsigned)g_s3_pp6_n, (unsigned)code, (unsigned)fn, r,
+                      (unsigned)fl, (unsigned)sm, (unsigned)m12,
+                      (unsigned)sb, (unsigned)sc);
+    }
+    return 0;
+}
+
 int __wrap_pp_post(unsigned int ppq, unsigned int data)
 {
     s3_wrap_bump(7u);
@@ -12053,6 +12158,14 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
      * 只留 ppq==7（定时器）消息给泵，图的就是让 cnx 的定时器回调能跑。 */
     if (ppq == 6u) { return 0; }
 #endif
+    /* §2900 ★★★★★ **ppq==6（ioctl/config）消息同步分发，绕开 ppTask。**
+     * 见 `s3_pp6_dispatch()` 上的长注释。返回 0 = 已经就地处理完（消息由
+     * 调用者/处理器按库的约定 free），绝不能再进 `__real_pp_post`；
+     * 返回 -2 = handler 内部又 post 了一条，交回原队列路径，避免递归。 */
+    if (ppq == 6u && data != 0u) {
+        extern int s3_pp6_dispatch(u32 d);
+        if (s3_pp6_dispatch(data) == 0) { return 0; }
+    }
 #ifdef S3_SYNC_PP_POST
     /* §1884 ★★★★★ **ppq==7 的定时器消息同步处理（关联的关键缺口）。**
      *
@@ -12124,13 +12237,12 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
         }
     }
 #endif
-    if (ppq == 6u && data != 0u) {
-        u32 c0 = *(volatile u32 *)(void *)data;
-        { extern void s3_pp_note(u32 code); s3_pp_note(c0); }
-        if (c0 == 0x30Au) { g_s3_msg_mode = data; }
-        else if (c0 == 0x30Bu) { g_s3_msg_cfg = data; }
-
-    }
+    /* §2900 原来的 ppq==6 码环/mod-config 捕获块已挪进 flash 的
+     * `s3_pp6_dispatch()`：ppq==6 消息在上面就被同步分发并返回了，
+     * 这里再写一遍是死代码（而且 IRAM 溢出 12 字节）。
+     * 消息在处理器返回后就会被调用者 free，所以那里也**不再**保存
+     * `g_s3_msg_mode` / `g_s3_msg_cfg` 指针（避免悬空指针被后面
+     * `s3_apply_mode_cfg` / `s3_ic_set_trc_now` 解引用）。 */
     /* §1671 这条打印已由 flash 侧的 `[ppd]`（码/处理函数/载荷）取代，
      * 删掉它腾出 IRAM（新增 s3_apply_mode_cfg 调用需要 24 字节）。 */
     /* §§1164（无打印版）：`wifi_init_process` 需要 `msg->[12]` 非 0 且
