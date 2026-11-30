@@ -2186,6 +2186,22 @@ void s3_timer_dispatch_guarded(void);
  * 我们让出 → ppTask（prio 2，此刻唯一 READY）拿到 CPU 处理消息 →
  * 它经 `S3_YIELD_IN_GUARD` 让出 → 环路按优先级（我们 prio 1）选回我们。
  */
+/* ★★★★★ §2602b（本轮兜底）：RTC 标记基址声明成 **volatile 全局指针**，强制
+ * 每轮循环都从内存重载，不让 gcc 用 windowed ABI 的 callee-saved 寄存器（a6）
+ * 跨 `call8 s3_w2c_tick_consume` 保活。
+ *
+ * 真板证据（TRAP pc=42013391 vaddr=0 a6=0）：`s3_delay_advance` 把 RTC 标记
+ * 地址 0x50000F7C 放在 a6 里跨 call8 保活（windowed ABI 下完全合法），而壳返回
+ * 时 a6 变成了 0，于是 `s32i a8, a6, 0` 以 0 为基址 StoreProhibited。
+ * 根修方向是 port/s3/w2c.S 的 W2C 壳（spill 槽 [sp-16..-4] 必须回填**调用者**
+ * 的 a0..a3，而不是壳自己的 a0 —— 见 §2602 的真板推理）。本轮实测：只要把
+ * [sp-16] 改成调用者 a0，就足以消掉 a6=0 这个崩点；但同时改 [sp-8]/[sp-4]
+ * 会在 `s3_win_wifi_main+0x77` 引出 a2 被还原成 0x0D 的新崩点（callx8
+ * s3_win_phy_cal 之后），所以本轮**只保留这条 workaround**，壳的改动留待下一轮
+ * 用更细的对照实验定位。残留风险：其它同样跨 call8 保活 a2..a7 的 windowed
+ * 函数仍可能被窗口欠载还原坏。 */
+static volatile u32 *volatile g_s3_rtc_mark = (volatile u32 *)0x50000F40u;
+
 __attribute__((section(".flash.text")))
 void s3_delay_advance(u32 ticks)
 {
@@ -2232,7 +2248,8 @@ void s3_delay_advance(u32 ticks)
         volatile u32 *c = (volatile u32 *)0x50000F40u;
         c[15] = 1u;
         while (n < ticks) {
-            c[15] = 20u + (n & 0x3Fu);
+            /* §2602b：每轮从 volatile 全局重载指针（不跨 call8 保活）。*/
+            g_s3_rtc_mark[15] = 20u + (n & 0x3Fu);
             s3_w2c_tick_consume();
             n = n + 1u;
         }
