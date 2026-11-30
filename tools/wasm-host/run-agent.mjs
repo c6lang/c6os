@@ -729,6 +729,18 @@ function ensureAgentWasm() {
       mem.set(bytes.subarray(0, n), p);
       mem[p + n] = 0;
     };
+    let guestExecSeq = 0;
+    const guestExecRoute = (cmd) => {
+      if (/^\s*git\s+clone\b/.test(cmd)) return 'native-git-clone';
+      if (/^\s*make\b/.test(cmd)) return 'guest-make';
+      return 'guest-sh';
+    };
+    const redactGuestBytes = (buf) => {
+      const key = process.env.UYA_AGENT_API_KEY;
+      if (!key || !buf.length) return buf;
+      if (buf.indexOf(Buffer.from(key, 'utf8')) < 0) return buf;
+      return Buffer.from(buf.toString('utf8').split(key).join('<redacted>'), 'utf8');
+    };
     const guestExec = (cmdPtr, cwdPtr, outPtr, outCap, errPtr, errCap) => {
       const root = process.env.UYA_GUEST_EXEC_ROOT;
       if (!root) return -ENOSYS;
@@ -739,20 +751,40 @@ function ensureAgentWasm() {
       const cmd = cstr(cmdPtr, 65536);
       const cwd = cstr(cwdPtr, 4096) || '/';
       if (!cmd) return -1;
+      const route = guestExecRoute(cmd);
       const req = JSON.stringify({
         root, cwd, cmd, allowGit: cmd.includes('git clone'),
       });
+      // clone/make can legitimately take many minutes; keep this above the
+      // child's own 20-minute guard.
       const r = spawnSync(process.execPath, [GUEST_EXEC_RUN, req], {
-        encoding: null, timeout: 5 * 60 * 1000, maxBuffer: 32 * 1024 * 1024,
+        encoding: null, timeout: 25 * 60 * 1000, maxBuffer: 64 * 1024 * 1024,
       });
       const stdout = r.stdout && r.stdout.length ? r.stdout : Buffer.alloc(0);
       const stderr = r.stderr && r.stderr.length ? r.stderr : Buffer.alloc(0);
       writeGuestCString(outPtr, outCap, stdout);
       writeGuestCString(errPtr, errCap, stderr);
       const rc = r.error ? -1 : (typeof r.status === 'number' ? r.status : -1);
-      // Never log the command text or any environment value.
-      console.error('[guest-exec] rc=' + rc + ' out=' + stdout.length +
-                    'B err=' + stderr.length + 'B');
+      // Never log the command text, URL or any environment value.
+      console.error('[guest-exec] route=' + route + ' rc=' + rc +
+                    ' out=' + stdout.length + 'B err=' + stderr.length + 'B');
+      // Opt-in evidence capture for the acceptance harness: one .out/.err/.json
+      // triple per call, with the active API key redacted.  Off by default.
+      const logDir = process.env.UYA_GUEST_EXEC_LOG_DIR;
+      if (logDir) {
+        try {
+          fs.mkdirSync(logDir, { recursive: true });
+          guestExecSeq += 1;
+          const base = path.join(logDir, 'guest-exec-' + guestExecSeq + '-' + route);
+          fs.writeFileSync(base + '.out', redactGuestBytes(stdout));
+          fs.writeFileSync(base + '.err', redactGuestBytes(stderr));
+          fs.writeFileSync(base + '.json', JSON.stringify({
+            route, rc, out: stdout.length, err: stderr.length,
+          }));
+        } catch (e) {
+          console.error('[guest-exec] log write failed: ' + (e && e.message || e));
+        }
+      }
       return rc;
     };
     const env = {
