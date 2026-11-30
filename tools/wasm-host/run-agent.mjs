@@ -1,6 +1,11 @@
 // P5: run the REAL full uya-agent.wasm on the c6os wasm backend.
 //
-//   node tools/wasm-host/run-agent.mjs [c6os.wasm] [agent.wasm]
+//   node tools/wasm-host/run-agent.mjs [--tui|-t] [c6os.wasm] [agent.wasm] [-- extra...]
+//
+// Without --tui this is the one-shot headless probe (`uya-agent hi`); with
+// --tui the generated Windows-target TUI runs against the real terminal:
+// Win32 console imports (uya_win_*) are implemented on top of a shared-memory
+// stdin worker (tty-input.mjs) and raw mode on process.stdin/stdout.
 //
 // The c6os instance owns the Linux ABI (lx_syscall_wasm).  The agent instance
 // is created by c6os_module_load -> env.c6_wasm_module_load; its single import
@@ -20,10 +25,34 @@ import dgram from 'node:dgram';
 import { Worker } from 'node:worker_threads';
 import { makeImports, SYS } from './imports.mjs';
 import { resolveHost } from './dns.mjs';
+import {
+  TTY_CTRL_WORDS, TTY_RING_CAP, TTY_SEQ, TTY_WRITE, TTY_READ, TTY_EOF,
+  TTY_SPACE_SEQ, TTY_STOP,
+} from './tty-input.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const KERNEL = process.argv[2] || 'build/wasm-load/c6os.wasm';
-const AGENT = process.argv[3] || 'build/wasm-probe/uya-full/agent.wasm';
+
+// --tui/-t may appear anywhere; `--` marks extra agent argv (appended after
+// the base argv).  The first two positional args stay kernel/agent wasm paths.
+function parseCli(argv) {
+  const out = { tui: false, positional: [], extra: [] };
+  let rest = false;
+  for (const arg of argv) {
+    if (rest) { out.extra.push(arg); continue; }
+    if (arg === '--') { rest = true; continue; }
+    if (arg === '--tui' || arg === '-t') { out.tui = true; continue; }
+    out.positional.push(arg);
+  }
+  return out;
+}
+const CLI = parseCli(process.argv.slice(2));
+const TUI = CLI.tui;
+const KERNEL = CLI.positional[0] || 'build/wasm-load/c6os.wasm';
+const AGENT = CLI.positional[1] || 'build/wasm-probe/uya-full/agent.wasm';
+const MODE = TUI ? '--tui' : 'hi';
+const AGENT_ARGS = TUI ? ['uya-agent', '--tui'] : ['uya-agent', 'hi'];
+if (CLI.extra.length) AGENT_ARGS.push(...CLI.extra);
+const LABEL = 'wasm uya-agent ' + MODE;
 const TRACE = process.env.UYA_WASM_TRACE === '1';
 const AGENT_BUILD_SCRIPT = 'tools/wasm-probe/uya-full/run.sh';
 
@@ -52,7 +81,7 @@ const ENV_KEYS = [
 function big(x) { return typeof x === 'bigint' ? x : BigInt(x || 0); }
 function num(x) { return Number(BigInt.asIntN(64, big(x))); }
 function fail(msg) {
-  console.error('FAIL: wasm uya-agent hi: ' + msg);
+  console.error('FAIL: ' + LABEL + ': ' + msg);
   process.exitCode = 1;
   throw new Error(msg);
 }
@@ -95,6 +124,184 @@ function replySnippet(output, secrets) {
   const line = clean.split('\n').find(l =>
     /\b(Hello|Hi)[!., ]/.test(l) && !/api[_-]?key|session|authorization/i.test(l));
   return (line || '').slice(0, 220);
+}
+
+// ---------------------------------------------------------------------------
+// Win32 console shim (TUI mode).  The generated agent was built for the Windows
+// funnel, so its terminal access is uya_win_prepare/restore/is_console/read/
+// size/timer_period instead of read(0)/ioctl.  is_console() is probed *before*
+// prepare() by the guest (term_tty_tty_probe), so it reports tty availability
+// rather than the prepared flag.
+// ---------------------------------------------------------------------------
+const STDIN_TTY = !!process.stdin.isTTY;
+const STDOUT_TTY = !!process.stdout.isTTY;
+const ttyState = { prepared: false, raw: false, worker: null, ctrl: null, ring: null };
+let agentMemory = null; // WebAssembly.Memory of the agent, set by module_load
+let ttyPending = [];
+let ttyPendingBytes = 0;
+let ttyCleanedUp = false;
+const TUI_FLUSH_BYTES = 8192;
+
+// Console bytes are produced by the guest one byte at a time (c6os port_putc),
+// so batch them into a few real writes.  Every console import flushes before it
+// may block, which is exactly where the guest has finished drawing a frame.
+function ttyFlush() {
+  if (!ttyPending.length) return;
+  const chunks = ttyPending;
+  ttyPending = [];
+  ttyPendingBytes = 0;
+  let i = 0;
+  while (i < chunks.length) {
+    const fd = chunks[i].fd;
+    let j = i + 1;
+    while (j < chunks.length && chunks[j].fd === fd) j++;
+    const buf = j === i + 1 ? chunks[i].buf
+      : Buffer.concat(chunks.slice(i, j).map(c => c.buf));
+    const out = fd === 2 ? process.stderr : process.stdout;
+    try { out.write(buf); } catch (e) {
+      if (TRACE) console.error('[tty] write failed: ' + (e && e.message || e));
+    }
+    i = j;
+  }
+}
+function ttyEmit(fd, buf) {
+  const copy = Buffer.from(buf);
+  ttyPending.push({ fd, buf: copy });
+  ttyPendingBytes += copy.length;
+  if (ttyPendingBytes >= TUI_FLUSH_BYTES) ttyFlush();
+}
+function ttyStartWorker() {
+  if (ttyState.worker) return true;
+  if (typeof SharedArrayBuffer !== 'function') return false;
+  try {
+    const sab = new SharedArrayBuffer(TTY_CTRL_WORDS * 4 + TTY_RING_CAP);
+    ttyState.ctrl = new Int32Array(sab, 0, TTY_CTRL_WORDS);
+    ttyState.ring = new Uint8Array(sab, TTY_CTRL_WORDS * 4, TTY_RING_CAP);
+    const w = new Worker(new URL('./tty-input.mjs', import.meta.url), {
+      workerData: { sab, trace: TRACE },
+    });
+    w.on('error', (e) => {
+      if (TRACE) console.error('[tty] input worker error: ' + (e && e.message || e));
+    });
+    // Never let a worker blocked in readSync(0) keep the process alive; the
+    // explicit terminate/process.exit paths below still run.
+    if (typeof w.unref === 'function') w.unref();
+    ttyState.worker = w;
+  } catch (e) {
+    ttyState.worker = null;
+    ttyState.ctrl = null;
+    ttyState.ring = null;
+    if (TRACE) console.error('[tty] input worker start failed: ' + (e && e.message || e));
+    return false;
+  }
+  return true;
+}
+function ttyStopWorker() {
+  const w = ttyState.worker;
+  const ctrl = ttyState.ctrl;
+  ttyState.worker = null;
+  if (ctrl) {
+    try { Atomics.store(ctrl, TTY_STOP, 1); Atomics.notify(ctrl, TTY_STOP); } catch (_) { /* ignore */ }
+  }
+  ttyState.ctrl = null;
+  ttyState.ring = null;
+  if (w) { try { w.terminate(); } catch (_) { /* ignore */ } }
+}
+function ttyRestore() {
+  ttyFlush();
+  ttyStopWorker();
+  if (ttyState.raw && process.stdin.isTTY) {
+    try { process.stdin.setRawMode(false); } catch (_) { /* ignore */ }
+  }
+  ttyState.raw = false;
+  ttyState.prepared = false;
+}
+function ttyCleanup() {
+  if (ttyCleanedUp) return;
+  ttyCleanedUp = true;
+  try { ttyRestore(); } catch (_) { /* ignore */ }
+}
+function installTuiLifecycle() {
+  if (!TUI) return;
+  process.once('exit', ttyCleanup);
+  for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+    process.once(sig, () => {
+      ttyCleanup();
+      process.exit(code);
+    });
+  }
+}
+function ttyPrepare() {
+  if (!TUI) return 0;
+  if (!STDIN_TTY || !STDOUT_TTY) return 0;
+  if (!ttyState.raw) {
+    try { process.stdin.setRawMode(true); ttyState.raw = true; } catch (_) { return 0; }
+  }
+  if (!ttyStartWorker()) { ttyRestore(); return 0; }
+  ttyState.prepared = true;
+  return 1;
+}
+function ttyRingRead(dst, ptr, max) {
+  const ctrl = ttyState.ctrl;
+  const ring = ttyState.ring;
+  if (!ctrl || !ring) return 0;
+  const w = Atomics.load(ctrl, TTY_WRITE);
+  const r = Atomics.load(ctrl, TTY_READ);
+  const avail = Math.min(w - r, TTY_RING_CAP);
+  if (avail <= 0) return 0;
+  const n = Math.min(max, avail);
+  const off = r % TTY_RING_CAP;
+  const first = Math.min(n, TTY_RING_CAP - off);
+  dst.set(ring.subarray(off, off + first), ptr);
+  if (n > first) dst.set(ring.subarray(0, n - first), ptr + first);
+  Atomics.store(ctrl, TTY_READ, r + n);
+  Atomics.add(ctrl, TTY_SPACE_SEQ, 1);
+  Atomics.notify(ctrl, TTY_SPACE_SEQ);
+  return n;
+}
+// uya_win_read: >0 bytes copied, 0 = EOF, -1 = no data this round.  timeout_ms
+// is a real budget (Atomics.wait on the worker's sequence word); the Node event
+// loop is already blocked by the synchronous wasm guest, so nothing is starved.
+function ttyWinRead(ptrRaw, capRaw, timeoutRaw) {
+  if (!TUI || !ttyState.prepared || !ttyState.worker || !agentMemory) return -1;
+  const mem = agentMemory;
+  const ptr = Number(ptrRaw) >>> 0;
+  const cap = Math.max(0, Math.min(Number(capRaw) | 0, TTY_RING_CAP));
+  if (!ptr || cap <= 0 || ptr + cap > mem.buffer.byteLength) return -1;
+  ttyFlush();
+  const dst = new Uint8Array(mem.buffer);
+  let got = ttyRingRead(dst, ptr, cap);
+  if (got > 0) return got;
+  const ctrl = ttyState.ctrl;
+  if (Atomics.load(ctrl, TTY_EOF) === 1) return 0;
+  const wait = Number(timeoutRaw) | 0;
+  if (wait <= 0) return -1;
+  const deadline = Date.now() + Math.min(wait, 300000);
+  for (;;) {
+    const seq = Atomics.load(ctrl, TTY_SEQ);
+    const remain = deadline - Date.now();
+    if (remain <= 0) break;
+    Atomics.wait(ctrl, TTY_SEQ, seq, Math.min(remain, 250));
+    got = ttyRingRead(new Uint8Array(mem.buffer), ptr, cap);
+    if (got > 0) return got;
+    if (Atomics.load(ctrl, TTY_EOF) === 1) return 0;
+  }
+  return Atomics.load(ctrl, TTY_EOF) === 1 ? 0 : -1;
+}
+function ttyWinSize(outPtr) {
+  if (!TUI) return 1; // headless stub, unchanged
+  if (!agentMemory) return 0;
+  const ptr = Number(outPtr) >>> 0;
+  if (!ptr || ptr + 8 > agentMemory.buffer.byteLength) return 0;
+  let cols = Number(process.stdout.columns) || 0;
+  let rows = Number(process.stdout.rows) || 0;
+  if (cols <= 0) cols = 80;
+  if (rows <= 0) rows = 24;
+  const view = new DataView(agentMemory.buffer);
+  view.setInt32(ptr, cols, true);
+  view.setInt32(ptr + 4, rows, true);
+  ttyFlush();
+  return 1;
 }
 
 // Local UDP-53 relay: the agent's own DNS query lacks the EDNS0 OPT record
@@ -174,6 +381,14 @@ function ensureAgentWasm() {
 }
 
 (async () => {
+  // A TUI that cannot touch a terminal must fail loudly instead of silently
+  // running the non-interactive fallback (the guest ignores prepare()'s result).
+  if (TUI && !(STDIN_TTY && STDOUT_TTY)) {
+    fail('requires a tty on stdin and stdout (run it in a real terminal or pty)');
+    return;
+  }
+  installTuiLifecycle();
+
   let dnsRelay = null;
   const kernelBytes = fs.readFileSync(path.join(ROOT, KERNEL));
   if (kernelBytes.subarray(0, 4).toString('hex') !== '0061736d') fail('bad kernel wasm magic');
@@ -190,10 +405,17 @@ function ensureAgentWasm() {
     console.log('SKIP: no egress (config incomplete)');
     return;
   }
-  // Host-side defaults for the headless, one-shot path.  Values never logged.
-  if (!process.env.UYA_AGENT_TUI) process.env.UYA_AGENT_TUI = '0';
-  if (!process.env.UYA_AGENT_TITLE) process.env.UYA_AGENT_TITLE = '0';
-  if (!process.env.NO_COLOR) process.env.NO_COLOR = '1';
+  // Host-side defaults.  The headless, one-shot path keeps its old values; the
+  // TUI path enables the guest TUI and must NOT force NO_COLOR (the TUI needs
+  // its ANSI colours), so NO_COLOR is only forwarded when the caller set it.
+  if (TUI) {
+    process.env.UYA_AGENT_TUI = '1';
+    if (!process.env.UYA_AGENT_TITLE) process.env.UYA_AGENT_TITLE = '0';
+  } else {
+    if (!process.env.UYA_AGENT_TUI) process.env.UYA_AGENT_TUI = '0';
+    if (!process.env.UYA_AGENT_TITLE) process.env.UYA_AGENT_TITLE = '0';
+    if (!process.env.NO_COLOR) process.env.NO_COLOR = '1';
+  }
   // The agent reads /etc/resolv.conf itself; its generated file bridge is not
   // part of the P3 syscall set.  Give it a local UDP-53 relay that answers with
   // the P4a resolver, so the guest still issues a real DNS query over UDP.
@@ -203,12 +425,16 @@ function ensureAgentWasm() {
     process.env.UYA_AGENT_DNS = '127.0.0.1:' + relay.port;
     console.log('dns-relay: 127.0.0.1:' + relay.port + ' -> resolv.conf UDP 53 (EDNS0)');
   }
-  for (const k of ['UYA_AGENT_TUI', 'UYA_AGENT_TITLE', 'NO_COLOR', 'UYA_AGENT_DNS']) {
+  const pushEnv = TUI
+    ? ['UYA_AGENT_TUI', 'UYA_AGENT_TITLE', 'UYA_AGENT_DNS']
+    : ['UYA_AGENT_TUI', 'UYA_AGENT_TITLE', 'NO_COLOR', 'UYA_AGENT_DNS'];
+  for (const k of pushEnv) {
     if (!cfgEnv.includes(k)) cfgEnv.push(k);
   }
 
   let c6 = null;
   const written = [];
+  const captureWrites = !TUI;
   const syscallSeq = [];
   const seenSyscalls = new Set();
   // The P4a shim operates on c6os linear memory.  It is deliberately created
@@ -216,7 +442,10 @@ function ensureAgentWasm() {
   // through the c6_wasm_* imports below, so forwarding would recurse.
   const host = makeImports({
     getMemory: () => c6 && c6.exports.memory,
-    onWrite: (fd, buf) => { written.push({ fd, buf: Buffer.from(buf) }); },
+    onWrite: (fd, buf) => {
+      if (!captureWrites) { ttyEmit(fd, buf); return; }
+      written.push({ fd, buf: Buffer.from(buf) });
+    },
     onSyscall: (nr, a, r) => {
       if (TRACE) console.error('[c6-host] ' + (SYSNAMES[nr] || 'nr' + nr) + '(' + a.map(String).join(',') + ') -> ' + r);
     },
@@ -254,7 +483,7 @@ function ensureAgentWasm() {
   let pendingBytes = null;
   let agentRec = null;
   let agentInstance = null;
-  let agentArgv = ['uya-agent', 'hi'];
+  let agentArgv = AGENT_ARGS.slice();
   let agentArgvPtr = 0;
   let agentEnvpPtr = 0;
   const extraAgentEnv = new Map();
@@ -323,6 +552,7 @@ function ensureAgentWasm() {
           argc: 0, argvPtr: 0, base: oldEnd,
           exports: Object.keys(instance.exports).join(',') };
         agentInstance = instance;
+        agentMemory = mem;
         const id = ++hostModuleId;
         agentRec.id = id;
         modules.set(id, agentRec);
@@ -345,7 +575,7 @@ function ensureAgentWasm() {
         for (let k = p; k < cmem().length && cmem()[k] !== 0; k++) s += String.fromCharCode(cmem()[k]);
         argv.push(s);
       }
-      agentArgv = argv.length ? argv : ['uya-agent', 'hi'];
+      agentArgv = argv.length ? argv : AGENT_ARGS.slice();
       stageAgentArgvEnv(rec);
       console.log('module_start id=' + id + ' argc=' + argc +
                   ' argv=' + JSON.stringify(agentArgv) + ' env_keys=' + cfgEnv.join(','));
@@ -476,11 +706,11 @@ function ensureAgentWasm() {
     const env = {
       uya_wasm_syscall: (...args) => agentSyscall(args),
       uya_win_envp: () => agentEnvpPtr,
-      uya_win_prepare: () => 0,
-      uya_win_restore: () => {},
-      uya_win_is_console: () => 0,
-      uya_win_read: () => -1,
-      uya_win_size: () => 1,
+      uya_win_prepare: () => ttyPrepare(),
+      uya_win_restore: () => { ttyRestore(); },
+      uya_win_is_console: () => (TUI && STDIN_TTY && STDOUT_TTY ? 1 : 0),
+      uya_win_read: (ptr, cap, timeoutMs) => ttyWinRead(ptr, cap, timeoutMs),
+      uya_win_size: (outPtr) => ttyWinSize(outPtr),
       uya_win_timer_period: () => 16,
       uya_win_clip_kind: () => 0,
       uya_win_clip_text: () => 0,
@@ -593,17 +823,38 @@ function ensureAgentWasm() {
       case LX.OPEN:
       case LX.ACCESS:
       case SYS.OPENAT: {
-        // Copy exactly the NUL-terminated path: copying a fixed 4096 bytes
-        // would hide the terminator and make openat() fail with ENOENT.
+        // open(path, flags, mode) / access(path, mode) put the path in a0;
+        // openat(dirfd, path, flags, mode) puts it in a1.  Copy exactly the
+        // NUL-terminated path: copying a fixed 4096 bytes would hide the
+        // terminator and make openat() fail with ENOENT.
+        const pathArg = nr === SYS.OPENAT ? 1 : 0;
+        const pathPtr = n(pathArg);
         const agbuf = Buffer.from(ag().buffer);
-        let end = n(1);
-        while (end < agbuf.length && agbuf[end] !== 0 && end - n(1) < 4096) end++;
-        const plen = Math.min(end - n(1) + 1, 4096);
-        if (TRACE) console.error('[bridge] path=' + JSON.stringify(agbuf.subarray(n(1), end).toString('utf8')) + ' plen=' + plen +
-          ' hex=' + Buffer.from(agbuf.subarray(n(1), n(1) + 24)).toString('hex'));
-        copyIn(1, plen, C6.PATH);
-        set[0] = big(-100); // AT_FDCWD for open()/access() and openat()
+        let end = pathPtr;
+        while (end < agbuf.length && agbuf[end] !== 0 && end - pathPtr < 4096) end++;
+        const rawPath = agbuf.subarray(pathPtr, end).toString('utf8');
+        // The Windows-target agent mutes TLS handshake noise by opening its
+        // null device ("NUL"); alias it to /dev/null in TUI mode like the
+        // browser VFS does, otherwise [HS] logs would be painted into the TUI.
+        const flags = nr === SYS.OPENAT ? n(2) : (nr === LX.OPEN ? n(1) : 0);
+        const trimmed = rawPath.trim();
+        const isNull = TUI && /^nul(::|:|$)/i.test(trimmed);
+        const pathText = isNull ? '/dev/null' : rawPath;
+        const pb = Buffer.from(pathText + '\0', 'utf8');
+        cmem().set(pb, C6.PATH);
+        if (TRACE) console.error('[bridge] path=' + JSON.stringify(pathText) + ' plen=' + pb.length +
+          ' flags=' + flags + ' hex=' + pb.toString('hex'));
+        set[0] = big(-100); // AT_FDCWD: the node VFS has one working-directory root
         set[1] = big(C6.PATH);
+        if (nr === SYS.OPENAT) {
+          // a2=flags, a3=mode are already in place.
+        } else if (nr === LX.OPEN) {
+          set[2] = a[1]; // flags
+          set[3] = a[2]; // mode
+        } else {
+          set[2] = 0n;   // access(mode): open read-only, then close
+          set[3] = 0n;
+        }
         break;
       }
       case SYS.RECVFROM: {
@@ -644,14 +895,16 @@ function ensureAgentWasm() {
       if (TRACE) console.error('[agent-bridge] setsockopt -> 0');
       return 0n;
     }
-    if (nr === LX.DUP || nr === LX.SIGALTSTACK) {
-      const ret = big(nr === LX.DUP ? n(0) : 0);
+    if (nr === LX.SIGALTSTACK) {
+      const ret = 0n;
       if (!seenSyscalls.has(nr)) { seenSyscalls.add(nr); syscallSeq.push((SYSNAMES[nr] || 'nr' + nr) + ':' + nr + '[bridge]'); }
       if (TRACE) console.error('[agent-bridge] ' + (SYSNAMES[nr] || 'nr' + nr) + ' -> ' + ret);
       return ret;
     }
     // glibc open()/access() are not in the P3 syscall table: route them
     // through c6's openat(AT_FDCWD, ...) with the same copied path.
+    // dup(2) (nr 32) is NOT short-circuited: the TUI dup(1)s its output fd and
+    // closes the duplicate, so it needs c6os's real descriptor table.
     let forwardNr = nr;
     if (nr === LX.OPEN || nr === LX.ACCESS) {
       forwardNr = SYS.OPENAT;
@@ -708,16 +961,34 @@ function ensureAgentWasm() {
   console.log('module_state_loaded=' + num(c6.exports.c6os_module_state(id)));
   if (num(c6.exports.c6os_module_state(id)) !== 1) fail('bad loaded state');
 
-  const argvText = Buffer.from('uya-agent\0hi\0', 'utf8');
+  const argvText = Buffer.from(agentArgv.join('\0') + '\0', 'utf8');
+  if (C6.ARGV_TEXT + argvText.length > 0x200000) fail('agent argv too large');
   cmem().set(argvText, C6.ARGV_TEXT);
-  cview().setUint32(C6.ARGV_PTRS, C6.ARGV_TEXT, true);
-  cview().setUint32(C6.ARGV_PTRS + 4, C6.ARGV_TEXT + 'uya-agent\0'.length, true);
-  const sr = num(c6.exports.c6os_module_start(id, 2, C6.ARGV_PTRS));
+  let argvOff = 0;
+  for (let i = 0; i < agentArgv.length; i++) {
+    cview().setUint32(C6.ARGV_PTRS + i * 4, C6.ARGV_TEXT + argvOff, true);
+    argvOff += Buffer.byteLength(agentArgv[i], 'utf8') + 1;
+  }
+  const sr = num(c6.exports.c6os_module_start(id, agentArgv.length, C6.ARGV_PTRS));
   console.log('module_start_rc=' + sr);
   if (sr !== 0) fail('c6os_module_start returned ' + sr);
   console.log('module_state_running=' + num(c6.exports.c6os_module_state(id)));
 
   const runRc = num(c6.exports.c6os_run());
+  if (TUI) {
+    // The guest's main() only returns when the user leaves the TUI (or it
+    // trapped); there is no one-shot request to summarise here.
+    console.log('c6os_run_return=' + runRc);
+    try { console.log('module_state_after_run=' + num(c6.exports.c6os_module_state(id))); } catch (_) { /* gone */ }
+    try { console.log('module_exit_rc=' + num(c6.exports.c6os_module_exit(id, 0))); } catch (_) { /* ignore */ }
+    try { host.close(); } catch (_) { /* ignore */ }
+    if (dnsRelay) { try { dnsRelay.terminate(); } catch (_) { /* ignore */ } }
+    ttyRestore();
+    ttyCleanedUp = true;
+    console.log('TUI exited (rc=' + runRc + '); tty restored');
+    process.exit(runRc === 0 ? 0 : 1);
+    return;
+  }
   console.log('c6os_run_return=' + runRc);
   console.log('module_state_after_run=' + num(c6.exports.c6os_module_state(id)));
   console.log('syscalls=' + syscallSeq.join(','));
@@ -755,5 +1026,5 @@ function ensureAgentWasm() {
   }
   console.log('PASS: wasm uya-agent hi (reply: ' + snippet.slice(0, 120) + ')');
 })().catch((e) => {
-  if (!process.exitCode) { console.error('FAIL: wasm uya-agent hi: ' + (e && e.stack || e)); process.exitCode = 1; }
+  if (!process.exitCode) { console.error('FAIL: ' + LABEL + ': ' + (e && e.stack || e)); process.exitCode = 1; }
 });
