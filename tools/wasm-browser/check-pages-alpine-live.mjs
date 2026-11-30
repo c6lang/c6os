@@ -20,9 +20,13 @@
  *   3. the page starts the live alpine-worker.bundle.js as a DedicatedWorker,
  *      which downloads the real image and runs the real wasm ash; its BusyBox
  *      banner and "/ #" prompt arrive through the SAB output ring;
- *   4. `echo ALPINE-WASM-OK` typed through window.__ALPINE.type() produces an
- *      exact guest output line (the echoed command line is rejected), and
- *      `ls /bin` output contains busybox.
+ *   4. `echo ALPINE-WASM-OK` typed through window.__ALPINE.type() is echoed on
+ *      the page's terminal screen (screenText()/localEchoText()) while the
+ *      guest transcript (termText()) still carries an independent, exact
+ *      ALPINE-WASM-OK output line and never the echoed command line;
+ *   5. `help` is page-local UI: screenText() shows "[help]", the 23 BusyBox
+ *      applets and the apk/vi/git/wget note, while termText() contains no
+ *      "[help]" at all; `ls /bin` still returns busybox from the real guest.
  *
  * Every assertion comes from the live deployment or the real guest's output;
  * there is no static fallback text.  The first visit can take a moment to
@@ -30,8 +34,9 @@
  * cache-bypassing reload and a shorter second wait if needed.
  *
  * Success ends with exactly:  PASS: live GitHub Pages Alpine TTY
- * Failure prints CDP errors, page console output, Worker errors and the
- * terminal tail, then exits 1.
+ * Failure prints CDP errors, page console output, Worker errors, the
+ * screenText() tail (including the local command line echo), the
+ * localEchoText() tail and the guest transcript tail, then exits 1.
  *
  * Env:
  *   PAGES_URL=...                  default https://c6lang.github.io/c6os/
@@ -414,6 +419,11 @@ const PROBE_EXPR = `(() => {
   let statusError = null;
   let text = '';
   let textLen = 0;
+  let screen = '';
+  let screenLen = 0;
+  let localEcho = '';
+  let localEchoLen = 0;
+  let pending = '';
   if (alpine) {
     try { status = alpine.status(); }
     catch (error) { statusError = String((error && error.message) || error); }
@@ -421,6 +431,16 @@ const PROBE_EXPR = `(() => {
     catch (error) { text = ''; }
     textLen = text.length;
     text = text.slice(-200000);
+    try { screen = String(alpine.screenText() || ''); }
+    catch (error) { screen = ''; }
+    screenLen = screen.length;
+    screen = screen.slice(-200000);
+    try { localEcho = String(alpine.localEchoText() || ''); }
+    catch (error) { localEcho = ''; }
+    localEchoLen = localEcho.length;
+    localEcho = localEcho.slice(-200000);
+    try { pending = String(alpine.pendingLine() || ''); }
+    catch (error) { pending = ''; }
   }
   let controller = null;
   try {
@@ -441,7 +461,12 @@ const PROBE_EXPR = `(() => {
     status: status,
     statusError: statusError,
     text: text,
-    textLen: textLen
+    textLen: textLen,
+    screen: screen,
+    screenLen: screenLen,
+    localEcho: localEcho,
+    localEchoLen: localEchoLen,
+    pendingLine: pending
   });
 })()`;
 
@@ -491,6 +516,29 @@ function findLine(text, regex) {
   return linesOf(text).filter((line) => regex.test(line));
 }
 
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/*
+ * A command line rendered by the page's local line editor: the guest has
+ * already written "/ # " and the page appends the typed bytes after it.
+ * This only matches screenText(), never the guest transcript, unless a bug
+ * makes the guest echo the command itself (which the echo assertions reject).
+ */
+function findPromptCommandLine(text, command) {
+  const pattern = new RegExp('/ #\\s*' + escapeRegExp(command) + '\\s*$');
+  return linesOf(text).filter((line) => pattern.test(line));
+}
+
+/*
+ * A terminal row that is exactly `expected`: guest output after the page's
+ * local Enter moved the cursor to the next row, not the echoed command line.
+ */
+function findStandaloneLine(text, expected) {
+  return linesOf(text).filter((line) => line.trim() === expected);
+}
+
 /*
  * Return only guest output produced after `mark` (an absolute transcript
  * length measured before typing).  Probe transcripts are tail-capped, so map
@@ -533,7 +581,12 @@ async function waitFor(cdp, predicate, timeoutMs, label) {
   }
   throw new Error('timeout waiting for ' + label + ' after ' + timeoutMs +
     'ms: ' + describeProbe(last) +
-    (last ? '\nterminal tail:\n' + truncate(tailLines(last.text, 30), 3000) : '') +
+    (last ? '\nscreen tail (screenText, includes local echo):\n' +
+      truncate(tailLines(last.screen, 30), 4000) : '') +
+    (last ? '\nlocal echo tail (localEchoText):\n' +
+      truncate(tailLines(last.localEcho, 20), 2000) : '') +
+    (last ? '\nguest transcript tail (termText):\n' +
+      truncate(tailLines(last.text, 30), 3000) : '') +
     (lastError ? '\nlast probe error: ' + ((lastError && lastError.message) || lastError) : ''));
 }
 
@@ -740,7 +793,13 @@ async function main() {
         console.error('[pages-live]   ' + truncate(line, 900));
       }
     }
-    console.error('[pages-live] terminal tail:');
+    console.error('[pages-live] screen tail (screenText, includes local echo):');
+    console.error(truncate(tailLines(lastProbe.screen, 40), 6000));
+    console.error('[pages-live] local echo tail (localEchoText):');
+    console.error(truncate(tailLines(lastProbe.localEcho, 30), 4000));
+    console.error('[pages-live] pending line: ' +
+      JSON.stringify(lastProbe.pendingLine || ''));
+    console.error('[pages-live] guest transcript tail (termText, guest bytes only):');
     console.error(truncate(tailLines(lastProbe.text, 40), 5000));
   };
 
@@ -966,29 +1025,119 @@ async function main() {
         sha256: workerBusybox.sha256 || live.busyboxSha256,
       }));
 
-    // ---- command 1: echo (exact guest output line, not the echo) ----------
+    // ---- command 1: echo (page local echo + independent guest output) ------
     const beforeEcho = await probeSafe(cdp);
     const echoMark = beforeEcho ? beforeEcho.textLen : ready.textLen;
     // window.__ALPINE.type('echo ALPINE-WASM-OK\r')
-    const echoCommand = 'echo ' + EXPECTED_ECHO + '\r';
+    const echoCommand = 'echo ' + EXPECTED_ECHO;
     const echoProbe = await runGuestCommand(
       cdp,
-      echoCommand,
+      echoCommand + '\r',
       echoMark,
       (text) => findGuestOutputLine(text, EXPECTED_ECHO).length > 0,
       'guest output line ' + EXPECTED_ECHO
     );
-    const echoLines = findGuestOutputLine(freshText(echoProbe, echoMark), EXPECTED_ECHO);
+    const echoFresh = freshText(echoProbe, echoMark);
+    const echoLines = findGuestOutputLine(echoFresh, EXPECTED_ECHO);
     if (!echoLines.length) {
       throw new Error('no exact guest output line ' + EXPECTED_ECHO);
     }
-    log('assertion: exact guest output line ' + JSON.stringify(EXPECTED_ECHO) +
-      ' (raw line ' + JSON.stringify(echoLines.slice(-1)[0].trim()) +
-      '; echoed command rejected)');
+    // The command line may only exist as page-local echo.  If the guest
+    // transcript itself carries "echo ALPINE-WASM-OK", the assertion would be
+    // matching fabricated/echoed input rather than real output.
+    const echoedGuestCommandLines = findPromptCommandLine(echoFresh, echoCommand);
+    if (echoedGuestCommandLines.length) {
+      throw new Error('guest transcript contains the echoed command line ' +
+        JSON.stringify(echoCommand) + ': ' +
+        JSON.stringify(echoedGuestCommandLines.slice(-1)[0].trim()));
+    }
 
-    // ---- command 2: ls /bin ----------------------------------------------
+    const echoScreenProbe = await waitFor(
+      cdp,
+      (value) => {
+        if (!value.hasAlpine || !value.status) return false;
+        const screen = String(value.screen || '');
+        return findPromptCommandLine(screen, echoCommand).length > 0 &&
+          findStandaloneLine(screen, EXPECTED_ECHO).length > 0 &&
+          String(value.localEcho || '').includes(echoCommand) &&
+          String(value.pendingLine || '') === '';
+      },
+      COMMAND_TIMEOUT_MS,
+      'screenText() command line ' + JSON.stringify(echoCommand) +
+        ' plus localEchoText()'
+    );
+    const echoScreenLines = findPromptCommandLine(
+      echoScreenProbe.screen, echoCommand);
+    const echoScreenOutputs = findStandaloneLine(
+      echoScreenProbe.screen, EXPECTED_ECHO);
+    log('assertion: screenText() 包含本地命令行回显 ' +
+      JSON.stringify(echoScreenLines.slice(-1)[0].trim()) +
+      ' and an independent guest output row ' +
+      JSON.stringify(echoScreenOutputs.slice(-1)[0].trim()));
+    log('assertion: localEchoText() contains ' + JSON.stringify(echoCommand) +
+      ' (pendingLine=' + JSON.stringify(echoScreenProbe.pendingLine) + ')');
+    log('assertion: guest transcript has exact output line ' +
+      JSON.stringify(EXPECTED_ECHO) + ' (raw line ' +
+      JSON.stringify(echoLines.slice(-1)[0].trim()) +
+      ') and no echoed command line');
+
+    // ---- command 2: help (page-local UI; must not reach the guest) --------
+    const beforeHelp = await probeSafe(cdp);
+    const helpMark = beforeHelp ? beforeHelp.textLen : echoProbe.textLen;
+    const helpTyped = await typeInPage(cdp, 'help\r');
+    if (typeof helpTyped === 'string' && helpTyped.startsWith('ERR:')) {
+      throw new Error('window.__ALPINE.type("help\\r") failed: ' + helpTyped);
+    }
+    log('typed via window.__ALPINE.type("help\\\\r") -> bytes queued=' +
+      JSON.stringify(helpTyped));
+    const helpProbe = await waitFor(
+      cdp,
+      (value) => {
+        if (!value.hasAlpine || !value.status) return false;
+        const screen = String(value.screen || '');
+        return screen.includes('[help]') &&
+          /BusyBox applets in this image \(23\):/.test(screen) &&
+          /Not in this wasm base image:.*\bapk\b.*\bvi\b.*\bgit\b.*\bwget\b/
+            .test(screen) &&
+          String(value.localEcho || '').includes('help') &&
+          String(value.pendingLine || '') === '';
+      },
+      COMMAND_TIMEOUT_MS,
+      'page-local [help] with 23 applets and the apk/vi/git/wget note'
+    );
+    const helpScreen = String(helpProbe.screen || '');
+    const helpHeaderLine = findLine(
+      helpScreen, /BusyBox applets in this image \(\d+\):/).slice(-1)[0] || '';
+    if (!/\(23\):/.test(helpHeaderLine)) {
+      throw new Error('local help does not list 23 applets: ' +
+        JSON.stringify(helpHeaderLine.trim()));
+    }
+    const helpMissingLine = findLine(
+      helpScreen,
+      /Not in this wasm base image:.*\bapk\b.*\bvi\b.*\bgit\b.*\bwget\b/
+    ).slice(-1)[0] || '';
+    if (!helpMissingLine) {
+      throw new Error('local help does not explain apk/vi/git/wget: ' +
+        JSON.stringify(tailLines(helpScreen, 30)));
+    }
+    if (String(helpProbe.text || '').includes('[help]')) {
+      throw new Error('guest transcript contains page-only [help] output');
+    }
+    const helpGuestCommandLines =
+      findPromptCommandLine(freshText(helpProbe, helpMark), 'help');
+    if (helpGuestCommandLines.length) {
+      throw new Error('guest transcript contains the page-local help command: ' +
+        JSON.stringify(helpGuestCommandLines.slice(-1)[0].trim()));
+    }
+    log('assertion: screenText() shows page-local [help] with ' +
+      JSON.stringify(helpHeaderLine.trim()) + ' and ' +
+      JSON.stringify(helpMissingLine.trim()));
+    log('assertion: guest transcript (termText) contains no [help] and never ' +
+      'received the "help" line (page-local UI only)');
+
+    // ---- command 3: ls /bin ----------------------------------------------
     const beforeLs = await probeSafe(cdp);
-    const lsMark = beforeLs ? beforeLs.textLen : echoProbe.textLen;
+    const lsMark = beforeLs ? beforeLs.textLen : helpProbe.textLen;
     const lsProbe = await runGuestCommand(
       cdp,
       'ls /bin\r',
@@ -1028,8 +1177,35 @@ async function main() {
       ' waitCalls=' + finalStatus.waitCalls);
     log('worker stages: ' + JSON.stringify(finalStatus.stage));
     log('guest stats: ' + JSON.stringify(finalStatus.stats || null));
-    log('terminal tail:');
-    const transcriptTail = tailLines(final.text, 30).trimEnd();
+    const finalScreen = String(final.screen || '');
+    const finalEchoScreen = findPromptCommandLine(finalScreen, echoCommand);
+    const finalHelpScreen = findLine(
+      finalScreen, /BusyBox applets in this image \(23\):/);
+    if (!finalEchoScreen.length || !finalHelpScreen.length) {
+      throw new Error('final screenText() no longer shows the local command ' +
+        'line echo and [help]: ' + JSON.stringify(tailLines(finalScreen, 40)));
+    }
+    const finalGuestEcho = findPromptCommandLine(
+      String(final.text || ''), echoCommand);
+    const finalGuestHelp = String(final.text || '').includes('[help]');
+    if (finalGuestEcho.length || finalGuestHelp) {
+      throw new Error('guest transcript leaked page-local UI: echoedCommand=' +
+        JSON.stringify(finalGuestEcho.slice(-1)) +
+        ' [help]=' + finalGuestHelp);
+    }
+    log('assertion: 包含本地命令行回显 ' +
+      JSON.stringify(finalEchoScreen.slice(-1)[0].trim()) +
+      ' on screenText(); page-local [help] ' +
+      JSON.stringify(finalHelpScreen.slice(-1)[0].trim()) +
+      ' is not in termText()');
+    log('assertion: guest transcript kept the independent output line ' +
+      JSON.stringify(EXPECTED_ECHO) + ' and ls /bin busybox; ' +
+      'no local echo/[help] leaked');
+    log('screen tail (screenText, includes local command line echo + page help):');
+    const screenTail = tailLines(finalScreen, 80).trimEnd();
+    if (screenTail) console.log(screenTail);
+    log('guest transcript tail (termText, guest bytes only):');
+    const transcriptTail = tailLines(final.text, 40).trimEnd();
     if (transcriptTail) console.log(transcriptTail);
 
     await cleanup();

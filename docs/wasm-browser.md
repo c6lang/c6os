@@ -23,6 +23,10 @@ Pages 根页面现在是 **wasm Alpine BusyBox TTY**（`web/alpine/` 的预构�
 Alpine 基础镜像/子集，不是 apk 包集，也不是模拟器）；旧的 uya-agent TUI
 保留在站点的 **`/agent.html`**，`tools/wasm-browser/build-pages.mjs` 每次同时
 装配两者，`check-pages-alpine.mjs` 负责 Alpine 布局的静态验收。
+`tools/wasm-browser/check-pages-alpine-live.mjs` 直接验收线上 GitHub Pages：
+除 guest 的 `ALPINE-WASM-OK` 与 `ls /bin` 外，还断言页面本地命令行回显
+（`screenText()` 含 `/ # echo ALPINE-WASM-OK`）和页面本地 `[help]`
+（23 个 applet，且不进入 guest transcript）。
 
 已验收的实测证据（截图在 `build/wasm-browser/`，产物不入库）：
 
