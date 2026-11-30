@@ -419,6 +419,58 @@ dry-run 仍显示 native c6 + clang + node runner。回归
 - `build/wasm-core/**` 目录由 harness 在 guest root 中预建；裸 guest 单独
   运行该链时需要先创建输出目录。
 
+## 第 6 轮计划（R8）：单会话 V1-V3 组合
+
+R7 证明了 guest make 能在源树里编译，V1 的 GitHub HTTPS clone 也单独通过，
+但两者还没有在同一个 guest root 里按 V1→V2→V3 顺序串起来。R8 的验收口径：
+
+1. 新建 `tools/wasm-v4/check-vps-session.mjs`：先构建/复用 guest 工具镜像，
+   再创建**一个** guest root，在其中完成
+   `git clone -> 校验 HEAD -> guest make check-wasm-core -> guest validator`；
+   全程不换 root、不重新拷贝树。
+2. clone 阶段允许显式 host spawn 桥（`hostExec` 仅 allow `git`），这是
+   §5 允许的 V1-V3 档位；编译阶段必须 `hostExec: { enabled: false }`，
+   native tool spawn log 为空。
+3. 默认用 `file://` 本地仓库保证离线复现；`--https` 必须能跑通真实
+   `https://github.com/c6lang/c6os.git`，记录 clone 的 HEAD。
+4. 产物必须是 guest make 在 guest 内新生成的 `build/wasm-core/c6os.wasm`，
+   guest validator 输出精确 `PASS: wasm-validate: c6os`，宿主 oracle 只做
+   实例化确认。
+5. 仍不宣称 uya-agent 已自己驱动这套命令：若没有 agent tool loop，报告
+   `agent-driven V3: not yet`，只把脚本化单会话标为 V1-V3 scripted。
+
+### R8 实跑结果（2026-，脚本化单会话，file://）
+
+```
+$ node tools/wasm-v4/check-vps-session.mjs
+PASS: V1 guest git clone via host spawn bridge (allow=["git"]),
+  HEAD=b7bf063598e1dc2cd4df50b1822d0a1c8ef061b0
+PASS: V2 guest make check-wasm-core in the cloned tree
+  (c6 x5, ll-link x5, merge x1, validate x1), 127639 byte c6os.wasm
+PASS: V3 guest validator + host oracle in the same guest root
+PASS: V1-V3 scripted single-session clone+build inside wasm-linux
+```
+
+- 只创建一个 guest root；V1 clone 的 HEAD 由 guest `git rev-parse` 解析并与
+  clone 的 `.git` 实际 HEAD 交叉校验；V2 的 `build/wasm-core/c6os.wasm`
+  必须是该次 guest make 新写入（mtime 与 127639 B 都检查），不能复用旧树。
+- V2 的 make stdout 证明 `/bin/c6.wasm` 5 次、guest ll-link 循环 5 次、
+  guest merge 1 次、guest validate 1 次；`native tool spawn log: ""`。
+- V3 在同一 root 重跑 guest validator 得到精确
+  `PASS: wasm-validate: c6os`，guest git 仍解析同一 HEAD；host oracle 只
+  实例化 guest 产物确认行为。
+- 报告明确 `agent-driven V3: not yet`：这是脚本化单会话，不是 uya-agent
+  自己发起的工具循环；V4 也未宣称。
+
+### R8 HTTPS 当前状态
+
+`git clone https://github.com/c6lang/c6os.git` 经显式 host spawn 桥单独
+实测 PASS（`check-bootstrap.mjs --https --v1-only`，HEAD
+`a2c50ac5…`）。但完整 `check-vps-session.mjs --https` 目前停在 V2：
+GitHub 远端 `main` 仍是 `a2c50ac5`，其 Makefile 还没有本地提交的
+`WASM_GUEST=1` 配方；本 worktree 领先远端 80 个提交。**在远端 main 更新
+前，不把 HTTPS 全链标为已达成**；离线 `file://` 单会话结果不受影响。
+
 ## 风险
 
 - wasm 单实例无真实 fork COW；线程需要 shared memory + futex + TLS 切换，

@@ -15,8 +15,7 @@
  * Guest process tree driven by this file:
  *
  *   /bin/make.wasm  check-wasm-core                 (GNU make 4.4.1, Asyncify)
- *     -> /bin/sh  -c 'mkdir -p build/wasm-core/...'(BusyBox ash, Asyncify)
- *     -> /bin/sh  -c '/bin/c6.wasm --emit-llvm ...'(per-TU .ll in build/wasm-core)
+ *     -> make execs /bin/c6.wasm directly per TU (fast path, no shell)
  *     -> /bin/sh  -c 'for f in ...; /bin/wasm-ll-link.wasm ...'
  *     -> /bin/wasm-merge.wasm  <5 .ll.wasm> -o build/wasm-core/c6os.wasm
  *     -> /bin/wasm-validate.wasm  build/wasm-core/c6os.wasm
@@ -670,9 +669,28 @@ function main() {
 	show('guest make check-wasm-core', makeOut);
 	note('guest make stdout tail:\n' + (makeOut.stdout || '').split('\n')
 		.filter(Boolean).slice(-16).join('\n'));
+	/* make's recipe echo shows the loop line once; the per-TU linker lines are
+	 * the evidence that every translation actually ran.  Keep them (and the
+	 * merger/validator PASS lines) in the log instead of hiding them in the
+	 * truncated stderr tail. */
+	const guestLog = `${makeOut.stdout || ''}\n${makeOut.stderr || ''}`;
+	let linkEvidence = 0;
+	for (const line of guestLog.split('\n')) {
+		if (/recorded in c6\.fptr|wasm-ll-link: .* -> .* \(.* bytes/.test(line)) {
+			linkEvidence++;
+			note(`guest log: ${line.trim()}`);
+		} else if (/^PASS: wasm-merge:|^PASS: wasm-validate: c6os$/.test(line) ||
+		           /wasm-merge: 5 modules ->/.test(line)) {
+			note(`guest log: ${line.trim()}`);
+		}
+	}
 	if (makeOut.status !== 0) {
 		const [stage, msg] = classifyFailure(root, makeOut);
 		fail(stage, msg);
+	}
+	if (linkEvidence < TUS.length) {
+		fail('ll-link', `guest linker log has only ${linkEvidence} per-TU result(s), ` +
+			`expected ${TUS.length}: ${JSON.stringify(guestLog.slice(-1200))}`);
 	}
 
 	/* ---- stage 5: prove every recipe stage really ran ------------------ */
