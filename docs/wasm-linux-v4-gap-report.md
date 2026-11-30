@@ -17,6 +17,9 @@
 | guest c6 真编译：`-c` → ELF64 ET_REL、`-ar` → archive | `node tools/wasm-c6-compat/check-c6-compile.mjs` | `PASS: wasm-c6 compiles C inside wasm-linux` |
 | guest c6 `--emit-llvm` 产出真实 LLVM IR（x86_64 / wasm32 triple） | `node tools/wasm-c6-compat/check-c6-ir.mjs` | `PASS: wasm-c6 emits genuine LLVM IR inside wasm-linux` |
 | guest IR→wasm 写出器：真实 `.ll` → 合法 wasm，`main()=42/12/4/8`（globals/i64/真实函数指针 `call_indirect`/ctor），`phi`/`ptrtoint`/`switch` 负例 rc=3 | `node tools/wasm-c6-compat/check-ll-link.mjs` | `PASS: guest LLVM IR -> wasm linker inside wasm-linux` |
+| 两个真实 c6os IR 模块（38.9 KB / 12.8 KB）在 guest 内翻译为合法 wasm（8.3 KB / 2.6 KB），导出函数与 IR oracle 一致，unsupported 计数 0 | `node tools/wasm-c6-compat/check-c6os-ir.mjs` | `PASS: real c6os LLVM IR translated inside wasm-linux` |
+| AF_INET UDP loopback：bind/端口冲突、双向 datagram、`sockaddr_in`、EAGAIN/ECONNREFUSED/EPIPE/EOF、ppoll 就绪 | `node tools/wasm-linux/check-inet.mjs` | `PASS: wasm-linux AF_INET check` |
+| coreutils 9.5 常用命令 `echo cat ls mkdir rm cp mv printf test` 在 guest VFS 中字节精确、退出码正确 | `tools/wasm-alpine-v4/build-subset.sh` | `PASS: coreutils 9.5 echo cat ls mkdir rm cp mv printf test build and run under linux-host.mjs` |
 | guest 结构验证器：接受 guest 产出 wasm，拒绝 bad magic/截断 LEB/function-code 计数不符等 7 类畸形输入 | `node tools/wasm-c6-compat/check-wasm-validate.mjs` | `PASS: guest-side wasm structural validator inside wasm-linux` |
 | coreutils echo/cat/ls、BusyBox ash、bash 5.2.26 有界重编 | `build-subset.sh`、`build-bash.sh` | 摘要校验、import 仅 `linux.*`；bash `-c` 输出正确但退出时有函数指针签名 trap（已文档化） |
 
@@ -33,18 +36,22 @@
   字节队列、ECHO/ICANON、60B termios、8B winsize、EOF/EPIPE、非 TTY `-ENOTTY`）；
   但 `/dev/pts` 节点、`ptsname`、控制终端、进程组、session leader、fg/bg
   作业控制仍未实现，不得称支持完整交互 shell。
-- **网络**：仅 AF_UNIX `socketpair`；AF_INET socket/bind/listen/connect、
-  DNS `getaddrinfo` 全缺，HTTPS clone 未验证。
+- **网络**：AF_UNIX `socketpair` 与 AF_INET UDP loopback 已真实实现（后者
+  支持 bind/端口冲突、双向 datagram、`sockaddr_in`、EAGAIN/ECONNREFUSED/
+  EPIPE/EOF、ppoll 就绪）；SOCK_STREAM/TCP、`sendmsg`/`recvmsg`、socket
+  options、AF_INET6、非 loopback 路由与 DNS `getaddrinfo` 仍缺，HTTPS
+  clone 未验证。
 - **动态加载**：musl wasm32 无动态加载器，`dlopen`/`dlsym` 不适用；全部静态链接。
 - **64 位指针 ABI**：guest 为 ILP32 wasm32；x86 ELF、c6c 64 位 syscall 参数截断
   不在支持范围。
 - **VFS/持久化**：guest `/` 是宿主目录的 chroot 式视图；无 inode/真实权限/
   块设备/配额。`statx` 故意 `-ENOSYS` 以保留 musl 回退。
 - **工具链闭环**：尚无 wasmized clang/LLD；guest IR→wasm 是受限原型，已覆盖
-  globals/i64/真实函数指针 `call_indirect`/ctor，但未覆盖全部 c6os IR
-  （向量、alias、intrinsic、间接调用的其他 IR 形态等）。guest 结构验证器
-  只做结构检查，不是完整 spec validator。完整 `make check-wasm-core` 在 guest
-  内未跑通，因此**目标尚未完成**。
+  globals/i64/真实函数指针 `call_indirect`/ctor/字符串池 globals/alias/
+  `llvm.memset`/后向分支，并已真实翻译两个 c6os TU（`wasm_core_main.ll`、
+  `tick.ll`）；其余 3 个 TU、多索引 GEP、aggregate load/store 等尚未逐项验收。
+  guest 结构验证器只做结构检查，不是完整 spec validator。完整
+  `make check-wasm-core` 在 guest 内未跑通，因此**目标尚未完成**。
 
 ## 3. 完成判据（不可降级）
 

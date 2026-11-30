@@ -209,6 +209,25 @@ socket/DNS、PTY/作业控制、dlopen、强制配额与块设备语义。没有
    关闭完整退出 0、产出 `build/wasm-core/c6os.wasm` 且经 guest 验证器
    消费，才可宣布目标完成；本轮之前一律保留 active goal。
 
+## 第 3 轮结果（R5）
+
+1. **真实 c6os IR 闭环探针已通过两个 TU**：`check-c6os-ir.mjs` 在 guest 内
+   把 `tests/wasm/wasm_core_main.ll`（38911 B）与 `kernel/tick.ll`（12832 B）
+   翻译为合法 wasm（8318 B / 2592 B），`WebAssembly.validate` 通过，且
+   `os_tick_hz()=100`、`t1=3`、`ms_to_ticks(1234)=124` 等与 IR oracle 一致；
+   两个 fixture 的 unsupported 计数均为 0。扩展覆盖了字符串池 globals、
+   alias、declared import、`llvm.memset`、常量 GEP-in-`ptrtoint`、后向分支
+   循环及 void return。剩余 3 个 c6os TU 尚未逐项验收，不得声称全核完成。
+2. **AF_INET loopback UDP 已真实实现**：`check-inet.mjs` 验证 bind/端口冲突、
+   双向 datagram、`sockaddr_in` 源/目的、EAGAIN/ECONNREFUSED/EPIPE/EOF、
+   `read`/`write` 与 ppoll 就绪；SOCK_STREAM/TCP、sendmsg/recvmsg、socket
+   options、AF_INET6、非 loopback 路由与 DNS 仍缺。
+3. **Alpine 常用程序扩展**：coreutils 9.5 已按 pin 增加 `mkdir`/`rm`/`cp`/
+   `mv`/`printf`/`test`，全部 guest VFS smoke 字节精确、退出码正确；bash
+   的非交互 stdout 正确但退出 trap 边界仍文档化，未改善。
+4. **验收边界不变**：`make check-wasm-core` 在 guest 内 `hostExec` 关闭完整
+   退出 0 才可宣布目标完成；本轮之前 goal 保持 active。
+
 ## 风险
 
 - wasm 单实例无真实 fork COW；线程需要 shared memory + futex + TLS 切换，
