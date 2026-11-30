@@ -126,9 +126,9 @@ socket/DNS、PTY/作业控制、dlopen、强制配额与块设备语义。没有
   `built\n`，rc=0）；失败配方 rc=2 且报 `Error 1`，未假成功。
 - `node tools/wasm-v4/check-v4.mjs` 以 `hostExec: disabled` 证明 guest 内
   `git rev-parse/init/update-ref/read-tree/checkout-index` + async make + sh
-  可跑通（HEAD `5a2c340…`，marker `v4-marker\n`）。默认 rc=2 并明确打印
-  `PARTIAL: V4 clone->make->check: clone stage blocked`；`--accept-partial`
-  才 rc=0。该 PARTIAL 已被后续修复取代。
+  可跑通。早期版本默认 rc=2 并打印
+  `PARTIAL: V4 clone->make->check: clone stage blocked`；该 PARTIAL 已被
+  Asyncify git + 真实 pipe2 修复取代，当前默认 rc=0。
 - `git clone file:///src /clone` 现已在 guest 内真实跑通：wasm-git 重链
   `forkshim.c` 并 Asyncify（`linux.fork`），宿主补 pipe2/真实管道 fd 与
   非 root 子进程 trap 时的同步回收；12011 个对象的 upload-pack 包真正经
@@ -162,8 +162,9 @@ socket/DNS、PTY/作业控制、dlopen、强制配额与块设备语义。没有
   （缺 `crt1.o`/`crti.o`，无 guest clang/LLD），因此**不声称**整链自举完成。
 - 全套回归：`check-fork`/`check-fs`/`check-busybox`/`check-make-recipe`/
   `check-git`/`check-bootstrap`/`check-v4`/`check-c6-compile`/`check-wasm-secrets`
-  均 PASS。未覆盖：真实信号投递、线程/futex、socket/DNS、PTY/作业控制、
-  dlopen、64 位指针、完整 Alpine 包集与 guest 内最终链接器。
+  均 PASS。此后又陆续补上 `check-socket`、`check-signal`、
+  `check-ll-link`（globals/i64），但尚未覆盖：线程/futex、AF_INET/DNS、
+  PTY/作业控制、dlopen、64 位指针、完整 Alpine 包集与 guest 内最终链接器。
 
 ## 后续缺口收敛（R2）
 
@@ -174,6 +175,39 @@ socket/DNS、PTY/作业控制、dlopen、强制配额与块设备语义。没有
    PTY 仍待按“真实 fd/真实投递”标准补齐，禁止假成功 stub。
 3. 编译器闭环：c6 在 guest 内可做预处理、`-c`、`-ar`；`--emit-llvm`
    与最终链接仍需验证/替代。没有 guest clang/LLD 前不得声称整链自举。
+
+## R2/R3 进行中记录
+
+- 已提交并验收：`check-socket.mjs`（AF_UNIX socketpair 真实双向 fd、EOF、
+  EPIPE、跨 fork 继承）、guest c6 `--emit-llvm` 真 IR、受限 IR→wasm 写出器
+  （guest 内解析真实 `.ll` 并写出合法 wasm，`main()=42`，`phi` 负例 rc=3）、
+  链接器可行性与 ABI 差距矩阵文档。
+- 已提交并验收：真实信号投递、PTY 核心（master/slave 双向字节队列、termios、
+  winsize、ECHO/ICANON、EOF/EPIPE、非 TTY `-ENOTTY`）、bash 5.2.26 有界非交互
+  构建、IR 写出器对 initialized globals/i64/真实函数指针 `call_indirect`/ctor
+  的覆盖（`main()=42/12/4/8`）、guest 内结构验证器（接受 guest 产出 wasm，
+  拒绝 bad magic/截断 LEB/function-code 计数不符等 7 类畸形输入；**明确只是
+  结构检查，不是完整 spec validator**）。
+- 尚未完成、不得提前宣布：`/dev/pts`/`ptsname`/控制终端/进程组/作业控制、
+  AF_INET/DNS、线程/futex、dlopen、64 位指针、完整 c6os IR 覆盖、wasmized
+  clang/LLD。完整 `make check-wasm-core` 在 guest 内仍未跑通。
+
+## 第 2 轮收敛计划（R4）
+
+1. **保持已验收链不回退**：`check-v4`/`check-fork`/`check-socket`/
+   `check-signal`/`check-make-recipe`/`check-c6-ir`/`check-ll-link`/
+   `check-git`/`check-bootstrap` 必须全绿，且 V4 仍 `hostExec=disabled`。
+2. **Alpine 程序覆盖**：完成 bash 5.2.37 的 wasm32-linux 重编与 guest
+   smoke；非交互式脚本/循环/变量/命令替换必须真跑，PTY 相关行为按缺口
+   标注，不能假成功。
+3. **ABI 缺口**：在真实 fd/真实投递标准下补 PTY/termios 核心 ioctl；
+   明确 `clone`/futex、AF_INET/DNS、dlopen、64 位指针仍不支持。
+4. **工具链闭环**：在 guest IR→wasm 写出器中补间接调用/ctor 覆盖；目标
+   是让一个更接近 c6os 的真实 IR 片段在 guest 内翻译为合法 wasm 并得到
+   与原生语义一致的结果，而不是硬编码返回值。
+5. **验收边界**：只有 `make check-wasm-core` 在 guest 内以 `hostExec`
+   关闭完整退出 0、产出 `build/wasm-core/c6os.wasm` 且经 guest 验证器
+   消费，才可宣布目标完成；本轮之前一律保留 active goal。
 
 ## 风险
 

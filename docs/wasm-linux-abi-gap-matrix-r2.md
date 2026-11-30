@@ -62,10 +62,10 @@
 
 | syscall (asm nr) | 状态 | 证据 | 后果 |
 |---|---|---|---|
-| `rt_sigaction`(134)/`rt_sigprocmask`(135) | stub(假成功) | H:1929-1931；C:159；wasm_syscall.c6:436-440 | 恒 0，**没有任何信号投递/屏蔽**；不得计入 supported |
-| `kill`(129)/`tkill`(130)/`tgkill`(131) | missing | H:1987-1989 | shell 作业控制、超时/终止语义失效 |
-| `sigaltstack`(132)、`rt_sigsuspend`(133)、`rt_sigpending`(136)、`rt_sigtimedwait`(137)、`rt_sigqueueinfo`(138) | missing | H:1987-1989 | musl 信号族整条链不可用 |
-| `signalfd4`(74)、`pidfd_send_signal`(424) | missing | H:1987-1989 | 事件循环无信号源 |
+| `rt_sigaction`(134)/`rt_sigprocmask`(135) | real（有界） | `check-signal.mjs`；`linux.sigaction` 专用 import | 真正保存 disposition/mask 并投递；仅 syscall 边界递送，ucontext 寄存器为零 |
+| `kill`(129)/`tkill`(130)/`tgkill`(131) | real（有界） | `check-signal.mjs`；构造真实 128B siginfo + 168B ucontext 并通过 wasm 间接表调用 handler | 自目标可真实投递/阻塞后补投；非自目标返 `-ESRCH`，stop 信号返 `-EINVAL` |
+| `sigaltstack`(132)、`rt_sigsuspend`(133)、`rt_sigpending`(136)、`rt_sigtimedwait`(137)、`rt_sigqueueinfo`(138) | missing | `linux-host.mjs` default -ENOSYS | musl 信号族其余分支仍不可用 |
+| `signalfd4`(74)、`pidfd_send_signal`(424) | missing | `linux-host.mjs` default -ENOSYS | 事件循环无信号源；无进程组/会话语义 |
 
 ### 1.5 时间
 
@@ -96,11 +96,12 @@
 
 | syscall (asm nr) | 状态 | 证据 | 后果 |
 |---|---|---|---|
-| `ioctl`(29) `TCGETS`(0x5401) | real（合成） | H:1319-1323、1292-1303、1241-1246 | 仅宿主 stdio 是 TTY 时返回默认 termios；不可配置 |
-| `ioctl` `TIOCGWINSZ`(0x5413) | real | H:1324-1328、1305-1312 | 读宿主终端行列，非真 PTY |
+| `ioctl`(29) `TCGETS`(0x5401) | real（有界） | `check-pty.mjs`；每 PTY 对独立 60B termios | 真 PTY slave 可读取/设置 termios；非 TTY fd 返回 `-ENOTTY` |
+| `ioctl` `TIOCGWINSZ`(0x5413) | real（有界） | `check-pty.mjs`；每 PTY 对独立 8B winsize | 读写真实 winsize；非 TTY stdio 不再伪造宿主行列 |
 | `ioctl` `FIONREAD`(0x541b) | real（有界） | H:1329-1337、1254-1278 | 只报可核算字节；未知 fd 报 0，不再恒 0 假成功 |
-| `TCSETS`/`TIOCSWINSZ`/`TIOCSCTTY` 等 | missing | H:1338-1339（default ENOTTY）；alpine-v4-design.md:88 | `tcsetattr`/`stty`/raw 模式无效 |
-| PTY、控制终端、作业控制 | n/a | abi-gaps.md:55-57；generic-design.md:104-108 | 无前台进程组/信号投递，交互程序只能 shim |
+| `TCSETS`/`TIOCSWINSZ` | real（有界） | `check-pty.mjs`；真 PTY 对字节队列 + termios/winsize 状态 | `tcsetattr`/`stty`/raw 模式在 PTY fd 上有效；`TIOCSCTTY` 仍缺 |
+| PTY 核心 | real（有界） | syscall 1001 真 master/slave fd；ECHO/ICANON、EOF/EPIPE、跨 fd 双向传输 | 无 `/dev/pts` 节点、`ptsname`、控制终端 |
+| 控制终端、作业控制（fg/bg、进程组、session leader） | missing | `check-pty.mjs` 未覆盖；`linux-host.mjs` 无前台进程组 | 交互 shell 的作业控制不得称支持 |
 
 ### 1.8 网络
 
@@ -117,14 +118,14 @@
 |---|---|---|---|
 | `dlopen`/`dlsym` | n/a | abi-gaps.md:53-57；generic-design.md:173-176 | musl wasm32 无动态加载器，只能静态链接 |
 | 64 位指针 ABI | n/a | guest-linker-feasibility.md:62-64、119-120 | wasm32 ILP32；c6c 的 64 位 syscall 参数被截断，x86 ELF 不在范围 |
-| guest wasm 链接器 | missing | guest-linker-feasibility.md:34-42、54-67、122-128 | 本地 0 个 wasmized clang/LLD；路线 (d) 未实施 |
+| guest wasm 链接器 | real（受限原型） | `tools/wasm-c6-compat/check-ll-link.mjs` | guest 内解析真 IR、写合法 wasm；已覆盖 globals/i64，间接调用/ctor 仍待补；不是 clang/LLD |
 | c6 `-c`/`-ar` | real（有界） | alpine-v4-design.md:159-162 | 真 ELF64 ET_REL/archive；`c6 file.c -o program` 仍失败 |
 
 ## 2. fake success 清单（一律不得计入 supported）
 
 | 项 | 位置 | 实情 |
 |---|---|---|
-| `rt_sigaction`(134)、`rt_sigprocmask`(135) | H:1929-1931；C:159；wasm_syscall.c6:436-440 | `return 0`，无 handler/mask 状态 |
+| ~~`rt_sigaction`(134)/`rt_sigprocmask`(135)~~ | 旧审计项，已移除 | 现为真实 disposition/mask 与 handler 投递（见 §1.4），不再是假成功 |
 | `umask`(166) | H:1934-1935 | 固定 `0o022`，宿主 umask 未改 |
 | `set_robust_list`(99)/`get_robust_list`(100) | H:1917-1919 | `return 0`，无 robust list |
 | `sched_yield`(124) | H:1920-1921 | `return 0`，不调度 |
@@ -142,8 +143,12 @@
   VFS `execve`（479-523）、`wait4`（407-449）、`pipe2`（762-855）、匿名 `mmap`（1725-1779）、
   **无 COW 的整内存进程快照**（364-391：`Buffer.from` 拷贝 + 恢复写回，父子各自独立内存，
   不共享写时复制页）。已由 check-fork.mjs / check-socket.mjs / check-make-recipe.mjs 覆盖。
-- **仍是缺口**：真实信号投递、futex/线程、AF_INET socket 与 DNS、PTY/termios/作业控制、
-  `dlopen`、64 位指针 ABI、guest wasm 链接器；`clone`/`fork` 无 COW，
+- **新近确认为 real（有界）**：`rt_sigaction`/`rt_sigprocmask`/`kill`/`tkill`/
+  `tgkill` 真实投递（`check-signal.mjs`，含阻塞后补投、fork 继承、SIG_DFL/SIG_IGN），
+  AF_UNIX `socketpair`（`check-socket.mjs`），guest IR→wasm 写出器的 globals/i64
+  （`check-ll-link.mjs`），bash 5.2.26 有界非交互执行（`build-bash.sh`）。
+- **仍是缺口**：futex/线程、AF_INET socket 与 DNS、PTY/termios/作业控制、
+  `dlopen`、64 位指针 ABI、完整 guest wasm 链接器；`clone`/`fork` 无 COW，
   `execve` 只能加载 wasm 镜像（alpine-v4-design.md:163-176）。
 - 旧文档 `implemented=27 stub=2` 是 **c6os 内核分支**统计；宿主表已扩到约 59 个
   dispatch 号（H:1841-1990），其中假成功不少于 8 处（§2）。写最终报告时按本矩阵口径。
