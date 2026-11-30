@@ -1,0 +1,44 @@
+# RTOS 中断/上下文地基重构工程（windowed-ABI）
+
+## 目标
+打通 c6LOS 的「硬件 TX-done → ppTask → rcGetSched 附着」链路，使 c6LOS
+**自身**完成 AUTH→ASSOC→GOT_IP→HTTPS。这是 294 轮攻坚收敛出的唯一根因
+修复，取代此前所有单变量实验。
+
+## 核心矛盾（294 轮证据，勿重复证伪）
+- 硬件 TX-done 事件**确实到达 ISR**（`macev=0x79e0` 含 bit7），
+  `wDev_ProcessFiq` 分派链完整（`→lmacPostTxComplete`）——中断层正常。
+- 断点：`__wrap_pp_post@wifi_glue.c:12033` 的 `if (data==0u) return 0;`
+  吞掉 ROM `lmacPostTxComplete` 发的 `pp_post(23, data=0)`，ppTask 的
+  index23 分发从不执行。
+- 放行实验（sub-58）：ISR 内放行 → 57×`rst:0xc`（非法上下文）；
+  任务上下文放行 → 硬件 qidx0 nibble=4（**TxError**）→ retry-fail →
+  `rcGetSched` NULL → `rcReachRetryLimit` 自旋。
+- **缺的是 IDF 那样的「ISR 安全入队 + ppTask 任务上下文消费」地基**。
+
+## 分解（阶段门，逐门验收）
+- **P0 逆向 IDF 地基**：对照 IDF v6.0.1 源码/ELF，精确还原 `pp_post` 的
+  ISR-safe 入队与 ppTask 唤醒机制、windowed 上下文切换、
+  `lmacProcessTxComplete` 的任务上下文调用条件。产物：IDF 机制对照表。
+- **P1 windowed 上下文地基**：实现 ISR 中安全的寄存器保存/恢复 + 消息
+  入队，不触发 57×`rst:0xc`。验收：放行 pp_post(23) 无复位。
+- **P2 pp_post 信号投递**：`pp_post(23,data=0)` 安全入队，ppTask 任务
+  上下文消费并调 `lmacProcessTxComplete`（非 NULL 自旋）。
+  验收：无 `sched is null`。
+- **P3 TxError 处理**：解决 qidx0 nibble=4，使 TxComplete 走 TxSuccess
+  → `rcGetSched` 附着合法 sched。验收：trc bit23 被清、`m f auth` 出现。
+- **P4 端到端**：AUTH→ASSOC→GOT_IP→HTTPS。
+
+## 验收标准
+- c6LOS 自身日志：`GOT_IP 192.168.68.120`、`[https] status=200`、
+  `<title>腾讯网</title>`（IDF 旁证不算）。
+- `rst:0xc=0`、无 `sched is null`、trc bit23 清、`m f auth` 出现。
+- 基线不破坏：`cone0=126 tx=9 apfound=1`、默认构建不受影响。
+
+## 风险与纪律
+- windowed 窗口溢出（历史 `excvaddr=0x1a4`）须严格遵循 §412/§1960 帧链写法。
+- 硬件 TxError 可能源于 PHY/时序，非纯软件可解——P3 若为硬件层须如实报告。
+- **保留已提交的 `S3_IC_SET_TRC`、`S3_VIF_NODE_FIX` 修复（门控，勿回退）**。
+- 仅 `/tmp/run-extra.sh` 烧 0x20000；绝不手改分区表/bootloader；
+  GDB 必 `monitor resume`+`detach`；每次只改一个变量。
+- 多周工程，可跨多个 goal 轮次；每阶段完成必须真板验证并由监督者提交。
