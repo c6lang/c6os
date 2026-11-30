@@ -15880,3 +15880,31 @@ GDB 基线：`our_tx_eb=0`、`instances0=0x3fcef308`、`inst0+18=1 +28=0x300`
 **目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
 根因进一步精确：eb+96 node 槽未正确设置致 RC 附着失败。这是库的真实
 TX-success 路径依赖，需在库发送链路上补齐 node 初始化（非单变量合成可达）。
+
+### §3108-§3113 第285轮 sub-47：trc/RC槽误判纠错 + ic_set_trc 零调用
+
+**纠错（此前 eb+96=node 是误判）**：`rcGetSched@0x4037fe20` 第一参数
+是 **RC/trc 结构指针**（`l32i a11,a2,96; s32i.n a11,a3,28`），
+`trc_onPPTxDone@0x40382bac` 显示 `trc=*(eb+44)`、读 `trc+96`。
+真实写入点 `trc_init@0x420245f0`（ic_init 调用）：trc+96=0x3fcbbbd7
+（rc11BSchedTbl+0x24）等；`rcUpdatePhyMode@0x42023908`（由
+`ic_set_trc@0x4201fbc8` 调用）按 PHY 速率写 trc+96=sched_tbl+rate*6。
+
+**关键发现**：监督者 grep 确认端口 C 代码里 `ic_set_trc` **零调用**
+——BSS 节点 RC 槽未初始化的直接解释！实测 AUTH 的 trc=*(eb+44)
+≈0x3fcd1a8c，其 +96=0（未初始化）；0xffffffff 是实例+28（错误对象
+当 trc 传的结果）。
+
+单变量实验：按 trc_init B 模式默认值写 *(eb+44)+96..112 → 每次发帧
+立即 rst:0xc×58（PC=0x4037a1e9，破坏库状态）；直接 rcGetSched(trc,
+instance) 同样复位；只把 instance+28 置合法 0x3fcbbbd7 不复位但 TX-done
+仍 `sched is null` 冻结——需正确 per-AC instance/trc 映射。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38、
+`cone0=126 tx=9 rst:c=0 scan1=17`、git 干净。
+
+### §3114 第285轮最终状态与下一方向
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+新方向（具体可实施）：在端口连接/BSS 初始化路径调用 `ic_set_trc`
+（或等价 `rcUpdatePhyMode`）让库的 trc/RC 槽按 PHY 速率正确初始化，
+而非手工合成 trc 字段。
