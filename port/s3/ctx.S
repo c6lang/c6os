@@ -1227,6 +1227,33 @@ port_task_yield_c0:
     S3_SPILL_ALL
     addi    a1, a1, -32
 #endif
+    /* ★★★★★ 本轮（`[task] 建后` 后彻底停住）**根因修法**：
+     * `S3_SPILL_ALL` 的 scratch 里正好包含 **a4 和 a11** ——
+     * 宏开头 `l32r a4,.Lwscratch`、结尾 `rsr a11,windowstart`。
+     * 原来这两个值在 spill **之前**算好（a4 = g_s3_cur[core]、
+     * a11 = 核下标），spill **之后**才用，于是：
+     *   1. `s32i a1,a4,64` 把本任务的 sp 写进了 `g_win_scratch+64`，
+     *      **没写回自己的 ctx**；
+     *   2. `mull a5,a11,a6` 拿 WINDOWSTART 当核号 ⇒ 索引进 g_sched 的
+     *      野下标，`l32i a1,a3,64` 读出 0，紧接着的 `l32i a7,a1,60`
+     *      访问地址 0x3c 触发异常 ⇒ `_vec_level1` 的坏 sp 闸门 `j .` 自旋。
+     * 真板现场（GDB halt，RTC 0x500018c0）：pc=0x4037a2e5、sp=0、
+     * a0=os_task_block_wait+…、epc1=0x40379a4a（正是 `l32i a7,a1,60`），
+     * 串口只打出一个 'b' 后彻底停止 —— 与"首次 yield 就死"完全吻合。
+     * 修法：spill 之后重新算核号（放 a12，与 port_task_switch 一致）
+     * 和本核的 g_s3_cur[core]；a4 为 0 时跳过保存、直接回调度器。 */
+    rsr     a5, prid
+    l32r    a3, .Lprid_base
+    l32i    a6, a3, 0
+    movi    a12, 0
+    beq     a5, a6, 0f
+    movi    a12, 1
+0:
+    l32r    a4, .Lg_cur
+    slli    a5, a12, 2
+    add     a4, a4, a5
+    l32i    a4, a4, 0
+    beqz    a4, 9f
     /* §372：**帧自描述** —— 偏移 76 存"恢复这个帧之后 sp 应该是多少"。
      *
      * 原来 RESTORE_FRAME 结尾写死 `addi a1, a1, 80`，而 §361 把中断帧改成了
@@ -1330,9 +1357,10 @@ port_task_yield_c0:
      * 它**依赖 yield 切回调度器**。yield 若原地恢复自己，阻塞就退化成忙等：
      * 真板现象是串口刷出上百个 'b'（`task.c6:343` 每阻塞一次打一个）
      * 然后同一个任务重新进 `s3_win_wifi_main`。 */
+9:
     l32r    a3, .Lg_sched
     movi    a6, 76
-    mull    a5, a11, a6
+    mull    a5, a12, a6
     add     a3, a3, a5
     l32i    a1, a3, 64
     mov     a4, a3
