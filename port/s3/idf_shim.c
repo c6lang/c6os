@@ -23,11 +23,12 @@ int  s3_ets_printf(const char *fmt, ...);
 void s3_win_puts(const char *s);
 static u32 g_trace_n;
 
-void s3_beacon(u32 slot, u32 val);
+/* windowed 单元 → call0 符号必须走 w2c 壳（见 port/s3/w2c.S） */
+void s3_w2c_beacon(u32 slot, u32 val);
 
 void s3_win_trace(const char *s)
 {
-    s3_beacon(3u, 0xC0000000u | (g_trace_n & 0xFFFFu));
+    s3_w2c_beacon(3u, 0xC0000000u | (g_trace_n & 0xFFFFu));
     if (g_trace_n < 40u) {
         g_trace_n = g_trace_n + 1u;
         s3_ets_printf("%s", s);

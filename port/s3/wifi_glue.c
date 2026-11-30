@@ -1528,7 +1528,7 @@ extern int  s3_w2c_event_destroy(void *e);
 extern int  s3_w2c_task_create(const char *name, void *entry, void *arg,
                                u32 prio, u32 stack);
 extern int  s3_w2c_task_delete(u32 id);
-extern void s3_w2c_task_delay(u32 ticks);
+extern int  s3_w2c_task_delay(u32 ticks);
 extern int  s3_w2c_task_suspend(u32 id);
 extern u32 g_next_task_windowed;
 extern u32 s3_w2c_slot_of_id(u32 id);
@@ -1536,6 +1536,23 @@ extern int  s3_w2c_task_resume(u32 id);
 extern void s3_w2c_task_yield(void);
 extern u64  s3_w2c_tick_get(void);
 extern u32  s3_w2c_tick_hz(void);
+/* §跨 ABI（2025 审计）：windowed 单元**不许**直调 call0 内核符号 ——
+ * windowed 的 call8 打到 call0 函数上，callee 用 `ret`(jx a0) 返回、不轮转
+ * 窗口也不恢复 CALLINC，真板现场是 InstrFetchProvicted @0x8037d1b5
+ * （= osi_task_create 里 callx8 的**带窗口标签**返回地址）。
+ * 下面这些入口在 port/s3/w2c.S 里的 W2C 壳（entry/callx0/retw）就是桥。 */
+extern u32  s3_w2c_task_total(void);
+extern u32  s3_w2c_task_probe(u32 id, u32 what);
+extern void s3_w2c_sched_tick(void);
+extern void s3_w2c_task_yield_force(void);
+extern void s3_w2c_tick_advance(u32 n);
+extern u32  s3_w2c_port_in_isr(void);
+extern void s3_w2c_port_task_yield(void);
+extern u32  s3_w2c_task_count(void);
+extern int  s3_w2c_task_set_prio(u32 id, u32 prio);
+extern void s3_w2c_tick_consume(void);
+extern u32  s3_w2c_ccount_now(void);
+extern void s3_w2c_port_putc(int ch);
 extern u32  s3_w2c_current_task(void);
 extern void *g_s3_cur[2];   /* port/s3/ctx.S 里的当前 ctx（按核下标） */
 
@@ -1650,14 +1667,14 @@ static void sem_trace(u32 op, u32 obj, u32 ticks, u32 r)
  * `port_idle` 若进了 `waiti` 而定时器中断已死，就再也醒不过来；
  * 这里在 `S3_IDLE_BUSY` 下用它打标记，串口上出现 'I' 就证明
  * CPU 确实是在空闲循环里（而不是卡在某个死循环）。 */
-extern void port_putc(int ch);
+extern void s3_w2c_port_putc(int ch);
 
 __attribute__((section(".flash.text")))
 void s3_idle_mark(void)
 {
     volatile u32 *hb = (volatile u32 *)0x50000F40u;
     hb[20] = hb[20] + 1u;
-    if (hb[20] <= 40u) { port_putc('I'); }
+    if (hb[20] <= 40u) { s3_w2c_port_putc('I'); }
 }
 
 /* §1692 有限超时的**软件轮询**实现（放 flash，IRAM 零成本）。 */
@@ -1665,14 +1682,14 @@ __attribute__((section(".flash.text")))
 int s3_sem_poll(void *ks, u32 n)
 {
     extern int s3_w2c_sem_pend(void *sem, u32 ticks);
-    extern void os_sched_tick(void);
-    extern void os_task_yield_force(void);
+    extern void s3_w2c_sched_tick(void);
+    extern void s3_w2c_task_yield_force(void);
     u32 k = 0u;
 
     while (k <= n) {
         if (s3_w2c_sem_pend(ks, 0u) == 0) { return 1; }
-        os_sched_tick();            /* 推进内核时间（已证有效） */
-        os_task_yield_force();      /* 让出，给 ppTask/其它任务机会 */
+        s3_w2c_sched_tick();            /* 推进内核时间（已证有效） */
+        s3_w2c_task_yield_force();      /* 让出，给 ppTask/其它任务机会 */
         k = k + 1u;
     }
     return 0;
@@ -2163,20 +2180,20 @@ void s3_timer_dispatch_guarded(void)
         static u32 n = 0u;
         n = n + 1u;
         if ((n & 63u) == 0u) {
-            extern u32 port_in_isr(void);
-            extern void os_task_yield_force(void);
-            if (port_in_isr() == 0u) { os_task_yield_force(); }
+            extern u32 s3_w2c_port_in_isr(void);
+            extern void s3_w2c_task_yield_force(void);
+            if (s3_w2c_port_in_isr() == 0u) { s3_w2c_task_yield_force(); }
         }
 #ifdef S3_OSI_ISR_SAFE
         /* P1：在**任务上下文**消费 ISR 槽48 留下的 yield-pending。
          * 放在已有的、已验证不会踩坏 a1 的让出点，不增加 IRAM 占用。 */
         {
-            extern u32 port_in_isr(void);
-            extern void os_task_yield_force(void);
+            extern u32 s3_w2c_port_in_isr(void);
+            extern void s3_w2c_task_yield_force(void);
             extern volatile u32 g_s3_osi_yield_pending;
-            if (g_s3_osi_yield_pending != 0u && port_in_isr() == 0u) {
+            if (g_s3_osi_yield_pending != 0u && s3_w2c_port_in_isr() == 0u) {
                 g_s3_osi_yield_pending = 0u;
-                os_task_yield_force();
+                s3_w2c_task_yield_force();
             }
         }
 #endif
@@ -2219,13 +2236,13 @@ void s3_delay_advance(u32 ticks)
     }
 #endif
 
-    extern void s3_tick_consume(void);
-    extern void os_task_yield_force(void);
+    extern void s3_w2c_tick_consume(void);
+    extern void s3_w2c_task_yield_force(void);
     u32 n = 0u;
 #ifdef S3_ADVANCE_YIELD_EACH
     while (n < ticks) {
-        s3_tick_consume();
-        os_task_yield_force();
+        s3_w2c_tick_consume();
+        s3_w2c_task_yield_force();
         n = n + 1u;
     }
 #else
@@ -2243,7 +2260,7 @@ void s3_delay_advance(u32 ticks)
         c[15] = 1u;
         while (n < ticks) {
             c[15] = 20u + (n & 0x3Fu);
-            s3_tick_consume();
+            s3_w2c_tick_consume();
             n = n + 1u;
         }
         c[15] = 99u;
@@ -2252,7 +2269,7 @@ void s3_delay_advance(u32 ticks)
         /* §1786 **在 flash 侧走标准阻塞路径 1 tick**：让 ppTask 有机会跑，
          * 又不需要在 IRAM 里加代码（历史上从 flash 助手 yield 会踩坏返回地址，
          * 但"阻塞 + 由 tick 唤醒"是另一条已被验证可用的路径）。 */
-        { extern int os_task_delay(u32 ticks); (void)os_task_delay(1u); }
+        { extern int s3_w2c_task_delay(u32 ticks); (void)s3_w2c_task_delay(1u); }
 #elif defined(S3_ADVANCE_NOYIELD)
         /* §§1701 ★★★★★ **不让出**。
          * 真板铁证（跨复位 RTC 标记）：
@@ -2265,7 +2282,7 @@ void s3_delay_advance(u32 ticks)
          *   配合 `S3_NO_PPTASK`（库任务根本不创建），时间推进完全由
          *   我们自己的循环驱动，不依赖任何切换。 */
 #else
-        os_task_yield_force();
+        s3_w2c_task_yield_force();
         c[16] = 2u;
 #endif
         return;
@@ -2279,13 +2296,13 @@ void s3_delay_advance(u32 ticks)
 __attribute__((section(".flash.text")))
 void s3_real_wait_ms(u32 ms)
 {
-    extern u32 s3_ccount_now(void);
+    extern u32 s3_w2c_ccount_now(void);
     extern void s3_wifi_isr_poll(void);
-    u32 t0 = s3_ccount_now();
+    u32 t0 = s3_w2c_ccount_now();
     u32 tp = t0;
     u32 span = 240000u * ms;
     for (;;) {
-        u32 t = s3_ccount_now();
+        u32 t = s3_w2c_ccount_now();
         if ((t - t0) >= span) { break; }
         if ((t - tp) >= 240000u) {
             tp = t;
@@ -2317,7 +2334,7 @@ void s3_real_wait_ms(u32 ms)
              * 这里在忙等的 1ms 节点上补一次，等价于"让空闲任务有机会跑"，
              * 且全部发生在任务上下文（`EXCM=0`），不会触发
              * `entry` 非法指令那一族问题。 */
-            { extern void s3_tick_consume(void); s3_tick_consume(); }
+            { extern void s3_w2c_tick_consume(void); s3_w2c_tick_consume(); }
         }
     }
 }
@@ -2327,7 +2344,7 @@ __attribute__((section(".flash.text")))
 void s3_recv_yield(void)
 {
     extern void os_task_yield(void);
-    extern void os_task_yield_force(void);
+    extern void s3_w2c_task_yield_force(void);
     static u32 s_cnt = 0u;
     s_cnt = s_cnt + 1u;
     {   /* §§1471 真板取证：+4=recv_yield 调用次数，+5=强制让出次数 */
@@ -2342,7 +2359,7 @@ void s3_recv_yield(void)
      * 换成 `os_task_delay(1)`：它会**真把当前任务阻塞掉**，
      * 强制切换到 ppTask（1970里 recv 跑了 1860 万次，
      * 每 8192 次阻塞 1 tick 对吞吐量影响很小）。 */
-    if ((s_cnt & 255u) == 0u) { os_task_yield_force(); }
+    if ((s_cnt & 255u) == 0u) { s3_w2c_task_yield_force(); }
 }
 
 /* §§1480 干净取证：**到底有没有真正取到消息**。
@@ -2443,10 +2460,10 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
      * ⇒ tick 永远无人消费 ⇒ 初始化任务的 `os_task_delay(1)` 永不到期。
      * 真板现场：`[delay] ticks=1 t=1` → `[give] ...` 之后再无进展。 */
     {
-        extern void s3_tick_consume(void);
+        extern void s3_w2c_tick_consume(void);
         extern void os_task_yield(void);
         static u32 s_rn = 0u;
-        s3_tick_consume();
+        s3_w2c_tick_consume();
         /* §§1121：周期性让出。ppTask 手上有消息时会在 recv 里一直转，
          * 无抢占内核下初始化任务即使已被唤醒也拿不到 CPU。
          * 注意：这里直接调 windowed 的 `os_task_yield()`（普通 call8），
@@ -2901,11 +2918,11 @@ __attribute__((section(".flash.text")))
 int s3_recv_retry(void *kq, void *item, u32 ticks)
 {
     extern int s3_w2c_queue_get(void *q, void *item, u32 ticks);
-    extern int os_task_delay(u32 ticks);
+    extern int s3_w2c_task_delay(u32 ticks);
     u32 n = 0u;
     int r;
     for (;;) {
-        os_task_delay(1);
+        s3_w2c_task_delay(1);
         r = s3_w2c_queue_get(kq, item, ticks);
         if (r == 0) { return 0; }
         n = n + 1u;
@@ -2918,14 +2935,14 @@ __attribute__((section(".flash.text")))
 void *s3_recv_fix_qh(void *qh)
 {
     extern u32 s3_w2c_current_task(void);
-    extern int os_task_delay(u32 ticks);
+    extern int s3_w2c_task_delay(u32 ticks);
     u32 n = 0u;
     (void)qh;
     for (;;) {
         void *xq = *(void **)0x3fcef904u;
         if (xq != 0 && (u32)xq >= 0x3f000000u) { return xq; }
         if (s3_w2c_current_task() != 2u) { return 0; }   /* 非 ppTask 不阻塞 */
-        os_task_delay(1);
+        s3_w2c_task_delay(1);
         n = n + 1u;
         if (n > 200000u) { return 0; }
     }
@@ -3139,10 +3156,10 @@ static int osi_task_create(void *fn, const char *name, u32 stack, void *arg,
 __attribute__((section(".flash.text"), noinline))
 void s3_task_postdiag(int id)
 {
-    extern u32 os_task_probe(u32, u32);
-    extern u32 os_task_total(void);
+    extern u32 s3_w2c_task_probe(u32, u32);
+    extern u32 s3_w2c_task_total(void);
     s3_ets_printf("[task] 建后 id=%d st=%u tot=%u\n",
-                  id, (unsigned)os_task_probe((u32)id, 0u), (unsigned)os_task_total());
+                  id, (unsigned)s3_w2c_task_probe((u32)id, 0u), (unsigned)s3_w2c_task_total());
 }
 
 static void osi_task_delete(void *h) { (void)s3_w2c_task_delete((u32)h); }
@@ -5516,8 +5533,8 @@ static void osi_wifi_int_restore(u32 state)
 #ifdef S3_OSI_ISR_INISR
 static int osi_is_from_isr(void)
 {
-    extern u32 port_in_isr(void);
-    return (int)port_in_isr();
+    extern u32 s3_w2c_port_in_isr(void);
+    return (int)s3_w2c_port_in_isr();
 }
 #else
 static int osi_is_from_isr(void) { return 0; }
@@ -5699,15 +5716,15 @@ static void osi_timer_arm_us(void *t, u32 us, int repeat)
 __attribute__((section(".flash.text")))
 void s3_tick_sync(void)
 {
-    extern u32 s3_ccount_now(void);
-    extern void os_tick_advance(u32 n);
+    extern u32 s3_w2c_ccount_now(void);
+    extern void s3_w2c_tick_advance(u32 n);
     static u32 s_last_cc = 0u;
-    u32 cc = s3_ccount_now();
+    u32 cc = s3_w2c_ccount_now();
     if (s_last_cc != 0u) {
         u32 d = cc - s_last_cc;
         u32 n = d / (240000u * 10u);            /* 1 tick = 10ms */
         if (n > 200u) { n = 200u; }             /* 单次最多补 2 秒 */
-        if (n != 0u) { os_tick_advance(n); }
+        if (n != 0u) { s3_w2c_tick_advance(n); }
     }
     s_last_cc = cc;
 }
@@ -7017,11 +7034,11 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
          *
          * 这里直接按库请求的规格补建一个：入口 = ppTask、栈 = 16384、prio = 2。 */
         {
-            extern int os_task_create(const char *, void (*)(void *), void *, unsigned, int);
+            /* 走文件头的 windowed→call0 桥（s3_w2c_task_create） */
             extern volatile u32 g_s3_pptask_entry;
             static int s_pp_created = 0;
             if (s_pp_created == 0 && g_s3_pptask_entry != 0u) {
-                int r = os_task_create("ppT", (void (*)(void *))0x40382348u, 0, 8192u, 2);
+                int r = s3_w2c_task_create("ppT", (void *)0x40382348u, 0u, 8192u, 2u);
                 s_pp_created = 1;
                 s3_ets_printf("[ppt] create=%d entry=%x\n", r, (unsigned)g_s3_pptask_entry);
             }
@@ -7380,7 +7397,7 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
     /* §1725 浅层阻塞实验：让 ppTask 在**还没进深层扫描链**时拿到 CPU，
      * 把 start 消息处理掉（MAC 启动只在 wifi_start_process 里发生）。
      * 若这里能活，就证明"切换本身可用、深浅是关键"。 */
-    { extern int os_task_delay(u32 ticks); os_task_delay(2u);
+    { extern int s3_w2c_task_delay(u32 ticks); s3_w2c_task_delay(2u);
       s3_ets_printf("[sleep] ok\n"); }
 #endif
 #ifdef S3_DEPTH_TEST
@@ -7518,12 +7535,12 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
          * 判据用库自己的管理帧计数 g_s3_mgmt_diag[1] 的 bit1(=ASSOC)，
          * 这是唯一被验证有效的插桩（33 个调用点）。 */
         {
-            extern int os_task_delay(u32 ticks);
+            extern int s3_w2c_task_delay(u32 ticks);
             extern volatile unsigned int g_s3_mgmt_diag[4];
             extern volatile u32 g_s3_conn_yield;
             u32 yk;
             for (yk = 0u; yk < 100u; yk++) {
-                os_task_delay(5u);
+                s3_w2c_task_delay(5u);
                 g_s3_conn_yield = g_s3_conn_yield + 1u;
                 if ((g_s3_mgmt_diag[1] & 2u) != 0u) { break; }
             }
@@ -7586,12 +7603,12 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
          * 所以让出可能让库把关联走完。判据用库自己的
          * `g_s3_mgmt_diag[1]` bit1(=ASSOC) —— 唯一验证有效的插桩。 */
         {
-            extern int os_task_delay(u32 ticks);
+            extern int s3_w2c_task_delay(u32 ticks);
             extern volatile unsigned int g_s3_mgmt_diag[4];
             extern volatile u32 g_s3_conn_yield;
             u32 yk;
             for (yk = 0u; yk < 100u; yk++) {
-                os_task_delay(5u);
+                s3_w2c_task_delay(5u);
                 g_s3_conn_yield = g_s3_conn_yield + 1u;
                 if ((g_s3_mgmt_diag[1] & 2u) != 0u) { break; }
             }
@@ -7678,12 +7695,12 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
         cnx_connect_next_ap();
 #ifdef S3_CONNECT_YIELD
         {
-            extern int os_task_delay(u32 ticks);
+            extern int s3_w2c_task_delay(u32 ticks);
             extern volatile unsigned int g_s3_mgmt_diag[4];
             extern volatile u32 g_s3_conn_yield;
             u32 yk;
             for (yk = 0u; yk < 100u; yk++) {
-                os_task_delay(5u);
+                s3_w2c_task_delay(5u);
                 g_s3_conn_yield = g_s3_conn_yield + 1u;
                 if ((g_s3_mgmt_diag[1] & 2u) != 0u) { break; }
             }
@@ -7817,11 +7834,11 @@ __attribute__((section(".flash.text")))
 __attribute__((section(".flash.text"), noinline))
 void s3_scan_yield(void)
 {
-    extern int os_task_delay(u32 ticks);
+    extern int s3_w2c_task_delay(u32 ticks);
     extern volatile u32 g_s3_yield_n;
     u32 yk;
     for (yk = 0u; yk < 20u; yk++) {
-        os_task_delay(5u);
+        s3_w2c_task_delay(5u);
         g_s3_yield_n = g_s3_yield_n + 1u;
     }
 }
@@ -7873,11 +7890,11 @@ void s3_scan_param_fix(void)
 __attribute__((section(".flash.text"), noinline))
 u32 s3_scan_poll(void)
 {
-    extern int os_task_delay(u32 ticks);
+    extern int s3_w2c_task_delay(u32 ticks);
     extern unsigned short scannum;
     u32 k;
     for (k = 0u; k < 60u; k++) {
-        os_task_delay(5u);
+        s3_w2c_task_delay(5u);
         if (scannum > 1u) { return k + 1u; }
     }
     return 100u + scannum;   /* 没等到：100 + 最后的 scannum */
@@ -8243,7 +8260,7 @@ __attribute__((section(".flash.text")))
 static int s3_ring_match(u32 want_ch, const char *needle, u32 slot)
 {
     extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
-    extern u32 s3_ccount_now(void);
+    extern u32 s3_w2c_ccount_now(void);
     extern void s3_wifi_isr_poll(void);
     extern volatile u32 g_s3_diag[];
     volatile u32 *dg = (volatile u32 *)&g_s3_diag[12];   /* S3_AP_DUMP 关时这些槽空闲 */
@@ -8252,10 +8269,10 @@ static int s3_ring_match(u32 want_ch, const char *needle, u32 slot)
 
     (void)__real_set_channel_rfpll_freq(want_ch);
     {
-        u32 t0 = s3_ccount_now();
+        u32 t0 = s3_w2c_ccount_now();
         u32 tp = t0;
         for (;;) {
-            u32 t = s3_ccount_now();
+            u32 t = s3_w2c_ccount_now();
             if ((t - t0) >= (240000u * 80u)) { break; }
             if ((t - tp) >= (240000u * 2u)) { tp = t; s3_wifi_isr_poll(); }
         }
@@ -8957,7 +8974,7 @@ int s3_wifi_wait_connected(int ms)
          * ⇒ auth/assoc FSM 一步都走不动（真板 `recv=1` 恒不变、`tx` 停在 4）。
          * `os_task_yield_force()` 没用（同级/低优先级不会被切）。
          * 这里每轮**阻塞 1 个 tick**，调度器就会去跑 ppTask。 */
-        { extern int os_task_delay(u32 ticks); (void)os_task_delay(1u); }
+        { extern int s3_w2c_task_delay(u32 ticks); (void)s3_w2c_task_delay(1u); }
 #else
         { extern void s3_real_wait_ms(u32 ms); s3_real_wait_ms(10u); }
 #endif
@@ -8974,9 +8991,9 @@ int s3_wifi_wait_connected(int ms)
          * `s3_timer_dispatch_guarded()` 之前挂在 recv 里，但这条流程
          * **根本不经过 recv**（真板：`0x50000F40` 全 0）。 */
         {
-            extern void os_task_yield_force(void);
+            extern void s3_w2c_task_yield_force(void);
             { volatile u32 *c = (volatile u32 *)0x50000F40u; c[7] = c[7] + 1u; }
-            os_task_yield_force();
+            s3_w2c_task_yield_force();
         }
 #endif
         waited = waited + 10;
@@ -9574,13 +9591,13 @@ void s3_timer_sweep(void)
      * ppTask（真板实测：任务 wait_kind=6/wait_obj=队列 却找不到）。
      * 这里在任务上下文里，只用"队列有积压就按 id 强制 resume"这一个手段兜底。 */
     {
-        extern int os_task_resume(u32);
+        extern int s3_w2c_task_resume(u32);
         extern volatile u32 g_s3_diag[];
         u32 q_ = *(volatile u32 *)(void *)0x3fcef904u;
         if (q_ >= 0x3f000000u && q_ < 0x40000000u) {
             if (*(volatile u32 *)(void *)(q_ + 28u) != 0u) {
                 g_s3_diag[17] = g_s3_diag[17] + 1u;
-                (void)os_task_resume(2u);
+                (void)s3_w2c_task_resume(2u);
             }
         }
         /* §2366 ★★★★★ 真板实测：ppTask 唯一一次 recv 成功后就变成 READY
@@ -9603,8 +9620,8 @@ void s3_timer_sweep(void)
            * PLCP 区始终为空、MAC 事件永不含 TX 完成位、
            * 100 轮内 0 个 probe response。改成每 8 次让出一次。 */
           if ((g_s3_pp_pump_n & 7u) == 0u) {
-              extern void port_task_yield(void);
-              port_task_yield();
+              extern void s3_w2c_port_task_yield(void);
+              s3_w2c_port_task_yield();
           } }
     }
     extern void ieee80211_timer_do_process(void *msg);
@@ -10374,8 +10391,8 @@ void s3_timer_sweep(void)
      * 所以改成：扫描基本结束（扫掠计数过半）之后，每轮阻塞 1 tick，
      * 给 ppTask 一个被调度的机会，而不干扰扫描本身。 */
     if (g_s3_diag[32] > 8u) {
-        extern int os_task_delay(u32 ticks);
-        (void)os_task_delay(1u);
+        extern int s3_w2c_task_delay(u32 ticks);
+        (void)s3_w2c_task_delay(1u);
     }
 #endif
 #ifdef S3_DMA_EN_CLR
@@ -10897,9 +10914,9 @@ void s3_timer_sweep(void)
           s3_ets_printf("[tk] tick=%u\n", (u32)g_c6os_ticks); }
         /* §1502 ★ tcpip 创建成功却从没跑过 —— 把每个任务的状态字
          * （kernel/task.c6 的 +0x2C = {prio, base, state, core}）打出来。 */
-        { extern unsigned char g_tasks[]; extern u32 os_task_count(void);
+        { extern unsigned char g_tasks[]; extern u32 s3_w2c_task_count(void);
           unsigned int k;
-          s3_ets_printf("[tks] n=%u", os_task_count());
+          s3_ets_printf("[tks] n=%u", s3_w2c_task_count());
           for (k = 0u; k < 6u; k++) {
               u32 *tp = (u32 *)(void *)(g_tasks + k * 0x70u);
               s3_ets_printf(" %x", tp[0x2Cu / 4u]);
@@ -10927,10 +10944,10 @@ void s3_timer_sweep(void)
      * 那个循环每轮都调 `s3_timer_sweep()`，而**本函数在 flash 里**
      * ⇒ 在这里让出是**零 IRAM 成本**。 */
     {
-        extern void os_task_yield_force(void);
+        extern void s3_w2c_task_yield_force(void);
         volatile u32 *c = (volatile u32 *)0x50000F40u;
         c[6] = c[6] + 1u;
-        os_task_yield_force();
+        s3_w2c_task_yield_force();
     }
 #endif
 }
@@ -10973,7 +10990,7 @@ void s3_scan_iter(u32 i)
      * 一退出循环立刻变 1，因为这时才轮到驱动任务跑）。
      * `os_task_delay()` 会把当前任务真正阻塞掉，调度器切到
      * WiFi 驱动任务，扫描才真正往前走。 */
-    { extern int os_task_delay(u32 ticks); (void)os_task_delay(5u); }
+    { extern int s3_w2c_task_delay(u32 ticks); (void)s3_w2c_task_delay(5u); }
 
 /* §1891 ★★★★ **扫描期间也要 drain 定时器消息。**
      * 库的扫描进度（dwell / scan-timeout）全靠 `pp_post(7, msg)` 的定时器消息
@@ -11016,7 +11033,7 @@ void s3_scan_iter(u32 i)
      * 这里直接调内核的 `os_sched_tick()` 推进时间（它只维护 tick/超时表、
      * 不做上下文切换，在任务上下文调用是安全的——`s3_tick_consume()`
      * 自己也是这么做的）。每轮推进 10 tick = 100ms，匹配扫描驻留定时器。 */
-    { extern void os_sched_tick(void); u32 kk; for (kk = 0u; kk < 10u; kk++) { os_sched_tick(); } }
+    { extern void s3_w2c_sched_tick(void); u32 kk; for (kk = 0u; kk < 10u; kk++) { s3_w2c_sched_tick(); } }
 #ifdef S3_PP_RX_DIRECT
     /* §1784 ★★★★★ **在我们自己的上下文里处理 RX 队列。**
      * 收帧链已经通了（§1783：`ev=1004020` 每轮都有、`g_s3_diag[24]=3611`），
@@ -11361,12 +11378,12 @@ void s3_scan_iter(u32 i)
      * 这里把两者合起来：每轮先 `s3_tick_consume()` 推进超时表，
      * 再 `os_task_yield()`（不阻塞）让 ppTask 有机会跑。 */
     {
-        extern void s3_tick_consume(void);
+        extern void s3_w2c_tick_consume(void);
         extern void os_task_yield(void);
         u32 k;
         for (k = 0u; k < 12u; k++) {
             u32 z = 0u;
-            s3_tick_consume();
+            s3_w2c_tick_consume();
             os_task_yield();
             while (z < 60000u) { z = z + 1u; }
         }
@@ -11377,7 +11394,7 @@ void s3_scan_iter(u32 i)
      * "延迟本身卡住" 还是 "延迟之后的代码卡住"。 */
     { u32 k = 0u;
       while (k < 20000u) { k = k + 1u; }
-      { extern void os_task_yield_force(void); os_task_yield_force(); } }
+      { extern void s3_w2c_task_yield_force(void); s3_w2c_task_yield_force(); } }
 #else
     /* §1500：原来推 100 tick（=1 秒虚拟时间）**瞬跳**，
      * 而射频收发是真实时间：定时器/扫描超时在 probe 还没真发出去时
@@ -11404,13 +11421,13 @@ void s3_scan_iter(u32 i)
          * MAC 事件泵（`s3_wifi_isr_poll`，见 §1760）。
          * 全部在 flash 里，IRAM 零成本。 */
         {
-            extern u32 s3_ccount_now(void);
+            extern u32 s3_w2c_ccount_now(void);
             extern void s3_wifi_isr_poll(void);
-            u32 t0 = s3_ccount_now();
+            u32 t0 = s3_w2c_ccount_now();
             u32 tp = t0;
             u32 span = 240000u * 60u;     /* 60ms（240MHz = 240000 周期/ms） */
             for (;;) {
-                u32 t = s3_ccount_now();
+                u32 t = s3_w2c_ccount_now();
                 if ((t - t0) >= span) { break; }
                 if ((t - tp) >= 240000u) {    /* 每 1ms 泵一次 */
                     tp = t;
@@ -11445,8 +11462,8 @@ void s3_scan_iter(u32 i)
      * 链有效才真阻塞 —— 让出从此不可能把板子搞死。 */
     {
         extern int s3_chain_valid(void);
-        extern int os_task_delay(u32 ticks);
-        if (s3_chain_valid() != 0) { (void)os_task_delay(1u); }
+        extern int s3_w2c_task_delay(u32 ticks);
+        if (s3_chain_valid() != 0) { (void)s3_w2c_task_delay(1u); }
     }
 #endif
     c[13] = 5u;
@@ -11702,8 +11719,8 @@ int __wrap_pp_create_task(void)
     {
         unsigned h = *(volatile u32 *)(void *)pp_task_hdl;
         if (h != 0u && h < 32u) {
-            extern int os_task_set_prio(u32 id, u32 prio);
-            int pr = os_task_set_prio((u32)h, 2u);
+            extern int s3_w2c_task_set_prio(u32 id, u32 prio);
+            int pr = s3_w2c_task_set_prio((u32)h, 2u);
             (void)pr;   /* §1890 省 IRAM：boost 结果打印已删 */
         }
     }
@@ -12076,13 +12093,13 @@ void s3_pump_events(void)
     v = n & 7u;
     if (v == 0u) {
         extern void s3_wifi_isr_dispatch(void);
-        extern u32 port_in_isr(void);
-        if (port_in_isr() == 0u) { s3_wifi_isr_dispatch(); }
+        extern u32 s3_w2c_port_in_isr(void);
+        if (s3_w2c_port_in_isr() == 0u) { s3_wifi_isr_dispatch(); }
     }
     if ((n & 63u) == 0u) {
-        extern void os_task_yield_force(void);
-        extern u32 port_in_isr(void);
-        if (port_in_isr() == 0u) { os_task_yield_force(); }
+        extern void s3_w2c_task_yield_force(void);
+        extern u32 s3_w2c_port_in_isr(void);
+        if (s3_w2c_port_in_isr() == 0u) { s3_w2c_task_yield_force(); }
     }
 }
 #endif

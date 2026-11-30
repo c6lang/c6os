@@ -562,6 +562,25 @@ s3_w2c_sp_probe:
     W2C s3_w2c_current_task,   os_task_current_slot
     W2C s3_w2c_slot_of_id,     os_task_slot_of_id
 
+/* ---- §跨 ABI 审计补的壳（2025）---------------------------------------------
+ * 审计发现 wifi_glue.c / idf_shim.c 里还有一批"windowed 单元直调 call0 内核
+ * 符号"的点（真板第一条就死在 s3_task_postdiag → os_task_probe：call0 的
+ * `ret` 不轮转窗口/CALLINC，返回地址上的窗口标签被当成代码地址 ⇒
+ * InstrFetchProhibited @0x8037d1b5）。这些目标全部有现成的 W2C 壳模式，
+ * 这里按同一机制补齐，**不引入新机制**。 */
+    W2C s3_w2c_task_total,     os_task_total
+    W2C s3_w2c_sched_tick,     os_sched_tick
+    W2C s3_w2c_task_yield_force, os_task_yield_force
+    W2C s3_w2c_tick_advance,   os_tick_advance
+    W2C s3_w2c_port_in_isr,    port_in_isr
+    W2C s3_w2c_port_task_yield, port_task_yield
+    W2C s3_w2c_task_count,     os_task_count
+    W2C s3_w2c_task_set_prio,  os_task_set_prio
+    W2C s3_w2c_tick_consume,   s3_tick_consume
+    W2C s3_w2c_ccount_now,     s3_ccount_now
+    W2C s3_w2c_port_putc,      port_putc
+    W2C s3_w2c_beacon,         s3_beacon
+
 
 /* 在 osi_queue_recv 入口处记录 **库** 的返回地址（windowed 的 call8 值），
  * 用来定位到底是库里的哪个函数在收队列。
