@@ -98,7 +98,42 @@ make wasm-pages
 GitHub Pages 只做静态托管：**页面可以放在 Pages，relay 必须单独部署**（见下节）。
 推荐用独立的 `gh-pages` 分支部署，避免把 17 MB 构建产物混进主分支历史。
 
-### 方式 A：gh-pages 分支（推荐）
+### 方式 A：push `main` 自动部署（推荐）
+
+`.github/workflows/pages.yml` 在每次 push 到 `main`（也支持 Actions 页面
+`Run workflow` 手动触发）时自动构建并发布：
+
+1. checkout `main`，从**已发布的 `gh-pages` 分支**取出
+   `wasm/c6os.wasm` 和 `wasm/uya-agent.wasm`（这两个二进制不在 main，
+   17 MB 的 agent 需要 Uya 编译器，CI 不重建）；
+2. 运行 `node tools/wasm-browser/build-pages.mjs --root web/dist`；
+3. 把 `web/dist` 推到 `gh-pages` 分支；如果内容没有变化，日志打印
+   `no page changes` 且不产生空提交。
+
+工作流内置的公开默认值（与线上页面一致，可在一个地方改）：
+
+```yaml
+PAGES_RELAY_URL: https://relay.ersunfu.cn/public
+PAGES_BASE_URL: https://opencode.ai/zen/go/v1/
+PAGES_MODEL: hy4-flash-free
+```
+
+没有 API key；页面仍由用户在本机 localStorage 填写。
+
+约束：
+
+- 仓库 Actions 必须允许 `contents: write`，且 `gh-pages` 不能被 branch
+  protection/ruleset 阻止 force push；
+- Pages 的 Source 必须保持 **Deploy from a branch → gh-pages / (root)**。
+  如果切成 **GitHub Actions**，workflow 仍会推 `gh-pages`，但 Pages 不会
+  再发布该分支；
+- 工作流**复用已发布 wasm**：只改 `web/` 或构建脚本会自动生效；如果内核/
+  默认 agent 的 wasm 变了，需要先在本地 `make wasm-pages` 并用同一套流程
+  更新 `gh-pages` 的 `wasm/`，CI 不会重建它们；
+- 首次从手工部署切换过来时，Git 可能因文件 mode 差异产生一次
+  mode-only 提交（内容不变），之后无变化时不再提交。
+
+### 方式 A2：手动 gh-pages 分支（CI 不可用时的回退）
 
 ```sh
 make wasm-pages
