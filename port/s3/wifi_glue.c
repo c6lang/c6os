@@ -4212,6 +4212,65 @@ int s3_auth_push_now(void)
 }
 #endif
 
+#ifdef S3_IC_SET_TRC
+/* §3115 端口补上 **`ic_set_trc`**（监督者 grep 确认端口零调用）。
+ *
+ * 反汇编 `ic_set_sta@0x4204cb24`（IDF `0x42050df8`）里构造 28 字节结构后
+ * 调 `ic_set_trc`；`ic_set_trc@0x4201fbc8` → `rc_enable_trc` → `rcUpdatePhyMode`
+ * 才按 PHY 速率把合法 sched 表指针写进 trc+96/100/104/108/112。
+ * 真板 AUTH 的 `trc=*(eb+44)` 其 +96 恒为 0 ⇒ RC 槽没初始化，
+ * TX-done 的 `rcGetSched(trc,instance)` 读到 0 ⇒ `sched is null` 自旋。
+ * 这里按库的原始布局复刻该结构，参数取自库自己保存的 STA 配置消息
+ * （`g_s3_msg_cfg` 是码 0x30B 消息的句柄，配置在 msg+20）。 */
+__attribute__((section(".flash.text"), noinline))
+static int s3_ic_set_trc_now(void)
+{
+    extern u32 g_s3_msg_cfg;
+    extern int s3_call_win_a2(void *fn, void *arg0);
+    extern int ic_set_trc(void);
+    extern int ieee80211_phy_type_get(void *cfg);
+    extern u32 *g_s3_sta_cfg;
+    u8 st[28];
+    u8 *cfg;
+    u32 idx;
+    int pt;
+    u32 i;
+
+    /* S3_S44 会拦掉 ppq=6 的 config 消息 ⇒ g_s3_msg_cfg 恒 0；
+     * 退回端口自己交给 esp_wifi_set_config 的那块 STA 配置。 */
+    cfg = (u8 *)(void *)g_s3_sta_cfg;
+    if (cfg == 0u && g_s3_msg_cfg != 0u) {
+        cfg = (u8 *)(void *)(g_s3_msg_cfg + 20u);
+    }
+    if (cfg == 0u) { return -1; }
+    for (i = 0u; i < 28u; i++) { st[i] = 0u; }
+    idx = (u32)*(volatile u16 *)(void *)(cfg + 38u) & 0xFFFu;
+    pt = ieee80211_phy_type_get(cfg);
+    st[0] = 1u;                                     /* enable */
+    if (*(volatile u8 *)(void *)(cfg + 0x14cu) != 0u) {
+        st[1] = 1u;                                 /* mode flag */
+        st[8] = (u8)idx;                            /* trc 表索引 */
+    } else {
+        st[1] = *(volatile u8 *)(void *)(cfg + 0x14cu);
+        st[8] = st[1];
+    }
+    *(volatile u32 *)(void *)&st[4] = (u32)(void *)(cfg + 4u);
+    *(volatile u16 *)(void *)&st[10] = (u16)idx;
+    st[12] = (u8)pt;                                /* PHY type */
+    *(volatile int *)(void *)&st[16] =
+        (int)(signed char)*(volatile u8 *)(void *)(cfg + 164u);
+    *(volatile u32 *)(void *)&st[20] = (u32)(void *)(cfg + 131u);
+    st[24] = *(volatile u8 *)(void *)(cfg + 0x2efu);
+    st[25] = *(volatile u8 *)(void *)(cfg + 0x2f3u);
+    st[26] = *(volatile u8 *)(void *)(cfg + 0x15eu);
+    return s3_call_win_a2((void *)&ic_set_trc, (void *)st);
+}
+#endif
+
+#ifdef S3_IC_SET_TRC
+u32 *g_s3_sta_cfg;      /* s3_wifi_associate 交给 esp_wifi_set_config 的配置块 */
+#endif
+
 /* §1988 ★★★★★ **+8 槽位被直接 callx8，空着就是跳地址 0 → 非法指令。**
  * 真板崩溃现场（§1987）：PC 停在 `_vec_default`、exccause=0（非法指令）、
  * a0 返回地址 0x42048c7a（`cnx_connect_next_ap_timeout_process` 里
@@ -6783,6 +6842,9 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
      * 后面的 bss 垃圾（比如 bssid_set 变成 1、channel 变成随便一个值），
      * 表现就是"配置明明对却连不上"。多给一些零是最便宜的保险（§221）。 */
     static u32 cfg[80];
+#ifdef S3_IC_SET_TRC
+    g_s3_sta_cfg = cfg;
+#endif
 #ifdef S3_RTC_CLEAR
     /* §2072 ★★★★★ **清掉跨复位保留下来的 RTC 一次性槽位。**
      * 真板上这几个槽位是 RTC 慢存（复位不丢），被上一次运行写成非 0 之后，
@@ -9721,6 +9783,21 @@ void s3_timer_sweep(void)
                 {
                     *(volatile unsigned char *)(void *)
                         (*(volatile u32 *)(void *)0x3FCEF93Cu + 49u) = 0xFFu;
+                }
+#endif
+#ifdef S3_IC_SET_TRC
+                /* §3115 在 AUTH 帧发出之前用库的正式路径初始化 trc/RC 槽。
+                 * 一次性：重复调用会反复改 g_per_conn_trc / trc_ctl 状态。 */
+                {
+                    extern int s3_ic_set_trc_now(void);
+                    extern volatile u32 g_s3_diag[];
+                    static unsigned char s_trc_done;
+                    if (s_trc_done == 0u) {
+                        s_trc_done = 1u;
+                        g_s3_diag[23] = (u32)(int)s3_ic_set_trc_now();
+                        s3_ets_printf("[ictrc] r=%d\n",
+                                      (int)g_s3_diag[23]);
+                    }
                 }
 #endif
 #ifdef S3_CNX_FROM_FLASH

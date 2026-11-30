@@ -15908,3 +15908,27 @@ instance) 同样复位；只把 instance+28 置合法 0x3fcbbbd7 不复位但 TX
 新方向（具体可实施）：在端口连接/BSS 初始化路径调用 `ic_set_trc`
 （或等价 `rcUpdatePhyMode`）让库的 trc/RC 槽按 PHY 速率正确初始化，
 而非手工合成 trc 字段。
+
+### §3115-§3119 第285轮 sub-48：补 ic_set_trc 初始化 RC 槽（可保留修复）
+
+监督者审查并接受 sub-48 的 `S3_IC_SET_TRC` 改动（门控、默认构建不受影响）：
+- 新增 `s3_ic_set_trc_now()`（flash.text）：按 `ic_set_sta@0x4204cb24`
+  的原始 28 字节布局构造结构，经 `s3_call_win_a2` 调 `ic_set_trc`；
+  参数取自库保存的 STA 配置（`g_s3_sta_cfg` 回退/`g_s3_msg_cfg+20`）。
+- 在 AUTH 发送前一次性调用（s_trc_done 守卫）。
+- 真板实证：trc+96 从 0 → **0x3fcbbc67**（合法 sched 表指针），
+  +100/+104/+112 也有效，`[ictrc] r=...` 调用成功，`rst:0xc=0`。
+
+⇒ 修复了"端口零调用 ic_set_trc 致 RC 槽未初始化"这一真实缺陷。
+
+**但未达目标**：合成 TX-done 仍 `sched is null`（`sched!=0` 但
+`sched+28==0`、`our_tx_eb=0`）——`rcGetSched(trc,instance)` 仍需由**真实
+`lmacProcessTxSuccess`** 调用才能完成附着（instance+28 默认 0x300、qidx=4
+槽 +28=0）。下一步需打通真实 TX-success/node 映射。
+
+默认构建（无 S3_IC_SET_TRC）：编译 RC=0、基线不变
+（`cone0=126 tx=9 rst:c=0 scan1=17`、bin md5=a301de...）。
+
+### §3120 第285轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+rc 槽初始化已修复并保留（门控），剩余需真实 TX-success 触发 rcGetSched 附着。
