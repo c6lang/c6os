@@ -16042,3 +16042,29 @@ state=2(AUTH) 重试状态推送，结合 sub-44 稳定化 + ic_set_trc 基础�
 **目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
 新具体修复点：vif+228 node 指针（与 sub-49 的 TX-done 附着可能是同一
 node 缺失问题的两面）。
+
+### §3148-§3153 第290轮 sub-53：vif+228 绑定合法 node（可保留修复）
+
+监督者审查并接受 sub-53 的 `S3_VIF_NODE_FIX` 改动（门控、默认构建不受影响）：
+- `s3_auth_push`（ap-found 回调）把库认的 node（`bssid-4`）写入 `vif+228`；
+- `s3_auth_push_now` 以 `s3_rc_rec()` 作 node 回退、二次校验 node+0，
+  用编译器直调 `ieee80211_sta_new_state(g_ic, 2, 0, 0)`（state=2=AUTH，
+  旧代码传 1=SCAN 是错的）；
+- 触发块改为 `S3_AUTH_PUSH2 || S3_VIF_NODE_FIX`。
+
+反汇编实证：`ieee80211_sta_new_state` state=2 分支把 `a6=*(vif+228)`
+直接传给 `ieee80211_send_mgmt`（校验 node+0），确认 vif+228 是 node 指针。
+真板：vif=0x3fcd81f4、vif+228=0x100（垃圾复现）；强制触发 4 次直调
+成功、原 sta_new_state 异常（excvaddr=0x1a4）**消失**。
+
+**但未达目标**：残留 rst:0xc 源为 0x4037a1e9（TX 路径），即 sub-49 的
+TX-done/sched 空指针卡死（与 vif+228 修复互补的另一障碍）；
+这轮扫描 apnum=0、ap-found 未触发，默认构建推送路径不执行。无 assoc/GOT_IP。
+
+默认构建（无 S3_VIF_NODE_FIX）：编译 RC=0、基线不变
+（`cone0=126 tx=9 rst:c=0 scan1=17`、bin md5=a301de...）。
+
+### §3154 第290轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+两个互补修复已保留（ic_set_trc 初始化 RC 槽 + vif+228 绑定合法 node），
+剩余共同障碍仍是真实硬件 TX-done 中断/sched 附着（多周 RTOS 地基重构）。

@@ -4191,6 +4191,19 @@ static int s3_auth_push(void *bssid)
     /* §1994 `g_s3_diag[37..39]` 被 `S3_IOCTL_GUARD` 占用（计数器），
      * 之前写在那里读到的是假值。改用 RTC 慢内存传指针。 */
     *(volatile u32 *)(void *)0x500003E4u = (u32)(void *)((unsigned char *)bssid - 4);
+#ifdef S3_VIF_NODE_FIX
+    /* §3141 在「ap found」这一刻把库认出的 node（bssid-4）绑到 vif+228。
+     * 反汇编 `ieee80211_sta_new_state` 的 state=2 分支证明 a6=*(vif+228)
+     * 会被当作 node 直接传给 `ieee80211_send_mgmt`（校验 node+0 非零）。
+     * 端口构造的 vif 该字段恒为 0x100 ⇒ 读 node+164 即崩。 */
+    {
+        u32 nd = (u32)(void *)((unsigned char *)bssid - 4);
+        u32 vf = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+        if (vf != 0u && nd != 0u && *(volatile u32 *)(void *)nd != 0u) {
+            *(volatile u32 *)(void *)(vf + 228u) = nd;
+        }
+    }
+#endif
     return 0;                       /* 0 = 让库继续（§1989） */
 }
 
@@ -4200,13 +4213,44 @@ int s3_auth_push_now(void)
 {
     extern unsigned char g_ic[];
     extern int s3_call_win_a4(void *fn, void *a0, void *a1, void *a2, void *a3);
+#ifdef S3_VIF_NODE_FIX
+    extern void ieee80211_sta_new_state(void *, int, int, int);
+#else
     extern void ieee80211_sta_new_state(void);
+#endif
     u32 bp = *(volatile u32 *)(void *)0x500003E4u;
     *(volatile u32 *)(void *)0x500003E4u = 0u;
+#ifdef S3_VIF_NODE_FIX
+    /* 回退：真板这轮扫描 apnum=0，`ap found` 回调未必触发，RTC 一直是 0。
+     * `s3_rc_rec()` 的 RC 记录 +0=自指针（满足 send_mgmt 的 node+0 检查）、
+     * +4=目标 BSSID、+164=0，是端口能拿到的合法 node 替身。 */
+    if (bp == 0u) {
+        extern unsigned char *s3_rc_rec(void);
+        bp = (u32)(void *)s3_rc_rec();
+    }
+#endif
     s3_ets_printf("[cone] r=%d\n", (int)bp);        /* 复用已有格式串，省 DRAM */
+#ifdef S3_VIF_NODE_FIX
+    /* §3141 兜底：在浅上下文再确认一次 vif+228。回调取到的 bssid-4 若
+     * 不是合法 node（node+0 为 0 会被 send_mgmt 判空自旋），写 0 —— 库在
+     * `beqz a6` 分支里用 -128 代替，不会读 node+164，绝不会崩。 */
+    {
+        u32 vf = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+        u32 nd = bp;
+        if (vf != 0u) {
+            if (nd == 0u || *(volatile u32 *)(void *)nd == 0u) { nd = 0u; }
+            *(volatile u32 *)(void *)(vf + 228u) = nd;
+        }
+    }
+    /* sub-52：编译器直调就是标准 windowed ABI（a10=ic,a11=state,a12/a13=0）。
+     * state=2 才是 AUTH（旧代码传的 1 是 SCAN）。 */
+    ieee80211_sta_new_state((void *)g_ic, 2, 0, 0);
+    *(volatile u32 *)(void *)0x500003E8u = 1u;
+#else
     *(volatile u32 *)(void *)0x500003E8u = (u32)s3_call_win_a4(
         (void *)&ieee80211_sta_new_state,
         (void *)g_ic, (void *)1, (void *)bp, (void *)0);
+#endif
     s3_ets_printf("[cone] r=%d\n", (int)*(volatile u32 *)(void *)0x500003E8u);
     return 1;
 }
@@ -11081,7 +11125,7 @@ void s3_scan_iter(u32 i)
                                   (int)*(volatile u32 *)(void *)0x500003E8u);
                 }
 #endif
-#ifdef S3_AUTH_PUSH2
+#if defined(S3_AUTH_PUSH2) || defined(S3_VIF_NODE_FIX)
                 /* §1999 `cnx_connect_next_ap` 只是**挂了定时器**
                  * （`osi_timer_setfn(cnx_connect_next_ap_timeout)`），
                  * 真正的 `Try to connect / ap found` 是定时器到期后才发生的
