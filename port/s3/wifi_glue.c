@@ -4220,6 +4220,35 @@ __attribute__((section(".flash.text")))
 __attribute__((section(".flash.text")))
 static int s3_wpa_cb_ret0(void) { return 0; }
 
+/* §2610 ★★★★★ **整表默认桩 + 命中诊断。**
+ *
+ * 真板现场（本轮）：`wifi_set_config_process` 收尾处（0x42041504..0x420415bf）
+ * 是
+ *     a10 = *(u32*)(g_ic + 0x1b4)     ; 回调表指针（非 0 就继续）
+ *     a2  = *(u32*)(a10 + 0x58)       ; ★ 第 22 槽（+88）
+ *     callx8 a2                       ; ★ 完全**没有**判空
+ * ⇒ 表里只有 +4/+8 两槽时 a2==0 ⇒ 跳地址 0（TRAP cause=0x14 pc=0，
+ * a0 正是 `s3_pp6_dispatch` 里 callx8 的下一条）。
+ * 同一函数前面还有个 +0x68（第 26 槽）是有判空的，说明这张表的槽位
+ * **会被库按需直接 callx8**，整表都不能留 0。
+ *
+ * 这里给所有"未显式装真实实现"的槽填一个返回 0 的默认桩，并在第一次被
+ * 调用时打印返回地址（最多 8 行）：下一轮若还有空调用，串口里的 ra 能
+ * 直接对到库的 callx8 现场，省一次 GDB。 */
+static u32 s_wpa_dflt_n = 0u;
+
+__attribute__((section(".flash.text"), noinline))
+static int s3_wpa_cb_dflt(void)
+{
+    extern int s3_ets_printf(const char *, ...);
+    if (s_wpa_dflt_n < 8u) {
+        u32 ra = (u32)(void *)__builtin_return_address(0);
+        s_wpa_dflt_n = s_wpa_dflt_n + 1u;
+        s3_ets_printf("[wpacb] dflt ra=%x n=%u\n", ra, (unsigned)s_wpa_dflt_n);
+    }
+    return 0;
+}
+
 #if defined(S3_AUTH_PUSH) || defined(S3_AUTH_PUSH2) || defined(S3_AUTH_PUSH_CB_ONLY)
 /* §1992 ★★★★★ **把状态机直接推到 AUTH（1）。**
  * 这个桩就是 `*(u32*)(g_ic+0x1b4)+8` 那个回调（真板 `ap found` 之后被
@@ -4384,16 +4413,24 @@ u32 *g_s3_sta_cfg;      /* s3_wifi_associate 交给 esp_wifi_set_config 的配�
 __attribute__((section(".flash.text")))
 static int s3_wpa_cb_ret1(void) { return 1; }
 
-/* 表本身用**我们自己的 WiFi 堆**分配（flash 里的 const 会被链接脚本塞进 IRAM，
- * 真板直接 `region IRAM overflowed by 676 bytes`）。24 个字 = 96 字节，
- * 覆盖到 +92，足够 +4/+72/+76 这几个被用到的槽位。 */
+/* §2610 **表本体搬到独立的 .bss（128 字节 = 32 槽）。**
+ *
+ * 原来借用 `g_wifi_heap_mem` 尾部那 128 字节，但那块**并不是空的**：
+ *   · `S3_RX_GRAB`（wifi_glue.c:832）从表 +16 起写 32 个字（RX 诊断）；
+ *   · `s3_wrap_send_probereq` 把最近一次 probereq 的 9 个参数写到
+ *     "最后 64 字节"（表 +64 起），其中 pa[6] 正好是表 +88 = **第 22 槽**。
+ * 也就是说 RX/扫描一旦跑起来，库读到的 +0x48/+0x58 槽会是收包计数或
+ * probe 参数，而不是函数指针 —— 轻则跳过，重则 callx8 进垃圾地址。
+ * 独立 .bss 之后这两块诊断区互不干扰（RX grab / probe 参数仍留在堆尾）。
+ * 128 字节对主栈影响约 128B（当前栈 ~6.5KB），可接受。 */
+static u32 g_s3_wpa_cb_tbl[S3_WIFI_CB_RESERVE / 4u];
+
 __attribute__((section(".flash.text")))
 void s3_wpa_cb_install(void)
 {
     extern unsigned char g_ic[];
-    extern u32 g_wifi_heap_mem[];
-    u32 *tbl = (u32 *)(void *)((u8 *)g_wifi_heap_mem
-                               + sizeof(g_wifi_heap_mem) - S3_WIFI_CB_RESERVE);
+    extern int s3_ets_printf(const char *, ...);
+    u32 *tbl = g_s3_wpa_cb_tbl;
     u32 k;
 
     if (g_ic == 0) { return; }
@@ -4416,7 +4453,12 @@ void s3_wpa_cb_install(void)
      * 真板表现为"回调只有 old 版本"：`[cone]` 只打 3 次、
      * RTC 0x500003E4 永远是 0。 */
     if (*(volatile u32 *)(void *)(g_ic + 0x1b4u) != 0u) { return; }
-    for (k = 0u; k < (S3_WIFI_CB_RESERVE / 4u); k++) { tbl[k] = 0u; }
+    /* §2610 **整表 32 槽全部先填默认桩**（返回 0），再覆盖已知的真实槽。
+     * 库对这张表的用法是"想调就 callx8"，除 +0x68 外都不判空 ——
+     * 只填 +4/+8 让第 22 槽保持 0 就是本轮 `pc=0` 的直接原因。 */
+    for (k = 0u; k < (S3_WIFI_CB_RESERVE / 4u); k++) {
+        tbl[k] = (u32)(void *)&s3_wpa_cb_dflt;
+    }
     tbl[1] = (u32)(void *)&s3_wpa_cb_ret0;     /* +4：会被直接 callx8 的槽位 */
     /* §1989 真板实测：这个回调返回**非 0 会走黑名单**（`add bssid … to
      * blacklist` + `remove … from rc list` + `connect status 1 -> -1`），
@@ -4427,6 +4469,18 @@ void s3_wpa_cb_install(void)
     tbl[2] = (u32)(void *)&s3_wpa_cb_ret0;     /* +8：§1988 发 AUTH 的入口 */
 #endif
     *(volatile u32 *)(void *)(g_ic + 0x1b4u) = (u32)(void *)tbl;
+    /* 只打一次（可能被 ISR 泵调用，避免刷屏）；+0x58/+0x68 是已确认会被
+     * 库读到的两个槽，直接打出来便于对比下一轮现场。 */
+    {
+        static u32 s_wpa_cb_logged = 0u;
+        if (s_wpa_cb_logged == 0u) {
+            s_wpa_cb_logged = 1u;
+            s3_ets_printf("[wpacb] tbl=%x slots=%u s22=%x s26=%x\n",
+                          (unsigned)(u32)(void *)tbl,
+                          (unsigned)(S3_WIFI_CB_RESERVE / 4u),
+                          (unsigned)tbl[22], (unsigned)tbl[26]);
+        }
+    }
 }
 #endif
 
@@ -5968,6 +6022,33 @@ void s3_wifi_osi_init(void)
     OSI_SET(_nvs_get_blob,    osi_nvs_get_blob);
 }
 
+/* §2610 **`g_osi_funcs` 全表非空审计。**
+ *
+ * 表在 `s3_wifi_osi_init()` 里先整表填 `glue_ret0` 再逐项覆盖，理论上不会有
+ * 0；但库有可能在后续 init 里写表，且历史上 `g_ic+0x1b4` 就是被 memset 清掉
+ * 才崩的。这里扫描 120 个槽，**只报第一个为 0 的槽号（且只报一次）** ——
+ * 下一次空调用就能立刻把 "pc=0" 对到具体槽位，不用再猜。 */
+static u32 s_osi_audit_done = 0u;
+
+__attribute__((section(".flash.text"), noinline))
+void s3_osi_audit(void)
+{
+    extern int s3_ets_printf(const char *, ...);
+    void **tab = (void **)(void *)&g_wifi_osi_funcs;
+    u32 n = (u32)(sizeof(wifi_osi_funcs_t) / 4u);
+    u32 i;
+
+    if (s_osi_audit_done != 0u) { return; }
+    s_osi_audit_done = 1u;
+    for (i = 0u; i < n; i++) {
+        if (tab[i] == (void *)0) {
+            s3_ets_printf("[osi] first-null slot=%u\n", (unsigned)i);
+            return;
+        }
+    }
+    s3_ets_printf("[osi] audit ok slots=%u\n", (unsigned)n);
+}
+
 /* WiFi 初始化配置块：放在 BSS 里，由 .c6 侧经桥取地址后填写。
  * 以前 .c6 里写死 0x3FCA2000，那个地址落在 .data 段内，填配置就把
  * 我们自己的全局变量覆盖了。 */
@@ -7090,6 +7171,14 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
           } else {
               ri = wifi_init_process((void *)m);
           } }
+        /* §2610 ★★★★★ **第二遍 `wifi_init_process` 之后统一补装一次。**
+         * 该函数第一件事就是 `memset(g_ic, 0, 0x2b4)`，会把 IC+0x1b4 的
+         * WPA 回调表指针清 0。以前只在 `wifi_nvs_set` 里补（等于把时机
+         * 押在"库下一条消息正好写 NVS"上）；而紧接着的 set_mode/set_config
+         * 消息在 `wifi_set_config_process` 收尾会直接 callx8 表里的 +0x58 槽。
+         * 在 IC 刚建好、任何消息还没跑的位置补装，时序上最稳。 */
+        { extern void s3_wpa_cb_install(void); extern void s3_osi_audit(void);
+          s3_wpa_cb_install(); s3_osi_audit(); }
         /* §§1206 ★★★：直接调 `pp_attach()`。真板取证：
          * `esf_buf_setup` 初始化的 `eb_txdesc_space @0x3fcbbf00` **全为 0** ⇒ 它从未执行。
          * 而 `esf_buf_setup` 只在 `pp_attach` 里被调，`pp_attach` 只在 `ic_init` 里被调，
@@ -9079,6 +9168,7 @@ u32 s3_wifi_bringup(void)
      * 关掉打印只会让 init 跑得更快。 */
     g_dbg_sync = 0u;
     s3_wifi_osi_init();
+    { extern void s3_osi_audit(void); s3_osi_audit(); }
 #ifdef S3_WPA_CB_DUMMY
     { extern void s3_wpa_cb_install(void); s3_wpa_cb_install(); }
 #endif
