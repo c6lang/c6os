@@ -343,7 +343,13 @@ function evalIR(ir, name, args, stubs, globals, depth = 0, extraMem = null, shar
 		for (const [addr, bytes] of extraMem || []) mem.set(bytes, addr);
 	}
 	const regs = new Map(), ptrs = new Map();
-	let next = 1024;
+	/* A callee must not reuse the caller's stack addresses: every nesting level
+	 * gets its own 3072-byte slot.  The largest evaluated frame is 752 bytes and
+	 * depth is capped at 8, so the deepest slot ends below the 0x8000 base of the
+	 * IR globals (1024 + 8*3072 + 752 < 0x8000).  A single fixed 1024 base made
+	 * callee prologues/memsets overwrite live caller slots (fd_alloc_desc's
+	 * descriptor table was clobbered by its callee and wrongly expected 127). */
+	let next = 1024 + depth * 3072;
 	for (let i = 0; i < params.length; i++) {
 		const p = params[i], v = args[i];
 		if (v === undefined) fail(`missing oracle argument ${i} of @${name}`);
@@ -356,7 +362,11 @@ function evalIR(ir, name, args, stubs, globals, depth = 0, extraMem = null, shar
 		return signed ? asS(v, n * 8) : v;
 	};
 	const write = (addr, n, v) => {
-		for (let i = 0; i < n; i++) mem[addr + i] = Number(asU(v, 64) >> BigInt(8 * i)) & 0xff;
+		/* Extract each byte in BigInt space: converting a full 64-bit value to a
+		 * JS Number first loses precision above 2^53, which turned `store i64 -9`
+		 * into 00 00 FF FF FF FF FF FF instead of F7 FF ... FF. */
+		const u = asU(v, n * 8);
+		for (let i = 0; i < n; i++) mem[addr + i] = Number((u >> BigInt(8 * i)) & 0xffn);
 	};
 	const val = (tok) => {
 		if (tok === 'true') return 1n;
@@ -515,8 +525,16 @@ function irFunctionOrNull(ir, name) {
 /* Compare wasm results against the IR evaluator; i32 results are JS numbers,
  * i64 results are BigInts. */
 function oracleCheck(label, got, expected) {
-	const same = expected === undefined ? got === undefined :
-		BigInt(got) === BigInt(expected);
+	/* wasm exports return i32 as a signed Number and i64 as a signed BigInt,
+	 * while this oracle carries raw bit patterns as unsigned BigInts.  Compare
+	 * in the same signed width, otherwise negative results never match (e.g.
+	 * fd_close_desc returning -9). */
+	let same;
+	if (expected === undefined || got === undefined) same = expected === got;
+	else if (typeof got === 'bigint')
+		same = BigInt.asIntN(64, BigInt(got)) === BigInt.asIntN(64, BigInt(expected));
+	else
+		same = BigInt.asIntN(32, BigInt(got)) === BigInt.asIntN(32, BigInt(expected));
 	console.error(`check-c6os-ir: ${label}: got=${String(got)} ` +
 		`IR-oracle=${String(expected)} match=${same}`);
 	if (!same) fail(`${label} differs from the IR-derived oracle`);

@@ -24,10 +24,16 @@
  *     modules' data to a disjoint region and rewrite their data offsets AND
  *     the i32.const/i64.const address immediates in their code by the same
  *     delta (c6 IR pointer constants are zero-extended i64 values too);
- *   - shift every dynamic call_indirect table index of a module by that
- *     module's table base in the merged table, by emitting an explicit
- *     i32.const <base> / i32.add immediately before the call_indirect, and
- *     remap its type index; code-section and body lengths are re-encoded;
+ *   - read the guest linker's `c6.fptr` custom section and shift every
+ *     recorded function-pointer constant (`ptrtoint ptr @f` -> i64.const) by
+ *     the producing module's table base at that exact code offset; the value
+ *     is checked against the recorded local table slot, so a stale or
+ *     malformed record is a named error, not a heuristic match.  Modules
+ *     carrying the metadata get NO call-site base add, because a pointer may
+ *     cross module boundaries (producer != consumer).  A legacy module with
+ *     no `c6.fptr` section keeps the old call-site add and says so;
+ *   - remap every type index (imports, function section, call_indirect/block
+ *     types); code-section and body lengths are re-encoded;
  *   - preserve exported names, deduplicate only the shared `memory` export,
  *     and report a real collision as an error.
  *
@@ -36,9 +42,10 @@
  * for the MVP opcode set; post-MVP opcodes, imported memories/tables,
  * passive segments and non-constant data offsets are rejected with named
  * diagnostics rather than silently mangled.  A computed call_indirect index
- * is an ordinary table-relative index and is relocated with an explicit
- * runtime add; only a non-zero table immediate (multi-table extension) is
- * rejected.
+ * is an ordinary table-relative index: for metadata-aware modules it was
+ * already relocated where the pointer was materialised, for legacy modules it
+ * is relocated with an explicit runtime add; only a non-zero table immediate
+ * (multi-table extension) is rejected.
  * Pointer constants are identified by the emitting linker's data-address
  * range; an integer literal that happens to land in that range is treated as
  * an address, which is the unavoidable ambiguity of a stripped wasm binary.
@@ -57,6 +64,7 @@
 #define MAX_GLOBALS 512
 #define MAX_EXPORTS 1024
 #define MAX_SEGS 1024
+#define MAX_FPTR 1024
 #define MAX_NAME 128
 #define MAX_PATH 256
 #define MAX_INPUT (16u << 20)
@@ -258,12 +266,28 @@ typedef struct {
 	size_t rewritten_len;
 } GlobalEnt;
 
+/* One entry of the linker's "c6.fptr" custom section: the absolute offset of
+ * a `i64.const <table slot>` opcode inside the code-section payload, plus the
+ * local table slot the linker materialised there. */
+typedef struct {
+	uint32_t off;
+	uint32_t slot;
+	int used;
+} FptrReloc;
+
 typedef struct Module {
 	char path[MAX_PATH];
 	uint8_t *buf;
 	size_t len;
 	const uint8_t *sec[13];
 	size_t seclen[13];
+
+	/* c6.fptr function-pointer relocation metadata (see wasm-ll-link.c) */
+	int has_fptr_meta;
+	uint32_t nfptr;
+	FptrReloc *fptrs;
+	const uint8_t *codepayload;
+	uint32_t *bodyoff;
 
 	uint32_t ntype;
 	Type types[MAX_TYPES];
@@ -553,6 +577,9 @@ static void parse_element(Module *m, Reader *r)
 static void parse_code(Module *m, Reader *r)
 {
 	uint32_t n = ru32(r);
+	m->codepayload = m->sec[10];
+	m->bodyoff = (uint32_t *)calloc(n ? n : 1, sizeof(uint32_t));
+	if (!m->bodyoff) die("out of memory");
 	if (n != m->nfunc)
 		die("%s: function/code count mismatch (%u vs %u)", m->path, m->nfunc, n);
 	for (uint32_t i = 0; i < n; i++) {
@@ -560,6 +587,8 @@ static void parse_code(Module *m, Reader *r)
 		const uint8_t *p = take(r, sz);
 		m->bodyraw[i] = p;
 		m->bodyrawlen[i] = sz;
+		/* Offset of the local-declaration LEB in the code-section payload. */
+		m->bodyoff[i] = (uint32_t)(p - m->codepayload);
 	}
 }
 
@@ -597,6 +626,33 @@ static void parse_datacount(Module *m, Reader *r)
 	m->datacount = ru32(r);
 }
 
+/* Custom sections are legal anywhere; only "c6.fptr" is interpreted.  Its
+ * payload is name, version=1, count, count * (code_offset, table_slot), as
+ * documented in wasm-ll-link.c.  Every other custom section is ignored. */
+static void parse_custom_section(Module *m, const uint8_t *p, uint32_t n)
+{
+	Reader r;
+	char name[MAX_NAME];
+	r.p = p; r.end = p + n;
+	if (!n) return;
+	readname(&r, name, sizeof(name));
+	if (strcmp(name, "c6.fptr")) return;
+	if (m->has_fptr_meta) die("%s: duplicate c6.fptr custom section", m->path);
+	m->has_fptr_meta = 1;
+	if (rbyte(&r) != 1) die("%s: unsupported c6.fptr version", m->path);
+	m->nfptr = ru32(&r);
+	if (m->nfptr > MAX_FPTR) die("%s: c6.fptr has too many entries", m->path);
+	m->fptrs = (FptrReloc *)calloc(m->nfptr ? m->nfptr : 1, sizeof(FptrReloc));
+	if (!m->fptrs) die("out of memory");
+	for (uint32_t i = 0; i < m->nfptr; i++) {
+		m->fptrs[i].off = ru32(&r);
+		m->fptrs[i].slot = ru32(&r);
+	}
+	if (r.p != r.end) die("%s: trailing bytes in c6.fptr", m->path);
+	fprintf(stderr, "wasm-merge: %s: %u function-pointer constant(s) from c6.fptr\n",
+		m->path, m->nfptr);
+}
+
 static void parse_module(Module *m, const char *path)
 {
 	FILE *fp;
@@ -630,7 +686,9 @@ static void parse_module(Module *m, const char *path)
 		    sz2 > (size_t)(m->buf + m->len - payload))
 			die("%s: section size out of bounds", path);
 		if (id > 12) die("%s: unsupported section ID %u", path, id);
-		if (id != 0) {
+		if (id == 0) {
+			parse_custom_section(m, payload, sz2);
+		} else {
 			if (m->sec[id]) die("%s: duplicate section %u", path, id);
 			spec_order = (id == 12) ? 95u : id * 10u;
 			if (spec_order < order) die("%s: section %u out of order", path, id);
@@ -681,6 +739,15 @@ static void parse_module(Module *m, const char *path)
 	for (uint32_t i = 0; i < m->nelem; i++)
 		if (m->elems[i].offset + m->elems[i].count > m->tablemin)
 			die("%s: element segment exceeds table", path);
+	/* c6.fptr entries address the code-section payload and the local table. */
+	for (uint32_t i = 0; i < m->nfptr; i++) {
+		if (m->fptrs[i].off >= m->seclen[10])
+			die("%s: c6.fptr code offset %u exceeds the code section",
+			    path, m->fptrs[i].off);
+		if (m->fptrs[i].slot >= m->tablemin)
+			die("%s: c6.fptr table slot %u exceeds the module table",
+			    path, m->fptrs[i].slot);
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -899,9 +966,35 @@ static void rewrite_blocktype(Reader *r, Buf *out, const Module *m)
 	ws64(out, (int64_t)m->typemap[v]);
 }
 
+/* Function-pointer constants are relocated where the producing module
+ * materialised them (`ptrtoint ptr @f`), not at the call_indirect site: the
+ * callee module need not be the module that owns the pointer.  The linker's
+ * c6.fptr section names the exact code offsets, so this is a checked lookup,
+ * never a guess about whether a small integer "looks like" a table index. */
+static int relocate_fptr(Module *m, int64_t in_off, int64_t *value)
+{
+	for (uint32_t i = 0; i < m->nfptr; i++) {
+		if ((int64_t)m->fptrs[i].off != in_off) continue;
+		if (m->fptrs[i].used)
+			die("%s: duplicate c6.fptr entry at code offset %u",
+			    m->path, m->fptrs[i].off);
+		if ((uint32_t)*value != m->fptrs[i].slot)
+			die("%s: c6.fptr expects table slot %u at code offset %u, "
+			    "found constant %lld", m->path, m->fptrs[i].slot,
+			    m->fptrs[i].off, (long long)*value);
+		*value += (int64_t)m->tablebase;
+		m->fptrs[i].used = 1;
+		return 1;
+	}
+	return 0;
+}
+
 /* Re-encode one expression.  `is_code` includes the locals declaration and
- * the full MVP instruction set; otherwise this is a global init expression. */
-static Buf rewrite_expr(const uint8_t *p, size_t len, const Module *m, int is_code)
+ * the full MVP instruction set; otherwise this is a global init expression.
+ * `body_off` is the offset of `p` inside the code-section payload (or -1 for
+ * a non-code expression), so c6.fptr offsets can be matched exactly. */
+static Buf rewrite_expr(const uint8_t *p, size_t len, Module *m, int is_code,
+			int64_t body_off)
 {
 	Buf out = {0};
 	Reader r;
@@ -919,6 +1012,7 @@ static Buf rewrite_expr(const uint8_t *p, size_t len, const Module *m, int is_co
 		}
 	}
 	while (r.p < r.end) {
+		int64_t in_off = body_off + (int64_t)(r.p - p);
 		uint8_t op = rbyte(&r);
 		switch (op) {
 		case 0x00: case 0x01: case 0x05: case 0x0b: case 0x0f: case 0x1a: case 0x1b:
@@ -978,11 +1072,13 @@ static Buf rewrite_expr(const uint8_t *p, size_t len, const Module *m, int is_co
 				die("%s: call_indirect table index out of bounds", m->path);
 			/* The source index addresses the module's own table, whose
 			 * element segment was moved to m->tablebase in the merged
-			 * table.  Add the base to the computed index on the stack,
-			 * immediately before the call, preserving the call arguments
-			 * underneath it.  Re-encoding here also fixes the body size
-			 * and the enclosing code-section size. */
-			if (m->tablebase) {
+			 * table.  New modules relocate their function-pointer
+			 * constants at the materialisation point (c6.fptr), and a
+			 * pointer may have been produced by a *different* module, so
+			 * adding this module's base here would be wrong twice over.
+			 * Only a legacy module (no c6.fptr section) keeps the old
+			 * call-site add, with a diagnostic. */
+			if (m->tablebase && !m->has_fptr_meta) {
 				bput(&out, 0x41); ws64(&out, (int64_t)m->tablebase);
 				bput(&out, 0x6a); /* i32.add */
 			}
@@ -1015,12 +1111,18 @@ static Buf rewrite_expr(const uint8_t *p, size_t len, const Module *m, int is_co
 			break;
 		}
 		case 0x41: {
-			int32_t v = reloc32(m, rs32(&r));
+			int hit = 0;
+			int64_t v = rs32(&r);
+			if (is_code) hit = relocate_fptr(m, in_off, &v);
+			if (!hit) v = reloc32(m, (int32_t)v);
 			bput(&out, op); ws64(&out, v);
 			break;
 		}
 		case 0x42: {
-			int64_t v = reloc64(m, rs64(&r));
+			int hit = 0;
+			int64_t v = rs64(&r);
+			if (is_code) hit = relocate_fptr(m, in_off, &v);
+			if (!hit) v = reloc64(m, v);
 			bput(&out, op); ws64(&out, v);
 			break;
 		}
@@ -1048,14 +1150,31 @@ static void rewrite_all(void)
 	for (uint32_t mi = 0; mi < g_nmods; mi++) {
 		Module *m = &g_mods[mi];
 		for (uint32_t i = 0; i < m->nfunc; i++) {
-			Buf b = rewrite_expr(m->bodyraw[i], m->bodyrawlen[i], m, 1);
+			Buf b = rewrite_expr(m->bodyraw[i], m->bodyrawlen[i], m, 1,
+					     (int64_t)m->bodyoff[i]);
 			m->body[i] = b.p;
 			m->bodylen[i] = b.len;
 		}
 		for (uint32_t i = 0; i < m->nglobal; i++) {
-			Buf b = rewrite_expr(m->globals[i].init, m->globals[i].initlen, m, 0);
+			Buf b = rewrite_expr(m->globals[i].init, m->globals[i].initlen,
+					     m, 0, -1);
 			m->globals[i].rewritten = b.p;
 			m->globals[i].rewritten_len = b.len;
+		}
+		for (uint32_t i = 0; i < m->nfptr; i++) {
+			if (!m->fptrs[i].used)
+				die("%s: c6.fptr entry at code offset %u was never "
+				    "reached while rewriting code", m->path,
+				    m->fptrs[i].off);
+		}
+		if (m->has_fptr_meta) {
+			fprintf(stderr, "wasm-merge: %s: %u function-pointer constant(s) "
+				"relocated by +%u (materialisation point, no call-site add)\n",
+				m->path, m->nfptr, m->tablebase);
+		} else if (m->tablebase) {
+			fprintf(stderr, "wasm-merge: %s: no c6.fptr metadata (legacy "
+				"module); keeping call-site table-base add +%u\n",
+				m->path, m->tablebase);
 		}
 	}
 }

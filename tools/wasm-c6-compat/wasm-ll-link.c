@@ -239,6 +239,7 @@ typedef struct {
 	int nsyms;
 	int nlocals[2];
 	int stack_off;
+	int stack_local;  /* i32 local holding the frame base at runtime */
 	Br brs[MAX_BRS];
 	int nbr;
 	int labels[MAX_LABELS]; /* sorted body indices of branch targets */
@@ -274,6 +275,36 @@ static Ctor g_ctors[MAX_CTORS];
 static int g_nctors;
 static Decl g_decls[MAX_DECLS];
 static int g_ndecls;
+
+/* Function-pointer relocation metadata ("c6.fptr" custom section).
+ *
+ * `ptrtoint ptr @f to i64` materialises `f`'s *local* wasm table slot, which
+ * is only meaningful inside this module.  When several modules are merged
+ * into one table, each module's element segment moves to its own table base,
+ * so every such constant must be shifted by that base.  The merger cannot
+ * recover which small integer is a function pointer from a stripped binary,
+ * so the linker records it explicitly here:
+ *
+ *   custom-section payload = name("c6.fptr"), version(1), count(u32 LEB),
+ *                            count * (code_off(u32 LEB), table_slot(u32 LEB))
+ *
+ * `code_off` is the offset of the `i64.const`/`i32.const` opcode byte measured
+ * from the first byte of the *code section payload* (which starts with the
+ * function-count LEB), i.e. the same coordinate the merger decodes.  Only
+ * `ptrtoint ptr @function` constants are listed; data addresses from
+ * `ptrtoint ptr getelementptr @global` are not (they are relocated by the
+ * merger's data-placement delta instead).  The section is emitted even when
+ * empty so a module can be identified as metadata-aware. */
+#define MAX_FPTR 1024
+typedef struct {
+	uint32_t off;    /* offset in the module-wide code Buf, absolute after */
+	uint32_t slot;   /* target function's local table slot */
+	int func;        /* index in g_funcs of the function that materialises it */
+} FptrRec;
+
+static FptrRec g_fptrs[MAX_FPTR];
+static int g_nfptrs;
+static int g_cur_func = -1;
 
 static int nimports(void)
 {
@@ -538,6 +569,13 @@ static void sleb(Buf *b, int64_t v)
 	} while (more);
 }
 
+static int uleb_size(uint64_t v)
+{
+	int n = 1;
+	while (v >= 0x80) { v >>= 7; n++; }
+	return n;
+}
+
 static void op_local(Buf *b, uint8_t op, int idx)
 {
 	bput(b, op); uleb(b, (uint64_t)idx);
@@ -724,7 +762,7 @@ static void analyze(Func *f, int first_line)
 			if (!strcmp(op, "alloca")) {
 				int size = alloca_size(tok, n);
 				int addr = (f->stack_off + 15) & ~15u;
-				if (addr + (unsigned)size > STACK_LIMIT)
+				if (addr + (unsigned)size > GLOBAL_BASE)
 					die("stack allocation overflow in %s at line %d", f->name, g_lineno);
 				f->stack_off = addr + size;
 				s->addr = addr;
@@ -789,6 +827,13 @@ static void analyze(Func *f, int first_line)
 		f->mem_val = next++;
 		f->mem_len = next++;
 		f->nlocals[T_I32] += 3;
+	}
+	/* One extra i32 local holds this frame's base address; see the dynamic
+	 * stack prologue in gen_function().  Functions without allocas do not
+	 * need it (they never touch the stack pointer). */
+	if (f->stack_off > 0) {
+		f->stack_local = next++;
+		f->nlocals[T_I32]++;
 	}
 	for (int i = 0; i < f->nsyms; i++) {
 		Sym *s = &f->syms[i];
@@ -1072,6 +1117,16 @@ static void emit_ptrtoint(Func *f, Buf *b, char *tok[], int n, Sym *dst)
 		parse_ident(src + 1, name, sizeof(name));
 		int fi = find_func(name);
 		if (fi < 0) unsupported("ptrtoint");
+		/* Remember where this constant lands so the module merger can add
+		 * this module's table base at the materialisation point instead of
+		 * guessing at the eventual call_indirect site. */
+		if (g_cur_func < 0) die("ptrtoint outside a function at line %d", g_lineno);
+		if (g_nfptrs >= MAX_FPTR)
+			die("too many function-pointer constants (max %d)", MAX_FPTR);
+		g_fptrs[g_nfptrs].off = (uint32_t)b->len;
+		g_fptrs[g_nfptrs].slot = (uint32_t)fi;
+		g_fptrs[g_nfptrs].func = g_cur_func;
+		g_nfptrs++;
 		op_const(b, T_I64, fi);
 	} else {
 		Sym *s = need_sym(f, src, T_I32);
@@ -1201,13 +1256,17 @@ static void emit_memset(Func *f, Buf *b, CallInfo *ci)
 	op_local(b, 0x21, f->mem_val);
 	emit_value(f, b, arg_value(trim(len)), T_I32);
 	op_local(b, 0x21, f->mem_len);
-	/* block $done / loop $again */
+	/* block $done / loop $again
+	 * `br` depths are counted from the innermost enclosing label, and the
+	 * `if` below is itself a label: inside it, depth 0 = if, 1 = loop,
+	 * 2 = block $done.  Exiting the block therefore needs `br 2`; `br 1`
+	 * would jump back to the loop header and spin forever once len hits 0. */
 	bput(b, 0x02); bput(b, 0x40);
 	bput(b, 0x03); bput(b, 0x40);
 	op_local(b, 0x20, f->mem_len);
 	bput(b, 0x45); /* i32.eqz */
 	bput(b, 0x04); bput(b, 0x40); /* if (void) */
-	bput(b, 0x0c); uleb(b, 1); /* br $done */
+	bput(b, 0x0c); uleb(b, 2); /* br $done */
 	bput(b, 0x0b); /* end if */
 	op_local(b, 0x20, f->mem_ptr);
 	op_local(b, 0x20, f->mem_val);
@@ -1315,12 +1374,23 @@ static int enclosing_loop(Func *f, int at)
 	return h;
 }
 
+/* Restore the shared stack pointer to this frame's base before leaving.  Any
+ * return value is already on the operand stack and stays there: the store
+ * only consumes the address and value pushed on top of it. */
+static void emit_stack_restore(Func *f, Buf *b)
+{
+	if (f->stack_off <= 0) return;
+	bput(b, 0x41); sleb(b, 0);              /* address 0 */
+	op_local(b, 0x20, f->stack_local);      /* this frame's base */
+	bput(b, 0x36); op_memarg(b, 2, 0);      /* memory[0] = base */
+}
+
 static void gen_function(Func *f, int first_line, Buf *body)
 {
-	Buf code = {0};
-	Ctrl stack[MAX_LABELS + 8];
+	Buf code = {0};	Ctrl stack[MAX_LABELS + 8];
 	int sp = 0;
 	int label_loop[MAX_LABELS];
+	g_cur_func = (int)(f - g_funcs);
 	for (int k = 0; k < f->nlabels; k++)
 		label_loop[k] = enclosing_loop(f, f->labels[k]);
 	/* llvm.global_ctors: invoke constructors before the exported main body.
@@ -1332,10 +1402,37 @@ static void gen_function(Func *f, int first_line, Buf *body)
 			bput(&code, 0x10); uleb(&code, (uint64_t)(fi + nimports()));
 		}
 	}
+	/* Dynamic frame allocation.  memory[0] holds the shared stack pointer, so
+	 * frames nest correctly across calls -- including calls that cross module
+	 * boundaries after wasm-merge, where a fixed per-function address would
+	 * make the two modules' frames overlap.  base = memory[0] ?: STACK_BASE,
+	 * and the pointer is advanced by this function's frame size. */
+	if (f->stack_off > 0) {
+		int frame = (f->stack_off + 15) & ~15;
+		bput(&code, 0x41); sleb(&code, STACK_BASE);         /* a = STACK_BASE */
+		bput(&code, 0x41); sleb(&code, 0);                  /* address 0 */
+		bput(&code, 0x28); op_memarg(&code, 2, 0);          /* b = memory[0] */
+		bput(&code, 0x41); sleb(&code, 0);
+		bput(&code, 0x28); op_memarg(&code, 2, 0);
+		bput(&code, 0x45);                                  /* b == 0 */
+		bput(&code, 0x1b);                                  /* select -> sp */
+		op_local(&code, 0x21, f->stack_local);              /* base = sp */
+		bput(&code, 0x41); sleb(&code, 0);                  /* address 0 */
+		op_local(&code, 0x20, f->stack_local);
+		bput(&code, 0x41); sleb(&code, frame);
+		bput(&code, 0x6a);                                  /* base + frame */
+		bput(&code, 0x36); op_memarg(&code, 2, 0);          /* memory[0] = sp */
+	}
 	for (int i = 0; i < f->nsyms; i++) {
 		Sym *s = &f->syms[i];
 		if (s->is_alloca) {
-			bput(&code, 0x41); sleb(&code, s->addr);
+			if (f->stack_off > 0) {
+				op_local(&code, 0x20, f->stack_local);
+				bput(&code, 0x41); sleb(&code, s->addr);
+				bput(&code, 0x6a);              /* base + local offset */
+			} else {
+				bput(&code, 0x41); sleb(&code, s->addr);
+			}
 			op_local(&code, 0x21, s->local);
 		}
 	}
@@ -1391,6 +1488,7 @@ static void gen_function(Func *f, int first_line, Buf *body)
 				if (k == kind_from_type(v) && n > 3) v = tok[3];
 				emit_value(f, &code, v, f->retkind);
 			}
+			emit_stack_restore(f, &code);
 			bput(&code, 0x0f); /* return */
 			free(copy);
 			continue;
@@ -1447,6 +1545,7 @@ static void gen_function(Func *f, int first_line, Buf *body)
 		unsupported(tok[0]);
 	}
 	while (sp > 0) { bput(&code, 0x0b); sp--; } /* close open control regions */
+	emit_stack_restore(f, &code); /* fallthrough exit (no-op after a ret) */
 	bput(&code, 0x0b); /* function end */
 	if (!strcmp(f->name, "main") && g_nfuncs == 1 && f->retkind != T_I32)
 		die("main must return i32");
@@ -1462,9 +1561,22 @@ static void gen_function(Func *f, int first_line, Buf *body)
 		uleb(&locals, (uint64_t)f->nlocals[k]);
 		bput(&locals, k == T_I64 ? 0x7e : 0x7f);
 	}
-	uleb(body, locals.len + code.len);
+	/* Convert this function's function-pointer records from offsets inside
+	 * the instruction stream to offsets relative to the start of the encoded
+	 * module code buffer: [body_start][size LEB][locals][code].  emit_module
+	 * finally adds the code-section's function-count LEB to make them
+	 * absolute code-section-payload offsets. */
+	size_t body_len = locals.len + code.len;
+	int prefix = uleb_size((uint64_t)body_len);
+	size_t body_start = body->len;
+	for (int i = 0; i < g_nfptrs; i++)
+		if (g_fptrs[i].func == g_cur_func)
+			g_fptrs[i].off = (uint32_t)(body_start + (size_t)prefix +
+						    locals.len + g_fptrs[i].off);
+	uleb(body, body_len);
 	bwrite(body, locals.p, locals.len);
 	bwrite(body, code.p, code.len);
+	g_cur_func = -1;
 	free(locals.p);
 	free(code.p);
 }
@@ -1904,6 +2016,23 @@ static void emit_module(Buf *out)
 		section(out, 11, &sec);
 		sec.len = 0;
 	}
+
+	/* custom section: function-pointer relocation metadata.  Always emitted
+	 * (even with zero entries) so a merger can tell metadata-aware modules
+	 * from legacy ones.  Offsets are absolute in the code-section payload. */
+	{
+		int prefix = uleb_size((uint64_t)g_nfuncs);
+		Buf cs = {0};
+		uleb(&cs, 7); bwrite(&cs, "c6.fptr", 7);
+		bput(&cs, 1); /* version */
+		uleb(&cs, (uint64_t)g_nfptrs);
+		for (int i = 0; i < g_nfptrs; i++) {
+			uleb(&cs, (uint64_t)((uint32_t)prefix + g_fptrs[i].off));
+			uleb(&cs, (uint64_t)g_fptrs[i].slot);
+		}
+		section(out, 0, &cs);
+		free(cs.p);
+	}
 	free(code.p);
 	free(sec.p);
 }
@@ -1941,6 +2070,8 @@ int main(int argc, char **argv)
 	write_module(outpath, &out);
 	fprintf(stderr, "wasm-ll-link: %s -> %s (%zu bytes, %d function(s), %d global(s))\n",
 		in, outpath, out.len, g_nfuncs, g_nglobals);
+	fprintf(stderr, "wasm-ll-link: %d function-pointer constant(s) recorded in c6.fptr\n",
+		g_nfptrs);
 	free(out.p);
 	free(src);
 	return 0;

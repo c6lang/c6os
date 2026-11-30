@@ -21,9 +21,13 @@
  *      os_tick_hz() (100), stateful tick functions, c6os_app_init() and the
  *      third module's extra_add()/main(), plus the fourth module's
  *      fp_call_through() which must reach its function pointer after the
- *      merger relocated the computed call_indirect table index;
- *   4. malformed inputs are rejected by the guest with named diagnostics;
- *   5. the native-tool spawn log stays empty.
+ *      merger relocated the pointer at its materialisation point (the
+ *      `i64.const <table slot>` recorded in the linker's c6.fptr section),
+ *      and must not add the base a second time at call_indirect;
+ *   4. every module the linker emits carries the c6.fptr marker (even when
+ *      it has no function pointers), so the merger never has to guess;
+ *   5. malformed inputs are rejected by the guest with named diagnostics;
+ *   6. the native-tool spawn log stays empty.
  *
  * Success ends with exactly: PASS: guest wasm module merger
  */
@@ -189,6 +193,50 @@ function uleb(v) {
 		out.push(b);
 	} while (v);
 	return Buffer.from(out);
+}
+
+/* Signed LEB128, used to search for a re-encoded i64.const immediate. */
+function sleb(v) {
+	const out = [];
+	for (;;) {
+		let b = v & 0x7f;
+		v >>= 7;
+		const more = !((v === 0 && !(b & 0x40)) || (v === -1 && (b & 0x40)));
+		if (more) b |= 0x80;
+		out.push(b);
+		if (!more) break;
+	}
+	return Buffer.from(out);
+}
+
+/* Read the guest linker's c6.fptr custom section: function-pointer constants
+ * recorded as (absolute code-section offset, local table slot).  A module
+ * emitted by the current linker always has this section, even when empty;
+ * null means a legacy module without relocation metadata. */
+function fptrMeta(bytes) {
+	for (const s of sections(bytes)) {
+		if (s.id !== 0) continue;
+		let p = s.payload;
+		let n;
+		[n, p] = readUleb(bytes, p);
+		const name = bytes.subarray(p, p + n).toString('latin1');
+		p += n;
+		if (name !== 'c6.fptr') continue;
+		const version = bytes[p++];
+		if (version !== 1) throw new Error(`unsupported c6.fptr version ${version}`);
+		let count;
+		[count, p] = readUleb(bytes, p);
+		const entries = [];
+		for (let i = 0; i < count; i++) {
+			let off, slot;
+			[off, p] = readUleb(bytes, p);
+			[slot, p] = readUleb(bytes, p);
+			entries.push({ off, slot });
+		}
+		if (p !== s.end) throw new Error('trailing bytes in c6.fptr');
+		return { entries };
+	}
+	return null;
 }
 
 function sections(bytes) {
@@ -480,13 +528,39 @@ try {
 	console.error(`check-wasm-merge: extra_add(20,22)=${add}, main()=${mainRet}`);
 	if (add !== 42 || mainRet !== 42) fail('third module did not survive the merge');
 
-	/* ---- computed call_indirect index really relocated --------------- */
+	/* ---- function pointer relocated at its materialisation point ----- */
+	const fpMeta = fptrMeta(fp);
+	if (!fpMeta) fail('fp.wasm has no c6.fptr relocation metadata (legacy module)');
+	if (fpMeta.entries.length === 0)
+		fail('fp.wasm c6.fptr records no function pointer');
+	console.error(`check-wasm-merge: fp.wasm c6.fptr: ${fpMeta.entries
+		.map((e) => `@${e.off}->slot ${e.slot}`).join(', ')}`);
+	/* Modules without function pointers must still carry the (empty) marker,
+	 * otherwise the merger has to fall back to guessing. */
+	for (const [name, bytes] of [['core', core], ['tick', tick], ['extra', extra]]) {
+		if (!fptrMeta(bytes)) fail(`${name}.wasm has no c6.fptr marker`);
+	}
 	const fpBase = tableMin(core); /* fp is the second module in merge order */
 	if (!fpBase) fail('test setup: fp.wasm table base is zero');
-	const relocatedIndex = Buffer.from([0x41, fpBase, 0x6a, 0x11]);
-	if (!merged.includes(relocatedIndex))
-		fail(`merged code has no i32.const ${fpBase} / i32.add before call_indirect`);
-	console.error(`check-wasm-merge: fp table base ${fpBase} added before call_indirect`);
+	for (const rel of fpMeta.entries) {
+		const want = rel.slot + fpBase;
+		/* i64.const <slot+base>; local.set (the linker always stores the
+		 * materialised pointer into its SSA local). */
+		const site = Buffer.from([0x42, ...sleb(want), 0x21]);
+		if (!merged.includes(site))
+			fail(`merged code lacks relocated i64.const ${want} ` +
+				`(fp slot ${rel.slot} + table base ${fpBase})`);
+	}
+	/* Exactly one base add: at the materialisation point, never at the call. */
+	if (merged.includes(Buffer.from([0x41, ...sleb(fpBase), 0x6a, 0x11])))
+		fail('merged code still adds the module table base before call_indirect');
+	if (!r.stderr.includes('c6.fptr'))
+		fail('guest merger never reported c6.fptr relocation: ' +
+			JSON.stringify(r.stderr.slice(-300)));
+	if (sections(merged).some((s) => s.id === 0))
+		fail('merged module kept a custom section');
+	console.error(`check-wasm-merge: fp slot ${fpMeta.entries[0].slot} + table base ` +
+		`${fpBase} inlined by the merger, no call-site add`);
 	const viaFp = inst.exports.fp_call_through(20, 22);
 	console.error(`check-wasm-merge: fp_call_through(20,22)=${viaFp}`);
 	if (viaFp !== 42) fail(`function-pointer call returned ${viaFp}, expected 42`);

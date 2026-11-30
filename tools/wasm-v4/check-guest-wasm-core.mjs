@@ -356,9 +356,14 @@ function hostOracle(bytes) {
 	for (let i = 0; i < 3; i++) instance.exports.c6os_tick();
 	const ticksAfterHost = Number(instance.exports.c6os_tick_count());
 	if (ticksAfterHost !== 3) fail('core', `3 host ticks advanced ${ticksAfterHost}`);
-	instance.exports.c6os_run();
+	const runCode = instance.exports.c6os_run();
 	const finalTicks = Number(instance.exports.c6os_tick_count());
 	const yields = Number(instance.exports.c6os_yield_count());
+	/* The catalogued runner (tools/wasm-run/run-wasm-core.js) takes the process
+	 * exit status from c6os_run()'s return value (wasm_syscall_exit_code()).
+	 * c6os wasm core only calls c6_wasm_exit() on the failure path, so fall
+	 * back to the returned status when the exit import was never invoked. */
+	if (exitCode === null) exitCode = Number(runCode);
 	const text = written.join('');
 	const checks = [
 		['hello', /c6os wasm core: hello\n/],

@@ -245,33 +245,85 @@ socket/DNS、PTY/作业控制、dlopen、强制配额与块设备语义。没有
 
 ## R6 当前进展与剩余阻塞
 
-`node tools/wasm-c6-compat/check-wasm-merge.mjs` PASS：guest 内 4 模块
-（core/tick/extra/fp）合并后，`fp_call_through(20,22)=42`，合并器确实把
-`call_indirect` 的模块内表索引按 `tablebase` 重定位；畸形输入仍逐项报错，
-native 工具 spawn 日志为空。`check-guest-wasm-core.mjs` 也已走通
-c6os 5 TU 的 guest 翻译、合并和 guest 结构验证：
+已达成（guest 内、`hostExec` 关闭）：
 
-```
-wasm-merge: 5 modules -> /c6os.wasm (121578 bytes, 78 defined funcs, 20 data segs)
-wasm-validate: PASS: wasm-validate: c6os
-```
+- `node tools/wasm-c6-compat/check-wasm-merge.mjs` → 最后一行
+  `PASS: guest wasm module merger`；4 模块 fixture 合并后
+  `fp_call_through(20,22)=42`，畸形输入（函数/code 计数不符、截断 LEB、
+  导出重名）仍逐项报错，native 工具 spawn 日志为空。
+- `timeout 120 node tools/wasm-v4/check-guest-wasm-core.mjs` → rc=0，
+  最后一行 `PASS: guest full wasm-core chain inside wasm-linux`。5 个真实
+  c6os TU 的 guest 翻译 → guest 合并
+  （`5 modules -> /c6os.wasm (127639 bytes, 78 defined funcs, 20 data segs)`）
+  → guest 结构验证（`PASS: wasm-validate: c6os`）→ 运行：
+  `oracle: init=ok ticks_after_host=3 tick_after_sleep=5 final_ticks=5
+  yields=0 now_calls=1 exit=0 host_writes=209B`；host oracle 的检查项要求
+  写入文本包含 `c6os wasm core: hello`、`ticks=3`、`clock=ok`、`sleep=2`、
+  `echo=from-host`、`brk=ok`、`badfd=ok`，任一缺失即 FAIL。
+- 结构检查：合并产物的 `WebAssembly.validate` 为 true，section id 为
+  1,2,3,4,5,7,9,10,11（无自定义 section）；guest 工具
+  `wasm-ll-link.wasm` / `wasm-merge.wasm` / `wasm-validate.wasm` 只导入
+  `linux.syscall` 与 `linux.get_thread_area`。产物本身导入 27 个
+  `env.c6_wasm_*`（c6os 宿主 ABI，由 oracle 桩解析），不再有未解析导入。
 
-但全链仍未 PASS：host oracle 调用合并后的 `c6os_run()` 会无限循环（用
-`tools/wasm-run/run-wasm-core.js` 对同一 `c6os.wasm` 复现，10s 超时），
-没有输出 `c6os wasm core: hello`。根因不是数据段或 wasm 结构，而是
-**跨模块函数指针的 table base 归属**：
+### 跨模块函数指针：物化点重定位
 
-- `wasm_core_main.ll` 用 `ptrtoint ptr @wasm_core_task to i64` 把任务入口
-  物化为 wasm table 索引，传给 `c6os_wasm` 的 `wasm_task_create` 保存；
-- `c6os_wasm` 的 `wasm_sched_run` 在**另一个模块**里执行 `call_indirect`；
-- 当前合并器只在调用点加“调用者模块”的 `tablebase`，不知道指针来自
-  `wasm_core_main`，于是调度到错误函数并进入死循环。
+- `wasm-ll-link.c` 在 `ptrtoint ptr @func` 处记录常量操作数在函数体中的
+  偏移，函数生成完后换算成**代码段 payload 绝对偏移**（含函数数 LEB 与
+  body size/locals），并在模块末尾写自定义 section `c6.fptr`：version 1、
+  `uleb(条目数)`、每项 `(uleb(绝对偏移), uleb(函数槽位))`。只记录
+  `ptrtoint ptr @function`；`ptrtoint getelementptr @global` 仍走数据段
+  重定位，不进入该表。
+- `wasm-merge.c` 解析 `c6.fptr` 并保存到对应模块，在最终改写的**精确代码
+  偏移**处把 `i32.const`/`i64.const` 加上该模块的 `tablebase`；改写前校验
+  原常量等于记录的槽位，重复命中、越界、条目未使用或尾部垃圾一律
+  `die()`。带 metadata 的模块不再在 `call_indirect` 前加
+  `i32.const base / i32.add`，避免二次相加；没有 metadata 的 legacy 模块
+  保留旧调用点加法并显式打日志，不做静默猜测。
+- 产物不写回 `c6.fptr`；`check-wasm-merge.mjs` 断言 metadata 非空、合并
+  结果在物化点出现 `[i64.const slot+base, local.set]`、不再出现调用点
+  `[i32.const base, i32.add, call_indirect]`；全链的
+  `wasm_core_task` 跨模块间接调用实测通过。
 
-下一步修复必须把函数指针在**物化点**（`ptrtoint ptr @func`）就重定位，而
-不是只在调用点加重定位；这需要 `wasm-ll-link` 输出函数指针常量位置元数据，
-`wasm-merge` 按该模块的 `tablebase` 改写，并同步更新 `check-wasm-merge` 的
-断言。修复前不得把“5 TU 可翻译/可合并/可结构验证”当成全核运行通过，也
-不得用 host oracle 超时冒充 PASS。
+### 同轮发现并修复的两个运行时缺陷与一个测试 oracle 缺陷
+
+1. **内联 `llvm.memset` 的循环退出分支深度错误**：长度归零后
+   `br 1` 回到 memset 循环自身（死循环），改为 `br 2` 跳出循环。修复前
+   `wasm_core_task` 本身都无法返回，这是“合并后调用 `c6os_run()`
+   不终止”的第二个根因。
+2. **所有函数的静态栈帧都从地址 0 开始**：callee 的 prologue 会覆盖
+   caller 的活动数据（例如 `emit` 的临时槽清零 `emit_dec` 的数字缓冲区，
+   导致数字输出为 NUL），合并后不同模块的帧也互相重叠。现改为**动态
+   栈指针**：`memory[0]` 保存共享 sp，prologue 计算
+   `base = sp ? sp : 1024; sp = base + frame`，每个 `ret` 前恢复
+   `sp = base`；alloca 地址为 `base + 帧内偏移`。跨模块调用与递归按
+   LIFO 正确嵌套；栈常量（0/1024/帧内偏移）都低于数据段基址 0x8000，
+   不会被数据重定位改写。
+3. **`check-c6os-ir` 的 IR oracle 也把每个嵌套调用放在 1024**：动态栈
+   修复后 callee 帧不再覆盖 caller，旧 oracle 却仍假设重叠，导致
+   `fd_alloc_desc` 期望 127、实际正确值 255。现按 `depth` 分配独立栈槽
+   （1024 + depth*3072，最深仍低于 0x8000），并修正 i64 写字节精度与
+   i32/i64 有符号比较；`fd_alloc_desc` 实测 255、IR-oracle 255，全部
+   `check-c6os-ir` 用例 PASS。
+
+### 剩余边界（未证明的部分）
+
+- core 阶段仍是 **host oracle only**：wasm32-linux guest 内没有嵌套 wasm
+  引擎，`wasm-core-run.wasm` 无法实例化 `/c6os.wasm`，因此
+  `core-stage=host oracle only (no guest core runner available)`。oracle
+  只实例化 guest 已产出的产物、确认导出行为，不生成或修复产物。它的退出
+  码优先取 `c6_wasm_exit()`，该导入未被调用时取 `c6os_run()` 的返回值
+  （即 `wasm_syscall_exit_code()`，与 `tools/wasm-run/run-wasm-core.js`
+  的既有契约一致）。为此本轮对
+  `tools/wasm-v4/check-guest-wasm-core.mjs` 做了这一处最小修正：原检查
+  忽略返回值，连 native 参考产物也会被判 `exit=null`。这是唯一一处
+  `tools/wasm-c6-compat/` 之外的测试驱动改动。
+- 动态栈只有 0x8000 以下预算（1024 起，globals 在 0x8000），没有 sp 上界
+  检查；当前调用深度远低于预算，若将来加深需补溢出判定。
+- `c6.fptr` 只覆盖函数指针常量；数据指针仍依赖数据段区间重定位。
+- 链接器/合并器只支持当前 c6 IR 用到的 MVP 子集；遇到不支持的形式仍显式
+  `unsupported` 报错并给出函数与行号，不静默跳过。
+
 
 ## 风险
 
