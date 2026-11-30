@@ -15662,3 +15662,26 @@ response，说明 **c6LOS 的 AUTH 根本没真正发射**（AP 没收到自然�
 **目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
 根因仍锁定为 MAC FIQ/TX-done 派发链需多周 RTOS 中断地基重构。
 本轮否证 TXQ_CLEAR，软件单变量路径进一步穷尽。基线稳定、工作区干净。
+
+### §3056-§3060 ★★★★★★ 第282轮：TXQ 诊断计数器决定性数据
+
+GDB 读现成诊断计数器（`g_s3_txq_nz/z/fl`，§2538）：
+```
+txq_nz=15104  txq_z=256  txq_fl=0  ppdu_q=0x3fce0d00
+d00=c16de070  d08=016de390 (bit31/30=0)
+```
+- `txq_fl=0`：**MAC 从未消费任何 TXQ 条目**（fl 是"非0→0"次数=MAC消费）。
+  ⇒ AUTH 帧已写入 TXQ（nz=15104），但 MAC 硬件从未取走它，永远不上射频。
+  这是比"中断派发"更上游的决定性证据：帧卡在 TXQ 提交后、MAC 消费前。
+- `0x60033d08=0x016de390` 最高两位=0（TXQ 使能位 bit31/30 未置）。
+  注释 §2473：`lmacTxFrame` 本应调 `hal_mac_txq_enable(q)` 置这两位。
+- 实验 `-DS3_TXQ_EN_FORCE`（发送时手动 `d08|=0xC0000000`）：
+  读回仍 `016de390`、`txq_fl=0`、tx=9、无 ACK/assoc、rst:c=0
+  ⇒ 置位被立刻清掉或未执行到，手动使能无效。已撤销恢复基线。
+
+### §3061 第282轮最终状态
+**目标未达成**：c6LOS 自身 GOT_IP/status=200/腾讯网全 0，`goal-1` 保持 active。
+新增决定性数据 `txq_fl=0`：帧卡在 TXQ 从未被 MAC 消费。
+这与 sub-40 的"断点是 MAC 消费 TXQ/TX-done 链"一致，仍需内核级
+windowed-ABI 中断地基重构（多周工程），非单变量可达。
+基线恢复：`cone0=126 tx=9 rst:c=0`、git 干净。
