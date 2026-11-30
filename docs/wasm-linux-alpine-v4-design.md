@@ -325,6 +325,65 @@ socket/DNS、PTY/作业控制、dlopen、强制配额与块设备语义。没有
   `unsupported` 报错并给出函数与行号，不静默跳过。
 
 
+## 第 5 轮（R7）：guest make 驱动全链（已达成）
+
+本轮把 R6 的直调链路改成 guest 自己的 GNU make 配方，而不是由 harness 逐个
+调用工具：
+
+- 新增模板 `tools/wasm-v4/Makefile.guest`（不覆盖仓库主 `Makefile`），目标
+  `check-wasm-core-guest`：5 个真实 c6os TU 经 guest `/bin/c6 --emit-llvm`
+  产出 IR，guest `/bin/wasm-ll-link` 逐个翻译成 wasm，guest
+  `/bin/wasm-merge` 合并为 guest 内 `build/wasm-core/c6os.wasm`，最后
+  guest `/bin/wasm-validate` 消费并结构验证该产物。配方行只出现这四个
+  guest 二进制；`clang`/`wasm-ld`/`node`/native c6 不出现，harness 在执行
+  前还会扫描模板、拒绝上述工具及任何非 guest 工具入口。
+- 新增 `tools/wasm-v4/check-guest-make-core.mjs`：把模板和 5 个源目录
+  （`include`、`abi/wasm-linux`、`port/wasm`、`tests/wasm`、`kernel`）放进
+  一次性 guest root，装入 `/bin/sh`（busybox.wasm）、Asyncify 版
+  `make-recipe-async.wasm`、guest c6/ll-link/merge/validate，然后只执行
+  `make -f /Makefile.guest check-wasm-core-guest`。`hostExec` 显式为
+  `{ enabled: false }`；承载该 guest 的 node 子进程 PATH 全部指向“被调用
+  即失败并记 log”的 native 工具 shim。native 阶段只交叉编译 guest 工具
+  镜像（c6.wasm 缺失时才运行 `build-c6.sh`），不参与 guest 产物生成。
+- 模板用 `.SECONDARY:` 保留中间 `.ll`/`.wasm` 供失败时定位阶段，用
+  `.DELETE_ON_ERROR:` 删除失败留下的半成品；输出目录由 harness 预建，
+  所以配方不需要 `mkdir`。
+
+实跑验收（本轮）：
+
+```
+$ timeout 300 node tools/wasm-v4/check-guest-make-core.mjs
+check-guest-make-core: make recipes executed: c6=5 ll-link=5 merge=1 validate=1
+check-guest-make-core: native tool spawn log: ""
+check-guest-make-core: artifact=build/wasm-core/c6os.wasm size=127639 bytes
+check-guest-make-core: oracle: init=ok ticks_after_host=3 tick_after_sleep=5 \
+  final_ticks=5 yields=0 now_calls=1 exit=0 host_writes=209B
+PASS: guest make check-wasm-core inside wasm-linux
+```
+
+rc=0，guest make 全程约 2.7s。guest 日志中可见 5 次
+`... recorded in c6.fptr`、`wasm-merge: 5 modules -> build/wasm-core/c6os.wasm
+(127639 bytes, 78 defined funcs, 20 data segs)` 以及
+`PASS: wasm-validate: c6os`。任一环失败按
+`BLOCKED at stage <preflight|build-guest-tools|make-recipe>` 或
+`FAIL at stage <make-recipe|c6|ll-link|merge|validate|oracle|harness>`
+结束，没有 PARTIAL 分支，也不会把 host oracle 的成功当成生成成功。
+回归 `timeout 300 node tools/wasm-v4/check-guest-wasm-core.mjs` 仍为 rc=0，
+末行 `PASS: guest full wasm-core chain inside wasm-linux`；两条路径的
+native tool spawn log 均为空，仓库主 `Makefile` 的 sha256 在运行前后一致。
+
+### R7 仍存在的边界（未证明的部分）
+
+- core 阶段仍是 **host oracle only**：guest 内没有嵌套 wasm 引擎或 guest
+  core runner，`c6os_run()` 由宿主实例化 guest 已产出的 `c6os.wasm` 后
+  确认（数字见上），宿主不生成、不修复产物。
+- 本轮只覆盖 c6os core 这一条 Makefile 链；V1 HTTPS、guest 内重新编译
+  make/busybox、guest 内 `git clone` 后再驱动该链等组合未在本轮验证。
+- `make-recipe-async.wasm` 与 `busybox.wasm` 仍是预先构建的 guest 镜像；
+  native 阶段只负责交叉编译 guest 工具镜像。
+- guest Makefile 的 `build/wasm-core/**` 目录由 harness 预建；在裸 guest
+  中单独运行该模板时需要先创建输出目录。
+
 ## 风险
 
 - wasm 单实例无真实 fork COW；线程需要 shared memory + futex + TLS 切换，
