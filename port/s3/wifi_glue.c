@@ -2107,6 +2107,26 @@ static int osi_queue_send(void *qh, void *item, u32 ticks)
     }
     return (r == 0) ? 1 : 0;
 }
+
+#ifdef S3_OSI_ISR_Q
+/* P1：槽104 专用无阻塞投递。
+ * IDF 的第三个参数是 `BaseType_t *hptw`，c6LOS 的 osi_queue_send 把它当 ticks，
+ * 于是 pp_post 传进来的 hptw 地址被当成巨大的 tick 数 → 走可阻塞的 put。
+ * 这里写得明确：永远 try_put，队列满就回写 hptw=0（ISR 内不请求 yield）。 */
+__attribute__((section(".flash.text"), noinline))
+static int osi_queue_send_from_isr(void *qh, void *item, void *hptw)
+{
+    WQ *q = wq_resolve(qh);
+#ifdef S3_OSI_ISR_HPTW
+    if (hptw != 0) { *(volatile u32 *)hptw = 1u; }  /* 强制在 ISR 内走槽48，验证 yield-pending */
+#else
+    if (hptw != 0) { *(volatile u32 *)hptw = 0u; }
+#endif
+    if (q == 0 || q->magic != WQ_MAGIC) { return 0; }
+    return (s3_w2c_queue_try_put((void *)&q->q, item) == 0) ? 1 : 0;
+}
+#endif
+
 /* 诊断记录区：0x50000300 放最近一次失败的线索，复位后 read-mem 可读 */
 #define QDIAG ((volatile u32 *)0x50000300u)
 
@@ -2147,6 +2167,19 @@ void s3_timer_dispatch_guarded(void)
             extern void os_task_yield_force(void);
             if (port_in_isr() == 0u) { os_task_yield_force(); }
         }
+#ifdef S3_OSI_ISR_SAFE
+        /* P1：在**任务上下文**消费 ISR 槽48 留下的 yield-pending。
+         * 放在已有的、已验证不会踩坏 a1 的让出点，不增加 IRAM 占用。 */
+        {
+            extern u32 port_in_isr(void);
+            extern void os_task_yield_force(void);
+            extern volatile u32 g_s3_osi_yield_pending;
+            if (g_s3_osi_yield_pending != 0u && port_in_isr() == 0u) {
+                g_s3_osi_yield_pending = 0u;
+                os_task_yield_force();
+            }
+        }
+#endif
     }
 #endif
 }
@@ -3121,7 +3154,19 @@ static u32 osi_task_ms_to_tick(u32 ms)
     return (ms * hz) / 1000u;
 }
 static u32 osi_task_get_max_priority(void) { HIT_OF(_task_get_max_priority); return 31u; }
-static void osi_task_yield_from_isr(void) { s3_w2c_task_yield(); }
+/* P1/S3_OSI_ISR_SAFE：槽48 在 ISR 里**只置 pending**，绝不调任务让出。
+ * 真正的让出在任务上下文的 s3_timer_dispatch_guarded 里消费（下面）。 */
+#ifdef S3_OSI_ISR_SAFE
+volatile u32 g_s3_osi_yield_pending;
+#endif
+static void osi_task_yield_from_isr(void)
+{
+#ifdef S3_OSI_ISR_SAFE
+    g_s3_osi_yield_pending = 1u;
+#else
+    s3_w2c_task_yield();
+#endif
+}
 static void osi_task_delay(u32 ticks)
 {
 #ifdef S3_DELAY_SOFT
@@ -5441,6 +5486,12 @@ static u32 osi_wifi_int_disable(void)
     volatile u32 *p = (volatile u32 *)(IRQ_RING_BASE + 0x40u);
 
     p[2] = p[2] + 1u;
+#ifdef S3_OSI_ISR_CRIT
+    /* P1：IDF 的 slot40 = portENTER_CRITICAL(_ISR)。单变量用 rsil 抬到
+     * 中断级（level 3 和 level 1 都实测过，真板均 67×rst:0xc，见报告），
+     * 任务/ISR 两种上下文都合法，且不产生 windowed 调用。 */
+    { u32 s; __asm__ __volatile__("rsil %0, 1" : "=r"(s)); return s; }
+#endif
     /* §§1169：**单核 + 无抢占** 下不需要真的关中断。
      * `pp_post` 在这个临界区里做 `pp_sig_cnt` 的读-改-写；
      * 我们原来走 `s3_w2c_irq_save()`（= `port_irq_save`，要写 PS 寄存器），
@@ -5456,9 +5507,21 @@ static void osi_wifi_int_restore(u32 state)
 
     (void)state;
     p[3] = p[3] + 1u;
+#ifdef S3_OSI_ISR_CRIT
+    /* P1：slot44 = portEXIT_CRITICAL(_ISR)，恢复 rsil 保存的 PS。 */
+    __asm__ __volatile__("wsr %0, ps; rsync" : : "r"(state));
+#endif
 }
 
+#ifdef S3_OSI_ISR_INISR
+static int osi_is_from_isr(void)
+{
+    extern u32 port_in_isr(void);
+    return (int)port_in_isr();
+}
+#else
 static int osi_is_from_isr(void) { return 0; }
+#endif
 
 /* 事件：库通过它上报 WIFI_EVENT/IP_EVENT。我们没接事件系统，但**记下来**：
  * 上板时 RTC 里能看到 event_base/event_id，就知道关联到哪一步了。 */
@@ -5804,7 +5867,11 @@ void s3_wifi_osi_init(void)
     OSI_SET(_queue_create,      osi_queue_create);
     OSI_SET(_queue_delete,      osi_queue_delete);
     OSI_SET(_queue_send,        osi_queue_send);
+#ifdef S3_OSI_ISR_Q
+    OSI_SET(_queue_send_from_isr, osi_queue_send_from_isr);
+#else
     OSI_SET(_queue_send_from_isr, osi_queue_send);
+#endif
     OSI_SET(_queue_send_to_back,  osi_queue_send);
     OSI_SET(_queue_send_to_front, osi_queue_send);
     /* §1019 最终判别实验的结论（接线已恢复）：把 `_queue_recv` 指向
@@ -12030,7 +12097,12 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
      * `ieee80211_ioctl_process` 的 `l8ui a8, a2, 1`（excvaddr=1），
      * 而库里那条 NULL 分支（0x42039fd5 打印 "ioctl process null msg"）
      * **打完不返回、直接落到解引用**，所以空消息一旦进队列必崩。 */
+#ifdef S3_PP23_PASS
+    /* P1 集成：只放行 TX-done 信号 pp_post(23,0)，其它 data==0 仍按 §1919 丢弃。 */
+    if (data == 0u && ppq != 23u) { return 0; }
+#else
     if (data == 0u) { return 0; }
+#endif
 #ifdef S3_DROP_PP6
     /* §1900 ★★★★ **丢掉 ppq==6 的 config/ioctl 消息。**
      * §1899 真板：泵 ppTask 时崩在 `ieee80211_ioctl_process` 内部

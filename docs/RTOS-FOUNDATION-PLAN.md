@@ -42,3 +42,17 @@
 - 仅 `/tmp/run-extra.sh` 烧 0x20000；绝不手改分区表/bootloader；
   GDB 必 `monitor resume`+`detach`；每次只改一个变量。
 - 多周工程，可跨多个 goal 轮次；每阶段完成必须真板验证并由监督者提交。
+
+## P1 进展（第2轮，sub-60）
+- 门控开关（默认全关、零回归）：`S3_OSI_ISR_SAFE`（槽48 yield-pending，
+  任务上下文消费）、`S3_OSI_ISR_Q`（槽104 无阻塞 try_put + hptw 修复）、
+  `S3_OSI_ISR_INISR`（is_from_isr=port_in_isr）、`S3_OSI_ISR_CRIT`
+  （槽40/44 rsil 实验——真板 67×rst:c，不可启用，需 P1b）、
+  `S3_PP23_PASS`（放行 pp_post(23,data=0)）。
+- **关键实证**：`hptw=1` 变体（强制 ISR 内走槽48 pending）使 rst:0xc
+  从 57→**0**，日志出现 `sched is null` ⇒ 信号已到 ppTask/
+  lmacProcessTxComplete，**OSI 槽造成的复位已消除、投递链打通**。
+- 剩余卡点：`sched is null`（nibble=4 TxError，P3 范畴）、
+  `lmacTxDone+0x7d` 软件自旋（lmacIsIdle()==0，hptw=0 变体）、
+  真临界区 rsil 致 67×rst:c（P1b windowed 地基）。
+- 默认构建零回归：`cone0=126 tx=9 rst:c=0 apfound=1`、bin md5 未变。
