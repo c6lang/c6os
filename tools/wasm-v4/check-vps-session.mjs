@@ -45,8 +45,11 @@
  *
  * Exit codes: 0 = every stage passed (exact PASS line below),
  *             1 = an available stage actually failed (FAIL at stage <name>),
- *             3 = BLOCKED at stage <name> (missing prerequisites, or the
- *                 `--https` clone cannot reach GitHub; nothing is faked).
+ *             3 = BLOCKED at stage <name> (missing prerequisites, a `--https`
+ *                 clone that cannot reach GitHub, or a cloned HEAD that
+ *                 predates the R7 WASM_GUEST Makefile -- observed against the
+ *                 unpushed origin; the clone result itself is still recorded,
+ *                 and nothing is faked).
  *
  * Success ends with exactly:
  *   PASS: V1-V3 scripted single-session clone+build inside wasm-linux
