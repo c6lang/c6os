@@ -16119,3 +16119,39 @@ TX-done 中断/RTOS 向量上下文地基，软件回调时序与消息合成均
 所有软件层（回调时序已解决、消息合成、寄存器、泵、过滤器、PHY、帧结构）
 与 MAC 层铁证（311× beacon not Tx done）一致指向：需多周 RTOS 中断
 地基重构。这是需独立立项的系统工程，非当前单变量作业可及。
+
+### §3168-§3173 第292轮 sub-56：beacon-not-Tx-done 线索穷尽（收官）
+
+最后一个 MAC 层线索的完整反汇编定位：
+- 字符串 `The previous beacon was not Tx done` 唯一引用在
+  `ieee80211_hostap_send_beacon_process@0x4202e748`（libnet80211）。
+- 精确检查（`0x4202e855`）：`bi=*g_beacon_idx; eb=g_beacon_eb[bi];
+  trc=*(eb+44); fl=*trc; bbci fl,23,...` —— 即 beacon ebuf 的 trc 头
+  **bit23（0x800000，"beacon 已入队等 TX-done"握手位）**。
+- bit23 置位点在 `ic_tx_pkt` 提交 beacon 前（`fl|=0x800000`）；
+  **唯一正常清除点 `ppProcTxDone@0x40382d46`：`*(trc+0)&=0xff7fffff`**
+  —— 正是 sub-49 已证伪的真实硬件 TX-done 链。
+- 触发门：`g_ic+0x214==1` 或 `g_ic+0x1e7==1 && +0x1e8!=0`（AP/softap
+  标志）；端口伪造 vif 通过此门致 STA 模式也跑 beacon 发送。
+
+单变量实验 `S3_BCN_DONE_CLEAR`：真板 `[bcnclr] trc=3fcd077c
+800412->412`（可写清），但下一次 beacon 提交立即重置位，硬件 TX-done
+不会来清 ⇒ 无法解锁 AUTH；该轮 apfound=0、无 assoc/GOT_IP。
+
+⇒ 最后线索与 sub-49 同源，不构成新突破口。
+
+已恢复基线：md5=a301de390db559ade76c4981f1837a38（wifi_glue.c=513979d9）、
+`cone0=126 tx=9 rst:c=0 apfound=1`、git 干净。
+
+### §3174 完整根因链收官（292 轮总结）
+c6LOS 连接失败的唯一根因 = **真实硬件 TX-done 中断及其 windowed-ABI
+RTOS 向量/上下文地基缺失**，导致：
+1. trc bit23（beacon 握手位）无清除 → MAC 日志 "previous beacon not Tx done"；
+2. rcGetSched 附着/our_tx_eb 依赖 lmacProcessTxSuccess ← 硬件 TX-done；
+3. AUTH 帧入队后无状态迁移 → 无 ACK/assoc → 无 GOT_IP/HTTPS。
+
+所有软件层路径（回调时序、消息合成、寄存器、泵、过滤器、PHY、帧结构、
+RC 槽、node 绑定、beacon 标志清理）全部穷尽并否证。已保留 3 个通用
+基础设施修复（门控，默认构建不受影响）：ic_set_trc、vif+228+state=2、
+以及多个对抗性纠错归档。**根因修复需独立立项的多周 RTOS 中断地基重构**，
+超出当前单变量作业边界。目标未达成，`goal-1` 保持 active。
