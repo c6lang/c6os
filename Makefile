@@ -109,7 +109,7 @@ S3_OBJ_FULL := $(BUILD)/obj/shell.o $(BUILD)/obj/cobs.o \
 S3_OBJ_WIFI := $(BUILD)/obj/idf_shim.o \
            $(BUILD)/obj/win_island.o $(BUILD)/obj/win_bridge.o \
            $(BUILD)/obj/irampad.o $(BUILD)/obj/phy_init_data.o $(BUILD)/obj/phy_cal_idf.o \
-           $(BUILD)/obj/wifi_glue.o $(BUILD)/obj/wifi_stub.o \
+           $(BUILD)/obj/wifi_glue.o $(BUILD)/obj/wifi_win2.o $(BUILD)/obj/wifi_stub.o \
            $(BUILD)/obj/lmac_tramp.o \
            $(BUILD)/obj/wpa_crypto.o
 
@@ -278,9 +278,20 @@ $(BUILD)/obj/irampad.o: port/s3/irampad.c $(S3_HDRS)
 # a0（§255 的对照实验），也可以用来排查"寄存器被 call0 改掉"类问题。
 S3_SHIM_OPT ?= -Os
 
-$(BUILD)/obj/wifi_glue.o: port/s3/wifi_glue.c $(S3_HDRS)
+$(BUILD)/obj/wifi_glue.o: port/s3/wifi_glue.c port/s3/wifi_win2.h $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) -mabi=$(S3_SHIM_ABI) $(S3_CDEFS) $(S3_SHIM_OPT) -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
+
+# §§NEW ★★★★★ **宽 retw 单元。**
+# windowed 函数尾的 `retw` 默认会被 gas 收窄成 `retw.n`，而窄格式不做窗口
+# 欠载检查：任务切回后祖先窗口还在栈里时，它就是非法指令（真板 cause=0、
+# pc=s3_ets_timer_dispatch+0xba 的 retw.n、ps.WOE=0/WINDOWSTART=0x6）。
+# wifi_glue.c **不能**整体加 -Wa,--no-transform：gas 一关 transform 就不再
+# 做分支松弛，编译器直出的窄分支（bnez.n 等）位移越界就汇编报错（见 lwIP
+# 那段注释）。所以把恢复点上那批函数单独放这个小文件里，只对它关 transform。
+$(BUILD)/obj/wifi_win2.o: port/s3/wifi_win2.c port/s3/wifi_win2.h $(S3_HDRS)
+	@mkdir -p $(BUILD)/obj
+	$(XTGCC) -mabi=$(S3_SHIM_ABI) $(S3_CDEFS) $(S3_SHIM_OPT) -Wa,--no-transform -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
 
 $(BUILD)/obj/wpa_crypto.o: port/s3/wpa_crypto.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj

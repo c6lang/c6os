@@ -1300,3 +1300,46 @@ s3_win_call_wifi_isr:
     l32i    a15, a1, 16
     addi    a1, a1, 32
     BRIDGE_RET
+
+/* §§NEW void s3_win_call_timer_dispatch(void) —— 从 call0 调 windowed 的
+ * s3_ets_timer_dispatch()（console.c 的 s3_tick_consume 每轮都要泵它）。
+ *
+ * 根因：原来 console.c 直接调，编译器生成 `l32r a9,<fn>` + `jx a9` 的尾跳，
+ * 没有设置 PS.WOE、a0 也没有窗口标签。被调者尾部（`entry a1,32` 之后唯一的
+ * 一条）`retw.n` 在 WINDOWBASE 处发现窗口欠载 —— 窄格式不做欠载检查，
+ * 直接 IllegalInstruction（真板：cause=0、pc=0x4201355e =
+ * s3_ets_timer_dispatch+0xba、ps=0x60c10 里 WOE=0 / WINDOWSTART=0x6）。
+ * 修法同 s3_win_call_phy_cal：call0 侧存好 a0/a12..a15 与 PS，打开 WOE，
+ * 用 `call8` 让窗口按 windowed ABI 轮转，返回后恢复再 `ret`。 */
+    .align  4
+9:  .word   s3_ets_timer_dispatch     /* 目标在 .flash.text，超出 call8 的±128KB：
+                                       * 用 l32r 取地址再 callx8（窗口语义同 call8）。 */
+    .align  4
+    .global s3_win_call_timer_dispatch
+    .type   s3_win_call_timer_dispatch, @function
+s3_win_call_timer_dispatch:
+    addi    a1, a1, -32
+    s32i    a0, a1, 0
+    s32i    a12, a1, 4
+    s32i    a13, a1, 8
+    s32i    a14, a1, 12
+    s32i    a15, a1, 16
+    rsr     a12, ps
+    s32i    a12, a1, 20
+    movi    a13, 1
+    slli    a13, a13, 18            /* PS.WOE */
+    or      a12, a12, a13
+    wsr     a12, ps
+    rsync
+    l32r    a8, 9b
+    callx8  a8
+    l32i    a12, a1, 20
+    wsr     a12, ps
+    rsync
+    l32i    a0, a1, 0
+    l32i    a12, a1, 4
+    l32i    a13, a1, 8
+    l32i    a14, a1, 12
+    l32i    a15, a1, 16
+    addi    a1, a1, 32
+    BRIDGE_RET
