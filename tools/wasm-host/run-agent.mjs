@@ -95,6 +95,15 @@ function redactAll(text, secrets) {
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<redacted-session>');
   return s.replace(/\s+/g, ' ').trim();
 }
+// A completed tool call reports the command, its exit status and the captured
+// stdout instead of a greeting ("✓ Bash ... exit 0", "Command: ... Exact
+// stdout: ...").  Accept that shape, but never mistake TLS/handshake logging
+// for the model's answer.
+function toolReply(text) {
+  const t = String(text || '');
+  if (!t || /\[TLS\]|\[HS\]|ClientHello/i.test(t)) return '';
+  return /✓\s*Bash|exact stdout|Command:|exit(?:\s+code)?\s+0\b/i.test(t) ? t : '';
+}
 function replyFromWrites(written, secrets) {
   const chunks = written.map(w => redactAll(w.buf.toString('utf8'), secrets).trim());
   // The final answer is written as several small chunks after the handshake.
@@ -104,6 +113,7 @@ function replyFromWrites(written, secrets) {
   }
   const tail = chunks.slice(start).filter(Boolean).join('').trim();
   if (/^(Hi|Hello|Hey)\b/.test(tail) || /"content"\s*:/.test(tail)) return tail.slice(0, 220);
+  if (toolReply(tail)) return tail.slice(0, 220);
   for (let i = chunks.length - 1; i >= 0; i--) {
     const t = chunks[i];
     if (t && t.length <= 500 && !t.includes('[') && /^(Hi|Hello|Hey)\b/.test(t)) return t;
