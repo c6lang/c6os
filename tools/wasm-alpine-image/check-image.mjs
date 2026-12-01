@@ -17,7 +17,13 @@
  *   6. run ps/top -b -n 1/free, date/uptime, dmesg and read
  *      /proc/self/stat + /proc/meminfo, requiring live rows/values/kernel
  *      log lines (the old static /proc/self/exe link is gone);
- *   7. check bin/busybox --list matches the pinned 43-applet set;
+ *   7. check bin/busybox --list matches the pinned 48-applet set (including
+ *      ifconfig and ping) and that /usr/bin/curl is an executable POSIX-sh
+ *      front end for the real /bin/wget, invoked as the guest path
+ *      /usr/bin/curl through /bin/sh (never the host image path; the image
+ *      BusyBox has no '['/'test' applet, so any "[: not found" is a
+ *      failure): exact --version, usage/exit 2 paths and the /etc/profile
+ *      curl() fallback;
  *   8. on a scratch copy of the image (never mutating the build artifact),
  *      run the real integrated apk-tools lifecycle:
  *        apk --version
@@ -66,10 +72,11 @@ const HELLO_LINE = 'hello from wasm apk';
 const HELLO_PACKAGE = 'hello-1.0-r0';
 const APPLETS = [
 	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'dmesg', 'du', 'echo',
-	'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
-	'ls', 'mkdir', 'mount', 'nc', 'nslookup', 'printf', 'ps', 'pwd', 'rm',
-	'sed', 'sh', 'sleep', 'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr',
-	'true', 'uname', 'uptime', 'vi', 'wc', 'wget', 'which', 'xargs',
+	'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'ifconfig', 'kill',
+	'less', 'ls', 'mkdir', 'mount', 'nc', 'nslookup', 'ping', 'printf', 'ps',
+	'pwd', 'rm', 'sed', 'sh', 'sleep', 'sort', 'stat', 'tail', 'tar', 'top',
+	'touch', 'tr', 'true', 'uname', 'uptime', 'vi', 'wc', 'wget', 'which',
+	'xargs',
 ];
 
 function fail(message, detail) {
@@ -210,6 +217,7 @@ for (const applet of APPLETS) {
 const REQUIRED_FILES = [
 	'bin/busybox',
 	'usr/bin/apk',
+	'usr/bin/curl',
 	'etc/profile',
 	'etc/passwd',
 	'etc/hostname',
@@ -227,6 +235,23 @@ const REQUIRED_FILES = [
 ];
 for (const required of REQUIRED_FILES) {
 	if (!manifest.files.some((f) => f.path === required)) fail(`missing file: ${required}`);
+}
+
+/* /usr/bin/curl is a generated shell front end for the real /bin/wget.  It
+ * must stay executable, POSIX-sh clean, and both the applet tools and the
+ * color environment must be present in the image. */
+const curlEntry = manifest.files.find((f) => f.path === 'usr/bin/curl');
+const curlMode = typeof curlEntry.mode === 'number'
+	? curlEntry.mode
+	: parseInt(String(curlEntry.mode), 8);
+if (curlMode !== 0o755) {
+	fail(`usr/bin/curl mode ${(curlMode || 0).toString(8)}, expected 755`);
+}
+const profileText = fs.readFileSync(path.join(IMAGE, 'etc/profile'), 'utf8');
+for (const needle of ['LS_COLORS=', 'TERM=', 'PS1=', '/usr/bin/curl']) {
+	if (!profileText.includes(needle)) {
+		fail(`etc/profile does not export/use ${needle}`);
+	}
 }
 for (const dir of ['bin', 'dev', 'etc', 'etc/apk', 'home', 'home/user', 'lib',
 	'lib/apk', 'lib/apk/db', 'proc', 'repo', 'repo/wasm', 'repo/wasm/wasm32',
@@ -545,6 +570,103 @@ const missing = APPLETS.filter((a) => !actual.includes(a));
 const extra = actual.filter((a) => !APPLETS.includes(a));
 if (missing.length) fail(`busybox --list is missing: ${missing.join(', ')}`);
 if (extra.length) fail(`busybox --list has unexpected applets: ${extra.join(', ')}`);
+
+/* ---- 7. curl (wget-compatible subset) ---------------------------------- */
+
+/*
+ * /usr/bin/curl is a POSIX-sh front end for the real /bin/wget.  The Node
+ * host can only execute wasm images, so run the script through the guest's
+ * own /bin/sh here (the same bytes an interactive ash reads); --version and
+ * the two error paths need no network and are deterministic.
+ *
+ * Always name the script by its GUEST path: /usr/bin/curl is the only name a
+ * guest process can see, and the host image path must never leak into argv.
+ * The image BusyBox is built without the '[' and 'test' applets, so a
+ * regression there shows up as "[: not found" and is asserted against below.
+ */
+const CURL = '/usr/bin/curl';
+const CURL_VERSION = 'curl (wget-compatible subset, BusyBox v1.38.0)';
+const curlEnv = { PATH: '/bin:/usr/bin', HOME: '/home/user', TERM: 'dumb' };
+
+/* Static guard: no test-bracket command may reappear in the generated script
+ * (the help text may still say "[options]"; a command is a bracket that owns
+ * whitespace, as in "while [ $# -gt 0 ]"). */
+const curlScriptText = fs.readFileSync(path.join(IMAGE, 'usr/bin/curl'), 'utf8');
+if (/\[\s/.test(curlScriptText)) {
+	fail(`usr/bin/curl calls the '[' builtin, but the image BusyBox has no '[' applet`);
+}
+
+function assertNoTestBuiltin(label, res) {
+	const text = `${res.stdout || ''}${res.stderr || ''}`;
+	for (const needle of ['[: not found', 'test: not found']) {
+		if (text.includes(needle)) {
+			fail(
+				`${label}: BusyBox has no '['/'test' applet but the run printed ` +
+					JSON.stringify(needle),
+				`--- stdout ---\n${res.stdout || ''}--- stderr ---\n${res.stderr || ''}`
+			);
+		}
+	}
+}
+
+const curlVersion = runGuest(path.join(IMAGE, 'bin/sh'),
+	['sh', CURL, '--version'], {
+		cwd: '/', env: curlEnv, label: `sh ${CURL} --version`,
+	});
+assertNoTestBuiltin(`sh ${CURL} --version`, curlVersion);
+if (curlVersion.status !== 0) {
+	fail(`sh ${CURL} --version exited with status ${curlVersion.status ?? 'signal'}`,
+		curlVersion.stderr);
+}
+const curlVersionLine = (curlVersion.stdout || '').trim();
+if (curlVersionLine !== CURL_VERSION) {
+	fail(`sh ${CURL} --version printed ${JSON.stringify(curlVersionLine)}`,
+		`expected exactly ${JSON.stringify(CURL_VERSION)}`);
+}
+const curlNoUrl = runGuest(path.join(IMAGE, 'bin/sh'), ['sh', CURL], {
+	cwd: '/', env: curlEnv, label: `sh ${CURL} (no URL)`,
+});
+assertNoTestBuiltin(`sh ${CURL} (no URL)`, curlNoUrl);
+if (curlNoUrl.status !== 2) {
+	fail(`sh ${CURL} without a URL exited ${curlNoUrl.status ?? 'signal'}, expected 2`,
+		curlNoUrl.stderr);
+}
+if (!/Usage: curl/.test(curlNoUrl.stderr || '')) {
+	fail(`sh ${CURL} without a URL did not print its usage`, curlNoUrl.stderr);
+}
+const curlRejected = runGuest(path.join(IMAGE, 'bin/sh'),
+	['sh', CURL, '-X', 'POST', 'http://127.0.0.1/'], {
+		cwd: '/', env: curlEnv, label: `sh ${CURL} -X`,
+	});
+assertNoTestBuiltin(`sh ${CURL} -X`, curlRejected);
+if (curlRejected.status !== 2) {
+	fail(`sh ${CURL} -X exited ${curlRejected.status ?? 'signal'}, expected 2`,
+		curlRejected.stderr);
+}
+if (!/unsupported option '-X'/.test(curlRejected.stderr || '')) {
+	fail(`sh ${CURL} -X did not report the unsupported option`, curlRejected.stderr);
+}
+const curlHelp = runGuest(path.join(IMAGE, 'bin/sh'),
+	['sh', CURL, '--help'], {
+		cwd: '/', env: curlEnv, label: `sh ${CURL} --help`,
+	});
+assertNoTestBuiltin(`sh ${CURL} --help`, curlHelp);
+if (curlHelp.status !== 0 || !/-o FILE/.test(curlHelp.stdout || '') ||
+	!/--remote-name/.test(curlHelp.stdout || '')) {
+	fail(`sh ${CURL} --help does not document -o/-O`, curlHelp.stdout + curlHelp.stderr);
+}
+const profileCurl = runGuest(path.join(IMAGE, 'bin/sh'),
+	['sh', '-c', '. /etc/profile; curl --version'], {
+		cwd: '/', env: curlEnv, label: 'profile curl()',
+	});
+assertNoTestBuiltin('profile curl()', profileCurl);
+if (profileCurl.status !== 0 ||
+	!String(profileCurl.stdout || '').includes(CURL_VERSION)) {
+	fail('/etc/profile does not expose a working curl() fallback',
+		profileCurl.stdout + profileCurl.stderr);
+}
+console.error(`check-image: sh ${CURL} --version -> ${curlVersionLine} ` +
+	'(guest path, no-URL/-X exit 2, no "[", profile curl() works)');
 
 /* ---- 8. real apk-tools lifecycle on a scratch image --------------------- */
 
