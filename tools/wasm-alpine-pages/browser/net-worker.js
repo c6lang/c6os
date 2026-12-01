@@ -33,7 +33,7 @@
 /* Command numbers; keep in sync with net-bridge.mjs. */
 const CMD = Object.freeze({
   SOCKET: 1, CONNECT: 2, SEND: 3, RECV: 4, SENDTO: 5, RECVFROM: 6,
-  CLOSE: 7, GETSOCKOPT: 8, POLL: 9, STATS: 10,
+  CLOSE: 7, GETSOCKOPT: 8, POLL: 9, STATS: 10, ICMP: 11,
 });
 
 /* Linux asm-generic errno values (negative). */
@@ -93,6 +93,14 @@ const stats = {
   dnsAnswers: 0,
   lastQname: '',
   lastQtype: 0,
+  icmpAttempts: 0,
+  icmpOk: 0,
+  icmpFailed: 0,
+  icmpOpened: 0,
+  icmpErrors: 0,
+  icmpLastHost: '',
+  icmpLastRtt: 0,
+  icmpLastTtl: 0,
   lastError: '',
   events: [],
 };
@@ -473,6 +481,341 @@ function readiness(sock) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* ICMP echo through the relay's /icmp endpoint                              */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * A browser cannot open an ICMP socket, so the relay runs the host's real
+ * `ping` and returns its measured RTT/TTL.  This worker turns that measurement
+ * into the *synthetic* ICMP echo reply the guest sees.
+ *
+ * Honest-by-construction rules:
+ *   - no TCP fallback and no local echo: if /icmp is not deployed (404, close
+ *     before open, CORS/blocked upgrade) the call fails with EOPNOTSUPP;
+ *   - a reply without numeric rttMs/ttl is a failure, never a zero RTT;
+ *   - the packet handed back is explicitly synthetic (documented in
+ *     tools/ws-relay/PROTOCOL.md).  Only the numbers come from real ICMP.
+ */
+const ICMP_SOCKET_ERROR = 'ICMP relay unavailable';
+
+function bytesToBase64(bytes) {
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(text);
+}
+
+function base64ToBytes(value) {
+  if (typeof value !== 'string' || !value) return new Uint8Array(0);
+  const raw = atob(value);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+function icmpUrlFor(host) {
+  const base = relayBase();
+  if (!base) {
+    throw Object.assign(new Error('ICMP relay unavailable: no relay URL configured'), {
+      syserrno: E.EOPNOTSUPP,
+      icmpCode: 'unavailable',
+    });
+  }
+  return base + '/icmp?host=' + encodeURIComponent(host);
+}
+
+/* Map a relay/transport failure onto the errno the guest will actually see. */
+function icmpErrno(code) {
+  switch (code) {
+    case 'unavailable':
+    case 'ping-missing':
+    case 'protocol':
+    case 'relay-invalid':
+      return E.EOPNOTSUPP;
+    case 'timeout':
+      return E.ETIMEDOUT;
+    case 'busy':
+      return E.EAGAIN;
+    case 'no-answer':
+      return E.EHOSTUNREACH;
+    case 'bad-host':
+    case 'bad-request':
+      return E.EINVAL;
+    default:
+      return E.EIO;
+  }
+}
+
+function checksum16(bytes) {
+  let sum = 0;
+  for (let i = 0; i + 1 < bytes.length; i += 2) sum += (bytes[i] << 8) | bytes[i + 1];
+  if (bytes.length & 1) sum += bytes[bytes.length - 1] << 8;
+  while (sum >>> 16) sum = (sum & 0xffff) + (sum >>> 16);
+  return (~sum) & 0xffff;
+}
+
+/* ICMP echo reply (type 0) built from the request's id/seq/payload. */
+function buildIcmpEchoReply(id, seq, payload) {
+  const out = new Uint8Array(8 + payload.length);
+  out[0] = 0;                                  // type 0 = echo reply
+  out[1] = 0;                                  // code
+  out[4] = (id >>> 8) & 0xff;
+  out[5] = id & 0xff;
+  out[6] = (seq >>> 8) & 0xff;
+  out[7] = seq & 0xff;
+  out.set(payload, 8);
+  const sum = checksum16(out);
+  out[2] = (sum >>> 8) & 0xff;
+  out[3] = sum & 0xff;
+  return out;
+}
+
+function writeIpv4(bytes, offset, text) {
+  const parts = String(text || '').split('.');
+  if (parts.length !== 4) return;
+  for (let i = 0; i < 4; i++) {
+    const value = Number(parts[i]);
+    bytes[offset + i] = Number.isInteger(value) && value >= 0 && value <= 255 ? value : 0;
+  }
+}
+
+/*
+ * Optional convenience for a SOCK_RAW reader: an IPv4 header in front of the
+ * synthetic ICMP reply.  Every field here is synthetic bookkeeping; the
+ * destination is the guest's own virtual loopback address because this image
+ * has no other local address.  Consumers that only need the ICMP message use
+ * `packet` and ignore this.
+ */
+function buildIpv4Packet(src, ttl, icmpBytes) {
+  const out = new Uint8Array(20 + icmpBytes.length);
+  out[0] = 0x45;
+  out[2] = (out.length >>> 8) & 0xff;
+  out[3] = out.length & 0xff;
+  out[6] = 0x40;                               // DF
+  out[8] = ttl & 0xff;
+  out[9] = 1;                                  // IPPROTO_ICMP
+  writeIpv4(out, 12, src);
+  writeIpv4(out, 16, '127.0.0.1');
+  const sum = checksum16(out.subarray(0, 20));
+  out[10] = (sum >>> 8) & 0xff;
+  out[11] = sum & 0xff;
+  out.set(icmpBytes, 20);
+  return out;
+}
+
+const icmpSockets = new Map(); // host -> entry (one /icmp WebSocket per host)
+
+function createIcmpEntry(host) {
+  const entry = {
+    host, url: '', ws: null, opened: false, dead: false, error: '', closeCode: 0,
+    waiters: new Map(), tail: Promise.resolve(),
+  };
+  let settleReady = null;
+  entry.ready = new Promise((resolve) => { settleReady = resolve; });
+  const ready = (value) => {
+    if (!settleReady) return;
+    const fn = settleReady;
+    settleReady = null;
+    fn(value);
+  };
+
+  let url;
+  try {
+    url = icmpUrlFor(host);
+  } catch (error) {
+    entry.dead = true;
+    entry.error = String((error && error.message) || error);
+    ready(false);
+    return entry;
+  }
+  entry.url = url;
+
+  let ws;
+  try {
+    ws = new WebSocket(url);
+  } catch (error) {
+    entry.dead = true;
+    entry.error = ICMP_SOCKET_ERROR + ' (' + url + '): ' + (error && error.message);
+    ready(false);
+    return entry;
+  }
+  entry.ws = ws;
+
+  const failAll = (message) => {
+    for (const waiter of entry.waiters.values()) {
+      try { waiter.fail(message); } catch (_) { /* ignore */ }
+    }
+    entry.waiters.clear();
+  };
+
+  ws.onopen = () => {
+    entry.opened = true;
+    stats.icmpOpened++;
+    pushEvent('icmpOpen', -1, 0, host);
+    ready(true);
+  };
+  ws.onmessage = (event) => {
+    let text = '';
+    if (typeof event.data === 'string') text = event.data;
+    else if (typeof ArrayBuffer !== 'undefined' && event.data instanceof ArrayBuffer) {
+      text = bytesToText(new Uint8Array(event.data));
+    } else {
+      return;
+    }
+    let msg;
+    try { msg = JSON.parse(text); } catch (_) { return; }
+    if (!msg || typeof msg !== 'object') return;
+    const waiter = entry.waiters.get((Number(msg.id) | 0) & 0xffff);
+    if (!waiter) return;
+    entry.waiters.delete((Number(msg.id) | 0) & 0xffff);
+    waiter.done(msg);
+  };
+  ws.onerror = () => {
+    stats.icmpErrors++;
+    if (!entry.error) entry.error = ICMP_SOCKET_ERROR + ' (' + url + ')';
+    noteError(entry.error);
+  };
+  ws.onclose = (ev) => {
+    entry.dead = true;
+    entry.closeCode = ev && ev.code ? ev.code : 0;
+    if (!entry.opened) {
+      // A page cannot read the 404 the relay answered before the upgrade, so
+      // the only honest classification is "the endpoint is not usable".
+      entry.error = entry.error || (ICMP_SOCKET_ERROR + ' (' + url + ', close ' +
+        entry.closeCode + ')');
+      stats.icmpErrors++;
+      noteError(entry.error);
+    }
+    if (icmpSockets.get(host) === entry) icmpSockets.delete(host);
+    ready(false);
+    failAll(entry.error || (ICMP_SOCKET_ERROR + ' (close ' + entry.closeCode + ')'));
+  };
+  return entry;
+}
+
+function icmpEntryFor(host) {
+  const existing = icmpSockets.get(host);
+  if (existing && !existing.dead && existing.ws && existing.ws.readyState <= 1) {
+    return existing;
+  }
+  const entry = createIcmpEntry(host);
+  icmpSockets.set(host, entry);
+  return entry;
+}
+
+/* One exchange at a time per entry: the relay allows one in-flight probe. */
+function icmpSend(entry, frame, timeoutMs) {
+  const run = () => new Promise((resolve) => {
+    if (entry.dead || !entry.ws || entry.ws.readyState !== 1) {
+      resolve({
+        ok: false, code: 'unavailable',
+        error: entry.error || 'ICMP relay socket is not open',
+      });
+      return;
+    }
+    const key = (frame.id | 0) & 0xffff;
+    let timer = null;
+    entry.waiters.set(key, {
+      done(msg) {
+        if (timer) clearTimeout(timer);
+        resolve(msg);
+      },
+      fail(message) {
+        if (timer) clearTimeout(timer);
+        resolve({ ok: false, code: 'unavailable', error: message });
+      },
+    });
+    timer = setTimeout(() => {
+      entry.waiters.delete(key);
+      resolve({
+        ok: false, code: 'timeout',
+        error: 'ICMP relay did not answer within ' + timeoutMs + ' ms',
+      });
+    }, Math.max(500, timeoutMs));
+    try {
+      entry.ws.send(JSON.stringify(frame));
+    } catch (error) {
+      entry.waiters.delete(key);
+      clearTimeout(timer);
+      resolve({
+        ok: false, code: 'unavailable',
+        error: 'ICMP relay send failed: ' + (error && error.message),
+      });
+    }
+  });
+  const task = entry.tail.then(run, run);
+  entry.tail = task.then(() => {}, () => {});
+  return task;
+}
+
+function validIcmpHost(host) {
+  if (!host || host.length > 255) return false;
+  if (isIPv4(host)) return true;
+  if (host.startsWith('-') || host.includes('..')) return false;
+  return /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/i.test(host);
+}
+
+/**
+ * spec: { host, id, seq, timeoutMs, payload(base64) } -> measurement record.
+ * Never fabricates a result: any failure comes back as { ok:false, code }.
+ */
+async function icmpEcho(spec) {
+  const host = String((spec && spec.host) || '').trim();
+  if (!validIcmpHost(host)) {
+    return { ok: false, code: 'bad-host', error: 'ICMP host must be an IPv4 literal or hostname' };
+  }
+  const id = Number.isInteger(spec.id) ? spec.id & 0xffff : 0;
+  const seq = Number.isInteger(spec.seq) ? spec.seq & 0xffff : 0;
+  let timeoutMs = Number(spec.timeoutMs);
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) timeoutMs = 2000;
+  timeoutMs = Math.round(Math.max(200, Math.min(timeoutMs, 30000)));
+  const payload = typeof spec.payload === 'string' ? spec.payload : '';
+  stats.icmpLastHost = host;
+
+  const entry = icmpEntryFor(host);
+  const opened = await entry.ready;
+  if (!opened) {
+    return {
+      ok: false, code: 'unavailable',
+      error: entry.error || (ICMP_SOCKET_ERROR + ' for ' + host),
+    };
+  }
+  const reply = await icmpSend(entry, { type: 'echo', id, seq, timeoutMs, payload },
+    timeoutMs + 2500);
+  if (!reply || reply.type !== 'reply') {
+    return { ok: false, code: 'protocol', error: 'ICMP relay sent a malformed frame' };
+  }
+  if (reply.ok !== true) {
+    return {
+      ok: false,
+      code: typeof reply.code === 'string' ? reply.code : 'icmp-failed',
+      error: String(reply.error || 'ICMP probe failed'),
+    };
+  }
+  const rttMs = Number(reply.rttMs);
+  const ttl = Number(reply.ttl);
+  if (!Number.isFinite(rttMs) || rttMs < 0 || !Number.isInteger(ttl) || ttl < 1 || ttl > 255) {
+    return { ok: false, code: 'relay-invalid', error: 'ICMP relay reply has no real rtt/ttl' };
+  }
+  const src = typeof reply.src === 'string' && isIPv4(reply.src) ? reply.src : host;
+  const payloadBytes = base64ToBytes(typeof reply.payload === 'string' ? reply.payload : payload);
+  const icmpPacket = buildIcmpEchoReply(id, seq, payloadBytes);
+  stats.icmpLastRtt = rttMs;
+  stats.icmpLastTtl = ttl;
+  pushEvent('icmp', -1, Math.round(rttMs), host + ' ttl=' + ttl);
+  return {
+    ok: true,
+    rttMs,
+    ttl,
+    src,
+    // Synthetic echo reply (ICMP message only) + optional IPv4 wrapper.
+    icmpPacket,
+    ipPacket: buildIpv4Packet(src, ttl, icmpPacket),
+  };
+}
+
+/* ------------------------------------------------------------------------- */
 /* Command dispatch                                                          */
 /* ------------------------------------------------------------------------- */
 
@@ -631,6 +974,50 @@ async function dispatch(kind, args, req) {
 
     case CMD.STATS:
       return { ret: 0, buf: new TextEncoder().encode(JSON.stringify(stats)) };
+
+    /*
+     * ICMP echo: req is JSON { host, id, seq, timeoutMs, payload(base64) }.
+     * Success -> { ret: 0, buf: JSON { ok:true, rttMs, ttl, src, packet,
+     * ipPacket } }.  Failure -> { ret: -errno, buf: JSON { ok:false, code,
+     * error } } so the bridge can both throw the honest errno and show why.
+     */
+    case CMD.ICMP: {
+      let spec;
+      try {
+        spec = JSON.parse(bytesToText(req));
+      } catch (_) {
+        return {
+          ret: E.EINVAL,
+          buf: new TextEncoder().encode(JSON.stringify({
+            ok: false, code: 'bad-request', error: 'ICMP request is not JSON',
+          })),
+        };
+      }
+      stats.icmpAttempts++;
+      const result = await icmpEcho(spec && typeof spec === 'object' ? spec : {});
+      const encode = (value) => new TextEncoder().encode(JSON.stringify(value));
+      if (!result.ok) {
+        stats.icmpFailed++;
+        noteError('icmp ' + result.error);
+        pushEvent('icmpFail', -1, 0, result.code + ' ' + result.error);
+        return {
+          ret: icmpErrno(result.code),
+          buf: encode({ ok: false, code: result.code, error: result.error }),
+        };
+      }
+      stats.icmpOk++;
+      return {
+        ret: 0,
+        buf: encode({
+          ok: true,
+          rttMs: result.rttMs,
+          ttl: result.ttl,
+          src: result.src,
+          packet: bytesToBase64(result.icmpPacket),
+          ipPacket: bytesToBase64(result.ipPacket),
+        }),
+      };
+    }
 
     default:
       return { ret: -38 }; // ENOSYS

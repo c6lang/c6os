@@ -2,13 +2,13 @@
 
 This directory is task **B1** of `docs/wasm-browser-design.md`.
 
-A browser cannot open raw TCP sockets or send UDP DNS. A static page (GitHub
-Pages included) also has no server-side egress. The browser agent therefore
-needs two separate pieces:
+A browser cannot open raw TCP sockets, send UDP DNS, or send ICMP. A static page
+(GitHub Pages included) also has no server-side egress. The browser agent
+therefore needs three separate pieces:
 
 | Piece | Where it runs | What it does |
 |---|---|---|
-| this relay (`relay-server.mjs`) | a real host you deploy (node / Deno / Cloudflare Worker) | tunnels opaque bytes between one WebSocket and one TCP connection |
+| this relay (`relay-server.mjs`) | a real host you deploy (node / Deno / Cloudflare Worker) | tunnels opaque bytes between one WebSocket and one TCP connection, and answers `/icmp` by running the host's real `ping` |
 | DoH (`doh.mjs`) | the browser page itself | resolves A/AAAA over `fetch()` to Cloudflare DoH, no UDP 53 |
 | `client.mjs` | node only | wraps the relay WebSocket as a `stream.Duplex` for `tls.connect({socket})` |
 
@@ -21,8 +21,9 @@ ciphertext and never sees the HTTP body or API key.
 
 - `relay-server.mjs` — dependency-free node WebSocket server (RFC 6455
   handshake/framing implemented locally) that bridges `/connect` to
-  `net.connect`. Supports multiple concurrent tunnels, close/error cleanup,
-  optional `RELAY_PROXY` HTTP CONNECT egress and an `Origin` allowlist.
+  `net.connect` and answers `/icmp` by spawning the host `ping`. Supports
+  multiple concurrent tunnels, close/error cleanup, optional `RELAY_PROXY` HTTP
+  CONNECT egress and an `Origin` allowlist.
 - `netutil.mjs` — node-only TCP/CONNECT/HTTPS helpers shared by the server and
   the node DoH fallback.
 - `doh.mjs` — browser/node DoH JSON resolver. `resolveHost()` returns one
@@ -33,7 +34,13 @@ ciphertext and never sees the HTTP body or API key.
 - `check.mjs` — acceptance: local echo through the relay (raw browser-style
   WebSocket + two concurrent Duplex clients), DoH resolution, and a real TLS
   handshake + HTTP GET to `opencode.ai:443` through the relay.
-- `PROTOCOL.md` — wire contract and browser-side interface.
+- `check-icmp.mjs` — acceptance for `/icmp`: a real loopback probe, concurrent
+  sockets, honest `ok:false` for unreachable/missing/no-RTT ping, host
+  validation before the upgrade, the `1002` protocol close, and the browser net
+  worker's `CMD.ICMP` path through the real command SAB (including the
+  synthetic echo-reply packet). Fully local: no external egress.
+- `PROTOCOL.md` — wire contract (TCP tunnel + ICMP endpoint) and the browser-side
+  interface.
 - `README.md` — this file.
 
 ## Quick start
@@ -50,6 +57,9 @@ node tools/ws-relay/doh.mjs opencode.ai --all
 
 # full acceptance; local proxy needed only if direct HTTPS egress is blocked
 RELAY_PROXY=http://localhost:2334 make check-relay
+
+# ICMP acceptance: local only, no external egress needed
+node tools/ws-relay/check-icmp.mjs
 ```
 
 `make check-relay` prints the echo round-trips, the resolved DoH IP, the peer
@@ -63,25 +73,69 @@ If external egress is unavailable it prints `SKIP: no egress (...)` and still
 exits 0 after the local echo/DoH checks pass. If DoH itself cannot run, the
 check fails (DoH is mandatory for the browser build).
 
+`node tools/ws-relay/check-icmp.mjs` ends with:
+
+```
+PASS: ws-relay icmp echo
+```
+
+It starts its own relay on a random loopback port and probes `127.0.0.1` with
+the host's real `ping`; the only prerequisites are a `ping` binary and working
+loopback ICMP.
+
+## ICMP (`/icmp`)
+
+A browser cannot create an ICMP socket, so `ping` in the wasm guest is served by
+a separate WebSocket endpoint:
+
+```
+wss://<relay>/icmp?host=<ipv4-or-hostname>
+```
+
+- The client sends one JSON text frame per echo attempt
+  (`{"type":"echo","id","seq","timeoutMs","payload":"<base64>"}`) and gets one
+  JSON reply (`{"type":"reply","ok":true,"rttMs","ttl","src","payload"}`).
+- The relay runs `ping -n -4 -c 1 -W <s> -w <s+1> <host>` as an argv array
+  (**never** through a shell), parses the real `time=`/`ttl=` from stdout, and
+  caps concurrency (`RELAY_PING_CONCURRENCY`) and per-probe time
+  (`RELAY_PING_TIMEOUT_MS`).
+- **The echo reply packet is synthetic.** Only `rttMs`, `ttl` and `src` are
+  measurements; the browser builds the type-0 reply the guest reads.
+- If `ping` is missing, its output has no real `time=`, the host has no ICMP
+  egress, or the relay is too busy, the reply is `ok:false` with a `code`. The
+  relay **never** falls back to a TCP connect, never reports a fabricated RTT,
+  and never invents an echo reply. An undeployed `/icmp` surfaces in the guest
+  as `EOPNOTSUPP` / "ICMP relay unavailable".
+- The relay host needs IPv4 ICMP egress and a usable `ping`; both are deployment
+  prerequisites, not something the page can work around.
+
+Exact frame schemas, `code` values and errno mapping: `PROTOCOL.md`.
+
+
 ## Server configuration
 
 ```text
 usage: node tools/ws-relay/relay-server.mjs [--port 8787] [--host 0.0.0.0]
        [--proxy http://localhost:2334] [--origins https://site.example]
+       [--ping /usr/bin/ping] [--ping-concurrency 4] [--ping-timeout 4000]
 ```
 
 | env / flag | default | meaning |
 |---|---|---|
 | `RELAY_PORT` / `--port` | `8787` | listen port |
 | `RELAY_HOST` / `--host` | `0.0.0.0` | listen address |
-| `RELAY_PROXY` / `--proxy` | unset | HTTP CONNECT proxy for upstream TCP; loopback targets bypass it. Explicitly empty disables all proxy env fallback. `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY` are fallback sources when `RELAY_PROXY` is absent. |
-| `RELAY_ORIGINS` / `--origins` | unset = allow all | comma-separated browser `Origin` allowlist (`*` allowed). No `Origin` = allowed (server clients). |
-| `RELAY_MAX_FRAME` / `--max-frame` | `4194304` | max data-frame payload; bigger frames close with `1009` |
+| `RELAY_PROXY` / `--proxy` | unset | HTTP CONNECT proxy for upstream TCP; loopback targets bypass it. Explicitly empty disables all proxy env fallback. `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY` are fallback sources when `RELAY_PROXY` is absent. `/icmp` never uses it: ping runs on the relay host. |
+| `RELAY_ORIGINS` / `--origins` | unset = allow all | comma-separated browser `Origin` allowlist (`*` allowed) for `/connect` **and** `/icmp`. No `Origin` = allowed (server clients). |
+| `RELAY_MAX_FRAME` / `--max-frame` | `4194304` | max data-frame payload; bigger frames close with `1009` (applies to `/connect` and `/icmp` messages) |
 | `RELAY_CONNECT_TIMEOUT_MS` / `--connect-timeout` | `15000` | upstream TCP connect timeout |
-| `RELAY_TRACE=1` / `--trace` | off | log open/close/errors (no payload contents) |
+| `RELAY_PING_BIN` / `--ping` | `ping` (PATH) | binary the `/icmp` endpoint runs; point it at iputils/busybox ping, or at nothing to disable real probes (every echo then answers `ok:false, code=ping-missing`) |
+| `RELAY_PING_CONCURRENCY` / `--ping-concurrency` | `4` | max concurrent `ping` children process-wide; excess attempts get `ok:false, code=busy` |
+| `RELAY_PING_TIMEOUT_MS` / `--ping-timeout` | `4000` | per-probe budget (also the cap applied to a client `timeoutMs`, hard max 30000) |
+| `RELAY_TRACE=1` / `--trace` | off | log open/close/errors and each `/icmp` probe result (no payload contents) |
 
-`GET /healthz` returns `{"ok":true,"service":"c6os-ws-relay"}`; `GET /` returns
-a small 404 with the correct `/connect` usage.
+`GET /healthz` returns `{"ok":true,"service":"c6os-ws-relay","icmp":{...}}`;
+`GET /connect` returns a 400 with the correct usage, `GET /icmp` a 400 "expected
+a WebSocket upgrade", and any other path a small 404.
 
 ## Deployment
 
@@ -104,14 +158,31 @@ server {
     proxy_read_timeout 1h;
     proxy_send_timeout 1h;
   }
+  # /icmp is a WebSocket endpoint like /connect, with a short idle timeout
+  # because a probe answers in milliseconds.
+  location /icmp {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 10m;
+    proxy_send_timeout 10m;
+  }
   location /healthz { proxy_pass http://127.0.0.1:8787; }
 }
 ```
 
-Then use `wss://relay.example.com/connect?host=...&port=...`. Configure the
-host firewall so the relay process is only reachable from the reverse proxy.
-Note that an unauthenticated relay is an open TCP egress; put auth/rate limits
-in the reverse proxy, or keep `RELAY_ORIGINS` narrow.
+Then use `wss://relay.example.com/connect?host=...&port=...` and
+`wss://relay.example.com/icmp?host=...`. Configure the host firewall so the
+relay process is only reachable from the reverse proxy. Note that an
+unauthenticated relay is an open TCP egress *and* an open ICMP probe; put
+auth/rate limits in the reverse proxy, or keep `RELAY_ORIGINS` narrow. The relay
+host also needs IPv4 ICMP egress and a usable `ping`.
+
+**`/icmp` is a protocol extension: an existing deployment must be upgraded and
+its vhost extended before the page can ping.** Until then the endpoint answers
+404 and the guest must report `ICMP relay unavailable` (`EOPNOTSUPP`) rather
+than a fake reply.
 
 ### Reference deployment (Shenzhen host, 2026-11-30)
 

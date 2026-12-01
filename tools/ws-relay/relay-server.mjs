@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// WebSocket <-> TCP byte relay.
+// WebSocket <-> TCP byte relay, plus an ICMP RTT probe endpoint.
 //
 // A client opens ws://relay/connect?host=<tcp-host>&port=<tcp-port>; the relay
 // opens a plain TCP connection (optionally through RELAY_PROXY / an HTTP
@@ -8,11 +8,20 @@
 //
 // TLS is never terminated here: for port 443 the relay only sees ciphertext.
 //
+// A browser cannot open an ICMP socket, so ws://relay/icmp?host=<host> runs the
+// host's own `ping` (argv only, never a shell) for one echo attempt at a time
+// and answers with its real RTT/TTL.  The echo *reply packet* handed to the
+// guest is synthetic and PROTOCOL.md says so explicitly; the relay never
+// fabricates a success, never falls back to TCP, and reports ok:false whenever
+// ping is missing or its output carries no real `time=`.
+//
 // Run: node tools/ws-relay/relay-server.mjs --port 8787
 // Env: RELAY_PORT, RELAY_HOST, RELAY_PROXY, RELAY_ORIGINS, RELAY_MAX_FRAME,
-//      RELAY_CONNECT_TIMEOUT_MS, RELAY_TRACE
+//      RELAY_CONNECT_TIMEOUT_MS, RELAY_TRACE, RELAY_PING_BIN,
+//      RELAY_PING_CONCURRENCY, RELAY_PING_TIMEOUT_MS
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { connectTcp, proxyFromEnv, redactProxy } from './netutil.mjs';
 
@@ -339,6 +348,403 @@ function parseTarget(url) {
   return { host, port };
 }
 
+/* ------------------------------------------------------------------------- */
+/* /icmp: real host `ping` -> synthetic echo reply                           */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Contract (see PROTOCOL.md):
+ *   - one JSON text frame in per echo attempt,
+ *   - one JSON text frame out per attempt,
+ *   - one probe in flight per socket, RELAY_PING_CONCURRENCY probes per process.
+ *
+ * Only rttMs/ttl/src come from the host network.  The ICMP echo *packet* the
+ * browser eventually hands to the guest is synthesised by the caller; the relay
+ * never invents a reply and never treats a TCP connect as a ping result.
+ */
+const ICMP_MAX_TIMEOUT_MS = 30000;
+const ICMP_MAX_PAYLOAD = 2048;
+const ICMP_HOST_MAX = 255;
+const ICMP_STDOUT_MAX = 64 * 1024;
+
+function isIPv4Literal(value) {
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) return false;
+  return value.split('.').every(part => Number(part) <= 255);
+}
+
+// Same Origin allowlist / frame limits as /connect; IPv4 echo only (no ICMPv6).
+function parseIcmpTarget(url) {
+  const host = (url.searchParams.get('host') || '').trim();
+  if (!host) throw httpError(400, 'missing host parameter');
+  if (host.length > ICMP_HOST_MAX) throw httpError(400, 'host parameter too long');
+  if (isIPv4Literal(host)) return { host };
+  // Hostnames only.  Reject a leading '-' and '..' so the value can never be
+  // read as a ping option even though spawn() is used without a shell.
+  if (host.startsWith('-') || host.includes('..')) {
+    throw httpError(400, 'invalid host parameter');
+  }
+  if (!/^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/i.test(host)) {
+    throw httpError(400, 'host must be an IPv4 literal or hostname');
+  }
+  return { host };
+}
+
+function decodeBase64Payload(text) {
+  if (typeof text !== 'string' || text.length > ICMP_MAX_PAYLOAD * 4) return null;
+  const trimmed = text.trim();
+  if (!trimmed) return Buffer.alloc(0);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) || trimmed.length % 4 !== 0) return null;
+  const bytes = Buffer.from(trimmed, 'base64');
+  return bytes.length > ICMP_MAX_PAYLOAD ? null : bytes;
+}
+
+/**
+ * Parse the two numbers the relay is allowed to trust from `ping` stdout.
+ * Anything else (summary-only output, "time&lt;1ms", a truncated line) yields
+ * null so the caller answers ok:false instead of an invented RTT.
+ */
+function parsePingOutput(stdout) {
+  const time = /\btime[=:]\s*(\d+(?:\.\d+)?)\s*ms\b/i.exec(stdout);
+  const ttl = /\bttl[=:]\s*(\d+)\b/i.exec(stdout);
+  if (!time || !ttl) return null;
+  const rttMs = Number(time[1]);
+  const ttlValue = Number(ttl[1]);
+  if (!Number.isFinite(rttMs) || rttMs < 0) return null;
+  if (!Number.isInteger(ttlValue) || ttlValue < 1 || ttlValue > 255) return null;
+  // -4 is passed above, so the responder is an IPv4 literal.  Capture it
+  // without the ':' that separates it from icmp_seq/ttl in ping's line.
+  const source = /\bbytes from\s+(\d{1,3}(?:\.\d{1,3}){3})\b/.exec(stdout);
+  return { rttMs, ttl: ttlValue, src: source ? source[1] : '' };
+}
+
+/**
+ * Run one real ICMP echo through the host's ping binary.
+ * Resolves to { ok: true, rttMs, ttl, src } or { ok: false, code, error }.
+ * Never rejects: every failure is reported as a value.
+ */
+function runPingProbe(host, timeoutMs, icmp, hooks = {}) {
+  const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  // argv array, no shell: `host` was validated by parseIcmpTarget.
+  const args = ['-n', '-4', '-c', '1', '-W', String(seconds), '-w', String(seconds + 1), host];
+  return new Promise(resolve => {
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    let child = null;
+    let timer = null;
+
+    function finish(value) {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (hooks.onClose) {
+        try { hooks.onClose(); } catch { /* ignore */ }
+      }
+      resolve(value);
+    }
+
+    try {
+      child = spawn(icmp.pingBin, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (error) {
+      finish({
+        ok: false,
+        code: 'ping-missing',
+        error: 'cannot run ' + icmp.pingBin + ': ' + String((error && (error.code || error.message)) || error),
+      });
+      return;
+    }
+    if (hooks.onSpawn) {
+      try { hooks.onSpawn(child); } catch { /* ignore */ }
+    }
+
+    timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      finish({
+        ok: false,
+        code: 'timeout',
+        error: 'ping did not answer within ' + timeoutMs + ' ms',
+      });
+    }, Math.min(timeoutMs + 2000, ICMP_MAX_TIMEOUT_MS + 5000));
+    if (timer.unref) timer.unref();
+
+    if (child.stdout) {
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', chunk => {
+        if (stdout.length < ICMP_STDOUT_MAX) stdout += chunk;
+      });
+    }
+    if (child.stderr) {
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', chunk => {
+        if (stderr.length < 4096) stderr += chunk;
+      });
+    }
+    child.on('error', error => {
+      const code = error && error.code === 'ENOENT' ? 'ping-missing' : 'ping-spawn';
+      finish({
+        ok: false,
+        code,
+        error: 'cannot run ping (' + icmp.pingBin + '): ' +
+          String((error && (error.code || error.message)) || error),
+      });
+    });
+    child.on('close', exitCode => {
+      const parsed = parsePingOutput(stdout);
+      if (!parsed) {
+        const detail = (stderr || stdout).replace(/\s+/g, ' ').trim().slice(0, 200);
+        finish({
+          ok: false,
+          code: 'no-answer',
+          error: 'ping reported no RTT (exit ' + exitCode + ')' + (detail ? ': ' + detail : ''),
+        });
+        return;
+      }
+      finish({ ok: true, rttMs: parsed.rttMs, ttl: parsed.ttl, src: parsed.src || host });
+    });
+  });
+}
+
+/**
+ * JSON echo protocol on an upgraded socket.  Text frames only; fragmented
+ * messages are reassembled; a protocol violation answers ok:false and then
+ * closes 1002.  A failed probe answers ok:false and keeps the socket usable
+ * so one `ping -c 4` costs one WebSocket, not four.
+ */
+function wireIcmp(socket, target, head, options) {
+  const icmp = options.icmp;
+  const parser = new FrameParser(frame => onFrame(frame), options.maxFrame);
+  let closeSent = false;
+  let tornDown = false;
+  let teardownTimer = null;
+  let busy = false;
+  let child = null;
+  let fragments = [];
+  let fragmentLength = 0;
+  let fragmenting = false;
+
+  function trace(message) {
+    if (options.trace) console.log('[relay:icmp] ' + message);
+  }
+
+  function killChild() {
+    if (!child) return;
+    const victim = child;
+    child = null;
+    try { victim.kill('SIGKILL'); } catch { /* ignore */ }
+  }
+
+  function teardown() {
+    if (tornDown) return;
+    tornDown = true;
+    if (teardownTimer) clearTimeout(teardownTimer);
+    teardownTimer = null;
+    killChild();
+    try { socket.destroy(); } catch { /* ignore */ }
+  }
+
+  function scheduleTeardown() {
+    if (teardownTimer) return;
+    teardownTimer = setTimeout(teardown, 1000);
+    if (teardownTimer.unref) teardownTimer.unref();
+  }
+
+  function sendFrame(opcode, payload) {
+    if (closeSent || socket.destroyed) return;
+    if (!socket.write(encodeFrame(opcode, payload))) socket.pause();
+  }
+
+  function sendJson(value) {
+    sendFrame(OP.TEXT, Buffer.from(JSON.stringify(value), 'utf8'));
+  }
+
+  function sendClose(code, reason = '') {
+    if (closeSent || socket.destroyed) return;
+    closeSent = true;
+    try {
+      socket.end(encodeFrame(OP.CLOSE, closePayload(code, reason)));
+    } catch {
+      teardown();
+      return;
+    }
+    scheduleTeardown();
+  }
+
+  function protocolError(code, message, extra) {
+    trace('protocol error ' + code + ': ' + message);
+    killChild();
+    sendJson(Object.assign({ type: 'reply', ok: false, code: 'protocol', error: message }, extra || {}));
+    sendClose(code, message);
+  }
+
+  async function probe(spec) {
+    if (icmp.active >= icmp.concurrency) {
+      trace('rejecting probe: ' + icmp.active + ' already in flight');
+      sendJson({
+        type: 'reply', ok: false, id: spec.id, seq: spec.seq, code: 'busy',
+        error: 'relay is busy: ' + icmp.active + ' ICMP probes already in flight',
+      });
+      return;
+    }
+    busy = true;
+    icmp.active++;
+    let result;
+    try {
+      result = await runPingProbe(target.host, spec.timeoutMs, icmp, {
+        onSpawn(value) { child = value; },
+        onClose() { child = null; },
+      });
+    } catch (error) {
+      result = {
+        ok: false, code: 'internal',
+        error: 'ping probe failed: ' + String((error && (error.message || error)) || error),
+      };
+    } finally {
+      icmp.active = Math.max(0, icmp.active - 1);
+      busy = false;
+    }
+    if (tornDown || closeSent) return;
+    if (!result.ok) {
+      trace('probe failed for ' + target.host + ': ' + result.error);
+      sendJson({
+        type: 'reply', ok: false, id: spec.id, seq: spec.seq,
+        code: result.code || 'ping-failed',
+        error: String(result.error || 'ICMP probe failed').slice(0, 300),
+      });
+      return;
+    }
+    trace('probe ' + target.host + ' rtt=' + result.rttMs + 'ms ttl=' + result.ttl +
+      ' src=' + result.src);
+    sendJson({
+      type: 'reply', ok: true,
+      id: spec.id, seq: spec.seq,
+      rttMs: result.rttMs,
+      ttl: result.ttl,
+      src: result.src,
+      payload: spec.payload,
+    });
+  }
+
+  function onMessage(payload) {
+    let msg;
+    try {
+      msg = JSON.parse(payload.toString('utf8'));
+    } catch {
+      protocolError(1002, 'icmp frame is not valid JSON');
+      return;
+    }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      protocolError(1002, 'icmp frame is not a JSON object');
+      return;
+    }
+    if (msg.type !== 'echo') {
+      protocolError(1002, 'unknown icmp message type: ' + String(msg.type).slice(0, 32));
+      return;
+    }
+    const id = msg.id;
+    const seq = msg.seq;
+    if (!Number.isInteger(id) || id < 0 || id > 0xffff ||
+        !Number.isInteger(seq) || seq < 0 || seq > 0xffff) {
+      protocolError(1002, 'id and seq must be integers in 0..65535');
+      return;
+    }
+    const payloadText = typeof msg.payload === 'string' ? msg.payload : '';
+    const payloadBytes = decodeBase64Payload(payloadText);
+    if (!payloadBytes) {
+      protocolError(1002, 'payload must be base64 of at most ' + ICMP_MAX_PAYLOAD + ' bytes', { id, seq });
+      return;
+    }
+    let requested = Number(msg.timeoutMs);
+    if (!Number.isFinite(requested) || requested <= 0) requested = icmp.timeoutMs;
+    const timeoutMs = Math.round(Math.min(
+      Math.max(requested, 100),
+      Math.min(icmp.timeoutMs, ICMP_MAX_TIMEOUT_MS),
+    ));
+    if (busy) {
+      sendJson({
+        type: 'reply', ok: false, id, seq, code: 'busy',
+        error: 'one ICMP echo at a time per socket',
+      });
+      return;
+    }
+    // Fire and forget; `busy` keeps the next frame waiting behind this probe.
+    probe({ id, seq, timeoutMs, payload: payloadText }).catch(error => {
+      trace('probe threw: ' + (error && error.message));
+      busy = false;
+      if (!tornDown && !closeSent) {
+        sendJson({
+          type: 'reply', ok: false, id, seq, code: 'internal',
+          error: 'ICMP probe failed',
+        });
+      }
+    });
+  }
+
+  function onFrame({ fin, opcode, payload }) {
+    if (opcode === OP.CLOSE) {
+      if (payload.length === 1) { protocolError(1002, 'invalid close frame'); return; }
+      let code = 1000;
+      if (payload.length >= 2) {
+        code = payload.readUInt16BE(0);
+        if (!validCloseCode(code)) { protocolError(1002, 'invalid close code'); return; }
+      }
+      trace('client close code=' + code);
+      sendClose(code === 1006 ? 1000 : code);
+      return;
+    }
+    if (opcode === OP.PING) { sendFrame(OP.PONG, payload); return; }
+    if (opcode === OP.PONG) return;
+
+    if (opcode === OP.TEXT || opcode === OP.BINARY) {
+      if (fragmenting) { protocolError(1002, 'new data frame during fragmented message'); return; }
+      if (fin) { onMessage(payload); return; }
+      fragmenting = true;
+      fragments = [payload];
+      fragmentLength = payload.length;
+      return;
+    }
+    if (opcode === OP.CONT) {
+      if (!fragmenting) { protocolError(1002, 'unexpected continuation frame'); return; }
+      fragments.push(payload);
+      fragmentLength += payload.length;
+      if (fragmentLength > options.maxFrame) { protocolError(1009, 'message too large'); return; }
+      if (fin) {
+        fragmenting = false;
+        const message = Buffer.concat(fragments);
+        fragments = [];
+        fragmentLength = 0;
+        onMessage(message);
+      }
+      return;
+    }
+    protocolError(1002, 'unexpected opcode ' + opcode);
+  }
+
+  socket.on('data', chunk => {
+    try {
+      parser.push(chunk);
+    } catch (e) {
+      protocolError(e.wsCloseCode || 1002, e.message || 'frame parse error');
+    }
+  });
+  socket.on('drain', () => {
+    if (!tornDown && !closeSent && !socket.destroyed) socket.resume();
+  });
+  socket.on('error', err => {
+    trace('socket error: ' + (err && err.message));
+    teardown();
+  });
+  socket.on('close', () => teardown());
+
+  if (head && head.length) {
+    try { parser.push(head); } catch (e) {
+      protocolError(e.wsCloseCode || 1002, e.message || 'frame parse error');
+    }
+  }
+}
+
 function normalizeOrigins(value) {
   if (value === undefined || value === null) return [];
   return String(value).split(',').map(s => s.trim()).filter(Boolean);
@@ -361,14 +767,25 @@ function validWebSocketKey(key) {
   }
 }
 
+function acceptUpgrade(socket, key) {
+  const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+    'Upgrade: websocket\r\n' +
+    'Connection: Upgrade\r\n' +
+    `Sec-WebSocket-Accept: ${accept}\r\n` +
+    '\r\n',
+  );
+}
+
 async function handleUpgrade(req, socket, head, options) {
-  let target;
+  let url;
   let key;
   try {
     if (req.method !== 'GET') throw httpError(405, 'only GET upgrades are supported');
-    const url = new URL(req.url || '/', 'http://relay.invalid');
-    if (url.pathname !== '/connect') {
-      throw httpError(404, 'use /connect?host=<host>&port=<port>');
+    url = new URL(req.url || '/', 'http://relay.invalid');
+    if (url.pathname !== '/connect' && url.pathname !== '/icmp') {
+      throw httpError(404, 'use /connect?host=<host>&port=<port> or /icmp?host=<host>');
     }
     if (String(req.headers.upgrade || '').toLowerCase() !== 'websocket') {
       throw httpError(400, 'expected a WebSocket upgrade');
@@ -379,6 +796,38 @@ async function handleUpgrade(req, socket, head, options) {
     key = req.headers['sec-websocket-key'];
     if (!validWebSocketKey(key)) throw httpError(400, 'bad Sec-WebSocket-Key');
     checkOrigin(req.headers.origin, options.origins);
+  } catch (e) {
+    sendHttpError(socket, e.httpStatus || 400, e.message);
+    return;
+  }
+
+  /* ---- /icmp: reject a bad host with 400 before the upgrade --------------- */
+  if (url.pathname === '/icmp') {
+    let icmpTarget;
+    try {
+      icmpTarget = parseIcmpTarget(url);
+    } catch (e) {
+      sendHttpError(socket, e.httpStatus || 400, e.message);
+      return;
+    }
+    try {
+      acceptUpgrade(socket, key);
+    } catch {
+      try { socket.destroy(); } catch { /* ignore */ }
+      return;
+    }
+    try { socket.setNoDelay(true); } catch { /* ignore */ }
+    if (options.trace) {
+      console.log('[relay] icmp open host=' + icmpTarget.host +
+        ' ping=' + options.icmp.pingBin);
+    }
+    wireIcmp(socket, icmpTarget, head, options);
+    socket.resume();
+    return;
+  }
+
+  let target;
+  try {
     target = parseTarget(url);
   } catch (e) {
     sendHttpError(socket, e.httpStatus || 400, e.message);
@@ -407,15 +856,8 @@ async function handleUpgrade(req, socket, head, options) {
     return;
   }
 
-  const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
   try {
-    socket.write(
-      'HTTP/1.1 101 Switching Protocols\r\n' +
-      'Upgrade: websocket\r\n' +
-      'Connection: Upgrade\r\n' +
-      `Sec-WebSocket-Accept: ${accept}\r\n` +
-      '\r\n',
-    );
+    acceptUpgrade(socket, key);
   } catch {
     try { tcp.destroy(); } catch { /* ignore */ }
     try { socket.destroy(); } catch { /* ignore */ }
@@ -442,6 +884,22 @@ export function createRelayServer(options = {}) {
     connectTimeoutMs: Number.isInteger(options.connectTimeoutMs) && options.connectTimeoutMs > 0
       ? options.connectTimeoutMs : envInt('RELAY_CONNECT_TIMEOUT_MS', 15000),
     trace: options.trace !== undefined ? Boolean(options.trace) : process.env.RELAY_TRACE === '1',
+    icmp: {
+      // A path or bare name; spawn() searches PATH for a bare name, so an
+      // operator can point RELAY_PING_BIN at iputils, busybox ping, etc.
+      pingBin: options.pingBin !== undefined
+        ? String(options.pingBin)
+        : String(process.env.RELAY_PING_BIN || 'ping'),
+      concurrency: Number.isInteger(options.pingConcurrency) && options.pingConcurrency > 0
+        ? options.pingConcurrency : envInt('RELAY_PING_CONCURRENCY', 4),
+      // Hard ceiling for one probe, also the cap applied to a client timeoutMs.
+      timeoutMs: Math.min(
+        Number.isInteger(options.pingTimeoutMs) && options.pingTimeoutMs > 0
+          ? options.pingTimeoutMs : envInt('RELAY_PING_TIMEOUT_MS', 4000),
+        ICMP_MAX_TIMEOUT_MS,
+      ),
+      active: 0,
+    },
   };
   if (opts.proxy === undefined) opts.proxy = null;
 
@@ -450,7 +908,11 @@ export function createRelayServer(options = {}) {
     let pathname = '/';
     try { pathname = new URL(req.url || '/', 'http://relay.invalid').pathname; } catch { /* keep / */ }
     if (pathname === '/healthz') {
-      const body = JSON.stringify({ ok: true, service: 'c6os-ws-relay' });
+      const body = JSON.stringify({
+        ok: true,
+        service: 'c6os-ws-relay',
+        icmp: { enabled: true, probe: 'ping', concurrency: opts.icmp.concurrency },
+      });
       res.writeHead(200, {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(body),
@@ -471,7 +933,24 @@ export function createRelayServer(options = {}) {
       res.end(body);
       return;
     }
-    const body = JSON.stringify({ error: 'not found; use /connect?host=..&port=..' });
+    if (pathname === '/icmp') {
+      // Plain GET (or a proxy that already stripped Upgrade): the endpoint
+      // exists, so answer 400 "upgrade required" rather than 404 — a client
+      // uses that to tell "no /icmp deployed" from "wrong request".
+      const body = JSON.stringify({
+        error: 'expected a WebSocket upgrade on /icmp?host=<ipv4-or-hostname>',
+      });
+      res.writeHead(400, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+        Connection: 'close',
+      });
+      res.end(body);
+      return;
+    }
+    const body = JSON.stringify({
+      error: 'not found; use /connect?host=..&port=.. or /icmp?host=..',
+    });
     res.writeHead(404, {
       'Content-Type': 'application/json',
       'Content-Length': Buffer.byteLength(body),
@@ -560,6 +1039,8 @@ function parseCli(argv) {
     if (m[1] === 'port') value = Number(value);
     else if (m[1] === 'max-frame') value = Number(value);
     else if (m[1] === 'connect-timeout') value = Number(value);
+    else if (m[1] === 'ping-concurrency') value = Number(value);
+    else if (m[1] === 'ping-timeout') value = Number(value);
     else if (m[1] === 'trace') value = value !== '0' && value !== 'false';
     out[m[1]] = value;
   }
@@ -571,8 +1052,10 @@ async function main() {
   if (args.help) {
     console.log('usage: node tools/ws-relay/relay-server.mjs [--port 8787] [--host 0.0.0.0]');
     console.log('       [--proxy http://localhost:2334] [--origins https://site.example]');
+    console.log('       [--ping /usr/bin/ping] [--ping-concurrency 4] [--ping-timeout 4000]');
     console.log('env: RELAY_PORT RELAY_HOST RELAY_PROXY RELAY_ORIGINS RELAY_MAX_FRAME');
-    console.log('     RELAY_CONNECT_TIMEOUT_MS RELAY_TRACE=1');
+    console.log('     RELAY_CONNECT_TIMEOUT_MS RELAY_PING_BIN RELAY_PING_CONCURRENCY');
+    console.log('     RELAY_PING_TIMEOUT_MS RELAY_TRACE=1');
     return;
   }
   const host = args.host || process.env.RELAY_HOST || '0.0.0.0';
@@ -584,9 +1067,16 @@ async function main() {
     origins: args.origins,
     maxFrame: args['max-frame'],
     connectTimeoutMs: args['connect-timeout'],
+    pingBin: args.ping,
+    pingConcurrency: args['ping-concurrency'],
+    pingTimeoutMs: args['ping-timeout'],
     trace: args.trace,
   });
   console.log(`ws-relay listening on ${started.url}/connect?host=<host>&port=<port>`);
+  console.log(`             and ${started.url}/icmp?host=<ipv4-or-hostname>`);
+  console.log('icmp probe: ' + started.server.relayOptions.icmp.pingBin +
+    ' (concurrency ' + started.server.relayOptions.icmp.concurrency +
+    ', timeout ' + started.server.relayOptions.icmp.timeoutMs + 'ms)');
   if (started.server.relayOptions.proxy) {
     console.log('upstream proxy: ' + redactProxy(started.server.relayOptions.proxy));
   }
