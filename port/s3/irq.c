@@ -250,6 +250,20 @@ void s3_trap(u32 frame_sp)
         trap_hex((ps >> 16) & 0x3u);
         port_puts(" a0=");
         trap_hex(((u32 *)frame_sp)[0]);
+        /* §3413：异常落在**窗口化库函数**（如 memcpy）内部时，该函数入口的
+         * `entry a1,32` 已经把本窗口的寄存器落到栈帧上，布局与 §485 记的
+         * `12:` 帧一致：**[0]=a0 [1]=a2 [2]=a3 [3]=a4 [4]=a5 …**（a1 是帧
+         * 指针本身，不落帧）。所以下面两格其实是 **a3 与 a4**：
+         *   · post-auth 崩点 `memcpy+0xA`（`l8ui a10,a9,0`，a9=src+i）
+         *     ⇒ [2]=src、[3]=n；
+         *   · 实测 [2]=3fcd87c4（= profile+8）、[3]=ffffffff（ssid_len=-1）
+         *     ⇒ 一次就能读出"负长度 + src 指针"两个入参，不必再猜。
+         * 标签沿用 `a2=`/`a3=` 是为了不改变本轮已验收镜像的字节（槽位语义
+         * 以本注释为准：第 2 格=a3、第 3 格=a4）。 */
+        port_puts(" a2=");
+        trap_hex(((u32 *)frame_sp)[2]);
+        port_puts(" a3=");
+        trap_hex(((u32 *)frame_sp)[3]);
     }
     if (&g_osi_calls[0] != 0) {
         u32 i = 0;

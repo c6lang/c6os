@@ -12,6 +12,16 @@
 #include "c6os/wifi_osi.h"
 #include "wifi_creds.h"
 
+/* §3416 ★★★ **AUTH 闸门修复默认打开。**
+ *
+ * 修好 post-auth 的负长度 memcpy 之后，"开闸"就是验收要求的行为；
+ * 若只在命令行传 `-DS3_AUTH_GATE_FIX`，换一个构建脚本/漏传就会退回
+ * "AP 回了 AUTH response 却被库丢弃"的旧状态。这里改成默认开，
+ * 需要回退时用 `-DS3_NO_AUTH_GATE_FIX`（两个宏都可显式覆盖）。 */
+#if !defined(S3_AUTH_GATE_FIX) && !defined(S3_NO_AUTH_GATE_FIX)
+#define S3_AUTH_GATE_FIX 1
+#endif
+
 wifi_osi_funcs_t g_wifi_osi_funcs;
 
 void s3_fix_ic16(void);
@@ -13518,6 +13528,58 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
                  *   目的指针/长度为 0x40000000 级），与本修复无关。
                  * 默认**不打开**：本轮验收要求 TRAP=0，先只保留取证；
                  * 下一轮定位那处 memset 入参后再打开。 */
+                /* §3414 ★★★★★ **post-auth 的 memcpy(src=0x40000000) TRAP 根因。**
+                 *
+                 * 真板现场（本宏打开的那一轮，`[ax]` 之后立刻）：
+                 *   *** TRAP cause=3 pc=4037da0e(=memcpy+0xA `l8ui a10,a9,0`)
+                 *       vaddr=40000000 a0=8202f120 a2=3fcd87c4 a3=ffffffff
+                 * `a0` 是 memcpy 的返回地址 ⇒ 调用点是
+                 * `ieee80211_assoc_req_construct` 里构造 SSID element 的那一句
+                 * （当前 ELF 0x4202f11d `callx8 memcpy`）：
+                 *     n = *(u32*)(profile+4)          ; profile = *g_wifi_nvs
+                 *     memcpy(body+2, profile+8, n)
+                 * 异常帧里 f[2]=a3=src=0x3fcd87c4 **正好是 profile+8**
+                 * （同轮 `[nv] *g_wifi_nvs=3fcd87bc`），f[3]=a4=n=0xffffffff
+                 * ⇒ 库初始化时把 `ssid_len` 写成 -1 当"未配置"哨兵，而
+                 * PLAN-A 路径（`s3_fsm_kick_once` → handoff）**从不调用
+                 * `s3_sta_cfg_apply`**（整个 boot 没有一行 `[cfg]`），
+                 * profile 的 SSID 长度一直是 -1 ⇒ 库按 4GB 拷贝，
+                 * 直到 src 走到 0x40000000（指令区不可读）才炸。
+                 * 不是指针算错，是**负长度**。
+                 *
+                 * 修法：在 AUTH response 放行、库接着构造 ASSOC 之前，把
+                 * profile 的 SSID 长度/内容补成真值；两个 IE 指针
+                 * （+52 WPA / +56 RSN）与 +64 的"已有 IE"标志一并清成
+                 * "无 IE"——profile 是库初始化后没人写过的堆块，这三格
+                 * 要么是 0、要么是垃圾，留着就是下一处 `l8ui [ie+3]` 的雷。
+                 * 只写 profile，SSID 取自本文件的常量（与 §top_send_auth 一致）。 */
+                {
+                    static const char pf_ssid[13]
+                        __attribute__((section(".flash.rodata"))) = "weforpay.com";
+                    static const char pf_fmt[]
+                        __attribute__((section(".flash.rodata"))) =
+                        "[pf] nv=%x len=%x ie=%x/%x/%x\n";
+                    extern unsigned char g_wifi_nvs[];
+                    u32 nv = *(volatile u32 *)(void *)g_wifi_nvs;
+                    if (nv >= 0x3f000000u && nv < 0x40000000u) {
+                        u32 pl = *(volatile u32 *)(void *)(nv + 4u);
+                        u32 e52 = *(volatile u32 *)(void *)(nv + 52u);
+                        u32 e56 = *(volatile u32 *)(void *)(nv + 56u);
+                        u32 e64 = *(volatile u32 *)(void *)(nv + 64u);
+                        u32 ii;
+                        *(volatile u32 *)(void *)(nv + 4u) = 12u;
+                        for (ii = 0u; ii < 12u; ii++) {
+                            *(volatile u8 *)(void *)(nv + 8u + ii) =
+                                (u8)pf_ssid[ii];
+                        }
+                        *(volatile u8 *)(void *)(nv + 20u) = 0u;
+                        (void)e64;
+                        *(volatile u32 *)(void *)(nv + 52u) = 0u;
+                        *(volatile u32 *)(void *)(nv + 56u) = 0u;
+                        *(volatile u32 *)(void *)(nv + 64u) = 0u;
+                        s3_ets_printf(pf_fmt, nv, pl, e52, e56, e64);
+                    }
+                }
                 if (lib != 2u && lib < 16u) {
                     *(volatile u32 *)(void *)(nib + 152u) = 2u;
                 }
@@ -13714,9 +13776,22 @@ void s3_rx_hdr_fix(void)
                 } else if (csi > (len - 48u)) {
                     tgt = 0u;
                 }
-            } else if (len < 44u) {
-                /* 极短描述符兜底：长度抬到 60，避免 (len-44-csi) 变负。 */
+            } else if (len < 60u) {
+                /* 极短描述符兜底：长度抬到 60，**并把 csi 归 0**。
+                 *
+                 * §3415：原来这里只抬长度（`len < 44` 才进来），csi 保留
+                 * 残值 ⇒ 下一处同样的负长度 memcpy 仍会炸：
+                 *   `wDev_SnifferRxData`（0x42028672 `callx8 memcpy`）
+                 *     n = h_len - 44 - csi
+                 *   真板第二轮现场：pc=4037da17(memcpy+0xF `s8i`，store 侧)
+                 *   vaddr=40000000、a0=82028675、帧 f[2]=src=3fccad74
+                 *   （= [rxd] buf=3fccad48 + 44）、f[3]=n=ffffffd4 = **-44**
+                 * ⇒ h_len=0 且 csi=0？不是：-44 说明 h_len-csi=0，而上一处
+                 *   修复把长度抬到 60 后 n=60-44-csi，只要 csi>16 就是负数。
+                 * 因此这里必须同时把 csi 清零（tgt=0 会让下面的 h[7] 写生效），
+                 * 覆盖 len 0..59 全部区间。 */
                 d[0] = (c & ~0x00FFF000u) | (60u << 12);
+                tgt = 0u;
             }
             if (tgt != csi && tgt != 0xFFFFFFFFu) {
                 h[7] = (w28 & ~0x0003FF00u) | (tgt << 8);
