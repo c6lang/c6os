@@ -91,6 +91,31 @@ SIGINT。真实内核在输入 VINTR 时立即向前台进程组发 SIGINT，与
 - 未部署/不可用 `/icmp` 时 ping 仍必须明确报错，不允许用 Ctrl+C 路径
   掩盖网络错误。
 
+## 公开 relay 连接数限制与 qq.com（2026-12-01 用户反馈）
+
+现象：公开页执行 `curl https://qq.com` 输出
+`Connecting to qq.com (113.108.81.189:443)`，随后
+`wget: can't connect to remote host (113.108.81.189): Host is unreachable`。
+
+根因：不是 qq.com 或 relay 出网失败。本机和 relay 服务器都能直接
+TCP/TLS 到 `113.108.81.189:443`；relay nginx 的 access/error log 显示该
+请求被 `limit_conn uya_relay_conn` 以 503 拒绝——公开入口每 IP 只允许
+2 个并发连接，同一 NAT 出口上的验证/页面残留连接会占满额度。浏览器
+WebSocket 的 `error` 事件把 503 表现成 `EHOSTUNREACH`，BusyBox wget 因此
+打印 “Host is unreachable”。
+
+修复/部署：
+- 只把公开 `/public/connect`、`/public/icmp` 的 `limit_conn` 从 2 调到
+  8，保留 Origin 白名单和 `limit_req`；私有 token 入口不变。2026-12-01
+  在 `sz.ersunfu.cn` 执行 `nginx -t` + reload；`/public/health` 返回 200，
+  `/public/connect?host=qq.com&port=443` 返回 101。
+- live checker 增加真实 guest 回归：`wget -T 30 -q -O /dev/null
+  https://qq.com/ ; echo QQ-RC=$?` 必须出现精确的 `QQ-RC=0`，且新
+  transcript 不出现 Host is unreachable / can't connect / 503 /
+  limit_conn；实际走 `/public/connect` + 真实 TLS，并跟随到 www.qq.com。
+- 这是 relay 端 nginx 配置，不在本仓库源码内；公开页和产品代码没有为
+  此放宽任何错误或伪造结果。
+
 ## 边界/风险
 
 - relay 目前是 TCP-only；新增 `/icmp` 是**服务端需要重新部署**的协议

@@ -55,7 +55,13 @@
  *      wget-compatible front end) fetches the same real body; `ping -c 1
  *      127.0.0.1` either prints a real RTT and prompt, or is reported as a
  *      SKIP with the relay /icmp-unavailable reason (never a fake RTT).
- *  10. the unbounded `ping 127.0.0.1` (no -c) Ctrl+C regression runs through
+ *  10. public-page qq.com reachability through that same real relay: the guest
+ *      runs `wget -T 30 -q -O /dev/null https://qq.com/ ; echo QQ-RC=$?`, the
+ *      transcript gets the exact output line `QQ-RC=0`, the ash prompt
+ *      returns, and the fresh transcript carries no "Host is unreachable",
+ *      "can't connect", 503 or relay connection-limit symptom (the reported
+ *      public-page regression);
+ *  11. the unbounded `ping 127.0.0.1` (no -c) Ctrl+C regression runs through
  *      that same public relay ICMP path: the guest keeps pinging until one
  *      real Ctrl+C byte is sent with window.__ALPINE.type('\x03') (never a
  *      CDP key shortcut), the ash prompt returns within 10 s, the
@@ -140,6 +146,19 @@ const CTRL_C_PROMPT_TIMEOUT_MS = 10000;
 const PUBLIC_PING_ALIVE = 'PUBLIC-PING-ALIVE';
 const EXAMPLE_DOMAIN_MARKER = 'Example Domain';
 const WGET_FAILURE_RE = /\bbad address\b|can't connect|connection refused/i;
+/*
+ * Public-page qq.com regression.  The reported failure was the relay nginx
+ * answering 503 because `limit_conn uya_relay_conn 2` was exhausted, which the
+ * guest surfaced as "wget: can't connect to remote host (...) : Host is
+ * unreachable".  The request below must really go through /public/connect and
+ * real TLS to qq.com; only the guest's own exit status and the absence of
+ * those symptoms are asserted (nothing is echoed locally or faked).
+ */
+const QQ_COMMAND =
+  'wget -T 30 -q -O /dev/null https://qq.com/ ; echo QQ-RC=$?';
+const QQ_RC_OK = 'QQ-RC=0';
+const QQ_FAILURE_RE =
+  /Host is unreachable|can't connect|connection refused|connection reset|limit_conn|uya_relay_conn|\b503\b/i;
 const ICMP_UNAVAILABLE_RE =
   /ICMP|icmp|not available|unavailable|not supported|not permitted|operation not permitted|permission denied|unreachable|network is down|no route|no reply|0 (?:packets? )?received|packet loss|timed? ?out|can't|error/i;
 const IF_CONFIG_LO_RE = /127\.0\.0\.1/;
@@ -1951,6 +1970,65 @@ async function main() {
     log('assertion: curl -sS https://example.com/ through the public relay ' +
       'returned "' + EXAMPLE_DOMAIN_MARKER + '" (' + curlBodyLines.length +
       ' body line(s)) and the prompt returned');
+
+    // ---- command 13b: qq.com through the same real public relay ----------
+    /*
+     * This is the public-page regression from the report: the guest reached
+     * the relay, relay nginx answered 503 because `limit_conn uya_relay_conn`
+     * was exhausted, and BusyBox wget printed "Host is unreachable".  The only
+     * acceptable evidence now is the guest's own status row `QQ-RC=0`, a
+     * returned ash prompt, and no unreachable / can't-connect / 503 /
+     * connection-limit row in the fresh transcript.  The request goes through
+     * the real /public/connect endpoint with real TLS to qq.com; nothing is
+     * echoed locally and no body is faked.
+     */
+    const beforeQq = await probeSafe(cdp);
+    const qqMark = beforeQq ? beforeQq.textLen : curlProbe.textLen;
+    const qqProbe = await runGuestCommand(
+      cdp,
+      QQ_COMMAND + '\r',
+      qqMark,
+      (text) => endsWithPrompt(text) &&
+        (findGuestOutputLine(text, QQ_RC_OK).length > 0 ||
+          QQ_FAILURE_RE.test(text)),
+      'exact guest output line ' + QQ_RC_OK + ' for https://qq.com/ and a ' +
+        'returning prompt',
+      EXTERNAL_WGET_TIMEOUT_MS
+    );
+    const qqFresh = freshText(qqProbe, qqMark);
+    const qqFailureLines = findLine(qqFresh, QQ_FAILURE_RE);
+    if (qqFailureLines.length) {
+      throw new Error('https://qq.com/ through the live public relay ' +
+        JSON.stringify(EXPECTED_PUBLIC_RELAY) + ' hit the reported ' +
+        'unreachable/503/connection-limit symptom: ' +
+        JSON.stringify(qqFailureLines.slice(-3).map((line) => line.trim())) +
+        '\ntranscript tail:\n' + truncate(tailLines(qqFresh, 30), 3000));
+    }
+    const qqRcLines = findGuestOutputLine(qqFresh, QQ_RC_OK);
+    if (!qqRcLines.length) {
+      const guestRcLines = findLine(qqFresh, /^QQ-RC=\d+$/);
+      throw new Error('the live guest printed no exact ' +
+        JSON.stringify(QQ_RC_OK) + ' line for https://qq.com/ (guest status ' +
+        'lines: ' + JSON.stringify(guestRcLines.slice(-3)
+          .map((line) => line.trim())) + '); transcript tail:\n' +
+        truncate(tailLines(qqFresh, 30), 3000));
+    }
+    if (!endsWithPrompt(qqFresh)) {
+      throw new Error('the ash prompt did not return after the qq.com wget; ' +
+        'tail:\n' + truncate(tailLines(qqFresh, 25), 2500));
+    }
+    const qqScreenEcho = findPromptCommandLine(qqProbe.screen, QQ_COMMAND);
+    if (!qqScreenEcho.length) {
+      throw new Error('local echo of ' + JSON.stringify(QQ_COMMAND) +
+        ' missing on the live screen; tail:\n' +
+        truncate(tailLines(qqProbe.screen, 30), 2500));
+    }
+    log('assertion: real https://qq.com/ through the public relay printed the ' +
+      'exact guest output line ' +
+      JSON.stringify(stripPromptPrefix(qqRcLines.slice(-1)[0]).trim()) +
+      ', the prompt returned ' + JSON.stringify(lastPromptLine(qqFresh)) +
+      ', and the fresh transcript carried no "Host is unreachable", ' +
+      '"can\'t connect", 503 or relay limit_conn row');
 
     // ---- command 14: ping loopback: real RTT, or honest SKIP ------------
     /*
