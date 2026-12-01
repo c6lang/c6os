@@ -134,6 +134,15 @@ void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
 {
     g_s3_mgmt_diag[0] = g_s3_mgmt_diag[0] + 1u;
     g_s3_mgmt_diag[2] = (unsigned int)subtype;
+    /* §3419 ★ 入口打印：确认库到底有没有经过本 wrapper 发 assoc。 */
+    {
+        static unsigned int sw_n = 0u;
+        if (sw_n < 12u) {
+            sw_n++;
+            s3_ets_printf("[sw] n=%u t=%x b=%x\n",
+                          sw_n, (unsigned int)subtype, (unsigned int)(unsigned long)buf);
+        }
+    }
     if (subtype == 176 || subtype == 0xb0) { g_s3_mgmt_diag[1] |= 1u; }
 #ifdef S3_BLOCK_AUTH_TX
     /* §2603 ★★★★★★★★ **干净版判决实验：只拦 AUTH 发送，不改扫描。**
@@ -154,7 +163,50 @@ void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
         return (void *)0;
     }
 #endif
-    if (subtype == 32 || subtype == 0x20) { g_s3_mgmt_diag[1] |= 2u; }
+    if (subtype == 0 || subtype == 32 || subtype == 0x20) {
+        g_s3_mgmt_diag[1] |= 2u;
+        /* §3420 ★★★★★ **assoc request 必带 Supported Rates IE。**
+         *
+         * §3419 实测（真板 `[sw]`）：库发 assoc request 时传的 **subtype 是 0**，
+         * 不是 32（`ieee80211_send_mgmt` 0x420312c1 里 `beqz a3` 与
+         * `beqi a3,32` 两个分支都进 `assoc_req_construct`）。
+         * 原来只判 32/0x20 ⇒ 注入代码从未执行，帧里始终没有 rates IE。
+         *
+         * `ieee80211_add_rates(dst, node+115)`(0x4202ec3c)：
+         *     n = *(u8*)(node+115);   if (n == 0) return dst;
+         * ⇒ 端口伪造的 node 该计数恒 0，assoc 帧 SSID 后面直接就是 RSN
+         *   （`[tb] … 30 14 01 00`）。802.11 规定 assoc request 必带
+         *   Supported Rates，AP 会静默丢弃 ⇒ assoc response 永不到。
+         *
+         * 在**构造函数被调用前**这一格写进去，才是库真正会读的时机。 */
+        {
+            unsigned long np = (unsigned long)buf;
+            if (np >= 0x3f000000ul && np < 0x40000000ul) {
+                volatile unsigned char *n = (volatile unsigned char *)buf;
+                unsigned long bp = *(volatile unsigned long *)(void *)buf; /* ni_bss */
+                n[115] = 8u;
+                n[116] = 0x82u; n[117] = 0x84u;
+                n[118] = 0x8bu; n[119] = 0x96u;
+                n[120] = 0x0cu; n[121] = 0x12u;
+                n[122] = 0x18u; n[123] = 0x24u;
+                /* §3420 ★ **还要让帧缓冲按 rates 扩出来。**
+                 * `ieee80211_assoc_req_construct` 的尺寸预算
+                 * （0x4202f4be）读的是 **bss+0x169**：
+                 *     n = *(u8*)(bss + 0x169);
+                 *     len = (n >= 8) ? (n == 8 ? 54 : n + 46) : n + 46;
+                 * 端口伪造的 bss 该字节是 0 ⇒ 只按 44 字节分配，
+                 * 补进去的 10 字节 IE 会写到缓冲之外。
+                 * 把它也设成 8（len 变 54，实际只用 52），两边一致。 */
+                if (bp >= 0x3f000000ul && bp < 0x40000000ul) {
+                    *(volatile unsigned char *)(void *)(bp + 0x169ul) = 8u;
+                }
+                s3_ets_printf("[sg] assoc ni=%x rt=%x st=%x bs=%x\n",
+                              (unsigned)np, (unsigned)n[115],
+                              (unsigned)*(volatile unsigned char *)(np + 152ul),
+                              (unsigned)bp);
+            }
+        }
+    }
     if (subtype == 160 || subtype == 0xa0) { g_s3_mgmt_diag[1] |= 4u; }
     g_lwip_stage[2]++;                       /* mgmt 帧发送总次数 */
     if (subtype == 176 || subtype == 0xb0) {

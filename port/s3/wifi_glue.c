@@ -5365,7 +5365,14 @@ __attribute__((section(".flash.text"), noinline))
 void s3_rx_rearm(void)
 {
     extern volatile u32 g_s3_rxa[6];
+    extern void s3_rx_hdr_fix(void);
     u32 head, dd, k;
+    /* §3416 **re-arm 之前先夹 csi。** 本函数会把已完成的描述符写回
+     * `0x80000640`（清 suc_eof）—— 一旦清掉，s3_rx_hdr_fix 就再也
+     * 认不出这一帧；而 `ppRxPkt` 稍后仍可能从软件队列里取出同一块
+     * buffer（rxinfo 的 csi 字段还在），届时负长度 memcpy 就晚了。
+     * 所以在这里补一次归一化，保证"缓冲区里的 csi"永远是安全值。 */
+    s3_rx_hdr_fix();
     head = 0x3fc00000u | (*(volatile u32 *)(void *)0x60033088u & 0xFFFFFu);
     if (head < 0x3fc80000u || head >= 0x3fd00000u || (head & 3u) != 0u) { return; }
     dd = head;
@@ -7312,7 +7319,18 @@ void *__wrap_ieee80211_getmgtframe(void **frm, int headroom, int len)
     *(volatile u32 *)(void *)0x500003C0u = (u32)r;
     *(volatile u32 *)(void *)0x500003C4u =
         *(volatile u32 *)(void *)0x500003C4u + 1u;
-    (void)s3_ets_printf;
+    /* §3419 ★★★★★ **assoc request 的分配长度**。
+     * `ieee80211_assoc_req_construct` 先按 IE 预算算出 len 再调本函数，
+     * 之后把 Supported Rates IE 写进这块缓冲。`len` 决定缓冲余量：
+     * 若 len 里**没有** rates 的 10 字节，那么事后补 IE 就会写越界。
+     * 只打前 8 次，含返回值（NULL = 分配失败、send_mgmt 返回 1）。 */
+    {
+        static u32 gf_n;
+        if (gf_n < 8u) {
+            gf_n++;
+            s3_ets_printf("[gf] h=%d l=%d r=%x\n", headroom, len, (u32)r);
+        }
+    }
     return r;
 }
 #endif
@@ -13548,24 +13566,53 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
                  * 不是指针算错，是**负长度**。
                  *
                  * 修法：在 AUTH response 放行、库接着构造 ASSOC 之前，把
-                 * profile 的 SSID 长度/内容补成真值；两个 IE 指针
-                 * （+52 WPA / +56 RSN）与 +64 的"已有 IE"标志一并清成
-                 * "无 IE"——profile 是库初始化后没人写过的堆块，这三格
-                 * 要么是 0、要么是垃圾，留着就是下一处 `l8ui [ie+3]` 的雷。
-                 * 只写 profile，SSID 取自本文件的常量（与 §top_send_auth 一致）。 */
+                 * profile 的 SSID 长度/内容补成真值。
+                 *
+                 * §3416 ★★★★★ **上一轮把 profile+52/+56/+64 当 IE 指针清掉是
+                 * 错的**：profile 的真实布局是 `+4 ssid_len / +8 ssid[32] /
+                 * +47 password[64] / +111 NUL / +144 channel / +146 bssid_set`
+                 * （`wifi_set_config_process` 的映射与 `s3_sta_cfg_apply` 一致），
+                 * 所以 +52/+56 是 **password[5..9]** —— 清它会破坏 PSK。
+                 * 库构造 assoc 时真正读的是 **`g_ic` 里的 IE 指针**，不是 profile。
+                 *
+                 * 反汇编（本 build `ieee80211_assoc_req_construct` 0x4202f1fc）：
+                 *   · 0x4202f4cc  `callx8 esp_wifi_sta_prof_is_wpa_internal`
+                 *     -> 1（authmode ∈ {2,3,6}）
+                 *   · 0x4202f4d4  `a7 = *(u32*)(ic + 52)`
+                 *   · 0x4202f4df  `n = *(u8*)(a7 + 3) + 2; memcpy(dst, a7 + 2, n)`
+                 *   ⇒ **WPA2-PSK 的 RSN IE 走 g_ic+52**；
+                 *   · ic+56 是另一条（只在 authmode 17/18 或掩码分支里用），
+                 *   · ic+64 非 0 会让两条拷贝都被跳过。
+                 * IE 缓冲布局：`{ u16 total_len; u8 ie[]; }`（帧长累加用 l16ui）。
+                 *
+                 * 目标 AP 是 WPA2-PSK/CCMP ⇒
+                 *   g_ic+52 = 标准 RSN IE（30 14 01 00 00 0f ac 04 | 01 00 00 0f ac 04
+                 *              | 01 00 00 0f ac 02 | 00 00）；
+                 *   g_ic+56 = 0（避免重复 IE）、g_ic+64 = 0；
+                 *   g_ic+0x1FD(authmode) = 3 (WPA2_PSK) —— 让 is_wpa_internal 命中；
+                 *   g_ic+0x1FE(cipher)  = 4 (CCMP) —— `ieee80211_getcapinfo` 用它
+                 *   置 assoc/auth 的 **Privacy 位**（否则是 0x0021，WPA2 AP 会拒）。 */
                 {
                     static const char pf_ssid[13]
-                        __attribute__((section(".flash.rodata"))) = "weforpay.com";
+                        __attribute__((section(".flash.rodata"))) = "weforpay.com";                    /* {u16 总长=22; RSN IE 22 字节} */
+                    static const u8 pf_rsn[24]
+                        __attribute__((section(".flash.rodata"))) = {
+                        22u, 0u,
+                        0x30u, 0x14u, 0x01u, 0x00u,
+                        0x00u, 0x0fu, 0xacu, 0x04u,       /* group  : CCMP */
+                        0x01u, 0x00u,
+                        0x00u, 0x0fu, 0xacu, 0x04u,       /* pairwise: CCMP */
+                        0x01u, 0x00u,
+                        0x00u, 0x0fu, 0xacu, 0x02u,       /* AKM    : PSK  */
+                        0x00u, 0x00u
+                    };
                     static const char pf_fmt[]
                         __attribute__((section(".flash.rodata"))) =
-                        "[pf] nv=%x len=%x ie=%x/%x/%x\n";
+                        "[pf] nv=%x len=%x cfg=%x ie=%x/%x/%x rt=%x\n";
                     extern unsigned char g_wifi_nvs[];
+                    extern unsigned char g_ic[];
                     u32 nv = *(volatile u32 *)(void *)g_wifi_nvs;
                     if (nv >= 0x3f000000u && nv < 0x40000000u) {
-                        u32 pl = *(volatile u32 *)(void *)(nv + 4u);
-                        u32 e52 = *(volatile u32 *)(void *)(nv + 52u);
-                        u32 e56 = *(volatile u32 *)(void *)(nv + 56u);
-                        u32 e64 = *(volatile u32 *)(void *)(nv + 64u);
                         u32 ii;
                         *(volatile u32 *)(void *)(nv + 4u) = 12u;
                         for (ii = 0u; ii < 12u; ii++) {
@@ -13573,11 +13620,37 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
                                 (u8)pf_ssid[ii];
                         }
                         *(volatile u8 *)(void *)(nv + 20u) = 0u;
-                        (void)e64;
-                        *(volatile u32 *)(void *)(nv + 52u) = 0u;
-                        *(volatile u32 *)(void *)(nv + 56u) = 0u;
-                        *(volatile u32 *)(void *)(nv + 64u) = 0u;
-                        s3_ets_printf(pf_fmt, nv, pl, e52, e56, e64);
+                        *(volatile u32 *)(void *)(g_ic + 52u) =
+                            (u32)(void *)pf_rsn;
+                        *(volatile u32 *)(void *)(g_ic + 56u) = 0u;
+                        *(volatile u32 *)(void *)(g_ic + 64u) = 0u;
+                        *(volatile u8 *)(void *)(g_ic + 0x1FDu) = 3u;  /* WPA2_PSK */
+                        *(volatile u8 *)(void *)(g_ic + 0x1FEu) = 4u;  /* CCMP */
+                        /* §3417 ★★★★★ **assoc request 必须有 Supported Rates IE。**
+                         * `ieee80211_add_rates(dst, ni+115)`(0x4202ebe0)：
+                         *     n = *(u8*)(ni+115); if (n == 0) return dst;  ← 什么都不写
+                         *     *(u16*)dst = 0x0001 | n<<8; memcpy(dst+2, ni+116, n);
+                         * 端口伪造的 node 里这个计数一直是 0 ⇒ assoc 帧里
+                         * **没有 rates IE**（[tb] 里 SSID 后直接就是 30 14）
+                         * ⇒ 802.11 规定 assoc request 必带 rates，AP 直接丢弃
+                         * （这就是 assoc response 永远不来的根因之一）。
+                         * 写标准 11b/g 8 速率（含 basic 位）。 */
+                        {
+                            volatile u8 *rr =
+                                (volatile u8 *)(void *)(nib + 115u);
+                            rr[0] = 8u;
+                            rr[1] = 0x82u; rr[2] = 0x84u;
+                            rr[3] = 0x8bu; rr[4] = 0x96u;
+                            rr[5] = 0x0cu; rr[6] = 0x12u;
+                            rr[7] = 0x18u; rr[8] = 0x24u;
+                        }
+                        s3_ets_printf(pf_fmt, nv,
+                                      *(volatile u32 *)(void *)(nv + 4u),
+                                      *(volatile u32 *)(void *)(g_ic + 0x1FCu),
+                                      *(volatile u32 *)(void *)(g_ic + 52u),
+                                      *(volatile u32 *)(void *)(g_ic + 56u),
+                                      *(volatile u32 *)(void *)(g_ic + 64u),
+                                      (u32)*(volatile u8 *)(void *)(nib + 115u));
                     }
                 }
                 if (lib != 2u && lib < 16u) {
@@ -13587,6 +13660,45 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
             }
             if (g_s3_mgm[3] <= 4u) {
                 s3_ets_printf(s3_axf, fc, a1, a2, a3w, alg, asq, ast, lib);
+            }
+        }
+        /* §3416 ★★★★★ **assoc response（fc=0x0010）落点 + 库处理前状态。**
+         * 帧固定字段：+24 capab / +26 status / +28 AID；IE 从 +30 起。
+         * `sta_recv_assoc` 只在 status==0 时走成功分支（否则 log + new_state
+         * 失败返回），成功时 `ieee80211_sta_new_state(ic, 5, bss)`；
+         * new_state 的 state==5 分支要求旧状态 ∈ {2,3} 才会
+         * `cnx_sta_associated`。这里把 ni/库状态、vif+0x184（connect status
+         * 字节）一并打出来，一帧就能判断"到了但被谁丢/状态对不对"。 */
+        if (ty == 0u && st == 1u) {
+            extern unsigned char g_ic[];
+            volatile u8 *ff = f;
+            u32 ast2 = (u32)ff[26] | ((u32)ff[27] << 8);
+            u32 aid2 = (u32)ff[28] | ((u32)ff[29] << 8);
+            u32 a3w2 = (u32)ff[16] | ((u32)ff[17] << 8)
+                     | ((u32)ff[18] << 16) | ((u32)ff[19] << 24);
+            u32 vif = *(volatile u32 *)(void *)(g_ic + 16u);
+            u32 nist = 0u, cst = 0u;
+            if (vif >= 0x3f000000u && vif < 0x40000000u) {
+                nist = (u32)*(volatile u8 *)(void *)(vif + 152u);
+                cst  = (u32)*(volatile u8 *)(void *)(vif + 0x184u);
+            }
+            g_s3_auth_rx[6] = g_s3_auth_rx[6] + 1u;
+            g_s3_auth_rx[7] = ast2;
+            s3_ets_printf(s3_zfmt, 5u, n, fc, ast2, aid2, nist, cst, a3w2,
+                          (u32)ni, fr);
+            /* §3416 ★★★★★ **assoc 闸门。**
+             * `sta_recv_mgmt` 的 assoc 分支（fc=0x0010 → 0x42053c7b）第一道：
+             *     a2 = *(u32*)(ni + 152); if (a2 != 3) → log
+             *     "recv assoc: type=0x%x" + `ieee80211_sta_new_state(ic,0,0xA0|st)`
+             *     （即 connect status 掉回 0，帧被丢）。
+             * 3 = WIFI_STATE_ASSOC。端口绕开了库的 cnx 状态机，这个字段
+             * 从未推进过（[z]5 的 nist 就是现场值）⇒ 在交给库之前补成 3。
+             * 只在合理状态域（<=15）时写，避免踩别的结构。 */
+            if (vif >= 0x3f000000u && vif < 0x40000000u) {
+                u32 cur = *(volatile u32 *)(void *)(vif + 152u);
+                if (cur <= 15u) {
+                    *(volatile u32 *)(void *)(vif + 152u) = 3u;
+                }
             }
         }
     }
@@ -13665,6 +13777,16 @@ int s3_pp17_dispatch(void)
         extern int s3_rxm_install(void);
         (void)s3_rxm_install();
     }
+    /* §3416 ★★★★★ **ppRxPkt 这条 RX 路径也必须先归一化。**
+     * `lmacRxDone → pp_post(17) → ppRxPkt → wDev_ProcessRxSucData →
+     * wDev_IndicateFrame` 是**唯一**不经过 `s3_pp25_dispatch` 的 RX 路径
+     * （本 build 中断言也走任务上下文的 ISR 泵）。上一轮 TRAP
+     * （pc=4037da17 memcpy+0xF、a0=40386989=wDev_IndicateFrame、n=-132）
+     * 就落在这条路径上：描述符的 csi 残值没被夹取，n = len-44-csi 变负。 */
+    {
+        extern void s3_rx_hdr_fix(void);
+        s3_rx_hdr_fix();
+    }
     /* 必须走 `__real_ppRxPkt`：`--wrap=ppRxPkt` 会把直接引用改到
      * `__wrap_ppRxPkt`，而那个符号这次被链到非 4 字节对齐处，linker
      * 以 "dangerous relocation: call8: misaligned call target" 拒绝。
@@ -13720,6 +13842,13 @@ static u32 s3_mgmt_at(u32 b, u32 off, u32 len)
         if (p[off + 10u + i] != p[off + 16u + i]) { return 0u; }
     }
     if (st == 11u) { return (off + 30u <= len) ? 1u : 0u; }
+    /* §3416 ★★★★★ **assoc 系（0..3）也必须认出来。**
+     * 原来这里只放行 8/5，subtype 0..3 在开头进了白名单，却在这句
+     * 直接返回 0 ⇒ 目标 AP 的 **assoc response（fc=0x0010）永远认不出**，
+     * 帧首定位回退成 csi=0（帧其实在 buf+60）⇒ 库读到错位的帧
+     * （`wDev_IndicateFrame` 的负长度 TRAP 也常发生在这条路上）。
+     * 固定字段最短的是 assoc req（24+4=28），给 30 字节门槛与 auth 一致。 */
+    if (st <= 3u) { return (off + 30u <= len) ? 1u : 0u; }
     if (st != 8u && st != 5u) { return 0u; }
     if (p[off + 32u] == 0u && p[off + 33u] == 0u) { return 0u; }
     ie0 = off + 36u;
@@ -13740,11 +13869,17 @@ void s3_rx_hdr_fix(void)
 {
     extern unsigned char *wDevCtrl_ptr;
     u32 wd = (u32)wDevCtrl_ptr;
-    u32 head, k;
+    u32 start, head, k;
     if (wd < 0x3f000000u || wd >= 0x40000000u) { return; }
-    head = *(volatile u32 *)(void *)wd;
-    if (!s3_dramp(head)) { return; }
-    for (k = 0u; k < 32u; k++) {
+    start = *(volatile u32 *)(void *)wd;
+    if (!s3_dramp(start)) { return; }
+    head = start;
+    /* §3416 ★★★★★ **按真实链长走完整圈，不再固定 32 个描述符。**
+     * 原来 `nx == head` 比较的是"当前节点"（自环判据），环形链走到 32 次
+     * 上限才停，既重复又可能漏掉链尾；改成"回到起点即停"，并对**每个**
+     * 完成描述符无条件执行 csi 夹取（44 + align(csi) <= len），
+     * 不再依赖"认得出 mgmt 帧"这个前提。 */
+    for (k = 0u; k < 64u; k++) {
         volatile u32 *d = (volatile u32 *)(void *)head;
         u32 c = d[0], buf = d[1], nx = d[2];
         if ((c & (1u << 30)) != 0u && s3_dramp(buf)) {
@@ -13757,9 +13892,10 @@ void s3_rx_hdr_fix(void)
             u32 mgt = 0u;
             /* ★★★★★ **帧首必须逐帧定位。**
              * 实测同一轮里两种偏移并存：
-             *   · 目标 AP 的帧（beacon/probe-resp）在 buf+60，此时 `+28` 的
-             *     CSI 残值是 231/489/996 等（与帧长无关，库算 48+csi 必然
-             *     错位，还会出现负长度 memcpy → TRAP vaddr=0x40000000）；
+             *   · 目标 AP 的帧（beacon/probe-resp/auth/assoc）在 buf+60，
+             *     此时 `+28` 的 CSI 残值是 231/489/996 等（与帧长无关，
+             *     库算 48+csi 必然错位，还会出现负长度 memcpy → TRAP
+             *     vaddr=0x40000000）；
              *   · 扫描到的其它 AP 的 beacon 在 buf+48，`+28` = 0，库原本就对。
              * 顺序：先信库自己的偏移（48+csi，csi 合法时不动），再试
              * 60（csi=12）、48（csi=0）；都不像 mgmt 帧时保留原值，
@@ -13791,9 +13927,36 @@ void s3_rx_hdr_fix(void)
                  * 因此这里必须同时把 csi 清零（tgt=0 会让下面的 h[7] 写生效），
                  * 覆盖 len 0..59 全部区间。 */
                 d[0] = (c & ~0x00FFF000u) | (60u << 12);
+                len = 60u;
                 tgt = 0u;
             }
-            if (tgt != csi && tgt != 0xFFFFFFFFu) {
+            /* §3416 **硬不变量**：`wDev_IndicateFrame` 的拷贝长度是
+             * `len - 44 - align(csi)`（单描述符分支 0x40386986），
+             * 任何路径算完都再校一次，n<0 一律 csi=0。 */
+            if (len < 44u + ((tgt + 3u) & ~3u)) { tgt = 0u; }
+            /* §3421 ★★★★★ **RX 帧清单**：assoc request 已经合法（rates+RSN），
+             * 但仍收不到 assoc response。这里把每个完成描述符的
+             * 长度/原始 csi/归一化结果/是否认出 mgmt/帧首偏移/fc 打出来，
+             * 用来判定"AP 根本没回答" vs "回答了但被丢掉"。 */
+            {
+                extern int s3_ets_printf(const char *, ...);
+                static u32 rxi_n = 0u;
+                if (rxi_n < 24u) {
+                    u32 off = 0u, fcv = 0u;
+                    if (mgt != 0u) {
+                        if (tgt == 12u) { off = 60u; }
+                        else if (tgt == 0u) { off = 48u; }
+                        else { off = 48u + csi_a; }
+                        if (off + 2u <= len) {
+                            fcv = (u32)*(volatile u8 *)(void *)(buf + off)
+                                | ((u32)*(volatile u8 *)(void *)(buf + off + 1u) << 8);
+                        }
+                    }
+                    rxi_n++;
+                    s3_ets_printf(s3_zfmt, 8u, len, csi, tgt, mgt, off, fcv, w28, 0u);
+                }
+            }
+            if (tgt != csi) {
                 h[7] = (w28 & ~0x0003FF00u) | (tgt << 8);
                 s3_rxn_n = s3_rxn_n + 1u;
             }
@@ -13815,7 +13978,7 @@ void s3_rx_hdr_fix(void)
                 h[0] = h[0] | 0x10000000u;
             }
         }
-        if (nx == head || !s3_dramp(nx)) { break; }
+        if (nx == start || !s3_dramp(nx)) { break; }
         head = nx;
     }
 }
@@ -15053,6 +15216,10 @@ S3_TFR static const char s3_tf5[] =
     "[t5] pl=%x q=%x nz=%u fl=%u ev=%x db=%u\n";
 S3_TFR static const char s3_tf7[] =
     "[t7] rate=%u ch=%u len=%u plcp=%x/%x\n";
+/* §3416 assoc request 的 IE 链尾部取证（确认 RSN IE 真的进了帧）。 */
+S3_TFR static const char s3_tfl[] = "[tl] len=%u\n";
+S3_TFR static const char s3_tfb[] =
+    "[tb] %x: %02x %02x %02x %02x %02x %02x %02x %02x\n";
 
 __attribute__((section(".flash.text"), noinline))
 void s3_tx_frame_dump(u32 eb, int rv)
@@ -15116,6 +15283,30 @@ void s3_tx_frame_dump(u32 eb, int rv)
         (u32)*(volatile u8 *)(void *)(fr + 27u),
         (u32)*(volatile u8 *)(void *)(fr + 28u),
         (u32)*(volatile u8 *)(void *)(fr + 29u));
+    /* §3416 **assoc request（fc=0x0000）帧体尾部 dump。**
+     * 帧长在 `esf+22`（`ieee80211_assoc_req_construct` 末尾
+     * 0x4202f63e 写 `*(u16*)(esf+22) = end - frame`）。把最后 24 字节
+     * 打出来就能看到 RSN IE：`30 14 01 00 00 0f ac 04 …`。 */
+    if (fc == 0x0000u) {
+        u32 flen = (u32)*(volatile u16 *)(void *)(eb + 22u);
+        /* 帧实体从 fr 起、总长 = 24(头) + flen(体)；从 +28（固定字段之后）
+         * 打到尾部，最多 8 行 × 8 字节，足以覆盖 SSID/Rates/RSN 整条 IE 链。 */
+        u32 end = 24u + flen;
+        u32 q0;
+        s3_ets_printf(s3_tfl, flen);
+        if (end > 28u + 64u) { end = 28u + 64u; }
+        for (q0 = 28u; q0 + 8u <= end; q0 += 8u) {
+                s3_ets_printf(s3_tfb, q0,
+                    (u32)*(volatile u8 *)(void *)(fr + q0 + 0u),
+                    (u32)*(volatile u8 *)(void *)(fr + q0 + 1u),
+                    (u32)*(volatile u8 *)(void *)(fr + q0 + 2u),
+                    (u32)*(volatile u8 *)(void *)(fr + q0 + 3u),
+                    (u32)*(volatile u8 *)(void *)(fr + q0 + 4u),
+                    (u32)*(volatile u8 *)(void *)(fr + q0 + 5u),
+                    (u32)*(volatile u8 *)(void *)(fr + q0 + 6u),
+                    (u32)*(volatile u8 *)(void *)(fr + q0 + 7u));
+        }
+    }
     /* [t2] 入队结果 / AC / 队列门 / AC 队列 head..tail / TXQ / PLCP */
     reg = 0x60033d08u - (ac & 3u) * 8u;
     s3_ets_printf(s3_tf2,
@@ -15143,6 +15334,53 @@ void s3_tx_frame_dump(u32 eb, int rv)
         { extern void s3_tx_ppdu_kick(u32, u32, u32);
           s3_tx_ppdu_kick(eb, ac, 0u); }
     }
+    /* §3416 ★★★★★ **assoc request（fc=0x0000）也必须"入队即发"。**
+     *
+     * 真板 §3416 实测：assoc request 构造正确（`[tl]`/`[tb]` 可见
+     * capab=0x0031、SSID=weforpay.com、RSN IE `30 14 01 00 00 0f ac 04`），
+     * 但入队后 `[t2] q=<更早的 probe>/<assoc+40>` —— 队头不是它；
+     * 紧接着库就打 `restart connect 0ms timer for assoc` 走超时/重扫，
+     * **assoc 帧在 drain 取到它之前就被丢弃**（整个 capture 里没有它的
+     * `[t3]`），AP 自然收不到。这里把它从 AC 链表里摘下来，立刻交给
+     * MAC（和上面 AUTH 的处理同源）。 */
+    if (fc == 0x0000u
+        && pTxRx >= 0x3f000000u && pTxRx < 0x40000000u && ac <= 3u) {
+        volatile u32 *hd = (volatile u32 *)(void *)(pTxRx + ac * 48u + 32u);
+        volatile u32 *tl = (volatile u32 *)(void *)(pTxRx + ac * 48u + 36u);
+        extern void lmacTxFrame(void *eb2, int q);
+        u32 node = *hd;
+        u32 found = 0u;
+        if (node == eb) {
+            *hd = *(volatile u32 *)(void *)(eb + 40u);
+            if (*hd == 0u) { *tl = (u32)hd; }
+            found = 1u;
+        } else {
+            u32 guard = 0u;
+            while (guard < 16u
+                   && node >= 0x3f000000u && node < 0x40000000u) {
+                u32 nx = *(volatile u32 *)(void *)(node + 40u);
+                guard++;
+                if (nx == eb) {
+                    *(volatile u32 *)(void *)(node + 40u) =
+                        *(volatile u32 *)(void *)(eb + 40u);
+                    if (*tl == eb + 40u) { *tl = node + 40u; }
+                    found = 1u;
+                    break;
+                }
+                if (nx == 0u || nx == node) { break; }
+                node = nx;
+            }
+        }
+        if (found != 0u) {
+            u32 inst = *(volatile u32 *)(void *)0x3ff1ee58u;
+            if (inst >= 0x3f000000u && inst < 0x40000000u) {
+                *(volatile u8 *)(void *)(inst + ac * 40u + 18u) = 0u;
+            }
+            lmacTxFrame((void *)eb, (int)ac);
+            { extern void s3_tx_ppdu_kick(u32, u32, u32);
+              s3_tx_ppdu_kick(eb, ac, 0u); }
+        }
+    }
 }
 
 __attribute__((section(".flash.text"), noinline))
@@ -15152,23 +15390,22 @@ void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
     extern int hal_mac_tx_set_ppdu(void *ti, u32 x);
     extern void hal_mac_txq_enable(u32 q);
     u32 st4[4];
-    u32 reg, pl0, pl3c, qv, ev, b0, b1, k, nz, fl, prev, cur;
+    u32 reg, pl0, pl0a, pl3c, qv, qva, ev, b0, b1, k, nz, fl, prev, cur;
     int pr;
 
     if (eb < 0x3f000000u || eb >= 0x40000000u) { return; }
-    { extern volatile u32 g_s3_drain[];
-      if (g_s3_drain[1] > 3u) { return; } }
+    /* §3416 ★ **诊断打印只限前 3 次，发送动作永远执行。**
+     * 老代码 `if (g_s3_drain[1] > 3) return;` 把 **编程本身**也跳过了：
+     * 第 4 帧以后只调 `lmacTxFrame`、不做 `hal_mac_tx_set_ppdu`/TXQ
+     * enable ⇒ 那些帧（assoc 重传、EAPOL…）根本没上空中。
+     * 现在只把打印挡在门外。 */
     ac = ac & 3u;
     reg = 0x60033d08u - ac * 8u;
     /* §3403 ★ `mac_tx_set_plcp1` 反汇编（0x4202afb4）证明 PPDU/PLCP 区在
      * `0x600342F8 - ac*76` / `0x600342FC - ac*76` / `0x60034314 - ac*76`，
      * **不是** 0x60033A00（老注释读错了地址，所以一直显示 0）。 */
-    pl0 = *(volatile u32 *)(void *)(0x600342f8u - ac * 76u);
-    qv  = *(volatile u32 *)(void *)reg;
-    /* [t3] drain 侧：AC 状态 / eb->lmac / PLCP / 该 AC 的 TXQ 描述符 */
-    s3_ets_printf(s3_tf3,
-        ac, eb, st,
-        (u32)*(volatile u32 *)(void *)(eb + 44u), pl0, qv);
+    pl0a = *(volatile u32 *)(void *)(0x600342f8u - ac * 76u);
+    qva  = *(volatile u32 *)(void *)reg;
     /* ★ 修复：补上 ppTask 本应做的 PPDU/PLCP 编程，再置 TXQ valid。 */
     st4[0] = eb;
     st4[1] = ac;
@@ -15176,6 +15413,13 @@ void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
     st4[3] = 0u;
     pr = hal_mac_tx_set_ppdu((void *)st4, 0u);
     hal_mac_txq_enable(ac);
+    { extern volatile u32 g_s3_drain[];
+      if (g_s3_drain[1] > 3u) { return; } }
+    /* [t3] drain 侧：AC 状态 / eb->lmac / PLCP / 该 AC 的 TXQ 描述符
+     * （pl0a/qva 是**编程前**的快照） */
+    s3_ets_printf(s3_tf3,
+        ac, eb, st,
+        (u32)*(volatile u32 *)(void *)(eb + 44u), pl0a, qva);
     pl0  = *(volatile u32 *)(void *)(0x600342f8u - ac * 76u);
     pl3c = *(volatile u32 *)(void *)(0x60034314u - ac * 76u);
     qv   = *(volatile u32 *)(void *)reg;
