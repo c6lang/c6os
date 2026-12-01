@@ -110,6 +110,7 @@ APPLETS=(
   ash
   ps top free kill
   find tar gzip less vi clear sleep date env xargs which du df mount
+  uptime dmesg
 )
 
 # FEATURE_* symbols the applets above need at runtime.  Each depends on the
@@ -121,8 +122,10 @@ FEATURES=(
   CONFIG_FEATURE_TOP_CPU_USAGE_PERCENTAGE
   CONFIG_FEATURE_TOP_CPU_GLOBAL_PERCENTS
   CONFIG_FEATURE_TOP_DECIMALS
+  CONFIG_FEATURE_TOP_INTERACTIVE
   CONFIG_FEATURE_TAR_CREATE
   CONFIG_FEATURE_GZIP_DECOMPRESS
+  CONFIG_FEATURE_DMESG_PRETTY
 )
 
 sha256_file() {

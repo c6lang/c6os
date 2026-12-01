@@ -5,7 +5,7 @@
 当前浏览器里的 Alpine 是 **wasm32-linux 的 BusyBox 基础镜像 + apk-tools +
 本地 wasm 仓库**：
 
-- F1 已有 41 个 BusyBox applet（含 `ps`、`top`、`free`、`vi` 与实时
+- F1 已有 43 个 BusyBox applet（含 `ps`、`top`、`free`、`vi` 与实时
   `/proc`）；
 - F2 已加入真实的 `apk-tools 2.14.13-r0`（wasm32）和本地
   `/repo/wasm` 仓库，可安装/删除 wasm payload 包；
@@ -44,7 +44,7 @@ WebAssembly。要真正得到“完整 Alpine 用户态”，只有两条路：
 
 - 请求的 42 个 applet 名（原 23 + `ps top free kill find tar gzip less vi
   clear sleep date env xargs which du df mount`）全部编译链接成功，
-  `busybox --list` 报告 41 行（`busybox` 自身也列出）；没有因编译失败而排除
+  `busybox --list` 报告 43 行（`busybox` 自身也列出）；没有因编译失败而排除
   的 applet。
 - `linux-host.mjs` 增加真实 procfs：`/proc/<pid>/{stat,status,cmdline,comm,
   maps,exe,cwd,root}`、`/proc/meminfo`、`/proc/uptime`、`/proc/loadavg`、
@@ -56,7 +56,10 @@ WebAssembly。要真正得到“完整 Alpine 用户态”，只有两条路：
 - 浏览器验收：headless Chromium 通过 `ps`、`top -b -n 1`、`free` 与原有
   echo/help/ls/cd/EOF 断言；当轮的末行是
   `PASS: wasm-alpine fuller userland`，当前整合 apk 后的末行是
-  `PASS: wasm-alpine 41-applet apk userland`。
+  `PASS: wasm-alpine 43-applet apk userland`。交互 `top` 还验证了单键 `q`
+  和 `Ctrl+C` 都能退出全屏并让后续真实 `ls /` 正常执行；这需要页面原样
+  按键模式、`poll(2)` 的 SAB 输入就绪以及 BusyBox
+  `CONFIG_FEATURE_TOP_INTERACTIVE`。
 - 仍未做：动态链接/shared libc、官方 aports 包集；apk 本地仓库已由 F2
   落地。本结果不能称为“官方完整 Alpine”。
 
@@ -85,7 +88,7 @@ WebAssembly。要真正得到“完整 Alpine 用户态”，只有两条路：
   `hello`、`apk info`、`apk del hello`，末行
   `PASS: wasm-linux Alpine image`。
 - 浏览器验收：`check-browser-tty.mjs` 在 headless Chromium 里执行同一套
-  apk 生命周期，末行 `PASS: wasm-alpine 41-applet apk userland`。
+  apk 生命周期，末行 `PASS: wasm-alpine 43-applet apk userland`。
 - 仍不做：TLS/官方仓库/签名链；包集只有本地 `hello`，`git`/`wget` 仍缺失。
   不能把本结果称为“官方完整 Alpine”。
 
@@ -104,9 +107,9 @@ WebAssembly。要真正得到“完整 Alpine 用户态”，只有两条路：
 
 **F4 状态：镜像/页面整合已完成，线上部署待主流程执行。** 实际结果：
 
-- `build-image.sh` 生成完整镜像（41 applet + `/usr/bin/apk` + `/repo/wasm`）；
+- `build-image.sh` 生成完整镜像（43 applet + `/usr/bin/apk` + `/repo/wasm`）；
 - `build.mjs` 生成带 `apk`/`repo` 元数据的浏览器 `image.json`，`install-web.mjs`
-  同步到 `web/alpine/`，`ASSET_VERSION` 统一为 `4`；
+  同步到 `web/alpine/`，`ASSET_VERSION` 统一为 `5`；
 - 本地/静态检查：`check-image.mjs`、`check-browser-tty.mjs`、
   `check-pages-alpine.mjs` 均 PASS；
 - `check-pages-alpine-live.mjs` 已扩展为线上验收 ps/top/free/apk，但本轮

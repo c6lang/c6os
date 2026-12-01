@@ -20,7 +20,7 @@
  * overrides are spread on top of memfs.
  */
 import memfsPkg from 'memfs';
-import { ttyRead, ttyWrite } from './tty-state.mjs';
+import { ttyInputAvailable, ttyRead, ttyWrite } from './tty-state.mjs';
 
 const memfs = memfsPkg.fs ?? memfsPkg;
 
@@ -129,6 +129,18 @@ export function readSync(fd, buffer, offset, length, position) {
 	return memfs.readSync(fd, buffer, offset, length, position);
 }
 
+/*
+ * Poll/ppoll readiness for the SAB-backed terminal.  `linux-host` calls this
+ * only when it exists; returning null would mean "unknown" and is reserved
+ * for stdin states the shim cannot inspect.  fd 0 is the input ring, so the
+ * number of unread bytes is exact.
+ */
+export function fdAvailableBytesSync(fd) {
+	fd = fd | 0;
+	if (fd === 0) return ttyInputAvailable();
+	return null;
+}
+
 export function closeSync(fd) {
 	fd = fd | 0;
 	if (fd >= 0 && fd <= 2) return; // stdio is owned by the page, not memfs
@@ -170,6 +182,7 @@ const fs = {
 	fstatSync,
 	fsyncSync,
 	ftruncateSync,
+	fdAvailableBytesSync,
 	realpathSync,
 };
 

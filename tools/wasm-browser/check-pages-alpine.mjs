@@ -21,7 +21,7 @@
  *      size and sha256, /etc/apk/arch is wasm32, the hello package is a
  *      gzip-compressed wasm-only package (never an x86 ELF), and licenses/
  *      is NOT listed as a guest image entry;
- *   4. the page help names the real 41 BusyBox applets, /usr/bin/apk and
+ *   4. the page help names the real 43 BusyBox applets, /usr/bin/apk and
  *      /repo/wasm, and says official x86_64 packages are not usable;
  *   5. the deployment NOTICE names the real pins (BusyBox 1.38.0, apk-tools
  *      2.14.13, musl commit, zlib 1.3.2), the GPL-2.0-only source offer, and
@@ -46,8 +46,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
 const WEB = path.join(REPO_ROOT, 'web');
 const DEFAULT_ROOT = path.join(WEB, 'alpine');
-const EXPECTED_ASSET_VERSION = '4';
-const EXPECTED_APPLET_COUNT = 41;
+const EXPECTED_ASSET_VERSION = '5';
+const EXPECTED_APPLET_COUNT = 43;
 
 /* License/NOTICE files are Pages-root static assets, not guest files.  They
  * are required in both the committed web/alpine source tree and a web/dist
@@ -178,8 +178,8 @@ async function checkAlpinePage(root, dist) {
   if (/https?:\/\/(?:cdn|unpkg|cdnjs|jsdelivr)\./i.test(html)) {
     throw new Error('index.html references a CDN');
   }
-  if (!/\b41\b/.test(html)) {
-    throw new Error('index.html does not state the real 41-applet count');
+  if (!/\b43\b/.test(html)) {
+    throw new Error('index.html does not state the real 43-applet count');
   }
   if (!/\/usr\/bin\/apk/.test(html) || !/\/repo\/wasm/.test(html)) {
     throw new Error('index.html does not document /usr/bin/apk and /repo/wasm');

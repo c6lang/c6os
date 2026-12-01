@@ -353,6 +353,10 @@ function clockNow(clk) {
 const GUEST_MEM_TOTAL = 2 * 1024 * 1024 * 1024; // advertised wasm32 guest budget
 const USER_HZ = 100;
 const SYSINFO_SIZE = 312;
+const KERNEL_VERSION = '6.0.0-wasm32';
+// The guest-visible kernel log ring is bounded like a real dmesg buffer.  It
+// is host memory shared by all guest processes, not a per-process snapshot.
+const KLOG_MAX_BYTES = 64 * 1024;
 
 function procIno(guestPath) {
 	let h = 2166136261;
@@ -771,6 +775,47 @@ export function runWasm(wasmPath, options = {}) {
 
 	const procfs = createProcfs(host);
 	vfs.procfs = procfs;
+
+	/* ---- guest-visible kernel log (dmesg) -------------------------------- */
+
+	/*
+	 * Bounded kernel log ring shared by every guest process.  Entries record
+	 * this host instance's real boot facts (runtime, wasm image size, memory
+	 * budget, init argv); dmesg reads them back through syslog(2).  Nothing
+	 * here is a pre-recorded transcript.
+	 */
+	const klog = { text: '' };
+
+	function klogBytes() {
+		return Buffer.byteLength(klog.text, 'utf8');
+	}
+
+	function klogAppend(message) {
+		const elapsed = process.hrtime.bigint() - host.bootNs;
+		const seconds = Number(elapsed / 1000000000n);
+		const usec = Number((elapsed % 1000000000n) / 1000n);
+		const stamp =
+			'<6>[' + String(seconds).padStart(5, ' ') + '.' +
+			String(usec).padStart(6, '0') + '] ';
+		klog.text += stamp + String(message).replace(/\s+$/, '') + '\n';
+		let total = klogBytes();
+		while (total > KLOG_MAX_BYTES) {
+			const cut = klog.text.indexOf('\n');
+			if (cut < 0) {
+				klog.text = '';
+				break;
+			}
+			klog.text = klog.text.slice(cut + 1);
+			total = klogBytes();
+		}
+	}
+
+	klogAppend(`Linux version ${KERNEL_VERSION} (wasm32-linux) #1 SMP`);
+	klogAppend(`Host runtime: Node ${process.version} ${process.platform}/${process.arch}`);
+	klogAppend(`Loaded ${bytes.length}-byte wasm image for ${path.basename(wasmPath)}`);
+	klogAppend(`Memory: ${Math.floor(GUEST_MEM_TOTAL / 1024)}K available (wasm32 guest budget)`);
+	klogAppend('wasm32-linux: linux.syscall bridge + Asyncify fork/exec');
+	klogAppend(`Run ${argv[0] ?? path.basename(wasmPath)} as init`);
 
 	/* ---- pipe(2) descriptors (host-side fd plumbing, no VFS host fds) ----- */
 
@@ -2223,7 +2268,7 @@ export function runWasm(wasmPath, options = {}) {
 	function sysUname(ptr) {
 		checkRange(ptr, UTSNAME_SIZE);
 		const buf = Buffer.alloc(UTSNAME_SIZE);
-		const fields = ['Linux', 'wasm-linux', '6.0.0-wasm32', '#1 SMP wasm-linux', 'wasm32', ''];
+		const fields = ['Linux', 'wasm-linux', KERNEL_VERSION, '#1 SMP wasm-linux', 'wasm32', ''];
 		fields.forEach((field, index) => buf.write(field, index * 65, 64, 'utf8'));
 		putBytes(ptr, buf);
 		return 0;
@@ -2255,6 +2300,63 @@ export function runWasm(wasmPath, options = {}) {
 		u32(48, 0); // freehigh
 		u32(52, 1); // mem_unit: bytes
 		return 0;
+	}
+
+	/*
+	 * syslog(2) / klogctl(3) for `dmesg`.  musl wasm32 defines SYS_syslog as
+	 * 116 (bits/syscall.h and asm-generic/unistd.h agree; 103 is setitimer),
+	 * so the guest reaches these handlers through nr 116.  Only the actions
+	 * this host can honestly back are implemented; console control and live
+	 * dump return ENOSYS, bad types return EINVAL.
+	 */
+	function klogRead(bufPtr, len) {
+		len = asI32(len);
+		if (len < 0) return -E.EINVAL;
+		const data = Buffer.from(klog.text, 'utf8');
+		const n = Math.min(data.length, len);
+		if (n === 0) return 0;
+		if (asU32(bufPtr) === 0) return -E.EFAULT; // NULL buffer, non-zero size
+		putBytes(bufPtr, data.subarray(0, n));
+		return n;
+	}
+
+	function sysSyslog(type, bufPtr, len) {
+		type = asI32(type);
+		len = asI32(len);
+		switch (type) {
+		case 0: // SYSLOG_ACTION_CLOSE
+			return 0;
+		case 1: // SYSLOG_ACTION_OPEN: needs a kernel console this host lacks
+			return -E.EPERM;
+		case 2: // SYSLOG_ACTION_READ: non-destructive; empty is EAGAIN
+			if (klogBytes() === 0) return -E.EAGAIN;
+			return klogRead(bufPtr, len);
+		case 3: // SYSLOG_ACTION_READ_ALL
+			return klogRead(bufPtr, len);
+		case 4: { // SYSLOG_ACTION_READ_CLEAR
+			const n = klogRead(bufPtr, len);
+			if (n >= 0) klog.text = '';
+			return n;
+		}
+		case 5: // SYSLOG_ACTION_CLEAR
+			klog.text = '';
+			return 0;
+		case 6: // SYSLOG_ACTION_CONSOLE_OFF
+		case 7: // SYSLOG_ACTION_CONSOLE_ON
+			return -E.ENOSYS; // no console device is modeled
+		case 8: { // SYSLOG_ACTION_CONSOLE_LEVEL
+			const level = asI32(len);
+			if (level < 1 || level > 8) return -E.EINVAL;
+			return -E.ENOSYS;
+		}
+		case 9: // SYSLOG_ACTION_SIZE_UNREAD (no per-reader cursor here)
+		case 10: // SYSLOG_ACTION_SIZE_BUFFER
+			return klogBytes();
+		case 11: // SYSLOG_ACTION_DUMP
+			return -E.ENOSYS;
+		default:
+			return -E.EINVAL;
+		}
 	}
 
 	function sysGetrandom(ptr, len, flags) {
@@ -2317,9 +2419,22 @@ export function runWasm(wasmPath, options = {}) {
 		if (desc.kind === 'inet') return desc.sock.shutRD ? 0 : desc.sock.bytes;
 		if (desc.kind === 'std') {
 			if (desc.hostFd !== 0) return null; // stdout/stderr: write-only here
-			// Node has no portable non-blocking "bytes waiting" query on
-			// stdin.  isTTY only tells us it is a terminal, not that input
-			// is pending, so never claim readable on that basis.
+			/*
+			 * Node has no portable non-blocking "bytes waiting" query on
+			 * stdin.  A browser shim can, however, own a SAB-backed stdin and
+			 * expose an exact count; without that hook poll(2) must stay
+			 * pessimistic (readiness would make read(2) block on an empty
+			 * stdin), while with it a full-screen app can see a key that has
+			 * already reached the SAB.
+			 */
+			if (typeof fs.fdAvailableBytesSync === 'function') {
+				try {
+					const available = fs.fdAvailableBytesSync(desc.hostFd);
+					if (typeof available === 'number' && available >= 0) return available;
+				} catch {
+					// An unreadiness probe must never break poll(2).
+				}
+			}
 			return null;
 		}
 		if (desc.kind !== 'file') return null; // dirs, O_PATH handles
@@ -2356,7 +2471,8 @@ export function runWasm(wasmPath, options = {}) {
 		buf.writeUInt32LE(0o1 | 0o4, 4); // oflag: OPOST|ONLCR
 		buf.writeUInt32LE(0o60 | 0o200, 8); // cflag: CS8|CREAD
 		buf.writeUInt32LE(0o1 | 0o2 | 0o10 | 0o20 | 0o40 | 0o1000 | 0o4000, 12);
-		buf[17 + 4] = 1; // c_cc[VEOF] (VEOF == 4)
+		buf[17 + 0] = 3; // c_cc[VINTR] (VINTR == 0, Ctrl+C)
+		buf[17 + 4] = 4; // c_cc[VEOF] (VEOF == 4, Ctrl+D)
 		buf[17 + 6] = 1; // c_cc[VMIN]
 		buf.writeUInt32LE(15, 52); // ispeed: B38400
 		buf.writeUInt32LE(15, 56); // ospeed: B38400
@@ -3327,6 +3443,8 @@ export function runWasm(wasmPath, options = {}) {
 			/* ---- time ---- */
 			case 113:
 				return sysClockGettime32(a1, a2);
+			case 116: // syslog(2): dmesg reads the kernel log ring
+				return sysSyslog(a1, a2, a3);
 			case 169:
 				return sysGettimeofday(a1);
 			case 179: // sysinfo(struct sysinfo *)

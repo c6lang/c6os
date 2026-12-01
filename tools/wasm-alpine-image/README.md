@@ -9,7 +9,7 @@ manifest。
 
 | 路径 | 用途 | 说明 |
 | --- | --- | --- |
-| `build/wasm-linux/sh-async.wasm` | `bin/busybox` | BusyBox v1.38.0，含 ash 和 41 个 applet，Asyncify |
+| `build/wasm-linux/sh-async.wasm` | `bin/busybox` | BusyBox v1.38.0，含 ash 和 43 个 applet，Asyncify |
 | `build/wasm-linux/make-recipe-async.wasm` | `bin/make`（可选） | GNU make 的 Asyncify 版本；存在才复制 |
 
 `build/wasm-alpine-v4/subset/*.wasm`（coreutils 子集）没有放进镜像：applet
@@ -22,11 +22,12 @@ build/wasm-alpine-image/image/
 ├── bin/
 │   ├── busybox                 # sh-async.wasm, mode 755
 │   ├── make                    # 可选, make-recipe-async.wasm, mode 755
-│   ├── ash -> busybox          # 41 个相对 symlink
+│   ├── ash -> busybox          # 43 个相对 symlink
 │   ├── awk -> busybox
 │   ├── cat -> busybox
-│   ├── ...                     # clear cut date df du env find free gzip
-│   │                           # kill less mount ps sleep tar top which xargs
+│   ├── ...                     # clear cut date df dmesg du env find free
+│   │                           # gzip kill less mount ps sleep tar top
+│   │                           # uptime which xargs
 │   │                           # 以及原来的 echo false grep head ls mkdir
 │   │                           # printf pwd rm sed sh sort stat tail touch
 │   │                           # tr true uname vi wc
@@ -92,16 +93,17 @@ node tools/wasm-alpine-image/check-image.mjs
 与每个 symlink 的解析结果；确认镜像里每个 wasm 只 import `linux.*`
 （无 `env.*` / `wasi_*`）且导出 `_start` + memory；用
 `linux-host.mjs` 的 `runWasm` 跑 shell 和独立 applet；核对
-`busybox --list` 的 applet 集合；再跑 `ps`、`top -b -n 1`、`free` 并读取
-`/proc/self/stat` + `/proc/meminfo`，要求出现真实 pid 1 行、`Mem:`/`CPU:`/
-`PID PPID` 标题行和正的 `MemTotal`。
+`busybox --list` 的 43-applet 集合；再跑 `ps`、`top -b -n 1`、`free`、
+`date`、`uptime`、`dmesg` 并读取 `/proc/self/stat` + `/proc/meminfo`，要求
+出现真实 pid 1 行、`Mem:`/`CPU:`/`PID PPID` 标题行、真实时钟/启动时间、
+带时间戳的内核日志行和正的 `MemTotal`。
 
-## 已验证的 applet（41 个）
+## 已验证的 applet（43 个）
 
 ```
-ash awk cat clear cut date df du echo env false find free grep gzip head
-kill less ls mkdir mount printf ps pwd rm sed sh sleep sort stat tail tar
-top touch tr true uname vi wc which xargs
+ash awk cat clear cut date df dmesg du echo env false find free grep gzip
+head kill less ls mkdir mount printf ps pwd rm sed sh sleep sort stat tail
+tar top touch tr true uname uptime vi wc which xargs
 ```
 
 check 主命令在 `cwd=/bin` 下执行：

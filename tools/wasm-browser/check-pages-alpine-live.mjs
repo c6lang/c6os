@@ -25,7 +25,7 @@
  *      the page's terminal screen (screenText()/localEchoText()) while the
  *      guest transcript (termText()) still carries an independent, exact
  *      ALPINE-WASM-OK output line and never the echoed command line;
- *   5. `help` is page-local UI: screenText() shows "[help]", the real 41
+ *   5. `help` is page-local UI: screenText() shows "[help]", the real 43
  *      BusyBox applets, /usr/bin/apk, /repo/wasm and the "official x86_64
  *      packages are not usable" note, while termText() contains no "[help]"
  *      at all; `ls /bin` still returns busybox from the real guest;
@@ -66,8 +66,8 @@ const EXPECTED_ECHO = 'ALPINE-WASM-OK';
 const BANNER_RE = /BusyBox v\d+\.\d+\.\d+/;
 const PROMPT_RE = /\/ #/;
 const CDP_COMMAND_TIMEOUT_MS = 30000;
-const EXPECTED_APPLET_COUNT = 41;
-const EXPECTED_ASSET_VERSION = '4';
+const EXPECTED_APPLET_COUNT = 43;
+const EXPECTED_ASSET_VERSION = '5';
 const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
 const APK_ADD_COMMAND =
   'apk add --root / --allow-untrusted --repository /repo/wasm hello';

@@ -14,9 +14,10 @@
  *                   ls /bin; cat /etc/hostname; echo IMAGE-DONE'
  *      from cwd /bin, requiring rc 0 and the real output lines;
  *   5. run external applets bin/ls and bin/head -n 3 independently (rc 0);
- *   6. run ps/top -b -n 1/free and read /proc/self/stat + /proc/meminfo,
- *      requiring live rows/values (the old static /proc/self/exe link is gone);
- *   7. check bin/busybox --list matches the pinned 41-applet set;
+ *   6. run ps/top -b -n 1/free, date/uptime, dmesg and read
+ *      /proc/self/stat + /proc/meminfo, requiring live rows/values/kernel
+ *      log lines (the old static /proc/self/exe link is gone);
+ *   7. check bin/busybox --list matches the pinned 43-applet set;
  *   8. on a scratch copy of the image (never mutating the build artifact),
  *      run the real integrated apk-tools lifecycle:
  *        apk --version
@@ -64,11 +65,11 @@ const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
 const HELLO_LINE = 'hello from wasm apk';
 const HELLO_PACKAGE = 'hello-1.0-r0';
 const APPLETS = [
-	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'du', 'echo', 'env',
-	'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less', 'ls',
-	'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
+	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'dmesg', 'du', 'echo',
+	'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
+	'ls', 'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
 	'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
-	'vi', 'wc', 'which', 'xargs',
+	'uptime', 'vi', 'wc', 'which', 'xargs',
 ];
 
 function fail(message, detail) {
@@ -463,6 +464,47 @@ const free = runGuest(path.join(IMAGE, 'bin/busybox'), ['busybox', 'free'], {
 if (free.status !== 0) fail(`'busybox free' exited with status ${free.status ?? 'signal'}`, free.stderr);
 if (!/^Mem:\s+\d+/m.test(free.stdout || '') || !/^Swap:\s+\d+/m.test(free.stdout || '')) {
 	fail(`'busybox free' did not print Mem:/Swap: rows`, free.stdout);
+}
+
+const dateEpoch = runGuest(path.join(IMAGE, 'bin/busybox'), ['busybox', 'date', '+%s'], {
+	cwd: '/',
+	env: guestEnv,
+	label: 'busybox date +%s',
+});
+if (dateEpoch.status !== 0) {
+	fail(`'busybox date +%s' exited with status ${dateEpoch.status ?? 'signal'}`, dateEpoch.stderr);
+}
+const imageEpoch = Number((dateEpoch.stdout || '').trim());
+if (!Number.isFinite(imageEpoch) ||
+	Math.abs(imageEpoch - Date.now() / 1000) > 300) {
+	fail(`'busybox date +%s' is not the host wall clock: ${JSON.stringify(dateEpoch.stdout)}`);
+}
+
+const uptime = runGuest(path.join(IMAGE, 'bin/busybox'), ['busybox', 'uptime'], {
+	cwd: '/',
+	env: guestEnv,
+	label: 'busybox uptime',
+});
+if (uptime.status !== 0) fail(`'busybox uptime' exited with status ${uptime.status ?? 'signal'}`, uptime.stderr);
+if (!/up (?:\d+ days?, )?(?:\s*\d+:\d{2}|\d+ min),  load average: \d+\.\d{2}, \d+\.\d{2}, \d+\.\d{2}/.test(uptime.stdout || '')) {
+	fail(`'busybox uptime' is not a real uptime line`, uptime.stdout);
+}
+
+const dmesg = runGuest(path.join(IMAGE, 'bin/busybox'), ['busybox', 'dmesg'], {
+	cwd: '/',
+	env: guestEnv,
+	label: 'busybox dmesg',
+});
+if (dmesg.status !== 0) fail(`'busybox dmesg' exited with status ${dmesg.status ?? 'signal'}`, dmesg.stderr);
+const dmesgLines = (dmesg.stdout || '').split('\n').filter((line) => line !== '');
+if (!dmesgLines.some((line) => /^\[ *\d+\.\d{6}\] Linux version 6\.0\.0-wasm32/.test(line))) {
+	fail(`'busybox dmesg' has no real boot version line`, dmesg.stdout);
+}
+if (!dmesgLines.some((line) => line.includes('Host runtime: Node ' + process.version))) {
+	fail(`'busybox dmesg' did not record this host runtime`, dmesg.stdout);
+}
+if (/RuntimeError|VfsError|applet not found/.test(dmesg.stderr || '')) {
+	fail(`'busybox dmesg' reported a failure`, dmesg.stderr);
 }
 
 const procSelfStat = runGuest(path.join(IMAGE, 'bin/cat'), ['cat', '/proc/self/stat'], {

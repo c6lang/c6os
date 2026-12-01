@@ -50,11 +50,11 @@ const DEPS_MODULES = path.join(DEPS_DIR, 'node_modules');
 /* BusyBox applets verified to exist in build/wasm-linux/sh-async.wasm.
  * apk is a separate standalone wasm binary at /usr/bin/apk, not an applet. */
 const APPLETS = [
-	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'du', 'echo', 'env',
-	'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less', 'ls',
-	'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
+	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'dmesg', 'du', 'echo',
+	'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
+	'ls', 'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
 	'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
-	'vi', 'wc', 'which', 'xargs',
+	'uptime', 'vi', 'wc', 'which', 'xargs',
 ];
 
 const APK_VERSION = 'apk-tools 2.14.13-r0';

@@ -60,12 +60,15 @@
 	<p>
 		Input is edited by this page: printable characters are echoed locally and
 		buffered until Enter sends the whole line through the SharedArrayBuffer
-		input ring. The guest has no PTY line discipline, so it cannot echo for
-		you. Guest fd 1/2 bytes come back through the output ring; click the
-		terminal if it is not focused.
+		input ring. Full-screen commands (<code>top</code>, <code>vi</code>,
+		<code>less</code>, <code>more</code>) switch to raw key passthrough, so
+		<code>q</code>, <code>ESC</code> sequences and <code>Ctrl+C</code> reach
+		the guest immediately. The guest has no PTY line discipline, so it cannot
+		echo for you. Guest fd 1/2 bytes come back through the output ring; click
+		the terminal if it is not focused.
 	</p>
 	<p>
-		<code>help</code> (or <code>?</code>) shows the 41 BusyBox applets plus
+		<code>help</code> (or <code>?</code>) shows the 43 BusyBox applets plus
 		the separate <code>apk</code> binary, and <code>busybox --list</code>
 		(or <code>ls /bin; ls /usr/bin</code>) is the guest's own list.
 		<code>/usr/bin/apk</code> is real apk-tools 2.14.13 (wasm32) and
@@ -79,15 +82,10 @@
 		text are page UI, not guest output.
 	</p>
 	<p>
-		<a href="./licenses/NOTICE.md">licenses/</a> — upstream copyrights and
-		licenses (BusyBox 1.38.0 GPL-2.0-only, apk-tools 2.14.13 GPL-2.0-only,
-		musl MIT, zlib, libfetch BSD, hello MIT). Compiling or translating does
-		not change copyright; this is not official Alpine and is not an
-		official Alpine Linux release; this NOTICE is not legal advice. Build
-		scripts, source pins, and the GPL-2.0 written source offer are recorded
-		in <code>licenses/NOTICE.md</code>.
+		<a href="./licenses/NOTICE.md">Licenses and notices</a> for BusyBox,
+		apk-tools, musl, the wasm package and this page.
 	</p>
 </footer>
-<script type="module" src="./alpine-page.js?v=4"></script>
+<script type="module" src="./alpine-page.js?v=5"></script>
 </body>
 </html>

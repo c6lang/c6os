@@ -1,7 +1,7 @@
 # NOTICE — wasm Alpine BusyBox + apk TTY
 
 This site publishes a wasm32 build of a small, Alpine-like userland: BusyBox
-1.38.0 (ash and 41 applets), apk-tools 2.14.13 (wasm32), musl (wasm32 port),
+1.38.0 (ash and 43 applets), apk-tools 2.14.13 (wasm32), musl (wasm32 port),
 zlib 1.3.2, and a local wasm-only `hello` package. It runs in the browser under
 `tools/wasm-linux/linux-host.mjs`; there is no emulator and no remote TTY.
 

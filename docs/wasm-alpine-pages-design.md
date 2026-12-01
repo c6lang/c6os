@@ -26,8 +26,8 @@
 
 ```text
 image/
-  bin/busybox             # 实际文件（BusyBox ash + 41 applet，Asyncify）
-  bin/sh -> busybox       # 相对符号链接；其余 40 个 applet 同样由清单描述
+  bin/busybox             # 实际文件（BusyBox ash + 43 applet，Asyncify）
+  bin/sh -> busybox       # 相对符号链接；其余 42 个 applet 同样由清单描述
   usr/bin/apk             # apk-tools 2.14.13-r0（wasm32）实际文件
   etc/apk/{arch,world,repositories}   # arch=wasm32；repositories=/repo/wasm
   lib/apk/db/{installed,triggers,lock,scripts.tar}  # 可写的空 DB
@@ -86,8 +86,11 @@ image/
 3. **浏览器 TTY**：headless Chromium 打开 `alpine.html`，等待 BusyBox
    提示符，输入 `echo ALPINE-WASM-OK` 并看到输出；执行
    `ls /bin`、`ps`、`top -b -n 1`、`free`，以及完整的 apk 生命周期
-   （`apk add`/`hello`/`apk info`/`apk del`）；断言不是 uya-agent、
-   不是静态假文本。
+   （`apk add`/`hello`/`apk info`/`apk del`）；再验证交互 `top` 的单键
+   `q`/`Ctrl+C` 退出及退出后真实 `ls /`；断言不是 uya-agent、
+   不是静态假文本。交互路径要求 BusyBox 开启
+   `CONFIG_FEATURE_TOP_INTERACTIVE`、页面原样按键模式，以及 `poll(2)` 能
+   从 SAB 输入环报告就绪。
 4. **线上 Pages**：主流程部署到 `gh-pages` 后，用真实 Pages URL 重跑第 3 步
    （`check-pages-alpine-live.mjs`）；本轮不发布。
 5. 回归：`uya-agent` TUI 页面仍可加载（不要求 LLM 回复）；Pages
@@ -97,7 +100,7 @@ image/
 
 ```text
 PASS: wasm-linux Alpine image
-PASS: wasm-alpine 41-applet apk userland
+PASS: wasm-alpine 43-applet apk userland
 PASS: Alpine Pages layout
 PASS: live GitHub Pages Alpine TTY   # 部署后
 ```
@@ -126,7 +129,7 @@ PASS: live GitHub Pages Alpine TTY   # 部署后
    (`ash awk cat cut echo false grep head ls mkdir printf pwd rm sed sh sort
    stat tail touch tr true uname wc`)，没有 `apk`/`vi`/`git`/`wget`/`ps`/`top`。
    这是当时静态 wasm 基础镜像的真实边界；页面加 `help` 命令和可见说明，
-   明确列出可用 applet 与缺失项。该边界已由第 8 节（41 applet + procfs）
+   明确列出可用 applet 与缺失项。该边界已由第 8 节（43 applet + procfs）
    和第 9 节（apk + 本地 wasm 仓库）继续缩小。
 
 验收：本地 headless Chromium 必须断言“输入命令行出现在终端里”，再执行
@@ -140,9 +143,10 @@ PASS: live GitHub Pages Alpine TTY   # 部署后
 
 第 7 节第 2 点列出的“命令少”在这一轮按 F1 子集推进，不再是最终边界：
 
-- `tools/wasm-linux/build-busybox.sh` 的 APPLETS 从 23 扩到 41，新增
+- `tools/wasm-linux/build-busybox.sh` 的 APPLETS 从 23 扩到 42，新增
   `ps top free kill find tar gzip less vi clear sleep date env xargs which
-  du df mount`；42 个目标名全部编过，`busybox --list` 输出 41 行（含
+  du df mount uptime dmesg`；同时打开 `CONFIG_FEATURE_TOP_INTERACTIVE`，
+  42 个目标名全部编过，`busybox --list` 输出 43 行（含
   `busybox` 自身）。排除项：无（没有编译失败的 applet 需要记录）。
 - `linux-host.mjs` 新增按 guest 进程表动态生成的 procfs：
   `/proc/<pid>/{stat,status,cmdline,comm,maps,exe,cwd,root}`、
@@ -167,9 +171,9 @@ PASS: live GitHub Pages Alpine TTY   # 部署后
   （payload：`/usr/bin/hello` + README），`hello` 输出 `hello from wasm apk`。
 - 浏览器 `image.json` 带 `apk`/`repo` 元数据；`build.mjs` 不再生成无 apk 的
   最小镜像，`install-web.mjs` 负责同步 `web/alpine/`，当前
-  `ASSET_VERSION=4`。
+  `ASSET_VERSION=5`。
 - 验收：`check-image.mjs`、`check-browser-tty.mjs`、`check-pages-alpine.mjs`
-  均 PASS；浏览器末行 `PASS: wasm-alpine 41-applet apk userland`。线上
+  均 PASS；浏览器末行 `PASS: wasm-alpine 43-applet apk userland`。线上
   `check-pages-alpine-live.mjs` 已加入 apk 断言，部署后执行。
 - 边界不变：没有 TLS/签名链，官方 x86_64 包不可用，`git`/`wget` 仍缺失；
   这不是官方完整 Alpine。

@@ -73,6 +73,18 @@ export function ttyRows() {
 	return rows >= 4 && rows <= 500 ? rows : 24;
 }
 
+/*
+ * Readiness for poll(2)/ppoll(2).  The SAB is the only stdin, so this is the
+ * honest byte count the guest could read right now; null would mean "unknown"
+ * and would make a full-screen app poll forever even after a key arrived.
+ */
+export function ttyInputAvailable() {
+	if (!state) return 0;
+	const head = Atomics.load(state.ctrl, I.IN_HEAD);
+	const tail = Atomics.load(state.ctrl, I.IN_TAIL);
+	return head > tail ? head - tail : 0;
+}
+
 /* Vfs calls readSync(0, buffer, 0, len, null) from a guest read(2). */
 export function ttyRead(buffer, offset, length) {
 	if (!state) return 0;

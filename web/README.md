@@ -2,7 +2,7 @@
 
 这个目录是 c6os wasm Linux ABI 后端的浏览器前端。GitHub Pages 的根页面
 （`index.html`）是 **wasm Alpine BusyBox + apk TTY**：预构建的 wasm 基础用户态
-（源码和生成资产在 `web/alpine/`），包含 41 个 BusyBox applet、真实的
+（源码和生成资产在 `web/alpine/`），包含 43 个 BusyBox applet、真实的
 `apk-tools 2.14.13-r0`（wasm32）和本地 `/repo/wasm` 仓库；它不是官方完整
 Alpine，也不是模拟器。原有的 uya-agent TUI（真实 `uya-agent.wasm` 约 17 MB
 在专用 Worker 里跑 `--tui`）保留在 **`agent.html`**。
@@ -19,7 +19,7 @@ alias，也没有 CDN。
 web/dist/
   index.html                  Alpine TTY 页面（来源 web/alpine/index.html）
   alpine-page.js              Alpine 页面 xterm + SAB 驱动
-  alpine-worker.bundle.js     Worker：真实 linux-host/vfs + 41 applet + apk 完整镜像
+  alpine-worker.bundle.js     Worker：真实 linux-host/vfs + 43 applet + apk 完整镜像
   tty-layout.mjs              页面/Worker 共用的 SAB 布局
   image.json                  Alpine 镜像清单（目录/文件/symlink + apk/repo 元数据 + sha256）
   image/**                    清单里的普通文件（busybox、usr/bin/apk、etc/apk、lib/apk/db、repo/wasm）

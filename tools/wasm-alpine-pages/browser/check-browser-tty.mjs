@@ -16,7 +16,7 @@
  *      `echo ALPINE-WASM-OK`; the guest still produces a separate, real
  *      `ALPINE-WASM-OK` output line (not the command echo), and `ls /bin`
  *      lists busybox - all executed by the wasm guest;
- *   5. `help` is served by the page as a local `[help]` block (41 BusyBox
+ *   5. `help` is served by the page as a local `[help]` block (43 BusyBox
  *      applets, busybox --list, apk + /repo/wasm, missing git/wget) that never
  *      enters the guest transcript, and the guest still runs `ls /bin`
  *      afterwards;
@@ -25,17 +25,22 @@
  *      does not crash or trap, `pwd` then prints `/home`, and `ls /home`
  *      still runs; `ps`, `top -b -n 1` and `free` read the live guest /proc
  *      (real pid 1 row, Mem:/CPU: title rows);
- *   7. the integrated apk lifecycle is real guest execution, not page text:
+ *   7. interactive full-screen input is real: after `top\r` has painted its
+ *      screen, a bare `q` (no Enter) reaches the guest through raw mode, top
+ *      exits, the ash prompt returns and a subsequent real `ls /` lists the
+ *      image roots again; `Ctrl+C` is exercised as the fallback. `top -b -n 1`
+ *      remains on the normal line editor;
+ *   8. the integrated apk lifecycle is real guest execution, not page text:
  *      `apk --version` prints apk-tools 2.14.13 for wasm32,
  *      `apk add --root / --allow-untrusted --repository /repo/wasm hello`
  *      prints `Installing hello (1.0-r0)`, `hello` runs the unpacked wasm
  *      payload and prints `hello from wasm apk`, `apk info` lists hello, and
  *      `apk del hello` prints `Purging hello (1.0-r0)`;
- *   8. page, tty-layout import and Worker URLs carry the same ASSET_VERSION
+ *   9. page, tty-layout import and Worker URLs carry the same ASSET_VERSION
  *      query, so a stale cached Worker cannot silently pair with a new page;
- *   9. then `close()` keeps the EOF rc=0 semantics.
+ *  10. then `close()` keeps the EOF rc=0 semantics.
  *
- * Success ends with exactly:  PASS: wasm-alpine 41-applet apk userland
+ * Success ends with exactly:  PASS: wasm-alpine 43-applet apk userland
  * Failure prints page console / Worker error / terminal tail and exits 1.
  */
 import { spawn, spawnSync } from 'node:child_process';
@@ -62,8 +67,8 @@ const COMMAND_TIMEOUT_MS =
 	Number(process.env.ALPINE_TTY_COMMAND_TIMEOUT_MS || 30000) || 30000;
 const EXPECTED_ECHO = 'ALPINE-WASM-OK';
 const EXPECTED_BANNER = 'BusyBox v1.38.0';
-const EXPECTED_APPLET_COUNT = 41;
-const EXPECTED_ASSET_VERSION = '4';
+const EXPECTED_APPLET_COUNT = 43;
+const EXPECTED_ASSET_VERSION = '5';
 const MISSING_APPLETS = ['git', 'wget'];
 const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
 const APK_ADD_COMMAND =
@@ -404,7 +409,7 @@ const PROBE_EXPR =
 	'try { scr = a.screenText ? a.screenText() : ""; } catch (e) { scr = ""; } ' +
 	'try { echo = a.localEchoText ? a.localEchoText() : ""; } catch (e) { echo = ""; } ' +
 	'try { pending = a.pendingLine ? a.pendingLine() : ""; } catch (e) { pending = ""; } ' +
-	'return JSON.stringify({ status: s, text: t.slice(-20000), ' +
+	'return JSON.stringify({ status: s, text: t.slice(-20000), textLen: t.length, ' +
 	'screen: String(scr).slice(-30000), echo: String(echo).slice(-4000), ' +
 	'pending: String(pending).slice(-4000) }); })()';
 
@@ -450,6 +455,22 @@ function findCommandEchoLine(text, command) {
 
 function findLine(text, regex) {
 	return linesOf(text).filter((line) => regex.test(line));
+}
+
+/*
+ * Return only guest output produced after `mark` (an absolute transcript
+ * length measured before typing).  PROBE_EXPR returns the transcript
+ * tail-capped, so map the absolute mark into the returned window.
+ */
+function freshText(value, mark) {
+	const text = String(value.text || '');
+	const dropped = Math.max(0, Number(value.textLen || text.length) - text.length);
+	return text.slice(Math.max(0, mark - dropped));
+}
+
+function lastPromptRow(text) {
+	const rows = linesOf(text).filter((line) => line.trim());
+	return rows.length ? rows[rows.length - 1] : '';
 }
 
 async function waitFor(cdp, predicate, timeoutMs, label) {
@@ -984,6 +1005,107 @@ async function main() {
 		}
 		log('assertion: top -b -n 1 printed Mem:/CPU:/PID header rows');
 
+		// ---- command 8b: interactive top + single-key q ---------------------
+		// `top` without -b is a full-screen program: it wants single key bytes,
+		// not a locally edited line.  Type `top`, wait for its screen, send a
+		// bare `q` (no Enter), then prove ash's prompt returned and `ls /` is
+		// still executed by the real guest.
+		const beforeTopInteractive = await probe(cdp);
+		const topInteractiveMark = beforeTopInteractive
+			? Number(beforeTopInteractive.textLen) || 0
+			: 0;
+		await typeWithCdp(cdp, 'top\r');
+		log('typed via CDP key events: "top\\\\r"');
+		await sleep(1500);
+		const topActive = await probe(cdp);
+		log('interactive top screen tail before q: ' +
+			JSON.stringify(linesOf(topActive && topActive.screen).filter((line) =>
+				line.trim()).slice(-4)));
+		const topActiveFresh = freshText(topActive, topInteractiveMark);
+		if (!topActive || !topActive.status || topActive.status.interactive !== true) {
+			throw new Error('page did not enter interactive mode for top: ' +
+				JSON.stringify(topActive && topActive.status));
+		}
+		if (!findLine(topActiveFresh, /\bMem:\s*\d+K used/).length &&
+			!findLine(topActiveFresh, /\bPID\s+PPID\b/).length) {
+			throw new Error('interactive top did not paint its screen; fresh output:\n' +
+				truncate(linesOf(topActiveFresh).slice(-20).join('\n'), 2500));
+		}
+		await typeWithCdp(cdp, 'q');
+		log('typed single key via CDP: "q" (no Enter)');
+		const topExitProbe = await waitFor(
+			cdp,
+			(value) => /\/ #\s*$/.test(lastPromptRow(freshText(value, topInteractiveMark))),
+			COMMAND_TIMEOUT_MS,
+			'ash prompt after interactive top + q'
+		);
+		if (topExitProbe.status && topExitProbe.status.interactive !== false) {
+			throw new Error('page still in interactive mode after top exit: ' +
+				JSON.stringify(topExitProbe.status.interactive));
+		}
+		log('assertion: q exited interactive top and restored prompt ' +
+			JSON.stringify(lastPromptRow(freshText(topExitProbe, topInteractiveMark))));
+
+		const beforeAfterTopRoot = await probe(cdp);
+		const afterTopRootMark = beforeAfterTopRoot
+			? Number(beforeAfterTopRoot.textLen) || 0
+			: Number(topExitProbe.textLen) || 0;
+		await typeWithCdp(cdp, 'ls /\r');
+		log('typed via CDP key events after top: "ls /\\\\r"');
+		const afterTopRootProbe = await waitFor(
+			cdp,
+			(value) => {
+				const fresh = freshText(value, afterTopRootMark);
+				return ROOT_ENTRIES.every((name) =>
+					findLine(fresh, new RegExp('\\b' + name + '\\b')).length > 0);
+			},
+			COMMAND_TIMEOUT_MS,
+			'ls / real root output after interactive top'
+		);
+		const afterTopRootFresh = freshText(afterTopRootProbe, afterTopRootMark);
+		if (/can't cd|not found|RuntimeError|VfsError/.test(afterTopRootFresh)) {
+			throw new Error('ls / after interactive top reported an error: ' +
+				truncate(linesOf(afterTopRootFresh).slice(-25).join('\n'), 2500));
+		}
+		log('assertion: ls / after q listed ' + ROOT_ENTRIES.join(',') + ': ' +
+			JSON.stringify(linesOf(afterTopRootFresh).filter((line) =>
+				ROOT_ENTRIES.some((name) =>
+					new RegExp('\\b' + name + '\\b').test(line))).slice(-3)));
+
+		// ---- command 8c: Ctrl+C fallback for interactive full-screen --------
+		const beforeTopCtrl = await probe(cdp);
+		const topCtrlMark = beforeTopCtrl
+			? Number(beforeTopCtrl.textLen) || 0
+			: Number(afterTopRootProbe.textLen) || 0;
+		await typeWithCdp(cdp, 'top\r');
+		log('typed via CDP key events: "top\\\\r" (Ctrl+C fallback)');
+		await sleep(1200);
+		const topCtrlActive = await probe(cdp);
+		const topCtrlFresh = freshText(topCtrlActive, topCtrlMark);
+		if (!topCtrlActive || !topCtrlActive.status ||
+			topCtrlActive.status.interactive !== true) {
+			throw new Error('page did not enter interactive mode for top (Ctrl+C): ' +
+				JSON.stringify(topCtrlActive && topCtrlActive.status));
+		}
+		if (!findLine(topCtrlFresh, /\bMem:\s*\d+K used/).length &&
+			!findLine(topCtrlFresh, /\bPID\s+PPID\b/).length) {
+			throw new Error('interactive top did not paint before Ctrl+C; fresh output:\n' +
+				truncate(linesOf(topCtrlFresh).slice(-20).join('\n'), 2500));
+		}
+		await typeInPage(cdp, '\x03');
+		log('sent Ctrl+C byte through __ALPINE.type()');
+		const topCtrlProbe = await waitFor(
+			cdp,
+			(value) => /\/ #\s*$/.test(lastPromptRow(freshText(value, topCtrlMark))),
+			COMMAND_TIMEOUT_MS,
+			'ash prompt after interactive top + Ctrl+C'
+		);
+		if (topCtrlProbe.status && topCtrlProbe.status.interactive !== false) {
+			throw new Error('page still in interactive mode after Ctrl+C: ' +
+				JSON.stringify(topCtrlProbe.status.interactive));
+		}
+		log('assertion: Ctrl+C exited interactive top and restored prompt');
+
 		// ---- command 9: free ------------------------------------------------
 		const freeCommand = 'free\r';
 		await typeWithCdp(cdp, freeCommand);
@@ -1137,7 +1259,7 @@ async function main() {
 		console.log(linesOf(transcript).slice(-25).join('\n'));
 
 		await cleanup();
-		console.log('PASS: wasm-alpine 41-applet apk userland');
+		console.log('PASS: wasm-alpine 43-applet apk userland');
 		return 0;
 	} catch (error) {
 		const reason = (error && error.message) || String(error);

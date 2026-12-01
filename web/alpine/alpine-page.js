@@ -30,7 +30,7 @@ import {
 	TTY_INDEX as I,
 	attachTtyViews,
 	createTtySab,
-} from './tty-layout.mjs?v=4';
+} from './tty-layout.mjs?v=5';
 
 (() => {
 	'use strict';
@@ -42,7 +42,7 @@ import {
 	 * index.html must load alpine-page.js?v=<this value>, and the page imports
 	 * tty-layout.mjs and starts the Worker with the same version.
 	 */
-	const ASSET_VERSION = '4';
+	const ASSET_VERSION = '5';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
@@ -51,13 +51,13 @@ import {
 	const MAX_HISTORY = 200;
 	const SCREEN_LINES = 600;
 
-	/* The 41 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
+	/* The 43 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
 	const APPLETS = [
-		'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'du', 'echo', 'env',
-		'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less', 'ls',
-		'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
+		'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'dmesg', 'du', 'echo',
+		'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
+		'ls', 'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
 		'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
-		'vi', 'wc', 'which', 'xargs',
+		'uptime', 'vi', 'wc', 'which', 'xargs',
 	];
 
 	const banner = document.getElementById('banner');
@@ -106,6 +106,17 @@ import {
 	const history = [];
 	let historyIndex = 0;
 	let historyDraft = '';
+
+	/*
+	 * Full-screen guest programs (top/vi/less/more) read single key bytes from
+	 * stdin.  While one is running the page must not keep those keys in the
+	 * line buffer; they are forwarded verbatim to the SAB until the guest
+	 * prints its shell prompt again.
+	 */
+	const FULLSCREEN_COMMANDS = new Set(['top', 'vi', 'less', 'more']);
+	let interactive = false;
+	let interactiveCommand = '';
+	let interactiveTail = '';
 
 	// ---- terminal ------------------------------------------------------------
 	const term = new Terminal({
@@ -189,6 +200,8 @@ import {
 			}
 			status.lineLength = lineText.length;
 			status.historyEntries = history.length;
+			status.interactive = interactive;
+			status.interactiveCommand = interactiveCommand;
 			return JSON.parse(JSON.stringify(status));
 		},
 		resize(cols, rows) {
@@ -306,6 +319,11 @@ import {
 
 	function handleInput(data) {
 		const text = String(data == null ? '' : data);
+		if (interactive) {
+			// top/vi/less/more own the terminal: q, ESC sequences, Ctrl+C and
+			// Enter are single key events, not a line to edit locally.
+			return sendRawToGuest(text);
+		}
 		let queued = 0;
 		for (let i = 0; i < text.length;) {
 			const code = text.codePointAt(i);
@@ -447,7 +465,63 @@ import {
 			term.clear();
 			return sendToGuest('\n');
 		}
+		const fullscreenCommand = detectInteractiveCommand(submitted);
+		if (fullscreenCommand) enterInteractive(fullscreenCommand);
 		return sendToGuest(submitted + '\n');
+	}
+
+	/*
+	 * Find the full-screen command a submitted line will run.  `top -b` is a
+	 * batch dump, not a full-screen program, so it stays on the normal line
+	 * editor; the same is true for `top --batch`.
+	 */
+	function detectInteractiveCommand(line) {
+		const words = String(line || '').trim().split(/\s+/).filter(Boolean);
+		let index = 0;
+		while (index < words.length &&
+			/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index])) {
+			index += 1;
+		}
+		let name = (words[index] || '').replace(/^.*\//, '');
+		let args = words.slice(index + 1);
+		if (name === 'busybox' && args.length) {
+			name = args[0].replace(/^.*\//, '');
+			args = args.slice(1);
+		}
+		if (!FULLSCREEN_COMMANDS.has(name)) return '';
+		if (name === 'top' && args.some((arg) =>
+			arg === '-b' || arg === '--batch' || arg.startsWith('--batch='))) {
+			return '';
+		}
+		return name;
+	}
+
+	function enterInteractive(command) {
+		interactive = true;
+		interactiveCommand = command;
+		interactiveTail = '';
+		note('interactive mode: raw keys -> ' + command);
+	}
+
+	function leaveInteractive() {
+		if (!interactive) return;
+		interactive = false;
+		interactiveCommand = '';
+		interactiveTail = '';
+		lineText = '';
+		historyIndex = history.length;
+		historyDraft = '';
+		note('interactive mode ended: guest shell prompt restored');
+	}
+
+	function promptRestored(text) {
+		const plain = String(text || '')
+			.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+			.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
+			.replace(/\r\n?/g, '\n');
+		const rows = plain.split('\n').filter((row) => row.trim());
+		const last = rows.length ? rows[rows.length - 1].trim() : '';
+		return last === '/ #';
 	}
 
 	function showHelp() {
@@ -470,6 +544,8 @@ import {
 			'  Not in this wasm image: git wget',
 			'  Keys: Enter submits; Backspace edits; Up/Down history;',
 			'        Ctrl+C cancels the line; Ctrl+D sends EOF to the guest.',
+			'  Full-screen keys go straight to the guest (top: q/Ctrl+C;',
+			'        vi: :q; less/more: q) and the shell prompt returns.',
 			'  clear clears this screen locally; help or ? shows this text.',
 			'',
 		].join('\r\n'));
@@ -504,6 +580,21 @@ import {
 			return 0;
 		}
 		const bytes = enc.encode(normalized);
+		return pushBytes(bytes);
+	}
+
+	/*
+	 * Raw path for full-screen programs: preserve CR/ESC/control bytes exactly
+	 * (no CR->LF normalization and no local echo).  The guest's terminal app
+	 * consumes them as keys.
+	 */
+	function sendRawToGuest(text) {
+		if (inputClosed) return 0;
+		const bytes = enc.encode(String(text));
+		if (!ctrl) {
+			pendingInput.push(bytes);
+			return 0;
+		}
 		return pushBytes(bytes);
 	}
 
@@ -575,6 +666,10 @@ import {
 				}
 				term.write(text);
 				status.termBytes += bytes.length;
+				if (interactive) {
+					interactiveTail = (interactiveTail + text).slice(-4096);
+					if (promptRestored(interactiveTail)) leaveInteractive();
+				}
 				if (!status.promptSeen && /\/ #/.test(transcript)) {
 					status.promptSeen = true;
 					note('shell prompt seen');

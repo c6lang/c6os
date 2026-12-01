@@ -20,14 +20,14 @@
   在页面侧补（Pages 不能设头）。
 
 Pages 根页面现在是 **wasm Alpine BusyBox + apk TTY**（`web/alpine/` 的预构建
-wasm 基础用户态：41 个 BusyBox applet + `/usr/bin/apk` + 本地 `/repo/wasm`
+wasm 基础用户态：43 个 BusyBox applet + `/usr/bin/apk` + 本地 `/repo/wasm`
 仓库；不是官方完整 Alpine，也不是模拟器）；旧的 uya-agent TUI 保留在站点的
 **`/agent.html`**，`tools/wasm-browser/build-pages.mjs` 每次同时装配两者，
 `check-pages-alpine.mjs` 负责 Alpine 布局的静态验收。
 `tools/wasm-browser/check-pages-alpine-live.mjs` 直接验收线上 GitHub Pages：
 除 guest 的 `ALPINE-WASM-OK` 与 `ls /bin` 外，还断言页面本地命令行回显
 （`screenText()` 含 `/ # echo ALPINE-WASM-OK`）、页面本地 `[help]`
-（41 个 applet + apk + 本地仓库，且不进入 guest transcript），以及
+（43 个 applet + apk + 本地仓库，且不进入 guest transcript），以及
 `apk --version`/`apk add hello`/`hello`/`apk info`/`apk del` 的真实 guest 输出。
 
 已验收的实测证据（截图在 `build/wasm-browser/`，产物不入库）：

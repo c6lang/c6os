@@ -34,22 +34,30 @@ BusyBox ash 也就**不会**回显它读到的内容。所以回显由页面自�
 `__ALPINE.termText()` / `guestText()` 仍只包含真实从 SAB 输出环收到的 guest
 字节；`__ALPINE.screenText()` 才包含本地回显后的完整屏幕。
 
-`help` / `?` 是整行匹配的**页面本地**命令：显示以 `[help]` 开头的说明（41 个
+`help` / `?` 是整行匹配的**页面本地**命令：显示以 `[help]` 开头的说明（43 个
 BusyBox applet、`busybox --list`、独立的 `/usr/bin/apk`、本地仓库
 `/repo/wasm`、官方 x86_64 包不可用的原因，以及缺失的 `git`/`wget`），
 然后只向 guest 发送一个空行，让真实 ash 重新打印提示符。`clear`
 也是本地 `term.clear()`，随后发空行恢复提示符。`help`/`clear` 不会被送进
 guest，因此不会出现 `sh: help: not found` 之类的假输出。
 
-镜像有下列 **41** 个 BusyBox applet（均为 `/bin/<name> -> busybox`）：
+`top`/`vi`/`less`/`more` 这类全屏程序在提交后进入**原样按键模式**：页面不再
+缓冲整行，单个 `q`、`ESC` 序列、`Ctrl+C`、`Enter` 等字节直接写入 SAB 输入环。
+页面同时把 guest 输出尾部拼起来，检测到 ash 提示符 `/ #` 后自动退出该模式，
+恢复正常行编辑。`top -b`/`--batch` 是批处理输出，不进入原样模式。该路径还
+依赖 `fs-shim.mjs` 的 `fdAvailableBytesSync(0)` 和 `linux-host.mjs` 的
+`poll(2)` 就绪判断：SAB 有未读字节时 poll 必须报告 `POLLIN`，否则全屏程序
+本身不会读取已经到达的键。
+
+镜像有下列 **43** 个 BusyBox applet（均为 `/bin/<name> -> busybox`）：
 
 ```
-ash awk cat clear cut date df du echo env false find free grep gzip head
+ash awk cat clear cut date df dmesg du echo env false find free grep gzip head
 kill less ls mkdir mount printf ps pwd rm sed sh sleep sort stat tail tar top
-touch tr true uname vi wc which xargs
+touch tr true uname uptime vi wc which xargs
 ```
 
-`apk` 不在这 41 个 applet 里：它是镜像中独立的静态 wasm 二进制
+`apk` 不在这 43 个 applet 里：它是镜像中独立的静态 wasm 二进制
 `/usr/bin/apk`（apk-tools 2.14.13-r0），配套 `/etc/apk/{arch,world,repositories}`、
 已初始化的 `/lib/apk/db/*` 和本地仓库 `/repo/wasm/wasm32/{APKINDEX.tar.gz,
 hello-1.0-r0.apk}`。guest 中可以真实执行：
@@ -93,7 +101,7 @@ CDP 驱动）里启动页面，等待真实 ash 横幅/提示符 `/ #`，用
 
 1. 终端屏幕上出现页面本地回显的命令行 `echo ALPINE-WASM-OK`；
 2. 同时存在一条**独立**的 guest 输出行 `ALPINE-WASM-OK`（不是命令回显）；
-3. `help\r` 出现页面本地 `[help]`、41 个 BusyBox applet、`busybox --list`、
+3. `help\r` 出现页面本地 `[help]`、43 个 BusyBox applet、`busybox --list`、
    `/usr/bin/apk`、`/repo/wasm`、官方 x86_64 不可用说明和 `git`/`wget`
    缺失说明，且 `[help]` 不出现在 guest transcript；
 4. 随后 `ls /bin` 仍由 guest 执行并输出含 `busybox`；
@@ -103,19 +111,22 @@ CDP 驱动）里启动页面，等待真实 ash 横幅/提示符 `/ #`，用
 7. `ps` 输出真实 pid 1 行（`1 root ... R/S`，不是静态文本），
    `top -b -n 1` 输出 `Mem:`/`CPU:`/`PID PPID` 标题行，`free` 输出
    `Mem:`/`Swap:` 行；三者都读实时 `/proc`，没有 `RuntimeError`/trap；
-8. `apk --version` 输出 `apk-tools 2.14.13-r0, compiled for wasm32.`；
+8. 交互 `top` 也真实验证：发送 `top\r` 后等全屏刷新，再发**单个 `q`（不带
+   Enter）**，断言 ash 提示符 `/ #` 回来且页面退出原样模式；随后真实执行
+   `ls /` 并断言根目录内容仍出现。再用 `Ctrl+C` 重复一次，作为兜底；
+9. `apk --version` 输出 `apk-tools 2.14.13-r0, compiled for wasm32.`；
    `apk add --root / --allow-untrusted --repository /repo/wasm hello` 输出
    `(1/1) Installing hello (1.0-r0)` 和 `OK: ... in 1 packages`；
    `hello` 输出 `hello from wasm apk`；`apk info` 列出 `hello`；
    `apk del hello` 输出 `(1/1) Purging hello (1.0-r0)` 和
    `OK: ... in 0 packages`；
-9. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
+10. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
 
 末尾打印完整终端屏幕尾部（含命令行回显、`[help]`、ps/top/free 与 apk 生命周期）
 与 guest-only transcript，末行是：
 
 ```
-PASS: wasm-alpine 41-applet apk userland
+PASS: wasm-alpine 43-applet apk userland
 ```
 
 失败时会打印页面 console、Worker 错误、完整 status JSON 和终端尾部并 `exit 1`。
@@ -212,7 +223,7 @@ bump `ASSET_VERSION`，仅文档变更不需要。
 ## 边界（明确不是什么）
 
 - 这是 **wasm-linux Alpine 基础用户态 + apk-tools + 本地 wasm 仓库**，不是
-  官方完整 Alpine，也不是动态链接包集。镜像有上面 41 个 BusyBox applet、
+  官方完整 Alpine，也不是动态链接包集。镜像有上面 43 个 BusyBox applet、
   `/usr/bin/apk`、`/repo/wasm` 中本地的 wasm 包，以及 `sh-async.wasm` 的
   静态链接 libc。
 - `apk` 是真的 apk-tools，但只能读本地 `/repo/wasm`；没有 TLS、没有
@@ -239,12 +250,12 @@ bump `ASSET_VERSION`，仅文档变更不需要。
 | `build.mjs` | esbuild bundle、完整镜像校验/复用或构建、`image.json`（含 apk/repo 元数据）、site 组装、build-info |
 | `install-web.mjs` | 把 `site/` 的 `index.html`/页面/bundle/tty-layout/`image.json`/`image/**` 同步到 `web/alpine/`，校验版本与 sha256 |
 | `entry-worker.mjs` | 收 SAB → fetch 镜像进 memfs → `runWasm('/bin/sh')` → 状态/统计消息 |
-| `fs-shim.mjs` | memfs + std fd 0/1/2 绑定 TTY 环 + root `/` 沙箱见证 |
-| `tty-state.mjs` | Worker 侧阻塞读/流控写/计数 |
+| `fs-shim.mjs` | memfs + std fd 0/1/2 绑定 TTY 环 + poll 就绪 `fdAvailableBytesSync(0)` + root `/` 沙箱见证 |
+| `tty-state.mjs` | Worker 侧阻塞读/流控写/输入就绪/计数 |
 | `tty-layout.mjs` | 页面/Worker 共用的 SAB 布局与视图 |
 | `process-shim.mjs` | `process` polyfill；stdio `isTTY`/`columns`/`rows` 来自 TTY |
-| `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、SAB 输入/输出/缩放桥、`window.__ALPINE`；`ASSET_VERSION` 给页面/Worker/tty-layout 的 URL 加同版本查询串；`help` 列出 41 applet + apk + 本地仓库 |
-| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 41-applet help + `ls /` 根目录 + `cd /home`/`pwd` + `ps`/`top -b -n 1`/`free` 实时 `/proc` + apk add/hello/info/del + EOF） |
+| `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、全屏程序原样按键、SAB 输入/输出/缩放桥、`window.__ALPINE`；`ASSET_VERSION` 给页面/Worker/tty-layout 的 URL 加同版本查询串；`help` 列出 43 applet + apk + 本地仓库 |
+| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 43-applet help + `ls /` 根目录 + `cd /home`/`pwd` + `ps`/`top -b -n 1` + 交互 `top`+`q`/`Ctrl+C`+后续真实 `ls /` + `free` 实时 `/proc` + apk add/hello/info/del + EOF） |
 | `crypto/child_process/url/buffer/events/stream` shim | 浏览器没有的 Node 内置模块（`globals-install`/`inject-*` 同 spike） |
 
 依赖 `esbuild`/`memfs`/`path-browserify`/`buffer` 只装在

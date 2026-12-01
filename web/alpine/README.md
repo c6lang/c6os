@@ -15,6 +15,11 @@ Guest 的 std fd 不是真实 PTY：没有 line discipline，`TCSETS` 返回 `EN
 - 可打印字符立即显示；Backspace 按 code point 删除；Enter 显示换行并把整行
   一次送入 SAB；Ctrl+C 显示 `^C` 并发送 `\x03`；空行 Ctrl+D 发送 `\x04`，
   不关闭输入；方向键会取历史或忽略，不会回显乱码。
+- `top`/`vi`/`less`/`more` 是**全屏程序**：提交命令后页面进入原样按键模式，
+  `q`、`ESC` 序列、`Ctrl+C`、`Enter` 等单键字节直接进入 SAB；检测到 guest 的
+  ash 提示符 `/ #` 后自动恢复正常行编辑。`top -b`/`--batch` 仍是普通批处理。
+  这条路径还要求 host 的 `poll(2)` 能看见 SAB 中已到达的输入（`fs-shim.mjs`
+  的 `fdAvailableBytesSync(0)`），否则 BusyBox `top` 不会读取已到达的按键。
 - 本地回显只是页面 UI，不是 guest 输出：`window.__ALPINE.termText()` 仍只包含
   真实 guest 字节，`screenText()` 才包含完整屏幕。
 - `help` / `?` 由页面本地处理，显示以 `[help]` 开头的说明后，只向 guest 发一个
@@ -23,12 +28,12 @@ Guest 的 std fd 不是真实 PTY：没有 line discipline，`TCSETS` 返回 `EN
 
 ## 命令边界
 
-镜像有 **41** 个 BusyBox applet（`/bin/<name> -> busybox`）：
+镜像有 **43** 个 BusyBox applet（`/bin/<name> -> busybox`）：
 
 ```
-ash awk cat clear cut date df du echo env false find free grep gzip head
+ash awk cat clear cut date df dmesg du echo env false find free grep gzip head
 kill less ls mkdir mount printf ps pwd rm sed sh sleep sort stat tail tar top
-touch tr true uname vi wc which xargs
+touch tr true uname uptime vi wc which xargs
 ```
 
 `apk` **不是** BusyBox applet，而是镜像里独立的静态 wasm 二进制
@@ -83,8 +88,8 @@ TUI 页面共用。
 
 当前镜像证据（与 `image.json` 一致）：
 
-- `image/bin/busybox`：1373958 B，
-  sha256 `cf578f9514115847531357c0d33b3b941763a40fb3dd48b1c4dca296e4865afa`
+- `image/bin/busybox`：1382517 B，
+  sha256 `271c11853b34c8b6bdd68ee99a3a01384da056b61c87dbd95d7cca548774285d`
 - `image/usr/bin/apk`：391996 B，
   sha256 `2899e135c6d65d7514867eeef80dd0f70e4cc1b7aef6eea290bb38de2a497d1c`
   （`apk-tools 2.14.13-r0, compiled for wasm32.`）
@@ -92,7 +97,7 @@ TUI 页面共用。
   sha256 `c4223fdf4412f143b5304cdb3bc3e4478b14054bf0ff4fc9eb8435424fee8360`
 - `image/repo/wasm/wasm32/hello-1.0-r0.apk`：3794 B，
   sha256 `791eae1f02c1f185d6b5f3c0c61b1e24805267778da605080203dad80bd89b13`
-- `image.json`：41 个 BusyBox applet，`/bin/<applet> -> busybox` 由清单描述；
+- `image.json`：43 个 BusyBox applet，`/bin/<applet> -> busybox` 由清单描述；
   `/proc/self/exe` 由 live 进程 `execPath` 解析，不需要镜像 symlink。
 
 ## 本地复现
@@ -115,12 +120,12 @@ node tools/wasm-alpine-pages/browser/build.mjs
 node tools/wasm-alpine-pages/browser/install-web.mjs
 
 # 4) 真机（headless Chromium）验收：本地命令行回显 + 真实 guest 输出 +
-#    41 applet help + ls/cd/ps/top/free + apk add/hello/info/del + EOF rc=0
+#    43 applet help + ls/cd/ps/top/free + 交互 top+q/Ctrl+C + apk add/hello/info/del + EOF rc=0
 node tools/wasm-alpine-pages/browser/check-browser-tty.mjs
 ```
 
 `check-image.mjs` 末行是 `PASS: wasm-linux Alpine image`；
-`check-browser-tty.mjs` 末行是 `PASS: wasm-alpine 41-applet apk userland`。
+`check-browser-tty.mjs` 末行是 `PASS: wasm-alpine 43-applet apk userland`。
 脚本会打印完整终端屏幕尾部（包含自己输入的命令行、`[help]`、apk 生命周期）
 以及只含 guest 字节的 transcript 尾部。
 
@@ -154,7 +159,7 @@ Pages 对同名静态资源默认缓存 10 分钟。页面、`tty-layout.mjs` �
 bundle 必须**同版本**，否则新页面可能配到浏览器缓存的旧 Worker，出现“命令
 能输入但根目录为空 / 切换目录失败”这类假故障。
 
-- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号（当前 `4`）：
+- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号（当前 `5`）：
   `index.html` 用 `alpine-page.js?v=<版本>`，页面 import
   `tty-layout.mjs?v=<版本>`，Worker 用
   `alpine-worker.bundle.js?v=<版本>`；`check-pages-alpine.mjs` 会强制这三处
@@ -198,7 +203,7 @@ release），与 Alpine Linux 项目无隶属或背书关系。
 
 ## 边界
 
-- 镜像只有清单里的目录、41 个 BusyBox applet、`/usr/bin/apk` 和本地
+- 镜像只有清单里的目录、43 个 BusyBox applet、`/usr/bin/apk` 和本地
   `/repo/wasm`；没有官方 Alpine 包集、动态链接器或网络。`apk` 只能管理
   wasm32 本地仓库中的包。
 - 没有 PTY/job control，终端三个 std fd 由 `process.stdin/stdout/stderr.isTTY`

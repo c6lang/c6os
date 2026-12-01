@@ -1950,6 +1950,12 @@ function ttyRows() {
   const rows = Atomics.load(state.ctrl, TTY_INDEX.ROWS);
   return rows >= 4 && rows <= 500 ? rows : 24;
 }
+function ttyInputAvailable() {
+  if (!state) return 0;
+  const head = Atomics.load(state.ctrl, TTY_INDEX.IN_HEAD);
+  const tail = Atomics.load(state.ctrl, TTY_INDEX.IN_TAIL);
+  return head > tail ? head - tail : 0;
+}
 function ttyRead(buffer, offset, length) {
   if (!state) return 0;
   offset = offset | 0;
@@ -14766,6 +14772,11 @@ function readSync(fd, buffer, offset, length, position) {
   if (fd === 1 || fd === 2) throw fsError("EBADF", "read on stdout/stderr");
   return memfs.readSync(fd, buffer, offset, length, position);
 }
+function fdAvailableBytesSync(fd) {
+  fd = fd | 0;
+  if (fd === 0) return ttyInputAvailable();
+  return null;
+}
 function closeSync(fd) {
   fd = fd | 0;
   if (fd >= 0 && fd <= 2) return;
@@ -14795,6 +14806,7 @@ var fs = {
   fstatSync,
   fsyncSync,
   ftruncateSync,
+  fdAvailableBytesSync,
   realpathSync
 };
 var fs_shim_default = fs;
@@ -16178,6 +16190,8 @@ function clockNow(clk) {
 var GUEST_MEM_TOTAL = 2 * 1024 * 1024 * 1024;
 var USER_HZ = 100;
 var SYSINFO_SIZE = 312;
+var KERNEL_VERSION = "6.0.0-wasm32";
+var KLOG_MAX_BYTES = 64 * 1024;
 function procIno(guestPath) {
   let h = 2166136261;
   for (let i = 0; i < guestPath.length; i++) {
@@ -16552,6 +16566,33 @@ function runWasm(wasmPath, options = {}) {
   };
   const procfs = createProcfs(host);
   vfs.procfs = procfs;
+  const klog = { text: "" };
+  function klogBytes() {
+    return import_buffer.Buffer.byteLength(klog.text, "utf8");
+  }
+  function klogAppend(message) {
+    const elapsed = process.hrtime.bigint() - host.bootNs;
+    const seconds = Number(elapsed / 1000000000n);
+    const usec = Number(elapsed % 1000000000n / 1000n);
+    const stamp = "<6>[" + String(seconds).padStart(5, " ") + "." + String(usec).padStart(6, "0") + "] ";
+    klog.text += stamp + String(message).replace(/\s+$/, "") + "\n";
+    let total = klogBytes();
+    while (total > KLOG_MAX_BYTES) {
+      const cut = klog.text.indexOf("\n");
+      if (cut < 0) {
+        klog.text = "";
+        break;
+      }
+      klog.text = klog.text.slice(cut + 1);
+      total = klogBytes();
+    }
+  }
+  klogAppend(`Linux version ${KERNEL_VERSION} (wasm32-linux) #1 SMP`);
+  klogAppend(`Host runtime: Node ${process.version} ${process.platform}/${process.arch}`);
+  klogAppend(`Loaded ${bytes.length}-byte wasm image for ${import_node_path2.default.basename(wasmPath)}`);
+  klogAppend(`Memory: ${Math.floor(GUEST_MEM_TOTAL / 1024)}K available (wasm32 guest budget)`);
+  klogAppend("wasm32-linux: linux.syscall bridge + Asyncify fork/exec");
+  klogAppend(`Run ${argv[0] ?? import_node_path2.default.basename(wasmPath)} as init`);
   const PIPE_MAX = 64 * 1024 * 1024;
   function pipeEndCount(pipe, endpoint) {
     let n = 0;
@@ -17753,7 +17794,7 @@ function runWasm(wasmPath, options = {}) {
     function sysUname(ptr) {
       checkRange(ptr, UTSNAME_SIZE);
       const buf = import_buffer.Buffer.alloc(UTSNAME_SIZE);
-      const fields = ["Linux", "wasm-linux", "6.0.0-wasm32", "#1 SMP wasm-linux", "wasm32", ""];
+      const fields = ["Linux", "wasm-linux", KERNEL_VERSION, "#1 SMP wasm-linux", "wasm32", ""];
       fields.forEach((field, index) => buf.write(field, index * 65, 64, "utf8"));
       putBytes(ptr, buf);
       return 0;
@@ -17779,6 +17820,57 @@ function runWasm(wasmPath, options = {}) {
       u32(48, 0);
       u32(52, 1);
       return 0;
+    }
+    function klogRead(bufPtr, len) {
+      len = asI32(len);
+      if (len < 0) return -errno.EINVAL;
+      const data = import_buffer.Buffer.from(klog.text, "utf8");
+      const n = Math.min(data.length, len);
+      if (n === 0) return 0;
+      if (asU32(bufPtr) === 0) return -errno.EFAULT;
+      putBytes(bufPtr, data.subarray(0, n));
+      return n;
+    }
+    function sysSyslog(type, bufPtr, len) {
+      type = asI32(type);
+      len = asI32(len);
+      switch (type) {
+        case 0:
+          return 0;
+        case 1:
+          return -errno.EPERM;
+        case 2:
+          if (klogBytes() === 0) return -errno.EAGAIN;
+          return klogRead(bufPtr, len);
+        case 3:
+          return klogRead(bufPtr, len);
+        case 4: {
+          const n = klogRead(bufPtr, len);
+          if (n >= 0) klog.text = "";
+          return n;
+        }
+        case 5:
+          klog.text = "";
+          return 0;
+        case 6:
+        // SYSLOG_ACTION_CONSOLE_OFF
+        case 7:
+          return -errno.ENOSYS;
+        // no console device is modeled
+        case 8: {
+          const level = asI32(len);
+          if (level < 1 || level > 8) return -errno.EINVAL;
+          return -errno.ENOSYS;
+        }
+        case 9:
+        // SYSLOG_ACTION_SIZE_UNREAD (no per-reader cursor here)
+        case 10:
+          return klogBytes();
+        case 11:
+          return -errno.ENOSYS;
+        default:
+          return -errno.EINVAL;
+      }
     }
     function sysGetrandom(ptr, len, flags) {
       len = asI32(len);
@@ -17837,6 +17929,13 @@ function runWasm(wasmPath, options = {}) {
       if (desc.kind === "inet") return desc.sock.shutRD ? 0 : desc.sock.bytes;
       if (desc.kind === "std") {
         if (desc.hostFd !== 0) return null;
+        if (typeof fs_shim_default.fdAvailableBytesSync === "function") {
+          try {
+            const available = fs_shim_default.fdAvailableBytesSync(desc.hostFd);
+            if (typeof available === "number" && available >= 0) return available;
+          } catch {
+          }
+        }
         return null;
       }
       if (desc.kind !== "file") return null;
@@ -17869,7 +17968,8 @@ function runWasm(wasmPath, options = {}) {
       buf.writeUInt32LE(1 | 4, 4);
       buf.writeUInt32LE(48 | 128, 8);
       buf.writeUInt32LE(1 | 2 | 8 | 16 | 32 | 512 | 2048, 12);
-      buf[17 + 4] = 1;
+      buf[17 + 0] = 3;
+      buf[17 + 4] = 4;
       buf[17 + 6] = 1;
       buf.writeUInt32LE(15, 52);
       buf.writeUInt32LE(15, 56);
@@ -18683,6 +18783,8 @@ function runWasm(wasmPath, options = {}) {
         /* ---- time ---- */
         case 113:
           return sysClockGettime32(a1, a2);
+        case 116:
+          return sysSyslog(a1, a2, a3);
         case 169:
           return sysGettimeofday(a1);
         case 179:
