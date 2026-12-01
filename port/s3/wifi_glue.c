@@ -5327,6 +5327,22 @@ void s3_rx_rearm(void)
             }
             g_s3_rxa[0] = g_s3_rxa[0] + 1u;
             g_s3_rxa[2] = len;
+            /* §3262 抓"第一个完成描述符的真实 rxinfo 头"，与 §3260 的格式表
+             * 逐字段对照：+0/+4/+28/+44/+47 与 +48 处的帧首 FC。 */
+            {
+                static u32 s_hdr_n;
+                if (s_hdr_n < 3u && buf >= 0x3fc80000u && buf < 0x3fd00000u) {
+                    volatile u32 *h = (volatile u32 *)(void *)buf;
+                    extern int s3_ets_printf(const char *, ...);
+                    s_hdr_n = s_hdr_n + 1u;
+                    s3_ets_printf("[hdr] c=%08x L=%u b=%x h0=%08x h1=%08x "
+                                  "h7=%08x h11=%08x b47=%02x fc48=%04x\n",
+                                  c, len, (u32)buf, (u32)h[0], (u32)h[1],
+                                  (u32)h[7], (u32)h[11],
+                                  (u32)*(volatile u8 *)(void *)(buf + 47u),
+                                  (u32)*(volatile u16 *)(void *)(buf + 48u));
+                }
+            }
             if ((c & (1u << 28)) == 0u && len >= 30u && len <= 1600u
                 && buf >= 0x3fc80000u && buf < 0x3fd00000u) {
                 volatile u8 *b = (volatile u8 *)(void *)buf;
@@ -13155,6 +13171,126 @@ int s3_pp6_dispatch(u32 d)
  * 计数器放 .bss，代码放 flash：IRAM 只多一次 call8。 */
 static u32 s_pp25_busy = 0u;
 
+/* §3260 ★★★★★ **RX 环与 rxinfo 头初始化（本轮 ②）。**
+ *
+ * 反汇编结论（见报告格式表）：
+ *   `wDev_Rxbuf_Init(n)` 只做两件事：
+ *     1. `_wifi_malloc((n * 12) & 0xFFFF)` 建描述符数组（12 B/项）；
+ *     2. 每个描述符 `_wifi_malloc(pTxRx->rxbuf_size + 4)` 分配缓冲、memset 0，
+ *        然后写 ctrl = owner|size|(size<<12)、buf、next。
+ *   它**不写** rxinfo 内容 —— 内容由 DMA 在收帧时填。但这说明缓冲初值必须
+ *   全 0，尤其 `+28`（CSI 长度 bits 8..17）与 `+44`（整帧长度低 12 位）：
+ *   `wdev_csi_len_align()` 读 `+28` 的 bits8..17 并 4 字节向上取整，
+ *   一旦是堆残值（最多 1020），`wDev_ProcessRxSucData` 就会把帧首
+ *   算到 `buf + 48 + csi`，整帧校验必然失败 ⇒ `pprx=0`。
+ *
+ * `ic_init` 传给 `wDev_Rxbuf_Init` 的实参在本端口是**垃圾**（真板日志
+ * "Init static rx buffer num: 0"）⇒ 环要么没建、要么环首是 alloc(0) 的
+ * 残块，`wDevCtrl[0]->buf` 可能是 0x3FFFxxxx ⇒ `wDev_IndicateFrame` 里
+ * memcpy 读到 0x40000000（既有 TRAP 的真因）。这里补两件事：
+ *   · 实参不像"数量"或建环失败时，按 12/4/2 阶梯重建；
+ *   · 对最终环里每个描述符：清 48 字节头、显式写 CSI=0/长度=0、预置
+ *     owner=1 的空闲态 ctrl，并调 `mac_rxbuf_init()` 把硬件基址对上环首。
+ */
+static int s3_dramp(u32 p)
+{
+    return (p >= 0x3fc80000u && p < 0x3fd00000u);
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_rx_hdr_init(void)
+{
+    extern unsigned char *wDevCtrl_ptr;
+    extern int s3_ets_printf(const char *, ...);
+    u32 wd = (u32)wDevCtrl_ptr;
+    u32 head, k, i, n = 0u, sz0 = 0u, b0 = 0u;
+    if (wd < 0x3f000000u || wd >= 0x40000000u) { return; }
+    head = *(volatile u32 *)(void *)wd;
+    if (!s3_dramp(head)) { return; }
+    for (k = 0u; k < 32u; k++) {
+        volatile u32 *d = (volatile u32 *)(void *)head;
+        u32 ctrl = d[0], buf = d[1], nx = d[2];
+        u32 size = ctrl & 0xFFFu;
+        if (size < 256u || size > 0xF00u) { size = 0x640u; }
+        if (k == 0u) { sz0 = size; b0 = buf; }
+        if (s3_dramp(buf)) {
+            volatile u32 *h = (volatile u32 *)(void *)buf;
+            /* 48 字节 = 44 字节 rxinfo + +44 的整帧长度字。 */
+            for (i = 0u; i < 12u; i++) { h[i] = 0u; }
+            h[7] = 0u;      /* +28：CSI 长度（bits 8..17）= 0 */
+            h[11] = 0u;     /* +44/+47：整帧长度（低 12 位）/类型字节 = 0 */
+        }
+        /* 空闲态 = wDev_AppendRxBlocks 的写法：owner=1、suc_eof/err_eof=0、
+         * size 与 length 都等于缓冲大小。 */
+        d[0] = 0x80000000u | size | (size << 12);
+        n = n + 1u;
+        if (!s3_dramp(nx) || nx == head) { break; }
+        head = nx;
+    }
+    s3_ets_printf("[ring] wd=%x h=%x n=%u sz=%u b=%x t=%x\n",
+                  wd, (u32)*(volatile u32 *)(void *)wd, n, sz0, b0,
+                  (u32)*(volatile u32 *)(void *)(wd + 4u));
+}
+
+extern int __real_wDev_Rxbuf_Init(void *arg);
+__attribute__((section(".flash.text")))
+int __wrap_wDev_Rxbuf_Init(void *arg)
+{
+    extern unsigned char *wDevCtrl_ptr;
+    extern int s3_ets_printf(const char *, ...);
+    extern void mac_rxbuf_init(void);
+    u32 cnt = (u32)arg & 0xFFFFu;
+    u32 want = (cnt >= 1u && cnt <= 32u) ? cnt : 12u;
+    u32 head;
+    int r;
+    r = __real_wDev_Rxbuf_Init(arg);
+    head = ((u32)wDevCtrl_ptr >= 0x3f000000u && (u32)wDevCtrl_ptr < 0x40000000u)
+         ? *(volatile u32 *)(void *)wDevCtrl_ptr : 0u;
+    if (r != 0 || !s3_dramp(head)) {
+        u32 tn[3], i;
+        tn[0] = want; tn[1] = 4u; tn[2] = 2u;
+        for (i = 0u; i < 3u; i++) {
+            if (i != 0u && tn[i] == tn[0]) { continue; }
+            r = __real_wDev_Rxbuf_Init((void *)tn[i]);
+            head = ((u32)wDevCtrl_ptr >= 0x3f000000u && (u32)wDevCtrl_ptr < 0x40000000u)
+                 ? *(volatile u32 *)(void *)wDevCtrl_ptr : 0u;
+            if (r == 0 && s3_dramp(head)) { break; }
+        }
+    }
+    s3_rx_hdr_init();
+    if (s3_dramp(head)) { mac_rxbuf_init(); }
+    s3_ets_printf("[rxbuf] arg=%x cnt=%u r=%d h=%x\n", (u32)arg, want, r, head);
+    return r;
+}
+
+/* §3261 ★★★★★ **ppq==17（RX pkt ready）在 `pp_post` 调用点同步分发。**
+ *
+ * 反汇编 ROM `lmacRxDone`(0x4003c340)：
+ *     pp_wdev_funcs->[0x1bc](esf)      ; ppEnqueueRxq
+ *     pp_wdev_funcs->[1](17, 0)        ; = __wrap_pp_post(17, 0)
+ * 而 ppTask 分派表（0x3fcb7b9c）index **17** = `0x403823b3:
+ * or a1,a1,a1; call8 ppRxPkt` —— 也就是说"RX 包就绪"这条信号同样只由
+ * 死掉的 ppTask 消费。§3250 放行了 25（描述符完成），但帧被
+ * `lmacRxDone` 放进 RX 队列后没有任何人调 `ppRxPkt` ⇒ `pprx` 恒 0。
+ * 这里在 pp_post 调用点同步跑同一个处理器；重入时交回队列路径。 */
+static u32 s_pp17_busy = 0u;
+
+__attribute__((section(".flash.text")))
+int s3_pp17_dispatch(void)
+{
+    extern volatile u32 g_s3_pprx;
+    if (s_pp17_busy != 0u) { return -2; }
+    s_pp17_busy = 1u;
+    g_s3_pprx = g_s3_pprx + 1u;      /* = ppRxPkt() 被调次数 */
+    /* 必须走 `__real_ppRxPkt`：`--wrap=ppRxPkt` 会把直接引用改到
+     * `__wrap_ppRxPkt`，而那个符号这次被链到非 4 字节对齐处，linker
+     * 以 "dangerous relocation: call8: misaligned call target" 拒绝。
+     * 真 `ppRxPkt` 本来就不收参数（自己 ppDequeueRxq_Locked 取包）。 */
+    __real_ppRxPkt((void *)0, (void *)0, 0);
+    s_pp17_busy = 0u;
+    return 0;
+}
+
 __attribute__((section(".flash.text")))
 int s3_pp25_dispatch(void)
 {
@@ -13164,6 +13300,38 @@ int s3_pp25_dispatch(void)
         return -2;
     }
     s_pp25_busy = 1u;
+    /* §3262 一次性抓"首个完成描述符的真实 rxinfo 头"——必须放在 worker 之前，
+     * 否则库的 wDev_DiscardFrame 会先把它重新装备掉。字段与 §3260 的格式表
+     * 一一对应：h0=+0 flags、h1=+4 长度/聚合、h7=+28 CSI 长度、h11=+44 整帧
+     * 长度、b47=+47 类型字节；f44/f48/f52 用来判定 802.11 帧首到底在哪个偏移
+     * （+44 还是 +48）。 */
+    {
+        extern unsigned char *wDevCtrl_ptr;
+        static u32 s_hd;
+        if (s_hd < 2u) {
+            u32 wd = (u32)wDevCtrl_ptr;
+            u32 dd = (wd >= 0x3f000000u && wd < 0x40000000u)
+                   ? *(volatile u32 *)(void *)wd : 0u;
+            if (dd >= 0x3fc80000u && dd < 0x3fd00000u) {
+                volatile u32 *d = (volatile u32 *)(void *)dd;
+                u32 c = d[0], b = d[1];
+                if ((c & (1u << 30)) != 0u && b >= 0x3fc80000u && b < 0x3fd00000u) {
+                    volatile u32 *h = (volatile u32 *)(void *)b;
+                    extern int s3_ets_printf(const char *, ...);
+                    s_hd = s_hd + 1u;
+                    s3_ets_printf("[hdr] d=%x c=%08x b=%x h0=%08x h1=%08x "
+                                  "h7=%08x h11=%08x b47=%02x f44=%04x f48=%04x "
+                                  "f52=%04x\n",
+                                  dd, c, b, (u32)h[0], (u32)h[1], (u32)h[7],
+                                  (u32)h[11],
+                                  (u32)*(volatile u8 *)(void *)(b + 47u),
+                                  (u32)*(volatile u16 *)(void *)(b + 44u),
+                                  (u32)*(volatile u16 *)(void *)(b + 48u),
+                                  (u32)*(volatile u16 *)(void *)(b + 52u));
+                }
+            }
+        }
+    }
     wdevProcessRxSucDataAll();
     s_pp25_busy = 0u;
     g_s3_pp25_n = g_s3_pp25_n + 1u;
@@ -13173,6 +13341,12 @@ int s3_pp25_dispatch(void)
 int __wrap_pp_post(unsigned int ppq, unsigned int data)
 {
     s3_wrap_bump(7u);
+    /* §3261 放行 ppq==17（RX pkt ready）：`lmacRxDone` 投的第 17 号信号。
+     * 必须在 §1919 的 `data == 0` 早退之前。 */
+    if (ppq == 17u && data == 0u) {
+        extern int s3_pp17_dispatch(void);
+        if (s3_pp17_dispatch() == 0) { return 0; }
+    }
 #ifndef S3_NO_PP25_PASS
     /* §3250 ★★★★★ **放行队列 25（ROM 的 RX-done 信号）**。
      * 它是"RX 数据就绪"的轮询通知：`data == 0`，真实工作全部由
@@ -14062,6 +14236,21 @@ void __wrap_ieee80211_send_probereq(u32 a1, u32 a2, u32 a3, u32 a4,
                                     u32 a5, u32 a6, u32 a7, u32 a8)
 {
     S3_PROBE_N++;
+    /* §3263 ★ workaround（任务书授权）：HEAD 基线的 probereq SSID memcpy 崩
+     * （真板 `TRAP pc=memcpy vaddr=0x037f6438 a0=ieee80211_send_probereq`）——
+     * SSID 指针来自坏掉的配置，落在 0x03xxxxxx（既不是 DRAM 也不是 flash 映射
+     * 后的 0x42xxxxxx）。这里把实参里所有"指针型但不在 DRAM"的值清 0，
+     * 退化成 wildcard probe，避免 memcpy 读坏地址。只影响 <0x3fc80000 的值，
+     * 真实指针（0x3fc8_0000..0x3fcf_ffff）与长度（很小的整数）不动。 */
+    {
+        u32 *pv[5];
+        u32 q;
+        pv[0] = &a4; pv[1] = &a5; pv[2] = &a6; pv[3] = &a7; pv[4] = &a8;
+        for (q = 0u; q < 5u; q++) {
+            u32 v = *pv[q];
+            if (v > 0x1000u && v < 0x3fc80000u) { *pv[q] = 0u; }
+        }
+    }
     /* §§1339：**记录库传进来的 a2** —— 判定是"库传 0"还是
      * "`send_probereq` 内部把它弄丢了"。 */
     /* §§1381：**a2 环形记录**（最近 8 次）到 `g_s3_diag[20..27]`，
