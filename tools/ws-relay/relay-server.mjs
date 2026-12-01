@@ -592,10 +592,18 @@ function wireIcmp(socket, target, head, options) {
     icmp.active++;
     let result;
     try {
-      result = await runPingProbe(target.host, spec.timeoutMs, icmp, {
-        onSpawn(value) { child = value; },
-        onClose() { child = null; },
-      });
+      if (icmp.echoOnly) {
+        // Test-only: the browser regression needs a deterministic local echo
+        // relay whose reply is derived from the request it just received.
+        // rttMs/ttl/src are fixed bookkeeping; the echo *packet* is built by
+        // the caller from spec.id/seq/payload exactly as in the real path.
+        result = { ok: true, rttMs: 0.2, ttl: 64, src: target.host };
+      } else {
+        result = await runPingProbe(target.host, spec.timeoutMs, icmp, {
+          onSpawn(value) { child = value; },
+          onClose() { child = null; },
+        });
+      }
     } catch (error) {
       result = {
         ok: false, code: 'internal',
@@ -898,6 +906,11 @@ export function createRelayServer(options = {}) {
           ? options.pingTimeoutMs : envInt('RELAY_PING_TIMEOUT_MS', 4000),
         ICMP_MAX_TIMEOUT_MS,
       ),
+      // Deterministic, host-independent probe used by browser regression
+      // tests: answer each /icmp echo from the request's own id/seq/payload
+      // instead of spawning `ping`.  Production leaves this false, so the
+      // real RTT/TTL probe below stays the only deployed behaviour.
+      echoOnly: options.icmpEchoOnly === true,
       active: 0,
     },
   };
@@ -911,7 +924,11 @@ export function createRelayServer(options = {}) {
       const body = JSON.stringify({
         ok: true,
         service: 'c6os-ws-relay',
-        icmp: { enabled: true, probe: 'ping', concurrency: opts.icmp.concurrency },
+        icmp: {
+          enabled: true,
+          probe: opts.icmp.echoOnly ? 'request-echo' : 'ping',
+          concurrency: opts.icmp.concurrency,
+        },
       });
       res.writeHead(200, {
         'Content-Type': 'application/json',

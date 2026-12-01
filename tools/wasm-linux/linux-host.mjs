@@ -48,7 +48,10 @@
  * `errno=EINTR` and `signal=SIGINT` (the byte is already consumed).  syscall()
  * turns that into a real kill(SIGINT) of the current foreground process, then
  * returns -EINTR, so `cat` dies with WIFSIGNALED/130 instead of receiving a
- * literal 0x03.  A guest handler that ends in longjmp() traps with
+ * literal 0x03.  A byte that arrives while the guest is not reading fd 0
+ * (ping(1) loops on its ICMP socket) is taken by the fs shim's
+ * takePendingInterruptSync() hook at the next syscall boundary and delivered
+ * the same way.  A guest handler that ends in longjmp() traps with
  * `unreachable` on this wasm32 musl build; that specific trap is treated as
  * "handler ran" and the next fd 0 read gets one synthetic newline so the ash
  * command loop can re-prompt (other handler traps still fail).
@@ -4516,6 +4519,29 @@ export function runWasm(wasmPath, options = {}) {
 			proc.ex.asyncify_stop_rewind();
 		}
 		try {
+			/*
+			 * A terminal VINTR (0x03) is line-discipline input, not data for
+			 * the foreground program.  ttyRead() can only take it while the
+			 * guest is reading fd 0, but real kernels signal the foreground
+			 * process as soon as the byte arrives.  ping(1) is the concrete
+			 * case: it loops on its raw ICMP socket and never reads stdin, so
+			 * a Ctrl+C typed while it runs must be consumed here.  The shim
+			 * returns true only after consuming the byte, which also stops
+			 * ttyRead()'s fallback from delivering the same interrupt twice.
+			 */
+			let pendingInterrupt = false;
+			if (typeof fs.takePendingInterruptSync === 'function') {
+				try {
+					pendingInterrupt = fs.takePendingInterruptSync() === true;
+				} catch {
+					pendingInterrupt = false; // a controller probe must not break a syscall
+				}
+			}
+			if (pendingInterrupt) {
+				const sent = sysSignalSend(2, proc.pid, 0); // SIGINT
+				if (sent < 0) return sent;
+				return -E.EINTR;
+			}
 			return dispatch(asI32(nr), a1, a2, a3, a4, a5, a6);
 		} catch (err) {
 			if (err instanceof GuestExit || err instanceof ExecRequest ||

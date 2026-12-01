@@ -64,6 +64,33 @@ ELF 塞进 wasm guest；所有二进制重新用 wasm32-linux 工具链编译/�
    加跑 `ifconfig`、`curl`、`ping` 的真实输出断言（ICMP 依赖公开
    relay 是否已部署 `/icmp`，未部署则 live 明确 SKIP 并记录原因）。
 
+## Ctrl+C 中断 ping（2026-12-01 用户反馈）
+
+现象：公开页里跑不带 `-c` 的 `ping` 时，`Ctrl+C` 无法停止，持续刷
+`ping: recvfrom: Resource temporarily unavailable`，提示符回不来。
+
+设计/根因假设：当前 VINTR（0x03）只在 `ttyRead()`（guest 从 fd 0
+`read`）时被行规程消费并转成 SIGINT。`ping` 不读 stdin，只循环
+`sendto`/`recvfrom`，因此 0x03 永远留在 SAB 输入环里，前台 ping 收不到
+SIGINT。真实内核在输入 VINTR 时立即向前台进程组发 SIGINT，与进程是否
+正在读 tty 无关。
+
+修复边界：
+- 在 SAB 输入环上增加**主动取出 VINTR** 的只读接口（消费到第一个 0x03，
+  丢弃同一行更早的普通字节，符合行规程）；页面仍只写真实按键 0x03。
+- `linux-host.syscall()` 在每个 guest syscall 边界检查该接口；若取到
+  VINTR，调用已有的 `sysSignalSend(SIGINT, proc.pid)`，并向当前 syscall
+  返回 `-EINTR`。不按程序名特判，不伪造信号；NUL/普通文本不受影响。
+- 保留现有 `ttyRead()` 的 VINTR 路径作为回退，避免双重投递。
+- 行为变化 bump `ASSET_VERSION` 到 13，重新打包 `web/alpine` 并跑 live。
+- 加真实浏览器回归：guest `ping 127.0.0.1`（无 `-c`）运行后发 Ctrl+C，
+  必须在数秒内回到 ash 提示符，不再有连续
+  `ping: recvfrom: Resource temporarily unavailable`，随后 `echo` 仍可执行。
+  测试可用本地 ICMP echo 测试端点；产品路径仍是公开 relay 的真实
+  `/icmp`，不伪造。
+- 未部署/不可用 `/icmp` 时 ping 仍必须明确报错，不允许用 Ctrl+C 路径
+  掩盖网络错误。
+
 ## 边界/风险
 
 - relay 目前是 TCP-only；新增 `/icmp` 是**服务端需要重新部署**的协议

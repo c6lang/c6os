@@ -71,7 +71,7 @@ const CURL_BODY = 'WASM-ALPINE-CURL-HTTPS-OK';
 const NS_NAME = 'wget.wasm.test';
 const NS_ADDR = '127.0.0.1';
 const TLS_NOTE_RE = /TLS certificate validation not implemented/i;
-const EXPECTED_ASSET_VERSION = '12';
+const EXPECTED_ASSET_VERSION = '13';
 
 const PROMPT_LINE_RE = /^(?:\/|~)[^\n]* #\s*$/;
 const PROMPT_ANY_RE = /^(?:\/|~)[^\n]* #\s*$/m;

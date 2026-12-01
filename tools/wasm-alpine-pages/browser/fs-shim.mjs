@@ -20,7 +20,12 @@
  * overrides are spread on top of memfs.
  */
 import memfsPkg from 'memfs';
-import { ttyInputAvailable, ttyRead, ttyWrite } from './tty-state.mjs';
+import {
+	ttyInputAvailable,
+	ttyRead,
+	ttyTakePendingInterrupt,
+	ttyWrite,
+} from './tty-state.mjs';
 
 const memfs = memfsPkg.fs ?? memfsPkg;
 
@@ -141,6 +146,16 @@ export function fdAvailableBytesSync(fd) {
 	return null;
 }
 
+/*
+ * Consume a pending terminal VINTR (0x03) without waiting for a guest read.
+ * linux-host calls this at a syscall boundary so a foreground process that
+ * never reads stdin (ping loops on its ICMP socket) still receives SIGINT.
+ * Returns true only when an interrupt byte was really taken.
+ */
+export function takePendingInterruptSync() {
+	return ttyTakePendingInterrupt();
+}
+
 export function closeSync(fd) {
 	fd = fd | 0;
 	if (fd >= 0 && fd <= 2) return; // stdio is owned by the page, not memfs
@@ -183,6 +198,7 @@ const fs = {
 	fsyncSync,
 	ftruncateSync,
 	fdAvailableBytesSync,
+	takePendingInterruptSync,
 	realpathSync,
 };
 

@@ -94,6 +94,14 @@ ash 的 `wait4` 得到 WIFSIGNALED（`$? = 130`）；`top`/ash 已安装的 hand
 一个合成换行，让 ash 的命令循环重新打印提示符，其他 handler trap 仍按错误
 处理。输入字节只消费一次，不会重复投递信号。
 
+不读 stdin 的前台程序同样会收到 SIGINT：`ping` 只轮询自己的 ICMP socket，从不
+read fd 0。浏览器 shim 在每次 syscall 边界调用 `takePendingInterruptSync()`，
+若输入环里已有 VINTR，就消费到该字节（同一行里它前面的字节按行规程丢弃）并
+交给同一个 `sysSignalSend`；没有 `0x03` 时不消费任何普通文本。`ttyRead()` 的
+回退仍在，但 syscall 边界已经先消费了字节，所以一次 Ctrl+C 只会投递一次
+SIGINT，`ping 127.0.0.1`（无 `-c`）也会停在提示符前而不是继续灌
+`recvfrom` 错误。
+
 镜像有下列 **48** 个 BusyBox applet（均为 `/bin/<name> -> busybox`）：
 
 ```
@@ -177,7 +185,7 @@ TLS 的随机数来自 `/dev/urandom`：VFS 的 `DEVICE_NODES` 把 `/dev/urandom
 
 ```sh
 node tools/wasm-linux/check-devrandom.mjs                    # /dev/urandom + /dev/null
-node tools/wasm-alpine-pages/browser/check-browser-net.mjs   # nc + DoH + 无 relay 失败
+node tools/wasm-alpine-pages/browser/check-browser-net.mjs   # nc + DoH + Ping/Ctrl+C + 无 relay 失败
 node tools/wasm-alpine-pages/browser/check-browser-wget.mjs  # wget/curl HTTP+HTTPS + DoH 主机名 + TLS note
 ```
 
@@ -355,7 +363,7 @@ require-corp`，所以 `crossOriginIsolated === true`、SAB 可用。
 Pages 对同名资源默认缓存 10 分钟，而页面（`alpine-page.js`）和 Worker
 （`alpine-worker.bundle.js`）是两个独立请求。新页面配到浏览器缓存的旧 Worker
 会让旧行为继续存在（例如旧 Worker 的根目录/切换目录问题），即使 echo/help 等
-页面本地 UI 已经更新。当前版本号是 **`12`**。因此 `alpine-page.js` 顶部的
+页面本地 UI 已经更新。当前版本号是 **`13`**。因此 `alpine-page.js` 顶部的
 `ASSET_VERSION` 同时用于：
 
 - `index.html` 的 `alpine-page.js?v=<版本>`；
@@ -417,7 +425,7 @@ bump `ASSET_VERSION`，仅文档变更不需要。
 | `process-shim.mjs` | `process` polyfill；stdio `isTTY`/`columns`/`rows` 来自 TTY |
 | `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、页面侧 Tab 补全（`image.json` + 静态回退 + 真实提示符 cwd）、全屏程序原样按键、SAB 输入/输出/缩放桥、`window.__ALPINE`；`ASSET_VERSION` 给页面/Worker/tty-layout 的 URL 加同版本查询串；`help` 列出 48 applet + apk + curl + ifconfig/ping + 本地仓库 + Tab/彩色 ls/uya-agent 边界 |
 | `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + Tab 补全 + 48-applet help + `ls /` 根目录 + 原始字节 SGR 彩色 ls + `ifconfig lo` + `cd /home`/`pwd` + can't-cd 后 `echo alive` + `ps`/`top -b -n 1` + 交互 `top`+`q`/`Ctrl+C` + `cat` 被真实 SIGINT 终止/`$?=130`/ps 无残留 + 空提示符 Ctrl+C 不杀 shell + `free` 实时 `/proc` + apk add/hello/info/del + EOF） |
-| `check-browser-net.mjs` | 本地 relay + DoH + TCP target：`nslookup` 走 DoH、`nc` 走 relay 打到真实 HTTP 请求行、refused relay 可见失败且提示符返回 |
+| `check-browser-net.mjs` | 本地 relay + DoH + TCP target：`nslookup` 走 DoH、`nc` 走 relay 打到真实 HTTP 请求行、`ping -c 1` 拿到 echo reply、无 `-c` 的 `ping 127.0.0.1` 被真实 `Ctrl+C` 终止且提示符/后续命令恢复（用 test-only 的本地 `/icmp` echo endpoint，不依赖主机 `ping` 或公网）、refused relay 可见失败且提示符返回 |
 | `check-browser-wget.mjs` | 本地 relay + HTTP + 自签 HTTPS + DoH：`wget -O-` 取回真实 HTTP body、guest 内 TLS 握手并取回 HTTPS body、`curl -sS` 经同一个 `/bin/wget` 路径取回真实 HTTPS body、保留 TLS 不校验证书的 note、DoH 主机名的 getaddrinfo/DoH/SNI 全链路（必需）、refused relay 可见失败；末行 `PASS: wasm-alpine browser wget+curl http+https+dns` |
 | `crypto/child_process/url/buffer/events/stream` shim | 浏览器没有的 Node 内置模块（`globals-install`/`inject-*` 同 spike） |
 

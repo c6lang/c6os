@@ -47,9 +47,9 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 ));
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/base64-js/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/base64-js/index.js
 var require_base64_js = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/base64-js/index.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/base64-js/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -150,9 +150,9 @@ var require_base64_js = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/ieee754/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/ieee754/index.js
 var require_ieee754 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/ieee754/index.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/ieee754/index.js"(exports) {
     init_inject_process();
     init_inject_buffer();
     exports.read = function(buffer, offset, isLE, mLen, nBytes) {
@@ -235,9 +235,9 @@ var require_ieee754 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/buffer/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/buffer/index.js
 var require_buffer = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/buffer/index.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/buffer/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -1956,6 +1956,25 @@ function ttyInputAvailable() {
   const tail = Atomics.load(state.ctrl, TTY_INDEX.IN_TAIL);
   return head > tail ? head - tail : 0;
 }
+function ttyTakePendingInterrupt() {
+  if (!state) return false;
+  const { ctrl, input, inMask } = state;
+  const head = Atomics.load(ctrl, TTY_INDEX.IN_HEAD);
+  const tail = Atomics.load(ctrl, TTY_INDEX.IN_TAIL);
+  if (head <= tail) return false;
+  let intrAt = -1;
+  for (let index = 0; index < head - tail; index++) {
+    if (input[tail + index & inMask] === 3) {
+      intrAt = index;
+      break;
+    }
+  }
+  if (intrAt < 0) return false;
+  Atomics.store(ctrl, TTY_INDEX.IN_TAIL, tail + intrAt + 1);
+  Atomics.notify(ctrl, TTY_INDEX.IN_TAIL);
+  notifyObserver();
+  return true;
+}
 function ttyRead(buffer, offset, length) {
   if (!state) return 0;
   offset = offset | 0;
@@ -2216,7 +2235,7 @@ var init_inject_process = __esm({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/tslib/tslib.es6.mjs
+// ../../../tmp/alpine-spike-deps/node_modules/tslib/tslib.es6.mjs
 var tslib_es6_exports = {};
 __export(tslib_es6_exports, {
   __addDisposableResource: () => __addDisposableResource,
@@ -2664,7 +2683,7 @@ function __rewriteRelativeImportExtension(path3, preserveJsx, extraExtensions, i
 }
 var extendStatics, __assign, __createBinding, __setModuleDefault, ownKeys, _SuppressedError, tslib_es6_default;
 var init_tslib_es6 = __esm({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/tslib/tslib.es6.mjs"() {
+  "../../../tmp/alpine-spike-deps/node_modules/tslib/tslib.es6.mjs"() {
     init_inject_process();
     init_inject_buffer();
     extendStatics = function(d, b) {
@@ -2752,9 +2771,9 @@ var init_tslib_es6 = __esm({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/path-browserify/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/path-browserify/index.js
 var require_path_browserify = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/path-browserify/index.js"(exports, module) {
+  "../../../tmp/alpine-spike-deps/node_modules/path-browserify/index.js"(exports, module) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3161,9 +3180,9 @@ var require_path_browserify = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/path.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/path.js
 var require_path = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/path.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/path.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3200,9 +3219,9 @@ var require_path = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/types.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/types.js
 var require_types = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/types.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/types.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3235,9 +3254,9 @@ var init_node_buffer_shim = __esm({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/buffer.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/buffer.js
 var require_buffer2 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/buffer.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/buffer.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3250,9 +3269,9 @@ var require_buffer2 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/internal/buffer.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/internal/buffer.js
 var require_buffer3 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/internal/buffer.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/internal/buffer.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3272,9 +3291,9 @@ var require_buffer3 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/types/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/types/index.js
 var require_types2 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/types/index.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/types/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3282,9 +3301,9 @@ var require_types2 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/constants.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/constants.js
 var require_constants = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/constants.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/constants.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3382,9 +3401,9 @@ var require_constants = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/AMODE.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/AMODE.js
 var require_AMODE = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/AMODE.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/AMODE.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3392,9 +3411,9 @@ var require_AMODE = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/FLAG.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/FLAG.js
 var require_FLAG = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/FLAG.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/FLAG.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3426,9 +3445,9 @@ var require_FLAG = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/path.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/path.js
 var require_path2 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/path.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/path.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3450,9 +3469,9 @@ var require_path2 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectPrimitive.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectPrimitive.js
 var require_inspectPrimitive = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectPrimitive.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectPrimitive.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3553,9 +3572,9 @@ var require_inspectPrimitive = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectLayout.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectLayout.js
 var require_inspectLayout = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectLayout.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectLayout.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3652,9 +3671,9 @@ var require_inspectLayout = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectBrand.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectBrand.js
 var require_inspectBrand = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectBrand.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectBrand.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3839,9 +3858,9 @@ var require_inspectBrand = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspect.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspect.js
 var require_inspect = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspect.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspect.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4138,9 +4157,9 @@ var require_inspect = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/argErrors.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/argErrors.js
 var require_argErrors = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/argErrors.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/argErrors.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4254,9 +4273,9 @@ var require_argErrors = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/encoding.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/encoding.js
 var require_encoding = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/encoding.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/encoding.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4281,9 +4300,9 @@ var require_encoding = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/glob-to-regex.js/lib/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/glob-to-regex.js/lib/index.js
 var require_lib = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/glob-to-regex.js/lib/index.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/glob-to-regex.js/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4706,9 +4725,9 @@ var require_lib = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/watchIgnore.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/watchIgnore.js
 var require_watchIgnore = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/watchIgnore.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/watchIgnore.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4738,9 +4757,9 @@ var require_watchIgnore = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCallbackApiList.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCallbackApiList.js
 var require_fsCallbackApiList = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCallbackApiList.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCallbackApiList.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4800,9 +4819,9 @@ var require_fsCallbackApiList = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsSynchronousApiList.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsSynchronousApiList.js
 var require_fsSynchronousApiList = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsSynchronousApiList.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsSynchronousApiList.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4856,9 +4875,9 @@ var require_fsSynchronousApiList = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCommonObjectsList.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCommonObjectsList.js
 var require_fsCommonObjectsList = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCommonObjectsList.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCommonObjectsList.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4882,9 +4901,9 @@ var require_fsCommonObjectsList = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/index.js
 var require_lib2 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/index.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4913,9 +4932,9 @@ var require_lib2 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/json.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/json.js
 var require_json = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/json.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/json.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4945,9 +4964,9 @@ var require_json = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/constants.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/constants.js
 var require_constants2 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/constants.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/constants.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4955,9 +4974,9 @@ var require_constants2 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/result.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/result.js
 var require_result = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/result.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/result.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4973,9 +4992,9 @@ var require_result = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/thingies/lib/fanout.js
+// ../../../tmp/alpine-spike-deps/node_modules/thingies/lib/fanout.js
 var require_fanout = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/thingies/lib/fanout.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/thingies/lib/fanout.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4998,9 +5017,9 @@ var require_fanout = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/process.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/process.js
 var require_process = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/process.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/process.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5032,9 +5051,9 @@ var require_process = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Node.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Node.js
 var require_Node = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Node.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Node.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5332,9 +5351,9 @@ var require_Node = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Link.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Link.js
 var require_Link = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Link.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Link.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5444,9 +5463,9 @@ var require_Link = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/File.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/File.js
 var require_File = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/File.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/File.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5519,9 +5538,9 @@ var require_File = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/validators.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/validators.js
 var require_validators = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/validators.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/validators.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5605,9 +5624,9 @@ var require_validators = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/util.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/util.js
 var require_util = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/util.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/util.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5739,9 +5758,9 @@ var require_util = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/SystemError.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/SystemError.js
 var require_SystemError = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/SystemError.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/SystemError.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5775,9 +5794,9 @@ var require_SystemError = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/errors.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/errors.js
 var require_errors = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/errors.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/errors.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5872,9 +5891,9 @@ var require_errors = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/FsEvent.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/FsEvent.js
 var require_FsEvent = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/FsEvent.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/FsEvent.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5893,9 +5912,9 @@ var require_FsEvent = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Superblock.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Superblock.js
 var require_Superblock = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Superblock.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Superblock.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6659,9 +6678,9 @@ var require_Superblock = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/CoreWatcher.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/CoreWatcher.js
 var require_CoreWatcher = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/CoreWatcher.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/CoreWatcher.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6734,9 +6753,9 @@ var require_CoreWatcher = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/index.js
 var require_lib3 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/index.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6810,9 +6829,9 @@ var require_lib3 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Stats.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Stats.js
 var require_Stats = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Stats.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Stats.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6881,9 +6900,9 @@ var require_Stats = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dirent.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dirent.js
 var require_Dirent = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dirent.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dirent.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6937,9 +6956,9 @@ var require_Dirent = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/StatFs.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/StatFs.js
 var require_StatFs = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/StatFs.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/StatFs.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7001,9 +7020,9 @@ var init_url_shim = __esm({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/url.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/url.js
 var require_url = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/url.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/url.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7016,9 +7035,9 @@ var require_url = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/readWriteArgs.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/readWriteArgs.js
 var require_readWriteArgs = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/readWriteArgs.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/readWriteArgs.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7323,9 +7342,9 @@ var require_readWriteArgs = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/util.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/util.js
 var require_util2 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/util.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/util.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7428,9 +7447,9 @@ var require_util2 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/glob.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/glob.js
 var require_glob = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/glob.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/glob.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8011,9 +8030,9 @@ var require_glob = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/setTimeoutUnref.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/setTimeoutUnref.js
 var require_setTimeoutUnref = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/setTimeoutUnref.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/setTimeoutUnref.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8241,9 +8260,9 @@ var init_stream_shim = __esm({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/stream.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/stream.js
 var require_stream = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/stream.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/stream.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8259,9 +8278,9 @@ var require_stream = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/events.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/events.js
 var require_events = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/events.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/events.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8274,9 +8293,9 @@ var require_events = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FileHandle.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FileHandle.js
 var require_FileHandle = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FileHandle.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FileHandle.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8472,9 +8491,9 @@ var require_FileHandle = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/util.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/util.js
 var require_util3 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/util.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/util.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8569,9 +8588,9 @@ var require_util3 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/cp.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/cp.js
 var require_cp = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/cp.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/cp.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9030,9 +9049,9 @@ var require_cp = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FsPromises.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FsPromises.js
 var require_FsPromises = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FsPromises.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FsPromises.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9218,9 +9237,9 @@ var require_FsPromises = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printTree.js
+// ../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printTree.js
 var require_printTree = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printTree.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printTree.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9247,9 +9266,9 @@ var require_printTree = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printBinary.js
+// ../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printBinary.js
 var require_printBinary = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printBinary.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printBinary.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9268,9 +9287,9 @@ var require_printBinary = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printJson.js
+// ../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printJson.js
 var require_printJson = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printJson.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printJson.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9281,9 +9300,9 @@ var require_printJson = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/index.js
 var require_lib4 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/index.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9295,9 +9314,9 @@ var require_lib4 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-print/lib/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-print/lib/index.js
 var require_lib5 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-print/lib/index.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-print/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9346,9 +9365,9 @@ var require_lib5 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/constants.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/constants.js
 var require_constants3 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/constants.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/constants.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9356,9 +9375,9 @@ var require_constants3 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Slice.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Slice.js
 var require_Slice = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Slice.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Slice.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9379,9 +9398,9 @@ var require_Slice = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Writer.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Writer.js
 var require_Writer = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Writer.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Writer.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9625,9 +9644,9 @@ var require_Writer = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/shared.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/shared.js
 var require_shared = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/shared.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/shared.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9643,9 +9662,9 @@ var require_shared = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/sync.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/sync.js
 var require_sync = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/sync.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/sync.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9710,9 +9729,9 @@ var require_sync = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/isFloat32.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/isFloat32.js
 var require_isFloat32 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/isFloat32.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/isFloat32.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9727,9 +9746,9 @@ var require_isFloat32 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackExtension.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackExtension.js
 var require_JsonPackExtension = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackExtension.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackExtension.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9745,9 +9764,9 @@ var require_JsonPackExtension = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoderFast.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoderFast.js
 var require_CborEncoderFast = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoderFast.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoderFast.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10084,9 +10103,9 @@ var require_CborEncoderFast = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackValue.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackValue.js
 var require_JsonPackValue = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackValue.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackValue.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10101,9 +10120,9 @@ var require_JsonPackValue = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoder.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoder.js
 var require_CborEncoder = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoder.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10188,9 +10207,9 @@ var require_CborEncoder = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/f16.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/f16.js
 var require_f16 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/f16.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/f16.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10206,9 +10225,9 @@ var require_f16 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeAscii.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeAscii.js
 var require_decodeAscii = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeAscii.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeAscii.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10369,9 +10388,9 @@ var require_decodeAscii = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v18.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v18.js
 var require_v18 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v18.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v18.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10414,9 +10433,9 @@ var require_v18 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v16.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v16.js
 var require_v16 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v16.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v16.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10441,9 +10460,9 @@ var require_v16 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/index.js
 var require_decodeUtf8 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/index.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10455,9 +10474,9 @@ var require_decodeUtf8 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Reader.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Reader.js
 var require_Reader = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Reader.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Reader.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10603,9 +10622,9 @@ var require_Reader = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v10.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v10.js
 var require_v10 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v10.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v10.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10651,9 +10670,9 @@ var require_v10 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/CachedUtf8Decoder.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/CachedUtf8Decoder.js
 var require_CachedUtf8Decoder = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/CachedUtf8Decoder.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/CachedUtf8Decoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10718,9 +10737,9 @@ var require_CachedUtf8Decoder = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/sharedCachedUtf8Decoder.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/sharedCachedUtf8Decoder.js
 var require_sharedCachedUtf8Decoder = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/sharedCachedUtf8Decoder.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/sharedCachedUtf8Decoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10730,9 +10749,9 @@ var require_sharedCachedUtf8Decoder = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoderBase.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoderBase.js
 var require_CborDecoderBase = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoderBase.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoderBase.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11083,9 +11102,9 @@ var require_CborDecoderBase = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js
 var require_CborDecoder = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11493,9 +11512,9 @@ var require_CborDecoder = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/async.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/async.js
 var require_async = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/async.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/async.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11560,9 +11579,9 @@ var require_async = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/binary.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/binary.js
 var require_binary = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/binary.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/binary.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11598,9 +11617,9 @@ var require_binary = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/constants.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/constants.js
 var require_constants4 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/constants.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/constants.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11611,9 +11630,9 @@ var require_constants4 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createToBase64Bin.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createToBase64Bin.js
 var require_createToBase64Bin = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createToBase64Bin.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createToBase64Bin.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11677,9 +11696,9 @@ var require_createToBase64Bin = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/toBase64Bin.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/toBase64Bin.js
 var require_toBase64Bin = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/toBase64Bin.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/toBase64Bin.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11690,9 +11709,9 @@ var require_toBase64Bin = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonEncoder.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonEncoder.js
 var require_JsonEncoder = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonEncoder.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonEncoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11967,9 +11986,9 @@ var require_JsonEncoder = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createFromBase64Bin.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createFromBase64Bin.js
 var require_createFromBase64Bin = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createFromBase64Bin.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createFromBase64Bin.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12060,9 +12079,9 @@ var require_createFromBase64Bin = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/fromBase64Bin.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/fromBase64Bin.js
 var require_fromBase64Bin = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/fromBase64Bin.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/fromBase64Bin.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12073,9 +12092,9 @@ var require_fromBase64Bin = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/util.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/util.js
 var require_util4 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/util.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/util.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12102,9 +12121,9 @@ var require_util4 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonDecoder.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonDecoder.js
 var require_JsonDecoder = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonDecoder.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonDecoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12673,9 +12692,9 @@ var require_JsonDecoder = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/json.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/json.js
 var require_json2 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/json.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/json.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12711,9 +12730,9 @@ var require_json2 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/index.js
 var require_lib6 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/index.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12726,9 +12745,9 @@ var require_lib6 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/options.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/options.js
 var require_options = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/options.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/options.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12842,9 +12861,9 @@ var require_options = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dir.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dir.js
 var require_Dir = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dir.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dir.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -13051,9 +13070,9 @@ var require_Dir = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/volume.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/volume.js
 var require_volume = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/volume.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/volume.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -14544,9 +14563,9 @@ var require_volume = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/index.js
 var require_lib7 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/index.js"(exports) {
+  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -14606,9 +14625,9 @@ var require_lib7 = __commonJS({
   }
 });
 
-// ../../../../../../tmp/alpine-spike-deps/node_modules/memfs/lib/index.js
+// ../../../tmp/alpine-spike-deps/node_modules/memfs/lib/index.js
 var require_lib8 = __commonJS({
-  "../../../../../../tmp/alpine-spike-deps/node_modules/memfs/lib/index.js"(exports, module) {
+  "../../../tmp/alpine-spike-deps/node_modules/memfs/lib/index.js"(exports, module) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -14800,6 +14819,9 @@ function fdAvailableBytesSync(fd) {
   if (fd === 0) return ttyInputAvailable();
   return null;
 }
+function takePendingInterruptSync() {
+  return ttyTakePendingInterrupt();
+}
 function closeSync(fd) {
   fd = fd | 0;
   if (fd >= 0 && fd <= 2) return;
@@ -14830,6 +14852,7 @@ var fs = {
   fsyncSync,
   ftruncateSync,
   fdAvailableBytesSync,
+  takePendingInterruptSync,
   realpathSync
 };
 var fs_shim_default = fs;
@@ -20070,6 +20093,19 @@ function runWasm(wasmPath, options = {}) {
         proc.ex.asyncify_stop_rewind();
       }
       try {
+        let pendingInterrupt = false;
+        if (typeof fs_shim_default.takePendingInterruptSync === "function") {
+          try {
+            pendingInterrupt = fs_shim_default.takePendingInterruptSync() === true;
+          } catch {
+            pendingInterrupt = false;
+          }
+        }
+        if (pendingInterrupt) {
+          const sent = sysSignalSend(2, proc.pid, 0);
+          if (sent < 0) return sent;
+          return -errno.EINTR;
+        }
         return dispatch(asI32(nr), a1, a2, a3, a4, a5, a6);
       } catch (err) {
         if (err instanceof GuestExit || err instanceof ExecRequest || err instanceof SignalTermination) throw err;

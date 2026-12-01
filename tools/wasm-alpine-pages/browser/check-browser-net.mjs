@@ -48,7 +48,7 @@ const NS_NAME = 'netcheck.wasm.test';
 const NS_ADDR = '203.0.113.7';
 const HTTP_PATH = '/from-guest';
 const HTTP_BODY = 'WASM-ALPINE-NET-OK';
-const EXPECTED_ASSET_VERSION = '12';
+const EXPECTED_ASSET_VERSION = '13';
 
 const PROMPT_LINE_RE = /^(?:\/|~)[^\n]* #\s*$/;
 const PROMPT_ANY_RE = /^(?:\/|~)[^\n]* #\s*$/m;
@@ -471,6 +471,12 @@ function isPromptRow(line) {
 	return PROMPT_LINE_RE.test(String(line == null ? '' : line).trim());
 }
 
+/* Last non-empty transcript/screen row, used to prove a command finished. */
+function lastPromptRow(text) {
+	const rows = linesOf(text).filter((line) => line.trim());
+	return rows.length ? rows[rows.length - 1] : '';
+}
+
 function freshText(value, mark) {
 	const text = String(value.text || '');
 	const dropped = Math.max(0, Number(value.textLen || text.length) - text.length);
@@ -525,6 +531,15 @@ async function typeWithCdp(cdp, text) {
 		});
 		await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: char });
 	}
+}
+
+/* Feed a literal byte string through the page's input path.  Ctrl+C must be a
+ * real 0x03 in the SAB ring, not a CDP key with a browser shortcut meaning. */
+async function typeInPage(cdp, text) {
+	const expression =
+		'(() => { try { return window.__ALPINE.type(' + JSON.stringify(text) + '); } ' +
+		'catch (e) { return "ERR:" + e; } })()';
+	return evalInPage(cdp, expression);
 }
 
 async function waitPrompt(cdp, pageUrl, expectedStage) {
@@ -640,9 +655,10 @@ async function main() {
 		site = await startSiteServer();
 		httpTarget = await startHttpTarget();
 		doh = await startDohServer();
-		relay = await startRelayServer({ host: '127.0.0.1', port: 0 });
+		relay = await startRelayServer({ host: '127.0.0.1', port: 0, icmpEchoOnly: true });
 		log('site: ' + site.url);
 		log('relay: ' + relay.url + '/connect?host=...&port=... (local, no TLS)');
+		log('relay: ' + relay.url + '/icmp echoes the request locally (test-only)');
 		log('http target: http://127.0.0.1:' + httpTarget.port + HTTP_PATH);
 		log('doh endpoint: ' + doh.url);
 
@@ -808,6 +824,123 @@ async function main() {
 			' bytesOut=' + netAfterTcp.bytesOut +
 			' connects=' + JSON.stringify(netAfterTcp.connects));
 		log('assertion: guest fetched a real HTTP response through the WebSocket relay');
+
+		/* ---- (b2) unbounded ping must stop on a real Ctrl+C ------------- */
+		/*
+		 * ping(1) never reads stdin: it loops on its raw ICMP socket.  A
+		 * terminal interrupt is a line-discipline action taken when the byte
+		 * arrives, so a foreground process that is not blocked in read(0)
+		 * must still receive SIGINT.  The old page/Worker only consumed
+		 * 0x03 inside ttyRead(), so this byte stayed in the SAB ring and
+		 * `ping 127.0.0.1` (no -c) ran and flooded forever.  This section
+		 * fails on that behaviour and passes only when the prompt really
+		 * returns and a subsequent command executes.
+		 */
+		const boundedMark = Number((await probe(cdp)).textLen) || 0;
+		const boundedPing = 'ping -c 1 127.0.0.1; echo PING-RC=$?\r';
+		await typeWithCdp(cdp, boundedPing);
+		log('typed: ' + JSON.stringify(boundedPing.trim()));
+		const boundedProbe = await waitFor(
+			cdp,
+			(value) => {
+				const fresh = freshText(value, boundedMark);
+				return /time[=<]/.test(fresh) && /PING-RC=0/.test(fresh) &&
+					isPromptRow(lastPromptRow(fresh));
+			},
+			COMMAND_TIMEOUT_MS,
+			'bounded ping -c 1 reply and PING-RC=0'
+		);
+		const boundedFresh = freshText(boundedProbe, boundedMark);
+		if (/ping: .*recvfrom|Network is unreachable|can't connect/.test(boundedFresh)) {
+			throw new Error('bounded ping failed:\n' +
+				truncate(linesOf(boundedFresh).slice(-25).join('\n'), 2500));
+		}
+		log('assertion: bounded ping -c 1 got an echo reply and PING-RC=0');
+
+		const pingMark = Number(boundedProbe.textLen) || 0;
+		const pingFloodRe = /ping:\s*recvfrom:.*Resource temporarily unavailable/;
+		const unboundedPing = 'ping 127.0.0.1\r';
+		await typeWithCdp(cdp, unboundedPing);
+		log('typed: ' + JSON.stringify(unboundedPing.trim()) + ' (no -c)');
+		const pingRunning = await waitFor(
+			cdp,
+			(value) => {
+				const fresh = freshText(value, pingMark);
+				// The unroutable-interrupt bug floods recvfrom errors so fast
+				// that the banner can scroll out of the captured tail; a flood
+				// line is itself proof that unbounded ping is the foreground
+				// process.  On the fixed host the banner/RTT path is typical.
+				return (/PING 127\.0\.0\.1/.test(fresh) && /time[=<]/.test(fresh)) ||
+					pingFloodRe.test(fresh);
+			},
+			COMMAND_TIMEOUT_MS,
+			'unbounded ping banner/RTT or its recvfrom flood'
+		);
+		const runningFresh = freshText(pingRunning, pingMark);
+		if (isPromptRow(lastPromptRow(runningFresh))) {
+			throw new Error('unbounded ping returned a prompt before Ctrl+C:\n' +
+				truncate(linesOf(runningFresh).slice(-20).join('\n'), 2500));
+		}
+
+		await typeInPage(cdp, '\x03');
+		log('sent Ctrl+C byte through __ALPINE.type() while ping was running');
+		const pingInterrupted = await waitFor(
+			cdp,
+			(value) => isPromptRow(lastPromptRow(freshText(value, pingMark))),
+			10000,
+			'ash prompt after Ctrl+C interrupted unbounded ping'
+		);
+		const pingFresh = freshText(pingInterrupted, pingMark);
+		if (/RuntimeError|VfsError|trap/i.test(pingFresh)) {
+			throw new Error('Ctrl+C on ping reported a host failure:\n' +
+				truncate(linesOf(pingFresh).slice(-25).join('\n'), 2500));
+		}
+		log('assertion: Ctrl+C interrupted unbounded ping and restored prompt ' +
+			JSON.stringify(lastPromptRow(pingFresh)));
+
+		// The interrupt is terminal input, not a request for more replies.
+		// The SAB may still hold already-produced flood bytes, so let the page
+		// drain it, then prove the guest is quiet: no new recvfrom errors, no
+		// new guest output, and a prompt still at the end of the transcript.
+		const floodCount = (text) => linesOf(text).filter((line) =>
+			pingFloodRe.test(line)).length;
+		await sleep(1500);
+		const settledA = await probe(cdp);
+		const settledAMark = Number(pingMark) || 0;
+		await sleep(1500);
+		const settledB = await probe(cdp);
+		const freshA = freshText(settledA, settledAMark);
+		const freshB = freshText(settledB, settledAMark);
+		const floodA = floodCount(freshA);
+		const floodB = floodCount(freshB);
+		const bytesA = Number(settledA && settledA.status && settledA.status.guestOutBytes);
+		const bytesB = Number(settledB && settledB.status && settledB.status.guestOutBytes);
+		if (floodB > floodA) {
+			throw new Error('ping kept flooding after SIGINT: ' + floodA +
+				' -> ' + floodB + ' recvfrom errors\n' +
+				truncate(linesOf(freshB).slice(-20).join('\n'), 2500));
+		}
+		if (Number.isFinite(bytesA) && Number.isFinite(bytesB) && bytesB > bytesA) {
+			throw new Error('guest kept writing after SIGINT: guestOutBytes ' +
+				bytesA + ' -> ' + bytesB);
+		}
+		if (!isPromptRow(lastPromptRow(freshB))) {
+			throw new Error('ash prompt did not remain after ping was interrupted: ' +
+				JSON.stringify(lastPromptRow(freshB)));
+		}
+		log('assertion: no continuing recvfrom flood after SIGINT (' +
+			floodB + ' lines) and the prompt remained');
+
+		const aliveMark = Number(settledB.textLen) || 0;
+		await typeWithCdp(cdp, 'echo PING-ALIVE\r');
+		await waitFor(
+			cdp,
+			(value) => findLine(freshText(value, aliveMark), /\bPING-ALIVE\b/)
+				.some((line) => stripPromptPrefix(line) === 'PING-ALIVE'),
+			COMMAND_TIMEOUT_MS,
+			'guest PING-ALIVE output after interrupted ping'
+		);
+		log('assertion: shell still executes a command after the interrupted ping');
 
 		/* ---- (c) a refused relay must fail visibly, not hang ---------- */
 		const deadPort = await closedPort();

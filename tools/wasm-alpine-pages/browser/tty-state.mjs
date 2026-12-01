@@ -101,6 +101,42 @@ export function ttyInputAvailable() {
 	return head > tail ? head - tail : 0;
 }
 
+/*
+ * Line-discipline interrupt without a guest read(2).
+ *
+ * A real terminal acts on VINTR when the byte is typed: the foreground
+ * process receives SIGINT even when it is not blocked in read(0) (ping(1)
+ * loops on its own ICMP socket and never reads stdin).  ttyRead() can only
+ * catch the byte while the guest is reading fd 0, so the host calls this at a
+ * syscall boundary as well.
+ *
+ * Returns true when 0x03 was pending.  Matching a canonical line discipline,
+ * the bytes before the interrupt in that ring are discarded (they were typed
+ * on the line the user cancelled) and the 0x03 itself is consumed so neither
+ * ttyRead() nor a second boundary can deliver the same SIGINT again.  With no
+ * 0x03 in the ring nothing is consumed: ordinary typed text stays queued for
+ * the guest's next read.
+ */
+export function ttyTakePendingInterrupt() {
+	if (!state) return false;
+	const { ctrl, input, inMask } = state;
+	const head = Atomics.load(ctrl, I.IN_HEAD);
+	const tail = Atomics.load(ctrl, I.IN_TAIL);
+	if (head <= tail) return false;
+	let intrAt = -1;
+	for (let index = 0; index < head - tail; index++) {
+		if (input[(tail + index) & inMask] === 0x03) {
+			intrAt = index;
+			break;
+		}
+	}
+	if (intrAt < 0) return false;
+	Atomics.store(ctrl, I.IN_TAIL, tail + intrAt + 1);
+	Atomics.notify(ctrl, I.IN_TAIL);
+	notifyObserver();
+	return true;
+}
+
 /* Vfs calls readSync(0, buffer, 0, len, null) from a guest read(2). */
 export function ttyRead(buffer, offset, length) {
 	if (!state) return 0;
