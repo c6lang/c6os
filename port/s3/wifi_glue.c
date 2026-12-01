@@ -2890,12 +2890,60 @@ volatile u32 g_s3_pprx = 0u;
  *   [4] 事件驱动交给库(lmacProcessRxSucData)的次数  [5] rearm 兜底次数 */
 volatile u32 g_s3_rxo[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
 
+/* §3240 ★★★★★ **RX 最后一环判据：AUTH 应答是否真的到达 PP 层。**
+ *
+ * `ppRxPkt` 是库 PP 层的收包入口（`pp_wdev_funcs+0x168` 在
+ * `wdev_data_init` 里被本端口装成下面这个 wrapper），所以这里的计数就是
+ * "库到底收到帧没有"的可信答案。队列 25 放行后，帧从
+ * `wdevProcessRxSucDataAll → wDev_ProcessRxSucData → ppRxPkt` 进来。
+ *   [0] 读过的帧数              [1] 其中 AUTH(subtype 0xB) 帧数
+ *   [2] 最近一帧 FC            [3] AUTH 帧 addr1（应为本机 MAC）
+ *   [4] AUTH 帧 addr2（应为 AP BSSID）  [5] AUTH 帧体状态码（+28）
+ * 只在 pkt 落在内部 SRAM 区间时读 —— 非法指针绝不自己引出 TRAP。 */
+volatile u32 g_s3_auth_rx[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+/* §3241 ppq==25（ROM 的 RX-done 信号）到达 / 同步分发计数。 */
+volatile u32 g_s3_pp25_n = 0u;
+volatile u32 g_s3_pp25_skip = 0u;
+
 extern void __real_ppRxPkt(void *pkt, void *rxinfo, int is_ampdu);
 __attribute__((section(".flash.text")))
 void __wrap_ppRxPkt(void *pkt, void *rxinfo, int is_ampdu)
 {
     extern volatile u32 g_s3_pprx;
     g_s3_pprx = g_s3_pprx + 1u;
+    {
+        u32 p = (u32)pkt;
+        if (p >= 0x3fc80000u && p < 0x3fd00000u) {
+            volatile u8 *b = (volatile u8 *)(void *)p;
+            u32 fc = (u32)b[0] | ((u32)b[1] << 8);
+            extern volatile u32 g_s3_auth_rx[8];
+            g_s3_auth_rx[0] = g_s3_auth_rx[0] + 1u;
+            g_s3_auth_rx[2] = fc;
+            if (g_s3_auth_rx[0] <= 3u) {
+                /* §3240a **前 3 帧就打**：证明 `ppRxPkt` 真的被调到了
+                 * （队列 25 放行前后这一行永远不会出现）。 */
+                s3_ets_printf("[pp1] n=%u fc=%04x pkt=%x ri=%x amp=%d\n",
+                              (u32)g_s3_auth_rx[0], fc, p, (u32)rxinfo,
+                              is_ampdu);
+            }
+            if ((fc & 0x00FCu) == 0x00B0u) {          /* mgmt / AUTH */
+                u32 n = g_s3_auth_rx[1] + 1u;
+                g_s3_auth_rx[1] = n;
+                g_s3_auth_rx[3] = (u32)b[4]  | ((u32)b[5]  << 8)
+                                | ((u32)b[6]  << 16) | ((u32)b[7]  << 24);
+                g_s3_auth_rx[4] = (u32)b[8]  | ((u32)b[9]  << 8)
+                                | ((u32)b[10] << 16) | ((u32)b[11] << 24);
+                g_s3_auth_rx[5] = (u32)b[28] | ((u32)b[29] << 8);
+                if (n <= 4u) {
+                    s3_ets_printf("[rx5a] AUTH n=%u fc=%04x a1=%08x a2=%08x "
+                                  "st=%04x pkt=%x ri=%x amp=%d\n",
+                                  n, fc, (u32)g_s3_auth_rx[3],
+                                  (u32)g_s3_auth_rx[4], (u32)g_s3_auth_rx[5],
+                                  p, (u32)rxinfo, is_ampdu);
+                }
+            }
+        }
+    }
     __real_ppRxPkt(pkt, rxinfo, is_ampdu);
 }
 
@@ -5334,6 +5382,47 @@ void s3_rx_rearm(void)
         dd = nx;
     }
 }
+
+/* §3242 ★★★★★ **RX 五环判据一行一档（放 flash，避免 IRAM 溢出）。**
+ *   [rx1] 硬件完成描述符数 / 环首描述符 ctrl（owner / suc_eof / 长度）
+ *   [rx2] 本轮见到 MAC 事件次数 / 本端口投给库的 RX-done 次数
+ *   [rx3] ppq==25 到达次数 / 重入跳过次数 / `wDevCtrl->rxBuf` 起点
+ *   [rx4] `ppRxPkt` 调用数 / 读过的帧数 / 最近一帧 FC / AUTH 的 addr1,addr2
+ *   [rx5] `sta_recv_mgmt` 次数 / 收到的 AUTH 应答帧数 / 其状态码
+ * 只读内存，不改行为；`wDevCtrl_ptr` 越界时按 0 处理，绝不自己引 TRAP。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_rx_diag_print(u32 n, u32 ev)
+{
+    extern volatile u32 g_s3_rxo[8];
+    extern volatile u32 g_s3_auth_rx[8];
+    extern volatile u32 g_s3_pprx;
+    extern volatile u32 g_s3_pp25_n;
+    extern volatile u32 g_s3_pp25_skip;
+    extern volatile unsigned int g_s3_mgmt_diag[4];
+    extern unsigned char *wDevCtrl_ptr;
+    u32 hb = *(volatile u32 *)(void *)0x60033088u;
+    u32 hd = 0x3fc00000u | (hb & 0xFFFFFu);
+    u32 ctl = (hd >= 0x3fc80000u && hd < 0x3fd00000u)
+            ? *(volatile u32 *)(void *)hd : 0u;
+    u32 wd = (u32)wDevCtrl_ptr;
+    u32 rxb = (wd >= 0x3f000000u && wd < 0x40000000u)
+            ? *(volatile u32 *)(void *)wd : 0u;
+
+    s3_ets_printf("[rx1] n=%u done=%u hd=%08x ctl=%08x ow=%u se=%u dl=%u\n",
+                  n, (u32)g_s3_rxo[0], hd, ctl,
+                  (ctl >> 31) & 1u, (ctl >> 30) & 1u, (ctl >> 12) & 0xFFFu);
+    s3_ets_printf("[rx2] evz=%u post=%u rear=%u ev=%08x\n",
+                  (u32)g_s3_rxo[4], (u32)g_s3_rxo[4], (u32)g_s3_rxo[5], ev);
+    s3_ets_printf("[rx3] post25=%u skip=%u wd=%x rxb=%x\n",
+                  (u32)g_s3_pp25_n, (u32)g_s3_pp25_skip, wd, rxb);
+    s3_ets_printf("[rx4] pprx=%u seen=%u lastfc=%04x a1=%08x a2=%08x\n",
+                  (u32)g_s3_pprx, (u32)g_s3_auth_rx[0],
+                  (u32)g_s3_auth_rx[2] & 0xFFFFu,
+                  (u32)g_s3_auth_rx[3], (u32)g_s3_auth_rx[4]);
+    s3_ets_printf("[rx5] recvmgmt=%u authrx=%u st=%04x\n",
+                  (u32)g_s3_mgmt_diag[3], (u32)g_s3_auth_rx[1],
+                  (u32)g_s3_auth_rx[5]);
+}
 #endif
 
 void s3_wifi_isr_poll(void)
@@ -5495,33 +5584,27 @@ void s3_wifi_isr_poll(void)
      *     上一次尝试在 ROM `lmacProcessRxSucData` 里引出 TRAP，已撤回。） */
     {
         extern void s3_rx_rearm(void);
+        extern void lmacProcessRxSucData(void);
         extern volatile u32 g_s3_rxo[8];
+        extern void s3_rx_diag_print(u32 n, u32 ev);
+        static u32 s_rv;
         u32 evr_ = *(volatile u32 *)(void *)0x60033C3Cu;
         if (evr_ != 0u) { g_s3_rxo[4] = g_s3_rxo[4] + 1u; }
-        s3_rx_rearm();
-        g_s3_rxo[5] = g_s3_rxo[5] + 1u;
-    }
-    /* §3212 ★★★ RX 一行判据（两次采样，看趋势）：完成描述符数 / 完成瞬间的
-     * MAC 事件 / 当前 RX 指针 / 环首描述符的 ctrl 与长度。 */
-    {
-        extern int s3_ets_printf(const char *, ...);
-        extern volatile u32 g_s3_rxo[8];
-        static u32 s_rv;
+        /* §3242 RX 五环判据：前 8 轮每轮打一档，之后第 32 轮与每 1024 轮一次。
+         * 打印体在 flash 的 `s3_rx_diag_print()`，IRAM 只多一次 call8。
+         * **worker 之前先打一次**（n = 1..8）：这样即使 worker 在真板的
+         * `wDev_IndicateFrame` 长度不一致处 TRAP，`[rx4] pprx=` 也已被打出来，
+         * "队列 25 放行后 ppRxPkt 到底有没有被调"这件事仍然可判。
+         * worker 之后再打一次（n = 1001..1008）用于正常路径的趋势。 */
         s_rv = s_rv + 1u;
-        if (s_rv == 32u || s_rv == 320u) {
-            u32 hb = *(volatile u32 *)(void *)0x60033088u;
-            u32 d0 = 0x3fc00000u | (hb & 0xFFFFFu);
-            u32 c0 = (d0 >= 0x3fc80000u && d0 < 0x3fd00000u)
-                   ? *(volatile u32 *)(void *)(void *)d0 : 0u;
-            s3_ets_printf("[rv] n=%u done=%u evnz=%u evz=%u evor=%x evnow=%x "
-                          "take=%u rearm=%u nxt=%08x lst=%08x d0=%08x dl=%u\n",
-                          s_rv, (u32)g_s3_rxo[0], (u32)g_s3_rxo[1],
-                          (u32)g_s3_rxo[2], (u32)g_s3_rxo[3],
-                          (u32)*(volatile u32 *)(void *)0x60033C3Cu,
-                          (u32)g_s3_rxo[4], (u32)g_s3_rxo[5],
-                          (u32)*(volatile u32 *)(void *)0x6003308Cu,
-                          (u32)*(volatile u32 *)(void *)0x60033090u,
-                          c0, (c0 >> 12) & 0xFFFu);
+        if (s_rv <= 8u || s_rv == 32u || (s_rv & 0x3FFu) == 0u) {
+            s3_rx_diag_print(s_rv, evr_);
+        }
+        lmacProcessRxSucData();   /* §3243 先投 RX-done（库 worker 只认 suc_eof==1） */
+        s3_rx_rearm();            /* 再把库没动的完成描述符还回硬件 */
+        g_s3_rxo[5] = g_s3_rxo[5] + 1u;
+        if (s_rv <= 8u) {
+            s3_rx_diag_print(1000u + s_rv, evr_);
         }
     }
     {   /* §2745 **采样 mac_rxbuf_init 应写的 4 个 MAC 寄存器** */
@@ -13052,9 +13135,55 @@ int s3_pp6_dispatch(u32 d)
     return 0;
 }
 
+/* §3250 ★★★★★ **ppq==25（RX-done）在 `pp_post` 调用点同步分发。**
+ *
+ * 断点（本轮已用当前镜像逐项核对，不再是推断）：
+ *   · ROM `lmacProcessRxSucData`(0x4000537c) **只做一件事**：
+ *         ((pp_wdev_funcs)->fn1)(25, 0)  = `__wrap_pp_post(25, 0)`
+ *     —— 它不碰描述符；
+ *   · 而 `__wrap_pp_post` 的 `if (data == 0u) return 0;` 把这条信号丢掉
+ *     ⇒ 真板 `[rx3] post25=3→39` 全部被吞；
+ *   · ppTask 分派表（本镜像 `0x3fcb7ab8`，`ieee80211_opcap+0x8848`，
+ *     30 项）index 25 = `0x403823e7: l32r a8,(40005928);
+ *     callx8 a8` ⇒ **`wdevProcessRxSucDataAll()`，无参数**。
+ * 本端口 ppTask 是不跑的（`xphyQueue` 恒 0 的历史问题），所以照 ppq6 的
+ * 先例，在调用点同步跑同一个处理器；`data == 0` 时消息本身没有载荷，
+ * 处理器也不需要指针，就地分发后直接返回 0（绝不入队）。
+ *
+ * 重入闸门：worker 内部（`wDev_ProcessRxSucData → ppRxPkt → …`）若再投
+ * `pp_post(25,0)`，返回 -2 交回原队列路径，绝不递归进 RX 链。
+ * 计数器放 .bss，代码放 flash：IRAM 只多一次 call8。 */
+static u32 s_pp25_busy = 0u;
+
+__attribute__((section(".flash.text")))
+int s3_pp25_dispatch(void)
+{
+    extern void wdevProcessRxSucDataAll(void);
+    if (s_pp25_busy != 0u) {
+        g_s3_pp25_skip = g_s3_pp25_skip + 1u;
+        return -2;
+    }
+    s_pp25_busy = 1u;
+    wdevProcessRxSucDataAll();
+    s_pp25_busy = 0u;
+    g_s3_pp25_n = g_s3_pp25_n + 1u;
+    return 0;
+}
+
 int __wrap_pp_post(unsigned int ppq, unsigned int data)
 {
     s3_wrap_bump(7u);
+#ifndef S3_NO_PP25_PASS
+    /* §3250 ★★★★★ **放行队列 25（ROM 的 RX-done 信号）**。
+     * 它是"RX 数据就绪"的轮询通知：`data == 0`，真实工作全部由
+     * `wdevProcessRxSucDataAll()` 完成（见上面的取证注释）。
+     * 必须放在 §1919 的 `data == 0` 早退**之前**。 */
+    if (ppq == 25u && data == 0u) {
+        extern int s3_pp25_dispatch(void);
+        (void)s3_pp25_dispatch();
+        return 0;
+    }
+#endif
     /* §1919 ★★★★ **丢弃 data == 0 的空消息。**
      * 真板证据：`g_config_func` 修对以后 ppTask 第一次分发 ioctl 就死在
      * `ieee80211_ioctl_process` 的 `l8ui a8, a2, 1`（excvaddr=1），
