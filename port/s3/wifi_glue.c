@@ -4250,6 +4250,13 @@ int s3_fsm_kick_once(void)
         extern int s3_sta_cfg_apply(void *cfg, int setcfg_r);
         (void)s3_sta_cfg_apply((void *)(void *)s3_cfg_saved, -77);
     }
+    /* §3700 ★★★★★ **M1 接线：注册端口自己的 WPA2 supplicant。**
+     * 位置就在 handoff（它内部会发 AUTH、随后 AP 发 Msg1）之前。
+     * 上一版把它放在 `s3_scan_iter` 的 `i == 50` 里 —— 真板证明那条路
+     * **根本没跑到第 50 轮**（42 秒抓包里 `[z]b` 只出现 2 次、connect
+     * 是从 scan-done 回调 → 本函数 → handoff 走的），所以注册从未发生
+     * （`[z]c` 里 `g_ic+0x1b8` 一直是 0）。这里每轮 connect 之前都会走。 */
+    { extern void c6_wpa_supp_init(void); c6_wpa_supp_init(); }
     s3_connect_prep();                    /* 补 RC 槽/计数、root=0、so=1 */
     rc = (u32)*(volatile u8 *)(void *)((u8 *)g_cnxMgr + 0xf3eu);
     /* §3154 ★★★★★ **handoff 必须紧跟 prep，中间不能插 `cnx_connect_next_ap`。**
@@ -12107,6 +12114,12 @@ void s3_scan_iter(u32 i)
         extern int wifi_set_channel_process(void *p);
         extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
         u32 prm6[4];
+        /* §3700 M1：注册端口自己的 WPA2 supplicant。
+         * 位置选在这里（而不是 init 之后立刻）是因为 `esp_wifi_init_internal`
+         * 是**异步**的：真正的 `wifi_init_process → ic_init` 要等 ppTask 处理完
+         * 消息才跑，早注册的表可能被 ic_init 清掉。这一步在 connect/AUTH
+         * 之前、扫描之后，正好赶在 AP 发 Msg1 之前。 */
+        { extern void c6_wpa_supp_init(void); c6_wpa_supp_init(); }
         prm6[0] = 0u; prm6[1] = 0u; prm6[2] = 0u; prm6[3] = 0u;
         ((u8 *)prm6)[8] = 6u;
         (void)wifi_set_channel_process((void *)prm6);
@@ -13998,7 +14011,7 @@ static u32 s3_mgmt_at(u32 b, u32 off, u32 len)
  * 永远收不到 Msg1。这里单独按 LLC 判定，并让调用方用同一套 csi
  * 归一化（数据帧与 mgmt 在缓冲区里的帧首偏移相同）。 */
 __attribute__((section(".flash.text"), noinline))
-static u32 s3_eapol_at(u32 b, u32 off, u32 len)
+static u32 s3_eapol_off(u32 b, u32 off, u32 len)
 {
     volatile u8 *p = (volatile u8 *)(void *)b;
     u32 i, o;
@@ -14012,9 +14025,15 @@ static u32 s3_eapol_at(u32 b, u32 off, u32 len)
         if (p[o] == 0xAAu && p[o + 1u] == 0xAAu && p[o + 2u] == 0x03u
             && p[o + 3u] == 0x00u && p[o + 4u] == 0x00u
             && p[o + 5u] == 0x00u && p[o + 6u] == 0x88u
-            && p[o + 7u] == 0x8Eu) { return 1u; }
+            && p[o + 7u] == 0x8Eu) { return o; }
     }
     return 0u;
+}
+
+__attribute__((section(".flash.text"), noinline))
+static u32 s3_eapol_at(u32 b, u32 off, u32 len)
+{
+    return (s3_eapol_off(b, off, len) != 0u) ? 1u : 0u;
 }
 
 __attribute__((section(".flash.text"), noinline))
@@ -14125,9 +14144,32 @@ void s3_rx_hdr_fix(void)
                     g_s3_rxo[6] = len;
                 }
                 if (eap != 0u) {
+                    u32 eo = s3_eapol_off(buf, off, len);
                     s3_ets_printf(s3_zfmt, 9u, len, csi, tgt, off, fcv,
                                   csi_a, w28, 0u);
                     g_s3_rxo[7] = g_s3_rxo[7] + 1u;
+                    /* §3700 ★★★★★ **M1 接线：把 EAPOL 直接喂给端口自己的
+                     * supplicant。**
+                     *
+                     * 为什么不能只靠库：`sta_rx_eapol`(0x403837cc) 只有在
+                     * `g_ic+0x1FD`（认证模式）∈ {4,8,12} 时才走
+                     * `wpa2_sm_rx_eapol`（静态位表 0xffffdbef）；而端口为了
+                     * 让 assoc request 带 RSN IE，必须保持 `+0x1FD = 3`
+                     * （`esp_wifi_sta_prof_is_wpa_internal` 只认 {2,3,6}）。
+                     * 两条约束互斥 ⇒ 库那条路在本工程里走不到，所以这里
+                     * 用已经定位好帧首的 RX 缓冲自己交付：
+                     *   EAPOL = buf + LLC + 8（SNAP 头之后）
+                     *   src   = 802.11 addr2（AP 的 MAC）
+                     * 交付计数在 `[w2]m1` 行里可见。 */
+                    if (eo != 0u && eo + 8u + 4u <= len) {
+                        extern int c6_wpa_sm_rx_eapol(unsigned char *src,
+                                                      unsigned char *buf,
+                                                      unsigned int elen);
+                        (void)c6_wpa_sm_rx_eapol(
+                            (unsigned char *)(void *)(buf + off + 10u),
+                            (unsigned char *)(void *)(buf + eo + 8u),
+                            len - eo - 8u);
+                    }
                 }
                 if (mgt != 0u) {
                     bit = 1u << ((fcv >> 4) & 0xFu);

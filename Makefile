@@ -111,7 +111,7 @@ S3_OBJ_WIFI := $(BUILD)/obj/idf_shim.o \
            $(BUILD)/obj/irampad.o $(BUILD)/obj/phy_init_data.o $(BUILD)/obj/phy_cal_idf.o \
            $(BUILD)/obj/wifi_glue.o $(BUILD)/obj/wifi_win2.o $(BUILD)/obj/wifi_stub.o \
            $(BUILD)/obj/lmac_tramp.o \
-           $(BUILD)/obj/wpa_crypto.o
+           $(BUILD)/obj/wpa_crypto.o $(BUILD)/obj/wpa_supp.o
 
 # 真正链闭源 WiFi 库（libnet80211/libpp）时才需要监管域数据表
 ifneq ($(findstring -DS3_WITH_WIFI,$(S3_CDEFS)),)
@@ -300,6 +300,12 @@ $(BUILD)/obj/wifi_win2.o: port/s3/wifi_win2.c port/s3/wifi_win2.h $(S3_HDRS)
 	$(XTGCC) -mabi=$(S3_SHIM_ABI) $(S3_CDEFS) $(S3_SHIM_OPT) -Wa,--no-transform -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
 
 $(BUILD)/obj/wpa_crypto.o: port/s3/wpa_crypto.c $(S3_HDRS)
+	@mkdir -p $(BUILD)/obj
+	$(XTGCC) -mabi=$(S3_SHIM_ABI) $(S3_CDEFS) $(S3_SHIM_OPT) -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
+
+# §3700 WPA2 supplicant（4 步握手）：和 wpa_crypto 同一套 ABI/选项——
+# 它被闭源库的回调路径（callx8）调用，自己也要调 windowed 库函数。
+$(BUILD)/obj/wpa_supp.o: port/s3/wpa_supp.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) -mabi=$(S3_SHIM_ABI) $(S3_CDEFS) $(S3_SHIM_OPT) -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
 

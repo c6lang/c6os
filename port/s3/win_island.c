@@ -1249,6 +1249,17 @@ u32 s3_win_wifi_main(void)
                 s_wpa_cb_zero[2] = (u32)(void *)&s3_auth_push;
             }
 #endif
+            /* §3700 M1：slot5(+20) = `wpa_funcs.wpa_sta_rx_eapol`。
+             * 库的 `sta_rx_eapol` 只对 `g_ic+0x1FD` ∈ {4,8,12} 才走
+             * wpa2 表（+0x1b8），而端口必须保持 +0x1FD=3（assoc 的 RSN IE），
+             * 所以这条槽位在本工程里也是备胎；真正的交付在
+             * `wifi_glue.c` 的 RX 钩子里（EAPOL 帧直接喂 supplicant）。
+             * 两处填同一个函数，谁先到都不会重复处理（按 replay 去重）。 */
+            {
+                extern int c6_wpa_sm_rx_eapol(void *src, void *buf,
+                                              unsigned int elen);
+                s_wpa_cb_zero[5] = (u32)(void *)&c6_wpa_sm_rx_eapol;
+            }
             s3_ets_printf("[wifi] register_wpa_cb=%d\n",
                        esp_wifi_register_wpa_cb_internal((void *)s_wpa_cb_zero));
             s3_ets_printf("[reg] s2=%x t=%x\n", (unsigned)s_wpa_cb_zero[2],

@@ -129,6 +129,10 @@ volatile unsigned int g_s3_auth_frm[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
 /* §3310 AUTH 发送后的信道门/延迟队列取证要用串口（本文件后面也用到）。 */
 extern int s3_ets_printf(const char *fmt, ...);
 
+/* 格式串放 .flash.rodata（默认 .rodata 会落进 DRAM，而 DRAM 已到上限）。 */
+__attribute__((section(".flash.rodata")))
+static const char f_chf[] = "[chf] h=%u c=%u\n";
+
 extern void *__real_ieee80211_send_mgmt(void *buf, int subtype, int extra);
 void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
 {
@@ -239,10 +243,31 @@ void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
         unsigned int home = chmp ? *(volatile unsigned char *)(chmp + 80u) : 0xffu;
         unsigned int cur  = chmp ? *(volatile unsigned char *)(chmp + 82u) : 0xffu;
         g_lwip_stage[2] |= (home << 16) | (cur << 24);
-        if (chmp && home != cur) {
-            /* §864: 就在 AUTH 构造前把 home 设成 current，让紧随其后的
-             * chm_is_at_home_channel() 返回真 → 帧直接 ic_tx_pkt 发出而不入延迟队列。 */
-            *(volatile unsigned char *)(chmp + 80u) = (unsigned char)cur;
+        /* §3700 ★★★★★ **AUTH 必须在目标 AP 的 6 信道上发出去。**
+         *
+         * §2498 的结论：目标 AP 一个信标都收不到（BSSID 命中 0），而
+         * 我们自己发出去的 AUTH 又被本机收回来 684 次 ⇒ 射频根本不在 6
+         * 信道，AUTH 在空口上没有对象。端口在 `s3_scan_iter` 里虽然每轮
+         * 都 `set_channel_rfpll_freq(6)`（S3_RF_SWEEP_ONLY），但库的扫描
+         * FSM 会把它改回去；这里在**帧真正交给库之前**再锁一次，
+         * 并且把 chm 的 home/current 都写成 6 —— 两个动作缺一不可：
+         *   · home/current 相等 ⇒ `chm_is_at_home_channel()` 为真，
+         *     帧不会被塞进延迟队列；
+         *   · RF PLL 真的调到 6 ⇒ AP 才听得到。
+         * `set_channel_rfpll_freq` 被 --wrap 到 `__wrap_set_channel_rfpll_freq`
+         * （会多打一行 `[rfpll]`，正好当作"这一枪打出去了"的判据）。 */
+        {
+            extern unsigned int set_channel_rfpll_freq(unsigned int ch);
+
+            if (chmp) {
+                *(volatile unsigned char *)(chmp + 80u) = 6u;
+                *(volatile unsigned char *)(chmp + 82u) = 6u;
+            }
+            (void)set_channel_rfpll_freq(6u);
+            home = 6u;
+            cur  = 6u;
+            g_lwip_stage[2] = (g_lwip_stage[2] & 0xffffu) | (home << 16) | (cur << 24);
+            s3_ets_printf(f_chf, home, cur);
         }
         g_lwip_stage[3] |= 0x1u;  /* auth */
     }
