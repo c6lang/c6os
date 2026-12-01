@@ -4051,3 +4051,61 @@ PASS: linuxabi-g1-chrome（headless-old-single --dump-dom 输出 <h1>hi</h1>，�
 
 `make check-g-line-all` 的 13 项：G0、G1、G2、G3、G4、G5、G5-fb、G5-in、G6、
 G7、G8、宿主 G8、`make s3` —— **全部 OK**（明细见 `build/x86/artifacts/g-all-*`）。
+
+### D.56 g5fb 首帧的"纯黑矩形/缺字"是抓帧与光栅化的竞态，不是解码或上屏
+
+（2026-12-01 排查。用户截图：800x600 红色测试页，左上 48px 的 "hi" 之外多出一块纯黑矩形。）
+
+#### D.56.1 证据：黑块在 Chrome 写出的 PNG 里，不在 g5shot/上屏
+
+- Nov 30 的一次 native sim 转储 `/tmp/t1.ppm`（`--vga=` 帧）里量到一块 **253x153 @ (255,102)** 的纯黑矩形，
+  恰 38,709 px；同一次运行的串口是 `g5fb-px avg=234,0,0 max=255,0,0 n=480000`。
+- 按"红底 + 左上文字 + 该矩形"算：暗 ≈ 39,529（= 38,709 + 文字 672 + 抗锯齿），红 ≈ 440,471；
+  与 avg=234 反推的 `(255-234)*480000/255 = 39,529` 吻合。→ 黑块已存在于 `/tmp/g5shot.png`，
+  `g5shot` 只是解码 RGB、最近邻缩放到 fb0，`C6FBIOFLUSH` 再原样 blit 到面板。
+- 块边界是整像素、内部纯 (0,0,0)，没有花屏/半像素/撕裂；同一页面的历史 dump 里还出现过整页纯红
+  （连文字都没画）和更小的块状缺字——几种形态只差"画完了多少"，是**未完成的软件光栅 tile**，不是内存损坏。
+
+#### D.56.2 对照：抓帧点由 load 事件决定，flag/超时都不是控制点
+
+native sim（`--no-pace --tscmul=1`）+ 三份只改 Chrome 参数的固件（其余逐字节相同）：
+
+| 变体 | Chrome 参数 | 串口 |
+|---|---|---|
+| 原样 | `--disable-new-content-rendering-timeout --timeout=20000` | `avg=254,0,0`、`g5fb-done`、`chrome-shot-rc=0` |
+| V1 | 去掉 `--disable-new-content-rendering-timeout` | 同上 |
+| V2 | `--timeout=60000` | 同上 |
+
+三份固件跑出同一个 avg=254 → 该 flag 与超时都不影响抓帧。old headless 在 load 事件用"当前合成帧"回答
+CopyOutputRequest，软件光栅化在单 vCPU 上分时执行，load 可以先于某个 tile 完成，PNG 里这一块就是黑的。
+
+#### D.56.3 负结果：`--virtual-time-budget` 在本客户机里挂死，不要用
+
+把 flag 换成 `--virtual-time-budget=4000`（两份固件各跑一次，40e9 指令上限）：没有 `chrome-shot-rc`、
+没有 `g5fb-px`、没有 PNG。原因同 D.11——renderer 在 `clock_gettime` 上忙等，虚拟时钟不前进，预算永不
+到期。G2 里记录的"虚拟时间配方要 >45G 指令"是同一原因，此路不通。
+
+#### D.56.4 现状与回归断言
+
+当前源码内核（11:26 那次 `--emit-ctu` 重建之后，与本次重建逐字节相同）在 native sim 上 **3/3 跑出完整帧**
+（`avg=254,0,0`，暗像素上界 1,882，属文字 + 抗锯齿的量级；`g5fb-done`、`chrome-shot-rc=0`）。
+用户看到的黑块来自更早的固件：`~/x64simc6/build/chrome-g5fb.bin`（Dec 1 00:17）早于内核重建，
+页面若加载旧固件就会看到黑块。重新打包即可：
+
+```
+cd ~/x64simc6 && python3 tools/mkc6os.py --chrome   # 用 ~/rtos-c6/build/x86/g5fb/stage2.bin
+```
+
+原验收脚本只按"红色占比"判"像测试页"，黑块和缺字都能通过。新增 `tools/g5fb_frame_check.py`，
+在 `tools/check-linuxabi-g5-fb.sh` 的 ppm_check 之后调用：
+
+- 左上文字区（x<100, y<60）暗像素 ≥150 —— 文字真的画了（抓"整页纯红"）；
+- 文字区外暗像素 <1000 —— 抓大片黑块（t1 形态 38,709 px 直接 FAIL）；
+- 串口有 `g5fb-px` 时按 `dark_n=(255-R)*n/255` 约束 150..3000 —— 抓 avg=234 的黑块与 avg=255 的缺字。
+
+历史坏帧 `t1.ppm` 判 FAIL（outside_dark=38,709，bbox 正是 253x153@255,102；该转储已随 /tmp 清理，
+数值记录在此），宿主 chromium 渲染的 800x600 参照判 PASS；`--selftest` 9/9（含 253x153 黑块、
+400 px 小块通过、串口 avg=234/255 两种形态）。
+
+附注：复测时 `make check-linuxabi-g5-fb` 的 QEMU/KVM 段 300s 内没等到 `g5fb-done`（D.11 的
+`clock_gettime` 忙等形态，与本改动无关）；G5-fb 的通过证据仍以 `node tests/browser_chrome_vga.js` 为准。

@@ -1294,26 +1294,27 @@ $(X86)/disk.img: $(X86)/boot16.bin $(X86)/flat.bin
 	dd if=$(X86)/flat.bin of=$@ bs=512 seek=1 conv=notrunc status=none
 
 # sched 载荷：内核 + 上下文切换
-# c6 产出的 IR 里 triple 是 x86_64-pc-linux-gnu，而 clang 的目标是
-# x86_64-unknown-linux-gnu —— 不改写就每条都报一次 -Woverride-module。
-# 生成阶段统一 sed 成 clang 的目标（和 rv32 的两步做法一致）。
+# c6c 0.6.7 的 --emit-llvm 换成了自带 LLVM 后端：UFCS 方法（首参是结构体
+# 指针的模块级函数，如 NetIfPollX86(LosNetIf*)）会按接收者改名成
+# LosNetIf_NetIfPollX86，且不再发 C 侧普通名弱别名；x86 内核的 port/linux
+# 层是 C（clang 编译），按头文件里的普通名字引用，链接就会缺符号。
+# 这里改用 c6c 官方的交叉编译模式 --emit-ctu：逐 TU 输出真 C ABI、不带
+# 运行时的 C 源，再由 clang 按内核参数编成 .o（和 rv32 一样两步走）。
 $(X86S_DIR)/ir/stamp: $(X86S_C6)
 	@mkdir -p $(X86S_DIR)/ir
 	for f in $^; do \
-		$(C6CC) -B $(C6_ROOT)/tcc -Iinclude -DC6OS_NET=$(C6OS_NET) $(C6_DEFS) --emit-llvm \
-			-o $(X86S_DIR)/ir/$$(basename $$f .c6).raw.ll $$f || exit 1; \
-		sed -e 's|^target triple = .*|target triple = "x86_64-unknown-linux-gnu"|' \
-			$(X86S_DIR)/ir/$$(basename $$f .c6).raw.ll \
-			> $(X86S_DIR)/ir/$$(basename $$f .c6).ll || exit 1; \
+		$(C6CC) -B $(C6_ROOT)/tcc -Iinclude \
+			-DC6OS_NET=$(C6OS_NET) $(C6_DEFS) --emit-ctu \
+			-o $(X86S_DIR)/ir/$$(basename $$f .c6).c $$f || exit 1; \
 	done
 	@touch $@
 
-$(X86S_DIR)/ir/%.ll: $(X86S_DIR)/ir/stamp
+$(X86S_DIR)/ir/%.c: $(X86S_DIR)/ir/stamp
 	@test -f $@
 
-$(X86S_DIR)/obj/%.o: $(X86S_DIR)/ir/%.ll $(X86S_DIR)/ir/stamp
+$(X86S_DIR)/obj/%.o: $(X86S_DIR)/ir/%.c $(X86S_DIR)/ir/stamp
 	@mkdir -p $(X86S_DIR)/obj
-	clang $(X86IRFLAGS) -c -o $@ $<
+	clang $(X86IRFLAGS) -Iinclude -c -o $@ $<
 
 $(X86S_DIR)/obj/console.o: port/x86_64/console.c
 	@mkdir -p $(X86S_DIR)/obj

@@ -116,6 +116,22 @@ int strcmp(const char *a, const char *b)
     return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
 }
 
+/* clang -O1 会把按字节比较的循环折成 memcmp 调用（fatfs 的目录项比较
+ * 就是），而原先内核里没有 memcmp 实现，链接会缺符号。 */
+int memcmp(const void *a, const void *b, unsigned long n)
+{
+    const unsigned char *p = (const unsigned char *)a;
+    const unsigned char *q = (const unsigned char *)b;
+    unsigned long i;
+
+    for (i = 0; i < n; i++) {
+        if (p[i] != q[i]) {
+            return (int)p[i] - (int)q[i];
+        }
+    }
+    return 0;
+}
+
 int strncmp(const char *a, const char *b, unsigned long n)
 {
     unsigned long i = 0;

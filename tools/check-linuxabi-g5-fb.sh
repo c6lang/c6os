@@ -98,6 +98,15 @@ if ! python3 tools/ppm_check.py --file "$SHOT" \
     fail "首帧像素断言失败（fb0 上没有红色测试页；$(tail -n 1 "$ART/ppm.log")）"
 fi
 
+# 红占比只证明"像测试页"；再查完整性（左上"hi"在位、文字区外无大片纯黑），
+# 并可用串口 g5fb-px 反推暗像素数抓"整页纯红缺字 / avg=234 黑块"。
+if ! python3 tools/g5fb_frame_check.py --ppm "$SHOT" --serial "$SER" \
+        >"$ART/frame.log" 2>&1; then
+    cat "$ART/frame.log" >&2 || true
+    fail "首帧完整性断言失败（黑块/缺字，见 $ART/frame.log）"
+fi
+echo "G5FB: 首帧完整性 $(head -n 1 "$ART/frame.log")"
+
 echo "PASS: linuxabi-g5-fb（Chrome 131 首帧像素上屏：fb0 采样到红色测试页）"
 echo "G5FB: artifacts=$ART"
 exit 0
