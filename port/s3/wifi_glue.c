@@ -4147,6 +4147,27 @@ void s3_eb_unstick(int do_print)
             *(volatile u16 *)(void *)(d2 + 16u) = 16u;
         }
     }
+    /* §3701 ★★★★★ **type 1 也必须补 —— EAPOL 裸 TX 走的就是它。**
+     *
+     * `esp_wifi_80211_tx`(0x42031890) 反汇编 0x420318c2：
+     *     callx8 ic_ebuf_alloc      ; a10 = buf, a11 = 1, a12 = len
+     * a11 是 `esf_buf_types_e` 的 type ⇒ **type 1**（RX_STATIC 池），
+     * 和 AUTH 的 type 3 不是同一个池。真板 round-2 现象：
+     *   `[w2]rawtx fc=0108 len=153 sq=1 rc=257`（0x101 = ESP_ERR_NO_MEM）
+     *   ⇒ sanity check 已过（否则是 0x102），失败在 `ic_ebuf_alloc`。
+     * 与 type 2/3 同源：`used` 只增不减，撞上限后恒返回 NULL。
+     * 这里把 type 0..4 一起"还配额"（只动记账，不动空闲链，
+     * 不会让同一个 eb 被发两次），上限保底 16。 */
+    {
+        u32 ti;
+        for (ti = 0u; ti < 5u; ti++) {
+            volatile u8 *dn = (volatile u8 *)(void *)(b + ti * 20u);
+            *(volatile u16 *)(void *)(dn + 14u) = 0u;
+            if (*(volatile u16 *)(void *)(dn + 16u) < 16u) {
+                *(volatile u16 *)(void *)(dn + 16u) = 16u;
+            }
+        }
+    }
     if (do_print != 0) {
         s3_ets_printf("[ea] u=%u l=%u h=%x\n",
                       (u32)*(volatile u16 *)(void *)(d + 14u),
@@ -13544,7 +13565,19 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
          * 对任何 beacon 都让 delta=0；真板实测 bcn_timeout 是在一条**外部
          * AP** 的 beacon 上触发的（目标 AP 那几条已经被回填，仍掉线），
          * 因为库只用同一个 bss+32，外来 beacon 也走这段监视器。
-         * 所有指针先做 DRAM 校验；vif 必须与 `*(g_ic+16)` 一致。 */
+         * 所有指针先做 DRAM 校验；vif 必须与 `*(g_ic+16)` 一致。
+         *
+         * §3701 ★★★★★ **assoc 回归的第二个怀疑点：本段默认关闭。**
+         *
+         * 它每收到一条 beacon 就往库的 `bss+32` 写一个 u32。真板 `[z]b`
+         * 证明 `bss`（= `*(vif+228)`）在端口这一侧等于 3fcd00f4，也就是
+         * `s3_auth_push`（S3_AUTH_LATE）写进去的 `bssid-4`。如果这个字段
+         * 在库里其实是 `ssid[22..25]` 之类的位置，每 beacon 一次的写就会
+         * 持续改写库的 BSS 记录 —— 这类"每帧都改库结构"的写正是最典型的
+         * 回归源。它本来是给 bcn_timeout 兜底的，与 assoc 无关
+         * （assoc 不发生，就永远走不到 bcn_timeout）。
+         * 编译期用 `-DS3_BCN_TS_BACKFILL` 可以原样打开。 */
+#ifdef S3_BCN_TS_BACKFILL
         if (ty == 0u && st == 8u) {
             extern unsigned char g_ic[];
             u32 vf = *(volatile u32 *)(void *)(g_ic + 16u);
@@ -13560,6 +13593,7 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
                 }
             }
         }
+#endif
         /* §3423 **connect status（vif+0x184）变化取证。**
          * 库里的语义（反汇编）：0=未连接、1=连接中、2/4=握手阶段、
          * 5=cnx_auth_done 成功。端口绕开了库的 cnx 状态机，所以这里只在
@@ -13996,6 +14030,13 @@ static u32 s3_mgmt_at(u32 b, u32 off, u32 len)
             if (tot + 4u == len) { fcs = 1u; break; }   /* 尾部 4B FCS */
         }
         if (ssid_seen == 0u) { return 0u; }
+        /* §3701 实验记录：曾把尾部余量放宽到 8 字节（"IE 链合法且不越过
+         * len 即可"）。真板 round-1 结果：`[z]5` 仍不出现，反而多了一次
+         * `*** TRAP pc=4037d9e7 vaddr=40000000 a3=ffffffc8`
+         * （`wDev_SnifferRxData` 的 memcpy，promiscuous 通路）。说明
+         * assoc 回归**不是**这条 IE 校验造成的，而放宽会让更多帧被标成
+         * mgt/csi=12，反而把 promiscuous 通路里的负偏移暴露出来。
+         * 所以恢复 20e420d 的严格判据（安全校验一条不减）。 */
         if (tot != len && fcs == 0u) { return 0u; }
     }
     return 1u;

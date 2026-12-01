@@ -263,7 +263,34 @@ void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
                 *(volatile unsigned char *)(chmp + 80u) = 6u;
                 *(volatile unsigned char *)(chmp + 82u) = 6u;
             }
+            /* §3701 ★★★★★ **assoc 回归根因（真板取证）：这一枪不能在这里打。**
+             *
+             * `set_channel_rfpll_freq(6)` 只写 RF PLL，**不等调谐/校准完成**。
+             * 它紧贴 `__real_ieee80211_send_mgmt()` 之前执行 ⇒ AUTH 帧在
+             * PLL 尚未稳定时就被 MAC 发了出去（AUTH 30 字节 @1Mbps ≈ 300us，
+             * 与 PLL/信道滤波器建立时间同量级）⇒ AP 收不到，本机也收不到
+             * 自己的回环。
+             *
+             * 真板对照（同一块板、同一 AP）：
+             *   · 46bab96（**没有**这次 rfpll 调用）cap-a9-2.txt：AUTH 之后
+             *     `[z]7 d 7 4 1`（auth=1，AP 回了 AUTH response）→ `[z]5` →
+             *     `recv assoc` → `start 10s connect timer`；
+             *   · 3dc4980（**有**这次调用）cap-eb.txt：每次 AUTH 前都有
+             *     `[rfpll] #11 ch=6` / `[chf] h=6 c=6`，而 `[z]7 5 4 1 0`
+             *     （auth=**0**）⇒ AUTH response 一次都没到，库的 FSM 只好
+             *     退回扫描 ⇒ assoc 从未发出。
+             * 所以回归不是 20e420d 那三处（它们只影响"收到帧之后怎么处理"，
+             * 而这里连 AUTH response 都没收到），就是这次 rfpll 写。
+             *
+             * 修法：**保留** chm 的 home/current=6 修正（纯内存写，让
+             * `chm_is_at_home_channel()` 为真、帧不进延迟队列），把
+             * 会动射频的 PLL 写挪到编译开关后面，默认不打。
+             * 需要时用 `-DS3_CHF_RFPLL` 打开（打开后复现 assoc 回归）。 */
+#ifdef S3_CHF_RFPLL
             (void)set_channel_rfpll_freq(6u);
+#else
+            (void)set_channel_rfpll_freq;
+#endif
             home = 6u;
             cur  = 6u;
             g_lwip_stage[2] = (g_lwip_stage[2] & 0xffffu) | (home << 16) | (cur << 24);

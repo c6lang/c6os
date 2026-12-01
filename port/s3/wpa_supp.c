@@ -143,12 +143,21 @@ __attribute__((section(".flash.rodata")))
 static const char f_w2_18[] = "[w2]gtk rc=%d\n";
 __attribute__((section(".flash.rodata")))
 static const char f_w2_19[] = "[w2]done rc=%d\n";
+#ifdef S3_WPA_SELFTEST
 __attribute__((section(".flash.rodata")))
 static const char f_w2_21[] = "[w2]st synthetic msg1\n";
 __attribute__((section(".flash.rodata")))
 static const char f_w2_22[] = "[w2]st done st=%u reset\n";
+#endif
 __attribute__((section(".flash.rodata")))
 static const char f_w2_20[] = "[w2]reg rc=%d t=%x b18=%x\n";
+__attribute__((section(".flash.rodata")))
+static const char f_w2_23[] = "[w2]m2 tx fail\n";
+__attribute__((section(".flash.rodata")))
+static const char f_w2_24[] = "[w2]m4 tx fail\n";
+/* §3701 裸 TX 判据行：fc/长度/seq/返回码一次看全（抓包对照用）。 */
+__attribute__((section(".flash.rodata")))
+static const char f_w2_25[] = "[w2]rawtx fc=%04x len=%u sq=%u rc=%d\n";
 
 /* ---- 状态（.extheap，见文件头）-------------------------------------- */
 struct supp_state {
@@ -173,7 +182,8 @@ struct supp_state {
     u32 n3;
     u32 n4;
     u32 tx_rc;
-    u8  frm[160];                   /* eth(14) + EAPOL(<=121) */
+    u8  txseq;                      /* §3701 裸 TX 的 802.11 序列号（自增） */
+    u8  frm[160];                   /* eth(14) / 802.11(24+8) + EAPOL(<=121) */
 };
 
 __attribute__((section(".extheap"), aligned(16)))
@@ -195,6 +205,13 @@ extern int c6_aes_unwrap(const unsigned char *kek, unsigned int kek_len,
                          int n, const unsigned char *cipher,
                          unsigned char *plain);
 extern int esp_wifi_internal_tx(int iface, void *buffer, unsigned short len);
+/* §3701 端口裸 TX：`esp_wifi_80211_tx`(0x42031890) 是库自己的原始帧注入
+ * 入口，**没有"必须已关联"的状态检查**（反汇编：只过
+ * `ieee80211_raw_frame_sanity_check` → `ic_ebuf_alloc(buf,1,len)` →
+ * 填 PLCP 长/速率 → `ieee80211_post_hmac_tx`）。这正好绕开
+ * `esp_wifi_internal_tx` 在未关联态返回的 0x3006(ESP_ERR_WIFI_STATE)。 */
+extern int esp_wifi_80211_tx(int iface, void *buf, unsigned short len,
+                             unsigned char en_sys_seq);
 extern int esp_wifi_set_sta_key_internal(int alg, u8 *addr, int key_idx,
                                          int set_tx, u8 *seq, unsigned int seq_len,
                                          u8 *key, unsigned int key_len,
@@ -312,6 +329,73 @@ static void supp_make_ptk(void)
     memcpy(g_s.tk, ptk + KCK_LEN + KEK_LEN, TK_LEN);
 }
 
+/* ---- §3701 端口裸 TX：把 EAPOL 封成 802.11 data 帧直接注入 ------------
+ *
+ * 为什么需要：`esp_wifi_internal_tx()`(0x40383ebc) 走
+ * `ieee80211_output_do(iface, buf, len, 0, 0)`，而库认为本机**没有关联**
+ * （端口绕开了库的 cnx 状态机）⇒ 真板稳定返回 **0x3006
+ * (ESP_ERR_WIFI_STATE)**，Msg2 一帧都没上空中。
+ *
+ * 改用 `esp_wifi_80211_tx()`(0x42031890) —— 库自己的原始帧注入入口。
+ * 反汇编确认它**没有关联态检查**，只做：
+ *   `ieee80211_raw_frame_sanity_check` → `ic_ebuf_alloc(buf,1,len)` →
+ *   写 `*(u16*)(eb+20)=24` / `*(u16*)(eb+22)=len-24` → 按 iface 取速率
+ *   (`ic_get_80211_tx_rate`) → `ieee80211_post_hmac_tx(eb)`。
+ * 也就是和 AUTH 完全同源的 `ic_tx_pkt` 通路（抓包里 `[atx] r=0 tx=4 h=0`
+ * 与 `[t1]/[t2]` 证明这条通路能把帧打上空中）。
+ *
+ * sanity check 对我们的 data 帧要求（逐条从 0x42031719..0x42031866 读出）：
+ *   · 24 <= len <= 1500；
+ *   · byte1 & 0x3C == 0        （无 Retry/MoreData/Protected 等位）；
+ *   · (byte0 & 0x0C) == 8      （type = data）；
+ *   · (byte1 & 0x03) == 1      （ToDS=1、FromDS=0，STA 发往 AP）；
+ *   · addr2 == 本机 MAC；
+ *   · `*(vif+228)` 非空且 `node+4 == addr1`（addr1 必须是当前 BSSID）；
+ *   · 第 4 个实参 `en_sys_seq` 非 0。
+ *
+ * 帧布局（在 `g_s.frm` 里原地重排，不新增 DRAM —— .extheap 已到上限）：
+ *   +0  FC = 0x0108（data / ToDS=1；Protected=0 ⇒ 明文，符合四步握手）
+ *   +2  duration = 0
+ *   +4  addr1 = BSSID      +10 addr2 = STA MAC      +16 addr3 = BSSID
+ *   +22 seq（自增 << 4）
+ *   +24 LLC/SNAP `aa aa 03 00 00 00 88 8e`
+ *   +32 EAPOL（Msg2 约 121 字节 ⇒ 整帧约 153 字节）
+ * --------------------------------------------------------------------- */
+__attribute__((section(".flash.text"), noinline))
+static int supp_raw_tx(u32 elen)
+{
+    u8 *f = g_s.frm;
+    u32 i;
+    int rc;
+
+    if (elen == 0u || (32u + elen) > (u32)sizeof g_s.frm) { return -1; }
+    /* EAPOL 从 +14 搬到 +32：dst > src，倒序拷贝即可（不依赖 memmove） */
+    for (i = elen; i > 0u; i--) { f[32u + i - 1u] = f[14u + i - 1u]; }
+    f[0] = 0x08u; f[1] = 0x01u;      /* data, ToDS=1 */
+    f[2] = 0x00u; f[3] = 0x00u;
+    memcpy(f + 4u,  g_s.ap, 6);      /* addr1 = BSSID */
+    memcpy(f + 10u, g_sta_mac, 6);   /* addr2 = STA   */
+    memcpy(f + 16u, g_s.ap, 6);      /* addr3 = BSSID */
+    g_s.txseq = (u8)(g_s.txseq + 1u);
+    f[22] = (u8)((u32)g_s.txseq << 4);
+    f[23] = 0x00u;
+    f[24] = 0xAAu; f[25] = 0xAAu; f[26] = 0x03u; f[27] = 0x00u;
+    f[28] = 0x00u; f[29] = 0x00u; f[30] = 0x88u; f[31] = 0x8Eu;
+    /* §3701 ★ **先把 EB 配额还回来，再注入。**
+     *
+     * `esp_wifi_80211_tx` 内部走 `ic_ebuf_alloc(buf, 1, len)`（type 1），
+     * 而各类型的 `used` 只增不减 ⇒ 真板 round-2 返回 **0x101
+     * (ESP_ERR_NO_MEM)**。`s3_eb_unstick` 是端口既有的"只清记账、
+     * 不动空闲链"回收器（原本只补 type 2/3，现已覆盖 0..4）。
+     * 它必须紧贴在注入之前调用：中间的库调用可能把上限改回去。 */
+    { extern void s3_eb_unstick(int do_print); s3_eb_unstick(0); }
+    rc = esp_wifi_80211_tx(0, f, (unsigned short)(32u + elen), 1u);
+    s3_ets_printf(f_w2_25,
+                  (u32)f[0] | ((u32)f[1] << 8),
+                  32u + elen, (u32)g_s.txseq, rc);
+    return rc;
+}
+
 /* ---- Msg2（STA → AP）------------------------------------------------ */
 __attribute__((section(".flash.text"), noinline))
 static void supp_send_msg2(void)
@@ -321,6 +405,7 @@ static void supp_send_msg2(void)
     u8 *k = e + EAPOL_HDR_LEN;
     u32 ie = (u32)g_s.rsn_len;
     u32 elen = EAPOL_HDR_LEN + EAPOL_KEY_FIXED + ie;
+    u32 flen = 14u + elen;
     int rc;
 
     memcpy(f, g_s.ap, 6);
@@ -347,10 +432,18 @@ static void supp_send_msg2(void)
         s3_ets_printf(f_w2_04);
         return;
     }
-    rc = esp_wifi_internal_tx(0, f, (unsigned short)(14u + elen));
+    /* 首选库路径（真关联后它才是"对"的那条：自动加密/排队/重传）；
+     * 未关联态库稳定返回 0x3006(ESP_ERR_WIFI_STATE) ⇒ 退回端口裸 TX，
+     * 两者用的是同一套 `ic_tx_pkt`。两条都失败才打 `[w2]m2 tx fail`。 */
+    rc = esp_wifi_internal_tx(0, f, (unsigned short)flen);
+    if (rc != 0) {
+        flen = 32u + elen;
+        rc = supp_raw_tx(elen);
+        if (rc != 0) { s3_ets_printf(f_w2_23); }
+    }
     g_s.tx_rc = (u32)rc;
     g_s.st = 2u;
-    s3_ets_printf(f_w2_05, 14u + elen, ie, rc);
+    s3_ets_printf(f_w2_05, flen, ie, rc);
 }
 
 /* ---- Msg1（AP → STA）------------------------------------------------ */
@@ -532,6 +625,11 @@ static void supp_rx_msg3(u8 *src, const u8 *eap, u32 len)
             return;
         }
         rc = esp_wifi_internal_tx(0, f, (unsigned short)(14u + elen));
+        if (rc != 0) {
+            /* §3701 同 Msg2：未关联态库返回 0x3006 ⇒ 走端口裸 TX。 */
+            rc = supp_raw_tx(elen);
+            if (rc != 0) { s3_ets_printf(f_w2_24); }
+        }
         g_s.tx_rc = (u32)rc;
         g_s.n4 = g_s.n4 + 1u;
         g_s.st = 4u;
@@ -651,7 +749,13 @@ void c6_wpa_supp_init(void);
  * 这一步把"我方代码对不对"和"空口上有没有 AP"彻底分开：
  * 打了 `[w2]st ...` + `[w2]m1/m2` ⇒ 代码链路通；
  * 只缺 `[w2]m1` 而 AUTH 无响应 ⇒ 是 AP/信道问题。
- * 合成 replay 用 F0F0F0F001，跑完立刻清状态，不会污染真握手。 */
+ * 合成 replay 用 F0F0F0F001，跑完立刻清状态，不会污染真握手。
+ *
+ * §3701 ★ **默认关闭**（`-DS3_WPA_SELFTEST` 才编译/调用）。
+ * 打开时它会在每次 connect 前伪造一条 Msg1 ⇒ 抓包里 `[w2]m1` 真假难辨，
+ * 而本轮判据正是"真 Msg1 的 replay/ANonce 是否随 AP 递增"。
+ * 关掉后 `[w2]m1` 出现就一定是空口上的真帧。 */
+#ifdef S3_WPA_SELFTEST
 __attribute__((section(".flash.text"), noinline))
 static void supp_selftest(void)
 {
@@ -684,9 +788,18 @@ static void supp_selftest(void)
     g_s.rng = 0x9E3779B9u;
     memcpy(g_s.ap, g_ap_mac, 6);
 }
+#endif /* S3_WPA_SELFTEST */
 
 /* 注册只需一次：重复调用会把正在进行的握手状态清掉。
- * 计数器必须自己占一段 DRAM（.flash.text 不可写）—— 仍放 .extheap。 */
+ * 计数器必须自己占一段 DRAM（.flash.text 不可写）—— 仍放 .extheap。
+ *
+ * §3701 ★★★★★ **`.extheap` 是 `(NOLOAD)`（port/s3/link.ld:181），
+ * 上电内容**不确定**，不是 0。** 所以原来那个 `if (s_w2_inited != 0) return;`
+ * 在真板上会**第一次调用就返回**：整个 capture 里没有一行 `[w2]`，
+ * `[z]c` 的 `g_ic+0x1b8` 一直是 0 —— supplicant 从未注册、`g_s` 从未初始化
+ * （`g_s.ap` 全 0，裸 TX 的 addr1 也就全 0）。
+ * 改成魔数判据：只有**我们自己写过**的魔数才算"已初始化"。 */
+#define W2_INIT_MAGIC 0x57443249u       /* 'W','D','2','I' */
 __attribute__((section(".extheap"), aligned(4)))
 static u32 s_w2_inited;
 
@@ -697,8 +810,8 @@ void c6_wpa_supp_init(void)
     int r;
     u32 b18;
 
-    if (s_w2_inited != 0u) { return; }
-    s_w2_inited = 1u;
+    if (s_w2_inited == W2_INIT_MAGIC) { return; }
+    s_w2_inited = W2_INIT_MAGIC;
     memset(&g_s, 0, sizeof g_s);
     g_s.rng = 0x9E3779B9u;
     memcpy(g_s.ap, g_ap_mac, 6);
@@ -706,5 +819,7 @@ void c6_wpa_supp_init(void)
     b18 = *(volatile u32 *)(void *)(g_ic + 0x1B8u);
     s3_ets_printf(f_w2_20, r,
                   (u32)(void *)&g_wpa2_funcs, b18);
+#ifdef S3_WPA_SELFTEST
     supp_selftest();
+#endif
 }
