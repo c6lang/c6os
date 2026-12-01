@@ -4018,6 +4018,16 @@ void s3_eb_unstick(int do_print)
     /* 归还泄漏配额（只动记账，不动空闲链）。 */
     *(volatile u16 *)(void *)(d + 14u) = 0u;
     if (l < 16u) { *(volatile u16 *)(void *)(d + 16u) = 16u; }
+    /* §3300 **type 2 也补一次**：AUTH 在 mesh/robust 分支下长度是
+     * 6+71=77 ⇒ `roundup2(24+77,4)=104 > 64` ⇒ 走 type 2。
+     * 端口此前只抬了 type 3 的上限，type 2 若 used 撞上限同样返回 0。 */
+    {
+        volatile u8 *d2 = (volatile u8 *)(void *)(b + 40u);
+        *(volatile u16 *)(void *)(d2 + 14u) = 0u;
+        if (*(volatile u16 *)(void *)(d2 + 16u) < 16u) {
+            *(volatile u16 *)(void *)(d2 + 16u) = 16u;
+        }
+    }
     if (do_print != 0) {
         s3_ets_printf("[ea] u=%u l=%u h=%x\n",
                       (u32)*(volatile u16 *)(void *)(d + 14u),
@@ -4025,6 +4035,68 @@ void s3_eb_unstick(int do_print)
                       (u32)*(volatile u32 *)(void *)d);
     }
 }
+
+#ifdef S3_AUTH_LATE
+/* §3300 ★★★★★ **AUTH 发不出去的真因：node+0 必须是库的 vif。**
+ *
+ * 反汇编三条硬事实：
+ *   1) `ieee80211_send_mgmt(node,type,arg)` 的 node 是 bss/RC 记录，但它的
+ *      `+0` 必须是 vif：`ieee80211_auth_construct` 用 `icp = node[0]` 读
+ *      `+0x14c/+0xb0`；`ieee80211_mgmt_output` 用
+ *      `node[0] == *(u32*)(g_ic+16)` 选 mac 模式，并往 `node+0x13c/0x2fd`
+ *      写状态。端口 `s3_rc_rec()` 造的是 `node[0] = self` 的全零 0x3c8 记录
+ *      ⇒ 库读到垃圾 vif，`auth_construct` 走 0x1cc 那个"回调返回 0 +
+ *      out==-1"的分支直接返回 0（**不打 `m f auth` 日志**，所以此前
+ *      一直误判成 EB 池问题）⇒ `send_mgmt` 返回 1（真板 `[kick] auth=1`）。
+ *   2) vif = `*(u32*)(g_ic+16)`（`ieee80211_sta_new_state` 0x420506fb）。
+ *   3) 库自己的 node = `*(u32*)(vif+228)`（同函数 0x42050768）。
+ *
+ * 修复只做一件事：**把 RC 记录的 +0 改成 vif**（+4 已是目标 BSSID）。
+ * 只对"自指针"记录动手（`+0 == 自己` 或 0），库自己的 bss 记录不碰。
+ * 真板效果：`send_mgmt` 返回 0、`ic_tx_pkt` 计数 +1、`g_s3_txret=0`。
+ * 放 `.flash.text`：IRAM 零余量。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_auth_node_fix(void)
+{
+    extern unsigned char g_ic[];
+    extern int s3_ets_printf(const char *, ...);
+    u32 vif = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+    u32 st = 0u;
+    u32 nd = 0u;
+    u32 n0;
+
+    if (vif >= 0x3f000000u && vif < 0x40000000u) {
+        st = (u32)*(volatile unsigned char *)(void *)(vif + 152u);
+        nd = *(volatile u32 *)(void *)(vif + 228u);
+    }
+    if (nd < 0x3f000000u || nd >= 0x40000000u) {
+        nd = *(volatile u32 *)(void *)0x500003E4u;      /* 回调记的 node */
+    }
+    s3_ets_printf("[ac] v=%x s=%u n=%x\n", vif, st, nd);
+    if (nd < 0x3f000000u || nd >= 0x40000000u) { return; }
+    n0 = *(volatile u32 *)(void *)nd;
+    if (vif >= 0x3f000000u && vif < 0x40000000u && n0 != vif
+        && (n0 == nd || n0 == 0u)) {
+        *(volatile u32 *)(void *)nd = vif;
+    }
+    /* §3301 ★★★★★ **把 chm 的 home/current 强行对齐到 ch6（目标 AP 信道）。**
+     *
+     * 反汇编 `ieee80211_mgmt_output`(0x4202d88c)：
+     *     if (!chm_is_at_home_channel()) { eb 挂进 ic->0x1a8 延迟队列; return 0; }
+     *     return ic_tx_pkt(eb);
+     * 扫描结束时 `chm->current(+82)` 还停在扫描的最后一信道，而 home(+80)=6
+     * ⇒ 判定为假 ⇒ AUTH 帧被塞进延迟队列、`ic_tx_pkt` 一次都不调
+     * （真板 `[tx] tx=3` 不涨）。ROM 的这个判定只比较 +80 与 +82，
+     * 所以发之前把两者都写 6（与 S3_HOME_EARLY 的做法一致）。 */
+    {
+        u32 chm = *(volatile u32 *)(void *)0x3fcef850u;
+        if (chm >= 0x3f000000u && chm < 0x40000000u) {
+            *(volatile unsigned char *)(void *)(chm + 80u) = 6u;
+            *(volatile unsigned char *)(void *)(chm + 82u) = 6u;
+        }
+    }
+}
+#endif
 
 __attribute__((section(".flash.text"), noinline))
 int s3_fsm_kick_once(void)
@@ -4092,6 +4164,10 @@ int s3_fsm_kick_once(void)
                           (unsigned)*(volatile u32 *)(void *)(np + 8u));
         }
         s3_eb_unstick(1);          /* §3210 先回收 type-3 EB 配额并取证 */
+#ifdef S3_AUTH_LATE
+        /* §3300 **在发之前**把 RC 记录的 +0 修成库的 vif（见上面的函数）。 */
+        { extern void s3_auth_node_fix(void); s3_auth_node_fix(); }
+#endif
         ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);        /* §3203 这里在 scan-done 回调的深窗口里，`getmgtframe` 很可能返回 0
          * （真板 `[kick] auth=1`）⇒ **失败时保留 RTC 槽**，让
          * s3_wifi_associate 在 scan 返回后的浅上下文重试（见那里）。 */
@@ -4107,6 +4183,11 @@ int s3_fsm_kick_once(void)
                           (unsigned)g_s3_auth_frm[2], (unsigned)g_s3_auth_frm[3]);
         }
     }
+#ifdef S3_AUTH_LATE
+    /* §3300 兜底：扫码等待循环里 s3_rx_scan_mgmt 还会用 RTC 槽重发一次，
+     * 这里再修一遍，保证那一刻 node+0 已经是 vif。 */
+    { extern void s3_auth_node_fix(void); s3_auth_node_fix(); }
+#endif
     /* §3200（本轮验证判据 3）★ `*g_wifi_nvs` 是"全局被踩"的哨兵：
      * 它是库的 profile 指针，正确值必须落在 DRAM（0x3fcb…/0x3fcc…/0x3fcd…），
      * 一旦任务栈向下溢踩进 .bss，这里会出现 0xbaf… 这类**代码地址**
@@ -4664,6 +4745,23 @@ int s3_auth_push(void *bssid)
         u32 nd = (u32)(void *)((unsigned char *)bssid - 4);
         u32 vf = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
         if (vf != 0u && nd != 0u && *(volatile u32 *)(void *)nd != 0u) {
+            *(volatile u32 *)(void *)(vf + 228u) = nd;
+        }
+    }
+#endif
+#ifdef S3_AUTH_LATE
+    /* §3300 **node+0 必须是库的 vif**（`auth_construct` 读 node[0]->0x14c/0xb0，
+     * `mgmt_output` 读 node[0]==*(g_ic+16)）。只对"自指针"记录动手，
+     * 库自己的 bss 记录不碰；顺便把 node 绑到 vif+228（库 state=2 分支用它）。 */
+    {
+        u32 nd = (u32)(void *)((unsigned char *)bssid - 4);
+        u32 vf = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+        if (nd >= 0x3f000000u && nd < 0x40000000u
+            && vf >= 0x3f000000u && vf < 0x40000000u) {
+            u32 n0 = *(volatile u32 *)(void *)nd;
+            if (n0 != vf && (n0 == nd || n0 == 0u)) {
+                *(volatile u32 *)(void *)nd = vf;
+            }
             *(volatile u32 *)(void *)(vf + 228u) = nd;
         }
     }
