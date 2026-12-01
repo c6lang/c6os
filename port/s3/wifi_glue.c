@@ -878,6 +878,24 @@ void s3_rx_scan_mgmt(void)
     u32 n;
     /* [0] = 被调用次数（用来确认这条路径真的在跑）  [6] = 环基址 */
     g_rx_grab[0] = g_rx_grab[0] + 1u;
+    /* §3812 ★★★★★ **空口无 AP 时的 M2 链路自检（一次性）。**
+     *
+     * 目标 AP 从 ~20:50 起就收不到了（`[sd] num=0`、`[z]7` 里只有别的
+     * 随机 MAC 的信标）⇒ 没有 Msg1 就永远看不到 M2，无法判断
+     * "data 帧到底有没有进 MAC"。这里在 AUTH 真发出去之后
+     * （`g_s3_diag[5] >= 1`，此时 `*(vif+228)` 才可能就绪）伪造一条
+     * Msg1 并立刻 flush，把 M2 逼上 TX 链路；判据仍是 `[w2]rawtx` /
+     * `[dr]` / `[t3] fc=0108` / `[t5]`。跑完自检内部会清状态，
+     * 真 Msg1 来了照旧走 `supp_rx_msg1`。
+     * 用 `g_rx_grab[19]` 做一次性标志（该槽未被其它诊断占用）。 */
+    {
+        extern volatile u32 g_s3_diag[];
+        extern void c6_wpa_supp_selftest(void);
+        if (g_rx_grab[19] == 0u && g_s3_diag[5] >= 1u) {
+            g_rx_grab[19] = 1u;
+            c6_wpa_supp_selftest();
+        }
+    }
     /* §3204 ★★★★★ **在扫掠上下文补发 AUTH。**
      *
      * `s3_fsm_kick_once` 在 scan-done 回调里跑（窗口深，且扫描正占着 EB 池），
@@ -15806,8 +15824,16 @@ void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
     st4[3] = 0u;
     pr = hal_mac_tx_set_ppdu((void *)st4, 0u);
     hal_mac_txq_enable(ac);
+    /* §3810 ★★★★★ **数据帧（M2/M4）也要打 [t3]..[t5]。**
+     *
+     * 老门限 `g_s3_drain[1] > 3` 只对**前 3 次 lmacTxFrame** 放行，
+     * 而 M2 到达时计数早已超过 3 ⇒ 整个 capture 里没有一条 data 帧的
+     * `[t3]/[t4]/[t5]`，"M2 到底有没有上射频"无法判定。
+     * 数据帧由 `s3_tx_data_kick` 用 `st = 0xDA7A` 这个**不可能与 AC 状态
+     * 冲突**的哨兵值调用（AC 状态只可能是 0/3/4）⇒ 数据帧永远打印，
+     * 管理帧仍走原门限，日志量不变。 */
     { extern volatile u32 g_s3_drain[];
-      if (g_s3_drain[1] > 3u) { return; } }
+      if (g_s3_drain[1] > 3u && st != 0xDA7Au) { return; } }
     /* [t3] drain 侧：AC 状态 / eb->lmac / PLCP / 该 AC 的 TXQ 描述符
      * （pl0a/qva 是**编程前**的快照） */
     s3_ets_printf(s3_tf3,
@@ -15905,17 +15931,38 @@ void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
  * ========================================================================== */
 __attribute__((section(".flash.rodata"), used))
 static const char s3_tdf[] = "[w2]df n=%u r=%d\n";
+/* §3810 数据帧 TX 取证：不是所有数据帧都打印，只有 802.11 data（fc=0x0108）
+ * 才打 —— 一次握手只有 M2/M4 两帧，日志量可控；M2 是否上了射频靠
+ * `[t3]/[t4]/[t5]`（db=MAC 字节计数器增量、ev bit7=TxComplete、lf=重试位）
+ * 判定。 */
+S3_TFR static const char s3_tdnf[] =
+    "[d3] nf eb=%x lm=%x hi=%x ac=%u g=%x q0=%x/%x q1=%x/%x\n";
+S3_TFR static const char s3_tdd[] =
+    "[d3] tx eb=%x ac=%u ast=%u/%u rv=%d hd=%x tl=%x\n";
 
 __attribute__((section(".flash.text"), noinline))
 void s3_tx_data_kick(u32 eb)
 {
     extern void lmacTxFrame(void *eb2, int q);
+    extern int s3_ets_printf(const char *, ...);
     u32 lm, hi, ac, pTxRx, node, guard = 0u, found = 0u, inst;
+    u32 fc = 0u, ast0 = 0xFFu, ast1 = 0xFFu;
     volatile u32 *hd, *tl;
 
     if (eb < 0x3f000000u || eb >= 0x40000000u) { return; }
     lm = *(volatile u32 *)(void *)(eb + 44u);
     if (lm < 0x3f000000u || lm >= 0x40000000u) { return; }
+    /* 帧类型：eb→buf→frame，全部先验 RAM 范围（eb 可能已被库回收）。 */
+    {
+        u32 b0 = *(volatile u32 *)(void *)(eb + 4u);
+        if (b0 >= 0x3f000000u && b0 < 0x40000000u) {
+            u32 f0 = *(volatile u32 *)(void *)(b0 + 4u);
+            if (f0 >= 0x3f000000u && f0 < 0x40000000u) {
+                fc = (u32)*(volatile u8 *)(void *)(f0 + 0u)
+                   | ((u32)*(volatile u8 *)(void *)(f0 + 1u) << 8);
+            }
+        }
+    }
     /* AC 在 `lmac+16` 的 bits 20..23（与 s3_tx_frame_dump 的 [t2] 同源）。 */
     hi = *(volatile u32 *)(void *)(lm + 16u);
     ac = (hi >> 20) & 0xFu;
@@ -15945,23 +15992,56 @@ void s3_tx_data_kick(u32 eb)
             node = nx;
         }
     }
-    /* 没在队列里 ⇒ `ppTxPkt` 内部已走"真正提交"分支（desc+24 时间戳），
-     * 不要再发一次。 */
-    if (found == 0u) { return; }
+    /* §3810 **找不到就说明 `ppTxPkt` 没有把这一帧放进该 AC 队列。**
+     * 上一轮真板就是这种情况（`[t2] q=<旧帧>/<旧尾>` 而 eb 不在链上）：
+     * `ieee80211_output_process` 在 `config_is_cache_tx_buf_enabled()==1`
+     * 时会把 eb **拷贝成另一个 eb** 再提交，原 eb 当场被回收 ⇒ 我们拿旧
+     * eb 找队列必然找不到。打印全部 4 条 AC 的 head/tail 与队列门，钉死。 */
+    if (found == 0u) {
+        if (fc == 0x0108u) {
+            u32 h0 = *(volatile u32 *)(void *)(pTxRx + 0u * 48u + 32u);
+            u32 t0 = *(volatile u32 *)(void *)(pTxRx + 0u * 48u + 36u);
+            u32 h1 = *(volatile u32 *)(void *)(pTxRx + 1u * 48u + 32u);
+            u32 t1 = *(volatile u32 *)(void *)(pTxRx + 1u * 48u + 36u);
+            u32 g2 = 0u;
+            u32 w = *(volatile u32 *)(void *)0x3fcef93cu;
+            if (w >= 0x3f000000u && w < 0x40000000u) {
+                u32 w2 = *(volatile u32 *)(void *)w;
+                if (w2 >= 0x3f000000u && w2 < 0x40000000u) {
+                    g2 = (u32)*(volatile u8 *)(void *)(w2 + 49u);
+                }
+            }
+            s3_ets_printf(s3_tdnf, eb, lm, hi, ac, g2, h0, t0, h1, t1);
+        }
+        return;
+    }
     /* `lmacTxFrame` 只接受 AC 状态 0/3/4（其它值 → `j self` 自旋）；
-     * 与 AUTH/ASSOC 的处理一致，先清成 0。 */
+     * 与 AUTH/ASSOC 的处理一致，先清成 0。这里把清前/清后的状态都记下来。 */
     inst = *(volatile u32 *)(void *)0x3ff1ee58u;
     if (inst >= 0x3f000000u && inst < 0x40000000u) {
+        ast0 = (u32)*(volatile u8 *)(void *)(inst + ac * 40u + 18u);
         *(volatile u8 *)(void *)(inst + ac * 40u + 18u) = 0u;
     }
-    lmacTxFrame((void *)eb, (int)ac);
-    s3_tx_ppdu_kick(eb, ac, 0u);
+    {
+        int rv = 0;
+        lmacTxFrame((void *)eb, (int)ac);
+        /* lmacTxFrame 的 C 原型是 void；这里直接读 Xtensa ABI 的返回寄存器
+         * a2（仅作诊断，不参与判据）。 */
+        __asm__ volatile ("mov %0, a2" : "=r"(rv));
+        if (inst >= 0x3f000000u && inst < 0x40000000u) {
+            ast1 = (u32)*(volatile u8 *)(void *)(inst + ac * 40u + 18u);
+        }
+        if (fc == 0x0108u) {
+            s3_ets_printf(s3_tdd, eb, ac, ast0, ast1, rv, *hd, *tl);
+        }
+        s3_tx_ppdu_kick(eb, ac, 0xDA7Au);
+    }
 }
 
 __attribute__((section(".flash.text"), noinline))
 int s3_wifi_tx_cache_drain(void)
 {
-    extern int ieee80211_output_process(void);
+    extern int ieee80211_output_raw_process(int iface, void *eb);
     extern int s3_ets_printf(const char *, ...);
     u32 i, eb, n = 0u;
     int last = 0;
@@ -15969,7 +16049,35 @@ int s3_wifi_tx_cache_drain(void)
     for (i = 0u; i < 4u; i++) {
         eb = *(volatile u32 *)(void *)0x3fcd8288u;   /* s_tx_cacheq.head */
         if (eb < 0x3f000000u || eb >= 0x40000000u) { break; }
-        last = ieee80211_output_process();
+        /* §3810 ★★★★★ **自己从 cacheq 摘链，再直接调 raw 编程函数。**
+         *
+         * `ieee80211_output_process`(0x403820b8) 在
+         * `config_is_cache_tx_buf_enabled()` 为真时（本构建恒为 1）走
+         * 0x40382117 的缓存分支：它先 `ic_ebuf_alloc(帧指针,1,总长)` 复制出
+         * **另一个 eb**，`ieee80211_copy_eb_header` + 回收原 eb，之后
+         * 真正 `ppTxPkt` 的是那个新 eb。端口随后拿原 eb 去 AC 队列里摘链
+         * 必然找不到（真板 `[t2] q=<旧帧>/<旧尾>`、没有 data 的 [t3]）。
+         *
+         * 这里按 `ieee80211_output_process` 0x403820e5 的弹链语义自己摘，
+         * 然后调用它对 raw 帧实际使用的那个函数
+         * `ieee80211_output_raw_process(iface, eb)`(0x420319e0)：
+         * 它做完整的 raw 编程（DMA 描述符、lmac+4=7、时间戳、
+         * lmac+16 bit19、多播位、序号）最后 `ppTxPkt(eb, 1)` —— 用的就是
+         * **原 eb**，于是 s3_tx_data_kick 能在 AC 队列里摘到并
+         * `lmacTxFrame`+`hal_mac_tx_set_ppdu` 真正发射。 */
+        {
+            u32 nx = *(volatile u32 *)(void *)(eb + 40u);
+            u32 lm = *(volatile u32 *)(void *)(eb + 44u);
+            u32 hi = (lm >= 0x3f000000u && lm < 0x40000000u)
+                     ? *(volatile u32 *)(void *)(lm + 16u) : 0u;
+            int iface = (int)((hi >> 19) & 1u);
+
+            *(volatile u32 *)(void *)0x3fcd8288u = nx;
+            if (nx == 0u) {
+                *(volatile u32 *)(void *)0x3fcd828Cu = 0x3fcd8288u;
+            }
+            last = ieee80211_output_raw_process(iface, (void *)eb);
+        }
         n++;
         /* 诊断门限在 s3_tx_frame_dump 内部（前 4 帧），发送动作不受它限制。 */
         s3_tx_frame_dump(eb, last);

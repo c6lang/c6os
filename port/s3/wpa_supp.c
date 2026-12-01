@@ -97,6 +97,17 @@ static const u8 g_rsn_def[22] = {
     0x00u, 0x00u
 };
 
+/* §3812 `ieee80211_raw_frame_sanity_check` 的只读桩节点：
+ * 它只看 `*(vif+228)+4` 与帧 addr1 是否相同（见 0x42031b0e 反汇编）。
+ * AP 没回 auth response 时库的 `iv_bss` 仍是 0，这一层会返回 0x3004
+ * 把帧挡在门外；自检时临时塞这个桩，让判据回到"MAC 能不能发"本身。 */
+__attribute__((section(".flash.rodata")))
+static const u8 g_bss_stub[64] = {
+    0u, 0u, 0u, 0u,
+    0xdcu, 0xd8u, 0x7cu, 0x5au, 0x7au, 0x46u,
+    0u, 0u, 0u, 0u
+};
+
 __attribute__((section(".flash.rodata")))
 static const char g_prf_label[] = "Pairwise key expansion";
 
@@ -143,11 +154,15 @@ __attribute__((section(".flash.rodata")))
 static const char f_w2_18[] = "[w2]gtk rc=%d\n";
 __attribute__((section(".flash.rodata")))
 static const char f_w2_19[] = "[w2]done rc=%d\n";
-#ifdef S3_WPA_SELFTEST
+#if 1 /* §3812 自检常开（空口无 AP 时也能验证 M2 的 TX 链路） */
 __attribute__((section(".flash.rodata")))
 static const char f_w2_21[] = "[w2]st synthetic msg1\n";
 __attribute__((section(".flash.rodata")))
-static const char f_w2_22[] = "[w2]st done st=%u reset\n";
+static const char f_w2_22[] = "[w2]st done st=%u flush\n";
+__attribute__((section(".flash.rodata")))
+static const char f_w2_26[] = "[w2]st flushed\n";
+__attribute__((section(".flash.rodata")))
+static const char f_w2_27[] = "[w2]raw p228=%x stub=%u\n";
 #endif
 __attribute__((section(".flash.rodata")))
 static const char f_w2_20[] = "[w2]reg rc=%d t=%x b18=%x\n";
@@ -401,6 +416,8 @@ static int supp_raw_tx(u32 elen)
     extern int s3_wifi_tx_cache_drain(void);
     u8 *f = g_s.frm;
     u32 i;
+    u32 vif = 0u;          /* §3812 STA 口 vif（g_ic+16） */
+    u32 stubbed = 0u;      /* §3812 是否临时塞了 BSS 桩节点 */
     int rc;
 
     if (elen == 0u || (32u + elen) > (u32)sizeof g_s.frm) { return -1; }
@@ -424,7 +441,28 @@ static int supp_raw_tx(u32 elen)
      * 不动空闲链"回收器（原本只补 type 2/3，现已覆盖 0..4）。
      * 它必须紧贴在注入之前调用：中间的库调用可能把上限改回去。 */
     { extern void s3_eb_unstick(int do_print); s3_eb_unstick(0); }
-    rc = esp_wifi_80211_tx(0, f, (unsigned short)(32u + elen), 1u);
+    /* §3812 **稳态前置诊断 + 必要时补桩节点。**
+     * `ieee80211_raw_frame_sanity_check`（0x42031a10）在 STA 口要求
+     *   `*(vif+228) != 0 && memcmp(*(vif+228)+4, addr1, 6) == 0`
+     * （0x42031b0e/1b16 两条 memcmp）。AP 缺席时库的 `iv_bss` 可能还是 0
+     * ⇒ 返回 0x3004，帧根本没机会进 MAC。这里把现场值打出来；为 0 时
+     * 临时塞只读桩（+4 = 目标 BSSID），在抽完 cacheq 之后还原。 */
+    {
+        extern unsigned char g_ic[];
+        u32 p228 = 0u;
+        vif = *(volatile u32 *)(void *)(g_ic + 16u);
+        if (vif < 0x3f000000u || vif >= 0x40000000u) { vif = 0u; }
+        if (vif != 0u) {
+            p228 = *(volatile u32 *)(void *)(vif + 228u);
+            if (p228 == 0u) {
+                *(volatile u32 *)(void *)(vif + 228u) = (u32)(void *)g_bss_stub;
+                stubbed = 1u;
+                p228 = (u32)(void *)g_bss_stub;
+            }
+        }
+        s3_ets_printf(f_w2_27, p228, stubbed);
+        rc = esp_wifi_80211_tx(0, f, (unsigned short)(32u + elen), 1u);
+    }
     s3_ets_printf(f_w2_25,
                   (u32)f[0] | ((u32)f[1] << 8),
                   32u + elen, (u32)g_s.txseq, rc);
@@ -444,6 +482,10 @@ static int supp_raw_tx(u32 elen)
      * 由端口自己把 cacheq 抽干，并立即把 eb 交给 MAC。
      * 返回 >0 表示抽了几条；失败不影响 rc（帧已入队）。 */
     if (rc == 0) { (void)s3_wifi_tx_cache_drain(); }
+    /* §3812 库已处理完这条 eb（或被拒）：还原 iv_bss，不留假节点。 */
+    if (stubbed != 0u && vif != 0u) {
+        *(volatile u32 *)(void *)(vif + 228u) = 0u;
+    }
     return rc;
 }
 
@@ -896,7 +938,7 @@ void c6_wpa_supp_init(void);
  * 打开时它会在每次 connect 前伪造一条 Msg1 ⇒ 抓包里 `[w2]m1` 真假难辨，
  * 而本轮判据正是"真 Msg1 的 replay/ANonce 是否随 AP 递增"。
  * 关掉后 `[w2]m1` 出现就一定是空口上的真帧。 */
-#ifdef S3_WPA_SELFTEST
+#if 1 /* §3812 常开：AP 缺席时用它把 M2 的 TX 链路逼出来 */
 __attribute__((section(".flash.text"), noinline))
 static void supp_selftest(void)
 {
@@ -925,11 +967,24 @@ static void supp_selftest(void)
     (void)c6_wpa_sm_rx_eapol((u8 *)(void *)g_ap_mac, e,
                              EAPOL_HDR_LEN + EAPOL_KEY_FIXED);
     s3_ets_printf(f_w2_22, (u32)g_s.st);
+    /* §3812 **在清状态之前把 M2 真发出去**：此时 assoc 闸门没开
+     * （`s_w2_assoc_done == 0`），消息被 rx_msg1 挂成 pending，
+     * 这里直接 flush ⇒ 走 supp_send_msg2 → supp_raw_tx → 空口。
+     * 目的：AP 缺席时也能验证 "data eb 能不能进 MAC"。 */
+    if (g_s.st == 1u) { c6_wpa_supp_flush(); }
+    s3_ets_printf(f_w2_26);
     memset(&g_s, 0, sizeof g_s);
     g_s.rng = 0x9E3779B9u;
     memcpy(g_s.ap, g_ap_mac, 6);
 }
-#endif /* S3_WPA_SELFTEST */
+#endif
+
+/* §3812 导出给 wifi_glue.c 的扫描循环调用（一次性）。 */
+__attribute__((section(".flash.text"), noinline))
+void c6_wpa_supp_selftest(void)
+{
+    supp_selftest();
+}
 
 /* 注册只需一次：重复调用会把正在进行的握手状态清掉。
  * 计数器必须自己占一段 DRAM（.flash.text 不可写）—— 仍放 .extheap。
@@ -989,7 +1044,6 @@ void c6_wpa_supp_init(void)
      * PRF-512(PTK) + HMAC-SHA1(MIC)。
      * 失败也不致命：`supp_rx_msg1` 里仍会再试一次 `supp_make_pmk()`。 */
     supp_make_pmk();
-#ifdef S3_WPA_SELFTEST
-    supp_selftest();
-#endif
+    /* §3812 自检改由扫描循环在 AUTH 发出之后触发一次
+     * （那时 `*(vif+228)` 才可能就绪），这里不再调用。 */
 }
