@@ -18,7 +18,7 @@
 
 | 级别 | 含义 | 验收面 | 本文状态 |
 |---|---|---|---|
-| **T0 现状** | busybox 的 `sh`/`ls`/`cat`/`uname` 等少数命令能跑 | 现有 `check-linuxabi-l1..l8`、`check-alpine` | ✅ 已达成 |
+| **T0 现状** | busybox 的 `sh`/`ls`/`cat`/`uname` 等少数命令能跑 | `make check-linuxabi`（L1）+ `check-linuxabi-l2..l8`、`check-alpine` | ✅ 已达成 |
 | **T1 POSIX 功能正确** | libc 语义、文件语义、进程/信号/线程、阻塞/超时、错误码都按 POSIX 走 | musl `libc-test` 的 functional 子集（明确豁免项要写进清单） | 本文 M13–M16 |
 | **T2 Alpine base 全 applet** | Alpine 官方 minirootfs 里 busybox 的每个 applet 都能正确工作（含错误路径） | busybox applet 矩阵 + Alpine 基础包冒烟 | 本文 M15–M19 |
 | **T3 常见软件包** | 依赖 pty/网络/多线程的常见程序（`wget`、`dropbear`/`ssh`、`vim`、`python3` 等）能跑 | 固定版本的软件包冒烟清单 | 本文 M17–M18，逐包推进 |

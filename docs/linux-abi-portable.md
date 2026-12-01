@@ -18,10 +18,10 @@ x86-64 的是**四类"字节级契约"**，它们散落在 `linux/` 里，和语
 
 | # | 绑死的东西 | 位置（现状） | 换架构会怎样 |
 |---|---|---|---|
-| 1 | **用户寄存器帧**：15 个通用寄存器按 x86 压栈序命名 | `include/c6os/linux_abi.h:204-221`（`LxRegs`）、`include/c6os/linux_proc.h:37-42`（`LxFrame`） | `r->rax` / `r->rip` 全文件直接摸字段，RISC-V 上无处对应 |
-| 2 | **系统调用号表**：x86-64 编号 | `include/c6os/linux_abi.h:30-190` 的 `LX_SYS_*` | RISC-V 用 asm-generic 编号，几乎全不同（`read` 0→63、`openat` 257→56、`mmap` 9→222…） |
-| 3 | **ABI 数据结构布局**：`stat` 144B、`rt_sigframe` 1280B、greGs 偏移、auxv 平台串 | `linux/fs.c:607-633`、`linux/sig.c:11-46`、`linux/elf64.c:315` | RISC-V 用 asm-generic `stat`(128B)、自己的 `sigcontext`；写错就是 libc 静默错乱 |
-| 4 | **地址空间布局常量**：47-bit 低半核 | `include/c6os/config.h:53-75` | Sv39 上限 `0x7FFFFFFFFF`，`STACK_TOP=0x7fffffffe000` 与 `MMAP_BASE=0x7ff000000000` **全部越界** |
+| 1 | **用户寄存器帧**：15 个通用寄存器按 x86 压栈序命名 | `include/c6os/linux_abi.h:408-424`（`LxRegs`）、`include/c6os/linux_proc.h:105-108`（`LxFrame`） | `r->rax` / `r->rip` 全文件直接摸字段，RISC-V 上无处对应 |
+| 2 | **系统调用号表**：x86-64 编号 | `include/c6os/linux_abi.h:30-340` 的 `LX_SYS_*` | RISC-V 用 asm-generic 编号，几乎全不同（`read` 0→63、`openat` 257→56、`mmap` 9→222…） |
+| 3 | **ABI 数据结构布局**：`stat` 144B、`rt_sigframe` 1280B、gregs 偏移、auxv 平台串 | `linux/fs.c:1190-1216`、`linux/sig.c:35-46`、`linux/elf64.c:373` | RISC-V 用 asm-generic `stat`(128B)、自己的 `sigcontext`；写错就是 libc 静默错乱 |
+| 4 | **地址空间布局常量**：47-bit 低半核 | `include/c6os/config.h:83-95` | Sv39 上限 `0x7FFFFFFFFF`，`STACK_TOP=0x7fffffffe000` 与 `MMAP_BASE=0x7ff000000000` **全部越界** |
 
 外加两个"架构能力"层面的隐含假设：**内核也在页表里**（x86 的 CR3 对 ring0 生效，
 所以内核必须被映射）和**指令缓存与数据一致**（x86 免费；C906 非一致，装载完 ELF
@@ -95,8 +95,8 @@ typedef struct lx_frame { u8 b[LX_FRAME_MAX]; } lx_frame;
 
 核心对帧只有 4 种操作：`lx_frame_zero()`、`lx_frame_copy()`、`abi->*()` 访问器、
 `port_user_return(&f)`。**禁止**把 `lx_frame*` 强转成任何结构体指针（脚本门禁查这个）。
-现有代码里所有 `r->rax` / `*(u64 *)r + 17` 这种写法（`linux/proc.c:250,500,538`、
-`linux/sig.c:377,415`）全部消失。
+现有代码里所有 `r->rax` / `*(u64 *)r + 17` 这种写法（`linux/sig.c:578-580` 的
+帧强转、以及 `linux/` 全文的 `r->rax`）全部消失。
 
 ---
 
@@ -200,31 +200,32 @@ void lx_syscall(lx_frame *f)
 
 | 现状 | 目标 | 说明 |
 |---|---|---|
-| `include/c6os/linux_abi.h:204-221` `LxRegs` | `port/x86_64/frame.h` | 布局归架架；名字保留，只是搬家 |
-| `include/c6os/linux_proc.h:37-42` `LxFrame` | `lx/lx_frame.h` 的 `lx_frame` | 壳 + `frame_size`，内容不透明 |
-| `include/c6os/linux_abi.h:30-190` `LX_SYS_*` | `abi/x86_64-linux/sysent.c` | 编译期常量变表项；`LX_SYS_*` 只留给 abi 目录内部 |
+| `include/c6os/linux_abi.h:408-424` `LxRegs` | `port/x86_64/frame.h` | 布局归架构；名字保留，只是搬家 |
+| `include/c6os/linux_proc.h:105-108` `LxFrame` | `lx/lx_frame.h` 的 `lx_frame` | 壳 + `frame_size`，内容不透明 |
+| `include/c6os/linux_abi.h:30-340` `LX_SYS_*` | `abi/x86_64-linux/sysent.c` | 编译期常量变表项；`LX_SYS_*` 只留给 abi 目录内部 |
 | `linux/sys.c` 的 `switch (r->rax)` | `abi/*/sysent.c` 号表 + `lx/sys.c` 查表 | 语义函数按 `(t, a[6])` 签名改写；`goto` 式 fallthrough 消失 |
-| `linux/fs.c:607` `fill_stat` 144B | `abi/x86_64-linux/layout.c` | `lx/` 只产 `struct lx_stat`（中性） |
-| `linux/sig.c:11-46` 帧偏移宏 | `abi/x86_64-linux/sigframe.c` | `lx/sig.c` 只决定"投哪个信号、掩哪些位、栈放哪" |
-| `linux/elf64.c:315` `"x86_64"` | `abi/*/auxv.c` | 同时补 `AT_HWCAP`（rv64: `COMPRESSED/ FP/ D`） |
-| `linux/elf64.c:120,153` 缺 `e_machine` 校验 | `abi->elf_machine` 校验 | **现在不查**：把 x86 二进制丢给 rv64 会静默跑飞。顺手修 |
-| `linux/proc.c:62-65` `x86_resume_user` | `port_user_return(&f)` | 恢复用户态是 port 的事 |
-| `linux/proc.c:250` `irq_frame`（20 qword） | `lx_frame.kind` + `abi->pc/sp` | 帧种类由 abi 解释，核心不再有 x86 帧长度假设 |
-| `linux/proc.c:500` 伪造 `&x86_resume_user` | `port_user_enter(as,&f)` | 换架构只剩这一处 asm |
+| `linux/fs.c:1190` `fill_stat` 144B | `abi/x86_64-linux/layout.c` | `lx/` 只产 `struct lx_stat`（中性） |
+| `linux/sig.c:35-46` 帧偏移宏 | `abi/x86_64-linux/sigframe.c` | `lx/sig.c` 只决定"投哪个信号、掩哪些位、栈放哪" |
+| `linux/elf64.c:373` `"x86_64"` | `abi/*/auxv.c` | 同时补 `AT_HWCAP`（rv64: `COMPRESSED/ FP/ D`） |
+| `linux/elf64.c` 无 `e_machine` 校验 | `abi->elf_machine` 校验 | **现在不查**：把 x86 二进制丢给 rv64 会静默跑飞。顺手修 |
+| `linux/proc.c:105,1878` `x86_resume_user` | `port_user_return(&f)` | 恢复用户态是 port 的事 |
+| `linux/proc.c:587,620,1314` `irq_frame`（20 qword） | `lx_frame.kind` + `abi->pc/sp` | 帧种类由 abi 解释，核心不再有 x86 帧长度假设 |
+| `linux/proc.c:1878` 伪造 `&x86_resume_user` | `port_user_enter(as,&f)` | 换架构只剩这一处 asm |
 | `port/x86_64/linux.c` GDT/TSS/LSTAR/FS_BASE | 原样保留在 port | 它们本来就是 port 的活 |
-| `include/c6os/config.h:53-75` 布局常量 | `abi/*/layout.c` 常量 | `config.h` 只留上限（`LX_MAX_PROC` 等） |
-| `include/c6os/port.h` 里 `port_ata_read/write`、`port_net_*` | `dev/` 的 `os_blkdev` / `os_netdev` | 见 §6；架构头里不该出现 IDE/网卡 |
+| `include/c6os/config.h:83-95` 布局常量 | `abi/*/layout.c` 常量 | `config.h` 只留上限（`LX_MAX_PROC` 等） |
+| `include/c6os/port.h` 里 `port_ata_read/write`、`port_net_*` | `dev/` 的 `osal_blkdev` / `osal_netdev` | 见 §6；架构头里不该出现 IDE/网卡 |
 
 改造顺序（每步都能编、都能验收）：
 
 1. **A1-a** 建 `lx/` 与 `abi/x86_64-linux/` 骨架，搬 `LxRegs`/`LxFrame`，把帧访问器抽出来。
-   `linux/*.c` 保留文件名做转发的薄壳，一次只动一个文件。验收：`check-linuxabi-l1` 绿。
+   `linux/*.c` 保留文件名做转发的薄壳，一次只动一个文件。验收：`make check-linuxabi`（L1）绿。
 2. **A1-b** 号表化：`lx/sys.c` 从 `switch` 变查表。验收：`-l2..-l8` 绿。
 3. **A1-c** 布局外移：`stat`/`sigframe`/`auxv`/布局常量。验收：`check-linuxabi-m9`、`-l6`、`check-alpine` 绿。
 4. **A1-d** 入口外移：`port_user_enter/return`。验收：`-l5`、`-l7`、`-l8` 绿（`-l8` 是最能证明帧没写坏的）。
 5. **A1-e** 删掉转发壳，`linux/` 目录消失。验收：全量 + 二进制体积对比（§5.3）。
 
-> A1 全程**不改任何语义**。判断标准只有一条：`check-linuxabi-l1..l8` + `-m13` + `check-alpine` 的输出与改动前逐字一致。
+> A1 全程**不改任何语义**。判断标准只有一条：`make check-linuxabi`（L1）+
+> `check-linuxabi-l2..l8` + `-m13` + `check-alpine` 的输出与改动前逐字一致。
 
 ---
 
@@ -289,7 +290,7 @@ void port_dma_sync(u64 pa, u64 len, u32 dir);/* x86: {}；C906: th.dcache.cipa +
 
 | 编号 | 内容 | 验收（可复现命令 + 期望输出） |
 |---|---|---|
-| **A1** | `lx/` + `abi/x86_64-linux/` 拆分，x86 行为零变化 | `make check-linuxabi-l1..l8`、`check-linuxabi-m13`、`check-alpine` 输出与改动前逐字一致；`make check-all` 绿 |
+| **A1** | `lx/` + `abi/x86_64-linux/` 拆分，x86 行为零变化 | `make check-linuxabi`（L1）+ `check-linuxabi-l2..l8`、`check-linuxabi-m13`、`check-alpine` 输出与改动前逐字一致；`make check-all` 绿 |
 | **A2** | `port/rv64virt` + `abi/rv64-linux`（qemu `-M virt`），静态 ELF | `make check-abi-rv64-l2` → `PASS: rv64-abi L2（未修改的 riscv64 静态 ELF 在 U 态跑通）` |
 | **A3** | 动态链接 + 信号 + 线程 + 抢占 | `check-abi-rv64-l4/l5/l6/l7/l8` 五条，输出对齐 x86 侧的验收串 |
 | **A4** | FP 扩展状态（`copy_ext`）与 `mstatus.FS` 管理 | 浮点密集的 4 线程 + 信号嵌套用例计数正确（x86 侧无此用例，新增 `tests/linux/fpthr.c`） |
