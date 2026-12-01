@@ -12,9 +12,12 @@
  *      certificate chain and says so on stderr
  *      ("note: TLS certificate validation not implemented"); that expected
  *      note is captured and asserted, never hidden;
- *   c) (when the guest's libc resolver path works) a DoH-resolved name
- *      (`wget.wasm.test` -> 127.0.0.1 via the local DoH endpoint) proves
- *      DNS-over-HTTPS + TCP relay + internal TLS together;
+ *   c) a DoH-resolved hostname is REQUIRED and proves the whole hostname path
+ *      together: getaddrinfo() -> musl resolver -> guest UDP:53 -> DoH JSON ->
+ *      TCP relay -> SNI `wget.wasm.test` -> internal TLS in the guest.  The
+ *      local DoH endpoint must have been queried for exactly this name (at
+ *      least one A record) and the HTTPS server must have received
+ *      `servername === wget.wasm.test`; any failure here fails the check;
  *   d) `wget` on a refused relay fails visibly instead of hanging (the guest
  *      gets a clean error and the shell prompt returns).
  *
@@ -24,7 +27,7 @@
  * Everything is local: the site, the relay, the HTTP/HTTPS targets and the
  * DoH endpoint are started by this script.  No public relay/resolver is used.
  *
- * Success ends with exactly:  PASS: wasm-alpine browser wget http+https
+ * Success ends with exactly:  PASS: wasm-alpine browser wget http+https+dns
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -881,37 +884,52 @@ async function main() {
 			'the note was captured above)');
 
 		/* ---- (c) DoH-resolved name: DNS + relay + internal TLS --------- */
-		try {
-			const dnsResult = await runWget(
-				cdp,
-				'wget -T 20 -q -O - https://' + NS_NAME + ':' + httpsTarget.port + DNS_PATH,
-				DNS_BODY,
-				'wget https body ' + DNS_BODY + ' for the DoH-resolved name'
-			);
-			if (!doh.state.queries.some((query) => query.name === NS_NAME)) {
-				throw new Error('the local DoH endpoint was never queried for ' + NS_NAME +
-					': ' + JSON.stringify(doh.state.queries));
-			}
-			if (!httpsTarget.state.requests.some((entry) =>
-				entry.url === DNS_PATH && entry.servername === NS_NAME)) {
-				throw new Error('the HTTPS server did not receive SNI ' + NS_NAME +
-					': ' + JSON.stringify(httpsTarget.state.requests));
-			}
-			for (const line of linesOf(freshText(dnsResult.value, dnsResult.mark))
-				.filter((line) => line.includes(DNS_BODY) || TLS_NOTE_RE.test(line))
-				.slice(-4)) {
-				log('guest wget dns: ' + JSON.stringify(stripPromptPrefix(line)));
-			}
-			log('DoH endpoint saw: ' + JSON.stringify(doh.state.queries));
-			log('assertion: DoH name resolution + relay TCP + internal TLS all worked');
-		} catch (error) {
-			/* The required HTTP/HTTPS paths above are already proven.  The
-			 * libc-resolver path is reported honestly as a limitation instead
-			 * of being faked or silently dropped. */
-			log('LIMIT: DoH-resolved wget name did not complete: ' +
-				((error && error.message) || error));
-			log('LIMIT: this does not affect the required IP HTTP/HTTPS wget checks');
+		const dnsQueriesBefore = doh.state.queries.length;
+		const dnsResult = await runWget(
+			cdp,
+			'wget -T 20 -q -O - https://' + NS_NAME + ':' + httpsTarget.port + DNS_PATH,
+			DNS_BODY,
+			'wget https body ' + DNS_BODY + ' for the DoH-resolved name'
+		);
+		const dnsFresh = freshText(dnsResult.value, dnsResult.mark);
+		for (const line of linesOf(dnsFresh)
+			.filter((line) => line.includes(DNS_BODY) || TLS_NOTE_RE.test(line))
+			.slice(-4)) {
+			log('guest wget dns: ' + JSON.stringify(stripPromptPrefix(line)));
 		}
+		const dnsQueries = doh.state.queries.slice(dnsQueriesBefore);
+		log('DoH endpoint saw: ' + JSON.stringify(dnsQueries));
+		if (!dnsQueries.some((query) => query.name === NS_NAME && query.type === 'A')) {
+			throw new Error('the local DoH endpoint was not queried for an A record of ' +
+				NS_NAME + ' (all queries: ' + JSON.stringify(doh.state.queries) + ')');
+		}
+		const foreignQueries = dnsQueries.filter((query) => query.name !== NS_NAME);
+		if (foreignQueries.length) {
+			throw new Error('the local DoH endpoint was queried for names other than ' +
+				NS_NAME + ' while resolving it: ' + JSON.stringify(foreignQueries));
+		}
+		const dnsRequest = httpsTarget.state.requests.find((entry) => entry.url === DNS_PATH);
+		if (!dnsRequest || dnsRequest.servername !== NS_NAME) {
+			throw new Error('the HTTPS server did not receive SNI ' + NS_NAME + ' for ' +
+				DNS_PATH + ': ' + JSON.stringify(httpsTarget.state.requests));
+		}
+		if (!dnsRequest.encrypted) {
+			throw new Error('the hostname request for ' + DNS_PATH +
+				' did not arrive over TLS: ' + JSON.stringify(dnsRequest));
+		}
+		if (!findLine(dnsFresh, new RegExp(DNS_BODY)).length) {
+			throw new Error('the guest did not print the body ' + DNS_BODY +
+				' for the DoH-resolved name; tail:\n' +
+				truncate(linesOf(dnsFresh).slice(-20).join('\n'), 2500));
+		}
+		if (!findLine(dnsFresh, TLS_NOTE_RE).length) {
+			throw new Error('BusyBox did not print the internal-TLS note for the ' +
+				'DoH-resolved name; tail:\n' +
+				truncate(linesOf(dnsFresh).slice(-20).join('\n'), 2500));
+		}
+		log('https request: ' + JSON.stringify(dnsRequest));
+		log('assertion: getaddrinfo -> musl resolver -> UDP:53 -> DoH -> relay TCP -> ' +
+			'SNI ' + NS_NAME + ' -> internal TLS in the guest');
 
 		/* ---- (d) refused relay: visible failure, no hang --------------- */
 		const deadPort = await closedPort();
@@ -952,7 +970,7 @@ async function main() {
 			(Date.now() - startedFail) + 'ms and the prompt returned (no hang)');
 
 		clearTimeout(watchdog);
-		console.log('PASS: wasm-alpine browser wget http+https');
+		console.log('PASS: wasm-alpine browser wget http+https+dns');
 	} catch (error) {
 		const lastProbe = cdp ? await probe(cdp).catch(() => null) : null;
 		await dumpDiagnostics(lastProbe);

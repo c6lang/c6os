@@ -278,7 +278,12 @@ const NET_IO_TIMEOUT_MS = 60000;
 const NET_CONNECT_TIMEOUT_MS = 15000;
 const NET_POLL_SLICE_MS = 500;
 const SOCK_NONBLOCK = 0o4000;
-const SOCK_CLOEXEC = 0o20000000;
+/* musl's <sys/socket.h> for wasm32: SOCK_CLOEXEC 02000000 (same value as
+ * O_CLOEXEC, vfs.mjs's openFlags.CLOEXEC).  One extra zero here made every
+ * socket(SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK) fail with ESOCKTNOSUPPORT,
+ * which is exactly what musl's own resolver does -- nslookup worked (plain
+ * SOCK_DGRAM) while getaddrinfo() failed with EAI_SYSTEM/"bad address". */
+const SOCK_CLOEXEC = 0o2000000;
 /* sockaddr_in on musl wasm32: family@0 u16, port@2 BE u16, addr@4 BE u32. */
 const SOCKADDR_IN_SIZE = 16;
 const IN_ADDR_ANY = 0x00000000;

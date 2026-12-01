@@ -123,6 +123,8 @@ Guest 的 AF_INET 客户端能力来自 `linux-host.mjs` 的 `options.net` 注�
   字节；relay 只看到目标 host/port/字节数，不做 TLS 终止；
 - DNS：guest `/etc/resolv.conf` 是 `nameserver 127.0.0.1`，net-worker 拦截
   UDP:53 并用 DoH JSON 解析（默认 Cloudflare，`?doh=` 可覆盖或置空禁用）；
+  已真实验收的**主机名**链路是 `getaddrinfo()` → musl resolver → guest 虚拟
+  UDP:53 → DoH → relay TCP → guest 内 TLS（SNI 为查询的域名）；
 - 只有客户端：没有 `listen/accept`，guest 不能当服务端；
 - 页面不内置 token/secret；relay 通过 `?relay=ws(s)://...` 或 localStorage
   配置，未配置时网络显式失败。
@@ -149,13 +151,15 @@ TLS 的随机数来自 `/dev/urandom`：VFS 的 `DEVICE_NODES` 把 `/dev/urandom
 ```sh
 node tools/wasm-linux/check-devrandom.mjs                    # /dev/urandom + /dev/null
 node tools/wasm-alpine-pages/browser/check-browser-net.mjs   # nc + DoH + 无 relay 失败
-node tools/wasm-alpine-pages/browser/check-browser-wget.mjs  # wget HTTP + HTTPS + TLS note
+node tools/wasm-alpine-pages/browser/check-browser-wget.mjs  # wget HTTP + HTTPS + DoH 主机名 + TLS note
 ```
 
 `check-browser-wget.mjs` 起本地 relay、HTTP server、自签 HTTPS server
 （证书测试时用 openssl 生成，不入库）和 DoH endpoint，断言 server 真的收到
 请求、guest 打印真实 body、HTTPS 完成真实握手，并保留 TLS 不校验证书的
-note；末行 `PASS: wasm-alpine browser wget http+https`。
+note。DoH 主机名（`wget.wasm.test`）是**必需**断言：DoH 端点必须被查询该
+名字（至少一条 A 记录），HTTPS 请求必须带 `servername === wget.wasm.test`，
+任何失败都直接失败；末行 `PASS: wasm-alpine browser wget http+https+dns`。
 
 ## 复现
 
@@ -358,7 +362,7 @@ bump `ASSET_VERSION`，仅文档变更不需要。
 | `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、全屏程序原样按键、SAB 输入/输出/缩放桥、`window.__ALPINE`；`ASSET_VERSION` 给页面/Worker/tty-layout 的 URL 加同版本查询串；`help` 列出 46 applet + apk + 本地仓库 + `wget` 网络边界 |
 | `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 46-applet help + `ls /` 根目录 + `cd /home`/`pwd` + `ps`/`top -b -n 1` + 交互 `top`+`q`/`Ctrl+C` + `cat` 被真实 SIGINT 终止/`$?=130`/ps 无残留 + 空提示符 Ctrl+C 不杀 shell + `free` 实时 `/proc` + apk add/hello/info/del + EOF） |
 | `check-browser-net.mjs` | 本地 relay + DoH + TCP target：`nslookup` 走 DoH、`nc` 走 relay 打到真实 HTTP 请求行、refused relay 可见失败且提示符返回 |
-| `check-browser-wget.mjs` | 本地 relay + HTTP + 自签 HTTPS + DoH：`wget -O-` 取回真实 HTTP body、guest 内 TLS 握手并取回 HTTPS body、保留 TLS 不校验证书的 note、refused relay 可见失败；末行 `PASS: wasm-alpine browser wget http+https` |
+| `check-browser-wget.mjs` | 本地 relay + HTTP + 自签 HTTPS + DoH：`wget -O-` 取回真实 HTTP body、guest 内 TLS 握手并取回 HTTPS body、保留 TLS 不校验证书的 note、DoH 主机名的 getaddrinfo/DoH/SNI 全链路（必需）、refused relay 可见失败；末行 `PASS: wasm-alpine browser wget http+https+dns` |
 | `crypto/child_process/url/buffer/events/stream` shim | 浏览器没有的 Node 内置模块（`globals-install`/`inject-*` 同 spike） |
 
 依赖 `esbuild`/`memfs`/`path-browserify`/`buffer` 只装在

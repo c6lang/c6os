@@ -20,6 +20,13 @@
     没有内建解析器，也没有伪造答案。
 - 浏览器页面已能真实工作：`nslookup` 走 DoH，`nc` 走 relay，
   `wget -O- http(s)://...` 由 BusyBox 自己完成 TCP/HTTP/TLS。
+- 浏览器里的**主机名**路径也已真实验收（不再有 limitation）：
+  `getaddrinfo("wget.wasm.test")` → musl resolver → guest 虚拟 UDP:53 →
+  net-worker DoH → relay TCP → guest 内 TLS，HTTPS server 收到 SNI
+  `wget.wasm.test`。此前 `getaddrinfo` 失败的根因是宿主 `SOCK_CLOEXEC`
+  常量多写了一个 0（musl wasm32 是 `02000000`，不是 `0o20000000`）；
+  `nslookup` 用普通 `SOCK_DGRAM`，正好掩盖了这个错误，而 resolver 用
+  `SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK` 才会暴露。
 - BusyBox 1.38 已编译 `wget` + 内部 TLS（`CONFIG_FEATURE_WGET_HTTPS` →
   `CONFIG_TLS`），镜像有 `/bin/wget`。内部 TLS **不校验证书链**，这是明确写出的
   安全边界，不是“安全 TLS 客户端”。
@@ -71,6 +78,14 @@ close(fd)
 - Guest `/etc/resolv.conf` 写 `nameserver 127.0.0.1`；
 - 浏览器 ✅：net-worker 拦截 UDP:53，用 DoH JSON（默认 Cloudflare，可
   `?doh=` 覆盖或置空禁用）解析，按 DNS wire 返回 A/AAAA；不伪造未解析的名字。
+- 浏览器 ✅ 主机名链路（必需验收，不是 limitation）：`getaddrinfo()` →
+  musl resolver → guest 虚拟 UDP:53 → net-worker DoH → relay TCP → guest 内
+  TLS，HTTPS server 收到的 SNI 就是被解析的域名。checker 断言 DoH 端点确实
+  被查询该名字（至少一条 A 查询）、HTTPS 请求的 `servername` 等于该名字。
+  此前的失败根因是宿主 `SOCK_CLOEXEC` 常量写错（`0o20000000`，musl wasm32
+  实际是 `02000000`），resolver 的 `SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK`
+  因此被当成非 DGRAM 而返回 `ESOCKTNOSUPPORT`；`nslookup` 用普通
+  `SOCK_DGRAM`，把这个错误掩盖了。宿主已修正并加注释。
 - Node ❌：没有内建解析器；只有调用方注入 `options.net` 才会应答 UDP:53。
   任何文档/注释都不得声称 Node 宿主“自带 resolver”。
 - 解析失败返回真实 NXDOMAIN/SERVFAIL；不把失败伪装成 0.0.0.0。
@@ -96,8 +111,12 @@ close(fd)
 - `CONFIG_SHOW_USAGE` 只影响 `--help` 是否有 usage 文本；BusyBox 1.38 的
   `wget` 帮助不会列出 `http://`/`https://`，协议能力用运行时行为验收。
 - 验收顺序：`http://127.0.0.1`（relay + 明文）→ `https://127.0.0.1`
-  （guest 内 TLS，本地自签证书，测试时用 openssl 生成、不入库）→ 可选
-  DoH 域名 + SNI。若内部 TLS 握手失败，如实报告，不伪造 HTML。
+  （guest 内 TLS，本地自签证书，测试时用 openssl 生成、不入库）→
+  `https://wget.wasm.test`（DoH 解析 + SNI + guest 内 TLS）。三项都是必需
+  断言；若内部 TLS 握手失败，如实报告，不伪造 HTML。
+- DoH 主机名的成功线：`getaddrinfo` → musl resolver → guest 虚拟 UDP:53 →
+  DoH → relay TCP → guest 内 TLS；checker 同时验证 DoH 端点被查询该名字
+  （A 记录）和 HTTPS server 收到 SNI。仍**不**声称证书校验。
 
 ### 2.4 Relay 配置
 
@@ -129,9 +148,13 @@ close(fd)
 - Alpine 页启动嵌套 net-worker，relay 可配置；
 - headless + 本地 relay + 本地 HTTP server：guest `wget` 返回真实 body；
 - 本地 HTTPS server（自签证书）：guest 内部 TLS 完成真实握手并返回 body；
-- DoH 解析域名；relay 断开/无配置时 `wget`/`nc` 明确报错，不静默挂起。
+- DoH 主机名是**必需**断言：`getaddrinfo` → musl resolver → 虚拟 UDP:53 →
+  DoH → relay TCP → 内部 TLS 全链路；DoH 端点被查询该名字（A 记录）、HTTPS
+  server 收到 SNI；失败即失败，不再降级成 LIMIT；
+- relay 断开/无配置时 `wget`/`nc` 明确报错，不静默挂起。
 - checker：`check-browser-net.mjs`（nc + nslookup + 无 relay 失败）、
-  `check-browser-wget.mjs`（wget HTTP + HTTPS + TLS note + 无 relay 失败）。
+  `check-browser-wget.mjs`（wget HTTP + HTTPS + DoH 主机名 + TLS note +
+  无 relay 失败）。
 
 ### N4（GitHub Pages 线上）— 待部署验收
 
@@ -159,6 +182,10 @@ close(fd)
    Worker 里异步完成；所有等待都要有超时/断开处理，不能永久卡死。
 4. **DNS 差异**：DoH 只解析 A/AAAA；CNAME/搜索域/其他记录类型要明确边界。
    guest 的 musl resolver 路径（`getaddrinfo`）与 BusyBox 自带 resolver
-   （`nslookup`）不是同一条链路，前者可能受 `recvmsg` 缺失限制。
+   （`nslookup`）不是同一条链路，但两条都已真实验收。`getaddrinfo` 曾经的
+   失败根因是宿主 `SOCK_CLOEXEC` 常量写错（多一个 0），使 resolver 的
+   `SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK` 被误判为非 DGRAM；`nslookup` 用
+   普通 `SOCK_DGRAM`，所以掩盖了它。宿主已修正，并用 DoH 主机名 checker
+   把这条链路固定成必需断言。
 5. **CORS/混合内容**：HTTPS 页面只能连 `wss://` relay；DoH 端点必须 CORS 友好。
 6. **包管理器期望**：网络打通不等于能装官方 Alpine 包；页面必须继续写明。

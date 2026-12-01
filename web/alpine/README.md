@@ -88,7 +88,8 @@ HTTPS，见下文“网络（仅客户端）”）。`busybox --list`（或
 - TCP client 经 WebSocket relay 转发原始字节（relay 只看到 host/port/字节数，
   不做 TLS 终止）；guest 没有 `listen/accept`，不能当服务端；
 - DNS：`/etc/resolv.conf` 指向 `127.0.0.1`，net-worker 拦截 UDP:53 并用 DoH
-  JSON 解析（`?doh=` 可覆盖或置空）；
+  JSON 解析（`?doh=` 可覆盖或置空）；主机名路径已真实验收：`getaddrinfo` →
+  musl resolver → guest 虚拟 UDP:53 → DoH → relay TCP → guest 内 TLS；
 - relay 通过 `?relay=ws(s)://...` 或 localStorage 配置，不内置 token/secret；
   没有 relay 时网络显式失败，不会静默挂起；
 - `wget -O- http://...` 是明文；`wget -O- https://...` 的 TLS 在 guest 内由
@@ -164,7 +165,7 @@ node tools/wasm-alpine-pages/browser/install-web.mjs
 #    apk add/hello/info/del + EOF rc=0
 node tools/wasm-alpine-pages/browser/check-browser-tty.mjs
 
-# 5) 网络验收：nc + DoH + wget HTTP/HTTPS（全部本地 server）
+# 5) 网络验收：nc + DoH + wget HTTP/HTTPS/DoH 主机名（全部本地 server）
 node tools/wasm-alpine-pages/browser/check-browser-net.mjs
 node tools/wasm-alpine-pages/browser/check-browser-wget.mjs
 ```
@@ -172,7 +173,8 @@ node tools/wasm-alpine-pages/browser/check-browser-wget.mjs
 `check-image.mjs` 末行是 `PASS: wasm-linux Alpine image`；
 `check-browser-tty.mjs` 末行是 `PASS: wasm-alpine 46-applet apk userland`；
 `check-browser-wget.mjs` 末行是
-`PASS: wasm-alpine browser wget http+https`。
+`PASS: wasm-alpine browser wget http+https+dns`（HTTP、HTTPS 和 DoH 主机名
+都是必需断言）。
 脚本会打印完整终端屏幕尾部（包含自己输入的命令行、`[help]`、apk 生命周期）
 以及只含 guest 字节的 transcript 尾部。
 

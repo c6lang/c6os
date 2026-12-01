@@ -1,6 +1,6 @@
 {
 	"format": "wasm-linux-alpine-image/1",
-	"generatedAt": "2026-12-01T03:50:52.308Z",
+	"generatedAt": "2026-12-01T04:05:12.669Z",
 	"source": "build/wasm-alpine-image/image",
 	"sourceKind": "reused-tools-image",
 	"busybox": {
