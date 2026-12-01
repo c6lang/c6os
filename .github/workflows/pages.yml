@@ -1,0 +1,137 @@
+# Rebuild and publish the GitHub Pages site whenever main moves.
+#
+# The live site is served from the root of the `gh-pages` branch (repository
+# setting: "Deploy from a branch: gh-pages / (root)").  This workflow builds
+# web/dist from main and force-pushes it as a new gh-pages commit, so the Pages
+# source setting never has to change.  No Pages deployment action is used (that
+# would require switching the source to "GitHub Actions"), and no third-party
+# deploy action either, to keep the dependency surface at zero.
+#
+# The two wasm binaries are build products and are NOT tracked on main.  They
+# already live on gh-pages, so the job copies the published ones from there:
+# uya-agent.wasm is a 17 MB single translation unit that needs the Uya compiler
+# and cannot be rebuilt in CI.  Only build-pages.mjs (plain Node, no deps) runs.
+
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # The published binaries are the only source of truth for the wasm files:
+      # they are not in main and cannot be produced here.  Fail loudly if the
+      # branch or a binary is missing/truncated instead of deploying a site
+      # whose wasm/ directory is empty.
+      - name: Fetch wasm binaries from gh-pages
+        run: |
+          set -euo pipefail
+          mkdir -p .pages-wasm
+          git fetch --no-tags --depth=1 origin gh-pages:refs/remotes/origin/gh-pages
+          git show origin/gh-pages:wasm/c6os.wasm > .pages-wasm/c6os.wasm
+          git show origin/gh-pages:wasm/uya-agent.wasm > .pages-wasm/uya-agent.wasm
+
+          check_wasm() {
+            local file="$1" min_bytes="$2" label="$3" magic size
+            magic=$(od -An -tx1 -N4 "$file" | tr -d ' \n')
+            size=$(stat -c '%s' "$file")
+            if [ "$magic" != "0061736d" ]; then
+              echo "::error::${label} from gh-pages is not a wasm binary (magic '${magic}', file $file)"
+              exit 1
+            fi
+            if [ "$size" -lt "$min_bytes" ]; then
+              echo "::error::${label} from gh-pages is truncated (${size} B < ${min_bytes} B, file $file)"
+              exit 1
+            fi
+            echo "${label}: ${size} B, wasm magic 0x${magic}"
+          }
+
+          check_wasm .pages-wasm/c6os.wasm 100000 c6os.wasm
+          check_wasm .pages-wasm/uya-agent.wasm 1000000 uya-agent.wasm
+
+      # Public page defaults only: relay/base/model are prefilled in config.js,
+      # never an API key.  build-pages.mjs validates each URL and refuses keys.
+      - name: Build Pages site
+        env:
+          PAGES_RELAY_URL: https://relay.ersunfu.cn/public
+          PAGES_BASE_URL: https://opencode.ai/zen/go/v1/
+          PAGES_MODEL: hy4-flash-free
+        run: |
+          set -euo pipefail
+          PAGES_C6OS_WASM="$PWD/.pages-wasm/c6os.wasm" \
+          PAGES_AGENT_WASM="$PWD/.pages-wasm/uya-agent.wasm" \
+            node tools/wasm-browser/build-pages.mjs --root web/dist
+
+      # Deploy by force-pushing a fresh commit to gh-pages.  The temporary
+      # repository is a separate directory, so the main checkout, its index and
+      # its git state are never modified by the deploy step.
+      - name: Deploy web/dist to gh-pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$GH_TOKEN"
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::GITHUB_TOKEN is empty; gh-pages cannot be pushed"
+            exit 1
+          fi
+
+          deploy_dir=$(mktemp -d)
+          trap 'rm -rf "$deploy_dir"' EXIT
+          cd "$deploy_dir"
+
+          git init --quiet
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin gh-pages
+          git checkout -B gh-pages FETCH_HEAD
+
+          # Replace the whole published tree with the freshly built one.
+          # `cp -a src/. dest` keeps hidden files such as .nojekyll.
+          git rm -rf --quiet .
+          cp -a "${GITHUB_WORKSPACE}/web/dist/." .
+          for required in index.html config.js .nojekyll wasm/c6os.wasm wasm/uya-agent.wasm; do
+            if [ ! -f "$required" ]; then
+              echo "::error::web/dist is missing $required"
+              exit 1
+            fi
+          done
+          if [ ! -d vendor/xterm ]; then
+            echo "::error::web/dist is missing vendor/xterm"
+            exit 1
+          fi
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "no page changes"
+            exit 0
+          fi
+
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "deploy: pages from ${GITHUB_SHA::7}"
+
+          # Keep the token out of the logs: it is masked above, and git's own
+          # error output is redacted in case it echoes the remote URL.
+          git push --force \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            HEAD:gh-pages 2>&1 | sed -E 's#x-access-token:[^@]+@#x-access-token:<redacted>@#g'

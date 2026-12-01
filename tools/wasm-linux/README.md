@@ -266,9 +266,57 @@ WASM_LINUX_HELLO=... WASM_LINUX_C6OS=... node tools/wasm-linux/run-c6os-hello.mj
 - L1 的固定 Makefile 目标（`check-wasm-linux-c6os-hello`）本轮未加，手工
   验收就是上面两条 `node ...`。
 
+## 进程：fork / execve / wait4（无宿主 spawn）
+
+`linux-host.mjs` 现在支持多实例 guest 进程：每个进程有自己的线性内存、
+libc 堆/mmap 记账、线程指针、fd 表与 cwd；fork 时克隆 fd 表（共享打开
+文件描述，因而共享读写位置）和 VFS 视图，快照线性内存 + 全部导出的
+global（至少包括 `__stack_pointer`）。
+
+**为什么多一个 `linux.fork` 导入**：Asyncify 只能在构建时被告知的导入处
+展开/回绕；普通 `linux.syscall` 导入不能事后变成挂起点。因此 fork 走一个
+专用 async 导入 `linux.fork()`，guest 侧由 `forkshim.c` 定义 `fork`/`vfork`，
+构建时用 `asyncify.mjs` 跑
+`wasm-opt --asyncify --pass-arg=asyncify-imports@linux.fork`；`clone(220)`
+这个同步系统调用本身仍返回 `-ENOSYS`。宿主在 Asyncify 展开态取快照，父进程
+回绕后拿到 pid>0，子进程拿到 0；`execve(221)` 从 guest VFS 读 wasm 模块并
+在同一宿主进程内实例化执行，`wait4(260)` 返回 `code<<8` 的 wait 状态。
+没有 `child_process` 参与。
+
+```sh
+node tools/wasm-linux/check-fork.mjs
+# 末行：PASS: wasm-linux fork/execve/wait4
+```
+
+该检查用真实 musl libc 包装（`fork`/`waitpid`/`execve`），把 `exec-test.wasm`
+放到临时 guest root 的 `/prog.wasm`，再由真实 `linux-host.mjs --root <tmp>`
+运行，断言子进程 `execve` 后退出 7、父进程 `wait4` 看到 status=1792。
+没有 Asyncify 导出的旧模块（hello/fs-test/busybox/git）仍走原来的
+单进程路径，导入列表不变。
+
+## 信号与 TTY 中断
+
+`rt_sigaction` 把 handler 记录为 wasm table index；`kill`/`tkill`/`tgkill`
+构造 guest 内的 siginfo/ucontext，并同步调用 `__indirect_function_table`
+里的 handler。SIG_DFL 是真实终止（`wait4` 看到 WIFSIGNALED），SIG_IGN 是
+no-op，被 block 的信号进入 per-process pending。因此需要信号的 guest 必须
+用 `-Wl,--export-table` 链接，否则 host 无法按 index 调用 handler
+（`check-busybox`/`check-signal` 覆盖这条路径）。
+
+浏览器 TTY 的 Ctrl+C 也走同一套：`tty-state.mjs` 把 VINTR（`0x03`）从输入环
+消费并抛出 `errno=EINTR`/`signal=SIGINT`，`vfs.mjs` 在 `VfsError` 上保留
+`signal`，`linux-host.mjs` 的 syscall 层对当前前台 guest 执行
+`sysSignalSend(SIGINT, pid)`，然后返回 `-EINTR`。`cat` 等 SIG_DFL 程序被真实
+终止（`cat` 的 wait 状态是 130），已装 handler 的 `top` 等程序走 handler，
+输入字节不会第二次作为数据投递。ash 的 SIGINT handler 用 `longjmp` 结束，
+当前 wasm32 musl 构建的 `longjmp` 是 `unreachable` trap，无法跨宿主 JS 帧
+恢复；host 只在该特定 trap 且 handler 已执行后，把下一次 fd 0 read 变成一个
+合成换行，让 ash 命令循环重新打印提示符，其他 handler trap 仍报错。
+
 ## 明确不做 / 后续
 
-- **静态程序 only**：无动态链接、无 `dlopen`、无 `fork` COW、无真实信号；
+- **静态程序 only**：无动态链接、无 `dlopen`、无 `fork` COW；信号是同步
+  投递，不是宿主进程/异步抢占；
   只支持有源码、可静态链接的程序。
 - L1 已接 c6os（见上）；下一步 L2 在同一个桥上补
   `openat/fstat/statx/read/write/lseek/close/getcwd/getdents64` 与

@@ -34,8 +34,16 @@
      （`https://c6lang.github.io`、localhost/127.0.0.1），每 IP 2 条连接、
      2 r/s + burst 5，仍只监听 `127.0.0.1:8795`。
 5. 发布
-   - `PAGES_RELAY_URL=wss://relay.ersunfu.cn/public ... make wasm-pages`。
-   - 把 `web/dist` 推到 `gh-pages` 分支，启用 Pages（branch/root）。
+   - **自动**：`.github/workflows/pages.yml` 在 push `main` 时构建
+     `web/dist` 并 force-push 到 `gh-pages`（也可在 Actions 页面手动
+     `Run workflow`）；无变化时打印 `no page changes`，不产生空提交。
+     工作流内置公开默认值（relay/base/model），并从现有 `gh-pages`
+     复用两个 wasm 二进制（它们不在 main，CI 不重建 17 MB agent）。
+   - 前提：Actions 允许 `contents: write`；`gh-pages` 无阻止 force push 的
+     保护；Pages Source 保持 **branch: gh-pages / (root)**。若改成
+     **GitHub Actions**，分支推送不再被发布。
+   - 手动回退：`PAGES_RELAY_URL=wss://relay.ersunfu.cn/public ... make wasm-pages`，
+     把 `web/dist` 推到 `gh-pages`。
    - 用真实浏览器从 `https://c6lang.github.io/c6os/` 打开，注入 API key，
      跑 `hi` 验证；不把任何 token/key 写进 gh-pages。
 

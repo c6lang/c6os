@@ -95,6 +95,15 @@ function redactAll(text, secrets) {
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<redacted-session>');
   return s.replace(/\s+/g, ' ').trim();
 }
+// A completed tool call reports the command, its exit status and the captured
+// stdout instead of a greeting ("✓ Bash ... exit 0", "Command: ... Exact
+// stdout: ...").  Accept that shape, but never mistake TLS/handshake logging
+// for the model's answer.
+function toolReply(text) {
+  const t = String(text || '');
+  if (!t || /\[TLS\]|\[HS\]|ClientHello/i.test(t)) return '';
+  return /✓\s*Bash|exact stdout|Command:|exit(?:\s+code)?\s+0\b/i.test(t) ? t : '';
+}
 function replyFromWrites(written, secrets) {
   const chunks = written.map(w => redactAll(w.buf.toString('utf8'), secrets).trim());
   // The final answer is written as several small chunks after the handshake.
@@ -104,6 +113,7 @@ function replyFromWrites(written, secrets) {
   }
   const tail = chunks.slice(start).filter(Boolean).join('').trim();
   if (/^(Hi|Hello|Hey)\b/.test(tail) || /"content"\s*:/.test(tail)) return tail.slice(0, 220);
+  if (toolReply(tail)) return tail.slice(0, 220);
   for (let i = chunks.length - 1; i >= 0; i--) {
     const t = chunks[i];
     if (t && t.length <= 500 && !t.includes('[') && /^(Hi|Hello|Hey)\b/.test(t)) return t;
@@ -703,8 +713,84 @@ function ensureAgentWasm() {
       while (e < buf.length && buf[e] !== 0 && e - s < cap) e++;
       return buf.subarray(s, e).toString('utf8');
     };
+    // PROTOTYPE ONLY: optional explicit host spawn bridge for the patched
+    // full agent (tools/wasm-probe/uya-full/guest-exec-patch.py).  The default
+    // agent artifact never imports this, and unpatched builds are unaffected.
+    // It is enabled only when UYA_GUEST_EXEC_ROOT points at a staged guest
+    // root; otherwise it returns -ENOSYS, preserving the old behaviour.
+    const ENOSYS = 38;
+    const GUEST_EXEC_RUN = path.join(ROOT, 'tools/wasm-host/guest-exec-run.mjs');
+    const writeGuestCString = (ptr, cap, bytes) => {
+      const p = ptr >>> 0;
+      const c = num(cap);
+      if (!p || c <= 0) return;
+      const mem = new Uint8Array(agentInstance.exports.memory.buffer);
+      const n = Math.min(bytes.length, c - 1);
+      mem.set(bytes.subarray(0, n), p);
+      mem[p + n] = 0;
+    };
+    let guestExecSeq = 0;
+    const guestExecRoute = (cmd) => {
+      if (/^\s*git\s+clone\b/.test(cmd)) return 'native-git-clone';
+      if (/^\s*make\b/.test(cmd)) return 'guest-make';
+      return 'guest-sh';
+    };
+    const redactGuestBytes = (buf) => {
+      const key = process.env.UYA_AGENT_API_KEY;
+      if (!key || !buf.length) return buf;
+      if (buf.indexOf(Buffer.from(key, 'utf8')) < 0) return buf;
+      return Buffer.from(buf.toString('utf8').split(key).join('<redacted>'), 'utf8');
+    };
+    const guestExec = (cmdPtr, cwdPtr, outPtr, outCap, errPtr, errCap) => {
+      const root = process.env.UYA_GUEST_EXEC_ROOT;
+      if (!root) return -ENOSYS;
+      if (!fs.existsSync(root)) {
+        console.error('[guest-exec] UYA_GUEST_EXEC_ROOT does not exist: ' + root);
+        return -1;
+      }
+      const cmd = cstr(cmdPtr, 65536);
+      const cwd = cstr(cwdPtr, 4096) || '/';
+      if (!cmd) return -1;
+      const route = guestExecRoute(cmd);
+      const req = JSON.stringify({
+        root, cwd, cmd, allowGit: cmd.includes('git clone'),
+      });
+      // clone/make can legitimately take many minutes; keep this above the
+      // child's own 20-minute guard.
+      const r = spawnSync(process.execPath, [GUEST_EXEC_RUN, req], {
+        encoding: null, timeout: 25 * 60 * 1000, maxBuffer: 64 * 1024 * 1024,
+      });
+      const stdout = r.stdout && r.stdout.length ? r.stdout : Buffer.alloc(0);
+      const stderr = r.stderr && r.stderr.length ? r.stderr : Buffer.alloc(0);
+      writeGuestCString(outPtr, outCap, stdout);
+      writeGuestCString(errPtr, errCap, stderr);
+      const rc = r.error ? -1 : (typeof r.status === 'number' ? r.status : -1);
+      // Never log the command text, URL or any environment value.
+      console.error('[guest-exec] route=' + route + ' rc=' + rc +
+                    ' out=' + stdout.length + 'B err=' + stderr.length + 'B');
+      // Opt-in evidence capture for the acceptance harness: one .out/.err/.json
+      // triple per call, with the active API key redacted.  Off by default.
+      const logDir = process.env.UYA_GUEST_EXEC_LOG_DIR;
+      if (logDir) {
+        try {
+          fs.mkdirSync(logDir, { recursive: true });
+          guestExecSeq += 1;
+          const base = path.join(logDir, 'guest-exec-' + guestExecSeq + '-' + route);
+          fs.writeFileSync(base + '.out', redactGuestBytes(stdout));
+          fs.writeFileSync(base + '.err', redactGuestBytes(stderr));
+          fs.writeFileSync(base + '.json', JSON.stringify({
+            route, rc, out: stdout.length, err: stderr.length,
+          }));
+        } catch (e) {
+          console.error('[guest-exec] log write failed: ' + (e && e.message || e));
+        }
+      }
+      return rc;
+    };
     const env = {
       uya_wasm_syscall: (...args) => agentSyscall(args),
+      uya_guest_exec: (cmdPtr, cwdPtr, outPtr, outCap, errPtr, errCap) =>
+        guestExec(cmdPtr, cwdPtr, outPtr, outCap, errPtr, errCap),
       uya_win_envp: () => agentEnvpPtr,
       uya_win_prepare: () => ttyPrepare(),
       uya_win_restore: () => { ttyRestore(); },

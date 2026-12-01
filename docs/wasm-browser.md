@@ -19,6 +19,17 @@
   `https://<user>.github.io/<repo>/` 工作；COOP/COEP 由 `coi-serviceworker.js`
   在页面侧补（Pages 不能设头）。
 
+Pages 根页面现在是 **wasm Alpine BusyBox + apk TTY**（`web/alpine/` 的预构建
+wasm 基础用户态：43 个 BusyBox applet + `/usr/bin/apk` + 本地 `/repo/wasm`
+仓库；不是官方完整 Alpine，也不是模拟器）；旧的 uya-agent TUI 保留在站点的
+**`/agent.html`**，`tools/wasm-browser/build-pages.mjs` 每次同时装配两者，
+`check-pages-alpine.mjs` 负责 Alpine 布局的静态验收。
+`tools/wasm-browser/check-pages-alpine-live.mjs` 直接验收线上 GitHub Pages：
+除 guest 的 `ALPINE-WASM-OK` 与 `ls /bin` 外，还断言页面本地命令行回显
+（`screenText()` 含 `/ # echo ALPINE-WASM-OK`）、页面本地 `[help]`
+（43 个 applet + apk + 本地仓库，且不进入 guest transcript），以及
+`apk --version`/`apk add hello`/`hello`/`apk info`/`apk del` 的真实 guest 输出。
+
 已验收的实测证据（截图在 `build/wasm-browser/`，产物不入库）：
 
 | 目标 | 末行 | 说明 |
@@ -103,13 +114,18 @@ GitHub Pages 只返回静态文件，**不能**开 TCP 出口。页面需要另�
 
 完整步骤见 [web/README.md](../web/README.md)。要点：
 
-```sh
-make wasm-pages
-# 把 web/dist/ 的内容推到 gh-pages 分支（或独立部署仓库的 main:/docs）
-# Settings → Pages → Deploy from a branch → gh-pages / (root)
-# 访问 https://<user>.github.io/<repo>/
-```
-
+- **自动部署**：`.github/workflows/pages.yml` 在 push 到 `main` 时构建
+  `web/dist` 并 force-push 到 `gh-pages` 分支；无内容变化时只打印
+  `no page changes`。Actions 页面也可 `Run workflow` 手动触发。Pages 的
+  Source 保持 **Deploy from a branch → gh-pages / (root)**；若改成 GitHub
+  Actions，这个分支推送将不再被发布。
+- 工作流从现有 `gh-pages` 复用 `wasm/c6os.wasm` 与 `wasm/uya-agent.wasm`
+  （它们不在 main；17 MB agent 不能在 CI 重建）。只改 `web/` 会自动生效；
+  内核/默认 agent 的 wasm 更新需要另行刷新 `gh-pages` 的 wasm 文件。
+- 需要仓库允许 Actions `contents: write`，且 `gh-pages` 无阻止 force push
+  的 branch protection。
+- 手动回退：`make wasm-pages`，把 `web/dist/`（含 `.nojekyll`）推到
+  `gh-pages`；Settings 保持 branch/root。
 - 必须带 `.nojekyll`（`web/dist/` 已包含）。
 - 所有引用都是相对路径，支持项目页子路径；不要改成 `/wasm/...` 之类根路径。
 - `web/dist/` 是构建产物（`web/.gitignore` 已排除），**不要提交 17MB wasm 到

@@ -1,0 +1,843 @@
+/*
+ * Page driver for the wasm-alpine browser TTY.
+ *
+ *   xterm.js  <->  page line editor  ->  SAB input ring  ->  alpine-worker
+ *
+ * The guest's std fd is a fake tty: TCSETS returns ENOTTY, so ash does NOT
+ * echo what it reads and the page owns line editing.  The Worker's TTY layer
+ * still implements the one line-discipline action that must not become data:
+ * VINTR (0x03) is consumed and delivered as a real SIGINT to the foreground
+ * guest process.  Keyboard input is handled by a page-side line buffer first
+ * (local echo, erase, history, Enter), and only complete lines are pushed
+ * into the input ring where the Worker's guest fd 0 blocks in Atomics.wait.
+ * Guest fd 1/2 bytes are drained from the output ring into xterm, and the page
+ * acknowledges the tail so a fast guest can never overrun the ring.  Resize
+ * writes columns/rows into the SAB control block, where the Worker's
+ * process.stdout.columns getter and the TIOCGWINSZ ioctl read them.
+ *
+ * Local echo is terminal UI, not fabricated guest output:
+ *   termText()/guestText() -> only bytes actually received from the guest
+ *   screenText()           -> what the terminal displays (local echo + guest)
+ *   localEchoText()        -> raw local writes, for diagnostics
+ *
+ * window.__ALPINE is the headless acceptance surface:
+ *   termText()  -> everything actually received from the guest
+ *   screenText()-> rendered terminal text, including the page's local echo
+ *   type(text)  -> feed text through the same line editor (CR enters a line)
+ *   status()    -> plain-object snapshot (worker stages, image, counters, errors)
+ *   resize(), focus(), close()
+ */
+import {
+	TTY_LAYOUT,
+	TTY_INDEX as I,
+	attachTtyViews,
+	createTtySab,
+} from './tty-layout.mjs?v=6';
+
+(() => {
+	'use strict';
+
+	/*
+	 * Bump this with any page/Worker behaviour change.  GitHub Pages caches
+	 * same-named assets for 10 minutes, so a new page must never reuse an
+	 * older Worker URL: the query string is a cache key, not decoration.
+	 * index.html must load alpine-page.js?v=<this value>, and the page imports
+	 * tty-layout.mjs and starts the Worker with the same version.
+	 */
+	const ASSET_VERSION = '6';
+
+	const enc = new TextEncoder();
+	const decoder = new TextDecoder('utf-8');
+	const MAX_TRANSCRIPT = 1024 * 1024;
+	const MAX_LOCAL_ECHO = 64 * 1024;
+	const MAX_HISTORY = 200;
+	const SCREEN_LINES = 600;
+
+	/* The 43 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
+	const APPLETS = [
+		'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'dmesg', 'du', 'echo',
+		'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
+		'ls', 'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
+		'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
+		'uptime', 'vi', 'wc', 'which', 'xargs',
+	];
+
+	const banner = document.getElementById('banner');
+	const errBox = document.getElementById('err');
+	const kvCols = document.getElementById('kv-cols');
+	const kvRows = document.getElementById('kv-rows');
+	const kvBytes = document.getElementById('kv-bytes');
+	const kvStage = document.getElementById('kv-stage');
+	const termEl = document.getElementById('term');
+
+	const status = {
+		state: 'BOOT',
+		worker: false,
+		assetVersion: ASSET_VERSION,
+		workerUrl: 'alpine-worker.bundle.js?v=' + ASSET_VERSION,
+		pageUrl: location.href,
+		userAgent: navigator.userAgent,
+		crossOriginIsolated: window.crossOriginIsolated === true,
+		sabAvailable: typeof SharedArrayBuffer === 'function',
+		cols: 100,
+		rows: 30,
+		termBytes: 0,
+		promptSeen: false,
+		stage: 'boot',
+		workerLog: [],
+		error: null,
+		localEchoBytes: 0,
+		submittedLines: 0,
+		helpCount: 0,
+	};
+
+	let ctrl = null;
+	let inRing = null;
+	let outRing = null;
+	let worker = null;
+	let workerSab = null;
+	let drainTimer = null;
+	let transcript = '';
+	let pendingInput = [];
+	let finished = false;
+	let inputClosed = false;
+
+	// ---- page-side line editor state ----------------------------------------
+	let lineText = '';
+	let localEcho = '';
+	const history = [];
+	let historyIndex = 0;
+	let historyDraft = '';
+
+	/*
+	 * Full-screen guest programs (top/vi/less/more) read single key bytes from
+	 * stdin.  While one is running the page must not keep those keys in the
+	 * line buffer; they are forwarded verbatim to the SAB until the guest
+	 * prints its shell prompt again.
+	 */
+	const FULLSCREEN_COMMANDS = new Set(['top', 'vi', 'less', 'more']);
+	let interactive = false;
+	let interactiveCommand = '';
+	let interactiveTail = '';
+
+	// ---- terminal ------------------------------------------------------------
+	const term = new Terminal({
+		cols: status.cols,
+		rows: status.rows,
+		scrollback: 3000,
+		cursorBlink: true,
+		// Guest fd 1/2 are a terminal: the kernel's ONLCR turns "\n" into
+		// "\r\n".  There is no line discipline behind this fake tty, so xterm
+		// provides the same visible behaviour.
+		convertEol: true,
+		fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace',
+		fontSize: 15,
+		lineHeight: 1.0,
+		theme: {
+			background: '#0b0e13',
+			foreground: '#d7dce5',
+			cursor: '#9ecbff',
+			selectionBackground: '#264f78',
+			black: '#000000', red: '#cd3131', green: '#0dbc79', yellow: '#e5e510',
+			blue: '#2472c8', magenta: '#bc3fbc', cyan: '#11a8cd', white: '#e5e5e5',
+			brightBlack: '#666666', brightRed: '#f14c4c', brightGreen: '#23d18b',
+			brightYellow: '#f5f543', brightBlue: '#3b8eea', brightMagenta: '#d670d6',
+			brightCyan: '#29b8db', brightWhite: '#e5e5e5',
+		},
+	});
+	term.open(termEl);
+	term.focus();
+	termEl.addEventListener('mousedown', () => term.focus());
+
+	term.onData((data) => {
+		handleInput(data);
+	});
+	term.onResize(({ cols, rows }) => {
+		status.cols = cols;
+		status.rows = rows;
+		kvCols.textContent = String(cols);
+		kvRows.textContent = String(rows);
+		if (ctrl) {
+			Atomics.store(ctrl, I.COLS, cols);
+			Atomics.store(ctrl, I.ROWS, rows);
+			Atomics.add(ctrl, I.RESIZE_SEQ, 1);
+			Atomics.notify(ctrl, I.RESIZE_SEQ);
+		}
+	});
+
+	// ---- acceptance API ------------------------------------------------------
+	window.__ALPINE = {
+		termText() {
+			return transcript;
+		},
+		guestText() {
+			return transcript;
+		},
+		screenText() {
+			return screenText();
+		},
+		localEchoText() {
+			return localEcho;
+		},
+		pendingLine() {
+			return lineText;
+		},
+		history() {
+			return history.slice();
+		},
+		type(text) {
+			return handleInput(String(text == null ? '' : text));
+		},
+		status() {
+			if (ctrl) {
+				// Live counters straight from the shared ring, not a stale
+				// Worker message: this is the evidence the checker prints.
+				status.sabAttached = true;
+				status.guestOutBytes = Atomics.load(ctrl, I.GUEST_OUT_BYTES);
+				status.guestInBytes = Atomics.load(ctrl, I.GUEST_IN_BYTES);
+				status.readCalls = Atomics.load(ctrl, I.READ_CALLS);
+				status.waitCalls = Atomics.load(ctrl, I.WAIT_CALLS);
+				status.outAckBytes = Atomics.load(ctrl, I.OUT_ACK_BYTES);
+				status.guestState = Atomics.load(ctrl, I.GUEST_STATE);
+			}
+			status.lineLength = lineText.length;
+			status.historyEntries = history.length;
+			status.interactive = interactive;
+			status.interactiveCommand = interactiveCommand;
+			return JSON.parse(JSON.stringify(status));
+		},
+		resize(cols, rows) {
+			return applySize(Number(cols) || status.cols, Number(rows) || status.rows, true);
+		},
+		focus() {
+			try {
+				term.focus();
+				return true;
+			} catch {
+				return false;
+			}
+		},
+		close() {
+			return closeInput();
+		},
+		layout: TTY_LAYOUT,
+	};
+
+	// ---- status / diagnostics ------------------------------------------------
+	function note(message) {
+		const line = String(message);
+		status.workerLog.push(line);
+		if (status.workerLog.length > 80) status.workerLog.shift();
+		console.log('[alpine] ' + line);
+	}
+
+	function render() {
+		banner.textContent = status.state;
+		banner.className = status.state.toLowerCase().replace(/[^a-z0-9-]/g, '');
+		kvStage.textContent = status.stage;
+		kvCols.textContent = String(status.cols);
+		kvRows.textContent = String(status.rows);
+		kvBytes.textContent = String(status.termBytes);
+		document.title = status.state;
+	}
+
+	function setState(next, extra) {
+		status.state = next;
+		if (extra) Object.assign(status, extra);
+		render();
+	}
+
+	function fail(message) {
+		if (finished) return;
+		finished = true;
+		status.error = String(message);
+		setState('FAILED');
+		if (errBox) {
+			errBox.hidden = false;
+			errBox.textContent = status.error;
+		}
+		console.error('[alpine] FAILED: ' + status.error);
+	}
+
+	function showExitError(message) {
+		if (!errBox) return;
+		errBox.hidden = false;
+		errBox.textContent = String(message);
+	}
+
+	// ---- geometry ------------------------------------------------------------
+	function cellSize() {
+		try {
+			const core = term._core;
+			const dims = core && core._renderService && core._renderService.dimensions;
+			const cell = dims && dims.css && dims.css.cell;
+			if (cell && cell.width > 0 && cell.height > 0) {
+				return { w: cell.width, h: cell.height };
+			}
+		} catch {
+			// fall through to a conservative default
+		}
+		return { w: 9, h: 18 };
+	}
+
+	const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
+
+	function applySize(cols, rows, explicit) {
+		const cell = cellSize();
+		if (!explicit || !(cols >= 20) || !(rows >= 5)) {
+			const availW = Math.max(480, (window.innerWidth || 1280) - 64);
+			const availH = Math.max(240, (window.innerHeight || 900) - 190);
+			cols = Math.floor(availW / cell.w);
+			rows = Math.floor(availH / cell.h);
+		}
+		cols = clamp(cols, 20, 300);
+		rows = clamp(rows, 5, 120);
+		term.resize(cols, rows);
+		status.cols = cols;
+		status.rows = rows;
+		termEl.style.width = Math.ceil(cols * cell.w) + 'px';
+		termEl.style.height = Math.ceil(rows * cell.h) + 'px';
+		render();
+		return { cols, rows };
+	}
+
+	window.addEventListener('resize', () => applySize(0, 0, false));
+
+	// ---- page-side line editing / local echo ---------------------------------
+	//
+	// The guest cannot echo for us (no PTY line discipline, TCSETS -> ENOTTY),
+	// so the page owns the visible line.  Nothing written here is reported by
+	// termText()/guestText(); only screenText() sees it.  Enter submits the
+	// whole buffered line through the SAB, exactly once.
+	function localWrite(text) {
+		const value = String(text);
+		localEcho += value;
+		if (localEcho.length > MAX_LOCAL_ECHO) {
+			localEcho = localEcho.slice(-Math.floor(MAX_LOCAL_ECHO * 0.75));
+		}
+		status.localEchoBytes = (status.localEchoBytes || 0) + value.length;
+		term.write(value);
+	}
+
+	function handleInput(data) {
+		const text = String(data == null ? '' : data);
+		if (interactive) {
+			// top/vi/less/more own the terminal: q, ESC sequences, Ctrl+C and
+			// Enter are single key events, not a line to edit locally.
+			return sendRawToGuest(text);
+		}
+		let queued = 0;
+		for (let i = 0; i < text.length;) {
+			const code = text.codePointAt(i);
+			const ch = String.fromCodePoint(code);
+			i += ch.length;
+			if (ch === '\x1b') {
+				const escape = readEscape(text, i - 1);
+				i = escape.end;
+				handleEscape(escape.sequence);
+				continue;
+			}
+			if (ch === '\r' || ch === '\n') {
+				queued += submitLine();
+				continue;
+			}
+			if (ch === '\x7f' || ch === '\b') {
+				eraseLastCodePoint();
+				continue;
+			}
+			if (ch === '\x03') {
+				interruptLine();
+				continue;
+			}
+			if (ch === '\x04') {
+				queued += eofByte();
+				continue;
+			}
+			if (code < 0x20) {
+				// Tab and the other C0 controls have no local editor meaning;
+				// never print them as characters.
+				continue;
+			}
+			appendChar(ch);
+		}
+		return queued;
+	}
+
+	/* Read one ANSI escape sequence starting at text[start] (an ESC). */
+	function readEscape(text, start) {
+		const limit = Math.min(text.length, start + 32);
+		let i = start + 1;
+		if (i >= limit) return { sequence: text.slice(start, i), end: i };
+		const next = text.codePointAt(i);
+		if (next === 0x5b) { // CSI: ESC [ params/finals
+			i += 1;
+			while (i < limit) {
+				const code = text.codePointAt(i);
+				if (code >= 0x40 && code <= 0x7e) {
+					i += 1;
+					break;
+				}
+				if (code < 0x20 || code > 0x7e) break;
+				i += 1;
+			}
+			return { sequence: text.slice(start, i), end: i };
+		}
+		if (next === 0x4f) { // SS3: ESC O <final>
+			i += 2;
+			if (i > text.length) i = text.length;
+			return { sequence: text.slice(start, i), end: i };
+		}
+		i += 1;
+		return { sequence: text.slice(start, i), end: i };
+	}
+
+	function handleEscape(sequence) {
+		// Arrow keys are consumed here, never treated as printable text.
+		if (sequence === '\x1b[A' || sequence === '\x1bOA') {
+			historyPrevious();
+			return;
+		}
+		if (sequence === '\x1b[B' || sequence === '\x1bOB') {
+			historyNext();
+			return;
+		}
+		// Left/right, delete, home/end, bracketed-paste markers and anything
+		// else are deliberately ignored: the simple line buffer has no cursor.
+	}
+
+	function appendChar(ch) {
+		lineText += ch;
+		historyIndex = history.length;
+		historyDraft = '';
+		localWrite(ch);
+	}
+
+	function eraseLastCodePoint() {
+		if (!lineText) return;
+		const chars = Array.from(lineText);
+		chars.pop();
+		lineText = chars.join('');
+		historyIndex = history.length;
+		historyDraft = '';
+		localWrite('\b \b');
+	}
+
+	function redrawLine(next) {
+		const chars = Array.from(lineText);
+		for (let i = 0; i < chars.length; i++) localWrite('\b \b');
+		lineText = next;
+		if (lineText) localWrite(lineText);
+	}
+
+	function historyPrevious() {
+		if (!history.length) return;
+		if (historyIndex === history.length) historyDraft = lineText;
+		if (historyIndex > 0) historyIndex -= 1;
+		redrawLine(history[historyIndex] || '');
+	}
+
+	function historyNext() {
+		if (historyIndex >= history.length) return;
+		historyIndex += 1;
+		redrawLine(historyIndex === history.length
+			? historyDraft
+			: (history[historyIndex] || ''));
+	}
+
+	function submitLine() {
+		const submitted = lineText;
+		lineText = '';
+		historyIndex = history.length;
+		historyDraft = '';
+		localWrite('\r\n');
+		status.submittedLines = (status.submittedLines || 0) + 1;
+		if (submitted) {
+			if (history[history.length - 1] !== submitted) history.push(submitted);
+			if (history.length > MAX_HISTORY) history.shift();
+		}
+		historyIndex = history.length;
+
+		if (submitted === 'help' || submitted === '?') {
+			showHelp();
+			// The guest never saw "help": send a bare newline so the real ash
+			// runs an empty line and prints its real prompt again.
+			return sendToGuest('\n');
+		}
+		if (submitted === 'clear') {
+			term.clear();
+			return sendToGuest('\n');
+		}
+		const fullscreenCommand = detectInteractiveCommand(submitted);
+		if (fullscreenCommand) enterInteractive(fullscreenCommand);
+		return sendToGuest(submitted + '\n');
+	}
+
+	/*
+	 * Find the full-screen command a submitted line will run.  `top -b` is a
+	 * batch dump, not a full-screen program, so it stays on the normal line
+	 * editor; the same is true for `top --batch`.
+	 */
+	function detectInteractiveCommand(line) {
+		const words = String(line || '').trim().split(/\s+/).filter(Boolean);
+		let index = 0;
+		while (index < words.length &&
+			/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index])) {
+			index += 1;
+		}
+		let name = (words[index] || '').replace(/^.*\//, '');
+		let args = words.slice(index + 1);
+		if (name === 'busybox' && args.length) {
+			name = args[0].replace(/^.*\//, '');
+			args = args.slice(1);
+		}
+		if (!FULLSCREEN_COMMANDS.has(name)) return '';
+		if (name === 'top' && args.some((arg) =>
+			arg === '-b' || arg === '--batch' || arg.startsWith('--batch='))) {
+			return '';
+		}
+		return name;
+	}
+
+	function enterInteractive(command) {
+		interactive = true;
+		interactiveCommand = command;
+		interactiveTail = '';
+		note('interactive mode: raw keys -> ' + command);
+	}
+
+	function leaveInteractive() {
+		if (!interactive) return;
+		interactive = false;
+		interactiveCommand = '';
+		interactiveTail = '';
+		lineText = '';
+		historyIndex = history.length;
+		historyDraft = '';
+		note('interactive mode ended: guest shell prompt restored');
+	}
+
+	function promptRestored(text) {
+		const plain = String(text || '')
+			.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+			.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
+			.replace(/\r\n?/g, '\n');
+		const rows = plain.split('\n').filter((row) => row.trim());
+		const last = rows.length ? rows[rows.length - 1].trim() : '';
+		return last === '/ #';
+	}
+
+	function showHelp() {
+		status.helpCount = (status.helpCount || 0) + 1;
+		localWrite([
+			'[help] local page help for this wasm Alpine TTY.',
+			'  BusyBox applets in this image (' + APPLETS.length + '):',
+			'    ash awk cat clear cut date df du echo env false find free',
+			'    grep gzip head kill less ls mkdir mount printf ps pwd rm',
+			'    sed sh sleep sort stat tail tar top touch tr true uname vi',
+			'    wc which xargs',
+			'  apk (separate static wasm binary): /usr/bin/apk, apk-tools 2.14.13.',
+			'    apk --version',
+			'    apk add --root / --allow-untrusted --repository /repo/wasm hello',
+			'    hello; apk info; apk del hello',
+			'  Local wasm package repo: /repo/wasm (hello-1.0-r0.apk, wasm payload).',
+			'  Official Alpine x86_64 packages are NOT usable here: no network,',
+			'    no TLS/signature chain, and x86 ELF cannot run in this wasm guest.',
+			'  Ask the guest itself: busybox --list   (or: ls /bin; ls /usr/bin)',
+			'  Not in this wasm image: git wget',
+			'  Keys: Enter submits; Backspace edits; Up/Down history;',
+			'        Ctrl+C interrupts the foreground guest; Ctrl+D sends EOF.',
+			'  Full-screen keys go straight to the guest (top: q/Ctrl+C;',
+			'        vi: :q; less/more: q) and the shell prompt returns.',
+			'  clear clears this screen locally; help or ? shows this text.',
+			'',
+		].join('\r\n'));
+	}
+
+	function interruptLine() {
+		lineText = '';
+		historyIndex = history.length;
+		historyDraft = '';
+		localWrite('^C\r\n');
+		sendToGuest('\x03');
+	}
+
+	function eofByte() {
+		// Ctrl+D on an empty line sends the EOF byte to the guest; it does not
+		// close the SAB input ring (__ALPINE.close() remains the explicit EOF).
+		if (lineText) return 0;
+		return sendToGuest('\x04');
+	}
+
+	// ---- input ring ----------------------------------------------------------
+	/**
+	 * Feed bytes to the guest.  Line editing has already happened; this only
+	 * normalizes Enter's CR to LF (the fake tty has no ICRNL) and handles
+	 * backpressure without splitting a UTF-8 sequence.
+	 */
+	function sendToGuest(text) {
+		if (inputClosed) return 0;
+		const normalized = String(text).replace(/\r\n?/g, '\n');
+		if (!ctrl) {
+			pendingInput.push(normalized);
+			return 0;
+		}
+		const bytes = enc.encode(normalized);
+		return pushBytes(bytes);
+	}
+
+	/*
+	 * Raw path for full-screen programs: preserve CR/ESC/control bytes exactly
+	 * (no CR->LF normalization and no local echo).  The guest's terminal app
+	 * consumes them as keys.
+	 */
+	function sendRawToGuest(text) {
+		if (inputClosed) return 0;
+		const bytes = enc.encode(String(text));
+		if (!ctrl) {
+			pendingInput.push(bytes);
+			return 0;
+		}
+		return pushBytes(bytes);
+	}
+
+	function pushBytes(bytes) {
+		if (!ctrl || !inRing) return 0;
+		let off = 0;
+		while (off < bytes.length) {
+			const head = Atomics.load(ctrl, I.IN_HEAD);
+			const tail = Atomics.load(ctrl, I.IN_TAIL);
+			const free = TTY_LAYOUT.inputCap - (head - tail);
+			if (free <= 0) {
+				// Keep the exact remaining bytes; a UTF-8 sequence must never be
+				// decoded/re-encoded just because the ring is momentarily full.
+				pendingInput.push(bytes.slice(off));
+				return off;
+			}
+			const n = Math.min(free, bytes.length - off, 4096);
+			for (let i = 0; i < n; i++) inRing[(head + i) & TTY_LAYOUT.inputMask] = bytes[off + i];
+			Atomics.store(ctrl, I.IN_HEAD, head + n);
+			Atomics.notify(ctrl, I.IN_HEAD);
+			off += n;
+		}
+		return off;
+	}
+
+	function flushPendingInput() {
+		if (!ctrl || !pendingInput.length) return;
+		const queued = pendingInput;
+		pendingInput = [];
+		for (const chunk of queued) {
+			if (typeof chunk === 'string') sendToGuest(chunk);
+			else pushBytes(chunk);
+		}
+	}
+
+	function closeInput() {
+		if (!ctrl || inputClosed) return false;
+		inputClosed = true;
+		Atomics.store(ctrl, I.IN_CLOSED, 1);
+		Atomics.notify(ctrl, I.IN_HEAD);
+		note('page closed the guest input (EOF)');
+		return true;
+	}
+
+	// ---- output ring ---------------------------------------------------------
+	function drain() {
+		if (!ctrl || !outRing) return;
+		flushPendingInput();
+
+		const head = Atomics.load(ctrl, I.OUT_HEAD);
+		const tail = Atomics.load(ctrl, I.OUT_TAIL);
+		if (head !== tail) {
+			const len = Math.min(head - tail, TTY_LAYOUT.outputCap);
+			const bytes = new Uint8Array(len);
+			const start = tail & TTY_LAYOUT.outputMask;
+			const first = Math.min(len, TTY_LAYOUT.outputCap - start);
+			bytes.set(outRing.subarray(start, start + first), 0);
+			if (len > first) bytes.set(outRing.subarray(0, len - first), first);
+			const nextTail = tail + len;
+			Atomics.store(ctrl, I.OUT_TAIL, nextTail);
+			Atomics.notify(ctrl, I.OUT_TAIL);
+			Atomics.store(ctrl, I.OUT_ACK_BYTES, nextTail);
+
+			const text = decoder.decode(bytes, { stream: true });
+			if (text) {
+				transcript += text;
+				if (transcript.length > MAX_TRANSCRIPT) {
+					transcript = transcript.slice(-Math.floor(MAX_TRANSCRIPT * 0.75));
+				}
+				term.write(text);
+				status.termBytes += bytes.length;
+				if (interactive) {
+					interactiveTail = (interactiveTail + text).slice(-4096);
+					if (promptRestored(interactiveTail)) leaveInteractive();
+				}
+				if (!status.promptSeen && /\/ #/.test(transcript)) {
+					status.promptSeen = true;
+					note('shell prompt seen');
+					if (status.state === 'STARTING') setState('RUNNING');
+				}
+				render();
+			}
+		}
+
+		// Live counters written by the Worker through the stats messages.
+		if (status.stats) {
+			kvBytes.textContent = String(status.stats.guestOutBytes);
+		}
+	}
+
+	function screenText() {
+		try {
+			const buffer = term.buffer.active;
+			const total = buffer.length;
+			const start = Math.max(0, total - SCREEN_LINES);
+			const lines = [];
+			for (let i = start; i < total; i++) {
+				const row = buffer.getLine(i);
+				lines.push(row ? row.translateToString(true) : '');
+			}
+			return lines.join('\n');
+		} catch {
+			return '';
+		}
+	}
+
+	// ---- worker --------------------------------------------------------------
+	function handleMessage(message) {
+		if (!message || typeof message !== 'object') return;
+		switch (message.type) {
+			case 'stage': {
+				status.stage = message.stage;
+				if (message.env) {
+					status.workerEnv = message.env;
+					note('worker scope=' + message.env.scope +
+						' coi=' + message.env.crossOriginIsolated +
+						' sab=' + message.env.sharedArrayBuffer);
+				}
+				if (message.options) status.options = message.options;
+				if (message.image) status.imageMeta = message.image;
+				note('stage ' + message.stage +
+					(message.image ? ' (' + JSON.stringify(message.image) + ')' : ''));
+				render();
+				return;
+			}
+			case 'meta': {
+				status.image = message.image;
+				note('image installed: ' + JSON.stringify({
+					entries: message.image.entries,
+					files: message.image.files,
+					links: message.image.links,
+					bytes: message.image.copiedBytes,
+				}));
+				return;
+			}
+			case 'stats': {
+				status.stats = message;
+				status.guestOutBytes = message.guestOutBytes;
+				status.guestInBytes = message.guestInBytes;
+				status.readCalls = message.readCalls;
+				status.waitCalls = message.waitCalls;
+				return;
+			}
+			case 'error': {
+				status.workerError = message;
+				note('worker error at ' + message.stage + ': ' + message.error);
+				fail(message.error + (message.stack ? '\n' + message.stack : ''));
+				return;
+			}
+			case 'exit': {
+				status.exit = message;
+				status.rc = message.rc;
+				status.elapsedMs = message.elapsedMs;
+				if (message.stats) status.stats = message.stats;
+				note('guest exited rc=' + message.rc +
+					(message.error ? ' error=' + message.error : ''));
+				if (message.error) {
+					showExitError(message.error);
+					setState('FAILED');
+				} else {
+					setState('DONE');
+				}
+				return;
+			}
+			default:
+				note('worker message ' + JSON.stringify(message).slice(0, 300));
+		}
+	}
+
+	function startWorker() {
+		workerSab = createTtySab();
+		const views = attachTtyViews(workerSab);
+		ctrl = views.ctrl;
+		inRing = views.input;
+		outRing = views.output;
+		Atomics.store(ctrl, I.COLS, status.cols);
+		Atomics.store(ctrl, I.ROWS, status.rows);
+
+		try {
+			worker = new Worker(status.workerUrl, {
+				type: 'module',
+				name: 'wasm-alpine-tty',
+			});
+		} catch (error) {
+			fail('cannot create ' + status.workerUrl + ': ' + error);
+			return;
+		}
+		status.worker = true;
+
+		worker.onmessage = (event) => handleMessage(event.data);
+		worker.onerror = (event) => {
+			const message = 'Worker error: ' + (event.message || 'unknown') +
+				(event.filename ? ' at ' + event.filename + ':' + event.lineno : '');
+			if (typeof event.preventDefault === 'function') event.preventDefault();
+			fail(message);
+		};
+		worker.onmessageerror = () => fail('Worker message could not be deserialized');
+
+		worker.postMessage({
+			type: 'start',
+			sab: workerSab,
+			cols: status.cols,
+			rows: status.rows,
+		});
+		note('worker started; SAB ' + TTY_LAYOUT.sabBytes + ' bytes ' +
+			status.cols + 'x' + status.rows + '; hostExec disabled');
+		setState('STARTING');
+		drainTimer = setInterval(drain, 8);
+	}
+
+	window.addEventListener('beforeunload', () => {
+		if (!ctrl) return;
+		Atomics.store(ctrl, I.PAGE_CLOSED, 1);
+		Atomics.notify(ctrl, I.OUT_TAIL);
+		Atomics.notify(ctrl, I.IN_HEAD);
+	});
+
+	// ---- boot ----------------------------------------------------------------
+	render();
+	applySize(100, 30, true);
+	setTimeout(() => applySize(0, 0, false), 250);
+	setTimeout(() => applySize(status.cols, status.rows, true), 1000);
+
+	if (location.protocol !== 'http:' && location.protocol !== 'https:') {
+		fail('page must be served over http(s): SAB/Workers need a real origin');
+		return;
+	}
+	if (!status.crossOriginIsolated) {
+		// coi-serviceworker.js reloads the page once with COOP/COEP.  If that
+		// cannot happen, the SAB below will throw and the page says so.
+		status.stage = 'waiting-cross-origin-isolation';
+		render();
+		setTimeout(() => {
+			if (!window.crossOriginIsolated && !finished) {
+				fail(
+					'crossOriginIsolated is false: serve COOP same-origin + ' +
+					'COEP require-corp, or let coi-serviceworker.js take over'
+				);
+			}
+		}, 12000);
+		return;
+	}
+	startWorker();
+})();

@@ -39,7 +39,14 @@ if (typeof window === 'undefined') {
     event.respondWith((async () => {
       let response;
       try {
-        response = await fetch(request);
+        // Revalidate the document on every controlled navigation.  A deploy
+        // can replace index.html while a tab still has the previous Alpine
+        // page/Worker pair; the page itself versions its script, layout import
+        // and Worker URL, but only a fresh document picks that version up.
+        // Subresources keep normal HTTP caching under their versioned URLs.
+        response = request.mode === 'navigate'
+          ? await fetch(request, { cache: 'no-cache' })
+          : await fetch(request);
       } catch (err) {
         return Response.error();
       }

@@ -1,0 +1,4 @@
+PATH=/bin:/usr/bin
+export PATH
+PS1='\w \$ '
+export PS1

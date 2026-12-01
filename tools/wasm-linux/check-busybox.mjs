@@ -36,13 +36,16 @@ const CHECK_FS = path.join(TOOLS_DIR, 'check-fs.mjs');
 
 const ALLOWED_IMPORTS = new Set(['linux.syscall', 'linux.get_thread_area']);
 const APPLETS = [
-	'echo', 'cat', 'ls', 'grep', 'sed', 'awk', 'wc', 'head', 'tail',
-	'true', 'false', 'printf', 'uname', 'stat', 'cut', 'sort', 'tr',
-	'mkdir', 'rm', 'touch', 'pwd',
+	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'dmesg', 'du', 'echo',
+	'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
+	'ls', 'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
+	'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
+	'uptime', 'vi', 'wc', 'which', 'xargs',
 ];
 
-function fail(message) {
+function fail(message, detail) {
 	console.error(`FAIL: wasm-linux busybox: ${message}`);
+	if (detail) console.error(String(detail).trimEnd());
 	process.exit(1);
 }
 
@@ -170,6 +173,126 @@ if (missing.length > 0) {
 	fail(`'busybox --list' is missing applet(s): ${missing.join(', ')}`);
 }
 
+/* ---- real /proc + procps applets --------------------------------------- */
+
+const ps = runGuest(['busybox', 'ps']);
+if (ps.status !== 0) fail(`'busybox ps' exited with status ${ps.status ?? 'signal'}`, ps.stderr);
+const psLines = (ps.stdout || '').split('\n').filter((line) => line.trim() !== '');
+if (psLines.length < 2) {
+	fail(`'busybox ps' printed no process rows: ${JSON.stringify(ps.stdout)}`);
+}
+if (!psLines.some((line) => /^\s*1\s+(root|0)\s+\S+\s+[RSDZ]\b/.test(line))) {
+	fail(`'busybox ps' has no real pid 1 row: ${JSON.stringify(ps.stdout)}`);
+}
+if (!psLines.some((line) => /\b(busybox|ps)\b/.test(line))) {
+	fail(`'busybox ps' rows have no command: ${JSON.stringify(ps.stdout)}`);
+}
+
+const top = runGuest(['busybox', 'top', '-b', '-n', '1']);
+if (top.status !== 0) fail(`'busybox top -b -n 1' exited with status ${top.status ?? 'signal'}`, top.stderr);
+for (const [label, re] of [
+	['Mem:', /^Mem:/m],
+	['CPU:', /^CPU:/m],
+	['PID header', /^\s*PID\s+PPID\b/m],
+]) {
+	if (!re.test(top.stdout || '')) {
+		fail(`'busybox top -b -n 1' is missing the ${label} line`, top.stdout);
+	}
+}
+if (/can't open|RuntimeError|VfsError/.test(top.stderr || '')) {
+	fail("'busybox top -b -n 1' reported a procfs failure", top.stderr);
+}
+
+const free = runGuest(['busybox', 'free']);
+if (free.status !== 0) fail(`'busybox free' exited with status ${free.status ?? 'signal'}`, free.stderr);
+if (!/^Mem:\s+\d+/m.test(free.stdout || '') || !/^Swap:\s+\d+/m.test(free.stdout || '')) {
+	fail(`'busybox free' did not print Mem:/Swap: rows: ${JSON.stringify(free.stdout)}`);
+}
+if (/can't open|RuntimeError|VfsError/.test(free.stderr || '')) {
+	fail("'busybox free' reported a procfs failure", free.stderr);
+}
+
+/* ---- date / uptime / dmesg: real clock, sysinfo and kernel log --------- */
+
+const dateEpoch = runGuest(['busybox', 'date', '+%s']);
+if (dateEpoch.status !== 0) {
+	fail(`'busybox date +%s' exited with status ${dateEpoch.status ?? 'signal'}`, dateEpoch.stderr);
+}
+const epochSec = Number((dateEpoch.stdout || '').trim());
+if (!Number.isFinite(epochSec) || epochSec <= 0) {
+	fail(`'busybox date +%s' did not print an epoch: ${JSON.stringify(dateEpoch.stdout)}`);
+}
+if (Math.abs(epochSec - Date.now() / 1000) > 300) {
+	fail(`'busybox date +%s' is not the host wall clock: guest=${epochSec} host=${Math.floor(Date.now() / 1000)}`);
+}
+const dateText = runGuest(['busybox', 'date']);
+if (dateText.status !== 0) {
+	fail(`'busybox date' exited with status ${dateText.status ?? 'signal'}`, dateText.stderr);
+}
+if (!/^[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9]\d \d{2}:\d{2}:\d{2} \S+ \d{4}$/m.test(dateText.stdout || '')) {
+	fail(`'busybox date' is not a real date line: ${JSON.stringify(dateText.stdout)}`);
+}
+
+const uptime = runGuest(['busybox', 'uptime']);
+if (uptime.status !== 0) {
+	fail(`'busybox uptime' exited with status ${uptime.status ?? 'signal'}`, uptime.stderr);
+}
+if (!/^ \d{2}:\d{2}:\d{2} up (?:\d+ days?, )?(?:\s*\d+:\d{2}|\d+ min),  load average: \d+\.\d{2}, \d+\.\d{2}, \d+\.\d{2}$/m.test(uptime.stdout || '')) {
+	fail(`'busybox uptime' is not a real uptime line: ${JSON.stringify(uptime.stdout)}`);
+}
+const uptimeSince = runGuest(['busybox', 'uptime', '-s']);
+if (uptimeSince.status !== 0) {
+	fail(`'busybox uptime -s' exited with status ${uptimeSince.status ?? 'signal'}`, uptimeSince.stderr);
+}
+if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/m.test(uptimeSince.stdout || '')) {
+	fail(`'busybox uptime -s' is not a real boot timestamp: ${JSON.stringify(uptimeSince.stdout)}`);
+}
+const procUptime = runGuest(['busybox', 'cat', '/proc/uptime']);
+if (procUptime.status !== 0) {
+	fail(`'busybox cat /proc/uptime' exited with status ${procUptime.status ?? 'signal'}`, procUptime.stderr);
+}
+const uptimeSec = parseFloat(procUptime.stdout || '');
+if (!/^\d+\.\d{2} \d+\.\d{2}$/.test((procUptime.stdout || '').trim()) ||
+	!Number.isFinite(uptimeSec) || uptimeSec < 0) {
+	fail(`/proc/uptime is not a real seconds/idle pair: ${JSON.stringify(procUptime.stdout)}`);
+}
+
+const dmesg = runGuest(['busybox', 'dmesg']);
+if (dmesg.status !== 0) {
+	fail(`'busybox dmesg' exited with status ${dmesg.status ?? 'signal'}`, dmesg.stderr);
+}
+const dmesgLines = (dmesg.stdout || '').split('\n').filter((line) => line !== '');
+if (dmesgLines.length === 0) {
+	fail("'busybox dmesg' printed no kernel log lines");
+}
+if (!dmesgLines.every((line) => /^\[ *\d+\.\d{6}\] /.test(line))) {
+	fail(`'busybox dmesg' has a line without a kernel timestamp: ${JSON.stringify(dmesgLines)}`);
+}
+if (!dmesgLines.some((line) => /Linux version 6\.0\.0-wasm32/.test(line))) {
+	fail(`'busybox dmesg' has no real Linux version line: ${JSON.stringify(dmesgLines)}`);
+}
+if (!dmesgLines.some((line) => line.includes('Host runtime: Node ' + process.version))) {
+	fail(`'busybox dmesg' did not record this host runtime ${process.version}: ${JSON.stringify(dmesgLines)}`);
+}
+if (!dmesgLines.some((line) => /Memory: 2097152K available/.test(line))) {
+	fail(`'busybox dmesg' did not record the guest memory budget: ${JSON.stringify(dmesgLines)}`);
+}
+if (/RuntimeError|VfsError|applet not found/.test(dmesg.stderr || '')) {
+	fail("'busybox dmesg' reported a failure", dmesg.stderr);
+}
+
+const procStat = runGuest(['busybox', 'cat', '/proc/self/stat']);
+if (procStat.status !== 0) fail(`'busybox cat /proc/self/stat' exited with status ${procStat.status ?? 'signal'}`, procStat.stderr);
+if (!/^\d+ \([^)]+\) [RSDZ] /.test(procStat.stdout || '')) {
+	fail(`/proc/self/stat is not a live stat line: ${JSON.stringify(procStat.stdout)}`);
+}
+const meminfo = runGuest(['busybox', 'cat', '/proc/meminfo']);
+if (meminfo.status !== 0) fail(`'busybox cat /proc/meminfo' exited with status ${meminfo.status ?? 'signal'}`, meminfo.stderr);
+const memTotal = /^MemTotal:\s+(\d+) kB/m.exec(meminfo.stdout || '');
+if (!memTotal || Number(memTotal[1]) <= 0) {
+	fail(`/proc/meminfo has no positive MemTotal: ${JSON.stringify(meminfo.stdout)}`);
+}
+
 /* ---- optional fs applet matrix (never fatal) --------------------------- */
 
 if (fs.existsSync(CHECK_FS)) {
@@ -213,6 +336,8 @@ console.error(
 );
 console.error(
 	`check-busybox: echo -> ${JSON.stringify(echo.stdout)}; ` +
-		`--list -> ${listed.length} applets`
+		`--list -> ${listed.length} applets; ` +
+		`ps/top/free -> live /proc; date/uptime -> live clock/sysinfo; ` +
+		`dmesg -> host kernel-log ring`
 );
 console.log('PASS: wasm-linux busybox');

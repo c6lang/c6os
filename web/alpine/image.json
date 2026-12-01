@@ -1,0 +1,546 @@
+{
+	"format": "wasm-linux-alpine-image/1",
+	"generatedAt": "2026-12-01T00:54:29.499Z",
+	"source": "build/wasm-alpine-image/image",
+	"sourceKind": "reused-tools-image",
+	"busybox": {
+		"path": "/bin/busybox",
+		"bytes": 1383295,
+		"sha256": "d7672103aef6aa7852a4de5018c65680ecf5625a9d78044b013cf78cc51e90bd",
+		"applets": [
+			"ash",
+			"awk",
+			"cat",
+			"clear",
+			"cut",
+			"date",
+			"df",
+			"dmesg",
+			"du",
+			"echo",
+			"env",
+			"false",
+			"find",
+			"free",
+			"grep",
+			"gzip",
+			"head",
+			"kill",
+			"less",
+			"ls",
+			"mkdir",
+			"mount",
+			"printf",
+			"ps",
+			"pwd",
+			"rm",
+			"sed",
+			"sh",
+			"sleep",
+			"sort",
+			"stat",
+			"tail",
+			"tar",
+			"top",
+			"touch",
+			"tr",
+			"true",
+			"uname",
+			"uptime",
+			"vi",
+			"wc",
+			"which",
+			"xargs"
+		]
+	},
+	"apk": {
+		"path": "/usr/bin/apk",
+		"bytes": 391996,
+		"sha256": "2899e135c6d65d7514867eeef80dd0f70e4cc1b7aef6eea290bb38de2a497d1c",
+		"version": "apk-tools 2.14.13-r0",
+		"arch": "wasm32",
+		"signed": false
+	},
+	"repo": {
+		"path": "/repo/wasm",
+		"arch": "wasm32",
+		"index": {
+			"path": "/repo/wasm/wasm32/APKINDEX.tar.gz",
+			"bytes": 308,
+			"sha256": "c4223fdf4412f143b5304cdb3bc3e4478b14054bf0ff4fc9eb8435424fee8360"
+		},
+		"packages": [
+			{
+				"name": "hello",
+				"version": "1.0-r0",
+				"path": "/repo/wasm/wasm32/hello-1.0-r0.apk",
+				"bytes": 3794,
+				"sha256": "791eae1f02c1f185d6b5f3c0c61b1e24805267778da605080203dad80bd89b13",
+				"payload": "wasm32"
+			}
+		]
+	},
+	"entries": [
+		{
+			"path": "/bin",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/dev",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/etc",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/home",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/lib",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/proc",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/repo",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/root",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/sbin",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/tmp",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/usr",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/var",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/etc/apk",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/home/user",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/lib/apk",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/repo/wasm",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/usr/bin",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/var/cache",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/var/tmp",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/lib/apk/db",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/repo/wasm/wasm32",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/var/cache/apk",
+			"kind": "dir",
+			"mode": "0755"
+		},
+		{
+			"path": "/image.json",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 4411,
+			"sha256": "b84f8c5fccbdfebb93c5f7d1309c9919566b4d47b84182923cf99f9e7433d784",
+			"url": "image/image.json"
+		},
+		{
+			"path": "/bin/busybox",
+			"kind": "file",
+			"mode": "0755",
+			"bytes": 1383295,
+			"sha256": "d7672103aef6aa7852a4de5018c65680ecf5625a9d78044b013cf78cc51e90bd",
+			"url": "image/bin/busybox"
+		},
+		{
+			"path": "/dev/null",
+			"kind": "file",
+			"mode": "0666",
+			"bytes": 0,
+			"sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			"url": "image/dev/null"
+		},
+		{
+			"path": "/etc/hostname",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 10,
+			"sha256": "6406941a3e70226f347058d35f5ba80854b7f68ef71db5dc35f14eae18beb2e8",
+			"url": "image/etc/hostname"
+		},
+		{
+			"path": "/etc/passwd",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 71,
+			"sha256": "c688483f7b057cd10d0beda108e8bc272483954fce1d882b874a2b9a7e592024",
+			"url": "image/etc/passwd"
+		},
+		{
+			"path": "/etc/profile",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 55,
+			"sha256": "cad5bb1bea9e64542521df24bd5b05765d592e1463c0211489ceecbe6ca53ac5",
+			"url": "image/etc/profile"
+		},
+		{
+			"path": "/etc/resolv.conf",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 78,
+			"sha256": "9fbcd055d9d09714de831552297c0152d59ae4dd70850d3d335f1b396702f839",
+			"url": "image/etc/resolv.conf"
+		},
+		{
+			"path": "/etc/apk/arch",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 7,
+			"sha256": "9a17b77fb5fc22ef0c2ba1dbbcb56b5d0aabbcff5959d195a778b8b652369441",
+			"url": "image/etc/apk/arch"
+		},
+		{
+			"path": "/etc/apk/repositories",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 11,
+			"sha256": "e3796bf95ebc12f0c3602232f5855c5aa83023b8b598a721616570c9bbc1815f",
+			"url": "image/etc/apk/repositories"
+		},
+		{
+			"path": "/etc/apk/world",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 0,
+			"sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			"url": "image/etc/apk/world"
+		},
+		{
+			"path": "/usr/bin/apk",
+			"kind": "file",
+			"mode": "0755",
+			"bytes": 391996,
+			"sha256": "2899e135c6d65d7514867eeef80dd0f70e4cc1b7aef6eea290bb38de2a497d1c",
+			"url": "image/usr/bin/apk"
+		},
+		{
+			"path": "/lib/apk/db/installed",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 0,
+			"sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			"url": "image/lib/apk/db/installed"
+		},
+		{
+			"path": "/lib/apk/db/lock",
+			"kind": "file",
+			"mode": "0600",
+			"bytes": 0,
+			"sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			"url": "image/lib/apk/db/lock"
+		},
+		{
+			"path": "/lib/apk/db/scripts.tar",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 1024,
+			"sha256": "5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef",
+			"url": "image/lib/apk/db/scripts.tar"
+		},
+		{
+			"path": "/lib/apk/db/triggers",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 0,
+			"sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			"url": "image/lib/apk/db/triggers"
+		},
+		{
+			"path": "/repo/wasm/wasm32/APKINDEX.tar.gz",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 308,
+			"sha256": "c4223fdf4412f143b5304cdb3bc3e4478b14054bf0ff4fc9eb8435424fee8360",
+			"url": "image/repo/wasm/wasm32/APKINDEX.tar.gz"
+		},
+		{
+			"path": "/repo/wasm/wasm32/hello-1.0-r0.apk",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 3794,
+			"sha256": "791eae1f02c1f185d6b5f3c0c61b1e24805267778da605080203dad80bd89b13",
+			"url": "image/repo/wasm/wasm32/hello-1.0-r0.apk"
+		},
+		{
+			"path": "/bin/ash",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/awk",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/cat",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/clear",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/cut",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/date",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/df",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/dmesg",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/du",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/echo",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/env",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/false",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/find",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/free",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/grep",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/gzip",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/head",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/kill",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/less",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/ls",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/mkdir",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/mount",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/printf",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/ps",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/pwd",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/rm",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/sed",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/sh",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/sleep",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/sort",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/stat",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/tail",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/tar",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/top",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/touch",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/tr",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/true",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/uname",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/uptime",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/vi",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/wc",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/which",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/xargs",
+			"kind": "symlink",
+			"target": "busybox"
+		}
+	]
+}

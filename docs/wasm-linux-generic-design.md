@@ -176,3 +176,23 @@ hello 级；拆成可判定的台阶，避免用“能 clone”冒充“能自�
   fork/dlopen** 的程序；glibc 二进制/x86 ELF 不在范围。
 - 不 vendor Linux 内核；`tombl/linux` 只作为 ABI/行为参考。第三方 musl
   端口与 distro 补丁按 MIT/原许可证保留出处。
+
+## 7. 当前实现档位（2026-11-30 追加）
+
+- `tools/wasm-git/build-git.sh` 已产出静态 `git.wasm`（2.55.0，`NO_CURL`），
+  `check-git.mjs` 覆盖 `git --version` / init / add / commit / rev-parse，
+  import 仅 `linux.syscall` 与 `linux.get_thread_area`。
+- §5 的 **V1-V3 走显式 opt-in 的宿主 spawn 桥**：`linux-host.mjs` 的 syscall
+  1000 让 wasm guest 发起 native `git` / `make`，路径（cwd、绝对路径参数、
+  路径型环境变量）映射进 guest root；`check-bootstrap.mjs` 在一个 guest root
+  会话里完成 clone → wasm git 解析 HEAD → make → 验证。这个档位依赖宿主
+  native 二进制，**不是 V4**。
+- V1 的 GitHub HTTPS 已在 2026-11-30 实测：经本机代理（`https_proxy`）
+  `node tools/wasm-git/check-bootstrap.mjs --https --v1-only` 输出
+  `PASS: V1 clone from https://github.com/c6lang/c6os.git (wasm guest ->
+  host spawn bridge), HEAD=a2c50ac55a9914833d86f688993d93330ea71f4b`，rc=0。
+  这次 clone 由 wasm guest 发起的宿主 spawn 桥执行 native git，**不是 V4
+  纯 wasm**；默认不带 `--https` 时仍用 `file://` 本地入口以保持可离线复现。
+- V4 的具体缺口：guest 内静态 curl/OpenSSL、真正的 `clone/execve/wait4/
+  pipe2` 或 posix_spawn 桥、socket/getaddrinfo 网络链、wasm 化的 make 与
+  编译器、持久块设备和配额；详见 `tools/wasm-git/README.md`。

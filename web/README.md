@@ -1,19 +1,33 @@
-# web/ — 浏览器 TUI agent 与 GitHub Pages 部署
+# web/ — 浏览器 Pages 站点（Alpine TTY 根页面 + 旧 TUI）
 
-这个目录是 c6os wasm Linux ABI 后端的浏览器前端：真实 `uya-agent.wasm`
-（约 17 MB）在专用 Worker 里跑 `--tui`，xterm.js 负责终端渲染，键盘/终端
-字节通过 SharedArrayBuffer 与 Worker 往返。
+这个目录是 c6os wasm Linux ABI 后端的浏览器前端。GitHub Pages 的根页面
+（`index.html`）是 **wasm Alpine BusyBox + apk TTY**：预构建的 wasm 基础用户态
+（源码和生成资产在 `web/alpine/`），包含 43 个 BusyBox applet、真实的
+`apk-tools 2.14.13-r0`（wasm32）和本地 `/repo/wasm` 仓库；它不是官方完整
+Alpine，也不是模拟器。原有的 uya-agent TUI（真实 `uya-agent.wasm` 约 17 MB
+在专用 Worker 里跑 `--tui`）保留在 **`agent.html`**。
+
+两个页面都用 xterm.js 渲染，键盘/终端字节通过 SharedArrayBuffer 与 Worker
+往返。所有页面内引用都是相对路径，可在项目页子路径
+`https://<user>.github.io/<repo>/` 下工作，不依赖 `/wasm/` 之类的根路径
+alias，也没有 CDN。
 
 `make wasm-pages` 会把站点装配到 **`web/dist/`**（已由 `web/.gitignore` 排除，
 不要提交构建产物）：
 
 ```text
 web/dist/
-  index.html                  TUI 页面（来源 web/index-tui.html）
-  tui.js                      xterm + SAB 页面侧逻辑
-  config.js                   构建时生成的 __B3_DEFAULTS__（默认 {}）
-  host-worker.js              c6os.wasm + uya-agent.wasm 执行体
-  net-worker.js               WebSocket relay + 浏览器 DoH（嵌套 Worker）
+  index.html                  Alpine TTY 页面（来源 web/alpine/index.html）
+  alpine-page.js              Alpine 页面 xterm + SAB 驱动
+  alpine-worker.bundle.js     Worker：真实 linux-host/vfs + 43 applet + apk 完整镜像
+  tty-layout.mjs              页面/Worker 共用的 SAB 布局
+  image.json                  Alpine 镜像清单（目录/文件/symlink + apk/repo 元数据 + sha256）
+  image/**                    清单里的普通文件（busybox、usr/bin/apk、etc/apk、lib/apk/db、repo/wasm）
+  agent.html                  旧 uya-agent TUI 页面（来源 web/index-tui.html）
+  tui.js                      旧 TUI 的 xterm + SAB 页面侧逻辑
+  config.js                   构建时生成的 __B3_DEFAULTS__（默认 {}，旧 TUI 使用）
+  host-worker.js              旧 TUI：c6os.wasm + uya-agent.wasm 执行体
+  net-worker.js               旧 TUI：WebSocket relay + 浏览器 DoH（嵌套 Worker）
   coi-serviceworker.js        补 COOP/COEP，启用 SharedArrayBuffer
   vendor/xterm/{xterm.js,xterm.css,LICENSE,VERSION}
   wasm/c6os.wasm              build/wasm-load/c6os.wasm
@@ -21,9 +35,9 @@ web/dist/
   .nojekyll                   关闭 GitHub Pages 的 Jekyll 处理
 ```
 
-所有页面内引用都是相对路径（`./tui.js`、`vendor/...`、`wasm/...`），页面和
-Service Worker 都能在项目页子路径 `https://<user>.github.io/<repo>/` 下工作，
-不依赖 `/wasm/` 之类的根路径 alias，也没有 CDN。
+所有页面内引用都是相对路径（`./alpine-page.js`、`./tui.js`、`vendor/...`、
+`wasm/...`）；Alpine `image/**` 只随站点提供普通文件，applet symlink 由
+`image.json` 描述，不落地成实体文件。
 
 ## 构建
 
@@ -34,10 +48,33 @@ make wasm-pages
 - 只复制 `build/wasm-load/c6os.wasm` 和 `build/wasm-probe/uya-full/agent.wasm`；
   后者缺失时目标会先执行一次 `bash tools/wasm-probe/uya-full/run.sh`（只读复用
   P1b 构建，不会每次重编 17 MB）。
+- Alpine 资产（`web/alpine/index.html`、bundle、`image.json`、`image/**`）
+  是已提交的预构建产物，本构建只复制、不重编；构建前会校验 `image.json`
+  里每个文件（`bin/busybox`、`usr/bin/apk`、`repo/wasm/**` 等）的字节数/
+  sha256，失败时不会清空旧 `web/dist/`。资产源头是
+  `bash tools/wasm-alpine-image/build-image.sh` →
+  `node tools/wasm-alpine-pages/browser/build.mjs` →
+  `node tools/wasm-alpine-pages/browser/install-web.mjs`。
+- `web/index-tui.html` 始终输出为 `agent.html`，旧 TUI 能力不随根页面切换而
+  删除。
 - 目标可重复执行，结果幂等（构建前清空 `web/dist/`）。
 - 页面源码里没有 API key；密钥只在浏览器运行时输入。
 
-本地验收（GitHub Pages 语义：无 COOP/COEP 自定义头、无根路径 alias、
+Alpine 根页面可以单独做无浏览器验收：
+
+```sh
+make wasm-pages
+node tools/wasm-browser/check-pages-alpine.mjs --root web/dist
+# 末行：PASS: Alpine Pages layout
+```
+
+它会检查根 `index.html` 是 Alpine TTY 页、资源全部相对、页面/Worker/
+`tty-layout` 的 `ASSET_VERSION` 一致、`image.json` 中 busybox/apk/
+`repo/wasm` 的字节数/sha256 与实体一致、`etc/apk/arch=wasm32`、
+`agent.html` 存在，并用本地 HTTP server 取 `/`、bundle、`image.json`、
+busybox、apk、repo index/package、`agent.html` 均为 200。
+
+完整 TUI 验收（GitHub Pages 语义：无 COOP/COEP 自定义头、无根路径 alias、
 未知路径 404）：
 
 ```sh
@@ -47,9 +84,10 @@ make check-wasm-pages
 它会用 `tools/wasm-browser/serve-pages.mjs` 在 `http://127.0.0.1:<port>/c6os/`
 提供 `web/dist/`，起本地 relay（出网默认经 `http://127.0.0.1:2334`，可用
 `RELAY_PROXY` 覆盖），source `~/opencode-suppurt.conf` 后经 CDP 把配置注入
-**localStorage**；验收首跑「缺配置先弹设置面板」、COI 生效、TUI 首帧、`hi` +
-回车后的真实回复（非 mock），截图 `build/wasm-browser/pages.png`，并扫描
-`web/dist/` 与页面源码无 API key 模式。成功末行是 `B4-OK`；外部不可达时打印
+**localStorage**；验收导航到 `/c6os/agent.html`（根 `/c6os/` 现在是 Alpine
+TTY），验证「缺配置先弹设置面板」、COI 生效、TUI 首帧、`hi` + 回车后的真实
+回复（非 mock），截图 `build/wasm-browser/pages.png`，并扫描 `web/dist/` 与
+页面源码无 API key 模式。成功末行是 `B4-OK`；外部不可达时打印
 `SKIP: no egress (...)` 并以 0 退出。
 
 手动本地预览：
@@ -57,13 +95,15 @@ make check-wasm-pages
 ```sh
 make wasm-pages
 node tools/wasm-browser/serve-pages.mjs --port 8080
-# 打开 http://127.0.0.1:8080/c6os/
+# 根页面（Alpine TTY）：http://127.0.0.1:8080/c6os/
+# 旧 uya-agent TUI：  http://127.0.0.1:8080/c6os/agent.html
 ```
 
 ## 预置 relay（可选）
 
-GitHub Pages 首屏可以预填站点内置的 relay/Base URL/Model，让用户**只填
-API key**。默认值在构建时用环境变量注入，不写进源码：
+旧 TUI 页（`agent.html`）首屏可以预填站点内置的 relay/Base URL/Model，让用户
+**只填 API key**；Alpine 根页面不使用 `config.js`，它没有 relay/API 配置。
+默认值在构建时用环境变量注入，不写进源码：
 
 ```sh
 PAGES_RELAY_URL='wss://relay.ersunfu.cn/public' \
@@ -98,7 +138,42 @@ make wasm-pages
 GitHub Pages 只做静态托管：**页面可以放在 Pages，relay 必须单独部署**（见下节）。
 推荐用独立的 `gh-pages` 分支部署，避免把 17 MB 构建产物混进主分支历史。
 
-### 方式 A：gh-pages 分支（推荐）
+### 方式 A：push `main` 自动部署（推荐）
+
+`.github/workflows/pages.yml` 在每次 push 到 `main`（也支持 Actions 页面
+`Run workflow` 手动触发）时自动构建并发布：
+
+1. checkout `main`，从**已发布的 `gh-pages` 分支**取出
+   `wasm/c6os.wasm` 和 `wasm/uya-agent.wasm`（这两个二进制不在 main，
+   17 MB 的 agent 需要 Uya 编译器，CI 不重建）；
+2. 运行 `node tools/wasm-browser/build-pages.mjs --root web/dist`；
+3. 把 `web/dist` 推到 `gh-pages` 分支；如果内容没有变化，日志打印
+   `no page changes` 且不产生空提交。
+
+工作流内置的公开默认值（与线上页面一致，可在一个地方改）：
+
+```yaml
+PAGES_RELAY_URL: https://relay.ersunfu.cn/public
+PAGES_BASE_URL: https://opencode.ai/zen/go/v1/
+PAGES_MODEL: hy4-flash-free
+```
+
+没有 API key；页面仍由用户在本机 localStorage 填写。
+
+约束：
+
+- 仓库 Actions 必须允许 `contents: write`，且 `gh-pages` 不能被 branch
+  protection/ruleset 阻止 force push；
+- Pages 的 Source 必须保持 **Deploy from a branch → gh-pages / (root)**。
+  如果切成 **GitHub Actions**，workflow 仍会推 `gh-pages`，但 Pages 不会
+  再发布该分支；
+- 工作流**复用已发布 wasm**：只改 `web/` 或构建脚本会自动生效；如果内核/
+  默认 agent 的 wasm 变了，需要先在本地 `make wasm-pages` 并用同一套流程
+  更新 `gh-pages` 的 `wasm/`，CI 不会重建它们；
+- 首次从手工部署切换过来时，Git 可能因文件 mode 差异产生一次
+  mode-only 提交（内容不变），之后无变化时不再提交。
+
+### 方式 A2：手动 gh-pages 分支（CI 不可用时的回退）
 
 ```sh
 make wasm-pages
@@ -196,3 +271,34 @@ socket**。`net-worker.js` 因此通过 WebSocket 连接一个独立部署的
   首帧。构建/验收超时可用 `B4_TIMEOUT_MS`、`B4_REPLY_TIMEOUT_MS` 调大。
 - 出口不可达（relay 连不上 / DoH 被挡 / 配置缺失）时验收打印
   `SKIP: no egress (...)`，不会用 mock 回复冒充成功。
+
+## 许可证与 NOTICE（部署）
+
+`web/dist/` 除了页面、`image/**` 和 `wasm/**`，还会发布一个**站点根静态
+目录 `licenses/`**（来源 `web/alpine/licenses/`，由
+`tools/wasm-browser/build-pages.mjs` 原样复制）：
+
+```text
+web/dist/licenses/
+  NOTICE.md
+  BusyBox-GPL-2.0.txt
+  apk-tools-GPL-2.0.txt
+  apk-tools-libfetch-BSD.txt
+  musl-MIT.txt
+  zlib.txt
+  hello-MIT.txt
+  c6os-Apache-2.0.txt
+```
+
+- `licenses/` **不是 guest 镜像文件**：不要把它写进 `image.json`，也不要
+  放进 `image/**`。`check-pages-alpine.mjs` 会断言 `image.json` 没有把
+  `licenses/` 当成 guest 条目。
+- Alpine 根页面 footer 有 `licenses/` 短链接（`./licenses/NOTICE.md`），
+  不影响终端输入。
+- 构建前会校验 8 个许可证/NOTICE 文件存在（>= 500 B），构建后按 sha256
+  校验复制结果；`check-pages-alpine.mjs` 还会检查页面链接、GPL/MIT/Zlib/
+  Apache 文本和 NOTICE 里的真实 pin。
+- 完整合规说明（组件 pin、版权、GPL-2.0 源码获取与书面 offer、法律审查
+  边界）见 [`../docs/wasm-alpine-licensing.md`](../docs/wasm-alpine-licensing.md)。
+- 上游版权不因编译成 wasm 而改变；本镜像是**非官方 Alpine**，不是法律
+  意见，商业分发前请做独立法律审查。

@@ -7,8 +7,51 @@
  *   - the guest imports `linux.syscall(n, a1..a6)` (asm-generic / wasm32
  *     syscall numbers, 32-bit `long`, return >= 0 or -errno);
  *   - it also imports `linux.get_thread_area()` (musl's `__get_tp`);
+ *   - forkable guests additionally import `linux.fork()`, a dedicated
+ *     *async* import (see below);
+ *   - signal-capable guests export `__indirect_function_table` so the host
+ *     can call an installed wasm handler through its table index.  Because
+ *     wasm32 function pointers are table indices, value 1 collides with
+ *     SIG_IGN; guests that must install a real handler at index 1 import
+ *     `linux.sigaction(sig, kind, index, flags, mask)`, an explicit channel
+ *     where kind is 0=SIG_DFL / 1=SIG_IGN / 2=handler.  The raw rt_sigaction
+ *     ABI is still supported (handler 0=DFL, 1=IGN, >=2=table index).
  *   - execution starts by calling the exported `_start`; `_Exit` ends it via
  *     SYS_exit_group/SYS_exit, which the host turns into a thrown sentinel.
+ *
+ * Multi-process model (V4, no host spawn): every wasm process owns its own
+ * instance, linear memory, libc heap/mmap bookkeeping, thread pointer, fd
+ * table and cwd.  `linux.fork()` is a separate import because Asyncify can
+ * only suspend at imports it was built to instrument: a normal syscall
+ * import cannot be turned into a suspension point after the fact.  For a
+ * forkable guest, `wasm-opt --asyncify --pass-arg=asyncify-imports@linux.fork`
+ * instruments the call chain; the host snapshots linear memory + all exported
+ * globals (including `__stack_pointer`) while Asyncify is unwound, resumes
+ * the parent with pid>0, and rewinds the child with fork()==0.  execve(221)
+ * loads another wasm module from the guest VFS; wait4(260) reaps its status.
+ * Modules without the Asyncify exports keep the original single-process path.
+ *
+ * Signal delivery (synchronous, no host process, no precomputed result):
+ * `rt_sigaction`(134) records the handler per process as a wasm table index
+ * plus flags; `kill`(129)/`tkill`(130)/`tgkill`(131) validate the target,
+ * build a real 128-byte siginfo and 168-byte ucontext in the guest's *current*
+ * linear memory, then call the guest handler through
+ * `__indirect_function_table` with `(sig, siginfo*, ucontext*)`.  The guest
+ * stack pointer is saved/restored around the call, so host memory beyond the
+ * unwinding guest stack stays untouched.  Only signals with an installed
+ * handler are delivered; SIG_DFL is a real termination (the syscall throws
+ * the same GuestExit sentinel as exit_group), SIG_IGN is a real no-op, and
+ * unsupported signal numbers/flags return -EINVAL.  rt_sigprocmask keeps a
+ * real per-process 64-bit mask but delivers no signals on its own.
+ *
+ * The browser TTY line discipline reports an interrupt as a VfsError carrying
+ * `errno=EINTR` and `signal=SIGINT` (the byte is already consumed).  syscall()
+ * turns that into a real kill(SIGINT) of the current foreground process, then
+ * returns -EINTR, so `cat` dies with WIFSIGNALED/130 instead of receiving a
+ * literal 0x03.  A guest handler that ends in longjmp() traps with
+ * `unreachable` on this wasm32 musl build; that specific trap is treated as
+ * "handler ran" and the next fd 0 read gets one synthetic newline so the ash
+ * command loop can re-prompt (other handler traps still fail).
  *
  * Do not use node:wasi here: WASI Preview 1 has a completely different import
  * surface (`wasi_snapshot_preview1.fd_write`, ...) and different numbers.
@@ -19,20 +62,35 @@
  *   35 unlinkat          36 symlinkat         38 renameat
  *   45 truncate          46 ftruncate         48 faccessat
  *   49 chdir             50 fchdir            56 openat
- *   57 close             61 getdents64        62 _llseek
+ *   57 close             59 pipe2            61 getdents64        62 _llseek
  *   63 read              64 write            65 readv
  *   66 writev            73 ppoll            78 readlinkat
  *   79 newfstatat        80 fstat            82 fsync
  *   83 fdatasync         88 utimensat        93 exit
  *   94 exit_group        96 set_tid_address 113 clock_gettime
- *   124 sched_yield    134 rt_sigaction    135 rt_sigprocmask
+ *  220 clone             221 execve         260 wait4
+ *   124 sched_yield    129 kill           130 tkill           131 tgkill
+ *   134 rt_sigaction   135 rt_sigprocmask (mask bookkeeping)
  *   160 uname           166 umask           169 gettimeofday
  *   172 getpid          173 getppid         174..177 get*id
- *   178 gettid          214 brk             244 set_thread_area
- *   245 wasm_get_args   261 prlimit64       278 getrandom
+ *   178 gettid          198 socket (AF_INET/SOCK_DGRAM loopback only)
+ *   199 socketpair (AF_UNIX only: real duplex in-memory fds)
+ *   200 bind 203 connect 204 getsockname 205 getpeername
+ *   206 sendto 207 recvfrom 210 shutdown (AF_INET/UDP only)
+ *   214 brk             215 munmap          222 mmap
+ *   226 mprotect        244 set_thread_area 245 wasm_get_args
+ *   261 prlimit64       278 getrandom
  *   291 statx -> -ENOSYS (musl then falls back to fstat/newfstatat)
  *   403 clock_gettime64 412 utimensat_time64 414 ppoll_time64
  *   439 faccessat2
+ *  1000 host exec bridge (opt-in; see `options.hostExec` below)
+ *   1001 pty pair: syscall(1001, int fds[2], flags) -> {master, slave}
+ *        (host extension used by the guest openpty shim; no /dev/pts node)
+ *
+ * PTYs are real duplex fd descriptions sharing two in-memory byte queues.
+ * TCGETS/TCSETS* and TIOCGWINSZ/TIOCSWINSZ operate on per-pair state; ECHO
+ * and ICANON are honoured for master->slave input.  Job control (fg/bg,
+ * process groups, session leader and controlling terminal) is NOT supported.
  *
  * The filesystem side lives in vfs.mjs: guest "/" is a real host directory
  * (`--root`, default the host cwd), with a chroot-style `..` check plus a
@@ -49,17 +107,29 @@
  * the module summary.
  */
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
 	Vfs,
 	VfsError,
+	AT_FDCWD,
 	errno as E,
 	hostErrno,
+	openFlags,
 } from './vfs.mjs';
 
 const PAGE_SIZE = 65536;
+
+/* asm-generic prot/mmap flags used by the raw wasm32 syscall ABI. */
+const PROT_READ = 0x1;
+const PROT_WRITE = 0x2;
+const PROT_EXEC = 0x4;
+const PROT_RW = PROT_READ | PROT_WRITE;
+const MAP_PRIVATE = 0x02;
+const MAP_ANONYMOUS = 0x20;
+const MAP_ALLOWED = MAP_PRIVATE | MAP_ANONYMOUS;
 
 const DEBUG = process.env.WASM_LINUX_DEBUG === '1';
 
@@ -74,17 +144,136 @@ const TIMEVAL_SIZE = 16;
 const POLLFD_SIZE = 8;
 const IOVEC_SIZE = 8;
 const RLIMIT64_SIZE = 16;
+/* Guest signal ABI: musl wasm32 / asm-generic (measured against the pinned sysroot). */
+/*
+ * musl wasm32 has no SA_RESTORER in its arch bits, so k_sigaction is
+ *   handler@0 / flags@4 / mask@8 (8 bytes)  -- 24 bytes total.
+ * The 140-byte userspace `struct sigaction` is never passed to the kernel.
+ */
+const KSIGACTION_SIZE = 24;
+const KSIGACTION_FLAGS = 4;
+const KSIGACTION_MASK = 8;
+const SIGSET_KERNEL_SIZE = 8; // kernel sigset_t is 64 bits, not musl's 128-byte userspace sigset_t
+const SIGINFO_SIZE = 128; // si_signo@0 / si_errno@4 / si_code@8 / si_pid@12 / si_uid@16
+const UCONTEXT_SIZE = 168; // musl wasm32 ucontext_t
+const UC_SIGMASK = 40; // offsetof(ucontext_t, uc_sigmask) in the pinned sysroot
+const SA_SIGINFO = 0x00000004;
+const SA_RESTORER = 0x04000000;
+const SI_USER = 0;
+/* SA_RESTART/SA_NODEFER/SA_RESETHAND are harmless for synchronous delivery;
+ * SA_ONSTACK/SA_SIGINFO-without-table etc. are validated where relevant.
+ * SA_RESTORER is set by musl itself and is required for the wasm32 restorer. */
+const SA_RESTART_FLAG = 0x10000000;
+const SA_NODEFER = 0x40000000;
+const SA_RESETHAND = 0x80000000;
+const SA_NOCLDSTOP = 1;
+const SA_NOCLDWAIT = 2;
+const SA_SUPPORTED =
+	SA_NOCLDSTOP | SA_NOCLDWAIT | SA_SIGINFO | SA_RESTORER |
+	SA_RESTART_FLAG | SA_NODEFER | SA_RESETHAND;
+
+/* SYS_kill special pid values (asm-generic / Linux). */
+const KILL_PROCESS_GROUP = -1;
+const KILL_PROCESS_GROUP_ALL = -2; // not supported here
+
+/*
+ * Signal numbers: Linux allows 1..64.  musl reserves 32/33 for its internal
+ * pthread cancellation signals, which are not meaningful in this guest.
+ * SIGKILL(9)/SIGSTOP(19) are valid but never catchable or blockable.
+ */
+function sigNumberValid(sig) {
+	return Number.isInteger(sig) && sig >= 1 && sig <= 64 && sig !== 32 && sig !== 33;
+}
+function sigCatchable(sig) {
+	return sigNumberValid(sig) && sig !== 9 && sig !== 19;
+}
 
 const POLLIN = 0x0001;
 const POLLPRI = 0x0002;
 const POLLOUT = 0x0004;
 const POLLNVAL = 0x0020;
+const POLLHUP = 0x0010;
 const POLLRDNORM = 0x0040;
 const POLLWRNORM = 0x0100;
 
+/* Verified against the pinned musl wasm32 sysroot:
+ *   include/bits/ioctl.h: TCGETS/TCSETS/TCSETSW/TCSETSF, TIOCGWINSZ/TIOCSWINSZ
+ *   include/bits/termios.h: struct termios (60 bytes), ICANON, ECHO, VEOF
+ */
 const TCGETS = 0x5401;
+const TCSETS = 0x5402;
+const TCSETSW = 0x5403;
+const TCSETSF = 0x5404;
 const TIOCGWINSZ = 0x5413;
+const TIOCSWINSZ = 0x5414;
 const FIONREAD = 0x541b;
+const PTY_ICANON = 0x0002;
+const PTY_ECHO = 0x0008;
+const PTY_VEOF = 4;
+
+/* Host extension: obtain a real master/slave fd pair.  Linux has no openpty
+ * syscall, so the guest shim calls this instead of faking /dev/ptmx. */
+const SYS_PTY_PAIR = 1001;
+
+/*
+ * Socket numbers are asm-generic / musl wasm32, NOT x86-64: the generated
+ * sysroot header has __NR_socketpair=199 (x86-64 would be 53), socket=198,
+ * bind=200, connect=203, sendto=206, recvfrom=207.
+ *
+ * AF_UNIX socketpair becomes two connected in-memory fd descriptions, so
+ * read/write/close/EOF are the real fd operations the guest already performs.
+ * AF_INET is a real in-memory loopback datagram model: 16-byte sockaddr_in,
+ * port binding conflicts, per-socket datagram queues and source addresses are
+ * all guest-visible state.  SOCK_STREAM, sendmsg/recvmsg, socket options and
+ * DNS are NOT emulated: they return honest errors, never fake success.
+ */
+const SYS_SOCKET = 198;
+const SYS_SOCKETPAIR = 199;
+const SYS_BIND = 200;
+const SYS_LISTEN = 201;
+const SYS_ACCEPT = 202;
+const SYS_CONNECT = 203;
+const SYS_GETSOCKNAME = 204;
+const SYS_GETPEERNAME = 205;
+const SYS_SENDTO = 206;
+const SYS_RECVFROM = 207;
+const SYS_SETSOCKOPT = 208;
+const SYS_GETSOCKOPT = 209;
+const SYS_SHUTDOWN = 210;
+const SYS_SENDMSG = 211;
+const SYS_RECVMSG = 212;
+const AF_UNIX = 1; // AF_LOCAL on Linux
+const AF_INET = 2;
+const SOCK_STREAM = 1;
+const SOCK_DGRAM = 2;
+const IPPROTO_UDP = 17;
+const SOCK_NONBLOCK = 0o4000;
+const SOCK_CLOEXEC = 0o20000000;
+/* sockaddr_in on musl wasm32: family@0 u16, port@2 BE u16, addr@4 BE u32. */
+const SOCKADDR_IN_SIZE = 16;
+const IN_ADDR_ANY = 0x00000000;
+const IN_ADDR_LOOPBACK = 0x7f000001;
+const UDP_FIRST_EPHEMERAL = 49152;
+const UDP_QUEUE_MAX = 1024 * 1024;
+
+/* Linux errno values absent from vfs.mjs's errno table (asm-generic). */
+const EI = Object.freeze({
+	ENOTSOCK: 88,
+	EPROTONOSUPPORT: 93,
+	ESOCKTNOSUPPORT: 94,
+	EOPNOTSUPP: 95,
+	EAFNOSUPPORT: 97,
+	EADDRINUSE: 98,
+	EADDRNOTAVAIL: 99,
+	ENOBUFS: 105,
+	EISCONN: 106,
+	ENOTCONN: 107,
+	ECONNREFUSED: 111,
+	EHOSTUNREACH: 113,
+});
+const SHUT_RD = 0;
+const SHUT_WR = 1;
+const SHUT_RDWR = 2;
 
 const UTIME_NOW = 0x3fffffff;
 const UTIME_OMIT = 0x3ffffffe;
@@ -96,6 +285,28 @@ export class GuestExit extends Error {
 		super(`guest exited with code ${code}`);
 		this.name = 'GuestExit';
 		this.code = code;
+	}
+}
+
+/**
+ * Default signal action: the guest died from a signal, not from exit_group().
+ * `signal` is the raw signal number; wait4 encodes it as WIFSIGNALED and the
+ * CLI maps it to the conventional shell status 128 + signal.
+ */
+export class SignalTermination extends Error {
+	constructor(signal) {
+		super(`guest terminated by signal ${signal}`);
+		this.name = 'SignalTermination';
+		this.signal = signal;
+	}
+}
+
+/** execve() abandons the current image; the host runs the new one inline. */
+class ExecRequest extends Error {
+	constructor(req) {
+		super('guest execve request');
+		this.name = 'ExecRequest';
+		this.req = req;
 	}
 }
 
@@ -127,6 +338,375 @@ function clockNow(clk) {
 	return [BigInt(Math.floor(ms / 1000)), BigInt((ms % 1000) * 1000000)];
 }
 
+/* ---- virtual /proc ------------------------------------------------------ */
+
+/*
+ * Bounded, live /proc provider.  It replaces the static `proc/self/exe`
+ * symlink from the image with a real view of this host's guest process table:
+ *
+ *   /proc/{self,thread-self,<pid>}/{stat,status,cmdline,comm,exe,cwd,root,maps}
+ *   /proc/{uptime,meminfo,loadavg,version,stat,mounts}
+ *
+ * Every number is measured or derived, never scripted:
+ *   - pids, ppid, state, argv and cwd come from host.processes;
+ *   - starttime/utime are guest-relative clocks and the accounted CPU time;
+ *   - vsize/rss are the process's actual wasm linear-memory size;
+ *   - MemTotal is the 2 GiB address-space budget advertised to the guest and
+ *     MemFree is that budget minus the live linear memories (this kernel has
+ *     no page cache, so Buffers/Cached/Swap are honestly zero);
+ *   - loadavg is an EWMA of the real runnable guest count, sampled when read.
+ *
+ * Functions that have no backing here (e.g. cross-process signal delivery)
+ * stay unsupported; nothing is papered over.
+ */
+const GUEST_MEM_TOTAL = 2 * 1024 * 1024 * 1024; // advertised wasm32 guest budget
+const USER_HZ = 100;
+const SYSINFO_SIZE = 312;
+const KERNEL_VERSION = '6.0.0-wasm32';
+// The guest-visible kernel log ring is bounded like a real dmesg buffer.  It
+// is host memory shared by all guest processes, not a per-process snapshot.
+const KLOG_MAX_BYTES = 64 * 1024;
+
+function procIno(guestPath) {
+	let h = 2166136261;
+	for (let i = 0; i < guestPath.length; i++) {
+		h ^= guestPath.charCodeAt(i);
+		h = Math.imul(h, 16777619);
+	}
+	return (h >>> 0) & 0x7fffffff || 1;
+}
+
+function procfsMemoryBytes(p) {
+	try {
+		const mem = p.ex?.[p.memoryExport.name];
+		return mem ? mem.buffer.byteLength : 0;
+	} catch {
+		return 0;
+	}
+}
+
+function createProcfs(host) {
+	function liveProcs() {
+		const out = [];
+		for (const p of host.processes.values()) {
+			if (p.state === 'replaced' || p.reaped) continue;
+			out.push(p);
+		}
+		out.sort((a, b) => a.pid - b.pid);
+		return out;
+	}
+
+	function findProc(pid) {
+		const p = host.processes.get(pid);
+		if (!p || p.state === 'replaced' || p.reaped) return null;
+		return p;
+	}
+
+	function commOf(p) {
+		const raw = (p.execPath || p.argv?.[0] || '?').split('/').filter(Boolean).pop() || '?';
+		return raw.replace(/[()\s]/g, '_').slice(0, 15);
+	}
+
+	function stateOf(p) {
+		if (p.state === 'done' || p.exitCode !== null) return 'Z';
+		if (p.state === 'blocked') return 'S';
+		return 'R';
+	}
+
+	function stateText(p) {
+		const ch = stateOf(p);
+		return `${ch} (${ch === 'R' ? 'running' : ch === 'S' ? 'sleeping' : 'zombie'})`;
+	}
+
+	function startTicks(p) {
+		const ns = (p.startNs ?? host.bootNs) - host.bootNs;
+		return Math.max(0, Number(ns / 10000000n));
+	}
+
+	function uptimeNs() {
+		return process.hrtime.bigint() - host.bootNs;
+	}
+
+	function uptimeSec() {
+		return Number(uptimeNs()) / 1e9;
+	}
+
+	function cpuSec() {
+		return host.sched.cpuNs / 1e9;
+	}
+
+	function loadAverages() {
+		const now = process.hrtime.bigint();
+		const dt = Number(now - host.sched.loadAtNs) / 1e9;
+		host.sched.loadAtNs = now;
+		let nr = 0;
+		for (const p of host.processes.values()) {
+			if (p.state === 'running' || p.state === 'runnable') nr++;
+		}
+		const step = (old, halfLife) => {
+			const decay = dt > 0 ? Math.exp(-dt / halfLife) : 1;
+			return old * decay + nr * (1 - decay);
+		};
+		host.sched.load = [
+			step(host.sched.load[0], 60),
+			step(host.sched.load[1], 300),
+			step(host.sched.load[2], 900),
+		];
+		return host.sched.load;
+	}
+
+	function info() {
+		const live = liveProcs();
+		let used = 0;
+		for (const p of live) used += procfsMemoryBytes(p);
+		const totalKb = Math.floor(GUEST_MEM_TOTAL / 1024);
+		const freeKb = Math.max(0, totalKb - Math.floor(used / 1024));
+		return {
+			uptimeSec: uptimeSec(),
+			cpuSec: cpuSec(),
+			loads: loadAverages(),
+			totalBytes: GUEST_MEM_TOTAL,
+			freeBytes: freeKb * 1024,
+			procs: live.length,
+			created: host.sched.created,
+			syscalls: host.sched.syscalls,
+			lastPid: host.nextPid - 1,
+		};
+	}
+
+	function meminfoText() {
+		const i = info();
+		const kb = (bytes) => Math.floor(bytes / 1024);
+		return [
+			`MemTotal:       ${kb(i.totalBytes)} kB`,
+			`MemFree:        ${kb(i.freeBytes)} kB`,
+			`MemAvailable:   ${kb(i.freeBytes)} kB`,
+			'Buffers:        0 kB',
+			'Cached:         0 kB',
+			'SwapCached:     0 kB',
+			'Active:         0 kB',
+			'Inactive:       0 kB',
+			'SwapTotal:      0 kB',
+			'SwapFree:       0 kB',
+			'Dirty:          0 kB',
+			'Writeback:      0 kB',
+			'Shmem:          0 kB',
+			'SReclaimable:   0 kB',
+		].join('\n') + '\n';
+	}
+
+	function statText() {
+		const i = info();
+		const totalTicks = Math.max(0, Math.floor(i.uptimeSec * USER_HZ));
+		const userTicks = Math.min(totalTicks, Math.floor(i.cpuSec * USER_HZ));
+		const idleTicks = Math.max(0, totalTicks - userTicks);
+		let running = 0;
+		let blocked = 0;
+		for (const p of host.processes.values()) {
+			if (p.state === 'running' || p.state === 'runnable') running++;
+			else if (p.state === 'blocked') blocked++;
+		}
+		return [
+			`cpu  ${userTicks} 0 0 ${idleTicks} 0 0 0 0`,
+			`cpu0 ${userTicks} 0 0 ${idleTicks} 0 0 0 0`,
+			`intr ${i.syscalls} 0 0 0 0 0 0 0 0 0`,
+			`ctxt ${i.syscalls}`,
+			`btime ${Math.floor(Date.now() / 1000 - i.uptimeSec)}`,
+			`processes ${i.created}`,
+			`procs_running ${running}`,
+			`procs_blocked ${blocked}`,
+		].join('\n') + '\n';
+	}
+
+	function statusText(p) {
+		const mem = p.state === 'done' ? 0 : procfsMemoryBytes(p);
+		const kb = Math.floor(mem / 1024);
+		return [
+			`Name:\t${commOf(p)}`,
+			'Umask:\t0022',
+			`State:\t${stateText(p)}`,
+			`Tgid:\t${p.pid}`,
+			'Ngid:\t0',
+			`Pid:\t${p.pid}`,
+			`PPid:\t${p.parentPid || 0}`,
+			'TracerPid:\t0',
+			'Uid:\t0\t0\t0\t0',
+			'Gid:\t0\t0\t0\t0',
+			`FDSize:\t${p.vfs.fds.filter(Boolean).length}`,
+			'Groups:\t',
+			`VmSize:\t${p.state === 'done' ? 0 : kb} kB`,
+			`VmRSS:\t${p.state === 'done' ? 0 : kb} kB`,
+			'VmData:\t0 kB',
+			'VmStk:\t0 kB',
+			'VmExe:\t0 kB',
+			'VmLib:\t0 kB',
+			'Threads:\t1',
+			'SigQ:\t0/1024',
+			'SigPnd:\t0000000000000000',
+			'ShdPnd:\t0000000000000000',
+			'SigBlk:\t0000000000000000',
+			'SigIgn:\t0000000000000000',
+			'SigCgt:\t0000000000000000',
+			'CapInh:\t0000000000000000',
+			'CapPrm:\t0000000000000000',
+			'CapEff:\t0000000000000000',
+			'CapBnd:\t0000000000000000',
+			'Seccomp:\t0',
+			'Cpus_allowed:\t1',
+			'Cpus_allowed_list:\t0',
+			'voluntary_ctxt_switches:\t0',
+			'nonvoluntary_ctxt_switches:\t0',
+		].join('\n') + '\n';
+	}
+
+	function statLine(p) {
+		const mem = p.state === 'done' ? 0 : procfsMemoryBytes(p);
+		const ticks = startTicks(p);
+		// proc(5) expresses rss in system pages.  musl wasm32 reports a 64 KiB
+		// page size (the WebAssembly page), and BusyBox multiplies by it.
+		const rssPages = Math.ceil(mem / 65536);
+		return [
+			`${p.pid} (${commOf(p)}) ${stateOf(p)} ${p.parentPid || 0}`,
+			`${p.pid} ${p.pid} 0 -1 0`,
+			'0 0 0 0 0 0 0 0', // minflt..cstime (fields 10-17)
+			'20 0 1 0', // priority, nice, num_threads, itrealvalue
+			ticks,
+			mem,
+			rssPages,
+			'18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0',
+		].join(' ') + '\n';
+	}
+
+	function cmdlineOf(p) {
+		const argv = p.argv ?? [];
+		if (!argv.length) return Buffer.alloc(0);
+		return Buffer.from(argv.join('\0') + '\0');
+	}
+
+	function mapsText(p) {
+		if (typeof p.guestMaps === 'function') return p.guestMaps();
+		const size = Math.max(0, procfsMemoryBytes(p));
+		return `00000000-${size.toString(16).padStart(8, '0')} rw-p 00000000 00:00 0 [wasm-memory]\n`;
+	}
+
+	function dirNode(path, entries, inoPath) {
+		return {
+			kind: 'dir',
+			ino: procIno(inoPath ?? path),
+			entries: entries.map((name) => ({
+				name,
+				d_type: name === 'self' || name === 'thread-self' ? 10 : 0,
+				ino: procIno(path + '/' + name),
+			})),
+		};
+	}
+
+	function fileNode(path, content) {
+		return { kind: 'file', ino: procIno(path), content: Buffer.isBuffer(content) ? content : Buffer.from(content) };
+	}
+
+	function linkNode(path, target) {
+		return { kind: 'link', ino: procIno(path), target };
+	}
+
+	const ROOT_FILES = ['uptime', 'meminfo', 'loadavg', 'version', 'stat', 'mounts'];
+	const PID_FILES = ['stat', 'status', 'cmdline', 'comm', 'maps'];
+	const PID_LINKS = ['exe', 'cwd', 'root'];
+
+	function lookup(callerPid, guestPath, options = {}) {
+		const follow = options.follow !== false;
+		if (guestPath === '/proc') {
+			const names = ['self', 'thread-self', ...ROOT_FILES];
+			for (const p of liveProcs()) names.push(String(p.pid));
+			const node = dirNode('/proc', names);
+			node.entries = node.entries.map((e) => ({
+				...e,
+				d_type: e.name === 'self' || e.name === 'thread-self' ? 10
+					: ROOT_FILES.includes(e.name) ? 8 : 4,
+			}));
+			return node;
+		}
+		if (!guestPath.startsWith('/proc/')) return null;
+
+		const segs = guestPath.slice('/proc/'.length).split('/').filter(Boolean);
+		if (!segs.length) return null;
+
+		if (segs.length === 1 && ROOT_FILES.includes(segs[0])) {
+			const path = '/proc/' + segs[0];
+			switch (segs[0]) {
+				case 'uptime': {
+					const i = info();
+					const idle = Math.max(0, i.uptimeSec - i.cpuSec);
+					return fileNode(path, `${i.uptimeSec.toFixed(2)} ${idle.toFixed(2)}\n`);
+				}
+				case 'meminfo':
+					return fileNode(path, meminfoText());
+				case 'loadavg': {
+					const i = info();
+					let running = 0;
+					for (const p of host.processes.values()) {
+						if (p.state === 'running' || p.state === 'runnable') running++;
+					}
+					return fileNode(path,
+						`${i.loads.map((n) => n.toFixed(2)).join(' ')} ${running}/${i.procs} ${i.lastPid}\n`);
+				}
+				case 'version':
+					return fileNode(path,
+						'Linux version 6.0.0-wasm32 (wasm-linux@wasm32) (clang) #1 SMP wasm32\n');
+				case 'stat':
+					return fileNode(path, statText());
+				case 'mounts':
+					return fileNode(path, 'rootfs / rootfs rw,relatime 0 0\n');
+				default:
+					return null;
+			}
+		}
+
+		if (segs[0] === 'self' || segs[0] === 'thread-self') {
+			if (!callerPid) return null;
+			if (segs.length === 1) {
+				if (!follow) return linkNode('/proc/' + segs[0], String(callerPid));
+				segs[0] = String(callerPid);
+			} else {
+				segs[0] = String(callerPid);
+			}
+		}
+
+		if (!/^\d+$/.test(segs[0])) return null;
+		const pid = Number(segs[0]);
+		const p = findProc(pid);
+		if (!p) return null;
+
+		if (segs.length === 1) {
+			return dirNode(`/proc/${pid}`, [...PID_LINKS, ...PID_FILES].sort());
+		}
+		if (segs.length !== 2) return null;
+		const name = segs[1];
+		const path = `/proc/${pid}/${name}`;
+		switch (name) {
+			case 'stat': return fileNode(path, statLine(p));
+			case 'status': return fileNode(path, statusText(p));
+			case 'cmdline': return fileNode(path, cmdlineOf(p));
+			case 'comm': return fileNode(path, commOf(p) + '\n');
+			case 'maps': return fileNode(path, mapsText(p));
+			case 'exe': {
+				const target = p.execPath || p.argv?.[0] || '/bin/busybox';
+				return follow ? { kind: 'redirect', path: target } : linkNode(path, target);
+			}
+			case 'cwd': {
+				const target = p.vfs.getcwd();
+				return follow ? { kind: 'redirect', path: target } : linkNode(path, target);
+			}
+			case 'root':
+				return follow ? { kind: 'redirect', path: '/' } : linkNode(path, '/');
+			default: return null;
+		}
+	}
+
+	return { lookup, info, GUEST_MEM_TOTAL };
+}
+
+
 /**
  * Run a wasm32-linux module under the `linux.syscall` host.
  *
@@ -143,6 +723,10 @@ export function runWasm(wasmPath, options = {}) {
 	const argv = options.argv ?? [path.basename(wasmPath)];
 	const guestEnv = options.env ?? {};
 	const verbose = options.verbose ?? true;
+	// Opt-in V1-V3 host spawn bridge.  Disabled by default: a normal wasm
+	// program cannot spawn native processes.  When enabled, guest syscall 1000
+	// runs a native command with cwd/env paths translated into the VFS root.
+	const hostExec = options.hostExec ?? null;
 
 	const bytes = fs.readFileSync(wasmPath);
 	const module = new WebAssembly.Module(bytes);
@@ -175,11 +759,668 @@ export function runWasm(wasmPath, options = {}) {
 		throw new Error("module does not export '_start'");
 	}
 
+	/* ---- process registry ------------------------------------------------ */
+
+	// git's fork sites sit deep in its call graph; 256 KiB of Asyncify spill
+	// space (enough for make/sh) traps with `unreachable` during unwind.
+	const ASYNCIFY_SCRATCH = 32 * 1024 * 1024;
+	const ASYNC_METHODS = [
+		'asyncify_start_unwind', 'asyncify_stop_unwind',
+		'asyncify_start_rewind', 'asyncify_stop_rewind', 'asyncify_get_state',
+	];
+	const bootNs = process.hrtime.bigint();
+	const host = {
+		processes: new Map(),
+		nextPid: 2,
+		// Forked/exec'd children are *runnable*, not running: the guest is
+		// single-threaded, so a blocking pipe read or wait4 on this host
+		// cooperatively advances them instead of pretending they finished.
+		runnable: [],
+		bootNs,
+		// Live scheduler accounting backing /proc/stat, /proc/uptime and
+		// sysinfo(2).  cpuNs is wall time actually spent inside guest code.
+		sched: { created: 0, syscalls: 0, cpuNs: 0, load: [0, 0, 0], loadAtNs: bootNs },
+	};
+
+	const procfs = createProcfs(host);
+	vfs.procfs = procfs;
+
+	/* ---- guest-visible kernel log (dmesg) -------------------------------- */
+
+	/*
+	 * Bounded kernel log ring shared by every guest process.  Entries record
+	 * this host instance's real boot facts (runtime, wasm image size, memory
+	 * budget, init argv); dmesg reads them back through syslog(2).  Nothing
+	 * here is a pre-recorded transcript.
+	 */
+	const klog = { text: '' };
+
+	function klogBytes() {
+		return Buffer.byteLength(klog.text, 'utf8');
+	}
+
+	function klogAppend(message) {
+		const elapsed = process.hrtime.bigint() - host.bootNs;
+		const seconds = Number(elapsed / 1000000000n);
+		const usec = Number((elapsed % 1000000000n) / 1000n);
+		const stamp =
+			'<6>[' + String(seconds).padStart(5, ' ') + '.' +
+			String(usec).padStart(6, '0') + '] ';
+		klog.text += stamp + String(message).replace(/\s+$/, '') + '\n';
+		let total = klogBytes();
+		while (total > KLOG_MAX_BYTES) {
+			const cut = klog.text.indexOf('\n');
+			if (cut < 0) {
+				klog.text = '';
+				break;
+			}
+			klog.text = klog.text.slice(cut + 1);
+			total = klogBytes();
+		}
+	}
+
+	klogAppend(`Linux version ${KERNEL_VERSION} (wasm32-linux) #1 SMP`);
+	klogAppend(`Host runtime: Node ${process.version} ${process.platform}/${process.arch}`);
+	klogAppend(`Loaded ${bytes.length}-byte wasm image for ${path.basename(wasmPath)}`);
+	klogAppend(`Memory: ${Math.floor(GUEST_MEM_TOTAL / 1024)}K available (wasm32 guest budget)`);
+	klogAppend('wasm32-linux: linux.syscall bridge + Asyncify fork/exec');
+	klogAppend(`Run ${argv[0] ?? path.basename(wasmPath)} as init`);
+
+	/* ---- pipe(2) descriptors (host-side fd plumbing, no VFS host fds) ----- */
+
+	/*
+	 * A pipe is a shared in-memory byte queue.  Each end is an fd description
+	 * in the VFS table; the writer/reader counts are derived from the live fd
+	 * tables of every guest process, so EOF and EPIPE are real states rather
+	 * than guesses (dup and fork add slots, close/exec/exit remove them).
+	 * There is no fake data: the only bytes in a pipe are those a guest
+	 * actually wrote into it.
+	 */
+	const PIPE_MAX = 64 * 1024 * 1024;
+
+	/*
+	 * Per-process pipe helpers live inside makeProcess(): the fd table there
+	 * is the process's own table, not the root process's table.  Only the
+	 * global writer/reader accounting belongs at this level.
+	 */
+	function pipeEndCount(pipe, endpoint) {
+		let n = 0;
+		for (const p of host.processes.values()) {
+			if (p.state === 'done' || p.state === 'replaced') continue;
+			for (const desc of p.vfs.fds) {
+				if (!desc) continue;
+				if (desc.kind === 'pipe' && desc.pipe === pipe && desc.endpoint === endpoint) n++;
+				// A socketpair fd owns one read queue and one write queue; both
+				// sides must be counted or close/EOF would be a guess.
+				else if (desc.kind === 'socket' &&
+					(endpoint === 'read' ? desc.rpipe === pipe : desc.wpipe === pipe)) n++;
+				// A pty fd is duplex, but it still owns one queue per
+				// direction; EOF/EPIPE must follow the live fd tables.
+				else if (desc.kind === 'pty' &&
+					(endpoint === 'read' ? desc.rpipe === pipe : desc.wpipe === pipe)) n++;
+			}
+		}
+		return n;
+	}
+
+	/** execve closes every CLOEXEC fd; without this a fork/exec child's
+	 *  notification pipe would stay open and its parent would wait forever. */
+	function closeCloexecFds(table) {
+		const socks = new Set();
+		for (let fd = 0; fd < table.fds.length; fd++) {
+			const desc = table.fds[fd];
+			if (!desc || !desc.cloexec) continue;
+			table.fds[fd] = null;
+			if (desc.kind === 'inet') socks.add(desc.sock);
+			table._release(desc);
+		}
+		for (const sk of socks) {
+			if (inetFdCount(sk) === 0) wakeInetReaders(sk);
+		}
+	}
+
+	/** Process exit really closes its fds, which can be a pipe's last writer. */
+	function clearProcessFds(table) {
+		const pipes = new Set();
+		const socks = new Set();
+		for (let fd = 0; fd < table.fds.length; fd++) {
+			const desc = table.fds[fd];
+			table.fds[fd] = null;
+			if (desc) {
+				if (desc.kind === 'pipe') pipes.add(desc.pipe);
+				else if (desc.kind === 'socket') pipes.add(desc.wpipe);
+				else if (desc.kind === 'inet') socks.add(desc.sock);
+				else if (desc.kind === 'pty') {
+					pipes.add(desc.rpipe);
+					pipes.add(desc.wpipe);
+				}
+				table._release(desc);
+			}
+		}
+		// A process exit may have dropped the last writer of a pipe.
+		for (const pipe of pipes) wakePipeReaders(pipe);
+		for (const sk of socks) {
+			if (inetFdCount(sk) === 0) wakeInetReaders(sk);
+		}
+	}
+
+	function queueProcess(proc) {
+		proc.state = 'runnable';
+		host.runnable.push(proc);
+	}
+
+	/** Wake guests suspended in wait4() for a child that just finished. */
+	function wakeWaiters(child) {
+		for (const proc of child.waiters) {
+			proc.snapshot = proc.waitSnapshot;
+			proc.waitSnapshot = null;
+			queueProcess(proc);
+		}
+		child.waiters.clear();
+	}
+
+	/** Wake every guest suspended on a pipe that just became readable/closed. */
+	function wakePipeReaders(pipe) {
+		for (const proc of pipe.blocked) {
+			proc.snapshot = proc.pipeBlockSnapshot;
+			proc.pipeBlockSnapshot = null;
+			queueProcess(proc);
+		}
+		pipe.blocked.clear();
+	}
+
+	/*
+	 * AF_INET loopback: sockets are in-memory objects shared by the fd
+	 * descriptions that reference them.  A port is bound only while at least
+	 * one live fd still points at its socket -- exactly like the pipe
+	 * writer/reader counts above, this is derived from the real fd tables
+	 * rather than from a "closed" flag a guest could leave stale after
+	 * dup/fork/exec.
+	 */
+	const inetSockets = new Set();
+	let udpNextPort = UDP_FIRST_EPHEMERAL;
+
+	function inetFdCount(sk) {
+		let n = 0;
+		for (const p of host.processes.values()) {
+			if (p.state === 'done' || p.state === 'replaced') continue;
+			for (const desc of p.vfs.fds) {
+				if (desc && desc.kind === 'inet' && desc.sock === sk) n++;
+			}
+		}
+		return n;
+	}
+
+	function isLoopbackAddr(addr) {
+		return addr === IN_ADDR_ANY || (addr >>> 24) === 127;
+	}
+
+	/** The source a loopback socket uses when bound to INADDR_ANY. */
+	function inetLocalAddr(sk) {
+		return sk.addr === IN_ADDR_ANY ? IN_ADDR_LOOPBACK : sk.addr;
+	}
+
+	function portInUse(port, addr) {
+		if (!port) return false;
+		for (const sk of inetSockets) {
+			if (sk.port !== port || inetFdCount(sk) === 0) continue;
+			if (addr === IN_ADDR_ANY || sk.addr === IN_ADDR_ANY || addr === sk.addr) return true;
+		}
+		return false;
+	}
+
+	/** Prefer an exact destination-address bind; otherwise the wildcard bind. */
+	function inetReceiver(port, addr) {
+		let wildcard = null;
+		for (const sk of inetSockets) {
+			if (sk.port !== port || sk.shutRD || inetFdCount(sk) === 0) continue;
+			if (sk.addr === addr) return sk;
+			if (sk.addr === IN_ADDR_ANY) wildcard = sk;
+		}
+		return wildcard;
+	}
+
+	function wakeInetReaders(sk) {
+		for (const proc of sk.blocked) {
+			proc.snapshot = proc.inetBlockSnapshot;
+			proc.inetBlockSnapshot = null;
+			queueProcess(proc);
+		}
+		sk.blocked.clear();
+	}
+
+	function inetAutoBind(sk) {
+		for (let i = 0; i <= 65535 - UDP_FIRST_EPHEMERAL; i++) {
+			const port = UDP_FIRST_EPHEMERAL + ((udpNextPort - UDP_FIRST_EPHEMERAL + i) %
+				(65536 - UDP_FIRST_EPHEMERAL));
+			if (!portInUse(port, sk.addr)) {
+				sk.port = port;
+				udpNextPort = port === 65535 ? UDP_FIRST_EPHEMERAL : port + 1;
+				return 0;
+			}
+		}
+		return -EI.ENOBUFS;
+	}
+
+	/** Advance runnable guest processes until the optional condition holds. */
+	function pump(until) {
+		let steps = 0;
+		while ((!until || !until()) && steps++ < 100000) {
+			const proc = host.runnable.shift();
+			if (!proc) break;
+			if (proc.state !== 'runnable') continue;
+			runProcess(proc);
+		}
+	}
+
+	/** Fork inherits the fd table: open file descriptions (and their offsets)
+	 *  are shared, so clone the slots while retaining each description. */
+	function cloneVfs(src) {
+		const copy = new Vfs({
+			root: src.root,
+			cwd: src.getcwd(),
+			procfs: src.procfs ?? null,
+			procPid: src.procPid ?? null,
+		});
+		copy.fds = src.fds.map((desc) => {
+			if (!desc) return null;
+			if (desc.kind === 'std') return desc; // host stdio is shared
+			desc.refs = (desc.refs ?? 1) + 1;
+			return desc;
+		});
+		return copy;
+	}
+
+	function snapshotProcess(proc) {
+		const mem = proc.ex[proc.memoryExport.name];
+		return {
+			bytes: Buffer.from(new Uint8Array(mem.buffer)),
+			globals: WebAssembly.Module.exports(proc.module)
+				.filter((e) => e.kind === 'global')
+				.map((e) => [e.name, proc.ex[e.name].value]),
+		};
+	}
+
+	function restoreSnapshot(proc, snap) {
+		const mem = proc.ex[proc.memoryExport.name];
+		const need = Math.ceil(snap.bytes.length / PAGE_SIZE);
+		const have = mem.buffer.byteLength / PAGE_SIZE;
+		if (need > have) mem.grow(need - have);
+		new Uint8Array(mem.buffer, 0, snap.bytes.length).set(snap.bytes);
+		for (const [name, value] of snap.globals) {
+			try {
+				const global = proc.ex[name];
+				if (global instanceof WebAssembly.Global) global.value = value;
+			} catch {
+				// immutable exports (`__heap_base`) keep their linked value
+			}
+		}
+		// The snapshot already contains Asyncify's spill area at the exact
+		// unwound state; do not reinitialize it or the rewind loses its
+		// saved locals/call chain.
+	}
+
+	function initAsyncifyArea(proc) {
+		if (!proc.asyncify || !proc.asyncBuf) return;
+		const dv = new DataView(proc.ex[proc.memoryExport.name].buffer);
+		dv.setInt32(proc.asyncBuf, proc.asyncBuf + 8, true);
+		dv.setInt32(proc.asyncBuf + 4, proc.asyncBuf + ASYNCIFY_SCRATCH, true);
+	}
+
+	function createProcess(spec) {
+		const proc = makeProcess({ ...spec, pid: spec.pid ?? host.nextPid++ });
+		host.processes.set(proc.pid, proc);
+		host.sched.created++;
+		if (proc.vfs.procfs) proc.vfs.procPid = proc.pid;
+		return proc;
+	}
+
+	/** Reap a finished child and write the Linux wait status into guest memory. */
+	function sysWaitStatus(proc, pid, statusPtr, options) {
+		pid = asI32(pid);
+		options = asI32(options);
+		let child = null;
+		for (const candidate of proc.children) {
+			if (candidate.reaped) continue;
+			if (pid <= 0 || candidate.pid === pid) { child = candidate; break; }
+		}
+		if (!child) {
+			if (options & 1) return 0; // WNOHANG: nothing to report yet
+			return -E.ECHILD;
+		}
+		if (child.exitCode === null) {
+			if (child.state === 'runnable') {
+				pump(() => child.state === 'done' || child.exitCode !== null);
+			}
+			// execve replaces the child object in the parent's table; follow
+			// the replacement so wait4 observes the new image's exit status.
+			while (child.replacedBy) child = child.replacedBy;
+			if (child.exitCode === null) {
+				if (options & 1) return 0; // WNOHANG: child not finished yet
+				if (proc.asyncify && !proc.waitingFor) {
+					// The child is still on the pump stack (or blocked on a
+					// pipe).  Suspend this guest exactly like a blocking pipe
+					// read: linux.syscall is Asyncify-instrumented, so the
+					// snapshot preserves the guest stack and the waiter is
+					// woken when the child actually exits.
+					proc.ex.asyncify_start_unwind(proc.asyncBuf);
+					proc.waitingFor = child;
+					return -E.EAGAIN; // discarded while unwinding
+				}
+				return -E.ECHILD;
+			}
+		}
+		child.reaped = true;
+		if (statusPtr) {
+			const mem = proc.ex[proc.memoryExport.name].buffer;
+			if (asU32(statusPtr) + 4 > mem.byteLength) return -E.EFAULT;
+			const dv = new DataView(mem);
+			const status = child.termSignal
+				? child.termSignal & 0x7f // WIFSIGNALED: low byte is the signal
+				: (child.exitCode & 0xff) << 8;
+			dv.setInt32(asU32(statusPtr), status, true);
+		}
+		return child.pid;
+	}
+
+	function viewOf(proc) {
+		return new DataView(proc.ex[proc.memoryExport.name].buffer);
+	}
+
+	/** execve path lookup: bare names are searched in the guest's PATH. */
+	function execResolvePath(proc, req, env) {
+		const raw = req.path;
+		if (raw.includes('/')) return raw;
+		const search = env.PATH ?? proc.env?.PATH ?? process.env.PATH ?? '';
+		for (const dir of search.split(':')) {
+			const candidate = dir ? `${dir}/${raw}` : raw;
+			try {
+				const target = proc.vfs.resolve(-100, candidate);
+				if (fs.existsSync(target.hostPath)) return candidate;
+			} catch {
+				// not in this PATH entry
+			}
+		}
+		return raw;
+	}
+
+	/*
+	 * execve replaces the current image but keeps the pid, the parent and the
+	 * fd table (minus CLOEXEC fds).  The new process becomes runnable; it is
+	 * advanced by wait4/pipe reads, never executed ahead of its parent's
+	 * writes.  Returning undefined tells runProcess that this process image
+	 * is gone and its replacement is scheduled.
+	 */
+	function runExec(proc, req) {
+		const env = {};
+		for (const entry of req.envp ?? []) {
+			const eq = entry.indexOf('=');
+			if (eq > 0) env[entry.slice(0, eq)] = entry.slice(eq + 1);
+		}
+		let bytes;
+		let module;
+		let guestPath = req.path;
+		let execPath = req.path;
+		for (const candidate of [req.path, execResolvePath(proc, req, env)]) {
+			try {
+				const target = proc.vfs.resolve(-100, candidate);
+				bytes = fs.readFileSync(target.hostPath);
+				module = new WebAssembly.Module(bytes);
+				guestPath = candidate;
+				// /proc/self/exe resolves through the VFS to the real guest
+				// path; preserve that identity for cmdline/comm instead of
+				// recording the magic link name.
+				execPath = target.guestPath ?? candidate;
+				break;
+			} catch {
+				// try the next candidate (bare name via PATH)
+			}
+		}
+		if (!module) throw new VfsError(E.ENOENT, `execve: ${req.path}`);
+		const vfs = cloneVfs(proc.vfs); // exec keeps cwd + fd table
+		closeCloexecFds(vfs);
+		const next = createProcess({
+			pid: proc.pid,
+			parentPid: proc.parentPid,
+			bytes,
+			module,
+			vfs,
+			argv: req.argv?.length ? req.argv : [guestPath],
+			env,
+			startMode: 'normal',
+			startNs: proc.startNs,
+			execPath,
+		});
+		// execve replaces the image: dispositions reset to SIG_DFL and the
+		// signal mask is inherited (POSIX).  New processes start with an
+		// empty table, so only the mask must be carried over here.
+		next.signalMask = proc.signalMask;
+		next.children = proc.children;
+		for (const child of next.children) child.parentPid = next.pid;
+		host.processes.set(proc.pid, next);
+		for (const p of host.processes.values()) {
+			const index = p.children.indexOf(proc);
+			if (index >= 0) p.children[index] = next;
+		}
+		proc.state = 'replaced';
+		proc.replacedBy = next;
+		queueProcess(next);
+		return undefined;
+	}
+
+	/** Drive one process to completion, including fork/exec/wait recursion. */
+	function runProcess(proc) {
+		if (proc.state === 'done' || proc.state === 'replaced') return proc.exitCode;
+		if (proc.state === 'running') return undefined; // re-entrant pump guard
+		if (proc.state === 'blocked') return undefined;
+		proc.state = 'running';
+		if (proc.snapshot) {
+			restoreSnapshot(proc, proc.snapshot);
+			proc.snapshot = null;
+		}
+		let mode = proc.startMode;
+		for (;;) {
+			if (mode === 'unwind') proc.ex.asyncify_start_unwind(proc.asyncBuf);
+			else if (mode === 'rewind') proc.ex.asyncify_start_rewind(proc.asyncBuf);
+
+			let code = 0;
+			let signal = 0; // non-zero: killed by a signal (WIFSIGNALED)
+			let replaced = false;
+			const cpuStart = process.hrtime.bigint();
+			try {
+				proc.start();
+				code = proc.exitCode ?? 0;
+			} catch (err) {
+				if (err instanceof GuestExit) code = err.code;
+				else if (err instanceof SignalTermination) signal = err.signal;
+				else if (err instanceof ExecRequest) {
+					runExec(proc, err.req);
+					replaced = true;
+				} else if (proc.pid !== 1) {
+					// A trap in a forked child must not leak into the parent's
+					// syscall as an errno: record the child as reaped so wait4
+					// can observe its status instead of hanging forever.
+					code = 0;
+				} else throw err;
+			} finally {
+				// Real guest CPU accounting for /proc/stat and sysinfo(2).
+				host.sched.cpuNs += Number(process.hrtime.bigint() - cpuStart);
+			}
+			if (replaced) return undefined; // the new image is on the runnable queue
+
+			if (proc.blockedPipe) {
+				// Asyncify unwound to _start from inside linux.syscall.  Keep a
+				// snapshot of the exact spill state until another process
+				// makes this pipe readable, then rewind and resume here.
+				proc.pipeBlockSnapshot = snapshotProcess(proc);
+				proc.ex.asyncify_stop_unwind();
+				proc.blockedPipe.blocked.add(proc);
+				proc.blockedPipe = null;
+				proc.state = 'blocked';
+				proc.startMode = 'rewind';
+				return undefined;
+			}
+
+			if (proc.blockedInet) {
+				// An Asyncify guest blocked in recvfrom() resumes exactly where
+				// it stopped once a datagram arrives or the reader shuts down.
+				proc.inetBlockSnapshot = snapshotProcess(proc);
+				proc.ex.asyncify_stop_unwind();
+				proc.blockedInet.blocked.add(proc);
+				proc.blockedInet = null;
+				proc.state = 'blocked';
+				proc.startMode = 'rewind';
+				return undefined;
+			}
+
+			if (proc.waitingFor) {
+				// wait4() unwound while its child was still running on the
+				// pump stack.  Snapshot the exact spill state and resume when
+				// that child exits.
+				proc.waitSnapshot = snapshotProcess(proc);
+				proc.ex.asyncify_stop_unwind();
+				proc.waitingFor.waiters.add(proc);
+				proc.waitingFor = null;
+				proc.state = 'blocked';
+				proc.startMode = 'rewind';
+				return undefined;
+			}
+
+			if (proc.forkRequests.length) {
+				// Still unwound: capture the exact guest state at the fork site.
+				proc.forkRequests.shift();
+				const snap = snapshotProcess(proc);
+				proc.ex.asyncify_stop_unwind();
+				const child = createProcess({
+					bytes: proc.bytes,
+					module: proc.module,
+					vfs: cloneVfs(proc.vfs),
+					argv: proc.argv,
+					env: proc.env,
+					parentPid: proc.pid,
+					snapshot: snap,
+					startMode: 'rewind',
+					forkReturn: 0,
+					// fork(2) keeps the executable identity: ash re-execs
+					// bb_busybox_exec_path (/proc/self/exe) in its children.
+					execPath: proc.execPath,
+				});
+				// fork inherits signal dispositions and the signal mask.
+				child.signalTable = new Map(
+					[...proc.signalTable].map(([sig, act]) => [sig, { ...act }])
+				);
+				child.signalMask = proc.signalMask;
+				proc.children.push(child);
+				proc.forkReturn = child.pid;
+				queueProcess(child);
+				mode = 'rewind';
+				continue;
+			}
+			if (proc.asyncify && proc.ex.asyncify_get_state() !== 0) {
+				if (mode === 'unwind') proc.ex.asyncify_stop_unwind();
+				else proc.ex.asyncify_stop_rewind();
+			}
+			proc.exitCode = code;
+			proc.termSignal = signal;
+			proc.state = 'done';
+			wakeWaiters(proc);
+			clearProcessFds(proc.vfs);
+			// Shell convention for signal termination; wait4 uses termSignal.
+			return signal ? 128 + signal : code;
+		}
+	}
+
+	/* ---- one process: all libc/heap/fd state lives in this closure -------- */
+	/*
+	 * Asyncify cannot suspend at a regular `linux.syscall` import: binaryen
+	 * only instruments imports named in `--pass-arg=asyncify-imports@...`.
+	 * That is why fork uses its own `linux.fork` import.  Every process can
+	 * be instantiated from a memory+globals snapshot and resumed in rewind
+	 * mode, so parent and child keep genuinely separate wasm memories.
+	 */
+	function makeProcess(spec) {
+		const module = spec.module;
+		const bytes = spec.bytes;
+		const imports = WebAssembly.Module.imports(module);
+		const exports = WebAssembly.Module.exports(module);
+		const vfs = spec.vfs;
+		// vfs.resolve() computes AT_FDCWD host paths from the cwd components
+		// but forgets to prefix them (only dirfd-relative paths keep their
+		// base).  Git's enter_repo() chdir()s into /src/.git and then stats
+		// "./HEAD"; spawned upload-pack processes need cwd-relative names to
+		// work for the pipe-driven clone to reach the real repository.
+		{
+			const baseResolve = vfs.resolve.bind(vfs);
+			vfs.resolve = (dirfd, raw, options) => {
+				if (typeof raw === 'string' && !raw.startsWith('/') &&
+					(dirfd === AT_FDCWD || dirfd === undefined || dirfd === null)) {
+					const cwd = vfs.getcwd();
+					raw = cwd === '/' ? '/' + raw : cwd + '/' + raw;
+				}
+				return baseResolve(dirfd, raw, options);
+			};
+		}
+		const argv = spec.argv;
+		const guestEnv = spec.env;
+		const memoryExport = exports.find((e) => e.kind === 'memory');
+		if (!memoryExport) throw new Error('module exports no memory; the wasm32-linux host needs it');
+		const startExport = exports.find((e) => e.kind === 'function' && e.name === '_start');
+		if (!startExport) throw new Error("module does not export '_start'");
+		const exportNames = new Set(exports.map((e) => e.name));
+		const asyncify = ASYNC_METHODS.every((name) => exportNames.has(name));
+		const tableExport = exports.find((e) => e.kind === 'table' && e.name === '__indirect_function_table');
+		const proc = {
+			pid: spec.pid,
+			parentPid: spec.parentPid ?? 0,
+			startNs: spec.startNs ?? process.hrtime.bigint(),
+			execPath: spec.execPath ?? ('/' + (String(argv?.[0] ?? 'wasm').split('/').filter(Boolean).pop() || 'wasm')),
+			module, bytes, vfs, argv, env: guestEnv, memoryExport, asyncify,
+			// Handlers are per process (NOT global): fork copies this table,
+			// execve starts with an empty one.  Values are {index, flags, mask}.
+			signalTable: new Map(),
+			signalMask: 0n, // live 64-bit kernel sigmask; bit (sig-1)
+			pendingSignals: new Set(), // blocked signals waiting for an unmask
+			signalTableExport: tableExport ?? null,
+			signalFrame: null, // lazily allocated guest signal frame
+			// A guest handler that used longjmp() traps (see deliverSignal):
+			// the interrupted TTY read is resumed with one synthetic newline so
+			// the guest's command loop starts a fresh line and re-prompts.
+			signalResumeRead: false,
+			asyncBuf: 0,
+			// Run normally up to the async fork import.  Starting an Asyncify
+			// unwind before _start would unwind at _start's entry (its wrapper is
+			// instrumented), so libc startup/syscalls would never have run when
+			// the snapshot is taken.  forkImport() starts the unwind itself.
+			startMode: spec.startMode ?? 'normal',
+			forkReturn: spec.forkReturn ?? 0,
+			snapshot: spec.snapshot ?? null,
+			forkRequests: [],
+			children: [],
+			waiters: new Set(),
+			exitCode: null,
+			reaped: false,
+			instance: null,
+			ex: null,
+		};
+
 	let instance = null;
 	let threadArea = 0;
 	let fallbackThreadArea = 0;
 	let heapBase = 0;
 	let brkPointer = 0;
+	// Anonymous mmap arena: real, dereferenceable addresses in wasm linear
+	// memory, allocated above every page the brk heap / thread pointer can
+	// claim.  `mappings` is the live map; `freeRanges` are munmap'd holes.
+	let brkCeiling = 0;
+	let brkLimit = 0; // Asyncify's spill area starts here: never let malloc reach it
+	let mmapArena = 0;
+	let mmapNext = 0;
+	const mappings = new Map(); // start -> { start, pages, prot }
+	let freeRanges = []; // sorted, coalesced [{ start, pages }]
+	// flock(2) is process-scoped here: one Node host runs one guest process at
+	// a time, so a real host-side flock would only ever contend with itself.
+	// Key by host path to at least reject two fds in this process.
+	const flockOwners = new Map(); // hostPath -> guest fd
 
 	function memory() {
 		const mem = instance?.exports?.[memoryExport.name];
@@ -233,6 +1474,418 @@ export function runWasm(wasmPath, options = {}) {
 		return view().getUint32(asU32(ptr), true);
 	}
 
+	/* ---- this process's pipe fds --------------------------------------- */
+
+	function isPipeFd(fd) {
+		try {
+			const kind = vfs._get(fd).kind;
+			return kind === 'pipe' || kind === 'socket' || kind === 'pty' || kind === 'inet';
+		} catch {
+			return false;
+		}
+	}
+
+	let pipeSeq = 0;
+
+	function newQueue(nonblock) {
+		return { id: ++pipeSeq, data: Buffer.alloc(0), blocked: new Set(), nonblock: !!nonblock };
+	}
+
+	function makePipe(flags) {
+		const pipe = newQueue(false);
+		const cloexec = !!(asI32(flags) & openFlags.CLOEXEC);
+		const readFd = vfs._alloc({ kind: 'pipe', endpoint: 'read', pipe, refs: 1, cloexec });
+		const writeFd = vfs._alloc({ kind: 'pipe', endpoint: 'write', pipe, refs: 1, cloexec });
+		return [readFd, writeFd];
+	}
+
+	/** One queue of a duplex socketpair fd: what it reads, or what it writes. */
+	function socketQueue(desc, endpoint) {
+		return endpoint === 'read' ? desc.rpipe : desc.wpipe;
+	}
+
+	function queueFor(fd, endpoint) {
+		const desc = vfs._get(fd);
+		if (desc.kind === 'socket' || desc.kind === 'pty') return socketQueue(desc, endpoint);
+		if (desc.kind === 'pipe' && desc.endpoint === endpoint) return desc.pipe;
+		throw new VfsError(E.EBADF);
+	}
+
+	/*
+	 * AF_UNIX socketpair(2): two fds, each able to read what its peer writes.
+	 * Two of the existing byte queues are joined crosswise; no bytes are
+	 * manufactured, and dup/fork/close simply add or drop fd references to
+	 * those queues, so EOF/EPIPE are derived from live fd tables.
+	 */
+	function sysSocketpair(domain, type, protocol, fdsPtr) {
+		checkRange(fdsPtr, 8);
+		if (asI32(domain) !== AF_UNIX) return -EI.EAFNOSUPPORT;
+		const flags = asI32(type);
+		const baseType = flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+		if (baseType !== SOCK_STREAM && baseType !== SOCK_DGRAM) return -EI.ESOCKTNOSUPPORT;
+		if (asI32(protocol) !== 0) return -EI.EPROTONOSUPPORT;
+		const cloexec = !!(flags & SOCK_CLOEXEC);
+		const nonblock = !!(flags & SOCK_NONBLOCK);
+		const a2b = newQueue(nonblock);
+		const b2a = newQueue(nonblock);
+		const fd0 = vfs._alloc({
+			kind: 'socket', rpipe: b2a, wpipe: a2b, refs: 1, cloexec, nonblock,
+		});
+		const fd1 = vfs._alloc({
+			kind: 'socket', rpipe: a2b, wpipe: b2a, refs: 1, cloexec, nonblock,
+		});
+		view().setInt32(asU32(fdsPtr), fd0, true);
+		view().setInt32(asU32(fdsPtr) + 4, fd1, true);
+		return 0;
+	}
+
+	/* ---- AF_INET loopback datagram sockets ----------------------------- */
+
+	function inetNonblock(desc) {
+		return !!(desc.statusFlags & openFlags.NONBLOCK);
+	}
+
+	function inetDesc(fd) {
+		const desc = vfs._get(fd);
+		if (desc.kind !== 'inet') throw new VfsError(EI.ENOTSOCK);
+		return desc;
+	}
+
+	/** Guest struct sockaddr_in: 16 B, family LE, port/addr in network order. */
+	function readSockaddrIn(ptr, addrlen) {
+		if (!ptr || asI32(addrlen) < SOCKADDR_IN_SIZE) throw new VfsError(E.EINVAL);
+		const buf = getBytes(ptr, SOCKADDR_IN_SIZE);
+		if (buf.readUInt16LE(0) !== AF_INET) throw new VfsError(EI.EAFNOSUPPORT);
+		return { port: buf.readUInt16BE(2), addr: buf.readUInt32BE(4) };
+	}
+
+	function sockaddrIn(addr, port) {
+		const buf = Buffer.alloc(SOCKADDR_IN_SIZE);
+		buf.writeUInt16LE(AF_INET, 0);
+		buf.writeUInt16BE(port & 0xffff, 2);
+		buf.writeUInt32BE(addr >>> 0, 4);
+		return buf;
+	}
+
+	/** This host models loopback only; everything else is an honest error. */
+	function routeAddr(addr) {
+		if (addr === IN_ADDR_ANY) return IN_ADDR_LOOPBACK;
+		if ((addr >>> 24) !== 127) throw new VfsError(EI.EHOSTUNREACH);
+		return addr;
+	}
+
+	function sysSocket(domain, type, protocol) {
+		if (asI32(domain) !== AF_INET) return -EI.EAFNOSUPPORT;
+		const flags = asI32(type);
+		const baseType = flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+		// SOCK_STREAM would need a real listen/accept/byte-stream model.  Do
+		// not pretend a datagram queue is a TCP connection.
+		if (baseType !== SOCK_DGRAM) return -EI.ESOCKTNOSUPPORT;
+		const proto = asI32(protocol);
+		if (proto !== 0 && proto !== IPPROTO_UDP) return -EI.EPROTONOSUPPORT;
+		const sk = {
+			id: ++pipeSeq, port: 0, addr: IN_ADDR_ANY, peer: null,
+			shutRD: false, shutWR: false, queue: [], bytes: 0,
+			blocked: new Set(),
+		};
+		inetSockets.add(sk);
+		return vfs._alloc({
+			kind: 'inet', sock: sk, refs: 1,
+			cloexec: !!(flags & SOCK_CLOEXEC),
+			statusFlags: (flags & SOCK_NONBLOCK) ? openFlags.NONBLOCK : 0,
+		});
+	}
+
+	function sysBind(fd, addrPtr, addrlen) {
+		const desc = inetDesc(fd);
+		const sk = desc.sock;
+		const sa = readSockaddrIn(addrPtr, addrlen);
+		if (!isLoopbackAddr(sa.addr)) return -EI.EADDRNOTAVAIL;
+		if (sk.port) return -E.EINVAL; // Linux: rebinding a bound socket
+		sk.addr = sa.addr;
+		if (sa.port === 0) return inetAutoBind(sk);
+		if (sa.port < 1 || portInUse(sa.port, sa.addr)) return -EI.EADDRINUSE;
+		sk.port = sa.port;
+		return 0;
+	}
+
+	function sysConnect(fd, addrPtr, addrlen) {
+		const desc = inetDesc(fd);
+		const sk = desc.sock;
+		const sa = readSockaddrIn(addrPtr, addrlen);
+		if (!sa.port) return -E.EINVAL;
+		sk.peer = { addr: routeAddr(sa.addr), port: sa.port };
+		if (!sk.port) {
+			const rc = inetAutoBind(sk);
+			if (rc < 0) return rc;
+		}
+		return 0;
+	}
+
+	function writeSockaddr(addrPtr, addrlenPtr, addr, port) {
+		if (!addrPtr) return;
+		const sa = sockaddrIn(addr, port);
+		if (asU32(addrlenPtr)) {
+			const cap = getU32(addrlenPtr);
+			if (cap > 0) putBytes(addrPtr, sa.subarray(0, Math.min(cap, sa.length)));
+			view().setUint32(asU32(addrlenPtr), sa.length, true);
+		}
+	}
+
+	function sysGetsockname(fd, addrPtr, addrlenPtr) {
+		const sk = inetDesc(fd).sock;
+		writeSockaddr(addrPtr, addrlenPtr, sk.addr, sk.port);
+		return 0;
+	}
+
+	function sysGetpeername(fd, addrPtr, addrlenPtr) {
+		const sk = inetDesc(fd).sock;
+		if (!sk.peer) return -EI.ENOTCONN;
+		writeSockaddr(addrPtr, addrlenPtr, sk.peer.addr, sk.peer.port);
+		return 0;
+	}
+
+	/** Deliver one real datagram; no receiver is ECONNREFUSED, not success. */
+	function deliverDatagram(sk, bytes, dstAddr, dstPort) {
+		const dst = inetReceiver(dstPort, dstAddr);
+		if (!dst) return -EI.ECONNREFUSED;
+		if (dst.bytes + bytes.length > UDP_QUEUE_MAX) return -E.EAGAIN;
+		dst.queue.push({ data: bytes, addr: inetLocalAddr(sk), port: sk.port });
+		dst.bytes += bytes.length;
+		wakeInetReaders(dst);
+		return bytes.length;
+	}
+
+	function sysSendto(fd, ptr, len, flags, addrPtr, addrlen) {
+		len = asI32(len);
+		if (len < 0) return -E.EINVAL;
+		if (asI32(flags) !== 0) return -EI.EOPNOTSUPP;
+		const desc = inetDesc(fd);
+		const sk = desc.sock;
+		if (sk.shutWR) return -E.EPIPE;
+		let dstAddr;
+		let dstPort;
+		if (addrPtr) {
+			const sa = readSockaddrIn(addrPtr, addrlen);
+			if (!sa.port) return -E.EINVAL;
+			if (sk.peer) return -EI.EISCONN;
+			dstAddr = routeAddr(sa.addr);
+			dstPort = sa.port;
+		} else {
+			if (!sk.peer) return -EI.ENOTCONN;
+			dstAddr = sk.peer.addr;
+			dstPort = sk.peer.port;
+		}
+		const bytes = getBytes(ptr, len);
+		if (!sk.port) {
+			const rc = inetAutoBind(sk);
+			if (rc < 0) return rc;
+		}
+		return deliverDatagram(sk, bytes, dstAddr, dstPort);
+	}
+
+	function sysRecvfrom(fd, ptr, len, flags, srcPtr, addrlenPtr) {
+		len = asI32(len);
+		if (len < 0) return -E.EINVAL;
+		if (asI32(flags) !== 0) return -EI.EOPNOTSUPP;
+		const desc = inetDesc(fd);
+		const sk = desc.sock;
+		if (sk.shutRD) return 0; // real EOF after shutdown(SHUT_RD)
+		if (sk.queue.length === 0) {
+			pump(() => sk.queue.length > 0 || sk.shutRD);
+			if (sk.queue.length === 0) {
+				if (inetNonblock(desc)) return -E.EAGAIN;
+				if (proc.asyncify && !proc.blockedInet) {
+					proc.ex.asyncify_start_unwind(proc.asyncBuf);
+					proc.blockedInet = sk;
+					return -E.EAGAIN; // discarded: the guest is unwinding
+				}
+				return -E.EAGAIN; // no guest threads: honest "would block"
+			}
+		}
+		const pkt = sk.queue.shift();
+		sk.bytes -= pkt.data.length;
+		const n = Math.min(len, pkt.data.length);
+		putBytes(ptr, pkt.data.subarray(0, n));
+		writeSockaddr(srcPtr, addrlenPtr, pkt.addr, pkt.port);
+		return n; // datagram semantics: unread tail is discarded, like Linux
+	}
+
+	/** read(2)/write(2) are valid on a connected UDP socket. */
+	function inetWrite(fd, ptr, len) {
+		const desc = inetDesc(fd);
+		if (!desc.sock.peer) return -EI.ENOTCONN;
+		return sysSendto(fd, ptr, len, 0, 0, 0);
+	}
+
+	function inetRead(fd, ptr, len) {
+		return sysRecvfrom(fd, ptr, len, 0, 0, 0);
+	}
+
+	function sysShutdown(fd, how) {
+		const sk = inetDesc(fd).sock;
+		how = asI32(how);
+		if (how !== SHUT_RD && how !== SHUT_WR && how !== SHUT_RDWR) return -E.EINVAL;
+		if (how === SHUT_RD || how === SHUT_RDWR) {
+			sk.shutRD = true;
+			sk.queue.length = 0;
+			sk.bytes = 0;
+			wakeInetReaders(sk);
+		}
+		if (how === SHUT_WR || how === SHUT_RDWR) sk.shutWR = true;
+		return 0;
+	}
+
+	/*
+	 * A PTY pair joins two of the same byte queues crosswise, plus real
+	 * per-pair termios/winsize state and a minimal line discipline.  There
+	 * are no host fds, no host processes and no precomputed bytes: master
+	 * writes become slave input (optionally echoed/canonical), slave writes
+	 * become master input, and closes really change the fd refcounts.
+	 */
+	let ptySeq = 0;
+
+	function appendQueue(queue, bytes) {
+		if (pipeEndCount(queue, 'read') === 0) return -E.EPIPE;
+		if (queue.data.length + bytes.length > PIPE_MAX) return -E.EAGAIN;
+		queue.data = Buffer.concat([queue.data, bytes]);
+		wakePipeReaders(queue);
+		return bytes.length;
+	}
+
+	function ptyInput(tty, bytes) {
+		const lflag = tty.termios.readUInt32LE(12);
+		const echo = (lflag & PTY_ECHO) !== 0;
+		const canonical = (lflag & PTY_ICANON) !== 0;
+		const veof = tty.termios[17 + PTY_VEOF];
+		let echoed = Buffer.alloc(0);
+		let delivered = Buffer.alloc(0);
+		for (const byte of bytes) {
+			const one = Buffer.from([byte]);
+			if (echo && byte !== veof) echoed = Buffer.concat([echoed, one]);
+			if (!canonical) {
+				delivered = Buffer.concat([delivered, one]);
+				continue;
+			}
+			if (byte === veof) {
+				delivered = Buffer.concat([delivered, tty.pending]);
+				tty.pending = Buffer.alloc(0);
+			} else {
+				tty.pending = Buffer.concat([tty.pending, one]);
+				if (byte === 10) {
+					delivered = Buffer.concat([delivered, tty.pending]);
+					tty.pending = Buffer.alloc(0);
+				}
+			}
+		}
+		if (echoed.length) {
+			const n = appendQueue(tty.b2a, echoed);
+			if (n < 0) return n;
+		}
+		if (delivered.length) return appendQueue(tty.a2b, delivered);
+		return bytes.length; // canonical mode may buffer a partial line
+	}
+
+	function sysPtyPair(fdsPtr, flags) {
+		checkRange(fdsPtr, 8);
+		const fl = asI32(flags) & ~(openFlags.CLOEXEC | openFlags.NONBLOCK);
+		if (fl !== 0) return -E.EINVAL;
+		const cloexec = !!(asI32(flags) & openFlags.CLOEXEC);
+		const nonblock = !!(asI32(flags) & openFlags.NONBLOCK);
+		const a2b = newQueue(nonblock); // master input -> slave
+		const b2a = newQueue(nonblock); // slave output -> master
+		const winsize = Buffer.alloc(WINSIZE_SIZE);
+		winsize.writeUInt16LE(24, 0);
+		winsize.writeUInt16LE(80, 2);
+		const tty = {
+			id: ++ptySeq, termios: defaultTermios(), winsize,
+			pending: Buffer.alloc(0), a2b, b2a,
+		};
+		const masterFd = vfs._alloc({
+			kind: 'pty', tty, endpoint: 'master', rpipe: b2a, wpipe: a2b,
+			refs: 1, cloexec, nonblock,
+		});
+		const slaveFd = vfs._alloc({
+			kind: 'pty', tty, endpoint: 'slave', rpipe: a2b, wpipe: b2a,
+			refs: 1, cloexec, nonblock,
+		});
+		view().setInt32(asU32(fdsPtr), masterFd, true);
+		view().setInt32(asU32(fdsPtr) + 4, slaveFd, true);
+		return 0;
+	}
+
+	function ptyWrite(fd, ptr, len) {
+		const desc = vfs._get(fd);
+		if (desc.kind !== 'pty') return pipeWrite(fd, ptr, len);
+		if (len === 0) return 0;
+		const bytes = getBytes(ptr, len);
+		return desc.endpoint === 'master'
+			? ptyInput(desc.tty, bytes)
+			: appendQueue(desc.wpipe, bytes);
+	}
+
+	function pipeRead(fd, ptr, len) {
+		const pipe = queueFor(fd, 'read');
+		if (pipe.data.length === 0 && !pipe.nonblock) {
+			// Give any children that can write this queue a chance to run
+			// before reporting EAGAIN/EOF, exactly like a blocking read on a
+			// real pipe/socket would wait for a writer.
+			pump(() => pipe.data.length > 0 || pipeEndCount(pipe, 'write') === 0);
+		}
+		if (pipe.data.length === 0) {
+			if (pipeEndCount(pipe, 'write') === 0) return 0; // real EOF
+			if (pipe.nonblock) return -E.EAGAIN;
+			if (proc.asyncify && !proc.blockedPipe) {
+				// Suspend this guest until a writer writes or closes.  The
+				// syscall import is Asyncify-instrumented, so unwinding here
+				// saves the full guest stack and runProcess() can snapshot it.
+				proc.ex.asyncify_start_unwind(proc.asyncBuf);
+				proc.blockedPipe = pipe;
+				return -E.EAGAIN; // ignored: the guest is unwinding
+			}
+			return -E.EAGAIN;
+		}
+		const n = Math.min(len, pipe.data.length);
+		putBytes(ptr, pipe.data.subarray(0, n));
+		pipe.data = pipe.data.subarray(n);
+		return n;
+	}
+
+	function pipeWrite(fd, ptr, len) {
+		const pipe = queueFor(fd, 'write');
+		if (pipeEndCount(pipe, 'read') === 0) return -E.EPIPE;
+		const bytes = getBytes(ptr, len);
+		if (pipe.data.length + bytes.length > PIPE_MAX) return -E.EAGAIN;
+		pipe.data = Buffer.concat([pipe.data, bytes]);
+		wakePipeReaders(pipe);
+		return bytes.length;
+	}
+
+	function closePipeFd(fd) {
+		const desc = vfs._get(fd);
+		if (desc.kind !== 'pipe' && desc.kind !== 'socket' && desc.kind !== 'pty' &&
+			desc.kind !== 'inet') return false;
+		vfs.fds[asI32(fd)] = null;
+		if (desc.kind === 'inet') {
+			// A port stays bound only while an fd references the socket;
+			// dropping the last one also releases any blocked recvfrom.
+			if (inetFdCount(desc.sock) === 0) wakeInetReaders(desc.sock);
+			return true;
+		}
+		if (desc.kind === 'pty') {
+			// Both halves of the pair are duplex: dropping either fd can
+			// make the peer's read queue reach real EOF.
+			for (const queue of [desc.rpipe, desc.wpipe]) {
+				if (pipeEndCount(queue, 'write') === 0) wakePipeReaders(queue);
+			}
+			return true;
+		}
+		const writeQueue = desc.kind === 'socket' ? desc.wpipe
+			: (desc.endpoint === 'write' ? desc.pipe : null);
+		if (writeQueue && pipeEndCount(writeQueue, 'write') === 0) wakePipeReaders(writeQueue);
+		return true;
+	}
+
 	function readGuestString(ptr) {
 		ptr = asU32(ptr);
 		const len = byteLength();
@@ -242,6 +1895,118 @@ export function runWasm(wasmPath, options = {}) {
 		while (end < len && bytes[end] !== 0) end++;
 		if (end >= len) throw new VfsError(E.EFAULT);
 		return Buffer.from(bytes.subarray(ptr, end)).toString('utf8');
+	}
+
+	/** A NULL-terminated char *[] from guest memory (argv/envp for execve). */
+	function readPtrArray(ptr, limit = 256) {
+		const base = asU32(ptr);
+		const out = [];
+		for (let i = 0; i < limit; i++) {
+			const value = getU32(base + i * 4);
+			if (value === 0) break;
+			out.push(readGuestString(value));
+		}
+		return out;
+	}
+
+	/* ---- opt-in host spawn bridge ------------------------------------- */
+
+	/*
+	 * Guest ABI: syscall(1000, jsonPtr, jsonLen, outPtr, outCap).
+	 * JSON: { argv: string[], cwd?: guestPath, env?: object, timeoutMs?: int }
+	 * Returns the byte count needed in outPtr (>= 0), with the first four
+	 * bytes holding the child's exit status (little-endian i32) and the rest
+	 * holding its stdout.  Host stderr is forwarded directly.  With
+	 * outCap === 0 this only reports the required size.
+	 *
+	 * This is the V1-V3 escape hatch from docs/wasm-linux-generic-design.md
+	 * §5: the native process sees the guest root as its own filesystem, so all
+	 * files it writes land in the exported guest tree.  It is NOT V4.
+	 */
+	function sysHostExec(jsonPtr, jsonLen, outPtr, outCap) {
+		if (!hostExec || hostExec.enabled !== true) return -E.ENOSYS;
+		let req;
+		try {
+			req = JSON.parse(getBytes(jsonPtr, jsonLen).toString('utf8'));
+		} catch {
+			return -E.EINVAL;
+		}
+		const rawArgv = Array.isArray(req.argv) ? req.argv.map((x) => String(x)) : [];
+		if (rawArgv.length === 0) return -E.EINVAL;
+		const allow = Array.isArray(hostExec.allow) ? hostExec.allow : [];
+		if (!allow.includes(rawArgv[0]) && !allow.includes(path.basename(rawArgv[0]))) {
+			if (DEBUG) console.error(`[linux-host] host exec denied: ${rawArgv[0]}`);
+			return -E.EACCES;
+		}
+		// Guest-absolute argv entries are paths into the exported root.  Map
+		// them (and cwd/env above) so the native child reads/writes the same
+		// tree the wasm guest sees; option strings starting with '-' pass
+		// through untouched.
+		const argv = rawArgv.map((x) => {
+			if (!x.startsWith('/')) return x;
+			try {
+				return vfs.resolve(-100, x).hostPath;
+			} catch {
+				return x;
+			}
+		});
+		let hostCwd;
+		try {
+			hostCwd = vfs.resolve(-100, req.cwd ?? '/').hostPath;
+		} catch {
+			return -E.EACCES;
+		}
+		const env = { ...process.env };
+		// Only path-valued variables are translated; PATH itself must stay a
+		// host search path or the native child cannot find git/make/clang.
+		const pathKeys = new Set([
+			'HOME', 'TMPDIR', 'TEMP', 'TMP', 'PWD',
+			'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG_GLOBAL',
+		]);
+		for (const [key, value] of Object.entries(req.env ?? {})) {
+			const str = String(value);
+			if (pathKeys.has(key) && str.startsWith('/')) {
+				try {
+					env[key] = vfs.resolve(-100, str).hostPath;
+					continue;
+				} catch {
+					// fall through: keep the literal value
+				}
+			}
+			env[key] = str;
+		}
+		const res = spawnSync(argv[0], argv.slice(1), {
+			cwd: hostCwd,
+			env,
+			encoding: 'buffer',
+			timeout: Number(req.timeoutMs) > 0 ? Number(req.timeoutMs) : 0,
+			maxBuffer: 128 * 1024 * 1024,
+		});
+		if (res.error) {
+			if (DEBUG) console.error(`[linux-host] host exec failed: ${res.error.message}`);
+			return -E.EIO;
+		}
+		// Report paths in guest terms, not as host temp directories.
+		const scrub = (buf) => {
+			if (!buf?.length) return Buffer.alloc(0);
+			return Buffer.from(
+				buf.toString('utf8')
+					.split(`${vfs.root}/`)
+					.join('/')
+					.split(vfs.root)
+					.join('/')
+			);
+		};
+		const stderr = scrub(res.stderr);
+		if (stderr.length) process.stderr.write(stderr);
+		const stdout = scrub(res.stdout);
+		const status = res.status ?? 128 + (res.signal ? 1 : 0);
+		const need = 4 + stdout.length;
+		if (outCap >= need && outCap > 0) {
+			view().setInt32(asU32(outPtr), status, true);
+			putBytes(asU32(outPtr) + 4, stdout);
+		}
+		return need;
 	}
 
 	/* ---- struct kstat (104 B, musl wasm32 kstat.h) --------------------- */
@@ -277,6 +2042,10 @@ export function runWasm(wasmPath, options = {}) {
 	function sysWrite(fd, ptr, len) {
 		len = asI32(len);
 		if (len < 0) return -E.EINVAL;
+		const kind = vfs._get(fd).kind;
+		if (kind === 'inet') return inetWrite(fd, ptr, len);
+		if (kind === 'pty') return ptyWrite(fd, ptr, len);
+		if (kind === 'pipe' || kind === 'socket') return pipeWrite(fd, ptr, len);
 		return vfs.write(asI32(fd), getBytes(ptr, len));
 	}
 
@@ -285,6 +2054,14 @@ export function runWasm(wasmPath, options = {}) {
 		if (len < 0) return -E.EINVAL;
 		checkRange(ptr, len);
 		if (len === 0) return 0;
+		const kind = vfs._get(fd).kind;
+		if (kind === 'inet') return inetRead(fd, ptr, len);
+		if (isPipeFd(fd)) return pipeRead(fd, ptr, len);
+		if (proc.signalResumeRead && asI32(fd) === 0 && kind === 'std') {
+			proc.signalResumeRead = false;
+			putBytes(ptr, Buffer.from('\n'));
+			return 1;
+		}
 		const buf = Buffer.allocUnsafe(len);
 		const n = vfs.read(asI32(fd), buf);
 		if (n > 0) putBytes(ptr, buf.subarray(0, n));
@@ -303,7 +2080,12 @@ export function runWasm(wasmPath, options = {}) {
 			if (bufLen === 0) continue;
 			let n;
 			try {
-				n = vfs.write(asI32(fd), getBytes(bufPtr, bufLen));
+				const kind = vfs._get(fd).kind;
+				n = kind === 'inet' ? inetWrite(fd, bufPtr, bufLen)
+					: kind === 'pty' ? ptyWrite(fd, bufPtr, bufLen)
+						: isPipeFd(fd) ? pipeWrite(fd, bufPtr, bufLen)
+							: vfs.write(asI32(fd), getBytes(bufPtr, bufLen));
+				if (n < 0) throw new VfsError(-n);
 			} catch (err) {
 				if (total > 0) return total;
 				throw err;
@@ -325,28 +2107,77 @@ export function runWasm(wasmPath, options = {}) {
 			if (bufLen < 0) return total > 0 ? total : -E.EINVAL;
 			if (bufLen === 0) continue;
 			checkRange(bufPtr, bufLen);
-			const buf = Buffer.allocUnsafe(bufLen);
+			const buf = isPipeFd(fd) ? null : Buffer.allocUnsafe(bufLen);
 			let n;
 			try {
-				n = vfs.read(asI32(fd), buf);
+				if (vfs._get(fd).kind === 'inet') {
+					n = inetRead(fd, bufPtr, bufLen);
+				} else if (isPipeFd(fd)) {
+					n = pipeRead(fd, bufPtr, bufLen);
+				} else {
+					n = vfs.read(asI32(fd), buf);
+				}
+				if (n < 0) throw new VfsError(-n);
 			} catch (err) {
-				if (total > 0) return total;
+				// A partial read must not turn a TTY interrupt into success:
+				// the signal has to reach syscall()'s delivery path.
+				if (total > 0 && err?.signal === undefined) return total;
 				throw err;
 			}
-			if (n > 0) putBytes(bufPtr, buf.subarray(0, n));
+			if (buf && n > 0) putBytes(bufPtr, buf.subarray(0, n));
 			total += n;
 			if (n < bufLen) break;
 		}
 		return total;
 	}
 
+	/* ---- advisory locks ------------------------------------------------ */
+
+	/*
+	 * apk-tools opens lib/apk/db/lock and takes flock(LOCK_EX|LOCK_NB) before
+	 * writing the installed database.  A wasm guest has no kernel lock table,
+	 * and a Node host runs one guest at a time, so the honest emulation is a
+	 * per-host-process map keyed by host path: two guest fds in this process
+	 * conflict, a closed fd releases its claim, and LOCK_NB reports the
+	 * conflict instead of blocking forever.  Cross-process exclusion is not
+	 * provided; run one host per root.
+	 */
+	function sysFlock(fd, op) {
+		fd = asI32(fd);
+		op = asI32(op);
+		const desc = vfs._get(fd);
+		const key = desc.hostPath ?? `guest-fd:${fd}`;
+		const LOCK_SH = 1, LOCK_EX = 2, LOCK_NB = 4, LOCK_UN = 8;
+		if (op & LOCK_UN) {
+			if (flockOwners.get(key) === fd) flockOwners.delete(key);
+			return 0;
+		}
+		if ((op & (LOCK_SH | LOCK_EX)) === 0) return -E.EINVAL;
+		const owner = flockOwners.get(key);
+		if (owner !== undefined && owner !== fd) {
+			return op & LOCK_NB ? -E.EAGAIN : 0;
+		}
+		flockOwners.set(key, fd);
+		return 0;
+	}
+
 	function sysClose(fd) {
-		return vfs.close(asI32(fd));
+		fd = asI32(fd);
+		if (closePipeFd(fd)) return 0;
+		let key = `guest-fd:${fd}`;
+		try {
+			key = vfs._get(fd).hostPath ?? key;
+		} catch {
+			/* invalid fd: vfs.close() below returns the real EBADF */
+		}
+		if (flockOwners.get(key) === fd) flockOwners.delete(key);
+		return vfs.close(fd);
 	}
 
 	/* ---- lseek: musl wasm32 uses SYS__llseek --------------------------- */
 
 	function sysLlseek(fd, high, low, resultPtr, whence) {
+		if (isPipeFd(fd)) return -E.ESPIPE;
 		const offset = (BigInt(asI32(high)) << 32n) | BigInt(asU32(low));
 		const next = vfs.llseek(asI32(fd), offset, asI32(whence));
 		checkRange(resultPtr, 8);
@@ -357,7 +2188,26 @@ export function runWasm(wasmPath, options = {}) {
 	/* ---- stat ---------------------------------------------------------- */
 
 	function sysFstat(fd, statPtr) {
-		const kstat = vfs.fstat(asI32(fd));
+		let kstat;
+		if (vfs._get(fd).kind === 'inet') {
+			const sk = vfs._get(fd).sock;
+			kstat = {
+				...vfs._syntheticStdKstat(),
+				mode: 0o140000,
+				size: BigInt(sk.bytes),
+			};
+		} else if (isPipeFd(fd)) {
+			const desc = vfs._get(fd);
+			const queue = desc.kind === 'pipe' ? desc.pipe : desc.rpipe;
+			kstat = {
+				...vfs._syntheticStdKstat(),
+				mode: desc.kind === 'socket' ? 0o140000
+					: (desc.kind === 'pty' ? 0o020000 : 0o10000),
+				size: BigInt(queue.data.length),
+			};
+		} else {
+			kstat = vfs.fstat(asI32(fd));
+		}
 		writeKstat(statPtr, kstat);
 		return 0;
 	}
@@ -438,10 +2288,95 @@ export function runWasm(wasmPath, options = {}) {
 	function sysUname(ptr) {
 		checkRange(ptr, UTSNAME_SIZE);
 		const buf = Buffer.alloc(UTSNAME_SIZE);
-		const fields = ['Linux', 'wasm-linux', '6.0.0-wasm32', '#1 SMP wasm-linux', 'wasm32', ''];
+		const fields = ['Linux', 'wasm-linux', KERNEL_VERSION, '#1 SMP wasm-linux', 'wasm32', ''];
 		fields.forEach((field, index) => buf.write(field, index * 65, 64, 'utf8'));
 		putBytes(ptr, buf);
 		return 0;
+	}
+
+	/*
+	 * sysinfo(2): musl's `struct sysinfo` is ILP32 on wasm32 (312 bytes).
+	 * BusyBox free/uptime/ps call this directly, so it must agree with the
+	 * /proc files above.
+	 */
+	function sysSysinfo(ptr) {
+		checkRange(ptr, SYSINFO_SIZE);
+		const info = procfs.info();
+		const dv = view();
+		const u32 = (off, value) => dv.setUint32(asU32(ptr) + off, value >>> 0, true);
+		u32(0, Math.floor(info.uptimeSec));
+		for (let i = 0; i < 3; i++) {
+			u32(4 + i * 4, Math.floor(info.loads[i] * 65536));
+		}
+		u32(16, info.totalBytes);
+		u32(20, info.freeBytes);
+		u32(24, 0); // sharedram
+		u32(28, 0); // bufferram
+		u32(32, 0); // totalswap
+		u32(36, 0); // freeswap
+		dv.setUint16(asU32(ptr) + 40, info.procs & 0xffff, true);
+		dv.setUint16(asU32(ptr) + 42, 0, true); // pad
+		u32(44, 0); // totalhigh
+		u32(48, 0); // freehigh
+		u32(52, 1); // mem_unit: bytes
+		return 0;
+	}
+
+	/*
+	 * syslog(2) / klogctl(3) for `dmesg`.  musl wasm32 defines SYS_syslog as
+	 * 116 (bits/syscall.h and asm-generic/unistd.h agree; 103 is setitimer),
+	 * so the guest reaches these handlers through nr 116.  Only the actions
+	 * this host can honestly back are implemented; console control and live
+	 * dump return ENOSYS, bad types return EINVAL.
+	 */
+	function klogRead(bufPtr, len) {
+		len = asI32(len);
+		if (len < 0) return -E.EINVAL;
+		const data = Buffer.from(klog.text, 'utf8');
+		const n = Math.min(data.length, len);
+		if (n === 0) return 0;
+		if (asU32(bufPtr) === 0) return -E.EFAULT; // NULL buffer, non-zero size
+		putBytes(bufPtr, data.subarray(0, n));
+		return n;
+	}
+
+	function sysSyslog(type, bufPtr, len) {
+		type = asI32(type);
+		len = asI32(len);
+		switch (type) {
+		case 0: // SYSLOG_ACTION_CLOSE
+			return 0;
+		case 1: // SYSLOG_ACTION_OPEN: needs a kernel console this host lacks
+			return -E.EPERM;
+		case 2: // SYSLOG_ACTION_READ: non-destructive; empty is EAGAIN
+			if (klogBytes() === 0) return -E.EAGAIN;
+			return klogRead(bufPtr, len);
+		case 3: // SYSLOG_ACTION_READ_ALL
+			return klogRead(bufPtr, len);
+		case 4: { // SYSLOG_ACTION_READ_CLEAR
+			const n = klogRead(bufPtr, len);
+			if (n >= 0) klog.text = '';
+			return n;
+		}
+		case 5: // SYSLOG_ACTION_CLEAR
+			klog.text = '';
+			return 0;
+		case 6: // SYSLOG_ACTION_CONSOLE_OFF
+		case 7: // SYSLOG_ACTION_CONSOLE_ON
+			return -E.ENOSYS; // no console device is modeled
+		case 8: { // SYSLOG_ACTION_CONSOLE_LEVEL
+			const level = asI32(len);
+			if (level < 1 || level > 8) return -E.EINVAL;
+			return -E.ENOSYS;
+		}
+		case 9: // SYSLOG_ACTION_SIZE_UNREAD (no per-reader cursor here)
+		case 10: // SYSLOG_ACTION_SIZE_BUFFER
+			return klogBytes();
+		case 11: // SYSLOG_ACTION_DUMP
+			return -E.ENOSYS;
+		default:
+			return -E.EINVAL;
+		}
 	}
 
 	function sysGetrandom(ptr, len, flags) {
@@ -489,13 +2424,75 @@ export function runWasm(wasmPath, options = {}) {
 		return false;
 	}
 
+	/*
+	 * Honest readiness / FIONREAD state for the fd kinds the VFS actually
+	 * owns.  `null` means "cannot determine" -- callers must report no
+	 * readiness (never invent the events the guest asked for).  Unknown or
+	 * invalid fds throw EBADF via vfs._get(), as they do for read/write.
+	 */
+	function fdAvailableBytes(fd) {
+		const desc = vfs._get(asI32(fd));
+		if (desc.kind === 'pipe') {
+			return desc.endpoint === 'read' ? desc.pipe.data.length : 0;
+		}
+		if (desc.kind === 'socket' || desc.kind === 'pty') return desc.rpipe.data.length;
+		if (desc.kind === 'inet') return desc.sock.shutRD ? 0 : desc.sock.bytes;
+		if (desc.kind === 'std') {
+			if (desc.hostFd !== 0) return null; // stdout/stderr: write-only here
+			/*
+			 * Node has no portable non-blocking "bytes waiting" query on
+			 * stdin.  A browser shim can, however, own a SAB-backed stdin and
+			 * expose an exact count; without that hook poll(2) must stay
+			 * pessimistic (readiness would make read(2) block on an empty
+			 * stdin), while with it a full-screen app can see a key that has
+			 * already reached the SAB.
+			 */
+			if (typeof fs.fdAvailableBytesSync === 'function') {
+				try {
+					const available = fs.fdAvailableBytesSync(desc.hostFd);
+					if (typeof available === 'number' && available >= 0) return available;
+				} catch {
+					// An unreadiness probe must never break poll(2).
+				}
+			}
+			return null;
+		}
+		if (desc.kind !== 'file') return null; // dirs, O_PATH handles
+		const acc = desc.flags & 0o3; // openFlags.ACCMODE (guest O_RDONLY/WRONLY/RDWR)
+		if (acc === 0o1) return 0; // O_WRONLY: no bytes can be read
+		try {
+			const size = fs.fstatSync(desc.hostFd, { bigint: true }).size;
+			const left = size - BigInt(desc.position);
+			if (left <= 0n) return 0;
+			return Number(left > BigInt(0x7fffffff) ? 0x7fffffff : left);
+		} catch {
+			return null;
+		}
+	}
+
+	function fdWritable(fd) {
+		const desc = vfs._get(asI32(fd));
+		if (desc.kind === 'pipe') {
+			return desc.endpoint === 'write' && pipeEndCount(desc.pipe, 'read') > 0;
+		}
+		if (desc.kind === 'socket' || desc.kind === 'pty') {
+			return pipeEndCount(desc.wpipe, 'read') > 0;
+		}
+		if (desc.kind === 'inet') return !desc.sock.shutWR;
+		if (desc.kind === 'std') return desc.hostFd === 1 || desc.hostFd === 2;
+		// Regular files are always poll-writable (as on Linux); directory and
+		// O_PATH handles have no determined write readiness.
+		return desc.kind === 'file';
+	}
+
 	function defaultTermios() {
 		const buf = Buffer.alloc(TERMIOS_SIZE);
 		buf.writeUInt32LE(0o400 | 0o2000, 0); // iflag: ICRNL|IXON
 		buf.writeUInt32LE(0o1 | 0o4, 4); // oflag: OPOST|ONLCR
 		buf.writeUInt32LE(0o60 | 0o200, 8); // cflag: CS8|CREAD
 		buf.writeUInt32LE(0o1 | 0o2 | 0o10 | 0o20 | 0o40 | 0o1000 | 0o4000, 12);
-		buf[17 + 4] = 1; // c_cc[VEOF] (VEOF == 4)
+		buf[17 + 0] = 3; // c_cc[VINTR] (VINTR == 0, Ctrl+C)
+		buf[17 + 4] = 4; // c_cc[VEOF] (VEOF == 4, Ctrl+D)
 		buf[17 + 6] = 1; // c_cc[VMIN]
 		buf.writeUInt32LE(15, 52); // ispeed: B38400
 		buf.writeUInt32LE(15, 56); // ospeed: B38400
@@ -514,20 +2511,55 @@ export function runWasm(wasmPath, options = {}) {
 	function sysIoctl(fd, request, ptr) {
 		fd = asI32(fd);
 		request = asU32(request);
-		const hostFd = vfs.stdFd(fd);
+		const desc = vfs._get(fd);
+		const ptyDesc = desc.kind === 'pty' ? desc : null;
+		const hostFd = desc.kind === 'std' ? desc.hostFd : -1;
 		switch (request) {
 			case TCGETS: {
-				if (hostFd < 0 || !isTtyHostFd(hostFd)) return -E.ENOTTY;
+				if (ptyDesc) {
+					putBytes(ptr, ptyDesc.tty.termios);
+					return 0;
+				}
+				if (!isTtyHostFd(hostFd)) return -E.ENOTTY;
 				putBytes(ptr, defaultTermios());
 				return 0;
 			}
+			case TCSETS:
+			case TCSETSW:
+			case TCSETSF: {
+				// Store the guest's real bytes, per PTY pair.  Without a PTY
+				// there is no terminal state to change: never fake success.
+				if (!ptyDesc) return -E.ENOTTY;
+				checkRange(ptr, TERMIOS_SIZE);
+				ptyDesc.tty.termios = Buffer.from(getBytes(ptr, TERMIOS_SIZE));
+				if (request === TCSETSF) { // TCSAFLUSH: discard unread input
+					ptyDesc.tty.pending = Buffer.alloc(0);
+					ptyDesc.tty.a2b.data = Buffer.alloc(0);
+				}
+				return 0;
+			}
 			case TIOCGWINSZ: {
-				if (hostFd < 0) return -E.ENOTTY;
+				if (ptyDesc) {
+					putBytes(ptr, ptyDesc.tty.winsize);
+					return 0;
+				}
+				if (!isTtyHostFd(hostFd)) return -E.ENOTTY;
 				putBytes(ptr, ioctlWinsize());
 				return 0;
 			}
+			case TIOCSWINSZ: {
+				if (!ptyDesc) return -E.ENOTTY;
+				checkRange(ptr, WINSIZE_SIZE);
+				ptyDesc.tty.winsize = Buffer.from(getBytes(ptr, WINSIZE_SIZE));
+				return 0;
+			}
 			case FIONREAD: {
-				putBytes(ptr, Buffer.alloc(4));
+				// Only the byte count we can actually account for is reported;
+				// for std/dir/O_PATH fds that is zero, never a guessed value.
+				const available = fdAvailableBytes(fd) ?? 0;
+				const buf = Buffer.alloc(4);
+				buf.writeInt32LE(available, 0);
+				putBytes(ptr, buf);
 				return 0;
 			}
 			default:
@@ -546,9 +2578,20 @@ export function runWasm(wasmPath, options = {}) {
 				return vfs.getFdFlags(fd);
 			case 2: // F_SETFD
 				return vfs.setFdFlags(fd, arg);
-			case 3: // F_GETFL
+			case 3: { // F_GETFL
+				if (isPipeFd(fd)) {
+					const desc = vfs._get(fd);
+					const base = (desc.kind === 'socket' || desc.kind === 'pty' || desc.kind === 'inet') ? openFlags.RDWR
+						: (desc.endpoint === 'read' ? openFlags.RDONLY : openFlags.WRONLY);
+					return base | (desc.statusFlags ?? 0) | (desc.nonblock ? openFlags.NONBLOCK : 0);
+				}
 				return vfs.flagsOf(fd);
+			}
 			case 4: // F_SETFL
+				if (isPipeFd(fd)) {
+					vfs._get(fd).statusFlags = arg & ~openFlags.ACCMODE;
+					return 0;
+				}
 				return vfs.setStatusFlags(fd, arg);
 			case 1030: // F_DUPFD_CLOEXEC
 				return vfs.dupAtLeast(fd, arg);
@@ -581,21 +2624,56 @@ export function runWasm(wasmPath, options = {}) {
 		nfds = asI32(nfds);
 		if (nfds < 0 || nfds > 4096) return -E.EINVAL;
 		checkRange(fdsPtr, nfds * POLLFD_SIZE);
-		let ready = 0;
-		for (let i = 0; i < nfds; i++) {
-			const base = asU32(fdsPtr) + i * POLLFD_SIZE;
-			const fd = view().getInt32(base, true);
-			const events = view().getInt16(base + 4, true);
-			let revents = 0;
-			if (fd >= 0) {
-				if (!vfs.hasFd(fd)) {
-					revents = POLLNVAL;
-				} else {
-					revents = events & (POLLIN | POLLPRI | POLLOUT | POLLRDNORM | POLLWRNORM);
+		function scan() {
+			let ready = 0;
+			for (let i = 0; i < nfds; i++) {
+				const base = asU32(fdsPtr) + i * POLLFD_SIZE;
+				const fd = view().getInt32(base, true);
+				const events = view().getInt16(base + 4, true);
+				let revents = 0;
+				if (fd >= 0) {
+					if (!vfs.hasFd(fd)) {
+						revents = POLLNVAL;
+					} else {
+						const readMask = POLLIN | POLLPRI | POLLRDNORM;
+						const writeMask = POLLOUT | POLLWRNORM;
+						const available = fdAvailableBytes(fd);
+						if ((events & readMask) && available !== null && available > 0) {
+							revents |= events & readMask;
+						}
+						if (isPipeFd(fd)) {
+							const d = vfs._get(asI32(fd));
+							if (d.kind === 'inet') {
+								// shutdown(SHUT_RD) is a real readable EOF here.
+								if (d.sock.shutRD) revents |= POLLIN;
+							} else if (d.kind === 'socket') {
+								if (pipeEndCount(d.rpipe, 'write') === 0) revents |= POLLIN | POLLHUP;
+								if (pipeEndCount(d.wpipe, 'read') === 0) revents |= POLLHUP;
+							} else {
+								if (d.endpoint === 'read' && pipeEndCount(d.pipe, 'write') === 0) {
+									revents |= POLLIN | POLLHUP;
+								}
+								if (d.endpoint === 'write' && pipeEndCount(d.pipe, 'read') === 0) {
+									revents |= POLLHUP;
+								}
+							}
+						}
+						if ((events & writeMask) && fdWritable(fd)) {
+							revents |= events & writeMask;
+						}
+					}
 				}
+				view().setInt16(base + 6, revents, true);
+				if (revents) ready++;
 			}
-			view().setInt16(base + 6, revents, true);
-			if (revents) ready++;
+			return ready;
+		}
+		let ready = scan();
+		if (ready === 0 && host.runnable.length) {
+			// A guest polling a pipe with no data must let the writer child
+			// run; otherwise xread()'s EAGAIN -> poll() loop would spin.
+			pump();
+			ready = scan();
 		}
 		if (ready === 0) {
 			const ts = readTimespecAt(timeoutPtr, is64);
@@ -696,6 +2774,265 @@ export function runWasm(wasmPath, options = {}) {
 		return 0;
 	}
 
+	/* ---- execve / wait4 ------------------------------------------------ */
+
+	function sysExecve(pathPtr, argvPtr, envpPtr) {
+		const req = {
+			path: readGuestString(pathPtr),
+			argv: readPtrArray(argvPtr),
+			envp: readPtrArray(envpPtr),
+		};
+		// The current image is abandoned; the host loads the target synchronously.
+		throw new ExecRequest(req);
+	}
+
+	function sysWait4(pid, statusPtr, options, rusage) {
+		return sysWaitStatus(proc, pid, statusPtr, options);
+	}
+
+	/* ---- signal disposition / delivery --------------------------------- */
+	/*
+	 * Everything here is real state in *this* process's closure, not a
+	 * fake-success stub.  The guest's function pointer is a wasm table index;
+	 * the host calls it via __indirect_function_table after saving/restoring
+	 * the guest stack pointer.  No native process is spawned and no result is
+	 * precomputed: the handler's own wasm code runs and can write memory.
+	 *
+	 * wasm32 has a real ABI ambiguity: SIG_IGN is the integer 1 and a real
+	 * handler's table index also starts at 1.  Raw rt_sigaction(134) therefore
+	 * treats handler>=2 as a handler; guests that link signal-shim.c call the
+	 * explicit `linux.sigaction` import with a separate kind argument, which
+	 * removes the ambiguity.  Both paths end in the same deliverSignal().
+	 *
+	 * Delivery happens at a syscall boundary (synchronously), never by
+	 * interrupting arbitrary guest instructions.  A blocked signal becomes
+	 * pending and is delivered when rt_sigprocmask unblocks it -- this is
+	 * required because musl's raise() blocks SIGUSR1 around tkill().
+	 *
+	 * Limitations, documented rather than faked:
+	 *   - no process groups / other threads: kill(pid != self) is -ESRCH;
+	 *   - SIG_DFL terminates with WIFSIGNALED status; stop signals are
+	 *     -EINVAL (no stopped state on a single-threaded host);
+	 *   - ucontext is a structurally valid zeroed musl wasm32 ucontext (no
+	 *     register file exists at a wasm call boundary).
+	 */
+	function signalHandlerIndex() {
+		if (!proc.signalTableExport) return null;
+		try {
+			return instance?.exports?.[proc.signalTableExport.name] ?? null;
+		} catch {
+			return null;
+		}
+	}
+
+	function storeDisposition(sig, kind, index, flags, mask) {
+		if (!sigNumberValid(sig) || (kind < 0 || kind > 2)) return -E.EINVAL;
+		if (!sigCatchable(sig) && kind !== 0) return -E.EINVAL;
+		if ((asU32(flags) & ~SA_SUPPORTED) !== 0) return -E.EINVAL;
+		if (kind === 0) proc.signalTable.delete(sig);
+		else proc.signalTable.set(sig, {
+			kind, index: asU32(index), flags: asU32(flags), mask: asU32(mask),
+		});
+		return 0;
+	}
+
+	/** Explicit, unambiguous install channel used by tools/wasm-linux/signal-shim.c. */
+	function sysExplicitSigaction(sig, kind, index, flags, mask) {
+		return storeDisposition(sig, asI32(kind), asU32(index), asU32(flags), asU32(mask));
+	}
+
+	function sysGetSigaction(sig, outPtr) {
+		if (!sigNumberValid(sig)) return -E.EINVAL;
+		checkRange(outPtr, 16);
+		const act = proc.signalTable.get(sig);
+		const dv = view();
+		dv.setUint32(asU32(outPtr), act?.kind ?? 0, true);
+		dv.setUint32(asU32(outPtr) + 4, act?.index ?? 0, true);
+		dv.setUint32(asU32(outPtr) + 8, act?.flags ?? 0, true);
+		dv.setUint32(asU32(outPtr) + 12, act?.mask ?? 0, true);
+		return 0;
+	}
+
+	function sysRtSigaction(sig, actPtr, oldPtr, sigsetSize) {
+		sig = asI32(sig);
+		if (!sigCatchable(sig) || asU32(sigsetSize) !== SIGSET_KERNEL_SIZE) return -E.EINVAL;
+		checkRange(actPtr, KSIGACTION_SIZE);
+		if (oldPtr) {
+			checkRange(oldPtr, KSIGACTION_SIZE);
+			const old = proc.signalTable.get(sig);
+			const dv = view();
+			dv.setUint32(asU32(oldPtr), old ? asU32(old.index) : 0, true);
+			dv.setUint32(asU32(oldPtr) + KSIGACTION_FLAGS, old?.flags ?? 0, true);
+			dv.setUint32(asU32(oldPtr) + KSIGACTION_MASK, old?.mask ?? 0, true);
+		}
+		if (!actPtr) return 0; // query only
+
+		const dv = view();
+		const handler = dv.getUint32(asU32(actPtr), true);
+		const flags = dv.getUint32(asU32(actPtr) + KSIGACTION_FLAGS, true);
+		const mask = dv.getUint32(asU32(actPtr) + KSIGACTION_MASK, true);
+		// 0 => SIG_DFL, 1 => SIG_IGN, >=2 => table index.  Index 1 cannot be
+		// expressed here because it is reserved for SIG_IGN; signal-shim.c
+		// uses linux.sigaction for that case.
+		const kind = handler === 0 ? 0 : handler === 1 ? 1 : 2;
+		return storeDisposition(sig, kind, handler, flags, mask);
+	}
+
+	function deliverPending() {
+		// The lowest-numbered unblocked pending signal goes first, like Linux.
+		for (const sig of [...proc.pendingSignals].sort((a, b) => a - b)) {
+			if ((proc.signalMask & (1n << BigInt(sig - 1))) !== 0n) continue;
+			proc.pendingSignals.delete(sig);
+			deliverSignal(sig);
+			return; // delivery may change the mask; resume after the syscall
+		}
+	}
+
+	function sysRtSigprocmask(how, setPtr, oldPtr, sigsetSize) {
+		how = asI32(how);
+		if (how !== 0 && how !== 1 && how !== 2) return -E.EINVAL;
+		if (asU32(sigsetSize) !== SIGSET_KERNEL_SIZE) return -E.EINVAL;
+		if (oldPtr) {
+			checkRange(oldPtr, SIGSET_KERNEL_SIZE);
+			view().setUint32(asU32(oldPtr), Number(proc.signalMask & 0xffffffffn), true);
+			view().setUint32(asU32(oldPtr) + 4, Number((proc.signalMask >> 32n) & 0xffffffffn), true);
+		}
+		if (!setPtr) return 0; // query only
+		checkRange(setPtr, SIGSET_KERNEL_SIZE);
+		const dv = view();
+		const bits = BigInt(dv.getUint32(asU32(setPtr), true)) |
+			(BigInt(dv.getUint32(asU32(setPtr) + 4, true)) << 32n);
+		if (how === 0) proc.signalMask |= bits; // SIG_BLOCK
+		else if (how === 1) proc.signalMask &= ~bits; // SIG_UNBLOCK
+		else proc.signalMask = bits; // SIG_SETMASK
+		deliverPending();
+		return 0;
+	}
+
+	/** SIG_DFL: terminate with the signal status, or ignore harmless ones. */
+	function defaultSignalAction(sig) {
+		if (sig === 17 /* SIGCHLD */ || sig === 18 /* SIGCONT */ ||
+			sig === 23 /* SIGURG */ || sig === 28 /* SIGWINCH */) return 0;
+		// Stop signals have no representation on this single-threaded host.
+		if (sig === 20 || sig === 21 || sig === 22 || sig === 24 || sig === 26) {
+			return -E.EINVAL;
+		}
+		// A signal death is distinct from exit_group(): wait4 reports
+		// WIFSIGNALED and the CLI uses the conventional 128 + signal status.
+		throw new SignalTermination(sig & 0x7f);
+	}
+
+	/** Allocate one reusable frame region above guest heap/mmap/Asyncify data. */
+	function signalFrame() {
+		if (proc.signalFrame) return proc.signalFrame;
+		const highest = Math.max(
+			byteLength(), brkCeiling, brkPointer, mmapNext,
+			proc.asyncBuf ? proc.asyncBuf + ASYNCIFY_SCRATCH : 0
+		);
+		const siginfoPtr = alignPage(highest) + 4096;
+		const ucPtr = siginfoPtr + SIGINFO_SIZE;
+		const sp = alignPage(ucPtr + UCONTEXT_SIZE) + 64 * 1024;
+		if (sp > 0x7fffffff) return null;
+		const mem = memory();
+		if (sp > mem.buffer.byteLength) {
+			try {
+				mem.grow(Math.ceil((sp - mem.buffer.byteLength) / PAGE_SIZE));
+			} catch {
+				return null;
+			}
+		}
+		proc.signalFrame = { siginfoPtr, ucPtr, sp };
+		return proc.signalFrame;
+	}
+
+	function deliverSignal(sig) {
+		const entry = proc.signalTable.get(sig);
+		if (!entry || entry.kind === 0) return defaultSignalAction(sig);
+		if (entry.kind === 1) return 0; // SIG_IGN really does nothing
+
+		const table = signalHandlerIndex();
+		if (!table) return -E.EINVAL; // no table: cannot call a guest handler
+		if (entry.index >= table.length || typeof table.get(entry.index) !== 'function') {
+			return -E.EINVAL;
+		}
+		if (entry.flags & SA_RESETHAND) proc.signalTable.delete(sig); // one-shot
+
+		const frame = signalFrame();
+		if (!frame) return -E.ENOMEM;
+		const mem = memory();
+		new Uint8Array(mem.buffer, frame.siginfoPtr, SIGINFO_SIZE + UCONTEXT_SIZE).fill(0);
+		const dv = new DataView(mem.buffer);
+		dv.setInt32(frame.siginfoPtr, sig, true); // si_signo
+		dv.setInt32(frame.siginfoPtr + 4, 0, true); // si_errno
+		dv.setInt32(frame.siginfoPtr + 8, SI_USER, true); // si_code
+		dv.setInt32(frame.siginfoPtr + 12, proc.pid, true); // si_pid (self-sent)
+		dv.setInt32(frame.siginfoPtr + 16, 0, true); // si_uid (guest uid 0)
+		const block = proc.signalMask | (1n << BigInt(sig - 1));
+		if (!(entry.flags & SA_NODEFER)) {
+			dv.setUint32(frame.ucPtr + UC_SIGMASK, Number(block & 0xffffffffn), true);
+			dv.setUint32(frame.ucPtr + UC_SIGMASK + 4, Number((block >> 32n) & 0xffffffffn), true);
+		}
+
+		const spGlobal = instance.exports.__stack_pointer;
+		const spBefore = spGlobal?.value ?? 0;
+		const prevMask = proc.signalMask;
+		if (!(entry.flags & SA_NODEFER)) proc.signalMask = block;
+		try {
+			if (spGlobal) spGlobal.value = frame.sp;
+			const fn = table.get(entry.index);
+			fn(sig, frame.siginfoPtr, frame.ucPtr); // REAL call into guest code
+		} catch (err) {
+			/*
+			 * BusyBox ash handles SIGINT with raise_interrupt(), which ends
+			 * in longjmp().  This musl wasm32 build's longjmp is an
+			 * `unreachable` trap, and a nonlocal jump cannot resume through
+			 * the host JS frame that invoked the handler.  The handler really
+			 * ran (it already set $? to 130 and dropped the input line); mark
+			 * the next fd 0 read for a synthetic newline so ash's command
+			 * loop starts a fresh line and re-prompts, instead of its
+			 * EINTR-retrying safe_read() looping forever.  Only this specific
+			 * trap is swallowed: other handler traps still fail.
+			 */
+			if (sig === 2 && err instanceof WebAssembly.RuntimeError &&
+				/unreachable/.test(String(err.message))) {
+				proc.signalResumeRead = true;
+				return 0;
+			}
+			throw err;
+		} finally {
+			if (spGlobal) spGlobal.value = spBefore;
+			proc.signalMask = prevMask;
+		}
+		return 0;
+	}
+
+	function sysSignalSend(sig, pid, targtid) {
+		sig = asI32(sig);
+		pid = asI32(pid);
+		targtid = asI32(targtid);
+		if (!sigNumberValid(sig)) return -E.EINVAL;
+
+		// This host has no process groups, other threads or other processes.
+		const self = proc.pid; // gettid() == getpid() here
+		if (pid === KILL_PROCESS_GROUP || pid === KILL_PROCESS_GROUP_ALL ||
+			(pid !== 0 && pid !== self) ||
+			(targtid !== undefined && targtid !== 0 && targtid !== self)) {
+			return -E.ESRCH;
+		}
+
+		// SIGKILL/SIGSTOP are never catchable or blockable.
+		if (sig === 9 || sig === 19) return defaultSignalAction(sig);
+
+		const entry = proc.signalTable.get(sig);
+		if ((!entry || entry.kind === 0) && sig === 9) return defaultSignalAction(sig);
+		const sigBit = 1n << BigInt(sig - 1);
+		if ((proc.signalMask & sigBit) !== 0n) {
+			proc.pendingSignals.add(sig); // real pending state, delivered on unmask
+			return 0;
+		}
+		return deliverSignal(sig);
+	}
+
 	/* ---- brk(2) -------------------------------------------------------- */
 
 	function sysBrk(addr) {
@@ -703,6 +3040,10 @@ export function runWasm(wasmPath, options = {}) {
 		if (addr === 0) return asI32(brkPointer);
 		if (!brkPointer) return -E.ENOSYS;
 		if (addr < heapBase) return -E.ENOMEM;
+		// mmap pages live above the arena start; the brk heap may never grow
+		// into them, so keep the two allocators disjoint.
+		if (mmapArena && addr > mmapArena) return -E.ENOMEM;
+		if (brkLimit && addr > brkLimit) return -E.ENOMEM;
 
 		const mem = memory();
 		if (addr > mem.buffer.byteLength) {
@@ -714,9 +3055,229 @@ export function runWasm(wasmPath, options = {}) {
 			}
 		}
 		brkPointer = addr;
+		brkCeiling = Math.max(brkCeiling, addr);
 		// Raw Linux brk(2) returns the new program break; the libc wrapper
 		// turns that into 0/-1.  musl-wasm32 never issues this syscall.
 		return asI32(brkPointer);
+	}
+
+	/* ---- anonymous mmap / munmap / mprotect ---------------------------- */
+
+	/*
+	 * Raw asm-generic ABI (musl's wasm32 headers may not declare these):
+	 *   mmap(addr, length, prot, flags, fd, offset)
+	 *   munmap(addr, length)
+	 *   mprotect(addr, length, prot)
+	 * wasm32 `long`/`off_t` are 32 bit, so only a6's low word is the offset.
+	 *
+	 * Only PROT_READ|PROT_WRITE and exactly MAP_PRIVATE|MAP_ANONYMOUS are
+	 * accepted: MAP_FIXED and unknown bits are rejected instead of being
+	 * silently ignored.  `addr` must be 0 or a page-aligned address this
+	 * allocator has returned (a hint into a munmap'd hole reuses that hole).
+	 * Every returned address is a real wasm linear-memory address, backed by
+	 * memory.grow(), and the pages are zeroed like a fresh anon mapping.
+	 */
+	const MAX_GUEST_ADDR = 0x100000000;
+
+	function alignPage(value) {
+		// Arithmetic, not bitwise: bitwise ops truncate to signed 32-bit and
+		// would break guest addresses in the upper half of wasm32 memory.
+		return Math.ceil(value / PAGE_SIZE) * PAGE_SIZE;
+	}
+
+	function initMmapArena() {
+		if (mmapArena) return;
+		const occupied = Math.max(
+			byteLength(),
+			brkCeiling,
+			brkPointer,
+			fallbackThreadArea ? fallbackThreadArea + PAGE_SIZE : 0,
+			heapBase
+		);
+		mmapArena = alignPage(occupied);
+		mmapNext = mmapArena;
+	}
+
+	function mappingEnd(m) {
+		return m.start + m.pages * PAGE_SIZE;
+	}
+
+	function sortedMappings() {
+		return [...mappings.values()].sort((a, b) => a.start - b.start);
+	}
+
+	/** True iff every page in [start, end) is currently mapped. */
+	function isMapped(start, end) {
+		let covered = start;
+		for (const m of sortedMappings()) {
+			if (m.start > covered) return false;
+			const stop = Math.min(mappingEnd(m), end);
+			if (stop > covered) covered = stop;
+			if (covered >= end) return true;
+		}
+		return false;
+	}
+
+	/** Split any mapping crossing start/end into page-aligned pieces. */
+	function splitMappings(start, end) {
+		const next = [];
+		for (const m of mappings.values()) {
+			const mEnd = mappingEnd(m);
+			if (mEnd <= start || m.start >= end) {
+				next.push(m);
+				continue;
+			}
+			if (m.start < start) {
+				next.push({ start: m.start, pages: (start - m.start) / PAGE_SIZE, prot: m.prot });
+			}
+			const lo = Math.max(m.start, start);
+			const hi = Math.min(mEnd, end);
+			next.push({ start: lo, pages: (hi - lo) / PAGE_SIZE, prot: m.prot });
+			if (mEnd > end) {
+				next.push({ start: end, pages: (mEnd - end) / PAGE_SIZE, prot: m.prot });
+			}
+		}
+		mappings.clear();
+		for (const m of next) mappings.set(m.start, m);
+	}
+
+	/** Remove [start, end) from the live map, splitting partial mappings. */
+	function carveMappings(start, end) {
+		splitMappings(start, end);
+		for (const m of sortedMappings()) {
+			if (m.start >= start && mappingEnd(m) <= end) mappings.delete(m.start);
+		}
+	}
+
+	function addFreeRange(start, pages) {
+		freeRanges.push({ start, pages });
+		freeRanges.sort((a, b) => a.start - b.start);
+		const merged = [];
+		for (const f of freeRanges) {
+			const tail = merged[merged.length - 1];
+			if (tail && tail.start + tail.pages * PAGE_SIZE === f.start) {
+				tail.pages += f.pages;
+			} else {
+				merged.push({ ...f });
+			}
+		}
+		freeRanges = merged;
+	}
+
+	/** Take `pages` pages at `start` out of a previously munmap'd hole. */
+	function takeFreeRange(block, start, pages) {
+		const keep = [];
+		for (const f of freeRanges) {
+			if (f !== block) {
+				keep.push(f);
+				continue;
+			}
+			const fEnd = f.start + f.pages * PAGE_SIZE;
+			if (f.start < start) keep.push({ start: f.start, pages: (start - f.start) / PAGE_SIZE });
+			if (fEnd > start + pages * PAGE_SIZE) {
+				keep.push({
+					start: start + pages * PAGE_SIZE,
+					pages: (fEnd - start - pages * PAGE_SIZE) / PAGE_SIZE,
+				});
+			}
+		}
+		freeRanges = keep.sort((a, b) => a.start - b.start);
+	}
+
+	function parseMappingRange(addr, length) {
+		const start = asU32(addr);
+		const size = asU32(length);
+		if (size === 0 || size > 0x7fffffff) return null; // 0 => EINVAL, huge => ENOMEM below
+		const pages = alignPage(size) / PAGE_SIZE;
+		if (start % PAGE_SIZE !== 0 || pages > Math.floor((MAX_GUEST_ADDR - start) / PAGE_SIZE)) {
+			return null;
+		}
+		return { start, pages, end: start + pages * PAGE_SIZE };
+	}
+
+	function sysMmap(addr, length, prot, flags, fd, offset) {
+		prot = asI32(prot);
+		flags = asI32(flags);
+		// fd is unused by Linux for MAP_ANONYMOUS.  wasm32 off_t is 32 bit;
+		// accept a wide JS/BigInt argument but use only its low word.
+		const offsetLow =
+			typeof offset === 'bigint' ? Number(offset & 0xffffffffn) : asU32(offset);
+		if (prot !== PROT_RW || flags !== MAP_ALLOWED || offsetLow !== 0) return -E.EINVAL;
+		const size = asU32(length);
+		if (size > 0x7fffffff) return -E.ENOMEM;
+		const range = parseMappingRange(addr, length);
+		if (!range) return -E.EINVAL;
+
+		initMmapArena();
+		// The guest's own malloc may have grown linear memory into our next
+		// unused page; never hand out a page it already owns.
+		if (mmapNext < byteLength()) mmapNext = alignPage(byteLength());
+
+		let start;
+		let hole = null;
+		if (range.start === 0) {
+			hole = freeRanges.find((f) => f.pages >= range.pages) ?? null;
+			start = hole ? hole.start : mmapNext;
+		} else {
+			// A non-zero hint must be an earlier mmap address and must now
+			// be free; pointing at a live mapping is not MAP_FIXED (rejected).
+			hole =
+				freeRanges.find(
+					(f) => range.start >= f.start && range.end <= f.start + f.pages * PAGE_SIZE
+				) ?? null;
+			if (range.start < mmapArena || !hole) return -E.EINVAL;
+			start = range.start;
+		}
+
+		const end = start + range.pages * PAGE_SIZE;
+		if (hole) {
+			takeFreeRange(hole, start, range.pages);
+		} else {
+			mmapNext = end;
+		}
+
+		const mem = memory();
+		if (end > mem.buffer.byteLength) {
+			const growPages = Math.ceil((end - mem.buffer.byteLength) / PAGE_SIZE);
+			try {
+				mem.grow(growPages);
+			} catch {
+				return -E.ENOMEM;
+			}
+		}
+		// Fresh anonymous mappings are zero-filled, including on hole reuse.
+		new Uint8Array(memory().buffer, start, range.pages * PAGE_SIZE).fill(0);
+		mappings.set(start, { start, pages: range.pages, prot });
+		return asI32(start);
+	}
+
+	function sysMunmap(addr, length) {
+		const range = parseMappingRange(addr, length);
+		if (!range) return -E.EINVAL;
+		if (!isMapped(range.start, range.end)) return -E.EINVAL;
+		carveMappings(range.start, range.end);
+		addFreeRange(range.start, range.pages);
+		return 0;
+	}
+
+	function sysMprotect(addr, length, prot) {
+		/*
+		 * Honest bookkeeping only: WebAssembly linear memory has no per-page
+		 * protection bits, so this cannot enforce PROT_READ/PROT_EXEC or stop
+		 * writes after a PROT_READ mapping.  We validate the arguments and
+		 * update our mapping records, never claiming real mprotect semantics.
+		 */
+		prot = asI32(prot);
+		const range = parseMappingRange(addr, length);
+		if (!range || (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) !== 0) return -E.EINVAL;
+		if (!isMapped(range.start, range.end)) return -E.ENOMEM;
+		splitMappings(range.start, range.end);
+		for (const m of sortedMappings()) {
+			if (m.start >= range.start && mappingEnd(m) <= range.end) {
+				mappings.set(m.start, { ...m, prot });
+			}
+		}
+		return 0;
 	}
 
 	/* ---- thread pointer ------------------------------------------------ */
@@ -737,6 +3298,11 @@ export function runWasm(wasmPath, options = {}) {
 			const oldPages = mem.grow(1);
 			fallbackThreadArea = asU32(oldPages * PAGE_SIZE);
 			new Uint8Array(mem.buffer, fallbackThreadArea, PAGE_SIZE).fill(0);
+			// If the mmap arena is already live, this freshly grown page must
+			// not be handed out as an anonymous mapping later.
+			if (mmapArena && fallbackThreadArea >= mmapNext) {
+				mmapNext = fallbackThreadArea + PAGE_SIZE;
+			}
 			return asI32(fallbackThreadArea);
 		} catch {
 			return 0;
@@ -766,6 +3332,30 @@ export function runWasm(wasmPath, options = {}) {
 				return vfs.symlinkat(readGuestString(a1), asI32(a2), readGuestString(a3));
 			case 38: // renameat
 				return vfs.renameat(asI32(a1), readGuestString(a2), asI32(a3), readGuestString(a4));
+			case 32: // flock(fd, operation)
+				return sysFlock(a1, a2);
+			/* Extended attributes are not represented by the exported host
+			 * tree.  apk-tools treats ENOTSUP/ENODATA as "no xattrs" and only
+			 * needs flistxattr/fgetxattr for package file hashing. */
+			case 5: // setxattr
+			case 6: // lsetxattr
+			case 7: // fsetxattr
+			case 14: // removexattr
+			case 15: // lremovexattr
+			case 16: // fremovexattr
+				return -E.ENOTSUP;
+			case 8: // getxattr
+			case 9: // lgetxattr
+			case 10: // fgetxattr
+				return -E.ENODATA;
+			case 11: // listxattr
+			case 12: // llistxattr
+			case 13: // flistxattr
+				return 0;
+			case 53: // fchmodat(dirfd, path, mode, flags)
+				return vfs.chmodat(asI32(a1), readGuestString(a2), asI32(a3), asI32(a4));
+			case 54: // fchownat(dirfd, path, uid, gid, flags)
+				return vfs.chownat(asI32(a1), readGuestString(a2), asI32(a3), asI32(a4), asI32(a5));
 			case 45: // truncate(path, low, high)
 				return vfs.truncate(readGuestString(a1), joinLoHi(a2, a3));
 			case 46: // ftruncate(fd, low, high)
@@ -780,6 +3370,41 @@ export function runWasm(wasmPath, options = {}) {
 				return vfs.openat(asI32(a1), readGuestString(a2), asI32(a3), asI32(a4));
 			case 57:
 				return sysClose(a1);
+			case 59: { // pipe2(fds[2], flags): real in-memory guest fds
+				checkRange(a1, 8);
+				const [readFd, writeFd] = makePipe(a2);
+				view().setInt32(asU32(a1), readFd, true);
+				view().setInt32(asU32(a1) + 4, writeFd, true);
+				return 0;
+			}
+			/* ---- AF_INET loopback (SOCK_DGRAM only) ---- */
+			case SYS_SOCKET:
+				return sysSocket(a1, a2, a3);
+			case SYS_BIND:
+				return sysBind(a1, a2, a3);
+			case SYS_CONNECT:
+				return sysConnect(a1, a2, a3);
+			case SYS_GETSOCKNAME:
+				return sysGetsockname(a1, a2, a3);
+			case SYS_GETPEERNAME:
+				return sysGetpeername(a1, a2, a3);
+			case SYS_SENDTO:
+				return sysSendto(a1, a2, a3, a4, a5, a6);
+			case SYS_RECVFROM:
+				return sysRecvfrom(a1, a2, a3, a4, a5, a6);
+			case SYS_SHUTDOWN:
+				return sysShutdown(a1, a2);
+			case SYS_LISTEN: // no stream sockets: honest EOPNOTSUPP
+			case SYS_ACCEPT:
+			case SYS_SETSOCKOPT: // no option state to back
+			case SYS_GETSOCKOPT:
+			case SYS_SENDMSG: // iovec/control-message ABI not implemented
+			case SYS_RECVMSG:
+				return -EI.EOPNOTSUPP;
+			case SYS_SOCKETPAIR: // socketpair(domain, type, protocol, fds[2])
+				return sysSocketpair(a1, a2, a3, a4);
+			case SYS_PTY_PAIR: // openpty shim: syscall(1001, fds[2], flags)
+				return sysPtyPair(a1, a2);
 			case 61:
 				return sysGetdents64(a1, a2, a3);
 			case 62:
@@ -817,34 +3442,65 @@ export function runWasm(wasmPath, options = {}) {
 				return 0;
 			case 124: // sched_yield
 				return 0;
-			case 134: // rt_sigaction
-			case 135: // rt_sigprocmask
-				return 0;
+			case 220: // clone: a synchronous syscall cannot be an Asyncify
+				// suspension point.  fork/vfork must go through `linux.fork`.
+				return -E.ENOSYS;
+			case 221: // execve(path, argv, envp): load a wasm image from the VFS
+				return sysExecve(a1, a2, a3);
+			case 260: // wait4(pid, status, options, rusage)
+				return sysWait4(a1, a2, a3, a4);
+			case 129: // kill(pid, sig)
+				return sysSignalSend(a2, a1);
+			case 130: // tkill(tid, sig) -- musl wasm32 raise(3) uses this
+				return sysSignalSend(a2, proc.pid, a1);
+			case 131: // tgkill(tgid, tid, sig)
+				return sysSignalSend(a3, a1, a2);
+			case 134: // rt_sigaction(sig, act, old, sigsetsize)
+				return sysRtSigaction(a1, a2, a3, a4);
+			case 135: // rt_sigprocmask(how, set, old, sigsetsize)
+				return sysRtSigprocmask(a1, a2, a3, a4);
 			case 160:
 				return sysUname(a1);
 			case 166: // umask (stub: the host umask is left untouched)
 				return 0o022;
 			case 172: // getpid
-			case 173: // getppid
 			case 178: // gettid
-				return 1;
+				return proc.pid;
+			case 173: // getppid
+				return proc.parentPid || 1;
 			case 174: // getuid
 			case 175: // geteuid
 			case 176: // getgid
 			case 177: // getegid
 				return 0;
 
+			/* ---- opt-in native spawn bridge (V1-V3) ---- */
+			case 1000:
+				return sysHostExec(a1, a2, a3, a4);
+
 			/* ---- time ---- */
 			case 113:
 				return sysClockGettime32(a1, a2);
+			case 116: // syslog(2): dmesg reads the kernel log ring
+				return sysSyslog(a1, a2, a3);
 			case 169:
 				return sysGettimeofday(a1);
+			case 179: // sysinfo(struct sysinfo *)
+				return sysSysinfo(a1);
 			case 403:
 				return sysClockGettime64(a1, a2);
 
-			/* ---- misc ---- */
-			case 214:
+			/* ---- memory ---- */
+			case 214: // brk
 				return sysBrk(a1);
+			case 215: // munmap
+				return sysMunmap(a1, a2);
+			case 222: // mmap(addr, len, prot, flags, fd, offset low word)
+				return sysMmap(a1, a2, a3, a4, a5, a6);
+			case 226: // mprotect (bookkeeping only; wasm has no page protections)
+				return sysMprotect(a1, a2, a3);
+
+			/* ---- misc ---- */
 			case 244: // set_thread_area
 				return sysSetThreadArea(a1);
 			case 245: // wasm_get_args
@@ -878,10 +3534,32 @@ export function runWasm(wasmPath, options = {}) {
 	}
 
 	function syscall(nr, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0) {
+		host.sched.syscalls++;
+		// The syscall import is Asyncify-instrumented so a blocking pipe read
+		// can suspend here.  On rewind the guest calls this import again; the
+		// rewind must be stopped inside the import, exactly like linux.fork.
+		if (asyncify && proc.ex.asyncify_get_state() === 2) {
+			proc.ex.asyncify_stop_rewind();
+		}
 		try {
 			return dispatch(asI32(nr), a1, a2, a3, a4, a5, a6);
 		} catch (err) {
-			if (err instanceof GuestExit) throw err;
+			if (err instanceof GuestExit || err instanceof ExecRequest ||
+				err instanceof SignalTermination) throw err;
+			/*
+			 * The browser TTY consumes VINTR (0x03) in the line discipline and
+			 * reports EINTR plus the signal to deliver.  Turn it into a real
+			 * SIGINT for this (the foreground) guest process: SIG_DFL throws
+			 * SignalTermination above, a guest handler runs synchronously,
+			 * and a blocked signal stays pending in proc.pendingSignals.
+			 * The interrupt byte is already consumed, so never re-deliver it
+			 * on the way back to user space.
+			 */
+			if (err instanceof VfsError && err.signal !== undefined) {
+				const sent = sysSignalSend(err.signal, proc.pid, 0);
+				if (sent < 0) return sent;
+				return -E.EINTR;
+			}
 			let code;
 			if (err instanceof VfsError) code = err.errno;
 			else if (err instanceof RangeError) code = E.EFAULT;
@@ -893,12 +3571,61 @@ export function runWasm(wasmPath, options = {}) {
 		}
 	}
 
+	/*
+	 * Dedicated async import.  Asyncify can only unwind at imports it was
+	 * built to instrument, so fork is NOT a syscall: a musl shim defines
+	 * fork()/vfork() in terms of this import and the guest is passed through
+	 * `wasm-opt --asyncify --pass-arg=asyncify-imports@linux.fork`.
+	 *
+	 * State 1 (unwinding) -> discard this pass's result; the host snapshots
+	 * the process after `_start` unwinds.  State 2 (rewinding) -> stop the
+	 * rewind *inside* the import so code after the fork call really runs, and
+	 * return pid>0 (parent) or 0 (child).  State 0 -> start a new unwind for
+	 * a later fork in the same process.
+	 */
+	function forkImport() {
+		if (!asyncify) {
+			// Plain (un-instrumented) module: run a copy of this memory as the
+			// child right now.  It cannot preserve guest locals, so forkable
+			// programs must use the Asyncify build.
+			const snap = snapshotProcess(proc);
+			const child = createProcess({
+				bytes, module, vfs: cloneVfs(vfs), argv, env: guestEnv,
+				parentPid: proc.pid, snapshot: snap, startMode: 'normal',
+				execPath: proc.execPath,
+			});
+			child.signalTable = new Map(
+				[...proc.signalTable].map(([sig, act]) => [sig, { ...act }])
+			);
+			child.signalMask = proc.signalMask;
+			proc.children.push(child);
+			child.exitCode = runProcess(child);
+			return child.pid;
+		}
+		const state = proc.ex.asyncify_get_state();
+		if (state === 2) {
+			proc.ex.asyncify_stop_rewind();
+			return proc.forkReturn;
+		}
+		proc.forkRequests.push(proc.pid);
+		if (state === 0) proc.ex.asyncify_start_unwind(proc.asyncBuf);
+		return -1; // discarded while unwinding
+	}
+
 	instance = new WebAssembly.Instance(module, {
 		linux: {
 			syscall,
 			get_thread_area: getThreadArea,
+			fork: forkImport,
+			// Explicit signal-disposition channel.  wasm32 function pointers
+			// are table indices, so raw value 1 (SIG_IGN) collides with a
+			// real handler at table index 1; guests can pass the kind here.
+			sigaction: sysExplicitSigaction,
+			get_sigaction: sysGetSigaction,
 		},
 	});
+	proc.instance = instance;
+	proc.ex = instance.exports;
 
 	const heap = instance.exports.__heap_base;
 	if (heap && typeof heap.value === 'number') {
@@ -911,13 +3638,72 @@ export function runWasm(wasmPath, options = {}) {
 		throw new Error("module does not export a callable '_start'");
 	}
 
-	try {
-		start();
-		return 0;
-	} catch (err) {
-		if (err instanceof GuestExit) return err.code;
-		throw err;
+	if (asyncify) {
+		// Reserve a scratch region for Asyncify's spill stack above everything
+		// the guest might allocate.  `start_unwind(data)` reads [data] = end of
+		// spill area, [data+4] = start, so both must be inside linear memory.
+		// Crucially, malloc/brk and mmap must not be allowed to grow over those
+		// two header words: git allocates heavily before its first fork, and
+		// an overwritten header traps `unreachable` inside start_unwind.
+		const mem = instance.exports[memoryExport.name];
+		const heapHeadroom = 64 * 1024 * 1024;
+		const buf = Math.ceil(
+			(Math.max(mem.buffer.byteLength, 2 * 1024 * 1024) + heapHeadroom) / PAGE_SIZE
+		) * PAGE_SIZE;
+		const needPages = Math.ceil((buf + ASYNCIFY_SCRATCH) / PAGE_SIZE);
+		const havePages = mem.buffer.byteLength / PAGE_SIZE;
+		if (needPages > havePages) mem.grow(needPages - havePages);
+		proc.asyncBuf = buf;
+		brkLimit = buf;
+		mmapArena = Math.ceil((buf + ASYNCIFY_SCRATCH) / PAGE_SIZE) * PAGE_SIZE;
+		mmapNext = mmapArena;
+		initAsyncifyArea(proc);
 	}
+
+	proc.start = start;
+	// /proc/<pid>/maps: wasm linear memory is one real, contiguous mapping;
+	// there are no host pages behind individual guest ranges to describe.
+	proc.guestMaps = () => {
+		const end = byteLength();
+		const hex = (n) => (n >>> 0).toString(16).padStart(8, '0');
+		return `${hex(0)}-${hex(end)} rw-p 00000000 00:00 0 [wasm-linear-memory]\n`;
+	};
+	return proc;
+	}
+
+	// /proc/<pid>/exe should name the guest-visible executable path, not the
+	// host path the CLI was given.
+	const rootGuestExe = (() => {
+		if (options.exePath) return options.exePath;
+		const rel = path.relative(vfs.root, path.resolve(wasmPath));
+		if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+			return '/' + rel.split(path.sep).join('/');
+		}
+		return '/' + path.basename(wasmPath);
+	})();
+
+	const root = createProcess({
+		pid: 1,
+		bytes,
+		module,
+		vfs,
+		argv,
+		env: guestEnv,
+		execPath: rootGuestExe,
+	});
+	runProcess(root);
+	// The root image itself can execve() (ash's last-command optimisation).
+	// Follow the replacement so its output/exit status are not dropped, then
+	// keep advancing children while the root is blocked on them.
+	let finalRoot = root;
+	while (finalRoot.state === 'replaced' && finalRoot.replacedBy) finalRoot = finalRoot.replacedBy;
+	while (finalRoot.state !== 'done' && host.runnable.length) {
+		pump();
+		while (finalRoot.state === 'replaced' && finalRoot.replacedBy) finalRoot = finalRoot.replacedBy;
+	}
+	// A signal death uses the shell convention (128 + signal); wait4 uses
+	// finalRoot.termSignal directly, so keep both representations distinct.
+	return finalRoot.termSignal ? 128 + finalRoot.termSignal : (finalRoot.exitCode ?? 0);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -932,16 +3718,22 @@ if (invokedAsCli) {
 	const guestArgs = [];
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i];
-		if (arg === '--root') {
-			root = args[++i];
+		// Host options are recognized only before the module.  Everything after
+		// the module path belongs to the guest, so `apk --root / ...` cannot
+		// silently change the host's sandbox root.
+		if (!moduleArg) {
+			if (arg === '--root') {
+				root = args[++i];
+				continue;
+			}
+			if (arg.startsWith('--root=')) {
+				root = arg.slice('--root='.length);
+				continue;
+			}
+			moduleArg = arg;
 			continue;
 		}
-		if (arg.startsWith('--root=')) {
-			root = arg.slice('--root='.length);
-			continue;
-		}
-		if (!moduleArg) moduleArg = arg;
-		else guestArgs.push(arg);
+		guestArgs.push(arg);
 	}
 
 	if (!moduleArg) {

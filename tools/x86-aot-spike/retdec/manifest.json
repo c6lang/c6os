@@ -1,0 +1,6 @@
+{
+  "source_elf": "hello_nosys (built from ../../guest/hello_x86_64.c)",
+  "entry_symbol": "_start",
+  "guest_base": null,
+  "note": "RetDec v5.0 backend LLVM IR: pointers are wasm linear-memory addresses, so run_wasm.mjs uses them directly"
+}

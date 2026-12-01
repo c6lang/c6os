@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>wasm-linux browser spike</title>
+<style>
+	body { font: 15px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	       margin: 2rem; max-width: 70rem; background: #10131a; color: #d7dce5; }
+	h1 { font-size: 1.2rem; color: #9ecbff; }
+	p { color: #93a1b5; }
+	pre#out { background: #0b0e13; border: 1px solid #263042; padding: 1rem;
+	          min-height: 8rem; white-space: pre-wrap; color: #b7f0c0; }
+</style>
+</head>
+<body>
+<h1>wasm-linux runWasm() in a browser Worker</h1>
+<p>
+	The page starts <code>spike-worker.bundle.js</code> (esbuild + memfs + Node
+	API shims) as a module Worker.  The Worker fetches <code>/hello.wasm</code>
+	into an in-memory VFS and runs the unmodified
+	<code>tools/wasm-linux/linux-host.mjs</code> <code>runWasm()</code>.
+</p>
+<pre id="out"></pre>
+<script src="spike-page.js"></script>
+</body>
+</html>
