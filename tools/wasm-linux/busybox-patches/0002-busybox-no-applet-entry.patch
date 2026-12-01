@@ -1,0 +1,25 @@
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -764,7 +764,21 @@
+      */
+ //usage:#define busybox_trivial_usage NOUSAGE_STR
+ //usage:#define busybox_full_usage ""
+-//applet:IF_BUSYBOX(IF_FEATURE_SH_STANDALONE(IF_FEATURE_TAB_COMPLETION(APPLET(busybox, BB_DIR_BIN, BB_SUID_MAYBE))))
++/*
++ * [wasm32-linux] No APPLET(busybox, ...) here on purpose.
++ *
++ * Upstream adds this extra applet-table entry only so the standalone shell can
++ * tab-complete the literal word "busybox"; the dispatcher itself reaches
++ * busybox_main() through run_applet_and_exit()'s is_prefixed_with(name,
++ * "busybox") check, so `busybox --list`, `busybox --install` and
++ * `busybox <applet>` keep working without the entry.  The image's applet
++ * inventory is a pinned 48-name set (tools/wasm-alpine-image/check-image.mjs
++ * rejects extras), and this build needs FEATURE_SH_STANDALONE (single-process
++ * applet execution) *and* FEATURE_TAB_COMPLETION, whose combination would
++ * otherwise make `busybox --list` report 49 lines.  The only loss is tab
++ * completion of the word "busybox" itself; applet-name completion is
++ * unaffected.
++ */
+ int busybox_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+ #  else
+ #   define busybox_main(argc,argv) busybox_main(argv)

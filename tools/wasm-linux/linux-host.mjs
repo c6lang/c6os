@@ -264,6 +264,7 @@ const SOL_SOCKET = 1;
  * buffering/keepalive policy, not who may read or write the connection. */
 const SO_REUSEADDR = 2;
 const SO_ERROR = 4;
+const SO_BROADCAST = 6;
 const SO_SNDBUF = 7;
 const SO_RCVBUF = 8;
 const SO_KEEPALIVE = 9;
@@ -291,8 +292,58 @@ const IN_ADDR_LOOPBACK = 0x7f000001;
 const UDP_FIRST_EPHEMERAL = 49152;
 const UDP_QUEUE_MAX = 1024 * 1024;
 
+/*
+ * AF_INET interface ioctls.  The guest has no physical NIC -- external
+ * traffic is a userspace relay -- so the host models exactly one interface,
+ * `lo` (127.0.0.1/8), with the values Linux reports for an idle loopback
+ * device.  There is no eth0 and no host address to invent.
+ *
+ * The guest is wasm32/ILP32, so its struct layouts differ from a 64-bit host:
+ *   struct ifreq  = 32 bytes: 16-byte ifr_name + 16-byte union (sockaddr is
+ *                  16 bytes, struct ifmap 16 bytes);
+ *   struct ifconf = 8 bytes: int ifc_len at 0, 4-byte ifc_buf pointer at 4.
+ * Verified against the pinned sysroot's <net/if.h>.  Writing x86-64's 40/16
+ * would shift every ifreq the guest parses.
+ */
+const IFNAMSIZ = 16;
+const IFREQ_SIZE = 32;
+const IFMAP_SIZE = 16;
+const IFF_UP = 0x1;
+const IFF_LOOPBACK = 0x8;
+const IFF_RUNNING = 0x40;
+const LO_IFACE_FLAGS = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
+const ARPHRD_LOOPBACK = 772;
+const LO_IFNAME = 'lo';
+const LO_NETMASK = 0xff000000;
+const LO_MTU = 65536;
+const LO_TXQLEN = 1000;
+const SIOCGIFCONF = 0x8912;
+const SIOCGIFFLAGS = 0x8913;
+const SIOCGIFADDR = 0x8915;
+const SIOCGIFDSTADDR = 0x8917;
+const SIOCGIFBRDADDR = 0x8919;
+const SIOCGIFNETMASK = 0x891b;
+const SIOCGIFMETRIC = 0x891d;
+const SIOCGIFMTU = 0x8921;
+const SIOCGIFHWADDR = 0x8927;
+const SIOCGIFMAP = 0x8970;
+const SIOCGIFTXQLEN = 0x8942;
+const IF_IOCTLS = new Set([
+	SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFDSTADDR, SIOCGIFBRDADDR,
+	SIOCGIFNETMASK, SIOCGIFMETRIC, SIOCGIFMTU, SIOCGIFHWADDR, SIOCGIFMAP,
+	SIOCGIFTXQLEN,
+]);
+
+/* Raw ICMP sockets (BusyBox ping).  Only IPv4 echo is modelled, and only
+ * when the bridge exposes a real net.icmpEcho(); otherwise socket() is
+ * honestly -EOPNOTSUPP. */
+const SOCK_RAW = 3;
+const IPPROTO_ICMP = 1;
+const NET_ICMP_TIMEOUT_MS = 10000;
+
 /* Linux errno values absent from vfs.mjs's errno table (asm-generic). */
 const EI = Object.freeze({
+	EDESTADDRREQ: 89,
 	ENOTSOCK: 88,
 	ENOPROTOOPT: 92,
 	EPROTONOSUPPORT: 93,
@@ -511,6 +562,20 @@ function createProcfs(host) {
 		};
 	}
 
+	/*
+	 * /proc/net/dev describes the same single interface the ioctls do.  The
+	 * counters are real zeros: no packet has ever crossed a NIC in this guest
+	 * (external traffic is a userspace relay, not an interface).  The second
+	 * line contains "compressed" so BusyBox parses the 16-column v2 layout.
+	 */
+	function netDevText() {
+		return [
+			'Inter-|   Receive                                                |  Transmit',
+			' face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed',
+			'    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0',
+		].join('\n') + '\n';
+	}
+
 	function meminfoText() {
 		const i = info();
 		const kb = (bytes) => Math.floor(bytes / 1024);
@@ -653,7 +718,7 @@ function createProcfs(host) {
 	function lookup(callerPid, guestPath, options = {}) {
 		const follow = options.follow !== false;
 		if (guestPath === '/proc') {
-			const names = ['self', 'thread-self', ...ROOT_FILES];
+			const names = ['self', 'thread-self', ...ROOT_FILES, 'net'];
 			for (const p of liveProcs()) names.push(String(p.pid));
 			const node = dirNode('/proc', names);
 			node.entries = node.entries.map((e) => ({
@@ -697,6 +762,22 @@ function createProcfs(host) {
 				default:
 					return null;
 			}
+		}
+
+		if (segs[0] === 'net') {
+			// BusyBox ifconfig reads /proc/net/dev for the interface list and
+			// the (real, all-zero) counters.  Only `lo` exists.
+			if (segs.length === 1) {
+				return {
+					kind: 'dir',
+					ino: procIno('/proc/net'),
+					entries: [{ name: 'dev', d_type: 8, ino: procIno('/proc/net/dev') }],
+				};
+			}
+			if (segs.length === 2 && segs[1] === 'dev') {
+				return fileNode('/proc/net/dev', netDevText());
+			}
+			return null;
 		}
 
 		if (segs[0] === 'self' || segs[0] === 'thread-self') {
@@ -1699,14 +1780,31 @@ export function runWasm(wasmPath, options = {}) {
 
 	function sysSocket(domain, type, protocol) {
 		if (asI32(domain) !== AF_INET) return -EI.EAFNOSUPPORT;
+		const flags = asI32(type);
+		const baseType = flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+		const proto = asI32(protocol);
+		/*
+		 * Raw ICMP (BusyBox ping).  This is only creatable when the bridge can
+		 * really perform an echo: the socket's sendto calls
+		 * net.icmpEcho(host, packet, timeoutMs).  Without that method the guest
+		 * must see -EOPNOTSUPP, never a socket that would fake replies.
+		 */
+		if (baseType === SOCK_RAW) {
+			if (proto !== IPPROTO_ICMP) return -EI.EPROTONOSUPPORT;
+			if (!net || typeof net.icmpEcho !== 'function') return -EI.EOPNOTSUPP;
+			return vfs._alloc({
+				kind: 'icmp', queue: [], bytes: 0, refs: 1,
+				cloexec: !!(flags & SOCK_CLOEXEC),
+				statusFlags: (flags & SOCK_NONBLOCK) ? openFlags.NONBLOCK : 0,
+				localAddr: IN_ADDR_ANY, localPort: 0,
+				shutRD: false, shutWR: false,
+			});
+		}
 		// A configured network bridge owns both stream and datagram sockets.
 		// Without it, only the in-memory loopback datagram model exists: do
 		// not pretend a datagram queue is a TCP connection.
 		if (net) return netSocket(domain, type, protocol);
-		const flags = asI32(type);
-		const baseType = flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
 		if (baseType !== SOCK_DGRAM) return -EI.ESOCKTNOSUPPORT;
-		const proto = asI32(protocol);
 		if (proto !== 0 && proto !== IPPROTO_UDP) return -EI.EPROTONOSUPPORT;
 		const sk = {
 			id: ++pipeSeq, port: 0, addr: IN_ADDR_ANY, peer: null,
@@ -1726,6 +1824,15 @@ export function runWasm(wasmPath, options = {}) {
 		if (desc.kind === 'ninet') {
 			return netBindDesc(desc, readSockaddrIn(addrPtr, addrlen));
 		}
+		if (desc.kind === 'icmp') {
+			// ping -I ADDR binds the source address before sending.  The raw
+			// socket can only claim the loopback address it really owns.
+			const sa = readSockaddrIn(addrPtr, addrlen);
+			if (sa.addr !== IN_ADDR_ANY && !isLoopbackAddr(sa.addr)) return -EI.EADDRNOTAVAIL;
+			desc.localAddr = sa.addr;
+			desc.localPort = sa.port;
+			return 0;
+		}
 		const sk = inetDesc(fd).sock;
 		const sa = readSockaddrIn(addrPtr, addrlen);
 		if (!isLoopbackAddr(sa.addr)) return -EI.EADDRNOTAVAIL;
@@ -1741,6 +1848,13 @@ export function runWasm(wasmPath, options = {}) {
 		const desc = vfs._get(fd);
 		if (desc.kind === 'ninet') {
 			return netConnectDesc(desc, readSockaddrIn(addrPtr, addrlen));
+		}
+		if (desc.kind === 'icmp') {
+			// connect(2) on a raw socket only records a default peer; it sends
+			// no probe.  sendto(..., NULL) then uses it.
+			const sa = readSockaddrIn(addrPtr, addrlen);
+			desc.peer = { addr: sa.addr, port: sa.port };
+			return 0;
 		}
 		const sk = inetDesc(fd).sock;
 		const sa = readSockaddrIn(addrPtr, addrlen);
@@ -1771,6 +1885,11 @@ export function runWasm(wasmPath, options = {}) {
 				name ? name.port : 0);
 			return 0;
 		}
+		if (desc.kind === 'icmp') {
+			writeSockaddr(addrPtr, addrlenPtr, desc.localAddr ?? IN_ADDR_ANY,
+				desc.localPort ?? 0);
+			return 0;
+		}
 		const sk = inetDesc(fd).sock;
 		writeSockaddr(addrPtr, addrlenPtr, sk.addr, sk.port);
 		return 0;
@@ -1783,6 +1902,11 @@ export function runWasm(wasmPath, options = {}) {
 				(desc.peer ? { host: desc.peer.host, port: desc.peer.port } : null);
 			if (!name || !name.port) return -EI.ENOTCONN;
 			writeSockaddr(addrPtr, addrlenPtr, ipv4Value(name.host), name.port);
+			return 0;
+		}
+		if (desc.kind === 'icmp') {
+			if (!desc.peer) return -EI.ENOTCONN;
+			writeSockaddr(addrPtr, addrlenPtr, desc.peer.addr, desc.peer.port);
 			return 0;
 		}
 		const sk = inetDesc(fd).sock;
@@ -1810,6 +1934,12 @@ export function runWasm(wasmPath, options = {}) {
 			const f = asI32(flags);
 			if (f & ~(MSG_NOSIGNAL | MSG_DONTWAIT)) return -EI.EOPNOTSUPP;
 			return netSendFrom(desc, ptr, len, addrPtr, addrlen);
+		}
+		if (desc.kind === 'icmp') {
+			// The bridge probe is synchronous, so MSG_DONTWAIT cannot be
+			// honoured; reject it instead of pretending it was.
+			if (asI32(flags) & ~MSG_NOSIGNAL) return -EI.EOPNOTSUPP;
+			return icmpSendFrom(desc, ptr, len, addrPtr, addrlen);
 		}
 		if (asI32(flags) !== 0) return -EI.EOPNOTSUPP;
 		const sk = inetDesc(fd).sock;
@@ -1844,6 +1974,11 @@ export function runWasm(wasmPath, options = {}) {
 			if (f & ~MSG_DONTWAIT) return -EI.EOPNOTSUPP;
 			if (desc0.shutRD) return 0; // real EOF after shutdown(SHUT_RD)
 			return netRecvInto(desc0, ptr, len, srcPtr, addrlenPtr, !!(f & MSG_DONTWAIT));
+		}
+		if (desc0.kind === 'icmp') {
+			const f = asI32(flags);
+			if (f & ~MSG_DONTWAIT) return -EI.EOPNOTSUPP;
+			return icmpRecvInto(desc0, ptr, len, srcPtr, addrlenPtr, !!(f & MSG_DONTWAIT));
 		}
 		if (asI32(flags) !== 0) return -EI.EOPNOTSUPP;
 		const desc = inetDesc(fd);
@@ -1880,9 +2015,173 @@ export function runWasm(wasmPath, options = {}) {
 		return sysRecvfrom(fd, ptr, len, 0, 0, 0);
 	}
 
+	/* ---- raw ICMP sockets (BusyBox ping) -------------------------------- */
+
+	/*
+	 * A guest AF_INET/SOCK_RAW/IPPROTO_ICMP socket proxies the bridge's
+	 * synchronous net.icmpEcho(host, packet, timeoutMs).  The guest builds a
+	 * real ICMP echo request (type 8, id, seq, timestamped payload); sendto
+	 * hands those exact bytes to the bridge, which performs a real probe on
+	 * the relay and returns the echo reply.  The reply is validated (type 0,
+	 * matching id/seq) and queued for recvfrom as the IPv4+ICMP bytes a raw
+	 * socket read delivers.  Nothing here invents a reply: with no bridge
+	 * method, socket() already failed with -EOPNOTSUPP.
+	 */
+	function icmpNonblock(desc) {
+		return !!(desc.statusFlags & openFlags.NONBLOCK);
+	}
+
+	function icmpIpv4Value(text) {
+		const value = String(text ?? '');
+		if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(value)) return null;
+		const parts = value.split('.').map(Number);
+		if (parts.some((n) => n > 255)) return null;
+		return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+	}
+
+	/** ICMP message inside an optional IPv4 header, or null if malformed. */
+	function icmpMessageOf(bytes) {
+		if (!bytes || bytes.length < 8) return null;
+		let ihl = 0;
+		if (bytes.length >= 20 && (bytes[0] >> 4) === 4) {
+			ihl = (bytes[0] & 0x0f) * 4;
+			if (bytes[9] !== IPPROTO_ICMP || ihl < 20 || ihl + 8 > bytes.length) return null;
+		}
+		return { message: ihl ? bytes.subarray(ihl) : bytes, ihl };
+	}
+
+	function ipv4Checksum(header) {
+		let sum = 0;
+		for (let i = 0; i + 1 < header.length; i += 2) sum += header.readUInt16BE(i);
+		while (sum > 0xffff) sum = (sum & 0xffff) + (sum >>> 16);
+		return (~sum) & 0xffff;
+	}
+
+	/**
+	 * Validate one bridge reply and translate it into what recvfrom returns.
+	 * A missing/mismatched reply is -EIO, never a locally synthesized packet.
+	 */
+	function icmpQueueReply(desc, reply, req, dstAddr) {
+		const full = reply.ipPacket ? Buffer.from(reply.ipPacket) : null;
+		const source = full ?? (reply.packet ? Buffer.from(reply.packet) : null);
+		if (!source) return -E.EIO;
+		const parsed = icmpMessageOf(source);
+		if (!parsed) return -E.EIO;
+		if (parsed.message[0] !== 0 || parsed.message[1] !== 0) return -E.EIO; // echo reply
+		if (parsed.message.readUInt16BE(4) !== req.id ||
+			parsed.message.readUInt16BE(6) !== req.seq) return -E.EIO;
+		let packet;
+		let srcAddr;
+		if (parsed.ihl) {
+			// A whole IPv4 packet: exactly the form a raw ICMP socket read
+			// returns, and BusyBox's unpack4() expects the IP header.
+			packet = source;
+			srcAddr = source.readUInt32BE(12);
+		} else {
+			// Headerless bridge answer: wrap the *real* ICMP reply in the IPv4
+			// header a raw socket read needs.  Only addressing bookkeeping
+			// (src/ttl/checksum) is local; the reply bytes are the bridge's.
+			srcAddr = icmpIpv4Value(reply.src);
+			if (srcAddr === null) srcAddr = dstAddr;
+			let ttl = Number(reply.ttl);
+			if (!Number.isInteger(ttl) || ttl < 1 || ttl > 255) ttl = 64;
+			packet = Buffer.alloc(20 + parsed.message.length);
+			packet[0] = 0x45; // IPv4, IHL = 5 words
+			packet.writeUInt16BE(packet.length, 2);
+			packet[8] = ttl;
+			packet[9] = IPPROTO_ICMP;
+			packet.writeUInt32BE(srcAddr >>> 0, 12);
+			packet.writeUInt32BE(dstAddr >>> 0, 16);
+			packet.writeUInt16BE(ipv4Checksum(packet.subarray(0, 20)), 10);
+			parsed.message.copy(packet, 20);
+		}
+		desc.queue.push({ data: packet, addr: srcAddr, port: 0 });
+		desc.bytes += packet.length;
+		return packet.length;
+	}
+
+	function icmpSendFrom(desc, ptr, len, addrPtr, addrlen) {
+		if (desc.shutWR) return -E.EPIPE;
+		let dstAddr;
+		if (addrPtr) {
+			dstAddr = readSockaddrIn(addrPtr, addrlen).addr;
+		} else if (desc.peer) {
+			dstAddr = desc.peer.addr;
+		} else {
+			return -EI.EDESTADDRREQ; // raw sockets require a destination
+		}
+		if (dstAddr === IN_ADDR_ANY) return -EI.EADDRNOTAVAIL;
+		const packet = Buffer.from(getBytes(ptr, len));
+		// Only an IPv4 echo request can be handed to a real probe.
+		if (packet.length < 8 || packet[0] !== 8 || packet[1] !== 0) return -E.EINVAL;
+		const req = { id: packet.readUInt16BE(4), seq: packet.readUInt16BE(6) };
+		// Synchronous on purpose: the bridge waits for the real echo (bounded
+		// by NET_ICMP_TIMEOUT_MS), so the reply is queued before ping reads.
+		const reply = netCall('icmpEcho', [ipv4Text(dstAddr), packet, NET_ICMP_TIMEOUT_MS]);
+		if (typeof reply === 'number') return reply < 0 ? reply : -E.EIO;
+		if (!reply || typeof reply !== 'object') return -E.EIO;
+		const queued = icmpQueueReply(desc, reply, req, dstAddr);
+		return queued < 0 ? queued : len;
+	}
+
+	function icmpRecvInto(desc, ptr, len, srcPtr, addrlenPtr, nonblock) {
+		if (desc.shutRD) return 0;
+		if (desc.queue.length === 0) {
+			pump(() => desc.queue.length > 0 || desc.shutRD);
+			if (desc.queue.length === 0) {
+				if (nonblock || icmpNonblock(desc)) return -E.EAGAIN;
+				// sendto() already waited for the bridge and queued its reply,
+				// so an empty queue means nothing real is pending.  Report
+				// would-block instead of pouring a synthetic packet into a raw
+				// socket (the inet path uses the same no-guest-threads answer).
+				return -E.EAGAIN;
+			}
+		}
+		const pkt = desc.queue.shift();
+		desc.bytes -= pkt.data.length;
+		const n = Math.min(len, pkt.data.length);
+		putBytes(ptr, pkt.data.subarray(0, n));
+		writeSockaddr(srcPtr, addrlenPtr, pkt.addr, 0);
+		return n; // datagram semantics: the unread tail is discarded
+	}
+
+	function icmpSetsockopt(level, opt) {
+		level = asI32(level);
+		opt = asI32(opt);
+		// Buffer/broadcast policy only: the bridge owns flow control and the
+		// relay owns the probe, so these are real no-ops, nothing else.
+		const accepted = level === SOL_SOCKET &&
+			(opt === SO_REUSEADDR || opt === SO_BROADCAST || opt === SO_SNDBUF ||
+				opt === SO_RCVBUF || opt === SO_KEEPALIVE) ||
+			level === 0 && opt === IP_TTL;
+		return accepted ? 0 : -EI.ENOPROTOOPT;
+	}
+
+	function icmpGetsockopt(optvalPtr, optlenPtr) {
+		const buf = Buffer.alloc(4); // SO_ERROR only: a real socket, no error
+		if (optvalPtr) putBytes(optvalPtr, buf);
+		if (optlenPtr) {
+			const len = Buffer.alloc(4);
+			len.writeUInt32LE(4, 0);
+			putBytes(optlenPtr, len);
+		}
+		return 0;
+	}
+
 	function sysShutdown(fd, how) {
 		const desc = vfs._get(fd);
 		if (desc.kind === 'ninet') return netShutdownDesc(desc, how);
+		if (desc.kind === 'icmp') {
+			how = asI32(how);
+			if (how !== SHUT_RD && how !== SHUT_WR && how !== SHUT_RDWR) return -E.EINVAL;
+			if (how === SHUT_RD || how === SHUT_RDWR) {
+				desc.shutRD = true;
+				desc.queue.length = 0;
+				desc.bytes = 0;
+			}
+			if (how === SHUT_WR || how === SHUT_RDWR) desc.shutWR = true;
+			return 0;
+		}
 		const sk = inetDesc(fd).sock;
 		how = asI32(how);
 		if (how !== SHUT_RD && how !== SHUT_WR && how !== SHUT_RDWR) return -E.EINVAL;
@@ -2503,6 +2802,11 @@ export function runWasm(wasmPath, options = {}) {
 			return netSendFrom(vfs._get(fd), ptr, len, 0, 0);
 		}
 		if (kind === 'inet') return inetWrite(fd, ptr, len);
+		if (kind === 'icmp') {
+			const desc = vfs._get(fd);
+			if (!desc.peer) return -EI.ENOTCONN; // raw socket: no default peer
+			return icmpSendFrom(desc, ptr, len, 0, 0);
+		}
 		if (kind === 'pty') return ptyWrite(fd, ptr, len);
 		if (kind === 'pipe' || kind === 'socket') return pipeWrite(fd, ptr, len);
 		return vfs.write(asI32(fd), getBytes(ptr, len));
@@ -2520,6 +2824,7 @@ export function runWasm(wasmPath, options = {}) {
 			return netRecvInto(desc, ptr, len, 0, 0, false);
 		}
 		if (kind === 'inet') return inetRead(fd, ptr, len);
+		if (kind === 'icmp') return icmpRecvInto(vfs._get(fd), ptr, len, 0, 0, false);
 		if (isPipeFd(fd)) return pipeRead(fd, ptr, len);
 		if (proc.signalResumeRead && asI32(fd) === 0 && kind === 'std') {
 			proc.signalResumeRead = false;
@@ -2547,9 +2852,12 @@ export function runWasm(wasmPath, options = {}) {
 				const kind = vfs._get(fd).kind;
 				n = kind === 'ninet' ? netSendFrom(vfs._get(fd), bufPtr, bufLen, 0, 0)
 					: kind === 'inet' ? inetWrite(fd, bufPtr, bufLen)
-						: kind === 'pty' ? ptyWrite(fd, bufPtr, bufLen)
-							: isPipeFd(fd) ? pipeWrite(fd, bufPtr, bufLen)
-								: vfs.write(asI32(fd), getBytes(bufPtr, bufLen));
+						: kind === 'icmp' ? (vfs._get(fd).peer
+							? icmpSendFrom(vfs._get(fd), bufPtr, bufLen, 0, 0)
+							: -EI.ENOTCONN)
+							: kind === 'pty' ? ptyWrite(fd, bufPtr, bufLen)
+								: isPipeFd(fd) ? pipeWrite(fd, bufPtr, bufLen)
+									: vfs.write(asI32(fd), getBytes(bufPtr, bufLen));
 				if (n < 0) throw new VfsError(-n);
 			} catch (err) {
 				if (total > 0) return total;
@@ -2572,13 +2880,16 @@ export function runWasm(wasmPath, options = {}) {
 			if (bufLen < 0) return total > 0 ? total : -E.EINVAL;
 			if (bufLen === 0) continue;
 			checkRange(bufPtr, bufLen);
-			const buf = isPipeFd(fd) ? null : Buffer.allocUnsafe(bufLen);
+			const buf = (isPipeFd(fd) || vfs._get(fd).kind === 'icmp') ? null
+				: Buffer.allocUnsafe(bufLen);
 			let n;
 			try {
 				if (vfs._get(fd).kind === 'ninet') {
 					n = netRecvInto(vfs._get(fd), bufPtr, bufLen, 0, 0, false);
 				} else if (vfs._get(fd).kind === 'inet') {
 					n = inetRead(fd, bufPtr, bufLen);
+				} else if (vfs._get(fd).kind === 'icmp') {
+					n = icmpRecvInto(vfs._get(fd), bufPtr, bufLen, 0, 0, false);
 				} else if (isPipeFd(fd)) {
 					n = pipeRead(fd, bufPtr, bufLen);
 				} else {
@@ -2644,7 +2955,7 @@ export function runWasm(wasmPath, options = {}) {
 	/* ---- lseek: musl wasm32 uses SYS__llseek --------------------------- */
 
 	function sysLlseek(fd, high, low, resultPtr, whence) {
-		if (isPipeFd(fd)) return -E.ESPIPE;
+		if (isPipeFd(fd) || vfs._get(fd).kind === 'icmp') return -E.ESPIPE;
 		const offset = (BigInt(asI32(high)) << 32n) | BigInt(asU32(low));
 		const next = vfs.llseek(asI32(fd), offset, asI32(whence));
 		checkRange(resultPtr, 8);
@@ -2667,6 +2978,13 @@ export function runWasm(wasmPath, options = {}) {
 				...vfs._syntheticStdKstat(),
 				mode: 0o140000,
 				size: BigInt(sk.bytes),
+			};
+		} else if (kind === 'icmp') {
+			// Raw socket: S_IFSOCK, size = bytes waiting in the reply queue.
+			kstat = {
+				...vfs._syntheticStdKstat(),
+				mode: 0o140000,
+				size: BigInt(vfs._get(fd).bytes),
 			};
 		} else if (isPipeFd(fd)) {
 			const desc = vfs._get(fd);
@@ -2909,6 +3227,7 @@ export function runWasm(wasmPath, options = {}) {
 		}
 		if (desc.kind === 'socket' || desc.kind === 'pty') return desc.rpipe.data.length;
 		if (desc.kind === 'inet') return desc.sock.shutRD ? 0 : desc.sock.bytes;
+		if (desc.kind === 'icmp') return desc.shutRD ? 0 : desc.bytes;
 		// The bridge owns the receive queue, so an exact count is unknowable
 		// without a round trip; poll(2) asks the bridge instead of guessing.
 		if (desc.kind === 'ninet') return null;
@@ -2961,6 +3280,7 @@ export function runWasm(wasmPath, options = {}) {
 			return pipeEndCount(desc.wpipe, 'read') > 0;
 		}
 		if (desc.kind === 'inet') return !desc.sock.shutWR;
+		if (desc.kind === 'icmp') return !desc.shutWR;
 		if (desc.kind === 'ninet') return !desc.shutWR;
 		if (desc.kind === 'dev') return (desc.flags & 0o3) !== 0o0; // readable-only fd
 		if (desc.kind === 'std') return desc.hostFd === 1 || desc.hostFd === 2;
@@ -2992,12 +3312,111 @@ export function runWasm(wasmPath, options = {}) {
 		return buf;
 	}
 
+	/* ---- virtual loopback interface (AF_INET ioctls) -------------------- */
+
+	function putI32(ptr, value) {
+		const buf = Buffer.alloc(4);
+		buf.writeInt32LE(value | 0, 0);
+		putBytes(ptr, buf);
+	}
+
+	/** Read the NUL-terminated ifr_name the guest wrote (max IFNAMSIZ). */
+	function ifNameAt(ptr) {
+		const raw = getBytes(ptr, IFNAMSIZ);
+		const end = raw.indexOf(0);
+		return raw.toString('latin1', 0, end < 0 ? raw.length : end);
+	}
+
+	/*
+	 * SIOCGIFCONF + the per-interface SIOCGIF* requests, answered from the
+	 * one interface this host really has: `lo`.  A name that is not `lo` is
+	 * -ENODEV (Linux's errno for an absent device), an unknown request stays
+	 * -ENOTTY, and attribute *writes* (SIOCSIFFLAGS, SIOCSIFADDR, ...) are
+	 * not modelled at all, so they fall through to -ENOTTY instead of
+	 * pretending the kernel accepted a change.  Only inet/ninet socket fds
+	 * reach this function.
+	 */
+	function sysIfIoctl(request, ptr) {
+		const base = asU32(ptr);
+		if (request === SIOCGIFCONF) {
+			// struct ifconf { int ifc_len; char *ifc_buf; } (8 B on wasm32)
+			if (!base) return -E.EFAULT;
+			const cap = getI32(base);
+			if (cap < 0) return -E.EINVAL;
+			let used = 0;
+			if (cap >= IFREQ_SIZE) {
+				const bufPtr = getU32(base + 4);
+				if (!bufPtr) return -E.EFAULT;
+				checkRange(bufPtr, IFREQ_SIZE);
+				const req = Buffer.alloc(IFREQ_SIZE);
+				req.write(LO_IFNAME, 0, 'latin1');
+				sockaddrIn(IN_ADDR_LOOPBACK, 0).copy(req, IFNAMSIZ);
+				putBytes(bufPtr, req);
+				used = IFREQ_SIZE;
+			}
+			// Kernel semantics: ifc_len becomes the number of bytes written.
+			putI32(base, used);
+			return 0;
+		}
+		if (!base) return -E.EFAULT;
+		if (ifNameAt(base) !== LO_IFNAME) return -E.ENODEV;
+		const union = base + IFNAMSIZ;
+		switch (request) {
+			case SIOCGIFFLAGS: {
+				const buf = Buffer.alloc(2);
+				buf.writeInt16LE(LO_IFACE_FLAGS, 0);
+				putBytes(union, buf);
+				return 0;
+			}
+			case SIOCGIFADDR:
+			case SIOCGIFDSTADDR:
+				// lo is not point-to-point; Linux reports the local address
+				// for SIOCGIFDSTADDR too.
+				putBytes(union, sockaddrIn(IN_ADDR_LOOPBACK, 0));
+				return 0;
+			case SIOCGIFBRDADDR:
+				// No broadcast address on loopback: 0.0.0.0, like Linux.
+				putBytes(union, sockaddrIn(IN_ADDR_ANY, 0));
+				return 0;
+			case SIOCGIFNETMASK:
+				putBytes(union, sockaddrIn(LO_NETMASK, 0));
+				return 0;
+			case SIOCGIFHWADDR: {
+				const sa = Buffer.alloc(SOCKADDR_IN_SIZE);
+				sa.writeUInt16LE(ARPHRD_LOOPBACK, 0); // sa_data stays all-zero
+				putBytes(union, sa);
+				return 0;
+			}
+			case SIOCGIFMETRIC:
+				// Linux reports 0; ifconfig prints max(metric, 1).
+				putI32(union, 0);
+				return 0;
+			case SIOCGIFMTU:
+				putI32(union, LO_MTU);
+				return 0;
+			case SIOCGIFTXQLEN:
+				putI32(union, LO_TXQLEN);
+				return 0;
+			case SIOCGIFMAP:
+				// struct ifmap: all-zero (no irq/mem/io/dma on lo).
+				putBytes(union, Buffer.alloc(IFMAP_SIZE));
+				return 0;
+			default:
+				return -E.ENOTTY;
+		}
+	}
+
 	function sysIoctl(fd, request, ptr) {
 		fd = asI32(fd);
 		request = asU32(request);
 		const desc = vfs._get(fd);
 		const ptyDesc = desc.kind === 'pty' ? desc : null;
 		const hostFd = desc.kind === 'std' ? desc.hostFd : -1;
+		// Interface ioctls are socket ioctls on real Linux (ifconfig uses a
+		// SOCK_DGRAM socket); a regular file gets the -ENOTTY default below.
+		if ((desc.kind === 'inet' || desc.kind === 'ninet') && IF_IOCTLS.has(request)) {
+			return sysIfIoctl(request, ptr);
+		}
 		switch (request) {
 			case TCGETS: {
 				if (ptyDesc) {
@@ -3063,16 +3482,17 @@ export function runWasm(wasmPath, options = {}) {
 			case 2: // F_SETFD
 				return vfs.setFdFlags(fd, arg);
 			case 3: { // F_GETFL
-				if (isPipeFd(fd)) {
+				if (isPipeFd(fd) || vfs._get(fd).kind === 'icmp') {
 					const desc = vfs._get(fd);
-					const base = (desc.kind === 'socket' || desc.kind === 'pty' || desc.kind === 'inet') ? openFlags.RDWR
+					const base = (desc.kind === 'socket' || desc.kind === 'pty' ||
+						desc.kind === 'inet' || desc.kind === 'icmp') ? openFlags.RDWR
 						: (desc.endpoint === 'read' ? openFlags.RDONLY : openFlags.WRONLY);
 					return base | (desc.statusFlags ?? 0) | (desc.nonblock ? openFlags.NONBLOCK : 0);
 				}
 				return vfs.flagsOf(fd);
 			}
 			case 4: // F_SETFL
-				if (isPipeFd(fd)) {
+				if (isPipeFd(fd) || vfs._get(fd).kind === 'icmp') {
 					vfs._get(fd).statusFlags = arg & ~openFlags.ACCMODE;
 					return 0;
 				}
@@ -3941,6 +4361,11 @@ export function runWasm(wasmPath, options = {}) {
 			case SYS_SENDMSG: // no ancillary data; iovec paths are real
 			case SYS_RECVMSG: {
 				const desc = vfs._get(asI32(a1));
+				if (desc.kind === 'icmp') {
+					if (nr === SYS_SETSOCKOPT) return icmpSetsockopt(a2, a3);
+					if (nr === SYS_GETSOCKOPT) return icmpGetsockopt(a4, a5);
+					return -EI.EOPNOTSUPP; // no ancillary data on a raw socket
+				}
 				if (desc.kind === 'inet' || desc.kind === 'socket') {
 					return -EI.EOPNOTSUPP; // no option state on the loopback model
 				}

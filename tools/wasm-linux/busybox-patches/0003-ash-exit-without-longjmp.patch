@@ -1,0 +1,48 @@
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -693,6 +693,9 @@
+ /* ============ Interrupts / exceptions */
+ 
+ static void exitshell(void) NORETURN;
++/* [wasm32-linux] Defined next to the other ash_main() helpers far below; the
++ * normal-exit branch of raise_exception() calls it, hence the forward decl. */
++static void exitreset(void);
+ 
+ /*
+  * These macros allow the user to suspend the handling of interrupt signals
+@@ -730,6 +733,35 @@
+ 	if (vforked)
+ 		_exit(exitstatus);
+ 
++	/*
++	 * [wasm32-linux] A normal shell exit must not longjmp().
++	 *
++	 * EXEXIT (the "exit" builtin) and EXEND (the end of the last command of
++	 * "sh -c ...", or a "set -e" abort) are the two ways ash leaves the
++	 * shell.  Both are "does not return" by design: the setjmp() done by
++	 * ash_main()'s main_handler has always caught them and called
++	 * exitshell().  In this build that longjmp() traps: the pinned musl
++	 * wasm32 setjmp/longjmp is LLVM's Wasm SjLj lowering (__wasm_longjmp
++	 * uses __builtin_wasm_throw), clang only emits the matching catchpad
++	 * with -mllvm -wasm-enable-sjlj, and that flag cannot be used because
++	 * binaryen 120's --asyncify pass rejects exception-handling
++	 * instructions.  See busybox-patches/README.md.
++	 *
++	 * So run what main_handler would have run, in place: exitreset() (for
++	 * EXEXIT it copies savestatus -- the `exit N` status -- into
++	 * exitstatus and unwinds redirections) and exitshell() (EXIT trap,
++	 * flush, then a real _exit(exitstatus) syscall).  _exit() terminates
++	 * only the current guest process, so a forked child (subshell,
++	 * pipeline element, command substitution) still exits without
++	 * disturbing its parent.  EXERROR, EXINT and every other exception
++	 * keep using longjmp() exactly as before.
++	 */
++	if (e == EXEXIT || e == EXEND) {
++		exception_type = e;
++		exitreset();
++		exitshell(); /* does not return */
++	}
++
+ 	INTOFF;
+ 	exception_type = e;
+ 	longjmp(exception_handler->loc, 1);
