@@ -9,6 +9,7 @@
  *     agent.html           (legacy uya-agent TUI: web/index-tui.html)
  *     alpine-page.js       (xterm + SAB page driver)
  *     alpine-worker.bundle.js (real linux-host/vfs + minimal BusyBox image)
+ *     net-worker.bundle.js (nested DoH + WebSocket relay for guest sockets)
  *     tty-layout.mjs       (SAB layout shared by page and worker)
  *     image.json           (image manifest)
  *     image/**             (manifest-listed files, e.g. image/bin/busybox)
@@ -37,7 +38,8 @@
  * and is deliberately NOT part of image.json (the guest filesystem manifest).
  *
  * Optional page defaults come from the environment and are written to
- * config.js (the Alpine page does not read it; the legacy TUI does):
+ * config.js (the legacy TUI reads all of them; the Alpine page reads relayUrl
+ * only, as a fallback after ?relay= and localStorage):
  *   PAGES_RELAY_URL=wss://relay.example.com/public
  *   PAGES_BASE_URL=https://api.example.com/v1/
  *   PAGES_MODEL=model-name
@@ -81,11 +83,15 @@ const FILES = [
 ];
 
 /* Prebuilt Alpine TTY assets.  vendor/xterm and coi-serviceworker.js are
- * already at the dist root above; do not duplicate them under web/alpine/. */
+ * already at the dist root above; do not duplicate them under web/alpine/.
+ * web/alpine/config.js is the empty committed shell: the generated config.js
+ * written below replaces it, so the deployed file carries the PAGES_* values. */
 const ALPINE_FILES = [
   ['index.html', 'index.html'],
   ['alpine-page.js', 'alpine-page.js'],
+  ['config.js', 'config.js'],
   ['alpine-worker.bundle.js', 'alpine-worker.bundle.js'],
+  ['net-worker.bundle.js', 'net-worker.bundle.js'],
   ['tty-layout.mjs', 'tty-layout.mjs'],
   ['image.json', 'image.json'],
 ];
@@ -109,7 +115,7 @@ const LICENSE_FILES = [
  * root-relative asset reference into the deployed site. */
 const TEXT_FILES = ['index.html', 'agent.html', 'tui.js', 'config.js',
   'host-worker.js', 'net-worker.js', 'coi-serviceworker.js',
-  'alpine-page.js', 'tty-layout.mjs'];
+  'alpine-page.js', 'net-worker.bundle.js', 'tty-layout.mjs'];
 
 /* Environment variables that become window.__B3_DEFAULTS__.  A key is
  * deliberately absent: the site can prefill a relay/base/model, never a secret. */
@@ -399,6 +405,8 @@ export async function buildPages(options = {}) {
   }
   await statFile(path.join(ALPINE, 'alpine-worker.bundle.js'),
     'Alpine worker bundle', 100000);
+  await statFile(path.join(ALPINE, 'net-worker.bundle.js'),
+    'Alpine net worker bundle', 8192);
   const imageDir = await fsp.stat(ALPINE_IMAGE).catch(() => null);
   if (!imageDir || !imageDir.isDirectory()) {
     throw new Error('Alpine image directory missing: ' + ALPINE_IMAGE);
@@ -445,12 +453,14 @@ export async function buildPages(options = {}) {
 
   // Overwrite the committed empty shell with the build's public defaults.
   // Even with no PAGES_* environment this emits `{}` so the deployed page
-  // always has a config.js (and never a key).  The Alpine page ignores it.
+  // always has a config.js (and never a key).  The Alpine page reads relayUrl
+  // from it as a fallback; the legacy TUI reads the other fields.
   const configText = configScript(defaults);
   const configPath = path.join(dist, 'config.js');
   await fsp.writeFile(configPath, configText);
   log('defaults: ' + summarizeDefaults(defaults));
-  log('config.js (' + Buffer.byteLength(configText) + ' B, legacy TUI only)');
+  log('config.js (' + Buffer.byteLength(configText) + ' B, Alpine relay ' +
+    'fallback + legacy TUI)');
 
   await copyFile(C6OS_WASM, path.join(dist, 'wasm', 'c6os.wasm'), 'wasm/c6os.wasm');
   await copyFile(AGENT_WASM, path.join(dist, 'wasm', 'uya-agent.wasm'), 'wasm/uya-agent.wasm');
@@ -496,16 +506,19 @@ export async function buildPages(options = {}) {
   }
   const workerBytes = (await fsp.stat(
     path.join(dist, 'alpine-worker.bundle.js'))).size;
+  const netWorkerBytes = (await fsp.stat(
+    path.join(dist, 'net-worker.bundle.js'))).size;
 
   if (!quiet) {
     log('dist: ' + path.relative(REPO_ROOT, dist));
     log('index.html = wasm Alpine BusyBox TTY (web/alpine/index.html)');
     log('agent.html = legacy uya-agent TUI (web/index-tui.html)');
-    log('alpine worker (' + workerBytes + ' B) + image.json (' +
+    log('alpine worker (' + workerBytes + ' B) + net worker (' +
+      netWorkerBytes + ' B) + image.json (' +
       alpine.manifest.entries.length + ' entries) + image/bin/busybox (' +
       alpine.busybox.bytes + ' B, sha256 ' + alpine.busybox.sha256 + ')');
     log('licenses/: ' + licenseChecks.join(' '));
-    log('legacy TUI: tui.js + workers + config.js + vendored xterm + ' +
+    log('legacy TUI: tui.js + workers + vendored xterm + ' +
       'wasm/c6os.wasm (' + kernel.size + ' B) + wasm/uya-agent.wasm (' +
       agent.size + ' B)');
     log('all page references are relative; no CDN; .nojekyll present');
@@ -521,6 +534,7 @@ export async function buildPages(options = {}) {
     licenses: { dir: 'licenses/', files: LICENSE_FILES },
     alpine: {
       workerBytes,
+      netWorkerBytes,
       imageEntries: alpine.manifest.entries.length,
       imageFiles: alpine.files.length,
       busyboxBytes: alpine.busybox.bytes,

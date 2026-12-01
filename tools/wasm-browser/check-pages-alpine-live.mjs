@@ -26,10 +26,11 @@
  *      the page's terminal screen (screenText()/localEchoText()) while the
  *      guest transcript (termText()) still carries an independent, exact
  *      ALPINE-WASM-OK output line and never the echoed command line;
- *   5. `help` is page-local UI: screenText() shows "[help]", the real 43
- *      BusyBox applets, /usr/bin/apk, /repo/wasm and the "official x86_64
- *      packages are not usable" note, while termText() contains no "[help]"
- *      at all; `ls /bin` still returns busybox from the real guest;
+ *   5. `help` is page-local UI: screenText() shows "[help]", the real 46
+ *      BusyBox applets (including the built-in wget), /usr/bin/apk, /repo/wasm
+ *      and the "official x86_64 packages are not usable" note, while termText()
+ *      contains no "[help]" at all; `ls /bin` still returns busybox from the
+ *      real guest;
  *   6. `ls /` lists the image roots, the initial prompt is `/home/user #`,
  *      `cd /home` then `pwd` prints `/home` with prompt `/home #` and no
  *      can't-cd/RuntimeError/trap line, and `ls /home` still works;
@@ -37,7 +38,17 @@
  *      `apk add --root / --allow-untrusted --repository /repo/wasm hello`
  *      prints "Installing hello (1.0-r0)", `hello` prints
  *      "hello from wasm apk", `apk info` lists hello, and `apk del hello`
- *      prints "Purging hello (1.0-r0)".
+ *      prints "Purging hello (1.0-r0)";
+ *   8. the deployed config.js is the build-generated defaults script: it
+ *      parses to a __B3_DEFAULTS__ object whose public relayUrl is set, it
+ *      carries no key/token field, and the live net bridge reports that
+ *      relay (the page normalizes https:// to wss://) so
+ *      status.netBridge.relay starts with wss://relay.ersunfu.cn/public;
+ *   9. real external networking through that public relay: the guest runs
+ *      `wget -T 30 -q -O - https://example.com/`, the guest transcript gets
+ *      the real "Example Domain" body, the shell prompt returns, and the
+ *      transcript has no bad-address / can't-connect / connection-refused
+ *      line for that command.
  *
  * Every assertion comes from the live deployment or the real guest's output;
  * there is no static fallback text.  The first visit can take a moment to
@@ -56,12 +67,18 @@
  *   PAGES_RELOAD_RETRY_MS=60000    second budget after one cache-less reload
  *   PAGES_PROMPT_TIMEOUT_MS=120000 wait for banner + prompt
  *   PAGES_COMMAND_TIMEOUT_MS=30000 wait for each guest command
+ *   PAGES_NET_BRIDGE_TIMEOUT_MS=30000 wait for the config.js relay bridge
+ *   PAGES_EXTERNAL_WGET_TIMEOUT_MS=90000 real external https://example.com/
+ *   PAGES_LIVE_FETCH_TIMEOUT_MS=45000  each plain HTTP asset fetch
+ *   PAGES_EXPECTED_RELAY=wss://relay.ersunfu.cn/public
+ *                                  effective relay the live page must report
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 const CHROMIUM = process.env.CHROMIUM || '/usr/bin/chromium';
 const EXPECTED_ECHO = 'ALPINE-WASM-OK';
@@ -69,14 +86,35 @@ const BANNER_RE = /BusyBox v\d+\.\d+\.\d+/;
 const PROMPT_RE = /^(?:\/|~)[^\n]* #\s*$/m;
 const INITIAL_PROMPT = '/home/user #';
 const CDP_COMMAND_TIMEOUT_MS = 30000;
-const EXPECTED_APPLET_COUNT = 43;
-const EXPECTED_ASSET_VERSION = '8';
+const EXPECTED_APPLET_COUNT = 46;
+const EXPECTED_ASSET_VERSION = '11';
 const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
 const APK_ADD_COMMAND =
   'apk add --root / --allow-untrusted --repository /repo/wasm hello';
 const APK_INSTALL_RE = /\(1\/1\) Installing hello \(1\.0-r0\)/;
 const APK_PURGE_RE = /\(1\/1\) Purging hello \(1\.0-r0\)/;
 const HELLO_LINE = 'hello from wasm apk';
+
+/*
+ * The deployment is expected to preset the public relay in its build-time
+ * config.js (PAGES_RELAY_URL=https://relay.ersunfu.cn/public in
+ * .github/workflows/pages.yml).  The page normalizes https:// to wss:// and
+ * the net worker appends /connect?host=...&port=... per connection, so the
+ * effective relay reported by status.netBridge.relay must start with this
+ * public prefix.  This is a literal public URL, never a secret.
+ */
+const EXPECTED_PUBLIC_RELAY = String(
+  process.env.PAGES_EXPECTED_RELAY || 'wss://relay.ersunfu.cn/public'
+).trim().replace(/\/+$/, '');
+const EXTERNAL_WGET_COMMAND =
+  'wget -T 30 -q -O - https://example.com/';
+const EXAMPLE_DOMAIN_MARKER = 'Example Domain';
+const WGET_FAILURE_RE = /\bbad address\b|can't connect|connection refused/i;
+/* config.js must never carry API keys/tokens, whatever the field name. */
+const SECRET_CONFIG_KEY_RE =
+  /^(?:api[-_]?key|key|token|access[-_]?token|secret|client[-_]?secret|password|passwd|authorization)$/i;
+const SECRET_QUERY_RE =
+  /[?&](?:api[-_]?key|key|token|access[-_]?token|secret|password|passwd|authorization)=/i;
 
 function envInt(name, fallback) {
   const value = Number(process.env[name]);
@@ -104,6 +142,9 @@ const RELOAD_TIMEOUT_MS = envInt('PAGES_RELOAD_TIMEOUT_MS', 120000);
 const RELOAD_RETRY_MS = envInt('PAGES_RELOAD_RETRY_MS', 60000);
 const PROMPT_TIMEOUT_MS = envInt('PAGES_PROMPT_TIMEOUT_MS', 120000);
 const COMMAND_TIMEOUT_MS = envInt('PAGES_COMMAND_TIMEOUT_MS', 30000);
+const NET_BRIDGE_TIMEOUT_MS = envInt('PAGES_NET_BRIDGE_TIMEOUT_MS', 30000);
+const EXTERNAL_WGET_TIMEOUT_MS =
+  envInt('PAGES_EXTERNAL_WGET_TIMEOUT_MS', 90000);
 const LIVE_FETCH_TIMEOUT_MS = envInt('PAGES_LIVE_FETCH_TIMEOUT_MS', 45000);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -132,6 +173,80 @@ function linesOf(text) {
 
 function tailLines(text, max) {
   return linesOf(text).slice(-max).join('\n');
+}
+
+/*
+ * Relay URLs are compared with the trailing slash removed: the page may keep
+ * one and the net worker strips it before appending /connect.  Only the
+ * scheme changes are allowed (config.js keeps the plain https:// URL).
+ */
+function normalizedRelay(value) {
+  return String(value == null ? '' : value).trim().replace(/\/+$/, '');
+}
+
+function relayToWebSocketUrl(value) {
+  const text = String(value == null ? '' : value).trim();
+  if (/^https:\/\//i.test(text)) return 'wss://' + text.slice('https://'.length);
+  if (/^http:\/\//i.test(text)) return 'ws://' + text.slice('http://'.length);
+  return text;
+}
+
+/*
+ * The guest transcript ends with the ash prompt after a command finishes.
+ * A body that does not end in a newline can share its last line with the
+ * prompt, so accept a prompt suffix instead of requiring a fresh whole row.
+ */
+const PROMPT_TAIL_RE = /(?:\/|~)[^\n]* #\s*$/;
+function endsWithPrompt(text) {
+  return PROMPT_TAIL_RE.test(String(text || '').replace(/\r\n/g, '\n'));
+}
+
+/*
+ * config.js is a build-generated script, not JSON:
+ *   window.__B3_DEFAULTS__ = Object.freeze({"relayUrl":"https://..."});
+ * Parse the frozen object literal first so the checker never executes
+ * deployed code; fall back to one evaluation in an isolated vm context with
+ * only `window` defined if the build ever changes shape.  Only the default
+ * relay is read here; the object must not contain a key/token field.
+ */
+function parseConfigScript(text) {
+  const source = String(text || '');
+  const frozen = /__B3_DEFAULTS__\s*=\s*Object\.freeze\(\s*(\{[\s\S]*?\})\s*\)/
+    .exec(source);
+  if (frozen) {
+    try {
+      return JSON.parse(frozen[1]);
+    } catch (error) {
+      throw new Error('config.js __B3_DEFAULTS__ is not valid JSON: ' +
+        ((error && error.message) || error));
+    }
+  }
+  const sandbox = { window: {} };
+  try {
+    vm.runInNewContext(source, sandbox, { timeout: 1000 });
+  } catch (error) {
+    throw new Error('config.js does not evaluate: ' +
+      ((error && error.message) || error));
+  }
+  const defaults = sandbox.window.__B3_DEFAULTS__;
+  if (!defaults || typeof defaults !== 'object' || Array.isArray(defaults)) {
+    throw new Error('config.js does not define a __B3_DEFAULTS__ object');
+  }
+  return defaults;
+}
+
+function assertNoSecretsInConfig(defaults) {
+  for (const [name, value] of Object.entries(defaults)) {
+    if (SECRET_CONFIG_KEY_RE.test(name)) {
+      throw new Error('live config.js exposes a secret-like field ' +
+        JSON.stringify(name) + '; the deployment must only carry public defaults');
+    }
+    if (typeof value === 'string' && SECRET_QUERY_RE.test(value)) {
+      throw new Error('live config.js field ' + JSON.stringify(name) +
+        ' embeds a key/token query parameter; the deployment must only ' +
+        'carry public defaults');
+    }
+  }
 }
 
 /* ---- live deployment preflight (Node, no browser, no cache) -------------- */
@@ -223,6 +338,52 @@ async function checkLiveDeployment() {
   }
   log('live page script: ASSET_VERSION=' + assetVersion +
     ' (index + tty-layout import + Worker URL all v=' + assetVersion + ')');
+
+  /*
+   * The deployed config.js is the build-time page-defaults script.  The
+   * Alpine page reads relayUrl from it as the default relay; a missing or
+   * empty value would silently leave the deployed page offline, and a key or
+   * token would mean the build smuggled a secret into a public asset.
+   */
+  const configRes = await fetchLive(
+    new URL('config.js', PAGES_URL).href, 'config.js');
+  const configDefaults = parseConfigScript(configRes.body.toString('utf8'));
+  assertNoSecretsInConfig(configDefaults);
+  const configRelay = String(configDefaults.relayUrl == null
+    ? '' : configDefaults.relayUrl).trim();
+  if (!configRelay) {
+    throw new Error('live config.js has no non-empty relayUrl; the deployed ' +
+      'page would be offline by default (check PAGES_RELAY_URL in ' +
+      '.github/workflows/pages.yml)');
+  }
+  let configRelayUrl;
+  try {
+    configRelayUrl = new URL(configRelay);
+  } catch (error) {
+    throw new Error('live config.js relayUrl is not a parseable absolute URL: ' +
+      JSON.stringify(configRelay));
+  }
+  if (!['http:', 'https:', 'ws:', 'wss:'].includes(configRelayUrl.protocol) ||
+      !configRelayUrl.host) {
+    throw new Error('live config.js relayUrl is not a public http(s)/ws(s) URL: ' +
+      JSON.stringify(configRelay));
+  }
+  if (configRelayUrl.username || configRelayUrl.password) {
+    throw new Error('live config.js relayUrl embeds credentials; it must be a ' +
+      'plain public URL, never a secret');
+  }
+  const configEffectiveRelay = normalizedRelay(
+    relayToWebSocketUrl(configRelay));
+  if (!configEffectiveRelay.startsWith(EXPECTED_PUBLIC_RELAY)) {
+    throw new Error('live config.js relayUrl normalizes to ' +
+      JSON.stringify(configEffectiveRelay) + ', expected it to start with ' +
+      JSON.stringify(EXPECTED_PUBLIC_RELAY) + '; the deployment/CDN may still ' +
+      'be serving the previous release, or PAGES_RELAY_URL is not the public ' +
+      'default (this is a deployment assertion, not a checker failure)');
+  }
+  log('live config.js: relayUrl=' + JSON.stringify(configRelay) +
+    ' -> ' + JSON.stringify(configEffectiveRelay) +
+    ' (public default, no key/token fields)');
 
   const manifestRes = await fetchLive(
     new URL('image.json', PAGES_URL).href, 'image.json');
@@ -375,6 +536,8 @@ async function checkLiveDeployment() {
     bundleBytes,
     agentBytes,
     assetVersion,
+    relay: configRelay,
+    effectiveRelay: configEffectiveRelay,
   };
 }
 
@@ -816,7 +979,8 @@ async function typeWithCdp(cdp, text) {
   }
 }
 
-async function runGuestCommand(cdp, command, mark, matcher, label) {
+async function runGuestCommand(cdp, command, mark, matcher, label,
+  timeoutMs = COMMAND_TIMEOUT_MS) {
   const typed = await typeInPage(cdp, command);
   if (typeof typed === 'string' && typed.startsWith('ERR:')) {
     throw new Error('window.__ALPINE.type() failed: ' + typed);
@@ -828,19 +992,20 @@ async function runGuestCommand(cdp, command, mark, matcher, label) {
       cdp,
       (value) => value.hasAlpine && value.status &&
         matcher(freshText(value, mark)),
-      COMMAND_TIMEOUT_MS,
+      timeoutMs,
       label
     );
   } catch (firstError) {
     log('window.__ALPINE.type() produced no ' + label +
-      '; falling back to CDP key events');
+      ' within ' + timeoutMs + 'ms; falling back to CDP key events');
     await typeWithCdp(cdp, command);
+    const retryMs = Math.min(timeoutMs, COMMAND_TIMEOUT_MS);
     try {
       return await waitFor(
         cdp,
         (value) => value.hasAlpine && value.status &&
           matcher(freshText(value, mark)),
-        COMMAND_TIMEOUT_MS,
+        retryMs,
         label + ' (CDP keys)'
       );
     } catch (secondError) {
@@ -1102,6 +1267,30 @@ async function main() {
     const status = ready.status;
     const env = status.workerEnv || {};
 
+    /*
+     * The deployed page must start its network bridge with the public relay
+     * from config.js.  The net-bridge stage is posted before the manifest and
+     * the shell, but keep a bounded wait so a slow nested Worker cannot race
+     * this assertion.  A trailing slash is allowed: the page normalizes
+     * https:// to wss:// and the net worker strips trailing slashes before it
+     * appends /connect?host=...&port=....
+     */
+    const bridgeProbe = await waitFor(
+      cdp,
+      (value) => {
+        const bridge = value && value.status && value.status.netBridge;
+        return !!(value.hasAlpine && bridge && bridge.ready === true &&
+          normalizedRelay(bridge.relay).startsWith(EXPECTED_PUBLIC_RELAY));
+      },
+      NET_BRIDGE_TIMEOUT_MS,
+      'live net bridge relay ' + EXPECTED_PUBLIC_RELAY
+    );
+    const bridgeRelay = String(bridgeProbe.status.netBridge.relay || '');
+    log('assertion: live net bridge ready, status.netBridge.relay=' +
+      JSON.stringify(bridgeRelay) + ' (config.js relay ' +
+      JSON.stringify(live.relay) + ' -> ' +
+      JSON.stringify(live.effectiveRelay) + ')');
+
     if (status.worker !== true) throw new Error('page status.worker is false');
     if (env.crossOriginIsolated !== true) {
       throw new Error('worker is not cross-origin isolated: ' + JSON.stringify(env));
@@ -1269,14 +1458,14 @@ async function main() {
     const helpX86Line = findLine(
       helpScreen, /Official Alpine x86_64 packages are NOT usable/).slice(-1)[0] || '';
     const helpMissingLine = findLine(
-      helpScreen, /Not in this (?:wasm )?image:.*\bgit\b.*\bwget\b/).slice(-1)[0] || '';
+      helpScreen, /Not in this (?:wasm )?image:.*\bgit\b/).slice(-1)[0] || '';
     if (!helpApkLine || !helpRepoLine || !helpX86Line) {
       throw new Error('local help does not explain apk, /repo/wasm and x86 limits: ' +
         JSON.stringify(tailLines(helpScreen, 30)));
     }
-    if (!helpMissingLine) {
-      throw new Error('local help does not explain the missing git/wget: ' +
-        JSON.stringify(tailLines(helpScreen, 30)));
+    if (!helpMissingLine || /\bwget\b/.test(helpMissingLine)) {
+      throw new Error('local help must list only git as missing ' +
+        '(wget is built in): ' + JSON.stringify(tailLines(helpScreen, 30)));
     }
     if (String(helpProbe.text || '').includes('[help]')) {
       throw new Error('guest transcript contains page-only [help] output');
@@ -1513,6 +1702,58 @@ async function main() {
       linesOf(apkDelFresh).find((line) => APK_PURGE_RE.test(line)).trim()) +
       ' plus "OK: ... in 0 packages"');
 
+    // ---- command 12: real external HTTPS through the public relay --------
+    /*
+     * No mock server and no host-side download: BusyBox wget runs inside the
+     * wasm guest, DNS goes through DoH, TCP goes through the live public
+     * relay, and TLS terminates in the guest.  Wait for the body row and the
+     * returning ash prompt so a truncated body is not accepted.  A terminal
+     * failure (bad address / can't connect / connection refused) is also
+     * accepted by the predicate, but only so the checker reports it
+     * immediately after the wait instead of burning the whole budget.
+     */
+    const beforeExternal = await probeSafe(cdp);
+    const externalMark = beforeExternal
+      ? beforeExternal.textLen : apkDelProbe.textLen;
+    const externalProbe = await runGuestCommand(
+      cdp,
+      EXTERNAL_WGET_COMMAND + '\r',
+      externalMark,
+      (text) => endsWithPrompt(text) &&
+        (text.includes(EXAMPLE_DOMAIN_MARKER) ||
+          WGET_FAILURE_RE.test(text)),
+      'real external HTTPS wget body "' + EXAMPLE_DOMAIN_MARKER +
+        '" and returning prompt',
+      EXTERNAL_WGET_TIMEOUT_MS
+    );
+    const externalFresh = freshText(externalProbe, externalMark);
+    const externalErrorLines = findLine(externalFresh, WGET_FAILURE_RE);
+    if (externalErrorLines.length) {
+      throw new Error('external wget through the live public relay ' +
+        JSON.stringify(EXPECTED_PUBLIC_RELAY) + ' failed: ' +
+        JSON.stringify(externalErrorLines.slice(-3)
+          .map((line) => line.trim())) + '\ntranscript tail:\n' +
+        truncate(tailLines(externalFresh, 30), 3000));
+    }
+    if (!externalFresh.includes(EXAMPLE_DOMAIN_MARKER)) {
+      throw new Error('external wget printed no "' + EXAMPLE_DOMAIN_MARKER +
+        '" body; transcript tail:\n' +
+        truncate(tailLines(externalFresh, 30), 3000));
+    }
+    const externalBodyLines = findLine(
+      externalFresh, new RegExp(escapeRegExp(EXAMPLE_DOMAIN_MARKER)));
+    const externalPromptLine = linesOf(externalFresh)
+      .filter((line) => PROMPT_TAIL_RE.test(line)).slice(-1)[0] || '';
+    for (const line of externalBodyLines.slice(-3)) {
+      log('guest wget external: ' +
+        JSON.stringify(stripPromptPrefix(line).trim()));
+    }
+    log('assertion: real external https://example.com/ through the public ' +
+      'relay returned "' + EXAMPLE_DOMAIN_MARKER + '" (' +
+      externalBodyLines.length + ' body line(s)), no bad-address/connect ' +
+      'error, and the prompt returned: ' +
+      JSON.stringify(externalPromptLine.trim()));
+
     // ---- evidence ---------------------------------------------------------
     const final = await probeSafe(cdp) || apkDelProbe;
     const finalStatus = final.status || status;
@@ -1533,6 +1774,8 @@ async function main() {
       ', sharedArrayBuffer=' + finalEnv.sharedArrayBuffer + ')');
     log('service worker: controller=' + JSON.stringify(final.swController) +
       ' state=' + JSON.stringify(final.b0));
+    log('public relay: ' + JSON.stringify(bridgeRelay) +
+      ' (config.js relayUrl ' + JSON.stringify(live.relay) + ')');
     log('image sha256: ' + (workerBusybox.sha256 || live.busyboxSha256) +
       ' (busybox ' + (workerBusybox.bytes || live.busyboxBytes) + ' bytes)');
     log('guest bytes: in=' + guestInBytes + ' out=' + guestOutBytes +
@@ -1555,13 +1798,19 @@ async function main() {
     const finalHelloScreen = findLine(
       finalScreen, new RegExp(escapeRegExp(HELLO_LINE)));
     const finalApkDelScreen = findLine(finalScreen, APK_PURGE_RE);
+    const finalWgetScreen = findPromptCommandLine(
+      finalScreen, EXTERNAL_WGET_COMMAND);
+    const finalWgetBody = findLine(
+      finalScreen, new RegExp(escapeRegExp(EXAMPLE_DOMAIN_MARKER)));
     if (!finalEchoScreen.length || !finalHelpScreen.length ||
         !finalRootScreen.length || !finalCdScreen.length ||
         !finalPwdScreen.length || !finalApkVersionScreen.length ||
         !finalApkAddScreen.length || !finalHelloScreen.length ||
-        !finalApkDelScreen.length) {
+        !finalApkDelScreen.length || !finalWgetScreen.length ||
+        !finalWgetBody.length) {
       throw new Error('final screenText() no longer shows the local command ' +
-        'line echo, [help], ls /, cd /home, pwd and the apk lifecycle: ' +
+        'line echo, [help], ls /, cd /home, pwd, the apk lifecycle and the ' +
+        'external wget command/body: ' +
         JSON.stringify(tailLines(finalScreen, 60)));
     }
     const finalGuestEcho = findPromptCommandLine(
@@ -1573,19 +1822,31 @@ async function main() {
     const finalGuestHello = findGuestOutputLine(
       String(final.text || ''), HELLO_LINE);
     const finalGuestApkDel = findLine(String(final.text || ''), APK_PURGE_RE);
+    const finalGuestWget = findLine(
+      String(final.text || ''), new RegExp(escapeRegExp(EXAMPLE_DOMAIN_MARKER)));
+    const finalGuestWgetErrors = findLine(
+      String(final.text || ''), WGET_FAILURE_RE);
     if (finalGuestEcho.length || finalGuestHelp) {
       throw new Error('guest transcript leaked page-local UI: echoedCommand=' +
         JSON.stringify(finalGuestEcho.slice(-1)) +
         ' [help]=' + finalGuestHelp);
     }
+    if (finalGuestWgetErrors.length) {
+      throw new Error('guest transcript contains an external-network error: ' +
+        JSON.stringify(finalGuestWgetErrors.slice(-3)
+          .map((line) => line.trim())));
+    }
     if (!finalGuestApkVersion.length || !finalGuestApkAdd.length ||
-        !finalGuestHello.length || !finalGuestApkDel.length) {
-      throw new Error('guest transcript lost the apk lifecycle output: ' +
+        !finalGuestHello.length || !finalGuestApkDel.length ||
+        !finalGuestWget.length) {
+      throw new Error('guest transcript lost the apk lifecycle or external ' +
+        'wget output: ' +
         JSON.stringify({
           version: finalGuestApkVersion.length,
           install: finalGuestApkAdd.length,
           hello: finalGuestHello.length,
           purge: finalGuestApkDel.length,
+          externalWget: finalGuestWget.length,
         }));
     }
     log('assertion: apk lifecycle present in the guest transcript: ' +
@@ -1593,17 +1854,21 @@ async function main() {
       JSON.stringify(finalGuestApkAdd.slice(-1)[0].trim()) + ', ' +
       JSON.stringify(finalGuestHello.slice(-1)[0].trim()) + ', ' +
       JSON.stringify(finalGuestApkDel.slice(-1)[0].trim()));
+    log('assertion: real external wget body present in the guest transcript: ' +
+      JSON.stringify(finalGuestWget.slice(-1)[0].trim()));
     log('assertion: 包含本地命令行回显 ' +
       JSON.stringify(finalEchoScreen.slice(-1)[0].trim()) +
       ' on screenText(); page-local [help] ' +
       JSON.stringify(finalHelpScreen.slice(-1)[0].trim()) +
       ' is not in termText()');
-    log('assertion: screenText() kept ls /, cd /home and pwd local echoes; ' +
-      'guest transcript kept the independent output line ' +
+    log('assertion: screenText() kept ls /, cd /home and pwd local echoes ' +
+      'plus the external wget command/body; guest transcript kept the ' +
+      'independent output line ' +
       JSON.stringify(EXPECTED_ECHO) + ', ls /bin busybox, ls / roots, ' +
-      'cd/pwd /home, ls /home user, and the real apk lifecycle ' +
-      '(version, Installing hello, hello from wasm apk, Purging hello); ' +
-      'no local echo/[help] leaked');
+      'cd/pwd /home, ls /home user, the real apk lifecycle ' +
+      '(version, Installing hello, hello from wasm apk, Purging hello), and ' +
+      'the external https://example.com/ "' + EXAMPLE_DOMAIN_MARKER +
+      '" body through the public relay; no local echo/[help] leaked');
     log('screen tail (screenText, includes local command line echo + page help):');
     const screenTail = tailLines(finalScreen, 80).trimEnd();
     if (screenTail) console.log(screenTail);

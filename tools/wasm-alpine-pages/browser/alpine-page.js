@@ -32,7 +32,7 @@ import {
 	TTY_INDEX as I,
 	attachTtyViews,
 	createTtySab,
-} from './tty-layout.mjs?v=8';
+} from './tty-layout.mjs?v=11';
 
 (() => {
 	'use strict';
@@ -41,10 +41,11 @@ import {
 	 * Bump this with any page/Worker behaviour change.  GitHub Pages caches
 	 * same-named assets for 10 minutes, so a new page must never reuse an
 	 * older Worker URL: the query string is a cache key, not decoration.
-	 * index.html must load alpine-page.js?v=<this value>, and the page imports
-	 * tty-layout.mjs and starts the Worker with the same version.
+	 * index.html must load alpine-page.js?v=<this value>, the page imports
+	 * tty-layout.mjs, starts the TTY Worker and the nested net Worker with
+	 * the same version.
 	 */
-	const ASSET_VERSION = '8';
+	const ASSET_VERSION = '11';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
@@ -62,13 +63,13 @@ import {
 	const PROMPT_LINE_RE = /^(?:\/|~)[^\n]* #\s*$/;
 	const PROMPT_ANY_RE = /^(?:\/|~)[^\n]* #\s*$/m;
 
-	/* The 43 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
+	/* The 46 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
 	const APPLETS = [
 		'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'dmesg', 'du', 'echo',
 		'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
-		'ls', 'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
-		'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
-		'uptime', 'vi', 'wc', 'which', 'xargs',
+		'ls', 'mkdir', 'mount', 'nc', 'nslookup', 'printf', 'ps', 'pwd', 'rm',
+		'sed', 'sh', 'sleep', 'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr',
+		'true', 'uname', 'uptime', 'vi', 'wc', 'wget', 'which', 'xargs',
 	];
 
 	const banner = document.getElementById('banner');
@@ -78,6 +79,66 @@ import {
 	const kvBytes = document.getElementById('kv-bytes');
 	const kvStage = document.getElementById('kv-stage');
 	const termEl = document.getElementById('term');
+	const relayInput = document.getElementById('relay-input');
+	const relaySave = document.getElementById('relay-save');
+	const netState = document.getElementById('net-state');
+
+	/*
+	 * Network configuration comes from the URL query, from localStorage (the
+	 * settings field above the terminal) and from the build-time page
+	 * defaults in config.js.  Nothing secret is embedded here: the relay is a
+	 * plain URL, and an empty value means "no external TCP".  DNS-over-HTTPS
+	 * still works without a relay, so nslookup is answered by the Worker
+	 * rather than faked in the guest.  ?doh= (comma separated) selects
+	 * endpoints; an empty ?doh= disables DoH; an absent parameter keeps the
+	 * Cloudflare default.
+	 */
+	const RELAY_STORAGE_KEY = 'wasm-alpine-relay';
+	const query = new URLSearchParams(location.search);
+	function storedRelay() {
+		try {
+			return localStorage.getItem(RELAY_STORAGE_KEY) || '';
+		} catch {
+			return ''; // private mode: the query parameter still works
+		}
+	}
+	/* Build-time default (the site's generated config.js).  It is only a
+	 * fallback: the deployed site may preset the public relay, but the
+	 * user's ?relay= and saved setting always win, and no relay URL is
+	 * committed with the page. */
+	function defaultRelay() {
+		return String(window.__B3_DEFAULTS__?.relayUrl || '');
+	}
+	/* A relay may be configured as http(s):// (a plain reverse proxy); the
+	 * Worker needs the WebSocket scheme.  ws:/wss: pass through, and any
+	 * other value is left alone so a typo becomes a clean invalid-URL error
+	 * from the net worker instead of a silently rewritten URL. */
+	function normalizeRelayUrl(value) {
+		const url = String(value === undefined || value === null ? '' : value).trim();
+		if (/^https:\/\//i.test(url)) return 'wss://' + url.slice('https://'.length);
+		if (/^http:\/\//i.test(url)) return 'ws://' + url.slice('http://'.length);
+		return url;
+	}
+	/* Precedence: an explicit ?relay= wins (an explicitly empty one disables
+	 * networking for this load), then the saved relay, then config.js.  Do
+	 * not use `get('relay') || ...`: that would resurrect a saved or preset
+	 * relay after the user deliberately cleared the query parameter. */
+	function pageRelayUrl() {
+		const param = query.get('relay');
+		if (param !== null) return normalizeRelayUrl(param);
+		const saved = storedRelay();
+		if (saved) return normalizeRelayUrl(saved);
+		return normalizeRelayUrl(defaultRelay());
+	}
+	function netConfigFromPage() {
+		const dohParam = query.get('doh');
+		return {
+			relayUrl: pageRelayUrl(),
+			dohEndpoints: dohParam === null ? undefined
+				: String(dohParam).split(',').map((item) => item.trim()).filter(Boolean),
+		};
+	}
+	const netConfig = netConfigFromPage();
 
 	const status = {
 		state: 'BOOT',
@@ -98,7 +159,33 @@ import {
 		localEchoBytes: 0,
 		submittedLines: 0,
 		helpCount: 0,
+		netConfig,
+		netBridge: null,
+		net: null,
 	};
+
+	// Settings UI: save the relay, then reload so the Worker starts with it.
+	if (relayInput) relayInput.value = netConfig.relayUrl;
+	if (netState) {
+		netState.textContent = netConfig.relayUrl
+			? 'network: relay ' + netConfig.relayUrl
+			: 'network: no relay yet (external TCP will report an error)';
+	}
+	if (relaySave && relayInput) {
+		relaySave.addEventListener('click', () => {
+			const value = String(relayInput.value || '').trim();
+			try {
+				if (value) localStorage.setItem(RELAY_STORAGE_KEY, value);
+				else localStorage.removeItem(RELAY_STORAGE_KEY);
+			} catch {
+				// Storage can be unavailable; ?relay= still works per load.
+			}
+			const url = new URL(location.href);
+			if (value) url.searchParams.set('relay', value);
+			else url.searchParams.delete('relay');
+			location.href = url.href;
+		});
+	}
 
 	let ctrl = null;
 	let inRing = null;
@@ -620,18 +707,27 @@ import {
 			'[help] local page help for this wasm Alpine TTY.',
 			'  BusyBox applets in this image (' + APPLETS.length + '):',
 			'    ash awk cat clear cut date df du echo env false find free',
-			'    grep gzip head kill less ls mkdir mount printf ps pwd rm',
-			'    sed sh sleep sort stat tail tar top touch tr true uname vi',
-			'    wc which xargs',
+			'    grep gzip head kill less ls mkdir mount nc nslookup printf',
+			'    ps pwd rm sed sh sleep sort stat tail tar top touch tr true',
+			'    uname vi wc wget which xargs',
 			'  apk (separate static wasm binary): /usr/bin/apk, apk-tools 2.14.13.',
 			'    apk --version',
 			'    apk add --root / --allow-untrusted --repository /repo/wasm hello',
 			'    hello; apk info; apk del hello',
 			'  Local wasm package repo: /repo/wasm (hello-1.0-r0.apk, wasm payload).',
-			'  Official Alpine x86_64 packages are NOT usable here: no network,',
-			'    no TLS/signature chain, and x86 ELF cannot run in this wasm guest.',
+			'  Network: nslookup uses DNS-over-HTTPS in the Worker and answers on',
+			'    the guest virtual 127.0.0.1:53. External TCP (nc, wget) needs a',
+			'    WebSocket relay; without one it reports a clean connect error and',
+			'    never hangs. Configure it in the URL or the relay field above:',
+			'    ?relay=wss://relay.example/connect&doh=https://dns.example/query',
+			'    (the relay can also be saved in the field above the terminal).',
+			'    HTTP is plaintext end-to-end to the relay; HTTPS uses BusyBox',
+			'    internal TLS WITHOUT certificate verification (not a secure',
+			'    client). /dev/urandom is real host randomness.',
+			'  Official Alpine x86_64 packages are NOT usable here: x86 ELF',
+			'    cannot run in this wasm guest; use the wasm repo above.',
 			'  Ask the guest itself: busybox --list   (or: ls /bin; ls /usr/bin)',
-			'  Not in this wasm image: git wget',
+			'  Not in this wasm image: git',
 			'  Keys: Enter submits; Backspace edits; Up/Down history;',
 			'        Ctrl+C interrupts the foreground guest; Ctrl+D sends EOF.',
 			'  Full-screen keys go straight to the guest (top: q/Ctrl+C;',
@@ -805,6 +901,25 @@ import {
 				}
 				if (message.options) status.options = message.options;
 				if (message.image) status.imageMeta = message.image;
+				if (message.stage === 'net-bridge') {
+					status.netBridge = {
+						ready: message.ready === true,
+						error: message.error || '',
+						workerUrl: message.workerUrl,
+						relay: message.relay || '',
+						doh: message.doh,
+					};
+					if (netState) {
+						netState.textContent = status.netBridge.ready
+							? (status.netBridge.relay
+								? 'network: relay ' + status.netBridge.relay
+								: 'network: no relay yet (external TCP will report an error)')
+							: 'network: bridge unavailable — ' + status.netBridge.error;
+					}
+					note('net bridge ready=' + status.netBridge.ready +
+						' relay=' + (status.netBridge.relay || '(none)') +
+						(status.netBridge.error ? ' error=' + status.netBridge.error : ''));
+				}
 				note('stage ' + message.stage +
 					(message.image ? ' (' + JSON.stringify(message.image) + ')' : ''));
 				render();
@@ -826,6 +941,9 @@ import {
 				status.guestInBytes = message.guestInBytes;
 				status.readCalls = message.readCalls;
 				status.waitCalls = message.waitCalls;
+				// Worker-side network counters (relay/DoH activity, last error)
+				// are evidence for the page and the headless checker.
+				if (message.net) status.net = message.net;
 				return;
 			}
 			case 'error': {
@@ -839,6 +957,7 @@ import {
 				status.rc = message.rc;
 				status.elapsedMs = message.elapsedMs;
 				if (message.stats) status.stats = message.stats;
+				if (message.net) status.net = message.net;
 				note('guest exited rc=' + message.rc +
 					(message.error ? ' error=' + message.error : ''));
 				if (message.error) {
@@ -888,9 +1007,14 @@ import {
 			sab: workerSab,
 			cols: status.cols,
 			rows: status.rows,
+			// The TTY Worker starts the nested net Worker with the same cache
+			// key, so a deploy never pairs a fresh page with a stale worker.
+			assetVersion: ASSET_VERSION,
+			net: status.netConfig,
 		});
 		note('worker started; SAB ' + TTY_LAYOUT.sabBytes + ' bytes ' +
-			status.cols + 'x' + status.rows + '; hostExec disabled');
+			status.cols + 'x' + status.rows + '; hostExec disabled; relay=' +
+			(status.netConfig.relayUrl || '(none)'));
 		setState('STARTING');
 		drainTimer = setInterval(drain, 8);
 	}

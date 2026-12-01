@@ -11,7 +11,8 @@
  *   build/wasm-alpine-pages/browser/build-info.json sizes + sha256 evidence
  *   build/wasm-alpine-pages/browser/site/           what check-browser-tty.mjs
  *                                                   serves (bundle, image,
- *                                                   alpine.html + page + xterm)
+ *                                                   alpine.html + page + xterm
+ *                                                   + the empty config.js stub)
  *
  * esbuild + memfs + path-browserify + buffer live in /tmp (never in the repo),
  * exactly like tools/wasm-alpine-pages/spike.  The bundle contains the real,
@@ -37,6 +38,8 @@ const BUILD_ROOT = path.join(REPO_ROOT, 'build', 'wasm-alpine-pages', 'browser')
 const IMAGE_DIR = path.join(BUILD_ROOT, 'image');
 const SITE_DIR = path.join(BUILD_ROOT, 'site');
 const BUNDLE = path.join(BUILD_ROOT, 'alpine-worker.bundle.js');
+const NET_WORKER_ENTRY = path.join(HERE, 'net-worker.js');
+const NET_WORKER_BUNDLE = path.join(BUILD_ROOT, 'net-worker.bundle.js');
 const IMAGE_MANIFEST = path.join(BUILD_ROOT, 'image.json');
 const BUILD_INFO = path.join(BUILD_ROOT, 'build-info.json');
 const ENTRY = path.join(HERE, 'entry-worker.mjs');
@@ -48,13 +51,15 @@ const DEPS_DIR = process.env.WASM_ALPINE_DEPS_DIR || '/tmp/alpine-spike-deps';
 const DEPS_MODULES = path.join(DEPS_DIR, 'node_modules');
 
 /* BusyBox applets verified to exist in build/wasm-linux/sh-async.wasm.
- * apk is a separate standalone wasm binary at /usr/bin/apk, not an applet. */
+ * apk is a separate standalone wasm binary at /usr/bin/apk, not an applet.
+ * wget (with internal TLS) is only usable from the forkable sh-async.wasm:
+ * its MMU TLS child is an in-guest fork, which busybox.wasm cannot do. */
 const APPLETS = [
 	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'dmesg', 'du', 'echo',
 	'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
-	'ls', 'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
-	'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
-	'uptime', 'vi', 'wc', 'which', 'xargs',
+	'ls', 'mkdir', 'mount', 'nc', 'nslookup', 'printf', 'ps', 'pwd', 'rm',
+	'sed', 'sh', 'sleep', 'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr',
+	'true', 'uname', 'uptime', 'vi', 'wc', 'wget', 'which', 'xargs',
 ];
 
 const APK_VERSION = 'apk-tools 2.14.13-r0';
@@ -342,7 +347,16 @@ function buildSite(image) {
 	copyFile(path.join(HERE, 'alpine.html'), path.join(SITE_DIR, 'index.html'));
 	copyFile(path.join(HERE, 'alpine-page.js'), path.join(SITE_DIR, 'alpine-page.js'));
 	copyFile(path.join(HERE, 'tty-layout.mjs'), path.join(SITE_DIR, 'tty-layout.mjs'));
+	/* Deployed page defaults.  This committed/generated stub must stay empty:
+	 * tools/wasm-browser/build-pages.mjs overwrites config.js at publish time
+	 * with the PAGES_* values (including the public relay), so no relay URL is
+	 * baked into the repository. */
+	writeFile(path.join(SITE_DIR, 'config.js'),
+		'window.__B3_DEFAULTS__ = window.__B3_DEFAULTS__ || {};\n', 0o644);
 	copyFile(BUNDLE, path.join(SITE_DIR, 'alpine-worker.bundle.js'));
+	// A separate classic Worker, not inlined into the TTY bundle: the entry
+	// Worker spawns it at net-worker.bundle.js?v=<ASSET_VERSION>.
+	copyFile(NET_WORKER_BUNDLE, path.join(SITE_DIR, 'net-worker.bundle.js'));
 	writeFile(path.join(SITE_DIR, 'image.json'), image.manifestText, 0o644);
 
 	if (!fs.existsSync(path.join(XTERM_DIR, 'xterm.js')) ||
@@ -414,6 +428,7 @@ async function buildBundle(deps) {
 		['fs-shim.mjs', 'wasm-alpine-pages/browser/fs-shim.mjs'],
 		['tty-state.mjs', 'wasm-alpine-pages/browser/tty-state.mjs'],
 		['tty-layout.mjs', 'wasm-alpine-pages/browser/tty-layout.mjs'],
+		['net-bridge.mjs', 'wasm-alpine-pages/browser/net-bridge.mjs'],
 		['memfs', 'node_modules/memfs/'],
 		['buffer polyfill', 'node_modules/buffer/'],
 		['path-browserify', 'node_modules/path-browserify/'],
@@ -423,6 +438,50 @@ async function buildBundle(deps) {
 	return {
 		bytes: fs.statSync(BUNDLE).size,
 		sha256: sha256(fs.readFileSync(BUNDLE)),
+		inputs: inputs.map(relative).sort(),
+	};
+}
+
+/* ---- nested net worker --------------------------------------------------- */
+
+/*
+ * The relay/DoH worker is deliberately a classic Worker (self.onmessage) and
+ * a separate file: it keeps its own event loop alive while the TTY Worker is
+ * parked in Atomics.wait() inside a guest syscall.  Bundling it separately
+ * also keeps the big TTY bundle from re-downloading for network-only changes.
+ */
+async function buildNetWorker(deps) {
+	if (!fs.existsSync(NET_WORKER_ENTRY)) {
+		fail('missing net worker: ' + relative(NET_WORKER_ENTRY));
+	}
+	mkdirp(BUILD_ROOT);
+	const result = await deps.esbuild.build({
+		entryPoints: [NET_WORKER_ENTRY],
+		outfile: NET_WORKER_BUNDLE,
+		bundle: true,
+		format: 'iife',
+		platform: 'browser',
+		target: ['chrome110'],
+		metafile: true,
+		sourcemap: false,
+		legalComments: 'none',
+		logLevel: 'warning',
+	});
+	const inputs = Object.keys(result.metafile.inputs);
+	if (!inputs.some((file) => file.endsWith('net-worker.js'))) {
+		fail('net worker bundle is missing net-worker.js');
+	}
+	const text = fs.readFileSync(NET_WORKER_BUNDLE, 'utf8');
+	// The contract must survive bundling: a relay URL builder and real DoH.
+	for (const needle of ['/connect?host=', 'application/dns-json']) {
+		if (!text.includes(needle)) fail('net worker bundle is missing ' + needle);
+	}
+	if (/^\s*(?:import|export)\s/m.test(text)) {
+		fail('net worker bundle must stay classic (no ESM import/export)');
+	}
+	return {
+		bytes: fs.statSync(NET_WORKER_BUNDLE).size,
+		sha256: sha256(fs.readFileSync(NET_WORKER_BUNDLE)),
 		inputs: inputs.map(relative).sort(),
 	};
 }
@@ -440,6 +499,10 @@ async function main() {
 	const bundle = await buildBundle(deps);
 	log('bundle: ' + relative(BUNDLE) + ' (' + bundle.bytes + ' bytes)');
 	log('bundle sha256: ' + bundle.sha256);
+	const netWorker = await buildNetWorker(deps);
+	log('net worker: ' + relative(NET_WORKER_BUNDLE) +
+		' (' + netWorker.bytes + ' bytes)');
+	log('net worker sha256: ' + netWorker.sha256);
 
 	const siteFiles = buildSite(image);
 	log('site: ' + relative(SITE_DIR) + ' (' + siteFiles.length + ' files)');
@@ -453,6 +516,9 @@ async function main() {
 		bundle: relative(BUNDLE),
 		bundleBytes: bundle.bytes,
 		bundleSha256: bundle.sha256,
+		netWorker: relative(NET_WORKER_BUNDLE),
+		netWorkerBytes: netWorker.bytes,
+		netWorkerSha256: netWorker.sha256,
 		image: {
 			source: image.source.source,
 			sourceKind: image.source.sourceKind,

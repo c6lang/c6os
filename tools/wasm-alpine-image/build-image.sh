@@ -171,15 +171,35 @@ PASSWD
 
 printf 'c6os-wasm\n' > "$IMAGE/etc/hostname"
 
+# Local names stay local: no guest binary here reaches the network except
+# through the host bridge, and `localhost` must never trigger a DNS lookup.
+cat > "$IMAGE/etc/hosts" <<'HOSTS'
+127.0.0.1	localhost
+::1		localhost
+HOSTS
+
 cat > "$IMAGE/etc/resolv.conf" <<'RESOLV'
-# No DNS resolver is wired into the wasm-linux host yet.
+# The host answers UDP:53 for 127.0.0.1 itself: in the browser the nested
+# net Worker turns these queries into DNS-over-HTTPS requests.  The Node host
+# has no built-in resolver of its own -- it answers UDP:53 only when the caller
+# injects `options.net` (tools/wasm-linux/linux-host.mjs is the injection
+# point) -- so a bare Node run gets a clean name-resolution failure instead of
+# a fake answer.  No guest binary ever dials the network directly.
 nameserver 127.0.0.1
+options timeout:5 attempts:2
 RESOLV
 
-# Regular empty file, not a host character device (mknod needs privileges and
-# the VFS is a plain directory).  Reads return EOF; writes are not discarded.
+# Device nodes.  These files are EMPTY REGULAR PLACEHOLDERS, not character
+# devices: the host exports a plain directory and mknod needs privileges.  The
+# VFS in tools/wasm-linux/vfs.mjs special-cases these exact guest paths
+# (DEVICE_NODES) and gives them real character-device behaviour:
+#   /dev/urandom, /dev/random  read() -> fresh host randomness (crypto.randomBytes)
+#   /dev/null                  read() -> EOF, write() -> discarded
+# The placeholders exist only so readdir/stat can list the paths.
 : > "$IMAGE/dev/null"
-chmod 666 "$IMAGE/dev/null"
+: > "$IMAGE/dev/urandom"
+: > "$IMAGE/dev/random"
+chmod 666 "$IMAGE/dev/null" "$IMAGE/dev/urandom" "$IMAGE/dev/random"
 
 # ---- image.json ---------------------------------------------------------
 
