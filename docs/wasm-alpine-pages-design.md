@@ -171,7 +171,7 @@ PASS: live GitHub Pages Alpine TTY   # 部署后
   （payload：`/usr/bin/hello` + README），`hello` 输出 `hello from wasm apk`。
 - 浏览器 `image.json` 带 `apk`/`repo` 元数据；`build.mjs` 不再生成无 apk 的
   最小镜像，`install-web.mjs` 负责同步 `web/alpine/`，当前
-  `ASSET_VERSION=6`。
+  `ASSET_VERSION=8`。
 - 验收：`check-image.mjs`、`check-browser-tty.mjs`、`check-pages-alpine.mjs`
   均 PASS；浏览器末行 `PASS: wasm-alpine 43-applet apk userland`。线上
   `check-pages-alpine-live.mjs` 已加入 apk 断言，部署后执行。
@@ -199,3 +199,49 @@ PASS: live GitHub Pages Alpine TTY   # 部署后
 - 页面行为变更，`ASSET_VERSION` 从 `5` 升到 `6`，并重新生成
   `web/alpine/**`；BusyBox 镜像因导出函数表重新构建，`image.json`/README 的
   BusyBox 大小与 sha256 随之更新。
+
+## 11. 提示符跟随 guest cwd（后续修正）
+
+- 现象：`pwd` 已经显示 `/home/user`，但提示符始终是 `/ #`，`cd` 后也不更新。
+  根因是 `entry-worker.mjs` 两处 `env.PS1` 硬编码 `/ # `，覆盖了镜像
+  `/etc/profile` 里的 `PS1='\w \$ '`；Worker 不 source profile，而 BusyBox
+  当时也没开 `CONFIG_ASH_EXPAND_PRMT`。
+- 修复：Worker 两处环境统一为 `PS1='${PWD} # '`；
+  `tools/wasm-linux/build-busybox.sh` 的 `FEATURES` 增加
+  `CONFIG_ASH_EXPAND_PRMT`，ash 每次打印提示符都会重新展开当前 guest cwd。
+  页面本来拥有行编辑和本地回显，所以不需要 libbb 的 bash 风格 `\w` 展开；
+  `${PWD}` 直接由 ash 的 `expandstr` 处理。
+- 页面把提示符识别为“以 `/` 或 `~` 开头、以 ` #` 结尾”的行；
+  `promptSeen`/`promptRestored` 都接受动态 cwd，全屏 `top`/`vi` 退出后仍能
+  自动恢复行编辑。检查器同时更新了命令回显剥离逻辑。
+- `check-browser-tty.mjs` 断言：首屏 `/home/user #`，guest `pwd` 输出
+  `/home/user`；`cd /home` 后 `/home #` + `pwd=/home`；`cd /tmp` 后
+  `/tmp #` + `pwd=/tmp`；`cd /` 后 `/ #` + `pwd=/`；并保留 `top`/`cat`
+  Ctrl+C/apk 回归。
+- 页面行为变更，`ASSET_VERSION` 从 `6` 升到 `7`；BusyBox 因新增
+  `ASH_EXPAND_PRMT` 从 1383295 B 变为 1383863 B，sha256
+  `306a1dc86755358baff5e61961e8a6590f4edd2a781ce67c3d65b6da65bdde95`；
+  `web/alpine/**` 与 `image.json` 已重新生成。
+
+## 12. CJK/宽字符本地删除（后续修正）
+
+- 现象：输入 `彻` 后按 Backspace，字符仍留在屏幕上。根因是页面本地行编辑
+  把每个 UTF-16 code point 当成 1 个终端格：`eraseLastCodePoint()` 固定写
+  `\b \b`，而 CJK/全角/假名/Hangul/emoji 在 xterm 里占 2 格，只擦 1 格会留下
+  半个宽字符；`redrawLine()` 也按 code point 逐格擦除，历史回显同样错位。
+- 修复：`alpine-page.js` 增加 `codePointWidth()` / `displayWidth()`；
+  `graphemesOf()` 优先用 `Intl.Segmenter`（granularity `grapheme`），缺失时
+  fallback 到 `Array.from`。Backspace 删除最后一个 grapheme，并按
+  `graphemeWidth()` 擦除对应格数：宽 2 的 `中` 生成 `\b\b  \b\b`；宽 0 的
+  combining/附加码点不擦除相邻 base。`redrawLine()` 用旧行总
+  `displayWidth()` 清行再重画。`appendChar()` 仍原样本地 echo，`lineText`
+  始终保存完整 UTF-8 行并在 Enter 时整行送 guest。
+- `check-browser-tty.mjs` 新增回归：`__ALPINE.type('中文测试')` 后
+  `pendingLine()` 精确匹配、当前屏幕行含这四字；发 4 次 `\x7f` 后
+  `pendingLine` 依次为 `中文测`/`中文`/`中`/空串，当前屏幕行不再含
+  `中/文/测/试`；再输入 `中文` + Enter，真实 guest 报 not-found 后 shell
+  提示符回来，`pendingLine()` 为空且无 `RuntimeError`/trap。原有 prompt、
+  `top`、`cat` SIGINT、apk 回归保留。
+- 页面行为变更，`ASSET_VERSION` 从 `7` 升到 `8`；重新生成
+  `web/alpine/**`。BusyBox 二进制和 43 applet 集合不变（Worker bundle 也未
+  因本次页面改动而变化）。

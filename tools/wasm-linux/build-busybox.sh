@@ -126,6 +126,10 @@ FEATURES=(
   CONFIG_FEATURE_TAR_CREATE
   CONFIG_FEATURE_GZIP_DECOMPRESS
   CONFIG_FEATURE_DMESG_PRETTY
+  # Re-expand PS1 on every prompt so ${PWD} follows the guest's real cwd.
+  # (BusyBox's bash-style \w lives in libbb line editing, which this image
+  # deliberately leaves off: the browser page owns line editing.)
+  CONFIG_ASH_EXPAND_PRMT
 )
 
 sha256_file() {

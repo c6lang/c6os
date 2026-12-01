@@ -10,8 +10,9 @@
  *   2. the page starts that bundle as a DedicatedWorker, the Worker fetches
  *      image.json + the image into memfs and runs runWasm('/bin/sh') with
  *      hostExec disabled;
- *   3. the guest ash prints its real banner and prompt through the SAB output
- *      ring to xterm;
+ *   3. the guest ash prints its real banner and cwd-aware prompt through the
+ *      SAB output ring to xterm; the first prompt is exactly `/home/user #`,
+ *      matching the Worker's real cwd rather than a hardcoded `/ #`;
  *   4. the page side line editor locally echoes the typed command line
  *      `echo ALPINE-WASM-OK`; the guest still produces a separate, real
  *      `ALPINE-WASM-OK` output line (not the command echo), and `ls /bin`
@@ -21,8 +22,9 @@
  *      enters the guest transcript, and the guest still runs `ls /bin`
  *      afterwards;
  *   6. the root directory is really populated in the Worker memfs: `ls /`
- *      lists the image roots (bin/dev/etc/home/proc/root/tmp), `cd /home`
- *      does not crash or trap, `pwd` then prints `/home`, and `ls /home`
+ *      lists the image roots (bin/dev/etc/home/proc/root/tmp), `pwd` initially
+ *      prints `/home/user`, `cd /home` leaves prompt `/home #` and `pwd`
+ *      `/home`, `cd /tmp` leaves `/tmp #`, `cd /` leaves `/ #`, and `ls /home`
  *      still runs; `ps`, `top -b -n 1` and `free` read the live guest /proc
  *      (real pid 1 row, Mem:/CPU: title rows);
  *   7. interactive full-screen input is real: after `top\r` has painted its
@@ -72,7 +74,10 @@ const COMMAND_TIMEOUT_MS =
 const EXPECTED_ECHO = 'ALPINE-WASM-OK';
 const EXPECTED_BANNER = 'BusyBox v1.38.0';
 const EXPECTED_APPLET_COUNT = 43;
-const EXPECTED_ASSET_VERSION = '6';
+const EXPECTED_ASSET_VERSION = '8';
+const EXPECTED_INITIAL_PROMPT = '/home/user #';
+const PROMPT_LINE_RE = /^(?:\/|~)[^\n]* #\s*$/;
+const PROMPT_ANY_RE = /^(?:\/|~)[^\n]* #\s*$/m;
 const MISSING_APPLETS = ['git', 'wget'];
 const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
 const APK_ADD_COMMAND =
@@ -437,24 +442,25 @@ function linesOf(text) {
 
 /*
  * Guest output can begin on the same line as the shell prompt: ash writes
- * "/ # " without a newline and a command's first output byte follows it.
- * The page line editor writes the command echo locally, but the guest
- * transcript passed here contains only bytes received from the guest, so the
- * exact comparison still rejects an echoed "echo <word>" command line.
+ * "/home/user # " without a newline and a command's first output byte follows.
+ * The prompt is cwd-aware (PS1='${PWD} # '), so strip any leading prompt
+ * (including repeated prompts after empty commands) before comparing.  The
+ * page line editor writes the command echo locally, but the guest transcript
+ * passed here contains only bytes received from the guest, so the exact
+ * comparison still rejects an echoed "echo <word>" command line.
  */
+const PROMPT_PREFIX_RE = /^(?:(?:\/|~)[^\n]*? #\s*)+/;
+function stripPromptPrefix(line) {
+	return String(line).replace(PROMPT_PREFIX_RE, '').trim();
+}
+
 function findGuestOutputLine(text, expected) {
-	return linesOf(text).filter((line) => {
-		const value = line.replace(/^(?:.*?\/ #\s*)+/, '').trim();
-		return value === expected;
-	});
+	return linesOf(text).filter((line) => stripPromptPrefix(line) === expected);
 }
 
 /* Match the locally echoed command line on the rendered screen. */
 function findCommandEchoLine(text, command) {
-	return linesOf(text).filter((line) => {
-		const value = line.replace(/^(?:.*?\/ #\s*)+/, '').trim();
-		return value === command;
-	});
+	return linesOf(text).filter((line) => stripPromptPrefix(line) === command);
 }
 
 function findLine(text, regex) {
@@ -475,6 +481,61 @@ function freshText(value, mark) {
 function lastPromptRow(text) {
 	const rows = linesOf(text).filter((line) => line.trim());
 	return rows.length ? rows[rows.length - 1] : '';
+}
+
+/* A cwd-aware ash prompt: "/home/user #", "/home #", "/ #", "~ #". */
+function isPromptRow(line) {
+	return PROMPT_LINE_RE.test(String(line == null ? '' : line).trim());
+}
+
+function lastPromptLine(text) {
+	const rows = linesOf(text).filter((line) => isPromptRow(line));
+	return rows.length ? rows[rows.length - 1].trim() : '';
+}
+
+/*
+ * Change directory through the real guest shell, then prove both halves of
+ * the cwd contract: ash prints "<dir> #" and the next `pwd` prints <dir>.
+ */
+async function assertCdPrompt(cdp, dir, expectedPrompt, expectedPwd) {
+	const command = 'cd ' + dir + '\r';
+	await typeWithCdp(cdp, command);
+	log('typed via CDP key events: ' + JSON.stringify(command));
+	const promptProbe = await waitFor(
+		cdp,
+		({ screen }) => {
+			const rows = linesOf(screen);
+			const cdRow = rows.findIndex((line) =>
+				stripPromptPrefix(line) === 'cd ' + dir);
+			const after = rows.slice(cdRow + 1).filter((line) => line.trim());
+			return cdRow >= 0 && after.length > 0 &&
+				after[after.length - 1].trim().endsWith(expectedPrompt);
+		},
+		COMMAND_TIMEOUT_MS,
+		'ash prompt ' + expectedPrompt + ' after cd ' + dir
+	);
+	const promptLine = lastPromptRow(promptProbe.screen);
+	if (!promptLine.trim().endsWith(expectedPrompt)) {
+		throw new Error('cd ' + dir + ' did not leave prompt ' +
+			JSON.stringify(expectedPrompt) + '; screen tail:\n' +
+			truncate(linesOf(promptProbe.screen).slice(-25).join('\n'), 2500));
+	}
+	log('assertion: cd ' + dir + ' -> prompt ' + JSON.stringify(promptLine.trim()));
+
+	const markProbe = await probe(cdp);
+	const mark = markProbe ? Number(markProbe.textLen) || 0 : 0;
+	await typeWithCdp(cdp, 'pwd\r');
+	log('typed via CDP key events: "pwd\\\\r" (after cd ' + dir + ')');
+	const pwdProbe = await waitFor(
+		cdp,
+		(value) => findGuestOutputLine(freshText(value, mark), expectedPwd).length > 0,
+		COMMAND_TIMEOUT_MS,
+		'pwd output ' + expectedPwd + ' after cd ' + dir
+	);
+	log('assertion: cd ' + dir + ' -> pwd printed ' +
+		JSON.stringify(findGuestOutputLine(freshText(pwdProbe, mark), expectedPwd)
+			.slice(-1)[0]));
+	return pwdProbe;
 }
 
 async function waitFor(cdp, predicate, timeoutMs, label) {
@@ -707,9 +768,9 @@ async function main() {
 			cdp,
 			({ status, text }) =>
 				status && status.worker === true &&
-				(status.promptSeen === true || /\/ #/.test(text)),
+				(status.promptSeen === true || PROMPT_ANY_RE.test(text)),
 			PROMPT_TIMEOUT_MS,
-			'shell prompt / #'
+			'shell prompt ' + EXPECTED_INITIAL_PROMPT
 		);
 		const status = promptProbe.status;
 		if (status.assetVersion !== EXPECTED_ASSET_VERSION) {
@@ -736,8 +797,100 @@ async function main() {
 				truncate(linesOf(promptProbe.text).slice(-25).join('\n'), 2500));
 		}
 		log('guest banner: ' + JSON.stringify(EXPECTED_BANNER));
-		log('prompt: ' + JSON.stringify(
-			linesOf(promptProbe.text).filter((line) => line.includes('/ #')).slice(-1)[0]));
+		const initialPromptLine = lastPromptLine(promptProbe.text);
+		if (initialPromptLine !== EXPECTED_INITIAL_PROMPT) {
+			throw new Error('initial prompt is ' + JSON.stringify(initialPromptLine) +
+				', expected ' + JSON.stringify(EXPECTED_INITIAL_PROMPT) +
+				'; terminal tail:\n' +
+				truncate(linesOf(promptProbe.text).slice(-25).join('\n'), 2500));
+		}
+		log('prompt: ' + JSON.stringify(initialPromptLine));
+
+		// The first prompt must reflect the Worker's real cwd, not a static
+		// "/ #": ask the guest itself.
+		await typeWithCdp(cdp, 'pwd\r');
+		log('typed via CDP key events: "pwd\\\\r" (initial cwd)');
+		const initialPwdProbe = await waitFor(
+			cdp,
+			({ text }) => findGuestOutputLine(text, '/home/user').length > 0,
+			COMMAND_TIMEOUT_MS,
+			'initial guest pwd /home/user'
+		);
+		log('assertion: initial pwd printed ' + JSON.stringify(
+			findGuestOutputLine(initialPwdProbe.text, '/home/user').slice(-1)[0]));
+
+		// ---- command 0b: CJK/grapheme-aware local editing --------------------
+		const cjkLine = '中文测试';
+		const cjkTyped = await typeInPage(cdp, cjkLine);
+		log('typed via __ALPINE.type(): ' + JSON.stringify(cjkLine) +
+			' -> bytes queued=' + JSON.stringify(cjkTyped));
+		const cjkProbe = await waitFor(
+			cdp,
+			({ pending, screen }) => pending === cjkLine &&
+				lastPromptRow(screen).includes(cjkLine),
+			COMMAND_TIMEOUT_MS,
+			'pendingLine and screen current row = ' + JSON.stringify(cjkLine)
+		);
+		log('assertion: CJK pendingLine=' + JSON.stringify(cjkProbe.pending));
+		log('assertion: CJK screen current row=' +
+			JSON.stringify(lastPromptRow(cjkProbe.screen)));
+
+		const pendingAfterDelete = [];
+		for (let i = 0; i < 4; i++) {
+			await typeInPage(cdp, '\x7f');
+			const afterDelete = await probe(cdp);
+			pendingAfterDelete.push(afterDelete ? afterDelete.pending : null);
+		}
+		log('assertion: pendingLine after each of 4 Backspaces=' +
+			JSON.stringify(pendingAfterDelete));
+		const expectedPending = ['中文测', '中文', '中', ''];
+		if (JSON.stringify(pendingAfterDelete) !== JSON.stringify(expectedPending)) {
+			throw new Error('CJK grapheme deletion sequence is ' +
+				JSON.stringify(pendingAfterDelete) + ', expected ' +
+				JSON.stringify(expectedPending));
+		}
+		const erasedProbe = await waitFor(
+			cdp,
+			({ pending, screen }) => pending === '' &&
+				!/[中文测试]/.test(lastPromptRow(screen)),
+			COMMAND_TIMEOUT_MS,
+			'pendingLine empty and no CJK glyph on the current screen row'
+		);
+		const erasedRow = lastPromptRow(erasedProbe.screen);
+		if (/[中文测试]/.test(erasedRow)) {
+			throw new Error('CJK glyphs remain after 4 Backspaces; current row=' +
+				JSON.stringify(erasedRow));
+		}
+		log('assertion: after 4 Backspaces pendingLine=' +
+			JSON.stringify(erasedProbe.pending) + ', screen current row=' +
+			JSON.stringify(erasedRow));
+
+		// Enter must send the complete UTF-8 line to the real guest.  `中文`
+		// is not a BusyBox applet, so the guest reports not-found; the shell
+		// must survive and print its real cwd prompt again.
+		const cjkBeforeSubmit = await probe(cdp);
+		const cjkSubmitMark = cjkBeforeSubmit
+			? Number(cjkBeforeSubmit.textLen) || 0 : 0;
+		await typeInPage(cdp, '中文\r');
+		log('typed via __ALPINE.type(): "中文\\\\r"');
+		const cjkSubmitProbe = await waitFor(
+			cdp,
+			(value) => {
+				if (!value.status || value.status.state === 'FAILED') return false;
+				return value.pending === '' &&
+					freshText(value, cjkSubmitMark).includes('中文') &&
+					isPromptRow(lastPromptRow(value.screen));
+			},
+			COMMAND_TIMEOUT_MS,
+			'guest shell prompt after submitting 中文'
+		);
+		const cjkFresh = freshText(cjkSubmitProbe, cjkSubmitMark);
+		if (/RuntimeError|unreachable|trap/i.test(cjkFresh)) {
+			throw new Error('submitting 中文 crashed the guest; tail:\n' +
+				truncate(linesOf(cjkFresh).slice(-20).join('\n'), 2500));
+		}
+		log('assertion: 中文 Enter returned to shell prompt ' +
+			JSON.stringify(lastPromptRow(cjkSubmitProbe.screen)));
 
 		// ---- command 1: echo ------------------------------------------------
 		const echoCommand = 'echo ' + EXPECTED_ECHO + '\r';
@@ -917,19 +1070,28 @@ async function main() {
 		log('typed via CDP key events: ' + JSON.stringify(cdCommand));
 		// Type pwd only after ash has printed the prompt for cd, like a person
 		// would; otherwise the local echo lands before the prompt and the row
-		// is a bare "pwd" instead of "/ # pwd".
-		await waitFor(
+		// is a bare "pwd" instead of "/home # pwd".
+		const cdPromptProbe = await waitFor(
 			cdp,
 			({ screen }) => {
 				const rows = linesOf(screen);
 				const cdRow = rows.findIndex((line) =>
-					/\/ #\s*cd \/home\s*$/.test(line));
+					stripPromptPrefix(line) === 'cd /home');
 				return cdRow >= 0 &&
-					rows.slice(cdRow + 1).some((line) => /\/ #\s*$/.test(line));
+					rows.slice(cdRow + 1).some((line) =>
+						line.trim() === '/home #');
 			},
 			COMMAND_TIMEOUT_MS,
-			'ash prompt after cd /home'
+			'ash prompt /home # after cd /home'
 		);
+		const cdPromptLine = linesOf(cdPromptProbe.screen)
+			.filter((line) => isPromptRow(line) && line.trim() === '/home #')
+			.slice(-1)[0];
+		if (!cdPromptLine) {
+			throw new Error('cd /home did not leave the /home # prompt; screen tail:\n' +
+				truncate(linesOf(cdPromptProbe.screen).slice(-25).join('\n'), 2500));
+		}
+		log('assertion: cd /home -> prompt ' + JSON.stringify(cdPromptLine.trim()));
 		const pwdCommand = 'pwd\r';
 		await typeWithCdp(cdp, pwdCommand);
 		log('typed via CDP key events: ' + JSON.stringify(pwdCommand));
@@ -956,37 +1118,47 @@ async function main() {
 
 		// ---- command 6: ls /home (still alive after chdir) ------------------
 		const lsHomeCommand = 'ls /home\r';
+		const lsHomeBefore = await probe(cdp);
+		const lsHomeMark = lsHomeBefore ? Number(lsHomeBefore.textLen) || 0 : 0;
 		await typeWithCdp(cdp, lsHomeCommand);
 		log('typed via CDP key events: ' + JSON.stringify(lsHomeCommand));
 		const lsHomeProbe = await waitFor(
 			cdp,
-			({ text }) => findLine(text, /\buser\b/).length > 0,
+			(value) => findLine(freshText(value, lsHomeMark), /\buser\b/).length > 0,
 			COMMAND_TIMEOUT_MS,
 			'ls /home output containing user'
 		);
 		log('assertion: ls /home output line(s): ' +
-			JSON.stringify(findLine(lsHomeProbe.text, /\buser\b/).slice(-2)));
+			JSON.stringify(findLine(freshText(lsHomeProbe, lsHomeMark), /\buser\b/)
+				.slice(-2)));
+
+		// ---- command 6b: cd /tmp then cd / (cwd-aware prompt) ---------------
+		await assertCdPrompt(cdp, '/tmp', '/tmp #', '/tmp');
+		await assertCdPrompt(cdp, '/', '/ #', '/');
 
 		// ---- command 7: ps (live guest /proc) -------------------------------
 		const psCommand = 'ps\r';
+		const psBefore = await probe(cdp);
+		const psMark = psBefore ? Number(psBefore.textLen) || 0 : 0;
 		await typeWithCdp(cdp, psCommand);
 		log('typed via CDP key events: ' + JSON.stringify(psCommand));
 		const psProbe = await waitFor(
 			cdp,
-			({ text }) => linesOf(text).some((line) =>
+			(value) => linesOf(freshText(value, psMark)).some((line) =>
 				/^\s*1\s+root\s+\S+\s+[RSDZ]\b/.test(line)),
 			COMMAND_TIMEOUT_MS,
 			'ps output with a live pid 1 row'
 		);
-		const psRows = linesOf(psProbe.text).filter((line) =>
+		const psFresh = freshText(psProbe, psMark);
+		const psRows = linesOf(psFresh).filter((line) =>
 			/^\s*1\s+root\s+\S+\s+[RSDZ]\b/.test(line));
 		if (!psRows.length) {
 			throw new Error('ps printed no live pid 1 row; screen tail:\n' +
 				truncate(linesOf(psProbe.screen).slice(-25).join('\n'), 2500));
 		}
-		if (/RuntimeError|VfsError|not found/.test(psProbe.text)) {
+		if (/RuntimeError|VfsError|not found/.test(psFresh)) {
 			throw new Error('ps reported a shell/trap failure: ' +
-				truncate(psProbe.text.slice(-1500), 1500));
+				truncate(psFresh.slice(-1500), 1500));
 		}
 		log('assertion: ps live row ' + JSON.stringify(psRows.slice(-1)[0].trim()));
 
@@ -1039,7 +1211,7 @@ async function main() {
 		log('typed single key via CDP: "q" (no Enter)');
 		const topExitProbe = await waitFor(
 			cdp,
-			(value) => /\/ #\s*$/.test(lastPromptRow(freshText(value, topInteractiveMark))),
+			(value) => isPromptRow(lastPromptRow(freshText(value, topInteractiveMark))),
 			COMMAND_TIMEOUT_MS,
 			'ash prompt after interactive top + q'
 		);
@@ -1100,7 +1272,7 @@ async function main() {
 		log('sent Ctrl+C byte through __ALPINE.type()');
 		const topCtrlProbe = await waitFor(
 			cdp,
-			(value) => /\/ #\s*$/.test(lastPromptRow(freshText(value, topCtrlMark))),
+			(value) => isPromptRow(lastPromptRow(freshText(value, topCtrlMark))),
 			COMMAND_TIMEOUT_MS,
 			'ash prompt after interactive top + Ctrl+C'
 		);
@@ -1134,7 +1306,7 @@ async function main() {
 		log('sent Ctrl+C byte through __ALPINE.type() while cat was running');
 		const catExitProbe = await waitFor(
 			cdp,
-			(value) => /\/ #\s*$/.test(lastPromptRow(freshText(value, catMark))),
+			(value) => isPromptRow(lastPromptRow(freshText(value, catMark))),
 			COMMAND_TIMEOUT_MS,
 			'ash prompt after Ctrl+C interrupted cat'
 		);
@@ -1223,7 +1395,7 @@ async function main() {
 		log('sent Ctrl+C byte through __ALPINE.type() on an empty prompt');
 		const shellIntProbe = await waitFor(
 			cdp,
-			(value) => /\/ #\s*$/.test(lastPromptRow(freshText(value, shellIntMark))),
+			(value) => isPromptRow(lastPromptRow(freshText(value, shellIntMark))),
 			COMMAND_TIMEOUT_MS,
 			'ash prompt after Ctrl+C on an empty line'
 		);
@@ -1245,109 +1417,136 @@ async function main() {
 
 		// ---- command 9: free ------------------------------------------------
 		const freeCommand = 'free\r';
+		const freeBefore = await probe(cdp);
+		const freeMark = freeBefore ? Number(freeBefore.textLen) || 0 : 0;
 		await typeWithCdp(cdp, freeCommand);
 		log('typed via CDP key events: ' + JSON.stringify(freeCommand));
 		const freeProbe = await waitFor(
 			cdp,
-			({ text }) => /Mem:\s+\d+/.test(text) && /Swap:\s+\d+/.test(text),
+			(value) => {
+				const fresh = freshText(value, freeMark);
+				return /Mem:\s+\d+/.test(fresh) && /Swap:\s+\d+/.test(fresh);
+			},
 			COMMAND_TIMEOUT_MS,
 			'free Mem:/Swap: rows'
 		);
-		if (/can't open|RuntimeError|VfsError|not found/.test(freeProbe.text)) {
+		const freeFresh = freshText(freeProbe, freeMark);
+		if (/can't open|RuntimeError|VfsError|not found/.test(freeFresh)) {
 			throw new Error('free reported a failure: ' +
-				truncate(freeProbe.text.slice(-1500), 1500));
+				truncate(freeFresh.slice(-1500), 1500));
 		}
 		log('assertion: free printed Mem:/Swap: rows');
 
 		// ---- command 10: apk --version -------------------------------------
+		const apkVersionBefore = await probe(cdp);
+		const apkVersionMark = apkVersionBefore
+			? Number(apkVersionBefore.textLen) || 0 : 0;
 		await typeWithCdp(cdp, 'apk --version\r');
 		log('typed via CDP key events: "apk --version\\\\r"');
 		const apkVersionProbe = await waitFor(
 			cdp,
-			({ text }) => findGuestOutputLine(text, APK_VERSION).length > 0,
+			(value) => findGuestOutputLine(freshText(value, apkVersionMark),
+				APK_VERSION).length > 0,
 			COMMAND_TIMEOUT_MS,
 			'apk --version line ' + JSON.stringify(APK_VERSION)
 		);
-		if (/RuntimeError|VfsError|not found|can't execute/.test(apkVersionProbe.text)) {
+		const apkVersionFresh = freshText(apkVersionProbe, apkVersionMark);
+		if (/RuntimeError|VfsError|not found|can't execute/.test(apkVersionFresh)) {
 			throw new Error('apk --version reported a shell/trap failure: ' +
-				truncate(apkVersionProbe.text.slice(-1500), 1500));
+				truncate(apkVersionFresh.slice(-1500), 1500));
 		}
 		log('assertion: apk --version -> ' +
-			JSON.stringify(findGuestOutputLine(apkVersionProbe.text, APK_VERSION)
+			JSON.stringify(findGuestOutputLine(apkVersionFresh, APK_VERSION)
 				.slice(-1)[0].trim()));
 
 		// ---- command 11: apk add hello -------------------------------------
+		const apkAddBefore = await probe(cdp);
+		const apkAddMark = apkAddBefore ? Number(apkAddBefore.textLen) || 0 : 0;
 		await typeWithCdp(cdp, APK_ADD_COMMAND + '\r');
 		log('typed via CDP key events: ' + JSON.stringify(APK_ADD_COMMAND));
 		const apkAddProbe = await waitFor(
 			cdp,
-			({ text }) => linesOf(text).some((line) => APK_INSTALL_RE.test(line)),
+			(value) => linesOf(freshText(value, apkAddMark))
+				.some((line) => APK_INSTALL_RE.test(line)),
 			COMMAND_TIMEOUT_MS,
 			'apk add "Installing hello (1.0-r0)"'
 		);
-		if (!/OK:\s+\d+\s+MiB in 1 packages/.test(apkAddProbe.text)) {
+		const apkAddFresh = freshText(apkAddProbe, apkAddMark);
+		if (!/OK:\s+\d+\s+MiB in 1 packages/.test(apkAddFresh)) {
 			throw new Error('apk add did not print "OK: ... in 1 packages"; tail:\n' +
-				truncate(linesOf(apkAddProbe.text).slice(-25).join('\n'), 2500));
+				truncate(linesOf(apkAddFresh).slice(-25).join('\n'), 2500));
 		}
-		if (/RuntimeError|VfsError|unable to select|not found/.test(apkAddProbe.text)) {
+		if (/RuntimeError|VfsError|unable to select|not found/.test(apkAddFresh)) {
 			throw new Error('apk add reported a failure: ' +
-				truncate(apkAddProbe.text.slice(-1500), 1500));
+				truncate(apkAddFresh.slice(-1500), 1500));
 		}
 		log('assertion: apk add line ' + JSON.stringify(
-			linesOf(apkAddProbe.text).find((line) => APK_INSTALL_RE.test(line)).trim()) +
+			linesOf(apkAddFresh).find((line) => APK_INSTALL_RE.test(line)).trim()) +
 			' plus "OK: ... in 1 packages"');
 
 		// ---- command 12: hello (the unpacked wasm payload) -----------------
+		const helloBefore = await probe(cdp);
+		const helloMark = helloBefore ? Number(helloBefore.textLen) || 0 : 0;
 		await typeWithCdp(cdp, 'hello\r');
 		log('typed via CDP key events: "hello\\\\r"');
 		const helloProbe = await waitFor(
 			cdp,
-			({ text }) => findGuestOutputLine(text, HELLO_LINE).length > 0,
+			(value) => findGuestOutputLine(freshText(value, helloMark),
+				HELLO_LINE).length > 0,
 			COMMAND_TIMEOUT_MS,
 			'hello output ' + JSON.stringify(HELLO_LINE)
 		);
-		if (/not found|can't execute|RuntimeError|VfsError/.test(helloProbe.text)) {
+		const helloFresh = freshText(helloProbe, helloMark);
+		if (/not found|can't execute|RuntimeError|VfsError/.test(helloFresh)) {
 			throw new Error('hello reported a shell/trap failure: ' +
-				truncate(helloProbe.text.slice(-1500), 1500));
+				truncate(helloFresh.slice(-1500), 1500));
 		}
 		log('assertion: hello printed ' +
-			JSON.stringify(findGuestOutputLine(helloProbe.text, HELLO_LINE)
+			JSON.stringify(findGuestOutputLine(helloFresh, HELLO_LINE)
 				.slice(-1)[0].trim()));
 
 		// ---- command 13: apk info lists hello ------------------------------
+		const apkInfoBefore = await probe(cdp);
+		const apkInfoMark = apkInfoBefore ? Number(apkInfoBefore.textLen) || 0 : 0;
 		await typeWithCdp(cdp, 'apk info\r');
 		log('typed via CDP key events: "apk info\\\\r"');
 		const apkInfoProbe = await waitFor(
 			cdp,
-			({ text }) => findGuestOutputLine(text, 'hello').length > 0,
+			(value) => findGuestOutputLine(freshText(value, apkInfoMark),
+				'hello').length > 0,
 			COMMAND_TIMEOUT_MS,
 			'apk info output listing hello'
 		);
-		if (/RuntimeError|VfsError|not found|can't execute/.test(apkInfoProbe.text)) {
+		const apkInfoFresh = freshText(apkInfoProbe, apkInfoMark);
+		if (/RuntimeError|VfsError|not found|can't execute/.test(apkInfoFresh)) {
 			throw new Error('apk info reported a shell/trap failure: ' +
-				truncate(apkInfoProbe.text.slice(-1500), 1500));
+				truncate(apkInfoFresh.slice(-1500), 1500));
 		}
 		log('assertion: apk info listed hello');
 
 		// ---- command 14: apk del hello -------------------------------------
+		const apkDelBefore = await probe(cdp);
+		const apkDelMark = apkDelBefore ? Number(apkDelBefore.textLen) || 0 : 0;
 		await typeWithCdp(cdp, 'apk del hello\r');
 		log('typed via CDP key events: "apk del hello\\\\r"');
 		const apkDelProbe = await waitFor(
 			cdp,
-			({ text }) => linesOf(text).some((line) => APK_PURGE_RE.test(line)),
+			(value) => linesOf(freshText(value, apkDelMark))
+				.some((line) => APK_PURGE_RE.test(line)),
 			COMMAND_TIMEOUT_MS,
 			'apk del "Purging hello (1.0-r0)"'
 		);
-		if (!/OK:\s+\d+\s+MiB in 0 packages/.test(apkDelProbe.text)) {
+		const apkDelFresh = freshText(apkDelProbe, apkDelMark);
+		if (!/OK:\s+\d+\s+MiB in 0 packages/.test(apkDelFresh)) {
 			throw new Error('apk del did not print "OK: ... in 0 packages"; tail:\n' +
-				truncate(linesOf(apkDelProbe.text).slice(-25).join('\n'), 2500));
+				truncate(linesOf(apkDelFresh).slice(-25).join('\n'), 2500));
 		}
-		if (/RuntimeError|VfsError|not found|can't execute/.test(apkDelProbe.text)) {
+		if (/RuntimeError|VfsError|not found|can't execute/.test(apkDelFresh)) {
 			throw new Error('apk del reported a shell/trap failure: ' +
-				truncate(apkDelProbe.text.slice(-1500), 1500));
+				truncate(apkDelFresh.slice(-1500), 1500));
 		}
 		log('assertion: apk del line ' + JSON.stringify(
-			linesOf(apkDelProbe.text).find((line) => APK_PURGE_RE.test(line)).trim()) +
+			linesOf(apkDelFresh).find((line) => APK_PURGE_RE.test(line)).trim()) +
 			' plus "OK: ... in 0 packages"');
 
 		// ---- graceful EOF (no `exit` builtin) -------------------------------

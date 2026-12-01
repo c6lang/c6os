@@ -289,7 +289,9 @@ async function main() {
 				PATH: '/bin:/usr/bin',
 				HOME: '/home/user',
 				TERM: 'xterm-256color',
-				PS1: '/ # ',
+				// Guest-owned, cwd-aware prompt: ASH_EXPAND_PRMT re-expands
+				// ${PWD} each time ash prints PS1.  Never hardcode "/ # ".
+				PS1: '${PWD} # ',
 			},
 			hostExec: { enabled: false },
 		},
@@ -306,7 +308,7 @@ async function main() {
 				PATH: '/bin:/usr/bin',
 				HOME: '/home/user',
 				TERM: 'xterm-256color',
-				PS1: '/ # ',
+				PS1: '${PWD} # ',
 			},
 			// V1-V3 host process spawn is deliberately OFF: every applet must
 			// be the guest wasm module executed by the in-Worker host.

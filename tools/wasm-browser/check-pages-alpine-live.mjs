@@ -20,7 +20,8 @@
  *      COOP/COEP itself);
  *   3. the page starts the live alpine-worker.bundle.js as a DedicatedWorker,
  *      which downloads the real image and runs the real wasm ash; its BusyBox
- *      banner and "/ #" prompt arrive through the SAB output ring;
+ *      banner and cwd prompt "/home/user #" arrive through the SAB output
+ *      ring;
  *   4. `echo ALPINE-WASM-OK` typed through window.__ALPINE.type() is echoed on
  *      the page's terminal screen (screenText()/localEchoText()) while the
  *      guest transcript (termText()) still carries an independent, exact
@@ -29,8 +30,9 @@
  *      BusyBox applets, /usr/bin/apk, /repo/wasm and the "official x86_64
  *      packages are not usable" note, while termText() contains no "[help]"
  *      at all; `ls /bin` still returns busybox from the real guest;
- *   6. `ls /` lists the image roots, `cd /home` then `pwd` prints `/home`
- *      without a can't-cd/RuntimeError/trap line, and `ls /home` still works;
+ *   6. `ls /` lists the image roots, the initial prompt is `/home/user #`,
+ *      `cd /home` then `pwd` prints `/home` with prompt `/home #` and no
+ *      can't-cd/RuntimeError/trap line, and `ls /home` still works;
  *   7. the integrated apk lifecycle runs online: `apk --version`,
  *      `apk add --root / --allow-untrusted --repository /repo/wasm hello`
  *      prints "Installing hello (1.0-r0)", `hello` prints
@@ -64,10 +66,11 @@ import path from 'node:path';
 const CHROMIUM = process.env.CHROMIUM || '/usr/bin/chromium';
 const EXPECTED_ECHO = 'ALPINE-WASM-OK';
 const BANNER_RE = /BusyBox v\d+\.\d+\.\d+/;
-const PROMPT_RE = /\/ #/;
+const PROMPT_RE = /^(?:\/|~)[^\n]* #\s*$/m;
+const INITIAL_PROMPT = '/home/user #';
 const CDP_COMMAND_TIMEOUT_MS = 30000;
 const EXPECTED_APPLET_COUNT = 43;
-const EXPECTED_ASSET_VERSION = '6';
+const EXPECTED_ASSET_VERSION = '8';
 const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
 const APK_ADD_COMMAND =
   'apk add --root / --allow-untrusted --repository /repo/wasm hello';
@@ -619,17 +622,19 @@ function describeProbe(value) {
     ' swController=' + JSON.stringify(value.swController);
 }
 
+/*
+ * Guest output can start on the same line as the cwd-aware shell prompt:
+ * ash writes "/home/user # " without a newline and a command's first output
+ * byte follows it.  Strip a leading prompt before comparing, while still
+ * rejecting the echoed "echo <word>" command line.
+ */
+const PROMPT_PREFIX_RE = /^(?:(?:\/|~)[^\n]*? #\s*)+/;
+function stripPromptPrefix(line) {
+  return String(line).replace(PROMPT_PREFIX_RE, '').trim();
+}
+
 function findGuestOutputLine(text, expected) {
-  /*
-   * Guest output can start on the same line as the shell prompt: ash writes
-   * "/ # " without a newline and a command's first output byte follows it.
-   * Strip a leading prompt before comparing, while still rejecting the echoed
-   * "echo <word>" command line.
-   */
-  return linesOf(text).filter((line) => {
-    const value = line.replace(/^(?:.*?\/ #\s*)+/, '').trim();
-    return value === expected;
-  });
+  return linesOf(text).filter((line) => stripPromptPrefix(line) === expected);
 }
 
 function findLine(text, regex) {
@@ -642,13 +647,16 @@ function escapeRegExp(text) {
 
 /*
  * A command line rendered by the page's local line editor: the guest has
- * already written "/ # " and the page appends the typed bytes after it.
- * This only matches screenText(), never the guest transcript, unless a bug
- * makes the guest echo the command itself (which the echo assertions reject).
+ * already written a cwd prompt such as "/home/user # " and the page appends
+ * the typed bytes after it.  This only matches screenText(), never the guest
+ * transcript, unless a bug makes the guest echo the command itself (which the
+ * echo assertions reject).
  */
 function findPromptCommandLine(text, command) {
-  const pattern = new RegExp('/ #\\s*' + escapeRegExp(command) + '\\s*$');
-  return linesOf(text).filter((line) => pattern.test(line));
+  return linesOf(text).filter((line) => {
+    if (!PROMPT_PREFIX_RE.test(line)) return false;
+    return stripPromptPrefix(line) === command;
+  });
 }
 
 /*
@@ -1089,7 +1097,7 @@ async function main() {
         value.status.worker === true &&
         BANNER_RE.test(value.text) && PROMPT_RE.test(value.text),
       PROMPT_TIMEOUT_MS,
-      'real BusyBox banner and / # prompt'
+      'real BusyBox banner and cwd prompt'
     );
     const status = ready.status;
     const env = status.workerEnv || {};
@@ -1116,7 +1124,12 @@ async function main() {
     const bannerLine = findLine(ready.text, BANNER_RE).slice(-1)[0];
     log('guest banner: ' + JSON.stringify(String(bannerLine || '').trim()));
     const promptLine = findLine(ready.text, PROMPT_RE).slice(-1)[0];
-    log('guest prompt: ' + JSON.stringify(String(promptLine || '').trim()));
+    const promptText = String(promptLine || '').trim();
+    if (promptText !== INITIAL_PROMPT) {
+      throw new Error('initial guest prompt is ' + JSON.stringify(promptText) +
+        ', expected ' + JSON.stringify(INITIAL_PROMPT));
+    }
+    log('guest prompt: ' + JSON.stringify(promptText));
 
     const workerImage = status.image || {};
     const workerBusybox = workerImage.busybox || {};
@@ -1338,20 +1351,23 @@ async function main() {
     log('typed via CDP key events: "cd /home\\\\r"');
     // Type pwd only after ash has printed the prompt for cd, exactly like a
     // person would; otherwise the local echo can land before the prompt and
-    // the screen row is a bare "pwd" rather than "/ # pwd".  Looking for a
-    // prompt-only row *after* the "/ # cd /home" row avoids matching the
-    // prompt that was already pending before cd was typed.
+    // the screen row is a bare "pwd" rather than "/home # pwd".  The last
+    // non-empty row must now end in "/home #"; the guest may concatenate two
+    // prompt writes without a newline, so don't require the row to be exactly
+    // the prompt.
     await waitFor(
       cdp,
       (value) => {
         if (!value.hasAlpine || !value.status) return false;
         const rows = linesOf(value.screen || '');
-        const cdRow = rows.findIndex((line) => /\/ #\s*cd \/home\s*$/.test(line));
-        return cdRow >= 0 &&
-          rows.slice(cdRow + 1).some((line) => /\/ #\s*$/.test(line));
+        const cdRow = rows.findIndex((line) =>
+          stripPromptPrefix(line) === 'cd /home');
+        const after = rows.slice(cdRow + 1).filter((line) => line.trim());
+        return cdRow >= 0 && after.length > 0 &&
+          after[after.length - 1].trim().endsWith('/home #');
       },
       COMMAND_TIMEOUT_MS,
-      'ash prompt after cd /home'
+      'ash prompt /home # after cd /home'
     );
     await typeWithCdp(cdp, 'pwd\r');
     log('typed via CDP key events: "pwd\\\\r"');

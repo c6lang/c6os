@@ -32,7 +32,7 @@ import {
 	TTY_INDEX as I,
 	attachTtyViews,
 	createTtySab,
-} from './tty-layout.mjs?v=6';
+} from './tty-layout.mjs?v=8';
 
 (() => {
 	'use strict';
@@ -44,7 +44,7 @@ import {
 	 * index.html must load alpine-page.js?v=<this value>, and the page imports
 	 * tty-layout.mjs and starts the Worker with the same version.
 	 */
-	const ASSET_VERSION = '6';
+	const ASSET_VERSION = '8';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
@@ -52,6 +52,15 @@ import {
 	const MAX_LOCAL_ECHO = 64 * 1024;
 	const MAX_HISTORY = 200;
 	const SCREEN_LINES = 600;
+
+	/*
+	 * The guest owns PS1.  The Worker sets PS1='${PWD} # ' and ash re-expands
+	 * it with ASH_EXPAND_PRMT, so the prompt follows the real guest cwd:
+	 * "/home/user #", "/home #", "/ #".  Accept "~" too so a future HOME
+	 * abbreviation keeps working; never require the old hardcoded "/ #".
+	 */
+	const PROMPT_LINE_RE = /^(?:\/|~)[^\n]* #\s*$/;
+	const PROMPT_ANY_RE = /^(?:\/|~)[^\n]* #\s*$/m;
 
 	/* The 43 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
 	const APPLETS = [
@@ -342,7 +351,7 @@ import {
 				continue;
 			}
 			if (ch === '\x7f' || ch === '\b') {
-				eraseLastCodePoint();
+				eraseLastGrapheme();
 				continue;
 			}
 			if (ch === '\x03') {
@@ -405,6 +414,79 @@ import {
 		// else are deliberately ignored: the simple line buffer has no cursor.
 	}
 
+	// ---- display width / graphemes ------------------------------------------
+	// The terminal cursor moves by display cells, not UTF-16 code units.  A
+	// CJK ideograph, fullwidth form, Hangul syllable, kana or emoji occupies
+	// two cells; combining marks and ZWJ join their base and occupy zero
+	// additional cells.  Intl.Segmenter groups those sequences into graphemes
+	// (including emoji ZWJ families) so one Backspace removes one visible
+	// character, not one code point.
+	const ZERO_WIDTH_RE =
+		/^[\p{Mn}\p{Me}\u200B-\u200F\u2060\uFE00-\uFE0F\uFE20-\uFE2F\u{E0020}-\u{E007F}\u{1F3FB}-\u{1F3FF}]$/u;
+	const WIDE_RE =
+		/^(?:[\u1100-\u115F\u2329\u232A\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE19\uFE30-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6]|[\u{1F000}-\u{1FAFF}]|[\u{20000}-\u{3FFFD}]|\p{Emoji_Presentation})$/u;
+	const EMOJI_PRESENTATION_RE = /^\p{Emoji_Presentation}$/u;
+
+	function codePointWidth(codePoint) {
+		if (!Number.isFinite(codePoint) || codePoint <= 0) return 0;
+		if (codePoint < 0x20 || (codePoint >= 0x7f && codePoint <= 0x9f)) return 0;
+		const ch = String.fromCodePoint(codePoint);
+		if (ZERO_WIDTH_RE.test(ch)) return 0;
+		if (WIDE_RE.test(ch)) return 2;
+		return 1;
+	}
+
+	let graphemeSegmenter;
+	function graphemesOf(text) {
+		const value = String(text == null ? '' : text);
+		if (graphemeSegmenter === undefined) {
+			graphemeSegmenter = null;
+			try {
+				if (typeof Intl !== 'undefined' &&
+					typeof Intl.Segmenter === 'function') {
+					graphemeSegmenter = new Intl.Segmenter(undefined, {
+						granularity: 'grapheme',
+					});
+				}
+			} catch {
+				graphemeSegmenter = null;
+			}
+		}
+		if (graphemeSegmenter) {
+			return Array.from(graphemeSegmenter.segment(value),
+				(part) => part.segment);
+		}
+		return Array.from(value);
+	}
+
+	function graphemeWidth(grapheme) {
+		const codePoints = [];
+		for (const ch of String(grapheme)) codePoints.push(ch.codePointAt(0));
+		if (!codePoints.length) return 0;
+		const hasZwj = codePoints.includes(0x200d);
+		const hasEmojiPresentation = codePoints.includes(0xfe0f) ||
+			codePoints.some((codePoint) =>
+				EMOJI_PRESENTATION_RE.test(String.fromCodePoint(codePoint)));
+		// A ZWJ emoji sequence is one two-cell glyph.  A ZWJ sequence made only
+		// from ordinary letters (Indic shaping) keeps the ordinary width.
+		if (hasZwj && codePoints.some((codePoint) =>
+			codePointWidth(codePoint) === 2)) return 2;
+		if (hasEmojiPresentation) return 2;
+		let width = 0;
+		for (const codePoint of codePoints) {
+			width = Math.max(width, codePointWidth(codePoint));
+		}
+		return width;
+	}
+
+	function displayWidth(text) {
+		let width = 0;
+		for (const grapheme of graphemesOf(text)) {
+			width += graphemeWidth(grapheme);
+		}
+		return width;
+	}
+
 	function appendChar(ch) {
 		lineText += ch;
 		historyIndex = history.length;
@@ -412,20 +494,26 @@ import {
 		localWrite(ch);
 	}
 
-	function eraseLastCodePoint() {
+	function eraseCells(width) {
+		const cells = Math.max(0, Math.floor(Number(width) || 0));
+		if (!cells) return;
+		const back = '\b'.repeat(cells);
+		localWrite(back + ' '.repeat(cells) + back);
+	}
+
+	function eraseLastGrapheme() {
 		if (!lineText) return;
-		const chars = Array.from(lineText);
-		chars.pop();
-		lineText = chars.join('');
+		const graphemes = graphemesOf(lineText);
+		const removed = graphemes.pop();
+		lineText = graphemes.join('');
 		historyIndex = history.length;
 		historyDraft = '';
-		localWrite('\b \b');
+		if (removed) eraseCells(graphemeWidth(removed));
 	}
 
 	function redrawLine(next) {
-		const chars = Array.from(lineText);
-		for (let i = 0; i < chars.length; i++) localWrite('\b \b');
-		lineText = next;
+		eraseCells(displayWidth(lineText));
+		lineText = String(next == null ? '' : next);
 		if (lineText) localWrite(lineText);
 	}
 
@@ -523,7 +611,7 @@ import {
 			.replace(/\r\n?/g, '\n');
 		const rows = plain.split('\n').filter((row) => row.trim());
 		const last = rows.length ? rows[rows.length - 1].trim() : '';
-		return last === '/ #';
+		return PROMPT_LINE_RE.test(last);
 	}
 
 	function showHelp() {
@@ -672,7 +760,7 @@ import {
 					interactiveTail = (interactiveTail + text).slice(-4096);
 					if (promptRestored(interactiveTail)) leaveInteractive();
 				}
-				if (!status.promptSeen && /\/ #/.test(transcript)) {
+				if (!status.promptSeen && PROMPT_ANY_RE.test(transcript)) {
 					status.promptSeen = true;
 					note('shell prompt seen');
 					if (status.state === 'STARTING') setState('RUNNING');

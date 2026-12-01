@@ -109,7 +109,13 @@ WebAssembly。要真正得到“完整 Alpine 用户态”，只有两条路：
 
 - `build-image.sh` 生成完整镜像（43 applet + `/usr/bin/apk` + `/repo/wasm`）；
 - `build.mjs` 生成带 `apk`/`repo` 元数据的浏览器 `image.json`，`install-web.mjs`
-  同步到 `web/alpine/`，`ASSET_VERSION` 统一为 `6`；
+  同步到 `web/alpine/`，`ASSET_VERSION` 统一为 `8`；
+- Worker 的 `PS1='${PWD} # '` 配合 BusyBox `ASH_EXPAND_PRMT`，首屏
+  `/home/user #`，`cd /home`/`cd /tmp`/`cd /` 后分别为 `/home #`、`/tmp #`、
+  `/ #`；
+- 本地行编辑按 grapheme/显示宽度工作：`中文测试` 可整体显示，4 次
+  Backspace 删除 4 个宽字符且不残留半格，`中文` + Enter 后真实 guest
+  报 not-found 但 shell 保持可用；
 - 本地/静态检查：`check-image.mjs`、`check-browser-tty.mjs`、
   `check-pages-alpine.mjs` 均 PASS；Ctrl+C 现在是前台 guest 的真实 SIGINT
   （`cat` 被终止、`$?=130`、ps 无残留；空提示符上不杀 shell），不再是喂给
