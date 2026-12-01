@@ -1,0 +1,3 @@
+I (558) wifi:connected with weforpay.com, aid = 1, channel 6, 40U, bssid = dc:d8:7c:5a:7a:46
+I (10528) https: HTTP status=200 content_length=136506 BODY(600): <html>
+I (10538) samp: samples=17772 ev_ok=1

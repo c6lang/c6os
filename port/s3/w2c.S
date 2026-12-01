@@ -258,6 +258,19 @@
     s32i    a5, a1, 76
     s32i    a6, a1, 80
     s32i    a7, a1, 84
+    /* §§1972 ★★★★ **`call8` 前必须 `a9 = a1`（两个理由都成立）：**
+     *  1) 本仓库 §896 已定的 windowed call8 约定：callee 的 a1 取自
+     *     caller 的 a9；
+     *  2) `_win_ovf8` 的第一句是 `bltui a9, 0x100, 2f` —— **a9 太小就
+     *     直接跳过 spill**。而上面 `l32i a9, a8, 0` 恰好把 a9 变成了
+     *     `g_s3_win_spill_en`（0/1）⇒ spill 期间一旦发生窗口溢出，
+     *     最老的窗口不会被存栈，`retw` 欠载回填就只能读到垃圾。
+     *
+     * 注意：本轮把这条补上之后，真板崩溃点**没有变化**（仍是
+     * RTC 0x500018c0: a1=0xffffff60、epc1=s3_w2c_current_task+3），
+     * 说明 a1=0 的源头在更早的一次溢出/回填上（见本轮报告的
+     * [caller_sp-16..-4] 全 0 证据）。这条仍是确定性错误，应保留。 */
+    mov     a9, a1
     call8   s3_win_spill
     l32i    a2, a1, 64
     l32i    a3, a1, 68
@@ -341,6 +354,35 @@
     s32i    a9,  a1, 44
     s32i    a10, a1, 48
     s32i    a11, a1, 52
+    /* ★★★★★ §2400：**补帧链**，和 `WIN_CHAIN_FIX`（ctx.S:52）、手写壳
+     * `osi_queue_recv`（本文件 618..628/740..746）逐句同构。
+     *
+     * `entry` **不写** `[sp-12]`（本轮 gdb 实测：在 `osi_semphr_take+3`、
+     * 即 `entry a1,32` 之后读 `[a1-16..-4]`，得到的是
+     * `{3fcd691c, 00000000, 3fcc753c, 00000001}` —— 原始栈内容，不是
+     * a0..a3），而 IDF 的 `_win_unf8` 在 `retw` 触发窗口欠载时拿 a9 当
+     * "本帧 sp"去读槽位：`l32e a0,a9,-16` / `l32e a1,a9,-12`。
+     * 普通 `W2C` 壳此前既没写 `[sp-12]`、`retw` 前也没把 a9 置成本帧 sp，
+     * 于是欠载只能从别处（未写过的栈字）取值。
+     *
+     * 本轮真板实测（`_win_unf8` 上带条件的 hbreak，第一次命中）：
+     *     a9 = 3fcbfbe0  [a9-16] = 3fcd691c  [a9-12] = 00000000
+     *     ps = 00060e10  windowbase = 12     windowstart = 4000
+     * 即"窗口 12 从未被溢出处理体写过，却被判为 dead"，欠载把 **a1 填成 0**；
+     * 随后下一次 `callx8 s3_w2c_current_task` 的被调者 `entry a1,160` 得到
+     * `0xffffff60`，在 +3 的 `s32i` 上 StoreProhibited（RTC 0x500018c0：
+     * a1=ffffff60 / a0=8037be9d / epc1=s3_w2c_current_task+3）。
+     *
+     * 注意：本处修好的是**壳自己的槽位**；上面那次坏欠载落在库帧
+     * （osi_semphr_take）的槽位上，属于 WINDOWSTART 恢复策略的缺口
+     * （见本轮报告 REMAINING），单靠本条不足以越过 `[task] 建后`。
+     * 但帧链是 windowed ABI 的硬性要求，保留。 */
+    movi    a8, 160
+    add     a8, a8, a1           /* a8 = 调用者 sp = 本帧顶 */
+    addi    a9, a1, -12
+    s32i    a8, a9, 0            /* [sp-12] = 调用者 sp（帧链）*/
+    addi    a9, a1, -16
+    s32i    a0, a9, 0            /* [sp-16] = 本壳返回地址（欠载槽）*/
     /* §390：**a4..a7 也必须存**（= 调用者的 a12..a15，windowed 的 callee-saved）。
      * 到这一步为止壳还一条指令没执行过（上面的 4 条只写内存），所以 a4..a7
      * 仍是调用者的原值。存到 96..108（避开 WIN_SPILL 用的 64..84）。 */
@@ -426,6 +468,15 @@
     addi    a1, a1, -128
     addi    a1, a1, -128
     addi    a1, a1, -128          /* 共 -512 */
+    /* ★★★★★ §NEW：`a9 = a1`（本壳当前 sp），理由同 §955 第 2 处。
+     *
+     * `callx0` 本身不用 a9，但被调的那条 call0 链里只要有一次 `call8`/`callx8`
+     * （本路径是 `s3_tick_consume` → `s3_win_call_timer_dispatch` → `callx8
+     * s3_ets_timer_dispatch`），被调者拿到的 `a1` 就取自**这一格 a9**。
+     * 不设它，它会是 `s3_win_spill` 留下的残值，windowed 被调者的 `entry`
+     * 帧就可能开进上游 W2C 壳自己的帧里，把壳保存的 callee-saved
+     * （`a14` = 调用者的 a6）写坏。 */
+    mov     a9, a1
     l32r    a8, 9b
     callx0  a8
     movi    a9, 512               /* 回退 -512（addi 立即数上限 127） */
@@ -448,6 +499,21 @@
     l32i    a5,  a1, 100
     l32i    a6,  a1, 104
     l32i    a7,  a1, 108
+    /* ★★★★★ §2400：`retw` 之前的最后一道保险，与手写壳 osi_queue_recv
+     * （§1011，本文件 740..746）逐句同构：
+     *   [sp-16] = 带 CALLINC 标签的返回地址
+     *   [sp-12] = 调用者 sp
+     *   a9      = 本帧 sp
+     * 这样 `retw` 若触发 WindowUnderflow，`_win_unf8` 从本壳自己的槽位
+     * 填回正确的 a0/a1，而不是从别处（本轮实测的坏欠载读到的正是
+     * [a9-12] = 0，把 a1 填成 0）。 */
+    movi    a10, 160
+    add     a10, a10, a1          /* a10 = 调用者 sp */
+    addi    a8, a1, -16
+    s32i    a0, a8, 0             /* [sp-16] = a0 */
+    s32i    a10, a8, 4            /* [sp-12] = 调用者 sp */
+    memw
+    or      a9, a1, a1            /* a9 = 本帧 sp（欠载处理器用）*/
     retw
 #endif
     .endm
@@ -561,6 +627,25 @@ s3_w2c_sp_probe:
     W2C s3_w2c_tick_hz,        os_tick_hz
     W2C s3_w2c_current_task,   os_task_current_slot
     W2C s3_w2c_slot_of_id,     os_task_slot_of_id
+
+/* ---- §跨 ABI 审计补的壳（2025）---------------------------------------------
+ * 审计发现 wifi_glue.c / idf_shim.c 里还有一批"windowed 单元直调 call0 内核
+ * 符号"的点（真板第一条就死在 s3_task_postdiag → os_task_probe：call0 的
+ * `ret` 不轮转窗口/CALLINC，返回地址上的窗口标签被当成代码地址 ⇒
+ * InstrFetchProhibited @0x8037d1b5）。这些目标全部有现成的 W2C 壳模式，
+ * 这里按同一机制补齐，**不引入新机制**。 */
+    W2C s3_w2c_task_total,     os_task_total
+    W2C s3_w2c_sched_tick,     os_sched_tick
+    W2C s3_w2c_task_yield_force, os_task_yield_force
+    W2C s3_w2c_tick_advance,   os_tick_advance
+    W2C s3_w2c_port_in_isr,    port_in_isr
+    W2C s3_w2c_port_task_yield, port_task_yield
+    W2C s3_w2c_task_count,     os_task_count
+    W2C s3_w2c_task_set_prio,  os_task_set_prio
+    W2C s3_w2c_tick_consume,   s3_tick_consume
+    W2C s3_w2c_ccount_now,     s3_ccount_now
+    W2C s3_w2c_port_putc,      port_putc
+    W2C s3_w2c_beacon,         s3_beacon
 
 
 /* 在 osi_queue_recv 入口处记录 **库** 的返回地址（windowed 的 call8 值），

@@ -64,7 +64,7 @@
 /* §304：把当前所有祖先窗口整圈 spill 到各自栈帧（同 w2c.S 的 WIN_SPILL）。
  * 任务切换前必须先做：否则被切走任务的寄存器还压在物理窗口里，
  * 等它被调度回来时物理寄存器已经是别的任务的内容了。 */
-    .macro  S3_SPILL_ALL
+    .macro  S3_SPILL_ALL enable=1
     rsr     a8, ps
     extui   a10, a8, 4, 1
     bnez    a10, 55f
@@ -72,6 +72,11 @@
     rsr     a10, epc1
     s32i    a10, a4, 16
     s32i    a8, a4, 20          /* §945: 保存原始 a8（库指针），宏末尾恢复 */
+    /* 本轮：a12/a13 也是 scratch（显式落盘用它们当掩码/计数），
+     * s3_spill_windows 是 windowed 函数壳，a12/a13 是 callee-saved ⇒
+     * 必须保存/恢复，否则调用者的库指针被冲掉。 */
+    s32i    a12, a4, 24
+    s32i    a13, a4, 28
     movi    a10, -32
     and     a10, a10, a8
     movi    a11, 1
@@ -80,6 +85,104 @@
     or      a10, a10, a11
     wsr     a10, ps
     rsync
+    /* ★★★★★ 本轮任务 ①：**归一化前显式落盘每个活祖先窗口**。
+     *
+     * 背景（本轮铁证）：手工 rotw 触发硬件溢出落盘时，落点由那一级窗口
+     * 自己的 a9(call8)/a13(call12) 决定；call0 帧里 a9/a13 不是 callee sp，
+     * 而且 `_win_ovf8` 的 call0 版还有 `bltui a9,0x100` 守卫会**整段跳过**
+     * 写入。可 WINDOWSTART 的该位照样被硬件清成 dead ⇒ 之后的 `retw`
+     * 走进 `_win_unf8`，按 dead 去 `l32e a1,a9,-12` 一个从没写过的槽位
+     * ⇒ a1=0 ⇒ 伪 WindowUnderflow。真板现场：a9=0x3fcbfbe0、[a9-12]=0。
+     *
+     * 不变式：**只有槽位有背书的窗口才能标 dead**。所以这里在 rotw 链
+     * 之前，把 WB 以下 15 个位置逐个转过去，凡是 WS 位为 live 的窗口，
+     * 就按 call0 版 `_win_ovf8/_win_unf8` 的布局把它的 a0..a7 写进：
+     *     [a9-16..-4] = a0,a1,a2,a3
+     *     [a9-32..-20] = a4,a5,a6,a7
+     * 这里 a9 就是该窗口自己的 a9 —— 与欠载处理体将来读的基址是同一个
+     * 物理寄存器，所以地址天然同构；对 call12 窗口，欠载走 `_win_unf12`
+     * 的 a13 布局，同理按下标 a13 再写一份。
+     *
+     * 纪律：`rotw` 不会触发窗口异常（只有写寄存器才会）；进到祖先窗口后
+     * **绝不能写任何寄存器**（a0..a15 全都在该窗口活着），只允许
+     * 立即数比较 + 分支 + 内存 store。掩码/计数全部留在“自己的窗口”里，
+     * 每次 `rotw 1` 回来再做 `srli a13` / `addi a12`。
+     * `bbsi a13,0` 用的 a13 是本站存值：bit0 = 位置 (WB - i) 是否 live。 */
+    .if \enable
+    rsr     a12, windowbase
+    rsr     a13, windowstart
+    ssl     a12
+    slli    a12, a13, 16        /* 高 16 位复制一份：右移后环上的位不会丢 */
+    or      a13, a13, a12
+    srl     a13, a13            /* bit0 = 当前窗口这一位 */
+    srli    a13, a13, 1         /* bit0 = WB-1 这一位 */
+    movi    a12, 15
+56:
+    bbci    a13, 0, 59f         /* 该位置不 live ⇒ 只转过去再转回来 */
+    /* 该位置 p live。用 p **上方**还有哪些 live 位判断它是哪种调用帧：
+     *   bit2 = (p+2) live          ⇒ p 用 call8 调到 p+2  ⇒ 槽位基址 a9
+     *   bit2=0 且 bit3 = (p+3) live ⇒ call12 调到 p+3     ⇒ 槽位基址 a13
+     *   bit2=0 且 bit3=0 且 bit1 = (p+1) live ⇒ call4    ⇒ 槽位基址 a5
+     * 三者都不是（孤儿位/陈旧位）⇒ 本轮保守跳过（见报告 REMAINING）。
+     *
+     * ★不能把 a9 和 a13 两份都写：call8 窗口的 a13 只是它 a8..a15 里
+     * 一个活寄存器（往往正好是个 DRAM 指针），拿它当基址写 12 个字就是
+     * 踩别人的 .data/.bss。必须只选一个基址。 */
+    bbsi    a13, 2, 61f
+    bbsi    a13, 3, 62f
+    bbsi    a13, 1, 63f
+    j       59f
+61: /* ---- call8 调用帧：_win_unf8 的 a9 布局 ---- */
+    rotw    -1
+    bltui   a9, 0x100, 58f      /* 与 `_win_ovf8` 的守卫同构 */
+    bbsi    a9, 0, 58f          /* 必须 4 字节对齐 */
+    bbsi    a9, 1, 58f
+    s32e    a0, a9, -16
+    s32e    a1, a9, -12
+    s32e    a2, a9,  -8
+    s32e    a3, a9,  -4
+    s32e    a4, a9, -32
+    s32e    a5, a9, -28
+    s32e    a6, a9, -24
+    s32e    a7, a9, -20
+    j       58f
+62: /* ---- call12 调用帧：_win_unf12 的 a13 布局 ---- */
+    rotw    -1
+    bltui   a13, 0x100, 58f
+    bbsi    a13, 0, 58f
+    bbsi    a13, 1, 58f
+    s32e    a0,  a13, -16
+    s32e    a1,  a13, -12
+    s32e    a2,  a13,  -8
+    s32e    a3,  a13,  -4
+    s32e    a4,  a13, -48
+    s32e    a5,  a13, -44
+    s32e    a6,  a13, -40
+    s32e    a7,  a13, -36
+    s32e    a8,  a13, -32
+    s32e    a9,  a13, -28
+    s32e    a10, a13, -24
+    s32e    a11, a13, -20
+    j       58f
+63: /* ---- call4 调用帧：_win_unf4 的 a5 布局（只 a0..a3）---- */
+    rotw    -1
+    bltui   a5, 0x100, 58f
+    bbsi    a5, 0, 58f
+    bbsi    a5, 1, 58f
+    s32e    a0, a5, -16
+    s32e    a1, a5, -12
+    s32e    a2, a5,  -8
+    s32e    a3, a5,  -4
+    j       58f
+59:
+    rotw    -1
+58:
+    rotw    1
+    srli    a13, a13, 1
+    addi    a12, a12, -1
+    bnez    a12, 56b
+    .endif
+    l32r    a4, .Lwscratch
     and     a12, a12, a12
     rotw    3
     and     a12, a12, a12
@@ -92,18 +195,55 @@
     rotw    4
     wsr     a8, ps
     rsync
-    /* normalize WS to single bit */
+    /* ★★★★★ 本轮（伪 WindowUnderflow）**根因修法**：这里原来写的是
+     *     WS = 1<<WINDOWBASE          （"只留当前窗口 live"）
+     * 这是**凭空捏造**的窗口状态：手工 `rotw` 整圈能触发溢出，但它只在
+     * "目标窗口确实 live" 时才落盘，而且落点由每一级窗口自己的 a9/a13
+     * 决定；本仓的核是 call0，祖先帧里有大量 a9/a13 不是"callee sp"，
+     * 于是**不是每个祖先窗口都被真的写进自己的槽位**。
+     * 一旦把它们的 WS 位清掉，库函数下一次 `retw` 就按 dead 去 fill
+     * 没写过的槽位 ⇒ `a1 = 0` ⇒ 伪 WindowUnderflow（真板：`_win_unf8`
+     * 的 `[a9-12]=0`、`WS=0x4000`、`WB=12`，宿主 osi_semphr_take）。
+     *
+     * 不变式：**只有真的 spill 过（溢出处理体写过槽位）的窗口才能标 dead**。
+     * 所以这里不再改写 WS 的祖先位，只把"当前窗口"这一位置上
+     *（硬件硬不变式 `(WS>>WB)&1==1`），其余交给硬件的溢出/欠载记账。
+     * IDF 的 `SPILL_ALL_WINDOWS` 本身也**不碰** WINDOWSTART，正是这个理由。 */
     rsr     a10, windowbase
-    movi    a11, 1
+    rsr     a11, windowstart
+    movi    a12, 1
     ssl     a10
-    sll     a11, a11
+    sll     a12, a12
+    or      a11, a11, a12
     wsr     a11, windowstart
     isync
     l32i    a10, a4, 16
     wsr     a10, epc1
+    l32i    a12, a4, 24          /* 与上面 s32i a12/a13,24/28 配对 */
+    l32i    a13, a4, 28
     l32i    a8, a4, 20          /* §945: 恢复 a8 —— 否则库指针被 PS 冲掉 */
 55:
     .endm
+
+/* §2301 ★★★★★ **供中断抢占路径调用的整圈窗口 spill。**
+ *
+ * §235 关掉定时器抢占的理由是"Xtensa 只有 4 个窗口，在中断里直接切走会让
+ * 另一个任务轮转窗口文件，回来时祖先窗口已被覆盖，retw 用错 a0"。
+ * 而第 114 轮（§2237）已经把 S3_SPILL_ALL 这个"整圈 spill"修好并稳定启用，
+ * 只是它当时只用在了**显式切换**（port_task_switch）里 ——
+ * 定时器中断走的是另一条路（irq.c 的 s3_timer_irq → os_sched_preempt_ctx），
+ * 那里从来没 spill 过。
+ *
+ * 这里把同一个宏包成一个普通函数，让 C 侧可以在切换前调一次。
+ * `entry` 会轮转窗口，所以被调者看到的 a4/a10/a11/a12 是自己的，
+ * 宏把它们 clobber 掉不影响调用者（调用者的寄存器在上一圈窗口里）。 */
+    .global s3_spill_windows
+    .type   s3_spill_windows, @function
+    .align  4
+s3_spill_windows:
+    entry   a1, 16
+    S3_SPILL_ALL 0
+    retw.n
 
 /* 把当前帧（a1 指向）恢复：EPC/PS + a0/a2..a15，然后 rfe。 */
     .macro  RESTORE_FRAME
@@ -262,6 +402,24 @@
      * 比整机卡死好得多，而且坏值被记下来可以直接看出是哪个帧坏了。 */
     movi    a6, 16
     bgeu    a5, a6, 43f             /* WINDOWBASE >= 16 ⇒ 非法 */
+    /* §2412 ★★★★★★ **补上注释里声明了、但代码里从来没写的"4 的倍数"校验。**
+     *
+     * 上面 §470 的注释白纸黑字写着"还必须校验 WINDOWBASE 是 4 的倍数"，
+     * 并记录了 §468 的实测：`windowbase = 0xa (=10)` 非 4 倍数，
+     * 而 §464 只查了 `< 16`，10 能通过 ⇒ 照样崩。
+     * **但那段校验从来没被真正写进来** —— 这里只有 `< 16` 一条。
+     *
+     * 本轮真板又抓到同族的一例（PM 绕过实验触发的崩溃现场，读自
+     * `0x50000100`）：
+     *   exccause = 29 (StoreProhibited)   excvaddr = 0x90119ac0
+     *   windowbase = 9   ← 非 4 倍数，且 < 16 ⇒ 被当前代码放行
+     *   windowstart = 0xaaaa
+     * 写这种值进去，`wsr windowbase` 自身就会进异常，后续任何
+     * `entry`/`retw` 都会算出野指针（0x90119ac0 就是这么来的）。
+     *
+     * 两次实测都是"非 4 倍数、但 < 16"，所以这条校验必须补。 */
+    extui   a6, a5, 0, 2
+    bnez    a6, 43f                 /* WINDOWBASE 非 4 倍数 ⇒ 非法 */
     /* §470 ★★ 还必须校验"WINDOWBASE 是 4 的倍数"。
      * Xtensa 硬不变式：windowbase 必须 4 对齐 —— 它同时也是 WINDOWSTART
      * 的右移量，要求 `(WINDOWSTART >> WINDOWBASE) & 1 == 1`。
@@ -307,7 +465,25 @@
     or      a7, a7, a6
     wsr     a7, ps
     rsync
-#ifdef S3_SPILL_SHELL
+    /* ★★★★★ 本轮（伪 WindowUnderflow）**根因修法**：
+     * 这一行原来被 `#ifdef S3_SPILL_SHELL` 切成"单比特"版（`WS = 1<<WB`），
+     * 而 `S3_SPILL_SHELL` **在最终构建里是定义的**（Makefile 的 S3_CDEFS），
+     * 于是 §910 已经证明有害的那条路径一直在跑，§910 的修法（写回帧里的
+     * 完整 WS）反而成了死代码。
+     *
+     * 后果正是本轮真板抓到的现场：`RESTORE_FRAME` 恢复一个被切走的任务时，
+     * 把 `WS` 写成 `1<<14`、`WB=14`，**凭空宣布所有祖先窗口 dead**；可这些
+     * 窗口的 a0/a1 槽位从没被溢出处理体写过（`_win_unf8` 读到的
+     * `[a9-12] = 0`，宿主 `osi_semphr_take` 的帧）。库函数第一次 `retw`
+     * 按 dead 去 fill 未写过的槽位 ⇒ `a1 = 0` ⇒ `entry a1,160` 得
+     * `0xffffff60` ⇒ `s32i` StoreProhibited（RTC 0x500018c0）。
+     *
+     * 不变的守则：**只有真的 spill 过（溢出处理体写过槽位）的窗口才能标 dead**。
+     * 帧里存的 WS 就是"该任务被切走那一刻硬件上真实生效的位型"—— 它是唯一
+     * 有资格被写回去的东西；`1<<WB` 是凭空捏造的状态。§910 已经用同一条
+     * 证据（单比特 ⇒ `_win_unf8` 拿 a1=0 当 sp）得出过同一结论，
+     * 这里把开关条件补对，让 §910 的代码真正参与编译。 */
+#if defined(S3_SPILL_SHELL) && defined(S3_WS_SINGLE_BIT)
     movi    a6, 1
     ssl     a5
     sll     a6, a6
@@ -338,6 +514,14 @@
      * 真活窗口，于是 `retw` 的欠载判断全乱，`a1` 被恢复成 0。
      *
      * 改回直接赋值，让 WS 精确等于"该任务被切走那一刻"的集合。 */
+    /* 本轮补：写之前先把"当前窗口"这一位置上。硬件硬不变式是
+     * `(WS >> WB) & 1 == 1`（见上面 §470 的校验）；帧里的 WS 是切走那一刻的
+     * 快照，若它与帧里的 WB 不再配套（中途 WB 被 call8 搬走而 WS 没跟着更新），
+     * 补这一位远好过让 `wsr windowbase` 落进非法组合。 */
+    movi    a6, 1
+    ssl     a5
+    sll     a6, a6
+    or      a3, a3, a6
     wsr     a3, windowstart
 #endif
     isync
@@ -1024,6 +1208,52 @@ port_task_yield_c0:
     addi    a10, a1, 128
     WIN_CHAIN_FIX a10, a8
 #endif
+#ifdef __XTENSA_CALL0_ABI__
+    /* ★★★★★ 本轮任务 ②：call0 内核下 `port_task_yield` 也要整圈 spill。
+     *
+     * 原来这段只在本文件末尾的 windowed 壳
+     * （`#ifndef __XTENSA_CALL0_ABI__`）里，call0 构建被整段编掉 ——
+     * 也就是**每次 yield 都不 spill**：祖先窗口的寄存器跟着任务一起被
+     * 换走，恢复后只能靠 WINDOWSTART 里那些陈旧/凭空位型去猜，正是
+     * 伪 WindowUnderflow 的温床。
+     *
+     * 按 IDF `_xt_context_save` 的做法：先把 sp **上移 32B** 再
+     * SPILL_ALL_WINDOWS，让本窗口的 a4..a7 溢出组离开帧顶
+     * `[a1+96..108]`（§939 的 a0..a7 + magic 区），spill 完再挪回来。
+     * 此刻 a0..a7 已存进帧（偏移 80..104），spill 也毁不掉它们；
+     * 宏只动 a4/a8/a10/a11/a12/a13，它们都在帧里（偏移 12/28/36/40/
+     * 44/48）存过，后面 RESTORE_FRAME 会重新装回。 */
+    addi    a1, a1, 32
+    S3_SPILL_ALL
+    addi    a1, a1, -32
+#endif
+    /* ★★★★★ 本轮（`[task] 建后` 后彻底停住）**根因修法**：
+     * `S3_SPILL_ALL` 的 scratch 里正好包含 **a4 和 a11** ——
+     * 宏开头 `l32r a4,.Lwscratch`、结尾 `rsr a11,windowstart`。
+     * 原来这两个值在 spill **之前**算好（a4 = g_s3_cur[core]、
+     * a11 = 核下标），spill **之后**才用，于是：
+     *   1. `s32i a1,a4,64` 把本任务的 sp 写进了 `g_win_scratch+64`，
+     *      **没写回自己的 ctx**；
+     *   2. `mull a5,a11,a6` 拿 WINDOWSTART 当核号 ⇒ 索引进 g_sched 的
+     *      野下标，`l32i a1,a3,64` 读出 0，紧接着的 `l32i a7,a1,60`
+     *      访问地址 0x3c 触发异常 ⇒ `_vec_level1` 的坏 sp 闸门 `j .` 自旋。
+     * 真板现场（GDB halt，RTC 0x500018c0）：pc=0x4037a2e5、sp=0、
+     * a0=os_task_block_wait+…、epc1=0x40379a4a（正是 `l32i a7,a1,60`），
+     * 串口只打出一个 'b' 后彻底停止 —— 与"首次 yield 就死"完全吻合。
+     * 修法：spill 之后重新算核号（放 a12，与 port_task_switch 一致）
+     * 和本核的 g_s3_cur[core]；a4 为 0 时跳过保存、直接回调度器。 */
+    rsr     a5, prid
+    l32r    a3, .Lprid_base
+    l32i    a6, a3, 0
+    movi    a12, 0
+    beq     a5, a6, 0f
+    movi    a12, 1
+0:
+    l32r    a4, .Lg_cur
+    slli    a5, a12, 2
+    add     a4, a4, a5
+    l32i    a4, a4, 0
+    beqz    a4, 9f
     /* §372：**帧自描述** —— 偏移 76 存"恢复这个帧之后 sp 应该是多少"。
      *
      * 原来 RESTORE_FRAME 结尾写死 `addi a1, a1, 80`，而 §361 把中断帧改成了
@@ -1127,9 +1357,10 @@ port_task_yield_c0:
      * 它**依赖 yield 切回调度器**。yield 若原地恢复自己，阻塞就退化成忙等：
      * 真板现象是串口刷出上百个 'b'（`task.c6:343` 每阻塞一次打一个）
      * 然后同一个任务重新进 `s3_win_wifi_main`。 */
+9:
     l32r    a3, .Lg_sched
     movi    a6, 76
-    mull    a5, a11, a6
+    mull    a5, a12, a6
     add     a3, a3, a5
     l32i    a1, a3, 64
     mov     a4, a3

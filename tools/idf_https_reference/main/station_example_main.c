@@ -20,6 +20,7 @@
 
 #include "lwip/err.h"
 #include "lwip/sys.h"
+#include "esp_rom_sys.h"
 
 /* The examples use WiFi configuration that you can set via project configuration menu
 
@@ -139,6 +140,9 @@ void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA) );
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config) );
     ESP_ERROR_CHECK(esp_wifi_start() );
+    /* 关省电（与 c6LOS 端口一致），必须在连接之前设置，
+     * 否则 MAC 会在 DTIM 间休眠，寄存器状态不可比。 */
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
     ESP_LOGI(TAG, "wifi_init_sta finished.");
 
@@ -168,6 +172,81 @@ void wifi_init_sta(void)
 /* c6os 目标验证：真板取 https://qq.com 页面数据 */
 static char g_body[768];
 static int g_body_len = 0;
+
+/* ===================================================================
+ * 寄存器全量差分插桩（与 c6LOS 端口对照用）
+ *
+ * 把 0x60033000..0x60033eff 这 1024 个字采两遍：
+ *   A) 已连上但还没开始抓取（空闲、且已关省电）
+ *   B) HTTPS 抓取进行中（真有收发活动）
+ * 只打印**两次不同**的字，从而直接找出"只在收发活动时变化"的寄存器，
+ * 再回 c6LOS 里检查它们 —— 比人工猜寄存器名高效得多。
+ * =================================================================== */
+#define WBASE 0x60033000u
+#define WN    1024
+static uint32_t g_widle[WN];
+static uint32_t g_wact[WN];
+static volatile int g_samp_enable = 0;
+static volatile uint32_t g_samp_n = 0;
+
+static void snap_all(uint32_t *dst)
+{
+    for (int i = 0; i < WN; i++) {
+        dst[i] = *(volatile uint32_t *)(WBASE + (uint32_t)i * 4u);
+    }
+}
+
+/* 记录 0x60033d00（TX 描述符地址寄存器）出现过的所有不同非零值。
+ * 目的：看 IDF 真正使用的 TX 描述符地址落在哪个内存区
+ * （内部 RAM 0x3f… / 外部 0xc0… / flash 0x40…），
+ * 再和 c6LOS 里那个恒定的 0xc06d0dd4 对比。 */
+#define DST_N 8
+static uint32_t g_dst[DST_N];
+static volatile int g_dst_n = 0;
+
+static void samp_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        if (g_samp_enable != 0) {
+            snap_all(g_wact);
+            g_samp_n++;
+            {
+                uint32_t v = *(volatile uint32_t *)0x60033d00u;
+                if (v != 0u) {
+                    int seen = 0;
+                    for (int k = 0; k < g_dst_n; k++) {
+                        if (g_dst[k] == v) { seen = 1; break; }
+                    }
+                    if (!seen && g_dst_n < DST_N) {
+                        g_dst[g_dst_n++] = v;
+                    }
+                }
+            }
+        }
+        vTaskDelay(1);   /* 必须真正让出 CPU，忙等会饿死 IDLE0 触发看门狗 */
+    }
+}
+
+static void samp_dump(void)
+{
+    int n = 0;
+    ESP_LOGI("samp", "WDIFF begin samples=%u", (unsigned)g_samp_n);
+    for (int i = 0; i < WN; i++) {
+        if (g_widle[i] != g_wact[i]) {
+            ESP_LOGI("samp", "WDIFF %08x idle=%08x act=%08x",
+                     (unsigned)(WBASE + (uint32_t)i * 4u),
+                     (unsigned)g_widle[i], (unsigned)g_wact[i]);
+            n++;
+        }
+    }
+    ESP_LOGI("samp", "WDIFF end n=%d", n);
+    for (int k = 0; k < g_dst_n; k++) {
+        ESP_LOGI("samp", "DST %08x", (unsigned)g_dst[k]);
+    }
+    ESP_LOGI("samp", "DST n=%d", g_dst_n);
+}
+
 static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 {
     if (evt->event_id == HTTP_EVENT_ON_DATA && g_body_len < 600) {
@@ -181,6 +260,10 @@ static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 }
 static void https_qq_task(void *arg)
 {
+    vTaskDelay(pdMS_TO_TICKS(200));
+    snap_all(g_widle);          /* A) 空闲常开态 */
+    ESP_LOGI("samp", "idle snap ok");
+    g_samp_enable = 1;          /* 之后由采样任务持续刷新 B) 活动态 */
     esp_http_client_config_t cfg = {
         .url = "https://qq.com/",
         .method = HTTP_METHOD_GET,
@@ -198,6 +281,7 @@ static void https_qq_task(void *arg)
                  (int)esp_http_client_get_content_length(c), g_body_len, g_body);
     else ESP_LOGE("https", "perform failed: %s", esp_err_to_name(e));
     esp_http_client_cleanup(c);
+    samp_dump();
     vTaskDelete(NULL);
 }
 
@@ -219,5 +303,9 @@ void app_main(void)
 
     ESP_LOGI(TAG, "ESP_WIFI_MODE_STA");
     wifi_init_sta();
+    /* 关掉省电（与 c6LOS 端口一致），否则 MAC 会在 DTIM 间休眠，
+     * 采到的寄存器状态与我们的"常开"状态不可比。 */
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    xTaskCreate(samp_task, "samp", 3072, NULL, 1, NULL);
     xTaskCreate(https_qq_task, "https_qq", 8192, NULL, 5, NULL);
 }

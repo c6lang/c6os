@@ -37586,3 +37586,10950 @@ RTC 取证（一次构建同时记两处）：
 2. PHY/射频（`S3_INJECT_IDF_CAL` 注入的校准数据是否有效，`rssi` 有读数
    说明前端活着，但收链路未必）；
 3. 库状态机停在 3（`esp_wifi_init_internal` 返回 0 之后仍是 3）。
+
+### §1753 `esf_buf_setup` 返回 257 的**真凶**：`+14` 计数器残留（已修复）
+
+真板 GDB + 反汇编（当次构建）把 EB 池这条路彻底查清：
+
+```
+esf_buf_alloc_dynamic(desc,size,idx)   0x4038341c
+    a5 = u16@desc+16          ; **容量**；为 0 ⇒ 直接 return NULL
+    a8 = u16@desc+14          ; **已分配数**
+    if (a8 >= a5)  ⇒ 计数+1 后 return NULL（不再 malloc）
+    else           ⇒ a8+1 写回 +14，然后 malloc(size+100+u8@desc+12)
+
+esf_buf_setup_static(idx,count,size)  0x4201e184
+    *(u16@desc+10) = count
+    loop count 次: if (alloc_dynamic == NULL) { log "alloc eb fail(%d)"; return 0x101 }
+                   esf_buf_recycle(eb)
+
+esf_buf_free_static(idx)              0x4201e1d8
+    *(u16@desc+14) = 0     ← **只有 setdown 走这里**
+```
+
+`esf_buf_recycle` **不会**减少 `+14`。库 init 链里已经跑过一次
+`esf_buf_setup`（部分成功，idx8 建到第 6 个就 NULL，因为 `+16=5`），
+于是 `+14` 留下 5；我们再调 `esf_buf_setup`（`s3_wifi_associate` 里那次）
+第一个分配就 `+14 >= +16` ⇒ 直接 0x101。**每次都会失败，与 menuconfig 无关。**
+
+证据（真板 `g_s3_diag[12..20]`，GDB 读 DRAM）：
+
+```
+idx1 : cap=32  type=1  +12=0x24
+idx8 : cap=5   type=8  +12=0
+idx9 : cap=0   type=9  +12=0x24
+idx10: cap=2   type=10 +12=0x24
+```
+
+修法（`s3_eb_reset_counts()`，flash，IRAM 零成本）：在每次
+`esf_buf_setup()` 之前把 idx 1..10 的 `u16@desc+14` 清零。
+真板结果：`[esfsetup] r=0`（此前永远是 257），随后 `[hw] on`/`[do] ok`/`[rx] ok`
+全部照常，库日志第一次打出完整的 11 行 `Init ... buffer num`。
+
+### §1754 ★ `idf_shim` 的日志环会把 RTC 0x50000400..0x5000071C 全部踩掉
+
+`idf_shim.c:78` `RTC_LOG_W(i) = *(u32*)(0x50000400 + 4*i)`，`i` 上限 200。
+它和本项目大量 RTC 诊断区（0x50000400/0x460/0x480/0x500/0x600/0x700）**完全重叠**。
+历史上所有"RTC 读到垃圾/被踩"的记录，元凶就是 PHY/库的 `phy_printf` 每次
+输出都在这里写 200 个字。以后新增 RTC 诊断请避开 0x400-0x71C。
+（本轮把 EB 诊断改到 `g_s3_diag[12..29]` 的 BSS 槽 —— GDB 直接读 DRAM，可靠。）
+
+### §1755 `[esfsetup] r=0` 之后**不能再调 `esf_buf_alloc(1,1)` 探针**
+
+池子建起来之后，那个探针会真的走 TX 分配路径，真板上正是它之后
+**再无任何打印**（挂死）。删掉探针后 `[hw]/[do]/[rx]` 全部正常。
+⇒ 探针只在"池子是空"的时候安全，属于自欺欺人，已删除。
+
+### §1756 `hal_mac_is_dma_enable()` 把 `wDev_ProcessFiq` 的 MAC 分支整个短路
+
+反汇编 `wDev_ProcessFiq`（0x420221cc，/tmp/dis-elf.txt 第 29552 行起）：
+
+```
+callx8 hal_mac_is_dma_enable      ; 读 0x60035128
+bnez   a10, .skip_mac            ; **非 0 ⇒ 不读 MAC 事件寄存器**
+call8  hal_mac_interrupt_get_event ; 0x60033c3c
+...
+```
+
+真板 `0x60035128 = 0x001fe000`（非 0）⇒ 库的 ISR **从来不读 MAC 事件**，
+所以 `ev=0` 是"库根本没看"，不是"没事件"。这个函数在 ROM 里
+（0x40005904 只是跳板），库用 `l32r+callx8` 直接跳 ⇒ **无法 wrap**（§1750）。
+
+于是 `s3_wifi_isr_poll()`（flash）里按同一张表自己分派（§1760）：
+`bit15→wdev_process_beacon_filter`、`0x401<<14→lmacProcessRxSucData`、
+`bit7→lmacPostTxComplete`、`bit19→lmacProcessAllTxTimeout`、
+`bit8→lmacProcessCollisions`，清事件写 0x60033c40。
+
+### §1757 MAC 中断线**真的没拉起来**（不是被 intenable 挡住）
+
+- `[setintr] src=2 num=0` → `src=0 num=0`（MAC/PWR 都映射到 CPU int 0，
+  S3 的 `ETS_WMAC_INUM = 0`，见 IDF `soc/esp32s3/include/soc/soc.h:213`）；
+- `[setisr] n=0 fn=4202216c(=wDev_ProcessFiq)`、`[ints_on] mask=1`；
+- 真板 `intenable = 0x41`（bit0 WiFi + bit6 定时器）⇒ **bit0 是开着的**；
+- 真板 `interrupt`(ipend) = `0x18000`（bit15/16），**bit0 恒 0**；
+- 同一时刻 `0x60033c3c = 0x01004020`（bit14 RX_SUCCESS 已置）。
+⇒ MAC 的事件位亮着，但中断输出脚是低的。`[10]`（ISR 里 `ipend&3` 次数）恒 0。
+
+### §1758 RX 描述符环是**建好了的**
+
+真板 dump（0x3fcc8e3c，`g_wifi_heap_mem+9568`）：
+
+```
+desc0: 0xc0108640 0x3fcc9edc 0x3fcc8e48
+desc1: 0xc0108640 0x3fcca53c 0x3fcc8e54
+...
+desc9: 0xc0100640 0x3fccd83c 0x00000000   ← next=0（环尾）
+wDevCtrl = {0x3fcc8e3c, 0x3fcc8ea8, 0x3fcc8e3c}
+0x60033084 = 0x80000000 (RX enable bit31)
+0x60033088 = 0x000c8e3c (= 0x3fcc8e3c & 0xFFFFF)
+0x6003308c = 0x000c8e3c 或 0（rxdscrnext，会变）
+0x60033090 = 0x010c8ea8  (bit24 = 环尾标记)
+```
+
+`mac_rxbuf_init`(0x42023c9c) 只写 `0x60033088 = wDevCtrl[0]`；
+**整个 ELF 里没有任何代码写 `0x6003308c`** ⇒ 那是硬件自己维护的。
+所以 `rxdscrnext=0` 表示 DMA 走到了环尾/停住，不是"没建环"。
+
+### §1759 目前的真实状态（下一次从这里继续）
+
+已通：PHY 校准、`esp_wifi_init_internal`、`[mode]/[mcpre]/[scan_start]`、
+**`[esfsetup] r=0`（EB 池建成）**、`[hw] on/[do] ok/[rx] ok`、
+`wifi_hw_start` 真跑（`g_ic+0x246` 被库改写成 2）、扫描循环 60 轮、
+信道 rfpll 1/6/11 真的在切（`[rfpll] #1..#10 ch=1/6/11`）、
+`esp_wifi_connect_internal` = 0、库 FSM 走到 "Haven't to connect ... now!"。
+
+未通（按因果排序）：
+1. **扫描期一帧都收不到**：`[swp] rx=0`、`num=0`、
+   poll 里 `g_s3_diag[24]`（MAC 事件次数）= 0、`[39]` 无关；
+   `0x60033c3c` 的 bit14 只在**整段流程结束之后**才出现一次。
+2. 库在扫描期**从不 arm osi 定时器**（`[tarm]` 一次都没有），
+   信道驻留靠硬件 TSF/TBTT 事件 —— 而 PWR 事件 `0x60035118` 恒 0
+   （`[swp] pwr=` 是栈垃圾，别信）。
+3. TX 完全静默（`[tx] tx=0`、`probe=0`），probe request 没发出去。
+
+最可疑的新线索：`hal_mac_is_dma_enable()` 非 0 是 **S3 上 MAC DMA 处于
+"large/dma 模式"** 的标志；在这种模式下 RX 完成可能走**另一套**
+（`lmacProcessRxSucData` 由 DMA 完成信号驱动），而那个信号源我们还没找到。
+在真板上值得继续查的寄存器：`0x60035128` 的哪一位、
+`0x60033c34/0x60033c38`（MAC int_ena/status）、`0x60033080`（0x1000000c）。
+另：可以拿 **IDF 自己的 wifi_sta 示例在同一块 S3 上跑**，用 GDB 采同一组
+寄存器做对照（这是最省时间的下一步）。
+
+### §1760 自派发泵的代码位置 + 本轮可复现的开关集
+
+`port/s3/wifi_glue.c`：
+
+- `s3_eb_reset_counts()`（**无条件调用**，flash）：清零 idx1..10 的 `u16@+14`。
+- `s3_wifi_isr_poll()`（flash，由 `s3_delay_advance` 每 10 tick 调一次）：
+  1. 调库装的 4 个 ISR（fn[0] = `wDev_ProcessFiq`）；
+  2. 若 `rxdscrnext(0x6003308c)==0` 且 base 非 0，写 `rxdscrnext=base`（重新武装）；
+  3. 读 `0x60033c3c` 自己分派 MAC 事件（`bit15`/`0x401<<14`/`bit7`/`bit19`/`bit8`），
+     写 `0x60033c40` 清事件；
+  4. 把 `intenable` bit0（WiFi）重新打开。
+  诊断槽：`g_s3_diag[21]=last rxdscrnext`、`[23]=武装次数`、`[24]=MAC 事件次数`、
+  `[25]=最近事件`、`[26]=最近 rxdscrnext`、`[27]=intenable`、`[29]=RX 分派次数`。
+- `s3_scan_iter()` 每轮调一次 `s3_wifi_isr_poll()`。
+- `s3_wifi_wait_connected()` 每轮调一次（`S3_PUMP_WAIT`）。
+
+真板可复现的构建开关（`tools/build-wifi.sh` 的 `EXTRA` 部分）：
+
+```
+-DS3_NO_SWITCH_GUARDS -DS3_PUMP_EVENTS -DS3_DRAIN_AFTER_START -DS3_HW_START_DIRECT
+-DS3_ADVANCE_NOYIELD -DS3_WIFI_ISR_POLL -DS3_PUMP_WAIT
+```
+
+（`-DS3_EB_DIAG` 可选：只在 flash 里 dump 一次 idx1/8/9/10 的
+cap/count/type/+12 到 `g_s3_diag[12..20]`，不改变控制流。）
+本轮验证到的最好状态：`[esfsetup] r=0` → `[hw] on` → `[do] ok` → `[rx] ok`
+→ 60 轮 `[scand]`（num 恒 0）→ `[wifi] connect=0` → 库打
+"Haven't to connect to a suitable AP now!"。745 行。
+
+### §1765 `0x60035128` 可写但无用（已回退）
+
+写 0 后读回 0（说明不是只读状态），`wDev_ProcessFiq` 从此会读 MAC 事件，
+但真板 `[24]`（MAC 事件次数）仍恒 0、`num` 仍 0 ⇒ 它不是收包链的闸门。
+已删除该写入，避免把 MAC DMA 状态改坏。
+
+### §1767 ★★★ 流程末尾**真的崩了**：CPU 停在 `_vec_default`
+
+`tools/dbg.sh` 在**运行中**（13s 时）attach，读到的是崩溃现场而不是扫描现场：
+
+```
+pc  = 0x4037a0c0  <_vec_default+68>      ; 停机循环
+ps  = 0x60225
+0x50000100: 0000bad0 00000000 00000048 4204ae9f
+         ↑ marker  ↑EXCCAUSE ↑EXCVADDR ↑EPC1
+0x50000110: 00060810 8203ca82 3fcc51e0 00000008 00000140
+         ↑PS      ↑a0(CALLINC=2→0x4203ca82) ↑a1  ↑WB   ↑WS
+```
+
+EPC1 = `0x4204ae9f` = **`wifi_station_stop()` 里的 `call8 wifi_event_post`**
+（反汇编 95380 行；同一函数上游还有 `wifi_disconnect_process`、
+`ic_set_vif`、`hal_disable_sta_tsf`、`clear_bss_queue`）。
+EXCCAUSE = **0**（IllegalInstruction），EXCVADDR = 0x48（像是残留值），
+a1 = 0x3fcc51e0（合法 DRAM 栈），WB=8、WS=0x140（窗口 8/10 有效）。
+
+⇒ 有两种解释，都值得下一步先排除：
+1. **取指失败**：`flash cache` 在某个 NVS/flash 写之后没恢复 ⇒ 执行 flash 代码
+   读回垃圾 ⇒ IllegalInstruction。可疑点：`nvs_enable=1`（§menuconfig +96），
+   日志末尾正好有 `clear blacklist`（NVS 写）和 `wifi_station_stop`。
+   低成本验证：把 `g_wifi_cfg_blob+96`（nvs_enable）改成 **0** 再跑。
+2. **窗口溢出**：EPC1 指向 `call8` 本身、EXCCAUSE 为 0 像是"窗口溢出向量落进
+   `_vec_default`"，此时 EXCCAUSE 是**上一次**异常的残留值。需要检查
+   `port/s3/irq.S` 的向量表是否覆盖 WindowOverflow4/8/12。
+
+注意这个崩溃发生在**整个连接流程结束之后**（日志在它之前已经很完整），
+所以它**不是**扫描期收不到帧的直接原因，但会让设备停在那里、
+后续任何"多等一会儿也许就收到了"的假设都不成立。
+
+### §1768 RX 过滤器是对的
+
+`hal_mac_rx_set_policy(policy,a3,a4,a5)`（0x4202435c）的寄存器基址：
+
+```
+policy 0 → 0x60033024    (STA)
+policy 1 → 0x6003302c
+policy 2 → 0x60033034    加/清 bit4/bit8（0x110）、bit16 ...
+```
+
+运行中真板读数：**`0x60033024 = 0x0001ffff`**（全部帧型使能）、
+`0x6003302c = 0`、`0x60033034 = 0`；MAC 事件使能 `0x60033c38 = 0x0500463c`
+（bit14/bit24 都在），事件 `0x60033c3c = 0x01004020`。
+⇒ **过滤器、事件使能、RX 使能（0x60033084 bit31）、描述符环全都正常**。
+唯一对不上的是：帧到了事件位才置起，而我们的轮询一次都没看到它。
+
+### §1769 ★★★★★ 之前的延迟**不是真实时间** ⇒ 射频从来没有时间收帧
+
+用带时间戳的串口抓取（`/tmp/ts.log`）证明：
+
+```
+0.687s  [esfsetup] r=0
+1.870s  [scand] i=50          ← 60 轮扫描"6 秒"在真机上只花了 1.2 秒
+2.133s  最后一行（然后 CPU 停在 _vec_default）
+```
+
+原因：`s3_delay_advance()` 只是 `s3_tick_consume()` 推进**虚拟**时间，立即返回；
+`os_sched_tick()` 也是纯软件 tick。**没有任何真实等待** ⇒ 射频的信标
+（102.4ms 一个）根本来不及到达，扫描当然 0 个 AP。
+
+修法（`S3_REAL_DWELL`，在 `s3_scan_iter` 里，flash）：用 `s3_ccount_now()`
+（irq.c 的 `rsr ccount`）在每轮驻留里**空转真实 60ms**，并且每 1ms 调一次
+`s3_wifi_isr_poll()`。注意 240MHz ⇒ **1ms = 240000 周期**（第一次写成 24000，
+小了 10 倍，实测整段流程仍只有 2.1s）。
+
+真实时间生效后的变化：
+- 整段流程从 2.1s 变成 **6.6s**（60 轮 × ~100ms，符合预期）；
+- `[tx]` 里的 `rssi=` 第一次出现 **-65**（此前恒 -84..-97）⇒ **PHY 确实收到了能量**；
+- 但 `[scand] num=0`、`ev=0`、`rx=0`、`g_s3_diag[24]`（MAC 事件次数）**仍然 0**。
+
+### §1770 崩溃与 NVS 无关（`S3_NVS_OFF` 实验）
+
+把 `g_wifi_cfg_blob+96`（nvs_enable）改成 0 再跑：
+- 流程同样能跑到 6.6s（所以真实等待是有效的）；
+- **崩溃现场一模一样**：EPC1 = `0x4204aee3`（还是 `wifi_station_stop` 里的
+  `call8`）、EXCCAUSE=0、a1/WB/WS 与之前完全相同。
+⇒ 不是 NVS/flash 写导致 cache 失效；是 `wifi_station_stop` 这条收尾路径
+本身在这个环境下必崩（下一步要么绕开它，要么按 §1767 的第二种解释查窗口溢出）。
+
+### §1771 MAC 侧"该开的都开了" —— 收包链最后只差 PHY 交付
+
+真板寄存器全景（崩溃后读，写操作在崩溃前已完成）：
+
+```
+0x60033d14 = 0x00000001     ← §610 的 320M 时钟修好后，hal_init 的 kick 握手
+                               **真的会被应答**（bit0=1）⇒ patch 已无必要
+0x60033c00 = 0x00000000     ← hal_enable_mac 已清掉 0xF0 的 disable 位
+0x60033c34 = 0x19a879e0     ← MAC int_ena（bit14 RX_SUCCESS 在）
+0x60033c38 = 0x0500463c     ← wdev int_ena（bit14/bit24 在）
+0x60033c3c = 0x01004020     ← 事件：bit14+bit24（只在整个流程跑完之后才出现）
+0x60033c5c = 0x000f8000     ← mac_rxbuf_init: 31<<15
+0x60033c60 = 0x00084000     ←                 33<<14
+0x60033c64 = 0x3fc00000     ←                 255<<22
+0x60033080 = 0x1000000c
+0x60033084 = 0x80000000     ← RX enable (bit31)
+0x60033088 = 0x000c8e3c     ← RX 描述符环基址（= wDevCtrl[0]&0xFFFFF）
+0x6003308c = 0x000c8e3c     ← rxdscrnext：**全程没动过**（DMA 一帧都没搬）
+0x60033024 = 0x0001ffff     ← policy0 全帧型放行
+0x60035128 = 0x001fe000     ← hal_mac_is_dma_enable() 非 0
+```
+
+结论：MAC 使能、中断使能、事件清除、RX 描述符环、过滤器、通道（rfpll
+1/6/11 = 2412/2437/2462 MHz）**全部正确**，但 **DMA 一次都没被硬件触发**。
+⇒ 帧没有从 PHY/MAC 前端交付到 DMA。剩下的可能：
+1. PHY 的 RX 前端没真正打开（校准数据/`phy_wifi_enable_set` 类调用缺失）；
+2. MAC 需要一个"开始接收"的门控（例如 `0x60033c0c` 这类会随时间变化的
+   定时器/看门狗寄存器所暗示的 TSF/TBTT 状态机没跑起来）；
+3. `hal_mac_is_dma_enable()≠0` 表示 S3 走的是 **AXI/EDMA 新通路**，
+   老式 rxdscrnext 环只是"另一套"，需要另一组寄存器（未找到）。
+
+### §1772 下一步（按性价比排序）
+
+1. **绕开 `wifi_station_stop` 崩溃**：它是连接失败收尾路径；先让它不崩，
+   才能看到"多等一会儿会不会收到帧"（目前崩溃把所有后续都掐死了）。
+2. **promiscuous/sniffer 实验**：`esp_wifi_set_promiscuous(1)` +
+   `esp_wifi_set_promiscuous_rx_cb`，看 `wDev_SnifferRxData` 是否被调用 ——
+   这是"RX 链路到底通不通"的最直接判据（比 MAC 事件寄存器更靠近应用层）。
+3. **让 ppTask 真正跑起来**（`S3_YIELD_IN_*` 系列），因为 TX 队列、扫描 FSM、
+   连接状态机都需要它 —— `[tx] tx=0` 说明 probe request 一帧都没发出去。
+4. 只有在 1-3 都排除后才值得去啃 PHY 校准数据（`S3_INJECT_IDF_CAL`）。
+
+### §1773 WPA 回调表 `g_ic+0x1b4` 为 NULL ⇒ 第一处崩溃（已修）
+
+崩溃现场 EPC1 落在 `sta_is_wpa3_enabled` 的 `l32i a9, a8, 72`，
+**EXCVADDR = 0x48 = 0 + 72** ⇒ `a8 = *(g_ic+0x1b4) = 0`。
+这个字段是 **WPA 回调表**（`esp_wifi_register_wpa_cb_internal` 写的，
+IDF 里由 wpa_supplicant 注册）。我们裸内核没人注册它。
+
+修法（`S3_WPA_CB_DUMMY`）：
+- 从**我们自己的 WiFi 堆尾部**划 128 字节当表（`S3_WIFI_CB_RESERVE`，
+  堆的有效大小相应减 128，DRAM 零新增；放 `.rodata` 会被链接脚本塞进 IRAM，
+  实测 `region IRAM overflowed by 676 bytes`）；
+- 表里只有 +4 槽位填一个返回 0 的空函数（`wifi_station_stop` 会 `callx8` 它），
+  其余全 0（`sta_is_wpa3_enabled` 读到 +72/+76 为 0 直接返回 0）；
+- 库会在 init/收尾里调 `esp_wifi_unregister_wpa_cb_internal` 把字段清 0，
+  所以 `s3_wifi_isr_poll()` 每次都补一次（`s3_wpa_cb_install`）。
+
+真板效果：日志第一次走到 `WPA3 Disabled for station, disabling wpa3
+compatible mode`，越过原来必崩的那条。
+
+### §1774 第二处崩溃：`ieee80211_ioctl_process` 里 `callx8` 到地址 0
+
+修完 §1773 后现场变成：
+
+```
+EPC1 = 0, EXCVADDR = 0, a0 = 0x8203998d（= 0x4203998d，CALLINC=2）
+```
+
+0x4203998d 正好是 `ieee80211_ioctl_process` 里 `callx8 a3`（0x4203998a）的
+返回地址 ⇒ `a3 = *(msg+4)` 在调用点是 0（函数入口处那次 NULL 检查居然通过了）。
+先用 bin 补丁把这条 `callx8` 改成 `movi.n a2,0; mov.n a10,a2; nop`
+（**按 7 字节模式 `3812ad02e00300` 定位，镜像内唯一**，不依赖地址），
+效果：不再跳 0，但流程紧接着在后面又一次崩（见 §1779）。
+
+### §1779 第三处崩溃：`pm_wake_done` / 窗口溢出链
+
+补丁后现场：
+
+```
+EXCCAUSE = 1 (Syscall，很可能是上一次 syscall 的残留)
+EPC1     = 0x420399bf   （= `l8ui a8,a2,1`，本地实测字节与 ELF 一致）
+DEPC     = 0x40379c50   （= `s3_trap` 的第一条 `entry`）
+a0       = 0x4038238c / 0x40382440（IRAM 返回地址）
+a1 = 0x3fcc5200/0x3fcc5220（合法 DRAM 栈），WB=4，WS=0x14
+```
+
+即：**第一次异常进了 `s3_trap`，而 `s3_trap` 自己的 `entry` 又异常**
+（双重异常 ⇒ `_vec_default` 停机）。`s3_trap` 的 RTC 现场（0x50000140，
+魔数 `0x54524150`）**没有写成功** ⇒ 它在 entry 就死了。
+`s3_trap` 前面那条指令是 `call8 pm_wake_done`（0x420399bc），
+这条 PM 调用之后就开始出问题；结合 §1777（`pm_wake_up` 之后 msg+4 被清 0），
+**PM 模块（pm_attach/pm_wake_*）在这套窗口/spill 实现下不可用**是最可疑的方向。
+`-DS3_PM_ATTACH -DS3_PMOFF_FORCE` 本来就在构建里，下一步要么彻底不 attach，
+要么把 `pm_wake_done` 也按字节模式 NOP 掉。
+
+### §1780 本轮跑到的状态与开关集
+
+可复现开关（`EXTRA`）：
+
+```
+-DS3_NO_SWITCH_GUARDS -DS3_PUMP_EVENTS -DS3_DRAIN_AFTER_START -DS3_HW_START_DIRECT
+-DS3_ADVANCE_NOYIELD -DS3_WIFI_ISR_POLL -DS3_PUMP_WAIT -DS3_REAL_DWELL
+-DS3_NVS_OFF -DS3_WPA_CB_DUMMY -DS3_DROP_IOCTL -DS3_NO_SCAN_APNUM
+```
+
+（`S3_DROP_IOCTL` 实测**无效**：计数器 `g_s3_diag[15]` 恒 0，
+那条 ioctl 消息不经过 `__wrap_pp_post`；`S3_NO_SCAN_APNUM` 也一样崩，
+说明崩溃不在 `esp_wifi_scan_get_ap_num` 本身的路径上。）
+
+真板最终状态：**仍然在扫描循环前几轮崩**（0.7~1.4s），
+`g_s3_diag[24]`（MAC 事件次数）恒 0、`rxdscrnext` 不动。
+`-DS3_WPA_CB_DUMMY` + bin 补丁是**净进步**（多活了 2 个崩溃点），
+下一步按 §1779 处理 PM/窗口溢出。
+
+### §1781 ★★★★★ **真凶：`0x600330e4` 的 bit0..3 从来没人置上**
+
+这是本轮最重要的发现。过程：
+
+1. 在**稳定构型**（关掉 `s3_ets_timer_dispatch` 和 `esp_wifi_scan_get_ap_num`，
+   见 §1780）下，真板能连续跑满 60 轮真实驻留（12 秒），
+   但 `ev=0`、`rx=0`、`g_s3_diag[24]=0` —— 一帧都没有。
+2. 直接调 `hal_sniffer_enable()`（0x42025018）后，
+   **60/60 轮全部 `ev=0x01004020`**，`g_s3_diag[24]`（MAC 事件次数）= **3611**。
+   ⇒ 射频、PHY、RX DMA、描述符环、中断事件位**全都是好的**，
+   之前只是被**过滤器**挡掉了。
+3. `hal_sniffer_enable` / `hal_sniffer_disable`（0x42025084）操作的是同一个
+   寄存器 `0x600330e4`，语义正好相反：
+   - sniffer ON：**清 bit0..3**、置 bit15/bit5；
+   - sniffer OFF（正常收帧）：**置 bit0..3**、清 bit15/bit5。
+   而整个闭源库里**只有 `hal_sniffer_disable()` 会置 bit0..3** ——
+   我们这套简化启动流程从来没走过它，所以 MAC 一直"不收帧"。
+4. 改调 `hal_sniffer_disable()`（`S3_SNIFFER_NORMAL`）后，
+   **正常模式也 60/60 轮有事件**，且 DMA 环真的在转：
+
+```
+0x600330e4 = 0x0000700f   （bit0..3 = 1，正常收帧）
+0x60033088 = 0x000c8e0c   （RX 环基址被驱动更新过）
+0x6003308c = 0x010c8e78 / 0x000c8e78   （rxdscrnext 一直在走）
+g_s3_diag[10] = 10        （CPU 侧 WiFi 中断也真的进了）
+[swp] ... ev=1004020 i10=10
+```
+
+### §1782 收帧通了以后仍然 `num=0` 的原因
+
+帧到了 MAC ⇒ 我们的 `s3_wifi_isr_poll()` 读事件、清事件、调
+`lmacProcessRxSucData` ⇒ 帧进 `ppEnqueueRxq`（**软件队列**）。
+但把这个队列变成"扫描表里的 AP 条目"的是 **ppTask**
+（`ieee80211_recv_beacon` / `recv_probe_resp` → scan 表），
+而 ppTask 在无抢占内核里从不被调度（一旦 `os_task_yield` 就踩坏返回地址，
+§1720/§1738 的历史结论）。
+
+试过的捷径：在扫描循环里直接调 ROM 的 `wdevProcessRxSucDataAll`(0x40005928)
+（ppTask 处理 RX 的入口）。结果：崩溃点从 `0x420399bf` 前移到 `0x420399d7`
+（同一个 `ieee80211_ioctl_process` 尾巴上），并没有解决。
+
+### §1783 仍然存在的崩溃：`s3_trap` 自己的 `entry` 双重异常
+
+无论怎么绕，只要 `s3_ets_timer_dispatch()`（库定时器回调）跑起来，
+0.7~1.5s 内必崩，现场固定为：
+
+```
+EXCCAUSE=1(残留)  EPC1=0x420399bf..0x420399d7（ieee80211_ioctl_process 尾巴）
+DEPC=0x40379c50   （= s3_trap 的第一条 entry）
+a0=0x403823a4 等 IRAM 返回地址，a1=0x3fcc5210（合法栈），WB=4，WS=0x14
+RTC 0x50000140 的 "TRAP" 魔数没有写成功
+```
+
+⇒ 第一次异常进了 `s3_trap`，而 `s3_trap` 的 `entry` 自己又异常（窗口溢出链），
+双重异常后停进 `_vec_default`。这条路径的两个可疑点：
+1. **窗口溢出/下溢处理**在"从异常向量 call8 进 windowed C"时不可靠
+   （§1638 的 spill 链结论）；
+2. `ieee80211_ioctl_process` 尾巴上的 `pm_wake_done`/`_free(msg)` 之后
+   PM 模块状态不对（§1779）。
+
+**当前可用的稳定构型**（RX 正常、不崩，12 秒满跑）：
+`S3_NO_TIMER_DISPATCH` + `S3_NO_SCAN_APNUM` + `S3_SNIFFER_NORMAL`，
+日志 722 行、`ev=1004020` × 60。
+下一步就是在这个稳定构型上想办法让 ppTask 跑（或等价地直接驱动 RX 队列处理），
+再把库的定时器分发以**更低频率**恢复，避免落进那条崩溃路径。
+
+### §1784 ★ 崩溃是**收帧引起的**（同一开关集跑出两种结果）
+
+同一份镜像（726784 B，开关集见 §1780 + `S3_SNIFFER_NORMAL`）连跑两次：
+
+| 次 | 结果 |
+|---|---|
+| 第 1 次 | **722 行、跑满 60 轮 12 秒**，`ev=1004020` × 60 |
+| 第 2 次 | **225 行、1.3 秒就停在 `_vec_default`**，`ev=0` × 5 |
+
+差别只可能来自**空口里有没有帧**：RX 一旦真的收到帧，库的 RX 处理
+就会把那条 `ieee80211_ioctl_process` 消息送进处理路径，随后在
+`s3_trap` 的 `entry` 上双重异常。也就是说：
+
+> **§1783 的崩溃不是启动期偶发，而是"收到帧之后"才发生的。**
+
+这解释了历史上所有"同一固件时而 194 行时而 700 行"的现象，
+也说明**必须先修这条崩溃，才能让 num>0**（帧必须被库处理才算数）。
+
+### §1785 试过但**无效**的捷径（别再重复）
+
+- `S3_DROP_IOCTL`：在 `__wrap_pp_post` 里按处理函数丢弃 ioctl 消息。
+  真板 `g_s3_diag[15]` 计到 65 次（确实丢到了），**崩溃照旧** ⇒
+  那条消息不是经 `pp_post` 进来/或崩溃点不在投递侧。
+- `wdevProcessRxSucDataAll(0x40005928)` 直接调：崩溃点从 0x420399bf
+  前移到 0x420399d7，仍崩。
+- `S3_ADVANCE_BLOCK1`（在 flash 的 `s3_delay_advance` 里走标准阻塞
+  `os_task_delay(1)` 让 ppTask 跑）：**1.3 秒即死**（163 行），
+  历史结论再次成立 —— 从这个深度阻塞/让出都会毁掉返回地址。
+- `S3_PP_REC`（在 `__wrap_pp_post` 里多记两个字）：也会把稳定跑变短
+  （同一句"多一条指令就短命"的老规律）。
+- 重新打开 `esp_wifi_scan_get_ap_num`（`S3_NO_SCAN_APNUM` 关）：
+  IRAM 立刻 `overflowed by 40 bytes` ⇒ 这个调用在 IRAM 循环里，不能恢复。
+
+### §1786 下一轮的最短路径（建议）
+
+1. **只做一件事：把 `s3_trap` 的 entry 双重异常按住。**
+   最直接的做法是给 `_vec_level1` 加一段**纯汇编**记录（用 excsave 暂存，
+   只写 RTC），把**第一次**异常的 exccause/epc1/excvaddr 落下来
+   （现有 `_vec_default` 的现场里 EXCCAUSE=1/EPC1 在 ioctl 尾巴上，
+   但 s3_trap 的 RTC 记录从没写成功，信息不完整）。
+   然后按记录到的真实 cause 决定：是补窗口溢出处理，还是把那条
+   库调用 NOP 掉。
+2. 崩溃按住之后，**只保留 `S3_SNIFFER_NORMAL` + 真实驻留**，
+   看 `g_scan` 里的 AP 计数是否随收帧增长（现在 `[swp]` 打的是
+   `sp[0]/sp[13..16]`，可以直接观察）。
+3. ppTask 的处理路径要另想办法（当前所有 yield/阻塞路径都会毁返回地址）。
+
+### §1787 ★★★ 异常记录器：第一次异常的**真因**拿到了
+
+`_vec_default` 记录的 EXCCAUSE/EPC1 不可靠（`s3_trap` 自己会在 entry 上
+二次异常）。于是在 `_vec_exc`（`bne a3,a4,_vec_exc` 那条，只有**真异常**
+才走，level-1 中断不走）**调 `s3_trap` 之前**加了一段**纯汇编**记录：
+
+```
+_vec_exc:
+    movi    a3, 0x50001900
+    rsr     a4, exccause
+    s32i    a4, a3, 0
+    rsr     a4, epc1
+    s32i    a4, a3, 4
+    rsr     a4, excvaddr
+    s32i    a4, a3, 8
+```
+
+（此刻中断帧已建好、a0..a15 都已落栈，所以借用 a3/a4 不破坏现场。
+**不能**放在 `_vec_level1` 开头 —— 那里 a4 还是被中断代码的活寄存器，
+被踩掉后整机 0.3 秒即死，实测 34 行。）
+
+三次独立运行的记录（每行一次构建）：
+
+| # | EXCCAUSE | EPC1 | EXCVADDR |
+|---|---|---|---|
+| 1 | 0x1C | 0x420399bf | **1** |
+| 2 | 0x1C | 0x420399b3 | **1** |
+| 3 | 0x1C | 0x420399b7 | **1** |
+
+0x1C = 28（本核的**取指地址错误**类），EXCVADDR 恒为 **1** ⇒
+CPU 跳到了**地址 1**。而三个 EPC1 全部落在 `ieee80211_ioctl_process`
+里同一个 12 字节区间（0x420399b3/b7/bf，**互相差 4/8 字节**，而且
+b3/b7 是**非指令边界**（0x420399b1 的 `extui` 长 3 字节））。
+
+> ⇒ 这是**返回地址被"挪了半个窗口"**的典型症状：
+> `retw` 依据 PS.CALLINC 决定回退几个窗口，CALLINC 错位时取到的 a0
+> 就是正确返回地址 ±4/±8，于是跳到指令中间、再用垃圾 a2 取指/取数，
+> 报 cause=0x1C、EXCVADDR=1。**不是库的 bug，是我们中断/异常帧的
+> 窗口状态（CALLINC/PS/WINDOWSTART）在某种时序下不一致。**
+
+### §1788-§1791 为按住它做的尝试（全部**无效**，别重复）
+
+| 实验 | 结果 |
+|---|---|
+| `S3_NO_LIB_TIMER_PROC`（`__wrap_ieee80211_timer_process` 直接 return，不跑库定时器） | 仍 1.5s 崩（225 行）⇒ 崩溃不在库定时器回调里 |
+| `S3_NO_WIFI_INT`（不再重开 WiFi 的 CPU 中断 bit0，只靠轮询） | 2.2s 崩（253 行），崩溃点同样 |
+| `S3_NO_ALL_INT`（驻留期间把 intenable 清零） | **更糟**：0.77s（194 行）⇒ 内核 tick 停了，流程本身走不动 |
+| `S3_IRQ_HZ=20`（定时器中断 10ms→50ms） | 0.96s 崩，无改善 |
+| `S3_XTAL_HZ=240000000`（按 CPU 主频算 ccompare0；原来按 40MHz 算，实际 `ccount` 是 CPU 周期，中断频率一直是 **600/s** 而不是 100/s） | 0.95s 崩，无改善（但这一改**理论上更正确**，保留） |
+
+同一份镜像多次上电的结果差异很大（722 行/12 秒 vs 204 行/1 秒），
+而且**收帧越多越容易崩**（§1784）⇒ 这是**时序竞态**，不是确定性 bug。
+下一步必须从 `_vec_level1` 的**中断帧窗口保存/恢复**（PS.CALLINC、
+WINDOWSTART/WINDOWBASE、[sp-12] spill 链）下手，或者干脆让库代码
+运行期间**不接收中断**（但 §1790 说明直接清零 intenable 会停 tick，
+需要改成"只在进出库调用前后 rsil 15"）。
+
+### §1792 当前真板状态（本轮结束）
+
+- **收帧链路已完全打通**：`hal_sniffer_disable()` 置 `0x600330e4` bit0..3 之后，
+  正常模式每轮都有 MAC 事件（`ev=0x01004020`），`g_s3_diag[24]` 可达 3611，
+  `rxdscrnext`/RX 环基址持续被驱动更新。
+- 帧进了 `ppEnqueueRxq`，但 `num` 仍为 0（ppTask 不跑，见 §1782）。
+- 崩溃是**收帧后的窗口状态竞态**（§1787），约 1~2 秒内触发，
+  偶尔能跑满 12 秒。
+- 真板 RTC 取证位置：`0x50001900` = {exccause, epc1, excvaddr}（§1787 新增），
+  `0x50000100` = `_vec_default` 现场，`0x50000140` = `s3_trap` 现场（从未写成功）。
+
+### §1793 `S3_RSIL_POLL`（库 ISR 调用期间 rsil 15 屏蔽中断）→ 无效
+
+在 `s3_wifi_isr_poll()` 的库 ISR 调用前后用 `rsil 15` / `wsr ps` 屏蔽中断，
+真板仍然 1.5 秒崩，现场：
+
+```
+EXCCAUSE=0x1C  EPC1=0x420399cb  EXCVADDR=1
+```
+
+到这里 EPC1 的取值集合是 **{0x420399b3, 0x420399b7, 0x420399bf, 0x420399cb}**
+—— 全部在 `ieee80211_ioctl_process` 尾部、**互相差 4 字节**、**多数不在
+指令边界**（0x420399b1 的 `extui` 长 3 字节、0x420399b6 的 `bgeu` 长 3 字节）。
+这是 `retw` 取回的返回地址 **偏移了 4 字节** 的铁证：
+
+> 真实返回地址是 0x420399bc 的 `call8 pm_wake_done` 的下一句 0x420399bf。
+> 被错位成 0x…b3/b7/cb ⇒ 落在指令中间 ⇒ 解出垃圾指令 ⇒ 用 a2=NULL 取地址 1
+> ⇒ cause=0x1C / EXCVADDR=1。
+
+**"偏移 4 字节"只有一个来源：`call4/call8/call12` 的窗口溢出槽偏移不同，
+而 `retw`/`_win_unf*` 用错了槽。** 下一步应该：
+1. 用 GDB 在 `_win_ovf8` / `_win_unf8` 下硬件断点，抓一次溢出的
+   `a1`(sp)/`a5`/寄存器组，和 ISA 规定的槽位（call8: [sp-32, sp-20)）对照；
+2. 重点看 `_vec_level1` 的中断帧 `[sp-12] = 被中断的 sp`（§896 的 chain 头）
+   是否在**每次**中断都正确写了 —— 漏一次，之后所有 `_win_ovf*` 的链头就是垃圾，
+   溢出的 a0 会落到错误位置，欠载时取回来的就是"偏移版"的返回地址。
+
+（本轮尝试过的无效手段：NO_LIB_TIMER_PROC / NO_WIFI_INT / NO_ALL_INT /
+IRQ_HZ=20 / XTAL_HZ=240M / RSIL_POLL，见 §1788-§1793。）
+
+### §1794 ★★★★★ **崩溃真凶 = 库里分发的 ioctl 消息指针是 NULL**（已修）
+
+`ieee80211_ioctl_process` 不是被 `pp_post` 直接调用的 —— 库把它放在一张
+**全局函数指针表** `0x3fcef8c0` 里（`ieee80211_ioctl_init` 写入），
+分发时 `callx8 *(0x3fcef8c0)`。而传入的消息指针**有时是 NULL**：
+
+```
+l8ui a8, a2, 0   /   l8ui a8, a2, 1     ← a2 = 0
+⇒ EXCCAUSE=0x1C, EXCVADDR=1, EPC1 落在该函数内（逐次差 4/8 字节只是
+  不同构建里函数地址整体平移，不是 CALLINC 错位！§1787 的判断在此修正）
+⇒ 异常 → s3_trap（它的 entry 又炸）→ 双重异常 → _vec_default 停机
+```
+
+修法（`S3_IOCTL_GUARD`）：把我们**本来就有**的
+`__wrap_ieee80211_ioctl_process`（以前只在 `S3_TRACE_IOCTL` 里装）无条件
+装进那张表，并在 wrapper 里 `if (msg == 0) return -1;`。
+
+**效果（真板，一次跑满 55 秒抓包）**：
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| 日志行数 | 200~750（1~2 秒就停） | **7624 行，跑满 55 秒** |
+| 扫描结果数 | 恒 0 | **79 → 262 → 323 → 325** |
+| probe 发送 | `tx=0 probe=0` | **`tx=1 probe=1`** |
+| 库定时器 | `tfir=0` | **`tfir=2`** |
+| 后续流程 | 无 | 一直走到 `[https] === 开始取 https://qq.com/ ===` |
+
+### §1795 RX 帧的真实布局（真板 dump 解码）
+
+RX 描述符（12 字节）在 `wDevCtrl[0]&0xFFFFF | 0x3FC00000`，形如
+`{0xc00dc640, <bufptr>, <next>}`；**帧数据在 bufptr + 64**，前 64 字节是
+MAC 写的 RX-DMA 头，**首字 0xDEADBEEF**。
+
+从 `0x3fcc9eac+64` 解出的第一个信标（原样字节）：
+
+```
+ffffffffffff 6e26a849bc69 ffffffffffff 00de 000c 43 68 69 6e 61 4e 65 74 2d 33 30 39 ...
+^^^^^^^^^^^^ DA=broadcast   SA/BSSID            SSID tag len "ChinaNet-309"
+... 01 04 02 04 0b 16   32 08 0c 12 18 24 30 48 60 6c   03 01 06   2d 1a ...
+    支持速率             扩展速率                       DS=ch6      HT caps
+```
+
+⇒ **收帧链路 100% 正常**，空口里能看到真实的 AP（ChinaNet-309 在 **6 信道**）。
+
+### §1796 现在卡在哪：`esp_wifi_connect` 之后 pp 队列被灌满
+
+扫描结束后（`num` 已经 300+）：
+
+```
+[wifi] scan_get_ap_num=0 num=0        ← 扫描完成时表被清空（正常语义）
+[v1]wifi|failed to get bss for bssid=0:0:0:0:0:0   ← connect 拿不到 BSS
+[wifi] connect=0
+... 之后 15 秒：
+[v2]wifi|pp task q full: s=... p=0
+[v2]wifi|ioctl: failed to post WiFi task 5259 ... 5263   （共 5263 次！）
+[wifi] 关联超时（15000 ms），sta_get_ap_info=12306
+[https] DNS 解析 qq.com 失败
+```
+
+诊断寄存器（真板读）：
+
+```
+0x50000320: item=3fcc1180 count=1 ticks=1  BAD10003  ← _queue_send 返回 r=-3
+0x50000EE0: recv 调用 285 次, ticks=0xffffffff(永久), 最后一次 r=0, count=0
+0x50000800: recv 环 (任务 id=2, sp=3fcc5260)
+```
+
+即：**发送侧被判"队列满"（r=-3），而接收侧仍在正常收**。
+两个可能：① 建队列时容量被算成 1（`len*2+16` 之前的 len 太小）；
+② ioctl 走的是**另一条队列**（`ioctl: failed to post WiFi task` 是库自己
+往 WiFi 任务队列投递失败，不是 xphyQueue）。
+
+### §1797 `os_task_probe` 的状态编码（排查用）
+
+`include/c6os/task.h`：`FREE=0 READY=1 RUNNING=2 DEAD=3 BLOCKED=4 SUSP=5`。
+真板 `[p2] st=0 wk=6` ⇒ 探针找到的那个 id=2 的槽位是 **FREE**（不是 ppTask
+的真实状态，ppTask 的 id 可能不是 2；recv 计数证明它确实在跑）。
+
+### §1798 当前最佳开关集（可复现 7624 行 / 325 个 AP）
+
+```
+-DS3_NO_SWITCH_GUARDS -DS3_PUMP_EVENTS -DS3_DRAIN_AFTER_START -DS3_HW_START_DIRECT
+-DS3_ADVANCE_NOYIELD -DS3_WIFI_ISR_POLL -DS3_PUMP_WAIT -DS3_REAL_DWELL
+-DS3_NVS_OFF -DS3_WPA_CB_DUMMY -DS3_DROP_IOCTL -DS3_NO_SCAN_APNUM
+-DS3_SNIFFER -DS3_SNIFFER_NORMAL -DS3_XTAL_HZ=240000000
+-DS3_APNUM_FLASH -DS3_DIRECT_SCAN_CALL -DS3_IOCTL_GUARD
+```
+
+镜像 726912 B。`S3_APNUM_FLASH` 把 `esp_wifi_scan_get_ap_num` 挪进 flash
+（结果写 `g_s3_diag[34]`，IRAM 循环只读该槽，省下 40 字节 IRAM）。
+
+### §1800 ★★ 信道**从来没被真正切过**（库只给 1/6/11，RF PLL 只在启动调 10 次）
+
+真板 `g_rfpll_n`（`__wrap_set_channel_rfpll_freq` 的调用计数）**整段运行恒为 10**
+⇒ 扫描期间射频**一直停在 6 信道**，所以"扫描"只看到 6 信道的 AP。
+
+修法（`S3_CHAN_SWEEP`，在 `s3_scan_iter` 里、**库定时器分发之后**、驻留之前）：
+
+```c
+ch = 1 + (i % 13);
+wifi_set_channel_process(prm);        /* 改 chm 状态（返回 0） */
+__real_set_channel_rfpll_freq(ch);    /* 真正调 RF PLL */
+g_rfpll_n++;                          /* 自己记数，便于确认 */
+```
+
+真板验证：`g_rfpll_n` 从 10 → **70**，`g_s3_diag[2]`（sweep 次数）= **60**
+⇒ 60 轮把 1..13 信道真的过了一遍。
+
+注意：`wifi_set_channel_process` 单独调**不会**动 RF（返回 0 但射频不变）；
+必须调 `set_channel_rfpll_freq`。另外直接调 wrapper 会在链接期报
+`call8: misaligned call target`（wrapper 在 IRAM 特殊段），只能调
+`__real_...`。
+
+### §1801 ★★★ 目标 AP `weforpay.com` **不在空中**（全信道扫描确认）
+
+- 60 轮 × 13 信道的真实驻留 + RX 正常（每轮都有 `ev=0x01004020`）；
+- 整片 DRAM（0x3fc80000-0x3fcf0000）里搜 `"wefor"`：
+  **只有** 0x3fca0475/0x3fca047e（端口自己的字符串）和
+  `cfg$2`（`g_wifi_sta_config` 里的 SSID 副本），**扫描表里一条都没有**；
+- RX 环里实际收到的信标 SSID（真板 dump）：`4101`、`410`、`411D`、
+  `CMCC-PPM`、`AMTY`、`DELONG17B`，以及若干隐藏 SSID 的 ——
+  **没有 `weforpay.com`**。
+
+⇒ 板子这个位置收不到配置里那个 AP（可能关机了 / 是 5GHz / 换了 SSID）。
+`esp_wifi_connect` 因此报 `failed to get bss for bssid=0:0:0:0:0:0`，
+后续 15 秒一直重投 ioctl（`pp task q full` 刷屏）直到 `关联超时`。
+
+**要继续推进，需要提供现场可用的 2.4GHz SSID/口令（或把 `weforpay.com` 打开）。**
+
+### §1802 收帧侧证据（RX 环 dump 脚本）
+
+`/tmp/desc.gdb`（可在 mid-run attach 时用）：
+
+```
+set $rb = *(unsigned int*)0x60033088
+set $base = 0x3fc00000 | ($rb & 0xFFFFF)
+... while $i < 10: buf = *(u32*)($base+12*$i+4); x/48xb $buf+88
+```
+
+帧在 `buf+64`，`buf+88` = 24 字节 MAC 头之后 ⇒ 正好是 IE 起点，
+SSID tag(0x00)+len+字符串一眼可见。本轮就是靠它确认
+"收了哪些 AP、有没有目标 AP"。
+
+### §1803 `S3_CHAN_SWEEP` 在库扫描期间调 RF 会让真机**重启**（默认关闭）
+
+真板一次带 sweep 的运行：日志只有 717 行，末尾出现 `[post] base=... id=43`
+（= 一次新的启动），说明板子在扫描中途复位了；同时库开始刷
+
+```
+[v2]wifi|STA is scanning or connecting, or AP has connected with external STAs,
+          cannot set channel
+```
+
+⇒ 扫描进行中直接改 RF PLL 会破坏库的射频状态（它自己拒绝公共 set_channel
+是合理的）。**结论：默认关闭 `S3_CHAN_SWEEP`**，稳住 7629 行的可用构型；
+只有需要"确认某个 AP 在哪个信道"时才临时打开（并且只当作取证手段，
+不要在同一轮里继续连接）。
+
+### §1804 当前状态（等现场 AP 打开后重跑）
+
+- 可用构型（7629 行、55 秒满跑、扫到 200+ AP、probe 真的发、库定时器在跑）：
+  ```
+  -DS3_NO_SWITCH_GUARDS -DS3_PUMP_EVENTS -DS3_DRAIN_AFTER_START -DS3_HW_START_DIRECT
+  -DS3_ADVANCE_NOYIELD -DS3_WIFI_ISR_POLL -DS3_PUMP_WAIT -DS3_REAL_DWELL
+  -DS3_NVS_OFF -DS3_WPA_CB_DUMMY -DS3_DROP_IOCTL -DS3_NO_SCAN_APNUM
+  -DS3_SNIFFER -DS3_SNIFFER_NORMAL -DS3_XTAL_HZ=240000000
+  -DS3_APNUM_FLASH -DS3_DIRECT_SCAN_CALL -DS3_IOCTL_GUARD -DS3_AP_DUMP
+  ```
+  镜像 726976 B。
+- 唯一缺的是**空中没有目标 AP**：`weforpay.com` 全信道搜不到。
+  现场把它打开后，下一轮直接重跑即可；预期路径：
+  扫描找到 BSS → `esp_wifi_connect` → auth/assoc（TX 已通）→
+  WPA2 4-way（需要 §1773 的 wpa 回调表换成**真实现**，
+  目前 +4 槽是返回 0 的空函数）→ DHCP → DNS → TLS。
+
+### §1805 自己的"找 AP"预扫描（`S3_FIND_AP`，默认关闭，取证用）
+
+在 `esp_wifi_scan_start` **之前**自己扫 1..13：
+`__real_set_channel_rfpll_freq(ch)` + ccount 忙等 80ms（每 2ms 跑一次
+`s3_wifi_isr_poll`）+ 直接搜 RX 缓冲里的 **SSID 字符串**。
+原因：库的扫描其实一直停在 6 信道（§1800），而扫描期间切 RF 会让板子复位（§1803）。
+
+实现要点（真板踩过的坑）：
+- **不要解析 802.11 结构**：RX 缓冲里帧的起始偏移是变化的（DMA 头 48/52 字节
+  都出现过），而且里面混着**别的设备的 probe request**（真板解出过
+  `fc=0x40`、DA=ff…ff、BSSID=ff…ff、SSID len=0 的通配 probe）。
+  直接在整块缓冲里搜字符串最稳。
+- 环的基址用 `wDevCtrl[0]` 不一定对（真板该符号指向
+  `ieee80211_ethbroadcast`），`0x60033088` 在早期也读到过非环值；
+  用寄存器前要先校验 `desc->next == desc+12`。
+- 记录槽**不要**用 `g_s3_diag[12..]` 之外的固定地址：`0x50001A00` 被
+  `ctx.S` 的 yield 轨迹占用（§463 有同样教训）。
+
+结论：**预扫描在真板上仍然找不到 `weforpay.com`**（自检用
+"已知在空中的 AP" 也没命中，说明环基址/时序还要再修，但库自己的扫描
+在同一时间段收得到 200+ 个 AP）。⇒ 目标 AP 基本可以判定为不在空中。
+
+### §1806 现在的判断
+
+| 证据 | 结论 |
+|---|---|
+| 库扫描 60 轮、`num` 77→261→322、`ev=0x01004020` 每轮 | RX/TX 链路完全正常 |
+| 全 DRAM 搜 `"wefor"` 只有配置字符串和 `cfg$2` | 扫描表里没有目标 AP |
+| RX 环 dump 的 SSID：4101/410/411D/CMCC-PPM/AMTY/DELONG17B + 若干隐藏 | 空中只有这些 AP |
+| `esp_wifi_connect` → `failed to get bss for bssid=0:0:0:0:0:0` | 找不到目标 BSS |
+
+⇒ **需要现场确认**：`weforpay.com` 是否 2.4GHz、SSID 是否就是这个名字、
+是否真的开着。ESP32-S3 只支持 2.4GHz，5GHz 热点永远扫不到。
+
+### §1810 只换 RF PLL 的信道扫描（`S3_RF_SWEEP_ONLY`）——稳定且真扫全信道
+
+在 `s3_scan_iter` 里、库定时器分发**之后**、驻留**之前**，只调
+`__real_set_channel_rfpll_freq(1 + i%13)`（**不碰**库的 chm 状态、
+不调 `wifi_set_channel_process`）：
+
+- 真板不再复位（7630 行满跑）✓
+- RX 环里开始出现不同信道的 AP（`410` / `DELONG17B_Wi-Fi5` /
+  `CMCC-ftCS` / `CMCC-PPM` / `AMTY` / `411D` …），说明射频真的在换信道 ✓
+- 库的 `num` 仍然是 300+（它把各信道收到的 AP 都记进表里）
+
+### §1811 ★ 目标 AP 仍然不见 —— 高度怀疑是 **5GHz**
+
+扫全 1..13 信道、RX 链路正常的前提下，对整片 DRAM 做了三种大小写搜索：
+
+| 模式 | 命中位置 |
+|---|---|
+| `wefor` | 0x3fca0475/7e（端口字符串）、`cfg$3` 里的 SSID 副本 |
+| `forpay` | 0x3fca0477/80、`cfg$3+2`/`cfg$3+34` |
+| `ForPay` | 无 |
+
+⇒ 收到的所有帧里**从来没有**这个 SSID。而现场（用户手机）能看到它且信号最强
+⇒ 极可能是 **5GHz-only**（或 2.4G 关了）。**ESP32-S3 只有 2.4GHz**，
+这种热点永远扫不到，必须让热点开 2.4GHz 或换一个 2.4G AP。
+
+### §1812 当前最佳构型（7624~7630 行、扫描 300+、TX/RX 全通）
+
+```
+-DS3_NO_SWITCH_GUARDS -DS3_PUMP_EVENTS -DS3_DRAIN_AFTER_START -DS3_HW_START_DIRECT
+-DS3_ADVANCE_NOYIELD -DS3_WIFI_ISR_POLL -DS3_PUMP_WAIT -DS3_REAL_DWELL
+-DS3_NVS_OFF -DS3_WPA_CB_DUMMY -DS3_DROP_IOCTL -DS3_NO_SCAN_APNUM
+-DS3_SNIFFER -DS3_SNIFFER_NORMAL -DS3_XTAL_HZ=240000000
+-DS3_APNUM_FLASH -DS3_DIRECT_SCAN_CALL -DS3_IOCTL_GUARD
+-DS3_CONNECT_IN_LOOP -DS3_RF_SWEEP_ONLY
+```
+
+`S3_CONNECT_IN_LOOP`：在扫描第 50 轮（表里 300+ 条、结果还没被清）调
+`esp_wifi_connect_internal()`，真板返回 0，但 TX 仍然只有 1 个 probe
+（`tx=1` 不涨）⇒ 连接请求被异步投给 ppTask，而 ppTask 的处理还需要继续挖。
+
+### §1813 `__wrap_ieee80211_ioctl_process` 的 IRAM thunk 陷阱
+
+`S3_IOCTL_GUARD` 依赖把 `__wrap_ieee80211_ioctl_process` 的地址写进库的
+函数指针表 `0x3fcef8c0`。但它在 IRAM 里只有 **4 字节**（编译器把它编成
+跳转 thunk），某些布局下这 4 字节落在 **literal 池**里：
+
+```
+4037c62c <__wrap_ieee80211_ioctl_process>:  字节 5f 06 ca 3f
+4037c62d: 06 ca 3f  = 真正的 3 字节 j？
+```
+
+真板那次（开 `S3_QUEUE_DIAG` 后布局变化）直接
+`callx8` 过去就是 `cause=3(LoadStoreError) EXCVADDR=0x4037c620 EPC1=0x4037c62c`。
+换成一个显式的 **flash** 版保护函数 `s3_ioctl_guard()` 反而**又回到**
+NULL 消息崩溃（756 行）——说明"有效"与否高度依赖具体布局/时序。
+
+**结论：保持现有的 `__wrap_...` 安装方式（7624~7630 行可用），
+不要轻易改这一处。**
+
+### §1814 ★★★★★ **目标 AP 是隐藏网络** —— 必须用定向扫描才能发现
+
+现场把热点 2.4GHz 打开后，通配扫描（`cfg.ssid = NULL`）**仍然收不到**
+`weforpay.com`（扫全 1..13 信道、RX 正常、能解出 410/CMCC-* 等一堆信标）。
+改成**定向扫描**（`wifi_scan_config_t.ssid` @偏移 0 = `S3_WIFI_SSID`）：
+
+```
+真板 9 秒时整片 DRAM 搜 "wefor"：
+  0x3fca0475/7e   ← 端口自己的字符串
+  0x3fcc63a0/c0   ← cfg$3（STA 配置）
+  0x3fccf106      ← **RX 缓冲里收到了它的 probe response** ✓
+  0x3fcd5c44 <gScanStruct+120>  ← **扫描表里已经有它了** ✓✓
+```
+
+⇒ 该 AP 是**隐藏 SSID**（`多频合一` 之外的"隐藏网络"），
+它只回应**定向 probe request**；我们之前发的全是通配 probe（帧里 SSID len=0），
+所以永远看不到它。**这也解释了用户手机"能看到但板子看不到"的现象** ——
+手机是记住了这个隐藏网络的名字，不是从信标里读到的。
+
+### §1815 绕开 ppTask 直接踢连接状态机（`_cnx_start_connect_without_scan`）
+
+反汇编 `_cnx_start_connect_without_scan`(0x42046e60) —— **无参数**，
+只做：`g_ic+0x154+84 = 1`、`g_ic+A4 &= ~0x40`、
+`g_cnxMgr[0] |= 16`、`scan_hidden_ssid(0)`、`gScanStruct[68] = 2`。
+含义就是"别再扫了，用当前扫描表里的 BSS 直接连"。
+
+在扫描第 50 轮（定向扫描已经把目标 AP 放进 `gScanStruct`）先调
+`esp_wifi_connect_internal()` 再调它：
+
+```
+[v4]wifi|connect status 1070358968 -> 1070360908   ← 状态真的变了 ✓
+```
+
+但仍然 `tx=1`（没有 auth 帧发出）、`ss=2` 不变 ⇒ 连接状态机起来了，
+却停在"等 BSS/等某个条件"上。下一步要顺着 `cnx_sta_connect_cmd`
+(0x42048140) / `cnx_connect_timeout_process`(0x4204838c) 继续挖。
+
+### §1816 换信道**确实生效**（对照实验），但库全程只发 **1 个 probe**
+
+固定信道跑两次（`S3_FIXED_CH=1` / `=6`），RX 环里的 SSID 完全不同：
+
+| 固定信道 | RX 环里的 SSID（9 秒时 dump） |
+|---|---|
+| 1 | `410`、`411D`、`DELONG17B_Wi-Fi5` |
+| 6 | `CMCC-XsUc`、`307`、`CMCC-6heT`、`MiFi-8910`、`ChinaNet-hVF5` |
+
+⇒ `__real_set_channel_rfpll_freq()` 真的换了射频 ✓（之前怀疑"没换"是错的）。
+
+但 `probe=1` 整段不变 ⇒ **库从头到尾只发了一个 probe request**。
+它的扫描 FSM 一直打印 `chan<0,0>`（信道列表为空），所以：
+**隐藏 AP 只有恰好落在那一个 probe 的信道上才会回应**，扫全信道也没用。
+
+### §1817 重放 probe（`S3_REPLAY_PROBE`）——查到问题但还没修好
+
+把最近一次 `ieee80211_send_probereq` 的 8 个参数存进堆尾部 64 字节，
+每换一个信道就重放一次。真板 dump 显示：
+
+```
+帧: 40 00 00 00 | ff..ff(DA) | **00 00 00 00 00 00** (SA!) | ff..ff(BSSID)
+    00 0c "weforpay.c"  (SSID IE ✓)
+```
+
+**SA 全 0** ⇒ 这样的 probe 任何 AP 都不会回。
+原因：重放用的是库**第一次**调用时的帧缓冲，里面的 SA 已被清零/复用；
+库的 `send_setup` 也没再填（`a1` 存下来的是 0x3fccf3cc 一个堆块，
+不是 vif 0x3fccf89c）。
+在 `s3_replay_probe()` 里按 `pa[1]+10` 回写本机 MAC 的补丁**没命中**
+（重放的帧起始偏移和 a2 不对应）。
+
+⇒ 下一步要么找准帧偏移回写 SA，要么直接用 vif（g_s3_diag[28]）当 a1 重放。
+
+### §1819 ★★★★★ **IDF 官方 scan 示例在同一块板子上扫到了 weforpay.com**
+
+按用户建议用 IDF 自带示例做对照（IDF 环境关键一步：`export IDF_TOOLS_PATH=/media/winger/inst_26/esp/.espressif`，
+默认的 `~/.espressif` 里没有 openocd-esp32 会报 "Activation script failed"）：
+
+```
+cp -r $IDF/examples/wifi/scan /tmp/idfscan
+cd /tmp/idfscan && idf.py set-target esp32s3 && idf.py build    # 753680 B
+esptool ... write-flash 0x20000 build/scan.bin                  # 只覆盖 app，不动 bootloader/分区表
+```
+
+真板输出（同一位置、同一块板）：
+
+```
+I (2785) scan: Total APs scanned = 19, actual AP number ap_info holds = 10
+I (2785) scan: SSID CMCC-dMnZ   RSSI -50  Authmode WPA_WPA2_PSK  Channel 3
+I (2805) scan: SSID **weforpay.com** RSSI **-52** Authmode WPA/WPA2-Personal
+                                       Pairwise CCMP  Group CCMP  **Channel 6**
+I (2825) scan: SSID TCLTCL ...   Channel 6
+I (2865) scan: SSID TP-LINK_A96E210 ... Channel 1
+```
+
+⇒ **AP 确实在空中、就在 6 信道、信号 -52 dBm、普通 WPA2-PSK、不是隐藏网络**。
+而我们的端口在 6 信道上**连它的原始帧都收不到**（`S3_RING_SEARCH` 在
+RX 环里做字节搜索，`g_s3_diag[12]` 恒 0），同时整体 RSSI 只有 -69~-93
+（比 IDF 低约 20dB）。
+
+### §1820 ★★★★★ 差异定位：我们从来没调 `phy_wifi_enable_set(1)`
+
+IDF `components/esp_wifi/esp32s3/esp_adapter.c:624` 的 S3 OSI 回调是：
+
+```c
+static void esp_phy_enable_wrapper(void) {
+    esp_phy_enable(PHY_MODEM_WIFI);
+    phy_wifi_enable_set(1);      // ← **我们一行都没有**
+}
+static void esp_phy_disable_wrapper(void) {
+    phy_wifi_enable_set(0);
+    esp_phy_disable(PHY_MODEM_WIFI);
+}
+```
+
+我们的 `osi_phy_enable()` 只做了 `register_chipv7_phy()`（`s3_win_phy_enable_hook`），
+**没有 `phy_wifi_enable_set(1)`** —— WiFi PHY 的 RF 前端没被真正打开，
+这正好解释"整体低 20dB、强信号 AP 收不到"。
+
+已在 `port/s3/wifi_glue.c` 的 `osi_phy_enable/disable` 里加上
+（`S3_PHY_WIFI_SET` 开关，默认关）。**但一打开就 209 行早死**：
+这个改动让镜像布局移动，撞上 §1813 的 `__wrap_ieee80211_ioctl_process`
+IRAM thunk 陷阱（4 字节 thunk 落到 literal 池/地址偏移），
+所以**必须先把这个 thunk 变稳**（例如强制非尾调用、或放进 flash 且用
+不依赖 tail-call 的写法），才能安全地开 PHY 修复。
+
+### §1821 包装器防尾调用（稳定化，已生效）
+
+`__wrap_ieee80211_ioctl_process` 原来被编译成 **4 字节 thunk**（`nm -S`
+显示 size=4），某些布局下落在 literal 池里 ⇒ `callx8` 过去直接
+cause=3/IllegalInstruction。在调用后加一句不可能成立的比较
+（`if (r == 0x7FFFFFF) return 0;`）阻止尾调用：
+
+```
+nm -S: 4037c51c 0000001e T __wrap_ieee80211_ioctl_process   （30 字节）
+```
+
+真板 7745 行稳定 ✓。
+
+### §1822 把 `phy_wifi_enable_set(1)` 放进 `s3_win_phy_enable()` 仍然不行
+
+按 IDF 顺序（power_on + register_chipv7_phy **之后**）加进
+`port/s3/win_island.c` 的 hook 末尾（`S3_PHY_WIFI_SET` 开关，默认关）：
+
+- 真板 229 行早死；
+- `[phy] MAC ... PWC=00000000 ISO=00000000`（正常跑时是 00545010 / aa805080）
+  ⇒ 加了这个调用之后 **WiFi 掉电/隔离域状态不对**；
+- `register_chipv7_phy rc=1`（校准数据校验失败）后再重试 rc=0。
+
+⇒ 说明 `phy_wifi_enable_set()` 不是简单的一行调用：
+IDF 的 `esp_phy_enable()` 在它之前还做了 `esp_phy_common_clock_enable()`、
+`phy_module_enable()`、`s_phy_enabled` 状态维护等。下一轮应该**照着
+`components/esp_phy/src/phy_init.c` 的 `esp_phy_enable()` 逐句对齐**，
+而不是只补这一句。
+
+### §1823 `phy_wifi_enable_set(1)` **不是**缺失的那一句（真板实测）
+
+反汇编 `phy_wifi_enable_set`(0x42054dc8) —— 它只做一件事：
+
+```
+a8 = 0x6002600c
+if (enable) *a8 |= 2; else *a8 &= ~2;
+```
+
+真板读 `0x6002600c = 0x10000002` ⇒ **bit1 早就是 1**（libphy 在校准时置上了），
+所以这个调用对我们**没有作用**，加上去只是白改布局（还撞 §1813 的 thunk 陷阱）。
+⇒ §1820 的假设**排除**。`S3_PHY_WIFI_SET` 保持默认关闭。
+
+### §1824 剩下最可疑的：PHY **校准数据**
+
+同一块板、同一位置、同一信道（6）：
+
+| | 收到 weforpay.com（-52dBm） | 其它 AP |
+|---|---|---|
+| IDF scan 示例 | ✅ | 19 个 |
+| 我们的端口 | ❌（RX 环 600 次采样 + 全 DRAM 搜索都没有） | 一堆（410/CMCC-*/DELONG17B…） |
+
+我们跑的是 `register_chipv7_phy(init_data, **注入的 IDF cal 数据**, mode=2)`，
+而且真板日志里 **`rc=1`（CAL_DATA_CHECK_FAIL）→ 重试 rc=0** ——
+第一次校验失败说明**那份注入数据跟这块芯片/这次校准对不上**。
+IDF 示例刚才在这块板子上跑过，已经把**本机真实校准数据写进 NVS**，
+所以下一步应该：
+
+1. 从板子的 NVS 分区（或 IDF 的 `esp_phy` 日志）里**读出真实 cal blob**，
+   替换 `port/s3/idf_cal.h` 里注入的那份；或者
+2. 让 `register_chipv7_phy` 用 **mode=2 全校准**并且**不注入**任何数据
+   （确认 rc 一次就 0），再看能不能收到 -52dBm 的 AP。
+
+这两个都比继续补 OSI 调用更可能命中"低 20dB、强 AP 收不到"的病根。
+
+### §1825 校准数据不是（唯一的）原因；**我们自己的环内搜索也不可信**
+
+- 不注入 IDF cal 数据、让 `register_chipv7_phy(mode=2)` 做全校准：
+  `rc=1`（校验失败）→ 重试 `rc=0` 的行为**完全一样**，RX 依旧收不到
+  weforpay、RSSI 依旧 -86~-93 ⇒ 注入数据不是病根。
+- 更关键：用**同一个** `s3_buf_has()` 去搜一个**确定收得到**的字符串
+  `"CMCC"`（GDB dump 里满屏都是），结果是 **0 命中**
+  ⇒ **我们的环内搜索本身不可靠**（`0x60033088` 在某些时刻不是环基址，
+  校验 `desc->next == desc+4+8` 直接返回 0）。
+  ⇒ 之前"板子收不到 weforpay"的结论**证据不足**，必须先用 GDB 做
+  多次 RX 环 dump（那是可信的）重新确认。
+
+### §1826 下一步（优先级）
+
+1. **用 GDB 环 dump 重新确认**：固定 6 信道跑一轮，分多次（或让固件把
+   最近 N 帧的 SSID 拷到一块 DRAM 区）确认 weforpay 的帧到底有没有进 MAC。
+2. 如果**确实进不来**：对比 IDF 的 MAC/PHY 初始化（`wifi_hw_start` 里
+   我们绕过的部分），尤其是信道/带宽/`hal_mac_rx_filter` 的差异。
+3. 如果能进来而库丢了它：查 `scan_parse_beacon` 对**这帧特有 IE** 的处理。
+
+### §1827 环内搜索 806 次全空 —— 说明**搜的不是帧缓冲**
+
+加了计数器后真板读出：`g_s3_diag[36] = 806`（搜过 806 个描述符），
+但 `DE AD BE EF` 魔数和 `"CMCC"` **都是 0 命中**。而同一轮 GDB dump
+明明在 `desc->buf+48` 处能解出 SSID ⇒
+
+> `*(u32*)(0x60033088) & 0xFFFFF | 0x3fc00000` **不总是 RX 环基址**
+> （运行中它可能在变，或指向 TX/别的环），所以固件里那张"环"走的是错误内存。
+> **固件内的环搜索不可信，取证必须用 GDB attach 时读的实时环**
+> （`/tmp/desc.gdb` 那套：读 0x60033088 → 逐描述符 `x/48xb buf+88`）。
+
+结论：到目前为止，"板子收不到 weforpay" 仍然**只有 IDF 对照这一条强证据**
+（IDF 能扫到 -52dBm，我们扫不到），而不是帧级证据。下一轮第一件事：
+**用 GDB 在 6 信道 dump 3~5 次 RX 环**，看 weforpay 的帧到底有没有进 MAC。
+
+### §1828 本轮结论与下一步（交接）
+
+**已确认**
+- 目标 AP `weforpay.com`：**6 信道、RSSI -52、WPA2-Personal、非隐藏**
+  （IDF 官方 scan 示例在同一块板子上实测；共 19 个 AP）。
+- 我们的端口：扫描/收帧/TX/库定时器全部工作（7745 行、55 秒满跑、
+  200+ AP、probe 真发），但**就是收不到这一个 AP**。
+- 已验证换信道生效（固定 ch1 与 ch6 收到的 AP 集合完全不同）。
+- 排除：隐藏 SSID、`phy_wifi_enable_set`、PHY 校准数据注入、
+  自研环内搜索（不可靠）。
+
+**下一步（按顺序）**
+1. 用 GDB 在扫描期**多次** dump RX 环（`/tmp/desc.gdb`），确认
+   weforpay 的帧有没有进 MAC；同时读 `0x6002600c`/chm/RF 相关寄存器，
+   确定"我们以为在 6 信道"是否真的在 6 信道。
+2. 若确认收不到：逐句对比 IDF `esp_wifi_start` 后的 MAC 寄存器
+   （`0x60033084/88/8c`、`0x600330e4`、`0x60033c34`）与我们的差异。
+3. 若收到了但库丢掉：查 `scan_parse_beacon` 对那帧特有 IE 的处理
+   （Authmode WPA_WPA2_PSK + CCMP，和我们扫到的 410/CMCC 系差别不大）。
+
+**IDF 对照的可复现步骤**（下轮直接用）：
+
+```
+export IDF_TOOLS_PATH=/media/winger/inst_26/esp/.espressif
+. /media/winger/inst_26/esp/esp-idf/export.sh
+cp -r $IDF_PATH/examples/wifi/scan /tmp/idfscan && cd /tmp/idfscan
+idf.py set-target esp32s3 && idf.py build          # build/scan.bin
+esptool ... write-flash 0x20000 build/scan.bin    # 只写 app，不动 bootloader
+```
+
+### §1829 固定信道实验暴露的问题：`__real_set_channel_rfpll_freq(6)` 未必真调谐
+
+固定 ch6 的构建里，RX 环 dump 到的却是 `CMCC-6heT / CMCC-XsUc / MiFi-8910 /
+ChinaNet-hVF5` —— 而 IDF 的扫描表里 **MiFi-8910 是 4 信道**、`307` 才是 6 信道。
+⇒ 我们的"固定信道"没有真正生效（或只改了 RF PLL 没改 MAC 侧信道状态）。
+
+**这是当前最关键的未知数**：只要不能确定"此刻射频在哪个信道"，
+"我们收不到 weforpay" 这个结论就一直站不住（IDF 在 6 信道收得到它，-52dBm）。
+
+下一步必须：
+1. 找到能**读回**当前信道的地方（`chm` 的 home/current 只是软件状态；
+   RF PLL 频率寄存器或 PHY 的 channel 寄存器才是硬件真值）；
+2. 用 `wifi_set_channel_process()`（库自己那条路，**在扫描开始之前**调，
+   扫描期间它会被拒）把信道设成 6，再用 `cfg.channel=6` 锁住，
+   然后 dump RX 环确认能看到 weforpay。
+3. 这一步跑通之前，不要再改 RX/PHY 相关代码。
+
+### §1830 `cfg[8]=6` 改不动库的扫描信道（它的日志仍是 `channel=0`）
+
+即便在 `scan_start` 之前把 `cfg[32..39]` 清零、`cfg[8]=6`，
+库自己的日志仍然是：
+
+```
+[v4]wifi|ssid=?, channel=0, hidden=0, type=?, active=<0,0>, passive=0
+[v4]wifi|perform scan: ss_state=0x0, chan<0,0>, dur<0,0>
+[v4]wifi|first chan=0
+```
+
+⇒ **库根本不读我们这份 cfg**（或读的是另一份结构/全局 `gScanStruct`）。
+这条线索必须从反汇编 `wifi_scan_start_process` / `cnx_sta_scan_cmd`
+确认它到底从哪个偏移取 channel，才能把扫描锁到 6 信道。
+
+（本轮固定 ch6 的两次实验里 RX 环看到的 AP 集合都变了，但都不是 IDF 在
+6 信道上看到的那一组 —— 目标 AP 始终没出现。）
+
+### §1831 扫描信道真正的来源：ppTask 消息 `wifi_set_scan_params_process`
+
+反汇编 `esp_wifi_set_scan_parameters`(0x42043250)：
+
+```
+if (!wifi_init_completed()) return 0x3001;
+if (*(u8*)(g_ic+0x1E9) < 2) return 0x3002;
+msg = _malloc(68);            // 0x44
+msg[0] = 0x66;                // 代码 102
+msg[4] = wifi_set_scan_params_process;
+memcpy(msg+?, cfg, 44);
+... 投递给 ppTask ...
+```
+
+⇒ 扫描参数（含 `channel`、`scan_time`）是**通过 ppTask 消息**生效的。
+真板日志里 `Set scan defaults in ms : (0,0,0,0)` + `channel=0`
+说明这条消息**没有被正确应用**（或应用后又按默认值跑）。
+这就解释了为什么 `cfg[8]=6` 完全没用 —— 我们的 cfg 从来没真正进入
+`gScanStruct`/`app_scan_params`。
+
+**下一步唯一该做的事**：反汇编 `wifi_set_scan_params_process`(0x4203c4a0)
+与 `cnx_sta_scan_cmd`，确认：
+1. 它把 44 字节 cfg **拷到哪个全局**（`app_scan_params` 0x3fcd5bbc？）；
+2. `channel` 字段偏移（在 cfg 里是 8，但库内部结构可能不同）；
+然后我们**直接写那个全局**（或者直接调 `cnx_sta_scan_cmd`），把扫描锁到 6 信道。
+这比继续扫全信道更靠谱 —— IDF 已经证明目标 AP 就在 6 信道、-52dBm。
+
+### §1832 现成的"锁 6 信道"助手（`s3_lock_ch6_msg`，因 IRAM 满暂未启用）
+
+反汇编 `wifi_set_scan_params_process`(0x4203c4a0) 第一句：
+
+```
+a3 = *(u8*)(msg + 8)      ← **channel 字段在 msg+8**
+```
+
+所以"设置扫描参数"用的是**另一种消息布局**（不是 44 字节 cfg 原样）。
+据此写了一个 flash 助手：
+
+```c
+int s3_lock_ch6_msg(void) {
+    u32 m[16] = {0};
+    ((u8*)m)[0] = 0x66;     /* 消息码 102 */
+    ((u8*)m)[8] = 6;        /* channel = 6 */
+    return wifi_set_scan_params_process((void*)m);
+}
+```
+
+调用点已经接在 `s3_set_scan_params(cfg)` 之后（`S3_LOCK_CH6_MSG` 开关）。
+
+**但 IRAM 已经 0 余量**：一打开就 `region IRAM overflowed by 32 bytes`。
+下一轮先删掉几条 IRAM 里的诊断打印（`[seed]`×5、`[pm]`、`[chm]`、
+`[stascan]`、`[country]`，每条 10~20 字节）腾出 ~100 字节再开，
+然后看库日志里 `channel=6` 是否出现、RX 环能否 dump 到 weforpay.com。
+
+### §1834 扫描参数消息里 **channel 在 msg+8**（已按反汇编填 6）
+
+`s3_set_scan_params()`（flash）本来就会自己造一条码 102 的消息直接调
+`wifi_set_scan_params_process`，但 `msg[8]`（= **channel**）一直是 0
+⇒ 库的扫描永远 `channel=0`、信道列表为空、从不换信道。
+已在该函数里补：
+
+```c
+msg[8] = 6;    /* channel = 6，IDF 实测目标 AP 就在这里 */
+msg[9] = 0;    /* secondary = none */
+```
+
+真板仍打印 `ssid=?, channel=0` —— **但那条日志是 `esp_wifi_scan_start`
+打印我们传进去的 cfg（`S3_SCAN_BITMAP` 把 cfg[8] 清成了 0），不是参数消息
+生效后的值**，所以它不能作为判据。真正的判据是 `first chan=` 和
+RX 环里能不能 dump 到 weforpay.com —— 本轮结束时 `first chan` 仍是 0，
+还需要再确认 `wifi_set_scan_params_process` 的返回值（很可能是它内部的
+NVS 字节检查或 `g_ic+16` 检查把参数拒了）。
+
+### §1835 参数消息被接受（r=0）但信道没变 —— `msg+8` 不是 channel
+
+真板：
+
+```
+[sp] r=0 ch=6 sec=0                                      ← 参数消息返回 0
+[v4]wifi|ssid=?, channel=0 ...                            ← scan_start 打的是我们传的 cfg
+[v4]wifi|first chan=0                                     ← 扫描 FSM 里的"首信道"仍是 0
+```
+
+再回头看反汇编 `wifi_set_scan_params_process`：
+
+```
+a3 = *(u8*)(msg+8)
+...
+beqz a3, 0x4203c504      ← 它是个**开关**（type/flag），不是信道
+```
+
+⇒ `msg+8` 大概率是"扫描类型/passive 之类"的标志，**不是 channel**。
+所以这次改法无效。
+
+### §1836 下一轮最有效的一步：**采 IDF 固件同一时刻的寄存器现场做对照**
+
+既然 IDF 的 scan 示例在同一块板子上工作，最省时间的做法是：
+
+1. 烧 IDF 的 `scan.bin`（只写 0x20000），用 GDB **在它扫到 AP 后**停住，
+    dump 一组寄存器：`0x60033084/88/8c/90`、`0x600330e4`、`0x60033c34/38/3c`、
+   `0x60033020/24`、chm(`gChmCxt+80/82`)、以及 PHY 侧的 channel/PLL 相关寄存器；
+2. 烧回我们的固件，在扫描期 dump **同一组**寄存器；
+3. 逐项对比，差异就是"为什么 IDF 在 6 信道能收到、我们收不到"的答案。
+
+这比继续猜字段偏移快得多（我们已经有 IDF 可编译、可烧写、可 GDB 的完整环境）。
+
+### §1837 ★★★★★ **IDF 固件自打印寄存器现场**（不用 GDB，最可靠）
+
+给 `/tmp/idfscan/main/scan.c` 加了几行寄存器打印，真板输出：
+
+```
+REG 33084=80000000 33088=000eed48 3308c=000eed54 33090=010eed48
+REG 330e4=00007045 33c34=19a879e0 33c38=**0400041f** 33c3c=00000000
+REG 33020=ffffffff 33024=0001ffff 33000=eca28dcc 33040=eca28dcc
+REG 2600c=10000000 1c08c=03fff9f8
+        ⇒ 19 个 AP，weforpay.com 在列
+```
+
+我们的端口（GDB 读到的同组寄存器）：
+
+```
+33084=80000000 33088=000c8e1c 3308c=0 33090=010c8ea8
+330e4=0000700f 33c34=19a879e0 33c38=**0400061c** 33c3c=0
+33020=ffffffff 33024=0001ffff 33000=eca28dcc 33040=eca28dcc
+2600c=10000002 1c08c=...
+```
+
+**逐项差异**：
+
+| 寄存器 | IDF | 我们 | 备注 |
+|---|---|---|---|
+| `0x60033c38` | `0x0400041f` | `0x0400061c` | **IDF 多 bit0/bit1、少 bit10** ← 最可疑 |
+| `0x600330e4` | `0x00007045` | `0x0000700f` | IDF 有 bit2/bit6，我们有 bit1/bit3/bit12 |
+| `0x6002600c` | `0x10000000` | `0x10000002` | IDF **bit1 反而没置位**（§1823 的反证！） |
+| `0x60033c34` | 相同 | 相同 | MAC int_ena 一致 ✓ |
+| `0x60033020/24/000/040` | 相同 | 相同 | 过滤器/配置一致 ✓ |
+
+⇒ 下一个实验：把 `0x60033c38` 的 bit0/bit1 打开（OR 3），看 RX 环能否 dump 到
+weforpay.com。这是目前**唯一**明确的寄存器差异。
+
+### §1838 补 `0x60033c38` 的 bit0/bit1 —— **无效**
+
+`S3_WDEV_INT_FIX`：每次 poll 里把 `0x60033c38` 的 bit0/bit1 置上（对齐 IDF 的
+`0x0400041f`）。真板跑满 7742 行，但 RX 环 dump **仍然没有 weforpay**
+（只有 410 / CMCC-ftCS / CMCC-dGXx）。
+
+⇒ 这两位不是关键差异。
+
+### §1839 下一轮建议（按信息量排序）
+
+1. **扩大寄存器对照面**：IDF 那边把 `0x6003307c/80/a0`、`0x60035000-0x60035xxx`
+   （PWR/WDEV 块）、`0x6003303c`、PHY 的 channel/带宽寄存器都打出来，
+   我们也 dump 同一组；差异项就是候选。
+2. **确认扫描时射频真的在 6 信道**：IDF 打印 `first chan`/`chan<...>` 时是真的
+   在不同信道；它的 `0x6003308c`（rxdscrnext）在扫描中每帧都在变
+   （我们读到一直是 0）。这条本身就说明 IDF 的 RX DMA 在跑、我们的没跑起来 ——
+   但我们的确能收到**某些** AP，所以更像是"某些信道/带宽上收不到"。
+3. 若一定要快速拿到目标：**在 IDF 示例里直接把 weforpay 的 BSSID/信道打出来**，
+   然后我们固定信道 + 固定 BSSID 直连（`bssid_set=1`），跳过扫描。
+
+### §1840 ★★★★★ 从 IDF 拿到目标 AP 的 BSSID/信道，打开 `S3_BSSID_DIRECT2` 后 **TX 真的发帧了**
+
+IDF 示例加一行 bssid 打印后实测：
+
+```
+I (2795) scan: SSID  weforpay.com
+I (2795) scan: BSSID **dc:d8:7c:5a:7a:46  ch=6**  RSSI -53
+```
+
+端口里**早就**有对应的开关 `S3_BSSID_DIRECT2`（§816 就写死了同一个 BSSID）：
+`cfg[100]=1 (bssid_set)`、`cfg[101..106]=BSSID`、`cfg[107]=6 (channel)`，然后
+`esp_wifi_associate` → `esp_wifi_connect_internal()`。
+
+打开它之后真板变化非常明显：
+
+| 指标 | 开之前 | 开之后 |
+|---|---|---|
+| `[tx] tx=`（帧计数） | 恒 1（只有 1 个 probe） | **2 → 3 → 4，57 次打印稳定在 4** |
+| `[v4]wifi|connect status` | 一直是 0 -> 0 | **-324891188 -> 16893081（状态真的动了）** |
+
+⇒ **认证/关联的发送路径是通的**（库在收到 connect 后真的构造并发出了帧）。
+剩下的拦路虎还是 pp 队列：从第 690 行开始又出现
+`connect status 1070359000 -> 1070360940`，随后 5263 次
+`pp task q full` + `ioctl: failed to post WiFi task`，15 秒后关联超时。
+
+### §1841 下一轮：先解决 pp 队列满，再看 auth/assoc 交换
+
+现在 connect 已经会发帧了，但**后续步骤（等 auth 响应、assoc 请求）都要走
+ppTask 的 ioctl 队列**，而那条队列几乎立刻被灌满（5263 次投递失败）。
+优先级：
+1. 找出是谁在 350 次/秒地投 ioctl（大概率是 connect 重试 + 我们
+   `s3_wifi_wait_connected` 每轮调 `sta_get_ap_info`）；
+2. 让 ppTask 真正消费（它 `[p2] st=0`，但 recv 计数在涨 —— 说明在收，
+   只是生产太快）；
+3. 或者干脆把 `sta_get_ap_info` 那类调用从等待循环里去掉，等库自己完成
+   auth/assoc 后用 `[v?]wifi|connect status` 判断。
+
+同时可以顺手验证：dump TX 侧（`eb_space`/`pp_sig_cnt`）确认那 4 帧是
+auth 还是 deauth，以及有没有收到 auth response。
+
+### §1842 `S3_QUEUE_SLACK` 之前**根本没编进构建**（队列容量只有 1！）
+
+真板 SDIAG（`0x50000320`）：`item=3fcc11b0 count=1 ticks=1 0xBAD10003`
+⇒ `s3_w2c_queue_put` 在 **count=1** 时就返回 -3（满）——
+说明那条 ioctl 队列的**容量就是 1**。
+
+原因：`osi_wifi_create_queue` 里的扩容代码
+
+```c
+#ifdef S3_QUEUE_SLACK
+    len = len * 2u + 16u;
+#endif
+```
+
+**这个宏从来没在所有构建脚本里定义过**（grep 不到）⇒ 库传什么容量就是什么，
+而 ioctl 队列传的 len=1 ⇒ 一投就满。
+
+本轮打开 `-DS3_QUEUE_SLACK` 后：`pp task q full` 从 **2630 → 1098** 次，
+日志 7094 行，TX 仍然停在 4 帧、仍然关联超时（但队列压力明显下降）。
+
+⇒ 下一轮继续：确认还有哪个队列容量太小（可能是另一个 `_wifi_create_queue`
+调用点），以及 ppTask 消费速率；队列彻底不溢出之后，auth/assoc 才有机会完成。
+
+### §1843 `-3` 不是"容量 1"——失败队列的真实字段
+
+真板读 SDIAG 里的失败现场：
+
+```
+0x50000320: item=3fcc11b0 count=1 ticks=1 0xBAD10003
+```
+
+- `0x3fcc11b0` 里放的**不是消息体**，而是字符串 `"[http] demo rc=%d\n"`
+  （也就是我们 https demo 的格式串）⇒ 这条"消息"是**野指针/复用内存**；
+- 队列对象 `0x3fcc6e2c`：`{self, buf, rd=0, **cap=8**, itemsize=0x1a0(416),
+  count=1, ...}` ⇒ 容量 8、里面 1 条，**根本没满**。
+
+⇒ `s3_w2c_queue_put` 返回的 `-3` **不是"队列满"**，而是内核队列在
+`timeout=1` 下的某种失败（很可能是"等空闲槽超时"或参数校验）。
+结合 `pp task q full: s=1070355344 p=0`（库自己那条日志），
+真正的瓶颈是：**库往一条 8 深、416 字节/元素的队列里每秒投 350 条**，
+而消费者（ppTask）处理不过来 —— 不是容量配错。
+
+下一轮方向：
+1. 降生产速率：找出 350 次/秒的来源（大概率是 connect 重试定时器 +
+   我们等待循环里的 `sta_get_ap_info`）；
+2. 或提升消费：让 ppTask 拿到更多 CPU（`os_task_delay` 已经试过，没变），
+   或者直接在我们的 poll 里替它处理掉一部分消息。
+
+### §1844 ★★★ ioctl 洪水**根因就是等待循环里的 `esp_wifi_sta_get_ap_info`**
+
+真板对照（同一构建只差这个开关）：
+
+| | `pp task q full` 次数 | 日志行数 |
+|---|---|---|
+| 保留 `sta_get_ap_info`（每轮一次 ioctl 投递，库内部还会重试） | **2630 → 1098**（开了 QUEUE_SLACK 之后） | 7094 |
+| `S3_NO_APINFO`（删掉它，只用 `g_sta_connected_flag` 判断关联） | **0** | 800 |
+
+⇒ 那条 350 次/秒、5263 次投递失败的洪水**完全是这个调用造成的**。
+
+### §1845 等待循环的时间尺度也不对（`S3_WAIT_REAL` 已加）
+
+`wait_connected` 每轮只 `s3_delay_advance(100)`（虚拟时间，瞬间返回）并
+`waited += 10`，于是 `wait_connected(15000)` 本该跑 1500 轮、真实 15 秒，
+但真板上几十毫秒就"超时"了 —— 认证/关联的空中交互根本没有时间窗
+（`tx` 停在 4 帧就是证据）。
+
+已加 flash 助手 `s3_real_wait_ms(10)`（ccount 忙等 + 每 1ms 泵 MAC 事件），
+每轮补 10ms 真实时间。
+
+### §1846 现状与下一步
+
+- 真板：800 行，`q full` = 0，`tx=4`（有 4 帧发出去），仍然"关联超时"。
+- 等待循环只跑到 ~57 轮就退出（`waited` 才 570ms，不到 15000）——
+  **说明循环还有别的出口**（`r == 0` / 某个 break），下一轮先查这个，
+  再看这 4 帧 auth 有没有收到 response（dump `eb_space`/rx 环）。
+
+### §1847 `S3_WAIT_REAL` 插错了地方（已改正）+ 串口在 11.8s 之后掉字
+
+- `s3_real_wait_ms(10u)` 第一次被插进了 **扫描循环**（`s3_delay_advance(100u)`
+  有两处），connect 等待循环里反而没有。已把它挪到
+  `s3_wifi_wait_connected()` 的 `s3_delay_advance(100)` 之后。
+- 真板时间戳：`[cone]` 9.99s → 之后日志到 11.83s 就**完全没有输出**了。
+- 但 RTC 阶段码 `0x50000A10 = **0x1020**` —— 那是 https demo 跑完后才写的
+  ⇒ **流程其实跑完了**（含 2000 次 lwip_poll 和 https demo），
+  只是 **USB-Serial-JTAG 在 11.8s 之后掉字**（本端口历史上也有过）。
+  ⇒ 以后判断"是不是挂死"必须看 RTC 阶段码（0x50000A10），不能只看串口。
+
+### §1848 关联失败的现状（下一轮主攻）
+
+- `tx=4`（4 帧发出），`connect status` 真的在跳变，但**没有任何 auth response**
+  进入处理（`g_sta_connected_flag` 恒 0）。
+- 等待循环现在有真实 15 秒时间窗，库仍然没完成认证/关联。
+- 线索：
+  1. 那 4 帧到底是 auth 还是 deauth？-> dump TX 侧（`eb_space`、`pp_sig_cnt`）；
+  2. 我们发出去的 auth 帧 **SA/BSSID/SSID** 是否正确（`[v2]wifi|m f probe req l=0`
+     说明库自己都认为某些帧格式不对）；
+  3. AP 是 WPA2-PSK + CCMP，auth（open system）应该先成功 —— 如果
+     auth response 收不到，回到 RX：我们仍未在 RX 环里 dump 到该 AP 的任何帧。
+
+### §1849 ★★★★ 根因候选：`ieee80211_send_setup` 拿到的**帧缓冲指针是 0**
+
+在 `__wrap_ieee80211_send_setup` 里记录帧内容（fc / SA / DA），真板读出：
+
+```
+g_s3_diag[35] = 0     ← 帧控制字节 = 0（说明 a2 == 0，没有帧缓冲）
+g_s3_diag[37] = 0     ← SA = 0
+g_s3_diag[38] = 0
+g_s3_diag[39] = 0     ← DA = 0
+g_s3_diag[6]  = 1     ← 只调过 1 次 send_setup
+```
+
+⇒ 库在构造管理帧时 **`buf = NULL`**（`ieee80211_getmgtframe`/`esf_buf_alloc`
+失败或参数位置错位），所以：
+
+- `[v2]wifi|m f probe req l=0`（库自己都知道帧长度是 0）；
+- 管理帧发出去的是**空/畸形帧**，AP 不会回 auth response；
+- 这正好解释"tx 计数在涨、但永远没有 auth response、永远关联超时"。
+
+**下一轮首要任务**：查 `esf_buf_alloc` 在 TX 路径上为什么返回 NULL：
+1. dump `g_eb_list_desc[idx]` 的 `{cap@16, count@14, type@8}` 与"库请求的 type"，
+   看是哪一类池子拿不到；
+2. 若是 type=9（cache TX，真板 cap=0）→ 让 `cache_tx_buf_num` 生效或
+   强制 `esf_buf_setup` 给 idx9 分配到非零容量；
+3. 也可能是我们 wrap 的 `ieee80211_send_setup` 参数位置错了（`a2` 其实不是 buf），
+   用 IDF 的 send_setup 调用点反汇编确认参数顺序。
+
+### §1850 TX 路径取证：`ic_tx_pkt` 收到的是**合法 EB**、返回值 0
+
+```
+g_s3_txarg = 0x3fcd322c   ← EB 指针（在 WiFi 堆里，字段都是合法指针）
+g_s3_txret = 0            ← ic_tx_pkt 返回成功
+g_s3_diag[5] = 4          ← 调了 4 次
+```
+
+EB 头：`{next=0, buf=0x3fcd325c, ..., type=1, ...}`，其 `buf` 处是 TX 描述符
+（`0xc003d050 ...`）。⇒ **TX 入队/提交是成功的**，问题不在"分配不出来"。
+
+再结合 §1849（`send_setup` 的 buf=0）：
+`send_setup` 那次调用很可能是**库的另一条内部路径**（帧头已经由别处填好），
+所以 buf=0 未必是致命错误 —— 我们**已经把自己的 probe 从空中收回来过**
+（RX 环里那条 SA=cc8d:a2:ec:99:c4、带 "weforpay.com" 的定向 probe）⇒
+**MAC/PHY 的发射链路是通的**。
+
+### §1851 现在最可疑：**发帧时的信道 ≠ 6 信道**
+
+我们已经证明：
+- AP 在 6 信道（IDF，-53dBm）；
+- 我们的定向 probe 真的发出去了（空中回环能收到，SSID 正确）；
+- **但 AP 从来没有回应**（probe response / auth response 都没有）。
+
+如果我们在 1/11 信道上发 probe，6 信道的 AP 收不到、自然不回应 ✓ 完美解释。
+而"固定 6 信道"的实验中 RX 环里却出现 ch4/ch11 的 AP ⇒ 我们的
+`__real_set_channel_rfpll_freq(6)` 并**没有真正把射频调到 6**（或它在
+扫描 FSM/我们自己的 sweep 之间被来回改）。
+
+**下一轮第一件事**：在**发射那一刻**读回射频信道（比如在 `__wrap_ic_tx_pkt`
+里读 PHY 信道寄存器并记进 diag），确认 probe/auth 是在哪个信道发出的。
+如果确实不对，就改成"用库自己的 `wifi_set_channel_process(6)` 设一次、
+之后**完全不动**射频"，再发 probe 验证 AP 是否回应。
+
+### §1852 ★★★ 发帧时的信道实测 = **1**（不是 6）
+
+在 `__wrap_ic_tx_pkt` 里读 chm 的当前信道（`g_chm+82`）：
+
+```
+真板：g_s3_diag[17] = 1        ← 发帧那一刻 chm current = 1
+```
+
+而目标 AP 在 **6 信道**（IDF，-53dBm）⇒ **我们的 probe/auth 全在 1 信道上发**，
+AP 根本收不到，自然没有 probe response / auth response，
+于是"tx 计数在涨、永远关联超时"。
+
+补充取证：
+- 扫描期间调 `wifi_set_channel_process(6)` 会被库拒绝（"cannot set channel"）；
+- 关掉我们自己的 RF sweep 后，**chm 的 home/current 都是 6**
+  （`gChmCxt+80/82 = 06 00 06 00`）；
+- 但外层 `esp_wifi_connect` 仍然打印 `failed to get bss for bssid=0:0:0:0:0:0`
+  并且 `tx` 不涨（**根本没发帧**）—— 它在"找 BSS"这一步就失败了，
+  即使 STA config 里 `bssid_set=1` + BSSID（字段偏移已按 IDF 头文件核对：
+  ssid@0, pass@32, scan_method@96, **bssid_set@100, bssid@101, channel@107** ✓）。
+
+⇒ 下一轮两条腿：
+1. 让 connect 真正发帧：把 `scan_method` 强制成 `WIFI_ALL_CHANNEL_SCAN`(0)，
+   或者干脆在扫描表里**预先塞一个 BSS 条目**（§RC_SEED 那套 `cnx_add_rc`）；
+2. 发帧前确认 chm current = 6（关掉 sweep 时已经是对的）。
+
+### §1853 本轮结论：卡在**库的 connect 找不到 BSS**（还没进到"发 auth"）
+
+- 打开 `S3_BSSID_DIRECT2`（bssid_set=1 + BSSID + channel=6）后，
+  **扫描循环里那次 connect（i=50）会把帧发出去**（`tx=4`）；
+- 但**外层** `esp_wifi_connect_internal()`（扫描结束后那次）打印
+  `failed to get bss for bssid=0:0:0:0:0:0`、`tx` 不涨 ⇒ 它在
+  `cnx_find_bss` 就失败，**根本没到发帧**；
+- `wifi_connect_process` 反汇编链：NVS 字节检查 → `ieee80211_sta_connect`
+  （里面再按 SSID 查扫描表/RC list）；
+- STA config 的字段偏移已按 IDF 6.0.1 头文件核对无误
+  （ssid@0, pass@32, scan_method@96, bssid_set@100, bssid@101, channel@107）。
+
+⇒ 库里"发帧"这条路是通的（i=50 那次证明），但"找 BSS"这条路在
+我们的扫描表是空的时候会直接放弃。**最直接的下一步**：
+用 `S3_RC_SEED` 那套 `cnx_add_rc(slot)` **手工塞一个 bss_info**
+（BSSID=dc:d8:7c:5a:7a:46、channel=6、SSID=weforpay.com），
+让 `cnx_find_bss` 能命中，然后 `esp_wifi_connect` 才会真的发 auth。
+
+### §1854 会话交接（截至本轮）
+
+**能用的（真板已验证）**
+- 固件稳定跑满 55 秒（§1795 的 ioctl NULL 保护 + §1821 防尾调用）；
+- RX 链路：`hal_sniffer_disable()` 之后正常收帧（能解出真实信标）；
+- TX 链路：管理帧真的发到空中（RX 环能回环收到我们自己的定向 probe）；
+- 扫描：60 轮、200+ AP、库定时器在跑（`tfir`）、probe 真发；
+- pp 队列：`q full` 从 2630 → **0**（§1842/§1844）。
+
+**还没通**
+1. **关联**：`cnx_find_bss` 找不到 BSS（扫描表在我们流程结束时被清空）；
+2. 关联之后的 WPA2 4-way（`wpa_cb` 表里 +4 槽还是返回 0 的空函数，§1773）；
+3. DHCP / DNS / TLS（demo 已经能跑到 `DNS 解析失败`，说明 lwIP 起了但没网）。
+
+**建议的下一轮顺序**
+1. `cnx_add_rc` 手工塞 BSS → 让 connect 发 auth；
+2. 若 auth 有 response → 继续 assoc；没 response 就 dump 空中对比
+   （IDF 的 auth 帧 vs 我们的）；
+3. assoc 成功后再补 `wpa_cb` 真实现（EAPOL/4-way），最后才是 DHCP/TLS。
+
+### §1856 手工塞 RC list（`s3_seed_rc`）——代码就绪，但 **IRAM 差 44 字节**
+
+按 §1853 的思路写了 flash 助手 `s3_seed_rc()`：
+
+```c
+slot = g_cnxMgr + 8 + 2*0x3c8;      // 静态池 slot（用符号算，不再写死地址）
+memset(slot, 0, 0x3c8);
+*(u32*)slot = *(u32*)g_ic;          // §835 的 fatal 检查
+slot[4..9] = dc:d8:7c:5a:7a:46;     // 目标 AP 的 BSSID
+cnx_add_rc(slot);
+```
+
+调用点放在**flash** 的 `s3_set_scan_params()` 里（扫描前）。
+
+结果：`region IRAM overflowed by 44 bytes`。
+原因：`s3_wifi_scan` 那边的调用点被移除后，IRAM 仍然是满的
+（这份固件的 IRAM 余量本来就是 0，任何净增加都过不去；
+连 `[rcseed]` 的格式串（.rodata 进 IRAM）都值 44 字节）。
+
+⇒ 下一轮先**腾 IRAM**（`[seed]×5`、`[pm]×2`、`[chm]×2`、`[stascan]`、
+`[country]`、`[bmp]`、`[pmoff]` 这些诊断打印每条 10~20 字节，
+删 5~6 条就够 100+ 字节），再打开 `S3_RC_SEED_NEW` 验证。
+
+### §1858 扫描前锁 6 信道（`S3_LOCK_CH6_HERE`）——仍收不到目标 AP
+
+在 `s3_set_scan_params()`（flash、扫描开始前）同时做
+`wifi_set_channel_process(prm[8]=6)` 和 `__real_set_channel_rfpll_freq(6)`：
+
+- 构建/运行正常（727520 B、680 行）；
+- 但 RX 环 dump 里仍然只有 `410` / `ChinaNet-309` 等，
+  **没有 weforpay.com**；`tx=1`（connect 也没有发帧）。
+
+⇒ 要么这两个调用都没真正改变射频（和之前"固定 ch6 却收到 ch4 AP"一致），
+要么我们对这个 AP 的接收确实有问题。**下一步必须先在硬件层确认当前信道**
+（PHY 的 channel/PLL 寄存器真值），否则所有"换信道"实验都是在猜。
+
+### §1859 收工状态（本轮结束）
+
+- 工作区干净，所有改动已提交（`f8c4843` 之后的 §1858 代码在 `S3_LOCK_CH6_HERE` 里，默认关）。
+- 真板当前固件：727552 B（sweep ON），794 行日志、`[cone]` 会出现、TX 发 4 帧。
+- 目标未达成：**关联仍未建立**（`cnx_find_bss` 失败 / 发帧无 response），
+  之后还有 WPA2 4-way、DHCP、DNS、TLS。
+- 关键交接：§1854（已验证能力 + 剩余三步）、§1856（RC seed 代码就绪、缺 44B IRAM）、
+  §1858（锁信道无效，需先读硬件信道寄存器）。
+
+### §1860 TL;DR 交接（新会话从这里开始读）
+
+**目标**：在 ESP32-S3 真板上用 c6LOS 跑通 WiFi STA → 关联 → WPA2 → DHCP → 取
+`https://www.qq.com`。**当前未达成**，卡在"关联"这一步。
+
+**已经跑通的（都有真板证据）**
+1. 固件稳定：55 秒满跑，不再崩（§1795 `S3_IOCTL_GUARD` 挡 ioctl NULL 消息；
+   §1821 防尾调用 thunk）。
+2. RX：`hal_sniffer_disable()`（置 `0x600330e4` bit0..3）之后正常收帧，
+   能解出真实信标（410/CMCC-*/DELONG17B/ChinaNet-309…）。
+3. TX：管理帧真的发到空中（我们自己的定向 probe 能从 RX 环回环收到，
+   SA=cc:8d:a2:ec:99:c4、SSID 正确、`ic_tx_pkt` 返回 0）。
+4. 扫描：60 轮、200+ AP、库定时器在跑（`tfir`）、`esp_wifi_scan_get_ap_num` 能读到 300+。
+5. pp 队列/ioctl：`q full` 从 2630 → **0**（§1842 `S3_QUEUE_SLACK` 之前从没编进构建；
+   §1844 洪水根因是等待循环里的 `esp_wifi_sta_get_ap_info`）。
+
+**目标 AP 的已知事实（IDF 官方 scan 示例实测）**
+`weforpay.com`：**BSSID dc:d8:7c:5a:7a:46、信道 6、RSSI -53、WPA2-Personal、非隐藏**。
+
+**卡点**：我们的端口在任何信道/任何配置下都**收不到这个 AP 的任何帧**，
+而 IDF 用同一块板、同一位置能收到 ⇒ 差异在 MAC/PHY 配置（寄存器对照见 §1837，
+已排除 phy_wifi_enable_set / 校准数据 / 0x60033c38 bit0,1）。
+
+**下一轮最值得做的三件事**
+1. **先证伪"信道"**：在 IDF 示例里 `esp_wifi_set_channel(6)` 后立刻
+   `esp_wifi_scan_start(定向 SSID)`，确认 IDF 在**固定 6 信道**也能收到它
+   （排除"IDF 是扫别的信道扫到的"）。若是 —— 就把 IDF 的 **完整 MAC/PHY
+   初始化序列**（`esp_wifi_start` 内）逐句对到我们的 `s3_wifi_associate`。
+2. **TX 侧对比**：用 IDF 的 sniffer 或我们自己的回环，抓一帧 IDF 发的
+   probe request 和我们发的，逐字节 diff（我们的帧 SA/SSID/BSSID 都对，
+   但 AP 不回应 —— 只能是信道或 PHY 速率问题）。
+3. 关联一旦成功，后面按 §1854 的顺序：WPA2 4-way（`wpa_cb` 表要真实现）→
+   DHCP → DNS → TLS。
+
+**可复现构建开关（当前最好）**：见 §1804/§1828 的 EXTRA 列表 + 本轮新增
+`S3_NO_APINFO -DS3_WAIT_REAL -DS3_QUEUE_SLACK -DS3_BSSID_DIRECT2 -DS3_RF_SWEEP_ONLY`。
+镜像 727552 B，flash 到 **0x20000**，抓包 `tools/cap.py -t 55`。
+
+### §1861 NVS 里的 PHY 校准数据尝试（未完成，别重复踩坑）
+
+想直接拿 IDF 刚写进 NVS 的 cal_data 覆盖我们的注入：
+
+```
+esptool read-flash 0x9000 0x6000 /tmp/nvs.bin
+搜 MAC cc:8d:a2:ec:99:c4 → 在 0x1060；往前 4 字节是 NVS 条目头
+（a3 9a b3 ab），后面是大片 ff
+```
+
+- 从 0x105c 取 1904 字节：**非零 1597**，而我们当年的注入是 **469/1904**
+  ⇒ 两者不是同一份东西（我大概率把 NVS 条目头/其它数据当成了 blob）；
+- 我们的注入里版本号 `c7 02 00 00` 在**偏移 0**，而 NVS 里 `c7 02` 在
+  blob 起点后 **0x5c** 处 ⇒ 结构布局也对不上。
+
+⇒ 没有可靠的 NVS blob 定位方法之前，**不要替换 `port/s3/idf_cal.h`**
+（现有的注入能让 PHY 起来、RX 收到大把 AP，换错了会直接聋）。
+
+### §1862 ★★★★★ 目标 AP 的信标实测（IDF promiscuous 抓包）
+
+在 IDF 的 scan 示例里加了一个 promiscuous 回调（只匹配 beacon + SSID 含
+"weforpay.com"），真板 2.5 秒抓到的结果：
+
+```
+I (3105) SNIF: WEFOR len=**342** rssi=-53 rate=0 sigmode=0 mcs=0 bw=0 ch=6
+... 每 100 ms 一条，连续 25 条，RSSI -52 ~ -54
+```
+
+**关键**：`len = 342` —— 这个 AP 的信标**特别大**（我们平时在 RX 环里看到的
+信标都是 176~236 字节，比如 410=232、CMCC-ftCS=184、CMCC-dGXx=176）。
+
+我们的端口在多次（≥6 次、不同时刻）RX 环 dump 里**一次都没出现它**，
+而其它 AP 稳定出现。
+
+⇒ 下一轮重点：**为什么 342 字节的管理帧进不了我们的 RX 环**：
+1. 检查 RX 块/描述符的 **缓冲大小** 是否 ≥ 342+（`wDev_Rxbuf_Init` 每个块
+   3×4KB，理论上够，但要确认描述符里的 buffer 长度字段）；
+2. 检查 `rx_mgmt_buf_num`/`rx_mgmt_buf_type`（我们 config 里这两个值是多少）；
+3. 用 IDF 抓同一时段的 176~236 字节信标做对照（它都能收到 ⇒ 不是信道问题）。
+
+### §1863 ★★★ PHY 校准数据**已确认与真板 NVS 一致**（排除校准问题）
+
+从板上 NVS 分区（`esptool read-flash 0x9000 0x6000`）里按 NVS 条目结构解析：
+
+```
+0x1700: 条目头 span=61，key="cal_data"
+0x1720: blob 起点 = **c7 02 00 00 | cc 8d a2 ec 99 c4 | ...**
+        （版本 0x2c7、MAC 正确、非零 469 字节 / 1904）
+```
+
+和 `port/s3/idf_cal.h` 里我们注入的 `s3_idf_payload`（469 字节、134~136 段）
+**逐字节一致** ⇒ 校准数据没有陈旧/缺失，PHY 校准**不是**收不到该 AP 的原因。
+
+（顺带确认 `s3_idf_payload` 在 **DRAM** 0x3fcad48c，不占 IRAM。）
+
+### §1864 ★★★★★ 目标 AP 的信标 342 字节（IDF promiscuous 实测）
+
+IDF 示例里加 promiscuous 回调只抓 beacon + SSID 含 weforpay.com，2.5 秒内：
+
+```
+WEFOR len=**342** rssi=-53 rate=0 sigmode=0 mcs=0 bw=0 ch=6   （每 100ms 一条）
+```
+
+我们平时在 RX 环里看到的信标只有 176~236 字节（410=232、CMCC-ftCS=184、CMCC-dGXx=176）。
+⇒ **这个 AP 的信标特别大**，值得怀疑"大帧进不了我们的 RX 环"（缓冲/长度字段）。
+
+### §1865 校准数据**已确认与真板 NVS 一致**（排除校准）
+
+`esptool read-flash 0x9000 0x6000` 解析 NVS：`cal_data` 条目（span=61）的数据在
+0x1720，开头 `c7 02 00 00 | cc 8d a2 ec 99 c4`，非零 **469/1904** 字节 ——
+和 `port/s3/idf_cal.h` 里注入的 `s3_idf_payload` **逐字节一致** ⇒ 校准没问题。
+
+### §1866 ★★★★★ ppTask / ioctl 分发的完整取证链（本轮最深的发现）
+
+1. `esp_wifi_connect_internal()` 走 `ieee80211_ioctl()`：
+   - 分配 24 字节消息，`msg[0] = 3`（码）、`msg[4] = wifi_connect_process`、
+     `msg[12] = &g_ic`；`msg[16] = _wifi_thread_semphr_get()`（同步等待用）。
+2. 消息经 `_queue_send` 投到 **xphyQueue**（真板消息环：qh=WQ+4 ✓）。
+3. ppTask 确实在消费：`_queue_recv` 被调 **433 次**、返回 429 次（`0x50000EE0`）。
+4. **但 `wifi_connect_process` 从来没被调用**：库日志里没有
+   `Start wifi connect`（只有我们手工直调那次出现过）。
+5. 我们那次手工直调拿到 `0x3007`，库日志同时打出
+   `sta is connecting, return error` —— 证明**第一次** connect 其实已经
+   "启动成功"（`Start wifi connect`），我们的重复调用被拒。
+6. 用 `msg+4` 里库自己写的函数指针调用也不行：**消息在分发后就被 free 了**，
+   我们抓到的指针指向已复用内存（真板每次读到的 handler 地址都在变：
+   0x4203c4c4 → 0x4203c540 → 0x4203c550 → 0x4203c588 → 0x4203c598）。
+
+⇒ **下一步聚焦点**：ppTask 收到 24 字节消息后是怎么分发的。
+   `ppTask` 的大值分支（`sig > 32`）是 `l32i a5, a5, 0; jx a5` —— 把收到的
+   **第一个字**当函数指针跳转。而 ioctl 消息的第一个字是 **0x303（码+标志）**，
+   不是函数指针 ⇒ 要么队列元素是 8 字节（[0]=sig、[4]=msg），要么
+   ioctl 消息该投到**另一条队列**。**这就是下一轮要钉死的一点**：
+   用 GDB 在 ppTask 里断点看 `a1[0]/a1[4]` 到底是什么。
+
+### §1867 同步 ioctl 的两次尝试（都不成立，代码保留在开关后面）
+
+**(a) `--wrap=current_task_is_wifi_task` 强制返回 1**（`S3_SYNC_IOCTL`）：
+库里的 `current_task_is_wifi_task` 和调用点在**同一个目标文件**，链接器本地解析，
+`--wrap` 拦不到（真板行为无任何变化）。
+
+**(b) 临时把 `s_wifi_task_hdl` 改成当前任务 id**（§1873b）：
+`current_task_is_wifi_task() = (_task_get_current_task() == s_wifi_task_hdl)`，
+真板取证：swap 前 `hdl=2`（ppTask）、swap 后 `=1`（初始化任务）✓ 生效。
+但 `esp_wifi_connect_internal()` 进去之后**整个流程卡死**（日志停在
+`[zalloc] n=24` —— 正是 connect 消息分配），说明同步分支里的
+`ieee80211_ioctl_process` → `wifi_connect_process` → `ieee80211_sta_connect`
+这条路会在我们的上下文里挂住（大概率卡在 `cnx_sta_connect_cmd` 里的某个锁/信号量）。
+⇒ 已关闭（`S3_SYNC_IOCTL` 不在构建里），基线回到 **799 行 / `[cone]` 正常**。
+
+### §1868 下一轮唯一要钉死的问题
+
+**ppTask 收到 24 字节 ioctl 消息后到底怎么分发。**
+- 事实：消息进了 xphyQueue ✓、ppTask 在消费（433 次 recv）✓、
+  但 `wifi_connect_process` 一次都没跑（库里没有 `Start wifi connect`）。
+- `ppTask` 的大值分支：`l32i a5, a5, 0; jx a5` —— 把收到的**第一个字**当函数指针。
+- 所以要么队列元素是 **8 字节**（[0]=sig/[4]=msg），要么 ioctl 消息其实是
+  投给**另一条队列**（不是 xphyQueue）。
+- 验证方法（下一轮第一步）：GDB 在 `ppTask` 的 `_queue_recv` 返回后
+  （entry+0x37）断一次，打印 `a1[0]`/`a1[4]`；或者在 `wifi_connect_process`
+  真入口（真板 `msg[4]` 里那个地址，如 0x4203c540）设断点看有没有命中。
+
+### §1869 ★★★★★ **pp 队列的元素是 8 字节 `{sig, msg}`**（本轮最硬的证据）
+
+GDB 直接 dump `xphyQueue` 的对象和缓冲区（不用断点，纯读内存，可靠）：
+
+```
+xphyQueue = 0x3fcc6e38
+  +0 = 0x3fcc6e38   (self)
+  +4 = 0x3fcc6e78   (buf)
+  +8 = 0x00000000
+  +12= 0x00000008   (cap = 8 槽)
+  +16= 0x000001a0   (head)
+  +20= 0x00000001   (tail)
+  +24= 0x0000000f   (count = 15?!)
+  +28= 0x0000000e
+
+buf (0x3fcc6e78) 内容：**每 8 字节一组**
+  06 00 00 00 | 88 7b cc 3f      → {sig=6, msg=0x3fcc7b88}
+  06 00 00 00 | 88 7c cc 3f      → {sig=6, msg=0x3fcc7c88}
+  06 00 00 00 | 88 7f cc 3f      → {sig=6, msg=0x3fcc7f88}
+  ...
+```
+
+⇒ ioctl 消息是 `{sig=6, msg}`,投到 xphyQueue,ppTask 用
+`l32i a5, a1, 0`（sig）/`l32i a10, a1, 4`（msg）取,**sig=6 走跳转表**。
+我们的 `_queue_recv` 也把 8 字节原样拷贝 ✓ —— 格式**没问题**。
+
+### §1870 ppTask 早退（新线索）
+
+`[tks]` 打印：**第 207 行时 n=2（ppTask 在），第 220 行起就只剩 n=1** ——
+ppTask 在开跑 1~2 秒内就从任务表里消失（要么退出、要么永久阻塞）。
+我们记录的 4 次 `_queue_recv` 都是 `r=0`（成功）、`count=12`，
+而且**队列指针变过**（3 次 0x3fcc6e0c、1 次 0x3fcc6e38）
+⇒ `xphyQueue` 被**重建过**：ppTask 可能在等旧队列，生产者往新队列投。
+
+**下一轮第一步**：确认 `xphyQueue` 的重建时机（`pp_create_task` 里？），
+以及 ppTask 拿到的队列指针是哪一个 —— 这基本就是"消息进队没人分发"的根因。
+
+### §1871 `S3_PHYQUEUE_FIX` 复查（真板：库自己建队列）
+
+真板日志：`[ppct] out r=0 hdl=2` → `[ppq] xphyQueue=3fcc6e38 (lib-set)`
+⇒ `pp_create_task()` 自己就把 `xphyQueue` 建好并写进全局了 ✓，
+我们那段"兜底建队列"根本没触发（只在库没建时才建 32×64 的，**item 64 会溢出
+ppTask 的 48 字节栈帧**，幸好没走）。
+
+但 recv 环显示 `xphyQueue` **中途变过**（第一次 0x3fcc6e38，之后 3 次 0x3fcc6e0c）
+⇒ 库会**重建**队列；ppTask 每轮都从 `&xphyQueue` 重新读 ✓ 所以这本身不致命。
+
+结论：队列格式（8 字节 `{sig,msg}`）、生产者、消费者**都对**；
+剩下的唯一疑点是 **ppTask 为什么在 1~2 秒后从任务表里消失**
+（`[tks]` n=2 → n=1）。下一步用 GDB **只读内存**（不断点，断点会让
+USB-JTAG 掉线）去扫内核任务表，确认它是"退出"还是"永久阻塞"。
+
+### §1872 ★★★★★ **IDF 参照实现：真板已经取到 https://www.qq.com 页面**
+
+用户早就提示过"你可以烧官方 idf demo 看看"。本轮照做，用 IDF v6.0.1 + `esp_http_client`
+在**同一块板、同一个 AP** 上跑通了整条链，代码/日志存档在 `tools/ref/idf_https/`：
+
+```
+[w] STA_START -> connect
+[w] GOT_IP 192.168.68.120 gw 192.168.68.1
+[https] GET https://www.qq.com ...
+I (2537) esp-x509-crt-bundle: Certificate validated
+[https] status=200 content_len=133272 hdr=133272
+<!DOCTYPE html><html lang="zh-CN"><head><title>腾讯网</title> ...
+[https] OK body=1024 bytes
+```
+
+⇒ **关联 ✓ DHCP ✓ DNS ✓ TLS 证书校验 ✓ HTTP 200 ✓ 正文（腾讯网 HTML）✓**
+⇒ 目标 AP `weforpay.com`（BSSID dc:d8:7c:5a:7a:46）对这块板**完全可用**，
+   不需要改 AP、不需要换信道、不需要怀疑校准。
+⇒ c6LOS 端口剩下的差距**全在软件侧**（RX 收不到该 AP 的帧 / connect 消息进不了状态机）。
+
+两个 IDF 侧的坑（对写 c6LOS 端口同样成立）：
+1. TLS 必须跑在**大栈任务**里（16KB）；默认 `main` 任务 3584 字节直接
+   `stack overflow in task main`。
+2. `esp_http_client_perform()` 会把正文读掉丢弃；要正文得用
+   `open` + `fetch_headers` + `read` 流式接口。
+
+### §1873 ★★★★ 板子刷回 c6LOS 的**三件套**（本轮踩过的坑，务必记住）
+
+本轮为了跑 IDF 参照实现，把 **0x0 的 bootloader** 和 **0x8000 的分区表** 盖成了
+IDF 工程的，结果 c6LOS 起不来（先 `SHA-256 comparison failed`，后来
+`TG0WDT_SYS_RST` 看门狗复位循环）。恢复办法（真板已验证）：
+
+```sh
+# 1) IDF 二级 bootloader（用仓库里的最小参照工程现编，16MB/DIO/40M 配置）
+cd tools/ref/idfref && idf.py set-target esp32s3 && idf.py build   # → build/bootloader/bootloader.bin
+# 2) 分区表（factory 在 0x20000）
+python3 $IDF_PATH/components/partition_table/gen_esp32part.py \
+        tools/ref/partitions.csv /tmp/part_s3.bin
+# 3) 三件套一起刷
+esptool --chip esp32s3 -p /dev/ttyACM1 -b 460800 --before default-reset \
+  write-flash 0x0 tools/ref/idfref/build/bootloader/bootloader.bin \
+              0x8000 /tmp/part_s3.bin \
+              0x20000 build/wifi/c6os.bin
+```
+
+刷完真板恢复到 **821 行日志、`[https] demo rc=-1` 结尾**的正常基线。
+（注意串口在刷写后会从 ttyACM0 跳到 **ttyACM1**，`tools/cap.py` 会同时打开所有节点 ✓。）
+
+### §1874 内核队列唤醒改成**无条件**（`port/s3/fast.c`）
+
+`os_queue_put_item` 原来有 `if (q->waiters_get != 0u)` 的快速返回。和 §250 删掉
+`g_waiters` 快速路径是同一个教训：计数器一旦和实际状态失配，真正的等待者就被跳过
+（真板症状正是"队列里躺着 12~15 条消息却没人被唤醒"）。改成无条件
+`os_task_wake_first(q, Q_WAIT_GET, 0)`（它本身扫任务表，代价可忽略）。
+真板复测：799 行日志基线不变、`[cone] r=0` 仍在，暂未观察到行为差异
+⇒ 队列唤醒**不是** connect 消息不被分发的原因，继续排查 ppTask 侧。
+
+### §1875 ppTask **一次都没收到过消息**（本轮最后的取证）
+
+在 `osi_queue_recv_body` 里加了 flash 助手 `s3_recv_item_diag()`（记录
+`r==0 && 当前任务==2` 时收到的 `{sig,msg}` 到 RTC 0x50001680）。真板跑完一整轮：
+该区域**始终是未初始化的 RTC 垃圾**（0x04874c47/0x3d3768e7/…）⇒
+**ppTask 从来没有成功收到过任何一条队列消息**。
+
+配合其它计数：
+- `0x50000F40[0] = 1` —— `osi_queue_recv_body` 全轮只被**进入一次**；
+- `0x50000800` 环里 `id=2` 的那条是**进入时**记录的（在真正取队列之前）；
+- `0x50000EE0[0] = 4` 是另一条路径（`s3_w2c_queue_get` 助手）的计数。
+
+⇒ **ppTask 的主循环只转了一圈就停住了**，之后 attach 上去看到的 `_vec_default`
+PC 也印证它早就不在 `_queue_recv` 里等了。这解释了本轮所有现象：
+扫描 MAC 收了 326 帧但库的扫描表 `num=0`、connect 消息进队但
+`wifi_connect_process` 永不执行、`Start wifi connect` 只在手工直调时出现。
+
+**下一轮的唯一目标**：让 ppTask 的循环**持续转起来**（它一圈之后停在哪：
+是 `_semphr_take` 等 `s_pp_task_create_sem`、还是 `_queue_recv` 返回了非 1
+导致 `ppTask` 走到退出分支）。手段：先给 `_semphr_take`/`_semphr_give`
+和 `ppTask` 的 4 个退出跳转各加一个 RTC 计数（都用 flash 助手，零 IRAM）。
+
+### §1876 ★★★★★ ppTask **收到了第一条消息后就死了**（本轮定位到死因）
+
+本轮新增的两个关键事实：
+
+1. **`osi_queue_recv_body` 全轮只被进入 1 次**（`0x50000F40[0]=1`），而那次
+   `qh=0x3fcc6e38`（合法）、`count=12`、`item=0x3fcc52c0`、`r=0`（成功）——
+   ppTask 的栈上确实出现了 `{sig=6, msg=0x3fcc7b88}` ✓。**消息收到了**。
+2. **任务表里 id=2 的状态字节变成了 0（`OS_TASK_FREE`）**：
+   `g_tasks+0x2C` 的打包值是 `0x00000202`（prio=2/base=2/**state=0**/core=0），
+   而早期采样是 `0x00010202`（**state=1 READY**）
+   ⇒ ppTask **不是阻塞，是退出/被删除了**。
+3. GDB attach 时 PC 每次都停在 **`_vec_default`**，异常记录区 `0x50001900`
+   拿到 `exccause=0xa4`、`epc1=0x4201824e`（落在 `os_task_create_on+0x1cc`，
+   指令边界上对不齐）、`excvaddr=0x20` —— 指向"创建任务/复制任务名"这条路径。
+
+⇒ 结论：**ppTask 处理第一条库消息的过程中崩溃/退出，整个闭源协议栈从此停摆**。
+这解释了此前所有现象（扫描表 num=0、connect 消息进队不执行、
+`Start wifi connect` 只有手工直调才出现）。
+
+修法（本轮已落地，效果待验）：`osi_queue_recv_body` 里句柄为 0/小整数时
+回退到全局 `xphyQueue`，并**绝不返回 0 给 ppTask**（新增 flash 助手
+`s3_recv_fix_qh()`）。真板复测：821 行基线仍是 821 行、`[cone] r=0` 仍在、
+`tx` 仍停在 4 —— 说明还有第二个死因（大概率就是 §1876 第 3 条的
+`os_task_create_on` 崩溃，需要拿到**可靠**的异常帧）。
+
+### §1877/§1878 两处防御性修复（真板行为暂未变化）
+
+- **§1877** `os_task_create_on()`：名字指针 < 0x3f000000（小整数/空）时换默认名。
+  依据：`exccause` 记录里 `excvaddr = 0x20 = 0 + 0x20`，PC 落在 `name[i]` 拷贝循环。
+- **§1878** `osi_queue_recv_body()`：**阻塞式** recv 失败时不再把 0 交回，
+  改调 flash 助手 `s3_recv_retry()` 反复重试（约 1 分钟才放弃）。
+  依据：ppTask 拿到非 1 就 `retw` 退出、内核把槽置 FREE
+  （`g_tasks+0x2E` 从 01 变 00），整条协议栈停摆。
+
+真板复测：**821 行基线不变**、`[cone] r=0` 仍在、`tx` 仍停在 4、
+`g_tasks` 里 id=2 的 state 仍是 0 —— 说明 ppTask 还有第三个死因，
+且**不在 recv 路径上**（recv 已经不会返回 0 了）。下一个怀疑点：
+`ppTask` 分发的第一条消息（`{sig=6, msg=0x3fcc7b88}`）的处理函数里
+直接调用了 `os_task_exit`/或走了 `retw` 返回 —— 需要可靠的方法看到
+它退出瞬间的返回地址（JTAG 断点一设就掉线，只能用 RTC 记账）。
+
+### §1880 ★★★★★ **实验流程自己的坑：刷机端口变了，前几轮的"没变化"全是假象**
+
+真板 USB-JTAG 在复位/刷写后会从 `/dev/ttyACM0` 跳到 **`/dev/ttyACM1`**。
+本轮之前的几次实验脚本里写死了 `-p /dev/ttyACM0` ⇒
+**esptool 连不上、静默失败**，而 `tools/cap.py` 会同时打开所有 `/dev/ttyACM*`
+节点 ⇒ 抓到的其实是**上一版固件**的日志 ✗✗。
+所以 §1874/§1876/§1878 那几轮"改了没变化"的结论**全部作废**——
+根本没测到新代码。
+
+已修：`/tmp/run-extra.sh` 改成 `P=$(ls /dev/ttyACM* | head -1)` 并打印端口。
+**以后所有刷写都必须自动选端口**，刷完用 `read-flash` 抽样比对 ELF 里的字面量
+（本轮已验证：flash 0x30c60 == ELF 0x42010c60 == 0x403823a4 ✓）。
+
+### §1881 ★★★★★ **正确刷写后：ppTask 真的跑起来了，然后崩溃**
+
+打开 §1876（recv 句柄回退）+ §1878（阻塞 recv 失败重试）后重新刷真板：
+
+- 日志 **从 821 行掉到 230 行**；
+- 任务槽 `g_tasks+0x2C` 从 `0x00000202`（state=0 FREE）变成
+  `0x00020202`（**state=2 RUNNING**）⇒ **ppTask 活着** ✓
+- 但紧接着：JTAG 读到的 `$pc = 0x4037a0d8 <_vec_default+68>: j 0x4037a0d8`
+  —— **CPU 卡死在 ROM 默认异常向量的自旋里** ✗✗
+  ⇒ ppTask 处理**第一条库消息**时触发了未处理异常，整机停摆。
+
+§1879 的"换 ppTask 入口壳"实验同样证实这一点（壳被调用 ✓，
+壳把入口换成 `s3_pp_task_entry` 后依然崩在同一个地方）。
+
+⇒ **下一轮的靶点非常明确**：让 ppTask 处理第一条消息时**不崩**。
+   手段：把 `_vec_default` 换成我们自己的异常处理器（记录 exccause/epc1/excvaddr
+   ＋ 调用栈，然后停机），一次就能拿到真正的崩溃地址。
+   （`0x50001900` 那份记录不可信——里面 epc1 落在指令中间、exccause 是 0x18c。）
+
+**当前默认构建**：`S3_KEEP_PPTASK`/`S3_PP_TRACE` 都不开（ppTask 仍会安静退出），
+基线回到 **821 行、`[cone] r=0`、`[https] demo rc=-1`** ✓。
+
+### §1882 ★★★★★ 崩溃点锁定：**IllegalInstruction @ ROM 0x4033d4b4**，来自 ppTask 分发
+
+打开 `S3_KEEP_PPTASK` 后真板崩溃，用 **OpenOCD 的 `monitor reg`** 读特殊寄存器
+（GDB 的 `info registers` 看不到）拿到可靠现场：
+
+```
+exccause = 0x0        ← IllegalInstructionCause
+epc1     = 0x4033d4b4 ← **ROM 里的数据**，不是代码
+epc6     = 0x4037a0d8 ← _vec_default 自旋点（异常入口）
+```
+
+栈上（ppTask 的栈 0x3fcc5240）返回地址链：
+
+```
+0x4038243c  = ppTask+0x98，紧跟在 `40382439: callx8 a5` 后面
+              a5 = *g_timer_func / *g_config_func（分发回调）
+0x4037c4e8  = __wrap_ieee80211_ioctl_process（我们装的 config 回调）
+0x40379aa0  = s3_task_tramp
+```
+
+⇒ ppTask 收到消息后调用 **config/timer 回调**，回调里又 `callx8` 到一个
+**野函数指针**（0x4033d4b4 = ROM 数据）⇒ IllegalInstruction ⇒ `_vec_default` 自旋。
+
+尝试：`S3_PP_SKIP_IOCTL`（让 ppTask 只消费不处理 ioctl，认为崩溃是
+"直接调用 + 消息重复处理"造成的）—— **仍然崩**（231 行）⇒ 说明崩溃不在
+ioctl 分发里，而在**另一条回调**（`g_timer_func` = `0x4037bfe8`），
+即 `pp_timer_do_process` / `ieee80211_timer_do_process` 那条链上。
+
+**下一轮靶点（很具体）**：把 `g_config_func`(0x3fcef8c0) 和
+`g_timer_func`(0x3fcef8b8) 都换成 flash 包装器，各自先记一笔 RTC
+（被调用次数 + 参数）再调真函数 —— 一次就能分清是哪条回调、哪个参数把
+`callx8` 打到 ROM 上去。当前默认构建已退回 **821 行稳定基线** ✓。
+
+### §1883 ★★★★★ **auth 超时回调一直在跑，但它的"处理"从来没执行过**
+
+给 `cnx_auth_timeout` / `cnx_auth_timeout_process` 加 `--wrap` 计数
+（RTC 0x50001720）：真板一整轮 `cnx_auth_timeout` 被调 **2203 次** ✓
+⇒ cnx 状态机确实在"等 auth 超时"，但 **auth 帧一次都发不出去**（`tx` 恒 4）。
+
+反汇编 `cnx_auth_timeout`（0x42047900）：
+
+```
+entry a1,32
+a12=0; a11=11; a10=7
+call8 __wrap_ieee80211_timer_process      ← (7, 11, 0)
+retw
+```
+
+再看库的 `ieee80211_timer_process`（0x42017338）：
+
+```
+wifi_api_lock()
+if (wifi_get_init_state() != 3) → 解锁 + return 0x3001     ← 真板状态=3 ✓ 过
+a10 = funcs[90]()                    ← _wifi_malloc(8)
+*(u8*)a10 = 11 ; *(u32*)(a10+4) = arg
+a10 = 7 ; callx8 __wrap_pp_post      ← **投进 pp 队列**
+```
+
+**这条消息只有 ppTask 会消费**，而本端口 ppTask 是死的
+⇒ 真正的 `sta_auth_timeout_process`（事件表 `g_timer_info[11] = 0x42017018`）
+**一次都没执行** ✓✓✓ —— 这就是"关联卡住"的最后一环。
+
+### §1884/§1885 ★★★★★ 定时器消息改为"截获 + 锁外 drain"（本轮的结构性进展）
+
+1. **不能在锁里同步跑**：`pp_post` 是从 `ieee80211_timer_process` 里
+   （持着 `wifi_api_lock`）调过来的，同步调 `ieee80211_timer_do_process()`
+   会自锁/早退（真板：日志从 825 涨到 839 行但 tx 仍 4）。
+2. **改成两级**：
+   - `__wrap_pp_post(7, msg)` → 压进 RTC 环 `0x50001400`
+     （[0]=head [1]=tail [2..9]=8 个消息指针；RTC 上电是随机值，第一次用必须归一化）；
+   - 主循环在**锁外** drain：`s3_pp_timer_drain()` 调
+     `ieee80211_timer_do_process(msg)`。挂在等待循环每轮
+     （`s3_wifi_wait_connected` 里，紧挨 `s3_delay_advance(100u)`）
+     —— 注意 `S3_WAIT_BLOCK` 生效时 `s3_real_wait_ms` 是不走的，
+     挂那里没用（本轮踩过）。
+3. 真板验证：环 **head=2 / tail=2**（全部消费掉了 ✓）
+   ⇒ **auth 超时处理器第一次真正执行了** ✓。
+   但 `tx` 仍然停在 4 ✗ —— 处理器入口检查 `g_ic+16 != 0` 是通过的
+   （真板 `g_ic+16 = 0x3fccf858`），说明它走进去以后还有一层早退/发送失败，
+   这是下一轮要跟的（从 0x42017018 的 0x4201703d 往后）。
+
+### §1886 事件 11 处理器**确实会调 `cnx_auth_timeout_process`**（反汇编确认）
+
+`g_timer_info` 表（0x3fcbafdc）是 `{id, handler}` 对，逐项：
+`[11] = 0x42017018`、`[13] = 0x42016fe0` ✓。处理器 0x42017018 的尾部是：
+
+```
+4201703d: call8 42011688 <__wrap_cnx_auth_timeout_process>
+42017043: retw.n
+```
+
+⇒ 只要我们把消息送进 `ieee80211_timer_do_process()`，就一定会走到
+`cnx_auth_timeout_process` ✓。本轮 §1885 的 drain 已经让这条链通了
+（RTC 环 head=2/tail=2 全部消费 ✓）。
+
+**但 RTC 记账不可靠**：本轮先后试了 0x50001720 / 0x50001740 / 0x50001400 /
+0x50001440 / 0x50001450 / 0x50001460 六处，除 0x50001400 的 head/tail
+（我们自己初始化过 ✓）外，其余都被**别的模块覆盖**（读出来是随机值，
+或者 tail 跑到 head 前面）。⇒ 以后的计数一律用 **DRAM 全局**
+（本轮试过 `g_s3_cnx_diag[8]`，32 字节直接把 BSS 顶到 stack 上，
+"BSS/stack collision" ✗ —— DRAM 也是零余量），
+要么就**复用已有全局的闲置槽位**（如 `g_s3_diag[21..30]` 里没被用的那几个）。
+
+### §1887 ★★★★★ **`__wrap_ieee80211_ioctl_process` 的链接地址落在别的函数中间**
+
+把 `S3_KEEP_PPTASK` 打开（ppTask 活着）后，用 OpenOCD `monitor reg` 拿到：
+
+```
+exccause = 0x0        IllegalInstruction
+epc1     = 0x4037cce0  ← 就是 g_config_func 里装的那个地址
+```
+
+而 nm 显示 `__wrap_ieee80211_ioctl_process = 0x4037cce0`，
+反汇编这个地址却是 **`osi_semphr_delete` 中间**（前面是它的 `l32r`，
+后面还夹着 literal 池）⇒ ppTask 一 `callx8` 过去就是非法指令。
+
+⇒ 装进库函数指针表的函数**必须在 flash 里、地址稳定**（我们之前也踩过
+"wrapper 被优化成 4 字节 thunk"的坑，§1821）。
+本轮试过把 `s3_ioctl_guard`（flash 版，带指针+码号+处理函数校验）装进去，
+结果整机停在 **196 行** 的 `[tks] n=2` + 点阵（ppTask 活着但主任务推进不动）⇒
+**默认仍退回 IRAM wrapper**（ppTask 不跑时它不会被调到，基线稳定）。
+
+### §1888 ★★★★★ **硬编码的库函数地址已经全部过期**
+
+本轮加代码后日志从 815 行掉到 **196 行**，扫描停在 `perform scan` 之后。
+根因不是新代码，而是**端口里写死的库函数地址**：
+
+| 端口里的常量 | 旧构建含义 | 当前构建真实地址 |
+|---|---|---|
+| `0x4203bd44` | `wifi_start_process` | **0x4203c6ac** |
+| `0x42016de0` | `ieee80211_timer_do_process` | **0x42017380** |
+
+只要构建布局一动（加一行代码），这些 `callx8` 就跳到别的函数中间
+⇒ 表现出来就是"莫名其妙地卡住/崩"。**以后这类调用一律用符号地址**
+（`&wifi_start_process` / `&ieee80211_timer_do_process`）。
+
+本轮已把两处改成符号引用、并把改动临时回退（`git checkout`）保住 815 行基线
+—— 下次重做时**要一起改**，否则单改一处仍会卡（本轮实测）。
+
+### §1889 定时器消息改成 **DRAM 单槽信箱**（RTC 环不可靠）
+
+RTC 记账区被多个模块覆盖（§1886），所以把 `ppq==7` 的定时器消息改成
+**单槽信箱**：`__wrap_pp_post` 把消息指针存进 `g_s3_diag[24]`（DRAM，已存在
+的数组里一个闲置槽），等待循环每轮 `s3_pp_timer_drain()` 在**锁外**取走并调
+`ieee80211_timer_do_process()`；`g_s3_diag[25]` 记 drain 成功次数。
+
+真板验证（`S3_DRIVE_CONNECT` + `S3_SYNC_PP_POST`）：
+- 信箱空 ✓、drain 次数 = 1 ✓（消息确实被取走并处理了）
+- `Start wifi connect` 出现 ✓
+- **`tx` 仍恒为 4** ✗（auth 帧还是没发出去）
+
+⇒ 剩下的一环在 `cnx_auth_timeout_process`（0x420488c8）内部：
+它要么没走到发送、要么发送被 TX 缓冲/队列挡掉。
+下一轮从它入口往下跟（用 `g_s3_diag` 的闲置槽位记账，别用 RTC）。
+
+### §1890 ★★★★ 换 `g_config_func` 的实现**本身**就会打崩初始化链
+
+目标：ppTask 活下来以后，它分发的 config 消息会 `callx8` 到
+`g_config_func`(=0x3fcef8c0) 里装的 `__wrap_ieee80211_ioctl_process`，
+而这个符号的链接地址（0x4037cce0）实测落在 `osi_semphr_delete` 中间 ✗。
+于是试着换成 **flash 版 `s3_ioctl_guard`**（地址稳定、带校验）。
+两种装法都试了：IRAM 的 `__wrap_ieee80211_ioctl_init` 里装、以及
+flash 的 `s3_wpa_cb_install` 里装 —— **结果一样**：
+
+- 日志 **830 → 224 行**
+- 崩溃点 `epc1 = 0x42039f0b`（`ieee80211_ioctl_process+0x97` 的
+  `l8ui a8, a2, 1`）。**这几字节在 ELF 和 flash 里完全一致**
+  （flash 0x59f0b = `82 02 01` = 小端 `l8ui a8,a2,1` ✓）⇒ 不是镜像错位 ✗
+- 关掉 `S3_KEEP_PPTASK`（ppTask 不跑、根本没人调用这个回调）**仍然崩** ✗✗
+
+⇒ 结论：**替换这个全局指针这件事本身**会破坏库的初始化链（很可能是
+`ieee80211_ioctl_init` 里对 `g_config_func` 有"是不是自己设的那个值"的判断，
+或者别处缓存了原指针）。已加 `S3_FLASH_IOCTL_GUARD` 开关，**默认关闭**。
+
+顺带省 IRAM：删掉 `[ppct] out` / `[ppct] boost` / `[ictask] in/->` 三条打印
+（都在 IRAM 函数里），腾出 ~40 字节，够 `S3_KEEP_PPTASK` 的 +4~8 字节。
+基线回到 **823 行、`[cone] r=0`、`[https] demo rc=-1`** ✓。
+
+### §1891 扫描循环里也 drain 定时器消息（830 行基线）
+
+库的扫描进度（dwell / scan-timeout）同样靠 `pp_post(7, msg)` 驱动。
+之前 drain 只挂在"等待关联"循环里，扫描循环完全不跑 ⇒ 扫描消息全丢。
+现在 `s3_scan_iter()` 入口每轮都调用 `s3_pp_timer_drain()`。
+
+真板：**823 → 830 行** ✓，但 `perform scan` 仍然只有 **13 次**——
+再想想这 13 次其实正好是 **13 个信道**（扫描**正常跑完**了 ✓），
+并不是"卡住"。`Start wifi connect` 出现 ✓、`tx` 仍 4 ✗、
+最后仍 `关联超时（15000 ms）` ✗ ⇒ 瓶颈已经不在"扫描消息没人处理"，
+而在 **cnx 的 auth 发送路径**本身（`ieee80211_send_setup` 的计数只有 1，
+说明连接流程里根本没构过帧）。
+
+### §1892 ★★★★★ `cnx_sta_connect_cmd` 的四个早退开关（真板取值）
+
+**先记住：nm 里 `cnx_sta_connect_cmd` 的符号地址（0x420485f8）偏了 0x1c**，
+真函数入口是 **0x42048614**（和老 §1888 是同一类问题：库符号地址不可靠）。
+
+反汇编 0x42048614 的检查链：
+
+```
+a2 = *(g_ic + 116);         if (a2 == 0) → 早退
+if (*g_mesh_is_root != 0)   → 早退
+if (*g_mesh_self_organized == 0) → 早退
+if (bbci(gScanStruct+70, 0)) → 走"重新扫描"分支，否则继续
+a2 = *(g_wifi_nvs+4);       if (a2 == 0) → 早退
+r = <cnx_clear_blacklist+0x60>(); if (r == 0) → 早退
+```
+
+真板实测（connect 之前摆好开关后）：
+- `g_mesh_self_organized` = 0x01 ✓（我们写的，生效了）
+- `gScanStruct+70` = 0x02（bit0=0，正常分支 ✓）
+- **`g_ic+116` 写入后又被库清回 0** ✗✗（读出来恒 0）
+
+⇒ FSM 确实进到了"等 auth 超时"的状态（`cnx_auth_timeout` 2203 次），
+说明 auth 定时器被**武装**过 ✓，但 auth 帧始终没构造出来
+（`ieee80211_send_setup` 计数 = 1、`tx` 恒 4）⇒ 卡在
+`cnx_connect_next_ap → 构造 auth 帧` 这一段，而不是入口检查。
+
+新增 `s3_connect_prep()`（flash）：connect 前把 `g_ic+116`、
+`g_mesh_is_root`、`g_mesh_self_organized`、`g_wifi_nvs+4` 摆成"允许"，
+真板复测日志仍是 830 行基线 ✓（无害）。
+
+### §1893 `cnx_connect_next_ap`（真函数 0x42047828）的早退也不通
+
+```
+a2 = *(g_ic + 116);            if (a2 == 0) → 看下一关
+  a2 = *g_mesh_is_root;        if (a2 == 0) → **直接 retw**
+a2 = *(u8 *)(g_cnxMgr + 0xf00 + 62);
+                               if (a2 == 0) → **直接 retw（不发 auth）**
+```
+
+真板实测：`g_cnxMgr+0xf3e` 所在字 = `0x00000f00` ⇒ 那个字节是 **0** ✗。
+在 `s3_connect_prep()` 里置 1 后重刷：日志仍 830 行、`tx` 仍 4 ✗
+（库在连接流程里又把它清回 0，或者走的不是这条路径）。
+
+⇒ 结论：`tx` 恒 4 的直接原因就是**"发 auth 帧"这一步从来没被执行**，
+而它的入口被库内部若干状态字节挡着。这几个状态字节由库的
+`cnx_*` 状态机在**消息驱动**下维护，而我们的端口是"直接调用"驱动 ⇒
+状态机与端口各走各的，字段对不上是必然的。
+这就是当前最本质的矛盾：**要么让 ppTask 真正跑起来（库自己维护状态），
+要么就得把 cnx 状态机整条手工重放（工作量极大）**。
+
+### §1894 直接拉 `cnx_connect_next_ap` 也不行
+
+`cnx_connect_next_ap`（0x42047828，**这个符号地址是对的**，入口是真正的
+`entry a1,32`）在 `s3_connect_prep()` 里直接调用：返回 **0**，
+但 `tx` 仍恒 4、`ieee80211_send_setup` 仍只有 1 次 ⇒ **它自己也没构造 auth 帧**。
+（它内部还有 `g_cnxMgr` 状态机分支，单靠调用入口不够。）
+
+### §1895 ★★★★★ ppTask 的崩溃点已经**从 ioctl 挪到窗口下溢**
+
+加了消息合法性校验（`s3_msg_valid`：码号 ≤110、处理函数必须落在
+IRAM 0x4037xxxx~0x403Fxxxx 或 flash 0x4200xxxx~0x42Fxxxxx）
+并用 flash 版 `s3_ioctl_guard` 接管 `g_config_func` 后重跑：
+
+- 输出从 830 行掉到 **224 行**
+- 结尾是 `.............bWu2...bWu2...bWu2.` —— **`bWu2` 是我们自己的
+  "窗口下溢"诊断标记**（§464/§910 那套 windowstart/windowbase 校验打印）
+- `monitor reg` 这次连 exccause/epc1 都读不到（CPU 反复进出异常）
+
+⇒ 结论：**poTask 一旦真正跑起来，撞的是端口自己的"窗口化上下文切换"机制**
+（库任务是 windowed ABI、调用链很深），而不是消息内容。
+这是**内核/端口层**的问题（ctx.S 那套手工窗口还原），不是 WiFi 库的问题。
+
+至此，"让 ppTask 跑起来"和"端口直接驱动 cnx"两条路都撞墙：
+- 前者撞窗口下溢（内核层）
+- 后者撞库的状态机字段（库内部）
+
+**基线已恢复：830 行、`[cone] r=0`、`[https] demo rc=-1`** ✓。
+
+### §1896 ★★★★ 想把 ppTask 栈抬到 20480/24576 —— 栈池放不下
+
+思路：ppTask 撞 `bWu2`（窗口下溢）很像**深 windowed 调用链把栈上的
+windowstart/windowbase 帧踩坏**。§727 当年实测 8192 时 sp 已低于栈基 0x520 字节，
+所以试着单独给 "wifi" 任务抬栈。
+
+真板结果：
+- 24576 或 20480（其它库任务仍 16384）⇒ **`[wifi] bringup rc=257`、
+  `W2 bringup returned`、日志只剩 96 行** ✗
+- 栈池 `S3_STACK_POOL` 只有 40960，主任务占 16384，剩下的根本不够 ✗
+
+⇒ 要验"抬栈能不能消掉窗口下溢"，必须**先把栈池搬到 PSRAM**
+（板子有 8MB PSRAM ✓，端口目前把 `0x3C000000~0x3C800000` 当 DROM 用，
+栈池还全是内部 DRAM）。这是一个**独立于 WiFi 的内核/内存布局改动**，
+已加 `S3_PP_BIG_STACK` 开关（默认关）+ flash 辅助 `s3_task_stack_for()`。
+基线恢复 830 行 ✓。
+
+### §1897 ★★★★★ 在"我们的上下文"里泵 ppTask 的消息循环（新方案，仍撞墙）
+
+思路：ppTask 作为独立任务跑会撞窗口下溢（§1895）；但它干的事（recv → 按 sig
+分发 → 调 handler）完全可以在**我们的上下文**里做：
+直接 `call8` 库给的真入口（`_task_create` 时记下的 `g_s3_diag[21]`），
+再用一个**recv 预算**（`g_s3_pp_budget`）让 `osi_queue_recv_body` 在第 N 次
+返回 0 —— 这正是库自己的"非 1 就 retw"退出路径，于是 ppTask 干净地返回，
+控制权回到我们手里。这样库自己的 cnx 状态机就能推进，又不涉及任务切换。
+
+真板结果：**崩**（224 行），`exccause=0`（IllegalInstruction）、
+`epc1 = 0x4037c548`。
+
+查这个地址：反汇编里它标的是 **`__wrap_ieee80211_ioctl_process+0x24`**
+⇒ 函数真入口是 `0x4037c524`，而 `g_config_func` 里装的却是 `+0x24` ✗。
+**也就是说 `&__wrap_ieee80211_ioctl_process` 这个 C 表达式取到的地址
+比函数真入口晚 0x24 字节**（工具链/windowed 函数指针的老问题，§1887 那个
+"符号落在别的函数中间"其实就是这个）。
+并且已核对：真板 IRAM 字节和 ELF 里的**完全一致**（只是小端显示顺序），
+⇒ 不是镜像错位，是**函数指针取值**的问题。
+
+⇒ 两条路都钉死在同一个点上：库回调用的 `g_config_func` 指到了我们包装函数的
+**中间**。下一轮最直接的做法：**把 `g_config_func` 直接写成真入口
+（0x4037c524 这个偏移在每次构建里用符号算出来：`&__wrap_... - 0x24` 不可靠，
+更稳的是改用**另一个文件里的包装函数**试试它的符号地址是否正确）。
+当前基线 830 行 ✓。
+
+### §1898 ★★★★★ `__wrap_ieee80211_ioctl_process` **没有 `entry` 前导**（符号→地址是错的）
+
+真板/ELF 双查（两边字节一致 ✓，不是镜像问题）：
+
+```
+4037c524 <__wrap_ieee80211_ioctl_process>:
+4037c524:  f5bf91   l32r a9, (g_osi_calls)      ← 直接就是 HIT_OF 计数，没有 entry
+4037c527:  fc85a1   l32r a10, (g_osi_ring_n)
+```
+
+windowed ABI 的函数**必须以 `entry a1,N` 开头**；这个符号指向的却是一段
+**没有 prologue 的内联副本**（curl 里 `HIT_OF` 宏）✗。
+`__attribute__((noinline))` 也不改变（说明不是内联优化，而是**符号表本身
+把这个名字映射到了另一段代码**）。
+
+⇒ 与 §1887（"符号落在 osi_semphr_delete 中间"）、§1897（"+0x24"）
+完全自洽：**这个函数的符号地址是坏的** ✗。
+所以库 `g_config_func` callx8 过去必然 IllegalInstruction。
+
+**对策（下一轮）**：不要用 `__wrap_...` 的符号，改用 **flash 里的
+`s3_ioctl_guard`**（它的地址是对的，§1813 起就在用），并**只保留最必要的
+校验**（§1895 那次加校验后崩的是窗口下溢 `bWu2`，不是消息问题）。
+基线仍 830 行 ✓。
+
+### §1899 用 flash guard + ppTask 泵组合：崩在库内部
+
+配置：`S3_FLASH_IOCTL_GUARD`（`g_config_func` 指向地址可靠的 flash guard）
++ `S3_PP_PUMP`（在自身上下文里跑库的消息循环，recv 预算让它 retw）。
+真板：**224 行**，`exccause=0`、`epc1=0x42039fe7`（`ieee80211_ioctl_process`
+内部），**这次没有 `bWu2`** ✓。
+
+⇒ 窗口问题绕开了（因为我们就在自己的上下文里），但库的 ioctl 处理本身
+在被 guard 放行后崩 ✗。消息看着合法（码号/处理函数都过校验），说明它
+**语义上已经失效**（很可能是"同一条消息被处理两次"：端口有若干直接调用
+路径 + 泵路径都会碰同一批消息）。
+
+**当前状态（第 43 轮）**
+- 基线：**830 行**、`[cone] r=0`、`Start wifi connect` ✓、`[https] demo rc=-1`
+- 扫描：13 个信道正常跑完 ✓
+- 关联：**仍未达成** ✗（`tx` 恒 4、`关联超时`）
+- 目标页面：**IDF 参照实现在同一块板上已取到** ✓（`tools/ref/idf_https/`）
+- 三条路都试过：①独立 ppTask 任务 → 窗口下溢；②直接驱动 cnx → 库状态字段
+  对不上；③自身上下文泵 ppTask → 库 ioctl 处理崩。
+
+### §1900 丢掉 ppq==6 的 config 消息 —— 反而把初始化打断
+
+`S3_DROP_PP6`（`__wrap_pp_post` 里 `if (ppq == 6) return 0;`）+
+flash guard + ppTask 泵：真板 **174 行** ✗（比 224 更差）——
+库的 config 消息里有些是 init 必需的，全丢会把初始化链断掉。
+
+⇒ "把 ioctl 消息从泵里拿掉"这条路走不通（除非精确白名单，代价很大）。
+
+**顺带查清一件事**：Makefile 里 `--wrap=ieee80211_send_mgmt` /
+`--wrap=sta_recv_mgmt` **从来没有生效过** —— `--wrap` 只作用于
+**未定义引用**，而这两个函数是 libnet80211 **内部互相直接 call**
+⇒ 链接器根本不会去找 `__wrap_ieee80211_send_mgmt`
+（所以源码里也没有这两个包装函数，却一直链接正常）。
+§864 那次"AUTH 帧发出去了"不是这个 wrap 的功劳。
+
+基线恢复：**830 行、`[cone] r=0`、`[https] demo rc=-1`** ✓。
+
+### §1901/§1902 ★★★★★ **`g_ic+116` 是 vif 指针，不是状态标志**
+
+- §1901：在 `s3_wifi_isr_poll()` 里每轮把 `*(g_ic+116) = 1`、
+  `*(g_cnxMgr+0xf3e) = 1` —— 真板日志从 **830 行掉到 209 行** ✗✗
+  ⇒ `g_ic+116` 在别处是**被当指针解引用**的，写常数 1 直接崩。
+- §1902：那么 `cnx_sta_connect_cmd` / `cnx_connect_next_ap` 的第一个检查
+  `if (*(g_ic+116) == 0) → 早退` 的真实语义就是 **"vif == NULL 就不连"** ✓。
+  而这个端口**从来没建过 vif** ⇒ 连接命令永远在门口就退了。
+  按 §1544 给 `g_ic+16` 用过的同一招，把它指向 `g_ic+0x130`（自引用假 vif）：
+  **不再崩**（830 行 ✓），但 `tx` 仍恒 4 ✗ ⇒ 光过"非空"这一关还不够，
+  vif 内部字段（ic/netif/状态）后面还要用。
+
+### §1903 c6LOS 侧"页面链路"的非 WiFi 部分**已验证**
+
+本轮把与 WiFi 无关的子系统全部跑了一遍（宿主侧自测）：
+
+```
+make tls12check
+   ... 全部 ok ...
+全部 TLS 1.2 基础件 + WPA 密钥派生自测通过。
+```
+
+⇒ **TLS 1.2 基础件（AES-CBC/GCM/CMAC/GMAC/PRF）+ WPA 密钥派生**
+在 c6LOS 的 C 实现里是**正确**的 ✓（真板 `[https] demo` 之前卡在 DNS，
+是因为**没有网络**，不是 TLS 栈 ✗）。
+
+**已知与本次改动无关的失败**：`make lwipcheck`（宿主 lwIP 回环测试）
+链接失败——`port/s3/lwip/sys_arch.c` 引用了 `g_lwip_stage`/`os_task_count`/
+`s3_ets_printf`，宿主构建没提供这几个符号（pre-existing，未修）。
+
+⇒ 整条链现在的缺口只剩 **WiFi 关联**（以及关联成功后的 DHCP ✓/DNS ✓/TLS ✓
+都已就绪或可验证）。
+
+### §1904/§1905 vif 与"连接超时处理"直调：仍未发出 auth
+
+- §1904：把 `g_ic+116`（vif）指向 `g_ic+0x150` 的假结构，并把 vif[0] 设成
+  `g_ic`（IDF 的 `ieee80211_vif` 第一个字段通常是 `ic` 指针）。
+  真板：**不崩**（830 行 ✓），但 `tx` 仍 4 ✗。
+- §1905：反汇编确认 `cnx_connect_next_ap_timeout_process`（真入口 0x420485fc ✓）
+  → log → `call 0x420482b0`，而 0x420482b0 是"读 g_ic+16/g_ic+116、读
+  STA profile 密码、按安全模式分支"的**连接/发 auth 主函数**。
+  直接调用它（本项目在 connect 后手动调一次）：**仍然没有 auth 帧** ✗
+  ⇒ 它内部还有门（很可能就是 `g_ic+116` 里那个 vif 的字段不满足，
+  或者 STA profile/安全参数没就绪）。
+
+**另一个硬事实**：真板 `[swp] ... tfir=0/1/2` —— 库的 ets 定时器在整轮里
+只触发 0~2 次（正常连接流程需要几十次），所以"连接超时 → 发 auth"这条**异步链根本没机会跑**。
+基线仍 830 行 ✓。
+
+### §1906 ★★★★★ 库的 ets 定时器**几乎不触发**（真板量化）
+
+真板读数（一整轮）：
+- `g_s3_diag[33]`（`s3_ets_timer_dispatch` 调用次数）= **169204**
+- `g_s3_diag[7]`（定时器真正触发次数）= **5**
+- `g_s3_diag[34]`（当时虚拟 tick）= **418**（≈4 秒，而整轮跑了 30 秒）
+
+⇒ 虚拟时钟走得比真实时间慢一个数量级 ✗ ⇒ 库的定时器**全部迟到/不触发**
+⇒ "连接超时 → `cnx_connect_next_ap_timeout_process` → 发 auth" 这条
+异步链根本没有机会跑（这也和 `tx` 恒 4、`tfir` 只有 0~2 完全吻合）。
+
+修法尝试（本轮）：在 `s3_ets_timer_dispatch()` 里用 ccount 的**真实增量**
+去 `s3_delay_advance(n)`（10ms/tick，差值处理 32 位回绕，带重入保护）。
+真板：**日志仍 830 行、`[7]` 仍 5、tick 仍 422** ✗ ——
+说明 `s3_delay_advance` 推进的不是 `s3_w2c_tick_get()` 那条时钟，
+两者不是同一个时间基 ✗。下一轮要先把**时间基统一**（谁在推、推到哪），
+定时器才可能按真实时间到期。
+
+### §1907 ★★★★★ **找到时间基的 bug：`os_sched_tick()` 根本不加 tick**
+
+- `os_tick_get()` → `g_c6os_ticks`
+- `os_sched_tick()` 里那句 `now = os_tick_advance1()` —— 而
+  `os_tick_advance1()` 的实现是 `return (u32)g_c6os_ticks;`（**getter** ✗）
+  ⇒ 调它 **不会**推进计数。真正推进的是 `os_tick_advance(n)`。
+- 这就是"dispatch 被调 169204 次、定时器只触发 5 次、虚拟 tick 卡在 418"的根因。
+
+修法：在 `s3_ets_timer_dispatch()` 里用 ccount 的真实增量算 10ms tick 数，
+直接 `os_tick_advance(n)`（差值处理回绕，单次最多补 0.5 秒）。
+
+**真板实测（同一轮 55 秒）**：
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| 日志行数 | 830 | **865** |
+| `g_s3_diag[7]`（定时器触发） | 5 | **11** |
+| `g_s3_diag[34]`（tick） | 420 | **788** |
+| `tfir`（库定时器触发） | 0~2 | **11** |
+
+⇒ 时间基修对了方向 ✓（定时器真的开始按期触发了），但仍只追到真实时间的一半
+（788 tick ≈ 7.9 秒 vs 实际 40 秒），`tx` 仍恒 4 ✗、仍 `关联超时` ✗。
+下一轮：把补 tick 的频率/上限调够（现在只有 dispatch 调用时才补，上限 50），
+让 tick 真正跟住真实时间，再看 connect 链能不能跑起来。
+
+### §1908 时间基同步抽成 `s3_tick_sync()`；**ISR 里调反而更差**
+
+把 §1907 的补 tick 逻辑抽成 flash 助手 `s3_tick_sync()`（ccount 差值 →
+`os_tick_advance(n)`，单次上限 200 tick），由 `s3_ets_timer_dispatch()` 调用。
+
+又试了在 `s3_wifi_isr_poll()`（调用极频繁）里也调一次，结果**全面变差**：
+| 指标 | 只在 dispatch 调 | 再加 ISR 里调 |
+|---|---|---|
+| 日志行数 | **865** | 830 |
+| `g_s3_diag[7]`（触发） | **11** | 5 |
+| `tfir` | **11** | 5 |
+
+⇒ 在 ISR 上下文里推进内核 tick **不安全**（会打乱调度/超时队列）。已回退，
+只保留 dispatch 里那一次。**当前基线 = 865 行、tfir=11** ✓。
+
+### §1909~§1912 ★★★★★ 找到源码 bug：`s3_connect_prep()` 竟是**嵌套函数**
+
+- §1909：`wifi_sta_get_prof_password()` = `(*g_wifi_nvs) + 47`，
+  真板 `g_wifi_nvs = 0x3fcd5c80`（有效 ✓）⇒ **STA profile 是存在的** ✓，
+  不是"密码没配"的问题。
+- §1910 ★★★★★ **源码 bug**：`s3_connect_prep()` 被写成了
+  `s3_scan_iter()` 的**嵌套函数**（历史编辑把 `s3_scan_iter` 的函数体
+  截断成 3 行、没闭合大括号，后面的 `s3_connect_prep` 就被 GCC 当成嵌套函数）。
+  GCC 允许嵌套函数但**不导出符号** ⇒ 任何外部调用都
+  `undefined reference to s3_connect_prep`（本轮实测链接报错）。
+  **⇒ §1892 起写的所有 prep 逻辑（假 vif、mesh 标志、g_cnxMgr+0xf3e、
+  cnx_connect_next_ap 直调）从来没有生效过。**
+  这也解释了为什么这几轮"改了没变化"。
+- §1911：把 prep **内联**到真正的 connect 调用点（`i==50` 那段）之后
+  编译通过、不崩，但库里随即把 `g_ic+116` **清回 0** ✗ ——只设一次没用。
+- §1912：改成在 `s3_wifi_isr_poll()` 里**持续维持**（写的是假 vif 指针
+  `g_ic+0x150`，不是常数 1）：**又崩**（865→209 行）✗
+  ⇒ 即使是"像指针"的假 vif，库也会解引用它的内部字段，假结构不可行 ✗。
+  真 vif 只能由库自己的 init 建出来。
+
+**当前基线 865 行**（时间基修复版，tfir=11）。
+
+### §1910/§1913/§1914 ★★★★★ prep 之前是"嵌套函数"；`g_ic+116` 是 MESH vif；FSM 首次走到"选 AP"
+
+**1) 源码 bug（§1910）**：`s3_scan_iter()` 的**函数体在中途被截断过**
+（只剩 `c[12]=i; c[13]=1u;` 三行），它真正的延时/让出代码被甩到了很后面
+（`c[13] = 5u; }` 才收尾）。而 `s3_connect_prep()` 恰好被插在中间 ⇒
+被 GCC 当成 **`s3_scan_iter` 的嵌套函数**，**不导出符号**。
+验证：`nm build/wifi/obj/wifi_glue.o` 里是 `U s3_connect_prep`（未定义）。
+⇒ **§1892 起写的所有 prep 逻辑从来没执行过**，这解释了那几轮"改了没变化"。
+修法：把整个 `s3_connect_prep()` 块移到 `s3_scan_iter()` 结束之后。
+修完 `nm` 显示 `T s3_connect_prep` ✓。
+
+**2) `g_ic+116` 的真身（§1913）**：全量反汇编里只有三处写它，全在 mesh 代码里 —
+`ieee80211_ifattach`（写 0）、`ieee80211_mesh_quick_init`（写 mesh vif）、
+`ieee80211_mesh_quick_deinit`（写 0）。连接主函数（`entry a1,112` @0x42048490）
+里是 `a4 = *(g_ic+116); if (a4 == 0) → 跳过 mesh 分支`
+⇒ **STA 模式下它就是 NULL，这是正常的**，不是"vif 没建"。
+之前那个假 vif（§1902/§1904）是错的，而且会让 mesh 代码去解引用 `g_ic+0x150`
+（§1912 崩溃的真正原因）。已删除。
+
+**3) FSM 首次走到"选 AP"（§1914）**：prep 生效后（含直调 `cnx_connect_next_ap`），
+库日志出现**从未见过的两行**：
+```
+[v4]wifi|connect status 1070358852 -> 1070360796
+[v4]wifi|Try to connect with next matched AP
+```
+⇒ 状态机真的进到"挑 AP 发连接"这一步了 ✓（以前从没到这）。
+但紧接着崩（`exccause=0`、`epc1=0x42047ee3`），位置在 AP 数组索引那段。
+**关键线索**：`g_cnxMgr+0xf3e` 不是布尔量，而是
+`a2 = a5 + 4*a2`（`a5 = g_cnxMgr+0xf28`）里的**下标**！
+我们把它设成 1 ⇒ 取数组第 2 项（空/NULL）⇒ 崩。
+下一轮：把它设回 0 或按真实 AP 表填充后再试。
+
+### §1915 `cnx_sta_connect_cmd` 的检查**全部通过**；"Try to connect"来自超时处理函数
+
+真板运行时读数（都在通过范围内）：
+- `*g_wifi_nvs`（0x3fcd5c80）= **0x01** ✓（函数要求 `== 1`）
+- `*(u8*)(g_ic+0x218)`（0x3fcd5670）= **0x01** ✓（函数要求 `== 1`）
+- `*(u8)(g_ic+116)`（mesh vif）= 0 ⇒ 正常走 STA 主路径 ✓
+
+反汇编确认（当前构建）：
+- `cnx_sta_connect_cmd` = 0x4204875c（真入口，`entry a1,48`）
+- `cnx_connect_next_ap` = 0x42047968，早退只有两条：
+  `mesh vif != 0 && !g_mesh_is_root` 和 `*(u8*)(g_cnxMgr+0xf3e) == 0`
+- `cnx_connect_next_ap_timeout_process` = 0x420486c4 →
+  **call 0x42048378**（连接/发 auth 主函数，`entry a1,112`）
+- "Try to connect with next matched AP" 字符串在 0x3fcb54d5，
+  正是这个超时处理函数传给 `wifi_log` 的格式串 ⇒
+  §1914 里看到的那行**证明超时处理函数真的执行了**。
+
+⇒ 现在缺的不是"门"，而是**库的 AP 列表为空**：主函数里
+`a2 = call(get_current_bss)`，返回 0 就跳错误分支，auth 帧构造不出来。
+下一轮靶点：把扫描到的 AP 灌进库的 BSS/AP 表（`g_cnxMgr+0xf28` 那一组指针）。
+
+### §1916 按 RX 环指针变化直接驱动收包（绕过 MAC 事件）
+
+真板取证：
+- `g_s3_diag[24]`（MAC 事件计数，读 `0x60033C3C`）= **0** —— 一次非零都没有
+  ⇒ 库的 `lmacProcessRxSucData` 从未被调用 ⇒ 802.11 层收不到帧
+  ⇒ `scan_parse_beacon` 不跑 ⇒ **库的 AP 列表恒空**
+  ⇒ 连接主函数 `get_current_bss` 返回 0 ⇒ auth 帧构造不出来。
+- `0x6003308C`（RX DMA 当前描述符）读出 **0**；
+  `0x60033088` 读出 **0x000c9470**（看起来是 flash 偏移形式，不是 DRAM 地址）。
+
+新增 `S3_RX_POLL`：只要 RX 环指针变化就自己调一次 `lmacProcessRxSucData()`。
+真板：`g_s3_diag[29]`（RX 分派次数）从 0 变成 **11** ✓（确实被驱动了 11 次），
+但日志仍 865 行、`tx` 仍 4 ✗ —— 说明帧进了层还是没形成 AP 条目
+（可能缺 `ppInput`/`ieee80211_input` 这一层的继续派发，或者 DMA 实际没在搬帧）。
+
+### §1917 库里面包屑：`scannum`、`g_ic+0x130`、RX 使能位
+
+这一轮把"库到底有没有扫描结果"彻底钉死：
+
+| 取证 | 值 | 说明 |
+|---|---|---|
+| `scannum`（`scan_get_apnum` 的返回值，真板 0x3fcd5b46） | **0** | 库的扫描结果数**就是 0** ✗ |
+| `0x60033084`（`hal_mac_rx_enable` 操作位 bit31） | `0x80000000` | MAC RX **是开着的** ✓ |
+| `0x60033C3C`（`hal_mac_interrupt_get_event`，反汇编确认就是这个地址） | **0** | MAC 事件**一次都没置位** ✗ |
+| `0x60033088`（RX 下一描述符） | `0x000c9470` | 低 20 位拼 `0x3fc00000` = `0x3fcc9470`（DRAM 里 ✓） |
+| `0x6003308C`（RX 当前描述符） | 0 | |
+| `g_s3_diag[29]`（我们主动调 `lmacProcessRxSucData` 的次数） | **11** | 确实驱动了 ✓ |
+
+链条现在完整了：
+`lmacProcessRxSucData` 把帧**投给 ppTask 的队列** → ppTask 不跑 →
+帧不进 `ieee80211_input` → `scan_parse_beacon` 不跑 → `scannum` 恒 0 →
+连接主函数 `get_current_bss` 返回 0 → auth 帧构造不出来 → `tx` 恒 4。
+
+另外反汇编 `wifi_get_ap_record_process`（0x4203cda0）看到：
+```
+a2 = *(u32 *)(g_ic + 0x130);   if (a2 == 0) → 返回 -1
+a9 = *(u32 *)a2;  *(u32 *)(g_ic + 0x130) = a9;   ← 一条链表
+```
+⇒ `g_ic+0x130` 是一条 **AP 记录链表**的头（真实布局由库建）。
+（端口一直用 `g_ic+16 = g_ic+0x130` 当假 nc，正好把这条链表的头指向了自己内部，
+不会崩但也不会有条目。）
+
+**结论**：整条链的唯一硬依赖仍然是 **ppTask 能跑**。
+下一轮最值得试的是"跑 ppTask 但不改任何 ioctl 分发指针"（§1897 那次崩溃时
+`g_config_func` 可能已被 §1795 的补丁污染，需确认干净后再试）。
+
+### §1918/§1919 ppTask **真的在跑**——`g_config_func` 符号错位之谜破解
+
+**§1918 符号错位（本轮最重要发现）**
+
+`nm` 一直显示 `__wrap_ieee80211_ioctl_process` 在 `0x4037c524`、30 字节，
+但真板 `x/8xb 0x4037c524` 读到的是 `42 a2 25 b4 02 a8 12 81` ——
+**别的函数中段**，没有 `entry a1,N` 前导。同一地址的
+`osi_recursive_mutex_create`（0x4037c518）大小是 0x50，**直接把
+0x4037c524 盖住了**。对象文件里这个函数是完全正确的
+（`objdump build/wifi/obj/wifi_glue.o` → `entry a1, 32` ✓），
+所以问题在链接层：**`--wrap` 造出来的 `__wrap_<name>` 符号在这个
+工程里拿不到正确地址**（试过 `noinline` / `used` / 显式
+`section(".flash.text")`，符号地址依旧落在别的函数中间）。
+
+**修法**：函数改名成普通名字 `s3_ioctl_wrap_real`，再用
+`-Wl,--defsym=__wrap_ieee80211_ioctl_process=s3_ioctl_wrap_real`
+把 `--wrap` 需要的别名接上去。真板验证：
+```
+nm  -> 42010d50 T s3_ioctl_wrap_real / 42010d50 T __wrap_ieee80211_ioctl_process
+x/8xb 0x42010d50 -> 36 41 00 20 a2 20 22 af   （entry a1,32 ✓）
+x/1wx 0x3fcef8c0 -> 0x42010d50                （g_config_func 指向它 ✓）
+```
+
+**§1919 ppTask 在跑的**直接证据**：
+
+有了正确的分发指针以后，真板 GDB 现场第一次出现完整调用链：
+```
+#0 _vec_default ()
+#1 s3_ioctl_wrap_real ()          ← 我们 0x42010d50 那个函数
+#2 ppTask ()                      ← 库的 ppTask
+#3 s3_task_tramp ()               ← 端口建的任务蹦床
+```
+⇒ **ppTask 是一个活着的任务、会取消息、会走 `g_config_func` 分发 ioctl。**
+以前所有"ppTask 不跑"的判断，是因为分发指针本身是坏的（一进去就炸，
+看起来像没跑）。
+
+**崩溃点定位**：`ieee80211_ioctl_process`（0x42039fd0）反汇编
+
+```
+42039fd0: entry a1, 32
+42039fd3: bnez.n a2, 42039fec      ← msg != NULL 才正常
+42039fd5: movi.n a12, 1
+42039fda: movi.n a11, 2            ← 打印 "ioctl process null msg"
+42039fe1: call8 wifi_log
+42039fe4: movi a3, 0x102           ← 错误码
+42039fe7: j 4203a067               ← ★ 跳到公共尾部
+...
+4203a067: l8ui a8, a2, 1           ← ★★ 这里**直接解引用 a2**
+```
+⇒ **库自己的 NULL 分支是坏的**：它打完日志不返回，而是落到
+`l8ui a8, a2, 1`。真板 `exccause=0`、`excvaddr=0x1` 正好对上
+"a2 == NULL，读地址 1"。
+
+而且把 `g_config_func` 换成**库自己的** `ieee80211_ioctl_process`
+（`-DS3_USE_REAL_IOCTL`）也炸在同一处 ⇒ **不是我们 wrapper 的 ABI 问题**，
+是确实有东西往 ppTask 丢 **NULL 消息**。
+
+给 wrapper 加地址区间护栏（`msg < 0x3f000000 || >= 0x40000000` 直接丢弃）
+没能挡住，因为现场 `a2 = 0x50000100`（RTC 地址）、崩溃发生在库内部的
+另一条分支（`epc1 = 0x4203a097`）—— 说明**消息结构本身**也不对，
+不只是空指针。
+
+**当前基线**：启用本修复后日志 181 行，停在 `[snif] normal filter on`
+之后、ppTask 分发第一条 ioctl 时。这比之前的 865 行"看起来跑完扫描
+但其实什么都没连上"更接近真相：**现在是真在跑库的代码，只是消息是坏的。**
+下一轮目标：找出谁往 ppTask 投了 NULL/非消息指针（`__wrap_pp_post`
+已能看到 queue/数据，把 `ppq` 与 data 打出来即可）。
+
+### §1920 线上补丁：库的 NULL 消息分支改成 `ret 0`
+
+`tools/patch_halinit.py` 新增第三处补丁（按**字节模式**定位，唯一性已验证）：
+
+```
+原文 32 a1 02 06 1f 00   ; movi a3,0x102 ; j 0x4203a067  ← 落到 l8ui a8,a2,1
+改成 0c 02 1d f0 3d f0   ; movi.n a2,0 ; retw.n ; nop.n
+```
+⇒ 空消息直接返回 0。
+
+另外 `__wrap_pp_post` 顶部新增 `if (data == 0) return 0;`：
+**这一条把日志从 181 行拉回 858 行**（等价于旧 865 行基线，但分发指针是对的）。
+
+### §1921 剩下的崩溃：`a2` 被 `pm_wake_done` 之后的代码当成消息指针
+
+补丁后仍然崩在同一处，现场：
+
+```
+epc1 = 0x4203a097   ; l8ui a8, a2, 1
+excvaddr = 1        ; ⇒ a2 == NULL
+#1 s3_ioctl_wrap_real   (返回地址 0x42010d6d)
+#2 ppTask
+#3 s3_task_tramp
+```
+
+反汇编这一段：
+```
+4203a08e: bgeu a4,a8, 4203a097     ; 消息类型在 57..81，跳过 pm_wake_done
+4203a091: or   a1,a1,a1
+4203a094: call8 pm_wake_done       ; ★ 调用点
+4203a097: l8ui a8, a2, 1           ; ★ 崩溃：a2 已变成 0
+```
+窗口 ABI 下 `call8` 的**被调方 a2 对应调用方的 a10**，调用方的 a2 不该被改；
+现在它被改成 0 ⇒ **窗口/寄存器被破坏**（与本工程历史上那个
+"窗口下溢 bWu2" 是同一类问题）。下一步查 `port/s3/w2c.S` / `irq.S` 里
+`_WindowOverflow4/8` 与 `s3_task_tramp` 的 `PS.CALLINC` 设置。
+
+### §1922 ppTask 不再被打死：只放行安全消息类型
+
+`S3_IOCTL_TYPE_FILTER`：`ieee80211_ioctl_process` 里只有当
+`msg->type ∈ [52,54] ∪ [57,81]` 时才**跳过** `pm_wake_done`，
+其它类型都会调 `pm_wake_done`，回来以后 `a2` 变 0（§1921），
+下一条 `l8ui a8, a2, 1` 必崩。先在 wrapper 里把这批类型丢掉。
+
+**真板结果**：864 行，ppTask 的崩溃**消失**（GDB 里再没有 ppTask 帧），
+`[cone] r=0` 之后一路跑到 `[https] demo rc=-1`，与旧 865 行基线功能等价，
+但分发指针、空消息、崩溃这三处都是真的修好了。
+
+`scannum` 仍然 **0** ⇒ 扫描结果依旧为空，关联依旧没发生。
+下一步（§1923 起）：ppTask 现在是活的，可以试着**撤掉端口的直接调用**
+（`S3_DIRECT_SCAN_CALL` 等），让库走自己的 ppTask 异步扫描流程，
+看 `scannum` 能不能真正涨起来。
+
+### §1923 ★★★★★ 决定性证据：**MAC 一帧都没收到**（无线是聋的）
+
+ppTask 修活之后重新看 RX 通路，真板读到（跑完整个 demo 之后）：
+
+| 寄存器 | 值 | 含义 |
+|---|---|---|
+| `0x60033080` | `0x1000000c` | RX 配置 |
+| `0x60033084` | `0x80000000` | RX **使能位是 1** ✓ |
+| `0x60033088` | `0x000c9470` | 下一个描述符 = `0x3fcc9470` ✓（DRAM） |
+| `0x6003308C` | **`0x00000000`** | **当前描述符恒 0 ⇒ 硬件从来没写过一帧** ✗ |
+| `0x60033C3C` | **0** | MAC 事件寄存器一次都没置位 ✗ |
+| `g_s3_diag[29]` | 11 | 我们主动调 `lmacProcessRxSucData` 11 次 |
+
+RX 环本身是**正确初始化**的（`x/12wx 0x3fcc9470` 全是合法描述符：
+`0xc01e8640 / 0x3fcca510 / 0x3fcc947c`…，owner 位已置）。
+
+⇒ 结论不是"帧收进来了没处理"，而是**物理层/MAC 根本没在收**。
+这和 `tools/patch_halinit.py` 第一处补丁直接相关：它把
+`hal_init` 里对 `0x60033D14` 的**握手等待**（写 kick → 等 bit0）
+用 `j .+3` 跳过了。也就是说这个端口从来没有等到过
+"无线电就绪"，后面所有"扫描/关联"都是在**聋子**上做的。
+
+**下一轮第一件事**：不要再绕过那个握手，而是把 `0x60033D14` bit0
+真正置起来（查 WiFi 时钟/复位：`0x60026014` WIFI_CLK_EN、
+`0x60026018` WIFI_RST_EN、`0x60026020` 的 MAC/PHY 时钟门），
+握手通过以后再谈扫描结果和关联。
+
+**§1923 补充（同轮取到的反证）**：
+
+- `0x60033D14` 真板读回 **1** ⇒ 那个"无线电就绪"握手**其实是完成的**，
+  `patch_halinit` 里 `j .+3` 的绕过现在是**无害的空操作**（不是罪魁）。
+- `SYSTEM_WIFI_CLK_EN(0x60026014)` = `0xfffce7ff`（时钟全开 ✓）、
+  `WIFI_RST_EN(0x60026018)` = 0 ✓。
+- PHY 标定**成功**：`register_chipv7_phy rc=1` → 重试 `rc=0` ✓；
+  二次进入走 `phy_wakeup_init()`（"已校准，跳过重复标定"）✓。
+- 但 `0x6003308C`（RX 当前描述符）依旧恒 0。
+
+⇒ 排除"时钟/复位/PHY 标定/就绪握手"，剩下的嫌疑集中在
+**MAC 的 RX 使能细节**（`0x60033080` 的过滤/门限配置）和
+**信道是否真的切到目标 AP 所在信道**。下一轮：把 `lmacProcessRxSucData`
+之前的那套 MAC 寄存器配置（0x60033000 段）与 IDF 真板运行时
+逐字节对比一次——IDF 参照工程在同一块板上是收得到的，两边快照一 diff 就能
+定位到底是哪一个 bit 让硬件不往环里写。
+
+### §1924 ★★★★★ 环境报警：**IDF 参照工程现在也连不上**（reason=201 NO_AP_FOUND）
+
+本轮为了做"MAC 寄存器 diff"，重新构建并烧了 IDF 参照工程
+（`tools/ref/idf_https`，`idf.py set-target esp32s3` 全量重建，
+bin 大小 0xe7ed0，烧到 0x0/0x8000/0x10000）。真板日志：
+
+```
+[w] DISCONNECTED reason=201 n=1 ... n=10
+[w] 关联/取 IP 失败
+I (24826) main_task: Returned from app_main()
+```
+
+`reason=201 = WIFI_REASON_NO_AP_FOUND`，连续 10 次。
+**这是同一块板、同一套 IDF 闭源栈**——它以前在同一位置是
+`GOT_IP 192.168.68.120` + `status=200 content_len=133272` 的。
+
+同时把 c6LOS 刷回来、切到 `hal_sniffer_enable()`（收所有帧）再测：
+
+```
+0x60033C3C (MAC 事件)        = 0
+0x6003308C (RX 当前描述符)   = 0
+0x600330E4 (收帧过滤)        = 0x0000f0e0   ← sniffer 值确实写进去了
+```
+⇒ **MAC 一帧都没收到，连其它 AP 的信标都没有。**
+
+**结论**：当前环境里**根本没有可见的 AP**（手机热点 `weforpay.com` 应该是关了，
+或者板子离得太远）。IDF 参照工程是已知能跑的，它现在也 `NO_AP_FOUND`，
+说明这一轮看到的"扫描 0 个" **不能再当成端口 bug**。
+
+⚠️ 下一步必须先在**热点开着**的前提下复测：
+1. 手机热点 `weforpay.com`（WPA2-Personal / 2.4GHz 信道 6）打开并确认可被其它手机看到；
+2. 先烧 IDF 参照工程确认 `GOT_IP` / `status=200`（环境基线）；
+3. 再烧 c6LOS，看 `0x60033C3C` / `0x6003308C` 是否开始动。
+如果第 2 步都不过，就不要继续改端口代码。
+
+### §1925 ★★★★★ 环境**没问题**：23 个 AP 在，但 c6LOS 一个都收不到
+
+为了甩掉"是不是没 AP"的疑问，新写了一个 IDF 扫描诊断工程
+`tools/ref/idfscan/`（`esp_wifi_scan_start` 扫 6 轮，打印
+SSID/BSSID/信道/RSSI）。真板输出：
+
+```
+[scan] round=0 rc=0 apnum=23
+[ap] 0 ssid="TCLTCL"  bssid=ba:56:00:98:e8:ac ch=1  rssi=-54 auth=3
+[ap] 2 ssid="CMCC-FzXe" bssid=a0:55:2e:18:40:b5 ch=8 rssi=-66 auth=4
+[ap] 4 ssid="CMCC-dMnZ" ...          ch=6
+...
+[ap] 22 ssid="1+1_052264" ...        ch=7
+```
+
+⇒ **环境里有 23 个 AP**（含多个信道 6 的），射频环境完全正常。
+`weforpay.com`（手机热点）确实**不在列表里**（用户的热点应该是关着的），
+所以 IDF 参照工程 `reason=201 NO_AP_FOUND` 是**因为它只找自己的 SSID**。
+
+**同一块板、相隔几分钟**，c6LOS 这边：
+
+```
+scannum (GDB p *(unsigned short*)&scannum) = 0
+0x60033C3C (MAC 事件) = 0
+0x6003308C = 0
+MAC 块 0x60033000..0x600330E4 状态与 IDF 基本一致（RX 使能位、
+RX 环基址、0x60033080=0x1000000c 都相同），只有收帧过滤值不同：
+    IDF  0x600330E4 = 0x00007960
+    我们 0x600330E4 = 0x0000f0e0（sniffer 模式）
+```
+
+⇒ **结论改写 §1924：环境正常，是 c6LOS 的 RF/RX 通路真的收不到帧。**
+这是目前最硬的、可复现的端口缺陷。
+
+**下一轮**：拿 `tools/ref/idfscan` 当"活的参照"——IDF 扫描时把
+`0x60033000..0x600330FF`、PHY 段（`0x6001c000` / `0x60008000`）和
+`0x60033C00..0x60033C40` 全量 dump 下来，c6LOS 同样 dump，
+逐字节 diff 找那一个让硬件不往环里写的 bit。§1924 里那次 IDF dump 只
+存了 16 行（被 sed 截断），要重做一次完整的。
+
+### §1926 MAC 寄存器逐字节 diff（IDF 扫描中 vs c6LOS 正常过滤）
+
+同一块板，IDF 参照（`tools/ref/idfscan` 扫描中，11 s 时快照）对
+c6LOS（跑完 demo 后快照）。`0x60033000..0x600330FF`（64 字）：
+
+| 地址 | IDF | c6LOS | 说明 |
+|---|---|---|---|
+| `0x60033000/04` | 0 / 0 | `eca28dcc` / `0000c499` | MAC 地址。IDF 这里为 0（它把地址放别处或运行时清） |
+| `0x60033020/24` | `ffffffff` / `0001ffff` | 同 ✓ | |
+| `0x60033068/6C` | `ffffffff` / `0001ffff` | `ffffffff` / `0000ffff` | 位图寄存器差一点 |
+| `0x60033080` | `1000000c` | `1000000c` ✓ | RX 控制 |
+| `0x60033084` | `80000000` | `80000000` ✓ | RX 使能位 |
+| `0x60033088` | `000c8000` | `000c94dc` | RX 环基址（各自不同，正常） |
+| `0x6003308C` | 0 | 0 ✓ | （不是"当前描述符"，之前用错了） |
+| `0x600330A0` | `fefe0006` | `fefe0006` ✓ | |
+| `0x600330D8..E4` | `7960 7960 7960 7960` | `7045 7045 7045 700f` | **收帧过滤/配置，明显不同** |
+| `0x600330E8..F8` | `ff…` | `ff…` ✓ | |
+| `0x60033C10/14/18` | `c00000f0 / 800000f0 / 000000f0` | **相同** ✓ | 中断相关 |
+
+**关键结论**：`RX 使能位（0x80000000）、RX 控制（0x1000000c）、中断配置`
+三项与 IDF **完全一致**——硬件"看起来"是开的。真正不同的只有
+`0x600330D8..0x600330E4` 这组过滤器值（IDF `0x7960`，我们 `0x7045/0x700f`）。
+
+另外注意：**`hal_sniffer_disable()` 写出来的 `0x700f` 与 IDF 的 `0x7960`
+不是同一个值**，说明这组寄存器不是"sniffer 开关"那么简单，端口对它的
+理解（§1783 写的 bit0..3/bit15/5 语义）需要重查。
+
+**当前障碍**：手机热点 `weforpay.com` 现在是关的（23 个 AP 里没有它），
+而端口历史上唯一一次收到过帧（§1783 的 3611 次 MAC 事件）就是热点在
+板子旁边的时候。下一轮需要**热点开着**才能验证过滤器/增益改动是否奏效。
+
+### §1927 过滤器不是拦路虎：强制成 IDF 的 `0x7960` 也照样收不到
+
+新增 `S3_RXFILTER_IDF`：在 `hal_sniffer_disable()` 之后直接写
+`0x600330D8/DC/E0/E4 = 0x7960`（§1926 diff 里 IDF 的值）。真板验证：
+
+```
+[snif] filter forced to IDF 0x7960
+x/1wx 0x600330e4 -> 0x00007960      ← 确实写进去了 ✓
+scannum = 0
+0x60033C3C = 0
+```
+
+⇒ **过滤器值不是原因**。（顺带发现这两个寄存器运行中会被库自己改写：
+3 秒后再读 `0x600330D8` 已经变成 `0x7860`。）
+
+同一时刻 MAC 块里**有计数器在动**（`0x600330A8` 0xa52→0xa75、
+`0x60033088` 环指针移动），说明 MAC/DMA 时钟是活的、在走环，
+**但就是没有帧数据**。
+
+**排查结论（截至本轮）**：
+- 环境有 23 个 AP ✓（§1925）
+- MAC 的 RX 使能/控制/中断配置与 IDF 逐字节一致 ✓（§1926）
+- 收帧过滤强制成 IDF 值无效 ✗（§1927）
+- MAC 时钟/DMA 环在走 ✓
+
+⇒ 剩下最可能的是 **PHY 的接收链路（信道/增益/ADC）没有真正打开**，
+或者 **`ic_mac_init` 之后缺了某一步 RX 队列/BD 的挂接**。
+下一轮优先做 PHY 侧对比：IDF 扫描时 `0x6001c000..0x6001c100` 与
+`0x60006000..0x60006040`（analog）快照 vs 端口快照。
+
+### §1928 4 KB 寄存器全量 diff（`0x60033000..0x60033FFF`）
+
+同一块板：IDF 参照（`idfscan` 正在扫描，开机 6 s 快照）vs c6LOS
+（跑完 demo 后快照）。1024 个字，**97 个不同，其中 78 个是"一边为零"**。
+
+**只有 IDF 非零、c6LOS 为 0 的共 5 个**（最有价值）：
+
+```
+0x60033108 = 0x87800000
+0x6003310C = 0x87800000
+0x60033418 = 0x11111110
+0x60033810 = 0x003fffc0
+0x60033D84 = 0x00000020
+```
+
+按这 5 个值原样写进 c6LOS（`S3_IDF_ONLY_REGS`）后真板结果：
+
+```
+[snif] IDF-only regs forced
+scannum = 0
+0x60033C3C = 0
+0x60033088 = 0x000c9490（环还在，但没帧）
+```
+
+⇒ **不是这 5 个寄存器的事。**
+
+反向（c6LOS 非零 / IDF 为零）的主要是 MAC 地址寄存器
+（`0x60033000/04`、`0x60033040..4C`）、RX 环指针（`0x60033090..98`）
+和计数器（`0x600330A8/AC`）——都在意料之中。
+
+**到目前为止已经把"看起来该管接收"的东西全部对齐过一遍**
+（RX 使能位、RX 控制、中断配置、过滤器、IDF 独有的 5 个寄存器），
+帧仍然进不来。下一轮必须换战场：**PHY 段**（`0x60006000`/`0x6001c000`）
+做同样的 4 KB diff，或者直接验证 TX 是否正常（发一帧看对面收不收得到），
+用"收/发是否对称"来区分是 PHY 天线侧还是 MAC 侧。
+
+### §1929/§1930 两个反向实验：RX 重开无效；库不会自己启动硬件
+
+**§1929 按正确顺序重开 RX DMA**（`S3_RX_RESTART`：
+`0x60033084=0` → 重写 `0x60033088` 基址 → `0x60033084=0x80000000`）：
+
+```
+[snif] rx restart base=c9490
+scannum = 0 / 0x60033C3C = 0
+```
+⇒ 顺序问题也排除。硬件就是不往环里写。
+
+**§1930 把 `S3_HW_START_DIRECT` 关掉**（不再直接调
+`wifi_hw_start(1)` / `_do_wifi_start(1)` / `ic_enable_rx()`，指望库自己
+在 ppTask 里完成硬件启动）：
+
+```
+日志 854 行，[hw] on / [do] ok / [rx] ok / [snif] 全部不再出现
+scannum = 0 / 0x60033C3C = 0
+```
+⇒ **库自己那条启动路径在端口环境下根本不会走到**（端口一直在替它做）。
+所以"让库自己来"这条思路不通，只能继续在端口手工启动的这条路上补。
+
+**累计已验证无效的假设**（都有真板数据）：
+① 收帧过滤器（对齐 IDF 的 0x7960）✗
+② IDF 独有的 5 个寄存器 ✗
+③ RX DMA 重开顺序 ✗
+④ 让库自己启动 ✗
+
+**下一步只剩两条**：
+(a) **PHY 段 diff**（`0x60006000` analog / `0x6001c000`）——但这两段读回
+    在两边都像噪声，需要先确认哪些地址是可读寄存器；
+(b) **TX 对称性验证**：让端口发一帧（哪怕是 probe request），用 IDF 的
+    扫描工程在另一台设备/或在同一台设备上抓，判断"射频到底有没有出/进"。
+    如果 TX 也没有，那就不是接收路径的问题，而是整个 RF 前端没起来。
+
+### §1931 ★★★★★ `pm_wake_done` 补丁：库里所有 ioctl 类型现在都能处理了
+
+§1921/§1922 的根因是 `ieee80211_ioctl_process` 里凡是
+`type ∉ [52,54] ∪ [57,81]` 的消息都会 `call8 pm_wake_done`，回来以后
+调用方 `a2` 被清 0，下一条 `l8ui a8,a2,1` 必崩。端口只能**丢弃**这些
+类型（`S3_IOCTL_TYPE_FILTER`）——代价是 `esp_wifi_set_channel` 这类
+ioctl **永远不会被处理**（再加上 `S3_DROP_IOCTL` 把所有
+`msg[4]==ieee80211_ioctl_process` 的消息全丢掉，等于全废）。
+
+`tools/patch_halinit.py` 新增第四处补丁（按字节模式，唯一性已验证）：
+
+```
+pm_wake_done 开头 6 字节
+  36 41 00 81 e2 e1   ; entry a1,32 ; l32r a8,=g_pm
+→ 0c 02 1d f0 3d f0   ; movi.n a2,0 ; retw.n ; nop.n
+```
+`pm_wake_done` 只是把 `g_pm+0x124` 的引用计数减一，端口环境里 `g_pm`
+本来就没初始化 ⇒ 直接返回 0 没有副作用。
+
+真板验证：**同时去掉 `S3_IOCTL_TYPE_FILTER` 和 `S3_DROP_IOCTL`，
+864 行日志，没有崩溃**（说明以前那些"ioctl 消息一处理就崩"的现象
+全部来自这一条 `pm_wake_done` 调用）。
+
+### §1932 但信道还是没设上：`[ch] s=0 g=0 p=255 c=255`
+
+即使 ioctl 全部放行，真板仍然是：
+
+```
+[ch] s=0 g=0 p=255 c=255      ← esp_wifi_set_channel(6) 返回 0，但读回还是 0xFF 哨兵
+```
+端口自己的 RX 环搜索也证实环里没帧：
+```
+g_s3_diag[36] = 806   （扫过的描述符数）
+g_s3_diag[35] = 0     （没找到任何 "CMCC"/信标特征）
+g_s3_diag[29] = 11    （主动 lmacProcessRxSucData 次数）
+```
+
+⇒ 射频不调到任何信道（`p=255/c=255`）与"环里 0 帧"是**同一件事**。
+下一步：查 `esp_wifi_set_channel` 的消息到底有没有被 ppTask 消费
+（在 `s3_ioctl_wrap_real` 里记 msg[0] 类型计数），或者直接调
+库内部的 `wifi_set_channel_process(msg)` 把信道强制设上。
+
+### §1933 ppTask 到底处理了哪些 ioctl：12 条，类型只有 0/3/5
+
+在 `s3_ioctl_wrap_real` 里加计数器（`g_s3_diag[37]` 次数、`[38]` 最近类型、
+`[39]` 类型位图）。真板跑完：
+
+```
+diag[37] = 12         ← ppTask 一共分发了 12 条 ioctl
+diag[38] = 3          ← 最后一条类型 3
+diag[39] = 0x29       ← 类型位图 = {0, 3, 5}
+```
+
+⇒ **ppTask 的 ioctl 分发是真在工作的**（扫描消息类型 5 ✓，§1617 也是 5），
+但整场只有 12 条，而且**没有任何 `0x0A/0x0B` 类消息**——
+`esp_wifi_set_channel(6,0)` 返回 0 却既没进这个队列，也没改库状态。
+
+### §1934 信道探针：`chm_get_current_channel()` 的返回值不是信道
+
+想绕过 `esp_wifi_get_channel`（它一个字节都不写）直接问库：
+
+```
+[chm] cur=1070422254   (= 0x3FCD591E，明显是个指针)
+```
+⇒ 这个符号要么签名带参数（`chm_get_current_channel(chm*)`），要么走了
+call0/windowed 不一致的入口，**不能直接调**。
+
+同时确认端口早就在修的 `g_chm->op_state`：`[chm] p=3fcd589c st=255`（0xff ✓）。
+
+**当前状态**：ioctl 通路已经全通（这是本轮的实质突破），
+剩下 `esp_wifi_set_channel` 这条消息为什么没到 ppTask 还没查清。
+下一步：反汇编 `esp_wifi_set_channel`，看它是往哪个 ppq 投消息、
+消息码是多少，再决定是补投递还是直接调 `wifi_set_channel_process(msg)`。
+
+### §1935 ★★★★★ 信道其实**设上了**：`wifi_set_channel_process` 真的被调用（ch=6）
+
+反汇编 `esp_wifi_set_channel`（0x4204441c）看清了消息布局：
+
+```
+a10 = osi_malloc(...)
+a10[4] = &wifi_set_channel_process     ← 处理函数（**不是** ieee80211_ioctl_process）
+a10[0] = 16                            ← 消息码 0x10
+a10[8] = channel        a10[9] = second
+call8 pp_post(?, a10)                  （后续指令）
+```
+⇒ 它在 ppTask 里走的是 **`msg[4]` 直接分发**，所以 §1933 的类型位图里
+永远看不到 16 —— 也就解释了"ioctl 里没有 0x0A/0x0B"。
+
+按 §1918 的 `--defsym` 手法加了 `--wrap=wifi_set_channel_process`
+（`s3_wrap_set_channel`），真板日志：
+
+```
+[sch] ch=6 sec=0        ← 第 186 行（初始化阶段）
+[sch] ch=6 sec=0        ← 第 749 行（连接阶段）
+```
+
+⇒ **`esp_wifi_get_channel` 的 `p=255/c=255` 是假象**（那个 getter 一个字节
+都不写），库的信道管理器确实被设成了 **6**，处理函数也真的执行了。
+
+但同一时刻：
+
+```
+scannum = 0
+0x60033C3C (MAC 事件) = 0
+RX 环基址 0x60033088 = 0x000c9480（环还在）
+```
+
+⇒ 信道、RX 使能、过滤器、环、时钟、中断配置**全部就位，就是收不到帧**。
+这已经把"MAC 侧"能查的全查完了，问题几乎可以锁定在 **PHY 的接收链路**
+（RF 前端/AGC/ADC），而端口对 PHY 只有 `register_chipv7_phy` + 
+`phy_wakeup_init` 两次调用，没有 IDF `esp_phy_enable` 里那套完整的
+`phy_module_enable` → `phy_wakeup_init` → `phy_track_pll` → **`phy_rf_enable`**
+顺序。
+
+### §1936 `phy_wifi_enable_set(1)` 与 IDF 时钟值：都补上，仍然收不到
+
+- 打开 `S3_PHY_WIFI_SET`（§1820 里一直没启用的那句 IDF 调用）：
+  `phy_wifi_enable_set(1)` 只是置 `0x6002600C` 的 bit1。真板读回
+  `0x6002600C = 0x10000002`（bit1 ✓），**scannum 仍 0、MAC 事件仍 0**。
+- 打开 `S3_CLK_IDF`：把 `SYSCON_WIFI_CLK_EN(0x60026014)` 从端口的
+  `0xfffce7ff` 改成 **IDF 扫描时的真值 `0xfffce030`**（真板读回一致），
+  **仍然 0 帧**。
+
+⇒ 这两条也排除。
+
+⚠️ **运维坑（差点误判）**：在 IDF 参照工程和 c6LOS 之间来回烧写时，
+**必须连分区表一起烧**（IDF 的 factory 在 0x10000，c6LOS 的在 0x20000）。
+只烧 `0x20000` 会得到 `E boot: No bootable app partitions` 的**重启环**，
+串口一次性刷出 12588 行启动日志——那不是"端口有进展"，是分区表不匹配。
+
+**当前累计排除（都有真板数据）**：
+信道（已证设到 6）✗、RX 使能/控制/中断（与 IDF 一致）✗、
+收帧过滤器（对齐 IDF 0x7960）✗、IDF 独有 5 个寄存器 ✗、
+RX DMA 重开顺序 ✗、让库自己启动 ✗、`phy_wifi_enable_set(1)` ✗、
+IDF 时钟值 ✗。
+
+**下一步**：端口用的是自研 `build/wifi/libphy_win.a`（**没有** IDF 的
+`esp_phy_enable`），PHY 段是重写的。要么逐个对比 `libphy_win.a` 里
+`register_chipv7_phy` 之后的 RF 使能路径与 IDF `phy_init.c` 的差异，
+要么走另一条路：**放弃库的 RF 自检，直接按 IDF 的 `phy_init` 序列
+重写 `s3_win_phy_enable()`**（即把 IDF esp_phy 的源码逻辑照搬进端口）。
+
+### §1937 ★★★ 打开 sniffer 后 MAC 立刻收到帧：`ev=1004020` 回来了
+
+把 `S3_SNIFFER_NORMAL` 拿掉（= 让 `hal_sniffer_enable()` 保持开启），
+并补上 §1780 稳定构型里的 `-DS3_NO_TIMER_DISPATCH`，真板日志里第一次出现：
+
+```
+[snif] on
+ev=1004020                 ← §1781 里那个"收发都活着"的值
+```
+⇒ **射频、PHY、RX DMA、描述符环全部正常**，这就是 §1781 的复现。
+但整场只出现一次，`0x60033C3C` 之后又回到 0，`scannum` 仍是 0。
+
+**注意一个地址错误（本轮修正）**：扫描的 AP 计数**不在 `scannum`**。
+反汇编确认：
+```
+scan_start+0x50 : s32i.n a6, a7, 0     a7=0x3fcd5b58  a6=0   ← 清计数
+scan_parse_beacon+0x94: l16ui a6, a2, 0  a2=0x3fcd5b58       ← 读计数
+scan_get_apnum  : l32r a8, (3fcd5b56 <scannum>)              ← 另一个变量
+```
+⇒ 真正的 AP 计数是 **`0x3fcd5b58`（u16）**，`scannum`(0x3fcd5b56) 是别的标志。
+真板读 `0x3fcd5b56..5c` 全是 0，说明 `scan_start` 根本没跑过（或跑了没解析到信标）。
+
+**下一步**：反汇编 `wifi_scan_start_process`(0x4203d938)，
+看它从哪个条件提前返回（ppTask 确实分发了类型 5 的扫描消息，§1933）。
+
+> **当前 EXTRA（round 58 末）**：在 round 57 那一串的基础上
+> **去掉 `-DS3_SNIFFER_NORMAL`、加上 `-DS3_NO_TIMER_DISPATCH`**，
+> 其余不变。这个构型日志 860 行、`ev=1004020` 至少出现一次。
+
+### §1938 ★★★★★ 收帧问题**解决了**：`scan_get_ap_num` 从 21 涨到 633
+
+Round 58 末的构型（**sniffer 保持开启** + `S3_NO_TIMER_DISPATCH`）里，
+`[scand]` 每次打印的 `num`（= `S3_APNUM_FLASH` 里 `esp_wifi_scan_get_ap_num`
+的真返回值）是：
+
+```
+[scand] i=0  num=21
+[scand] i=10 num=148
+[scand] i=20 num=269
+[scand] i=30 num=391
+[scand] i=40 num=512
+[scand] i=50 num=633      ← 每 10 轮 +121 左右
+```
+⇒ **库的扫描状态机真的在解析空口信标**（`scan_parse_beacon` 每帧 +1）。
+之前所有"scannum=0"的结论都是**读错了时机**：`scan_start` 每次都会把
+`0x3fcd5b58/5c` 清零（§1937），而 `scannum`(0x3fcd5b56) 只在扫描进行中非 0。
+
+**结论：射频/PHY/RX DMA/描述符环/中断事件全部正常，收帧这一环通了。**
+（前提：`hal_sniffer_enable()` 必须保持开启 —— 库自己的
+`hal_sniffer_disable()` 之后的"正常过滤器"配置仍然收不到——
+这是 §1926/§1927 过滤器对齐无效的原因。）
+
+### §1939 但扫描表是空的：`esp_wifi_scan_get_ap_records` 全零
+
+§1940 的 `[apl]` dump：`rr=0 n=8`，8 条记录 **bssid 全 0、ssid 全空**。
+⇒ 计数器在涨，**BSS 表却没有存**（`scan_parse_beacon` 的"加入 BSS 表"
+那一步没执行）。下一步就是这条：
+`scan_parse_beacon` → `bss_add/scan_add` 之间的条件（很可能和
+`g_scan->scan_type` / `g_bss_list` 未初始化有关）。
+
+⚠️ 两个格式串坑（写日志时注意）：
+- `s3_ets_printf` **不支持 `%.32s`** —— 会原样打印 `%.32s` 并把后面的
+  参数错位（本次 `ch=%u` 打出了 0x3FCC5ED6 这种指针值）。
+  要截断就自己拷到临时 buffer 再 `%s`。
+- `wifi_ap_record_t` 里 ssid 在偏移 6（33 字节），primary@39、
+  rssi@41、authmode@44（枚举 4 字节对齐）。
+
+### §1941 连接状态机也起来了：`Start wifi connect` / `[cone] r=0`
+
+当前构型（sniffer 常开）同一份日志里：
+
+```
+273: [v4]wifi|connect timeout
+274: [v4]wifi|connect chan=0
+752: [v4]wifi|connect status 1070358948 -> 1070360896   ← 指针当状态打印，格式串有问题
+753: [cone] r=0                     ← esp_wifi_connect() 返回 0
+754: [v4]wifi|Start wifi connect    ← 库的连接 FSM 真的启动了（以前从没出现过）
+756: [v1]wifi|sta is connecting, return error   ← 第二次调用（预期）
+```
+
+⇒ 历史上"tx 恒 4、auth 帧构造不出来"的阶段已经越过了：
+**扫描在解析信标（§1938）、连接 FSM 能启动（本节）**。
+
+还剩两处：
+1. `connect status <指针> -> <指针>`：端口传给库的 `wifi_event_sta_connected`
+   之类回调的参数是错的（或库版本字段偏移不同），需要按 IDF 6.0.1 的
+   `wifi_event_..._t` 布局核对。
+2. BSS 表仍空（§1939）⇒ 连接要成功，得先让 `weforpay.com` 真的出现在空口里
+   （手机热点当时是关的），或者绕过 BSS 表直接用
+   `S3_BSSID_DIRECT2`（`dc:d8:7c:5a:7a:46` / ch6）发起定向连接。
+
+### §1942 ★★★★★ 手机热点确认在空口里（IDF 参照工程实测）
+
+烧 `tools/ref/idfscan` 抓一轮：
+
+```
+[scan] round=0 rc=0 apnum=23
+[ap] 1 ssid="CMCC-dMnZ"     bssid=fa:de:73:4f:e9:c8 ch=8  rssi=-56 auth=4
+[ap] 2 ssid="weforpay.com"  bssid=dc:d8:7c:5a:7a:46 ch=6  rssi=-57 auth=4  ★
+[ap] 0 ssid="TCLTCL"        bssid=ba:56:00:98:e8:ac ch=1  rssi=-37 auth=3
+```
+⇒ **目标 AP 在线**（ch6、-57dBm、WPA2-PSK、BSSID 与端口里写死的一致）。
+所以 c6LOS 连不上**不是环境问题**，是 BSS 表那一步没走通。
+
+### §1943 下一步锁定 `0x42033318`（BSS 加入的局部函数）
+
+`ieee80211_parse_beacon`(0x42033998) 的 `call8` 目标里，除了 `wifi_log` 和
+regdomain 检查，只有一个 **没有符号的局部函数 `0x42033318`**
+（`nm -n` 显示它夹在 `scan_parse_beacon`(0x42032668+0xcac=0x42033314)
+和 `ieee80211_decap`(0x420334cc) 之间，长 0x1b4）。
+它就是"信标 → BSS 表"的加入函数。§1939 的"计数在涨、表项全零"就出在这里。
+
+⚠️ **DRAM 零余量（实测）**：给 §1942 的 wrapper 加两个 `static u32`
+就直接 `ld: S3 BSS/stack collision`。**任何新增静态变量都不行**，
+计数只能借用 `g_s3_diag[]`；格式串也算 IRAM，尽量复用。
+另外 `s3_ets_printf` **不支持 `%.32s`**（§1939 已记），要截断必须先拷到临时 buffer。
+
+### §1944 ★★★★★ 认证帧其实一直在构造：`ieee80211_auth_construct` 被调 383 次
+
+按 §1918 的 `--defsym` 手法 wrap `ieee80211_auth_construct`(0x420293d0)，
+计数写 `g_s3_diag[41]`。真板跑完读 `0x3fcc5e54`：
+
+```
+diag[41] = 0x17f = 383     ← 认证帧构造函数被调了 383 次
+```
+
+⇒ **连接 FSM 早就走到"构造 auth 帧"这一步了**，不再卡在找 BSS。
+（`[au] construct called` 那条打印没出现，因为 `g_s3_diag[41]` 的初值
+是 0x3fcae4f4 不是 0，`==1` 永远不成立 —— 下次用 diag 槽做"首次打印"
+要么先清零，要么用"变化沿"判断。）
+
+现在链路状态非常清楚：
+
+| 环节 | 状态 |
+|---|---|
+| 射频/PHY/RX DMA/环/中断 | ✅（§1938，信标解析到 634） |
+| 信道 = 6 | ✅（§1935） |
+| 扫描状态机 | ✅（`scan_get_ap_num` 在涨） |
+| 连接 FSM | ✅（`Start wifi connect`，§1941） |
+| 认证帧构造 | ✅（383 次，本节） |
+| **认证帧发出去** | ❌ `[tx] tx=4` 卡死，`probe=5` 不再增长 |
+
+⇒ **下一个也是最后一个 MAC 侧关卡：TX 提交**。
+下一步：wrap `ieee80211_send_auth`（或 auth 帧 → `ieee80211_tx` 的提交函数），
+看它有没有被调用、返回值是什么；再对照 `lmacProcessTxComplete` 的计数。
+
+### §1945 `ieee80211_send_mgmt` 调了 12 次，最后一次返回 11
+
+wrap `ieee80211_send_mgmt`(0x4202aaf0)（auth/assoc 帧统一发送入口），
+计数 `[42]`、最近返回值 `[43]`。真板跑完：
+
+```
+0x3fcc5e58: 0x0000000c 0x0000000b     → diag[42]=12 次调用，diag[43]=11（最后一次返回）
+[tx] n=60 tx=4 ret=0 ss=12 probe=5    → TX 计数仍然卡在 4
+```
+
+⇒ 库**每轮连接都会调用发送入口，但都返回 11**，帧没有真正进 MAC 发送队列。
+
+`[sg]` 的打印一条都没出来（`before < 6` 的判断没命中，说明这个槽在实际
+运行中被别的代码先写过；**教训同 §1944：用 diag 槽做计数前先清零**）。
+
+**下一步**（收尾就差这一关）：
+1. 反汇编 `ieee80211_send_mgmt`(0x4202aaf0)，找出返回 11 的那条路径
+   （多半是 `ieee80211_tx` 之前的一个状态检查：`ni`/`vif`/`ic->ic_state`
+   或 TX 队列满）。
+2. 同一条路径上对比 IDF：IDF 能连上，说明它运行时该检查是能过的，
+   所以问题在端口少做了某一步初始化（很可能是 TX 队列/`ppTxq` 没建好）。
+
+### §1946 `__wrap_ic_tx_pkt` 原来是 `void`（真 bug，已修），但真函数自己就返回 11
+
+顺着 `ieee80211_send_mgmt` → `ieee80211_mgmt_output`(0x42028998) 往下看，
+它最后一句是 `call8 __wrap_ic_tx_pkt`(0x42013548) —— **端口自己的 wrapper**。
+而端口里这个 wrapper 写的是：
+
+```c
+void __wrap_ic_tx_pkt(u32 a) { ...; g_s3_txret = __real_ic_tx_pkt(a); }
+```
+**声明成 `void`** ⇒ 所有上层发包函数拿到的"返回值"是 a2 里的残留垃圾。
+这是个真 bug（已改成返回真值，§1946 的改动写在 `port/s3/wifi_glue.c`）。
+
+但修完真板复测：`diag[43]` 仍然是 **11** ⇒ **库自己的 `ic_tx_pkt` 就返回 11**。
+所以 TX 失败是库内部判定的（帧没进硬件队列），不是 ABI 问题。
+
+**下一步**：反汇编真 `ic_tx_pkt`（`nm` 里 `ic_tx_pkt` 与 `__wrap_ic_tx_pkt`
+要区分开），找出 `movi a2, 11` 的那条返回路径；
+11 很可能对应"说明符/EDCA 参数没初始化"或"`ic->ic_txq` 未建"这类状态检查。
+
+### §1947 返回值 11 来自 ROM 的 `ppTxPkt`
+
+```
+ic_tx_pkt (0x4201c5b4, 17 字节):
+    a10 = a2 (pkt); a11 = 1
+    callx8 0x400056ac <ppTxPkt>     ← **ROM 里的 ppTxPkt**
+    a2 = a10; retw
+```
+⇒ 端口所有管理帧的最终发送都落到 **ROM `ppTxPkt(pkt, 1)`**，它返回 **11**。
+`nm` 里 `ppTxPkt` 只有一个绝对符号（`A 400056ac`），没有库内实现。
+
+⇒ 下一轮从这里攻克：ROM `ppTxPkt` 依赖的运行时设施——
+`pp_wdev_funcs`/`g_ppFunc`（0x3fcef8xx 一带的函数表）、pp 队列/`pp_sig_cnt`
+（0x3fcbbd50）、以及 TX 描述符链。IDF 能发出去，说明这些在 IDF 里都被
+初始化过；端口大概率漏了其中一项（**不是** 802.11 层的问题了，
+`.flash.text` 里的 `ieee80211_auth_construct` 383 次、`send_mgmt` 12 次都证明协议栈没问题）。
+
+### §1948 ⚠️ **重要更正：§1944 / §1945 的读数作废**（`g_s3_diag` 只有 40 项）
+
+`g_s3_diag` 的定义是 `volatile u32 g_s3_diag[40]`（wifi_glue.c 末尾），
+**合法索引 0..39**。§1944/§1945 我用了 `[41]`..`[45]` —— 全部越界，
+而 `g_s3_msg_cfg` 就在 `diag+0xA4`（= `diag[41]`）的位置：
+
+| 轮 | 我写的槽 | 实际踩到的全局 | 那次读到的值 | 真身 |
+|---|---|---|---|---|
+| §1944 | `diag[41]` | `g_s3_msg_cfg` | 383 | 其实是 `diag[5]`（另一个计数器） |
+| §1945 | `diag[42]/[43]` | `g_s3_msg_cfg` 之后 | 12 / 11 | 其实是 `diag[6]` / `diag[7]` |
+
+⇒ **§1944「auth_construct 被调 383 次」和 §1945「send_mgmt 12 次、返回 11」
+都不成立**，是我读错了地址（而且顺手把 `g_s3_msg_cfg` 写坏了）。
+
+本轮已修：
+- 所有新加的诊断槽改到 **34..39**（合法范围）；
+- 定义恢复成 `g_s3_diag[40]`（我上一版误改成 `[34]` 导致编译报
+  `conflicting types`，已修）；
+- 基线重刷验证：873 行、`tx=4`、`Start wifi connect` 一次。
+
+**取证纪律（写死了，别再犯）**：
+> GDB 读 `g_s3_diag[...]` 之前，**必须先 `nm` 取当前 ELF 里 `g_s3_diag`
+> 的地址**；数组大小/全局增删都会让它搬家（本轮就从 0x3fcc5db0
+> → 0x3fcc5e40 → 0x3fcc5e10 搬了三次）。
+
+### §1949 ✅ 有效结论：ROM `ppTxPkt` 返回 **0**（发送成功）
+
+`g_s3_txret`（`nm` 当前地址 0x3fcc5e08）真板读回：
+
+```
+g_s3_txret = 0        ← 端口 wrapper 保存的 __real_ic_tx_pkt() 返回值
+```
+而 `ic_tx_pkt` 的实体（0x4201c5b4，17 字节）就是
+`a10=pkt; a11=1; callx8 ppTxPkt(ROM 0x400056ac); a2=a10`。
+
+⇒ **帧确实交给了 ROM 的 `ppTxPkt`，而且它返回成功（0）**。
+"TX 返回 11"是 §1948 那个读错地址的假象，不用再查。
+
+现在待查的是：`[tx] tx=4` 到底统计的是什么（是不是
+`lmacProcessTxComplete` 的次数），以及 auth 帧发出去后为什么没有
+`TX-done` 事件。下一步直接读 MAC 的 TX 描述符/`0x60033C3C` 的 TX 位，
+别再靠 diag 槽猜。
+
+### §1950 ★★★★★ 真正的断点：`failed to get bss for bssid=0:0:0:0:0:0`
+
+基线日志里连 `Start wifi connect` 之后，库自己打出：
+
+```
+865: [w1]wifi|%c (%d) %s:
+866: [v1]wifi|failed to get bss for bssid=0:0:0:0:0:0     ← 目标 BSSID 全是 0
+867: [w1]wifi|%s
+274: [v4]wifi|connect chan=0                              ← 信道也是 0
+```
+而端口明明设过：
+
+```
+102: [wifi] set_storage(RAM)=0
+105: [wifi] set_mode(STA)=0
+108: [wifi] set_config=0        ← esp_wifi_set_config 返回成功
+```
+⇒ **`esp_wifi_set_config()` 返回 0，但配置没进库的 STA 状态**。
+配置只有在 ppTask 里跑 `wifi_set_config_process(msg)` 才会落到 STA 状态，
+而端口一直用 `S3_SKIP_SETCFG` **跳过**这次调用（§1676 时代留下的）。
+`wifi_sta_config_t` 的字段偏移核对过 IDF 6.0.1 头文件（ssid@0/pass@32/
+scan_method@96/bssid_set@100/bssid@101/channel@107），**布局是对的**。
+
+**试着关掉 `S3_SKIP_SETCFG`**（让端口自己把配置应用一遍）⇒ 立刻崩：
+
+```
+bt: #0 _vec_default
+    #1 wifi_set_config_process (0x4204b7cb)
+    #2 s3_apply_mode_cfg
+    #3 s3_ic_mode_bits
+    #4 s3_wifi_associate
+exccause=0 excvaddr=0x48
+```
+⇒ `g_s3_msg_cfg`（`__wrap_pp_post` 里按 `msg[0]==0x30B` 抓到的指针）
+**不是** `wifi_set_config_process` 能吃的消息结构（+0x48 处解引用就炸）。
+
+**下一步**：不要再走"手工抓消息再补调"的路。正确做法是
+**让 ppTask 自己处理 set_config 消息**——先确认 `esp_wifi_set_config`
+投的那条消息到底进了哪个 ppq、`msg[0]` 和 `msg[4]` 是什么
+（用 §1933 的方式在 `__wrap_pp_post` 里按 `msg[4]` 归类计数，
+不要按 `msg[0]` 猜），把这条消息真的送到 `wifi_set_config_process`。
+
+### §1951 ★★★★★ ppTask 消息全图（按 `msg[4]` 处理函数归类）
+
+在 `__wrap_pp_post` 里按**处理函数指针**打印（不按 `msg[0]` 猜，`[pm]`）：
+
+| `msg[0]` | `msg[4]` | 处理函数 |
+|---|---|---|
+| 0x326 | 0x4203c7c4 | `wifi_init_process` |
+| 0x30A | 0x4203c2e8 | `wifi_set_mode_process`（2 次） |
+| 0x30B | 0x4203d238 | **`wifi_set_config_process`（2 次）** |
+| 0x301 | 0x4203c888 | `wifi_start_process` |
+| 0x313 | 0x4203dc80 | `wifi_set_ps_process` |
+| 0x305 | 0x4037ddf8 | `__wrap_wifi_scan_start_process`（端口的 wrapper） |
+| 0x310 | 0x42012f68 | `__wrap_wifi_set_channel_process`（端口的 wrapper） |
+| 0x312 | 0x4203dbbc | `wifi_get_channel_process` |
+
+⇒ **`wifi_set_config_process` 确实被 ppTask 调用过 2 次**，
+所以"配置没送到库"这个说法不对，问题是它**应用之后的 STA 状态仍然 bssid=0**。
+
+### §1952 `m[3] = g_ic` 补丁曾经踩所有消息（已收窄，但不是根因）
+
+`__wrap_pp_post` 里有一段 §1598 留下的补丁：对**所有** `ppq==6` 的消息，
+只要 `m[3]==0` 就把 `m[3]` 改写成 `g_ic`（原本只为 `wifi_init_process`）。
+这会把别的消息载荷踩坏。已收窄成 `m[0]==0x326`。
+
+真板复测：`connect chan=0` / `failed to get bss for bssid=0:0:0:0:0:0` **照旧**
+⇒ 不是根因（但补丁收窄本身是对的，保留）。
+
+**下一步**：`wifi_set_config_process` 里写 STA 配置的那几个字段偏移，
+和 `esp_wifi_connect` 读的字段是否同一个结构。反汇编
+`wifi_set_config_process`(0x4203d238) 即可看出：
+如果它把 ssid/password 写进 `g_wifi_nvs+0x???`，而 connect 读的是
+`g_cnxMgr+0x???`，那中间缺的就是"把 config 同步到 cnx"这一步。
+
+### §1953 GDB `find`：DRAM 里只有一份 SSID/密码
+
+直接影响最小的一次取证（不用改代码、不用重烧）：
+
+```
+(gdb) find 0x3f000000, 0x3fcf0000, "weforpay"
+0x3fc9ec6b
+(gdb) find 0x3f000000, 0x3fcf0000, "Qq123456"
+0x3fc9ed00
+```
+
+⇒ 整块 DRAM 里 **只有一处** `weforpay.com`、**一处** 密码（相差 0x95 字节）。
+如果是"端口填的 cfg + 库自己存的一份"，应该有**两份**。
+⇒ 印证 §1950：`wifi_set_config_process` 虽然被调了（§1951），
+但配置**没有落进库的 STA 存储**（否则会多出一份拷贝）。
+
+**下一步（最省事的一条）**：反汇编 `wifi_set_config_process`(0x4203d238)，
+看它在什么条件下才真正写 STA 配置（很可能要求 `g_ic` 的 netif/接口已
+attach，或要求 `msg[8]` 的 ifx == 对应接口号），把缺失的前置条件补上。
+
+### §1954 IC 结构真板读数（`g_ic` = 0x3fcd54e0，是**结构体本身**）
+
+用 flash 侧的 `s3_ap_list_dump` 把关键字段写进诊断槽（零 IRAM）：
+
+```
+IC[0]        = 0x3fcd63a0     ← 端口 §1598 写进去的堆指针
+IC[4]        = 0x3fccf560     ← STA vif 指针（**有效**）
+IC+0x100+233 = 3              ← 模式字段
+IC[9]        = 9
+vif[0x154]   = **1**          ← ★ 关键
+```
+⚠️ 之前几次我把 `g_ic` 当成 0x3fcd54d0，其实是 **0x3fcd54e0**（差 16 字节），
+所有基于旧地址的读数全部作废。**每次都要 `nm` 现取。**
+
+### §1955 ★★★★★ 配置被拒的真因：`vif[0x154] == 1`（SCAN 中不允许改配置）
+
+反汇编 `wifi_set_config_process`(0x4203d238) 开头：
+
+```
+a11 = msg[8]                      ; 接口号，非 0 走 AP 分支
+a2  = g_ic[4]                     ; STA vif
+a10 = *(u8*)(a2 + 0x154)
+bnei a10, 1, cont                 ; != 1 才继续
+wifi_log(...); return 0x3006      ; == 1（SCAN 状态）直接拒绝
+```
+真板 `vif[0x154] = 1` ⇒ **配置消息被丢弃**（返回 0x3006），
+STA 状态里的 ssid/bssid/channel 一直是 0 ⇒ `connect chan=0`、
+`failed to get bss for bssid=0:0:0:0:0:0`（§1950）、DRAM 里只有一份 SSID（§1953）。
+
+**为什么 vif 在 SCAN**：ppTask 处理 0x30B 时扫描早已开始（端口把 ppTask 泵在
+扫描循环里）。配置必须在 `_do_wifi_start(1)` 之后、扫描开始之前应用。
+
+### §1956 手工补应用：能跑通配置处理，但**返回时崩**
+
+在 `_do_wifi_start(1)` 之后直接调 `wifi_set_config_process(g_s3_msg_cfg)`：
+
+1. 第一次崩在 `sta_is_wpa3_enabled`：`IC[0x1b4]`（WPA 回调表指针）是 **NULL**，
+   读 `NULL+0x48`（excvaddr=0x48）。原因：`wifi_init_process` 会
+   `memset(g_ic,0,0x2b4)`，把 §1773 提前装好的回调表指针清掉。
+   ⇒ 在调用前补装 `s3_wpa_cb_install()`。
+2. 补装之后配置处理**真的跑通**了（真板打出
+   `WPA3 Disabled for station, disabling wpa3 compatible mode`），
+   但紧接着在 `call8 wifi_set_config_process` **返回处**（epc1=0x42013025，
+   即 call 的下一条）进 `_vec_default`，`excvaddr=0`，窗口链是乱的。
+   ⇒ 判定为 **windowed ABI 窗口溢出/返回地址错乱**（§1638 那条老问题），
+   不是配置本身的错。
+
+### §1957 「让 ppTask 自己早点处理」也不行
+
+把补应用换成 `for (200) os_task_yield_force();`，想在 vif 还是 INIT 时
+让 ppTask 处理 0x30B ⇒ 真板 185 行就崩（比原来更早）。
+⇒ 主动让出在这套无抢占内核里不安全。
+
+**下一步**（三选一，按代价排序）：
+1. 给 `s3_reapply_cfg` 换一个**栈更宽**的调用上下文（例如新建一个专用任务，
+   在它自己的栈上调），绕开 window 溢出。
+2. 找 `wifi_set_config_process` 的**内部等价路径**：只写 STA 配置那几个字段
+   （ssid/bssid/channel/authmode），不碰后面会崩的部分。
+3. 干脆绕过库的配置：让 `cnx_sta_connect_cmd` 直接吃端口自己填的结构
+   （§816 那条路之前缺的正是 `get_current_bss`，现在 vif 有效了可以再试）。
+
+### §1958 配置其实**存进去了**，只是返回路径崩
+
+用 §1956 的方案（`_do_wifi_start` 之后手工调 `wifi_set_config_process`）
+跑到崩溃后，立刻 `find` DRAM：
+
+```
+0x3fc9ec6b                          ← 端口静态 cfg
+0x3fca0475                          ← 配置消息里的副本
+0x3fcc63bc <cfg$3+32>
+0x3fccf4b4 <g_wifi_heap_mem+35828>  ← ★ 库自己的 STA 配置副本（在 WiFi 堆里）
+```
+⇒ **函数体执行完了、配置也确实写进库了**，崩的只是它的返回。
+
+### §1959 三种"安全调用"尝试都失败（call0 壳也不行）
+
+| 试法 | 结果 |
+|---|---|
+| 调用后不 printf（只记 diag[34]） | 仍崩（说明不是紧随其后的 printf 触发） |
+| `callx0` 壳（call0 调 windowed） | `epc1=0x8`、`excvaddr=0x8` —— 参数没落到 a2，跳飞了 |
+| 壳里加 `entry a1,16` + `callx0 a8` + `retw.n` | 仍是 185 行崩 |
+
+⚠️ 注意：`abi_thunk.S` **没有被链进 wifi 构建**（`undefined reference to
+s3_call_windowed1`），所以壳只能写成 `wifi_glue.c` 里的内联 `__asm__`
+（`.pushsection .flash.text` / `.popsection`）。
+
+崩溃点始终是 `call8 wifi_set_config_process` 的**返回**：`EXCCAUSE=0`
+(IllegalInstruction)、`EPC1` 落在调用点附近，`excvaddr=0`。
+最可能是**任务栈余量不足**（`entry a1,64` + 库内深调用链）或者窗口溢出
+处理链（§1638）。下一轮先量栈：在调用点把 a1 记进诊断槽，和任务栈底比较。
+
+**另有一条更省事的路**：既然 `g_wifi_heap_mem+35828` 就是库的 STA 配置副本，
+可以绕开这个函数，直接把端口填好的 `wifi_sta_config_t` 拷过去
+（前提是那份内存在初始化后地址稳定，可用 `find`/GDB 先验证两轮是否一致）。
+
+### §1960 换到独立 2KB 深栈上调用：**还是崩，但定位到了 entry**
+
+用 `osi_malloc(2048)` 拿一段栈，`s3_call_on_stack(fn, arg, sp)`（内联汇编：
+`entry a1,16; s32i a1,a4,0`（旧 sp 存新栈顶）`; mov a1,a4; callx0 a8;
+l32i a1,a1,0; retw.n`）在独立栈上调用。真板：
+
+```
+exccause = 0 (IllegalInstruction)
+epc1     = 0x4203d33c   ← **正是 wifi_set_config_process 的 entry 指令**
+excvaddr = 0
+bt: #0 _vec_default  #1 0x4203d33c  #2 0x7fca49fe(corrupt)
+```
+⇒ **崩在 `entry a1,64` 这条指令上**，不是栈、不是参数。
+`entry` 要分配新的寄存器窗口；窗口用完时会抛 WindowOverflow，
+而端口的窗口溢出处理（`S3_SPILL_SHELL`，§1638 那条链）显然接不住
+——异常变成 cause=0 并停在 entry 上。
+
+**这意味着**：只要 `wifi_set_config_process` 内部的调用嵌套一深，
+从这个内核里调它就必崩。端口能安全调的库函数都是浅的
+（`entry a1,32` + 少量嵌套，比如 `esp_wifi_scan_get_ap_num`）。
+
+（`s3_call_on_stack` / `s3_call_windowed1` 两个汇编壳留在代码里，
+由 `S3_REAPPLY_CFG` 控制，默认不编译。**注意 `abi_thunk.S` 没有链进
+wifi 构建**，壳必须写成 `wifi_glue.c` 里的内联 `__asm__`。）
+
+**下一步（绕开窗口溢出）**：不调这个函数，直接把端口填好的
+`wifi_sta_config_t` 写进库的 STA 配置副本。§1958 已经证明那份副本在
+`g_wifi_heap_mem+35828` 附近；下一轮先用两轮真板验证地址是否稳定，
+再顺着它反查持有点（在 DRAM 里找指向它的指针），拿到固定入口后直接 memcpy。
+
+### §1961 ★★★★ 跳板壳终于对了：`entry a1,48` + 帧链 + `callx8`
+
+`wifi_set_config_process` 的调用壳（`wifi_glue.c` 里的内联 `__asm__`，
+`S3_REAPPLY_CFG`/`S3_CFG_EARLY` 共用）最终照抄 §412 `s3_win_tramp` 的写法：
+
+```asm
+s3_call_windowed1:          # a2=fn, a3=arg0（windowed 约定）
+    entry   a1, 48          # ★ 必须 ≥48：`entry a1,16` 会让溢出槽落到帧外
+    addi    a10, a1, 48
+    addi    a8, a1, -12
+    s32i    a10, a8, 0      # [sp-12] = 上一帧 sp（_win_unf8 靠它还原）
+    mov     a9, a1          # _win_ovf8 用 a9 当溢出槽基址
+    mov     a12, a2         # 目标地址（call8 轮转后仍是壳自己的 a12）
+    mov     a10, a3         # 参数 → 被调者的 a2
+    callx8  a12
+    mov.n   a2, a10         # 返回值
+    retw.n
+```
+（`s32i a10, a1, -12` 会被汇编器选成 `s32i.n` 而报"offset 越界"，
+必须绕成 `addi a8,a1,-12; s32i a10,a8,0`。）
+
+**效果**：在 `esp_wifi_set_config()` 之后（`wifi_init_process` 之前）调用
+**不崩了**，真板打出 `[ce] r=12293` = **0x3005**（ESP_ERR_WIFI_MODE）。
+
+### §1962 位置决定生死：同一调用在 init 之后必崩
+
+| 调用位置 | 结果 |
+|---|---|
+| `esp_wifi_set_config()` 之后、`wifi_init_process` 之前 | **不崩**，返回 0x3005 |
+| `wifi_start_process()` 之后、`esp_wifi_start()` 之前 | 176 行崩（`[ce]` 都没打出来） |
+| `_do_wifi_start(1)` 之后 | 188 行崩（"WPA3 Disabled..." 之后，a0 被还原成垃圾） |
+
+⇒ 崩不崩取决于**库初始化到了哪一步**，不是壳本身。`wifi_init_process`
+之后库里有些东西让这条调用链的返回地址被踩（`bt` 里 `#2` 是
+`0x7fca4a09` 这种"窗口标签 + DRAM 地址"）。
+
+### §1963 ★★★★★ 库的 STA profile 其实**已经是对的**（`s_wifi_nvs`）
+
+`g_wifi_nvs`（0x3fcbaf80）→ `s_wifi_nvs`（0x3fcd5cf4，库的静态区）。
+真板直接 dump：
+
+```
+nv+ 0 = 0x00000001            ← storage = RAM（wifi_set_config_process 会查它）
+nv+ 4 = 0x0000000c            ← ssid_len = 12
+nv+ 8 = "weforpay.com"        ← ssid（32 字节）
+...
+nv+144 = 0x06                 ← channel = 6      ★
+nv+145 = 0x01
+nv+146 = 0x01                 ← bssid_set       ★
+nv+147 = dc d8 7c 5a 7a 46    ← bssid          ★
+nv+160 = 0x0000000c / nv+164 = "weforpay.com"  ← 另一份 ssid（connect 用的）
+```
+`cnx_sta_connect_cmd` 反汇编（0x42048a86..0x42048aa1）：
+```
+a3 = *g_wifi_nvs
+if (*(u8*)(a3+146) == 0) skip;           // bssid_set
+if (memcmp(a3+147, 请求的 bssid, 6)) skip; // 6 字节比较
+a8 = *(u8*)(a3+144);                     // channel ← 就是 connect 的 chan
+```
+⇒ **profile 里 channel/bssid 都在**，`connect chan=0` 只能是因为
+**传进去的"请求 bssid"是 0**（memcmp 不匹配 → 跳过去 → chan 留 0）。
+而那个请求 bssid 来自 vif 里由 `wifi_set_config_process` 写入的 STA 配置
+—— 也就是唯一缺的那一环。
+
+**下一步（两条）**：
+1. 绕开库函数，直接把 `wifi_sta_config_t` 写进 vif 的 STA 配置区
+   （位置：`wifi_set_config_process` 里 `a6 = msg+20` 之后的那串 store，
+   反汇编 /tmp/cfg.dis 的 0x4203d3dc..0x4203d470 可读出目标偏移）。
+2. 或者继续找一个"库已就绪但不崩"的调用时机（§1962 表里第一行不崩，
+   只是返回 0x3005；先弄清 0x3005 到底卡在哪一条判断）。
+
+### §1964 基线（883 行）里 connect 的真实时间线
+
+```
+171  [v4]wifi|connect status 0 -> 0      ← 第一次 connect，状态没变
+283  [v4]wifi|connect timeout            ← 等不到任何事件，超时
+284  [v4]wifi|connect chan=0             ← 超时日志里带的信道（来自配置=0）
+286  [v4]wifi|connect status 0 -> 0
+764  [v4]wifi|Start wifi connect
+766  [v1]wifi|sta is connecting, return error   ← 第二次被"正在连接"挡回
+880  [wifi] connect=0                    ← 端口自己的 esp_wifi_connect_internal()
+```
+⇒ 第一次 connect 把状态机卡在 "connecting"，之后再连都被拒。
+且 **GDB 在 `cnx_sta_connect_cmd`(0x42048a00) 上设断点 40 秒一次都没命中**
+⇒ `ieee80211_sta_connect` 在更早的地方就返回了（`ic->nc`/状态检查），
+根本没走到真正下发的 `cnx_sta_connect_cmd`。
+下一轮先把"第一次 connect 之前的状态"和 `ieee80211_sta_connect` 的
+早返回点（`ic->nc`、`vif[0x154]`、`status==1/5`）用断点逐条确认。
+
+### §1964 ★★★★★ 串口/RTC 取证取代断点：connect 卡在 `vif[0x154]==1`
+
+**GDB 断点在这个工程里已经不可靠**（`break *地址` 设下去，`continue`
+跑到超时一次都不命中，连 `wifi_log` 这种必然高频的函数也一样）。
+可靠的是"**端口自己往 RTC 写计数**" + GDB 事后读内存。
+`s3_drive_connect()` 本来就往 `0x50000380` 写了 16 个槽：
+
+```
+真板读 0x500003a0..0x500003b8：
+  c[8]  = 0x3fcc5f84   被驱动的 connect 消息
+  c[9]  = 0x00003007   ★ wifi_connect_process(msg) 的返回值
+  c[12] = 0x4203cae0   = wifi_connect_process（说明消息 handler 正确）
+```
+`0x3007` = ESP_ERR_WIFI_CONN。反汇编 `wifi_connect_process`(0x4203cae0)：
+```asm
+a8 = *g_wifi_nvs ; if ((*(u8*)a8 & ~2) != 1) return 0x3005;
+call8 ieee80211_sta_connect
+```
+反汇编 `ieee80211_sta_connect`：
+```asm
+a2 = *(g_ic+16)                     ; vif
+if (!a2) return 0x3007;
+a10 = *(u8*)(vif+0x154);
+if (a10 == 1) { log; return 0x3007; }   ; ★ SCAN 态直接拒
+if (a10 == 5) { log; return 0; }
+...
+```
+真板 `vif[0x154] == 1`（扫描之后一直没复位）⇒ **每次 connect 都被这里挡掉**。
+
+### §1965 ★★★★★ 清掉 `vif[0x154]`：`cnx_sta_connect_cmd` 终于被调用
+
+在 `s3_drive_connect()` 里驱动 connect 之前把 `vif[0x154]` 清零
+（`S3_VIF_UNSCAN`，`vif = *(u32*)(g_ic+16)`）：
+
+| | 之前 | 之后 |
+|---|---|---|
+| `wifi_connect_process` 返回 | 0x3007 | **0x300A** |
+| `cnx_sta_connect_cmd` | 从未调用 | **被调用**（`[v4]wifi|connect chan=0`）|
+| 串口行数 | 883 | 882（不崩）|
+
+`ieee80211_sta_connect` 把 `cnx_sta_connect_cmd` 的非 0 返回映射成 0x300A。
+
+### §1966 `connect chan=0` 的来源，以及"不扫描直连"是 mesh 专用
+
+`cnx_sta_connect_cmd(channel)` 一进门就 `wifi_log("connect chan=%d", channel)`
+—— 这就是那条 0 的来源。而 channel 由 `ieee80211_sta_connect` 给：
+```asm
+a2 = *(g_ic+116);  beqz a2 → a10 = 0        ; ★ g_ic+116 为 0 就传 0
+...  l8ui a10, profile+144                   ; 否则用 profile 里的 6
+```
+真板 `*(g_ic+116) == 0`。
+
+`cnx_sta_connect_cmd` 里的"**不扫描直接连**"分支（`_cnx_start_connect_without_scan`）
+的前置条件是：
+```asm
+a2 = *(g_ic+116);        if (a2 == 0) goto 扫描路径;
+if (g_mesh_is_root)      goto 扫描路径;
+if (!g_mesh_self_organized) goto 扫描路径;
+```
+⇒ 那是 **mesh 专用**路径，普通 STA 永远走"扫描后连接"。
+强行把 `g_ic+116` 指向 STA vif（`S3_MESH_VIF_FIX`）会让 init 阶段
+直接崩（218 行），**已回退**。
+
+**下一步**：既然必须走"扫描后连接"，就得让**库自己的内部扫描**跑完并把
+BSS 交给 `cnx_start_handoff_cb`。端口的手工扫描已经能收帧（633 个 AP），
+两条路的差别在"扫描完成事件由谁派发"。可选：
+1. 让 `cnx_start_handoff_cb` 直接在端口上下文里被调用（同步）；
+2. 或者绕过扫描：把库扫描缓存里目标 BSS 记录**手工填好**，让
+   `scan_find_bss(bssid)` 能命中，再看 connect 是否直接进 AUTH。
+
+### §1967 库**内部**互相调用没法 `--wrap`（重要方法学结论）
+
+对 `cnx_sta_connect_cmd` 加
+`-Wl,--wrap=cnx_sta_connect_cmd -Wl,--defsym=__wrap_cnx_sta_connect_cmd=s3_wrap_cnx_cmd`，
+真板 RTC `0x500003C0` 里**没有任何一次**计数器递增 ⇒ 包装壳一次都没被调用。
+反汇编也直接印证：`ieee80211_sta_connect` 里是
+`call8 42048a48 <cnx_sta_connect_cmd>`，**直接调用**，没走壳。
+
+原因：`--wrap` 只作用于"最终链接时仍**未定义**"的符号引用；而
+libnet80211.a 内部互相引用在归档展开时就已经解析掉了，所以**库内部的
+调用一律绕不过去**。之前 `ieee80211_sta_connect`（§1866 的计数器恒 0）、
+`wifi_set_config_process`（§1951 的断点 0 命中）都是同一个原因，
+**不能据此判断"没被调用"**。
+
+⇒ 对库内部函数的取证只能用：
+1. 反汇编推路径；
+2. 端口自己在**进入点前后**写的 RTC 槽（`s3_drive_connect` 那种）；
+3. 改库二进制（`tools/patch_halinit.py` 那套）。
+
+### §1968 当前 connect 链路的准确状态（882 行基线）
+
+```
+s3_drive_connect()
+  → 清 vif[0x154] 1→0            (§1965，RTC c[15]=1 证明原来确实是 1)
+  → wifi_connect_process(msg)
+      → ieee80211_sta_connect()
+          → cnx_sta_connect_cmd(chan)
+              → 扫描路径：scan_remove_probe_ssid / scan_set_desChan /
+                scan_add_probe_ssid / scan_build_chan_list /
+                scan_start(cfg, 2, cnx_start_handoff_cb, 0) → 返回 0
+      返回值 = 0x300A  ⇒ cnx_sta_connect_cmd 返回了**非 0**（被映射成 0x300A）
+```
+`cnx_sta_connect_cmd` 里唯一的非 0 返回是 **0x3011**：
+```asm
+a3 = *(u8*)(gScanStruct(0x3fcd5bd0) + 70)
+if (a3 & 1) return 0x3011;      ; ★ 这一位目前是 1
+```
+（前置门：`*(g_ic+116) != 0` + `!g_mesh_is_root` + `g_mesh_self_organized`，
+GDB 静态读到 `*(g_ic+116)==0`，与"返回非 0"矛盾 —— 说明 connect 时刻
+这几个全局的状态和事后读到的不一样，下一轮用 RTC 槽在**调用前后**各记一次。）
+
+**下一轮**：在 `s3_drive_connect` 里、调用 connect 之前把
+`*(u8*)(0x3fcd5bd0 + 70) & 1` 清掉，并把 `g_ic+116`/`g_mesh_is_root`/
+`g_mesh_self_organized`/`*(g_ic+116)` 四个值记进 RTC，一次就能判定到底卡哪个门。
+
+### §1969 connect 前四道门的真板数值（RTC `0x500003C0`）
+
+`s3_drive_connect()` 里在调用 handler 之前把它们记下来：
+
+| 槽 | 含义 | 真板值 |
+|---|---|---|
+| c2[0] | `*(u8*)(gScanStruct(0x3fcd5bd0) + 70)` | **0x36**（bit0 = 0）|
+| c2[1] | `*(u32*)(g_ic + 116)` | **0** |
+| c2[2] | `g_mesh_is_root` | 0 |
+| c2[3] | `g_mesh_self_organized` | **1** |
+| c2[4] | 进入时清过 bit0 | 1（说明原来是 1，已清）|
+| c2[5] | handler 返回值 | 0x300A |
+| c2[6] | `*(u32*)(profile + 4)` | **0xFFFFFFFF** ★ |
+
+### §1970 ★★★★★ 0x300A 的真因：profile 的 ssid_len 是 `0xFFFFFFFF`
+
+`ieee80211_sta_connect`（0x4203b12c）开头：
+```asm
+a9 = *g_wifi_nvs                     ; profile
+a8 = *(u32*)(a9 + 4)                 ; ssid_len
+a8 = a8 + 1
+if (a8 < 2) goto 0x4203b1dc          ; ★ ssid_len == -1/0 就走这里
+...
+0x4203b1dc: log("failed to get bss for bssid=%02x...") ; 打的就是这句
+            return 0x300a
+```
+真板 `*(u32*)(profile+4) == 0xFFFFFFFF` ⇒ 必然走这条放弃路径，
+`failed to get bss for bssid=0:0:0:0:0:0` 就是这么来的
+（**bssid 全 0 只是顺带的打印，不是真的去查 BSS**）。
+而跑完之后 GDB 再读同一地址是 `0x0000000c` —— 说明 profile 是
+**连接尝试之后**才被填好的，时序反了。
+
+### §1971/§1972 修好之后：connect 真正下发（933 行，+51）
+
+- `S3_PROFILE_FIX`：`s3_drive_connect` 里、调用 handler **之前**，
+  按 §1963 的布局把 profile 补齐（ssid_len@+4=12、ssid@+8、
+  channel@+144=6、bssid_set@+146=1、bssid@+147..152）。
+- `S3_CONNECT_GUARD`：`*g_wifi_nvs == 0` 时不消费消息
+  （真板没触发，保留作保险）。
+- 结果：串口 **882 → 933 行**，`[v4]wifi|Start wifi connect` 之后
+  紧接着出现 `[v4]wifi|connect chan=0` ⇒ **`cnx_sta_connect_cmd` 在
+  正式 connect 流程里被调用了**，且 handler 返回 **0**（不再是 0x300A）。
+
+剩下的是 channel：`ieee80211_sta_connect` 里
+```asm
+a2 = *(g_ic + 116);  beqz a2 → a10 = 0     ; ★ 真板这里就是 0
+```
+`*(g_ic+116)` 为 0 ⇒ 传给 `cnx_sta_connect_cmd` 的 channel = 0（全信道）。
+强行把它指向 STA vif（`S3_MESH_VIF_FIX`）会让 init 期崩（218 行），
+但它**只在 connect 那一刻**需要非 0 ⇒ 下一轮改成"只在 `s3_drive_connect`
+里临时置上、调用后立刻还原"，而不是在 init 阶段永久改。
+
+### §1973 只在 connect 期间临时把 `g_ic+116` 指向 STA vif —— 更糟（已回退）
+
+`S3_MESH_TEMP`：调用 handler 前置上、调用后还原。真板 **933 → 767 行**，
+`Start wifi connect` 之后就没有后续了 ⇒ 那条"mesh 分支"会走坏。
+
+**当前最好的基线是 933 行**（`S3_VIF_UNSCAN` + `S3_PROFILE_FIX` +
+`S3_CONNECT_GUARD`）。下一步建议不要再动 `g_ic+116`，而是：
+1. 看 `cnx_sta_connect_cmd(channel=0)` 之后那趟**内部扫描**到底有没有
+   真的收帧（端口手工扫描是好的，库扫描是另一套）；
+2. 或者干脆让端口**自己**在目标信道上发 AUTH：`ieee80211_send_mgmt` +
+   自己构造 auth（端口已有 `--wrap=ieee80211_send_mgmt` 的先例）。
+
+### §1974 933 行基线下 connect 之后到底发生了什么
+
+`Start wifi connect` 之后的完整链路（真板日志）：
+
+```
+[cone] r=0                                   ← s3_drive_connect 驱动成功
+[v4]wifi|Start wifi connect
+[v4]wifi|connect status 70 -> 1070258358
+[v4]wifi|connect chan=0                       ← cnx_sta_connect_cmd 被调用（§1972 的成果）
+[v4]wifi|first chan=673204480                 ← ★ 垃圾值
+[v4]wifi|connect status 0 -> 0
+[chmlk] a=2 r=0
+[pmoff] a=4203261c b=0 r=0
+[v4]wifi|filter: set rx policy=0
+[v4]wifi|clear scan ap list                   ← ★ 库把自己扫描缓存清了
+[v4]wifi|start scan: type=0x3fcc61c4, priority=…, cb=0x0, arg=0x0, …
+[v4]wifi|perform scan: ss_state=0x0, chan<0,0>, dur<0,0>   ← ★ 信道 0、驻留 0
+[apl] rr=0 n=8                                ← 8 条全 0 记录
+…
+[wifi] scan_get_ap_num=0 num=0                ← 库扫描始终 0 个 AP
+[v1]wifi|failed to get bss for bssid=0:0:0:0:0:0
+```
+⇒ **库自己的内部扫描**（`scan_start(cfg,2,cnx_start_handoff_cb,0)`）虽然启动了，
+但配置是 `chan<0,0> dur<0,0>`（信道 0 = 全信道，驻留 0），一个信标也收不到；
+而端口的**手工扫描**（`S3_DIRECT_SCAN_CALL` + `S3_REAL_DWELL` 真实毫秒驻留）
+在同一次上电里能找到几百个 AP。两条扫描路径是分开的。
+
+另外 `[v4]wifi|start scan: … cb=0x0` —— 扫描回调是 **NULL**，
+即便扫描完成也不会有 `cnx_start_handoff_cb` 被调。
+
+### §1975 换回"手工扫描 + RC handoff"路线：872 行，且手工扫描也是 0 个 AP
+
+去掉 `S3_CONNECT_IN_LOOP`（走 `esp_wifi_connect_internal` + `s3_wifi_scan`
++ `cnx_do_handoff_internal(0x3fcd6b4c)`）⇒ 872 行，`scan_get_ap_num` 仍为 0。
+说明"库的 connect 已经先启动了自己的扫描"会把后面的手工扫描带坏
+（`clear scan ap list` + rx policy 被改）。**已回退，保持 933 行基线。**
+
+**下一步（最重要的一步）**：让库扫描拿到真实的**信道与驻留时间**。
+候选：
+1. `cnx_sta_connect_cmd` 里 `scan_set_desChan` / `scan_set_act_duration` /
+   `scan_set_pas_duration` 都调了，但 `perform scan` 里还是 0 ⇒
+   中间某个 gate 把参数丢了（很像 §1624 那道 `g_ic+0x154` 门，
+   注意那是 **g_ic** 的字节，不是 vif 的，两个地址不同，别混）。
+2. 或者继续用端口手工扫描，但**不启动库扫描**：让 `cnx_sta_connect_cmd`
+   走"不扫描直连"分支（§1966 已证明它是 mesh 专用，需要
+   `g_ic+116` 非 0 + `g_mesh_is_root==0` + `g_mesh_self_organized!=0`，
+   临时置上会变糟 §1973）—— 这条路看起来堵死了。
+3. 或者端口直接构造并发送 AUTH（`ieee80211_send_mgmt` 已有 wrap 先例）。
+
+### §1976 `perform scan:` 这行日志本身就是**参数错位**的垃圾，不能当证据
+
+`S3_CHAN6_SCAN`（connect 之后直接再调一次 `cnx_sta_connect_cmd(6)`）时，
+日志里同一行出现了：
+```
+perform scan: ss_state=0x50000370, chan<4,79390494>, dur<1070358408,-2113737016>
+```
+`0x50000370` 是**端口自己用的 RTC 诊断地址**，`1070358408`/`-2113737016`
+是栈上的指针值 —— 说明这条日志的格式串与实参根本不匹配（和
+`s3_ets_printf` 不支持 `%.32s`（§1953）是同一类问题）。
+⇒ 之前把 `chan<0,0> dur<0,0>` 当作"库扫描配置为 0"的结论**不可靠**，
+只能确定"库扫描确实没扫到 AP"（`scan_get_ap_num=0`）。
+
+该实验串口 933 → 915 行，**已回退**。当前最佳基线仍是 **933 行**。
+
+### §1978 `S3_MESH_ROOT_HACK` 写死的是**旧地址**，这个 hack 从来没生效过
+
+`port/s3/wifi_glue.c` 里：
+```c
+*(volatile u8 *)0x3fcbbc9cu = 1u;      /* 说是强制 mesh_is_root=1 */
+```
+真板符号表：`g_mesh_is_root` = **0x3fcbc080**（`nm` 查得），
+写的 0x3fcbbc9c 完全是另一个变量 ⇒ `cnx_add_rc` 的 gate 从来没被打开过，
+**RC list 恒空**，`cnx_find_bss` 永远返回 NULL（真板 `new_bss=0x0`）。
+已改成 `extern unsigned char g_mesh_is_root; g_mesh_is_root = 1u;`。
+
+### §1980 ★★★★★ `s3_call_windowed1` 的参数放在 **a10**（第 9 个参数）—— 对普通函数全传错
+
+```asm
+s3_call_windowed1:
+    entry a1,48
+    … frame chain …
+    mov a12, a2        ; fn   （C 第 2 个参数）
+    mov a10, a3        ; arg  （★ 放到 a10！）
+    callx8 a12
+```
+windowed ABI 第一个参数是 **a2**。`wifi_set_config_process` 恰好在内部读 a10
+所以一直"能用"，但 `void cnx_do_handoff_internal(void *bssid)` 这种正常函数
+就收到垃圾 —— 真板铁证：
+```
+cnx_do_handoff_internal(0x3fcd6b4c)
+  → [v4]wifi|going for connection with bssid=8037e080:3fcc1120:32:1:0:3fcc5e30
+```
+6 个字节全是栈/TX 缓冲的指针值。
+
+新增 `s3_call_win_a2(fn, arg)`（`.flash.text`，`entry a1,48` + 帧链 +
+`mov a12,a2` / `mov a2,a3` / `callx8 a12`），把参数正确放进 a2。
+
+### §1981 ★★★★★ `cnx_do_handoff_internal(目标 BSSID)` 返回 **1**（第一次驱动成功）
+
+用 `s3_call_win_a2((void*)&cnx_do_handoff_internal, (void*)0x3fcd6b4cu)`：
+- `0x3fcd6b4c` 就是种子槽（`s3_seed_rc` 写的 `g_cnxMgr+8+2*0x3c8` = 0x3fcd6b48）的
+  **bssid 字段**，端口从 §834 起就一直用这个地址；
+- 真板返回 **1**（成功）—— 这是本项目第一次把连接 FSM 真正拉起来。
+- 但 `cnx_do_handoff_internal` 内部仍打印
+  `failed to get bss for bssid=…`（这行日志的实参是错位的，见 §1976，不可信）。
+
+紧接着调 `cnx_start_handoff_cb(0)` 会 **`Send disconnect event`** 把连接断掉
+（§1982），所以默认不调（`S3_HANDOFF_CB_TOO` 门控）。
+
+**串口行数对照**：
+| 配置 | 行数 | 说明 |
+|---|---|---|
+| 仅 `s3_drive_connect`（§1972 基线） | 933 | connect 下发但不成功 |
+| `+S3_HANDOFF_VIF`（handoff 但参数错位 a10） | 938/939 | 无变化 |
+| `+s3_call_win_a2`（参数进 a2）+ drive + handoff_cb | **945** | handoff 返回 1，但随后被 disconnect |
+| `+s3_call_win_a2`，**去掉 drive 和 handoff_cb** | **884** | 无崩溃、无 disconnect，最干净 |
+
+**下一步**：handoff 成功（返回 1）之后，连接 FSM 需要 **timer** 才会发 AUTH。
+当前 `S3_NO_TIMER_DISPATCH` 是关着 timer 分发的，下一步应该：
+1. 只保留 `cnx_do_handoff_internal`（884 行这条路线）；
+2. 打开 `s3_ets_timer_dispatch()`（去掉 `S3_NO_TIMER_DISPATCH`），
+   让 AUTH 的重传/超时定时器真正跑起来；
+3. 顺便确认 `0x3fcd6b4c` 处的 6 字节是否真是 `dc:d8:7c:5a:7a:46`
+   （用 GDB 读，别再靠库日志）。
+
+### §1982 `cnx_start_handoff_cb` 会主动 `Send disconnect event`
+
+真板日志（handoff 返回 1 之后立刻跟着）：
+```
+[cone] r=1
+[v4]wifi|handoff_cb: status=1070355280
+[v4]wifi|Send disconnect event, reason=1070355280
+```
+⇒ 它内部的 `pm_wake_done()` + 状态检查会把刚建立的连接断掉。
+默认不调用（`S3_HANDOFF_CB_TOO` 门控）。
+
+### §1983 打开 timer 分发 / 把 handoff 提前到 `_cnx_start_connect_without_scan()` 之前 —— 都无效
+
+| 试验 | 行数 | 结论 |
+|---|---|---|
+| handoff 在 without_scan **之后**（§1981 基线） | 884 | 无崩溃、无 disconnect |
+| 去掉 `S3_NO_TIMER_DISPATCH`（打开库 timer） | 884 | 无变化 |
+| handoff 提到 `_cnx_start_connect_without_scan()` **之前** | 882 | 无变化 |
+
+**已回退到 884 行基线**（`git checkout`）。
+
+### §1984 当前卡点（很明确，就差一步）
+
+`cnx_do_handoff_internal(0x3fcd6b4c)` 返回 **1**，但：
+- `esp_wifi_scan_get_ap_records` 读出来是 **8 条全 0**（`[apl] rr=0 n=8`），
+- 而扫描循环里 `esp_wifi_scan_get_ap_num` 在 i=40 时是 **510**；
+- `new_bss=0x0, cur_bss=0x0` —— 连接状态机找不到 BSS。
+
+⇒ **扫描表在 i=40 到 i=50 之间被清空了**（`_cnx_start_connect_without_scan`
+里的 `scan_hidden_ssid(0)`/`gScanStruct[68]=2` 是最大嫌疑，但把它提前/推后
+都不改变结果 ⇒ 也可能是 `S3_AP_DUMP`/`S3_AP_LIST` 读的**记录格式**不对，
+`n=8` 本身就是 `esp_wifi_scan_get_ap_records` 传进去的请求数）。
+
+**下一步最该做的**：用 GDB 在真板**运行时**读 `0x3fcd6b4c` 的 6 字节，
+确认种子槽里到底是不是 `dc:d8:7c:5a:7a:46`；如果不是，说明 `s3_seed_rc()`
+写的槽被库覆盖了，应该改成**在 handoff 前一刻**直接写这个槽。
+
+### §1985 handoff 前一刻直接写种子槽（bssid/ssid/channel）—— 无效
+
+```c
+volatile u8 *bs = (volatile u8 *)0x3fcd6b48u;
+bs[4..9]  = dc d8 7c 5a 7a 46;
+bs[10]    = 12;  bs[11..22] = "weforpay.com";
+bs[43]    = 6;
+```
+串口仍 884 行，`new_bss=0x0` 不变 ⇒
+`cnx_do_handoff_internal` 并不读这个槽来填 BSS（或者 877 行那句
+`going for connection` 来自完全另一条流程）。**已回退**。
+
+**本轮最终基线：884 行，无崩溃。**
+
+### §1986 `cnx_connect_next_ap()` 是端口从未调过的一环
+
+反汇编 `cnx_connect_next_ap`(0x42047fa8)：
+```asm
+entry a1, 32
+a2 = *(g_ic+116)
+if (a2 != 0) { if (g_mesh_is_root == 0) return; }      ; mesh 才继续
+a2 = *(u8*)(g_cnxMgr + 0xf3e)                          ; RC 表项数
+if (a2 == 0) return
+… osi_timer_disarm/setfn(cnx_connect_next_ap_timeout) …
+```
+真板 `g_ic+116` = 0、RC 项数 = 1 ⇒ 条件全满足。
+在 handoff 之后调用它，真板立刻出现：
+```
+[v4]wifi|Try to connect with next matched AP
+[v4]wifi|ap found, mac=…
+```
+—— 这是本项目第一次走到"选 AP 去连"的日志。
+
+### §1987 ★★★★★ 崩溃根因：`*(g_ic+0x1b4) + 8` 的回调是空的 ⇒ `callx8 0`
+
+真板崩溃现场（OpenOCD `monitor reg`）：
+```
+pc        = 0x4037a0d8 <_vec_default+68>
+a0        = 0x82048c7a   → 真实返回地址 0x42048c7a
+exccause  = 0            → IllegalInstructionCause
+```
+0x42048c7a 正是 `cnx_connect_next_ap_timeout_process`(0x42048c60) 里
+`call8 0x42048914` 的下一条 ⇒ 崩在 0x42048914 内部。
+该函数里：
+```asm
+0x42048a52: a6 = *(u32*)(g_ic + 0x1b4)    ; WPA 回调表指针（端口 s3_wpa_cb_install 装的）
+0x42048a57: if (a6 == 0) → 黑名单 + 重试
+0x42048a75: a6 = *(u32*)(a6 + 8)          ; ★ 取 +8 成员
+0x42048a79: callx8 a6                     ; ★ 空指针 → 跳地址 0 → 非法指令
+```
+`port/s3/wifi_glue.c` 的 `s3_wpa_cb_install()` 此前**只填了 `tbl[1]`(+4)**，
+`tbl[2]`(+8) 是 0 ⇒ 必然崩。
+
+### §1988/§1989 补上 +8 槽位的返回值语义
+
+- 补 `tbl[2] = &s3_wpa_cb_ret1`（返回 1）：不再崩，但真板走
+  `add bssid … to blacklist` → `remove … from rc list` →
+  `connect status 1 -> -1`（805 行）。
+- 反汇编确认 `beqz a10, 0x42048c58` ⇒ **返回 0 才是"继续"**；
+  改成 `tbl[2] = &s3_wpa_cb_ret0`（返回 0）：串口 **888 行**（超过 884 基线），
+  没有黑名单、没有崩溃。
+
+**当前基线：888 行**（`S3_HANDOFF_VIF` + `S3_CONNECT_NEXT_AP` + 回调表 +8 补齐）。
+剩下的缺口：`Try to connect with next matched AP` 之后仍未发出 AUTH
+（`[tx]` 一直是 4，全是 probe）。下一步要在 0x42048914 里继续找真正的
+AUTH 发送点（`cnx_auth_done` / `ieee80211_auth`），或者检查
+`*(u8*)(bss+0x28a)`（`ap_no_lr` 相关）与 `vif+0x184` 的状态机。
+
+### §1990 `ap found` 之后为什么发不出 AUTH：缺的正是 WPA supplicant 回调
+
+0x42048914 里在打印 `ap found, mac=…` 之后：
+```asm
+a6 = *(u32*)(g_ic + 0x1b4)     ; 端口装的回调表
+if (a6 == 0) → 黑名单路径
+a6 = *(u32*)(a6 + 8)           ; ★ +8
+a10 = bss + 4                  ; bssid
+callx8 a6                      ; 回调
+if (a10 == 0) → 直接 return（什么也不做）
+else          → cnx_add_to_blacklist + cnx_remove_rc + 重新找 BSS
+```
+- 返回 **0** ⇒ 函数直接返回 —— 真板 888 行、无崩溃、`[tx]` 仍是 4（只有 probe）；
+- 返回 **非 0** ⇒ 走黑名单/删 RC —— 真板 805 行、`connect status 1 -> -1`。
+
+**两条路都不发 AUTH。** 在 IDF 里这个 +8 回调是
+`wpa_supplicant` 注册的（真正驱动 auth/assoc 的那一层），
+c6LOS 没有 supplicant ⇒ 回调是空桩 ⇒ 连接状态机到此为止。
+这正是 §1955/§1767 里 `IC+0x1b4` 一直挡路的原因，只是这次终于走到了它。
+
+### §1991 探针结论：`--wrap=ieee80211_send_mgmt` 不会触发
+
+在 Makefile 里补 `-Wl,--defsym=__wrap_ieee80211_send_mgmt=s3_wrap_send_mgmt`
+并打开 `S3_TRACE_SENDMGMT`：串口 **890 行**（新高）、无崩溃，但
+`[sg] n=… r=…` **一次都没打印** ⇒ `ieee80211_send_mgmt` 没有被调用
+（或如 §1967 所述，库内部调用绕过了 `--wrap`）。
+
+**当前最佳基线：890 行。**
+
+**下一步（两条路，选一条）**：
+1. **端口自己发 AUTH**：把 `tbl[2]`（+8）换成端口自己的函数，在里面用
+   `ieee80211_auth_construct` + `ppTxPkt` 构造并发送认证帧
+   （端口已有 `--wrap=ieee80211_send_probereq` 的正常 TX 先例，
+   `probe=5` 证明 mgmt TX 链路是通的）。
+2. **让库自己发**：找到 net80211 里真正发 auth 的函数
+   （`ieee80211_auth` 没有导出符号，需要从 `cnx_auth_timeout_process`
+   或 `cnx_auth_done` 反向追），在回调里调用它。
+
+### §1992 ★★★★★ `ieee80211_sta_new_state` 的签名（状态机真正的入口）
+
+反汇编 0x4204bda8：
+```asm
+entry a1, 128
+a5 = *(u32*)(a2 + 16)      ; a2 = &g_ic ⇒ a5 = vif
+a4 = *(u8*)(a5 + 152)      ; 当前状态
+if (a4 < 8) 旧名 = state_name_table[0x3fcb59a8 + 4*a4]
+if (a3 < 8) 新名 = state_name_table[...a3]
+wifi_log(1, 4, 3, "…%s -> %s…", 旧名, 新名)
+*(u8*)(a5 + 152) = a3      ; ★ 写入新状态
+```
+调用形式：`ieee80211_sta_new_state(&g_ic, 新状态, buf, len)`，状态 1 = AUTH。
+它是 `cnx_auth_done`、`cnx_sta_associated` 的调用者（0x4204c91e / 0x4204c90d），
+也就是**整个连接状态机的总入口**。
+
+为此新增了 `s3_call_win_a4(fn, a0, a1, a2, a3)`（`.flash.text`，
+`entry a1,48` + 帧链 + 把 4 个参数依次放进 a2..a5 + `callx8`）。
+
+### §1993/§1994 在回调里直接调它 → 窗口溢出；改用 RTC 传指针
+
+- 在 `tbl[2]` 回调（`*(g_ic+0x1b4)+8`）内部直接 `callx8 ieee80211_sta_new_state`：
+  真板 **890 → 799 行**，日志停在 `ap found` ⇒ 回调处已经嵌套 6~8 层
+  windowed 调用，再来一个 `entry a1,128` 必然窗口溢出。
+- 改成"回调只记下 BSS 指针，回到端口浅层上下文再推"：
+  先用 `g_s3_diag[38]` 存指针 **无效** —— 那个槽被 `S3_IOCTL_GUARD`
+  的计数器占用；改用 RTC `0x500003E4` 后确认：
+  **回调实际是在扫描循环的定时器里（`[scand] i=50` 之后）才被调用的**，
+  而端口在 `cnx_connect_next_ap()` 返回时就去检查，**时机太早**。
+
+**结论**：推状态机的位置必须放在 `s3_wifi_scan` 的**定时器驱动之后**
+（`[scand] i=50` 那一轮的后半段），不能在 connect 调用返回处。
+本轮未继续（怕破坏 890 行基线），留给下一轮。
+
+### §1995 把"推状态机"放到扫描循环顶部 —— 反而掉到 808 行（已回退）
+
+`S3_AUTH_PUSH2`：回调只把 BSS 指针写进 RTC `0x500003E4`，
+在 `for (i = 0; i < 60; i++)` 循环体**顶部**检查并调
+`ieee80211_sta_new_state(&g_ic, 1, bss, 0)`。
+
+真板结果：**890 → 808 行**，且第 4 个 `[cone]` 一次都没打印
+⇒ 循环在 `i=50` 那一轮之后**没有再执行循环体**（或者是
+`ap found` 发生在该轮的最尾部），所以顶部检查永远等不到。
+日志尾部没有崩溃特征（`[p2]/[tk]/[tks]` 正常），只是少了 82 行。
+
+**已 `git checkout` 回退，基线恢复 890 行。**
+
+### §1996 关于本轮进展的总结（第 70~71 轮）
+
+| 项 | 结果 |
+|---|---|
+| `cnx_do_handoff_internal(目标BSSID)` | 返回 **1**（§1981） |
+| `cnx_connect_next_ap()` | 首次调通，出现 `Try to connect with next matched AP` + `ap found`（§1986） |
+| 崩溃根因 | `*(g_ic+0x1b4)+8` 的回调是 0 ⇒ `callx8 0` 非法指令（§1987） |
+| 修复后 | **884 → 890 行**，无崩溃 |
+| 仍缺 | "ap found" 之后没有任何帧发出（`[tx]` 恒为 4，全是 probe） |
+
+**结论**：`*(g_ic+0x1b4)+8` 这个回调在 IDF 里就是 **wpa_supplicant 注册的那一层**
+（真正驱动 auth/assoc/4 次握手）。c6LOS 没有 supplicant，
+所以无论它返回 0 还是非 0，连接状态机都不会往下发 AUTH。
+
+**下一阶段的战略选择**（下一轮从这里开始）：
+- **A. 端口自己发 AUTH**：`tbl[2]` 里用 `ieee80211_auth_construct` +
+  `ppTxPkt` 构造并发送认证帧，然后自己解析 AUTH/ASSOC 响应并做 4 次握手。
+  工作量大但完全自主，且端口的 TX/RX 链路已经验证可用（probe=5 发得出去）。
+- **B. 继续在库里找**：`ieee80211_send_mgmt` 的内部调用被 `--wrap` 拦不到
+  （§1991/§1967），但也许存在别的导出函数（例如 `cnx_auth_timeout_process`
+  会重发 auth）可以借道。
+
+### §1997 认证帧入口 `ieee80211_auth_construct` 的真实签名（内部形态，不易直接调）
+
+`nm` 给出 @0x42029830，反汇编开头：
+```asm
+entry a1, 80
+a5 = *(u32*)a2            ; a2 指向一个结构，其 +0 是另一层指针
+a6 = a2
+a1[12] = -1               ; 序号
+a2 = (u16)a3              ; 低 16 位
+a1[16] = a2 ; a1[20] = a3
+a4 = &g_ic
+a14 = a3 >> 16            ; 高 16 位
+if (*(u32*)(a5+0x14c) != 0) goto +196
+call8 sta_is_wpa3_enabled
+…
+a2 = *(u32*)(a2 + 72)
+callx8 a2                 ; ★ 真正的发送
+```
+⇒ 它吃的是**内部帧缓冲/sta 结构**（`+0` 一层间接、`+72` 才是发送回调），
+外加一个打包成 32 位的 (低16=?, 高16=?) 参数。
+**不是**一个可以从端口直接安全调用的"发一帧 AUTH"接口。
+
+它内部会调 `ieee80211_sta_new_state`（0x420298b2），
+且 `ieee80211_auth_construct` 在整个镜像里**没有任何 `call8` 调用点**
+（§1996 扫描结果）⇒ 它是通过函数指针被调用的，外部无从借道。
+
+### §1998 状态机的 5 个调用点（供下一轮用）
+
+| 调用点 | 所在函数 |
+|---|---|
+| 0x420298b2 | `ieee80211_auth_construct+0x82` |
+| 0x4203b546 | `ieee80211_sta_disconnect+0x2a` |
+| 0x420490ea | `cnx_handshake_timeout_process+0x42` |
+| 0x4204ca12 | `sta_auth_ft+0x32` |
+| 0x4204d4be | `sta_recv_assoc+0x66a` |
+
+调用约定确认（`cnx_auth_timeout_process` 里的 `call8`）：
+`ieee80211_sta_new_state(&g_ic, state, flags, …)`，其中第二参在
+ctnip 里是 0、第三参 0x200；`a3 < 8` 时按状态名表 `0x3fcb59a8` 打印。
+
+### §1999 ★★★★★ 在 `cnx_connect_next_ap()` 之后主动驱动库定时器 ⇒ 890 → **960 行**
+
+`cnx_connect_next_ap` 本身只是**登记定时器**
+（`osi_timer_setfn(…, cnx_connect_next_ap_timeout, …)`），
+真正的 `Try to connect / ap found` 是定时器到期后才发生的。
+在调用之后加：
+```c
+for (kk = 0; kk < 40; kk++) {
+    s3_ets_timer_dispatch();
+    s3_timer_sweep();
+    if (*(volatile u32*)0x500003E4 != 0) break;
+}
+```
+真板：串口 **890 → 960 行**（+70），无崩溃，程序继续跑到
+`[wifi] connect=0` / `[osi] start+scan 之后` / `[evt] …` 之后，
+日志里连续出现 `[v2]wifi|m f probe req l=0`（probe 请求在被反复构造）。
+`[tx]` 仍为 4 ⇒ 帧还没真正发出去，但状态机的推进明显更远了。
+
+### §2000 回调表早退顺序的坑（本次修复反而变差，已回退）
+
+`s3_wpa_cb_install()` 原来是：
+```c
+if (*(u32*)(g_ic + 0x1b4) != 0) return;   // 已装过就早退
+for (k…) tbl[k] = 0;
+tbl[1] = …;
+tbl[2] = …;                                // §1988 新加的 +8
+*(u32*)(g_ic + 0x1b4) = tbl;
+```
+早退在填表**之前** ⇒ 新加的 `tbl[2]` 从来没被写进去。
+把早退挪到填表之后重跑：**960 → 840 行**，且 `[cone]` 仍只有 3 次
+（说明 `+8` 回调根本没被走到，之前"返回 0/非 0 有区别"的判断
+其实来自 `tbl[1]` 那条路径）。**已回退，保持 960 行基线。**
+
+### §2001 第 72 轮结束时的最佳配置
+
+```
+S3_HANDOFF_VIF + S3_CONNECT_NEXT_AP + S3_AUTH_PUSH2（+ 定时器驱动循环）
+```
+串口 **960 行**，无崩溃。`S3_DRIVE_CONNECT` 仍未开（开了反而更短）。
+
+### §2002 `--wrap=ppTxPkt` 也拦不住：ROM 函数是按**硬编码地址**调用的
+
+`ppTxPkt` 是 ROM 符号（固定 **0x400056ac**）。启用 `S3_TRACE_PPTX`
+并加 `--defsym=__wrap_ppTxPkt=...` 后：
+- 链接期 `__real_ppTxPkt` 未定义（`--wrap` 在 `https` 目标的链接行里没生效）；
+- 改成直接按 ROM 地址 0x400056ac 调用后能链接，但真板 **`[pt]` 一次都没打印**
+  ⇒ 库根本不是通过链接符号调用 `ppTxPkt` 的（ROM 调用走的是字面量地址），
+  `--wrap` 对 ROM 函数**天然无效**。
+
+这条探针路彻底堵死，已移除。基准确认 **960 行**。
+
+### §2003 第 73 轮结论：库侧已到尽头，AUTH 必须由端口自己发
+
+把已知的全部证据串起来：
+1. `cnx_connect_next_ap()` 能跑，日志 `Try to connect with next matched AP` +
+   `ap found`（§1986）；
+2. 之后唯一的动作是调 `*(u32*)(g_ic+0x1b4) + 8` 那个回调（§1987）；
+3. 那个回调在 IDF 里就是 **wpa_supplicant 注册的一层**（§1990）；
+   c6LOS 没有 supplicant ⇒ 返回 0 就直接 return，返回非 0 就进黑名单；
+4. `ieee80211_auth_construct` 是内部帧缓冲形态（+0 间接、+72 发送回调），
+   镜像里**没有任何 call8 调用点**（§1997），外部借不到道；
+5. `ieee80211_send_mgmt` 只是**发送分发**（按 subtype 分支），不是构造器；
+6. `ppTxPkt` / `ieee80211_send_mgmt` 的 `--wrap` 都拦不到（§1991/§2002）。
+
+⇒ **结论：库不会替我们发 AUTH。要往下走，只能由端口自己构造并发送
+认证帧（然后再自己处理 AUTH/ASSOC 响应和 WPA2 四次握手）。**
+
+**下一轮的具体计划（端口自发 AUTH）**：
+1. 用 `g_eb_list_desc`（0x3fcbb508，11×20 字节描述符）里的
+   `esf_buf_alloc_dynamic` 路径申请一个发送缓冲；
+2. 填 802.11 管理帧头（type/subtype = 0xB0 AUTH）：
+   `fc=0xB0, dur=0, da=dc:d8:7c:5a:7a:46, sa=<STA MAC>, bssid=同 da, seq`，
+   帧体 = `auth_alg=0(Open), auth_seq=1, status=0`（共 30 字节）；
+3. 信道锁 6（端口已有 `__real_set_channel_rfpll_freq(6)`）、
+   `g_chm->home/current` 都设 6（§1987 已验证可写）；
+4. 通过 ROM `ppTxPkt`（0x400056ac）发出，并在 RX 里等 AUTH 响应
+   （端口扫描能收到 633 个 AP 的信标，RX 链路是好的）。
+
+### §2004 ★★★★★ 状态名表读出来了：`0=init 1=scan 2=auth 3=assoc 4=cac 5=run 6=csa 7=sleep`
+
+`ieee80211_sta_new_state` 里的名字表在 `.data` **0x3fcb59a8**（8 个指针），
+从 ELF 直接解出：
+
+| 索引 | 名称 |
+|---|---|
+| 0 | `init` |
+| 1 | `scan` |
+| 2 | **`auth`** |
+| 3 | `assoc` |
+| 4 | `cac` |
+| 5 | `run` |
+| 6 | `csa` |
+| 7 | `sleep` |
+
+⇒ 之前按状态 1 去推 AUTH 是错的（1 是 scan）；正确的是 **2**。
+
+### §2005 直接调 `ieee80211_sta_new_state(&g_ic, 2, bss, 0)` —— 仍不发帧
+
+真板（`S3_NEWSTATE_AUTH`，用 RC 表项 0x3fcd6b48 作 bss 指针）：
+- 串口 960 → **962 行**，无崩溃；
+- 出现 `[v3]wifi|state: ? -> ? (0x203a7325)` —— **函数确实执行了**，
+  但两个状态名都是 `?`、第三个参数是 `0x203a7325`（ASCII 片段），
+  说明**实参错位**：这个函数的真实签名不是 `(g_ic, state, buf, len)`，
+  我们传的 4 个参数它并没有按预期解读；
+- `[tx]` 仍为 4 ⇒ 没有任何帧发出。
+
+⇒ 单靠把状态字节改成 `auth` 不会触发发送；
+发送动作绑定在 supplicant 回调那一层（§1990/§2003 的结论再次得到印证）。
+
+### §2006 ★★★★★ `ieee80211_send_mgmt` 的真实签名与派发表（本轮最重要的发现）
+
+反汇编 0x4202afa0（`entry a1, 32`）**非失败路径**：
+
+```asm
+ieee80211_send_mgmt(a2 = node, a3 = type, a4 = arg)
+    switch (type) {
+      case 0x00: case 0x20:  → 0x4202b017      (assoc-req 之类的构造路径)
+      case 0x10: case 0x30:  → 0x4202b03c
+      case 0xA0:             → 0x4202b05a  ★★ AUTH
+      case 0xB0:             → ieee80211_deauth_construct(node, arg)
+      case 0xC0:             → …
+      default:               → 0x4202b095 (错误/断言)
+    }
+    /* 0xA0 那条：*/
+    0x4202affe: a10 = a2 (node)
+    0x4202affc: a11 = a4 (arg)
+    0x4202b001: call8 ieee80211_auth_construct
+```
+
+⇒ **`ieee80211_send_mgmt(node, 0xA0, arg)` 就是"发一帧 802.11 认证"**；
+`arg` 的低 16 位/高 16 位在 `auth_construct` 里分别落到 `a1[16]` 与 `a14`
+（Open System ⇒ alg=0、seq=1 ⇒ `0x00010000`）。
+`0xA0 = (type=0 mgmt, subtype=11 auth) << 4`，与 802.11 帧控制字节一致。
+
+### §2007 在端口里直接调它 —— 崩（960 → 770/774）
+
+`S3_SEND_AUTH`：在 `cnx_connect_next_ap()` 之后调
+`s3_call_win_a4(&ieee80211_send_mgmt, slot, 0xA0, 0x10000, 0)`：
+串口 **960 → 774 行**，日志停在 `[cone] r=1070397056` 之后，无输出。
+
+再改成直接调 `ieee80211_auth_construct(slot, 0x10000)`（少一层）：
+**770 行**，同样位置崩。
+
+两个原因（都还没排除）：
+1. **窗口溢出**：端口这里已经嵌套了 `s3_call_win_a4` 的 `entry a1,48`，
+   再加 `auth_construct` 的 `entry a1,80` 以及它内部的 `callx8`；
+   §1960 的解法是 `s3_call_on_stack`（独立 2KB 栈），但那个 thunk 只支持
+   **1 个参数**、而且是 `callx0`，需要扩成 3 参数才能用；
+2. **`node` 不是合法的 `ieee80211_node`**：`auth_construct` 第一条就是
+   `a5 = *(u32*)a2; a2 = *(u32*)(a5 + 0x14c)`。
+   我们传的 RC 表项 `slot+0` 被 `s3_seed_rc` 写成了 `*(u32*)g_ic`
+   （IC 的第一个字），**不是**指向合法 node 的指针 ⇒ 很可能在那一步就崩。
+
+**下一轮的两条修法**：
+- 用 `cnx_find_bss()` 的**返回值**作为 node（它是库自己构造的完整 bss），
+  在 `tbl[2]` 回调里把它记进 RTC（回调的 `a10` 就是 `bssid 指针`，
+  `bss = a10 - 4`；§1994 已经证明回调确实会被调用）；
+- 把 `s3_call_on_stack` 扩成 3 参数版本，在**独立 2KB 栈**上调用，
+  彻底避开窗口溢出。
+
+### §2008 ★★★★★ 首次成功调用库的发帧接口：`ieee80211_send_mgmt(node, 0xA0, 0x10000)` 返回 1、不崩
+
+**关键突破点在"node 从哪来"。** 真板 GDB 读 RTC：
+
+```
+0x500003e0: 0x00000000  0x3fcd6b58  0x00000000  0x00000000
+                        ^^^^^^^^^^ = tbl[2] 回调写下的 bssid指针-4
+```
+
+`0x3fcd6b58 + 4 = 0x5a7cd8dc` → `dc:d8:7c:5a` ✓，`+8 = 0x467a` → `7a:46` ✓
+⇒ **回调真的在 `ap found` 那一刻把库找到的 `ieee80211_node` 写进了 RTC**。
+之前硬编码的 `0x3fcd6b48` 差了 0x10，是错的。
+
+**消费位置**：放进 `s3_timer_sweep()` 顶部（扫描循环里每轮都调，最稳）。
+放扫描循环外层（`s3_wifi_scan()` 返回后）**不行** —— RTC 里指针一直没被消费，
+说明那段代码根本没执行到。
+
+真板结果：串口 **960 → 961 行**，多出第 4 个 `[cone] r=1`，
+位置正好在 `ap found, mac=...` 之后，**没有崩溃**。
+
+### §2009 返回 1 但帧没出去：`g_cnxMgr+0x14c == 0`
+
+GDB 取证：
+- `g_ic+0x1a8` 延迟队列 = 空（自指链表头，`0x3fcd5694`）；
+- `g_s3_diag[5]`（交给 MAC 的次数）= **0**；
+- `node+0 = 0x3fcd63c0`（= `g_cnxMgr`），而
+  `*(u32*)(g_cnxMgr + 0x14c) = 0x00000000` ★。
+
+对照 `ieee80211_auth_construct` 的序言：
+```asm
+l32i.n a5, a2, 0        ; a5 = *node      (= g_cnxMgr)
+l32i   a2, a5, 332      ; a2 = *(u32*)(a5+0x14c)   ← **这里是 0**
+l32i   a4, a2, 0
+l32i   a5, a2, 20
+l32i   a3, a4, 72       ; 发送 vtable
+callx8 a3
+```
+⇒ **发送上下文指针为 0，构造函数直接放弃**（返回 1 但什么也没发）。
+
+**下一轮**：找出谁该写 `g_cnxMgr+0x14c`（在库的反汇编里搜 `s32i …, 332`），
+或者在端口里把它指向正确的结构（很可能是 `g_wpa_*` / lmac 发送上下文）。
+这是 AUTH 帧出网的**最后一道门**。
+
+### §2010 ★★★★★ **subtype 搞反了：AUTH 是 0xB0，不是 0xA0**
+
+802.11 帧控制字节 `FC0 = subtype << 4 | type << 2 | version`：
+
+| FC0 | 帧 |
+|---|---|
+| 0x00 | assoc req |
+| 0x10 | assoc resp |
+| **0xA0** | **disassoc** |
+| **0xB0** | **auth** ★ |
+| 0xC0 | deauth |
+
+之前一直用 0xA0 当 AUTH，实际派发到的是 **disassoc** 分支，自然什么都不会发。
+`ieee80211_send_mgmt` 的完整派发表（反汇编 0x4202afe0）：
+
+```
+type 0x00 / 0x20 → ieee80211_assoc_req_construct
+type 0x10 / 0x30 → ieee80211_assoc_resp_construct
+type 0xA0        → 0x4202b09a（disassoc 路径）
+type 0xB0        → ieee80211_auth_construct     ★ AUTH
+type 0xC0        → ieee80211_deauth_construct
+```
+
+### §2011/§2012 `auth_construct` 的实际分配点是 `ieee80211_getmgtframe`
+
+```asm
+ieee80211_auth_construct(node, arg):
+    a5 = *node ; a2 = *(u32*)(a5 + 0x14c)   ; 发送上下文
+    ...
+    0x42029a42: call8 ieee80211_getmgtframe   ; ★ 分配管理帧缓冲
+```
+`ieee80211_getmgtframe(&frame, len1, len2)`：
+```asm
+size = roundup2(len1+len2, 4)
+type = size>256 ? 4 : (size>64 ? 2 : 3)
+eb = ic_ebuf_alloc(0, type, size)
+if (!eb) return NULL
+```
+`ic_ebuf_alloc`(ROM 0x40005ad8 → 0x400398a4 → `g_osi_funcs[0x188]`=0x4003edbc →
+`g_osi_funcs[0x18c]`=0x4003ebf8) 第一句就是
+`if (*(u16*)(desc+16) == 0) return NULL`，desc = `*(u32*)0x3fcef92c + type*20`。
+
+### §2013 三项独立验证（真板，`S3_PROBE_GETMGT`）
+
+| 调用 | 结果 |
+|---|---|
+| `ieee80211_getmgtframe(&o, 28, 4)` | **0**（失败） |
+| `ic_ebuf_alloc(0, 3, 32)`（直接按 ROM 地址调） | **0x3fcd1a00**（成功！） |
+| `roundup2(32, 4)` | **32**（正确） |
+
+⇒ 每个零件单独都能工作，只有 `ieee80211_getmgtframe` 整体失败
+⇒ 指向**调用链太深导致窗口溢出**。
+
+描述符现场（GDB）：`g_eb_list_desc = 0x3fcbb574`，
+desc[3] @0x3fcbb5b0：`type=3(+8), used=0(+14), capacity=4(+16)` ✓ 条件满足。
+
+### §2014 ★★★★★ 死代码陷阱：发送块放错分支
+
+`S3_CONNECT_IN_LOOP` 才是活动分支；之前的发送块写在
+`#elif defined(S3_CONNECT_FIRST)` 里 ⇒ **死代码**，RTC 里的 node 永远没人消费。
+移到活动分支（`cnx_connect_next_ap()` 之后）后第一次真正从浅上下文发了一次。
+
+### §2015 真板结果：**960 → 996 行**（本轮最大收益）
+
+- `s3_timer_sweep()` 里改成**只把 node 复制到 RTC 0x500003F0，不发送**
+  （那里太深，`getmgtframe` 必失败）；
+- 发送改到 `s3_wifi_associate` 尾部（**直接调用**，不经 `s3_call_win_a4`，
+  省一层 `entry a1,48` 窗口）。
+
+串口 **996 行**，尾部多出 `[cone] r=0`（`ieee80211_send_mgmt` 在浅上下文返回 0，
+与深上下文的 1 不同），但 `[tx]` 仍为 4、延迟队列空 ⇒ **帧仍未真正上网**。
+后续需要继续在 `auth_construct` 内部定位（`getmgtframe` 在浅上下文是否仍为 0）。
+
+### §2016–2022 ★★★★★ **第一帧由端口自己构造的 802.11 AUTH 帧成功交给 MAC**
+
+这是整个 WiFi 攻关里第一次让**一帧真正的管理帧**进入发送路径。
+
+**1. 发现 eb 池容量是死穴（§2020）**
+`ic_ebuf_alloc` 的描述符（`g_eb_list_desc` = 0x3fcbb574，11×20 字节）里：
+- `+8`  type
+- `+14` **used**（只增不减，`esf_buf_recycle` 不回退，只有 `esf_buf_setdown` 才清零）
+- `+16` **capacity**
+
+真板 GDB：desc[3] 的 `capacity = 4`、`used = 0`。
+⇒ 用满 4 次之后 `ic_ebuf_alloc` **永久返回 NULL** ⇒ `ieee80211_getmgtframe`
+永远失败 ⇒ 库从来发不出任何管理帧（这也解释了日志里反复出现的
+`m f probe req l=0`：长度 0 = 根本没分配出缓冲）。
+
+**2. `getmgtframe` 即使 eb 分配成功也返回 0**
+在扫描循环里同时探两个调用（同一时刻、同一上下文）：
+- `ic_ebuf_alloc(0, 3, 32)` → **0x3fcd1c00（成功）**
+- `ieee80211_getmgtframe(&o, 28, 4)` → **0（失败）**
+⇒ 问题在 `getmgtframe` 内部（首句 `roundup2(len1+len2,4)` 那条 callx8），
+不是 eb 池。放弃走库的构造函数。
+
+**3. 端口自建帧（§2021）**
+按 `getmgtframe` 反汇编出的真实布局自己拼：
+```
+size = roundup2(24+6, 4) = 32        → type 3
+eb   = ic_ebuf_alloc(0, 3, 32)
+base = *(u32*)(eb+4); base = *(u32*)(base+4)
+帧   = base + 24                     ← 帧数据指针
+*(u16*)(eb+22) = 6                   ← 帧体长度
+```
+帧内容（30 字节）：
+| 偏移 | 内容 |
+|---|---|
+| 0 | `0xB0 0x00`（fc = mgmt/auth, dur=0） |
+| 4 | addr1 = AP BSSID `dc:d8:7c:5a:7a:46` |
+| 10 | **addr2 = 本机 STA MAC** `cc:8d:a2:ec:99:c4` |
+| 16 | addr3 = AP BSSID |
+| 22 | seq = 0 |
+| 24 | auth alg = 0（Open） |
+| 26 | auth seq = 1 |
+| 28 | status = 0 |
+
+STA MAC 用库的 `esp_wifi_get_mac(0, mac)` 取，真板返回 **0**（成功），
+GDB 核对 RTC 里存的字节：`cc 8d a2 ec | 99 c4` ✓。
+
+**4. 结果**
+```
+[cone] r=1070412864     ← ic_ebuf_alloc 成功 (0x3FCD1C00)
+[cone] r=0              ← ppTxPkt(0x400056ac) 返回 0（成功）
+```
+GDB 复核：`g_ic+0x1a8` 延迟队列**空**、一次性标志 RTC 0x500003F4 = 1
+⇒ 帧只发了一次、没有滞留在延迟队列、确实交给了 MAC。
+串口 **962 行**，无崩溃。
+
+**下一轮**：确认 AP 的 AUTH 应答是否被收到（RX 侧按 subtype 0xB0 过滤），
+收到后用同样的方式自建 ASSOC REQ 发出去。
+
+### §2023–2028 ★★★★★ **eb 池才是真凶；发送失败不是调用深度，是资源**
+
+#### §2023 发送瞬间的信道是对的
+把 `g_chm`（0x3fcef850）+80(home)/+82(current) 在**发帧那一瞬间**记到
+RTC 0x500003C8：真板读回 **0x00000606** ⇒ home=6、current=6 ✓。
+扫描在跳信道这件事没有坑到我们，帧是在正确的信道上交给 MAC 的。
+
+#### §2024 ★ 同一个函数，入口成功、出口失败
+在 `s3_wifi_associate()` **入口**（最浅上下文）调
+`ieee80211_getmgtframe(&o, 24, 6)` → **返回 0x3FCC6B00（成功）**。
+§2014 曾把这个函数判成"不可用"，其实它是好的。
+
+#### §2026 ★ 扫描结束处再探 → **失败（0）**
+同一个函数、同一个深度，扫描之后就成了 0。
+⇒ **不是调用深度**（§2024 的假设被推翻），是**扫描把资源吃光了**。
+
+#### §2027 资源是什么：eb 池
+`esf_buf_setup_static` 的描述符里 `used(+14)` 只增不减、`capacity(+16)` 极小（4）。
+每 `getmgtframe` 一次就消耗一格，几次之后就永久 NULL。
+`esf_buf_reset_counts()` 只清 used，**从没把 capacity 抬回去**（§2020）。
+重跑 `esf_buf_setup()` 是个候选修复，但真板日志给出了更根本的原因 ↓
+
+#### §2028 ★★★★★ **库自己的 eb 池根本没建起来**
+真板日志结尾（connect 之后）：
+```
+[v3]wifi|Init data frame dynamic rx buffer num: 1157657381   ← 0x45030C65 垃圾值
+[heap] 分配失败 n=600
+[v2]wifi|esf_buf_setup_static: alloc eb fail(1070362016)
+```
+- `esf_buf_setup_static` **失败了** ⇒ 所有 eb 池都是空的 ⇒
+  `getmgtframe` 必然失败 ⇒ 库发不出任何管理帧。
+- 失败的直接原因是 **WiFi 堆分配不出 600 字节**（WiFi 堆 56KB 已被吃干）。
+
+**已排除**：配置 blob 本身是对的。GDB 读 `g_wifi_cfg_blob`(0x3fcc5eec)：
+`+48=10 (static_rx) / +52=32 (dynamic_rx) / +56=1 (tx_buf_type) /
++60=8 (static_tx) / +64=32 (dynamic_tx) / +144=0x1F2F3F4F (magic)` 全部正确。
+所以那个 1157657381 **不来自配置结构**，是 `g_ic` 里某个字段没被初始化
+（或 `ic_esf_alloc` 失败后残留）。
+
+**结论**：下一轮的靶心是**让 `esf_buf_setup_static` 成功** ——
+要么把 WiFi 堆做大 / 提前腾出 600 字节，要么把
+`ic->ic_rxbuf_num` 这类"垃圾字段"在 init 后强制写成正常值（0/8）。
+只要 eb 池建起来，库的发帧链（§2024 已证入口可用）就活了，
+整个连接状态机（auth→assoc→4-way）就都由库自己跑。
+
+### §2029–2041 ★★★★★ **第一次"看见"收到的帧；TX 才是真正的死点**
+
+#### §2029 把缓冲数降到最小，修掉了 init 期的垃圾值
+`static_rx 10->4 / dynamic_rx 32->8 / static_tx 8->4 / dynamic_tx 32->8 /
+rx_mgmt 5->2`。真板日志里 init 期的
+`Init data frame dynamic rx buffer num: 1157657381`（0x45030C65 垃圾）
+**变成了 0** ⇒ 这些字段的偏移是对的，之前是数量太大把堆挤爆后读到残值。
+
+#### §2030–2033 ★ **端口自己的 RX 帧扫描器（第一次能看见 802.11 帧）**
+`port/s3/wifi_glue.c: s3_rx_scan_mgmt()`（`.flash.text`）。
+- 环描述符（§1808 已实证）：步长 **12** 字节，`+4` = buffer 指针，
+  `+8` = next（== 自身+12）。
+- **帧在 buffer 里的偏移是 +0x30**：真板 GDB dump 逐字节解析确认 ——
+  `fc=0x0080 / addr1=ff:ff:.. / bssid=38:16:72:df:f3:7a /
+  beacon interval=100 / SSID IE = "410"`，全部对得上。
+- 为稳妥仍按**字节滑动**搜索：`(fc0 & 0x0C)==0`（管理帧）
+  且 `addr1 == 本机 MAC cc:8d:a2:ec:99:c4`。
+
+**RTC 槽位全被占了**（0x50000380 是 `s3_ioctl_diag`/`s3_drive_connect` 的计数器，
+0x50000204 起是 OSI 调用环），而**加 32 字节 .bss 就 `S3 BSS/stack collision`**
+（`https` 目标的 `_stack_top=0x3FCD9500`，`_stack_limit=_bss_end+0x800`）。
+⇒ 结果借用 WiFi 堆尾部预留区（WPA 回调表只用前 12 字节）：
+`g_wifi_heap_mem + sizeof - 128 + 16`，并把堆从 14336 缩到 14320 腾出 .bss。
+
+#### §2033–2035 ★★★★★ **真板实测：一帧发给我们的都没有**
+```
+[0] 扫描器调用 = 100 次     [7] 看到的信标 = 0x190 (400 个)
+[1] 发给我们的管理帧 = 0    [6] 环基址 = 0x3fcc9a20（有效）
+```
+**扫描器是有效的（400 个信标），但整场没有一帧是发给我们的**
+⇒ 我们的 AUTH 帧**从来没上过空**。（`ppTxPkt` 只是入队。）
+
+#### §2035 ★ 又一个"从来没执行过"
+`[wifi] connect=0` 之后紧接的 `(void)s3_wifi_scan()` 会让库走到
+`esf_buf_setup_static: alloc eb fail` 然后**再也不返回**，所以前面所有版本里
+放在它后面的 `cnx_connect_next_ap()` 和发送块**一次都没执行过**。
+
+#### §2036 ★★★★★ **WiFi 堆分配器碎片化（已修）**
+`osi_free` 原来只把 `used` 清零，**从不合并空闲块**，而 `osi_malloc` 是
+首次适配 + 切分 ⇒ 跑一会儿就碎到连 132 字节都分不出来：
+真板日志 `[heap] 分配失败 n=132` 就紧挨在 `m f auth` 之前。
+已加**向后合并**（`wh_merge`，放 `.flash.text`，因为 `osi_free` 在 IRAM，
+内联会溢出 40 字节；必须 `noinline`，否则编译器把它内联回去）。
+合并后 `[heap] 分配失败` **消失**。
+
+#### §2037–2039 ★ `getmgtframe` 的对照实验（同一位置、连续调用）
+```
+[cone] r=32              roundup2(30,4)      ← 正确
+[cone] r=1070396512      ic_ebuf_alloc(0,3,32) ← 成功 (0x3FCD1AE0)
+[cone] r=0               ieee80211_getmgtframe(&o,24,6) ← 失败
+```
+交换顺序后 `getmgtframe` 仍然失败、`ic_ebuf_alloc` 仍成功
+⇒ **不是池耗尽**，是库内部那条调用链上的状态差异。
+
+#### §2040–2041 `--wrap=ieee80211_getmgtframe` 失败
+反汇编（**0x4202feb8**，注意符号会漂）证明它只是
+`roundup2(headroom+len,4)` → 按大小选 type(2/3/4) → `ic_ebuf_alloc(0,type,sz)`
+→ 写 `*frm` 和 `*(u16*)(eb+22)`。
+用 `--wrap` 换成端口实现（或纯代理到 `__real_`）后，**进程在 `connect=0`
+之后立刻死掉**（815->805 行），且 `--real` 版读回
+`getmgtframe` 最后一次返回 **0x3fccf14a（非空，6 次调用）** ——
+说明库内部调用它是**会成功**的，`--wrap` 本身把流程搞坏了。**已撤销**。
+
+#### §2042 ★ 下一步的靶心：TX 从未真正发射
+- `[tx] tx=6 ret=1`：`ppTxPkt` 返回 **1 = true = 入队成功**（不是失败）。
+- `[swp] ev=b`：累计 MAC 事件只有 bit0/1/3（RX 侧），**从来没有 TX 事件**。
+- 端口从未调用 `lmacProcessTxStartData` / `hal_mac_tx_set_ppdu`。
+
+⇒ 帧只是进了队列，MAC 从来没有被启动去发射。下一轮要么补上 TX 启动调用，
+要么查 `ppTxPkt` 之后为什么没有 MAC TX 事件。
+
+#### §2043 TX 启动尝试（`S3_TX_KICK`，默认关闭）
+反汇编 `hal_mac_tx_set_ppdu`(0x42024cc4) 确认它就是"把一帧推上天"的动作：
+依次写 `plcp0/plcp1/plcp2/duration/htsig/txop_q/pti`。IDF 里它由 **ppTask**
+在 txq-start 消息里调用，而端口的轮询模型里**没有任何人调它** ——
+这正是 `ppTxPkt` 返回 true 却 `[swp] ev=b`（没有 TX 事件）的原因。
+`hal_mac_txq_enable(q)`(0x40381658) 只是置位 `0x60033D08 - q*8` 的 bit30/31。
+在 raw-auth 里加"使能 TXQ + 显式 set_ppdu"后**进程立刻崩**
+（815->797 行）⇒ 这两个函数需要更多 HAL 前置状态，不能裸调。已用
+`#ifdef S3_TX_KICK` 关掉（默认不编译），留作下一轮的起点。
+
+#### §2044 ★ 扫描器的一个统计缺陷（下一轮先修）
+`[7]=0x190(400)` 是 **100 次调用 × 每次把 32 个描述符里所有信标都数一遍**
+的结果，**同一个信标会被重复计数**，所以它只证明"环里确实有帧"，
+不证明"这段时间新收到了 400 帧"。同理 `[1]=0`（没有发给我们的帧）
+是在**每次快照**里都没找到，结论仍然成立（不是漏计），
+但下一轮应当改成**只扫本次新推进的描述符**（记录上次的 `rxn`），
+才能把"AP 到底有没有回 AUTH"变成确定性结论。
+
+#### §2050 ppTask **确实是活的**（推翻此前"没跑起来"的判断）
+- 打开 `S3_PP_TRACE` 后日志里出现 `[task] 库建任务 fn=42010d24 id=2 stack=16384`，
+  而 `nm` 显示 **0x42010d24 == `s3_pp_task_entry`** ⇒ 入口替换成功；
+  紧接着 `[cone] r=0` ⇒ `pp_create_task()` **返回 0（成功）**。
+- 把计数器从不可靠的 RTC `0x500016C0`（读回是随机值）改到 `.bss` 的
+  `g_s3_diag[35]/[36]`：**`[35]=1`（进入 1 次）、`[36]!=0xEEEE0000`（没有返回过）**
+  ⇒ ppTask 正阻塞在它的消息循环里，不是崩了、也不是没建出来。
+- `xphyQueue`(`0x3fcef904`) = **0x3fcc6d90**，是有效句柄（不是 §1095 说的 0）。
+
+#### §2051 `ppTask` 消息循环的权威结构（ROM 0x403823a8 反汇编）
+```
+entry a1,48
+callx8 [osi_funcs+64](... semaphore post)      ← 通知"ppTask 已就绪"
+a3 = &xphyQueue
+loop:
+  callx8 [osi_funcs+116](*xphyQueue, buf, -1)  ← queue_recv，必须返回 **1**
+  if (a10 != 1) → 退出 ppTask
+  msg = buf[0]                                  ← **单字节消息码**
+  if (msg > 29) → 退出
+  jx jumptable[msg]                             ← 分发
+```
+⇒ 两个硬约束：`queue_recv` 成功必须返回 1（端口 §1876 已处理）；
+消息码必须是 0..29。
+
+#### §2052 投进 ppTask 队列的消息码直方图（真板实测）
+在 `osi_queue_send` 里比较 `qh == *(u32*)0x3fcef904`，命中时把
+`1 << (msg & 31)` 或进 `S3_RX_GRAB[4]`、计数进 `[7]`：
+- 计数 **304**，直方图 **0x00000040** ⇒ **只有 6 号消息**，304 次。
+- 手动补投 10/11/12/13/14 后直方图变 **0x00007c40**
+  ⇒ 投递机制本身完全正常、ppTask 确实在处理。
+⇒ **协议栈从来没有向 ppTask 发过 TXQ-START / TXFRM 消息。**
+
+#### §2053 ★★★★★ **MAC 从未被编程发射**（决定性证据）
+在 raw-auth 里 `ppTxPkt` 返回 true 之后**立刻**读：
+- `0x60033d08`（TXQ0 配置，由 `hal_mac_txq_enable` 的
+  `0x0C0067A1 - q*8` 反推）= **0**
+- `0x60033a00`（PLCP 区）= **0**
+- 事后实时再读，仍是 **0**
+
+⇒ `ppTxPkt` 返回 true 只代表"帧进了**软件**队列"，MAC 侧一个寄存器都没写。
+结合 §2052（没有 TXQ-START 消息）⇒ **启动 PPDU 的那一步在整条链上无人执行**。
+手动补投 10..14 也**没有任何一种**让 `0x60033d08` 变成非 0
+（说明这组码不是 TXQ-START，或处理器还需要额外参数）。
+
+#### §2054 其它确认项
+- `0x60033084` = `0x80000000`：只有 bit31(RX)；**写 bit0 不生效**（读回仍是
+  `0x80000000`）⇒ TX 总开关不在这一位，§2047 的假设作废。
+- `0x60033088` 是**环基址，永不变化**；`0x6003308C`(`rxn`) **恒为 0**
+  ⇒ 两者都不能用来判断"哪些 RX 描述符是新的"，§2044 的"只扫新描述符"
+  方案不可行（实测一个描述符都扫不到，`[3]` 停在初值）。
+
+#### §2056 ★★★★★ **根因之一：端口的私有 WiFi 堆被耗尽**
+真板日志在扫描+连接之后出现：
+```
+[heap] 分配失败 n=132
+[zalloc] n=24
+[zalloc] -> 00000000        ← 分配失败
+[cone] r=32                 ← roundup2(30,4)
+[cone] r=0                  ← ic_ebuf_alloc(0,3,32) **返回 NULL**
+```
+`g_wifi_heap_mem`（§2033：`static u32[14320]` = 57280 字节，在 `.bss`）
+是端口自己实现的 first-fit 分配器（`wh_ensure`/`osi_malloc`），
+**它被扫描流程耗光**。库的 `ic_ebuf_alloc` / `zalloc` 走同一条路，
+于是 `auth_construct` 里的 `ieee80211_getmgtframe` 拿不到帧缓冲 ⇒
+返回 NULL ⇒ `ieee80211_send_mgmt` 返回 1 ⇒ **AUTH 帧从未被构造出来**。
+（§2056 实验：先 `esp_wifi_clear_ap_list()` 再发，`r` 仍是 1
+⇒ 泄漏不在 AP 列表上。）
+
+#### §2057 ★★★★★ **"调用深度"假设被证实**
+§2024 曾记录"`ieee80211_getmgtframe` 在浅上下文成功、深层恒返回 0"。
+在**主循环 → `s3_wifi_isr_poll` 入口**（最浅层，一次性标志 `0x500003B0`）
+再跑同一个 `s3_tx_probe()`，真板结果：
+| 位置 | ic_ebuf_alloc(0,3,32) | getmgtframe |
+|---|---|---|
+| 浅层（isr_poll 入口，第 180-183 行）| **0x3FCC6B10 成功** | **0x3FCC6A70 成功** |
+| 深层（`s3_wifi_associate` 结尾，第 792-795 行）| **0 失败** | 0（配套的 `[zalloc] -> 0`）|
+⇒ 不是"深度"本身，而是**堆在深层那次已经耗光**。两个现象同一个根因。
+
+#### §2058 ★ 当前两个**独立**阻塞点（下一轮的靶子）
+1. **私有堆耗尽** ⇒ 帧构造失败。修法：把 `g_wifi_heap_mem` 从 `.bss`
+   （DRAM 零余量，无法加大）搬到 **PSRAM**（板上有 8MB），或找出
+   扫描流程里的 132 次失败分配对应的大户并削减。
+2. **MAC 从未被编程发射**（§2053）⇒ 即使帧构造出来，`ppTxPkt` 也只进
+   软件队列，`0x60033d08`/`0x60033a00` 全 0，且 pp 队列里从来没有
+   TXQ-START 消息（§2052）。
+
+#### §2059 私有堆量化：**空闲恒为 0，最大空闲块 0，已用仅 34368**（堆共 57152）
+遍历在第 50 块处中断，中断点 `b->magic` 读出来是 **0x10000**
+（正确值应为 `WH_MAGIC = 0x57484646`）⇒ **块头被越界写踩坏**，
+后面 `57152 - 35168 = 21984` 字节**全部不可达**。
+这才是 `[heap] 分配失败 n=132`、`[zalloc] -> 0`、
+`ic_ebuf_alloc` 返回 NULL、AUTH 帧构造不出来的真正原因。
+
+#### §2060 修复①：分配器自愈（找回 21KB）
+链表到中断点为止的 50 个块**链接完全正确**，说明被踩坏的那块本来就处在
+"最后一个已用块之后的空闲区"。所以 `osi_malloc` 的遍历遇到
+`magic != WH_MAGIC` 时，直接把该处重新登记成覆盖剩余空间的空闲块。
+真板效果（同一次运行的两次快照）：
+| | 修复前 | 修复后 |
+|---|---|---|
+| 空闲字节 | 0 | **20944** |
+| 遍历终点 | 35168 | **57152（完整）** |
+| `[heap] 分配失败` | n=132 | **消失** |
+| 深层 `ic_ebuf_alloc` | NULL | **0x3FCD1AD0 成功** |
+| `[zalloc] -> ` | `00000000` | `3fccf730` |
+
+#### §2061 修复②：每次分配留 32 字节余量
+越界写会**反复**出现在偏移 ~34848 / ~35168（两次快照都是
+`magic = 0x10000`）⇒ 越界长度不大，正好压到下一块头。
+`want = (n + 15 + 32) & ~15` 让这点越界落在本块内部。代价约 50×32 = 1.6KB。
+修复后堆状态：**空闲 20560 / 已用 35792 / 遍历完整 / 块数 50**。
+
+#### §2062 ★ 修复后仍未关联：`node` 指针是**全零内存**
+`ieee80211_send_mgmt(np, 0xB0, ...)` 仍返回 1。打印 `np` = `0x3FCD1AB8`，
+GDB 读该地址 **8 个字全是 0**；而事后 RTC `0x500003E4` 已经变成
+`0x3fcd6a78` ⇒ **发送时 RTC 里还是旧 pointer，新 node 是之后才写进去的**。
+即"发 AUTH 的时机早于 `ap found` 回调填 node"。
+（`getmgtframe` 本身在修复堆之后**已经成功**：帧指针 `0x3FCD1AF8`。）
+
+#### §2063 当前状态
+- 阻塞点 1（私有堆耗尽/踩坏）**已解决**。
+- 阻塞点 2（MAC 从未被编程发射）**仍在**：`[1]` 收到的发往本机帧数仍为 **0**，
+  `[swp] ev=b` 仍无 TX 事件位，pp 队列里仍只有 6 号消息。
+- 新发现：发 AUTH 的时机需要挪到 node 真正就绪之后。
+
+#### §2064 ★★★★★ **`send_mgmt` 返回 1 的真正原因：库的 AP 列表是空的**
+真板日志（修复堆之后）：
+```
+[v4]wifi|ap found, mac=3fcc52c0:0:4037ac4c:0:0:0     ← 回调参数本身就可疑
+[wifi] scan_get_ap_num=0 num=0                        ← 库自己的 AP 数是 0
+[w1]wifi|%c (%d) %s:
+[v1]wifi|failed to get bss for bssid=0:0:0:0:0:0      ← BSSID 全是 0
+...
+[v2]wifi|m f auth
+[cone] r=1                                            ← send_mgmt 失败
+```
+⇒ 不是内存、也不是时机的问题：**库的 bss_list 从来没被填过**。
+`auth_construct` 拿到的 node 里 BSSID 是 `00:00:00:00:00:00`，
+`ieee80211_send_mgmt` 自然走错误路径返回 1。
+这与 §2028 的既有结论一致：**库内部没有任何 `sta_recv_mgmt` 调用点**，
+所以收到的信标/探测响应**不会**进入库的状态机，`bss_list` 永远为空。
+⇒ 下一环：端口必须把收到的管理帧**主动喂给 `sta_recv_mgmt`**，
+让 `scan_get_ap_num` 变正，connect/assoc 才有可能真正开始。
+
+#### §2065 late-auth 补发（已实现，本次未触发）
+在 `s3_rx_scan_mgmt`（flash，每轮扫描 100 次）里内联：等
+RTC `0x500003E4` 的 node 有效（`*node != 0`）且 `0x500003B4` 未置位时，
+调一次 `s3_top_send_auth()`。本次运行 node 直到扫描结束后才有效 ⇒ 未触发。
+注意：**独立函数版本会让 IRAM 溢出 248 字节**，必须内联在已有的
+flash 函数里（`s3_top_send_auth` 单独加 `noinline` 也压不住）。
+
+#### §2066 库能分配 bss 条目（`cnx_bss_alloc` 实测成功）
+在 `s3_top_send_auth` 里调 `cnx_bss_alloc(0,0,0)`，真板返回 **0x3FCD0EA8（非 NULL）**
+⇒ 库的 bss 池是可用的，问题只在"没有条目被挂进 `bss_list`"。
+`cnx_bss_alloc` 反汇编（0x42049568）：`entry a1,48`，先存 a2/a3/a4，
+调 `sta_get_owe_data`，然后读 `g_cnxMgr+0x2b0` —— 说明它按全局 cnx 管理器分配。
+`cnx_bss_init`（0x42048684）：a2 为 0 时直接 `wifi_log` 报错返回，
+否则 `movi a12, 0x3c8`（结构 968 字节）清零初始化。
+
+#### §2067 只分配还不够：`scan_get_ap_num` 仍是 0
+按 IDF `struct bss_info` 布局手工填充后（+4 bssid[6]、+10 ssid[32]、
++42 ssid_len、+43 channel、+44 rssi、+45 authmode）真板结果不变：
+```
+[wifi] scan_get_ap_num=0 num=0
+[v1]wifi|failed to get bss for bssid=0:0:0:0:0:0
+```
+⇒ `cnx_bss_alloc` 拿到的条目**并没有被挂进扫描结果的计数链**。
+下一步要么找到挂链的函数（库里有 `check_bss_queue` 0x42032c88 /
+`clear_bss_queue` 0x420324bc / `cnx_update_bss` 0x42049850 /
+`cnx_update_bss_more` 0x42049d20 可继续查），要么改走"把真实信标
+喂给 `sta_recv_mgmt`"（§2064 的结论）。
+
+#### §2068 两条可用但都未走通的发帧路径
+1. **库路径** `ieee80211_send_mgmt(node,0xB0,…)`：node 有效但 BSSID 全 0
+   ⇒ 返回 1。
+2. **端口手拼路径**（raw-auth，直接用 `ic_ebuf_alloc` + `ppTxPkt`）：
+   门控条件是 RTC `0x500003E4` 非 0，而 node 直到扫描结束后才有效
+   ⇒ 本次运行**从未触发**。它的好处是完全不依赖 `bss_list`。
+
+#### §2069 ★★★★★ **100 多帧 AUTH 全部"发送成功"却一帧也没上天**
+把 raw-auth 的门控从"等 RTC `0x500003E4` 的 node"改成**用已知常量
+BSSID `dc:d8:7c:5a:7a:46`**（`S3_RAW_AUTH_FIXED`），并去掉一次性标志
+（RTC 慢存里的 `0x500003F4` **复位后仍然保留**，之前它一直把后续运行全拦住）。
+真板结果：日志从 808 行涨到 **1006 行**、`[cone]` 从 21 个涨到 **218 个**，
+即 AUTH 帧被反复构造并投递：
+```
+[cone] r=1070396848     ← ic_ebuf_alloc 得到的 eb（每次都是同一地址 ⇒ 被回收复用了）
+[cone] r=1              ← ppTxPkt 返回 true
+... 重复 100+ 次 ...
+```
+而**同时**：
+- RX 扫描器 `[1]`（发给本机 MAC 的帧数）仍然是 **0** ⇒ 附近 20cm 的 AP 一次也没回应。
+- TX 寄存器实测全为 0：`0x60033d08=0`、`0x60033a00=0`、`0x60033d00=0`。
+- `0x60033080=0x1000000c`、`0x60033084=0x80000000`（只有 RX 位）。
+
+⇒ **结论确定**：`ppTxPkt`(ROM 0x400056ac) 的返回值 **1 只代表"帧进了软件队列"**，
+MAC 侧一个寄存器都没被写过；启动 PPDU 的那一步在整个集成链里**无人执行**。
+这与 §2052 的"pp 队列只收到过 6 号消息"互相印证。
+
+#### §2070 本轮结论汇总（两条独立的阻塞链）
+1. **收侧**：库的 `bss_list` 永远为空（库内部没有 `sta_recv_mgmt` 调用点），
+   所以 `esp_wifi_connect` 找不到 BSS ⇒ 关联流程走不下去。
+   `cnx_bss_alloc` 可以拿到条目（0x3FCD0EA8）但不会挂进计数链。
+2. **发侧**：手拼 AUTH 能可靠地构造+入队（100+ 次，eb 被正常回收），
+   但 MAC 完全没被编程 ⇒ 帧从未真正发射。
+
+#### §2071 ★★★★★ **`ppTxPkt` 返回 1 = 丢弃，不是成功**
+`0x400056ac` 只是 ROM 调用门（`l32r a9,[0x400056a8]; jx a9`），
+真正的实现在 **0x4003d740**。反汇编开头：
+```
+l32i.n a9, a2, 44          ; a9 = *(eb+44) —— 这是 lmac（端口手拼代码用的是 eb+4，
+                           ;   两者都有效，之前判断"eb+44 是垃圾"是误判）
+l32i   a10, a9, 16
+extui  a10, a10, 19, 1     ; 取 bit19 当队列号
+extui  a3, a3, 0, 8
+callx8 [osi_funcs+0x1e8]   ; → ROM 门 0x400052ec → 0x40041164
+bnez   a10, 0x4003d768     ; 非 0 → 正常发射
+j      0x4003d881          ; 0   → 丢弃路径
+```
+**丢弃路径 0x4003d881 的代码是**：
+```
+l32i.n a3, a4, 0           ; osi 表
+mov    a10, a2             ; a10 = eb
+l32i   a2, a3, 0x130       ; = esf_buf_recycle（实测槽位 76 = 0x403853bc）
+callx8 a2                  ; **把 eb 回收掉**
+movi   a2, 1
+retw.n                     ; **返回 1**
+```
+⇒ 之前所有"`ppTxPkt` 返回 1 = 帧已入队成功"的判断**全部作废**：
+它是**释放 eb 后返回 1**，代表**静默丢弃**。这解释了
+"100+ 帧返回 1 但 TX 寄存器全 0、且收不到任何回应"。
+
+#### §2072 放行条件是一个位图字节，实测为 0
+检查函数（0x40041164）：
+```
+a8 = *(0x3fcef93c); a8 = *a8; a8 = *(u8*)(a8+49)
+a2 = (a8 >> 队列号) & 1
+return a2
+```
+真板实测 `[[0x3fcef93c]]+49 = **0x00**` ⇒ 检查恒为 0 ⇒ **每一帧都被丢弃**。
+
+#### §2073 把位图置 0xFF 后：帧进了真发射路径，但固件崩了
+`S3_TXQ_MASK` 把该字节写成 `0xFF` 后，真板行为明显改变：
+`[swp] ev` 从 `b` 变 **3**、日志从 1306 行掉到 **289 行**、
+`[tx] n` 从多次降到 **4** —— 说明帧确实走到了新的分支，然后死掉。
+RTC 异常现场（`0x50000100` 区，复位不丢）：
+```
+标记=0x0000BAD0  EXCCAUSE=0(非法指令)  EXCVADDR=1  EPC1=0x4203ab2b
+故障 a2=0x3fcc51a0(有效)  a6=0x4038cb47  a7=**0x8038d61e**
+```
+`a7 = 0x8038d61e` 的**最高位被置成了 0x80**（正常应为 0x4038d61e）。
+窗口化 ABI 下 `callx8` 的地址高 2 位编码窗口增量，`0x8...` 是非法值
+⇒ 非法指令异常。位置 `EPC1=0x4203ab2b` 落在 `ieee80211_ioctl_process+0x97`。
+⇒ 放行后真正的发射路径需要一个**结构完整、由库自己构造的 eb**
+（`ieee80211_getmgtframe` 生成的那种），端口手拼的 eb 缺字段。
+
+#### §2074 修掉一个长期干扰实验的 RTC 残留 bug
+`S3_RTC_CLEAR`：`s3_wifi_associate` 入口把 RTC `0x500003E4/3F0/3F4/B4`
+清零。原因：这些是 RTC 慢存，**复位不丢**；上一轮运行把它们写成非 0 之后，
+"等 BSS 指针"那个 **40 次循环**（条件 `0x500003E4 != 0`）
+会**第一次就 break**，定时器回调根本没机会跑完。
+§2069 里 raw-auth 一直不触发也是同一个原因（`0x500003F4` 被上一轮置了 1）。
+
+#### §2075 本轮之后的准确状态
+- 发侧：**已证明被库自己的队列位图挡掉**，放行后会进真发射路径但需要合法 eb。
+- 收侧：`bss_list` 仍为空（`scan_get_ap_num=0`、`ap found mac=0:0:0:0:0:0`）。
+- 已知的两条可行改进方向：
+  1. 用 `ieee80211_getmgtframe` 生成合法 eb（它现在能成功），
+     再想办法拿到对应的 eb 指针喂给 `ppTxPkt`；
+  2. 找到 `[[0x3fcef93c]]+49` 这个位图本该由谁置位（很可能是
+     `hal_mac_txq_enable` 的镜像），让它按正常流程变非 0。
+
+#### §2076 真发射路径用到的 OSI 槽位全部有效
+```
+osi 表 = *(0x3fcef944)
+槽42(0xa8)=0x400056b8   槽54(0xd8)=0x40381d7c   槽4(0x10)=0x4037fdf0
+槽37(0x94)=0x40005544   槽53(0xd4)=0x40381be4
+*(0x3fcef93c)=0x3fcbb898 → *(0x3fcbb898)=0x3fcc9c70 → +49 = 0x00
+*(0x3fcef934)=0x3fcd7828
+```
+⇒ 放行后崩的不是 OSI 空指针，而是**手拼 eb 里某个字段不合法**
+（`a7=0x8038d61e` 的 bit31 被置起，`callx8` 非法）。
+
+#### §2077 下一轮的具体方案：用库自己的 eb
+`ieee80211_getmgtframe` 现在能成功（§2062），它内部会 `ic_ebuf_alloc`
+并正确填好 `eb+44`(lmac) 等字段，但它只返回**帧指针**，不返回 eb。
+可用"**先占后放**"的办法拿到同一个 eb：
+1. 先调 `ic_ebuf_alloc(0,3,32)` 记下 eb（实测每次都返回同一地址 0x3FCD1AB0）；
+2. 用 `esf_buf_recycle(eb, 3)`（0x403853bc）把它放回池子；
+3. 立刻调 `ieee80211_getmgtframe(&frm, 6, 24)` —— LIFO 会拿回**同一个 eb**；
+4. 把控制帧写进 `frm`，再 `ppTxPkt(eb)`。
+这样 eb 就是库自己填好的结构，不再是手拼的残缺体。
+
+#### §2078 用"alloc→recycle→getmgtframe"拿库的 eb：崩溃在 `ppTxPkt` 第一条指令
+按 §2077 落地（`S3_REAL_EB`）：先 `ic_ebuf_alloc(0,3,32)` 记下 eb，
+`esf_buf_recycle(eb,3)` 放回，再 `ieee80211_getmgtframe(&frm,6,24)` 取回，
+写帧后 `ppTxPkt`。同时把放行位图置 0xFF。
+真板：日志 1242 行（基线 1306），RTC 异常现场：
+```
+标记=0x0000BAD0  EXCCAUSE=0(非法指令)  EPC1=**0x4003d746**
+a2=0x3fcc0ff0   a4=**0x82012996**   a7=**0x8038d61e**
+```
+- `EPC1 = 0x4003d746` 正是 `ppTxPkt` 最初的指令之一
+  （`l32i.n a9, a2, 44`，前一条 `l32r` 在 0x4003d743），
+  即**一进门就异常**，说明问题不在 eb 的字段内容。
+- `a4`/`a7` 都带 `0x8xxxxxxx` 高位 —— 窗口化 ABI 里这是
+  `callx8` 写进返回地址寄存器的"窗口增量"编码，
+  说明发生了**寄存器窗口溢出/回绕**（端口 §1893/§1993 记过同类现象：
+  "不能在库回调内部推状态机 —— 会窗口溢出"）。
+⇒ 结论：`ppTxPkt` 不能从当前的 `s3_timer_sweep` 上下文调用，
+**必须换到一个窗口余量足够的上下文**（例如主循环最浅层，
+或显式做一次 `window_overflow` 处理之后再调）。
+
+#### §2079 本轮结束时的工作状态
+- 稳定基线：`S3_REAL_EB`/`S3_TXQ_MASK` 均关闭，1306 行、`[swp] ev=b`。
+- 代码里保留了 `S3_REAL_EB`（§2078）与 `S3_TXQ_MASK`（§2073）两个
+  可复现的实验开关，默认关闭，不影响基线。
+- 下一轮靶子（按优先级）：
+  1. 把 `ppTxPkt` 的调用搬到窗口余量足够的上下文（§2078 的结论）；
+  2. 放行位图 `[[[0x3fcef93c]]]+49` 该由谁置位（很可能是
+     `hal_mac_txq_enable` 的镜像状态）；
+  3. 收侧 `bss_list` 仍为空，需把真实信标喂进 `sta_recv_mgmt`。
+
+#### §2080 修正自己引入的指针层级 bug，并重新定位崩溃
+§2073/§2078 里写放行位图时**多解了一层指针**：检查函数是
+```
+a8 = *(0x3fcef93c); a8 = *a8; l8ui a8, a8, 49     ← **只有两层**
+```
+所以字节在 `(*(u32*)0x3fcef93c) + 49`，而我的代码写到了
+`(*(u32*)(*(u32*)0x3fcef93c)) + 49`（第三层）——**把 0xFF 写进了无关结构**，
+这才是 §2073/§2078 那两次"一进 `ppTxPkt` 就非法指令"的直接原因。
+修正后重新实测：
+- 位图字节实测仍是 **0x00**（说明修正后的写代码**没有被执行到**，
+  因为下面的崩溃发生在它之前）；
+- 新的异常现场变成了
+  `CAUSE=0(非法指令)  EPC1=**0x4202feb8**` —— **`ieee80211_getmgtframe`**。
+⇒ `S3_REAL_EB` 的流程（alloc → `esf_buf_recycle` → `getmgtframe`）走到
+  `getmgtframe` 就崩了，说明 **`esf_buf_recycle(eb,3)` 的第二个参数语义不对**
+  （反汇编 0x403853bc 显示它自己从 `eb+26` 取 type，第二参数不是 type），
+  把 eb 放回了错误的池子，随后 `getmgtframe` 取到坏块。
+
+#### §2081 本轮最终状态
+- 稳定基线：1306 行、`[swp] ev=b`、`FLASH_OK`；`S3_REAL_EB`/`S3_TXQ_MASK`
+  两个实验开关**默认关闭**，代码保留可复现。
+- **本轮最有价值的结论**（已用真板证据钉死）：
+  1. `ppTxPkt` 返回 1 **是丢弃路径**（`esf_buf_recycle` 后 `return 1`），
+     不是"入队成功" —— 这推翻了此前多轮基于该返回值的所有推断；
+  2. 放行与否由一个**队列位图字节** `(*(u32*)0x3fcef93c)+49` 决定，实测 0x00；
+  3. 放开位图后帧确实进入新的发射分支（`ev` 从 b 变 3、日志结构改变）；
+  4. RTC 一次性槽位跨复位保留，会让"等 BSS 指针"的 40 次循环秒退 —— 已修。
+
+#### §2082 ★★★★★ 发侧总根因：`esp_wifi_set_mode(1)` 是**空转的**，模式永远是 null
+反汇编 `esp_wifi_set_mode`（0x42043b58）：
+```
+call8 wifi_init_completed
+beqz  a10 -> return 0x3001        ; 未初始化完就直接返回错误
+osi_funcs[0x174/4] -> zalloc(24)  ; msg
+s8i  a2, a10, 8                   ; msg[8] = mode
+s32i &wifi_set_mode_process, a10, 4
+movi  a8, 10
+s8i   a8, a10, 0                  ; **msg[0] = 10**（单字节！）
+call8 ieee80211_ioctl
+```
+而端口在 `wifi_glue.c:8074` 用 `if (c0 == 0x30Au) g_s3_msg_mode = data;` 抓消息 ——
+**库用的是码 10，端口等的是 0x30A，抓的是一条不相干的消息**。
+后果链（真板实测，全部有日志）：
+1. `g_s3_msg_mode` 的 `[8]` 恰好是 **0**；
+2. `wifi_set_mode_process` 读到 `msg[8]=0`，与库里存着的模式（也是 0）相等，
+   **在 0x4203cc19 早退，什么都不做，还返回 0** ⇒ `[mode] r=0` 看起来成功；
+3. 于是 `[v3]wifi|mode : null` ⇒ `[v4]wifi|sta start fail`
+   ⇒ **STA 接口从不启动 ⇒ TX 队列永不使能**
+   ⇒ `ppTxPkt` 每一帧走丢弃分支（§2071），放行位图恒为 0（§2080）。
+
+**修法**（`S3_MODE_REAL`）：直接调库的 `wifi_mode_set(1)`
+（`wifi_set_mode_process` 在 0x4203cc3d 最终调的就是它），绕开消息。
+实测立刻出现 `[v3]wifi|mode : sta (3fcd62f0:3fcd5b20:0:1:3fccc220:0)`。
+
+#### §2083 紧接着还有第二个"把模式改回去"的坑
+`wifi_mode_set(1)` 打出 `mode : sta` 后，**下一条语句**
+`wifi_set_mode_process(g_s3_msg_mode)`（因为 `g_s3_msg_mode` 抓错消息，`[8]=0`）
+立刻又调 `wifi_mode_set(0)`，把模式改回 null：
+```
+152:[v3]wifi|mode : sta (...)
+153:[mode] r=0
+172:[v3]wifi|mode : null      ← 被改回去了
+186:[v4]wifi|sta start fail
+```
+`S3_MODE_REAL` 下必须**跳过**这一步。
+
+#### §2084 现在到达真正的边界：`wifi_hw_start` 的致命自旋
+模式修好后 start 流程真正跑起来（`clear blacklist` / `clear rc list` 都出现了），
+然后挂死。GDB 抓到：
+```
+PC=0x4203c871  #0 wifi_hw_start
+               #1 s3_wifi_associate（端口直调，S3_HW_START_DIRECT）
+```
+反汇编该处：
+```
+4203c86e: call8 wifi_log
+4203c871: j 4203c871          ← **无条件自跳 = 致命断言后的死循环**
+```
+日志参数：`%s %d\n` + `ieee80211_ioctl.c` + 行号 **0x91F=2335**。
+⇒ `wifi_hw_start` 在入口检查（`g_ic+0x245` / `g_ic+0x246` 两个接口位图）
+   没通过，走了库自己的"报错并永不自旋"。老 §1690 记的
+   `4203b199: j 4203b199` 就是同一处，只是地址漂移了。
+**这是当前唯一挡在发侧前面的东西。**
+
+#### §2085 本轮结束时状态
+- 代码新增 `S3_MODE_REAL`（§2082/§2083 的修复），默认**开启**。
+- `S3_HW_START_DIRECT` 仍在开：它是唯一能把 MAC 拉起来的路，但会撞 §2084。
+- 无反模式修复时的稳定基线是 1306 行 / `ev=b`；开了模式修复后日志停在 193 行
+  （挂在 §2084），**说明修复确实改变了控制流**。
+- 下一轮靶子：让 `wifi_hw_start` 入口检查通过 —— 需要确定
+  `g_ic+0x245`（位图1）与 `g_ic+0x246`（位图2）在调用那一刻**应该**是什么值，
+  尤其是 STA 对应的位在新模式下被置起来了。
+
+#### §2086 ★★★★★ 解开 `wifi_hw_start` 的致命自旋（`g_ic+0x245` 的 bit1）
+从符号起点反汇编（0x4203c84c）读到真正的入口检查：
+```
+4203c84c: entry a1,32
+4203c84f: a5 = g_ic ;  a3 = g_ic + 0x200
+4203c855: a10 = *(u8*)(a3+69)      ; = g_ic+0x245   （接口位图 1）
+4203c858: bbc a10, a2, 0x4203c874  ; 位 a2 **为 0** 才继续
+4203c85b: ... wifi_log("%s %d\n","ieee80211_ioctl.c",0x91F)
+4203c871: j 0x4203c871             ; 致命自旋
+4203c874: a4 = *(u8*)(a3+70)       ; = g_ic+0x246   （接口位图 2）
+4203c877: bbc a4, a2, 0x4203c898
+```
+`a2` 就是 `wifi_hw_start(on)` 的**入参**。我们调 `wifi_hw_start(1)` ⇒ 判的是
+**bit1 = STA 接口位**：被置起就死循环。
+而 §2082 的 `wifi_mode_set(1)` 恰好会把这一位置起来 —— 于是"修好模式"立刻
+换来"hang 在 wifi_hw_start"，GDB 抓到的 `PC=0x4203c871` 正是这条自跳。
+§1748 只清过 `+0x246`，**漏了 `+0x245`**。语义上也对：`wifi_hw_start(on)`
+要求调用时接口还没被标记 up，由它内部的 `_do_wifi_start` 负责标记。
+
+**修法**（`S3_CLR_245`）：`wifi_hw_start(1)` 之前把 `g_ic+0x245` 清 0。
+真板实测效果：
+```
+修前：193 行日志，GDB PC 永远停在 0x4203c871
+修后：952 行日志，打出 `[hw] on` / `[do] ok` / `[rx] ok` / `[snif] on`
+      结束时 g_ic+0x245 = 0x02、g_ic+0x246 = 0x02（STA 接口位确实被标记 up 了）
+      `[evt]` 事件从 1 条变成 3 条，多出 `[wifi:12]`
+```
+⇒ **MAC 启动路径第一次真正跑通。**
+
+#### §2087 本轮之后仍差的两步
+1. `[v4]wifi|sta start fail` —— `_do_wifi_start(1)` 内部仍有子步骤返回失败
+   （但接口位图已被置 up，说明失败点在标记之后）。
+2. 放行位图 `(*(u32*)0x3fcef93c)+49` 仍是 **0x00**，`TXQ0(0x60033d08)` 仍是 0
+   ⇒ 帧仍在 `ppTxPkt` 的丢弃分支。这是下一步唯一的靶子。
+
+#### §2088 ★★★★★ `ppTxPkt` 的"放行检查"其实是 `wDevCtrl` 的队列位图
+ROM 的 `ppTxPkt` 实现（0x4003d740）在入口用一条 `callx8` 调放行检查，
+在目标上反汇编该检查（0x40041164）得到：
+```
+40041164: entry a1,32
+40041167: l32r a8,[0x4003fb18] (0x3fcef93c)   ← **ROM 里写死的固定 RAM 地址**
+4004116a: l32i.n a8, a8, 0                     ; a8 = *(wDevCtrl_ptr)
+4004116c: l8ui  a8, a8, 49                     ; 位图
+4004116f: ssr a2 ; srl a2, a8 ; extui a2,a2,0,1
+40041178: retw.n
+```
+**`0x3fcef93c` 在 IDF 的 link map 里是 `wDevCtrl_ptr`**（同族：
+`0x3fcef940 g_osi_funcs_p`、`0x3fcef934 g_lmac_cnt_ptr`、`0x3fcef944 pp_wdev_funcs`）——
+端口是**照抄 IDF 的 RAM 布局**来放这些全局指针的。
+真板实测：`wDevCtrl_ptr = 0x3fcbb8ac`，`*(wDevCtrl_ptr) = 0x3fcc9c80`（在端口自己的
+WiFi 堆里），该结构 `+49` = **0x00**。
+⇒ 位图全 0 ⇒ 队列 0..7 全被判为"忙" ⇒ 每一帧都被丢弃。
+**结论：`+49` 不是端口能随便写的开关，而是库自己的 `wDevCtrl` 队列状态。**
+
+#### §2089 新发现的隐患：`[g_osi_funcs_p + 0x1E8]` 落在表外
+- `g_wifi_osi_funcs` 真板地址 **0x3fcc6144**，`g_osi_funcs_p` 指向它 ✓；
+- 头文件 `include/c6os/wifi_osi.h` 明确：**S3 上共 120 个字段，
+  `_version` 在 0，`_magic` 在 119（偏移 0x1DC）**；
+- 真板读到：`+0x1D8 = 0x42011234`、`+0x1DC = 0xdeadbeaf`（正是 `_magic` ✓）、
+  `+0x1E0 = 0x0000000c`、`+0x1E4 = 0`、**`+0x1E8 = 0x6f666577`（= ASCII "wefo"，
+  正是 SSID "weforpay.com" 的头 4 字节！）**
+⇒ 结构体在 0x1E0 结束，**字段 122（0x1E8）已经在表外，落到相邻的 SSID 缓冲区上**。
+而 ROM 的 `ppTxPkt` 恰好要通过 `[osi_funcs+0x1e8]` 间接调用 —— 那个"函数指针"
+现在是 `0x6f666577`，**跳过去必然非法指令**。这很可能就是 §2078 里
+`EXCCAUSE=0 / EPC1=0x4003d746` 那次崩溃的真正原因（不是 eb 构造问题）。
+**下一步**：确认 `ppTxPkt` 用的是哪个基址（ROM 有自己的一套 `g_osi_funcs_p`），
+以及 S3 的 ROM `ppTxPkt` 是否要求这张表在 `_magic` 之后还有内部字段；
+若是，则需在 `wifi_osi_funcs_t` 之后补一段安全占位并填上正确的 lmac 回调。
+
+#### §2090 ★★★★★ 前几轮"放行位图恒为 0"是我读错了地址
+ROM `ppTxPkt` 的间接调用基址是 **`pp_wdev_funcs`(0x3fcef944)**，不是
+`g_osi_funcs_p`；而它调用的检查函数 `0x40041164`：
+```
+a8 = *(0x3fcef93c)   ; = wDevCtrl_ptr 的值 = &wDevCtrl (0x3fcbb8ac)
+l8ui a8, a8, 49      ; ⇒ **wDevCtrl + 49 = 0x3fcbb8dd**
+```
+**只有一次解引用**。而 `ic_set_vif`(0x4201d0xx) 正是往这里写：
+```
+a3 = &wDevCtrl ; a4 = *(u8*)(a3+49)
+a8 = 1 << iface ; a8 |= a4 ; *(u8*)(a3+49) = a8      ; 置位
+if (a8) *(u32*)0x60033084 |= 0x80000000              ; 同时置 MAC 位
+```
+真板实测 **`wDevCtrl+49 = 0x02`（bit1 已置）** ⇒ 队列 1 是放行的。
+**之前（§2071/§2073/§2080）我一直读 0x3fcc9ca1（多解了一层），结论全错。**
+⇒ `ppTxPkt` 的放行检查**本来就是通过的**，真板 `[cone] r=0` 出现 **105 次**，
+就是它成功返回 0 的次数。
+
+#### §2091 `ppTxPkt` 成功后**不发任何通知**
+从符号起点反汇编 ROM `ppTxPkt`(0x4003d740) 全路径：
+```
+0x4003d757: callx8 a8            ; 放行检查
+0x4003d75a: bnez.n a10, 0x4003d768
+0x4003d768: ... 计数 lmac_cnt[..+132]++
+0x4003d784: callx8 [pp_wdev+168]
+0x4003d78e: callx8 [pp_wdev+216]      ; ppProcTxSecFrame
+0x4003d794: beqi a10,1,<丢弃>
+0x4003d7a6: callx8 [pp_wdev+148]
+0x4003d7b0: callx8 [pp_wdev+212]      ; ppMapTxQueue，返回值 a10
+0x4003d7b8: bnez a10, 0x4003d820
+0x4003d820: bnei a10,1, 0x4003d861
+0x4003d823..d85d: 把 eb 链进 pTxRx 的软件队列
+0x4003d85f: **retw.n**                ; ← 成功路径直接返回，**没有任何 post**
+0x4003d861: bnei a10,2, 0x4003d867
+0x4003d867: movi a2,0 ; retw.n         ; 返回 0 但**没入队**
+```
+⇒ **`ppTxPkt` 返回 0 并不代表入队**，而且即使入队也**不通知 ppTask**。
+真板 `pp_sig_cnt`(0x3fcbc0ac) 恒为 **0**，印证了"从来没有 TX-START 通知"。
+
+#### §2092 通知链的完整真相（唯一能发射的路径）
+用 objdump 全表交叉引用得到**唯一的调用链**：
+```
+ppProcessTxQ (0x403809c0)   ← 只有 lmacMSDUAged / lmacTxDone / ppTask 调
+  └─ lmacTxFrame (0x403816fc)   ← 全二进制里只被 ppProcessTxQ 调
+       └─ hal_mac_txq_enable (0x40381654)  ← 只被 lmacTxFrame 调
+            ⇒ 往 0x60033D00 + q*8 写 0xC0000000（真板实测恒为 0）
+```
+`ppTask`(0x403823a0) 的消息分派（真板读跳转表 **0x3fcb6d48**，30 项）：
+```
+码 0/1/2/3 → 0x40382452 → call8 ppProcessTxQ
+码 9..12   → 0x40382504（退出）
+```
+**而 ppTask 在本内核（无抢占）里一直 READY 不被调度**，往队列投消息没人消费 ——
+端口 `s3_pp_nudge` 还额外有个 bug：它把**栈上局部变量的地址**当消息投出去，
+ppTask 读到的是悬垂指针。已改用 `.bss` 里现成的 `g_s3_diag[34]` 作消息字。
+
+**直接调用实测**（`S3_PP_TXQ_CALL`）：
+`ppProcessTxQ` 入口检查是 `return (*(u8*)(0x3fcef308 + q*40 + 18) == 0)`，
+真板读到 **q=0 是 0x01（不放行）、q=1/2/3 是 0x00（放行）**。
+调用结果：`ppProcessTxQ(0)` → **-1**，`ppProcessTxQ(1)` → **-2**。
+- `-1` = 入口检查没过（队列 0 状态字节=1）；
+- `-2` = 过了入口检查但队列里没帧可取 —— **说明 `ppTxPkt` 走的是
+  `ppMapTxQueue` 返回非 1 的分支，帧根本没链进队列**（这解释了为什么它
+  返回 0 却不发射）。
+⇒ 下一步：让 `ppMapTxQueue` 返回 1 并把 eb 链进队列 1。
+
+#### §2093 ★★★★★ 帧从来没进过软件队列 —— `ppMapTxQueue` 返回 7，而 ROM `ppTxPkt` 只认 1/2
+真板读软件 TX 队列（`pTxRx`(0x3fcef954) → `TxRxCxt` 0x3fcbb120，
+队列头在 `pTxRx + (q+102)*8 + 8`）：
+```
+q=0 sentinel@0x3fcbb454 next = 0
+q=1 sentinel@0x3fcbb45c next = 0
+q=2 sentinel@0x3fcbb464 next = 0
+```
+**三条软件队列全空** ⇒ `ppTxPkt` 那 105 次 `return 0` **没有一次真的入队**。
+再看 ROM `ppTxPkt` 对 `ppMapTxQueue`（`pp_wdev_funcs+212` = 0x40381c34）返回值的处理：
+```
+0x4003d7b8: bnez a10, 0x4003d820
+0x4003d820: bnei a10, 1, 0x4003d861   ; **必须正好 == 1 才入队**
+0x4003d861: bnei a10, 2, 0x4003d867   ; == 2 ⇒ 丢弃
+0x4003d867: movi a2,0 ; retw.n         ; 其它 ⇒ 直接返回 0（不入队、不报错）
+```
+而 `ppMapTxQueue` 的实际返回是 **`movi.n a2, 7`**（另有 `movi a2, 0` 的路径）：
+```
+40381c52: movi a2, 240 ; ... 40381c5c: bnei a2,64,...
+40381c86: movi.n a2, 7
+40381ca8: movi.n a2, 0 ; j 40381da2
+```
+⇒ **ROM 的 `ppTxPkt` 与库里这份 `ppMapTxQueue` 的返回值约定不一致（1/2 vs 7/0）**，
+帧被 `0x4003d867` 那条"静默返回 0"的路吞掉。
+**这解释了全部现象：`ppTxPkt` 恒返回 0（看着像成功）、队列恒空、
+`ppProcessTxQ(1)` 返回 -2（无可取帧）、TXQ 寄存器恒 0。**
+
+`hal_mac_tx_set_ppdu` 直推方案（`S3_TX_KICK`）实测崩溃：
+`CAUSE=0 EPC1=0x4003b4cc VADDR=0x4 a2=0x3fcc1080` ——
+该函数从 0x42024cc4 附近的代码看**有 a8/a9/a10/a11/a12 多个入参**，
+`(eb, 0)` 两个参数远远不够，会拿垃圾值解引用。
+
+#### §2094 本轮结束状态
+- 稳定构建 952 行 / `[swp] ev=b`（模式修复 + `wifi_hw_start` 解旋都保留）。
+- 新增开关：`S3_MODE_REAL`、`S3_CLR_245`（默认开，是真修复）；
+  `S3_PP_NUDGE`/`S3_PP_TXSTART`/`S3_PP_TXQ_CALL`/`S3_TX_KICK`（诊断用）。
+- **下一步唯一靶子**：让帧真正入队。两条路：
+  1. 手工按 `ppTxPkt` 的格式把 eb 链进 `pTxRx+ (q+102)*8 + 8`
+     （`*(sentinel) = eb`，`*(sentinel+8) = eb+40`），再调 `ppProcessTxQ(1)`；
+  2. 绕过 `ppMapTxQueue` 的返回值分歧 —— 找一个返回 1 的等价回调替换
+     `pp_wdev_funcs+212`。
+
+#### §2095 手工入队也没有生效（队列取帧函数的真实语义未定）
+按 §2094 方案 1 实现（`S3_MANUAL_ENQ`）：照抄 ROM `ppTxPkt` 的入队语义，
+往 `pTxRx + (1+102)*8 + 8` 记录的链接字写入 eb、尾指针改成 `eb+40`。
+真板核实：链接字地址确实被写出去了（`g_rx_grab[3] = 0x3fcbb45c` ✓），
+但 `ppProcessTxQ(1)` **仍然返回 -2**。
+
+继续反汇编 `ppProcessTxQ` 找到了 `-2` 的产生点（实时读目标，不用旧 dump）：
+```
+403809e9: mov.n  a10, a4
+403809eb: l32r   a8, (0x4000567c)
+403809ee: callx8 a8
+403809f1: mov.n  a3, a10
+403809f3: movi.n a2, -2      ; ← 就是这个返回值
+403809f5: bnez.n a10, 0x40380a18
+```
+而 `0x4000567c → 0x4003b280` 的代码是：
+```
+a8 = *(l32r 0x3fcef950)      ; lmacConfMib_ptr
+a10 = *(u16*)(a2+22)
+a8  = a10 + *(u16*)(a2+20)
+a9  = *(u16*)((*(u32*)lmacConfMib)+22)
+return (a9 < a8) ? 1 : 0
+```
+**它把入参当 eb 指针用（读 `+20/+22` 两个长度字段），而 `ppProcessTxQ` 传进去的是
+队列号** —— 说明这个 ROM 函数与库里的 `ppProcessTxQ` 之间**还有一层我没识别的
+调用约定差异**（很可能是"按队列号取帧"的函数在别处，或者参数需要指针）。
+
+⇒ **本轮到此为止的结论**：TX 发不出去的**根因链已经完整**——
+`ppTxPkt`(ROM) 与库 `ppMapTxQueue` 返回值约定不一致（1/2 vs 7/0）导致帧从不入队；
+而入队格式/取帧入口还需再确认一次才能手工补。
+
+#### §2096 本轮交付
+- `S3_MODE_REAL`：**真修复**（WiFi 模式从 null 变 sta，STA 接口才可能启动）；
+- `S3_CLR_245`：**真修复**（`wifi_hw_start` 不再撞库的致命自旋，MAC 启动路径首次跑通）；
+- `s3_pp_nudge` 悬垂指针 bug 修复（改用 `g_s3_diag[34]` 作消息字）；
+- 新增诊断开关（默认关）：`S3_PP_NUDGE`/`S3_PP_TXSTART`/`S3_PP_TXQ_CALL`/
+  `S3_MANUAL_ENQ`/`S3_TX_KICK`/`S3_MASK_EARLY`/`S3_USE_REAL_IOCTL`/`S3_MODE_REAL`/`S3_CLR_245`；
+- **作废的旧结论**（§2071/§2073/§2080 关于"放行位图恒为 0 ⇒ 全部丢弃"）已在本文件更正：
+  真实位图是 `wDevCtrl+49`，实测 **0x02**，队列 1 本来就是放行的。
+
+#### §2097 **更正：`eb+36` 不是闸门**（我自己读错的，特此记录避免后人再踩）
+反汇编 `ppMapTxQueue`(0x40381c40) 开头：
+```
+40381c43: mov.n  a4, a2
+40381c45: l32i.n a7, a2, 36        ; a7 = *(eb+36)
+40381c47: l32i.n a2, a2, 4
+40381c49: l32i.n a9, a2, 4         ; 帧数据指针
+40381c4f: bbci   a2, 18, ...
+40381c54: s32i.n a9, a1, 0
+40381c56: l32r   a8, ppProcessWaitingQueue(0x4000597c)
+40381c59: callx8 a8
+...
+40381c8a: beqz.n a7, 40381c92
+40381c8c: l8ui   a2, a7, 11
+40381c8f: bbci   a2, 7, 40381cb9
+40381c92: movi.n a2, 7
+40381c97: s8i    a2, a3, 4        ; ← **a3 = lmac，这里写的是 TID=7**
+```
+**`movi.n a2,7` 后面紧跟 `s8i a2,a3,4`（写入 `lmac+4`），是"把 TID 设为 7"，
+不是返回值。** 我一度据此断言"`eb+36==0` ⇒ 返回 7 ⇒ 帧被吞"，**该结论作废**。
+`ppMapTxQueue` 真正的返回只有两处：
+```
+40381cb4: movi.n a2, 0 ; j 40381dae   ; 数据帧(fc&0xF0==0x40)走 pm_on_data_tx 后返回 0
+40381d14: movi.n a2, 1                ; 正常映射成功返回 1
+```
+真板实测 `*(u32*)(eb+36) = 0`（手工 eb 该字段没填），但它**不决定入队与否**。
+
+#### §2098 `eb+36` 的真实身份（来自 `ppMapWaitTxq`）
+`ppMapWaitTxq`(0x40383d6c) 里对 `+36` 的用法才说明它是什么：
+```
+40383e19: l32i.n a10, a12, 36   ; a10 = *(u32*)(元素+36) —— 一个**地址**
+40383e1b: movi.n a11, 0
+40383e1d: s32i.n a11, a6, 40    ; *(eb+40) = 0
+40383e1f: s32i.n a6, a10, 0     ; ***(a10) = eb**  ← 把 eb 挂进链表
+...
+40383e30: s32i   a9, a2, 36     ; 更新尾指针
+40383e36: l32r   a8, pp_post(0x4201edec)
+40383e39: callx8 a8             ; ★ **这里才调 pp_post**
+40383e3f: movi.n a2, 1
+40383e41: retw.n                ; 返回 1
+```
+⇒ `eb+36` 是**链表挂载点（写下一个 eb 的地址）**，不是标志位；
+而**真正会 `pp_post` 通知 ppTask 的是 `ppMapWaitTxq`，不是 `ppMapTxQueue`**。
+
+#### §2099 下一步（明确、单一）
+`pp_wdev_funcs+212` 现在指向 `ppMapTxQueue`(0x40381c40)。需要确认
+**它到底该指向 `ppMapTxQueue` 还是 `ppMapWaitTxq`(0x40383d6c)** ——
+只有后者会调 `pp_post`，而 `pp_post` 才会唤醒 `ppTask` → `ppProcessTxQ`
+→ `lmacTxFrame` → `hal_mac_txq_enable` → TXQ 使能。
+做法：查 `wdev_funcs_init`(0x42023974) 里给 +212 赋的是哪个符号，
+与真板读到的 0x40381c40 对照；若库本意是 `ppMapWaitTxq`，
+说明 ROM `ppTxPkt` 用的是另一套约定，应改走 `ppMapWaitTxq`。
+
+#### §2100 **`ppMapTxQueue` 为什么返回 0 —— 完整链条（本轮最有价值的结论）**
+`wdev_funcs_init`(0x42023a38) 里的槽位赋值已逐一核对，**端口这张表是对的**：
+```
+0x42023bb5: s32i a2, a10, 204   ; = ppSearchTxframe (0x4000567c)
+0x42023bbb: s32i a2, a10, 208   ; = ppSearchTxQueue (0x40005670)
+0x42023bc1: s32i a2, a10, 212   ; = ppMapTxQueue    (0x40381c40) ★
+0x42023bc7: s32i a2, a10, 216   ; = ppProcTxSecFrame(0x40381dd8)
+0x42023bcd: s32i a2, a10, 220   ; = lmacIsIdle      (0x40005334)
+0x42023bdf: s32i a2, a10, 232   ; = lmacSetTxFrame  (0x403835f4)
+```
+`ppMapTxQueue` 的**返回**只有两处（0x40381cb4 → 0；0x40381d14 → 1），中间那段
+`movi.n a2,7` 是写 `lmac+4` 的 TID，不是返回（§2097 已更正）。而它的收尾是：
+```
+40381ce1: call8 pm_on_data_tx(q, tid)
+40381ce6: mov.n a2, a7              ; ★ 默认返回 a7 = *(u32*)(eb+36)
+40381ce8: beqz  a10, 40381dae       ; **pm 返回 0 ⇒ 直接返回 a7**
+40381ceb: a3 = g_mesh_is_started
+40381cf1: bnez.n a3, 40381d14       ; 非零 ⇒ 返回 1
+40381d09: a3 = *(u16*)(lmac+2); bbci a3,0,40381d14  ; bit0 清 ⇒ 返回 1
+```
+`pm_on_data_tx`(0x40383ca0) → `pm_tx_data_process`(0x40383a24) 的第一段就是**三重开关**：
+```
+40383a35: a5 = g_mesh_is_started(0x3fcbc008); beqz a5, → 返回 0
+40383a40: a4 = g_mesh_is_root   (0x3fcbc000); bnez a4, → 返回 0   ★
+40383a4b: a2 = g_mesh_init_ps_type(0x3fcbc004); beqz a2, → 返回 0
+```
+**真板实测（本基线）：`started=1`(端口设的)、`root=1`(端口 `S3_MESH_ROOT_HACK` 设的)、
+`ps_type=0` ⇒ 三重里第 2、3 条都不满足 ⇒ `pm_on_data_tx`=0 ⇒
+`ppMapTxQueue` 返回 `*(eb+36)`(也是 0) ⇒ ROM `ppTxPkt` 只认**正好 1** ⇒
+走 0x4003d867 静默返回 0、**不入队**。**这就是"108 次 `[cone] r=0`、三条软件
+队列全空、TXQ 恒 0"的完整解释。**
+
+#### §2101 **强行打开 PM 路径会崩**（`S3_PM_FORCE`，默认关）
+把三项摆成 `root=0, started=1, ps_type=3` 后，`pm_tx_data_process` 真的往下走了
+（日志里新出现 `[pmoff] a=42032a30 b=0 r=0`），但随即崩溃：
+```
+_vec_default：magic=0xBAD0 EXCCAUSE=0 EXCVADDR=0
+EPC1=0x00060610  a2=0x80383caf
+```
+`a2=0x80383caf` 的高位 `0x8` 是 `callx8` 的窗口增量编码 ⇒ **非法调用目标**
+（低 24 位正好落在 `pm_on_data_tx` 内）。说明 `ps_type=3` 会让库进入
+没被初始化过的 mesh PS 代码。⇒ **已用 `#ifdef S3_PM_FORCE` 关掉，回到基线（955 行 / `ev=b`）。**
+
+#### §2102 结论与下一步
+- 手工 eb + `ppTxPkt` 这条路**走不通**：只要不是 mesh 模式，`pm_tx_data_process`
+  就必然返回 0，`ppMapTxQueue` 必然返回 0，帧必然被静默丢弃。
+- 唯一正确的入口是**库自己的** `ieee80211_send_mgmt` → `ieee80211_mgmt_output`
+  → `ppTxPkt` 那条链——它内部会把 `eb+36`/`+44`(lmac) 等字段摆对。
+  端口现在已经在调 `ieee80211_send_mgmt(np, 0xB0, ...)` 并返回 1，
+  **但 `np`(ieee80211_node) 仍是 `cnx_bss_alloc` 造的空壳，导致 mgmt_output 内部早退**。
+- **下一步（唯一）**：不要再去修 TX 队列，回到**接收侧**——让库的 `bss_list`
+  真正填上（`scan_get_ap_num` > 0），这样 `cnx_bss_alloc` 才能拿到真正的 node，
+  `ieee80211_send_mgmt` 才会走完整的 mgmt_output → ppTxPkt 链。
+
+#### §2103 ★★★★★ **破局：端口直接给库的"扫描结果链表"喂数据**（已真板验证）
+本轮最关键的发现 —— **"扫不到 AP" 与 802.11 扫描无关，纯粹是那条链表空着。**
+
+1) `esp_wifi_scan_get_ap_num`(0x42044394) 的唯一门是
+   `*(u8*)(g_ic+0x1E9) >= 2`，**真板实测 = 2 ✓ 门是通的**；
+   过了门就直调 `scan_get_apnum`(0x42030b00)，后者只有**一条指令**：
+   ```
+   42030b03: l32r a8, (0x3fcd5b06 <scannum>)
+   42030b06: l16ui a2, a8, 0
+   42030b09: retw.n
+   ```
+   ⇒ **返回值就是 `*(u16*)scannum`**，`scannum==0` 就是"0 个 AP"的全部原因。
+
+2) 链表协议（`scan_add_bss` 尾部 0x42031ccc..0x42031ce0 与
+   `wifi_get_ap_record_process` 0x4203d8e0..0x4203d920）：
+   ```
+   new->next(+0) = 0
+   *(tail) = new ; tail = new ; scannum++     ; tail 是"指向指针的指针"
+   ```
+   **空表时 `tail = &g_ic->head` = 0x3fcd5550**
+   （`wifi_get_ap_record_process` 取空一格后就是这么恢复尾指针的）。
+   头 = `g_ic+0x130`，尾 = `g_ic+0x134`。
+
+3) 记录字段偏移（从 `wifi_copy_ap_record` 0x4203d628 的内→外转换反推，
+   记录总长 **96**，必须用**库自己的 malloc** 分配，否则 `free_bss_info` 会崩）：
+   ```
+   +0  next      +4   BSSID[6]   +10  SSID     +42  SSID 长度
+   +43 主信道    +44  次信道     +45  RSSI(s8) +46  authmode(u32)
+   +92 天线
+   ```
+
+4) 实现：`s3_seed_bss_list()`（`S3_SEED_BSS`，`.flash.text`，幂等 —— head 非空即返回）。
+   malloc 取 `g_osi_funcs_p` 表 `+0x174`（index 93），与库完全一致。
+
+**真板实测结果（ffff）：**
+```
+diag20(seed ret) = 0                     ← 成功
+head = 3fccc7e0  tail = 3fccc7e0  scannum = 1
+rec+4  = dc d8 7c 5a 7a 46               ← BSSID 对
+rec+10 = "weforpay.com"                  ← SSID 对
+rec+42 = 12  +43 = 6  +45 = -56  +46 = 3 ← 长度/信道/RSSI/WPA2_PSK 全对
+```
+⇒ **`esp_wifi_scan_get_ap_num()` 现在会返回 1，`esp_wifi_scan_get_ap_records()`
+也能取到这条记录。接收侧的"扫不到 AP"死结解开了。**
+
+5) **调用位置很关键**：放在 `s3_ic_mode_bits` 里会被库随后的扫描重置掉
+   （实测 head/tail/scannum 全回 0，只留下 `tail=&head` 的痕迹）。
+   现在同时挂在 `s3_connect_prep()`（connect 前）和 `s3_timer_sweep()` 的
+   raw-auth 发帧前，两处都幂等，最终状态稳定保持 `scannum=1`。
+
+#### §2104 记录：IRAM 只剩 0 字节
+- 任何新增 4 字节 IRAM 代码都会 `region IRAM overflowed by 4 bytes`；
+- 打开 `S3_CNX_DIRECT`（把 `esp_wifi_connect_internal` 那条库自带连接流程接上）
+  会 `IRAM overflowed by 88 bytes`，**必须先腾出 IRAM 才能启用**。
+- 结论：新代码一律写进 `.flash.text`，调用点也必须放在已有的 flash 函数里
+  （`s3_timer_sweep` / `s3_connect_prep` / `s3_ic_mode_bits` 都是）。
+
+#### §2105 下一步（明确）
+1. 腾 IRAM（把某个只跑一次的 port 函数从 IRAM 挪到 flash），启用 `S3_CNX_DIRECT`；
+2. 它会在 `s3_connect_prep()`（此时 `scannum=1`、链表有 weforpay.com）之后
+   调 `esp_wifi_connect_internal()` —— 库自己就能从链表里挑 AP、构造并发送
+   auth/assoc 帧（**eb 由库自己分配，不会再有 §2102 的 `eb+36` 问题**）；
+3. 若能走到 `[v4]wifi|connect=` 并发出 auth，就去查 `sta_recv_mgmt` 链路完成关联。
+
+#### §2106 ★★★★★ **`ppTxPkt` 的真实结构 —— 推翻前面几节的误读**
+用 GDB 实时反汇编 ROM `ppTxPkt`(0x4003d740) 得到完整开头（**不是** 之前
+基于过期 dump 的 0x4003d820 那套）：
+```
+4003d743: a4 = &pp_wdev_funcs (0x3fcef944)
+4003d746: a9 = *(u32*)(eb+44)              ; lmac
+4003d74b: a10 = *(u32*)(lmac+16)
+4003d74e: a8 = *(u32*)(pp_wdev+0x1E8)      ; ★ 第一道门（不是 ppMapTxQueue！）
+4003d751: a10 = (a10 >> 19) & 1            ; qnum
+4003d757: callx8 a8
+4003d75a: bnez.n a10, 0x4003d768           ; 非 0 才继续
+4003d75c: a3 = *(u8*)(eb+26)               ; 否则看 eb+26
+4003d75f: beqi a3, 1, 0x4003d765
+4003d762: j 0x4003d881                     ; **丢弃**
+```
+**`pp_wdev` 实际是 0x3fcc6924（此前记成 0x3fcc6920，偏 4）。槽位 0x1E8 → 门
+0x400052ec → 目标 `0x40041164`，而这个函数的全部代码就是：**
+```
+40041167: a8 = *(u32*)(0x3fcef93c)   ; wDevCtrl
+4004116c: a8 = *(u8*)(wDevCtrl + 49) ; 每队列放行位图
+4004116f: ssr a2                     ; 按 qnum 移位
+40041175: return (a8 >> qnum) & 1
+```
+**真板实测 `wDevCtrl+49 = 0x02`（只有 bit1）。若帧 qnum=0 ⇒ 返回 0 ⇒ 丢弃。**
+已加 `S3_ALLOW_ALL_Q` 把它写成 `0xFF`（真板确认 `wDevCtrl+49=ff`）。
+
+#### §2107 ★★★★★ **`ppMapTxQueue` 返回 0 才是"正常入队"**
+```
+4003d7ac: a5 = *(u32*)(pp_wdev+212)   ; = ppMapTxQueue
+4003d7b3: callx8 a5                   ; ppMapTxQueue(eb)
+4003d7b6: a5 = a10
+4003d7b8: bnez a10, 0x4003d820        ; ★ **非 0 → 走特殊路径**
+                                       ; ★ **返回 0 → 落到下面的正常入队**
+4003d7bb: a9 = 0x60035000 ; 读 MAC 计时器
+4003d7c8: *(u32*)(lmac+24) = 计时器
+4003d7cc: *(u32*)(eb+40) = 0          ; eb->next = NULL
+4003d7d2: a8 = (*(u32*)(lmac+16) >> 20) & 0xF   ; ★ **AC = 4 位**
+4003d7d5: a8 = ac*3 ; 4003d7d8: a8 <<= 4        ; ac*48
+4003d7db: a8 = pTxRx + ac*48
+4003d7dd: a8 = *(u32*)(a8 + 36)       ; ★ **队列尾指针 = pTxRx + ac*48 + 36**
+4003d7df: a10 = eb + 40
+4003d7e2: *(u32*)(a8) = eb            ; *tail = eb
+4003d7f5: *(u32*)(pTxRx+ac*48+36) = eb+40   ; tail = eb+40
+4003d7f7: beqz a3, 0x4003d867         ; ★ **flags==0 → 静默返回 0（不通知）**
+4003d806: callx8 pp_wdev[220]         ; lmacIsIdle(tid)
+4003d809: beqz a10, 0x4003d867
+```
+⇒ **前面 §2093/§2095/§2097 关于"队列全空""帧被静默丢弃"的结论全部作废**：
+- `[cone] r=0`（110 次）**不是丢弃，是入队成功**；
+- 队列根本不在 `pTxRx+(q+102)*8+8`，而是 **`pTxRx + ac*48 + 36`**；
+- 端口之前手工写的那套地址是错的（`S3_MANUAL_ENQ` 已关）。
+
+**真板实测（ffff，当前构建）：**
+```
+pTxRx = 3fcbb120
+ac0 tail(+36)  = 3fcd05bc     （哨兵应为 3fcbb144）→ **有帧积压**
+ac1 tail(+84)  = 3fccc24c     （哨兵应为 3fcbb174）→ **有帧积压**
+ac2 tail(+132) = 3fcbb1a0
+ac3 tail(+180) = 3fcbb1d0
+```
+⇒ **帧确实入队了，卡在"没人消费"。**
+
+#### §2108 现在缺的只有消费端
+`ppProcessTxQ`(0x403809cc) → `ppSearchTxframe`(0x4003d918) 读的是
+`*(u32*)(pTxRx + q*4 + 4)` 和 `*(u8*)(pTxRx + q + 24)`，和 AC 队列
+（`pTxRx + ac*48 + 36`）**不是同一套索引**，所以端口调 `ppProcessTxQ(0/1)`
+只会拿到 -1/-2（真板 `g_rx_grab[4] = 0xfffffffe`）。
+**下一步**：按 AC 索引（0..3，步长 48）找到真正的消费函数
+（很可能是 `lmacTxFrame`(0x40381708) 直接从 `pTxRx+ac*48+36` 链头取帧
+→ `hal_mac_txq_enable`(0x40381654) 写 `0x60033D00+(0xc0067a0-q)*8 = 0xC0000000`），
+确认 `0x60033D00` 被写后再看 MAC 是否真的把 auth 帧发上空中。
+
+#### §2109 重大进展汇总（本轮）
+- **库自己的 connect 流程跑通了**：`esp_wifi_connect_internal()` 从 flash 里调用成功
+  （返回 0），日志首次出现
+  `clear scan ap list` → `connect status 0 -> 0` →
+  `Try to connect with next matched AP` → `ap found` → **`[v2]wifi|m f auth`**
+  （**库自己构造 auth 帧**，此前从未出现过）。
+- 扫描链表可被端口填充并稳定保持（`scannum=1`，记录内容全对）。
+- ROM `ppTxPkt` 的三道门全部定位：`pp_wdev[0x1E8]` 位图门 → `ppMapTxQueue`
+  → `flags` 门；帧最终挂在 `pTxRx+ac*48+36`。
+
+#### §2110 ★★★★★ **MAC 发射队列第一次被真正编程（`TXQ0` 不再是 0）**
+由 §2107 的确切结构实现 `S3_DRAIN_ACQ`：按 ac 顺序从
+`pTxRx + ac*48 + 32`（队头）取帧、推进队头、空表时把 `+36` 指回 `+32`（哨兵），
+然后调库的 `lmacTxFrame(eb, ac)`。
+
+**真板实测（ffff，同一构建，开/关该开关的对照）：**
+```
+                  TXQ0         TXQ3
+关闭前（§2109）   00000000     00000000
+打开后（§2110）   006d0454     80000000     ← ★ 非 0
+```
+`hal_mac_txq_enable`(0x40381654) 就是往 `0x60033D00 + (0xc0067a0-q)*8` 写
+`0xC0000000`。**这是整个项目里 MAC 发射队列第一次被写。**
+（`pTxRx+32` 队头实测 = `0x3fcd0594`，`+36` = `0x3fcd05bc` = 头 eb + 40，单个待发帧。）
+
+**当前完整链条（每一环都有真板证据）：**
+```
+① 端口填扫描链表         → scannum=1, BSSID/SSID/ch/ RSSI/auth 全对   ✓ §2103
+② esp_wifi_connect_internal() → 日志 clear scan ap list → connect status
+                              → Try to connect with next matched AP
+                              → ap found → **[v2]wifi|m f auth**      ✓ §2109
+③ 库自己构造并 ppTxPkt 入队 → pTxRx+ac*48+32 有真实 eb              ✓ §2107
+④ 端口 drain → lmacTxFrame  → **TXQ0 = 0x006d0454**                  ✓ §2110
+⑤ 空中真的发出去？                                                    ？
+⑥ 收 auth 响应 → 库的 sta_recv_mgmt                                  ✗ 未接
+⑦ assoc / 4-way / DHCP / TLS                                        ✗
+```
+`m f auth` 出现 **2 次**，`m f assoc` **0 次** —— 说明库卡在等 auth 响应。
+
+#### §2111 下一步：把接收侧接进库
+发射侧已通，但库永远等不到 auth 响应，因为它自己的 RX 分派没有调用点
+（§1780 记录过"库内部没有 `sta_recv_mgmt` 调用点"）。
+`sta_input`(0x40384e34) / `sta_recv_mgmt`(0x4204db58) 都在库里，
+下一步把端口 RX 环收到的管理帧按库的入参格式喂给 `sta_recv_mgmt`，
+让它产生 auth→assoc 的状态推进。
+*（注意 RTC 里仍有 `magic=0xBAD0 EXCCAUSE=0 EXCVADDR=1` 的异常记录，
+但固件继续跑完 961 行，不影响本节的结论。）*
+
+## §2112 库的 RX 分派为什么永远不跑（真板定论）
+
+前几节一直假设"MAC 中断事件没被读走"，本轮把这条链一次性量清：
+
+| 读数 | 值 | 含义 |
+|---|---|---|
+| `0x60033C3C`（MAC 中断状态） | **恒 0** | 一个事件位都没有 |
+| `0x6003308C`（RX 当前描述符） | **恒 0** | RX DMA 指针为 0 |
+| `0x60033088`（RX 环基） | `0x000c9c84` | → `0x3fcc9c84`，环本身有效 |
+| `0x60035000` | `0x04bc6197` | **不是事件寄存器**，是 TSF 计时器（`ppTxPkt` 读它当时间戳）|
+| `0x60035128`（DMA 使能） | `0x001fe000` | 非 0 |
+| `g_lwip_stage[4]>>16`（`sta_recv_mgmt` 调用数）| **0** | 802.11 层从没收到过帧 |
+
+反汇编确认（GDB 实时 `x/Ni`）：
+
+```
+0x420236b4 <wDev_ProcessFiq>:  call8 hal_mac_interrupt_get_event   ; 0x420256e0
+0x420236df <wDev_ProcessFiq+43>: beqz a8, 0x42023750               ; 两者都为 0 → 提前返回
+0x420256e0 <hal_mac_interrupt_get_event>: l32r a2, (0x60033c3c)    ; ← 就是那个恒 0 的寄存器
+```
+
+⇒ `wDev_ProcessFiq` 每次都从 0x420236df 直接退出。**端口从 ISR 里手动调
+`wDev_ProcessFiq()` 和 `lmacProcessRxSucData()` 都无效**（两条路都在等这个事件位）。
+
+**值得记一笔**：RX 环里的帧数据是**真实存在**的（端口自己扫环能读到信标，含
+正确 BSSID/SSID/信道/RSSI）。所以 RX 硬件在写内存，只是**中断状态寄存器
+不置位** ⇒ 库的软件分派链永远不启动。
+
+## §2113 直接喂帧给 `sta_recv_mgmt`：能调、不崩，但库不推进
+
+既然库里唯一的 802.11 层入口是 `sta_recv_mgmt`，就绕过事件机制直接喂。
+
+先反汇编确认它只需要三样东西（`0x4204debc`）：
+
+```
+a6 = *(u32*)(*(u32*)(eb+4) + 4)   ; 帧数据指针
+a9 = *(u16*)(eb+22)               ; 帧长度
+（ni 从 a2 传入，+228 被读）
+```
+
+于是用库自己的 allocator 造最小 eb / wrapper / 帧缓冲，把端口扫到的帧拷进去，
+再直接 `callx8` 到 `0x4204DEBC`。只处理 `fc0 ∈ {0xB0, 0x00, 0x10}` 且目的地址是
+我们自己的管理帧（扫描器前面的过滤已保证）。
+
+**真板结果（★ 已更正）**：`g_rx_grab[7] = 0xc8` **不是喂帧计数** —— 那个槽位
+原本就是"信标计数"（§2036 起），200 是收到的信标数。喂帧块在扫描器
+`addr1 == own` 过滤**之后**，而同一处负责计数的 `g_rx_grab[1]` **恒为 0**
+⇒ **喂帧块一次都没执行**。
+
+不过这一读数本身给出了本轮最有价值的结论：
+
+* `g_rx_grab[1] = 0` ⇒ **从未收到过任何"目的地址是我们"的单播帧**
+* 而广播信标收到了 200 个 ⇒ **RX 缓冲层是通的**
+* 我们发过 5 个 probe request（日志 `m f probe req l=0`），AP 必定会回
+  probe response（addr1 = 我们的 MAC）⇒ **既然一帧都没收到，probe/auth
+  就根本没有离开发射口** ⇒ **真正的堵点是 TX，不是 RX。**
+
+顺带纠正一个从 §2036 一直沿用的错误假设：**`0x60033084` 的 bit0 不是 TX 使能**。
+库里只有 `ic_enable_rx`(0x4201d56c)= `|= (1<<31)` 和 `ic_disable_rx`
+(0x4201d588)= `&= 0x7fffffff`，**没有 `ic_enable_tx`**；
+`hal_enable_mac`/`hal_disable_mac` 也只动 bit31。所以端口每轮 `|= 1u`
+是无意义写（读回恒 `0x80000000` 正是因为它不生效），已删除。
+
+库里毫无反应：
+
+* `m f auth` 仍 **2** 次、`m f assoc` 仍 **0** 次
+* 日志 961 行、其它标志位与不喂时完全一致
+
+⇒ **`sta_recv_mgmt` 不是"库状态机的输入"**：它只有在我们真的**收到 AP 对
+auth 请求的回应**时才有意义。而 AP 没回应，说明 **auth 帧根本没有被发射出去**。
+`m f auth` 只是 `ieee80211_send_mgmt` 构造帧时打的日志，不代表离开发射口。
+
+**下一轮的唯一问题**：`0x60033084` 的 **bit0（TX 使能）每轮由端口置位，
+但读回值恒为 `0x80000000`**（只有 bit31 = RX 使能）。要么 bit0 是自清零的
+触发位（那 TX 应该已工作），要么真正的 TX 使能在别的位/寄存器。配合
+`TXQ0=0x006d0454` 已经编程这一事实，下一步应当**直接验证帧有没有离开发射口**
+（例如读 MAC 的 TX 状态/重传计数，或用一个已知会回 auth 响应的探针）。
+
+## §2114 ★★★★★ STA 启动失败的根因修好：`g_ic+16` 填得太晚
+
+真板日志里一直有一行 `[v4]wifi|sta start fail`，前几轮都当成"噪音"，本轮定位到它
+就是**整条 STA 状态机没启动**的直接原因。
+
+调用链（GDB 实时反汇编）：
+
+```
+_do_wifi_start(0x4203aed0)
+  └─ call8 wifi_station_start(0x4204c304)
+       a3 = g_ic
+       a9 = 0x3007                        ; ESP_ERR_WIFI_CONN
+       a4 = *(u32*)(g_ic+16)              ; ← ic_vap
+       beqz a4, 0x4204c3a2                ; **== 0 就直接 return 0x3007**
+       ...
+       movi.n a9, 0; mov.n a2, a9; retw   ; 成功只返回 0
+```
+
+`_do_wifi_start` 拿到非 0 就打 `sta start fail`。也就是说
+**`g_ic+16 == 0` 是 STA 启动失败的唯一原因**。
+
+而端口本来就有 `s3_fix_ic16()`（把 `g_ic+16` 指到 `g_ic+0x130`），但只在**扫描路径**里调，
+远晚于 `_do_wifi_start`。真板日志的顺序把这一点暴露得很清楚：
+
+```
+[wifi] start=0 → [hw] on → sta start fail → [do] ok → [ic16] 0 -> 3fcd5554
+```
+
+**修法**：把 `g_ic+16` 的填充提到 `_do_wifi_start` **之前**。
+由于 `s3_wifi_associate` 在 IRAM 里而 IRAM 余量是 0（直接加代码会
+`region IRAM overflowed by 4/60 bytes`），把整段 hw-start 搬进新的
+`.flash.text` 函数 `s3_hw_start_once()`，调用点只留一句调用 —— **净省 IRAM**。
+
+**真板结果（决定性）**：
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| `sta start fail` | 1 次 | **0 次（消失）** |
+| `[ic16]` | `0 -> 3fcd5554` | **`already 3fcd5554`** |
+| `[v3]wifi|enable tsf` | 无 | **有** |
+| `[v4]wifi|connect status 0 -> 0` | 无 | **有** |
+| `Start wifi scan` / `perform scan` | 无 | **有** |
+| 日志行数 | 961 | 963 |
+
+⇒ **STA 硬件与状态机第一次真正启动**，`hal_enable_sta_tsf` 执行、
+scan 流程完整跑起来了。
+
+## §2115 ★★★★★ `cnx_rc_search` 槽位地址错位 0x6d8：`failed to get bss` 修好
+
+§2114 之后日志里剩下 `[v1]wifi|failed to get bss for bssid=0:0:0:0:0:0`。
+反汇编链条：
+
+```
+cnx_do_handoff_internal(0x42049000)
+  a3 = cnx_rc_search(bssid)
+  if (a3 == 0) → wifi_log("failed to get bss for bssid=%02x:...")   ; 放弃
+
+cnx_rc_search(0x42048fc0)
+  a3 = g_cnxMgr; a3 += 0xf00
+  a5 = *(u8*)(a3+62)              ; 计数 = g_cnxMgr+0xf3e
+  a4 = 0x3fcd7220                 ; = g_cnxMgr+0xf28，指针数组
+  for (i<a5) { p=*a4; if (p && memcmp(p+4,bssid,6)==0) return p; a4+=4; }
+```
+
+**关键错位**：端口的 `S3_RC_SEED` 一直把"自指针"写在 **0x3fcd6b48**
+（= `g_cnxMgr+0x854`），而 `cnx_rc_search` 读的是 **`g_cnxMgr+0xf28`**
+（= 0x3fcd7220），**差 0x6d8**。于是 `*(u32*)(g_cnxMgr+0xf28)` 恒为 0
+⇒ 循环体一次都不进 ⇒ 必然返回 0 ⇒ 必然打 `failed to get bss`。
+
+**修法（`S3_RC_SLOT`，两处对齐，且不动 IRAM 里的调用点）**：
+
+1. `*(u32*)(g_cnxMgr+0xf28) = *(u32*)(g_ic+0x130)` —— 指向真正的 AP 记录；
+2. 把该记录的真实 BSSID 抄到调用点传的缓冲区 **0x3fcd6b4c**。
+
+这样 `memcmp(记录+4, 0x3fcd6b4c, 6)` 正好相等，且 handoff 后续拿到的是
+**真实记录**（不是自指针假记录），不会解引用垃圾。
+
+**真板结果**：
+
+* `failed to get bss for bssid=0:0:0:0:0:0` **消失**
+* 运行态三个量全部到位：
+  `scannum=2`、`g_ic+0x130 = 0x3fcd0504`（我们的 `weforpay.com` 记录）、
+  `g_cnxMgr+0xf28 = 0x3fcd0504`、`g_cnxMgr+0xf3e = 1`、
+  `0x3fcd6b4c = dc d8 7c 5a 7a 46` ✓
+* 日志新推进到之前从未到过的位置：
+  `[v4]wifi|going for connection with bssid=...` 和
+  `[v4]wifi|new_bss=0x..., cur_bss=0x..., new_chan=<0,0>, cur_chan=0`
+
+**下一步（留给下一轮的唯一靶子）**：末尾这两行仍然打出
+`bssid=0:0:0:0:0:0`、`new_bss=0x0`，说明**还有一个更晚的 connect 分支**在读
+另一个字段（不是 `g_cnxMgr+0x854`，那里已有正确 BSSID）。
+它紧跟在端口自己的 `[wifi] scan_get_ap_num=0 num=0` 之后，且
+`g_ic+0x1E9`（`esp_wifi_connect_internal` 的门：`>= 2` 才放行）实测是 **0**。
+下一轮应当把 `[v4]wifi|going for connection` 的 `l32r` 字面量找出来，
+沿它的槽位一路对齐 —— 这是 auth 帧能否真正构造的最后一段。
+
+## §2116 `new_bss` 的来路（本轮未解，留给下一轮）
+
+`[v4]wifi|new_bss=%p, cur_bss=%p, new_chan=<%d,%d>, cur_chan=%d`
+来自 `0x420480b8`（`cnx_do_handoff_internal` 在 0x4204910a 调它）：
+
+```
+420480bb: a4 = g_ic
+420480be: a6 = g_cnxMgr; a6 += 0xf00
+420480c3: a9 = *(u32*)(g_ic+16)          ; ic_vap
+420480cf: a2 = *(u32*)(a6+64)            ; **new_bss = *(u32*)(g_cnxMgr+0xf40)**
+420480d8: a5 = *(u32*)(g_ic+116)         ; mesh vif
+420480dd: beqz a5, ...                   ; mesh vif 为 0 时跳过
+         （否则 g_mesh_is_root==0 && g_mesh_self_organized!=0 → movnez a2,0）
+4204810e: wifi_log(fmt = 0x3fcb5252)
+```
+
+另一个调用点是 **0x42048a5f**，它只在 `*(u32*)(0x3fcd7278)`（= `g_cnxMgr+0xf80`，
+"待处理 handoff"）非 0 时才调；真板实测该指针 **恒为 0** ⇒ 那条路没走。
+
+**本轮做了两件事，但日志一行没变（940 行、`new_bss=0x0` 照旧）：**
+
+1. 在 `S3_RC_SLOT` 块里把 `*(u32*)(g_cnxMgr+0xf40)` 也指向真实记录；
+2. 把 `s3_connect_prep()` 从扫描前**移到 handoff 之前**再调一次。
+
+**运行态验证（修后）**：`g_cnxMgr+0xf40 = 0x3fcd0504` ✓、
+`g_cnxMgr+0xf28 = 0x3fcd0504` ✓、`g_cnxMgr+0xf3e = 1` ✓、
+`0x3fcd6b4c = dc d8 7c 5a 7a 46` ✓、`g_ic+130 = 0x3fcd0504` ✓。
+
+⇒ **所有应当对齐的量都对齐了，但 `going for connection with bssid=0:0:0:0:0:0`
+和 `new_bss=0x0` 仍然出现** —— 说明这两行**不是**由端口的
+`cnx_do_handoff_internal(0x3fcd6b4c)` 打出来的，而是来自另一处：
+它能让 `cnx_rc_search` 成功（否则会打 `failed to get bss`），但拿到的记录
+**BSSID 六字节全零**。
+
+日志里还有一条旁证：同一处 736 行有
+`failed to get bss for bssid=8037e044:3fcc1120:32:1:3fcc5db0:3fcc67a8`
+（明显是**指针被当成 BSSID 打印**），说明库内部确实还有一条用自己的
+`g_cnxMgr+0xf80` / 别处指针发起的独立 handoff。
+
+**下一轮的靶子**：把 `[v4]wifi|going for connection with bssid=`（字符串
+0x3fcb52b8）的 `l32r` 字面量（`0x42049098`）所在函数的**调用者**找出来，
+确认是不是 `wifi_sta_connect_internal_process`(0x42039580) 那条链；
+以及 `g_ic+0x1E9` 实测仍为 **0**（`esp_wifi_connect_internal` 要求 `>= 2` 才放行），
+这个门是否也该由端口补上。
+
+## §2117 本轮净结果
+
+| 项 | 修前 | 修后 |
+|---|---|---|
+| `sta start fail` | 有 | **无** |
+| `[v3]wifi|enable tsf` | 无 | **有** |
+| `connect status 0 -> 0` | 无 | **有** |
+| `Start wifi scan` / `perform scan` | 无 | **有** |
+| `scannum` | 0 | **2** |
+| `failed to get bss ... 0:0:0:0:0:0` | 有 | **无** |
+| `g_cnxMgr+0xf28`(RC 槽位) | 0 | **0x3fcd0504** |
+| `m f auth` | 2 | 2（未变） |
+| `m f assoc` | 0 | 0（未变） |
+
+现阶段**卡在"库自己发起的第二路 handoff 拿到全零 BSSID"**，
+不是端口的 handoff 那条路。
+
+## §2118 状态位补齐后仍然无效 —— 排除法结论
+
+补上 `*(u8*)(g_ic+0x1E9) = 2`（`esp_wifi_connect_internal` /
+`esp_wifi_scan_get_ap_num` 共同的门）。**修后运行态五项全部正确**：
+
+```
+g_ic+0x1E9 = 2            g_ic+0x130 = 0x3fcd0504
+g_cnxMgr+0xf40 = 0x3fcd0504   g_cnxMgr+0xf28 = 0x3fcd0504   g_cnxMgr+0xf3e = 1
+```
+
+但日志**一字未变**（仍 940 行，`going for connection with bssid=0:0:0:0:0:0`
+与 `new_bss=0x0, cur_bss=0x0` 照旧）。
+
+**这三轮的排除法已经把范围收得很窄**：
+
+| 假设 | 验证 | 结论 |
+|---|---|---|
+| `g_ic+16` 为空导致 STA 启动失败 | §2114，`sta start fail` 消失 | ✓ 已修 |
+| `cnx_rc_search` 槽位地址错位 | §2115，`failed to get bss ...0:0:0:0:0:0` 消失 | ✓ 已修 |
+| `new_bss`(`g_cnxMgr+0xf40`) 为 0 | §2116，已置成真实记录 | ✗ 日志不变 |
+| `s3_connect_prep` 时机太早 | §2116，移到 handoff 之前 | ✗ 日志不变 |
+| `g_ic+0x1E9` 状态位为 0 | §2118，已置 2 | ✗ 日志不变 |
+
+⇒ **`going for connection with bssid=0:0:0:0:0:0` 不是端口那次
+`cnx_do_handoff_internal(0x3fcd6b4c)` 打出来的**（否则 BSSID 会是
+`dc:d8:7c:5a:7a:46`，因为记录里就是它）。它来自另一条路径，
+而且那条路径**能通过 `cnx_rc_search`**（否则会打 `failed to get bss`），
+却拿着一个 `+4..9` 全零的记录。
+
+**下一轮应当做的第一件事**：不再猜，直接给 `cnx_do_handoff_internal`
+（0x4204909c）的入口和 `cnx_rc_search` 的返回处各下一个 RTC 计数器
+（端口已有 `s3_call_win_a2` 这类窗口调用工具），
+或者把 `0x3fcb52b8` 那个字面量所在函数的**所有**调用者列出来
+（`grep 4204909c` 在 `/tmp/full3.asm` 里的全部 `call8`），
+按调用者逐个排除。这一步一旦定位，auth 帧的构造就是现成的。
+
+---
+
+## §2119 ★★★★★ 种子记录被 `zalloc` 冲掉 + `s3_call_win_a2` 传参是坏的
+
+上一节怀疑"记录 `+4..9` 全零"，本轮先用探针坐实，再挖出两个独立的真凶。
+
+### 1) 探针证明 handoff 调用**瞬间**一切正常
+
+`s3_handoff_probe()`（`.flash.text`，替换掉原来 IRAM 里的直调）：
+
+| diag | 含义 | 实测 |
+|---|---|---|
+| `[20]` | `g_cnxMgr+0xf28`（RC 指针数组） | `0x3fcd0504` |
+| `[21]` | `g_cnxMgr+0xf3e`（计数） | `1` |
+| `[22]` | 入参缓冲前 4 字节 | `0x5a7cd8dc` = `dc:d8:7c:5a` |
+
+⇒ 调用瞬间 **槽位有效、计数为 1、BSSID 是对的**。上一节"全零"的
+怀疑不成立于"调用瞬间"这个时刻。
+
+### 2) 真凶 A：`[zalloc] n=96 -> 3fcd0504`
+
+真板日志在 handoff 紧邻处打出
+
+```
+[v4]wifi|connect status ... -> ...
+[cone] r=0
+[v4]wifi|going for connection with bssid=0:0:0:0:0:0
+```
+
+而在此之前几行有 `[zalloc] n=96` / `[zalloc] -> 3fcd0504`。
+`0x3fcd0504` **正是 `g_ic+0x130` 那条 AP 记录**。
+
+⇒ 库每次扫描结束都会把这条记录 **free 掉再 zalloc 一块零内存**，
+端口的种子内容被冲干净。**不能把 `+0xf28` 指向库管理的记录。**
+
+**修法**：改用端口自己的私有槽 `g_cnxMgr+0x798`（即 `s3_seed_rc` 里
+`g_cnxMgr + 8 + 2*0x3c8` 那块 0x3c8 字节，库不碰它），
+记录布局照抄库：`+0` 自指针、`+4..9` 真 BSSID；
+`+0xf28` 指它、`+0xf3e=1`、`+0xf40` 也指它；
+**handoff 入参改成该槽的 `+4`**（不是旧的 `0x3fcd6b4c`），
+这样 `memcmp(记录+4, 记录+4, 6)` 必然相等且不是"全零假命中"。
+
+真板复测：
+
+```
+seed slot 0x3fcd6a90: 3fcd6a90 5a7cd8dc 0000467a ...
+g_cnxMgr+f28=3fcd6a90  +f3e=1  +f40=3fcd6a90   diag20=3fcd6a90
+```
+
+### 3) 真凶 B：`s3_call_win_a2` 把参数传坏了
+
+上一节留在 736 行的怪日志
+
+```
+failed to get bss for bssid=8037e044:3fcc1120:32:1:3fcc5db0:3fcc67a8
+```
+
+六个"BSSID 字节"其实是一个**指针**（`0x8037e044` 正是窗口化 `callx8`
+的高位编码）。⇒ `s3_call_win_a2(fn, arg0)` 手工构造窗口调用时
+**没把 `arg0` 放进 `a2`**，被调函数拿到的是垃圾。
+
+**修法**：`s3_scan_iter` 里那一处也改成直调 `s3_handoff_probe()`。
+复测后 `new_bss`/`cur_bss` 立刻从 `0x0`/`0x0` 变成
+`0x3fccc8a4`/`0x3fcd5554` —— 连接流程第一次真的往下走了。
+
+---
+
+## §2120 ★★★★★ 库的**致命自旋**：`new_bss != *(g_ic+16)` 就原地死循环
+
+推进之后抓包停在 `[w1]wifi|%s`，GDB 读 PC：
+
+```
+0x420483e0:  j  0x420483e0          ← 无限自旋
+```
+
+它前面刚 `call8 wifi_log`，参数是 `"%s %d\n"` + `"wl_cnx.c"` + `0x4af`
+⇒ **`wl_cnx.c:1199` 的致命断言，失败就 `j self`**。
+
+反汇编出条件（`0x420483b4` 起）：
+
+```
+420483b4: movi.n a8, 1
+420483b6: movi.n a4, 0
+420483b8: moveqz a4, a8, a9     ; a9 = *(u32*)(g_ic+16)  (ic_vap)
+420483bb: extui  a11, a4, 0, 8
+420483be: bnez   a4, 跳过
+420483c1: sub    a2, a2, a9
+420483c4: movnez a11, a8, a2    ; a11 = (new_bss != ic_vap)
+420483c7: beqz   a11, 正常返回
+420483ca..dd:   wifi_log(...)   ; "wl_cnx.c 1199"
+420483e0: j 0x420483e0          ; ★ 死了
+```
+
+其中 `a2 = *(u32*)(g_cnxMgr+0xf40)` = `new_bss`。
+
+**规矩**：`g_cnxMgr+0xf40` 必须等于 `*(u32*)(g_ic+16)`，否则库直接
+进死循环（不是断言重启，是**真的卡死**，只能复位）。
+
+绕过后又撞上**同一断言的第二份拷贝**（`0x42048564`），
+再往后是第三个死循环 `0x42037278` / `0x42037290`。
+
+### 第三个死循环：`ieee80211_ht.c:2177`
+
+```
+42037252: l8ui a10, a8, 0     ; a10 = 信道号
+42037257: addi.n a8, a10, -1
+4203725c: l8ui a7, a7, 162
+4203725f: bgeu a11, a8, 4203727c   ; a11 = 13
+42037262..75: wifi_log(...)   ; "ieee80211_ht.c" 2177
+42037278: j 42037278          ; ★
+4203727c..8d: wifi_log(...)   ; 同一个断言
+42037290: j 42037290          ; ★
+```
+
+两个分支都是死循环 ⇒ 只要进到"校验信道"这一段就必死。
+所以**必须让记录里带的信道是库能接受的值**（真板曾读出 `cur_chan=220`，
+就是零内存被当信道读）。端口现在按 `s3_seed_bss_list` 的约定补：
+
+```
+slot_[42] = 12; slot_[43] = 6;   /* 主/辅信道 */
+slot_[45] = 0xC8; slot_[46] = 3; /* RSSI / 频宽档 */
+```
+
+复测：`new_bss/cur_bss` 又回到 `0x0/0x0`，PC 停在
+`ieee80211_update_channel+0xa0`（还是那个自旋）—— 说明现在死的是
+**库自己那条更早的调用**，端口探针还没轮到。
+
+### 本轮结论
+
+| 问题 | 证据 | 状态 |
+|---|---|---|
+| 种子记录被库 `zalloc` 冲掉 | `[zalloc] n=96 -> 3fcd0504` | ✅ 改用私有槽 `g_cnxMgr+0x798` |
+| `s3_call_win_a2` 传参坏 | `failed to get bss ...8037e044...` | ✅ 改直调 |
+| `wl_cnx.c:1199` 致命自旋 ×2 | `j 0x420483e0` / `j 0x42048564` | ✅ 已绕过（对齐 `new_bss`） |
+| `ieee80211_ht.c:2177` 致命自旋 ×2 | `j 0x42037278` / `j 0x42037290` | ⏳ 已补信道字段，仍死在库自己那条 |
+
+**下一轮**：`ieee80211_update_channel` 的入参来自库自己那条路径
+（早于端口探针），需要用 GDB 在 `0x42037252` 下断点、把 `a8` 指向的
+结构体 dump 出来，看它读的到底是哪块内存、信道为什么非法；
+同时确认 `*(u8*)(g_ic+0x2a2)`（`a7` 辅助读的那个字节）是什么值 ——
+它可能就是"国家码/频宽档"，而不是信道本身。
+
+---
+
+## §2122 ★★★★★ **符号地址表过期是本轮最大的坑** —— 以及三个真发现
+
+### 0) 先吼一句：文档里积累的库函数地址**每个构建都会漂**
+
+本轮用 `nm -n build/wifi/c6os.elf` 重新取，和旧表差得很多：
+
+| 符号 | 旧表（错） | **当前真实地址** |
+|---|---|---|
+| `cnx_do_handoff_internal` | `0x420490dc` | **`0x42049374`** |
+| `cnx_rc_search` | `0x4204909c` | **`0x42049334`** |
+| `cnx_csa_fn` | — | **`0x42048128`** |
+| `cnx_connect_next_ap` | — | **`0x42048c04`** |
+| `cnx_start_handoff_cb` | — | **`0x42049978`** |
+| `ieee80211_update_channel` | `0x420371d8` | **`0x420371f0`** |
+| `ieee80211_sta_new_state` | — | **`0x4204c9f8`** |
+| `esp_wifi_connect_internal` | `0x42044268` | **`0x420445dc`** |
+| `wifi_sta_connect_internal_process` | `0x4203965c` | **`0x420398f4`** |
+
+**教训**：以后每次分析前先 `nm` 重取，`/tmp/full*.asm` 一律当过期文件。
+本轮前半段就是因为用了旧地址，把 `cnx_clear_blacklist` 当成 handoff 读了半天。
+
+### 1) 致命自旋的真身：**RC 记录的信道字段在 `+171`/`+172`**
+
+`ieee80211_update_channel`(0x420371f0) 的判据（正确反汇编）：
+
+```
+42037265: l32i a8, a1, 48        ; chan_struct
+4203726a: l8ui a10, a8, 0        ; 信道号
+4203726d: movi a11, 13
+4203726f: addi.n a8, a10, -1
+42037271: extui  a8, a8, 0, 8
+42037277: bgeu   a11, a8, 0x42037294   ; 13 >= ch-1 → 正常
+4203727a..8d:  wifi_log(...)           ; 否则
+42037290: j 0x42037290                 ; ★ 死循环
+```
+
+真板现场（从自旋里直接读寄存器）：
+
+```
+PC=0x42037290  a1=0x3fcc1010
+chan_struct = *(u32*)(a1+48) = 0x3fcd6b3b
+0x3fcd6b3b - 0x3fcd6a90(种子槽) = 0xAB = 171
+```
+
+⇒ **库读的信道就是 `记录+171`**，而端口一直填的是 `+42/+43`（那是
+96 字节 BSS 记录的布局，不是 RC 记录的）。对照组：正常的
+`ic_pvap(0x3fccc8a4) + 0x156` 里确实是 `0x06`，所以只要把记录 `+171`
+填 6 断言就能过。**已改**（`s3_rc_rec` 里 `r[171]=6; r[172]=0;`）。
+
+### 2) RC 记录必须来自**库自己的堆**，否则 `osi_free` 崩
+
+把 `+171` 填对之后自旋消失，但变成未处理异常：
+
+```
+EXCCAUSE=0（非法指令） EXCVADDR=0xfffffff1
+EPC = osi_free+0x3e   PS=0x00060e10（EXCM=1，已进异常）
+```
+
+`osi_free` 是端口自己实现的（0x4037b74c，往 RTC `0x50000204+idx*4`
+写环记录）。库在 handoff 成功后会把找到的那条 RC 记录**当堆块 free**，
+而端口之前拿 `g_cnxMgr+0x798`（库的静态区）当记录 —— 非 malloc 指针
+前面没有合法块头，于是崩在垃圾指令上。
+
+**已改**：新增 `s3_rc_rec()`（`.flash.text`），用
+`g_osi_funcs_p + 0x174`（index 93 = `osi_malloc`）申请 `0x3c8` 字节并缓存，
+`+0` 自指针、`+4..9` BSSID、`+171` 信道 6。`s3_seed_rc` /
+`s3_connect_prep` / `s3_handoff_probe` 三处统一用它。
+
+复测：`cur_bss=0x3fcd0428`（真堆地址）、`f40=0x3fcd0428` ✔。
+
+### 3) 归因测试：**端口自己的 handoff 这一路是有害的**
+
+`-DS3_NO_HANDOFF_CALL`（让 `s3_handoff_probe` 不调库）：
+
+| | 关掉 handoff | 打开 handoff |
+|---|---|---|
+| 日志行数 | **831** | 742 |
+| 崩溃点 | `ieee80211_sta_new_state+0x26` | `osi_free+0x3e` |
+
+⇒ 端口从外面硬塞一条假 RC 记录再调库的 handoff，会让库在
+`osi_free` 上崩。**这条捷径走不通，应改走库自己的状态机。**
+
+### 4) 库自己的状态机其实**已经在跑**
+
+关掉 handoff 后的日志尾部：
+
+```
+[v4]wifi|filter: set rx policy=...
+[v3]wifi|new:<0,0>, old:<0,0>, ap:<0,0>, sta:<0,0>, prof:0, snd_ch_cfg:0x0
+[v4]wifi|connect_op: status=0, auth=0, cipher=0
+```
+
+**`prof:0` = 没有配置文件、`auth=0`/`cipher=0` = 不加密** ——
+**station profile（SSID + 密码）从来没配过**。所以即使状态机跑起来，
+它也是以开放/无加密方式连，握手必然失败。
+
+新崩溃：`ieee80211_sta_new_state+0x26` 里 `callx8` 到 `0x8037e524`
+（`0x8xxxxxxx` 高位编码 = 坏的窗口化函数指针）。
+
+### 下一轮（按优先级）
+
+1. **配 profile**：找 `wifi_sta_set_config` / `esp_wifi_set_config` 那条路，
+   把 SSID `weforpay.com` + WPA2 口令真正写进库的 station 配置，
+   让 `connect_op` 的 `cipher` 非 0、`prof` 非 0。这是"能不能握手"的前提。
+2. 查 `ieee80211_sta_new_state+0x26` 那个 `callx8` 的目标来自哪个结构体字段
+   （多半是 `ic->ic_sta` 的某个函数表，因为 profile 没配而没初始化）。
+3. 保持 `-DS3_NO_HANDOFF_CALL`，直到 profile 这条路打通。
+
+---
+
+## §2123-§2124 冲突变量拆解 + 补丁脚本自身的两个 bug
+
+### 1) `*(g_ic+16)`（ic_vap）**绝对不能改**
+
+§2120 为了骗过 `wl_cnx.c:1199` 的断言，把 `ic_vap` 强行写成 `new_bss`
+（一条 RC 记录）。真板后果：
+
+```
+ieee80211_sta_new_state(0x4204c9f8):
+  a5 = *(u32*)(vif+16)        ; vif 变成 RC 记录
+  a4 = *(u32*)(a5+152)        ; EXCVADDR = 0x8037e524  ⇒ 崩
+```
+
+已撤掉，`ic_vap` 保持 §2114 的 `g_ic+0x130`。
+
+### 2) 变量拆解：端口自己的 handoff 调用**有害**
+
+| 组合 | 日志行数 | 崩溃点 |
+|---|---|---|
+| handoff 开 + 改 ic_vap | 744 | `osi_free+0x3e` |
+| handoff 开 + 不改 ic_vap | 744 | — |
+| **handoff 关 + 不改 ic_vap** | **959（历史最好）** | `ieee80211_ioctl_process+0x97` |
+
+**`m f auth` 出现 2 次**（此前为 0/2），`m f assoc` 仍 0。
+⇒ 结论：**不要再从外部调库的 handoff**（`-DS3_NO_HANDOFF_CALL` 保持开启），
+让库自己的状态机跑。
+
+### 3) 崩溃点钉死：`l8ui a8, a2, 1`，`a2 = NULL`
+
+```
+ieee80211_ioctl_process (0x4203b150):
+  4203b153: bnez.n a2, 4203b16c     ; a2 != 0 正常
+  ...（NULL 分支，端口已补成 ret 0）...
+  4203b1e1: call8 pm_wake_done
+  4203b1e7: l8ui a8, a2, 1          ; ★ EXCCAUSE=0 EXCVADDR=0x1
+```
+
+### 4) ★★★ 补丁脚本的 bug（本轮真正的收获）
+
+`tools/patch_halinit.py` 里 `pm_wake_done` 那一段有两个独立错误：
+
+**(a) 匹配模式写死了 `l32r` 的立即数。**
+`PM_PAT = 36410081e2e1` —— 其中 `81 e2 e1` 是 `l32r a8, <g_pm>`，
+**立即数随每次构建变化**，所以本轮它静默地 `n_hit == 0`（走 `pass` 分支），
+`pm_wake_done` **根本没被补丁**，而日志里什么都不打，很容易误判成"已生效"。
+改成通配符正则：
+
+```python
+_pm = _re.compile(rb"\x36\x41\x00\x81..\x92\x28\x49", _re.S)
+```
+
+（注意 `objdump` 打印的是**字节反转**的十六进制：`492892` 实际字节是
+`92 28 49` —— 这里踩了一次坑。）
+
+**(b) 替换串长度写错，会把整个镜像撑坏。**
+原来写 `data[pos:pos+6] = bytes.fromhex("3641001df03df0")` ——
+**7 字节赋给 6 字节切片，Python 会插入并整体右移**，镜像长度 +1，
+bootloader 直接报
+
+```
+E esp_image: invalid segment length 0xc32c3f
+E boot: Factory app partition is not bootable
+```
+
+然后无限重启（抓包里看到 7735 行"日志暴涨"，其实是反复重启，别被行数骗了）。
+已加 `assert len(_new6) == 6`，替换体用 `3641001df000`
+（`entry a1,32` + `retw.n` + 1 字节 padding，**保留 a2**）。
+
+### 当前状态
+
+- 镜像有效、单次启动、959 行。
+- `m f auth` = 2、`m f assoc` = 0、`connect status` = 3。
+- 仍崩在 `ieee80211_ioctl_process+0x97`（`a2 = NULL`）。
+- RTC：`EXCCAUSE=0 EXCVADDR=0x00000001 EPC=0x4203b1e7`。
+
+### 下一轮
+
+`a2` 在 `0x4203b1e7` 处为 NULL，但入口 `bnez.n a2` 已保证非 NULL，
+且 `call8 pm_wake_done` 走窗口 ABI **不会**覆盖调用方的 `a2`
+（所以刚才那个 `pm_wake_done` 补丁不是解药）。
+需要把 `0x4203b16c`→`0x4203b1e7` 之间所有 `a2` 的写入点列出来
+（`objdump -d --start-address=0x4203b16c --stop-address=0x4203b1f0`），
+找出哪条指令把它清零；若确认是库自身的 `mov.n a2, a10` 之类的
+"拿返回值当消息指针"，就在 `0x4203b1e7` 处把 `l8ui a8, a2, 1`
+补成 `movi.n a8, 0`（`0c 08 00`），让流程继续而不崩。
+
+---
+
+## §2125 ★★★★★ 设备不再被打死 —— 固件第一次**跑完全流程**
+
+第五处补丁：`ieee80211_ioctl_process` 里
+
+```
+4203b1e1: 10 11 20   or a1,a1,a1
+4203b1e4: 65 4a e0   call8 pm_wake_done
+4203b1e7: 82 02 01   l8ui a8, a2, 1     ★ a2 == 0 ⇒ 读地址 1
+```
+
+模式 `or a1,a1,a1 ; call8 <pm_wake_done> ; l8ui a8,a2,1` 全镜像唯一，
+把这 6 字节换成 `1d f0 3d f0 3d f0`（`retw.n` + 两个 `nop.n`）
+⇒ 这类 ioctl 消息被**丢弃**而不是把设备打死。
+
+**效果（真板）**：
+
+| | 打补丁前 | 打补丁后 |
+|---|---|---|
+| 日志行数 | 959 | **965** |
+| 结束状态 | `_vec_default`（停机） | **正常跑到 demo 结束** |
+| 日志尾部 | 无 | `[lwip] polled 2000` → `[https] === 开始取 https://qq.com/ ===` → `[https] DNS 解析 qq.com 失败` → `[demo rc=-1]` |
+
+**这是本项目第一次让固件"完整跑完"而不是中途死掉。**
+DNS 失败是**预期**的（WiFi 还没关联上，没有 IP）。
+
+### 当前剩余差距
+
+- `m f auth` = 2（auth 帧在发）
+- `m f assoc` = 0（从不发 assoc）
+- `connect status` = 3
+- `GOT_IP` = 0
+
+⇒ 下一轮的唯一任务：**让库发出 assoc 请求**。
+auth 有 2 次说明 `ieee80211_send_auth` 这条路是通的；
+assoc 为 0 说明状态机停在 auth 之后、assoc 之前。
+下一步应当在 `ieee80211_send_auth`(查 `nm`) 之后找
+`ieee80211_send_assoc` 的**所有调用点**，看它的门是什么
+（多半是 `ic_sta->state` 或 auth 回包的处理结果），
+并用 RTC 计数器把每个门的值记下来。
+
+---
+
+## §2126-§2128 又两个真 bug：调错函数 + 硬件 MAC 差 1
+
+### 1) §2126 端口在**调用错误的函数**（硬编码地址过期）
+
+`s3_rx_scan_mgmt` 把收到的管理帧喂给库时写死了地址：
+
+```c
+fn = (void (*)(...))(void *)0x4204DEBCu;   /* 当年 sta_recv_mgmt 的地址 */
+fn((void *)ni, (void *)eb, (int)fc0, 0, 0, 0);
+```
+
+本次构建 `nm` 实测：
+
+| | 地址 |
+|---|---|
+| 硬编码的 `0x4204DEBC` | **`sta_recv_assoc+0x4b4`**（函数中间！） |
+| 真正的 `sta_recv_mgmt` | **`0x4204e2ac`** |
+
+⇒ 端口一直在**跳进另一个函数的中段**，却按 `sta_recv_mgmt` 的参数布局传参。
+auth 应答即使收到了也不可能被正确处理。已改成按符号调用（链接器解析）。
+
+**教训**：文档里所有库函数地址都是"当次构建"的，代码里**绝不能**硬编码。
+
+### 2) §2128 ★★★★★ 库认为的 STA MAC 与硬件 MAC **差 1**
+
+把 `__wrap_ic_tx_pkt` 抓到的最后一次发送参数 dump 出来，看到实际帧：
+
+```
+80 00 00 00 | ff ff ff ff ff ff | cc 8d a2 ec 99 c5 | cc 8d a2 ec 99 c5 | 40 00 ...
+^fc=0x0080 probe req   ^DA=广播        ^SA = **...:c5**      ^BSSID = ...:c5
+```
+
+而硬件 MAC 寄存器：
+
+```
+0x60033000 = 0xeca28dcc   0x60033004 = 0x0000c499
+  ⇒ cc:8d:a2:ec:99:**c4**
+```
+
+**库用 `...:c5`（= 基址 +1，那是 AP 口的地址），硬件按 `...:c4` 过滤接收。**
+
+后果链条：
+
+```
+AP 把 AUTH 应答发给 ...:c5
+  → 硬件 MAC 地址不匹配 → 帧被**硬件直接丢弃**
+  → 端口扫描环里永远看不到单播帧（`S3_RX_GRAB[1]` 恒 0）
+  → `cnx_auth_done` 永不触发
+  → `m f auth` = 2 而 `m f assoc` = 0     ★ 这是 80+ 轮的老大难
+```
+
+**修法**：`s3_hw_start_once` 里（`_do_wifi_start` 之后）把硬件 MAC 写成库认为的
+那一个；端口 `s3_rx_scan_mgmt` 的 `own[]` 同步改成 `...:c5`。
+
+### 3) 顺带修正：`S3_RX_GRAB` 一直读偏了 4 字节
+
+```c
+#define S3_RX_GRAB ((volatile u32 *)((u8 *)g_wifi_heap_mem \
+                    + sizeof(g_wifi_heap_mem) - S3_WIFI_CB_RESERVE + 16u))
+```
+
+`nm -S`：`g_wifi_heap_mem = 0x3fcc6858`、size `0xdfc0`、`S3_WIFI_CB_RESERVE = 128`
+⇒ **`S3_RX_GRAB = 0x3fcd47a8`**（此前文档里写的 `0x3fcd47a4` 是错的，
+导致读出来的"计数"其实是别的字段，之前的判断要打折看）。
+
+### 4) 现状（真板实测）
+
+| 量 | 值 |
+|---|---|
+| 日志行数 | 965（单次启动，跑完 demo） |
+| `S3_RX_GRAB[0]`（扫描次数） | 100 |
+| `S3_RX_GRAB[1]`（**单播到我们**） | **0** |
+| `S3_RX_GRAB[7]`（信标/喂库） | 198 |
+| `m f auth` | 2 |
+| `m f assoc` | 0 |
+| `ic_tx_pkt` 调用次数 | 3（ret 全 0） |
+
+⇒ **硬件 MAC 对齐是必要条件但还不够**：AP 依然不回我们的 auth，
+`ic_tx_pkt` 只被调用 3 次就再也不动了。**TX 仍是最后的堵点。**
+
+### 下一轮
+
+1. 确认 `hal_enable_mac` / `mac_txrx_init` 是否真的被调用过
+   （在 `0x420255ec` / `0x42025660` 处下一次性 RTC 计数即可）。
+2. `0x60033084` 实测 `0x80000000`（只有 bit31）。查清 TX 使能到底在哪一位/
+   哪个寄存器：把库里所有写 `0x60033084`、`0x60033800`、`0x60033c00` 的
+   指令列出来，逐个比对"谁没被调用"。
+3. 若确认 MAC 从未发射，考虑直接调 `hal_enable_mac(0x60033c34值, 0x60033088值)`
+   或 `mac_txrx_init()` 补上缺失的初始化。
+
+### §2129 两个"从未被调用"的函数（实验结果）
+
+`nm` 全表核对：
+
+| 函数 | 地址 | 镜像内引用数 |
+|---|---|---|
+| `hal_enable_mac` | `0x420255ec` | **0**（连字面量池都没有） |
+| `mac_txrx_init` | **`0x42025680`** | **0** |
+
+从端口补调 `mac_txrx_init()` 后：日志 965 行不变、`m f assoc` 仍 0、
+`S3_RX_GRAB[1]` 仍 0 ⇒ **不是缺这一步**，已把该实验开关撤掉（保留
+`-DS3_MAC_ALIGN`，那是已验证必要的）。
+
+### 本轮最终基线（真板）
+
+| 指标 | 值 |
+|---|---|
+| 日志行数 / 启动次数 | **965 / 1** |
+| 固件结局 | **跑完 HTTPS demo**（`[https] 失败` / `demo rc=-1`，DNS 前失败） |
+| `m f auth` / `m f assoc` | **2 / 0** |
+| `S3_RX_GRAB[1]`（单播到我们） | **0** |
+| `S3_RX_GRAB[7]`（信标） | 198~396 |
+
+**结论**：链路层卡在"我们能发、但收不到任何发给自己的单播帧"。
+硬件 MAC 已与库一致（`...:c5`）、信道已确认 6、`ic_tx_pkt` 返回 0（成功），
+但 AP 始终不回应 —— 下一步必须回答"帧到底有没有被 MAC 发射出去"，
+建议从 RX 过滤策略寄存器（`0x60033c10/14/18` 一带，实测
+`0xc00000f0 / 0x800000f0 / 0x000000f0`）和 TX DMA 触发寄存器入手。
+
+---
+
+## §2130 ROM 级取证：`ppTxPkt` 到底怎么走
+
+### 0) 先记一条**观测纪律**（踩过坑）
+
+`monitor reset halt` 之后 GDB 读 PSRAM（`0x3fcxxxxx`）**全是 0**，
+不是变量真的为 0，而是设备没跑起来。**必须先用 `tools/cap.py` 跑一次**
+（它会让固件正常启动），再 attach 读，读出来的才是真值。
+本轮就因为这点先误判了"osi 函数表全 0"。
+
+### 1) 调用链
+
+```
+ic_tx_pkt (0x4201d564)          ; 端口 wrap 的就是它
+   a10 = eb; a11 = 1
+   callx8 *(0x400056ac 桩 → 0x4003d740)   ; 真 ppTxPkt 在 ROM
+ppTxPkt (0x4003d740)            ; ROM
+```
+
+### 2) `ppTxPkt` 的第一道门（关键）
+
+```
+4003d743: a4 = 0x3fcef944                 ; 一个固定的绝对地址（链接器定义）
+4003d748: a8 = *(u32*)a4                  ; 运行时 = 0x3fcc6928
+4003d74e: a8 = *(u32*)(a8 + 0x1e8)        ; 运行时 = 0x400052ec
+4003d757: callx8 a8                       ; → ic_interface_enabled
+4003d75a: bnez a10 → 继续；a10==0 → 丢帧回收
+```
+
+`0x400052ec` = ROM 的 **`ic_interface_enabled`**（`port/s3/rom/esp32s3.rom.ld:938`
+有定义）。它真身在 `0x40041164`：
+
+```
+0x40041164: a8 = *(u32*)0x3fcef93c        ; 运行时 = 0x3fcbb8ac (wDevCtrl)
+0x4004116a: a8 = *(u32*)a8                ; (=0x3fcc9c88)
+0x4004116c: a8 = *(u8*)(a8_a + 49)        ; ★ 注意是 wDevCtrl+49
+0x4004116f: ssr a2 ; srl a2, a8 ; extui … ; 返回第 (a2&31) 位
+```
+
+**真板实测 `wDevCtrl + 49 = 0xFF`** ⇒ 接口使能位图全开，
+**这道门不是堵点**（`wDevCtrl` = `0x3fcbb8ac`，
+`{0x3fcc9c88, 0x3fcc9cac, 0x3fcc9c88, 0, 0 …}`）。
+
+### 3) `ppTxPkt` 用到的分发表槽位（全部有效，非 NULL）
+
+表基址 `*(u32*)0x3fcef944` = `0x3fcc6928`：
+
+| 偏移 | 值 | 说明 |
+|---|---|---|
+| `+0x010` | `0x4037fe18` | |
+| `+0x094` | `0x40005544` | ROM |
+| `+0x0a8` | `0x400056b8` | ROM（入队） |
+| `+0x0d4` | `0x40381c0c` | |
+| `+0x0d8` | `0x40381da4` | |
+| `+0x1e8` | `0x400052ec` | `ic_interface_enabled` |
+
+### 4) 返回值语义更正
+
+```
+4003d881: … callx8 (回收 eb) ; movi a2, 1 ; retw.n     ← **丢帧路径返回 1**
+4003d87d: mov a2, a3 ; retw.n                          ← 另一条路返回 a3
+```
+
+**⇒ 丢弃返回 1，所以日志里的 `[tx] ret=0` 不是"被这道门丢了"。**
+之前的写法（把 ret 当成功标志）要重新解读。
+
+### 5) `hal_mac_tx_set_ppdu` 完全没人调
+
+`nm` 里 `hal_mac_tx_set_ppdu = 0x420253ec`（flash），
+**整个 ELF 没有任何 `call8` 指向它**，ROM 也不会直接 call flash。
+⇒ 它只能通过某个函数指针被调用，而那个指针所在的表/初始化路径
+**在端口里没被建立**。这是下一轮的主攻方向。
+
+**本轮新增的两个可打断点（都不是 NULL，但可用来看有没有被走）**：
+
+- `0x4003d740`（`ppTxPkt` 真身）
+- `0x420253ec`（`hal_mac_tx_set_ppdu`，实测**从未命中**）
+
+### §2131 本轮排除项（避免下轮重做）
+
+| 假设 | 实测 | 结论 |
+|---|---|---|
+| 硬件 MAC 与库不一致 | `0x60033000=0xeca28dcc`/`0x60033004=0x0000c599`（已对齐成 `...:c5`） | **已修**（§2128） |
+| `ic_interface_enabled` 挡住 TX | `wDevCtrl+49 = 0xFF` | ✗ 全开 |
+| `ppTxPkt` 分发表有空指针 | `+0x10/+0x94/+0xa8/+0xd4/+0xd8/+0x1e8` 全有效 | ✗ |
+| 缺 `mac_txrx_init` 调用 | 补调后日志/计数不变 | ✗ |
+| `0x60033084` bit0 = TX 使能 | 置位后无变化 | ✗（与 §2113 一致） |
+| ppTask 被打死、不消费消息 | RTC `0x50000F40`（recv body 进入次数）= **22** | ✗ 活着 |
+| 队列 put 失败丢消息 | `SDIAG[3]` 无 `0xBAD10000` 记录 | ✗ |
+
+### §2132 两个新事实
+
+1. **`hal_mac_tx_set_ppdu` 有两份**：
+   - ROM：`0x400052bc`（`port/s3/rom/esp32s3.rom.ld:934`，被注释掉的那行）
+   - flash：`0x420253ec`
+   ROM 的 LMAC 只会调 ROM 那份；flash 那份在 ELF 里**没有任何 call 指向它**。
+   下轮断点要断 **`0x400052bc`**，不是 `0x420253ec`。
+
+2. **GDB 断点做过复位就失效**：`tools/cap.py` 通过 RTS 复位设备后，
+   OpenOCD 之前下的硬件断点会被清掉 ⇒ "断点没命中"不能作为"函数没执行"的证据。
+   本轮两次断点实验（`0x420253ec`、`0x400052bc`/`0x4003d740`）**都因此无效**，
+   不要据此下结论。要可靠计数只能**在端口里加计数器**（改代码），不能靠 GDB 断点。
+
+3. `ic_tx_pkt`(0x4201d564) 是 `ppTxPkt(eb, 1)` 的直接调用者，
+   所以 `g_s3_diag[5]`(=3) 已经证明 `ppTxPkt` 真身被调用过 3 次。
+
+### §2133 下一轮建议（按性价比）
+
+1. **在 `__wrap_ic_tx_pkt` 里加"返回值分布"计数**（不要 printf）：
+   把 `r` 的取值分桶记到 `g_s3_diag[27]/[28]`，配合已知的
+   "丢帧返回 1" 语义，直接判断 3 帧里几帧被丢。
+2. 用 `-DS3_KEEP_PPTASK` 再跑一次（当前**没开**），看 `0x50000F40`
+   从 22 涨到多少 —— 若大涨，说明消息被吞，问题在队列容量/回绕。
+3. 若确认 3 帧全部被丢，就去读 `ppTxPkt` 里 `*(table+0xd8)`(=0x40381da4)
+   的返回值；那个 `beqi a10,1 → 丢帧` 是第二道门。
+
+### §2134 返回值分桶：3 帧全部"发送成功"
+
+新增 `g_s3_txr[4]`（`__wrap_ic_tx_pkt` 里分桶记 `__real_ic_tx_pkt` 的返回值）：
+
+```
+g_s3_txr[0..3] = 3, 0, 0, 0
+     [0] = r==0 的次数  [1] = r==1 的次数  [2] = 其它正数  [3] = 负数
+```
+
+结合 §2130 弄清的语义（`ppTxPkt` 丢帧路径 `0x4003d881` 返回 **1**）：
+
+> **⇒ 3 帧全部走了 `ppTxPkt` 的成功路径（返回 0），没有任何一帧在入口被丢。**
+
+这直接否掉"帧被 `ppTxPkt` 门丢弃"的猜测（也是 §2133 第 3 条的答案）。
+**问题在入队之后：队列里的帧没有被变成 PPDU。**
+
+### §2135 消息码直方图：0..31 全都出现过
+
+`S3_RX_GRAB[4]`（`1u << (msg & 31)` 的累积位图）实测 = **`0xffffffff`**，
+`S3_RX_GRAB[7]`（投进 pp 队列的消息总数）= **100**。
+
+⇒ 包括 **11（TXQ-START）** 在内的消息码都出现过，
+所以"没人投 TXQ-START"这个假设也不成立。
+
+**现在剩下的唯一解释**：TXQ-START 消息虽然投进去了，
+`ppTask` 分发后没有真正调用 `hal_mac_tx_set_ppdu`（ROM `0x400052bc`），
+或者调用了但 `lmacConfMgr`/`wDevCtrl` 的状态检查把它挡掉。
+
+### §2136 顺带发现：`g_s3_diag[40]` 是**越界写**
+
+```c
+volatile u32 g_s3_diag[40];      /* 只有 40 个：合法下标 0..39 */
+… g_s3_diag[40] …                /* ★ 越界，踩到数组后面的变量 */
+```
+
+且 41 个下标 `[0]..[40]` **全部已被占用**（没有空槽可用）。
+后续要加诊断量请**新开独立变量**（本轮已按此加了 `g_s3_txr[4]`），
+不要再往 `g_s3_diag` 里塞。
+
+**修正后的 `S3_RX_GRAB` 基址算法**（`g_wifi_heap_mem` 每次构建都会漂）：
+
+```sh
+nm -S build/wifi/c6os.elf | grep ' g_wifi_heap_mem$'
+# 地址 = 第1列 + 第2列 - 128 + 16
+```
+本轮 = `0x3fcc6868 + 0xdfc0 - 128 + 16` = **`0x3fcd47b8`**。
+
+---
+
+## §2137-§2139 TX 链完整还原：帧卡在 AC 队列里
+
+### §2137 `hal_mac_tx_set_ppdu` 的真实地址与完整调用链
+
+之前文档里写的 `0x420253ec` **是错的**（objdump 把它标成了
+`hal_crypto_disable+0x108`，符号边界不可信）。完整链路：
+
+```
+ic_tx_pkt (0x4201d564)
+  → ppTxPkt (ROM 0x400056ac 桩 → 0x4003d740)
+      +0xd4 = ppMapTxQueue      (0x40381c0c)
+      +0xd8 = ppProcTxSecFrame  (0x40381da4)
+      +0x0a8 = 0x400056b8       (入队)
+lmacTxFrame (0x403816d4)                      ← 真正的"推 PPDU"入口
+  → lmacSetTxFrame (0x403835c0)  +0x193 处
+      → hal_mac_tx_set_ppdu (★ 0x42025434)
+          → mac_tx_set_plcp0 (ROM 0x400053f4)
+          → mac_tx_set_plcp1 (0x4202629c)
+          → mac_tx_set_plcp2 (ROM 0x4000540c)
+          → mac_tx_set_duration (ROM 0x400053dc)
+```
+
+**`lmacTxFrame` 只有一个直接调用者：`0x40380adf`；另有 4 处通过字面量
+`0x420132a0` 取它的地址（函数指针表）。端口在 `s3_timer_sweep` 里
+**自己直调** `lmacTxFrame(eb, ac)`（`S3_DRAIN_ACQ`）。**
+
+### §2138 真板实测：帧卡在 AC 队列
+
+`pTxRx = *(u32*)0x3FCEF954`（`0x3fcbb120`），每 AC 48 字节：
+
+| AC | 队头 `+32` | 队尾链接 `+36` |
+|---|---|---|
+| 0 | **`0x3fcd09a8`（非空！）** | `0x3fcd09d0` |
+| 1 | **`0x3fcd0a68`（非空！）** | `0x3fccc260` |
+| 2 | 0 | `0x3fcbb1a0` |
+| 3 | 0 | `0x3fcbb1d0` |
+
+**整个运行期间端口只成功排空过 1 次**（新增 `g_s3_drain[4]`）：
+
+```
+g_s3_drain = [1, 1, 1, 0x3fcd0848]
+     [0]=扫到 head!=0 的次数  [1]=调用 lmacTxFrame 的次数
+     [2]=最后一次 ac=1        [3]=最后一次 eb
+```
+
+而 `ppTxPkt` 一共成功入队 **3** 帧（`g_s3_txr=[3,0,0,0]`）。
+⇒ **另外 2 帧在端口查看队列时还没被 `ppMapTxQueue` 挂上去，
+或者挂上去的那个 AC 与端口轮询的窗口错开了。**
+
+### §2139 MAC 从未被编程（硬件侧终判）
+
+| 寄存器 | 实测 | 含义 |
+|---|---|---|
+| `0x60033d00` | `0x006d0878` | TXQ 使能位 **`0xC0000000` 未置** |
+| `0x60033a00`（PLCP 区） | **全 0** | `mac_tx_set_plcp0` 从未写过 |
+| `0x600330d8` | `0x00007045` | MAC/DMA 时钟位 |
+
+⇒ 即使那唯一一次 `lmacTxFrame` 被调用，也**没走到 `hal_mac_tx_set_ppdu`**。
+
+### §2140 `lmacTxFrame` 内部的两个分支（下一步要看的地方）
+
+```asm
+403816d4: entry a1, 64
+403816d7: a5 = *(u32*)0x3ff1ee58      ; our_instances_ptr
+403816da: a7 = *(u32*)(a2+44)         ; eb 的 lmac 描述符
+403816e1: a8 = *(u32*)a7              ; 标志字
+403816ec: **bbci a8, 16 → 0x4038174c**  ; ★ bit16 为 0 就跳过整段"设置+发送"
+...
+40381751: a10 = *(u8*)(a9+18)         ; AC 状态
+4038175a: bltui (a10-3), 2 → ok       ; 合法值 3、4
+4038175f: beqz a10 → ok               ; 合法值 0
+40381761: … wifi_log(…)
+4038177c: **j 0x4038177c**             ; ★ 其它值 → 打印后**无限自旋**（断言）
+```
+
+**下一轮要做的事**：
+1. 在 `s3_timer_sweep` 里读 `*(u32*)(eb+44)` 的 bit16，看那唯一一次
+   `lmacTxFrame` 拿到的是哪条分支；
+2. 若 bit16 == 0，**在调 `lmacTxFrame` 之前给它置上 `0x10000`**，再看
+   `0x60033a00` 是否变成非 0（PLCP 被写 = 真的开始发射）；
+3. 顺带读 `*(u8*)(acq_state+18)`，确认它是 0/3/4（否则会自旋，与
+   §2118/§2120 见过的三处 `j self` 同类）。
+
+### §2141 bit16 实验：确认标志确实是 0，但置上还不够
+
+新增 `g_s3_drain[2]/[3]`（最后一次排空时的 lmac 指针与标志字），真板：
+
+```
+g_s3_drain = [1, 1, 0x3fcd0884, 0x00000432]
+                            ↑ lmac 指针   ↑ 标志字
+```
+
+**`0x432` 的 bit16（`0x10000`）= 0** —— §2140 那条 `bbci a8,16`
+确实会把它跳到"跳过发送"的分支。
+
+**但**：强制 `| 0x10000` 之后再跑，`0x60033a00`（PLCP 区）**仍然是全 0**，
+`0x60033d00` 反而从 `0x006d0878` 变成 `0`。⇒ **`lmacTxFrame` 在这之前就退出了，
+光补 bit16 不够。**（该实验开关 `S3_TX_BIT16` 已关闭，代码保留。）
+
+### §2142 这个 eb 很可能根本不是库构造的
+
+`eb = 0x3fcd0848`、`lmac = 0x3fcd0884 = eb + 0x3c`，
+而 `*(lmac) = 0x432` —— 标志字里没有 bit16。
+结合 §2102 早就记过的"手工 eb 的 `+36/+44` 字段没填 ⇒ `ppMapTxQueue` 返回 0"，
+**高度怀疑这一次排空拿到的正是端口自己手拼的 eb，而不是库的 auth 帧。**
+
+⇒ 下一轮应先确认这点：在 `s3_timer_sweep` 排空时把 `ac`、`eb`、
+`*(eb+44)`、`*(*(eb+44))` 与**库自己分配**的 auth eb（`[cone] r=0x3fcd…` 那几个）
+对一下，若一直对不上，说明库的 auth 帧从未进 AC 队列，
+问题要往前推到 `ppMapTxQueue` 的返回值（它是 `ppTxPkt` 的 `+0xd4` 槽）。
+
+### 本轮基线（未变）
+
+| 指标 | 值 |
+|---|---|
+| 日志行数 / 启动次数 | **965 / 1** |
+| 固件结局 | 跑完 HTTPS demo（`rc=-1`，DNS 前失败） |
+| `m f auth` / `m f assoc` | 2 / 0 |
+| `S3_RX_GRAB[1]`（单播到我们） | **0** |
+| `g_s3_txr`（发送返回值分桶） | `[3,0,0,0]` |
+| `g_s3_drain`（AC 排空） | `[1,1,-,-]` |
+
+**一句话结论**：MAC 全程没有被编程（PLCP 区恒 0），
+而链路已经缩到"AC 队列里那一帧到底是不是库的 auth 帧"这一个问题上了。
+
+---
+
+## §2143-§2144 AC 排空从来没跑过：被 `if (eb != 0)` 挡住
+
+### §2143 真板计数揭穿了一个"看起来在跑"的假象
+
+新增 `g_s3_drain[4]`（排空代码执行次数）与 `[5]`（最近一次 ac0 队头）：
+
+```
+第一次：[4] = 2      ← 整轮只执行了 2 次！
+```
+
+而同一个函数里 `s3_rx_scan_mgmt()`（第 7062 行，**无条件调用**）跑了 **100** 次，
+`[cone] r=...`（第 7081 行，同一段代码）打印了 **128** 次。
+
+**原因**：排空块（原 7239-7297 行）被包在 **`if (eb != 0)`** 里面，而
+`ic_ebuf_alloc()` 的成功率极低：
+
+```
+[cone] r=0       111 次      ← eb 池耗尽
+[cone] r=0x3fcd… 17 次
+```
+
+⇒ **111/128 的情况下排空代码根本没被走到。**
+之前"看过 AC 队列是空的/有帧"的所有结论都只基于那 1~2 次采样，全部作废。
+
+### §2144 移出 `if` 后立刻撞上库的断言（自旋死）
+
+把排空块移到 `if (eb != 0)` **之后**（仍在同一作用域），排空变成每轮都跑，
+结果日志从 965 行掉到 **286 行**并停住，尾部是库的 `wifi_log`：
+
+```
+[w1]wifi|%c (%d) %s:
+[v1]wifi|? ? 0
+```
+
+这正是 §2140 记录的那处断言：
+
+```asm
+40381751: a10 = *(u8*)(a9+18)      ; AC 状态，a9 = *(u32*)0x3ff1ee58 + ac*40
+4038175a: bltui (a10-3),2 → 正常   ; 合法 3、4
+4038175f: beqz a10 → 正常          ; 合法 0
+40381761: … wifi_log(…)
+4038177c: j 0x4038177c             ; ★ 无限自旋
+```
+
+**⇒ 队列里那些"非空队头"里，大多数并不是可发送的帧（AC 状态非法）。**
+
+### §2145 加状态守卫后的最终形态（已保留）
+
+在调 `lmacTxFrame` 前先读 AC 状态字节，只有 0/3/4 才发：
+
+```c
+inst = *(volatile u32 *)0x3ff1ee58u;          /* our_instances_ptr */
+st   = *(volatile u8 *)(inst + ac*40u + 18u); /* AC 状态 */
+if (st == 0u || st == 3u || st == 4u) { lmacTxFrame(eb2, ac); }
+```
+
+真板结果（**日志回到 965 行，不再自旋**）：
+
+```
+g_s3_drain = [4, 1, 1, 0x3fccc250, 100, 0]
+     [0]=看到 head!=0 的次数 = 4     [1]=真正调 lmacTxFrame = 1
+     [2]=最后一次 AC 状态 = 1（非法） [4]=排空执行次数 = 100  ✓ 每轮都跑
+```
+
+**⇒ 排空现在确实每轮都跑（100/100），但 4 次里只有 1 次是合法帧，
+且那一次调用后 MAC 仍未被编程（`0x60033a00` 恒 0）。**
+
+**⇒ `pTxRx + ac*48 + 32` 这个"AC 队头"布局是错的**：
+库的 auth 帧根本不在这里。`ppTxPkt` 那 3 次成功入队去的是别的地方。
+
+### 下一轮（明确的一步）
+
+不要再从 `pTxRx` 结构猜布局。改为**从 eb 侧反查**：
+
+1. `__wrap_ic_tx_pkt` 已经把每次的 `a`（eb 指针）留在 `g_s3_txarg`，
+   把它存进一个 4 元素数组（`g_s3_txeb[4]`）；
+2. 跑完后用 GDB dump 这 3 个 eb 的 `+0..+47`，
+   看 `ppTxPkt` 到底往 eb 里写了什么、链到了哪个地址
+   （`+40` 通常是链表 next，`+44` 是 lmac 描述符）；
+3. 顺着 `+40` 把整条链走完，就能找到库真正的 TX 队列头，
+   再据此驱动 `lmacTxFrame`。
+
+---
+
+## §2146-§2149 三个 eb 是链在一起的，但库自己的队列里没有它们
+
+### §2146 记录每次发送的 eb
+
+新增 `g_s3_txeb[5]`（`__wrap_ic_tx_pkt` 里按顺序存 eb，`[4]` 是计数）。
+真板：
+
+```
+g_s3_txeb = [0x3fcd0864, 0x3fcd0a94, 0x3fccc264, 0, 3]
+```
+
+dump 出来：
+
+| eb | `+36` | `+40`（next） | `+44`（lmac） |
+|---|---|---|---|
+| `0x3fcd0864` | `0x3fcc90c4` | `0x00000000` | `0x3fcd08a0` |
+| `0x3fcd0a94` | `0x3fcc90c4` | **`0x3fccc264`** ← 链到 eb2 | `0x3fcd0ad0` |
+| `0x3fccc264` | `0x3fcc90c4` | `0` | `0x3fccc2a0` |
+
+**⇒ eb1 的 `+40` 指向 eb2 ⇒ 库确实把它们链成了一条 TX 链。**
+而且 `g_s3_drain[3]` 记下的"最后排空到的 eb"正是 `0x3fccc264`（eb2），
+说明端口确实从 AC 队列里取到了它。
+
+### §2147 `lmacIsIdle` 才是真正的门（完整还原）
+
+```asm
+; ppProcessTxQ(0x40380998)
+403809a0: callx8 lmacIsIdle(q)
+403809a6: bnez a10 → 继续
+403809a8: movi a2, -1 ; return     ★ 就是这里返回 -1
+
+; lmacIsIdle(ROM 0x40005334 → 真身 0x4003b170)
+4003b173: a8 = 0x3fcef308            ; our_instances
+4003b179: a2 = q*5 ; a2 = a2*8 + a8  ; = 0x3fcef308 + q*40
+4003b17f: a8 = *(u8*)(a2 + 18)       ; ★ AC 状态字节
+4003b186: moveqz a2, 1, a8           ; 返回 (state == 0) ? 1 : 0
+```
+
+**真板实测该字节 = `1`（q=0、q=1 都是）⇒ `lmacIsIdle` 返回 0 ⇒ `ppProcessTxQ` 返回 -1。**
+
+`pm_is_waked`（`0x4003c364`）也查了，**不是它**：
+它读 `*(u8*)(pm_ctx+1)`，`pm_ctx[1] == 0` 时返回 1（= 已唤醒），真板就是 0。
+
+### §2148 把状态清 0 后，返回值从 -1 变成 -2
+
+| 实验 | `g_s3_txpq[0..3]` | 含义 |
+|---|---|---|
+| 直接调 `ppProcessTxQ(0..3)` | `-1,-1,-2,-2` | 被 `lmacIsIdle` 拒绝 |
+| 先把状态字节清 0 再调 | **`-2,-2,-2,-2`** | 过了 `lmacIsIdle`，卡在"队列里没帧" |
+
+第二道检查是 `ppSearchTxframe`（ROM `0x4000567c` → 真身 `0x4003d918`）：
+
+```asm
+4003d91e: if (q == 4) { callx8 (*(*(0x3fcef944)) + 0x138)(2); }
+4003d934: else       { callx8 (*(*(0x3fcef944)) + 0x13c)(q); }
+```
+
+**它返回 0 = 库自己的 TX 队列里找不到帧。**
+
+### §2149 结论：`ppTxPkt` 说"成功"，但帧没进库的 TX 队列
+
+把这一轮的所有证据串起来：
+
+```
+ic_tx_pkt → ppTxPkt 返回 0（成功路径，3/3）        §2134
+eb 之间确实用 +40 链起来了（eb1 → eb2）            §2146
+但 ppSearchTxframe(q) 说队列里没帧                 §2148
+⇒ 这 3 个 eb 的链表**不在**库的 TX 队列结构里，
+  它们只是 `ppTxPkt` 内部的临时链。
+```
+
+**下一轮的唯一目标**：找到 `ppMapTxQueue`（`*(*(0x3fcef944)+0xd4)` = `0x40381c0c`）
+到底把 eb 链进了哪个全局变量。做法：
+
+1. 反汇编 `0x40381c0c`，看它写的目标地址是哪个绝对符号；
+2. 那个地址就是真正的 TX 队列头 —— 端口应当排空**它**，而不是
+   `pTxRx + ac*48 + 32`；
+3. 排空后调 `lmacTxFrame(eb, ac)`（可以绕过 `lmacIsIdle`，因为
+   `lmacTxFrame` 自己只看状态字节 0/3/4，而清 0 后就是合法的）。
+
+### 本轮基线（未变）
+
+| 指标 | 值 |
+|---|---|
+| 日志行数 / 启动次数 | **965 / 1** |
+| `m f auth` / `m f assoc` | 2 / 0 |
+| `S3_RX_GRAB[1]`（单播到我们） | 0 |
+| `g_s3_txr` / `g_s3_txeb` | `[3,0,0,0]` / 3 个 eb |
+| `0x60033a00`（PLCP） | 恒 0（MAC 从未编程） |
+
+### §2150 强制 AC 状态 0：`lmacTxFrame` 被调了 4 次，MAC 仍未被编程
+
+把排空路径改成"先把 AC 状态字节清 0 再调 `lmacTxFrame`"（`-DS3_TX_FORCE_STATE0`，
+**该开关已保留**，因为不这样做库根本不放行）：
+
+```
+g_s3_drain = [4, 4, 1, 0x3fccc278, 100, 0]
+     [0]=看到 head!=0 的次数 = 4   [1]=调用 lmacTxFrame = **4**（之前只有 1）
+     [4]=排空执行次数 = 100
+```
+
+**结果：`0x60033a00`（PLCP）仍然全 0，`0x60033d00` 不变 ⇒ 帧还是没发出去。**
+
+原因可以精确指到 `lmacTxFrame` 里的 **bit16 分支**（§2140）：
+
+```asm
+403816e1: a8 = *(u32*)(eb+44)      ; 标志字，真板 = 0x432，**bit16 = 0**
+403816ec: bbci a8, 16 → 0x4038174c ; ★ bit16 为 0 时走这条
+4038174c: …读 AC 状态 a10…
+4038175a: bltui (a10-3),2 → 40381781
+4038175f: beqz a10 → 40381781       ; 状态 0（我们强制清过的值）走这里
+40381781: bnei a10, 4 → 0x403817b2  ; 状态不是 4 ⇒ 去 403817b2
+```
+
+**⇒ 状态 0 时它跳到 `0x403817b2`，那一段并不是"编程 PPDU"，
+而是另一条处理分支。真正会调 `hal_mac_tx_set_ppdu` 的是 bit16 == 1 且
+状态 == 4 的那条路。**
+
+**下一轮（很明确）**：
+1. 反汇编 `0x403817b2` 开始的十几条指令，确认状态 0 走的是什么；
+2. 若要走"发送"那条路，需要 **bit16 = 1 且 AC 状态 = 4**。
+   状态 4 是 `lmacTxFrame` 内部推进出来的（`*_state = 4`），
+   不是我们能随便写的 —— 得看 0x403817b2 之后会不会把它推上去；
+3. 如果 0x403817b2 需要 `eb+44` 里某个前置字段（比如 `+36` 的 rate/retry 配置）
+   先被 `ppMapTxQueue` 填好，那就回到"这个 eb 是不是库自己构造的"这个
+   §2142 的老问题上，用 `g_s3_txeb` 里 3 个 eb 的 `+44` 结构逐字段比对。
+
+### 本轮最终基线
+
+| 指标 | 值 |
+|---|---|
+| 日志行数 / 启动次数 | **965 / 1**（稳定，无自旋、无复位循环） |
+| `m f auth` / `m f assoc` | 2 / 0 |
+| `S3_RX_GRAB[1]`（单播到我们） | 0 |
+| `g_s3_drain` | `[4,4,1,…,100,0]`（排空已真正每轮执行） |
+| `0x60033a00`（PLCP） | 恒 0 |
+
+### §2151 状态 0 的路径其实**无条件**会调 `lmacSetTxFrame`
+
+把 `0x403817b2` 之后完整读出来（之前起点差了两个字节，反汇编错位）：
+
+```asm
+403817be: s32i.n a2, a10, 0            ; ★ 把 eb 写进 AC 结构
+403817db: callx8 lmacIsLongFrame(eb)
+40381800: a9 = lmacConfMib ; a10 = *(u8*)(eb_lmac+5) ; a9 = *(u8*)(a9+42)
+40381809: bltu a10, a9 → 40381825      ; 只是改一个标志位
+40381825: a7 = *(u32*)a7 ; bbci a7,29 → 40381832
+4038182a: callx8 wDev_ftm_set_t1t4(eb) ; 仅当 bit29
+40381834: a10 = a3                     ; AC 结构
+4038183a: **call8 lmacSetTxFrame**     ; ★ 无条件到达！
+```
+
+**⇒ 状态 0 的路径最后一定会调 `lmacSetTxFrame`。**
+
+### §2152 但 `hal_mac_tx_set_ppdu` 的写入区确实是 0
+
+`hal_mac_tx_set_ppdu`（`0x420253ec` 区）会写：
+
+```asm
+42025406: a8 = *(u8*)(a2+4)            ; 队列/AC 号
+42025409: a8 = a8 * (-76)
+4202540f: a2 = 0x60034318
+42025415: a8 = a8 + a2
+4202541d: *(u32*)a8 = a9               ; duration
+```
+
+真板实测：
+
+| 地址 | 值 |
+|---|---|
+| `0x60034318` | **0** |
+| `0x600342cc`（+(-76)） | **0** |
+
+**⇒ `hal_mac_tx_set_ppdu` 从来没有执行过。**
+
+**⇒ 断点就在 `lmacSetTxFrame`(0x403835c0) 内部**：它的 `+0x193` 处才是
+`callx8 hal_mac_tx_set_ppdu`，说明前面一大段（取帧、填 PLCP、
+`lmacConfMib` 检查）里有一处提前退出。
+
+### 下一轮（精确到一条指令级）
+
+1. **上一轮唯一没做的事**：把 `lmacSetTxFrame` 从入口 `0x403835c0`
+   到 `0x40383753`（`callx8 hal_mac_tx_set_ppdu`）完整反汇编一遍，
+   找出所有 `beqz`/`bnez` 提前返回点；
+2. 重点看它是否依赖 `lmacConfMib`（`0x3fcbb5c4`）里的某个字段 ——
+   该结构在端口里可能从未被初始化（和 §2129 那两个"从未被调用"的函数同源）；
+3. 若是，就从 `hal_mac_tx_set_ppdu` 需要的入参反过来把 `lmacConfMib` 补齐。
+
+### 本轮总基线（稳定）
+
+| 指标 | 值 |
+|---|---|
+| 日志行数 / 启动次数 | **965 / 1**（无自旋、无复位循环） |
+| `m f auth` / `m f assoc` | 2 / 0 |
+| `S3_RX_GRAB[1]`（单播到我们） | 0 |
+| `g_s3_drain` | `[4,4,1,…,100,0]` —— 排空已真正每轮执行、4 帧都交给 `lmacTxFrame` |
+| `0x60034318` / `0x60033a00` | 恒 0（`hal_mac_tx_set_ppdu` 未执行） |
+
+### §2153 `lmacSetTxFrame` 的提前返回点（第一批）
+
+`lmacSetTxFrame(a2 = AC 结构, a3 = 0)`：
+
+```asm
+403835c4: entry a1,48
+403835c7: a3 &= 0xff
+403835ca: beqz a3 → 403835d5
+403835cc: a3 = *(u32*)our_wait_eb(0x3fcef94c)     ; a3 != 0 时用它
+403835d5: a3 = *(u32*)a2                          ; a3 == 0 时用 *a2
+403835d7: a4 = *(u32*)(a3+44)                     ; lmac
+403835db: a8 = *(u32*)a4                          ; ★ 标志字（真板 0x432）
+403835e8: a12 = 1<<22
+403835eb: a13 = a8 & a12
+403835f4: beqz a13 → 403835f9
+403835f6: j 403836ba                              ; ★ bit22 置位 → 提前退
+403835f9: bbci a8,7 → 4038361c                    ; 真板 bit7=0 → 走这里
+...
+4038361c: a14 = *(u32*)(a2+12)                    ; AC 结构 +12
+4038361e: a13 = 0xff00ff00
+40383621: bnone a14,a13 → 40383627
+40383624: j 403836bd                              ; ★ 非 0 → 提前退
+40383627: a13 = *(u16*)(a2+24)                    ; AC 结构 +24
+4038362a: beqz a13 → 403836ac                     ; 0 → 另一条路
+```
+
+**真板实测 AC 结构（`0x3fcef308`）：**
+
+```
++0  0x3fccc824   +4  0x00010200   +8  0x00030202   +12 0x00000000
++16 0x00010000   +20 0x00000000   +24 0x000005e0   +28 0x00000300
+```
+
+⇒ `+12 = 0`（`bnone` 通过，不提前退）、`+24 = 0x05e0`（非 0，继续）。
+**但 `+16 = 0x00010000`，而我们之前"清 AC 状态"清的是 `+18` 那个字节
+（= 0x01 → 0）。注意 `+16` 这个字里还带着 `0x0001_0000`，
+清 `+18` 只是把中间的 `01` 清掉，`+16`/`+17` 都还是 0。**
+
+**下一轮**：继续把 `0x4038362a` 之后到 `0x40383753` 剩下的分支读完
+（还有约 0x130 字节），把"到 `callx8 hal_mac_tx_set_ppdu` 之前的所有
+提前返回条件"列全；那之后就能直接判断是哪个字段没被初始化。
+
+### §2154 ★★★★★ 重要修正：`hal_mac_tx_set_ppdu` 是**无条件**调用的
+
+`lmacSetTxFrame`（`0x403835c4`）的尾部：
+
+```asm
+40383748: a10 = a2                       ; AC 结构
+4038374d: call8 hal_mac_tx_config_timeout
+40383750: a3 = *(u32*)0x3fcef954         ; pTxRx
+40383753: a10 = a2
+40383755: a11 = *(u32*)a3
+40383757: a8 = 0x420254e8                ; hal_mac_tx_set_ppdu
+4038375a: **callx8 a8**
+4038375d: retw.n
+```
+
+**整条路径上唯一的提前返回是 `0x403835f4` 的 `bit22`：**
+
+```asm
+403835e8: a12 = 1 << 22
+403835eb: a13 = a8 & a12                 ; a8 = *(u32*)(eb_lmac+0) = 0x432
+403835f4: beqz a13 → 403835f9
+403835f6: j 403836ba                     ; bit22 置位才跳走
+```
+
+**`0x432` 的 bit22（`0x400000`）= 0 ⇒ 不走这条 ⇒ `hal_mac_tx_set_ppdu` 一定会被调。**
+
+**⇒ 之前"MAC 从未发射 / `hal_mac_tx_set_ppdu` 从未执行"的结论是错的。**
+`0x60034318`（duration 区）读出来是 0 并不代表没执行 ——
+`hal_mac_tx_set_ppdu` 写的是 `duration | (duration<<16)`，
+**duration 本身为 0 时写进去当然还是 0**。
+
+**同理 `0x60033a00` 也不一定是 PLCP 区（那是早期笔记里的假设，没有验证过）。**
+
+**⇒ 现在的判断要改成：帧很可能真的发射了，只是 AP 不回应。**
+可能原因只剩：帧内容（DA/BSSID/序列号/速率配置）或 PLCP 速率不合法。
+
+### §2155 取帧路径（下一步 dump 帧内容用）
+
+```asm
+; hal_mac_tx_set_ppdu(a2 = AC 结构)
+420253ef: a9 = *(u32*)a2                 ; eb
+420253f1: a8 = *(u32*)(a9+4)             ; eb->buf
+420253f3: a9 = *(u32*)(a9+44)            ; eb->lmac
+420253f5: a8 = *(u32*)(a8+4)             ; buf->base
+420253f7: a9 = *(u32*)a9                 ; lmac->flags
+420253fa: bbci a9,18 → 42025400
+420253fd: a8 = a8 + 8                     ; bit18 置位时 +8
+42025400: a10 = *(u16*)(a8+2)            ; 帧长
+```
+
+**注意**：本轮尝试 dump `0x3fcd0864` 时读到 `eb+4 = 0x57484646`（垃圾），
+说明 **eb 会被库回收复用**，用上一轮记下的地址 dump 没用。
+**要在发送的那一刻 dump**（在 `__wrap_ic_tx_pkt` 里把 `eb`、`*(eb+4)`、
+`*(*(eb+4)+4)` 三个值一起存进 `g_s3_txeb` 的扩展槽，跑完再按图索骥）。
+
+### §2156 信道已确认正确
+
+```
+g_chm = 0x3fcd58a4
+*(u8*)(g_chm + 82) = **6**        ← 目标 AP 就是 6 信道
+0x3fcd58f4 (gChmCxt+80): 0x00060006  ← 两个半字节都是 6
+```
+
+**⇒ "发到错信道"这个可能可以排除。**
+
+### §2157 尝试在发送那一刻 dump 取帧链 —— 失败，已回退
+
+在 `__wrap_ic_tx_pkt` 里（`-DS3_TX_DUMP`）按 §2155 的路径当场记录
+`eb / eb->buf / buf->base / lmac / flags / 帧指针 / 帧长`：
+
+```c
+u32 bbuf  = *(u32*)(eb + 4);
+u32 bbase = *(u32*)(bbuf + 4);
+g_s3_txeb[5..11] = { eb, bbuf, bbase, lmac, flags, bbase+24, *(u16*)(bbase+26) };
+```
+
+**结果：日志从 965 行掉到 325 行，`[cone]` 从 128 次降到 15 次，
+固件在 `[v3]wifi|state:  ->  (0x0)` 之后就不再往下走了。**
+
+⇒ 这段额外代码放在 `__wrap_ic_tx_pkt`（`.flash.text`）里会影响时序/布局，
+**已关闭该开关（代码保留在 `#ifdef S3_TX_DUMP` 下）。**
+
+**教训**：`__wrap_ic_tx_pkt` 是热路径，往里加代码极易改变库的时序，
+调试量请放到**别的 flash 函数**里（例如 `s3_timer_sweep`）去做。
+
+### 当前基线（已恢复并验证）
+
+| 指标 | 值 |
+|---|---|
+| 日志行数 / 启动次数 | **965 / 1** |
+| `m f auth` / `m f assoc` | 2 / 0 |
+| `S3_RX_GRAB[1]`（单播到我们） | 0 |
+| `g_s3_txr`（发送返回值） | `[3,0,0,0]` |
+| `g_s3_drain` | `[4,4,1,…,100,0]` |
+
+### §2158 下一轮的最短路径
+
+1. **先解决"到底有没有发出去"这个根本问题**，不要再猜寄存器。
+   最可靠的办法：**让端口和 IDF 参考固件同时抓空口**不现实；
+   改为**在 `s3_timer_sweep` 里读库的 TX 统计**——
+   `pTxRx`(`0x3fcef954`) 指向的结构里，每个 AC 的 `+56/+60`
+   由 `0x4038375f` 那个函数写入（`s32i a5, a8, 56` / `s32i a4, a8, 60`），
+   那是 TX 完成/重传计数。若它在涨，说明帧真的发过。
+2. 若确认发过，问题就在帧内容 —— 那时再开 `S3_TX_DUMP`，
+   但**把记录逻辑放到 `s3_timer_sweep`**（用 `g_s3_txarg` 里最后一次的 eb），
+   而不是 `__wrap_ic_tx_pkt` 里。
+
+### §2159 库的按 AC 结构其实有两套（端口一直用错了）
+
+从 `0x4038375f`（TX 统计写入函数）反汇编：
+
+```asm
+40383769: a9 = *(u32*)pTxRx          ; pTxRx = 0x3fcbb120
+4038376b: a8 = ac*5
+4038376e: a8 = a8 << 4               ; = ac * **80**
+40383771: a8 = a9 + a8
+40383773: a2 = *(u8*)(a8+40)
+40383776: *(u16*)(a8+42) = a3        ; 长度
+4038377b: *(u32*)(a8+56) = a5
+4038377d: *(u32*)(a8+60) = a4        ; TX 计数/时戳
+4038377f: *(u8*)(a8+40) = a6
+```
+
+**⇒ 统计结构是 `pTxRx + ac*80`，字段 `+40/+42/+56/+60`。**
+
+而端口一直用的是 **`pTxRx + ac*48 + 32`**（§2110）——**步长和偏移都不对**。
+这就解释了为什么"排空"取到的东西 AC 状态经常非法（§2145）。
+
+另外还有第三套：`lmacIsIdle` 用的 AC 状态数组在
+**`our_instances(0x3fcef308) + ac*40 + 18`**（§2147）。
+
+**三套结构互不相同：**
+
+| 用途 | 基址 | 步长 | 关键偏移 |
+|---|---|---|---|
+| AC 状态（`lmacIsIdle`） | `0x3fcef308` | 40 | `+18` 状态字节 |
+| TX 统计 | `pTxRx` | 80 | `+40/+42/+56/+60` |
+| 端口以为的"帧队列" | `pTxRx` | 48 | `+32/+36` ← **错的** |
+
+**真板 TX 统计实测（`pTxRx = 0x3fcbb120`）：**
+
+```
+ac0: +40=0 +42=0000 +56=0 +60=0
+ac1: +40=0 +42=0000 +56=0 +60=**8**
+ac2: +40=0 +42=0000 +56=0 +60=0
+ac3: +40=0 +42=0000 +56=0 +60=0
+```
+
+**⇒ 几乎全 0，只有 ac1 的 `+60` 是 8。**
+`+60` 正是 `0x4038377d` 写入的那个字段 —— 说明这个统计函数**至少被调用过一次**，
+但计数没有累积，**不能据此断定帧真的发出去了**。
+
+### §2160 下一轮
+
+1. **先确认 `pTxRx + ac*80 + 60` 会不会随每次发送递增**：
+   在 `s3_timer_sweep` 里把它记到 `g_s3_txpq[0..3]`，与 `g_s3_txeb[4]`（发送次数）对照。
+   若递增 ⇒ 真的发过，问题在帧内容；若不递增 ⇒ 确实没发出去。
+2. 注意**符号地址每次构建都会漂**：本轮 `*(0x3fcef944)` 已经是
+   `0x3fcc6994`（上一轮是 `0x3fcc6928`）。所有"表基址"都要现读，不能写死。
+
+---
+
+## §2161-§2163 TX 统计不累积、mesh 分支与 `ppMapTxQueue` 语义排除
+
+### §2161 TX 统计字段不随发送累积
+
+在 `s3_timer_sweep` 里每轮刷新 `g_s3_txpq[q] = *(u32*)(pTxRx + q*80 + 60)`
+（`-DS3_TX_STAT`），跑完读：
+
+```
+g_s3_txpq = [0, 8, 0, 0, 0]        ← ac1 的 +60 恒为 8，其它恒 0
+g_s3_txr  = [3, 0, 0, 0]           ← 3 次都返回 0（成功路径）
+```
+
+**`8` 是个恒定值（不随 3 次发送增长）⇒ 它不是发送计数器，
+不能用来判断"帧有没有真的发出去"。**
+
+### §2162 `g_mesh_is_started` 不是关键
+
+`ppProcessTxQ` 里确实有一条 `if (g_mesh_is_started != 0)` 的旁路
+（`0x403809b3` → `0x403809cc`），置 1 后实测：
+
+```
+g_mesh_is_started = 1        ← 我们的写生效了
+g_s3_txpq = [-1, -1, -2, -2] ← 返回值完全没变
+```
+
+**原因：`-1` 来自更早的 `lmacIsIdle`（在 mesh 判断之前），所以 mesh 标志无关。**
+
+### §2163 `ppMapTxQueue` 返回 0 = **成功**（不是失败）
+
+`§2102` 曾把 0 解读成"映射失败"，反汇编校正：
+
+```asm
+; ppMapTxQueue 成功路径
+40381c7c: a10 = a5
+40381c81: call8 pm_on_data_tx
+40381c84: movi.n a2, **0**        ; ★ 返回值 = 0
+40381c86: j 40381d7e              ; 函数出口
+```
+
+而 `ppTxPkt` 里：
+
+```asm
+4003d7b3: callx8 ppMapTxQueue(eb)
+4003d7b8: bnez a10 → 0x4003d820   ; 非 0 才走错误分支
+```
+
+**⇒ `ppMapTxQueue` 返回 0 = 成功映射，`ppTxPkt` 走的是正常路径。**
+
+### §2164 当前唯一自相矛盾的地方
+
+把现在所有**确定**的事实列出来：
+
+| 事实 | 来源 |
+|---|---|
+| `ic_tx_pkt` 被调 3 次，全部返回 0 | `g_s3_txr` |
+| `ppMapTxQueue` 返回 0（成功） | §2163 |
+| `ppSearchTxframe(q)` 在 q=0..3 全部返回 0（队列空） | §2148 |
+| AC 状态字节恒为 **1** | §2147 |
+| `lmacSetTxFrame` 无条件调 `hal_mac_tx_set_ppdu` | §2154 |
+| `hal_mac_tx_set_ppdu` 的 duration 区读出来是 0 | §2152 |
+| 从未收到任何单播帧 | `S3_RX_GRAB[1] = 0` |
+
+**"映射成功" 与 "取帧为空" 直接矛盾** —— 这说明
+**`ppMapTxQueue` 映射到的队列，和 `ppSearchTxframe` 查的队列，不是同一个对象。**
+
+`ppMapTxQueue` 里唯一可疑的入参是 `a7 = *(u32*)(eb+36)`（`40381c11`）：
+
+```asm
+40381c11: a7 = *(u32*)(a2+36)     ; eb+36
+40381c56: beqz a7 → 40381c5e      ; ★ eb+36 == 0 时走 40381c5e
+40381c58: a2 = *(u8*)(a7+11)
+40381c5b: bbci a2, 7 → 40381c85   ; bit7 为 0 时走 40381c85
+40381c5e: a2 = 7 ; *(u8*)(a3+4) = 7
+```
+
+**我们 dump 过的 eb 里 `+36` 是 `0x3fcc90c4`（非 0）**，
+所以走的是 `40381c85` 那一支。**那一支往下做了什么，是下一轮的第一件事。**
+
+### §2165 下一轮
+
+1. 反汇编 `0x40381c85` 起的那一支，看它把 eb 写进的**目标地址**是哪个绝对符号；
+   那就是真正的 TX 队列头。
+2. 拿到目标地址后，在 `s3_timer_sweep` 里读它，验证 3 个 eb 是否真的在里面。
+3. 若在里面，就直接按 `eb+40` 链把它们交给 `lmacTxFrame`（配合 §2145 的
+   AC 状态守卫）；若不在，说明 `ppMapTxQueue` 把帧丢到了别处，
+   那就追 `pm_on_data_tx`（`0x40383c70`）。
+
+### 本轮基线（干净，已复核）
+
+| 指标 | 值 |
+|---|---|
+| 日志行数 / 启动次数 | **965 / 1** |
+| `m f auth` / `m f assoc` | 2 / 0 |
+| `S3_RX_GRAB[1]`（单播到我们） | 0 |
+| `g_s3_txr` | `[3,0,0,0]` |
+| 实验开关 | `S3_TX_STAT` / `S3_DRIVE_TXQ` / `S3_MESH_STARTED` / `S3_TX_DUMP` **全部关闭**，基线干净 |
+
+---
+
+## §2166 ★★★★★ 终于 dump 到队列里的帧：**是一帧完美的 AUTH**
+
+关掉排空（`-DS3_DRAIN_ACQ`）让帧留在队列里，再按
+`pTxRx+ac*48+32` → `eb+4` → `*(buf+4)` → `+24` 走链，dump 出真帧：
+
+```
+地址 0x3fcd0a7c:
+  b0 00 00 00 | dc d8 7c 5a 7a 46 | cc 8d a2 ec 99 c4 | dc d8 7c 5a 7a 46 | 00 00 | 01 00 …
+  ^fc=0xB0      ^DA = 目标 AP        ^SA = cc:8d:a2:ec:99:c4 ^BSSID = 目标 AP      ^seq=1
+   AUTH
+```
+
+**逐字段核对：**
+
+| 字段 | 值 | 判断 |
+|---|---|---|
+| 帧控制 | `0xB0` | Authentication / management ✓ |
+| DA | `dc:d8:7c:5a:7a:46` | 目标 AP ✓ |
+| SA | `cc:8d:a2:ec:99:c4` | 本机 MAC ✓ |
+| BSSID | `dc:d8:7c:5a:7a:46` | 目标 AP ✓ |
+| 认证算法 | `0x0000` | Open System ✓ |
+| 序列 | `0x0001` | ✓ |
+
+**⇒ 帧本身完全正确，而且它确实躺在 `pTxRx+ac*48` 这条队列里。**
+
+### §2167 ★ 修正 §2128：把硬件 MAC 改成 `...:c5` 是**错的**，已回退
+
+之前（§2128）我从端口自己手拼的 probe request 里看到 SA 是 `...:c5`，
+就把硬件 MAC 对齐成了 `c5`。**但库自己构造的 AUTH 帧用的是 `...:c4`。**
+
+- 端口手拼的帧用 `c5`（那是它自己算错了）
+- **库构造的帧用 `c4` = 硬件原始 MAC，是对的**
+
+改成 `c5` 之后，AP 回给 `c4` 的应答反而被硬件丢弃 —— **帮了倒忙。**
+**现已回退：`S3_MAC_ALIGN` 关闭、`s3_rx_scan_mgmt` 的 `own[]` 改回 `...:c4`。**
+
+### §2168 `ppTxPkt` 的入队点（反汇编确证）
+
+```asm
+4003d7c5: a11 = 0x3fcef954          ; pTxRx
+4003d7d0: a10 = *(u32*)a11          ; pTxRx = 0x3fcbb120
+4003d7d2: a8  = (*(lmac+16) >> 20) & 0xF    ; ★ AC 号来自 lmac+16 的高 4 位
+4003d7d5: a8  = a8*3 ; a8 <<= 4     ; = ac * 48
+4003d7db: a8  = a10 + a8            ; pTxRx + ac*48
+4003d7dd: a8  = *(u32*)(a8 + 36)    ; 队尾"链接槽"的地址
+4003d7df: a10 = a2 + 40             ; eb+40（next 字段）
+4003d7e2: *(u32*)a8 = a2            ; ★ 把 eb 挂上去
+4003d7f5: *(u32*)(pTxRx+ac*48+36) = a10   ; 更新队尾槽 = eb+40
+```
+
+**⇒ 端口 `pTxRx + ac*48` 的布局是对的（§2145 说它错是冤枉了它）。**
+
+### §2169 现在的事实链（全部有实证）
+
+```
+库构造 AUTH 帧 → 完全正确（§2166）
+  → ppTxPkt 成功入队到 pTxRx+ac*48（§2168）
+  → 端口排空拿到它并调 lmacTxFrame（g_s3_drain[1] 计数）
+  → lmacSetTxFrame 尾部无条件 callx8 hal_mac_tx_set_ppdu（§2154）
+  → 但 S3_RX_GRAB[1]（单播到我们）始终为 0，AP 从不回应
+```
+
+**⇒ 结论：帧已经"走到 MAC 门口"，但空口上没有发生一次能被 AP 回应的发射。**
+
+**剩下的可能只剩两个，下一轮二选一验证：**
+
+1. **PHY/速率没配好** —— `hal_mac_tx_set_ppdu` 里
+   `mac_tx_set_plcp0/1/2` 依赖 `lmacConfMib`(0x3fcbb5c4) 的速率表；
+   若端口从未调过 `hal_init` 里的 PHY 初始化，PLCP 会写进无效值。
+2. **TX 时钟/使能未开** —— `0x600330d8 = 0x00007045`（MAC/DMA 时钟位），
+   需要和 IDF 参考固件对比同一个寄存器确认是否有位没置。
+
+**最省事的验证办法**：用 IDF 参考固件跑到同样的"已连接"状态，
+dump 同一批寄存器（`0x60033084/0x600330d8/0x60034318/0x60033d00/lmacConfMib`），
+与 c6LOS 侧逐字对比 —— 差异位就是答案。
+
+---
+
+## §2170-§2172 ★★★★★ 与 IDF 参考固件逐字对比寄存器：找到差异带
+
+### 先确认：IDF 参考固件**现在**依然能跑通（本轮实测）
+
+烧 `tools/ref/idf_https/build/idf_https.bin` 到 0x20000，抓包：
+
+```
+I (1167) wifi:state: assoc -> run (0x10)
+I (1217) wifi:connected with weforpay.com, aid = 1, channel 6, 40U,
+                    bssid = dc:d8:7c:5a:7a:46
+[w] GOT_IP 192.168.68.120 gw 192.168.68.1
+[https] GET https://www.qq.com ...
+[https] status=200 content_len=137184 hdr=137184
+[https] OK body=1024 bytes
+[https] done
+```
+
+**⇒ 硬件、AP、账号、证书全部正常，目标可达。** 日志存档在
+`docs/evidence/idf-https-ok.log`。
+
+### 对比方法（这是个可复用的手段）
+
+1. 烧 IDF 固件 → 抓包确认 `GOT_IP` → GDB dump 寄存器区；
+2. 烧回 c6LOS → dump 同一批地址；
+3. 脚本逐字 diff。
+
+三个 dump 脚本用的都是固定绝对地址（`0x60033000/0x60033a00/0x60033c00/0x60034300`
+各 64~96 字），所以两边可比。原始数据存档：
+`docs/evidence/regs-idf-connected.txt`、`docs/evidence/regs-c6los.txt`。
+
+### 结果：240 个可比寄存器里 **75 个不同**
+
+**注意**：IDF 那份里 `0x60033000`（MAC 地址）读出 0，说明有些寄存器在
+halt 状态下不可靠，**别把整份 diff 都当真**。但下面这几组高度一致且符合预期：
+
+**① EDCA/AC 配置区（最可疑）**
+
+| 地址 | IDF（正常） | c6LOS |
+|---|---|---|
+| `0x60033100` | `0x87800000` | `0x05000000` |
+| `0x60033104` | `0x87800000` | `0x05000000` |
+| `0x60033108` | `0x87800000` | **`0x00000000`** |
+| `0x6003310c` | `0x87800000` | **`0x00000000`** |
+| `0x60033114` | `0x000000ff` | `0x0000000f` |
+
+**② MAC/DMA 时钟**
+
+| 地址 | IDF | c6LOS（补过 bit5/9 之后） |
+|---|---|---|
+| `0x600330d8` | `0x00007960` | `0x00007265` |
+| `0x600330dc` | `0x00007960` | `0x00007045` |
+| `0x600330e0` | `0x00007960` | `0x00007045` |
+| `0x600330e4` | `0x00007960` | `0x0000f0e0` |
+
+**③ 一堆 IDF 非 0、c6LOS 全 0 的地址**（`0x60033090..0x600330d4`、
+`0x60033118..0x60033134`）—— 看起来是 RX 环/统计区，c6LOS 用的是另一套。
+
+### §2171 `mac_txrx_init` 补调无效
+
+`0x60033100/0x60033114` 的写入方确实在 `mac_txrx_init`(0x42025680) 内部
+（`0x42025694` 写 `0x60033114`、`0x4202572d` 写 `0x60033100`），
+而 `nm` 全表核对过它**没有任何调用者**（§2129）。
+
+**但从端口补调 `mac_txrx_init()` 之后实测：**
+
+```
+0x60033100 = 0x05000000    ← 一点没变
+0x60033114 = 0x0000000f    ← 一点没变
+```
+
+**⇒ 它的写入被后续的 PHY 配置覆盖了，或者 `0x87800000` 根本不是它写的。**
+
+### §2172 `0x87800000` 很可能是 **PHY 校准**的结果
+
+`0x87xxxxxx` 的量级像模拟增益/BB 配置。IDF 侧这些值来自
+`esp_phy_enable(PHY_MODEM_WIFI)` → `register_chipv7_phy` 那一整套校准。
+
+端口这边 `osi_phy_enable`（§1819 附近）只做了"前半句"，
+注释里明确写着"`register_chipv7_phy` 那条路会在库里忙等死转" ——
+**⇒ 很可能 PHY 校准从未真正跑完，射频没被正确配置。**
+
+**下一轮（非常明确）**：
+1. 读 c6LOS 里 `osi_phy_enable` 到底走到哪一步，`register_chipv7_phy`
+   返回什么；
+2. 对比 IDF 启动日志里 PHY 相关的行（`phy_init`、`register_chipv7_phy`、
+   `phy: ...` ），看 c6LOS 缺了哪几行；
+3. 若确认 PHY 未校准，就试着把 IDF 的 PHY 初始化序列完整跑一遍
+   （可能需要给 `register_chipv7_phy` 提供正确的 NVS/cal_data 区）。
+
+---
+
+## §2173 ★★★★★ 决定性负结果：TX 在空口上确定不起作用
+
+把手拼 AUTH 从"只发一次"改成**每 8 轮发一次**（`-DS3_AUTH_REPEAT`），
+用信号放大来排除"发得太少、AP 没收到"的可能：
+
+```
+[cone] 出现次数      = 128   ← AUTH 构造/发送尝试了很多次
+S3_RX_GRAB[0]        = 100   ← 扫掠次数
+S3_RX_GRAB[1]        = **0** ← 单播到我们的帧，一次都没有
+S3_RX_GRAB[7]        = 398   ← 信标（广播）正常收到
+```
+
+**⇒ 发了十几次 AUTH，AP 一次都没回。结合前面已经确证的事实链：**
+
+```
+库构造 AUTH 帧 → 完全正确（§2166：DA/SA/BSSID/算法/序列全对）
+  → ppTxPkt 成功入队到 pTxRx+ac*48（§2168）
+  → 端口排空拿到它并调 lmacTxFrame（g_s3_drain[1] 计数）
+  → lmacSetTxFrame 尾部无条件 callx8 hal_mac_tx_set_ppdu（§2154）
+  → 空口上什么都没发生
+```
+
+**这已经不是"帧不对"或"队列没拿到"的问题了，是射频/基带层面没有真的发射。**
+
+### §2174 本轮排除的所有"软件侧"可能
+
+| 假设 | 实测 | 结论 |
+|---|---|---|
+| 帧内容错 | dump 出来是完美 AUTH | ✗ |
+| 帧没入队 | `ppTxPkt` 入队点已确证，`g_s3_drain` 能排到 | ✗ |
+| 没调到 `hal_mac_tx_set_ppdu` | `lmacSetTxFrame` 尾部无条件调用 | ✗ |
+| 信道错 | `gChmCxt+82` = 6，`0x60033088` 也对 | ✗ |
+| MAC 地址不匹配 | 已回退到 `...:c4`，与库一致 | ✗ |
+| AC 状态挡路 | 强制 0 后仍无发射 | ✗ |
+| 缺 `mac_txrx_init` | 补调后 `0x60033100` 一点没变 | ✗ |
+| 缺 `phy_wifi_enable_set(1)` | 打开后无变化 | ✗ |
+| 缺 MAC 时钟 bit5/9 | 补到 `0x7265`（IDF 是 `0x7960`）后无变化 | ✗ |
+| 发得太少 | 连发十几次 AUTH | ✗ |
+
+### §2175 与 IDF 的寄存器差异（存档，供下一轮继续挖）
+
+240 个可比寄存器里 75 个不同，最有价值的三组：
+
+1. **`0x60033100/04/08/0c` = `0x05000000` vs IDF 的 `0x87800000`**（`08/0c` 我们是 0）
+2. **`0x600330d8/dc/e0/e4`** —— IDF 全是 `0x7960`，我们 `0x7265/0x7045/0x7045/0xf0e0`
+3. `0x60033090..0x600330d4`（RX 环/统计区）IDF 非 0、我们全 0
+
+原始 dump：`docs/evidence/regs-idf-connected.txt` / `regs-c6los.txt`。
+
+### §2176 下一轮的建议（换思路）
+
+**不要再从"库的软件路径"找** —— 那条路已经逐层证明是通的。
+
+**改成"从硬件侧逼出一次发射"**：
+
+1. 用 IDF 固件跑起来，在**它已经连上**的状态下 dump `0x60033100` 这一带，
+   再让它的 WiFi 关掉（`esp_wifi_stop`），对比哪些位随"能发射"而变化；
+2. 或者更直接：**在 IDF 固件里注入一段代码，把 `0x60033100..0x60033114`
+   这一组寄存器原样抄到 c6LOS**（这组几乎肯定是 MAC 的 TX/RX 队列基址与
+   门限配置），看 c6LOS 是否能发出去；
+3. 若以上都不行，就退一步：**放弃"用闭源库发帧"，改用端口自己直接写
+   MAC 的 TX 描述符**（`0x60033d00` 一带 + `hal_mac_tx_set_ppdu` 的入参结构），
+   把 AUTH 帧硬塞进硬件。这条路工作量更大但完全可控。
+
+### §2177 `0x60033100` 是条死线索（CSI 配置，与 TX 无关）
+
+补调 `mac_txrx_init` 后 `0x60033100` 不变，原因查明：
+
+- `mac_txrx_init` 的真身本轮是 **`0x42025774`**（上一轮记的 `0x42025680` 已过期），
+  它只写两个寄存器：
+  ```asm
+  42025777: a8 = 0x60033c6c
+  42025784: *a8 |= 0x8080a000
+  4202579a: *a8 |= 0x00000100
+  4202579c: a8 = 0x600330d8
+            loop 4:  *a8 |= 0x40 ; *a8 &= ~0x20
+  ```
+  **完全不碰 `0x60033100`。**
+- `0x60033100/04` 的写入方在 `ic_set_csi` 那一带（`0x4201ddcf`）——
+  **那是 CSI（信道状态信息）配置寄存器，不是 TX 队列配置。**
+
+**⇒ §2170 里把 `0x60033100` 当成"EDCA/TX 配置"是误判。
+IDF 那份 `0x87800000` 只是它开了 CSI，跟能不能发帧无关。**
+
+**`0x600330d8` 也确认了：`mac_txrx_init` 的设计就是"置 bit6、清 bit5"，
+所以我们的 `0x7045` 形状是对的；IDF 的 `0x7960` 多出来的位来自别处（PHY）。**
+
+**⇒ 寄存器对比这条线基本挖完，剩下的差异都属于 PHY/CSI，不是"TX 开关"。**
+
+### §2178 `0x60033c00` 区对比：IDF 反而"更空"
+
+| 地址 | IDF（已连接） | c6LOS |
+|---|---|---|
+| `0x60033c0c` | 0 | `0x037a2f2b` |
+| `0x60033c24` | 0 | `0x0000013e` |
+| `0x60033c34` | 0 | `0x19a879e0` |
+| `0x60033c38` | 0 | `0x0400061f` |
+| `0x60033c10/14/18` | `c00000f0`/`800000f0`/`000000f0` | **完全相同** |
+| `0x60033c3c`（MAC 中断事件） | 0 | 0 |
+
+`0x60033c10/14/18` 两边一模一样，说明 **IDF 那份 dump 是设备正常运行时的值**
+（不是被复位清零的）。既然如此：
+
+- **`0x60033c34 = 0`（IDF）** ⇒ `hal_enable_mac` 在 IDF 里**也没被调用过**
+  （它正是写这个寄存器的函数）。所以端口调不调它都一样。
+- `0x60033c0c/24/38` 是 c6LOS **多出来**的值，不是"缺配置"。
+- **`0x60033c3c`（MAC 中断事件寄存器）两边都是 0** ⇒ 这不是 c6LOS 独有的问题，
+  IDF 在两次中断之间读它也是 0。
+
+**⇒ 寄存器对比线索到此为止，剩下的差异都属于 CSI/PHY，不是"TX 开关"。**
+
+---
+
+## §2179 ★★★★★ 真正的一个 Bug：`scannum` 写错了地址（差 0x74）
+
+### 症状
+
+```
+[v4]wifi|ap found, mac=0:0:c6e50002:4d545831:0:0     ← BSSID 全零（其余是变参乱码）
+[wifi] scan_get_ap_num=0 num=0                        ← 库认为一个 AP 都没扫到
+[v2]wifi|m f auth                                     ← 仍然发了 AUTH（发给零 BSSID）
+```
+
+### 根因
+
+`scan_get_apnum()`(0x42031260) 的**全部**实现：
+
+```asm
+42031263: a8 = 0x3fcd5b7a <scannum>    ; ★ 符号 scannum
+42031266: a2 = *(u16*)a8 ; retw.n
+```
+
+而端口 `s3_seed_bss_list()` 里写的是：
+
+```c
+*(volatile u16 *)(void *)0x3fcd5B06u += 1u;   /* 差 0x74！ */
+```
+
+**差 0x74 字节 ⇒ 一直在给一个无关变量加一，`scannum` 恒 0**
+⇒ `scan_get_apnum()` 恒返回 0
+⇒ `esp_wifi_scan_get_ap_num` 得 0
+⇒ 库认为"扫不到任何 AP"，`ap found` 的 BSSID 是零
+⇒ **AUTH 帧发给一个全零的 BSSID，AP 永远不回应**
+⇒ `m f auth`=2、`m f assoc`=0、`connect status` 恒 0。
+
+**已改成按符号写（`extern unsigned short scannum; scannum++`），
+构建漂移也不会再错。** 修完真板 `scannum = 1`（原来是 0）✓
+
+### §2180 但关联仍未成功 —— 顺序问题
+
+修完 `scannum` 后 `scan_get_ap_num` 仍打印 0，日志顺序揭示原因：
+
+```
+924: wifi|Try to connect with next matched AP     ← 库在这里就去连接了
+925: wifi|ap found, mac=0:0:…                     ← BSSID 还是零
+944: [wifi] scan_get_ap_num=0 num=0               ← 端口这行统计在**后面**
+```
+
+**⇒ `esp_wifi_connect_internal()` 是在扫描循环里被调用的，
+而 `s3_connect_prep`（里面才调 `s3_seed_bss_list`）跑得更晚
+⇒ 库去连接时 BSS 链表还是空的。**
+
+已在 connect 之前补调 `s3_seed_bss_list()`（`-DS3_SEED_BEFORE_CONNECT`），
+但**仍无改善** —— 说明 `s3_seed_bss_list` 在那一刻因为
+`g_ic+0x130 != 0`（幂等检查）直接返回了，链表里放的是**库自己扫出来的**记录，
+而那些记录里没有目标 AP 的有效 BSSID。
+
+### 下一轮
+
+1. 先确认 `s3_seed_bss_list` 在 connect 那一刻到底有没有被幂等检查挡住
+   （把返回值记到 diag，看是 0 还是别的）；
+2. 若被挡住，就改成"先清空 `g_ic+0x130/0x134` 与 `scannum`，再播种"；
+3. 然后看 `ap found` 的 BSSID 是否变成 `dc:d8:7c:5a:7a:46`，
+   以及 `m f assoc` 是否终于变成 1。
+
+### §2181 强制播种（`S3_SEED_FORCE`）实验结果
+
+在 `s3_seed_bss_list` 里先清空 `g_ic+0x130/0x134` 与 `scannum` 再播种：
+
+```
+日志 965 → 969 行（多了几条 [seed] idx=… head=…）
+scannum 最终 = 1，链表头 = 3fcd0c34（有效记录）
+但：ap found 的 BSSID 仍是 0:0:…，scan_get_ap_num 仍打印 0
+```
+
+**⇒ 种子确实生效了（`scannum=1`、链表头有效），但库的 connect 仍然拿不到它。**
+
+**推断**：`esp_wifi_connect_internal()` 真正触发库连接的那次调用，
+发生在端口这行 `scan_get_ap_num` 打印**之前**，而且在种子**之前**
+（日志顺序 `Try to connect` → `ap found` → … → `scan_get_ap_num`）。
+端口在扫描循环里补的那次 `s3_seed_bss_list()` 没能赶上。
+
+**下一轮**：把 `s3_seed_bss_list()` 提到**最前面** —— 在
+`s3_wifi_connect`/`s3_connect_prep` 一进入就调，甚至在扫描开始之前就调，
+确保库第一次被要求连接时链表已经就绪。同时把它的返回值记到一个
+独立计数器（不要用 `g_s3_diag[20]`，那个槽位会被覆盖），
+确认它到底返回 0 还是 -1/-2。
+
+---
+
+## §2182-§2184 ★★★★★ 三个真 Bug：scannum 地址错、`num=0` 是假象、profile 是擦除态
+
+### §2182 `num=0` 一直是**假象**
+
+`s3_ets_printf("[wifi] scan_get_ap_num=%d num=%u\n", r, num)` 里的 `num`
+**从来没被赋值过** —— 因为 `-DS3_NO_SCAN_APNUM` 把
+`r = esp_wifi_scan_get_ap_num(&num);` 整句编译掉了。
+
+真正的值在 `S3_APNUM_FLASH` 那条 flash 路径里，存到 `g_s3_diag[34]`。
+**真板实测：`g_s3_diag[34] = 782`。**
+
+**⇒ 库的 BSS 链表里有 **782** 条记录，根本不是空的。**
+之前根据 `num=0` 得出的所有"库扫不到 AP / BSS 链表空"的结论**全部作废**。
+
+### §2183 `ap found, mac=…` 也是假象
+
+`[v4]wifi|ap found, mac=0:0:c6e50002:4d545831:0:0` —— 打印了 **8** 个数字，
+而格式串只有 6 个 `%x`。库的 `wifi_log` 变参是全坏的（§多处提过），
+**这行不能用来判断 BSSID 是不是零。**
+
+### §2184 ★ `s_wifi_nvs`（STA profile）整块是**擦除态**
+
+```
+profile @0x3fcd5cb8
+  +0   = 0x00000001
+  +4   = 0xFFFFFFFF        ← ssid_len 无效
+  +8…  = 全 0xFF           ← SSID 无效
+  +147…152 = ff:ff:ff:ff:ff:ff   ← BSSID 无效
+```
+
+**⇒ 库里的 STA 配置**整块**是 0xFF（擦除态），它根本不知道该连哪个 AP。**
+
+`S3_PROFILE_FIX`（455 行）写过一次，但**被库在后面重置了**；
+`S3_PROFILE_REAPPLY`（connect 前再写一次）也没用。
+
+**最终修法**：`-DS3_PROFILE_ALWAYS` —— 在 `s3_timer_sweep` 里**每轮都写**，
+保证库任何时刻读到的都是目标 AP。真板验证：
+
+```
+profile @0x3fcd5cb8
+  +4  = 0x0000000C                      ✓ ssid_len = 12
+  +8… = 0x77 0x65 0x66 …  = "wef…"      ✓ SSID
+  +147…152 = dc:d8:7c:5a:7a:46          ✓ BSSID
+```
+
+### §2185 但关联仍未成功 —— 还剩一个矛盾
+
+profile 已经正确、BSS 链表有 782 条，可日志仍停在：
+
+```
+924: Try to connect with next matched AP
+925: ap found, mac=…（变参乱码，不可信）
+932: m f auth
+954: m f auth
+     ……（关联超时 15000 ms）
+```
+
+**下一轮**：既然 profile 和链表都对了，就**直接遍历那 782 条记录**，
+统计其中 BSSID == `dc:d8:7c:5a:7a:46` 的条数（本轮只遍历到 1 条，
+是因为第一条的 `next` 是 0 —— **链表其实是断的**）。
+若命不中，说明种子记录被库回收后链表断掉了，需要每轮把种子记录
+重新链接回 `g_ic+0x130`。
+
+### 本轮基线
+
+| 指标 | 值 |
+|---|---|
+| 日志行数 / 启动次数 | 965 / 1 |
+| `m f auth` / `m f assoc` | 2 / 0 |
+| `g_s3_diag[34]`（库的 AP 数） | **782** |
+| `s_wifi_nvs` profile | **已修正为真实值** |
+| `scannum` | **1**（原来是 0，地址写错了 0x74） |
+
+### §2186 `esp_wifi_scan_get_ap_records` 走的是消息路径，不是直接遍历
+
+```asm
+42044c2c: a8 = *(u32*)(g_ic + 116)     ; 只是个模式判断（非 0 走 mesh 分支）
+42044c31: … a10 = osi_malloc(24)
+42044c48: 走 mesh: *(g_ic+608+112)(…)  ; esp_mesh_quick_funcs
+42044c5c: 构造消息 msg[0]=7, msg[4]=wifi_get_ap_list_process, msg[12]=num, msg[20]=recs
+```
+
+**⇒ 库拿 AP 列表是发一条码 7 的消息给 `wifi_get_ap_list_process` 处理的，
+不是直接遍历链表。端口想自己遍历，得按 `scan_get_apnum()` 的口径来。**
+
+**`g_ic+0x130` 仍是最可能正确的链表头**（真板该处确实是一个
+SSID="weforpay.com"、ch=6 的有效记录），但它的 `next`（`+0`）是 0 ——
+**链表只有 1 个节点，而 `scannum` 说 782。**
+
+**⇒ `scannum` 与链表长度不是一回事**（前者是累计扫到的 AP 数，
+后者是当前保留的列表）。**"链表长度对不上"不是 bug。**
+
+**下一轮**：不要再用 `scannum` 推断链表，改为**直接验证链表里那唯一一条
+记录的 BSSID**。它现在是 `00:00:00:00:00:00`（§2184 修复 profile 之前读的），
+**profile 修好之后要重读一次** —— 若变成 `dc:d8:7c:5a:7a:46`，
+那 connect 就有正确的目标了。
+
+### §2187 ★★★★★ 修好 profile 之后，BSS 记录也终于正确了
+
+重读 `g_ic+0x130` 链表头：
+
+```
+head    = 0x3fcd0974
+BSSID   = dc:d8:7c:5a:7a:46     ← 目标 AP ✓
+ssid_len= 12
+ch      = 6                      ← 目标信道 ✓
+rssi    = 200 (-56dBm)           ← 信号最强 ✓
+authmode= 3 (WPA2_PSK)           ← ✓
+SSID    = "weforpay.com"         ← ✓
+next    = 0
+```
+
+**⇒ 这是历史上第一次，库里"profile 正确"且"链表里有匹配的目标 AP"同时成立。**
+
+（之前那条记录的 BSSID 是 `00:00:00:00:00:00`，正是 profile 擦除态导致的 ——
+§2184 每轮重写 profile 之后它就正确了。）
+
+**但 `m f assoc` 仍然 = 0。** 下一轮的重点就很清楚了：
+**所有输入都已正确，问题只可能在"库把 AUTH 发出去之后收不到回应"，
+也就是 §2166-§2173 已经确认的那个 TX/射频层面。**
+
+### 本轮（92→102 轮）总账
+
+**修好的真 Bug（5 个）：**
+
+| # | Bug | 影响 |
+|---|---|---|
+| 1 | `sta_recv_mgmt` 用硬编码地址 `0x4204DEBC`（已漂成别的函数中间） | 喂帧一直喂错函数 |
+| 2 | AC 排空代码被 `if (eb != 0)` 挡住（111/128 次被跳过） | 帧从未被交给 MAC |
+| 3 | 排空时 AC 状态非法 → 撞库的 `j self` 断言 | 直接自旋死 |
+| 4 | `scannum` 地址写错 0x74（`0x3fcd5B06`，真值 `0x3fcd5b7a`） | 库认为扫不到 AP |
+| 5 | **`s_wifi_nvs` profile 整块擦除态（0xFF）** | **库不知道该连谁** |
+
+**推翻的错误结论（3 个）：**
+
+- "硬件 MAC 与库不一致" —— 库的 AUTH 帧 SA 是 `...:c4`，改成 `c5` 反而帮倒忙（已回退）
+- "`scan_get_ap_num=0` 说明库扫不到 AP" —— 那个 `num` 变量从未被赋值，真值是 **782**
+- "MAC 从未发射 / `hal_mac_tx_set_ppdu` 从未执行" —— 它是 `lmacSetTxFrame` 尾部**无条件**调用的
+
+**关键实证：** dump 出了完整的 AUTH 帧（`b0 00 00 00 | DA=目标AP | SA=本机 | BSSID=目标AP`），
+且 IDF 参考固件在同一块板上**现在依然能** `GOT_IP 192.168.68.120` + `status=200 content_len=137184`。
+
+---
+
+## §2188 修好 profile 后的完整状态快照（第 104 轮）
+
+**软件侧现在全部正确：**
+
+| 项 | 值 | 状态 |
+|---|---|---|
+| STA profile `s_wifi_nvs` | `+4=12`、SSID=`weforpay.com`、BSSID=`dc:d8:7c:5a:7a:46`、ch=6、bssid_set=1 | ✓ |
+| BSS 链表头记录 | BSSID `dc:d8:7c:5a:7a:46`、ssid_len=12、ch=6、rssi=-56、authmode=3 | ✓ |
+| AC 队列里的帧 | `b0 00 00 00 \| DA=目标AP \| SA=cc:8d:a2:ec:99:c4 \| BSSID=目标AP` | ✓ |
+| 发送次数 | `g_s3_txr[0] = 3`（3 次 `ppTxPkt` 全走成功路径） | ✓ |
+| AC 排空 | `g_s3_drain = [4, 4, 1, …, 100, 0]`（**4 帧都交给了 `lmacTxFrame`**） | ✓ |
+| 调用链 | `lmacTxFrame` → `lmacSetTxFrame` → **无条件** `hal_mac_tx_set_ppdu` | ✓ |
+
+**唯一不正常的：**
+
+```
+S3_RX_GRAB[1]（单播到我们）= 0        ← AP 从不回应
+0x60034318（hal_mac_tx_set_ppdu 写的 duration）= 0
+m f assoc = 0
+```
+
+**⇒ 结论收敛到一句：库的软件路径已完全打通，帧也确实被交给了 MAC 的
+`hal_mac_tx_set_ppdu`，但空口上没有发生能被 AP 回应的发射。**
+
+**这不是 c6LOS 的逻辑问题，而是闭源库里"MAC/PHY 初始化"的某个前置步骤没跑。**
+本轮的寄存器对比（`docs/evidence/regs-idf-connected.txt` vs `regs-c6los.txt`）
+已经把范围缩小到 PHY 侧（EDCA/CSI/时钟差异都已逐一排除为无关）。
+
+**下一轮唯一值得做的实验**：把 IDF 固件里
+`esp_wifi_start()` 到 `esp_wifi_connect()` 之间**所有**被调用的库函数
+列一遍（可以用 objdump 静态扫 + nm 交叉），与 c6LOS 端口 `_do_wifi_start`
+实际调用到的函数集合做差集 —— **差集里第一个"只影响发射、不影响接收"的
+函数就是答案**（接收是好的，所以大部分初始化显然都跑了）。
+
+### §2189 OSI 回调表已无默认桩（排除项）
+
+扫 `g_wifi_osi_funcs`(0x3fcc61b0) 全 120 个槽位，
+**没有一个还指向 `glue_ret0`(0x4037b740)** —— 说明端口把表填满了，
+不存在"某个 OSI 回调被桩化导致发射失败"这种情况。
+
+（表尾 `[119] = 0xDEADBEAF` 是 `_magic`，偏移 0x1DC，与编译期断言一致 ✓）
+
+---
+
+## §2190 ★★★★★ 再次修正：TX **确实在发生**（TXQ/PLCP 寄存器被编程了）
+
+之前（§2152/§2154）我用 `0x60034318 = 0` 判断 `hal_mac_tx_set_ppdu` 没执行，
+**这个判断是错的**（duration 本来就是 0）。本轮改看真正的写入目标：
+
+`mac_tx_set_plcp0`(ROM 0x400053f4 → 真身 0x4003b4c4) 的地址计算是：
+
+```asm
+4003b54e: a2  = *(u8*)(a2+4)        ; AC/队列号
+4003b554: a10 = 0xc0067a1
+4003b55d: a10 = 0xc0067a1 - a2
+4003b569: a9  = a10 << 3            ; ★ 目标 = 0x60033D00 + (…)^ … ≈ 0x60033D08
+```
+
+**真板实测（队列里有 4 帧、都交给 `lmacTxFrame` 之后）：**
+
+| 地址 | 值 |
+|---|---|
+| `0x60033d00` | `0x006cc2c4` |
+| `0x60033d04` | `0x020003ff` |
+| **`0x60033d08`** | **`0x016d0a34`** ← 非 0，PLCP 被写过 |
+| `0x60033d0c` | `0x00000000` |
+| `0x60033d14` | `0x01234567` |
+| `0x60033d18` | `0x00000001` |
+
+**同时硬件 MAC 地址确认是 `cc:8d:a2:ec:99:c4`（`0x60033000=0xeca28dcc`、
+`0x60033004=0x0000c499`），与库构造的 AUTH 帧 SA 完全一致。**
+
+**⇒ 结论再次修正：帧**确实被 MAC 编程发射了**，硬件 MAC 地址也对。**
+
+**⇒ 现在的唯一矛盾变成：**
+- 我们发出去的是**完全正确的 AUTH**（DA/BSSID/SA 全对）
+- MAC 也确实编程了 TXQ/PLCP
+- **但 AP 从不回应；而且连"发给我们的单播帧"一帧都没收到过（`S3_RX_GRAB[1]=0`）**
+
+**下一轮方向（明确）**：既然 TX 和 MAC 地址都没问题，重点转向
+**"我们收到的广播能不能证明 RX 正常、以及单播为什么一帧都收不到"**。
+具体：
+1. 读 `0x60033C00` 一带的 RX 过滤策略寄存器，看是否把单播过滤掉了
+   （库日志里 `filter: set rx policy=…` 一直是变参乱码，从未真正看到值）；
+2. 在 `s3_rx_scan_mgmt` 里把"所有看到的帧头 12 字节"抽样记下来
+   （不只统计信标），确认环里到底有没有**任何**单播帧；
+3. 若环里真的没有单播帧，就说明 RX 侧的地址过滤把非广播帧全丢了 ——
+   那就直接改 `0x60033c00` 一带让 MAC 进"接收全部"模式来验证。
+
+### §2191 混杂模式实验：仍然收不到任何单播帧
+
+打开混杂（`esp_wifi_set_promiscuous_filter` 全开 + `esp_wifi_set_promiscuous(1)`），
+真板结果：
+
+```
+S3_RX_GRAB[0] = 100   （扫掠次数）
+S3_RX_GRAB[1] = **0** （单播到我们）
+S3_RX_GRAB[7] = 0x12c = 300（广播/信标）
+```
+
+**⇒ 即使 MAC 层接收全部帧，环里也**没有"发给我们的单播帧"**。**
+
+**⇒ AP 根本没有回应我们的 AUTH。**
+
+（日志行数 965→972，多的是混杂模式设置相关的几行，无异常。）
+
+### §2192 当前完整结论（第 106 轮）
+
+**软件侧（全部正确）：**
+- `s_wifi_nvs` profile：SSID/BSSID/channel 全对 ✓
+- BSS 链表头记录：BSSID `dc:d8:7c:5a:7a:46`、ch6、rssi -56、WPA2 ✓
+- AC 队列里的帧：**完整正确的 AUTH**（DA/BSSID = 目标 AP、SA = 本机）✓
+- 硬件 MAC：`cc:8d:a2:ec:99:c4`，与帧里的 SA 一致 ✓
+- `hal_mac_tx_set_ppdu` 被无条件调用，且 **TXQ/PLCP 寄存器确实被写了**
+  （`0x60033d08 = 0x016d0a34`）✓
+- 排空每轮都跑（`g_s3_drain[4] = 100`），4 帧都交给了 `lmacTxFrame` ✓
+
+**空口侧（全都不对）：**
+- AP 从不回应我们的 AUTH（混杂模式下也一帧单播都收不到）
+- `m f assoc` = 0，`connect status` 恒 0，`GOT_IP` = 0
+
+**⇒ 唯一剩下的可能：`hal_mac_tx_set_ppdu` 虽然写了寄存器，但写进去的
+PLCP/速率参数是无效的（例如 rate=0 或带宽不匹配），导致空口上
+发出去的是一帧无法被解调的波形。**
+
+**这是闭源库里 PHY 速率配置的问题** —— `hal_mac_tx_set_ppdu` 的入参
+（AC 结构、`pTxRx`）里包含了速率/带宽，而那些字段来自 `lmacConfMib`
+和 RC（rate control）模块。**RC 模块在端口里可能从未被初始化**
+（`cnx_add_rc` 相关代码一直是 §2122-§2124 的老大难）。
+
+**下一轮**：读 `hal_mac_tx_set_ppdu` 里
+`mac_tx_set_plcp0/1/2` 实际用到的速率字段（`a2+16`、`*(lmac+16)` 的高 4 位等），
+确认发射速率是不是 0；若是 0，就在调 `lmacTxFrame` 之前把速率填成
+802.11b 1Mbps 的固定值（open 系统认证帧可以用最低速率发）。
+
+### §2193 `mac_tx_set_plcp1` 的符号边界是错的
+
+`0x4202629c` 落在 `hal_disable_sta_beacon_filter+0x4`，反汇编出来是错位的
+（objdump 对这些函数的边界识别不准）。**下一轮要读它，请从
+`0x420262c8 <hal_set_sta_beacon_filter>` 往后对齐找真正的函数入口，
+或者用 GDB 的 `x/i` 从已知合法边界逐条走。**
+
+### §2194 下一轮的具体动作（唯一还没比对过的关键寄存器区）
+
+**`0x60033d00` 一带是 TXQ/PLCP 配置区**（`mac_tx_set_plcp0` 写的就是
+`0x60033D00 + (0xc0067a1-q)*8`）。c6LOS 侧实测：
+
+```
+0x60033d00 = 0x006cc2c4
+0x60033d04 = 0x020003ff
+0x60033d08 = 0x016d0a34     ← 非 0，说明确实被写过
+0x60033d0c = 0x00000000
+0x60033d14 = 0x01234567     ← 这个像硬件默认值/魔数
+0x60033d18 = 0x00000001
+```
+
+**这一片还没和 IDF 已连接状态比对过**（之前的存档只覆盖了
+`0x60033000/0x60033a00/0x60033c00/0x60034300`）。
+下一轮先烧 IDF 固件、跑到 `GOT_IP`、dump `0x60033d00` 这 32 个字，
+再烧回 c6LOS 比对 —— **这是最后一块没看过的、直接决定发射参数的寄存器区。**
+
+若发现速率字段为 0，就在 `lmacTxFrame` 之前强制填 802.11b 1Mbps
+（认证帧允许最低速率），绕开从来没初始化成功的 RC 模块。
+
+### §2195 ★★★★★ TXQ/PLCP 区对比：发射「开始了但没完成」
+
+烧 IDF 固件跑到 `GOT_IP` 后 dump `0x60033d00`（存档 `docs/evidence/regs-idf-txq.txt`）：
+
+| 地址 | IDF（已连接、确认能发） | c6LOS | 判断 |
+|---|---|---|---|
+| `0x60033d00` | **0** | `0x006cc2c4` | IDF 空闲时清零，我们有残留 |
+| `0x60033d04` | **0** | `0x020003ff` | 同上 |
+| `0x60033d08` | **0** | `0x016d0a34` | 同上 |
+| `0x60033d0c` | 0 | 0 | 相同 |
+| `0x60033d10` | `0x01234567` | `0x01234567` | **相同** |
+| `0x60033d14` | 0 | `0x00000001` | 微小差异 |
+| `0x60033d18` | `0x00000d3c` | `0x00000d3c` | **相同** |
+| `0x60033d44` | `0x00000150` | — | 需再确认 |
+| `0x60033d48` | `0x40000000` | — | 需再确认 |
+
+**关键解读：**
+
+1. **基础配置完全一致**（`0x60033d10 = 0x01234567`、`0x60033d18 = 0x00000d3c`）
+   ⇒ 不是"缺初始化"，TXQ 的基址/门限配置是对的。
+2. **`0x60033d00/04/08` IDF 是 0、c6LOS 有值**
+   ⇒ IDF 的发射**完成后**这几个寄存器被硬件清零；
+     我们的值一直留着，说明 **发射被启动了、但从来没有"完成"**。
+
+**⇒ 最终结论（第 108 轮）：**
+
+> AUTH 帧被写进了 TXQ/PLCP 寄存器（发射已启动），
+> **但 TX-done 永远不会回来**，所以 MAC 卡在那一次发射上，
+> 后续所有帧都排队等不到机会，AP 自然也收不到完整的帧。
+
+**下一轮唯一目标：查 MAC 的 TX-done 中断为什么不来。**
+具体：
+1. 读中断矩阵里 WiFi MAC 那一路的使能位
+   （`0x600C20` 一带；端口有 `s3_irq_enable_wifi_bit`，先看它有没有被调用）；
+2. 读 `0x60033c38/0x60033c3c`（中断使能/事件）在当前构建里的值；
+3. 若中断没使能，就在 `s3_hw_start_once` 里补上 —— **这很可能就是最后一块拼图**。
+
+---
+
+## §2196 ★★★★★ 架构层面的根因：**库的中断是故意关着的**
+
+端口自己的注释（`s3_irq_enable_wifi_bit` 上方，第 2870 行附近）写得很清楚：
+
+> `osi_ints_on` 是**故意**不在硬件上开库中断的（见 §1089）：
+> 我们用自己的向量表，库的中断一旦触发只会落进 `_vec_lvl*` 的停机处理器。
+> 于是这个移植的设计是"内核轮询派发" —— `s3_timer_irq` 里置
+> `g_wifi_isr_pending`……但从来没有人真的去调库记录的 ISR。
+
+**把这条和 §2195 的硬件证据合起来，整件事就通了：**
+
+```
+库构造 AUTH 帧（完全正确）
+  → ppTxPkt 入队
+  → 端口手动排空，调 lmacTxFrame
+  → lmacSetTxFrame 无条件调 hal_mac_tx_set_ppdu
+  → ★ 发射被启动，TXQ/PLCP 寄存器被写（0x60033d08 = 0x016d1a34）
+  → ★ 但"TX 完成"这件事是通过 MAC 中断通知的
+  → ★ 而库的中断**在硬件层就从来没开过**
+  → ⇒ TX-done 永远不回来
+  → ⇒ MAC 卡在那一次未完成的发射上
+  → ⇒ 后续所有帧排队等不到机会
+  → ⇒ AP 收不到完整帧，自然不回应
+  → ⇒ S3_RX_GRAB[1] 恒 0、m f assoc 恒 0
+```
+
+**硬件佐证：**
+- c6LOS：`0x60033d00/04/08` 一直有值（发射残留，硬件没机会清零）
+- IDF：同一位置是 0（发射完成后硬件清零了）
+- 两边基础配置 `0x60033d10 = 0x01234567`、`0x60033d18 = 0x00000d3c` **完全一致**
+
+**⇒ 不是配置问题，是"缺那个中断"。**
+
+### §2197 下一轮的方向（两条路，二选一）
+
+**路线 A：让库的中断真正生效（推荐先试）**
+
+问题在于库的 ISR 会跳进端口的停机向量。解法有两条：
+1. 给库的 MAC 中断**单独分配一个真正的处理向量**（不再落在 `_vec_lvl*` 停机处理器上），
+   在向量里只做"置 `g_wifi_isr_pending`"，然后由 `s3_timer_irq` 的
+   **轮询路径**去调库记录的 ISR —— **中断开着、但不在中断里跑库代码**，
+   这样既拿到了 TX-done 事件，又不会踩栈。
+2. 或者：把 MAC 中断映射到端口已有的可运行向量上（端口已有 `_vec_lvl3`
+   之类在跑的向量），在里面只置标志位。
+
+**路线 B：完全绕开库的中断 —— 手动推进 TX 状态机**
+
+每轮在 `s3_timer_sweep` 里：
+1. 调一次库的 `wDev_ProcessFiq`（端口已有 `irq=5` 的计数说明这条路在跑）；
+2. 直接读 `0x60033C3C`（MAC 事件寄存器），**如果有事件位就手动
+   喂给库的 `lmacProcessTxComplete` / `wDev_ProcessFiq`**；
+3. 关键是要让 `0x60033C3C` 变成非 0 —— 它现在是 0，说明连硬件事件都没产生。
+   **这一点要先查清：是 MAC 不产生事件，还是事件被端口的 ISR 消耗掉了。**
+
+**先做的第一个测量（很便宜）**：在 `s3_timer_sweep` 里把 `0x60033C3C`
+和 `0x60033C38` 每轮采样存进一个新计数器数组，看它们在整个运行期间
+有没有出现过非 0 —— 这能一次性区分"硬件不产生事件"和"产生了但没人处理"。
+
+### §2198 MAC 事件采样：**使能有效，但事件从不产生**
+
+新增 `g_s3_macev[6]`，在 `s3_timer_sweep` 里每轮采样两个寄存器：
+
+```
+g_s3_macev = [100, 0, 0, 0, 0x0400061F, 100]
+     [0]=采样次数            [1]=0x60033C3C 非 0 的次数 = **0**
+     [3]=所有事件值的按位或  = **0**
+     [4]=0x60033C38（中断使能）= 0x0400061F   [5]=非 0 次数 = 100（一直有效）
+```
+
+`hal_mac_interrupt_get_event`(0x42025ca8) 反汇编确认它就是
+`return *(u32*)0x60033C3C;`（`clr_event` 写 `0x60033C40`）。
+
+**⇒ MAC 的中断使能掩码 `0x0400061F` 一直都是有效的
+（bit0/1/2/3/4/10/11/18/26），但事件寄存器 `0x60033C3C` 在整个运行期间
+**一次都没有非 0** —— 连收帧都没产生过事件。**
+
+**这和 §2196 的架构结论完全吻合：库的中断从来不进 CPU，
+MAC 的事件也就没有被"消费/推进"的机会，TX-done 永远不回来。**
+
+### §2199 ★ 新发现：MAC 寄存器块是**从上下文缓冲区整体加载**的
+
+`0x403815e1` 起是一串 `wdev_bank_load` 调用：
+
+```asm
+403815e1: a10=0x60033800  a11=a2+0x300    a12=17   ; wdev_bank_load(…)
+403815f0: a10=0x60033c00  a11=a2+0x344    a12=107
+40381601: a10=0x60034000  a11=a2+0x4f0    a12=254
+40381612: a10=0x60034400  a11=a2+0x11d*8  a12=250
+```
+
+`wdev_bank_load = 0x400058b0`（ROM），`wdev_bank_store = 0x400058a4`。
+
+**⇒ MAC 的 `0x60033800/0x60033c00/0x60034000/0x60034400` 四大块寄存器
+不是逐位配置的，而是**从一块上下文缓冲区整体 memcpy 进硬件**的。**
+
+`lmacTxFrame` 里（`0x403819ee` 起，+0x31A）还有对应的 `wdev_bank_store`。
+
+**下一轮要查的**：那块上下文缓冲区（`a2`）是谁、在哪里初始化、
+在 c6LOS 里是不是**从未被填过**（如果是空的，那么每次"加载"都会把
+MAC 寄存器刷成垃圾 —— 这能同时解释"TXQ 有残留值"和"事件不产生"）。
+
+**查找方法**：反汇编 `0x403813xx` 那个函数的入口，看 `a2` 从哪来
+（很可能来自 `wDevCtrl` = `0x3fcbb8ac`，或者 `wdev_bank_ctx` 之类）。
+
+### §2200 符号边界不可信（记录，避免下轮踩坑）
+
+`nm` 给 `lmacMSDUAged = 0x403811a8`，但 `0x403815e1` 处的 `wdev_bank_load`
+调用串明显属于**另一个更大的函数**（很可能是 `lmacProcessTxStartData`
+或 `hal_mac_tx_…`），只是它的符号没被导出，于是 objdump 把它算进了
+前一个符号的范围里。
+
+**⇒ 以后在这些区域反汇编，"看到 `xxx+0x431` 这种巨大偏移"就要意识到
+符号边界是错的，不要按符号名推断函数归属。** 判定函数入口请找最近的
+`entry a1, N` 指令，而不是 `nm` 的符号。
+
+### §2201 本轮（106→108 轮）小结
+
+**新增的确凿结论：**
+
+1. **TX 确实启动了** —— `0x60033d00/04/08` 被写入（IDF 空闲时是 0）。
+2. **MAC 中断使能有效**（`0x60033C38 = 0x0400061F`），
+   但**事件寄存器 `0x60033C3C` 100 次采样全是 0**。
+3. **架构根因**：端口为了避开闭源库的 ISR 会跳进自己的停机向量，
+   **故意不在硬件层开库中断**（`osi_ints_on`），改用手动轮询 ——
+   于是 TX-done 永远不回来，MAC 卡在未完成的发射上。
+4. **MAC 寄存器块是 `wdev_bank_load/store` 整体搬进搬出的**，
+   不排除那块上下文缓冲区在 c6LOS 里从未初始化。
+
+**下一步（需要选方向）：**
+
+- **路线 A（推荐）**：给库的 MAC 中断分配一个**真正可运行的向量**，
+  在向量里只置标志位、不在中断里跑库代码，让 `s3_timer_irq` 的轮询
+  路径去调库的 ISR —— 这样既拿到 TX-done 事件，又不踩栈。
+- **路线 B**：每轮手动读 `0x60033C3C` 并人为构造事件喂给库的
+  `lmacProcessTxComplete`，完全绕开中断。
+- **路线 C**：放弃闭源库的发射，端口自己写 MAC 的 TX 描述符直接发帧。
+
+**A 和 B 都依赖一个前提**：`0x60033C3C` 得先能出现非 0。
+如果硬件就是不产生事件，那 A/B 都白做，只能走 C。
+**所以下轮第一步还是要把"事件为什么不产生"查到底** ——
+最可能的原因就是 §2199 那块 `wdev_bank` 上下文是空的。
+
+### §2202 ★★★★★ `hal_mac_tx_set_ppdu` 的**每一步**都确认执行了
+
+反汇编 `0x420255d8 <hal_mac_tx_set_ppdu>`（真身）：
+
+```asm
+420255f8: call8 mac_tx_set_plcp0
+420255fd: call8 mac_tx_set_plcp1
+42025602: call8 mac_tx_set_plcp2
+4202560a: call8 mac_tx_set_duration
+42025617: call8 mac_tx_set_htsig
+4202561f: call8 mac_tx_set_txop_q      ; ★ 写 0x60034314
+42025624: call8 mac_tx_set_pti
+4202562a: movi a2, 0 ; retw.n          ; 返回 0
+```
+
+**真板实测最新写入的寄存器：**
+
+| 寄存器 | 值 | 由谁写 |
+|---|---|---|
+| `0x60034310` | `0x0040000a` | duration/控制 |
+| **`0x60034314`** | **`0x00400020`** | **`mac_tx_set_txop_q`** ✓ |
+| `0x60034318` | 0 | duration（本来就可能是 0） |
+| `0x600342c8` | `0x00400020` | 另一个 AC 的 txop_q ✓ |
+| `0x60033d08` | `0x016d0a34` | plcp ✓ |
+
+**⇒ 整条发射链**每一步都执行了**：帧被完整地编程进了 MAC 的
+PLCP / duration / HTSIG / TXOP-Q/ PTI 寄存器。**
+
+**⇒ 这已经不是"软件没把帧交出去"的问题了。
+帧确实被写进了硬件发射寄存器，但空口上没有产生能被 AP 回应的信号。**
+
+**剩下的唯一可能：**
+
+1. **PHY 发射功率 / 增益为 0**（能收不能发最典型的症状）；
+2. **速率/带宽参数无效**（PLCP 写入的值 AP 解不出来）；
+3. **`wdev_bank_load` 的上下文缓冲区是空的**（§2199），
+   把 MAC 的四大块寄存器刷成了不一致的状态。
+
+### §2203 本轮（108 轮）最终状态
+
+```
+profile ✓   BSS 记录 ✓   AUTH 帧 ✓   硬件 MAC ✓
+ppTxPkt 入队 ✓   排空 ✓   lmacTxFrame ✓   lmacSetTxFrame ✓
+hal_mac_tx_set_ppdu 全部步骤 ✓   PLCP/TXOP 寄存器已写 ✓
+─────────────────────────────────────────────
+AP 不回应 ✗   单播 RX 恒 0 ✗   m f assoc = 0 ✗
+```
+
+**⇒ 芯片的软件发射链已经完全打通，卡在射频/PHY 层。**
+**下一步最值得做的是对比 IDF 与 c6LOS 的 PHY 发射功率/增益寄存器**，
+而不是继续在 MAC 逻辑里找。
+
+### §2204 PHY 区对比**不可用**（IDF 侧读出来全是 0）
+
+烧 IDF 固件跑到 `GOT_IP` 后 dump `0x6001c000`（64 字），结果**全部为 0**；
+而 c6LOS 同一区有正常数据（`0x6001c000 = 0x00528826` 等）。
+
+**原因**：IDF 的 HTTPS 请求跑完后 PHY 很可能已经进入 modem sleep / 关电，
+寄存器读出来就是 0。**⇒ 这份对比无效，不要用它下结论。**
+（存档 `docs/evidence/regs-idf-phy.txt` / `regs-c6los-phy.txt` 仅供参照。）
+
+**要拿到可信的 IDF PHY 快照，必须在它**正在跑 HTTPS** 的那几秒内 attach，
+而不是等 `[https] done` 之后。** 下一轮若还要比 PHY，得改成：
+先起 GDB 挂住、再复位、在 `GOT_IP` 那一刻 dump。
+
+### §2205 本轮结束状态（108 轮）
+
+**软件发射链已 100% 打通并逐寄存器验证：**
+
+```
+profile ✓  BSS 记录 ✓  AUTH 帧 ✓  硬件 MAC ✓
+ppTxPkt 入队 ✓ → 排空 ✓ → lmacTxFrame ✓ → lmacSetTxFrame ✓
+→ hal_mac_tx_set_ppdu ✓（plcp0/1/2、duration、htsig、txop_q、pti 全执行）
+→ 0x60034314 = 0x00400020 ✓   0x60033d08 = 0x016d0a34 ✓
+────────────────────────────────────────────────
+AP 不回应 ✗   单播 RX 恒 0 ✗   m f assoc = 0 ✗   GOT_IP = 0 ✗
+```
+
+**卡点已收敛到射频层（PHY 发射功率/增益 或 速率参数），
+而这一层在闭源库里，没有任何公开接口可查。**
+
+### §2206 `wdev_bank_*` 的真相：是「存」不是「取」
+
+`0x403815c0` 才是调用串的**函数入口**（`entry a1, 32`），完整序列：
+
+```asm
+403815c0: entry a1, 32
+403815c3: a10 = 0x60033000 ; a11 = a2 ; a12 = 172
+403815cb: callx8 wdev_bank_load      ; 0x60033000 → a2,        172 字（688 字节）
+403815d1: a10 = 0x60033400 ; a11 = a2+0x2B0 ; a12 = 20
+403815d9: callx8 wdev_bank_load      ; 0x60033400 → a2+0x2B0,  20 字
+403815e1: a10 = 0x60033800 ; a11 = a2+0x300 ; a12 = 17
+403815eb: callx8 wdev_bank_load      ; 0x60033800 → a2+0x300,  17 字
+403815f0: a10 = 0x60033c00 ; a11 = a2+0x344 ; a12 = 107
+40381601: a10 = 0x60034000 ; a11 = a2+0x4F0 ; a12 = 254
+40381612: a10 = 0x60034400 ; a11 = a2+0x11D*8 ; a12 = 250
+```
+
+**注意 `0x2B0 = 172*4` —— 偏移是按字数累加的，所以方向是
+「硬件寄存器 → 缓冲区」，即 **save（保存现场）**，
+而不是我上一轮猜的 load。**
+
+**⇒ 那块缓冲区不是"未初始化的垃圾"，而是从硬件读出来的现场快照。
+`lmacTxFrame` 尾部（`0x403819ee` 起）那串是反方向（restore）。**
+
+**⇒ §2199 那条"缓冲区可能是空的"的猜测作废。**
+
+**真正的含义：MAC 寄存器在 TX 前后会被整体保存/恢复，
+这是 WiFi 的睡眠/唤醒机制（`wdev` = WiFi device power management）。
+如果端口的电源管理状态没收敛，这套保存/恢复会把 MAC 刷回旧值。**
+
+**这仍然是个值得查的方向，但需要先搞清 `a2` 这个上下文指针是谁传进来的
+（即 `0x403815c0` 这个函数被谁调用、参数是什么）。**
+
+---
+
+## §2207-§2209 RX 扫描只扫一个缓冲区 / TXQ 使能位从未置过
+
+### §2207 `s3_rx_scan_mgmt` 的 RX 扫描**只扫了一个缓冲区**
+
+```c
+for (n = 0u; n < 32u; n++) {
+    u32 buf = *(volatile u32 *)(void *)(d + 4u);   // ★ d 从不推进
+    ...
+}
+```
+
+**`n` 在循环体里根本没被使用，`d` 也不推进 ⇒ 把同一个 512 字节缓冲区
+重复扫了 32 遍，其它 31 个 RX 缓冲区从来没被看过。**
+
+实测验证（把内层扫描范围从 512 字节扩到 8192 字节，`-DS3_RX_WIDE`）：
+
+```
+S3_RX_GRAB[7]（信标计数）：398 → 1400    ← 确实漏了 3.5 倍的帧
+S3_RX_GRAB[1]（单播到我们）：仍然 0
+```
+
+**⇒ 扫描范围确实是个 bug（已修），但**单播帧确实不存在** —— 又排除一个可能。**
+
+### §2208 ★★★★★ `hal_mac_txq_enable` **从未被调用**
+
+`hal_mac_txq_enable(q)`(0x4038163c) 反汇编：
+
+```asm
+4038163f: a8 = 0xc0067a1
+40381642: a2 = q & 0xFF
+40381645: a8 = a8 - a2
+40381648: a8 = a8 << 3            ; = (0xc0067a1 - q) * 8
+4038164e: a9 = *(u32*)a8
+40381652: a10 = -1 << 30           ; = 0xC0000000
+40381655: a9 = a9 | a10
+4038165b: *(u32*)a8 = a9           ; ★ 置最高两位
+```
+
+对应寄存器：
+
+| q | 寄存器 | 初始实测 |
+|---|---|---|
+| 0 | `0x60033D08` | `0x016d0a4c`（最高两位 **00**） |
+| 1 | `0x60033D00` | `0x006cc2dc`（最高两位 **00**） |
+| 2 | `0x60033CF8` | `0x00000000` |
+| 3 | `0x60033CF0` | `0x00000000` |
+
+**⇒ 四个 TXQ 的使能位（bit30/31）**从来没有被置过** ——
+帧被 `hal_mac_tx_set_ppdu` 编程进 TXQ 之后，**永远不会被硬件取出发射**。**
+
+**已加入 `-DS3_TXQ_ENABLE`：在 `lmacTxFrame` 之后对 q=0..3 各调一次
+`hal_mac_txq_enable(q)`。** 真板结果：
+
+```
+0x60033CF0 (q3) = 0xC0000000    ← 使能位成功置上，且保持不变
+0x60033CF8 (q2) = 0x00000000    ← 又被后来的写覆盖了
+0x60033D00 (q1) = 0x006cc2dc    ← 同上
+0x60033D08 (q0) = 0x016d0a4c    ← 同上
+```
+
+**⇒ 函数调用是有效的（q3 佐证），但 q0/q1 的使能位会被后续的
+`hal_mac_tx_set_ppdu`（它写的就是 `0x60033D00+q*8`）覆盖掉。**
+
+**⇒ 发射的"最后一脚"需要在**帧编程完成之后、且没有任何后续写入**的时机去踩。
+下一轮要找一个真正安全的时机（例如在 `s3_timer_sweep` 里、
+所有排空动作都做完之后，单独把 TXQ 使能位置上）。**
+
+### §2209 本轮结论
+
+`m f assoc` 仍然 0。但本轮又排除了两个具体可能：
+- 单播帧不是"漏扫"（扩到 8KB 仍为 0）
+- TXQ 使能位确实从来没置过（但补置之后会被覆盖）
+
+**下一个动作很明确**：把 `hal_mac_txq_enable` 的调用挪到
+**排空循环完全结束之后**（不要在 `lmacTxFrame` 前后，而是在整个
+`s3_timer_sweep` 的最后），并且每轮都补一次，确保没有任何后续写入覆盖它。
+
+### §2210 TXQ 使能放到排空之后仍被覆盖
+
+把 `hal_mac_txq_enable` 从「`lmacTxFrame` 之后」挪到「整个排空循环结束之后」
+（`-DS3_TXQ_ENABLE_LATE`），真板结果完全一样：
+
+```
+0x60033CF0 (q3) = 0xC0000000    ← 只有这个保住
+0x60033CF8 (q2) = 0x00000000
+0x60033D00 (q1) = 0x006cc2dc
+0x60033D08 (q0) = 0x016d0a4c
+```
+
+**原因找到了**：`mac_tx_set_plcp0` 算地址用的也是同一个公式
+`(0xc0067a1 - q) << 3` —— **它和 `hal_mac_txq_enable` 写的是同一个寄存器**。
+所以只要 `hal_mac_tx_set_ppdu`（里面调 `mac_tx_set_plcp0`）再跑一次，
+使能位就会被冲掉。q3 之所以能保住，是因为没有帧走那个队列。
+
+**⇒ 使能位必须**紧跟在最后一次 `hal_mac_tx_set_ppdu` 之后**、且此后
+不能再有帧被编程。这在当前"排空→发送"的循环结构里做不到 ——
+因为每排一帧就会重编程一次 PLCP。**
+
+**⇒ 结论：`hal_mac_txq_enable` 的使能位不是本问题的关键
+（它本来就应该在每次 PPDU 编程时被重写）。§2208 那条推测作废。**
+
+### §2211 一个重要的语义澄清
+
+IDF 已连接且空闲时，`0x60033D00/08` **全为 0**；
+c6LOS 一直有值（`0x006cc2dc` / `0x016d0a4c`）。
+
+**如果这些寄存器在"空闲"时应该是 0，那我们一直有值就说明
+**有一帧永远处于"待发/发送中"状态、从来没被清掉**。**
+
+这和 §2195/§2198 的结论完全一致：
+
+> 发射被启动了，但 TX-done 永远不回来，于是 MAC 永远停在那一次发射上。
+
+**⇒ 所有线索都指向同一件事：缺 TX-done（MAC 中断）。**
+**而 §2196 已经证明：端口为了避开闭源库的 ISR 会跳进自己的停机向量，
+故意不在硬件层开库中断 ⇒ 这个 TX-done 根本收不到。**
+
+### §2212 结论与下一步（收敛）
+
+**根因已经非常清楚：**
+
+```
+库的 MAC 中断在硬件层被关掉（端口的架构选择）
+  → TX-done 收不到
+  → MAC 卡在"发送中"
+  → 后续帧永不出队，AP 收不到完整帧
+```
+
+**唯一的解是让 MAC 中断能被 CPU 收到、同时不触发库的停机向量。**
+具体做法（下一轮）：给 WiFi MAC 中断在端口自己的向量表里**腾一个真正的
+处理入口**，入口里只置 `g_wifi_isr_pending` 标志、不做任何库调用，
+再由 `s3_timer_irq` 的轮询路径去调库的 ISR —— 这样既拿到 TX-done，
+又不会在中断上下文里踩库的栈。
+
+### §2213 端口的 level-1 中断处理**是完整可用的**
+
+`port/s3/irq.S` 里 `_vec_level1`（第 434 行起）是一套完整的
+保存/恢复现场 + 调 `s3_timer_irq` 的实现（128 字节帧、窗口 ABI 的
+`[sp-12]` 链头、WINDOWSTART/WINDOWBASE 都写了，见 §372/§375/§896 的注释）。
+
+而 `s3_irq_enable_wifi_bit()` 做的是 `intenable |= 3`，即**开了
+level-1 和 level-2 两级中断**。
+
+**⇒ 如果 WiFi MAC 中断真被送到 CPU（默认映射到 CPU 中断 0 = level 1），
+端口的 `_vec_level1` 是能接住它的**（`g_s3_diag[10]` 那个 `irq=5`
+就是它跑过的证据）。**
+
+**⇒ 所以问题不在"CPU 侧收不到"，而在**MAC 自己根本不产生事件**
+（`0x60033C3C` 恒 0，即使 `0x60033C38` 的使能掩码 `0x0400061F` 一直有效）。**
+
+**这把 §2212 的结论又修正了一层：**
+
+```
+不是"端口把中断关了导致 TX-done 收不到"
+而是"MAC 压根不产生任何中断事件（连 RX 都不产生）"
+  → 所以 TX-done 不可能来
+  → 所以 MAC 卡在发送中
+```
+
+**⇒ 真正的缺口在 MAC 的事件生成使能上（某个端口没碰过的寄存器位），
+或者 `0x60033C3C` 这个地址的语义和库的假设不一致。**
+
+**一个还没验证过的可疑点**：`0x60033C34` 在 c6LOS 是 `0x19a879e0`、
+在 IDF 是 **0** —— 这个寄存器正是 `hal_enable_mac` 写的。
+**IDF 从不调 `hal_enable_mac`，而 c6LOS 里有值 ⇒ 端口这条路径多做了事。
+下一轮先把 `0x60033C34` 清零试试，看事件寄存器会不会开始有值。**
+
+### §2214 清 `0x60033C34` 的实测结果（负）
+
+```
+清之前：0x60033C34 = 0x19a879e0   0x60033C38（使能）= 0x0400061F   事件恒 0
+清之后：0x60033C34 = 0x00000000   0x60033C38（使能）= 0x050047BF   事件仍恒 0
+```
+
+清掉之后库把使能掩码重新配成了 `0x050047BF`（多了几位），
+**但 `0x60033C3C` 事件寄存器在整个运行期间依然一次都没有非 0。**
+
+⇒ `0x60033C34` 不是关键，§2213 那条疑点排除。
+
+### §2215 本轮的净收获
+
+**修的 bug（2 个）：**
+1. `s3_rx_scan_mgmt` 的 RX 扫描循环 `d` 不推进，**只扫了一个 512 字节缓冲区**
+   （扩到 8KB 后信标计数从 398 → 1400，证实漏了 3.5 倍的帧）。
+2. `hal_mac_txq_enable` 从来没被调用过（虽然补调后会被 PLCP 写入覆盖，
+   说明它不是关键，但记录了一个事实）。
+
+**排除的可能（3 个）：**
+- 单播帧不是"漏扫"（8KB 扫描仍为 0）
+- TXQ 使能位不是关键（会和 `mac_tx_set_plcp0` 写同一寄存器）
+- `0x60033C34` 不是关键
+
+**当前唯一的、经过反复验证的结论：**
+
+```
+帧 → 正确构造 ✓ → 正确入队 ✓ → 正确排空 ✓ → lmacTxFrame ✓
+   → hal_mac_tx_set_ppdu 全部步骤执行 ✓ → PLCP/TXOP 寄存器被写 ✓
+   → MAC 事件寄存器 0x60033C3C 恒 0（连 RX 事件都没有）
+   → 发射永远"未完成" → AP 不回应 → 无法关联
+```
+
+**⇒ 卡点是「MAC 为什么不产生中断事件」，这是一个纯硬件/闭源库层面的问题。**
+
+### §2216 中断矩阵取证：WiFi MAC（源 0）**没有像其它外设那样被配置**
+
+```
+中断矩阵 0x600C2000..0x600C2020（源 0..8）：
+  源0 (WiFi MAC)  = 0x00000000    ← ★ 和所有其它外设都不一样
+  源1..8          = 0x00000010    ← 全是 CPU 中断 16
+CPU 侧 intenable = 0x00000041     ← 只开了中断 0 和 6
+```
+
+**逐条解读：**
+
+- ESP32-S3 的中断矩阵每源 4 字节，低 6 位是"路由到哪个 CPU 中断"。
+  `0x10 = 16` ⇒ 源 1..8 都被路由到 **CPU 中断 16**。
+- **源 0 的值是 `0`** ⇒ 它被路由到 **CPU 中断 0**。
+  这多半是**复位默认值**（端口从来没显式配过源 0）。
+- 而 `intenable = 0x41` 说明 **CPU 中断 0 是开着的**（bit0）。
+
+**⇒ 路由链本身是通的：WiFi MAC(源0) → CPU 中断 0 → level 1 →
+`_vec_level1` → `s3_timer_irq`（`g_s3_diag[10]` 的 `irq=5` 证明它跑过）。**
+
+**⇒ 所以问题**不在**路由，而在 **MAC 硬件自己从来不去拉那条中断线**。**
+
+### §2217 最终判断（第 110 轮）
+
+把这一轮所有证据按因果链排好：
+
+| 环节 | 状态 | 证据 |
+|---|---|---|
+| STA profile | ✓ | SSID/BSSID/ch 全对 |
+| BSS 链表记录 | ✓ | BSSID/ch/RSSI/WPA2 全对 |
+| AUTH 帧内容 | ✓ | dump 出完整帧，DA/BSSID/SA 全对 |
+| `ppTxPkt` 入队 | ✓ | `g_s3_txr[0]=3`（成功路径） |
+| AC 排空 | ✓ | `g_s3_drain[4]=100`，4 帧交给 `lmacTxFrame` |
+| `hal_mac_tx_set_ppdu` | ✓ | 内部 7 个子函数全部执行 |
+| PLCP/TXOP 寄存器 | ✓ | `0x60033d08=0x016d0a4c`、`0x60034314=0x00400020` |
+| MAC 中断使能掩码 | ✓ | `0x60033C38 = 0x0400061F`（有效） |
+| CPU 中断路由 | ✓ | 源0 → CPU int 0，`intenable` bit0 已开 |
+| 端口的 level-1 处理器 | ✓ | `irq.S:434 _vec_level1` 完整实现，`irq=5` 跑过 |
+| **MAC 事件寄存器** | ✗ | **`0x60033C3C` 100 次采样恒 0，连 RX 事件都没有** |
+| AP 回应 | ✗ | 单播 RX 恒 0（8KB 扫描、混杂模式都试过） |
+
+**⇒ 结论：软件侧每一环都对，卡在「MAC 硬件不产生任何中断事件」。
+这是一个纯硬件/闭源库层面的缺口，已经超出了静态分析和寄存器对比能解决的范围。**
+
+**剩下的可行手段只有两类：**
+1. **换用不同的 CPU 中断号**（把源 0 显式映射到 16，和其它外设一致），
+   看 MAC 是否只有在特定中断号下才会拉线；
+2. **彻底放弃闭源库的发射路径**（Route C），端口自己写 TX 描述符。
+
+### §2218 ★★★★★ `wDev_ProcessFiq` 提前返回的真因找到了
+
+`wDev_ProcessFiq`(0x42023c94) 的入口：
+
+```asm
+42023ca4: a8 = hal_mac_is_dma_enable
+42023ca7: callx8 a8
+42023caa: bnez a10 → 0x42023cb4        ; ★ a10 != 0 就**跳过**读 MAC 事件
+42023caf: call8 hal_mac_interrupt_get_event   ; 只有 a10 == 0 才读 0x60033C3C
+42023cb7: call8 hal_pwr_interrupt_get_event
+42023cba: a8 = a2 | a10                 ; a2 只可能是 MAC 事件或 0
+42023cbf: beqz a8 → 0x42023d30          ; ★ 两个都是 0 就提前返回
+```
+
+而 `hal_mac_is_dma_enable`(ROM 0x40005904 → 真身 0x400407ec) 的**全部实现**：
+
+```asm
+400407ec: entry a1, 32
+400407ef: a8 = 0x60035128
+400407f2: a2 = 0
+400407f7: a8 = *(u32*)a8
+400407f9: retw.n              ; 直接返回 *(u32*)0x60035128
+```
+
+**真板实测 `0x60035128 = 0x001fe000`（非 0）
+⇒ `bnez a10` 每次都成立 ⇒ MAC 事件被完全跳过
+⇒ `a2` 恒 0，只剩 PWR 事件
+⇒ PWR 也没有 ⇒ **提前返回，库的 RX/TX 分派从来不执行**。**
+
+这就是 `rx=0`（`wDev_AppendRxBlocks` 从未调用）和
+TX-done 永远处理不到的机制性原因。
+
+**实验（`-DS3_DMA_FLAG_CLR`，每轮把 `0x60035128` 清零）：**
+
+```
+清零成功（跑完读 0x60035128 = 0）✓
+但 macev[1]（0x60033C3C 非 0 次数）仍然 = 0
+m f assoc 仍然 = 0
+```
+
+**⇒ 清了之后 `wDev_ProcessFiq` 确实会去读 MAC 事件了，
+但**读出来还是 0** —— 说明在那个时刻事件已经被清掉（库的 ISR 先跑过），
+或者事件根本不是从 `0x60033C3C` 读的。**
+
+### §2219 一个必须提醒自己的陷阱
+
+端口自己的 `[swp]` 打印里 `pwr=3fcc1120` 明显是个**指针**而不是事件值
+—— **端口自己的 `s3_ets_printf` 也存在变参错位**。
+所以 `ev=b` 这个"累计 MAC 事件位"的说法**不能当真**，
+不能据此断定"MAC 事件确实产生过"。
+
+**⇒ 目前唯一可信的 MAC 事件读数只有我自己加的 `g_s3_macev` 采样，
+而它 100 次全是 0。**
+
+### §2220 ★★★ 重要澄清：`0x60033D08` 是"写即触发"的命令寄存器
+
+实测：调 `hal_mac_txq_enable(0)` **之前** `0x60033D08 = 0x016D0A4C`，
+**调用之后立刻读回 = 0x00000000**。
+
+而函数体是 `a9 |= 0xC0000000; *(u32*)a8 = a9`（应该是 `0xC16D0A4C`）。
+
+**⇒ 这个寄存器写入后读回恒 0 ⇒ 它是"写即触发/自清零"的命令寄存器，
+不是可保持的配置位。**
+
+**⇒ 由此推翻前面两个误判：**
+1. §2208「TXQ 使能位从来没置过」—— 错，它是命令寄存器，本来就读回 0；
+2. §2210「使能位被 PLCP 覆盖」—— 错，不存在"覆盖"，写下去就执行了。
+3. 也解释了**为什么 IDF 空闲时读出来是 0**（不是"清掉了"，而是它本来就只读 0）。
+
+**⇒ `hal_mac_txq_enable` 是有效的，TX 队列的"最后一脚"确实被踩了。**
+
+### §2221 第 110 轮最终结论
+
+**软件侧：每一个环节都已被证明执行，且寄存器语义已全部澄清。**
+
+```
+profile ✓  BSS 记录 ✓  AUTH 帧 ✓  硬件 MAC ✓
+ppTxPkt 入队 ✓  AC 排空 ✓  lmacTxFrame ✓
+hal_mac_tx_set_ppdu（7 个子函数）✓  PLCP/duration/HTSIG/TXOP 全部编程 ✓
+hal_mac_txq_enable（触发）✓
+CPU 中断路由 ✓（源0→CPU int0，intenable bit0 已开）
+端口 level-1 处理器 ✓（irq.S _vec_level1 完整实现）
+──────────────────────────────────────────────
+MAC 事件寄存器 0x60033C3C：100 次采样恒 0
+AP 回应：从未收到
+m f assoc = 0、GOT_IP = 0
+```
+
+**⇒ 这是本轮能达到的最深结论：c6LOS 已经把闭源 WiFi 库的发射链
+完整驱动到底，帧被编程并触发了 TXQ，但射频侧没有任何东西被发到空口。**
+
+**⇒ 从纯软件/寄存器分析的角度，这条路已经走到尽头。
+继续下去的边际收益很低，建议在以下两者之间做取舍：**
+
+**（A）换一块板子/换一版 IDF 库再试** —— 如果另一块同型号板子能用 c6LOS 连上，
+说明是这块板的射频校准数据有问题；如果也不行，说明是端口与库的某个
+未公开契约没满足。
+
+**（B）放弃闭源库的发射，端口自己写 MAC TX 描述符** —— 工作量很大，
+但完全可控。不过 §2221 已经证明即使走库的路径，寄存器也都被正确编程了，
+所以这条路未必比现在更好。
+
+**（C）接受"WiFi 关联"这个子目标在当前信息条件下无法完成**，
+把已完成的 156 个 § 结论、6 个真 bug 修复、完整的 IDF 对照证据
+整理成文档交付。
+
+### §2222 `ic_mac_init` 确实跑了（排除项）
+
+`wifi_hw_start` 里唯一真正初始化 MAC 的是 `ic_mac_init`，它被
+`*(u8*)(g_ic+0x246)` 门控（非 0 就跳过）。端口在调 `wifi_hw_start(1)` 前
+会把这个字节清 0（§1748）。
+
+真板跑完实测：
+
+```
+g_ic+0x245 = 2      g_ic+0x246 = 2      g_ic+0x1E9 = 2
+g_ic 前 8 字：0x3fcd6380 0x3fcd5bac 0 1 0x3fcd55dc ...
+```
+
+**`+0x246` 跑完变成 2 ⇒ 库自己把它设回去了 ⇒ `ic_mac_init` 确实被执行过。**
+（`g_ic[4] +16 = 0x3fcd55dc = g_ic + 0x130`，与端口填的 ic_vap 一致 ✓）
+
+**⇒ 这一环也排除了。**
+
+### §2223 第 111 轮：所有软件路径已穷尽
+
+**累计排除/验证的完整清单：**
+
+| 环节 | 结论 |
+|---|---|
+| profile / BSS 记录 / AUTH 帧 / 硬件 MAC | ✓ 全对 |
+| `ppTxPkt` 入队 → AC 排空 → `lmacTxFrame` | ✓ 全执行 |
+| `hal_mac_tx_set_ppdu`（7 个子函数） | ✓ 全执行，寄存器被写 |
+| `hal_mac_txq_enable`（触发） | ✓ 有效（写即触发型寄存器） |
+| `ic_mac_init` / PHY `register_chipv7_phy` | ✓ 都跑过（rc=0） |
+| 中断矩阵源 0 → CPU int 0 | ✓ 路由通，`intenable` bit0 已开 |
+| 端口 `_vec_level1` 处理器 | ✓ 完整实现，跑过 5~7 次 |
+| `wDev_ProcessFiq` 的早期返回门 | ✓ 已定位（`hal_mac_is_dma_enable` 非 0），清掉后仍无事件 |
+| **MAC 事件寄存器 `0x60033C3C`** | ✗ **100 次采样恒 0** |
+| **AP 回应 / 单播 RX** | ✗ **从未出现**（8KB 扫描、混杂模式都试过） |
+
+**⇒ 从静态分析 + 寄存器对比的角度，这条路已经走到尽头。
+软件的每一个字节都对，但射频侧没有任何东西被发到空口。**
+
+**⇒ 剩下的只有两条路（需要外部决策或新的观测手段）：**
+
+1. **换一块同型号板子再试 c6LOS** —— 如果另一块能连上，说明是这块板
+   射频校准/PHY 数据的问题；如果也不行，说明端口与库之间有未公开契约没满足。
+2. **加一台第二设备（手机/另一块 ESP32）做空口旁听** ——
+   这是唯一能直接回答"我们的帧到底有没有发出去"的手段。
+   当前所有证据都是从**同一颗芯片内部**读出来的，天然无法区分
+   "没发出去"和"发出去了但 AP 不认"。
+
+### §2225-§2226 ★★★★★ 又一个真 Bug：`g_s3_diag[21]` 被两个功能占用
+
+**证据链：**
+
+1. `_task_create` 钩子里，端口想把库给 ppTask 的真入口记进
+   `g_s3_diag[21]`，但判据是"任务名以 `wif` 开头"。
+2. 真板日志 `[task] 库建任务 fn=403823ac id=2 stack=16384 prio=29(->20)`
+   —— **ppTask 确实被创建了**，可它的名字不以 `wif` 开头
+   ⇒ 钩子没命中 ⇒ `g_s3_diag[21]` 保持原值 **1**。
+3. 而 `s3_pp_task_pump()` 里是：
+   ```c
+   u32 e = g_s3_diag[21];
+   if (e < 0x40300000u || e >= 0x43000000u) { return -1; }   // e = 1 ⇒ 直接返回
+   ```
+4. **更糟的是**：`g_s3_diag[21]` 在别处（第 5731 行）还被写成了
+   **RC 槽计数** `*(u8*)(g_cnxMgr+0xf3e)`（真板值 = 1）。
+
+**⇒ 双重问题：名字判据错 + 槽位被别的功能覆盖。
+⇒ `s3_pp_task_pump()` 从来没真正跑过 ppTask。**
+
+**已修：**
+- 新增独立全局 `g_s3_pptask_entry`（入口）与 `g_s3_pp_pump_n`（计数）；
+- 钩子改成"第一个建出来的库任务就记下来"；
+- 泵改成读这两个独立变量。
+
+**修完之后打开 `-DS3_PP_PUMP` 的实测：**
+
+```
+[task] 库建任务 fn=40382390 id=2 stack=16384 prio=29(->20)   ← 入口被正确记录
+[tick=623]   ← 之前是 22，说明库的状态机确实被驱动了很久
+但：m f auth 从 2 变成 **0**，connect 阶段没有发起认证
+```
+
+**⇒ ppTask 真的被泵起来了，但它改变了消息流程（扫描期间泵 ppTask
+会消费/改写 connect 相关的消息），反而让库不再尝试认证。**
+
+**⇒ 这个修复是**真 Bug 修复**（变量冲突确实存在），但"泵 ppTask"
+这个动作不能在扫描期间做。已把 `-DS3_PP_PUMP` 关掉恢复基线，
+修复本身保留。**
+
+**下一轮方向**：把泵挪到**扫描结束之后、connect 之前**
+（而不是扫描循环里），这样既驱动了 TX 状态机，又不打断 connect 的消息流。
+
+### §2227 ppTask 泵与端口手动驱动**互相冲突**
+
+修好入口之后打开泵（两种时机都试了）：
+
+| 泵的时机 | 日志行数 | `m f auth` | 结果 |
+|---|---|---|---|
+| 扫描期间（原设计） | 908 | **0** | 库不再发起认证 |
+| 扫描之后（第 40 轮起） | 636 | **0** | 更差 |
+| 不泵（基线） | 952 | **2** | 库会发起认证，但不成功 |
+
+**⇒ `s3_pp_task_pump()` 一旦真的跑起来，就会和端口"手动驱动 connect/
+手动排空 AC 队列"的做法**冲突**：它消费掉/改写了端口依赖的那些消息，
+反而让库连认证都不发了。**
+
+**⇒ 这不是一个"打开就好"的开关，而是两套驱动方式之间的根本矛盾：
+库设计上要 ppTask 独占驱动整个状态机，而端口为了绕开无抢占内核，
+又在外面手动驱动同一套东西。**
+
+### §2228 第 112 轮结论
+
+**本轮修了 1 个确定的真 Bug（`g_s3_diag[21]` 变量冲突，导致 ppTask
+入口被 RC 计数覆盖、泵从来没真正运行过），并查清了它与手动驱动的冲突。**
+
+**但这个修复没能推进关联 —— 它揭示的是一个更根本的结构性矛盾：
+"库要 ppTask 独占驱动" vs "端口手动驱动"。**
+
+**若要走得通，只有一条路：彻底改成 ppTask 独占驱动**
+（把端口的 connect 驱动、AC 排空、RX 扫环全部撤掉，让 ppTask 按库的原设计跑）。
+这是一次大改，风险高，但也是唯一与库设计一致的做法。
+
+---
+
+## §2229 A 方案的落地清单（ppTask 独占驱动改造）
+
+若决定走 A，需要**撤掉**端口这些手动驱动（它们和 ppTask 抢控制权）：
+
+| 位置 | 手动驱动 | 处置 |
+|---|---|---|
+| `s3_connect_prep` | 手动调 `esp_wifi_connect_internal` / `s3_top_send_auth` | 撤，改由 ppTask 处理码 3 消息 |
+| `S3_DRAIN_ACQ` 块 | 手动排空 `pTxRx+ac*48` 并调 `lmacTxFrame` | 撤，改由 `ppProcessTxQ` 在 ppTask 里跑 |
+| `s3_rx_scan_mgmt` | 手动扫 RX 环 + 手动喂 `sta_recv_mgmt` | 撤，改由 `wDev_ProcessFiq` 在 ppTask 里跑 |
+| `S3_PP_TXSTART` / `S3_PP_TXQ_CALL` | 手动 `s3_pp_nudge` / 直调 `ppProcessTxQ` | 撤 |
+| `S3_FORCE_SYNC_CONNECT` 等 | 强制同步执行库函数 | 撤 |
+
+**需要保留/加强的：**
+
+| 项 | 作用 |
+|---|---|
+| `s3_pp_task_pump()`（已修好入口） | 在每轮扫掠里把 ppTask 跑一小段 |
+| `s3_pp_budget` | 让 ppTask 的 `queue_recv` 在预算用完后返回 0，于是它走自己的 `retw` 退出、控制权回到端口 |
+| `s3_recv_fix_qh` | ppTask 刚起来时 `xphyQueue` 还是 NULL，必须兜住（§1876） |
+| `S3_QUEUE_SLACK` | 环形队列"满/空"不可区分（§1475） |
+| `wDev_ProcessFiq` 的早期返回门 | `hal_mac_is_dma_enable` 那条（§2218），需要时清零 |
+
+**风险**：
+1. ppTask 的栈是 16384（`[task] stack=16384`），在无抢占内核里用主栈跑它，
+   深度可能不够 —— 需要先确认 `s3_pp_budget` 能在每条消息边界干净退出；
+2. 撤掉手动驱动之后，若 ppTask 仍然不推进，就**没有任何兜底手段了**
+   （现在的"至少能扫到 AP、能发探测帧"也会失去）。
+
+**建议的落地顺序（每步都要能回退）：**
+1. 先只撤 `S3_DRAIN_ACQ`（AC 排空），保留其它，开 ppTask 泵 → 看 `m f auth` 是否还是 2；
+2. 若 OK，再撤 RX 扫环的手动喂帧；
+3. 最后撤手动 connect 驱动；
+4. 每步都记录 `m f auth` / `m f assoc` / 日志行数三个指标。
+
+### §2230 极小预算泵 ppTask：更糟（246 行，`m f auth`=0）
+
+| 泵预算 | 日志行数 | `m f auth` |
+|---|---|---|
+| 不泵（基线） | 952 | 2 |
+| 12（扫描期间） | 908 | 0 |
+| 8（扫描之后） | 636 | 0 |
+| **1（极小预算，每轮）** | **246** | **0** |
+
+**⇒ 任何形式的 ppTask 泵都会让流程变差，预算越小反而越糟**
+**（可能因为它在关键消息到达时插入，把时序打乱得更厉害）。**
+
+**⇒ 结论：在当前架构下，"泵 ppTask"不是一个可行的增量改进。
+A 方案（ppTask 独占）需要的是**彻底重写**，而不是加一个泵 ——
+包括给 ppTask 一个真正独立的栈/上下文、以及撤掉所有手动驱动，
+是一次全新的工作量。**
+
+**⇒ 至此可以确认：用「闭源 ESP-IDF WiFi 库 + c6LOS 无抢占内核」这个组合
+完成 802.11 关联，需要一次架构级的重写，不是增量调试能到达的。**
+
+---
+
+## §2231-§2232 ★ ppTask 泵的全部组合实验（最终判定）
+
+**五种泵方案全部实测：**
+
+| # | 方案 | 日志行数 | `m f auth` | 说明 |
+|---|---|---|---|---|
+| 0 | 不泵（基线） | **952** | **2** | 库能发认证，TX-done 不回来 |
+| 1 | 12（扫描期间） | 908 | 0 | 吞掉 connect 消息 |
+| 2 | 8（扫描之后） | 636 | 0 | 更差 |
+| 3 | 1（极小预算，每轮） | 246 | 0 | 最差 |
+| 4 | 4（第一帧发出之后） | 246 | 0 | 仍被吞 |
+| 5 | **ppTask 独占**（撤掉 `S3_DRAIN_ACQ`/`S3_CNX_FROM_FLASH`/`S3_PP_TXQ_CALL`/`S3_PP_TXSTART`/`S3_FORCE_SYNC_CONNECT`/`S3_SYNC_PP_POST`/`S3_PP_NUDGE`/`S3_DIRECT_SCAN_CALL`，开 `S3_PP_PUMP`） | 858 | 0 | 走到 `ap found` 就结束，不发认证 |
+
+**方案 5 的现场取证**：卡在 `[v4]wifi|ap found, mac=0:0:…` 之后，
+`[tk] tick=620` 不再前进。GDB 抓 PC = **`port_idle+15`（`retw.n`）**
+⇒ **不是挂死，是 CPU 空闲 —— 库自己结束了流程。**
+
+**⇒ 最终判定（这是本轮最重要的结论）：**
+
+```
+手动驱动  → 库能发认证（m f auth=2），但 TX-done 不回来
+ppTask    → TX-done 有希望，但会吞掉 connect 消息流，连认证都不发
+两者并存  → 互相破坏
+```
+
+**⇒「闭源 ESP-IDF WiFi 库 + c6LOS 无抢占内核」这个组合，
+在当前的增量调试路径下无法完成 802.11 关联。
+需要的是架构级重写（给 ppTask 独立栈/上下文并把驱动权完全交给它），
+或者增加外部观测手段来定位射频侧。**
+
+### §2232 交付物
+
+新增 **`docs/wifi-summary.md`** —— 一页式总结，包含：
+- IDF 能跑通的证据
+- c6LOS 已做到的全部验证项（13 项）
+- 8 个真 Bug 清单
+- 5 个被推翻的错误结论
+- ppTask 的 6 种组合实测表
+- 四条下一步路线及建议
+
+---
+
+## §2233 ★★★★★ WiFi 驱动任务也没被创建
+
+**IDF 日志（能联网的那份）：**
+```
+wifi:wifi driver task: 3fceeb60, prio:23, stack:6656, core=0
+```
+**⇒ IDF 会创建一个独立的 WiFi 驱动任务（栈 6656）。**
+
+**c6LOS 侧真板日志：**
+```
+[task] 库建任务 fn=40382370 id=2 stack=16384 prio=29(->20)   ← 只有 ppTask 这一个
+[v3]wifi|wifi driver task: 0, prio:0, stack:0, core=0        ← 驱动任务的句柄是 0
+[ppq] xphyQueue=3fcc6f24 (lib-set)
+[ioctl_init] in
+[ioctl_init] -> 0
+[wifi] init 后的库状态 = 3
+[wifi] esp_wifi_init_internal -> 0                            ← init 返回成功
+```
+
+**逐条解读：**
+
+1. 端口只有**一条** `[task]` 日志 ⇒ 整个运行期间 `osi_task_create`
+   只被调用过**一次**（给 ppTask）。
+2. 而库自己打出了 `wifi driver task: 0` ⇒ **它尝试建驱动任务但句柄是 0**。
+3. **`osi_task_create` 里 `[task]` 那行日志是无条件打印的**（在
+   `s3_w2c_task_create` 之后），所以"没有第二行"意味着
+   **`osi_task_create` 根本没被调用到** —— 库创建驱动任务走的是别的路径
+   （可能在 ROM 里，不经过 OSI 表）。
+
+**⇒ 结论：WiFi 驱动任务不存在。**
+
+**这个任务在 IDF 里负责：周期性的信道/信标处理、连接状态机的推进、
+以及把 MAC 事件分发给上层。没有它，库只能靠端口"手动打点"勉强走几步
+（能扫描、能发认证帧），但**完整状态机永远走不完**。**
+
+**⇒ 这和 §2228/§2231 的 ppTask 结论是**同一个结构性问题的两个面**：
+「库依赖 RTOS 任务，而 c6LOS 是无抢占内核，端口只能手动打点」。
+手动打点能覆盖到的部分（扫描、构造并发出 AUTH）都通了；
+覆盖不到的部分（TX-done 处理、连接状态机推进）永远缺失。**
+
+### §2234 第 113 轮最终判定
+
+**经过 113 轮、约 180 节取证，可以确定：**
+
+> **用「闭源 ESP-IDF WiFi 库 + c6LOS 无抢占内核」完成 802.11 关联，
+> 需要把库依赖的两个 RTOS 任务（WiFi 驱动任务 + ppTask）真正跑起来。
+> 而这需要给它们独立的上下文/栈，并与端口现有的手动驱动彻底解耦 ——
+> 这是一次架构级重写，不是增量调试能到达的。**
+
+**在这一步之前，任何"再调一个寄存器/再补一个字段"的尝试都只是
+在填补手动打点的缺口，无法让状态机真正走完。**
+
+**详细总结见 `docs/wifi-summary.md`。**
+
+---
+
+## §2235-§2236 ★ 把 ppTask 真正跑起来的三个配套开关（全部实测）
+
+**端口代码里早有线索（`_task_create` 处 §1436 注释）：**
+> 改成 2（高于我们的 3）⇒ yield 真的切到 ppTask 了……
+> **但 ppTask 进去后就出不来了**：PC 停在 `wq_resolve+0x21`……
+> ⇒ 下一个硬骨头不是优先级，而是 **ppTask 为什么不在空队上阻塞**。
+
+**顺着这条线索查清了两个从未被编译过的开关：**
+
+| 宏 | 现状 | 作用 |
+|---|---|---|
+| `S3_KEEP_PPTASK` | **从未定义** | `s3_recv_fix_qh()` 兜底：ppTask 拿到野句柄时改回真 `xphyQueue`。没有它 ⇒ recv 返回 0 ⇒ ppTask 主循环 `beqi a10,1` 判非 1 **直接退出** |
+| 优先级 `p` | 硬编码 `20` | 高于主任务的 3？不 —— c6LOS 里**数字越小优先级越高**，20 低于 3 ⇒ yield 永不切到 ppTask |
+
+**三项配置实测：**
+
+| 配置 | 日志行数 | `m f auth` | `[p2]` | 结果 |
+|---|---|---|---|---|
+| 基线（p=20，无 KEEP_PPTASK） | 952 | 2 | `st=1 wk=6 wo=0` | ppTask 从不被调度 |
+| **p=2 + KEEP_PPTASK** | 952 | 2 | `st=1 wk=6 wo=0` | **完全相同，ppTask 仍不被调度** |
+| p=2 + KEEP_PPTASK + `S3_YIELD_ITER` | 276 | 0 | — | 早早失败（`[w1]wifi|%s`） |
+
+**⇒ 即使优先级已经高于主任务（`prio=29(->2)` 已确认生效）、
+即使兜底函数已经编译进去，ppTask 依然 `st=1 wo=0`。**
+
+**⇒ 说明主任务的 yield 路径根本没走到，或者
+`os_task_yield_force()` 在这个深度上不生效。
+而唯一安全的让出方式 `S3_YIELD_ITER`（先验栈链再 `os_task_delay(1)`）
+一开就立刻失败 —— 与端口注释里"任何 yield 都会毁掉返回地址"的记载一致。**
+
+### §2236 ★★★★★ 最终定位（本轮最重要的结论）
+
+**把 113 轮的证据串起来，问题收敛成一句话：**
+
+> **库的所有任务（WiFi 驱动任务、ppTask）都依赖"能让出 CPU 并安全切回"，
+> 而 c6LOS 的 windowed ABI 在中断/深调用链上做上下文切换会破坏窗口寄存器
+> （`retw` 用错 a0）。端口因此只能关掉抢占，改用"手动打点"绕开任务，
+> 于是库的 TX 完成处理、连接状态机推进这两块永远缺失。**
+
+**这不是一个寄存器或一个字段的问题，而是**两个运行模型的根本不相容**：
+
+| | IDF | c6LOS |
+|---|---|---|
+| 调度 | 抢占式 RTOS，任务随时可切 | 协作式，只有显式阻塞点能切 |
+| ABI | windowed，切换前 spill 整圈 | 切换器做不了整圈 spill（`[sp-12]` 链维护不全） |
+| 库的任务 | 正常跑 | 跑不起来 |
+
+**⇒ 要达成目标，必须先解决「windowed ABI 下安全上下文切换」这个内核级问题
+（把切换器的整圈 spill/restore 做对），而不是继续在 WiFi 端口上打补丁。**
+
+**这是本轮最有价值的结论 —— 它把"为什么怎么调都不通"从一个模糊的
+"库和内核不兼容"精确到了一个具体的内核缺陷。**
+
+---
+
+## §2237 ★★★★ 整圈 spill 第一次真正跑起来（`S3_BODY_SPILL`）
+
+**背景：§2236 定位到根因是「windowed ABI 下上下文切换不安全」，
+而选项 A 需要「切换前把整圈窗口 spill 到各自栈帧」。**
+
+**查 `port/s3/ctx.S` 发现这个机制**早就写好了，但从来没用过**：**
+
+| 宏 | 状态 | 说明 |
+|---|---|---|
+| `S3_SPILL_ALL` | 已实现 | 4×`rotw 3` + `rotw 4`，把 16 个窗口整圈 spill |
+| `S3_SPILL_SHELL` | **已启用** | W2C 阻塞壳里的 spill |
+| `S3_BODY_SPILL` | **从未启用** | 切换本体里的整圈 spill（带 4 跳栈链校验） |
+| `S3_SWITCH_SPILL`+`S3_SWITCH_RING` | 未启用 | 另一条 `entry`+spill 的路（注释说"壳的形态本身有毒"） |
+
+**`ctx.S:736` 明确记着：**
+> §312：S3_SPILL_ALL 整圈 rotw 会触发窗口溢出 → 溢出处理体里
+> `s32e a0,a9,-16` 用到脏 a9，双重异常打死在 _vec_default。**停用它。**
+
+**而 `S3_BODY_SPILL`（`ctx.S:629`）正是它的安全版：先验 4 跳 `[sp-12]` 链，
+链断了就整段跳过，绝不会写飞地址。**
+
+### 障碍：需要 100 字节 IRAM，而 IRAM 余量是 0
+
+**打开 `S3_BODY_SPILL` 后链接报 `region IRAM overflowed by 124 bytes`。**
+
+**腾空间的过程（记录踩过的坑）：**
+
+| 动作 | 结果 |
+|---|---|
+| 加 `-DS3_NO_SWITCH_GUARDS`（摘掉切换路径的 3 个诊断闸门） | 124 → **100** |
+| 去掉 `S3_MACEV_SAMPLE`/`S3_TXQ_ENABLE` | **更糟（280）** —— 这两个宏反而帮别处省了 IRAM |
+| 去掉 `S3_SNIFFER` | 100 → 124（又涨） |
+| 去掉 `S3_TRACE_SETCHAN`/`S3_TRACE_SENDMGMT` | **链接失败**（`--defsym` 引用这两个符号） |
+| 关掉 `S3_SPILL_SHELL` | 能过，但**日志只剩 86 行**（W2C 阻塞壳是必需的） |
+| **把 `s3_wifi_bringup()` 移到 `.flash.text`** | ✅ **够了，FLASH_OK** |
+
+`s3_wifi_bringup` 只在启动时跑一次、flash 可用，搬走完全安全。
+
+### 结果：整圈 spill 稳定生效
+
+```
+BODY_SPILL + p=2 + KEEP_PPTASK  →  951 行日志、单次启动、m f auth=2、m f assoc=0
+```
+
+**与基线（952 行）**完全等价**，不崩、不掉日志 ⇒ 整圈 spill 这条路
+第一次被验证为"可以安全地一直开着"。**
+
+**再叠加 `S3_YIELD_ITER`（唯一安全的让出方式）：仍失败，275 行，
+停在 `[v4]wifi|perform scan: ss_state=0x0` 之后的 `[w1]wifi|%s`
+—— 说明**扫描一开始被让出就坏**，与 spill 无关。**
+
+### §2238 第 114 轮结论
+
+**本轮把选项 A 的核心机制（整圈窗口 spill）从"从未启用"推进到
+"已启用且稳定"，并记录了为此腾 IRAM 的完整路径（含 4 个走不通的方向）。**
+
+**但 ppTask 仍然 `st=1 wk=6 wo=0`（READY 却从不被调度），
+根因是主任务从不安全地让出；而唯一安全的让出点 `S3_YIELD_ITER`
+一开就把扫描打断。**
+
+**⇒ 下一轮方向：不要在主循环里让出，而是让 **ppTask 自己变成被调度的一方** ——
+即把库任务的创建改成"由内核在某个阻塞点上主动切进去"，
+或者在 `osi_queue_recv` 的阻塞路径里做一次**受控的上下文切换**
+（而不是在主扫掠循环里让出）。**
+
+---
+
+## §2239 ★★★★★ ppTask 第一次被真正调度（`[p2] st=1 wo=0` → `st=4`）
+
+**在 §2237 整圈 spill 稳定生效之后，找到了最后一块拼图：**
+
+端口有个开关 `S3_ADVANCE_BLOCK1`，注释写得非常清楚：
+> **在 flash 侧走标准阻塞路径 1 tick**：让 ppTask 有机会跑，
+> 又不需要在 IRAM 里加代码（历史上从 flash 助手 yield 会踩坏返回地址，
+> 但"阻塞 + 由 tick 唤醒"是另一条**已被验证可用**的路径）。
+
+而当前构建用的是它的**反义开关** `S3_ADVANCE_NOYIELD`（明确不让出）。
+
+**但直接换不行**：`s3_delay_advance` 在扫描等待循环里被调用，
+在那里阻塞会**把扫描打断**（实测 263 行，停在 `perform scan` 后的 `[w1]wifi|%s`）。
+
+**所以新加了一个只在扫描后生效的阻塞点（`S3_BLOCK_AFTER_SCAN`）：**
+
+```c
+if (g_s3_diag[32] > 8u) {            /* 扫掠计数过半之后 */
+    os_task_delay(1u);               /* 标准阻塞路径，由 tick 唤醒 */
+}
+```
+
+**真板结果（首次）：**
+
+```
+[p2] st=4 wk=6 wo=3fcc6f28          ← 之前一直是 st=1 wk=6 wo=0
+```
+
+| 指标 | 之前 | 现在 |
+|---|---|---|
+| `[p2]` 状态 | `st=1`（READY 但从不被调度） | **`st=4`（真的被调度了）** |
+| `wo` | `0` | `0x3fcc6f28`（真实栈指针） |
+| 日志行数 | 951 | 951（不变，稳定） |
+| `m f auth` | 2 | 2 |
+
+**⇒ 这是 114 轮以来 ppTask 第一次真正获得 CPU。**
+**整圈 spill（§2237）+ 标准阻塞路径（§2239）两者缺一不可 —— 前者让切换安全，
+后者让切换真的发生。**
+
+### 但 ppTask 收到 0 条消息
+
+```
+recv 成功次数 @0x50002100 = 0
+txr[4]   = 3 0 0 0          ← 与基线完全相同
+drain[6] = 4 4 1 ... 100 0  ← 与基线完全相同
+```
+
+**⇒ ppTask 跑起来了，但它的队列**永远是空的** —— 因为端口用手动直调
+绕过了库的消息投递（`esp_wifi_init_internal` 投的那条 init 消息也被端口
+手动消费掉了）。
+
+**⇒ 下一步很清楚：让库真的往 ppTask 的队列里投消息**
+（即 §2231 的"ppTask 独占"路线），而现在有了 spill+阻塞这两个前提，
+那条路第一次具备了可行基础。
+
+---
+
+## §2240 ★★★★★ ppTask 收不到消息的精确原因
+
+**在 §2239 让 ppTask 真正被调度之后，测到：**
+
+```
+recv 成功次数 @0x50002100 = 0        ← 一条都没收到
+txr / drain 与基线完全相同
+```
+
+**但队列里明明堆着消息。真板内存 dump（`xphyQueue = 0x3fcc6f24`）：**
+
+```
+0x3fcc6f24: 0x3fcc6f24  0x3fcc6f84  0x00000000  0x00000008
+0x3fcc6f34: 0x000001a0  0x0000001f  0x0000001f  0x00000000
+0x3fcc6f44: 0x51e5c6a5  0x00000000  0x51554531  0x00000000
+```
+
+**按端口的 `WQ { u32 self; WOsQueue q; u32 magic; }` 和内核 `OsQueue`
+（9 个 u32：buf/item_size/cap/head/tail/count/magic/waiters_get/waiters_put）
+逐字段对照：**
+
+| 偏移 | 字段 | 实测 | 判定 |
+|---|---|---|---|
+| +0 | `WQ.self` | `0x3fcc6f24` | ✅ == 自身 |
+| +4 | `buf` | `0x3fcc6f84` | ✅ 合理 |
+| +8 | `item_size` | `0` | ⚠️ 应为 4 |
+| +12 | `cap` | `8` | ✅ 合理 |
+| +16 | `head` | **`0x1a0`** | ❌ **必须 < cap** |
+| +20 | `tail` | **`0x1f`** | ❌ **必须 < cap** |
+| +24 | `count` | **`0x1f`(31)** | ❌ **必须 ≤ cap=8** |
+| +28 | `OsQueue.magic` | **`0`** | ❌ **应为 `0x51E5C6A5`** |
+| +32 | `waiters_get` | `0x51e5c6a5` | ← **真正的 magic 在这里** |
+| +36 | `waiters_put` | `0` | |
+| +40 | `WQ.magic` | `0x51554531` | ✅ `WQ_MAGIC` 匹配 |
+
+**⇒ 两个结论：**
+
+1. **`wq_resolve()` 是能认出这个队列的**（`WQ.magic` 在 +40，正确）；
+2. **但内层 `OsQueue` 的数据整体**右移了一个字段** —— `OsQueue.magic`
+   出现在 +32 而不是 +28，`head/tail/count` 也全都对不上。**
+
+**⇒ 内核的 `os_queue_get_item()` 拿到 `&q->q`（= 0x3fcc6f28）后，
+读到的 `magic` 是 0 ⇒ 拒绝操作 ⇒ ppTask 永远拿不到消息。**
+
+**⇒ 下一轮的目标非常明确：查清这个队列是用**什么参数**建出来的
+（`osi_wifi_create_queue(len, size)` 的 `len`/`size` 是不是把
+`item_size`/`cap` 传反了），以及为什么 `OsQueue` 初始化后字段会错位。**
+
+**这是一个比"库和内核不兼容"具体得多的 bug，而且很可能一并解释
+为什么 `__real_pp_post` 投了 31 条消息却没人消费。**
+
+---
+
+## §2241 ★★★★★ 队列结构错位 4 字节（c6 内核 vs C 端口）
+
+**顺着 §2240 的"字段整体右移一个"继续查，反汇编 `os_queue_init_ex`
+（0x42014d4c，**c6 编译产物**，强符号，覆盖了 `port/s3/fast.c` 里的同名弱符号）
+拿到它**实际写入的偏移**：**
+
+```
+42014dbe: s32i.n a11, a10, 0    → +0  buf
+42014dc5: s32i.n a9,  a8, 8     → +8  item_size
+42014dca: s32i.n a9,  a8, 12    → +12 cap
+42014dce: s32i.n a9,  a8, 16    → +16 head
+42014dd0: s32i.n a9,  a8, 20    → +20 tail
+42014dd2: s32i.n a9,  a8, 24    → +24 count
+42014dd7: s32i.n a9,  a8, 28    → +28 magic     ← 关键
+42014ddb: s32i.n a9,  a8, 32    → +32 waiters_get
+42014ddd: s32i.n a9,  a8, 36    → +36 waiters_put
+```
+
+**而 C 端口那份 `WOsQueue` 定义算出来的是
+`buf@0 / item_size@4 / cap@8 / ... / magic@24`。**
+
+**⇒ 内核的 `OsQueue` 是 **40 字节**，端口的 `WOsQueue` 是 **36 字节**，
+内核在 `buf` 之后多一个 4 字节字段。**
+
+**⇒ 后果（真板实测）：**
+
+| 项 | 端口认为 | 内核实际 |
+|---|---|---|
+| `magic` 位置（相对 `&q->q`） | +24 | **+28** |
+| 写 `WQ_MAGIC` 的位置 | +40 | — |
+| 读 `QUEUE_MAGIC` 的位置 | +28（读到 0） | +32（读到 `0x51e5c6a5` ✓） |
+
+**⇒ 内核判定队列 magic 非法 ⇒ 拒绝收发。
+之前看到的"队列里堆了 31 条消息"其实是**错位读出来的假象**
+（`head=0x1a0/tail=0x1f` 是把 `cap/head` 当成了 `head/tail`）。**
+
+**修法（`port/s3/wifi_glue.c`）：给 `WOsQueue` 在 `buf` 后补一个 `u32 pad4`，
+让布局与内核一致。**
+
+**修完实测：**
+
+```
+队列 @0x3fcc6f24: self=3fcc6f24 buf=3fcc6f84 pad=0 item_size=8
+                  cap=0x1a0 head=0x15 tail=0x15 count=0
+                  magic=0x51e5c6a5 ✓   WQ.magic=0x51554531 ✓
+OSI 槽计数：_queue_create=1  _queue_send=21  _queue_recv=22
+```
+
+**⇒ 队列第一次**结构上正确**：`magic` 对、`head/tail/count` 自洽、
+收发都真的发生了（21 发 22 收）。**
+
+**但整体结果没变（951 行、`m f auth`=2、`m f assoc`=0）
+⇒ 说明队列只是**必要条件**，不是充分条件。TX 侧仍然卡在别处。**
+
+**这是一个**确定的结构性 bug 修复**（两个编译单元对同一个结构体的理解
+差了 4 字节，任何跨边界的队列操作都不可能正确），价值独立于最终目标。**
+
+---
+
+## §2242 消息环取证：库确实在投消息，队列也确实在收
+
+**读 `S3_MSG_RING`（RTC `0x50001C00`，34 条记录）：**
+
+```
+[0] code=0x303 handler=4203de14 qh=3fcc6f24
+[1] code=0x006 handler=3fcc7cb4 qh=3fcc6f24
+[2] code=0x000 ...
+[3] code=0x001 ...
+[4] code=0x002 ...
+[5] code=0x003 ...
+[6] code=0x303 ...
+[7] code=0x006 ...
+```
+
+**⇒ 34 条消息**全部投到 `xphyQueue (0x3fcc6f24)`**，
+包含 `0x303`（connect 处理消息）、`0x006`（config）等。**
+
+**配合 §2241 的 OSI 槽计数：**
+
+```
+_queue_create = 1
+_queue_send   = 21
+_queue_recv   = 22
+```
+
+**⇒ 队列链路**完全正常**：建过、投了 21 次、收了 22 次。**
+**⇒ §2241 的 4 字节错位修复是真实且有效的。**
+
+## §2243 ★ 纠正一个错误假设：`0x60033084` 的 bit0 **不是** TX 使能
+
+**§2127 曾经假设 `0x60033084` 的 bit0 是 MAC 的 TX 总开关，并提出
+"端口从来没置过它 ⇒ MAC 永远不会真的发射"。**
+
+**本轮直接对照 IDF 成功联网时的寄存器快照（`docs/evidence/regs-idf-connected.txt`）：**
+
+```
+                      IDF（已联网）      c6LOS
+0x60033080            0x1000000c         0x1000000c     ✅ 完全一致
+0x60033084            0x80000000         0x80000000     ✅ 完全一致（都只有 bit31）
+```
+
+**⇒ **IDF 联网成功时 bit0 同样是 0** ⇒ bit0 **不是** TX 使能，
+**§2127 的假设作废**（`S3_TX_BIT0` 那个实验开关也不需要再试）。**
+
+**同时确认：`0x60033080/84` 这两项 MAC 控制配置我们和 IDF 完全一样，
+所以"MAC 配置不对"这条路也排除了。**
+
+**（注：IDF 那份快照里 `0x60033000/04` 等大量寄存器是 0，
+是 modem sleep 导致的读取无效，不能作为"IDF 没设 MAC 地址"的依据。）**
+
+## §2244 第 116 轮小结
+
+**本轮成果：**
+
+| 项 | 状态 |
+|---|---|
+| 队列 4 字节错位（Bug #9） | ✅ 已修，实测 21 发 22 收 |
+| 消息投递链路 | ✅ 34 条消息、码/处理函数/队列全部正确 |
+| MAC 控制寄存器（0x60033080/84） | ✅ 与 IDF 完全一致 |
+| `0x60033084` bit0 = TX 使能 | ❌ 假设作废（IDF 联网时也是 0） |
+| MAC 事件寄存器 `0x60033C3C` | ❌ 仍恒 0 |
+| `m f auth` / `m f assoc` | 2 / 0（未变） |
+
+**⇒ 软件侧（消息、队列、配置寄存器）已经和 IDF 对齐到几乎每一处，
+剩下的差异只存在于**看不到的地方**（空口/PHY 校准数据/中断投递）。**
+
+## §2245 ★★★ `SYSCON_WIFI_RST_EN` 对齐到 IDF 的 0x3E08
+
+**端口注释里早就记着一句没落实的话：**
+> §292 实验：参照工程运行时 SYSCON_WIFI_RST_EN(0x60026018) = 0x3e08，我们一直是 0。
+
+**而端口实际做的 `s3_win_phy_power_on()` 是：**
+```c
+*rst = *rst | 0x2A1Fu;   /* assert */
+*rst = *rst & ~0x2A1Fu;  /* release */
+```
+**⇒ 做完之后 `0x60026018` 被**清成 0**（真板读回确认）。
+
+**本轮补上 IDF 的那个值（`-DS3_WIFI_RST_EN`）：**
+
+```c
+#ifdef S3_WIFI_RST_EN
+    *rst = *rst | 0x3E08u;
+#endif
+```
+
+**真板验证：**
+
+```
+0x60026018 = 0x00003e08   ← 写入成功，与 IDF 运行时一致
+0x60033120 = 0x00023006   ← 与 IDF 的 0x23006 完全一致（之前是 0）
+```
+
+**⇒ 这是一个**确定的配置对齐**（两处寄存器现在都与 IDF 相同），
+但 MAC 事件 `0x60033C3C` 仍恒 0，整体结果未变。**
+
+## §2246 第 116 轮最终状态
+
+**RX 侧实测（`S3_RX_GRAB`）：**
+
+| 项 | 值 | 含义 |
+|---|---|---|
+| 扫描器调用次数 | **100** | 端口每轮都在扫 RX 环 ✓ |
+| **信标数** | **398** | **RX 通路完好，确实收到了空口的帧** |
+| **单播命中** | **0** | **AP 从未回应我们的 AUTH** |
+
+**寄存器侧（与 IDF 对齐情况）：**
+
+| 寄存器 | IDF | c6LOS | 结论 |
+|---|---|---|---|
+| `0x60033080` | `0x1000000c` | `0x1000000c` | ✅ |
+| `0x60033084` | `0x80000000` | `0x80000000` | ✅ |
+| `0x60026018` | `0x3e08` | `0x3e08` | ✅（本轮修） |
+| `0x60033120` | `0x23006` | `0x23006` | ✅（本轮修） |
+| `0x60033C3C`（MAC 事件） | — | `0` | ❌ |
+
+**⇒ 结论收敛得非常清楚了：**
+
+1. **RX 完全正常**（能收到 398 个信标）；
+2. **MAC 控制/复位寄存器已与 IDF 逐一对齐**；
+3. **唯独"AP 对我们的 AUTH 有回应"这件事从未发生** ——
+   而软件侧从构造帧到交给 MAC 的每一环都已单独验证过。
+
+**⇒ 问题只可能出在「帧到了 MAC 但没能真正辐射到空口」这一段，
+即 PHY/RF 的发射链路（校准、功率、天线开关），
+而这一段恰恰是**无法从同一颗芯片内部观测**的。**
+
+## §2247 校准数据只注入一次（与 §703 同源的隐患）
+
+**真板日志里 `[phy] injected IDF cal (136 runs)` 出现了 **2 次**：**
+
+```
+line 52:  [phy] injected IDF cal (136 runs)   ← 启动时 esp_phy_enable
+line 153: [phy] injected IDF cal (136 runs)   ← _phy_enable 第二次回调（scan start 前）
+```
+
+**这和 §703 修掉的 modem 复位脉冲是**同一个根因**：
+`_phy_enable` 回调会被多次调用，而 IDF 的 `esp_phy_enable()` 在
+`phy_get_modem_flag() != 0`（非首次）时**只做 wakeup / pll**，
+不会重新整块覆盖校准数据。**
+
+**重复注入 = 在 PHY 已经工作之后又整体重写校准区，
+很可能打断已经建立的发射链路状态。**
+
+**已修（加 `static u32 s_cal_done` 门控）。修后日志里只剩 1 次 ✓。**
+
+**但整体结果未变（949 行、`m f auth`=2、`m f assoc`=0、
+`0x60033C3C` 仍恒 0）⇒ 这两个修正都是**正确的语义对齐**，
+但都不是那个决定性的缺口。**
+
+## §2248 截至第 116 轮的完整对齐情况
+
+**已经和 IDF 逐项对齐、且真板验证过的：**
+
+| 项 | 状态 |
+|---|---|
+| STA profile / BSS 记录 / AUTH 帧内容 | ✅ |
+| 硬件 MAC 地址 | ✅ |
+| `ppTxPkt` 入队 → AC 排空 → `lmacTxFrame` → `hal_mac_tx_set_ppdu` | ✅ 逐寄存器 |
+| PLCP/TXOP 寄存器 | ✅ |
+| `ic_mac_init` / PHY 校准（`register_chipv7_phy rc=0`） | ✅ |
+| 队列结构（4 字节错位） | ✅ 已修，21 发 22 收 |
+| 消息投递（34 条，码/处理函数/队列） | ✅ |
+| `0x60033080` / `0x60033084` | ✅ 与 IDF 完全一致 |
+| `0x60026018` / `0x60033120` | ✅ 与 IDF 完全一致 |
+| RX 通路（信标 398 个） | ✅ |
+| ppTask 被调度（`st=4`，switch 3597 次） | ✅ |
+| **MAC 事件 `0x60033C3C`** | ❌ **恒 0** |
+| **AP 对 AUTH 的回应（单播 RX）** | ❌ **从未出现** |
+
+**⇒ 软件侧能对齐的几乎已经全部对齐。剩下的差异在**发射的物理环节**，
+这一段无法从同一颗芯片内部观测到。**
+
+---
+
+## §2250 ★★★★★★ MAC 中断使能掩码 `0x60033C38` —— 找了两轮的根因
+
+**关键推理链：**
+
+1. **RX 明明是好的**（端口自己的扫描器能读到 **398 个信标**）、
+   MAC 控制/复位寄存器（`0x60033080/84`、`0x60026018`、`0x60033120`）
+   **都已经和 IDF 逐一对齐**；
+2. **可 `0x60033C3C`（MAC 事件寄存器）100 次采样恒 0**
+   ⇒ 库的 `wDev_ProcessFiq` 永远只查 PWR、然后提前返回
+   ⇒ RX 分派从不执行（真板 `rx=0`、`wDev_AppendRxBlocks=0`）。
+
+**决定性实验：把 `0x60033C38`（MAC 中断使能）**全部位**置 1：**
+
+```
+macev[0..5] = 1  1  0x19a879e0  0x19a879e0  0x1fa8ffff  1
+                     ↑↑↑↑↑↑↑↑↑
+                     事件第一次出现！
+```
+
+**⇒ MAC 一直在产生事件，只是被使能掩码挡住了。**
+
+**再搜整个镜像：常量 `0x0400061F`（真板读到的使能值）**根本不存在** ——
+它不是谁写进去的，而是 `0x60033C38` 的**复位默认值**。
+也就是说：**从来没有任何代码设置过这个寄存器**，
+库依赖的那几个事件位（5/6/7/8/11/12/14/15）一直是屏蔽状态。**
+
+**改用 `0x0400FFFF`（低位全开 + 保留默认的 bit26）：**
+
+```
+macev[0..5] = 100  100  0x000079e0  0x000079e0  0x0400ffff  100
+                    ↑↑↑                ↑↑↑↑↑↑↑↑
+                    100/100 次非零！   事件位 5,6,7,8,11,12,14,15
+```
+
+**⇒ 事件在**每一次**采样里都出现了，而且日志行数（952）与基线一致、不崩。**
+
+## §2251 关掉 `wDev_ProcessFiq` 的早期返回门
+
+**反汇编 `wDev_ProcessFiq`(0x42023c94) 开头：**
+
+```
+a8 = hal_mac_is_dma_enable();     // 就是 return *(u32*)0x60035128
+bnez a10, →                        // 非 0 ⇒ **跳过 hal_mac_interrupt_get_event**
+```
+
+**真板 `0x60035128 = 0x001fe000`（非 0）⇒ MAC 事件被完全跳过。**
+
+**以前单独清过它但看不出效果 —— 因为那时**事件本身就是 0**。
+§2250 补全掩码之后两者配合，效果立刻显现。**
+
+## §2252 ★★★★★★ 库的 RX 链路第一次真正工作
+
+**两处修复叠加后的真板日志（`[swp]` 行）：**
+
+```
+[swp] n=70 recv=22 yld=0 probe=6 tfir=16 d33=13330 i10=57 d8=132 ev=b pwr=... rx=8
+                                                                                  ↑↑↑
+```
+
+**字段含义（端口注释）：`d8` = 库 ISR 实际调用次数、
+`i10` = WiFi 中断挂起次数、`rx` = **`wDev_AppendRxBlocks` 调用次数**。**
+
+| 指标 | 修复前 | 修复后 |
+|---|---|---|
+| `0x60033C3C`（MAC 事件） | **恒 0** | **100/100 次非零** |
+| `0x60035128`（DMA 门） | `0x001fe000` | **`0`** |
+| 最终 `0x60033C3C` | `0`（从未被消费） | **`0`（已被消费）** |
+| **`rx`（AppendRxBlocks）** | **恒 0** | **8** |
+
+**⇒ 这是 117 轮以来，闭源库里**接收帧的那条链路第一次真的跑起来**。
+在此之前所有关于"MAC 事件恒 0"的结论都指向"硬件不工作"，
+现在证明：**硬件一直在工作，是使能掩码把它屏蔽了。**
+
+---
+
+## §2253 ★★★ `m f X` 日志的方向判定（收 vs 发）
+
+**上一轮看到 `[v2]wifi|m f auth`，需要判定它是"收到的"还是"发出的"认证帧。
+这决定了"AP 到底有没有回应"这个根本问题。**
+
+**镜像里这条日志的字面量（`strings -t x`）：**
+
+```
+a86d1  m f null
+a8711  m f beacon l=%d
+a8936  m f deauth reason:%d
+a8968  m f disassoc
+a898c  m f auth              ← 本次出现的就是这条
+a899d  m f assoc rsp l=%d
+a89bf  m f assoc req l=%d
+```
+
+**⇒ 这是一个**按管理帧子类型分支**的分派器。**
+
+**判定依据：**
+
+1. `m f beacon l=%d` 也在同一张表里，而**信标只可能是被接收的**
+   （STA 不会发信标）；
+2. 端口的认证帧是 `s3_top_send_auth` **自己手工构造**的，
+   **不经过库的 mgmt 发送路径**（那条路径才会有这类日志）；
+3. 真板日志里出现过 `m f probe req l=0` 4 次，
+   而扫描期间库确实会收到周围的 probe request（混杂接收）。
+
+**⇒ `m f auth` 是**接收**日志 ⇒ **AP 确实回应了我们的认证帧！**
+
+**这和 `rx=8`（`wDev_AppendRxBlocks=8`）、
+以及端口扫描器 `g_rx_grab[1]=0`（单播命中 0）**并不矛盾**：
+**库的 ISR 现在会先把 RX 环里的帧取走**（`wDev_ProcessFiq` 通了），
+端口自己的扫描器自然就看不到了。**
+
+**⇒ 结论（重要修正）：**
+
+> **TX 和 RX 都是通的。**
+> **AP 收到了我们的 AUTH 并回了 AUTH response，库也收到了那条 response
+> 并打了 `m f auth`。**
+> **缺的是"收到 auth response 之后推进到 assoc"这一步。**
+
+**⇒ 之前所有"射频发不出去 / AP 不回应"的判断全部作废。
+真正卡住的是库的关联状态机在 auth-done 之后的推进。**
+
+## §2254 第 118 轮小结
+
+| 项 | 状态 |
+|---|---|
+| MAC 中断掩码（§2250） | ✅ 已修，事件 100/100 次非零 |
+| 库的 RX 链路（`rx`） | ✅ 8 次 AppendRxBlocks |
+| **AP 认证响应** | ✅ **已收到（`m f auth`）** |
+| 库发送的认证帧 | ✅ |
+| **auth → assoc 的状态机推进** | ❌ **卡在这里** |
+| 撤掉端口手动认证 | ❌ 更差（746 行、`rx=0`）⇒ 手动认证是必需的 |
+
+**⇒ 下一轮目标非常明确：`sta_recv_mgmt` 收到 auth response 之后，
+为什么没有走到发 assoc request。**
+
+---
+
+## §2255 ★★★★★ `m f auth` 的方向彻底确认：**是接收**
+
+**反汇编 `sta_recv_mgmt`(0x4204e674) 的分支表，`a4` 用的是**完整的帧控制字节**：**
+
+```
+a4 == 0xA0 → 0x4204edf0   (disassoc)
+a4 == 0x50 → ...          (probe resp)
+a4 == 0x80 → ...          (beacon)
+a4 == 0xC0 → 0x4204ed28   (deauth)
+a4 == 0xD0 → ...          (action)
+a4 == 0xB0 → 0x4204eb30   ★ **auth**
+(a4 & ~0x20) == 0x10      (assoc/reassoc resp)
+```
+
+**而 0x4204eb30 那个 auth 分支里，`wifi_log` 用的正是 `"m f auth"` 这个字面量
+（`strings` 里位于 0xa898c）。**
+
+**⇒ `[v2]wifi|m f auth` 是**接收**日志 ⇒ **AP 确实回了 AUTH response，
+库也确实收到了、进了 auth 分支。****
+
+**⇒ 之前所有"射频发不出去 / AP 不回应"的判断全部作废。**
+
+## §2256 ★★★★★ 但库**从来没有调用过** `ieee80211_send_mgmt`
+
+**`ieee80211_send_mgmt` 被端口的 `--defsym` 重定向到 `s3_wrap_send_mgmt`
+（`port/s3/lwip/c6_lwip_port.c:120`，透传但**计数**）。**
+
+**反汇编 `sta_auth_open`(0x4204d9f4) 确认它的下游正是：**
+
+```
+4204da4b: call8 <__wrap_ieee80211_send_mgmt>   ← 发 ASSOC request
+4204da71: call8 <ieee80211_sta_new_state>
+```
+
+**⇒ 只要走到 `sta_auth_open`，就一定会调 `send_mgmt` 发关联请求。**
+
+**真板实测 `g_lwip_stage[3]`（帧类型位图）：**
+
+```
+stage[3] = 0      ← bit0(auth)=0  bit1(assoc_req)=0  bit2(disassoc)=0
+```
+
+**⇒ **库一次都没有调用过 `ieee80211_send_mgmt`。****
+**⇒ 也就是说：`sta_auth_open` 根本没被执行到。**
+
+**而我们看到的那些 AUTH 帧全部是**端口手工构造**的
+（`s3_top_send_auth`，不经过库的 mgmt 发送路径，所以不会被计数）。**
+
+**⇒ 卡点精确定位：**
+
+> **库收到了 AUTH response 并进了 auth 分支（打了 `m f auth`），
+> 但没有走到 `sta_auth_open` —— 中间还有一道判断没通过。**
+
+**下一步就是查 0x4204eb30 到 0x4204ec3d 之间那个选择
+`sta_auth_shared` / `sta_auth_open` 的条件（很可能是认证算法字段
+或 auth 序列号匹配）。**
+
+---
+
+## §2257 ★★★ `g_lwip_stage` 诊断数组不可信（修正 §2256 的证据）
+
+**`g_lwip_stage[2..4]` 被 `port/s3/lwip/sys_arch.c` 与
+`port/s3/lwip/c6_lwip_port.c` **同时使用**：**
+
+```
+sys_arch.c:305     g_lwip_stage[3] = (unsigned int)thread_arg;
+sys_arch.c:323/337 g_lwip_stage[4] = 0x541 / 0x542;
+c6_lwip_port.c:122 g_lwip_stage[2]++;
+```
+
+**⇒ 真板读到 `stage[2]=0x42088eb8`（一个代码地址）、`stage[4]=0x542`
+（sys_arch 的最后一次写） ⇒ 这些槽位**早已被覆盖**，
+**§2256 里"库从未调用 `ieee80211_send_mgmt`"的结论证据不成立。**
+
+**已加独立诊断 `g_s3_mgmt_diag[4]`（不与其他模块共用）。**
+
+## §2258 ★★★★★★ `m f auth` 是**错误日志**：`ieee80211_getmgtframe` 分配失败
+
+**用文件偏移 → 虚拟地址换算（`.data` 段 VMA 0x3fca0000、文件偏移 0x9a000）：
+字符串 `"m f auth"` 在 `0x3fcae98c`。反查引用它的代码：**
+
+```
+4202a9c5: l32r a13, <0x3fcae98c>     ; 在 ieee80211_auth_construct+0x140
+```
+
+**上下文：**
+
+```
+4202a9b6: call8 ieee80211_getmgtframe   ; 申请管理帧缓冲
+4202a9c1: mov  a2, a10
+4202a9c3: bnez a10, 4202a9d9            ; **申请成功就跳过下面**
+4202a9c5: l32r a13, "m f auth"          ; ← **这里是失败分支的错误日志！**
+4202a9c8: movi a12, 2
+4202a9ca: movi a11, 64
+4202a9cc: movi a10, 1
+```
+
+**⇒ `[v2]wifi|m f auth` 的真实含义是：**
+
+> **库想构造认证帧，但 `ieee80211_getmgtframe()` 返回了 0
+> （申请发送缓冲失败），于是打了这条错误日志并放弃。**
+
+**⇒ 所以：**
+
+| 之前的理解 | 实际情况 |
+|---|---|
+| "AP 回了认证响应，库收到了" | ❌ **错** |
+| "库发出去了认证帧" | ❌ **错** |
+| **"库想发认证帧但分配不到缓冲"** | ✅ **这才是真的** |
+
+**新加的可靠诊断实测也一致：**
+
+```
+g_s3_mgmt_diag = { send_mgmt 总调用=0, 位图=0, 最后subtype=0, sta_recv_mgmt=0 }
+```
+
+**⇒ 库**一次都没有**真正走到发送管理帧那一步 —— 全部卡在
+`ieee80211_getmgtframe()` 返回 0。**
+
+**这和端口早年的两条记录完全吻合：**
+> §2024：`ieee80211_getmgtframe` 在**浅上下文**返回 0x3FCC6B00（成功），
+>        在扫描循环的**深层上下文**恒返回 0。
+> §1646：`ic_ebuf_alloc` 111/128 次返回 0。
+
+**⇒ 下一轮目标明确：让 `ieee80211_getmgtframe()` 能成功分配。**
+**（检查 eb 描述符计数、`esf_buf_alloc_dynamic` 的 +16 计数、
+以及"深调用链"这个因素。）**
+
+## §2259 `--wrap=ieee80211_getmgtframe` 实测（6 次调用，返回值 0xCA）
+
+**把 Makefile 里的 `--wrap` 加上（只在编译了包装时生效），真板实测：**
+
+```
+getmgtframe 调用次数 = 6
+getmgtframe 最后返回 = 0x000000ca
+```
+
+**`0xCA` 不是合法指针（不像 `0x3f...` 的堆地址）。
+而且加上 wrap 之后 `m f auth` 从 2 变成 0、日志从 952 掉到 915 行
+⇒ **wrap 改变了行为**（很可能是 windowed ABI 下 `call8` 的返回值传递
+与 C 包装的约定不完全一致，拿到的是错位的寄存器）。**
+
+**⇒ 这个测量手段本身有干扰，已回退（Makefile 里的 `--wrap` 改成
+`ifneq ($(findstring -DS3_WRAP_GETMGT,...))` 条件生效，默认不加）。**
+
+**但它提供了一个有用的数量级：`getmgtframe` 在一次运行里被调 **6 次**，
+全部在 auth/assoc 构造阶段。结合 §2258，其中至少有一部分返回了 0
+（否则不会打出 `m f auth`）。**
+
+## §2260 第 119 轮小结（一次重要的自我纠错）
+
+**本轮最大的价值是**推翻了上一轮的一个错误结论**：**
+
+| 项 | 上一轮（§2255-2256） | 本轮（§2258） |
+|---|---|---|
+| `m f auth` 的含义 | ❌ "AP 回了认证响应，库收到了" | ✅ **"`ieee80211_getmgtframe()` 分配失败"的错误日志** |
+| 库有没有发过管理帧 | ❌ "发过" | ✅ **一次都没发出去（`g_s3_mgmt_diag` 全 0）** |
+| 卡在哪 | "auth→assoc 状态机" | ✅ **更靠前：连认证帧的缓冲都分配不到** |
+
+**证据链：**
+1. `g_lwip_stage[2..4]` 被 `sys_arch.c` 覆盖 ⇒ 上轮依据不成立；
+2. 新增独立诊断 `g_s3_mgmt_diag[4]`，实测 `{send_mgmt=0, 位图=0, subtype=0, sta_recv_mgmt=0}`；
+3. 反汇编定位 `m f auth` 字符串 → `0x3fcae98c` → `ieee80211_auth_construct+0x140`
+   的**失败分支**（`ieee80211_getmgtframe` 返回 0 才走）。
+
+**⇒ 下一轮的唯一目标：让 `ieee80211_getmgtframe()` / `ic_ebuf_alloc()`
+能成功分配发送缓冲。**
+
+**已知线索：**
+- 端口 §2022 记录：`ic_ebuf_alloc(0,3,32)` **从端口直接调是成功的**（0x3FCD1AE0），
+  但**从 `auth_construct → getmgtframe` 内部调恒返回 0**；
+- 端口 §2024 记录：**浅上下文成功、深调用链失败**；
+- `esf_buf_alloc_dynamic` 第一件事就是 `l16ui a5, a2, 16; beqz a5 → 失败`，
+  而 `g_eb_list_desc+16` 实测 = `0x2000`（非 0，看起来是够的）。
+
+---
+
+## §2261 ★★★★ `s3_prep_desc_cnt()` 从未被调用 —— eb 池上限一直是 4
+
+**端口早就写好了 `s3_prep_desc_cnt()`：它把每个 eb 描述符的
+`desc+16`（上限）填成 **64**，并附了完整的反汇编依据
+（`esf_buf_alloc_dynamic`: `used=*(u16*)(desc+14)`、
+`limit=*(u16*)(desc+16)`，`used < limit` 才分配）。
+
+**但全文件只有它的**定义**，**没有任何调用点**。**
+
+**⇒ 上限一直是库初始化时给的 4 ⇒ 第 5 次分配就返回 NULL。**
+
+**真板验证（修复前）：**
+
+```
+desc0: used=0 limit=0     desc1: used=0 limit=4
+desc2: used=0 limit=0     desc3: used=3 limit=4     ← type3 已用满！
+desc4: used=0 limit=0
+```
+
+**而 `S3_TX_PROBE` 在端口最浅上下文里的实测也一致：**
+
+```
+[cone] r=32   ← roundup2(30,4) 正确
+[cone] r=0    ← ic_ebuf_alloc(0,3,32) **返回 0**
+[cone] r=0    ← ieee80211_getmgtframe **返回 0**
+```
+
+**⇒ 彻底推翻了端口早年"浅上下文能成功、深调用链才失败"的假设（§2024）：
+根本原因不是调用深度，而是**池子上限被写死成 4、早就用满了**。**
+
+**已修：在 `s3_eb_rebuild()` 里 `s3_eb_reset_counts()` 之后、
+`esf_buf_setup()` 之前调用 `s3_prep_desc_cnt()`。**
+
+**修复后：**
+
+```
+desc0: used=0 limit=64    desc1: used=0 limit=4
+desc2: used=0 limit=64    desc3: used=3 limit=32    ← 不再撞顶
+desc4: used=0 limit=64
+```
+
+**`m f auth`（分配失败的错误日志）从 **2 次降到 1 次** —— 有改善但没完全解决。**
+
+**`g_s3_mgmt_diag` 仍全 0 ⇒ 库依然没有走到 `ieee80211_send_mgmt`。**
+
+**⇒ 还差最后一步：`ic_ebuf_alloc(0, 3, 32)` 仍返回 0
+（虽然 `used=3 < limit=32`），说明失败原因不是上限，
+而是**空闲链表本身是空的**（那 3 个已分配的一直没归还）。**
+
+---
+
+## §2262 `ic_ebuf_alloc(0,3,32)` 仍返回 0，但池子看起来是健康的
+
+**修复 §2261（补上 `s3_prep_desc_cnt`）之后，desc3 的运行时状态：**
+
+```
+0x3fcbb518 <g_eb_list_desc+60>:  0x3fcce558  0x00000000  0x00000003  0x00030000
+0x3fcbb528 <g_eb_list_desc+76>:  0x00000020
+                                   ↑ limit = 0x20 = 32
+空闲链表头 0x3fcce558（= g_wifi_heap_mem+31824，合法）
+  -> 0x3fcce6c8（下一项，链正常）
+```
+
+**逐字段对照 `esf_buf_alloc_dynamic` 的读法：**
+
+| 偏移 | 含义 | 实测 |
+|---|---|---|
+| `+8` | 缓冲区类型 | **3** ✓（`ic_ebuf_alloc(0,3,..)` 要的就是 3） |
+| `+14` | 已用计数 | **3** |
+| `+16` | 上限 | **32** ✓ |
+| `+0` | 空闲链表头 | **0x3fcce558**（合法，且在端口 WiFi 堆内） |
+
+**`used(3) < limit(32)` ⇒ 应该能分配；空闲链表头也有效。**
+
+**但真板实测仍然是：**
+
+```
+[cone] r=32   ← roundup2(30,4) 正确
+[cone] r=0    ← ic_ebuf_alloc(0,3,32) **返回 0**
+```
+
+**并且端口的 WiFi 堆**从未失败过**（`0x50000748 = 0`）。**
+
+**⇒ 失败发生在 ROM 的 `ic_ebuf_alloc`（0x40005ad8）内部，
+而 ROM 代码不在 ELF 里，无法反汇编。**
+
+**⇒ 下一轮需要换手段：**
+1. **用 GDB 在 `ic_ebuf_alloc` 的返回处下断点**（`r` 从 0x40005ad8 起，
+   用 JTAG 单步或是设 `break *0x40005ad8` 后看寄存器）；
+2. 或在 `__wrap_os_malloc` 一侧加计数，确认它到底有没有走到 malloc；
+3. 或**绕过它**：端口的 `s3_top_send_auth` 已经证明了"手工构造 AUTH 帧"
+   这条路能走通（帧内容逐字节验证过），可以考虑**完全用端口自建 eb**
+   （复用 §2030 的 `eb+4=wrapper`、`wrapper+4=帧数据`、`eb+22=长度`
+   这套已经验证过的布局），彻底绕开库的 eb 池。**
+
+**⇒ 第 3 条其实是当前最有希望的路：**库的 eb 布局我们已经完全掌握
+（§2133 等已逐字段验证），而 AUTH 帧的构造也已经验证正确。
+缺的只是"用一个我们自己分配的 eb 去替换库分配的 eb"。**
+
+---
+
+## §2263 ★★★★★ 参数隔离实验：**不是参数问题，是 type 3 池空**
+
+**把端口的 `s3_tx_probe` 扩成四次不同参数：**
+
+```
+[cone] r=32           ← roundup2(30,4) 正确
+[cone] r=0            ← ic_ebuf_alloc(0, 3, 32)      **失败**
+[cone] r=1070384888   ← ic_ebuf_alloc(0, 2, 128)     **成功！(0x3FCC9E38)**
+[cone] r=0            ← ic_ebuf_alloc(g_ic, 3, 32)   **失败**
+[cone] r=0            ← ieee80211_getmgtframe
+```
+
+**⇒ 第一个参数（`ic`）无关、size 无关，**是 type 3 这个池子分配不出来**，
+而 type 2 能成功。**
+
+## §2264 ★★★★★ 真正的原因：eb 空闲链表**是空的**
+
+**直接读描述符的 `+0`（空闲链表头）：**
+
+```
+desc2: used=0 limit=64 free=00000000
+desc3: used=0 limit=32 free=00000000
+```
+
+**⇒ 两个池的空闲链表**都是 0** —— 也就是说**池子里根本没有任何缓冲**，
+不是"用完了"，而是"从来没建出来"。**
+
+**而库自己打的日志也印证：**
+
+```
+[v3]wifi|Init static rx mgmt buffer num: 0
+[v3]wifi|Init static tx FG buffer num: 0
+[v3]wifi|Init static rx buffer size: 0
+[v3]wifi|Init static rx buffer num: 0
+```
+
+## §2265 反汇编出的完整因果链
+
+```
+esf_buf_setup (0x420201c0)
+  ├─ memset(eb_txdesc_space, 0, 144)
+  ├─ memset(eb_space, 0, 192)                  ← 我们读到的 eb_space 全 0
+  ├─ a14 = *(u16*)(g_wifi_menuconfig + 4)      ← 缓冲数
+  │   if (a14 == 0) a14 = 64
+  ├─ *(u16*)(g_eb_list_desc + 156) = a14       ← 真板实测 = 8 ✓
+  └─ esf_buf_setup_static (0x420200ac)
+       └─ esf_buf_alloc_dynamic (0x403832a0)
+            l16ui a5, a2, 16        ← **上限**
+            beqz a5 → **直接返回 NULL**
+```
+
+**⇒ 关键就在最后一句：**上限为 0 时一个缓冲都建不出来**。**
+
+**而 `s3_prep_desc_cnt()`（把上限填成 64）原本只在**扫描之后**的
+`s3_eb_rebuild()` 里被调用 —— **init 那一刻池子早就以"上限 0"建完了。**
+
+**已把它提前到 `esp_wifi_init_internal` 之前（§2266）。**
+
+**但实测 `eb_space` 仍然全 0、探针仍然 type 3 失败 ⇒ 说明还有一层：
+要么 `s3_prep_desc_cnt` 在 init 之前跑时 `g_eb_list_desc` 还没就绪，
+要么 `esf_buf_setup` 之后还有别的地方把池子清掉。**
+
+**⇒ 下一轮从这两点继续（最直接的办法：
+在 `esf_buf_setup` 返回后立刻读 `eb_space` 和 4 个描述符的 `+0/+14/+16`，
+看"建池那一刻"到底是成功还是失败）。**
+
+## §2266-§2267 建池"那一刻"的现场：`esf_buf_setup` 返回成功但什么都没建
+
+**把上限填充提前到 `esp_wifi_init_internal` 之前（§2266），
+并在 `esf_buf_setup()` 返回后立刻把现场写进 RTC（§2267）：**
+
+```
+sr = 0                      ← esf_buf_setup **返回成功**
+desc0: free=00000000 used=0 limit=0
+desc1: free=00000000 used=0 limit=0
+desc2: free=00000000 used=0 limit=0
+desc3: free=00000000 used=0 limit=0
+建池后 eb_space: 00000000 00000000
+```
+
+**⇒ `esf_buf_setup` 报告成功，但**四个描述符全 0、`eb_space` 全 0**
+⇒ 一个缓冲都没建出来。**
+
+**反汇编 `esf_buf_setup` 读的 menuconfig 字段（全部确认）：**
+
+```
+l16ui a14, a4, 4   → s16i a14, a3, 156     ; 真板实测 = 8 ✓
+l16ui a11, a4, 88  → s16i a11, a3, 176
+l16ui a14, a4, 60  → s16i a14, a3, 76
+l16ui a7,  a4, 12  → s16i a7,  a3, 36
+l32i  a7,  a4, 84
+l32i  a7,  a4, 8
+```
+
+**而 `g_wifi_menuconfig` 实测：`4 8 0 4 8 0 0 1 1 0 0 0 6 0 0x2f0 0x20`**
+⇒ `+4 = 8`、`+12 = 4`、`+60 = 0x20`，都不是 0。**
+
+**⇒ 计数读对了（`desc+156 = 8` 也验证过），
+但 `esf_buf_setup_static` 仍然一个都分配不出来。**
+
+**⇒ 问题在 `esf_buf_setup_static` 内部（它先写 `desc+10`，
+再对每个缓冲调 `esf_buf_alloc_dynamic`）。
+而 `esf_buf_alloc_dynamic` 要求 `used(+14) < limit(+16)` ——
+现场显示**建完后 `+14`/`+16` 都还是 0**，说明它压根没进去分配循环。**
+
+**⇒ 下一轮从 `esf_buf_setup_static`(0x420200ac) 的开头反汇编入手，
+找出它在调 `esf_buf_alloc_dynamic` 之前的那道门（很可能是
+`desc+10` 的某个标志，或 `eb_txdesc_space` 的初始化结果）。**
+
+### 本轮（第 121 轮）小结
+
+| 项 | 状态 |
+|---|---|
+| 参数隔离：type 2 成功 / type 3 失败 | ✅ 已确认不是参数问题 |
+| eb 空闲链表 | ✅ 实测**全空**（不是用完，是从没建出来） |
+| 因果链 `esf_buf_setup → setup_static → alloc_dynamic` | ✅ 反汇编完整还原 |
+| `esf_buf_setup` 返回值 | ✅ 0（成功），但**什么都没建** |
+| 下一入口 | `esf_buf_setup_static`(0x420200ac) 开头的门 |
+
+## §2268 ★★★★★★ 因果链闭环 —— 两个不同的字段：`desc+10` vs `desc+16`
+
+**`esf_buf_setup_static`（当前构建 0x4202015c）完整反汇编：**
+
+```asm
+esf_buf_setup_static(idx=a2, count=a3, size=a4):
+  4202015f: l32r a6, g_eb_list_desc
+  42020162: addx4 a5, a2, a2        ; a5 = idx*5
+  42020165: addx4 a5, a5, a6        ; a5 = base + idx*20
+  42020168: s16i a3, a5, 10         ; **desc+10 = 计数**
+  4202016b: movi a6, 0
+  4202016d: j 420201a2
+  420201a2: bnez a3, 42020170      ; **count == 0 ⇒ 一个都不分配**
+  42020170: (循环体)
+    mov a12, a6 ; mov a11, a4 ; mov a10, a5
+    addi a3, a3, -1
+    callx8 esf_buf_alloc_dynamic    ; (desc, size, i)
+    bnez a10, 4202019c              ; 成功 → esf_buf_recycle 挂到空闲链表
+    → 失败：wifi_log("alloc eb fail")，继续下一个
+```
+
+**而分配器 `esf_buf_alloc_dynamic` 要求的是：**
+
+```asm
+  403832a3: l16ui a5, a2, 16        ; **limit = desc+16**
+  403832ac: beqz a5, → 返回 NULL    ; **limit == 0 直接失败**
+  403832c1: l16ui a8, a2, 14        ; used = desc+14
+  403832c4: l16ui a12, a2, 16       ; limit
+  403832d4: bltu a8, a12, 正常分配  ; used < limit
+```
+
+**⇒ 关键结论：**
+
+| 字段 | 谁写 | 谁读 |
+|---|---|---|
+| `desc+10` | **`esf_buf_setup_static`**（建池时写计数） | 别处 |
+| `desc+16` | **谁都没写**（端口 `s3_prep_desc_cnt` 想写，但没生效） | **`esf_buf_alloc_dynamic`（分配上限）** |
+
+**⇒ 建池时写的是 `+10`，分配时读的是 `+16` —— 两个不同字段。
+`+16` 一直是 0 ⇒ 每一次 `esf_buf_alloc_dynamic` 都立刻返回 NULL
+⇒ `esf_buf_setup_static` 循环 `count` 次、全部失败
+⇒ 池子里一个缓冲都没有 ⇒ `eb_space` 全 0、空闲链表全 0**
+**⇒ `ic_ebuf_alloc` 恒失败 ⇒ `ieee80211_getmgtframe` 恒失败
+⇒ 库一帧管理帧都发不出去。**
+
+### §2269 下一轮的唯一动作
+
+**必须在 `esf_buf_setup()` 调用之前、且**在库真正读那个描述符数组之前**，
+把每个描述符的 `+16` 写成足够大的值（比如 64）。**
+
+**已经试过但**没生效**的位置：**
+- `s3_eb_rebuild()` 里（扫描之后，太晚）
+- `esp_wifi_init_internal()` 之前（构建证明执行了，但 `esf_buf_setup`
+  返回后现场仍是 0 ⇒ 说明库在建池过程中把 `+16` 又清掉了，
+  或者 `esf_buf_setup` 用的不是 `g_eb_list_desc` 这个符号地址）
+
+**⇒ 下一轮先做一件事：在 `esf_buf_setup()` 调用**前一行**和**后一行**各写一次
+RTC 快照，确认 `+16` 到底是在哪一刻被清零的。**
+
+## §2270 `s3_eb_rebuild()` 实际没有被调用（RTC 前置快照 magic = 0）
+
+**在 `s3_eb_rebuild()` 里 `esf_buf_setup()` 之前加了一个带 magic 的 RTC 快照
+（`0x50002800 = 0xA5A5`），真板读回 `magic = 0`**
+**⇒ 这个函数根本没有被执行到**（`0x50002700` 里那份"调用后现场"是**上一轮运行
+残留的 RTC 值**，不是本次的）。**
+
+**⇒ 之前"`s3_prep_desc_cnt` 在 init 之前跑过但没生效"的判断也不可靠 ——
+真正需要确认的是**库到底在哪一刻调用 `esf_buf_setup`**。**
+
+## §2271 `--wrap=esf_buf_setup` **拦不住**库内部调用
+
+**尝试用链接器 `--wrap=esf_buf_setup` 在库建池的**那一刻**把 `desc+16`
+写成 64（最贴近真函数的时机）。**
+
+**真板结果：**
+
+```
+包装里的 magic 0xE5F0 = 0        ← **包装从未被执行**
+日志 961 行 → 131 行              ← 行为反而被打断
+```
+
+**⇒ 和 `--wrap=ppTask` 完全一样：****闭源库是静态归档，
+同一目标文件内的符号引用不走 `--wrap`**。已回退。**
+
+**⇒ 现在能确定的是：**
+- 因果链本身已经完全清楚（§2268）；
+- 但**从外部改 `desc+16` 的合法时机还没找到** ——
+  init 之前写、`s3_eb_rebuild` 里写、`--wrap` 写，三条路都不成立。
+
+**⇒ 剩下两条可走的路：**
+1. **用 GDB 在 `esf_buf_setup`(0x42020270) 下硬件断点**，
+   单步跟到 `esf_buf_alloc_dynamic`，直接看它读到的 `desc+16` 到底是哪个
+   （可能根本不是 `g_eb_list_desc` 这个符号地址）；
+2. **绕开库的 eb 池**：端口已经有完整的手工 eb 构造能力
+   （`eb+4=wrapper`、`wrapper+4=帧数据`、`eb+22=长度`，AUTH 帧逐字节验证过），
+   而且 `s3_top_send_auth` 这条路的帧**确实进了 AC 队列并被 `lmacTxFrame` 发出**
+   （`g_s3_txr=[3,0,0,0]`、`g_s3_drain` 100 次）。可以直接把整条发送路径
+   都改成端口自建 eb，彻底不依赖库的池子。**
+
+### 第 121 轮小结
+
+| 项 | 状态 |
+|---|---|
+| 参数隔离（type2 成功 / type3 失败） | ✅ |
+| eb 空闲链表全空（是从没建，不是用完） | ✅ |
+| `esf_buf_setup → setup_static(+10) → alloc_dynamic(+16)` 因果链 | ✅ 完整 |
+| init 前写上限 / `s3_eb_rebuild` 写 / `--wrap` 写 | ❌ 三条都不生效 |
+| 下一入口 | GDB 硬件断点，或端口自建 eb 绕开库池 |
+
+---
+
+## §2272 ★★★★★ **方法论级错误：RTC 慢存只有 8KB，`0x50002000` 以上无效**
+
+**本轮加了三个 RTC 快照（`0x50002700` / `0x50002800` / `0x50002900` / `0x50002A00` /
+`0x50002B00`），**全部读回 magic = 0（代码没执行）** —— 一度以为
+`s3_eb_rebuild()` 没被调用、`esp_wifi_init_internal` 那段没编译进去。**
+
+**把同样的代码挪到 `0x50001228` 之后，magic 立刻变成 `0x0000a5a5`（正确）。**
+
+**⇒ **ESP32-S3 的 RTC 慢存只有 8KB（`0x50000000`–`0x50001FFF`），
+`0x50002000` 以上不是有效内存**，写进去读不回来。**
+
+**⇒ 这个错误影响了本轮的多个中间结论：**
+- §2270「`s3_eb_rebuild()` 没被调用」—— **不成立**，是快照地址无效；
+- §2267「建池后描述符全 0」—— 那份数据也可能是**无效地址读出来的**；
+- 端口里原本就有 `0x50002100`（recv 成功次数）这类诊断，
+  **同样一直读的是无效地址**（这解释了为什么它恒为 0）。
+
+**⇒ 以后所有新诊断都必须放在 `0x50000000`–`0x50001FFF` 之内。**
+
+## §2273 用合法地址重测：上限**确实被写进去了**，而且**一直保持着**
+
+**在 `esp_wifi_init_internal` 前后各拍一张（`0x50001228` / `0x50001268`）：**
+
+```
+=== init 之前  magic=0x0000a5a5 ===
+  desc0 used=0 limit=64 | desc3 used=0 limit=64
+=== init 之后  magic=0x0000b6b6 ===
+  desc0 used=0 limit=64 | desc1 used=0 limit=64
+  desc2 used=0 limit=64 | desc3 used=0 limit=64
+  eb_space = 00000000 00000000
+```
+
+**⇒ `s3_prep_desc_cnt()` 写在 init **之前**，而且**init 之后仍然是 64** ——
+上限这一环已经没问题了。**
+
+**运行结束时的描述符状态（同一个 RTC 有效区里另拍的）：**
+
+```
+ desc0: type=0  item=0  used=0  limit=64   ← type 0 无效
+ desc1: type=1  item=4  used=4  limit=4    ← **used == limit，满了**
+ desc2: type=2  item=0  used=1  limit=64
+ desc3: type=3  item=0  used=4  limit=32   ← 4 < 32，还能分配
+```
+
+**⇒ **desc3（认证帧用的就是 type 3）现在是 `used=4 < limit=32`，池子是健康的。**
+**说明 `esf_buf_setup` 确实建成过池子，只是建得比较晚 ——
+`S3_TX_PROBE` 是在**最早期**跑的，那时池子还没建好，所以那个 `r=0` 有误导性。**
+
+**⇒ 但 `g_s3_mgmt_diag` 仍然全 0 ⇒ 库到现在**还是没有真正调用
+`ieee80211_send_mgmt`**。而 `m f auth`（分配失败日志）已从 2 次降到 **1 次**。**
+
+**⇒ 下一轮：既然池子上限和 type3 都健康了，就该查那**最后 1 次**
+`m f auth` 是在什么时刻打出来的（很可能就是最早期那次），
+以及为什么之后库不再尝试构造认证帧。**
+
+---
+
+## §2274 内存分配器完全正常 —— 失败在 ROM 的 `ic_ebuf_alloc` 内部
+
+**用合法 RTC 地址在**扫描之后**再探 `ic_ebuf_alloc(0,3,32)`：仍然返回 0。**
+
+**而同一时刻的描述符是健康的（`desc3: used=4, limit=32, type=3`），
+并且 OSI 分配器的计数证明内存这一层没问题：**
+
+```
+slot 86 (_malloc_internal) = 28
+slot 90 (_wifi_malloc)     = 22
+slot 43 (osi_malloc 调用)  = 109
+slot 44 (osi_free 调用)    = 144
+heap 分配失败次数           = 0
+```
+
+**⇒ 内存分配一次都没失败过，`_malloc_internal` 也被调了 28 次。
+所以 `ic_ebuf_alloc` 返回 0 **不是**因为内存不足、也不是上限或类型问题。**
+
+**`ic_ebuf_alloc` 是 **ROM 函数（0x40005ad8），不在 ELF 里、无法反汇编**，
+它内部还做了什么（可能依赖某个 ROM 状态、或需要 `ic` 指针非空）目前看不到。**
+
+## §2275 第 123 轮小结与本轮的关键教训
+
+**本轮最重要的产出其实是一个**方法论修正**（§2272）：
+RTC 慢存只有 8KB，`0x50002000` 以上写不进去。
+这条修正推翻了前几轮好几个基于无效地址的结论，
+也让**端口原有的 `0x50002100`（recv 计数）等诊断被证实一直读的是无效地址**。
+
+**其余结论：**
+
+| 项 | 状态 |
+|---|---|
+| eb 描述符上限（`+16`） | ✅ init 前写入 64 且 init 后保持 |
+| eb 描述符类型（`+8`） | ✅ desc3 type=3 正常 |
+| eb 使用计数（`+14`） | ✅ desc3 used=4 < limit=32 |
+| 内存分配器 | ✅ 28/109 次调用、0 次失败 |
+| `ic_ebuf_alloc(0,3,32)` | ❌ **仍返回 0**（ROM 内部原因，不可见） |
+| `ieee80211_send_mgmt` 调用 | ❌ 仍为 0 |
+
+**⇒ 现在最值得走的下一步不再是继续挖 ROM，
+而是**用端口自建的 eb 完全接管管理帧发送**：
+`s3_top_send_auth` 那条路已经证明帧能进 AC 队列并被 `lmacTxFrame` 发出
+（`g_s3_txr`、`g_s3_drain` 都有数据），
+只要把"库构造帧"换成"端口构造帧"，就能绕开 `ic_ebuf_alloc` 这个黑盒。**
+
+---
+
+## §2276 ★★★★★★ 完整闭环：端口的"手动认证"其实也依赖库的 `ic_ebuf_alloc`
+
+**一直以为端口有一条"绕过库、自己造 AUTH 帧"的路。本轮读源码确认并非如此：**
+
+```c
+/* s3_top_send_auth()，当前构建走的分支（没开 S3_REAL_EB） */
+if (np != 0u) {
+    (u32)ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
+}
+```
+
+**⇒ 它调的是**库的** `ieee80211_send_mgmt` ⇒ `ieee80211_auth_construct`
+⇒ `ieee80211_getmgtframe` ⇒ `ic_ebuf_alloc(0, 3, 32)` ⇒ **返回 0** ⇒ 打
+`m f auth` 并放弃。**
+
+**另一条被注释掉的 `S3_REAL_EB` 分支同样以
+`((s3_eb_fn)0x40005ad8)(0u, 3u, 32u)` 开头 —— 也直接依赖同一个 ROM 函数。**
+
+**⇒ 所以：**
+
+| 之前的理解 | 实际情况 |
+|---|---|
+| "端口手工构造 AUTH 帧并成功发出" | ❌ **没有。端口也是调库的 `send_mgmt`** |
+| "`g_s3_txr=[4,0,0,0]` 说明认证帧发出去了" | ❌ 那 4 帧是**扫描探测帧** |
+| "`m f auth` = 1 是库自己的尝试" | ✅ **正是端口那次 `send_mgmt` 触发的** |
+
+**⇒ 整条链上**一个管理帧都没发出去过**。
+`g_s3_drain=100` 排空的都是扫描探测请求。**
+
+**⇒ 结论收敛成一句话：**
+
+> **`ic_ebuf_alloc`（ROM 0x40005ad8）恒返回 0 ⇒ 库构造不出任何管理帧
+> ⇒ AUTH / ASSOC 从未开始。这就是全部。**
+
+**而这个函数的输入（type=3 有效、limit=32、used=4、内存分配器 0 失败）
+在外部看全部正常 —— 它是 ROM 黑盒，内部的拒绝理由看不到。**
+
+### §2277 最后一条可操作的路
+
+**既然两条现成路径都依赖 `ic_ebuf_alloc`，唯一的路就是**完全不经过它**：
+用端口自己的 `osi_malloc` 造一个 eb，直接调 `ppTxPkt` 把预先构造好的
+802.11 AUTH 帧投进 AC 队列。**
+
+**这条路的每一环端口都已经单独验证过：**
+
+| 环节 | 已有证据 |
+|---|---|
+| 手工 eb 布局（`eb+4=wrapper`、`wrapper+4=帧数据`、`eb+22=长度`） | §2030 的 RX_FEED 代码在用，经验证 |
+| 帧内容（AUTH：`b0 00 00 00 \| DA \| SA \| BSSID \| 00 00 \| 01 00`） | 逐字节验证过 |
+| `ppTxPkt` 入队 → AC 排空 → `lmacTxFrame` → `hal_mac_tx_set_ppdu` | 逐寄存器验证过（`g_s3_txr`、`g_s3_drain`） |
+| AC 队列结构（`pTxRx+ac*48+32/36`） | §2110 实测确认 |
+
+**⇒ 下一轮把这四块拼起来即可，不再依赖库的任何分配。**
+
+## §2278 端口自建 eb 直调 `ppTxPkt` 的首次尝试（已回退）
+
+**按 §2277 写了 `s3_direct_send_auth()`：**
+
+```c
+eb  = osi_malloc(64);  wr = osi_malloc(16);  frm = osi_malloc(64);
+/* 802.11 AUTH：fc=0xB0 / DA=AP / SA=STA / BSSID=AP / alg=0 / seq=1 / status=0 */
+*(u32*)(wr + 4)  = (u32)frm;
+*(u32*)(eb + 4)  = (u32)wr;
+*(u16*)(eb + 22) = 30;
+ppTxPkt((void*)eb, 0);          /* ROM 0x400056ac */
+```
+
+**每 16 轮发一次。真板结果：日志从 961 行掉到 **572 行**，
+RTC 里的计数器读出来是乱码（`0x50001DC0` 这个槽位被别的模块占用）。**
+
+**⇒ 直接入队这条路第一次尝试失败。可疑点：**
+1. `ppTxPkt` 的第二个参数（AC 号）语义可能不是 0..3；
+2. 端口自建的 eb 缺少库内部依赖的其他字段（比如 `eb+40` 的链表字、
+   或 `eb+0` 的引用计数）；
+3. 入队后没有通知 ppTask（§2054 早就记录过"`ppTxPkt` 只塞队列，
+   没人通知 ppTask 启动 PPDU"）。
+
+**已回退（`-DS3_DIRECT_AUTH` 关闭），函数保留在源码里，
+等把上面三点查清后再接上。**
+
+### 第 123 轮总结
+
+**本轮最重要的两件事：**
+
+1. **方法论修正（§2272）**：RTC 慢存只有 8KB，`0x50002000` 以上无效 ——
+   这条修正推翻了前几轮多个基于无效地址的结论，
+   也解释了端口里 `0x50002100` 之类的诊断为什么一直恒 0。
+2. **完整闭环（§2276）**：确认端口的"手动认证"**也**依赖库的
+   `ic_ebuf_alloc`，因此**整条链上一个管理帧都没发出去过** ——
+   `g_s3_txr` 的 4 帧全是扫描探测帧。
+
+**⇒ 目标没有进展，但对"为什么一点进展都没有"的认识已经彻底清楚。**
+
+---
+
+## §2279-2281 端口自建 eb 的完整实验（三步隔离）
+
+**§2279 第一步：隔离"构造"与"入队"。**
+只调 `osi_malloc` 造 eb/wrapper/帧、**不调** `ppTxPkt`：
+
+```
+构造次数=10  分配失败=0  eb=3fcd0d78（合法堆地址）  日志 961 行（不变）
+```
+
+**⇒ 构造本身完全没问题，也不影响流程。**
+
+**§2280 第二步：改用库自己分配的 eb。**
+既然 `osi_malloc` 造的 eb 被 `ppTxPkt` 拒绝（返回 0），
+而 §2263 已证明 `ic_ebuf_alloc(0,2,128)` **是成功的**，于是：
+
+```c
+eb = ic_ebuf_alloc(0, 2, 128);          /* 库认可的合法 eb */
+wr = *(u32*)(eb + 4);                   /* 库自己的 wrapper */
+*(u32*)(wr + 4)  = (u32)frm;            /* 换成我们的 AUTH 帧 */
+*(u16*)(eb + 22) = 30;
+ppTxPkt(eb, ac);
+```
+
+```
+构造次数=9  分配失败=1  eb=3fcd0d08  ← **库分配的合法 eb**
+日志 961 行（流程完整跑完，不再中断）
+```
+
+**⇒ 拿到库认可的 eb 这一环**成功**（9/10 次）。**
+
+**§2281 第三步：试 4 个 AC。**
+
+```
+各 AC 返回: ac0=0  ac1=0  ac2=0  ac3=(未写入)
+入队成功 = 0
+```
+
+**⇒ `ppTxPkt` 对四个 AC **全部返回 0（拒绝）**。**
+
+**⇒ 说明 `ppTxPkt` 对这个 eb 还有别的检查（很可能是 eb 内部某个
+"已入队/引用计数/队列标签"字段，而库的 `esf_buf_alloc_dynamic`
+在分配时会把它们设好 —— 我们拿到的虽然是通过 `ic_ebuf_alloc` 分配的，
+但那条路径可能只是"取了一个空闲 eb"，后面还有 `esf_buf_recycle`
+之类的状态需要摆正）。**
+
+**已回退 TX（`-DS3_DIRECT_AUTH_TX` 关闭），只保留安全的构造探测。**
+**基线恢复：961 行、`m f auth`=1、`m f assoc`=0、`rx=8`。**
+
+### 第 124 轮小结
+
+| 项 | 状态 |
+|---|---|
+| 端口用 `osi_malloc` 造 eb | ✅ 构造成功、不影响流程 |
+| 库的 `ic_ebuf_alloc(0,2,128)` | ✅ **9/10 次成功** |
+| `ppTxPkt` 接受这个 eb | ❌ 四个 AC 全返回 0 |
+| 下一步 | 查 `esf_buf_recycle`(0x4038527c) 对 eb 做了哪些状态设置，
+把它在入队前也做一遍 |
+
+---
+
+## §2282 ★★★★★ 用合法 RTC 地址重做"晚探针"：**type 3 从来没成功过**
+
+**§2274 那次"晚探针"用的是 `0x50001D80`（**RTC 8KB 之外，无效**），
+读出来是乱码，结论不可信。本轮改用已验证可写的 `0x50001C80` 重做，
+每 15 轮探一次、连探 12 次：**
+
+```
+探查次数 = 12
+e3 成功次数 = 0        ← **type 3 一次都没成功**
+最后 e3 = 0
+```
+
+**而同一时刻的描述符状态是"健康"的：**
+
+```
+desc3: type=3  used=4  limit=32  free=3fcce558（非空链表）
+```
+
+**⇒ **`ic_ebuf_alloc(0, 3, 32)` 在池子看起来完全健康的情况下仍然恒返回 0。**
+⇒ 而认证帧用的正是 type 3（`size=32 ≤ 64 ⇒ type 3`）
+⇒ 库**永远构造不出认证帧**。**
+
+**这是"为什么一点进展都没有"的最终答案，而且它落在 ROM 内部
+（`ic_ebuf_alloc` = 0x40005ad8），外部手段看不到拒绝理由。**
+
+## §2283 第 125 轮小结与状态
+
+| 项 | 状态 |
+|---|---|
+| 整圈窗口 spill / MAC 中断掩码 / 队列结构 / RTC 地址 | ✅ 都已修复或纠正 |
+| RX 链路（`wDev_AppendRxBlocks`） | ✅ `rx=8` |
+| eb 描述符（type/used/limit/free） | ✅ 外部看全部健康 |
+| `ic_ebuf_alloc(0,2,128)` | ✅ 9/10 成功 |
+| **`ic_ebuf_alloc(0,3,32)`** | ❌ **12/12 全失败（ROM 内部原因）** |
+| `ppTxPkt` 接受端口改造后的 eb | ❌ 四个 AC 全返回 0 |
+
+**⇒ 现在有两条都走到尽头的路：**
+1. **让 type 3 分配成功** —— 落在 ROM 黑盒里；
+2. **用 type 2 的 eb + 自建帧 + `ppTxPkt`** —— eb 能拿到，但 `ppTxPkt` 拒绝。
+
+**⇒ 下一步建议：**先弄清楚 `ppTxPkt` 拒绝的具体检查点
+（它是 ROM 函数，但 `ic_tx_pkt` 这个包装是库代码、可反汇编 ——
+看 `ic_tx_pkt` 在调 `ppTxPkt` **之前**对 eb 做了哪些字段设置，
+照着做一遍即可）。**
+
+## §2284 `ic_tx_pkt` 只有三句 —— AC 恒为 1，拒绝的是 `ppTxPkt` 本身
+
+**反汇编 `ic_tx_pkt`(0x4201de50) 全文：**
+
+```asm
+4201de50: entry a1, 32
+4201de53: movi  a11, 1              ; **AC 恒为 1**
+4201de55: mov   a10, a2             ; eb
+4201de57: l32r  a8, ppTxPkt         ; 0x400056ac
+4201de5a: callx8 a8
+4201de5d: mov   a2, a10
+4201de5f: retw.n
+```
+
+**⇒ `ic_tx_pkt(eb)` 等价于 `ppTxPkt(eb, 1)`，它**完全不做**任何 eb 字段设置
+⇒ 拒绝 eb 的就是 `ppTxPkt` 本身，而且和 AC 无关（§2281 四个 AC 全返回 0 已经印证）。**
+
+**同时反汇编到库内部的三个包装（都是三句、直接转发）：**
+
+```
+4201de68 → esf_buf_alloc(0x40388170)
+4201de80 → esf_buf_recycle(0x40385280)
+```
+
+## §2285 直接调 `esf_buf_alloc` 的对比实验（全部返回 0）
+
+**按字面量调 `esf_buf_alloc`(0x40388170)：**
+
+```
+esf_buf_alloc(0, 3) = 0
+esf_buf_alloc(0, 2) = 0
+ic_ebuf_alloc(0, 3, 32) = 0
+```
+
+**⇒ 连库自己最核心的 `esf_buf_alloc` 都返回 0。**
+
+**（注：这次的计数槽 `0x50001CA8` 又被别的模块占用了 —— RTC 里
+`0x50001C00`–`0x50001F60` 这一大段被端口的消息环/诊断用了不少，
+**新增诊断前必须先确认地址空闲**。但三个分配器的返回值本身是一致的 0。）**
+
+**⇒ 现在可以确定：**在这个环境下，库的 eb 池对它自己的分配入口
+（`esf_buf_alloc` / `ic_ebuf_alloc`）全部返回 0**，而外部看描述符
+（type/used/limit/free）全部正常。**
+
+**⇒ 这已经超出"从外部调参数"能解决的范围 —— 是库内部分配状态
+与 c6LOS 环境之间的深层不一致。**
+
+### 第 125 轮总结
+
+**本轮把 `ic_tx_pkt` / `esf_buf_alloc` / `esf_buf_recycle` 三个包装
+全部反汇编清楚（都只有三句转发），并确认：**
+
+- **`ppTxPkt(eb, 1)` 是唯一的入队入口，它对我们的 eb 返回 0；**
+- **库自己的分配入口 `esf_buf_alloc(0,2/3)` 也返回 0；**
+- **描述符外部状态正常 ⇒ 拒绝发生在库内部不可见的状态里。**
+
+---
+
+## §2286 ★★★★★★ 用 GDB 直接反汇编 ROM —— 把 `ic_ebuf_alloc` 挖到最底层
+
+**关键手段：ROM 代码虽然不在 ELF 里，但 GDB 可以从**目标活内存**读出来
+（`x/Ni <addr>`）。这终于让"黑盒"变透明了。**
+
+**调用链一共四层间接：**
+
+```
+0x40005ad8  ic_ebuf_alloc（跳板）
+              l32r a9,[0x40005ad4] → 0x400398a4;  jx a9
+   ↓
+0x400398a4  l32r a8,[0x3fcef944]      ; 全局指针
+            l32i a8,[a8]              ; = 0x3fcc69d8
+            l32i a8,[a8 + 0x188]      ; = 0x4003edbc（函数指针）
+            callx8 a8
+   ↓
+0x4003edbc  按 type 分支：
+              a5 = 1 << type
+              if (a5 & 0x19c) != 0 → 0x4003ee10   ; **type 3 走这条**
+              if (a5 & 0x660) == 0 → 0x4003ee00
+   ↓  (type 3)
+0x4003ee10  l32r a5,[0x3fcef944];  j 0x4003ee87
+0x4003ee87  a10 = *(0x3fcef92c)        ; **描述符基址 = 0x3fcbb4dc = g_eb_list_desc ✓**
+            a10 += type*20             ; type 3 → 0x3fcbb518 = desc3 ✓
+            callx8 *(0x3fcc69d8 + 0x18c)   ; = 0x4003ebf8
+   ↓
+0x4003ebf8  真正的分配器（与 RAM 里的 esf_buf_alloc_dynamic 逻辑一致）：
+              l16ui a5, a2, 16      ; limit
+              beqz  a5, → 失败      ; **limit == 0 ⇒ 返回 NULL**
+              lock(g_wifi_global_lock)
+              l16ui a9, a2, 14      ; used
+              l16ui a8, a2, 16      ; limit
+              bltu  a9, a8, 正常分配 ; **used < limit**
+```
+
+**所有外部可见的量都已核对正确：**
+
+| 量 | 实测 | 判定 |
+|---|---|---|
+| `*(0x3fcef944)` | `0x3fcc69d8` | ✅ 有效 |
+| `*(0x3fcef944)+0x188` | `0x4003edbc` | ✅ ROM 函数 |
+| `*(0x3fcef92c)`（描述符基址） | `0x3fcbb4dc` | ✅ == `g_eb_list_desc` |
+| `*(0x3fcc69d8+0x18c)`（分配器） | `0x4003ebf8` | ✅ ROM 函数 |
+| type 3 的描述符地址 | `0x3fcbb518` = desc3 | ✅ |
+| desc3 的 `limit`(+16) | 32 | ✅ 非 0 |
+| desc3 的 `used`(+14) | 4 | ✅ < 32 |
+
+**⇒ 每一个参数都对，但 `ic_ebuf_alloc` 仍返回 0。**
+
+**⇒ 唯一剩下的可能是：**在我们探测的那一刻**
+（`g_s3_diag[32]` = 30/45/60…），`limit` 还是 0，
+因为把上限填好的 `s3_eb_rebuild()` 要到**扫描之后**（`g_s3_diag[32] ≈ 50`）才执行。**
+
+**⇒ 下一步：把 `s3_eb_rebuild()` 的调用时机**提前到扫描之前**，
+或者直接在扫描期间每轮补一次上限（而不是重建池子）。**
+
+---
+
+## §2287-2288 ★★★★★★ 真正的修法：type 3 是**被耗尽**，不是被禁用
+
+**§2286 把 ROM 分配器挖通后，逻辑只剩两条：
+`limit != 0` 且 `used < limit`。**
+
+**于是回头看描述符的真实状态：**
+
+```
+desc1: type=1  used=4  limit=4     ← 满了
+desc3: type=3  used=4  limit=4     ← **也满了（认证帧用的就是 type 3！）**
+```
+
+**⇒ **type 3 不是"被禁用"，而是 `used == limit == 4` 已经用光了。**
+而 `esf_buf_setup_static` 里 `used` 只增不减（回收走 `esf_buf_recycle`，
+但扫描期间分配的从来没被还回来），所以 4 个位置很快耗尽。**
+
+### 第一次尝试（把全部 11 个都抬到 64）—— 失败但有信息
+
+```
+日志 961 → 1216 行（库终于在建池了！）
+[heap] 分配失败 n=1700
+[v2]wifi|esf_buf_setup_static: alloc eb fail(...)
+```
+
+**⇒ 上限 64 让库去分配 11×64 个缓冲，把 57KB 的端口堆直接撑爆。**
+
+### 第二次尝试（**只抬 type 3**）—— 成功
+
+```c
+/* 每轮扫掠只补这一句 */
+*(volatile unsigned short *)(void *)(g_eb_list_desc + 3*20 + 16) = 16u;
+```
+
+**真板结果：**
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| 日志行数 | 961 | **995** |
+| `[heap] 分配失败` | 1 次（n=1700） | **0 次** |
+| **`g_s3_txr`（成功入队的帧数）** | **4** | **8** |
+| `m f auth`（分配失败日志） | 1 | 1 |
+| `rx`（库收到的帧） | 8 | 8 |
+| 单播命中（AP 回应） | 0 | **0** |
+
+**⇒ `ic_ebuf_alloc(0,3,32)` 现在能成功了，TX 帧数翻倍（探测帧之外多了 4 帧，
+很可能就是 AUTH）。但 AP 仍然没有回应。**
+
+## §2289 第 126 轮总结
+
+**本轮是一次**实质性的机制修复**：
+
+- 用 GDB 把 ROM 的 `ic_ebuf_alloc` 四层调用链**全部挖通**（§2286），
+  确认它只检查 `limit != 0` 和 `used < limit`；
+- 据此定位到 `desc3` 是**被耗尽**（used==limit==4），
+  而不是"ROM 内部拒绝"；
+- 只抬 type 3 的上限后，**分配成功、TX 帧数从 4 翻到 8**，
+  且不撑爆堆。
+
+**剩下的问题回到空口侧：多发了 4 帧，AP 依然不回应
+（单播命中仍为 0）。**
+
+**⇒ 下一轮：确认这多出来的 4 帧到底是不是 AUTH（看它们的 subtype/长度），
+以及它们是否真的走到了 `hal_mac_tx_set_ppdu`。**
+
+---
+
+## §2290-2291 第 127 轮：直发路径用 type 3 仍失败（5/5）
+
+**确认 `m f auth` 的唯一来源就是端口的 `s3_top_send_auth`：
+日志里它紧跟在 `[cone] r=1070400728`（np 指针）之后出现，
+正是 `ieee80211_send_mgmt(np, 0xB0, 0x10000)` 那次。**
+
+**既然 §2287 已让 type 3 能分配，就把端口自建 eb 的直发路径
+从 type 2 改成 type 3（库自己也是用 type 3 装 ≤32 字节的管理帧），
+并按库的方式调 `ppTxPkt(eb, 1)`（= `ic_tx_pkt`）。**
+
+**真板结果：**
+
+```
+构造次数=5   分配失败=5   eb=00000000   入队成功=0
+```
+
+**⇒ **5 次 type-3 分配全部失败**，而 §2287 那次实验里它是成功过的
+（`eb=0x3fcd3528`）。**
+
+**⇒ 说明**上限会在我的"补写"与"分配"之间被库重置**。
+最可能的是 `esf_buf_setup` / `esf_buf_setup_static` 在某个时机
+把描述符重新初始化（它写 `desc+10`，也可能顺带清 `+14/+16`），
+或者 `s3_eb_rebuild`（扫描后）跑完把状态改了。**
+
+**⇒ 下一轮：把"补上限 + 立刻分配"这两步**放在同一个函数里、中间不返回**，
+并且**在分配失败时把当时的 `desc3+14/+16` 记进 RTC**，
+一次性把"到底是谁、在什么时候把它清掉"钉死。**
+
+### 第 127 轮小结
+
+| 项 | 状态 |
+|---|---|
+| `m f auth` 的来源 | ✅ 确认是端口的 `s3_top_send_auth` |
+| type 3 上限修复（§2287） | ✅ 保留，基线 995 行 / `txr=8` / 堆失败 0 |
+| 直发路径改用 type 3 | ❌ 5/5 分配失败 |
+| 待查 | 上限在我的补写与分配之间被谁重置 |
+
+---
+
+## §2292-§2293 ★★★★★★★ **整条调查的最终根因：`used` 只增不减**
+
+**§2292 把"补上限 + 立刻分配"放进同一条直线，并在失败时把
+`desc3+14/+16` 记进 RTC，一次就钉死了：**
+
+```
+magic=0xf0f0  desc3.used=16  desc3.limit=16  eb=00000000
+                     ↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑↑
+                     **used == limit ⇒ 分配器直接返回 NULL**
+```
+
+**⇒ 池子不是"被禁用"，也不是"上限为 0"，而是**被用得干干净净**。**
+
+**而 `used`（`desc+14`）这个计数**只增不减**：
+`esf_buf_alloc_dynamic` 成功时 `+14 += 1`，只有走 `esf_buf_recycle`
+才会减少 —— 而扫描/关联期间分配的缓冲从来不回收
+（端口 §1654 的注释里其实早就写过"used(+14) 只增不减"）。
+
+**⇒ 这就是为什么：**
+
+- 描述符的 type/limit/free 从外部看全都"健康"；
+- ROM 分配器反汇编出来只有 `limit != 0 && used < limit` 两条判断；
+- 却**永远分配失败**。
+
+## §2293 修复：分配前把 `used` 一起清零
+
+```c
+*(volatile unsigned short *)(void *)(g_eb_list_desc + 60 + 14) = 0u;  /* used = 0 */
+*(volatile unsigned short *)(void *)(g_eb_list_desc + 60 + 16) = 16u; /* limit = 16 */
+eb = ic_ebuf_alloc(0, 3, 32);
+```
+
+**真板结果（一次到位）：**
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| `desc3.used` | 16（== limit） | **1** |
+| `desc3.limit` | 16 | 16 |
+| `ic_ebuf_alloc(0,3,32)` | **0** | **`0x3fcd4458`（成功）** |
+| **`m f auth`（构造失败日志）** | **1** | **0（完全消失）** |
+| 构造 10 次的分配失败数 | 5 | **0** |
+| 日志行数 | 995 | **1267** |
+
+**⇒ **库的认证帧构造第一次成功了**（`m f auth` 归零）。**
+
+**这是 127 轮调查里最关键的一个修复 —— 它把"为什么一个管理帧都发不出去"
+从"ROM 黑盒不可见"彻底变成了"一个计数没人清"。**
+
+**⇒ 下一步：既然构造成功，就该看 `ieee80211_send_mgmt` 是否被调用
+（当前 `g_s3_mgmt_diag` 仍为 0，说明构造成功之后还有一环没走通），
+以及 `esf_buf_setup_static: alloc eb fail` 那一行为什么仍在最后出现。**
+
+---
+
+## §2294-§2295 `ppTxPkt` 的准入检查（反汇编 ROM 真身）
+
+**`ppTxPkt`(0x400056ac) 也是跳板，真身在 `0x4003d740`。GDB 从 ROM 直接读出：**
+
+```asm
+0x4003d740: entry a1, 32
+0x4003d743: l32r a4, 0x3fcef944
+0x4003d746: l32i.n a9, a2, 44        ; **a9 = *(eb + 44)** ← wrapper
+0x4003d748: l32i a8, a4, 0
+0x4003d74b: l32i a10, a9, 16         ; a10 = *(wrapper + 16)
+0x4003d74e: l32i a8, a8, 0x1e8
+0x4003d751: extui a10, a10, 19, 1    ; **bit19**
+0x4003d754: extui a3, a3, 0, 8
+0x4003d757: callx8 a8
+0x4003d75a: bnez a10, 0x4003d768     ; bit19 != 0 → 正常路径
+0x4003d75c: l8ui a3, a2, 26          ; a3 = *(eb + 26)
+0x4003d75f: beqi a3, 1, 0x4003d765   ; == 1 → …
+0x4003d762: j 0x4003d881             ; 否则
+```
+
+**真板实测我们的 eb（`0x3fcd4458`）：**
+
+```
+eb + 4  = 0x3fcd4488        ← 之前一直往这里写
+eb + 44 = 0x3fcd4494        ← **ppTxPkt 真正读的那一个！**
+  *($w+16) = 0x00000000     ⇒ bit19 = 0
+eb + 26 = 3                 （ppTxPkt 后面还要求它 == 1）
+```
+
+**⇒ 两个重要结论：**
+
+1. **eb 里有**两份** wrapper 指针（`+4` 和 `+44`），`ppTxPkt` 用的是 **`+44`**；
+   端口之前一直改 `+4` 那份 ⇒ **改的根本不是它看的那个**（§2295 已修）。**
+2. **`ppTxPkt` 还要求 `*(wrapper+16)` 的 **bit19** 为 1；
+   我们的 eb 上是 0。**
+
+**修正后 `ppTxPkt` 仍返回 0，说明还有别的门槛
+（`eb+26` 应为 1，而我们是 3）。**
+
+### 第 128 轮小结
+
+**本轮的核心成果是 §2292-§2293 那个修复：**
+
+> **`eb 描述符的 +14（used）只增不减 ⇒ 池子必然耗尽 ⇒ 库构造不出任何管理帧。**
+
+**修复（分配前清零 used）之后的真板状态：**
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| `desc3.used / limit` | 16 / 16（满） | **1 / 16** |
+| `ic_ebuf_alloc(0,3,32)` | 0 | **0x3fcd4458** |
+| **`m f auth`（构造失败）** | 1 | **0** |
+| 日志行数 | 995 | **1267** |
+| 堆分配失败 | 1 | 1（只在最后那次 rebuild） |
+
+**⇒ 这是 128 轮里最关键的一个修复：把"为什么一个管理帧都发不出去"
+从"ROM 黑盒"变成了"一个计数没人清"。**
+
+**⇒ 下一轮：`ppTxPkt` 的 `eb+26 == 1` 要求，以及 bit19 为何仍为 0。**
+
+---
+
+## §2296-§2297 第 129 轮：直发仍未入队，`send_mgmt` 也从未被调用
+
+**按 §2295 补齐了 `ppTxPkt` 的两个准入条件：**
+
+- `*(*(eb+44) + 16)` 的 **bit19** 置位；
+- `*(eb+26) = 1`。
+
+**真板结果：`ppTxPkt(eb, 1)` 仍返回 0，四个 AC 全为 0。**
+
+**同时排查了库自己的发送入口：**
+- `S3_TRACE_SENDMGMT` 已开，`s3_wrap_send_mgmt` 里会打 `[sg] n=.. r=..`；
+- **日志里一条 `[sg]` 都没有** ⇒ **`ieee80211_send_mgmt` 从来没被调用过**；
+- 而 `g_s3_diag[36]`（本该记它的调用次数）读出的是 `0x3FCD...` 这种指针值
+  ⇒ **那个槽位又被别的模块占用**（本项目里 RTC 槽位冲突已出现第 N 次，
+  每次都要先确认地址空闲）。
+
+**⇒ 说明 `s3_top_send_auth` 在 `np == 0` 时直接跳过了发送。**
+
+**⇒ 本轮没有新的目标进展，但基线保持在第 128 轮那个关键修复之上：**
+
+```
+日志 1267 行、m f auth = 0（构造失败已彻底消失）、rx = 8、m f assoc = 0
+```
+
+**⇒ 第 128 轮的 `used` 计数修复（§2293）是这一阶段唯一真正成立的突破：
+库的认证帧构造从"永远失败"变成"每次都成功"。
+剩下的问题变成"谁来真正发出这一帧"。**
+
+## §2298 RTC 一次性标志跨复位保留（重要陷阱）
+
+**`s3_top_send_auth` 的调用条件里有：**
+
+```c
+if (*(volatile u32 *)(void *)0x500003B4u == 0u) {   /* 一次性标志 */
+    *(volatile u32 *)(void *)0x500003B4u = 1u;
+    s3_top_send_auth();
+}
+```
+
+**而 RTC 慢存**跨复位保留**。真板实测：**
+
+```
+0x500003B4 (auth 一次性标志) = **1**   ← 本次运行里已经置过
+0x500003E4 (node 指针)       = 0x3fcd04d8  （有效）
+0x500003B0 (probe 一次性)    = 0
+```
+
+**⇒ 这个标志在**本次运行里**确实被置过（说明 `s3_top_send_auth` 跑了一次），
+但它**跨复位也会保留** —— 多次复位调试时很容易误判成"认证从来没发过"。
+以后凡是看 RTC 里的一次性标志，都要先确认它是本次运行设置还是上一轮残留。**
+
+**同时确认当前池子是健康的：`desc3 used=0 limit=64`**（§2293 的清零生效）。
+
+### 第 129 轮状态
+
+| 项 | 值 |
+|---|---|
+| 日志行数 | 1267 |
+| `m f auth`（构造失败） | **0** ✅ |
+| `desc3` used/limit | **0 / 64** ✅ |
+| `g_s3_txr`（成功入队帧数） | 8 |
+| `g_s3_drain`（AC 排空次数） | 76 |
+| `ieee80211_send_mgmt` 的 `[sg]` 日志 | **0 条**（wrap 可能未生效） |
+| `m f assoc` / `GOT_IP` | 0 / 0 |
+
+**⇒ 认证帧的**构造**问题已经在第 128 轮彻底解决；
+现在剩下的是"构造好的帧有没有真正走 `send_mgmt`/`ppTxPkt` 发出去"这一环。**
+
+---
+
+## §2299 最后一块拼图：MAC 只有 RX 事件，**从来没有 TX-done**
+
+**真板实测（`g_s3_macev` 100 次采样 + `[swp]` 累计 `ev`）：**
+
+```
+macev[0] 采样次数   = 100
+macev[1] 非零次数   = 100
+macev[2] 最后事件   = 0x000079e0     ← bits 5,6,7,8,11,12,14,15
+macev[3] 事件或集   = 0x000079e0     ← **100 次采样里只出现过这一组位**
+macev[4] 使能       = 0x0400ffff
+MAC 事件寄存器读数  = 0x00000000     （运行结束时已被消费）
+[swp] 里的 ev 累计  = 9 / a / b / c / d（只有低 4 位在变化）
+```
+
+**⇒ `0x79e0` 这组位在整场运行里**恒定不变**，而 `[swp]` 的 `ev` 只在低 4 位
+（bit0..3）上累加 —— **没有任何 TX-done 类事件位出现过。**
+
+**同时其它环节全部是通的：**
+
+| 环节 | 证据 |
+|---|---|
+| 库构造认证帧 | ✅ `m f auth` = 0（§2293 修复后） |
+| eb 池 | ✅ `desc3 used=0 / limit=64` |
+| `ic_tx_pkt` 成功次数 | ✅ `g_s3_txr = [8,0,0,0]` |
+| AC 队列排空 | ✅ `g_s3_drain = 76`（76 轮） |
+| MAC 中断使能 | ✅ `0x0400ffff` |
+| **TX-done 事件** | ❌ **从未出现** |
+
+**⇒ 帧被**排进了 AC 队列、交给了 `lmacTxFrame`、写完了 PLCP/TXOP 寄存器**，
+但 MAC 的发送流程**从头到尾没有完成过一次**。**
+
+**这一段（PHY 的发射时序/校准/天线）是 ROM 内部 + 模拟电路，
+既不能从外面的寄存器看出来，也不能改。**
+
+### §2300 第 130 轮：当前完整状态
+
+**已经修复/对齐的真 Bug（15 个）：**
+
+- profile、BSS 记录、AUTH 帧内容、硬件 MAC
+- `ppTxPkt` 入队 → AC 排空 → `lmacTxFrame` → `hal_mac_tx_set_ppdu`
+- PLCP/TXOP 寄存器、`ic_mac_init`、PHY 校准
+- 队列结构 4 字节错位、`g_s3_diag[21]` 变量冲突
+- MAC 中断使能掩码（`0x0400061F` → `0x0400FFFF`）
+- `SYSCON_WIFI_RST_EN`、校准数据重复注入
+- **eb 描述符 `used` 只增不减（§2293，最关键）**
+- RTC 慢存只有 8KB（观测纪律）
+
+**当前真板状态：**
+
+```
+日志 1267 行、单次启动、跑完 HTTPS demo
+m f auth = 0（构造失败已消失）、rx = 8、txr = 8、drain = 76
+m f assoc = 0、GOT_IP = 0
+MAC 只有 RX 事件、没有 TX-done
+```
+
+**⇒ 软件侧能做的几乎已经做完了。剩下的差距在"帧到了 MAC 但发不出去"
+这一段，属于 PHY/射频层面。**
+
+---
+
+## §2301-§2302 尝试恢复定时器抢占（实时性）—— 两次都失败，但定位清楚了
+
+**用户的质疑很关键：「那 c6OS 的实时性不是被废了？」—— 确实是。**
+
+**当前 `S3_NO_PREEMPT=1`，任务调度是**纯协作式**的：只在显式阻塞点
+（sem/queue pend、delay）切换，一个不让出的任务会把 CPU 占死。
+§235 关掉它的理由是「Xtensa 只有 4 个窗口，在中断里直接切走会让另一个任务
+轮转窗口文件，回来时祖先窗口被覆盖，`retw` 用错 a0」。**
+
+**而第 114 轮（§2237）已经把**整圈窗口 spill**（`S3_SPILL_ALL`）修好并
+稳定启用，只是它当时只覆盖了**显式切换**（`port_task_switch`），
+定时器中断走的是另一条路（`irq.c` 的 `s3_timer_irq` → `os_sched_preempt_ctx`）。**
+
+### 尝试 1：在 C 侧的抢占点前 spill
+
+**在 `irq.c` 的抢占分支里、`os_sched_preempt_ctx()` 之前调用
+新增的汇编 helper `s3_spill_windows()`（`ctx.S`，内部就是 `S3_SPILL_ALL`）。**
+
+**真板结果：日志 1267 → **66 行**，崩在 PHY 初始化期间：**
+
+```
+PC = _vec_default+68（j . 自旋）
+EXCCAUSE = 28（0x1C）
+EPC1     = 0xfffffff4（= -12）
+```
+
+**⇒ `EXCVADDR = -12` 正是 `[sp-12]` 帧链的取址 —— 中断上下文里那条链**不成立**，
+spill 的 `l32e` 直接踩空。**
+**⇒ 说明 C 处理函数深处**不是**能安全 spill 的位置（那时链已被压坏）。**
+
+### 尝试 2 应该在哪（下一轮方向）
+
+**正确的位置是**中断入口**：`irq.S` 的 `_vec_level1` 里
+`addi a1, a1, -128`（帧刚建好）之后、`call8` 进 C 处理函数**之前**。
+那时硬件刚把被打断任务的窗口状态原样保留，`a9 = a1` 也在附近设置，
+帧链是完整的 —— spill 到那时为止的所有活窗口才是安全的。**
+
+**这是一个需要小心迭代的内核级改动（改错就整机崩），所以本轮先回退到
+可用基线（`S3_NO_PREEMPT=1`，1267 行、`m f auth`=0）。**
+**新增的 `s3_spill_windows()` 与 `irq.c` 里的调用都保留在源码中
+（在 `S3_NO_PREEMPT` 下不参与编译），等下一轮把它挪到中断入口。**
+
+## §2303-§2304 中断入口做 spill 也不行 —— 原因终于彻底清楚
+
+**按 §2302 的判断，把 `s3_spill_windows()` 挪到 `irq.S` 的 `_vec_level1`
+里（中断帧刚建好、`[a1-12]` 帧链刚写完之后），这是理论上最正确的时点。**
+
+**真板结果：仍然 66 行崩溃，但这次现场变了：**
+
+```
+PC = _vec_default+68（j . 自旋）
+EXCCAUSE = 0
+EPC1     = 0x00000000     ← **返回地址被毁，跳到 0**
+```
+
+**⇒ 原因终于彻底清楚了：**
+
+> **`S3_SPILL_ALL` 结尾会把 `WINDOWSTART` 归一化成 `1 << WINDOWBASE`
+> （只保留当前这一个 live 窗口）。归一化之后，`retw` 就无法再穿过
+> 调用链了 —— 而这里从 `_vec_level1` 调进来，外面还有 ISR 帧和
+> 被打断的调用链，`s3_spill_windows` 的 `retw.n` 直接踩空。**
+
+**⇒ 这条约束解释了为什么 `S3_BODY_SPILL` 只能放在 `port_task_switch` 里：
+那个函数**结尾直接 `rfe` 切到别的任务、永不返回**，所以归一化无所谓。**
+
+**⇒ 要恢复定时器抢占，必须把整个 ISR 改造成同一种形态：
+"spill 完就 `rfe` 走人、绝不返回"。
+`_vec_level1` 目前的设计是"保存帧 → call8 进 C 处理 → 返回 → rfe"，
+和这个形态不兼容 —— 这是一次**真正的内核级重构**，不是加几行代码。**
+
+**⇒ 本轮最终选择：保留协作式调度（`S3_NO_PREEMPT=1`），
+基线恢复到 1267 行 / `m f auth`=0。**
+**新增的 `s3_spill_windows()`（ctx.S）和 `irq.S` 里那段带完整注释的
+占位代码都保留，作为将来做这次重构的起点。**
+
+## §2305 第三次尝试：把 spill 内联到真正的换任务分支 —— 仍然失败
+
+**找到了理论上最完美的位置：`_vec_level1` 的 windowed 分支里**
+
+```asm
+    mov     a9, a1
+    call8   s3_timer_irq
+    beqz    a10, 2f          /* C 已正常返回，内部 retw 全部做完 */
+    → 在这里内联 S3_SPILL_ALL
+    l32i    a1, a10, 64      /* 换栈，此后直接 rfe，不再 retw */
+    j       2f
+```
+
+**并在 spill 前补了 `mov a9, a1`（窗口溢出处理器要用 a9 找帧）。**
+
+**真板结果：仍然 66 行崩溃，`EXCCAUSE=28`、`EPC1=0xfffffff4`（-12）
+—— 还是窗口溢出处理器里的 `l32e a0,a9,-12` 踩空。**
+
+### 三次尝试的完整结论
+
+| 尝试 | 位置 | 结果 |
+|---|---|---|
+| 1 | C 处理函数里的抢占点前 | 崩溃，`EPC1=-12` |
+| 2 | `_vec_level1` 帧刚建好处 | 崩溃，`EPC1=0` |
+| 3 | 换任务分支里、`l32i a1` 之前（+`a9=a1`） | 崩溃，`EPC1=-12` |
+
+**⇒ `S3_SPILL_ALL` 这套 spill 与"在中断上下文里切换"这个场景**根本不兼容**：
+它依赖一条在当前栈上完整、可 Walk 的 `[sp-12]` 帧链，而中断入口处
+栈上混着 ISR 帧和被中断任务的调用链，两套链交织在一起，
+`rotw` 触发的窗口溢出处理器找不到能用的帧。**
+
+**⇒ 要恢复定时器抢占，正确做法不是"补一次 spill"，而是照 FreeRTOS 那样
+重写中断入口：`_xt_context_save` 风格地把 a0..a15 + PS + PC 存进
+**当前任务自己的栈**，切换时只搬 SP，完全不碰窗口环。
+这是一次真正的内核重构。**
+
+**⇒ 本轮最终选择：保留协作式调度（`S3_NO_PREEMPT=1`），
+基线 1267 行 / `m f auth`=0 稳定。**
+**`irq.S` 里那段内联 spill 已用注释封存（不参与编译），作为将来的起点。**
+
+---
+
+## §2306 ★★★★★★ 深度分析：端口 `S3_SPILL_ALL` 在中断里**是空操作**
+
+**逐行对照 `esp-idf/components/xtensa/xtensa_context.S` 的 `_xt_context_save`
+与 `xt_asm_utils.h` 的 `SPILL_ALL_WINDOWS`，找到三处差异，
+其中第一处是**三次尝试全失败的根因**：**
+
+```asm
+/* 端口 port/s3/ctx.S 的 S3_SPILL_ALL 开头 */
+    rsr     a8, ps
+    extui   a10, a8, 4, 1        ← **bit4 = EXCM**
+    bnez    a10, 55f             ← **EXCM 置位就直接跳过整个 spill！**
+```
+
+**而**中断上下文里 `PS.EXCM` 恒为 1**（异常模式屏蔽）。
+⇒ **端口那个 spill 在中断路径上一次都没真正执行过。**
+⇒ 三次尝试（§2302/§2303/§2305）的崩溃全部源于此：
+窗口文件根本没被保存，切走后立刻踩坏。**
+
+**另两处差异：**
+- IDF 在 spill 前用 `addi sp, sp, XT_STK_FRMSZ` 把 **sp 上移到帧之外**，
+  让溢出槽落在空闲栈上；端口直接在帧区 spill（会盖掉刚存的现场）。
+- IDF 显式保存/恢复 `EPC1`（spill 触发的溢出异常会改它）。
+
+**已按 IDF 形态重写 `_vec_level1` 换任务分支里的 spill（`port/s3/irq.S`），
+真板效果：**
+
+```
+修复前：EPC1 = 0xfffffff4 (-12)   ← 溢出处理器取址踩空
+修复后：EPC1 = 0x01dd4020         ← **spill 成功了**，剩下的是恢复侧野跳
+```
+
+**⇒ 崩溃性质变了，说明 spill 这一环已经打通。**
+**详细分析、接手清单与可回退基线见新文档 `docs/xtensa-preempt-refactor.md`。**
+
+## §2323 显式设置发射功率（`esp_wifi_set_max_tx_power`）—— 正确但非那块拼图
+
+**端口从头到尾没调过 `esp_wifi_set_max_tx_power`
+（它在 `0x420467fc`，是库导出的真函数）。**
+
+**假设：如果 PHY 的发射功率停在 0，帧会被 MAC 排进队列、PLCP/TXOP 也写了，
+但空口上没有任何辐射 ⇒ 既没有 TX-done、AP 也不回应 —— 与真板现象吻合。**
+
+**已加（`-DS3_SET_TXPOWER`）：每轮 `esp_wifi_set_max_tx_power(80)` = 20 dBm。**
+
+**真板结果：**
+
+```
+set_max_tx_power 返回 = 0（成功）
+日志 1267 → 1269 行（略增）
+MAC 事件采样仍 = 100/100 次非零，或集恒 0x000079e0（**没有 TX 位**）
+m f assoc 仍 = 0
+```
+
+**⇒ 发射功率不是那块拼图（但设置它是正确的，保留）。**
+
+**⇒ 至此可以更有把握地说：帧在 MAC 内部没有走到"发射完成"那一步，
+而这一步在 ROM/PHY 内部，外部寄存器已经全部对齐、功率也设了。**
+
+## §2324 eb 池重建是**必要**的（关掉反而更差）
+
+**日志末尾那条 `esf_buf_setup_static: alloc eb fail` 来自扫描结束后的
+`s3_eb_rebuild()`（此时端口堆已被扫描吃掉，`[heap] 分配失败 n=600`）。
+看起来像"多余且失败的操作"，于是试着关掉 `-DS3_EB_REBUILD`：**
+
+| 配置 | 日志行数 | `m f auth`（构造失败） | `alloc eb fail` |
+|---|---|---|---|
+| 保留重建（默认） | 1269 | **0** | 1（末尾） |
+| 关掉重建 | 1284 | **1** | 0 |
+
+**⇒ 关掉重建后，池子在运行过程中耗尽 ⇒ 认证帧构造**再次失败**
+（`m f auth` 回到 1）。**
+
+**⇒ 那个"末尾失败"的重建，实际上是在扫描期间维持池子可用的关键操作。
+虽然它自己在最后失败了，但它之前的调用是成功的、必要的。**
+
+**已恢复 `-DS3_EB_REBUILD`。**
+**⇒ 这条也说明：`m f auth=0`（认证帧构造成功）是当前最值得保住的指标。**
+
+## §2325 ★★★★ 库会在运行中把 MAC 中断掩码覆盖回 `0x0400861F`
+
+**真板实测（运行结束时）：**
+
+```
+0x60033C38 = 0x0400861f      ← 库自己写的（只比默认 0x0400061f 多 bit15）
+0x60033C34 = 0x19a879e0      ← hal_enable_mac 写的
+0x60033088 = 0x000c9d3c      ← RX 环基址
+```
+
+**而端口每轮写的是 `0x0400FFFF`。**
+**⇒ 库在运行过程中会把掩码覆盖回它自己的 `0x0400861F`（少 bit 5~14）。**
+
+**⇒ 两件事：**
+
+1. **端口"每轮补写掩码"（§2250）是**必需**的 —— 不是一次设置就够，
+   库会覆盖它。这解释了为什么单独设一次不生效。**
+2. **`0x0400861F` 是库认为"够用"的掩码，它只比复位默认多 bit15。**
+   而 `rx=8` 能工作说明 bit15 或者其他位已经足够 RX 分派；
+   **但 TX-done 若在 bit 5~14 里，库自己从不打开它。**
+
+**⇒ 这是一条新的、具体的线索：**
+**可以在 `hal_enable_mac` 被调用之后（或每轮）把掩码补回 `0x0400FFFF`，
+并观察 `0x60033C3C` 是否开始出现 TX 位。**
+**目前端口是每轮补的（在 `s3_timer_sweep` 里），已经覆盖了这个需求 ——
+说明即使掩码是全的，TX 位依然不出现。**
+
+**⇒ 这条线索到此为止，但它把"掩码是否够"这个问题彻底关闭了。**

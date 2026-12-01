@@ -65,7 +65,13 @@ int os_sem_post(OsSem *s) {
     if (s->magic != SEM_MAGIC) { fl_unlock(st); return -1; }
     if (s->waiters == 0u) {
         if (s->count < s->max) s->count++;
-    } else if (os_task_wake_first(s, 1u, 0) == 0) {
+    } else {
+        extern unsigned int os_task_wake_first_id(void *, unsigned char, int);
+        extern volatile unsigned int g_s3_diag[40];
+        unsigned int wid = os_task_wake_first_id(s, 1u, 0);
+        g_s3_diag[14] = wid;                    /* §2361 信号量最后唤醒到的 id */
+        if (wid != 0u) { g_s3_diag[15] = g_s3_diag[15] + 1u; }   /* 成功唤醒次数 */
+        if (wid == 0u) { g_s3_diag[16] = g_s3_diag[16] + 1u; }   /* 失败次数 */
         if (s->count < s->max) s->count++;
     }
     fl_unlock(st);
@@ -133,7 +139,12 @@ int os_queue_put_item(OsQueue *q, const void *item, u32 timeout) {
             q->tail++;
             if (q->tail == q->cap) q->tail = 0;
             q->count++;
-            if (q->waiters_get != 0u) (void)os_task_wake_first(q, Q_WAIT_GET, 0);
+            /* §1872 ★★★★★ **无条件唤醒取等待者。** 和 §250 删掉 `g_waiters`
+             * 快速路径是同一个教训：计数器一旦与实际状态失配，真正的等待者
+             * 就被跳过 —— 真板症状正是"队列里躺着 12~15 条消息、却没人被唤醒"，
+             * ppTask 永远停在 `_queue_recv`，库的 `Start wifi connect` 一次都不打。
+             * `os_task_wake_first` 本身扫任务表，代价可忽略。 */
+            (void)os_task_wake_first(q, Q_WAIT_GET, 0);
             fl_unlock(st);
             return 0;
         }
@@ -210,7 +221,15 @@ int os_queue_try_put_item(OsQueue *q, const void *item) {
         q->tail++;
         if (q->tail == q->cap) q->tail = 0;
         q->count++;
-        if (q->waiters_get != 0u) (void)os_task_wake_first(q, Q_WAIT_GET, 0);
+        { extern unsigned int os_task_wake_first_id(void *, unsigned char, int);
+          extern volatile unsigned int g_s3_diag[40];
+          unsigned int wid = os_task_wake_first_id(q, Q_WAIT_GET, 0);
+          g_s3_diag[12] = wid;                  /* §2360 最后一次唤醒到的任务 id */
+          if (wid != 0u) { g_s3_diag[13] = g_s3_diag[13] + 1u; }
+          /* §2362 ★★★★★ 内核 os_task_wake_first 在任务确实阻塞时仍返回 0。
+           * 用 wake_all 强制把该队列上的所有等待者唤醒。 */
+          { extern void os_task_wake_all(void *, int);
+            os_task_wake_all(q, 0); } }
         r = 0;
     }
     fl_unlock(st);

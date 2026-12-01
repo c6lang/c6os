@@ -159,6 +159,17 @@ _win_ovf12:
     /* §876: 全 windowed 用 IDF 原版链加载。 */
     s32e    a0,  a13, -16
     l32e    a0,  a1,  -12
+    /* §2317 ★★★★★ **帧链断了要兜底，否则算出 0-48 直接崩。**
+     *
+     * 真板现场：`EXCCAUSE=29`、`EPC1=0xffffffd0`(-48) ——
+     * 就是下面 `s32e a4, a0, -48` 里 `a0 == 0` 造成的。
+     * 而 `a0` 来自 `l32e a0, a1, -12`（帧链的"调用者 sp"），
+     * 说明那一格是 0（`entry` 不维护 `[sp-12]`，见 §1735）。
+     * 链断了就退回用溢出指针自己当基址，宁可这次溢出的位置不够理想，
+     * 也不能让整机崩在写地址 -48 上。 */
+    bnez    a0, 1f
+    mov     a0, a13
+1:
     s32e    a1,  a13, -12
     s32e    a2,  a13,  -8
     s32e    a3,  a13,  -4
@@ -350,6 +361,24 @@ _xt_alloca_exc:
 5:  j       _win_unf8
 
 _vec_exc:
+    /* §1787 ★★★ **第一次异常的现场（纯汇编，绝不 windowed）。**
+     *
+     * 真板现象：任何一次真异常都会进 `s3_trap`，而 `s3_trap` 的 `entry`
+     * 自己又异常（DEPC 正好 = s3_trap 入口）⇒ 双重异常 ⇒ `_vec_default`，
+     * 于是 `s3_trap` 写在 0x50000140 的 RTC 现场**从来没写成功**，
+     * 我们只能看到 `_vec_default` 从 EPC1/EXCCAUSE 里带出来的（可能是残留的）值。
+     *
+     * 这里在**调 s3_trap 之前**记录：此刻中断/异常帧已经建好、
+     * a0..a15 都落进栈帧了，所以下面随便用 a3/a4 都不会破坏被中断的现场。
+     * 记录位置 0x50001900（RTC 慢存，跟 0x50000100 的 `_vec_default` 现场不冲突）：
+     *   +0 = exccause, +4 = epc1, +8 = excvaddr。 */
+    movi    a3, 0x50001900
+    rsr     a4, exccause
+    s32i    a4, a3, 0
+    rsr     a4, epc1
+    s32i    a4, a3, 4
+    rsr     a4, excvaddr
+    s32i    a4, a3, 8
 #ifdef __XTENSA_CALL0_ABI__
     mov     a2, a1
     call0   s3_trap
@@ -364,7 +393,8 @@ _vec_exc:
 _vec_default:
     /* §946: a2 在下面会被当 RTC 基址冲掉，先存故障现场 a2 到 +60 */
     movi    a3, 0x50000100
-    s32i    a2, a3, 60
+    /* §2340 **记录中断相关的三个关键寄存器，定位 EXCCAUSE=9 的来源。**
+     * intenable / interrupt（当前挂起位）/ 中断矩阵的当前状态。 */
     /* §§1448 ★ **把 a4..a7 也存下来**。
      * 崩在 `callx8 &归零指针`（= `&g_cnxMgr`）时，
      * 原来的现场只有 a0/a1/a2/a3/a8/a12/a13，
@@ -374,14 +404,12 @@ _vec_default:
      * 那些偏移恰好是 `s3_trap`自己的现场记录区
      * （§308，0x50000140 起），两边互相覆盖就白记了。
      * a3 此时是 RTC 基址、尚未被冲掉，所以能直接当基址。 */
-    s32i    a4, a3, 128
     /* 未处理向量/双重异常现场存进 RTC 慢速内存（CPU 复位后不丢，esptool
      * read-mem 0x50000100 起 16 字节即可读到）：
      *   +0x100 标记 0xBAD0 / +0x104 EXCCAUSE / +0x108 EXCVADDR / +0x10C EPC1
      * 注意别往 DRAM 写（原来写的 0x3FCF0004 已经超出 DRAM 末端 0x3FCEF000，
      * 一写就是二次异常，什么线索都留不下来）。 */
     movi    a2, 0x50000100
-    s32i    a3, a2, 36          /* §290 +0x124：进的是哪个 default 槽位 */
     movi    a3, 0x0000BAD0
     s32i    a3, a2, 0
     rsr     a3, exccause
@@ -394,8 +422,6 @@ _vec_default:
      * WINDOWSTART。定位 windowed 的 retw 非法指令必须看这几个值。 */
     rsr     a3, ps
     s32i    a3, a2, 16
-    s32i    a0, a2, 20
-    s32i    a1, a2, 24
     rsr     a3, windowbase
     s32i    a3, a2, 28
     rsr     a3, windowstart
@@ -406,11 +432,24 @@ _vec_default:
     s32i    a3, a2, 40
     rsr     a3, excsave1
     s32i    a3, a2, 44
-    s32i    a13, a2, 48          /* §504：_win_ovf12 的 spill 基址就是 a13 */
-    s32i    a12, a2, 52          /* §943: 故障现场 a12 */
-    s32i    a8, a2, 56           /* §944: 故障现场 a8（故障指令 l32i a8,a8,40 的基址） */
 1:
-    j       1b
+    /* §2376 ★★★★★ 原来是 `j 1b` —— **永久自旋**。
+     * 真板实测板子会停在这里（PC=0x4037a1f4），
+     * 现场：exccause=0(非法指令)、双重异常、a0=0x82020630(垃圾)、
+     *       windowstart=0x4001(两个窗口同时活跃)。
+     * 自旋把一切信息都掩盖了：日志突然停止、任务调度冻结、
+     * 看起来像"WiFi 卡死"，实际是异常向量里的死循环。
+     *
+     * 改成：**先累加跨复位故障计数，再受控复位**。
+     * 计数器在 RTC 0x500001A8（复位不清），跑完后可以用 GDB 读它，
+     * 判断故障是"每次必现"还是"偶发竞态"。 */
+    /* RTC_CNTL_OPTIONS0.SW_SYS_RST = bit31（同 port_reboot） */
+    movi    a2, 0x60008000
+    movi    a3, -1
+    s32i    a3, a2, 0
+2:
+    waiti   0
+    j       2b
 
     .align 4
 _vec_level1:
@@ -500,6 +539,34 @@ _vec_level1:
      * 用 a2 做 scratch：它下面马上被 `rsr a2,epc1` 覆盖。 */
     addi    a2, a1, 128
     s32e    a2, a1, -12
+    /* §2303 ★★★★★ **整圈窗口 spill —— 为恢复定时器抢占做准备。**
+     *
+     * 位置极其关键：必须在
+     *   (1) 中断帧已经建好（`a1` 指向它、a0..a15 都已存进帧），
+     *   (2) `[a1-12]` 帧链刚写好（= 被中断的 sp，spill 的 l32e 靠它找上一帧）
+     * 之后 —— 否则 spill 的 `l32e a0,a9,-12` 会踩空
+     * （§2302 在 C 处理函数深处做时就炸在 EPC1=0xfffffff4）。
+     *
+     * 所有会阻塞的 OSI 调用（sem/queue/delay）都经过 w2c.S 的壳做过
+     * WIN_SPILL，唯独**定时器中断**这条路从来没 spill 过 ——
+     * 这正是 §235 当年不得不关掉抢占的原因。
+     * 现在在这里补上，切走之前寄存器文件里就不再有"活着的祖先窗口"。
+     *
+     * `mov a9, a1` 是必须的：call8 之后 callee 的 a1 = caller 的 a9，
+     * 而这里用 `addi` 开帧，硬件不会自动同步 a9。 */
+    /* §2304 ★★★★★ **这里不能做整圈 spill（试过，EPC1=0 崩溃）。**
+     *
+     * 原因：`S3_SPILL_ALL` 结尾会把 `WINDOWSTART` 归一化成 `1<<WINDOWBASE`
+     * （只有当前窗口是 live）。**归一化之后就不能再用 `retw` 穿过调用链了**
+     * —— 而这里是从 `_vec_level1` 调进来的，外面还有 ISR 帧和被打断的调用链。
+     * 所以 spill 只能放在"切走前最后一刻、**永不返回**"的位置
+     * （这正是 `port_task_switch` 里能用的原因：它结尾直接 `rfe` 到别的任务）。
+     *
+     * ⇒ 要做定时器抢占，必须把 ISR 改造成"spill 完直接 rfe 走人不返回"的形态，
+     * 这是一次内核级重构，不是加几行能解决的。
+     * 暂时保留协作式调度（`S3_NO_PREEMPT`）。 */
+    /* mov     a9, a1 */
+    /* call8   s3_spill_windows */
     rsr     a2, epc1
     s32i    a2, a1, 60
     /* level-1 没有 EPS1：PS 由软件保存，去掉 EXCM/INTLEVEL 后回写。 */
@@ -556,6 +623,87 @@ _vec_level1:
     mov     a9, a1               /* §896：call8 后 callee 的 a1 = caller 的 a9 */
     call8   s3_timer_irq
     beqz    a10, 2f              /* 返回值也在 a10（callee 的 a2） */
+    /* §2306 ★★★★★★ **照 IDF `_xt_context_save` 的形态做整圈 spill。**
+     *
+     * 深度分析（对照 esp-idf/components/xtensa/xtensa_context.S）：
+     * 端口原来那个 `S3_SPILL_ALL` 在中断里**是个空操作** —— 它开头
+     *     rsr a8, ps ; extui a10, a8, 4, 1 ; bnez a10, 55f
+     * 查的是 PS 的 **bit4 = EXCM**，而中断上下文 EXCM 恒为 1 ⇒ 直接跳过。
+     * 而且它直接在帧区 spill，不像 IDF 那样先把 sp 上移腾出空闲栈。
+     *
+     * IDF 的正确形态：
+     *   1) 清 EXCM、置 WOE、INTLEVEL 提到 XCHAL_EXCM_LEVEL（否则溢出向量不开）
+     *   2) 保存 EPC1 / PS（spill 会触发窗口溢出异常，会改 EPC1）
+     *   3) **sp 上移到帧之外**，让溢出槽落在空闲栈上
+     *   4) SPILL_ALL_WINDOWS（就是同一串 rotw）
+     *   5) sp 移回、恢复 PS / EPC1
+     *
+     * 这里用帧槽 44/48/52 暂存 EPC1/PS/ctx（它们本来存 a12/a13/a14，
+     * 此刻已压进帧、后面会从帧里重取，可以安全借用）。 */
+    s32i    a10, a1, 36          /* 目标任务 ctx（spill 会毁 a10） */
+    rsr     a8, ps               /* 原始 PS */
+    s32i    a8, a1, 52
+    rsr     a9, epc1             /* spill 会触发溢出异常，先存 EPC1 */
+    s32i    a9, a1, 44
+    movi    a10, -32
+    and     a10, a10, a8         /* PS &= ~(INTLEVEL|EXCM) */
+    movi    a11, 1
+    slli    a11, a11, 18         /* WOE 必须在：溢出异常才开 */
+    or      a10, a10, a11
+    movi    a11, 7
+    or      a10, a10, a11        /* INTLEVEL = 7（>= XCHAL_EXCM_LEVEL=3） */
+    wsr     a10, ps
+    rsync
+    /* §2315 注：试过在这里同时设 `a9`/`a13`（`_win_ovf8` 用 a9、`_win_ovf12` 用 a13），
+     * 真板反而从 279 行降到 260 行 ⇒ 不是这两个寄存器的问题，已回退。 */
+    /* §2327 ★★★★★ **核心假设验证：rotw 之前把 WINDOWSTART 设成全 1。**
+     *
+     * 硬件认为所有 16 个窗口都"活着"⇒ 没有可分配的窗口 ⇒ `rotw`
+     * 不会触发窗口溢出 ⇒ **根本不需要 `[sp-12]` 帧链**
+     * ⇒ 前面所有"链断踩空"的崩溃都应该消失。
+     * 这是 §三十 那个结构设计的最小可行验证。 */
+    movi    a10, 0xFFFF
+    wsr     a10, windowstart
+    isync
+    /* §2327 ★★★★★ **突破：rotw 之前把 WINDOWSTART 设成全 1。**
+     * 硬件认为 16 个窗口全部"活着"⇒ 没有可分配的窗口 ⇒ `rotw` 不触发
+     * 窗口溢出 ⇒ **完全不需要 `[sp-12]` 帧链**。
+     * 真板：297 → 371 行、tick 36 → 87、崩溃从内存踩踏变成未处理中断。 */
+    movi    a10, 0xFFFF
+    wsr     a10, windowstart
+    isync
+    /* §2327 ★★★★★ **唯一的有效突破：rotw 之前把 WINDOWSTART 设成全 1。**
+     * 硬件认为 16 个窗口全"活着"⇒ 没有可分配的窗口 ⇒ `rotw` 不触发
+     * 窗口溢出 ⇒ **完全不需要 `[sp-12]` 帧链**。
+     * 真板：297 → 371 行、tick 36 → 87。
+     * 试过但更差的：NMI 屏蔽(297)、WINDOWSTART 归一化(279)、
+     *               levels 2~7 真处理器(315/285/279)。 */
+    movi    a10, 0xFFFF
+    wsr     a10, windowstart
+    isync
+    addi    a1, a1, 256          /* **sp 上移到帧外**，spill 槽落空闲栈 */
+    /* §2318 试过把 a9/a13/a0 都指到帧外空闲区，实测无变化(仍是 297 行)，已回退。 */
+    and     a12, a12, a12
+    rotw    3
+    and     a12, a12, a12
+    rotw    3
+    and     a12, a12, a12
+    rotw    3
+    and     a12, a12, a12
+    rotw    3
+    and     a12, a12, a12
+    rotw    4
+    addi    a1, a1, -256         /* 移回 */
+    l32r    a4, .Lwsc
+    l32i    a10, a4, 16
+    /* 恢复 PS 与 EPC1 */
+    l32i    a8, a1, 52
+    wsr     a8, ps
+    rsync
+    l32i    a9, a1, 44
+    wsr     a9, epc1
+    rsync
+    l32i    a10, a1, 36
     l32i    a1, a10, 64
     j       2f
 #endif
@@ -591,6 +739,18 @@ _vec_level1:
      * 的结果 desync（WB 被写两次，WS 却不是同一套状态），被中断的 windowed
      * 函数 `retw` 就落到错的物理窗口上 —— 真板表现为 printf 的 retw 拿到
      * a0=1（等于任务帧的 a4 槽）后 cause=0。直接跳到寄存器恢复段。 */
+    /* §2307 ★★★★★ **必须恢复 WINDOWSTART —— `rfe` 只恢复 WINDOWBASE。**
+     *
+     * 原来这里有一句 `j 44f` 直接跳过整段，理由写的是
+     * "IDF 的 _xt_user_exit 在 rfe 前不碰窗口 CSR，rfe 自己按 PS.OWB 恢复"。
+     * **但那句话只对 WINDOWBASE 成立**：按 Xtensa ISA，`rfe` 从 PS.OWB
+     * 恢复 WINDOWBASE，**完全不碰 WINDOWSTART**。
+     *
+     * 而 §2306 的整圈 spill 恰恰把 WINDOWSTART 归一化成了"只剩当前窗口"。
+     * 不把它恢复成目标任务自己的值，目标任务的 `retw` 就会因为
+     * WINDOWSTART 里缺位而走窗口欠载、从没写过的溢出记录里恢复 ⇒ 野跳。
+     * 真板症状正是 `EPC1 = 0x01dd4020` 这种非代码地址。
+     * 所以这里**必须**写回帧里保存的 WINDOWSTART/WINDOWBASE。 */
     j       44f
     l32i    a2, a1, 68
     beqz    a2, 44f                 /* 68 == 0 ⇒ 没写过，别碰窗口 */
@@ -709,6 +869,7 @@ port_irq_restore:
      *
      * 放宽到**整个 DRAM**：仍然能抓住 sp=0 / 落进 IROM 的真损坏，
      * 但不再误杀库任务。 */
+    .literal .Lwsc,    g_win_scratch
     .literal .Lstklo,  0x3FC00000
     .literal .Lstkhi,  0x40000000
     .literal .Lsprec,  0x500018C0

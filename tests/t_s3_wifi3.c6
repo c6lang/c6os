@@ -165,7 +165,13 @@ void os_main(void)
      * 原来是 3 ⇒ `sched_pick` 严格按优先级取，只要 ppTask 是 READY，
      * 我们的任务永远排不上，而 ppTask 在 `osi_queue_recv` 里自旋不让出
      * ⇒ 永久饿死（真板任务表：task0 prio=3 READY / task1 prio=2 RUNNING）。 */
-    s3_beacon(2u, (u32)os_task_create("wifi", s3_win_wifi_main_task, 0, 1u, 16384u));
+    /* §2382 ★★★★★ 16384 -> 12288。真板日志
+     *   `[ctx] 栈池不够：需要 8192，已用 26624/32768`
+     * —— 32KB 栈池里 16384(本任务) + 10240(ppTask) = 26624，只剩 6144，
+     * lwIP 的 tcpip 任务要 8192 建不出来（`[lwip] tcpip=-3`），
+     * 没有 lwIP 就永远拿不到 IP，HTTPS 无从谈起。
+     * 改成 12288 + 12288(ppTask) = 24576，余 8192 正好给 tcpip。 */
+    s3_beacon(2u, (u32)os_task_create("wifi", s3_win_wifi_main_task, 0, 1u, 12288u));
     g_next_task_windowed = 0u;
 #endif
     pstr("M4 task wifi ok\n");

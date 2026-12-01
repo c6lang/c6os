@@ -27,13 +27,20 @@ u32 s3_ccount_now(void)
     return cc;
 }
 
+/* §2347 中断里要调的"晚绑定"函数指针（IRAM 侧只做一次间接调用）。 */
+extern void (*g_isr_poll_late)(void);
+
 void s3_irq_set_hook(void (*fn)(void))
 {
     g_hook = fn;
 }
 
+#ifndef S3_IRQ_HZ
 #define S3_IRQ_HZ 100u
+#endif
+#ifndef S3_XTAL_HZ
 #define S3_XTAL_HZ 40000000u
+#endif
 
 static u32 g_jlast;
 static u32 g_jmin = 0xFFFFFFFFu;
@@ -88,6 +95,7 @@ u32 os_jitter_p99(void)
 }
 
 volatile u32 g_sw_try;
+volatile u32 g_sw_bad;   /* §2312 因帧链不完整而跳过抢占的次数 */
 volatile u32 g_sw_done;
 
 static void s3_timer_rearm(void)
@@ -339,6 +347,51 @@ void s3_isr_timeout_scan(void)
     }
 }
 
+#if !defined(S3_NO_PREEMPT)
+/* §2371 ★★★★★ 抢占切换的**函数体搬到 flash**，给 IRAM 腾地方。
+ * 可行性已被证明：同一个 ISR 里已经在调 `.flash.text` 的 s3_wifi_isr_poll
+ * （真板 g_s3_diag[8]=132 证明每次中断都真的调到了）。
+ * 打开抢占时 IRAM 只差 48 字节，这一搬就够。 */
+__attribute__((section(".flash.text"), noinline))
+void *s3_timer_preempt_flash(void)
+    {
+        void *cur = port_cur_ctx();
+        void *next = 0;
+
+        if (cur == 0) {
+            return 0;
+        }
+        /* §2302 ★★★★★ **切走之前先把整圈窗口 spill 到各自栈帧。**
+         *
+         * §235 当初禁抢占就是因为"中断里切走会毁掉祖先窗口"。而 §2237
+         * 已经把整圈 spill（S3_SPILL_ALL）修好并稳定用在了显式切换路径上，
+         * 只是这条中断路径从来没做过。
+         * 这里补上：spill 之后寄存器文件里不再有"只属于被打断任务"的活窗口，
+         * 换个任务去轮转窗口文件也不会踩掉它们的祖先。
+         * 必须在**读 cur/next 之后、真正 port_set_cur_ctx 之前**做。 */
+        next = os_sched_preempt_ctx();
+        g_sw_try = g_sw_try + 1u;
+        if (next == 0 || next == cur) {
+            return 0;
+        }
+        /* §2312 ★★★★★ **链不完整就跳过这一 tick 的抢占（不崩）。**
+         *
+         * 整圈 spill 依赖一条在当前栈上完整可走的 `[sp-12]` 帧链
+         *（窗口溢出处理器每条都要 `l32e a0,a1,-12`）。
+         * 而 c6OS 的 `_vec_level1` 是手工 `addi a1,a1,-128` 开帧，
+         * 只写了"被中断的 sp"这一格，再往上没有链 ⇒ 从某些深度 spill 必然踩空
+         *（真板 `EPC1=0xfffffff4`）。
+         *
+         * 协作式路径的 `S3_BODY_SPILL` 就是这么处理的：先 `s3_chain_valid()`
+         * 验 2 跳，链断了**就不切**。这里照做 —— 宁可这一 tick 不抢占，
+         * 也不能把板子搞死。链有效时抢占照常发生。 */
+        { extern int s3_chain_valid(void); if (s3_chain_valid() == 0) { g_sw_bad = g_sw_bad + 1u; return 0; } }
+        g_sw_done = g_sw_done + 1u;
+        port_set_cur_ctx(next);
+        return next;
+    }
+#endif
+
 void *s3_timer_irq(u32 frame_sp)
 {
     u32 cc = 0;
@@ -519,6 +572,10 @@ void *s3_timer_irq(u32 frame_sp)
 #endif
 #endif /* S3_TICK_DEFER */
     s3_isr_mark(5u);
+    /* §2347 **让库注册的 ISR 第一次从硬件中断路径被调用**
+     * （评审 docs/ARCH-REVIEW.md 建议的最小改动）。
+     * 用函数指针做晚绑定，IRAM 侧只多一次间接调用。 */
+    if (g_isr_poll_late != 0) { g_isr_poll_late(); }
     if (g_hook != 0) {
         g_hook();
     }
@@ -538,21 +595,6 @@ void *s3_timer_irq(u32 frame_sp)
      * 代价：任务是协作式的（不会时间片轮转），我们的任务都会阻塞，够用。 */
     return 0;
 #else
-    {
-        void *cur = port_cur_ctx();
-        void *next = 0;
-
-        if (cur == 0) {
-            return 0;
-        }
-        next = os_sched_preempt_ctx();
-        g_sw_try = g_sw_try + 1u;
-        if (next == 0 || next == cur) {
-            return 0;
-        }
-        g_sw_done = g_sw_done + 1u;
-        port_set_cur_ctx(next);
-        return next;
-    }
+    return s3_timer_preempt_flash();
 #endif
 }

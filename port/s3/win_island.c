@@ -205,7 +205,15 @@ void s3_phy_cal_set_mac(void *cal)
 /* 校准模式：0 = PHY_RF_CAL_PARTIAL（上电后的常规路径，轻）
  *           2 = PHY_RF_CAL_FULL（首次/换环境用，耗时长、电流大） */
 #ifndef S3_PHY_CAL_MODE
-#define S3_PHY_CAL_MODE 0
+#define S3_PHY_CAL_MODE 2
+/* §2706 ★★★★★ **与 IDF 首启动行为对齐**：
+ * IDF 的 `esp_phy_load_cal_and_init()` 里
+ *     err = esp_phy_load_cal_data_from_nvs(cal_data);
+ *     if (err != ESP_OK) { calibration_mode = PHY_RF_CAL_FULL; }
+ * 也就是说**没有已存校准数据时用 FULL**。我们没有 NVS，
+ * 所以正确的等价物是 FULL(2) 而不是 PARTIAL(0)。
+ * （实测两者都返回 `rc=1`=ESP_CAL_DATA_CHECK_FAIL，IDF 首次启动也是 1，
+ *   所以 rc=1 不是故障。） */
 #endif
 
 /* IDF 在 register_chipv7_phy() 之前必须先给 modem 开时钟（见 esp_phy/src/phy_init.c
@@ -233,6 +241,24 @@ static void s3_win_phy_clock_enable(void)
     *clk = *clk | 0x78078Fu;
     *clk = *clk | 0x400000u;
     *clk = *clk | 0x40u;              /* §610: SYSCON_CLK_320M_OEN */
+    /* §2572 ★★★★★★★ **补上 bit11 = SYSTEM_BT_BASEBAND_EN。**
+     *
+     * 依据（IDF 源码，不是快照猜测）：
+     *   components/esp_phy/esp32s3/include/phy_init_deps.h:9
+     *       #define PHY_INIT_MODEM_CLOCK_REQUIRED_BITS 0x788F8F
+     *   components/esp_phy/src/phy_init.c:338
+     *       assert(phy_module_has_clock_bits(PHY_INIT_MODEM_CLOCK_REQUIRED_BITS));
+     *
+     * 我们的值：0xFFFCE030 | 0x78078F | 0x400000 | 0x40 = 0xFFFCE7FF
+     * 而  0xFFFCE7FF & 0x788F8F = 0x78878F   ← **正好缺 bit11**
+     *
+     * 0x788F8F = 0x78078F(共用时钟) | 0x400000(PHY) | 0x8000(RNG) | 0x800(BT baseband)
+     * 前两组 IDF 自己写；0x8000 复位默认已是 1；
+     * **bit11 在 IDF 上由二级 bootloader 留下，我们是 esptool 直接启动 ⇒ 从来没有过。**
+     *
+     * S3 是 combo PHY，WiFi/BT 共享 BB 数据通路 ——
+     * "MAC 全部正常、RX 一个真信标都收不到"与之吻合。 */
+    *clk = *clk | 0x800u;
 }
 
 /* PHY 初始化会动内部 USB PHY（IDF 里由 phy_bbpll_en_usb 之类处理），
@@ -323,6 +349,137 @@ u32 s3_win_scan_dram(u32 start, u32 end, u32 *out, u32 max)
  */
 static void s3_win_phy_clock_enable(void);
 
+#ifdef S3_RTC_PRE
+/* §2605 ★★★★★★★ **在 PHY 初始化之前把 RTC_CNTL 的时钟源寄存器设成 IDF 的值。**
+ *
+ * §2604 的决定性发现：RX 数字链路完好，但模拟侧送来的是噪声
+ * ⇒ 模拟前端没有有效信号，最可能是**本振/时钟源配置不对**。
+ *
+ * 同锚点差分显示 `0x60008000` (OPTIONS0) 差异最大：
+ *   IDF  = 0x1C008080   （时钟源/晶振配置）
+ *   我们 = 0x7F83FA8F
+ *
+ * §2597 曾在**运行时**把这几个寄存器写成 IDF 的值 —— 无效，
+ * 因为 PHY 的模拟标定（`rf_init` → `bb_init`）**在此之前**就已经用旧值算完了。
+ *
+ * **这次在 `register_chipv7_phy()` 之前写。** */
+__attribute__((section(".flash.text"), noinline))
+void s3_rtc_pre_set(void)
+{
+    *(volatile u32 *)(void *)0x60008000u = 0x1C008080u;  /* OPTIONS0 */
+    *(volatile u32 *)(void *)0x60008034u = 0x00400000u;
+    *(volatile u32 *)(void *)0x60008040u = 0x00000200u;
+}
+#endif
+
+#ifdef S3_MAC_IN_PHY
+/* §2587 **把 MAC 写进硬件寄存器 0x60033000/04**（体量放 flash，IRAM 余量≈0）。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_mac_hw_set(void)
+{
+    *(volatile u32 *)(void *)0x60033000u = 0xECA28DCCu;
+    *(volatile u32 *)(void *)0x60033004u = 0x0000C499u;
+}
+#endif
+
+#ifdef S3_RTC98
+/* §2588 ★★★★★★★ **按 IDF 同锚点快照补 `0x60008098`。**
+ * 同锚点差分（41 项 RTC_CNTL 逐项比对）：
+ *   0x60008098 : IDF = 0x4007EE00   我们 = **0**
+ *   0x60008090 (DIG_PWC) / 0x60008094 (DIG_ISO) : 两边一致
+ * 其余 35 项一致 ⇒ **这是我们全 0、IDF 有值的唯一一处**，
+ * 且位于 RTC_CNTL 的模拟/偏置控制区，很可能与 RF 前端上电相关。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_rtc98_set(void)
+{
+    *(volatile u32 *)(void *)0x60008098u = 0x4007EE00u;
+}
+#endif
+
+#ifdef S3_R2C_FIX
+/* §2621 ★★★★★★★★★ **把 PHY 内部 I2C（block 0x63）的 3 个寄存器对齐到 IDF 的值。**
+ *
+ * IDF（同板、能正常关联）与 c6LOS 的 regi2c 实测对比：
+ *   blk 0x63: IDF = 17 f3 00 31 91 11 ...
+ *             c6LOS = 17 f3 00 30 BB BB ...
+ *   blk 0x66: 两边完全一致
+ *
+ * ⇒ **差异就在 block 0x63 的 reg 3/4/5**，这正是 PHY 的模拟配置区。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_r2c_fix(void)
+{
+    extern void rom_i2c_writeReg(unsigned char, unsigned char, unsigned char, unsigned char);
+    extern volatile u32 g_s3_r2c_wr[4];
+    extern unsigned char rom_i2c_readReg(unsigned char, unsigned char, unsigned char);
+    rom_i2c_writeReg(0x63u, 0u, 3u, 0x31u);
+    rom_i2c_writeReg(0x63u, 0u, 4u, 0x91u);
+    rom_i2c_writeReg(0x63u, 0u, 5u, 0x11u);
+    g_s3_r2c_wr[0] = (u32)rom_i2c_readReg(0x63u, 0u, 3u);
+    g_s3_r2c_wr[1] = (u32)rom_i2c_readReg(0x63u, 0u, 4u);
+    g_s3_r2c_wr[2] = (u32)rom_i2c_readReg(0x63u, 0u, 5u);
+    g_s3_r2c_wr[3] = 0xA5A5A5A5u;   /* 标记：写入+回读确实执行过 */
+}
+#endif
+
+#ifdef S3_REGI2C_SNAP
+/* §2620 ★★★★★★★★ **读 PHY 内部 I2C（regi2c）寄存器** —— 唯一能触及模拟侧的手段。
+ * 签名: uint8_t rom_i2c_readReg(uint8_t block, uint8_t host_id, uint8_t reg_add) */
+__attribute__((section(".flash.text"), noinline))
+void s3_regi2c_snap(void)
+{
+    extern volatile u32 g_s3_r2c[6][16];
+    extern unsigned char rom_i2c_readReg(unsigned char, unsigned char, unsigned char);
+    static const unsigned char blk[6] = { 0x63u, 0x66u, 0x06u, 0x00u, 0x60u, 0x05u };
+    extern volatile u32 g_s3_r2c_h[4][6];
+    u32 b, r, h;
+    for (b = 0u; b < 6u; b++) {
+        for (r = 0u; r < 16u; r++) {
+            g_s3_r2c[b][r] = (u32)rom_i2c_readReg(blk[b], 0u, (unsigned char)r);
+        }
+    }
+    /* §2625 ★★★★★ **host_id 维度对照**：确认差异不是"读错了 host"造成的。 */
+    for (h = 0u; h < 4u; h++) {
+        for (r = 0u; r < 6u; r++) {
+            g_s3_r2c_h[h][r] = (u32)rom_i2c_readReg(0x63u, (unsigned char)h, (unsigned char)r);
+        }
+    }
+}
+#endif
+
+#ifdef S3_SNAP_PHY
+/* §2586 ★★★★★ **在 `register_chipv7_phy()` 返回点做寄存器快照。**
+ *
+ * 与 IDF 侧插桩（子 agent 4，`tools/ref/idf_https/main/https.c`，
+ * 锚点 = STA_START 入口、`esp_wifi_connect()` 之前）对齐，
+ * 用来做**同锚点差分**（此前所有"跨相位快照"都导致过误判）。
+ *
+ * 19 项：0x60026000..0x60026020（9）、0x60033000..0x60033020（9）、
+ * 外加 0x6002600C 已在其中。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_snap_phy(void)
+{
+    extern volatile u32 g_s3_snap_a[9], g_s3_snap_b[9];
+    volatile u32 *a = (volatile u32 *)(void *)0x60026000u;
+    volatile u32 *b = (volatile u32 *)(void *)0x60033000u;
+    u32 i;
+    for (i = 0u; i < 9u; i++) { g_s3_snap_a[i] = a[i]; }
+    for (i = 0u; i < 9u; i++) { g_s3_snap_b[i] = b[i]; }
+#ifdef S3_REGI2C_SNAP
+    { extern void s3_regi2c_snap(void); s3_regi2c_snap(); }
+#endif
+}
+#endif
+
+#ifdef S3_PHY_RST_TIMING
+/* §2573 IDF `phy_module_disable()`：PHY 初始化完成后重新 assert BT 复位位。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_phy_rst_restore(void)
+{
+    volatile u32 *rr = (volatile u32 *)(void *)0x60026018u;
+    *rr = *rr | 0x3E08u;
+}
+#endif
+
 static void s3_win_phy_power_on(void)
 {
     volatile u32 *pwc = (volatile u32 *)0x60008090u;   /* RTC_CNTL_DIG_PWC */
@@ -350,6 +507,26 @@ static void s3_win_phy_power_on(void)
         }
     }
     *iso = *iso & ~(1u << 28);              /* 解除隔离 */
+#ifdef S3_WIFI_RST_EN
+    /* §2245 ★★★★★ **对齐 IDF 运行时的 SYSCON_WIFI_RST_EN。**
+     *
+     * 端口自己的注释记着"参照工程运行时 0x60026018 = 0x3e08"，
+     * 而我们这里做完脉冲后**清成 0**（真板读回确认）。
+     * 若这些位是"解除复位"语义，清 0 就等于把所有 WiFi 子模块
+     * 一直按在复位里 —— MAC 表现在为 0、事件寄存器恒 0 全都说得通。
+     * 这里补上 IDF 的那个值。 */
+#ifdef S3_PHY_RST_TIMING
+    /* §2573 ★★★★★ **按 IDF 的时序：PHY 初始化期间这些位必须是 0。**
+     * IDF periph_ctrl.c: phy_module_enable() 清 0x3E08（初始化前），
+     *                    phy_module_disable() 置回（初始化后）。
+     * 端口原来是在 register_chipv7_phy 之前就 |= 0x3E08，
+     * 等于把 BT BB/MAC 一直按在复位里做初始化 —— IDF 从不这样。
+     * 0x3E08 = BTBB_RST|RW_BTMAC|RW_BTLP|RW_BTMAC_REG|RW_BTLP_REG|BTBB_REG */
+    *rst = *rst & ~0x3E08u;
+#else
+    *rst = *rst | 0x3E08u;
+#endif
+#endif
     /* §288：BBPLL 上电。IDF 的二级 bootloader 在 rtc_clk_init() 里会调
      * clk_ll_bbpll_enable()，把 RTC_CNTL_OPTIONS0 的三个 FORCE_PD 清掉：
      *   BB_I2C_FORCE_PD = BIT(6)、BBPLL_I2C_FORCE_PD = BIT(8)、BBPLL_FORCE_PD = BIT(10)
@@ -409,7 +586,24 @@ int s3_win_phy_step(int step)
          * 前者我们从来没做。放 flash 助手里调用。 */
         s3_phy_en_prep();
     }
+#ifdef S3_CAL_TWICE
+    {   /* §2711 ★★★★★ **先做 FULL 校准产生系数，再用这套系数做第二次。**
+         * IDF 的流程是：FULL 校准 → 把 `cal_data` 存进 NVS →
+         * **下次启动**加载并校验 → PARTIAL 复用。
+         * 我们既没存也没复用，`g_phy_cal` 每次都是全 0 ⇒
+         * `register_chipv7_phy` 永远返回 1(CHECK_FAIL) ⇒
+         * PHY 一直在"没有有效校准系数"的状态下工作。
+         * 这里改成：第一次 FULL 校准后 `g_phy_cal` 已被填好，
+         * 立刻用它做第二次（等价于 IDF 的下一次启动）。 */
+        extern int s3_ets_printf(const char *, ...);
+        int r1 = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, 2 /* FULL */);
+        int r2 = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, 0 /* PARTIAL */);
+        s3_ets_printf("[phy] CAL-TWICE FULL rc=%d PARTIAL rc=%d\n", r1, r2);
+        return r2;
+    }
+#else
     return register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
+#endif
 }
 
 /* 给 OSI 的 `_phy_enable` 槽位（slot 53）用：IDF 的 esp_adapter.c 里就是
@@ -461,19 +655,34 @@ int s3_win_phy_enable(void)
     g_phy_cal.v[8] = 0x99u;
     g_phy_cal.v[9] = 0xc4u;
 
-#ifdef S3_INJECT_IDF_CAL
+#if defined(S3_INJECT_IDF_CAL) && !defined(S3_NO_INJECT_CAL)
     /* §653: 注入从真板 NVS 提取的 IDF cal_data 非零段（136 段/469 字节），
      * 验证 §611 的"g_phy_cal 全零导致扫描 0 AP"假设。
      * 版本 0x2c7、MAC 与上面一致，结构完全对齐。 */
     {
         const u8 *p = s3_idf_payload;
         unsigned k;
-        for (k = 0u; k < sizeof(s3_idf_runs) / sizeof(s3_idf_runs[0]); k++) {
-            win_memcpy(g_phy_cal.v + s3_idf_runs[k].off, p, s3_idf_runs[k].n);
-            p += s3_idf_runs[k].n;
+        /* §2247 ★★★★★ **校准数据只注入一次。**
+         *
+         * 真板日志里 `[phy] injected IDF cal (136 runs)` 出现了 **2 次**
+         * （line 52 是启动时，line 153 是 `_phy_enable` 第二次回调，
+         *  正好在 scan start 之前）。这和 §703 修掉的那个问题是同源的：
+         * `_phy_enable` 会被调多次，而 IDF 的 `esp_phy_enable()` 在
+         * `phy_get_modem_flag() != 0`（非首次）时**只做 wakeup/pll**，
+         * 不会重新整块覆盖校准数据。
+         *
+         * 重复注入等于在 PHY 已经工作之后又把校准区整体重写一遍 ——
+         * 很可能把已经建立的发射链路状态打断。改成只做第一次。 */
+        static u32 s_cal_done = 0u;
+        if (s_cal_done == 0u) {
+            for (k = 0u; k < sizeof(s3_idf_runs) / sizeof(s3_idf_runs[0]); k++) {
+                win_memcpy(g_phy_cal.v + s3_idf_runs[k].off, p, s3_idf_runs[k].n);
+                p += s3_idf_runs[k].n;
+            }
+            s_cal_done = 1u;
+            s3_ets_printf("[phy] injected IDF cal (%u runs)\n",
+                          (unsigned)(sizeof(s3_idf_runs) / sizeof(s3_idf_runs[0])));
         }
-        s3_ets_printf("[phy] injected IDF cal (%u runs)\n",
-                      (unsigned)(sizeof(s3_idf_runs) / sizeof(s3_idf_runs[0])));
     }
 #endif
 
@@ -503,7 +712,34 @@ int s3_win_phy_enable(void)
                (unsigned)*(volatile u32 *)0x60008094u,
                (unsigned)*(volatile u32 *)0x60026014u,
                (unsigned)*(volatile u32 *)0x60026018u);
+#ifdef S3_MAC_IN_PHY
+    /* §2587 ★★★★★★★ **在 PHY 初始化之前把 MAC 写进硬件寄存器。**
+     *
+     * 同锚点差分（IDF 侧插桩 vs c6LOS 侧快照，锚点都是 PHY 初始化返回那一刻）：
+     *   IDF : 0x60033000 = 0xECA28DCC, 0x60033004 = 0x0000C499
+     *   我们: 0x60033000 = 0x00000000, 0x60033004 = 0x00000000
+     *
+     * **IDF 在校准时 MAC 寄存器里已有 MAC 地址，我们是 0。**
+     * 而 PHY 的校准结构体里 MAC 就在 offset 4 —— 校准期间硬件寄存器为 0，
+     * 很可能让 RF 校准结果无效。
+     * 端口原来是在周期扫描里才写（太晚）。 */
+    { extern void s3_mac_hw_set(void); s3_mac_hw_set(); }
+#endif
+#ifdef S3_RTC_PRE
+    { extern void s3_rtc_pre_set(void); s3_rtc_pre_set(); }
+#endif
+#ifdef S3_RTC98
+    { extern void s3_rtc98_set(void); s3_rtc98_set(); }
+#endif
+#ifdef S3_R2C_FIX
+    /* §2622 ★★★★★★★★★ **在 PHY 初始化之前**写这 3 个模拟寄存器。
+     * 注意：这段**不能**放在 `#ifndef S3_QUIET_PHY` 里
+     * （S3_QUIET_PHY 开着时会被整段编译掉 —— 第一次就是这么失效的）。 */
+    { extern void s3_r2c_fix(void); s3_r2c_fix(); }
+#endif
+#ifndef S3_QUIET_PHY
     s3_ets_printf("[phy] calling register_chipv7_phy(mode=%d)\n", (int)S3_PHY_CAL_MODE);
+#endif
     /* ④ 主入口（IDF 的 esp_phy_load_cal_and_init 里就直接是这一句；
      *    register_chipv7_phy_init_param() 只在 esp32c2 的 ROM ld 里出现过，
      *    IDF 的 S3 流程从不调它，我们也不调 —— 少一个"自己发明的调用"。 */
@@ -511,17 +747,59 @@ int s3_win_phy_enable(void)
      * 我们以前直接把 rc=1 带回去 —— 于是 hal_init()（在库回调之前跑）看到的
      * 是**还没初始化好的 RF**，它的 0x60033d14 bit0 握手就永远不完成。
      * 现在先重试两次，让 PHY 在 esp_wifi_init_internal 之前就真的 ready。 */
+#ifdef S3_SNAP_PHY
+    { extern volatile u32 g_s3_phy_path; g_s3_phy_path = (s_phy_calibrated != 0u) ? 2u : 1u; }
+#endif
     if (s_phy_calibrated != 0u) {
         s3_ets_printf("[phy] phy_wakeup_init（已校准，跳过重复标定）\n");
         phy_wakeup_init();
+#ifdef S3_SNAP_PHY
+        { extern void s3_snap_phy(void); s3_snap_phy(); }
+#endif
         rc = 0;
     } else {
+#ifdef S3_USE_IDF_CAL
+        {   /* §2738 ★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★
+             * **直接使用 IDF 在本板校准后存进 NVS 的真实校准数据。**
+             * 见 port/s3/phy_cal_idf.c（1904 字节，cal 导出 rc=0）。
+             *
+             * 为什么这是最后一个变量：数字寄存器（19+41 项）、
+             * regi2c 的 0x63/0x66 两个可读块、PHY 使能链 8 个调用
+             * 都已逐项对齐，而 RX 仍只产出均匀随机字节。
+             * 唯一没被比对过的状态就是这份校准系数。 */
+            extern const unsigned char s3_phy_cal_idf[1904];
+            volatile unsigned char *dst = (volatile unsigned char *)(void *)&g_phy_cal;
+            u32 ci;
+            for (ci = 0u; ci < 1904u; ci++) { dst[ci] = s3_phy_cal_idf[ci]; }
+            /* PARTIAL(0)：让库使用已存的校准数据，而不是重新校准。 */
+            rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, 0);
+            s3_ets_printf("[phy] IDF-CAL inject, PARTIAL rc=%d\n", rc);
+            /* §2790 打印实际使用的 cal_mode，确认没有再被 mode=2 覆盖 */
+        }
+#else
         rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
         s3_ets_printf("[phy] register_chipv7_phy rc=%d\n", rc);
+#endif
         if (rc == 1) {
             rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
-            s3_ets_printf("[phy] register_chipv7_phy retry rc=%d\n", rc);
+            { int r2_ = rc; (void)r2_; }   /* §2573 诊断打印已删（省 IRAM 12 字节） */
         }
+#ifdef S3_PHY_RST_TIMING
+        /* §2573 IDF 在 PHY 初始化**之后**由 phy_module_disable() 重新 assert。
+         * 体量放 flash（IRAM 余量≈0）。 */
+        { extern void s3_phy_rst_restore(void); s3_phy_rst_restore(); }
+#endif
+#ifdef S3_SNAP_PHY
+        { extern void s3_snap_phy(void); s3_snap_phy(); }
+#endif
+#ifdef S3_MAC_IN_PHY
+        /* §2596 ★★★★★ **PHY 初始化之后再写一次 MAC。**
+         * 真板实测：写在 `register_chipv7_phy()` **之前**的那次，
+         * 在启动 1 秒后读回已经是 0 —— 库在初始化过程中把它清掉了。
+         * 而 IDF 同锚点读到的 0x60033000/04 = 0xECA28DCC / 0x0000C499
+         * 一直保持。这里补一次"初始化之后"的写入。 */
+        { extern void s3_mac_hw_set(void); s3_mac_hw_set(); }
+#endif
         if (rc == 0) {
             s_phy_calibrated = 1u;
         }
@@ -534,6 +812,28 @@ int s3_win_phy_enable(void)
         extern void phy_param_track_tot(int en_wifi, int en_ble_154);
         phy_param_track_tot(1, 0);
     }
+
+    /* §1820 ★★★★★ **IDF 的 S3 OSI `_phy_enable` 是两句**：
+     *     esp_phy_enable(PHY_MODEM_WIFI);   ← 我们上面的 hook 就是这个
+     *     phy_wifi_enable_set(1);           ← **这一句我们一直没有**
+     * （components/esp_wifi/esp32s3/esp_adapter.c:624）
+     * 它打开 WiFi PHY 的 RF 前端。缺它 ⇒ 整体 RSSI 低约 20dB、
+     * 强信号 AP（IDF 能扫到 -52dBm 的那个）连原始帧都收不到。
+     * 位置必须放在 power_on + register_chipv7_phy **之后**（和 IDF 一致）。 */
+#ifdef S3_PHY_WIFI_SET
+    if (rc == 0) {
+        extern void phy_wifi_enable_set(unsigned char enable);
+        phy_wifi_enable_set(1);
+    }
+#endif
+
+#ifdef S3_CLK_IDF
+    /* §1936 试验：把 `SYSCON_WIFI_CLK_EN(0x60026014)` 改成 IDF 真板扫描时的
+     * 值 `0xfffce030`（我们的 OR 做法得到 0xfffce7ff，多出 bit0..3/10/11）。
+     * IDF 就是这个值还能收 23 个 AP，所以按它对齐试一次。 */
+    *(volatile u32 *)0x60026014u = 0xfffce030u;
+    s3_ets_printf("[phy] clk -> idf 0xfffce030\n");
+#endif
 
     /* ⑥ 把 USB PHY 抢回来（即使 ② 生效也补一次，代价极小） */
     s3_win_usb_reclaim();
@@ -884,8 +1184,26 @@ u32 s3_win_wifi_main(void)
         extern void c6_lwip_poll(void);
         extern u32  s3_w2c_task_delay(u32 ticks);
         static const unsigned char lwip_mac[6] = { 0xccu, 0x8du, 0xa2u, 0xecu, 0x99u, 0xc4u };
-        int irc = c6_lwip_start(lwip_mac);
+        int irc = 0;
         u32 n = 0u;
+
+#ifdef S3_NO_TCPIP_TASK
+        /* §2904 ★★★★★ **本轮不接 lwIP 的线程，只跑 WiFi 关联/扫描路径。**
+         *
+         * 真板取证（`[ppq6] … sb=0 sc=1` / `init=0` / `state=3` / `rc=0` 之后）：
+         * `c6_lwip_start()` 的第一句 `tcpip_init()` 内部就 `sys_thread_new("tcpip")`
+         * → `s3_w2c_task_create` + 新建窗口化任务 → 该任务第一次
+         * `retw.n` 就 `TRAP cause=0 pc=s3_ets_printf`、`a0=s_thread_thunk`。
+         * 这正是"新任务第一次被调度就崩"的已知缺陷（`port_task_ctx_create`/
+         * `port_task_switch`），本轮明确不修。
+         * 另一条约束：`port/s3/lwip/*` 是用 `LWIP_CF` 编的，`-DS3_NO_TCPIP_TASK`
+         * 传不到 `sys_arch.c`（Makefile 里只给 `S3_BLOCK_AUTH_TX` 做了桥接），
+         * 所以这里直接从**调用点**跳过 lwIP，扫描/关联这一段一点都不依赖它。 */
+        s3_ets_printf("[lwip] skipped (S3_NO_TCPIP_TASK)\n");
+        (void)lwip_mac;
+#else
+        irc = c6_lwip_start(lwip_mac);
+#endif
 
         s3_ets_printf("[lwip] start rc=%d\n", irc);
         {
@@ -933,17 +1251,21 @@ u32 s3_win_wifi_main(void)
                 extern int c6_lwip_start_dhcp(void);
 
                 WSTAGE(0x1022u);
-                (void)c6_lwip_start_dhcp();
+                s3_ets_printf("[wifi] 已关联（DHCP 见下）\n");
                 s3_wifi_dump_osi("关联成功");
                 s3_wifi_dump_events("关联成功");
+#ifndef S3_NO_TCPIP_TASK
+                (void)c6_lwip_start_dhcp();
                 if (c6_lwip_wait_ip(20000) != 0) {
                     WSTAGE(0x1023u);
                     c6_lwip_print_ip();
                 } else {
                     s3_ets_printf("[lwip] DHCP 超时\n");
                 }
+#endif
             }
         }
+#ifndef S3_NO_TCPIP_TASK
         while (n < 2000u) {          /* 先跑一段，让 DHCP/DNS 有机会动起来 */
             c6_lwip_poll();
             s3_w2c_task_delay(1u);
@@ -959,6 +1281,9 @@ u32 s3_win_wifi_main(void)
             s3_ets_printf("[https] demo rc=%d\n", hrc);
             WSTAGE(0x1020u);
         }
+#endif
+#else
+        (void)n;
 #endif
     }
 #endif
@@ -991,7 +1316,11 @@ void s3_win_wifi_main_task(void *arg)
     rc = s3_win_wifi_main();
     /* 结果写进 RTC（窗口ed 里不能直接调 call0 的 s3_beacon） */
     *(volatile unsigned int *)0x50001200u = rc;
-    for (;;) { }
+    /* §2367 ★★★★★ 这里原来是 `for (;;) { }` —— 纯自旋、永不让出。
+     * 真板实测：主任务 prio=1 一直 RUNNING，ppTask(prio=2) 状态 READY
+     * 但 switches=0，永远轮不上（S3_NO_PREEMPT=1 是协作式调度）。
+     * 改成每轮主动延时 1 tick，ppTask 才有机会消费 xphyQueue 里的消息。 */
+    for (;;) { (void)s3_w2c_task_delay(1u); }
 }
 
 /* ---- windowed 调用链跨任务切换的压力实验 --------------------------------

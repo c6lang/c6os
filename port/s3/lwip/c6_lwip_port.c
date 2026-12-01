@@ -112,15 +112,72 @@ extern volatile unsigned int g_lwip_stage[8];
 extern void *__real_sta_recv_mgmt(void *, void *, void *, void *, void *, void *);
 void *__wrap_sta_recv_mgmt(void *a, void *b, void *c, void *d, void *e, void *f)
 {
+    extern volatile unsigned int g_s3_mgmt_diag[4];
+    g_s3_mgmt_diag[3] = g_s3_mgmt_diag[3] + 1u;
     g_lwip_stage[4] += 0x10000u;   /* 高 16 位 = sta_recv_mgmt 调用数 */
     return __real_sta_recv_mgmt(a, b, c, d, e, f);
 }
 
+/* §2257 ★ 独立、可靠的 mgmt 诊断（不与其他模块共用）：
+ *   [0] send_mgmt 总调用  [1] subtype 位图（bit0=auth bit1=assoc_req bit2=disassoc）
+ *   [2] 最后一次 subtype  [3] sta_recv_mgmt 调用数
+ * 之前复用的 g_lwip_stage[2]/[3]/[4] 会被 sys_arch.c 用线程指针覆盖
+ * （`g_lwip_stage[3] = (unsigned int)thread_arg`），结论不可信。 */
+volatile unsigned int g_s3_mgmt_diag[4] = { 0u, 0u, 0u, 0u };
+volatile unsigned int g_s3_auth_frm[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+
 extern void *__real_ieee80211_send_mgmt(void *buf, int subtype, int extra);
 void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
 {
+    g_s3_mgmt_diag[0] = g_s3_mgmt_diag[0] + 1u;
+    g_s3_mgmt_diag[2] = (unsigned int)subtype;
+    if (subtype == 176 || subtype == 0xb0) { g_s3_mgmt_diag[1] |= 1u; }
+#ifdef S3_BLOCK_AUTH_TX
+    /* §2603 ★★★★★★★★ **干净版判决实验：只拦 AUTH 发送，不改扫描。**
+     *
+     * 用户提问："是不是 RX 依赖 TX 的正确性？"
+     * §197 的"去掉 BSS 播种"版本把**扫描**也一起去掉了（`ap found=0`），
+     * 无法区分"RX 被 TX 阻塞"与"RX 从未上线"。
+     *
+     * 这里保留播种与扫描（RX 正常上线），**只让 AUTH 帧发不出去**：
+     * 库拿不到帧 ⇒ 不会有任何 802.11 发送；
+     * 但扫描流程、RF 调谐、RX 全部照常。
+     *
+     * 判据：RX 环里能否收到信标。
+     *   能收到 ⇒ 确实是"TX 把 RX 拖坏了" ⇒ **用户假设成立**；
+     *   仍为 0 ⇒ RX 自身没工作 ⇒ 假设否证。 */
+    if (subtype == 176 || subtype == 0xb0) {
+        g_s3_mgmt_diag[3] = g_s3_mgmt_diag[3] + 1u;   /* 拦截次数 */
+        return (void *)0;
+    }
+#endif
+    if (subtype == 32 || subtype == 0x20) { g_s3_mgmt_diag[1] |= 2u; }
+    if (subtype == 160 || subtype == 0xa0) { g_s3_mgmt_diag[1] |= 4u; }
     g_lwip_stage[2]++;                       /* mgmt 帧发送总次数 */
     if (subtype == 176 || subtype == 0xb0) {
+        /* §2537 ★★★★★ **把库自己构造的 AUTH 帧字节原样存下来。**
+         *
+         * §2536 已确认：这 2 个 AUTH 是**库自己**发的（端口的手工 connect
+         * 路径全是死代码）。既然库主动发了 AUTH 而 AP 不回应，
+         * 最便宜的一步就是**看看库构造的帧到底对不对** —— 这一步从未做过。
+         *
+         * AUTH 帧只有 30 字节：
+         *   +0  FC = B0 00        +4  addr1 = AP BSSID
+         *   +10 addr2 = STA       +16 addr3 = AP BSSID
+         *   +24 auth 算法(2B)=0   +26 auth 序号(2B)=1   +28 状态码(2B)=0
+         * 存前 8 个字（32 字节）到 g_s3_auth_frm[]。
+         *
+         * 注意：这里 dump 的是 `buf`，它是**库的帧缓冲**（可能就是 eb）。
+         * 若 `buf` 不是指向 802.11 帧头，dump 出来会明显不像帧，
+         * 那本身也是一个重要信息（说明 wrapper 拿到的不是帧首）。 */
+        {
+            extern volatile unsigned int g_s3_auth_frm[8];
+            if (buf != (void *)0) {
+                volatile unsigned int *bw = (volatile unsigned int *)buf;
+                unsigned int q;
+                for (q = 0u; q < 8u; q++) { g_s3_auth_frm[q] = bw[q]; }
+            }
+        }
         /* §863: AUTH 构造瞬间记录 g_chm home/current，判定是否被 chm_is_at_home_channel
          * 延迟入队。打包进 stage[2] 高 16 位：bit16..23=home, bit24..31=current。 */
         unsigned int chmp = *(volatile unsigned int *)0x3fcef850u;

@@ -21,6 +21,8 @@ void *port_task_ctx_create(void (*entry)(void *), void *arg, u32 stack_size);
 void port_task_ctx_free(void *ctx);
 void port_task_switch(void *ctx);
 void port_task_ctx_check(void *ctx);
+/* 当前正在运行的任务的 port 上下文（对内核不透明）；S3 诊断埋点用。 */
+void *port_cur_ctx(void);
 void port_enter_task(void);
 void port_leave_task(void);
 void port_task_yield(void);

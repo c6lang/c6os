@@ -376,6 +376,15 @@ int os_task_create_on(u32 core, const char *name, OsTaskEntry entry, void *arg,
     if (name == 0) {
         name = "task";
     }
+    /* §1877：**必须挡住"小整数当名字指针"**。
+     * 闭源库创建任务时可能把非指针值传成 name（真板异常现场：
+     * epc1 落在 `os_task_create_on` 的 `name[i]` 拷贝循环里，
+     * excvaddr = 0x20 = 0 + 0x20 ⇒ 空/小指针 + 偏移）。
+     * DRAM(0x3fxxxxxx) 和 flash(0x42xxxxxx) 的合法指针都 ≥ 0x3f000000，
+     * 比它小的一律换默认名。 */
+    if ((u32)name < 0x3f000000u) {
+        name = "task";
+    }
     if (port_in_isr() != 0u) {
         return -1;
     }

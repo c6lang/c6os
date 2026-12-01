@@ -607,8 +607,14 @@ void s3_tick_consume(void)
      *
      * 这里在**任务上下文**每次消费 tick 时调一次。 */
     {
-        extern void s3_ets_timer_dispatch(void);
-        s3_ets_timer_dispatch();
+        /* §§NEW ★★★★★ **必须走 call0→windowed 桥，不能直接调。**
+         * 本文件是 -mabi=call0；原来这里直接 `s3_ets_timer_dispatch()`，
+         * 编译器生成 `l32r a9,<fn>` + `jx a9` 的尾跳进 windowed 函数：
+         * 不设 PS.WOE、a0 也没有窗口标签 ⇒ 被调者尾部的 `retw` 在
+         * WINDOWBASE 处欠载，而窄格式 `retw.n` 不做欠载检查 ⇒
+         * EXCCAUSE=0（真板 pc=s3_ets_timer_dispatch+0xba、ps.WOE=0）。 */
+        extern void s3_win_call_timer_dispatch(void);
+        s3_win_call_timer_dispatch();
     }
 #endif
 }

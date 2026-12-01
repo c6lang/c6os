@@ -50,6 +50,119 @@ if cur != ORIG:
     sys.exit(1)
 data[off:off + 3] = PATCH
 
+# §1777 ★★★ 第二处补丁（**按字节模式定位，不依赖地址**）：
+#   `ieee80211_ioctl_process` 里
+#       l32i.n a3, a2, 4      ; 38 12
+#       mov.n  a10, a2        ; ad 02
+#       callx8 a3             ; e0 03 00
+#   真板取证：这条 callx8 的 a3 在调用点已经是 0（EPC1=0，
+#   a0=0x8203998d 正是它的返回地址），进程直接跳地址 0。
+#   改成 `movi.n a2,0 ; mov.n a10,a2 ; nop` ⇒ 返回 0，ioctl 静默跳过。
+#   该 7 字节模式在整个镜像中**唯一**（已验证），不需要符号/地址。
+IOCTL_PAT = bytes.fromhex("3812ad02e00300")
+IOCTL_NEW = bytes.fromhex("0c02ad02101120")   # movi.n a2,0; mov.n a10,a2; nop
+n_hit = data.count(IOCTL_PAT)
+if n_hit == 1:
+    pos = data.find(IOCTL_PAT)
+    data[pos:pos + 7] = IOCTL_NEW
+    print("patch_halinit: nop'd NULL callx8 in ieee80211_ioctl_process @ %#x" % pos)
+elif n_hit == 0:
+    pass                                   # 已经是补丁后的字节，或库改版
+else:
+    print("patch_halinit: ioctl call site pattern is not unique (%d)" % n_hit, file=sys.stderr)
+    sys.exit(1)
+
+# §1920 ★★★★★ 第三处补丁：`ieee80211_ioctl_process` 的 **NULL 消息分支**。
+#
+# 真板取证（§1919）：ppTask 分发一条 data==NULL 的消息进来时，
+#   0x42039fd3: bnez.n a2, .+0x1c   ; a2 != 0 才走正常路径
+#   0x42039fd5..0x42039fe1: wifi_log("ioctl process null msg")
+#   0x42039fe4: movi a3, 0x102      ; 32 a1 02
+#   0x42039fe7: j    0x4203a067     ; 06 1f 00   ← 跳到公共尾部
+#   0x4203a067: l8ui a8, a2, 1      ; ★ a2 仍是 NULL ⇒ 读地址 1 ⇒ 停机
+# 库自己的空指针分支**打完日志不返回**，这就是 exccause=0 / excvaddr=1 的来源。
+#
+# 把这两条（共 6 字节）换成 `movi.n a2,0 ; retw.n ; nop.n`
+# （0c 02 1d f0 3d f0）⇒ 空消息直接返回 0，ppTask 不再被打死。
+# 6 字节模式在整个镜像中唯一（已验证），不依赖符号/地址。
+NULLMSG_PAT = bytes.fromhex("32a102061f00")
+NULLMSG_NEW = bytes.fromhex("0c021df03df0")
+n_hit = data.count(NULLMSG_PAT)
+if n_hit == 1:
+    pos = data.find(NULLMSG_PAT)
+    data[pos:pos + 6] = NULLMSG_NEW
+    print("patch_halinit: NULL msg branch in ieee80211_ioctl_process -> ret 0 @ %#x" % pos)
+elif n_hit == 0:
+    pass                                   # 已打过，或库改版
+else:
+    print("patch_halinit: NULL msg pattern is not unique (%d)" % n_hit, file=sys.stderr)
+    sys.exit(1)
+
+# §1931 / §2124 ★★★★★ 第四处补丁：让 `pm_wake_done()` **不动 a2 直接返回**。
+#
+# 起因：`ieee80211_ioctl_process` 里不属于
+# `type ∈ [52,54] ∪ [57,81]` 的消息都会
+#   4203b1e1: call8 pm_wake_done
+#   4203b1e7: l8ui a8, a2, 1      ; ← 这时 a2 是消息指针
+# 而 `pm_wake_done` 返回时 a2（返回值）是 0，Xtensa 的 `retw.n` 不恢复 a2，
+# 于是调用方拿 NULL 当消息指针 ⇒ 读地址 1 ⇒ 崩。
+# 真板现场：EXCCAUSE=0、EXCVADDR=0x00000001、EPC=0x4203b1e7。
+#
+# 库函数的实际字节（随构建变化的部分只有 `l32r a8, g_pm` 的立即数）：
+#   4201b68c: 36 41 00      entry a1, 32
+#   4201b68f: 81 ?? ??      l32r  a8, <g_pm>
+#   4201b692: 49 28 92      l32i  a9, a8, 0x124
+# 所以用**带通配符**的 9 字节模式定位，替换前 6 字节为
+#   36 41 00 1d f0 3d f0   entry a1,32 ; retw.n ; nop.n
+# —— 保留 `entry`（窗口/栈帧正常），且**完全不碰 a2**。
+import re as _re
+_pm = _re.compile(rb"\x36\x41\x00\x81..\x92\x28\x49", _re.S)
+_hits = list(_pm.finditer(bytes(data)))
+if len(_hits) == 1:
+    _pos = _hits[0].start()
+    _new6 = bytes.fromhex("3641001df000")   # 必须正好 6 字节，否则切片赋值会移位撑坏镜像
+    assert len(_new6) == 6
+    data[_pos:_pos + 6] = _new6
+    print("patch_halinit: pm_wake_done -> keep a2, retw @ %#x" % _pos)
+elif len(_hits) == 0:
+    print("patch_halinit: pm_wake_done pattern not found", file=sys.stderr)
+else:
+    print("patch_halinit: pm_wake_done pattern not unique (%d)" % len(_hits), file=sys.stderr)
+    sys.exit(1)
+
+# §2125 ★★★★★ 第五处补丁：`ieee80211_ioctl_process` 的
+# `call8 pm_wake_done` + `l8ui a8, a2, 1` 直接**提前返回**。
+#
+# 真板现场（每轮都能稳定复现）：
+#   EXCCAUSE = 0（非法指令/停机）  EXCVADDR = 0x00000001
+#   EPC = 0x4203b1e7               PC 最终停在 `_vec_default`
+# 反汇编（字节已按小端还原）：
+#   4203b1e1: 10 11 20   or a1,a1,a1
+#   4203b1e4: 65 4a e0   call8 pm_wake_done
+#   4203b1e7: 82 02 01   l8ui a8, a2, 1      ★ a2 此时是 0 ⇒ 读地址 1
+#
+# 入口处的 `bnez.n a2` 已保证进来时 a2 != 0，NULL 分支也已被上面的补丁
+# 改成"直接 ret 0"，所以这里 a2 变 0 只能是库里别处把消息指针当返回值用了。
+# 与其继续追库的赋值链，直接把这 6 字节换成
+#   1d f0   retw.n        ← 立刻正常返回到调用者（栈帧由 entry 建好）
+#   3d f0   nop.n         ← 填充，永不执行
+#   3d f0   nop.n
+# 效果：这类 ioctl 消息被**丢弃**，而不是把整个设备打死。
+# 模式 `or a1,a1,a1 ; call8 <pm_wake_done> ; l8ui a8,a2,1` 全镜像唯一（已验证）。
+_iop = _re.compile(rb"\x10\x11\x20...\x82\x02\x01", _re.S)
+_ih = list(_iop.finditer(bytes(data)))
+if len(_ih) == 1:
+    _p2 = _ih[0].start()
+    _r6 = bytes.fromhex("1df03df03df0")
+    assert len(_r6) == 6
+    data[_p2 + 3:_p2 + 9] = _r6
+    print("patch_halinit: ioctl call8+null-deref -> retw @ %#x" % (_p2 + 3))
+elif len(_ih) == 0:
+    print("patch_halinit: ioctl call8+null-deref pattern not found", file=sys.stderr)
+else:
+    print("patch_halinit: ioctl pattern not unique (%d)" % len(_ih), file=sys.stderr)
+    sys.exit(1)
+
 # 补丁改了 3 字节镜像数据，必须重算 IDF 校验和字节和末尾的 SHA-256，
 # 否则严格校验的 IDF 二级 bootloader 会拒绝启动（E: Checksum failed）。
 # 镜像布局（tools/mkimg.py）：段数据... + 1 字节 XOR 校验和 + 32 字节 SHA-256，

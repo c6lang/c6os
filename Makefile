@@ -2,13 +2,16 @@
 # 用法：make C6_ROOT=/path/to/c6 s3
 
 C6_ROOT ?= $(HOME)/c6
-# c6 编译器：默认用 c6 自己那份（$(C6_ROOT)/tcc/c6）。
-# 注意：新项目 c6c（/home/winger/c6/c6c/build/c6c）**不能**用来做这套构建 ——
-# 它只出 native ELF/汇编，没有"输出 C99 源码"的模式，而我们的流程是
-# c6→C99→xtensa-gcc。2026-11-16 老 c6 的可执行文件丢过一次，用
-#   make -C /home/winger/c6/tcc -j8 c6
-# 重新编出来即可。
-C6CC    ?= $(C6_ROOT)/tcc/c6
+# c6 编译器：用 c6c（自举编译器）。注意：必须用安装路径调用（c6c 按 argv[0]
+# 推断自带头目录；经 $(C6_ROOT)/tcc/c6 这种符号链接调用会把 tcc/include 当成
+# 自带头，进而内联宿主 /usr/include，交叉编译报 _Float32 之类的错）。
+# 流程是 c6→C→xtensa-gcc，所以每条规则要显式给后端开关 `--emit-ctu`：
+# 它是 per-TU 的真 C ABI 后端（一个输入出一个 .c：纯 C、无 s_ 前缀、无 x86 asm、
+# 不带运行时、不需要 main），专供交叉编译用；`-c` 不是它要的写法，别加。
+# （老的 `--emit-c` 是 C99 后端，输出带运行时假设，这里不再用。）
+# `-o <目录>/` 由 c6c 展开成 `<目录>/<输入名>.c`（一个输入一个输出）。
+C6CC    ?= $(HOME)/.local/bin/c6c
+C6_EMIT_C ?= --emit-ctu
 XTP     := $(HOME)/.c6os/toolchain/xtensa-esp-elf/bin/xtensa-esp32s3-elf-
 XTGCC   := $(XTP)gcc
 # Xtensa 的两种 ABI：call0（本项目原来的选择）/ windowed（IDF 的闭源 WiFi·PHY
@@ -106,8 +109,9 @@ S3_OBJ_FULL := $(BUILD)/obj/shell.o $(BUILD)/obj/cobs.o \
 # IDF 闭源库的 ABI 桥与胶水：始终保留
 S3_OBJ_WIFI := $(BUILD)/obj/idf_shim.o \
            $(BUILD)/obj/win_island.o $(BUILD)/obj/win_bridge.o \
-           $(BUILD)/obj/irampad.o $(BUILD)/obj/phy_init_data.o \
-           $(BUILD)/obj/wifi_glue.o $(BUILD)/obj/wifi_stub.o \
+           $(BUILD)/obj/irampad.o $(BUILD)/obj/phy_init_data.o $(BUILD)/obj/phy_cal_idf.o \
+           $(BUILD)/obj/wifi_glue.o $(BUILD)/obj/wifi_win2.o $(BUILD)/obj/wifi_stub.o \
+           $(BUILD)/obj/lmac_tramp.o \
            $(BUILD)/obj/wpa_crypto.o
 
 # 真正链闭源 WiFi 库（libnet80211/libpp）时才需要监管域数据表
@@ -134,14 +138,14 @@ S3_HDRS := $(wildcard include/c6os/*.h include/los/*.h)
 define S3_C_RULE
 $(BUILD)/c99/$(notdir $(1:.c6=.c)): $(1) $(S3_HDRS)
 	@mkdir -p $(BUILD)/c99
-	$(C6CC) -B $(C6_ROOT)/tcc -Iinclude -I$(C6_ROOT) $(S3_C6FLAGS) -DC6OS_S3_DIAG -c -o $(BUILD)/c99/ $(1)
+	$(C6CC) -Iinclude -I$(C6_ROOT) $(S3_C6FLAGS) -DC6OS_S3_DIAG $(C6_EMIT_C) -o $(BUILD)/c99/ $(1)
 	@sed -i -E 's/unsigned char (__c99_d[0-9]+)\[/unsigned char __attribute__((aligned(4))) \1[/g' $(BUILD)/c99/$(notdir $(1:.c6=.c))
 endef
 $(foreach src,$(S3_C6),$(eval $(call S3_C_RULE,$(src))))
 
 $(BUILD)/obj/%.o: $(BUILD)/c99/%.c
 	@mkdir -p $(BUILD)/obj
-	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
+	$(XTGCC) $(XTFLAGS) -std=gnu17 -Iinclude -c $< -o $@
 
 $(BUILD)/obj/s3fast.o: port/s3/fast.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
@@ -233,11 +237,17 @@ $(BUILD)/obj/abi_thunk.o: port/s3/abi_thunk.S
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) -mabi=call0 -c $< -o $@
 
-# -Wa,--no-transform 只加在**能通过编译**的 windowed 单元上（w2c.S / win_island.c）。
-# 原因：汇编器默认会把 retw 收窄成 retw.n，而窄格式在"需要窗口欠载"时是非法
-# 指令（真板 JTAG 实测：windowbase=3、windowstart=0x8、epc1=retw.n、cause=0）。
-# 关键洞察：**恢复执行后的第一次返回**必须是宽 retw —— 欠载会把下一层窗口填
-# 回来，之后各层的 retw.n 就都合法了。
+# -Wa,--no-transform 的作用范围（本轮真板 + 反汇编确认）：
+#   * 对**手写汇编**有效：gas 默认把 24bit `retw` 收窄成 16bit `retw.n`，
+#     关掉 transform 后保持宽格式；
+#   * 对**C 代码无效**：`-Os` 下 GCC 自己就直出 `retw.n`（看 `-S` 的 .s
+#     就有，不是汇编器改的），-Wa,--no-transform 救不了 C 函数尾。
+#     所以 C 单元的恢复点必须像 port/s3/wifi_win2.c 那样，在函数尾写
+#     `__asm__ __volatile__("retw")` 显式收尾。
+# 为什么需要宽 retw：窄 `retw.n` 不做窗口欠载检查，任务切回后祖先窗口还在
+# 栈里时它就是非法指令（真板 JTAG 实测：windowbase=3、windowstart=0x8、
+# epc1=retw.n、cause=0）。恢复执行后的**第一次返回**必须是宽 retw，欠载会把
+# 下一层窗口填回来，之后各层的 retw.n 就都合法了。
 # wifi_glue.c 加不了：它太大，关掉 transform 后分支偏移会越界（汇编报错）。
 # W2C 壳的两种实现（§231）：默认带着窗口 spill；S3_W2C_MIN=1 时换成极简版
 # （只 entry+callx0+retw，不做任何窗口操作），用来对照真板上的窗口相关故障。
@@ -262,6 +272,11 @@ $(BUILD)/obj/phy_init_data.o: port/s3/phy_init_data.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
 
+$(BUILD)/obj/phy_cal_idf.o: port/s3/phy_cal_idf.c $(S3_HDRS)
+	@mkdir -p $(BUILD)/obj
+	$(XTGCC) -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
+	$(XTGCC) -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
+
 $(BUILD)/obj/marks.o: port/s3/marks.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) $(XTFLAGS) -Iinclude -c $< -o $@
@@ -278,9 +293,20 @@ $(BUILD)/obj/irampad.o: port/s3/irampad.c $(S3_HDRS)
 # a0（§255 的对照实验），也可以用来排查"寄存器被 call0 改掉"类问题。
 S3_SHIM_OPT ?= -Os
 
-$(BUILD)/obj/wifi_glue.o: port/s3/wifi_glue.c $(S3_HDRS)
+$(BUILD)/obj/wifi_glue.o: port/s3/wifi_glue.c port/s3/wifi_win2.h $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
 	$(XTGCC) -mabi=$(S3_SHIM_ABI) $(S3_CDEFS) $(S3_SHIM_OPT) -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
+
+# §§NEW ★★★★★ **宽 retw 单元。**
+# 这里的 `-Wa,--no-transform` + 函数尾显式 `__asm__("retw")` 才有效：
+# 前者只管**汇编**不再把 24bit retw 收窄；C 代码在 -Os 下是 **GCC 自己**
+# 直出 `retw.n` 的（`-S` 可见），必须靠显式内联汇编收尾。
+# 不放宽整个 wifi_glue.c：gas 一关 transform 就不再
+# 做分支松弛，编译器直出的窄分支（bnez.n 等）位移越界就汇编报错（见 lwIP
+# 那段注释）。所以把恢复点上那批函数单独放这个小文件里，只对它关 transform。
+$(BUILD)/obj/wifi_win2.o: port/s3/wifi_win2.c port/s3/wifi_win2.h $(S3_HDRS)
+	@mkdir -p $(BUILD)/obj
+	$(XTGCC) -mabi=$(S3_SHIM_ABI) $(S3_CDEFS) $(S3_SHIM_OPT) -Wa,--no-transform -ffreestanding -fno-builtin -fno-common -mlongcalls -mtext-section-literals -Iinclude -c $< -o $@
 
 $(BUILD)/obj/wpa_crypto.o: port/s3/wpa_crypto.c $(S3_HDRS)
 	@mkdir -p $(BUILD)/obj
@@ -304,7 +330,11 @@ $(BUILD)/obj/irq.o: port/s3/irq.c
 
 $(BUILD)/obj/irq_asm.o: port/s3/irq.S
 	@mkdir -p $(BUILD)/obj
-	$(XTGCC) -mabi=$(S3_ABI) -c $< -o $@
+	$(XTGCC) -mabi=$(S3_ABI) $(S3_CDEFS) -c $< -o $@
+
+$(BUILD)/obj/lmac_tramp.o: port/s3/lmac_tramp.S
+	@mkdir -p $(BUILD)/obj
+	$(XTGCC) -mabi=$(S3_SHIM_ABI) -mtext-section-literals $(S3_CDEFS) -c $< -o $@
 
 $(BUILD)/obj/ctx_asm.o: port/s3/ctx.S
 	@mkdir -p $(BUILD)/obj
@@ -326,7 +356,9 @@ $(BUILD)/obj/start.o: port/s3/start.S
 # 把栈挪到 DRAM 坏区(0x3FCD9500+)以下，给闭源 PHY 的深调用用。
 S3_STACK_TOP ?= 0x3FCEF000
 S3_IMG_FLAGS ?=
-S3_STACK_LD := -Wl,--defsym=S3_STACK_TOP=$(S3_STACK_TOP)
+S3_EXT_HEAP_ADDR ?= 0x3FCDA000
+S3_STACK_LD := -Wl,--defsym=S3_STACK_TOP=$(S3_STACK_TOP) \
+               -Wl,--defsym=S3_EXT_HEAP_ADDR=$(S3_EXT_HEAP_ADDR)
 # §289：应用基址。0 = 我们的镜像自己当二级 bootloader（ROM 直接引导，历史默认）；
 # 0x20000 = 交给 IDF 真正的二级 bootloader 引导（先刷 bootloader@0x0 + 分区表@0x8000）。
 S3_APP_BASE ?= 0x0
@@ -3951,20 +3983,42 @@ WIFI_DIR    := build/wifi
 S3_WIFI_MAIN ?= tests/t_s3_wifi3.c6
 # --wrap 让 wifi_glue.c 里的 __wrap_* 计数生效（init 走到哪一步一眼可见）
 WIFI_WRAP := -Wl,--wrap=wifi_menuconfig_init -Wl,--wrap=misc_nvs_init \
-             -Wl,--wrap=ic_create_wifi_task -Wl,--wrap=ieee80211_ioctl_init \
+             -Wl,--wrap=ic_create_wifi_task -Wl,--wrap=ic_init -Wl,--wrap=ieee80211_sta_connect -Wl,--wrap=current_task_is_wifi_task -Wl,--wrap=cnx_auth_timeout -Wl,--wrap=cnx_auth_timeout_process -Wl,--wrap=ieee80211_ioctl_init \
              -Wl,--wrap=pp_create_task -Wl,--wrap=pp_post \
              -Wl,--wrap=wifi_init_in_caller_task \
-             -Wl,--wrap=ieee80211_ioctl_process -Wl,--wrap=wifi_menuconfig_init -Wl,--wrap=wifi_scan_start_process -Wl,--wrap=ieee80211_sta_scan \
+             -Wl,--wrap=ieee80211_ioctl_process -Wl,--defsym=__wrap_ieee80211_ioctl_process=s3_ioctl_wrap_real -Wl,--wrap=wifi_menuconfig_init -Wl,--wrap=wifi_scan_start_process -Wl,--wrap=ieee80211_sta_scan \
              -Wl,--wrap=pm_offchan_ready_or_defer -Wl,--wrap=chm_acquire_lock \
              -Wl,--wrap=config_is_cache_tx_buf_enabled \
-             -Wl,--wrap=ppTask -Wl,--wrap=ieee80211_timer_process -Wl,--wrap=ieee80211_send_probereq -Wl,--wrap=ieee80211_regdomain_is_active_scan -Wl,--wrap=ieee80211_regdomain_check_channel -Wl,--wrap=scan_bitmap_to_channel_list -Wl,--wrap=set_channel_rfpll_freq -Wl,--wrap=wDev_AppendRxBlocks \
-             -Wl,--wrap=ic_tx_pkt
+             -Wl,--wrap=ppTask -Wl,--wrap=ieee80211_timer_process -Wl,--wrap=ieee80211_send_probereq -Wl,--wrap=ieee80211_regdomain_is_active_scan -Wl,--wrap=ieee80211_regdomain_check_channel -Wl,--wrap=scan_bitmap_to_channel_list -Wl,--wrap=wifi_set_channel_process -Wl,--defsym=__wrap_wifi_set_channel_process=s3_wrap_set_channel -Wl,--wrap=set_channel_rfpll_freq -Wl,--wrap=wDev_AppendRxBlocks \
+             -Wl,--wrap=ic_tx_pkt \
+             -Wl,--wrap=lmacTxDone -Wl,--wrap=ppProcTxDone \
+             -Wl,--wrap=ppRxPkt \
+             -Wl,--wrap=wifi_nvs_init -Wl,--wrap=wifi_nvs_set
 # §846: S3_TARGET_BSSID 时在 flash 侧 wrap get_ap_records，把扫描结果的 BSSID
 # 改成目标 weforpay.com（wifi_glue.c 保持字节不变，避免破坏脆弱的同步扫描）
 ifdef S3_TARGET_BSSID
 WIFI_WRAP += -Wl,--wrap=cnx_add_rc
 WIFI_WRAP += -Wl,--wrap=ieee80211_send_setup -Wl,--wrap=ieee80211_send_mgmt
+# §2493 ★★★★★ **去掉这个别名。**
+# 它把 `__wrap_ieee80211_send_mgmt` 指到端口的 `s3_wrap_send_mgmt`
+# （只有 g_s3_diag[36/37] 两个计数 + 前 6 次打印），
+# 于是 `build/lwip/liblwip.a` 里那份**记录 subtype 掩码、信道**的
+# `__wrap_ieee80211_send_mgmt` 被整个丢弃。
+# 真板实测：`g_s3_mgmt_diag[0]=0`、`[1]=0`（从未被调用），
+# 而 `g_s3_diag[36]` 才是在涨的那个 —— 正是这个名字替换造成的。
+# 端口的 s3_wrap_send_mgmt 不含任何帧修正（§2474 的修正在
+# __wrap_ic_tx_pkt 里，那条 wrap 有效），所以去掉别名是安全的。
+#WIFI_WRAP += -Wl,--defsym=__wrap_ieee80211_send_mgmt=s3_wrap_send_mgmt
 WIFI_WRAP += -Wl,--wrap=sta_recv_mgmt
+# §2259 让端口的 __wrap_ieee80211_getmgtframe 能截到库内部的调用，
+# 从而把"分配成功/失败"记进 RTC 0x500003C0/0x500003C4。
+# 只在真的编译了那个包装时才加 --wrap（否则链接会找不到 __real_*）。
+ifneq ($(findstring -DS3_WRAP_GETMGT,$(S3_CDEFS)),)
+WIFI_WRAP += -Wl,--wrap=ieee80211_getmgtframe
+endif
+# §2271 试过 --wrap=esf_buf_setup，但**库内部调用拦不到**
+# （闭源库是静态归档，同目标文件内部符号不走 --wrap）。
+# WIFI_WRAP += -Wl,--wrap=esf_buf_setup
 endif
 # S3_FLASH_AUTO_MAP：镜像里有 IROM 段（闭源库代码在 flash 里）时必须打开 ——
 # 没有二级 bootloader 时没人配置 I-cache 的模式，取指会拿到 IllegalInstruction
@@ -4366,6 +4420,13 @@ LWIP_CF   := -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common \
 ifdef S3_TARGET_BSSID
 LWIP_CF   += -DS3_TARGET_BSSID
 endif
+# §2603 判决实验：`c6_lwip_port.c` 是用 LWIP_CF 编的（不是 S3_CDEFS），
+# 所以这里的开关必须单独加到这个变量上，否则 `#ifdef` 永远不生效。
+# 注意：`S3_BLOCK_AUTH_TX` 是**编译宏**（在 $(S3_CDEFS) 字符串里），
+# 不是 make 变量 ⇒ 必须用 findstring 判断，`ifdef` 恒为假。
+ifneq ($(findstring S3_BLOCK_AUTH_TX,$(S3_CDEFS)),)
+LWIP_CF   += -DS3_BLOCK_AUTH_TX
+endif
 LWIP_SRCS := $(wildcard $(LWIP_SRC)/core/*.c) \
              $(wildcard $(LWIP_SRC)/core/ipv4/*.c) \
              $(wildcard $(LWIP_SRC)/api/*.c) \
@@ -4396,8 +4457,8 @@ $(LWIP_DIR)/liblwip.a: $(LWIP_OBJS)
 # 见 docs/wifi-plan.md §209。
 netcheck:
 	@mkdir -p $(BUILD)/netcheck
-	$(C6CC) -B $(C6_ROOT)/tcc -Iinclude -I$(C6_ROOT) -Iport/s3/lwip/posix \
-		-c -o $(BUILD)/netcheck/ tests/t_s3_net.c6
+	$(C6CC) -Iinclude -I$(C6_ROOT) -Iport/s3/lwip/posix \
+		$(C6_EMIT_C) -o $(BUILD)/netcheck/ tests/t_s3_net.c6
 	@$(XTGCC) -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common -mlongcalls \
 		-Iport/s3/lwip -I$(LWIP_SRC)/include -c $(BUILD)/netcheck/t_s3_net.c -o $(BUILD)/netcheck/t_s3_net.o
 	@echo "netcheck: OK（c6 头 + lwIP POSIX 层两侧都能编）"
@@ -4444,8 +4505,8 @@ tls12live:
 #   3) xtensa-gcc 按 -mabi=windowed 编成对象，归档成 build/wifi/tls/libtls.a。
 TLS_DIR   := $(WIFI_DIR)/tls
 TLS_SRC   := $(C6_ROOT)/std/core/types.c6 $(C6_ROOT)/std/core/bits.c6 \
-             $(C6_ROOT)/std/core/rand.c6 $(C6_ROOT)/std/encoding/aes.c6 \
-             $(C6_ROOT)/std/encoding/sha256.c6 $(C6_ROOT)/std/encoding/sha1.c6 \
+             stdovr/std/core/rand.c6 $(C6_ROOT)/std/encoding/aes.c6 \
+             $(C6_ROOT)/std/encoding/sha256.c6 stdovr/std/encoding/sha1.c6 \
              $(C6_ROOT)/std/net/x25519.c6 \
              net/aes_gcm.c6 net/tls12_prf.c6 net/rsa_verify.c6 \
              net/cert_parse.c6 net/tls12_hs.c6
@@ -4458,12 +4519,12 @@ $(TLS_DIR)/src/$(notdir $(1)): $(1) tools/c6_strip_tests.py
 	python3 tools/c6_strip_tests.py $$< $$@
 $(TLS_DIR)/c99/$(notdir $(basename $(1))).c: $(TLS_DIR)/src/$(notdir $(1)) $(S3_HDRS)
 	@mkdir -p $(TLS_DIR)/c99
-	$(C6CC) -B $(C6_ROOT)/tcc -Iinclude -I$(C6_ROOT) -Iport/s3/lwip/posix \
-		-c -o $(TLS_DIR)/c99/ $$<
+	$(C6CC) -Istdovr -Iinclude -I$(C6_ROOT) -Iport/s3/lwip/posix -I. \
+		$(C6_EMIT_C) -o $(TLS_DIR)/c99/ $$<
 $(TLS_DIR)/obj/$(notdir $(basename $(1))).o: $(TLS_DIR)/c99/$(notdir $(basename $(1))).c
 	@mkdir -p $(TLS_DIR)/obj
 	$(XTGCC) -mabi=windowed -Os -ffreestanding -fno-builtin -fno-common \
-		-mlongcalls -mtext-section-literals -Iinclude -c $$< -o $$@
+		-std=gnu17 -mlongcalls -mtext-section-literals -Iinclude -c $$< -o $$@
 endef
 $(foreach src,$(TLS_SRC),$(eval $(call C6_TLS_RULES,$(src))))
 
@@ -4511,7 +4572,7 @@ https:
 		S3_SKIP_C6="" \
 		S3_EXTRA_C6="kernel/task.c6 kernel/tick.c6 kernel/timer.c6 kernel/timeout.c6 \
 		             kernel/heap.c6 kernel/sem.c6 kernel/mutex.c6 kernel/queue.c6 kernel/event.c6" \
-		S3_CDEFS="$(HTTPS_CDEFS) $(S3_CDEFS)" S3_STACK_TOP=0x3FCD9500 \
+		S3_CDEFS="$(HTTPS_CDEFS) $(S3_CDEFS)" S3_STACK_TOP=0x3FCDD000 S3_EXT_HEAP_ADDR=0x3FCDD800 \
 		S3_MAIN=$(S3_WIFI_MAIN) \
 		$(WIFI_DIR)/obj/c6_https_demo.o $(TLS_DIR)/libtls.a \
 		S3_EXTRA_LIBS="-Wl,--start-group $(WIFI_DIR)/libphy_win.a build/lwip/liblwip.a $(TLS_DIR)/libtls.a $(WIFI_DIR)/obj/c6_https_demo.o $(WIFI_LIBS) -Wl,--end-group $(WIFI_WRAP)" \

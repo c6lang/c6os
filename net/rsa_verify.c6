@@ -182,7 +182,7 @@ static int bn_modexp(u32 *out, const u32 *base, const u32 *e, int elimbs,
 
 /* ---- DER 解析：SubjectPublicKeyInfo -> (n, e) ---- */
 
-static int der_len(const u8 *p, int avail, int *used)
+static int rsa_der_len(const u8 *p, int avail, int *used)
 {
     int v = 0;
     int n = 0;
@@ -259,12 +259,12 @@ static int parse_rsa_pub(const u8 *p, int len, RsaKey *key)
     int fl = 0;
 
     if (len < 8 || p[off] != 0x30) { return 0; }
-    fl = der_len(p + off + 1, len - off - 1, &n);
+    fl = rsa_der_len(p + off + 1, len - off - 1, &n);
     if (fl < 0) { return 0; }
     off = off + 1 + n;
     /* INTEGER n */
     if (p[off] != 0x02) { return 0; }
-    fl = der_len(p + off + 1, len - off - 1, &n);
+    fl = rsa_der_len(p + off + 1, len - off - 1, &n);
     if (fl < 0) { return 0; }
     off = off + 1 + n;
     if (!bn_from_be(key->n, RSA_LIMBS, p + off, fl)) { return 0; }
@@ -272,7 +272,7 @@ static int parse_rsa_pub(const u8 *p, int len, RsaKey *key)
     off = off + fl;
     /* INTEGER e */
     if (p[off] != 0x02) { return 0; }
-    fl = der_len(p + off + 1, len - off - 1, &n);
+    fl = rsa_der_len(p + off + 1, len - off - 1, &n);
     if (fl < 0) { return 0; }
     off = off + 1 + n;
     if (!bn_from_be(key->e, RSA_LIMBS, p + off, fl)) { return 0; }
@@ -289,12 +289,12 @@ static int parse_spki_contents(const u8 *p, int len, RsaKey *key)
 
     /* AlgorithmIdentifier：SEQUENCE，整段跳过 */
     if (p[off] != 0x30) { return 0; }
-    fl = der_len(p + off + 1, len - off - 1, &n);
+    fl = rsa_der_len(p + off + 1, len - off - 1, &n);
     if (fl < 0) { return 0; }
     off = off + 1 + n + fl;
     /* BIT STRING */
     if (off >= len || p[off] != 0x03) { return 0; }
-    fl = der_len(p + off + 1, len - off - 1, &n);
+    fl = rsa_der_len(p + off + 1, len - off - 1, &n);
     if (fl < 0) { return 0; }
     off = off + 1 + n;
     if (off >= len) { return 0; }
@@ -322,7 +322,7 @@ int rsa_parse_spki(const void *der, int derlen, RsaKey *key)
     if (p[0] != 0x30) {
         return 0;
     }
-    len = der_len(p + 1, derlen - 1, &n);
+    len = rsa_der_len(p + 1, derlen - 1, &n);
     if (len < 0 || 1 + n > derlen) {
         return 0;
     }

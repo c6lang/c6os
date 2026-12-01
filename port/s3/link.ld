@@ -177,9 +177,18 @@ SECTIONS
   /* 栈顶可由构建选项覆盖（Makefile 的 S3_STACK_TOP）：
    *   - 普通/音频图像构建（bss 很大）：默认 0x3FCEF000
    *   - PHY/闭源库调试构建（深调用）：用 make wphy 传 0x3FCD9000，避开坏区 */
+  /* §2400 栈顶之上独立堆区（GDB 实测可读写，上界受 ROM 数据区 0x3FCE2820 限制） */
+  .extheap S3_EXT_HEAP_ADDR (NOLOAD) : {
+    _extheap_start = .;
+    KEEP(*(.extheap))
+    . = ALIGN(16);
+    _extheap_end = .;
+  } > DRAM
+
   _stack_top = S3_STACK_TOP;   /* 由 Makefile 用 --defsym 传入，永远有值 */
   _stack_limit = _bss_end + 0x800;   /* 2KB 护栏；大 bss 的构建（音频/图像）也能容下 */
   ASSERT(_stack_limit <= _stack_top, "S3 BSS/stack collision")
+  ASSERT(_extheap_end <= 0x3FCE2820, "S3 extheap runs into ROM data")
 
   /* C 代码默认带 -fasynchronous-unwind-tables，会生成 .eh_frame；
      我们没有展开栈回溯器，直接丢弃，否则它会挤进 .data 的 LMA 区间。 */
