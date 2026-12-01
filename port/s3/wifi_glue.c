@@ -13421,9 +13421,10 @@ volatile u32 g_s3_mgm[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
  * "S3 main stack < 6KB" 断言），5 条带标签的格式串约 380 字节会当场把链接
  * 打断，所以全部取证行共用一条格式，第一个字段是行类型：
  *   3 = 安装回读：tbl cb0 cb1 sta lit old rxm_real mgm_real
- *   1 = ppRxPkt→pTxRx 回调：n fc ty|st pbuf frame 0 0 0
- *   2 = 同一帧头：fc(frame0..3) a1 a2 a3 0 0 0 0
- *   4 = sta_recv_mgmt：n fc st a1 a2 e pbuf frame
+ *   1 = ppRxPkt→pTxRx 回调：fc len ty|st a1 a2 n 已见fc位图 0（每个 fc 一次）
+ *   4 = sta_recv_mgmt：fc len st a1 a2 n esf pbuf（每个 fc 一次）
+ *   9 = RX 描述符里的 EAPOL 数据帧：len csi tgt off fc attr w28 0
+ *   8 = RX 完成描述符：len csi tgt mgt off fc w28 assocresp次数（fc 变化/0x10）
  *   6 = [rx6] 统计：cb bcn prb aut asc oth lastfc rxm_real
  *   7 = [rx7] 统计：mgm bcn prb aut lastfc a1 a2 0 */
 static int  (*s3_rxm_real)(void *, int, int);
@@ -13458,18 +13459,25 @@ static void s3_rxm_probe(void *esf, int a2, int a3)
             if (s3_inram(fr) == 0u) { fr = 0u; }
         }
     }
-    if (n <= 3u) {
-        s3_ets_printf(s3_zfmt, 1u, n, fc, (ty << 4) | st, pb, fr, 0u, 0u, 0u);
+    /* §3422 **每个进库的 mgmt 帧按 fc 只打一次**（fc/len/a1/a2），
+     * 0x0010（assoc response）每次必打。旧版只打前 3 帧，assoc resp
+     * 是第 9 个进库帧，永远看不到。 */
+    {
+        extern volatile u32 g_s3_rxo[8];
+        static u32 rxm_seen = 0u;
+        u32 bit = 1u << ((fc >> 4) & 0xFu);
+        u32 a1 = 0u, a2 = 0u;
         if (fr != 0u) {
             volatile u8 *f = (volatile u8 *)(void *)fr;
-            s3_ets_printf(s3_zfmt, 2u, fc,
-                          ((u32)f[4]) | ((u32)f[5] << 8)
-                          | ((u32)f[6] << 16) | ((u32)f[7] << 24),
-                          ((u32)f[10]) | ((u32)f[11] << 8)
-                          | ((u32)f[12] << 16) | ((u32)f[13] << 24),
-                          ((u32)f[16]) | ((u32)f[17] << 8)
-                          | ((u32)f[18] << 16) | ((u32)f[19] << 24),
-                          0u, 0u, 0u, 0u);
+            a1 = (u32)f[4] | ((u32)f[5] << 8)
+               | ((u32)f[6] << 16) | ((u32)f[7] << 24);
+            a2 = (u32)f[10] | ((u32)f[11] << 8)
+               | ((u32)f[12] << 16) | ((u32)f[13] << 24);
+        }
+        if (ty == 0u && (fc == 0x0010u || (rxm_seen & bit) == 0u)) {
+            rxm_seen = rxm_seen | bit;
+            s3_ets_printf(s3_zfmt, 1u, fc, (u32)g_s3_rxo[6],
+                          (ty << 4) | st, a1, a2, n, rxm_seen, 0u);
         }
     }
     if (s3_rxm_real != 0) { (void)s3_rxm_real(esf, a2, a3); }
@@ -13702,8 +13710,17 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
             }
         }
     }
-    if (n <= 3u) {
-        s3_ets_printf(s3_zfmt, 4u, n, fc, st, a1, a2, e, pb, fr);
+    /* §3422 **进 sta_recv_mgmt 的每个 fc 只打一行**；0x0010 每次必打。
+     * assoc response 的详细信息另有 [z]5（addr/status/AID）。 */
+    {
+        extern volatile u32 g_s3_rxo[8];
+        static u32 mgm_seen = 0u;
+        u32 bit = 1u << ((fc >> 4) & 0xFu);
+        if (fc != 0u && (fc == 0x0010u || (mgm_seen & bit) == 0u)) {
+            mgm_seen = mgm_seen | bit;
+            s3_ets_printf(s3_zfmt, 4u, fc, (u32)g_s3_rxo[6], st,
+                          a1, a2, n, e, pb);
+        }
     }
     if (s3_mgm_real != 0) { return s3_mgm_real(ni, esf, x3, x4, x5); }
     return (void *)0;
@@ -13864,6 +13881,35 @@ static u32 s3_mgmt_at(u32 b, u32 off, u32 len)
     return (tot + 4u >= len) ? 1u : 0u;
 }
 
+/* §3422 **EAPOL 数据帧（四步握手 Msg1）帧首判定。**
+ *
+ * assoc response 之后 AP 发来的第一个 EAPOL 是普通 802.11 数据帧
+ * （fc type=2；FromDS=1 时 fc=0x0208 或带 protected 0x0248），帧体
+ * +24（QoS 时 +26）是 LLC/SNAP：`aa aa 03 00 00 00 88 8e`。
+ * 之前 `s3_mgmt_at()` 只认 mgmt（type=0），数据帧 `mgt=0` ⇒ 不写
+ * rxinfo 的 bit28 ⇒ `ppRxPkt` 走 `ppRecycleRxPkt` 丢帧，四步握手
+ * 永远收不到 Msg1。这里单独按 LLC 判定，并让调用方用同一套 csi
+ * 归一化（数据帧与 mgmt 在缓冲区里的帧首偏移相同）。 */
+__attribute__((section(".flash.text"), noinline))
+static u32 s3_eapol_at(u32 b, u32 off, u32 len)
+{
+    volatile u8 *p = (volatile u8 *)(void *)b;
+    u32 i, o;
+    if (off + 32u > len) { return 0u; }
+    /* FC：protocol=0、type=2(data)。不限定 subtype/ToDS/FromDS，
+     * 只要 LLC 是 EAPOL 就够（Msg1 一定未加密，LLC 可见）。 */
+    if ((p[off] & 0x03u) != 0u || ((p[off] >> 2) & 3u) != 2u) { return 0u; }
+    for (i = 0u; i < 2u; i++) {
+        o = off + 24u + i * 2u;          /* 普通数据帧 / QoS 数据帧 */
+        if (o + 8u > len) { continue; }
+        if (p[o] == 0xAAu && p[o + 1u] == 0xAAu && p[o + 2u] == 0x03u
+            && p[o + 3u] == 0x00u && p[o + 4u] == 0x00u
+            && p[o + 5u] == 0x00u && p[o + 6u] == 0x88u
+            && p[o + 7u] == 0x8Eu) { return 1u; }
+    }
+    return 0u;
+}
+
 __attribute__((section(".flash.text"), noinline))
 void s3_rx_hdr_fix(void)
 {
@@ -13890,6 +13936,7 @@ void s3_rx_hdr_fix(void)
             u32 csi_a = (csi + 3u) & ~3u;      /* wdev_csi_len_align */
             u32 tgt = csi;
             u32 mgt = 0u;
+            u32 eap = 0u;
             /* ★★★★★ **帧首必须逐帧定位。**
              * 实测同一轮里两种偏移并存：
              *   · 目标 AP 的帧（beacon/probe-resp/auth/assoc）在 buf+60，
@@ -13911,6 +13958,19 @@ void s3_rx_hdr_fix(void)
                     tgt = 0u; mgt = 1u;
                 } else if (csi > (len - 48u)) {
                     tgt = 0u;
+                }
+                /* §3422 **EAPOL 数据帧也必须定位帧首并放行。**
+                 * 与 mgmt 同偏移：60（csi=12）、48（csi=0）、库原生
+                 * 48+csi。只认 LLC=88 8e，不改变其它数据帧。 */
+                if (mgt == 0u) {
+                    if (s3_eapol_at(buf, 60u, len) != 0u) {
+                        tgt = 12u; eap = 1u;
+                    } else if (s3_eapol_at(buf, 48u, len) != 0u) {
+                        tgt = 0u; eap = 1u;
+                    } else if (csi_a <= 1020u
+                               && s3_eapol_at(buf, 48u + csi_a, len) != 0u) {
+                        tgt = csi; eap = 1u;
+                    }
                 }
             } else if (len < 60u) {
                 /* 极短描述符兜底：长度抬到 60，**并把 csi 归 0**。
@@ -13934,26 +13994,47 @@ void s3_rx_hdr_fix(void)
              * `len - 44 - align(csi)`（单描述符分支 0x40386986），
              * 任何路径算完都再校一次，n<0 一律 csi=0。 */
             if (len < 44u + ((tgt + 3u) & ~3u)) { tgt = 0u; }
-            /* §3421 ★★★★★ **RX 帧清单**：assoc request 已经合法（rates+RSN），
-             * 但仍收不到 assoc response。这里把每个完成描述符的
-             * 长度/原始 csi/归一化结果/是否认出 mgmt/帧首偏移/fc 打出来，
-             * 用来判定"AP 根本没回答" vs "回答了但被丢掉"。 */
+            /* §3422 ★★★★★ **RX 帧清单不再截断：只记 fc 变化 + 0x0010。**
+             * 旧版只打前 24 个完成描述符，而轮询会反复看到同一批描述符，
+             * 很快把 24 行用光 ⇒ 第 9 个进库的 assoc response 轮不到打印。
+             * 现在：
+             *   · 每个**新的 fc** 只打一行（rxi_n 低 16 位是 fc 位图）；
+             *   · fc==0x0010 每次都打；
+             *   · rxi_n 高 16 位 = 0x0010 累计次数（第 9 个字段）。
+             * EAPOL 数据帧另打一行 type=9，并计数到 g_s3_rxo[7]。 */
             {
                 extern int s3_ets_printf(const char *, ...);
+                extern volatile u32 g_s3_rxo[8];
                 static u32 rxi_n = 0u;
-                if (rxi_n < 24u) {
-                    u32 off = 0u, fcv = 0u;
-                    if (mgt != 0u) {
-                        if (tgt == 12u) { off = 60u; }
-                        else if (tgt == 0u) { off = 48u; }
-                        else { off = 48u + csi_a; }
-                        if (off + 2u <= len) {
-                            fcv = (u32)*(volatile u8 *)(void *)(buf + off)
-                                | ((u32)*(volatile u8 *)(void *)(buf + off + 1u) << 8);
-                        }
+                u32 off = 0u, fcv = 0u, bit = 0u;
+                if (mgt != 0u || eap != 0u) {
+                    if (tgt == 12u) { off = 60u; }
+                    else if (tgt == 0u) { off = 48u; }
+                    else { off = 48u + csi_a; }
+                    if (off + 2u <= len) {
+                        fcv = (u32)*(volatile u8 *)(void *)(buf + off)
+                            | ((u32)*(volatile u8 *)(void *)(buf + off + 1u) << 8);
                     }
-                    rxi_n++;
-                    s3_ets_printf(s3_zfmt, 8u, len, csi, tgt, mgt, off, fcv, w28, 0u);
+                    g_s3_rxo[6] = len;
+                }
+                if (eap != 0u) {
+                    s3_ets_printf(s3_zfmt, 9u, len, csi, tgt, off, fcv,
+                                  csi_a, w28, 0u);
+                    g_s3_rxo[7] = g_s3_rxo[7] + 1u;
+                }
+                if (mgt != 0u) {
+                    bit = 1u << ((fcv >> 4) & 0xFu);
+                }
+                if (mgt != 0u && (fcv == 0x0010u || (rxi_n & bit) == 0u)) {
+                    rxi_n = rxi_n | bit;
+                    if (fcv == 0x0010u) { rxi_n = rxi_n + 0x10000u; }
+                    s3_ets_printf(s3_zfmt, 8u, len, csi, tgt, mgt, off, fcv,
+                                  w28, (rxi_n >> 16) & 0xFFFFu);
+                } else if (mgt == 0u && eap == 0u && (rxi_n & 0x8000u) == 0u) {
+                    /* 非 mgmt / 非 EAPOL 的第一帧：只作一次样本。 */
+                    rxi_n = rxi_n | 0x8000u;
+                    s3_ets_printf(s3_zfmt, 8u, len, csi, tgt, mgt, off, fcv,
+                                  w28, (rxi_n >> 16) & 0xFFFFu);
                 }
             }
             if (tgt != csi) {
@@ -13971,10 +14052,11 @@ void s3_rx_hdr_fix(void)
              * 真板 `[rxh] w0=00000000`：DMA 不写 rxinfo 的第一个字，
              * 端口又把 48 字节头清零 ⇒ 所有帧都落在"丢弃"分支，
              * 这就是 `recvmgmt/authrx` 恒 0、connect status 0 -> 0 的根因。
-             * 这里只对**已经过 mgmt 签名确认**的帧补 bit28（数据帧不动，
-             * 避免改变既有行为），`wDev_IndicateFrame` 随后会把这段
-             * rxinfo 原样拷进 esf，ppRxPkt 就能正常分发。 */
-            if (mgt != 0u) {
+             * 这里对**已经签名确认的 mgmt 帧**和**LLC=88 8e 的 EAPOL
+             * 数据帧**补 bit28（其它数据帧不动，避免改变既有行为），
+             * `wDev_IndicateFrame` 随后会把这段 rxinfo 原样拷进 esf，
+             * ppRxPkt 就能正常分发。 */
+            if (mgt != 0u || eap != 0u) {
                 h[0] = h[0] | 0x10000000u;
             }
         }
@@ -15213,7 +15295,12 @@ S3_TFR static const char s3_tf3[] =
 S3_TFR static const char s3_tf4[] =
     "[t4] pr=%d pl=%x/%x q=%x ev=%x b=%x\n";
 S3_TFR static const char s3_tf5[] =
-    "[t5] pl=%x q=%x nz=%u fl=%u ev=%x db=%u\n";
+    "[t5] pl=%x q=%x nz=%u fl=%u ev=%x db=%u e7=%u lf=%x\n";
+/* §3422 TX 完成/ACK 判据：lmacTxDone/ppProcTxDone 是被 --wrap 替换的
+ * 库函数，调用即代表 MAC 完成发送（管理帧的完成含 ACK 处理）；
+ * g_s3_ev_or 是 ISR 里 MAC 事件寄存器的按位或（bit7=TxComplete）。 */
+S3_TFR static const char s3_td[] =
+    "[td] lmac=%u pp=%u evor=%x qput=%u qget=%u\n";
 S3_TFR static const char s3_tf7[] =
     "[t7] rate=%u ch=%u len=%u plcp=%x/%x\n";
 /* §3416 assoc request 的 IE 链尾部取证（确认 RSN IE 真的进了帧）。 */
@@ -15467,9 +15554,24 @@ void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
         prev = cur;
     }
     b1 = *(volatile u32 *)(void *)0x60033d50u;
-    s3_ets_printf(s3_tf5,
-        *(volatile u32 *)(void *)(0x600342f8u - ac * 76u), prev, nz, fl,
-        *(volatile u32 *)(void *)0x60033c3cu, b1 - b0);
+    {
+        u32 ev5 = *(volatile u32 *)(void *)0x60033c3cu;
+        u32 lm5 = *(volatile u32 *)(void *)(eb + 44u);
+        u32 lf5 = 0u;
+        if (lm5 >= 0x3f000000u && lm5 < 0x40000000u) {
+            lf5 = *(volatile u32 *)(void *)lm5;    /* TX 头 flags：bit13/23 */
+        }
+        s3_ets_printf(s3_tf5,
+            *(volatile u32 *)(void *)(0x600342f8u - ac * 76u), prev, nz, fl,
+            ev5, b1 - b0, (ev5 >> 7) & 1u, lf5);
+        {
+            extern volatile u32 g_s3_lmac_txdone, g_s3_pp_txdone;
+            extern volatile u32 g_s3_ev_or, g_s3_qput, g_s3_qget;
+            s3_ets_printf(s3_td, (u32)g_s3_lmac_txdone,
+                          (u32)g_s3_pp_txdone, (u32)g_s3_ev_or,
+                          (u32)g_s3_qput, (u32)g_s3_qget);
+        }
+    }
 }
 
 extern u32 __real_ic_tx_pkt(u32);
