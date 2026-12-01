@@ -7260,6 +7260,17 @@ void s3_eb_rebuild(void)
          *
          * 这里按"库自己打出来的那三个 0"逐个补上（数值取 IDF 默认量级：
          * rx_mgmt=5、tx FG=4、rx size=1600），并保留已正确的几项。 */
+        /* §3710 ★★★★★ **`mc[2]`（tx_buf_type）必须是 1（dynamic）。**
+         *
+         * `esp_wifi_80211_tx` 的裸注入固定 `ic_ebuf_alloc(buf, 1, len)`
+         * ⇒ ROM `esf_buf_alloc` 对 type 1 的分派是
+         *     `l32i a5, g_wifi_menuconfig, 8`
+         *     == 0 ⇒ 静态空闲链表（我们从没种过 ⇒ 恒 NULL ⇒ rc=0x101）
+         *     != 0 ⇒ `esf_buf_alloc_dynamic`（堆，与 type 2/3/4 同一条路）
+         * 真板 M2 卡在 `[w2]rawtx rc=257` 就是因为它被
+         * `s3_seed_tx_buffers()` 清成了 0；这里每次建池前再补一次，
+         * 保证"扫描前播种 → 建池 → 握手"这条时序上它一直是 1。 */
+        mc[2] = 1u;      /* tx_buf_type = 1 (dynamic) */
         mc[1] = 8u;      /* dynamic_tx_buf_num（保持 8，够用） */
         mc[6] = 5u;      /* rx_mgmt_buf_num     ← 库报 0 */
         mc[3] = 4u;      /* static_tx_buf_num */
@@ -12865,9 +12876,25 @@ void s3_seed_tx_buffers(void)
      *
      * 只种 **idx=2 / idx=4**（§1286 探针实测只有这两个能分到缓冲），
      * 每个 4 块，链表 next 在 **buf+40**。
-     * 另外把 `menuconfig+8/+84` 置 0，否则 `esf_buf_alloc` 会直接走 dynamic 分支、
-     * 根本不看空闲链表。 */
-    *(volatile u32 *)(void *)(g_wifi_menuconfig + 8u) = 0u;
+     * 另外把 `menuconfig+84` 置 0，否则 type 5/6/8/9/10 的 `esf_buf_alloc`
+     * 会直接走 dynamic 分支、根本不看空闲链表。
+     *
+     * §3710 ★★★★★ **`menuconfig+8`（tx_buf_type）必须置 1（dynamic），不能置 0。**
+     *
+     * 真板 M2 拿不到 eb 的**根因**就在这里。ROM `esf_buf_alloc`(0x4003edbc)
+     * 对 type 1 的分派（逐字节反汇编）：
+     *     a5 = 1 << type                    ; type==1 ⇒ 2
+     *     bbsi a5, 1  ⇒  type==1 走 mc+8 判定
+     *     a5 = *(u32*)(g_wifi_menuconfig+8) ; tx_buf_type
+     *     beqz a5 ⇒ **静态空闲链表**（desc1+0；我们从来没种过 ⇒ 恒 NULL）
+     *     非 0   ⇒ pp_wdev_funcs[0x18c] = esf_buf_alloc_dynamic（堆分配）
+     *
+     * 而 `esp_wifi_80211_tx`(0x42030e44: `movi a11, 1`) 的裸注入**固定 type 1**。
+     * 原来这里把它清 0 ⇒ desc1 空闲链是空的 ⇒ `[w2]rawtx … rc=257`
+     * （0x101 = ESP_ERR_NO_MEM），与 `s3_eb_unstick` 怎么改配额都无关
+     * （静态路径根本不看 used/limit）。置 1 后 type 1 走堆，
+     * 与已验证可用的 type 2/3/4 同一条 `_wifi_malloc` 通路。 */
+    *(volatile u32 *)(void *)(g_wifi_menuconfig + 8u) = 1u;
     *(volatile u32 *)(void *)(g_wifi_menuconfig + 84u) = 0u;
     /* §§1310：把 wdev 函数表里的分配器换成 **ROM 版**
      * （`libpp.a` 里那份在本构建下走不到分配路径）。 */

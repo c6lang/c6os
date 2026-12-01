@@ -798,10 +798,28 @@ static void supp_selftest(void)
  * 在真板上会**第一次调用就返回**：整个 capture 里没有一行 `[w2]`，
  * `[z]c` 的 `g_ic+0x1b8` 一直是 0 —— supplicant 从未注册、`g_s` 从未初始化
  * （`g_s.ap` 全 0，裸 TX 的 addr1 也就全 0）。
- * 改成魔数判据：只有**我们自己写过**的魔数才算"已初始化"。 */
+ * 改成魔数判据：只有**我们自己写过**的魔数才算"已初始化"。
+ *
+ * §3711 ★★★★★ **魔数放在 .extheap 里仍然不够 —— 必须放 `.bss`。**
+ *
+ * 真板实证（`/tmp/cap-assoc4.txt`，rst:0x15 = USB_UART_CHIP_RESET 是**热复位**，
+ * DRAM 内容保留）：本 boot **一行 `[w2]reg` 都没有**，而 `[w2]m1 … st=2`、
+ * `[w2]rawtx … sq=21`、且**没有 `[w2]pmk` 行** ⇒ 上一轮写进去的魔数还在，
+ * `c6_wpa_supp_init()` 第一次调用就早退：
+ *   · `g_s` 是上一轮的垃圾 ⇒ `g_s.pmk_ok != 0` ⇒ `supp_make_pmk()` 直接 return
+ *     ⇒ PMK/PTK 全错 ⇒ Msg3 的 MIC 必校验失败；
+ *   · `g_s.txseq = 21`（Msg2 的 802.11 序列号从 21 开始）；
+ *   · `g_s.st = 2`（Msg1 还没到时状态就已经是"Msg2 已发"）；
+ *   · wpa2 回调表从未注册（`g_ic+0x1b8 == 0`），只在 RX 钩子里硬调入口，
+ *     `esp_wifi_auth_done_internal()` 也就无从生效。
+ *
+ * `.bss` 每次启动都由 C 运行时清零（link.ld: 只有 `.extheap` 是 NOLOAD），
+ * 于是"每次上电恰好初始化一次"，多次上电行为一致；同一次上电内重复调用
+ * 仍由魔数挡住（不会把进行中的握手状态清掉）。
+ * `.bss` 余量：`_bss_end=0x3fcdb762`、断言上限 `_stack_top-0x1000=0x3fcdc000`
+ * ⇒ 还有 ~2.2KB，4 字节开销可忽略。 */
 #define W2_INIT_MAGIC 0x57443249u       /* 'W','D','2','I' */
-__attribute__((section(".extheap"), aligned(4)))
-static u32 s_w2_inited;
+static u32 s_w2_inited;                 /* ★ .bss（每次启动清零），不是 .extheap */
 
 /* handoff 之前调用：清状态 + 注册 wpa2 回调表（幂等） */
 __attribute__((section(".flash.text"), noinline))
