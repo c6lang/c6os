@@ -386,10 +386,12 @@ Tier 3 是目标，但低 tier 必须始终可构建、可回归。
 
 > **修订（平台无关化，M21）**：上表说明的是"这个 port 能不能当宿主"，**不足以**说明
 > "能不能跑某个 ABI"——本文 §3/§8 里的地址空间布局、`LX_SYS_*` 号、`stat`/`sigframe`
-> 布局都是 `x86_64-linux` 这**一个后端**的实例。现已把 `linux/` 拆成 ABI 无关核心
-> `lx/` 与每架构一份的 `abi/<abi>/`，门禁也从一维（caps）变二维（caps + ABI 架构）。
-> 详见 [linux-abi-portable.md](linux-abi-portable.md) §1/§4 与
-> [maixcam-bringup.md](maixcam-bringup.md)（第一个新后端是 `rv64-linux`）。
+> 布局都是 `x86_64-linux` 这**一个后端**的实例。**目标（尚未施工）**是把 `linux/`
+> 拆成 ABI 无关核心 `lx/` 与每架构一份的 `abi/<abi>/`，门禁也从一维（caps）变二维
+> （caps + ABI 架构）。设计与步骤见 [linux-abi-portable.md](linux-abi-portable.md)
+> §1/§4 和 [linux-abi-osal-design.md](linux-abi-osal-design.md)；计划中的第一个新后端
+> 是 `rv64-linux`（[maixcam-bringup.md](maixcam-bringup.md)）。当前 `lx/` 尚不存在
+> （`git log --all -- 'lx/*'` 为空），不要按"已拆分"估算工期。
 
 ### 2.2 构建期门禁（两道）
 

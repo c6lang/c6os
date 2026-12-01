@@ -350,13 +350,16 @@ T 线（linux-abi-complete）决定"镜像里的程序能跑多远"，O 线决�
 
 设计见 `docs/linux-abi-portable.md`（分层与 `lx_abi` 契约）和
 `docs/maixcam-bringup.md`（SG2002/C906 启动链、特权模型、外设矩阵、V0–V9）。
+x64 与 wasm 两个 Linux ABI 的公共层（`lx/` + `osal_*` 服务面 + `abi/uapi`）
+见 `docs/linux-abi-osal-design.md`；其 P0 要求先修基线（`--emit-ctu`、
+`user` 对象表补 `ptrace.o`、带 wasm32 的 c6c）。
 一句话：把 `linux/` 拆成「ABI 无关语义核心 `lx/`」+「每架构一份 `abi/<abi>/`」，
 先以 x86 零变化落地，再新增 `abi/rv64-linux` + `port/rv64virt`（qemu 门禁），
 最后上 MaixCam 大核裸机。在 RV64 大核上跑 x86-64 机器码不存在（不做解释器）。
 
 | 任务 | 细节 | 验收 |
 |---|---|---|
-| A1 平台无关化 | `lx/` + `abi/x86_64-linux/`；帧对核心不透明；syscall 号表化；`stat`/`sigframe`/`auxv`/布局常量外移；`port_user_enter/return` 归 port | `check-linuxabi-l1..l8` + `-m13` + `check-alpine` 输出与改动前逐字一致；`make check-all` 绿；`C6OS_ABI=none` 时 `make s3` 体积不变 |
+| A1 平台无关化 | `lx/` + `abi/x86_64-linux/`；帧对核心不透明；syscall 号表化；`stat`/`sigframe`/`auxv`/布局常量外移；`port_user_enter/return` 归 port | `make check-linuxabi`（L1）+ `check-linuxabi-l2..l8` + `-m13` + `check-alpine` 输出与改动前逐字一致；`make check-all` 绿；`C6OS_ABI=none` 时 `make s3` 体积不变 |
 | A2/A3 rv64 后端 | `port/rv64virt`（qemu `-M virt`）+ `abi/rv64-linux`（Sv39、`ecall`、asm-generic `stat`、riscv `sigframe`、`tp` TLS、FP 扩展区） | `check-abi-rv64-l2..l8` 逐条 PASS（静态/动态/信号/线程/抢占） |
 | A4 FP 上下文 | `copy_ext` + `mstatus.FS`；新增 `tests/linux/fpthr.c` | 浮点密集 4 线程 + 信号嵌套计数正确 |
 | A5 门禁二维化 | `C6OS_ABI`、`C6OS_PORT_ARCH`、`tools/chk-abi.sh`、`make check-layering`（`lx/` 禁 x86 寄存器名） | 负测试：x86 ABI + rv64 port → 解析期 error |
