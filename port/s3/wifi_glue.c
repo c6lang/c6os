@@ -11962,8 +11962,10 @@ void s3_scan_iter(u32 i)
      * 直接在本函数（flash）里调它。 */
     {
         extern void wdevProcessRxSucDataAll(void);
+        extern void s3_rx_hdr_fix(void);
         extern volatile u32 g_s3_diag[];
         g_s3_diag[29] = g_s3_diag[29] + 1u;
+        s3_rx_hdr_fix();          /* §3263 同一条 RX 路径也要归一化 */
         wdevProcessRxSucDataAll();
     }
 #endif
@@ -13291,6 +13293,223 @@ int s3_pp17_dispatch(void)
     return 0;
 }
 
+/* §3263 ★★★★★ **RX 头归一化 + 帧首定位：消掉"负长度 memcpy"的 TRAP。**
+ *
+ * 反汇编 `wDev_IndicateFrame`(40386844) 的拷贝长度：
+ *     a12 = ((ctrl>>12)&0xFFF) - 44 - csi_len
+ *     memcpy(esf + 44, rxbuf + csi_len + 44, a12)
+ * `csi_len` 来自 ROM `wdev_csi_len_align`(0x40040f14)：
+ *     a8 = *(u32*)(rxbuf+28); csi = (((a8>>8)&0x3FF) + 3) & ~3
+ * 本端口实测该字段是**逐帧变化的残值**（231/489/996，与帧长无关），
+ * 而描述符长度只有几百 ⇒ a12 变负，成 4GB 级复制，读穿 DRAM 到
+ * 0x40000000（cause=0x03 LoadStoreError、vaddr=0x40000000）。
+ *
+ * 修法（DMA 完成之后、`wdevProcessRxSucDataAll` 之前，逐 suc_eof 描述符）：
+ * 用 §3265 的 mgmt 帧签名在候选偏移 {48+csi, 60, 48} 里挑真实帧首，
+ * 需要时把 `+28` 的 bits8..17 改成 12（帧首 48+12=60）或 0（帧首 48）。
+ * 不动 `+44` 的长度字 —— 它是库要拷进 esf 的 rx 长度。
+ * 实测：目标 AP 的帧在 60、扫描到的其它 AP beacon 在 48，同轮并存。 */
+static u32 s3_rxn_n = 0u;
+
+/* §3265 **mgmt 帧签名判定（帧首定位的唯一可信判据）。**
+ * 接受 beacon(8)/probe-resp(5)/auth(11)/assoc 系(0..4)。判据：
+ *   · FC 低字节 protocol=0、type=0；第二字节 DS/protected/order 位为 0
+ *     （byte1 允许 retry=0x08 / pwr=0x10 等，实测 probe-resp 带 0x0850）；
+ *   · addr2（AP）单播非 0 且 addr2 == addr3（AP 自己发的 mgmt 帧）；
+ *   · beacon/probe-resp：+32 interval 非 0，+36 起的 IE 链刚好铺满整帧
+ *     （容许尾部 4 字节 FCS）；auth：固定 30 字节。
+ * 实测目标 AP 的帧在 buf+60、其它 AP 的帧在 buf+48，两种偏移同轮并存，
+ * 所以只能逐帧判。 */
+__attribute__((section(".flash.text"), noinline))
+static u32 s3_mgmt_at(u32 b, u32 off, u32 len)
+{
+    volatile u8 *p = (volatile u8 *)(void *)b;
+    u32 i, v, st, tot, ie0, zero = 0u;
+    if (off + 24u > len) { return 0u; }
+    v = p[off];
+    if ((v & 3u) != 0u || ((v >> 2) & 3u) != 0u) { return 0u; }
+    st = (v >> 4) & 0xFu;
+    if (!(st == 0u || st == 1u || st == 2u || st == 3u || st == 4u
+          || st == 5u || st == 8u || st == 11u)) { return 0u; }
+    v = p[off + 1u];
+    if ((v & 0x03u) != 0u || (v & 0xC0u) != 0u) { return 0u; }
+    for (i = 0u; i < 6u; i++) { zero = zero | (u32)p[off + 10u + i]; }
+    if (zero == 0u || (p[off + 10u] & 1u) != 0u) { return 0u; }
+    for (i = 0u; i < 6u; i++) {
+        if (p[off + 10u + i] != p[off + 16u + i]) { return 0u; }
+    }
+    if (st == 11u) { return (off + 30u <= len) ? 1u : 0u; }
+    if (st != 8u && st != 5u) { return 0u; }
+    if (p[off + 32u] == 0u && p[off + 33u] == 0u) { return 0u; }
+    ie0 = off + 36u;
+    tot = ie0;
+    while (tot + 2u <= len) {
+        u32 il = (u32)p[tot + 1u];
+        if (tot + 2u + il > len) {
+            return ((tot + 4u) >= len) ? 1u : 0u;   /* 容尾部 4B FCS */
+        }
+        tot = tot + 2u + il;
+        if (tot + 2u > len) { break; }
+    }
+    return (tot + 4u >= len) ? 1u : 0u;
+}
+
+__attribute__((section(".flash.text"), noinline))
+void s3_rx_hdr_fix(void)
+{
+    extern unsigned char *wDevCtrl_ptr;
+    u32 wd = (u32)wDevCtrl_ptr;
+    u32 head, k;
+    if (wd < 0x3f000000u || wd >= 0x40000000u) { return; }
+    head = *(volatile u32 *)(void *)wd;
+    if (!s3_dramp(head)) { return; }
+    for (k = 0u; k < 32u; k++) {
+        volatile u32 *d = (volatile u32 *)(void *)head;
+        u32 c = d[0], buf = d[1], nx = d[2];
+        if ((c & (1u << 30)) != 0u && s3_dramp(buf)) {
+            u32 len = (c >> 12) & 0xFFFu;
+            volatile u32 *h = (volatile u32 *)(void *)buf;
+            u32 w28 = h[7];
+            u32 csi = (w28 >> 8) & 0x3FFu;
+            u32 csi_a = (csi + 3u) & ~3u;      /* wdev_csi_len_align */
+            u32 tgt = csi;
+            /* ★★★★★ **帧首必须逐帧定位。**
+             * 实测同一轮里两种偏移并存：
+             *   · 目标 AP 的帧（beacon/probe-resp）在 buf+60，此时 `+28` 的
+             *     CSI 残值是 231/489/996 等（与帧长无关，库算 48+csi 必然
+             *     错位，还会出现负长度 memcpy → TRAP vaddr=0x40000000）；
+             *   · 扫描到的其它 AP 的 beacon 在 buf+48，`+28` = 0，库原本就对。
+             * 顺序：先信库自己的偏移（48+csi，csi 合法时不动），再试
+             * 60（csi=12）、48（csi=0）；都不像 mgmt 帧时保留原值，
+             * 越界则归 0，保证 (len-44-csi) 非负。 */
+            if (len >= 60u && len <= 1600u) {
+                if (csi_a <= 1020u && (48u + csi_a + 24u) <= len
+                    && s3_mgmt_at(buf, 48u + csi_a, len) != 0u) {
+                    tgt = csi;                  /* 库原生偏移有效 */
+                } else if (s3_mgmt_at(buf, 60u, len) != 0u) {
+                    tgt = 12u;
+                } else if (s3_mgmt_at(buf, 48u, len) != 0u) {
+                    tgt = 0u;
+                } else if (csi > (len - 48u)) {
+                    tgt = 0u;
+                }
+            } else if (len < 44u) {
+                /* 极短描述符兜底：长度抬到 60，避免 (len-44-csi) 变负。 */
+                d[0] = (c & ~0x00FFF000u) | (60u << 12);
+            }
+            if (tgt != csi && tgt != 0xFFFFFFFFu) {
+                h[7] = (w28 & ~0x0003FF00u) | (tgt << 8);
+                s3_rxn_n = s3_rxn_n + 1u;
+            }
+        }
+        if (nx == head || !s3_dramp(nx)) { break; }
+        head = nx;
+    }
+}
+
+/* §3264 **RX 帧首定位取证**（首个完成描述符，最多打 3 次）：
+ *   [rxh] 描述符/ctrl/缓冲/长度 + rxinfo 的 w0/w1/w7/w11
+ *   [b00..b60] 缓冲前 128 字节（帧首判据：FC + 地址）
+ *   [fcx] +44/+48/+52/+56/+60 处的候选 FC
+ *   [hit] 目标 BSSID(dc:d8:7c:5a:7a:46)/广播/beacon/probe-resp/auth FC 的偏移
+ *   [frm..] 命中点前 16 字节起的 48 字节（= 候选 802.11 头） */
+__attribute__((section(".flash.text"), noinline))
+static int s3_rx_hdr_dump(void)
+{
+    extern unsigned char *wDevCtrl_ptr;
+    extern int s3_ets_printf(const char *, ...);
+    u32 wd = (u32)wDevCtrl_ptr, head, k, c = 0u, b = 0u, len = 0u, i;
+    volatile u8 *p;
+    if (wd < 0x3f000000u || wd >= 0x40000000u) { return 0; }
+    head = *(volatile u32 *)(void *)wd;
+    if (!s3_dramp(head)) { return 0; }
+    for (k = 0u; k < 32u; k++) {
+        volatile u32 *d = (volatile u32 *)(void *)head;
+        u32 nx = d[2];
+        c = d[0]; b = d[1];
+        if ((c & (1u << 30)) != 0u && s3_dramp(b)) { break; }
+        if (nx == *(volatile u32 *)(void *)wd || !s3_dramp(nx)) { return 0; }
+        head = nx;
+    }
+    if (k >= 32u) { return 0; }
+    len = (c >> 12) & 0xFFFu;
+    if (len > 1600u) { len = 1600u; }
+    {
+        /* ★ 先把 128 字节抄进本地快照再打印：描述符随时可能被 ISR 里的
+         * `s3_rx_rearm` 重新装备，DMA 一旦开始写下一帧就会把 +44/+28
+         * 覆盖掉（上一轮 [rxh] 的 w11 与 [b20] 行不一致就是这么来的）。 */
+        static u32 sn[32];
+        u32 q;
+        for (q = 0u; q < 32u; q++) {
+            sn[q] = ((volatile u32 *)(void *)b)[q];
+        }
+        p = (volatile u8 *)(void *)sn;
+        s3_ets_printf("[rxh] d=%x c=%08x b=%x L=%u w0=%08x w1=%08x "
+                      "w7=%08x w11=%08x nrm=%u\n",
+                      head, c, b, len, sn[0], sn[1], sn[7], sn[11],
+                      (u32)s3_rxn_n);
+    }
+    for (i = 0u; i < 128u; i += 32u) {
+        s3_ets_printf("[b%02x] %02x %02x %02x %02x %02x %02x %02x %02x "
+                      "%02x %02x %02x %02x %02x %02x %02x %02x "
+                      "%02x %02x %02x %02x %02x %02x %02x %02x "
+                      "%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                      i, p[i+0],p[i+1],p[i+2],p[i+3],p[i+4],p[i+5],
+                      p[i+6],p[i+7],p[i+8],p[i+9],p[i+10],p[i+11],
+                      p[i+12],p[i+13],p[i+14],p[i+15],p[i+16],p[i+17],
+                      p[i+18],p[i+19],p[i+20],p[i+21],p[i+22],p[i+23],
+                      p[i+24],p[i+25],p[i+26],p[i+27],p[i+28],p[i+29],
+                      p[i+30],p[i+31]);
+    }
+    s3_ets_printf("[fcx] 44=%04x 48=%04x 52=%04x 56=%04x 60=%04x\n",
+                  (u32)*(volatile u16 *)(void *)(p + 44u),
+                  (u32)*(volatile u16 *)(void *)(p + 48u),
+                  (u32)*(volatile u16 *)(void *)(p + 52u),
+                  (u32)*(volatile u16 *)(void *)(p + 56u),
+                  (u32)*(volatile u16 *)(void *)(p + 60u));
+    {
+        u32 o, m1 = 0xFFFFFFFFu, m2 = 0xFFFFFFFFu;
+        u32 f1 = 0xFFFFFFFFu, f2 = 0xFFFFFFFFu, fc1 = 0u, fc2 = 0u;
+        u32 end = (len < 128u) ? len : 128u;   /* 快照只有 128 字节 */
+        for (o = 0u; o + 2u <= end; o++) {
+            u8 v0 = p[o], v1 = p[o + 1u];
+            if (v1 == 0u && (v0 == 0x80u || v0 == 0x50u || v0 == 0xb0u)) {
+                if (f1 == 0xFFFFFFFFu) { f1 = o; fc1 = (u32)v0; }
+                else if (f2 == 0xFFFFFFFFu) { f2 = o; fc2 = (u32)v0; }
+            }
+            if (o + 6u <= end) {
+                if (m1 == 0xFFFFFFFFu && v0 == 0xdcu
+                    && p[o+1u] == 0xd8u && p[o+2u] == 0x7cu
+                    && p[o+3u] == 0x5au && p[o+4u] == 0x7au
+                    && p[o+5u] == 0x46u) { m1 = o; }
+                if (m2 == 0xFFFFFFFFu && v0 == 0xffu
+                    && p[o+1u] == 0xffu && p[o+2u] == 0xffu
+                    && p[o+3u] == 0xffu && p[o+4u] == 0xffu
+                    && p[o+5u] == 0xffu) { m2 = o; }
+            }
+        }
+        s3_ets_printf("[hit] mg1=%02x@%x mg2=%02x@%x bssid@%x bcast@%x\n",
+                      fc1, f1, fc2, f2, m1, m2);
+        {
+            u32 h0 = (m1 != 0xFFFFFFFFu) ? m1
+                   : ((f1 != 0xFFFFFFFFu) ? f1 : 0xFFFFFFFFu);
+            if (h0 != 0xFFFFFFFFu) {
+                u32 s0 = (h0 >= 16u) ? (h0 - 16u) : 0u;
+                u32 q;
+                for (q = s0; q + 16u <= end && q < s0 + 48u; q += 16u) {
+                    s3_ets_printf("[frm%02x] %02x %02x %02x %02x %02x %02x "
+                                  "%02x %02x %02x %02x %02x %02x %02x %02x "
+                                  "%02x %02x\n",
+                                  q, p[q],p[q+1],p[q+2],p[q+3],p[q+4],p[q+5],
+                                  p[q+6],p[q+7],p[q+8],p[q+9],p[q+10],p[q+11],
+                                  p[q+12],p[q+13],p[q+14],p[q+15]);
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 __attribute__((section(".flash.text")))
 int s3_pp25_dispatch(void)
 {
@@ -13300,37 +13519,14 @@ int s3_pp25_dispatch(void)
         return -2;
     }
     s_pp25_busy = 1u;
-    /* §3262 一次性抓"首个完成描述符的真实 rxinfo 头"——必须放在 worker 之前，
-     * 否则库的 wDev_DiscardFrame 会先把它重新装备掉。字段与 §3260 的格式表
-     * 一一对应：h0=+0 flags、h1=+4 长度/聚合、h7=+28 CSI 长度、h11=+44 整帧
-     * 长度、b47=+47 类型字节；f44/f48/f52 用来判定 802.11 帧首到底在哪个偏移
-     * （+44 还是 +48）。 */
+    /* §3263 先把 DMA 写进 rxinfo 的 CSI 长度归一化（否则
+     * `wDev_IndicateFrame` 的负长度 memcpy 会读穿到 0x40000000），
+     * 再抓首个完成描述符的帧首判据（§3264）。两步都必须放在 worker
+     * 之前：库的 `wDev_DiscardFrame` 会把描述符重新装备掉。 */
     {
-        extern unsigned char *wDevCtrl_ptr;
         static u32 s_hd;
-        if (s_hd < 2u) {
-            u32 wd = (u32)wDevCtrl_ptr;
-            u32 dd = (wd >= 0x3f000000u && wd < 0x40000000u)
-                   ? *(volatile u32 *)(void *)wd : 0u;
-            if (dd >= 0x3fc80000u && dd < 0x3fd00000u) {
-                volatile u32 *d = (volatile u32 *)(void *)dd;
-                u32 c = d[0], b = d[1];
-                if ((c & (1u << 30)) != 0u && b >= 0x3fc80000u && b < 0x3fd00000u) {
-                    volatile u32 *h = (volatile u32 *)(void *)b;
-                    extern int s3_ets_printf(const char *, ...);
-                    s_hd = s_hd + 1u;
-                    s3_ets_printf("[hdr] d=%x c=%08x b=%x h0=%08x h1=%08x "
-                                  "h7=%08x h11=%08x b47=%02x f44=%04x f48=%04x "
-                                  "f52=%04x\n",
-                                  dd, c, b, (u32)h[0], (u32)h[1], (u32)h[7],
-                                  (u32)h[11],
-                                  (u32)*(volatile u8 *)(void *)(b + 47u),
-                                  (u32)*(volatile u16 *)(void *)(b + 44u),
-                                  (u32)*(volatile u16 *)(void *)(b + 48u),
-                                  (u32)*(volatile u16 *)(void *)(b + 52u));
-                }
-            }
-        }
+        if (s_hd < 3u) { s_hd = s_hd + (u32)s3_rx_hdr_dump(); }
+        s3_rx_hdr_fix();
     }
     wdevProcessRxSucDataAll();
     s_pp25_busy = 0u;
