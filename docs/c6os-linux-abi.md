@@ -288,20 +288,68 @@ x64 语义，不是 wasm32 asm-generic 语义。
 | 11 | munmap | addr,length | 0 / -errno |  |
 | 59 | execve | path,argv,envp | 不返回 / -errno | 从 VFS 加载 wasm32 模块；不能执行 ELF |
 | 9 | mmap | addr,length,prot,flags,fd,offset | 地址 / -errno | 仅 PROT_READ|PROT_WRITE、MAP_PRIVATE|MAP_ANONYMOUS、offset=0 |
-| 10 | mprotect | addr,length,prot | 0 / -errno | wasm 无页保护；仅范围记账 |
 | 158 | arch_prctl | code,addr | 0 / -errno | ARCH_SET_FS/ARCH_GET_FS 等；x64 TLS 入口 |
 | 302 | prlimit64 | pid,resource,new_limit,old_limit | 0 / -errno | rlimit 16 字节 |
 | 318 | getrandom | buf,buflen,flags | 字节数 / -errno |  |
 | 439 | faccessat2 | dirfd,path,mode,flags | 0 / -errno |  |
 
-### 4.1 明确未收录
+### 4.1 未收录不等于永远不收录
 
-`listen`/`accept`/`accept4`、`clone`/`fork`/`vfork`、`statx`、`futex`、
-`epoll_*`、`eventfd`/`timerfd`/`signalfd`/`inotify_*`、`io_uring_*`、
-`bpf`/`perf_event_open`/`userfaultfd`、`mq_*`/`shm*`/`msg*`/`sem*`、
-`pthread` 创建、`dlopen`、`mmap` 文件映射/`MAP_FIXED`、`mprotect` 真实
-页保护、`sendmsg`/`recvmsg` 的 ancillary data、`umask`、`statfs`/`fstatfs`、
-`mount`/`umount2`。它们返回 `-ENOSYS`（或 Linux 对应的不支持错误），不伪造。
+v0 的边界只包含**现在能按 Linux 语义诚实实现**的调用。没有列出的调用
+返回 `-ENOSYS`，而不是返回一个“看起来成功”的假结果。未收录分三类：
+
+#### A. 可以后续补，属于工作量/优先级
+
+`statx`（256 字节结构、mask 语义）、`statfs`/`fstatfs`（合成文件系统
+统计）、`umask`（需要 VFS 真正记录进程 umask）、`poll`/`pselect6`/
+`nanosleep`/`clock_nanosleep`、`epoll_create1`/`epoll_ctl`/`epoll_pwait`、
+`eventfd2`、`timerfd_create`/`settime`/`gettime`、`signalfd4`、
+`inotify_init1`/`add_watch`/`rm_watch`（需要 VFS 事件源）、
+`recvmmsg`/`sendmmsg`、`accept4`（前提是 relay 增加入站监听）、
+部分 `sendmsg`/`recvmsg` 控制消息（不含跨进程 fd 传递）。
+
+这些不是 ABI 不允许，而是 v0 还没实现；补的时候必须按 x64 号/结构做，
+不能用近似语义。
+
+#### B. 需要 x64lang 软件 MMU / 线程运行时，但不是“纯 wasm 做不到”
+
+x64lang 的每个客户机访存都经过 `@x64_addr(addr,width)`，这已经是软件 MMU
+的入口。Chrome 的新能力（WebAssembly threads/shared memory/Atomics、JSPI
+`WebAssembly.Suspending`/`WebAssembly.promising`、multi-memory）让下面这些
+从“不可能”变成“可实现但要扩展运行时”：
+
+- **文件 `mmap`/`MAP_FIXED`/`mprotect`**：在 `@x64_addr` 里维护页表/权限/
+  COW；文件页从 VFS 读入；`mprotect` 改页表项，越权访问由软件 MMU 报
+  `EFAULT`/`SIGSEGV` 路径。这是软件保护，不是 wasm 硬件页保护，但语义可以
+  按 Linux 实现。
+- **pthread/futex**：WebAssembly threads + shared memory + Atomics 可以支撑
+  真正的共享地址空间、每线程栈/ TLS 和 `futex` 等待/唤醒；需要 COOP/COEP
+  和浏览器 feature gate。
+- **JSPI 的边界**：`WebAssembly.Suspending` 包装的 import 返回 Promise 时，
+  整个 wasm 栈可以挂起，`WebAssembly.promising` 包装的导出返回 Promise；
+  这适合软件 MMU 缺页（VFS 读文件）、阻塞 I/O、futex 等待。但 JSPI 只提供
+  **挂起/恢复**，不提供**复制 continuation**，因此不能直接克隆一个栈。
+- **fork/clone**：软件 MMU 可以做页表 COW；但 fork 还要复制**执行栈和
+  寄存器上下文**。JSPI 能把 fork 停在 syscall 边界，却不能把同一个挂起栈
+  变成两个独立栈。可行路径是 checkpoint/replay（在明确可重放的
+  checkpoint 保存内存+寄存器，子进程从 checkpoint 重建），或运行时自己
+  保存/恢复栈快照。能做，但比 MMU 难，不能假装任意 `fork()` 都透明。
+- **listen/accept**：不是 MMU 问题；需要 relay 增加入站监听和连接转发。
+- **ancillary data**：部分可做（凭证/时间戳），跨进程 `SCM_RIGHTS` 需要
+  真正的 fd 表和进程模型。
+
+这些能力属于 **x64lang 运行时 vNext**，不是当前 c6os-linux-abi v0 的已实现
+子集；但不再把它们写成“架构上不可能”。
+
+#### C. 多进程 IPC 语义缺失
+
+`mq_*`、`shm*`、`msg*`、`sem*` 依赖跨进程共享内核对象。当前单进程模型
+最多能做进程内模拟，但那样不是 Linux 语义；所以 v0 不收录，等进程模型
+确定后再按真实语义补。
+
+**原则**：收录一个调用就要能承担它的语义；不能承担的返回 `-ENOSYS`。
+如果某个 Linux 应用依赖 B/C 类能力，它不是“源码改几行”的问题，而是
+c6os 运行时还缺少对应模型。
 
 ## 5. 参数与返回的补充规则
 
@@ -311,7 +359,8 @@ x64 语义，不是 wasm32 asm-generic 语义。
 - `socket` 是客户端子集：`AF_INET`（客户端/回环）和 `AF_UNIX`；没有
   `listen/accept`。`sendmsg/recvmsg` 不处理控制消息。
 - `mmap` 只接受 `PROT_READ|PROT_WRITE`、`MAP_PRIVATE|MAP_ANONYMOUS`、
-  `offset=0`；其他模式 `-EINVAL`。`mprotect` 只做范围记账。
+  `offset=0`；其他模式 `-EINVAL`。`mprotect` 不在子集内：wasm 没有页保护，
+  返回成功会是假保护。
 - `execve` 只加载 VFS 内的 wasm32 模块；不能执行 ELF/x86_64。
 - `rt_sigaction` 的 `act` 是 x64 的 `struct sigaction`；内核 `sigsetsize=8`，
   用户态 128 字节 sigset 由 libc 转换。

@@ -36,6 +36,37 @@ x64lang 当前是“小二进制”设计，uya-agent 的静态 x64 二进制超
 动态容量，并扩展 syscall 桥。若指令覆盖出现硬错误，必须记录具体地址/字节，
 不能跳过或伪造。
 
+
+## 软件 MMU / 线程 / fork 的可行性
+
+x64lang 的提升代码**所有客户机访存**都经过 `@x64_addr(addr,width)`（见
+`src/x64/lift.c6` 的 “guest memory accesses must go through @x64_addr” 测试），
+因此软件 MMU 不是空想：
+
+- 在 `@x64_addr` 内维护 per-process 页表：虚拟页 → 线性内存页/文件页；
+  权限位、present、COW、guard page 都在这里判定；越权转成 Linux 的
+  `EFAULT`/`SIGSEGV` 路径。
+- 文件 `mmap`/`MAP_FIXED`：页表项指向 VFS 页，缺页时由运行时从 VFS 读入；
+  `mprotect` 改 PTE；`munmap` 撤销映射。wasm 本身没有硬件页保护，但
+  **所有访存都经过软件检查**，语义可兑现。
+- pthread/futex：WebAssembly threads + shared memory + Atomics 提供真正的
+  共享地址空间；`futex` 用 `Atomics.wait/notify`；每线程独立栈/TLS。
+  需要 COOP/COEP、浏览器 feature gate 和 wasm 线程构建。
+- **JSPI**：`WebAssembly.Suspending` 包装的 JS import 返回 Promise 时，wasm
+  栈整体挂起；`WebAssembly.promising` 包装的导出返回 Promise。它适合软件
+  MMU 缺页（VFS 读页）、阻塞 I/O、futex 等待。**JSPI 只挂起/恢复，不复制
+  continuation**，所以不能直接克隆栈。
+- fork/clone：软件 MMU 可复制页表并做 COW；但还要复制执行栈/寄存器上下文。
+  “中断 wasm”本身不等于可克隆 continuation。可行路径是：
+  1. checkpoint/replay：在明确的 syscall 边界保存内存+寄存器，子进程从
+     checkpoint 重建；
+  2. 或 x64lang 运行时自己保存/恢复栈快照。
+  JSPI 可以辅助停在边界，但 clone 两份栈仍需上面的机制。这比 MMU 难，
+  且必须逐点验证；不能假装任意 `fork()` 都透明。
+- `mprotect`/文件映射因此不再是“宿主无法实现”，而是 **x64lang 软件 MMU
+  的待实现能力**；c6os 宿主仍只看到规范 ABI。
+
+
 ## 方案
 
 ### 1. x64lang 容量
