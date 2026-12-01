@@ -126,6 +126,9 @@ void *__wrap_sta_recv_mgmt(void *a, void *b, void *c, void *d, void *e, void *f)
 volatile unsigned int g_s3_mgmt_diag[4] = { 0u, 0u, 0u, 0u };
 volatile unsigned int g_s3_auth_frm[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
 
+/* §3310 AUTH 发送后的信道门/延迟队列取证要用串口（本文件后面也用到）。 */
+extern int s3_ets_printf(const char *fmt, ...);
+
 extern void *__real_ieee80211_send_mgmt(void *buf, int subtype, int extra);
 void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
 {
@@ -196,6 +199,24 @@ void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
     {
         void *ret = __real_ieee80211_send_mgmt(buf, subtype, extra);
         g_lwip_stage[4] = (g_lwip_stage[4] & 0xffff0000u) | ((unsigned int)(unsigned long)ret & 0xffffu);   /* 低16=send_mgmt 返回；高16=sta_recv_mgmt 计数 */
+        if (subtype == 176 || subtype == 0xb0) {
+            /* §3310 **AUTH 是否真的进到 ic_tx_pkt。**
+             * `g_s3_diag[5]` 在 `__wrap_ic_tx_pkt` 里自增；这里打出发送
+             * 前后的差，就能把"send_mgmt 返回 0"和"帧真的交给 MAC"区分开。
+             * 同时读 `ic+0x1a4`（信道门为假时 AUTH 会被挂在这里的延迟队列），
+             * h=0 表示根本没有入队、帧已经走了 ic_tx_pkt。
+             * 只打前 4 次，避免深上下文里刷串口影响时序。 */
+            extern unsigned char g_ic[];
+            extern volatile unsigned int g_s3_diag[];
+            static unsigned int s_atx_n = 0u;
+            if (s_atx_n < 4u) {
+                unsigned int hd = *(volatile unsigned int *)(void *)
+                                  ((unsigned int)g_ic + 0x1a4u);
+                s_atx_n++;
+                s3_ets_printf("[atx] r=%d tx=%u h=%x\n",
+                              (int)(unsigned long)ret, g_s3_diag[5], hd);
+            }
+        }
         return ret;
     }
 }
