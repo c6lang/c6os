@@ -45,12 +45,12 @@ Guest 的 std fd 不是内核 PTY：`TCSETS` 返回 `ENOTTY`，所以 ash 不会
 
 ## 命令边界
 
-镜像有 **43** 个 BusyBox applet（`/bin/<name> -> busybox`）：
+镜像有 **46** 个 BusyBox applet（`/bin/<name> -> busybox`）：
 
 ```
 ash awk cat clear cut date df dmesg du echo env false find free grep gzip head
-kill less ls mkdir mount printf ps pwd rm sed sh sleep sort stat tail tar top
-touch tr true uname uptime vi wc which xargs
+kill less ls mkdir mount nc nslookup printf ps pwd rm sed sh sleep sort stat tail
+tar top touch tr true uname uptime vi wc wget which xargs
 ```
 
 `apk` **不是** BusyBox applet，而是镜像里独立的静态 wasm 二进制
@@ -74,17 +74,38 @@ apk del hello
 ```
 
 `hello` 的 payload 是 `/usr/bin/hello`（wasm，不是 ELF），输出
-`hello from wasm apk`。**官方 Alpine x86_64 包不可用**：这里没有网络/TLS，
-没有签名链（本地仓库用 `--allow-untrusted`），而且 x86 ELF 不能在这个 wasm
-guest 里执行。`git`/`wget` 也不在镜像里。`busybox --list`（或
+`hello from wasm apk`。**官方 Alpine x86_64 包不可用**：架构不匹配、没有签名链
+（本地仓库用 `--allow-untrusted`），x86 ELF 不能在这个 wasm guest 里执行；
+`apk` 也只读本地 `/repo/wasm`。`git` 不在镜像里；`wget` 已内置（HTTP 与
+HTTPS，见下文“网络（仅客户端）”）。`busybox --list`（或
 `ls /bin; ls /usr/bin`）是 guest 自己的清单；页面不会把缺失命令伪装成可用。
+
+## 网络（仅客户端）
+
+页面里的 guest 有**真实客户端网络**，注入点是 `linux-host.mjs` 的
+`options.net`；浏览器侧由嵌套的 `net-worker.bundle.js` 实现：
+
+- TCP client 经 WebSocket relay 转发原始字节（relay 只看到 host/port/字节数，
+  不做 TLS 终止）；guest 没有 `listen/accept`，不能当服务端；
+- DNS：`/etc/resolv.conf` 指向 `127.0.0.1`，net-worker 拦截 UDP:53 并用 DoH
+  JSON 解析（`?doh=` 可覆盖或置空）；
+- relay 通过 `?relay=ws(s)://...` 或 localStorage 配置，不内置 token/secret；
+  没有 relay 时网络显式失败，不会静默挂起；
+- `wget -O- http://...` 是明文；`wget -O- https://...` 的 TLS 在 guest 内由
+  BusyBox 内部 TLS 完成，**不校验证书链**，会打印
+  `note: TLS certificate validation not implemented`，不是安全 HTTPS 客户端；
+- TLS 随机数来自 `/dev/urandom`：VFS 把 `/dev/urandom`、`/dev/random` 当真实
+  字符设备，每次读都取宿主新随机字节；`/dev/null` 读 EOF、写丢弃；
+- 只有可 fork 的 `sh-async.wasm` 能跑 HTTPS（TLS 子进程），单进程
+  `busybox.wasm` 不行；Node 宿主没有原生 TCP/DNS backend，`options.net` 只是
+  注入点。
 
 **它不是什么：**
 
 - 不是官方完整 Alpine，也不是“任意 `apk add` 官方包”的包管理器。它是
   **wasm 基础用户态 + apk-tools + 本地 wasm 仓库**的可验收子集。
-- 不是模拟器，没有远程 TTY/后端；`hostExec` 恒为关闭，guest 没有网络和
-  host 进程派生。
+- 不是模拟器，没有远程 TTY/后端；`hostExec` 恒为关闭，guest 只有客户端
+  socket（relay + DoH），没有 host 进程派生。
 - 不是旧的 uya-agent TUI。旧 TUI 仍在站点的 `agent.html`
   （页面源码 `web/index-tui.html`），两者互不影响。
 
@@ -95,9 +116,10 @@ guest 里执行。`git`/`wget` 也不在镜像里。`busybox --list`（或
 | `index.html` | TTY 页面（由生成的 `alpine.html` 原样复制） |
 | `alpine-page.js` | xterm + 页面侧行编辑/本地回显 + SAB 驱动，暴露 `window.__ALPINE` |
 | `alpine-worker.bundle.js` | Worker bundle：entry-worker + fs/process shims + 真实 `linux-host.mjs`/`vfs.mjs` |
+| `net-worker.bundle.js` | 嵌套 classic Worker：guest UDP:53 DoH + TCP-over-WebSocket relay，由 TTY Worker 以 `?v=<ASSET_VERSION>` 启动 |
 | `tty-layout.mjs` | 页面与 Worker 共用的 SAB 布局（64 B 控制字 + 8 KiB 输入环 + 256 KiB 输出环） |
 | `image.json` | 浏览器镜像清单：目录/普通文件/symlink、大小、sha256、apk/repo 元数据 |
-| `image/**` | 清单里的普通文件：`bin/busybox`、`usr/bin/apk`、`etc/apk/*`、`lib/apk/db/*`、`repo/wasm/wasm32/*`、`dev/null` 等；applet symlink 不落地，由清单描述 |
+| `image/**` | 清单里的普通文件：`bin/busybox`、`usr/bin/apk`、`etc/apk/*`、`lib/apk/db/*`、`repo/wasm/wasm32/*`、`dev/{null,random,urandom}` 等；applet symlink 不落地，由清单描述 |
 
 `vendor/xterm/` 与 `coi-serviceworker.js` **不在**本目录：它们由
 `tools/wasm-browser/build-pages.mjs` 从 `web/` 复制到站点根，Alpine 页面和旧
@@ -105,16 +127,16 @@ TUI 页面共用。
 
 当前镜像证据（与 `image.json` 一致）：
 
-- `image/bin/busybox`：1383863 B，
-  sha256 `306a1dc86755358baff5e61961e8a6590f4edd2a781ce67c3d65b6da65bdde95`
-- `image/usr/bin/apk`：391996 B，
-  sha256 `2899e135c6d65d7514867eeef80dd0f70e4cc1b7aef6eea290bb38de2a497d1c`
+- `image/bin/busybox`：1556160 B，
+  sha256 `10f989c291abe64fed10b6f2a23bed8340bb3b882acb01f12425909bbf7022c9`
+- `image/usr/bin/apk`：391404 B，
+  sha256 `88a7239783a0bea3186675739b81fe6440fbc8110ad9733119e5d45b3531e494`
   （`apk-tools 2.14.13-r0, compiled for wasm32.`）
 - `image/repo/wasm/wasm32/APKINDEX.tar.gz`：308 B，
   sha256 `c4223fdf4412f143b5304cdb3bc3e4478b14054bf0ff4fc9eb8435424fee8360`
 - `image/repo/wasm/wasm32/hello-1.0-r0.apk`：3794 B，
   sha256 `791eae1f02c1f185d6b5f3c0c61b1e24805267778da605080203dad80bd89b13`
-- `image.json`：43 个 BusyBox applet，`/bin/<applet> -> busybox` 由清单描述；
+- `image.json`：46 个 BusyBox applet，`/bin/<applet> -> busybox` 由清单描述；
   `/proc/self/exe` 由 live 进程 `execPath` 解析，不需要镜像 symlink。
 
 ## 本地复现
@@ -137,14 +159,20 @@ node tools/wasm-alpine-pages/browser/build.mjs
 node tools/wasm-alpine-pages/browser/install-web.mjs
 
 # 4) 真机（headless Chromium）验收：本地命令行回显 + 真实 guest 输出 +
-#    43 applet help + ls/cd/ps/top/free + 交互 top+q/Ctrl+C +
+#    46 applet help + ls/cd/ps/top/free + 交互 top+q/Ctrl+C +
 #    cat 被 Ctrl+C 真实终止/`$?=130`/ps 无残留 + 空提示符 Ctrl+C 不杀 shell +
 #    apk add/hello/info/del + EOF rc=0
 node tools/wasm-alpine-pages/browser/check-browser-tty.mjs
+
+# 5) 网络验收：nc + DoH + wget HTTP/HTTPS（全部本地 server）
+node tools/wasm-alpine-pages/browser/check-browser-net.mjs
+node tools/wasm-alpine-pages/browser/check-browser-wget.mjs
 ```
 
 `check-image.mjs` 末行是 `PASS: wasm-linux Alpine image`；
-`check-browser-tty.mjs` 末行是 `PASS: wasm-alpine 43-applet apk userland`。
+`check-browser-tty.mjs` 末行是 `PASS: wasm-alpine 46-applet apk userland`；
+`check-browser-wget.mjs` 末行是
+`PASS: wasm-alpine browser wget http+https`。
 脚本会打印完整终端屏幕尾部（包含自己输入的命令行、`[help]`、apk 生命周期）
 以及只含 guest 字节的 transcript 尾部。
 
@@ -152,7 +180,8 @@ node tools/wasm-alpine-pages/browser/check-browser-tty.mjs
 
 `make wasm-pages` / `node tools/wasm-browser/build-pages.mjs` 会把本目录装配到
 站点根：`index.html`、`alpine-page.js`、`alpine-worker.bundle.js`、
-`tty-layout.mjs`、`image.json`、`image/**`，同时保留 `agent.html`（旧 TUI）、
+`net-worker.bundle.js`、`tty-layout.mjs`、`image.json`、`image/**`，同时保留
+`agent.html`（旧 TUI）、
 `tui.js`/worker、`config.js`、`vendor/xterm`、`coi-serviceworker.js` 和
 `wasm/*.wasm`。
 
@@ -164,7 +193,8 @@ node tools/wasm-browser/check-pages-alpine.mjs --root web/dist
 # 末行：PASS: Alpine Pages layout
 ```
 
-它会校验页面/Worker/tty-layout 的 `ASSET_VERSION` 一致性、镜像里
+它会校验页面/Worker/tty-layout 的 `ASSET_VERSION` 一致性、嵌套
+`net-worker.bundle.js` 的存在/大小/版本引用、镜像里
 `image/bin/busybox`、`image/usr/bin/apk`、`/repo/wasm` 的文件大小/sha256、
 `etc/apk/arch=wasm32`，并通过本地 HTTP server 取这些路径均为 200。
 
@@ -178,7 +208,7 @@ Pages 对同名静态资源默认缓存 10 分钟。页面、`tty-layout.mjs` �
 bundle 必须**同版本**，否则新页面可能配到浏览器缓存的旧 Worker，出现“命令
 能输入但根目录为空 / 切换目录失败”这类假故障。
 
-- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号（当前 `8`）：
+- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号（当前 `10`）：
   `index.html` 用 `alpine-page.js?v=<版本>`，页面 import
   `tty-layout.mjs?v=<版本>`，Worker 用
   `alpine-worker.bundle.js?v=<版本>`；`check-pages-alpine.mjs` 会强制这三处
@@ -222,12 +252,16 @@ release），与 Alpine Linux 项目无隶属或背书关系。
 
 ## 边界
 
-- 镜像只有清单里的目录、43 个 BusyBox applet、`/usr/bin/apk` 和本地
-  `/repo/wasm`；没有官方 Alpine 包集、动态链接器或网络。`apk` 只能管理
-  wasm32 本地仓库中的包。
+- 镜像只有清单里的目录、46 个 BusyBox applet、`/usr/bin/apk` 和本地
+  `/repo/wasm`；没有官方 Alpine 包集或动态链接器。guest 的网络只是客户端
+  （relay + DoH），`apk` 只能管理 wasm32 本地仓库中的包。
 - 没有 PTY/job control，终端三个 std fd 由 `process.stdin/stdout/stderr.isTTY`
   + `TCGETS/TIOCGWINSZ` 模拟，`tcsetattr` 返回 `ENOTTY`（所以回显在页面侧）。
-- `dev/null` 在 memfs 里是零长普通文件（可读 EOF、可重定向），不是设备节点。
+- `/dev/null`、`/dev/urandom`、`/dev/random` 在镜像里只是占位文件；VFS 按
+  `DEVICE_NODES` 把它们当字符设备（EOF/丢弃、真实随机字节），不是 memfs 的
+  普通文件语义。
+- HTTPS 用 BusyBox 内部 TLS 且不校验证书；relay 能看到明文 HTTP 和 TLS 的
+  host/port/字节数，这不是匿名或抗审查通道。
 - 该预构建镜像的 ash `exit` builtin 会触发 Asyncify 跨 `longjmp` 的 guest
   trap；结束会话请关闭输入（EOF，验证为 `rc=0`）。页面会如实显示错误，不
   伪造成功。

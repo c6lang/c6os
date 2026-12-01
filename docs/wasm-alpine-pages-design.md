@@ -26,8 +26,8 @@
 
 ```text
 image/
-  bin/busybox             # 实际文件（BusyBox ash + 43 applet，Asyncify）
-  bin/sh -> busybox       # 相对符号链接；其余 42 个 applet 同样由清单描述
+  bin/busybox             # 实际文件（BusyBox ash + 46 applet，Asyncify）
+  bin/sh -> busybox       # 相对符号链接；其余 45 个 applet 同样由清单描述
   usr/bin/apk             # apk-tools 2.14.13-r0（wasm32）实际文件
   etc/apk/{arch,world,repositories}   # arch=wasm32；repositories=/repo/wasm
   lib/apk/db/{installed,triggers,lock,scripts.tar}  # 可写的空 DB
@@ -100,7 +100,7 @@ image/
 
 ```text
 PASS: wasm-linux Alpine image
-PASS: wasm-alpine 43-applet apk userland
+PASS: wasm-alpine 46-applet apk userland
 PASS: Alpine Pages layout
 PASS: live GitHub Pages Alpine TTY   # 部署后
 ```
@@ -245,3 +245,33 @@ PASS: live GitHub Pages Alpine TTY   # 部署后
 - 页面行为变更，`ASSET_VERSION` 从 `7` 升到 `8`；重新生成
   `web/alpine/**`。BusyBox 二进制和 43 applet 集合不变（Worker bundle 也未
   因本次页面改动而变化）。
+
+## 13. F3 落地：46 applet（含 wget）+ 嵌套 net worker（2026-12-01）
+
+> 第 7–12 节是当轮记录；当前状态以本节为准。
+
+- BusyBox applet 从 43 扩到 **46**，新增 `wget`（HTTP/HTTPS 客户端）。
+  `busybox --list` / `ls /bin` 都是 46 行，页面 help 的
+  `BusyBox applets in this image (46)` 由 `APPLETS.length` 生成；镜像只缺
+  `git`，help 的 `Not in this wasm image: git` 不再把 `wget` 说成缺失。
+- 浏览器网络拆成两个 Worker：TTY Worker（`alpine-worker.bundle.js`）启动嵌套
+  classic Worker `net-worker.bundle.js`，负责 guest 的 UDP:53 DoH（默认
+  Cloudflare DoH，可用 `?doh=` 覆盖）和 TCP-over-WebSocket relay（`?relay=`
+  或 localStorage）。页面把 `ASSET_VERSION` 传给 TTY Worker，后者用
+  `net-worker.bundle.js?v=<ASSET_VERSION>` 取同一版本，避免页面、TTY Worker
+  和 net worker 之间缓存错配。
+- `ASSET_VERSION` 从 `8` 升到 `10`。`build.mjs` 生成 `site/` 时同时产出
+  `alpine.html`、`alpine-page.js`、`alpine-worker.bundle.js`、
+  `net-worker.bundle.js`、`tty-layout.mjs`、`image.json` 和 `image/**`；
+  `build-info.json` 新增 `netWorkerBytes`/`netWorkerSha256`。
+- `install-web.mjs` 把 `net-worker.bundle.js` 与页面/bundle/tty-layout/
+  `image.json`/`image/**` 一起复制到 `web/alpine/`，并用 build-info 校验
+  bundle 和 net worker 的字节数与 sha256；页面源文件的
+  `tty-layout.mjs?v=10` import 必须与 `ASSET_VERSION` 一致。
+- `tools/wasm-browser/build-pages.mjs` 把 `net-worker.bundle.js` 加入
+  `ALPINE_FILES`/`TEXT_FILES`，`web/dist` 因此真正包含嵌套 net worker；
+  `check-pages-alpine.mjs` 校验它存在、非空、URL 带版本，并通过 HTTP 200。
+- 验收：`install-web.mjs` 末行 `web-alpine-assets-updated`；
+  `check-pages-alpine.mjs --root web/alpine` 与 `--root web/dist` 均为
+  `PASS: Alpine Pages layout`（v10、46 applet、net worker sha256
+  `e4f724…`）。本轮不跑浏览器/线上验收。

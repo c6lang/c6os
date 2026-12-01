@@ -115,7 +115,11 @@ APPLETS=(
   # EOPNOTSUPP for listen/accept) and nslookup with BusyBox's own resolver, so
   # the query path is sendto/read over the guest's UDP:53 socket rather than
   # musl's recvmsg-based resolver.
-  nc nslookup
+  # wget is the real HTTP/HTTPS client: connect() goes through the host's
+  # socket bridge (host-side relay in the browser, Node sockets natively), so
+  # the guest never needs a direct network.  HTTPS uses BusyBox's internal TLS
+  # (see FEATURES below); there is no host TLS helper and no CA verification.
+  nc nslookup wget
 )
 
 # FEATURE_* symbols the applets above need at runtime.  Each depends on the
@@ -142,6 +146,29 @@ FEATURES=(
   # of libc's res_msend, which needs recvmsg and the host's virtual DNS only
   # answers on the simple datagram path.
   CONFIG_FEATURE_NSLOOKUP_BIG
+
+  # wget's `--help` (and every other applet's) prints nothing without
+  # SHOW_USAGE: allnoconfig leaves it off, so `--help` would be a silent exit 0.
+  CONFIG_SHOW_USAGE
+
+  # wget with BusyBox's internal TLS (no OpenSSL, no host helper).  TLS is a
+  # hidden symbol that FEATURE_WGET_HTTPS selects, but list it explicitly so
+  # the REQUIRED check proves the TLS code was really configured.
+  # Security boundary: internal TLS encrypts with the peer-supplied key but
+  # does NOT verify the certificate chain; wget says so on stderr
+  # ("note: TLS certificate validation not implemented").
+  # This is an MMU build (CONFIG_NOMMU stays off), so wget forks the TLS I/O
+  # child in-process (xfork in networking/wget.c) and only uses the ssl_client
+  # applet on NOMMU.  No CONFIG_SSL_CLIENT is needed here, and HTTPS only works
+  # from the forkable sh-async.wasm, not from the single-process busybox.wasm.
+  CONFIG_FEATURE_WGET_HTTPS
+  CONFIG_TLS
+  # Long options need the global getopt32long() parser enabled.
+  CONFIG_LONG_OPTS
+  CONFIG_FEATURE_WGET_LONG_OPTIONS
+  CONFIG_FEATURE_WGET_TIMEOUT
+  CONFIG_FEATURE_WGET_AUTHENTICATION
+  CONFIG_FEATURE_WGET_STATUSBAR
 )
 
 sha256_file() {

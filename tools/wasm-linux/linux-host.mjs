@@ -2907,6 +2907,13 @@ export function runWasm(wasmPath, options = {}) {
 		// The bridge owns the receive queue, so an exact count is unknowable
 		// without a round trip; poll(2) asks the bridge instead of guessing.
 		if (desc.kind === 'ninet') return null;
+		if (desc.kind === 'dev') {
+			// /dev/urandom always has bytes to give and /dev/null is defined to
+			// read EOF immediately; both are therefore always poll-readable.
+			// The exact count is meaningless for a character device, so report
+			// the smallest positive "at least one read can make progress".
+			return (desc.flags & 0o3) === 0o1 ? 0 : 1; // O_WRONLY: not readable
+		}
 		if (desc.kind === 'std') {
 			if (desc.hostFd !== 0) return null; // stdout/stderr: write-only here
 			/*
@@ -2950,6 +2957,7 @@ export function runWasm(wasmPath, options = {}) {
 		}
 		if (desc.kind === 'inet') return !desc.sock.shutWR;
 		if (desc.kind === 'ninet') return !desc.shutWR;
+		if (desc.kind === 'dev') return (desc.flags & 0o3) !== 0o0; // readable-only fd
 		if (desc.kind === 'std') return desc.hostFd === 1 || desc.hostFd === 2;
 		// Regular files are always poll-writable (as on Linux); directory and
 		// O_PATH handles have no determined write readiness.

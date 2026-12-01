@@ -40,7 +40,7 @@ const APPLETS = [
 	'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
 	'ls', 'mkdir', 'mount', 'nc', 'nslookup', 'printf', 'ps', 'pwd', 'rm',
 	'sed', 'sh', 'sleep', 'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr',
-	'true', 'uname', 'uptime', 'vi', 'wc', 'which', 'xargs',
+	'true', 'uname', 'uptime', 'vi', 'wc', 'wget', 'which', 'xargs',
 ];
 
 function fail(message, detail) {

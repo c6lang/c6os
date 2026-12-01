@@ -32,7 +32,7 @@ import {
 	TTY_INDEX as I,
 	attachTtyViews,
 	createTtySab,
-} from './tty-layout.mjs?v=9';
+} from './tty-layout.mjs?v=10';
 
 (() => {
 	'use strict';
@@ -45,7 +45,7 @@ import {
 	 * tty-layout.mjs, starts the TTY Worker and the nested net Worker with
 	 * the same version.
 	 */
-	const ASSET_VERSION = '9';
+	const ASSET_VERSION = '10';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
@@ -63,13 +63,13 @@ import {
 	const PROMPT_LINE_RE = /^(?:\/|~)[^\n]* #\s*$/;
 	const PROMPT_ANY_RE = /^(?:\/|~)[^\n]* #\s*$/m;
 
-	/* The 45 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
+	/* The 46 BusyBox applets shipped in the wasm image (build.mjs APPLETS). */
 	const APPLETS = [
 		'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'dmesg', 'du', 'echo',
 		'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
 		'ls', 'mkdir', 'mount', 'nc', 'nslookup', 'printf', 'ps', 'pwd', 'rm',
 		'sed', 'sh', 'sleep', 'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr',
-		'true', 'uname', 'uptime', 'vi', 'wc', 'which', 'xargs',
+		'true', 'uname', 'uptime', 'vi', 'wc', 'wget', 'which', 'xargs',
 	];
 
 	const banner = document.getElementById('banner');
@@ -680,22 +680,25 @@ import {
 			'    ash awk cat clear cut date df du echo env false find free',
 			'    grep gzip head kill less ls mkdir mount nc nslookup printf',
 			'    ps pwd rm sed sh sleep sort stat tail tar top touch tr true',
-			'    uname vi wc which xargs',
+			'    uname vi wc wget which xargs',
 			'  apk (separate static wasm binary): /usr/bin/apk, apk-tools 2.14.13.',
 			'    apk --version',
 			'    apk add --root / --allow-untrusted --repository /repo/wasm hello',
 			'    hello; apk info; apk del hello',
 			'  Local wasm package repo: /repo/wasm (hello-1.0-r0.apk, wasm payload).',
 			'  Network: nslookup uses DNS-over-HTTPS in the Worker and answers on',
-			'    the guest virtual 127.0.0.1:53; nc dials TCP through a WebSocket',
-			'    relay. Configure them in the URL or the relay field above:',
+			'    the guest virtual 127.0.0.1:53. External TCP (nc, wget) needs a',
+			'    WebSocket relay; without one it reports a clean connect error and',
+			'    never hangs. Configure it in the URL or the relay field above:',
 			'    ?relay=wss://relay.example/connect&doh=https://dns.example/query',
 			'    (the relay can also be saved in the field above the terminal).',
-			'    Without a relay, nc reports a clean connect error; it never hangs.',
+			'    HTTP is plaintext end-to-end to the relay; HTTPS uses BusyBox',
+			'    internal TLS WITHOUT certificate verification (not a secure',
+			'    client). /dev/urandom is real host randomness.',
 			'  Official Alpine x86_64 packages are NOT usable here: x86 ELF',
-			'    cannot run in this wasm guest, and wget/TLS are not built in.',
+			'    cannot run in this wasm guest; use the wasm repo above.',
 			'  Ask the guest itself: busybox --list   (or: ls /bin; ls /usr/bin)',
-			'  Not in this wasm image: git wget',
+			'  Not in this wasm image: git',
 			'  Keys: Enter submits; Backspace edits; Up/Down history;',
 			'        Ctrl+C interrupts the foreground guest; Ctrl+D sends EOF.',
 			'  Full-screen keys go straight to the guest (top: q/Ctrl+C;',

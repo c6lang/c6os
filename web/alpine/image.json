@@ -1,12 +1,12 @@
 {
 	"format": "wasm-linux-alpine-image/1",
-	"generatedAt": "2026-12-01T01:36:18.950Z",
+	"generatedAt": "2026-12-01T03:50:52.308Z",
 	"source": "build/wasm-alpine-image/image",
 	"sourceKind": "reused-tools-image",
 	"busybox": {
 		"path": "/bin/busybox",
-		"bytes": 1383863,
-		"sha256": "306a1dc86755358baff5e61961e8a6590f4edd2a781ce67c3d65b6da65bdde95",
+		"bytes": 1556160,
+		"sha256": "10f989c291abe64fed10b6f2a23bed8340bb3b882acb01f12425909bbf7022c9",
 		"applets": [
 			"ash",
 			"awk",
@@ -30,6 +30,8 @@
 			"ls",
 			"mkdir",
 			"mount",
+			"nc",
+			"nslookup",
 			"printf",
 			"ps",
 			"pwd",
@@ -49,14 +51,15 @@
 			"uptime",
 			"vi",
 			"wc",
+			"wget",
 			"which",
 			"xargs"
 		]
 	},
 	"apk": {
 		"path": "/usr/bin/apk",
-		"bytes": 391996,
-		"sha256": "2899e135c6d65d7514867eeef80dd0f70e4cc1b7aef6eea290bb38de2a497d1c",
+		"bytes": 391404,
+		"sha256": "88a7239783a0bea3186675739b81fe6440fbc8110ad9733119e5d45b3531e494",
 		"version": "apk-tools 2.14.13-r0",
 		"arch": "wasm32",
 		"signed": false
@@ -195,17 +198,25 @@
 			"path": "/image.json",
 			"kind": "file",
 			"mode": "0644",
-			"bytes": 4411,
-			"sha256": "7e8232392128ef62d9ebe159e0db2b29634832eb49d808b4342019d6b8126eed",
+			"bytes": 5130,
+			"sha256": "95668fb37e2eb57ffbdbc9ca978e75c28451b9e9f8cf0e9903e57defcb246b4f",
 			"url": "image/image.json"
 		},
 		{
 			"path": "/bin/busybox",
 			"kind": "file",
 			"mode": "0755",
-			"bytes": 1383863,
-			"sha256": "306a1dc86755358baff5e61961e8a6590f4edd2a781ce67c3d65b6da65bdde95",
+			"bytes": 1556160,
+			"sha256": "10f989c291abe64fed10b6f2a23bed8340bb3b882acb01f12425909bbf7022c9",
 			"url": "image/bin/busybox"
+		},
+		{
+			"path": "/bin/make",
+			"kind": "file",
+			"mode": "0755",
+			"bytes": 856357,
+			"sha256": "48aab91551636961efaf4328ba28aeccdf80d8a07697d2029c2a9a836517bc23",
+			"url": "image/bin/make"
 		},
 		{
 			"path": "/dev/null",
@@ -216,12 +227,36 @@
 			"url": "image/dev/null"
 		},
 		{
+			"path": "/dev/random",
+			"kind": "file",
+			"mode": "0666",
+			"bytes": 0,
+			"sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			"url": "image/dev/random"
+		},
+		{
+			"path": "/dev/urandom",
+			"kind": "file",
+			"mode": "0666",
+			"bytes": 0,
+			"sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			"url": "image/dev/urandom"
+		},
+		{
 			"path": "/etc/hostname",
 			"kind": "file",
 			"mode": "0644",
 			"bytes": 10,
 			"sha256": "6406941a3e70226f347058d35f5ba80854b7f68ef71db5dc35f14eae18beb2e8",
 			"url": "image/etc/hostname"
+		},
+		{
+			"path": "/etc/hosts",
+			"kind": "file",
+			"mode": "0644",
+			"bytes": 35,
+			"sha256": "c0fca42f35a4c2034fb2105cdd428f65ecd5d5454fc8e58f5620adbfc0ec9509",
+			"url": "image/etc/hosts"
 		},
 		{
 			"path": "/etc/passwd",
@@ -243,8 +278,8 @@
 			"path": "/etc/resolv.conf",
 			"kind": "file",
 			"mode": "0644",
-			"bytes": 78,
-			"sha256": "9fbcd055d9d09714de831552297c0152d59ae4dd70850d3d335f1b396702f839",
+			"bytes": 502,
+			"sha256": "30fef34a02a8fcec45dda26e9de4e564eddefd5a49bceca06ed395b4127762de",
 			"url": "image/etc/resolv.conf"
 		},
 		{
@@ -275,8 +310,8 @@
 			"path": "/usr/bin/apk",
 			"kind": "file",
 			"mode": "0755",
-			"bytes": 391996,
-			"sha256": "2899e135c6d65d7514867eeef80dd0f70e4cc1b7aef6eea290bb38de2a497d1c",
+			"bytes": 391404,
+			"sha256": "88a7239783a0bea3186675739b81fe6440fbc8110ad9733119e5d45b3531e494",
 			"url": "image/usr/bin/apk"
 		},
 		{
@@ -438,6 +473,16 @@
 			"target": "busybox"
 		},
 		{
+			"path": "/bin/nc",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/nslookup",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
 			"path": "/bin/printf",
 			"kind": "symlink",
 			"target": "busybox"
@@ -529,6 +574,11 @@
 		},
 		{
 			"path": "/bin/wc",
+			"kind": "symlink",
+			"target": "busybox"
+		},
+		{
+			"path": "/bin/wget",
 			"kind": "symlink",
 			"target": "busybox"
 		},

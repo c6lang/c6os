@@ -15,6 +15,12 @@
  * monotonic clocks and the host's memory counters -- there are no canned
  * process lists.
  *
+ * Two device nodes are owned by the VFS itself, the way devtmpfs owns them on
+ * a real Linux guest (see DEVICE_NODES below): /dev/urandom and /dev/random
+ * hand out fresh host randomness, /dev/null reads EOF and discards writes.
+ * The image ships empty placeholder files only so readdir/stat can list the
+ * paths; there are no canned bytes behind any of them.
+ *
  * Deliberate limits:
  *   - no inode model: fds remember host paths, so fstat/fchdir work but a
  *     rename of an already-open directory may leave a stale guest path;
@@ -35,6 +41,7 @@
  *   linux_dirent64    d_ino@0 u64, d_off@8 i64, d_reclen@16 u16, d_type@18
  *   iovec 8 B, pollfd 8 B, utsname 390 B, timespec64 16 B, termios 60 B
  */
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -180,6 +187,25 @@ const S_IFDIR = 0o040000;
 const S_IFREG = 0o100000;
 const S_IFLNK = 0o120000;
 const S_IFCHR = 0o020000;
+
+/*
+ * Guest device nodes with honest semantics.  Real Linux guests get these from
+ * devtmpfs; this host has no mknod (the exported tree is an ordinary
+ * directory), so the VFS answers the two the image needs:
+ *
+ *   /dev/urandom, /dev/random  read() -> fresh crypto.randomBytes(len)
+ *   /dev/null                  read() -> 0 (EOF), write() -> len, discarded
+ *
+ * `rdev` is the Linux 8:8 dev_t encoding (major 1, minors 3/8/9).  The image
+ * carries empty regular placeholder files so readdir/stat can list the
+ * paths, but opening one of these paths never touches the placeholder: the
+ * node is a character device, not a regular file.
+ */
+const DEVICE_NODES = new Map([
+	['/dev/urandom', { path: '/dev/urandom', device: 'urandom', rdev: 0x0109n, mode: S_IFCHR | 0o666 }],
+	['/dev/random', { path: '/dev/random', device: 'urandom', rdev: 0x0108n, mode: S_IFCHR | 0o666 }],
+	['/dev/null', { path: '/dev/null', device: 'null', rdev: 0x0103n, mode: S_IFCHR | 0o666 }],
+]);
 
 const NS_PER_SEC = 1000000000n;
 const MAX_POSITION = 9007199254740991; // 2^53-1, safe for fd positions
@@ -351,6 +377,7 @@ export class Vfs {
 	flagsOf(fd) {
 		const desc = this._get(fd);
 		if (desc.kind === 'file') return desc.flags >>> 0;
+		if (desc.kind === 'dev') return desc.flags >>> 0;
 		if (desc.kind === 'procfile') return (desc.flags ?? openFlags.RDONLY) >>> 0;
 		if (desc.kind === 'dir' || desc.kind === 'procdir') {
 			return openFlags.RDONLY | openFlags.DIRECTORY;
@@ -413,7 +440,9 @@ export class Vfs {
 			return { host: this.root, guest: this.cwd, parts };
 		}
 		const desc = this._get(dirfd);
-		if (desc.kind === 'file' || desc.kind === 'std') throw new VfsError(errno.ENOTDIR);
+		if (desc.kind === 'file' || desc.kind === 'std' || desc.kind === 'dev') {
+			throw new VfsError(errno.ENOTDIR);
+		}
 		if (desc.kind === 'opath' && !desc.isDir) throw new VfsError(errno.ENOTDIR);
 		if (desc.kind === 'procdir' || (desc.kind === 'opath' && desc.procNode)) {
 			// The host path is only a placeholder: proc lookups key off the
@@ -584,6 +613,46 @@ export class Vfs {
 		};
 	}
 
+	/** struct kstat for one of the VFS-owned character devices. */
+	_deviceKstat(device) {
+		const now = Math.floor(Date.now() / 1000);
+		return {
+			dev: 0n,
+			ino: BigInt(syntheticIno(device.path)),
+			mode: device.mode >>> 0,
+			nlink: 1,
+			uid: 0,
+			gid: 0,
+			rdev: device.rdev,
+			size: 0n,
+			blksize: 4096,
+			blocks: 0n,
+			atimeSec: now,
+			atimeNsec: 0,
+			mtimeSec: now,
+			mtimeNsec: 0,
+			ctimeSec: now,
+			ctimeNsec: 0,
+		};
+	}
+
+	/** Open a VFS-owned character device (never the image's placeholder). */
+	_openDevice(device, flags) {
+		if (flags & openFlags.DIRECTORY) throw new VfsError(errno.ENOTDIR);
+		if ((flags & openFlags.CREAT) && (flags & openFlags.EXCL)) {
+			throw new VfsError(errno.EEXIST);
+		}
+		return this._alloc({
+			kind: 'dev',
+			device,
+			guestPath: device.path,
+			flags,
+			position: 0,
+			refs: 1,
+			cloexec: !!(flags & openFlags.CLOEXEC),
+		});
+	}
+
 	/** struct kstat for a node produced by the /proc provider. */
 	_procKstat(node, guestPath) {
 		const isDir = node.kind === 'dir';
@@ -642,6 +711,7 @@ export class Vfs {
 	fstat(fd) {
 		const desc = this._get(fd);
 		if (desc.kind === 'std') return this._syntheticStdKstat();
+		if (desc.kind === 'dev') return this._deviceKstat(desc.device);
 		if (desc.kind === 'procfile' || desc.kind === 'procdir') {
 			return this._procKstat(desc.procNode, desc.guestPath);
 		}
@@ -668,6 +738,18 @@ export class Vfs {
 		const follow = !(flags & AT_SYMLINK_NOFOLLOW);
 		const target = this.resolve(dirfd, raw, { follow });
 		if (target.proc) return this._procKstat(target.proc, target.guestPath);
+		const device = DEVICE_NODES.get(target.guestPath);
+		if (device) {
+			// lstat() of a symlink at this path still reports the link; the
+			// node itself is a character device, so stat == lstat for it.
+			if (!follow) {
+				const linkStats = this._statOrNull(target.hostPath, false);
+				if (linkStats && modeType(linkStats.mode) === S_IFLNK) {
+					return this.kstatFromStats(linkStats);
+				}
+			}
+			return this._deviceKstat(device);
+		}
 		return this.kstatFromStats(this._statOrThrow(target.hostPath, follow));
 	}
 
@@ -763,6 +845,23 @@ export class Vfs {
 
 		const target = this.resolve(dirfd, raw, { follow: !nofollow });
 		if (target.proc) return this._openProc(target, flags);
+
+		/*
+		 * VFS-owned device nodes: the image only has empty placeholders, so
+		 * the path is answered before any host stat.  O_PATH keeps building a
+		 * real path handle below (the placeholder exists), and a symlink
+		 * planted at the same path is never silently replaced by a device.
+		 */
+		const device = DEVICE_NODES.get(target.guestPath);
+		if (device && !wantPath) {
+			if (nofollow) {
+				const linkStats = this._statOrNull(target.hostPath, false);
+				if (linkStats && modeType(linkStats.mode) === S_IFLNK) {
+					throw new VfsError(errno.ELOOP);
+				}
+			}
+			return this._openDevice(device, flags);
+		}
 
 		let stats = this._statOrNull(target.hostPath, !nofollow);
 		if (nofollow && stats && modeType(stats.mode) === S_IFLNK) {
@@ -884,6 +983,24 @@ export class Vfs {
 			desc.position += n;
 			return n;
 		}
+		if (desc.kind === 'dev') {
+			if ((desc.flags & openFlags.ACCMODE) === openFlags.WRONLY) {
+				throw new VfsError(errno.EBADF);
+			}
+			if (desc.device.device === 'null') return 0;
+			// Fresh host randomness on every read.  crypto.randomBytes is the
+			// same source getrandom(2) uses here; in the browser build
+			// node:crypto is aliased to crypto-shim.mjs (Web Crypto), so the
+			// bytes are still generated by the host, never canned.
+			let bytes;
+			try {
+				bytes = randomBytes(len);
+			} catch (err) {
+				throw new VfsError(errno.EIO, `urandom: ${err.message}`);
+			}
+			buffer.set(bytes, 0);
+			return len;
+		}
 		if (desc.kind === 'dir' || desc.kind === 'procdir') throw new VfsError(errno.EISDIR);
 		if (desc.kind !== 'file') throw new VfsError(errno.EBADF);
 		if ((desc.flags & openFlags.ACCMODE) === openFlags.WRONLY) throw new VfsError(errno.EBADF);
@@ -919,6 +1036,15 @@ export class Vfs {
 		if (desc.kind === 'procfile') {
 			throw new VfsError(errno.EBADF, `read-only proc file: ${desc.guestPath}`);
 		}
+		if (desc.kind === 'dev') {
+			if ((desc.flags & openFlags.ACCMODE) === openFlags.RDONLY) {
+				throw new VfsError(errno.EBADF);
+			}
+			// /dev/null discards the bytes; /dev/urandom (like Linux) credits
+			// them to the entropy pool but never stores them in a file.  Both
+			// consume the whole write, so no file grows and no data is kept.
+			return len;
+		}
 		if (desc.kind === 'dir' || desc.kind === 'procdir') throw new VfsError(errno.EISDIR);
 		if (desc.kind !== 'file') throw new VfsError(errno.EBADF);
 		if ((desc.flags & openFlags.ACCMODE) === openFlags.RDONLY) throw new VfsError(errno.EBADF);
@@ -948,6 +1074,12 @@ export class Vfs {
 	llseek(fd, offset, whence) {
 		const desc = this._get(fd);
 		if (desc.kind === 'std' || desc.kind === 'opath') throw new VfsError(errno.ESPIPE);
+		if (desc.kind === 'dev') {
+			// Character devices ignore the file position (Linux noop_llseek):
+			// report the descriptor's real, unchanged position instead of
+			// pretending the seek moved it.
+			return BigInt(desc.position ?? 0);
+		}
 
 		if (desc.kind === 'dir' || desc.kind === 'procdir') {
 			if (whence === 0 /* SEEK_SET */) {
@@ -1039,7 +1171,9 @@ export class Vfs {
 				ino = 0n;
 			}
 			let dType = 0;
-			if (dirent.isFile()) dType = 8;
+			const entryGuest = (desc.guestPath === '/' ? '' : desc.guestPath) + '/' + dirent.name;
+			if (DEVICE_NODES.has(entryGuest)) dType = 2; // DT_CHR
+			else if (dirent.isFile()) dType = 8;
 			else if (dirent.isDirectory()) dType = 4;
 			else if (dirent.isSymbolicLink()) dType = 10;
 			else if (dirent.isFIFO()) dType = 1;
@@ -1063,7 +1197,9 @@ export class Vfs {
 	getdents(fd, maxBytes, encode) {
 		const desc = this._get(fd);
 		if (desc.kind !== 'dir' && desc.kind !== 'procdir') {
-			throw new VfsError(desc.kind === 'file' ? errno.ENOTDIR : errno.EBADF);
+			throw new VfsError(
+				desc.kind === 'file' || desc.kind === 'dev' ? errno.ENOTDIR : errno.EBADF
+			);
 		}
 		if (desc.offset === 0) desc.entries = null; // fresh snapshot per rewind/reopen
 		const entries = this._dirEntries(desc);
@@ -1243,7 +1379,9 @@ export class Vfs {
 
 	fchdir(fd) {
 		const desc = this._get(fd);
-		if (desc.kind === 'file' || desc.kind === 'std') throw new VfsError(errno.ENOTDIR);
+		if (desc.kind === 'file' || desc.kind === 'std' || desc.kind === 'dev') {
+			throw new VfsError(errno.ENOTDIR);
+		}
 		if (desc.kind === 'opath' && !desc.isDir) throw new VfsError(errno.ENOTDIR);
 		if (desc.kind === 'procdir' || (desc.kind === 'opath' && desc.procNode?.kind === 'dir')) {
 			this.cwd = desc.guestPath;
@@ -1260,7 +1398,8 @@ export class Vfs {
 	fsync(fd) {
 		const desc = this._get(fd);
 		if (desc.kind === 'dir' || desc.kind === 'opath' ||
-			desc.kind === 'procdir' || desc.kind === 'procfile') return 0;
+			desc.kind === 'procdir' || desc.kind === 'procfile' ||
+			desc.kind === 'dev') return 0;
 		if (desc.kind !== 'file') throw new VfsError(errno.EINVAL);
 		try {
 			fs.fsyncSync(desc.hostFd);
@@ -1316,7 +1455,8 @@ export class Vfs {
 		let follow = true;
 		if (raw === null || raw === '') {
 			const desc = this._get(dirfd);
-			if (desc.kind === 'std' || desc.kind === 'procfile' || desc.kind === 'procdir') {
+			if (desc.kind === 'std' || desc.kind === 'procfile' ||
+				desc.kind === 'procdir' || desc.kind === 'dev') {
 				return 0;
 			}
 			hostPath = desc.hostPath;

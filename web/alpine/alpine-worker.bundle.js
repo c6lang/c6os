@@ -47,9 +47,9 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 ));
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// ../../../../tmp/alpine-spike-deps/node_modules/base64-js/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/base64-js/index.js
 var require_base64_js = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/base64-js/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/base64-js/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -150,9 +150,9 @@ var require_base64_js = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/ieee754/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/ieee754/index.js
 var require_ieee754 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/ieee754/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/ieee754/index.js"(exports) {
     init_inject_process();
     init_inject_buffer();
     exports.read = function(buffer, offset, isLE, mLen, nBytes) {
@@ -235,9 +235,9 @@ var require_ieee754 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/buffer/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/buffer/index.js
 var require_buffer = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/buffer/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/buffer/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -1586,7 +1586,7 @@ var require_buffer = __commonJS({
       return this;
     };
     var errors = {};
-    function E(sym, getMessage, Base) {
+    function E2(sym, getMessage, Base) {
       errors[sym] = class NodeError extends Base {
         constructor() {
           super();
@@ -1615,7 +1615,7 @@ var require_buffer = __commonJS({
         }
       };
     }
-    E(
+    E2(
       "ERR_BUFFER_OUT_OF_BOUNDS",
       function(name) {
         if (name) {
@@ -1625,14 +1625,14 @@ var require_buffer = __commonJS({
       },
       RangeError
     );
-    E(
+    E2(
       "ERR_INVALID_ARG_TYPE",
       function(name, actual) {
         return `The "${name}" argument must be of type number. Received type ${typeof actual}`;
       },
       TypeError
     );
-    E(
+    E2(
       "ERR_OUT_OF_RANGE",
       function(str, range, input) {
         let msg = `The value of "${str}" is out of range.`;
@@ -2216,7 +2216,7 @@ var init_inject_process = __esm({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/tslib/tslib.es6.mjs
+// ../../../../../../tmp/alpine-spike-deps/node_modules/tslib/tslib.es6.mjs
 var tslib_es6_exports = {};
 __export(tslib_es6_exports, {
   __addDisposableResource: () => __addDisposableResource,
@@ -2664,7 +2664,7 @@ function __rewriteRelativeImportExtension(path3, preserveJsx, extraExtensions, i
 }
 var extendStatics, __assign, __createBinding, __setModuleDefault, ownKeys, _SuppressedError, tslib_es6_default;
 var init_tslib_es6 = __esm({
-  "../../../../tmp/alpine-spike-deps/node_modules/tslib/tslib.es6.mjs"() {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/tslib/tslib.es6.mjs"() {
     init_inject_process();
     init_inject_buffer();
     extendStatics = function(d, b) {
@@ -2752,9 +2752,9 @@ var init_tslib_es6 = __esm({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/path-browserify/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/path-browserify/index.js
 var require_path_browserify = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/path-browserify/index.js"(exports, module) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/path-browserify/index.js"(exports, module) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3161,9 +3161,9 @@ var require_path_browserify = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/path.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/path.js
 var require_path = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/path.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/path.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3200,9 +3200,9 @@ var require_path = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/types.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/types.js
 var require_types = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/types.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/types.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3235,9 +3235,9 @@ var init_node_buffer_shim = __esm({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/buffer.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/buffer.js
 var require_buffer2 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/buffer.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/buffer.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3250,9 +3250,9 @@ var require_buffer2 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/internal/buffer.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/internal/buffer.js
 var require_buffer3 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/internal/buffer.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/internal/buffer.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3272,9 +3272,9 @@ var require_buffer3 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/types/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/types/index.js
 var require_types2 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/types/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/types/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3282,9 +3282,9 @@ var require_types2 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/constants.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/constants.js
 var require_constants = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/constants.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/constants.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3382,9 +3382,9 @@ var require_constants = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/AMODE.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/AMODE.js
 var require_AMODE = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/AMODE.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/AMODE.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3392,9 +3392,9 @@ var require_AMODE = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/FLAG.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/FLAG.js
 var require_FLAG = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/FLAG.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/FLAG.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3426,9 +3426,9 @@ var require_FLAG = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/path.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/path.js
 var require_path2 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/path.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/path.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3450,9 +3450,9 @@ var require_path2 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectPrimitive.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectPrimitive.js
 var require_inspectPrimitive = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectPrimitive.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectPrimitive.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3553,9 +3553,9 @@ var require_inspectPrimitive = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectLayout.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectLayout.js
 var require_inspectLayout = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectLayout.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectLayout.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3652,9 +3652,9 @@ var require_inspectLayout = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectBrand.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectBrand.js
 var require_inspectBrand = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectBrand.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectBrand.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3839,9 +3839,9 @@ var require_inspectBrand = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspect.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspect.js
 var require_inspect = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspect.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspect.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4138,9 +4138,9 @@ var require_inspect = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/argErrors.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/argErrors.js
 var require_argErrors = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/argErrors.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/argErrors.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4254,9 +4254,9 @@ var require_argErrors = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/encoding.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/encoding.js
 var require_encoding = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/encoding.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/encoding.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4281,9 +4281,9 @@ var require_encoding = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/glob-to-regex.js/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/glob-to-regex.js/lib/index.js
 var require_lib = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/glob-to-regex.js/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/glob-to-regex.js/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4706,9 +4706,9 @@ var require_lib = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/watchIgnore.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/watchIgnore.js
 var require_watchIgnore = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/watchIgnore.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/watchIgnore.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4738,9 +4738,9 @@ var require_watchIgnore = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCallbackApiList.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCallbackApiList.js
 var require_fsCallbackApiList = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCallbackApiList.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCallbackApiList.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4800,9 +4800,9 @@ var require_fsCallbackApiList = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsSynchronousApiList.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsSynchronousApiList.js
 var require_fsSynchronousApiList = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsSynchronousApiList.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsSynchronousApiList.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4856,9 +4856,9 @@ var require_fsSynchronousApiList = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCommonObjectsList.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCommonObjectsList.js
 var require_fsCommonObjectsList = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCommonObjectsList.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCommonObjectsList.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4882,9 +4882,9 @@ var require_fsCommonObjectsList = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/index.js
 var require_lib2 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4913,9 +4913,9 @@ var require_lib2 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/json.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/json.js
 var require_json = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/json.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/json.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4945,9 +4945,9 @@ var require_json = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/constants.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/constants.js
 var require_constants2 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/constants.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/constants.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4955,9 +4955,9 @@ var require_constants2 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/result.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/result.js
 var require_result = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/result.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/result.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4973,9 +4973,9 @@ var require_result = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/thingies/lib/fanout.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/thingies/lib/fanout.js
 var require_fanout = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/thingies/lib/fanout.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/thingies/lib/fanout.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4998,9 +4998,9 @@ var require_fanout = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/process.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/process.js
 var require_process = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/process.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/process.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5032,9 +5032,9 @@ var require_process = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Node.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Node.js
 var require_Node = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Node.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Node.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5332,9 +5332,9 @@ var require_Node = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Link.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Link.js
 var require_Link = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Link.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Link.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5444,9 +5444,9 @@ var require_Link = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/File.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/File.js
 var require_File = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/File.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/File.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5519,9 +5519,9 @@ var require_File = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/validators.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/validators.js
 var require_validators = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/validators.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/validators.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5605,9 +5605,9 @@ var require_validators = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/util.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/util.js
 var require_util = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/util.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/util.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5739,9 +5739,9 @@ var require_util = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/SystemError.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/SystemError.js
 var require_SystemError = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/SystemError.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/SystemError.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5775,9 +5775,9 @@ var require_SystemError = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/errors.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/errors.js
 var require_errors = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/errors.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/errors.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5872,9 +5872,9 @@ var require_errors = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/FsEvent.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/FsEvent.js
 var require_FsEvent = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/FsEvent.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/FsEvent.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5893,9 +5893,9 @@ var require_FsEvent = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Superblock.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Superblock.js
 var require_Superblock = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Superblock.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Superblock.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6659,9 +6659,9 @@ var require_Superblock = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/CoreWatcher.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/CoreWatcher.js
 var require_CoreWatcher = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/CoreWatcher.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/CoreWatcher.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6734,9 +6734,9 @@ var require_CoreWatcher = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/index.js
 var require_lib3 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6810,9 +6810,9 @@ var require_lib3 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Stats.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Stats.js
 var require_Stats = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Stats.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Stats.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6881,9 +6881,9 @@ var require_Stats = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dirent.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dirent.js
 var require_Dirent = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dirent.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dirent.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6937,9 +6937,9 @@ var require_Dirent = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/StatFs.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/StatFs.js
 var require_StatFs = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/StatFs.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/StatFs.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7001,9 +7001,9 @@ var init_url_shim = __esm({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/url.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/url.js
 var require_url = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/url.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/url.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7016,9 +7016,9 @@ var require_url = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/readWriteArgs.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/readWriteArgs.js
 var require_readWriteArgs = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/readWriteArgs.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/readWriteArgs.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7323,9 +7323,9 @@ var require_readWriteArgs = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/util.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/util.js
 var require_util2 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/util.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/util.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7428,9 +7428,9 @@ var require_util2 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/glob.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/glob.js
 var require_glob = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/glob.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/glob.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8011,9 +8011,9 @@ var require_glob = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/setTimeoutUnref.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/setTimeoutUnref.js
 var require_setTimeoutUnref = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/setTimeoutUnref.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/setTimeoutUnref.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8241,9 +8241,9 @@ var init_stream_shim = __esm({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/stream.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/stream.js
 var require_stream = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/stream.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/stream.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8259,9 +8259,9 @@ var require_stream = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/events.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/events.js
 var require_events = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/events.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/events.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8274,9 +8274,9 @@ var require_events = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FileHandle.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FileHandle.js
 var require_FileHandle = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FileHandle.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FileHandle.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8472,9 +8472,9 @@ var require_FileHandle = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/util.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/util.js
 var require_util3 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/util.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/util.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8569,9 +8569,9 @@ var require_util3 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/cp.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/cp.js
 var require_cp = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/cp.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/cp.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9030,9 +9030,9 @@ var require_cp = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FsPromises.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FsPromises.js
 var require_FsPromises = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FsPromises.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FsPromises.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9218,9 +9218,9 @@ var require_FsPromises = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printTree.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printTree.js
 var require_printTree = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printTree.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printTree.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9247,9 +9247,9 @@ var require_printTree = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printBinary.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printBinary.js
 var require_printBinary = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printBinary.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printBinary.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9268,9 +9268,9 @@ var require_printBinary = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printJson.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printJson.js
 var require_printJson = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printJson.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printJson.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9281,9 +9281,9 @@ var require_printJson = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/index.js
 var require_lib4 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9295,9 +9295,9 @@ var require_lib4 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-print/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-print/lib/index.js
 var require_lib5 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-print/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-print/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9346,9 +9346,9 @@ var require_lib5 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/constants.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/constants.js
 var require_constants3 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/constants.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/constants.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9356,9 +9356,9 @@ var require_constants3 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Slice.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Slice.js
 var require_Slice = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Slice.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Slice.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9379,9 +9379,9 @@ var require_Slice = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Writer.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Writer.js
 var require_Writer = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Writer.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Writer.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9625,9 +9625,9 @@ var require_Writer = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/shared.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/shared.js
 var require_shared = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/shared.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/shared.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9643,9 +9643,9 @@ var require_shared = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/sync.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/sync.js
 var require_sync = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/sync.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/sync.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9710,9 +9710,9 @@ var require_sync = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/isFloat32.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/isFloat32.js
 var require_isFloat32 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/isFloat32.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/isFloat32.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9727,9 +9727,9 @@ var require_isFloat32 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackExtension.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackExtension.js
 var require_JsonPackExtension = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackExtension.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackExtension.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9745,9 +9745,9 @@ var require_JsonPackExtension = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoderFast.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoderFast.js
 var require_CborEncoderFast = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoderFast.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoderFast.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10084,9 +10084,9 @@ var require_CborEncoderFast = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackValue.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackValue.js
 var require_JsonPackValue = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackValue.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackValue.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10101,9 +10101,9 @@ var require_JsonPackValue = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoder.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoder.js
 var require_CborEncoder = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoder.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10188,9 +10188,9 @@ var require_CborEncoder = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/f16.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/f16.js
 var require_f16 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/f16.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/f16.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10206,9 +10206,9 @@ var require_f16 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeAscii.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeAscii.js
 var require_decodeAscii = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeAscii.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeAscii.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10369,9 +10369,9 @@ var require_decodeAscii = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v18.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v18.js
 var require_v18 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v18.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v18.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10414,9 +10414,9 @@ var require_v18 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v16.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v16.js
 var require_v16 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v16.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v16.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10441,9 +10441,9 @@ var require_v16 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/index.js
 var require_decodeUtf8 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10455,9 +10455,9 @@ var require_decodeUtf8 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Reader.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Reader.js
 var require_Reader = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Reader.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Reader.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10603,9 +10603,9 @@ var require_Reader = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v10.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v10.js
 var require_v10 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v10.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v10.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10651,9 +10651,9 @@ var require_v10 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/CachedUtf8Decoder.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/CachedUtf8Decoder.js
 var require_CachedUtf8Decoder = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/CachedUtf8Decoder.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/CachedUtf8Decoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10718,9 +10718,9 @@ var require_CachedUtf8Decoder = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/sharedCachedUtf8Decoder.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/sharedCachedUtf8Decoder.js
 var require_sharedCachedUtf8Decoder = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/sharedCachedUtf8Decoder.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/sharedCachedUtf8Decoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10730,9 +10730,9 @@ var require_sharedCachedUtf8Decoder = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoderBase.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoderBase.js
 var require_CborDecoderBase = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoderBase.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoderBase.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11083,9 +11083,9 @@ var require_CborDecoderBase = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js
 var require_CborDecoder = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11493,9 +11493,9 @@ var require_CborDecoder = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/async.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/async.js
 var require_async = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/async.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/async.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11560,9 +11560,9 @@ var require_async = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/binary.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/binary.js
 var require_binary = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/binary.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/binary.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11598,9 +11598,9 @@ var require_binary = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/constants.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/constants.js
 var require_constants4 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/constants.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/constants.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11611,9 +11611,9 @@ var require_constants4 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createToBase64Bin.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createToBase64Bin.js
 var require_createToBase64Bin = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createToBase64Bin.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createToBase64Bin.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11632,8 +11632,8 @@ var require_createToBase64Bin = __commonJS({
         }
       }
       const doAddPadding = pad.length === 1;
-      const E = doAddPadding ? pad.charCodeAt(0) : 0;
-      const EE = doAddPadding ? E << 8 | E : 0;
+      const E2 = doAddPadding ? pad.charCodeAt(0) : 0;
+      const EE = doAddPadding ? E2 << 8 | E2 : 0;
       return (uint8, start, length, dest, offset) => {
         const extraLength = length % 3;
         const baseLength = length - extraLength;
@@ -11661,7 +11661,7 @@ var require_createToBase64Bin = __commonJS({
           const v1 = o1 << 4 | o2 >> 4;
           const v2 = (o2 & 15) << 2;
           if (doAddPadding) {
-            dest.setInt32(offset, (table2[v1] << 16) + (table[v2] << 8) + E);
+            dest.setInt32(offset, (table2[v1] << 16) + (table[v2] << 8) + E2);
             offset += 4;
           } else {
             dest.setInt16(offset, table2[v1]);
@@ -11677,9 +11677,9 @@ var require_createToBase64Bin = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/toBase64Bin.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/toBase64Bin.js
 var require_toBase64Bin = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/toBase64Bin.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/toBase64Bin.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11690,9 +11690,9 @@ var require_toBase64Bin = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonEncoder.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonEncoder.js
 var require_JsonEncoder = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonEncoder.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonEncoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11967,9 +11967,9 @@ var require_JsonEncoder = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createFromBase64Bin.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createFromBase64Bin.js
 var require_createFromBase64Bin = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createFromBase64Bin.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createFromBase64Bin.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12060,9 +12060,9 @@ var require_createFromBase64Bin = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/fromBase64Bin.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/fromBase64Bin.js
 var require_fromBase64Bin = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/fromBase64Bin.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/fromBase64Bin.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12073,9 +12073,9 @@ var require_fromBase64Bin = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/util.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/util.js
 var require_util4 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/util.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/util.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12102,9 +12102,9 @@ var require_util4 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonDecoder.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonDecoder.js
 var require_JsonDecoder = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonDecoder.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonDecoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12673,9 +12673,9 @@ var require_JsonDecoder = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/json.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/json.js
 var require_json2 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/json.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/json.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12711,9 +12711,9 @@ var require_json2 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/index.js
 var require_lib6 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12726,9 +12726,9 @@ var require_lib6 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/options.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/options.js
 var require_options = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/options.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/options.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12842,9 +12842,9 @@ var require_options = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dir.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dir.js
 var require_Dir = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dir.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dir.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -13051,9 +13051,9 @@ var require_Dir = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/volume.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/volume.js
 var require_volume = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/volume.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/volume.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -14544,9 +14544,9 @@ var require_volume = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/index.js
 var require_lib7 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -14606,9 +14606,9 @@ var require_lib7 = __commonJS({
   }
 });
 
-// ../../../../tmp/alpine-spike-deps/node_modules/memfs/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/memfs/lib/index.js
 var require_lib8 = __commonJS({
-  "../../../../tmp/alpine-spike-deps/node_modules/memfs/lib/index.js"(exports, module) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/memfs/lib/index.js"(exports, module) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -14839,6 +14839,263 @@ init_process_shim();
 init_tty_state();
 init_tty_layout();
 
+// tools/wasm-alpine-pages/browser/net-bridge.mjs
+init_inject_process();
+init_inject_buffer();
+var NET_CMD = Object.freeze({
+  SOCKET: 1,
+  CONNECT: 2,
+  SEND: 3,
+  RECV: 4,
+  SENDTO: 5,
+  RECVFROM: 6,
+  CLOSE: 7,
+  GETSOCKOPT: 8,
+  POLL: 9,
+  STATS: 10
+});
+var NET_LAYOUT = Object.freeze({
+  SEQ: 0,
+  ACK: 1,
+  KIND: 2,
+  REQ_LEN: 3,
+  RET: 4,
+  RES_LEN: 5,
+  AUX0: 6,
+  AUX1: 7,
+  AUX2: 8,
+  AUX3: 9,
+  ARG0: 10,
+  READY: 18,
+  REQ_OFF: 128,
+  REQ_CAP: 64 * 1024,
+  RES_CAP: 256 * 1024
+});
+var NET_SAB_SIZE = NET_LAYOUT.REQ_OFF + NET_LAYOUT.REQ_CAP + NET_LAYOUT.RES_CAP;
+var E = Object.freeze({ ETIMEDOUT: -110, EIO: -5 });
+var RPC_GRACE_MS = 15e3;
+async function createNetBridge(options = {}) {
+  const workerUrl = String(options.workerUrl || "");
+  const readyTimeoutMs = Number.isFinite(options.readyTimeoutMs) ? Math.max(0, options.readyTimeoutMs) : 2e3;
+  const sab = new SharedArrayBuffer(NET_SAB_SIZE);
+  const ctrl = new Int32Array(sab, 0, 32);
+  const reqArea = new Uint8Array(sab, NET_LAYOUT.REQ_OFF, NET_LAYOUT.REQ_CAP);
+  const resArea = new Uint8Array(
+    sab,
+    NET_LAYOUT.REQ_OFF + NET_LAYOUT.REQ_CAP,
+    NET_LAYOUT.RES_CAP
+  );
+  let seq = 0;
+  let worker = null;
+  let dead = false;
+  let lastError = "";
+  if (typeof Worker !== "function") {
+    return {
+      net: null,
+      ready: false,
+      error: "Worker unavailable",
+      sab,
+      workerUrl,
+      terminate() {
+      },
+      stats: () => null
+    };
+  }
+  try {
+    worker = new Worker(workerUrl, { name: "wasm-alpine-net" });
+  } catch (error) {
+    return {
+      net: null,
+      ready: false,
+      error: `net worker: ${error?.message ?? error}`,
+      sab,
+      workerUrl,
+      terminate() {
+      },
+      stats: () => null
+    };
+  }
+  worker.addEventListener("message", (event) => {
+    const msg = event.data || {};
+    if (msg.type === "b2-net-fatal") lastError = String(msg.error || "net worker failed");
+  });
+  worker.addEventListener("error", (event) => {
+    lastError = String(event?.message || "net worker error");
+  });
+  worker.postMessage({
+    type: "b2-net-config",
+    sab,
+    config: {
+      relayUrl: String(options.config?.relayUrl || ""),
+      dohEndpoints: Array.isArray(options.config?.dohEndpoints) ? options.config.dohEndpoints : void 0
+    }
+  });
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const deadline = Date.now() + readyTimeoutMs;
+  while (Atomics.load(ctrl, NET_LAYOUT.READY) === 0) {
+    if (lastError) break;
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    await sleep(Math.min(25, Math.max(1, left)));
+  }
+  const ready = Atomics.load(ctrl, NET_LAYOUT.READY) !== 0;
+  if (!ready) {
+    try {
+      worker.terminate();
+    } catch {
+    }
+    return {
+      net: null,
+      ready: false,
+      error: lastError || `net worker not ready after ${readyTimeoutMs} ms`,
+      sab,
+      workerUrl,
+      terminate() {
+      },
+      stats: () => null
+    };
+  }
+  function rpc(kind, args, req, timeoutMs) {
+    if (dead) return { ret: -E.EIO, buf: new Uint8Array(0) };
+    const bytes = req && req.length ? req : new Uint8Array(0);
+    const n = Math.min(bytes.length, NET_LAYOUT.REQ_CAP);
+    if (n) reqArea.set(bytes.subarray(0, n), 0);
+    Atomics.store(ctrl, NET_LAYOUT.KIND, kind | 0);
+    Atomics.store(ctrl, NET_LAYOUT.REQ_LEN, n);
+    for (let i = 0; i < 8; i++) {
+      Atomics.store(ctrl, NET_LAYOUT.ARG0 + i, Number(args?.[i] ?? 0) | 0);
+    }
+    seq = seq + 1 | 0;
+    if (seq <= 0) seq = 1;
+    Atomics.store(ctrl, NET_LAYOUT.SEQ, seq);
+    Atomics.notify(ctrl, NET_LAYOUT.SEQ);
+    const deadline2 = Date.now() + (Math.max(0, timeoutMs | 0) || 0) + RPC_GRACE_MS;
+    for (; ; ) {
+      if (Atomics.load(ctrl, NET_LAYOUT.ACK) === seq) break;
+      if (dead) return { ret: -E.EIO, buf: new Uint8Array(0) };
+      const left = deadline2 - Date.now();
+      if (left <= 0) {
+        lastError = `net command ${kind} timed out`;
+        return { ret: -E.ETIMEDOUT, buf: new Uint8Array(0) };
+      }
+      Atomics.wait(
+        ctrl,
+        NET_LAYOUT.ACK,
+        Atomics.load(ctrl, NET_LAYOUT.ACK),
+        Math.min(250, left)
+      );
+    }
+    const ret = Atomics.load(ctrl, NET_LAYOUT.RET) | 0;
+    const len = Math.min(
+      Math.max(0, Atomics.load(ctrl, NET_LAYOUT.RES_LEN)),
+      NET_LAYOUT.RES_CAP
+    );
+    const buf = len ? resArea.slice(0, len) : new Uint8Array(0);
+    return { ret, buf };
+  }
+  function readPeer(buf) {
+    if (buf.length < 5) return { host: "", port: 0, dataOffset: buf.length };
+    const port = (buf[0] << 24 | buf[1] << 16 | buf[2] << 8 | buf[3]) >>> 0;
+    let end = 4;
+    while (end < buf.length && buf[end] !== 0) end++;
+    let host = "";
+    try {
+      host = new TextDecoder("utf-8").decode(buf.subarray(4, end));
+    } catch {
+      host = "";
+    }
+    return { host, port, dataOffset: Math.min(buf.length, end + 1) };
+  }
+  const net = {
+    socket(fd, domain, type, protocol) {
+      return rpc(NET_CMD.SOCKET, [fd, domain, type, protocol], null, 2e3).ret;
+    },
+    bind() {
+      return 0;
+    },
+    connect(fd, host, port) {
+      const bytes = new TextEncoder().encode(String(host || "") + "\0");
+      return rpc(NET_CMD.CONNECT, [fd, port], bytes, 2e3).ret;
+    },
+    send(fd, data) {
+      return rpc(NET_CMD.SEND, [fd], toBytes(data), 5e3).ret;
+    },
+    sendto(fd, data, host, port) {
+      const hostBytes = new TextEncoder().encode(String(host || "") + "\0");
+      const payload = toBytes(data);
+      const req = new Uint8Array(4 + hostBytes.length + payload.length);
+      req[0] = port >>> 24 & 255;
+      req[1] = port >>> 16 & 255;
+      req[2] = port >>> 8 & 255;
+      req[3] = port & 255;
+      req.set(hostBytes, 4);
+      req.set(payload, 4 + hostBytes.length);
+      return rpc(NET_CMD.SENDTO, [fd], req, 1e4).ret;
+    },
+    recv(fd, max) {
+      const out = rpc(NET_CMD.RECV, [fd, max], null, 6e3);
+      if (out.ret > 0) return { n: out.ret, bytes: out.buf };
+      if (out.ret === 0) return { n: 0, eof: true };
+      return { n: out.ret };
+    },
+    recvfrom(fd, max) {
+      const out = rpc(NET_CMD.RECVFROM, [fd, max], null, 6e3);
+      if (out.ret > 0) {
+        const peer = readPeer(out.buf);
+        const body = out.buf.subarray(peer.dataOffset);
+        return { n: out.ret, bytes: body, host: peer.host, port: peer.port };
+      }
+      return { n: out.ret };
+    },
+    close(fd) {
+      return rpc(NET_CMD.CLOSE, [fd], null, 2e3).ret;
+    },
+    shutdown() {
+      return 0;
+    },
+    getsockname() {
+      return null;
+    },
+    getpeername() {
+      return null;
+    },
+    getsockopt(fd, level, opt) {
+      return rpc(NET_CMD.GETSOCKOPT, [fd, level, opt], null, 2e3).ret;
+    },
+    poll(fd, events, timeoutMs) {
+      const timeout = Math.max(0, Math.min(Number(timeoutMs) | 0, 3e4));
+      return rpc(NET_CMD.POLL, [fd, events, timeout], null, timeout + 5e3).ret;
+    }
+  };
+  function toBytes(data) {
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) {
+      return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    }
+    return new Uint8Array(0);
+  }
+  function stats() {
+    if (dead) return null;
+    const out = rpc(NET_CMD.STATS, [], null, 1500);
+    if (out.ret !== 0 || out.buf.length === 0) return null;
+    try {
+      return JSON.parse(new TextDecoder("utf-8").decode(out.buf));
+    } catch {
+      return null;
+    }
+  }
+  function terminate() {
+    dead = true;
+    try {
+      worker.terminate();
+    } catch {
+    }
+    worker = null;
+  }
+  return { net, ready, error: lastError, sab, workerUrl, terminate, stats };
+}
+
 // tools/wasm-linux/linux-host.mjs
 init_inject_process();
 init_inject_buffer();
@@ -15016,6 +15273,11 @@ var S_IFDIR = 16384;
 var S_IFREG = 32768;
 var S_IFLNK = 40960;
 var S_IFCHR = 8192;
+var DEVICE_NODES = /* @__PURE__ */ new Map([
+  ["/dev/urandom", { path: "/dev/urandom", device: "urandom", rdev: 0x0109n, mode: S_IFCHR | 438 }],
+  ["/dev/random", { path: "/dev/random", device: "urandom", rdev: 0x0108n, mode: S_IFCHR | 438 }],
+  ["/dev/null", { path: "/dev/null", device: "null", rdev: 0x0103n, mode: S_IFCHR | 438 }]
+]);
 var NS_PER_SEC = 1000000000n;
 var MAX_POSITION = 9007199254740991;
 function modeType(mode) {
@@ -15162,6 +15424,7 @@ var Vfs = class {
   flagsOf(fd) {
     const desc = this._get(fd);
     if (desc.kind === "file") return desc.flags >>> 0;
+    if (desc.kind === "dev") return desc.flags >>> 0;
     if (desc.kind === "procfile") return (desc.flags ?? openFlags.RDONLY) >>> 0;
     if (desc.kind === "dir" || desc.kind === "procdir") {
       return openFlags.RDONLY | openFlags.DIRECTORY;
@@ -15210,7 +15473,9 @@ var Vfs = class {
       return { host: this.root, guest: this.cwd, parts };
     }
     const desc = this._get(dirfd);
-    if (desc.kind === "file" || desc.kind === "std") throw new VfsError(errno.ENOTDIR);
+    if (desc.kind === "file" || desc.kind === "std" || desc.kind === "dev") {
+      throw new VfsError(errno.ENOTDIR);
+    }
     if (desc.kind === "opath" && !desc.isDir) throw new VfsError(errno.ENOTDIR);
     if (desc.kind === "procdir" || desc.kind === "opath" && desc.procNode) {
       return {
@@ -15363,6 +15628,44 @@ var Vfs = class {
       ctimeNsec: 0
     };
   }
+  /** struct kstat for one of the VFS-owned character devices. */
+  _deviceKstat(device) {
+    const now = Math.floor(Date.now() / 1e3);
+    return {
+      dev: 0n,
+      ino: BigInt(syntheticIno(device.path)),
+      mode: device.mode >>> 0,
+      nlink: 1,
+      uid: 0,
+      gid: 0,
+      rdev: device.rdev,
+      size: 0n,
+      blksize: 4096,
+      blocks: 0n,
+      atimeSec: now,
+      atimeNsec: 0,
+      mtimeSec: now,
+      mtimeNsec: 0,
+      ctimeSec: now,
+      ctimeNsec: 0
+    };
+  }
+  /** Open a VFS-owned character device (never the image's placeholder). */
+  _openDevice(device, flags) {
+    if (flags & openFlags.DIRECTORY) throw new VfsError(errno.ENOTDIR);
+    if (flags & openFlags.CREAT && flags & openFlags.EXCL) {
+      throw new VfsError(errno.EEXIST);
+    }
+    return this._alloc({
+      kind: "dev",
+      device,
+      guestPath: device.path,
+      flags,
+      position: 0,
+      refs: 1,
+      cloexec: !!(flags & openFlags.CLOEXEC)
+    });
+  }
   /** struct kstat for a node produced by the /proc provider. */
   _procKstat(node, guestPath) {
     const isDir = node.kind === "dir";
@@ -15412,6 +15715,7 @@ var Vfs = class {
   fstat(fd) {
     const desc = this._get(fd);
     if (desc.kind === "std") return this._syntheticStdKstat();
+    if (desc.kind === "dev") return this._deviceKstat(desc.device);
     if (desc.kind === "procfile" || desc.kind === "procdir") {
       return this._procKstat(desc.procNode, desc.guestPath);
     }
@@ -15437,6 +15741,16 @@ var Vfs = class {
     const follow = !(flags & AT_SYMLINK_NOFOLLOW);
     const target = this.resolve(dirfd, raw, { follow });
     if (target.proc) return this._procKstat(target.proc, target.guestPath);
+    const device = DEVICE_NODES.get(target.guestPath);
+    if (device) {
+      if (!follow) {
+        const linkStats = this._statOrNull(target.hostPath, false);
+        if (linkStats && modeType(linkStats.mode) === S_IFLNK) {
+          return this.kstatFromStats(linkStats);
+        }
+      }
+      return this._deviceKstat(device);
+    }
     return this.kstatFromStats(this._statOrThrow(target.hostPath, follow));
   }
   /* ---- open / read / write ------------------------------------------- */
@@ -15520,6 +15834,16 @@ var Vfs = class {
     const nofollow = !!(flags & openFlags.NOFOLLOW);
     const target = this.resolve(dirfd, raw, { follow: !nofollow });
     if (target.proc) return this._openProc(target, flags);
+    const device = DEVICE_NODES.get(target.guestPath);
+    if (device && !wantPath) {
+      if (nofollow) {
+        const linkStats = this._statOrNull(target.hostPath, false);
+        if (linkStats && modeType(linkStats.mode) === S_IFLNK) {
+          throw new VfsError(errno.ELOOP);
+        }
+      }
+      return this._openDevice(device, flags);
+    }
     let stats = this._statOrNull(target.hostPath, !nofollow);
     if (nofollow && stats && modeType(stats.mode) === S_IFLNK) {
       throw new VfsError(errno.ELOOP);
@@ -15627,6 +15951,20 @@ var Vfs = class {
       desc.position += n;
       return n;
     }
+    if (desc.kind === "dev") {
+      if ((desc.flags & openFlags.ACCMODE) === openFlags.WRONLY) {
+        throw new VfsError(errno.EBADF);
+      }
+      if (desc.device.device === "null") return 0;
+      let bytes;
+      try {
+        bytes = randomBytes(len);
+      } catch (err) {
+        throw new VfsError(errno.EIO, `urandom: ${err.message}`);
+      }
+      buffer.set(bytes, 0);
+      return len;
+    }
     if (desc.kind === "dir" || desc.kind === "procdir") throw new VfsError(errno.EISDIR);
     if (desc.kind !== "file") throw new VfsError(errno.EBADF);
     if ((desc.flags & openFlags.ACCMODE) === openFlags.WRONLY) throw new VfsError(errno.EBADF);
@@ -15659,6 +15997,12 @@ var Vfs = class {
     if (desc.kind === "procfile") {
       throw new VfsError(errno.EBADF, `read-only proc file: ${desc.guestPath}`);
     }
+    if (desc.kind === "dev") {
+      if ((desc.flags & openFlags.ACCMODE) === openFlags.RDONLY) {
+        throw new VfsError(errno.EBADF);
+      }
+      return len;
+    }
     if (desc.kind === "dir" || desc.kind === "procdir") throw new VfsError(errno.EISDIR);
     if (desc.kind !== "file") throw new VfsError(errno.EBADF);
     if ((desc.flags & openFlags.ACCMODE) === openFlags.RDONLY) throw new VfsError(errno.EBADF);
@@ -15686,6 +16030,9 @@ var Vfs = class {
   llseek(fd, offset, whence) {
     const desc = this._get(fd);
     if (desc.kind === "std" || desc.kind === "opath") throw new VfsError(errno.ESPIPE);
+    if (desc.kind === "dev") {
+      return BigInt(desc.position ?? 0);
+    }
     if (desc.kind === "dir" || desc.kind === "procdir") {
       if (whence === 0) {
         if (offset < 0n) throw new VfsError(errno.EINVAL);
@@ -15770,7 +16117,9 @@ var Vfs = class {
         ino = 0n;
       }
       let dType = 0;
-      if (dirent.isFile()) dType = 8;
+      const entryGuest = (desc.guestPath === "/" ? "" : desc.guestPath) + "/" + dirent.name;
+      if (DEVICE_NODES.has(entryGuest)) dType = 2;
+      else if (dirent.isFile()) dType = 8;
       else if (dirent.isDirectory()) dType = 4;
       else if (dirent.isSymbolicLink()) dType = 10;
       else if (dirent.isFIFO()) dType = 1;
@@ -15793,7 +16142,9 @@ var Vfs = class {
   getdents(fd, maxBytes, encode) {
     const desc = this._get(fd);
     if (desc.kind !== "dir" && desc.kind !== "procdir") {
-      throw new VfsError(desc.kind === "file" ? errno.ENOTDIR : errno.EBADF);
+      throw new VfsError(
+        desc.kind === "file" || desc.kind === "dev" ? errno.ENOTDIR : errno.EBADF
+      );
     }
     if (desc.offset === 0) desc.entries = null;
     const entries = this._dirEntries(desc);
@@ -15951,7 +16302,9 @@ var Vfs = class {
   }
   fchdir(fd) {
     const desc = this._get(fd);
-    if (desc.kind === "file" || desc.kind === "std") throw new VfsError(errno.ENOTDIR);
+    if (desc.kind === "file" || desc.kind === "std" || desc.kind === "dev") {
+      throw new VfsError(errno.ENOTDIR);
+    }
     if (desc.kind === "opath" && !desc.isDir) throw new VfsError(errno.ENOTDIR);
     if (desc.kind === "procdir" || desc.kind === "opath" && desc.procNode?.kind === "dir") {
       this.cwd = desc.guestPath;
@@ -15965,7 +16318,7 @@ var Vfs = class {
   /* ---- misc fs ops --------------------------------------------------- */
   fsync(fd) {
     const desc = this._get(fd);
-    if (desc.kind === "dir" || desc.kind === "opath" || desc.kind === "procdir" || desc.kind === "procfile") return 0;
+    if (desc.kind === "dir" || desc.kind === "opath" || desc.kind === "procdir" || desc.kind === "procfile" || desc.kind === "dev") return 0;
     if (desc.kind !== "file") throw new VfsError(errno.EINVAL);
     try {
       fs_shim_default.fsyncSync(desc.hostFd);
@@ -16018,7 +16371,7 @@ var Vfs = class {
     let follow = true;
     if (raw === null || raw === "") {
       const desc = this._get(dirfd);
-      if (desc.kind === "std" || desc.kind === "procfile" || desc.kind === "procdir") {
+      if (desc.kind === "std" || desc.kind === "procfile" || desc.kind === "procdir" || desc.kind === "dev") {
         return 0;
       }
       hostPath = desc.hostPath;
@@ -16108,6 +16461,7 @@ function sigCatchable(sig) {
 var POLLIN = 1;
 var POLLPRI = 2;
 var POLLOUT = 4;
+var POLLERR = 8;
 var POLLNVAL = 32;
 var POLLHUP = 16;
 var POLLRDNORM = 64;
@@ -16142,7 +16496,22 @@ var AF_UNIX = 1;
 var AF_INET = 2;
 var SOCK_STREAM = 1;
 var SOCK_DGRAM = 2;
+var IPPROTO_TCP = 6;
 var IPPROTO_UDP = 17;
+var SOL_SOCKET = 1;
+var SO_REUSEADDR = 2;
+var SO_ERROR = 4;
+var SO_SNDBUF = 7;
+var SO_RCVBUF = 8;
+var SO_KEEPALIVE = 9;
+var SO_LINGER = 13;
+var TCP_NODELAY = 1;
+var IP_TTL = 2;
+var MSG_DONTWAIT = 64;
+var MSG_NOSIGNAL = 16384;
+var NET_IO_TIMEOUT_MS = 6e4;
+var NET_CONNECT_TIMEOUT_MS = 15e3;
+var NET_POLL_SLICE_MS = 500;
 var SOCK_NONBLOCK = 2048;
 var SOCK_CLOEXEC = 4194304;
 var SOCKADDR_IN_SIZE = 16;
@@ -16152,12 +16521,14 @@ var UDP_FIRST_EPHEMERAL = 49152;
 var UDP_QUEUE_MAX = 1024 * 1024;
 var EI = Object.freeze({
   ENOTSOCK: 88,
+  ENOPROTOOPT: 92,
   EPROTONOSUPPORT: 93,
   ESOCKTNOSUPPORT: 94,
   EOPNOTSUPP: 95,
   EAFNOSUPPORT: 97,
   EADDRINUSE: 98,
   EADDRNOTAVAIL: 99,
+  ENETUNREACH: 101,
   ENOBUFS: 105,
   EISCONN: 106,
   ENOTCONN: 107,
@@ -16591,6 +16962,52 @@ function runWasm(wasmPath, options = {}) {
   };
   const procfs = createProcfs(host);
   vfs.procfs = procfs;
+  const net = options.net ?? null;
+  function netErrorValue(err) {
+    if (err && Number.isInteger(err.syserrno)) return err.syserrno;
+    if (err && Number.isInteger(err.errno)) {
+      return err.errno < 0 ? err.errno : -err.errno;
+    }
+    const code = err && err.code;
+    if (typeof code === "string") {
+      if (Object.prototype.hasOwnProperty.call(EI, code)) return -EI[code];
+      if (Object.prototype.hasOwnProperty.call(errno, code)) return -errno[code];
+    }
+    return -errno.EIO;
+  }
+  function netCall(method, args) {
+    if (!net) return -errno.ENOSYS;
+    if (typeof net[method] !== "function") return -EI.EOPNOTSUPP;
+    try {
+      const value = net[method](...args);
+      return typeof value === "number" ? value : value == null ? 0 : value;
+    } catch (err) {
+      if (DEBUG) {
+        console.error(`[linux-host] net.${method} failed: ${err?.message ?? err}`);
+      }
+      return netErrorValue(err);
+    }
+  }
+  function releaseNetFd(desc) {
+    desc.refs = (desc.refs ?? 1) - 1;
+    if (desc.refs > 0) return;
+    if (net) netCall("close", [desc.netFd]);
+  }
+  function ipv4Text(addr) {
+    const value = addr >>> 0;
+    return [24, 16, 8, 0].map((shift) => value >>> shift & 255).join(".");
+  }
+  function ipv4Value(text) {
+    const parts = String(text ?? "").trim().split(".");
+    if (parts.length !== 4) return IN_ADDR_ANY;
+    let value = 0;
+    for (const part of parts) {
+      const octet = Number(part);
+      if (!Number.isInteger(octet) || octet < 0 || octet > 255) return IN_ADDR_ANY;
+      value = (value << 8 | octet) >>> 0;
+    }
+    return value;
+  }
   const klog = { text: "" };
   function klogBytes() {
     return import_buffer.Buffer.byteLength(klog.text, "utf8");
@@ -16639,7 +17056,8 @@ function runWasm(wasmPath, options = {}) {
       if (!desc || !desc.cloexec) continue;
       table.fds[fd] = null;
       if (desc.kind === "inet") socks.add(desc.sock);
-      table._release(desc);
+      if (desc.kind === "ninet") releaseNetFd(desc);
+      else table._release(desc);
     }
     for (const sk of socks) {
       if (inetFdCount(sk) === 0) wakeInetReaders(sk);
@@ -16659,7 +17077,8 @@ function runWasm(wasmPath, options = {}) {
           pipes.add(desc.rpipe);
           pipes.add(desc.wpipe);
         }
-        table._release(desc);
+        if (desc.kind === "ninet") releaseNetFd(desc);
+        else table._release(desc);
       }
     }
     for (const pipe of pipes) wakePipeReaders(pipe);
@@ -17127,7 +17546,7 @@ function runWasm(wasmPath, options = {}) {
     function isPipeFd(fd) {
       try {
         const kind = vfs2._get(fd).kind;
-        return kind === "pipe" || kind === "socket" || kind === "pty" || kind === "inet";
+        return kind === "pipe" || kind === "socket" || kind === "pty" || kind === "inet" || kind === "ninet";
       } catch {
         return false;
       }
@@ -17211,6 +17630,7 @@ function runWasm(wasmPath, options = {}) {
     }
     function sysSocket(domain, type, protocol) {
       if (asI32(domain) !== AF_INET) return -EI.EAFNOSUPPORT;
+      if (net) return netSocket(domain, type, protocol);
       const flags = asI32(type);
       const baseType = flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
       if (baseType !== SOCK_DGRAM) return -EI.ESOCKTNOSUPPORT;
@@ -17237,8 +17657,11 @@ function runWasm(wasmPath, options = {}) {
       });
     }
     function sysBind(fd, addrPtr, addrlen) {
-      const desc = inetDesc(fd);
-      const sk = desc.sock;
+      const desc = vfs2._get(fd);
+      if (desc.kind === "ninet") {
+        return netBindDesc(desc, readSockaddrIn(addrPtr, addrlen));
+      }
+      const sk = inetDesc(fd).sock;
       const sa = readSockaddrIn(addrPtr, addrlen);
       if (!isLoopbackAddr(sa.addr)) return -EI.EADDRNOTAVAIL;
       if (sk.port) return -errno.EINVAL;
@@ -17249,8 +17672,11 @@ function runWasm(wasmPath, options = {}) {
       return 0;
     }
     function sysConnect(fd, addrPtr, addrlen) {
-      const desc = inetDesc(fd);
-      const sk = desc.sock;
+      const desc = vfs2._get(fd);
+      if (desc.kind === "ninet") {
+        return netConnectDesc(desc, readSockaddrIn(addrPtr, addrlen));
+      }
+      const sk = inetDesc(fd).sock;
       const sa = readSockaddrIn(addrPtr, addrlen);
       if (!sa.port) return -errno.EINVAL;
       sk.peer = { addr: routeAddr(sa.addr), port: sa.port };
@@ -17270,11 +17696,29 @@ function runWasm(wasmPath, options = {}) {
       }
     }
     function sysGetsockname(fd, addrPtr, addrlenPtr) {
+      const desc = vfs2._get(fd);
+      if (desc.kind === "ninet") {
+        const name = netNameOf(desc, "getsockname");
+        writeSockaddr(
+          addrPtr,
+          addrlenPtr,
+          name ? ipv4Value(name.host) : 0,
+          name ? name.port : 0
+        );
+        return 0;
+      }
       const sk = inetDesc(fd).sock;
       writeSockaddr(addrPtr, addrlenPtr, sk.addr, sk.port);
       return 0;
     }
     function sysGetpeername(fd, addrPtr, addrlenPtr) {
+      const desc = vfs2._get(fd);
+      if (desc.kind === "ninet") {
+        const name = netNameOf(desc, "getpeername") || (desc.peer ? { host: desc.peer.host, port: desc.peer.port } : null);
+        if (!name || !name.port) return -EI.ENOTCONN;
+        writeSockaddr(addrPtr, addrlenPtr, ipv4Value(name.host), name.port);
+        return 0;
+      }
       const sk = inetDesc(fd).sock;
       if (!sk.peer) return -EI.ENOTCONN;
       writeSockaddr(addrPtr, addrlenPtr, sk.peer.addr, sk.peer.port);
@@ -17292,9 +17736,14 @@ function runWasm(wasmPath, options = {}) {
     function sysSendto(fd, ptr, len, flags, addrPtr, addrlen) {
       len = asI32(len);
       if (len < 0) return -errno.EINVAL;
+      const desc = vfs2._get(fd);
+      if (desc.kind === "ninet") {
+        const f = asI32(flags);
+        if (f & ~(MSG_NOSIGNAL | MSG_DONTWAIT)) return -EI.EOPNOTSUPP;
+        return netSendFrom(desc, ptr, len, addrPtr, addrlen);
+      }
       if (asI32(flags) !== 0) return -EI.EOPNOTSUPP;
-      const desc = inetDesc(fd);
-      const sk = desc.sock;
+      const sk = inetDesc(fd).sock;
       if (sk.shutWR) return -errno.EPIPE;
       let dstAddr;
       let dstPort;
@@ -17319,6 +17768,13 @@ function runWasm(wasmPath, options = {}) {
     function sysRecvfrom(fd, ptr, len, flags, srcPtr, addrlenPtr) {
       len = asI32(len);
       if (len < 0) return -errno.EINVAL;
+      const desc0 = vfs2._get(fd);
+      if (desc0.kind === "ninet") {
+        const f = asI32(flags);
+        if (f & ~MSG_DONTWAIT) return -EI.EOPNOTSUPP;
+        if (desc0.shutRD) return 0;
+        return netRecvInto(desc0, ptr, len, srcPtr, addrlenPtr, !!(f & MSG_DONTWAIT));
+      }
       if (asI32(flags) !== 0) return -EI.EOPNOTSUPP;
       const desc = inetDesc(fd);
       const sk = desc.sock;
@@ -17351,6 +17807,8 @@ function runWasm(wasmPath, options = {}) {
       return sysRecvfrom(fd, ptr, len, 0, 0, 0);
     }
     function sysShutdown(fd, how) {
+      const desc = vfs2._get(fd);
+      if (desc.kind === "ninet") return netShutdownDesc(desc, how);
       const sk = inetDesc(fd).sock;
       how = asI32(how);
       if (how !== SHUT_RD && how !== SHUT_WR && how !== SHUT_RDWR) return -errno.EINVAL;
@@ -17362,6 +17820,245 @@ function runWasm(wasmPath, options = {}) {
       }
       if (how === SHUT_WR || how === SHUT_RDWR) sk.shutWR = true;
       return 0;
+    }
+    function netNonblock(desc) {
+      return !!(desc.statusFlags & openFlags.NONBLOCK);
+    }
+    function netSocket(domain, type, protocol) {
+      const flags = asI32(type);
+      const baseType = flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+      if (baseType !== SOCK_STREAM && baseType !== SOCK_DGRAM) {
+        return -EI.ESOCKTNOSUPPORT;
+      }
+      const proto = asI32(protocol);
+      const wantProto = baseType === SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
+      if (proto !== 0 && proto !== wantProto) return -EI.EPROTONOSUPPORT;
+      const desc = {
+        kind: "ninet",
+        netFd: -1,
+        sockType: baseType,
+        refs: 1,
+        cloexec: !!(flags & SOCK_CLOEXEC),
+        statusFlags: flags & SOCK_NONBLOCK ? openFlags.NONBLOCK : 0,
+        peer: null,
+        shutRD: false,
+        shutWR: false
+      };
+      const fd = vfs2._alloc(desc);
+      const rc = netCall("socket", [fd, AF_INET, baseType, proto]);
+      if (rc < 0) {
+        vfs2.fds[fd] = null;
+        return rc;
+      }
+      desc.netFd = fd;
+      return fd;
+    }
+    function netBindDesc(desc, sa) {
+      return netCall("bind", [desc.netFd, ipv4Text(sa.addr), sa.port]);
+    }
+    function netNameOf(desc, method) {
+      if (!net || typeof net[method] !== "function") return null;
+      try {
+        const value = net[method](desc.netFd);
+        if (!value || typeof value !== "object") return null;
+        return { host: String(value.host ?? ""), port: Number(value.port) | 0 };
+      } catch {
+        return null;
+      }
+    }
+    function netConnectDesc(desc, sa) {
+      if (!sa.port) return -errno.EINVAL;
+      const host2 = ipv4Text(sa.addr);
+      const rc = netCall("connect", [desc.netFd, host2, sa.port]);
+      if (rc < 0) return rc;
+      desc.peer = { host: host2, port: sa.port };
+      if (desc.sockType === SOCK_DGRAM) return 0;
+      const deadline = Date.now() + NET_CONNECT_TIMEOUT_MS;
+      for (; ; ) {
+        const revents = netPollFd(desc, POLLOUT | POLLERR | POLLHUP, 250);
+        if (revents & POLLOUT) return 0;
+        if (revents & (POLLERR | POLLHUP)) {
+          const err = netCall("getsockopt", [desc.netFd, SOL_SOCKET, SO_ERROR]);
+          if (err < 0) return err;
+          if (err > 0) return -err;
+          return -EI.ECONNREFUSED;
+        }
+        if (Date.now() >= deadline) return -errno.ETIMEDOUT;
+      }
+    }
+    function netSendFrom(desc, ptr, len, addrPtr, addrlen) {
+      if (desc.shutWR) return -errno.EPIPE;
+      const bytes3 = getBytes(ptr, len);
+      let rc;
+      if (addrPtr) {
+        const sa = readSockaddrIn(addrPtr, addrlen);
+        if (!sa.port) return -errno.EINVAL;
+        if (desc.peer) return -EI.EISCONN;
+        rc = netCall("sendto", [desc.netFd, bytes3, ipv4Text(sa.addr), sa.port]);
+      } else {
+        if (!desc.peer) return -EI.ENOTCONN;
+        rc = netCall("send", [desc.netFd, bytes3]);
+      }
+      if (rc < 0) return rc;
+      return Math.min(rc, bytes3.length);
+    }
+    function netRecvRecord(desc, maxLen, nonblock) {
+      const datagram = desc.sockType === SOCK_DGRAM;
+      const method = datagram ? "recvfrom" : "recv";
+      const deadline = Date.now() + NET_IO_TIMEOUT_MS;
+      for (; ; ) {
+        if (typeof net[method] !== "function") return { n: -EI.EOPNOTSUPP };
+        const started = Date.now();
+        let record;
+        try {
+          const value = net[method](desc.netFd, maxLen);
+          record = value && typeof value === "object" ? value : { n: value };
+        } catch (err) {
+          if (DEBUG) {
+            console.error(`[linux-host] net.${method} failed: ${err?.message ?? err}`);
+          }
+          return { n: netErrorValue(err) };
+        }
+        const n = Number(record.n);
+        if (Number.isFinite(n) && n > 0) return record;
+        if (Number.isFinite(n) && n < 0 && n !== -errno.EAGAIN) return record;
+        if (n === 0 && record.eof) return record;
+        if (nonblock || netNonblock(desc)) return { n: -errno.EAGAIN };
+        if (Date.now() >= deadline) return { n: -errno.EAGAIN };
+        if (Date.now() - started < 5) sleepMs(1);
+      }
+    }
+    function netRecvInto(desc, ptr, len, srcPtr, addrlenPtr, nonblock) {
+      const record = netRecvRecord(desc, len, nonblock);
+      const n = Number(record.n);
+      if (!Number.isFinite(n) || n <= 0) return Number.isFinite(n) ? n : -errno.EIO;
+      const bytes3 = record.bytes ? import_buffer.Buffer.from(record.bytes) : import_buffer.Buffer.alloc(0);
+      const take = Math.min(len, bytes3.length);
+      if (take > 0) putBytes(ptr, bytes3.subarray(0, take));
+      if (desc.sockType === SOCK_DGRAM && srcPtr && take > 0) {
+        const host2 = record.host ?? (desc.peer ? desc.peer.host : "");
+        const port = Number(record.port ?? (desc.peer ? desc.peer.port : 0)) | 0;
+        writeSockaddr(srcPtr, addrlenPtr, ipv4Value(host2), port);
+      }
+      return take;
+    }
+    function netPollFd(desc, events, timeoutMs) {
+      const wanted = asI32(events) | POLLERR | POLLHUP | POLLNVAL;
+      const rc = netCall("poll", [desc.netFd, asI32(events), Math.max(0, timeoutMs | 0)]);
+      if (rc < 0) return 0;
+      return rc & wanted;
+    }
+    function netShutdownDesc(desc, how) {
+      how = asI32(how);
+      if (how !== SHUT_RD && how !== SHUT_WR && how !== SHUT_RDWR) return -errno.EINVAL;
+      if (how === SHUT_RD || how === SHUT_RDWR) desc.shutRD = true;
+      if (how === SHUT_WR || how === SHUT_RDWR) desc.shutWR = true;
+      return 0;
+    }
+    function netSetsockopt(fd, level, opt) {
+      vfs2._get(fd);
+      level = asI32(level);
+      opt = asI32(opt);
+      const accepted = level === SOL_SOCKET && (opt === SO_REUSEADDR || opt === SO_SNDBUF || opt === SO_RCVBUF || opt === SO_KEEPALIVE || opt === SO_LINGER) || level === IPPROTO_TCP && opt === TCP_NODELAY || level === 0 && opt === IP_TTL;
+      return accepted ? 0 : -EI.ENOPROTOOPT;
+    }
+    function netGetsockopt(fd, level, opt, optvalPtr, optlenPtr) {
+      const desc = vfs2._get(fd);
+      level = asI32(level);
+      opt = asI32(opt);
+      if (level === SOL_SOCKET && opt === SO_ERROR) {
+        const value = netCall("getsockopt", [desc.netFd, level, opt]);
+        const errnoValue = value < 0 ? -value : value;
+        if (optvalPtr) {
+          const buf = import_buffer.Buffer.alloc(4);
+          buf.writeInt32LE(errnoValue, 0);
+          putBytes(optvalPtr, buf);
+        }
+        if (optlenPtr) {
+          const len = import_buffer.Buffer.alloc(4);
+          len.writeUInt32LE(4, 0);
+          putBytes(optlenPtr, len);
+        }
+        return 0;
+      }
+      return -EI.ENOPROTOOPT;
+    }
+    function gatherIov(iovPtr, count) {
+      const parts = [];
+      let total = 0;
+      for (let i = 0; i < count; i++) {
+        const base = asU32(iovPtr) + i * IOVEC_SIZE;
+        const ptr = getU32(base);
+        const len = asI32(getU32(base + 4));
+        if (len < 0) return null;
+        if (len === 0) continue;
+        checkRange(ptr, len);
+        parts.push(getBytes(ptr, len));
+        total += len;
+      }
+      return { data: total ? import_buffer.Buffer.concat(parts, total) : import_buffer.Buffer.alloc(0), total };
+    }
+    const MSGHDR_SIZE = 28;
+    function sysNinetSendmsg(desc, msgPtr, flags) {
+      const allowed = MSG_NOSIGNAL | MSG_DONTWAIT;
+      if (asI32(flags) & ~allowed) return -EI.EOPNOTSUPP;
+      checkRange(msgPtr, MSGHDR_SIZE);
+      const dv = view();
+      const base = asU32(msgPtr);
+      const namePtr = dv.getUint32(base, true);
+      const nameLen = dv.getUint32(base + 4, true);
+      const iovPtr = dv.getUint32(base + 8, true);
+      const iovLen = dv.getInt32(base + 12, true);
+      if (iovLen < 0 || iovLen > 1024) return -errno.EINVAL;
+      const gathered = gatherIov(iovPtr, iovLen);
+      if (!gathered) return -errno.EINVAL;
+      if (namePtr) {
+        const sa = readSockaddrIn(namePtr, nameLen);
+        if (desc.peer) return -EI.EISCONN;
+        if (!sa.port) return -errno.EINVAL;
+        if (desc.shutWR) return -errno.EPIPE;
+        return netCall("sendto", [desc.netFd, gathered.data, ipv4Text(sa.addr), sa.port]);
+      }
+      if (desc.shutWR) return -errno.EPIPE;
+      if (!desc.peer) return -EI.ENOTCONN;
+      return netCall("send", [desc.netFd, gathered.data]);
+    }
+    function sysNinetRecvmsg(desc, msgPtr, flags) {
+      if (asI32(flags) & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) return -EI.EOPNOTSUPP;
+      checkRange(msgPtr, MSGHDR_SIZE);
+      const dv = view();
+      const base = asU32(msgPtr);
+      const namePtr = dv.getUint32(base, true);
+      const nameCap = dv.getUint32(base + 4, true);
+      const iovPtr = dv.getUint32(base + 8, true);
+      const iovLen = dv.getInt32(base + 12, true);
+      if (iovLen < 0 || iovLen > 1024) return -errno.EINVAL;
+      let total = 0;
+      for (let i = 0; i < iovLen; i++) {
+        const iovBase = asU32(iovPtr) + i * IOVEC_SIZE;
+        total += Math.max(0, asI32(getU32(iovBase + 4)));
+      }
+      const record = netRecvRecord(desc, total, !!(asI32(flags) & MSG_DONTWAIT));
+      const n = Number(record.n);
+      if (!Number.isFinite(n) || n <= 0) return Number.isFinite(n) ? n : -errno.EIO;
+      const bytes3 = record.bytes ? import_buffer.Buffer.from(record.bytes) : import_buffer.Buffer.alloc(0);
+      let copied = 0;
+      for (let i = 0; i < iovLen && copied < bytes3.length; i++) {
+        const iovBase = asU32(iovPtr) + i * IOVEC_SIZE;
+        const ptr = getU32(iovBase);
+        const cap = Math.max(0, asI32(getU32(iovBase + 4)));
+        if (cap === 0) continue;
+        const take = Math.min(cap, bytes3.length - copied);
+        putBytes(ptr, bytes3.subarray(copied, copied + take));
+        copied += take;
+      }
+      if (namePtr && nameCap >= SOCKADDR_IN_SIZE && desc.sockType === SOCK_DGRAM) {
+        const host2 = record.host ?? (desc.peer ? desc.peer.host : "");
+        const port = Number(record.port ?? (desc.peer ? desc.peer.port : 0)) | 0;
+        putBytes(namePtr, sockaddrIn(ipv4Value(host2), port));
+        dv.setUint32(base + 4, SOCKADDR_IN_SIZE, true);
+      }
+      return copied;
     }
     let ptySeq = 0;
     function appendQueue(queue, bytes3) {
@@ -17484,6 +18181,11 @@ function runWasm(wasmPath, options = {}) {
     }
     function closePipeFd(fd) {
       const desc = vfs2._get(fd);
+      if (desc.kind === "ninet") {
+        vfs2.fds[asI32(fd)] = null;
+        releaseNetFd(desc);
+        return true;
+      }
       if (desc.kind !== "pipe" && desc.kind !== "socket" && desc.kind !== "pty" && desc.kind !== "inet") return false;
       vfs2.fds[asI32(fd)] = null;
       if (desc.kind === "inet") {
@@ -17628,6 +18330,9 @@ function runWasm(wasmPath, options = {}) {
       len = asI32(len);
       if (len < 0) return -errno.EINVAL;
       const kind = vfs2._get(fd).kind;
+      if (kind === "ninet") {
+        return netSendFrom(vfs2._get(fd), ptr, len, 0, 0);
+      }
       if (kind === "inet") return inetWrite(fd, ptr, len);
       if (kind === "pty") return ptyWrite(fd, ptr, len);
       if (kind === "pipe" || kind === "socket") return pipeWrite(fd, ptr, len);
@@ -17639,6 +18344,11 @@ function runWasm(wasmPath, options = {}) {
       checkRange(ptr, len);
       if (len === 0) return 0;
       const kind = vfs2._get(fd).kind;
+      if (kind === "ninet") {
+        const desc = vfs2._get(fd);
+        if (desc.shutRD) return 0;
+        return netRecvInto(desc, ptr, len, 0, 0, false);
+      }
       if (kind === "inet") return inetRead(fd, ptr, len);
       if (isPipeFd(fd)) return pipeRead(fd, ptr, len);
       if (proc.signalResumeRead && asI32(fd) === 0 && kind === "std") {
@@ -17664,7 +18374,7 @@ function runWasm(wasmPath, options = {}) {
         let n;
         try {
           const kind = vfs2._get(fd).kind;
-          n = kind === "inet" ? inetWrite(fd, bufPtr, bufLen) : kind === "pty" ? ptyWrite(fd, bufPtr, bufLen) : isPipeFd(fd) ? pipeWrite(fd, bufPtr, bufLen) : vfs2.write(asI32(fd), getBytes(bufPtr, bufLen));
+          n = kind === "ninet" ? netSendFrom(vfs2._get(fd), bufPtr, bufLen, 0, 0) : kind === "inet" ? inetWrite(fd, bufPtr, bufLen) : kind === "pty" ? ptyWrite(fd, bufPtr, bufLen) : isPipeFd(fd) ? pipeWrite(fd, bufPtr, bufLen) : vfs2.write(asI32(fd), getBytes(bufPtr, bufLen));
           if (n < 0) throw new VfsError(-n);
         } catch (err) {
           if (total > 0) return total;
@@ -17689,7 +18399,9 @@ function runWasm(wasmPath, options = {}) {
         const buf = isPipeFd(fd) ? null : import_buffer.Buffer.allocUnsafe(bufLen);
         let n;
         try {
-          if (vfs2._get(fd).kind === "inet") {
+          if (vfs2._get(fd).kind === "ninet") {
+            n = netRecvInto(vfs2._get(fd), bufPtr, bufLen, 0, 0, false);
+          } else if (vfs2._get(fd).kind === "inet") {
             n = inetRead(fd, bufPtr, bufLen);
           } else if (isPipeFd(fd)) {
             n = pipeRead(fd, bufPtr, bufLen);
@@ -17746,7 +18458,10 @@ function runWasm(wasmPath, options = {}) {
     }
     function sysFstat(fd, statPtr) {
       let kstat;
-      if (vfs2._get(fd).kind === "inet") {
+      const kind = vfs2._get(fd).kind;
+      if (kind === "ninet") {
+        kstat = { ...vfs2._syntheticStdKstat(), mode: 49152, size: 0n };
+      } else if (kind === "inet") {
         const sk = vfs2._get(fd).sock;
         kstat = {
           ...vfs2._syntheticStdKstat(),
@@ -17961,6 +18676,10 @@ function runWasm(wasmPath, options = {}) {
       }
       if (desc.kind === "socket" || desc.kind === "pty") return desc.rpipe.data.length;
       if (desc.kind === "inet") return desc.sock.shutRD ? 0 : desc.sock.bytes;
+      if (desc.kind === "ninet") return null;
+      if (desc.kind === "dev") {
+        return (desc.flags & 3) === 1 ? 0 : 1;
+      }
       if (desc.kind === "std") {
         if (desc.hostFd !== 0) return null;
         if (typeof fs_shim_default.fdAvailableBytesSync === "function") {
@@ -17993,6 +18712,8 @@ function runWasm(wasmPath, options = {}) {
         return pipeEndCount(desc.wpipe, "read") > 0;
       }
       if (desc.kind === "inet") return !desc.sock.shutWR;
+      if (desc.kind === "ninet") return !desc.shutWR;
+      if (desc.kind === "dev") return (desc.flags & 3) !== 0;
       if (desc.kind === "std") return desc.hostFd === 1 || desc.hostFd === 2;
       return desc.kind === "file";
     }
@@ -18135,28 +18856,33 @@ function runWasm(wasmPath, options = {}) {
             } else {
               const readMask = POLLIN | POLLPRI | POLLRDNORM;
               const writeMask = POLLOUT | POLLWRNORM;
-              const available = fdAvailableBytes(fd);
-              if (events & readMask && available !== null && available > 0) {
-                revents |= events & readMask;
-              }
-              if (isPipeFd(fd)) {
-                const d = vfs2._get(asI32(fd));
-                if (d.kind === "inet") {
-                  if (d.sock.shutRD) revents |= POLLIN;
-                } else if (d.kind === "socket") {
-                  if (pipeEndCount(d.rpipe, "write") === 0) revents |= POLLIN | POLLHUP;
-                  if (pipeEndCount(d.wpipe, "read") === 0) revents |= POLLHUP;
-                } else {
-                  if (d.endpoint === "read" && pipeEndCount(d.pipe, "write") === 0) {
-                    revents |= POLLIN | POLLHUP;
-                  }
-                  if (d.endpoint === "write" && pipeEndCount(d.pipe, "read") === 0) {
-                    revents |= POLLHUP;
+              const desc = vfs2._get(asI32(fd));
+              if (desc.kind === "ninet") {
+                revents = netPollFd(desc, events, 0) & (events | POLLERR | POLLHUP | POLLNVAL);
+              } else {
+                const available = fdAvailableBytes(fd);
+                if (events & readMask && available !== null && available > 0) {
+                  revents |= events & readMask;
+                }
+                if (isPipeFd(fd)) {
+                  const d = desc;
+                  if (d.kind === "inet") {
+                    if (d.sock.shutRD) revents |= POLLIN;
+                  } else if (d.kind === "socket") {
+                    if (pipeEndCount(d.rpipe, "write") === 0) revents |= POLLIN | POLLHUP;
+                    if (pipeEndCount(d.wpipe, "read") === 0) revents |= POLLHUP;
+                  } else {
+                    if (d.endpoint === "read" && pipeEndCount(d.pipe, "write") === 0) {
+                      revents |= POLLIN | POLLHUP;
+                    }
+                    if (d.endpoint === "write" && pipeEndCount(d.pipe, "read") === 0) {
+                      revents |= POLLHUP;
+                    }
                   }
                 }
-              }
-              if (events & writeMask && fdWritable(fd)) {
-                revents |= events & writeMask;
+                if (events & writeMask && fdWritable(fd)) {
+                  revents |= events & writeMask;
+                }
               }
             }
           }
@@ -18170,7 +18896,43 @@ function runWasm(wasmPath, options = {}) {
         pump();
         ready = scan();
       }
-      if (ready === 0) {
+      let waitedOnBridge = false;
+      if (ready === 0 && net) {
+        const watched = [];
+        for (let i = 0; i < nfds; i++) {
+          const base = asU32(fdsPtr) + i * POLLFD_SIZE;
+          const fd = view().getInt32(base, true);
+          const events = view().getInt16(base + 4, true);
+          if (fd < 0 || events === 0 || !vfs2.hasFd(fd)) continue;
+          if (vfs2._get(fd).kind !== "ninet") continue;
+          watched.push({ fd, events });
+        }
+        if (watched.length) {
+          waitedOnBridge = true;
+          const ts = readTimespecAt(timeoutPtr, is64);
+          const timeoutMs = ts ? Math.max(0, ts[0] * 1e3 + ts[1] / 1e6) : null;
+          const deadline = timeoutMs === null ? Infinity : Date.now() + timeoutMs;
+          for (; ; ) {
+            const remaining = deadline === Infinity ? NET_POLL_SLICE_MS : Math.max(0, deadline - Date.now());
+            if (remaining === 0) break;
+            const slice = Math.min(NET_POLL_SLICE_MS, remaining);
+            for (const item of watched) {
+              if (!vfs2.hasFd(item.fd)) break;
+              if (netPollFd(vfs2._get(item.fd), item.events, slice)) break;
+            }
+            ready = scan();
+            if (ready > 0) break;
+            if (host.runnable.length) {
+              pump();
+              ready = scan();
+              if (ready > 0) break;
+            }
+            if (deadline !== Infinity && Date.now() >= deadline) break;
+            if (!watched.some((item) => vfs2.hasFd(item.fd))) break;
+          }
+        }
+      }
+      if (ready === 0 && !waitedOnBridge) {
         const ts = readTimespecAt(timeoutPtr, is64);
         if (ts) sleepMs(ts[0] * 1e3 + ts[1] / 1e6);
       }
@@ -18713,7 +19475,7 @@ function runWasm(wasmPath, options = {}) {
           view().setInt32(asU32(a1) + 4, writeFd, true);
           return 0;
         }
-        /* ---- AF_INET loopback (SOCK_DGRAM only) ---- */
+        /* ---- AF_INET sockets: loopback UDP, or options.net ---- */
         case SYS_SOCKET:
           return sysSocket(a1, a2, a3);
         case SYS_BIND:
@@ -18731,15 +19493,24 @@ function runWasm(wasmPath, options = {}) {
         case SYS_SHUTDOWN:
           return sysShutdown(a1, a2);
         case SYS_LISTEN:
-        // no stream sockets: honest EOPNOTSUPP
+        // no listen/accept model: honest EOPNOTSUPP
         case SYS_ACCEPT:
+          return -EI.EOPNOTSUPP;
         case SYS_SETSOCKOPT:
-        // no option state to back
         case SYS_GETSOCKOPT:
         case SYS_SENDMSG:
-        // iovec/control-message ABI not implemented
-        case SYS_RECVMSG:
-          return -EI.EOPNOTSUPP;
+        // no ancillary data; iovec paths are real
+        case SYS_RECVMSG: {
+          const desc = vfs2._get(asI32(a1));
+          if (desc.kind === "inet" || desc.kind === "socket") {
+            return -EI.EOPNOTSUPP;
+          }
+          if (desc.kind !== "ninet") return -EI.ENOTSOCK;
+          if (nr === SYS_SETSOCKOPT) return netSetsockopt(a1, a2, a3);
+          if (nr === SYS_GETSOCKOPT) return netGetsockopt(a1, a2, a3, a4, a5);
+          if (nr === SYS_SENDMSG) return sysNinetSendmsg(desc, a2, a3);
+          return sysNinetRecvmsg(desc, a2, a3);
+        }
         case SYS_SOCKETPAIR:
           return sysSocketpair(a1, a2, a3, a4);
         case SYS_PTY_PAIR:
@@ -19090,12 +19861,23 @@ self.addEventListener("message", (event) => {
   startMessage = message;
   resolveStart(message);
 });
+var bridge = null;
 var lastStatsAt = 0;
+var lastNetStatsAt = 0;
+var lastNetStats = null;
+function netStats(force) {
+  if (!bridge) return null;
+  const now = Date.now();
+  if (!force && now - lastNetStatsAt < 400) return lastNetStats;
+  lastNetStatsAt = now;
+  lastNetStats = bridge.stats();
+  return lastNetStats;
+}
 function publishStats(stats, force) {
   const now = Date.now();
   if (!force && now - lastStatsAt < 120) return;
   lastStatsAt = now;
-  post({ type: "stats", ...stats, elapsedMs: now - startedAt });
+  post({ type: "stats", ...stats, net: netStats(true), elapsedMs: now - startedAt });
 }
 function sha256Hex(bytes) {
   const subtle = globalThis.crypto && globalThis.crypto.subtle;
@@ -19217,6 +19999,32 @@ async function main() {
     rows: ttyRows(),
     sabBytes: config.sab.byteLength
   });
+  const assetVersion = String(
+    config.assetVersion || (() => {
+      try {
+        return new URL(self.location.href).searchParams.get("v") || "";
+      } catch {
+        return "";
+      }
+    })() || "dev"
+  );
+  bridge = await createNetBridge({
+    workerUrl: new URL(
+      `./net-worker.bundle.js?v=${encodeURIComponent(assetVersion)}`,
+      self.location.href
+    ).href,
+    config: config.net || {},
+    readyTimeoutMs: 2500
+  });
+  post({
+    type: "stage",
+    stage: "net-bridge",
+    ready: bridge.ready,
+    error: bridge.error,
+    workerUrl: bridge.workerUrl,
+    relay: String(config.net?.relayUrl || ""),
+    doh: Array.isArray(config.net?.dohEndpoints) ? config.net.dohEndpoints.length : null
+  });
   const baseUrl = new URL("./", self.location.href);
   const manifest = await fetchManifest(baseUrl);
   post({
@@ -19278,7 +20086,8 @@ async function main() {
         // ${PWD} each time ash prints PS1.  Never hardcode "/ # ".
         PS1: "${PWD} # "
       },
-      hostExec: { enabled: false }
+      hostExec: { enabled: false },
+      net: bridge.ready
     }
   });
   let rc = 1;
@@ -19297,6 +20106,9 @@ async function main() {
       // V1-V3 host process spawn is deliberately OFF: every applet must
       // be the guest wasm module executed by the in-Worker host.
       hostExec: { enabled: false },
+      // Real AF_INET via the nested worker when its handshake succeeded;
+      // absent keeps the host's loopback-only datagram model.
+      net: bridge.net ?? void 0,
       verbose: false
     });
   } catch (err) {
@@ -19308,11 +20120,17 @@ async function main() {
   Atomics.notify(ctrl, TTY_INDEX.OUT_CLOSED);
   const stats = ttyStats();
   publishStats(stats, true);
+  const finalNet = netStats(true);
+  if (bridge) {
+    bridge.terminate();
+    bridge = null;
+  }
   post({
     type: "exit",
     rc,
     error,
     stats,
+    net: finalNet,
     hostStdout: __hostStdout(),
     hostStderr: __hostStderr(),
     elapsedMs: Date.now() - startedAt,

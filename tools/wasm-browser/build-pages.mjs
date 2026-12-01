@@ -9,6 +9,7 @@
  *     agent.html           (legacy uya-agent TUI: web/index-tui.html)
  *     alpine-page.js       (xterm + SAB page driver)
  *     alpine-worker.bundle.js (real linux-host/vfs + minimal BusyBox image)
+ *     net-worker.bundle.js (nested DoH + WebSocket relay for guest sockets)
  *     tty-layout.mjs       (SAB layout shared by page and worker)
  *     image.json           (image manifest)
  *     image/**             (manifest-listed files, e.g. image/bin/busybox)
@@ -86,6 +87,7 @@ const ALPINE_FILES = [
   ['index.html', 'index.html'],
   ['alpine-page.js', 'alpine-page.js'],
   ['alpine-worker.bundle.js', 'alpine-worker.bundle.js'],
+  ['net-worker.bundle.js', 'net-worker.bundle.js'],
   ['tty-layout.mjs', 'tty-layout.mjs'],
   ['image.json', 'image.json'],
 ];
@@ -109,7 +111,7 @@ const LICENSE_FILES = [
  * root-relative asset reference into the deployed site. */
 const TEXT_FILES = ['index.html', 'agent.html', 'tui.js', 'config.js',
   'host-worker.js', 'net-worker.js', 'coi-serviceworker.js',
-  'alpine-page.js', 'tty-layout.mjs'];
+  'alpine-page.js', 'net-worker.bundle.js', 'tty-layout.mjs'];
 
 /* Environment variables that become window.__B3_DEFAULTS__.  A key is
  * deliberately absent: the site can prefill a relay/base/model, never a secret. */
@@ -399,6 +401,8 @@ export async function buildPages(options = {}) {
   }
   await statFile(path.join(ALPINE, 'alpine-worker.bundle.js'),
     'Alpine worker bundle', 100000);
+  await statFile(path.join(ALPINE, 'net-worker.bundle.js'),
+    'Alpine net worker bundle', 8192);
   const imageDir = await fsp.stat(ALPINE_IMAGE).catch(() => null);
   if (!imageDir || !imageDir.isDirectory()) {
     throw new Error('Alpine image directory missing: ' + ALPINE_IMAGE);
@@ -496,12 +500,15 @@ export async function buildPages(options = {}) {
   }
   const workerBytes = (await fsp.stat(
     path.join(dist, 'alpine-worker.bundle.js'))).size;
+  const netWorkerBytes = (await fsp.stat(
+    path.join(dist, 'net-worker.bundle.js'))).size;
 
   if (!quiet) {
     log('dist: ' + path.relative(REPO_ROOT, dist));
     log('index.html = wasm Alpine BusyBox TTY (web/alpine/index.html)');
     log('agent.html = legacy uya-agent TUI (web/index-tui.html)');
-    log('alpine worker (' + workerBytes + ' B) + image.json (' +
+    log('alpine worker (' + workerBytes + ' B) + net worker (' +
+      netWorkerBytes + ' B) + image.json (' +
       alpine.manifest.entries.length + ' entries) + image/bin/busybox (' +
       alpine.busybox.bytes + ' B, sha256 ' + alpine.busybox.sha256 + ')');
     log('licenses/: ' + licenseChecks.join(' '));
@@ -521,6 +528,7 @@ export async function buildPages(options = {}) {
     licenses: { dir: 'licenses/', files: LICENSE_FILES },
     alpine: {
       workerBytes,
+      netWorkerBytes,
       imageEntries: alpine.manifest.entries.length,
       imageFiles: alpine.files.length,
       busyboxBytes: alpine.busybox.bytes,

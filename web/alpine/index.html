@@ -33,6 +33,11 @@
 	footer { margin-top:12px; color:var(--dim); max-width:1000px; }
 	footer p { margin:6px 0; }
 	footer code { color:var(--fg); }
+	#relay-input { background:#0d1117; color:var(--fg); border:1px solid var(--line);
+	               border-radius:5px; padding:2px 6px; font:inherit; width:320px; }
+	#relay-save { background:#21262d; color:var(--fg); border:1px solid var(--line);
+	              border-radius:5px; padding:2px 9px; font:inherit; cursor:pointer; }
+	#net-hint { color:var(--dim); }
 </style>
 <!-- GitHub Pages cannot send COOP/COEP; this registers itself only when the
      document is not already cross-origin isolated. -->
@@ -54,6 +59,12 @@
 	<span>guest bytes <b id="kv-bytes">0</b></span>
 	<span>stage <b id="kv-stage">boot</b></span>
 </div>
+<div class="rowline">
+	<span>relay <input id="relay-input" type="text" spellcheck="false"
+		placeholder="wss://relay.example/connect" autocomplete="off"></span>
+	<button id="relay-save" type="button">Save relay</button>
+	<span id="net-state">network: not configured</span>
+</div>
 <div id="termwrap"><div id="term"></div></div>
 <pre id="err" hidden></pre>
 <footer>
@@ -70,24 +81,37 @@
 		through the output ring; click the terminal if it is not focused.
 	</p>
 	<p>
-		<code>help</code> (or <code>?</code>) shows the 43 BusyBox applets plus
+		<code>help</code> (or <code>?</code>) shows the 46 BusyBox applets plus
 		the separate <code>apk</code> binary, and <code>busybox --list</code>
 		(or <code>ls /bin; ls /usr/bin</code>) is the guest's own list.
 		<code>/usr/bin/apk</code> is real apk-tools 2.14.13 (wasm32) and
 		<code>/repo/wasm</code> is a local wasm-only package repository:
 		<code>apk add --allow-untrusted --repository /repo/wasm hello</code>,
 		then <code>hello</code>, <code>apk info</code>, <code>apk del hello</code>.
-		Official Alpine x86_64 packages are not usable here: there is no
-		network/TLS or signature chain, and x86 ELF cannot run in this wasm
-		guest. <code>git</code> and <code>wget</code> are also absent.
+		Official Alpine x86_64 packages are not usable here: x86 ELF cannot run
+		in this wasm guest. <code>wget</code> is built in (HTTP and HTTPS) and
+		<code>git</code> is absent.
 		<code>clear</code> clears the screen locally. Local echo and the help
 		text are page UI, not guest output.
+	</p>
+	<p id="net-hint">
+		Network: <code>nslookup</code> resolves names over DNS-over-HTTPS
+		(configure the endpoint with <code>?doh=https://…/dns-query</code>).
+		External TCP (<code>nc</code>, <code>wget</code>) needs a
+		WebSocket&nbsp;&rarr;&nbsp;TCP relay: set one with
+		<code>?relay=wss://…/connect</code> or the relay field above; without a
+		relay it reports a clean error instead of hanging. HTTP stays plaintext
+		all the way to the relay, and HTTPS uses BusyBox's internal TLS
+		<b>without certificate verification</b> &mdash; this is not a secure
+		general-purpose client. The guest's virtual <code>/etc/resolv.conf</code>
+		points at 127.0.0.1:53, which the Worker answers; no guest binary
+		dials DNS directly.
 	</p>
 	<p>
 		<a href="./licenses/NOTICE.md">Licenses and notices</a> for BusyBox,
 		apk-tools, musl, the wasm package and this page.
 	</p>
 </footer>
-<script type="module" src="./alpine-page.js?v=8"></script>
+<script type="module" src="./alpine-page.js?v=10"></script>
 </body>
 </html>
