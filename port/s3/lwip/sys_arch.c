@@ -331,8 +331,25 @@ sys_thread_t sys_thread_new(const char *name, lwip_thread_fn thread,
         t = (int)s3_w2c_task_create(name, (void *)s_thread_thunk, 0,
                                     (u32_t)prio, (u32_t)stacksize);
         g_lwip_stage[5] = (unsigned int)t;
-        { extern unsigned int os_task_count(void);
-          s3_ets_printf("[lwip] tcpip=%d cnt=%u\n", t, os_task_count()); }
+        /* §P1 ★★★★★ **必须走 s3_w2c 的窗口化壳，不能直调 os_task_count。**
+         *
+         * 本轮 GDB 单步铁证（P1 镜像，pc=0x42090bc3 `call8 os_task_count`）：
+         *   执行前 pc=42090bc1 a0=820906c6 wb=4 ws=0x14
+         *   执行后 pc=42021f04 a0=820906c6 wb=4 ws=0x14
+         * 即 `call8` **只把返回地址写进"未来被调者"的 a0 槽并置
+         * PS.CALLINC=2，真正轮转窗口的是被调者的 `entry`**。而
+         * `os_task_count` 是 call0 内核函数（`l32r/movi/loop/ret.n`，没有
+         * entry）⇒ 窗口不轮转，它看到的 a0 还是调用者 `sys_thread_new`
+         * 自己的返回地址 0x820906c6（= tcpip_init+0x4a 带 CALLINC 标记），
+         * `ret.n`=jx a0 直接跳到 0x820906c6（未映射）⇒ EXCCAUSE=0x14、
+         * pc=0x820906c6、vaddr=0x820906c4，tcpip 线程一个字节都没跑就停在
+         * wifi 主任务的栈上。
+         *
+         * 这正是 w2c.S 文件头写的"windowed 单元直调 call0 内核符号"坑；
+         * 表里早就有现成的 `s3_w2c_task_count` 壳（entry a1,160 → callx0 →
+         * retw），换成它即可。 */
+        { extern unsigned int s3_w2c_task_count(void);
+          s3_ets_printf("[lwip] tcpip=%d cnt=%u\n", t, s3_w2c_task_count()); }
         g_lwip_stage[4] = 0x542u;
         g_next_task_windowed = saved;
         if (t <= 0) {
