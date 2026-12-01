@@ -114,7 +114,7 @@ static const char f_w2_03[] = "[w2]prf fail\n";
 __attribute__((section(".flash.rodata")))
 static const char f_w2_04[] = "[w2]m2 mic fail\n";
 __attribute__((section(".flash.rodata")))
-static const char f_w2_05[] = "[w2]m2 len=%u ie=%u rc=%d\n";
+static const char f_w2_05[] = "[w2]m2 len=%u ie=%u rc=%d itx=%d\n";
 __attribute__((section(".flash.rodata")))
 static const char f_w2_06[] = "[w2]m1 ki=%x rp=%x%x an=%x%x st=%u\n";
 __attribute__((section(".flash.rodata")))
@@ -398,6 +398,7 @@ static void supp_make_ptk(void)
 __attribute__((section(".flash.text"), noinline))
 static int supp_raw_tx(u32 elen)
 {
+    extern int s3_wifi_tx_cache_drain(void);
     u8 *f = g_s.frm;
     u32 i;
     int rc;
@@ -427,6 +428,22 @@ static int supp_raw_tx(u32 elen)
     s3_ets_printf(f_w2_25,
                   (u32)f[0] | ((u32)f[1] << 8),
                   32u + elen, (u32)g_s.txseq, rc);
+    /* §3800 ★★★★★ **rc=0 只代表 eb 进了库的 `s_tx_cacheq`。**
+     *
+     * 反汇编 `ieee80211_post_hmac_tx`(0x40382d4c)：它把 eb 链进
+     * `s_tx_cacheq`(0x3fcd8288) 后调 `pp_post(5, 0)` —— 这条消息的
+     * 处理器是 `ieee80211_output_process`(0x403820b4)，**只有 ppTask 会消费**，
+     * 而本端口 ppTask 不跑、且 `__wrap_pp_post` 把 `data==0` 的消息丢弃
+     * ⇒ 帧永远停在 cacheq 里（真板：`[w2]rawtx rc=0` 但无 `[t1]`，
+     * `[td] qput=14 qget=1`）。
+     *
+     * 注意**不能**在 `__wrap_pp_post` 里同步跑处理器：`esp_wifi_80211_tx`
+     * 是先拿 `g_wifi_global_lock`、调完 post_hmac_tx **之后**才解锁
+     * （0x42031c89 post → 0x42031c91..9b unlock），在锁内再进
+     * `ieee80211_output_process` 会自锁。这里在库函数返回（锁已释放）后
+     * 由端口自己把 cacheq 抽干，并立即把 eb 交给 MAC。
+     * 返回 >0 表示抽了几条；失败不影响 rc（帧已入队）。 */
+    if (rc == 0) { (void)s3_wifi_tx_cache_drain(); }
     return rc;
 }
 
@@ -442,6 +459,7 @@ static void supp_send_msg2(void)
     u32 flen = 14u + elen;
     static u32 s_dumped;                 /* .bss：每次启动清零 */
     int rc;
+    int itx = 0;
     int raw = 0;
 
     memcpy(f, g_s.ap, 6);
@@ -472,6 +490,7 @@ static void supp_send_msg2(void)
      * 未关联态库稳定返回 0x3006(ESP_ERR_WIFI_STATE) ⇒ 退回端口裸 TX，
      * 两者用的是同一套 `ic_tx_pkt`。两条都失败才打 `[w2]m2 tx fail`。 */
     rc = esp_wifi_internal_tx(0, f, (unsigned short)flen);
+    itx = rc;
     if (rc != 0) {
         raw = 1;
         flen = 32u + elen;
@@ -480,7 +499,7 @@ static void supp_send_msg2(void)
     }
     g_s.tx_rc = (u32)rc;
     g_s.st = 2u;
-    s3_ets_printf(f_w2_05, flen, ie, rc);
+    s3_ets_printf(f_w2_05, flen, ie, rc, itx);
     /* §3720 首次发 M2 后把整帧 + PMK/PTK/两个 nonce 一次性转储。
      * 放在发送**之后**，不让串口输出拖慢握手；宿主上用 python 的
      * hashlib/hmac 独立复算 PMK→PTK→MIC 与之逐字节比对。 */

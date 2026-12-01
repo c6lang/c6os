@@ -15880,6 +15880,105 @@ void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
     }
 }
 
+/* ==========================================================================
+ * §3800 数据帧 TX：把库的 `s_tx_cacheq` 抽干并立即交给 MAC
+ *
+ * 端点反汇编（本轮）：
+ *   `esp_wifi_80211_tx`(0x42031ba4) → `ieee80211_post_hmac_tx`(0x40382d4c)：
+ *       *(u32*)(*(s_tx_cacheq+4)) = eb;  *(s_tx_cacheq+4) = eb+40;
+ *       pp_post(5, 0);
+ *   ppq==5 的处理器是 `ieee80211_output_process`(0x403820b4)（ppTask 分派表
+ *   index 5），它从 `s_tx_cacheq`(0x3fcd8288) 弹一条 eb，走
+ *   `config_is_cache_tx_buf_enabled()` → `ppTxPkt(eb,1)`；对 raw eb
+ *   （lmac flags bit14 = esp_wifi_80211_tx 置的）先调
+ *   `ieee80211_output_raw_process`(0x42031884) 做完整帧头/seq/DMA 编程。
+ *
+ * 本端口 ppTask 不跑，`__wrap_pp_post` 又把 `data==0` 的 ppq5 消息丢弃
+ * ⇒ 真板 `[w2]rawtx rc=0` 之后 eb 一直躺在 cacheq（`[td] qput=14 qget=1`、
+ * 没有 data 的 `[t1]`）。
+ *
+ * 处理：**在库函数返回、全局锁已释放之后**（不能放进 `__wrap_pp_post`：
+ * `esp_wifi_80211_tx` 是先拿 `g_wifi_global_lock`、调完 post_hmac_tx 才解锁，
+ * 锁内再进 `ieee80211_output_process` 会自锁）由端口同步调用库自己的 ppq5
+ * 处理器抽帧，再按 AUTH/ASSOC 已经验证过的做法立即
+ * `lmacTxFrame` + `hal_mac_tx_set_ppdu`/`hal_mac_txq_enable`。
+ * ========================================================================== */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_tdf[] = "[w2]df n=%u r=%d\n";
+
+__attribute__((section(".flash.text"), noinline))
+void s3_tx_data_kick(u32 eb)
+{
+    extern void lmacTxFrame(void *eb2, int q);
+    u32 lm, hi, ac, pTxRx, node, guard = 0u, found = 0u, inst;
+    volatile u32 *hd, *tl;
+
+    if (eb < 0x3f000000u || eb >= 0x40000000u) { return; }
+    lm = *(volatile u32 *)(void *)(eb + 44u);
+    if (lm < 0x3f000000u || lm >= 0x40000000u) { return; }
+    /* AC 在 `lmac+16` 的 bits 20..23（与 s3_tx_frame_dump 的 [t2] 同源）。 */
+    hi = *(volatile u32 *)(void *)(lm + 16u);
+    ac = (hi >> 20) & 0xFu;
+    pTxRx = *(volatile u32 *)(void *)0x3fcef954u;
+    if (pTxRx < 0x3f000000u || pTxRx >= 0x40000000u || ac > 4u) { return; }
+    /* 从该 AC 的链表里摘掉自己（和 assoc 分支同一套指针约定）。 */
+    hd = (volatile u32 *)(void *)(pTxRx + ac * 48u + 32u);
+    tl = (volatile u32 *)(void *)(pTxRx + ac * 48u + 36u);
+    node = *hd;
+    if (node == eb) {
+        *hd = *(volatile u32 *)(void *)(eb + 40u);
+        if (*hd == 0u) { *tl = (u32)hd; }
+        found = 1u;
+    } else {
+        while (guard < 32u && node >= 0x3f000000u && node < 0x40000000u) {
+            u32 nx = *(volatile u32 *)(void *)(node + 40u);
+
+            guard++;
+            if (nx == eb) {
+                *(volatile u32 *)(void *)(node + 40u) =
+                    *(volatile u32 *)(void *)(eb + 40u);
+                if (*tl == eb + 40u) { *tl = node + 40u; }
+                found = 1u;
+                break;
+            }
+            if (nx == 0u || nx == node) { break; }
+            node = nx;
+        }
+    }
+    /* 没在队列里 ⇒ `ppTxPkt` 内部已走"真正提交"分支（desc+24 时间戳），
+     * 不要再发一次。 */
+    if (found == 0u) { return; }
+    /* `lmacTxFrame` 只接受 AC 状态 0/3/4（其它值 → `j self` 自旋）；
+     * 与 AUTH/ASSOC 的处理一致，先清成 0。 */
+    inst = *(volatile u32 *)(void *)0x3ff1ee58u;
+    if (inst >= 0x3f000000u && inst < 0x40000000u) {
+        *(volatile u8 *)(void *)(inst + ac * 40u + 18u) = 0u;
+    }
+    lmacTxFrame((void *)eb, (int)ac);
+    s3_tx_ppdu_kick(eb, ac, 0u);
+}
+
+__attribute__((section(".flash.text"), noinline))
+int s3_wifi_tx_cache_drain(void)
+{
+    extern int ieee80211_output_process(void);
+    extern int s3_ets_printf(const char *, ...);
+    u32 i, eb, n = 0u;
+    int last = 0;
+
+    for (i = 0u; i < 4u; i++) {
+        eb = *(volatile u32 *)(void *)0x3fcd8288u;   /* s_tx_cacheq.head */
+        if (eb < 0x3f000000u || eb >= 0x40000000u) { break; }
+        last = ieee80211_output_process();
+        n++;
+        /* 诊断门限在 s3_tx_frame_dump 内部（前 4 帧），发送动作不受它限制。 */
+        s3_tx_frame_dump(eb, last);
+        s3_tx_data_kick(eb);
+    }
+    s3_ets_printf(s3_tdf, (unsigned)n, last);
+    return (int)n;
+}
+
 extern u32 __real_ic_tx_pkt(u32);
 volatile u32 g_s3_txret = 0u;      /* §715: ppTxPkt 返回值（非 0 = TX 被拒） */
 volatile u32 s3_lmac_tx_n = 0u;    /* §2469: lmacTxFrame 被调用次数（蹦床统计） */
