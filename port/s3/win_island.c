@@ -1285,13 +1285,27 @@ u32 s3_win_wifi_main(void)
                 s3_ets_printf("[wifi] 已关联（DHCP 见下）\n");
                 s3_wifi_dump_osi("关联成功");
                 s3_wifi_dump_events("关联成功");
-#ifndef S3_NO_TCPIP_TASK
-                (void)c6_lwip_start_dhcp();
-                if (c6_lwip_wait_ip(20000) != 0) {
-                    WSTAGE(0x1023u);
-                    c6_lwip_print_ip();
-                } else {
-                    s3_ets_printf("[lwip] DHCP 超时\n");
+#if defined(S3_NO_TCPIP_TASK)
+                /* 整段 lwIP 已在上面 `c6_lwip_start` 那处跳过，这里什么都不做。 */
+#elif defined(S3_NO_DHCP)
+                /* §4011 **P1 闸门**：只验"tcpip 线程建得出来、WiFi 主任务还活"，
+                 * 不启动 DHCP —— AP 不在空口时 DHCP 必然等满 20 s 超时，
+                 * 白白占掉烧板窗口，也让 P1 的判据（[stk]/[lwip] tcpip）被噪声淹没。
+                 * P2/P3 验完 tcpip 线程是好的之后，构建脚本去掉这个宏即可放开。 */
+                s3_ets_printf("[lwip] dhcp skipped (S3_NO_DHCP)\n");
+#else
+                /* §4013 ★★★★★ P2/P3：DHCP 改由 **tcpip 线程** 启动
+                 * （`c6_lwip_start_dhcp` 内部走 `tcpip_try_callback`）。
+                 * 等地址期间 `c6_lwip_wait_ip` 会泵 `s3_wifi_isr_poll()` ——
+                 * 这个端口的收包不是中断驱动，不泵的话 DHCP OFFER/ACK
+                 * 根本进不了 lwIP（见 /tmp/dhcp-plan.md 结论 3）。 */
+                if (c6_lwip_start_dhcp() == 0) {
+                    if (c6_lwip_wait_ip(20000) != 0) {
+                        WSTAGE(0x1023u);
+                        c6_lwip_print_ip();
+                    } else {
+                        s3_ets_printf("[lwip] DHCP 超时\n");
+                    }
                 }
 #endif
             }
@@ -1306,10 +1320,26 @@ u32 s3_win_wifi_main(void)
         s3_ets_printf("[lwip] polled %u\n", (unsigned)n);
 #ifdef S3_WITH_HTTPS
         {
+            /* §4012 ★★★★★ HTTPS 验收接线：`c6_https_demo()` 在 ELF 里一直存在
+             * （`nm` 有 `T c6_https_demo`）却**没有任何调用点**，所以之前
+             * 就算 DHCP 拿到地址也不会去打 www.qq.com。这里在 IP 就绪后才调，
+             * 避免 AP 不在时 `getaddrinfo` 在 DNS 上白等（lwIP 的
+             * netconn_gethostbyname 没有超时上限）。
+             * 地址来自 `c6_lwip_wait_ip` / `c6_lwip_print_ip` 记录进
+             * `g_s3_got_ip4` 的那一份（见 c6_lwip_port.c §4013）。 */
             extern int c6_https_demo(void);
-            int hrc = c6_https_demo();
+            extern unsigned int c6_lwip_got_ip4(void);
+            unsigned int ip4 = c6_lwip_got_ip4();
+            int hrc;
 
-            s3_ets_printf("[https] demo rc=%d\n", hrc);
+            if (ip4 != 0u) {
+                hrc = c6_https_demo();
+                s3_ets_printf("[https] demo rc=%d\n", hrc);
+            } else {
+                /* 本轮 AP 不在空口 ⇒ 预期就走这条；AP 回来后这里应变成
+                 * `[https] status=200` / `[https] title ok`。 */
+                s3_ets_printf("[https] skipped (no ip)\n");
+            }
             WSTAGE(0x1020u);
         }
 #endif

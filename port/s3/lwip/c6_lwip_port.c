@@ -448,8 +448,43 @@ int c6_lwip_start(const unsigned char *mac)
 /* §960: dhcp_start 必须在 tcpip 线程里执行 —— 见 c6_lwip_start_dhcp 的说明。 */
 static void c6_dhcp_start_cb(void *arg)
 {
-    s3_ets_printf("[lwip] dhcbcb\n");
+    /* 这一行只有在 tcpip 线程里才会打出来 ⇒ 它就是"回调真的在 tcpip 上下文跑了"
+     * 的判据（AP 回来后串口应看到 `[lwip] dhcbcb`）。 */
+    s3_ets_printf("[lwip] dhcbcb (in tcpip thread)\n");
     (void)dhcp_start((struct netif *)arg);
+}
+
+/* ---- §4013 GOT_IP：DHCP 拿到的地址 ----
+ * DHCP OFFER/ACK 的落地判据是 netif 的地址从 0.0.0.0 变成实际地址。
+ * 这里把首次观测到的地址记成点分十进制字符串 + 一份主机序整数：
+ *   · 串口判据是 **`GOT_IP 192.168.68.120`**（只打一次，避免等 IP 的轮询刷屏）；
+ *   · 整数给 win_island 判"要不要跑 HTTPS"（`c6_lwip_got_ip4()`）。
+ * 用整数而不是指针，是因为 HTTPS 调用点在另一个函数里，不能依赖 netif 还活着。 */
+volatile unsigned int g_s3_got_ip4 = 0u;   /* 主机序；0 = 还没拿到 */
+static unsigned int s_got_ip_printed = 0u;
+
+unsigned int c6_lwip_got_ip4(void)
+{
+    return g_s3_got_ip4;
+}
+
+/* 记录地址（并只打一次 GOT_IP）。返回 1 = 已有地址。 */
+static int c6_lwip_note_ip(const ip4_addr_t *a)
+{
+    const u8_t *b;
+
+    if (a == 0 || a->addr == 0u) {
+        return 0;
+    }
+    b = (const u8_t *)(const void *)a;
+    g_s3_got_ip4 = ((unsigned int)b[0] << 24) | ((unsigned int)b[1] << 16) |
+                   ((unsigned int)b[2] << 8) | (unsigned int)b[3];
+    if (s_got_ip_printed == 0u) {
+        s_got_ip_printed = 1u;
+        /* ★ 验收字符串，格式固定：`GOT_IP <a.b.c.d>`（DHCP 分配，!= 静态假设） */
+        s3_ets_printf("GOT_IP %u.%u.%u.%u\n", b[0], b[1], b[2], b[3]);
+    }
+    return 1;
 }
 
 /* 关联成功之后再启动 DHCP（§253）。 */
@@ -466,23 +501,23 @@ int c6_lwip_start_dhcp(void)
         return -1;
     }
     s3_ets_printf("[lwip] sd ok\n");
-    /* §960: §959 把 tcpip 线程真正拉起来之后，dhcp_start 就不能再从这个
-     * （WiFi 主任务）上下文直接调了：它要 udp_new/udp_bind/udp_connect 并挂
-     * dhcp_fine_tmr，而 tcpip 线程此刻正在跑 sys_timeouts —— 两边并发改同一份
-     * dhcp 状态。tcpip_callback() 是**阻塞版**（tcpip.h:88 的宏
-     * `block != 0 ? tcpip_callback : tcpip_try_callback` 印证），
-     * 回调在 tcpip 线程里执行完才返回。 */
-    /* §1501 ★ 改用**非阻塞版**。`tcpip_callback` 会阻塞等 tcpip 线程执行完，
-     * 而 tcpip 线程（prio 2）只能在我们让出时运行，我们又要等它回来 ——
-     * 真板表现就是 `[wifi] 已关联` 之后**再无任何输出**。
-     * `tcpip_try_callback` 只投递消息、立刻返回，tcpip 线程下次拿到 CPU
-     * 时自然会执行它。 */
-    /* §1514 ★ 绕过 tcpip 线程：真板已证明"tcpip 线程一旦被调度就再也不会
-     * 返回"（阻塞/唤醒路径在 windowed 切换下不可靠，日志精确停在
-     * `[lwipt] go`、切换计数只有 4）。而 DHCP 只需要在 netif 上发起
-     * DISCOVER，不依赖 tcpip 线程的 mailbo。这里直接调用。 */
-    s3_ets_printf("[lwip] dhcp 直调\n");
-    c6_dhcp_start_cb((void *)netif_default);
+    /* §4013 ★★★★★ P2：把 `dhcp_start()` 真正投进 **tcpip 线程**。
+     *
+     * 历史两次来回（都在本函数里留了记录）：
+     *   · §1501 用 `tcpip_callback`（阻塞版）→ tcpip 线程 prio 2 只能在我们
+     *     让出时跑，我们又在等它返回 ⇒ `[wifi] 已关联` 之后再无输出；
+     *   · §1514 干脆直调 `dhcp_start` → 绕开 tcpip 线程，DHCP 定时器没人驱动。
+     * 现在条件变了：P0 把 WiFi 主任务栈降到 7168，tcpip 的 8192 真的建得出来
+     * （`[lwip] tcpip=1`），所以**非阻塞版** `tcpip_try_callback` 才是正解 ——
+     * 它只往 tcpip_mbox 投一条消息就返回，不会卡住 WiFi 主任务；
+     * `dhcp_start` 在 tcpip 线程里跑，dhcp_fine_tmr/dhcp_coarse_tmr 由同线程
+     * 的 `sys_timeouts` 驱动，不存在并发改同一份 dhcp 状态的问题。
+     * 失败（mbox 满/线程不在）时返回非 0，调用方据此不再傻等 IP。 */
+    if (tcpip_try_callback(c6_dhcp_start_cb, (void *)netif_default) != ERR_OK) {
+        s3_ets_printf("[lwip] dhcp post 失败\n");
+        return -1;
+    }
+    s3_ets_printf("[lwip] dhcp post ok\n");
     LWSTAGE(0x212);
     return 0;
 }
@@ -499,6 +534,13 @@ void c6_lwip_poll(void)
  * tcpip 线程驱动（§959），这里只定期让出 CPU 并检查地址。
  * 返回 1 = 拿到地址（非 0 且不是 0.0.0.0）。 */
 extern unsigned int s3_w2c_task_delay(unsigned int ticks);
+/* §4013 ★★★★★ P3：**DHCP 等待期必须泵 WiFi RX。**
+ * 这个端口的收包不是中断驱动：帧要靠 `s3_wifi_isr_poll()` 主动去
+ * `lmacProcessRxSucData`/`wdevProcessRxSucDataAll` 里取（wifi_glue.c:5606）。
+ * 之前它只在 `s3_wifi_wait_connected` 和扫描驻留里被调，DHCP 等待循环只做
+ * `s3_w2c_task_delay(1)` ⇒ OFFER/ACK 永远进不了 lwIP（/tmp/dhcp-plan.md 结论 3）。
+ * 加在**同一任务上下文**里，和 EAPOL 握手复用同一个泵，不需要额外线程。 */
+extern void s3_wifi_isr_poll(void);
 
 int c6_lwip_wait_ip(int ms)
 {
@@ -508,10 +550,11 @@ int c6_lwip_wait_ip(int ms)
         if (netif_default != 0) {
             const ip4_addr_t *a = netif_ip4_addr(netif_default);
 
-            if (a != 0 && a->addr != 0u) {
+            if (c6_lwip_note_ip(a)) {
                 return 1;
             }
         }
+        s3_wifi_isr_poll();          /* 泵一帧 RX（DHCP OFFER/ACK 靠它进栈） */
         s3_w2c_task_delay(1u);
         waited = waited + 10;
     }
@@ -530,10 +573,13 @@ void c6_lwip_print_ip(void)
         const ip4_addr_t *a = netif_ip4_addr(netif_default);
         const ip4_addr_t *m = netif_ip4_netmask(netif_default);
         const ip4_addr_t *g = netif_ip4_gw(netif_default);
-        const u8_t *ab = (const u8_t *)a;
-        const u8_t *mb = (const u8_t *)m;
-        const u8_t *gb = (const u8_t *)g;
+        const u8_t *ab = (const u8_t *)(const void *)a;
+        const u8_t *mb = (const u8_t *)(const void *)m;
+        const u8_t *gb = (const u8_t *)(const void *)g;
 
+        /* 可能在 wait_ip 之后才被调用（或者 wait_ip 超时的那一路），
+         * 这里补记一次，保证 `GOT_IP` 一定会打出来。 */
+        (void)c6_lwip_note_ip(a);
         s3_ets_printf("[lwip] ip=%u.%u.%u.%u mask=%u.%u.%u.%u gw=%u.%u.%u.%u\n",
                    ab[0], ab[1], ab[2], ab[3], mb[0], mb[1], mb[2], mb[3],
                    gb[0], gb[1], gb[2], gb[3]);

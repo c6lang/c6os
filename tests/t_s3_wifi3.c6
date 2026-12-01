@@ -171,7 +171,19 @@ void os_main(void)
      * lwIP 的 tcpip 任务要 8192 建不出来（`[lwip] tcpip=-3`），
      * 没有 lwIP 就永远拿不到 IP，HTTPS 无从谈起。
      * 改成 12288 + 12288(ppTask) = 24576，余 8192 正好给 tcpip。 */
-    s3_beacon(2u, (u32)os_task_create("wifi", s3_win_wifi_main_task, 0, 1u, 12288u));
+    /* §4010 ★★★★★ 12288 -> 7168：**给 tcpip 线程腾出 8192 B 的全部预算**。
+     *
+     * 栈池只有 32768 B（`port/s3/ctx.c:92`），而池**一个字节也涨不了**
+     * （`link.ld` 的 `ASSERT(_stack_limit + 0x1000 <= _stack_top)` 只剩几十字节）。
+     * 实测账（12 月 1 日 /tmp/cap-eb.txt）：
+     *   池底护栏 256 + 本任务 12288 + 库任务 16384 = 28928
+     *   ⇒ tcpip 要 8192 时 `28928 + 8192 = 37120 > 32768` 必然失败
+     *   （`[lwip] tcpip=-3` / RTC 0x50000BE0），lwIP 线程根本建不出来。
+     * 降到 7168：`256 + 7168 + 16384 + 8192 = 32000`，余 768 B。
+     * 余量依据：同一轮抓包里本任务高水位 `[stk] id=1 used=2792/12288`
+     * （§2382 之前的 supplicant 版本是 3352），7168 仍有一倍以上余量。
+     * **注意**：7168 是硬上限的近邻（7936 就到 32768 整），别再往上调。 */
+    s3_beacon(2u, (u32)os_task_create("wifi", s3_win_wifi_main_task, 0, 1u, 7168u));
     g_next_task_windowed = 0u;
 #endif
     pstr("M4 task wifi ok\n");

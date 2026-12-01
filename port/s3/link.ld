@@ -43,6 +43,24 @@ SECTIONS
     *(.flash.rodata.desc)
     *(.flash.rodata) *(.flash.rodata.*)
     *(.rodata.flash*)
+    /* §4014 ★★★★★ DRAM **零余量**：`.rodata`（含全部格式串/中文字面量）默认落在
+     * `.data` 输出段里（见下面 `.data : { *(.rodata*) … } > DRAM`），
+     * 而本镜像在 link.ld:196 的 `ASSERT(_stack_limit + 0x1000 <= _stack_top)` 上
+     * 只剩几百字节。给 lwIP 接上 tcpip 线程 + HTTPS 验收打印（新增十余条格式串）
+     * 之后，链接直接以 `ld: S3 main stack < 6KB` 失败 —— 这不是栈不够，
+     * 是 .bss/.data 涨了、把主栈顶掉了。
+     *
+     * 这几条把**只读数据**搬进 DROM（0x3C000020，flash 映射段，运行时可直接读）：
+     * 同一段里已经有 wifi_glue.c 的 §3401 格式串（真板长期验证可用），
+     * 所以这只是"多放几个输入段进去"，不引入新的段/新的映射方式。
+     * 选中这三个目标文件是因为它们是本轮新增字符串最多的：
+     *   c6_https_demo.o —— HTTPS 验收的 status/title/DNS/TCP 打印
+     *   c6_lwip_port.o  —— GOT_IP / dhcp post / 地址打印
+     *   win_island.o    —— [https] skipped / dhcp skipped 闸门
+     * 目标是把 DRAM 余量从"负数"拉回 2KB 量级。 */
+    *c6_https_demo.o(.rodata .rodata.*)
+    *c6_lwip_port.o(.rodata .rodata.*)
+    *win_island.o(.rodata .rodata.*)
     _flash_rodata_end = .;
   }
 
