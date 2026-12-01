@@ -9372,14 +9372,28 @@ int s3_find_ap(void)
 __attribute__((section(".bss")))
 volatile u32 g_s3_ap_ch = 0u;      /* 目标 AP 实测信道（0 = 全信道未收到） */
 __attribute__((section(".bss")))
-static u32 s_cs_apn = 0u;          /* 已记录的 AP 个数（<= 8） */
+static u32 s_cs_apn = 0u;          /* [23:0]  已记录的 AP 个数（<= 6）
+                                    * [30:24] 当前 sweep 信道（§3910）
+                                    * [31]    = 本轮 sweep 正在进行（§3910）
+                                    * 信道不放 g_s3_diag[11]：ISR（0x3f…) 里有
+                                    * `g_s3_diag[11] |= 0x60033c3c`，槽位是共享的，
+                                    * 真板把它 OR 成 0x010040xx —— 原来的 `[apf] ch=`
+                                    * 和 `tch=` 打出 16793633 就是这么来的。 */
 __attribute__((section(".bss")))
-static u32 s_cs_h[8];              /* BSSID 哈希去重表（0 = 空槽） */
+static u32 s_cs_h[8];              /* [0..5] BSSID 哈希去重表（0 = 空槽）
+                                    * [6] = 原始 RX beacon 数（§3910）
+                                    * [7] = 原始 RX probe-resp 数（§3910）
+                                    * 复用这张表是为了**不新增 .bss**
+                                    * （DRAM 已零余量）。 */
 
 __attribute__((section(".flash.rodata"), used))
-static const char s3_csf[] = "[cs] ch=%u bcn=%u prb=%u rssi=%d\n";
+static const char s3_csf[] =
+    "[cs] ch=%u bcn=%u prb=%u rssi=%d lib=%u/%u\n";
 __attribute__((section(".flash.rodata"), used))
-static const char s3_csg[] = "[cs] done n=%u tch=%u\n";
+static const char s3_csg[] = "[cs] done n=%u tch=%u raw=%u/%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_tgf[] =
+    "[tgt] ch=%u off=%u b0=%08x b1=%04x\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_apf[] =
     "[apf] ch=%u rssi=%d r0=%d ssid=%s b0=%08x b1=%04x\n";
@@ -9390,7 +9404,7 @@ void s3_ap_note(u32 fr, u32 ch, int rssi, int r0)
 {
     extern int s3_ets_printf(const char *, ...);
     volatile u8 *f = (volatile u8 *)(void *)fr;
-    u32 fc, ty, st, b0, b1, h, i, dup = 0u, sl = 0u, hit = 0u;
+    u32 fc, ty, st, b0, b1, h, i, dup = 0u, sl = 0u, hit = 0u, apn, ach;
     char sb[20];
 
     if (fr < 0x3fc88000u || fr >= 0x3fcf0000u) { return; }
@@ -9417,17 +9431,63 @@ void s3_ap_note(u32 fr, u32 ch, int rssi, int r0)
               | ((u32)(u8)sb[2] << 16) | ((u32)(u8)sb[3] << 24);
         if (w == 0x6F666577u) { hit = 1u; }
     }
-    if (hit != 0u) { g_s3_ap_ch = ch; }      /* 目标 AP 的实测信道 */
+    /* §3910 信道改用 sweep 内部值（g_s3_diag[11] 会被 ISR OR 成 0x010040xx）。
+     * 目标命中**无条件**打一行：去重表只有 6 格，目标可能是第 7 个 AP。 */
+    ach = ch;
+    if ((s_cs_apn & 0x80000000u) != 0u) { ach = (s_cs_apn >> 24) & 0x7Fu; }
+    if (hit != 0u) {
+        g_s3_ap_ch = ach;                    /* 目标 AP 的实测信道 */
+        s3_ets_printf(s3_tgf, ach, 0u, b0, b1);
+    }
     h = b0 ^ (b1 * 0x9E3779B1u);
     if (h == 0u) { h = 1u; }
-    for (i = 0u; i < 8u; i++) {
+    for (i = 0u; i < 6u; i++) {
         if (s_cs_h[i] == h) { dup = 1u; break; }
     }
     if (dup != 0u) { return; }
-    if (s_cs_apn >= 8u) { return; }
-    s_cs_h[s_cs_apn] = h;
-    s_cs_apn = s_cs_apn + 1u;
-    s3_ets_printf(s3_apf, ch, rssi, r0, sb, b0, b1);
+    apn = s_cs_apn & 0x00FFFFFFu;
+    if (apn >= 6u) { return; }
+    s_cs_h[apn] = h;
+    s_cs_apn = (s_cs_apn & 0xFF000000u) | (apn + 1u);
+    s3_ets_printf(s3_apf, ach, rssi, r0, sb, b0, b1);
+}
+
+/* §3910 ★★★★★ **原始 RX 计数（绕开库的 rx policy）。**
+ *
+ * `[cs]` 原来数的是 `g_s3_mgm[1..2]`，也就是"帧被 `ppRxPkt → sta_input →
+ * sta_recv_mgmt` 分发到库"的次数。真板 `/tmp/cap-ap.txt` 证明这个判据
+ * 在 sweep 窗口里恒 0：同一镜像、同一 ch6，sweep 报 bcn=0，几分钟后
+ * 库自己的 scan 却收到 MiFi-8910 的信标。差别只在于库在扫描期间把
+ * rx policy 设成 0（全放行），扫描结束又设回受限策略。
+ *
+ * 这里改成在**端口自己的 RX 走链**（`s3_rx_hdr_fix`，每条完成描述符
+ * 都会过）上数帧头：只要射频/DMA 真的收到了 beacon/probe-resp，就一定
+ * 被计入，与库的分发策略无关。只在 sweep 窗口（`s_cs_apn` bit31）计数。
+ * 命中目标 BSSID 时直接把**当前 sweep 信道**写进 `g_s3_ap_ch` ——
+ * 这样即使库一帧都不分发，也能定位目标 AP 的信道。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_cs_frame(u32 b, u32 off, u32 len)
+{
+    volatile u8 *p = (volatile u8 *)(void *)b;
+    u32 fc, st, b0, b1;
+
+    if ((s_cs_apn & 0x80000000u) == 0u) { return; }   /* 只在 sweep 窗口 */
+    if (off + 24u > len) { return; }
+    fc = (u32)p[off] | ((u32)p[off + 1u] << 8);
+    if (((fc >> 2) & 3u) != 0u) { return; }           /* 只认 mgmt */
+    st = (fc >> 4) & 0xFu;
+    if (st == 8u) { s_cs_h[6] = s_cs_h[6] + 1u; }
+    else if (st == 5u) { s_cs_h[7] = s_cs_h[7] + 1u; }
+    else { return; }
+    b0 = (u32)p[off + 16u] | ((u32)p[off + 17u] << 8)
+       | ((u32)p[off + 18u] << 16) | ((u32)p[off + 19u] << 24);
+    b1 = (u32)p[off + 20u] | ((u32)p[off + 21u] << 8);
+    if (b0 == 0x5A7CD8DCu && b1 == 0x467Au) {
+        extern int s3_ets_printf(const char *, ...);
+        u32 ach = (s_cs_apn >> 24) & 0x7Fu;
+        g_s3_ap_ch = ach;
+        s3_ets_printf(s3_tgf, ach, off, b0, b1);
+    }
 }
 
 __attribute__((section(".flash.text"), noinline))
@@ -9444,15 +9504,19 @@ void s3_chan_sweep(void)
     u32 ch, k;
 
     g_s3_ap_ch = 0u;
-    s_cs_apn = 0u;
+    s_cs_apn = 0x80000000u;         /* bit31 = sweep 窗口打开（s3_cs_frame 用） */
+    /* 信道写进 s_cs_apn[30:24]：g_s3_diag[11] 会被 ISR OR 成 0x010040xx。 */
     for (k = 0u; k < 8u; k++) { s_cs_h[k] = 0u; }
     for (ch = 1u; ch <= 13u; ch++) {
-        u32 b0 = g_s3_mgm[1];       /* 已见信标数 */
-        u32 p0 = g_s3_mgm[2];       /* 已见探测响应数 */
+        u32 b0 = g_s3_mgm[1];       /* 库分发的信标数 */
+        u32 p0 = g_s3_mgm[2];       /* 库分发的探测响应数 */
+        u32 r0 = s_cs_h[6];         /* 端口 RX 走链数的信标数（policy 无关） */
+        u32 q0 = s_cs_h[7];
         u32 t0, tp;
         /* 正确调谐：频率(MHz)，并等 RF PLL 标定结束 */
         phy_set_freq(2407u + 5u * ch, 0);
-        g_s3_diag[11] = ch;         /* 当前信道（s3_ap_note 用它标注） */
+        g_s3_diag[11] = ch;         /* 仅诊断（会被 ISR 污染，不要用它判信道） */
+        s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (ch << 24u);
         {
             u32 chmp = *(volatile u32 *)0x3fcef850u;
             if (chmp != 0u) {
@@ -9472,10 +9536,12 @@ void s3_chan_sweep(void)
             }
         }
         s3_pp_timer_drain();
-        s3_ets_printf(s3_csf, ch, g_s3_mgm[1] - b0, g_s3_mgm[2] - p0,
-                      phy_get_rssi());
+        s3_ets_printf(s3_csf, ch, s_cs_h[6] - r0, s_cs_h[7] - q0,
+                      phy_get_rssi(), g_s3_mgm[1] - b0, g_s3_mgm[2] - p0);
     }
-    s3_ets_printf(s3_csg, s_cs_apn, g_s3_ap_ch);
+    s3_ets_printf(s3_csg, s_cs_apn & 0x00FFFFFFu, g_s3_ap_ch,
+                  s_cs_h[6], s_cs_h[7]);
+    s_cs_apn = s_cs_apn & 0x00FFFFFFu;   /* 关窗口 */
     /* 收尾：目标 AP 有实测信道就停在那里，否则回 ch6（保持原行为）。 */
     ch = (g_s3_ap_ch != 0u) ? g_s3_ap_ch : 6u;
     phy_set_freq(2407u + 5u * ch, 0);
@@ -9494,8 +9560,19 @@ void s3_chan_sweep_once(void)
 
 int s3_wifi_scan(void)
 {
-    /* §3900 任务②：库扫描之前先做一次**全信道**体检（只做一次）。 */
-    { extern void s3_chan_sweep_once(void); s3_chan_sweep_once(); }
+    /* §3910 ★★★★★ **全信道体检不在这里跑（挪到 scan_start 之后）。**
+     *
+     * 真板 `/tmp/cap-ap.txt` 的时间顺序证明这里**太早**：
+     *   [cs] ch=1..13 全部 0        ← 这里
+     *   [v3]wifi|ic_enable_sniffer   ← 端口 wifi init
+     *   [promisc] / [nvs] / [wdev] patched / [seed] ...
+     *   [v4]wifi|Start wifi scan / perform scan
+     *   [apf] ch=6 ssid=MiFi-8910    ← 同一镜像、同一 ch6，信标收到了
+     * 也就是：扫描窗口期间 RX 还没有接到库的分发路径上（`[z]7` 的
+     * mgm 计数在整轮 sweep 里恒 0，尽管描述符里已经有 mgmt 帧），
+     * 所以 `[cs] bcn=0` 只说明"sweep 跑早了"，**不是**"收不到信标"。
+     * 首轮 `s3_wifi_scan()` 正好在 init 之前，一次性标志被消耗掉，
+     * 之后再也不会补扫。 */
     /* wifi_scan_config_t 约 20~24 字节，给 64 字节零缓冲（同样避免库读到 bss 垃圾） */
     u8 cfg[64];
     u8 rec[256];                /* 只放一个 wifi_ap_record_t，足够大 */
@@ -9768,6 +9845,24 @@ int s3_wifi_scan(void)
         { S3_ST(13u); }
     }
 #endif
+    /* §3910 ★★★★★ **一次性全信道体检：紧接 scan_start 之后。**
+     *
+     * 真板 `/tmp/cap-ap.txt` 的时间顺序证明原来的位置（本函数开头）太早：
+     *   [cs] ch=1..13 全部 0        ← 本函数开头
+     *   [v3]wifi|ic_enable_sniffer   ← 端口 wifi init（在 scan_start 内部）
+     *   [promisc] / [nvs] / [wdev] patched / [seed] ...
+     *   [v4]wifi|Start wifi scan / perform scan
+     *   [apf] ch=6 ssid=MiFi-8910    ← 同一镜像、同一 ch6，信标收到了
+     * 也就是：sweep 窗口里 RX 还没接到库的分发路径（`[z]7` 的 mgm 计数
+     * 恒 0），`[cs] bcn=0` 只说明"sweep 跑早了"。首轮 `s3_wifi_scan()`
+     * 正好在 init 之前，一次性标志被消耗，之后再也不会补扫。
+     * 这里放在 scan_start 之后：
+     *   · 库的 wifi init（country/sniffer/promisc）已经跑过；
+     *   · 不管 `r` 是 0 还是 12294(忙) 都会执行到这里；
+     *   · `[cs]` 的 bcn/prb 由 `s3_cs_frame` 在端口 RX 走链上直接数，
+     *     不依赖库的 rx policy。
+     */
+    { extern void s3_chan_sweep_once(void); s3_chan_sweep_once(); }
     if (r != 0) {
 #ifdef S3_DRIVE_BUSY_SCAN
         /* §817: connect 已经起了一个 scan 卡在 vIf 状态里（本函数第二次
@@ -9953,6 +10048,7 @@ int s3_wifi_scan(void)
                   (u32)*(volatile u8 *)(0x3fcd72eeu),
                   *(volatile u32 *)(0x3fcd560cu));
 #endif
+    /* §3910 全信道体检已挪到 scan_start 之后（见那里的注释）。 */
     if (r != 0 || num == 0) {
         return (int)num;
     }
@@ -14519,6 +14615,9 @@ void s3_rx_hdr_fix(void)
                                   w28, (rxi_n >> 16) & 0xFFFFu);
                 }
             }
+            /* §3910 **原始计数：只要端口 RX 走链看见 beacon/probe-resp 就记，
+             * 不看库最终有没有分发（`tgt` 是 csi，帧首 = buf + 48 + tgt）。 */
+            if (mgt != 0u) { s3_cs_frame(buf, 48u + tgt, len); }
             if (tgt != csi) {
                 h[7] = (w28 & ~0x0003FF00u) | (tgt << 8);
                 s3_rxn_n = s3_rxn_n + 1u;

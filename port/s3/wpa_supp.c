@@ -454,11 +454,21 @@ static int supp_raw_tx(u32 elen)
         if (vif < 0x3f000000u || vif >= 0x40000000u) { vif = 0u; }
         if (vif != 0u) {
             p228 = *(volatile u32 *)(void *)(vif + 228u);
+#ifdef S3_TX_BSS_STUB
+            /* §3910 ★ **默认关闭（本轮任务①）。**
+             * 这里写的是库的 `iv_bss` 指针（`vif+228`），抽完 cacheq 再改回 0。
+             * 即使只在 raw TX 瞬间生效，它也会让库在那一瞬间看到"已有一个
+             * BSS"，任何在该窗口里跑的库代码（RX 回调、状态机、EB 回收）
+             * 都可能改走不同分支 —— 属于"改库结构"的典型回归源。
+             * 默认改为**不写库内存**：p228==0 时照常打日志并直接尝试
+             * raw TX（库的 sanity check 若拒绝，就让它拒绝）。
+             * 需要复现 [w2]rawtx 取证时用 `-DS3_TX_BSS_STUB` 打开。 */
             if (p228 == 0u) {
                 *(volatile u32 *)(void *)(vif + 228u) = (u32)(void *)g_bss_stub;
                 stubbed = 1u;
                 p228 = (u32)(void *)g_bss_stub;
             }
+#endif
         }
         s3_ets_printf(f_w2_27, p228, stubbed);
         rc = esp_wifi_80211_tx(0, f, (unsigned short)(32u + elen), 1u);
@@ -482,10 +492,13 @@ static int supp_raw_tx(u32 elen)
      * 由端口自己把 cacheq 抽干，并立即把 eb 交给 MAC。
      * 返回 >0 表示抽了几条；失败不影响 rc（帧已入队）。 */
     if (rc == 0) { (void)s3_wifi_tx_cache_drain(); }
-    /* §3812 库已处理完这条 eb（或被拒）：还原 iv_bss，不留假节点。 */
+    /* §3812 库已处理完这条 eb（或被拒）：还原 iv_bss，不留假节点。
+     * §3910 默认关闭：只有打开 S3_TX_BSS_STUB 才需要还原。 */
+#ifdef S3_TX_BSS_STUB
     if (stubbed != 0u && vif != 0u) {
         *(volatile u32 *)(void *)(vif + 228u) = 0u;
     }
+#endif
     return rc;
 }
 
