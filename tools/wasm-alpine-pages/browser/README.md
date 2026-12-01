@@ -126,8 +126,14 @@ Guest 的 AF_INET 客户端能力来自 `linux-host.mjs` 的 `options.net` 注�
   已真实验收的**主机名**链路是 `getaddrinfo()` → musl resolver → guest 虚拟
   UDP:53 → DoH → relay TCP → guest 内 TLS（SNI 为查询的域名）；
 - 只有客户端：没有 `listen/accept`，guest 不能当服务端；
-- 页面不内置 token/secret；relay 通过 `?relay=ws(s)://...` 或 localStorage
-  配置，未配置时网络显式失败。
+- relay 配置的优先级是：显式 `?relay=ws(s)://...`（显式空值会关闭本次外部
+  网络）> localStorage 保存值 > 构建期 `config.js` 的
+  `window.__B3_DEFAULTS__.relayUrl`。`config.js` 由 Pages 构建脚本用
+  `PAGES_RELAY_URL` 生成（线上是公开的 `https://relay.ersunfu.cn/public`，
+  不是 secret）；页面把 `https://` 归一化成 `wss://`，net-worker 再追加
+  `/connect?host=...&port=...`。本地 `web/config.js` 是空 stub，所以本地
+  验收仍然默认离线，由各 checker 起自己的 relay；
+- 页面源码和 `config.js` 都不内置 token/key；未配置 relay 时网络显式失败。
 - Node 宿主没有实现原生 `node:net`/`node:dgram`/`node:dns` backend；
   `options.net` 只是注入点，裸 Node 跑 guest 时 TCP/DNS 会干净地报错。
 
@@ -160,6 +166,17 @@ node tools/wasm-alpine-pages/browser/check-browser-wget.mjs  # wget HTTP + HTTPS
 note。DoH 主机名（`wget.wasm.test`）是**必需**断言：DoH 端点必须被查询该
 名字（至少一条 A 记录），HTTPS 请求必须带 `servername === wget.wasm.test`，
 任何失败都直接失败；末行 `PASS: wasm-alpine browser wget http+https+dns`。
+
+线上 Pages 验收用 `tools/wasm-browser/check-pages-alpine-live.mjs`（真实部署，
+需要公网）。它会读取站点 `/config.js`，断言公开 `relayUrl` 存在、可解析且
+没有 key/token 字段；在 shell 提示符就绪后断言 `status.netBridge.relay` 以
+`wss://relay.ersunfu.cn/public` 开头（页面把 https 归一化为 wss，允许尾斜杠
+差异）；最后在 guest 里执行真实外部
+`wget -T 30 -q -O - https://example.com/`，断言 transcript 含
+`Example Domain`，且该命令窗口内没有 `bad address` / `can't connect` /
+`connection refused`，等待上限约 90 s。该 checker 的
+`PASS: live GitHub Pages Alpine TTY` 只代表当次真实部署验收通过，本文档不
+预先声明线上 PASS。
 
 ## 复现
 
@@ -301,7 +318,8 @@ require-corp`，所以 `crossOriginIsolated === true`、SAB 可用。
 Pages 对同名资源默认缓存 10 分钟，而页面（`alpine-page.js`）和 Worker
 （`alpine-worker.bundle.js`）是两个独立请求。新页面配到浏览器缓存的旧 Worker
 会让旧行为继续存在（例如旧 Worker 的根目录/切换目录问题），即使 echo/help 等
-页面本地 UI 已经更新。因此 `alpine-page.js` 顶部的 `ASSET_VERSION` 同时用于：
+页面本地 UI 已经更新。当前版本号是 **`11`**。因此 `alpine-page.js` 顶部的
+`ASSET_VERSION` 同时用于：
 
 - `index.html` 的 `alpine-page.js?v=<版本>`；
 - 页面的 `./tty-layout.mjs?v=<版本>` import；

@@ -15,6 +15,7 @@
  * Outputs (overwritten in place):
  *   web/alpine/index.html                  from site/alpine.html
  *   web/alpine/alpine-page.js              generated page driver
+ *   web/alpine/config.js                   empty __B3_DEFAULTS__ stub (deploy fills it)
  *   web/alpine/alpine-worker.bundle.js     generated esbuild bundle
  *   web/alpine/net-worker.bundle.js        nested DoH/WebSocket-relay worker
  *   web/alpine/tty-layout.mjs              shared SAB layout
@@ -42,6 +43,7 @@ const DEST = path.join(REPO, 'web', 'alpine');
 const FILES = [
 	['alpine.html', 'index.html'],
 	['alpine-page.js', 'alpine-page.js'],
+	['config.js', 'config.js'],
 	['alpine-worker.bundle.js', 'alpine-worker.bundle.js'],
 	['net-worker.bundle.js', 'net-worker.bundle.js'],
 	['tty-layout.mjs', 'tty-layout.mjs'],
@@ -131,6 +133,13 @@ if (!pageSource.includes("'./tty-layout.mjs?v=" + version + "'")) {
 if (!pageSource.includes('assetVersion: ASSET_VERSION')) {
 	fail('generated alpine-page.js does not forward ASSET_VERSION to the Worker');
 }
+const pageConfig = fs.readFileSync(path.join(SITE, 'config.js'), 'utf8');
+if (!pageConfig.includes('__B3_DEFAULTS__')) {
+	fail('generated config.js does not define window.__B3_DEFAULTS__');
+}
+if (!html.includes('./config.js')) {
+	fail('generated index.html does not load ./config.js');
+}
 const workerSource = fs.readFileSync(
 	path.join(SITE, 'alpine-worker.bundle.js'), 'utf8');
 if (!workerSource.includes('net-worker.bundle.js?v=') ||
@@ -179,7 +188,7 @@ console.log('install-web: asset version ' + version + ', bundle ' +
 console.log('install-web: /usr/bin/apk ' + apkStat.size + ' B, ' +
 	'hello-1.0-r0.apk ' + pkgStat.size + ' B, ' +
 	manifest.apk.version);
-console.log('install-web: index.html, alpine-page.js, ' +
+console.log('install-web: index.html, alpine-page.js, config.js, ' +
 	'alpine-worker.bundle.js, net-worker.bundle.js, tty-layout.mjs, ' +
 	'image.json, image/** updated');
 

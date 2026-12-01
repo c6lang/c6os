@@ -32,7 +32,7 @@ import {
 	TTY_INDEX as I,
 	attachTtyViews,
 	createTtySab,
-} from './tty-layout.mjs?v=10';
+} from './tty-layout.mjs?v=11';
 
 (() => {
 	'use strict';
@@ -45,7 +45,7 @@ import {
 	 * tty-layout.mjs, starts the TTY Worker and the nested net Worker with
 	 * the same version.
 	 */
-	const ASSET_VERSION = '10';
+	const ASSET_VERSION = '11';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
@@ -84,13 +84,14 @@ import {
 	const netState = document.getElementById('net-state');
 
 	/*
-	 * Network configuration comes from the URL query and, for the relay only,
-	 * from localStorage (the settings field above the terminal).  Nothing
-	 * secret is embedded here: the relay is a plain URL the user supplies, and
-	 * an empty value means "no external TCP".  DNS-over-HTTPS still works
-	 * without a relay, so nslookup is answered by the Worker rather than faked
-	 * in the guest.  ?doh= (comma separated) selects endpoints; an empty
-	 * ?doh= disables DoH; an absent parameter keeps the Cloudflare default.
+	 * Network configuration comes from the URL query, from localStorage (the
+	 * settings field above the terminal) and from the build-time page
+	 * defaults in config.js.  Nothing secret is embedded here: the relay is a
+	 * plain URL, and an empty value means "no external TCP".  DNS-over-HTTPS
+	 * still works without a relay, so nslookup is answered by the Worker
+	 * rather than faked in the guest.  ?doh= (comma separated) selects
+	 * endpoints; an empty ?doh= disables DoH; an absent parameter keeps the
+	 * Cloudflare default.
 	 */
 	const RELAY_STORAGE_KEY = 'wasm-alpine-relay';
 	const query = new URLSearchParams(location.search);
@@ -101,10 +102,38 @@ import {
 			return ''; // private mode: the query parameter still works
 		}
 	}
+	/* Build-time default (the site's generated config.js).  It is only a
+	 * fallback: the deployed site may preset the public relay, but the
+	 * user's ?relay= and saved setting always win, and no relay URL is
+	 * committed with the page. */
+	function defaultRelay() {
+		return String(window.__B3_DEFAULTS__?.relayUrl || '');
+	}
+	/* A relay may be configured as http(s):// (a plain reverse proxy); the
+	 * Worker needs the WebSocket scheme.  ws:/wss: pass through, and any
+	 * other value is left alone so a typo becomes a clean invalid-URL error
+	 * from the net worker instead of a silently rewritten URL. */
+	function normalizeRelayUrl(value) {
+		const url = String(value === undefined || value === null ? '' : value).trim();
+		if (/^https:\/\//i.test(url)) return 'wss://' + url.slice('https://'.length);
+		if (/^http:\/\//i.test(url)) return 'ws://' + url.slice('http://'.length);
+		return url;
+	}
+	/* Precedence: an explicit ?relay= wins (an explicitly empty one disables
+	 * networking for this load), then the saved relay, then config.js.  Do
+	 * not use `get('relay') || ...`: that would resurrect a saved or preset
+	 * relay after the user deliberately cleared the query parameter. */
+	function pageRelayUrl() {
+		const param = query.get('relay');
+		if (param !== null) return normalizeRelayUrl(param);
+		const saved = storedRelay();
+		if (saved) return normalizeRelayUrl(saved);
+		return normalizeRelayUrl(defaultRelay());
+	}
 	function netConfigFromPage() {
 		const dohParam = query.get('doh');
 		return {
-			relayUrl: String(query.get('relay') || storedRelay() || '').trim(),
+			relayUrl: pageRelayUrl(),
 			dohEndpoints: dohParam === null ? undefined
 				: String(dohParam).split(',').map((item) => item.trim()).filter(Boolean),
 		};

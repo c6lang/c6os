@@ -11,7 +11,8 @@
  *   build/wasm-alpine-pages/browser/build-info.json sizes + sha256 evidence
  *   build/wasm-alpine-pages/browser/site/           what check-browser-tty.mjs
  *                                                   serves (bundle, image,
- *                                                   alpine.html + page + xterm)
+ *                                                   alpine.html + page + xterm
+ *                                                   + the empty config.js stub)
  *
  * esbuild + memfs + path-browserify + buffer live in /tmp (never in the repo),
  * exactly like tools/wasm-alpine-pages/spike.  The bundle contains the real,
@@ -346,6 +347,12 @@ function buildSite(image) {
 	copyFile(path.join(HERE, 'alpine.html'), path.join(SITE_DIR, 'index.html'));
 	copyFile(path.join(HERE, 'alpine-page.js'), path.join(SITE_DIR, 'alpine-page.js'));
 	copyFile(path.join(HERE, 'tty-layout.mjs'), path.join(SITE_DIR, 'tty-layout.mjs'));
+	/* Deployed page defaults.  This committed/generated stub must stay empty:
+	 * tools/wasm-browser/build-pages.mjs overwrites config.js at publish time
+	 * with the PAGES_* values (including the public relay), so no relay URL is
+	 * baked into the repository. */
+	writeFile(path.join(SITE_DIR, 'config.js'),
+		'window.__B3_DEFAULTS__ = window.__B3_DEFAULTS__ || {};\n', 0o644);
 	copyFile(BUNDLE, path.join(SITE_DIR, 'alpine-worker.bundle.js'));
 	// A separate classic Worker, not inlined into the TTY bundle: the entry
 	// Worker spawns it at net-worker.bundle.js?v=<ASSET_VERSION>.

@@ -43,6 +43,10 @@
      document is not already cross-origin isolated. -->
 <script src="./coi-serviceworker.js"></script>
 <script src="./vendor/xterm/xterm.js"></script>
+<!-- Build-time page defaults (window.__B3_DEFAULTS__, e.g. the public relay).
+     The committed copy is an empty stub; the deploy step regenerates it from
+     PAGES_* and the page reads relayUrl only as a fallback. -->
+<script src="./config.js"></script>
 </head>
 <body>
 <h1>wasm-linux Alpine BusyBox + apk in the browser (pure wasm)</h1>
@@ -112,6 +116,6 @@
 		apk-tools, musl, the wasm package and this page.
 	</p>
 </footer>
-<script type="module" src="./alpine-page.js?v=10"></script>
+<script type="module" src="./alpine-page.js?v=11"></script>
 </body>
 </html>

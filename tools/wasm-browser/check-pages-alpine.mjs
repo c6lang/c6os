@@ -10,14 +10,17 @@
  *   1. index.html is the wasm Alpine BusyBox TTY page, references only
  *      relative local assets, has no root-absolute reference or CDN, and has
  *      a footer link to licenses/;
- *   2. the Alpine page runtime assets (including the nested
+ *   2. the Alpine page runtime assets (including config.js, the empty
+ *      __B3_DEFAULTS__ shell deployed with the site, and the nested
  *      net-worker.bundle.js), the image manifest, image/bin/busybox,
  *      image/usr/bin/apk, the local /repo/wasm wasm package repository,
  *      the licenses/NOTICE + upstream license texts, and (for a full Pages
  *      dist) vendor/xterm/xterm.js and coi-serviceworker.js are present;
- *   2a. index.html, the page's tty-layout import and its Worker URL all carry
- *      the same ASSET_VERSION query, so a new page cannot reuse a stale
- *      cached Worker (the page/Worker cache-skew bug);
+ *   2a. index.html loads the synchronous config.js and index.html, the page's
+ *      tty-layout import and its Worker URL all carry the same ASSET_VERSION
+ *      query, so a new page cannot reuse a stale cached Worker (the
+ *      page/Worker cache-skew bug); alpine-page.js reads
+ *      window.__B3_DEFAULTS__ and normalizes https:// relay URLs to wss://;
  *   3. image.json's busybox/apk/repo entries match the published files by
  *      size and sha256, /etc/apk/arch is wasm32, the hello package is a
  *      gzip-compressed wasm-only package (never an x86 ELF), and licenses/
@@ -47,7 +50,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
 const WEB = path.join(REPO_ROOT, 'web');
 const DEFAULT_ROOT = path.join(WEB, 'alpine');
-const EXPECTED_ASSET_VERSION = '10';
+const EXPECTED_ASSET_VERSION = '11';
 const EXPECTED_APPLET_COUNT = 46;
 
 /* License/NOTICE files are Pages-root static assets, not guest files.  They
@@ -69,6 +72,7 @@ const LICENSE_FILES = [
 const ALPINE_REQUIRED_FILES = [
   'index.html',
   'alpine-page.js',
+  'config.js',
   'alpine-worker.bundle.js',
   'net-worker.bundle.js',
   'tty-layout.mjs',
@@ -90,6 +94,7 @@ const DIST_EXTRA_FILES = [
 const ALPINE_HTTP_PATHS = [
   '/',
   '/alpine-page.js',
+  '/config.js',
   '/alpine-worker.bundle.js',
   '/net-worker.bundle.js',
   '/tty-layout.mjs',
@@ -168,6 +173,10 @@ async function checkAlpinePage(root, dist) {
   if (!/alpine-page\.js/i.test(html)) {
     throw new Error('index.html does not load alpine-page.js ' +
       '(it must be the Alpine TTY page)');
+  }
+  if (!/(?:src|href)\s*=\s*["'](?:\.\/)?config\.js(?:[?#][^"']*)?["']/i.test(html)) {
+    throw new Error('index.html does not load ./config.js ' +
+      '(the build-time __B3_DEFAULTS__ fallback)');
   }
   if (/tui\.js/i.test(html)) {
     throw new Error('index.html still loads tui.js (legacy TUI leaked into root)');
@@ -276,6 +285,14 @@ async function checkAlpineScript(root, dist, html) {
   if (!html.includes('alpine-page.js?v=' + assetVersion)) {
     throw new Error('index.html must load alpine-page.js?v=' + assetVersion +
       ' (page and Worker cache versions must match)');
+  }
+  if (!script.includes('__B3_DEFAULTS__')) {
+    throw new Error('alpine-page.js does not read window.__B3_DEFAULTS__ ' +
+      '(the build-time config.js fallback)');
+  }
+  if (!script.includes('https:\\/\\/') || !script.includes("'wss://'")) {
+    throw new Error('alpine-page.js must normalize an https:// relay URL ' +
+      'to wss:// before handing it to the net worker');
   }
   if (!script.includes('/repo/wasm') || !/apk-tools 2\.14\.13/.test(script) ||
       !/Official Alpine x86_64 packages are NOT usable/.test(script)) {

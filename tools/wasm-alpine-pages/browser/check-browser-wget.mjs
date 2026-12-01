@@ -65,7 +65,7 @@ const DNS_BODY = 'WASM-ALPINE-WGET-DNS-TLS-OK';
 const NS_NAME = 'wget.wasm.test';
 const NS_ADDR = '127.0.0.1';
 const TLS_NOTE_RE = /TLS certificate validation not implemented/i;
-const EXPECTED_ASSET_VERSION = '10';
+const EXPECTED_ASSET_VERSION = '11';
 
 const PROMPT_LINE_RE = /^(?:\/|~)[^\n]* #\s*$/;
 const PROMPT_ANY_RE = /^(?:\/|~)[^\n]* #\s*$/m;

@@ -90,8 +90,12 @@ HTTPS，见下文“网络（仅客户端）”）。`busybox --list`（或
 - DNS：`/etc/resolv.conf` 指向 `127.0.0.1`，net-worker 拦截 UDP:53 并用 DoH
   JSON 解析（`?doh=` 可覆盖或置空）；主机名路径已真实验收：`getaddrinfo` →
   musl resolver → guest 虚拟 UDP:53 → DoH → relay TCP → guest 内 TLS；
-- relay 通过 `?relay=ws(s)://...` 或 localStorage 配置，不内置 token/secret；
-  没有 relay 时网络显式失败，不会静默挂起；
+- relay 默认值来自构建期 `config.js` 的
+  `window.__B3_DEFAULTS__.relayUrl`（Pages 工作流用 `PAGES_RELAY_URL` 生成，
+  线上是公开的 `https://relay.ersunfu.cn/public`，不是 secret）；优先级为
+  显式 `?relay=ws(s)://...`（显式空值关闭本次外部网络）> localStorage 保存值
+  > `config.js`。页面把 `https://` 归一化成 `wss://`，net-worker 再追加
+  `/connect?host=...&port=...`；没有 relay 时网络显式失败，不会静默挂起；
 - `wget -O- http://...` 是明文；`wget -O- https://...` 的 TLS 在 guest 内由
   BusyBox 内部 TLS 完成，**不校验证书链**，会打印
   `note: TLS certificate validation not implemented`，不是安全 HTTPS 客户端；
@@ -122,9 +126,13 @@ HTTPS，见下文“网络（仅客户端）”）。`busybox --list`（或
 | `image.json` | 浏览器镜像清单：目录/普通文件/symlink、大小、sha256、apk/repo 元数据 |
 | `image/**` | 清单里的普通文件：`bin/busybox`、`usr/bin/apk`、`etc/apk/*`、`lib/apk/db/*`、`repo/wasm/wasm32/*`、`dev/{null,random,urandom}` 等；applet symlink 不落地，由清单描述 |
 
-`vendor/xterm/` 与 `coi-serviceworker.js` **不在**本目录：它们由
-`tools/wasm-browser/build-pages.mjs` 从 `web/` 复制到站点根，Alpine 页面和旧
-TUI 页面共用。
+`vendor/xterm/`、`coi-serviceworker.js` 与 `config.js` **不在**本目录：
+前两者由 `tools/wasm-browser/build-pages.mjs` 从 `web/` 复制到站点根，
+Alpine 页面和旧 TUI 页面共用；`config.js` 由同一个脚本按 `PAGES_RELAY_URL`
+等 `PAGES_*` 重新生成到站点根（仓库里的 `web/config.js` 只是空 stub）。
+Alpine 页面把 `config.js` 里的 `relayUrl` 当作默认 relay（线上是公开的
+`https://relay.ersunfu.cn/public`，不是 secret），`?relay=` 与 localStorage
+都可以覆盖它；本地部署的空 config 意味着默认仍离线。
 
 当前镜像证据（与 `image.json` 一致）：
 
@@ -168,6 +176,11 @@ node tools/wasm-alpine-pages/browser/check-browser-tty.mjs
 # 5) 网络验收：nc + DoH + wget HTTP/HTTPS/DoH 主机名（全部本地 server）
 node tools/wasm-alpine-pages/browser/check-browser-net.mjs
 node tools/wasm-alpine-pages/browser/check-browser-wget.mjs
+
+# 6) 线上 Pages 验收（部署后、需要公网）：读取站点 config.js、断言公开
+#    relay，并在 guest 里真实外部 wget https://example.com/
+PAGES_URL=https://c6lang.github.io/c6os/ \
+  node tools/wasm-browser/check-pages-alpine-live.mjs
 ```
 
 `check-image.mjs` 末行是 `PASS: wasm-linux Alpine image`；
@@ -177,6 +190,16 @@ node tools/wasm-alpine-pages/browser/check-browser-wget.mjs
 都是必需断言）。
 脚本会打印完整终端屏幕尾部（包含自己输入的命令行、`[help]`、apk 生命周期）
 以及只含 guest 字节的 transcript 尾部。
+
+`check-pages-alpine-live.mjs` 只对真实部署生效：它读取 `/config.js`，断言公开
+`relayUrl` 存在、可解析且没有 key/token 字段，随后断言
+`status.netBridge.relay` 以 `wss://relay.ersunfu.cn/public` 开头（页面把
+https 归一化为 wss，允许尾斜杠差异），最后在 guest 里执行
+`wget -T 30 -q -O - https://example.com/`，要求 transcript 出现
+`Example Domain`，且该命令窗口内没有 `bad address` / `can't connect` /
+`connection refused`（等待上限约 90 s）。末行
+`PASS: live GitHub Pages Alpine TTY` 只代表当次线上验收通过；本文档不预先
+声明线上 PASS。
 
 ## 接入静态站
 
@@ -210,11 +233,11 @@ Pages 对同名静态资源默认缓存 10 分钟。页面、`tty-layout.mjs` �
 bundle 必须**同版本**，否则新页面可能配到浏览器缓存的旧 Worker，出现“命令
 能输入但根目录为空 / 切换目录失败”这类假故障。
 
-- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号（当前 `10`）：
+- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号（当前 **`11`**）：
   `index.html` 用 `alpine-page.js?v=<版本>`，页面 import
   `tty-layout.mjs?v=<版本>`，Worker 用
-  `alpine-worker.bundle.js?v=<版本>`；`check-pages-alpine.mjs` 会强制这三处
-  一致。
+  `alpine-worker.bundle.js?v=<版本>`，嵌套 `net-worker.bundle.js?v=<版本>`
+  也取同一个值；`check-pages-alpine.mjs` 会强制这些引用一致。
 - 任何页面/Worker 行为变更都要 bump `ASSET_VERSION`；只改文档不需要。
 - `coi-serviceworker.js` 对受控的导航请求使用 `cache: 'no-cache'`，让新的
   `index.html` 尽快替换旧页面；普通子资源仍按版本化的 URL 正常缓存。

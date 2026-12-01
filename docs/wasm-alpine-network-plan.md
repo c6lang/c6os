@@ -120,12 +120,25 @@ close(fd)
 
 ### 2.4 Relay 配置
 
-- 浏览器页面不硬编码 token；支持 `?relay=wss://...`（测试）和页面设置
-  `localStorage`；默认关闭外部网络，明确提示“需要独立部署的 relay”。
-  relay URL 只是配置，不包含任何 secret。
-- 本地验收启动 `tools/ws-relay/relay-server.mjs`，用 `ws://127.0.0.1:PORT`；
-  线上验收用已部署的 `wss://` relay。
+- 浏览器页面的默认 relay 来自**构建期 `config.js`**：
+  `window.__B3_DEFAULTS__.relayUrl` 由 `PAGES_RELAY_URL` 生成，Pages 工作流里
+  是 `https://relay.ersunfu.cn/public`。它只是公开 URL，**不是 secret**；
+  `config.js` 不允许出现 API key/token 字段（live checker 会检查）。
+- 优先级：显式 `?relay=ws(s)://...` > 页面 localStorage 保存的 relay >
+  `config.js` 默认值。显式空的 `?relay=` 会**关闭**本次加载的外部网络，
+  不会回退到保存值或默认值。页面把 `https://` 归一化为 `wss://`（`http://`
+  → `ws://`，其他 scheme 原样保留以便报干净的非法 URL 错误），net-worker
+  再对每次连接追加 `/connect?host=...&port=...`，并去掉 base 尾部的 `/`。
+- 本地验收产物的 `web/config.js` 是空 stub（没有默认 relay），所以本地/
+  离线路径仍然**默认关闭外部网络**；`check-browser-net.mjs` /
+  `check-browser-wget.mjs` 自己起 `ws://127.0.0.1:PORT` 的
+  `tools/ws-relay/relay-server.mjs`，不依赖公网。
+- 线上验收用已部署的 `wss://relay.ersunfu.cn/public`；live checker 读取
+  `/config.js` 并断言 `status.netBridge.relay` 以该公开前缀开头
+  （允许尾斜杠差异，页面已把 https 归一化成 wss）。
 - relay 只转发字节，不做 TLS 终止；域名/端口/字节数对 relay 可见。
+- 页面源码和 `config.js` 都不内置 secret；自定义 relay 只是本地配置，
+  不会进入仓库。
 
 ## 3. 里程碑与验收
 
@@ -156,11 +169,20 @@ close(fd)
   `check-browser-wget.mjs`（wget HTTP + HTTPS + DoH 主机名 + TLS note +
   无 relay 失败）。
 
-### N4（GitHub Pages 线上）— 待部署验收
+### N4（GitHub Pages 线上）— 验收已接入，部署后实跑
 
-- 部署后 `check-pages-alpine-live` 增加真实 `wget -O- http(s)://...` 断言；
-- 线上 relay 使用 `wss://`；验收输出真实 HTTP 状态/body；
+- 部署后 `check-pages-alpine-live` 读取 `/config.js`，断言公开 `relayUrl`
+  存在、可解析、没有 key/token 字段，并断言线上 `status.netBridge.relay`
+  以 `wss://relay.ersunfu.cn/public` 开头（页面把 https 归一化为 wss，
+  允许尾斜杠差异），等待上限 30 s。
+- 执行真实外部 HTTPS：guest 里运行
+  `wget -T 30 -q -O - https://example.com/`，必须由真实公开 relay 取回含
+  `Example Domain` 的 body，并且该命令窗口内没有 `bad address` /
+  `can't connect` / `connection refused`；等待 body + 提示符上限约 90 s。
+- 线上 relay 使用 `wss://`；验收输出真实命令回显、body 和 guest transcript
+  尾部；`PASS: live GitHub Pages Alpine TTY` 只代表该次真实部署验收通过。
 - 文档写清 relay 依赖、TLS 不校验证书、官方 x86_64 包仍不可用。
+- 本文档不预先声明线上 PASS；live checker 必须在部署完成后实际运行。
 
 ## 4. 非目标（本轮不做）
 
@@ -175,7 +197,8 @@ close(fd)
 ## 5. 风险
 
 1. **Relay 可用性/滥用**：公开 relay 是出口边界；限流、Origin 白名单、
-   不内置 token；没有 relay 时网络必须显式失败。
+   不内置 token。页面只通过构建期 `config.js` 带一个公开 relay URL
+   （不是 secret），`?relay=` 可覆盖或显式关闭；没有 relay 时网络必须显式失败。
 2. **TLS 语义**：BusyBox 内部 TLS 不校验证书，且只支持有限 cipher/版本；
    不能被宣传成安全 HTTPS。
 3. **同步 syscall 与异步网络**：浏览器 Worker 阻塞在 SAB，网络必须在嵌套

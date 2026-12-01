@@ -38,7 +38,8 @@
  * and is deliberately NOT part of image.json (the guest filesystem manifest).
  *
  * Optional page defaults come from the environment and are written to
- * config.js (the Alpine page does not read it; the legacy TUI does):
+ * config.js (the legacy TUI reads all of them; the Alpine page reads relayUrl
+ * only, as a fallback after ?relay= and localStorage):
  *   PAGES_RELAY_URL=wss://relay.example.com/public
  *   PAGES_BASE_URL=https://api.example.com/v1/
  *   PAGES_MODEL=model-name
@@ -82,10 +83,13 @@ const FILES = [
 ];
 
 /* Prebuilt Alpine TTY assets.  vendor/xterm and coi-serviceworker.js are
- * already at the dist root above; do not duplicate them under web/alpine/. */
+ * already at the dist root above; do not duplicate them under web/alpine/.
+ * web/alpine/config.js is the empty committed shell: the generated config.js
+ * written below replaces it, so the deployed file carries the PAGES_* values. */
 const ALPINE_FILES = [
   ['index.html', 'index.html'],
   ['alpine-page.js', 'alpine-page.js'],
+  ['config.js', 'config.js'],
   ['alpine-worker.bundle.js', 'alpine-worker.bundle.js'],
   ['net-worker.bundle.js', 'net-worker.bundle.js'],
   ['tty-layout.mjs', 'tty-layout.mjs'],
@@ -449,12 +453,14 @@ export async function buildPages(options = {}) {
 
   // Overwrite the committed empty shell with the build's public defaults.
   // Even with no PAGES_* environment this emits `{}` so the deployed page
-  // always has a config.js (and never a key).  The Alpine page ignores it.
+  // always has a config.js (and never a key).  The Alpine page reads relayUrl
+  // from it as a fallback; the legacy TUI reads the other fields.
   const configText = configScript(defaults);
   const configPath = path.join(dist, 'config.js');
   await fsp.writeFile(configPath, configText);
   log('defaults: ' + summarizeDefaults(defaults));
-  log('config.js (' + Buffer.byteLength(configText) + ' B, legacy TUI only)');
+  log('config.js (' + Buffer.byteLength(configText) + ' B, Alpine relay ' +
+    'fallback + legacy TUI)');
 
   await copyFile(C6OS_WASM, path.join(dist, 'wasm', 'c6os.wasm'), 'wasm/c6os.wasm');
   await copyFile(AGENT_WASM, path.join(dist, 'wasm', 'uya-agent.wasm'), 'wasm/uya-agent.wasm');
@@ -512,7 +518,7 @@ export async function buildPages(options = {}) {
       alpine.manifest.entries.length + ' entries) + image/bin/busybox (' +
       alpine.busybox.bytes + ' B, sha256 ' + alpine.busybox.sha256 + ')');
     log('licenses/: ' + licenseChecks.join(' '));
-    log('legacy TUI: tui.js + workers + config.js + vendored xterm + ' +
+    log('legacy TUI: tui.js + workers + vendored xterm + ' +
       'wasm/c6os.wasm (' + kernel.size + ' B) + wasm/uya-agent.wasm (' +
       agent.size + ' B)');
     log('all page references are relative; no CDN; .nojekyll present');
