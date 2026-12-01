@@ -73,6 +73,35 @@ x64lang 的提升代码**所有客户机访存**都经过 `@x64_addr(addr,width)
 
 
 
+
+### wasm 执行上下文 vs guest 栈
+
+“wasm 的上下文”不是只有 guest 栈。一个正在运行的 wasm 实例至少有：
+
+- **操作数栈/值栈**：每条指令的临时值、局部变量；
+- **调用栈/控制栈**：wasm 返回地址、frame 信息、异常处理状态；
+- **每帧 locals**：LLVM 提升后的 SSA 值，可能从未写回 guest 内存；
+- **PC**：当前 wasm 指令位置；
+- **模块实例状态**：globals、table、memory（linear memory 才是 guest 能看到的）。
+
+guest x86 栈只是 **linear memory 里的一段**，由 `rsp` 指向；x64lang 的
+`%x64.state` 保存 16 个 guest 寄存器 + rip + flags，也在 linear memory 里。
+但 lifted 代码的 `call`/`ret` 目前映射到 **wasm 调用栈**（`docs/semantics.md`
+§5），所以 wasm 调用栈里还有父函数的 frame，**不在 guest 内存、也不在
+`%x64.state`**。MMU 能把同一虚拟 `rsp` 映射到不同物理页，复制的是 guest
+栈；它复制不了 wasm 引擎的调用栈。
+
+因此 fork 有两种做法：
+
+1. **把 wasm 栈在 syscall 边界压平**：所有 guest call/ret 走显式返回栈
+   （返回地址/帧在 linear memory），每个 guest 基本块结束回到 dispatcher，
+   wasm 栈上只剩 dispatcher 帧。此时“guest 内存 + `%x64.state` + 显式栈”
+   就是完整可复制上下文，MMU 的 COW/独立物理页直接可用。
+2. **不压平**：用 checkpoint/replay 或运行时保存/恢复 wasm 栈快照。
+
+JSPI 能挂起/恢复一个 wasm 栈，但规范不提供复制 continuation；所以它不是
+fork 的充分条件。
+
 ## 软件 MMU 的性能
 
 当前 x64lang 的每次客户机访存已经要经过 `@x64_addr(addr,width)`（窗口检查 +
