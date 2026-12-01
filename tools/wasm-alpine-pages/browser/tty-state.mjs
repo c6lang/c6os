@@ -37,6 +37,22 @@ function ttyError(code, message) {
 	return error;
 }
 
+/*
+ * Terminal line discipline interrupt: the VINTR byte is consumed by the TTY,
+ * not handed to the guest as data.  The host turns this into a real SIGINT
+ * for the foreground process; `errno`/`signal` are the contract that survives
+ * vfs.mjs's VfsError translation.
+ */
+export class TtyInterrupt extends Error {
+	constructor() {
+		super('EINTR: terminal interrupt (SIGINT)');
+		this.name = 'TtyInterrupt';
+		this.code = 'EINTR';
+		this.errno = 4; // EINTR
+		this.signal = 2; // SIGINT
+	}
+}
+
 /** Attach the page-provided transport.  Must run before the guest starts. */
 export function attachTty(views) {
 	if (!views || !views.ctrl || !views.input || !views.output) {
@@ -104,6 +120,23 @@ export function ttyRead(buffer, offset, length) {
 		const available = head - tail;
 		if (available > 0) {
 			const n = Math.min(available, len);
+			let intrAt = -1;
+			for (let index = 0; index < n; index++) {
+				if (input[(tail + index) & inMask] === 0x03) {
+					intrAt = index;
+					break;
+				}
+			}
+			if (intrAt >= 0) {
+				// VINTR is a line-discipline action, not data for cat(1).
+				// Consume the byte so a retry cannot see it again, then let
+				// the host deliver SIGINT to the foreground guest process.
+				const consumed = intrAt + 1;
+				Atomics.store(ctrl, I.IN_TAIL, tail + consumed);
+				Atomics.notify(ctrl, I.IN_TAIL);
+				notifyObserver();
+				throw new TtyInterrupt();
+			}
 			for (let index = 0; index < n; index++) {
 				buffer[offset + index] = input[(tail + index) & inMask];
 			}

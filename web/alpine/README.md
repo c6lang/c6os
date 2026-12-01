@@ -9,12 +9,16 @@ wasm guest 的 `write(2)`，没有静态假文本。
 
 ## 输入会本地回显
 
-Guest 的 std fd 不是真实 PTY：没有 line discipline，`TCSETS` 返回 `ENOTTY`，
-所以 ash 不会回显输入。页面因此自己做行缓冲和本地回显：
+Guest 的 std fd 不是内核 PTY：`TCSETS` 返回 `ENOTTY`，所以 ash 不会回显输入；
+浏览器 Worker 的 TTY 层只实现 VINTR 等少量行规程语义（见下文 Ctrl+C）。页面
+因此自己做行缓冲和本地回显：
 
 - 可打印字符立即显示；Backspace 按 code point 删除；Enter 显示换行并把整行
-  一次送入 SAB；Ctrl+C 显示 `^C` 并发送 `\x03`；空行 Ctrl+D 发送 `\x04`，
-  不关闭输入；方向键会取历史或忽略，不会回显乱码。
+  一次送入 SAB；Ctrl+C 显示 `^C` 并发送 `\x03`——Worker 的 TTY 行规程消费
+  VINTR 并向**前台 guest** 投递真实 SIGINT（`cat` 被终止、ash `wait4` 得到
+  `$?=130`；已安装 handler 的程序走 handler；空提示符上按 Ctrl+C 只重出提示符，
+  不杀 shell）；空行 Ctrl+D 发送 `\x04`，不关闭输入；方向键会取历史或忽略，
+  不会回显乱码。
 - `top`/`vi`/`less`/`more` 是**全屏程序**：提交命令后页面进入原样按键模式，
   `q`、`ESC` 序列、`Ctrl+C`、`Enter` 等单键字节直接进入 SAB；检测到 guest 的
   ash 提示符 `/ #` 后自动恢复正常行编辑。`top -b`/`--batch` 仍是普通批处理。
@@ -88,8 +92,8 @@ TUI 页面共用。
 
 当前镜像证据（与 `image.json` 一致）：
 
-- `image/bin/busybox`：1382517 B，
-  sha256 `271c11853b34c8b6bdd68ee99a3a01384da056b61c87dbd95d7cca548774285d`
+- `image/bin/busybox`：1383295 B，
+  sha256 `d7672103aef6aa7852a4de5018c65680ecf5625a9d78044b013cf78cc51e90bd`
 - `image/usr/bin/apk`：391996 B，
   sha256 `2899e135c6d65d7514867eeef80dd0f70e4cc1b7aef6eea290bb38de2a497d1c`
   （`apk-tools 2.14.13-r0, compiled for wasm32.`）
@@ -120,7 +124,9 @@ node tools/wasm-alpine-pages/browser/build.mjs
 node tools/wasm-alpine-pages/browser/install-web.mjs
 
 # 4) 真机（headless Chromium）验收：本地命令行回显 + 真实 guest 输出 +
-#    43 applet help + ls/cd/ps/top/free + 交互 top+q/Ctrl+C + apk add/hello/info/del + EOF rc=0
+#    43 applet help + ls/cd/ps/top/free + 交互 top+q/Ctrl+C +
+#    cat 被 Ctrl+C 真实终止/`$?=130`/ps 无残留 + 空提示符 Ctrl+C 不杀 shell +
+#    apk add/hello/info/del + EOF rc=0
 node tools/wasm-alpine-pages/browser/check-browser-tty.mjs
 ```
 
@@ -159,7 +165,7 @@ Pages 对同名静态资源默认缓存 10 分钟。页面、`tty-layout.mjs` �
 bundle 必须**同版本**，否则新页面可能配到浏览器缓存的旧 Worker，出现“命令
 能输入但根目录为空 / 切换目录失败”这类假故障。
 
-- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号（当前 `5`）：
+- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号（当前 `6`）：
   `index.html` 用 `alpine-page.js?v=<版本>`，页面 import
   `tty-layout.mjs?v=<版本>`，Worker 用
   `alpine-worker.bundle.js?v=<版本>`；`check-pages-alpine.mjs` 会强制这三处

@@ -44,6 +44,15 @@
  * unsupported signal numbers/flags return -EINVAL.  rt_sigprocmask keeps a
  * real per-process 64-bit mask but delivers no signals on its own.
  *
+ * The browser TTY line discipline reports an interrupt as a VfsError carrying
+ * `errno=EINTR` and `signal=SIGINT` (the byte is already consumed).  syscall()
+ * turns that into a real kill(SIGINT) of the current foreground process, then
+ * returns -EINTR, so `cat` dies with WIFSIGNALED/130 instead of receiving a
+ * literal 0x03.  A guest handler that ends in longjmp() traps with
+ * `unreachable` on this wasm32 musl build; that specific trap is treated as
+ * "handler ran" and the next fd 0 read gets one synthetic newline so the ash
+ * command loop can re-prompt (other handler traps still fail).
+ *
  * Do not use node:wasi here: WASI Preview 1 has a completely different import
  * surface (`wasi_snapshot_preview1.fd_write`, ...) and different numbers.
  *
@@ -1373,6 +1382,10 @@ export function runWasm(wasmPath, options = {}) {
 			pendingSignals: new Set(), // blocked signals waiting for an unmask
 			signalTableExport: tableExport ?? null,
 			signalFrame: null, // lazily allocated guest signal frame
+			// A guest handler that used longjmp() traps (see deliverSignal):
+			// the interrupted TTY read is resumed with one synthetic newline so
+			// the guest's command loop starts a fresh line and re-prompts.
+			signalResumeRead: false,
 			asyncBuf: 0,
 			// Run normally up to the async fork import.  Starting an Asyncify
 			// unwind before _start would unwind at _start's entry (its wrapper is
@@ -2044,6 +2057,11 @@ export function runWasm(wasmPath, options = {}) {
 		const kind = vfs._get(fd).kind;
 		if (kind === 'inet') return inetRead(fd, ptr, len);
 		if (isPipeFd(fd)) return pipeRead(fd, ptr, len);
+		if (proc.signalResumeRead && asI32(fd) === 0 && kind === 'std') {
+			proc.signalResumeRead = false;
+			putBytes(ptr, Buffer.from('\n'));
+			return 1;
+		}
 		const buf = Buffer.allocUnsafe(len);
 		const n = vfs.read(asI32(fd), buf);
 		if (n > 0) putBytes(ptr, buf.subarray(0, n));
@@ -2101,7 +2119,9 @@ export function runWasm(wasmPath, options = {}) {
 				}
 				if (n < 0) throw new VfsError(-n);
 			} catch (err) {
-				if (total > 0) return total;
+				// A partial read must not turn a TTY interrupt into success:
+				// the signal has to reach syscall()'s delivery path.
+				if (total > 0 && err?.signal === undefined) return total;
 				throw err;
 			}
 			if (buf && n > 0) putBytes(bufPtr, buf.subarray(0, n));
@@ -2961,6 +2981,24 @@ export function runWasm(wasmPath, options = {}) {
 			if (spGlobal) spGlobal.value = frame.sp;
 			const fn = table.get(entry.index);
 			fn(sig, frame.siginfoPtr, frame.ucPtr); // REAL call into guest code
+		} catch (err) {
+			/*
+			 * BusyBox ash handles SIGINT with raise_interrupt(), which ends
+			 * in longjmp().  This musl wasm32 build's longjmp is an
+			 * `unreachable` trap, and a nonlocal jump cannot resume through
+			 * the host JS frame that invoked the handler.  The handler really
+			 * ran (it already set $? to 130 and dropped the input line); mark
+			 * the next fd 0 read for a synthetic newline so ash's command
+			 * loop starts a fresh line and re-prompts, instead of its
+			 * EINTR-retrying safe_read() looping forever.  Only this specific
+			 * trap is swallowed: other handler traps still fail.
+			 */
+			if (sig === 2 && err instanceof WebAssembly.RuntimeError &&
+				/unreachable/.test(String(err.message))) {
+				proc.signalResumeRead = true;
+				return 0;
+			}
+			throw err;
 		} finally {
 			if (spGlobal) spGlobal.value = spBefore;
 			proc.signalMask = prevMask;
@@ -3508,6 +3546,20 @@ export function runWasm(wasmPath, options = {}) {
 		} catch (err) {
 			if (err instanceof GuestExit || err instanceof ExecRequest ||
 				err instanceof SignalTermination) throw err;
+			/*
+			 * The browser TTY consumes VINTR (0x03) in the line discipline and
+			 * reports EINTR plus the signal to deliver.  Turn it into a real
+			 * SIGINT for this (the foreground) guest process: SIG_DFL throws
+			 * SignalTermination above, a guest handler runs synchronously,
+			 * and a blocked signal stays pending in proc.pendingSignals.
+			 * The interrupt byte is already consumed, so never re-deliver it
+			 * on the way back to user space.
+			 */
+			if (err instanceof VfsError && err.signal !== undefined) {
+				const sent = sysSignalSend(err.signal, proc.pid, 0);
+				if (sent < 0) return sent;
+				return -E.EINTR;
+			}
 			let code;
 			if (err instanceof VfsError) code = err.errno;
 			else if (err instanceof RangeError) code = E.EFAULT;

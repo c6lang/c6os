@@ -1972,6 +1972,20 @@ function ttyRead(buffer, offset, length) {
     const available = head - tail;
     if (available > 0) {
       const n = Math.min(available, len);
+      let intrAt = -1;
+      for (let index = 0; index < n; index++) {
+        if (input[tail + index & inMask] === 3) {
+          intrAt = index;
+          break;
+        }
+      }
+      if (intrAt >= 0) {
+        const consumed = intrAt + 1;
+        Atomics.store(ctrl, TTY_INDEX.IN_TAIL, tail + consumed);
+        Atomics.notify(ctrl, TTY_INDEX.IN_TAIL);
+        notifyObserver();
+        throw new TtyInterrupt();
+      }
       for (let index = 0; index < n; index++) {
         buffer[offset + index] = input[tail + index & inMask];
       }
@@ -2041,7 +2055,7 @@ function ttyStats() {
     guestState: Atomics.load(ctrl, TTY_INDEX.GUEST_STATE)
   };
 }
-var state, observer;
+var state, observer, TtyInterrupt;
 var init_tty_state = __esm({
   "tools/wasm-alpine-pages/browser/tty-state.mjs"() {
     init_inject_process();
@@ -2049,6 +2063,15 @@ var init_tty_state = __esm({
     init_tty_layout();
     state = null;
     observer = null;
+    TtyInterrupt = class extends Error {
+      constructor() {
+        super("EINTR: terminal interrupt (SIGINT)");
+        this.name = "TtyInterrupt";
+        this.code = "EINTR";
+        this.errno = 4;
+        this.signal = 2;
+      }
+    };
   }
 });
 
@@ -14911,10 +14934,11 @@ var errno = Object.freeze({
   ENOTSUP: 95
 });
 var VfsError = class extends Error {
-  constructor(code, detail) {
+  constructor(code, detail, signal) {
     super(detail ? `errno ${code}: ${detail}` : `errno ${code}`);
     this.name = "VfsError";
     this.errno = code;
+    if (signal !== void 0) this.signal = signal;
   }
 };
 var HOST_ERRNO = {
@@ -14961,7 +14985,8 @@ function hostErrno(err) {
   return errno.EIO;
 }
 function asVfsError(err) {
-  return err instanceof VfsError ? err : new VfsError(hostErrno(err), err?.message);
+  if (err instanceof VfsError) return err;
+  return new VfsError(hostErrno(err), err?.message, err?.signal);
 }
 var AT_FDCWD = -100;
 var AT_SYMLINK_NOFOLLOW = 256;
@@ -17027,6 +17052,10 @@ function runWasm(wasmPath, options = {}) {
       signalTableExport: tableExport ?? null,
       signalFrame: null,
       // lazily allocated guest signal frame
+      // A guest handler that used longjmp() traps (see deliverSignal):
+      // the interrupted TTY read is resumed with one synthetic newline so
+      // the guest's command loop starts a fresh line and re-prompts.
+      signalResumeRead: false,
       asyncBuf: 0,
       // Run normally up to the async fork import.  Starting an Asyncify
       // unwind before _start would unwind at _start's entry (its wrapper is
@@ -17612,6 +17641,11 @@ function runWasm(wasmPath, options = {}) {
       const kind = vfs2._get(fd).kind;
       if (kind === "inet") return inetRead(fd, ptr, len);
       if (isPipeFd(fd)) return pipeRead(fd, ptr, len);
+      if (proc.signalResumeRead && asI32(fd) === 0 && kind === "std") {
+        proc.signalResumeRead = false;
+        putBytes(ptr, import_buffer.Buffer.from("\n"));
+        return 1;
+      }
       const buf = import_buffer.Buffer.allocUnsafe(len);
       const n = vfs2.read(asI32(fd), buf);
       if (n > 0) putBytes(ptr, buf.subarray(0, n));
@@ -17664,7 +17698,7 @@ function runWasm(wasmPath, options = {}) {
           }
           if (n < 0) throw new VfsError(-n);
         } catch (err) {
-          if (total > 0) return total;
+          if (total > 0 && err?.signal === void 0) return total;
           throw err;
         }
         if (buf && n > 0) putBytes(bufPtr, buf.subarray(0, n));
@@ -18369,6 +18403,12 @@ function runWasm(wasmPath, options = {}) {
         if (spGlobal) spGlobal.value = frame.sp;
         const fn = table.get(entry.index);
         fn(sig, frame.siginfoPtr, frame.ucPtr);
+      } catch (err) {
+        if (sig === 2 && err instanceof WebAssembly.RuntimeError && /unreachable/.test(String(err.message))) {
+          proc.signalResumeRead = true;
+          return 0;
+        }
+        throw err;
       } finally {
         if (spGlobal) spGlobal.value = spBefore;
         proc.signalMask = prevMask;
@@ -18839,6 +18879,11 @@ function runWasm(wasmPath, options = {}) {
         return dispatch(asI32(nr), a1, a2, a3, a4, a5, a6);
       } catch (err) {
         if (err instanceof GuestExit || err instanceof ExecRequest || err instanceof SignalTermination) throw err;
+        if (err instanceof VfsError && err.signal !== void 0) {
+          const sent = sysSignalSend(err.signal, proc.pid, 0);
+          if (sent < 0) return sent;
+          return -errno.EINTR;
+        }
         let code;
         if (err instanceof VfsError) code = err.errno;
         else if (err instanceof RangeError) code = errno.EFAULT;

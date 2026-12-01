@@ -171,9 +171,31 @@ PASS: live GitHub Pages Alpine TTY   # 部署后
   （payload：`/usr/bin/hello` + README），`hello` 输出 `hello from wasm apk`。
 - 浏览器 `image.json` 带 `apk`/`repo` 元数据；`build.mjs` 不再生成无 apk 的
   最小镜像，`install-web.mjs` 负责同步 `web/alpine/`，当前
-  `ASSET_VERSION=5`。
+  `ASSET_VERSION=6`。
 - 验收：`check-image.mjs`、`check-browser-tty.mjs`、`check-pages-alpine.mjs`
   均 PASS；浏览器末行 `PASS: wasm-alpine 43-applet apk userland`。线上
   `check-pages-alpine-live.mjs` 已加入 apk 断言，部署后执行。
 - 边界不变：没有 TLS/签名链，官方 x86_64 包不可用，`git`/`wget` 仍缺失；
   这不是官方完整 Alpine。
+
+## 10. Ctrl+C：前台进程的真实 SIGINT（后续修正）
+
+- 页面 `interruptLine()` 仍然本地回显 `^C\r\n` 并向 SAB 发送 `\x03`，但
+  `tty-state.mjs` 的 `ttyRead` 把 VINTR 当作行规程动作：从输入环消费该字节，
+  抛出 `errno=EINTR`/`signal=SIGINT` 的 `TtyInterrupt`，不再把它当数据返回给
+  `cat`。`vfs.mjs` 的 `VfsError`/`asVfsError` 保留 `signal`，`linux-host.mjs`
+  的 `syscall` 捕获后调用已有的 `sysSignalSend(SIGINT, proc.pid)`，然后返回
+  `-EINTR`，不重复投递。
+- SIG_DFL 走真实终止：`cat` 的 `wait4` 看到 WIFSIGNALED，`$?=130`，`ps`/`top`
+  不再有残留行；`top`/ash 已安装的 handler 同步执行，blocked 信号保持
+  pending。`sh-async.wasm` 需要导出 `__indirect_function_table`，否则 host
+  无法按 table index 调用 handler。
+- ash 的 SIGINT handler 以 `longjmp` 结束，而当前 wasm32 musl 构建的
+  `longjmp` 是 `unreachable` trap，无法跨越宿主 JS 帧恢复。host 只在这个
+  特定 trap 且 handler 已执行后，把下一次 fd 0 read 变成一个合成换行，让
+  ash 的命令循环重新打印提示符；其他 handler trap 仍按错误处理。验收覆盖
+  `cat` 中断、空提示符 Ctrl+C 不杀 shell、随后真实 `ls /`，并保留 `top`
+  的 `q`/Ctrl+C 回归。
+- 页面行为变更，`ASSET_VERSION` 从 `5` 升到 `6`，并重新生成
+  `web/alpine/**`；BusyBox 镜像因导出函数表重新构建，`image.json`/README 的
+  BusyBox 大小与 sha256 随之更新。

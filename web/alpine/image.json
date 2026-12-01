@@ -1,12 +1,12 @@
 {
 	"format": "wasm-linux-alpine-image/1",
-	"generatedAt": "2026-12-01T00:25:31.428Z",
+	"generatedAt": "2026-12-01T00:54:29.499Z",
 	"source": "build/wasm-alpine-image/image",
 	"sourceKind": "reused-tools-image",
 	"busybox": {
 		"path": "/bin/busybox",
-		"bytes": 1382517,
-		"sha256": "271c11853b34c8b6bdd68ee99a3a01384da056b61c87dbd95d7cca548774285d",
+		"bytes": 1383295,
+		"sha256": "d7672103aef6aa7852a4de5018c65680ecf5625a9d78044b013cf78cc51e90bd",
 		"applets": [
 			"ash",
 			"awk",
@@ -196,15 +196,15 @@
 			"kind": "file",
 			"mode": "0644",
 			"bytes": 4411,
-			"sha256": "d5b255f11e9d13802bcf41e6a8822fa985a7ac203077513d8df36f0a9e9ded78",
+			"sha256": "b84f8c5fccbdfebb93c5f7d1309c9919566b4d47b84182923cf99f9e7433d784",
 			"url": "image/image.json"
 		},
 		{
 			"path": "/bin/busybox",
 			"kind": "file",
 			"mode": "0755",
-			"bytes": 1382517,
-			"sha256": "271c11853b34c8b6bdd68ee99a3a01384da056b61c87dbd95d7cca548774285d",
+			"bytes": 1383295,
+			"sha256": "d7672103aef6aa7852a4de5018c65680ecf5625a9d78044b013cf78cc51e90bd",
 			"url": "image/bin/busybox"
 		},
 		{

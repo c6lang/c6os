@@ -425,6 +425,7 @@ fi
 if [ "$mode" = compile ]; then exec clang "${BASE[@]}" "$@"; fi
 exec clang "${BASE[@]}" -nostdlib -static \
   -Wl,--no-entry -Wl,--export=_start -Wl,--export=__heap_base \
+  -Wl,--export-table \
   -Wl,--stack-first -Wl,-z,stack-size=1048576 \
   "$WASM_BB_SYSROOT/lib/crt1.o" "$WASM_BB_COMPAT_OBJ" "$@" \
   "$WASM_BB_RTLIB" -L"$WASM_BB_SYSROOT/lib" -lc
@@ -488,11 +489,13 @@ mapfile -t BUSYBOX_OBJECTS < <(
 )
 [ "${#BUSYBOX_OBJECTS[@]}" -gt 0 ] || die "no BusyBox object files found under ${SRC}"
 
+# --export-table lets linux-host.mjs call signal handlers by wasm table index
+# (rt_sigaction stores an index; deliverSignal needs the exported table).
 echo "wasm-linux: relinking ${#BUSYBOX_OBJECTS[@]} BusyBox objects with linux.fork"
 if ! "${MUSL_CC}" --target=wasm32 -matomics -mbulk-memory --sysroot="${SYSROOT}" -O2 \
       -fuse-ld="${MUSL_LD}" -nostdlib -static \
       -Wl,--no-entry -Wl,--export=_start -Wl,--export=__heap_base \
-      -Wl,--export=__stack_pointer \
+      -Wl,--export=__stack_pointer -Wl,--export-table \
       -Wl,--stack-first -Wl,-z,stack-size=1048576 \
       "${SYSROOT}/lib/crt1.o" "${WORK}/wasm-compat.o" "${FORKS_O}" \
       "${BUSYBOX_OBJECTS[@]}" "${SRC}/libbb/lib.a" "${RTLIB}" \

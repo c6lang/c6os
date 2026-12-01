@@ -30,15 +30,19 @@
  *      exits, the ash prompt returns and a subsequent real `ls /` lists the
  *      image roots again; `Ctrl+C` is exercised as the fallback. `top -b -n 1`
  *      remains on the normal line editor;
- *   8. the integrated apk lifecycle is real guest execution, not page text:
+ *   8. Ctrl+C is a real terminal SIGINT, not data: `cat` (no args) echoes
+ *      `hello`, Ctrl+C terminates it with WIFSIGNALED status 130, `ps` no
+ *      longer lists it, the ash prompt returns and `ls /` still runs; Ctrl+C
+ *      on an empty prompt does not kill the shell;
+ *   9. the integrated apk lifecycle is real guest execution, not page text:
  *      `apk --version` prints apk-tools 2.14.13 for wasm32,
  *      `apk add --root / --allow-untrusted --repository /repo/wasm hello`
  *      prints `Installing hello (1.0-r0)`, `hello` runs the unpacked wasm
  *      payload and prints `hello from wasm apk`, `apk info` lists hello, and
  *      `apk del hello` prints `Purging hello (1.0-r0)`;
- *   9. page, tty-layout import and Worker URLs carry the same ASSET_VERSION
+ *  10. page, tty-layout import and Worker URLs carry the same ASSET_VERSION
  *      query, so a stale cached Worker cannot silently pair with a new page;
- *  10. then `close()` keeps the EOF rc=0 semantics.
+ *  11. then `close()` keeps the EOF rc=0 semantics.
  *
  * Success ends with exactly:  PASS: wasm-alpine 43-applet apk userland
  * Failure prints page console / Worker error / terminal tail and exits 1.
@@ -68,7 +72,7 @@ const COMMAND_TIMEOUT_MS =
 const EXPECTED_ECHO = 'ALPINE-WASM-OK';
 const EXPECTED_BANNER = 'BusyBox v1.38.0';
 const EXPECTED_APPLET_COUNT = 43;
-const EXPECTED_ASSET_VERSION = '5';
+const EXPECTED_ASSET_VERSION = '6';
 const MISSING_APPLETS = ['git', 'wget'];
 const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
 const APK_ADD_COMMAND =
@@ -1105,6 +1109,139 @@ async function main() {
 				JSON.stringify(topCtrlProbe.status.interactive));
 		}
 		log('assertion: Ctrl+C exited interactive top and restored prompt');
+
+		// ---- command 8d: Ctrl+C is a real SIGINT for foreground cat --------
+		// `cat` has no signal handler, so the terminal VINTR byte must be
+		// consumed by the line discipline and delivered as SIGINT.  It must
+		// not be written to cat as ordinary input (which would print ^C and
+		// keep reading forever).
+		const beforeCat = await probe(cdp);
+		const catMark = beforeCat
+			? Number(beforeCat.textLen) || 0
+			: Number(topCtrlProbe.textLen) || 0;
+		await typeWithCdp(cdp, 'cat\r');
+		log('typed via CDP key events: "cat\\\\r"');
+		await typeWithCdp(cdp, 'hello\r');
+		log('typed while cat was reading: "hello\\\\r"');
+		const catHelloProbe = await waitFor(
+			cdp,
+			(value) => findGuestOutputLine(freshText(value, catMark), 'hello').length > 0,
+			COMMAND_TIMEOUT_MS,
+			'cat wrote hello as real guest output'
+		);
+		log('assertion: cat wrote real guest output "hello"');
+		await typeInPage(cdp, '\x03');
+		log('sent Ctrl+C byte through __ALPINE.type() while cat was running');
+		const catExitProbe = await waitFor(
+			cdp,
+			(value) => /\/ #\s*$/.test(lastPromptRow(freshText(value, catMark))),
+			COMMAND_TIMEOUT_MS,
+			'ash prompt after Ctrl+C interrupted cat'
+		);
+		const catFresh = freshText(catExitProbe, catMark);
+		if (/RuntimeError|VfsError|trap/i.test(catFresh)) {
+			throw new Error('Ctrl+C on cat reported a host failure:\n' +
+				truncate(linesOf(catFresh).slice(-25).join('\n'), 2500));
+		}
+		if (!findGuestOutputLine(catFresh, 'hello').length) {
+			throw new Error('cat did not produce its real hello output before Ctrl+C');
+		}
+		log('assertion: Ctrl+C interrupted cat and restored prompt ' +
+			JSON.stringify(lastPromptRow(catFresh)));
+
+		// The shell's wait status must be WIFSIGNALED(SIGINT), i.e. 130.
+		const beforeCatStatus = await probe(cdp);
+		const catStatusMark = beforeCatStatus
+			? Number(beforeCatStatus.textLen) || 0
+			: Number(catExitProbe.textLen) || 0;
+		await typeWithCdp(cdp, 'echo $?\r');
+		log('typed via CDP key events: "echo $?\\\\r" (cat wait status)');
+		const catStatusProbe = await waitFor(
+			cdp,
+			(value) => findGuestOutputLine(freshText(value, catStatusMark), '130').length > 0,
+			COMMAND_TIMEOUT_MS,
+			'shell $? == 130 after SIGINT killed cat'
+		);
+		log('assertion: cat wait status is 130 (128 + SIGINT)');
+
+		// No cat process may remain in the live guest /proc.
+		const beforeCatPs = await probe(cdp);
+		const catPsMark = beforeCatPs
+			? Number(beforeCatPs.textLen) || 0
+			: Number(catStatusProbe.textLen) || 0;
+		await typeWithCdp(cdp, 'ps\r');
+		log('typed via CDP key events after cat: "ps\\\\r"');
+		const catPsProbe = await waitFor(
+			cdp,
+			(value) => linesOf(freshText(value, catPsMark)).some((line) =>
+				/^\s*1\s+root\s+\S+\s+[RSDZ]\b/.test(line)),
+			COMMAND_TIMEOUT_MS,
+			'ps after Ctrl+C interrupted cat'
+		);
+		const catPsFresh = freshText(catPsProbe, catPsMark);
+		const catRows = linesOf(catPsFresh).filter((line) =>
+			/^\s*\d+\s+/.test(line) && /\bcat\b/.test(line));
+		if (catRows.length) {
+			throw new Error('cat is still visible in ps after Ctrl+C: ' +
+				JSON.stringify(catRows.slice(-3)));
+		}
+		log('assertion: ps after Ctrl+C has no cat row');
+
+		const beforeCatRoot = await probe(cdp);
+		const catRootMark = beforeCatRoot
+			? Number(beforeCatRoot.textLen) || 0
+			: Number(catPsProbe.textLen) || 0;
+		await typeWithCdp(cdp, 'ls /\r');
+		log('typed via CDP key events after cat: "ls /\\\\r"');
+		const catRootProbe = await waitFor(
+			cdp,
+			(value) => {
+				const fresh = freshText(value, catRootMark);
+				return ROOT_ENTRIES.every((name) =>
+					findLine(fresh, new RegExp('\\b' + name + '\\b')).length > 0);
+			},
+			COMMAND_TIMEOUT_MS,
+			'ls / real output after Ctrl+C interrupted cat'
+		);
+		const catRootFresh = freshText(catRootProbe, catRootMark);
+		if (/can't cd|not found|RuntimeError|VfsError/.test(catRootFresh)) {
+			throw new Error('ls / after Ctrl+C on cat reported an error:\n' +
+				truncate(linesOf(catRootFresh).slice(-25).join('\n'), 2500));
+		}
+		log('assertion: ls / after Ctrl+C on cat listed ' +
+			ROOT_ENTRIES.join(',') + ': ' +
+			JSON.stringify(linesOf(catRootFresh).filter((line) =>
+				ROOT_ENTRIES.some((name) =>
+					new RegExp('\\b' + name + '\\b').test(line))).slice(-3)));
+
+		// ---- command 8e: Ctrl+C on an empty prompt must not kill ash -------
+		const beforeShellInt = await probe(cdp);
+		const shellIntMark = beforeShellInt
+			? Number(beforeShellInt.textLen) || 0
+			: Number(catRootProbe.textLen) || 0;
+		await typeInPage(cdp, '\x03');
+		log('sent Ctrl+C byte through __ALPINE.type() on an empty prompt');
+		const shellIntProbe = await waitFor(
+			cdp,
+			(value) => /\/ #\s*$/.test(lastPromptRow(freshText(value, shellIntMark))),
+			COMMAND_TIMEOUT_MS,
+			'ash prompt after Ctrl+C on an empty line'
+		);
+		log('assertion: Ctrl+C on an empty prompt restored ' +
+			JSON.stringify(lastPromptRow(freshText(shellIntProbe, shellIntMark))));
+		const beforeShellAlive = await probe(cdp);
+		const shellAliveMark = beforeShellAlive
+			? Number(beforeShellAlive.textLen) || 0
+			: Number(shellIntProbe.textLen) || 0;
+		await typeWithCdp(cdp, 'echo SHELL-ALIVE\r');
+		log('typed after empty-prompt Ctrl+C: "echo SHELL-ALIVE\\\\r"');
+		const shellAliveProbe = await waitFor(
+			cdp,
+			(value) => findGuestOutputLine(freshText(value, shellAliveMark), 'SHELL-ALIVE').length > 0,
+			COMMAND_TIMEOUT_MS,
+			'guest SHELL-ALIVE output after empty-prompt Ctrl+C'
+		);
+		log('assertion: ash is still alive after empty-prompt Ctrl+C');
 
 		// ---- command 9: free ------------------------------------------------
 		const freeCommand = 'free\r';

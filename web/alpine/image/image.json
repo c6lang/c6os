@@ -2,7 +2,7 @@
   "version": 1,
   "builtFrom": ["build/wasm-linux/sh-async.wasm", "build/wasm-apk/apk.wasm", "build/wasm-apk/hello.wasm"],
   "files": [
-    {"path": "bin/busybox", "mode": "755", "size": 1382517, "sha256": "271c11853b34c8b6bdd68ee99a3a01384da056b61c87dbd95d7cca548774285d"},
+    {"path": "bin/busybox", "mode": "755", "size": 1383295, "sha256": "d7672103aef6aa7852a4de5018c65680ecf5625a9d78044b013cf78cc51e90bd"},
     {"path": "dev/null", "mode": "666", "size": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
     {"path": "etc/apk/arch", "mode": "644", "size": 7, "sha256": "9a17b77fb5fc22ef0c2ba1dbbcb56b5d0aabbcff5959d195a778b8b652369441"},
     {"path": "etc/apk/repositories", "mode": "644", "size": 11, "sha256": "e3796bf95ebc12f0c3602232f5855c5aa83023b8b598a721616570c9bbc1815f"},

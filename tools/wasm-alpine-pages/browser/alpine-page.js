@@ -3,15 +3,17 @@
  *
  *   xterm.js  <->  page line editor  ->  SAB input ring  ->  alpine-worker
  *
- * The guest's std fd is a fake tty with no line discipline: TCSETS returns
- * ENOTTY and ash therefore does NOT echo what it reads.  Keyboard input is
- * handled by a page-side line buffer first (local echo, erase, history,
- * Enter), and only complete lines are pushed into the input ring where the
- * Worker's guest fd 0 blocks in Atomics.wait.  Guest fd 1/2 bytes are drained
- * from the output ring into xterm, and the page acknowledges the tail so a
- * fast guest can never overrun the ring.  Resize writes columns/rows into the
- * SAB control block, where the Worker's process.stdout.columns getter and the
- * TIOCGWINSZ ioctl read them.
+ * The guest's std fd is a fake tty: TCSETS returns ENOTTY, so ash does NOT
+ * echo what it reads and the page owns line editing.  The Worker's TTY layer
+ * still implements the one line-discipline action that must not become data:
+ * VINTR (0x03) is consumed and delivered as a real SIGINT to the foreground
+ * guest process.  Keyboard input is handled by a page-side line buffer first
+ * (local echo, erase, history, Enter), and only complete lines are pushed
+ * into the input ring where the Worker's guest fd 0 blocks in Atomics.wait.
+ * Guest fd 1/2 bytes are drained from the output ring into xterm, and the page
+ * acknowledges the tail so a fast guest can never overrun the ring.  Resize
+ * writes columns/rows into the SAB control block, where the Worker's
+ * process.stdout.columns getter and the TIOCGWINSZ ioctl read them.
  *
  * Local echo is terminal UI, not fabricated guest output:
  *   termText()/guestText() -> only bytes actually received from the guest
@@ -30,7 +32,7 @@ import {
 	TTY_INDEX as I,
 	attachTtyViews,
 	createTtySab,
-} from './tty-layout.mjs?v=5';
+} from './tty-layout.mjs?v=6';
 
 (() => {
 	'use strict';
@@ -42,7 +44,7 @@ import {
 	 * index.html must load alpine-page.js?v=<this value>, and the page imports
 	 * tty-layout.mjs and starts the Worker with the same version.
 	 */
-	const ASSET_VERSION = '5';
+	const ASSET_VERSION = '6';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
@@ -543,7 +545,7 @@ import {
 			'  Ask the guest itself: busybox --list   (or: ls /bin; ls /usr/bin)',
 			'  Not in this wasm image: git wget',
 			'  Keys: Enter submits; Backspace edits; Up/Down history;',
-			'        Ctrl+C cancels the line; Ctrl+D sends EOF to the guest.',
+			'        Ctrl+C interrupts the foreground guest; Ctrl+D sends EOF.',
 			'  Full-screen keys go straight to the guest (top: q/Ctrl+C;',
 			'        vi: :q; less/more: q) and the shell prompt returns.',
 			'  clear clears this screen locally; help or ? shows this text.',

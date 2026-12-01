@@ -84,10 +84,13 @@ export const errno = Object.freeze({
 
 /** errno -> VfsError; host filesystem errors are translated by code. */
 export class VfsError extends Error {
-	constructor(code, detail) {
+	constructor(code, detail, signal) {
 		super(detail ? `errno ${code}: ${detail}` : `errno ${code}`);
 		this.name = 'VfsError';
 		this.errno = code;
+		// A TTY line-discipline interrupt is both EINTR and a signal request.
+		// Keep the signal on the translated error so linux-host can deliver it.
+		if (signal !== undefined) this.signal = signal;
 	}
 }
 
@@ -137,7 +140,10 @@ export function hostErrno(err) {
 }
 
 function asVfsError(err) {
-	return err instanceof VfsError ? err : new VfsError(hostErrno(err), err?.message);
+	if (err instanceof VfsError) return err;
+	// Preserve a line-discipline signal request (TtyInterrupt -> VfsError);
+	// dropping it here would turn Ctrl+C back into a plain read error.
+	return new VfsError(hostErrno(err), err?.message, err?.signal);
 }
 
 /* ---- ABI constants ----------------------------------------------------- */

@@ -109,9 +109,11 @@ WebAssembly。要真正得到“完整 Alpine 用户态”，只有两条路：
 
 - `build-image.sh` 生成完整镜像（43 applet + `/usr/bin/apk` + `/repo/wasm`）；
 - `build.mjs` 生成带 `apk`/`repo` 元数据的浏览器 `image.json`，`install-web.mjs`
-  同步到 `web/alpine/`，`ASSET_VERSION` 统一为 `5`；
+  同步到 `web/alpine/`，`ASSET_VERSION` 统一为 `6`；
 - 本地/静态检查：`check-image.mjs`、`check-browser-tty.mjs`、
-  `check-pages-alpine.mjs` 均 PASS；
+  `check-pages-alpine.mjs` 均 PASS；Ctrl+C 现在是前台 guest 的真实 SIGINT
+  （`cat` 被终止、`$?=130`、ps 无残留；空提示符上不杀 shell），不再是喂给
+  guest 的 `0x03` 数据；
 - `check-pages-alpine-live.mjs` 已扩展为线上验收 ps/top/free/apk，但本轮
   不发布 Pages；部署后再跑。自动部署 workflow 未改。
 

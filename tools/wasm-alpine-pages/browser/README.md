@@ -1,7 +1,7 @@
 # wasm-alpine 浏览器 BusyBox TTY
 
 纯 wasm 的 Alpine/BusyBox + apk 交互终端：页面里的 xterm.js 通过 SharedArrayBuffer
-把键盘字节送进 DedicatedWorker，Worker 用**未修改的**
+把键盘字节送进 DedicatedWorker，Worker 用**真实的**
 `tools/wasm-linux/linux-host.mjs` + `vfs.mjs` 运行
 `build/wasm-linux/sh-async.wasm`（BusyBox v1.38.0，含 ash、fork/exec），并可从
 镜像里的 `/usr/bin/apk` 执行 `build/wasm-apk/apk.wasm`（apk-tools 2.14.13-r0，
@@ -18,14 +18,17 @@ alpine.html / alpine-page.js
 
 ## 输入、本地回显与可用命令
 
-Guest 的 std fd 不是真实 PTY：没有 line discipline，`TCSETS` 返回 `ENOTTY`，
-BusyBox ash 也就**不会**回显它读到的内容。所以回显由页面自己完成：
+Guest 的 std fd 不是内核 PTY：`TCSETS` 返回 `ENOTTY`，ash 不会回显输入；
+浏览器 Worker 的 TTY 层只实现 VINTR 等少量行规程语义（见下文 Ctrl+C）。所以回显由页面自己完成：
 
 - 可打印字符立即 `term.write(ch)` 显示并进入页面行缓冲；
 - Backspace（`\x7f`/`\b`）按 code point 删除缓冲末尾并 `\b \b` 擦屏；
 - Enter 显示 `\r\n`，把整行 + `\n` **一次**送入 SAB 输入环，清空行缓冲并记录
   历史；Up/Down 可取历史（简单实现，不处理行内光标）；
-- Ctrl+C 显示 `^C\r\n`、清空缓冲并向 guest 发送 `\x03`；
+- Ctrl+C 显示 `^C\r\n`、清空缓冲并向 guest 发送 `\x03`。Guest 侧的 TTY 行规程
+  把这个 VINTR 字节消费掉，不会把它当数据交给 `cat`；host 为前台 guest 投递
+  真实 SIGINT（默认动作终止，已安装 handler 的程序走 handler）。ash 提示符处
+  的 Ctrl+C 重新打印提示符，不会杀掉 shell；
 - 空缓冲的 Ctrl+D 向 guest 发送 `\x04`，但**不**关闭 SAB（关闭输入仍是
   `__ALPINE.close()` 的显式 EOF 语义）；
 - 方向键/ANSI 控制序列由页面消费，不当作普通字符回显。
@@ -48,6 +51,17 @@ guest，因此不会出现 `sh: help: not found` 之类的假输出。
 依赖 `fs-shim.mjs` 的 `fdAvailableBytesSync(0)` 和 `linux-host.mjs` 的
 `poll(2)` 就绪判断：SAB 有未读字节时 poll 必须报告 `POLLIN`，否则全屏程序
 本身不会读取已经到达的键。
+
+信号路径不是按程序名特判：`tty-state.mjs` 在输入环里发现 VINTR（`0x03`）后
+消费该字节并抛出带 `errno=EINTR`/`signal=SIGINT` 的错误；`vfs.mjs` 的
+`asVfsError` 保留 `signal`；`linux-host.mjs` 的 `syscall` 捕获后交给已有的
+`sysSignalSend(SIGINT, foreground_pid)`。因此 `cat` 走 SIG_DFL，被真实终止，
+ash 的 `wait4` 得到 WIFSIGNALED（`$? = 130`）；`top`/ash 已安装的 handler 照常
+同步执行；被 block 的信号保持 pending。ash 的 handler 以 `longjmp` 结束，而
+当前 wasm32 musl 构建的 `longjmp` 是 `unreachable` trap，无法跨越宿主 JS 帧
+恢复；host 只在这个特定 trap 且 handler 已经执行后，把下一次 fd 0 read 变成
+一个合成换行，让 ash 的命令循环重新打印提示符，其他 handler trap 仍按错误
+处理。输入字节只消费一次，不会重复投递信号。
 
 镜像有下列 **43** 个 BusyBox applet（均为 `/bin/<name> -> busybox`）：
 
@@ -114,13 +128,19 @@ CDP 驱动）里启动页面，等待真实 ash 横幅/提示符 `/ #`，用
 8. 交互 `top` 也真实验证：发送 `top\r` 后等全屏刷新，再发**单个 `q`（不带
    Enter）**，断言 ash 提示符 `/ #` 回来且页面退出原样模式；随后真实执行
    `ls /` 并断言根目录内容仍出现。再用 `Ctrl+C` 重复一次，作为兜底；
-9. `apk --version` 输出 `apk-tools 2.14.13-r0, compiled for wasm32.`；
+9. `Ctrl+C` 是真实 SIGINT，不是喂给 guest 的数据：`cat\r` 后输入 `hello\r`
+   确有 guest 回显，单发 `\x03` 后 cat 被终止、`/ #` 回来、`echo $?` 为 `130`、
+   `ps` 中没有 cat 行，随后真实 `ls /` 仍列出根目录；空提示符上再按 Ctrl+C
+   不杀 shell，`echo SHELL-ALIVE\r` 仍有 guest 输出；
+10. `apk --version` 输出 `apk-tools 2.14.13-r0, compiled for wasm32.`；
    `apk add --root / --allow-untrusted --repository /repo/wasm hello` 输出
    `(1/1) Installing hello (1.0-r0)` 和 `OK: ... in 1 packages`；
    `hello` 输出 `hello from wasm apk`；`apk info` 列出 `hello`；
    `apk del hello` 输出 `(1/1) Purging hello (1.0-r0)` 和
    `OK: ... in 0 packages`；
-10. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
+11. page、tty-layout import 与 Worker URL 带同一个 `ASSET_VERSION`，旧缓存
+    Worker 不能和新页面静默配对；
+12. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
 
 末尾打印完整终端屏幕尾部（含命令行回显、`[help]`、ps/top/free 与 apk 生命周期）
 与 guest-only transcript，末行是：
@@ -232,7 +252,7 @@ bump `ASSET_VERSION`，仅文档变更不需要。
 - 不是 uya-agent 页面，也不是 c6os TUI；与本仓库 `web/` 的现有页面互不影响。
 - 不是远程 TTY/模拟器：没有网络、没有 host spawn，`hostExec` 恒为
   `{ enabled: false }`；所有 shell 输出都来自 wasm guest 的 `write(2)`。
-- 没有 PTY/job control/会话与进程组；终端的三个 std fd 由 `process.stdin/
+- 没有内核 PTY/job control/会话与进程组；终端的三个 std fd 由 `process.stdin/
   stdout/stderr.isTTY` + `TCGETS/TIOCGWINSZ` 模拟，足够 ash 交互，
   `tcsetattr` 在 std fd 上返回 `ENOTTY`。这正是页面必须自己做行编辑/回显的
   原因，也是 `help` 只能由页面本地提供的原因。
@@ -255,7 +275,7 @@ bump `ASSET_VERSION`，仅文档变更不需要。
 | `tty-layout.mjs` | 页面/Worker 共用的 SAB 布局与视图 |
 | `process-shim.mjs` | `process` polyfill；stdio `isTTY`/`columns`/`rows` 来自 TTY |
 | `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、全屏程序原样按键、SAB 输入/输出/缩放桥、`window.__ALPINE`；`ASSET_VERSION` 给页面/Worker/tty-layout 的 URL 加同版本查询串；`help` 列出 43 applet + apk + 本地仓库 |
-| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 43-applet help + `ls /` 根目录 + `cd /home`/`pwd` + `ps`/`top -b -n 1` + 交互 `top`+`q`/`Ctrl+C`+后续真实 `ls /` + `free` 实时 `/proc` + apk add/hello/info/del + EOF） |
+| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 43-applet help + `ls /` 根目录 + `cd /home`/`pwd` + `ps`/`top -b -n 1` + 交互 `top`+`q`/`Ctrl+C` + `cat` 被真实 SIGINT 终止/`$?=130`/ps 无残留 + 空提示符 Ctrl+C 不杀 shell + `free` 实时 `/proc` + apk add/hello/info/del + EOF） |
 | `crypto/child_process/url/buffer/events/stream` shim | 浏览器没有的 Node 内置模块（`globals-install`/`inject-*` 同 spike） |
 
 依赖 `esbuild`/`memfs`/`path-browserify`/`buffer` 只装在

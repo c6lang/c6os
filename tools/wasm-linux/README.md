@@ -294,9 +294,29 @@ node tools/wasm-linux/check-fork.mjs
 没有 Asyncify 导出的旧模块（hello/fs-test/busybox/git）仍走原来的
 单进程路径，导入列表不变。
 
+## 信号与 TTY 中断
+
+`rt_sigaction` 把 handler 记录为 wasm table index；`kill`/`tkill`/`tgkill`
+构造 guest 内的 siginfo/ucontext，并同步调用 `__indirect_function_table`
+里的 handler。SIG_DFL 是真实终止（`wait4` 看到 WIFSIGNALED），SIG_IGN 是
+no-op，被 block 的信号进入 per-process pending。因此需要信号的 guest 必须
+用 `-Wl,--export-table` 链接，否则 host 无法按 index 调用 handler
+（`check-busybox`/`check-signal` 覆盖这条路径）。
+
+浏览器 TTY 的 Ctrl+C 也走同一套：`tty-state.mjs` 把 VINTR（`0x03`）从输入环
+消费并抛出 `errno=EINTR`/`signal=SIGINT`，`vfs.mjs` 在 `VfsError` 上保留
+`signal`，`linux-host.mjs` 的 syscall 层对当前前台 guest 执行
+`sysSignalSend(SIGINT, pid)`，然后返回 `-EINTR`。`cat` 等 SIG_DFL 程序被真实
+终止（`cat` 的 wait 状态是 130），已装 handler 的 `top` 等程序走 handler，
+输入字节不会第二次作为数据投递。ash 的 SIGINT handler 用 `longjmp` 结束，
+当前 wasm32 musl 构建的 `longjmp` 是 `unreachable` trap，无法跨宿主 JS 帧
+恢复；host 只在该特定 trap 且 handler 已执行后，把下一次 fd 0 read 变成一个
+合成换行，让 ash 命令循环重新打印提示符，其他 handler trap 仍报错。
+
 ## 明确不做 / 后续
 
-- **静态程序 only**：无动态链接、无 `dlopen`、无 `fork` COW、无真实信号；
+- **静态程序 only**：无动态链接、无 `dlopen`、无 `fork` COW；信号是同步
+  投递，不是宿主进程/异步抢占；
   只支持有源码、可静态链接的程序。
 - L1 已接 c6os（见上）；下一步 L2 在同一个桥上补
   `openat/fstat/statx/read/write/lseek/close/getcwd/getdents64` 与

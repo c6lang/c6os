@@ -67,7 +67,7 @@ const BANNER_RE = /BusyBox v\d+\.\d+\.\d+/;
 const PROMPT_RE = /\/ #/;
 const CDP_COMMAND_TIMEOUT_MS = 30000;
 const EXPECTED_APPLET_COUNT = 43;
-const EXPECTED_ASSET_VERSION = '5';
+const EXPECTED_ASSET_VERSION = '6';
 const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
 const APK_ADD_COMMAND =
   'apk add --root / --allow-untrusted --repository /repo/wasm hello';

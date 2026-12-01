@@ -63,9 +63,11 @@
 		input ring. Full-screen commands (<code>top</code>, <code>vi</code>,
 		<code>less</code>, <code>more</code>) switch to raw key passthrough, so
 		<code>q</code>, <code>ESC</code> sequences and <code>Ctrl+C</code> reach
-		the guest immediately. The guest has no PTY line discipline, so it cannot
-		echo for you. Guest fd 1/2 bytes come back through the output ring; click
-		the terminal if it is not focused.
+		the guest immediately. In normal line editing, <code>Ctrl+C</code> is
+		also a real interrupt: the Worker's TTY line discipline consumes the
+		VINTR byte and signals the foreground guest process. The guest has no
+		kernel PTY, so it cannot echo for you. Guest fd 1/2 bytes come back
+		through the output ring; click the terminal if it is not focused.
 	</p>
 	<p>
 		<code>help</code> (or <code>?</code>) shows the 43 BusyBox applets plus
@@ -86,6 +88,6 @@
 		apk-tools, musl, the wasm package and this page.
 	</p>
 </footer>
-<script type="module" src="./alpine-page.js?v=5"></script>
+<script type="module" src="./alpine-page.js?v=6"></script>
 </body>
 </html>
