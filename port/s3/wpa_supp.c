@@ -978,6 +978,17 @@ void c6_wpa_supp_init(void)
     b18 = *(volatile u32 *)(void *)(g_ic + 0x1B8u);
     s3_ets_printf(f_w2_20, r,
                   (u32)(void *)&g_wpa2_funcs, b18);
+    /* §3730 ★★★★★ **PMK 预计算（把 4096 轮 PBKDF2 挪出握手窗口）。**
+     * 原来 `supp_make_pmk()` 只在 Msg1 到达时才跑（`supp_rx_msg1` 里），
+     * 也就是在 `[w2]m1` 与 `[w2]m2` 之间多算了 ~20ms 的 SHA1；这段时间
+     * 里 RX 钩子占着上下文，任何来自主机的 USB 复位（`rst:0x15
+     * USB_UART_CHIP_RESET`）都会把刚收到的 ANonce/replay 一起丢掉，
+     * 而 AP 的重传窗口只有 ~1s。这里在 handoff 之前（AUTH 之前）就先算好
+     * 缓存在 `g_s.pmk` + `g_s.pmk_ok`（两者都在 `.extheap`，每次
+     * `c6_wpa_supp_init` 的 memset 之后重新填），握手路径只剩
+     * PRF-512(PTK) + HMAC-SHA1(MIC)。
+     * 失败也不致命：`supp_rx_msg1` 里仍会再试一次 `supp_make_pmk()`。 */
+    supp_make_pmk();
 #ifdef S3_WPA_SELFTEST
     supp_selftest();
 #endif
