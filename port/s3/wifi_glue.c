@@ -888,6 +888,12 @@ void s3_rx_scan_mgmt(void)
      * `[dr]` / `[t3] fc=0108` / `[t5]`。跑完自检内部会清状态，
      * 真 Msg1 来了照旧走 `supp_rx_msg1`。
      * 用 `g_rx_grab[19]` 做一次性标志（该槽未被其它诊断占用）。 */
+    /* §3900 ★★★★★ **默认关闭（本轮任务①）。**
+     * 自检会伪造一条 nonce=1111…/replay=F0F0… 的 Msg1 并立刻把 M2 发上
+     * 空口。AP 若在，它可能被当成真的 M2，从而把握手状态带偏。
+     * 本轮起**只有空口上真正的 Msg1 才允许触发 M2**。
+     * 需要复现 TX 链路自检时用 `-DS3_WPA_SELFTEST` 打开。 */
+#ifdef S3_WPA_SELFTEST
     {
         extern volatile u32 g_s3_diag[];
         extern void c6_wpa_supp_selftest(void);
@@ -896,6 +902,7 @@ void s3_rx_scan_mgmt(void)
             c6_wpa_supp_selftest();
         }
     }
+#endif
     /* §3204 ★★★★★ **在扫掠上下文补发 AUTH。**
      *
      * `s3_fsm_kick_once` 在 scan-done 回调里跑（窗口深，且扫描正占着 EB 池），
@@ -9162,13 +9169,20 @@ void s3_set_scan_params(void *buf)
          *   `__real_set_channel_rfpll_freq(6)`（真调 RF PLL）
          * IDF 实测目标 AP 在 6 信道 -53dBm，锁住它再扫/连才有意义。 */
         {
+            /* §3900 **信道改用全信道扫描的实测结果**（g_s3_ap_ch）；
+             * 没扫到目标 AP 时退回 6（保持原行为）。
+             * 调谐改走 `phy_set_freq(freq, 0)`：`set_channel_rfpll_freq` 是
+             * 三参数 (ch, secondary, offset)，单参数调用会把栈残值当后两个
+             * 参数用 ⇒ 频点不确定。 */
             extern int wifi_set_channel_process(void *p);
-            extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
+            extern void phy_set_freq(unsigned int freq, int offset);
+            extern volatile u32 g_s3_ap_ch;
             u32 prm6[4];
+            u32 ach = (g_s3_ap_ch != 0u) ? g_s3_ap_ch : 6u;
             prm6[0] = 0u; prm6[1] = 0u; prm6[2] = 0u; prm6[3] = 0u;
-            ((u8 *)prm6)[8] = 6u;
+            ((u8 *)prm6)[8] = (u8)ach;
             (void)wifi_set_channel_process((void *)prm6);
-            (void)__real_set_channel_rfpll_freq(6u);
+            phy_set_freq(2407u + 5u * ach, 0);
         }
 #endif
 #ifdef S3_SET_CHANNEL_API
@@ -9187,10 +9201,14 @@ void s3_set_scan_params(void *buf)
         {
             /* 真板 `[ch] s=0 g=0 p=255 c=255` 说明 `esp_wifi_set_channel(6)`
              * 返回 0 却一个字节都没写 ⇒ 库内部信道状态从未设置，
-             * 公开 API 走不通。这里绕过库直接驱动 RF PLL。 */
-            extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
+             * 公开 API 走不通。这里绕过库直接调 PHY（§3900：用全信道扫描的
+             * 实测信道；`phy_set_freq` 会等 RF PLL 标定完成）。 */
+            extern void phy_set_freq(unsigned int freq, int offset);
             extern volatile u32 g_s3_chan_rc;
-            g_s3_chan_rc = (u32)__real_set_channel_rfpll_freq(6u);
+            extern volatile u32 g_s3_ap_ch;
+            u32 ach = (g_s3_ap_ch != 0u) ? g_s3_ap_ch : 6u;
+            phy_set_freq(2407u + 5u * ach, 0);
+            g_s3_chan_rc = ach;
         }
 #endif
         msg[8] = 6u;                         /* channel = 6 */
@@ -9331,8 +9349,153 @@ int s3_find_ap(void)
 }
 #endif
 
+/* ============================================================================
+ * §3900 ★★★★★ **全信道扫描（1..13）+ 逐 AP 取证。**
+ *
+ * 端口此前的"扫描"其实只在 ch6 上停留：
+ *   · 库的扫描参数 `msg[8]=6`（-DS3_SCANPARAM_CH）；
+ *   · `-DS3_STA_CHANNEL6` 把 STA config 的 channel 写 6；
+ *   · `S3_RF_SWEEP_ONLY` 里唯一那次换信道调用 `__real_set_channel_rfpll_freq(ch)`
+ *     是**单参数**调用 —— 该函数真实签名是 (channel, secondary, offset)，
+ *     后两个参数是栈上残值 ⇒ RF PLL 落到不确定的频点。
+ * 所以"目标 AP 从 20:50 起收不到"必须先排除"射频根本不在它那个信道"。
+ *
+ * 本函数在**库扫描之前**用正确的 PHY 接口逐个信道调谐：
+ *   `phy_set_freq(2407+5*ch, 0)`（反汇编确认它内部走 rfpll_set_freq +
+ *   restart_cal + wait_rfpll_cal_end，是**等标定完成**的真调谐），
+ * 每个信道驻留 160ms 并且每 2ms 泵一次 MAC 事件（信标 102.4ms 一个）。
+ * 每信道打印 `[cs] ch bcn prb rssi`（本信道期间新收到的信标/探测响应数）。
+ * 每个新 AP 由 `s3_ap_note()`（挂在 mgm 收帧钩子上）打印一行
+ * `[apf] ch rssi r0 ssid b0 b1`，并在命中目标 AP 时记下实测信道
+ * `g_s3_ap_ch`（0 = 全信道都没收到）。
+ * ========================================================================== */
+__attribute__((section(".bss")))
+volatile u32 g_s3_ap_ch = 0u;      /* 目标 AP 实测信道（0 = 全信道未收到） */
+__attribute__((section(".bss")))
+static u32 s_cs_apn = 0u;          /* 已记录的 AP 个数（<= 8） */
+__attribute__((section(".bss")))
+static u32 s_cs_h[8];              /* BSSID 哈希去重表（0 = 空槽） */
+
+__attribute__((section(".flash.rodata"), used))
+static const char s3_csf[] = "[cs] ch=%u bcn=%u prb=%u rssi=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_csg[] = "[cs] done n=%u tch=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_apf[] =
+    "[apf] ch=%u rssi=%d r0=%d ssid=%s b0=%08x b1=%04x\n";
+
+/* 收到一条 beacon(0x80)/probe-resp(0x50) 时调用：去重后打印，并识别目标 AP。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_ap_note(u32 fr, u32 ch, int rssi, int r0)
+{
+    extern int s3_ets_printf(const char *, ...);
+    volatile u8 *f = (volatile u8 *)(void *)fr;
+    u32 fc, ty, st, b0, b1, h, i, dup = 0u, sl = 0u, hit = 0u;
+    char sb[20];
+
+    if (fr < 0x3fc88000u || fr >= 0x3fcf0000u) { return; }
+    fc = (u32)f[0] | ((u32)f[1] << 8);
+    ty = (fc >> 2) & 3u;
+    st = (fc >> 4) & 0xFu;
+    if (ty != 0u || (st != 8u && st != 5u)) { return; }
+    /* beacon / probe-resp 的 BSSID = addr3（帧偏移 +16） */
+    b0 = (u32)f[16] | ((u32)f[17] << 8) | ((u32)f[18] << 16) | ((u32)f[19] << 24);
+    b1 = (u32)f[20] | ((u32)f[21] << 8);
+    if (b0 == 0x5A7CD8DCu && b1 == 0x467Au) { hit = 1u; }
+    /* 固定字段 12 字节之后是 IE 链，首个 IE 就是 SSID（id=0） */
+    if (f[36] == 0u) {
+        sl = (u32)f[37];
+        if (sl > 16u) { sl = 16u; }
+    }
+    for (i = 0u; i < sl; i++) { sb[i] = (char)f[38u + i]; }
+    sb[sl] = 0;
+    /* SSID "weforpay.com" 的前 4 字节 "wefo"：0x6f666577（小端）。
+     * 用前缀常量比对，避免为这个函数再新增一条 .rodata 字符串
+     * （本镜像 DRAM 余量极紧）。长度必须正好 12。 */
+    if (hit == 0u && sl == 12u) {
+        u32 w = (u32)(u8)sb[0] | ((u32)(u8)sb[1] << 8)
+              | ((u32)(u8)sb[2] << 16) | ((u32)(u8)sb[3] << 24);
+        if (w == 0x6F666577u) { hit = 1u; }
+    }
+    if (hit != 0u) { g_s3_ap_ch = ch; }      /* 目标 AP 的实测信道 */
+    h = b0 ^ (b1 * 0x9E3779B1u);
+    if (h == 0u) { h = 1u; }
+    for (i = 0u; i < 8u; i++) {
+        if (s_cs_h[i] == h) { dup = 1u; break; }
+    }
+    if (dup != 0u) { return; }
+    if (s_cs_apn >= 8u) { return; }
+    s_cs_h[s_cs_apn] = h;
+    s_cs_apn = s_cs_apn + 1u;
+    s3_ets_printf(s3_apf, ch, rssi, r0, sb, b0, b1);
+}
+
+__attribute__((section(".flash.text"), noinline))
+void s3_chan_sweep(void)
+{
+    extern void phy_set_freq(unsigned int freq, int offset);
+    extern u32 s3_w2c_ccount_now(void);
+    extern void s3_wifi_isr_poll(void);
+    extern void s3_wifi_isr_dispatch(void);
+    extern void s3_pp_timer_drain(void);
+    extern int phy_get_rssi(void);
+    extern volatile u32 g_s3_mgm[8];
+    extern volatile u32 g_s3_diag[40];
+    u32 ch, k;
+
+    g_s3_ap_ch = 0u;
+    s_cs_apn = 0u;
+    for (k = 0u; k < 8u; k++) { s_cs_h[k] = 0u; }
+    for (ch = 1u; ch <= 13u; ch++) {
+        u32 b0 = g_s3_mgm[1];       /* 已见信标数 */
+        u32 p0 = g_s3_mgm[2];       /* 已见探测响应数 */
+        u32 t0, tp;
+        /* 正确调谐：频率(MHz)，并等 RF PLL 标定结束 */
+        phy_set_freq(2407u + 5u * ch, 0);
+        g_s3_diag[11] = ch;         /* 当前信道（s3_ap_note 用它标注） */
+        {
+            u32 chmp = *(volatile u32 *)0x3fcef850u;
+            if (chmp != 0u) {
+                *(volatile u8 *)(chmp + 80u) = (u8)ch;
+                *(volatile u8 *)(chmp + 82u) = (u8)ch;
+            }
+        }
+        t0 = s3_w2c_ccount_now();
+        tp = t0;
+        for (;;) {
+            u32 t = s3_w2c_ccount_now();
+            if ((t - t0) >= (240000u * 160u)) { break; }   /* 160ms 驻留 */
+            if ((t - tp) >= (240000u * 2u)) {              /* 每 2ms 泵一次 */
+                tp = t;
+                s3_wifi_isr_poll();
+                s3_wifi_isr_dispatch();
+            }
+        }
+        s3_pp_timer_drain();
+        s3_ets_printf(s3_csf, ch, g_s3_mgm[1] - b0, g_s3_mgm[2] - p0,
+                      phy_get_rssi());
+    }
+    s3_ets_printf(s3_csg, s_cs_apn, g_s3_ap_ch);
+    /* 收尾：目标 AP 有实测信道就停在那里，否则回 ch6（保持原行为）。 */
+    ch = (g_s3_ap_ch != 0u) ? g_s3_ap_ch : 6u;
+    phy_set_freq(2407u + 5u * ch, 0);
+    g_s3_diag[11] = ch;
+}
+
+/* 一次性入口（IRAM 侧只留一个 call8）。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_chan_sweep_once(void)
+{
+    static u32 done;
+    if (done != 0u) { return; }
+    done = 1u;
+    s3_chan_sweep();
+}
+
 int s3_wifi_scan(void)
 {
+    /* §3900 任务②：库扫描之前先做一次**全信道**体检（只做一次）。 */
+    { extern void s3_chan_sweep_once(void); s3_chan_sweep_once(); }
     /* wifi_scan_config_t 约 20~24 字节，给 64 字节零缓冲（同样避免库读到 bss 垃圾） */
     u8 cfg[64];
     u8 rec[256];                /* 只放一个 wifi_ap_record_t，足够大 */
@@ -12437,14 +12600,23 @@ void s3_scan_iter(u32 i)
      * 驻留之前把射频挪到下一条信道。库的扫描本来就不会换信道
      * （`chan<0,0>`、`g_rfpll_n` 恒 10），不这样目标 AP 永远看不到。 */
     {
-        extern unsigned int __real_set_channel_rfpll_freq(unsigned int ch);
+        /* §3900 ★★★★★ **换信道改走正确的 PHY 接口。**
+         * 原调用 `__real_set_channel_rfpll_freq(ch)` 是单参数，而真实签名
+         * 是 (channel, secondary, offset) ⇒ 后两个参数取栈残值，频点不确定。
+         * `phy_set_freq(2407+5*ch, 0)` 内部走 rfpll_set_freq + restart_cal +
+         * wait_rfpll_cal_end，是**等标定完成**的真调谐（信道 → 频率）。
+         * connect 阶段（i>=50）锁到全信道扫描实测到的目标信道。 */
+        extern void phy_set_freq(unsigned int freq, int offset);
+        extern volatile u32 g_s3_ap_ch;
 #ifdef S3_FIXED_CH
         u32 ch = (u32)S3_FIXED_CH;          /* §1816 固定信道，用来验证换信道真的生效 */
 #else
         u32 ch = 1u + (i % 13u);
 #endif
-        if (i >= 50u) { ch = 6u; }          /* §1853 connect 阶段锁 6 信道 */
-        (void)__real_set_channel_rfpll_freq(ch);
+        if (i >= 50u) {                     /* §1853 connect 阶段锁目标信道 */
+            ch = (g_s3_ap_ch != 0u) ? g_s3_ap_ch : 6u;
+        }
+        phy_set_freq(2407u + 5u * ch, 0);
 #ifdef S3_REPLAY_PROBE
         { extern void s3_replay_probe(void); s3_replay_probe(); }
 #endif
@@ -13597,6 +13769,22 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
         else if (ty == 0u && st == 5u)  { g_s3_mgm[2] = g_s3_mgm[2] + 1u; }
         else if (ty == 0u && st == 11u) { g_s3_mgm[3] = g_s3_mgm[3] + 1u; }
         g_s3_mgm[4] = fc; g_s3_mgm[5] = a1; g_s3_mgm[6] = a2;
+        /* §3900 ★★★★★ **逐 AP 取证（任务②的判据来源）。**
+         * 每一条进到库里的 beacon(0x80)/probe-resp(0x50) 都经过这里，
+         * `s3_ap_note` 去重后打印 `[apf] ch rssi r0 ssid b0 b1`，并在命中
+         * 目标 AP（BSSID dc:d8:7c:5a:7a:46 或 SSID weforpay.com）时把
+         * 当时信道写进 `g_s3_ap_ch`。r0 = 按 IDF wifi_pkt_rx_ctrl_t 布局
+         * （offset 0，s8）读的 RSSI；rssi = PHY 当前 RSSI（刚收完本帧）。 */
+        if (ty == 0u && (st == 8u || st == 5u)) {
+            extern int phy_get_rssi(void);
+            extern void s3_ap_note(u32 fr, u32 ch, int rssi, int r0);
+            u32 rxp = *(volatile u32 *)(void *)(e + 44u);
+            int r0 = -128;
+            if (rxp >= 0x3f000000u && rxp < 0x40000000u) {
+                r0 = (int)*(volatile signed char *)(void *)rxp;
+            }
+            s3_ap_note(fr, (u32)g_s3_diag[11], phy_get_rssi(), r0);
+        }
         /* §3423 ★★★★★ **beacon 时间戳回填 —— 消掉 bcn_timeout → disassoc。**
          *
          * `sta_recv_mgmt` 的 beacon 分支（0x42053eef..0x42053f33）会算：
@@ -15868,10 +16056,10 @@ void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
             rc2 = (u32)*(volatile u8 *)(void *)(lm2 + 12u);
         }
         if (cm2 >= 0x3f000000u && cm2 < 0x40000000u) {
-            u32 cp2 = *(volatile u32 *)(void *)cm2;
-            if (cp2 >= 0x3f000000u && cp2 < 0x40000000u) {
-                ch2 = (u32)*(volatile u8 *)(void *)(cp2 + 82u);
-            }
+            /* §3900 ★ **修 [t7] ch 恒 0：g_chm 本身就是结构体基址**
+             * （`chm_get_current_channel` 是 `*(u8*)(g_chm + 82)`）。
+             * 原代码多解引用了一次，读到的是 g_chm->某指针 + 82 ⇒ 恒 0。 */
+            ch2 = (u32)*(volatile u8 *)(void *)(cm2 + 82u);
         }
         s3_ets_printf(s3_tf7, rc2, ch2,
             *(volatile u32 *)(void *)(0x600342f8u - ac * 76u) & 0xFFFu,

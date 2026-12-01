@@ -258,10 +258,17 @@ void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
          * （会多打一行 `[rfpll]`，正好当作"这一枪打出去了"的判据）。 */
         {
             extern unsigned int set_channel_rfpll_freq(unsigned int ch);
+            /* §3900 ★ **信道改用全信道扫描的实测结果**（`g_s3_ap_ch`，
+             * 0 = 没扫到目标 AP ⇒ 保持原来的 ch6）。
+             * 只写 chm 的 home/current（纯内存），不动 RF PLL —— §3701 已
+             * 证明紧贴 send_mgmt 之前写 PLL 会让 AUTH 在 PLL 未稳定时发出，
+             * 直接把 assoc 打回 0。RF 由扫描循环的 `phy_set_freq` 负责。 */
+            extern volatile unsigned int g_s3_ap_ch;
+            unsigned int ach = (g_s3_ap_ch != 0u) ? g_s3_ap_ch : 6u;
 
             if (chmp) {
-                *(volatile unsigned char *)(chmp + 80u) = 6u;
-                *(volatile unsigned char *)(chmp + 82u) = 6u;
+                *(volatile unsigned char *)(chmp + 80u) = (unsigned char)ach;
+                *(volatile unsigned char *)(chmp + 82u) = (unsigned char)ach;
             }
             /* §3701 ★★★★★ **assoc 回归根因（真板取证）：这一枪不能在这里打。**
              *
@@ -287,12 +294,12 @@ void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
              * 会动射频的 PLL 写挪到编译开关后面，默认不打。
              * 需要时用 `-DS3_CHF_RFPLL` 打开（打开后复现 assoc 回归）。 */
 #ifdef S3_CHF_RFPLL
-            (void)set_channel_rfpll_freq(6u);
+            (void)set_channel_rfpll_freq(ach);
 #else
             (void)set_channel_rfpll_freq;
 #endif
-            home = 6u;
-            cur  = 6u;
+            home = ach;
+            cur  = ach;
             g_lwip_stage[2] = (g_lwip_stage[2] & 0xffffu) | (home << 16) | (cur << 24);
             s3_ets_printf(f_chf, home, cur);
         }
