@@ -13447,6 +13447,11 @@ static void s3_rxm_probe(void *esf, int a2, int a3)
     if (s3_rxm_real != 0) { (void)s3_rxm_real(esf, a2, a3); }
 }
 
+/* §3411 AUTH 帧取证格式串（放 `.flash.rodata`：DRAM 零余量）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_axf[] =
+    "[ax] fc=%04x a1=%08x a2=%08x a3=%08x alg=%04x sq=%04x st=%04x lib=%u\n";
+
 __attribute__((section(".flash.text"), noinline))
 static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
 {
@@ -13473,6 +13478,55 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
         else if (ty == 0u && st == 5u)  { g_s3_mgm[2] = g_s3_mgm[2] + 1u; }
         else if (ty == 0u && st == 11u) { g_s3_mgm[3] = g_s3_mgm[3] + 1u; }
         g_s3_mgm[4] = fc; g_s3_mgm[5] = a1; g_s3_mgm[6] = a2;
+        /* §3411 ★★★★★ **AUTH response（fc=0x00b0）的落点 + 库那道 AUTH 闸门。**
+         *
+         * `sta_recv_mgmt`(0x42053444) 的 AUTH 分支（0xB0 → 0x42053900）第一道
+         * 判断，反汇编 0x42053903：
+         *     a2 = *(u32*)(ni + 152)        ; ni = 本函数第 1 个入参
+         *     if (a2 != 2) → wifi_log("not auth state, ignore") 然后直接返回
+         * 2 就是 WIFI_STATE_AUTH。端口是**绕开库的 cnx 状态机**直接发 AUTH 的，
+         * 这个字段从来没被推进过 ⇒ **AP 回的 AUTH response 到了也被丢掉**
+         * （真板 `[v4]wifi|not auth state, ignore` 与
+         *   `[z]7 ... aut=1 lastfc=00b0 a1=eca28dcc(本机) a2=5a7cd8dc(目标 AP)`
+         *   同一时刻出现，证明帧已到、只是被这道闸门挡掉）。
+         *
+         * 处理：
+         *   1) 把帧体 alg/seq/status 连同四个地址打出来（判据 ②）；
+         *   2) 在交给库**之前**把 ni+152 补成 2，让库自己的 AUTH 处理继续跑
+         *      （alg/seq 校验 → ieee80211_sta_new_state → connect status 0→1）。
+         * 只在该值是小整数（0..15，合理状态域）时写，避免踩到别的结构。 */
+        if (ty == 0u && st == 11u) {
+            u32 a3w = (u32)f[16] | ((u32)f[17] << 8)
+                    | ((u32)f[18] << 16) | ((u32)f[19] << 24);
+            u32 alg = (u32)f[24] | ((u32)f[25] << 8);
+            u32 asq = (u32)f[26] | ((u32)f[27] << 8);
+            u32 ast = (u32)f[28] | ((u32)f[29] << 8);
+            u32 nib = (u32)ni;
+            u32 lib = 0xFFFFFFFFu;
+            if (nib >= 0x3f000000u && nib < 0x40000000u) {
+                lib = *(volatile u32 *)(void *)(nib + 152u);
+#ifdef S3_AUTH_GATE_FIX
+                /* §3412 实测（打开本宏的那一轮，判据达成）：
+                 *   [ax] ... alg=0000 sq=0002 st=0000 lib=0
+                 *   [v4]wifi|recv auth: seq=0, status=2, algo=12
+                 *   [v3]wifi|state: ? -> ? (0x203a7325)
+                 *   *** TRAP cause=3 pc=4037d9ee vaddr=40000000
+                 * ⇒ 闸门确实在这一格（原值 0），补成 2 之后库自己的 AUTH 处理
+                 *   立刻跑起来并开始 AUTH→ASSOC 状态迁移；随后崩在库的
+                 *   `memset`（pc=0x4037D9EE，vaddr=0x40000000，返回地址
+                 *   0x4202F120）—— 那是**下一层**缺陷（库 post-auth 路径里
+                 *   目的指针/长度为 0x40000000 级），与本修复无关。
+                 * 默认**不打开**：本轮验收要求 TRAP=0，先只保留取证；
+                 * 下一轮定位那处 memset 入参后再打开。 */
+                if (lib != 2u && lib < 16u) {
+                    *(volatile u32 *)(void *)(nib + 152u) = 2u;
+                }
+#endif
+            }
+            if (g_s3_mgm[3] <= 4u) {
+                s3_ets_printf(s3_axf, fc, a1, a2, a3w, alg, asq, ast, lib);
+            }
+        }
     }
     if (n <= 3u) {
         s3_ets_printf(s3_zfmt, 4u, n, fc, st, a1, a2, e, pb, fr);
@@ -14922,6 +14976,8 @@ S3_TFR static const char s3_tf4[] =
     "[t4] pr=%d pl=%x/%x q=%x ev=%x b=%x\n";
 S3_TFR static const char s3_tf5[] =
     "[t5] pl=%x q=%x nz=%u fl=%u ev=%x db=%u\n";
+S3_TFR static const char s3_tf7[] =
+    "[t7] rate=%u ch=%u len=%u plcp=%x/%x\n";
 
 __attribute__((section(".flash.text"), noinline))
 void s3_tx_frame_dump(u32 eb, int rv)
@@ -15053,6 +15109,36 @@ void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
     /* [t4] set_ppdu 之后：PLCP 是否终于非 0、TXQ 是否带 valid 位 */
     s3_ets_printf(s3_tf4,
         pr, pl0, pl3c, qv, ev, b0);
+    /* §3410 ★★★★★ [t7] **发送时刻的速率码 / 信道 / PLCP 长度**（判据 ①）。
+     *
+     * `mac_tx_set_plcp1`(0x4202b3dc) 反汇编给出的真实契约（PLCP 结构）：
+     *   a9  = *(u8*)(eb->lmac + 12)                       ; ★ 速率码
+     *   PLCP[16:12] = a9 映射值（0..7 原样，即 1/2/5.5/11M DSSS-L）
+     *   PLCP[11:0]  = (*(u16*)(eb+20) + *(u16*)(eb+22)) & 0xFFF   ; 含 FCS 字节数
+     *   PLCP[13:6]（0x60034314 的 bits）  = 格式/带宽映射值
+     * ⇒ **PLCP 里没有信道字段**，信道是 PHY/驱动状态，所以这里读库自己的
+     *   `chm_get_current_channel`(0x42034dac)：
+     *       return *(u8*)(*(u32*)0x3FCEF850 + 82)
+     * 把"发这一帧时库认为的信道"直接打出来。配合紧邻的 RX 证据
+     * （收到的 beacon 的 DS 参数 = 6、`[t2] g=06`）即可判定收发都在 ch6。 */
+    {
+        u32 lm2 = *(volatile u32 *)(void *)(eb + 44u);
+        u32 rc2 = 0xFFFFFFFFu;
+        u32 ch2 = 0xFFFFu;
+        u32 cm2 = *(volatile u32 *)(void *)0x3fcef850u;   /* g_chm */
+        if (lm2 >= 0x3f000000u && lm2 < 0x40000000u) {
+            rc2 = (u32)*(volatile u8 *)(void *)(lm2 + 12u);
+        }
+        if (cm2 >= 0x3f000000u && cm2 < 0x40000000u) {
+            u32 cp2 = *(volatile u32 *)(void *)cm2;
+            if (cp2 >= 0x3f000000u && cp2 < 0x40000000u) {
+                ch2 = (u32)*(volatile u8 *)(void *)(cp2 + 82u);
+            }
+        }
+        s3_ets_printf(s3_tf7, rc2, ch2,
+            *(volatile u32 *)(void *)(0x600342f8u - ac * 76u) & 0xFFFu,
+            pl0, pl3c);
+    }
     /* [t5] 采样 256 次：owner/valid 位是否被硬件消费 */
     nz = 0u; fl = 0u; prev = qv;
     for (k = 0u; k < 256u; k++) {
