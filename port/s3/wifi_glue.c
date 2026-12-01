@@ -5516,6 +5516,10 @@ void s3_rx_rearm(void)
  * `s3_rx_diag_print` 在 §3272 的探针块之前就要用）。第一个字段是行类型：
  *   3 安装回读 / 1 ppRxPkt 回调 / 2 帧头 / 4 sta_recv_mgmt / 6 [rx6] / 7 [rx7]。 */
 static const char s3_zfmt[] = "[z]%x %x %x %x %x %x %x %x %x\n";
+/* §3721 数据帧 LLC 取证行：LLC 偏移 / 帧长 / csi / tgt / EAPOL 头 8 字节 */
+static const char s3_dhf[]
+    __attribute__((section(".flash.rodata"))) =
+    "[w2]dh o=%x len=%u csi=%u tgt=%u e=%02x %02x %02x %02x %02x %02x %02x %02x\n";
 
 __attribute__((section(".flash.text"), noinline))
 void s3_rx_diag_print(u32 n, u32 ev)
@@ -13878,6 +13882,29 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
                           a1, a2, n, e, pb);
         }
     }
+    /* §3720 ★★★★★ **assoc response 处理完之后才允许发 Msg2。**
+     *
+     * 真板 `/tmp/cap-m2c.txt` 时序：`[w2]m1`(308)/`[w2]rawtx`(312) 都早于
+     * `[z]5`(315)/`recv assoc`(317)/`start 10s connect timer`(321)，
+     * 也就是发 M2 那一刻库里的 station 还没进"已关联"态，
+     * `esp_wifi_80211_tx` 返回 0 只代表 eb 入队（MAC 对未关联态的 data 帧
+     * 不保证发出去；mgmt 不受限，所以 AUTH 一直通）。结果是 AP 收不到 M2，
+     * 既不回 Msg3 也不再重传 Msg1。
+     *
+     * 这里在库自己的 `sta_recv_mgmt`（assoc 成功分支 →
+     * `ieee80211_sta_new_state(ic,5,bss)` → `cnx_sta_associated`）**返回之后**
+     * 才回调 supplicant 把挂起的 M2 发出去 —— 与库原生 supplicant 的
+     * 时序一致（它也是在 assoc 完成之后才发 M2）。 */
+    if (ty == 0u && st == 1u) {
+        extern void c6_wpa_supp_assoc_done(void);
+        extern void c6_wpa_supp_flush(void);
+        void *rr = (void *)0;
+
+        if (s3_mgm_real != 0) { rr = s3_mgm_real(ni, esf, x3, x4, x5); }
+        c6_wpa_supp_assoc_done();
+        c6_wpa_supp_flush();
+        return rr;
+    }
     if (s3_mgm_real != 0) { return s3_mgm_real(ni, esf, x3, x4, x5); }
     return (void *)0;
 }
@@ -14241,6 +14268,38 @@ void s3_rx_hdr_fix(void)
                 }
                 if (mgt != 0u) {
                     bit = 1u << ((fcv >> 4) & 0xFu);
+                }
+                if (mgt == 0u && eap == 0u && len >= 40u && len <= 1600u) {
+                    /* §3721 **数据帧里"任意位置的 LLC 88 8e"取证。**
+                     * Msg3 若以别的帧首偏移/带 FCS 到达，`s3_eapol_off`
+                     * （只看 off+24 / off+26）会认不出来，于是既不打 [z]9
+                     * 也不会交给 supplicant。这里把真实 LLC 偏移和其后的
+                     * EAPOL 头 8 字节打出来（最多 8 行），用于定位 Msg3。 */
+                    extern int s3_ets_printf(const char *, ...);
+                    static u32 dhn = 0u;
+                    u32 q, lim = (len < 200u) ? len : 200u, h2 = 0xFFFFFFFFu;
+
+                    for (q = 0u; q + 8u <= lim; q++) {
+                        if (*(volatile u8 *)(void *)(buf + q) == 0xAAu
+                            && *(volatile u8 *)(void *)(buf + q + 1u) == 0xAAu
+                            && *(volatile u8 *)(void *)(buf + q + 6u) == 0x88u
+                            && *(volatile u8 *)(void *)(buf + q + 7u) == 0x8Eu) {
+                            h2 = q;
+                            break;
+                        }
+                    }
+                    if (h2 != 0xFFFFFFFFu && h2 + 16u <= len && dhn < 8u) {
+                        dhn = dhn + 1u;
+                        s3_ets_printf(s3_dhf, h2, len, csi, tgt,
+                                      (u32)*(volatile u8 *)(void *)(buf + h2 + 8u),
+                                      (u32)*(volatile u8 *)(void *)(buf + h2 + 9u),
+                                      (u32)*(volatile u8 *)(void *)(buf + h2 + 10u),
+                                      (u32)*(volatile u8 *)(void *)(buf + h2 + 11u),
+                                      (u32)*(volatile u8 *)(void *)(buf + h2 + 12u),
+                                      (u32)*(volatile u8 *)(void *)(buf + h2 + 13u),
+                                      (u32)*(volatile u8 *)(void *)(buf + h2 + 14u),
+                                      (u32)*(volatile u8 *)(void *)(buf + h2 + 15u));
+                    }
                 }
                 if (mgt != 0u && (fcv == 0x0010u || (rxi_n & bit) == 0u)) {
                     rxi_n = rxi_n | bit;

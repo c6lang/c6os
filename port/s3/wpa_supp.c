@@ -158,6 +158,21 @@ static const char f_w2_24[] = "[w2]m4 tx fail\n";
 /* §3701 裸 TX 判据行：fc/长度/seq/返回码一次看全（抓包对照用）。 */
 __attribute__((section(".flash.rodata")))
 static const char f_w2_25[] = "[w2]rawtx fc=%04x len=%u sq=%u rc=%d\n";
+/* §3720 **真板↔宿主逐字节比对用的十六进制转储。**
+ * 每行 16 字节，行首是"标签 + 字节偏移"，宿主脚本照抄这 6 组值即可独立复算
+ *   tag 'I' = Msg1 整条 EAPOL      'M' = Msg2 整帧（802.11 头+LLC+EAPOL）
+ *       'P' = PMK 32B              'K' = PTK 48B（KCK16|KEK16|TK16）
+ *       'N' = ANonce 32B           'S' = SNonce 32B */
+__attribute__((section(".flash.rodata")))
+static const char f_w2_hx[] =
+    "[w2]%c%02x: %02x %02x %02x %02x %02x %02x %02x %02x "
+    "%02x %02x %02x %02x %02x %02x %02x %02x\n";
+/* §3720 AP 重传 Msg1（同 replay）时的短行：n = 累计 Msg1 数 */
+__attribute__((section(".flash.rodata")))
+static const char f_w2_m1x[] = "[w2]m1x n=%u rp=%x\n";
+/* §3720 Msg1 的 EAPOL 总长 + Key Data Length（判据：kd>0 才可能有 PMKID） */
+__attribute__((section(".flash.rodata")))
+static const char f_w2_23b[] = "[w2]m1e len=%u kd=%u\n";
 
 /* ---- 状态（.extheap，见文件头）-------------------------------------- */
 struct supp_state {
@@ -251,6 +266,25 @@ static u32 supp_rand(void)
     x ^= x << 5;
     g_s.rng = x;
     return x;
+}
+
+/* §3720 十六进制转储（每行 16 字节）。`n` 会向上取整到 16 的倍数：
+ * 调用点已经保证源缓冲在后面还有余量（Msg1 在 1600B 的 RX 缓冲里，
+ * Msg2 在 g_s.frm[160] 里且帧长 153 ⇒ 读到 160 不越界）。 */
+__attribute__((section(".flash.text"), noinline))
+static void w2_dump(u32 tag, const u8 *p, u32 n)
+{
+    u32 o;
+
+    for (o = 0u; o < n; o = o + 16u) {
+        s3_ets_printf(f_w2_hx, tag, o,
+                      (u32)p[o],      (u32)p[o + 1u],  (u32)p[o + 2u],
+                      (u32)p[o + 3u], (u32)p[o + 4u],  (u32)p[o + 5u],
+                      (u32)p[o + 6u], (u32)p[o + 7u],  (u32)p[o + 8u],
+                      (u32)p[o + 9u], (u32)p[o + 10u], (u32)p[o + 11u],
+                      (u32)p[o + 12u],(u32)p[o + 13u], (u32)p[o + 14u],
+                      (u32)p[o + 15u]);
+    }
 }
 
 /* RSN IE：优先用库自己给 assoc request 用的那一份（`g_ic+52`，布局
@@ -406,7 +440,9 @@ static void supp_send_msg2(void)
     u32 ie = (u32)g_s.rsn_len;
     u32 elen = EAPOL_HDR_LEN + EAPOL_KEY_FIXED + ie;
     u32 flen = 14u + elen;
+    static u32 s_dumped;                 /* .bss：每次启动清零 */
     int rc;
+    int raw = 0;
 
     memcpy(f, g_s.ap, 6);
     memcpy(f + 6, g_sta_mac, 6);
@@ -437,6 +473,7 @@ static void supp_send_msg2(void)
      * 两者用的是同一套 `ic_tx_pkt`。两条都失败才打 `[w2]m2 tx fail`。 */
     rc = esp_wifi_internal_tx(0, f, (unsigned short)flen);
     if (rc != 0) {
+        raw = 1;
         flen = 32u + elen;
         rc = supp_raw_tx(elen);
         if (rc != 0) { s3_ets_printf(f_w2_23); }
@@ -444,6 +481,57 @@ static void supp_send_msg2(void)
     g_s.tx_rc = (u32)rc;
     g_s.st = 2u;
     s3_ets_printf(f_w2_05, flen, ie, rc);
+    /* §3720 首次发 M2 后把整帧 + PMK/PTK/两个 nonce 一次性转储。
+     * 放在发送**之后**，不让串口输出拖慢握手；宿主上用 python 的
+     * hashlib/hmac 独立复算 PMK→PTK→MIC 与之逐字节比对。 */
+    if (s_dumped == 0u) {
+        s_dumped = 1u;
+        w2_dump((u32)'M', f, raw ? (32u + elen) : flen);
+        w2_dump((u32)'P', g_s.pmk, 32u);
+        w2_dump((u32)'K', g_s.kck, KCK_LEN + KEK_LEN + TK_LEN);
+        w2_dump((u32)'N', g_s.anonce, NONCE_LEN);
+        w2_dump((u32)'S', g_s.snonce, NONCE_LEN);
+    }
+}
+
+/* §3720 ★★★★★ **Msg1 到了不等于"现在就能发 M2"。**
+ *
+ * 真板 `/tmp/cap-m2c.txt` 的时序（行号）：
+ *      307 [z]9  EAPOL 帧到（len=192 off=60 csi=999）
+ *      308 [w2]m1  ← 我们在 RX 钩子里**立刻**处理
+ *      312 [w2]rawtx … rc=0
+ *      315 [z]5 3 10 0 c001     ← assoc response 这时才进库
+ *      317 [v4]wifi|recv assoc
+ *      321 [v4]wifi|start 10s connect timer for 4 way handshake
+ * 也就是**发 M2 时库里的 station 状态还没进"已关联"**（`vif+152` 是端口
+ * 在 [z]5 里刚补的 3，库自己的 `ieee80211_sta_new_state(ic,5,bss)` 还没跑）。
+ * `esp_wifi_80211_tx` 此时返回 0 只表示 **eb 入队成功**；MAC 侧对
+ * "未关联态的 data 帧"不保证真的发出去（mgmt 帧不受这条限制，所以 AUTH
+ * 一直是通的）⇒ AP 收不到 M2、既不回 Msg3 也不再重传 Msg1（真板实证）。
+ *
+ * 处理：Msg1 到达时**只**做 PTK/M2 构造（st=1 + pending=1），
+ * 等端口在库处理完 assoc response 之后回调 `c6_wpa_supp_flush()` 再真发。
+ * 兜底：若在 pending 期间 AP 又重传了同一条 Msg1（说明它确实没收到），
+ * 就不再等闸门、立刻发。 */
+static u8 s_w2_pending;                  /* .bss */
+static u8 s_w2_assoc_done;               /* .bss */
+
+void c6_wpa_supp_assoc_done(void);
+void c6_wpa_supp_flush(void);
+
+/* 端口在库处理完 assoc response 之后调用（`s3_mgm_probe` 里 s3_mgm_real 之后） */
+__attribute__((section(".flash.text"), noinline))
+void c6_wpa_supp_assoc_done(void)
+{
+    s_w2_assoc_done = 1u;
+}
+
+__attribute__((section(".flash.text"), noinline))
+void c6_wpa_supp_flush(void)
+{
+    if (s_w2_pending == 0u || g_s.st != 1u) { return; }
+    s_w2_pending = 0u;
+    supp_send_msg2();
 }
 
 /* ---- Msg1（AP → STA）------------------------------------------------ */
@@ -453,10 +541,32 @@ static void supp_rx_msg1(u8 *src, const u8 *eap, u32 len)
     const u8 *k = eap + EAPOL_HDR_LEN;
     u32 ki = rbe16(k + 1);
     u32 i;
+    static u32 s_m1x;                    /* .bss：重传 Msg1 计数 */
+    static u32 s_m1dumped;               /* .bss：Msg1 只转储一次 */
 
     g_s.n1 = g_s.n1 + 1u;
-    /* 重传的 Msg1（同 replay）不重复处理 */
-    if (g_s.st >= 2u && memcmp(g_s.replay, k + 5, 8) == 0) {
+    /* §3720 **只有"握手已经完整"时才按 replay 去重**，其余一律重算并再回 M2。
+     * 原来写的是 `st >= 2 && 同 replay → return`：AP 重传 Msg1（replay 常常
+     * 不变）时我们静默丢弃 ⇒ 看起来就像"AP 发了 M1 我们不发 M2"。
+     * 现在：
+     *   · st>=4（Msg4 已发）且同 replay        → 真重复，丢弃并打 [w2]m1x；
+     *   · pending 还没发且同 replay            → AP 在等 M2，立刻发（不等闸门）；
+     *   · 其它（含 replay 递增的新一轮）        → 重新派生 PTK 并回 M2。 */
+    if (g_s.st >= 4u && memcmp(g_s.replay, k + 5, 8) == 0) {
+        if (s_m1x < 8u) {
+            s_m1x = s_m1x + 1u;
+            s3_ets_printf(f_w2_m1x, g_s.n1,
+                          ((u32)g_s.replay[4] << 24) | ((u32)g_s.replay[5] << 16)
+                              | ((u32)g_s.replay[6] << 8) | (u32)g_s.replay[7]);
+        }
+        return;
+    }
+    if (s_w2_pending != 0u && s_w2_assoc_done == 0u
+        && memcmp(g_s.replay, k + 5, 8) == 0) {
+        /* AP 重传同一条 Msg1 ⇒ 它确实没收到 M2：不再等 assoc 闸门，立刻发 */
+        s_w2_assoc_done = 1u;
+        s_w2_pending = 0u;
+        supp_send_msg2();
         return;
     }
     if ((u32)(len - EAPOL_HDR_LEN) < EAPOL_KEY_FIXED) { return; }
@@ -504,7 +614,19 @@ static void supp_rx_msg1(u8 *src, const u8 *eap, u32 len)
     s3_ets_printf(f_w2_07,
                   ((u32)g_s.kck[0] << 8) | (u32)g_s.kck[1],
                   ((u32)g_s.tk[0] << 8) | (u32)g_s.tk[1]);
-    supp_send_msg2();
+    /* §3720 Msg1 整条 EAPOL 转储（含 KeyInfo / replay / ANonce / key data），
+     * 必须在 M2 之前做：`eap` 指向 RX 环形缓冲，发送动作可能让 DMA 复用。 */
+    if (s_m1dumped == 0u) {
+        s_m1dumped = 1u;
+        s3_ets_printf(f_w2_23b, len, rbe16((const u8 *)k + 93));
+        w2_dump((u32)'I', (const u8 *)eap, (len + 15u) & ~15u);
+    }
+    if (s_w2_assoc_done != 0u) {
+        s_w2_pending = 0u;
+        supp_send_msg2();
+    } else {
+        s_w2_pending = 1u;
+    }
 }
 
 /* ---- Msg3（AP → STA）------------------------------------------------ */
