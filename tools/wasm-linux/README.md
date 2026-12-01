@@ -313,6 +313,11 @@ no-op，被 block 的信号进入 per-process pending。因此需要信号的 gu
 恢复；host 只在该特定 trap 且 handler 已执行后，把下一次 fd 0 read 变成一个
 合成换行，让 ash 命令循环重新打印提示符，其他 handler trap 仍报错。
 
+BusyBox 的 `FEATURES` 还包含 `CONFIG_ASH_EXPAND_PRMT`，因为浏览器 Worker
+不 source `/etc/profile`，而是直接用 `PS1='${PWD} # '` 启动 `/bin/sh`；开启
+该选项后 ash 每次打印提示符都会重新展开当前 guest cwd，`cd` 后提示符随之
+变化，而不是 Worker 里硬编码的静态字符串。镜像里的 43 个 applet 不变。
+
 ## 明确不做 / 后续
 
 - **静态程序 only**：无动态链接、无 `dlopen`、无 `fork` COW；信号是同步

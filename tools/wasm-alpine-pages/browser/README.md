@@ -22,7 +22,10 @@ Guest 的 std fd 不是内核 PTY：`TCSETS` 返回 `ENOTTY`，ash 不会回显�
 浏览器 Worker 的 TTY 层只实现 VINTR 等少量行规程语义（见下文 Ctrl+C）。所以回显由页面自己完成：
 
 - 可打印字符立即 `term.write(ch)` 显示并进入页面行缓冲；
-- Backspace（`\x7f`/`\b`）按 code point 删除缓冲末尾并 `\b \b` 擦屏；
+- Backspace（`\x7f`/`\b`）删除最后一个 **grapheme**，再按它的显示宽度擦屏：
+  CJK/全角/假名/Hangul/emoji 占 2 格，`中` 的擦除序列是 `\b\b  \b\b`；
+  combining mark 和 ZWJ 序列作为一个整体，不会只删掉半个宽字符或半个
+  emoji；
 - Enter 显示 `\r\n`，把整行 + `\n` **一次**送入 SAB 输入环，清空行缓冲并记录
   历史；Up/Down 可取历史（简单实现，不处理行内光标）；
 - Ctrl+C 显示 `^C\r\n`、清空缓冲并向 guest 发送 `\x03`。Guest 侧的 TTY 行规程
@@ -32,6 +35,13 @@ Guest 的 std fd 不是内核 PTY：`TCSETS` 返回 `ENOTTY`，ash 不会回显�
 - 空缓冲的 Ctrl+D 向 guest 发送 `\x04`，但**不**关闭 SAB（关闭输入仍是
   `__ALPINE.close()` 的显式 EOF 语义）；
 - 方向键/ANSI 控制序列由页面消费，不当作普通字符回显。
+
+宽字符由 `codePointWidth()` / `displayWidth()` 建模：CJK、全角、假名、
+Hangul、emoji 等宽 2；combining mark、ZWJ 等附加码点宽 0；`Intl.Segmenter`
+优先按 grapheme 切分，缺失时 fallback 到 `Array.from`。Up/Down 的
+`redrawLine()` 先按旧行总显示宽度擦除再重画，不会逐 code point 擦 1 格。
+本地缓冲 `lineText` 始终保存完整字符串，Enter 时整行作为 UTF-8 送 guest；
+`pendingLine()` 可直接观察这个缓冲。
 
 本地回显和本地帮助只是页面 UI，不是伪造的 guest 输出：
 `__ALPINE.termText()` / `guestText()` 仍只包含真实从 SAB 输出环收到的 guest
@@ -46,11 +56,19 @@ guest，因此不会出现 `sh: help: not found` 之类的假输出。
 
 `top`/`vi`/`less`/`more` 这类全屏程序在提交后进入**原样按键模式**：页面不再
 缓冲整行，单个 `q`、`ESC` 序列、`Ctrl+C`、`Enter` 等字节直接写入 SAB 输入环。
-页面同时把 guest 输出尾部拼起来，检测到 ash 提示符 `/ #` 后自动退出该模式，
-恢复正常行编辑。`top -b`/`--batch` 是批处理输出，不进入原样模式。该路径还
-依赖 `fs-shim.mjs` 的 `fdAvailableBytesSync(0)` 和 `linux-host.mjs` 的
-`poll(2)` 就绪判断：SAB 有未读字节时 poll 必须报告 `POLLIN`，否则全屏程序
-本身不会读取已经到达的键。
+页面同时把 guest 输出尾部拼起来，检测到 ash 的 cwd 提示符（`/home/user #`、
+`/home #`、`/ #` 等）后自动退出该模式，恢复正常行编辑。`top -b`/`--batch`
+是批处理输出，不进入原样模式。该路径还依赖 `fs-shim.mjs` 的
+`fdAvailableBytesSync(0)` 和 `linux-host.mjs` 的 `poll(2)` 就绪判断：SAB 有
+未读字节时 poll 必须报告 `POLLIN`，否则全屏程序本身不会读取已经到达的键。
+
+提示符也是 guest 输出，不是页面伪造的静态字符串：`entry-worker.mjs` 传给
+`runWasm('/bin/sh')` 的环境是 `PS1='${PWD} # '`，BusyBox 以
+`CONFIG_ASH_EXPAND_PRMT` 构建，ash 每次打印提示符都会重新展开当前 guest
+cwd。初始 cwd 是 `/home/user`，所以首屏是 `/home/user #`；`cd /home`、
+`cd /tmp`、`cd /` 后分别是 `/home #`、`/tmp #`、`/ #`。页面只把“以 `/` 或
+`~` 开头、以 ` #` 结尾”的行当作提示符（`PROMPT_LINE_RE`），不再匹配旧的
+硬编码 `/ #`。
 
 信号路径不是按程序名特判：`tty-state.mjs` 在输入环里发现 VINTR（`0x03`）后
 消费该字节并抛出带 `errno=EINTR`/`signal=SIGINT` 的错误；`vfs.mjs` 的
@@ -110,37 +128,44 @@ node tools/wasm-alpine-pages/browser/check-browser-tty.mjs
 包括 `image/**` 和 `image.json`，并校验 bundle/manifest 的 sha256 以及版本一致。
 
 `check-browser-tty.mjs` 在真实 headless Chromium（`/usr/bin/chromium`，
-CDP 驱动）里启动页面，等待真实 ash 横幅/提示符 `/ #`，用
+CDP 驱动）里启动页面，等待真实 ash 横幅和首个 cwd 提示符 `/home/user #`，用
 `window.__ALPINE.type()` 和 CDP 键事件断言：
 
 1. 终端屏幕上出现页面本地回显的命令行 `echo ALPINE-WASM-OK`；
-2. 同时存在一条**独立**的 guest 输出行 `ALPINE-WASM-OK`（不是命令回显）；
-3. `help\r` 出现页面本地 `[help]`、43 个 BusyBox applet、`busybox --list`、
+2. CJK 行编辑：`__ALPINE.type('中文测试')` 后 `pendingLine()` 精确为
+   `中文测试`，当前屏幕行也含这四个字；发 4 次 `\x7f` 后 `pendingLine`
+   依次变为 `中文测`/`中文`/`中`/空串，当前屏幕行不再含 `中/文/测/试`；
+   再输入 `中文` + Enter，真实 guest 报 not-found 后 shell 提示符回来，
+   `pendingLine()` 为空且没有 `RuntimeError`/trap；
+3. 同时存在一条**独立**的 guest 输出行 `ALPINE-WASM-OK`（不是命令回显）；
+4. `help\r` 出现页面本地 `[help]`、43 个 BusyBox applet、`busybox --list`、
    `/usr/bin/apk`、`/repo/wasm`、官方 x86_64 不可用说明和 `git`/`wget`
    缺失说明，且 `[help]` 不出现在 guest transcript；
-4. 随后 `ls /bin` 仍由 guest 执行并输出含 `busybox`；
-5. `ls /` 由 guest 列出镜像根目录 `bin`/`dev`/`etc`/`home`/`proc`/`root`/`tmp`；
-6. `cd /home` 后 `pwd` 输出 `/home`，`ls /home` 输出 `user`（没有
-   `can't cd`/trap）；
-7. `ps` 输出真实 pid 1 行（`1 root ... R/S`，不是静态文本），
+5. 随后 `ls /bin` 仍由 guest 执行并输出含 `busybox`；
+6. `ls /` 由 guest 列出镜像根目录 `bin`/`dev`/`etc`/`home`/`proc`/`root`/`tmp`；
+7. 首个提示符精确为 `/home/user #`，guest `pwd` 输出 `/home/user`；
+   `cd /home` 后提示符 `/home #` 且 `pwd` 输出 `/home`，`ls /home` 输出
+   `user`；`cd /tmp` 后提示符 `/tmp #`、`pwd` 输出 `/tmp`；`cd /` 后提示符
+   `/ #`、`pwd` 输出 `/`（没有 `can't cd`/trap）；
+8. `ps` 输出真实 pid 1 行（`1 root ... R/S`，不是静态文本），
    `top -b -n 1` 输出 `Mem:`/`CPU:`/`PID PPID` 标题行，`free` 输出
    `Mem:`/`Swap:` 行；三者都读实时 `/proc`，没有 `RuntimeError`/trap；
-8. 交互 `top` 也真实验证：发送 `top\r` 后等全屏刷新，再发**单个 `q`（不带
-   Enter）**，断言 ash 提示符 `/ #` 回来且页面退出原样模式；随后真实执行
+9. 交互 `top` 也真实验证：发送 `top\r` 后等全屏刷新，再发**单个 `q`（不带
+   Enter）**，断言 ash 提示符回来且页面退出原样模式；随后真实执行
    `ls /` 并断言根目录内容仍出现。再用 `Ctrl+C` 重复一次，作为兜底；
-9. `Ctrl+C` 是真实 SIGINT，不是喂给 guest 的数据：`cat\r` 后输入 `hello\r`
-   确有 guest 回显，单发 `\x03` 后 cat 被终止、`/ #` 回来、`echo $?` 为 `130`、
-   `ps` 中没有 cat 行，随后真实 `ls /` 仍列出根目录；空提示符上再按 Ctrl+C
-   不杀 shell，`echo SHELL-ALIVE\r` 仍有 guest 输出；
-10. `apk --version` 输出 `apk-tools 2.14.13-r0, compiled for wasm32.`；
-   `apk add --root / --allow-untrusted --repository /repo/wasm hello` 输出
-   `(1/1) Installing hello (1.0-r0)` 和 `OK: ... in 1 packages`；
-   `hello` 输出 `hello from wasm apk`；`apk info` 列出 `hello`；
-   `apk del hello` 输出 `(1/1) Purging hello (1.0-r0)` 和
-   `OK: ... in 0 packages`；
-11. page、tty-layout import 与 Worker URL 带同一个 `ASSET_VERSION`，旧缓存
+10. `Ctrl+C` 是真实 SIGINT，不是喂给 guest 的数据：`cat\r` 后输入 `hello\r`
+    确有 guest 回显，单发 `\x03` 后 cat 被终止、ash 提示符回来、`echo $?` 为
+    `130`、`ps` 中没有 cat 行，随后真实 `ls /` 仍列出根目录；空提示符上再按
+    Ctrl+C 不杀 shell，`echo SHELL-ALIVE\r` 仍有 guest 输出；
+11. `apk --version` 输出 `apk-tools 2.14.13-r0, compiled for wasm32.`；
+    `apk add --root / --allow-untrusted --repository /repo/wasm hello` 输出
+    `(1/1) Installing hello (1.0-r0)` 和 `OK: ... in 1 packages`；
+    `hello` 输出 `hello from wasm apk`；`apk info` 列出 `hello`；
+    `apk del hello` 输出 `(1/1) Purging hello (1.0-r0)` 和
+    `OK: ... in 0 packages`；
+12. page、tty-layout import 与 Worker URL 带同一个 `ASSET_VERSION`，旧缓存
     Worker 不能和新页面静默配对；
-12. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
+13. 最后关闭输入环，断言 guest EOF 退出 `rc=0`。
 
 末尾打印完整终端屏幕尾部（含命令行回显、`[help]`、ps/top/free 与 apk 生命周期）
 与 guest-only transcript，末行是：

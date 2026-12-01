@@ -13,17 +13,30 @@ Guest 的 std fd 不是内核 PTY：`TCSETS` 返回 `ENOTTY`，所以 ash 不会
 浏览器 Worker 的 TTY 层只实现 VINTR 等少量行规程语义（见下文 Ctrl+C）。页面
 因此自己做行缓冲和本地回显：
 
-- 可打印字符立即显示；Backspace 按 code point 删除；Enter 显示换行并把整行
-  一次送入 SAB；Ctrl+C 显示 `^C` 并发送 `\x03`——Worker 的 TTY 行规程消费
+- 可打印字符立即显示；Backspace 按 **grapheme** 删除最后一个显示字符，并按
+  其显示宽度擦除（CJK/全角/假名/Hangul/emoji 占 2 格，所以 `中` 用
+  `\b\b  \b\b`，不会留下半个宽字符；combining mark/ZWJ 序列作为一个整体）；
+  Enter 显示换行并把整行一次送入 SAB；Ctrl+C 显示 `^C` 并发送 `\x03`——Worker 的 TTY 行规程消费
   VINTR 并向**前台 guest** 投递真实 SIGINT（`cat` 被终止、ash `wait4` 得到
   `$?=130`；已安装 handler 的程序走 handler；空提示符上按 Ctrl+C 只重出提示符，
   不杀 shell）；空行 Ctrl+D 发送 `\x04`，不关闭输入；方向键会取历史或忽略，
   不会回显乱码。
 - `top`/`vi`/`less`/`more` 是**全屏程序**：提交命令后页面进入原样按键模式，
   `q`、`ESC` 序列、`Ctrl+C`、`Enter` 等单键字节直接进入 SAB；检测到 guest 的
-  ash 提示符 `/ #` 后自动恢复正常行编辑。`top -b`/`--batch` 仍是普通批处理。
+  ash 提示符（如 `/home/user #`、`/home #`、`/ #`）后自动恢复正常行编辑。
+  `top -b`/`--batch` 仍是普通批处理。
   这条路径还要求 host 的 `poll(2)` 能看见 SAB 中已到达的输入（`fs-shim.mjs`
   的 `fdAvailableBytesSync(0)`），否则 BusyBox `top` 不会读取已到达的按键。
+- 提示符由 guest 自己打印，不是页面拼的假文本：Worker 传入
+  `PS1='${PWD} # '`，BusyBox 开启 `CONFIG_ASH_EXPAND_PRMT`，ash 每次重出
+  提示符都会展开当前 guest cwd。因此初始是 `/home/user #`，`cd /home` 后是
+  `/home #`，`cd /tmp` 后是 `/tmp #`，`cd /` 后是 `/ #`。
+- 本地行编辑按显示宽度而不是 UTF-16 code unit 计算：`Intl.Segmenter` 把
+  base + combining marks、ZWJ emoji 序列等合成一个 grapheme；`displayWidth()`
+  对 CJK/全角/假名/Hangul/emoji 记 2 格，combining/ZWJ 附加部分记 0。Up/Down
+  历史重画先用整行显示宽度清除再重画，避免宽字符残影。环境没有
+  `Intl.Segmenter` 时 fallback 到 `Array.from`。`lineText` 仍是完整 UTF-8
+  行，Enter 时整行送 guest。
 - 本地回显只是页面 UI，不是 guest 输出：`window.__ALPINE.termText()` 仍只包含
   真实 guest 字节，`screenText()` 才包含完整屏幕。
 - `help` / `?` 由页面本地处理，显示以 `[help]` 开头的说明后，只向 guest 发一个
@@ -92,8 +105,8 @@ TUI 页面共用。
 
 当前镜像证据（与 `image.json` 一致）：
 
-- `image/bin/busybox`：1383295 B，
-  sha256 `d7672103aef6aa7852a4de5018c65680ecf5625a9d78044b013cf78cc51e90bd`
+- `image/bin/busybox`：1383863 B，
+  sha256 `306a1dc86755358baff5e61961e8a6590f4edd2a781ce67c3d65b6da65bdde95`
 - `image/usr/bin/apk`：391996 B，
   sha256 `2899e135c6d65d7514867eeef80dd0f70e4cc1b7aef6eea290bb38de2a497d1c`
   （`apk-tools 2.14.13-r0, compiled for wasm32.`）
@@ -165,7 +178,7 @@ Pages 对同名静态资源默认缓存 10 分钟。页面、`tty-layout.mjs` �
 bundle 必须**同版本**，否则新页面可能配到浏览器缓存的旧 Worker，出现“命令
 能输入但根目录为空 / 切换目录失败”这类假故障。
 
-- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号（当前 `6`）：
+- `alpine-page.js` 顶部的 `ASSET_VERSION` 是唯一版本号（当前 `8`）：
   `index.html` 用 `alpine-page.js?v=<版本>`，页面 import
   `tty-layout.mjs?v=<版本>`，Worker 用
   `alpine-worker.bundle.js?v=<版本>`；`check-pages-alpine.mjs` 会强制这三处
