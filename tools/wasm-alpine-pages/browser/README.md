@@ -48,13 +48,24 @@ Hangul、emoji 等宽 2；combining mark、ZWJ 等附加码点宽 0；`Intl.Segm
 `__ALPINE.termText()` / `guestText()` 仍只包含真实从 SAB 输出环收到的 guest
 字节；`__ALPINE.screenText()` 才包含本地回显后的完整屏幕。
 
-`help` / `?` 是整行匹配的**页面本地**命令：显示以 `[help]` 开头的说明（46 个
+`help` / `?` 是整行匹配的**页面本地**命令：显示以 `[help]` 开头的说明（48 个
 BusyBox applet、`busybox --list`、独立的 `/usr/bin/apk`、本地仓库
-`/repo/wasm`、官方 x86_64 包不可用的原因、`wget` 的 HTTP/HTTPS 能力与
-relay 依赖，以及缺失的 `git`），然后只向 guest 发送一个空行，让真实 ash
+`/repo/wasm`、官方 x86_64 包不可用的原因、`wget`/`curl` 的 HTTP/HTTPS
+能力与 relay 依赖、`ifconfig` 的 guest 虚拟 `lo`、`ping` 的 relay ICMP
+边界、页面侧 Tab 补全、真实 `LS_COLORS` 彩色 `ls`、缺失的 `git`，以及
+`agent.html` 的 uya-agent TUI 链接），然后只向 guest 发送一个空行，让真实 ash
 重新打印提示符。`clear`
 也是本地 `term.clear()`，随后发空行恢复提示符。`help`/`clear` 不会被送进
 guest，因此不会出现 `sh: help: not found` 之类的假输出。
+
+Tab 补全完全由页面侧完成：页面启动时 fetch 一次同目录 `image.json`（失败时
+退回静态镜像路径表），把 `kind: dir|file` 记录成路径/目录集合；Tab 只在本地
+行缓冲里插入命令名或路径（命令位置补 BusyBox applet + `apk`/`curl`，参数
+位置补 absolute/relative 路径），多个候选取最长公共前缀，唯一目录追加 `/`，
+并把 Tab 字节丢弃，绝不写进 guest 输入环。guest cwd 从真实 ash 提示符
+（`/home/user #`、`/home #`、`/ #` 等）学习，页面本地回显不参与判断。
+`__ALPINE.status().completion` 暴露 `source`/`paths`，Tab 失效时 checker 能
+直接看到回退源。
 
 `top`/`vi`/`less`/`more` 这类全屏程序在提交后进入**原样按键模式**：页面不再
 缓冲整行，单个 `q`、`ESC` 序列、`Ctrl+C`、`Enter` 等字节直接写入 SAB 输入环。
@@ -83,15 +94,15 @@ ash 的 `wait4` 得到 WIFSIGNALED（`$? = 130`）；`top`/ash 已安装的 hand
 一个合成换行，让 ash 的命令循环重新打印提示符，其他 handler trap 仍按错误
 处理。输入字节只消费一次，不会重复投递信号。
 
-镜像有下列 **46** 个 BusyBox applet（均为 `/bin/<name> -> busybox`）：
+镜像有下列 **48** 个 BusyBox applet（均为 `/bin/<name> -> busybox`）：
 
 ```
 ash awk cat clear cut date df dmesg du echo env false find free grep gzip head
-kill less ls mkdir mount nc nslookup printf ps pwd rm sed sh sleep sort stat tail
-tar top touch tr true uname uptime vi wc wget which xargs
+ifconfig kill less ls mkdir mount nc nslookup ping printf ps pwd rm sed sh sleep
+sort stat tail tar top touch tr true uname uptime vi wc wget which xargs
 ```
 
-`apk` 不在这 46 个 applet 里：它是镜像中独立的静态 wasm 二进制
+`apk` 不在这 48 个 applet 里：它是镜像中独立的静态 wasm 二进制
 `/usr/bin/apk`（apk-tools 2.14.13-r0），配套 `/etc/apk/{arch,world,repositories}`、
 已初始化的 `/lib/apk/db/*` 和本地仓库 `/repo/wasm/wasm32/{APKINDEX.tar.gz,
 hello-1.0-r0.apk}`。guest 中可以真实执行：
@@ -103,6 +114,14 @@ hello
 apk info
 apk del hello
 ```
+
+`curl` 也不是 BusyBox applet：镜像生成 `/usr/bin/curl`（POSIX sh）把
+`-s/-S/-L/-k/-o/-O/--version/--help/URL` 映射到真实 `/bin/wget`，默认
+`-O -` 输出 body，末尾 `exec /bin/wget` 保留真实退出码。它是 wget 兼容
+子集，不是 libcurl；`-X/-d/-H/-I/-u/--json` 明确以 status 2 拒绝，
+HTTPS 仍然不校验证书。`ifconfig lo` 显示 guest 虚拟回环 `127.0.0.1/8`
+（UP/LOOPBACK），不伪造 `eth*`；`ping` 在配置 relay 的 `/icmp` 时发真实
+ICMP，否则打印明确的不可用错误，绝不伪造 RTT。
 
 包 payload 是 wasm32（`/usr/bin/hello` 输出 `hello from wasm apk`），不是 x86
 ELF。**官方 Alpine x86_64 仓库不可用**：架构不匹配、没有签名链（本地仓库用
@@ -140,8 +159,10 @@ Guest 的 AF_INET 客户端能力来自 `linux-host.mjs` 的 `options.net` 注�
 `wget` 由 BusyBox 自己完成 HTTP/TLS，**不是**宿主代下：
 
 ```sh
-wget -O- http://example.com/          # 明文，经 relay
-wget -O- https://example.com/         # 密文在 guest 内解开
+wget -O- http://example.com/           # 明文，经 relay
+wget -O- https://example.com/          # 密文在 guest 内解开
+curl -sS http://example.com/           # /usr/bin/curl -> 真实 /bin/wget
+curl -sS https://example.com/          # wget 兼容子集，仍不校验证书
 ```
 
 HTTPS 用 BusyBox 内部 TLS（`CONFIG_TLS`），**不校验证书链**，会打印
@@ -157,7 +178,7 @@ TLS 的随机数来自 `/dev/urandom`：VFS 的 `DEVICE_NODES` 把 `/dev/urandom
 ```sh
 node tools/wasm-linux/check-devrandom.mjs                    # /dev/urandom + /dev/null
 node tools/wasm-alpine-pages/browser/check-browser-net.mjs   # nc + DoH + 无 relay 失败
-node tools/wasm-alpine-pages/browser/check-browser-wget.mjs  # wget HTTP + HTTPS + DoH 主机名 + TLS note
+node tools/wasm-alpine-pages/browser/check-browser-wget.mjs  # wget/curl HTTP+HTTPS + DoH 主机名 + TLS note
 ```
 
 `check-browser-wget.mjs` 起本地 relay、HTTP server、自签 HTTPS server
@@ -165,16 +186,22 @@ node tools/wasm-alpine-pages/browser/check-browser-wget.mjs  # wget HTTP + HTTPS
 请求、guest 打印真实 body、HTTPS 完成真实握手，并保留 TLS 不校验证书的
 note。DoH 主机名（`wget.wasm.test`）是**必需**断言：DoH 端点必须被查询该
 名字（至少一条 A 记录），HTTPS 请求必须带 `servername === wget.wasm.test`，
-任何失败都直接失败；末行 `PASS: wasm-alpine browser wget http+https+dns`。
+任何失败都直接失败。同一脚本还会执行 `curl -sS https://wget.wasm.test:<port>/...`
+（即 `/usr/bin/curl` 的 wget 兼容子集）并断言同一个本地 HTTPS server 收到带
+SNI 的加密 GET、guest 打印真实 body；末行
+`PASS: wasm-alpine browser wget+curl http+https+dns`。
 
 线上 Pages 验收用 `tools/wasm-browser/check-pages-alpine-live.mjs`（真实部署，
 需要公网）。它会读取站点 `/config.js`，断言公开 `relayUrl` 存在、可解析且
 没有 key/token 字段；在 shell 提示符就绪后断言 `status.netBridge.relay` 以
 `wss://relay.ersunfu.cn/public` 开头（页面把 https 归一化为 wss，允许尾斜杠
-差异）；最后在 guest 里执行真实外部
-`wget -T 30 -q -O - https://example.com/`，断言 transcript 含
+差异）；在 guest 里执行真实外部
+`wget -T 30 -q -O - https://example.com/` 和
+`curl -sS https://example.com/`，断言 transcript 含
 `Example Domain`，且该命令窗口内没有 `bad address` / `can't connect` /
-`connection refused`，等待上限约 90 s。该 checker 的
+`connection refused`；`ifconfig lo` 断言 127.0.0.1/UP/LOOPBACK/255.0.0.0
+且没有伪造 `eth*`；`ping -c 1 127.0.0.1` 在 relay 支持 `/icmp` 时断言真实
+RTT 和提示符返回，否则打印带原因的 `SKIP`（不伪造 RTT），等待上限约 90 s。该 checker 的
 `PASS: live GitHub Pages Alpine TTY` 只代表当次真实部署验收通过，本文档不
 预先声明线上 PASS。
 
@@ -209,9 +236,19 @@ CDP 驱动）里启动页面，等待真实 ash 横幅和首个 cwd 提示符 `/
    再输入 `中文` + Enter，真实 guest 报 not-found 后 shell 提示符回来，
    `pendingLine()` 为空且没有 `RuntimeError`/trap；
 3. 同时存在一条**独立**的 guest 输出行 `ALPINE-WASM-OK`（不是命令回显）；
-4. `help\r` 出现页面本地 `[help]`、46 个 BusyBox applet、`busybox --list`、
-   `/usr/bin/apk`、`/repo/wasm`、官方 x86_64 不可用说明、`wget` 能力与
-   relay 依赖，以及缺失的 `git`，且 `[help]` 不出现在 guest transcript；
+4. `help\r` 出现页面本地 `[help]`、48 个 BusyBox applet、`busybox --list`、
+   `/usr/bin/apk`、`/repo/wasm`、官方 x86_64 不可用说明、`wget`/`curl`
+   能力与 relay 依赖、`ifconfig`/`ping`、Tab 补全、`LS_COLORS` 彩色 `ls`、
+   `agent.html` 的 uya-agent 链接，以及缺失的 `git`，且 `[help]` 不出现在
+   guest transcript；
+4a. `ec` + Tab 后 `pendingLine()` 变为 `echo` 且写入 guest 的字节数为 0；
+    `cd /ho` + Tab 后变为 `cd /home/`，Enter 后真实提示符为 `/home #`；
+4b. `ifconfig lo` 由 guest 输出 `127.0.0.1`/`UP`/`LOOPBACK`/`255.0.0.0`，
+    且没有 `eth*` 或 `RuntimeError`；
+4c. `ls /` 的原始 guest 字节（`termText`，不是会丢 SGR 的 xterm 屏幕文本）
+    含真实 `ESC [` SGR 序列，证明 `TERM`+`LS_COLORS`+isatty 彩色路径开启；
+4d. `cd /nonexistent` 打印 ash 的 can't-cd 错误后，`echo alive` 仍由真实
+    guest 执行，shell 没有 trap；
 5. 随后 `ls /bin` 仍由 guest 执行并输出含 `busybox`；
 6. `ls /` 由 guest 列出镜像根目录 `bin`/`dev`/`etc`/`home`/`proc`/`root`/`tmp`；
 7. 首个提示符精确为 `/home/user #`，guest `pwd` 输出 `/home/user`；
@@ -242,7 +279,7 @@ CDP 驱动）里启动页面，等待真实 ash 横幅和首个 cwd 提示符 `/
 与 guest-only transcript，末行是：
 
 ```
-PASS: wasm-alpine 46-applet apk userland
+PASS: wasm-alpine 48-applet apk userland
 ```
 
 失败时会打印页面 console、Worker 错误、完整 status JSON 和终端尾部并 `exit 1`。
@@ -318,7 +355,7 @@ require-corp`，所以 `crossOriginIsolated === true`、SAB 可用。
 Pages 对同名资源默认缓存 10 分钟，而页面（`alpine-page.js`）和 Worker
 （`alpine-worker.bundle.js`）是两个独立请求。新页面配到浏览器缓存的旧 Worker
 会让旧行为继续存在（例如旧 Worker 的根目录/切换目录问题），即使 echo/help 等
-页面本地 UI 已经更新。当前版本号是 **`11`**。因此 `alpine-page.js` 顶部的
+页面本地 UI 已经更新。当前版本号是 **`12`**。因此 `alpine-page.js` 顶部的
 `ASSET_VERSION` 同时用于：
 
 - `index.html` 的 `alpine-page.js?v=<版本>`；
@@ -344,8 +381,9 @@ bump `ASSET_VERSION`，仅文档变更不需要。
 ## 边界（明确不是什么）
 
 - 这是 **wasm-linux Alpine 基础用户态 + apk-tools + 本地 wasm 仓库**，不是
-  官方完整 Alpine，也不是动态链接包集。镜像有上面 46 个 BusyBox applet、
-  `/usr/bin/apk`、`/repo/wasm` 中本地的 wasm 包，以及 `sh-async.wasm` 的
+  官方完整 Alpine，也不是动态链接包集。镜像有上面 48 个 BusyBox applet、
+  `/usr/bin/apk`、`/usr/bin/curl`（wget 兼容子集）、`/repo/wasm` 中本地的
+  wasm 包，以及 `sh-async.wasm` 的
   静态链接 libc。
 - `apk` 是真的 apk-tools，但只能读本地 `/repo/wasm`；没有签名链
   （`--allow-untrusted`），官方 Alpine x86_64 仓库因架构不匹配不可用，也不能
@@ -377,10 +415,10 @@ bump `ASSET_VERSION`，仅文档变更不需要。
 | `tty-state.mjs` | Worker 侧阻塞读/流控写/输入就绪/计数 |
 | `tty-layout.mjs` | 页面/Worker 共用的 SAB 布局与视图 |
 | `process-shim.mjs` | `process` polyfill；stdio `isTTY`/`columns`/`rows` 来自 TTY |
-| `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、全屏程序原样按键、SAB 输入/输出/缩放桥、`window.__ALPINE`；`ASSET_VERSION` 给页面/Worker/tty-layout 的 URL 加同版本查询串；`help` 列出 46 applet + apk + 本地仓库 + `wget` 网络边界 |
-| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + 46-applet help + `ls /` 根目录 + `cd /home`/`pwd` + `ps`/`top -b -n 1` + 交互 `top`+`q`/`Ctrl+C` + `cat` 被真实 SIGINT 终止/`$?=130`/ps 无残留 + 空提示符 Ctrl+C 不杀 shell + `free` 实时 `/proc` + apk add/hello/info/del + EOF） |
+| `alpine.html` / `alpine-page.js` | xterm 页面、页面侧行编辑/本地回显、页面侧 Tab 补全（`image.json` + 静态回退 + 真实提示符 cwd）、全屏程序原样按键、SAB 输入/输出/缩放桥、`window.__ALPINE`；`ASSET_VERSION` 给页面/Worker/tty-layout 的 URL 加同版本查询串；`help` 列出 48 applet + apk + curl + ifconfig/ping + 本地仓库 + Tab/彩色 ls/uya-agent 边界 |
+| `check-browser-tty.mjs` | HTTP server + headless Chromium CDP 验收（本地回显 + 真实 guest 输出 + Tab 补全 + 48-applet help + `ls /` 根目录 + 原始字节 SGR 彩色 ls + `ifconfig lo` + `cd /home`/`pwd` + can't-cd 后 `echo alive` + `ps`/`top -b -n 1` + 交互 `top`+`q`/`Ctrl+C` + `cat` 被真实 SIGINT 终止/`$?=130`/ps 无残留 + 空提示符 Ctrl+C 不杀 shell + `free` 实时 `/proc` + apk add/hello/info/del + EOF） |
 | `check-browser-net.mjs` | 本地 relay + DoH + TCP target：`nslookup` 走 DoH、`nc` 走 relay 打到真实 HTTP 请求行、refused relay 可见失败且提示符返回 |
-| `check-browser-wget.mjs` | 本地 relay + HTTP + 自签 HTTPS + DoH：`wget -O-` 取回真实 HTTP body、guest 内 TLS 握手并取回 HTTPS body、保留 TLS 不校验证书的 note、DoH 主机名的 getaddrinfo/DoH/SNI 全链路（必需）、refused relay 可见失败；末行 `PASS: wasm-alpine browser wget http+https+dns` |
+| `check-browser-wget.mjs` | 本地 relay + HTTP + 自签 HTTPS + DoH：`wget -O-` 取回真实 HTTP body、guest 内 TLS 握手并取回 HTTPS body、`curl -sS` 经同一个 `/bin/wget` 路径取回真实 HTTPS body、保留 TLS 不校验证书的 note、DoH 主机名的 getaddrinfo/DoH/SNI 全链路（必需）、refused relay 可见失败；末行 `PASS: wasm-alpine browser wget+curl http+https+dns` |
 | `crypto/child_process/url/buffer/events/stream` shim | 浏览器没有的 Node 内置模块（`globals-install`/`inject-*` 同 spike） |
 
 依赖 `esbuild`/`memfs`/`path-browserify`/`buffer` 只装在

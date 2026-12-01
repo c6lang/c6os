@@ -61,16 +61,24 @@ separately by `0003-*`.)
 //applet:IF_BUSYBOX(IF_FEATURE_SH_STANDALONE(IF_FEATURE_TAB_COMPLETION(APPLET(busybox, ...))))
 ```
 
-All three config symbols are required here (the standalone shell is what lets
-`sh -c` run applets in-process in the fork-free `busybox.wasm`; tab completion
-is a feature goal; `CONFIG_BUSYBOX` is what compiles `busybox --list`). Upstream
-itself notes the entry is unnecessary for dispatch: `run_applet_and_exit()`
-routes any name prefixed with `busybox` to `busybox_main()`.
-So the patch drops only that `APPLET(...)` line, keeping the declaration, the
-usage strings and the dispatcher intact. `busybox --list`, `busybox --install`
-and `busybox <applet>` are unchanged; the single loss is tab completion of the
-literal word `busybox`, which the image never advertises. Applet-name
-completion, and everything `--list` exposes, still works.
+`CONFIG_FEATURE_TAB_COMPLETION` (and the libbb line editing it depends on) is
+deliberately **off** in this build: the guest is not attached to a real kernel
+PTY, so `lineedit_read_key()`'s poll/read returns `EAGAIN`, lineedit returns
+-1, and ash's `cmdloop()` reads that as `NODE_EOF` — an interactive `sh` then
+printed its prompt and exited without reading a command. Line editing and Tab
+completion are page-side now (`tools/wasm-alpine-pages/browser/alpine-page.js`
+consumes the Tab byte before it reaches the guest ring), so that entry is not
+compiled today either. Both `CONFIG_FEATURE_SH_STANDALONE` and
+`CONFIG_BUSYBOX` remain required (the standalone shell is what lets `sh -c` run
+applets in-process in the fork-free `busybox.wasm`; `CONFIG_BUSYBOX` is what
+compiles `busybox --list`), and the patch stays as a guard so the inventory
+never becomes 49 names if tab completion is ever turned back on. Upstream itself
+notes the entry is unnecessary for dispatch: `run_applet_and_exit()` routes any
+name prefixed with `busybox` to `busybox_main()`. So the patch drops only that
+`APPLET(...)` line, keeping the declaration, the usage strings and the
+dispatcher intact. `busybox --list`, `busybox --install` and
+`busybox <applet>` are unchanged; the only thing the patch could ever remove is
+tab completion of the literal word `busybox`, which the image never advertises.
 
 ## 0003-ash-exit-without-longjmp.patch
 

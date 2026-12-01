@@ -51,15 +51,17 @@ const DEPS_DIR = process.env.WASM_ALPINE_DEPS_DIR || '/tmp/alpine-spike-deps';
 const DEPS_MODULES = path.join(DEPS_DIR, 'node_modules');
 
 /* BusyBox applets verified to exist in build/wasm-linux/sh-async.wasm.
- * apk is a separate standalone wasm binary at /usr/bin/apk, not an applet.
+ * apk is a separate standalone wasm binary at /usr/bin/apk, and curl is a
+ * generated /usr/bin/curl shell front end over wget, not an applet.
  * wget (with internal TLS) is only usable from the forkable sh-async.wasm:
  * its MMU TLS child is an in-guest fork, which busybox.wasm cannot do. */
 const APPLETS = [
 	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'dmesg', 'du', 'echo',
-	'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
-	'ls', 'mkdir', 'mount', 'nc', 'nslookup', 'printf', 'ps', 'pwd', 'rm',
-	'sed', 'sh', 'sleep', 'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr',
-	'true', 'uname', 'uptime', 'vi', 'wc', 'wget', 'which', 'xargs',
+	'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'ifconfig', 'kill',
+	'less', 'ls', 'mkdir', 'mount', 'nc', 'nslookup', 'ping', 'printf', 'ps',
+	'pwd', 'rm', 'sed', 'sh', 'sleep', 'sort', 'stat', 'tail', 'tar', 'top',
+	'touch', 'tr', 'true', 'uname', 'uptime', 'vi', 'wc', 'wget', 'which',
+	'xargs',
 ];
 
 const APK_VERSION = 'apk-tools 2.14.13-r0';
@@ -156,7 +158,7 @@ function completeImage(candidate) {
 		return 'not a directory';
 	}
 	for (const rel of ['bin/busybox', 'bin/sh', 'usr/bin/apk',
-		REPO_INDEX, REPO_PACKAGE]) {
+		'usr/bin/curl', REPO_INDEX, REPO_PACKAGE]) {
 		if (!fs.existsSync(path.join(candidate, rel))) return 'missing /' + rel;
 	}
 	return null;
@@ -212,8 +214,8 @@ function buildImage() {
 		existing = findExistingImage();
 	}
 	if (!existing) {
-		fail('build-image.sh did not produce a complete image with /usr/bin/apk ' +
-			'and /repo/wasm');
+		fail('build-image.sh did not produce a complete image with ' +
+			'/usr/bin/apk, /usr/bin/curl and /repo/wasm');
 	}
 	log('reusing image: ' + relative(existing));
 

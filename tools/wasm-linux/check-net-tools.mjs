@@ -21,6 +21,13 @@
  *   5. ifconfig must work when a network bridge owns AF_INET sockets (the
  *      browser case): interface ioctls are answered on the ninet fd.
  *
+ * The guest must NOT carry libbb line editing (CONFIG_FEATURE_EDITING /
+ * CONFIG_FEATURE_TAB_COMPLETION): this host is not a real kernel PTY, so
+ * lineedit_read_key() gets EAGAIN and ash reads the -1 as NODE_EOF, printing
+ * its prompt and exiting.  Line editing and Tab completion are page-side
+ * (tools/wasm-alpine-pages/browser/alpine-page.js) and are exercised by
+ * check-browser-tty.mjs, not here.
+ *
  * Success ends with exactly: PASS: wasm-linux busybox net tools
  */
 import fs from 'node:fs';
@@ -341,7 +348,6 @@ try {
 	if (fs.existsSync(CONFIG)) {
 		const config = fs.readFileSync(CONFIG, 'utf8');
 		for (const sym of [
-			'CONFIG_FEATURE_TAB_COMPLETION',
 			'CONFIG_FEATURE_LS_COLOR',
 			'CONFIG_FEATURE_LS_COLOR_IS_DEFAULT',
 			'CONFIG_FEATURE_IFCONFIG_STATUS',
@@ -351,7 +357,14 @@ try {
 				fail(`${sym} is not enabled in ${path.relative(REPO_ROOT, CONFIG)}`);
 			}
 		}
-		for (const sym of ['CONFIG_PING6', 'CONFIG_SSL_CLIENT']) {
+		for (const sym of [
+			'CONFIG_PING6',
+			'CONFIG_SSL_CLIENT',
+			// Keep the guest free of libbb lineedit: it misreads this host's
+			// EAGAIN as EOF and the interactive shell exits on its prompt.
+			'CONFIG_FEATURE_EDITING',
+			'CONFIG_FEATURE_TAB_COMPLETION',
+		]) {
 			if (new RegExp(`^${sym}=y$`, 'm').test(config)) {
 				fail(`${sym} must stay disabled`);
 			}

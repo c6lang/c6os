@@ -189,12 +189,16 @@ FEATURES=(
   # PING6/FEATURE_IPV6 stay off: the guest models IPv4 loopback only.
   CONFIG_FEATURE_FANCY_PING
 
-  # ash tab completion.  FEATURE_EDITING is the libbb line editor that
-  # FEATURE_TAB_COMPLETION depends on.  FEATURE_EDITING_FANCY_PROMPT stays off
-  # (allnoconfig default): ash already expands PS1 through ASH_EXPAND_PRMT, so
-  # the image's PS1 text is unchanged and no ANSI prompt is introduced.
-  CONFIG_FEATURE_EDITING
-  CONFIG_FEATURE_TAB_COMPLETION
+  # Deliberately NOT enabled: CONFIG_FEATURE_EDITING (the libbb line editor)
+  # and CONFIG_FEATURE_TAB_COMPLETION.  The browser page owns line editing and
+  # Tab completion (tools/wasm-alpine-pages/browser/alpine-page.js consumes the
+  # Tab byte before it reaches the guest ring); the guest does not ship libbb
+  # lineedit.  Under this host ash is not attached to a real kernel PTY, so
+  # lineedit_read_key()'s poll/read returns EAGAIN with no readiness, lineedit
+  # returns -1, cmdloop() reads that as NODE_EOF and an interactive `sh` prints
+  # its prompt and exits before running anything.  ASH_EXPAND_PRMT still
+  # expands PS1 itself, so the prompt text is unchanged and no ANSI prompt is
+  # introduced.  The negative assertion after oldconfig keeps both off.
 
   # Run NOFORK applets (true/false/echo/...) directly in the shell process.
   # Without this, ash's default command path calls vfork() before every applet;
@@ -210,15 +214,6 @@ FEATURES=(
   # 1.38 has no such option.
   CONFIG_FEATURE_LS_COLOR
   CONFIG_FEATURE_LS_COLOR_IS_DEFAULT
-)
-
-# Kconfig int symbols: allnoconfig writes a range minimum, and the boolean
-# `enable_config` helper cannot express "CONFIG_X=1024".  Match the reference
-# Alpine-style line editor sizing (1024-byte input line, 255 history entries).
-# TAB_COMPLETION does not need history, but the same libbb object owns both.
-INT_CONFIGS=(
-  "CONFIG_FEATURE_EDITING_MAX_LEN=1024"
-  "CONFIG_FEATURE_EDITING_HISTORY=255"
 )
 
 sha256_file() {
@@ -359,9 +354,9 @@ FORKSHIM_SHA="$(sha256_file "${TOOLS_DIR}/forkshim.c")"
 # Build-time source patches.  They are applied to the throw-away extracted tree
 # only (never to the tarball or any vendored source), sorted by name so the
 # order is stable.  0001-* is the ash cd error path; 0002-* keeps the applet
-# inventory at the pinned 48 names despite FEATURE_TAB_COMPLETION; 0003-*
-# makes ash's normal exit (EXEXIT/EXEND) leave via _exit() instead of the
-# unsupported longjmp().
+# inventory at the pinned 48 names if BusyBox ever adds the standalone-shell
+# `busybox` table entry again; 0003-* makes ash's normal exit (EXEXIT/EXEND)
+# leave via _exit() instead of the unsupported longjmp().
 PATCH_DIR="${TOOLS_DIR}/busybox-patches"
 PATCHES=()
 if [ -d "${PATCH_DIR}" ]; then
@@ -389,7 +384,6 @@ compute_stamp() {
   echo "wasm_opt: $("${WASM_OPT}" --version 2>/dev/null | head -1)"
   echo "applets: ${APPLETS[*]}"
   echo "features: ${FEATURES[*]}"
-  echo "int_configs: ${INT_CONFIGS[*]}"
 }
 
 PHASE=cache
@@ -422,10 +416,11 @@ echo "  source    : extracted to ${SRC}"
 # Build-time patches (throw-away tree only).  See busybox-patches/README for
 # the details: 0001-* keeps ash's cd error path from longjmp()ing (the Asyncify
 # artifact cannot carry Wasm EH/SjLj), 0002-* drops the extra "busybox"
-# applet-table entry BusyBox adds for standalone-shell tab completion so
-# `busybox --list` stays at the pinned 48 applets, and 0003-* makes ash's
-# normal exit (EXEXIT/EXEND: end of `sh -c ...`, the `exit` builtin) call
-# _exit() with the real status instead of longjmp()ing to ash_main().
+# applet-table entry BusyBox can add for standalone-shell tab completion (so
+# `busybox --list` stays at the pinned 48 applets even if that feature is ever
+# turned back on), and 0003-* makes ash's normal exit (EXEXIT/EXEND: end of
+# `sh -c ...`, the `exit` builtin) call _exit() with the real status instead of
+# longjmp()ing to ash_main().
 # ---------------------------------------------------------------------------
 PHASE=patch
 if [ "${#PATCHES[@]}" -gt 0 ]; then
@@ -459,14 +454,6 @@ enable_config() {
   fi
 }
 
-# Kconfig int symbols have no "# ... is not set" form; replace any current
-# assignment (or drop a stale comment line) and append the pinned value.
-set_config_int() {
-  local sym="${1%%=*}" value="${1#*=}"
-  sed -i -e "/^${sym}=/d" -e "/^# ${sym} is not set$/d" "${SRC}/.config"
-  printf '%s=%s\n' "${sym}" "${value}" >> "${SRC}/.config"
-}
-
 enable_config CONFIG_BUSYBOX
 enable_config CONFIG_STATIC
 enable_config CONFIG_LFS
@@ -494,9 +481,6 @@ done
 for feature in "${FEATURES[@]}"; do
   enable_config "${feature}"
 done
-for intcfg in "${INT_CONFIGS[@]}"; do
-  set_config_int "${intcfg}"
-done
 
 PHASE=oldconfig
 # BusyBox's Kconfig (Linux 2.6 era) re-prompts for every symbol under
@@ -515,7 +499,6 @@ set -o pipefail
 REQUIRED=(CONFIG_BUSYBOX CONFIG_STATIC CONFIG_LFS CONFIG_SH_IS_ASH CONFIG_ASH CONFIG_FEATURE_SH_STANDALONE)
 for applet in "${APPLETS[@]}"; do REQUIRED+=("CONFIG_${applet^^}"); done
 for feature in "${FEATURES[@]}"; do REQUIRED+=("${feature}"); done
-for intcfg in "${INT_CONFIGS[@]}"; do REQUIRED+=("${intcfg}"); done
 missing=()
 for sym in "${REQUIRED[@]}"; do
   grep -qx "${sym}=y" "${SRC}/.config" \
@@ -526,12 +509,14 @@ done
   || die "config did not enable: ${missing[*]} (see ${SRC}/.config)"
 if grep -qx 'CONFIG_NOMMU=y' "${SRC}/.config"; then die "CONFIG_NOMMU must stay off"; fi
 # The IPv6 ping applet and the NOMMU ssl_client helper are deliberately off.
-for off in CONFIG_PING6 CONFIG_SSL_CLIENT; do
+# libbb line editing must stay off too: the guest is not a real PTY, lineedit
+# gets EAGAIN and ash reads that as EOF (see the FEATURES note above); Tab
+# completion belongs to the browser page.
+for off in CONFIG_PING6 CONFIG_SSL_CLIENT CONFIG_FEATURE_EDITING CONFIG_FEATURE_TAB_COMPLETION; do
   if grep -qx "${off}=y" "${SRC}/.config"; then die "${off} must stay off"; fi
 done
 echo "  config    : $(grep -c '^CONFIG_.*=y' "${SRC}/.config") symbols, applets: ${APPLETS[*]}"
 echo "  features  : ${FEATURES[*]}"
-echo "  int config: ${INT_CONFIGS[*]}"
 
 # ---------------------------------------------------------------------------
 # Generated cross-compiler wrappers.  BusyBox's scripts/trylink probes the

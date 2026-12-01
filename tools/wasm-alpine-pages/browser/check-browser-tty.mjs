@@ -17,9 +17,10 @@
  *      `echo ALPINE-WASM-OK`; the guest still produces a separate, real
  *      `ALPINE-WASM-OK` output line (not the command echo), and `ls /bin`
  *      lists busybox - all executed by the wasm guest;
- *   5. `help` is served by the page as a local `[help]` block (46 BusyBox
- *      applets including wget, busybox --list, apk + /repo/wasm, missing git)
- *      that never enters the guest transcript, and the guest still runs
+ *   5. `help` is served by the page as a local `[help]` block (48 BusyBox
+ *      applets including wget/ifconfig/ping, busybox --list, apk + /repo/wasm,
+ *      the curl subset, Tab completion, colored ls and the missing git) that
+ *      never enters the guest transcript, and the guest still runs
  *      `ls /bin` afterwards;
  *   6. the root directory is really populated in the Worker memfs: `ls /`
  *      lists the image roots (bin/dev/etc/home/proc/root/tmp), `pwd` initially
@@ -44,9 +45,13 @@
  *      `apk del hello` prints `Purging hello (1.0-r0)`;
  *  10. page, tty-layout import and Worker URLs carry the same ASSET_VERSION
  *      query, so a stale cached Worker cannot silently pair with a new page;
- *  11. then `close()` keeps the EOF rc=0 semantics.
+ *  11. page-side Tab completion edits only the local line (command names and
+ *      image paths/cwd), `ifconfig lo` reports the real guest loopback, a
+ *      real LS_COLORS/TERM/isatty `ls` emits ANSI SGR, a failed `cd` prints
+ *      ash's can't-cd error and the shell still answers `echo alive`;
+ *  12. then `close()` keeps the EOF rc=0 semantics.
  *
- * Success ends with exactly:  PASS: wasm-alpine 46-applet apk userland
+ * Success ends with exactly:  PASS: wasm-alpine 48-applet apk userland
  * Failure prints page console / Worker error / terminal tail and exits 1.
  */
 import { spawn, spawnSync } from 'node:child_process';
@@ -73,8 +78,8 @@ const COMMAND_TIMEOUT_MS =
 	Number(process.env.ALPINE_TTY_COMMAND_TIMEOUT_MS || 30000) || 30000;
 const EXPECTED_ECHO = 'ALPINE-WASM-OK';
 const EXPECTED_BANNER = 'BusyBox v1.38.0';
-const EXPECTED_APPLET_COUNT = 46;
-const EXPECTED_ASSET_VERSION = '11';
+const EXPECTED_APPLET_COUNT = 48;
+const EXPECTED_ASSET_VERSION = '12';
 const EXPECTED_INITIAL_PROMPT = '/home/user #';
 const PROMPT_LINE_RE = /^(?:\/|~)[^\n]* #\s*$/;
 const PROMPT_ANY_RE = /^(?:\/|~)[^\n]* #\s*$/m;
@@ -432,8 +437,32 @@ async function probe(cdp) {
 	}
 }
 
+/*
+ * The guest really colors its output (TERM=xterm-256color, LS_COLORS set and
+ * stdout is a tty), so the raw guest transcript carries sequences such as
+ * "\x1b[1;32mbusybox\x1b[m".  Line-level comparisons are written against the
+ * visible text, and a `\b` word boundary cannot match between the "m" that
+ * terminates an SGR sequence and the entry's first letter - `/\bbusybox\b/`
+ * fails on "\x1b[1;32mbusybox\x1b[m" even though the terminal shows busybox.
+ * Strip CSI/OSC/Fe escapes for matching only.  The transcript itself is never
+ * rewritten: the dedicated color assertion below still reads raw
+ * `\x1b[...m` bytes straight out of `probe.text`.
+ */
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const ANSI_FE_RE = /\x1b[@-Z\\-_]/g;
+const ANSI_SGR_RE = /\x1b\[[0-9;]*m/;
+const ANSI_SGR_ALL_RE = /\x1b\[[0-9;]*m/g;
+
+function stripAnsi(text) {
+	return String(text == null ? '' : text)
+		.replace(ANSI_OSC_RE, '')
+		.replace(ANSI_CSI_RE, '')
+		.replace(ANSI_FE_RE, '');
+}
+
 function linesOf(text) {
-	return String(text || '')
+	return stripAnsi(text)
 		.replace(/\r\n/g, '\n')
 		.replace(/\r/g, '\n')
 		.split('\n')
@@ -491,6 +520,20 @@ function isPromptRow(line) {
 function lastPromptLine(text) {
 	const rows = linesOf(text).filter((line) => isPromptRow(line));
 	return rows.length ? rows[rows.length - 1].trim() : '';
+}
+
+/*
+ * The guest shell has no line editing and never echoes the typed line (the
+ * page owns local echo), so ash's next prompt can follow the previous prompt
+ * on the same guest-only transcript line: "/home/user # /home #".  Collect
+ * every "<PWD> # " occurrence and return the last path, i.e. the cwd ash
+ * itself printed most recently.  This reads guest bytes only, never the
+ * page's local echo.
+ */
+function lastGuestPromptPath(text) {
+	const plain = linesOf(text).join('\n');
+	const matches = [...plain.matchAll(/(\/[^\n#]*?) #/g)];
+	return matches.length ? matches[matches.length - 1][1].trim() : '';
 }
 
 /*
@@ -819,6 +862,105 @@ async function main() {
 		log('assertion: initial pwd printed ' + JSON.stringify(
 			findGuestOutputLine(initialPwdProbe.text, '/home/user').slice(-1)[0]));
 
+		// ---- command 0c: page-side Tab completion --------------------------
+		//
+		// Tab is consumed by the page line editor and must NEVER be written
+		// into the guest input ring.  Commands complete from the applet list,
+		// path arguments from image.json plus the cwd learned from the real
+		// ash prompt.  Completion only redraws the local line.
+		const completionProbe = await waitFor(
+			cdp,
+			({ status }) => status && status.completion &&
+				status.completion.ready === true,
+			10000,
+			'page Tab completion map'
+		);
+		const completionInfo = completionProbe.status.completion;
+		if (!completionInfo || completionInfo.paths < 20) {
+			throw new Error('completion map has too few paths: ' +
+				JSON.stringify(completionInfo));
+		}
+		if (completionInfo.source !== 'image.json') {
+			throw new Error('completion map did not load image.json: ' +
+				JSON.stringify(completionInfo));
+		}
+		const guestEnv = (completionProbe.status.options &&
+			completionProbe.status.options.env) || {};
+		if (guestEnv.TERM !== 'xterm-256color' ||
+			!guestEnv.LS_COLORS || guestEnv.LS_COLORS === 'none' ||
+			guestEnv.ENV !== '/etc/profile') {
+			throw new Error('Worker guest env has no TERM/LS_COLORS/ENV: ' +
+				JSON.stringify(guestEnv));
+		}
+		log('completion: ' + completionInfo.paths + ' paths from ' +
+			completionInfo.source + '; guest env TERM=' + guestEnv.TERM +
+			' LS_COLORS=' + guestEnv.LS_COLORS.length + ' bytes ENV=' +
+			guestEnv.ENV);
+
+		// Command-name completion: "ec" + Tab -> "echo", zero guest bytes.
+		await typeInPage(cdp, 'ec');
+		const ecQueued = await typeInPage(cdp, '\t');
+		if (ecQueued !== 0) {
+			throw new Error('Tab queued ' + JSON.stringify(ecQueued) +
+				' guest bytes; it must stay page-side');
+		}
+		const ecProbe = await waitFor(
+			cdp,
+			({ pending, screen }) => pending === 'echo' &&
+				lastPromptRow(screen).includes('echo'),
+			COMMAND_TIMEOUT_MS,
+			'Tab completion ec -> echo'
+		);
+		if (/[\t]/.test(String(ecProbe.echo || ''))) {
+			throw new Error('Tab byte leaked into the local echo log');
+		}
+		log('assertion: "ec" + Tab -> pendingLine ' +
+			JSON.stringify(ecProbe.pending) + ' (0 guest bytes)');
+		for (let i = 0; i < 4; i++) await typeInPage(cdp, '\x7f');
+		await waitFor(cdp, ({ pending }) => pending === '', COMMAND_TIMEOUT_MS,
+			'pendingLine cleared after Tab completion');
+
+		// Path completion uses the cwd (/home/user) from the real prompt:
+		// "cd /ho" + Tab -> "cd /home/", then Enter prints "/home #".
+		await typeInPage(cdp, 'cd /ho');
+		const cdTabQueued = await typeInPage(cdp, '\t');
+		if (cdTabQueued !== 0) {
+			throw new Error('path Tab queued ' + JSON.stringify(cdTabQueued) +
+				' guest bytes; it must stay page-side');
+		}
+		const cdTabProbe = await waitFor(
+			cdp,
+			({ pending }) => /^cd \/home\/?$/.test(pending),
+			COMMAND_TIMEOUT_MS,
+			'Tab completion cd /ho -> cd /home'
+		);
+		log('assertion: "cd /ho" + Tab -> pendingLine ' +
+			JSON.stringify(cdTabProbe.pending));
+		await typeWithCdp(cdp, '\r');
+		// The guest does not echo the submitted line, so in the guest-only
+		// transcript the new prompt directly follows the previous one
+		// ("/home/user # /home #").  Accept that concatenation but still
+		// demand two independent facts: ash's last printed prompt path is
+		// /home, and the rendered screen (local echo + guest output) shows a
+		// "/home #" prompt row after the echoed "cd /home/" command.
+		const cdTabPromptProbe = await waitFor(
+			cdp,
+			({ text, screen }) => {
+				const rows = linesOf(screen);
+				const echoRow = rows.findIndex((line) =>
+					stripPromptPrefix(line) === 'cd /home/');
+				return lastGuestPromptPath(text) === '/home' &&
+					echoRow >= 0 &&
+					rows.slice(echoRow + 1).some((line) =>
+						line.trim() === '/home #');
+			},
+			COMMAND_TIMEOUT_MS,
+			'guest prompt /home # after Tab-completed cd'
+		);
+		log('assertion: Enter after Tab completion printed ' +
+			JSON.stringify('/home #') + '; last guest prompt path=' +
+			JSON.stringify(lastGuestPromptPath(cdTabPromptProbe.text)));
+
 		// ---- command 0b: CJK/grapheme-aware local editing --------------------
 		const cjkLine = '中文测试';
 		const cjkTyped = await typeInPage(cdp, cjkLine);
@@ -963,10 +1105,16 @@ async function main() {
 				findLine(screen, /\bapk\b/).length > 0 &&
 				findLine(screen, /\/repo\/wasm\b/).length > 0 &&
 				findLine(screen, /\bgit\b/).length > 0 &&
-				findLine(screen, /\bwget\b/).length > 0,
+				findLine(screen, /\bwget\b/).length > 0 &&
+				findLine(screen, /\bifconfig\b/).length > 0 &&
+				findLine(screen, /\bping\b/).length > 0 &&
+				findLine(screen, /\bcurl\b/).length > 0 &&
+				findLine(screen, /\bTab\b/).length > 0 &&
+				findLine(screen, /LS_COLORS/).length > 0 &&
+				findLine(screen, /\bagent\.html\b/).length > 0,
 			COMMAND_TIMEOUT_MS,
 			'page-local [help] text with ' + EXPECTED_APPLET_COUNT +
-				' applets, apk and /repo/wasm'
+				' applets, apk, /repo/wasm, curl, ifconfig/ping, Tab, color and uya-agent'
 		);
 		const helpEcho = findCommandEchoLine(helpProbe.screen, 'help');
 		if (!helpEcho.length) {
@@ -1001,12 +1149,30 @@ async function main() {
 		if (/Not in this wasm image:.*\bwget\b/.test(helpProbe.screen)) {
 			throw new Error('[help] still claims wget is missing from the image');
 		}
+		for (const [regex, label] of [
+			[/\bifconfig\b/, 'ifconfig'],
+			[/\bping\b/, 'ping'],
+			[/\bcurl\b/, 'curl'],
+			[/\bTab\b/, 'Tab completion'],
+			[/LS_COLORS/, 'colored ls / LS_COLORS'],
+			[/agent\.html/, 'uya-agent agent.html link'],
+		]) {
+			if (!regex.test(helpProbe.screen)) {
+				throw new Error('[help] does not mention ' + label + '; screen tail:\n' +
+					truncate(linesOf(helpProbe.screen).slice(-30).join('\n'), 3000));
+			}
+		}
+		if (/curl.*\blibcurl\b/i.test(helpProbe.screen) &&
+			!/not libcurl/i.test(helpProbe.screen)) {
+			throw new Error('[help] mentions libcurl without the not-libcurl boundary');
+		}
 		if (findLine(helpProbe.text, /\[help\]/).length) {
 			throw new Error('[help] leaked into the guest transcript; it must be local page text');
 		}
 		log('assertion: [help] is page-local (absent from guest transcript), lists ' +
-			EXPECTED_APPLET_COUNT + ' BusyBox applets plus /usr/bin/apk and ' +
-			'/repo/wasm, and names missing ' + MISSING_APPLETS.join('/'));
+			EXPECTED_APPLET_COUNT + ' BusyBox applets plus /usr/bin/apk, ' +
+			'/repo/wasm, curl/ifconfig/ping, Tab, colored ls and agent.html, ' +
+			'and names missing ' + MISSING_APPLETS.join('/'));
 
 		// ---- command 3: ls /bin ---------------------------------------------
 		// The guest still has a live shell after the page-local help: the page
@@ -1064,6 +1230,40 @@ async function main() {
 		if (!findCommandEchoLine(rootProbe.screen, 'ls /').length) {
 			throw new Error('local echo of "ls /" not found on the terminal screen');
 		}
+
+		// ---- command 4b: real ANSI color from LS_COLORS/TERM/isatty ---------
+		//
+		// xterm's screen buffer strips SGR, so the only valid evidence is the
+		// raw guest transcript (probe.text).  BusyBox ls enables its default
+		// color path only when TERM is non-dumb, LS_COLORS is set/non-"none",
+		// and stdout is a tty; the Worker supplies all three.  A plain listing
+		// (no ESC sequence) must fail.
+		const colorBefore = await probe(cdp);
+		const colorMark = colorBefore ? Number(colorBefore.textLen) || 0 : 0;
+		await typeWithCdp(cdp, rootCommand);
+		log('typed via CDP key events: "ls \\\\r" (color check)');
+		const colorProbe = await waitFor(
+			cdp,
+			(value) => {
+				const fresh = freshText(value, colorMark);
+				return ROOT_ENTRIES.every((name) =>
+					findLine(fresh, new RegExp('\\b' + name + '\\b')).length > 0) &&
+					ANSI_SGR_RE.test(fresh) &&
+					isPromptRow(lastPromptRow(value.screen));
+			},
+			COMMAND_TIMEOUT_MS,
+			'colored ls / with an ESC [ ... m SGR sequence'
+		);
+		const colorFresh = freshText(colorProbe, colorMark);
+		if (!ANSI_SGR_RE.test(colorFresh)) {
+			throw new Error('ls / produced no real ANSI SGR sequence ' +
+				'(LS_COLORS/TERM/isatty color path is off); raw tail:\n' +
+				truncate(JSON.stringify(colorFresh.slice(-1500)), 1500));
+		}
+		const sgrSequences = colorFresh.match(ANSI_SGR_ALL_RE) || [];
+		log('assertion: ls / emitted ' + sgrSequences.length +
+			' real SGR sequences, e.g. ' +
+			JSON.stringify(sgrSequences.slice(0, 4)));
 
 		// ---- command 5: cd /home + pwd --------------------------------------
 		// cd must reach the real memfs directory; a failed chdir (or a Worker
@@ -1135,9 +1335,79 @@ async function main() {
 			JSON.stringify(findLine(freshText(lsHomeProbe, lsHomeMark), /\buser\b/)
 				.slice(-2)));
 
+		// ---- command 6c: ifconfig lo (guest virtual loopback only) ----------
+		const ifconfigBefore = await probe(cdp);
+		const ifconfigMark = ifconfigBefore ? Number(ifconfigBefore.textLen) || 0 : 0;
+		await typeWithCdp(cdp, 'ifconfig lo\r');
+		log('typed via CDP key events: "ifconfig lo\\\\r"');
+		const ifconfigProbe = await waitFor(
+			cdp,
+			(value) => {
+				const fresh = freshText(value, ifconfigMark);
+				return /127\.0\.0\.1/.test(fresh) && /\bUP\b/.test(fresh) &&
+					/\bLOOPBACK\b/.test(fresh) &&
+					isPromptRow(lastPromptRow(value.screen));
+			},
+			COMMAND_TIMEOUT_MS,
+			'ifconfig lo output 127.0.0.1/UP/LOOPBACK and a prompt'
+		);
+		const ifconfigFresh = freshText(ifconfigProbe, ifconfigMark);
+		if (!/255\.0\.0\.0/.test(ifconfigFresh)) {
+			throw new Error('ifconfig lo did not print the /8 netmask; raw tail:\n' +
+				truncate(ifconfigFresh.slice(-1500), 1500));
+		}
+		if (/\beth[0-9]+\b/.test(ifconfigFresh)) {
+			throw new Error('ifconfig invented a non-loopback NIC: ' +
+				JSON.stringify(findLine(ifconfigFresh, /\beth[0-9]+\b/).slice(0, 2)));
+		}
+		if (/RuntimeError|VfsError|not found|trap/i.test(ifconfigFresh)) {
+			throw new Error('ifconfig lo failed or crashed: ' +
+				truncate(ifconfigFresh.slice(-1500), 1500));
+		}
+		log('assertion: ifconfig lo -> ' + JSON.stringify(
+			findLine(ifconfigFresh, /127\.0\.0\.1/).slice(-1)[0]));
+
 		// ---- command 6b: cd /tmp then cd / (cwd-aware prompt) ---------------
 		await assertCdPrompt(cdp, '/tmp', '/tmp #', '/tmp');
 		await assertCdPrompt(cdp, '/', '/ #', '/');
+
+		// ---- command 6d: a failed cd must not kill the guest shell ----------
+		const badCdBefore = await probe(cdp);
+		const badCdMark = badCdBefore ? Number(badCdBefore.textLen) || 0 : 0;
+		await typeWithCdp(cdp, 'cd /nonexistent\r');
+		log('typed via CDP key events: "cd /nonexistent\\\\r"');
+		const badCdProbe = await waitFor(
+			cdp,
+			(value) => {
+				const fresh = freshText(value, badCdMark);
+				return /can't cd/i.test(fresh) &&
+					isPromptRow(lastPromptRow(value.screen));
+			},
+			COMMAND_TIMEOUT_MS,
+			'ash can\'t-cd error and shell prompt after cd /nonexistent'
+		);
+		const badCdFresh = freshText(badCdProbe, badCdMark);
+		if (/RuntimeError|unreachable|trap/i.test(badCdFresh)) {
+			throw new Error('failed cd crashed the guest; tail:\n' +
+				truncate(badCdFresh.slice(-1500), 1500));
+		}
+		log('assertion: cd /nonexistent -> ' + JSON.stringify(
+			findLine(badCdFresh, /can't cd/i).slice(-1)[0]));
+		const aliveBefore = await probe(cdp);
+		const aliveMark = aliveBefore ? Number(aliveBefore.textLen) || 0 : 0;
+		await typeWithCdp(cdp, 'echo alive\r');
+		log('typed via CDP key events: "echo alive\\\\r"');
+		const aliveProbe = await waitFor(
+			cdp,
+			(value) => findGuestOutputLine(
+				freshText(value, aliveMark), 'alive').length > 0,
+			COMMAND_TIMEOUT_MS,
+			'echo alive output after a failed cd'
+		);
+		if (/RuntimeError|unreachable|trap/i.test(freshText(aliveProbe, aliveMark))) {
+			throw new Error('guest shell died after a failed cd');
+		}
+		log('assertion: echo alive still ran after cd /nonexistent');
 
 		// ---- command 7: ps (live guest /proc) -------------------------------
 		const psCommand = 'ps\r';
@@ -1598,7 +1868,7 @@ async function main() {
 		console.log(linesOf(transcript).slice(-25).join('\n'));
 
 		await cleanup();
-		console.log('PASS: wasm-alpine 46-applet apk userland');
+		console.log('PASS: wasm-alpine 48-applet apk userland');
 		return 0;
 	} catch (error) {
 		const reason = (error && error.message) || String(error);

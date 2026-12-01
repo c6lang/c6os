@@ -85,7 +85,7 @@
 		through the output ring; click the terminal if it is not focused.
 	</p>
 	<p>
-		<code>help</code> (or <code>?</code>) shows the 46 BusyBox applets plus
+		<code>help</code> (or <code>?</code>) shows the 48 BusyBox applets plus
 		the separate <code>apk</code> binary, and <code>busybox --list</code>
 		(or <code>ls /bin; ls /usr/bin</code>) is the guest's own list.
 		<code>/usr/bin/apk</code> is real apk-tools 2.14.13 (wasm32) and
@@ -97,6 +97,22 @@
 		<code>git</code> is absent.
 		<code>clear</code> clears the screen locally. Local echo and the help
 		text are page UI, not guest output.
+	</p>
+	<p>
+		<code>Tab</code> completion is handled by this page (it never sends a Tab
+		byte to the guest): command names use the applet list, paths use the
+		image manifest and the cwd learned from the real prompt.
+		<code>ls</code> colors files with real ANSI SGR from <code>LS_COLORS</code>
+		and <code>TERM</code>. <code>curl</code> is a
+		<code>/usr/bin/curl</code> wget-compatible subset over the real
+		<code>/bin/wget</code> (not libcurl): <code>curl -sS URL</code>,
+		<code>-o FILE</code>, <code>-O</code>, <code>-L</code>, <code>-k</code>,
+		<code>--version</code> and <code>--help</code> work; unsupported
+		<code>-X/-d/-H/-I/-u/--json</code> exit 2 instead of being ignored.
+		<code>ifconfig</code> shows only the guest virtual <code>lo</code>
+		(127.0.0.1/8); <code>ping</code> uses the relay ICMP endpoint when one is
+		configured and otherwise reports a clean unavailable error, never a fake
+		RTT.
 	</p>
 	<p id="net-hint">
 		Network: <code>nslookup</code> resolves names over DNS-over-HTTPS
@@ -112,10 +128,15 @@
 		dials DNS directly.
 	</p>
 	<p>
+		<a href="./agent.html">uya-agent TUI</a> &mdash; the separate terminal
+		agent page (also reachable as <code>agent.html</code> next to this one).
+		This Alpine page stays the plain wasm guest shell.
+	</p>
+	<p>
 		<a href="./licenses/NOTICE.md">Licenses and notices</a> for BusyBox,
 		apk-tools, musl, the wasm package and this page.
 	</p>
 </footer>
-<script type="module" src="./alpine-page.js?v=11"></script>
+<script type="module" src="./alpine-page.js?v=12"></script>
 </body>
 </html>

@@ -1,9 +1,8 @@
 {
   "version": 1,
-  "builtFrom": ["build/wasm-linux/sh-async.wasm", "build/wasm-linux/make-recipe-async.wasm", "build/wasm-apk/apk.wasm", "build/wasm-apk/hello.wasm"],
+  "builtFrom": ["build/wasm-linux/sh-async.wasm", "build/wasm-apk/apk.wasm", "build/wasm-apk/hello.wasm"],
   "files": [
-    {"path": "bin/busybox", "mode": "755", "size": 1556160, "sha256": "10f989c291abe64fed10b6f2a23bed8340bb3b882acb01f12425909bbf7022c9"},
-    {"path": "bin/make", "mode": "755", "size": 856357, "sha256": "48aab91551636961efaf4328ba28aeccdf80d8a07697d2029c2a9a836517bc23"},
+    {"path": "bin/busybox", "mode": "755", "size": 1607573, "sha256": "f2ffc1aa7a33d41c34b0aeee607604eca1e3ef74f551fee7c9c8e38de49b7532"},
     {"path": "dev/null", "mode": "666", "size": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
     {"path": "dev/random", "mode": "666", "size": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
     {"path": "dev/urandom", "mode": "666", "size": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
@@ -13,7 +12,7 @@
     {"path": "etc/hostname", "mode": "644", "size": 10, "sha256": "6406941a3e70226f347058d35f5ba80854b7f68ef71db5dc35f14eae18beb2e8"},
     {"path": "etc/hosts", "mode": "644", "size": 35, "sha256": "c0fca42f35a4c2034fb2105cdd428f65ecd5d5454fc8e58f5620adbfc0ec9509"},
     {"path": "etc/passwd", "mode": "644", "size": 71, "sha256": "c688483f7b057cd10d0beda108e8bc272483954fce1d882b874a2b9a7e592024"},
-    {"path": "etc/profile", "mode": "644", "size": 55, "sha256": "cad5bb1bea9e64542521df24bd5b05765d592e1463c0211489ceecbe6ca53ac5"},
+    {"path": "etc/profile", "mode": "644", "size": 1142, "sha256": "8041b5ea95d7ec8f748eddf9c7a7d2eafbe402cf57962865ff925c1c014d09e8"},
     {"path": "etc/resolv.conf", "mode": "644", "size": 502, "sha256": "30fef34a02a8fcec45dda26e9de4e564eddefd5a49bceca06ed395b4127762de"},
     {"path": "lib/apk/db/installed", "mode": "644", "size": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
     {"path": "lib/apk/db/lock", "mode": "600", "size": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
@@ -21,7 +20,8 @@
     {"path": "lib/apk/db/triggers", "mode": "644", "size": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
     {"path": "repo/wasm/wasm32/APKINDEX.tar.gz", "mode": "644", "size": 308, "sha256": "c4223fdf4412f143b5304cdb3bc3e4478b14054bf0ff4fc9eb8435424fee8360"},
     {"path": "repo/wasm/wasm32/hello-1.0-r0.apk", "mode": "644", "size": 3794, "sha256": "791eae1f02c1f185d6b5f3c0c61b1e24805267778da605080203dad80bd89b13"},
-    {"path": "usr/bin/apk", "mode": "755", "size": 391404, "sha256": "88a7239783a0bea3186675739b81fe6440fbc8110ad9733119e5d45b3531e494"}
+    {"path": "usr/bin/apk", "mode": "755", "size": 391996, "sha256": "41ed182b5c2b7c755f10749890a283aee9cd2933d264dc4b87390579bc42f371"},
+    {"path": "usr/bin/curl", "mode": "755", "size": 4299, "sha256": "70f09e33e106cfbdb3e66c96e6d479866b634977f08dc471db7b7b4146461425"}
   ],
   "symlinks": [
     {"path": "bin/ash", "target": "busybox"},
@@ -41,6 +41,7 @@
     {"path": "bin/grep", "target": "busybox"},
     {"path": "bin/gzip", "target": "busybox"},
     {"path": "bin/head", "target": "busybox"},
+    {"path": "bin/ifconfig", "target": "busybox"},
     {"path": "bin/kill", "target": "busybox"},
     {"path": "bin/less", "target": "busybox"},
     {"path": "bin/ls", "target": "busybox"},
@@ -48,6 +49,7 @@
     {"path": "bin/mount", "target": "busybox"},
     {"path": "bin/nc", "target": "busybox"},
     {"path": "bin/nslookup", "target": "busybox"},
+    {"path": "bin/ping", "target": "busybox"},
     {"path": "bin/printf", "target": "busybox"},
     {"path": "bin/ps", "target": "busybox"},
     {"path": "bin/pwd", "target": "busybox"},
