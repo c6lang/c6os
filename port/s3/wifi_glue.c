@@ -1365,7 +1365,17 @@ void s3_rx_scan_mgmt(void)
                 g_rx_grab[6] = (u32)b[i + 8u] | ((u32)b[i + 9u] << 8)
                              | ((u32)b[i + 10u] << 16) | ((u32)b[i + 11u] << 24);
                 g_rx_grab[5] = (u32)b[i + 12u] | ((u32)b[i + 13u] << 8);
-#ifdef S3_RX_FEED
+/* §3270 ★★★★★ **这条"手工造 eb 直接喂 sta_recv_mgmt"的旧路子已停用。**
+ *
+ * 它按 §2113 的推测布局造 64 字节 eb（eb+4 → wr、wr+4 → 帧、eb+22 → 长度），
+ * 但本构建反汇编 `sta_input`(40384e00) 显示真正的调用点是
+ *   403852cf  l32r a8, <sta_recv_mgmt>; call8 a8
+ * 参数是 `(ni, esf, protected, arg3, arg4)`，eb 结构由 `wDev_IndicateFrame`
+ * 在库内部构造 —— 手工 eb 的字段布局和它不一致，喂进去只会污染库状态。
+ * 真正合法的那条路（ppRxPkt → pTxRx->[0x3a8] = sta_rx_cb → sta_input）已经
+ * 打通，这里保留代码但默认不编译，方便对照。启用需显式定义
+ * `S3_RX_FEED_LEGACY`。 */
+#if defined(S3_RX_FEED) && defined(S3_RX_FEED_LEGACY)
                 /* §2113 ★★★★★ **把收到的管理帧直接喂给库的 `sta_recv_mgmt`。**
                  * 真板实测 `sta_recv_mgmt` 调用次数恒 0，原因链：
                  *   `hal_mac_interrupt_get_event`(0x420256e0) 就读 `0x60033C3C`，
@@ -1450,8 +1460,22 @@ static void wh_merge(WhBlk *hdr)
 static void osi_free(void *p)
 {
     WhBlk *hdr;
+    u32 q = (u32)p;
     if (p == 0) { return; }
     OSI_HIT(44);
+    /* §3271 ★★★★★ **扫描期 cause=0x1c 的真因就在这一行之后。**
+     *
+     * 真板 TRAP 现场：`pc=4037b8e6`（= 本函数 `hdr->magic` 那条 l32i）、
+     * `cause=0000001c`(LoadStoreAlignment)、`vaddr=0eff4317`。
+     * 也就是 `free_bss_info` 路径把一个**根本不在 Wi-Fi 堆里的指针**
+     * （0x0eff4327，看着像 mmap flash 地址）交给我们，`p-16` 立刻非对齐。
+     * 这里只接受"落在本端口 Wi-Fi 堆内且 4 字节对齐"的指针，其它一律
+     * 原样忽略（和 magic 不符一样处理），绝不自己引 TRAP。 */
+    if ((q & 3u) != 0u
+        || q < S3_WIFI_HEAP_BASE + (u32)sizeof(WhBlk)
+        || q >= S3_WIFI_HEAP_BASE + S3_WIFI_HEAP_SIZE) {
+        return;
+    }
     hdr = (WhBlk *)((u8 *)p - sizeof(WhBlk));
     if (hdr->magic != WH_MAGIC) { return; }
     hdr->used = 0u;
@@ -5406,6 +5430,11 @@ void s3_rx_rearm(void)
  *   [rx4] `ppRxPkt` 调用数 / 读过的帧数 / 最近一帧 FC / AUTH 的 addr1,addr2
  *   [rx5] `sta_recv_mgmt` 次数 / 收到的 AUTH 应答帧数 / 其状态码
  * 只读内存，不改行为；`wDevCtrl_ptr` 越界时按 0 处理，绝不自己引 TRAP。 */
+/* §3272 **所有新取证行共用的唯一格式串（30 字节，放在这里是因为
+ * `s3_rx_diag_print` 在 §3272 的探针块之前就要用）。第一个字段是行类型：
+ *   3 安装回读 / 1 ppRxPkt 回调 / 2 帧头 / 4 sta_recv_mgmt / 6 [rx6] / 7 [rx7]。 */
+static const char s3_zfmt[] = "[z]%x %x %x %x %x %x %x %x %x\n";
+
 __attribute__((section(".flash.text"), noinline))
 void s3_rx_diag_print(u32 n, u32 ev)
 {
@@ -5438,6 +5467,20 @@ void s3_rx_diag_print(u32 n, u32 ev)
     s3_ets_printf("[rx5] recvmgmt=%u authrx=%u st=%04x\n",
                   (u32)g_s3_mgmt_diag[3], (u32)g_s3_auth_rx[1],
                   (u32)g_s3_auth_rx[5]);
+    {
+        /* §3272 库自己的分发点：`[rx6]` = ppRxPkt → pTxRx->[0x3a8] 回调；
+         * `[rx7]` = sta_input → sta_recv_mgmt。两者的 fc/subtype 分布就是
+         * "帧到底进了哪一层"的唯一可信答案。 */
+        extern volatile u32 g_s3_rxm[8];
+        extern volatile u32 g_s3_mgm[8];
+        s3_ets_printf(s3_zfmt, 6u, (u32)g_s3_rxm[0], (u32)g_s3_rxm[1],
+                      (u32)g_s3_rxm[2], (u32)g_s3_rxm[3], (u32)g_s3_rxm[4],
+                      (u32)g_s3_rxm[5], (u32)g_s3_rxm[6], (u32)g_s3_rxm[7]);
+        s3_ets_printf(s3_zfmt, 7u, (u32)g_s3_mgm[0], (u32)g_s3_mgm[1],
+                      (u32)g_s3_mgm[2], (u32)g_s3_mgm[3], (u32)g_s3_mgm[4],
+                      (u32)g_s3_mgm[5], (u32)g_s3_mgm[6], 0u);
+
+    }
 }
 #endif
 
@@ -13275,6 +13318,180 @@ int __wrap_wDev_Rxbuf_Init(void *arg)
  * 死掉的 ppTask 消费。§3250 放行了 25（描述符完成），但帧被
  * `lmacRxDone` 放进 RX 队列后没有任何人调 `ppRxPkt` ⇒ `pprx` 恒 0。
  * 这里在 pp_post 调用点同步跑同一个处理器；重入时交回队列路径。 */
+/* §3272 ★★★★★ **RX 管理帧分发探针 —— 挂在库自己的回调槽上。**
+ *
+ * 本构建反汇编（`ppRxPkt` = 0x40387228）：
+ *   40387240  a7 = *(u32*)(esf+16)          ; rxinfo/帧首
+ *   40387289  a8 = *(u32*)a7
+ *   40387293  若 (a8 & (1<<28)) == 0 → 403872f9（位29 分支）
+ *   403872aa  a9 = pTxRx->[0x3a8]           ; idx0 回调
+ *   403872ad  若 a9 == 0 → ppRecycleRxPkt（**帧被丢**）
+ *   403872f1  callx8 a9 (esf, s8 fc0)
+ * 槽位由 `ic_register_rx_cb(cb, idx)` 写：`wifi_create_sta`(4202cab8)
+ * 注册 **sta_rx_cb**(40385348)，它直接
+ *   `sta_input(*(u32*)(g_ic+16), esf, arg2, arg3)`。
+ *
+ * 这解释了为什么 `--wrap_sta_recv_mgmt` 恒 0：库是**同一目标文件内部**
+ * 直接调 `sta_recv_mgmt`（链接器 wrap 不到），而真正能观测"帧进没进链"
+ * 的位置就是这个回调槽。把槽换成本探针：
+ *   [0] 回调次数 [1] beacon [2] probe-resp [3] auth [4] assoc 系
+ *   [5] 其它/数据帧 [6] 最近 fc [7] 原回调地址
+ *
+ * 第二级探针挂 `sta_input` 里的 `sta_recv_mgmt` 字面量（403852cf 的
+ * `l32r a8, 40384df4`，即 `sta_input-12`），用来判"进了 sta_input 之后
+ * 有没有走到 mgmt 处理器"：
+ *   [0] 调用次数 [1] beacon [2] probe-resp [3] auth
+ *   [4] 最近 fc [5] 最近 addr1 [6] 最近 addr2 [7] 字面量原值
+ * 注意 g_ic+16 就是 `sta_input` 的第一个参数（STA 的 ieee80211_node）。 */
+volatile u32 g_s3_rxm[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+volatile u32 g_s3_mgm[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+/* ★ 格式串 `s3_zfmt` 在 §3272 的开头（`s3_rx_diag_print` 之前）已定义：
+ *   "[z]%x %x %x %x %x %x %x %x %x\n"（30 字节）
+ * 本镜像 .data(.rodata)+.bss 的 DRAM 余量只有 240 字节（link.ld 的
+ * "S3 main stack < 6KB" 断言），5 条带标签的格式串约 380 字节会当场把链接
+ * 打断，所以全部取证行共用一条格式，第一个字段是行类型：
+ *   3 = 安装回读：tbl cb0 cb1 sta lit old rxm_real mgm_real
+ *   1 = ppRxPkt→pTxRx 回调：n fc ty|st pbuf frame 0 0 0
+ *   2 = 同一帧头：fc(frame0..3) a1 a2 a3 0 0 0 0
+ *   4 = sta_recv_mgmt：n fc st a1 a2 e pbuf frame
+ *   6 = [rx6] 统计：cb bcn prb aut asc oth lastfc rxm_real
+ *   7 = [rx7] 统计：mgm bcn prb aut lastfc a1 a2 0 */
+static int  (*s3_rxm_real)(void *, int, int);
+static void *(*s3_mgm_real)(void *, void *, void *, void *, void *);
+
+__attribute__((section(".text"), noinline))
+static u32 s3_inram(u32 p)
+{
+    return (p >= 0x3f000000u && p < 0x40000000u) ? p : 0u;
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_rxm_probe(void *esf, int a2, int a3)
+{
+    extern int s3_ets_printf(const char *, ...);
+    u32 n = g_s3_rxm[0] + 1u;
+    u32 fc = (u32)a2 & 0xFFu;
+    u32 st = (fc >> 4) & 0xFu;
+    u32 ty = (fc >> 2) & 3u;
+    u32 e = (u32)esf, pb = 0u, fr = 0u;
+    g_s3_rxm[0] = n;
+    g_s3_rxm[6] = fc;
+    if (ty == 0u && st == 8u)        { g_s3_rxm[1] = g_s3_rxm[1] + 1u; }
+    else if (ty == 0u && st == 5u)   { g_s3_rxm[2] = g_s3_rxm[2] + 1u; }
+    else if (ty == 0u && st == 11u)  { g_s3_rxm[3] = g_s3_rxm[3] + 1u; }
+    else if (ty == 0u && st <= 2u)   { g_s3_rxm[4] = g_s3_rxm[4] + 1u; }
+    else                             { g_s3_rxm[5] = g_s3_rxm[5] + 1u; }
+    if (s3_inram(e) != 0u) {
+        pb = *(volatile u32 *)(void *)(e + 4u);
+        if (s3_inram(pb) != 0u) {
+            fr = *(volatile u32 *)(void *)(pb + 4u);
+            if (s3_inram(fr) == 0u) { fr = 0u; }
+        }
+    }
+    if (n <= 3u) {
+        s3_ets_printf(s3_zfmt, 1u, n, fc, (ty << 4) | st, pb, fr, 0u, 0u, 0u);
+        if (fr != 0u) {
+            volatile u8 *f = (volatile u8 *)(void *)fr;
+            s3_ets_printf(s3_zfmt, 2u, fc,
+                          ((u32)f[4]) | ((u32)f[5] << 8)
+                          | ((u32)f[6] << 16) | ((u32)f[7] << 24),
+                          ((u32)f[10]) | ((u32)f[11] << 8)
+                          | ((u32)f[12] << 16) | ((u32)f[13] << 24),
+                          ((u32)f[16]) | ((u32)f[17] << 8)
+                          | ((u32)f[18] << 16) | ((u32)f[19] << 24),
+                          0u, 0u, 0u, 0u);
+        }
+    }
+    if (s3_rxm_real != 0) { (void)s3_rxm_real(esf, a2, a3); }
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
+{
+    extern int s3_ets_printf(const char *, ...);
+    u32 n = g_s3_mgm[0] + 1u;
+    u32 e = (u32)esf, pb = 0u, fr = 0u, fc = 0u, st = 0u;
+    u32 a1 = 0u, a2 = 0u, ty;
+    g_s3_mgm[0] = n;
+    if (s3_inram(e) != 0u) {
+        pb = *(volatile u32 *)(void *)(e + 4u);
+        if (s3_inram(pb) != 0u) {
+            fr = *(volatile u32 *)(void *)(pb + 4u);
+            if (s3_inram(fr) == 0u) { fr = 0u; }
+        }
+    }
+    if (fr != 0u) {
+        volatile u8 *f = (volatile u8 *)(void *)fr;
+        fc = (u32)f[0] | ((u32)f[1] << 8);
+        ty = (fc >> 2) & 3u;
+        st = (fc >> 4) & 0xFu;
+        a1 = (u32)f[4] | ((u32)f[5] << 8) | ((u32)f[6] << 16) | ((u32)f[7] << 24);
+        a2 = (u32)f[10] | ((u32)f[11] << 8) | ((u32)f[12] << 16) | ((u32)f[13] << 24);
+        if (ty == 0u && st == 8u)       { g_s3_mgm[1] = g_s3_mgm[1] + 1u; }
+        else if (ty == 0u && st == 5u)  { g_s3_mgm[2] = g_s3_mgm[2] + 1u; }
+        else if (ty == 0u && st == 11u) { g_s3_mgm[3] = g_s3_mgm[3] + 1u; }
+        g_s3_mgm[4] = fc; g_s3_mgm[5] = a1; g_s3_mgm[6] = a2;
+    }
+    if (n <= 3u) {
+        s3_ets_printf(s3_zfmt, 4u, n, fc, st, a1, a2, e, pb, fr);
+    }
+    if (s3_mgm_real != 0) { return s3_mgm_real(ni, esf, x3, x4, x5); }
+    return (void *)0;
+}
+
+/* 幂等安装：每次调用都检查槽位是否被库改回去（`wifi_destroy_sta` 会
+ * 把 idx0 置 0），是就重新装上。首次安装时打印一次 `[rmi]`。 */
+__attribute__((section(".flash.text"), noinline))
+int s3_rxm_install(void)
+{
+    extern unsigned int pTxRx;          /* rom.ld: pTxRx = 0x3fcef954 */
+    extern unsigned char g_ic[];
+    extern void sta_rx_cb(void *, int, int);
+    extern void sta_input(void);
+    /* ★ `--wrap=sta_recv_mgmt` 会把本文件里**任何**对 sta_recv_mgmt 的
+     * 引用都重定向到 `__wrap_sta_recv_mgmt`（0x42085xxx），所以比较字面量
+     * 必须用 `__real_sta_recv_mgmt` —— 否则真板 `[z]3` 里 old=42052ffc
+     * 而比较对象是 42085bc0，条件永远不成立、插桩静默失效。 */
+    extern void __real_sta_recv_mgmt(void);
+    extern int s3_ets_printf(const char *, ...);
+    static u32 s_done = 0u;
+    u32 tbl = (u32)pTxRx;
+    u32 cb = 0u, cb1 = 0u, st = 0u, lit = 0u, old = 0u;
+    if (tbl < 0x3f000000u || tbl >= 0x40000000u) { return -1; }
+    cb  = *(volatile u32 *)(void *)(tbl + 0x3A8u);
+    cb1 = *(volatile u32 *)(void *)(tbl + 0x3ACu);
+    st  = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+    if (s_done == 0u) {
+        s_done = 1u;
+        g_s3_rxm[7] = cb;
+        if (cb != 0u && cb != (u32)(void *)s3_rxm_probe) {
+            s3_rxm_real = (int (*)(void *, int, int))(void *)cb;
+        } else if (st >= 0x3f000000u && st < 0x40000000u) {
+            /* 库没注册（cb==0）但 STA 节点存在：直接装库自己的 sta_rx_cb */
+            s3_rxm_real = (int (*)(void *, int, int))(void *)sta_rx_cb;
+        }
+        /* sta_input-12 是它自己的字面量池：403852cf `l32r a8, 40384df4`。
+         * 只有内容确实是 sta_recv_mgmt 时才替换，避免版本漂移写坏别的字面量。 */
+        lit = (u32)(void *)sta_input - 12u;
+        if (lit >= 0x40370000u && lit < 0x40390000u) {
+            old = *(volatile u32 *)(void *)lit;
+            if (old == (u32)(void *)__real_sta_recv_mgmt) {
+                s3_mgm_real = (void *(*)(void *, void *, void *, void *, void *))
+                              (void *)old;
+                *(volatile u32 *)(void *)lit = (u32)(void *)s3_mgm_probe;
+                g_s3_mgm[7] = old;
+            }
+        }
+        s3_ets_printf(s3_zfmt, 3u, tbl, cb, cb1, st, lit, old,
+                      (u32)(void *)s3_rxm_real, (u32)(void *)s3_mgm_real);
+
+    }
+    if (*(volatile u32 *)(void *)(tbl + 0x3A8u) != (u32)(void *)s3_rxm_probe) {
+        *(volatile u32 *)(void *)(tbl + 0x3A8u) = (u32)(void *)s3_rxm_probe;
+    }
+    return 0;
+}
+
 static u32 s_pp17_busy = 0u;
 
 __attribute__((section(".flash.text")))
@@ -13284,6 +13501,12 @@ int s3_pp17_dispatch(void)
     if (s_pp17_busy != 0u) { return -2; }
     s_pp17_busy = 1u;
     g_s3_pprx = g_s3_pprx + 1u;      /* = ppRxPkt() 被调次数 */
+    /* §3272 RX 分发探针必须在 `ppRxPkt` 之前装好：它只在 ppRxPkt 调用
+     * 回调的那一刻起作用（同时负责在库把槽位清 0 后重新装回）。 */
+    {
+        extern int s3_rxm_install(void);
+        (void)s3_rxm_install();
+    }
     /* 必须走 `__real_ppRxPkt`：`--wrap=ppRxPkt` 会把直接引用改到
      * `__wrap_ppRxPkt`，而那个符号这次被链到非 4 字节对齐处，linker
      * 以 "dangerous relocation: call8: misaligned call target" 拒绝。
@@ -13373,6 +13596,7 @@ void s3_rx_hdr_fix(void)
             u32 csi = (w28 >> 8) & 0x3FFu;
             u32 csi_a = (csi + 3u) & ~3u;      /* wdev_csi_len_align */
             u32 tgt = csi;
+            u32 mgt = 0u;
             /* ★★★★★ **帧首必须逐帧定位。**
              * 实测同一轮里两种偏移并存：
              *   · 目标 AP 的帧（beacon/probe-resp）在 buf+60，此时 `+28` 的
@@ -13386,10 +13610,11 @@ void s3_rx_hdr_fix(void)
                 if (csi_a <= 1020u && (48u + csi_a + 24u) <= len
                     && s3_mgmt_at(buf, 48u + csi_a, len) != 0u) {
                     tgt = csi;                  /* 库原生偏移有效 */
+                    mgt = 1u;
                 } else if (s3_mgmt_at(buf, 60u, len) != 0u) {
-                    tgt = 12u;
+                    tgt = 12u; mgt = 1u;
                 } else if (s3_mgmt_at(buf, 48u, len) != 0u) {
-                    tgt = 0u;
+                    tgt = 0u; mgt = 1u;
                 } else if (csi > (len - 48u)) {
                     tgt = 0u;
                 }
@@ -13400,6 +13625,23 @@ void s3_rx_hdr_fix(void)
             if (tgt != csi && tgt != 0xFFFFFFFFu) {
                 h[7] = (w28 & ~0x0003FF00u) | (tgt << 8);
                 s3_rxn_n = s3_rxn_n + 1u;
+            }
+            /* §3273 ★★★★★ **让 `ppRxPkt` 真的把这帧交给上层。**
+             *
+             * 反汇编 `ppRxPkt`(40387228) 的分发门：
+             *   a7 = *(u32*)(esf+16)            ; 44/48 字节 rxinfo 拷贝
+             *   a8 = *(u32*)a7
+             *   bit28 = 1 → `cb0(esf, a7[0])`（= sta_rx_cb → sta_input）
+             *   bit28 = 0, bit29 = 1 → `cb1`
+             *   bit28 = 0, bit29 = 0 → **ppRecycleRxPkt（整帧丢弃）**
+             * 真板 `[rxh] w0=00000000`：DMA 不写 rxinfo 的第一个字，
+             * 端口又把 48 字节头清零 ⇒ 所有帧都落在"丢弃"分支，
+             * 这就是 `recvmgmt/authrx` 恒 0、connect status 0 -> 0 的根因。
+             * 这里只对**已经过 mgmt 签名确认**的帧补 bit28（数据帧不动，
+             * 避免改变既有行为），`wDev_IndicateFrame` 随后会把这段
+             * rxinfo 原样拷进 esf，ppRxPkt 就能正常分发。 */
+            if (mgt != 0u) {
+                h[0] = h[0] | 0x10000000u;
             }
         }
         if (nx == head || !s3_dramp(nx)) { break; }
