@@ -13514,6 +13514,88 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
         else if (ty == 0u && st == 5u)  { g_s3_mgm[2] = g_s3_mgm[2] + 1u; }
         else if (ty == 0u && st == 11u) { g_s3_mgm[3] = g_s3_mgm[3] + 1u; }
         g_s3_mgm[4] = fc; g_s3_mgm[5] = a1; g_s3_mgm[6] = a2;
+        /* §3423 ★★★★★ **beacon 时间戳回填 —— 消掉 bcn_timeout → disassoc。**
+         *
+         * `sta_recv_mgmt` 的 beacon 分支（0x42053eef..0x42053f33）会算：
+         *     delta = *(u32*)(*(u32*)(esf+44) + 4) - *(u32*)(bss + 32)
+         *     if (*(u16*)(vif+0x23A) * 1000000 < delta)
+         *             cnx_beacon_timeout_process()   → probe×3 → disassoc
+         * 其中 `bss = *(u32*)(vif+228)`，`vif` 就是本函数第 1 个入参
+         * （`sta_input` 传的是 `*(g_ic+16)`；[z]5 里补 assoc 闸门用的也是它）。
+         * 端口伪造的 bss 记录里 +32 从来没被写过（恒 0）⇒ 关联后第一条
+         * beacon 的 delta 就是整个开机时长的 RX 时间戳 ⇒ 立刻 bcn_timeout。
+         *
+         * 修法：在把帧交给库**之前**，把本帧的 RX 时间戳写进 bss+32。
+         * 库随后用同一个表达式算出的 delta 恒为 0，beacon 监视器不再误判
+         * （阈值/单位都不用猜）。**不限定目标 AP**：回填的是"本帧时间戳"，
+         * 对任何 beacon 都让 delta=0；真板实测 bcn_timeout 是在一条**外部
+         * AP** 的 beacon 上触发的（目标 AP 那几条已经被回填，仍掉线），
+         * 因为库只用同一个 bss+32，外来 beacon 也走这段监视器。
+         * 所有指针先做 DRAM 校验；vif 必须与 `*(g_ic+16)` 一致。 */
+        if (ty == 0u && st == 8u) {
+            extern unsigned char g_ic[];
+            u32 vf = *(volatile u32 *)(void *)(g_ic + 16u);
+            if ((u32)ni == vf && s3_inram(vf) != 0u) {
+                u32 rxp = *(volatile u32 *)(void *)(e + 44u);
+                u32 bs = *(volatile u32 *)(void *)(vf + 228u);
+                if (s3_inram(rxp) != 0u && s3_inram(bs) != 0u) {
+                    u32 ts = *(volatile u32 *)(void *)(rxp + 4u);
+                    if (ts != 0u) {
+                        *(volatile u32 *)(void *)(bs + 32u) = ts;
+                        g_s3_mgm[7] = g_s3_mgm[7] + 1u;
+                    }
+                }
+            }
+        }
+        /* §3423 **connect status（vif+0x184）变化取证。**
+         * 库里的语义（反汇编）：0=未连接、1=连接中、2/4=握手阶段、
+         * 5=cnx_auth_done 成功。端口绕开了库的 cnx 状态机，所以这里只在
+         * 值变化时打一行，用来回答"assoc 之后到底停在哪一格"。 */
+        {
+            extern unsigned char g_ic[];
+            static u32 s_last_cst = 0xFFFFFFFFu;
+            u32 vf = *(volatile u32 *)(void *)(g_ic + 16u);
+            u32 cs = (s3_inram(vf) != 0u)
+                   ? (u32)*(volatile u8 *)(void *)(vf + 0x184u) : 0xFEu;
+            if (cs != s_last_cst) {
+                u32 bs = (s3_inram(vf) != 0u)
+                       ? *(volatile u32 *)(void *)(vf + 228u) : 0u;
+                s_last_cst = cs;
+                s3_ets_printf(s3_zfmt, 0xBu, cs, (u32)g_s3_mgm[7],
+                              vf, bs, fc, a2, n, 0u);
+            }
+        }
+        /* §3423 **WPA 回调表 + 连接标志一次性取证（判定 supplicant 是否已注册）。**
+         * `sta_rx_eapol`(0x403837f8) 只有在 `*(g_ic+0x1b8)`（wpa2 cb，
+         * 由 `esp_wifi_register_wpa2_cb_internal` 写）非 0 时才会把 EAPOL
+         * 交给 supplicant；`*(g_ic+0x1b4)` 是通用 wpa cb 表，
+         * `g_ic+0x240` 是 WPA2-ENT 状态。全 0 = 没有任何 supplicant。
+         * `t4` 字段（bits0..7）是 `ieee80211_sta_new_state` state==5 分支
+         * 读的认证模式字节：`a4 = *(u8*)(g_ic+0x1FC); if (a4-1 < 2) cnx_auth_done()`
+         * ⇒ 它非 1/2 时 `cnx_auth_done` 不会被调用、`g_sta_connected_flag`
+         * 永远是 0（这两项一并打出来，下一轮据此决定是否补写）。 */
+        {
+            extern unsigned char g_ic[];
+            extern u8 g_sta_connected_flag;
+            static u32 s_wpa_logged = 0u;
+            if (s_wpa_logged == 0u) {
+                u32 vf = *(volatile u32 *)(void *)(g_ic + 16u);
+                u32 cst2 = 0u, th2 = 0u;
+                if (s3_inram(vf) != 0u) {
+                    cst2 = (u32)*(volatile u8 *)(void *)(vf + 0x184u);
+                    th2  = (u32)*(volatile u16 *)(void *)(vf + 0x23Au);
+                }
+                s_wpa_logged = 1u;
+                s3_ets_printf(s3_zfmt, 0xCu,
+                              *(volatile u32 *)(void *)(g_ic + 0x1b4u),
+                              *(volatile u32 *)(void *)(g_ic + 0x1b8u),
+                              *(volatile u32 *)(void *)(g_ic + 0x1bcu),
+                              *(volatile u32 *)(void *)(g_ic + 0x240u),
+                              *(volatile u32 *)(void *)(g_ic + 0x1FCu),
+                              (u32)g_sta_connected_flag,
+                              cst2, th2);
+            }
+        }
         /* §3411 ★★★★★ **AUTH response（fc=0x00b0）的落点 + 库那道 AUTH 闸门。**
          *
          * `sta_recv_mgmt`(0x42053444) 的 AUTH 分支（0xB0 → 0x42053900）第一道
@@ -13867,18 +13949,43 @@ static u32 s3_mgmt_at(u32 b, u32 off, u32 len)
      * 固定字段最短的是 assoc req（24+4=28），给 30 字节门槛与 auth 一致。 */
     if (st <= 3u) { return (off + 30u <= len) ? 1u : 0u; }
     if (st != 8u && st != 5u) { return 0u; }
+    /* §3423 ★★★★★ **beacon / probe-resp 的严格 IE 链校验（TRAP 根因）。**
+     *
+     * 库把 SSID 拷进固定的 32 字节字段时只信 IE 里的长度字节。真板现场
+     * 崩溃寄存器 `a3=0xbc`（=188）与坏帧里那条"声称 188 字节"的 IE 完全
+     * 一致 ⇒ 一条超长 IE 会写穿 node/scan 结构，把相邻指针改成帧内数据
+     * （`0xde721638` 就是帧里的 `38 16 72 de` 四个字节），随后
+     * `ieee80211_send_probereq` 拿它当 SSID 指针做 memcpy，读 0xde721638
+     * 立刻 TRAP（pc=memcpy a0=ieee80211_send_probereq）。
+     *
+     * 所以这里要求：
+     *   · 整帧至少 48 字节（36 固定 + 最少 12 字节 IE）；
+     *   · 每条 IE 的 id/len 都不越界，整条链**恰好铺满** len
+     *     （允许尾部 0 或 4 字节 FCS）；
+     *   · SSID IE（id=0）必须存在且 len <= 32（802.11 上限、库的拷贝上限）。
+     * 任一不满足返回 0：该帧不会被标 mgt，`ppRxPkt` 直接回收，
+     * 库永远读不到这条坏 IE 链。 */
+    if (off + 48u > len) { return 0u; }
     if (p[off + 32u] == 0u && p[off + 33u] == 0u) { return 0u; }
     ie0 = off + 36u;
     tot = ie0;
-    while (tot + 2u <= len) {
-        u32 il = (u32)p[tot + 1u];
-        if (tot + 2u + il > len) {
-            return ((tot + 4u) >= len) ? 1u : 0u;   /* 容尾部 4B FCS */
+    {
+        u32 ssid_seen = 0u, fcs = 0u;
+        while (tot + 2u <= len) {
+            u32 il = (u32)p[tot + 1u];
+            if (tot + 2u + il > len) { return 0u; }
+            if (p[tot] == 0u) {
+                if (il > 32u) { return 0u; }    /* ★ 超长 SSID = 写穿 node */
+                ssid_seen = 1u;
+            }
+            tot = tot + 2u + il;
+            if (tot == len) { fcs = 0u; break; }
+            if (tot + 4u == len) { fcs = 1u; break; }   /* 尾部 4B FCS */
         }
-        tot = tot + 2u + il;
-        if (tot + 2u > len) { break; }
+        if (ssid_seen == 0u) { return 0u; }
+        if (tot != len && fcs == 0u) { return 0u; }
     }
-    return (tot + 4u >= len) ? 1u : 0u;
+    return 1u;
 }
 
 /* §3422 **EAPOL 数据帧（四步握手 Msg1）帧首判定。**
@@ -15090,19 +15197,35 @@ void __wrap_ieee80211_send_probereq(u32 a1, u32 a2, u32 a3, u32 a4,
                                     u32 a5, u32 a6, u32 a7, u32 a8)
 {
     S3_PROBE_N++;
-    /* §3263 ★ workaround（任务书授权）：HEAD 基线的 probereq SSID memcpy 崩
+    /* §3263 workaround（任务书授权）：HEAD 基线的 probereq SSID memcpy 崩
      * （真板 `TRAP pc=memcpy vaddr=0x037f6438 a0=ieee80211_send_probereq`）——
-     * SSID 指针来自坏掉的配置，落在 0x03xxxxxx（既不是 DRAM 也不是 flash 映射
-     * 后的 0x42xxxxxx）。这里把实参里所有"指针型但不在 DRAM"的值清 0，
-     * 退化成 wildcard probe，避免 memcpy 读坏地址。只影响 <0x3fc80000 的值，
-     * 真实指针（0x3fc8_0000..0x3fcf_ffff）与长度（很小的整数）不动。 */
+     * SSID 指针来自坏掉的配置/被超长 IE 写穿的 node。这里把实参里所有
+     * "指针型但不在 DRAM/flash 映射"的值清 0，退化成 wildcard probe。
+     *
+     * §3423 ★★★★★ **上一版只挡 `<0x3fc80000` 的低地址，挡不住真板现场
+     * 的 0xde721638**（帧内 `38 16 72 de` 被当成 SSID 指针）⇒
+     * `memcpy(dst, 0xde721638, 0xbc)` 仍然 TRAP。现在改为**白名单**：
+     * 只接受 `0x3c000000..0x3fd00000`（flash-rodata / DRAM）或 <=0x1000
+     * 的小整数；其余一律清零。SSID 指针被清时长度也必须清 0，
+     * 否则库仍会 `memcpy(dst, 0, n)`。
+     * C 形参对应库实参：a1=vap a2=sa a3=da a4=bssid a5=ssid a6=ssidlen
+     * a7/a8=库的栈实参（小整数）。 */
     {
-        u32 *pv[5];
-        u32 q;
-        pv[0] = &a4; pv[1] = &a5; pv[2] = &a6; pv[3] = &a7; pv[4] = &a8;
-        for (q = 0u; q < 5u; q++) {
+        u32 *pv[8];
+        u32 q, bad = 0u;
+        pv[0] = &a1; pv[1] = &a2; pv[2] = &a3; pv[3] = &a4;
+        pv[4] = &a5; pv[5] = &a6; pv[6] = &a7; pv[7] = &a8;
+        for (q = 0u; q < 8u; q++) {
             u32 v = *pv[q];
-            if (v > 0x1000u && v < 0x3fc80000u) { *pv[q] = 0u; }
+            if (v > 0x1000u && !(v >= 0x3c000000u && v < 0x3fd00000u)) {
+                *pv[q] = 0u;
+                bad = bad + 1u;
+            }
+        }
+        if (a6 > 32u || a5 == 0u) { a6 = 0u; }
+        if (bad != 0u) {
+            s3_ets_printf("[pfs] bad=%u a1=%x a2=%x a3=%x a4=%x a5=%x a6=%x\n",
+                          bad, a1, a2, a3, a4, a5, a6);
         }
     }
     /* §§1339：**记录库传进来的 a2** —— 判定是"库传 0"还是
@@ -15194,6 +15317,20 @@ void s3_replay_probe(void)
     volatile u32 *pa = (volatile u32 *)(void *)((u8 *)g_wifi_heap_mem
                                                 + sizeof(g_wifi_heap_mem) - 64u);
     if (pa[8] == 0u) { return; }
+    /* §3423 **重放参数先做白名单校验。**
+     * pa 存在 WiFi 堆尾部预留区（最后 64 字节）。万一被库/诊断覆盖，
+     * 直接重放就会把垃圾当成 SSID 指针 ⇒ 与 probereq 同样的 memcpy TRAP。
+     * 指针型实参必须为 0 或落在 flash-rodata/DRAM；SSID 长度 <= 32，
+     * 且 ssid 为空时长度必须为 0。任何异常就放弃重放。 */
+    {
+        u32 q, bad = 0u;
+        for (q = 0u; q < 5u; q++) {
+            u32 v = pa[q];
+            if (v != 0u && !(v >= 0x3c000000u && v < 0x3fd00000u)) { bad = 1u; }
+        }
+        if (pa[5] > 32u || (pa[4] == 0u && pa[5] != 0u)) { bad = 1u; }
+        if (bad != 0u) { pa[8] = 0u; return; }
+    }
     {
         /* §1817 真板 dump 发现重放出去的 probe request 里 **SA 全 0**
          * （帧偏移 +10..+15）—— 这样的 probe 任何 AP 都不会理。
