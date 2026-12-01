@@ -2930,11 +2930,48 @@ volatile u32 g_s3_pp25_n = 0u;
 volatile u32 g_s3_pp25_skip = 0u;
 
 extern void __real_ppRxPkt(void *pkt, void *rxinfo, int is_ampdu);
+/* §3401 格式串放 `.flash.rodata`（DRAM 零余量，见 §3400 说明）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_rf6[] =
+    "[t6] n=%u pkt=%x ri=%x amp=%d off=%x hit=%u fc=%04x a1=%08x%04x a2=%08x%04x\n";
 __attribute__((section(".flash.text")))
 void __wrap_ppRxPkt(void *pkt, void *rxinfo, int is_ampdu)
 {
     extern volatile u32 g_s3_pprx;
     g_s3_pprx = g_s3_pprx + 1u;
+    /* §3401 ★★★★★ **ppRxPkt 的 data 帧 addr1 归一化（本轮 §④）。**
+     *
+     * 现象：探针从 `pkt` 直接解析，data 帧 addr1 恒为 0xffffffff。
+     * 这不是链路坏，而是**帧首偏移**：库交给 ppRxPkt 的缓冲前面还有
+     * rxinfo/描述符前缀（端口 RX 环实测帧首在 +0x3C，`[frm00]` 那组
+     * 打印就是从 +0x3C 读出来的）。
+     * 这里在前 64 字节内找第一个"像 802.11 帧首、且 addr1 不是
+     * 0/0xffffffff"的偏移，打一行 `[t6]`，让 data 帧的 addr1/addr2
+     * 变成可信值；找不到就按 +0 处理并明确标 hit=0。 */
+    if (g_s3_pprx <= 6u) {
+        u32 p6 = (u32)pkt;
+        if (p6 >= 0x3fc80000u && p6 < 0x3fd00000u) {
+            volatile u8 *bb = (volatile u8 *)(void *)p6;
+            u32 hit6 = 0u, o6 = 0u, fc6 = 0u, i6;
+            for (i6 = 0u; i6 < 2u; i6++) {
+                u32 o = (i6 == 0u) ? 0u : 0x3Cu;   /* 帧首在 +0 或 +0x3C */
+                u32 f = (u32)bb[o] | ((u32)bb[o + 1u] << 8);
+                u32 a1w = (u32)bb[o + 4u] | ((u32)bb[o + 5u] << 8)
+                        | ((u32)bb[o + 6u] << 16) | ((u32)bb[o + 7u] << 24);
+                if (a1w != 0u && a1w != 0xFFFFFFFFu) {
+                    hit6 = 1u; o6 = o; fc6 = f;
+                    break;
+                }
+            }
+            s3_ets_printf(s3_rf6,
+                          (u32)g_s3_pprx, p6, (u32)rxinfo, is_ampdu,
+                          o6, hit6, fc6,
+                          (u32)*(volatile u32 *)(void *)(p6 + o6 + 4u),
+                          (u32)*(volatile u16 *)(void *)(p6 + o6 + 8u),
+                          (u32)*(volatile u32 *)(void *)(p6 + o6 + 10u),
+                          (u32)*(volatile u16 *)(void *)(p6 + o6 + 14u));
+        }
+    }
     {
         u32 p = (u32)pkt;
         if (p >= 0x3fc80000u && p < 0x3fd00000u) {
@@ -11633,6 +11670,11 @@ void s3_timer_sweep(void)
                                 if (st == 0u || st == 3u || st == 4u) {
                                     g_s3_drain[1]++;
                                     lmacTxFrame((void *)eb2, ac);
+                                    /* §3400 [t3]..[t5] + 修复：lmacTxFrame 不做
+                                     * PPDU/PLCP 编程（那是 ppTask 的 TX-START 步骤），
+                                     * 这里补 `hal_mac_tx_set_ppdu` 再置 TXQ valid。 */
+                                    { extern void s3_tx_ppdu_kick(u32, u32, u32);
+                                      s3_tx_ppdu_kick((u32)eb2, (u32)ac, st); }
 #ifdef S3_QEN_ONE
                                     /* §2473 只对持有该帧的队列使能一次，并记录前后值 */
                                     {
@@ -14844,6 +14886,187 @@ void __wrap_ieee80211_send_setup(u32 a1, u32 a2, u32 a3, u32 a4,
     }
     __real_ieee80211_send_setup(a1, a2, a3, a4, a5, a6, a7, a8);
 }
+/* ==========================================================================
+ * §3400 ★★★★★ TX 真身取证 [t1]..[t5]（本轮新增）
+ *
+ * 目标：证明 AUTH 帧到底有没有上空中。分五段取证：
+ *   [t1]  `ieee80211_send_setup` 之后的 802.11 头 + auth body
+ *   [t2]  `ppTxPkt` 返回值 / AC 选择 / 队列门 / AC 队列 head..tail
+ *   [t3]  drain 交给 `lmacTxFrame` 时的 AC 状态 / TXQ 描述符 / PLCP 区
+ *   [t4]  补调 `hal_mac_tx_set_ppdu` 之后 PLCP/TXQ 的值
+ *   [t5]  采样 256 次：owner 位是否被 MAC 消费 + MAC 事件 + 字节计数器
+ *
+ * [t3]..[t5] 同时是本轮的修复：`lmacTxFrame` 只做
+ * `lmacSetTxFrame`→EDCA→`hal_mac_txq_enable`，**从不调
+ * `hal_mac_tx_set_ppdu`** —— 那一步在 IDF 里由 ppTask 的 TX-START 消息做。
+ * 我们绕开 ppTask 直接 drain + lmacTxFrame ⇒ PLCP/PPDU 从未被编程，
+ * MAC 拿到 valid 位却没有任何 PPDU 可发 ⇒ 永远没有 TX-done。
+ * 这里按 `mac_tx_set_plcp1` 反汇编出的契约补上：
+ *   st[0] = eb；*(u8*)(st+4) = AC（选 0x60034314 - ac*76 那组寄存器）。
+ * ========================================================================== */
+/* DRAM 零余量（加 .bss/.data 就 `S3 main stack < 6KB`），所以本段：
+ *   1) 不新增任何全局/静态**变量**，打印次数限制借用已有计数槽 ——
+ *      `g_s3_diag[5]`（ic_tx_pkt 次数）限制 [t1]/[t2] 到前 4 帧；
+ *      `g_s3_drain[1]`（lmacTxFrame 次数）限制 [t3]..[t5] 到前 3 次；
+ *   2) 所有格式串放 `.flash.rodata`（XIP 可读，不占 DRAM）。 */
+#define S3_TFR __attribute__((section(".flash.rodata"), used))
+S3_TFR static const char s3_tf1[] =
+    "[t1] fc=%04x d=%04x a1=%08x%04x a2=%08x%04x a3=%08x%04x sq=%04x\n";
+S3_TFR static const char s3_tf1b[] =
+    "[t1b] alg=%04x asq=%04x st=%04x b=%02x%02x%02x%02x%02x%02x\n";
+S3_TFR static const char s3_tf2[] =
+    "[t2] r=%d eb=%x lm=%x ac=%u qn=%u g=%02x q=%x/%x txq=%x/%x/%x pl=%x tq=%x\n";
+S3_TFR static const char s3_tf3[] =
+    "[t3] ac=%u eb=%x st=%u lm=%x pl=%x q=%x\n";
+S3_TFR static const char s3_tf4[] =
+    "[t4] pr=%d pl=%x/%x q=%x ev=%x b=%x\n";
+S3_TFR static const char s3_tf5[] =
+    "[t5] pl=%x q=%x nz=%u fl=%u ev=%x db=%u\n";
+
+__attribute__((section(".flash.text"), noinline))
+void s3_tx_frame_dump(u32 eb, int rv)
+{
+    extern int s3_ets_printf(const char *, ...);
+    u32 buf, fr, lm, hi, ac, qn, gate, pTxRx, qh, qt, reg;
+    u32 fc, d0, d8, d14, pl0;
+
+    { extern volatile u32 g_s3_diag[];
+      if (g_s3_diag[5] > 4u) { return; } }
+    if (eb < 0x3f000000u || eb >= 0x40000000u) { return; }
+    buf = *(volatile u32 *)(void *)(eb + 4u);
+    if (buf < 0x3f000000u || buf >= 0x40000000u) { return; }
+    fr = *(volatile u32 *)(void *)(buf + 4u);
+    if (fr < 0x3f000000u || fr >= 0x40000000u) { return; }
+    lm = *(volatile u32 *)(void *)(eb + 44u);
+    hi = (lm >= 0x3f000000u && lm < 0x40000000u)
+         ? *(volatile u32 *)(void *)(lm + 16u) : 0u;
+    ac = (hi >> 20) & 0xFu;
+    qn = (hi >> 19) & 0x1u;
+    gate = 0u;
+    { u32 w = *(volatile u32 *)(void *)0x3fcef93cu;
+      if (w >= 0x3f000000u && w < 0x40000000u) {
+          u32 w2 = *(volatile u32 *)(void *)w;
+          if (w2 >= 0x3f000000u && w2 < 0x40000000u) {
+              gate = (u32)*(volatile u8 *)(void *)(w2 + 49u);
+          }
+      } }
+    pTxRx = *(volatile u32 *)(void *)0x3fcef954u;
+    qh = 0u; qt = 0u;
+    if (ac <= 3u && pTxRx >= 0x3f000000u && pTxRx < 0x40000000u) {
+        qh = *(volatile u32 *)(void *)(pTxRx + ac * 48u + 32u);
+        qt = *(volatile u32 *)(void *)(pTxRx + ac * 48u + 36u);
+    }
+    fc = (u32)*(volatile u8 *)(void *)(fr + 0u)
+       | ((u32)*(volatile u8 *)(void *)(fr + 1u) << 8);
+    d0  = *(volatile u32 *)(void *)0x60033d00u;
+    d8  = *(volatile u32 *)(void *)0x60033d08u;
+    d14 = *(volatile u32 *)(void *)0x60033d14u;
+    /* §3403 PLCP 区真实地址：0x600342F8 - ac*76（见 s3_tx_ppdu_kick）。 */
+    pl0 = *(volatile u32 *)(void *)(0x600342f8u - (ac & 3u) * 76u);
+    /* [t1] 头部：fc/dur/addr1/addr2/addr3/seq */
+    s3_ets_printf(s3_tf1,
+        fc,
+        (u32)*(volatile u16 *)(void *)(fr + 2u),
+        (u32)*(volatile u32 *)(void *)(fr + 4u),
+        (u32)*(volatile u16 *)(void *)(fr + 8u),
+        (u32)*(volatile u32 *)(void *)(fr + 10u),
+        (u32)*(volatile u16 *)(void *)(fr + 14u),
+        (u32)*(volatile u32 *)(void *)(fr + 16u),
+        (u32)*(volatile u16 *)(void *)(fr + 20u),
+        (u32)*(volatile u16 *)(void *)(fr + 22u));
+    /* [t1b] auth body：alg / 事务序号 / 状态码 + 原始 6 字节 */
+    s3_ets_printf(s3_tf1b,
+        (u32)*(volatile u16 *)(void *)(fr + 24u),
+        (u32)*(volatile u16 *)(void *)(fr + 26u),
+        (u32)*(volatile u16 *)(void *)(fr + 28u),
+        (u32)*(volatile u8 *)(void *)(fr + 24u),
+        (u32)*(volatile u8 *)(void *)(fr + 25u),
+        (u32)*(volatile u8 *)(void *)(fr + 26u),
+        (u32)*(volatile u8 *)(void *)(fr + 27u),
+        (u32)*(volatile u8 *)(void *)(fr + 28u),
+        (u32)*(volatile u8 *)(void *)(fr + 29u));
+    /* [t2] 入队结果 / AC / 队列门 / AC 队列 head..tail / TXQ / PLCP */
+    reg = 0x60033d08u - (ac & 3u) * 8u;
+    s3_ets_printf(s3_tf2,
+        rv, eb, lm, ac, qn, gate, qh, qt, d0, d8, d14, pl0,
+        *(volatile u32 *)(void *)reg);
+    /* §3402 ★★★★★ **AUTH 帧必须在"入队这一刻"立刻交给 MAC。**
+     *
+     * 真板 §3400 实测：AUTH 帧（fc=0x00b0，头/体全对）入队后
+     * head=eb、tail=eb+40，但扫掠末尾的 drain 取到的是**后面的 probe 帧**：
+     * `[t3] eb=3fcd3b78`（probe），AUTH 的 eb(3fcd3ab8) 已被库自己的
+     * 定时器/超时路径从队列里摘掉 ⇒ 它**从未到过 lmacTxFrame**。
+     * 所以这里在 ppTxPkt 刚入队、eb 还挂在队头时立刻取帧 + 交给 MAC。 */
+    if (fc == 0x00b0u && qh == eb
+        && pTxRx >= 0x3f000000u && pTxRx < 0x40000000u && ac <= 3u) {
+        volatile u32 *hd = (volatile u32 *)(void *)(pTxRx + ac * 48u + 32u);
+        volatile u32 *tl = (volatile u32 *)(void *)(pTxRx + ac * 48u + 36u);
+        extern void lmacTxFrame(void *eb2, int q);
+        u32 inst = *(volatile u32 *)(void *)0x3ff1ee58u;
+        if (inst >= 0x3f000000u && inst < 0x40000000u) {
+            *(volatile u8 *)(void *)(inst + ac * 40u + 18u) = 0u;
+        }
+        *hd = *(volatile u32 *)(void *)(eb + 40u);
+        if (*hd == 0u) { *tl = (u32)hd; }
+        lmacTxFrame((void *)eb, (int)ac);
+        { extern void s3_tx_ppdu_kick(u32, u32, u32);
+          s3_tx_ppdu_kick(eb, ac, 0u); }
+    }
+}
+
+__attribute__((section(".flash.text"), noinline))
+void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern int hal_mac_tx_set_ppdu(void *ti, u32 x);
+    extern void hal_mac_txq_enable(u32 q);
+    u32 st4[4];
+    u32 reg, pl0, pl3c, qv, ev, b0, b1, k, nz, fl, prev, cur;
+    int pr;
+
+    if (eb < 0x3f000000u || eb >= 0x40000000u) { return; }
+    { extern volatile u32 g_s3_drain[];
+      if (g_s3_drain[1] > 3u) { return; } }
+    ac = ac & 3u;
+    reg = 0x60033d08u - ac * 8u;
+    /* §3403 ★ `mac_tx_set_plcp1` 反汇编（0x4202afb4）证明 PPDU/PLCP 区在
+     * `0x600342F8 - ac*76` / `0x600342FC - ac*76` / `0x60034314 - ac*76`，
+     * **不是** 0x60033A00（老注释读错了地址，所以一直显示 0）。 */
+    pl0 = *(volatile u32 *)(void *)(0x600342f8u - ac * 76u);
+    qv  = *(volatile u32 *)(void *)reg;
+    /* [t3] drain 侧：AC 状态 / eb->lmac / PLCP / 该 AC 的 TXQ 描述符 */
+    s3_ets_printf(s3_tf3,
+        ac, eb, st,
+        (u32)*(volatile u32 *)(void *)(eb + 44u), pl0, qv);
+    /* ★ 修复：补上 ppTask 本应做的 PPDU/PLCP 编程，再置 TXQ valid。 */
+    st4[0] = eb;
+    st4[1] = ac;
+    st4[2] = 0u;
+    st4[3] = 0u;
+    pr = hal_mac_tx_set_ppdu((void *)st4, 0u);
+    hal_mac_txq_enable(ac);
+    pl0  = *(volatile u32 *)(void *)(0x600342f8u - ac * 76u);
+    pl3c = *(volatile u32 *)(void *)(0x60034314u - ac * 76u);
+    qv   = *(volatile u32 *)(void *)reg;
+    ev   = *(volatile u32 *)(void *)0x60033c3cu;
+    b0   = *(volatile u32 *)(void *)0x60033d50u;
+    /* [t4] set_ppdu 之后：PLCP 是否终于非 0、TXQ 是否带 valid 位 */
+    s3_ets_printf(s3_tf4,
+        pr, pl0, pl3c, qv, ev, b0);
+    /* [t5] 采样 256 次：owner/valid 位是否被硬件消费 */
+    nz = 0u; fl = 0u; prev = qv;
+    for (k = 0u; k < 256u; k++) {
+        cur = *(volatile u32 *)(void *)reg;
+        if (cur != 0u) { nz++; }
+        if (prev != 0u && cur == 0u) { fl++; }
+        prev = cur;
+    }
+    b1 = *(volatile u32 *)(void *)0x60033d50u;
+    s3_ets_printf(s3_tf5,
+        *(volatile u32 *)(void *)(0x600342f8u - ac * 76u), prev, nz, fl,
+        *(volatile u32 *)(void *)0x60033c3cu, b1 - b0);
+}
+
 extern u32 __real_ic_tx_pkt(u32);
 volatile u32 g_s3_txret = 0u;      /* §715: ppTxPkt 返回值（非 0 = TX 被拒） */
 volatile u32 s3_lmac_tx_n = 0u;    /* §2469: lmacTxFrame 被调用次数（蹦床统计） */
@@ -15116,6 +15339,9 @@ int __wrap_ic_tx_pkt(u32 a)
     g_s3_byte_post[0] = *(volatile u32 *)(void *)0x60033d50u;
     g_s3_byte_post[1] = *(volatile u32 *)(void *)0x60033d54u;
     g_s3_txret = (u32)r;
+    /* §3400 [t1]/[t2]：PPDU 提交时刻的帧头、AC、队列头尾、TXQ/PLCP。 */
+    { extern void s3_tx_frame_dump(u32 eb, int rv);
+      s3_tx_frame_dump(a, r); }
 
     /* §2469 ★★★★★ **用蹦床精确统计 lmacTxFrame 是否被调用。**
      *
