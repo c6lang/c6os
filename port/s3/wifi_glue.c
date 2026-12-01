@@ -3861,6 +3861,12 @@ volatile u32 g_rxblk_cnt;   /* §2772 独立计数：diag[39] 被 8 处复用，
  * 定时器事件从 PWR 取（a5=0x1e → wdev_process_tbtt；a6=0x1e0 → tsf_timer）。
  * 扫描 dwells 靠这些定时器推进；如果 PWR 一直为 0，就是"定时器没跑"。 */
 volatile u32 g_s3_pwr_or = 0u;
+/* §3912 ★★★★★ **MAC 事件位 OR 累积必须独占一个槽。**
+ * 原来它写在 `g_s3_diag[11]` 上：ISR 每进来一次就 `|= 0x010040xx`，
+ * 而扫描同时把当前信道写进同一个槽 ⇒ 真板 `[apf] ch=` / `tch=` 打出
+ * 16793633/16793638 这类值（0x01004026）。信道现在只信 `s_cs_apn[30:24]`
+ * （命中时快照到 `g_s3_ap_ch`），事件位留在这里仅供 `[swp] ev=` 诊断。 */
+volatile u32 g_s3_macev_or = 0u;
 #ifdef S3_NOOP_DATA_RX
 /* §868: 数据帧 RX-success 的空处理（丢弃数据帧，避免 ROM TRAP）。 */
 __attribute__((section(".flash.text")))
@@ -3873,8 +3879,10 @@ void s3_wifi_isr_dispatch(void)
     g_s3_diag[8]++;   /* §699: BSS 计数器：WiFi ISR 实际触发次数（RTC 区被踩坏，不可用） */
     /* §709: 在 wDev_ProcessFiq 清掉事件之前抓取 MAC/PWR 事件寄存器，
      * 判断中断到底是 RX_DONE(真收到帧) 还是只有 TX/TBTT 之类的伪事件。
-     * §711: 改为 OR 累积，看清整个扫描期间出现过的所有事件位。 */
-    g_s3_diag[11] |= *(volatile u32 *)0x60033c3cu;
+     * §711: 改为 OR 累积，看清整个扫描期间出现过的所有事件位。
+     * §3912: 累积到专用 `g_s3_macev_or`，**不再动 `g_s3_diag[11]`**
+     *        （那里是当前信道，两个写者共用会被 OR 成 0x010040xx）。 */
+    g_s3_macev_or |= *(volatile u32 *)0x60033c3cu;
     g_s3_pwr_or |= *(volatile u32 *)0x60035118u;
     if (fn != 0) { fn(s_wifi_isr_arg[0]); }
 }
@@ -9375,16 +9383,21 @@ __attribute__((section(".bss")))
 static u32 s_cs_apn = 0u;          /* [23:0]  已记录的 AP 个数（<= 6）
                                     * [30:24] 当前 sweep 信道（§3910）
                                     * [31]    = 本轮 sweep 正在进行（§3910）
-                                    * 信道不放 g_s3_diag[11]：ISR（0x3f…) 里有
-                                    * `g_s3_diag[11] |= 0x60033c3c`，槽位是共享的，
-                                    * 真板把它 OR 成 0x010040xx —— 原来的 `[apf] ch=`
-                                    * 和 `tch=` 打出 16793633 就是这么来的。 */
+                                    * §3912 信道**只走这里**（命中时快照到
+                                    * `g_s3_ap_ch`）；ISR 的事件位 OR 已挪到
+                                    * 专用 `g_s3_macev_or`，`g_s3_diag[11]`
+                                    * 现在只由扫描/连接路径写当前信道。 */
 __attribute__((section(".bss")))
 static u32 s_cs_h[8];              /* [0..5] BSSID 哈希去重表（0 = 空槽）
                                     * [6] = 原始 RX beacon 数（§3910）
                                     * [7] = 原始 RX probe-resp 数（§3910）
                                     * 复用这张表是为了**不新增 .bss**
-                                    * （DRAM 已零余量）。 */
+                                    * （DRAM 余量：~2.1KB）。 */
+__attribute__((section(".bss")))
+static u32 s_cs_l[16];             /* §3912 端口 RX 走链的逐 AP 去重表：
+                                    * 与库分发（`[apf]` 的 6 格上限）**无关**，
+                                    * 所以目标没命中时这里给出完整 AP 列表。
+                                    * 64 字节 .bss（余量 ~2.1KB）。 */
 
 __attribute__((section(".flash.rodata"), used))
 static const char s3_csf[] =
@@ -9392,11 +9405,40 @@ static const char s3_csf[] =
 __attribute__((section(".flash.rodata"), used))
 static const char s3_csg[] = "[cs] done n=%u tch=%u raw=%u/%u\n";
 __attribute__((section(".flash.rodata"), used))
-static const char s3_tgf[] =
-    "[tgt] ch=%u off=%u b0=%08x b1=%04x\n";
+static const char s3_csh[] =
+    "[cs] HIT ch=%u m=%u b0=%08x b1=%04x rssi=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_csa[] =
+    "[csa] ch=%u rssi=%d ssid=%s b0=%08x b1=%04x n=%u\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_apf[] =
     "[apf] ch=%u rssi=%d r0=%d ssid=%s b0=%08x b1=%04x\n";
+
+/* §3912 目标 AP 判据常量（flash，不占 DRAM）。
+ * 判据 = BSSID dc:d8:7c:5a:7a:46 **或** SSID "weforpay.com"（12 字节）。 */
+__attribute__((section(".flash.rodata"), used))
+static const u8 s3_cs_bssid[6] =
+    { 0xdcu, 0xd8u, 0x7cu, 0x5au, 0x7au, 0x46u };
+__attribute__((section(".flash.rodata"), used))
+static const u8 s3_cs_ssid[12] =
+    { 'w', 'e', 'f', 'o', 'r', 'p', 'a', 'y', '.', 'c', 'o', 'm' };
+
+/* 在 p[0..n) 里找 pat[0..pl)。**不依赖帧首对齐**：真板见过同一缓冲里
+ * BSSID 解析差一字节的帧（`[apf] b0=9af1179a`，而缓冲里是 98:17:f1:ba），
+ * 只按 +16/+36 固定偏移读会漏掉目标 —— 目标判定必须再做一遍字节搜索。 */
+__attribute__((section(".flash.text"), noinline))
+static int s3_cs_has(const volatile u8 *p, u32 n, const u8 *pat, u32 pl)
+{
+    u32 i, j;
+
+    if (pl == 0u || n < pl) { return 0; }
+    for (i = 0u; i + pl <= n; i++) {
+        j = 0u;
+        while (j < pl && p[i + j] == pat[j]) { j++; }
+        if (j == pl) { return 1; }
+    }
+    return 0;
+}
 
 /* 收到一条 beacon(0x80)/probe-resp(0x50) 时调用：去重后打印，并识别目标 AP。 */
 __attribute__((section(".flash.text"), noinline))
@@ -9431,13 +9473,25 @@ void s3_ap_note(u32 fr, u32 ch, int rssi, int r0)
               | ((u32)(u8)sb[2] << 16) | ((u32)(u8)sb[3] << 24);
         if (w == 0x6F666577u) { hit = 1u; }
     }
-    /* §3910 信道改用 sweep 内部值（g_s3_diag[11] 会被 ISR OR 成 0x010040xx）。
-     * 目标命中**无条件**打一行：去重表只有 6 格，目标可能是第 7 个 AP。 */
+    /* §3912 **命中判定再加一条字节搜索兜底**：库交给这里的帧首指针偶尔
+     * 与真实 802.11 头差一字节（[apf] b0 与缓冲内容对不上），固定偏移
+     * 读 +16/+36 会漏掉目标。beacon/probe-resp 的前 256 字节足够覆盖
+     * SSID + 地址。BSSID 与 SSID 任一命中即算命中。 */
+    if (hit == 0u
+        && s3_cs_has(f, 256u, s3_cs_ssid, 12u) != 0) { hit = 2u; }
+    if (hit == 0u
+        && s3_cs_has(f, 256u, s3_cs_bssid, 6u) != 0) { hit = 1u; }
+    /* §3910/§3912 信道改用 sweep 内部值（`g_s3_diag[11]` 不再被 ISR OR）。
+     * 目标命中**无条件**打一行：去重表只有 6 格，目标可能是第 7 个 AP。
+     * 同一信道只打一次（避免关联后每 100ms 一条 beacon 刷屏），
+     * 但命中判定与 `g_s3_ap_ch` 记录本身**没有任何计数/去重上限**。 */
     ach = ch;
     if ((s_cs_apn & 0x80000000u) != 0u) { ach = (s_cs_apn >> 24) & 0x7Fu; }
     if (hit != 0u) {
-        g_s3_ap_ch = ach;                    /* 目标 AP 的实测信道 */
-        s3_ets_printf(s3_tgf, ach, 0u, b0, b1);
+        if (g_s3_ap_ch != ach) {
+            g_s3_ap_ch = ach;                /* 目标 AP 的实测信道 */
+            s3_ets_printf(s3_csh, ach, hit, b0, b1, rssi);
+        }
     }
     h = b0 ^ (b1 * 0x9E3779B1u);
     if (h == 0u) { h = 1u; }
@@ -9469,7 +9523,8 @@ __attribute__((section(".flash.text"), noinline))
 static void s3_cs_frame(u32 b, u32 off, u32 len)
 {
     volatile u8 *p = (volatile u8 *)(void *)b;
-    u32 fc, st, b0, b1;
+    u32 fc, st, b0, b1, ach, n, i, h, sl = 0u, m = 0u, cnt = 0u;
+    char sb[20];
 
     if ((s_cs_apn & 0x80000000u) == 0u) { return; }   /* 只在 sweep 窗口 */
     if (off + 24u > len) { return; }
@@ -9482,11 +9537,53 @@ static void s3_cs_frame(u32 b, u32 off, u32 len)
     b0 = (u32)p[off + 16u] | ((u32)p[off + 17u] << 8)
        | ((u32)p[off + 18u] << 16) | ((u32)p[off + 19u] << 24);
     b1 = (u32)p[off + 20u] | ((u32)p[off + 21u] << 8);
-    if (b0 == 0x5A7CD8DCu && b1 == 0x467Au) {
+    /* §3912 ★★★★★ **目标判定（无条件，不受 6-AP 去重上限影响）。**
+     *
+     * 本函数在**端口自己的 RX 走链**上、库分发之前执行，因此不依赖
+     * 库的 rx policy，也不进入 `s3_ap_note` 的 6 格去重表。判据三选一：
+     *   m=1 BSSID 固定偏移命中 / 字节搜索命中；
+     *   m=2 SSID "weforpay.com" 字节搜索命中（BSSID 变了也能找到）。
+     * 字节搜索是必要的：真板见过同一缓冲里帧首/地址解析差一字节的帧，
+     * 只按 +16 读 BSSID 会漏掉目标（`[apf] b0=9af1179a` 那次）。 */
+    ach = (s_cs_apn >> 24) & 0x7Fu;
+    n = (len > off) ? (len - off) : 0u;
+    if (n > 256u) { n = 256u; }
+    if (b0 == 0x5A7CD8DCu && b1 == 0x467Au) { m = 1u; }
+    else if (s3_cs_has(p + off, n, s3_cs_bssid, 6u) != 0) { m = 1u; }
+    else if (s3_cs_has(p + off, n, s3_cs_ssid, 12u) != 0) { m = 2u; }
+    if (m != 0u) {
         extern int s3_ets_printf(const char *, ...);
-        u32 ach = (s_cs_apn >> 24) & 0x7Fu;
-        g_s3_ap_ch = ach;
-        s3_ets_printf(s3_tgf, ach, off, b0, b1);
+        extern int phy_get_rssi(void);
+        g_s3_ap_ch = ach;                            /* 目标 AP 的实测信道 */
+        s3_ets_printf(s3_csh, ach, m, b0, b1, phy_get_rssi());
+    }
+    /* §3912 **完整 AP 列表（bcn/prb 明细的逐 AP 版本）。**
+     * 与 `[apf]` 的区别：这里只看"端口 RX 走链有没有收到"，不看库有没有
+     * 分发，也没有 6 格上限 ⇒ 目标没命中时，这份 `[csa]` 列表就是
+     * "空口上到底有哪些 AP"的直接证据。 */
+    if (off + 38u <= len && p[off + 36u] == 0u) {
+        sl = (u32)p[off + 37u];
+        if (sl > 16u) { sl = 16u; }
+        for (i = 0u; i < sl; i++) { sb[i] = (char)p[off + 38u + i]; }
+        sb[sl] = 0;
+    } else {
+        sb[0] = 0;
+    }
+    h = b0 ^ (b1 * 0x9E3779B1u);
+    if (h == 0u) { h = 1u; }
+    for (i = 0u; i < 16u; i++) {
+        if (s_cs_l[i] == h) { return; }              /* 这个 AP 已列出 */
+    }
+    for (i = 0u; i < 16u; i++) {
+        if (s_cs_l[i] == 0u) { s_cs_l[i] = h; break; }
+    }
+    for (i = 0u; i < 16u; i++) {
+        if (s_cs_l[i] != 0u) { cnt = cnt + 1u; }
+    }
+    {
+        extern int s3_ets_printf(const char *, ...);
+        extern int phy_get_rssi(void);
+        s3_ets_printf(s3_csa, ach, phy_get_rssi(), sb, b0, b1, cnt);
     }
 }
 
@@ -9501,13 +9598,21 @@ void s3_chan_sweep(void)
     extern int phy_get_rssi(void);
     extern volatile u32 g_s3_mgm[8];
     extern volatile u32 g_s3_diag[40];
-    u32 ch, k;
+    u32 ch, k, pass;
 
     g_s3_ap_ch = 0u;
     s_cs_apn = 0x80000000u;         /* bit31 = sweep 窗口打开（s3_cs_frame 用） */
-    /* 信道写进 s_cs_apn[30:24]：g_s3_diag[11] 会被 ISR OR 成 0x010040xx。 */
+    /* 信道写进 s_cs_apn[30:24]；`g_s3_diag[11]` 只做当前信道镜像
+     * （ISR 的事件位 OR 已挪到 g_s3_macev_or，不再污染它）。 */
     for (k = 0u; k < 8u; k++) { s_cs_h[k] = 0u; }
-    for (ch = 1u; ch <= 13u; ch++) {
+    for (k = 0u; k < 16u; k++) { s_cs_l[k] = 0u; }
+    /* §3912 **两轮扫描。** 第一轮每信道 300ms（约 3 个 beacon 周期），
+     * 若 13 个信道都没有目标命中，第二轮 200ms 再扫一遍：AP 的 beacon
+     * 有随机退避/省电调度，单轮 160ms 会漏（真板 ch6 只收到 2 个信标）。
+     * 命中后不再重复扫。 */
+    for (pass = 0u; pass < 2u; pass++) {
+        if (pass != 0u && g_s3_ap_ch != 0u) { break; }
+        for (ch = 1u; ch <= 13u; ch++) {
         u32 b0 = g_s3_mgm[1];       /* 库分发的信标数 */
         u32 p0 = g_s3_mgm[2];       /* 库分发的探测响应数 */
         u32 r0 = s_cs_h[6];         /* 端口 RX 走链数的信标数（policy 无关） */
@@ -9515,7 +9620,7 @@ void s3_chan_sweep(void)
         u32 t0, tp;
         /* 正确调谐：频率(MHz)，并等 RF PLL 标定结束 */
         phy_set_freq(2407u + 5u * ch, 0);
-        g_s3_diag[11] = ch;         /* 仅诊断（会被 ISR 污染，不要用它判信道） */
+        g_s3_diag[11] = ch;         /* 当前信道镜像（ISR 不再写 [11]） */
         s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (ch << 24u);
         {
             u32 chmp = *(volatile u32 *)0x3fcef850u;
@@ -9528,7 +9633,7 @@ void s3_chan_sweep(void)
         tp = t0;
         for (;;) {
             u32 t = s3_w2c_ccount_now();
-            if ((t - t0) >= (240000u * 160u)) { break; }   /* 160ms 驻留 */
+            if ((t - t0) >= (240000u * (pass == 0u ? 300u : 200u))) { break; }
             if ((t - tp) >= (240000u * 2u)) {              /* 每 2ms 泵一次 */
                 tp = t;
                 s3_wifi_isr_poll();
@@ -9538,6 +9643,7 @@ void s3_chan_sweep(void)
         s3_pp_timer_drain();
         s3_ets_printf(s3_csf, ch, s_cs_h[6] - r0, s_cs_h[7] - q0,
                       phy_get_rssi(), g_s3_mgm[1] - b0, g_s3_mgm[2] - p0);
+        }
     }
     s3_ets_printf(s3_csg, s_cs_apn & 0x00FFFFFFu, g_s3_ap_ch,
                   s_cs_h[6], s_cs_h[7]);
@@ -12232,7 +12338,7 @@ void s3_timer_sweep(void)
                       (u32)g_s3_diag[32], (u32)c[0], (u32)c[6],
                       (u32)g_s3_diag[0], (u32)g_s3_diag[7], (u32)g_s3_diag[33],
                       (u32)g_s3_diag[10], (u32)g_s3_diag[8],
-                      (u32)g_s3_diag[11],
+                      (u32)g_s3_macev_or,
                       (u32)((u32)__builtin_frame_address(0) > 0u ?
                             *(volatile u32 *)((u8 *)__builtin_frame_address(0) - 12u) : 0u),
                       (u32)g_s3_diag[39]);
