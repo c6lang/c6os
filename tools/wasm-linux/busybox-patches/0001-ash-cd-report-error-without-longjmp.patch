@@ -1,0 +1,31 @@
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -10593,8 +10593,26 @@
+ 	goto docd;
+ 
+  err:
+-	ash_msg_and_raise_perror("can't cd to %s", dest);
+-	/* NOTREACHED */
++	/*
++	 * [wasm32-linux] Report the failure instead of raising.
++	 *
++	 * raise_exception() longjmp()s, and the only wasm32 setjmp/longjmp this
++	 * ABI has is LLVM's Wasm SjLj lowering (__wasm_longjmp uses
++	 * __builtin_wasm_throw).  The image's /bin/busybox is sh-async.wasm,
++	 * which goes through binaryen's --asyncify pass; that pass rejects
++	 * exception-handling instructions, so the shell cannot be built with
++	 * SjLj and a longjmp would trap `unreachable` and kill the shell.
++	 *
++	 * Returning the builtin failure is what dash's evalbltin catch produces
++	 * for the same error: the real errno is reported, cd fails with status 2
++	 * and the shell keeps running.  chdir() was really attempted and really
++	 * failed; nothing here pretends it succeeded.
++	 */
++	{
++		int saved_errno = errno;
++		ash_msg("can't cd to %s: %s", dest, strerror(saved_errno));
++	}
++	return 2;
+  out:
+ 	if (flags & CD_PRINT)
+ 		out1fmt("%s\n", curdir);

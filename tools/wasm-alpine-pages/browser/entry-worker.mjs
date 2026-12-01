@@ -33,6 +33,29 @@ import { runWasm } from '../../wasm-linux/linux-host.mjs';
 
 const startedAt = Date.now();
 
+/*
+ * Guest environment shared by the stage report and runWasm().  TERM selects
+ * BusyBox ls's colored path and LS_COLORS must be non-empty/non-"none" or
+ * FEATURE_LS_COLOR_IS_DEFAULT stays off (the kernel tty check still applies).
+ * ENV is read by interactive ash: /etc/profile keeps the caller's PS1 and
+ * exposes the /usr/bin/curl script as a function for hosts that cannot exec
+ * a shebang script (the script itself still execs the real /bin/wget).
+ */
+const GUEST_LS_COLORS =
+	'rs=0:di=01;34:ln=01;36:mh=00:pi=40;33:so=01;35:do=01;35:' +
+	'bd=40;33;01:cd=40;33;01:or=40;31;01:mi=00:su=37;41:sg=30;43:' +
+	'ca=30;41:tw=30;42:ow=34;42:st=37;44:ex=01;32';
+const GUEST_ENV = {
+	PATH: '/bin:/usr/bin',
+	HOME: '/home/user',
+	TERM: 'xterm-256color',
+	LS_COLORS: GUEST_LS_COLORS,
+	ENV: '/etc/profile',
+	// Guest-owned, cwd-aware prompt: ASH_EXPAND_PRMT re-expands ${PWD}
+	// each time ash prints PS1.  Never hardcode "/ # ".
+	PS1: '${PWD} # ',
+};
+
 const WORKER_ENV = {
 	scope: (() => {
 		try {
@@ -345,14 +368,7 @@ async function main() {
 			root: '/',
 			cwd: '/home/user',
 			argv: ['/bin/sh'],
-			env: {
-				PATH: '/bin:/usr/bin',
-				HOME: '/home/user',
-				TERM: 'xterm-256color',
-				// Guest-owned, cwd-aware prompt: ASH_EXPAND_PRMT re-expands
-				// ${PWD} each time ash prints PS1.  Never hardcode "/ # ".
-				PS1: '${PWD} # ',
-			},
+			env: GUEST_ENV,
 			hostExec: { enabled: false },
 			net: bridge.ready,
 		},
@@ -365,12 +381,7 @@ async function main() {
 			root: '/',
 			cwd: '/home/user',
 			argv: ['/bin/sh'],
-			env: {
-				PATH: '/bin:/usr/bin',
-				HOME: '/home/user',
-				TERM: 'xterm-256color',
-				PS1: '${PWD} # ',
-			},
+			env: GUEST_ENV,
 			// V1-V3 host process spawn is deliberately OFF: every applet must
 			// be the guest wasm module executed by the in-Worker host.
 			hostExec: { enabled: false },

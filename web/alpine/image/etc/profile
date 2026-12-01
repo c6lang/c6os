@@ -1,4 +1,23 @@
 PATH=/bin:/usr/bin
 export PATH
-PS1='\w \$ '
+# Keep an inherited TERM; default to a color-capable one.  BusyBox ls with
+# FEATURE_LS_COLOR_IS_DEFAULT checks TERM and the guest tty (isatty) before
+# emitting real ANSI SGR sequences.
+TERM=${TERM:-xterm-256color}
+export TERM
+# BusyBox ls only checks that LS_COLORS is set and not "none"; an empty
+# value disables the default-color path.  This is a real dircolors string,
+# not decorative page text.
+LS_COLORS='rs=0:di=01;34:ln=01;36:mh=00:pi=40;33:so=01;35:do=01;35:bd=40;33;01:cd=40;33;01:or=40;31;01:mi=00:su=37;41:sg=30;43:ca=30;41:tw=30;42:ow=34;42:st=37;44:ex=01;32'
+export LS_COLORS
+# Keep a caller-provided PS1 (the Worker sets '${PWD} # '); never add ANSI
+# escape codes, the existing prompt assertions expect "/home/user #".
+PS1=${PS1:-'${PWD} # '}
 export PS1
+# Interactive ash reads $ENV.  /usr/bin/curl is a real /bin/sh script, but a
+# host that only executes wasm images cannot exec a shebang script; expose
+# the same script as an ash function so typing `curl ...` still runs the
+# real front end (and the real /bin/wget).  No output is fabricated here.
+curl() {
+	/bin/sh /usr/bin/curl "$@"
+}

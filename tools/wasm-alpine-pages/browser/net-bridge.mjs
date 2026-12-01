@@ -17,7 +17,7 @@
 /* Keep these in sync with net-worker.js. */
 export const NET_CMD = Object.freeze({
   SOCKET: 1, CONNECT: 2, SEND: 3, RECV: 4, SENDTO: 5, RECVFROM: 6,
-  CLOSE: 7, GETSOCKOPT: 8, POLL: 9, STATS: 10,
+  CLOSE: 7, GETSOCKOPT: 8, POLL: 9, STATS: 10, ICMP: 11,
 });
 
 export const NET_LAYOUT = Object.freeze({
@@ -30,10 +30,51 @@ export const NET_LAYOUT = Object.freeze({
 
 export const NET_SAB_SIZE = NET_LAYOUT.REQ_OFF + NET_LAYOUT.REQ_CAP + NET_LAYOUT.RES_CAP;
 
-const E = Object.freeze({ ETIMEDOUT: -110, EIO: -5 });
+const E = Object.freeze({ ETIMEDOUT: -110, EIO: -5, EOPNOTSUPP: -95 });
 
 /* One RPC round trip must never park the guest forever. */
 const RPC_GRACE_MS = 15000;
+
+/*
+ * base64 is the wire form for the (tiny) ICMP reply packet: the SAB result
+ * area is a byte blob and the worker already speaks JSON for this command.
+ */
+function base64Of(bytes) {
+	let text = '';
+	for (let i = 0; i < bytes.length; i += 0x8000) {
+		text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+	}
+	return btoa(text);
+}
+
+function base64Bytes(value) {
+	if (typeof value !== 'string' || !value) return new Uint8Array(0);
+	const raw = atob(value);
+	const out = new Uint8Array(raw.length);
+	for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+	return out;
+}
+
+/*
+ * Strip an IPv4 header if the caller handed us a whole packet (a raw ICMP
+ * socket read may or may not include it); the ICMP message starts after the
+ * IHL word when version==4 and protocol==1.
+ */
+function icmpMessageOf(bytes) {
+	if (bytes.length >= 20 && (bytes[0] >> 4) === 4 && bytes[9] === 1) {
+		const ihl = (bytes[0] & 0x0f) * 4;
+		if (ihl >= 20 && ihl <= bytes.length) return bytes.subarray(ihl);
+	}
+	return bytes;
+}
+
+/** ICMP header id/seq of an echo request, or 0/0 for anything else. */
+function icmpEchoFields(icmp) {
+	if (icmp.length >= 8 && icmp[0] === 8) {
+		return { id: (icmp[4] << 8) | icmp[5], seq: (icmp[6] << 8) | icmp[7] };
+	}
+	return { id: 0, seq: 0 };
+}
 
 /**
  * Create the bridge and start its worker.
@@ -251,6 +292,77 @@ export async function createNetBridge(options = {}) {
 		poll(fd, events, timeoutMs) {
 			const timeout = Math.max(0, Math.min(Number(timeoutMs) | 0, 30000));
 			return rpc(NET_CMD.POLL, [fd, events, timeout], null, timeout + 5000).ret;
+		},
+		/*
+		 * ICMP echo for a guest AF_INET/SOCK_RAW/IPPROTO_ICMP socket.
+		 *
+		 * `packet` is the ICMP message the guest asked to send: an echo request
+		 * (8-byte ICMP header + payload) or a whole IPv4 packet with
+		 * IPPROTO_ICMP.  Returns the *synthetic* echo reply the guest reads:
+		 *
+		 *   { rttMs: number, ttl: number, src: string,
+		 *     packet: Uint8Array, ipPacket: Uint8Array|null }
+		 *
+		 * `rttMs`/`ttl` are measured by the relay host's real `ping`; `packet`
+		 * is the ICMP echo reply message (type 0, code 0, checksum, id, seq,
+		 * payload) and `ipPacket` is the same reply behind a synthetic IPv4
+		 * header for SOCK_RAW readers that expect one.  PROTOCOL.md states
+		 * plainly that the packet is synthetic — only the numbers are real.
+		 *
+		 * If the relay has no usable /icmp endpoint this throws with
+		 * `syserrno === -EOPNOTSUPP` (linux-host maps it straight to the
+		 * guest's errno); it never invents an echo reply and never falls back
+		 * to TCP.
+		 */
+		icmpEcho(host, packet, timeoutMs) {
+			const request = toBytes(packet);
+			const icmp = icmpMessageOf(request);
+			const fields = icmpEchoFields(icmp);
+			// An echo request with no data area is 8 bytes: the payload is empty,
+			// not the header itself.
+			const isEcho = icmp.length >= 8 && icmp[0] === 8;
+			const payload = isEcho ? icmp.subarray(8) : icmp;
+			const timeout = Math.max(200, Math.min(Number(timeoutMs) | 0 || 2000, 30000));
+			const requestBytes = new TextEncoder().encode(JSON.stringify({
+				host: String(host || ''),
+				id: fields.id,
+				seq: fields.seq,
+				timeoutMs: timeout,
+				payload: base64Of(payload),
+			}));
+			const out = rpc(NET_CMD.ICMP, [], requestBytes, timeout + 5000);
+			let detail = null;
+			if (out.buf.length) {
+				try {
+					detail = JSON.parse(new TextDecoder('utf-8').decode(out.buf));
+				} catch {
+					detail = null;
+				}
+			}
+			if (out.ret !== 0) {
+				const error = new Error(
+					(detail && detail.error) || `ICMP echo failed (errno ${out.ret})`
+				);
+				// linux-host reads `syserrno` first and returns it unchanged as
+				// the guest's negative errno; `errno` keeps other callers happy.
+				error.syserrno = out.ret;
+				error.errno = out.ret;
+				if (detail && detail.code) error.relayCode = String(detail.code);
+				throw error;
+			}
+			if (!detail || detail.ok !== true) {
+				const error = new Error('ICMP relay returned no reply');
+				error.syserrno = E.EOPNOTSUPP;
+				error.errno = E.EOPNOTSUPP;
+				throw error;
+			}
+			return {
+				rttMs: Number(detail.rttMs),
+				ttl: Number(detail.ttl),
+				src: String(detail.src || ''),
+				packet: base64Bytes(detail.packet),
+				ipPacket: detail.ipPacket ? base64Bytes(detail.ipPacket) : null,
+			};
 		},
 	};
 

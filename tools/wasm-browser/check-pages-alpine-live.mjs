@@ -11,8 +11,9 @@
  * server), this script talks to the deployed site and proves:
  *
  *   1. the live document is the Alpine TTY page: its <title> contains
- *      "Alpine", it loads alpine-page.js (not the legacy tui.js), and the
- *      published image.json + image/bin/busybox + image/usr/bin/apk +
+ *      "Alpine", it loads alpine-page.js (not the legacy tui.js), it has a
+ *      visible ./agent.html "uya-agent TUI" link, and the published image.json
+ *      + image/bin/busybox + image/usr/bin/apk + image/usr/bin/curl +
  *      repo/wasm wasm package match their sha256;
  *   2. a fresh headless Chromium with the network cache disabled reaches the
  *      page, coi-serviceworker.js registers itself, the page reloads and the
@@ -26,11 +27,13 @@
  *      the page's terminal screen (screenText()/localEchoText()) while the
  *      guest transcript (termText()) still carries an independent, exact
  *      ALPINE-WASM-OK output line and never the echoed command line;
- *   5. `help` is page-local UI: screenText() shows "[help]", the real 46
- *      BusyBox applets (including the built-in wget), /usr/bin/apk, /repo/wasm
- *      and the "official x86_64 packages are not usable" note, while termText()
- *      contains no "[help]" at all; `ls /bin` still returns busybox from the
- *      real guest;
+ *   5. `help` is page-local UI: screenText() shows "[help]", the real 48
+ *      BusyBox applets (including the built-in wget/ifconfig/ping), the
+ *      /usr/bin/curl wget-compatible subset, /usr/bin/apk, /repo/wasm, Tab
+ *      completion, colored ls and the "official x86_64 packages are not
+ *      usable" note, while termText() contains no "[help]" at all; `ls /bin`
+ *      still returns busybox from the real guest; `ifconfig lo` reports the
+ *      guest 127.0.0.1 loopback only;
  *   6. `ls /` lists the image roots, the initial prompt is `/home/user #`,
  *      `cd /home` then `pwd` prints `/home` with prompt `/home #` and no
  *      can't-cd/RuntimeError/trap line, and `ls /home` still works;
@@ -48,7 +51,10 @@
  *      `wget -T 30 -q -O - https://example.com/`, the guest transcript gets
  *      the real "Example Domain" body, the shell prompt returns, and the
  *      transcript has no bad-address / can't-connect / connection-refused
- *      line for that command.
+ *      line for that command; `curl -sS https://example.com/` (the generated
+ *      wget-compatible front end) fetches the same real body; `ping -c 1
+ *      127.0.0.1` either prints a real RTT and prompt, or is reported as a
+ *      SKIP with the relay /icmp-unavailable reason (never a fake RTT).
  *
  * Every assertion comes from the live deployment or the real guest's output;
  * there is no static fallback text.  The first visit can take a moment to
@@ -86,8 +92,8 @@ const BANNER_RE = /BusyBox v\d+\.\d+\.\d+/;
 const PROMPT_RE = /^(?:\/|~)[^\n]* #\s*$/m;
 const INITIAL_PROMPT = '/home/user #';
 const CDP_COMMAND_TIMEOUT_MS = 30000;
-const EXPECTED_APPLET_COUNT = 46;
-const EXPECTED_ASSET_VERSION = '11';
+const EXPECTED_APPLET_COUNT = 48;
+const EXPECTED_ASSET_VERSION = '12';
 const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
 const APK_ADD_COMMAND =
   'apk add --root / --allow-untrusted --repository /repo/wasm hello';
@@ -108,8 +114,14 @@ const EXPECTED_PUBLIC_RELAY = String(
 ).trim().replace(/\/+$/, '');
 const EXTERNAL_WGET_COMMAND =
   'wget -T 30 -q -O - https://example.com/';
+const EXTERNAL_CURL_COMMAND =
+  'curl -sS https://example.com/';
+const PING_COMMAND = 'ping -c 1 127.0.0.1';
 const EXAMPLE_DOMAIN_MARKER = 'Example Domain';
 const WGET_FAILURE_RE = /\bbad address\b|can't connect|connection refused/i;
+const ICMP_UNAVAILABLE_RE =
+  /ICMP|icmp|not available|unavailable|not supported|not permitted|operation not permitted|permission denied|unreachable|network is down|no route|no reply|0 (?:packets? )?received|packet loss|timed? ?out|can't|error/i;
+const IF_CONFIG_LO_RE = /127\.0\.0\.1/;
 /* config.js must never carry API keys/tokens, whatever the field name. */
 const SECRET_CONFIG_KEY_RE =
   /^(?:api[-_]?key|key|token|access[-_]?token|secret|client[-_]?secret|password|passwd|authorization)$/i;
@@ -163,8 +175,30 @@ function truncate(text, max) {
     : value;
 }
 
+/*
+ * The guest really colors its output (TERM=xterm-256color, LS_COLORS set and
+ * stdout is a tty), so the raw transcript carries sequences such as
+ * "\x1b[1;32mbusybox\x1b[m".  Line-level comparisons are written against the
+ * visible text, and a `\b` word boundary cannot match between the "m" that
+ * terminates an SGR sequence and the entry's first letter: `/\bbusybox\b/`
+ * fails on "\x1b[1;32mbusybox\x1b[m" even though the terminal shows busybox.
+ * Strip CSI/OSC/Fe escapes for matching only.  The transcript itself is never
+ * rewritten: raw-bytes assertions (the "[help]" transcript check) still read
+ * `probe.text` straight out of the page.
+ */
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const ANSI_FE_RE = /\x1b[@-Z\\-_]/g;
+
+function stripAnsi(text) {
+  return String(text == null ? '' : text)
+    .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_FE_RE, '');
+}
+
 function linesOf(text) {
-  return String(text || '')
+  return stripAnsi(text)
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .split('\n')
@@ -307,8 +341,14 @@ async function checkLiveDeployment() {
   if (!/coi-serviceworker\.js/i.test(html)) {
     throw new Error('live page does not load coi-serviceworker.js');
   }
+  if (!/(?:href)\s*=\s*["'](?:\.\/)?agent\.html(?:[?#][^"']*)?["']/i.test(html)) {
+    throw new Error('live page has no visible ./agent.html link (uya-agent TUI)');
+  }
+  if (!/uya-agent\s+TUI/i.test(html)) {
+    throw new Error('live page does not label the agent.html link "uya-agent TUI"');
+  }
   log('live document: HTTP ' + page.status + ', ' + page.body.length +
-    ' bytes, <title>=' + JSON.stringify(title));
+    ' bytes, <title>=' + JSON.stringify(title) + ', agent.html link present');
 
   /*
    * Check the page script version before asserting apk/repo entries.  GitHub
@@ -459,6 +499,27 @@ async function checkLiveDeployment() {
   log('live apk: ' + apkBytes + ' bytes sha256 ' + apkSha256 +
     ' (' + apkMeta.version + ')');
 
+  /* The generated /usr/bin/curl shell front end is a real image file too. */
+  const curlEntry = manifest.entries.find((entry) =>
+    entry && entry.kind === 'file' && entry.path === '/usr/bin/curl');
+  if (!curlEntry) {
+    throw new Error('live image.json has no /usr/bin/curl entry');
+  }
+  const curlRes = await fetchLive(
+    new URL('image/usr/bin/curl', PAGES_URL).href, 'image/usr/bin/curl');
+  if (curlRes.body.length !== Number(curlEntry.bytes)) {
+    throw new Error('live image/usr/bin/curl is ' + curlRes.body.length +
+      ' bytes, image.json says ' + curlEntry.bytes);
+  }
+  if (curlEntry.sha256 &&
+      sha256(curlRes.body) !== String(curlEntry.sha256).toLowerCase()) {
+    throw new Error('live image/usr/bin/curl sha256 does not match image.json');
+  }
+  if (!/^#!\/bin\/sh/.test(curlRes.body.toString('utf8'))) {
+    throw new Error('live image/usr/bin/curl is not the generated sh front end');
+  }
+  log('live curl: ' + curlRes.body.length + ' bytes (wget-compatible sh front end)');
+
   const repoIndexEntry = manifest.entries.find((entry) =>
     entry && entry.kind === 'file' &&
     entry.path === '/repo/wasm/wasm32/APKINDEX.tar.gz');
@@ -495,6 +556,18 @@ async function checkLiveDeployment() {
       !/Official Alpine x86_64 packages are NOT usable/.test(pageJs)) {
     throw new Error('live help does not describe the wasm apk repo and x86 limits');
   }
+  for (const [needle, label] of [
+    ['ifconfig', 'ifconfig'],
+    ['ping', 'ping'],
+    ['curl', 'curl'],
+    ['Tab', 'Tab completion'],
+    ['LS_COLORS', 'colored ls'],
+    ['agent.html', 'uya-agent link'],
+  ]) {
+    if (!pageJs.includes(needle)) {
+      throw new Error('live help does not mention ' + label);
+    }
+  }
 
   const bundleRes = await fetchLive(
     new URL('alpine-worker.bundle.js', PAGES_URL).href,
@@ -510,21 +583,20 @@ async function checkLiveDeployment() {
   log('live worker bundle: HTTP ' + bundleRes.status + ', ' + bundleBytes +
     ' bytes, ' + bundleRes.contentType);
 
-  // The legacy TUI page is not part of the Alpine TTY acceptance; report it
-  // when present but do not fail an otherwise healthy Alpine deployment.
-  let agentBytes = null;
-  try {
-    const agentRes = await fetchLive(new URL('agent.html', PAGES_URL).href, 'agent.html');
-    if (!/text\/html/i.test(agentRes.contentType)) {
-      throw new Error('content-type is ' + JSON.stringify(agentRes.contentType));
-    }
-    agentBytes = agentRes.body.length;
-    log('live agent.html: HTTP ' + agentRes.status + ', ' + agentBytes +
-      ' bytes (legacy TUI page still published)');
-  } catch (error) {
-    log('note: live agent.html unavailable (not part of this acceptance): ' +
-      ((error && error.message) || error));
+  // agent.html is part of the accepted deployment: the Alpine page visibly
+  // links it as "uya-agent TUI", so the target must really be published.
+  const agentRes = await fetchLive(
+    new URL('agent.html', PAGES_URL).href, 'agent.html');
+  if (!/text\/html/i.test(agentRes.contentType)) {
+    throw new Error('live agent.html content-type is ' +
+      JSON.stringify(agentRes.contentType));
   }
+  if (!/uya-agent/i.test(agentRes.body.toString('utf8'))) {
+    throw new Error('live agent.html does not look like the uya-agent TUI page');
+  }
+  const agentBytes = agentRes.body.length;
+  log('live agent.html: HTTP ' + agentRes.status + ', ' + agentBytes +
+    ' bytes (uya-agent TUI page, required by the Alpine footer link)');
 
   return {
     entries: manifest.entries.length,
@@ -1438,12 +1510,16 @@ async function main() {
           /\/repo\/wasm/.test(screen) &&
           /Official Alpine x86_64 packages are NOT usable/.test(screen) &&
           /\bgit\b/.test(screen) && /\bwget\b/.test(screen) &&
+          /\bifconfig\b/.test(screen) && /\bping\b/.test(screen) &&
+          /\bcurl\b/.test(screen) && /\bTab\b/.test(screen) &&
+          /LS_COLORS/.test(screen) && /agent\.html/.test(screen) &&
           String(value.localEcho || '').includes('help') &&
           String(value.pendingLine || '') === '';
       },
       COMMAND_TIMEOUT_MS,
       'page-local [help] with ' + EXPECTED_APPLET_COUNT +
-        ' applets, apk, /repo/wasm and the x86_64 note'
+        ' applets, apk, /repo/wasm, curl, ifconfig/ping, Tab, LS_COLORS, ' +
+        'agent.html and the x86_64 note'
     );
     const helpScreen = String(helpProbe.screen || '');
     const helpHeaderLine = findLine(
@@ -1462,6 +1538,18 @@ async function main() {
     if (!helpApkLine || !helpRepoLine || !helpX86Line) {
       throw new Error('local help does not explain apk, /repo/wasm and x86 limits: ' +
         JSON.stringify(tailLines(helpScreen, 30)));
+    }
+    const helpToolLines = [
+      findLine(helpScreen, /\bifconfig\b/).slice(-1)[0] || '',
+      findLine(helpScreen, /\bping\b/).slice(-1)[0] || '',
+      findLine(helpScreen, /\bcurl\b/).slice(-1)[0] || '',
+      findLine(helpScreen, /\bTab\b/).slice(-1)[0] || '',
+      findLine(helpScreen, /LS_COLORS/).slice(-1)[0] || '',
+      findLine(helpScreen, /agent\.html/).slice(-1)[0] || '',
+    ];
+    if (helpToolLines.some((line) => !line)) {
+      throw new Error('local help does not mention ifconfig/ping/curl/Tab/' +
+        'LS_COLORS/agent.html: ' + JSON.stringify(tailLines(helpScreen, 40)));
     }
     if (!helpMissingLine || /\bwget\b/.test(helpMissingLine)) {
       throw new Error('local help must list only git as missing ' +
@@ -1482,6 +1570,8 @@ async function main() {
       JSON.stringify(helpRepoLine.trim()) + ', ' +
       JSON.stringify(helpX86Line.trim()) + ' and ' +
       JSON.stringify(helpMissingLine.trim()));
+    log('assertion: help names ifconfig/ping/curl/Tab/LS_COLORS/agent.html: ' +
+      JSON.stringify(helpToolLines.map((line) => line.trim())));
     log('assertion: guest transcript (termText) contains no [help] and never ' +
       'received the "help" line (page-local UI only)');
 
@@ -1600,6 +1690,35 @@ async function main() {
     if (!homeLines.length) throw new Error('ls /home output does not contain user');
     log('assertion: ls /home guest output contains user: ' +
       JSON.stringify(homeLines.slice(-2).map((line) => line.trim())));
+
+    // ---- command 6b: ifconfig lo (guest loopback only) -------------------
+    const beforeIfconfig = await probeSafe(cdp);
+    const ifconfigMark = beforeIfconfig
+      ? beforeIfconfig.textLen : homeProbe.textLen;
+    const ifconfigProbe = await runGuestCommand(
+      cdp,
+      'ifconfig lo\r',
+      ifconfigMark,
+      (text) => IF_CONFIG_LO_RE.test(text) && /\bUP\b/.test(text) &&
+        /\bLOOPBACK\b/.test(text),
+      'ifconfig lo 127.0.0.1/UP/LOOPBACK'
+    );
+    const ifconfigFresh = freshText(ifconfigProbe, ifconfigMark);
+    if (!/255\.0\.0\.0/.test(ifconfigFresh)) {
+      throw new Error('ifconfig lo printed no /8 netmask: ' +
+        truncate(tailLines(ifconfigFresh, 20), 2500));
+    }
+    if (/\beth[0-9]+\b/.test(ifconfigFresh)) {
+      throw new Error('ifconfig invented a non-loopback NIC: ' +
+        JSON.stringify(findLine(ifconfigFresh, /\beth[0-9]+\b/).slice(0, 2)));
+    }
+    if (/RuntimeError|VfsError|not found|trap/i.test(ifconfigFresh)) {
+      throw new Error('ifconfig lo failed or crashed: ' +
+        truncate(tailLines(ifconfigFresh, 20), 2500));
+    }
+    log('assertion: ifconfig lo -> ' + JSON.stringify(
+      findLine(ifconfigFresh, /127\.0\.0\.1/).slice(-1)[0].trim()) +
+      ' (virtual loopback only)');
 
     // ---- command 7: apk --version ----------------------------------------
     const beforeApkVersion = await probeSafe(cdp);
@@ -1754,6 +1873,94 @@ async function main() {
       'error, and the prompt returned: ' +
       JSON.stringify(externalPromptLine.trim()));
 
+    // ---- command 13: curl front end over the real /bin/wget -------------
+    const beforeCurl = await probeSafe(cdp);
+    const curlMark = beforeCurl ? beforeCurl.textLen : externalProbe.textLen;
+    const curlProbe = await runGuestCommand(
+      cdp,
+      EXTERNAL_CURL_COMMAND + '\r',
+      curlMark,
+      (text) => endsWithPrompt(text) &&
+        (text.includes(EXAMPLE_DOMAIN_MARKER) || WGET_FAILURE_RE.test(text)),
+      'real external HTTPS curl body "' + EXAMPLE_DOMAIN_MARKER +
+        '" and returning prompt',
+      EXTERNAL_WGET_TIMEOUT_MS
+    );
+    const curlFresh = freshText(curlProbe, curlMark);
+    const curlErrorLines = findLine(curlFresh, WGET_FAILURE_RE);
+    if (curlErrorLines.length) {
+      throw new Error('external curl through the live public relay ' +
+        JSON.stringify(EXPECTED_PUBLIC_RELAY) + ' failed: ' +
+        JSON.stringify(curlErrorLines.slice(-3)
+          .map((line) => line.trim())) + '\ntranscript tail:\n' +
+        truncate(tailLines(curlFresh, 30), 3000));
+    }
+    if (/unsupported option|not found|No such file/i.test(curlFresh)) {
+      throw new Error('curl is not usable in the live guest; tail:\n' +
+        truncate(tailLines(curlFresh, 30), 3000));
+    }
+    if (!curlFresh.includes(EXAMPLE_DOMAIN_MARKER)) {
+      throw new Error('external curl printed no "' + EXAMPLE_DOMAIN_MARKER +
+        '" body; transcript tail:\n' +
+        truncate(tailLines(curlFresh, 30), 3000));
+    }
+    const curlBodyLines = findLine(
+      curlFresh, new RegExp(escapeRegExp(EXAMPLE_DOMAIN_MARKER)));
+    log('assertion: curl -sS https://example.com/ through the public relay ' +
+      'returned "' + EXAMPLE_DOMAIN_MARKER + '" (' + curlBodyLines.length +
+      ' body line(s)) and the prompt returned');
+
+    // ---- command 14: ping loopback: real RTT, or honest SKIP ------------
+    /*
+     * The relay may or may not expose the /icmp endpoint.  When it does, the
+     * guest must print a real RTT and return to the prompt; when it does not,
+     * ping must report a clear unavailable error and this checker prints SKIP
+     * with that reason.  A fake RTT is never accepted, and a crash is a
+     * failure rather than a skip.
+     */
+    const beforePing = await probeSafe(cdp);
+    const pingMark = beforePing ? beforePing.textLen : curlProbe.textLen;
+    const pingProbe = await runGuestCommand(
+      cdp,
+      PING_COMMAND + '\r',
+      pingMark,
+      (text) => endsWithPrompt(text) &&
+        (/\btime[=<]\s*\d+(?:\.\d+)?\s*ms/i.test(text) ||
+          /round-trip[^\n]*\d+(?:\.\d+)?/i.test(text) ||
+          ICMP_UNAVAILABLE_RE.test(text)),
+      'ping -c 1 127.0.0.1 RTT or a clear unavailable error'
+    );
+    const pingFresh = freshText(pingProbe, pingMark);
+    if (/RuntimeError|VfsError|unreachable|trap/i.test(pingFresh) &&
+        !ICMP_UNAVAILABLE_RE.test(pingFresh)) {
+      throw new Error('ping crashed the live guest; tail:\n' +
+        truncate(tailLines(pingFresh, 25), 2500));
+    }
+    const pingRttLine = findLine(pingFresh,
+      /\btime[=<]\s*\d+(?:\.\d+)?\s*ms/i).slice(-1)[0] ||
+      findLine(pingFresh, /round-trip[^\n]*\d+(?:\.\d+)?/i).slice(-1)[0] || '';
+    if (pingRttLine) {
+      if (!endsWithPrompt(pingFresh)) {
+        throw new Error('ping printed an RTT but no ash prompt returned; tail:\n' +
+          truncate(tailLines(pingFresh, 25), 2500));
+      }
+      log('assertion: ping -c 1 127.0.0.1 -> ' +
+        JSON.stringify(stripPromptPrefix(pingRttLine).trim()) +
+        ' and the prompt returned');
+    } else {
+      const reasonLine = findLine(pingFresh, ICMP_UNAVAILABLE_RE)
+        .slice(-1)[0] || '';
+      if (/applet not found|ping: not found/i.test(pingFresh) ||
+          !reasonLine) {
+        throw new Error('ping printed neither a real RTT nor a clear ' +
+          'unavailable error; tail:\n' +
+          truncate(tailLines(pingFresh, 25), 2500));
+      }
+      log('SKIP: ping -c 1 127.0.0.1 produced no ICMP RTT from the live ' +
+        'relay (no fake RTT is asserted); guest reason: ' +
+        JSON.stringify(stripPromptPrefix(reasonLine).trim()));
+    }
+
     // ---- evidence ---------------------------------------------------------
     const final = await probeSafe(cdp) || apkDelProbe;
     const finalStatus = final.status || status;
@@ -1862,10 +2069,10 @@ async function main() {
       JSON.stringify(finalHelpScreen.slice(-1)[0].trim()) +
       ' is not in termText()');
     log('assertion: screenText() kept ls /, cd /home and pwd local echoes ' +
-      'plus the external wget command/body; guest transcript kept the ' +
+      'plus the external wget/curl bodies; guest transcript kept the ' +
       'independent output line ' +
       JSON.stringify(EXPECTED_ECHO) + ', ls /bin busybox, ls / roots, ' +
-      'cd/pwd /home, ls /home user, the real apk lifecycle ' +
+      'cd/pwd /home, ls /home user, ifconfig lo, the real apk lifecycle ' +
       '(version, Installing hello, hello from wasm apk, Purging hello), and ' +
       'the external https://example.com/ "' + EXAMPLE_DOMAIN_MARKER +
       '" body through the public relay; no local echo/[help] leaked');

@@ -37,11 +37,15 @@ const CHECK_FS = path.join(TOOLS_DIR, 'check-fs.mjs');
 const ALLOWED_IMPORTS = new Set(['linux.syscall', 'linux.get_thread_area']);
 const APPLETS = [
 	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'dmesg', 'du', 'echo',
-	'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
-	'ls', 'mkdir', 'mount', 'nc', 'nslookup', 'printf', 'ps', 'pwd', 'rm',
-	'sed', 'sh', 'sleep', 'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr',
-	'true', 'uname', 'uptime', 'vi', 'wc', 'wget', 'which', 'xargs',
+	'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'ifconfig', 'kill',
+	'less', 'ls', 'mkdir', 'mount', 'nc', 'nslookup', 'ping', 'printf', 'ps',
+	'pwd', 'rm', 'sed', 'sh', 'sleep', 'sort', 'stat', 'tail', 'tar', 'top',
+	'touch', 'tr', 'true', 'uname', 'uptime', 'vi', 'wc', 'wget', 'which',
+	'xargs',
 ];
+/* 47 CONFIG-enabled applets in build-busybox.sh APPLETS + `sh` from
+ * CONFIG_SH_IS_ASH.  Keep this exact: the Alpine image documents 48. */
+const APPLET_COUNT = 48;
 
 function fail(message, detail) {
 	console.error(`FAIL: wasm-linux busybox: ${message}`);
@@ -171,6 +175,42 @@ const listed = (list.stdout || '')
 const missing = APPLETS.filter((a) => !listed.includes(a));
 if (missing.length > 0) {
 	fail(`'busybox --list' is missing applet(s): ${missing.join(', ')}`);
+}
+if (listed.length !== APPLET_COUNT) {
+	fail(
+		`'busybox --list' has ${listed.length} applets, expected ${APPLET_COUNT}: ` +
+			JSON.stringify(listed)
+	);
+}
+
+/* ---- ifconfig: the host's real virtual `lo` --------------------------- */
+
+/*
+ * No network bridge is passed here, so ifconfig uses the host's in-memory
+ * AF_INET datagram model.  The interface facts still come from real ioctls
+ * (SIOCGIFCONF + SIOCGIFFLAGS/ADDR/NETMASK/MTU/...): the host exposes exactly
+ * one interface, loopback.  A fake eth0 or a host IP here is a failure.
+ */
+for (const argv of [['busybox', 'ifconfig'], ['busybox', 'ifconfig', 'lo']]) {
+	const r = runGuest(argv);
+	const label = `'${argv.join(' ')}'`;
+	if (r.status !== 0) fail(`${label} exited with status ${r.status ?? 'signal'}`, r.stderr);
+	const out = r.stdout || '';
+	if (!/^lo\s+Link encap:Local Loopback/m.test(out)) {
+		fail(`${label} has no "lo Link encap:Local Loopback" line`, out);
+	}
+	if (!/^\s+inet addr:127\.0\.0\.1\s+Mask:255\.0\.0\.0/m.test(out)) {
+		fail(`${label} has no "inet addr:127.0.0.1  Mask:255.0.0.0" line`, out);
+	}
+	if (!/UP LOOPBACK RUNNING\s+MTU:65536\s+Metric:1/.test(out)) {
+		fail(`${label} has no "UP LOOPBACK RUNNING MTU:65536 Metric:1" line`, out);
+	}
+	if (/\b(eth0|eth1|wlan0|enp\w+|docker0|172\.|10\.|192\.168\.)/.test(out)) {
+		fail(`${label} invented a non-loopback interface or address`, out);
+	}
+	if (/can't open|No such file|RuntimeError|VfsError/.test(r.stderr || '')) {
+		fail(`${label} reported a procfs/ioctl failure`, r.stderr);
+	}
 }
 
 /* ---- real /proc + procps applets --------------------------------------- */

@@ -119,7 +119,15 @@ APPLETS=(
   # socket bridge (host-side relay in the browser, Node sockets natively), so
   # the guest never needs a direct network.  HTTPS uses BusyBox's internal TLS
   # (see FEATURES below); there is no host TLS helper and no CA verification.
-  nc nslookup wget
+  #
+  # ifconfig/ping are the network-diagnostics surface.  Both are real BusyBox
+  # applets, not text stubs: ifconfig reads the host's virtual `lo` through
+  # SIOCGIFCONF/SIOCGIFFLAGS/... (linux-host.mjs), and ping sends a real ICMP
+  # echo request through its AF_INET/SOCK_RAW socket to the bridge's
+  # net.icmpEcho(), which answers only when a real relay measured a real echo.
+  # There is no eth0 and no external IP in this guest, so ifconfig must never
+  # print one.
+  nc nslookup wget ifconfig ping
 )
 
 # FEATURE_* symbols the applets above need at runtime.  Each depends on the
@@ -169,6 +177,43 @@ FEATURES=(
   CONFIG_FEATURE_WGET_TIMEOUT
   CONFIG_FEATURE_WGET_AUTHENTICATION
   CONFIG_FEATURE_WGET_STATUSBAR
+
+  # ifconfig with no arguments must list the interfaces (BusyBox's
+  # FEATURE_IFCONFIG_STATUS).  The enumeration itself still comes from real
+  # ioctls; the host provides exactly one interface, loopback.
+  CONFIG_FEATURE_IFCONFIG_STATUS
+
+  # ping is the full-featured applet: -c/-s/-i/-W/-t option parsing and the
+  # per-reply RTT/TTL output.  Without FEATURE_FANCY_PING BusyBox falls back to
+  # "HOST is alive!" driven by SIGALRM, which this host does not deliver.
+  # PING6/FEATURE_IPV6 stay off: the guest models IPv4 loopback only.
+  CONFIG_FEATURE_FANCY_PING
+
+  # Deliberately NOT enabled: CONFIG_FEATURE_EDITING (the libbb line editor)
+  # and CONFIG_FEATURE_TAB_COMPLETION.  The browser page owns line editing and
+  # Tab completion (tools/wasm-alpine-pages/browser/alpine-page.js consumes the
+  # Tab byte before it reaches the guest ring); the guest does not ship libbb
+  # lineedit.  Under this host ash is not attached to a real kernel PTY, so
+  # lineedit_read_key()'s poll/read returns EAGAIN with no readiness, lineedit
+  # returns -1, cmdloop() reads that as NODE_EOF and an interactive `sh` prints
+  # its prompt and exits before running anything.  ASH_EXPAND_PRMT still
+  # expands PS1 itself, so the prompt text is unchanged and no ANSI prompt is
+  # introduced.  The negative assertion after oldconfig keeps both off.
+
+  # Run NOFORK applets (true/false/echo/...) directly in the shell process.
+  # Without this, ash's default command path calls vfork() before every applet;
+  # the fork-free busybox.wasm has no working vfork, so scripts such as
+  # `sh -c 'true'` died with "can't fork: Function not implemented" and then a
+  # longjmp trap.  The forkshim only gives sh-async.wasm a real fork; this keeps
+  # the single-process artifact honest.
+  CONFIG_FEATURE_SH_NOFORK
+
+  # Colored ls.  IS_DEFAULT only turns color on when the guest's LS_COLORS is
+  # present (see coreutils/ls.c), so the image/profile keeps control of the
+  # policy; `--color=always` works regardless.  Not `grep --color`: BusyBox
+  # 1.38 has no such option.
+  CONFIG_FEATURE_LS_COLOR
+  CONFIG_FEATURE_LS_COLOR_IS_DEFAULT
 )
 
 sha256_file() {
@@ -306,11 +351,31 @@ SCRIPT_SHA="$(sha256_file "${BASH_SOURCE[0]}")"
 COMPAT_SHA="$(sha256_file "${COMPAT_DIR}/wasm-compat.h")$(sha256_file "${COMPAT_DIR}/wasm-compat.c")"
 FORKSHIM_SHA="$(sha256_file "${TOOLS_DIR}/forkshim.c")"
 
+# Build-time source patches.  They are applied to the throw-away extracted tree
+# only (never to the tarball or any vendored source), sorted by name so the
+# order is stable.  0001-* is the ash cd error path; 0002-* keeps the applet
+# inventory at the pinned 48 names if BusyBox ever adds the standalone-shell
+# `busybox` table entry again; 0003-* makes ash's normal exit (EXEXIT/EXEND)
+# leave via _exit() instead of the unsupported longjmp().
+PATCH_DIR="${TOOLS_DIR}/busybox-patches"
+PATCHES=()
+if [ -d "${PATCH_DIR}" ]; then
+  while IFS= read -r p; do PATCHES+=("${p}"); done \
+    < <(find "${PATCH_DIR}" -maxdepth 1 -name '*.patch' -type f | LC_ALL=C sort)
+fi
+PATCH_SHA=""
+if [ "${#PATCHES[@]}" -gt 0 ]; then
+  for p in "${PATCHES[@]}"; do
+    PATCH_SHA="${PATCH_SHA}$(basename "${p}"):$(sha256_file "${p}")"
+  done
+fi
+
 compute_stamp() {
   echo "script_sha256: ${SCRIPT_SHA}"
   echo "tarball_sha256: ${TARBALL_SHA}"
   echo "compat_sha256: ${COMPAT_SHA}"
   echo "forkshim_sha256: ${FORKSHIM_SHA}"
+  echo "patches_sha256: ${PATCH_SHA}"
   echo "sysroot_libc: $(sha256_file "${SYSROOT}/lib/libc.a")"
   echo "sysroot_crt1: $(sha256_file "${SYSROOT}/lib/crt1.o")"
   echo "builtins: $(basename "${RTLIB}") $(sha256_file "${RTLIB}")"
@@ -346,6 +411,28 @@ tar -xjf "${TARBALL}" -C "${SRC}" --strip-components=1 \
   || die "could not extract ${TARBALL}"
 [ -f "${SRC}/libbb/appletlib.c" ] || die "extracted tree is incomplete (libbb/appletlib.c missing)"
 echo "  source    : extracted to ${SRC}"
+
+# ---------------------------------------------------------------------------
+# Build-time patches (throw-away tree only).  See busybox-patches/README for
+# the details: 0001-* keeps ash's cd error path from longjmp()ing (the Asyncify
+# artifact cannot carry Wasm EH/SjLj), 0002-* drops the extra "busybox"
+# applet-table entry BusyBox can add for standalone-shell tab completion (so
+# `busybox --list` stays at the pinned 48 applets even if that feature is ever
+# turned back on), and 0003-* makes ash's normal exit (EXEXIT/EXEND: end of
+# `sh -c ...`, the `exit` builtin) call _exit() with the real status instead of
+# longjmp()ing to ash_main().
+# ---------------------------------------------------------------------------
+PHASE=patch
+if [ "${#PATCHES[@]}" -gt 0 ]; then
+  command -v patch >/dev/null 2>&1 || die "patch(1) is required to apply ${PATCH_DIR}/*.patch"
+  for p in "${PATCHES[@]}"; do
+    echo "  patch     : $(basename "${p}")"
+    patch -d "${SRC}" -p1 --forward --batch --no-backup-if-mismatch -i "${p}" \
+      >/dev/null || die "could not apply $(basename "${p}") (does it match BusyBox ${BUSYBOX_VER}?)"
+  done
+else
+  echo "  patch     : none"
+fi
 
 # ---------------------------------------------------------------------------
 # Configure: allnoconfig + explicit sed enables (no menuconfig, no .config
@@ -414,11 +501,20 @@ for applet in "${APPLETS[@]}"; do REQUIRED+=("CONFIG_${applet^^}"); done
 for feature in "${FEATURES[@]}"; do REQUIRED+=("${feature}"); done
 missing=()
 for sym in "${REQUIRED[@]}"; do
-  grep -qx "${sym}=y" "${SRC}/.config" || missing+=("${sym}")
+  grep -qx "${sym}=y" "${SRC}/.config" \
+    || grep -qx "${sym}" "${SRC}/.config" \
+    || missing+=("${sym}")
 done
 [ "${#missing[@]}" -eq 0 ] \
   || die "config did not enable: ${missing[*]} (see ${SRC}/.config)"
 if grep -qx 'CONFIG_NOMMU=y' "${SRC}/.config"; then die "CONFIG_NOMMU must stay off"; fi
+# The IPv6 ping applet and the NOMMU ssl_client helper are deliberately off.
+# libbb line editing must stay off too: the guest is not a real PTY, lineedit
+# gets EAGAIN and ash reads that as EOF (see the FEATURES note above); Tab
+# completion belongs to the browser page.
+for off in CONFIG_PING6 CONFIG_SSL_CLIENT CONFIG_FEATURE_EDITING CONFIG_FEATURE_TAB_COMPLETION; do
+  if grep -qx "${off}=y" "${SRC}/.config"; then die "${off} must stay off"; fi
+done
 echo "  config    : $(grep -c '^CONFIG_.*=y' "${SRC}/.config") symbols, applets: ${APPLETS[*]}"
 echo "  features  : ${FEATURES[*]}"
 
@@ -426,6 +522,25 @@ echo "  features  : ${FEATURES[*]}"
 # Generated cross-compiler wrappers.  BusyBox's scripts/trylink probes the
 # linker with $CC for every optional flag, so both compile and link modes have
 # to work; link mode supplies the static musl startup and runtime explicitly.
+#
+# wasm32 setjmp/longjmp note (why there is no -mllvm -wasm-enable-sjlj here):
+# the pinned musl wasm32 port implements setjmp/longjmp with LLVM's Wasm SjLj
+# lowering (__wasm_longjmp throws tag 1, the setjmp frame catches it).  That
+# requires every caller to be compiled with `-mllvm -wasm-enable-sjlj`, which
+# emits WebAssembly exception-handling instructions.  A minimal setjmp/longjmp
+# program proves the flag works in this sysroot, but binaryen 120's
+# `wasm-opt --asyncify` rejects EH input ("unexpected expression type",
+# Asyncify.cpp:1142), so sh-async.wasm -- the image's /bin/busybox -- cannot be
+# instrumented if BusyBox carries SjLj.  busybox-patches/0001-* therefore makes
+# ash's cd error path report the real errno and return 2 instead of
+# longjmp'ing through raise_exception(); that is exactly the observable result
+# of dash's evalbltin catch (message on stderr, status 2, shell keeps running)
+# and does not fake the chdir.  busybox-patches/0003-* handles the other path on
+# the same constraint: ash's normal exit (EXEXIT from the `exit` builtin, EXEND
+# from the last `sh -c` command) runs exitreset()+exitshell() in place, so the
+# shell calls the real _exit(exitstatus) instead of longjmp()ing to ash_main().
+# Do not add the SjLj flag to BASE without re-testing the final
+# `wasm-opt --asyncify` step.
 # ---------------------------------------------------------------------------
 PHASE=wrappers
 export WASM_BB_SYSROOT="${SYSROOT}"
@@ -553,6 +668,16 @@ if ! (cd "${WORK}" && "${WASM_OPT}" "${SH_LINKED}" --asyncify \
   echo "---- tail of ${WORK}/sh-asyncify.log ----" >&2
   tail -n 30 "${WORK}/sh-asyncify.log" >&2 || true
   die "wasm-opt --asyncify failed for ${SH_OUT}"
+fi
+# binaryen 120 aborts inside Asyncify on unexpected EH constructs but can still
+# exit 0, so trust the module, not the status: a valid output file must exist
+# and the log must not contain the crash signature.  This is the check that
+# catches the rejected SjLj variant: EH input makes binaryen abort here.
+if [ ! -s "${SH_OUT}.tmp" ] \
+   || grep -qE 'UNREACHABLE|unexpected expression type' "${WORK}/sh-asyncify.log"; then
+  echo "---- tail of ${WORK}/sh-asyncify.log ----" >&2
+  tail -n 30 "${WORK}/sh-asyncify.log" >&2 || true
+  die "wasm-opt --asyncify did not produce a valid module (see ${WORK}/sh-asyncify.log)"
 fi
 mv "${SH_OUT}.tmp" "${SH_OUT}"
 echo "wasm-linux: forkable shell: ${SH_OUT} ($(wc -c < "${SH_OUT}") bytes)"

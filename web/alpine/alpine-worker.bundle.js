@@ -14852,7 +14852,8 @@ var NET_CMD = Object.freeze({
   CLOSE: 7,
   GETSOCKOPT: 8,
   POLL: 9,
-  STATS: 10
+  STATS: 10,
+  ICMP: 11
 });
 var NET_LAYOUT = Object.freeze({
   SEQ: 0,
@@ -14872,8 +14873,35 @@ var NET_LAYOUT = Object.freeze({
   RES_CAP: 256 * 1024
 });
 var NET_SAB_SIZE = NET_LAYOUT.REQ_OFF + NET_LAYOUT.REQ_CAP + NET_LAYOUT.RES_CAP;
-var E = Object.freeze({ ETIMEDOUT: -110, EIO: -5 });
+var E = Object.freeze({ ETIMEDOUT: -110, EIO: -5, EOPNOTSUPP: -95 });
 var RPC_GRACE_MS = 15e3;
+function base64Of(bytes) {
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 32768) {
+    text += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+  }
+  return btoa(text);
+}
+function base64Bytes(value) {
+  if (typeof value !== "string" || !value) return new Uint8Array(0);
+  const raw = atob(value);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+function icmpMessageOf(bytes) {
+  if (bytes.length >= 20 && bytes[0] >> 4 === 4 && bytes[9] === 1) {
+    const ihl = (bytes[0] & 15) * 4;
+    if (ihl >= 20 && ihl <= bytes.length) return bytes.subarray(ihl);
+  }
+  return bytes;
+}
+function icmpEchoFields(icmp) {
+  if (icmp.length >= 8 && icmp[0] === 8) {
+    return { id: icmp[4] << 8 | icmp[5], seq: icmp[6] << 8 | icmp[7] };
+  }
+  return { id: 0, seq: 0 };
+}
 async function createNetBridge(options = {}) {
   const workerUrl = String(options.workerUrl || "");
   const readyTimeoutMs = Number.isFinite(options.readyTimeoutMs) ? Math.max(0, options.readyTimeoutMs) : 2e3;
@@ -15065,6 +15093,73 @@ async function createNetBridge(options = {}) {
     poll(fd, events, timeoutMs) {
       const timeout = Math.max(0, Math.min(Number(timeoutMs) | 0, 3e4));
       return rpc(NET_CMD.POLL, [fd, events, timeout], null, timeout + 5e3).ret;
+    },
+    /*
+     * ICMP echo for a guest AF_INET/SOCK_RAW/IPPROTO_ICMP socket.
+     *
+     * `packet` is the ICMP message the guest asked to send: an echo request
+     * (8-byte ICMP header + payload) or a whole IPv4 packet with
+     * IPPROTO_ICMP.  Returns the *synthetic* echo reply the guest reads:
+     *
+     *   { rttMs: number, ttl: number, src: string,
+     *     packet: Uint8Array, ipPacket: Uint8Array|null }
+     *
+     * `rttMs`/`ttl` are measured by the relay host's real `ping`; `packet`
+     * is the ICMP echo reply message (type 0, code 0, checksum, id, seq,
+     * payload) and `ipPacket` is the same reply behind a synthetic IPv4
+     * header for SOCK_RAW readers that expect one.  PROTOCOL.md states
+     * plainly that the packet is synthetic — only the numbers are real.
+     *
+     * If the relay has no usable /icmp endpoint this throws with
+     * `syserrno === -EOPNOTSUPP` (linux-host maps it straight to the
+     * guest's errno); it never invents an echo reply and never falls back
+     * to TCP.
+     */
+    icmpEcho(host, packet, timeoutMs) {
+      const request = toBytes(packet);
+      const icmp = icmpMessageOf(request);
+      const fields = icmpEchoFields(icmp);
+      const isEcho = icmp.length >= 8 && icmp[0] === 8;
+      const payload = isEcho ? icmp.subarray(8) : icmp;
+      const timeout = Math.max(200, Math.min(Number(timeoutMs) | 0 || 2e3, 3e4));
+      const requestBytes = new TextEncoder().encode(JSON.stringify({
+        host: String(host || ""),
+        id: fields.id,
+        seq: fields.seq,
+        timeoutMs: timeout,
+        payload: base64Of(payload)
+      }));
+      const out = rpc(NET_CMD.ICMP, [], requestBytes, timeout + 5e3);
+      let detail = null;
+      if (out.buf.length) {
+        try {
+          detail = JSON.parse(new TextDecoder("utf-8").decode(out.buf));
+        } catch {
+          detail = null;
+        }
+      }
+      if (out.ret !== 0) {
+        const error = new Error(
+          detail && detail.error || `ICMP echo failed (errno ${out.ret})`
+        );
+        error.syserrno = out.ret;
+        error.errno = out.ret;
+        if (detail && detail.code) error.relayCode = String(detail.code);
+        throw error;
+      }
+      if (!detail || detail.ok !== true) {
+        const error = new Error("ICMP relay returned no reply");
+        error.syserrno = E.EOPNOTSUPP;
+        error.errno = E.EOPNOTSUPP;
+        throw error;
+      }
+      return {
+        rttMs: Number(detail.rttMs),
+        ttl: Number(detail.ttl),
+        src: String(detail.src || ""),
+        packet: base64Bytes(detail.packet),
+        ipPacket: detail.ipPacket ? base64Bytes(detail.ipPacket) : null
+      };
     }
   };
   function toBytes(data) {
@@ -16501,6 +16596,7 @@ var IPPROTO_UDP = 17;
 var SOL_SOCKET = 1;
 var SO_REUSEADDR = 2;
 var SO_ERROR = 4;
+var SO_BROADCAST = 6;
 var SO_SNDBUF = 7;
 var SO_RCVBUF = 8;
 var SO_KEEPALIVE = 9;
@@ -16519,7 +16615,47 @@ var IN_ADDR_ANY = 0;
 var IN_ADDR_LOOPBACK = 2130706433;
 var UDP_FIRST_EPHEMERAL = 49152;
 var UDP_QUEUE_MAX = 1024 * 1024;
+var IFNAMSIZ = 16;
+var IFREQ_SIZE = 32;
+var IFMAP_SIZE = 16;
+var IFF_UP = 1;
+var IFF_LOOPBACK = 8;
+var IFF_RUNNING = 64;
+var LO_IFACE_FLAGS = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
+var ARPHRD_LOOPBACK = 772;
+var LO_IFNAME = "lo";
+var LO_NETMASK = 4278190080;
+var LO_MTU = 65536;
+var LO_TXQLEN = 1e3;
+var SIOCGIFCONF = 35090;
+var SIOCGIFFLAGS = 35091;
+var SIOCGIFADDR = 35093;
+var SIOCGIFDSTADDR = 35095;
+var SIOCGIFBRDADDR = 35097;
+var SIOCGIFNETMASK = 35099;
+var SIOCGIFMETRIC = 35101;
+var SIOCGIFMTU = 35105;
+var SIOCGIFHWADDR = 35111;
+var SIOCGIFMAP = 35184;
+var SIOCGIFTXQLEN = 35138;
+var IF_IOCTLS = /* @__PURE__ */ new Set([
+  SIOCGIFCONF,
+  SIOCGIFFLAGS,
+  SIOCGIFADDR,
+  SIOCGIFDSTADDR,
+  SIOCGIFBRDADDR,
+  SIOCGIFNETMASK,
+  SIOCGIFMETRIC,
+  SIOCGIFMTU,
+  SIOCGIFHWADDR,
+  SIOCGIFMAP,
+  SIOCGIFTXQLEN
+]);
+var SOCK_RAW = 3;
+var IPPROTO_ICMP = 1;
+var NET_ICMP_TIMEOUT_MS = 1e4;
 var EI = Object.freeze({
+  EDESTADDRREQ: 89,
   ENOTSOCK: 88,
   ENOPROTOOPT: 92,
   EPROTONOSUPPORT: 93,
@@ -16682,6 +16818,13 @@ function createProcfs(host) {
       lastPid: host.nextPid - 1
     };
   }
+  function netDevText() {
+    return [
+      "Inter-|   Receive                                                |  Transmit",
+      " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed",
+      "    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0"
+    ].join("\n") + "\n";
+  }
   function meminfoText() {
     const i = info();
     const kb = (bytes) => Math.floor(bytes / 1024);
@@ -16815,7 +16958,7 @@ function createProcfs(host) {
   function lookup(callerPid, guestPath, options = {}) {
     const follow = options.follow !== false;
     if (guestPath === "/proc") {
-      const names = ["self", "thread-self", ...ROOT_FILES];
+      const names = ["self", "thread-self", ...ROOT_FILES, "net"];
       for (const p2 of liveProcs()) names.push(String(p2.pid));
       const node = dirNode("/proc", names);
       node.entries = node.entries.map((e) => ({
@@ -16862,6 +17005,19 @@ function createProcfs(host) {
         default:
           return null;
       }
+    }
+    if (segs[0] === "net") {
+      if (segs.length === 1) {
+        return {
+          kind: "dir",
+          ino: procIno("/proc/net"),
+          entries: [{ name: "dev", d_type: 8, ino: procIno("/proc/net/dev") }]
+        };
+      }
+      if (segs.length === 2 && segs[1] === "dev") {
+        return fileNode("/proc/net/dev", netDevText());
+      }
+      return null;
     }
     if (segs[0] === "self" || segs[0] === "thread-self") {
       if (!callerPid) return null;
@@ -17630,11 +17786,27 @@ function runWasm(wasmPath, options = {}) {
     }
     function sysSocket(domain, type, protocol) {
       if (asI32(domain) !== AF_INET) return -EI.EAFNOSUPPORT;
-      if (net) return netSocket(domain, type, protocol);
       const flags = asI32(type);
       const baseType = flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
-      if (baseType !== SOCK_DGRAM) return -EI.ESOCKTNOSUPPORT;
       const proto = asI32(protocol);
+      if (baseType === SOCK_RAW) {
+        if (proto !== IPPROTO_ICMP) return -EI.EPROTONOSUPPORT;
+        if (!net || typeof net.icmpEcho !== "function") return -EI.EOPNOTSUPP;
+        return vfs2._alloc({
+          kind: "icmp",
+          queue: [],
+          bytes: 0,
+          refs: 1,
+          cloexec: !!(flags & SOCK_CLOEXEC),
+          statusFlags: flags & SOCK_NONBLOCK ? openFlags.NONBLOCK : 0,
+          localAddr: IN_ADDR_ANY,
+          localPort: 0,
+          shutRD: false,
+          shutWR: false
+        });
+      }
+      if (net) return netSocket(domain, type, protocol);
+      if (baseType !== SOCK_DGRAM) return -EI.ESOCKTNOSUPPORT;
       if (proto !== 0 && proto !== IPPROTO_UDP) return -EI.EPROTONOSUPPORT;
       const sk = {
         id: ++pipeSeq,
@@ -17661,6 +17833,13 @@ function runWasm(wasmPath, options = {}) {
       if (desc.kind === "ninet") {
         return netBindDesc(desc, readSockaddrIn(addrPtr, addrlen));
       }
+      if (desc.kind === "icmp") {
+        const sa2 = readSockaddrIn(addrPtr, addrlen);
+        if (sa2.addr !== IN_ADDR_ANY && !isLoopbackAddr(sa2.addr)) return -EI.EADDRNOTAVAIL;
+        desc.localAddr = sa2.addr;
+        desc.localPort = sa2.port;
+        return 0;
+      }
       const sk = inetDesc(fd).sock;
       const sa = readSockaddrIn(addrPtr, addrlen);
       if (!isLoopbackAddr(sa.addr)) return -EI.EADDRNOTAVAIL;
@@ -17675,6 +17854,11 @@ function runWasm(wasmPath, options = {}) {
       const desc = vfs2._get(fd);
       if (desc.kind === "ninet") {
         return netConnectDesc(desc, readSockaddrIn(addrPtr, addrlen));
+      }
+      if (desc.kind === "icmp") {
+        const sa2 = readSockaddrIn(addrPtr, addrlen);
+        desc.peer = { addr: sa2.addr, port: sa2.port };
+        return 0;
       }
       const sk = inetDesc(fd).sock;
       const sa = readSockaddrIn(addrPtr, addrlen);
@@ -17707,6 +17891,15 @@ function runWasm(wasmPath, options = {}) {
         );
         return 0;
       }
+      if (desc.kind === "icmp") {
+        writeSockaddr(
+          addrPtr,
+          addrlenPtr,
+          desc.localAddr ?? IN_ADDR_ANY,
+          desc.localPort ?? 0
+        );
+        return 0;
+      }
       const sk = inetDesc(fd).sock;
       writeSockaddr(addrPtr, addrlenPtr, sk.addr, sk.port);
       return 0;
@@ -17717,6 +17910,11 @@ function runWasm(wasmPath, options = {}) {
         const name = netNameOf(desc, "getpeername") || (desc.peer ? { host: desc.peer.host, port: desc.peer.port } : null);
         if (!name || !name.port) return -EI.ENOTCONN;
         writeSockaddr(addrPtr, addrlenPtr, ipv4Value(name.host), name.port);
+        return 0;
+      }
+      if (desc.kind === "icmp") {
+        if (!desc.peer) return -EI.ENOTCONN;
+        writeSockaddr(addrPtr, addrlenPtr, desc.peer.addr, desc.peer.port);
         return 0;
       }
       const sk = inetDesc(fd).sock;
@@ -17741,6 +17939,10 @@ function runWasm(wasmPath, options = {}) {
         const f = asI32(flags);
         if (f & ~(MSG_NOSIGNAL | MSG_DONTWAIT)) return -EI.EOPNOTSUPP;
         return netSendFrom(desc, ptr, len, addrPtr, addrlen);
+      }
+      if (desc.kind === "icmp") {
+        if (asI32(flags) & ~MSG_NOSIGNAL) return -EI.EOPNOTSUPP;
+        return icmpSendFrom(desc, ptr, len, addrPtr, addrlen);
       }
       if (asI32(flags) !== 0) return -EI.EOPNOTSUPP;
       const sk = inetDesc(fd).sock;
@@ -17775,6 +17977,11 @@ function runWasm(wasmPath, options = {}) {
         if (desc0.shutRD) return 0;
         return netRecvInto(desc0, ptr, len, srcPtr, addrlenPtr, !!(f & MSG_DONTWAIT));
       }
+      if (desc0.kind === "icmp") {
+        const f = asI32(flags);
+        if (f & ~MSG_DONTWAIT) return -EI.EOPNOTSUPP;
+        return icmpRecvInto(desc0, ptr, len, srcPtr, addrlenPtr, !!(f & MSG_DONTWAIT));
+      }
       if (asI32(flags) !== 0) return -EI.EOPNOTSUPP;
       const desc = inetDesc(fd);
       const sk = desc.sock;
@@ -17806,9 +18013,129 @@ function runWasm(wasmPath, options = {}) {
     function inetRead(fd, ptr, len) {
       return sysRecvfrom(fd, ptr, len, 0, 0, 0);
     }
+    function icmpNonblock(desc) {
+      return !!(desc.statusFlags & openFlags.NONBLOCK);
+    }
+    function icmpIpv4Value(text) {
+      const value = String(text ?? "");
+      if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(value)) return null;
+      const parts = value.split(".").map(Number);
+      if (parts.some((n) => n > 255)) return null;
+      return (parts[0] << 24 | parts[1] << 16 | parts[2] << 8 | parts[3]) >>> 0;
+    }
+    function icmpMessageOf2(bytes3) {
+      if (!bytes3 || bytes3.length < 8) return null;
+      let ihl = 0;
+      if (bytes3.length >= 20 && bytes3[0] >> 4 === 4) {
+        ihl = (bytes3[0] & 15) * 4;
+        if (bytes3[9] !== IPPROTO_ICMP || ihl < 20 || ihl + 8 > bytes3.length) return null;
+      }
+      return { message: ihl ? bytes3.subarray(ihl) : bytes3, ihl };
+    }
+    function ipv4Checksum(header) {
+      let sum = 0;
+      for (let i = 0; i + 1 < header.length; i += 2) sum += header.readUInt16BE(i);
+      while (sum > 65535) sum = (sum & 65535) + (sum >>> 16);
+      return ~sum & 65535;
+    }
+    function icmpQueueReply(desc, reply, req, dstAddr) {
+      const full = reply.ipPacket ? import_buffer.Buffer.from(reply.ipPacket) : null;
+      const source = full ?? (reply.packet ? import_buffer.Buffer.from(reply.packet) : null);
+      if (!source) return -errno.EIO;
+      const parsed = icmpMessageOf2(source);
+      if (!parsed) return -errno.EIO;
+      if (parsed.message[0] !== 0 || parsed.message[1] !== 0) return -errno.EIO;
+      if (parsed.message.readUInt16BE(4) !== req.id || parsed.message.readUInt16BE(6) !== req.seq) return -errno.EIO;
+      let packet;
+      let srcAddr;
+      if (parsed.ihl) {
+        packet = source;
+        srcAddr = source.readUInt32BE(12);
+      } else {
+        srcAddr = icmpIpv4Value(reply.src);
+        if (srcAddr === null) srcAddr = dstAddr;
+        let ttl = Number(reply.ttl);
+        if (!Number.isInteger(ttl) || ttl < 1 || ttl > 255) ttl = 64;
+        packet = import_buffer.Buffer.alloc(20 + parsed.message.length);
+        packet[0] = 69;
+        packet.writeUInt16BE(packet.length, 2);
+        packet[8] = ttl;
+        packet[9] = IPPROTO_ICMP;
+        packet.writeUInt32BE(srcAddr >>> 0, 12);
+        packet.writeUInt32BE(dstAddr >>> 0, 16);
+        packet.writeUInt16BE(ipv4Checksum(packet.subarray(0, 20)), 10);
+        parsed.message.copy(packet, 20);
+      }
+      desc.queue.push({ data: packet, addr: srcAddr, port: 0 });
+      desc.bytes += packet.length;
+      return packet.length;
+    }
+    function icmpSendFrom(desc, ptr, len, addrPtr, addrlen) {
+      if (desc.shutWR) return -errno.EPIPE;
+      let dstAddr;
+      if (addrPtr) {
+        dstAddr = readSockaddrIn(addrPtr, addrlen).addr;
+      } else if (desc.peer) {
+        dstAddr = desc.peer.addr;
+      } else {
+        return -EI.EDESTADDRREQ;
+      }
+      if (dstAddr === IN_ADDR_ANY) return -EI.EADDRNOTAVAIL;
+      const packet = import_buffer.Buffer.from(getBytes(ptr, len));
+      if (packet.length < 8 || packet[0] !== 8 || packet[1] !== 0) return -errno.EINVAL;
+      const req = { id: packet.readUInt16BE(4), seq: packet.readUInt16BE(6) };
+      const reply = netCall("icmpEcho", [ipv4Text(dstAddr), packet, NET_ICMP_TIMEOUT_MS]);
+      if (typeof reply === "number") return reply < 0 ? reply : -errno.EIO;
+      if (!reply || typeof reply !== "object") return -errno.EIO;
+      const queued = icmpQueueReply(desc, reply, req, dstAddr);
+      return queued < 0 ? queued : len;
+    }
+    function icmpRecvInto(desc, ptr, len, srcPtr, addrlenPtr, nonblock) {
+      if (desc.shutRD) return 0;
+      if (desc.queue.length === 0) {
+        pump(() => desc.queue.length > 0 || desc.shutRD);
+        if (desc.queue.length === 0) {
+          if (nonblock || icmpNonblock(desc)) return -errno.EAGAIN;
+          return -errno.EAGAIN;
+        }
+      }
+      const pkt = desc.queue.shift();
+      desc.bytes -= pkt.data.length;
+      const n = Math.min(len, pkt.data.length);
+      putBytes(ptr, pkt.data.subarray(0, n));
+      writeSockaddr(srcPtr, addrlenPtr, pkt.addr, 0);
+      return n;
+    }
+    function icmpSetsockopt(level, opt) {
+      level = asI32(level);
+      opt = asI32(opt);
+      const accepted = level === SOL_SOCKET && (opt === SO_REUSEADDR || opt === SO_BROADCAST || opt === SO_SNDBUF || opt === SO_RCVBUF || opt === SO_KEEPALIVE) || level === 0 && opt === IP_TTL;
+      return accepted ? 0 : -EI.ENOPROTOOPT;
+    }
+    function icmpGetsockopt(optvalPtr, optlenPtr) {
+      const buf = import_buffer.Buffer.alloc(4);
+      if (optvalPtr) putBytes(optvalPtr, buf);
+      if (optlenPtr) {
+        const len = import_buffer.Buffer.alloc(4);
+        len.writeUInt32LE(4, 0);
+        putBytes(optlenPtr, len);
+      }
+      return 0;
+    }
     function sysShutdown(fd, how) {
       const desc = vfs2._get(fd);
       if (desc.kind === "ninet") return netShutdownDesc(desc, how);
+      if (desc.kind === "icmp") {
+        how = asI32(how);
+        if (how !== SHUT_RD && how !== SHUT_WR && how !== SHUT_RDWR) return -errno.EINVAL;
+        if (how === SHUT_RD || how === SHUT_RDWR) {
+          desc.shutRD = true;
+          desc.queue.length = 0;
+          desc.bytes = 0;
+        }
+        if (how === SHUT_WR || how === SHUT_RDWR) desc.shutWR = true;
+        return 0;
+      }
       const sk = inetDesc(fd).sock;
       how = asI32(how);
       if (how !== SHUT_RD && how !== SHUT_WR && how !== SHUT_RDWR) return -errno.EINVAL;
@@ -18334,6 +18661,11 @@ function runWasm(wasmPath, options = {}) {
         return netSendFrom(vfs2._get(fd), ptr, len, 0, 0);
       }
       if (kind === "inet") return inetWrite(fd, ptr, len);
+      if (kind === "icmp") {
+        const desc = vfs2._get(fd);
+        if (!desc.peer) return -EI.ENOTCONN;
+        return icmpSendFrom(desc, ptr, len, 0, 0);
+      }
       if (kind === "pty") return ptyWrite(fd, ptr, len);
       if (kind === "pipe" || kind === "socket") return pipeWrite(fd, ptr, len);
       return vfs2.write(asI32(fd), getBytes(ptr, len));
@@ -18350,6 +18682,7 @@ function runWasm(wasmPath, options = {}) {
         return netRecvInto(desc, ptr, len, 0, 0, false);
       }
       if (kind === "inet") return inetRead(fd, ptr, len);
+      if (kind === "icmp") return icmpRecvInto(vfs2._get(fd), ptr, len, 0, 0, false);
       if (isPipeFd(fd)) return pipeRead(fd, ptr, len);
       if (proc.signalResumeRead && asI32(fd) === 0 && kind === "std") {
         proc.signalResumeRead = false;
@@ -18374,7 +18707,7 @@ function runWasm(wasmPath, options = {}) {
         let n;
         try {
           const kind = vfs2._get(fd).kind;
-          n = kind === "ninet" ? netSendFrom(vfs2._get(fd), bufPtr, bufLen, 0, 0) : kind === "inet" ? inetWrite(fd, bufPtr, bufLen) : kind === "pty" ? ptyWrite(fd, bufPtr, bufLen) : isPipeFd(fd) ? pipeWrite(fd, bufPtr, bufLen) : vfs2.write(asI32(fd), getBytes(bufPtr, bufLen));
+          n = kind === "ninet" ? netSendFrom(vfs2._get(fd), bufPtr, bufLen, 0, 0) : kind === "inet" ? inetWrite(fd, bufPtr, bufLen) : kind === "icmp" ? vfs2._get(fd).peer ? icmpSendFrom(vfs2._get(fd), bufPtr, bufLen, 0, 0) : -EI.ENOTCONN : kind === "pty" ? ptyWrite(fd, bufPtr, bufLen) : isPipeFd(fd) ? pipeWrite(fd, bufPtr, bufLen) : vfs2.write(asI32(fd), getBytes(bufPtr, bufLen));
           if (n < 0) throw new VfsError(-n);
         } catch (err) {
           if (total > 0) return total;
@@ -18396,13 +18729,15 @@ function runWasm(wasmPath, options = {}) {
         if (bufLen < 0) return total > 0 ? total : -errno.EINVAL;
         if (bufLen === 0) continue;
         checkRange(bufPtr, bufLen);
-        const buf = isPipeFd(fd) ? null : import_buffer.Buffer.allocUnsafe(bufLen);
+        const buf = isPipeFd(fd) || vfs2._get(fd).kind === "icmp" ? null : import_buffer.Buffer.allocUnsafe(bufLen);
         let n;
         try {
           if (vfs2._get(fd).kind === "ninet") {
             n = netRecvInto(vfs2._get(fd), bufPtr, bufLen, 0, 0, false);
           } else if (vfs2._get(fd).kind === "inet") {
             n = inetRead(fd, bufPtr, bufLen);
+          } else if (vfs2._get(fd).kind === "icmp") {
+            n = icmpRecvInto(vfs2._get(fd), bufPtr, bufLen, 0, 0, false);
           } else if (isPipeFd(fd)) {
             n = pipeRead(fd, bufPtr, bufLen);
           } else {
@@ -18449,7 +18784,7 @@ function runWasm(wasmPath, options = {}) {
       return vfs2.close(fd);
     }
     function sysLlseek(fd, high, low, resultPtr, whence) {
-      if (isPipeFd(fd)) return -errno.ESPIPE;
+      if (isPipeFd(fd) || vfs2._get(fd).kind === "icmp") return -errno.ESPIPE;
       const offset = BigInt(asI32(high)) << 32n | BigInt(asU32(low));
       const next = vfs2.llseek(asI32(fd), offset, asI32(whence));
       checkRange(resultPtr, 8);
@@ -18467,6 +18802,12 @@ function runWasm(wasmPath, options = {}) {
           ...vfs2._syntheticStdKstat(),
           mode: 49152,
           size: BigInt(sk.bytes)
+        };
+      } else if (kind === "icmp") {
+        kstat = {
+          ...vfs2._syntheticStdKstat(),
+          mode: 49152,
+          size: BigInt(vfs2._get(fd).bytes)
         };
       } else if (isPipeFd(fd)) {
         const desc = vfs2._get(fd);
@@ -18676,6 +19017,7 @@ function runWasm(wasmPath, options = {}) {
       }
       if (desc.kind === "socket" || desc.kind === "pty") return desc.rpipe.data.length;
       if (desc.kind === "inet") return desc.sock.shutRD ? 0 : desc.sock.bytes;
+      if (desc.kind === "icmp") return desc.shutRD ? 0 : desc.bytes;
       if (desc.kind === "ninet") return null;
       if (desc.kind === "dev") {
         return (desc.flags & 3) === 1 ? 0 : 1;
@@ -18712,6 +19054,7 @@ function runWasm(wasmPath, options = {}) {
         return pipeEndCount(desc.wpipe, "read") > 0;
       }
       if (desc.kind === "inet") return !desc.sock.shutWR;
+      if (desc.kind === "icmp") return !desc.shutWR;
       if (desc.kind === "ninet") return !desc.shutWR;
       if (desc.kind === "dev") return (desc.flags & 3) !== 0;
       if (desc.kind === "std") return desc.hostFd === 1 || desc.hostFd === 2;
@@ -18738,12 +19081,87 @@ function runWasm(wasmPath, options = {}) {
       buf.writeUInt16LE(cols, 2);
       return buf;
     }
+    function putI32(ptr, value) {
+      const buf = import_buffer.Buffer.alloc(4);
+      buf.writeInt32LE(value | 0, 0);
+      putBytes(ptr, buf);
+    }
+    function ifNameAt(ptr) {
+      const raw = getBytes(ptr, IFNAMSIZ);
+      const end = raw.indexOf(0);
+      return raw.toString("latin1", 0, end < 0 ? raw.length : end);
+    }
+    function sysIfIoctl(request, ptr) {
+      const base = asU32(ptr);
+      if (request === SIOCGIFCONF) {
+        if (!base) return -errno.EFAULT;
+        const cap = getI32(base);
+        if (cap < 0) return -errno.EINVAL;
+        let used = 0;
+        if (cap >= IFREQ_SIZE) {
+          const bufPtr = getU32(base + 4);
+          if (!bufPtr) return -errno.EFAULT;
+          checkRange(bufPtr, IFREQ_SIZE);
+          const req = import_buffer.Buffer.alloc(IFREQ_SIZE);
+          req.write(LO_IFNAME, 0, "latin1");
+          sockaddrIn(IN_ADDR_LOOPBACK, 0).copy(req, IFNAMSIZ);
+          putBytes(bufPtr, req);
+          used = IFREQ_SIZE;
+        }
+        putI32(base, used);
+        return 0;
+      }
+      if (!base) return -errno.EFAULT;
+      if (ifNameAt(base) !== LO_IFNAME) return -errno.ENODEV;
+      const union = base + IFNAMSIZ;
+      switch (request) {
+        case SIOCGIFFLAGS: {
+          const buf = import_buffer.Buffer.alloc(2);
+          buf.writeInt16LE(LO_IFACE_FLAGS, 0);
+          putBytes(union, buf);
+          return 0;
+        }
+        case SIOCGIFADDR:
+        case SIOCGIFDSTADDR:
+          putBytes(union, sockaddrIn(IN_ADDR_LOOPBACK, 0));
+          return 0;
+        case SIOCGIFBRDADDR:
+          putBytes(union, sockaddrIn(IN_ADDR_ANY, 0));
+          return 0;
+        case SIOCGIFNETMASK:
+          putBytes(union, sockaddrIn(LO_NETMASK, 0));
+          return 0;
+        case SIOCGIFHWADDR: {
+          const sa = import_buffer.Buffer.alloc(SOCKADDR_IN_SIZE);
+          sa.writeUInt16LE(ARPHRD_LOOPBACK, 0);
+          putBytes(union, sa);
+          return 0;
+        }
+        case SIOCGIFMETRIC:
+          putI32(union, 0);
+          return 0;
+        case SIOCGIFMTU:
+          putI32(union, LO_MTU);
+          return 0;
+        case SIOCGIFTXQLEN:
+          putI32(union, LO_TXQLEN);
+          return 0;
+        case SIOCGIFMAP:
+          putBytes(union, import_buffer.Buffer.alloc(IFMAP_SIZE));
+          return 0;
+        default:
+          return -errno.ENOTTY;
+      }
+    }
     function sysIoctl(fd, request, ptr) {
       fd = asI32(fd);
       request = asU32(request);
       const desc = vfs2._get(fd);
       const ptyDesc = desc.kind === "pty" ? desc : null;
       const hostFd = desc.kind === "std" ? desc.hostFd : -1;
+      if ((desc.kind === "inet" || desc.kind === "ninet") && IF_IOCTLS.has(request)) {
+        return sysIfIoctl(request, ptr);
+      }
       switch (request) {
         case TCGETS: {
           if (ptyDesc) {
@@ -18804,15 +19222,15 @@ function runWasm(wasmPath, options = {}) {
         case 2:
           return vfs2.setFdFlags(fd, arg);
         case 3: {
-          if (isPipeFd(fd)) {
+          if (isPipeFd(fd) || vfs2._get(fd).kind === "icmp") {
             const desc = vfs2._get(fd);
-            const base = desc.kind === "socket" || desc.kind === "pty" || desc.kind === "inet" ? openFlags.RDWR : desc.endpoint === "read" ? openFlags.RDONLY : openFlags.WRONLY;
+            const base = desc.kind === "socket" || desc.kind === "pty" || desc.kind === "inet" || desc.kind === "icmp" ? openFlags.RDWR : desc.endpoint === "read" ? openFlags.RDONLY : openFlags.WRONLY;
             return base | (desc.statusFlags ?? 0) | (desc.nonblock ? openFlags.NONBLOCK : 0);
           }
           return vfs2.flagsOf(fd);
         }
         case 4:
-          if (isPipeFd(fd)) {
+          if (isPipeFd(fd) || vfs2._get(fd).kind === "icmp") {
             vfs2._get(fd).statusFlags = arg & ~openFlags.ACCMODE;
             return 0;
           }
@@ -19502,6 +19920,11 @@ function runWasm(wasmPath, options = {}) {
         // no ancillary data; iovec paths are real
         case SYS_RECVMSG: {
           const desc = vfs2._get(asI32(a1));
+          if (desc.kind === "icmp") {
+            if (nr === SYS_SETSOCKOPT) return icmpSetsockopt(a2, a3);
+            if (nr === SYS_GETSOCKOPT) return icmpGetsockopt(a4, a5);
+            return -EI.EOPNOTSUPP;
+          }
           if (desc.kind === "inet" || desc.kind === "socket") {
             return -EI.EOPNOTSUPP;
           }
@@ -19810,6 +20233,17 @@ if (invokedAsCli) {
 
 // tools/wasm-alpine-pages/browser/entry-worker.mjs
 var startedAt = Date.now();
+var GUEST_LS_COLORS = "rs=0:di=01;34:ln=01;36:mh=00:pi=40;33:so=01;35:do=01;35:bd=40;33;01:cd=40;33;01:or=40;31;01:mi=00:su=37;41:sg=30;43:ca=30;41:tw=30;42:ow=34;42:st=37;44:ex=01;32";
+var GUEST_ENV = {
+  PATH: "/bin:/usr/bin",
+  HOME: "/home/user",
+  TERM: "xterm-256color",
+  LS_COLORS: GUEST_LS_COLORS,
+  ENV: "/etc/profile",
+  // Guest-owned, cwd-aware prompt: ASH_EXPAND_PRMT re-expands ${PWD}
+  // each time ash prints PS1.  Never hardcode "/ # ".
+  PS1: "${PWD} # "
+};
 var WORKER_ENV = {
   scope: (() => {
     try {
@@ -20078,14 +20512,7 @@ async function main() {
       root: "/",
       cwd: "/home/user",
       argv: ["/bin/sh"],
-      env: {
-        PATH: "/bin:/usr/bin",
-        HOME: "/home/user",
-        TERM: "xterm-256color",
-        // Guest-owned, cwd-aware prompt: ASH_EXPAND_PRMT re-expands
-        // ${PWD} each time ash prints PS1.  Never hardcode "/ # ".
-        PS1: "${PWD} # "
-      },
+      env: GUEST_ENV,
       hostExec: { enabled: false },
       net: bridge.ready
     }
@@ -20097,12 +20524,7 @@ async function main() {
       root: "/",
       cwd: "/home/user",
       argv: ["/bin/sh"],
-      env: {
-        PATH: "/bin:/usr/bin",
-        HOME: "/home/user",
-        TERM: "xterm-256color",
-        PS1: "${PWD} # "
-      },
+      env: GUEST_ENV,
       // V1-V3 host process spawn is deliberately OFF: every applet must
       // be the guest wasm module executed by the in-Worker host.
       hostExec: { enabled: false },

@@ -18,6 +18,10 @@
  *      local DoH endpoint must have been queried for exactly this name (at
  *      least one A record) and the HTTPS server must have received
  *      `servername === wget.wasm.test`; any failure here fails the check;
+ *   c2) `curl -sS https://<DoH name>/...` (the generated /usr/bin/curl front
+ *      end, not libcurl) reaches the same local HTTPS server over the same
+ *      relay + internal TLS path and prints the real body, while surfacing
+ *      the "TLS certificate validation not implemented" boundary;
  *   d) `wget` on a refused relay fails visibly instead of hanging (the guest
  *      gets a clean error and the shell prompt returns).
  *
@@ -27,7 +31,7 @@
  * Everything is local: the site, the relay, the HTTP/HTTPS targets and the
  * DoH endpoint are started by this script.  No public relay/resolver is used.
  *
- * Success ends with exactly:  PASS: wasm-alpine browser wget http+https+dns
+ * Success ends with exactly:  PASS: wasm-alpine browser wget+curl http+https+dns
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -62,10 +66,12 @@ const HTTPS_PATH = '/wget-https';
 const HTTPS_BODY = 'WASM-ALPINE-WGET-HTTPS-OK';
 const DNS_PATH = '/wget-dns';
 const DNS_BODY = 'WASM-ALPINE-WGET-DNS-TLS-OK';
+const CURL_PATH = '/wget-curl';
+const CURL_BODY = 'WASM-ALPINE-CURL-HTTPS-OK';
 const NS_NAME = 'wget.wasm.test';
 const NS_ADDR = '127.0.0.1';
 const TLS_NOTE_RE = /TLS certificate validation not implemented/i;
-const EXPECTED_ASSET_VERSION = '11';
+const EXPECTED_ASSET_VERSION = '12';
 
 const PROMPT_LINE_RE = /^(?:\/|~)[^\n]* #\s*$/;
 const PROMPT_ANY_RE = /^(?:\/|~)[^\n]* #\s*$/m;
@@ -295,7 +301,11 @@ function startHttpsTarget(certDir) {
 			protocol: request.socket.getProtocol ? request.socket.getProtocol() : null,
 			servername: request.socket.servername || null,
 		});
-		const body = Buffer.from(request.url === DNS_PATH ? DNS_BODY + '\n' : HTTPS_BODY + '\n');
+		const body = Buffer.from(request.url === DNS_PATH
+			? DNS_BODY + '\n'
+			: request.url === CURL_PATH
+				? CURL_BODY + '\n'
+				: HTTPS_BODY + '\n');
 		response.writeHead(200, {
 			'Content-Type': 'text/plain',
 			'Content-Length': body.length,
@@ -931,6 +941,50 @@ async function main() {
 		log('assertion: getaddrinfo -> musl resolver -> UDP:53 -> DoH -> relay TCP -> ' +
 			'SNI ' + NS_NAME + ' -> internal TLS in the guest');
 
+		/* ---- (c2) curl front end: real /bin/wget, real HTTPS body ------ */
+		//
+		// /usr/bin/curl is a generated POSIX-sh front end (not libcurl).  The
+		// interactive ash gets it from the real script (or the /etc/profile
+		// function on hosts that cannot exec a shebang); either way the body
+		// must come from the same relay + internal TLS path as wget.
+		const curlResult = await runWget(
+			cdp,
+			'curl -sS https://' + NS_NAME + ':' + httpsTarget.port + CURL_PATH,
+			CURL_BODY,
+			'curl https body ' + CURL_BODY + ' and returning prompt'
+		);
+		const curlFresh = freshText(curlResult.value, curlResult.mark);
+		for (const line of linesOf(curlFresh)
+			.filter((line) => line.includes(CURL_BODY) || TLS_NOTE_RE.test(line))
+			.slice(-4)) {
+			log('guest curl: ' + JSON.stringify(stripPromptPrefix(line)));
+		}
+		const curlRequest = httpsTarget.state.requests.find((entry) =>
+			entry.method === 'GET' && entry.url === CURL_PATH);
+		if (!curlRequest) {
+			throw new Error('the local HTTPS server never saw the curl GET ' + CURL_PATH +
+				': ' + JSON.stringify(httpsTarget.state.requests));
+		}
+		if (!curlRequest.encrypted || curlRequest.servername !== NS_NAME) {
+			throw new Error('the curl request did not arrive over TLS with SNI ' + NS_NAME +
+				': ' + JSON.stringify(curlRequest));
+		}
+		if (!findLine(curlFresh, new RegExp(CURL_BODY)).length) {
+			throw new Error('curl did not print the real body ' + CURL_BODY +
+				'; tail:\n' + truncate(linesOf(curlFresh).slice(-20).join('\n'), 2500));
+		}
+		if (!findLine(curlFresh, TLS_NOTE_RE).length) {
+			throw new Error('curl did not surface the BusyBox internal-TLS note with -sS; ' +
+				'tail:\n' + truncate(linesOf(curlFresh).slice(-20).join('\n'), 2500));
+		}
+		if (/unsupported option|not found|No such file/i.test(curlFresh)) {
+			throw new Error('curl is not usable in the guest shell: ' +
+				truncate(linesOf(curlFresh).slice(-20).join('\n'), 2500));
+		}
+		log('curl request: ' + JSON.stringify(curlRequest));
+		log('assertion: curl -sS fetched the real HTTPS body through /bin/wget ' +
+			'(not libcurl) and printed the internal-TLS boundary');
+
 		/* ---- (d) refused relay: visible failure, no hang --------------- */
 		const deadPort = await closedPort();
 		const badPageUrl = site.url +
@@ -970,7 +1024,7 @@ async function main() {
 			(Date.now() - startedFail) + 'ms and the prompt returned (no hang)');
 
 		clearTimeout(watchdog);
-		console.log('PASS: wasm-alpine browser wget http+https+dns');
+		console.log('PASS: wasm-alpine browser wget+curl http+https+dns');
 	} catch (error) {
 		const lastProbe = cdp ? await probe(cdp).catch(() => null) : null;
 		await dumpDiagnostics(lastProbe);

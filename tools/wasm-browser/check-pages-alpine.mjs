@@ -8,14 +8,15 @@
  * No browser and no network are required.  It proves, against the assembled
  * directory, that:
  *   1. index.html is the wasm Alpine BusyBox TTY page, references only
- *      relative local assets, has no root-absolute reference or CDN, and has
- *      a footer link to licenses/;
+ *      relative local assets, has no root-absolute reference or CDN, has a
+ *      footer link to licenses/, and has a visible ./agent.html uya-agent link;
  *   2. the Alpine page runtime assets (including config.js, the empty
  *      __B3_DEFAULTS__ shell deployed with the site, and the nested
  *      net-worker.bundle.js), the image manifest, image/bin/busybox,
- *      image/usr/bin/apk, the local /repo/wasm wasm package repository,
- *      the licenses/NOTICE + upstream license texts, and (for a full Pages
- *      dist) vendor/xterm/xterm.js and coi-serviceworker.js are present;
+ *      image/usr/bin/apk, image/usr/bin/curl, the local /repo/wasm wasm
+ *      package repository, the licenses/NOTICE + upstream license texts, and
+ *      (for a full Pages dist) vendor/xterm/xterm.js and coi-serviceworker.js
+ *      are present;
  *   2a. index.html loads the synchronous config.js and index.html, the page's
  *      tty-layout import and its Worker URL all carry the same ASSET_VERSION
  *      query, so a new page cannot reuse a stale cached Worker (the
@@ -25,13 +26,16 @@
  *      size and sha256, /etc/apk/arch is wasm32, the hello package is a
  *      gzip-compressed wasm-only package (never an x86 ELF), and licenses/
  *      is NOT listed as a guest image entry;
- *   4. the page help names the real 46 BusyBox applets, /usr/bin/apk and
- *      /repo/wasm, and says official x86_64 packages are not usable;
+ *   4. the page help names the real 48 BusyBox applets, /usr/bin/apk,
+ *      /repo/wasm, the curl wget-compatible subset, ifconfig/ping, Tab
+ *      completion, colored ls and the uya-agent page, and says official
+ *      x86_64 packages are not usable;
  *   5. the deployment NOTICE names the real pins (BusyBox 1.38.0, apk-tools
  *      2.14.13, musl commit, zlib 1.3.2), the GPL-2.0-only source offer, and
  *      the "not official Alpine" / "not legal advice" statements;
  *   6. the legacy uya-agent TUI is still published as agent.html when this is
  *      a full web/dist tree (web/alpine itself is only the Alpine source);
+ *      index.html links to it in both trees;
  *   7. a plain static HTTP server returns 200 for the page, bundle, manifest,
  *      busybox, apk, repo index/package, and every NOTICE/license file, with
  *      the expected bytes.
@@ -50,8 +54,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
 const WEB = path.join(REPO_ROOT, 'web');
 const DEFAULT_ROOT = path.join(WEB, 'alpine');
-const EXPECTED_ASSET_VERSION = '11';
-const EXPECTED_APPLET_COUNT = 46;
+const EXPECTED_ASSET_VERSION = '12';
+const EXPECTED_APPLET_COUNT = 48;
 
 /* License/NOTICE files are Pages-root static assets, not guest files.  They
  * are required in both the committed web/alpine source tree and a web/dist
@@ -79,6 +83,7 @@ const ALPINE_REQUIRED_FILES = [
   'image.json',
   'image/bin/busybox',
   'image/usr/bin/apk',
+  'image/usr/bin/curl',
   'image/etc/apk/arch',
   'image/lib/apk/db/installed',
   'image/repo/wasm/wasm32/APKINDEX.tar.gz',
@@ -101,6 +106,7 @@ const ALPINE_HTTP_PATHS = [
   '/image.json',
   '/image/bin/busybox',
   '/image/usr/bin/apk',
+  '/image/usr/bin/curl',
   '/image/repo/wasm/wasm32/APKINDEX.tar.gz',
   '/image/repo/wasm/wasm32/hello-1.0-r0.apk',
   ...LICENSE_FILES.map((rel) => '/' + rel),
@@ -190,11 +196,21 @@ async function checkAlpinePage(root, dist) {
   if (/https?:\/\/(?:cdn|unpkg|cdnjs|jsdelivr)\./i.test(html)) {
     throw new Error('index.html references a CDN');
   }
-  if (!/\b46\b/.test(html)) {
-    throw new Error('index.html does not state the real 46-applet count');
+  if (!new RegExp('\\b' + EXPECTED_APPLET_COUNT + '\\b').test(html)) {
+    throw new Error('index.html does not state the real ' +
+      EXPECTED_APPLET_COUNT + '-applet count');
+  }
+  if (/\b46\b/.test(html)) {
+    throw new Error('index.html still carries the stale 46-applet text');
   }
   if (!/\/usr\/bin\/apk/.test(html) || !/\/repo\/wasm/.test(html)) {
     throw new Error('index.html does not document /usr/bin/apk and /repo/wasm');
+  }
+  if (!/(?:href)\s*=\s*["'](?:\.\/)?agent\.html(?:[?#][^"']*)?["']/i.test(html)) {
+    throw new Error('index.html has no visible ./agent.html link (uya-agent TUI)');
+  }
+  if (!/uya-agent\s+TUI/i.test(html)) {
+    throw new Error('index.html does not label the agent.html link "uya-agent TUI"');
   }
   if (/23 BusyBox applets/i.test(html)) {
     throw new Error('index.html still carries the stale 23-applet help text');
@@ -235,6 +251,9 @@ async function checkAlpinePage(root, dist) {
     }
     const st = await fsp.stat(target).catch(() => null);
     if (!st || !st.isFile()) {
+      // agent.html is a full-Pages/dist asset; web/alpine is only the Alpine
+      // source tree, so the footer link may point at the dist sibling.
+      if (!dist && rel === 'agent.html') continue;
       throw new Error('index.html references a missing local asset: ' + value);
     }
     refs.push(rel);
@@ -298,12 +317,29 @@ async function checkAlpineScript(root, dist, html) {
       !/Official Alpine x86_64 packages are NOT usable/.test(script)) {
     throw new Error('alpine-page.js help does not describe apk/repo/x86 limits');
   }
+  for (const [needle, label] of [
+    ['ifconfig:', 'ifconfig help'],
+    ['ping:', 'ping help'],
+    ['curl:', 'curl help'],
+    ['Tab completes', 'Tab completion help'],
+    ['LS_COLORS', 'colored ls help'],
+    ['agent.html', 'uya-agent link help'],
+  ]) {
+    if (!script.includes(needle)) {
+      throw new Error('alpine-page.js help does not mention ' + label);
+    }
+  }
   const appletMatch = /const APPLETS\s*=\s*\[([\s\S]*?)\];/.exec(script);
   if (!appletMatch) throw new Error('alpine-page.js has no APPLETS array');
   const applets = [...appletMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
   if (applets.length !== EXPECTED_APPLET_COUNT) {
     throw new Error('alpine-page.js lists ' + applets.length +
       ' BusyBox applets, expected ' + EXPECTED_APPLET_COUNT);
+  }
+  for (const required of ['ifconfig', 'ping']) {
+    if (!applets.includes(required)) {
+      throw new Error('alpine-page.js APPLETS is missing ' + required);
+    }
   }
   const workerRe = /new\s+Worker\s*\(\s*['"]([^'"]+)['"]/;
   const worker = workerRe.exec(script);
@@ -447,6 +483,19 @@ async function checkImage(root) {
     throw new Error('image/usr/bin/apk sha256 does not match image.json');
   }
 
+  /* /usr/bin/curl is the generated wget-compatible shell front end, not a
+   * BusyBox applet.  It must be published with its real bytes and mode. */
+  const curl = await checkManifestFile('/usr/bin/curl', 'curl', 100);
+  const curlMode = String(curl.entry.mode || '');
+  if (curlMode && !/[75]55$/.test(curlMode)) {
+    throw new Error('/usr/bin/curl mode ' + curlMode + ' is not executable 755');
+  }
+  const curlText = curl.bytes.toString('utf8');
+  if (!/^#!\/bin\/sh/.test(curlText) || !/exec\s+"\$@"/.test(curlText) ||
+      !/\/bin\/wget/.test(curlText)) {
+    throw new Error('/usr/bin/curl is not the generated sh -> /bin/wget front end');
+  }
+
   const repoIndex = await checkManifestFile(
     '/repo/wasm/wasm32/APKINDEX.tar.gz', 'repo index', 1);
   const repoPackage = await checkManifestFile(
@@ -483,6 +532,8 @@ async function checkImage(root) {
     busyboxSha256: sha256(busybox.bytes),
     apkBytes: apk.bytesLength,
     apkSha256: sha256(apk.bytes),
+    curlBytes: curl.bytesLength,
+    curlSha256: sha256(curl.bytes),
     repoIndexBytes: repoIndex.bytesLength,
     repoPackageBytes: repoPackage.bytesLength,
     applets: Number.isInteger(manifest.busybox &&
