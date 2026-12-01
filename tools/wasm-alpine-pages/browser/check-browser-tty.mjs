@@ -17,7 +17,7 @@
  *      `echo ALPINE-WASM-OK`; the guest still produces a separate, real
  *      `ALPINE-WASM-OK` output line (not the command echo), and `ls /bin`
  *      lists busybox - all executed by the wasm guest;
- *   5. `help` is served by the page as a local `[help]` block (43 BusyBox
+ *   5. `help` is served by the page as a local `[help]` block (45 BusyBox
  *      applets, busybox --list, apk + /repo/wasm, missing git/wget) that never
  *      enters the guest transcript, and the guest still runs `ls /bin`
  *      afterwards;
@@ -46,7 +46,7 @@
  *      query, so a stale cached Worker cannot silently pair with a new page;
  *  11. then `close()` keeps the EOF rc=0 semantics.
  *
- * Success ends with exactly:  PASS: wasm-alpine 43-applet apk userland
+ * Success ends with exactly:  PASS: wasm-alpine 45-applet apk userland
  * Failure prints page console / Worker error / terminal tail and exits 1.
  */
 import { spawn, spawnSync } from 'node:child_process';
@@ -73,8 +73,8 @@ const COMMAND_TIMEOUT_MS =
 	Number(process.env.ALPINE_TTY_COMMAND_TIMEOUT_MS || 30000) || 30000;
 const EXPECTED_ECHO = 'ALPINE-WASM-OK';
 const EXPECTED_BANNER = 'BusyBox v1.38.0';
-const EXPECTED_APPLET_COUNT = 43;
-const EXPECTED_ASSET_VERSION = '8';
+const EXPECTED_APPLET_COUNT = 45;
+const EXPECTED_ASSET_VERSION = '9';
 const EXPECTED_INITIAL_PROMPT = '/home/user #';
 const PROMPT_LINE_RE = /^(?:\/|~)[^\n]* #\s*$/;
 const PROMPT_ANY_RE = /^(?:\/|~)[^\n]* #\s*$/m;
@@ -1595,7 +1595,7 @@ async function main() {
 		console.log(linesOf(transcript).slice(-25).join('\n'));
 
 		await cleanup();
-		console.log('PASS: wasm-alpine 43-applet apk userland');
+		console.log('PASS: wasm-alpine 45-applet apk userland');
 		return 0;
 	} catch (error) {
 		const reason = (error && error.message) || String(error);

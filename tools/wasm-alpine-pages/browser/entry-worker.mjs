@@ -28,6 +28,7 @@ import {
 	ttyRows,
 } from './tty-state.mjs';
 import { TTY_INDEX as I, attachTtyViews } from './tty-layout.mjs';
+import { createNetBridge } from './net-bridge.mjs';
 import { runWasm } from '../../wasm-linux/linux-host.mjs';
 
 const startedAt = Date.now();
@@ -94,12 +95,32 @@ self.addEventListener('message', (event) => {
 
 /* ---- stats --------------------------------------------------------------- */
 
+let bridge = null;
 let lastStatsAt = 0;
+let lastNetStatsAt = 0;
+let lastNetStats = null;
+
+/**
+ * View of the nested network worker for the page's stats messages.  Forced on
+ * every publish: a cached snapshot can predate a failure that just made the
+ * guest print its error, and the page should show the real counters at that
+ * point.  Every call is a SAB round trip, and this Worker is synchronous, so it
+ * can only run while no other bridge call is in flight.
+ */
+function netStats(force) {
+	if (!bridge) return null;
+	const now = Date.now();
+	if (!force && now - lastNetStatsAt < 400) return lastNetStats;
+	lastNetStatsAt = now;
+	lastNetStats = bridge.stats();
+	return lastNetStats;
+}
+
 function publishStats(stats, force) {
 	const now = Date.now();
 	if (!force && now - lastStatsAt < 120) return;
 	lastStatsAt = now;
-	post({ type: 'stats', ...stats, elapsedMs: now - startedAt });
+	post({ type: 'stats', ...stats, net: netStats(true), elapsedMs: now - startedAt });
 }
 
 /* ---- image --------------------------------------------------------------- */
@@ -237,6 +258,45 @@ async function main() {
 		sabBytes: config.sab.byteLength,
 	});
 
+	/*
+	 * Start the nested network worker BEFORE runWasm().  The guest is
+	 * synchronous: once it is parked in Atomics.wait() inside a syscall this
+	 * thread cannot service WebSocket/fetch events, so the relay and DoH need
+	 * their own thread.  The handshake is awaited (not Atomics.wait'ed):
+	 * Chromium finishes starting a nested worker from the parent's event loop,
+	 * so this thread must yield while the child comes up.  The handshake is
+	 * bounded; if it fails the guest keeps the loopback-only AF_INET model
+	 * instead of blocking on an absent bridge.
+	 */
+	const assetVersion = String(
+		config.assetVersion ||
+		(() => {
+			try {
+				return new URL(self.location.href).searchParams.get('v') || '';
+			} catch {
+				return '';
+			}
+		})() ||
+		'dev'
+	);
+	bridge = await createNetBridge({
+		workerUrl: new URL(
+			`./net-worker.bundle.js?v=${encodeURIComponent(assetVersion)}`,
+			self.location.href
+		).href,
+		config: config.net || {},
+		readyTimeoutMs: 2500,
+	});
+	post({
+		type: 'stage',
+		stage: 'net-bridge',
+		ready: bridge.ready,
+		error: bridge.error,
+		workerUrl: bridge.workerUrl,
+		relay: String(config.net?.relayUrl || ''),
+		doh: Array.isArray(config.net?.dohEndpoints) ? config.net.dohEndpoints.length : null,
+	});
+
 	const baseUrl = new URL('./', self.location.href);
 	const manifest = await fetchManifest(baseUrl);
 	post({
@@ -294,6 +354,7 @@ async function main() {
 				PS1: '${PWD} # ',
 			},
 			hostExec: { enabled: false },
+			net: bridge.ready,
 		},
 	});
 
@@ -313,6 +374,9 @@ async function main() {
 			// V1-V3 host process spawn is deliberately OFF: every applet must
 			// be the guest wasm module executed by the in-Worker host.
 			hostExec: { enabled: false },
+			// Real AF_INET via the nested worker when its handshake succeeded;
+			// absent keeps the host's loopback-only datagram model.
+			net: bridge.net ?? undefined,
 			verbose: false,
 		});
 	} catch (err) {
@@ -325,11 +389,17 @@ async function main() {
 	Atomics.notify(ctrl, I.OUT_CLOSED);
 	const stats = ttyStats();
 	publishStats(stats, true);
+	const finalNet = netStats(true);
+	if (bridge) {
+		bridge.terminate();
+		bridge = null;
+	}
 	post({
 		type: 'exit',
 		rc,
 		error,
 		stats,
+		net: finalNet,
 		hostStdout: __hostStdout(),
 		hostStderr: __hostStderr(),
 		elapsedMs: Date.now() - startedAt,

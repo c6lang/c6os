@@ -73,10 +73,12 @@
  *   134 rt_sigaction   135 rt_sigprocmask (mask bookkeeping)
  *   160 uname           166 umask           169 gettimeofday
  *   172 getpid          173 getppid         174..177 get*id
- *   178 gettid          198 socket (AF_INET/SOCK_DGRAM loopback only)
+ *   178 gettid          198 socket (AF_INET: loopback UDP or options.net)
  *   199 socketpair (AF_UNIX only: real duplex in-memory fds)
  *   200 bind 203 connect 204 getsockname 205 getpeername
- *   206 sendto 207 recvfrom 210 shutdown (AF_INET/UDP only)
+ *   206 sendto 207 recvfrom 210 shutdown
+ *   208/209 setsockopt/getsockopt (bridge sockets: SO_ERROR + no-op options)
+ *   211/212 sendmsg/recvmsg (bridge sockets: iovec + msg_name, no control)
  *   214 brk             215 munmap          222 mmap
  *   226 mprotect        244 set_thread_area 245 wasm_get_args
  *   261 prlimit64       278 getrandom
@@ -191,6 +193,7 @@ function sigCatchable(sig) {
 const POLLIN = 0x0001;
 const POLLPRI = 0x0002;
 const POLLOUT = 0x0004;
+const POLLERR = 0x0008;
 const POLLNVAL = 0x0020;
 const POLLHUP = 0x0010;
 const POLLRDNORM = 0x0040;
@@ -224,8 +227,16 @@ const SYS_PTY_PAIR = 1001;
  * read/write/close/EOF are the real fd operations the guest already performs.
  * AF_INET is a real in-memory loopback datagram model: 16-byte sockaddr_in,
  * port binding conflicts, per-socket datagram queues and source addresses are
- * all guest-visible state.  SOCK_STREAM, sendmsg/recvmsg, socket options and
- * DNS are NOT emulated: they return honest errors, never fake success.
+ * all guest-visible state.  Without `options.net` the host models loopback
+ * only: SOCK_STREAM, sendmsg/recvmsg, socket options and DNS are NOT emulated
+ * and return honest errors, never fake success.
+ *
+ * `options.net` (optional, synchronous) is a bridge to a real network path:
+ * AF_INET SOCK_STREAM/SOCK_DGRAM syscalls are delegated to it instead.  In the
+ * browser it is backed by a nested Worker holding the WebSocket relay and DoH
+ * fetches, so a blocked guest read waits in Atomics.wait while another thread
+ * services the network.  The bridge only moves bytes: TLS, if a guest wants it,
+ * stays in the guest.
  */
 const SYS_SOCKET = 198;
 const SYS_SOCKETPAIR = 199;
@@ -246,7 +257,26 @@ const AF_UNIX = 1; // AF_LOCAL on Linux
 const AF_INET = 2;
 const SOCK_STREAM = 1;
 const SOCK_DGRAM = 2;
+const IPPROTO_TCP = 6;
 const IPPROTO_UDP = 17;
+const SOL_SOCKET = 1;
+/* Socket options the bridge path accepts as real no-ops: they change kernel
+ * buffering/keepalive policy, not who may read or write the connection. */
+const SO_REUSEADDR = 2;
+const SO_ERROR = 4;
+const SO_SNDBUF = 7;
+const SO_RCVBUF = 8;
+const SO_KEEPALIVE = 9;
+const SO_LINGER = 13;
+const TCP_NODELAY = 1;
+const IP_TTL = 2;
+const MSG_DONTWAIT = 0x40;
+const MSG_NOSIGNAL = 0x4000;
+/* A blocked bridge read/connect is bounded: without a deadline a dead relay or
+ * a server that never answers would hang the whole guest forever. */
+const NET_IO_TIMEOUT_MS = 60000;
+const NET_CONNECT_TIMEOUT_MS = 15000;
+const NET_POLL_SLICE_MS = 500;
 const SOCK_NONBLOCK = 0o4000;
 const SOCK_CLOEXEC = 0o20000000;
 /* sockaddr_in on musl wasm32: family@0 u16, port@2 BE u16, addr@4 BE u32. */
@@ -259,12 +289,14 @@ const UDP_QUEUE_MAX = 1024 * 1024;
 /* Linux errno values absent from vfs.mjs's errno table (asm-generic). */
 const EI = Object.freeze({
 	ENOTSOCK: 88,
+	ENOPROTOOPT: 92,
 	EPROTONOSUPPORT: 93,
 	ESOCKTNOSUPPORT: 94,
 	EOPNOTSUPP: 95,
 	EAFNOSUPPORT: 97,
 	EADDRINUSE: 98,
 	EADDRNOTAVAIL: 99,
+	ENETUNREACH: 101,
 	ENOBUFS: 105,
 	EISCONN: 106,
 	ENOTCONN: 107,
@@ -717,6 +749,8 @@ function createProcfs(host) {
  * @param {string} [options.root] host directory exported as guest "/"
  * @param {string} [options.cwd] initial guest cwd (default "/")
  * @param {boolean} [options.verbose] print the module's import/export lists
+ * @param {object} [options.net] synchronous network bridge (see below);
+ *   absent means AF_INET stays the in-memory loopback datagram model
  * @returns {number} process exit code requested by the guest
  */
 export function runWasm(wasmPath, options = {}) {
@@ -784,6 +818,87 @@ export function runWasm(wasmPath, options = {}) {
 
 	const procfs = createProcfs(host);
 	vfs.procfs = procfs;
+
+	/* ---- optional network bridge ----------------------------------------- */
+	/*
+	 * `options.net` is a *synchronous* bridge object (browser: SAB RPC to a
+	 * nested Worker; tests may pass a native one).  Methods and their results:
+	 *
+	 *   socket(fd, domain, type, protocol) -> 0 | -errno
+	 *   bind(fd, host, port)               -> 0 | -errno
+	 *   connect(fd, host, port)            -> 0 | -errno   (may complete async)
+	 *   send(fd, bytes)                    -> nbytes | -errno
+	 *   recv(fd, max)                      -> { n, bytes?, eof? }  n=0+eof is EOF
+	 *   sendto(fd, bytes, host, port)      -> nbytes | -errno
+	 *   recvfrom(fd, max)                  -> { n, bytes?, host?, port? }
+	 *   close(fd) / shutdown(fd, how)      -> 0 | -errno
+	 *   getsockname(fd) / getpeername(fd)  -> { host, port } | null
+	 *   getsockopt(fd, level, opt)         -> value | -errno
+	 *   poll(fd, events, timeoutMs)        -> revents (blocking up to timeoutMs)
+	 *   stats?()                           -> opaque diagnostics object
+	 *
+	 * Guest fd numbers are allocated by the VFS fd table *first* and then
+	 * handed to the bridge, so net.socket(fd, ...) always receives exactly the
+	 * number the guest's socket(2) returned.  dup/fork keep that bridge id;
+	 * only the last VFS reference closes the underlying connection.  Because
+	 * the id is the guest fd number, a socket must not be held open only
+	 * through a dup while the original number is closed and reused; nc,
+	 * nslookup and the shell never do that.
+	 */
+	const net = options.net ?? null;
+
+	/** A thrown bridge error -> Linux -errno (bridge returns are already negative). */
+	function netErrorValue(err) {
+		if (err && Number.isInteger(err.syserrno)) return err.syserrno;
+		if (err && Number.isInteger(err.errno)) {
+			return err.errno < 0 ? err.errno : -err.errno;
+		}
+		const code = err && err.code;
+		if (typeof code === 'string') {
+			if (Object.prototype.hasOwnProperty.call(EI, code)) return -EI[code];
+			if (Object.prototype.hasOwnProperty.call(E, code)) return -E[code];
+		}
+		return -E.EIO;
+	}
+
+	/** Call one bridge method and normalise "number | thrown error" to -errno. */
+	function netCall(method, args) {
+		if (!net) return -E.ENOSYS;
+		if (typeof net[method] !== 'function') return -EI.EOPNOTSUPP;
+		try {
+			const value = net[method](...args);
+			return typeof value === 'number' ? value : (value == null ? 0 : value);
+		} catch (err) {
+			if (DEBUG) {
+				console.error(`[linux-host] net.${method} failed: ${err?.message ?? err}`);
+			}
+			return netErrorValue(err);
+		}
+	}
+
+	/** Drop one VFS reference to a bridge socket; the last one really closes it. */
+	function releaseNetFd(desc) {
+		desc.refs = (desc.refs ?? 1) - 1;
+		if (desc.refs > 0) return;
+		if (net) netCall('close', [desc.netFd]);
+	}
+
+	function ipv4Text(addr) {
+		const value = addr >>> 0;
+		return [24, 16, 8, 0].map((shift) => (value >>> shift) & 0xff).join('.');
+	}
+
+	function ipv4Value(text) {
+		const parts = String(text ?? '').trim().split('.');
+		if (parts.length !== 4) return IN_ADDR_ANY;
+		let value = 0;
+		for (const part of parts) {
+			const octet = Number(part);
+			if (!Number.isInteger(octet) || octet < 0 || octet > 255) return IN_ADDR_ANY;
+			value = ((value << 8) | octet) >>> 0;
+		}
+		return value;
+	}
 
 	/* ---- guest-visible kernel log (dmesg) -------------------------------- */
 
@@ -872,7 +987,8 @@ export function runWasm(wasmPath, options = {}) {
 			if (!desc || !desc.cloexec) continue;
 			table.fds[fd] = null;
 			if (desc.kind === 'inet') socks.add(desc.sock);
-			table._release(desc);
+			if (desc.kind === 'ninet') releaseNetFd(desc);
+			else table._release(desc);
 		}
 		for (const sk of socks) {
 			if (inetFdCount(sk) === 0) wakeInetReaders(sk);
@@ -894,7 +1010,8 @@ export function runWasm(wasmPath, options = {}) {
 					pipes.add(desc.rpipe);
 					pipes.add(desc.wpipe);
 				}
-				table._release(desc);
+				if (desc.kind === 'ninet') releaseNetFd(desc);
+				else table._release(desc);
 			}
 		}
 		// A process exit may have dropped the last writer of a pipe.
@@ -1479,7 +1596,8 @@ export function runWasm(wasmPath, options = {}) {
 	function isPipeFd(fd) {
 		try {
 			const kind = vfs._get(fd).kind;
-			return kind === 'pipe' || kind === 'socket' || kind === 'pty' || kind === 'inet';
+			return kind === 'pipe' || kind === 'socket' || kind === 'pty' ||
+				kind === 'inet' || kind === 'ninet';
 		} catch {
 			return false;
 		}
@@ -1576,10 +1694,12 @@ export function runWasm(wasmPath, options = {}) {
 
 	function sysSocket(domain, type, protocol) {
 		if (asI32(domain) !== AF_INET) return -EI.EAFNOSUPPORT;
+		// A configured network bridge owns both stream and datagram sockets.
+		// Without it, only the in-memory loopback datagram model exists: do
+		// not pretend a datagram queue is a TCP connection.
+		if (net) return netSocket(domain, type, protocol);
 		const flags = asI32(type);
 		const baseType = flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
-		// SOCK_STREAM would need a real listen/accept/byte-stream model.  Do
-		// not pretend a datagram queue is a TCP connection.
 		if (baseType !== SOCK_DGRAM) return -EI.ESOCKTNOSUPPORT;
 		const proto = asI32(protocol);
 		if (proto !== 0 && proto !== IPPROTO_UDP) return -EI.EPROTONOSUPPORT;
@@ -1597,8 +1717,11 @@ export function runWasm(wasmPath, options = {}) {
 	}
 
 	function sysBind(fd, addrPtr, addrlen) {
-		const desc = inetDesc(fd);
-		const sk = desc.sock;
+		const desc = vfs._get(fd);
+		if (desc.kind === 'ninet') {
+			return netBindDesc(desc, readSockaddrIn(addrPtr, addrlen));
+		}
+		const sk = inetDesc(fd).sock;
 		const sa = readSockaddrIn(addrPtr, addrlen);
 		if (!isLoopbackAddr(sa.addr)) return -EI.EADDRNOTAVAIL;
 		if (sk.port) return -E.EINVAL; // Linux: rebinding a bound socket
@@ -1610,8 +1733,11 @@ export function runWasm(wasmPath, options = {}) {
 	}
 
 	function sysConnect(fd, addrPtr, addrlen) {
-		const desc = inetDesc(fd);
-		const sk = desc.sock;
+		const desc = vfs._get(fd);
+		if (desc.kind === 'ninet') {
+			return netConnectDesc(desc, readSockaddrIn(addrPtr, addrlen));
+		}
+		const sk = inetDesc(fd).sock;
 		const sa = readSockaddrIn(addrPtr, addrlen);
 		if (!sa.port) return -E.EINVAL;
 		sk.peer = { addr: routeAddr(sa.addr), port: sa.port };
@@ -1633,12 +1759,27 @@ export function runWasm(wasmPath, options = {}) {
 	}
 
 	function sysGetsockname(fd, addrPtr, addrlenPtr) {
+		const desc = vfs._get(fd);
+		if (desc.kind === 'ninet') {
+			const name = netNameOf(desc, 'getsockname');
+			writeSockaddr(addrPtr, addrlenPtr, name ? ipv4Value(name.host) : 0,
+				name ? name.port : 0);
+			return 0;
+		}
 		const sk = inetDesc(fd).sock;
 		writeSockaddr(addrPtr, addrlenPtr, sk.addr, sk.port);
 		return 0;
 	}
 
 	function sysGetpeername(fd, addrPtr, addrlenPtr) {
+		const desc = vfs._get(fd);
+		if (desc.kind === 'ninet') {
+			const name = netNameOf(desc, 'getpeername') ||
+				(desc.peer ? { host: desc.peer.host, port: desc.peer.port } : null);
+			if (!name || !name.port) return -EI.ENOTCONN;
+			writeSockaddr(addrPtr, addrlenPtr, ipv4Value(name.host), name.port);
+			return 0;
+		}
 		const sk = inetDesc(fd).sock;
 		if (!sk.peer) return -EI.ENOTCONN;
 		writeSockaddr(addrPtr, addrlenPtr, sk.peer.addr, sk.peer.port);
@@ -1659,9 +1800,14 @@ export function runWasm(wasmPath, options = {}) {
 	function sysSendto(fd, ptr, len, flags, addrPtr, addrlen) {
 		len = asI32(len);
 		if (len < 0) return -E.EINVAL;
+		const desc = vfs._get(fd);
+		if (desc.kind === 'ninet') {
+			const f = asI32(flags);
+			if (f & ~(MSG_NOSIGNAL | MSG_DONTWAIT)) return -EI.EOPNOTSUPP;
+			return netSendFrom(desc, ptr, len, addrPtr, addrlen);
+		}
 		if (asI32(flags) !== 0) return -EI.EOPNOTSUPP;
-		const desc = inetDesc(fd);
-		const sk = desc.sock;
+		const sk = inetDesc(fd).sock;
 		if (sk.shutWR) return -E.EPIPE;
 		let dstAddr;
 		let dstPort;
@@ -1687,6 +1833,13 @@ export function runWasm(wasmPath, options = {}) {
 	function sysRecvfrom(fd, ptr, len, flags, srcPtr, addrlenPtr) {
 		len = asI32(len);
 		if (len < 0) return -E.EINVAL;
+		const desc0 = vfs._get(fd);
+		if (desc0.kind === 'ninet') {
+			const f = asI32(flags);
+			if (f & ~MSG_DONTWAIT) return -EI.EOPNOTSUPP;
+			if (desc0.shutRD) return 0; // real EOF after shutdown(SHUT_RD)
+			return netRecvInto(desc0, ptr, len, srcPtr, addrlenPtr, !!(f & MSG_DONTWAIT));
+		}
 		if (asI32(flags) !== 0) return -EI.EOPNOTSUPP;
 		const desc = inetDesc(fd);
 		const sk = desc.sock;
@@ -1723,6 +1876,8 @@ export function runWasm(wasmPath, options = {}) {
 	}
 
 	function sysShutdown(fd, how) {
+		const desc = vfs._get(fd);
+		if (desc.kind === 'ninet') return netShutdownDesc(desc, how);
 		const sk = inetDesc(fd).sock;
 		how = asI32(how);
 		if (how !== SHUT_RD && how !== SHUT_WR && how !== SHUT_RDWR) return -E.EINVAL;
@@ -1735,6 +1890,295 @@ export function runWasm(wasmPath, options = {}) {
 		if (how === SHUT_WR || how === SHUT_RDWR) sk.shutWR = true;
 		return 0;
 	}
+
+	/* ---- bridge-backed AF_INET sockets (options.net) -------------------- */
+
+	/*
+	 * In this mode the guest sees real TCP/UDP sockets: the VFS fd table owns
+	 * the number, and every data-path syscall below maps one-to-one onto a
+	 * bridge call.  Nothing is acknowledged that the bridge did not do: a
+	 * failed connect returns the bridge's errno, a closed stream returns 0,
+	 * and a blocked read waits (bounded) for data/EOF/error instead of
+	 * claiming success.
+	 */
+	function netNonblock(desc) {
+		return !!(desc.statusFlags & openFlags.NONBLOCK);
+	}
+
+	/** Allocate the guest fd first, then let the bridge use that exact number. */
+	function netSocket(domain, type, protocol) {
+		const flags = asI32(type);
+		const baseType = flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+		if (baseType !== SOCK_STREAM && baseType !== SOCK_DGRAM) {
+			return -EI.ESOCKTNOSUPPORT;
+		}
+		const proto = asI32(protocol);
+		const wantProto = baseType === SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
+		if (proto !== 0 && proto !== wantProto) return -EI.EPROTONOSUPPORT;
+		const desc = {
+			kind: 'ninet', netFd: -1, sockType: baseType, refs: 1,
+			cloexec: !!(flags & SOCK_CLOEXEC),
+			statusFlags: (flags & SOCK_NONBLOCK) ? openFlags.NONBLOCK : 0,
+			peer: null, shutRD: false, shutWR: false,
+		};
+		const fd = vfs._alloc(desc);
+		const rc = netCall('socket', [fd, AF_INET, baseType, proto]);
+		if (rc < 0) {
+			vfs.fds[fd] = null;
+			return rc;
+		}
+		desc.netFd = fd;
+		return fd;
+	}
+
+	function netBindDesc(desc, sa) {
+		return netCall('bind', [desc.netFd, ipv4Text(sa.addr), sa.port]);
+	}
+
+	function netNameOf(desc, method) {
+		if (!net || typeof net[method] !== 'function') return null;
+		try {
+			const value = net[method](desc.netFd);
+			if (!value || typeof value !== 'object') return null;
+			return { host: String(value.host ?? ''), port: Number(value.port) | 0 };
+		} catch {
+			return null;
+		}
+	}
+
+	/*
+	 * Stream connect(2) blocks until the handshake ends.  The bridge starts
+	 * the connection asynchronously (a WebSocket upgrade), so wait for
+	 * POLLOUT/POLLERR and turn a pending error into the real errno; a relay
+	 * that never answers ends in -ETIMEDOUT instead of a hang.
+	 */
+	function netConnectDesc(desc, sa) {
+		if (!sa.port) return -E.EINVAL;
+		const host = ipv4Text(sa.addr);
+		const rc = netCall('connect', [desc.netFd, host, sa.port]);
+		if (rc < 0) return rc;
+		desc.peer = { host, port: sa.port };
+		if (desc.sockType === SOCK_DGRAM) return 0;
+		const deadline = Date.now() + NET_CONNECT_TIMEOUT_MS;
+		for (;;) {
+			const revents = netPollFd(desc, POLLOUT | POLLERR | POLLHUP, 250);
+			if (revents & POLLOUT) return 0;
+			if (revents & (POLLERR | POLLHUP)) {
+				const err = netCall('getsockopt', [desc.netFd, SOL_SOCKET, SO_ERROR]);
+				if (err < 0) return err;
+				if (err > 0) return -err;
+				return -EI.ECONNREFUSED;
+			}
+			if (Date.now() >= deadline) return -E.ETIMEDOUT;
+		}
+	}
+
+	function netSendFrom(desc, ptr, len, addrPtr, addrlen) {
+		if (desc.shutWR) return -E.EPIPE;
+		const bytes = getBytes(ptr, len);
+		let rc;
+		if (addrPtr) {
+			const sa = readSockaddrIn(addrPtr, addrlen);
+			if (!sa.port) return -E.EINVAL;
+			if (desc.peer) return -EI.EISCONN;
+			rc = netCall('sendto', [desc.netFd, bytes, ipv4Text(sa.addr), sa.port]);
+		} else {
+			if (!desc.peer) return -EI.ENOTCONN;
+			rc = netCall('send', [desc.netFd, bytes]);
+		}
+		if (rc < 0) return rc;
+		return Math.min(rc, bytes.length);
+	}
+
+	/**
+	 * One receive attempt, repeated while a blocking socket would-block.
+	 * Returns the bridge record so recvfrom can also surface the source.
+	 */
+	function netRecvRecord(desc, maxLen, nonblock) {
+		const datagram = desc.sockType === SOCK_DGRAM;
+		const method = datagram ? 'recvfrom' : 'recv';
+		const deadline = Date.now() + NET_IO_TIMEOUT_MS;
+		for (;;) {
+			if (typeof net[method] !== 'function') return { n: -EI.EOPNOTSUPP };
+			const started = Date.now();
+			let record;
+			try {
+				const value = net[method](desc.netFd, maxLen);
+				record = value && typeof value === 'object' ? value : { n: value };
+			} catch (err) {
+				if (DEBUG) {
+					console.error(`[linux-host] net.${method} failed: ${err?.message ?? err}`);
+				}
+				return { n: netErrorValue(err) };
+			}
+			const n = Number(record.n);
+			if (Number.isFinite(n) && n > 0) return record;
+			if (Number.isFinite(n) && n < 0 && n !== -E.EAGAIN) return record;
+			// n === 0 with eof is a real TCP EOF, not "no data yet".
+			if (n === 0 && record.eof) return record;
+			if (nonblock || netNonblock(desc)) return { n: -E.EAGAIN };
+			if (Date.now() >= deadline) return { n: -E.EAGAIN };
+			// A bridge that answers EAGAIN immediately must not become a busy
+			// loop; yielding one millisecond is enough for the network thread.
+			if (Date.now() - started < 5) sleepMs(1);
+		}
+	}
+
+	function netRecvInto(desc, ptr, len, srcPtr, addrlenPtr, nonblock) {
+		const record = netRecvRecord(desc, len, nonblock);
+		const n = Number(record.n);
+		if (!Number.isFinite(n) || n <= 0) return Number.isFinite(n) ? n : -E.EIO;
+		const bytes = record.bytes ? Buffer.from(record.bytes) : Buffer.alloc(0);
+		const take = Math.min(len, bytes.length);
+		if (take > 0) putBytes(ptr, bytes.subarray(0, take));
+		if (desc.sockType === SOCK_DGRAM && srcPtr && take > 0) {
+			const host = record.host ?? (desc.peer ? desc.peer.host : '');
+			const port = Number(record.port ?? (desc.peer ? desc.peer.port : 0)) | 0;
+			writeSockaddr(srcPtr, addrlenPtr, ipv4Value(host), port);
+		}
+		// Datagram semantics: an unread tail is discarded, exactly like Linux.
+		return take;
+	}
+
+	function netPollFd(desc, events, timeoutMs) {
+		const wanted = asI32(events) | POLLERR | POLLHUP | POLLNVAL;
+		const rc = netCall('poll', [desc.netFd, asI32(events), Math.max(0, timeoutMs | 0)]);
+		if (rc < 0) return 0;
+		return rc & wanted;
+	}
+
+	function netShutdownDesc(desc, how) {
+		how = asI32(how);
+		if (how !== SHUT_RD && how !== SHUT_WR && how !== SHUT_RDWR) return -E.EINVAL;
+		if (how === SHUT_RD || how === SHUT_RDWR) desc.shutRD = true;
+		if (how === SHUT_WR || how === SHUT_RDWR) desc.shutWR = true;
+		// This bridge protocol is a single WebSocket per connection with no
+		// half-close frame, so shutdown(SHUT_WR) only stops further guest
+		// writes; close(2) (or the peer's FIN) ends the tunnel.
+		return 0;
+	}
+
+	function netSetsockopt(fd, level, opt) {
+		vfs._get(fd); // ENOTSOCK/EBADF for a non-socket fd
+		level = asI32(level);
+		opt = asI32(opt);
+		// Buffering/keepalive policy, not reachability: accepted as a no-op
+		// because the bridge owns its own flow control.  Nothing else is
+		// claimed to be supported.
+		const accepted =
+			(level === SOL_SOCKET && (opt === SO_REUSEADDR || opt === SO_SNDBUF ||
+				opt === SO_RCVBUF || opt === SO_KEEPALIVE || opt === SO_LINGER)) ||
+			(level === IPPROTO_TCP && opt === TCP_NODELAY) ||
+			(level === 0 && opt === IP_TTL);
+		return accepted ? 0 : -EI.ENOPROTOOPT;
+	}
+
+	function netGetsockopt(fd, level, opt, optvalPtr, optlenPtr) {
+		const desc = vfs._get(fd);
+		level = asI32(level);
+		opt = asI32(opt);
+		if (level === SOL_SOCKET && opt === SO_ERROR) {
+			const value = netCall('getsockopt', [desc.netFd, level, opt]);
+			const errnoValue = value < 0 ? -value : value;
+			if (optvalPtr) {
+				const buf = Buffer.alloc(4);
+				buf.writeInt32LE(errnoValue, 0);
+				putBytes(optvalPtr, buf);
+			}
+			if (optlenPtr) {
+				const len = Buffer.alloc(4);
+				len.writeUInt32LE(4, 0);
+				putBytes(optlenPtr, len);
+			}
+			return 0;
+		}
+		return -EI.ENOPROTOOPT;
+	}
+
+	/** Gather a guest iovec array into one buffer (no control messages). */
+	function gatherIov(iovPtr, count) {
+		const parts = [];
+		let total = 0;
+		for (let i = 0; i < count; i++) {
+			const base = asU32(iovPtr) + i * IOVEC_SIZE;
+			const ptr = getU32(base);
+			const len = asI32(getU32(base + 4));
+			if (len < 0) return null;
+			if (len === 0) continue;
+			checkRange(ptr, len);
+			parts.push(getBytes(ptr, len));
+			total += len;
+		}
+		return { data: total ? Buffer.concat(parts, total) : Buffer.alloc(0), total };
+	}
+
+	/* msghdr on 32-bit musl: name, namelen, iov, iovlen, control, controllen, flags. */
+	const MSGHDR_SIZE = 28;
+
+	function sysNinetSendmsg(desc, msgPtr, flags) {
+		const allowed = MSG_NOSIGNAL | MSG_DONTWAIT;
+		if (asI32(flags) & ~allowed) return -EI.EOPNOTSUPP;
+		checkRange(msgPtr, MSGHDR_SIZE);
+		const dv = view();
+		const base = asU32(msgPtr);
+		const namePtr = dv.getUint32(base, true);
+		const nameLen = dv.getUint32(base + 4, true);
+		const iovPtr = dv.getUint32(base + 8, true);
+		const iovLen = dv.getInt32(base + 12, true);
+		if (iovLen < 0 || iovLen > 1024) return -E.EINVAL;
+		const gathered = gatherIov(iovPtr, iovLen);
+		if (!gathered) return -E.EINVAL;
+		if (namePtr) {
+			const sa = readSockaddrIn(namePtr, nameLen);
+			if (desc.peer) return -EI.EISCONN;
+			if (!sa.port) return -E.EINVAL;
+			if (desc.shutWR) return -E.EPIPE;
+			return netCall('sendto', [desc.netFd, gathered.data, ipv4Text(sa.addr), sa.port]);
+		}
+		if (desc.shutWR) return -E.EPIPE;
+		if (!desc.peer) return -EI.ENOTCONN;
+		return netCall('send', [desc.netFd, gathered.data]);
+	}
+
+	function sysNinetRecvmsg(desc, msgPtr, flags) {
+		if (asI32(flags) & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) return -EI.EOPNOTSUPP;
+		checkRange(msgPtr, MSGHDR_SIZE);
+		const dv = view();
+		const base = asU32(msgPtr);
+		const namePtr = dv.getUint32(base, true);
+		const nameCap = dv.getUint32(base + 4, true);
+		const iovPtr = dv.getUint32(base + 8, true);
+		const iovLen = dv.getInt32(base + 12, true);
+		if (iovLen < 0 || iovLen > 1024) return -E.EINVAL;
+		let total = 0;
+		for (let i = 0; i < iovLen; i++) {
+			const iovBase = asU32(iovPtr) + i * IOVEC_SIZE;
+			total += Math.max(0, asI32(getU32(iovBase + 4)));
+		}
+		const record = netRecvRecord(desc, total, !!(asI32(flags) & MSG_DONTWAIT));
+		const n = Number(record.n);
+		if (!Number.isFinite(n) || n <= 0) return Number.isFinite(n) ? n : -E.EIO;
+		const bytes = record.bytes ? Buffer.from(record.bytes) : Buffer.alloc(0);
+		let copied = 0;
+		for (let i = 0; i < iovLen && copied < bytes.length; i++) {
+			const iovBase = asU32(iovPtr) + i * IOVEC_SIZE;
+			const ptr = getU32(iovBase);
+			const cap = Math.max(0, asI32(getU32(iovBase + 4)));
+			if (cap === 0) continue;
+			const take = Math.min(cap, bytes.length - copied);
+			putBytes(ptr, bytes.subarray(copied, copied + take));
+			copied += take;
+		}
+		if (namePtr && nameCap >= SOCKADDR_IN_SIZE && desc.sockType === SOCK_DGRAM) {
+			const host = record.host ?? (desc.peer ? desc.peer.host : '');
+			const port = Number(record.port ?? (desc.peer ? desc.peer.port : 0)) | 0;
+			putBytes(namePtr, sockaddrIn(ipv4Value(host), port));
+			dv.setUint32(base + 4, SOCKADDR_IN_SIZE, true);
+		}
+		// No ancillary data exists here, so msg_flags/msg_controllen stay 0.
+		return copied;
+	}
+
 
 	/*
 	 * A PTY pair joins two of the same byte queues crosswise, plus real
@@ -1863,6 +2307,11 @@ export function runWasm(wasmPath, options = {}) {
 
 	function closePipeFd(fd) {
 		const desc = vfs._get(fd);
+		if (desc.kind === 'ninet') {
+			vfs.fds[asI32(fd)] = null;
+			releaseNetFd(desc);
+			return true;
+		}
 		if (desc.kind !== 'pipe' && desc.kind !== 'socket' && desc.kind !== 'pty' &&
 			desc.kind !== 'inet') return false;
 		vfs.fds[asI32(fd)] = null;
@@ -2043,6 +2492,11 @@ export function runWasm(wasmPath, options = {}) {
 		len = asI32(len);
 		if (len < 0) return -E.EINVAL;
 		const kind = vfs._get(fd).kind;
+		if (kind === 'ninet') {
+			// write(2) on a connected socket: the bridge's send path, and
+			// ENOTCONN for an unconnected datagram socket, exactly like Linux.
+			return netSendFrom(vfs._get(fd), ptr, len, 0, 0);
+		}
 		if (kind === 'inet') return inetWrite(fd, ptr, len);
 		if (kind === 'pty') return ptyWrite(fd, ptr, len);
 		if (kind === 'pipe' || kind === 'socket') return pipeWrite(fd, ptr, len);
@@ -2055,6 +2509,11 @@ export function runWasm(wasmPath, options = {}) {
 		checkRange(ptr, len);
 		if (len === 0) return 0;
 		const kind = vfs._get(fd).kind;
+		if (kind === 'ninet') {
+			const desc = vfs._get(fd);
+			if (desc.shutRD) return 0;
+			return netRecvInto(desc, ptr, len, 0, 0, false);
+		}
 		if (kind === 'inet') return inetRead(fd, ptr, len);
 		if (isPipeFd(fd)) return pipeRead(fd, ptr, len);
 		if (proc.signalResumeRead && asI32(fd) === 0 && kind === 'std') {
@@ -2081,10 +2540,11 @@ export function runWasm(wasmPath, options = {}) {
 			let n;
 			try {
 				const kind = vfs._get(fd).kind;
-				n = kind === 'inet' ? inetWrite(fd, bufPtr, bufLen)
-					: kind === 'pty' ? ptyWrite(fd, bufPtr, bufLen)
-						: isPipeFd(fd) ? pipeWrite(fd, bufPtr, bufLen)
-							: vfs.write(asI32(fd), getBytes(bufPtr, bufLen));
+				n = kind === 'ninet' ? netSendFrom(vfs._get(fd), bufPtr, bufLen, 0, 0)
+					: kind === 'inet' ? inetWrite(fd, bufPtr, bufLen)
+						: kind === 'pty' ? ptyWrite(fd, bufPtr, bufLen)
+							: isPipeFd(fd) ? pipeWrite(fd, bufPtr, bufLen)
+								: vfs.write(asI32(fd), getBytes(bufPtr, bufLen));
 				if (n < 0) throw new VfsError(-n);
 			} catch (err) {
 				if (total > 0) return total;
@@ -2110,7 +2570,9 @@ export function runWasm(wasmPath, options = {}) {
 			const buf = isPipeFd(fd) ? null : Buffer.allocUnsafe(bufLen);
 			let n;
 			try {
-				if (vfs._get(fd).kind === 'inet') {
+				if (vfs._get(fd).kind === 'ninet') {
+					n = netRecvInto(vfs._get(fd), bufPtr, bufLen, 0, 0, false);
+				} else if (vfs._get(fd).kind === 'inet') {
 					n = inetRead(fd, bufPtr, bufLen);
 				} else if (isPipeFd(fd)) {
 					n = pipeRead(fd, bufPtr, bufLen);
@@ -2189,7 +2651,12 @@ export function runWasm(wasmPath, options = {}) {
 
 	function sysFstat(fd, statPtr) {
 		let kstat;
-		if (vfs._get(fd).kind === 'inet') {
+		const kind = vfs._get(fd).kind;
+		if (kind === 'ninet') {
+			// A socket fd has no meaningful size; SS_FDINFO-style consumers
+			// only care that it is S_IFSOCK and not pollable as a regular file.
+			kstat = { ...vfs._syntheticStdKstat(), mode: 0o140000, size: 0n };
+		} else if (kind === 'inet') {
 			const sk = vfs._get(fd).sock;
 			kstat = {
 				...vfs._syntheticStdKstat(),
@@ -2437,6 +2904,9 @@ export function runWasm(wasmPath, options = {}) {
 		}
 		if (desc.kind === 'socket' || desc.kind === 'pty') return desc.rpipe.data.length;
 		if (desc.kind === 'inet') return desc.sock.shutRD ? 0 : desc.sock.bytes;
+		// The bridge owns the receive queue, so an exact count is unknowable
+		// without a round trip; poll(2) asks the bridge instead of guessing.
+		if (desc.kind === 'ninet') return null;
 		if (desc.kind === 'std') {
 			if (desc.hostFd !== 0) return null; // stdout/stderr: write-only here
 			/*
@@ -2479,6 +2949,7 @@ export function runWasm(wasmPath, options = {}) {
 			return pipeEndCount(desc.wpipe, 'read') > 0;
 		}
 		if (desc.kind === 'inet') return !desc.sock.shutWR;
+		if (desc.kind === 'ninet') return !desc.shutWR;
 		if (desc.kind === 'std') return desc.hostFd === 1 || desc.hostFd === 2;
 		// Regular files are always poll-writable (as on Linux); directory and
 		// O_PATH handles have no determined write readiness.
@@ -2637,29 +3108,38 @@ export function runWasm(wasmPath, options = {}) {
 					} else {
 						const readMask = POLLIN | POLLPRI | POLLRDNORM;
 						const writeMask = POLLOUT | POLLWRNORM;
-						const available = fdAvailableBytes(fd);
-						if ((events & readMask) && available !== null && available > 0) {
-							revents |= events & readMask;
-						}
-						if (isPipeFd(fd)) {
-							const d = vfs._get(asI32(fd));
-							if (d.kind === 'inet') {
-								// shutdown(SHUT_RD) is a real readable EOF here.
-								if (d.sock.shutRD) revents |= POLLIN;
-							} else if (d.kind === 'socket') {
-								if (pipeEndCount(d.rpipe, 'write') === 0) revents |= POLLIN | POLLHUP;
-								if (pipeEndCount(d.wpipe, 'read') === 0) revents |= POLLHUP;
-							} else {
-								if (d.endpoint === 'read' && pipeEndCount(d.pipe, 'write') === 0) {
-									revents |= POLLIN | POLLHUP;
-								}
-								if (d.endpoint === 'write' && pipeEndCount(d.pipe, 'read') === 0) {
-									revents |= POLLHUP;
+						const desc = vfs._get(asI32(fd));
+						if (desc.kind === 'ninet') {
+							// Only the bridge knows whether queued bytes, EOF, a
+							// connection failure or writability is real; ask it
+							// with a zero timeout instead of guessing.
+							revents = netPollFd(desc, events, 0) &
+								(events | POLLERR | POLLHUP | POLLNVAL);
+						} else {
+							const available = fdAvailableBytes(fd);
+							if ((events & readMask) && available !== null && available > 0) {
+								revents |= events & readMask;
+							}
+							if (isPipeFd(fd)) {
+								const d = desc;
+								if (d.kind === 'inet') {
+									// shutdown(SHUT_RD) is a real readable EOF here.
+									if (d.sock.shutRD) revents |= POLLIN;
+								} else if (d.kind === 'socket') {
+									if (pipeEndCount(d.rpipe, 'write') === 0) revents |= POLLIN | POLLHUP;
+									if (pipeEndCount(d.wpipe, 'read') === 0) revents |= POLLHUP;
+								} else {
+									if (d.endpoint === 'read' && pipeEndCount(d.pipe, 'write') === 0) {
+										revents |= POLLIN | POLLHUP;
+									}
+									if (d.endpoint === 'write' && pipeEndCount(d.pipe, 'read') === 0) {
+										revents |= POLLHUP;
+									}
 								}
 							}
-						}
-						if ((events & writeMask) && fdWritable(fd)) {
-							revents |= events & writeMask;
+							if ((events & writeMask) && fdWritable(fd)) {
+								revents |= events & writeMask;
+							}
 						}
 					}
 				}
@@ -2675,7 +3155,53 @@ export function runWasm(wasmPath, options = {}) {
 			pump();
 			ready = scan();
 		}
-		if (ready === 0) {
+		let waitedOnBridge = false;
+		if (ready === 0 && net) {
+			/*
+			 * Bridge sockets become ready on another thread (the relay's
+			 * WebSocket), so sleeping here would miss the wakeup until the
+			 * timeout expired.  Block in the bridge for short slices and
+			 * rescan instead; the guest asked to wait, so this is not a
+			 * busy loop, and POLLNVAL/POLLHUP still end it when the socket
+			 * disappears or the peer closes.
+			 */
+			const watched = [];
+			for (let i = 0; i < nfds; i++) {
+				const base = asU32(fdsPtr) + i * POLLFD_SIZE;
+				const fd = view().getInt32(base, true);
+				const events = view().getInt16(base + 4, true);
+				if (fd < 0 || events === 0 || !vfs.hasFd(fd)) continue;
+				if (vfs._get(fd).kind !== 'ninet') continue;
+				watched.push({ fd, events });
+			}
+			if (watched.length) {
+				waitedOnBridge = true;
+				const ts = readTimespecAt(timeoutPtr, is64);
+				const timeoutMs = ts ? Math.max(0, ts[0] * 1000 + ts[1] / 1e6) : null;
+				const deadline = timeoutMs === null ? Infinity : Date.now() + timeoutMs;
+				for (;;) {
+					const remaining = deadline === Infinity ? NET_POLL_SLICE_MS
+						: Math.max(0, deadline - Date.now());
+					if (remaining === 0) break;
+					const slice = Math.min(NET_POLL_SLICE_MS, remaining);
+					for (const item of watched) {
+						if (!vfs.hasFd(item.fd)) break;
+						if (netPollFd(vfs._get(item.fd), item.events, slice)) break;
+					}
+					ready = scan();
+					if (ready > 0) break;
+					if (host.runnable.length) {
+						pump();
+						ready = scan();
+						if (ready > 0) break;
+					}
+					if (deadline !== Infinity && Date.now() >= deadline) break;
+					// Every watched socket is gone: scan() has set POLLNVAL.
+					if (!watched.some((item) => vfs.hasFd(item.fd))) break;
+				}
+			}
+		}
+		if (ready === 0 && !waitedOnBridge) {
 			const ts = readTimespecAt(timeoutPtr, is64);
 			if (ts) sleepMs(ts[0] * 1000 + ts[1] / 1e6);
 		}
@@ -3377,7 +3903,7 @@ export function runWasm(wasmPath, options = {}) {
 				view().setInt32(asU32(a1) + 4, writeFd, true);
 				return 0;
 			}
-			/* ---- AF_INET loopback (SOCK_DGRAM only) ---- */
+			/* ---- AF_INET sockets: loopback UDP, or options.net ---- */
 			case SYS_SOCKET:
 				return sysSocket(a1, a2, a3);
 			case SYS_BIND:
@@ -3394,13 +3920,23 @@ export function runWasm(wasmPath, options = {}) {
 				return sysRecvfrom(a1, a2, a3, a4, a5, a6);
 			case SYS_SHUTDOWN:
 				return sysShutdown(a1, a2);
-			case SYS_LISTEN: // no stream sockets: honest EOPNOTSUPP
+			case SYS_LISTEN: // no listen/accept model: honest EOPNOTSUPP
 			case SYS_ACCEPT:
-			case SYS_SETSOCKOPT: // no option state to back
-			case SYS_GETSOCKOPT:
-			case SYS_SENDMSG: // iovec/control-message ABI not implemented
-			case SYS_RECVMSG:
 				return -EI.EOPNOTSUPP;
+			case SYS_SETSOCKOPT:
+			case SYS_GETSOCKOPT:
+			case SYS_SENDMSG: // no ancillary data; iovec paths are real
+			case SYS_RECVMSG: {
+				const desc = vfs._get(asI32(a1));
+				if (desc.kind === 'inet' || desc.kind === 'socket') {
+					return -EI.EOPNOTSUPP; // no option state on the loopback model
+				}
+				if (desc.kind !== 'ninet') return -EI.ENOTSOCK;
+				if (nr === SYS_SETSOCKOPT) return netSetsockopt(a1, a2, a3);
+				if (nr === SYS_GETSOCKOPT) return netGetsockopt(a1, a2, a3, a4, a5);
+				if (nr === SYS_SENDMSG) return sysNinetSendmsg(desc, a2, a3);
+				return sysNinetRecvmsg(desc, a2, a3);
+			}
 			case SYS_SOCKETPAIR: // socketpair(domain, type, protocol, fds[2])
 				return sysSocketpair(a1, a2, a3, a4);
 			case SYS_PTY_PAIR: // openpty shim: syscall(1001, fds[2], flags)

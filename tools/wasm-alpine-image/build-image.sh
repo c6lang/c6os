@@ -171,9 +171,20 @@ PASSWD
 
 printf 'c6os-wasm\n' > "$IMAGE/etc/hostname"
 
+# Local names stay local: no guest binary here reaches the network except
+# through the host bridge, and `localhost` must never trigger a DNS lookup.
+cat > "$IMAGE/etc/hosts" <<'HOSTS'
+127.0.0.1	localhost
+::1		localhost
+HOSTS
+
 cat > "$IMAGE/etc/resolv.conf" <<'RESOLV'
-# No DNS resolver is wired into the wasm-linux host yet.
+# The host answers UDP:53 for 127.0.0.1 itself: in the browser the nested
+# net Worker turns these queries into DNS-over-HTTPS requests; in Node the
+# built-in resolver does the lookup.  No guest binary ever dials the network
+# directly.
 nameserver 127.0.0.1
+options timeout:5 attempts:2
 RESOLV
 
 # Regular empty file, not a host character device (mknod needs privileges and

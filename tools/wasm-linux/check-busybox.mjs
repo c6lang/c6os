@@ -38,9 +38,9 @@ const ALLOWED_IMPORTS = new Set(['linux.syscall', 'linux.get_thread_area']);
 const APPLETS = [
 	'ash', 'awk', 'cat', 'clear', 'cut', 'date', 'df', 'dmesg', 'du', 'echo',
 	'env', 'false', 'find', 'free', 'grep', 'gzip', 'head', 'kill', 'less',
-	'ls', 'mkdir', 'mount', 'printf', 'ps', 'pwd', 'rm', 'sed', 'sh', 'sleep',
-	'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr', 'true', 'uname',
-	'uptime', 'vi', 'wc', 'which', 'xargs',
+	'ls', 'mkdir', 'mount', 'nc', 'nslookup', 'printf', 'ps', 'pwd', 'rm',
+	'sed', 'sh', 'sleep', 'sort', 'stat', 'tail', 'tar', 'top', 'touch', 'tr',
+	'true', 'uname', 'uptime', 'vi', 'wc', 'which', 'xargs',
 ];
 
 function fail(message, detail) {

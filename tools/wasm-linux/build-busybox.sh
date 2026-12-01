@@ -111,6 +111,11 @@ APPLETS=(
   ps top free kill
   find tar gzip less vi clear sleep date env xargs which du df mount
   uptime dmesg
+  # Network: a client-only nc (no CONFIG_NC_SERVER: this host returns an honest
+  # EOPNOTSUPP for listen/accept) and nslookup with BusyBox's own resolver, so
+  # the query path is sendto/read over the guest's UDP:53 socket rather than
+  # musl's recvmsg-based resolver.
+  nc nslookup
 )
 
 # FEATURE_* symbols the applets above need at runtime.  Each depends on the
@@ -130,6 +135,13 @@ FEATURES=(
   # (BusyBox's bash-style \w lives in libbb line editing, which this image
   # deliberately leaves off: the browser page owns line editing.)
   CONFIG_ASH_EXPAND_PRMT
+  # nc: -w/-i and the other client extensions.  CONFIG_NC_SERVER is left
+  # off on purpose: this host has no listen/accept, so nc must not offer -l.
+  CONFIG_NC_EXTRA
+  # nslookup: use BusyBox's internal resolver (sendto/read on UDP:53) instead
+  # of libc's res_msend, which needs recvmsg and the host's virtual DNS only
+  # answers on the simple datagram path.
+  CONFIG_FEATURE_NSLOOKUP_BIG
 )
 
 sha256_file() {
