@@ -894,6 +894,10 @@ let envCount = 0;
 let envAreaEnd = 0;
 let stagedEnv = Object.create(null);
 const extraAgentEnv = new Map();
+// Keys removed with unsetenv() after envp was staged.  The envp bytes cannot be
+// rewritten safely (the guest may hold interior pointers), so getenv() filters
+// on this set instead; setenv() clears an entry when it re-adds the key.
+const unsetAgentEnv = new Set();
 
 const ENV_KEYS = [
   'UYA_AGENT_BASE_URL', 'UYA_AGENT_API_KEY', 'UYA_AGENT_MODEL', 'UYA_AGENT_API',
@@ -929,6 +933,7 @@ function agentCstr(ptr, cap, max) {
 
 function buildStagedEnv() {
   stagedEnv = Object.create(null);
+  unsetAgentEnv.clear(); // a full re-stage reads the current env again
   const env = (cfg && cfg.env) || {};
   for (const key of ENV_KEYS) {
     if (env[key] !== undefined) stagedEnv[key] = env[key];
@@ -1001,7 +1006,9 @@ function getenvFromAgent(ptr) {
   if (!mem || !agentEnvpPtr) return 0;
   const buf = new Uint8Array(mem.buffer);
   const key = agentCstr(ptr >>> 0, 256);
+  if (unsetAgentEnv.has(key)) return 0;
   const view = new DataView(mem.buffer);
+  let found = 0;
   for (let i = 0; i < 128; i++) {
     const ep = view.getUint32(agentEnvpPtr + i * 4, true);
     if (!ep) break;
@@ -1010,16 +1017,18 @@ function getenvFromAgent(ptr) {
     const entry = buf.subarray(ep, e);
     const eq = entry.indexOf(0x3d);
     if (eq > 0 && new TextDecoder().decode(entry.subarray(0, eq)) === key) {
-      return ep + eq + 1;
+      // setenv() appends, so the newest entry for a key wins (POSIX replace).
+      found = ep + eq + 1;
     }
   }
-  return 0;
+  return found;
 }
 
 function setenvAgent(keyPtr, valuePtr) {
   const key = agentCstr(keyPtr >>> 0, 256);
   const value = agentCstr(valuePtr >>> 0, 4096);
-  if (!key || key.includes('\0')) return -22;
+  if (!key || key.includes('\0') || key.includes('=')) return -22;
+  unsetAgentEnv.delete(key);
   extraAgentEnv.set(key, value);
   stagedEnv[key] = value;
   const mem = agentInstance && agentInstance.exports.memory;
@@ -1032,6 +1041,16 @@ function setenvAgent(keyPtr, valuePtr) {
   envCount++;
   new DataView(mem.buffer).setUint32(agentEnvpPtr + envCount * 4, 0, true);
   envAreaEnd += bytes.length;
+  return 0;
+}
+
+function unsetenvAgent(keyPtr) {
+  const key = agentCstr(keyPtr >>> 0, 256);
+  // EINVAL: empty name or one containing '=' (POSIX unsetenv).
+  if (!key || key.includes('=')) return -22;
+  unsetAgentEnv.add(key);
+  extraAgentEnv.delete(key);
+  delete stagedEnv[key];
   return 0;
 }
 
@@ -1118,6 +1137,7 @@ function makeAgentEnv() {
       uya_windows_host_closedir: () => 0,
       sigaction: () => 0,
       setenv: (keyPtr, valuePtr) => setenvAgent(keyPtr, valuePtr),
+      unsetenv: (keyPtr) => unsetenvAgent(keyPtr),
       __multi3: (retPtr, lo1, hi1, lo2, hi2) => {
         const a = (asBig(hi1) << 64n) | (asBig(lo1) & 0xffffffffffffffffn);
         const b = (asBig(hi2) << 64n) | (asBig(lo2) & 0xffffffffffffffffn);
