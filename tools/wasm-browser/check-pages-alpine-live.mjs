@@ -175,8 +175,30 @@ function truncate(text, max) {
     : value;
 }
 
+/*
+ * The guest really colors its output (TERM=xterm-256color, LS_COLORS set and
+ * stdout is a tty), so the raw transcript carries sequences such as
+ * "\x1b[1;32mbusybox\x1b[m".  Line-level comparisons are written against the
+ * visible text, and a `\b` word boundary cannot match between the "m" that
+ * terminates an SGR sequence and the entry's first letter: `/\bbusybox\b/`
+ * fails on "\x1b[1;32mbusybox\x1b[m" even though the terminal shows busybox.
+ * Strip CSI/OSC/Fe escapes for matching only.  The transcript itself is never
+ * rewritten: raw-bytes assertions (the "[help]" transcript check) still read
+ * `probe.text` straight out of the page.
+ */
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const ANSI_FE_RE = /\x1b[@-Z\\-_]/g;
+
+function stripAnsi(text) {
+  return String(text == null ? '' : text)
+    .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_FE_RE, '');
+}
+
 function linesOf(text) {
-  return String(text || '')
+  return stripAnsi(text)
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .split('\n')
