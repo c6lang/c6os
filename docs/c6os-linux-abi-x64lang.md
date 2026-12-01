@@ -52,19 +52,47 @@ x64lang 的提升代码**所有客户机访存**都经过 `@x64_addr(addr,width)
 - pthread/futex：WebAssembly threads + shared memory + Atomics 提供真正的
   共享地址空间；`futex` 用 `Atomics.wait/notify`；每线程独立栈/TLS。
   需要 COOP/COEP、浏览器 feature gate 和 wasm 线程构建。
-- **JSPI**：`WebAssembly.Suspending` 包装的 JS import 返回 Promise 时，wasm
-  栈整体挂起；`WebAssembly.promising` 包装的导出返回 Promise。它适合软件
-  MMU 缺页（VFS 读页）、阻塞 I/O、futex 等待。**JSPI 只挂起/恢复，不复制
-  continuation**，所以不能直接克隆栈。
-- fork/clone：软件 MMU 可复制页表并做 COW；但还要复制执行栈/寄存器上下文。
-  “中断 wasm”本身不等于可克隆 continuation。可行路径是：
-  1. checkpoint/replay：在明确的 syscall 边界保存内存+寄存器，子进程从
-     checkpoint 重建；
-  2. 或 x64lang 运行时自己保存/恢复栈快照。
-  JSPI 可以辅助停在边界，但 clone 两份栈仍需上面的机制。这比 MMU 难，
-  且必须逐点验证；不能假装任意 `fork()` 都透明。
+- **软件 MMU 本身不需要 JSPI**：页表翻译、权限检查、COW、上下文切换都在
+  `@x64_addr` 内同步完成。只要页已驻留（预读/宿主同步读），缺页处理可以
+  同步返回。
+- **JSPI 只用于异步等待**：`WebAssembly.Suspending` 包装的 JS import 返回
+  Promise 时，wasm 栈整体挂起；`WebAssembly.promising` 包装的导出返回
+  Promise。它适合异步 VFS/网络读页、`Atomics.waitAsync` 式 futex 等待。
+  **JSPI 只挂起/恢复，不复制 continuation**，所以不能直接克隆栈。
+- **软件 MMU 可以把同一虚拟栈映射到不同物理页**：父/子 `rsp` 相同、物理页
+  不同，页表 COW/独立 ASID 也可做；但 fork 还要复制 fd 表/信号/凭据/cwd 和
+  **执行上下文**。x64lang 的 guest 寄存器在 `%x64.state`、guest 栈在内存，
+  但 `call`/`ret` 目前映射到 wasm 调用栈；只复制 guest 栈和页表不能重建
+  父进程的 wasm 帧。JSPI 只挂起/恢复，不复制 continuation。可行路径是 checkpoint/replay（在明确可重放的 syscall 边界
+  保存内存+寄存器，子进程重建）或运行时保存/恢复栈快照。比 MMU 难，不能
+  假装任意 `fork()` 透明。
+- **clone(CLONE_VM) 线程**更可行：共享页表 + 每线程独立栈/TLS +
+  WebAssembly threads/shared memory；仍需调度、futex 和浏览器 feature gate。
 - `mprotect`/文件映射因此不再是“宿主无法实现”，而是 **x64lang 软件 MMU
   的待实现能力**；c6os 宿主仍只看到规范 ABI。
+
+
+
+## 软件 MMU 的性能
+
+当前 x64lang 的每次客户机访存已经要经过 `@x64_addr(addr,width)`（窗口检查 +
+地址翻译），所以它已经是软件 MMU 的成本基线。再加页表/权限/COW 会更慢，
+但可以分两层优化：
+
+1. **快路径**：在提升代码里内联 TLB 查找（direct-mapped，8/16/64 项），
+   命中时只做 `page_base + (addr & 0xfff)`；未命中才调用慢路径做页表遍历、
+   权限检查、缺页处理。不要让每次访存都走完整页表。
+2. **身份映射**：如果所有客户机窗口都落在 wasm32 可寻址范围内且布局固定，
+   可以把 guest 地址直接当成 wasm 线性内存偏移；普通 load/store 不需要
+   `x64_addr`，只有越界/保护/COW/文件页才进入 MMU 慢路径。x64lang 目前把
+   stack 放在 `0x7fffff800000`，这是需要软件翻译的主因；把 stack 改到低地址
+   （例如 rt 窗口之上）可以让 image/heap/mmap/stack 全部落进 4 GiB，但要
+   重新核对 wasm 内存大小和各窗口不重叠。
+
+预期（工程判断，不是实测数字）：无 TLB/每次完整页表遍历的版本在内存密集
+负载上会明显慢；有内联 TLB+身份映射的快路径可以接近普通 lifted wasm 的
+访存成本，慢路径只占少数。**最终必须用 benchmark 说话**，至少测：
+memory 顺序读写、随机写、文件 mmap 缺页、pthread 切换、fork COW。
 
 
 ## 方案

@@ -325,15 +325,25 @@ x64lang 的每个客户机访存都经过 `@x64_addr(addr,width)`，这已经是
 - **pthread/futex**：WebAssembly threads + shared memory + Atomics 可以支撑
   真正的共享地址空间、每线程栈/ TLS 和 `futex` 等待/唤醒；需要 COOP/COEP
   和浏览器 feature gate。
-- **JSPI 的边界**：`WebAssembly.Suspending` 包装的 import 返回 Promise 时，
-  整个 wasm 栈可以挂起，`WebAssembly.promising` 包装的导出返回 Promise；
-  这适合软件 MMU 缺页（VFS 读文件）、阻塞 I/O、futex 等待。但 JSPI 只提供
-  **挂起/恢复**，不提供**复制 continuation**，因此不能直接克隆一个栈。
-- **fork/clone**：软件 MMU 可以做页表 COW；但 fork 还要复制**执行栈和
-  寄存器上下文**。JSPI 能把 fork 停在 syscall 边界，却不能把同一个挂起栈
-  变成两个独立栈。可行路径是 checkpoint/replay（在明确可重放的
-  checkpoint 保存内存+寄存器，子进程从 checkpoint 重建），或运行时自己
-  保存/恢复栈快照。能做，但比 MMU 难，不能假装任意 `fork()` 都透明。
+- **软件 MMU 本身不需要 JSPI**：地址翻译、权限检查、COW、页表切换都是
+  `@x64_addr` 内的同步操作。只要缺页数据已经驻留（预读/宿主同步读），
+  软件 MMU 可以把缺页处理完再返回，不需要挂起 wasm 栈。
+- **JSPI 只在“缺页/阻塞必须异步等待”时需要**：`WebAssembly.Suspending`
+  包装的 import 返回 Promise 时，整个 wasm 栈可以挂起；
+  `WebAssembly.promising` 包装的导出返回 Promise。它适合异步 VFS/网络
+  读页、`Atomics.waitAsync` 式 futex 等待。JSPI 只提供**挂起/恢复**，不提供
+  **复制 continuation**，因此不能直接克隆一个栈。
+- **软件 MMU 可以映射同一虚拟栈到不同物理页**：父/子进程可以用相同
+  `rsp` 虚拟地址、指向不同物理页，栈内存因此可以独立；页表 COW、独立 ASID
+  也都能做。但 fork 还要复制 fd 表/信号状态/凭据/cwd，以及**执行上下文**。
+  这里的“栈”不是 guest 内存栈，而是 wasm/LLVM 调用栈：x64lang 的 guest
+  寄存器在 `%x64.state`，guest 栈在内存，但当前 `call`/`ret` 仍映射到 wasm
+  调用栈；只复制 guest 栈和页表，子进程无法重建父进程的 wasm 帧。把
+  call/ret 改成显式返回栈/调度器，或做 checkpoint/replay，才能让 fork 从
+  syscall 返回点继续。能做，但不能假装任意 `fork()` 都透明。
+- **clone(CLONE_VM) 线程**比 fork 可行：共享地址空间下，软件 MMU 只需
+  共享页表；每个线程要独立栈/TLS，WebAssembly threads/shared memory 可以
+  承载。仍需线程调度、futex 和浏览器 feature gate。
 - **listen/accept**：不是 MMU 问题；需要 relay 增加入站监听和连接转发。
 - **ancillary data**：部分可做（凭证/时间戳），跨进程 `SCM_RIGHTS` 需要
   真正的 fd 表和进程模型。
