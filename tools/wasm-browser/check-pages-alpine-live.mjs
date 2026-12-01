@@ -55,6 +55,14 @@
  *      wget-compatible front end) fetches the same real body; `ping -c 1
  *      127.0.0.1` either prints a real RTT and prompt, or is reported as a
  *      SKIP with the relay /icmp-unavailable reason (never a fake RTT).
+ *  10. the unbounded `ping 127.0.0.1` (no -c) Ctrl+C regression runs through
+ *      that same public relay ICMP path: the guest keeps pinging until one
+ *      real Ctrl+C byte is sent with window.__ALPINE.type('\x03') (never a
+ *      CDP key shortcut), the ash prompt returns within 10 s, the
+ *      "recvfrom: Resource temporarily unavailable" flood stops growing and
+ *      guestOutBytes stops growing across two settle samples, and
+ *      `echo PUBLIC-PING-ALIVE` still executes with its exact guest output
+ *      line;
  *
  * Every assertion comes from the live deployment or the real guest's output;
  * there is no static fallback text.  The first visit can take a moment to
@@ -117,6 +125,19 @@ const EXTERNAL_WGET_COMMAND =
 const EXTERNAL_CURL_COMMAND =
   'curl -sS https://example.com/';
 const PING_COMMAND = 'ping -c 1 127.0.0.1';
+/*
+ * Unbounded ping: no -c, so only a real terminal interrupt stops it.  The
+ * public relay's real /icmp path is used; nothing here fakes an RTT or adds a
+ * test-only echo endpoint.
+ */
+const UNBOUNDED_PING_COMMAND = 'ping 127.0.0.1';
+const PING_BANNER_RE = /PING 127\.0\.0\.1\b/;
+const PING_RTT_RE = /\btime[=<]\s*\d+(?:\.\d+)?\s*ms/i;
+const PING_FLOOD_RE = /ping:\s*recvfrom:.*Resource temporarily unavailable/;
+const PING_SETTLE_MS = 1500;
+/* The prompt must come back within 10 s of the Ctrl+C byte. */
+const CTRL_C_PROMPT_TIMEOUT_MS = 10000;
+const PUBLIC_PING_ALIVE = 'PUBLIC-PING-ALIVE';
 const EXAMPLE_DOMAIN_MARKER = 'Example Domain';
 const WGET_FAILURE_RE = /\bbad address\b|can't connect|connection refused/i;
 const ICMP_UNAVAILABLE_RE =
@@ -233,6 +254,27 @@ function relayToWebSocketUrl(value) {
 const PROMPT_TAIL_RE = /(?:\/|~)[^\n]* #\s*$/;
 function endsWithPrompt(text) {
   return PROMPT_TAIL_RE.test(String(text || '').replace(/\r\n/g, '\n'));
+}
+
+/* Last ash prompt row of a transcript/screen text, or '' when there is none. */
+function lastPromptLine(text) {
+  return linesOf(text).filter((line) => PROMPT_TAIL_RE.test(line))
+    .slice(-1)[0] || '';
+}
+
+/*
+ * Guest output byte counter, read from status() either at the top level or
+ * under stats.  NaN when the page exposes no numeric value, so a missing
+ * counter can never be mistaken for "stopped growing".
+ */
+function guestOutBytesOf(value) {
+  const status = (value && value.status) || {};
+  const stats = status.stats || {};
+  for (const candidate of [status.guestOutBytes, stats.guestOutBytes]) {
+    const bytes = Number(candidate);
+    if (Number.isFinite(bytes)) return bytes;
+  }
+  return NaN;
 }
 
 /*
@@ -1961,6 +2003,7 @@ async function main() {
         JSON.stringify(stripPromptPrefix(reasonLine).trim()));
     }
 
+
     // ---- evidence ---------------------------------------------------------
     const final = await probeSafe(cdp) || apkDelProbe;
     const finalStatus = final.status || status;
@@ -2082,6 +2125,211 @@ async function main() {
     log('guest transcript tail (termText, guest bytes only):');
     const transcriptTail = tailLines(final.text, 40).trimEnd();
     if (transcriptTail) console.log(transcriptTail);
+
+    // ---- command 15: unbounded ping must stop on a real Ctrl+C -----------
+    /*
+     * This runs after the final-screen evidence above on purpose: an
+     * unbounded ping legitimately floods thousands of "recvfrom" rows, which
+     * scrolls every earlier command row out of the terminal's scrollback.  The
+     * final screenText()/termText() evidence is therefore captured first, and
+     * only this section is responsible for the flood/interrupt window.
+     *
+     * `ping 127.0.0.1` without -c never reads stdin: it loops on its raw ICMP
+     * socket, and every echo goes through the live public relay's real /icmp
+     * endpoint (there is no test echo endpoint and no synthetic RTT here).  A
+     * terminal interrupt is a line-discipline action taken when the 0x03 byte
+     * arrives, so a foreground process that is not blocked in read(0) must
+     * still receive SIGINT.  A page/Worker that only consumes 0x03 inside
+     * ttyRead() leaves the byte queued and the unbounded ping floods
+     * "recvfrom: Resource temporarily unavailable" forever.  This section runs
+     * that exact loop on the deployed page, sends a real Ctrl+C byte through
+     * window.__ALPINE.type(), and requires the prompt, a quiet guest and a
+     * working shell afterwards.  Only the real public ICMP path is acceptable:
+     * when the bounded ping above reported no RTT, the section is an honest
+     * SKIP instead of a fake.
+     */
+    if (!pingRttLine) {
+      log('SKIP: unbounded ping Ctrl+C regression not asserted because the ' +
+        'live public relay exposed no ICMP RTT for ping -c 1 127.0.0.1 ' +
+        '(see the ICMP SKIP above); no fake RTT or test echo endpoint is used');
+    } else {
+      const beforeUnbounded = await probeSafe(cdp);
+      const unboundedMark = beforeUnbounded
+        ? beforeUnbounded.textLen : pingProbe.textLen;
+      const unboundedTyped = await typeInPage(cdp, UNBOUNDED_PING_COMMAND + '\r');
+      if (typeof unboundedTyped === 'string' && unboundedTyped.startsWith('ERR:')) {
+        throw new Error('window.__ALPINE.type("ping 127.0.0.1\\r") failed: ' +
+          unboundedTyped);
+      }
+      log('typed via window.__ALPINE.type(' +
+        JSON.stringify(UNBOUNDED_PING_COMMAND + '\r') + ') -> bytes queued=' +
+        JSON.stringify(unboundedTyped) + ' (no -c)');
+      // The banner is the first guest row of the new ping.  Record it, then
+      // the first relay-measured RTT (or the busy flood), as soon as they
+      // appear: an honest EAGAIN flood can push both out of the 200k
+      // transcript tail before the Ctrl+C byte is processed.
+      const pingBannerProbe = await waitFor(
+        cdp,
+        (value) => {
+          const fresh = freshText(value, unboundedMark);
+          return PING_BANNER_RE.test(fresh) || PING_FLOOD_RE.test(fresh);
+        },
+        COMMAND_TIMEOUT_MS,
+        'unbounded ping 127.0.0.1 banner (or its recvfrom flood)'
+      );
+      const bannerFresh = freshText(pingBannerProbe, unboundedMark);
+      const runningBanner =
+        findLine(bannerFresh, PING_BANNER_RE).slice(-1)[0] || '';
+
+      const pingRunning = await waitFor(
+        cdp,
+        (value) => {
+          const fresh = freshText(value, unboundedMark);
+          // The bug floods recvfrom errors so fast that the banner can scroll
+          // out of the captured tail; a flood row is itself proof that the
+          // unbounded ping owns the foreground.  On a healthy ICMP path the
+          // first RTT is the relay's real measurement for this same loop.
+          return PING_RTT_RE.test(fresh) || PING_FLOOD_RE.test(fresh);
+        },
+        COMMAND_TIMEOUT_MS,
+        'unbounded ping 127.0.0.1 relay-measured RTT (or its recvfrom flood)'
+      );
+      const runningFresh = freshText(pingRunning, unboundedMark);
+      if (endsWithPrompt(runningFresh)) {
+        throw new Error('unbounded ping returned a prompt before Ctrl+C, so it ' +
+          'never stayed in the foreground; tail:\n' +
+          truncate(tailLines(runningFresh, 20), 2500));
+      }
+      if (/RuntimeError|VfsError|trap/i.test(runningFresh)) {
+        throw new Error('unbounded ping crashed the live guest; tail:\n' +
+          truncate(tailLines(runningFresh, 20), 2500));
+      }
+      const runningRtt = findLine(runningFresh, PING_RTT_RE).slice(-1)[0] || '';
+      const runningFlood = findLine(runningFresh, PING_FLOOD_RE);
+      log('assertion: unbounded ping 127.0.0.1 is running: banner=' +
+        JSON.stringify(stripPromptPrefix(runningBanner).trim()) +
+        ' rtt=' + JSON.stringify(stripPromptPrefix(runningRtt).trim()) +
+        ' floodLines=' + runningFlood.length);
+
+      // A real Ctrl+C byte through the page's own input path, not CDP keys.
+      const ctrlCTyped = await typeInPage(cdp, '\x03');
+      if (typeof ctrlCTyped === 'string' && ctrlCTyped.startsWith('ERR:')) {
+        throw new Error('window.__ALPINE.type("\\x03") failed: ' + ctrlCTyped);
+      }
+      log('sent Ctrl+C byte through window.__ALPINE.type("\\u0003") while ' +
+        'unbounded ping was running -> bytes queued=' +
+        JSON.stringify(ctrlCTyped));
+
+      const pingInterrupted = await waitFor(
+        cdp,
+        (value) => value.hasAlpine && value.status &&
+          endsWithPrompt(freshText(value, unboundedMark)),
+        CTRL_C_PROMPT_TIMEOUT_MS,
+        'ash prompt within ' + (CTRL_C_PROMPT_TIMEOUT_MS / 1000) +
+          's after Ctrl+C interrupted the unbounded ping'
+      );
+      const interruptedFresh = freshText(pingInterrupted, unboundedMark);
+      if (/RuntimeError|VfsError|trap/i.test(interruptedFresh)) {
+        throw new Error('Ctrl+C on the unbounded ping reported a host ' +
+          'failure; tail:\n' + truncate(tailLines(interruptedFresh, 25), 2500));
+      }
+      log('assertion: Ctrl+C stopped unbounded ping 127.0.0.1 and the ash ' +
+        'prompt returned within ' + (CTRL_C_PROMPT_TIMEOUT_MS / 1000) + 's: ' +
+        JSON.stringify(lastPromptLine(interruptedFresh)));
+
+      // The interrupt is terminal input, not a request for more replies.  The
+      // SAB may still hold already-produced flood bytes, so let the page drain
+      // it, then prove the guest is quiet across two settle samples.
+      await sleep(PING_SETTLE_MS);
+      const settledA = await probeSafe(cdp);
+      await sleep(PING_SETTLE_MS);
+      const settledB = await probeSafe(cdp);
+      if (!settledA || !settledB) {
+        throw new Error('page probe became unavailable while checking that ' +
+          'the interrupted ping stays quiet');
+      }
+      const settledFreshA = freshText(settledA, unboundedMark);
+      const settledFreshB = freshText(settledB, unboundedMark);
+      const floodA = findLine(settledFreshA, PING_FLOOD_RE).length;
+      const floodB = findLine(settledFreshB, PING_FLOOD_RE).length;
+      const bytesA = guestOutBytesOf(settledA);
+      const bytesB = guestOutBytesOf(settledB);
+      if (floodB > floodA) {
+        throw new Error('ping kept flooding after SIGINT: ' + floodA + ' -> ' +
+          floodB + ' recvfrom errors\n' +
+          truncate(tailLines(settledFreshB, 20), 2500));
+      }
+      if (!Number.isFinite(bytesA) || !Number.isFinite(bytesB)) {
+        throw new Error('page status has no numeric guestOutBytes, so the ' +
+          'interrupted ping cannot be proven quiet: ' +
+          JSON.stringify((settledB.status || {}).guestOutBytes));
+      }
+      if (bytesB !== bytesA) {
+        throw new Error('guest kept writing after SIGINT: guestOutBytes ' +
+          bytesA + ' -> ' + bytesB + ' across two settle samples\n' +
+          truncate(tailLines(settledFreshB, 20), 2500));
+      }
+      if (!endsWithPrompt(settledFreshB)) {
+        throw new Error('ash prompt did not remain after the interrupted ping: ' +
+          JSON.stringify(lastPromptLine(settledFreshB)));
+      }
+      log('assertion: no continuing recvfrom flood after SIGINT (' +
+        'floodLines ' + floodA + ' -> ' + floodB + '), guestOutBytes stopped ' +
+        'growing (' + bytesA + ' -> ' + bytesB + ' across two settle samples) ' +
+        'and the prompt remained ' +
+        JSON.stringify(lastPromptLine(settledFreshB)));
+
+      // A subsequent command must still run in the same shell; only the exact
+      // guest output line is accepted, and the echoed command line must stay
+      // page-local.
+      const aliveMark = Number(settledB.textLen) || 0;
+      const aliveCommand = 'echo ' + PUBLIC_PING_ALIVE;
+      const aliveTyped = await typeInPage(cdp, aliveCommand + '\r');
+      if (typeof aliveTyped === 'string' && aliveTyped.startsWith('ERR:')) {
+        throw new Error('window.__ALPINE.type(' +
+          JSON.stringify(aliveCommand + '\r') + ') failed: ' + aliveTyped);
+      }
+      log('typed via window.__ALPINE.type(' +
+        JSON.stringify(aliveCommand + '\r') + ') -> bytes queued=' +
+        JSON.stringify(aliveTyped));
+      const aliveProbe = await waitFor(
+        cdp,
+        (value) => value.hasAlpine && value.status &&
+          findGuestOutputLine(freshText(value, aliveMark), PUBLIC_PING_ALIVE)
+            .length > 0 &&
+          String(value.pendingLine || '') === '',
+        COMMAND_TIMEOUT_MS,
+        'guest output line ' + PUBLIC_PING_ALIVE +
+          ' after the interrupted ping'
+      );
+      const aliveFresh = freshText(aliveProbe, aliveMark);
+      const aliveLines = findGuestOutputLine(aliveFresh, PUBLIC_PING_ALIVE);
+      if (!aliveLines.length) {
+        throw new Error('no exact guest output line ' + PUBLIC_PING_ALIVE +
+          ' after the interrupted ping; tail:\n' +
+          truncate(tailLines(aliveFresh, 20), 2500));
+      }
+      const aliveGuestCommandLines =
+        findPromptCommandLine(aliveFresh, aliveCommand);
+      if (aliveGuestCommandLines.length) {
+        throw new Error('guest transcript contains the echoed command line ' +
+          JSON.stringify(aliveCommand) + ' after the interrupted ping: ' +
+          JSON.stringify(aliveGuestCommandLines.slice(-1)[0].trim()));
+      }
+      const aliveScreenLines =
+        findPromptCommandLine(aliveProbe.screen, aliveCommand);
+      if (!aliveScreenLines.length) {
+        throw new Error('local echo of ' + JSON.stringify(aliveCommand) +
+          ' missing on the live screen; tail:\n' +
+          truncate(tailLines(aliveProbe.screen, 30), 2500));
+      }
+      log('assertion: the shell still executes a command after the ' +
+        'interrupted ping: screenText() shows ' +
+        JSON.stringify(aliveScreenLines.slice(-1)[0].trim()) + ' and ' +
+        'termText() has the exact guest output line ' +
+        JSON.stringify(aliveLines.slice(-1)[0].trim()) +
+        ' (no echoed command line in the guest transcript)');
+    }
 
     await cleanup();
     console.log('PASS: live GitHub Pages Alpine TTY');
