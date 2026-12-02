@@ -6921,10 +6921,24 @@ static u32 osi_wifi_int_disable(void)
 
 static void osi_wifi_int_restore(u32 state)
 {
+    extern void s3_rx_neg_guard(void);
     volatile u32 *p = (volatile u32 *)(IRQ_RING_BASE + 0x40u);
 
     (void)state;
     p[3] = p[3] + 1u;
+    /* §4456 ★★★★★ **逐帧 RX 负长度守卫的挂点。**
+     *
+     * 反汇编库自己的 RX 循环（flash 0x40386f84，`wdevProcessRxSucDataAll`
+     * 走它）：
+     *   0x40386ff0  a12 = g_osi_funcs_p[44]      ; slot44 = _wifi_int_restore
+     *   0x40386ff7  callx8 a12
+     *   0x40387003  call8  wDev_ProcessRxSucData ; ← 每帧一次
+     * 即库在**每个**待指示描述符之前恰好调用一次本槽位。守卫挂在这里，
+     * 就在库读 (ctrl.length, rxinfo+28) 之前把它们夹成安全值 —— 这是唯一
+     * 能盖住"库循环在端口 sweep 之后又从环上取新完成描述符"那段竞态的
+     * 位置（竞态在库内部，端口侧够不着）。守卫只做数值夹取，不碰帧首
+     * 探测/tap/派发判据。 */
+    s3_rx_neg_guard();
 #ifdef S3_OSI_ISR_CRIT
     /* P1：slot44 = portEXIT_CRITICAL(_ISR)，恢复 rsil 保存的 PS。 */
     __asm__ __volatile__("wsr %0, ps; rsync" : : "r"(state));
@@ -17700,6 +17714,77 @@ void s3_rx_hdr_fix(void)
              * ppRxPkt 就能正常分发。 */
             if (mgt != 0u || eap != 0u) {
                 h[0] = h[0] | 0x10000000u;
+            }
+        }
+        if (nx == start || !s3_dramp(nx)) { break; }
+        head = nx;
+    }
+}
+
+/* §4456 ★★★★★ **逐帧 RX 负长度守卫：在源头把 rxinfo 的 CSI 字段夹到安全值。**
+ *
+ * 崩溃现场（§4455 全修好之后仍约 1/5~1/10 次开机出现）：
+ *   `pc=4037d943` = `memcpy+0xF`（`s8i a10,a9,0`，store 侧），`vaddr=40000000`
+ *   `a0=803868c9` = `wDev_IndicateFrame` 里 `0x403868c6` 那处 `call8 memcpy`
+ *   的返回地址；按 `irq.c` 的帧布局（[2]=a3=src、[3]=a4=n）：
+ *     `src=3fcca9e0`、`n=ffffff78` = **-136**
+ *
+ * 静态追踪（objdump 0x40386869..0x403868c6）得到的载荷公式：
+ *   `csi = align4((*(u32 *)((*wDevCtrl)->buf + 28) >> 8) & 0x3FF)`   ← ROM wdev_csi_len_align
+ *   `len = ((*wDevCtrl)->ctrl >> 12) & 0xFFF`
+ *   `src = buf + 44 + csi`
+ *   `n   = len - 44 - csi`        ← 负 136 就是这个值
+ * 现场回代（本 build `[ring] h=3fcca768 b=3fcca7c8`）：
+ *   `src - buf - 44 = 0x3fcca9e0 - 0x3fcca7c8 - 44 = 492` = csi；
+ *   `len = -136 + 44 + 492 = 400`
+ *   ⇒ 坏配对是 **(len=400, csi=492)**，即 `rxinfo+28` 的 bits8..17 被 DMA 写成
+ *   489..492 这种"与帧长无关"的残值，而 ctrl 长度远小于 44+csi。
+ *
+ * 为什么既有 sweep（s3_rx_hdr_fix）没拦住：库自己的 RX 循环在 sweep 之后
+ * 继续沿环取描述符（0x40386fe1 每轮重读 ctrl；0x4038701d 重取 last_desc），
+ * DMA 在"sweep 时刻"与"indicate 时刻"之间把新的 (len, csi) 写进同一个
+ * 描述符 —— 竞态窗口整个在库内部。sweep 只能保住它当刻看到的状态。
+ *
+ * 所以这里只做**数值夹取**（逐帧、无状态、幂等）：
+ *   · `len < 60`      ⇒ 把描述符 ctrl 的 length 抬到 60（最短帧 44+对齐后非负）；
+ *   · `len < 44+csi`  ⇒ 把 rxinfo+28 的 CSI 字段清零（库的帧首退回 buf+48）。
+ * 不探测帧首、不打 tap、不交付 EAPOL、不改派发闸门；`[rxneg]` 限流 8 条。 */
+static const char s3_rnf[]
+    __attribute__((section(".flash.rodata"))) =
+    "[rxneg] c=%08x b=%x L=%u csi=%u w28=%08x k=%u\n";
+
+__attribute__((section(".flash.text"), noinline))
+void s3_rx_neg_guard(void)
+{
+    extern unsigned char *wDevCtrl_ptr;
+    extern int s3_ets_printf(const char *, ...);
+    static u32 s_neg_n = 0u;
+    u32 wd = (u32)wDevCtrl_ptr;
+    u32 start, head, k;
+
+    if (wd < 0x3f000000u || wd >= 0x40000000u) { return; }
+    start = *(volatile u32 *)(void *)wd;
+    if (!s3_dramp(start) || (start & 3u) != 0u) { return; }
+    head = start;
+    for (k = 0u; k < 16u; k++) {
+        volatile u32 *d = (volatile u32 *)(void *)head;
+        u32 c = d[0], buf = d[1], nx = d[2];
+        if ((c & (1u << 30)) != 0u && s3_dramp(buf) && (buf & 3u) == 0u) {
+            volatile u32 *h = (volatile u32 *)(void *)buf;
+            u32 len = (c >> 12) & 0xFFFu;
+            u32 w28 = h[7];
+            u32 csi = (((w28 >> 8) & 0x3FFu) + 3u) & ~3u;
+            if (len < 60u) {
+                c = (c & ~0x00FFF000u) | (60u << 12);
+                d[0] = c;
+                len = 60u;
+            }
+            if (len < 44u + csi) {
+                h[7] = w28 & ~0x0003FF00u;
+                if (s_neg_n < 8u) {
+                    s_neg_n = s_neg_n + 1u;
+                    s3_ets_printf(s3_rnf, c, buf, len, csi, w28, k);
+                }
             }
         }
         if (nx == start || !s3_dramp(nx)) { break; }
