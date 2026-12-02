@@ -1,0 +1,824 @@
+#!/usr/bin/env node
+/*
+ * M3 第一刀：让 c6os.wasm 现有的 `lx_syscall_wasm(i64×7) -> i64` 导出接住一个
+ * **x64lang 形状**的 wasm32 guest。
+ *
+ * x64lang 提升出来的模块只导入一条函数：
+ *
+ *   linux.syscall(nr:i64, a1..a6:i64) -> i64
+ *
+ * 其中号是 x86_64 Linux 号、返回值是 -errno、指针参数是 guest 自己线性内存里
+ * 的 32 位偏移（x64lang 的 x64_addr() 之后的值）。c6os 只认自己内存里的指针，
+ * 所以本驱动在 `linux.syscall` 的 JS 闭包里做按号跨内存拷贝：
+ *
+ *   guest 线性内存 --copy--> c6os scratch(0x180000) --lx_syscall_wasm--> c6os
+ *   guest 线性内存 <--copy-- c6os scratch            <--lx_syscall_wasm-- c6os
+ *
+ * 本文件**不改内核**：内核仍然是 build/wasm-core/c6os.wasm 的既有导出。它的
+ * 作用是把"c6os 侧能不能接住 x64lang 形状的 guest"变成可复现的端到端证据，
+ * 同时也记录现有导出的已知缺口（见 README.md）。
+ *
+ * 用法：
+ *   node tools/wasm-linux-abi/run-x64lang-guest.mjs [c6os.wasm]
+ *
+ * 环境变量：
+ *   WASM_LINUX_ABI_C6OS       覆盖内核 wasm（默认 build/wasm-core/c6os.wasm）
+ *   WASM_LINUX_ABI_BUILD_DIR  覆盖产物目录（默认 build/wasm-linux-abi）
+ *   WASM_LINUX_ABI_CLANG      覆盖 clang（默认 PATH 里的 clang）
+ *
+ * 成功最后一行固定为：
+ *   PASS: wasm-linux-abi x64lang-shaped guest
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const TOOLS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TOOLS_DIR, '../..');
+const BUILD_DIR = path.resolve(
+	process.env.WASM_LINUX_ABI_BUILD_DIR || path.join(REPO_ROOT, 'build/wasm-linux-abi')
+);
+const DEFAULT_C6OS = path.resolve(
+	process.env.WASM_LINUX_ABI_C6OS || path.join(REPO_ROOT, 'build/wasm-core/c6os.wasm')
+);
+const GUEST_SRC = path.join(TOOLS_DIR, 'synthetic-guest.c');
+const GUEST_WASM = path.join(BUILD_DIR, 'synthetic-guest.wasm');
+const CLANG = process.env.WASM_LINUX_ABI_CLANG || 'clang';
+
+/* 必须与 synthetic-guest.c 的 k_text 逐字节一致。 */
+const EXPECTED_STDOUT =
+	'c6os wasm-linux-abi: hello from x64lang-shaped guest\n';
+
+const PAGE_SIZE = 65536;
+const KERNEL_MEM_LIMIT = 0x200000; // abi/wasm-linux/wasm_abi.h: WASM_MEM_LIMIT
+/* 与 web/host-worker.js 的 C6.A、tools/wasm-linux/run-c6os-hello.mjs 同一块：
+ * 内核 2 MiB 线性内存里 0x180000 起的暂存区，内核 range_ok() 认它。 */
+const SCRATCH = 0x180000;
+const SCRATCH_CAP = KERNEL_MEM_LIMIT - SCRATCH; // 512 KiB
+const SCRATCH_TZ = SCRATCH + 16;
+const SCRATCH_REM = SCRATCH + 32;
+
+const E = Object.freeze({
+	EBADF: 9,
+	EFAULT: 14,
+	EIO: 5,
+	EINVAL: 22,
+	ENOSYS: 38,
+	ERANGE: 34,
+	ENOTTY: 25,
+});
+
+/*
+ * 现有内核 wasm_syscall 真正分派的 x86_64 号（abi/wasm-linux/wasm_syscall.c6），
+ * 加两个由本桥本地终结的退出号。不在表里的号直接 -ENOSYS，不做近似成功。
+ */
+const KNOWN = new Set([
+	0, 1, 3, 5, 7, 8, 12, 13, 14, 16, 32, 33, 35, 39, 41, 42, 44, 45, 46, 47,
+	55, 60, 72, 79, 96, 186, 228, 231, 257, 292,
+]);
+
+const NAME = new Map([
+	[0, 'read'], [1, 'write'], [3, 'close'], [5, 'fstat'], [7, 'poll'],
+	[8, 'lseek'], [12, 'brk'], [13, 'rt_sigaction'], [14, 'rt_sigprocmask'],
+	[16, 'ioctl'], [32, 'dup'], [33, 'dup2'], [35, 'nanosleep'],
+	[39, 'getpid'], [41, 'socket'], [42, 'connect'], [44, 'send'],
+	[45, 'recv'], [46, 'sendto'], [47, 'recvfrom'], [55, 'getsockopt'],
+	[60, 'exit'], [72, 'fcntl'], [79, 'getcwd'], [96, 'gettimeofday'],
+	[186, 'gettid'], [228, 'clock_gettime'], [231, 'exit_group'],
+	[257, 'openat'], [292, 'dup3'],
+]);
+
+class GuestExit extends Error {
+	constructor(code) {
+		super(`guest exit_group(${code})`);
+		this.name = 'GuestExit';
+		this.code = code;
+	}
+}
+
+function fail(message) {
+	console.error('FAIL: wasm-linux-abi x64lang-shaped guest: ' + message);
+	process.exit(1);
+}
+
+function nameOf(nr) {
+	return NAME.get(nr) || `syscall_${nr}`;
+}
+
+/* ---------------- guest 编译 ------------------------------------------------- */
+
+function buildGuest() {
+	if (!fs.existsSync(GUEST_SRC)) fail(`guest source missing: ${GUEST_SRC}`);
+	fs.mkdirSync(BUILD_DIR, { recursive: true });
+	const args = [
+		'--target=wasm32-unknown-unknown',
+		'-nostdlib',
+		'-O1',
+		'-Wl,--no-entry',
+		'-Wl,--export=_start',
+		'-Wl,--export=memory',
+		'-Wl,--allow-undefined',
+		'-o', GUEST_WASM,
+		GUEST_SRC,
+	];
+	try {
+		execFileSync(CLANG, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+	} catch (err) {
+		const detail = err && err.stderr ? String(err.stderr).trim() : String(err);
+		fail(`clang could not build the synthetic guest (${CLANG}): ${detail}`);
+	}
+	const size = fs.statSync(GUEST_WASM).size;
+	console.log(`guest_build=ok compiler=${CLANG} out=${GUEST_WASM} bytes=${size}`);
+	return new Uint8Array(fs.readFileSync(GUEST_WASM));
+}
+
+/* ---------------- 主流程 ----------------------------------------------------- */
+
+async function main() {
+	const c6osPath = path.resolve(process.argv[2] || DEFAULT_C6OS);
+	if (!fs.existsSync(c6osPath)) {
+		console.error(`c6os.wasm not found: ${c6osPath}`);
+		console.error('build it first:');
+		console.error('  make build/wasm-core/c6os.wasm WASM_C6=/home/winger/.c6os/bin/c6.bak');
+		console.error('(the default c6c 0.6.7 toolchain has no wasm32 target; use c6.bak)');
+		fail('kernel wasm is missing');
+	}
+
+	const kernelBytesFile = new Uint8Array(fs.readFileSync(c6osPath));
+	if (Buffer.from(kernelBytesFile.subarray(0, 4)).toString('hex') !== '0061736d') {
+		fail(`${c6osPath} is not a wasm module`);
+	}
+	const kernelModule = new WebAssembly.Module(kernelBytesFile);
+	const kernelExports = WebAssembly.Module.exports(kernelModule).map((e) => e.name);
+	for (const wanted of ['memory', 'c6os_init', 'lx_syscall_wasm']) {
+		if (!kernelExports.includes(wanted)) {
+			fail(`c6os.wasm does not export '${wanted}'`);
+		}
+	}
+	console.log(
+		`kernel=${c6osPath} bytes=${kernelBytesFile.length} ` +
+			`exports=${kernelExports.join(',')}`
+	);
+
+	/* ---- 状态：内核实例 / guest 内存 / 捕获的事件 ---- */
+
+	const state = {
+		kernel: null,
+		guestMemory: null,
+		kernelWritten: [], // c6_wasm_write 捕获的字节（跨多次写入拼接）
+		kernelWriteCalls: 0,
+		kernelWriteBytes: 0,
+		nowCalls: 0,
+		kernelExitCode: null,
+		kernelTraps: [],
+		kernelCalls: 0,
+		forwarded: new Map(),
+		exitNr: null,
+		exitCode: null,
+		clockBytes: null,
+		cwdBytes: null,
+		cwdGuestPtr: null,
+		getpidRet: null,
+	};
+
+	let nowNanos = 1700000000n * 1000000000n; // 2023-11-14T22:13:20Z
+
+	function kernelMem() {
+		return new Uint8Array(state.kernel.exports.memory.buffer);
+	}
+
+	function noteForward(nr) {
+		state.forwarded.set(nr, (state.forwarded.get(nr) || 0) + 1);
+	}
+
+	/* ---- c6os 宿主 import：照抄 tools/wasm-run/run-wasm-core.js 与
+	 *      tools/wasm-linux/run-c6os-hello.mjs 的 c6env 形状 ---- */
+
+	const c6env = {
+		// clang -nostdlib 会把 llvm.memset/memcpy/memmove 降到这些导入。
+		memset: (p, c, n) => {
+			const mem = kernelMem();
+			const ptr = p >>> 0;
+			const len = n >>> 0;
+			if (ptr > mem.length || len > mem.length - ptr) return p;
+			mem.fill(c & 0xff, ptr, ptr + len);
+			return p;
+		},
+		memcpy: (d, s, n) => {
+			const mem = kernelMem();
+			const dst = d >>> 0;
+			const src = s >>> 0;
+			const len = n >>> 0;
+			if (dst > mem.length || len > mem.length - dst) return d;
+			if (src > mem.length || len > mem.length - src) return d;
+			mem.copyWithin(dst, src, src + len);
+			return d;
+		},
+		memmove: (d, s, n) => {
+			const mem = kernelMem();
+			const dst = d >>> 0;
+			const src = s >>> 0;
+			const len = n >>> 0;
+			if (dst > mem.length || len > mem.length - dst) return d;
+			if (src > mem.length || len > mem.length - src) return d;
+			mem.copyWithin(dst, src, src + len);
+			return d;
+		},
+
+		// 内核控制台 -> 本驱动的捕获数组；只在这里出现字节，宿主不直接打印。
+		c6_wasm_write: (ptr, len) => {
+			const mem = kernelMem();
+			const p = ptr >>> 0;
+			const n = len >>> 0;
+			if (p > mem.length || n > mem.length - p) return -E.EFAULT;
+			state.kernelWritten.push(Buffer.from(mem.subarray(p, p + n)));
+			state.kernelWriteCalls += 1;
+			state.kernelWriteBytes += n;
+			return n;
+		},
+
+		// 独立模式下没有 task stdin：给确定性的 ENOSYS。
+		c6_wasm_read: () => -E.ENOSYS,
+
+		// 每次调用 +1ms，保证 clock_gettime(REALTIME) 非零且单调。
+		c6_wasm_now: () => {
+			state.nowCalls += 1;
+			nowNanos += 1000000n;
+			return nowNanos;
+		},
+
+		c6_wasm_exit: (code) => {
+			state.kernelExitCode = Number(code);
+		},
+
+		// 镜像 web/host-worker.js fsGetcwd 的 ABI：写 "cwd\0"，返回不含 NUL 的
+		// 长度。getcwd(79) 的桥只把返回长度内的字节拷回 guest，所以 guest 看到
+		// 的缓冲没有结尾 NUL —— 这是现有导出的已知缺口，README 有记录。
+		c6_wasm_fs_getcwd: (buf, len) => {
+			const mem = kernelMem();
+			const p = buf >>> 0;
+			const n = len >>> 0;
+			const cwd = Buffer.from('/\0', 'latin1');
+			if (n < cwd.length) return -E.ERANGE;
+			if (p > mem.length || cwd.length > mem.length - p) return -E.EFAULT;
+			mem.set(cwd, p);
+			return 1;
+		},
+
+		c6_wasm_poll_get: () => 0,
+
+		c6_wasm_module_load: () => -E.ENOSYS,
+		c6_wasm_module_start: () => -E.ENOSYS,
+		c6_wasm_module_step: () => -E.ENOSYS,
+		c6_wasm_module_exit: () => -E.ENOSYS,
+
+		c6_wasm_fs_open: () => -E.ENOSYS,
+		c6_wasm_fs_read: () => -E.ENOSYS,
+		c6_wasm_fs_write: () => -E.ENOSYS,
+		c6_wasm_fs_close: () => -E.ENOSYS,
+		c6_wasm_fs_fstat: () => -E.ENOSYS,
+		c6_wasm_fs_lseek: () => BigInt(-E.ENOSYS), // i64 返回必须是 BigInt
+
+		c6_wasm_socket_open: () => -E.ENOSYS,
+		c6_wasm_socket_connect: () => -E.ENOSYS,
+		c6_wasm_socket_send: () => -E.ENOSYS,
+		c6_wasm_socket_recv: () => -E.ENOSYS,
+		c6_wasm_socket_sendto: () => -E.ENOSYS,
+		c6_wasm_socket_recvfrom: () => -E.ENOSYS,
+		c6_wasm_socket_close: () => -E.ENOSYS,
+		c6_wasm_getsockopt: () => -E.ENOSYS,
+
+		__c6_th_join_all: () => {},
+	};
+
+	const kernelImports = WebAssembly.Module.imports(kernelModule);
+	for (const imp of kernelImports) {
+		if (
+			imp.module !== 'env' ||
+			imp.kind !== 'function' ||
+			typeof c6env[imp.name] !== 'function'
+		) {
+			fail(
+				`c6os.wasm imports ${imp.module}.${imp.name} (${imp.kind}) ` +
+					'but this harness does not provide it'
+			);
+		}
+	}
+
+	state.kernel = new WebAssembly.Instance(kernelModule, { env: c6env });
+	const kernelMemory = state.kernel.exports.memory;
+	if (!(kernelMemory instanceof WebAssembly.Memory)) {
+		fail('c6os.wasm exports no linear memory');
+	}
+	if (kernelMemory.buffer.byteLength < KERNEL_MEM_LIMIT) {
+		fail(
+			`c6os memory is ${kernelMemory.buffer.byteLength} B, ` +
+				`smaller than the ${KERNEL_MEM_LIMIT} B ABI scratch limit`
+		);
+	}
+	state.kernel.exports.c6os_init();
+	console.log(
+		`kernel_init=ok memory=${kernelMemory.buffer.byteLength} ` +
+			`imports=${kernelImports.length}`
+	);
+
+	/* ---- 跨内存桥：guest 偏移 <-> 内核 scratch ---- */
+
+	function guestMem() {
+		return new Uint8Array(state.guestMemory.buffer);
+	}
+
+	function guestSize() {
+		return state.guestMemory.buffer.byteLength;
+	}
+
+	function guestRangeOk(ptr, len) {
+		const size = guestSize();
+		return ptr <= size && len <= size - ptr;
+	}
+
+	/* 指针参数：x64lang 的 x64_addr() 是 32 位偏移；高 32 位非 0 = 不是本
+	 * guest 的指针，按规范直接 -EFAULT。 */
+	function ptrOf(value) {
+		const u = BigInt.asUintN(64, value);
+		if ((u >> 32n) !== 0n) return null;
+		return Number(u);
+	}
+
+	/* 长度/大小参数：允许到 u32 上限，超过就不是本线性内存能表达的。 */
+	function lenOf(value) {
+		const u = BigInt.asUintN(64, value);
+		if (u > 0xffffffffn) return null;
+		return Number(u);
+	}
+
+	function kernelCall(nr, ...args) {
+		state.kernelCalls += 1;
+		noteForward(nr);
+		// 导出固定是 i64×7：缺省的后半段参数补 0。
+		const a = [];
+		for (let i = 0; i < 6; i += 1) {
+			a.push(i < args.length ? BigInt(args[i]) : 0n);
+		}
+		try {
+			const ret = state.kernel.exports.lx_syscall_wasm(BigInt(nr), ...a);
+			return Number(BigInt.asIntN(64, ret));
+		} catch (err) {
+			state.kernelTraps.push(`${nameOf(nr)}: ${(err && err.message) || err}`);
+			return -E.EIO;
+		}
+	}
+
+	function guestCstr(ptr, max) {
+		const gb = guestMem();
+		const end = Math.min(gb.length, ptr + max);
+		for (let i = ptr; i < end; i += 1) {
+			if (gb[i] === 0) return i - ptr;
+		}
+		return null;
+	}
+
+	function sysWrite(fd, ptrRaw, countRaw, flagsRaw) {
+		const ptr = ptrOf(ptrRaw);
+		if (ptr === null) return BigInt(-E.EFAULT);
+		const count = lenOf(countRaw);
+		if (count === null) return BigInt(-E.EFAULT);
+		if (count === 0) return 0n;
+		if (!guestRangeOk(ptr, count)) return BigInt(-E.EFAULT);
+
+		const flags = Number(BigInt.asIntN(64, flagsRaw) & 0xffffffffn);
+		const src = guestMem();
+		let done = 0;
+		while (done < count) {
+			const chunk = Math.min(count - done, SCRATCH_CAP);
+			kernelMem().set(src.subarray(ptr + done, ptr + done + chunk), SCRATCH);
+			const ret = kernelCall(1, fd, SCRATCH, chunk, flags);
+			if (ret < 0) return BigInt(done > 0 ? done : ret);
+			done += ret;
+			if (ret < chunk) break; // 短写按 POSIX 语义原样返回
+		}
+		return BigInt(done);
+	}
+
+	function sysRead(fd, ptrRaw, countRaw) {
+		const ptr = ptrOf(ptrRaw);
+		if (ptr === null) return BigInt(-E.EFAULT);
+		const count = lenOf(countRaw);
+		if (count === null) return BigInt(-E.EFAULT);
+		if (count === 0) return 0n;
+		if (!guestRangeOk(ptr, count)) return BigInt(-E.EFAULT);
+
+		const ret = kernelCall(0, fd, SCRATCH, count);
+		if (ret > 0) {
+			const n = Math.min(ret, count);
+			guestMem().set(kernelMem().subarray(SCRATCH, SCRATCH + n), ptr);
+		}
+		return BigInt(ret);
+	}
+
+	function sysClockGettime(clk, tsRaw) {
+		const ts = ptrOf(tsRaw);
+		if (ts === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(ts, 16)) return BigInt(-E.EFAULT);
+
+		kernelMem().fill(0, SCRATCH, SCRATCH + 16);
+		const ret = kernelCall(228, clk, SCRATCH);
+		if (ret === 0) {
+			state.clockBytes = Buffer.from(kernelMem().subarray(SCRATCH, SCRATCH + 16));
+			guestMem().set(state.clockBytes, ts);
+		}
+		return BigInt(ret);
+	}
+
+	function sysGettimeofday(tvRaw, tzRaw) {
+		const tv = ptrOf(tvRaw);
+		if (tv === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(tv, 16)) return BigInt(-E.EFAULT);
+		let tzGuest = 0;
+		if (BigInt.asUintN(64, tzRaw) !== 0n) {
+			const p = ptrOf(tzRaw);
+			if (p === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(p, 8)) return BigInt(-E.EFAULT);
+			tzGuest = p;
+		}
+
+		kernelMem().fill(0, SCRATCH, SCRATCH_REM + 16);
+		// 老内核把 timezone 写在 a1 指向的**内核**内存里，所以 a1 必须是
+		// 内核 scratch 偏移，不能把 guest 指针原样传进去。
+		const ret = kernelCall(96, SCRATCH, tzGuest ? SCRATCH_TZ : 0);
+		if (ret === 0) {
+			guestMem().set(kernelMem().subarray(SCRATCH, SCRATCH + 16), tv);
+			if (tzGuest) {
+				guestMem().set(
+					kernelMem().subarray(SCRATCH_TZ, SCRATCH_TZ + 8),
+					tzGuest
+				);
+			}
+		}
+		return BigInt(ret);
+	}
+
+	function sysGetcwd(bufRaw, sizeRaw) {
+		const buf = ptrOf(bufRaw);
+		if (buf === null) return BigInt(-E.EFAULT);
+		const size = lenOf(sizeRaw);
+		if (size === null || size === 0) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(buf, size)) return BigInt(-E.EFAULT);
+
+		kernelMem().fill(0, SCRATCH, SCRATCH + size);
+		const ret = kernelCall(79, SCRATCH, size);
+		state.cwdGuestPtr = buf;
+		if (ret > 0) {
+			// 与 web/host-worker.js 的 getcwd 桥一致：只拷返回长度内的字节。
+			// 宿主在 scratch 里写的结尾 NUL 不在返回长度内，因此不会被拷回。
+			const n = Math.min(ret, size);
+			state.cwdBytes = Buffer.from(kernelMem().subarray(SCRATCH, SCRATCH + n));
+			guestMem().set(state.cwdBytes, buf);
+		}
+		return BigInt(ret);
+	}
+
+	function sysOpenat(dirfd, pathRaw, flagsRaw, modeRaw) {
+		const pathPtr = ptrOf(pathRaw);
+		if (pathPtr === null) return BigInt(-E.EFAULT);
+		const n = guestCstr(pathPtr, 4096);
+		if (n === null) return BigInt(-E.EFAULT);
+		kernelMem().set(guestMem().subarray(pathPtr, pathPtr + n + 1), SCRATCH);
+		return BigInt(kernelCall(257, dirfd, SCRATCH, flagsRaw, modeRaw));
+	}
+
+	function sysFstat(fd, stRaw) {
+		const st = ptrOf(stRaw);
+		if (st === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(st, 144)) return BigInt(-E.EFAULT);
+		kernelMem().fill(0, SCRATCH, SCRATCH + 144);
+		const ret = kernelCall(5, fd, SCRATCH);
+		if (ret === 0) {
+			guestMem().set(kernelMem().subarray(SCRATCH, SCRATCH + 144), st);
+		}
+		return BigInt(ret);
+	}
+
+	function sysNanosleep(reqRaw, remRaw) {
+		const req = ptrOf(reqRaw);
+		if (req === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(req, 16)) return BigInt(-E.EFAULT);
+		let rem = 0;
+		if (BigInt.asUintN(64, remRaw) !== 0n) {
+			const p = ptrOf(remRaw);
+			if (p === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(p, 16)) return BigInt(-E.EFAULT);
+			rem = p;
+		}
+		kernelMem().set(guestMem().subarray(req, req + 16), SCRATCH);
+		kernelMem().fill(0, SCRATCH_TZ, SCRATCH_TZ + 16);
+		const ret = kernelCall(35, SCRATCH, rem ? SCRATCH_TZ : 0);
+		if (ret === 0 && rem) {
+			guestMem().set(kernelMem().subarray(SCRATCH_TZ, SCRATCH_TZ + 16), rem);
+		}
+		return BigInt(ret);
+	}
+
+	function sysIoctl(fd, reqRaw, argRaw) {
+		const req = Number(BigInt.asUintN(32, reqRaw));
+		const TCGETS = 0x5401;
+		const TCSETS = 0x5402;
+		const GWINSZ = 0x5413;
+		let size = 0;
+		let copyOut = false;
+		if (req === TCGETS) {
+			size = 60;
+			copyOut = true;
+		} else if (req === TCSETS) {
+			size = 60;
+		} else if (req === GWINSZ) {
+			size = 8;
+			copyOut = true;
+		} else if (req === 0x5414) {
+			size = 8;
+		}
+		if (size === 0) {
+			// 未识别的请求：内核会在解引用之前返回 -ENOTTY，原样转发即可。
+			return BigInt(kernelCall(16, fd, req, 0));
+		}
+		const arg = ptrOf(argRaw);
+		if (arg === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(arg, size)) return BigInt(-E.EFAULT);
+		kernelMem().set(guestMem().subarray(arg, arg + size), SCRATCH);
+		const ret = kernelCall(16, fd, req, SCRATCH);
+		if (ret === 0 && copyOut) {
+			guestMem().set(kernelMem().subarray(SCRATCH, SCRATCH + size), arg);
+		}
+		return BigInt(ret);
+	}
+
+	function sysPoll(fdsRaw, nfdsRaw, timeoutRaw) {
+		const fds = ptrOf(fdsRaw);
+		if (fds === null) return BigInt(-E.EFAULT);
+		const nfds = lenOf(nfdsRaw);
+		if (nfds === null || nfds > SCRATCH_CAP / 8) return BigInt(-E.EFAULT);
+		const bytes = nfds * 8;
+		if (bytes > 0 && !guestRangeOk(fds, bytes)) return BigInt(-E.EFAULT);
+		if (bytes > 0) kernelMem().set(guestMem().subarray(fds, fds + bytes), SCRATCH);
+		const ret = kernelCall(7, fds === 0 ? 0 : SCRATCH, nfds, timeoutRaw);
+		if (ret > 0 && bytes > 0) {
+			guestMem().set(kernelMem().subarray(SCRATCH, SCRATCH + bytes), fds);
+		}
+		return BigInt(ret);
+	}
+
+	function sysExit(nr, codeRaw) {
+		const code = Number(BigInt.asIntN(64, codeRaw) & 0xffn);
+		state.exitNr = nr;
+		state.exitCode = code;
+		// 独立模式下没有 task：不把 exit 转发给内核（内核的 wasm_task_exit 需要
+		// 调度器上下文），由 sentinel 展开 guest 栈。
+		throw new GuestExit(code);
+	}
+
+	/* linux.syscall 的 JS 闭包：入参/返回都是 i64 -> BigInt。 */
+	function syscall(rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5) {
+		const nrU = BigInt.asUintN(64, rawNr);
+		if ((nrU >> 32n) !== 0n) {
+			return BigInt(-E.EINVAL);
+		}
+		const nr = Number(nrU & 0xffffffffn);
+		if (!KNOWN.has(nr)) {
+			return BigInt(-E.ENOSYS);
+		}
+		const a = [rawA0, rawA1, rawA2, rawA3, rawA4, rawA5].map((v) =>
+			BigInt.asIntN(64, v)
+		);
+		switch (nr) {
+			case 1: // write
+				return sysWrite(a[0], a[1], a[2], a[3]);
+			case 0: // read
+				return sysRead(a[0], a[1], a[2]);
+			case 228: // clock_gettime
+				return sysClockGettime(a[0], a[1]);
+			case 96: // gettimeofday
+				return sysGettimeofday(a[0], a[1]);
+			case 79: // getcwd
+				return sysGetcwd(a[0], a[1]);
+			case 257: // openat
+				return sysOpenat(a[0], a[1], a[2], a[3]);
+			case 5: // fstat
+				return sysFstat(a[0], a[1]);
+			case 35: // nanosleep
+				return sysNanosleep(a[0], a[1]);
+			case 16: // ioctl
+				return sysIoctl(a[0], a[1], a[2]);
+			case 7: // poll
+				return sysPoll(a[0], a[1], a[2]);
+			case 60: // exit
+			case 231: // exit_group
+				return sysExit(nr, a[0]);
+			case 39: { // getpid：无指针参数，纯转发
+				const ret = kernelCall(39, 0, 0, 0, 0, 0, 0);
+				state.getpidRet = ret;
+				return BigInt(ret);
+			}
+			case 12: // brk：现有内核的 g_brk 是内核堆（已知缺口，见 README）
+			case 3: // close
+			case 8: // lseek
+			case 13: // rt_sigaction
+			case 14: // rt_sigprocmask
+			case 32: // dup
+			case 33: // dup2
+			case 41: // socket
+			case 42: // connect（指针参数原样转发；本 harness 没有 socket fd）
+			case 44: // send
+			case 45: // recv
+			case 46: // sendto
+			case 47: // recvfrom
+			case 55: // getsockopt
+			case 72: // fcntl
+			case 186: // gettid
+			case 292: // dup3
+				return BigInt(kernelCall(nr, ...a));
+			default:
+				return BigInt(-E.ENOSYS);
+		}
+	}
+
+	/* ---- guest：编译 + 形状断言 + 实例化 ---- */
+
+	const guestBytes = buildGuest();
+	const guestModule = new WebAssembly.Module(guestBytes);
+	const guestImports = WebAssembly.Module.imports(guestModule);
+	const guestExports = WebAssembly.Module.exports(guestModule);
+	console.log(
+		'guest_imports=' +
+			guestImports.map((imp) => `${imp.module}.${imp.name}:${imp.kind}`).join(',')
+	);
+	console.log(
+		'guest_exports=' +
+			guestExports.map((exp) => `${exp.name}:${exp.kind}`).join(',')
+	);
+	if (guestImports.length !== 1) {
+		fail(`guest must import exactly one function, got ${guestImports.length}`);
+	}
+	const only = guestImports[0];
+	if (
+		only.module !== 'linux' ||
+		only.name !== 'syscall' ||
+		only.kind !== 'function'
+	) {
+		fail(
+			`guest must import only linux.syscall(function), got ` +
+				`${only.module}.${only.name}(${only.kind})`
+		);
+	}
+	if (!guestExports.some((exp) => exp.name === 'memory' && exp.kind === 'memory')) {
+		fail('guest does not export memory');
+	}
+	if (!guestExports.some((exp) => exp.name === '_start' && exp.kind === 'function')) {
+		fail('guest does not export _start');
+	}
+
+	const guestInstance = new WebAssembly.Instance(guestModule, {
+		linux: { syscall },
+	});
+	state.guestMemory = guestInstance.exports.memory;
+	if (!(state.guestMemory instanceof WebAssembly.Memory)) {
+		fail('guest exports no linear memory');
+	}
+	if (state.guestMemory.buffer.byteLength < PAGE_SIZE) {
+		fail(`guest memory is only ${state.guestMemory.buffer.byteLength} B`);
+	}
+	console.log(`guest_memory=${state.guestMemory.buffer.byteLength}`);
+
+	/* ---- 桥的边界用例（直接调用闭包，不经过 guest） ---- */
+
+	function expectBridge(label, actual, expected) {
+		if (typeof actual !== 'bigint' || actual !== expected) {
+			fail(`bridge ${label}: expected ${expected}n, got ${actual}n`);
+		}
+		console.log(`bridge_ok ${label} -> ${actual}n`);
+	}
+
+	// nr 高 32 位非 0 -> -EINVAL；未收录号 -> -ENOSYS；坏 guest 指针 -> -EFAULT。
+	expectBridge('nr=0x100000000n', syscall(0x100000000n, 0n, 0n, 0n, 0n, 0n, 0n), -22n);
+	expectBridge('nr=9999n', syscall(9999n, 0n, 0n, 0n, 0n, 0n, 0n), -38n);
+	expectBridge(
+		'write(1, 0xfffffff0, 64)',
+		syscall(1n, 1n, 0xfffffff0n, 64n, 0n, 0n, 0n),
+		-14n
+	);
+
+	/* ---- 跑 guest ---- */
+
+	const stdoutBefore = state.kernelWriteBytes;
+	console.log(`guest_enter=_start stdout_before=${stdoutBefore}`);
+	let returned = false;
+	try {
+		guestInstance.exports._start();
+		returned = true;
+	} catch (err) {
+		if (err instanceof GuestExit) {
+			console.log(`guest_sentinel=GuestExit code=${err.code}`);
+		} else {
+			fail(`guest trapped: ${(err && err.stack) || err}`);
+		}
+	}
+	if (returned) fail('guest _start returned without calling exit_group');
+
+	/* ---- 断言与证据 ---- */
+
+	if (state.kernelTraps.length !== 0) {
+		fail('kernel trapped: ' + state.kernelTraps.join('; '));
+	}
+	if (state.kernelExitCode !== null) {
+		fail(`exit must be local, but c6_wasm_exit(${state.kernelExitCode}) was called`);
+	}
+	if (state.exitNr !== 231) {
+		fail(`guest should exit via exit_group(231), got nr=${state.exitNr}`);
+	}
+	if (state.exitCode !== 0) {
+		fail(`guest exit code ${state.exitCode} != 0`);
+	}
+
+	const stdout = Buffer.concat(state.kernelWritten);
+	const expected = Buffer.from(EXPECTED_STDOUT, 'utf8');
+	console.log(`stdout_hex=${stdout.toString('hex')}`);
+	console.log(`stdout_text=${JSON.stringify(stdout.toString('utf8'))}`);
+	console.log(
+		`stdout_bytes=${stdout.length} expected_bytes=${expected.length} ` +
+			`kernel_write_calls=${state.kernelWriteCalls}`
+	);
+	if (!stdout.equals(expected)) {
+		fail(
+			`stdout mismatch: got ${JSON.stringify(stdout.toString('utf8'))}, ` +
+				`want ${JSON.stringify(EXPECTED_STDOUT)}`
+		);
+	}
+
+	const count = (nr) => state.forwarded.get(nr) || 0;
+	if (count(1) !== 1) fail(`expected exactly one forwarded write(1), got ${count(1)}`);
+	if (count(228) !== 1) {
+		fail(`expected exactly one forwarded clock_gettime(228), got ${count(228)}`);
+	}
+	if (count(79) !== 1) fail(`expected exactly one forwarded getcwd(79), got ${count(79)}`);
+	if (count(39) !== 1) fail(`expected exactly one forwarded getpid(39), got ${count(39)}`);
+	if (state.nowCalls < 1) fail('c6_wasm_now() was never called');
+
+	if (!state.clockBytes || state.clockBytes.length !== 16) {
+		fail('clock_gettime did not leave a 16-byte timespec');
+	}
+	const clockView = new DataView(
+		state.clockBytes.buffer,
+		state.clockBytes.byteOffset,
+		state.clockBytes.byteLength
+	);
+	const sec = clockView.getBigInt64(0, true);
+	const nsec = clockView.getBigInt64(8, true);
+	console.log(`clock_gettime sec=${sec} nsec=${nsec} now_calls=${state.nowCalls}`);
+	if (sec <= 0n) fail(`clock_gettime tv_sec=${sec} is not positive`);
+	if (nsec < 0n || nsec >= 1000000000n) {
+		fail(`clock_gettime tv_nsec=${nsec} out of range`);
+	}
+
+	if (!state.cwdBytes || state.cwdBytes.length === 0) {
+		fail('getcwd did not copy any bytes back to the guest');
+	}
+	console.log(
+		`getcwd_out_hex=${state.cwdBytes.toString('hex')} ` +
+			`getcwd_out_text=${JSON.stringify(state.cwdBytes.toString('utf8'))} ` +
+			`getcwd_guest_ptr=0x${state.cwdGuestPtr.toString(16)} ` +
+			'getcwd_nul_copied=no'
+	);
+	if (!state.cwdBytes.equals(Buffer.from('/', 'utf8'))) {
+		fail(
+			`getcwd bytes ${JSON.stringify(state.cwdBytes.toString('utf8'))} ` +
+				'are not the host cwd "/"'
+		);
+	}
+	if (state.getpidRet !== 1) {
+		fail(`getpid returned ${state.getpidRet}, expected 1 (no task in standalone mode)`);
+	}
+	console.log(`getpid=${state.getpidRet}`);
+
+	const forwarded = [...state.forwarded.entries()]
+		.sort((a, b) => a[0] - b[0])
+		.map(([nr, n]) => `${nameOf(nr)}=${n}`)
+		.join(' ');
+	console.log(`forwarded=${forwarded}`);
+	console.log(
+		`kernel_calls=${state.kernelCalls} guest_exit=${state.exitCode} ` +
+			`exit_nr=${state.exitNr}`
+	);
+
+	console.log('PASS: wasm-linux-abi x64lang-shaped guest');
+}
+
+const invokedAsCli =
+	process.argv[1] &&
+	import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (invokedAsCli) {
+	main().catch((err) => {
+		fail(`unexpected error: ${(err && err.stack) || err}`);
+	});
+}
