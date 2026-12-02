@@ -600,6 +600,15 @@ void c6_wpa_supp_assoc_done(void)
     s_w2_assoc_done = 1u;
 }
 
+/* §3931 只读访问器：给 `s3_direct_ch6_once()` 的握手观察窗口判断进度
+ * （0=idle 1=Msg1 2=Msg2 已发 3=Msg3 验过 4=Msg4 已发）。不改变任何行为。 */
+int c6_wpa_supp_state(void);
+__attribute__((section(".flash.text"), noinline))
+int c6_wpa_supp_state(void)
+{
+    return (int)g_s.st;
+}
+
 __attribute__((section(".flash.text"), noinline))
 void c6_wpa_supp_flush(void)
 {

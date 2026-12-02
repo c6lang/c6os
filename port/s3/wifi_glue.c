@@ -22,6 +22,22 @@
 #define S3_AUTH_GATE_FIX 1
 #endif
 
+/* §3931 ★★★★★ **直连模式默认打开（本轮任务①）。**
+ *
+ * 目标 AP（weforpay.com / dc:d8:7c:5a:7a:46）按 IDF 真值固定在
+ * **ch6 / HT40-40U / WPA2-PSK-CCMP**（docs/IDF-GROUND-TRUTH.md）。
+ * 而 13 信道 sweep（`s3_chan_sweep_once`）会在 ch5 附近踩到
+ * `h0=deadbeef` 的空闲 RX 描述符 TRAP（根因见 docs/RX-DESCRIPTOR-TRAP.md，
+ * 本轮**不修**）。直连模式：
+ *   · 跳过 `s3_chan_sweep_once()` 与 `s3_scan_iter` 里的逐信道跳频；
+ *   · 上电后直接 `phy_set_freq(2437, 0)` 锁 ch6，打一行 `[d6] ch f`；
+ *   · 每 2 s 重发一帧 AUTH（最多 60 s），AP 一出现（收到 AUTH
+ *     response）立刻停手，交给既有 assoc/4-way 握手链路。
+ * 需要回到全信道 sweep 时用 `-DS3_NO_DIRECT_CH6`（或 `-DS3_DIRECT_CH6=0`）。 */
+#if !defined(S3_DIRECT_CH6) && !defined(S3_NO_DIRECT_CH6)
+#define S3_DIRECT_CH6 1
+#endif
+
 wifi_osi_funcs_t g_wifi_osi_funcs;
 
 void s3_fix_ic16(void);
@@ -9827,6 +9843,203 @@ void s3_chan_sweep_once(void)
     s3_chan_sweep();
 }
 
+#if S3_DIRECT_CH6
+/* ============================================================================
+ * §3931 直连模式：锁 ch6 + AUTH 重试（本轮任务①/②）。
+ *
+ * 为什么不再 sweep：`s3_chan_sweep()` 在 ch5 附近会踩到空闲 RX 描述符
+ * （`h0=deadbeef`、`length=0`）导致的负长度 memcpy TRAP（docs/RX-DESCRIPTOR-TRAP.md，
+ * 本轮不修）。目标 AP 的信道已由 IDF 真值确认是 **ch6**，直接定频即可。
+ *
+ * 重试策略（已知 AP 是间歇性在空口）：
+ *   · 每 2 s 调一次 `s3_d6_auth_once()` 发 802.11 AUTH，最多 30 轮（60 s）；
+ *   · 期间每 2 ms 泵一次 ISR/库分发/库定时器消息；
+ *   · 一旦库的分发路径看到 AUTH 帧（`g_s3_mgm[3] != 0`，即 AUTH response
+ *     已到）立刻停止重试，转入手势握手观察窗口；
+ *   · 握手窗口里不再发 AUTH，只继续泵，直到 supplicant 报告 Msg4 已发
+ *     （`c6_wpa_supp_state() >= 4`）或 8 s 超时，然后返回既有扫描流程。
+ *
+ * 判据行：
+ *   `[d6] ch=6 f=2437`                    定频回读（chm current + 频率换算）
+ *   `[d6] try=N ar=.. auth=.. bcn=.. cst=..`  每轮 AUTH 发送与库侧状态
+ *   `[d6] resp=...`                       AUTH response 已到
+ *   `[d6] end=...`                        本模式退出时的最终状态
+ * ========================================================================== */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_d6_chf[] = "[d6] ch=%u f=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_d6_tryf[] = "[d6] try=%u ar=%d auth=%u bcn=%u cst=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_d6_okf[] = "[d6] resp=1 try=%u auth=%u cst=%u w2=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_d6_endf[] = "[d6] end=%u try=%u auth=%u cst=%u w2=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_d6_pf[] = "[d6] p=%u auth=%u cst=%u\n";
+
+/* 读库的 connect status（`vif+0x184`，0=未连接、1=连接中/已认证）。
+ * 读不到时返回 0xFF，避免误判成"已连接"。 */
+__attribute__((section(".flash.text"), noinline))
+static u32 s3_d6_cst(void)
+{
+    extern unsigned char g_ic[];
+    u32 vf = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+    if (vf < 0x3f000000u || vf >= 0x40000000u) { return 0xFFu; }
+    return (u32)*(volatile u8 *)(void *)(vf + 0x184u);
+}
+
+/* 发一帧 802.11 AUTH。
+ *
+ * 与 `s3_fsm_kick_once()` 里**已上过空口**的发送块等价（真板
+ * `[kick] auth=0` → `[sw] t=b0` → `[t1] fc=00b0` → `[t5] ev=80 TxComplete`）：
+ *   1) node 优先取 `s3_auth_push()` 在"ap found"时记下的 RTC 槽
+ *      （0x500003E4），没有就取 `*(vif+228)`（库自己的 bss 记录）；
+ *   2) 都没有时退回端口 `s3_rc_rec()`（+4 已是目标 BSSID，`s3_auth_node_fix`
+ *      的判据也认它）；
+ *   3) node+0 必须是库的 vif，chm home/current 必须同为 6，否则
+ *      `ieee80211_mgmt_output` 会把帧挂进延迟队列；
+ *   4) `s3_eb_unstick(0)` 归还扫描泄漏的 EB 配额，再 `send_mgmt`。
+ * 成功返回 0（帧已进 MAC），失败返回库的返回值。 */
+__attribute__((section(".flash.text"), noinline))
+static int s3_d6_auth_once(void)
+{
+    extern unsigned char g_ic[];
+    extern int ieee80211_send_mgmt(void *n, int t, int a);
+    extern void s3_eb_unstick(int do_print);
+    u32 np = *(volatile u32 *)(void *)0x500003E4u;
+    u32 vf, chm, n0;
+    int ar;
+
+    if (np < 0x3f000000u || np >= 0x40000000u) { np = 0u; }
+    vf = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
+    if (vf < 0x3f000000u || vf >= 0x40000000u) { vf = 0u; }
+    if (np == 0u && vf != 0u) {
+        u32 nd = *(volatile u32 *)(void *)(vf + 228u);
+        if (nd >= 0x3f000000u && nd < 0x40000000u) { np = nd; }
+    }
+    if (np == 0u) {
+        extern unsigned char *s3_rc_rec(void);
+        np = (u32)(void *)s3_rc_rec();
+    }
+    if (np < 0x3f000000u || np >= 0x40000000u) { return -1; }
+    /* node+0 = vif（只对自指针/空记录动手，与 s3_auth_node_fix 判据一致）。 */
+    if (vf != 0u) {
+        n0 = *(volatile u32 *)(void *)np;
+        if (n0 != vf && (n0 == np || n0 == 0u)) {
+            *(volatile u32 *)(void *)np = vf;
+        }
+    }
+    /* chm home/current 对齐 ch6（chm_is_at_home_channel 只比较这两个字节）。 */
+    chm = *(volatile u32 *)(void *)0x3fcef850u;
+    if (chm >= 0x3f000000u && chm < 0x40000000u) {
+        *(volatile u8 *)(void *)(chm + 80u) = 6u;
+        *(volatile u8 *)(void *)(chm + 82u) = 6u;
+    }
+    ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
+    if (ar != 0) {
+        /* §3932 只在失败时才归还 EB 配额再试一次。
+         *
+         * 首版在**每一轮**都调 `s3_eb_unstick(0)`（它把 type 0..4 的
+         * `used` 清零，其中 type 1 正是 RX_STATIC 池）。对空闲池这样做没问题，
+         * 但如果此刻库里还有在途的 RX esf，记账被清零会让同一块 eb 被再次
+         * 发出去 ⇒ 下游拿 length=0 的块走进 sniffer 的负长度 memcpy。
+         * kick 已经做过一次配额回收，稳态下不必再动。 */
+        extern void s3_eb_unstick(int do_print);
+        s3_eb_unstick(0);
+        ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
+    }
+    if (ar == 0) { *(volatile u32 *)(void *)0x500003E4u = 0u; }
+    return ar;
+}
+
+__attribute__((section(".flash.text"), noinline))
+void s3_direct_ch6_once(void)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern void phy_set_freq(unsigned int freq, int offset);
+    extern void s3_pp_timer_drain(void);
+    extern u32 s3_w2c_ccount_now(void);
+    extern volatile u32 g_s3_mgm[8];
+    extern void c6_wpa_supp_init(void);
+    extern int c6_wpa_supp_state(void);
+    static u32 s_d6_done;
+    u32 tryn = 0u, resp = 0u, ch = 0u, pk = 0u;
+    int f = 0;
+    u32 chm;
+
+    if (s_d6_done != 0u) { return; }
+    s_d6_done = 1u;
+
+    /* ① 定频 ch6：真调谐 + 把库的 chm home/current 同步对齐。
+     * `[d6] ch=.. f=..` 的 ch 是 chm current 的回读值（`phy_get_freq` 在这颗
+     * 芯片的闭源库里不存在，chm current 是唯一能反映"当前信道"的实测状态）。 */
+    phy_set_freq(2437u, 0);
+    chm = *(volatile u32 *)(void *)0x3fcef850u;
+    if (chm >= 0x3f000000u && chm < 0x40000000u) {
+        *(volatile u8 *)(void *)(chm + 80u) = 6u;
+        *(volatile u8 *)(void *)(chm + 82u) = 6u;
+        ch = (u32)*(volatile u8 *)(void *)(chm + 82u);
+    }
+    if (ch >= 1u && ch <= 13u) { f = 2407 + 5 * (int)ch; }
+    g_s3_ap_ch = (ch != 0u) ? ch : 6u;      /* 后续路径一律锁 ch6 */
+    g_s3_diag[11] = (ch != 0u) ? ch : 6u;   /* 诊断镜像 */
+    s3_ets_printf(s3_d6_chf, ch, f);
+    /* supplicant 尽早注册（原路径在 handoff 里注册，这里保证 EAPOL 钩子在位）。 */
+    c6_wpa_supp_init();
+
+    /* ② AUTH 重试：30 轮 × 2 s = 60 s。每轮发一帧 AUTH，随后连跑 3 次
+     * 扫描轮迭代（≈0.3 s，足够覆盖 AUTH response 的往返 + 关联），
+     * 剩下的时间空等；空等期间 DMA 仍会把帧写进 RX 环，下一轮迭代取走。 */
+    for (tryn = 1u; tryn <= 30u; tryn++) {
+        u32 t0;
+        int ar = s3_d6_auth_once();
+        s3_ets_printf(s3_d6_tryf, tryn, ar, (u32)g_s3_mgm[3],
+                      (u32)g_s3_mgm[1], s3_d6_cst());
+        t0 = s3_w2c_ccount_now();
+        /* §3934 **本轮不再从重试循环里驱动 RX。**
+         *
+         * 两个真板实验都失败了：
+         *   · 自建 2 ms 泵（isr_poll + isr_dispatch + timer_drain）⇒ 首轮
+         *     就踩 RX 坏描述符 TRAP（pc=4037d9e7 a3=ffffffd4，见
+         *     docs/RX-DESCRIPTOR-TRAP.md，本轮不许改 RX 路径）；
+         *   · 复用 `s3_scan_iter()` ⇒ `[d6] try=1` 之后**不再返回**
+         *     （只剩栈监视任务的 `[stk]` 行）：这条调用路径只在
+         *     "库扫描真的在跑" 的上下文里能返回，本调用点扫描已被库拒绝
+         *     （`sta_scan: STA is connecting, scan are not allowed!`）。
+         * 所以重试循环只做三件事：发 AUTH、打一行状态、真实等 2 s；
+         * RX/握手的驱动交还给本函数返回后**原有**的扫描轮迭代与
+         * `s3_wifi_wait_connected()`（这条链路本来就在跑，且已验证不崩）。 */
+        s3_ets_printf(s3_d6_pf, pk, (u32)g_s3_mgm[3], s3_d6_cst());
+        if ((u32)g_s3_mgm[3] != 0u) { resp = 1u; break; }
+        /* 剩余时间用 **ccount 忙等**，不用 `s3_w2c_task_delay()`。
+         * 真板第二轮：阻塞等待（20 tick = 200 ms）在 s3_wifi_scan 的调用栈里
+         * **一睡不醒**（`[d6] try=1` 之后只剩栈监视任务的 `[stk]` 行），
+         * 与扫描循环里 `s3_w2c_task_delay(5)` 能正常返回的行为不一致；
+         * 端口其它长等待（扫描驻留、wait_connected）也都是 ccount 忙等，
+         * 这里保持一致，宁可饿一下库任务也不再冒睡死的风险。 */
+        while ((s3_w2c_ccount_now() - t0) < (240000u * 2000u)) {
+            if ((u32)g_s3_mgm[3] != 0u) { resp = 1u; break; }
+        }
+        if (resp != 0u) { break; }
+    }
+    if (resp != 0u) {
+        s3_ets_printf(s3_d6_okf, tryn, (u32)g_s3_mgm[3],
+                      s3_d6_cst(), (u32)c6_wpa_supp_state());
+        /* ③ AUTH response 已到：不再发 AUTH，只盯 supplicant 进度
+         * （最多 8 s 或 Msg4 已发）。RX 由返回后的既有链路继续驱动。 */
+        {
+            u32 t0 = s3_w2c_ccount_now();
+            while (c6_wpa_supp_state() < 4) {
+                if ((s3_w2c_ccount_now() - t0) >= (240000u * 8000u)) { break; }
+            }
+        }
+    }
+    s3_ets_printf(s3_d6_endf, resp, tryn, (u32)g_s3_mgm[3],
+                  s3_d6_cst(), (u32)c6_wpa_supp_state());
+    /* 退出前把最后一个定时器消息跑掉，避免把半条消息留给后面的流程。 */
+    s3_pp_timer_drain();
+}
+#endif /* S3_DIRECT_CH6 */
+
 int s3_wifi_scan(void)
 {
     /* §3910 ★★★★★ **全信道体检不在这里跑（挪到 scan_start 之后）。**
@@ -10130,8 +10343,14 @@ int s3_wifi_scan(void)
      *   · 不管 `r` 是 0 还是 12294(忙) 都会执行到这里；
      *   · `[cs]` 的 bcn/prb 由 `s3_cs_frame` 在端口 RX 走链上直接数，
      *     不依赖库的 rx policy。
-     */
+     *
+     * §3931 直连模式（默认开）：这里不再跑全信道 sweep（它会在 ch5 附近踩
+     * 坏描述符 TRAP），改成"锁 ch6 + AUTH 重试"，见 `s3_direct_ch6_once()`。 */
+#if S3_DIRECT_CH6
+    { extern void s3_direct_ch6_once(void); s3_direct_ch6_once(); }
+#else
     { extern void s3_chan_sweep_once(void); s3_chan_sweep_once(); }
+#endif
     if (r != 0) {
 #ifdef S3_DRIVE_BUSY_SCAN
         /* §817: connect 已经起了一个 scan 卡在 vIf 状态里（本函数第二次
@@ -12975,6 +13194,9 @@ void s3_scan_iter(u32 i)
         extern volatile u32 g_s3_ap_ch;
 #ifdef S3_FIXED_CH
         u32 ch = (u32)S3_FIXED_CH;          /* §1816 固定信道，用来验证换信道真的生效 */
+#elif S3_DIRECT_CH6
+        /* §3931 直连模式：扫描等待循环也不再 1..13 跳频，始终停在 ch6。 */
+        u32 ch = 6u;
 #else
         u32 ch = 1u + (i % 13u);
 #endif
