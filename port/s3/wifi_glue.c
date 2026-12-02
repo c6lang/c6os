@@ -831,6 +831,30 @@ void s3_heap_stat(void)
 }
 #endif
 
+/* §4040 ④ 只读堆余量取样：遍历私有堆统计空闲总字节（不改任何块头）。
+ * 用来判断任务上下文泵是否在"每帧"泄漏：同一往返里多取几次，
+ * 空闲字节单调下降 ⇒ 泵里有分配没归还；来回振荡 ⇒ 只是分配/释放。
+ * 打印复用已存在的 `"[cone] r=%d\n"` 字面量（相同内容会被编译器合并，
+ * 不新增格式串，避免 S3 BSS/stack collision）。 */
+__attribute__((section(".flash.text"), noinline))
+static u32 s3_wh_free(void)
+{
+    WhBlk *b = (WhBlk *)S3_WIFI_HEAP_BASE;
+    u32 end = S3_WIFI_HEAP_BASE + S3_WIFI_HEAP_SIZE;
+    u32 freeb = 0u, n = 0u;
+
+    wh_ensure();
+    while ((u32)b + (u32)sizeof(WhBlk) <= end) {
+        if (b->magic != WH_MAGIC) { break; }
+        if (b->used == 0u) { freeb = freeb + b->size; }
+        n = n + 1u;
+        if (n > 4000u) { break; }
+        if ((u32)b + (u32)sizeof(WhBlk) + b->size > end) { break; }
+        b = (WhBlk *)((u8 *)b + sizeof(WhBlk) + b->size);
+    }
+    return freeb;
+}
+
 /* §2030 ★★★★★ **端口自己的 RX 帧扫描器 —— 第一次能"看见"收到的 802.11 帧。**
  *
  * 为什么必须自己做：库内部**没有任何** `sta_recv_mgmt` 调用点（§2028 已用
@@ -9690,6 +9714,41 @@ static void s3_cs_frame(u32 b, u32 off, u32 len)
     }
 }
 
+/* ============================================================================
+ * §4040 命中后的对照实验（定向 probe vs AUTH）与 AUTH 后管理帧逐条取证。
+ *
+ * 背景：命中目标 AP 并钉住信道后，AUTH 帧的构造/发送结果 `ar=1`、
+ * AUTH response 恒 0，而同一台设备在扫描期发的 probe request 似乎能换回
+ * probe response（`[pr]`）。本轮用**同一信道、同一发帧通道**做对照：
+ *   ① pin 住命中信道后先发 2 条定向 probe（SSID=weforpay.com），
+ *      每 500ms 一条，中间照常泵 RX；收到 DA=本机、BSSID=目标的 probe
+ *      response 就打 `[pt] resp rssi=..`；
+ *   ② 再发 3 条 AUTH（间隔 1s），从第一条 AUTH 起打开 4s 的 mgmt 帧窗口
+ *      （覆盖第三条 AUTH 之后 2s），把窗口内每个 mgmt 帧打一行
+ *      `[rx] fc=.. a1=.. a2=.. len=.. rssi=..`（上限 60 行），
+ *      AUTH 帧另打 `[rx] AUTH st=..`（st = auth body 的状态码）。
+ *
+ * 这两组判据只做**只读取证**：tap 挂在 `s3_rx_hdr_fix` 已完成帧首定位
+ * 之后，只读 rxinfo/帧字节，不改描述符、不改派发闸门。
+ * 状态变量放在 `s3_dir_probe` 之前，供 probe 发送点与直连循环共用。
+ * ========================================================================== */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pt_txf[] = "[pt] n=%u r=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pt_rsf[] = "[pt] resp rssi=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_rx_mgf[] =
+    "[rx] fc=%04x a1=%08x%04x a2=%08x%04x len=%u rssi=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_rx_auf[] = "[rx] AUTH st=%u\n";
+
+static volatile u32 s_pt_watch;      /* 1 = 正在等本机定向 probe 的应答 */
+static u32 s_pt_d0, s_pt_d1;        /* 本机 MAC（probe 的 SA = 应答的 DA） */
+static volatile u32 s_rx_win;        /* 1 = 打印窗口内每个 mgmt 帧 */
+static u32 s_rx_win_n;              /* 已打印行数（上限 60） */
+static u32 s_rx_dedup_n;            /* 去重环写指针 */
+static u32 s_rx_dedup[8];           /* 最近 8 帧签名（泵会重复看到同一描述符） */
+
 /* §3920 发一条**带目标 SSID 的定向 probe request**（广播 DA/BSSID）。
  *
  * 复用库自己扫描时的 `ieee80211_send_probereq`：
@@ -9735,6 +9794,11 @@ static int s3_dir_probe(u32 ch)
     }
     for (q = 0u; q < 8u; q++) { mac[q] = 0u; }
     (void)ets_efuse_get_mac(mac);
+    /* §4040 记下 SA（= 本机 MAC）：AP 的 probe response 的 addr1 就是它，
+     * RX tap 用它判定"这条应答是不是回给我们的定向 probe"。 */
+    s_pt_d0 = (u32)mac[0] | ((u32)mac[1] << 8) | ((u32)mac[2] << 16)
+            | ((u32)mac[3] << 24);
+    s_pt_d1 = (u32)mac[4] | ((u32)mac[5] << 8);
     /* `ieee80211_send_setup` 的断言：`*(u32*)vif != 0`，否则死循环。 */
     if (*(volatile u32 *)(void *)vap == 0u) {
         *(volatile u32 *)(void *)vap = (u32)(void *)g_ic;
@@ -10022,6 +10086,9 @@ static void s3_d6_timer_drain(void)
     s3_pp_timer_drain();
 }
 
+/* §4040 前向声明：定向 probe 的 500ms 间隔需要复用轮间泵（实现见下文）。 */
+static void s3_conn_pump_ms(u32 ms);
+
 /* §4030 **参数化直连：pin 到指定信道。**
  * 原 §3931 写死 ch6；本轮改成扫描命中后用命中信道（默认仍 6，越界退回 6）。
  * 一次性守卫挪到 `s3_conn_once()`（失败后要能再来一次）。 */
@@ -10060,6 +10127,8 @@ void s3_direct_ch_once(u32 ch_in)
     s3_ets_printf(s3_d6_chf, ch, f);
     /* supplicant 尽早注册（原路径在 handoff 里注册，这里保证 EAPOL 钩子在位）。 */
     c6_wpa_supp_init();
+    /* ④ 取样点 1/4：AUTH 之前的私有堆空闲字节（基线）。 */
+    s3_ets_printf("[cone] r=%d\n", (int)s3_wh_free());
 
     /* §4032 ★★★★★ **命中后先把库的 AP 列表还回私有堆，再构造 AUTH。**
      *
@@ -10076,11 +10145,48 @@ void s3_direct_ch_once(u32 ch_in)
     { extern int esp_wifi_clear_ap_list(void);
       (void)esp_wifi_clear_ap_list(); }
 
-    /* ② AUTH 重试：20 轮 × 2 s = 40 s（后续握手窗口另算 8 s）。每轮发一帧
-     * AUTH，随后泵 2 s；AUTH response 一到就跳出转入手势握手观察窗口。 */
+    /* §4040 ① **定向 probe 对照实验。**
+     *
+     * 信道已 pin 住（f=2407+5*ch、chm 已同步、g_s3_ap_ch 已锁），此时发
+     * 2 条带目标 SSID 的 probe request（复用 `s3_dir_probe`，不新写帧），
+     * 间隔 500 ms，中间照常泵 RX。AP 的 probe response 是**单播给我们的**
+     * （addr1 = 本机 MAC）⇒ 只要链路真通，`s3_rx_tap` 一定能在
+     * `[pt] resp rssi=..` 里打出来。判据：
+     *   有 `[pt] resp` ⇒ 双向通路 OK，AUTH 收不到回应就是 AUTH 帧本身的问题；
+     *   无 `[pt] resp` ⇒ AP 根本没理会我们的定向帧（或回给了别人），
+     *                  AUTH 不回应的解释应在发送/射频侧而不是认证逻辑。
+     * `s_pt_watch` 保持到 AUTH 段结束，晚到的应答也能被记下（只打一次）。 */
+    {
+        u32 n;
+        for (n = 1u; n <= 2u; n++) {
+            int pr;
+            s_pt_watch = 1u;
+            pr = s3_dir_probe(ch);
+            s3_ets_printf(s3_pt_txf, n, (u32)pr);
+            s3_conn_pump_ms(500u);
+        }
+    }
+    /* ④ 取样点 2/4：2 条定向 probe 与 1 s 泵之后（probe 若泄漏，这里就掉）。 */
+    s3_ets_printf("[cone] r=%d\n", (int)s3_wh_free());
+
+    /* ② AUTH 重试：前 3 轮间隔 1 s（第 1~3 条 AUTH 之间正好 1 s），
+     * 第 3 轮泵满 2 s ⇒ 从第一条 AUTH 起有一段 4 s 的 mgmt 帧窗口，
+     * 完整覆盖"第 3 条 AUTH 之后 2 s"（§4040 判据二）；
+     * 之后每轮 2 s，共 20 轮。AUTH response 一到就跳出转入手势握手窗口。 */
+    s_rx_dedup_n = 0u;
+    s_rx_win_n = 0u;
+    { u32 q; for (q = 0u; q < 8u; q++) { s_rx_dedup[q] = 0u; } }
     for (tryn = 1u; tryn <= 20u; tryn++) {
-        u32 t0;
-        int ar = s3_d6_auth_once();
+        u32 t0, waitms;
+        int ar;
+
+        /* 窗口从第 1 条 AUTH 之前打开，到第 3 条 AUTH 之后 2 s 关闭；
+         * 后续重试不再打印（否则 20 轮 × 每帧一行会淹没串口）。 */
+        if (tryn == 1u) { s_rx_win = 1u; }
+        if (tryn > 3u) { s_rx_win = 0u; }
+        waitms = (tryn <= 2u) ? 1000u : 2000u;
+
+        ar = s3_d6_auth_once();
         s3_ets_printf(s3_d6_tryf, tryn, ar, (u32)g_s3_mgm[3],
                       (u32)g_s3_mgm[1], s3_d6_cst());
         t0 = s3_w2c_ccount_now();
@@ -10098,7 +10204,7 @@ void s3_direct_ch_once(u32 ch_in)
          * 也不复用 `s3_scan_iter()`（§3934：在本调用点不返回）。 */
         {
             u32 tp = s3_w2c_ccount_now();
-            while ((s3_w2c_ccount_now() - t0) < (240000u * 2000u)) {
+            while ((s3_w2c_ccount_now() - t0) < (240000u * waitms)) {
                 u32 t = s3_w2c_ccount_now();
                 if ((t - tp) >= (240000u * 2u)) {
                     tp = t;
@@ -10113,8 +10219,15 @@ void s3_direct_ch_once(u32 ch_in)
             s3_d6_timer_drain();
         }
         s3_ets_printf(s3_d6_pf, pk, (u32)g_s3_mgm[3], s3_d6_cst());
-        if (resp != 0u) { break; }
+        if (resp != 0u) { s_rx_win = 0u; break; }
+        if (tryn == 3u) { s_rx_win = 0u; }
     }
+    s_rx_win = 0u;
+    /* 定向 probe 的应答窗口到此为止：之后再来的 probe response 不算本实验
+     * 的判据（否则会和下一轮扫描/重连混在一起，无法归因）。 */
+    s_pt_watch = 0u;
+    /* ④ 取样点 3/4：AUTH 重试结束（前 3 轮窗口 + 后续重试的泵之后）。 */
+    s3_ets_printf("[cone] r=%d\n", (int)s3_wh_free());
     if (resp != 0u) {
         s3_ets_printf(s3_d6_okf, tryn, (u32)g_s3_mgm[3],
                       s3_d6_cst(), (u32)c6_wpa_supp_state());
@@ -10143,6 +10256,8 @@ void s3_direct_ch_once(u32 ch_in)
     /* 退出前把最后一个定时器消息跑掉，避免把半条消息留给后面的流程。
      * 同 §4025：只递 DRAM 指针，防信箱被 MAC 事件计数污染。 */
     s3_d6_timer_drain();
+    /* ④ 取样点 4/4：整个直连尝试结束；与 1/4 比较即得本轮净泄漏。 */
+    s3_ets_printf("[cone] r=%d\n", (int)s3_wh_free());
 }
 
 /* §4030 旧入口（一次性直连 ch6）保留给任何残留引用；本轮调用点改用
@@ -15164,6 +15279,63 @@ static u32 s3_eapol_at(u32 b, u32 off, u32 len)
     return (s3_eapol_off(b, off, len) != 0u) ? 1u : 0u;
 }
 
+/* §4040 **定向 probe 应答 / AUTH 后管理帧窗口的只读 tap。**
+ *
+ * 只在 `s3_rx_hdr_fix` 已经把 `off`（真实 802.11 帧首）定位出来之后调用，
+ * 因此读到的 fc/addr/len 都是可信的。不做任何写操作。
+ *
+ * 判据一（`s_pt_watch`）：probe response（subtype 5）且
+ *   addr3(BSSID) == 目标 dc:d8:7c:5a:7a:46，addr1(DA) == 本机 SA
+ *   ⇒ 打 `[pt] resp rssi=..`。只打一次（拿到即清 watch）。
+ * 判据二（`s_rx_win`）：窗口内每个 mgmt 帧打一行（上限 60），
+ *   subtype=0xB 的 AUTH 帧额外打 `[rx] AUTH st=<状态码>`。
+ * 泵会反复看到同一批完成描述符，所以用 8 格签名环去重（同一帧只打一次）。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_rx_tap(u32 b, u32 off, u32 len)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern int phy_get_rssi(void);
+    volatile u8 *p = (volatile u8 *)(void *)b;
+    u32 fc, st, d0, d1, s0, s1, b0, b1, sig, i, dup = 0u;
+
+    if (off + 30u > len) { return; }
+    fc = (u32)p[off] | ((u32)p[off + 1u] << 8);
+    if (((fc >> 2) & 3u) != 0u) { return; }
+    st = (fc >> 4) & 0xFu;
+    d0 = (u32)p[off + 4u] | ((u32)p[off + 5u] << 8)
+       | ((u32)p[off + 6u] << 16) | ((u32)p[off + 7u] << 24);
+    d1 = (u32)p[off + 8u] | ((u32)p[off + 9u] << 8);
+    s0 = (u32)p[off + 10u] | ((u32)p[off + 11u] << 8)
+       | ((u32)p[off + 12u] << 16) | ((u32)p[off + 13u] << 24);
+    s1 = (u32)p[off + 14u] | ((u32)p[off + 15u] << 8);
+    b0 = (u32)p[off + 16u] | ((u32)p[off + 17u] << 8)
+       | ((u32)p[off + 18u] << 16) | ((u32)p[off + 19u] << 24);
+    b1 = (u32)p[off + 20u] | ((u32)p[off + 21u] << 8);
+    if (s_pt_watch != 0u && st == 5u
+        && b0 == 0x5A7CD8DCu && b1 == 0x467Au
+        && d0 == s_pt_d0 && d1 == s_pt_d1 && s_pt_d0 != 0u) {
+        s_pt_watch = 0u;
+        s3_ets_printf(s3_pt_rsf, phy_get_rssi());
+    }
+    if (s_rx_win == 0u || s_rx_win_n >= 60u) { return; }
+    /* 同一帧的去重签名：fc + 长度 + seqctl（重传帧 seq 相同，正好合并）。 */
+    sig = fc ^ (len << 16) ^ ((u32)p[off + 22u] << 8)
+        ^ ((u32)p[off + 23u] << 24);
+    if (sig == 0u) { sig = 1u; }
+    for (i = 0u; i < 8u; i++) {
+        if (s_rx_dedup[i] == sig) { dup = 1u; break; }
+    }
+    if (dup != 0u) { return; }
+    s_rx_dedup[s_rx_dedup_n & 7u] = sig;
+    s_rx_dedup_n = s_rx_dedup_n + 1u;
+    s_rx_win_n = s_rx_win_n + 1u;
+    s3_ets_printf(s3_rx_mgf, fc, d0, d1, s0, s1, len, phy_get_rssi());
+    if (st == 0xBu) {
+        s3_ets_printf(s3_rx_auf,
+                      (u32)p[off + 28u] | ((u32)p[off + 29u] << 8));
+    }
+}
+
 __attribute__((section(".flash.text"), noinline))
 void s3_rx_hdr_fix(void)
 {
@@ -15301,6 +15473,8 @@ void s3_rx_hdr_fix(void)
                 }
                 if (mgt != 0u) {
                     bit = 1u << ((fcv >> 4) & 0xFu);
+                    /* §4040 只读取证 tap：帧首已定位，交给 [pt]/[rx] 窗口。 */
+                    s3_rx_tap(buf, off, len);
                 }
                 if (mgt == 0u && eap == 0u && len >= 40u && len <= 1600u) {
                     /* §3721 **数据帧里"任意位置的 LLC 88 8e"取证。**
