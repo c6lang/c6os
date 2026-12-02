@@ -423,7 +423,151 @@ void s3_r2c_fix(void)
 
 #ifdef S3_REGI2C_SNAP
 /* §2620 ★★★★★★★★ **读 PHY 内部 I2C（regi2c）寄存器** —— 唯一能触及模拟侧的手段。
- * 签名: uint8_t rom_i2c_readReg(uint8_t block, uint8_t host_id, uint8_t reg_add) */
+ * 签名: uint8_t rom_i2c_readReg(uint8_t block, uint8_t host_id, uint8_t reg_add)
+ *
+ * §4420 ★★★★★★★★★★★ **全量版本（本轮 P0 交付）**。修正两处旧错误：
+ *
+ *  1) **host_id 一直是错的。** ROM 的 `rom_get_i2c_hostid(block)`（反汇编
+ *     esp32s3_rev0_rom.elf @0x400354bc）规则是：
+ *         block-0x62 <= 2  ⇒ host_id = 1   （即 0x62/0x63/0x64）
+ *         其它             ⇒ host_id = 0
+ *     并改写 ANA_CONFIG2(0x6000E048) 的 [4:20] 做路由。
+ *     旧快照对所有块传 host 0 ⇒ **0x62/0x63/0x64 读的是错宿主**，
+ *     所以"0x63 只有 IDF 有值 / reg3/4/5 不同"这条历史结论不可信。
+ *     现在按 ROM 规则选 host，扫全部 0x60..0x6F（PHY 库实际用到的块：
+ *     0x61/62/63/64/65/66/67/69/6A/6B/6D，见 phy_i2c.o / phy_hw_freq.o /
+ *     phy_rfpll.o / phy_feature.o 的调用点扫描）。
+ *
+ *  2) **不只读快照，还要证明写路径真的跑过。** 库对模拟总线的写都经过
+ *     g_phyFuns[0x190]（4 参写）与 g_phyFuns[0x198]（6 参掩码写）
+ *     （ROM 里 `rom_i2c_writeReg` 尾调 funs[0x18c]；库自己调 0x190/0x198）。
+ *     把这两个槽换成计数包装，原指针照调；指针不在 ROM 段
+ *     （0x40000000..0x4007FFFF）时**完全不动表**。
+ *     ⇒ 回答 "`bias_reg_set`(PA bias, blk 0x6A) / `phy_i2c_init2`(0x67/0x62) /
+ *     `ram_set_txcap_reg`(0x6B) 到底执行了没有"。
+ *
+ * 判据：同一状态连读两遍一致（`rep=` 为 0）。 */
+#define R2C_NB 16u          /* 块 0x60..0x6F */
+#define R2C_NR 0x20u        /* 寄存器 0x00..0x1F */
+
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_hf[] = "[i2c] hk=%u tab=%08x p190=%08x p198=%08x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_bf[] =
+    "[i2c] b%02x %02x%02x%02x%02x%02x%02x%02x%02x"
+    " %02x%02x%02x%02x%02x%02x%02x%02x"
+    " %02x%02x%02x%02x%02x%02x%02x%02x"
+    " %02x%02x%02x%02x%02x%02x%02x%02x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_rf[] = "[i2c] rep=%04x n=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_wf[] = "[i2c] wr %u %u %u %u %u %u %u %u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_lf[] =
+    "[i2c] lw %02x:%02x=%02x %02x:%02x=%02x %02x:%02x=%02x %02x:%02x=%02x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_ef[] = "[i2c] e%02u %02x.%x.%02x=%02x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_mf[] =
+    "[i2c] mst 000=%08x 004=%08x 040=%08x 044=%08x 048=%08x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_pf[] =
+    "[i2c] pp 120=%02x e5=%02x 98=%02x 1f2=%02x 1f3=%02x 1f4=%02x"
+    " 20d=%02x 16f=%02x%02x%02x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_r2c_ff[] =
+    "[i2c] fe bd=%02x%02x%02x%02x%02x%02x%02x%02x"
+    " %02x%02x%02x%02x%02x%02x%02x%02x %02x%02x%02x%02x\n";
+
+__attribute__((section(".bss"))) static unsigned char s_r2c_v[R2C_NB][R2C_NR];
+__attribute__((section(".bss"))) static unsigned char s_r2c_ok;
+__attribute__((section(".bss"))) static unsigned s_r2c_wr[R2C_NB];
+__attribute__((section(".bss"))) static unsigned s_r2c_lw[R2C_NB];
+__attribute__((section(".bss"))) static unsigned s_r2c_lv[R2C_NB];
+__attribute__((section(".bss"))) static unsigned s_r2c_ev[32];
+__attribute__((section(".bss"))) static unsigned s_r2c_evn;
+__attribute__((section(".bss"))) static unsigned s_r2c_ow;
+__attribute__((section(".bss"))) static unsigned s_r2c_om;
+__attribute__((section(".bss"))) static unsigned s_r2c_hook;
+__attribute__((section(".bss"))) static unsigned s_r2c_done;
+
+static void s3_r2c_note(u32 b, u32 h, u32 r, u32 v)
+{
+    if (b >= 0x60u && b < 0x70u) {
+        s_r2c_wr[b - 0x60u]++;
+        s_r2c_lw[b - 0x60u] = r;
+        s_r2c_lv[b - 0x60u] = v;
+    }
+    s_r2c_ev[s_r2c_evn & 31u] = (b << 24) | (h << 16) | (r << 8) | v;
+    s_r2c_evn++;
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_r2c_ww(unsigned char b, unsigned char h, unsigned char r, unsigned char d)
+{
+    s3_r2c_note(b, h, r, d);
+    ((void (*)(unsigned char, unsigned char, unsigned char, unsigned char))
+     s_r2c_ow)(b, h, r, d);
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_r2c_wm(unsigned char b, unsigned char h, unsigned char r,
+                      unsigned char msb, unsigned char lsb, unsigned char d)
+{
+    s3_r2c_note(b, h, r, d);
+    ((void (*)(unsigned char, unsigned char, unsigned char, unsigned char,
+               unsigned char, unsigned char))s_r2c_om)(b, h, r, msb, lsb, d);
+}
+
+/* 在 g_phyFuns 填好之后、register_chipv7_phy 之前调用（幂等）。 */
+void s3_i2c_hook(void)
+{
+    unsigned *t;
+    unsigned p1, p2;
+    if (s_r2c_hook != 0u || g_phyFuns == 0u) {
+        return;
+    }
+    t = (unsigned *)(void *)g_phyFuns;
+    p1 = t[0x190u / 4u];
+    p2 = t[0x198u / 4u];
+    s3_ets_printf(s3_r2c_hf, 0u, (unsigned)g_phyFuns, p1, p2);
+    /* 只接 ROM 段里的指针；越界就**完全不动表**（宁可不采也不改行为）。 */
+    if (p1 < 0x40000000u || p1 >= 0x40080000u) {
+        return;
+    }
+    if (p2 < 0x40000000u || p2 >= 0x40080000u) {
+        return;
+    }
+    s_r2c_ow = p1;
+    s_r2c_om = p2;
+    t[0x190u / 4u] = (unsigned)s3_r2c_ww;
+    t[0x198u / 4u] = (unsigned)s3_r2c_wm;
+    s_r2c_hook = 1u;
+}
+
+/* 扫描一遍全部块；返回与上一遍不一致的块掩码（第一遍返回 0）。 */
+__attribute__((section(".flash.text"), noinline))
+static u32 s3_r2c_scan(void)
+{
+    extern unsigned char rom_i2c_readReg(unsigned char, unsigned char, unsigned char);
+    u32 b, r, bad = 0u;
+    for (b = 0u; b < R2C_NB; b++) {
+        unsigned char blk = (unsigned char)(0x60u + b);
+        unsigned char host = ((blk >= 0x62u && blk <= 0x64u) ? 1u : 0u);
+        for (r = 0u; r < R2C_NR; r++) {
+            unsigned char v = rom_i2c_readReg(blk, host, (unsigned char)r);
+            if (s_r2c_ok == 0u) {
+                s_r2c_v[b][r] = v;
+            } else if (s_r2c_v[b][r] != v) {
+                bad |= (1u << b);
+            }
+        }
+    }
+    s_r2c_ok = 1u;
+    return bad;
+}
+
+/* 保留旧符号（gdb 脚本仍在用），行为不变：6 块 × 16 + host 维度。 */
 __attribute__((section(".flash.text"), noinline))
 void s3_regi2c_snap(void)
 {
@@ -437,12 +581,84 @@ void s3_regi2c_snap(void)
             g_s3_r2c[b][r] = (u32)rom_i2c_readReg(blk[b], 0u, (unsigned char)r);
         }
     }
-    /* §2625 ★★★★★ **host_id 维度对照**：确认差异不是"读错了 host"造成的。 */
     for (h = 0u; h < 4u; h++) {
         for (r = 0u; r < 6u; r++) {
             g_s3_r2c_h[h][r] = (u32)rom_i2c_readReg(0x63u, (unsigned char)h, (unsigned char)r);
         }
     }
+}
+
+/* 全量取证：扫两遍（一致性）+ 块表 + 写计数 + 事件环 + 主控 MMIO。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_i2c_dump(void)
+{
+    extern unsigned char phy_param[];
+    u32 b, bad;
+    if (s_r2c_done != 0u) {
+        return;
+    }
+    s_r2c_done = 1u;
+    s_r2c_ok = 0u;
+    (void)s3_r2c_scan();
+    for (b = 0u; b < R2C_NB; b++) {
+        s3_ets_printf(s3_r2c_bf, 0x60u + b,
+            (u32)s_r2c_v[b][0x00], (u32)s_r2c_v[b][0x01],
+            (u32)s_r2c_v[b][0x02], (u32)s_r2c_v[b][0x03],
+            (u32)s_r2c_v[b][0x04], (u32)s_r2c_v[b][0x05],
+            (u32)s_r2c_v[b][0x06], (u32)s_r2c_v[b][0x07],
+            (u32)s_r2c_v[b][0x08], (u32)s_r2c_v[b][0x09],
+            (u32)s_r2c_v[b][0x0A], (u32)s_r2c_v[b][0x0B],
+            (u32)s_r2c_v[b][0x0C], (u32)s_r2c_v[b][0x0D],
+            (u32)s_r2c_v[b][0x0E], (u32)s_r2c_v[b][0x0F],
+            (u32)s_r2c_v[b][0x10], (u32)s_r2c_v[b][0x11],
+            (u32)s_r2c_v[b][0x12], (u32)s_r2c_v[b][0x13],
+            (u32)s_r2c_v[b][0x14], (u32)s_r2c_v[b][0x15],
+            (u32)s_r2c_v[b][0x16], (u32)s_r2c_v[b][0x17],
+            (u32)s_r2c_v[b][0x18], (u32)s_r2c_v[b][0x19],
+            (u32)s_r2c_v[b][0x1A], (u32)s_r2c_v[b][0x1B],
+            (u32)s_r2c_v[b][0x1C], (u32)s_r2c_v[b][0x1D],
+            (u32)s_r2c_v[b][0x1E], (u32)s_r2c_v[b][0x1F]);
+    }
+    bad = s3_r2c_scan();          /* 第二遍：一致性 */
+    s3_ets_printf(s3_r2c_rf, bad, s_r2c_evn);
+    for (b = 0u; b < R2C_NB; b += 8u) {
+        s3_ets_printf(s3_r2c_wf, s_r2c_wr[b], s_r2c_wr[b + 1u],
+                      s_r2c_wr[b + 2u], s_r2c_wr[b + 3u],
+                      s_r2c_wr[b + 4u], s_r2c_wr[b + 5u],
+                      s_r2c_wr[b + 6u], s_r2c_wr[b + 7u]);
+    }
+    for (b = 0u; b < R2C_NB; b += 4u) {
+        s3_ets_printf(s3_r2c_lf,
+            (u32)(0x60u + b), s_r2c_lw[b], s_r2c_lv[b],
+            (u32)(0x60u + b + 1u), s_r2c_lw[b + 1u], s_r2c_lv[b + 1u],
+            (u32)(0x60u + b + 2u), s_r2c_lw[b + 2u], s_r2c_lv[b + 2u],
+            (u32)(0x60u + b + 3u), s_r2c_lw[b + 3u], s_r2c_lv[b + 3u]);
+    }
+    for (b = 0u; b < 16u; b++) {
+        u32 i = (s_r2c_evn - 16u + b) & 31u;
+        u32 e = s_r2c_ev[i];
+        s3_ets_printf(s3_r2c_ef, b, (e >> 24) & 0xFFu, (e >> 16) & 0xFu,
+                      (e >> 8) & 0xFFu, e & 0xFFu);
+    }
+    s3_ets_printf(s3_r2c_mf,
+        (unsigned)*(volatile u32 *)(void *)0x6000E000u,
+        (unsigned)*(volatile u32 *)(void *)0x6000E004u,
+        (unsigned)*(volatile u32 *)(void *)0x6000E040u,
+        (unsigned)*(volatile u32 *)(void *)0x6000E044u,
+        (unsigned)*(volatile u32 *)(void *)0x6000E048u);
+    s3_ets_printf(s3_r2c_pf,
+        (u32)phy_param[0x120], (u32)phy_param[0xE5], (u32)phy_param[0x98],
+        (u32)phy_param[0x1F2], (u32)phy_param[0x1F3], (u32)phy_param[0x1F4],
+        (u32)phy_param[0x20D], (u32)phy_param[0x16F], (u32)phy_param[0x170],
+        (u32)phy_param[0x171]);
+    s3_ets_printf(s3_r2c_ff,
+        (u32)phy_param[0xBD], (u32)phy_param[0xBE], (u32)phy_param[0xBF],
+        (u32)phy_param[0xC0], (u32)phy_param[0xC1], (u32)phy_param[0xC2],
+        (u32)phy_param[0xC3], (u32)phy_param[0xC4], (u32)phy_param[0xC5],
+        (u32)phy_param[0xC6], (u32)phy_param[0xC7], (u32)phy_param[0xC8],
+        (u32)phy_param[0xC9], (u32)phy_param[0xCA], (u32)phy_param[0xCB],
+        (u32)phy_param[0xCC], (u32)phy_param[0xCD], (u32)phy_param[0xCE],
+        (u32)phy_param[0xCF], (u32)phy_param[0xD0]);
 }
 #endif
 
@@ -737,6 +953,13 @@ int s3_win_phy_enable(void)
         phy_get_romfuncs();
     }
     s3_ets_printf("[phy] g_phyFuns=0x%08x\n", (unsigned)g_phyFuns);
+
+#ifdef S3_REGI2C_SNAP
+    /* §4420 在 register_chipv7_phy() **之前**接上模拟总线的写计数包装：
+     * PHY 的整个模拟/RF 前端初始化（bias/txcap/BBPLL/FE 通道表）都在
+     * register_chipv7_phy 里面发生，晚一步就全漏。 */
+    { extern void s3_i2c_hook(void); s3_i2c_hook(); }
+#endif
 
     /* §292 实验：参照工程运行时 SYSCON_WIFI_RST_EN(0x60026018) = 0x3e08，
      * 我们一直是 0。按参照值写一次，看 MAC 块（0x6001c000 段）会不会活过来。 */

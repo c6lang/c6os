@@ -11162,6 +11162,12 @@ static void s3_ack_probe(u32 mode, u32 ms)
          * 后续 `ppTxPkt` 判忙丢帧。现在留给 `s3_conn_pump_ms()` 里的
          * 库处理函数去消费。 */
     }
+#ifdef S3_REGI2C_SNAP
+    /* §4420 **模拟/RF 前端全量取证锚点**：就在 `[ack] s=` 这一行之前
+     * （信道已钉、帧已上过空口），与 `[ack] s=5` 同一现场。
+     * `s3_i2c_dump()` 内部一次性闸门 ⇒ 整个运行期只打一轮。 */
+    { extern void s3_i2c_dump(void); s3_i2c_dump(); }
+#endif
     s3_ets_printf(s3_ackf, mode, ms, st, q, pm, s,
                   s_im_n, (u32)g_s3_drain[1], us);
     /* §4120 **[aq] 原始状态 + 4 个队列的 PMD 全打**：st==0 时 `[ack]` 的
@@ -11653,6 +11659,12 @@ void s3_direct_ch_once(u32 ch_in)
         s_cs_apn = s_cs_apn & 0x00FFFFFFu;
         s3_ets_printf(s3_p0f, ch, s_cs_h[6] - b0n, s_cs_h[7] - p0n,
                       phy_get_rssi(), (u32)g_s3_mgm[1] - l0n);
+#ifdef S3_REGI2C_SNAP
+        /* §4420 **模拟/RF 前端全量取证锚点**：信号已钉到 ch6、静听 2 s 之后、
+         * 第一帧 AUTH 之前（与 `[ack] s=5` 同一现场，只是早几十毫秒）。
+         * `s3_i2c_dump()` 内部有一次性闸门，整个运行期只打一轮。 */
+        { extern void s3_i2c_dump(void); s3_i2c_dump(); }
+#endif
     }
 #endif /* S3_P0_CH6 */
     /* supplicant 尽早注册（原路径在 handoff 里注册，这里保证 EAPOL 钩子在位）。 */
