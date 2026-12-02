@@ -9541,8 +9541,14 @@ unsigned char *s3_rc_rec(void)
     if (r == (unsigned char *)0) return (unsigned char *)0;
     { u32 *w = (u32 *)(void *)r; for (k = 0u; k < 0x3c8u / 4u; k++) { w[k] = 0u; } }
     *(u32 *)(void *)r = (u32)(void *)r;
+#ifdef S3_RF_EXP2
+    /* §4342 实验 2：RC 记录里的目标 BSSID 换成最强近邻 AP（24:cf:24:24:39:df）。 */
+    r[4] = 0x24u; r[5] = 0xcfu; r[6] = 0x24u;
+    r[7] = 0x24u; r[8] = 0x39u; r[9] = 0xdfu;
+#else
     r[4] = 0xdcu; r[5] = 0xd8u; r[6] = 0x7cu;
     r[7] = 0x5au; r[8] = 0x7au; r[9] = 0x46u;
+#endif
     /* §3920 主信道用定向 probe/全信道扫描的实测结果（0 ⇒ 保持 ch6）。 */
     { extern volatile u32 g_s3_ap_ch;
       r[171] = (g_s3_ap_ch != 0u) ? (unsigned char)g_s3_ap_ch : 6u; }
@@ -9968,12 +9974,32 @@ static const char s3_apf[] =
 
 /* §3912 目标 AP 判据常量（flash，不占 DRAM）。
  * 判据 = BSSID dc:d8:7c:5a:7a:46 **或** SSID "weforpay.com"（12 字节）。 */
+#ifdef S3_RF_EXP2
+/* §4342 **实验 2：把"目标"换成空口上最强的近邻 AP。**
+ *
+ * 目的：把"链路预算不够"这个变量彻底去掉。目标 AP 只有 -86~-94 dBm，
+ * 而头号近邻 `星语空间_plu` 有 **-68~-69 dBm**（强 17~25 dB）。若这个世界
+ * 上还有 AP 听得见我们的发射，那一定是它。
+ *   BSSID = 24:cf:24:24:39:df（cap-rf 的 `[csa] ch=11 rssi=-68`）
+ *   SSID   = "星语空间"(12B) 是它真实 SSID `星语空间_plu` 的前 12 字节，
+ *            只用于字节搜索命中判定（AUTH 是 MAC 层，与 SSID 无关）。
+ * 判据：`[ack] ... s=0`（收到 ACK）/ 该 AP 回 `[pr] da=eca28dccc499`。
+ * 若它也不 ACK ⇒ 我们的发射**根本没人听得到**，与距离无关。 */
+__attribute__((section(".flash.rodata"), used))
+static const u8 s3_cs_bssid[6] =
+    { 0x24u, 0xcfu, 0x24u, 0x24u, 0x39u, 0xdfu };
+__attribute__((section(".flash.rodata"), used))
+static const u8 s3_cs_ssid[12] =
+    { 0xE6u, 0x98u, 0x9Fu, 0xE8u, 0xAFu, 0xADu,
+      0xE7u, 0xA9u, 0xBAu, 0xE9u, 0x97u, 0xB4u };
+#else
 __attribute__((section(".flash.rodata"), used))
 static const u8 s3_cs_bssid[6] =
     { 0xdcu, 0xd8u, 0x7cu, 0x5au, 0x7au, 0x46u };
 __attribute__((section(".flash.rodata"), used))
 static const u8 s3_cs_ssid[12] =
     { 'w', 'e', 'f', 'o', 'r', 'p', 'a', 'y', '.', 'c', 'o', 'm' };
+#endif /* S3_RF_EXP2 */
 
 /* §3920 ★★★★★ **定向 probe request。**
  *
@@ -10346,7 +10372,7 @@ static void s3_probe_eb_recycle(void);
  * 状态从未被设置过（这也解释了 §2498 记的 "esp_wifi_set_channel 返回 0
  * 却一个字节都没写"）。本实验只改这一个变量：把扫描/锁频的调谐换成
  * `phy_change_channel`，看 TX 是否恢复、`[chs]` 是否显示 libchan 正确。 */
-#ifdef S3_CHANCAL_LIB
+#if defined(S3_CHANCAL_LIB) || defined(S3_CHANCAL_FULL)
 __attribute__((section(".flash.rodata"), used))
 static const char s3_chf[] = "[chs] libchan=%u off=%u c130=%08x\n";
 #endif
@@ -10412,17 +10438,70 @@ static void s3_tp_print(u32 ch)
                   (u32)phy_param[0x1BAu], (u32)phy_param[0x1E4u]);
 }
 
+#ifdef S3_RFEXP
+/* §4340 ★★★★★ **实验 0 判据行 `[tg]`：这条链到底有没有改动功率索引。**
+ *
+ * 背景（sub-156）：IDF 参考固件活跃态 `phy_param[0x16F..0x171] = 0F 07 F8`，
+ * 端口运行态是 `0F 05 F8`（`0x170` 低 2 档 ≈ 3 dB）。库侧注释断言这 3 字节
+ * 只由 init 期 `tx_pwctrl_init_cal` 写一次、运行期"只读" —— 所以只要在
+ * `s3_tx_gain_apply` 前后各读一次，就能一刀切开两种可能：
+ *   · `b=0F07F8 → a=0F05F8` ⇒ **是我们自己**（`ram_wifi_set_tx_gain` /
+ *     `rom_set_chan_cal_interp` 回写）把功率调低的，§4110 就是病根；
+ *   · `b=` 一开始就是 `0F05F8` ⇒ init 期 PDET 标定的结果，与这条链无关，
+ *     故障在更上游（转实验 1/2/3）。
+ * 字段：`b` 调用前 / `a` 调用后 的 `0x16F,0x170,0x171`；
+ *       `p` 调用前>`调用后` 的 `phy_param[0x98]`（功率上限，0x64→0x50
+ *       表示 `phy_set_most_tpw(80)` 真的执行了）；
+ *       `t` 0=sweep/pin 调用、1=AUTH 前调用；`n` 行号（0 = 开机第一次）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_tggf[] =
+    "[tg] n=%u t=%u b=%02x%02x%02x a=%02x%02x%02x p=%02x>%02x ch=%u\n";
+__attribute__((section(".bss"))) static u32 s_tg_n;
+
+/* §4340 ★★★★★ **实验 1 判据行 `[ps]`：PSDU 到底有没有下到 PHY。**
+ *
+ * `0x60033D4C` / `0x60033D58` 是 PHY 侧的**自由计数**（IDF 活跃态在涨，
+ * 见 `docs/evidence/regs-idf-active-tx.txt`：ev 与 last 两列都在递增）。
+ * 在**同一帧 AUTH** 发送前后紧邻各读一次：
+ *   · 增量 ≈ 34+FCS（或 ≥30）⇒ PSDU 真到了 PHY ⇒ 故障纯在射频/功率链；
+ *   · 增量 ≈ 0 ⇒ PSDU 根本没下到 PHY ⇒ 回到 MAC 提交路径。
+ * `da/db` 就是两个计数器各自的增量（有符号打印，便于看回绕/负值）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_psf[] =
+    "[ps] a=%08x b=%08x da=%d db=%d tp=%02x%02x%02x\n";__attribute__((section(".bss"))) static u32 s_ps_n;
+#endif /* S3_RFEXP */
+
 __attribute__((section(".flash.text"), noinline))
-static void s3_tx_gain_apply(u32 ch)
+static void s3_tx_gain_apply(u32 ch, u32 tag)
 {
     extern void ram_wifi_set_tx_gain(unsigned int chan, int rate);
     extern void phy_set_most_tpw(int power);
     extern unsigned char phy_param[];
+#ifdef S3_RFEXP
+    extern int s3_ets_printf(const char *, ...);
+    u32 b0, b1, b2, p0;
+#endif
 
+    (void)tag;
     if (ch < 1u || ch > 14u) { return; }
+#ifdef S3_RFEXP
+    b0 = (u32)phy_param[0x16Fu];
+    b1 = (u32)phy_param[0x170u];
+    b2 = (u32)phy_param[0x171u];
+    p0 = (u32)phy_param[0x98u];
+#endif
     phy_param[0x1F2] = (unsigned char)ch;   /* 库的"当前信道" */
     phy_set_most_tpw(80);                   /* 20 dBm；内部按 0x1F2 应用 */
     ram_wifi_set_tx_gain(ch, 0);            /* 显式信道版（chan, rate） */
+#ifdef S3_RFEXP
+    if (s_tg_n < 40u) {
+        u32 n = s_tg_n;
+        s_tg_n = n + 1u;
+        s3_ets_printf(s3_tggf, n, tag, b0, b1, b2,
+                      (u32)phy_param[0x16Fu], (u32)phy_param[0x170u],
+                      (u32)phy_param[0x171u], p0, (u32)phy_param[0x98u], ch);
+    }
+#endif
     /* sweep 最前面几个信道各打一行，作为"换信道确实应用了"的现场；
      * AUTH 前的判据行在 `s3_d6_auth_once()` 里单独打（那份才对应验收）。 */
     if (s_tp_n < 6u) {
@@ -10436,11 +10515,46 @@ static void s3_chan_set(u32 freq)
 {
     u32 ch = 0u;
     if (freq >= 2407u && freq <= 2472u) {
-        ch = ((freq - 2407u) / 5u) + 1u;
+        /* §4340 注意：调用方一律传 `2407 + 5*ch`（频道号从 1 起算），
+         * 所以这里**不能**再 +1 —— 原来的 `+1u` 让 TX 增益/目标功率表
+         * 永远按"下一个信道"取值（真板 `[tg] ch=2..14` 就是这条回读）。 */
+        ch = ((freq - 2407u) / 5u);
     } else if (freq >= 2484u) {
         ch = 14u;
     }
-#ifdef S3_CHANCAL_LIB
+#ifdef S3_CHANCAL_FULL
+    /* §4360 ★★★★★ **换信道必须走 `set_chanfreq`，不能只调 `phy_set_freq`。**
+     *
+     * 反汇编定案（本镜像 `build/wifi/c6os.elf`）：
+     *   `phy_set_freq(freq, off)` 4205cd4c 只有 4 条指令 ——
+     *       set_rfpll_freq(freq, off, phy_param[243]);  retw
+     *     **只写 RF PLL**，整条 chip 级信道配置一个字节都不碰。
+     *   `phy_change_channel(freq, off)` 42058dfc 只是 `set_chanfreq` 的薄壳，
+     *   而 `set_chanfreq(freq, off)` 4205cf10 做两件事：
+     *       g_phyFuns->[92](0, …)          // 库的信道变更钩子
+     *       chip_v7_set_chan(freq, off)    // BB/RF 逐信道配置（含 TX 功率索引）
+     *
+     * 也就是说端口一直**只把 VCO 拧到那个频点**，却从没把 BB/TX 侧切过去：
+     * 这正好解释了两条硬证据 ——
+     *   ① `phy_param[0x16F..0x171]` 在 ch1..ch14 上**恒为 `0f04f7`**
+     *      （`[tg]` 40 行全同），而 IDF 是 `0F07F8`；
+     *   ② 帧按 1Mbps 正确发出、空中时间随速率成比例（`[pm] us` 229→47），
+     *      **却没有一个 AP 应答**，连 -68 dBm 的近邻也不 ACK（实验 2）。
+     *
+     * 这里改调 `set_chanfreq`（2 参数、`T` 全局符号，签名由反汇编确认：
+     * a2=freq&0xffff、a3=offset&0xff —— 比 `phy_change_channel` 的第 3 个字
+     * a5 干净）。判据：`[tg]` 的 `b=` 随信道变化、`[chs] libchan` 与信道一致、
+     * 随后 `[ack] ... s=0`。 */
+    extern void set_chanfreq(unsigned int freq, unsigned int offset);
+    extern unsigned char phy_param[];
+    static u32 s_ch_shown;
+    set_chanfreq(freq, 0u);
+    if (s_ch_shown == 0u) {
+        s_ch_shown = 1u;
+        s3_ets_printf(s3_chf, (u32)phy_param[0x1F2], (u32)phy_param[0x1F4],
+                      *(volatile u32 *)0x6001C130u);
+    }
+#elif defined(S3_CHANCAL_LIB)
     extern void phy_change_channel(unsigned int freq, int offset);
     extern unsigned char phy_param[];
     static u32 s_ch_shown;
@@ -10455,7 +10569,7 @@ static void s3_chan_set(u32 freq)
     phy_set_freq(freq, 0);
 #endif
     /* §4110 换完信道立刻把该信道的 TX 增益/目标功率应用下去。 */
-    s3_tx_gain_apply(ch);
+    s3_tx_gain_apply(ch, 0u);
 }
 
 /* §4041 前向声明：sweep 里改用带 §4025 防护的定时器泵（定义见 AUTH 段）。 */
@@ -10755,7 +10869,13 @@ static void s3_ack_probe(u32 mode, u32 ms)
      * 它走的是**和正常发射同一套 PA/RF 前端**，所以返回值就是
      * "TX 模拟链路到底有没有把功率送上天线"的芯片内判据。
      * 只在第一次 AckTimeout 时测一次，避免干扰后续 RX。 */
+#ifdef S3_RF_ARM
+    /* §4341 **延后到第 8 次 AUTH 之后再测**：先让默认臂（§4350 A/B 的 arm 0/1）
+     * 的 `[ack]/[ps]` 基线全部落袋，再冒"libphy 音调测量可能挂住"的风险。 */
+    if (s_txp_n == 0u && s == 5u && s_tpa_n >= 8u) {
+#else
     if (s_txp_n == 0u && s == 5u) {
+#endif
         extern unsigned char phy_param[];
         extern int meas_tone_pwr_db(u32 a2, u32 a3, u32 a4);
         extern volatile u32 g_s3_diag[40];
@@ -10836,6 +10956,9 @@ static int s3_d6_auth_once(u32 mode)
     u32 np = *(volatile u32 *)(void *)0x500003E4u;
     u32 vf, chm, n0, dch;
     int ar;
+#ifdef S3_RFEXP
+    u32 ps0 = 0u, ps1 = 0u;         /* §4340 实验 1：发送前的 PSDU 计数 */
+#endif
 
     if (np < 0x3f000000u || np >= 0x40000000u) { np = 0u; }
     vf = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
@@ -10849,6 +10972,18 @@ static int s3_d6_auth_once(u32 mode)
         np = (u32)(void *)s3_rc_rec();
     }
     if (np < 0x3f000000u || np >= 0x40000000u) { return -1; }
+#ifdef S3_RF_EXP2
+    /* §4342 实验 2：**强制**这一帧 AUTH 的 addr1（= node+4 的 BSSID）为
+     * 最强近邻 AP。不走库的 cnx 选路，也不依赖 0x500003E4 里到底是哪个节点
+     * —— 只要帧打向它、它在 -68 dBm 上听得见，就必须回 ACK。
+     * 判据：`[ack] ... s=0`。 */
+    {
+        u32 i9;
+        for (i9 = 0u; i9 < 6u; i9++) {
+            *(volatile u8 *)(void *)(np + 4u + i9) = s3_cs_bssid[i9];
+        }
+    }
+#endif
     /* node+0 = vif（只对自指针/空记录动手，与 s3_auth_node_fix 判据一致）。 */
     if (vf != 0u) {
         n0 = *(volatile u32 *)(void *)np;
@@ -10911,11 +11046,37 @@ static int s3_d6_auth_once(u32 mode)
      * `ram_wifi_set_tx_gain(chan, rate)`（见 `s3_tx_gain_apply` 的头注释），
      * 这里用已经 pin 住/对齐好的 `dch` 再走一次，保证 AUTH 帧发出时
      * RF 上就是本信道的功率（判据：[tp] 行在 AUTH 前的取值）。 */
-    s3_tx_gain_apply(dch);
+#ifdef S3_RF_ARM
+    /* §4350 **实验 0 的收尾 A/B（运行时分三臂，一次烧板全测完）。**
+     *
+     * 实验 0 已定案：`[tg]` 的 `b=` 就已是 `0f04f7`，我们这条链**不**改它
+     * ⇒ 是 init 期 `tx_pwctrl_init_cal` 的结果（IDF 是 `0F07F8`）。
+     * 现在用运行时三臂直接量"这 2~3 dB 到底算不算数"：
+     *   arm0 `s_tpa_n<4`  ：不动（基线，`[ack] s=5`）
+     *   arm1 `4..8`       ：把 BB 功率索引 `phy_param[0x170]` 写成 IDF 的 0x07
+     *   arm2 `>=9`        ：再把 RF 索引 `phy_param[0x171]` 写成 IDF 的 0xf8
+     * 判据：`[tp]`/`[ps]` 行会显示改后的值；`[ack] s=` 是否变 0。
+     * 写在这里（`s3_tx_gain_apply` 之前）是安全的：`[tg]` 已证明这条链不回写。 */
+    {
+        extern unsigned char phy_param[];
+        if (s_tpa_n >= 9u) {
+            phy_param[0x170u] = 0x07u;
+            phy_param[0x171u] = 0xF8u;
+        } else if (s_tpa_n >= 4u) {
+            phy_param[0x170u] = 0x07u;
+        }
+    }
+#endif
+    s3_tx_gain_apply(dch, 1u);
     /* 判据行：AUTH 帧发出前那一刻的 `[tp]`（与 grep 报告里的 `[tp]` 对应）。 */
     if (s_tpa_n < 16u) { s_tpa_n = s_tpa_n + 1u; s3_tp_print(dch); }
     s_tx_mode = mode;
     s3_ack_clear();
+#ifdef S3_RFEXP
+    /* §4340 实验 1：这一帧发送**前**的 PHY PSDU 自由计数（同一帧前后紧邻读）。 */
+    ps0 = *(volatile u32 *)(void *)0x60033D4Cu;
+    ps1 = *(volatile u32 *)(void *)0x60033D58u;
+#endif
     ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
     if (ar != 0) {
         /* §3932 只在失败时才归还 EB 配额再试一次。
@@ -10928,6 +11089,11 @@ static int s3_d6_auth_once(u32 mode)
         extern void s3_eb_unstick(int do_print);
         s3_eb_unstick(0);
         s3_ack_clear();
+#ifdef S3_RFEXP
+        /* 重试是另一帧：前值跟着重新取，判据行只对应真正上air的那一次。 */
+        ps0 = *(volatile u32 *)(void *)0x60033D4Cu;
+        ps1 = *(volatile u32 *)(void *)0x60033D58u;
+#endif
         ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
     }
     if (ar == 0) {
@@ -10936,6 +11102,31 @@ static int s3_d6_auth_once(u32 mode)
          * TXQ 完成状态 + PMD[15:12]。15 ms 覆盖 1Mbps 34 字节帧
          * （≈300µs）+ SIFS/ACK（≈250µs）+ EDCA 退避。 */
         s3_ack_probe(mode, 15u);
+#ifdef S3_RFEXP
+        /* §4340 实验 1 判据行。**为什么要额外静默 3 ms**：`s3_ack_probe`
+         * 的首读若撞上上一帧残留的完成位，会 1µs 就返回（真板
+         * `[ack] ... us=1`），根本等不到 PHY 把 PSDU 收进去；34B@1Mbps 的
+         * 空中时间 ≈300µs，静默 3 ms 足够覆盖握手+发射起始。 */
+        {
+            extern int s3_ets_printf(const char *, ...);
+            extern u32 s3_w2c_ccount_now(void);
+            extern unsigned char phy_param[];
+            u32 q0, q1, t0, n9;
+            t0 = s3_w2c_ccount_now();
+            while ((s3_w2c_ccount_now() - t0) < (240000u * 3u)) { }
+            q0 = *(volatile u32 *)(void *)0x60033D4Cu;
+            q1 = *(volatile u32 *)(void *)0x60033D58u;
+            n9 = s_ps_n;
+            if (n9 < 24u) {
+                s_ps_n = n9 + 1u;
+                s3_ets_printf(s3_psf, ps0, q0, (int)(q0 - ps0),
+                              (int)(q1 - ps1),
+                              (u32)phy_param[0x16Fu],
+                              (u32)phy_param[0x170u],
+                              (u32)phy_param[0x171u]);
+            }
+        }
+#endif
     }
     s_tx_mode = 0u;
     return ar;
@@ -11457,11 +11648,22 @@ void s3_conn_once(void)
         extern volatile u32 g_s3_mgm[8];
         extern volatile u32 g_s3_tp_set, g_s3_tp_get, g_s3_tp_val;
         extern volatile u32 g_s3_ap_ch;
+#ifdef S3_RF_EXP2
+        /* §4342 实验 2：开机第一轮 AUTH 没有 sweep 结果可用，直接落在最强
+         * 近邻 AP 的实测信道（ch11）；并把轮数压到 2，尽快让 sweep 命中、
+         * 进入"真 HIT 信道"的 AUTH 窗口（那份才是本实验的判据）。 */
+        u32 ach = (g_s3_ap_ch != 0u) ? (u32)g_s3_ap_ch : 11u;
+#else
         u32 ach = (g_s3_ap_ch != 0u) ? (u32)g_s3_ap_ch : 12u;
+#endif
         s3_ets_printf(s3_btf, ach, (u32)g_s3_mgm[3], s3_d6_cst());
         s3_ets_printf(s3_btpf, (int)g_s3_tp_set, (int)g_s3_tp_get,
                       (u32)g_s3_tp_val);
+#ifdef S3_RF_EXP2
+        s_d6_cap = 2u;
+#else
         s_d6_cap = 6u;
+#endif
         s3_direct_ch_once(ach);
         s_d6_cap = 0u;
         s3_ets_printf(s3_btf2, (u32)g_s3_mgm[3], s3_d6_cst(),
