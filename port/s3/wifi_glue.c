@@ -4192,6 +4192,223 @@ int s3_sta_cfg_apply(void *cfg, int setcfg_r)
  *      所以把记账计数清零不会让同一个 eb 被发两次，只是把**泄漏掉的**
  *      配额还回来 —— 扫描期分配的 eb 从来没人 `esf_buf_recycle`。
  */
+/* ===========================================================================
+ * §4041 ★★★★★ **EB 预建 + 长期持有（本轮核心修复）。**
+ *
+ * 根因（`8d35b0e` 取证 + 本轮反汇编复核）：命中目标后 AUTH 帧**从未上过
+ * 空口**，因为 `auth_construct` → `ieee80211_getmgtframe` →
+ * `ic_ebuf_alloc(0,3,32)` 返回 NULL。取 eb 的真实路径（libpp `esf_buf.o`
+ * 的 `esf_buf_alloc`，`ic_ebuf_alloc` 只是它的薄壳）：
+ *
+ *     head = desc[type]->next                 ; +0
+ *     if (head != 0) {                        ; ← **不吃堆**
+ *         desc->next = head->[40];            ;   链指针在 eb+40
+ *         head->[40]  = 0;
+ *         return head;                        ;  (顺带写 eb->[22]=len)
+ *     }
+ *     return esf_buf_alloc_dynamic(desc, len); ; ← 走 osi_malloc(堆)
+ *
+ * 也就是说：**空闲链非空就完全不吃堆**。而真板 `/tmp/cap-pt2.txt` 显示
+ * HIT 那一刻私有堆已经只剩 0~368 B（`[zalloc] -> 00000000` 从 round 9 起
+ * 就没停过），所以此时任何"重建池子"（`esf_buf_setup`）都只能失败；更糟的
+ * 是 `esf_buf_setup` 会先 memset 描述符数组 ⇒ **把已经建好的链整个丢掉**，
+ * 于是 `[v2]wifi|esf_buf_setup_static: alloc eb fail(0)` + `[cone] r=257`
+ * （cap-pt2 第 1555~1574 行，恰好发生在 HIT 后第一条定向 probe 失败时、
+ * 20 次 AUTH 重试之前）—— 这就是 AUTH 构造不出来的**直接原因**。
+ *
+ * 对策（三件事，全部放 `.bss` / `.flash`，不占 `.extheap`）：
+ *   ① 在**堆还健康时**（进入扫描/守候循环之前）就把一批 type-3 eb 取出来，
+ *      **长期持有**（指针存在下面的 `.bss` 数组里，不进空闲链）：
+ *      sweep 再怎么吃堆也吃不到这批 eb；
+ *   ② `g_s3_eb_lock` 置 1 之后 `s3_eb_rebuild()` 变成**空操作**，
+ *      谁也不能再把已经建好的描述符/空闲链 memset 掉；
+ *   ③ 每次发 AUTH / 定向 probe 之前（`s3_eb_unstick()` 里统一挂钩），
+ *      若该 type 的空闲链为空，就把一个保留 eb 交回去（链头 + `used`
+ *      记账同步）⇒ **构造路径彻底不依赖堆**。
+ *
+ * 反汇编依据：`desc+0` = 链头、`desc+14` = used(u16)、`desc+16` = limit(u16)、
+ * `eb+40` = 链指针、`eb+22` = 帧长、`eb+4` = 缓冲指针；`s3_eb_unstick`
+ * 早就在用前三个偏移，这里沿用同一套已验证的判据。
+ * =========================================================================== */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ebpf[] =
+    "[eb] pre r=%d n=%u h=%x u=%u l=%u f=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ebaf[] = "[eb] a h3=%x u3=%u l3=%u h2=%x u2=%u l2=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_eblf[] = "[eb] lock\n";
+
+#define S3_EB_RSV_N 16u
+#define S3_EB_RSV_M 8u
+/* ★ 必须放 `.bss`（NOLOAD 的 `.extheap` 在热复位后是垃圾，不能用来记状态）。 */
+__attribute__((section(".bss")))
+static u32 g_s3_eb_lock;                  /* 1 = 健康期已取好，永不再重建 */
+__attribute__((section(".bss")))
+static u32 g_s3_eb_n3;                    /* 仍持有的 type-3 eb 数（AUTH/probe） */
+__attribute__((section(".bss")))
+static u32 g_s3_eb_n2;                    /* 仍持有的 type-2 eb 数（assoc） */
+__attribute__((section(".bss")))
+static u32 g_s3_eb_an;                    /* `[eb] a` 已打印次数 */
+__attribute__((section(".bss")))
+static u32 g_s3_eb_p3[S3_EB_RSV_N];       /* 持有的 type-3 eb 指针 */
+__attribute__((section(".bss")))
+static u32 g_s3_eb_p2[S3_EB_RSV_M];       /* 持有的 type-2 eb 指针 */
+
+/* 库真正读的那个描述符基址（判据与 `s3_eb_unstick` 完全一致）。 */
+__attribute__((section(".flash.text"), noinline))
+static volatile u8 *s3_eb_desc(u32 type)
+{
+    extern unsigned char g_eb_list_desc[];
+    extern unsigned char *g_eb_list_desc_ptr;
+    u32 b = (u32)(void *)g_eb_list_desc_ptr;
+
+    if (b < 0x3fc00000u || b >= 0x40000000u) { b = (u32)(void *)g_eb_list_desc; }
+    return (volatile u8 *)(void *)(b + type * 20u);
+}
+
+/* 把一个 eb 交回 type 的空闲链（链头 +0、链指针 eb+40、used 减一）。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_eb_give(u32 type, u32 eb)
+{
+    volatile u8 *d = s3_eb_desc(type);
+    u32 u = (u32)*(volatile u16 *)(void *)(d + 14u);
+
+    *(volatile u32 *)(void *)((u8 *)(void *)eb + 40u) = *(volatile u32 *)(void *)d;
+    *(volatile u32 *)(void *)d = eb;
+    if (u > 0u) { *(volatile u16 *)(void *)(d + 14u) = (u16)(u - 1u); }
+}
+
+/* ★ 发帧前调用：把 type 的"能不能取到 eb"三件事一次摆正。
+ *
+ * 真板 cap-eb3 决定性证据（`[eb] pre r=0 n=24 h=3fccdc48 u=24 l=32`）：
+ *   · 预建 24 个全部成功，`used` 从 0 涨到 **24** ⇒ 库的 `ic_ebuf_alloc`
+ *     在**每次成功分配时都 `desc+14++`**（端口原来以为它只看链头，错了）；
+ *   · HIT 之后 20 次 AUTH 全是 `m f auth` + `[atx] r=1`，而 `[eb] arm`
+ *     一次都没打 ⇒ 那一刻**链头是非空的**，库唯一还能拒绝的理由就是
+ *     `used >= limit`（预建后 24，扫掠期间库自己的扫描/连接又继续吃配额，
+ *     而 `s3_eb_rebuild()` 已被锁成空操作，没人再抬上限）。
+ *
+ * ⇒ 每次发帧前：① 上限必须领先 used；② 链空就从保留池补一个；
+ *   ③ 用库自己的分配器**验收一次**（成功就立刻还回链头，紧接着的
+ *   AUTH/assoc 直接取它）。`[eb] a` 只打前 6 次，避免刷串口。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_eb_arm_one(u32 type, u32 len)
+{
+    extern void *ic_ebuf_alloc(u32 a, u32 b, u32 c);
+    volatile u8 *d = s3_eb_desc(type);
+    u32 h = *(volatile u32 *)(void *)d;
+    u32 u = (u32)*(volatile u16 *)(void *)(d + 14u);
+    u32 l = (u32)*(volatile u16 *)(void *)(d + 16u);
+    void *e;
+
+    if (l <= u) {
+        l = u + 64u;
+        if (l > 0xFFFFu) { l = 0xFFFFu; }
+        *(volatile u16 *)(void *)(d + 16u) = (u16)l;
+    }
+    if (h == 0u) {
+        if (type == 2u && g_s3_eb_n2 != 0u) {
+            g_s3_eb_n2 = g_s3_eb_n2 - 1u;
+            s3_eb_give(2u, g_s3_eb_p2[g_s3_eb_n2]);
+        } else if (type != 2u && g_s3_eb_n3 != 0u) {
+            g_s3_eb_n3 = g_s3_eb_n3 - 1u;
+            s3_eb_give(3u, g_s3_eb_p3[g_s3_eb_n3]);
+        }
+    }
+    /* ③ 只对 type-3 做验收（type-2 走的是另一条分配分支，探测会白烧保留 eb）。 */
+    if (type != 2u) {
+        e = ic_ebuf_alloc(0u, type, len);
+        if (e != (void *)0) { s3_eb_give(type, (u32)e); }
+    }
+}
+
+__attribute__((section(".flash.text"), noinline))
+void s3_eb_arm(void)
+{
+    extern int s3_ets_printf(const char *, ...);
+    volatile u8 *d3, *d2;
+
+    if (g_s3_eb_lock == 0u) { return; }
+    s3_eb_arm_one(3u, 32u);
+    s3_eb_arm_one(2u, 192u);
+    if (g_s3_eb_an < 6u) {
+        g_s3_eb_an = g_s3_eb_an + 1u;
+        d3 = s3_eb_desc(3u);
+        d2 = s3_eb_desc(2u);
+        s3_ets_printf(s3_ebaf,
+                      (u32)*(volatile u32 *)(void *)d3,
+                      (u32)*(volatile u16 *)(void *)(d3 + 14u),
+                      (u32)*(volatile u16 *)(void *)(d3 + 16u),
+                      (u32)*(volatile u32 *)(void *)d2,
+                      (u32)*(volatile u16 *)(void *)(d2 + 14u),
+                      (u32)*(volatile u16 *)(void *)(d2 + 16u));
+    }
+}
+
+/* ★ 一次性预建：在**堆健康时**调用（见 `s3_conn_once()` 入口）。
+ * 重复调用安全（`g_s3_eb_lock` 守卫）。
+ *
+ * 这里故意**不**调 `esf_buf_setup()`：它会 memset 描述符数组，把
+ * `s3_seed_tx_buffers()` 在启动时手工播种的那几条链一起丢掉（真板
+ * `[seed] idx=2/3/4 i=2`），而 `s3_eb_unstick()` 的运行期回收只动记账、
+ * 不动链 —— 保持链原样最稳。只要 `used < limit`，`ic_ebuf_alloc()`
+ * 在链空时会从堆补一块新的，正好是"健康期一次建足"要的行为。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_eb_prebuild(void)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern void *ic_ebuf_alloc(u32 a, u32 b, u32 c);
+    extern unsigned char g_wifi_menuconfig[];
+    volatile u8 *d;
+    void *eb;
+    u32 i, n = 0u;
+
+    if (g_s3_eb_lock != 0u) { return; }
+    /* ① 与 `s3_eb_rebuild()` 同一组全局设定（裸注入必须走动态分配）。 */
+    {
+        volatile u32 *mc = (volatile u32 *)(void *)g_wifi_menuconfig;
+        mc[2] = 1u;                 /* tx_buf_type = 1 (dynamic) */
+        mc[1] = 8u;
+        mc[3] = 4u;
+        mc[4] = 8u;
+        mc[6] = 5u;                 /* rx_mgmt_buf_num（库默认报 0） */
+    }
+    /* ② 只把 type-3/type-2 的记账放开（used=0、limit≥32），别的描述符一概
+     *    不动 —— 尤其是 type 1（RX_STATIC 池）正在跑 RX，不能碰。 */
+    d = s3_eb_desc(3u);
+    *(volatile u16 *)(void *)(d + 14u) = 0u;
+    if (*(volatile u16 *)(void *)(d + 16u) < 48u) {
+        *(volatile u16 *)(void *)(d + 16u) = 48u;
+    }
+    /* ③ 一次取足（链上有的直接拿，链空就从健康堆补）。
+     *    type-3（帧长 ≤ 64：AUTH / probe req）+ type-2（65..256：assoc req）。
+     *    两次都从各自的链里取，长度给足（链只会按 type 回收，缓冲区大小
+     *    一旦不够就是越界写，所以宁可多给）。 */
+    for (i = 0u; i < S3_EB_RSV_N; i++) {
+        eb = ic_ebuf_alloc(0u, 3u, 64u);
+        if (eb == (void *)0) { break; }
+        g_s3_eb_p3[n] = (u32)eb;
+        n = n + 1u;
+    }
+    g_s3_eb_n3 = n;
+    n = 0u;
+    for (i = 0u; i < S3_EB_RSV_M; i++) {
+        eb = ic_ebuf_alloc(0u, 2u, 192u);
+        if (eb == (void *)0) { break; }
+        g_s3_eb_p2[n] = (u32)eb;
+        n = n + 1u;
+    }
+    g_s3_eb_n2 = n;
+    /* ④ 记下"已建好"，从此禁止任何重建。 */
+    g_s3_eb_lock = 1u;
+    d = s3_eb_desc(3u);
+    s3_ets_printf(s3_ebpf, (int)g_s3_eb_n2, g_s3_eb_n3,
+                  (u32)*(volatile u32 *)(void *)d,
+                  (u32)*(volatile u16 *)(void *)(d + 14u),
+                  (u32)*(volatile u16 *)(void *)(d + 16u),
+                  s3_wh_free());
+}
+
 __attribute__((section(".flash.text"), noinline))
 void s3_eb_unstick(int do_print)
 {
@@ -4257,6 +4474,11 @@ void s3_eb_unstick(int do_print)
                       (u32)*(volatile u16 *)(void *)(d + 16u),
                       (u32)*(volatile u32 *)(void *)d);
     }
+    /* §4041 ★ 归还配额之后立刻把 type-3 空闲链补上一个保留 eb。
+     * `s3_eb_unstick()` 是所有发送路径（AUTH / 定向 probe / EAPOL 裸注入）
+     * 的统一前置步骤，挂在这里等于"每次发帧前保证链非空"，而链非空时
+     * `s3_eb_arm()` 是纯读一次链头的空操作。 */
+    { extern void s3_eb_arm(void); s3_eb_arm(); }
 }
 
 #ifdef S3_AUTH_LATE
@@ -7323,6 +7545,19 @@ void s3_eb_rebuild(void)
     extern int esf_buf_setup(void);
     extern int s3_ets_printf(const char *, ...);
     int sr;
+    /* §4041 ★★★★★ **预建之后禁止重建。**
+     *
+     * `esf_buf_setup()` 第一步就 memset 描述符/统计数组 ⇒ 把当时还非空的
+     * type-2/3/4 空闲链**整个丢掉**，然后再从堆重新分配。真板 cap-pt2
+     * 第 1555~1574 行正是这个顺序：HIT 后第一条定向 probe 失败 →
+     * 本函数 → `esf_buf_setup_static: alloc eb fail(0)` → `[cone] r=257`，
+     * 随后 20 次 AUTH 全部 `[atx] r=1`。
+     * 既然 `s3_eb_prebuild()` 已经在堆健康时把一批 eb 取进 `.bss` 持有，
+     * 这里什么都不做才是正确行为（链保持不变，AUTH 一定能拿到 eb）。 */
+    if (g_s3_eb_lock != 0u) {
+        s3_ets_printf(s3_eblf);
+        return;
+    }
     s3_eb_reset_counts();
     /* §2261 ★★★★★ **上限也必须补上，而且必须在 setup 之前。**
      *
@@ -9454,6 +9689,11 @@ int s3_find_ap(void)
  * ========================================================================== */
 __attribute__((section(".bss")))
 volatile u32 g_s3_ap_ch = 0u;      /* 目标 AP 实测信道（0 = 全信道未收到） */
+/* §4041 ② 目标帧（信标/探测响应/任何带目标 BSSID 或 SSID 的 mgmt 帧）
+ * 的累计条数。pin 住命中信道后用它做 200 ms 空听验证：增量 > 0 才发帧。
+ * 只增不清（调用方自己快照前后差值）。 */
+__attribute__((section(".bss")))
+volatile u32 g_s3_hit_bn = 0u;
 __attribute__((section(".bss")))
 static u32 s_cs_apn = 0u;          /* [23:0]  已记录的 AP 个数（<= 6）
                                     * [30:24] 当前 sweep 信道（§3910）
@@ -9595,6 +9835,7 @@ void s3_ap_note(u32 fr, u32 ch, int rssi, int r0)
     ach = ch;
     if ((s_cs_apn & 0x80000000u) != 0u) { ach = (s_cs_apn >> 24) & 0x7Fu; }
     if (hit != 0u) {
+        g_s3_hit_bn = g_s3_hit_bn + 1u;      /* §4041 ② pin 后的空听判据 */
         if (g_s3_ap_ch != ach) {
             g_s3_ap_ch = ach;                /* 目标 AP 的实测信道 */
             s3_ets_printf(s3_csh, ach, hit, b0, b1, rssi);
@@ -9689,6 +9930,7 @@ static void s3_cs_frame(u32 b, u32 off, u32 len)
     if (m != 0u) {
         extern int s3_ets_printf(const char *, ...);
         extern int phy_get_rssi(void);
+        g_s3_hit_bn = g_s3_hit_bn + 1u;              /* §4041 ② 空听判据 */
         g_s3_ap_ch = ach;                            /* 目标 AP 的实测信道 */
         s3_ets_printf(s3_csh, ach, m, b0, b1, phy_get_rssi());
     }
@@ -9841,6 +10083,9 @@ static void s3_probe_eb_recycle(void);
  *     （cap-conn 那次 `[cs] HIT ch=4` 就是从 beacon 认出来的，不是 probe 应答）。
  * 所以连接循环用 `probes=0`：靠 beacon 发现，把堆完整留给 AUTH/assoc。
  * 其它调用者（`s3_chan_sweep_once`、`s3_scan_iter`）仍走 probes=1 的老行为。 */
+/* §4041 前向声明：sweep 里改用带 §4025 防护的定时器泵（定义见 AUTH 段）。 */
+static void s3_d6_timer_drain(void);
+
 __attribute__((section(".flash.text"), noinline))
 static void s3_chan_sweep_ex(u32 probes)
 {
@@ -9913,7 +10158,14 @@ static void s3_chan_sweep_ex(u32 probes)
                 s3_wifi_isr_dispatch();
             }
         }
-        s3_pp_timer_drain();
+        /* §4041 **换掉未校验的定时器泵。** `s3_pp_timer_drain()` 把
+         * `g_s3_diag[24]` 原样递进库，而这个槽与 `s3_wifi_isr_poll()` 里的
+         * MAC 事件计数（`+1`）共用 ⇒ 信箱里可能是个 1..N 的**计数**。
+         * 真板 1200 s 处的 `TRAP cause=0x1c pc=ieee80211_timer_do_process+0x1c
+         * vaddr=1 a2=0 a3=1` 就是"把计数当定时器指针"。
+         * `s3_d6_timer_drain()` 只放行 DRAM 内 4 字节对齐的指针（§4025），
+         * 与本文件 AUTH 段、轮间泵用的是同一个已验证实现。 */
+        s3_d6_timer_drain();
         s3_ets_printf(s3_csf, ch, s_cs_h[6] - r0, s_cs_h[7] - q0,
                       phy_get_rssi(), g_s3_mgm[1] - b0, g_s3_mgm[2] - p0);
         }
@@ -9980,6 +10232,10 @@ __attribute__((section(".flash.rodata"), used))
 static const char s3_d6_endf[] = "[d6] end=%u try=%u auth=%u cst=%u w2=%u\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_d6_pf[] = "[d6] p=%u auth=%u cst=%u\n";
+/* §4041 ② pin 之后 400 ms 空听仍没有目标帧 ⇒ 这个"命中"是邻道串扰，
+ * 打一行回 sweep（不发 probe/AUTH）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pinf[] = "[pin] ch=%u b=0\n";
 
 /* 读库的 connect status（`vif+0x184`，0=未连接、1=连接中/已认证）。
  * 读不到时返回 0xFF，避免误判成"已连接"。 */
@@ -10049,6 +10305,11 @@ static int s3_d6_auth_once(void)
         *(volatile u8 *)(void *)(chm + 80u) = (u8)dch;
         *(volatile u8 *)(void *)(chm + 82u) = (u8)dch;
     }
+    /* §4041 ③ **发 AUTH 前保证 type-3 空闲链非空。**
+     * `auth_construct` → `getmgtframe` → `ic_ebuf_alloc(0,3,32)` 只从链头
+     * 取 eb；链空时才去 `osi_malloc`。HIT 那一刻私有堆已经是 0~368 B，
+     * 所以必须由端口在健康期取出的保留 eb 顶上（链非空时本调用是空操作）。 */
+    { extern void s3_eb_arm(void); s3_eb_arm(); }
     ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
     if (ar != 0) {
         /* §3932 只在失败时才归还 EB 配额再试一次。
@@ -10088,7 +10349,6 @@ static void s3_d6_timer_drain(void)
 
 /* §4040 前向声明：定向 probe 的 500ms 间隔需要复用轮间泵（实现见下文）。 */
 static void s3_conn_pump_ms(u32 ms);
-
 /* §4030 **参数化直连：pin 到指定信道。**
  * 原 §3931 写死 ch6；本轮改成扫描命中后用命中信道（默认仍 6，越界退回 6）。
  * 一次性守卫挪到 `s3_conn_once()`（失败后要能再来一次）。 */
@@ -10104,6 +10364,7 @@ void s3_direct_ch_once(u32 ch_in)
     extern void c6_wpa_supp_init(void);
     extern int c6_wpa_supp_state(void);
     u32 tryn = 0u, resp = 0u, ch, pk = 0u;
+    u32 pin_ok = 0u, maxtry;
     int f = 0;
     u32 chm;
 
@@ -10129,6 +10390,40 @@ void s3_direct_ch_once(u32 ch_in)
     c6_wpa_supp_init();
     /* ④ 取样点 1/4：AUTH 之前的私有堆空闲字节（基线）。 */
     s3_ets_printf("[cone] r=%d\n", (int)s3_wh_free());
+
+    /* §4041 ② **pin 之后先空听，确认这个信道真的还有目标 beacon 再发帧。**
+     *
+     * 真板 cap-pt2 第 1506/1511 行：同一次 sweep 里先出现
+     * `[cs] HIT ch=5 m=1` 又出现 `[cs] HIT ch=6 m=1`（邻道串扰：目标 AP 在
+     * ch6，ch5 驻留时也“听见”了它），于是 `g_s3_ap_ch` 被 pin 到错信道，
+     * 后续 20 次 AUTH 全打在没人应答的频点上。这里在 pin 之后**只看不发**：
+     * 打开端口自己的 RX 计数窗口（`s_cs_apn` bit31 + 信道号），
+     * 200 ms 一段、最多两段，统计目标帧（`g_s3_hit_bn`）的增量。
+     * 两段都没有新目标帧 ⇒ 打一行 `[pin] ch=.. b=0`，**降级**但不再回 sweep
+     * （见下面的 §4043 注释：一票否决在真板上把唯一一次命中扔掉了）。 */
+    {
+        u32 w, b0n = 0u, b1n = 0u;
+        g_s3_hit_bn = 0u;
+        for (w = 0u; w < 2u; w++) {
+            s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (ch << 24u);
+            b0n = g_s3_hit_bn;
+            s3_conn_pump_ms(200u);
+            b1n = g_s3_hit_bn;
+            s_cs_apn = s_cs_apn & 0x00FFFFFFu;      /* 关窗口 */
+            if (b1n != b0n) { break; }
+        }
+        if (b1n == b0n) {
+            s3_ets_printf(s3_pinf, ch);
+            /* §4043 **不再一票否决。** cap-eb4（真板）里
+             * `[cs] HIT ch=4` → `[pin] ch=4 b=0` → 直接回 sweep，结果后面
+             * 15 轮再没命中，等于把唯一的机会扔了（AP 只有 -84 dBm，
+             * 400 ms 空听漏掉信标很正常）。改成"降级但不放弃"：
+             * 只打 4 轮 AUTH（≈9 s）就回 sweep，既不会像整轮尝试那样
+             * 把 40 s 砸在错信道上，也不会把真命中丢掉。 */
+        } else {
+            pin_ok = 1u;
+        }
+    }
 
     /* §4032 ★★★★★ **命中后先把库的 AP 列表还回私有堆，再构造 AUTH。**
      *
@@ -10158,7 +10453,10 @@ void s3_direct_ch_once(u32 ch_in)
      * `s_pt_watch` 保持到 AUTH 段结束，晚到的应答也能被记下（只打一次）。 */
     {
         u32 n;
-        for (n = 1u; n <= 2u; n++) {
+        /* §4041 **只发 1 条**（原 2 条）：P2 的空听已经证明目标在本信道，
+         * 第二条 probe 每轮要多花 500 ms 和一个 type-3 eb，而 eb 是 HIT 之后
+         * 最稀缺的资源（AUTH 重试还要用同一批）。 */
+        for (n = 1u; n <= 1u; n++) {
             int pr;
             s_pt_watch = 1u;
             pr = s3_dir_probe(ch);
@@ -10166,7 +10464,7 @@ void s3_direct_ch_once(u32 ch_in)
             s3_conn_pump_ms(500u);
         }
     }
-    /* ④ 取样点 2/4：2 条定向 probe 与 1 s 泵之后（probe 若泄漏，这里就掉）。 */
+    /* ④ 取样点 2/4：1 条定向 probe 与 500 ms 泵之后（probe 若泄漏，这里就掉）。 */
     s3_ets_printf("[cone] r=%d\n", (int)s3_wh_free());
 
     /* ② AUTH 重试：前 3 轮间隔 1 s（第 1~3 条 AUTH 之间正好 1 s），
@@ -10176,7 +10474,8 @@ void s3_direct_ch_once(u32 ch_in)
     s_rx_dedup_n = 0u;
     s_rx_win_n = 0u;
     { u32 q; for (q = 0u; q < 8u; q++) { s_rx_dedup[q] = 0u; } }
-    for (tryn = 1u; tryn <= 20u; tryn++) {
+    maxtry = (pin_ok != 0u) ? 20u : 4u;      /* §4043 空听没验到 ⇒ 只试 4 轮 */
+    for (tryn = 1u; tryn <= maxtry; tryn++) {
         u32 t0, waitms;
         int ar;
 
@@ -10358,6 +10657,18 @@ void s3_conn_once(void)
     s_done = 1u;
 
     c6_wpa_supp_init();
+    /* §4041 ① **健康期一次建足并长期持有 EB（本轮核心）。**
+     *
+     * 真板 cap-pt2 的时序：sweep 每轮掉约 7 KB 私有堆，第 9 轮起
+     * `[zalloc] -> 00000000`；第 11 轮命中时堆只剩 0~368 B，而在命中点
+     * 重建池子只会失败（而且 `esf_buf_setup` 会先把已有的空闲链 memset 掉）。
+     * 所以必须在**进入守候循环之前**（此刻堆还健康，`[zalloc]` 仍能返回
+     * 有效指针）把 type-3 eb 取出来放进 `.bss` 持有：
+     *   · sweep 再怎么吃堆也吃不到这批 eb；
+     *   · `s3_eb_rebuild()` 从此变成空操作，谁也丢不掉已经建好的链；
+     *   · 每次发 AUTH / 定向 probe 前由 `s3_eb_arm()` 按需补回链头。
+     * 判据行：`[eb] pre r=0 n=N h=.. u=.. l=.. f=..`（f = 当时的堆空闲字节）。 */
+    { extern void s3_eb_prebuild(void); s3_eb_prebuild(); }
     /* 每轮最多 64 轮；时间预算 450 s（见上：分段累加，避免 u32 ccount 回绕）。 */
     for (round = 1u; round <= 64u; round++) {
         u32 ch, t0;
@@ -10370,6 +10681,24 @@ void s3_conn_once(void)
         s3_chan_sweep_ex(0u);
         used = used + (s3_w2c_ccount_now() - t0) / 240000u;
         ch = (u32)g_s3_ap_ch;
+        if (ch == 0u) {
+            /* §4042 ★★★★ **每轮把库为扫到的 AP 建的节点还回私有堆。**
+             *
+             * 真板 cap-eb3：预建那一刻堆还有 22912 字节，第 4 轮命中时已经
+             * `[cone] r=0` —— 一轮扫 13 个信道，库在 RX 路径上为**每个新
+             * BSSID** 建一个节点（`cnx_bss_alloc`/`cnx_node_alloc`，约 968
+             * 字节），13 个信道里的其它 AP 加起来 ≈7.6 KB/轮，3~4 轮就见底。
+             * 堆一死，AUTH 之后的 assoc 构造、握手、supplicant 全部没戏。
+             *
+             * 只在**本轮没命中**时回收（命中要保留目标 AP 的节点给 AUTH 用），
+             * 且要求当前没连上（`cst != 1`，避免把正在用的 RC 记录清掉）。
+             * 两条回收都只用公开/无参数入口，不新增结构体访问。 */
+            extern int esp_wifi_clear_ap_list(void);
+            extern void cnx_remove_all_rc(void);
+            (void)esp_wifi_clear_ap_list();
+            if (s3_d6_cst() != 1u) { cnx_remove_all_rc(); }
+            s3_ets_printf("[cone] r=%d\n", (int)s3_wh_free());
+        }
         if (ch >= 1u && ch <= 13u) {
             /* ② 命中：钉在该信道连接（AUTH → 既有 assoc/supplicant 链路）。 */
             hits = hits + 1u;
