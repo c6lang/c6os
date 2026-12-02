@@ -2870,6 +2870,23 @@ int s3_pp_timer_enqueue(u32 msg)
 /* §2486 ★★★★★ 定时器层的可信计数（.bss，不受 RTC/g_s3_diag 复用影响）
  * 背景：本会话已四次被"共享 g_s3_diag 槽位 / RTC 垃圾值"误导，
  * 因此凡是关键判据一律用独立 .bss 变量。 */
+/* §4454 ★★★★★ **定时器信箱必须与 MAC 事件计数彻底解耦（守候 5 轮停摆的根因）。**
+ *
+ * `s3_pp_timer_enqueue()` 往 `g_s3_diag[24]` 写的是**库的定时器对象指针**，
+ * 而 `s3_wifi_isr_poll()` 一直对同一个槽做 `+1` 计数（§1889 的单槽信箱
+ * 与 §4025 的事件计数共用了这个槽）。后果有三档：
+ *   · +1/+2/+3 ⇒ 非 4 字节对齐 ⇒ §4025 的闸门把库的定时器**丢掉**；
+ *   · +4/+8/…（两次泵之间恰好 4k 次 MAC 事件）⇒ 仍落在 DRAM、仍 4 字节
+ *     对齐 ⇒ 变成一个**假指针**，一路递进 `ieee80211_timer_do_process()`，
+ *     库拿它当定时器对象写 ⇒ 定时器链表被写坏；
+ *   · 信箱被计数占着时，库的 enqueue 直接返回 0（定时器丢失）。
+ * 链表坏掉后的表现正是真板 10/10 抓包里的"守候到 ~40 s（约 5 轮、约 104
+ * 次信道驻留）后整个库 ISR 停摆"：遍历一条成环的定时器链表，永不返回，
+ * 而 '.' 心跳照出（每次回调都 post 一个没人等的事件）。同一原因也能解释
+ * 偶发的 `wDev_IndicateFrame → memcpy` TRAP（坏回调给出坏 esf）。
+ * 修法就是**事件计数搬到独立 .bss**，信箱槽只允许库自己写。 */
+__attribute__((section(".bss")))
+volatile u32 g_s3_macev_n = 0u;     /* MAC 事件累计次数（§4454 独立槽） */
 volatile u32 g_s3_timer_n = 0u;     /* ieee80211_timer_do_process 调用次数 */
 volatile u32 g_s3_ets_disp = 0u;    /* s3_ets_timer_dispatch 调用次数 */
 volatile u32 g_s3_ets_fire = 0u;    /* ets 定时器真正到期的次数 */
@@ -2957,6 +2974,13 @@ void s3_pp_timer_drain(void)
     u32 m = g_s3_diag[24];
     if (m != 0u) {
         g_s3_diag[24] = 0u;
+        /* §4454 第二道闸门（第一道在 `s3_d6_timer_drain()`）：库的定时器
+         * 对象指针只可能落在 DRAM 且 4 字节对齐。不是就丢弃并计数——宁可
+         * 丢一个定时器，也不能让库拿假指针去写自己的链表。 */
+        if (m < 0x3f000000u || m >= 0x40000000u || (m & 3u) != 0u) {
+            g_s3_diag[32] = g_s3_diag[32] + 1u;   /* §4454 丢弃次数 */
+            return;
+        }
         g_s3_diag[25] = g_s3_diag[25] + 1u;
         g_s3_timer_n = g_s3_timer_n + 1u;
         ieee80211_timer_do_process((void *)m);
@@ -6800,7 +6824,13 @@ void s3_wifi_isr_poll(void)
 
         if (ev != 0u) {
             g_s3_diag[25] = ev;                       /* 最近一次 MAC 事件 */
-            g_s3_diag[24] = g_s3_diag[24] + 1u;       /* MAC 事件次数 */
+            /* §4454 ★ **绝不能写 `g_s3_diag[24]`**：那是库的定时器信箱
+             * （`s3_pp_timer_enqueue()` 往里写对象指针）。在这里 +1 会把
+             * 指针整体偏移若干个字节：非对齐的被丢弃（定时器丢失），偏移
+             * 4k 字节的仍是"合法"DRAM 指针、被原样递进库，把定时器链表写坏。
+             * 事件计数改走独立 .bss。 */
+            { extern volatile u32 g_s3_macev_n;
+              g_s3_macev_n = g_s3_macev_n + 1u; }
             if ((ev & 0x00008000u) != 0u) {
                 extern void wdev_process_beacon_filter(void);
                 *mclr = 0x00008000u;
@@ -10710,6 +10740,28 @@ static void s3_pin_chan(u32 ch)
 /* §4041 前向声明：sweep 里改用带 §4025 防护的定时器泵（定义见 AUTH 段）。 */
 static void s3_d6_timer_drain(void);
 
+/* §4455 ★★★★★ **P0 根因：ccount 每毫秒只走 8 万拍，不是 24 万拍。**
+ *
+ * 症状"守候窗口从 120 s 缩到 ~40 s"= 一次 120 s 抓包只覆盖 5 轮 `[cs]`。
+ * 真板带时间戳实测（/tmp/ts1.txt，逐行打主机 wall clock）：
+ *   · pass0 驻留：12 个信道 10.81 s ⇒ 0.90 s/信道（代码想给的是 300 ms）；
+ *   · pass1 驻留：12 个信道  7.20 s ⇒ 0.60 s/信道（代码想给的是 200 ms）；
+ *   · 温机 2000 ms 预算 → 实际 5.94 s；
+ *   · 轮间泵 1500 ms 预算 → 实际 4.41 s；
+ *   四条独立测量比值都是 **2.94~3.00**。
+ * ccount 是 CPU 时钟：2 级 bootloader 默认把 CPU 起在 **80 MHz**，而全文件
+ * 一直按 240 MHz 换算（`240000u * ms`）⇒ 所有超时都拉长 3 倍，120 s 抓包
+ * 只等到 40 s 的逻辑时间。**顺便**：`irq.c` 的 tick 周期用
+ * `S3_XTAL_HZ(40 MHz)/100` ⇒ 真板 tick 实际跑 200 Hz（2 倍快），也是同一个
+ * 根因的另一个方向，但那条不改（改 tick 频率会动调度器时序，风险不划算）。
+ *
+ * 这里只把**守候链路**（sweep 驻留 / 轮间泵 / 守候预算）改成真值 80000，
+ * AUTH/assoc 现有链路的既有配时一律不动（它们在 3 倍慢的配时下已验证可用，
+ * 不在本轮变量里）。
+ * 判据：120 s 抓包里 `[cs] ch=` 从 5 轮量级升到 15 轮量级，
+ *       且 `[bt] begin ch=0` 不变（动态锁未被破坏）。 */
+#define S3_CC_PER_MS 80000u
+
 __attribute__((section(".flash.text"), noinline))
 static void s3_chan_sweep_ex(u32 probes)
 {
@@ -10766,22 +10818,50 @@ static void s3_chan_sweep_ex(u32 probes)
             ptx = ptx + 1u;
             if (pass == 0u) { s3_ets_printf(s3_prt, ch, 1u, pr0); }
         }
+        {
+        u32 tlast = t0;
+        u32 it = 0u;
         for (;;) {
             u32 t = s3_w2c_ccount_now();
-            if ((t - t0) >= (240000u * (pass == 0u ? 300u : 200u))) { break; }
+            if ((t - t0) >= (S3_CC_PER_MS * (pass == 0u ? 300u : 200u))) { break; }
+            /* §4451 ★★★★ **时间基准停摆保险。**
+             *
+             * 本循环的唯一出口是 `ccount` 走到 300/200 ms。真板 capS1/capS3
+             * 的卡死现场（JTAG 停在 `s3_chan_sweep_ex` → `s3_w2c_ccount_now`）
+             * 说明这条"靠时间自己走完"的出口在真板上不是无条件成立的：
+             * 一旦 ccount 在某个时刻不再推进（或者推进得极慢），这个信道
+             * 就永远不会退出 ⇒ 一整轮守候被一个信道吃掉，120 s 抓包只剩
+             * 4~5 轮 `[cs]`。这里补两条**不依赖时间**的保险：
+             *   · ccount 连续两次读到同一个值 ⇒ 每 256 次轮询手动泵一遍
+             *     RX（否则 `(t - tp) >= 2ms` 也永不成立，RX 跟着停）；
+             *   · 同一信道最多 2000 万次轮询 ⇒ 一定退出，扫频继续往下走。
+             * ccount 正常时（真板 300 ms ≈ 3.6M 次轮询）两条都不触发，
+             * 行为与原来完全一致；20M 的闸门留了 5 倍余量。
+             * 计数器必须放在循环**外**（放里面每轮清零就形同虚设）。 */
+            it = it + 1u;
+            if (t == tlast) {
+                if ((it & 0xFFu) == 0u) {
+                    s3_wifi_isr_poll();
+                    s3_wifi_isr_dispatch();
+                }
+            } else {
+                tlast = t;
+            }
+            if (it > 20000000u) { break; }
             /* 驻留中段再补一条：广播 probe 没有重传机制，两条降低丢帧概率。 */
             if (probes != 0u && g_s3_ap_ch == 0u && pn == 1u
-                && (t - t0) >= (240000u * 120u)) {
+                && (t - t0) >= (S3_CC_PER_MS * 120u)) {
                 int pr1 = s3_dir_probe(ch);
                 pn = 2u;
                 ptx = ptx + 1u;
                 if (pass == 0u) { s3_ets_printf(s3_prt, ch, 2u, pr1); }
             }
-            if ((t - tp) >= (240000u * 2u)) {              /* 每 2ms 泵一次 */
+            if ((t - tp) >= (S3_CC_PER_MS * 2u)) {         /* 每 2ms 泵一次 */
                 tp = t;
                 s3_wifi_isr_poll();
                 s3_wifi_isr_dispatch();
             }
+        }
         }
         /* §4041 **换掉未校验的定时器泵。** `s3_pp_timer_drain()` 把
          * `g_s3_diag[24]` 原样递进库，而这个槽与 `s3_wifi_isr_poll()` 里的
@@ -11511,13 +11591,11 @@ static int s3_d6_auth_once(u32 mode)
     return ar;
 }
 
-/* §4025 定时器信箱 `g_s3_diag[24]` 与 MAC 事件计数**共用同一槽**
- * （见 `s3_wifi_isr_poll()` 的 `g_s3_diag[24] = g_s3_diag[24] + 1u`）。
- * 重试循环里每 2 ms 泵一次 `s3_wifi_isr_poll()`，一次 MAC 事件就可能把
- * 1..N 的计数留在信箱里；若原样交给库，`ieee80211_timer_do_process(1)`
- * 会在 0x42020abc 的 `l8ui a9, a2, 0` 触发 LoadProhibited（vaddr=1，
- * 真板 Step B 迭代 1 现场）。这里只放行 DRAM 内的 4 字节对齐指针，
- * 计数/被 +1 偏移过的指针一律丢弃，绝不递进库。 */
+/* §4025 / §4454 定时器信箱 `g_s3_diag[24]` **只允许库自己写**（上面的
+ * `g_s3_macev_n` 已经把 MAC 事件计数挪走）。重试循环里每 2 ms 泵一次
+ * `s3_wifi_isr_poll()`，这里仍然保留 §4025 的落点闸门：只放行 DRAM 内
+ * 4 字节对齐的指针，绝不把计数/垃圾递进 `ieee80211_timer_do_process()`
+ * （真板 Step B 现场：`l8ui a9, a2, 0` 读 vaddr=1 触发 LoadProhibited）。 */
 __attribute__((section(".flash.text"), noinline))
 static void s3_d6_timer_drain(void)
 {
@@ -12054,6 +12132,25 @@ static const char s3_conn_donef[] =
 __attribute__((section(".flash.rodata"), used))
 static const char s3_conn_givef[] =
     "[conn] giveup rounds=%u hits=%u ms=%u\n";
+/* §4450 ★★★★★ P0「守候窗口扩窗」的判据行。
+ *
+ * 原始症状（真板 capS1..S10，`tools/cap.py -t 120`）：单次 120 s 抓包只覆盖
+ * 4~5 轮 `[cs]`（130 行）。**根因最终定位在时间基准（§4455，ccount 实为
+ * 80 MHz 而全文件按 240 MHz 换算 ⇒ 所有超时拉长 3 倍）**，不是库状态机
+ * 卡死：带主机时间戳的复测（/tmp/ts1.txt）显示驻留/泵/预算四条测量一律
+ * 慢 2.94~3.00 倍，120 s 抓包只等到 40 s 的逻辑时间。
+ *   `[wu] s=0/1 ap=.. cst=.. ms=..` 不发帧 warm-up 的起点/终点；
+ *   `[wk] r=.. s=.. ms=..` 每轮阶段码：1 进轮 / 2 回收完节点 / 3 sweep 完 /
+ *     4 清库状态完 / 5 轮间泵完（正常出口）。卡在哪一档就从下一档查起。
+ *
+ * 判据（§4455 落地后实测 /tmp/ts2.txt、/tmp/capF1.txt）：
+ *   120~130 s 单次抓包 `[cs] ch=` = 404 行 / 15 轮（原 130 行 / 5 轮），
+ *   420 s 连续守候 = 51 轮、0 TRAP、扫到最后一秒仍在出 `[cs]`，
+ *   且 `[bt] begin ch=0` 仍成立（动态锁未被破坏）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_wuf[] = "[wu] s=%u ap=%u cst=%u ms=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_wkf[] = "[wk] r=%u s=%u ms=%u\n";
 /* §4120 TX 完成采样：n / 状态位 / 4 个队列 PMD 原字 / PMD[15:12]（0=ACK ok,
  * 5=AckTimeout）。 */
 __attribute__((section(".flash.rodata"), used))
@@ -12124,10 +12221,16 @@ static void s3_conn_pump_ms(u32 ms)
     u32 t0 = s3_w2c_ccount_now();
     u32 tp = t0;
     u32 tl = t0;
+    /* §4451 同款保险：时间基准停摆时本函数也会永远不返回（守候循环里的
+     * 两个泵都靠它），所以给一个**只按轮询次数**计的硬上限。正常情况
+     * （300 ms ≈ 3.6M 轮）永远碰不到：`60000 * ms` 留了 ~16 倍余量。 */
+    u32 it = 0u;
 
-    while ((s3_w2c_ccount_now() - t0) < (240000u * ms)) {
+    while ((s3_w2c_ccount_now() - t0) < (S3_CC_PER_MS * ms)) {
         u32 t = s3_w2c_ccount_now();
-        if ((t - tp) >= (240000u * 2u)) {
+        it = it + 1u;
+        if (it > (60000u * ms)) { break; }
+        if ((t - tp) >= (S3_CC_PER_MS * 2u)) {
             tp = t;
             s3_wifi_isr_poll();
             s3_wifi_isr_dispatch();
@@ -12140,7 +12243,7 @@ static void s3_conn_pump_ms(u32 ms)
              * 所以这里只读 PMD + 按 W1C 清状态位。 */
             s3_pm_sample();
         }
-        if ((t - tl) >= (240000u * 500u)) {
+        if ((t - tl) >= (S3_CC_PER_MS * 500u)) {
             tl = t;
             s3_d6_timer_drain();
         }
@@ -12316,14 +12419,44 @@ void s3_conn_once(void)
         return;
 #endif
     }
+    /* §4450 ★★★★★ P0「守候窗口扩窗」：**进入守候扫描前先做一次不发帧 warm-up。**
+     *
+     * 症状（真板 10/10 抓包 /tmp/capS1..S10）：`tools/cap.py -t 120` 实际只
+     * 覆盖 4~5 轮（≈32~40 s）的 `[cs]` 行，之后 80 s 只剩调度器的 '.' 心跳。
+     * 根因已在本轮定位到**定时器信箱被 MAC 事件计数污染**（见 §4454：
+     * `s3_pp_timer_enqueue()` 写的是库的定时器对象指针，而 `s3_wifi_isr_poll()`
+     * 对同一槽做 `+1`，偏移 4k 字节的假指针被递进库 ⇒ 定时器链表成环 ⇒
+     * 库 ISR 永不返回）。§4454 才是真正的修法；本 warm-up 保持"不发帧"语义，
+     * 只做**纯延时**、不碰库：
+     *   · 第一版（/tmp/capP1）用 `s3_conn_pump_ms(6000)` 泵库，
+     *     2 s 内就吃到一次 `TRAP pc=4037d943`（memcpy，src=0x40000000）——
+     *     正是 §3416 记录过的 `wDev_IndicateFrame` 负长度拷贝，在污染态下
+     *     泵库等于主动踩雷，所以这里改成**纯延时**；
+     *   · 不换信道、不发 probe、不发 AUTH（`g_s3_ap_ch` 仍为 0，
+     *     `[bt] begin ch=0` 的动态锁语义不变）。
+     * 判据：`[wu] s=0/1` 成对；`[cs] ch=` 从 5 轮量级升到 12~16 轮量级。 */
+    s3_ets_printf(s3_wuf, 0u, (u32)g_s3_ap_ch, s3_d6_cst(), used);
+    {
+        u32 w0 = s3_w2c_ccount_now();
+        u32 wi = 0u;
+        while ((s3_w2c_ccount_now() - w0) < (S3_CC_PER_MS * 2000u)) {
+            wi = wi + 1u;
+            if (wi > 30000000u) { break; }      /* §4451 同款：时间基准停摆兜底 */
+        }
+    }
+    used = 2000u;                       /* 暖机时间同样计入 450 s 预算 */
+    s3_ets_printf(s3_wuf, 1u, (u32)g_s3_ap_ch, s3_d6_cst(), used);
     /* 每轮最多 64 轮；时间预算 450 s（见上：分段累加，避免 u32 ccount 回绕）。 */
     for (round = 1u; round <= 64u; round++) {
         u32 ch, t0;
         if (used >= 450000u) { break; }
+        /* §4450 阶段码：卡死点定位用（1 进轮）。 */
+        s3_ets_printf(s3_wkf, round, 1u, used);
         /* §4051 ★ 扫描前先把上一轮库为各 AP 建的 968B 节点还回私有堆。
          * 这是 P1 的核心：HIT 时私有堆必须还有 ≥512B 给 assoc req（104B）
          * 和后续握手用。放在扫描**之前**，不碰本轮命中要用的节点。 */
         (void)s3_node_reap();
+        s3_ets_printf(s3_wkf, round, 2u, used);
         /* ① 13 信道 ×2 遍扫描（命中即提前结束第二遍），命中结果在 g_s3_ap_ch。
          * **probes=0**：不发定向 probe，只靠 beacon 发现。理由见
          * `s3_chan_sweep_ex()` 头注释 —— 真板实测 26 条 probe 就把端口
@@ -12333,7 +12466,8 @@ void s3_conn_once(void)
         /* §4044 记账窗口 2 收官：第 1 轮 sweep 内 >=1KB 的分配（含调用者 ra）
          * 全部打出来，正好回答「21120 字节是谁吃的」。只在第 1 轮打。 */
         if (round == 1u) { s3_ma_dump(); }
-        used = used + (s3_w2c_ccount_now() - t0) / 240000u;
+        used = used + (s3_w2c_ccount_now() - t0) / S3_CC_PER_MS;
+        s3_ets_printf(s3_wkf, round, 3u, used);
         ch = (u32)g_s3_ap_ch;
         if (ch == 0u) {
             /* §4042 ★★★★ **每轮把库为扫到的 AP 建的节点还回私有堆。**
@@ -12346,13 +12480,24 @@ void s3_conn_once(void)
              *
              * 只在**本轮没命中**时回收（命中要保留目标 AP 的节点给 AUTH 用），
              * 且要求当前没连上（`cst != 1`，避免把正在用的 RC 记录清掉）。
-             * 两条回收都只用公开/无参数入口，不新增结构体访问。 */
+             * 两条回收都只用公开/无参数入口，不新增结构体访问。
+             *
+             * §4453 ★★★★★ **改成"只在私有堆吃紧时才清"。**
+             * 这两条是每轮唯一会改动库内部状态的操作，而 10/10 抓包的卡死
+             * 点都紧跟在它们的 `[cone]` 行之后；同期 `[cs] ... f=22432`
+             * 每轮**完全不变**、`[node] mask=0`（库一个节点都没建），说明
+             * 在当前镜像里它们根本没在救堆，反而每轮砸一次库的 bss/RC 表。
+             * 阈值 12 KB：低于它才说明真的开始吃堆（历史现场是 80 B~368 B），
+             * 那时照样回收，§4042 的保护不丢。 */
             extern int esp_wifi_clear_ap_list(void);
             extern void cnx_remove_all_rc(void);
-            (void)esp_wifi_clear_ap_list();
-            if (s3_d6_cst() != 1u) { cnx_remove_all_rc(); }
+            if ((u32)s3_wh_free() < 12288u) {
+                (void)esp_wifi_clear_ap_list();
+                if (s3_d6_cst() != 1u) { cnx_remove_all_rc(); }
+            }
             s3_ets_printf("[cone] r=%d\n", (int)s3_wh_free());
         }
+        s3_ets_printf(s3_wkf, round, 4u, used);
         if (ch >= 1u && ch <= 13u) {
             /* ② 命中：钉在该信道连接（AUTH → 既有 assoc/supplicant 链路）。 */
             hits = hits + 1u;
@@ -12371,6 +12516,7 @@ void s3_conn_once(void)
         /* ③ 轮间让出 1.5 s：泵继续跑，给库的 scan/connect 状态机与 RX 环时间。 */
         s3_conn_pump_ms(1500u);
         used = used + 1500u;
+        s3_ets_printf(s3_wkf, round, 5u, used);
     }
     s3_ets_printf(s3_conn_givef, (round > 64u) ? 64u : (round - 1u), hits, used);
 }
