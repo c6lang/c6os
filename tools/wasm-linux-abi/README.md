@@ -5,8 +5,8 @@
 `build/wasm-core/c6os.wasm` 现在导出**规范 i64 入口**：
 
 ```c
-i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4); /* -errno */
-i64 linux_exit_code(void);                                        /* 0..255 */
+i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5); /* -errno */
+i64 linux_exit_code(void);                                               /* 0..255 */
 ```
 
 宿主把它绑成 guest 的 `linux.syscall(nr:i64, a1..a6:i64) -> i64` 导入。号是
@@ -110,6 +110,8 @@ PASS: wasm-linux-abi x64lang-shaped guest
 
 ## check-linux-syscall.mjs 断言（直接驱动导出，不经过 guest）
 
+- `linux_syscall` 导出 arity 为 7（`linux_syscall.length === 7`，输出
+  `linux_syscall_arity=7`）：即 nr + a0..a5，第 6 个系统调用参数不会被丢弃；
 - `linux_syscall(0x100000000, …) == -22`（`nr` 高 32 位非 0，含负数）、
   `linux_syscall(9999, …) == -38`；
 - `write(1, ptr, n)` 的字节经 `c6_wasm_write` 精确捕获；坏内核指针 → `-14`；

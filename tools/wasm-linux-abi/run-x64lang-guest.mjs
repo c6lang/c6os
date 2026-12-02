@@ -15,7 +15,7 @@
  *   guest 线性内存 <--copy-- c6os scratch            <--linux_syscall-- c6os
  *
  * 绑定优先级：
- *   1. `kernel.exports.linux_syscall`（规范入口，i64×6：nr + a0..a4）——
+ *   1. `kernel.exports.linux_syscall`（规范入口，i64×7：nr + a0..a5）——
  *      号表/`-EINVAL`/`-ENOSYS` 全由内核负责，本驱动的闭包只做跨内存拷贝与
  *      exit sentinel，**不再维护宿主侧号白名单**；
  *   2. 旧内核只有 legacy `lx_syscall_wasm`（i64×7：nr + a0..a5）时回退到它并
@@ -446,12 +446,14 @@ async function main() {
 
 	function kernelCall(nr, ...args) {
 		state.kernelCalls += 1;
-		// 规范入口是 i64×6（nr + a0..a4）；legacy 是 i64×7（nr + a0..a5）。
+		// 规范入口是 i64×7（nr + a0..a5），legacy 也是 i64×7；桥闭包**始终**
+		// 传满 7 个 i64，缺的参数补 0n，绝不因入口不同少传（少传就会丢掉
+		// 第 6 个系统调用参数）。
 		// nr 原样保留 i64：nr 的高 32 位校验是内核的责任，宿主不截断。
 		const nrBig = BigInt.asIntN(64, BigInt(nr));
 		noteForward(Number(nrBig));
 		const a = [];
-		const want = canonicalKernel ? 5 : 6;
+		const want = 6;
 		for (let i = 0; i < want; i += 1) {
 			a.push(i < args.length ? BigInt(args[i]) : 0n);
 		}

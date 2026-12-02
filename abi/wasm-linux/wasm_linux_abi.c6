@@ -157,7 +157,10 @@ static int lx_reject_nr(u32 nr) {
     return 0;
 }
 
-i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4) {
+/* 规范入口是 **i64×7**：nr + a0..a5，与 guest 的
+ * linux.syscall(nr:i64, a1..a6:i64) 逐一对应（6 个系统调用参数一个不丢）。
+ * 第 7 个参数 a5 在转发分支原样交给 wasm_syscall()，不再硬编码 0。 */
+i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     u32 sysnr = 0;
 
     if (lx_nr_ok(nr) == 0) {
@@ -201,11 +204,12 @@ i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4) {
         return (i64)((u32)r + 1u);
     }
 
-    /* 白名单：参数与返回原样交给 legacy 分发层。指针参数仍是内核线性内存
+    /* 白名单：参数与返回原样交给 legacy 分发层（7 个 i64 原样转发，a5 不再
+     * 硬编码为 0）。指针参数仍是内核线性内存
      * 偏移，越界由 wasm_syscall() 的 range_ok 回 -EFAULT（guest 指针的高 32
      * 位校验属于宿主桥：guest 内存不是内核内存）。 */
     if (lx_forward_nr(sysnr) != 0) {
-        return wasm_syscall((i64)sysnr, a0, a1, a2, a3, a4, 0);
+        return wasm_syscall((i64)sysnr, a0, a1, a2, a3, a4, a5);
     }
 
     /* mmap/mprotect/munmap/futex/clone/execve/statx/… 以及所有未收录号。 */

@@ -6,7 +6,7 @@
  * The contract under test is the one `docs/x64lang-c6os-integration.md` M2 and
  * `docs/c6os-linux-abi.md` describe:
  *
- *   linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4) -> i64
+ *   linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) -> i64
  *   linux_exit_code() -> i64
  *
  *   - x86_64 Linux numbers, -errno returns, x64 struct layouts;
@@ -293,6 +293,20 @@ async function main() {
 	}
 
 	state.kernel = new WebAssembly.Instance(module, { env: c6env });
+
+	/* 规范入口必须是 i64×7（nr + a0..a5）：wasm 导出函数的 length 反映参数
+	 * 个数。少一个参数就意味着第 6 个系统调用参数被静默丢弃（M2 的 6 参
+	 * 版本就是这么丢掉 a5 的），所以这里先于任何 syscall 断言它。 */
+	const linuxSyscallArity = state.kernel.exports.linux_syscall.length;
+	console.log(`linux_syscall_arity=${linuxSyscallArity}`);
+	if (linuxSyscallArity !== 7) {
+		fail(
+			`linux_syscall export takes ${linuxSyscallArity} i64, ` +
+				'expected 7 (nr + a0..a5)'
+		);
+	}
+	checked += 1;
+
 	const memory = state.kernel.exports.memory;
 	if (!(memory instanceof WebAssembly.Memory)) {
 		fail('c6os.wasm exports no linear memory');
@@ -309,8 +323,8 @@ async function main() {
 			`imports=${WebAssembly.Module.imports(module).length}`
 	);
 
-	const call = (nr, a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0) => {
-		const args = [nr, a0, a1, a2, a3, a4].map((value) => BigInt(value));
+	const call = (nr, a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0) => {
+		const args = [nr, a0, a1, a2, a3, a4, a5].map((value) => BigInt(value));
 		try {
 			const ret = state.kernel.exports.linux_syscall(...args);
 			return Number(BigInt.asIntN(64, ret));

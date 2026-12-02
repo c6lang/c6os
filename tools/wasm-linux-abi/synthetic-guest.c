@@ -3,7 +3,8 @@
  * M3 第一刀的合成 guest：**x64lang 形状**的 wasm32 模块。
  *
  * 形状（x64lang lift 出来的 "cos-linux-app" 就是这样）：
- *   - 只导入一条函数：linux.syscall(nr:i64, a1..a6:i64) -> i64；
+ *   - 只导入一条函数：linux.syscall(nr:i64, a1..a6:i64) -> i64（共 7 个 i64
+ *     参数：nr + 6 个系统调用参数，一个都不少）；
  *   - 号是 x86_64 Linux 号（write=1、getpid=39、getcwd=79、
  *     clock_gettime=228、exit_group=231），返回值是 -errno；
  *   - 指针参数是 guest 自己线性内存里的 32 位偏移（x64lang 的 x64_addr()
