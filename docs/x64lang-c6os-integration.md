@@ -37,7 +37,41 @@ c6os（wasm 端口首先；同一 ABI 语义与号表覆盖 native 端口）
    sim 五个 port；**没有 rv64/arm32/arm64**。本轮先把 ABI 语义/号表统一到
    x86_64 + wasm，rv64/arm 端口作为后续独立里程碑（新建 port 是大工程）。
 
-## 现状（已核实）
+
+## 交付状态（已验证，2026-12-02）
+
+| 里程碑 | 提交 | 证据 |
+|---|---|---|
+| 规范/设计文档 | `e0ad4d0` | §6 内核缓冲口径、§4.1 native 超集策略 |
+| M1 单一号表 + 门禁 | `7e49292` | `check-tables: ok header=375 doc=89 native-cases=180 gaps=14 legacy=29`；`make -n x86` rc 0；`linux/sys.c` clang x86_64-elf rc 0；`cc probe + run` → `PROBE-OK` |
+| M3 合成 guest 端到端 | `236d638` | `PASS: wasm-linux-abi x64lang-shaped guest`；53 B stdout；`-EINVAL/-ENOSYS/-EFAULT` 边界 |
+| x64lang 变体补丁 | `503ba62` | 在干净 clone `72a8bb5` 上 `git apply` → `./build.sh` 通过；imports 恰好 `[{"module":"linux","name":"syscall"}]`；hello 27 B、exit 0；默认构建仍 10 个 env import |
+| M2 规范 i64 入口 | `cba66eb` + `0610d45` | `linux_syscall`(7×i64) + `linux_exit_code`；`check-linux-syscall.mjs` 48 checks、`linux_syscall_arity=7`；`check-probe.mjs` 两半 PASS；`check-wasm-core/load` 用 pin 工具链 PASS |
+| M4 契约 + 真产物验收 | `f2423f8`、`775c8d0` | 真 x64lang `hello-linux-abi.wasm`（5825 B，sha256 `c480fec9…93acdc`）经 c6os：`imports=linux.syscall` 一条、`stdout` 27 B 逐字节 `hello from c6 x64 frontend\n`、`exit(60)` → sentinel 0、内核 `linux_exit_code()=0` |
+
+复现（x64lang 产物需先按其仓库打 `tools/x64lang/linux-abi-variant.patch`）：
+
+```sh
+make build/wasm-core/c6os.wasm WASM_C6=/home/winger/.c6os/bin/c6.bak
+make check-wasm-linux-abi WASM_C6=/home/winger/.c6os/bin/c6.bak
+WASM_LINUX_ABI_GUEST=<x64lang>/build/hello-linux-abi.wasm \
+  node tools/wasm-linux-abi/run-x64lang-guest.mjs
+```
+
+## 尚未完成（下一轮）
+
+1. **M5 native**：`linux/sys.c` 的 14 个规范缺口（12 xattr + get_robust_list +
+   syslog）、`termios` 36 字节内核缓冲、`stat` 时间戳/uid/gid/nlink、
+   `ppoll` 非零超时、私有号 0x2c6–0x2d3 占用 x64 号空间。
+2. **wasm 规范入口的后续号**：`ioctl` 的 36 字节 termios（现转发 legacy 60）、
+   socket 族（44=sendto/45=recvfrom/46=sendmsg/47=recvmsg 的指针拷贝）、
+   `ppoll/newfstatat/readv/getdents64`。
+3. **fd 2 分流**：`c6_wasm_write` 不区分 fd，x64lang trap 诊断会混入 stdout。
+4. **真实大二进制**：`uya-agent --version`、TUI 的指令覆盖/IR 体积/号集未实测。
+5. **rv64/arm32/arm64**：端口不存在，新建 port 是独立里程碑；rv32/s3/sim 不编
+   `linux/`，本轮不承诺。
+
+## 现状（设计期侦察快照，部分已被上面的 M1/M2 交付取代）
 
 - **规范 vs 头文件冲突**：`docs/c6os-linux-abi.md` 是 x64 号 + 64-bit 字，但
   `include/c6os-linux-abi/c6os_linux_abi.h` 仍是 asm-generic 号
@@ -119,7 +153,7 @@ c6os（wasm 端口首先；同一 ABI 语义与号表覆盖 native 端口）
 - 先做：号表/结构单一来源对 native 生效；`check-tables.mjs` 覆盖 `linux/sys.c`。
 - 新建 rv64/arm32/arm64 端口是独立大工程，本轮不承诺。
 
-## M2 技术要点（已定，依据 wasm 路径侦察）
+## M2 技术要点（实施记录：最终落在 `abi/wasm-linux/wasm_linux_abi.c6`，7×i64）
 
 - **入口形态**：`c6os.wasm` 新增导出 `linux_syscall(i64 nr, i64 a1..a6) -> i64`
   （Makefile `WASM_CLANGFLAGS` 加 `-Wl,--export=linux_syscall`）。宿主把它绑成
@@ -151,7 +185,8 @@ c6os（wasm 端口首先；同一 ABI 语义与号表覆盖 native 端口）
   取证实测用 `WASM_C6=/home/winger/.c6os/bin/c6.bak`。这是环境 pin 问题，
   单独记录、不在 ABI 改动里硬编码。
 
-## 风险
+## 风险（设计期记录，均已核实）
+
 
 1. 两套实现分叉（`linux/sys.c` vs `wasm_syscall.c6`）：先统一号表/结构，再逐调用
    对齐语义，不强行共享代码。
