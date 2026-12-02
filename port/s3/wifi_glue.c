@@ -715,6 +715,26 @@ void *s3_ext_alloc(u32 n)
     }
 }
 
+/* §4045 ★★★★★ **回收 ext 堆（第 2 段 bump 堆）。**
+ *
+ * 为什么需要：§4044 取证实测第 1 轮 sweep 内 **171 次 ≥1KB 的分配共
+ * 295500 字节**全部来自 `esf_buf_alloc_dynamic`（RA=403832e1，type 7/8 =
+ * RX mgmt），n=1700/4900 = `len(1600) + 100 + desc[12]` ⇒ 库给**每一帧
+ * 收到的帧**包一个 esf_buf，而端口 RX 路径要的是"库把这一帧过一遍"，
+ * 过完没有任何人 `esf_buf_recycle`（端口自己的注释 §3300 也记过）。
+ * 每块在 64KB 私有堆上占 1760 字节 ⇒ **12 帧就吃光 21120 字节**，
+ * `auth_construct` 要的 32 字节 body 分配再也拿不到 ⇒ `[atx] r=1`。
+ *
+ * 所以把 type 7/8/9 走的 `_wifi_malloc` 槽改到 ext 堆（见 `s3_ma_w_wm`），
+ * 并在"要发帧、等回应"的那一刻把 ext 堆整体回收一次：那些 esf_buf 都是
+ * 一次性外壳，发帧前沿用旧指针的只有泄漏品。
+ * `s3_ext_alloc` 是纯 bump 分配（没有 free），所以 `off=0` 就是全回收。 */
+static void s3_ext_reset(void)
+{
+    g_ext_off = 0u;
+    g_ext_used = 0u;
+}
+
 static void *osi_malloc(u32 n)
 {
     u32 want = 0u;
@@ -3821,6 +3841,175 @@ static void *osi_wifi_zalloc(u32 n)
     }
 }
 
+/* ============================================================================
+ * §4044 ★★★★★ **大分配取证：21 KB 到底是谁吃的。**
+ *
+ * 现场（cap-eb4 真板）：`[eb] pre ... f=21120`（预建 eb 时私有堆还剩 21120
+ * 字节），第 1 轮 sweep 结束就 `[cone] r=0` —— 一轮之内少掉 21120 字节，
+ * 而 `esp_wifi_clear_ap_list()` 只回收 257~368 字节。堆一死，
+ * `auth_construct`→`ieee80211_getmgtframe`→`ic_ebuf_alloc` 恒 NULL ⇒
+ * `[atx] r=1`，AUTH 永远发不出去。
+ *
+ * 本段只取证、不改分配策略：把库经 OSI 表调进来的**大分配**（n>=1024）
+ * 前 24 条、以及 **n>=4096 的全部前 8 条**记进 .bss 环（n / 调用者 ra / 槽位
+ * tag），另记"全部分配"与"≥1KB 分配"的次数/字节和。记录本身是纯内存写，
+ * **不在库的深调用上下文里打印**（那个上下文的窗口深度不可控），
+ * 由任务上下文里的 `s3_ma_dump()` 在安全处一次性打出来。
+ * ra 用 `__builtin_return_address(0)`（xtensa windowed 下 GCC 直接读 a0 并
+ * 清掉 CALLINC 高位，已用 -S 核对），落到库的 `callx8` 调用点，可直接用
+ * `xtensa-esp32s3-elf-addr2line` 反查符号。
+ *
+ * tag：0=_malloc 1=_malloc_internal 2=_calloc_internal 3=_zalloc_internal
+ *      4=_wifi_malloc 5=_wifi_calloc 6=_wifi_zalloc；大块环里的 tag 再加
+ *      0x100（一眼区分"必录的大块"和"前 24 条"）。
+ * ========================================================================== */
+#define S3_MA_MAX 24u
+#define S3_MA_BIG 8u
+static u32 s_ma_rec[S3_MA_MAX * 3u];
+static u32 s_ma_big[S3_MA_BIG * 3u];
+static u32 s_ma_n = 0u;      /* ≥1KB 已记录条数（≤ S3_MA_MAX） */
+static u32 s_ma_bn = 0u;     /* ≥4KB 已记录条数（≤ S3_MA_BIG） */
+static u32 s_ma_c = 0u;      /* ≥1KB 次数 */
+static u32 s_ma_t = 0u;      /* ≥1KB 字节和 */
+static u32 s_ma_ac = 0u;     /* 全部分配次数 */
+static u32 s_ma_at = 0u;     /* 全部分配字节和 */
+static u32 s_ma_seq = 0u;    /* dump 序号（1=开机→守候入口，2=第 1 轮 sweep） */
+
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ma_hf[] = "[ma] s=%u c=%u t=%u C=%u T=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ma_lf[] = "[ma] n=%u ra=%08x t=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_hf_lf[] = "[hf] f=%u mx=%u pos=%u m=%08x nb=%u x=%u\n";
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_ma_arm(void)
+{
+    s_ma_n = 0u; s_ma_bn = 0u; s_ma_c = 0u; s_ma_t = 0u;
+    s_ma_ac = 0u; s_ma_at = 0u;
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_ma_add(u32 n, u32 ra, u32 tag)
+{
+    s_ma_ac = s_ma_ac + 1u;
+    s_ma_at = s_ma_at + n;
+    if (n < 1024u) { return; }
+    s_ma_c = s_ma_c + 1u;
+    s_ma_t = s_ma_t + n;
+    if (s_ma_n < S3_MA_MAX) {
+        u32 k = s_ma_n * 3u;
+        s_ma_rec[k] = n; s_ma_rec[k + 1u] = ra; s_ma_rec[k + 2u] = tag;
+        s_ma_n = s_ma_n + 1u;
+    }
+    if (n >= 4096u && s_ma_bn < S3_MA_BIG) {
+        u32 k = s_ma_bn * 3u;
+        s_ma_big[k] = n; s_ma_big[k + 1u] = ra; s_ma_big[k + 2u] = tag + 0x100u;
+        s_ma_bn = s_ma_bn + 1u;
+    }
+}
+
+/* 任务上下文里打印并清零（只打一次，避免刷屏）。同时给出私有堆走链
+ * 的终点/魔数/块数 —— 区分"真耗尽"和"链被踩断"（后者会让 s3_wh_free
+ * 提前 break、把 f 报成 0，是另一条完全不同的根因）。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_ma_dump(void)
+{
+    extern int s3_ets_printf(const char *, ...);
+    WhBlk *b = (WhBlk *)S3_WIFI_HEAP_BASE;
+    u32 end = S3_WIFI_HEAP_BASE + S3_WIFI_HEAP_SIZE;
+    u32 freeb = 0u, nb = 0u, m = 0u, mx = 0u, i;
+
+    s_ma_seq = s_ma_seq + 1u;
+    s3_ets_printf(s3_ma_hf, s_ma_seq, s_ma_c, s_ma_t, s_ma_ac, s_ma_at);
+    for (i = 0u; i < s_ma_n; i++) {
+        s3_ets_printf(s3_ma_lf, s_ma_rec[i * 3u], s_ma_rec[i * 3u + 1u],
+                      s_ma_rec[i * 3u + 2u]);
+    }
+    for (i = 0u; i < s_ma_bn; i++) {
+        s3_ets_printf(s3_ma_lf, s_ma_big[i * 3u], s_ma_big[i * 3u + 1u],
+                      s_ma_big[i * 3u + 2u]);
+    }
+    wh_ensure();
+    while ((u32)b + (u32)sizeof(WhBlk) <= end) {
+        if (b->magic != WH_MAGIC) { break; }
+        if (b->used == 0u) {
+            freeb = freeb + b->size;
+            if (b->size > mx) { mx = b->size; }
+        }
+        nb = nb + 1u;
+        if (nb > 4000u) { break; }
+        if ((u32)b + (u32)sizeof(WhBlk) + b->size > end) { break; }
+        b = (WhBlk *)((u8 *)b + sizeof(WhBlk) + b->size);
+    }
+    if ((u32)b + 4u <= end) { m = b->magic; }
+    s3_ets_printf(s3_hf_lf, freeb, mx, (u32)b - S3_WIFI_HEAP_BASE, m, nb,
+                  g_ext_off);
+    s3_ma_arm();
+}
+
+/* 库经 OSI 表进来的 7 个分配入口：先记账（ra = 库的 callx8 返回点）
+ * 再走原来的实现。全部放 `.flash.text`（IRAM 只剩 ~112 字节，一个字节都
+ * 不能加；这些包装只在库的调用点上跑，本来就身处 flash 库代码的同一侧）。 */
+#define S3_MA_RA() ((u32)(unsigned long)__builtin_return_address(0))
+
+__attribute__((section(".flash.text"), noinline))
+static void *s3_ma_w_malloc(u32 n)
+{
+    s3_ma_add(n, S3_MA_RA(), 0u);
+    return osi_malloc(n);
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void *s3_ma_w_mi(u32 n)
+{
+    s3_ma_add(n, S3_MA_RA(), 1u);
+    return osi_malloc_internal(n);
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void *s3_ma_w_ci(u32 n, u32 sz)
+{
+    u32 tot = (sz != 0u && n <= (0xFFFFFFFFu / sz)) ? (n * sz) : 0u;
+    s3_ma_add(tot, S3_MA_RA(), 2u);
+    return osi_calloc_internal(n, sz);
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void *s3_ma_w_zi(u32 n)
+{
+    s3_ma_add(n, S3_MA_RA(), 3u);
+    return osi_zalloc_internal(n);
+}
+
+/* §4045 ★★★ `_wifi_malloc`（OSI 槽 90）**只给 type 7/8/9 的 RX esf_buf 用**
+ * （`esf_buf_alloc_dynamic` 0x403832c3/0x403832d1 两条分支；type 1..4/10 走
+ * `_malloc_internal` 槽 86）。它每帧要 1700 字节且永不归还，绝不能让它吃
+ * 只有 64KB 的私有堆 —— 改走 ext 堆（第 2 段 bump 堆，§4045 的 reset 点
+ * 会整体回收）。ext 堆满了就老老实实返回 NULL（**不回退私有堆**），
+ * 这样 sweep 无论跑多少轮，私有堆的 21120 字节都留给 AUTH/assoc/WPA。 */
+__attribute__((section(".flash.text"), noinline))
+static void *s3_ma_w_wm(u32 n)
+{
+    s3_ma_add(n, S3_MA_RA(), 4u);
+    return s3_ext_alloc(n);
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void *s3_ma_w_wc(u32 n, u32 sz)
+{
+    u32 tot = (sz != 0u && n <= (0xFFFFFFFFu / sz)) ? (n * sz) : 0u;
+    s3_ma_add(tot, S3_MA_RA(), 5u);
+    return osi_wifi_calloc(n, sz);
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void *s3_ma_w_wz(u32 n)
+{
+    s3_ma_add(n, S3_MA_RA(), 6u);
+    return osi_wifi_zalloc(n);
+}
+
 #ifdef S3_NODE_BSSID
 /* §2485 ★★★★★ **给库分配出来的 24 字节对象补上 BSSID。**
  *
@@ -4379,6 +4568,30 @@ void s3_eb_prebuild(void)
     *(volatile u16 *)(void *)(d + 14u) = 0u;
     if (*(volatile u16 *)(void *)(d + 16u) < 48u) {
         *(volatile u16 *)(void *)(d + 16u) = 48u;
+    }
+    /* §4046 ★★★★★ **清空 type 5..9 的空闲链头（RX mgmt 池）。**
+     *
+     * 真板 cap-rx（构建#2，私有堆已经被 §4045 救活）在第 1 次 HIT 之后
+     * 收 probe response 时 TRAP：
+     *   pc=403881bd (esf_buf_alloc+0xa9)  vaddr=0004050f
+     *   a0=8038674e (wDev_IndicateFrame+0x4a)  a2=00000008(type8) a3=1ec(len492)
+     * 反汇编 4038813f..403881bd：`esf_buf_alloc` 对 type 8 **先从空闲链
+     * 弹 eb**（`a2 = *list; beqz → dynamic`），弹到之后无条件执行
+     *   `a10 = *(u32*)(eb+4);  *(u32*)(a10+4) = payload + desc[12]`
+     * 真板 a10 = 0x4050b ⇒ 链上那个 eb 的 +4（tx 描述符指针）是脏的
+     * （+4 只有 run-time 的 dynamic eb 才会被写成 eb+48）。
+     * 也就是说：**库里 type 5..9 的空闲链装着从未初始化的壳**。以前私有堆
+     * 一进 sweep 就耗尽 ⇒ 分配失败 ⇒ 帧被丢 ⇒ 从不碰这条链，所以没炸。
+     *
+     * 修法：开机健康期把 type 5..9 的链头置 0。`esf_buf_alloc` 于是走
+     * `beqz → esf_buf_alloc_dynamic`（`_wifi_malloc` → ext 堆，
+     * `+4/+16` 都被正确写成 eb+48/eb+96）。链头清掉只是**丢掉**库里那几个
+     * 还没人用的空闲壳（它们本来就是脏的），不会让在途 eb 重复发出。 */
+    {
+        u32 ti;
+        for (ti = 5u; ti < 10u; ti++) {
+            *(volatile u32 *)(void *)(s3_eb_desc(ti)) = 0u;
+        }
     }
     /* ③ 一次取足（链上有的直接拿，链空就从健康堆补）。
      *    type-3（帧长 ≤ 64：AUTH / probe req）+ type-2（65..256：assoc req）。
@@ -7052,6 +7265,8 @@ void s3_wifi_osi_init(void)
     u32 n = (u32)(sizeof(wifi_osi_funcs_t) / 4u);
     u32 i = 0;
 
+    /* §4044 记账窗口 1：wifi init → 守候循环入口之前的全部分配。 */
+    s3_ma_arm();
     while (i < n) { tab[i] = (void *)glue_ret0; i = i + 1u; }
     /* §447：**默认关闭**祖先窗口 spill（原先要 `S3_NO_WIN_SPILL` 才关，默认是开）。
      * 理由见 w2c.S 里 WIN_SPILL 宏的注释：`s3_win_spill` 是 IDF 官方实现，靠把
@@ -7093,18 +7308,21 @@ void s3_wifi_osi_init(void)
     OSI_SET(_version, 0x00000008u);
     OSI_SET(_magic,   0xDEADBEAFu);
 
-    /* ---- 内存 ---- */
-    OSI_SET(_malloc,          osi_malloc);
+    /* ---- 内存 ----
+     * §4044：分配入口全部换成「先记账再转发」的 flash 包装
+     * （`s3_ma_w_*`，见 §4044 段），用来抓 21 KB 的分配者。
+     * `_free`/`_realloc`/`_get_free_heap_size` 不变。 */
+    OSI_SET(_malloc,          s3_ma_w_malloc);
     OSI_SET(_free,            osi_free);
     OSI_SET(_get_free_heap_size, osi_free_heap_size);
-    OSI_SET(_malloc_internal, osi_malloc_internal);
+    OSI_SET(_malloc_internal, s3_ma_w_mi);
     OSI_SET(_realloc_internal, osi_realloc_internal);
-    OSI_SET(_calloc_internal, osi_calloc_internal);
-    OSI_SET(_zalloc_internal, osi_zalloc_internal);
-    OSI_SET(_wifi_malloc,     osi_wifi_malloc);
+    OSI_SET(_calloc_internal, s3_ma_w_ci);
+    OSI_SET(_zalloc_internal, s3_ma_w_zi);
+    OSI_SET(_wifi_malloc,     s3_ma_w_wm);
     OSI_SET(_wifi_realloc,    osi_wifi_realloc);
-    OSI_SET(_wifi_calloc,     osi_wifi_calloc);
-    OSI_SET(_wifi_zalloc,     osi_wifi_zalloc);
+    OSI_SET(_wifi_calloc,     s3_ma_w_wc);
+    OSI_SET(_wifi_zalloc,     s3_ma_w_wz);
 
     /* ---- 队列 ---- */
     OSI_SET(_wifi_create_queue, osi_wifi_create_queue);
@@ -9716,18 +9934,18 @@ static u32 s_cs_l[16];             /* §3912 端口 RX 走链的逐 AP 去重表
 
 __attribute__((section(".flash.rodata"), used))
 static const char s3_csf[] =
-    "[cs] ch=%u bcn=%u prb=%u rssi=%d lib=%u/%u\n";
+    "[cs] ch=%u bcn=%u prb=%u rssi=%d lib=%u/%u f=%d\n";
 __attribute__((section(".flash.rodata"), used))
-static const char s3_csg[] = "[cs] done n=%u tch=%u raw=%u/%u\n";
+static const char s3_csg[] = "[cs] done n=%u tch=%u raw=%u/%u f=%d\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_csh[] =
-    "[cs] HIT ch=%u m=%u b0=%08x b1=%04x rssi=%d\n";
+    "[cs] HIT ch=%u m=%u b0=%08x b1=%04x rssi=%d f=%d\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_csa[] =
-    "[csa] ch=%u rssi=%d ssid=%s b0=%08x b1=%04x n=%u\n";
+    "[csa] ch=%u rssi=%d ssid=%s b0=%08x b1=%04x n=%u f=%d\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_apf[] =
-    "[apf] ch=%u rssi=%d r0=%d ssid=%s b0=%08x b1=%04x\n";
+    "[apf] ch=%u rssi=%d r0=%d ssid=%s b0=%08x b1=%04x f=%d\n";
 
 /* §3912 目标 AP 判据常量（flash，不占 DRAM）。
  * 判据 = BSSID dc:d8:7c:5a:7a:46 **或** SSID "weforpay.com"（12 字节）。 */
@@ -9838,7 +10056,7 @@ void s3_ap_note(u32 fr, u32 ch, int rssi, int r0)
         g_s3_hit_bn = g_s3_hit_bn + 1u;      /* §4041 ② pin 后的空听判据 */
         if (g_s3_ap_ch != ach) {
             g_s3_ap_ch = ach;                /* 目标 AP 的实测信道 */
-            s3_ets_printf(s3_csh, ach, hit, b0, b1, rssi);
+            s3_ets_printf(s3_csh, ach, hit, b0, b1, rssi, (int)s3_wh_free());
         }
     }
     h = b0 ^ (b1 * 0x9E3779B1u);
@@ -9851,7 +10069,7 @@ void s3_ap_note(u32 fr, u32 ch, int rssi, int r0)
     if (apn >= 6u) { return; }
     s_cs_h[apn] = h;
     s_cs_apn = (s_cs_apn & 0xFF000000u) | (apn + 1u);
-    s3_ets_printf(s3_apf, ach, rssi, r0, sb, b0, b1);
+    s3_ets_printf(s3_apf, ach, rssi, r0, sb, b0, b1, (int)s3_wh_free());
 }
 
 /* §3910 ★★★★★ **原始 RX 计数（绕开库的 rx policy）。**
@@ -9932,7 +10150,7 @@ static void s3_cs_frame(u32 b, u32 off, u32 len)
         extern int phy_get_rssi(void);
         g_s3_hit_bn = g_s3_hit_bn + 1u;              /* §4041 ② 空听判据 */
         g_s3_ap_ch = ach;                            /* 目标 AP 的实测信道 */
-        s3_ets_printf(s3_csh, ach, m, b0, b1, phy_get_rssi());
+        s3_ets_printf(s3_csh, ach, m, b0, b1, phy_get_rssi(), (int)s3_wh_free());
     }
     /* §3912 **完整 AP 列表（bcn/prb 明细的逐 AP 版本）。**
      * 与 `[apf]` 的区别：这里只看"端口 RX 走链有没有收到"，不看库有没有
@@ -9952,7 +10170,7 @@ static void s3_cs_frame(u32 b, u32 off, u32 len)
     {
         extern int s3_ets_printf(const char *, ...);
         extern int phy_get_rssi(void);
-        s3_ets_printf(s3_csa, ach, phy_get_rssi(), sb, b0, b1, cnt);
+        s3_ets_printf(s3_csa, ach, phy_get_rssi(), sb, b0, b1, cnt, (int)s3_wh_free());
     }
 }
 
@@ -10167,11 +10385,12 @@ static void s3_chan_sweep_ex(u32 probes)
          * 与本文件 AUTH 段、轮间泵用的是同一个已验证实现。 */
         s3_d6_timer_drain();
         s3_ets_printf(s3_csf, ch, s_cs_h[6] - r0, s_cs_h[7] - q0,
-                      phy_get_rssi(), g_s3_mgm[1] - b0, g_s3_mgm[2] - p0);
+                      phy_get_rssi(), g_s3_mgm[1] - b0, g_s3_mgm[2] - p0,
+                      (int)s3_wh_free());
         }
     }
     s3_ets_printf(s3_csg, s_cs_apn & 0x00FFFFFFu, g_s3_ap_ch,
-                  s_cs_h[6], s_cs_h[7]);
+                  s_cs_h[6], s_cs_h[7], (int)s3_wh_free());
     s3_ets_printf(s3_prs, ptx, g_s3_ap_ch);
     s3_probe_eb_recycle();               /* 把最后一条 probe 的 eb 还回去 */
     s_cs_apn = s_cs_apn & 0x00FFFFFFu;   /* 关窗口 */
@@ -10309,6 +10528,14 @@ static int s3_d6_auth_once(void)
      * `auth_construct` → `getmgtframe` → `ic_ebuf_alloc(0,3,32)` 只从链头
      * 取 eb；链空时才去 `osi_malloc`。HIT 那一刻私有堆已经是 0~368 B，
      * 所以必须由端口在健康期取出的保留 eb 顶上（链非空时本调用是空操作）。 */
+    /* §4045 ★ 发 AUTH 前把 ext 堆整体回收：sweep 期间库给每一帧包的
+     * 1700 字节 esf_buf（`_wifi_malloc`，见 `s3_ma_w_wm`）全落在 ext 堆，
+     * 而且没人回收。这里 `off=0` 一次腾出 20000 字节，让
+     *   · AUTH 自己的 type-3 eb（`_malloc_internal` → 私有堆，21120 字节
+     *     从未被动过 ⇒ 那 32 字节 body 这次一定拿得到）和
+     *   · **AUTH 应答帧**的 esf_buf（type 7 → `_wifi_malloc` → ext 堆）
+     * 都有地方落。 */
+    s3_ext_reset();
     { extern void s3_eb_arm(void); s3_eb_arm(); }
     ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
     if (ar != 0) {
@@ -10459,6 +10686,10 @@ void s3_direct_ch_once(u32 ch_in)
         for (n = 1u; n <= 1u; n++) {
             int pr;
             s_pt_watch = 1u;
+            /* §4045 ★ 定向 probe 与 AUTH 同理：先回收 ext 堆，让 AP 回给
+             * 我们的 probe response 有 esf_buf 可落（否则 type 7 的
+             * `_wifi_malloc` 只能返回 NULL，帧被丢在 RX 里）。 */
+            s3_ext_reset();
             pr = s3_dir_probe(ch);
             s3_ets_printf(s3_pt_txf, n, (u32)pr);
             s3_conn_pump_ms(500u);
@@ -10657,6 +10888,9 @@ void s3_conn_once(void)
     s_done = 1u;
 
     c6_wpa_supp_init();
+    /* §4044 记账窗口 1 收官：把「wifi init → 这里」的大分配全部打出来，
+     * 然后重新起一个窗口专门抓第 1 轮 sweep 的分配。 */
+    s3_ma_dump();
     /* §4041 ① **健康期一次建足并长期持有 EB（本轮核心）。**
      *
      * 真板 cap-pt2 的时序：sweep 每轮掉约 7 KB 私有堆，第 9 轮起
@@ -10679,6 +10913,9 @@ void s3_conn_once(void)
          * 私有 WiFi 堆打到只剩 257 字节，AUTH 构造全部失败。 */
         t0 = s3_w2c_ccount_now();
         s3_chan_sweep_ex(0u);
+        /* §4044 记账窗口 2 收官：第 1 轮 sweep 内 >=1KB 的分配（含调用者 ra）
+         * 全部打出来，正好回答「21120 字节是谁吃的」。只在第 1 轮打。 */
+        if (round == 1u) { s3_ma_dump(); }
         used = used + (s3_w2c_ccount_now() - t0) / 240000u;
         ch = (u32)g_s3_ap_ch;
         if (ch == 0u) {
