@@ -10546,10 +10546,40 @@ static void s3_tx_gain_apply(u32 ch, u32 tag)
 #endif /* S3_NO_TP_APPLY */
 }
 
+#ifdef S3_P0_CH6
+/* §4380 ★★★★★ **P0/P1 判据行 `[fq]`：信道标号 ↔ 频率 ↔ 库状态。**
+ *
+ * 背景（本轮决定性对照）：同一块板、同一时刻，IDF 参考固件在
+ * **ch6/40U、-54 dBm** 连上 `dc:d8:7c:5a:7a:46`（`connected ... channel 6,
+ * 40U, bssid = dc:d8:7c:5a:7a:46 / rssi: -54 / got ip 192.168.68.120`），
+ * 而端口 sweep 到 `[cs] ch=6 bcn=0`（ch6 一个信标都收不到）、却一直
+ * `[cs] HIT ch=11`。若"ch6"这个标号**没有真的调到 2437 MHz**，就能一次
+ * 解释"任何 AP 都不 ACK + 174 条 probe response 无一 DA=我们"。
+ *
+ * 字段：
+ *   in = 调用方传入的频率（ch6 必须是 **2437**）
+ *   ch = 端口按 `(freq-2407)/5` 反算出的标号（ch6 必须是 **6**）
+ *   i2 = 调谐**前**>**后** 的 `phy_param[0x1F2]`（库的"当前信道"）
+ *   c  = 调谐前>后的 `0x6001C130`（`chip_v7_set_chan` 换信道时 |=0x1000）
+ *   tp = 调谐后 `phy_param[0x16F..0x171]`（逐信道 TX 功率索引）
+ * 判据：若 `in=2437 ch=6` 而紧随其后的 `[pin] ch=6 bcn=0`，则
+ * "标号正确、射频没到 2437" ⇒ 故障在 PLL/模拟侧，不在映射公式。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_fqf[] =
+    "[fq] in=%u ch=%u i2=%02x>%02x c=%08x>%08x tp=%02x%02x%02x\n";
+#endif /* S3_P0_CH6 */
+
 __attribute__((section(".flash.text"), noinline))
 static void s3_chan_set(u32 freq)
 {
     u32 ch = 0u;
+#ifdef S3_P0_CH6
+    static u32 s_fq_n;
+    u32 fq_i2, fq_c;
+    { extern unsigned char phy_param[];
+      fq_i2 = (u32)phy_param[0x1F2u];
+      fq_c = *(volatile u32 *)(void *)0x6001C130u; }
+#endif
     if (freq >= 2407u && freq <= 2472u) {
         /* §4340 注意：调用方一律传 `2407 + 5*ch`（频道号从 1 起算），
          * 所以这里**不能**再 +1 —— 原来的 `+1u` 让 TX 增益/目标功率表
@@ -10619,6 +10649,18 @@ static void s3_chan_set(u32 freq)
 #else
     extern void phy_set_freq(unsigned int freq, int offset);
     phy_set_freq(freq, 0);
+#endif
+#ifdef S3_P0_CH6
+    {
+        extern unsigned char phy_param[];
+        if (s_fq_n < 60u) {
+            s_fq_n = s_fq_n + 1u;
+            s3_ets_printf(s3_fqf, freq, ch, fq_i2, (u32)phy_param[0x1F2u],
+                          fq_c, *(volatile u32 *)(void *)0x6001C130u,
+                          (u32)phy_param[0x16Fu], (u32)phy_param[0x170u],
+                          (u32)phy_param[0x171u]);
+        }
+    }
 #endif
     /* §4110 换完信道立刻把该信道的 TX 增益/目标功率应用下去。 */
     s3_tx_gain_apply(ch, 0u);
@@ -10781,6 +10823,61 @@ static const char s3_d6_pf[] = "[d6] p=%u auth=%u cst=%u\n";
  * 打一行回 sweep（不发 probe/AUTH）。 */
 __attribute__((section(".flash.rodata"), used))
 static const char s3_pinf[] = "[pin] ch=%u b=0\n";
+
+#ifdef S3_P0_CH6
+/* §4380 ★★★★★ **P0 主判据行 `[pin] ch=.. bcn=.. prb=..`。**
+ *
+ * 钉住信道后先**静听 2 s**（≈20 个 beacon 周期）再发任何帧，统计端口
+ * 自己 RX 走链上的原始 beacon / probe-resp 数（与库的 rx policy 无关）：
+ *   · bcn 多 ⇒ "ch6"标号确实调到 2437，目标 AP 就在那儿 ⇒ 继续发 AUTH；
+ *   · bcn=0 ⇒ 这个标号没真的落在 2437（进 P1 看 `[fq]` 的 in/ch 与
+ *     `[pl]` 的逐标号映射）。
+ * `lib=` 是库分发路径（`g_s3_mgm[1]`）的同窗口增量，仅作交叉验证。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_p0f[] = "[pin] ch=%u bcn=%u prb=%u rssi=%d lib=%u\n";
+/* §4380 P1：逐标号长驻留实测（见 `s3_direct_ch_once()` 末尾）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_plf[] = "[pl] ch=%u bcn=%u prb=%u hit=%u rssi=%d\n";
+/* §4382 P0 守候窗口的逐轮状态：`it`=第几轮、`cst`=库连接状态（1=连上）、
+ * `auth`=AUTH response 计数、`w2`=supplicant 状态（>=4 表示 Msg4 已发）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_p0itf[] = "[p0] it=%u cst=%u auth=%u w2=%u\n";
+#endif /* S3_P0_CH6 */
+
+#ifdef S3_P2_MMIO
+/* §4382 ★★★★★ **P2：补两处 IDF 活跃态有、端口没有的 MMIO 位。**
+ *
+ * 同刻 JTAG 实测（§4381）：
+ *   `0x6002600C`：IDF `0x10000006` vs 端口 `0x10000002` ⇒ **bit2（0x4）缺**
+ *   `0x60006040`：IDF `0x20000020` vs 端口 `0x20000000` ⇒ **bit5（0x20）缺**
+ * 反汇编定位（`build/wifi/libphy_win.a`）：
+ *   · `phy_wifi_enable_set(en)` 只读改写 `0x6002600C` 的 **bit1**（BB 使能），
+ *     所以 bit2 是**另一条**初始化路径置的，端口这条路上没人置；
+ *   · `0x60006040` 的写者集中在 TX 功率检测/校准族
+ *     （`txiq_get_mis_pwr`：读改写 [27:0]、保留 [31:28]；
+ *      `stop_tx_tone` 用掩码 `0xfffbffff` 清的是 bit18 —— 不是 bit5；
+ *      `start_tx_tone` 只看 bit29）。⇒ bit5 属于常驻配置，不是 tone 开关。
+ * 处理：按 IDF 值只 OR 上这两个位（不碰其它位），并在**每次发 AUTH 前**
+ * 重新补一次（万一库在校准里把它清掉，这里能立刻看出来：`[p2]` 的
+ * 读回若从 `..2>..6` 变回 `..2`，就是库清掉的）。
+ * 判据：`[ack] ... s=0`。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_p2mf[] = "[p2] t=%u a=%08x>%08x b=%08x>%08x\n";
+__attribute__((section(".flash.text"), noinline))
+static void s3_p2_mmio(u32 tag)
+{
+    static u32 s_p2_n;
+    volatile u32 *pa = (volatile u32 *)(void *)0x6002600Cu;
+    volatile u32 *pb = (volatile u32 *)(void *)0x60006040u;
+    u32 a0 = *pa, b0 = *pb;
+    *pa = a0 | 0x00000004u;
+    *pb = b0 | 0x00000020u;
+    if (s_p2_n < 6u) {
+        s_p2_n = s_p2_n + 1u;
+        s3_ets_printf(s3_p2mf, tag, a0, (u32)*pa, b0, (u32)*pb);
+    }
+}
+#endif /* S3_P2_MMIO */
 
 /* ==========================================================================
  * §4050 P0 取证：速率 / PPDU / **ACK**
@@ -11075,6 +11172,11 @@ static int s3_d6_auth_once(u32 mode)
 #ifdef S3_RFEXP
     u32 ps0 = 0u, ps1 = 0u;         /* §4340 实验 1：发送前的 PSDU 计数 */
 #endif
+#ifdef S3_P2_MMIO
+    /* §4382 **每发一条 AUTH 前重补 P2 的两个 MMIO 位**：库的校准路径若把它
+     * 清掉，`[p2]` 的读回（`..>..` 左侧）会立刻显示出来。 */
+    s3_p2_mmio(1u);
+#endif
 
     if (np < 0x3f000000u || np >= 0x40000000u) { np = 0u; }
     vf = *(volatile u32 *)(void *)((u32)(void *)g_ic + 16u);
@@ -11301,6 +11403,10 @@ void s3_direct_ch_once(u32 ch_in)
      * §4110 走 `s3_chan_set`：pin 住信道的同时把该信道的 TX 增益/目标功率
      * 应用下去（命中 pin 也是"换信道"，必须重新应用）。 */
     s3_chan_set(2407u + 5u * ch);
+#ifdef S3_P2_MMIO
+    /* §4382 P2：定频之后、静听之前先把两处 MMIO 位补上（判据 `[p2]`）。 */
+    s3_p2_mmio(0u);
+#endif
     chm = *(volatile u32 *)(void *)0x3fcef850u;
     if (chm >= 0x3f000000u && chm < 0x40000000u) {
         *(volatile u8 *)(void *)(chm + 80u) = (u8)ch;
@@ -11311,6 +11417,28 @@ void s3_direct_ch_once(u32 ch_in)
     g_s3_ap_ch = ch;                        /* 后续路径一律锁这个信道 */
     g_s3_diag[11] = ch;                     /* 诊断镜像 */
     s3_ets_printf(s3_d6_chf, ch, f);
+#ifdef S3_P0_CH6
+    /* §4380 ★★★★★ **P0 第 1 步：钉住之后先静听 2 s，再发任何帧。**
+     *
+     * 真板对照（同一块板、同一时刻）：IDF 参考固件在 ch6/40U、-54 dBm 连上
+     * `dc:d8:7c:5a:7a:46`；端口却 `[cs] ch=6 bcn=0`、`[cs] HIT ch=11`。
+     * 这里把唯一的变量"驻留时长"抬到 2 s（≈20 个 beacon 周期，而 sweep
+     * 只有 300 ms ≈3 个），并同时数原始 RX 计数与库分发计数：
+     *   `[pin] ch=6 bcn=N prb=.. rssi=.. lib=..`
+     * 判据：N>0 ⇒ 我们 ch6 真在 2437；N=0 ⇒ 标号没落到 2437（进 P1）。 */
+    {
+        extern int phy_get_rssi(void);
+        u32 k, b0n, p0n, l0n;
+        s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (ch << 24u);
+        b0n = s_cs_h[6];
+        p0n = s_cs_h[7];
+        l0n = (u32)g_s3_mgm[1];
+        for (k = 0u; k < 4u; k++) { s3_conn_pump_ms(500u); }
+        s_cs_apn = s_cs_apn & 0x00FFFFFFu;
+        s3_ets_printf(s3_p0f, ch, s_cs_h[6] - b0n, s_cs_h[7] - p0n,
+                      phy_get_rssi(), (u32)g_s3_mgm[1] - l0n);
+    }
+#endif /* S3_P0_CH6 */
     /* supplicant 尽早注册（原路径在 handoff 里注册，这里保证 EAPOL 钩子在位）。 */
     c6_wpa_supp_init();
     /* §4111 ★★★★★ **HIT 之后、构造 AUTH/assoc 之前先回收库的 AP 节点。**
@@ -11514,6 +11642,52 @@ void s3_direct_ch_once(u32 ch_in)
     s3_d6_timer_drain();
     /* ④ 取样点 4/4：整个直连尝试结束；与 1/4 比较即得本轮净泄漏。 */
     s3_ets_printf("[cone] r=%d\n", (int)s3_wh_free());
+#ifdef S3_P0_CH6
+    /* §4380 ★★★★★ **P1：13 个标号逐个长驻留（1.2 s）实测信标数。**
+     *
+     * 只在 AUTH 完全没有应答时跑（有应答就让握手继续，别打扰它）。
+     * 目的：只用 `[fq]` 的软件回读无法区分"频率公式算错"和"PLL 没到
+     * 2437"；这里把每个标号驻留 1.2 s（≈12 个 beacon 周期，sweep 只有
+     * 300 ms ≈3 个）并统计端口 RX 走链上的原始计数：
+     *   · 目标 `dc:d8:7c:5a:7a:46` 若在**另一个标号**出现（带 `[cs] HIT`）
+     *     ⇒ 那个标号才是真正的 2437，偏移量直接用两个标号相减得出；
+     *   · 13 个标号全都没有目标 ⇒ 不是信道映射问题（目标 -54 dBm 在任何
+     *     20 MHz 邻道上都应能解出），回 P2（RX/TX 链差 ~20 dB）。
+     * 末尾再回 ch6 听一次，同一标号的两次计数就是复现性判据。 */
+    {
+        static u32 s_map_done;      /* §4380 P1：逐标号映射只在第 1 轮做一次 */
+        if (resp == 0u && s_map_done == 0u) {
+        s_map_done = 1u;
+        extern int phy_get_rssi(void);
+        u32 k, b, p, h;
+        for (k = 0u; k < 16u; k++) { s_cs_l[k] = 0u; }   /* [csa] 去重清零 */
+        for (k = 1u; k <= 13u; k++) {
+            s3_chan_set(2407u + 5u * k);
+            g_s3_diag[11] = k;
+            s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (k << 24u);
+            b = s_cs_h[6];
+            p = s_cs_h[7];
+            h = g_s3_hit_bn;
+            s3_conn_pump_ms(1200u);
+            s_cs_apn = s_cs_apn & 0x00FFFFFFu;
+            s3_ets_printf(s3_plf, k, s_cs_h[6] - b, s_cs_h[7] - p,
+                          g_s3_hit_bn - h, phy_get_rssi());
+        }
+        {
+            u32 b0n, p0n;
+            s3_chan_set(2437u);
+            g_s3_diag[11] = 6u;
+            s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (6u << 24u);
+            b0n = s_cs_h[6];
+            p0n = s_cs_h[7];
+            for (k = 0u; k < 4u; k++) { s3_conn_pump_ms(500u); }
+            s_cs_apn = s_cs_apn & 0x00FFFFFFu;
+            s3_ets_printf(s3_p0f, 6u, s_cs_h[6] - b0n, s_cs_h[7] - p0n,
+                          phy_get_rssi(), 0u);
+        }
+        }
+    }
+#endif /* S3_P0_CH6 */
 }
 
 /* §4030 旧入口（一次性直连 ch6）保留给任何残留引用；本轮调用点改用
@@ -11729,6 +11903,9 @@ void s3_conn_once(void)
     extern int c6_wpa_supp_state(void);
     static u32 s_done;
     u32 round, hits = 0u, used = 0u;
+#ifdef S3_P0_CH6
+    u32 it;                     /* §4382 守候窗口的轮次（见 P0 分支） */
+#endif
 
     if (s_done != 0u) { return; }
     s_done = 1u;
@@ -11764,7 +11941,15 @@ void s3_conn_once(void)
         extern volatile u32 g_s3_mgm[8];
         extern volatile u32 g_s3_tp_set, g_s3_tp_get, g_s3_tp_val;
         extern volatile u32 g_s3_ap_ch;
-#ifdef S3_RF_EXP2
+#ifdef S3_P0_CH6
+        /* §4380 ★★★★★ **P0：强制把信道钉成 ch6，不扫、不 pin HIT。**
+         *
+         * 本轮唯一变量 = 信道。g_s3_ap_ch 此刻还是 0（sweep 一次都没跑），
+         * 这里既不看它、也不回 sweep：整轮 AUTH（12 轮 ≈24 s）全部打在
+         * 2437 MHz / 目标 `dc:d8:7c:5a:7a:46` 上。判据：
+         *   `[pin] ch=6 bcn=N`（P0 第 1 步）→ `[ack] ... s=0`（第 2 步）。 */
+        u32 ach = 6u;
+#elif defined(S3_RF_EXP2)
         /* §4342 实验 2：开机第一轮 AUTH 没有 sweep 结果可用，直接落在最强
          * 近邻 AP 的实测信道（ch11）；并把轮数压到 2，尽快让 sweep 命中、
          * 进入"真 HIT 信道"的 AUTH 窗口（那份才是本实验的判据）。 */
@@ -11775,7 +11960,9 @@ void s3_conn_once(void)
         s3_ets_printf(s3_btf, ach, (u32)g_s3_mgm[3], s3_d6_cst());
         s3_ets_printf(s3_btpf, (int)g_s3_tp_set, (int)g_s3_tp_get,
                       (u32)g_s3_tp_val);
-#ifdef S3_RF_EXP2
+#ifdef S3_P0_CH6
+        s_d6_cap = 12u;                /* P0：12 轮 AUTH（≈24 s）全在 ch6 */
+#elif defined(S3_RF_EXP2)
         s_d6_cap = 2u;
 #else
         s_d6_cap = 6u;
@@ -11784,6 +11971,26 @@ void s3_conn_once(void)
         s_d6_cap = 0u;
         s3_ets_printf(s3_btf2, (u32)g_s3_mgm[3], s3_d6_cst(),
                       (u32)c6_wpa_supp_state());
+#ifdef S3_P0_CH6
+        /* §4380/§4382 **守候窗口里反复做同一套 P0 动作。**
+         * 目标 AP 是间歇性在空口上的（同一镜像 5 分钟内 `[cs] ch=6 bcn` 能
+         * 从 3 变成 0），只试一次很容易打在它不在的时刻上。每轮 =
+         * 定频 ch6 → 2 s 静听 `[pin]` → 12 条 AUTH（判 `[ack] s=0`）→
+         * 1 条定向 probe。最多 6 轮（≈3 min，在 420 s 抓包窗口内），
+         * 一旦 `cst=1`（连上）或 supplicant ≥4 立刻停。
+         * 第 1 轮的 13 标号 `[pl]` 映射只做一次（后续轮跳过，省 16 s/轮）。 */
+        for (it = 0u; it < 6u; it++) {
+            s_d6_cap = 12u;
+            s3_direct_ch_once(6u);
+            s_d6_cap = 0u;
+            s3_ets_printf(s3_p0itf, it, s3_d6_cst(),
+                          (u32)g_s3_mgm[3], (u32)c6_wpa_supp_state());
+            if (s3_d6_cst() == 1u || c6_wpa_supp_state() >= 4) { break; }
+        }
+        /* §4380 **不扫、不 pin HIT**：到此为止，不进入 13 信道 sweep /
+         * 450 s 守候循环（那是下一轮的变量）。s_done=1 已置，不会重入。 */
+        return;
+#endif
     }
     /* 每轮最多 64 轮；时间预算 450 s（见上：分段累加，避免 u32 ccount 回绕）。 */
     for (round = 1u; round <= 64u; round++) {
