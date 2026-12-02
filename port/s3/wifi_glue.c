@@ -11351,6 +11351,7 @@ static int s3_d6_auth_once(u32 mode)
     /* chm home/current 对齐当前目标信道（chm_is_at_home_channel 只比较
      * 这两个字节）。§4030 从固定 ch6 改成 `s_d6_ch`。 */
     dch = s_d6_ch;
+    if (dch < 1u || dch > 13u) { dch = (u32)g_s3_ap_ch; }
     if (dch < 1u || dch > 13u) { dch = 6u; }
     chm = *(volatile u32 *)(void *)0x3fcef850u;
     if (chm >= 0x3f000000u && chm < 0x40000000u) {
@@ -11609,26 +11610,29 @@ static void s3_abc_run(void)
     extern int s3_wifi_tx_cache_drain(void);
     extern volatile u32 g_s3_txfrm[8];
     static unsigned char s_abc_done;   /* 只做一轮（.bss 1 字节） */
-    u32 i, chm0, ch0 = 0xFFu;
+    u32 i, chm0, ch0 = 0xFFu, ach;
 
     if (s_abc_done != 0u) { return; }
     s_abc_done = 1u;
-    /* 强制锚定到目标 AP 所在的 ch6（2437 MHz）。本轮的 pin 来自扫描命中，
-     * 实测会落到别的信道上（ch12）；A/B/C 对照必须在同一信道上做，
-     * 而目标 AP 在 ch6。 */
-    s3_chan_set(2437u);
-    s_d6_ch = 6u;
-    /* §4440 库的逐信道配置 + chm + `g_s3_lock_ch` 一起钉到 ch6：
-     * wrapper 之后每次 AUTH 提交都会优先采用这个锁，不再回落到扫描命中的 12。 */
-    s3_pin_chan(6u);
+    /* §4441 动态锁：A/B/C 对照必须和本次 AUTH **同一信道**。`s_d6_ch` 由
+     * `s3_direct_ch_once()` 按本轮扫描命中设置；命中不可用（0/越界）就
+     * 不跑对照，回扫描等命中。写死 6 在目标 AP 换信道时只会打空。 */
+    ach = s_d6_ch;
+    if (ach < 1u || ach > 13u) { ach = (u32)g_s3_ap_ch; }
+    if (ach < 1u || ach > 13u) { return; }
+    s3_chan_set(2407u + 5u * ach);
+    s_d6_ch = ach;
+    /* §4440 库的逐信道配置 + chm + `g_s3_lock_ch` 一起钉到命中信道：
+     * wrapper 之后每次 AUTH 提交都会优先采用这个锁。 */
+    s3_pin_chan(ach);
     chm0 = *(volatile u32 *)(void *)0x3fcef850u;
     if (chm0 >= 0x3f000000u && chm0 < 0x40000000u) {
-        *(volatile u8 *)(void *)(chm0 + 80u) = 6u;
-        *(volatile u8 *)(void *)(chm0 + 82u) = 6u;
+        *(volatile u8 *)(void *)(chm0 + 80u) = (u8)ach;
+        *(volatile u8 *)(void *)(chm0 + 82u) = (u8)ach;
         ch0 = (u32)*(volatile u8 *)(void *)(chm0 + 82u);
     }
-    g_s3_diag[11] = 6u;
-    s3_ets_printf("[ab3] ch=%u f=%u\n", ch0, 2407u + 5u * 6u);
+    g_s3_diag[11] = ach;
+    s3_ets_printf("[ab3] ch=%u f=%u\n", ch0, 2407u + 5u * ach);
 
 #ifdef S3_BW40
     /* §4410 P2：把链路按 40U 起来后，同一条 A/B/C 帧对照再看 `[ack] s`。 */
@@ -11656,7 +11660,8 @@ static void s3_abc_run(void)
 /* §4111 前向声明：HIT 之后要立刻回收库的 AP 节点（实现见 AUTH 段之后）。 */
 static u32 s3_node_reap(void);
 /* §4030 **参数化直连：pin 到指定信道。**
- * 原 §3931 写死 ch6；本轮改成扫描命中后用命中信道（默认仍 6，越界退回 6）。
+ * §4441 **动态锁**：信道不再写死 6，而是"命中该 BSSID 的信道"——
+ * 调用者传本轮扫描命中（`g_s3_ap_ch`）；未命中就不发 AUTH，回扫描窗口。
  * 一次性守卫挪到 `s3_conn_once()`（失败后要能再来一次）。 */
 __attribute__((section(".flash.text"), noinline))
 void s3_direct_ch_once(u32 ch_in)
@@ -11674,16 +11679,20 @@ void s3_direct_ch_once(u32 ch_in)
     int f = 0;
     u32 chm;
 
-    /* §4440 ★★★★★ **直连路径锁定目标 AP 的信道（ch6），不再用扫描命中。**
+    /* §4441 ★★★★★ **直连路径动态锁定"命中该 BSSID 的信道"。**
      *
-     * 根因（§4430）：扫描把目标 BSSID/SSID 在 **ch12** 上"命中"（邻道串扰 /
-     * 字节搜索），`s3_direct_ch_once()` 被以 ch=12 调用（真板
-     * `[d6] ch=12 f=2467`），后续 AUTH 全打在 2467；而 IDF 同板同刻实测
-     * 目标 AP `dc:d8:7c:5a:7a:46` 在 **ch6 / -54 dBm**。直连目标固定为
-     * 目标 AP 的信道；扫描命中仍留在 `g_s3_ap_ch` 里仅供诊断（不再参与
-     * 本路径定频，也不允许它经 wrapper 覆盖 chm）。 */
-    ch = 6u;
-    (void)ch_in;
+     * §4440 曾把这里写死 ch6（依据是一次 IDF 的 ch6 / -54 dBm 测量），但
+     * 目标 AP `weforpay.com` / dc:d8:7c:5a:7a:46 **会换信道**（历史观测
+     * ch6 → ch10 → ch12 → ch9 → ch6）。写死 6 在 AP 换到别的信道时必然
+     * 打空。这里改为：
+     *   · 调用者给的信道（来自本轮扫描命中）合法 ⇒ 用它；
+     *   · 否则回落到当前扫描命中 `g_s3_ap_ch`；
+     *   · 两者都没有（尚未命中）⇒ **不发 AUTH**，退回去扫描（调用者每轮
+     *     13 信道扫，命中后立刻再进来）。
+     * 判据 A：TX 时刻 `[chf] h=<hit_ch> c=<hit_ch>` 与 `[t7] ch=<hit_ch>`
+     * 必须与命中行 `[cs]/[pr]/[conn] HIT ch=<hit_ch>` 一致。 */
+    ch = (ch_in >= 1u && ch_in <= 13u) ? ch_in : (u32)g_s3_ap_ch;
+    if (ch < 1u || ch > 13u) { return; }
     s_d6_ch = ch;
 
     /* ① 定频：真调谐 + 把库的 chm home/current 同步对齐。
@@ -12230,17 +12239,17 @@ void s3_conn_once(void)
      *   · 每次发 AUTH / 定向 probe 前由 `s3_eb_arm()` 按需补回链头。
      * 判据行：`[eb] pre r=0 n=N h=.. u=.. l=.. f=..`（f = 当时的堆空闲字节）。 */
     { extern void s3_eb_prebuild(void); s3_eb_prebuild(); }
-    /* §4052 **健康期 AUTH 对照（唯一变量分离）。**
+    /* §4052/§4441 **健康期 AUTH 对照（唯一变量分离），信道动态锁。**
      *
      * 历史记录里 AUTH 曾经成功上过空口（`[atx] r=0 tx=1`、`[t7] ch=6
      * len=34`），但那时是开机不久、私有堆还健康。本轮 HIT 时的 AUTH
      * 全部 `[pt] resp=0 / [rx] AUTH=0`，既可能是速率/PPDU 配置，也可能是
-     * "扫了 7 轮之后射频/功率/堆状态变了"。这里在**第一轮 sweep 之前**
-     * 就直接在目标 AP 的信道（§4320：改用实测的 `g_s3_ap_ch`，此前
-     * 硬编码 ch10，而三路取证一致表明目标 AP 在 **ch12** ⇒ 这条对照
-     * 一直是在一个没有目标 AP 的信道上发的，等于永远无效）发一轮 AUTH，
+     * "扫了 7 轮之后射频/功率/堆状态变了"。这里在**第一轮守候循环之前**
+     * 先扫一遍 13 信道找到目标 BSSID，命中就用**命中信道**发一轮 AUTH，
      * 用同一套 `[rt]/[ack]` 判据记录速率与 ACK，作为 HIT 时刻的对照。
-     * 轮数限到 6（≈15 s），不会吃掉守候窗口。 */
+     * 未命中（g_s3_ap_ch=0）就不发 AUTH —— 旧版未命中时固定落到 ch12
+     * （更早是 ch6），而目标 AP 会换信道，打在没人应答的频点上的对照
+     * 没有意义。轮数限到 6（≈15 s），不会吃掉守候窗口。 */
     {
         extern volatile u32 g_s3_mgm[8];
         extern volatile u32 g_s3_tp_set, g_s3_tp_get, g_s3_tp_val;
@@ -12259,7 +12268,18 @@ void s3_conn_once(void)
          * 进入"真 HIT 信道"的 AUTH 窗口（那份才是本实验的判据）。 */
         u32 ach = (g_s3_ap_ch != 0u) ? (u32)g_s3_ap_ch : 11u;
 #else
-        u32 ach = (g_s3_ap_ch != 0u) ? (u32)g_s3_ap_ch : 12u;
+        /* §4441 动态锁：开机时还没有任何命中（g_s3_ap_ch=0）⇒ 这里**不发
+         * AUTH**，直接进下面的守候循环 —— 循环的**第一件事**就是 13 信道
+         * 扫描，命中后立刻用命中信道发 AUTH/assoc。
+         * §4442 ★ **不要在这里先插一轮预扫描。** 真板实测（8 轮 ×120 s）：
+         * 预扫描正好落在库自己的 scan FSM 刚起来的窗口里，结果是
+         *   · 第 2 轮抓包 1 次 `TRAP cause=3 vaddr=40000000 pc=4037d943`
+         *     （发生在这轮预扫描的 ch1 驻留里）；
+         *   · 每轮第 5 次 sweep 就卡死在 ISR 泵里（`[node]` 之后 90 s 无输出）。
+         * 同期 §4440 基线构造（无预扫描）15 轮 sweep 正常 ⇒ 预扫描是变量。
+         * 去掉后开机路径与原基线一致，只是不再固定 ch6 发 AUTH。 */
+        u32 ach = (g_s3_ap_ch >= 1u && g_s3_ap_ch <= 13u)
+                  ? (u32)g_s3_ap_ch : 0u;
 #endif
         s3_ets_printf(s3_btf, ach, (u32)g_s3_mgm[3], s3_d6_cst());
         s3_ets_printf(s3_btpf, (int)g_s3_tp_set, (int)g_s3_tp_get,
@@ -12271,7 +12291,7 @@ void s3_conn_once(void)
 #else
         s_d6_cap = 6u;
 #endif
-        s3_direct_ch_once(ach);
+        if (ach >= 1u && ach <= 13u) { s3_direct_ch_once(ach); }
         s_d6_cap = 0u;
         s3_ets_printf(s3_btf2, (u32)g_s3_mgm[3], s3_d6_cst(),
                       (u32)c6_wpa_supp_state());
