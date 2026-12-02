@@ -11470,6 +11470,61 @@ static void s3_d6_timer_drain(void)
 
 /* §4040 前向声明：定向 probe 的 500ms 间隔需要复用轮间泵（实现见下文）。 */
 static void s3_conn_pump_ms(u32 ms);
+#if defined(S3_ABC_EXP) && defined(S3_BW40)
+/* §4410 ★★★★★ **P2：把链路按 40U 起来（目标 phy_param[0x1F2]=08 / 1F3=01 / 1F4=02）。**
+ *
+ * 动机：IDF 参考固件与目标是 **ch6/40U**（`connected ... channel 6, 40U`），
+ * 运行态库信道字节 `phy_param[0x1F2..0x1F7] = 08 01 02 4c 52 00`；而端口
+ * 一直是 20 MHz（`1F2=06 1F3=00 1F4=00`）。`docs/PHY-DIFF-IDF-vs-C6LOS.md`
+ * 的 B 类 7 个地址（`0x600060C0/CC/6100/6104/6114/611C/6120`）被怀疑是
+ * 40U 模式相关。
+ *
+ * 做法：在 ABC 轮已把信道钉到 ch6/2437 之后，用**库自己的公开 API**
+ * `esp_wifi_set_bandwidth(STA, WIFI_BW_HT40=2)` 走 `wifi_set_bw_process`
+ * 那条 ioctl 消息（不是端口手搓 PHY 寄存器），再泵 200 ms 让消息被处理；
+ * 前后各打一行库信道字节 + 8 个 B 类寄存器，直接看它有没有落地。
+ *
+ * 判据：`[bw] t=1 i2=08 i3=01 i4=02` ⇒ 40U 真起来了；此时 `[ack] s` 若变 0
+ * 就是 40U 相关；不变则 B 类差异与 ACK 无关（任务书已判"关系较弱"）。
+ * 只读取证 + 一条公开 API 调用，不碰 RX 路径、不碰寄存器补位。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_bwf[] =
+    "[bw] t=%u i2=%02x i3=%02x i4=%02x md=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_bwaf[] =
+    "[br] t=%u c0=%08x cc=%08x s00=%08x s04=%08x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_bwbf[] =
+    "[br] t=%u s14=%08x s1c=%08x s20=%08x s7c=%08x\n";
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_bw_dump(u32 tag, int md)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern unsigned char phy_param[];
+    volatile u32 *r = (volatile u32 *)(void *)0x60006000u;
+
+    s3_ets_printf(s3_bwf, tag, (u32)phy_param[0x1F2u], (u32)phy_param[0x1F3u],
+                  (u32)phy_param[0x1F4u], md);
+    s3_ets_printf(s3_bwaf, tag, r[0xC0u / 4u], r[0xCCu / 4u],
+                  r[0x100u / 4u], r[0x104u / 4u]);
+    s3_ets_printf(s3_bwbf, tag, r[0x114u / 4u], r[0x11Cu / 4u],
+                  r[0x120u / 4u], r[0x7Cu / 4u]);
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_bw40_probe(void)
+{
+    extern int esp_wifi_set_bandwidth(unsigned int ifx, unsigned int bw);
+    int rc;
+
+    s3_bw_dump(0u, 0);
+    /* WIFI_IF_STA = 0，WIFI_BW_HT40 = 2（IDF 的枚举是 1=HT20 / 2=HT40）。 */
+    rc = (int)esp_wifi_set_bandwidth(0u, 2u);
+    s3_conn_pump_ms(200u);            /* 让 wifi_set_bw_process 那条 ioctl 消息跑完 */
+    s3_bw_dump(1u, rc);
+}
+#endif /* S3_ABC_EXP && S3_BW40 */
 #ifdef S3_ABC_EXP
 /* §4390 ★★★★★ **A/B/C 三路提交同一 AUTH 帧（每路 6 帧，交错）。**
  *
@@ -11509,6 +11564,11 @@ static void s3_abc_run(void)
     }
     g_s3_diag[11] = 6u;
     s3_ets_printf("[ab3] ch=%u f=%u\n", ch0, 2407u + 5u * 6u);
+
+#ifdef S3_BW40
+    /* §4410 P2：把链路按 40U 起来后，同一条 A/B/C 帧对照再看 `[ack] s`。 */
+    s3_bw40_probe();
+#endif
 
     for (i = 0u; i < 18u; i++) {
         u32 arm = i % 3u;

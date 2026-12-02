@@ -618,6 +618,41 @@ int s3_win_phy_enable_hook(void)
     return s3_win_phy_enable();
 }
 
+#ifdef S3_CAL_TWICE
+/* §4400 ★★★★★ **PARTIAL 校准成功后的 phy_param 现场（P0 判据）。**
+ *
+ * CAL-TWICE 的第二遍（PARTIAL, mode=0）只有在 `g_phy_cal` 已被第一遍
+ * FULL 填好、且校验通过时才会返回 0。此前的所有实验都停在 rc=1
+ * （`ESP_CAL_DATA_CHECK_FAIL`），`phy_param` 是"没有有效校准系数"下的
+ * init 结果；这里要在**有效校准**下重新采一次，和
+ * `docs/PHY-DIFF-IDF-vs-C6LOS.md` 的 IDF 活跃态基线逐字节对照。
+ *
+ * 只打 `0x16F..0x17A`（文档记录为 ±1 抖动区）+ 库的信道字节
+ * `0x1F2/0x1F3/0x1F4`，避免多参数 varargs（ROM ets_printf 的 windowed
+ * 调用约定下参数越少越稳）。函数体与格式串都放 flash
+ * （IRAM 余量按 §3400 已接近 0）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_cal2f[] =
+    "[cal2] p=%08x %08x %08x ch=%02x bw=%02x i4=%02x\n";
+
+__attribute__((section(".flash.text"), noinline))
+void s3_cal_dump(void)
+{
+    extern unsigned char phy_param[];
+    extern int s3_ets_printf(const char *, ...);
+    const unsigned char *p = (const unsigned char *)phy_param;
+    u32 w0 = (u32)p[0x16Fu] | ((u32)p[0x170u] << 8)
+           | ((u32)p[0x171u] << 16) | ((u32)p[0x172u] << 24);
+    u32 w1 = (u32)p[0x173u] | ((u32)p[0x174u] << 8)
+           | ((u32)p[0x175u] << 16) | ((u32)p[0x176u] << 24);
+    u32 w2 = (u32)p[0x177u] | ((u32)p[0x178u] << 8)
+           | ((u32)p[0x179u] << 16) | ((u32)p[0x17Au] << 24);
+
+    s3_ets_printf(s3_cal2f, w0, w1, w2,
+                  (u32)p[0x1F2u], (u32)p[0x1F3u], (u32)p[0x1F4u]);
+}
+#endif /* S3_CAL_TWICE */
+
 /* 正常路径：**必须**和 bisect_run() 的子步骤顺序完全一致。
  *
  * 这里曾经和诊断路径不一致（少了 power_on、少了 phy_bbpll_en_usb、函数表用的是
@@ -802,6 +837,9 @@ int s3_win_phy_enable(void)
                           (unsigned)cw[20]);
             r2 = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, 0 /* PARTIAL */);
             s3_ets_printf("[phy] CAL-TWICE FULL rc=%d PARTIAL rc=%d\n", r1, r2);
+            /* §4400 **只有 PARTIAL 校验通过（rc=0）才是"有效校准"现场**，
+             * 此时采 phy_param 与 IDF 基线对照。 */
+            if (r2 == 0) { extern void s3_cal_dump(void); s3_cal_dump(); }
             rc = r2;
         }
 #else

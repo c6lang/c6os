@@ -183,3 +183,149 @@ vs 我们 20 MHz ch6（`06/00/00`）** —— 端口全程只调了 `phy_set_fre
    每次补位后必须验证 RX 未退化（`[pin] bcn` 计数）。
 3. 若要排除 40U 影响，需让 IDF 跑 20 MHz 对照（当前 IDF venv 坏了，
    `idf.py` 无法重建，需先修环境）。
+
+---
+
+# 第三轮：校准轴结案 + 40U 公开 API 空操作（2026-12-03 00:0x）
+
+> 本轮用掉 3 次烧板（上限 4）：`-DS3_CAL_TWICE`、`-DS3_PHY_CAL_MODE=1`、
+> `-DS3_BW40`。三次都跑在同一套 §4390 A/B/C 三臂对照上，
+> 判据始终是 `[ack] s=0`（且 `st!=0`）。**三次全为 s=5。**
+
+## §4400 P0｜"有效校准 + 真发射"第一次真正同时成立 —— 校准轴结案
+
+构造：`/tmp/build-cal2.sh` = 默认构建 + `-DS3_CAL_TWICE`（FULL 标定 →
+`register_chipv7_phy(...,0)` 再验一次 PARTIAL），并在 PARTIAL 返回后
+dump `phy_param[0x16F..0x17A]`（`port/s3/win_island.c` 里 `s3_cal_dump()`）。
+md5 `8129ab2e87d606e3e81d15f797399dfc`，capture `/tmp/cap-cal2.txt`（420 s）。
+
+```
+[cal] ver=2c7 FULL rc=1 w0=2c7 w1=eca28dcc w2=c499 w3=0 w8=57776b5f w16=0 w20=2f0037
+[phy] CAL-TWICE FULL rc=1 PARTIAL rc=0
+[cal2] p=21f7050f 2c4a0917 09130f22 ch=0b bw=00 i4=00
+[tp] 0f05f7 ch=6 p=50 g=fdfafdfd f9fdf9fd tb=fa6b
+[ab3] ch=6 f=2437
+```
+
+- `FULL rc=1` 的系数 `w0/w1/w2/w3/w8/w20` 与本仓库
+  `port/s3/phy_cal_idf.c`（IDF 参考固件写进 NVS 的那份）在 **offset 0/4/8/12/32/64/80
+  逐字节相同** ⇒ 我们自己的 FULL 标定结果 = IDF 的结果。
+- 用这份数据再验 **PARTIAL rc=0** ⇒ `phy_rfcal_data_check` 判定为**有效标定数据**。
+  这是 sub-151 之后第一次在"TX 路径已修好"的构型上拿到 rc=0。
+- `phy_param[0x16F..0x171] = 0f 05 f7`，与 rc=1 构建的 `0f 05 f8`
+  / IDF 的 `0F 05 F7` 同一族（±1 属文档已声明的抖动区，**不能当 3 dB 证据**）。
+  `[tp]` 里的 `g=` 也只差 ±1。
+- 发射确实是真发射：`[pp] f=1 r=0 ln=34 ht=0 rc=0 dur=314`，
+  A/B 两臂给出真实 ACK 超时窗口（`[ack] m=0/m=1 … s=5 im=… us=1…1289`）。
+- 结果：18 帧 A/B/C 交错，A/B 全 `s=5`，C 路 `rc=258`（`esp_wifi_80211_tx`
+  忙/缓存，`st=0`）⇒ **一个 ACK 都没有**。
+
+**顺带纠正一条旧认识**：默认构建里 `register_chipv7_phy` 返回 1 之后，
+`phy_wakeup_init` 的 rc==1 重试分支会再调一次 `register_chipv7_phy`，而那时
+`phy_param[0xE5] != 0`（已标定过）⇒ 第二次返回 0。真板日志里那条
+`[phy] phy_wakeup_init（已校准，跳过重复标定）` 就是它。
+**所以"有效校准 + 真发射"其实早就同时在跑了**，本轮只是把它显式化，
+并额外证明了标定系数与 IDF NVS 数据逐字节一致。
+
+⇒ **校准/PA bias 不再是变量**（任务书 P0 的假设被排除）。
+
+## §4401 P1｜CAL_MODE 0/1/2/3：反汇编证明只剩 1 有意义
+
+反汇编 `register_chipv7_phy` @ `0x4205a094`（`build/wifi/c6os.elf`）：
+
+```
+a4 = cal_mode & 0xff                       ; 入参 a4
+a6 = phy_rfcal_data_check(1, cal, init, ver)   ; !=0 ⇒ 传进来的 cal 无效
+if (a4 == 1) a4 = (a6 != 0) ? 2 : 1         ; 只有 1 会被改
+if (a4 != 1 && a6 == 0) { phy_rfcal_data_check_value(...); flag = 0; }
+else if (a4 == 1)       { rf_cal_data_recovery(cal); phy_param[0x120] &= ~0x00010220; }
+; rf_init / bb_init / get_temp_init 之后：
+if (phy_param[0xE5] == 0 && a4 != 1) {
+    ... if (a6 == 0) phy_rfcal_data_check_value(...);
+    rf_cal_data_backup(cal); phy_rfcal_data_check(0, cal, init, ver);
+}
+return a6
+```
+
+| mode | cal 无效(rc=1) | cal 有效(rc=0) |
+|---|---|---|
+| 0 | 同 2：跳过 check_value → 照常标定 → 返回 **1** | 同 2：check_value → 标定 → 返回 **0** |
+| 2/3 | 跳过 check_value → 标定 → 返回 **1** | check_value → 标定 → 返回 **0** |
+| 1 | 被改成 2 ⇒ **与 2 完全相同** | `rf_cal_data_recovery` + 清 bit，**跳过标定** → 返回 0 |
+
+- **0 / 2 / 3 语义完全等价**（`a4 != 1` 是同一条分支），P1 清单里的
+  (1) `S3_PHY_CAL_MODE=0` 与 (3) `CAL_TWICE + MODE=3` **不需要各烧一次板**。
+- 唯一有区别的是 mode=1：cal 有效时**不重标**、直接用 cal 系数恢复。
+  真板实测（`/tmp/build-cal-m1.sh`，md5 `27adf9652f9766b97cfc5963aba8d2a9`，
+  capture `/tmp/cap-m1.txt` 300 s）：
+  `[phy] register_chipv7_phy rc=1` → `[phy] phy_wakeup_init（已校准，跳过重复标定）`，
+  24 条 `[ack]` 里 A/B 全 `s=5`，6 条 `s=0` 全是 C 路 `st=0` 的假零。
+- ⇒ **校准模式整条轴结案**：四种模式都不会改变 ACK 结果。
+
+## §4410 P2｜`esp_wifi_set_bandwidth(STA,HT40)` 在端口环境里是**空操作**
+
+构造：默认构建 + `-DS3_BW40`（`port/s3/wifi_glue.c` §4410）。
+在 `s3_abc_run` 把信道钉到 ch6/2437 之后，调
+**库自己的公开 API** `esp_wifi_set_bandwidth(0 /*STA*/, 2 /*HT40*/)`，
+泵 200 ms 让 `wifi_set_bw_process` 那条 ioctl 消息跑完，前后各打一行
+`phy_param[0x1F2..0x1F4]` + 8 个 B 类寄存器。
+md5 `5a7daf339b07c9daaa3cc4338c262dca`，capture `/tmp/cap-bw40.txt`（300 s）。
+
+```
+[bw] t=0 i2=06 i3=00 i4=00 md=0
+[bw] t=1 i2=06 i3=00 i4=00 md=0      ← rc=0，但一个字节都没写
+[br] t=0 c0=b0f78413 cc=f70f67c4 s00=02c00404 s04=5fff400c
+[br] t=0 s14=0081c000 s1c=03824f00 s20=03be1600 s7c=ff7f1f1e
+[br] t=1 c0=bf087813 cc=f70f67c4 s00=02c00404 s04=5fff400c
+[br] t=1 s14=0080d000 s1c=01a24f00 s20=03bdfe00 s7c=ff7f1f1e
+```
+
+- **`rc=0` 但 `phy_param[0x1F3]` 仍是 0** ⇒ 40U 没有落地。这与 §2498 的
+  `esp_wifi_set_channel`（返回 0 也不写状态）是**同一个模式**：库里那套
+  wifi 消息队列在端口环境下没被真正处理（或 handler 早退）。
+- B 类寄存器里 `c0/s14/s1c/s20` 确实动了，但**因为带宽没变**，
+  这些漂移不能记在 40U 账上（20 MHz 跑同样的泵也会动，属 BB 动态跟踪）。
+- 判据依旧 `s=5`；`[bw]` 与 `[ack]` 之间没有可用信号 ⇒ **40U 这条支线在
+  "公开 API 空操作"这个前提下无法用一次烧板验证，需要先让消息队列真正跑起来**。
+
+## §4411 本轮新旁证：AP 不回我们的任何东西，而同一块板 IDF 能连
+
+- 端口自己的扫描 probe request 确实带我们的 MAC 发出去：
+  `[t1] fc=0040 d=0000 a1=ffffffffffff a2=eca28dccc499 a3=ffffffffffff`。
+- 整个抓包里 **probe response 回给我们的数量 = 0**（`[pr] tx=0 hit=0`，
+  全文件搜不到 `da=eca28dccc499`）；而同信道上 promiscuous 能收到 100+ 条
+  回给别人的 probe response（如 `da=c331117cacc4`）⇒ **AP 收到了别人的 probe
+  request，但没回我们的**。
+- 同一块板、同一时刻的 IDF 参考固件 capture（`/tmp/cap-idf-ch6.txt`）：
+  ```
+  wifi:mode : sta (cc:8d:a2:ec:99:c4)
+  wifi:new:<6,1>, old:<1,0>, ap:<255,255>, sta:<6,1>, prof:1
+  wifi:state: init -> auth (0xb0) ; auth -> assoc (0x0)      ← AUTH 有回应
+  wifi:connected with weforpay.com, aid = 1, channel 6, 40U,
+                 bssid = dc:d8:7c:5a:7a:46, rssi: -52
+  sta ip: 192.168.68.120
+  ```
+  ⇒ AP 在线、信道/SSID/BSSID 都对、**这块板能连上**（IDF 第一次 assoc 也失败了一次，
+  第二次成功，说明链路本身就不算稳）。
+- 端口在 ch6 能听到 8~12 个 beacon / 多个 AP，但**从来没有**目标 BSSID 的 beacon；
+  而同刻 IDF 在同信道看到它 -52 dBm。
+- 结合 §4400/§4401（标定系数与 IDF 逐字节相同、四种模式都一样）与
+  §4390（提交路径逐字节等价、A/B/C 三路一致），剩下的差异已经不在
+  "数字配置 + 标定系数"这一层：
+  **我们的发射在空口上不被 AP 接收，且我们收不到目标 AP 的 beacon**。
+  下一轮应转向**模拟/RF 前端与板级 RF 通路**（外部 PA/LNA 使能、天线开关、
+  `regi2c` 之外的 RF 寄存器），而不是继续在数字寄存器/标定上找。
+
+**下一轮优先级（更新）**
+
+1. **P0｜RF 前端通路**：查这块板有没有外部 PA/LNA 使能脚（IDF 参考固件是
+   原版 `wifi_station` 示例，若连它都没配 GPIO，则问题在芯片内部 RF 配置）；
+   对照 IDF 运行态把 `s3_regi2c_snap` 覆盖不到的 RF 寄存器（0x6000C000 段）
+   全量 diff 一次。
+2. **P1｜让库的 wifi 消息队列真正跑起来**：`esp_wifi_set_bandwidth` /
+   `esp_wifi_set_channel` 返回 0 却不写状态，说明 `wifi_set_bw_process` /
+   `wifi_set_channel_process` 那条路径没走通；这是端口结构问题，
+   修好后 40U 对照才有意义（也顺带解释 §2498）。
+3. **P2｜目标 AP beacon 收不到**：在 ch6 长驻（≥10 s）只收不发，
+   统计 `addr3 == dc:d8:7c:5a:7a:46` 的帧数；若为 0 而其他 AP 正常，
+   查该 AP 的 beacon 速率/HT 操作 IE 是否触发我们 RX 的静默丢弃。
