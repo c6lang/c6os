@@ -6,7 +6,7 @@
  *   - wasm32-linux with build/wasm-linux/sysroot (musl + linux.syscall).
  *
  * It exercises the currently supported semantic set: write(stdout), getpid,
- * clock_gettime64, openat/read/_llseek/close on a temp file, and socketpair.
+ * clock_gettime, openat/read/lseek/close on a temp file, and socketpair.
  * Every syscall number, struct layout, errno and flag comes from
  * include/c6os-linux-abi/; this file contains no ABI magic numbers.
  *
@@ -125,10 +125,11 @@ static void report_fail(const char *name, const char *step, c6os_ret_t raw)
     g_all_ok = 0;
 }
 
-/* Signed 32-bit ABI argument (e.g. AT_FDCWD is -100). */
-static c6os_word_t word_i32(c6os_i32 v)
+/* Signed ABI argument sign-extended into the 64-bit word slot
+ * (e.g. AT_FDCWD is -100, not 0xffffff9c). */
+static c6os_word_t word_i64(c6os_i64 v)
 {
-    return (c6os_word_t)(c6os_u32)v;
+    return (c6os_word_t)(c6os_u64)v;
 }
 
 static c6os_word_t word_ptr(const void *p)
@@ -171,7 +172,7 @@ static void probe_write(void)
 static int timespec_sane(const struct c6os_timespec *ts, c6os_i64 min_sec)
 {
     return ts->tv_sec >= min_sec && ts->tv_nsec >= 0 &&
-           ts->tv_nsec < 1000000000 && ts->reserved == 0;
+           ts->tv_nsec < 1000000000;
 }
 
 static void probe_clock_one(const char *name, c6os_u32 clk, c6os_i64 min_sec)
@@ -180,10 +181,9 @@ static void probe_clock_one(const char *name, c6os_u32 clk, c6os_i64 min_sec)
     c6os_ret_t r;
 
     ts.tv_sec = 0;
-    ts.tv_nsec = 0;
-    ts.reserved = 0xdeadbeefu;
+    ts.tv_nsec = -1;
 
-    r = c6os_linux_syscall(C6OS_NR_clock_gettime64, (c6os_word_t)clk,
+    r = c6os_linux_syscall(C6OS_NR_clock_gettime, (c6os_word_t)clk,
                            word_ptr(&ts), 0, 0, 0, 0);
     if (r < 0) {
         report_fail(name, (const char *)0, r);
@@ -193,11 +193,7 @@ static void probe_clock_one(const char *name, c6os_u32 clk, c6os_i64 min_sec)
         /* Report the field that made the result insane. */
         c6os_ret_t bad = (c6os_ret_t)ts.tv_sec;
 
-        if (ts.tv_sec >= min_sec) {
-            bad = (c6os_ret_t)(ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000
-                                   ? ts.tv_nsec
-                                   : (c6os_i32)ts.reserved);
-        }
+        if (ts.tv_sec >= min_sec) bad = (c6os_ret_t)ts.tv_nsec;
         report_fail(name, (const char *)0, bad);
         return;
     }
@@ -219,14 +215,13 @@ static void probe_file(void)
     const c6os_u32 payload_len = (c6os_u32)(sizeof payload - 1);
 
     char buf[sizeof payload];
-    c6os_i64 off = -1;
     c6os_ret_t fd;
     c6os_ret_t r = 0;
     const char *step = "openat";
     c6os_u32 i;
     int content_ok;
 
-    fd = c6os_linux_syscall(C6OS_NR_openat, word_i32(C6OS_AT_FDCWD),
+    fd = c6os_linux_syscall(C6OS_NR_openat, word_i64((c6os_i64)C6OS_AT_FDCWD),
                             word_ptr(path),
                             (c6os_word_t)(C6OS_O_RDWR | C6OS_O_CREAT |
                                           C6OS_O_TRUNC),
@@ -241,24 +236,15 @@ static void probe_file(void)
                            (c6os_word_t)payload_len, 0, 0, 0);
     if (r != (c6os_ret_t)payload_len) goto done;
 
-    step = "llseek-end";
-    r = c6os_linux_syscall(C6OS_NR__llseek, fd, 0, 0, word_ptr(&off),
-                           (c6os_word_t)C6OS_SEEK_END, 0);
-    if (r < 0) goto done;
-    if (off != (c6os_i64)payload_len) {
-        r = (c6os_ret_t)off;
-        goto done;
-    }
+    step = "lseek-end";
+    r = c6os_linux_syscall(C6OS_NR_lseek, fd, 0,
+                           (c6os_word_t)C6OS_SEEK_END, 0, 0, 0);
+    if (r != (c6os_ret_t)payload_len) goto done;
 
-    step = "llseek-set";
-    off = -1;
-    r = c6os_linux_syscall(C6OS_NR__llseek, fd, 0, 0, word_ptr(&off),
-                           (c6os_word_t)C6OS_SEEK_SET, 0);
-    if (r < 0) goto done;
-    if (off != 0) {
-        r = (c6os_ret_t)off;
-        goto done;
-    }
+    step = "lseek-set";
+    r = c6os_linux_syscall(C6OS_NR_lseek, fd, 0,
+                           (c6os_word_t)C6OS_SEEK_SET, 0, 0, 0);
+    if (r != 0) goto done;
 
     step = "read";
     r = c6os_linux_syscall(C6OS_NR_read, fd, word_ptr(buf),
@@ -281,7 +267,7 @@ static void probe_file(void)
     if (r < 0) goto done;
 
     step = "unlinkat";
-    r = c6os_linux_syscall(C6OS_NR_unlinkat, word_i32(C6OS_AT_FDCWD),
+    r = c6os_linux_syscall(C6OS_NR_unlinkat, word_i64((c6os_i64)C6OS_AT_FDCWD),
                            word_ptr(path), 0, 0, 0, 0);
     if (r < 0) goto done;
 

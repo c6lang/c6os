@@ -4610,6 +4610,14 @@ lwipcheck:
 	   port/s3/lwip/host/arch_stub.c tests/sys_arch_host_test.c
 	./$(LWIP_HOST_DIR)/sys_arch_test
 
+# ---- c6os-linux-abi：单一 x64 号表门禁（M1） -------------------------------
+# 校验 include/c6os-linux-abi/c6os_linux_abi.h（唯一号表）、docs 第 4/6 节、
+# include/c6os/linux_abi.h 的 LX_SYS_* 别名、linux/sys.c 覆盖与 known-gaps。
+# 故意不挂进 check-all：改动号/结构时单独跑，失败即明细。
+.PHONY: check-abi-tables
+check-abi-tables:
+	node tools/c6os-linux-abi/check-tables.mjs --check
+
 # ---- G5：Chrome on Wayland（C3/C4）验收 -----------------------------------
 # 快速验收与 30 分钟长稳各自独立；脚本当前是 RED（guest Chrome 仍崩溃）。
 .PHONY: check-linuxabi-g5 check-linuxabi-g5-long x86-g5 x86-g5-run
