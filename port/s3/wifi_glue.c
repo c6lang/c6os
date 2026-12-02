@@ -10301,6 +10301,56 @@ static void s3_probe_eb_recycle(void);
  *     （cap-conn 那次 `[cs] HIT ch=4` 就是从 beacon 认出来的，不是 probe 应答）。
  * 所以连接循环用 `probes=0`：靠 beacon 发现，把堆完整留给 AUTH/assoc。
  * 其它调用者（`s3_chan_sweep_once`、`s3_scan_iter`）仍走 probes=1 的老行为。 */
+/* §4102 ★★★★★ **换信道改走库自己的完整流程（对齐 IDF）。**
+ *
+ * 端口一直用 `phy_set_freq(freq, 0)` 改信道。反汇编 libphy 确认它只做：
+ *   phy_set_freq(a2=freq, a3=off) → set_rfpll_freq(phy_param[0x1F3], freq, off)
+ * 也就是**只写 RF PLL**，完全不碰库的信道状态和每信道模拟/RX 表。
+ *
+ * 而 IDF 的 WiFi 库换信道走的是：
+ *   phy_change_channel(freq, off)                 (.text+0x0: 16 字节)
+ *     → set_chanfreq(freq, off)                   (34 字节)
+ *        → chan = g_phyFuns[92](freq)             （freq→chan）
+ *        → chip_v7_set_chan(chan, off)            (0xC0 字节)
+ *             phy_param[0x1F4] = off
+ *             phy_param[0x1F2] = chan      ← **库的"当前信道"**
+ *             phy_param[0x1F3] = (off != 0)
+ *             phy_param[0x2A8] = 1
+ *             if (旧信道 != 新信道) 0x6001C130 |= 0x1000   ← 模拟块"信道已换"
+ *             force_txrx_off(1)
+ *             set_channel_rfpll_freq(chan, …, off)         ← 带**信道号**配 PLL
+ *             chip_v7_set_chan_misc(chan) → wr_rx_gain_mem(**) 每信道 RX 增益表
+ *             chan14_mic_cfg / phy_11p_set
+ *             force_txrx_off(0)
+ *
+ * JTAG 实测我们板上 `phy_param[0x1F2] = 0`、`0x6001C130 = 0` ⇒ 库的信道
+ * 状态从未被设置过（这也解释了 §2498 记的 "esp_wifi_set_channel 返回 0
+ * 却一个字节都没写"）。本实验只改这一个变量：把扫描/锁频的调谐换成
+ * `phy_change_channel`，看 TX 是否恢复、`[chs]` 是否显示 libchan 正确。 */
+#ifdef S3_CHANCAL_LIB
+__attribute__((section(".flash.rodata"), used))
+static const char s3_chf[] = "[chs] libchan=%u off=%u c130=%08x\n";
+#endif
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_chan_set(u32 freq)
+{
+#ifdef S3_CHANCAL_LIB
+    extern void phy_change_channel(unsigned int freq, int offset);
+    extern unsigned char phy_param[];
+    static u32 s_ch_shown;
+    phy_change_channel(freq, 0);
+    if (s_ch_shown == 0u) {
+        s_ch_shown = 1u;
+        s3_ets_printf(s3_chf, (u32)phy_param[0x1F2], (u32)phy_param[0x1F4],
+                      *(volatile u32 *)0x6001C130u);
+    }
+#else
+    extern void phy_set_freq(unsigned int freq, int offset);
+    phy_set_freq(freq, 0);
+#endif
+}
+
 /* §4041 前向声明：sweep 里改用带 §4025 防护的定时器泵（定义见 AUTH 段）。 */
 static void s3_d6_timer_drain(void);
 
@@ -10336,8 +10386,9 @@ static void s3_chan_sweep_ex(u32 probes)
         u32 r0 = s_cs_h[6];         /* 端口 RX 走链数的信标数（policy 无关） */
         u32 q0 = s_cs_h[7];
         u32 t0, tp, pn;
-        /* 正确调谐：频率(MHz)，并等 RF PLL 标定结束 */
-        phy_set_freq(2407u + 5u * ch, 0);
+        /* 正确调谐：频率(MHz)，并等 RF PLL 标定结束
+         * §4102 改走库的 `phy_change_channel`（见该函数上方说明）。 */
+        s3_chan_set(2407u + 5u * ch);
         g_s3_diag[11] = ch;         /* 当前信道镜像（ISR 不再写 [11]） */
         s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (ch << 24u);
         {
@@ -10488,6 +10539,18 @@ __attribute__((section(".bss"))) static u32 s_rt_n;      /* [rt] 限流 */
 __attribute__((section(".bss"))) static u32 s_ack_n;     /* [ack] 限流 */
 __attribute__((section(".bss"))) static u32 s_im_n;      /* ic_tx_pkt 里"入队即发"次数 */
 __attribute__((section(".bss"))) static u32 s_d6_cap;    /* 启动期 AUTH 轮数上限 */
+#ifdef S3_PG_DUMP
+__attribute__((section(".bss"))) static u32 s_pg_n;      /* [pg] 限流 */
+#endif
+#ifdef S3_TXP_MEAS
+__attribute__((section(".bss"))) static u32 s_txp_n;     /* [txp] 只测一次 */
+#endif
+#ifdef S3_TXP_MEAS
+__attribute__((section(".flash.rodata"), used))
+static const char s3_txpf[] = "[txp] db=%d ch=%u tp=%02x%02x%02x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_txpf2[] = "[txq] chan=%u off=%u bo=%u\n";
+#endif
 __attribute__((section(".flash.rodata"), used))
 static const char s3_rtf[] =
     "[rt] m=%u eb=%x lm=%x d0=%x d4=%x d16=%x rc=%u rcf=%u e36=%x bw=%u ch=%u st=%x s=%u qh=%x\n";
@@ -10502,6 +10565,19 @@ __attribute__((section(".flash.rodata"), used))
 static const char s3_btf2[] = "[bt] end auth=%u cst=%u w2=%u\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_btpf[] = "[bt] tp set=%d get=%d v=%u\n";
+#ifdef S3_PG_DUMP
+/* §4100 TX 增益/功率取证：libphy 的 `ram_wifi_tx_dig_gain_reg`
+ * （.iram1+0x574，反汇编确认）把 14 字节 BB 发射数字增益表**直接 MMIO** 写成：
+ *   0x60006024 ← tbl[0..3]、0x60006028 ← tbl[4..7]、
+ *   0x6000602c ← tbl[8..11]、0x60006030 ← tbl[12..15]（13 字节符号扩展）。
+ * 这三个/四个字就是"发射数字增益"的落地值；全 0 ⇒ 等于没有 TX 增益。
+ * tp = phy_param[0x16F..0x171]（`phy_get_txpwr_param` 读出的 MAC/BB/RF 功率索引）；
+ * mx = phy_param[0xF4..0x101] 14 档功率表的最大值（`get_max_power` 同算法）；
+ * bo = phy_param[0x9A]（`target_power_backoff` 写的回退值）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pgf[] =
+    "[pg] tp=%02x%02x%02x g=%08x %08x %08x %08x mx=%u bo=%u s=%u\n";
+#endif
 
 __attribute__((section(".flash.text"), noinline))
 static void s3_ack_clear(void)
@@ -10535,6 +10611,51 @@ static void s3_ack_probe(u32 mode, u32 ms)
     }
     s3_ets_printf(s3_ackf, mode, ms, st, q, pm, s,
                   s_im_n, (u32)g_s3_drain[1]);
+#ifdef S3_TXP_MEAS
+    /* §4101 ★★★★★ **芯片内部 TX 辐射实测（唯一的"空口不可见段"自证）。**
+     * libphy 自带 TX 音调 + 功率检测器：
+     *   meas_tone_pwr_db(a2=rate, a3=(s16)freq_off, a4=(u16)channel)
+     *     → start_tx_tone_step(1, freq_off, rate, 0,0,0)
+     *     → 4× get_power_db(channel) 取平均 → stop_tx_tone(1) → 返回 dB(s16)
+     * （反汇编 build/wifi/c6os.elf 0x4205d548 确认。）
+     * 它走的是**和正常发射同一套 PA/RF 前端**，所以返回值就是
+     * "TX 模拟链路到底有没有把功率送上天线"的芯片内判据。
+     * 只在第一次 AckTimeout 时测一次，避免干扰后续 RX。 */
+    if (s_txp_n == 0u && s == 5u) {
+        extern unsigned char phy_param[];
+        extern int meas_tone_pwr_db(u32 a2, u32 a3, u32 a4);
+        extern volatile u32 g_s3_diag[40];
+        u32 chx = g_s3_diag[11];       /* 当前信道镜像（sweep 写的） */
+        int db;
+        if (chx == 0u) { chx = 10u; }
+        s_txp_n = 1u;
+        db = meas_tone_pwr_db(0u, 0u, chx);
+        s3_ets_printf(s3_txpf, (int)db, (u32)chx,
+                      (u32)phy_param[0x16Fu], (u32)phy_param[0x170u],
+                      (u32)phy_param[0x171u]);
+        s3_ets_printf(s3_txpf2, (u32)phy_param[242], (u32)phy_param[0xF4],
+                      (u32)phy_param[0x9A]);
+    }
+#endif
+#ifdef S3_PG_DUMP
+    if (s_pg_n < 4u) {
+        extern unsigned char phy_param[];
+        u32 mx = 0u, i3 = 0u;
+        s_pg_n = s_pg_n + 1u;
+        while (i3 < 14u) {
+            u32 v3 = (u32)phy_param[0xF4u + i3];
+            if (v3 > mx) { mx = v3; }
+            i3 = i3 + 1u;
+        }
+        s3_ets_printf(s3_pgf,
+            (u32)phy_param[0x16Fu], (u32)phy_param[0x170u], (u32)phy_param[0x171u],
+            *(volatile u32 *)(void *)0x60006024u,
+            *(volatile u32 *)(void *)0x60006028u,
+            *(volatile u32 *)(void *)0x6000602cu,
+            *(volatile u32 *)(void *)0x60006030u,
+            mx, (u32)phy_param[0x9Au], s);
+    }
+#endif
 }
 
 /* 读库的 connect status（`vif+0x184`，0=未连接、1=连接中/已认证）。

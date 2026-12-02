@@ -777,13 +777,44 @@ int s3_win_phy_enable(void)
             /* §2790 打印实际使用的 cal_mode，确认没有再被 mode=2 覆盖 */
         }
 #else
+#ifdef S3_CAL_TWICE
+        {   /* §4100 ★★★★★ **CAL-TWICE（真实路径）**：FULL 生成系数 → 立刻用
+             * 同一份 cal 做 PARTIAL，等价 IDF 的"FULL 校准→存 NVS→下次启动复用"。
+             *
+             * 反汇编 libphy 的 register_chipv7_phy（phy_init.o，.text+0x54）：
+             *     phy_rfcal_data_check(1, cal, init, ver)   ← 只校验
+             *     if (ret != 0) mode = FULL(2)              ← 校验失败升级 FULL
+             *     rf_init() / bb_init() / get_temp_init()
+             *     rf_cal_data_backup(cal)
+             *     phy_rfcal_data_check(0, cal, init, ver)   ← 真正标定
+             *     return ret                                 ← **返回的是第一次校验的结果**
+             * 所以 rc=1 = "进来时 cal 数据无效"（IDF 首启动同样是 1 并存 NVS）。
+             * 只有把 FULL 产生的 cal 数据**再用一次**（PARTIAL）才可能拿到 0；
+             * 若 PARTIAL 仍为 1，说明 FULL 没把系数写回 cal 数据。 */
+            extern u32 phy_get_rf_cal_version(void);
+            const volatile u32 *cw = (const volatile u32 *)(const void *)g_phy_cal.v;
+            int r1, r2;
+            r1 = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, 2 /* FULL */);
+            s3_ets_printf("[cal] ver=%x FULL rc=%d w0=%x w1=%x w2=%x w3=%x w8=%x w16=%x w20=%x\n",
+                          (unsigned)phy_get_rf_cal_version(), r1,
+                          (unsigned)cw[0], (unsigned)cw[1], (unsigned)cw[2],
+                          (unsigned)cw[3], (unsigned)cw[8], (unsigned)cw[16],
+                          (unsigned)cw[20]);
+            r2 = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, 0 /* PARTIAL */);
+            s3_ets_printf("[phy] CAL-TWICE FULL rc=%d PARTIAL rc=%d\n", r1, r2);
+            rc = r2;
+        }
+#else
         rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
         s3_ets_printf("[phy] register_chipv7_phy rc=%d\n", rc);
 #endif
+#endif
+#if !defined(S3_USE_IDF_CAL) && !defined(S3_CAL_TWICE)
         if (rc == 1) {
             rc = (int)register_chipv7_phy(s3_phy_init_data, &g_phy_cal, S3_PHY_CAL_MODE);
             { int r2_ = rc; (void)r2_; }   /* §2573 诊断打印已删（省 IRAM 12 字节） */
         }
+#endif
 #ifdef S3_PHY_RST_TIMING
         /* §2573 IDF 在 PHY 初始化**之后**由 phy_module_disable() 重新 assert。
          * 体量放 flash（IRAM 余量≈0）。 */
