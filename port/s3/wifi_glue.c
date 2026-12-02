@@ -10376,6 +10376,23 @@ static void s3_probe_eb_recycle(void);
 __attribute__((section(".flash.rodata"), used))
 static const char s3_chf[] = "[chs] libchan=%u off=%u c130=%08x\n";
 #endif
+#ifdef S3_CHANCAL_FULL
+/* §4370 ★★★★★ **P0 判据行 `[cg]`：set_chanfreq 前后库状态逐字节对照。**
+ *
+ * 字段：`f` 入参频率、`ch` 端口换算的信道号；
+ *       `b` = 调用**前** `phy_param[0x16F..0x171]`（init 期标定值）；
+ *       `p` = 调用前 `phy_param[0x98]`（功率上限，0x64=未设 / 0x50=已设 20dBm）；
+ *       `a` = 调用**后** `phy_param[0x16F..0x171]`；
+ *       `i2/i4` = 调用后库的信道字节 `phy_param[0x1F2]` / offset `0x1F4`；
+ *       `c` = 调用后 `0x6001C130`（模拟块"信道已换"标志）。
+ * 判据：b=0f04f7 → a=0f05f7 表示 **`set_chanfreq`/`chip_v7_set_chan` 自己**
+ * 把 BB 功率索引抬了一档（IDF 活跃态是 0f07f8）；若 b 已是 05，则是更早
+ * 某次调谐写的。P0 会跳过端口自己的 `phy_set_most_tpw+ram_wifi_set_tx_gain`，
+ * 所以这一行是"库自己定功率"的唯一现场。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_cgf[] =
+    "[cg] f=%u ch=%u b=%02x%02x%02x p=%02x a=%02x%02x%02x i2=%02x i4=%02x c=%08x\n";
+#endif
 
 /* §4110 ★★★★★ **接上库的"每信道 TX 增益/目标功率"调用链。**
  *
@@ -10474,6 +10491,24 @@ static const char s3_psf[] =
 __attribute__((section(".flash.text"), noinline))
 static void s3_tx_gain_apply(u32 ch, u32 tag)
 {
+#ifdef S3_NO_TP_APPLY
+    /* §4370 ★★★★★ **P0：整条端口侧 TX 功率应用跳过。**
+     *
+     * `set_chanfreq(freq,0)`（§4360）已经把库的"当前信道"设好，并由
+     * `chip_v7_set_chan` 做完逐信道的 BB/RF 配置（真板 `[cg]` 实测
+     * `phy_param[0x170]` 04→05 就是它写的）。紧随其后的
+     *    phy_param[0x1F2] = ch;  phy_set_most_tpw(80);  ram_wifi_set_tx_gain(ch,0);
+     * 是我们按 IDF 调用约定手搓的同一条链，**很可能反过来覆盖**
+     * `chip_v7_set_chan` 刚配好的逐信道功率（IDF 活跃态是 0f07f8，我们停在
+     * 0f05f7）。P0 单变量：整条跳过，让库自己定功率，判据是
+     * `[pg] tp=..07..` / `[ack] s=0` / `[d6] auth=1`。
+     * 注意：AUTH 前的 `esp_wifi_set_max_tx_power(80)` 仍会走库自己的
+     * `phy_set_most_tpw`，那是 IDF 原生路径，不算端口覆盖。 */
+    (void)ch;
+    (void)tag;
+    (void)s_tp_n;      /* 本臂不打印 [tp]；保留引用避免 unused 告警 */
+    return;
+#else
     extern void ram_wifi_set_tx_gain(unsigned int chan, int rate);
     extern void phy_set_most_tpw(int power);
     extern unsigned char phy_param[];
@@ -10508,6 +10543,7 @@ static void s3_tx_gain_apply(u32 ch, u32 tag)
         s_tp_n = s_tp_n + 1u;
         s3_tp_print(ch);
     }
+#endif /* S3_NO_TP_APPLY */
 }
 
 __attribute__((section(".flash.text"), noinline))
@@ -10548,7 +10584,23 @@ static void s3_chan_set(u32 freq)
     extern void set_chanfreq(unsigned int freq, unsigned int offset);
     extern unsigned char phy_param[];
     static u32 s_ch_shown;
+    static u32 s_cg_n;
+    u32 cb0, cb1, cb2, cp0;
+    /* §4370 P0 判据：先记调用前的库侧三个功率索引，调完再读一次。 */
+    cb0 = (u32)phy_param[0x16Fu];
+    cb1 = (u32)phy_param[0x170u];
+    cb2 = (u32)phy_param[0x171u];
+    cp0 = (u32)phy_param[0x98u];
     set_chanfreq(freq, 0u);
+    if (s_cg_n < 40u) {
+        u32 n9 = s_cg_n;
+        s_cg_n = n9 + 1u;
+        s3_ets_printf(s3_cgf, freq, ch, cb0, cb1, cb2, cp0,
+                      (u32)phy_param[0x16Fu], (u32)phy_param[0x170u],
+                      (u32)phy_param[0x171u], (u32)phy_param[0x1F2u],
+                      (u32)phy_param[0x1F4u],
+                      *(volatile u32 *)0x6001C130u);
+    }
     if (s_ch_shown == 0u) {
         s_ch_shown = 1u;
         s3_ets_printf(s3_chf, (u32)phy_param[0x1F2], (u32)phy_param[0x1F4],
@@ -10769,10 +10821,24 @@ __attribute__((section(".bss"))) static u32 s_pg_n;      /* [pg] 限流 */
 __attribute__((section(".bss"))) static u32 s_txp_n;     /* [txp] 只测一次 */
 #endif
 #ifdef S3_TXP_MEAS
+/* §4371 ★★★★★ **P1 判据行 `[txm]/[txa]/[txb]`：三臂 TX 音调实测。**
+ * `[txm]` = 测量开始前的现场（ch、库侧三个功率索引、当前信道字节、c130）；
+ * `[txa]` = 该臂强制 `phy_param[0x170]=a` 并**落地 BB 增益之后**的
+ *           `meas_tone_pwr_db(rate=0, off=0, ch)` 均值（dB，芯片内功率检测器）；
+ * `[txb]` = 同臂再用原语 start_tx_tone_step → get_power_db → stop_tx_tone
+ *           做一次单点交叉验证（量纲可能差 2×，只看臂间差与可重复性）。
+ * 判读：三臂 db 差 <3 dB ⇒ 音调测量不可信（转 P2）；db 与 20 dBm 差 >20 dB
+ * ⇒ TX 增益/PA 链真的没功率。 */
 __attribute__((section(".flash.rodata"), used))
-static const char s3_txpf[] = "[txp] db=%d ch=%u tp=%02x%02x%02x\n";
+static const char s3_txmf[] =
+    "[txm] ch=%u tp=%02x%02x%02x i2=%02x c=%08x\n";
 __attribute__((section(".flash.rodata"), used))
-static const char s3_txpf2[] = "[txq] chan=%u off=%u bo=%u\n";
+static const char s3_txaf[] =
+    "[txa] a=%02x db=%d tp=%02x%02x%02x g0=%08x g1=%08x p=%02x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_txbf[] = "[txb] a=%02x raw=%d g0=%08x g1=%08x\n";
+__attribute__((section(".flash.rodata"), used))
+static const u8 s3_txp_arms[3] = { 0x04u, 0x05u, 0x07u };
 #endif
 __attribute__((section(".flash.rodata"), used))
 static const char s3_rtf[] =
@@ -10812,6 +10878,66 @@ static void s3_ack_clear(void)
     extern void hal_mac_clr_txq_state(u32 q, u32 bits);
     hal_mac_clr_txq_state(2u, 0xFu);
 }
+
+#ifdef S3_TXP_MEAS
+/* §4371 ★★★★★ **P1：三臂 TX 音调实测（芯片内 PA/功率链自证）。**
+ *
+ * 上一轮只调了一次 `meas_tone_pwr_db(0,0,ch)` 就拿到 -146 dB —— 反汇编
+ * （`build/wifi/libphy_win.a` 的 `phy_pwdet.o`）确认它本身就是
+ *   start_tx_tone_step(1, freq_off, rate, 0,0,0)
+ *   → 4× get_power_db(ch) → stop_tx_tone(1) → (sum+round)/8
+ * 所以顺序从来没错；错的是**臂没有落地**：`phy_param[0x170]` 只是
+ * `ram_wifi_get_tx_gain` 的**输入**，改完必须再调一次
+ * `ram_wifi_set_tx_gain(ch,0)` 才会把该臂的 BB 数字增益重算并写进
+ * `0x60006024..30`，否则三臂量到的是同一条链（必然无差）。
+ *
+ * 本函数按 04 / 05 / 07 三臂各做一遍：
+ *   改 0x170 → `ram_wifi_set_tx_gain(ch,0)` 落地 → `meas_tone_pwr_db` 均值
+ *   → 原语 start/get/stop 单点交叉验证 → 打 `[txa]`；
+ * 最后恢复原值和原增益，把后续 RX/AUTH 的影响降到最低。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_txp_three_arm(u32 ch)
+{
+    extern unsigned char phy_param[];
+    extern int meas_tone_pwr_db(u32 a2, u32 a3, u32 a4);
+    extern void start_tx_tone_step(u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6);
+    extern int get_power_db(u32 ch);
+    extern void stop_tx_tone(u32 a);
+    extern void ram_wifi_set_tx_gain(unsigned int chan, int rate);
+    u32 i, o170, o171;
+    int db, raw;
+
+    if (ch < 1u || ch > 14u) { return; }
+    phy_param[0x1F2u] = (unsigned char)ch;   /* 音调/PLL 用的"当前信道" */
+    o170 = (u32)phy_param[0x170u];
+    o171 = (u32)phy_param[0x171u];
+    s3_ets_printf(s3_txmf, ch, (u32)phy_param[0x16Fu],
+                  (u32)phy_param[0x170u], (u32)phy_param[0x171u],
+                  (u32)phy_param[0x1F2u],
+                  *(volatile u32 *)(void *)0x6001C130u);
+    for (i = 0u; i < 3u; i++) {
+        phy_param[0x170u] = (unsigned char)s3_txp_arms[i];
+        ram_wifi_set_tx_gain(ch, 0);         /* 按该臂重算并落地 BB 增益 */
+        db = meas_tone_pwr_db(0u, 0u, ch);   /* start→4×get→stop→均值 */
+        /* [txa] 先打：均值是主判据，后面的原语交叉验证即使挂住也不影响它。 */
+        s3_ets_printf(s3_txaf, (u32)s3_txp_arms[i], (int)db,
+                      (u32)phy_param[0x16Fu], (u32)phy_param[0x170u],
+                      (u32)phy_param[0x171u],
+                      *(volatile u32 *)(void *)0x60006024u,
+                      *(volatile u32 *)(void *)0x60006028u,
+                      (u32)phy_param[0x98u]);
+        start_tx_tone_step(1u, 0u, 0u, 0u, 0u, 0u);
+        raw = get_power_db(ch);
+        stop_tx_tone(1u);
+        s3_ets_printf(s3_txbf, (u32)s3_txp_arms[i], (int)raw,
+                      *(volatile u32 *)(void *)0x60006024u,
+                      *(volatile u32 *)(void *)0x60006028u);
+    }
+    phy_param[0x170u] = (unsigned char)o170;
+    phy_param[0x171u] = (unsigned char)o171;
+    ram_wifi_set_tx_gain(ch, 0);             /* 恢复原臂的 BB 增益 */
+}
+#endif /* S3_TXP_MEAS */
 
 __attribute__((section(".flash.text"), noinline))
 static void s3_ack_probe(u32 mode, u32 ms)
@@ -10869,26 +10995,16 @@ static void s3_ack_probe(u32 mode, u32 ms)
      * 它走的是**和正常发射同一套 PA/RF 前端**，所以返回值就是
      * "TX 模拟链路到底有没有把功率送上天线"的芯片内判据。
      * 只在第一次 AckTimeout 时测一次，避免干扰后续 RX。 */
-#ifdef S3_RF_ARM
-    /* §4341 **延后到第 8 次 AUTH 之后再测**：先让默认臂（§4350 A/B 的 arm 0/1）
-     * 的 `[ack]/[ps]` 基线全部落袋，再冒"libphy 音调测量可能挂住"的风险。 */
-    if (s_txp_n == 0u && s == 5u && s_tpa_n >= 8u) {
-#else
+    /* §4371 **第一次 AckTimeout 就测**（真板 P1 首跑教训：整轮只有 6 条 AUTH，
+     * 原来"S3_RF_ARM 下延后到第 8 条"的门永远不满足，`[txa]`=0 行）。
+     * 三臂测量不依赖基线，越早跑越不容易被后续流程吞掉；只跑一次。 */
     if (s_txp_n == 0u && s == 5u) {
-#endif
-        extern unsigned char phy_param[];
-        extern int meas_tone_pwr_db(u32 a2, u32 a3, u32 a4);
         extern volatile u32 g_s3_diag[40];
         u32 chx = g_s3_diag[11];       /* 当前信道镜像（sweep 写的） */
-        int db;
-        if (chx == 0u) { chx = 10u; }
+        if (chx < 1u || chx > 14u) { chx = 11u; }
         s_txp_n = 1u;
-        db = meas_tone_pwr_db(0u, 0u, chx);
-        s3_ets_printf(s3_txpf, (int)db, (u32)chx,
-                      (u32)phy_param[0x16Fu], (u32)phy_param[0x170u],
-                      (u32)phy_param[0x171u]);
-        s3_ets_printf(s3_txpf2, (u32)phy_param[242], (u32)phy_param[0xF4],
-                      (u32)phy_param[0x9A]);
+        /* §4371 三臂（04/05/07）各测一次 dB，判据行 [txa]。 */
+        s3_txp_three_arm(chx);
     }
 #endif
 #ifdef S3_PG_DUMP
