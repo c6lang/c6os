@@ -351,6 +351,14 @@ x64lang 的每个客户机访存都经过 `@x64_addr(addr,width)`，这已经是
 这些能力属于 **x64lang 运行时 vNext**，不是当前 c6os-linux-abi v0 的已实现
 子集；但不再把它们写成“架构上不可能”。
 
+#### 关于 native 端口实现的超集
+
+native 端口（目前是 x86_64）可以比 §4 实现更多调用（例如 `fork`/`clone`/
+`ptrace`/`listen`/`accept`/`epoll`/`futex`），作为宿主后端能力保留。这些
+超集调用必须同样按 x64 号、x64 参数顺序、x64 结构布局、真实语义实现，
+不得返回假成功，也不构成第二套 ABI；guest 侧（wasm profile）仍只承诺 §4，
+未收录调用返回 `-ENOSYS`。超集不是 §4 的一部分，guest 程序不得依赖它。
+
 #### C. 多进程 IPC 语义缺失
 
 `mq_*`、`shm*`、`msg*`、`sem*` 依赖跨进程共享内核对象。当前单进程模型
@@ -392,9 +400,10 @@ c6os 运行时还缺少对应模型。
 | `struct utsname` | 390 | 6×65 字节 |
 | `struct rlimit` | 16 | 两个 64-bit |
 | `struct sysinfo` | 112 | x64 `struct sysinfo` |
-| `struct termios` | 60 | `c_iflag@0`、`c_oflag@4`、`c_cflag@8`、`c_lflag@12`、`c_line@16`、`c_cc[32]@17`、`c_ispeed@52`、`c_ospeed@56` |
+| `struct termios` | 36 | x64 内核 `TCGETS` 缓冲：4×u32@0/4/8/12、`c_line`@16、`c_cc[19]`@17；**不是** libc 的 60 字节结构（`c_ispeed`/`c_ospeed` 由 libc 自行转换） |
 | `struct winsize` | 8 | `ws_row` u16@0、`ws_col` u16@2、`ws_xpixel` u16@4、`ws_ypixel` u16@6 |
-| `struct sigaction` | 152 | x64 用户态布局；handler/mask/flags/restorer |
+| `struct sigaction` | 32 | x64 内核 `rt_sigaction` 缓冲：handler@0、flags@8、restorer@16、mask@24（sigsetsize=8）；**不是** libc 的 152 字节结构 |
+| `struct linux_dirent64` | 变长 | `d_ino` u64@0、`d_off` u64@8、`d_reclen` u16@16、`d_type`@18、`d_name`@19 |
 | `struct sockaddr_in` | 16 | family u16@0、port BE u16@2、addr BE u32@4、zero[8]@8 |
 | `struct msghdr` | 56 | x64 `msghdr` |
 | `struct rlimit64` | 16 | 两个 64-bit |
@@ -402,6 +411,12 @@ c6os 运行时还缺少对应模型。
 基本类型：`int`=4，`long`=8，`size_t`=8，`ssize_t`=8，`off_t`=8，
 `time_t`=8，指针=8（wasm32 上也是 ABI 结构中的 8 字节槽）。所有多字节
 字段小端、按 x64 对齐。
+
+**内核缓冲 vs libc 结构**：本节固定的是 **syscall 缓冲布局**。libc 的用户态
+结构（`struct termios` 60 字节、`struct sigaction` 152 字节、128 字节 sigset）
+由 libc 在调用前后自行转换，不属于本 ABI。x64lang 提升的原生 x86_64 二进制
+自带 libc，其 syscall 包装发出的就是内核缓冲，因此 c6os 必须按本表字节布局
+应答，不能按 libc 结构布局。
 
 ## 7. 启动与执行环境
 
