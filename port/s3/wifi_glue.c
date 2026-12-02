@@ -22,18 +22,22 @@
 #define S3_AUTH_GATE_FIX 1
 #endif
 
-/* §3931 ★★★★★ **直连模式默认打开（本轮任务①）。**
+/* §4031 ★★★★★ **扫描驱动 + 守候重连（本轮最终形态）。**
  *
- * 目标 AP（weforpay.com / dc:d8:7c:5a:7a:46）按 IDF 真值固定在
- * **ch6 / HT40-40U / WPA2-PSK-CCMP**（docs/IDF-GROUND-TRUTH.md）。
- * 而 13 信道 sweep（`s3_chan_sweep_once`）会在 ch5 附近踩到
- * `h0=deadbeef` 的空闲 RX 描述符 TRAP（根因见 docs/RX-DESCRIPTOR-TRAP.md，
- * 本轮**不修**）。直连模式：
- *   · 跳过 `s3_chan_sweep_once()` 与 `s3_scan_iter` 里的逐信道跳频；
- *   · 上电后直接 `phy_set_freq(2437, 0)` 锁 ch6，打一行 `[d6] ch f`；
- *   · 每 2 s 重发一帧 AUTH（最多 60 s），AP 一出现（收到 AUTH
- *     response）立刻停手，交给既有 assoc/4-way 握手链路。
- * 需要回到全信道 sweep 时用 `-DS3_NO_DIRECT_CH6`（或 `-DS3_DIRECT_CH6=0`）。 */
+ * 目标 AP（weforpay.com / dc:d8:7c:5a:7a:46）在空口上是**间歇性**的
+ * （真板取证：06:52 在、07:56 在、08:16 不在、09:22 不在），固定 ch6 死等
+ * AUTH 命中率太低。直连模式现在的流程：
+ *   · 每轮 `s3_chan_sweep_ex(0)` 扫全 13 信道 ×2 遍（RX 坏描述符根因 §4023
+ *     已修，`bdef9b6` 真板 TRAP=0；命中目标即停）；
+ *   · **不发定向 probe**（`probes=0`）：真板 cap-conn 实测 26 条 probe 就把
+ *     端口私有 WiFi 堆打到只剩 257 字节，`auth_construct` 全部返回 NULL，
+ *     AUTH 帧根本构造不出来；目标 AP 的 beacon 间隔 ~100ms，驻留 300/200ms
+ *     靠 beacon 就能命中（cap-conn 的 `[cs] HIT ch=4` 正是 beacon 认出的）；
+ *   · 命中 ⇒ `[conn] HIT ch=.. rssi=..`，pin 到命中信道；
+ *   · `s3_direct_ch_once(ch)` 每 2 s 重发一帧 AUTH（20 轮 = 40 s），AUTH
+ *     response 一到立刻停手，交给既有 assoc/4-way 握手链路；
+ *   · 一次尝试没连上就回去继续扫，约 7.5 分钟窗口，连上即退出。
+ * 需要回到纯全信道 sweep 时用 `-DS3_NO_DIRECT_CH6`（或 `-DS3_DIRECT_CH6=0`）。 */
 #if !defined(S3_DIRECT_CH6) && !defined(S3_NO_DIRECT_CH6)
 #define S3_DIRECT_CH6 1
 #endif
@@ -9761,8 +9765,20 @@ static int s3_dir_probe(u32 ch)
 /* §3924 前向声明：把已发的 probe eb 还回空闲链（定义在 TX 段）。 */
 static void s3_probe_eb_recycle(void);
 
+/* §4031 **可关定向 probe 的扫掠。** `probes == 0` 时只做"调谐 + 驻留收信标"，
+ * 一条 probereq 都不发。为什么需要这个开关（真板 cap-conn 实测）：
+ *   · 26 条定向 probe 在**第 1 轮**就把端口私有 WiFi 堆从 ~57KB 打到
+ *     `[cone] r=257`（只剩 257 字节），随后每发一条都 `m f probe req` +
+ *     `esf_buf_setup_static: alloc eb fail`；
+ *   · 堆一死，`ieee80211_send_mgmt(0xB0)` 的 `auth_construct` 全部返回
+ *     NULL（`m f auth` + `[atx] r=1`），AUTH 帧根本构造不出来 —— 命中目标
+ *     AP 的 2 次 `[conn] HIT`（round 3/6，ch4）都卡在这里；
+ *   · 目标 AP 是**普通路由器**，beacon 间隔 ~100ms，驻留 300/200ms 足够收到
+ *     （cap-conn 那次 `[cs] HIT ch=4` 就是从 beacon 认出来的，不是 probe 应答）。
+ * 所以连接循环用 `probes=0`：靠 beacon 发现，把堆完整留给 AUTH/assoc。
+ * 其它调用者（`s3_chan_sweep_once`、`s3_scan_iter`）仍走 probes=1 的老行为。 */
 __attribute__((section(".flash.text"), noinline))
-void s3_chan_sweep(void)
+static void s3_chan_sweep_ex(u32 probes)
 {
     extern void phy_set_freq(unsigned int freq, int offset);
     extern u32 s3_w2c_ccount_now(void);
@@ -9810,7 +9826,7 @@ void s3_chan_sweep(void)
         /* §3920 **本信道先发一条定向 probe request**（SSID = weforpay.com）。
          * 隐藏 SSID 的 AP 必须回应，且 response 里带真实 SSID ⇒ 目标在
          * 哪个信道，这一条就能定。命中后（g_s3_ap_ch != 0）不再补发。 */
-        if (g_s3_ap_ch == 0u) {
+        if (probes != 0u && g_s3_ap_ch == 0u) {
             int pr0 = s3_dir_probe(ch);
             pn = 1u;
             ptx = ptx + 1u;
@@ -9820,7 +9836,7 @@ void s3_chan_sweep(void)
             u32 t = s3_w2c_ccount_now();
             if ((t - t0) >= (240000u * (pass == 0u ? 300u : 200u))) { break; }
             /* 驻留中段再补一条：广播 probe 没有重传机制，两条降低丢帧概率。 */
-            if (g_s3_ap_ch == 0u && pn == 1u
+            if (probes != 0u && g_s3_ap_ch == 0u && pn == 1u
                 && (t - t0) >= (240000u * 120u)) {
                 int pr1 = s3_dir_probe(ch);
                 pn = 2u;
@@ -9849,6 +9865,13 @@ void s3_chan_sweep(void)
     g_s3_diag[11] = ch;
 }
 
+/* 老入口（保持原签名/行为：带定向 probe 的完整扫描）。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_chan_sweep(void)
+{
+    s3_chan_sweep_ex(1u);
+}
+
 /* 一次性入口（IRAM 侧只留一个 call8）。 */
 __attribute__((section(".flash.text"), noinline))
 void s3_chan_sweep_once(void)
@@ -9861,14 +9884,16 @@ void s3_chan_sweep_once(void)
 
 #if S3_DIRECT_CH6
 /* ============================================================================
- * §3931 直连模式：锁 ch6 + AUTH 重试（本轮任务①/②）。
+ * §3931/§4030 直连模式：pin 信道 + AUTH 重试。
  *
- * 为什么不再 sweep：`s3_chan_sweep()` 在 ch5 附近会踩到空闲 RX 描述符
- * （`h0=deadbeef`、`length=0`）导致的负长度 memcpy TRAP（docs/RX-DESCRIPTOR-TRAP.md，
- * 本轮不修）。目标 AP 的信道已由 IDF 真值确认是 **ch6**，直接定频即可。
+ * §4023/bdef9b6 修掉 RX 坏描述符 TRAP 根因后，13 信道 sweep 真板已 TRAP=0，
+ * 所以本轮不再是"固定 ch6 死等"：
+ *   · 外层 `s3_conn_once()` 每轮扫 13 信道，命中目标才 pin 到命中信道；
+ *   · 本段 `s3_direct_ch_once(ch)` 负责"pin 住该信道 + AUTH 重试"，
+ *     ch 由调用者给（默认/越界退回 6，旧入口 `s3_direct_ch6_once()` 保留）。
  *
  * 重试策略（已知 AP 是间歇性在空口）：
- *   · 每 2 s 调一次 `s3_d6_auth_once()` 发 802.11 AUTH，最多 30 轮（60 s）；
+ *   · 每 2 s 调一次 `s3_d6_auth_once()` 发 802.11 AUTH，最多 20 轮（40 s）；
  *   · 期间每 2 ms 泵一次 ISR/库分发/库定时器消息；
  *   · 一旦库的分发路径看到 AUTH 帧（`g_s3_mgm[3] != 0`，即 AUTH response
  *     已到）立刻停止重试，转入手势握手观察窗口；
@@ -9876,7 +9901,7 @@ void s3_chan_sweep_once(void)
  *     （`c6_wpa_supp_state() >= 4`）或 8 s 超时，然后返回既有扫描流程。
  *
  * 判据行：
- *   `[d6] ch=6 f=2437`                    定频回读（chm current + 频率换算）
+ *   `[d6] ch=N f=24xx`                    定频回读（chm current + 频率换算）
  *   `[d6] try=N ar=.. auth=.. bcn=.. cst=..`  每轮 AUTH 发送与库侧状态
  *   `[d6] resp=...`                       AUTH response 已到
  *   `[d6] end=...`                        本模式退出时的最终状态
@@ -9903,6 +9928,13 @@ static u32 s3_d6_cst(void)
     return (u32)*(volatile u8 *)(void *)(vf + 0x184u);
 }
 
+/* §4030 当前直连目标信道（`s3_direct_ch_once()` 进入时写入）。
+ * 只被 `s3_d6_auth_once()` 的 chm home/current 对齐用：库的
+ * `chm_is_at_home_channel` 只比较这两个字节，不同步就会把 AUTH 挂进
+ * 延迟队列（真板 `[chf] h=6 c=6` 就是这条回读）。 */
+__attribute__((section(".bss")))
+static u32 s_d6_ch;                /* 0 = 未设置；`s3_d6_auth_once` 遇到越界值退回 6 */
+
 /* 发一帧 802.11 AUTH。
  *
  * 与 `s3_fsm_kick_once()` 里**已上过空口**的发送块等价（真板
@@ -9911,7 +9943,7 @@ static u32 s3_d6_cst(void)
  *      （0x500003E4），没有就取 `*(vif+228)`（库自己的 bss 记录）；
  *   2) 都没有时退回端口 `s3_rc_rec()`（+4 已是目标 BSSID，`s3_auth_node_fix`
  *      的判据也认它）；
- *   3) node+0 必须是库的 vif，chm home/current 必须同为 6，否则
+ *   3) node+0 必须是库的 vif，chm home/current 必须同为当前目标信道，否则
  *      `ieee80211_mgmt_output` 会把帧挂进延迟队列；
  *   4) `s3_eb_unstick(0)` 归还扫描泄漏的 EB 配额，再 `send_mgmt`。
  * 成功返回 0（帧已进 MAC），失败返回库的返回值。 */
@@ -9922,7 +9954,7 @@ static int s3_d6_auth_once(void)
     extern int ieee80211_send_mgmt(void *n, int t, int a);
     extern void s3_eb_unstick(int do_print);
     u32 np = *(volatile u32 *)(void *)0x500003E4u;
-    u32 vf, chm, n0;
+    u32 vf, chm, n0, dch;
     int ar;
 
     if (np < 0x3f000000u || np >= 0x40000000u) { np = 0u; }
@@ -9944,11 +9976,14 @@ static int s3_d6_auth_once(void)
             *(volatile u32 *)(void *)np = vf;
         }
     }
-    /* chm home/current 对齐 ch6（chm_is_at_home_channel 只比较这两个字节）。 */
+    /* chm home/current 对齐当前目标信道（chm_is_at_home_channel 只比较
+     * 这两个字节）。§4030 从固定 ch6 改成 `s_d6_ch`。 */
+    dch = s_d6_ch;
+    if (dch < 1u || dch > 13u) { dch = 6u; }
     chm = *(volatile u32 *)(void *)0x3fcef850u;
     if (chm >= 0x3f000000u && chm < 0x40000000u) {
-        *(volatile u8 *)(void *)(chm + 80u) = 6u;
-        *(volatile u8 *)(void *)(chm + 82u) = 6u;
+        *(volatile u8 *)(void *)(chm + 80u) = (u8)dch;
+        *(volatile u8 *)(void *)(chm + 82u) = (u8)dch;
     }
     ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
     if (ar != 0) {
@@ -9987,47 +10022,63 @@ static void s3_d6_timer_drain(void)
     s3_pp_timer_drain();
 }
 
+/* §4030 **参数化直连：pin 到指定信道。**
+ * 原 §3931 写死 ch6；本轮改成扫描命中后用命中信道（默认仍 6，越界退回 6）。
+ * 一次性守卫挪到 `s3_conn_once()`（失败后要能再来一次）。 */
 __attribute__((section(".flash.text"), noinline))
-void s3_direct_ch6_once(void)
+void s3_direct_ch_once(u32 ch_in)
 {
     extern int s3_ets_printf(const char *, ...);
     extern void phy_set_freq(unsigned int freq, int offset);
-    extern void s3_pp_timer_drain(void);
     extern void s3_wifi_isr_poll(void);
     extern void s3_wifi_isr_dispatch(void);
     extern u32 s3_w2c_ccount_now(void);
     extern volatile u32 g_s3_mgm[8];
     extern void c6_wpa_supp_init(void);
     extern int c6_wpa_supp_state(void);
-    static u32 s_d6_done;
-    u32 tryn = 0u, resp = 0u, ch = 0u, pk = 0u;
+    u32 tryn = 0u, resp = 0u, ch, pk = 0u;
     int f = 0;
     u32 chm;
 
-    if (s_d6_done != 0u) { return; }
-    s_d6_done = 1u;
+    ch = ch_in;
+    if (ch < 1u || ch > 13u) { ch = 6u; }
+    s_d6_ch = ch;
 
-    /* ① 定频 ch6：真调谐 + 把库的 chm home/current 同步对齐。
+    /* ① 定频：真调谐 + 把库的 chm home/current 同步对齐。
      * `[d6] ch=.. f=..` 的 ch 是 chm current 的回读值（`phy_get_freq` 在这颗
      * 芯片的闭源库里不存在，chm current 是唯一能反映"当前信道"的实测状态）。 */
-    phy_set_freq(2437u, 0);
+    phy_set_freq(2407u + 5u * ch, 0);
     chm = *(volatile u32 *)(void *)0x3fcef850u;
     if (chm >= 0x3f000000u && chm < 0x40000000u) {
-        *(volatile u8 *)(void *)(chm + 80u) = 6u;
-        *(volatile u8 *)(void *)(chm + 82u) = 6u;
+        *(volatile u8 *)(void *)(chm + 80u) = (u8)ch;
+        *(volatile u8 *)(void *)(chm + 82u) = (u8)ch;
         ch = (u32)*(volatile u8 *)(void *)(chm + 82u);
     }
     if (ch >= 1u && ch <= 13u) { f = 2407 + 5 * (int)ch; }
-    g_s3_ap_ch = (ch != 0u) ? ch : 6u;      /* 后续路径一律锁 ch6 */
-    g_s3_diag[11] = (ch != 0u) ? ch : 6u;   /* 诊断镜像 */
+    g_s3_ap_ch = ch;                        /* 后续路径一律锁这个信道 */
+    g_s3_diag[11] = ch;                     /* 诊断镜像 */
     s3_ets_printf(s3_d6_chf, ch, f);
     /* supplicant 尽早注册（原路径在 handoff 里注册，这里保证 EAPOL 钩子在位）。 */
     c6_wpa_supp_init();
 
-    /* ② AUTH 重试：30 轮 × 2 s = 60 s。每轮发一帧 AUTH，随后连跑 3 次
-     * 扫描轮迭代（≈0.3 s，足够覆盖 AUTH response 的往返 + 关联），
-     * 剩下的时间空等；空等期间 DMA 仍会把帧写进 RX 环，下一轮迭代取走。 */
-    for (tryn = 1u; tryn <= 30u; tryn++) {
+    /* §4032 ★★★★★ **命中后先把库的 AP 列表还回私有堆，再构造 AUTH。**
+     *
+     * 真板 cap-conn 取证（13 信道扫一轮之后）：
+     *   `[zalloc] -> 00000000` / `esf_buf_setup_static: alloc eb fail(0)` /
+     *   `[cone] r=257`（私有堆只剩 257 字节）⇒ `auth_construct` 的
+     *   `ieee80211_getmgtframe` 恒 NULL ⇒ `m f auth` + `[atx] r=1`，
+     *   命中目标 AP 的 2 次 `[conn] HIT`（ch4）全部卡在 AUTH 构造不出来。
+     * 扫描期间库为每个 AP 建的 `ieee80211_node` 都压在同一个 64KB 堆上；
+     * 这里是公开 API（`S3_CLEAR_AP` 在 `s3_auth_push` 里已有先例），
+     * 命中后清一次，给 AUTH/assoc 腾出空间。`g_s3_ap_ch`/`s_cs_*` 是端口
+     * 自己的记录，不受影响；`np`（0x500003E4）在 `s3_auth_push` 里也是
+     * 先 clear 再用的，所以不是 AP 列表里的节点。 */
+    { extern int esp_wifi_clear_ap_list(void);
+      (void)esp_wifi_clear_ap_list(); }
+
+    /* ② AUTH 重试：20 轮 × 2 s = 40 s（后续握手窗口另算 8 s）。每轮发一帧
+     * AUTH，随后泵 2 s；AUTH response 一到就跳出转入手势握手观察窗口。 */
+    for (tryn = 1u; tryn <= 20u; tryn++) {
         u32 t0;
         int ar = s3_d6_auth_once();
         s3_ets_printf(s3_d6_tryf, tryn, ar, (u32)g_s3_mgm[3],
@@ -10092,6 +10143,138 @@ void s3_direct_ch6_once(void)
     /* 退出前把最后一个定时器消息跑掉，避免把半条消息留给后面的流程。
      * 同 §4025：只递 DRAM 指针，防信箱被 MAC 事件计数污染。 */
     s3_d6_timer_drain();
+}
+
+/* §4030 旧入口（一次性直连 ch6）保留给任何残留引用；本轮调用点改用
+ * `s3_conn_once()`（扫描驱动 + 守候重连）。 */
+__attribute__((section(".flash.text"), noinline))
+void s3_direct_ch6_once(void)
+{
+    s3_direct_ch_once(6u);
+}
+
+/* ============================================================================
+ * §4030 **扫描驱动的自动重连循环（本轮核心）。**
+ *
+ * 背景：目标 AP `weforpay.com` / dc:d8:7c:5a:7a:46 在空口上是间歇性的
+ * （真板取证：06:52 在、07:56 在、08:16 不在、09:22 不在）。固定 ch6 死等
+ * AUTH 命中率太低；改成"每轮扫全 13 信道 → 命中就 pin 到该信道连接 →
+ * 失败再扫"，用一段守候窗口等它出现。
+ *
+ * 为什么用 `s3_chan_sweep()` 而不是 `s3_chan_sweep_once()`：后者带一次性
+ * 守卫，只能扫一轮。这里直接调无守卫的 `s3_chan_sweep()`（§3912 已证明
+ * 13 信道 ×2 遍 TRAP=0），命中判定/变量完全沿用既有 `[cs] HIT` 那一套
+ * （`g_s3_ap_ch` 由 `s3_cs_frame`/`s3_ap_note` 在扫到目标时写入）。
+ *
+ * 预算：约 7.5 分钟（450 s，用 ccount 分段累加；u32 ccount 17.9 s 回绕，
+ * 所以**绝不用"起点-终点"一次相减**跨轮计时）。每轮约 9 s sweep + 1.5 s
+ * 轮间泵；命中后一次连接尝试最多 40 s AUTH + 8 s 握手窗口，失败则回去
+ * 继续扫，直到预算用完或 connect status=1。
+ *
+ * 判据行：
+ *   `[conn] round=N miss ms=M`              本轮没有目标（ms=累计估算耗时）
+ *   `[conn] HIT ch=C rssi=R round=N ms=M`   命中（ch 即 g_s3_ap_ch）
+ *   `[conn] attempt=A ch=C ms=M`            第 A 次连接尝试，pin 到 C 信道
+ *   `[conn] connect miss cst=.. round=.. ms=..`  这次没连上，回扫描
+ *   `[conn] done cst=1 round=.. hits=.. ms=..`   连上，收工
+ *   `[conn] giveup rounds=.. hits=.. ms=..`  窗口耗尽仍未连上
+ * ========================================================================== */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_conn_hitf[] =
+    "[conn] HIT ch=%u rssi=%d round=%u ms=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_conn_missf[] = "[conn] round=%u miss ms=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_conn_attf[] =
+    "[conn] attempt=%u ch=%u ms=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_conn_ctf[] =
+    "[conn] connect miss cst=%u round=%u ms=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_conn_donef[] =
+    "[conn] done cst=%u round=%u hits=%u ms=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_conn_givef[] =
+    "[conn] giveup rounds=%u hits=%u ms=%u\n";
+
+/* 轮间/等待用泵：与 `s3_chan_sweep()` 驻留期、`s3_direct_ch_once()` AUTH
+ * 重试期**同一套已验证组合**（§4025：s3_wifi_isr_poll 内含 RX 成功处理 +
+ * rearm，s3_wifi_isr_dispatch 走库 WiFi ISR），每 2 ms 一次；每 500 ms
+ * 清一次定时器信箱。绝不调 `s3_w2c_task_delay()`（§3934 会睡死）。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_conn_pump_ms(u32 ms)
+{
+    extern u32 s3_w2c_ccount_now(void);
+    extern void s3_wifi_isr_poll(void);
+    extern void s3_wifi_isr_dispatch(void);
+    u32 t0 = s3_w2c_ccount_now();
+    u32 tp = t0;
+    u32 tl = t0;
+
+    while ((s3_w2c_ccount_now() - t0) < (240000u * ms)) {
+        u32 t = s3_w2c_ccount_now();
+        if ((t - tp) >= (240000u * 2u)) {
+            tp = t;
+            s3_wifi_isr_poll();
+            s3_wifi_isr_dispatch();
+            { extern volatile u32 g_isr_poll_pend;
+              g_isr_poll_pend = 0u; }
+        }
+        if ((t - tl) >= (240000u * 500u)) {
+            tl = t;
+            s3_d6_timer_drain();
+        }
+    }
+    s3_d6_timer_drain();
+}
+
+__attribute__((section(".flash.text"), noinline))
+void s3_conn_once(void)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern int phy_get_rssi(void);
+    extern u32 s3_w2c_ccount_now(void);
+    extern void c6_wpa_supp_init(void);
+    extern int c6_wpa_supp_state(void);
+    static u32 s_done;
+    u32 round, hits = 0u, used = 0u;
+
+    if (s_done != 0u) { return; }
+    s_done = 1u;
+
+    c6_wpa_supp_init();
+    /* 每轮最多 64 轮；时间预算 450 s（见上：分段累加，避免 u32 ccount 回绕）。 */
+    for (round = 1u; round <= 64u; round++) {
+        u32 ch, t0;
+        if (used >= 450000u) { break; }
+        /* ① 13 信道 ×2 遍扫描（命中即提前结束第二遍），命中结果在 g_s3_ap_ch。
+         * **probes=0**：不发定向 probe，只靠 beacon 发现。理由见
+         * `s3_chan_sweep_ex()` 头注释 —— 真板实测 26 条 probe 就把端口
+         * 私有 WiFi 堆打到只剩 257 字节，AUTH 构造全部失败。 */
+        t0 = s3_w2c_ccount_now();
+        s3_chan_sweep_ex(0u);
+        used = used + (s3_w2c_ccount_now() - t0) / 240000u;
+        ch = (u32)g_s3_ap_ch;
+        if (ch >= 1u && ch <= 13u) {
+            /* ② 命中：钉在该信道连接（AUTH → 既有 assoc/supplicant 链路）。 */
+            hits = hits + 1u;
+            s3_ets_printf(s3_conn_hitf, ch, phy_get_rssi(), round, used);
+            s3_ets_printf(s3_conn_attf, hits, ch, used);
+            s3_direct_ch_once(ch);
+            used = used + 48000u;      /* 该次尝试的耗时上限（40 s + 8 s） */
+            if (s3_d6_cst() == 1u || c6_wpa_supp_state() >= 4) {
+                s3_ets_printf(s3_conn_donef, s3_d6_cst(), round, hits, used);
+                return;
+            }
+            s3_ets_printf(s3_conn_ctf, s3_d6_cst(), round, used);
+        } else {
+            s3_ets_printf(s3_conn_missf, round, used);
+        }
+        /* ③ 轮间让出 1.5 s：泵继续跑，给库的 scan/connect 状态机与 RX 环时间。 */
+        s3_conn_pump_ms(1500u);
+        used = used + 1500u;
+    }
+    s3_ets_printf(s3_conn_givef, (round > 64u) ? 64u : (round - 1u), hits, used);
 }
 #endif /* S3_DIRECT_CH6 */
 
@@ -10399,10 +10582,12 @@ int s3_wifi_scan(void)
      *   · `[cs]` 的 bcn/prb 由 `s3_cs_frame` 在端口 RX 走链上直接数，
      *     不依赖库的 rx policy。
      *
-     * §3931 直连模式（默认开）：这里不再跑全信道 sweep（它会在 ch5 附近踩
-     * 坏描述符 TRAP），改成"锁 ch6 + AUTH 重试"，见 `s3_direct_ch6_once()`。 */
+     * §4030 直连模式（默认开）：这里改成**扫描驱动 + 守候重连**——每轮
+     * `s3_chan_sweep()` 扫全 13 信道（RX 坏描述符根因已修，TRAP=0），命中
+     * 目标就 pin 到命中信道走既有 AUTH/assoc/握手链路；一次失败回去再扫，
+     * 用约 7.5 分钟窗口守候间歇性在空口的目标 AP。见 `s3_conn_once()`。 */
 #if S3_DIRECT_CH6
-    { extern void s3_direct_ch6_once(void); s3_direct_ch6_once(); }
+    { extern void s3_conn_once(void); s3_conn_once(); }
 #else
     { extern void s3_chan_sweep_once(void); s3_chan_sweep_once(); }
 #endif
