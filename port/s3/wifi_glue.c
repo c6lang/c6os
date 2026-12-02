@@ -10006,11 +10006,29 @@ static u32 s_cs_h[8];              /* [0..5] BSSID 哈希去重表（0 = 空槽�
                                     * 复用这张表是为了**不新增 .bss**
                                     * （DRAM 余量：~2.1KB）。 */
 __attribute__((section(".bss")))
-static u32 s_cs_l[16];             /* §3912 端口 RX 走链的逐 AP 去重表：
-                                    * 与库分发（`[apf]` 的 6 格上限）**无关**，
-                                    * 所以目标没命中时这里给出完整 AP 列表。
-                                    * 64 字节 .bss（余量 ~2.1KB）。 */
+static u16 s_cen_h[32];            /* §4460 P0 普查去重表（16 位哈希，32 格）：
+                                    * 与库分发（`[apf]` 的 6 格上限）和 `[cs]`
+                                    * 的命中判定都**无关**；只用来实现"每个
+                                    * BSSID 每次抓包打一行 `[cen]`/`[csa]`"。
+                                    * 原 `s_cs_l[16]`（u32，64B）退役：32 格
+                                    * u16 同样是 64B，DRAM 零增长。 */
+__attribute__((section(".bss")))
+static u32 s_cen_bm;               /* 本信道驻留已计过的槽位位图（bit0..31） */
+__attribute__((section(".bss")))
+static u32 s_cen_cn;               /* 本信道驻留的 distinct BSSID 数 */
+__attribute__((section(".bss")))
+static u32 s_cen_full;             /* 32 格满：只打一次标记，之后不再刷屏 */
 
+__attribute__((section(".flash.rodata"), used))
+static const char s3_cenf[] =
+    "[cen] ch=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x ssid=%s rssi=%d st=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_cenh[] = "<hidden>";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_cenf1[] = "[cen] table full n=32\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_cen1f[] =
+    "[cen1] ch=%u bcn=%u n_bssid=%u rssi=%d f=%d\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_csf[] =
     "[cs] ch=%u bcn=%u prb=%u rssi=%d lib=%u/%u f=%d\n";
@@ -10251,25 +10269,53 @@ static void s3_cs_frame(u32 b, u32 off, u32 len)
         g_s3_ap_ch = ach;                            /* 目标 AP 的实测信道 */
         s3_ets_printf(s3_csh, ach, m, b0, b1, phy_get_rssi(), (int)s3_wh_free());
     }
-    /* §3912 **完整 AP 列表（bcn/prb 明细的逐 AP 版本）。**
+    /* §4460 ★★★★★ **P0 普查：每个新 BSSID 打一行 `[cen]` + 既有的 `[csa]`。**
+     *
      * 与 `[apf]` 的区别：这里只看"端口 RX 走链有没有收到"，不看库有没有
-     * 分发，也没有 6 格上限 ⇒ 目标没命中时，这份 `[csa]` 列表就是
-     * "空口上到底有哪些 AP"的直接证据。 */
+     * 分发，也没有 6 格上限 ⇒ 目标没命中时，这份列表就是"空口上到底有
+     * 哪些 AP / SSID / RSSI"的直接证据。
+     *
+     * 去重表 32 格、**整次抓包只清一次**（.bss 零初始化，本路径从不清表）：
+     * 450 s 普查跑 31 轮，每个 BSSID 仍只打一行，不会随轮次刷屏。
+     * 目标判定（m=1/2）在上面已经**无条件**做过，与本表满/不满无关，
+     * 所以表满也不会漏掉目标 BSSID/SSID；表满只影响列表本身（打一行
+     * `[cen] table full` 标记，之后不再为新 BSSID 刷屏）。
+     * 逐信道 distinct 计数（`s_cen_cn`）必须**每帧**（含重复）更新：
+     * 同一个 BSSID 的多条 beacon 只代表一个 AP。 */
     h = b0 ^ (b1 * 0x9E3779B1u);
+    h = (h ^ (h >> 16)) & 0xFFFFu;
     if (h == 0u) { h = 1u; }
-    for (i = 0u; i < 16u; i++) {
-        if (s_cs_l[i] == h) { return; }              /* 这个 AP 已列出 */
+    cnt = 32u;                                  /* 槽号；32 = 未找到/表满 */
+    for (i = 0u; i < 32u; i++) {
+        if ((u32)s_cen_h[i] == h) { cnt = i; break; }
     }
-    for (i = 0u; i < 16u; i++) {
-        if (s_cs_l[i] == 0u) { s_cs_l[i] = h; break; }
+    if (cnt == 32u) {                           /* 首次见到这个 BSSID */
+        for (i = 0u; i < 32u; i++) {
+            if (s_cen_h[i] == 0u) { s_cen_h[i] = (u16)h; cnt = i; break; }
+        }
+        if (cnt < 32u) {
+            extern int s3_ets_printf(const char *, ...);
+            extern int phy_get_rssi(void);
+            s3_ets_printf(s3_cenf, ach,
+                          b0 & 0xFFu, (b0 >> 8) & 0xFFu,
+                          (b0 >> 16) & 0xFFu, (b0 >> 24) & 0xFFu,
+                          b1 & 0xFFu, (b1 >> 8) & 0xFFu,
+                          (sb[0] != 0) ? sb : s3_cenh,
+                          phy_get_rssi(), st);
+            s3_ets_printf(s3_csa, ach, phy_get_rssi(), sb, b0, b1,
+                          cnt + 1u, (int)s3_wh_free());
+        } else if (s_cen_full == 0u) {
+            extern int s3_ets_printf(const char *, ...);
+            s_cen_full = 1u;
+            s3_ets_printf(s3_cenf1);
+        }
     }
-    for (i = 0u; i < 16u; i++) {
-        if (s_cs_l[i] != 0u) { cnt = cnt + 1u; }
-    }
-    {
-        extern int s3_ets_printf(const char *, ...);
-        extern int phy_get_rssi(void);
-        s3_ets_printf(s3_csa, ach, phy_get_rssi(), sb, b0, b1, cnt, (int)s3_wh_free());
+    if (cnt < 32u) {
+        u32 bit = 1u << cnt;
+        if ((s_cen_bm & bit) == 0u) {
+            s_cen_bm = s_cen_bm | bit;
+            s_cen_cn = s_cen_cn + 1u;
+        }
     }
 }
 
@@ -10795,7 +10841,8 @@ static void s3_chan_sweep_ex(u32 probes)
     /* 信道写进 s_cs_apn[30:24]；`g_s3_diag[11]` 只做当前信道镜像
      * （ISR 的事件位 OR 已挪到 g_s3_macev_or，不再污染它）。 */
     for (k = 0u; k < 8u; k++) { s_cs_h[k] = 0u; }
-    for (k = 0u; k < 16u; k++) { s_cs_l[k] = 0u; }
+    /* §4460 `[cen]`/`[csa]` 去重表（`s_cen_h[32]`）**不在这里清**：
+     * 普查日志按"整次抓包"去重，扫描/守候每轮清表会把同一批 AP 重打一遍。 */
     /* §3912 **两轮扫描。** 第一轮每信道 300ms（约 3 个 beacon 周期），
      * 若 13 个信道都没有目标命中，第二轮 200ms 再扫一遍：AP 的 beacon
      * 有随机退避/省电调度，单轮 160ms 会漏（真板 ch6 只收到 2 个信标）。
@@ -10901,6 +10948,91 @@ static void s3_chan_sweep_ex(u32 probes)
     ch = (g_s3_ap_ch != 0u) ? g_s3_ap_ch : 6u;
     s3_chan_set(2407u + 5u * ch);
     g_s3_diag[11] = ch;
+}
+
+/* ============================================================================
+ * §4460 ★★★★★ **P1 长驻留被动普查（每信道 1 s，单遍 13 信道）。**
+ *
+ * 背景：快速扫频每信道只驻留 300/200 ms（约 3/2 个 beacon 周期），2.5 小时
+ * 零命中无法区分"目标 AP 的 2.4G 射频没在广播"与"我们驻留太短漏了 beacon"。
+ * 本函数把每个信道驻留拉到 **1 s（≈10 个 beacon 周期）**，只被动收、不发
+ * probe，由 `s3_conn_once()` 的 450 s 预算连续跑 20~30 轮：
+ *   · 每信道驻留结束打 `[cen1] ch=.. bcn=.. n_bssid=..`（本驻留 beacon 数 +
+ *     distinct BSSID 数，直接证明该信道的 RX 是否健康）；
+ *   · 每个新 BSSID 由 `s3_cs_frame()` 打一行
+ *     `[cen] ch=.. bssid=.. ssid=.. rssi=.. st=..`（整次抓包去重）。
+ * 命中目标（BSSID 或 SSID，判定在 `s3_cs_frame` 里**无条件**做）后立刻退出，
+ * 保持在本信道，由外层既有的 AUTH → assoc → 握手链接手 —— 本函数不碰握手。
+ *
+ * 与 `s3_chan_sweep_ex()` 的区别只有三点：单遍、驻留 1 s、不发定向 probe。
+ * 调谐/开窗/2 ms 泵事件/定时器信箱清理全部沿用 sweep 里**已验证**的同一套
+ * 调用；`S3_CC_PER_MS` 已按真值 80 MHz 修正（§4455），1 s 就是真 1 s。
+ * ========================================================================== */
+#define S3_CEN_DWELL_MS 1000u
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_cen_pass(void)
+{
+    extern u32 s3_w2c_ccount_now(void);
+    extern void s3_wifi_isr_poll(void);
+    extern void s3_wifi_isr_dispatch(void);
+    extern int phy_get_rssi(void);
+    u32 ch;
+
+    g_s3_ap_ch = 0u;                    /* 与 sweep 一致：每轮重新判定命中 */
+    s_cs_apn = 0x80000000u;             /* bit31 = 端口 RX 计数窗口打开 */
+    s_cs_h[6] = 0u;                     /* 本遍原始 beacon 数 */
+    s_cs_h[7] = 0u;                     /* 本遍原始 probe-resp 数 */
+    for (ch = 1u; ch <= 13u; ch++) {
+        u32 r0, t0, tp, tlast, it = 0u;
+        s3_chan_set(2407u + 5u * ch);
+        g_s3_diag[11] = ch;
+        s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (ch << 24u);
+        {
+            u32 chmp = *(volatile u32 *)0x3fcef850u;
+            if (chmp != 0u) {
+                *(volatile u8 *)(chmp + 80u) = (u8)ch;
+                *(volatile u8 *)(chmp + 82u) = (u8)ch;
+            }
+        }
+        s_cen_bm = 0u;                  /* 本驻留 distinct 计数从 0 起 */
+        s_cen_cn = 0u;
+        r0 = s_cs_h[6];
+        t0 = s3_w2c_ccount_now();
+        tp = t0;
+        tlast = t0;
+        for (;;) {
+            u32 t = s3_w2c_ccount_now();
+            if ((t - t0) >= (S3_CC_PER_MS * S3_CEN_DWELL_MS)) { break; }
+            /* §4451 同款时间基准停摆保险：ccount 不动时每 256 次轮询手动泵
+             * 一次 RX；同一信道最多 2000 万次轮询（正常 1 s ≈ 3M 次）。 */
+            it = it + 1u;
+            if (t == tlast) {
+                if ((it & 0xFFu) == 0u) {
+                    s3_wifi_isr_poll();
+                    s3_wifi_isr_dispatch();
+                }
+            } else {
+                tlast = t;
+            }
+            if (it > 20000000u) { break; }
+            if ((t - tp) >= (S3_CC_PER_MS * 2u)) {   /* 每 2ms 泵一次 */
+                tp = t;
+                s3_wifi_isr_poll();
+                s3_wifi_isr_dispatch();
+            }
+        }
+        s3_d6_timer_drain();
+        s3_ets_printf(s3_cen1f, ch, s_cs_h[6] - r0, s_cen_cn,
+                      phy_get_rssi(), (int)s3_wh_free());
+        /* 命中：保持在本信道，立刻回外层 `s3_conn_once()` 走 AUTH。 */
+        if (g_s3_ap_ch != 0u) { break; }
+    }
+    s_cs_apn = s_cs_apn & 0x00FFFFFFu;   /* 关窗口 */
+    if (g_s3_ap_ch == 0u) {
+        s3_chan_set(2437u);              /* 无命中回 ch6（沿用 sweep 收尾） */
+        g_s3_diag[11] = 6u;
+    }
 }
 
 /* 老入口（保持原签名/行为：带定向 probe 的完整扫描）。 */
@@ -12065,7 +12197,7 @@ void s3_direct_ch_once(u32 ch_in)
         s_map_done = 1u;
         extern int phy_get_rssi(void);
         u32 k, b, p, h;
-        for (k = 0u; k < 16u; k++) { s_cs_l[k] = 0u; }   /* [csa] 去重清零 */
+        for (k = 0u; k < 32u; k++) { s_cen_h[k] = 0u; }  /* 普查去重表清零 */
         for (k = 1u; k <= 13u; k++) {
             s3_chan_set(2407u + 5u * k);
             g_s3_diag[11] = k;
@@ -12471,13 +12603,13 @@ void s3_conn_once(void)
          * 和后续握手用。放在扫描**之前**，不碰本轮命中要用的节点。 */
         (void)s3_node_reap();
         s3_ets_printf(s3_wkf, round, 2u, used);
-        /* ① 13 信道 ×2 遍扫描（命中即提前结束第二遍），命中结果在 g_s3_ap_ch。
-         * **probes=0**：不发定向 probe，只靠 beacon 发现。理由见
-         * `s3_chan_sweep_ex()` 头注释 —— 真板实测 26 条 probe 就把端口
-         * 私有 WiFi 堆打到只剩 257 字节，AUTH 构造全部失败。 */
+        /* ① §4460 **长驻留被动普查（替代快速扫频）**：13 信道 × 1 s、单遍、
+         * 不发定向 probe，只被动收 beacon/probe-resp。命中结果在 g_s3_ap_ch，
+         * 本函数命中即提前返回，紧接着走既有 AUTH/assoc/握手链。
+         * 每轮 ≈13 s，450 s 预算内连续跑 20~30 轮。 */
         t0 = s3_w2c_ccount_now();
-        s3_chan_sweep_ex(0u);
-        /* §4044 记账窗口 2 收官：第 1 轮 sweep 内 >=1KB 的分配（含调用者 ra）
+        s3_cen_pass();
+        /* §4044 记账窗口 2 收官：第 1 轮普查内 >=1KB 的分配（含调用者 ra）
          * 全部打出来，正好回答「21120 字节是谁吃的」。只在第 1 轮打。 */
         if (round == 1u) { s3_ma_dump(); }
         used = used + (s3_w2c_ccount_now() - t0) / S3_CC_PER_MS;
