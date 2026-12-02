@@ -3369,6 +3369,13 @@ WIFI_WRAP += -Wl,--wrap=sta_recv_mgmt
 ifneq ($(findstring -DS3_WRAP_GETMGT,$(S3_CDEFS)),)
 WIFI_WRAP += -Wl,--wrap=ieee80211_getmgtframe
 endif
+# §4330 在 `hal_mac_tx_set_ppdu`（库编程 PPDU 的最后一步，紧接
+# `hal_mac_txq_enable`）上做"非 HT 强制 + 取证"。它定义在 hal_mac.o、
+# 调用点在 lmac.o/wdev.o —— 跨目标文件，`--wrap` 拦得到（同目标文件
+# 内部调用才拦不到，见 §2271）。
+ifneq ($(findstring -DS3_WRAP_TXPPDU,$(S3_CDEFS)),)
+WIFI_WRAP += -Wl,--wrap=hal_mac_tx_set_ppdu
+endif
 # §2271 试过 --wrap=esf_buf_setup，但**库内部调用拦不到**
 # （闭源库是静态归档，同目标文件内部符号不走 --wrap）。
 # WIFI_WRAP += -Wl,--wrap=esf_buf_setup

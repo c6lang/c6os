@@ -11448,17 +11448,21 @@ void s3_conn_once(void)
      * len=34`），但那时是开机不久、私有堆还健康。本轮 HIT 时的 AUTH
      * 全部 `[pt] resp=0 / [rx] AUTH=0`，既可能是速率/PPDU 配置，也可能是
      * "扫了 7 轮之后射频/功率/堆状态变了"。这里在**第一轮 sweep 之前**
-     * 就直接在目标 AP 的信道（历史命中 ch10）发一轮 AUTH，用同一套
-     * `[rt]/[ack]` 判据记录速率与 ACK，作为 HIT 时刻的对照。
+     * 就直接在目标 AP 的信道（§4320：改用实测的 `g_s3_ap_ch`，此前
+     * 硬编码 ch10，而三路取证一致表明目标 AP 在 **ch12** ⇒ 这条对照
+     * 一直是在一个没有目标 AP 的信道上发的，等于永远无效）发一轮 AUTH，
+     * 用同一套 `[rt]/[ack]` 判据记录速率与 ACK，作为 HIT 时刻的对照。
      * 轮数限到 6（≈15 s），不会吃掉守候窗口。 */
     {
         extern volatile u32 g_s3_mgm[8];
         extern volatile u32 g_s3_tp_set, g_s3_tp_get, g_s3_tp_val;
-        s3_ets_printf(s3_btf, 10u, (u32)g_s3_mgm[3], s3_d6_cst());
+        extern volatile u32 g_s3_ap_ch;
+        u32 ach = (g_s3_ap_ch != 0u) ? (u32)g_s3_ap_ch : 12u;
+        s3_ets_printf(s3_btf, ach, (u32)g_s3_mgm[3], s3_d6_cst());
         s3_ets_printf(s3_btpf, (int)g_s3_tp_set, (int)g_s3_tp_get,
                       (u32)g_s3_tp_val);
         s_d6_cap = 6u;
-        s3_direct_ch_once(10u);
+        s3_direct_ch_once(ach);
         s_d6_cap = 0u;
         s3_ets_printf(s3_btf2, (u32)g_s3_mgm[3], s3_d6_cst(),
                       (u32)c6_wpa_supp_state());
@@ -17976,6 +17980,38 @@ S3_TFR static const char s3_td[] =
     "[td] lmac=%u pp=%u evor=%x qput=%u qget=%u\n";
 S3_TFR static const char s3_tf7[] =
     "[t7] rate=%u ch=%u len=%u plcp=%x/%x\n";
+/* §4320 ★★★★★ **P0：`tx_info` 逐字 dump。**
+ *
+ * `lmacTxFrame`(libpp `lmac.o`, .wifi0iram.57) 反汇编得到真契约：
+ *     inst = *(u32*)0x3ff1ee58 + ac*40      // our_instances_ptr
+ *     inst[0] = eb
+ *     lmacSetTxFrame(inst, 0) → hal_mac_tx_set_ppdu(inst, *pTxRx) → 编程 PLCP
+ * 也就是**我们交给 `hal_mac_tx_set_ppdu` 的 tx_info 就是这 40 字节**。
+ * 下游真正读的字段（`hal_mac_tx.o` 反汇编）：
+ *     +0  eb（首字）              +4  AC（l8ui a2,4）
+ *     +8/+9 CWmin/CWmax（字节）   +18 状态（0/3/4 合法）
+ *     +24 txop 时长（u16）        +28 txop 队列  +29 ≥3 ⇒ hwtxop
+ * ⇒ 端口过去用 16 字节的 `u32 st4[4]` 调 `hal_mac_tx_set_ppdu`，
+ *   `mac_tx_set_txop_q` 读 +28/+29 正好越界到栈垃圾。 */
+S3_TFR static const char s3_tif[]  = "[ti] p=%x %x %x %x %x\n";
+S3_TFR static const char s3_tif2[] = "[ti] p+14 %x %x %x %x %x\n";
+/* §4320 **P0：硬件最终拿到的 PPDU/PLCP（每 AC 76 字节一组，基址 0x600342F8-ac*76）。**
+ *   a=+0x00 PLCP0：[11:0] 长度  [16:12] 速率映射（0=1M 1=2M 2=5.5M 3=11M
+ *                   7=11M_S 9/11=OFDM/HT）  [25] 速率码 16..31 标记
+ *   b=+0x04 [0] = *(lmac+16) bit19
+ *   c=+0x18 只有 HT-SIG 路径写：[31:19] 长度
+ *   d=+0x1C PLCP1：[13:6] 速率映射  [23:22] 格式/带宽（**只有 HT 帧才写**）
+ *   e=+0x20 802.11 Duration 字段（高/低 16 位相同）
+ *   f=+0x28 PMD  ：[15:12] TX 状态 = `lmacProcessTxComplete` 跳表索引
+ *                  0 Success / 1 RTS 错 / 2 CTS 超时 / 3 保留 / 4 TX 错 / 5 AckTimeout
+ *   t=0x60033D04-ac*8 帧寿命（hal_mac_tx_config_timeout，ms）
+ *   q=0x60033D08-ac*8 TXQ 描述符（bit31/30 = valid/enable） */
+S3_TFR static const char s3_plpf[] =
+    "[pl] a=%x b=%x c=%x d=%x e=%x f=%x t=%x q=%x\n";
+/* f=格式/带宽(PLCP1[23:22]) r=PLCP 速率映射 ln=长度 ht=lmac flag bit22
+ * rc=lmac[12] 速率码 dur=lmac[10](Duration) ts=lmac[24](MAC 时间戳) */
+S3_TFR static const char s3_ppf[] =
+    "[pp] f=%u r=%u ln=%u ht=%u rc=%u dur=%u ts=%x\n";
 /* §3416 assoc request 的 IE 链尾部取证（确认 RSN IE 真的进了帧）。 */
 S3_TFR static const char s3_tfl[] = "[tl] len=%u\n";
 S3_TFR static const char s3_tfb[] =
@@ -17991,6 +18027,94 @@ S3_TFR static const char s3_abf[] =
     "[ab] k=%u da=%08x%04x sq=%04x\n";
 S3_TFR static const char s3_fdf[] =
     "[fd] rv=%d eb=%x ac=%u fd=%u hd=%x tl=%x\n";
+
+/* §4330 ★★★★★ **在库编程 PPDU 的那一纳秒强制"非 HT"（A/B 对照）。**
+ *
+ * 真板 cap-rate 定案（`[pp]` 每帧都读到、`[pm]` 的 us 随速率成比例变化）：
+ *   `[t7] rate=0  ch=12 len=34 plcp=22/400020` + `[pp] f=1 r=0  ln=34`
+ *   `[t7] rate=11 ch=12 len=34 plcp=b022/4002e0` + `[pp] f=1 r=11 ln=34`
+ *   `[pm] us=229/220`（1 Mbps） vs `us=47..52`（6 Mbps OFDM）
+ *   ⇒ ① 速率强制**真的**生效（空中时间按速率成比例变了 4.8 倍）；
+ *      ② `0x60034314[23:22] = 1` 对**两个** legacy 帧都一样 = **HT 格式位**。
+ * `mac_tx_set_htsig`（hal_mac_tx.o，本节上文取证）**只**在
+ * `*(u32*)(lmac+0) & (1<<22)`（HT 帧）时才写这两位；我们发的是 legacy
+ * ⇒ htsig 整段跳过 ⇒ 这两位是**残留值**，PHY 却按它选 PPDU 格式。
+ * HT-SIG 内容同样是残留（htsig 没跑）⇒ AP 的 HT-SIG CRC 必挂 ⇒ 丢帧、
+ * 不回 ACK。这与"174 条 `[pr]` 里没有一条 `da=eca28dccc499`（没有任何
+ * AP 回应过我们发的任何一帧）"完全一致。
+ *
+ * 为什么打在 `hal_mac_tx_set_ppdu` 的 wrap 里：它由 `lmacSetTxFrame` 在
+ * **同一函数里紧接着** `hal_mac_txq_enable` 调用（反汇编），所以这里的
+ * 写是"硬件真正开闸前的最后一次写"。端口以前在 `s3_tx_frame_dump`
+ * 里清过（`lm` 的 bit22 + 寄存器），实测寄存器仍是 `400020` ⇒ 库在
+ * 那次清除之后自己又写回来了，唯一能盖章的位置就是这里。
+ *
+ * **A/B**：只对"必须被 ACK 的**单播管理帧**"（AUTH 0x00b0 / assoc 0x0000）
+ * 交替执行（偶数 = 清 bits[23:22]，奇数 = 保持原样作对照），其余帧一律
+ * 不动。
+ *
+ * **§4331 实测结论（cap2，8:8 复现，速率全部已强制 1 Mbps `[hw] rt=0 p0=22`）**：
+ *     `[hw] ... c=0 ... p3=20`      → 后面的 `[ack] ... s=4`（TX error）
+ *     `[hw] ... c=1 ... p3=400020`  → 后面的 `[ack] ... s=5`（AckTimeout）
+ * ⇒ 这两位**不能清**（清了连帧都发不出去），"stale HT 格式位"假设**排除**；
+ * 同时反证了端口的寄存器写**确实**落到 PHY（AckTimeout→TX error 是硬证据）。
+ * 本包装因此只在 `-DS3_WRAP_TXPPDU` 下编译，默认构建**不**启用。 */
+S3_TFR static const char s3_hwf[] =
+    "[hw] n=%u c=%u ac=%u fc=%x rt=%u p0=%x p3=%x\n";
+__attribute__((section(".bss"))) static u32 s_hw_n;   /* [hw] 打印限流 */
+__attribute__((section(".bss"))) static u32 s_ab_n;   /* A/B 交替序号 */
+
+#ifdef S3_WRAP_TXPPDU
+int __real_hal_mac_tx_set_ppdu(void *ti, u32 x);
+
+__attribute__((section(".flash.text"), noinline))
+int __wrap_hal_mac_tx_set_ppdu(void *ti, u32 x)
+{
+    extern int s3_ets_printf(const char *, ...);
+    u8 *t = (u8 *)ti;
+    u32 ac = 0u, eb = 0u, lm = 0u, fr = 0u, fc = 0u, rt = 0u;
+    u32 p0 = 0u, p3 = 0u, c = 2u, n = 0u;
+    int r;
+
+    if (t != 0) { ac = (u32)t[4] & 3u; eb = *(volatile u32 *)(void *)t; }
+    if (eb >= 0x3f000000u && eb < 0x40000000u) {
+        lm = *(volatile u32 *)(void *)(eb + 44u);
+        fr = *(volatile u32 *)(void *)(eb + 4u);
+        if (fr >= 0x3f000000u && fr < 0x40000000u) {
+            u32 f2 = *(volatile u32 *)(void *)(fr + 4u);
+            if (f2 >= 0x3f000000u && f2 < 0x40000000u) {
+                fc = (u32)*(volatile u8 *)(void *)(f2 + 0u)
+                   | ((u32)*(volatile u8 *)(void *)(f2 + 1u) << 8);
+            }
+        }
+    }
+    if (lm >= 0x3f000000u && lm < 0x40000000u) {
+        /* ① 管理帧（type=0）一律 1 Mbps legacy CCK —— 库 RC 之后最后一道。 */
+        if ((fc & 0x0cu) == 0u) { *(volatile u8 *)(void *)(lm + 12u) = 0u; }
+        rt = (u32)*(volatile u8 *)(void *)(lm + 12u);
+        /* ② legacy 速率（< 0x10）绝不能带 HT 标志。 */
+        if (rt < 0x10u) { *(volatile u32 *)(void *)lm &= ~(1u << 22); }
+    }
+    /* ③ 只有"要 ACK 的单播管理帧"参与 A/B，交替清/不清。 */
+    if (fc == 0x00b0u || fc == 0x0000u) {
+        c = s_ab_n & 1u;
+        s_ab_n = s_ab_n + 1u;
+    }
+    r = __real_hal_mac_tx_set_ppdu(ti, x);
+    if (ac <= 3u) {
+        volatile u32 *r3 = (volatile u32 *)(void *)(0x60034314u - ac * 76u);
+        if (c == 0u) { *r3 = *r3 & ~(3u << 22); }   /* A 组：清格式/带宽 */
+        p0 = *(volatile u32 *)(void *)(0x600342f8u - ac * 76u);
+        p3 = *(volatile u32 *)(void *)r3;
+    }
+    n = s_hw_n;
+    if (n < 80u) {
+        s_hw_n = n + 1u;
+        s3_ets_printf(s3_hwf, n, c, ac, fc, rt, p0, p3);
+    }
+    return r;
+}
+#endif /* S3_WRAP_TXPPDU */
 
 /* ==========================================================================
  * §4310 ★★★★★ **手工提交路径补上真 `ppTxPkt` 的两步动作。**
@@ -18173,10 +18297,15 @@ void s3_tx_frame_dump(u32 eb, int rv)
      * 必须在 `lmacTxFrame` 之前改 `*(u8*)(lmac+12)`：`lmacTxFrame` →
      * `lmacSetTxFrame` → `hal_mac_tx_set_ppdu` → `mac_tx_set_plcp1` 就是
      * 从那里取速率码。m=2 保持库给的原始码（对照组）。 */
-    if ((fc == 0x00b0u || fc == 0x0000u) && s_rt_n < 12u
+    if ((fc == 0x00b0u || fc == 0x0000u)
         && lm >= 0x3f000000u && lm < 0x40000000u) {
-        u32 rc0, rcf, e36, bw0, ch0, st0, pm0, s0, cm0;
-        s_rt_n = s_rt_n + 1u;
+        u32 rc0, rcf, e36, bw0, ch0, st0, pm0, s0, cm0, want, show;
+        /* §4320 ★★★★★ **强制必须每帧都做**：老代码把 `s_rt_n < 12u` 放在
+         * 整个 if 里，第 12 帧之后的 AUTH/assoc 速率又交回库的 RC 决定
+         * ⇒ 同一次 capture 里后半段的帧速率与前半段不可比。现在只有
+         * *打印* 限流，`*(lmac+12)` 的强制对每一帧都生效。 */
+        show = (s_rt_n < 12u) ? 1u : 0u;
+        if (show != 0u) { s_rt_n = s_rt_n + 1u; }
         rc0 = (u32)*(volatile u8 *)(void *)(lm + 12u);
         e36 = *(volatile u32 *)(void *)(eb + 36u);
         bw0 = (e36 >= 0x3f000000u && e36 < 0x40000000u)
@@ -18184,22 +18313,50 @@ void s3_tx_frame_dump(u32 eb, int rv)
         cm0 = *(volatile u32 *)(void *)0x3fcef850u;
         ch0 = (cm0 >= 0x3f000000u && cm0 < 0x40000000u)
               ? (u32)*(volatile u8 *)(void *)(cm0 + 82u) : 0xFFu;
-        /* §4120 **速率单变量实验**（真板 cap-ab3：三种 DA 全部
-         * `s=5` AckTimeout，连 -79dBm 的另一台 AP 也不 ACK ⇒ 不是"目标
-         * AP 太远"，而是我们的帧在空口上没有被任何 AP 正确解出）。
-         * 速率是唯一还没动过的 PHY 变量：
-         *   m=0/2 → 0 = legacy 1Mbps CCK（基线）
-         *   m=1   → 3 = legacy 11Mbps CCK（若 11M 能被 ACK 而 1M 不能
-         *           ⇒ CCK-1M 这一档的功率/增益表坏了，直接找到修复点）
+        /* §4320 **强制 legacy 1 Mbps（`wifi_phy_rate_t` 0x00 = 1M_L）。**
          *
-         * §4310 **默认构建关掉 A/B**：一律 1Mbps（m=0 基线）。要复现
-         * 11Mbps 单变量实验时定义 `S3_AB_EXP`。 */
-        *(volatile u8 *)(void *)(lm + 12u) = 0u;
+         * 反汇编得到的真实契约（`hal_mac_tx.o`，见 §4320 取证块）：
+         *   lmacSetTxFrame : rate = *(u8*)(lmac+12)；
+         *                    lmacConfMib[46] != 0 时可能 +4（11b PLCP 覆盖）
+         *   mac_tx_set_plcp1: 0..7 → 原样写进 PLCP0[16:12]（0 = 1 Mbps CCK）
+         *                     8..15 → 11；16..23 → 11；24..31 → 9；>31 → 0
+         * 所以速率码 0 就是 1 Mbps，且 PLCP 里映射后仍是 0。
+         *
+         * `wifi_phy_rate_t` 表（IDF 公开枚举，与 plcp1 的映射完全吻合）：
+         *   0x00 1M_L  0x01 2M_L  0x02 5.5M_L  0x03 11M_L
+         *   0x05 2M_S  0x06 5.5M_S 0x07 11M_S
+         *   0x08..0x0F OFDM 48/24/12/6/54/36/18/9M
+         *   0x10..0x17 HT MCS0..7 LGI，0x18..0x1F MCS0..7 SGI
+         *
+         * 单变量对照（`-DS3_RATE_TRY_OFDM`，本轮默认开）：前 2 帧仍走
+         * 1 Mbps（判据 A 的基线），之后换 0x0B = 6 Mbps legacy OFDM。
+         * 理由：`[pm] us` 只有 175~220 µs，**远小于 34B@1Mbps 的
+         * 464 µs**，说明 MAC 给出的 ACK 窗口按"更短的 PPDU"算；而现代
+         * AP 关掉 11b 后根本解不出 CCK，只认 OFDM ⇒ 换 6 Mbps OFDM 是
+         * 唯一能把"CCK 不被解"与"功率/信道不对"区分开的实验。 */
+        want = 0u;
+#ifdef S3_RATE_TRY_OFDM
+        if (s_rt_n > 2u) { want = 0x0Bu; }
+#endif
+        *(volatile u8 *)(void *)(lm + 12u) = (u8)want;
 #ifdef S3_AB_EXP
         if (s_tx_mode == 1u) {
             *(volatile u8 *)(void *)(lm + 12u) = 3u;
         }
 #endif
+        /* §4331 ★★★★★ **不要再动 `0x60034314[23:22]`（本轮 A/B 已定案）。**
+         *
+         * cap-tx4 的 `plcp=22/400020` 曾让我怀疑这两位是"stale HT 格式位"，
+         * 于是本轮在 `lmacTxFrame` 前后都清过一次。真板 cap2（`[hw]` 逐帧
+         * dump + 交替 A/B，只对要 ACK 的单播管理帧生效，其余条件完全相同，
+         * 速率都已强制成 1 Mbps：`[hw] ... rt=0 p0=22`）：
+         *     A 组（**清** bits[23:22]，`p3=20`）   → `[ack] ... s=4` = TX error
+         *     B 组（**不动**，`p3=400020`）        → `[ack] ... s=5` = AckTimeout
+         * 8:8 完全一致地复现 ⇒ ① 这两位**必须**是 1（清掉连帧都发不出去）；
+         * ② 我们对这些寄存器的写**确实**被 PHY 采纳（状态从 5 变 4 是硬证据）；
+         * ③ "格式位 stale" 这条假设**排除**。
+         * 所以这里只保留**速率**强制（它已被 `[pp] r=` / `[pm] us` 按速率
+         * 成比例变化证明生效），两位 format/bw 一律不碰。 */
         rcf = (u32)*(volatile u8 *)(void *)(lm + 12u);
         st0 = *(volatile u32 *)(void *)0x60033cb0u & 0xFu;
         pm0 = 0u; s0 = 0u;
@@ -18399,6 +18556,59 @@ void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
         s3_ets_printf(s3_tf7, rc2, ch2,
             *(volatile u32 *)(void *)(0x600342f8u - ac * 76u) & 0xFFFu,
             pl0, pl3c);
+    }
+    /* §4320 ★★★★★ **P0 取证：tx_info 逐字 + 硬件最终 PLCP（前 6 个管理帧）。**
+     *
+     * 本函数每个调用点都在 `lmacTxFrame` **之后**，所以此刻：
+     *   · 库的 per-AC instance（= 传给 hal_mac_tx_set_ppdu 的 tx_info）已
+     *     被 lmacTxFrame 填完（eb/backoff/state/EDCA），逐字 dump 就是
+     *     "我们到底交了什么结构"；
+     *   · PLCP0/PLCP1/PMD/TXQ 已经被 hal_mac_tx_set_ppdu 编程完 ⇒ dump 出来
+     *     就是"硬件最终拿到的值"。
+     * 判读：`[pp] f=` 必须 0（非 HT）、`r=` 必须 0（1 Mbps）或 11（6M OFDM）、
+     * `ln=` 必须 = 帧长（34/61），`ht=0`；若 f≠0 或 r 出现 1/2/3（2/5.5/11M）
+     * 就说明有别的路径改了速率。 */
+    if (st == 0u && s_rt_n <= 6u) {
+        u32 base = *(volatile u32 *)(void *)0x3ff1ee58u;
+        u32 ti = 0u;
+        if (base >= 0x3f000000u && base < 0x40000000u) { ti = base + ac * 40u; }
+        if (ti >= 0x3f000000u && ti < 0x40000000u) {
+            s3_ets_printf(s3_tif, ti,
+                *(volatile u32 *)(void *)(ti + 0u),
+                *(volatile u32 *)(void *)(ti + 4u),
+                *(volatile u32 *)(void *)(ti + 8u),
+                *(volatile u32 *)(void *)(ti + 12u),
+                *(volatile u32 *)(void *)(ti + 16u));
+            s3_ets_printf(s3_tif2,
+                *(volatile u32 *)(void *)(ti + 20u),
+                *(volatile u32 *)(void *)(ti + 24u),
+                *(volatile u32 *)(void *)(ti + 28u),
+                *(volatile u32 *)(void *)(ti + 32u),
+                *(volatile u32 *)(void *)(ti + 36u));
+        }
+        {
+            u32 xb = 0x600342f8u - ac * 76u;
+            u32 yb = 0x60033d04u - ac * 8u;
+            u32 pa = *(volatile u32 *)(void *)xb;
+            u32 pd = *(volatile u32 *)(void *)(xb + 0x1cu);
+            u32 lmf = *(volatile u32 *)(void *)(eb + 44u);
+            s3_ets_printf(s3_plpf, pa,
+                *(volatile u32 *)(void *)(xb + 4u),
+                *(volatile u32 *)(void *)(xb + 0x18u),
+                pd,
+                *(volatile u32 *)(void *)(xb + 0x20u),
+                *(volatile u32 *)(void *)(xb + 0x28u),
+                *(volatile u32 *)(void *)yb,
+                *(volatile u32 *)(void *)(yb + 4u));
+            if (lmf >= 0x3f000000u && lmf < 0x40000000u) {
+                s3_ets_printf(s3_ppf,
+                    (pd >> 22) & 3u, (pa >> 12) & 0x1fu, pa & 0xfffu,
+                    (*(volatile u32 *)(void *)lmf >> 22) & 1u,
+                    (u32)*(volatile u8 *)(void *)(lmf + 12u),
+                    (u32)*(volatile u16 *)(void *)(lmf + 10u),
+                    *(volatile u32 *)(void *)(lmf + 24u));
+            }
+        }
     }
     /* [t5] 采样 256 次：owner/valid 位是否被硬件消费 */
     nz = 0u; fl = 0u; prev = qv;
