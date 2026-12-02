@@ -10332,9 +10332,95 @@ __attribute__((section(".flash.rodata"), used))
 static const char s3_chf[] = "[chs] libchan=%u off=%u c130=%08x\n";
 #endif
 
+/* §4110 ★★★★★ **接上库的"每信道 TX 增益/目标功率"调用链。**
+ *
+ * 取证（sub-151/152）：IDF 参考镜像活跃态 `phy_param[0x16F..0x171]`
+ * = `0F 07 F8`，端口 AUTH 态是 `0F 05 F7`（低 2~3 档）。
+ *
+ * 为什么只调 `esp_wifi_set_max_tx_power` 不够：它进
+ * `ieee80211_ioctl(cmd=32)` → `phy_set_most_tpw(power)`，而
+ * `phy_set_most_tpw`（libphy `.iram1`，反汇编确认）只做两件事：
+ *     phy_param[0x98] = power;                       // 功率上限
+ *     g_phyFuns[0x264](phy_param[0x1F2], 0);         // = ram_wifi_set_tx_gain
+ * 也就是说**真正按信道算/下发增益的是 `ram_wifi_set_tx_gain(chan, rate)`**，
+ * 而且它用的是库自己的"当前信道"字节 `phy_param[0x1F2]` —— 端口从来没写过
+ * 这个字节（`phy_set_freq` 只写 RF PLL，见 §4102），所以在端口这条路径上
+ * 这一级永远是 `channel=0`。
+ *
+ * `ram_wifi_set_tx_gain` 自身（`build/wifi/libphy_win.a`
+ * `.text.ram_wifi_set_tx_gain`，重定位表核对过）：
+ *     ram_get_chan_target_power(chan, phy_param[0x98], out[14],
+ *                               &phy_param[0xF4] 表, …)   // 按**信道**取目标功率
+ *     ram_wifi_get_tx_gain(chan, &phy_param[0x16F], out[14], …)
+ *         → rom_set_chan_cal_interp(&phy_param[0x16F], chan)  // 按信道插值
+ *     → 写逐速率表 phy_param[0x1BA..0x1F1] / BB 发射数字增益寄存器
+ *
+ * 这里按库的调用约定（a2=channel，a3=rate=0，与 `phy_set_most_tpw` 内部
+ * 那次完全一致）在**每次换信道之后**应用一次，并顺手把
+ * `phy_param[0x1F2]` 对齐 —— 库内部任何"按当前信道重算"的路径
+ * （如 `ram_txpwr_cal_track` → 槽 0x264）都会读这个字节。
+ *
+ * 判据行 `[tp] tt tt tt ch=N p=pp g=xxxxxxxx xxxxxxxx tb=bb cc`：
+ *   · 前 3 字节 = `phy_param[0x16F..0x171]`：**它是这条链的输入锚点**，
+ *     只由 init 期 `tx_pwctrl_init_cal` 写一次（全库只有
+ *     `tx_pwctrl_init` / `ram_wifi_set_tx_gain` / `ram_tester_wifi_cali`
+ *     三处引用它，前一处写、后两处**读**），运行期调这条链**不会**改它。
+ *   · `p` = `phy_param[0x98]`（功率上限）：初值 0x64=100dBm/8，
+ *     `phy_set_most_tpw(80)` 执行过就变 0x50 ⇒ **"链真的跑了"的硬证据**
+ *     （若一直是 0x64，说明调用被库的 `phy_param[0x99]!=0` 提前返回）。
+ *   · `g` = BB 发射数字增益寄存器 `0x60006024/0x60006028`
+ *     （`ram_wifi_tx_dig_gain_reg` 的落地值，全 0 = 没有 TX 增益）。
+ *   · `tb` = `phy_param[0x1BA]`（rate0 的 TXBB 增益）与
+ *     `phy_param[0x1E4]`（rate0 的功率）：这两张 14 项逐速率表正是
+ *     `ram_wifi_get_tx_gain` 的写入目标，能直接证明增益已按信道重算。
+ * 格式串放 `.flash.rodata`（DRAM 零余量，见 §3400）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_tpgf[] =
+    "[tp] %02x%02x%02x ch=%u p=%02x g=%08x %08x tb=%02x%02x\n";
+__attribute__((section(".bss"))) static u32 s_tp_n;    /* [tp] sweep 限流 */
+__attribute__((section(".bss"))) static u32 s_tpa_n;   /* [tp] AUTH 限流 */
+
+/* 打印 `phy_param[0x16F..0x171]` + 链条落地值（判据行）。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_tp_print(u32 ch)
+{
+    extern unsigned char phy_param[];
+    s3_ets_printf(s3_tpgf,
+                  (u32)phy_param[0x16Fu], (u32)phy_param[0x170u],
+                  (u32)phy_param[0x171u], ch, (u32)phy_param[0x98u],
+                  *(volatile u32 *)(void *)0x60006024u,
+                  *(volatile u32 *)(void *)0x60006028u,
+                  (u32)phy_param[0x1BAu], (u32)phy_param[0x1E4u]);
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_tx_gain_apply(u32 ch)
+{
+    extern void ram_wifi_set_tx_gain(unsigned int chan, int rate);
+    extern void phy_set_most_tpw(int power);
+    extern unsigned char phy_param[];
+
+    if (ch < 1u || ch > 14u) { return; }
+    phy_param[0x1F2] = (unsigned char)ch;   /* 库的"当前信道" */
+    phy_set_most_tpw(80);                   /* 20 dBm；内部按 0x1F2 应用 */
+    ram_wifi_set_tx_gain(ch, 0);            /* 显式信道版（chan, rate） */
+    /* sweep 最前面几个信道各打一行，作为"换信道确实应用了"的现场；
+     * AUTH 前的判据行在 `s3_d6_auth_once()` 里单独打（那份才对应验收）。 */
+    if (s_tp_n < 6u) {
+        s_tp_n = s_tp_n + 1u;
+        s3_tp_print(ch);
+    }
+}
+
 __attribute__((section(".flash.text"), noinline))
 static void s3_chan_set(u32 freq)
 {
+    u32 ch = 0u;
+    if (freq >= 2407u && freq <= 2472u) {
+        ch = ((freq - 2407u) / 5u) + 1u;
+    } else if (freq >= 2484u) {
+        ch = 14u;
+    }
 #ifdef S3_CHANCAL_LIB
     extern void phy_change_channel(unsigned int freq, int offset);
     extern unsigned char phy_param[];
@@ -10349,6 +10435,8 @@ static void s3_chan_set(u32 freq)
     extern void phy_set_freq(unsigned int freq, int offset);
     phy_set_freq(freq, 0);
 #endif
+    /* §4110 换完信道立刻把该信道的 TX 增益/目标功率应用下去。 */
+    s3_tx_gain_apply(ch);
 }
 
 /* §4041 前向声明：sweep 里改用带 §4025 防护的定时器泵（定义见 AUTH 段）。 */
@@ -10445,9 +10533,11 @@ static void s3_chan_sweep_ex(u32 probes)
     s3_ets_printf(s3_prs, ptx, g_s3_ap_ch);
     s3_probe_eb_recycle();               /* 把最后一条 probe 的 eb 还回去 */
     s_cs_apn = s_cs_apn & 0x00FFFFFFu;   /* 关窗口 */
-    /* 收尾：目标 AP 有实测信道就停在那里，否则回 ch6（保持原行为）。 */
+    /* 收尾：目标 AP 有实测信道就停在那里，否则回 ch6（保持原行为）。
+     * §4110 走 `s3_chan_set`（而不是裸 `phy_set_freq`），这样收尾信道也
+     * 会重新应用一次该信道的 TX 增益。 */
     ch = (g_s3_ap_ch != 0u) ? g_s3_ap_ch : 6u;
-    phy_set_freq(2407u + 5u * ch, 0);
+    s3_chan_set(2407u + 5u * ch);
     g_s3_diag[11] = ch;
 }
 
@@ -10558,7 +10648,7 @@ __attribute__((section(".flash.rodata"), used))
 static const char s3_ackf[] =
     "[ack] m=%u w=%u st=%x q=%u pmd=%x s=%u im=%u dr=%u\n";
 __attribute__((section(".flash.rodata"), used))
-static const char s3_nodef[] = "[node] n=%u mask=%x f=%d\n";
+static const char s3_nodef[] = "[node] n=%u mask=%x f=%d a=%08x\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_btf[] = "[bt] begin ch=%u auth=%u cst=%u\n";
 __attribute__((section(".flash.rodata"), used))
@@ -10764,6 +10854,17 @@ static int s3_d6_auth_once(u32 mode)
                           (u32)g_s3_tp_val);
         }
     }
+    /* §4110 ★ **AUTH 前再应用一次"本信道"的 TX 增益/目标功率。**
+     *
+     * 上面那次 `esp_wifi_set_max_tx_power(80)` 只写功率上限，而且真板上
+     * `wifi_init_completed()` 返回 0 ⇒ 它直接返回 `ESP_ERR_WIFI_NOT_INIT`
+     *（`[bt] tp set=-1`），**一级都没往下走**。真正下发增益的是库的
+     * `ram_wifi_set_tx_gain(chan, rate)`（见 `s3_tx_gain_apply` 的头注释），
+     * 这里用已经 pin 住/对齐好的 `dch` 再走一次，保证 AUTH 帧发出时
+     * RF 上就是本信道的功率（判据：[tp] 行在 AUTH 前的取值）。 */
+    s3_tx_gain_apply(dch);
+    /* 判据行：AUTH 帧发出前那一刻的 `[tp]`（与 grep 报告里的 `[tp]` 对应）。 */
+    if (s_tpa_n < 16u) { s_tpa_n = s_tpa_n + 1u; s3_tp_print(dch); }
     s_tx_mode = mode;
     s3_ack_clear();
     ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
@@ -10813,6 +10914,8 @@ static void s3_d6_timer_drain(void)
 
 /* §4040 前向声明：定向 probe 的 500ms 间隔需要复用轮间泵（实现见下文）。 */
 static void s3_conn_pump_ms(u32 ms);
+/* §4111 前向声明：HIT 之后要立刻回收库的 AP 节点（实现见 AUTH 段之后）。 */
+static u32 s3_node_reap(void);
 /* §4030 **参数化直连：pin 到指定信道。**
  * 原 §3931 写死 ch6；本轮改成扫描命中后用命中信道（默认仍 6，越界退回 6）。
  * 一次性守卫挪到 `s3_conn_once()`（失败后要能再来一次）。 */
@@ -10838,8 +10941,10 @@ void s3_direct_ch_once(u32 ch_in)
 
     /* ① 定频：真调谐 + 把库的 chm home/current 同步对齐。
      * `[d6] ch=.. f=..` 的 ch 是 chm current 的回读值（`phy_get_freq` 在这颗
-     * 芯片的闭源库里不存在，chm current 是唯一能反映"当前信道"的实测状态）。 */
-    phy_set_freq(2407u + 5u * ch, 0);
+     * 芯片的闭源库里不存在，chm current 是唯一能反映"当前信道"的实测状态）。
+     * §4110 走 `s3_chan_set`：pin 住信道的同时把该信道的 TX 增益/目标功率
+     * 应用下去（命中 pin 也是"换信道"，必须重新应用）。 */
+    s3_chan_set(2407u + 5u * ch);
     chm = *(volatile u32 *)(void *)0x3fcef850u;
     if (chm >= 0x3f000000u && chm < 0x40000000u) {
         *(volatile u8 *)(void *)(chm + 80u) = (u8)ch;
@@ -10852,6 +10957,18 @@ void s3_direct_ch_once(u32 ch_in)
     s3_ets_printf(s3_d6_chf, ch, f);
     /* supplicant 尽早注册（原路径在 handoff 里注册，这里保证 EAPOL 钩子在位）。 */
     c6_wpa_supp_init();
+    /* §4111 ★★★★★ **HIT 之后、构造 AUTH/assoc 之前先回收库的 AP 节点。**
+     *
+     * `s3_conn_once()` 里的 `s3_node_reap()` 发生在**每轮 sweep 之前**，
+     * 而节点是 sweep **期间**（处理 13 个信道的 beacon）建出来的 ——
+     * 命中就发生在同一次 sweep 里，所以那条回收路径永远晚一步 ⇒ AUTH/assoc
+     * 面对的是"扫完之后"的堆：真板实测私有堆只剩 80~368 B，
+     * AUTH 的 32 B body 勉强够，**assoc req 的 104 B 一定构造失败**
+     *（`[t1] fc=0000/0010` 不出现）。
+     * 这里在 pin 住信道之后、发第一帧之前立刻回收一次：`[node]` 行的
+     * `f=` 就是回收后的私有堆余量，紧随其后的 `[cone] r=`（取样点 1/4）
+     * 是同一时刻的复读，判据"HIT 时私有堆 ≥ 512 B"直接看这两行。 */
+    (void)s3_node_reap();
     /* ④ 取样点 1/4：AUTH 之前的私有堆空闲字节（基线）。 */
     s3_ets_printf("[cone] r=%d\n", (int)s3_wh_free());
 
@@ -11130,29 +11247,44 @@ static u32 s3_node_reap(void)
     extern int s3_ets_printf(const char *, ...);
     extern void cnx_node_remove(void *np);
     extern unsigned char g_ic[];
-    u32 icp, arr, mask, i, n = 0u;
+    u32 icp, arr = 0u, mask = 0u, i, n = 0u;
 
     /* §4051 **必须用符号取 g_ic**：本轮第一次实现把上一版反汇编里的
      * 0x3fcd7c1c 写死，而新增的 .bss 变量让 g_ic 地址后移 ⇒ 函数一进来
-     * 就判定"非 DRAM"返回，`[node]` 一行都没打（真板 cap-rt 实证）。 */
+     * 就判定"非 DRAM"返回，`[node]` 一行都没打（真板 cap-rt 实证）。
+     *
+     * §4110 ★★★★★ **区间检查放宽到 0x3C000000~0x40000000，并打印 arr 原值。**
+     * sub-150 的取证结论是这层检查过严导致回收根本没生效：私有堆稳态只剩
+     * 80 字节（够 AUTH 的 32B body，**不够 assoc req 的 104B**）。
+     * 这颗芯片的数据地址不止 0x3fxxxxxx 一段（S3 的 DRAM 是
+     * 0x3FC8_8000~0x3FCE_FFFF，但也有库把中间结构放在 0x3C00_0000 段），
+     * 一旦 arr 落在 0x3C.. 就直接 return 0、一个节点都不回收。
+     * 现在把 g_ic 之外的三个指针（arr / np / node+0）统一按
+     * 0x3C000000~0x40000000 判断，并且**无论走哪条分支都打一行 `[node]`**，
+     * 把 arr / mask / 回收数 / 当时私有堆空闲字节一次带出来，下一轮真板
+     * 日志就能直接判断是"区间不对"还是"位图本来就空"。 */
     icp = (u32)(void *)g_ic;
-    if (icp < 0x3f000000u || icp >= 0x40000000u) { return 0u; }
-    arr = *(volatile u32 *)(void *)(icp + 20u);
-    if (arr < 0x3f000000u || arr >= 0x40000000u) { return 0u; }
-    mask = *(volatile u32 *)(void *)(arr + 0x12cu);
-    for (i = 1u; i < 32u; i++) {
-        u32 np;
-        if ((mask & (1u << i)) == 0u) { continue; }
-        np = *(volatile u32 *)(void *)(arr + 236u + i * 4u);
-        if (np < 0x3f000000u || np >= 0x40000000u) { continue; }
-        /* node+0 必须是库的 vif/DRAM 指针（`cnx_node_remove` 会解引用
-         * node+0x100+52 = sta index），不是 DRAM 就跳过，绝不错删。 */
-        { u32 n0 = *(volatile u32 *)(void *)np;
-          if (n0 < 0x3f000000u || n0 >= 0x40000000u) { continue; } }
-        cnx_node_remove((void *)np);
-        n = n + 1u;
+    if (icp >= 0x3C000000u && icp < 0x40000000u) {
+        arr = *(volatile u32 *)(void *)(icp + 20u);
     }
-    s3_ets_printf(s3_nodef, n, mask, (int)s3_wh_free());
+    if (arr >= 0x3C000000u && arr < 0x40000000u) {
+        mask = *(volatile u32 *)(void *)(arr + 0x12cu);
+        /* mask 本身也可能是垃圾（arr 指向的结构还没建好）：只保留
+         * 能映射到"节点指针槽"的位由下面的逐个指针检查兜底，这里不清。 */
+        for (i = 1u; i < 32u; i++) {
+            u32 np;
+            if ((mask & (1u << i)) == 0u) { continue; }
+            np = *(volatile u32 *)(void *)(arr + 236u + i * 4u);
+            if (np < 0x3C000000u || np >= 0x40000000u) { continue; }
+            /* node+0 必须是库的 vif/DRAM 指针（`cnx_node_remove` 会解引用
+             * node+0x100+52 = sta index），不是 DRAM 就跳过，绝不错删。 */
+            { u32 n0 = *(volatile u32 *)(void *)np;
+              if (n0 < 0x3C000000u || n0 >= 0x40000000u) { continue; } }
+            cnx_node_remove((void *)np);
+            n = n + 1u;
+        }
+    }
+    s3_ets_printf(s3_nodef, n, mask, (int)s3_wh_free(), arr);
     return n;
 }
 
