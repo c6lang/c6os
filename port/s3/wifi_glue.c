@@ -6088,9 +6088,28 @@ void s3_rx_diag_print(u32 n, u32 ev)
                   (u32)g_s3_pprx, (u32)g_s3_auth_rx[0],
                   (u32)g_s3_auth_rx[2] & 0xFFFFu,
                   (u32)g_s3_auth_rx[3], (u32)g_s3_auth_rx[4]);
-    s3_ets_printf("[rx5] recvmgmt=%u authrx=%u st=%04x\n",
-                  (u32)g_s3_mgmt_diag[3], (u32)g_s3_auth_rx[1],
-                  (u32)g_s3_auth_rx[5]);
+    /* §4310 ★★★★★ **[rx5] 原来打的两个计数器都是死的。**
+     *
+     * `recvmgmt` 用的是 `g_s3_mgmt_diag[3]`，它只在
+     * `lwip/c6_lwip_port.c` 的 `s3_mgmt_rx_*` 钩子里自增，而本构建的
+     * mgmt 帧走 `ppRxPkt → pTxRx[0x3a8] 回调 → sta_input →
+     * sta_recv_mgmt`，不经过那个钩子 ⇒ 恒 0（真板 cap-ab4 里同一时刻
+     * `[z]7 ... bcn=10` 已经证明 beacon 到过 s3_mgm_probe）。
+     * `authrx` 用的 `g_s3_auth_rx[1]` 同样没有任何自增点。
+     *
+     * 改成打**真正在跑**的两级计数器（与 [z]6/[z]7 同源）：
+     *   recvmgmt = g_s3_rxm[0]  —— ppRxPkt 回调（= sta_input 入口）次数
+     *   authrx   = g_s3_mgm[3]  —— 进 sta_recv_mgmt 的 AUTH(0xB0) 次数
+     *   st       = g_s3_mgm[4]  —— 最近一条进库 mgmt 帧的 fc
+     * 判据：recvmgmt>0 ⇒ RX 环→库回调是通的；authrx>0 ⇒ AP 的 AUTH
+     * response 真的到了（不再出现"即使回了也看不见"）。 */
+    {
+        extern volatile u32 g_s3_rxm[8];
+        extern volatile u32 g_s3_mgm[8];
+        s3_ets_printf("[rx5] recvmgmt=%u authrx=%u st=%04x\n",
+                      (u32)g_s3_rxm[0], (u32)g_s3_mgm[3],
+                      (u32)g_s3_mgm[4]);
+    }
     {
         /* §3272 库自己的分发点：`[rx6]` = ppRxPkt → pTxRx->[0x3a8] 回调；
          * `[rx7]` = sta_input → sta_recv_mgmt。两者的 fc/subtype 分布就是
@@ -10784,6 +10803,11 @@ static u32 s3_d6_cst(void)
     return (u32)*(volatile u8 *)(void *)(vf + 0x184u);
 }
 
+/* §4310 `[pm]` TX 完成采样（定义在 `s3_txcf` 之后）。
+ * AUTH 重试窗口的 2 ms 泵在它之前，所以这里先声明。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_pm_sample(void);
+
 /* §4030 当前直连目标信道（`s3_direct_ch_once()` 进入时写入）。
  * 只被 `s3_d6_auth_once()` 的 chm home/current 对齐用：库的
  * `chm_is_at_home_channel` 只比较这两个字节，不同步就会把 AUTH 挂进
@@ -11096,9 +11120,19 @@ void s3_direct_ch_once(u32 ch_in)
         if (tryn > 3u) { s_rx_win = 0u; }
         waitms = (tryn <= 2u) ? 1000u : 2000u;
 
-        /* §4050 A/B/C 交替：1→m1(1M+库原生)、2→m2(原始速率+重复编程)、
-         * 3→m0(1M+重复编程)，之后循环。见 s3_rtf 上方的说明。 */
+        /* §4310 ★★★★★ **A/B 实验默认关闭（步骤 0）。**
+         *
+         * sub-154 为了判"速率/目的 MAC"单变量，让 `tryn % 3` 轮流打
+         * m=0/1/2，其中 m=2 把 AUTH 的 addr1 改成不存在的单播
+         * 02:11:22:33:44:55、m=1 改成 11Mbps —— 也就是说**默认构建里
+         * 有 1/3 的 AUTH 根本没打向真 AP**。本轮的提交路径修复必须
+         * 在"真 AP + 1Mbps"的干净条件下验收，所以默认一律 m=0；
+         * 需要复现 A/B 时定义 `S3_AB_EXP`。 */
+#ifdef S3_AB_EXP
         ar = s3_d6_auth_once(tryn % 3u);
+#else
+        ar = s3_d6_auth_once(0u);
+#endif
         s3_ets_printf(s3_d6_tryf, tryn, ar, (u32)g_s3_mgm[3],
                       (u32)g_s3_mgm[1], s3_d6_cst());
         t0 = s3_w2c_ccount_now();
@@ -11124,6 +11158,9 @@ void s3_direct_ch_once(u32 ch_in)
                     s3_wifi_isr_dispatch();
                     { extern volatile u32 g_isr_poll_pend;
                       g_isr_poll_pend = 0u; }
+                    /* §4310 **判据 1 的采样点。** 原来这里没有 [pm] 采样，
+                     * AUTH 窗口内永远量不到"踢帧→完成"，本轮补上。 */
+                    s3_pm_sample();
                     pk = pk + 1u;
                 }
                 if ((u32)g_s3_mgm[3] != 0u) { resp = 1u; break; }
@@ -11229,6 +11266,57 @@ __attribute__((section(".flash.rodata"), used))
 static const char s3_txcf[] =
     "[pm] n=%u st=%x p0=%x p1=%x p2=%x p3=%x us=%u s=%u%u%u%u\n";
 
+/* §4310 ★★★★★ **[pm] TX 完成采样（本轮判据 1 的出处）。**
+ *
+ * 这段原来内嵌在 `s3_conn_pump_ms()` 里，于是有两个致命问题：
+ *   1) AUTH 重试窗口用的是它**自己**的 2 ms 泵（`s3_direct_ch_once` 里那段
+ *      while），根本不经过 `s3_conn_pump_ms` ⇒ 整个 AUTH 窗口一条 `[pm]`
+ *      都没有（真板 cap-ab4 实证：`[pm]` = 0 行），"踢帧→完成"根本量不到；
+ *   2) 限流计数器用的是 `0x50001E00`，而这两格是 ctx.S 的 `wt_diag`
+ *      （每次任务 tramp 写 sp / a4 / ps / ws / wb）⇒ 一上电就 ≥24，
+ *      就算打印也永远被限流器挡掉，时间戳 `0x50001E10`（= wt_diag[4]）
+ *      也会被窗口诊断当场覆盖。
+ * 现在整体挪成独立函数，两个泵都调；RTC 槽换到没人用的
+ * `0x50001E20..0x50001E2C`：
+ *   +0x20 [pm] 打印计数   +0x24 踢帧时刻(ccount)   +0x28 首读完成 µs
+ *   +0x2C 首读到的状态位
+ * `us=` 的判读：300..4000 = 帧真的排进 PPDU、真的等满 ACK（空口/射频问题）；
+ * 0..20 = 完成位在发射前就置起（提交路径仍没打通）；65535 = 8 ms 内没完成。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_pm_sample(void)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern void hal_mac_clr_txq_state(u32 q, u32 bits);
+    extern u32 s3_w2c_ccount_now(void);
+    volatile u32 *pc = (volatile u32 *)(void *)0x50001E20u;
+    volatile u32 *kt = (volatile u32 *)(void *)0x50001E24u;
+    volatile u32 *ku = (volatile u32 *)(void *)0x50001E28u;
+    u32 stx = *(volatile u32 *)(void *)0x60033cb0u & 0xFu;
+    u32 p0, p1, p2, p3, us2 = 0u, n;
+
+    if (stx == 0u) { return; }
+    p0 = *(volatile u32 *)(void *)0x60034320u;
+    p1 = *(volatile u32 *)(void *)(0x60034320u - 76u);
+    p2 = *(volatile u32 *)(void *)(0x60034320u - 152u);
+    p3 = *(volatile u32 *)(void *)(0x60034320u - 228u);
+    if (*kt != 0u) {
+        /* 优先用 `s3_tx_ppdu_kick` 里首读完成位的实测 µs（分辨率 1 µs），
+         * 退而求其次才用"现在 - 踢帧"（泵的 2 ms 粒度）。 */
+        us2 = (*ku != 0u) ? *ku : 0xFFFFu;
+        *kt = 0u;
+        *ku = 0u;
+    }
+    if (*pc > 1000u) { *pc = 0u; }   /* RTC 跨复位保留：垃圾值重置 */
+    n = *pc;
+    if (n < 60u) {
+        *pc = n + 1u;
+        s3_ets_printf(s3_txcf, n + 1u, stx, p0, p1, p2, p3, us2,
+                      (p0 >> 12) & 0xFu, (p1 >> 12) & 0xFu,
+                      (p2 >> 12) & 0xFu, (p3 >> 12) & 0xFu);
+    }
+    hal_mac_clr_txq_state(2u, stx);
+}
+
 /* 轮间/等待用泵：与 `s3_chan_sweep()` 驻留期、`s3_direct_ch_once()` AUTH
  * 重试期**同一套已验证组合**（§4025：s3_wifi_isr_poll 内含 RX 成功处理 +
  * rearm，s3_wifi_isr_dispatch 走库 WiFi ISR），每 2 ms 一次；每 500 ms
@@ -11251,56 +11339,12 @@ static void s3_conn_pump_ms(u32 ms)
             s3_wifi_isr_dispatch();
             { extern volatile u32 g_isr_poll_pend;
               g_isr_poll_pend = 0u; }
-            /* §4120 ★★★★★ **TX 完成的"硬读数"：PMD[15:12] 是 ACK 判决。**
-             *
-             * `lmacProcessTxComplete` 的处理链（`lmacProcessTxSuccess` /
-             * `lmacProcessAckTimeout`）在本端口环境下**不可直接调**：真板
-             * cap-ab 里它在第一次泵的 200 ms 内就把板子带进
-             * `TRAP pc=4038xxxx vaddr=00000004`（对 0 指针 +4 读），并且
-             * `s3_direct_ch_once` 再也回不到 `[d6] try=` —— 库的完成处理
-             * 依赖 ppTask 上下文里的队列状态，端口抢着调会踩空。
-             *
-             * 改为**只采样、不接管**：把待处理队列的 PMD 原字读出来，
-             * bits[15:12] 就是 MAC 的发送判决（0=TxSuccess/收到 ACK，
-             * 5=AckTimeout），然后按老办法 W1C 清掉，让队列能继续发下一帧。
-             * 这样每个 AUTH（A/B）都有一行 `[pm]` 与之对应，A/B 判据不再依赖
-             * `[ack]` 15 ms 采样的运气。 */
-            {
-                extern int s3_ets_printf(const char *, ...);
-                extern void hal_mac_clr_txq_state(u32 q, u32 bits);
-                volatile u32 *rtc = (volatile u32 *)(void *)0x50001E00u;
-                u32 stx = *(volatile u32 *)(void *)0x60033cb0u & 0xFu;
-                if (stx != 0u) {
-                    u32 p0 = *(volatile u32 *)(void *)0x60034320u;
-                    u32 p1 = *(volatile u32 *)(void *)(0x60034320u - 76u);
-                    u32 p2 = *(volatile u32 *)(void *)(0x60034320u - 152u);
-                    u32 p3 = *(volatile u32 *)(void *)(0x60034320u - 228u);
-                    {
-                        /* §4120 **PPDU 上空中耗时**：从 `hal_mac_txq_enable`
-                         * 那一刻（s3_tx_ppdu_kick 记的 ccount）到完成位出现。
-                         *   34 字节 @1Mbps ≈ 272µs（+SIFS/ACK ≈ 300µs）
-                         *   ⇒ 300..4000µs = 帧真的发上空中、真的等满了 ACK 超时
-                         *   ⇒ 空口上没有 AP 回应（功率/PLCP/链路）。
-                         *   0..20µs = 帧根本没上空中，MAC 立刻报 AckTimeout
-                         *   ⇒ PHY/TXQ 配置问题，不是空口问题。 */
-                        extern u32 s3_w2c_ccount_now(void);
-                        volatile u32 *kt = (volatile u32 *)(void *)0x50001E10u;
-                        u32 us2 = 0u;
-                        if (*kt != 0u) {
-                            us2 = (s3_w2c_ccount_now() - *kt) / 240u;
-                            *kt = 0u;
-                        }
-                        if (*rtc < 24u) {
-                            *rtc = *rtc + 1u;
-                            s3_ets_printf(s3_txcf, *rtc, stx, p0, p1, p2, p3,
-                                us2,
-                                (p0 >> 12) & 0xFu, (p1 >> 12) & 0xFu,
-                                (p2 >> 12) & 0xFu, (p3 >> 12) & 0xFu);
-                        }
-                    }
-                    hal_mac_clr_txq_state(2u, stx);
-                }
-            }
+            /* §4310 TX 完成采样已抽成 `s3_pm_sample()`（AUTH 重试窗口的泵
+             * 也调同一个函数，判据 1 在两个泵里都能落地）。
+             * 只采样、不接管：`lmacProcessTxComplete` 在本端口环境里
+             * 一调就 TRAP（真板 cap-ab：TRAP pc=4038xxxx vaddr=00000004），
+             * 所以这里只读 PMD + 按 W1C 清状态位。 */
+            s3_pm_sample();
         }
         if ((t - tl) >= (240000u * 500u)) {
             tl = t;
@@ -17948,6 +17992,78 @@ S3_TFR static const char s3_abf[] =
 S3_TFR static const char s3_fdf[] =
     "[fd] rv=%d eb=%x ac=%u fd=%u hd=%x tl=%x\n";
 
+/* ==========================================================================
+ * §4310 ★★★★★ **手工提交路径补上真 `ppTxPkt` 的两步动作。**
+ *
+ * 端口为什么不直接让库发：ROM `ppTxPkt`(0x4003d740) 的 `ppMapTxQueue`
+ * 在本镜像里返回的不是 1（ROM 只认 1=入队/2=丢弃），所以它走"静默返回 0"
+ * 的分支 —— 帧**已经被链进 AC 队列**，但永远没有人 `lmacTxFrame`。
+ * 端口的替代方案是"从 AC 链表摘下来，自己调 lmacTxFrame"。但真
+ * `ppTxPkt` 在 `lmacTxFrame` **之前**还有一步，被这个手工路径漏掉了：
+ *
+ *     0x4003d820（真正提交分支）第一件事：
+ *         a9 = *(u32*)(eb + 44)                  ; eb->desc（= lmac）
+ *         *(u32*)(a9 + 24) = *(u32*)0x60035000   ; ★ MAC 时间戳
+ *         *(u32*)(eb + 40) = 0                   ; next = 0
+ *
+ * 所有"返回 0/丢弃"的分支都不写它（这也是 §2468 当初用 desc+24 是否非 0
+ * 来判定"真提交"的原因）。我们绕过那一支 ⇒ MAC 拿到的发送起始时间戳恒 0，
+ * 帧的发送窗口/ACK 定时全部按"早已过期"处理：真板 cap-ab4 每次 AUTH 都是
+ * `s=5` AckTimeout 且 `us=1..2µs`（34B@1Mbps 真发射应 ≈300-400µs），
+ * 也就是说 MAC 在帧还没上天之前就把"等待 ACK"走完了。
+ * ========================================================================== */
+__attribute__((section(".flash.text"), noinline))
+static void s3_tx_stamp(u32 eb)
+{
+    u32 lm;
+    if (eb < 0x3f000000u || eb >= 0x40000000u) { return; }
+    lm = *(volatile u32 *)(void *)(eb + 44u);
+    if (lm >= 0x3f000000u && lm < 0x40000000u) {
+        *(volatile u32 *)(void *)(lm + 24u) =
+            *(volatile u32 *)(void *)0x60035000u;
+    }
+    /* ROM 入队那段也会把 eb 的 next 指针清 0；摘链之后补上，避免
+     * `lmacSetTxFrame` 顺着旧的链表指针再拉一帧。 */
+    *(volatile u32 *)(void *)(eb + 40u) = 0u;
+}
+
+/* §4310 ★★★★★ **判据 1：踢帧 → MAC 完成位 的首读延迟（µs）。**
+ *
+ * 在 `lmacTxFrame`（库内部已做完 PPDU 编程 + TXQ enable）返回后立刻
+ * 紧等完成位，而不是等到 2 ms 之后由泵去"看到"它 —— 泵的粒度会把
+ * 1-2 µs 的"立即完成"和 300-400 µs 的真发射混成同一个 0-2000 的数。
+ * 结果写 RTC 0x50001E24(踢帧时刻)/0x50001E28(µs)/0x50001E2C(状态位)，
+ * 由 `s3_pm_sample()` 在 `[pm] us=` 里打出来。
+ * 只有管理帧手工路径（`st == 0`）调用；数据帧不等。
+ * 进入时若完成位已经是 1（上一帧的残留），直接放弃本次测量，避免把
+ * 别人的完当成自己的。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_tx_done_measure(void)
+{
+    extern u32 s3_w2c_ccount_now(void);
+    volatile u32 *kt = (volatile u32 *)(void *)0x50001E24u;
+    volatile u32 *ku = (volatile u32 *)(void *)0x50001E28u;
+    volatile u32 *ks = (volatile u32 *)(void *)0x50001E2Cu;
+    u32 t0, now;
+
+    *kt = 0u;
+    *ku = 0u;
+    *ks = 0u;
+    if ((*(volatile u32 *)(void *)0x60033cb0u & 0xFu) != 0u) { return; }
+    t0 = s3_w2c_ccount_now();
+    *kt = t0;
+    /* 上限 8 ms：1Mbps 34B（≈300µs）+ ACK/SIFS + 若干次重传都覆盖得住；
+     * 8 ms 还没有完成位 = 65535（`s3_pm_sample` 里的哨兵）。 */
+    while ((now = (s3_w2c_ccount_now() - t0)) < (240000u * 8u)) {
+        u32 stx = *(volatile u32 *)(void *)0x60033cb0u & 0xFu;
+        if (stx != 0u) {
+            *ks = stx;
+            *ku = now / 240u;
+            break;
+        }
+    }
+}
+
 __attribute__((section(".flash.text"), noinline))
 void s3_tx_frame_dump(u32 eb, int rv)
 {
@@ -18074,12 +18190,16 @@ void s3_tx_frame_dump(u32 eb, int rv)
          * 速率是唯一还没动过的 PHY 变量：
          *   m=0/2 → 0 = legacy 1Mbps CCK（基线）
          *   m=1   → 3 = legacy 11Mbps CCK（若 11M 能被 ACK 而 1M 不能
-         *           ⇒ CCK-1M 这一档的功率/增益表坏了，直接找到修复点） */
+         *           ⇒ CCK-1M 这一档的功率/增益表坏了，直接找到修复点）
+         *
+         * §4310 **默认构建关掉 A/B**：一律 1Mbps（m=0 基线）。要复现
+         * 11Mbps 单变量实验时定义 `S3_AB_EXP`。 */
+        *(volatile u8 *)(void *)(lm + 12u) = 0u;
+#ifdef S3_AB_EXP
         if (s_tx_mode == 1u) {
             *(volatile u8 *)(void *)(lm + 12u) = 3u;
-        } else {
-            *(volatile u8 *)(void *)(lm + 12u) = 0u;
         }
+#endif
         rcf = (u32)*(volatile u8 *)(void *)(lm + 12u);
         st0 = *(volatile u32 *)(void *)0x60033cb0u & 0xFu;
         pm0 = 0u; s0 = 0u;
@@ -18151,6 +18271,9 @@ void s3_tx_frame_dump(u32 eb, int rv)
                 *(volatile u8 *)(void *)(inst + ac * 40u + 18u) = 0u;
             }
             s_im_n = s_im_n + 1u;
+            /* §4310 **真 ppTxPkt 在 lmacTxFrame 之前写的 MAC 时间戳。**
+             * 漏了它 ⇒ ACK 窗口按"已过期"处理（s=5/立即完成）。 */
+            s3_tx_stamp(eb);
             lmacTxFrame((void *)eb, (int)ac);
             { extern void s3_tx_ppdu_kick(u32, u32, u32);
               s3_tx_ppdu_kick(eb, ac, 0u); }
@@ -18199,15 +18322,31 @@ void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
     st4[2] = 0u;
     st4[3] = 0u;
     pr = 0;
-    /* §4120 **PPDU 起跑时刻**（只记 d6 AUTH 窗口内的帧，probe 不干扰）。 */
-    if (s_tx_mode != 0u) {
-        extern u32 s3_w2c_ccount_now(void);
-        *(volatile u32 *)(void *)0x50001E10u = s3_w2c_ccount_now();
-    }
-    if (s_tx_mode != 1u) {
-        pr = hal_mac_tx_set_ppdu((void *)st4, 0u);
-        hal_mac_txq_enable(ac);
-    }
+    /* §4310 ★★★★★ **PPDU 编程改成"只让库编程"（默认）。**
+     *
+     * 本函数的所有调用点都在 `lmacTxFrame` **之后**，而 lmacTxFrame 内部
+     * 已经把 `lmacSetTxFrame → hal_mac_tx_set_ppdu → hal_mac_txq_enable`
+     * 全部做完。端口再用 `st4[4]`（只有 16 字节）二次编程时，
+     * `mac_tx_set_txop_q` 读的是 `*(u8*)(st+29)`（越界栈垃圾），把垃圾
+     * 写进 PLCP1[31:24]（TXOP 队列号）；而且对一个已被硬件消费的 TXQ
+     * 再 enable 一次。真板 cap-ab4 的现场就是：
+     *     [t3] pl=3022 q=c16d25b8        ← 库编程后 PLCP0=3022、TXQ owner=1
+     *     [t4] pl=3022/4000e0 q=16d25b8  ← 端口二次编程把 PLCP1 从库写的
+     *                                       0x400020 改成 0x4000e0，而 TXQ
+     *                                       此刻已被硬件消费（owner=0）
+     * 这段双次编程正是"帧没真正上空中"的最可疑来源，默认不再执行；
+     * 要复现历史行为定义 `S3_TX_DOUBLE_PROG`。 */
+#ifdef S3_TX_DOUBLE_PROG
+    pr = hal_mac_tx_set_ppdu((void *)st4, 0u);
+    hal_mac_txq_enable(ac);
+#else
+    (void)st4;
+    (void)hal_mac_tx_set_ppdu;
+    (void)hal_mac_txq_enable;
+#endif
+    /* §4310 **判据 1：踢帧→完成的首读延迟。**
+     * 管理帧手工路径（st==0，AUTH/assoc）才量；数据帧（0xDA7A）不等。 */
+    if (st == 0u) { s3_tx_done_measure(); }
     /* §3810 ★★★★★ **数据帧（M2/M4）也要打 [t3]..[t5]。**
      *
      * 老门限 `g_s3_drain[1] > 3` 只对**前 3 次 lmacTxFrame** 放行，
@@ -18408,6 +18547,9 @@ int s3_tx_data_kick(u32 eb)
     }
     {
         int rv = 0;
+        /* §4310 同样补上真 ppTxPkt 的 MAC 时间戳（数据帧 M2/M4 也走这条
+         * 手工提交路径，缺它同样会被 MAC 判成"发送窗口已过期"）。 */
+        s3_tx_stamp(eb);
         lmacTxFrame((void *)eb, (int)ac);
         /* lmacTxFrame 的 C 原型是 void；这里直接读 Xtensa ABI 的返回寄存器
          * a2（仅作诊断，不参与判据）。 */
@@ -18793,17 +18935,33 @@ int __wrap_ic_tx_pkt(u32 a)
                      *
                      * 注意：开机时库自己那条 AUTH（s_tx_mode=0，ch6）也会
                      * 落到 k=0 分支，相当于多一个"目标 AP 不在 ch6"的对照。 */
+                    /* §4310 ★★★★★ **A/B 实验默认关闭（步骤 0）。**
+                     *
+                     * sub-154 的这一段在默认构建里也会按 `s_tx_mode` 轮换：
+                     * 1/3 的 AUTH 被打到不存在的单播 `02:11:22:33:44:55`、
+                     * 1/3 被改成 11Mbps（见上方 §4120 的说明）。本轮的
+                     * 提交路径验收必须在"真 AP + 1Mbps"的干净条件下做，
+                     * 所以整段用 `S3_AB_EXP` 隔离，**默认不定义** ⇒ 永远
+                     * 只写 k=0（真 AP `dc:d8:7c:5a:7a:46`）的 DA。
+                     *
+                     * ★ 字节序血泪坑：帧里 MAC 是**内存字节序**，而 `[t1]`
+                     * 打的是 LE u32 的数值。AP 的 BSSID 实为
+                     * `dc d8 7c 5a 7a 46`，在 `[t1]` 里显示成
+                     * `a1=5a7cd8dc467a` —— 上一版照着打印值去写 p_[4..9]，
+                     * 结果把 DA 写反了（真板 `[ab] da=dcd87c5a7a46` 当场抓到）。
+                     * 这里一律按**内存字节**写。 */
+#ifdef S3_AB_EXP
                     {
                         u32 kk = s_tx_mode & 3u;
-                        if (kk == 0u) {
+                        if (kk == 1u) {
                             p_[4] = 0xdcu; p_[5] = 0xd8u; p_[6] = 0x7cu;
                             p_[7] = 0x5au; p_[8] = 0x7au; p_[9] = 0x46u;
-                        } else if (kk == 1u) {
-                            p_[4] = 0xdcu; p_[5] = 0xd8u; p_[6] = 0x7cu;
-                            p_[7] = 0x5au; p_[8] = 0x7au; p_[9] = 0x46u;
-                        } else {
+                        } else if (kk == 2u || kk == 3u) {
                             p_[4] = 0x02u; p_[5] = 0x11u; p_[6] = 0x22u;
                             p_[7] = 0x33u; p_[8] = 0x44u; p_[9] = 0x55u;
+                        } else {
+                            p_[4] = 0xdcu; p_[5] = 0xd8u; p_[6] = 0x7cu;
+                            p_[7] = 0x5au; p_[8] = 0x7au; p_[9] = 0x46u;
                         }
                         s3_ets_printf(s3_abf, kk,
                             (u32)p_[4] | ((u32)p_[5] << 8)
@@ -18811,6 +18969,11 @@ int __wrap_ic_tx_pkt(u32 a)
                             (u32)p_[8] | ((u32)p_[9] << 8),
                             (u32)p_[22] | ((u32)p_[23] << 8));
                     }
+#else
+                    /* 默认：k=0，只发真 AP。 */
+                    p_[4] = 0xdcu; p_[5] = 0xd8u; p_[6] = 0x7cu;
+                    p_[7] = 0x5au; p_[8] = 0x7au; p_[9] = 0x46u;
+#endif
                     /* §2475 ★★★ **订正：`eb+22` 不是 PPDU 长度。**
                      *
                      * 我一度以为 `l16ui a8, eb, 22` 取的是 PPDU 总长，
