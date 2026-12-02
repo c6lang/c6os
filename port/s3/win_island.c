@@ -1009,8 +1009,31 @@ int s3_win_phy_enable(void)
     { extern volatile u32 g_s3_phy_path; g_s3_phy_path = (s_phy_calibrated != 0u) ? 2u : 1u; }
 #endif
     if (s_phy_calibrated != 0u) {
-        s3_ets_printf("[phy] phy_wakeup_init（已校准，跳过重复标定）\n");
-        phy_wakeup_init();
+        /* §4430 ★★★★★ **重复 enable 必须和 IDF 一样是"什么都不做"。**
+         *
+         * 依据：IDF 参考固件 ELF（带符号）里 `esp_phy_enable` @0x42063df4
+         * 的第一句就是
+         *     42063e00  call8  phy_get_modem_flag
+         *     42063e03  bnez  a10, 42063e69      ; flag != 0 ⇒ 直接跳到收尾
+         * 也就是**只有第一次 enable 才做 common_clock/module_enable/
+         * esp_phy_load_cal_and_init/track_pll_init/ant**；flag 非 0 时
+         * 只做 `phy_set_modem_flag(modem)` + `phy_track_pll()`（= 本函数结尾
+         * 那句 `phy_param_track_tot(1,0)`，二者机器码等价：IDF 的
+         * `phy_track_pll_internal` @0x42063ec8 就是 `phy_param_track_tot(1,0)`）。
+         *
+         * `phy_digital_regs_load()` 也**不在**这条路径上——它只在
+         * "flag==0 且 s_is_phy_calibrated!=0"（即 disable 过、但已校准过）
+         * 时才跑，正常流程（从不 disable）根本不执行。
+         *
+         * 端口原来在这里调 `phy_wakeup_init()`：那是**旧版 IDF 的语义**，
+         * 这份参考固件里根本没有这个调用点。而 `_phy_enable` 按端口自己的
+         * 真板日志在 scan start 之前还会再回调一次（§703 line 164）——
+         * 于是我们在**每次扫描/关联前**都重新按默认值冲一遍 PHY 数字/RF 状态，
+         * 把标定得到的 TX 链路系数（PA bias / IQ / 功率表）覆盖回默认值，
+         * 紧接着发出去的 AUTH 帧自然解不出来（`[ack] s=5`），而 RX 用默认值
+         * 照样能收——与"帧内容/提交路径/信道全对、就是不上空口"完全吻合。
+         * 这与 §703 修掉的是同一类问题（重复回调重复做初始化），这里把它做完。 */
+        s3_ets_printf("[phy] repeat enable: no-op (IDF flag!=0 semantics)\n");
 #ifdef S3_SNAP_PHY
         { extern void s3_snap_phy(void); s3_snap_phy(); }
 #endif
