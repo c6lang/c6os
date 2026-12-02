@@ -10456,6 +10456,87 @@ static const char s3_d6_pf[] = "[d6] p=%u auth=%u cst=%u\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_pinf[] = "[pin] ch=%u b=0\n";
 
+/* ==========================================================================
+ * §4050 P0 取证：速率 / PPDU / **ACK**
+ *
+ * 本轮静态取证（交叉验证过的反汇编结论）：
+ *   · `mac_tx_set_plcp1`(0x4202e8f8) 的速率码 = `*(u8*)(eb->lmac + 12)`；
+ *     0..3=CCK 1/2/5.5/11M，4..7=CCK-short，8..15=OFDM，16..31=HT。
+ *   · `lmacTxFrame`(0x4038150c) **内部已经做完全部 PPDU 编程**：
+ *     0x4038166e call `lmacSetTxFrame`(0x40383400) → 内部 0x40383593
+ *     call `hal_mac_tx_set_ppdu`；末尾 0x403816d6 还自己调
+ *     `hal_mac_txq_enable(*(u8*)(inst+4))`。端口在 `s3_tx_ppdu_kick` 里
+ *     **又**用只有 16 字节的 `st4[4]` 去喂 `mac_tx_set_txop_q`，而它读
+ *     `*(u8*)(st+29)`（越界栈垃圾）：<3 时把垃圾写进 PLCP1[31:24]（TXOP
+ *     队列号）⇒ 第二轮编程可能改写/重发一帧。
+ *   ⇒ 三种模式交替上空口（同一信道、同一帧内容，唯一变量是速率/编程）：
+ *     m=0 速率 1M + 端口重复编程   （当前行为）
+ *     m=1 速率 1M + **不**重复编程 （库原生路径）
+ *     m=2 原始速率 + 端口重复编程  （历史行为）
+ *
+ * **ACK 判据**：`hal_mac_get_txq_state(2)` 读 `0x60033cb0 & 0xF`（每个 AC
+ * 一位"完成待处理"）；`hal_mac_get_txq_pmd(q)` 读 `0x60034320 - q*76`，
+ * bits[15:12] 经 `lmacProcessTxComplete`(0x40382f10) 跳表
+ * (0x3fcb7c54) 分派：0=TxSuccess(**收到 ACK**)、1=RtsError、2=CtsTimeout、
+ * 3=库内部告警、4=TxError、5=AckTimeout(**发了但没 ACK**)。≥6 库会打日志
+ * 后死循环。清状态用库自己的 `hal_mac_clr_txq_state(2,bits)`
+ * （读改写 `0x60033cac`，W1C）。采样在 send 之后立刻做 ⇒ `st=0` 就是
+ * "MAC 连发送完成都没报"。
+ * ========================================================================== */
+__attribute__((section(".bss"))) static u32 s_tx_mode;   /* 0/1/2，见上 */
+__attribute__((section(".bss"))) static u32 s_rt_n;      /* [rt] 限流 */
+__attribute__((section(".bss"))) static u32 s_ack_n;     /* [ack] 限流 */
+__attribute__((section(".bss"))) static u32 s_im_n;      /* ic_tx_pkt 里"入队即发"次数 */
+__attribute__((section(".bss"))) static u32 s_d6_cap;    /* 启动期 AUTH 轮数上限 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_rtf[] =
+    "[rt] m=%u eb=%x lm=%x d0=%x d4=%x d16=%x rc=%u rcf=%u e36=%x bw=%u ch=%u st=%x s=%u qh=%x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ackf[] =
+    "[ack] m=%u w=%u st=%x q=%u pmd=%x s=%u im=%u dr=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_nodef[] = "[node] n=%u mask=%x f=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_btf[] = "[bt] begin ch=%u auth=%u cst=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_btf2[] = "[bt] end auth=%u cst=%u w2=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_btpf[] = "[bt] tp set=%d get=%d v=%u\n";
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_ack_clear(void)
+{
+    extern void hal_mac_clr_txq_state(u32 q, u32 bits);
+    hal_mac_clr_txq_state(2u, 0xFu);
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_ack_probe(u32 mode, u32 ms)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern u32 s3_w2c_ccount_now(void);
+    extern void hal_mac_clr_txq_state(u32 q, u32 bits);
+    extern volatile u32 g_s3_drain[];
+    u32 t0, st = 0u, q = 0u, pm = 0u, s = 0u;
+
+    if (s_ack_n >= 16u) { return; }
+    s_ack_n = s_ack_n + 1u;
+    t0 = s3_w2c_ccount_now();
+    while ((s3_w2c_ccount_now() - t0) < (240000u * ms)) {
+        st = *(volatile u32 *)(void *)0x60033cb0u & 0xFu;
+        if (st != 0u) { break; }
+    }
+    while (q < 4u && (st & (1u << q)) == 0u) { q = q + 1u; }
+    if (st != 0u) {
+        if (q >= 4u) { q = 3u; }
+        pm = *(volatile u32 *)(void *)(0x60034320u - q * 76u);
+        s = (pm >> 12) & 0xFu;
+        hal_mac_clr_txq_state(2u, st);
+    }
+    s3_ets_printf(s3_ackf, mode, ms, st, q, pm, s,
+                  s_im_n, (u32)g_s3_drain[1]);
+}
+
 /* 读库的 connect status（`vif+0x184`，0=未连接、1=连接中/已认证）。
  * 读不到时返回 0xFF，避免误判成"已连接"。 */
 __attribute__((section(".flash.text"), noinline))
@@ -10487,7 +10568,7 @@ static u32 s_d6_ch;                /* 0 = 未设置；`s3_d6_auth_once` 遇到�
  *   4) `s3_eb_unstick(0)` 归还扫描泄漏的 EB 配额，再 `send_mgmt`。
  * 成功返回 0（帧已进 MAC），失败返回库的返回值。 */
 __attribute__((section(".flash.text"), noinline))
-static int s3_d6_auth_once(void)
+static int s3_d6_auth_once(u32 mode)
 {
     extern unsigned char g_ic[];
     extern int ieee80211_send_mgmt(void *n, int t, int a);
@@ -10537,6 +10618,33 @@ static int s3_d6_auth_once(void)
      * 都有地方落。 */
     s3_ext_reset();
     { extern void s3_eb_arm(void); s3_eb_arm(); }
+    /* §4054 ★★★★★ **发 AUTH 前显式设一次 20dBm，并把返回值/回读打出来。**
+     *
+     * 真板 cap-rt/cap-rt2 定案：AUTH 终于进了 lmacTxFrame（`im` 递增）后，
+     * TXQ 完成状态 = `st=1`、PMD[15:12] = **5 = AckTimeout** —— 也就是
+     * MAC 把帧发出去了（至少排进了 PPDU），但 **AP 连 ACK 都没有**。
+     * 帧本身是 1Mbps CCK 34 字节（`rc=0`，历史 `[t7] rate=0 ch=10 len=34`），
+     * 只要空口上真有能量，几米外的 AP 不可能解不出来 ⇒ 剩下的最大嫌疑是
+     * **射频没有辐射功率**。而 `[bt] tp set=-1 get=-1` 证明
+     * `esp_wifi_set_max_tx_power(80)` 在 `s3_conn_once()` 之前**从未被调用**
+     * （`S3_SET_TXPOWER` 那段在 `s3_timer_sweep()` 里，晚于本路径）。
+     * 这里在每次发 AUTH 前补一次，打 `[bt] tp set=get= v=` 做判据。 */
+    {
+        extern int esp_wifi_set_max_tx_power(int p);
+        extern int esp_wifi_get_max_tx_power(void *out);
+        extern volatile u32 g_s3_tp_set, g_s3_tp_get, g_s3_tp_val;
+        u8 tpv = 0u;
+        g_s3_tp_set = (u32)(int)esp_wifi_set_max_tx_power(80);
+        g_s3_tp_get = (u32)(int)esp_wifi_get_max_tx_power((void *)&tpv);
+        g_s3_tp_val = (u32)tpv;
+        if (s_ack_n < 16u) {
+            extern int s3_ets_printf(const char *, ...);
+            s3_ets_printf(s3_btpf, (int)g_s3_tp_set, (int)g_s3_tp_get,
+                          (u32)g_s3_tp_val);
+        }
+    }
+    s_tx_mode = mode;
+    s3_ack_clear();
     ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
     if (ar != 0) {
         /* §3932 只在失败时才归还 EB 配额再试一次。
@@ -10548,9 +10656,17 @@ static int s3_d6_auth_once(void)
          * kick 已经做过一次配额回收，稳态下不必再动。 */
         extern void s3_eb_unstick(int do_print);
         s3_eb_unstick(0);
+        s3_ack_clear();
         ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
     }
-    if (ar == 0) { *(volatile u32 *)(void *)0x500003E4u = 0u; }
+    if (ar == 0) {
+        *(volatile u32 *)(void *)0x500003E4u = 0u;
+        /* §4050 **AUTH 是否被 ACK 的唯一硬证据**：发送完成后立刻采
+         * TXQ 完成状态 + PMD[15:12]。15 ms 覆盖 1Mbps 34 字节帧
+         * （≈300µs）+ SIFS/ACK（≈250µs）+ EDCA 退避。 */
+        s3_ack_probe(mode, 15u);
+    }
+    s_tx_mode = 0u;
     return ar;
 }
 
@@ -10705,7 +10821,8 @@ void s3_direct_ch_once(u32 ch_in)
     s_rx_dedup_n = 0u;
     s_rx_win_n = 0u;
     { u32 q; for (q = 0u; q < 8u; q++) { s_rx_dedup[q] = 0u; } }
-    maxtry = (pin_ok != 0u) ? 20u : 4u;      /* §4043 空听没验到 ⇒ 只试 4 轮 */
+    maxtry = (s_d6_cap != 0u) ? s_d6_cap
+           : ((pin_ok != 0u) ? 20u : 4u);  /* §4043 空听没验到 ⇒ 只试 4 轮 */
     for (tryn = 1u; tryn <= maxtry; tryn++) {
         u32 t0, waitms;
         int ar;
@@ -10716,7 +10833,9 @@ void s3_direct_ch_once(u32 ch_in)
         if (tryn > 3u) { s_rx_win = 0u; }
         waitms = (tryn <= 2u) ? 1000u : 2000u;
 
-        ar = s3_d6_auth_once();
+        /* §4050 A/B/C 交替：1→m1(1M+库原生)、2→m2(原始速率+重复编程)、
+         * 3→m0(1M+重复编程)，之后循环。见 s3_rtf 上方的说明。 */
+        ar = s3_d6_auth_once(tryn % 3u);
         s3_ets_printf(s3_d6_tryf, tryn, ar, (u32)g_s3_mgm[3],
                       (u32)g_s3_mgm[1], s3_d6_cst());
         t0 = s3_w2c_ccount_now();
@@ -10873,6 +10992,49 @@ static void s3_conn_pump_ms(u32 ms)
     s3_d6_timer_drain();
 }
 
+/* §4051 **每轮把库为扫到的 AP 建的 968B 节点还回私有堆。**
+ *
+ * `cnx_node_alloc`(0x4205285c) 反汇编：
+ *     movi a10, 0x3c8 (968) ; a8 = g_osi_funcs_p->0x174 (槽 93 = _wifi_zalloc)
+ *     a6 = *(u32*)(g_ic+20) + 4*idx ; *(u32*)(a6+236) = node
+ *     *(u32*)(g_ic+20 + 0x12c) |= (1<<idx)      ; 占用位图
+ * 释放走 `cnx_node_remove`(0x4205291c) → `g_osi_funcs_p->176` (槽 44 =
+ * `osi_free` → `s3_wh_free`)。端口从不调 remove ⇒ 每轮 sweep 里**每个新
+ * BSSID** 都永久吃掉 968 字节（真板 ~8KB/轮，第 4 轮起私有堆只剩 80B，
+ * assoc req 的 104B 构造不出来）。这里按库自己的索引把非空节点交给库
+ * 自己的 remove。只在**扫描前**调用，不碰命中 AP 正在用的节点。 */
+__attribute__((section(".flash.text"), noinline))
+static u32 s3_node_reap(void)
+{
+    extern int s3_ets_printf(const char *, ...);
+    extern void cnx_node_remove(void *np);
+    extern unsigned char g_ic[];
+    u32 icp, arr, mask, i, n = 0u;
+
+    /* §4051 **必须用符号取 g_ic**：本轮第一次实现把上一版反汇编里的
+     * 0x3fcd7c1c 写死，而新增的 .bss 变量让 g_ic 地址后移 ⇒ 函数一进来
+     * 就判定"非 DRAM"返回，`[node]` 一行都没打（真板 cap-rt 实证）。 */
+    icp = (u32)(void *)g_ic;
+    if (icp < 0x3f000000u || icp >= 0x40000000u) { return 0u; }
+    arr = *(volatile u32 *)(void *)(icp + 20u);
+    if (arr < 0x3f000000u || arr >= 0x40000000u) { return 0u; }
+    mask = *(volatile u32 *)(void *)(arr + 0x12cu);
+    for (i = 1u; i < 32u; i++) {
+        u32 np;
+        if ((mask & (1u << i)) == 0u) { continue; }
+        np = *(volatile u32 *)(void *)(arr + 236u + i * 4u);
+        if (np < 0x3f000000u || np >= 0x40000000u) { continue; }
+        /* node+0 必须是库的 vif/DRAM 指针（`cnx_node_remove` 会解引用
+         * node+0x100+52 = sta index），不是 DRAM 就跳过，绝不错删。 */
+        { u32 n0 = *(volatile u32 *)(void *)np;
+          if (n0 < 0x3f000000u || n0 >= 0x40000000u) { continue; } }
+        cnx_node_remove((void *)np);
+        n = n + 1u;
+    }
+    s3_ets_printf(s3_nodef, n, mask, (int)s3_wh_free());
+    return n;
+}
+
 __attribute__((section(".flash.text"), noinline))
 void s3_conn_once(void)
 {
@@ -10903,10 +11065,35 @@ void s3_conn_once(void)
      *   · 每次发 AUTH / 定向 probe 前由 `s3_eb_arm()` 按需补回链头。
      * 判据行：`[eb] pre r=0 n=N h=.. u=.. l=.. f=..`（f = 当时的堆空闲字节）。 */
     { extern void s3_eb_prebuild(void); s3_eb_prebuild(); }
+    /* §4052 **健康期 AUTH 对照（唯一变量分离）。**
+     *
+     * 历史记录里 AUTH 曾经成功上过空口（`[atx] r=0 tx=1`、`[t7] ch=6
+     * len=34`），但那时是开机不久、私有堆还健康。本轮 HIT 时的 AUTH
+     * 全部 `[pt] resp=0 / [rx] AUTH=0`，既可能是速率/PPDU 配置，也可能是
+     * "扫了 7 轮之后射频/功率/堆状态变了"。这里在**第一轮 sweep 之前**
+     * 就直接在目标 AP 的信道（历史命中 ch10）发一轮 AUTH，用同一套
+     * `[rt]/[ack]` 判据记录速率与 ACK，作为 HIT 时刻的对照。
+     * 轮数限到 6（≈15 s），不会吃掉守候窗口。 */
+    {
+        extern volatile u32 g_s3_mgm[8];
+        extern volatile u32 g_s3_tp_set, g_s3_tp_get, g_s3_tp_val;
+        s3_ets_printf(s3_btf, 10u, (u32)g_s3_mgm[3], s3_d6_cst());
+        s3_ets_printf(s3_btpf, (int)g_s3_tp_set, (int)g_s3_tp_get,
+                      (u32)g_s3_tp_val);
+        s_d6_cap = 6u;
+        s3_direct_ch_once(10u);
+        s_d6_cap = 0u;
+        s3_ets_printf(s3_btf2, (u32)g_s3_mgm[3], s3_d6_cst(),
+                      (u32)c6_wpa_supp_state());
+    }
     /* 每轮最多 64 轮；时间预算 450 s（见上：分段累加，避免 u32 ccount 回绕）。 */
     for (round = 1u; round <= 64u; round++) {
         u32 ch, t0;
         if (used >= 450000u) { break; }
+        /* §4051 ★ 扫描前先把上一轮库为各 AP 建的 968B 节点还回私有堆。
+         * 这是 P1 的核心：HIT 时私有堆必须还有 ≥512B 给 assoc req（104B）
+         * 和后续握手用。放在扫描**之前**，不碰本轮命中要用的节点。 */
+        (void)s3_node_reap();
         /* ① 13 信道 ×2 遍扫描（命中即提前结束第二遍），命中结果在 g_s3_ap_ch。
          * **probes=0**：不发定向 probe，只靠 beacon 发现。理由见
          * `s3_chan_sweep_ex()` 头注释 —— 真板实测 26 条 probe 就把端口
@@ -17481,28 +17668,51 @@ void s3_tx_frame_dump(u32 eb, int rv)
     s3_ets_printf(s3_tf2,
         rv, eb, lm, ac, qn, gate, qh, qt, d0, d8, d14, pl0,
         *(volatile u32 *)(void *)reg);
-    /* §3402 ★★★★★ **AUTH 帧必须在"入队这一刻"立刻交给 MAC。**
-     *
-     * 真板 §3400 实测：AUTH 帧（fc=0x00b0，头/体全对）入队后
-     * head=eb、tail=eb+40，但扫掠末尾的 drain 取到的是**后面的 probe 帧**：
-     * `[t3] eb=3fcd3b78`（probe），AUTH 的 eb(3fcd3ab8) 已被库自己的
-     * 定时器/超时路径从队列里摘掉 ⇒ 它**从未到过 lmacTxFrame**。
-     * 所以这里在 ppTxPkt 刚入队、eb 还挂在队头时立刻取帧 + 交给 MAC。 */
-    if (fc == 0x00b0u && qh == eb
-        && pTxRx >= 0x3f000000u && pTxRx < 0x40000000u && ac <= 3u) {
-        volatile u32 *hd = (volatile u32 *)(void *)(pTxRx + ac * 48u + 32u);
-        volatile u32 *tl = (volatile u32 *)(void *)(pTxRx + ac * 48u + 36u);
-        extern void lmacTxFrame(void *eb2, int q);
-        u32 inst = *(volatile u32 *)(void *)0x3ff1ee58u;
-        if (inst >= 0x3f000000u && inst < 0x40000000u) {
-            *(volatile u8 *)(void *)(inst + ac * 40u + 18u) = 0u;
+    /* §4050 **AUTH / assoc 的速率/PPDU 取证 + 模式化速率强制。**
+     * 必须在 `lmacTxFrame` 之前改 `*(u8*)(lmac+12)`：`lmacTxFrame` →
+     * `lmacSetTxFrame` → `hal_mac_tx_set_ppdu` → `mac_tx_set_plcp1` 就是
+     * 从那里取速率码。m=2 保持库给的原始码（对照组）。 */
+    if ((fc == 0x00b0u || fc == 0x0000u) && s_rt_n < 12u
+        && lm >= 0x3f000000u && lm < 0x40000000u) {
+        u32 rc0, rcf, e36, bw0, ch0, st0, pm0, s0, cm0;
+        s_rt_n = s_rt_n + 1u;
+        rc0 = (u32)*(volatile u8 *)(void *)(lm + 12u);
+        e36 = *(volatile u32 *)(void *)(eb + 36u);
+        bw0 = (e36 >= 0x3f000000u && e36 < 0x40000000u)
+              ? (u32)*(volatile u8 *)(void *)(e36 + 130u) : 0xFFu;
+        cm0 = *(volatile u32 *)(void *)0x3fcef850u;
+        ch0 = (cm0 >= 0x3f000000u && cm0 < 0x40000000u)
+              ? (u32)*(volatile u8 *)(void *)(cm0 + 82u) : 0xFFu;
+        if (s_tx_mode != 2u) {
+            /* 0 = legacy 1Mbps DSSS-L（CCK long）。40U/20MHz、sgi=0
+             * 对 CCK 帧无意义（HT-SIG 只在 rate≥16 时才编）。 */
+            *(volatile u8 *)(void *)(lm + 12u) = 0u;
         }
-        *hd = *(volatile u32 *)(void *)(eb + 40u);
-        if (*hd == 0u) { *tl = (u32)hd; }
-        lmacTxFrame((void *)eb, (int)ac);
-        { extern void s3_tx_ppdu_kick(u32, u32, u32);
-          s3_tx_ppdu_kick(eb, ac, 0u); }
+        rcf = (u32)*(volatile u8 *)(void *)(lm + 12u);
+        st0 = *(volatile u32 *)(void *)0x60033cb0u & 0xFu;
+        pm0 = 0u; s0 = 0u;
+        if (st0 != 0u && ac <= 3u) {
+            pm0 = *(volatile u32 *)(void *)(0x60034320u - (ac & 3u) * 76u);
+            s0 = (pm0 >> 12) & 0xFu;
+        }
+        s3_ets_printf(s3_rtf, s_tx_mode, eb, lm,
+            *(volatile u32 *)(void *)(eb + 0u),
+            *(volatile u32 *)(void *)(eb + 4u),
+            *(volatile u32 *)(void *)(eb + 16u),
+            rc0, rcf, e36, bw0, ch0, st0, s0, qh);
     }
+    /* §4053 ★★★★★ **真板 cap-rt 定案的根因：HIT 时 AUTH 根本没过 lmacTxFrame。**
+     *
+     * 本轮真板实测（ch10 命中、私有堆 19568B 健康）：
+     *   `[rt] m=1 eb=3fcd1ad0 ... qh=3fccfe70`   ← 队头**不是** AUTH
+     *   `[ack] m=1 ... st=0 s=0 im=1 dr=0`      ← 15ms 内无任何 TX 完成状态
+     *   `[td] lmac=0 pp=0`                      ← lmacTxDone 从未被调用
+     * 原代码要求 `qh == eb` 才"入队即发"；只要 AC 队头被一条更早的帧
+     * （probe/上一次的残帧）占着，AUTH 就永远排在后面：ppTask 不跑、drain
+     * 又不在 AUTH 重试窗口里跑 ⇒ **帧从未上过空口**，AP 当然既不 ACK 也不回
+     * AUTH response（`auth=0`）。而开机时库自己那条 ch6 AUTH 因为恰好是
+     * 队头（`qh==eb`），`[t3] pl=22 / [t5] ev=...` 说明它真的发了。
+     * ⇒ 与 assoc 完全同源，统一走下面的"链表查找 + 摘链 + 立即发送"。 */
     /* §3416 ★★★★★ **assoc request（fc=0x0000）也必须"入队即发"。**
      *
      * 真板 §3416 实测：assoc request 构造正确（`[tl]`/`[tb]` 可见
@@ -17511,8 +17721,9 @@ void s3_tx_frame_dump(u32 eb, int rv)
      * 紧接着库就打 `restart connect 0ms timer for assoc` 走超时/重扫，
      * **assoc 帧在 drain 取到它之前就被丢弃**（整个 capture 里没有它的
      * `[t3]`），AP 自然收不到。这里把它从 AC 链表里摘下来，立刻交给
-     * MAC（和上面 AUTH 的处理同源）。 */
-    if (fc == 0x0000u
+     * MAC。§4053 起 **AUTH（fc=0x00b0）走同一段**：真板 cap-rt 证明 HIT 时
+     * 队头是别人的帧，AUTH 因此从未发送。 */
+    if ((fc == 0x0000u || fc == 0x00b0u)
         && pTxRx >= 0x3f000000u && pTxRx < 0x40000000u && ac <= 3u) {
         volatile u32 *hd = (volatile u32 *)(void *)(pTxRx + ac * 48u + 32u);
         volatile u32 *tl = (volatile u32 *)(void *)(pTxRx + ac * 48u + 36u);
@@ -17545,6 +17756,7 @@ void s3_tx_frame_dump(u32 eb, int rv)
             if (inst >= 0x3f000000u && inst < 0x40000000u) {
                 *(volatile u8 *)(void *)(inst + ac * 40u + 18u) = 0u;
             }
+            s_im_n = s_im_n + 1u;
             lmacTxFrame((void *)eb, (int)ac);
             { extern void s3_tx_ppdu_kick(u32, u32, u32);
               s3_tx_ppdu_kick(eb, ac, 0u); }
@@ -17575,13 +17787,20 @@ void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
      * **不是** 0x60033A00（老注释读错了地址，所以一直显示 0）。 */
     pl0a = *(volatile u32 *)(void *)(0x600342f8u - ac * 76u);
     qva  = *(volatile u32 *)(void *)reg;
-    /* ★ 修复：补上 ppTask 本应做的 PPDU/PLCP 编程，再置 TXQ valid。 */
+    /* ★ 修复：补上 ppTask 本应做的 PPDU/PLCP 编程，再置 TXQ valid。
+     * §4050 m=1 **不重复编程**：`lmacTxFrame` 内部（lmacSetTxFrame →
+     * hal_mac_tx_set_ppdu，末尾 hal_mac_txq_enable）已经全部做完；
+     * 这里再用越界的 `st4`（`mac_tx_set_txop_q` 读 st+29）二次编程只会
+     * 把栈垃圾写进 PLCP1[31:24] 并二次 enable 同一个 TXQ。 */
     st4[0] = eb;
     st4[1] = ac;
     st4[2] = 0u;
     st4[3] = 0u;
-    pr = hal_mac_tx_set_ppdu((void *)st4, 0u);
-    hal_mac_txq_enable(ac);
+    pr = 0;
+    if (s_tx_mode != 1u) {
+        pr = hal_mac_tx_set_ppdu((void *)st4, 0u);
+        hal_mac_txq_enable(ac);
+    }
     /* §3810 ★★★★★ **数据帧（M2/M4）也要打 [t3]..[t5]。**
      *
      * 老门限 `g_s3_drain[1] > 3` 只对**前 3 次 lmacTxFrame** 放行，
