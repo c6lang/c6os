@@ -5455,7 +5455,7 @@ void s3_rx_rearm(void)
     extern void s3_rx_hdr_fix(void);
     u32 head, dd, k;
     /* §3416 **re-arm 之前先夹 csi。** 本函数会把已完成的描述符写回
-     * `0x80000640`（清 suc_eof）—— 一旦清掉，s3_rx_hdr_fix 就再也
+     * `0x80640640`（清 suc_eof）—— 一旦清掉，s3_rx_hdr_fix 就再也
      * 认不出这一帧；而 `ppRxPkt` 稍后仍可能从软件队列里取出同一块
      * buffer（rxinfo 的 csi 字段还在），届时负长度 memcpy 就晚了。
      * 所以在这里补一次归一化，保证"缓冲区里的 csi"永远是安全值。 */
@@ -5553,10 +5553,26 @@ void s3_rx_rearm(void)
                 g_s3_rxa[4] = s_slot;
                 for (i = 0u; i < 32u; i++) { o[192u + i] = b[i]; }
             }
-            /* §2776 ★ 按库 wDev_Rxbuf_Init 的格式重填：保留 owner=1 和
-             * size=1600，但 length 清零、suc_eof/err_eof 清零；同时保留
-             * 原 buffer/next 指针，不再用常量覆盖整个结构。 */
-            d[0] = 0x80000640u;
+            /* §4023 ★★★★★ **空闲态控制字必须写 length=size，绝不能写 0。**
+             *
+             * 旧值 `0x80000640` 的 length 域（bits12..23）是 0。之后库的
+             * `wDev_ProcessRxSucData` 走到 sniffer 闸门（rxinfo[0] 的 bit31
+             * =1，而未被 DMA 写过的缓冲里正是 0xDEADBEEF ⇒ bit31=1）时算
+             *     n = length(0) - 44 - align(csi)
+             * 真板实测两次：csi=0 → n=-44（a3=ffffffd4）、csi=12 → n=-56
+             * （a3=ffffffc8），4 GB 级 memcpy 读穿 DRAM ⇒
+             * pc=4037d9eb/4037d9e7 cause=3 vaddr=40000000
+             * （docs/RX-DESCRIPTOR-TRAP.md）。库自己的空闲态
+             * （`wDev_Rxbuf_Init`/`wDev_AppendRxBlocks`）一律写
+             * `owner=1 | size | (size<<12)` = `0x80640640`（size=1600），
+             * 即 length=size ⇒ n = 1600 - 44 - align(csi) 恒为正。
+             * 本处照抄库的写法；size 取描述符自己的 size 域，非法时回 1600。
+             * 保留原 buffer/next 指针，不再用常量覆盖整个结构。 */
+            {
+                u32 sz = c & 0xFFFu;
+                if (sz < 256u || sz > 0xF00u) { sz = 0x640u; }
+                d[0] = 0x80000000u | sz | (sz << 12);
+            }
             g_s3_rxa[5] = g_s3_rxa[5] + 1u;
         }
         if (nx == dd || nx == 0u || nx < 0x3fc80000u || nx >= 0x3fd00000u) { break; }
@@ -5779,7 +5795,7 @@ void s3_wifi_isr_poll(void)
     /* §3213 ★★★★★ **RX 判据取证（只测量，不改行为）。**
      *
      * `s3_rx_rearm()` 在轮询最前面就把**已完成的描述符**当场重新装备
-     * （dw0 写回 0x80000640，清掉 suc_eof）⇒ 库的
+     * （dw0 写回 0x80640640，清掉 suc_eof）⇒ 库的
      * `lmacProcessRxSucData` 永远看不到完成描述符、`ppRxPkt` 恒 0。
      * 本轮先只把「轮询时刻 0x60033C3C 是否非零」记下来：
      *   · [4] > 0  ⇒ 事件确实会出现，只是被我们的轮询时机/自身 rearm 吃掉；
@@ -9951,12 +9967,34 @@ static int s3_d6_auth_once(void)
     return ar;
 }
 
+/* §4025 定时器信箱 `g_s3_diag[24]` 与 MAC 事件计数**共用同一槽**
+ * （见 `s3_wifi_isr_poll()` 的 `g_s3_diag[24] = g_s3_diag[24] + 1u`）。
+ * 重试循环里每 2 ms 泵一次 `s3_wifi_isr_poll()`，一次 MAC 事件就可能把
+ * 1..N 的计数留在信箱里；若原样交给库，`ieee80211_timer_do_process(1)`
+ * 会在 0x42020abc 的 `l8ui a9, a2, 0` 触发 LoadProhibited（vaddr=1，
+ * 真板 Step B 迭代 1 现场）。这里只放行 DRAM 内的 4 字节对齐指针，
+ * 计数/被 +1 偏移过的指针一律丢弃，绝不递进库。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_d6_timer_drain(void)
+{
+    extern volatile u32 g_s3_diag[];
+    extern void s3_pp_timer_drain(void);
+    u32 m = g_s3_diag[24];
+    if (m == 0u) { return; }
+    g_s3_diag[24] = 0u;
+    if (m < 0x3f000000u || m >= 0x40000000u || (m & 3u) != 0u) { return; }
+    g_s3_diag[24] = m;
+    s3_pp_timer_drain();
+}
+
 __attribute__((section(".flash.text"), noinline))
 void s3_direct_ch6_once(void)
 {
     extern int s3_ets_printf(const char *, ...);
     extern void phy_set_freq(unsigned int freq, int offset);
     extern void s3_pp_timer_drain(void);
+    extern void s3_wifi_isr_poll(void);
+    extern void s3_wifi_isr_dispatch(void);
     extern u32 s3_w2c_ccount_now(void);
     extern volatile u32 g_s3_mgm[8];
     extern void c6_wpa_supp_init(void);
@@ -9995,48 +10033,65 @@ void s3_direct_ch6_once(void)
         s3_ets_printf(s3_d6_tryf, tryn, ar, (u32)g_s3_mgm[3],
                       (u32)g_s3_mgm[1], s3_d6_cst());
         t0 = s3_w2c_ccount_now();
-        /* §3934 **本轮不再从重试循环里驱动 RX。**
+        /* §4025 ★★★★★ **重试循环里的任务上下文 RX 泵。**
          *
-         * 两个真板实验都失败了：
-         *   · 自建 2 ms 泵（isr_poll + isr_dispatch + timer_drain）⇒ 首轮
-         *     就踩 RX 坏描述符 TRAP（pc=4037d9e7 a3=ffffffd4，见
-         *     docs/RX-DESCRIPTOR-TRAP.md，本轮不许改 RX 路径）；
-         *   · 复用 `s3_scan_iter()` ⇒ `[d6] try=1` 之后**不再返回**
-         *     （只剩栈监视任务的 `[stk]` 行）：这条调用路径只在
-         *     "库扫描真的在跑" 的上下文里能返回，本调用点扫描已被库拒绝
-         *     （`sta_scan: STA is connecting, scan are not allowed!`）。
-         * 所以重试循环只做三件事：发 AUTH、打一行状态、真实等 2 s；
-         * RX/握手的驱动交还给本函数返回后**原有**的扫描轮迭代与
-         * `s3_wifi_wait_connected()`（这条链路本来就在跑，且已验证不崩）。 */
-        s3_ets_printf(s3_d6_pf, pk, (u32)g_s3_mgm[3], s3_d6_cst());
-        if ((u32)g_s3_mgm[3] != 0u) { resp = 1u; break; }
-        /* 剩余时间用 **ccount 忙等**，不用 `s3_w2c_task_delay()`。
-         * 真板第二轮：阻塞等待（20 tick = 200 ms）在 s3_wifi_scan 的调用栈里
-         * **一睡不醒**（`[d6] try=1` 之后只剩栈监视任务的 `[stk]` 行），
-         * 与扫描循环里 `s3_w2c_task_delay(5)` 能正常返回的行为不一致；
-         * 端口其它长等待（扫描驻留、wait_connected）也都是 ccount 忙等，
-         * 这里保持一致，宁可饿一下库任务也不再冒睡死的风险。 */
-        while ((s3_w2c_ccount_now() - t0) < (240000u * 2000u)) {
-            if ((u32)g_s3_mgm[3] != 0u) { resp = 1u; break; }
+         * §3934 记录的自建 2 ms 泵在 try=1 就 TRAP，根因不是泵本身，而是
+         * `s3_rx_rearm()` 把空闲描述符写回 length=0 ⇒ 库的 sniffer 闸门算出
+         * 负长度 memcpy（§4023 已修）。根因修掉后，这里复用 `s3_chan_sweep`
+         * 里**已验证可用**的组合（Step A：TRAP=0、ch1 bcn=35、16 个 AP）：
+         *   `s3_wifi_isr_poll()`      —— 内嵌 lmacProcessRxSucData + rearm
+         *   `s3_wifi_isr_dispatch()`  —— 库的 WiFi ISR（清事件/分发）
+         * 每 2 ms 一次（与 sweep 驻留泵同频），2 s 内约 1000 次，
+         * 保证 AUTH response 在下一轮 AUTH 之前被库处理。
+         * 仍用 ccount 忙等，不调 `s3_w2c_task_delay()`（§3934：会睡死），
+         * 也不复用 `s3_scan_iter()`（§3934：在本调用点不返回）。 */
+        {
+            u32 tp = s3_w2c_ccount_now();
+            while ((s3_w2c_ccount_now() - t0) < (240000u * 2000u)) {
+                u32 t = s3_w2c_ccount_now();
+                if ((t - tp) >= (240000u * 2u)) {
+                    tp = t;
+                    s3_wifi_isr_poll();
+                    s3_wifi_isr_dispatch();
+                    { extern volatile u32 g_isr_poll_pend;
+                      g_isr_poll_pend = 0u; }
+                    pk = pk + 1u;
+                }
+                if ((u32)g_s3_mgm[3] != 0u) { resp = 1u; break; }
+            }
+            s3_d6_timer_drain();
         }
+        s3_ets_printf(s3_d6_pf, pk, (u32)g_s3_mgm[3], s3_d6_cst());
         if (resp != 0u) { break; }
     }
     if (resp != 0u) {
         s3_ets_printf(s3_d6_okf, tryn, (u32)g_s3_mgm[3],
                       s3_d6_cst(), (u32)c6_wpa_supp_state());
         /* ③ AUTH response 已到：不再发 AUTH，只盯 supplicant 进度
-         * （最多 8 s 或 Msg4 已发）。RX 由返回后的既有链路继续驱动。 */
+         * （最多 8 s 或 Msg4 已发）。**同一个 2 ms 泵继续跑**：Msg1/Msg3/
+         * Msg4 全靠 RX 才能进 supplicant，停泵就会停在 cst=1 不动。 */
         {
             u32 t0 = s3_w2c_ccount_now();
+            u32 tp = t0;
             while (c6_wpa_supp_state() < 4) {
-                if ((s3_w2c_ccount_now() - t0) >= (240000u * 8000u)) { break; }
+                u32 t = s3_w2c_ccount_now();
+                if ((t - t0) >= (240000u * 8000u)) { break; }
+                if ((t - tp) >= (240000u * 2u)) {
+                    tp = t;
+                    s3_wifi_isr_poll();
+                    s3_wifi_isr_dispatch();
+                    { extern volatile u32 g_isr_poll_pend;
+                      g_isr_poll_pend = 0u; }
+                }
             }
+            s3_d6_timer_drain();
         }
     }
     s3_ets_printf(s3_d6_endf, resp, tryn, (u32)g_s3_mgm[3],
                   s3_d6_cst(), (u32)c6_wpa_supp_state());
-    /* 退出前把最后一个定时器消息跑掉，避免把半条消息留给后面的流程。 */
-    s3_pp_timer_drain();
+    /* 退出前把最后一个定时器消息跑掉，避免把半条消息留给后面的流程。
+     * 同 §4025：只递 DRAM 指针，防信箱被 MAC 事件计数污染。 */
+    s3_d6_timer_drain();
 }
 #endif /* S3_DIRECT_CH6 */
 
