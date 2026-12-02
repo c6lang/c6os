@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /*
- * M3 第一刀：让 c6os.wasm 现有的 `lx_syscall_wasm(i64×7) -> i64` 导出接住一个
- * **x64lang 形状**的 wasm32 guest。
+ * M2/M3 验收：让 c6os.wasm 的**规范 i64 入口**接住一个 x64lang 形状的
+ * wasm32 guest。
  *
  * x64lang 提升出来的模块只导入一条函数：
  *
@@ -11,12 +11,16 @@
  * 的 32 位偏移（x64lang 的 x64_addr() 之后的值）。c6os 只认自己内存里的指针，
  * 所以本驱动在 `linux.syscall` 的 JS 闭包里做按号跨内存拷贝：
  *
- *   guest 线性内存 --copy--> c6os scratch(0x180000) --lx_syscall_wasm--> c6os
- *   guest 线性内存 <--copy-- c6os scratch            <--lx_syscall_wasm-- c6os
+ *   guest 线性内存 --copy--> c6os scratch(0x180000) --linux_syscall--> c6os
+ *   guest 线性内存 <--copy-- c6os scratch            <--linux_syscall-- c6os
  *
- * 本文件**不改内核**：内核仍然是 build/wasm-core/c6os.wasm 的既有导出。它的
- * 作用是把"c6os 侧能不能接住 x64lang 形状的 guest"变成可复现的端到端证据，
- * 同时也记录现有导出的已知缺口（见 README.md）。
+ * 绑定优先级：
+ *   1. `kernel.exports.linux_syscall`（规范入口，i64×6：nr + a0..a4）——
+ *      号表/`-EINVAL`/`-ENOSYS` 全由内核负责，本驱动的闭包只做跨内存拷贝与
+ *      exit sentinel，**不再维护宿主侧号白名单**；
+ *   2. 旧内核只有 legacy `lx_syscall_wasm`（i64×7：nr + a0..a5）时回退到它并
+ *      打印一行 warn；此时保留宿主侧号白名单（legacy 对同号语义不同，socket
+ *      号直接 -ENOSYS），getcwd 也没有结尾 NUL，断言会明确失败而不是假装通过。
  *
  * 用法：
  *   node tools/wasm-linux-abi/run-x64lang-guest.mjs [c6os.wasm]
@@ -25,6 +29,9 @@
  *   WASM_LINUX_ABI_C6OS       覆盖内核 wasm（默认 build/wasm-core/c6os.wasm）
  *   WASM_LINUX_ABI_BUILD_DIR  覆盖产物目录（默认 build/wasm-linux-abi）
  *   WASM_LINUX_ABI_CLANG      覆盖 clang（默认 PATH 里的 clang）
+ *
+ * 干净构建必须用支持 wasm32 target 的 c6（默认 c6c 0.6.7 没有）：
+ *   make build/wasm-core/c6os.wasm WASM_C6=/home/winger/.c6os/bin/c6.bak
  *
  * 成功最后一行固定为：
  *   PASS: wasm-linux-abi x64lang-shaped guest
@@ -71,14 +78,20 @@ const E = Object.freeze({
 });
 
 /*
- * 现有内核 wasm_syscall 真正分派的 x86_64 号（abi/wasm-linux/wasm_syscall.c6），
- * 加两个由本桥本地终结的退出号。不在表里的号直接 -ENOSYS，不做近似成功。
+ * **回退模式专用**号表（旧内核只有 legacy `lx_syscall_wasm` 时使用）。
+ * 规范入口 `linux_syscall` 存在时这张表不参与任何判断：nr 的高 32 位校验、
+ * 白名单和 -ENOSYS 全在核心里；这里只保留 legacy 分派层真正能接住的号。
+ *
+ * socket 号已全部从表里移除：规范语义下 socket 族（41/42/44/45/46/47/55/…）
+ * 就是 -ENOSYS —— legacy 号表的 send=44/recv=45/sendto=46/recvfrom=47 与 x64
+ * 的 44=sendto/45=recvfrom/46=sendmsg/47=recvmsg 不同义，不能转发。
  */
-const KNOWN = new Set([
-	0, 1, 3, 5, 7, 8, 12, 13, 14, 16, 32, 33, 35, 39, 41, 42, 44, 45, 46, 47,
-	55, 60, 72, 79, 96, 186, 228, 231, 257, 292,
+const LEGACY_KNOWN = new Set([
+	0, 1, 3, 5, 7, 8, 12, 13, 14, 16, 32, 33, 35, 39, 60, 72, 79, 96, 186,
+	228, 231, 257, 292,
 ]);
 
+/* 仅用于诊断输出；不是白名单（号表由内核负责）。 */
 const NAME = new Map([
 	[0, 'read'], [1, 'write'], [3, 'close'], [5, 'fstat'], [7, 'poll'],
 	[8, 'lseek'], [12, 'brk'], [13, 'rt_sigaction'], [14, 'rt_sigprocmask'],
@@ -152,13 +165,29 @@ async function main() {
 	}
 	const kernelModule = new WebAssembly.Module(kernelBytesFile);
 	const kernelExports = WebAssembly.Module.exports(kernelModule).map((e) => e.name);
-	for (const wanted of ['memory', 'c6os_init', 'lx_syscall_wasm']) {
+	for (const wanted of ['memory', 'c6os_init']) {
 		if (!kernelExports.includes(wanted)) {
 			fail(`c6os.wasm does not export '${wanted}'`);
 		}
 	}
+	/* 规范入口优先；旧内核只有 legacy 导出时回退（一行 warn + 宿主侧号表）。 */
+	const canonicalKernel = kernelExports.includes('linux_syscall');
+	if (canonicalKernel && !kernelExports.includes('linux_exit_code')) {
+		fail("c6os.wasm exports 'linux_syscall' but not 'linux_exit_code'");
+	}
+	if (!canonicalKernel) {
+		if (!kernelExports.includes('lx_syscall_wasm')) {
+			fail("c6os.wasm exports neither 'linux_syscall' nor 'lx_syscall_wasm'");
+		}
+		console.warn(
+			'WARN: c6os.wasm has no canonical linux_syscall export; falling back to ' +
+				'legacy lx_syscall_wasm (uya number table: rt_sigaction is a fake ' +
+				'success, brk is the kernel heap, getcwd has no trailing NUL)'
+		);
+	}
 	console.log(
 		`kernel=${c6osPath} bytes=${kernelBytesFile.length} ` +
+			`canonical=${canonicalKernel ? 'linux_syscall' : 'lx_syscall_wasm(fallback)'} ` +
 			`exports=${kernelExports.join(',')}`
 	);
 
@@ -172,6 +201,7 @@ async function main() {
 		kernelWriteBytes: 0,
 		nowCalls: 0,
 		kernelExitCode: null,
+		kernelExitRecorded: null, // canonical 内核 linux_exit_code() 的记账值
 		kernelTraps: [],
 		kernelCalls: 0,
 		forwarded: new Map(),
@@ -179,6 +209,7 @@ async function main() {
 		exitCode: null,
 		clockBytes: null,
 		cwdBytes: null,
+		cwdRet: null,
 		cwdGuestPtr: null,
 		getpidRet: null,
 	};
@@ -356,17 +387,24 @@ async function main() {
 
 	function kernelCall(nr, ...args) {
 		state.kernelCalls += 1;
-		noteForward(nr);
-		// 导出固定是 i64×7：缺省的后半段参数补 0。
+		// 规范入口是 i64×6（nr + a0..a4）；legacy 是 i64×7（nr + a0..a5）。
+		// nr 原样保留 i64：nr 的高 32 位校验是内核的责任，宿主不截断。
+		const nrBig = BigInt.asIntN(64, BigInt(nr));
+		noteForward(Number(nrBig));
 		const a = [];
-		for (let i = 0; i < 6; i += 1) {
+		const want = canonicalKernel ? 5 : 6;
+		for (let i = 0; i < want; i += 1) {
 			a.push(i < args.length ? BigInt(args[i]) : 0n);
 		}
 		try {
-			const ret = state.kernel.exports.lx_syscall_wasm(BigInt(nr), ...a);
+			const ret = canonicalKernel
+				? state.kernel.exports.linux_syscall(nrBig, ...a)
+				: state.kernel.exports.lx_syscall_wasm(nrBig, ...a);
 			return Number(BigInt.asIntN(64, ret));
 		} catch (err) {
-			state.kernelTraps.push(`${nameOf(nr)}: ${(err && err.message) || err}`);
+			state.kernelTraps.push(
+				`${nameOf(Number(nrBig))}: ${(err && err.message) || err}`
+			);
 			return -E.EIO;
 		}
 	}
@@ -464,15 +502,19 @@ async function main() {
 		const buf = ptrOf(bufRaw);
 		if (buf === null) return BigInt(-E.EFAULT);
 		const size = lenOf(sizeRaw);
-		if (size === null || size === 0) return BigInt(-E.EFAULT);
+		if (size === null) return BigInt(-E.EFAULT);
 		if (!guestRangeOk(buf, size)) return BigInt(-E.EFAULT);
 
-		kernelMem().fill(0, SCRATCH, SCRATCH + size);
+		// 只清到 scratch 容量：size 由内核校验（0 或 >4096 -> -EINVAL），
+		// 不在宿主里复制第二套边界规则。
+		const clear = Math.min(size, SCRATCH_CAP);
+		if (clear > 0) kernelMem().fill(0, SCRATCH, SCRATCH + clear);
 		const ret = kernelCall(79, SCRATCH, size);
 		state.cwdGuestPtr = buf;
+		state.cwdRet = ret;
 		if (ret > 0) {
-			// 与 web/host-worker.js 的 getcwd 桥一致：只拷返回长度内的字节。
-			// 宿主在 scratch 里写的结尾 NUL 不在返回长度内，因此不会被拷回。
+			// 规范 getcwd 返回**含结尾 NUL** 的长度；返回长度内的字节全部
+			// 拷回 guest（这是 M2 修掉的旧缺口）。
 			const n = Math.min(ret, size);
 			state.cwdBytes = Buffer.from(kernelMem().subarray(SCRATCH, SCRATCH + n));
 			guestMem().set(state.cwdBytes, buf);
@@ -573,19 +615,50 @@ async function main() {
 		const code = Number(BigInt.asIntN(64, codeRaw) & 0xffn);
 		state.exitNr = nr;
 		state.exitCode = code;
-		// 独立模式下没有 task：不把 exit 转发给内核（内核的 wasm_task_exit 需要
-		// 调度器上下文），由 sentinel 展开 guest 栈。
+		/* 规范入口的 exit/exit_group 只记账、返回 0（独立模式没有 task，
+		 * 不能走 wasm_task_exit()）；先让内核记账，再由 sentinel 展开
+		 * guest 栈。legacy 回退不能转发：legacy 的 exit 分支依赖调度器
+		 * 上下文，独立模式直接调会炸。 */
+		if (canonicalKernel) {
+			const ret = kernelCall(nr, codeRaw);
+			if (ret !== 0) {
+				fail(
+					`${nameOf(nr)}(${code}) returned ${ret}, expected 0 ` +
+						'(the canonical entry must only record the code)'
+				);
+			}
+			const recorded = Number(
+				BigInt.asIntN(64, state.kernel.exports.linux_exit_code())
+			);
+			if (recorded !== code) {
+				fail(`linux_exit_code()=${recorded}, expected ${code}`);
+			}
+			state.kernelExitRecorded = recorded;
+		}
 		throw new GuestExit(code);
 	}
 
-	/* linux.syscall 的 JS 闭包：入参/返回都是 i64 -> BigInt。 */
+	/*
+	 * linux.syscall 的 JS 闭包：入参/返回都是 i64 -> BigInt。
+	 *
+	 * 规范模式（内核有 linux_syscall）：闭包只管**跨内存拷贝**与 exit
+	 * sentinel；号的高 32 位校验、白名单和 -ENOSYS 全部由内核负责，未知号
+	 * 原样转发，宿主不再维护第二套号表。
+	 * 回退模式（只有 legacy lx_syscall_wasm）：保留宿主侧号表，因为 legacy
+	 * 对同号语义不同（socket 号已按规范直接 -ENOSYS）。
+	 */
 	function syscall(rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5) {
 		const nrU = BigInt.asUintN(64, rawNr);
 		if ((nrU >> 32n) !== 0n) {
-			return BigInt(-E.EINVAL);
+			if (!canonicalKernel) return BigInt(-E.EINVAL);
+			// 内核负责高 32 位校验：把完整 i64 原样转发 -> -EINVAL，绝不在
+			// 宿主里截断成低 32 位（那会把 nr=0x100000000 变成 read(0)）。
+			return BigInt(
+				kernelCall(rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5)
+			);
 		}
 		const nr = Number(nrU & 0xffffffffn);
-		if (!KNOWN.has(nr)) {
+		if (!canonicalKernel && !LEGACY_KNOWN.has(nr)) {
 			return BigInt(-E.ENOSYS);
 		}
 		const a = [rawA0, rawA1, rawA2, rawA3, rawA4, rawA5].map((v) =>
@@ -620,7 +693,11 @@ async function main() {
 				state.getpidRet = ret;
 				return BigInt(ret);
 			}
-			case 12: // brk：现有内核的 g_brk 是内核堆（已知缺口，见 README）
+			/* 无指针参数（或指针已在内核内存里）的号：原样转发。
+			 * 规范入口里 brk(12)/rt_sig*(13,14)/socket 族是 -ENOSYS（内核明确
+			 * 拒绝，见 wasm_linux_abi.c6）；只有 legacy 回退才会真落到
+			 * wasm_syscall 的同号分支。 */
+			case 12: // brk（规范入口 -ENOSYS；legacy 返回的是内核堆）
 			case 3: // close
 			case 8: // lseek
 			case 13: // rt_sigaction
@@ -639,7 +716,9 @@ async function main() {
 			case 292: // dup3
 				return BigInt(kernelCall(nr, ...a));
 			default:
-				return BigInt(-E.ENOSYS);
+				// 规范模式：由内核决定（-ENOSYS；socket 族同样落在这里），
+				// 宿主不再猜。回退模式已被上面的 LEGACY_KNOWN 拦住。
+				return BigInt(kernelCall(nr, ...a));
 		}
 	}
 
@@ -739,6 +818,14 @@ async function main() {
 	if (state.exitCode !== 0) {
 		fail(`guest exit code ${state.exitCode} != 0`);
 	}
+	if (canonicalKernel) {
+		if (state.kernelExitRecorded !== state.exitCode) {
+			fail(
+				`kernel recorded exit code ${state.kernelExitRecorded}, ` +
+					`guest left with ${state.exitCode}`
+			);
+		}
+	}
 
 	const stdout = Buffer.concat(state.kernelWritten);
 	const expected = Buffer.from(EXPECTED_STDOUT, 'utf8');
@@ -780,21 +867,27 @@ async function main() {
 		fail(`clock_gettime tv_nsec=${nsec} out of range`);
 	}
 
-	if (!state.cwdBytes || state.cwdBytes.length === 0) {
-		fail('getcwd did not copy any bytes back to the guest');
+	if (state.cwdRet !== 2) {
+		fail(
+			`getcwd returned ${state.cwdRet}, expected 2 ` +
+				'(canonical getcwd includes the trailing NUL)'
+		);
+	}
+	const expectedCwd = Buffer.from('/\0', 'latin1');
+	if (!state.cwdBytes || !state.cwdBytes.equals(expectedCwd)) {
+		fail(
+			`getcwd bytes ${JSON.stringify(
+				state.cwdBytes && state.cwdBytes.toString('latin1')
+			)} are not the host cwd "/" plus NUL ` +
+				`(${JSON.stringify(expectedCwd.toString('latin1'))})`
+		);
 	}
 	console.log(
 		`getcwd_out_hex=${state.cwdBytes.toString('hex')} ` +
-			`getcwd_out_text=${JSON.stringify(state.cwdBytes.toString('utf8'))} ` +
+			`getcwd_out_text=${JSON.stringify(state.cwdBytes.toString('latin1'))} ` +
 			`getcwd_guest_ptr=0x${state.cwdGuestPtr.toString(16)} ` +
-			'getcwd_nul_copied=no'
+			`getcwd_ret=${state.cwdRet} getcwd_nul_copied=yes`
 	);
-	if (!state.cwdBytes.equals(Buffer.from('/', 'utf8'))) {
-		fail(
-			`getcwd bytes ${JSON.stringify(state.cwdBytes.toString('utf8'))} ` +
-				'are not the host cwd "/"'
-		);
-	}
 	if (state.getpidRet !== 1) {
 		fail(`getpid returned ${state.getpidRet}, expected 1 (no task in standalone mode)`);
 	}

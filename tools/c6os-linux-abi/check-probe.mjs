@@ -7,7 +7,12 @@
  *   3. compile the same probe.c for wasm32 against the musl sysroot, using
  *      the same -nostdlib / explicit crt1.o + libc.a link as check-hello.mjs;
  *   4. assert the wasm module imports only linux.syscall and
- *      linux.get_thread_area (and does import linux.syscall);
+ *      linux.get_thread_area (and does import linux.syscall), and that one of
+ *      those imports really has the canonical c6os-linux-abi signature
+ *      `(i64×7)->i64` (musl's libc still carries the legacy `(i32×7)->i32`
+ *      import under the same name, so a name-only check cannot tell them
+ *      apart; tools/wasm-linux/linux-host.mjs keys its canonical adapter on
+ *      exactly that shape);
  *   5. run both and require the same canonical probe lines, a final
  *      PROBE-OK, and exit status 0.
  *
@@ -98,6 +103,78 @@ function showOutput(label, run) {
 		console.error(stderr.endsWith('\n') ? stderr.slice(0, -1) : stderr);
 	}
 }
+
+/* ---- wasm import signatures -------------------------------------------- */
+/* `WebAssembly.Module.imports` reports names and kinds only.  The probe has
+ * two `linux.syscall` imports with different wasm types, so read the type and
+ * import sections directly to tell the canonical i64 entry from musl's legacy
+ * i32 one.  Minimal reader: enough for a wasm32-linux ELF produced by clang. */
+const VALTYPE = { 0x7f: 'i32', 0x7e: 'i64', 0x7d: 'f32', 0x7c: 'f64' };
+
+function readUleb(buf, pos) {
+	let result = 0;
+	let shift = 0;
+	for (;;) {
+		const byte = buf[pos.value];
+		pos.value += 1;
+		result |= (byte & 0x7f) << shift;
+		if ((byte & 0x80) === 0) return result >>> 0;
+		shift += 7;
+	}
+}
+
+function readName(buf, pos) {
+	const len = readUleb(buf, pos);
+	const start = pos.value;
+	pos.value += len;
+	return buf.toString('utf8', start, start + len);
+}
+
+function wasmImportShapes(bytes) {
+	const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+	const pos = { value: 8 }; // magic + version
+	const types = [];
+	const imports = [];
+	while (pos.value < buf.length) {
+		const id = buf[pos.value];
+		pos.value += 1;
+		const size = readUleb(buf, pos);
+		const end = pos.value + size;
+		if (id === 1) {
+			const count = readUleb(buf, pos);
+			for (let i = 0; i < count; i += 1) {
+				pos.value += 1; // 0x60 func form
+				const params = [];
+				const nParams = readUleb(buf, pos);
+				for (let j = 0; j < nParams; j += 1) {
+					params.push(VALTYPE[buf[pos.value++]] ?? '?');
+				}
+				const results = [];
+				const nResults = readUleb(buf, pos);
+				for (let j = 0; j < nResults; j += 1) {
+					results.push(VALTYPE[buf[pos.value++]] ?? '?');
+				}
+				types.push(`(${params.join(',')})->(${results.join(',')})`);
+			}
+		} else if (id === 2) {
+			const count = readUleb(buf, pos);
+			for (let i = 0; i < count; i += 1) {
+				const module = readName(buf, pos);
+				const name = readName(buf, pos);
+				const kind = buf[pos.value++];
+				if (kind !== 0) {
+					fail(`unsupported non-function import ${module}.${name} (kind ${kind})`);
+				}
+				const typeIndex = readUleb(buf, pos);
+				imports.push({ module, name, shape: types[typeIndex] });
+			}
+		}
+		pos.value = end;
+	}
+	return imports;
+}
+
+const I64_SYSCALL_SHAPE = '(i64,i64,i64,i64,i64,i64,i64)->(i64)';
 
 /* ---- toolchain --------------------------------------------------------- */
 
@@ -194,6 +271,25 @@ for (const imp of imports) {
 }
 if (!importIds.includes('linux.syscall')) {
 	fail("probe.wasm does not import 'linux.syscall'");
+}
+
+/*
+ * Name-only checks cannot see the signature: this module carries BOTH the
+ * canonical (i64×7)->i64 import (probe.c via c6os_linux_abi_call.h) and musl's
+ * legacy (i32×7)->i32 one (libc/crt1).  Require the canonical shape, because
+ * that is what linux-host.mjs's BigInt-keyed adapter answers.
+ */
+const importShapes = wasmImportShapes(fs.readFileSync(WASM_BIN));
+const syscallShapes = importShapes
+	.filter((imp) => imp.module === 'linux' && imp.name === 'syscall')
+	.map((imp) => imp.shape);
+console.error(`check-probe: linux.syscall import shapes: ${syscallShapes.join(', ')}`);
+if (!syscallShapes.includes(I64_SYSCALL_SHAPE)) {
+	fail(
+		`probe.wasm has no '${I64_SYSCALL_SHAPE}' linux.syscall import ` +
+			`(got ${syscallShapes.join(', ') || '(none)'}): ` +
+			'the probe was not compiled against the c6os-linux-abi i64 entry'
+	);
 }
 
 /* ---- run both ---------------------------------------------------------- */

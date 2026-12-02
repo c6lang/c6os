@@ -4658,12 +4658,15 @@ WASM_CLANGFLAGS := --target=wasm32-unknown-unknown -nostdlib -Wl,--no-entry \
                 -Wl,--export=c6os_run -Wl,--export=c6os_tick_count \
                 -Wl,--export=c6os_yield_count \
                 -Wl,--export=lx_syscall_wasm \
+                -Wl,--export=linux_syscall -Wl,--export=linux_exit_code \
                 -Wl,--export=c6os_module_load -Wl,--export=c6os_module_start \
                 -Wl,--export=c6os_module_exit -Wl,--export=c6os_module_count \
                 -Wl,--export=c6os_module_state
 WASM_SRCS := kernel/tick.c6 \
              port/wasm/port_wasm.c6 port/wasm/c6os_wasm.c6 \
-             abi/wasm-linux/wasm_syscall.c6 tests/wasm/wasm_core_main.c6
+             abi/wasm-linux/wasm_syscall.c6 \
+             abi/wasm-linux/wasm_linux_abi.c6 \
+             tests/wasm/wasm_core_main.c6
 WASM_LLS  := $(patsubst %.c6,$(WASM_BUILD)/%.ll,$(WASM_SRCS))
 
 ifeq ($(WASM_GUEST),1)
@@ -4696,6 +4699,22 @@ $(WASM_BUILD)/c6os.wasm: $(WASM_LLS)
 check-wasm-core: $(WASM_BUILD)/c6os.wasm
 	$(WASM_NODE) tools/wasm-run/run-wasm-core.js $<
 endif
+
+# ---- M2：规范 i64 `linux_syscall` 入口（x86_64 号 / -errno / x64 结构）----
+# 两个 node 验收都读同一份 $(WASM_BUILD)/c6os.wasm：
+#   1. run-x64lang-guest.mjs  —— 合成 guest 端到端（只导入 linux.syscall，
+#      指针参数由宿主桥跨内存拷贝到内核 scratch）；
+#   2. check-linux-syscall.mjs —— 直接驱动 i64 导出，断言号表边界、
+#      -ENOSYS/-EINVAL/-EFAULT、getcwd 的结尾 NUL、fstat 144 字节、
+#      exit_group 记账与 linux_exit_code()。
+# 工具链坑：默认 c6c 0.6.7 没有 wasm32 target，干净构建必须显式指定
+#   make check-wasm-linux-abi WASM_C6=/home/winger/.c6os/bin/c6.bak
+# （不硬编码在目标里；换机器/换 c6 版本时由调用方决定）。
+# 刻意不挂进 check-all：这条链只服务 x64lang / c6os-linux-abi 契约。
+.PHONY: check-wasm-linux-abi
+check-wasm-linux-abi: $(WASM_BUILD)/c6os.wasm
+	$(WASM_NODE) tools/wasm-linux-abi/run-x64lang-guest.mjs $<
+	$(WASM_NODE) tools/wasm-linux-abi/check-linux-syscall.mjs $<
 
 # Host-side wrapper for the full V4 guest-make acceptance: this node driver
 # builds the guest images, then the guest make itself runs check-wasm-core.

@@ -92,12 +92,13 @@ void _start(void) {
         fail(k_fail_clock, (u32)(sizeof(k_fail_clock) - 1), 4);
     }
 
-    /* 3) getcwd(buf, sizeof buf)：测 buf 的出参拷回。
-     *    已知缺口：c6os 的 getcwd 只透传宿主返回长度，结尾 NUL 不保证被拷回，
-     *    所以这里只检查返回值与首字节，不用 strlen。 */
+    /* 3) getcwd(buf, sizeof buf)：测 buf 的出参拷回与规范返回值。
+     *    规范入口的 getcwd 返回**含结尾 NUL** 的长度（Linux 语义），并且
+     *    buf[r-1] 必须是 NUL；宿主 mock 的 cwd 是 "/"，所以 r == 2。 */
     r = linux_syscall(SYS_getcwd, (i64)(ulong)g_cwd, (i64)sizeof(g_cwd), 0, 0,
                       0, 0);
-    if (r <= 0 || r >= (i64)sizeof(g_cwd) || g_cwd[0] != '/') {
+    if (r < 2 || r >= (i64)sizeof(g_cwd) || g_cwd[0] != '/' ||
+        g_cwd[r - 1] != 0) {
         fail(k_fail_cwd, (u32)(sizeof(k_fail_cwd) - 1), 5);
     }
 
