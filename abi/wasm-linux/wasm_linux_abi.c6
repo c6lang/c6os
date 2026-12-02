@@ -1,0 +1,217 @@
+#include "wasm_abi.h"
+
+/* wasm 内核的**规范 i64 Linux 入口**（c6os-linux-abi v0 / M2）。
+ *
+ * 宿主把客户机（x64lang 提升出来的 wasm32 guest）的导入
+ *
+ *   linux.syscall(nr:i64, a1..a6:i64) -> i64
+ *
+ * 绑到本文件的 linux_syscall()：号是 **x86_64 Linux 号**（read=0、write=1、
+ * openat=257、clock_gettime=228、exit_group=231 …），返回值是 -errno，指针
+ * 参数是**内核线性内存**里的 32 位偏移（宿主桥负责 guest 内存 <-> 内核 scratch
+ * 的跨内存拷贝，见 tools/wasm-linux-abi/run-x64lang-guest.mjs）。
+ *
+ * 与 legacy 的 lx_syscall_wasm()/wasm_syscall() 的关系：
+ *   - legacy 是 uya-agent 的旧入口，按 uya 自己的号表分派（socket 侧
+ *     send=44/recv=45/sendto=46/recvfrom=47，与 x64 的 44=sendto/45=recvfrom/
+ *     46=sendmsg/47=recvmsg **不同义**），并且 rt_sigaction/rt_sigprocmask 是
+ *     返回 0 的假成功、brk 暴露的是内核堆、getcwd 不带结尾 NUL。
+ *   - 本入口**绝不**把这些"近似成功"暴露给规范 guest：白名单外的号一律
+ *     -ENOSYS，白名单内的号复用 wasm_syscall() 的实现（参数/返回原样），
+ *     所以两套入口共享 fd/对象表、时钟与宿主 c6_wasm_* 通道，不复制代码。
+ *   - legacy 分支与 wasm_abi.h 的 legacy 号值/结构保持不动，老宿主照旧工作。
+ *
+ * 三条硬语义：
+ *   1. nr 高 32 位非 0（含负数）-> -EINVAL，不做 32 位截断；
+ *   2. 未收录 -> -ENOSYS（不转发 legacy 同号，不做近似成功）；
+ *   3. exit/exit_group 只记账不调 wasm_task_exit()：独立内核没有 task，宿主要
+ *      靠 sentinel 展开 guest 栈；记账后返回 0 让宿主的桥函数接手。
+ */
+
+/* 复用 legacy 分发层（同模块内另一个 TU 已定义）：参数/返回原样转发。 */
+extern i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
+                        i64 a5);
+
+/* getcwd(79) 的宿主通道：写 "cwd\0"，返回**不含** NUL 的长度（或 -errno）。 */
+extern i32 c6_wasm_fs_getcwd(u32 buf, u32 len);
+
+/* ERANGE 没进 wasm_abi.h 的 legacy errno 子集（那里只收 uya-agent 用到的号）。
+ * 值同 x86_64 Linux；本入口的 getcwd 需要它。 */
+#define LX64_ERANGE 34
+
+/* exit/exit_group 记下的退出码（低 8 位）。linux_exit_code() 供宿主读取。 */
+static i64 g_linux_exit_code = 0;
+
+i64 linux_exit_code(void) {
+    return g_linux_exit_code;
+}
+
+/* 与 wasm_syscall() 里的 range_ok 同口径：只认内核线性内存
+ * [0, WASM_MEM_LIMIT) 内的区间，坏指针返回 -EFAULT 而不是 trap。 */
+static int lx_range_ok(u32 ptr, u32 len) {
+    if (len == 0u) {
+        return 1;
+    }
+    if (ptr >= WASM_MEM_LIMIT) {
+        return 0;
+    }
+    if (len > (WASM_MEM_LIMIT - ptr)) {
+        return 0;
+    }
+    return 1;
+}
+
+/* nr 高 32 位非 0（含负数）= 不是 x86_64 Linux 号。 */
+static int lx_nr_ok(i64 nr) {
+    u64 un = (u64)nr;
+    if ((un >> 32) != 0ull) {
+        return 0;
+    }
+    return 1;
+}
+
+/* 白名单：可以原样交给 legacy 分发层的 x86_64 号。这些号在 legacy 表里
+ * 号值与 x64 相同，参数顺序和返回约定也与规范一致（read/write/close/
+ * fstat/poll/lseek/ioctl/dup/dup2/nanosleep/getpid/fcntl/gettimeofday/
+ * gettid/clock_gettime/openat/dup3）。 */
+static int lx_forward_nr(u32 nr) {
+    if (nr == 0u) {                     /* read */
+        return 1;
+    }
+    if (nr == 1u) {                     /* write */
+        return 1;
+    }
+    if (nr == 3u) {                     /* close */
+        return 1;
+    }
+    if (nr == 5u) {                     /* fstat */
+        return 1;
+    }
+    if (nr == 7u) {                     /* poll */
+        return 1;
+    }
+    if (nr == 8u) {                     /* lseek */
+        return 1;
+    }
+    if (nr == 16u) {                    /* ioctl */
+        return 1;
+    }
+    if (nr == 32u) {                    /* dup */
+        return 1;
+    }
+    if (nr == 33u) {                    /* dup2 */
+        return 1;
+    }
+    if (nr == 35u) {                    /* nanosleep */
+        return 1;
+    }
+    if (nr == 39u) {                    /* getpid */
+        return 1;
+    }
+    if (nr == 72u) {                    /* fcntl */
+        return 1;
+    }
+    if (nr == 96u) {                    /* gettimeofday */
+        return 1;
+    }
+    if (nr == 186u) {                   /* gettid */
+        return 1;
+    }
+    if (nr == 228u) {                   /* clock_gettime */
+        return 1;
+    }
+    if (nr == 257u) {                   /* openat */
+        return 1;
+    }
+    if (nr == 292u) {                   /* dup3 */
+        return 1;
+    }
+    return 0;
+}
+
+/* 明确拒绝的 x86_64 号：legacy 分发对它们要么给出不同语义、要么是假成功。
+ * 拒绝是**规范要求**，不是未实现——不能让 guest 以为 brk 能拿到自己的堆、
+ * 信号处理器已经装上、socket 参数已经跨内存拷好。 */
+static int lx_reject_nr(u32 nr) {
+    if (nr == 12u) {                    /* brk：内核 brk 是内核堆 */
+        return 1;
+    }
+    if (nr == 13u || nr == 14u) {       /* rt_sigaction / rt_sigprocmask */
+        return 1;
+    }
+    /* socket 族：legacy 号表 send=44/recv=45/sendto=46/recvfrom=47 与 x64 的
+     * 44=sendto/45=recvfrom/46=sendmsg/47=recvmsg 不同义，无法给出规范语义；
+     * 其余 socket 号在 wasm 侧也没有跨内存指针拷贝表。 */
+    if (nr == 41u || nr == 42u || nr == 44u || nr == 45u || nr == 46u ||
+        nr == 47u) {                    /* socket/connect/sendto/recvfrom/
+                                         * sendmsg/recvmsg */
+        return 1;
+    }
+    if (nr == 50u || nr == 51u || nr == 52u || nr == 53u || nr == 55u) {
+        return 1;                       /* listen/getsockname/getpeername/
+                                         * socketpair/getsockopt */
+    }
+    if (nr == 288u || nr == 299u) {     /* accept4 / recvmmsg */
+        return 1;
+    }
+    return 0;
+}
+
+/* 规范入口是 **i64×7**：nr + a0..a5，与 guest 的
+ * linux.syscall(nr:i64, a1..a6:i64) 逐一对应（6 个系统调用参数一个不丢）。
+ * 第 7 个参数 a5 在转发分支原样交给 wasm_syscall()，不再硬编码 0。 */
+i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
+    u32 sysnr = 0;
+
+    if (lx_nr_ok(nr) == 0) {
+        return (i64)(-WASM_EINVAL);
+    }
+    sysnr = (u32)nr;
+
+    if (lx_reject_nr(sysnr) != 0) {
+        return (i64)(-WASM_ENOSYS);
+    }
+
+    /* exit(60)/exit_group(231)：只记账，不调 wasm_task_exit()。
+     * 独立内核没有 task 可退，宿主桥在拿到返回值后抛 sentinel 展开 guest
+     * 栈；真在这里退出会让宿主永远看不到退出码。 */
+    if (sysnr == 60u || sysnr == 231u) {
+        g_linux_exit_code = (i64)((u32)a0 & 0xffu);
+        return 0;
+    }
+
+    /* getcwd(79)：Linux 语义返回**含结尾 NUL** 的长度。宿主通道的返回长度
+     * 不含 NUL，所以这里补 NUL 并把返回值 +1；装不下（含 size==0）按
+     * Linux 口径回 -EINVAL/-ERANGE，不静默截断。 */
+    if (sysnr == 79u) {
+        u32 buf = (u32)a0;
+        u32 size = (u32)a1;
+        i32 r = 0;
+        if (size == 0u || size > 4096u) {
+            return (i64)(-WASM_EINVAL);
+        }
+        if (lx_range_ok(buf, size) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        r = c6_wasm_fs_getcwd(buf, size);
+        if (r < 0) {
+            return (i64)r;
+        }
+        if (((u32)r + 1u) > size) {
+            return (i64)(-LX64_ERANGE);
+        }
+        *((u8 *)(void *)(buf + (u32)r)) = 0u;
+        return (i64)((u32)r + 1u);
+    }
+
+    /* 白名单：参数与返回原样交给 legacy 分发层（7 个 i64 原样转发，a5 不再
+     * 硬编码为 0）。指针参数仍是内核线性内存
+     * 偏移，越界由 wasm_syscall() 的 range_ok 回 -EFAULT（guest 指针的高 32
+     * 位校验属于宿主桥：guest 内存不是内核内存）。 */
+    if (lx_forward_nr(sysnr) != 0) {
+        return wasm_syscall((i64)sysnr, a0, a1, a2, a3, a4, a5);
+    }
+
+    /* mmap/mprotect/munmap/futex/clone/execve/statx/… 以及所有未收录号。 */
+    return (i64)(-WASM_ENOSYS);
+}

@@ -1,9 +1,13 @@
-#ifndef C6OS_LINUX_ABI_H
-#define C6OS_LINUX_ABI_H
+#ifndef C6OS_LX_LINUX_ABI_H
+#define C6OS_LX_LINUX_ABI_H
 
 #include "c6os/types.h"
 #include "c6os/config.h"
 #include "c6os/port.h"
+/* 号表唯一来源：x86_64 Linux 号 + x64 syscall 缓冲布局。
+ * 本文件不写任何系统调用号数字，下面的 LX_SYS_* 全部是 C6OS_NR_* 的别名；
+ * tools/c6os-linux-abi/check-tables.mjs 保证别名与权威头不漂移。 */
+#include "c6os-linux-abi/c6os_linux_abi.h"
 
 /* Linux ELF 二进制兼容层（personality）的内部契约。
  *
@@ -18,6 +22,194 @@
 #define LX_ARG_MAX    4096u
 #define LX_ARG_BYTES  131072ull       /* 单个参数字符串上限 128KB（同 Linux） */
 
+/* ---------------------------------------------------------------------- */
+/* 系统调用号：LX_SYS_* == C6OS_NR_*（x86_64 Linux 号）                    */
+/* ---------------------------------------------------------------------- */
+/* 历史名字保留给 linux 目录的 .c 与 port/x86_64/linux.c：改号只改
+ * include/c6os-linux-abi/c6os_linux_abi.h，这里永远只是别名。
+ * send/recv 在 x86_64 表里不存在（64/65 是 semget/semop），所以这里也没有
+ * LX_SYS_send/LX_SYS_recv；旧 uya-agent 的 44/45 号在
+ * abi/wasm-linux/wasm_abi.h 的 legacy ABI 里，与 Linux 号表无关。 */
+#define LX_SYS_accept                   C6OS_NR_accept
+#define LX_SYS_accept4                  C6OS_NR_accept4
+#define LX_SYS_access                   C6OS_NR_access
+#define LX_SYS_alarm                    C6OS_NR_alarm
+#define LX_SYS_arch_prctl               C6OS_NR_arch_prctl
+#define LX_SYS_bind                     C6OS_NR_bind
+#define LX_SYS_brk                      C6OS_NR_brk
+#define LX_SYS_capget                   C6OS_NR_capget
+#define LX_SYS_capset                   C6OS_NR_capset
+#define LX_SYS_chdir                    C6OS_NR_chdir
+#define LX_SYS_chmod                    C6OS_NR_chmod
+#define LX_SYS_chown                    C6OS_NR_chown
+#define LX_SYS_clock_getres             C6OS_NR_clock_getres
+#define LX_SYS_clock_gettime            C6OS_NR_clock_gettime
+#define LX_SYS_clock_nanosleep          C6OS_NR_clock_nanosleep
+#define LX_SYS_clock_settime            C6OS_NR_clock_settime
+#define LX_SYS_clone                    C6OS_NR_clone
+#define LX_SYS_clone3                   C6OS_NR_clone3
+#define LX_SYS_close                    C6OS_NR_close
+#define LX_SYS_connect                  C6OS_NR_connect
+#define LX_SYS_copy_file_range          C6OS_NR_copy_file_range
+#define LX_SYS_dup                      C6OS_NR_dup
+#define LX_SYS_dup2                     C6OS_NR_dup2
+#define LX_SYS_dup3                     C6OS_NR_dup3
+#define LX_SYS_epoll_create1            C6OS_NR_epoll_create1
+#define LX_SYS_epoll_ctl                C6OS_NR_epoll_ctl
+#define LX_SYS_epoll_pwait              C6OS_NR_epoll_pwait
+#define LX_SYS_epoll_wait               C6OS_NR_epoll_wait
+#define LX_SYS_eventfd2                 C6OS_NR_eventfd2
+#define LX_SYS_execve                   C6OS_NR_execve
+#define LX_SYS_exit                     C6OS_NR_exit
+#define LX_SYS_exit_group               C6OS_NR_exit_group
+#define LX_SYS_faccessat                C6OS_NR_faccessat
+#define LX_SYS_faccessat2               C6OS_NR_faccessat2
+#define LX_SYS_fallocate                C6OS_NR_fallocate
+#define LX_SYS_fchdir                   C6OS_NR_fchdir
+#define LX_SYS_fchmod                   C6OS_NR_fchmod
+#define LX_SYS_fchmodat                 C6OS_NR_fchmodat
+#define LX_SYS_fchown                   C6OS_NR_fchown
+#define LX_SYS_fchownat                 C6OS_NR_fchownat
+#define LX_SYS_fcntl                    C6OS_NR_fcntl
+#define LX_SYS_fdatasync                C6OS_NR_fdatasync
+#define LX_SYS_flock                    C6OS_NR_flock
+#define LX_SYS_fork                     C6OS_NR_fork
+#define LX_SYS_fstat                    C6OS_NR_fstat
+#define LX_SYS_fstatfs                  C6OS_NR_fstatfs
+#define LX_SYS_fsync                    C6OS_NR_fsync
+#define LX_SYS_ftruncate                C6OS_NR_ftruncate
+#define LX_SYS_futex                    C6OS_NR_futex
+#define LX_SYS_get_mempolicy            C6OS_NR_get_mempolicy
+#define LX_SYS_getcwd                   C6OS_NR_getcwd
+#define LX_SYS_getdents64               C6OS_NR_getdents64
+#define LX_SYS_getegid                  C6OS_NR_getegid
+#define LX_SYS_geteuid                  C6OS_NR_geteuid
+#define LX_SYS_getgid                   C6OS_NR_getgid
+#define LX_SYS_getgroups                C6OS_NR_getgroups
+#define LX_SYS_getitimer                C6OS_NR_getitimer
+#define LX_SYS_getpeername              C6OS_NR_getpeername
+#define LX_SYS_getpgid                  C6OS_NR_getpgid
+#define LX_SYS_getpgrp                  C6OS_NR_getpgrp
+#define LX_SYS_getpid                   C6OS_NR_getpid
+#define LX_SYS_getppid                  C6OS_NR_getppid
+#define LX_SYS_getpriority              C6OS_NR_getpriority
+#define LX_SYS_getrandom                C6OS_NR_getrandom
+#define LX_SYS_getrlimit                C6OS_NR_getrlimit
+#define LX_SYS_getrusage                C6OS_NR_getrusage
+#define LX_SYS_getsockname              C6OS_NR_getsockname
+#define LX_SYS_getsockopt               C6OS_NR_getsockopt
+#define LX_SYS_gettid                   C6OS_NR_gettid
+#define LX_SYS_gettimeofday             C6OS_NR_gettimeofday
+#define LX_SYS_getuid                   C6OS_NR_getuid
+#define LX_SYS_inotify_add_watch        C6OS_NR_inotify_add_watch
+#define LX_SYS_inotify_init             C6OS_NR_inotify_init
+#define LX_SYS_inotify_init1            C6OS_NR_inotify_init1
+#define LX_SYS_inotify_rm_watch         C6OS_NR_inotify_rm_watch
+#define LX_SYS_ioctl                    C6OS_NR_ioctl
+#define LX_SYS_kill                     C6OS_NR_kill
+#define LX_SYS_landlock_create_ruleset  C6OS_NR_landlock_create_ruleset
+#define LX_SYS_lchown                   C6OS_NR_lchown
+#define LX_SYS_link                     C6OS_NR_link
+#define LX_SYS_linkat                   C6OS_NR_linkat
+#define LX_SYS_listen                   C6OS_NR_listen
+#define LX_SYS_lseek                    C6OS_NR_lseek
+#define LX_SYS_lstat                    C6OS_NR_lstat
+#define LX_SYS_madvise                  C6OS_NR_madvise
+#define LX_SYS_membarrier               C6OS_NR_membarrier
+#define LX_SYS_memfd_create             C6OS_NR_memfd_create
+#define LX_SYS_mkdir                    C6OS_NR_mkdir
+#define LX_SYS_mkdirat                  C6OS_NR_mkdirat
+#define LX_SYS_mknod                    C6OS_NR_mknod
+#define LX_SYS_mknodat                  C6OS_NR_mknodat
+#define LX_SYS_mlock                    C6OS_NR_mlock
+#define LX_SYS_mmap                     C6OS_NR_mmap
+#define LX_SYS_mprotect                 C6OS_NR_mprotect
+#define LX_SYS_mremap                   C6OS_NR_mremap
+#define LX_SYS_msync                    C6OS_NR_msync
+#define LX_SYS_munlock                  C6OS_NR_munlock
+#define LX_SYS_munmap                   C6OS_NR_munmap
+#define LX_SYS_nanosleep                C6OS_NR_nanosleep
+#define LX_SYS_newfstatat               C6OS_NR_newfstatat
+#define LX_SYS_open                     C6OS_NR_open
+#define LX_SYS_openat                   C6OS_NR_openat
+#define LX_SYS_pipe                     C6OS_NR_pipe
+#define LX_SYS_pipe2                    C6OS_NR_pipe2
+#define LX_SYS_poll                     C6OS_NR_poll
+#define LX_SYS_ppoll                    C6OS_NR_ppoll
+#define LX_SYS_prctl                    C6OS_NR_prctl
+#define LX_SYS_pread64                  C6OS_NR_pread64
+#define LX_SYS_preadv                   C6OS_NR_preadv
+#define LX_SYS_preadv2                  C6OS_NR_preadv2
+#define LX_SYS_prlimit64                C6OS_NR_prlimit64
+#define LX_SYS_pselect6                 C6OS_NR_pselect6
+#define LX_SYS_pwrite64                 C6OS_NR_pwrite64
+#define LX_SYS_pwritev                  C6OS_NR_pwritev
+#define LX_SYS_pwritev2                 C6OS_NR_pwritev2
+#define LX_SYS_read                     C6OS_NR_read
+#define LX_SYS_readlink                 C6OS_NR_readlink
+#define LX_SYS_readlinkat               C6OS_NR_readlinkat
+#define LX_SYS_readv                    C6OS_NR_readv
+#define LX_SYS_recvfrom                 C6OS_NR_recvfrom
+#define LX_SYS_recvmsg                  C6OS_NR_recvmsg
+#define LX_SYS_rename                   C6OS_NR_rename
+#define LX_SYS_renameat                 C6OS_NR_renameat
+#define LX_SYS_rmdir                    C6OS_NR_rmdir
+#define LX_SYS_rseq                     C6OS_NR_rseq
+#define LX_SYS_rt_sigaction             C6OS_NR_rt_sigaction
+#define LX_SYS_rt_sigprocmask           C6OS_NR_rt_sigprocmask
+#define LX_SYS_rt_sigreturn             C6OS_NR_rt_sigreturn
+#define LX_SYS_rt_sigtimedwait          C6OS_NR_rt_sigtimedwait
+#define LX_SYS_rt_tgsigqueueinfo        C6OS_NR_rt_tgsigqueueinfo
+#define LX_SYS_sched_getaffinity        C6OS_NR_sched_getaffinity
+#define LX_SYS_sched_setaffinity        C6OS_NR_sched_setaffinity
+#define LX_SYS_sched_yield              C6OS_NR_sched_yield
+#define LX_SYS_select                   C6OS_NR_select
+#define LX_SYS_sendfile                 C6OS_NR_sendfile
+#define LX_SYS_sendmsg                  C6OS_NR_sendmsg
+#define LX_SYS_sendto                   C6OS_NR_sendto
+#define LX_SYS_set_mempolicy            C6OS_NR_set_mempolicy
+#define LX_SYS_set_robust_list          C6OS_NR_set_robust_list
+#define LX_SYS_set_tid_address          C6OS_NR_set_tid_address
+#define LX_SYS_setgid                   C6OS_NR_setgid
+#define LX_SYS_sethostname              C6OS_NR_sethostname
+#define LX_SYS_setitimer                C6OS_NR_setitimer
+#define LX_SYS_setpgid                  C6OS_NR_setpgid
+#define LX_SYS_setpriority              C6OS_NR_setpriority
+#define LX_SYS_setrlimit                C6OS_NR_setrlimit
+#define LX_SYS_setsid                   C6OS_NR_setsid
+#define LX_SYS_setsockopt               C6OS_NR_setsockopt
+#define LX_SYS_setuid                   C6OS_NR_setuid
+#define LX_SYS_shutdown                 C6OS_NR_shutdown
+#define LX_SYS_sigaltstack              C6OS_NR_sigaltstack
+#define LX_SYS_signalfd4                C6OS_NR_signalfd4
+#define LX_SYS_socket                   C6OS_NR_socket
+#define LX_SYS_socketpair               C6OS_NR_socketpair
+#define LX_SYS_stat                     C6OS_NR_stat
+#define LX_SYS_statfs                   C6OS_NR_statfs
+#define LX_SYS_statx                    C6OS_NR_statx
+#define LX_SYS_symlink                  C6OS_NR_symlink
+#define LX_SYS_symlinkat                C6OS_NR_symlinkat
+#define LX_SYS_sync                     C6OS_NR_sync
+#define LX_SYS_syncfs                   C6OS_NR_syncfs
+#define LX_SYS_sysinfo                  C6OS_NR_sysinfo
+#define LX_SYS_tgkill                   C6OS_NR_tgkill
+#define LX_SYS_time                     C6OS_NR_time
+#define LX_SYS_timerfd_create           C6OS_NR_timerfd_create
+#define LX_SYS_timerfd_gettime          C6OS_NR_timerfd_gettime
+#define LX_SYS_timerfd_settime          C6OS_NR_timerfd_settime
+#define LX_SYS_tkill                    C6OS_NR_tkill
+#define LX_SYS_truncate                 C6OS_NR_truncate
+#define LX_SYS_umask                    C6OS_NR_umask
+#define LX_SYS_uname                    C6OS_NR_uname
+#define LX_SYS_unlink                   C6OS_NR_unlink
+#define LX_SYS_unlinkat                 C6OS_NR_unlinkat
+#define LX_SYS_utimensat                C6OS_NR_utimensat
+#define LX_SYS_vfork                    C6OS_NR_vfork
+#define LX_SYS_wait4                    C6OS_NR_wait4
+#define LX_SYS_waitid                   C6OS_NR_waitid
+#define LX_SYS_write                    C6OS_NR_write
+#define LX_SYS_writev                   C6OS_NR_writev
+
 /* mmap 的标志（只列用到的） */
 #define LX_AT_EMPTY_PATH  0x1000ull
 #define LX_AT_SYMLINK_NOFOLLOW 0x100ull
@@ -25,32 +217,6 @@
 #define LX_MAP_PRIVATE    0x02ull
 #define LX_MAP_FIXED      0x10ull
 #define LX_MAP_ANONYMOUS  0x20ull
-
-/* x86-64 Linux 系统调用号（只列已实现/即将实现的） */
-#define LX_SYS_read            0
-#define LX_SYS_write           1
-#define LX_SYS_open            2
-#define LX_SYS_close           3
-#define LX_SYS_stat            4
-#define LX_SYS_fstat           5
-#define LX_SYS_lstat           6
-#define LX_SYS_nanosleep      35
-#define LX_SYS_alarm          37
-#define LX_SYS_clock_nanosleep 230
-#define LX_SYS_clock_gettime 228
-#define LX_SYS_lseek           8
-#define LX_SYS_mmap            9
-#define LX_SYS_mprotect       10
-#define LX_SYS_munmap         11
-#define LX_SYS_mremap         25
-#define LX_SYS_madvise        28
-#define LX_SYS_tkill         200
-#define LX_SYS_set_mempolicy 238
-#define LX_SYS_get_mempolicy 239
-#define LX_SYS_rt_tgsigqueueinfo 297
-#define LX_SYS_membarrier    324
-#define LX_SYS_landlock_create_ruleset 444
-#define LX_SYS_memfd_create  319
 /* mremap(2) 标志 */
 #define LX_MREMAP_MAYMOVE      1ull
 #define LX_MREMAP_FIXED        2ull
@@ -62,29 +228,6 @@
 #define LX_F_SEAL_GROW         0x0004u
 #define LX_F_SEAL_WRITE        0x0008u
 #define LX_F_SEAL_FUTURE_WRITE 0x0010u
-#define LX_SYS_brk            12
-#define LX_SYS_ioctl          16
-#define LX_SYS_pipe           22
-#define LX_SYS_dup            32
-#define LX_SYS_dup2           33
-#define LX_SYS_rt_sigaction   13
-#define LX_SYS_rt_sigprocmask 14
-#define LX_SYS_clone          56
-#define LX_SYS_clone3         435
-#define LX_SYS_fork           57
-#define LX_SYS_vfork          58
-#define LX_SYS_execve         59
-#define LX_SYS_wait4          61
-#define LX_SYS_fcntl          72
-#define LX_SYS_chdir          80
-#define LX_SYS_umask          95
-#define LX_SYS_getppid       110
-#define LX_SYS_setpgid       109
-#define LX_SYS_getpgrp       111
-#define LX_SYS_setsid        112
-#define LX_SYS_getpgid       121     /* ash 的 job control 用它，必须和 getpgrp 同值 */
-#define LX_SYS_sigaltstack   131
-#define LX_SYS_pipe2         293
 
 /* poll(2) 的事件位（与 Linux 一致） */
 #define LX_POLLIN   0x0001
@@ -92,60 +235,7 @@
 #define LX_POLLERR  0x0008
 #define LX_POLLHUP  0x0010
 #define LX_POLLNVAL 0x0020
-#define LX_SYS_pread64        17
-#define LX_SYS_readv          19
-#define LX_SYS_dup3          292
-#define LX_SYS_writev         20
-#define LX_SYS_access         21
-#define LX_SYS_exit           60
-#define LX_SYS_ioctl          16
-#define LX_SYS_pipe           22
-#define LX_SYS_dup            32
-#define LX_SYS_dup2           33
-#define LX_SYS_rt_sigaction   13
-#define LX_SYS_rt_sigprocmask 14
-#define LX_SYS_clone          56
-#define LX_SYS_fork           57
-#define LX_SYS_vfork          58
-#define LX_SYS_execve         59
-#define LX_SYS_wait4          61
-#define LX_SYS_fcntl          72
-#define LX_SYS_chdir          80
-#define LX_SYS_umask          95
-#define LX_SYS_getppid       110
-#define LX_SYS_setpgid       109
-#define LX_SYS_getpgrp       111
-#define LX_SYS_setsid        112
-#define LX_SYS_getpgid       121     /* ash 的 job control 用它，必须和 getpgrp 同值 */
-#define LX_SYS_sigaltstack   131
-#define LX_SYS_pipe2         293
 
-/* poll(2) 的事件位（与 Linux 一致） */
-#define LX_POLLIN   0x0001
-#define LX_POLLOUT  0x0004
-#define LX_POLLERR  0x0008
-#define LX_POLLHUP  0x0010
-#define LX_POLLNVAL 0x0020
-#define LX_SYS_getuid        102
-#define LX_SYS_getgid        104
-#define LX_SYS_setuid        105
-#define LX_SYS_setgid        106
-#define LX_SYS_geteuid       107
-#define LX_SYS_getegid       108
-#define LX_SYS_getpid         39
-#define LX_SYS_waitid         247
-#define LX_SYS_clone          56
-#define LX_SYS_execve         59
-#define LX_SYS_wait4          61
-#define LX_SYS_uname          63
-#define LX_SYS_time          201
-#define LX_SYS_getcwd         79
-#define LX_SYS_chdir          80
-#define LX_SYS_poll          7
-#define LX_SYS_ppoll         271
-#define LX_SYS_arch_prctl    158
-#define LX_SYS_gettid        186
-#define LX_SYS_getdents64    217
 /* clone(2) 的共享标志（与 Linux 同值，只列用到的） */
 #define LX_CLONE_VM              0x00000100ull
 #define LX_CLONE_FS              0x00000200ull
@@ -157,19 +247,6 @@
 #define LX_CLONE_PARENT_SETTID   0x00100000ull
 #define LX_CLONE_CHILD_CLEARTID  0x00200000ull
 #define LX_CLONE_CHILD_SETTID    0x01000000ull
-
-#define LX_SYS_sched_yield   24
-#define LX_SYS_msync         26
-#define LX_SYS_madvise       28
-#define LX_SYS_prctl        157
-#define LX_SYS_sched_getaffinity 204
-#define LX_SYS_sched_setaffinity 203
-#define LX_SYS_rt_sigreturn   15
-#define LX_SYS_kill           62
-#define LX_SYS_tgkill         234
-#define LX_SYS_capget        125
-#define LX_SYS_capset        126
-#define LX_SYS_futex         202
 
 /* 信号编号（x86-64 Linux 原值） */
 #define LX_SIGHUP   1
@@ -217,132 +294,26 @@
 /* siginfo.si_code */
 #define LX_SI_USER       0
 #define LX_SI_KERNEL     (-0x80)
-#define LX_SYS_set_tid_address   218
-#define LX_SYS_exit_group    231
-#define LX_SYS_openat        257
-#define LX_SYS_mkdirat       258
-#define LX_SYS_newfstatat    262
-#define LX_SYS_statx         332
-#define LX_SYS_copy_file_range 326
-#define LX_SYS_fallocate     285
-#define LX_SYS_pwrite64      18
-#define LX_SYS_preadv        295
-#define LX_SYS_pwritev       296
-#define LX_SYS_preadv2       327
-#define LX_SYS_pwritev2      328
+
+/* fallocate(2) 模式位 */
 #define LX_FALLOC_FL_KEEP_SIZE   0x01u
 #define LX_FALLOC_FL_PUNCH_HOLE  0x02u
-#define LX_SYS_unlinkat      263
-#define LX_SYS_renameat      264
-#define LX_SYS_readlinkat    267
-#define LX_SYS_fchmodat      268
-/* 写类/属性类（legacy 与 *at 对，M15） */
-#define LX_SYS_rename        82
-#define LX_SYS_mkdir         83
-#define LX_SYS_rmdir         84
-#define LX_SYS_unlink        87
-#define LX_SYS_chmod         90
-#define LX_SYS_fchmod        91
-#define LX_SYS_truncate      76
-#define LX_SYS_ftruncate     77
-#define LX_SYS_statfs        137
-#define LX_SYS_fstatfs       138
-#define LX_SYS_utimensat     280
-/* M57：所有权/链接/设备节点族 */
-#define LX_SYS_link          86
-#define LX_SYS_symlink       88
-#define LX_SYS_chown         92
-#define LX_SYS_fchown        93
-#define LX_SYS_lchown        94
-#define LX_SYS_mknod         133
-#define LX_SYS_mknodat       259
-#define LX_SYS_fchownat      260
-#define LX_SYS_linkat        265
-#define LX_SYS_symlinkat     266
-/* M16：事件与时间 */
-#define LX_SYS_select        23
-#define LX_SYS_gettimeofday  96
-#define LX_SYS_clock_settime 227
-#define LX_SYS_clock_getres  229
-#define LX_SYS_pselect6      270
-#define LX_SYS_inotify_init  253
-#define LX_SYS_inotify_init1 294
-#define LX_SYS_inotify_add_watch 254
-#define LX_SYS_inotify_rm_watch  255
-#define LX_SYS_eventfd2      290
-#define LX_SYS_epoll_create1 291
-/* M20：epoll 事件接口 */
-#define LX_SYS_epoll_wait    232
-#define LX_SYS_epoll_pwait   281
-#define LX_SYS_epoll_ctl     233
-/* M21：timerfd */
-#define LX_SYS_timerfd_create 283
-#define LX_SYS_timerfd_settime 286
-#define LX_SYS_timerfd_gettime 287
-/* M22：signalfd */
-#define LX_SYS_signalfd4      289
-/* M18：socket 族 */
-#define LX_SYS_socket        41
-/* M19：busybox applet 矩阵暴露的缺口 */
-#define LX_SYS_sendfile      40
-#define LX_SYS_sysinfo       99
-#define LX_SYS_getgroups     115
-#define LX_SYS_connect       42
-#define LX_SYS_accept        43
-#define LX_SYS_sendto        44
-#define LX_SYS_recvfrom      45
-#define LX_SYS_sendmsg       46
-#define LX_SYS_recvmsg       47
-#define LX_SYS_shutdown      48
-#define LX_SYS_bind          49
-#define LX_SYS_listen        50
-#define LX_SYS_getsockname   51
-#define LX_SYS_getpeername   52
-#define LX_SYS_socketpair    53
-#define LX_SYS_send          64
-#define LX_SYS_recv          65
-#define LX_SYS_setsockopt    54
-#define LX_SYS_getsockopt    55
-#define LX_SYS_set_robust_list   273
-#define LX_SYS_prlimit64     302
-#define LX_SYS_getrandom     318
-#define LX_SYS_rseq          334
-/* M51：资源/调度类 syscall */
-#define LX_SYS_getrlimit     97
-#define LX_SYS_getrusage     98
-#define LX_SYS_getpriority   140
-#define LX_SYS_setpriority   141
-#define LX_SYS_mlock         149
-#define LX_SYS_munlock       150
-#define LX_SYS_setrlimit     160
-#define LX_SYS_sethostname   170
-/* M55：信号定时等待 */
-#define LX_SYS_rt_sigtimedwait 128
-/* M54：目录 fd/访问/socket 标志类 syscall */
-#define LX_SYS_fchdir       81
-#define LX_SYS_readlink     89
-#define LX_SYS_faccessat    269
-#define LX_SYS_faccessat2   439     /* 同 faccessat，多一个 flags 参数 */
-#define LX_SYS_accept4      288
+
+/* accept4(288)/socket(41) 的标志 */
 #define LX_SOCK_CLOEXEC     0x80000u
 #define LX_SOCK_NONBLOCK    0x800u
+
 /* M53：间隔定时器 */
-#define LX_SYS_getitimer    36
-#define LX_SYS_setitimer    38
 #define LX_ITIMER_REAL      0u
 #define LX_ITIMER_VIRTUAL   1u
 #define LX_ITIMER_PROF      2u
-/* M52：文件同步与咨询锁 */
-#define LX_SYS_flock         73
-#define LX_SYS_fsync         74
-#define LX_SYS_fdatasync     75
-#define LX_SYS_sync         162
-#define LX_SYS_syncfs       306
+
 /* flock 操作位（Linux 同值） */
 #define LX_LOCK_SH           0x01u
 #define LX_LOCK_EX           0x02u
 #define LX_LOCK_NB           0x04u
 #define LX_LOCK_UN           0x08u
+
 /* RLIMIT_* 资源 id（Linux 通用） */
 #define LX_RLIMIT_CPU        0u
 #define LX_RLIMIT_FSIZE      1u
@@ -368,7 +339,6 @@
 #define LX_ARCH_GET_FS    0x1003u
 
 /* errno（负值返回） */
-#define LX_EPERM   1
 #define LX_EPERM   1
 #define LX_ENOENT  2
 #define LX_EBADF   9

@@ -75,6 +75,16 @@
 #define WASM_LX_SYS_clock_gettime LX_SYS_clock_gettime
 #define WASM_LX_SYS_gettid        LX_SYS_gettid
 
+/* ---- 规范 i64 入口（c6os-linux-abi v0 / M2）---------------------------
+ * 实现在 abi/wasm-linux/wasm_linux_abi.c6；宿主把 guest 的
+ * `linux.syscall(nr:i64, a1..a6:i64) -> i64` 导入绑到这里。
+ * 号是 x86_64 Linux 号、返回 -errno、指针是内核线性内存偏移；未收录号
+ * -ENOSYS、nr 高 32 位非 0 -EINVAL。linux_exit_code() 返回最近一次
+ * exit/exit_group 记下的低 8 位退出码（本入口不进入 wasm_task_exit）。
+ * 这里只加声明：legacy 号表/结构与 lx_syscall_wasm 的语义都不动。 */
+i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5);
+i64 linux_exit_code(void);
+
 /* ---- errno（负值返回；号码同 Linux x86-64）---------------------------- */
 #ifndef LX_EBADF
 #define LX_EBADF   9

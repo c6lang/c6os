@@ -4510,7 +4510,92 @@ export function runWasm(wasmPath, options = {}) {
 		return n;
 	}
 
+	/*
+	 * The import name `linux.syscall` has two guest shapes:
+	 *   - musl / wasm32:   (i32×7) -> i32, asm-generic numbers, Number words;
+	 *   - c6os-linux-abi:  (i64×7) -> i64, x86_64 numbers, BigInt words.
+	 * The WebAssembly JS-API value conversion is strict per signature (an i64
+	 * import needs BigInt in and out), and the caller's shape is visible in the
+	 * arguments: a BigInt nr means the canonical c6os-linux-abi entry, so it
+	 * gets the x64 dispatcher below and a BigInt result.  Number callers keep
+	 * the exact old code path (asm-generic dispatch, VINTR prelude, Asyncify
+	 * rewind): the musl/legacy behavior is unchanged.
+	 */
 	function syscall(nr, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0) {
+		if (typeof nr !== 'bigint') {
+			return syscallImpl(nr, a1, a2, a3, a4, a5, a6);
+		}
+		return BigInt(syscallX64(nr, a1, a2, a3, a4, a5, a6));
+	}
+
+	/*
+	 * Canonical (c6os-linux-abi v0) subset: x86_64 numbers over the same VFS
+	 * and helpers.  Only calls whose argument and struct shapes already match
+	 * the x64 kernel buffer are wired here.  Deliberately NOT wired (honest
+	 * -ENOSYS instead of a wasm32-shaped lie): fstat (musl's stat layout is
+	 * ILP32, the canonical one is 144 bytes), ioctl/termios, mmap, signals and
+	 * every other number.  check-probe.mjs (M0/M2) is the consumer of this
+	 * subset.
+	 */
+	function syscallX64(nr, a1, a2, a3, a4, a5, a6) {
+		void a5;
+		void a6;
+		host.sched.syscalls++;
+		// Same Asyncify rewind rule as the legacy entry: a rewind that ends in
+		// this import must be stopped here.
+		if (asyncify && proc.ex.asyncify_get_state() === 2) {
+			proc.ex.asyncify_stop_rewind();
+		}
+		const n = Number(BigInt.asIntN(64, nr));
+		const num = (v) => Number(BigInt.asIntN(64, v)); // fd / pointer / flag word
+		try {
+			switch (n) {
+				case 0: // read(fd, buf, count)
+					return sysRead(num(a1), num(a2), num(a3));
+				case 1: // write(fd, buf, count)
+					return sysWrite(num(a1), num(a2), num(a3));
+				case 3: // close(fd)
+					return sysClose(num(a1));
+				case 8: // lseek(fd, off:i64, whence)
+					return Number(vfs.llseek(num(a1), BigInt.asIntN(64, a2), num(a3)));
+				case 39: // getpid
+				case 186: // gettid
+					return proc.pid;
+				case 53: // socketpair(domain, type, protocol, fds[2])
+					return sysSocketpair(num(a1), num(a2), num(a3), num(a4));
+				case 60: // exit
+				case 231: // exit_group
+					throw new GuestExit(num(a1) & 0xff);
+				case 72: // fcntl(fd, cmd, arg)
+					return sysFcntl(num(a1), num(a2), num(a3));
+				case 79: // getcwd(buf, size): Linux returns the length with NUL
+					return sysGetcwd(num(a1), num(a2));
+				case 96: // gettimeofday(tv, tz)
+					return sysGettimeofday(num(a1));
+				case 228: // clock_gettime(clk, ts): x64 16-byte timespec
+					return sysClockGettime64(num(a1), num(a2));
+				case 257: // openat(dirfd, path, flags, mode)
+					return vfs.openat(
+						num(a1),
+						readGuestString(num(a2)),
+						num(a3),
+						num(a4)
+					);
+				case 263: // unlinkat(dirfd, path, flags)
+					return vfs.unlinkat(num(a1), readGuestString(num(a2)), num(a3));
+				default:
+					return -E.ENOSYS;
+			}
+		} catch (err) {
+			if (err instanceof GuestExit || err instanceof ExecRequest ||
+				err instanceof SignalTermination) throw err;
+			if (err instanceof VfsError) return -err.errno;
+			if (err instanceof RangeError) return -E.EFAULT;
+			return -hostErrno(err);
+		}
+	}
+
+	function syscallImpl(nr, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0) {
 		host.sched.syscalls++;
 		// The syscall import is Asyncify-instrumented so a blocking pipe read
 		// can suspend here.  On rewind the guest calls this import again; the

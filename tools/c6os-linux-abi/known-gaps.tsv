@@ -1,0 +1,36 @@
+# c6os-linux-abi known implementation gaps.
+#
+# Consumed by tools/c6os-linux-abi/check-tables.mjs (check e).  One row per
+# syscall that docs/c6os-linux-abi.md section 4 lists but the native x86_64
+# dispatcher (linux/sys.c, `case LX_SYS_*`) does not implement yet.
+#
+# Format (tab separated; lines starting with '#' are comments):
+#
+#   surface<TAB>name<TAB>reason
+#
+# surface  linux-sys is the native x86_64 dispatcher.  It is the only surface
+#          the gate knows; teaching it a new surface is a script change.
+# name     Linux syscall name exactly as spelled in docs section 4 and in
+#          C6OS_NR_<name>.
+# reason   milestone/why.  Everything after the second tab is free text; only
+#          the surface and name columns are compared.
+#
+# Rules: a docs-section-4 call missing from linux/sys.c MUST be listed here,
+# and an entry whose call is now implemented MUST be removed - the gate fails
+# on both, on purpose (a stale allowlist would hide real coverage).
+#
+# M5 closes the xattr/robust-list/syslog package.
+linux-sys	setxattr	M5
+linux-sys	lsetxattr	M5
+linux-sys	fsetxattr	M5
+linux-sys	getxattr	M5
+linux-sys	lgetxattr	M5
+linux-sys	fgetxattr	M5
+linux-sys	listxattr	M5
+linux-sys	llistxattr	M5
+linux-sys	flistxattr	M5
+linux-sys	removexattr	M5
+linux-sys	lremovexattr	M5
+linux-sys	fremovexattr	M5
+linux-sys	get_robust_list	M5
+linux-sys	syslog	M5
