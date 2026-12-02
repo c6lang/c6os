@@ -10863,18 +10863,80 @@ static const char s3_p0itf[] = "[p0] it=%u cst=%u auth=%u w2=%u\n";
  * 判据：`[ack] ... s=0`。 */
 __attribute__((section(".flash.rodata"), used))
 static const char s3_p2mf[] = "[p2] t=%u a=%08x>%08x b=%08x>%08x\n";
+/* §4392 ★★★★★ **P1：逐项补位 `[bit]` 现场。**
+ *
+ * 全量 diff（`docs/PHY-DIFF-IDF-vs-C6LOS.md`）给出四处"只有 IDF 置位、
+ * 我们整字段为 0"的结构性差异。本轮按**单变量**逐项补，判据两件事：
+ *   a) RX 未退化：`b=` 是端口自己的 beacon 计数（`s_cs_h[6]`，与 `[pin]`
+ *      同一个计数器，只读不碰 RX 环/派发闸门）——它停止增长就说明补位伤到 RX；
+ *   b) `[ack] ... s=0`（PMD[15:12]=0 即收到 ACK）。
+ *
+ * 为了把 4 次烧板压进 1 次，升级是**按 AUTH 条数逐级**做的（每 4 条抬一级）：
+ *   lv0 = 只有既有 P2 两位（`0x6002600C|4`、`0x60006040|0x20`，sub-159 已验安全）
+ *   lv1 = + `0x600061C0 |= 0x5555`
+ *   lv2 = + `0x60006124 |= 0x4000`
+ *   lv3 = + `0x60006128 |= 0x400000`
+ * 端口每轮 AUTH 12 条 ⇒ 第 1 轮就跑完 lv0..lv2 各 4 条、lv3 从第 13 条起；
+ * 之后 `[pin]`（第 2 轮开头）能证明"四项全补之后 RX 仍然活着"，随后
+ * 还有约 60 条 lv3 的 `[ack]`。OR 只增不减，所以级别单调、不会互相覆盖。
+ *
+ * 反汇编依据（`libphy_win.a`，`objdump -dr` + 寄存器→字面量数据流）：
+ *   · `0x600061C0` 的唯一写者是 `phy_init.o:rom_phy_xpd_rf`
+ *     （`.iram1+0x1c`）：`v = (v & 0xffff0000) | 0x5555` —— **常量置位**；
+ *     同函数还清 `0x6002600C` bit1。
+ *   · `0x6002600C` 的写者只有三个：`phy_wifi_enable_set`（只动 bit1）、
+ *     `rom_phy_xpd_rf`（清 bit1）、`phy_feature.o:phy_11p_set`
+ *     （掩码 `0xffffffe3` 后 or `n<<2`，即 **[4:2] 三位字段**）⇒ bit2 属于
+ *     `phy_11p_set` 的字段，不是"漏调 frontend_init"。
+ *   · `0x60006124` / `0x60006128`：**全库 22 个 .o 里没有任何一条 MMIO 写
+ *     命中它们**（字面量扫描 + RMW 数据流都查过，`0x60006100` 是库内最高
+ *     的基址，`rom_bt_filter_reg` 只用 +0），所以这两位要么是 ROM 代码写的，
+ *     要么是**状态位**——本轮就是为了用实验把它们区别开。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_bitf[] =
+    "[bit] lv=%u n=%u c0=%08x/%08x c1=%08x/%08x c2=%08x/%08x cc=%08x b=%u\n";
 __attribute__((section(".flash.text"), noinline))
 static void s3_p2_mmio(u32 tag)
 {
     static u32 s_p2_n;
+    static u32 s_bit_n;     /* 已补位过的 AUTH 条数（升级计数） */
+    static u32 s_bit_lv;    /* 当前级别 0..3（单调不减） */
     volatile u32 *pa = (volatile u32 *)(void *)0x6002600Cu;
     volatile u32 *pb = (volatile u32 *)(void *)0x60006040u;
-    u32 a0 = *pa, b0 = *pb;
-    *pa = a0 | 0x00000004u;
+    volatile u32 *pc = (volatile u32 *)(void *)0x600061C0u;
+    volatile u32 *pd = (volatile u32 *)(void *)0x60006124u;
+    volatile u32 *pe = (volatile u32 *)(void *)0x60006128u;
+    u32 a0, b0, c0, d0, e0, lv;
+
+    /* 每 4 条 AUTH 抬一级；tag!=1（定频时的调用）不动级别。 */
+    if (tag == 1u) {
+        lv = s_bit_n / 4u;
+        if (lv > 3u) { lv = 3u; }
+        s_bit_lv = lv;
+        s_bit_n = s_bit_n + 1u;
+    }
+    lv = s_bit_lv;
+
+    a0 = *pa;
+    b0 = *pb;
+    *pa = a0 | 0x00000004u;             /* ① bit2 前端使能（已验安全） */
     *pb = b0 | 0x00000020u;
+    c0 = *pc;
+    d0 = *pd;
+    e0 = *pe;
+    if (lv >= 1u) { *pc = c0 | 0x00005555u; }        /* ② 交替位整字段 */
+    if (lv >= 2u) { *pd = d0 | 0x00004000u; }        /* ③ bit14 */
+    if (lv >= 3u) { *pe = e0 | 0x00400000u; }        /* ④ bit22 */
+
     if (s_p2_n < 6u) {
         s_p2_n = s_p2_n + 1u;
         s3_ets_printf(s3_p2mf, tag, a0, (u32)*pa, b0, (u32)*pb);
+    }
+    /* 前 16 条 AUTH（lv3 覆盖到第 13 条起 + 第 2 轮的 `[pin]` 之后）全打。 */
+    if (s_bit_n <= 16u) {
+        s3_ets_printf(s3_bitf, lv, s_bit_n,
+                      c0, (u32)*pc, d0, (u32)*pd, e0, (u32)*pe,
+                      (u32)*pa, s_cs_h[6]);
     }
 }
 #endif /* S3_P2_MMIO */
