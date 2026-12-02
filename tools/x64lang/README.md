@@ -1,0 +1,136 @@
+# x64lang `--linux-abi` 构建变体
+
+在 x64lang 里新增一个 **wasm32 构建变体**：提升后的模块只导入**一条**函数
+
+```
+(import "linux" "syscall" (func (param i64 i64 i64 i64 i64 i64 i64) (result i64)))
+```
+
+即 `linux.syscall(nr, a1..a6) -> i64`，不再导入默认构建的 10 个 `env.__x64_host_*`。
+号是 x86_64 Linux 号，失败返回 `-errno`，指针参数是 `x64_addr()/x64_check_range()`
+之后的 **wasm 线性内存偏移**（不是 guest x64 地址，也不是宿主指针）。
+默认构建（不带开关）保持原样：import 仍是 10 条 `env.__x64_host_*`，产物与基线**逐字节相同**。
+
+## 交付内容
+
+| 文件 | 说明 |
+| --- | --- |
+| `linux-abi-variant.patch` | 对 x64lang 基线 `72a8bb5` 的 unified diff（3 个文件，含 1 个新文件） |
+| `README.md` | 本文件 |
+| `/tmp/x64lang-abi/out/hello-linux-abi.wasm` | 真实产物（不在 c6os 仓库内），sha256 `c480fec9984bb071353afc571b110bc2e8def2c9d748bd682d4d55a97d93acdc` |
+
+补丁改的是：
+
+- `wasm/x64_runtime.c` —— 新增 `#ifdef X64_LINUX_ABI` 的单导入宿主层；
+- `scripts/build-wasm.sh` —— 新增 `--linux-abi` 开关（只加 `-DX64_LINUX_ABI=1`，链接行不变）；
+- `tests/linux_abi_host.mjs`（新文件）—— 只提供 `{linux:{syscall}}` 的最小 Node 宿主，同时断言 import 恰好一条。
+
+## 应用到 x64lang
+
+在 x64lang 仓库根目录（干净树，基线 `72a8bb5`）：
+
+```sh
+git apply --check <此目录>/linux-abi-variant.patch   # 先检查
+git apply         <此目录>/linux-abi-variant.patch
+```
+
+补丁只动这三个文件，不碰 lift、IR 或默认宿主（`js/core.mjs`、`wasm/host-node.mjs` 均未改）。
+
+## 构建与验证（在 x64lang clone 内）
+
+```sh
+./build.sh                                    # c6c 编 build/x64lang
+
+mkdir -p build/fixtures
+gcc -nostdlib -static -no-pie -O1 -fno-asynchronous-unwind-tables \
+    -fno-stack-protector -fcf-protection=none -fno-pic \
+    tests/fixtures/hello.c -o build/fixtures/hello
+
+./build/x64lang build/fixtures/hello -o build/hello.ll --stats
+# x64lang: stats functions=1 instructions=8 syscalls=2 traps=0 ...
+
+./scripts/build-wasm.sh --linux-abi build/fixtures/hello build/hello-linux-abi.wasm
+node tests/linux_abi_host.mjs build/hello-linux-abi.wasm \
+    --expect-exit 0 --expect-out tests/expected/hello.out
+```
+
+实测输出（本机 clang 19.1.4 / node v24.13.1）：
+
+```
+x64lang: stats functions=1 instructions=8 syscalls=2 traps=0 modules=1 relocs=0 exports=0 dispatcher=1
+imports: 1 [{"module":"linux","name":"syscall","kind":"function"}]
+ok: build/hello-linux-abi.wasm: the only import is the function linux.syscall
+ok: build/hello-linux-abi.wasm: exit code 0 matches --expect-exit 0
+ok: build/hello-linux-abi.wasm: stdout is byte-for-byte tests/expected/hello.out (27 bytes)
+```
+
+stdout 27 字节逐字节等于 `tests/expected/hello.out`：
+`68656c6c6f2066726f6d206336207836342066726f6e74656e640a`。
+
+### 导入的 C 声明
+
+`wasm/x64_runtime.c` 里是 `nr + a1..a6` 共 7 个 `i64` 参数（需求草稿写的是 5 个寄存器）。
+多留的两个寄存器是为了以后转发 `mmap(9)`/`munmap(11)` 这类 6 参数号时不必改 ABI；
+运行时当前最多只用 `nr + 3` 个参数，宿主忽略多余的寄存器即可。
+
+## 哪些号转发、哪些留本地
+
+| 号 | 变体下的实现 |
+| --- | --- |
+| `0` read | `linux.syscall(0, fd, offset, count)`；先 `x64_check_range`，count 为 i64 |
+| `1` write | `linux.syscall(1, fd, offset, count)`；`fd 2` 的诊断路径也走它 |
+| `3` close | 直接转发 `3` |
+| `39` getpid | 直接转发 `39` |
+| `228` clock_gettime | 转发 `228`，只传**一个** 16 字节 timespec 偏移（宿主按 x64 布局 `{i64 sec, i64 nsec}` 写共享内存） |
+| `60` / `231` exit / exit_group | 转发 guest 自己的号 + `status & 0xff`，随后 `__builtin_trap()` |
+| `20` writev | 本地实现：逐 iovec 各发一次 `write(1, ...)`（不转发 20，iovec 数组是 guest 地址空间） |
+| `12` brk / `9` mmap / `11` munmap | 保持本地实现（沙箱拥有地址布局，不转发） |
+| `158` arch_prctl | 仍未实现，返回 `-ENOSYS`（与默认构建一致） |
+| 其它 | `-ENOSYS` |
+
+进程接口：变体下 `x64_init_stack()` 不再问宿主，固定 `argc = 1`、`argv[0] = "x64lang"`、
+`envc = 0`（与 native reference 同形），因此 4 个 `__x64_host_argc/envc/arg/env` 在变体里既没声明也没引用。
+
+## “默认构建不变”的证明命令
+
+```sh
+# 1) 默认构建的 import 仍是 10 条 env.__x64_host_*
+./scripts/build-wasm.sh build/fixtures/hello build/hello-default.wasm
+node -e 'const{readFileSync}=require("node:fs");
+console.log(WebAssembly.Module.imports(
+  new WebAssembly.Module(readFileSync("build/hello-default.wasm"))
+).map(i=>i.module+"."+i.name).join(" "))'
+# 期望（10 条，全部 env.）：
+# env.__x64_host_fd_write env.__x64_host_exit env.__x64_host_argc env.__x64_host_envc
+# env.__x64_host_env env.__x64_host_arg env.__x64_host_clock_gettime
+# env.__x64_host_getpid env.__x64_host_fd_close env.__x64_host_fd_read
+
+# 2) 与基线 72a8bb5 未打补丁的 runtime 构建产物逐字节相同
+git show 72a8bb5:wasm/x64_runtime.c > /tmp/pristine_runtime.c
+clang --target=wasm32 -O2 -Wno-override-module -nostdlib \
+  -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory \
+  -Wl,--export=x64_runtime_abi -Wl,--export=x64_last_trap \
+  -Wl,--export=x64_last_trap_module -Wl,--export=x64_last_trap_offset \
+  -Wl,--export-if-defined=x64_program_abi -Wl,--export-if-defined=x64_mod_names \
+  -Wl,--allow-undefined build/hello.ll /tmp/pristine_runtime.c -o /tmp/pristine.wasm
+sha256sum build/hello-default.wasm /tmp/pristine.wasm
+# 实测两个都是 3afada6be587e910215a8e5eaf5ad9b030d5abf4429ace6c64c265a54fbfb259
+# （逐字节相同；绝对哈希只在本机同一 clang 下有参考意义）
+
+# 3) 变体里没有任何 __x64_host_ 引用（预处理后计数为 0）
+clang --target=wasm32 -E -DX64_LINUX_ABI=1 wasm/x64_runtime.c | grep -c __x64_host_   # 0
+
+# 4) 全量门不变
+./tests/run.sh          # 末行 PASS: x64lang M4
+# 实测：227 ok, 1 skip, exit 0（本 clone 的基线计数；默认路径 leg 全绿）
+```
+
+## 已知缺口
+
+- **argv/env 固定**：`argc=1`、`argv[0]="x64lang"`、无 envp；变体没有进程接口（宿主侧也就无法注入参数）。
+- **writev 不转发** `20`：拆成逐 iovec 的 `write`；语义对 guest 可见但不是一个内核 writev。
+- **brk/mmap/munmap 不转发**：仍由 runtime 在沙箱窗口内本地实现；`arch_prctl` 仍 `-ENOSYS`。
+- **只覆盖 hello 子集**：示例宿主 `tests/linux_abi_host.mjs` 只实现 `write(1)`、`exit(60)`、`exit_group(231)`，其余号返回 `-38`，所以 `read/close/getpid/clock_gettime` 的宿主侧行为没有被真实跑到（runtime 侧的 228 单缓冲契约已实现，但 hello 不调用）。
+- **诊断依赖 fd 2 的 write**：`__x64_bad_addr/__x64_trap/__x64_smc` 和进程预算失败的报错走 `write(2, ...)`；宿主不实现就会静默失败（之后仍以对应 status 退出/抛错）。
+- **退出必须由宿主抛哨兵展开**：桥返回后落到 `__builtin_trap()`（宿主看到 wasm trap），这是有意为之的“宿主没接住”报错。
+- **未接进 `tests/run.sh`**：为保持默认门（227 ok / 1 skip，PASS: x64lang M4）与基线一致，变体验证是独立命令；要进 CI 只需在 run.sh 里再加一条 leg。

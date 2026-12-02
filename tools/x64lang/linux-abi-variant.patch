@@ -1,0 +1,670 @@
+diff --git a/scripts/build-wasm.sh b/scripts/build-wasm.sh
+index 2af76cc..8c946c7 100755
+--- a/scripts/build-wasm.sh
++++ b/scripts/build-wasm.sh
+@@ -25,6 +25,18 @@
+ # ignored or repeated. Without it the native link is exactly the host x86-64
+ # command it has always been.
+ #
++# --linux-abi builds the wasm32 module as the one-import variant: the runtime
++# is compiled with -DX64_LINUX_ABI=1, so the module imports only
++#
++#   linux.syscall(nr: i64, a1..a6: i64) -> i64
++#
++# instead of the ten env.__x64_host_* services, and every pointer argument is a
++# wasm linear-memory offset rather than a host pointer. It is a runtime compile
++# definition, not a link change: the lift and the link command stay what they
++# are, and without the flag the wasm32 command is exactly the one M1..M4 used.
++# It only makes sense for the wasm32 module (the native reference is already
++# the host) and is refused together with --native.
++#
+ # This script never rebuilds the compiler: run ./build.sh first. Override the
+ # toolchain with CLANG=/path/to/clang.
+ set -eu
+@@ -34,6 +46,7 @@ CLANG=${CLANG:-clang}
+ NATIVE=0
+ TARGET=
+ TARGET_SET=
++LINUX_ABI=0
+ INPUT=
+ OUTPUT=
+ NPOS=0
+@@ -55,6 +68,8 @@ usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
+   --target <triple>
+                 cross-link the native reference (needs --native), e.g.
+                 aarch64-linux-gnu or riscv64-linux-gnu
++  --linux-abi   wasm32 variant whose only import is linux.syscall(nr, a1..a6)
++                (needs no --native; see the header comment)
+   --lib <path>  add a DSO to the program model (repeatable, ELF input only)
+   --lib-path <dir>
+                 add a DT_NEEDED search directory (repeatable, in order)
+@@ -128,6 +143,10 @@ while [ $# -gt 0 ]; do
+         TARGET_SET=1
+         shift 2
+         ;;
++    --linux-abi)
++        LINUX_ABI=1
++        shift
++        ;;
+     -h|--help)
+         usage
+         exit 0
+@@ -164,6 +183,13 @@ if [ -n "$TARGET_SET" ] && [ "$NATIVE" -ne 1 ]; then
+     exit 2
+ fi
+ 
++# --linux-abi is a wasm32 host layer; the native reference is the host already,
++# so combining them would silently mean nothing.
++if [ "$LINUX_ABI" -eq 1 ] && [ "$NATIVE" -eq 1 ]; then
++    echo "build-wasm.sh: --linux-abi is a wasm32 variant; it cannot be used with --native" >&2
++    exit 2
++fi
++
+ if [ "$NPOS" -lt 2 ]; then
+     usage
+     exit 2
+@@ -233,6 +259,14 @@ fi
+ # probes are exported next to _start so the host can read the runtime ABI and
+ # the frozen trap record (docs/m3-design.md §1.3, §6.2); M1/M2 inputs simply
+ # do not reference them.
++#
++# --linux-abi only adds a compile definition for wasm/x64_runtime.c, through the
++# same cc bucket the caller's extra flags use, so the link line below is
++# unchanged and the default build stays byte-for-byte what it was.
++if [ "$LINUX_ABI" -eq 1 ]; then
++    add_cc -DX64_LINUX_ABI=1
++fi
++
+ run_clang --target=wasm32 -O2 -Wno-override-module -nostdlib \
+     -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory \
+     -Wl,--export=x64_runtime_abi -Wl,--export=x64_last_trap \
+diff --git a/tests/linux_abi_host.mjs b/tests/linux_abi_host.mjs
+new file mode 100644
+index 0000000..452954b
+--- /dev/null
++++ b/tests/linux_abi_host.mjs
+@@ -0,0 +1,247 @@
++/* SPDX-License-Identifier: MIT */
++/* tests/linux_abi_host.mjs — the minimal host of the --linux-abi wasm variant.
++ *
++ * The default build imports ten host services from module "env". A module
++ * built by `scripts/build-wasm.sh --linux-abi` imports exactly one function
++ *
++ *   linux.syscall(nr: i64, a1..a6: i64) -> i64
++ *
++ * with x86-64 Linux numbers, -errno failures and pointer arguments given as
++ * wasm linear-memory offsets. This host therefore supplies one import object
++ * and nothing else, which is the whole point of the variant: no fd table, no
++ * argv/env sources, no host pointers.
++ *
++ * Because the guest and the host share the module's single memory, the write
++ * path is a memory read at the offset the guest already validated with
++ * x64_check_range()/x64_addr() — no copy across an ABI boundary and no second
++ * address translation.
++ *
++ *   node tests/linux_abi_host.mjs <file.wasm> --expect-exit N
++ *        [--expect-out PATH] [--save-out PATH]
++ *
++ * It also asserts the import surface before running: exactly one function
++ * import, module "linux", name "syscall". Every satisfied check prints one
++ * "ok:" line; a mismatch prints "FAIL:" and the process exits 1. Nothing
++ * outside node:fs is imported, so it stays offline.
++ */
++import { readFileSync, writeFileSync } from 'node:fs';
++
++const USAGE = `usage: node tests/linux_abi_host.mjs <file.wasm> --expect-exit N
++       [--expect-out PATH] [--save-out PATH]`;
++
++function usage(message) {
++    console.error(`linux_abi_host.mjs: ${message}`);
++    console.error(USAGE);
++    process.exit(2);
++}
++
++/* The numbers this host answers. Everything else is -ENOSYS, which is what a
++ * Linux kernel returns for a number it does not implement; the runtime only
++ * forwards the calls the guest actually makes, so a missing number is visible
++ * as the guest's own failure and never as a silent success. */
++const NR_READ = 0;
++const NR_WRITE = 1;
++const NR_EXIT = 60;
++const NR_EXIT_GROUP = 231;
++
++const X64_ENOSYS = -38n;
++const X64_EBADF = -9n;
++const X64_EFAULT = -14n;
++
++/* Thrown out of the import and caught around _start(): wasm has no way to
++ * "return" from exit, so the guest stack is unwound by a JS exception, exactly
++ * like the default host's X64Exit. */
++class LinuxExit extends Error {
++    constructor(code) {
++        super(`linux.syscall: exit(${code})`);
++        this.code = code;
++    }
++}
++
++/* A synchronous byte sink: the guest writes and never waits. Buffer.from()
++ * copies, so a later guest write into linear memory cannot change a chunk that
++ * was already collected. */
++function makeSink(name) {
++    const chunks = [];
++    return {
++        name,
++        write(bytes) {
++            chunks.push(Buffer.from(bytes));
++        },
++        bytes() {
++            return Buffer.concat(chunks);
++        },
++    };
++}
++
++function firstDifference(got, want) {
++    const shared = Math.min(got.length, want.length);
++    for (let i = 0; i < shared; i++) {
++        if (got[i] !== want[i])
++            return i;
++    }
++    return shared;
++}
++
++function hex(bytes) {
++    return Buffer.from(bytes).subarray(0, 64).toString('hex');
++}
++
++if (process.argv.length < 3)
++    usage('missing the .wasm path');
++
++const wasmPath = process.argv[2];
++const options = {
++    expectExit: null,
++    expectOut: null,
++    saveOut: null,
++};
++
++for (let i = 3; i < process.argv.length; i++) {
++    const flag = process.argv[i];
++    if (i + 1 >= process.argv.length)
++        usage(`${flag} needs a value`);
++    const value = process.argv[++i];
++    switch (flag) {
++    case '--expect-exit':
++        options.expectExit = Number(value);
++        break;
++    case '--expect-out':
++        options.expectOut = value;
++        break;
++    case '--save-out':
++        options.saveOut = value;
++        break;
++    default:
++        usage(`unknown option ${flag}`);
++    }
++}
++
++if (options.expectExit === null || !Number.isInteger(options.expectExit)
++        || options.expectExit < 0 || options.expectExit > 255) {
++    usage('--expect-exit N is required and must be an integer in 0..255');
++}
++
++/* Read the expected bytes before any guest code runs, so a typo in the test
++ * command is reported first. */
++const wantOut = options.expectOut === null ? null : readFileSync(options.expectOut);
++const module = new WebAssembly.Module(readFileSync(wasmPath));
++const imports = WebAssembly.Module.imports(module);
++
++let failed = 0;
++function ok(text) {
++    console.log(`ok: ${text}`);
++}
++function bad(text) {
++    console.log(`FAIL: ${text}`);
++    failed = 1;
++}
++
++console.log(`imports: ${imports.length} ${JSON.stringify(imports)}`);
++
++if (imports.length !== 1) {
++    bad(`${wasmPath}: ${imports.length} imports, want exactly one (linux.syscall)`);
++} else if (imports[0].kind !== 'function' || imports[0].module !== 'linux'
++        || imports[0].name !== 'syscall') {
++    bad(`${wasmPath}: the only import is ${imports[0].module}.${imports[0].name} `
++        + `(${imports[0].kind}), want the function linux.syscall`);
++} else {
++    ok(`${wasmPath}: the only import is the function linux.syscall`);
++}
++
++const stdout = makeSink('stdout');
++const stderr = makeSink('stderr');
++let instance = null;
++
++/* The guest's bytes at a linear-memory offset. Negative or overflowing
++ * offsets are the host's EFAULT; everything the runtime forwards has already
++ * passed x64_check_range(), so this is a second line of defence, not the
++ * address model. */
++function guestBytes(off, len) {
++    const mem = new Uint8Array(instance.exports.memory.buffer);
++    if (!Number.isSafeInteger(off) || !Number.isSafeInteger(len))
++        return null;
++    if (off < 0 || len < 0 || off + len > mem.length)
++        return null;
++    return Buffer.from(mem.subarray(off, off + len));
++}
++
++function syscall(nrArg, a1, a2, a3) {
++    const nr = Number(nrArg);
++    switch (nr) {
++    case NR_WRITE: {
++        /* write(fd, buf, count): `buf` (a2) is already a linear-memory
++         * offset, because the runtime translated and validated it. */
++        const fd = Number(a1);
++        const off = Number(a2);
++        const count = Number(a3);
++        if (off < 0 || count < 0)
++            return X64_EFAULT;
++        const bytes = guestBytes(off, count);
++        if (bytes === null)
++            return X64_EFAULT;
++        const sink = fd === 1 ? stdout : fd === 2 ? stderr : null;
++        if (sink === null)
++            return X64_EBADF;
++        sink.write(bytes);
++        return BigInt(count);
++    }
++    case NR_EXIT:
++    case NR_EXIT_GROUP:
++        /* POSIX keeps the low 8 bits of the status; the runtime passes the
++         * guest's own number (60 or 231) through unchanged. */
++        throw new LinuxExit(Number(a1) & 0xff);
++    default:
++        return X64_ENOSYS;
++    }
++}
++
++instance = new WebAssembly.Instance(module, {
++    linux: { syscall },
++});
++
++if (typeof instance.exports._start !== 'function')
++    usage(`${wasmPath} does not export _start()`);
++
++let exitCode;
++try {
++    exitCode = Number(instance.exports._start()) & 0xff;
++} catch (error) {
++    if (error instanceof LinuxExit) {
++        exitCode = error.code;
++    } else {
++        console.log(`FAIL: ${wasmPath}: unexpected host error ${error && error.stack}`);
++        process.exit(1);
++    }
++}
++
++const out = stdout.bytes();
++const err = stderr.bytes();
++
++if (options.saveOut !== null)
++    writeFileSync(options.saveOut, out);
++
++if (exitCode === options.expectExit) {
++    ok(`${wasmPath}: exit code ${exitCode} matches --expect-exit ${options.expectExit}`);
++} else {
++    bad(`${wasmPath}: exit code ${exitCode}, want ${options.expectExit}`);
++}
++
++if (wantOut !== null) {
++    if (out.equals(wantOut)) {
++        ok(`${wasmPath}: stdout is byte-for-byte ${options.expectOut} (${out.length} bytes)`);
++    } else {
++        bad(`${wasmPath}: stdout differs from ${options.expectOut} `
++            + `(got ${out.length} bytes, want ${wantOut.length})`);
++        console.log(`     first difference at byte ${firstDifference(out, wantOut)}`);
++        console.log(`     got  ${hex(out)}`);
++        console.log(`     want ${hex(wantOut)}`);
++    }
++}
++
++if (err.length !== 0) {
++    bad(`${wasmPath}: the guest wrote ${err.length} bytes to fd 2: `
++        + `${JSON.stringify(err.toString('utf8'))}`);
++}
++
++process.exit(failed === 0 ? 0 : 1);
+diff --git a/wasm/x64_runtime.c b/wasm/x64_runtime.c
+index 820c7e6..bd5dddd 100644
+--- a/wasm/x64_runtime.c
++++ b/wasm/x64_runtime.c
+@@ -55,6 +55,20 @@
+  * aarch64 and riscv64 are supported; any other native architecture is a
+  * compile-time #error, never x86 asm on a machine that cannot execute it.
+  * wasm32 is unaffected: there the services remain imports.
++ *
++ * X64_LINUX_ABI (scripts/build-wasm.sh --linux-abi) is a wasm32 build variant
++ * with a different host contract: exactly one import,
++ *
++ *   linux.syscall(nr: i64, a1..a6: i64) -> i64
++ *
++ * carrying x86-64 Linux numbers and -errno results, with pointer arguments as
++ * wasm linear-memory offsets instead of host pointers. The guest's address
++ * model is unchanged, so x64_check_range()/x64_addr() still run before any
++ * offset crosses the bridge. Six of the ten services forward to that one
++ * import; the four process services are not used at all (the stack is fixed to
++ * argc = 1, argv = ["x64lang"]); brk, mmap, munmap and the writev loop stay
++ * local because the sandbox owns the address layout. The default build is
++ * untouched: it still imports its ten services from module "env".
+  */
+ 
+ typedef unsigned long long u64;
+@@ -159,7 +173,7 @@ static u64 load_u64_le(const unsigned char *p)
+  * wasm32 imports them from "env"; native implements them with `syscall`.
+  * ------------------------------------------------------------------------ */
+ 
+-#if defined(__wasm__)
++#if defined(__wasm__) && !defined(X64_LINUX_ABI)
+ 
+ #define X64_HOST_IMPORT(name) \
+     __attribute__((import_module("env"), import_name(#name)))
+@@ -188,6 +202,73 @@ extern int __x64_host_arg(int index, void *dst, int cap);
+ X64_HOST_IMPORT(__x64_host_env)
+ extern int __x64_host_env(int index, void *dst, int cap);
+ 
++/* The diagnostic exit and the process-string fetch are written as calls so the
++ * linux-abi variant can define them itself. Here they are literally the host
++ * services, which is what keeps this build's artifact byte-for-byte what it
++ * was before the variant existed. */
++#define diag_exit(code) __x64_host_exit(code)
++#define proc_fetch_string(index, is_env, dst, cap) \
++    ((is_env) ? __x64_host_env((index), (dst), (cap)) \
++              : __x64_host_arg((index), (dst), (cap)))
++
++#elif defined(__wasm__) /* X64_LINUX_ABI: the whole host interface is one import */
++
++/* A host that speaks the x86-64 Linux syscall convention natively: the number
++ * in the first argument, the six registers after it, the result in the return
++ * value and -errno on failure. Nothing is translated in the middle, so this
++ * variant has no host-callable services of its own; every call site below
++ * either forwards a number or keeps its local implementation. Pointer
++ * arguments are wasm linear-memory offsets: the guest and the host share this
++ * module's one memory, so the offset is the pointer the host needs, and
++ * x64_addr()/x64_check_range() keep validating the guest's own address space
++ * before it is handed over. */
++
++#define X64_LINUX_IMPORT(name) \
++    __attribute__((import_module("linux"), import_name(#name)))
++
++X64_LINUX_IMPORT(syscall)
++extern i64 __x64_linux_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5,
++                               i64 a6);
++
++/* wasm32 pointers are 32-bit linear-memory offsets already, so widening one is
++ * the whole translation. */
++static i64 linux_offset(const void *p)
++{
++    return (i64)(unsigned long)p;
++}
++
++/* Host termination for the diagnostic paths (bad address, guest trap, SMC and
++ * the process-interface failures): exit_group through the one import. The
++ * caller's own __builtin_trap() stays as the guard, because this host is
++ * required to unwind the guest by throwing and a returning bridge is a broken
++ * host. */
++static void diag_exit(int code)
++{
++    (void)__x64_linux_syscall(X64_NR_EXIT_GROUP, (i64)code, 0, 0, 0, 0, 0);
++}
++
++/* One host string into `dst` (cap bytes), returning its length; cap == 0 is
++ * the size query. There is no process interface here, so the only string that
++ * can be asked for is the fixed argv[0]: x64_init_stack() pins argc to 1 and
++ * envc to 0, the same shape the native reference builds
++ * (docs/m3-design.md §2.7). */
++static int proc_fetch_string(int index, int is_env, void *dst, int cap)
++{
++    static const char name[] = "x64lang";
++    unsigned char *out = (unsigned char *)dst;
++    int i;
++
++    (void)index;
++    (void)is_env; /* envc is 0, so this is never an environment string */
++    if (cap == 0)
++        return 7;
++    if (cap < 7)
++        return -2; /* the caller always asks for exactly len + 1 */
++    for (i = 0; i < 7; i++)
++        out[i] = (unsigned char)name[i];
++    return 7;
++}
++
+ #else /* native reference: raw host syscalls for the build architecture */
+ 
+ /* Linux syscall numbers of the *host*, which is whatever machine this
+@@ -342,6 +423,14 @@ int __x64_host_env(int index, void *dst, int cap)
+     return -1;
+ }
+ 
++/* Same two spellings as the wasm32 build above: the native reference has real
++ * host services, so the diagnostic exit and the process-string fetch are
++ * exactly those functions. */
++#define diag_exit(code) __x64_host_exit(code)
++#define proc_fetch_string(index, is_env, dst, cap) \
++    ((is_env) ? __x64_host_env((index), (dst), (cap)) \
++              : __x64_host_arg((index), (dst), (cap)))
++
+ #endif /* __wasm__ */
+ 
+ /* The lifted IR may reference memcpy/memset (image loading, block copies).
+@@ -411,7 +500,15 @@ static int put_dec(char *buf, int off, i64 v)
+  * still exit with the trap status. */
+ static void diag_write(const char *buf, int len)
+ {
++#ifdef X64_LINUX_ABI
++    /* fd 2 through the same one import. Buffer and length are the runtime's
++     * own, so the pointer is already a linear-memory offset and no guest
++     * address has to be translated. */
++    (void)__x64_linux_syscall(X64_NR_WRITE, 2, linux_offset(buf), (i64)len,
++                              0, 0, 0);
++#else
+     (void)__x64_host_fd_write(2, (void *)buf, len);
++#endif
+ }
+ 
+ X64_ENTRY_API void __x64_bad_addr(i64 addr, i64 width)
+@@ -429,7 +526,7 @@ X64_ENTRY_API void __x64_bad_addr(i64 addr, i64 width)
+     off = put_dec(msg, off, width);
+     msg[off++] = '\n';
+     diag_write(msg, off);
+-    __x64_host_exit(134);
++    diag_exit(134);
+     __builtin_trap();
+ }
+ 
+@@ -465,7 +562,7 @@ X64_ENTRY_API void __x64_trap(i64 where, i64 reason)
+     off = put_str(msg, off, trap_reason_text(reason));
+     off = put_str(msg, off, ")\n");
+     diag_write(msg, off);
+-    __x64_host_exit(132);
++    diag_exit(132);
+     __builtin_trap();
+ }
+ 
+@@ -517,7 +614,7 @@ static void proc_fail_budget(int argc, int envc, i64 bytes)
+     off = put_dec(msg, off, (i64)X64_ARG_BYTES_MAX);
+     msg[off++] = '\n';
+     diag_write(msg, off);
+-    __x64_host_exit(1);
++    diag_exit(1);
+     __builtin_trap();
+ }
+ 
+@@ -540,7 +637,7 @@ static void proc_fail_host(int index, int is_env, i64 want, i64 got)
+     off = put_dec(msg, off, got);
+     msg[off++] = '\n';
+     diag_write(msg, off);
+-    __x64_host_exit(1);
++    diag_exit(1);
+     __builtin_trap();
+ }
+ 
+@@ -572,8 +669,7 @@ static int proc_has_nul(const unsigned char *bytes, int len)
+  * string. */
+ static void proc_push_string(ProcState *s, int is_env, int index, u64 *addr)
+ {
+-    int n = is_env ? __x64_host_env(index, (void *)0, 0)
+-                   : __x64_host_arg(index, (void *)0, 0);
++    int n = proc_fetch_string(index, is_env, (void *)0, 0);
+     unsigned char *dst;
+     int got;
+ 
+@@ -586,8 +682,7 @@ static void proc_push_string(ProcState *s, int is_env, int index, u64 *addr)
+         proc_fail_budget(s->argc, s->envc, (i64)s->bytes);
+     s->p = s->p - ((u64)n + 1);
+     dst = (unsigned char *)x64_addr((i64)s->p, (i64)n + 1);
+-    got = is_env ? __x64_host_env(index, dst, n + 1)
+-                 : __x64_host_arg(index, dst, n + 1);
++    got = proc_fetch_string(index, is_env, dst, n + 1);
+     if (got != n)
+         proc_fail_host(index, is_env, n, got);
+     if (proc_has_nul(dst, n))
+@@ -616,6 +711,13 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
+      * previous trap on the same instance cannot leak into this one. This has
+      * to precede the argc == -1 legacy return below. */
+     trap_record_reset();
++#ifdef X64_LINUX_ABI
++    /* No process interface to ask in this variant: the stack is always
++     * argc = 1, argv = ["x64lang"], envp empty — the native reference's shape
++     * (docs/m3-design.md §2.7), so the guest cannot tell the two apart. */
++    argc = 1;
++    envc = 0;
++#else
+     argc = __x64_host_argc();
+     /* docs/m3-design.md §2.8: -1 means this host has no process interface.
+      * Return the M2 constant and touch no stack byte, so createRuntime({wasm})
+@@ -626,6 +728,7 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
+     envc = __x64_host_envc();
+     if (envc < 0 || argc > X64_ARGV_MAX || envc > X64_ENVC_MAX)
+         proc_fail_budget(argc, envc, 0);
++#endif
+ 
+     s.argc = argc;
+     s.envc = envc;
+@@ -1104,7 +1207,7 @@ X64_ENTRY_API void __x64_smc(i64 where, i64 addr, i64 width)
+     off = put_u64_dec(msg, off, (u64)width);
+     msg[off++] = '\n';
+     diag_write(msg, off);
+-    __x64_host_exit(132);
++    diag_exit(132);
+     __builtin_trap();
+ }
+ 
+@@ -1382,7 +1485,15 @@ static i64 sys_read(i64 fd, i64 buf, i64 count)
+     if (fd < 0 || fd > 0xffff)
+         return X64_EBADF;
+     x64_check_range(buf, count);
++#ifdef X64_LINUX_ABI
++    /* The validated guest buffer becomes a linear-memory offset and the length
++     * stays an i64, so the host sees exactly the guest's own count. */
++    return __x64_linux_syscall(X64_NR_READ, fd,
++                               linux_offset(x64_addr(buf, count)), count,
++                               0, 0, 0);
++#else
+     return __x64_host_fd_read((int)fd, x64_addr(buf, count), (int)count);
++#endif
+ }
+ 
+ static i64 sys_write(i64 fd, i64 buf, i64 count)
+@@ -1394,7 +1505,13 @@ static i64 sys_write(i64 fd, i64 buf, i64 count)
+     if (fd < 0 || fd > 0xffff)
+         return X64_EBADF;
+     x64_check_range(buf, count);
++#ifdef X64_LINUX_ABI
++    return __x64_linux_syscall(X64_NR_WRITE, fd,
++                               linux_offset(x64_addr(buf, count)), count,
++                               0, 0, 0);
++#else
+     return __x64_host_fd_write((int)fd, x64_addr(buf, count), (int)count);
++#endif
+ }
+ 
+ /* writev(2): each iovec is 16 bytes { u64 base, u64 len } in guest memory.
+@@ -1423,8 +1540,18 @@ static i64 sys_writev(i64 fd, i64 iov, i64 count)
+         if (len == 0)
+             continue;
+         x64_check_range((i64)base, (i64)len);
++#ifdef X64_LINUX_ABI
++        /* writev stays assembled here, one write per iovec, instead of
++         * forwarding number 20: the iovec array is guest memory in the guest's
++         * address space, so a host cannot re-walk it without the address
++         * model. The guest still observes a single writev and its byte count. */
++        written = (int)__x64_linux_syscall(
++            X64_NR_WRITE, fd, linux_offset(x64_addr((i64)base, (i64)len)),
++            (i64)len, 0, 0, 0);
++#else
+         written = __x64_host_fd_write((int)fd, x64_addr((i64)base, (i64)len),
+                                       (int)len);
++#endif
+         if (written < 0)
+             return total > 0 ? total : (i64)written;
+         total += written;
+@@ -1438,7 +1565,11 @@ static i64 sys_close(i64 fd)
+ {
+     if (fd < 0 || fd > 0xffff)
+         return X64_EBADF;
++#ifdef X64_LINUX_ABI
++    return __x64_linux_syscall(X64_NR_CLOSE, fd, 0, 0, 0, 0, 0);
++#else
+     return __x64_host_fd_close((int)fd);
++#endif
+ }
+ 
+ /* brk(2): the break starts at x64_heap_base and may move anywhere inside
+@@ -1557,12 +1688,23 @@ static i64 sys_munmap(i64 addr, i64 len)
+  * Hosts expose CLOCK_REALTIME (0) and CLOCK_MONOTONIC (1). */
+ static i64 sys_clock_gettime(i64 clk, i64 ts)
+ {
++#ifdef X64_LINUX_ABI
++    /* One 16-byte guest timespec, handed over as a single linear-memory offset
++     * (not the two host pointers the default build passes): the host writes the
++     * x86-64 layout { i64 tv_sec, i64 tv_nsec } into the shared memory itself,
++     * so the guest sees the bytes the kernel would have produced. */
++    x64_check_range(ts, X64_TIMESPEC_SIZE);
++    return __x64_linux_syscall(X64_NR_CLOCK_GETTIME, clk,
++                               linux_offset(x64_addr(ts, X64_TIMESPEC_SIZE)),
++                               0, 0, 0, 0);
++#else
+     int ret;
+ 
+     x64_check_range(ts, X64_TIMESPEC_SIZE);
+     ret = __x64_host_clock_gettime((int)clk, x64_addr(ts, 8),
+                                    x64_addr(ts + 8, 8));
+     return ret < 0 ? (i64)ret : 0;
++#endif
+ }
+ 
+ X64_ENTRY_API i64 __x64_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6)
+@@ -1583,14 +1725,25 @@ X64_ENTRY_API i64 __x64_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5,
+     case X64_NR_WRITEV:
+         return sys_writev(a1, a2, a3);
+     case X64_NR_GETPID:
++#ifdef X64_LINUX_ABI
++        return __x64_linux_syscall(X64_NR_GETPID, 0, 0, 0, 0, 0, 0);
++#else
+         return __x64_host_getpid();
++#endif
+     case X64_NR_CLOCK_GETTIME:
+         return sys_clock_gettime(a1, a2);
+     case X64_NR_EXIT:
+     case X64_NR_EXIT_GROUP:
+         /* POSIX keeps the low 8 bits of the status; do it here so every host
+          * (and the native reference) observes the same value. */
++#ifdef X64_LINUX_ABI
++        /* The guest's own number (60 or 231) crosses the one import, and the
++         * host unwinds by throwing: a returning bridge means the sentinel was
++         * not raised, which the trap below reports. */
++        (void)__x64_linux_syscall(nr, a1 & 0xff, 0, 0, 0, 0, 0);
++#else
+         __x64_host_exit((int)(a1 & 0xff));
++#endif
+         break;
+     default:
+         return X64_ENOSYS;
