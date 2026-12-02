@@ -22,10 +22,23 @@
  *      打印一行 warn；此时保留宿主侧号白名单（legacy 对同号语义不同，socket
  *      号直接 -ENOSYS），getcwd 也没有结尾 NUL，断言会明确失败而不是假装通过。
  *
+ * 两种 guest 来源：
+ *   - 默认：每次用 clang 重编 synthetic-guest.c（x64lang 形状的合成 guest），
+ *     断言它写出的固定文本、getcwd/clock_gettime/getpid 等证据；
+ *   - `WASM_LINUX_ABI_GUEST=<path>`：跳过编译，直接跑该 wasm —— 用于
+ *     **真实 x64lang 产物**。此时仍断言 imports 恰为一条 `linux.syscall`、
+ *     exports 含 `memory`/`_start`，但不再断言合成文本，改为打印 guest 的
+ *     stdout hex/可打印文本与 exit code；exit 仍必须经 `linux.syscall` 的
+ *     sentinel 展开（sentinel 语义保留），并逐条打印 guest 发起的
+ *     `linux.syscall` 与其返回值，便于定位是 x64lang 侧传参还是 c6os 侧语义。
+ *
  * 用法：
  *   node tools/wasm-linux-abi/run-x64lang-guest.mjs [c6os.wasm]
+ *   WASM_LINUX_ABI_GUEST=/tmp/x64lang/build/hello-linux-abi.wasm \
+ *     node tools/wasm-linux-abi/run-x64lang-guest.mjs [c6os.wasm]
  *
  * 环境变量：
+ *   WASM_LINUX_ABI_GUEST      非空时跑该 wasm（真实产物），不编译合成 guest
  *   WASM_LINUX_ABI_C6OS       覆盖内核 wasm（默认 build/wasm-core/c6os.wasm）
  *   WASM_LINUX_ABI_BUILD_DIR  覆盖产物目录（默认 build/wasm-linux-abi）
  *   WASM_LINUX_ABI_CLANG      覆盖 clang（默认 PATH 里的 clang）
@@ -54,7 +67,13 @@ const GUEST_SRC = path.join(TOOLS_DIR, 'synthetic-guest.c');
 const GUEST_WASM = path.join(BUILD_DIR, 'synthetic-guest.wasm');
 const CLANG = process.env.WASM_LINUX_ABI_CLANG || 'clang';
 
-/* 必须与 synthetic-guest.c 的 k_text 逐字节一致。 */
+/* 外部 guest：真实 x64lang 产物（例如 hello-linux-abi.wasm）。 */
+const GUEST_FILE = process.env.WASM_LINUX_ABI_GUEST
+	? path.resolve(process.env.WASM_LINUX_ABI_GUEST)
+	: '';
+const EXTERNAL = GUEST_FILE !== '';
+
+/* 必须与 synthetic-guest.c 的 k_text 逐字节一致；只在合成模式下断言。 */
 const EXPECTED_STDOUT =
 	'c6os wasm-linux-abi: hello from x64lang-shaped guest\n';
 
@@ -111,7 +130,20 @@ class GuestExit extends Error {
 	}
 }
 
+/* 由 main() 填好，供 fail() 在失败路径上补打 guest 的 syscall 轨迹。 */
+let ACTIVE_STATE = null;
+
+function dumpGuestTrace() {
+	const state = ACTIVE_STATE;
+	if (!EXTERNAL || state === null || state.syscallTrace.length === 0) return;
+	console.error(
+		`FAIL-CONTEXT: guest made ${state.syscallTrace.length} linux.syscall call(s):`
+	);
+	for (const line of state.syscallTrace) console.error('  ' + line);
+}
+
 function fail(message) {
+	dumpGuestTrace();
 	console.error('FAIL: wasm-linux-abi x64lang-shaped guest: ' + message);
 	process.exit(1);
 }
@@ -120,7 +152,12 @@ function nameOf(nr) {
 	return NAME.get(nr) || `syscall_${nr}`;
 }
 
-/* ---------------- guest 编译 ------------------------------------------------- */
+function fmtArg(value) {
+	const u = BigInt.asUintN(64, value);
+	return u <= 0xffffn ? u.toString(10) : '0x' + u.toString(16);
+}
+
+/* ---------------- guest 来源：合成编译 / 外部 artifact ---------------------- */
 
 function buildGuest() {
 	if (!fs.existsSync(GUEST_SRC)) fail(`guest source missing: ${GUEST_SRC}`);
@@ -145,6 +182,24 @@ function buildGuest() {
 	const size = fs.statSync(GUEST_WASM).size;
 	console.log(`guest_build=ok compiler=${CLANG} out=${GUEST_WASM} bytes=${size}`);
 	return new Uint8Array(fs.readFileSync(GUEST_WASM));
+}
+
+function loadGuest() {
+	if (!EXTERNAL) return buildGuest();
+	if (!fs.existsSync(GUEST_FILE)) {
+		fail(`WASM_LINUX_ABI_GUEST points at a missing file: ${GUEST_FILE}`);
+	}
+	const bytes = new Uint8Array(fs.readFileSync(GUEST_FILE));
+	if (
+		bytes.length < 8 ||
+		Buffer.from(bytes.subarray(0, 4)).toString('hex') !== '0061736d'
+	) {
+		fail(`WASM_LINUX_ABI_GUEST is not a wasm module: ${GUEST_FILE}`);
+	}
+	console.log(
+		`guest_build=skipped source=external path=${GUEST_FILE} bytes=${bytes.length}`
+	);
+	return bytes;
 }
 
 /* ---------------- 主流程 ----------------------------------------------------- */
@@ -212,7 +267,11 @@ async function main() {
 		cwdRet: null,
 		cwdGuestPtr: null,
 		getpidRet: null,
+		guestRunning: false, // 只追踪 _start() 之后 guest 自己发起的调用
+		guestCalls: 0,
+		syscallTrace: [],
 	};
+	ACTIVE_STATE = state;
 
 	let nowNanos = 1700000000n * 1000000000n; // 2023-11-14T22:13:20Z
 
@@ -638,16 +697,33 @@ async function main() {
 		throw new GuestExit(code);
 	}
 
+	/* ---- guest -> kernel 的 linux.syscall 闭包（入参/返回都是 i64） ---- */
+
+	function pushTrace(nrRaw, args, result) {
+		if (!EXTERNAL || !state.guestRunning) return;
+		state.guestCalls += 1;
+		if (state.syscallTrace.length >= 64) {
+			if (state.syscallTrace.length === 64) {
+				state.syscallTrace.push('... trace truncated at 64 calls ...');
+			}
+			return;
+		}
+		const nrU = BigInt.asUintN(64, nrRaw);
+		const label =
+			nrU <= 0xffffffffn ? nameOf(Number(nrU)) : 'nr_0x' + nrU.toString(16);
+		state.syscallTrace.push(
+			`${label}(${args.map(fmtArg).join(', ')}) = ${result}`
+		);
+	}
+
 	/*
-	 * linux.syscall 的 JS 闭包：入参/返回都是 i64 -> BigInt。
-	 *
 	 * 规范模式（内核有 linux_syscall）：闭包只管**跨内存拷贝**与 exit
 	 * sentinel；号的高 32 位校验、白名单和 -ENOSYS 全部由内核负责，未知号
 	 * 原样转发，宿主不再维护第二套号表。
 	 * 回退模式（只有 legacy lx_syscall_wasm）：保留宿主侧号表，因为 legacy
 	 * 对同号语义不同（socket 号已按规范直接 -ENOSYS）。
 	 */
-	function syscall(rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5) {
+	function dispatchSyscall(rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5) {
 		const nrU = BigInt.asUintN(64, rawNr);
 		if ((nrU >> 32n) !== 0n) {
 			if (!canonicalKernel) return BigInt(-E.EINVAL);
@@ -722,9 +798,30 @@ async function main() {
 		}
 	}
 
-	/* ---- guest：编译 + 形状断言 + 实例化 ---- */
+	function syscall(rawNr, ...rest) {
+		const args = [];
+		for (let i = 0; i < 6; i += 1) {
+			args.push(i < rest.length ? rest[i] : 0n);
+		}
+		try {
+			const ret = dispatchSyscall(rawNr, ...args);
+			pushTrace(rawNr, args, `${ret}n`);
+			return ret;
+		} catch (err) {
+			// exit/exit_group 的 sentinel：先记一笔再原样抛出。
+			if (err instanceof GuestExit) {
+				pushTrace(rawNr, args, `sentinel exit ${err.code}`);
+			} else {
+				pushTrace(rawNr, args, `threw ${(err && err.name) || err}`);
+			}
+			throw err;
+		}
+	}
 
-	const guestBytes = buildGuest();
+	/* ---- guest：载入 + 形状断言 + 实例化 ---- */
+
+	console.log(`guest_mode=${EXTERNAL ? 'external' : 'synthetic'}`);
+	const guestBytes = loadGuest();
 	const guestModule = new WebAssembly.Module(guestBytes);
 	const guestImports = WebAssembly.Module.imports(guestModule);
 	const guestExports = WebAssembly.Module.exports(guestModule);
@@ -792,6 +889,7 @@ async function main() {
 	const stdoutBefore = state.kernelWriteBytes;
 	console.log(`guest_enter=_start stdout_before=${stdoutBefore}`);
 	let returned = false;
+	state.guestRunning = true;
 	try {
 		guestInstance.exports._start();
 		returned = true;
@@ -812,86 +910,105 @@ async function main() {
 	if (state.kernelExitCode !== null) {
 		fail(`exit must be local, but c6_wasm_exit(${state.kernelExitCode}) was called`);
 	}
-	if (state.exitNr !== 231) {
+	if (EXTERNAL) {
+		/* 真实产物的退出号由 x64lang 决定（hello 用 exit(60)，exit_group(231)
+		 * 也接受）；sentinel 语义不变：必须由本驱动抛出 GuestExit 展开 guest
+		 * 栈 —— 一旦让 exit 返回，x64lang 的 __builtin_trap() 就会变成 trap。 */
+		if (state.exitNr !== 60 && state.exitNr !== 231) {
+			fail(
+				`guest left via nr=${state.exitNr}, ` +
+					'expected exit(60) or exit_group(231)'
+			);
+		}
+	} else if (state.exitNr !== 231) {
 		fail(`guest should exit via exit_group(231), got nr=${state.exitNr}`);
 	}
 	if (state.exitCode !== 0) {
 		fail(`guest exit code ${state.exitCode} != 0`);
 	}
-	if (canonicalKernel) {
-		if (state.kernelExitRecorded !== state.exitCode) {
+	if (canonicalKernel && state.kernelExitRecorded !== state.exitCode) {
+		fail(
+			`kernel recorded exit code ${state.kernelExitRecorded}, ` +
+				`guest left with ${state.exitCode}`
+		);
+	}
+
+	const stdout = Buffer.concat(state.kernelWritten);
+	console.log(`stdout_hex=${stdout.toString('hex')}`);
+	console.log(`stdout_text=${JSON.stringify(stdout.toString('utf8'))}`);
+	if (EXTERNAL) {
+		// 外部 guest 不猜内容：hex + 可打印文本 + 字节数就是全部证据。
+		console.log(
+			`stdout_bytes=${stdout.length} kernel_write_calls=${state.kernelWriteCalls} ` +
+				`guest_exit=${state.exitCode} exit_nr=${state.exitNr}`
+		);
+	} else {
+		const expected = Buffer.from(EXPECTED_STDOUT, 'utf8');
+		console.log(
+			`stdout_bytes=${stdout.length} expected_bytes=${expected.length} ` +
+				`kernel_write_calls=${state.kernelWriteCalls}`
+		);
+		if (!stdout.equals(expected)) {
 			fail(
-				`kernel recorded exit code ${state.kernelExitRecorded}, ` +
-					`guest left with ${state.exitCode}`
+				`stdout mismatch: got ${JSON.stringify(stdout.toString('utf8'))}, ` +
+					`want ${JSON.stringify(EXPECTED_STDOUT)}`
 			);
 		}
 	}
 
-	const stdout = Buffer.concat(state.kernelWritten);
-	const expected = Buffer.from(EXPECTED_STDOUT, 'utf8');
-	console.log(`stdout_hex=${stdout.toString('hex')}`);
-	console.log(`stdout_text=${JSON.stringify(stdout.toString('utf8'))}`);
-	console.log(
-		`stdout_bytes=${stdout.length} expected_bytes=${expected.length} ` +
-			`kernel_write_calls=${state.kernelWriteCalls}`
-	);
-	if (!stdout.equals(expected)) {
-		fail(
-			`stdout mismatch: got ${JSON.stringify(stdout.toString('utf8'))}, ` +
-				`want ${JSON.stringify(EXPECTED_STDOUT)}`
-		);
-	}
+	if (!EXTERNAL) {
+		/* 合成 guest 的逐号证据：它固定会发这些调用，外部产物不承诺。 */
+		const count = (nr) => state.forwarded.get(nr) || 0;
+		if (count(1) !== 1) fail(`expected exactly one forwarded write(1), got ${count(1)}`);
+		if (count(228) !== 1) {
+			fail(`expected exactly one forwarded clock_gettime(228), got ${count(228)}`);
+		}
+		if (count(79) !== 1) fail(`expected exactly one forwarded getcwd(79), got ${count(79)}`);
+		if (count(39) !== 1) fail(`expected exactly one forwarded getpid(39), got ${count(39)}`);
+		if (state.nowCalls < 1) fail('c6_wasm_now() was never called');
 
-	const count = (nr) => state.forwarded.get(nr) || 0;
-	if (count(1) !== 1) fail(`expected exactly one forwarded write(1), got ${count(1)}`);
-	if (count(228) !== 1) {
-		fail(`expected exactly one forwarded clock_gettime(228), got ${count(228)}`);
-	}
-	if (count(79) !== 1) fail(`expected exactly one forwarded getcwd(79), got ${count(79)}`);
-	if (count(39) !== 1) fail(`expected exactly one forwarded getpid(39), got ${count(39)}`);
-	if (state.nowCalls < 1) fail('c6_wasm_now() was never called');
-
-	if (!state.clockBytes || state.clockBytes.length !== 16) {
-		fail('clock_gettime did not leave a 16-byte timespec');
-	}
-	const clockView = new DataView(
-		state.clockBytes.buffer,
-		state.clockBytes.byteOffset,
-		state.clockBytes.byteLength
-	);
-	const sec = clockView.getBigInt64(0, true);
-	const nsec = clockView.getBigInt64(8, true);
-	console.log(`clock_gettime sec=${sec} nsec=${nsec} now_calls=${state.nowCalls}`);
-	if (sec <= 0n) fail(`clock_gettime tv_sec=${sec} is not positive`);
-	if (nsec < 0n || nsec >= 1000000000n) {
-		fail(`clock_gettime tv_nsec=${nsec} out of range`);
-	}
-
-	if (state.cwdRet !== 2) {
-		fail(
-			`getcwd returned ${state.cwdRet}, expected 2 ` +
-				'(canonical getcwd includes the trailing NUL)'
+		if (!state.clockBytes || state.clockBytes.length !== 16) {
+			fail('clock_gettime did not leave a 16-byte timespec');
+		}
+		const clockView = new DataView(
+			state.clockBytes.buffer,
+			state.clockBytes.byteOffset,
+			state.clockBytes.byteLength
 		);
-	}
-	const expectedCwd = Buffer.from('/\0', 'latin1');
-	if (!state.cwdBytes || !state.cwdBytes.equals(expectedCwd)) {
-		fail(
-			`getcwd bytes ${JSON.stringify(
-				state.cwdBytes && state.cwdBytes.toString('latin1')
-			)} are not the host cwd "/" plus NUL ` +
-				`(${JSON.stringify(expectedCwd.toString('latin1'))})`
+		const sec = clockView.getBigInt64(0, true);
+		const nsec = clockView.getBigInt64(8, true);
+		console.log(`clock_gettime sec=${sec} nsec=${nsec} now_calls=${state.nowCalls}`);
+		if (sec <= 0n) fail(`clock_gettime tv_sec=${sec} is not positive`);
+		if (nsec < 0n || nsec >= 1000000000n) {
+			fail(`clock_gettime tv_nsec=${nsec} out of range`);
+		}
+
+		if (state.cwdRet !== 2) {
+			fail(
+				`getcwd returned ${state.cwdRet}, expected 2 ` +
+					'(canonical getcwd includes the trailing NUL)'
+			);
+		}
+		const expectedCwd = Buffer.from('/\0', 'latin1');
+		if (!state.cwdBytes || !state.cwdBytes.equals(expectedCwd)) {
+			fail(
+				`getcwd bytes ${JSON.stringify(
+					state.cwdBytes && state.cwdBytes.toString('latin1')
+				)} are not the host cwd "/" plus NUL ` +
+					`(${JSON.stringify(expectedCwd.toString('latin1'))})`
+			);
+		}
+		console.log(
+			`getcwd_out_hex=${state.cwdBytes.toString('hex')} ` +
+				`getcwd_out_text=${JSON.stringify(state.cwdBytes.toString('latin1'))} ` +
+				`getcwd_guest_ptr=0x${state.cwdGuestPtr.toString(16)} ` +
+				`getcwd_ret=${state.cwdRet} getcwd_nul_copied=yes`
 		);
+		if (state.getpidRet !== 1) {
+			fail(`getpid returned ${state.getpidRet}, expected 1 (no task in standalone mode)`);
+		}
+		console.log(`getpid=${state.getpidRet}`);
 	}
-	console.log(
-		`getcwd_out_hex=${state.cwdBytes.toString('hex')} ` +
-			`getcwd_out_text=${JSON.stringify(state.cwdBytes.toString('latin1'))} ` +
-			`getcwd_guest_ptr=0x${state.cwdGuestPtr.toString(16)} ` +
-			`getcwd_ret=${state.cwdRet} getcwd_nul_copied=yes`
-	);
-	if (state.getpidRet !== 1) {
-		fail(`getpid returned ${state.getpidRet}, expected 1 (no task in standalone mode)`);
-	}
-	console.log(`getpid=${state.getpidRet}`);
 
 	const forwarded = [...state.forwarded.entries()]
 		.sort((a, b) => a[0] - b[0])
@@ -902,6 +1019,13 @@ async function main() {
 		`kernel_calls=${state.kernelCalls} guest_exit=${state.exitCode} ` +
 			`exit_nr=${state.exitNr}`
 	);
+	if (EXTERNAL) {
+		/* 真实 guest 的每条 linux.syscall 与内核返回值：定位传参/语义偏差。 */
+		console.log(`guest_syscall_calls=${state.guestCalls}`);
+		for (const line of state.syscallTrace) {
+			console.log(`guest_syscall ${line}`);
+		}
+	}
 
 	console.log('PASS: wasm-linux-abi x64lang-shaped guest');
 }

@@ -14,7 +14,7 @@ x86_64 Linux 号、返回值是 `-errno`、指针参数是**内核线性内存**
 `abi/wasm-linux/wasm_linux_abi.c6`（复用 legacy `wasm_syscall()` 的白名单分支，
 legacy 号表/语义保持不动）。
 
-合成 guest（`synthetic-guest.c`）是 x64lang 提升出来的形状：
+x64lang 提升出来的模块（合成 guest 和真实产物都是这个形状）：
 
 - 只导入一条函数 `linux.syscall(nr:i64, a1..a6:i64) -> i64`；
 - 号是 x86_64 Linux 号、返回值 `-errno`、结构按 x64 布局；
@@ -27,8 +27,8 @@ guest 线性内存 --copy--> c6os scratch 0x180000 --linux_syscall--> c6os
 guest 线性内存 <--copy-- c6os scratch           <--linux_syscall-- c6os
 ```
 
-合成 guest 成功路径只往 fd 1 写一行固定文本，然后 `exit_group(0)`；任何检查
-失败都会先往 fd 1 写诊断再以非 0 退出，不静默。
+合成 guest（`synthetic-guest.c`）成功路径只往 fd 1 写一行固定文本，然后
+`exit_group(0)`；任何检查失败都会先往 fd 1 写诊断再以非 0 退出，不静默。
 
 ## 命令
 
@@ -52,11 +52,61 @@ make check-wasm-linux-abi WASM_C6=/home/winger/.c6os/bin/c6.bak
 ```
 
 两个脚本都读同一份 `build/wasm-core/c6os.wasm`（第一个位置参数可覆盖）。
-末行固定 `PASS: ...`，失败打印 `FAIL: ...` 并 exit 1。guest 由 runner 用
+末行固定 `PASS: ...`，失败打印 `FAIL: ...` 并 exit 1。合成 guest 由 runner 用
 clang 每次重编，产物只落在 `build/wasm-linux-abi/synthetic-guest.wasm`。
 
 环境变量：`WASM_LINUX_ABI_C6OS`（内核 wasm 路径）、
-`WASM_LINUX_ABI_BUILD_DIR`（产物目录）、`WASM_LINUX_ABI_CLANG`（编译器）。
+`WASM_LINUX_ABI_BUILD_DIR`（产物目录）、`WASM_LINUX_ABI_CLANG`（编译器）、
+`WASM_LINUX_ABI_GUEST`（跑外部 wasm，见下节）。
+
+## 用真实 x64lang 产物跑（可选，不进 Makefile）
+
+`WASM_LINUX_ABI_GUEST=<path>` 非空时**跳过**合成 guest 编译，直接实例化该
+wasm。它用于跑真实 x64lang 提升出来的产物，产物留在仓库外、只按路径引用
+（**不要**把 wasm 拷进本仓库）：
+
+```sh
+WASM_LINUX_ABI_GUEST=/tmp/x64lang-abi-verify/build/hello-linux-abi.wasm \
+  node tools/wasm-linux-abi/run-x64lang-guest.mjs
+```
+
+这个模式仍然断言：
+
+- imports **恰好一条** `linux.syscall(function)`（多一条、少一条、换 module
+  都失败）；
+- exports 含 `memory:memory` 与 `_start:function`；
+- exit 仍必须经 `linux.syscall` 的 sentinel 展开：`_start()` 不能正常返回
+  （返回即说明 exit 没被接住，会落到 x64lang 的 `__builtin_trap()`），
+  `c6_wasm_exit` 不能被调用，内核不能 trap，退出码必须是 0，canonical 内核的
+  `linux_exit_code()` 必须与 guest 退出码一致。
+
+不再断言合成文本；改为打印 guest 的 stdout（hex + UTF-8 可打印文本 + 字节数）、
+退出码/退出号，以及 guest 自己发起的每一条 `linux.syscall` 与返回值（最多 64
+条，失败时同轨迹也会打到 stderr），用来区分是 x64lang 侧传参问题还是 c6os 侧
+语义问题。
+
+### 实测（`hello-linux-abi.wasm`，sha256 `c480fec9…d93acdc`，5825 B）
+
+```text
+guest_mode=external
+guest_imports=linux.syscall:function
+guest_memory=21233664
+guest_sentinel=GuestExit code=0
+stdout_hex=68656c6c6f2066726f6d206336207836342066726f6e74656e640a
+stdout_text="hello from c6 x64 frontend\n"
+stdout_bytes=27 kernel_write_calls=1 guest_exit=0 exit_nr=60
+guest_syscall_calls=2
+guest_syscall write(1, 10080, 27, 0, 0, 0) = 27n
+guest_syscall exit(0, 0, 0, 0, 0, 0) = sentinel exit 0
+PASS: wasm-linux-abi x64lang-shaped guest
+```
+
+即 x64lang 的 `tests/expected/hello.out` 逐字节一致（27 B）、`exit(60)` 退出码
+0；`write` 的指针是 x64lang `x64_addr()` 之后的本线性内存偏移（10080），c6os
+侧只做跨内存拷贝与规范语义，不需要为真实产物加任何特例。
+
+`make check-wasm-linux-abi` 仍然只有前面两个 gate：真实产物是可选环境变量，
+不进 Makefile（避免依赖仓库外的 `/tmp` 产物和 x64lang 工具链）。
 
 ## check-linux-syscall.mjs 断言（直接驱动导出，不经过 guest）
 
