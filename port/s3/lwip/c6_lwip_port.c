@@ -264,8 +264,20 @@ void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
              * 证明紧贴 send_mgmt 之前写 PLL 会让 AUTH 在 PLL 未稳定时发出，
              * 直接把 assoc 打回 0。RF 由扫描循环的 `phy_set_freq` 负责。 */
             extern volatile unsigned int g_s3_ap_ch;
-            unsigned int ach = (g_s3_ap_ch != 0u) ? g_s3_ap_ch : 6u;
+            /* §4440 ★★★★★ **优先采用端口直连路径锁定的目标信道。**
+             *
+             * 这里原来无条件按 `g_s3_ap_ch`（扫描命中）重写 chm
+             * home/current —— 真板命中把目标 BSSID/SSID 记到了 ch12，
+             * 于是端口在 `s3_d6_auth_once()` 里钉的 ch6 在提交瞬间被
+             * 覆盖成 12（`[chf] h=12 c=12` / `[t7] ch=12`）。端口直连路径
+             * 现在把目标信道写进 `g_s3_lock_ch`（`s3_pin_chan()`），
+             * wrapper 以它为准；只有未锁定时才回落到扫描命中。 */
+            extern volatile unsigned int g_s3_lock_ch;
+            unsigned int ach = g_s3_lock_ch;
 
+            if (ach < 1u || ach > 13u) {
+                ach = (g_s3_ap_ch != 0u) ? g_s3_ap_ch : 6u;
+            }
             if (chmp) {
                 *(volatile unsigned char *)(chmp + 80u) = (unsigned char)ach;
                 *(volatile unsigned char *)(chmp + 82u) = (unsigned char)ach;

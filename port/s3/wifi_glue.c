@@ -9932,6 +9932,16 @@ int s3_find_ap(void)
  * ========================================================================== */
 __attribute__((section(".bss")))
 volatile u32 g_s3_ap_ch = 0u;      /* 目标 AP 实测信道（0 = 全信道未收到） */
+/* §4440 ★★★★★ **端口锁定的目标信道（0 = 未锁定）。**
+ *
+ * 根因（§4430）：`__wrap_ieee80211_send_mgmt()`（port/s3/lwip/c6_lwip_port.c）
+ * 在每次 AUTH 提交前按 `g_s3_ap_ch` 重写 `chm+80/+82`。扫描命中把
+ * `g_s3_ap_ch` 记成 ch12（真板 `[d6] ch=12 f=2467`），于是端口在
+ * `s3_d6_auth_once()` 里钉的 ch6 在**提交瞬间**被覆盖
+ * （`[chf] h=12 c=12` / `[t7] ch=12`）。直连路径把目标 AP 的信道写进
+ * 这个独立变量，wrapper 优先用它 ⇒ 覆盖路径本身变成"钉在目标信道"。 */
+__attribute__((section(".bss")))
+volatile u32 g_s3_lock_ch = 0u;
 /* §4041 ② 目标帧（信标/探测响应/任何带目标 BSSID 或 SSID 的 mgmt 帧）
  * 的累计条数。pin 住命中信道后用它做 200 ms 空听验证：增量 > 0 才发帧。
  * 只增不清（调用方自己快照前后差值）。 */
@@ -10666,6 +10676,37 @@ static void s3_chan_set(u32 freq)
     s3_tx_gain_apply(ch, 0u);
 }
 
+/* §4440 ★★★★★ **把信道"整条链"钉到 ch（库 BB/RF 逐信道配置 + RF PLL + chm）。**
+ *
+ * 本构建里 `s3_chan_set()` 走的是 `phy_set_freq()` —— 反汇编确认它**只写
+ * RF PLL**（§4102）；IDF 真正的换信道流程是 `set_chanfreq()` →
+ * `chip_v7_set_chan()`（库的当前信道字节、RX 增益表、带信道号的 PLL 配置，
+ * §4360）。这里两者都调：
+ *   1) 先 `set_chanfreq()`：把库自己的逐信道状态切过去；
+ *   2) 再 `phy_set_freq()`：它内部 restart_cal + wait_rfpll_cal_end，
+ *      保证 PLL 真的稳定（§3701 的教训：PLL 未稳就发 AUTH 会丢帧）；
+ *   3) 最后同步 `chm+80/+82` 并写 `g_s3_lock_ch` —— AUTH 提交路径上的
+ *      `__wrap_ieee80211_send_mgmt()` 以此为准，不再被扫描命中的 ch12 覆盖。
+ * 判据：`[chf] h=6 c=6` / `[t7] ch=6` / `[ack] s=0`。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_pin_chan(u32 ch)
+{
+    extern void set_chanfreq(unsigned int freq, unsigned int offset);
+    extern void phy_set_freq(unsigned int freq, int offset);
+    u32 freq, chm;
+
+    if (ch < 1u || ch > 13u) { ch = 6u; }
+    freq = 2407u + 5u * ch;
+    set_chanfreq(freq, 0u);
+    phy_set_freq(freq, 0);
+    chm = *(volatile u32 *)(void *)0x3fcef850u;
+    if (chm >= 0x3f000000u && chm < 0x40000000u) {
+        *(volatile u8 *)(void *)(chm + 80u) = (u8)ch;
+        *(volatile u8 *)(void *)(chm + 82u) = (u8)ch;
+    }
+    g_s3_lock_ch = ch;
+}
+
 /* §4041 前向声明：sweep 里改用带 §4025 防护的定时器泵（定义见 AUTH 段）。 */
 static void s3_d6_timer_drain(void);
 
@@ -11383,6 +11424,19 @@ static int s3_d6_auth_once(u32 mode)
         }
     }
 #endif
+    /* §4440 ★★★★★ **提交紧前一瞬重钉信道（本轮 P0 修复）。**
+     *
+     * 旧现场：`[chf] h=12 c=12` / `[t7] ch=12`（13/14 次）。原因不是端口没
+     * 钉，而是钉完以后 `__wrap_ieee80211_send_mgmt()` 在提交前又按扫描命中
+     * 的 `g_s3_ap_ch`（=12）把 `chm+80/+82` 覆盖回去。这里在真正
+     * `ieee80211_send_mgmt()` 之前：
+     *   · `s3_pin_chan(dch)`：`set_chanfreq` + `phy_set_freq` 真的把 RF/PHY
+     *     切到目标信道，并把 `g_s3_lock_ch` 置为该信道；
+     *   · wrapper 现在优先采用 `g_s3_lock_ch` ⇒ 覆盖路径写成同一个值，
+     *     `[chf]` 与 `[t7]` 都必须是 6。
+     * 放在 `s3_tx_gain_apply()` 之前：让库的逐信道配置生效后，再由端口把
+     * 本信道的 TX 增益/目标功率作为最后一笔写下去。 */
+    s3_pin_chan(dch);
     s3_tx_gain_apply(dch, 1u);
     /* 判据行：AUTH 帧发出前那一刻的 `[tp]`（与 grep 报告里的 `[tp]` 对应）。 */
     if (s_tpa_n < 16u) { s_tpa_n = s_tpa_n + 1u; s3_tp_print(dch); }
@@ -11404,6 +11458,8 @@ static int s3_d6_auth_once(u32 mode)
          * kick 已经做过一次配额回收，稳态下不必再动。 */
         extern void s3_eb_unstick(int do_print);
         s3_eb_unstick(0);
+        /* §4440 重试是另一帧：提交前同样重钉一次信道（wrapper 以 lock 为准）。 */
+        s3_pin_chan(dch);
         s3_ack_clear();
 #ifdef S3_RFEXP
         /* 重试是另一帧：前值跟着重新取，判据行只对应真正上air的那一次。 */
@@ -11562,6 +11618,9 @@ static void s3_abc_run(void)
      * 而目标 AP 在 ch6。 */
     s3_chan_set(2437u);
     s_d6_ch = 6u;
+    /* §4440 库的逐信道配置 + chm + `g_s3_lock_ch` 一起钉到 ch6：
+     * wrapper 之后每次 AUTH 提交都会优先采用这个锁，不再回落到扫描命中的 12。 */
+    s3_pin_chan(6u);
     chm0 = *(volatile u32 *)(void *)0x3fcef850u;
     if (chm0 >= 0x3f000000u && chm0 < 0x40000000u) {
         *(volatile u8 *)(void *)(chm0 + 80u) = 6u;
@@ -11615,8 +11674,16 @@ void s3_direct_ch_once(u32 ch_in)
     int f = 0;
     u32 chm;
 
-    ch = ch_in;
-    if (ch < 1u || ch > 13u) { ch = 6u; }
+    /* §4440 ★★★★★ **直连路径锁定目标 AP 的信道（ch6），不再用扫描命中。**
+     *
+     * 根因（§4430）：扫描把目标 BSSID/SSID 在 **ch12** 上"命中"（邻道串扰 /
+     * 字节搜索），`s3_direct_ch_once()` 被以 ch=12 调用（真板
+     * `[d6] ch=12 f=2467`），后续 AUTH 全打在 2467；而 IDF 同板同刻实测
+     * 目标 AP `dc:d8:7c:5a:7a:46` 在 **ch6 / -54 dBm**。直连目标固定为
+     * 目标 AP 的信道；扫描命中仍留在 `g_s3_ap_ch` 里仅供诊断（不再参与
+     * 本路径定频，也不允许它经 wrapper 覆盖 chm）。 */
+    ch = 6u;
+    (void)ch_in;
     s_d6_ch = ch;
 
     /* ① 定频：真调谐 + 把库的 chm home/current 同步对齐。
@@ -11625,6 +11692,9 @@ void s3_direct_ch_once(u32 ch_in)
      * §4110 走 `s3_chan_set`：pin 住信道的同时把该信道的 TX 增益/目标功率
      * 应用下去（命中 pin 也是"换信道"，必须重新应用）。 */
     s3_chan_set(2407u + 5u * ch);
+    /* §4440 再走一次库的 `set_chanfreq()` + `phy_set_freq()`（见 s3_pin_chan）：
+     * 保证 BB/RF 逐信道配置也切到目标信道，并把 `g_s3_lock_ch` 钉住。 */
+    s3_pin_chan(ch);
 #ifdef S3_P2_MMIO
     /* §4382 P2：定频之后、静听之前先把两处 MMIO 位补上（判据 `[p2]`）。 */
     s3_p2_mmio(0u);
