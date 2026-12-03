@@ -143,6 +143,50 @@ frames = 32-bit; RSS quota = 64 KiB**; a 128 MiB/4 GiB mapping window is only a
 lifter/MVP choice. The 512 KiB SRAM board is still limited by RSS and page
 tables, not by VA.
 
+## Flash XIP and on-demand decode
+
+The connected board has 16 MB flash and 8 MB embedded PSRAM. The real
+`uya-agent-tui.wasm` measures:
+
+| item | bytes |
+|---|---:|
+| raw wasm | 44,805,228 |
+| code section | 34,990,674 |
+| data section | 9,782,070 |
+| gzip -9 | 9,509,195 |
+| zstd -19 | 6,449,766 |
+
+Facts that constrain the design:
+
+- **Flash XIP executes native instructions from an MMU-mapped flash window.**
+  It cannot execute gzip/zstd bytes, and it cannot "XIP" a wasm binary directly.
+  Compression and XIP are different mechanisms: compression saves storage and
+  transfer; XIP saves RAM by fetching instructions from flash.
+- For wasm on S3, a viable on-demand scheme must split the **code section** into
+  independently compressed function/chunk blocks, keep an index in flash, and
+  decode a block into a bounded PSRAM/SRAM code cache on first use. The wasm
+  loader/interpreter must support random access to function bodies; the current
+  c6os loader assumes a complete module in its 2 MiB linear-memory budget, so
+  this is a new loader, not a config flag.
+- The **data section alone is 9.78 MB**, larger than the board's 8 MB PSRAM.
+  Even with perfect code compression, the full wasm instance cannot be resident.
+  Lazy data-page decode from flash could help read-only pages, but writable data,
+  stack, heap and page tables still need RAM. The current board is therefore
+  not sufficient for the full uya-agent TUI without trimming the agent,
+  external PSRAM, or a different execution model.
+- A more realistic S3 path is **AOT**: translate x64lang output to Xtensa native
+  code once, put text in the 16 MB flash XIP window, keep data/heap in PSRAM,
+  and trim the agent's 9.8 MB data image. That is a separate backend milestone;
+  it is not implemented and is not the current wasm path.
+- For the **browser**, gzip 9.5 MB (or zstd 6.45 MB) is useful for transfer:
+  fetch the compressed asset and decompress with `DecompressionStream` before
+  `WebAssembly.instantiate`. This does not reduce the 44.8 MB in-memory module,
+  and it does not make the module runnable on 512 KiB SRAM.
+
+So "Flash XIP + on-demand decode" is a valid direction for code storage, but it
+does not solve the data-section/PSRAM limit on the current board. Do not claim
+the 44.8 MB agent runs on S3 from gzip or XIP alone.
+
 ## 64-bit guest VA -> 32-bit process PA
 
 Address translation is the MMU's job. On x86-64 that is hardware; on S3 there
