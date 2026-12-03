@@ -127,3 +127,56 @@ Consequences of native AOT:
 
 So: native S3 backend = x86 -> Xtensa, not wasm. A WAMR path = still wasm, and
 should not be described as native.
+
+## Would x86-64 -> C99 be better?
+
+For an ESP32-S3 first port, **a C99/GNU-C backend is the pragmatic choice**, but
+it is not automatically faster or better than LLVM IR everywhere.
+
+### Where it wins
+
+- **Toolchain availability**: `xtensa-esp32s3-elf-gcc` exists; there is no
+  mainstream upstream LLVM Xtensa backend to target. Emitting C (prefer gnu99,
+  not strict C99) avoids writing an instruction selector.
+- **Bring-up**: generated C is inspectable, diffable and debuggable; the x64
+  runtime (`x64_runtime.c`) is already C and can be linked unchanged.
+- **Portability**: the same C backend can also feed ARM/RISC-V/wasm toolchains,
+  giving a second independent path for differential testing.
+- **No wasm interpreter**: native target code, like a native backend.
+
+### Where it loses
+
+- **Strict C99 cannot express the DBT shape**: computed goto / indirect block
+  dispatch, byte-level guest memory views, unaligned accesses, 64-bit ops on a
+  32-bit target, atomics and explicit traps need GNU extensions, `__int128`,
+  `volatile`, aliasing-safe unions, or helper calls. "C99" in practice means
+  gnu99/C11 with compiler-specific extensions.
+- **Performance is not guaranteed**: x64 flags, partial registers, condition
+  codes and fixed register mappings are much easier to model in LLVM IR than
+  in portable C. C compilers can reorder/optimize aggressively; the generated
+  code may need barriers/volatile that hurt hot loops. A C backend often loses
+  to the LLVM IR backend on wasm/native x86.
+- **Code size and compile time**: one large C translation unit per guest (or
+  thousands of functions) can be very slow to compile and can blow up flash;
+  GCC on Xtensa is not a fast JIT.
+- **Semantics**: signed overflow is UB in C; x64 guest arithmetic needs
+  unsigned/wrapping helpers. Exact x86 flag semantics, unaligned loads, and
+  self-modifying code traps require careful modeling. C99 has no portable
+  computed goto, no atomics (`stdatomic` is C11), and no standard way to force a
+  trap/fault.
+- **No free process/MMU**: C99 output still needs the software address checks,
+  syscall layer and process/COW model. It does not solve the no-MMU problem.
+
+### Recommendation
+
+- Keep **LLVM IR** as the primary backend for wasm32/Node and native x86-64
+  differential; it is already tested.
+- Add a **C backend from x64lang IR** (`--emit-c`, gnu99/C11) as an alternative
+  target for ESP32-S3 (and as a second differential oracle), reusing
+  `x64_runtime.c`; do not replace the LLVM path.
+- Emit helper calls for flags, 64-bit ops, address checks and traps; keep the
+  generated C free of undefined behavior; test with `-O2` and `-Os` on
+  `xtensa-esp32s3-elf-gcc`.
+- Benchmark C vs LLVM/native on the same static guest before claiming a speedup.
+  For S3, C is likely the only practical first backend; for wasm/x86, LLVM IR
+  remains the better performer.
