@@ -35,6 +35,39 @@ through the c6os host network bridge — not a local mock and not a fake 200.
 6. Update the coverage doc with the real-network result; commit only docs if
    code did not change.
 
+## Result: real network passed
+
+Artifacts (temporary `/tmp`, one import `linux.syscall`, not committed):
+
+| artifact | bytes | sha256 |
+| --- | ---: | --- |
+| `/tmp/monitor-real-probe.wasm` | 35,497,048 | `4a0dbe792ff489bf30ae0c037eabcb9bbdd5904ae657c4534c7eb6f68e7e80d3` |
+| `/tmp/monitor-real-chat.wasm` | 35,497,089 | `37e345eb244253a073b4c244ff506ce209c0473f634cba1444c1ecb329759d4c` |
+
+Both were built from `/tmp/uya-agent-xsave.ll` with a 0600 argv header
+containing the real base URL, model and credential. The header and artifacts
+are outside the repository and are not committed.
+
+Canonical probe, current real-tree kernel, `C6_WASM_NET=1`, no mock:
+
+- `probe: POST https://160.202.238.28:7866/v1/chat/completions`
+- `probe: HTTP status = 200`
+- leaf sha256 `1e7c7edf606d6ebc3a1a91dd1a99c3c62b7d0602fd64ab23c07c986320f48c67`
+- body model `deepseek-v4.1-flash-1017`, assistant `pong 🏓`
+- guest exit 0, `net_calls=24`, one line forwarded
+  `socket=1 connect=1 setsockopt=2 ...`; no `-ENOSYS`.
+
+Canonical chat (same endpoint, real completion):
+
+- stdout 37 B: `[task] reply with exactly: pong` then `pong`
+- guest exit 0, `net_calls=25`, `kernel_calls=230`
+- forwarded `socket=1 connect=1 setsockopt=2 ...`
+- no `-ENOSYS` on the path; the only negative returns are non-fatal
+  config-open probes (`open = -2`) and one speculative read (`-EFAULT`).
+
+The native reference independently reached the same endpoint with HTTP 200,
+the same leaf and a real `deepseek-v4.1-flash` completion.
+
 ## Risks / watchpoints
 
 - Real cert is not the public CA set; native uses TOFU, so the guest may need a
