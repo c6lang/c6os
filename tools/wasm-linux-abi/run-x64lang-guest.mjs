@@ -93,6 +93,12 @@ const SCRATCH_REM = SCRATCH + 32;
 /* readlinkat bridge: path at SCRATCH, link contents written to a separate
  * 4 KiB page so a full path never overlaps the output. */
 const SCRATCH_LINKBUF = SCRATCH + 0x2000;
+/* Signal bridge: x64 `struct sigaction` is 32 bytes, kernel sigset 8 bytes.
+ * Separate slots so act and old can coexist when both pointers are non-NULL. */
+const SCRATCH_SIGACT = SCRATCH + 0x4000;
+const SCRATCH_SIGOLD = SCRATCH + 0x4020;
+const SCRATCH_SIGSET = SCRATCH + 0x4040;
+const SCRATCH_SIGSET_OLD = SCRATCH + 0x4048;
 /* Socket bridge scratch: buffers use the low part of the scratch block, the
  * descriptor/result metadata lives in its last 4 KiB so a 508 KiB payload
  * cannot overwrite it. */
@@ -137,11 +143,12 @@ const LEGACY_KNOWN = new Set([
 const NAME = new Map([
 	[0, 'read'], [1, 'write'], [2, 'open'], [3, 'close'], [5, 'fstat'], [7, 'poll'],
 	[8, 'lseek'], [12, 'brk'], [13, 'rt_sigaction'], [14, 'rt_sigprocmask'],
-	[16, 'ioctl'], [32, 'dup'], [33, 'dup2'], [35, 'nanosleep'],
+	[15, 'rt_sigreturn'], [16, 'ioctl'], [32, 'dup'], [33, 'dup2'], [35, 'nanosleep'],
 	[39, 'getpid'], [41, 'socket'], [42, 'connect'], [44, 'send'],
 	[45, 'recv'], [46, 'sendto'], [47, 'recvfrom'], [54, 'setsockopt'], [55, 'getsockopt'],
-	[60, 'exit'], [72, 'fcntl'], [79, 'getcwd'], [96, 'gettimeofday'],
-	[186, 'gettid'], [228, 'clock_gettime'], [231, 'exit_group'],
+	[60, 'exit'], [62, 'kill'], [72, 'fcntl'], [79, 'getcwd'], [96, 'gettimeofday'],
+	[131, 'sigaltstack'], [186, 'gettid'], [200, 'tkill'], [228, 'clock_gettime'],
+	[231, 'exit_group'], [234, 'tgkill'],
 	[257, 'openat'], [267, 'readlinkat'], [292, 'dup3'],
 ]);
 
@@ -752,6 +759,62 @@ async function main() {
 		return BigInt(ret);
 	}
 
+	/* rt_sigaction(13)：act/old 都是 guest 里的 x64 32 字节 sigaction；内核
+	 * 只认自己的线性内存偏移，所以按方向跨内存拷贝。sig 与 sigsetsize 是
+	 * 标量，原样交给内核校验（SIGKILL/SIGSTOP、sigsetsize=8 都在核心里）。 */
+	function sysSigaction(sigRaw, actRaw, oldRaw, sigsetsizeRaw) {
+		const act = BigInt.asUintN(64, actRaw);
+		const old = BigInt.asUintN(64, oldRaw);
+		let actK = 0;
+		if (act !== 0n) {
+			const p = ptrOf(actRaw);
+			if (p === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(p, 32)) return BigInt(-E.EFAULT);
+			kernelMem().set(guestMem().subarray(p, p + 32), SCRATCH_SIGACT);
+			actK = SCRATCH_SIGACT;
+		}
+		let oldK = 0;
+		let oldGuest = 0;
+		if (old !== 0n) {
+			oldGuest = ptrOf(oldRaw);
+			if (oldGuest === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(oldGuest, 32)) return BigInt(-E.EFAULT);
+			oldK = SCRATCH_SIGOLD;
+		}
+		const ret = kernelCall(13, sigRaw, actK, oldK, sigsetsizeRaw);
+		if (ret === 0 && oldK !== 0) {
+			guestMem().set(kernelMem().subarray(SCRATCH_SIGOLD, SCRATCH_SIGOLD + 32), oldGuest);
+		}
+		return BigInt(ret);
+	}
+
+	/* rt_sigprocmask(14)：set/old 是 8 字节内核 sigset。 */
+	function sysSigprocmask(howRaw, setRaw, oldRaw, sigsetsizeRaw) {
+		const set = BigInt.asUintN(64, setRaw);
+		const old = BigInt.asUintN(64, oldRaw);
+		let setK = 0;
+		if (set !== 0n) {
+			const p = ptrOf(setRaw);
+			if (p === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(p, 8)) return BigInt(-E.EFAULT);
+			kernelMem().set(guestMem().subarray(p, p + 8), SCRATCH_SIGSET);
+			setK = SCRATCH_SIGSET;
+		}
+		let oldK = 0;
+		let oldGuest = 0;
+		if (old !== 0n) {
+			oldGuest = ptrOf(oldRaw);
+			if (oldGuest === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(oldGuest, 8)) return BigInt(-E.EFAULT);
+			oldK = SCRATCH_SIGSET_OLD;
+		}
+		const ret = kernelCall(14, howRaw, setK, oldK, sigsetsizeRaw);
+		if (ret === 0 && oldK !== 0) {
+			guestMem().set(kernelMem().subarray(SCRATCH_SIGSET_OLD, SCRATCH_SIGSET_OLD + 8), oldGuest);
+		}
+		return BigInt(ret);
+	}
+
 	function sysNanosleep(reqRaw, remRaw) {
 		const req = ptrOf(reqRaw);
 		if (req === null) return BigInt(-E.EFAULT);
@@ -1133,21 +1196,28 @@ async function main() {
 				return sysSetSockOpt(a[0], a[1], a[2], a[3], a[4]);
 			case 55: // getsockopt
 				return sysGetsockopt(a[0], a[1], a[2], a[3], a[4]);
+			/* 信号处置/掩码有跨内存结构：act/old 32 字节 sigaction、set/old
+			 * 8 字节 sigset，必须由宿主桥拷贝，不能把 guest 偏移直接给内核。 */
+			case 13: // rt_sigaction
+				return sysSigaction(a[0], a[1], a[2], a[3]);
+			case 14: // rt_sigprocmask
+				return sysSigprocmask(a[0], a[1], a[2], a[3]);
 			/* 无指针参数（或指针已在内核内存里）的号：原样转发。
-			 * 规范入口里 brk(12)/rt_sig*(13,14)/sendmsg/recvmsg 是 -ENOSYS
-			 * （内核明确拒绝，见 wasm_linux_abi.c6）；只有 legacy 回退才会
-			 * 真落到 wasm_syscall 的同号分支。 */
+			 * 规范入口里 brk(12)/sendmsg/recvmsg 是 -ENOSYS（内核明确拒绝，
+			 * 见 wasm_linux_abi.c6）；只有 legacy 回退才会真落到
+			 * wasm_syscall 的同号分支。kill/tkill/tgkill 全标量，直接转发。 */
 			case 12: // brk（规范入口 -ENOSYS；legacy 返回的是内核堆）
 			case 3: // close
 			case 8: // lseek
-			case 13: // rt_sigaction
-			case 14: // rt_sigprocmask
 			case 32: // dup
 			case 33: // dup2
 			case 46: // sendmsg
 			case 47: // recvmsg
+			case 62: // kill
 			case 72: // fcntl
 			case 186: // gettid
+			case 200: // tkill
+			case 234: // tgkill
 			case 292: // dup3
 				return BigInt(kernelCall(nr, ...a));
 			default:

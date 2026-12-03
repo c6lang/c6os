@@ -44,6 +44,11 @@
 #define LX_SYS_clock_gettime  228
 #define LX_SYS_gettid         186
 #define LX_SYS_dup3           292
+#define LX_SYS_rt_sigreturn    15
+#define LX_SYS_kill            62
+#define LX_SYS_sigaltstack    131
+#define LX_SYS_tkill          200
+#define LX_SYS_tgkill         234
 #endif
 #define WASM_LX_SYS_read          LX_SYS_read
 #define WASM_LX_SYS_write         LX_SYS_write
@@ -84,6 +89,10 @@
  * 这里只加声明：legacy 号表/结构与 lx_syscall_wasm 的语义都不动。 */
 i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5);
 i64 linux_exit_code(void);
+/* 规范入口信号表的只读诊断导出：返回当前 pending 位图（bit sig-1）。
+ * 没有异步投递引擎，kill 只能把信号记成 pending；测试/宿主用它验证这一
+ * 真实状态，而不是假装处理器已经被调用。 */
+i64 linux_sig_pending(void);
 
 /* ---- errno（负值返回；号码同 Linux x86-64）---------------------------- */
 #ifndef LX_EBADF
@@ -116,6 +125,22 @@ i64 linux_exit_code(void);
 #define WASM_EINTR      LX_EINTR
 #define WASM_ENOPROTOOPT LX_ENOPROTOOPT
 #define WASM_EOPNOTSUPP  LX_EOPNOTSUPP
+
+/* ---- 信号（规范入口 rt_sigaction(13)/rt_sigprocmask(14)/kill(62)）------ */
+/* SIG_DFL/SIG_IGN 是 handler 的两个特殊值；SA_RESTORER/SA_RESTART 必须
+ * 原样保存（guest 的 glibc 用 SA_RESTORER 判断 restorer 槽有效）。 */
+#define WASM_SIG_DFL        0ull
+#define WASM_SIG_IGN        1ull
+#define WASM_SIGKILL        9
+#define WASM_SIGSTOP        19
+#define WASM_SA_RESTORER    0x04000000ull
+#define WASM_SA_RESTART     0x10000000ull
+#define WASM_SIG_BLOCK      0
+#define WASM_SIG_UNBLOCK    1
+#define WASM_SIG_SETMASK    2
+#define WASM_SIGSET_SIZE    8u
+#define WASM_SIGACTION_SIZE 32u
+#define WASM_NSIG           65u
 
 /* ---- 常用 Linux 标志位 ------------------------------------------------ */
 #define WASM_AF_INET      2

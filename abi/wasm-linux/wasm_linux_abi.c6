@@ -56,9 +56,16 @@ extern i32 wasm_file_hostfd(i32 fd);
 extern i32 wasm_socket_hostfd(i32 fd);
 extern void wasm_fd_mark_file(i32 fd);
 
+/* 单进程 pid：legacy getpid/gettid 用 wasm_task_self()（0 => 1），kill 的
+ * 自我判定必须跟它一致，否则 guest 拿到 pid=1 后 kill 自己会被当成 ESRCH。 */
+extern u32 wasm_task_self(void);
+
 /* ERANGE 没进 wasm_abi.h 的 legacy errno 子集（那里只收 uya-agent 用到的号）。
  * 值同 x86_64 Linux；本入口的 getcwd 需要它。 */
 #define LX64_ERANGE 34
+
+/* ESRCH 同理：kill/tkill/tgkill 在单进程模型里只有 self 存在。 */
+#define LX64_ESRCH 3
 
 /* exit/exit_group 记下的退出码（低 8 位）。linux_exit_code() 供宿主读取。 */
 static i64 g_linux_exit_code = 0;
@@ -110,6 +117,290 @@ static int lx_nr_ok(i64 nr) {
         return 0;
     }
     return 1;
+}
+
+/* ====================================================================== */
+/* 信号处置表（M4：单进程、无异步投递引擎）                                */
+/*                                                                        */
+/* 这里提供的是**真实的状态寄存器**，不是假成功：                          */
+/*   - rt_sigaction(13)：1..64，act/old 都是 x64 内核 32 字节              */
+/*     struct sigaction {handler@0, flags@8, restorer@16, mask@24}；      */
+/*     sigsetsize 必须是 8。SIGKILL/SIGSTOP 只允许保持 SIG_DFL，           */
+/*     改成 SIG_IGN 或 handler 一律 -EINVAL。SA_RESTORER/SA_RESTART 等    */
+/*     flags 原样保存。                                                    */
+/*   - rt_sigprocmask(14)：how ∈ BLOCK/UNBLOCK/SETMASK，set/old 是 8 字节 */
+/*     内核 sigset；保存 blocked 寄存器并返回旧值，KILL/STOP 永不入 mask。 */
+/*   - kill(62)/tkill(200)/tgkill(234)：单进程模型只认 self。被 blocked 的 */
+/*     信号记 pending；SIG_IGN 直接丢弃；SIG_DFL/handler 也只能记 pending。 */
+/*     wasm 没有"异步进入 guest 执行 handler"的投递引擎，所以这里**不**    */
+/*     声称处理器会被调用，也不伪造 rt_sigreturn。                         */
+/*   - rt_sigreturn(15)/sigaltstack(131) 仍是 -ENOSYS：没有真实的          */
+/*     rt_sigframe 可恢复，sigaltstack 也没有投递路径消费它；装一个         */
+/*     "能读回的备用栈"会让人误以为信号投递存在。                          */
+/* ====================================================================== */
+
+typedef struct Lx64SigAction {
+    u64 handler;
+    u64 flags;
+    u64 restorer;
+    u64 mask;
+} Lx64SigAction;
+
+/* 规范入口的"每进程"状态（wasm 内核实例即单进程；数组 65 项覆盖 1..64）。 */
+typedef struct Lx64ProcState {
+    u64 sig_blocked;                    /* bit (sig-1) */
+    u64 sig_pending;                    /* bit (sig-1) */
+    u32 sig_ready;
+    u32 sig_pad;
+    Lx64SigAction sig_action[WASM_NSIG];
+} Lx64ProcState;
+
+static Lx64ProcState g_lx64_proc;
+
+/* SIGKILL/SIGSTOP 不可屏蔽：mask 里永远清掉这两个 bit。 */
+#define LX64_SIG_HARD_MASK ((1ull << ((u32)WASM_SIGKILL - 1u)) | \
+                            (1ull << ((u32)WASM_SIGSTOP - 1u)))
+
+static u64 lx_ld_u64(u32 ptr) {
+    return *(u64 *)(void *)ptr;
+}
+
+static void lx_st_u64(u32 ptr, u64 v) {
+    *(u64 *)(void *)ptr = v;
+}
+
+/* 零初始化的静态区在 wasm 里本来就是 0；这里显式把 65 个处置都写成
+ * SIG_DFL，避免"0 是 SIG_DFL"这种隐含依赖被后来的布局改动破坏。 */
+static void lx_sig_ensure(void) {
+    u32 i = 0u;
+    if (g_lx64_proc.sig_ready != 0u) {
+        return;
+    }
+    g_lx64_proc.sig_blocked = 0ull;
+    g_lx64_proc.sig_pending = 0ull;
+    while (i < WASM_NSIG) {
+        g_lx64_proc.sig_action[i].handler = WASM_SIG_DFL;
+        g_lx64_proc.sig_action[i].flags = 0ull;
+        g_lx64_proc.sig_action[i].restorer = 0ull;
+        g_lx64_proc.sig_action[i].mask = 0ull;
+        i = i + 1u;
+    }
+    g_lx64_proc.sig_ready = 1u;
+}
+
+/* i64 参数 -> 内核线性内存偏移。负数或高 32 位非 0 都不是合法偏移，
+ * 不能让 (u32) 截断把它折成一个"看起来合法"的低地址。0 表示 NULL。 */
+static int lx_ptr_arg(i64 v, u32 *out) {
+    if (v < 0ll || v > 0xffffffffll) {
+        return 0;
+    }
+    *out = (u32)v;
+    return 1;
+}
+
+/* 把 g_lx64_proc 里 sig 的处置写到内核内存 ptr（32 字节 x64 sigaction）。 */
+static void lx_sig_action_store(u32 ptr, u32 sig) {
+    lx_st_u64(ptr, g_lx64_proc.sig_action[sig].handler);
+    lx_st_u64(ptr + 8u, g_lx64_proc.sig_action[sig].flags);
+    lx_st_u64(ptr + 16u, g_lx64_proc.sig_action[sig].restorer);
+    lx_st_u64(ptr + 24u, g_lx64_proc.sig_action[sig].mask);
+}
+
+/* rt_sigaction(sig, act, old, sigsetsize)。
+ *
+ * 校验顺序按 Linux：先号/sigsetsize，再 act 内容，再指针；任何失败都不写
+ * old（不产生半更新）。旧处置必须能在 act=NULL 时完整读回，说明安装真的
+ * 落在了表里。 */
+static i64 lx_rt_sigaction(i64 a0, i64 a1, i64 a2, i64 a3) {
+    u32 sig = 0u;
+    u32 uact = 0u;
+    u32 uold = 0u;
+    u64 handler = 0ull;
+    u64 flags = 0ull;
+    u64 restorer = 0ull;
+    u64 mask = 0ull;
+
+    if (a0 < 1ll || a0 > 64ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (a3 != 8ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    sig = (u32)a0;
+    if (lx_ptr_arg(a1, &uact) == 0 || lx_ptr_arg(a2, &uold) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (uact != 0u) {
+        if (lx_range_ok(uact, WASM_SIGACTION_SIZE) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        handler = lx_ld_u64(uact);
+        flags = lx_ld_u64(uact + 8u);
+        restorer = lx_ld_u64(uact + 16u);
+        mask = lx_ld_u64(uact + 24u);
+        /* KILL/STOP 不能捕获也不能忽略；只允许"保持 SIG_DFL"。 */
+        if ((sig == (u32)WASM_SIGKILL || sig == (u32)WASM_SIGSTOP) &&
+            handler != WASM_SIG_DFL) {
+            return (i64)(-WASM_EINVAL);
+        }
+    }
+    if (uold != 0u && lx_range_ok(uold, WASM_SIGACTION_SIZE) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    lx_sig_ensure();
+    if (uold != 0u) {
+        lx_sig_action_store(uold, sig);
+    }
+    if (uact != 0u &&
+        sig != (u32)WASM_SIGKILL && sig != (u32)WASM_SIGSTOP) {
+        g_lx64_proc.sig_action[sig].handler = handler;
+        g_lx64_proc.sig_action[sig].flags = flags;
+        g_lx64_proc.sig_action[sig].restorer = restorer;
+        g_lx64_proc.sig_action[sig].mask = mask;
+    }
+    return 0;
+}
+
+/* rt_sigprocmask(how, set, old, sigsetsize)。set/old 都是 8 字节内核
+ * sigset；先读 set（允许 set 与 old 重叠），再写 old，最后改寄存器。 */
+static i64 lx_rt_sigprocmask(i64 a0, i64 a1, i64 a2, i64 a3) {
+    u32 setp = 0u;
+    u32 oldp = 0u;
+    u64 set = 0ull;
+
+    if (a3 != 8ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (a0 != 0ll && a0 != 1ll && a0 != 2ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (lx_ptr_arg(a1, &setp) == 0 || lx_ptr_arg(a2, &oldp) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (setp != 0u) {
+        if (lx_range_ok(setp, WASM_SIGSET_SIZE) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        set = lx_ld_u64(setp);
+    }
+    if (oldp != 0u && lx_range_ok(oldp, WASM_SIGSET_SIZE) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    lx_sig_ensure();
+    if (oldp != 0u) {
+        lx_st_u64(oldp, g_lx64_proc.sig_blocked);
+    }
+    if (setp != 0u) {
+        if (a0 == 0ll) {                    /* SIG_BLOCK */
+            g_lx64_proc.sig_blocked = g_lx64_proc.sig_blocked | set;
+        } else if (a0 == 1ll) {             /* SIG_UNBLOCK */
+            g_lx64_proc.sig_blocked = g_lx64_proc.sig_blocked & ~set;
+        } else {                            /* SIG_SETMASK */
+            g_lx64_proc.sig_blocked = set;
+        }
+        g_lx64_proc.sig_blocked = g_lx64_proc.sig_blocked & ~LX64_SIG_HARD_MASK;
+    }
+    return 0;
+}
+
+/* 当前（唯一）进程的 pid，与 legacy getpid/gettid 的映射一致。 */
+static i64 lx_self_pid(void) {
+    i64 self = (i64)wasm_task_self();
+    if (self <= 0ll) {
+        return 1ll;
+    }
+    return self;
+}
+
+/* pid 是否指向这个单进程。pid=0（本组）、pid=-1（可发送的全部进程）和
+ * pid=-self（以 self 为组号的组）在本模型里都只有 self 一个目标。 */
+static int lx_pid_is_self(i64 pid) {
+    i64 self = lx_self_pid();
+    if (pid == self) {
+        return 1;
+    }
+    if (pid == 0ll || pid == -1ll) {
+        return 1;
+    }
+    if (pid == -self) {
+        return 1;
+    }
+    return 0;
+}
+
+/* 把 sig 记到 pending（真正的 pending 位，bit sig-1）。
+ *
+ * 没有异步投递引擎，因此：
+ *   - blocked 的信号：按 Linux 的 pending 语义挂起；
+ *   - SIG_IGN：直接丢弃；
+ *   - SIG_DFL 或已装 handler：也只能挂起。wasm 无法在 guest 任意指令点
+ *     异步进入 handler；将来有投递引擎时，由它在安全点消费这些位。
+ * sig==0 是 kill 的存在性探测，不投递。 */
+static i64 lx_sig_queue(u32 sig) {
+    u64 bit = 0ull;
+    if (sig == 0u) {
+        return 0;
+    }
+    lx_sig_ensure();
+    bit = 1ull << (sig - 1u);
+    if ((g_lx64_proc.sig_blocked & bit) != 0ull) {
+        g_lx64_proc.sig_pending = g_lx64_proc.sig_pending | bit;
+        return 0;
+    }
+    if (g_lx64_proc.sig_action[sig].handler == WASM_SIG_IGN) {
+        return 0;
+    }
+    g_lx64_proc.sig_pending = g_lx64_proc.sig_pending | bit;
+    return 0;
+}
+
+/* kill(pid, sig)：sig 0..64；pid 必须指向单进程里的 self。 */
+static i64 lx_kill(i64 a0, i64 a1) {
+    i64 pid = (i64)(i32)a0;
+    if (a1 < 0ll || a1 > 64ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (lx_pid_is_self(pid) == 0) {
+        return (i64)(-LX64_ESRCH);
+    }
+    return lx_sig_queue((u32)a1);
+}
+
+/* tkill(tid, sig)：单进程/单线程，tid 必须等于 self。 */
+static i64 lx_tkill(i64 a0, i64 a1) {
+    i64 tid = (i64)(i32)a0;
+    if (a1 < 0ll || a1 > 64ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (tid <= 0ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (tid != lx_self_pid()) {
+        return (i64)(-LX64_ESRCH);
+    }
+    return lx_sig_queue((u32)a1);
+}
+
+/* tgkill(tgid, tid, sig)：没有线程模型；只有 tgid==tid==self 存在。 */
+static i64 lx_tgkill(i64 a0, i64 a1, i64 a2) {
+    i64 tgid = (i64)(i32)a0;
+    i64 tid = (i64)(i32)a1;
+    if (a2 < 0ll || a2 > 64ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (tgid <= 0ll || tid <= 0ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (tgid != lx_self_pid() || tid != lx_self_pid()) {
+        return (i64)(-LX64_ESRCH);
+    }
+    return lx_sig_queue((u32)a2);
+}
+
+/* 诊断/测试用：当前 pending 位图（真实状态，读不回就等于没有实现）。 */
+i64 linux_sig_pending(void) {
+    lx_sig_ensure();
+    return (i64)g_lx64_proc.sig_pending;
 }
 
 /* 读取内核内存的一个字节（用于 readlinkat 的绝对路径判断）。 */
@@ -304,12 +595,10 @@ static int lx_forward_nr(u32 nr) {
 
 /* 明确拒绝的 x86_64 号：legacy 分发对它们要么给出不同语义、要么是假成功。
  * 拒绝是**规范要求**，不是未实现——不能让 guest 以为 brk 能拿到自己的堆、
- * 信号处理器已经装上、socket 参数已经跨内存拷好。 */
+ * socket 参数已经跨内存拷好。信号 13/14 已经由本文件的真实处置表接管，
+ * 不再走 legacy 的"成功 no-op"。 */
 static int lx_reject_nr(u32 nr) {
     if (nr == 12u) {                    /* brk：内核 brk 是内核堆 */
-        return 1;
-    }
-    if (nr == 13u || nr == 14u) {       /* rt_sigaction / rt_sigprocmask */
         return 1;
     }
     /* socket 族：规范入口只支持客户端 TCP 子集 41 socket / 42 connect /
@@ -356,6 +645,26 @@ i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     if (sysnr == 60u || sysnr == 231u) {
         g_linux_exit_code = (i64)((u32)a0 & 0xffu);
         return 0;
+    }
+
+    /* M4 信号面：真实处置/屏蔽/挂起状态，见本文件上半部的信号表注释。
+     * rt_sigreturn(15) 和 sigaltstack(131) 刻意不在这里处理：没有真实的
+     * rt_sigframe/投递路径时，任何"成功"都会破坏 guest 或误导调用者，
+     * 所以继续落到末尾 -ENOSYS（明确记录为后续缺口）。 */
+    if (sysnr == 13u) {                 /* rt_sigaction */
+        return lx_rt_sigaction(a0, a1, a2, a3);
+    }
+    if (sysnr == 14u) {                 /* rt_sigprocmask */
+        return lx_rt_sigprocmask(a0, a1, a2, a3);
+    }
+    if (sysnr == 62u) {                 /* kill */
+        return lx_kill(a0, a1);
+    }
+    if (sysnr == 200u) {                /* tkill */
+        return lx_tkill(a0, a1);
+    }
+    if (sysnr == 234u) {                /* tgkill */
+        return lx_tgkill(a0, a1, a2);
     }
 
     /* getcwd(79)：Linux 语义返回**含结尾 NUL** 的长度。宿主通道的返回长度

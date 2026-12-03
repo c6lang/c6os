@@ -14,8 +14,9 @@
  *   - not in the whitelist -> -ENOSYS (never a legacy same-number forward);
  *   - pointer arguments are *kernel* linear-memory offsets; a bad one is
  *     -EFAULT, not a trap;
- *   - brk / rt_sigaction / rt_sigprocmask -> -ENOSYS (the legacy dispatcher's
- *     fake success must not leak through this entry);
+ *   - brk -> -ENOSYS (the legacy dispatcher's fake kernel heap must not leak
+ *     through this entry); rt_sigaction/rt_sigprocmask are real dispositions in
+ *     the canonical entry and are covered by check-signals.mjs;
  *   - socket client subset: 41/42/44/45/54/55 map to the legacy socket
  *     implementation (44 sendto -> legacy 46, 45 recvfrom -> legacy 47);
  *     54 setsockopt is handled by the canonical entry with x64 optval/optlen
@@ -79,8 +80,6 @@ const E = Object.freeze({
  * accepts some of them. */
 const REJECT_NRS = new Map([
 	[12, 'brk'],
-	[13, 'rt_sigaction'],
-	[14, 'rt_sigprocmask'],
 	[43, 'accept'],
 	[46, 'sendmsg'],
 	[47, 'recvmsg'],
@@ -963,6 +962,12 @@ async function main() {
 	for (const [nr, name] of REJECT_NRS) {
 		expectInt(`${name}(${nr}) rejected`, call(nr), -E.ENOSYS);
 	}
+
+	/* ---- 8b. signal entry points are real now (full coverage lives in
+	 * check-signals.mjs; this keeps the canonical-entry gate count intact
+	 * while asserting 13/14 no longer fall into the reject table). ------ */
+	expectInt('rt_sigaction(13) reachable', call(13, 10, 0, 0, 8), 0);
+	expectInt('rt_sigprocmask(14) reachable', call(14, 2, 0, 0, 8), 0);
 
 	/* ---- 9. legacy entry untouched (same module, same fd tables) -------- */
 	const legacyBrk = Number(

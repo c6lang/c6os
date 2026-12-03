@@ -4659,6 +4659,7 @@ WASM_CLANGFLAGS := --target=wasm32-unknown-unknown -nostdlib -Wl,--no-entry \
                 -Wl,--export=c6os_yield_count \
                 -Wl,--export=lx_syscall_wasm \
                 -Wl,--export=linux_syscall -Wl,--export=linux_exit_code \
+                -Wl,--export=linux_sig_pending \
                 -Wl,--export=c6os_module_load -Wl,--export=c6os_module_start \
                 -Wl,--export=c6os_module_exit -Wl,--export=c6os_module_count \
                 -Wl,--export=c6os_module_state
@@ -4701,7 +4702,7 @@ check-wasm-core: $(WASM_BUILD)/c6os.wasm
 endif
 
 # ---- M2：规范 i64 `linux_syscall` 入口（x86_64 号 / -errno / x64 结构）----
-# 三个 node 验收都读同一份 $(WASM_BUILD)/c6os.wasm：
+# 四个 node 验收都读同一份 $(WASM_BUILD)/c6os.wasm：
 #   1. run-x64lang-guest.mjs  —— 合成 guest 端到端（只导入 linux.syscall，
 #      指针参数由宿主桥跨内存拷贝到内核 scratch）；
 #   2. check-linux-syscall.mjs —— 直接驱动 i64 导出，断言号表边界、
@@ -4710,6 +4711,9 @@ endif
 #   3. check-socket-echo.mjs —— C6_WASM_NET=1 时用 makeImports/net-worker 的
 #      真实 Node TCP 宿主跑本地 echo（42/44/45 全链路）；同一个 guest 在
 #      gate 关闭时必须先在 socket(41) 拿到 -ENOSYS。
+#   4. check-signals.mjs —— 直接驱动规范入口的信号面：rt_sigaction 处置
+#      安装/回读、rt_sigprocmask 屏蔽寄存器、kill pending 语义，以及
+#      rt_sigreturn/sigaltstack 明确保持 -ENOSYS。
 # 工具链坑：默认 c6c 0.6.7 没有 wasm32 target，干净构建必须显式指定
 #   make check-wasm-linux-abi WASM_C6=/home/winger/.c6os/bin/c6.bak
 # （不硬编码在目标里；换机器/换 c6 版本时由调用方决定）。
@@ -4719,6 +4723,7 @@ check-wasm-linux-abi: $(WASM_BUILD)/c6os.wasm
 	$(WASM_NODE) tools/wasm-linux-abi/run-x64lang-guest.mjs $<
 	$(WASM_NODE) tools/wasm-linux-abi/check-linux-syscall.mjs $<
 	$(WASM_NODE) tools/wasm-linux-abi/check-socket-echo.mjs $<
+	$(WASM_NODE) tools/wasm-linux-abi/check-signals.mjs $<
 
 # Host-side wrapper for the full V4 guest-make acceptance: this node driver
 # builds the guest images, then the guest make itself runs check-wasm-core.
