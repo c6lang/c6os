@@ -9,14 +9,44 @@ address-space prototype and must not be copied byte-for-byte to an S3.
 - ESP32-S3: 32-bit address space, 512 KiB internal SRAM, optional 8 MiB PSRAM,
   no x86-style hardware MMU/page table. Any TLB/page table is software.
 - Guest: x86-64 user code translated by x64lang; 4 KiB guest pages.
-- Per-process virtual window: **128 MiB**, inside that process's own 4 GiB
-  32-bit virtual address space. It is not a slice of one global 4 GiB pool.
+- Per-process VA: **full 32-bit 4 GiB** is the normal target. A 128 MiB
+  window is an initial simplification for the current fixed-window lifter, not
+  a hardware limit and not a hard S3 requirement. Each process has its own
+  4 GiB VA; it is not a slice of one global 4 GiB pool.
 - Processes: c6os currently allows 8 wasm tasks. The process count is set by
-  task slots, page-table memory and physical RAM, not by `4 GiB / window`.
+  task slots, page-table memory and **resident** RAM, not by `4 GiB / window`.
   A **single shared-window** design (no per-process page-table root) would have
   to keep the sum of all windows under 4 GiB; with per-process page tables
   every process gets its own 4 GiB, so 8 x 128 MiB of VA does not consume a
   global 1 GiB pool.
+
+## 4 GiB VA vs 128 MiB VA
+
+With **sparse per-process page tables**, the VA limit is mostly a policy
+choice, not a physical-memory cost:
+
+- 32-bit VA, 4 KiB pages, 2-level table: root is 1024 x 4 B = 4 KiB; each
+  second-level table covers 4 MiB and costs 4 KiB. A fully populated 4 GiB VA
+  needs 1024 second-level tables = **4 MiB** of PTEs; a fully populated 128 MiB
+  window needs 32 tables = **128 KiB**.
+- With RSS=64 KiB (16 pages), a contiguous mapping touches one 4 MiB region and
+  one PTE table (4 KiB). If the 16 pages are scattered across 16 different
+  4 MiB regions, page-table overhead can reach 64 KiB. Account PTE memory
+  separately; it is not free.
+- 4 GiB VA does not by itself consume 4 MiB per process; only mapped 4 MiB
+  chunks allocate a table. The real memory quota is the resident set plus its
+  page tables, not the VA number.
+- The x64lang wasm stack is currently at `0x7fffff010000`, above 4 GiB. For S3
+  the guest must be relocated to a 32-bit layout (image at `0x400000`,
+  stack/heap/mmap below 4 GiB). That relocation requirement exists for a
+  128 MiB window too; the difference is only where the guard checks end.
+- TLB tags need 32-bit VPN + ASID; a 32-64 entry TLB is enough for a 64 KiB
+  RSS. Wide VA does not require a wide TLB, only correct tags.
+
+So: **do not hard-cap S3 at 128 MiB**. Use full 32-bit per-process VA (or a
+larger configurable window), and enforce the real budget as **RSS <= 64 KiB
+per process**, with page-table/TLB/kernel overhead charged separately. The
+128 MiB window remains useful as an MVP if it keeps the lifter simple.
 
 ## Is there an SMMU on ESP32-S3?
 
@@ -55,24 +85,26 @@ an S3 default.
 | parameter | value | reason |
 |---|---:|---|
 | page size | 4 KiB | x86 guest page size; keeps ELF/mmap semantics |
-| VA per process | 128 MiB | user requirement; each process has its own 4 GiB VA, so this is a window, not a global partition |
+| VA per process | 32-bit 4 GiB (MVP window configurable, 128 MiB allowed) | sparse tables make VA a policy; RSS is the real budget; each process has its own 4 GiB |
 | L1 (4 KiB) | 128 entries direct-mapped or 32 sets x 4 ways | 512 KiB hot coverage, about the SRAM working set |
 | L1 memory | 2 x 128 x 4 = 1 KiB (R/W split) | 32-bit tags/entries |
 | L2 (2 MiB block) | 16 entries, direct-mapped | 32 MiB block coverage; optional |
 | L2 memory | 16 x 4 = 64 B per array | sparse |
 | ASID | 8 bits in the tag | no flush on every context switch |
 | PTE | 32-bit `pfn | flags` | 8 MiB PSRAM / 4 KiB = 2048 frames, 11 bits |
-| page-table shape | 2-level: 64 x 512 PTEs | 128 MiB / 2 MiB = 64 chunks |
+| page-table shape | 2-level per process: 2048 x 512 PTEs for 4 GiB, 2 MiB chunks | 4 GiB / 2 MiB = 2048 root entries (8 KiB); each mapped chunk 2 KiB |
 
-Worst-case PTE storage for a fully populated 128 MiB process:
-`64 x 512 x 4 B = 128 KiB`, plus 256 B of root entries. That is too much to
-keep unconditionally in 512 KiB SRAM; allocate PTE tables only for mapped
-2 MiB chunks, and consider putting cold PTE tables in PSRAM while keeping the
-hot ones and the TLB in internal SRAM. Typical sparse guests use far less.
+Worst-case PTE storage for a fully populated 4 GiB process:
+`2048 x 512 x 4 B = 4 MiB`, plus 8 KiB of root entries. A fully populated
+128 MiB window is `64 x 512 x 4 B = 128 KiB`. Neither is kept unconditionally
+in 512 KiB SRAM; allocate PTE tables only for mapped 2 MiB chunks, and consider
+putting cold PTE tables in PSRAM while keeping hot ones and the TLB in internal
+SRAM. Typical sparse guests use far less.
 
-A smaller alternative for a 512 KiB-SRAM-only board: 64 L1 entries (256 KiB
-coverage), 8 L2 entries (16 MiB), and a 32 MiB process window. The 128 MiB
-window is fine only if PSRAM is present or the guest is sparse.
+The VA cap does not need to be 128 MiB. A 512 KiB-SRAM-only board can still use
+the full 32-bit per-process VA with sparse tables; the binding limits are RSS,
+page-table overhead and task slots. If the lifter MVP wants a fixed window,
+32 MiB or 128 MiB are both allocation policies, not architectural limits.
 
 ## If the process VA is 512 MiB
 
@@ -103,35 +135,36 @@ Process count is a separate question:
   mappings let more processes exist, but they contend for the same physical
   page frames.
 
-## 512 KiB SRAM only: how many 128 MiB processes?
+## 512 KiB SRAM only: how many RSS=64 KiB processes?
 
-First separate **resident memory** from **virtual address window**:
+First separate **resident memory** from **virtual address space**:
 
 - If "128 MiB process" means **128 MiB resident**, the answer is **0**. The
   whole SRAM is 512 KiB, so even one process cannot be 128 MiB resident; the
   kernel, TLB and page tables take part of that 512 KiB.
 - If it means a **128 MiB VA window with a small sparse resident set**, the
   window itself is cheap; process count is set by c6os task slots (8), page
-  tables and actual resident pages. A minimal sparse process needs one 4 KiB
-  PTE table per mapped 2 MiB chunk (plus a few bytes of root), not 128 KiB
-  unless the whole 128 MiB is mapped.
-- A **fully populated** 128 MiB VA needs 128 KiB of PTEs (`32768 x 4 B`) per
-  process. With 512 KiB total, at most three such page tables fit before
-  kernel/TLB/code; that is still not three 128 MiB-resident processes, because
-  the data pages themselves must also live in SRAM.
-- A rough resident budget after kernel/TLB and sparse tables leaves about
-  350-400 KiB for guest pages. At 32 KiB RSS/process that is 8 processes
-  (c6os cap); at 64 KiB about 5-6; at 128 KiB about 3; at 256 KiB 1; at 128 MiB
-  zero. These are budgets, not measured S3 numbers.
+  tables and actual resident pages. A minimal sparse process needs one PTE
+  table per mapped 2 MiB chunk, not 128 KiB unless the whole window is mapped.
+- With the user's rule **RSS <= 64 KiB per process**, the count is roughly:
+  `N = min(8, floor((512 KiB - kernel - shared TLB - page tables) / (64 KiB + per-process overhead)))`.
+  A rough budget after 64-128 KiB kernel/TLB and 2-8 KiB per-process
+  task/page-table overhead is **5-6 processes**, not 8. At 32 KiB RSS it can
+  reach the c6os cap of 8; at 128 KiB RSS about 2-3; at 256 KiB RSS 1.
+- A **fully populated 4 GiB VA** needs 4 MiB of PTEs per process; a fully
+  populated 128 MiB window needs 128 KiB. Neither is realistic in 512 KiB
+  SRAM; only sparse mappings are. Page-table memory must be charged to the
+  process/SRAM budget, not hidden.
 - The real x64lang Alpine BusyBox shell is a 1.6 MB wasm module, and the real
   uya-agent TUI module is 44.8 MB. Neither can live in 512 KiB SRAM. A
   512 KiB-only board can run microbenchmarks and tiny translated guests, not
   the real Alpine shell/TUI unless code is executed from external flash or
   PSRAM (and even then the working data set is limited).
 
-For a 512 KiB-SRAM-only board, use a 32 MiB VA window per process rather than
-128 MiB: a fully populated 32 MiB page table is 32 KiB, and a 64-entry L1
-covers 256 KiB of hot pages. 128 MiB windows belong on a PSRAM-equipped S3.
+Therefore the S3 rule should be: **per-process VA = 32-bit 4 GiB (or any
+configurable window), RSS quota = 64 KiB**. A 32 MiB or 128 MiB window is not
+needed for memory reasons; keep one only if the lifter MVP requires it. The
+512 KiB SRAM board is still limited to tiny guests because of RSS, not VA.
 
 ## 64-bit guest VA -> 32-bit process VA
 
@@ -161,8 +194,8 @@ per process and validate before narrowing:
 
 ```
 WINDOW_BASE = 0x00400000      // same as x64lang's image base
-WINDOW_SIZE = 0x08000000      // 128 MiB
-WINDOW_END  = 0x08400000
+WINDOW_SIZE = 0xFFC00000      // full low 4 GiB; 0x08000000 = 128 MiB MVP
+WINDOW_END  = 0x100000000ull  // base + size; compare as u64
 ```
 
 1. **Load/relocate** the x86-64 image at `WINDOW_BASE`, put brk/heap/mmap in
@@ -189,16 +222,18 @@ off  = va32 - WINDOW_BASE;
 5. If a guest binary has a fixed non-PIE address outside the window, reject it
    at load time (or relocate it explicitly); never alias it by masking bits.
 
-Because every process uses the **same** 128 MiB virtual window, two processes
-can have the same guest VA (for example the same ELF at `0x400000`) with
-different page-table roots. That is the process isolation mechanism; ASID/TLB
-tags prevent cross-process hits. Per-process different windows are possible
-but require relocation and more complicated pointer translation.
+Each process has its own page-table root over the **full 32-bit VA** (or the
+same MVP window base if the lifter uses one). Two processes can therefore have
+the same guest VA (for example the same ELF at `0x400000`) with different
+page-table roots. That is the process isolation mechanism; ASID/TLB tags
+prevent cross-process hits. Per-process different windows are possible but
+require relocation and more complicated pointer translation.
 
 ## Practical checks
 
-- 128 MiB / 4 KiB = 32,768 pages; a full PTE set is 128 KiB. Measure sparse
-  occupancy before choosing PSRAM vs SRAM for page tables.
+- 4 GiB / 4 KiB = 1,048,576 pages; a full PTE set is 4 MiB. A 128 MiB window
+  is 32,768 pages / 128 KiB. Measure sparse occupancy before choosing PSRAM vs
+  SRAM for page tables; VA size alone is not the cost.
 - L1 128 entries covers only 512 KiB; a 8 MiB PSRAM working set will miss L1.
   Use L2 for 2 MiB blocks, or accept page walks; measure with the same
   hot/cold/wide fixture used by W2c.
