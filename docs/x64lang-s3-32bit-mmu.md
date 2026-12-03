@@ -86,6 +86,31 @@ Process count is a separate question:
   mappings let more processes exist, but they contend for the same physical
   page frames.
 
+## 512 KiB SRAM only: how many 128 MiB processes?
+
+First separate **resident memory** from **virtual address window**:
+
+- If "128 MiB process" means **128 MiB resident**, the answer is **0**. The
+  whole SRAM is 512 KiB, so even one process cannot be 128 MiB resident; the
+  kernel, TLB and page tables take part of that 512 KiB.
+- If it means a **128 MiB VA window with a small sparse resident set**, the
+  window itself is cheap; process count is set by c6os task slots (8), page
+  tables and actual resident pages. A minimal sparse process needs one 4 KiB
+  PTE table per mapped 2 MiB chunk (plus a few bytes of root), not 128 KiB
+  unless the whole 128 MiB is mapped.
+- A **fully populated** 128 MiB VA needs 128 KiB of PTEs (`32768 x 4 B`) per
+  process. With 512 KiB total, at most three such page tables fit before
+  kernel/TLB/code; that is still not three 128 MiB-resident processes, because
+  the data pages themselves must also live in SRAM.
+- A rough resident budget after kernel/TLB and sparse tables leaves about
+  350-400 KiB for guest pages. At 32 KiB RSS/process that is 8 processes
+  (c6os cap); at 64 KiB about 5-6; at 128 KiB about 3; at 256 KiB 1; at 128 MiB
+  zero. These are budgets, not measured S3 numbers.
+
+For a 512 KiB-SRAM-only board, use a 32 MiB VA window per process rather than
+128 MiB: a fully populated 32 MiB page table is 32 KiB, and a 64-entry L1
+covers 256 KiB of hot pages. 128 MiB windows belong on a PSRAM-equipped S3.
+
 ## 64-bit guest VA -> 32-bit process VA
 
 Address translation is the MMU's job. On x86-64 that is hardware; on S3 there
