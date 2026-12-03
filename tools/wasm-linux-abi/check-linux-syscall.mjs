@@ -123,12 +123,17 @@ const state = {
 	accessCalls: [], // fake c6_wasm_fs_access invocations, in order
 	getdentsCalls: [], // fake c6_wasm_fs_getdents64 invocations, in order
 	setsockoptCalls: [], // fake c6_wasm_setsockopt invocations, in order
+	getrandomCalls: [], // fake c6_wasm_getrandom invocations, in order
 	socketCalls: [], // fake c6_wasm_socket_* invocations, in order
 	socketRecvPayload: Buffer.from('pong!', 'latin1'),
 	traps: [],
 };
 
 let nowNanos = 1700000000n * 1000000000n; // 2023-11-14T22:13:20Z
+
+/* Deterministic test entropy state (see c6_wasm_getrandom below).  Unit-test
+ * only; production hosts use crypto.randomFillSync / crypto.getRandomValues. */
+let randState = 0x12345678;
 
 /* Deterministic fake readlink targets.  The canonical entry must copy exactly
  * these bytes (no NUL) and truncate to bufsiz like Linux. */
@@ -234,6 +239,28 @@ const c6env = {
 	},
 
 	c6_wasm_poll_get: () => 0,
+
+	/* UNIT-TEST-ONLY deterministic getrandom stub.  The production Node host
+	 * (run-x64lang-guest.mjs / run-agent.mjs) uses crypto.randomFillSync and the
+	 * browser worker uses crypto.getRandomValues; this gate must never pretend
+	 * to be a real entropy source, only to be deterministic-but-real-shaped
+	 * (varying, session-seeded xorshift32 bytes) so the assertions are stable. */
+	c6_wasm_getrandom: (buf, len, flags) => {
+		const p = buf >>> 0;
+		const n = len >>> 0;
+		state.getrandomCalls.push({ buf: p, len: n, flags: flags >>> 0 });
+		if (!kernelRangeOk(p, n)) return -E.EFAULT;
+		const mem = kernelMem();
+		for (let i = 0; i < n; i += 1) {
+			randState ^= randState << 13;
+			randState >>>= 0;
+			randState ^= randState >>> 17;
+			randState ^= randState << 5;
+			randState >>>= 0;
+			mem[p + i] = randState & 0xff;
+		}
+		return n;
+	},
 
 	c6_wasm_module_load: () => -E.ENOSYS,
 	c6_wasm_module_start: () => -E.ENOSYS,
@@ -691,6 +718,228 @@ async function main() {
 	expectInt('getcwd(buf, size=4097)', call(79, CWD_PTR, 4097), -E.EINVAL);
 	expectInt('getcwd(bad-ptr, 64)', call(79, 0xfffff000, 64), -E.EFAULT);
 	if (state.getcwdCalls < 1) fail('c6_wasm_fs_getcwd was never called');
+
+	/* ---- 4a. getrandom(318) / uname(63) / identity / affinity / prctl --
+	 * These are the "cheap but real" single-process numbers implemented by the
+	 * canonical entry.  getrandom goes through the c6_wasm_getrandom host
+	 * channel (deterministic test stub above); the rest are kernel state. */
+	const RAND_BUF = SCRATCH + 1280;
+	const UNAME_PTR = SCRATCH + 1408; // 390-byte x64 struct utsname
+	const MASK_PTR = SCRATCH + 1856; // 8-byte cpumask (+ tail guard)
+	const randSamples = [];
+
+	state.getrandomCalls.length = 0;
+	kernelMem().fill(0, RAND_BUF, RAND_BUF + 64);
+	expectInt('getrandom(buf, 32, 0)', call(318, RAND_BUF, 32, 0), 32);
+	randSamples.push(Buffer.from(kernelMem().subarray(RAND_BUF, RAND_BUF + 32)));
+	expectInt('getrandom(buf, 32, GRND_NONBLOCK)', call(318, RAND_BUF, 32, 1), 32);
+	randSamples.push(Buffer.from(kernelMem().subarray(RAND_BUF, RAND_BUF + 32)));
+	expectInt('getrandom(buf, 32, GRND_RANDOM)', call(318, RAND_BUF, 32, 2), 32);
+	randSamples.push(Buffer.from(kernelMem().subarray(RAND_BUF, RAND_BUF + 32)));
+	expectInt('getrandom(buf, 32, GRND_INSECURE)', call(318, RAND_BUF, 32, 4), 32);
+	randSamples.push(Buffer.from(kernelMem().subarray(RAND_BUF, RAND_BUF + 32)));
+	for (let i = 0; i < randSamples.length; i += 1) {
+		if (randSamples[i].every((b) => b === 0)) {
+			fail(`getrandom sample ${i} is all zero`);
+		}
+	}
+	for (let i = 1; i < randSamples.length; i += 1) {
+		if (randSamples[i].equals(randSamples[i - 1])) {
+			fail(`getrandom samples ${i - 1}/${i} are identical`);
+		}
+	}
+	ok('getrandom returns non-zero varying bytes', `${randSamples.length} samples`);
+	expectInt('getrandom host channel calls', state.getrandomCalls.length, 4);
+	expectInt('getrandom last host flags', state.getrandomCalls[3].flags, 4);
+	expectInt('getrandom(NULL, 0, 0)', call(318, 0, 0, 0), 0);
+	expectInt(
+		'getrandom(buf, 16, unknown flag 8)',
+		call(318, RAND_BUF, 16, 8),
+		-E.EINVAL
+	);
+	expectInt('getrandom(buf, -1, 0)', call(318, RAND_BUF, -1, 0), -E.EINVAL);
+	expectInt('getrandom(NULL, 16, 0)', call(318, 0, 16, 0), -E.EFAULT);
+	expectInt(
+		'getrandom(bad ptr)',
+		call(318, 0xfffffff0, 16, 0),
+		-E.EFAULT
+	);
+	expectInt('getrandom flags=-1', call(318, RAND_BUF, 16, -1), -E.EINVAL);
+
+	/* uname: exactly 390 bytes, six NUL-terminated 65-byte fields. */
+	kernelMem().fill(0xaa, UNAME_PTR, UNAME_PTR + 400);
+	expectInt('uname(utsname)', call(63, UNAME_PTR), 0);
+	const uts = Buffer.from(kernelMem().subarray(UNAME_PTR, UNAME_PTR + 390));
+	if (uts.includes(0xaa)) {
+		fail('uname did not write all 390 bytes (0xaa left inside utsname)');
+	}
+	for (let i = 390; i < 400; i += 1) {
+		if (kernelMem()[UNAME_PTR + i] !== 0xaa) {
+			fail(`uname wrote past 390 bytes at offset ${i}`);
+		}
+	}
+	const utsFields = [
+		['sysname', 0, 'Linux'],
+		['nodename', 65, 'c6os'],
+		['release', 130, 'c6os-wasm'],
+		['version', 195, '#1 c6os wasm Linux ABI'],
+		['machine', 260, 'x86_64'],
+		['domainname', 325, '(none)'],
+	];
+	for (const [name, off, want] of utsFields) {
+		const field = uts.subarray(off, off + 65);
+		const nul = field.indexOf(0);
+		if (nul < 0) fail(`uname ${name} is not NUL-terminated within 65 bytes`);
+		const got = field.subarray(0, nul).toString('latin1');
+		if (got !== want) fail(`uname ${name}=${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+	}
+	ok('uname 390-byte layout', 'sysname/nodename/release/version/machine/domainname');
+	expectInt('uname(NULL)', call(63, 0), -E.EFAULT);
+	expectInt('uname(bad ptr)', call(63, 0xfffffff0), -E.EFAULT);
+	expectInt(
+		'uname(ptr with only 389 bytes left)',
+		call(63, 0x200000 - 389),
+		-E.EFAULT
+	);
+
+	/* Single-process identity: no uid/gid model => 0 (root); no parent => 0;
+	 * one process group => self pid. */
+	expectInt('getuid()', call(102), 0);
+	expectInt('geteuid()', call(107), 0);
+	expectInt('getgid()', call(104), 0);
+	expectInt('getegid()', call(108), 0);
+	expectInt('getppid()', call(110), 0);
+	const selfPid = call(39);
+	expectInt('getpid()', selfPid, 1);
+	expectInt('getpgrp() == getpid()', call(111), selfPid);
+
+	/* sched_getaffinity: exactly one CPU (bit0), 8-byte cpumask. */
+	kernelMem().fill(0xff, MASK_PTR, MASK_PTR + 16);
+	expectInt('sched_getaffinity(0, 8, mask)', call(204, 0, 8, MASK_PTR), 8);
+	if (readI64(MASK_PTR) !== 1n) {
+		fail(`sched_getaffinity mask=${readI64(MASK_PTR)}, want 1 (CPU0 only)`);
+	}
+	if (kernelMem()[MASK_PTR + 8] !== 0xff) {
+		fail('sched_getaffinity wrote past the 8-byte cpumask');
+	}
+	ok('sched_getaffinity writes 1-CPU mask', 'bit0=1');
+	expectInt('sched_getaffinity(self pid)', call(204, 1, 8, MASK_PTR), 8);
+	expectInt(
+		'sched_getaffinity(cpusetsize=4)',
+		call(204, 0, 4, MASK_PTR),
+		-E.EINVAL
+	);
+	expectInt('sched_getaffinity(pid=-1)', call(204, -1, 8, MASK_PTR), -E.EINVAL);
+	expectInt(
+		'sched_getaffinity(pid=1234)',
+		call(204, 1234, 8, MASK_PTR),
+		-E.ESRCH
+	);
+	expectInt(
+		'sched_getaffinity(NULL mask)',
+		call(204, 0, 8, 0),
+		-E.EFAULT
+	);
+	expectInt(
+		'sched_getaffinity(huge cpusetsize)',
+		call(204, 0, 0x7fffffff, MASK_PTR),
+		-E.EFAULT
+	);
+
+	/* prctl: only the two options with real single-process state. */
+	expectInt('prctl(PR_GET_NO_NEW_PRIVS) initial', call(157, 39), 0);
+	expectInt('prctl(PR_SET_NO_NEW_PRIVS, 1)', call(157, 38, 1), 0);
+	expectInt('prctl(PR_GET_NO_NEW_PRIVS)', call(157, 39), 1);
+	expectInt(
+		'prctl(PR_SET_NO_NEW_PRIVS, 0) cannot unset',
+		call(157, 38, 0),
+		-E.EINVAL
+	);
+	expectInt('prctl(PR_GET_DUMPABLE) default', call(157, 3), 1);
+	expectInt('prctl(PR_SET_DUMPABLE, 0)', call(157, 4, 0), 0);
+	expectInt('prctl(PR_GET_DUMPABLE) after 0', call(157, 3), 0);
+	expectInt('prctl(PR_SET_DUMPABLE, 2)', call(157, 4, 2), -E.EINVAL);
+	expectInt('prctl(PR_SET_DUMPABLE, 1)', call(157, 4, 1), 0);
+	expectInt('prctl(PR_GET_DUMPABLE) round-trip', call(157, 3), 1);
+	expectInt('prctl(unknown option 999)', call(157, 999), -E.EINVAL);
+	expectInt('prctl(PR_SET_NAME=15) unimplemented', call(157, 15, 0), -E.EINVAL);
+
+	/* clock_nanosleep: relative only; TIMER_ABSTIME stays -ENOSYS. */
+	const TS2_PTR = SCRATCH + 64;
+	const tsView = new DataView(kernelMem().buffer);
+	tsView.setBigInt64(TS_PTR, 0n, true);
+	tsView.setBigInt64(TS_PTR + 8, 1000000n, true);
+	kernelMem().fill(0xaa, TS2_PTR, TS2_PTR + 16);
+	expectInt(
+		'clock_nanosleep(CLOCK_REALTIME, 0, 1ms, rem)',
+		call(230, 0, 0, TS_PTR, TS2_PTR),
+		0
+	);
+	expectBig('clock_nanosleep rem.tv_sec zeroed', readI64(TS2_PTR), 0n);
+	expectBig('clock_nanosleep rem.tv_nsec zeroed', readI64(TS2_PTR + 8), 0n);
+	expectInt(
+		'clock_nanosleep(CLOCK_MONOTONIC, 0, 1ms)',
+		call(230, 1, 0, TS_PTR, 0),
+		0
+	);
+	expectInt(
+		'clock_nanosleep(TIMER_ABSTIME) honest ENOSYS',
+		call(230, 0, 1, TS_PTR, 0),
+		-E.ENOSYS
+	);
+	expectInt(
+		'clock_nanosleep(unknown flags=2)',
+		call(230, 0, 2, TS_PTR, 0),
+		-E.EINVAL
+	);
+	expectInt(
+		'clock_nanosleep(bad clockid=99)',
+		call(230, 99, 0, TS_PTR, 0),
+		-E.EINVAL
+	);
+	expectInt(
+		'clock_nanosleep(NULL req)',
+		call(230, 0, 0, 0, 0),
+		-E.EFAULT
+	);
+	expectInt(
+		'clock_nanosleep(bad rem ptr)',
+		call(230, 0, 0, TS_PTR, 0xfffffff0),
+		-E.EFAULT
+	);
+	tsView.setBigInt64(TS_PTR + 8, 2000000000n, true);
+	expectInt(
+		'clock_nanosleep(tv_nsec=2e9)',
+		call(230, 0, 0, TS_PTR, 0),
+		-E.EINVAL
+	);
+
+	/* madvise: only pure-hint advice is a validated no-op. */
+	expectInt('madvise(MADV_NORMAL)', call(28, 0x180000, 4096, 0), 0);
+	expectInt('madvise(MADV_RANDOM)', call(28, 0x180000, 4096, 1), 0);
+	expectInt('madvise(MADV_SEQUENTIAL)', call(28, 0x180000, 4096, 2), 0);
+	expectInt('madvise(MADV_WILLNEED)', call(28, 0x180000, 4096, 3), 0);
+	expectInt('madvise(len=0)', call(28, 0, 0, 0), 0);
+	expectInt('madvise(unaligned addr)', call(28, 0x180001, 4096, 0), -E.EINVAL);
+	expectInt('madvise(out-of-range)', call(28, 0x1ff000, 8192, 0), -E.EFAULT);
+	expectInt(
+		'madvise(MADV_DONTNEED) honest ENOSYS',
+		call(28, 0x180000, 4096, 4),
+		-E.ENOSYS
+	);
+	expectInt('madvise(unknown advice 999)', call(28, 0x180000, 4096, 999), -E.EINVAL);
+
+	/* sysinfo/getrusage: no truthful host totals / CPU accounting -> ENOSYS. */
+	expectInt(
+		'sysinfo(99) stays ENOSYS',
+		call(99, STAT_PTR),
+		-E.ENOSYS
+	);
+	expectInt(
+		'getrusage(98) stays ENOSYS',
+		call(98, 0, STAT_PTR),
+		-E.ENOSYS
+	);
 
 	/* ---- 4b. open(2) / readlinkat(267) -------------------------------- */
 	const OPEN_PATH = SCRATCH + 960;

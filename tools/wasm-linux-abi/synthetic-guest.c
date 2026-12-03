@@ -30,9 +30,11 @@ typedef unsigned int u32;
 #define SYS_getpid         39
 #define SYS_getcwd         79
 #define SYS_clock_gettime  228
+#define SYS_getrandom      318
 #define SYS_exit_group     231
 
 #define CLOCK_REALTIME     0
+#define GRND_NONBLOCK      1
 
 /* 与 run-x64lang-guest.mjs 的 EXPECTED_STDOUT 逐字节一致。 */
 static const char k_text[] =
@@ -46,6 +48,8 @@ static const char k_fail_cwd[] =
     "c6os wasm-linux-abi: guest getcwd failed\n";
 static const char k_fail_pid[] =
     "c6os wasm-linux-abi: guest getpid failed\n";
+static const char k_fail_random[] =
+    "c6os wasm-linux-abi: guest getrandom failed\n";
 
 /* x64lang guest 的指针就是 guest 线性内存偏移（wasm32 的 ulong 也是 32 位）。 */
 __attribute__((import_module("linux"), import_name("syscall")))
@@ -55,6 +59,8 @@ extern i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
 /* 出参缓冲：wasm32 的 i64 访问要求 8 字节对齐。 */
 static volatile i64 g_ts[2] __attribute__((aligned(8)));
 static volatile char g_cwd[64] __attribute__((aligned(8)));
+static volatile unsigned char g_rand[32] __attribute__((aligned(8)));
+static volatile unsigned char g_rand2[32] __attribute__((aligned(8)));
 
 static i64 write_msg(const char *s, u32 n) {
     return linux_syscall(SYS_write, 1, (i64)(ulong)s, (i64)n, 0, 0, 0);
@@ -107,6 +113,31 @@ void _start(void) {
     r = linux_syscall(SYS_getpid, 0, 0, 0, 0, 0, 0);
     if (r != 1) {
         fail(k_fail_pid, (u32)(sizeof(k_fail_pid) - 1), 6);
+    }
+
+    /* 5) getrandom(buf, 32, GRND_NONBLOCK)：测真实宿主熵的跨内存拷回。
+     *    两次调用必须都是 32 字节、非全零且互不相同；生产宿主用
+     *    crypto.randomFillSync（Node），绝不能用确定性伪随机通过这里。 */
+    r = linux_syscall(SYS_getrandom, (i64)(ulong)g_rand, 32,
+                      GRND_NONBLOCK, 0, 0, 0);
+    if (r != 32) {
+        fail(k_fail_random, (u32)(sizeof(k_fail_random) - 1), 7);
+    }
+    r = linux_syscall(SYS_getrandom, (i64)(ulong)g_rand2, 32, 0, 0, 0, 0);
+    if (r != 32) {
+        fail(k_fail_random, (u32)(sizeof(k_fail_random) - 1), 8);
+    }
+    {
+        u32 i;
+        u32 nonzero = 0;
+        u32 diff = 0;
+        for (i = 0; i < 32; i++) {
+            if (g_rand[i] != 0 || g_rand2[i] != 0) nonzero = 1;
+            if (g_rand[i] != g_rand2[i]) diff = 1;
+        }
+        if (nonzero == 0 || diff == 0) {
+            fail(k_fail_random, (u32)(sizeof(k_fail_random) - 1), 9);
+        }
     }
 
     die(0);

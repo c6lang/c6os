@@ -91,6 +91,7 @@ const state = {
 	traps: [],
 	hostExit: null,
 	writeCalls: 0,
+	rand: 0x12345678, /* UNIT-TEST-ONLY xorshift32 seed */
 };
 
 function kernelMem() {
@@ -150,6 +151,23 @@ const c6env = {
 		if (!kernelRangeOk(p, cwd.length)) return -E.EFAULT;
 		kernelMem().set(cwd, p);
 		return 1;
+	},
+	/* UNIT-TEST-ONLY deterministic xorshift32 stand-in for getrandom(318).
+	 * PRODUCTION hosts (tools/wasm-host/run-agent.mjs, web/host-worker.js)
+	 * use real CSPRNG entropy; this harness only checks signal paths, never
+	 * randomness quality, and must stay deterministic. */
+	c6_wasm_getrandom: (buf, len, flags) => {
+		const p = buf >>> 0;
+		const n = len >>> 0;
+		if (!kernelRangeOk(p, n)) return -E.EFAULT;
+		const mem = kernelMem();
+		for (let i = 0; i < n; i++) {
+			state.rand = (state.rand ^ (state.rand << 13)) >>> 0;
+			state.rand = (state.rand ^ (state.rand >>> 17)) >>> 0;
+			state.rand = (state.rand ^ (state.rand << 5)) >>> 0;
+			mem[p + i] = state.rand & 0xff;
+		}
+		return n;
 	},
 	c6_wasm_fs_open: () => -E.ENOSYS,
 	c6_wasm_fs_read: () => -E.ENOSYS,

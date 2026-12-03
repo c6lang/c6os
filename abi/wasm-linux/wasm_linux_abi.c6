@@ -63,6 +63,12 @@ extern i32 c6_wasm_fs_access(i32 dirfd, u32 path, u32 pathlen, u32 mode,
                              i32 flags);
 extern i32 c6_wasm_fs_getdents64(i32 fd, u32 buf, u32 count);
 
+/* getrandom(318) 的宿主通道：把真实熵写进内核线性内存 buf，返回字节数或
+ * -errno。Node 宿主用 crypto.randomFillSync()，浏览器宿主用
+ * crypto.getRandomValues()；**只有单元测试 harness 才允许提供确定性桩**，
+ * 生产路径绝不能用伪随机顶替（见各 harness 的注释）。 */
+extern i32 c6_wasm_getrandom(u32 buf, u32 len, u32 flags);
+
 /* 复用 wasm_syscall.c6 的 fd/对象表（同模块内普通符号，不新增 wasm 导出）。 */
 extern i32 wasm_file_hostfd(i32 fd);
 extern i32 wasm_socket_hostfd(i32 fd);
@@ -881,6 +887,276 @@ static i64 lx_socket_call(u32 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
     return (i64)(-WASM_ENOSYS);
 }
 
+/* ====================================================================== */
+/* 廉价但真实的单进程号（M3 补）：getrandom / uname / uid-gid / ppid-pgrp  */
+/* / sched_getaffinity / prctl / clock_nanosleep / madvise。               */
+/*                                                                        */
+/* 这里每个号都只实现"独立 wasm 内核里真有意义"的那部分：                  */
+/*   - getrandom：真实宿主熵（c6_wasm_getrandom），不是伪随机；flags 只认  */
+/*     GRND_NONBLOCK/GRND_RANDOM/GRND_INSECURE，未知位 -EINVAL；           */
+/*   - uname：390 字节 x64 utsname，synth 但对 guest 环境准确（Linux/      */
+/*     x86_64/c6os-wasm）；                                                */
+/*   - uid/gid：c6os 没有用户/组模型，单进程身份固定 0（root）；getppid   */
+/*     固定 0（没有父进程），getpgrp 固定 self pid（唯一进程组）；         */
+/*   - sched_getaffinity：真的只有 1 个 CPU（bit0），pid 只认 0/self，      */
+/*     cpusetsize < 8 -EINVAL，mask 只写 cpumask 的 8 字节；               */
+/*   - prctl：只做 PR_SET/GET_NO_NEW_PRIVS 与 PR_SET/GET_DUMPABLE 两个有   */
+/*     真实单进程状态的选项；其余选项一律 -EINVAL（不静默成功）；           */
+/*   - clock_nanosleep：相对时间走已有 nanosleep；TIMER_ABSTIME 没有绝对    */
+/*     时钟换算，明确 -ENOSYS；                                            */
+/*   - madvise：只有纯提示型 advice（NORMAL/RANDOM/SEQUENTIAL/WILLNEED）可  */
+/*     以安全 no-op；DONTNEED/FREE 等需要真实丢页效果，明确 -ENOSYS，       */
+/*     未知 advice -EINVAL。                                               */
+/* sysinfo(99)/getrusage(98) 没有可信的宿主内存/CPU 统计，保持 -ENOSYS。   */
+/* ====================================================================== */
+
+#define LX64_GRND_NONBLOCK 0x0001u
+#define LX64_GRND_RANDOM   0x0002u
+#define LX64_GRND_INSECURE 0x0004u
+#define LX64_GRND_MASK     (LX64_GRND_NONBLOCK | LX64_GRND_RANDOM | \
+                            LX64_GRND_INSECURE)
+
+#define LX64_UTS_FIELD 65u
+#define LX64_UTS_SIZE  390u
+
+#define LX64_PR_SET_DUMPABLE      4
+#define LX64_PR_GET_DUMPABLE      3
+#define LX64_PR_SET_NO_NEW_PRIVS 38
+#define LX64_PR_GET_NO_NEW_PRIVS 39
+
+#define LX64_MADV_NORMAL     0
+#define LX64_MADV_RANDOM     1
+#define LX64_MADV_SEQUENTIAL 2
+#define LX64_MADV_WILLNEED   3
+#define LX64_PAGE_SIZE       4096u
+
+/* ESRCH 可能已由信号分发的单进程模型定义；这里用 #ifndef 保证本段也能
+ * 单独应用（sched_getaffinity 对不存在的 pid 必须回 -ESRCH）。 */
+#ifndef LX64_ESRCH
+#define LX64_ESRCH 3
+#endif
+
+/* prctl 的真实单进程状态；默认 dumpable=1（Linux 新建进程的默认值），
+ * no_new_privs=0。 */
+static u32 g_lx64_dumpable = 1u;
+static u32 g_lx64_no_new_privs = 0u;
+
+static void lx_zero(u32 ptr, u32 len) {
+    u8 *p = (u8 *)(void *)ptr;
+    u32 i = 0u;
+    while (i < len) {
+        p[i] = 0u;
+        i = i + 1u;
+    }
+}
+
+/* getrandom(318)：len 是 size_t；负值/超过 i32 的量按 -EINVAL（本内核的
+ * 线性内存也远小于 2 GiB）。len==0 不碰 buf（Linux 允许 NULL）。 */
+static i64 lx_getrandom(i64 a0, i64 a1, i64 a2) {
+    u32 buf = 0u;
+    u32 len = 0u;
+    u32 flags = (u32)a2;
+
+    if (a1 < 0ll || a1 > 0x7fffffffll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if ((flags & ~LX64_GRND_MASK) != 0u) {
+        return (i64)(-WASM_EINVAL);
+    }
+    len = (u32)a1;
+    if (len == 0u) {
+        return 0;
+    }
+    if (lx_ptr_arg(a0, &buf) == 0 || buf == 0u) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (lx_range_ok(buf, len) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    return (i64)c6_wasm_getrandom(buf, len, flags);
+}
+
+/* 把一个 NUL 结尾的字段写进 65 字节槽（最多 64 字符 + 结尾 NUL）。 */
+static void lx_uts_field(u32 base, u32 index, const char *s) {
+    u32 off = index * LX64_UTS_FIELD;
+    u32 i = 0u;
+    u8 *p = (u8 *)(void *)(base + off);
+
+    while (i < (LX64_UTS_FIELD - 1u) && s[i] != 0) {
+        p[i] = (u8)s[i];
+        i = i + 1u;
+    }
+    while (i < LX64_UTS_FIELD) {
+        p[i] = 0u;
+        i = i + 1u;
+    }
+}
+
+/* uname(63)：六个 65 字节字段，共 390 字节。sysname/machine 必须是 guest
+ * 真正执行的 ABI（Linux/x86_64）；release/version 标明这是 c6os wasm 环境，
+ * 不冒充某个具体内核版本。 */
+static i64 lx_uname(i64 a0) {
+    u32 ptr = 0u;
+
+    if (lx_ptr_arg(a0, &ptr) == 0 || ptr == 0u) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (lx_range_ok(ptr, LX64_UTS_SIZE) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    lx_zero(ptr, LX64_UTS_SIZE);
+    lx_uts_field(ptr, 0u, "Linux");
+    lx_uts_field(ptr, 1u, "c6os");
+    lx_uts_field(ptr, 2u, "c6os-wasm");
+    lx_uts_field(ptr, 3u, "#1 c6os wasm Linux ABI");
+    lx_uts_field(ptr, 4u, "x86_64");
+    lx_uts_field(ptr, 5u, "(none)");
+    return 0;
+}
+
+/* sched_getaffinity(204)：单 CPU（bit0）。pid=0 表示调用者；其他 pid 只有
+ * self 存在（-ESRCH）。Linux 的 cpumask_size 在 1 CPU 时是 8 字节，所以
+ * cpusetsize >= 8 必须有，返回写入的 8。 */
+static i64 lx_sched_getaffinity(i64 a0, i64 a1, i64 a2) {
+    i64 pid = (i64)(i32)a0;
+    u32 cpusetsize = 0u;
+    u32 mask = 0u;
+
+    if (pid < 0ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (pid != 0ll && pid != lx_self_pid()) {
+        return (i64)(-LX64_ESRCH);
+    }
+    if (a1 < 8ll || a1 > 0xffffffffll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    cpusetsize = (u32)a1;
+    if (lx_ptr_arg(a2, &mask) == 0 || mask == 0u) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (lx_range_ok(mask, cpusetsize) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    /* cpumask 只有 8 字节：bit0 = CPU0。cpusetsize 更大时其余字节按 Linux
+     * 的 min(cpusetsize, cpumask_size) 语义不动。 */
+    *((u64 *)(void *)mask) = 1ull;
+    return 8;
+}
+
+/* prctl(157)：只实现两个有真实单进程状态的选项，其余 -EINVAL。 */
+static i64 lx_prctl(i64 a0, i64 a1) {
+    i32 option = (i32)a0;
+
+    if (option == LX64_PR_SET_NO_NEW_PRIVS) {
+        /* Linux 只允许设成 1；任何"取消"或别的值都是 -EINVAL。 */
+        if (a1 != 1ll) {
+            return (i64)(-WASM_EINVAL);
+        }
+        g_lx64_no_new_privs = 1u;
+        return 0;
+    }
+    if (option == LX64_PR_GET_NO_NEW_PRIVS) {
+        return (i64)g_lx64_no_new_privs;
+    }
+    if (option == LX64_PR_SET_DUMPABLE) {
+        if (a1 != 0ll && a1 != 1ll) {
+            return (i64)(-WASM_EINVAL);
+        }
+        g_lx64_dumpable = (u32)a1;
+        return 0;
+    }
+    if (option == LX64_PR_GET_DUMPABLE) {
+        return (i64)g_lx64_dumpable;
+    }
+    /* PR_SET_PDEATHSIG / PR_SET_SECCOMP / PR_SET_NAME … 需要父进程、安全
+     * 模块或 task 名字等本内核没有的模型；明确 -EINVAL，不假装成功。 */
+    return (i64)(-WASM_EINVAL);
+}
+
+/* clock_nanosleep(230)：clockid 只认 REALTIME/MONOTONIC；flags 只认 0 或
+ * TIMER_ABSTIME。相对睡眠复用 legacy nanosleep 的虚拟时钟推进；绝对时间
+ * 需要与 clock_gettime 做真正的差值换算，本内核没有实现，明确 -ENOSYS。 */
+static i64 lx_clock_nanosleep(i64 a0, i64 a1, i64 a2, i64 a3) {
+    i32 clockid = (i32)a0;
+    u32 flags = (u32)a1;
+    u32 req = 0u;
+    u32 rem = 0u;
+
+    if (clockid != WASM_CLOCK_REALTIME && clockid != WASM_CLOCK_MONOTONIC) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if ((flags & ~1u) != 0u) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if ((flags & 1u) != 0u) {           /* TIMER_ABSTIME */
+        return (i64)(-WASM_ENOSYS);
+    }
+    if (lx_ptr_arg(a2, &req) == 0 || req == 0u) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (lx_range_ok(req, (u32)sizeof(WasmTimespec)) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (lx_ptr_arg(a3, &rem) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (rem != 0u &&
+        lx_range_ok(rem, (u32)sizeof(WasmTimespec)) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    return wasm_syscall(35, a2, a3, 0, 0, 0, 0);
+}
+
+/* 这些 advice 是合法 Linux 值但需要真实页效果（DONTNEED/FREE/REMOVE/
+ * HUGEPAGE/DONTDUMP/...）；本内核没有页表可操作，返回 -ENOSYS。 */
+static int lx_madvise_known(i32 advice) {
+    if (advice == 4 || advice == 8 || advice == 9) {
+        return 1;
+    }
+    if (advice >= 10 && advice <= 23) {
+        return 1;
+    }
+    if (advice == 100 || advice == 101) {
+        return 1;
+    }
+    return 0;
+}
+
+/* madvise(28)：只对纯提示值做校验后的 no-op。 */
+static i64 lx_madvise(i64 a0, i64 a1, i64 a2) {
+    u32 addr = 0u;
+    u32 len = 0u;
+    i32 advice = (i32)a2;
+
+    if (a1 < 0ll || a1 > 0xffffffffll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    len = (u32)a1;
+    if (advice < LX64_MADV_NORMAL || advice > LX64_MADV_WILLNEED) {
+        if (advice < 0 || lx_madvise_known(advice) == 0) {
+            return (i64)(-WASM_EINVAL);
+        }
+        return (i64)(-WASM_ENOSYS);
+    }
+    if (lx_ptr_arg(a0, &addr) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (len == 0u) {
+        return 0;
+    }
+    if (addr == 0u) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if ((addr & (LX64_PAGE_SIZE - 1u)) != 0u) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (lx_range_ok(addr, len) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    return 0;
+}
+
 /* 白名单：可以原样交给 legacy 分发层的 x86_64 号。这些号在 legacy 表里
  * 号值与 x64 相同，参数顺序和返回约定也与规范一致（read/write/close/
  * fstat/poll/lseek/ioctl/dup/dup2/nanosleep/getpid/fcntl/gettimeofday/
@@ -1136,6 +1412,36 @@ i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     }
     if (sysnr == 217u) {
         return lx_getdents64(a0, a1, a2);
+    }
+
+    /* 廉价非进程号：见文件上半部的注释块。 */
+    if (sysnr == 318u) {                /* getrandom */
+        return lx_getrandom(a0, a1, a2);
+    }
+    if (sysnr == 63u) {                 /* uname */
+        return lx_uname(a0);
+    }
+    /* 单进程身份：c6os 没有 uid/gid 模型，所有身份都是 0（root）。 */
+    if (sysnr == 102u || sysnr == 107u || sysnr == 104u || sysnr == 108u) {
+        return 0;
+    }
+    if (sysnr == 110u) {                /* getppid：没有父进程 */
+        return 0;
+    }
+    if (sysnr == 111u) {                /* getpgrp：唯一进程组就是 self */
+        return lx_self_pid();
+    }
+    if (sysnr == 204u) {                /* sched_getaffinity */
+        return lx_sched_getaffinity(a0, a1, a2);
+    }
+    if (sysnr == 157u) {                /* prctl */
+        return lx_prctl(a0, a1);
+    }
+    if (sysnr == 230u) {                /* clock_nanosleep */
+        return lx_clock_nanosleep(a0, a1, a2, a3);
+    }
+    if (sysnr == 28u) {                 /* madvise */
+        return lx_madvise(a0, a1, a2);
     }
 
     /* 白名单：参数与返回原样交给 legacy 分发层（7 个 i64 原样转发，a5 不再

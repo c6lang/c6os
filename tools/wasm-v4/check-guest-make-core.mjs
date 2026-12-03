@@ -537,6 +537,28 @@ function hostOracle(bytes) {
 		c6_wasm_fs_stat: () => -38,
 		c6_wasm_fs_access: () => -38,
 		c6_wasm_fs_getdents64: () => -38,
+
+/* UNIT-TEST-ONLY deterministic xorshift32 stub: fills the requested
+		 * range so callers see real-shaped entropy.  Production hosts use
+		 * crypto.randomFillSync / crypto.getRandomValues. */
+		c6_wasm_getrandom: (() => {
+			let randState = 0x12345678;
+			return (buf, len) => {
+				const p = buf >>> 0;
+				const n = len >>> 0;
+				const m = mem();
+				if (p > m.length || n > m.length - p) return -14;
+				for (let i = 0; i < n; i++) {
+					randState ^= randState << 13;
+					randState >>>= 0;
+					randState ^= randState >>> 17;
+					randState ^= randState << 5;
+					randState >>>= 0;
+					m[p + i] = randState & 0xff;
+				}
+				return n;
+			};
+		})(),
 		c6_wasm_module_load: () => -38,
 		c6_wasm_module_start: () => -38,
 		c6_wasm_module_step: () => -38,

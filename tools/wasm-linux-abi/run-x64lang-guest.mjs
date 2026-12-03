@@ -55,6 +55,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { makeImports } from '../wasm-host/imports.mjs';
@@ -496,6 +497,18 @@ async function main() {
 			fsCall(439, dirfd, pathPtr, mode, flags),
 		c6_wasm_fs_getdents64: (fd, bufPtr, count) =>
 			fsCall(217, fd, bufPtr, count),
+
+		/* getrandom(318) host channel: REAL entropy from Node's CSPRNG, never
+		 * a deterministic fake.  The canonical kernel validates buf/len/flags
+		 * against its own linear memory before calling here. */
+		c6_wasm_getrandom: (buf, len, flags) => {
+			const mem = kernelMem();
+			const p = buf >>> 0;
+			const n = len >>> 0;
+			if (p > mem.length || n > mem.length - p) return -E.EFAULT;
+			crypto.randomFillSync(mem, p, n);
+			return n;
+		},
 
 		/* Socket host imports: gate off -> deterministic -ENOSYS (old
 		 * behavior); gate on -> the shared makeImports instance below.
@@ -994,6 +1007,89 @@ async function main() {
 		return BigInt(ret);
 	}
 
+	/* getrandom(318)：guest buf -> 内核 scratch -> c6_wasm_getrandom（真实
+	 * 熵）-> 拷回 guest。一次最多拷 SCRATCH_CAP，Linux 允许短读。 */
+	function sysGetrandom(bufRaw, lenRaw, flagsRaw) {
+		const len = lenOf(lenRaw);
+		if (len === null) return BigInt(-E.EINVAL);
+		if (len === 0) {
+			return BigInt(kernelCall(318, 0, 0, flagsRaw));
+		}
+		const buf = ptrOf(bufRaw);
+		if (buf === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(buf, len)) return BigInt(-E.EFAULT);
+		const chunk = Math.min(len, SCRATCH_CAP);
+		const ret = kernelCall(318, SCRATCH, chunk, flagsRaw);
+		if (ret > 0) {
+			guestMem().set(kernelMem().subarray(SCRATCH, SCRATCH + ret), buf);
+		}
+		return BigInt(ret);
+	}
+
+	/* uname(63)：390 字节固定长度出参。 */
+	function sysUname(utsRaw) {
+		const uts = ptrOf(utsRaw);
+		if (uts === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(uts, 390)) return BigInt(-E.EFAULT);
+		kernelMem().fill(0, SCRATCH, SCRATCH + 390);
+		const ret = kernelCall(63, SCRATCH);
+		if (ret === 0) {
+			guestMem().set(kernelMem().subarray(SCRATCH, SCRATCH + 390), uts);
+		}
+		return BigInt(ret);
+	}
+
+	/* sched_getaffinity(204)：cpumask 写进 guest。内核只写 8 字节，所以
+	 * 拷贝也只需要 8；cpusetsize 只做范围校验。 */
+	function sysSchedGetaffinity(pidRaw, cpusetsizeRaw, maskRaw) {
+		const cpusetsize = lenOf(cpusetsizeRaw);
+		if (cpusetsize === null) return BigInt(-E.EINVAL);
+		const mask = ptrOf(maskRaw);
+		if (mask === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(mask, cpusetsize)) return BigInt(-E.EFAULT);
+		const clear = Math.min(cpusetsize, SCRATCH_CAP);
+		if (clear > 0) kernelMem().fill(0, SCRATCH, SCRATCH + clear);
+		const ret = kernelCall(204, pidRaw, cpusetsizeRaw, SCRATCH);
+		if (ret > 0) {
+			const n = Math.min(ret, cpusetsize);
+			guestMem().set(kernelMem().subarray(SCRATCH, SCRATCH + n), mask);
+		}
+		return BigInt(ret);
+	}
+
+	/* clock_nanosleep(230)：req/rem 都是 16 字节 timespec。 */
+	function sysClockNanosleep(clockidRaw, flagsRaw, reqRaw, remRaw) {
+		const req = ptrOf(reqRaw);
+		if (req === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(req, 16)) return BigInt(-E.EFAULT);
+		let rem = 0;
+		if (BigInt.asUintN(64, remRaw) !== 0n) {
+			const p = ptrOf(remRaw);
+			if (p === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(p, 16)) return BigInt(-E.EFAULT);
+			rem = p;
+		}
+		kernelMem().set(guestMem().subarray(req, req + 16), SCRATCH);
+		kernelMem().fill(0, SCRATCH_TZ, SCRATCH_TZ + 16);
+		const ret = kernelCall(230, clockidRaw, flagsRaw, SCRATCH, rem ? SCRATCH_TZ : 0);
+		if (ret === 0 && rem) {
+			guestMem().set(kernelMem().subarray(SCRATCH_TZ, SCRATCH_TZ + 16), rem);
+		}
+		return BigInt(ret);
+	}
+
+	/* madvise(28)：guest 地址空间的范围校验在桥里做；提示型 advice 是
+	 * 无副作用 no-op，内核只需要一段合法的内核 scratch 偏移。 */
+	function sysMadvise(addrRaw, lenRaw, adviceRaw) {
+		const len = lenOf(lenRaw);
+		if (len === null) return BigInt(-E.EINVAL);
+		const addr = ptrOf(addrRaw);
+		if (addr === null) return BigInt(-E.EFAULT);
+		if (len > 0 && !guestRangeOk(addr, len)) return BigInt(-E.EFAULT);
+		const chunk = Math.min(len, SCRATCH_CAP);
+		return BigInt(kernelCall(28, SCRATCH, chunk, adviceRaw));
+	}
+
 	function sysIoctl(fd, reqRaw, argRaw) {
 		const req = Number(BigInt.asUintN(32, reqRaw));
 		const TCGETS = 0x5401;
@@ -1353,6 +1449,16 @@ async function main() {
 				return sysFaccessat2(a[0], a[1], a[2], a[3]);
 			case 35: // nanosleep
 				return sysNanosleep(a[0], a[1]);
+			case 230: // clock_nanosleep（相对时间；TIMER_ABSTIME 由内核 -ENOSYS）
+				return sysClockNanosleep(a[0], a[1], a[2], a[3]);
+			case 318: // getrandom（真实宿主熵）
+				return sysGetrandom(a[0], a[1], a[2]);
+			case 63: // uname
+				return sysUname(a[0]);
+			case 204: // sched_getaffinity
+				return sysSchedGetaffinity(a[0], a[1], a[2]);
+			case 28: // madvise（提示型 no-op）
+				return sysMadvise(a[0], a[1], a[2]);
 			case 16: // ioctl
 				return sysIoctl(a[0], a[1], a[2]);
 			case 7: // poll

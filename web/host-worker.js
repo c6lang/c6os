@@ -1891,6 +1891,20 @@ function makeKernelImports() {
     c6_wasm_fs_access: (...a) => (isRealMode() ? fsAccess(...a) : -38),
     c6_wasm_fs_getdents64: (...a) => (isRealMode() ? fsGetdents64(...a) : -38),
 
+    /* getrandom(318): REAL WebCrypto entropy (never a deterministic fake).
+     * getRandomValues() fills at most 65536 bytes, so fill in chunks. */
+    c6_wasm_getrandom: (buf, len, flags) => {
+      const mem = kernelMem();
+      const p = buf >>> 0;
+      const n = len >>> 0;
+      if (p > mem.length || n > mem.length - p) return E.EFAULT;
+      for (let off = 0; off < n; off += 65536) {
+        const end = Math.min(n, off + 65536);
+        globalThis.crypto.getRandomValues(mem.subarray(p + off, p + end));
+      }
+      return n;
+    },
+
     c6_wasm_module_load: (namePtr, nameLen, bytesPtr, bytesLen) => {
       let name = '';
       try {

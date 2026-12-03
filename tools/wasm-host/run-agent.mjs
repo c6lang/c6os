@@ -562,6 +562,18 @@ function ensureAgentWasm() {
     c6_wasm_fs_access: () => -38,
     c6_wasm_fs_getdents64: () => -38,
 
+    /* getrandom(318) host channel: REAL Node CSPRNG entropy (never a
+     * deterministic fake).  buf/len are kernel linear-memory offsets already
+     * validated by the canonical entry. */
+    c6_wasm_getrandom: (buf, len, flags) => {
+      const mem = cmem();
+      const p = buf >>> 0;
+      const n = len >>> 0;
+      if (p > mem.length || n > mem.length - p) return -14;
+      crypto.randomFillSync(mem, p, n);
+      return n;
+    },
+
     // ---- dynamic module lifecycle (c6os holds only a u32 host id) ----
     c6_wasm_module_load: (namePtr, nameLen, bytesPtr, bytesLen) => {
       const name = Buffer.from(cmem().subarray(namePtr, namePtr + nameLen)).toString('utf8');
