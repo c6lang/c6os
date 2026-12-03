@@ -102,3 +102,28 @@ program. The real implementation is a **software page-permission table**:
 - Browser memory: c6os 2 MiB + Alpine guest + agent 7.7 MB static + x64lang
   runtime; test the actual footprint.
 - Do not use the wasm32 host-fork adapter as evidence for x64lang multiprocess.
+## mprotect vs process isolation
+
+`mprotect` is **not** process isolation, even when implemented in software:
+
+- In Linux, mprotect changes permissions inside one process's address space.
+  Isolation comes from separate page tables/address spaces (CR3/MMU), privilege
+  levels and a kernel boundary. mprotect alone does not create another process.
+- A software page-permission table in x64lang can make a guest access trap
+  (PROT_NONE/read-only write), which is real intra-address-space protection. It
+  does not by itself give a second process an independent address space, fd
+  table, signal table or scheduler context.
+- If all guests share one wasm linear memory and one runtime, a buggy or
+  malicious guest can still reach anything the shared runtime does not check.
+  Software protection is only as strong as every load/store/syscall path using
+  the check, and the guest must not be able to rewrite the permission table.
+- Process isolation requires per-process address-space objects (windows/maps),
+  a context switch that swaps them, separate fd/signal/termios state, and a
+  software user/kernel gate (there is no hardware privilege level on S3). For
+  fork, it also needs memory snapshot/COW.
+- On a no-MMU MCU there is no hardware fault on a bad pointer; the isolation is
+  cooperative/software and cannot be marketed as hardware-equivalent security.
+
+So X2b (software mprotect) is a **building block** for memory protection and
+fork/COW, not a substitute for X2 (process contexts). Do not claim process
+isolation from mprotect alone.
