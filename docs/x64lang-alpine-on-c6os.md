@@ -127,3 +127,33 @@ program. The real implementation is a **software page-permission table**:
 So X2b (software mprotect) is a **building block** for memory protection and
 fork/COW, not a substitute for X2 (process contexts). Do not claim process
 isolation from mprotect alone.
+
+## Is a real page table/MMU scheduled?
+
+No real page table/MMU is scheduled, because x64lang's primary target is wasm32
+linear memory. WebAssembly memory has no page table, no per-page hardware
+protection and no page-fault exception; a guest load/store cannot trap through
+an OS page walker. The native x86-64 differential can use the host MMU, but that
+is the host OS, not an x64lang MMU, and it does not apply to the browser/S3
+targets.
+
+What is scheduled instead:
+
+- **X2b software page protection**: a per-page permission table over the
+  software windows; mprotect updates it; every lifted access path checks it and
+  traps on a violation. This is real protection semantics but a **software**
+  check, not a page table/TLB.
+- **X2 process contexts**: separate guest contexts, fd/signal/termios state and
+  snapshot/COW for fork.
+- **X2c candidate (not started) per-process address spaces**: give each process
+  its own wasm instance/linear memory (or a window set), so process memory is
+  separated by construction; context switch swaps instances. This provides
+  isolation without page tables. It costs memory and makes fd/console sharing
+  explicit.
+- A hardware page table/MMU would only be meaningful on a target that has one
+  (e.g. native x86-64/ARM with an OS), and x64lang does not currently build such
+  a kernel/user split.
+
+So: "no page table/MMU" is correct; it is not being hand-waved as implemented.
+The plan is software page permissions + process contexts + optional separate
+address spaces, and the limits must be stated in any performance/security claim.
