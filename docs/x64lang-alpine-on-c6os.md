@@ -232,3 +232,40 @@ What is **not** fully decoupled:
 So the page-table/COW/policy layer is portable, but "MMU access" still requires
 a small backend contract. The X2c POC is the portable core; integration must
 define the helper ABI and prove that no raw guest pointer escapes the MMU path.
+
+## If the target has a hardware MMU
+
+On a target with a real MMU (native x86-64, ARM64, RISC-V with MMU), the fast
+path is to let the hardware translate guest pages instead of calling a software
+MMU helper for every access:
+
+- reserve the guest window VAs in a dedicated host process/address space with
+  fixed `mmap`/`MAP_FIXED_NOREPLACE` (image, stack, heap, mmap windows);
+- populate host page tables for the guest mappings; set PROT_READ/WRITE/EXEC
+  and NX; use huge pages where possible;
+- handle hardware page faults (SIGSEGV/userfaultfd or a kernel fault handler) to
+  implement demand paging, PROT_NONE, and COW;
+- fork/COW: mark shared pages read-only, copy on the first write;
+- context switch: switch the host page table (address space) per process;
+- process isolation: one host process/address space per guest process, or an
+  explicit kernel/user boundary; mprotect alone is still not process isolation.
+
+Important limitations:
+
+- x64lang emits **translated host code**, not guest x86 code. Guest `PROT_EXEC`
+  and self-modifying-code semantics cannot be enforced by the host MMU on the
+  translated code pages; SMC detection/invalidation is still needed.
+- The guest's fixed 64-bit VA layout may collide with the host runtime; a
+  dedicated address space and fixed mappings are required.
+- The current x64lang IR includes software bounds checks/`x64_addr`; a hardware
+  MMU mode must remove or short-circuit them, or they will defeat the speedup.
+- The native x86-64 target can use the host MMU, but on an x86 host one could
+  simply run native x86 code; x64lang's value is wasm/ARM/RISC-V targets. Those
+  hosts need a hardware-MMU runtime port and a fault/COW policy.
+- Browser wasm and ESP32-S3 have no hardware MMU; they must use the software
+  MMU (and pay the check/TLB cost).
+
+So: with a hardware MMU, use real page tables and faults, keep the same portable
+address-space policy (map/protect/COW), and only let the backend's access
+lowering omit the software check when the hardware guarantees the mapping. That
+is a separate backend mode, not automatic.
