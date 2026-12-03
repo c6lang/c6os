@@ -2969,6 +2969,24 @@ volatile u32 g_s3_put_bad     = 0u;
 volatile u32 g_s3_magbad      = 0u;
 volatile u32 g_s3_ry          = 0u;
 volatile u32 g_s3_ryok        = 0u;
+/* §4490 ★★★★★ **qget=1 / lmac=0 / pp=0 定案（完整取证与根治见
+ * s3_recv_retry() 顶部的长注释）。**
+ *
+ * ① RTC 快照（0x50000EE0..）读出 §4489 缺的两个量，**都正常**：
+ *      c[3]=q=0x3fcc7fe4(==pbc)  c[5]=item=0x3fcc2a70(合法 DRAM)
+ *      c[4]=count@首次recv=0     c[7]=r=-1（空队列，合理）
+ *      c[8]=g_recv_q_v=0x3fcc7fe8(==pbc+4，正是 OsQueue*)
+ *    ⇒ P1-A（投递/接收不是同一队列对象）与 P1-B（item 无落点）**都被否掉**。
+ *
+ * ② 循环内只读探针抓到硬件现场（capQ4）：
+ *      TRAP cause=1d pc=4201425f vaddr=0 a0=820142e4 a2=0 a3=0
+ *    a0 本应 0x420142e4、a2(kq) 本应 0x3fcc7fe8、a4(RTC 基址) 本应 0x50000e24
+ *    ⇒ **第一次阻塞（task_delay）返回后本帧保活寄存器全被打坏**（窗口
+ *      spill/underflow 在 ppTask 这条深调用链上丢帧）。
+ *    之后每轮 `try_get(0,0)` 命中空指针闸门返回 -1，不 trap 也不成功
+ *    ⇒ 队列 8 条永不排空、qget 冻在 1、pp 侧 TX-done 永不派发。
+ *
+ * ③ 根治：`s3_recv_retry()` 循环里不保留任何跨阻塞点存活的值（只此一处）。 */
 volatile u32 g_s3_late_n      = 0u;         /* §2554: 来自 AP 的 AUTH 帧数 */
 volatile u32 g_s3_rxst[6];  /* §2698 */
 volatile u32 g_s3_xtal[4];  /* §2704 */
@@ -3226,18 +3244,66 @@ void s3_pp_task_entry(void *arg)
  *   · delay 是早就被真板验证过的阻塞桥（深度也够），用它把 CPU 让出去。
  * 循环**不设上限**：ppTask 一旦退出整个协议栈就停摆，宁可让它带着
  * delay 空转（其它任务照常跑），也不能让它返回失败。 */
+/* §4490 见 s3_recv_retry() 顶部的长注释：实参只从 RTC 取，且必须在一个
+ * **全新的 call8 帧**里取（不能在本帧跨阻塞点保活）。 */
+__attribute__((section(".flash.text"), noinline))
+static int s3_recv_retry_once(void)
+{
+    extern int s3_w2c_queue_try_get(void *q, void *out);
+    extern volatile u32 g_s3_ry, g_s3_ryok;
+    int r;
+    /* 连计数器也不能留在外层帧里：外层帧跨 delay 保活的值会被打坏，
+     * 一坏就是"拿坏地址去 l32i/s32i"⇒ TRAP。这里每轮都是全新帧，
+     * 所有地址在本帧 entry 之后才物化。 */
+    g_s3_ry = g_s3_ry + 1u;
+    r = s3_w2c_queue_try_get((void *)*(volatile u32 *)0x50000E50u,
+                             (void *)*(volatile u32 *)0x50000E54u);
+    if (r == 0) {
+        g_s3_ryok = g_s3_ryok + 1u;
+    }
+    return r;
+}
 __attribute__((section(".flash.text")))
 int s3_recv_retry(void *kq, void *item, u32 ticks)
 {
-    extern int s3_w2c_queue_try_get(void *q, void *out);
     extern int s3_w2c_task_delay(u32 ticks);
-    int r;
     (void)ticks;
+    /* §4490 ★★★★★ **qget=1 / lmac=0 / pp=0 的根因（已定案）与根治。**
+     *
+     * 取证链：RTC 快照证明首次调用时实参是对的
+     *   q=0x3fcc7fe4(==pbc) item=0x3fcc2a70 g_recv_q_v=0x3fcc7fe8(==pbc+4)
+     * ⇒ 不是队列对象不同（P1-A 否），也不是 item 无效（P1-B 否）。
+     * 随后在循环里加只读探针，直接抓到硬件现场（capQ4）：
+     *   TRAP cause=1d(StoreProhibited) pc=4201425f vaddr=0
+     *        a0=820142e4  a2=00000000  a3=00000000
+     * 其中 a0 本应是 0x420142e4（`call8 s3_w2c_task_delay` 的返回地址），
+     * a2=kq 本应是 0x3fcc7fe8，a4=RTC 基址本应是 0x50000e24 ——
+     * **第一次阻塞（task_delay）返回后，本帧"保活"寄存器全部被打坏**
+     * （a0 被置了 bit31，其余清 0）。这是窗口 spill/underflow 在
+     * ppTask 这条深调用链上丢帧的经典表现（a1 与 call8 的返回地址是好的，
+     * 所以循环本身还能转，只有跨调用保活的那些值没了）。
+     *
+     * 于是之后每一轮都是 `try_get(0, 0)`：命中内核空指针闸门直接返回 -1，
+     * **不 trap、也不成功**，于是
+     *   · 队列 8 条永远不动（pcn=8、[th] c=8 不降）
+     *   · qget 冻在 1、[tq] sw2 每轮只 +1
+     *   · pp 侧 TX-done 永远不派发 ⇒ [td] lmac=0 pp=0、[lt] f 平
+     *
+     * 根治（不动调度器、不动内核、只改这一处）：**循环里不保留任何跨阻塞点
+     * 存活的值**。实参进循环前一次性存进 RTC（此时寄存器还是好的），
+     * 之后每轮通过一次**全新的 call8** 进 `s3_recv_retry_once()` 里取 ——
+     * 那里的两条 load 在 entry 之后立即执行，与阻塞点之间隔着一整层调用，
+     * 编译器再怎么 hoist 也 hoist 不到 delay 那一侧去（上一版把地址常量
+     * hoist 到循环外，正好被丢帧打坏，所以必须用调用隔开）。
+     * RTC 槽 0x50000E50/E54 全仓无人使用（0xE00..0xE5F 里只有 E00..E1C
+     * 是 s3_wrap_bump）。 */
+    {
+        volatile u32 *p_ = (volatile u32 *)0x50000E20u;
+        p_[12] = (u32)kq;       /* 0x50000E50 */
+        p_[13] = (u32)item;     /* 0x50000E54 */
+    }
     for (;;) {
-        { extern volatile u32 g_s3_ry; g_s3_ry = g_s3_ry + 1u; }
-        r = s3_w2c_queue_try_get(kq, item);
-        if (r == 0) {
-            { extern volatile u32 g_s3_ryok; g_s3_ryok = g_s3_ryok + 1u; }
+        if (s3_recv_retry_once() == 0) {
             return 0;
         }
         s3_w2c_task_delay(1);
@@ -13166,7 +13232,7 @@ static const char s3_tef[] =
  * `pcn` = kernel `OsQueue.count`（pbc+24，**不是** +20，+20 是 tail）。 */
 __attribute__((section(".flash.rodata"), used))
 static const char s3_tff[] =
-    "[tf] rwq=%x swq=%x pbc=%x pcn=%u s23=%u s16=%u ry=%u ok=%u po=%u pb=%u mb=%u\n";
+    "[tf] rq=%x ri=%x rwq=%x swq=%x pbc=%x pcn=%u s23=%u s16=%u ry=%u ok=%u po=%u pb=%u mb=%u\n";
 /* §4491 ★★★★★ **主任务侧对同一个队列的实时九字段读。**
  *
  * `WQ` 的第一个字段是 `self`（见 WQ 的定义），所以内核 `OsQueue` 从
@@ -13677,7 +13743,8 @@ void s3_conn_once(void)
                 u32 pbc_ = *(volatile u32 *)0x3fcef904u;
                 u32 pcn_ = (pbc_ >= 0x3F000000u && pbc_ < 0x40000000u)
                            ? *(volatile u32 *)(void *)(pbc_ + 24u) : 0xFFFFFFFFu;
-                s3_ets_printf(s3_tff, (u32)g_s3_recv_wq, (u32)g_s3_send_wq,
+                s3_ets_printf(s3_tff, (u32)g_recv_q_v, (u32)g_recv_item_v,
+                              (u32)g_s3_recv_wq, (u32)g_s3_send_wq,
                               pbc_, pcn_,
                               (u32)pp_sig_cnt[23], (u32)pp_sig_cnt[16],
                               (u32)g_s3_ry, (u32)g_s3_ryok, (u32)g_s3_put_ok,
