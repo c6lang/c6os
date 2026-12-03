@@ -343,9 +343,14 @@ export function makeImports(options = {}) {
       }
       case SYS.SENDTO: {
         const e = entry(n(a[0]), 'socket');
+        const data = bytes(a[1], u32(a[2]));
+        // Linux sendto(fd, buf, len, flags, NULL, 0) is send() on a connected
+        // socket.  c6os canonical 44 (sendto) forwards to legacy 46 and passes
+        // addr=0/addrlen=0 for the common connected case, so accept it here.
+        if (!ptr(a[4]) || !u32(a[5])) return rpc(CMD.SEND, [e.fd], data).ret;
         const sa = parseSockaddr(view(), memoryBuffer(), ptr(a[4]), u32(a[5]));
         const head = Buffer.alloc(4); head.writeUInt32BE(sa.port, 0);
-        const req = Buffer.concat([head, Buffer.from(sa.host + '\0', 'utf8'), bytes(a[1], u32(a[2]))]);
+        const req = Buffer.concat([head, Buffer.from(sa.host + '\0', 'utf8'), data]);
         return rpc(CMD.SENDTO, [e.fd], req).ret;
       }
       case SYS.RECVFROM: {

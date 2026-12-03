@@ -42,6 +42,9 @@
  *   WASM_LINUX_ABI_C6OS       覆盖内核 wasm（默认 build/wasm-core/c6os.wasm）
  *   WASM_LINUX_ABI_BUILD_DIR  覆盖产物目录（默认 build/wasm-linux-abi）
  *   WASM_LINUX_ABI_CLANG      覆盖 clang（默认 PATH 里的 clang）
+ *   C6_WASM_NET=1             用 makeImports/net-worker 提供真实 Node TCP
+ *                             socket host imports（默认全部 -ENOSYS）
+ *   C6_WASM_NET_TRACE=1       gate 开启时打印 net-worker 的调试轨迹
  *
  * 干净构建必须用支持 wasm32 target 的 c6（默认 c6c 0.6.7 没有）：
  *   make build/wasm-core/c6os.wasm WASM_C6=/home/winger/.c6os/bin/c6.bak
@@ -54,6 +57,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { makeImports } from '../wasm-host/imports.mjs';
 
 const TOOLS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TOOLS_DIR, '../..');
@@ -85,6 +89,15 @@ const SCRATCH = 0x180000;
 const SCRATCH_CAP = KERNEL_MEM_LIMIT - SCRATCH; // 512 KiB
 const SCRATCH_TZ = SCRATCH + 16;
 const SCRATCH_REM = SCRATCH + 32;
+/* Socket bridge scratch: buffers use the low part of the scratch block, the
+ * descriptor/result metadata lives in its last 4 KiB so a 508 KiB payload
+ * cannot overwrite it. */
+const SCRATCH_SOCKET_META = SCRATCH + SCRATCH_CAP - 0x1000;
+const SCRATCH_SOCKET_ADDR = SCRATCH_SOCKET_META;
+const SCRATCH_SOCKET_ADDRLEN = SCRATCH_SOCKET_META + 1024;
+const SCRATCH_SOCKET_OPTVAL = SCRATCH_SOCKET_META + 2048;
+const SCRATCH_SOCKET_OPTLEN = SCRATCH_SOCKET_META + 3072;
+const SCRATCH_SOCKET_BUF_CAP = SCRATCH_CAP - 0x1000;
 
 const E = Object.freeze({
 	EBADF: 9,
@@ -270,10 +283,34 @@ async function main() {
 		guestRunning: false, // 只追踪 _start() 之后 guest 自己发起的调用
 		guestCalls: 0,
 		syscallTrace: [],
+		netCalls: 0,
+		netErrors: [],
 	};
 	ACTIVE_STATE = state;
 
 	let nowNanos = 1700000000n * 1000000000n; // 2023-11-14T22:13:20Z
+
+	/* ---- 可选的真实 Node TCP 宿主（C6_WASM_NET=1） ----
+	 * 默认（未设置）保持旧行为：c6_wasm_socket_* 全部 -ENOSYS，现有 gate 的
+	 * 确定性不受影响。开启后这些 import 变成对同一个 makeImports 实例的
+	 * uya_wasm_syscall 调用，实例绑定 c6os 自己导出的线性内存（指针就是
+	 * 内核 offset，无需额外拷贝）。 */
+	const NET_GATE = process.env.C6_WASM_NET === '1';
+	let netHost = null;
+
+	function netCall(nr, ...args) {
+		if (netHost === null) return -E.ENOSYS;
+		state.netCalls += 1;
+		try {
+			const ret = netHost.syscall(BigInt(nr), ...args.map((v) => BigInt(v)));
+			return Number(BigInt.asIntN(32, ret));
+		} catch (err) {
+			state.netErrors.push(
+				`${nameOf(nr)}: ${(err && err.stack) || err}`
+			);
+			return -E.EIO;
+		}
+	}
 
 	function kernelMem() {
 		return new Uint8Array(state.kernel.exports.memory.buffer);
@@ -371,14 +408,23 @@ async function main() {
 		c6_wasm_fs_fstat: () => -E.ENOSYS,
 		c6_wasm_fs_lseek: () => BigInt(-E.ENOSYS), // i64 返回必须是 BigInt
 
-		c6_wasm_socket_open: () => -E.ENOSYS,
-		c6_wasm_socket_connect: () => -E.ENOSYS,
-		c6_wasm_socket_send: () => -E.ENOSYS,
-		c6_wasm_socket_recv: () => -E.ENOSYS,
-		c6_wasm_socket_sendto: () => -E.ENOSYS,
-		c6_wasm_socket_recvfrom: () => -E.ENOSYS,
-		c6_wasm_socket_close: () => -E.ENOSYS,
-		c6_wasm_getsockopt: () => -E.ENOSYS,
+		/* Socket host imports: gate off -> deterministic -ENOSYS (old
+		 * behavior); gate on -> the shared makeImports instance below.
+		 * The getSockOpt padding (0 before lenp) matches the legacy
+		 * wasm_syscall 55 layout: (fd, level, optname, val, 0, lenp). */
+		c6_wasm_socket_open: (d, t, p) => netCall(41, d, t, p),
+		c6_wasm_socket_connect: (fd, addr, len) => netCall(42, fd, addr, len),
+		c6_wasm_socket_send: (fd, buf, len, flags) =>
+			netCall(44, fd, buf, len, flags),
+		c6_wasm_socket_recv: (fd, buf, len, flags) =>
+			netCall(45, fd, buf, len, flags),
+		c6_wasm_socket_sendto: (fd, buf, len, flags, addr, addrlen) =>
+			netCall(46, fd, buf, len, flags, addr, addrlen),
+		c6_wasm_socket_recvfrom: (fd, buf, len, flags, addr, addrlenp) =>
+			netCall(47, fd, buf, len, flags, addr, addrlenp),
+		c6_wasm_socket_close: (fd) => netCall(3, fd),
+		c6_wasm_getsockopt: (fd, level, optname, optval, optlen) =>
+			netCall(55, fd, level, optname, optval, 0, optlen),
 
 		__c6_th_join_all: () => {},
 	};
@@ -413,6 +459,21 @@ async function main() {
 		`kernel_init=ok memory=${kernelMemory.buffer.byteLength} ` +
 			`imports=${kernelImports.length}`
 	);
+
+	/* ONE makeImports instance, bound to the same linear memory the c6os
+	 * kernel sees.  Created only after the kernel instance exists, because
+	 * c6os exports the WebAssembly.Memory the net worker's Buffer views use. */
+	if (NET_GATE) {
+		netHost = makeImports({
+			memory: kernelMemory,
+			trace: process.env.C6_WASM_NET_TRACE === '1',
+		});
+		console.log(
+			`net_gate=on adapter=makeImports memory=${kernelMemory.buffer.byteLength}`
+		);
+	} else {
+		console.log('net_gate=off socket=ENOSYS');
+	}
 
 	/* ---- 跨内存桥：guest 偏移 <-> 内核 scratch ---- */
 
@@ -672,6 +733,156 @@ async function main() {
 		return BigInt(ret);
 	}
 
+	/* ---- canonical socket 客户端子集的跨内存桥 --------------------------
+	 * guest 指针在 guest 线性内存里；c6os 只认内核线性内存。sockaddr 和
+	 * payload 必须拷到 scratch，出参再拷回 guest。socket host import 本身由
+	 * c6env 的 netCall 适配器接住（绑定同一块内核内存），不在这一层。 */
+	function guestU32(ptr) {
+		return new DataView(guestMem().buffer, ptr, 4).getUint32(0, true);
+	}
+
+	function setGuestU32(ptr, value) {
+		new DataView(guestMem().buffer, ptr, 4).setUint32(0, value >>> 0, true);
+	}
+
+	function sysSocket(domainRaw, typeRaw, protocolRaw) {
+		return BigInt(kernelCall(41, domainRaw, typeRaw, protocolRaw));
+	}
+
+	function sysSocketConnect(fd, addrRaw, addrlenRaw) {
+		const addr = ptrOf(addrRaw);
+		if (addr === null) return BigInt(-E.EFAULT);
+		const addrlen = lenOf(addrlenRaw);
+		if (addrlen === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(addr, addrlen)) return BigInt(-E.EFAULT);
+		if (addrlen > 1024) return BigInt(-E.EINVAL);
+		if (addrlen > 0) {
+			kernelMem().set(guestMem().subarray(addr, addr + addrlen), SCRATCH_SOCKET_ADDR);
+		}
+		return BigInt(kernelCall(42, fd, SCRATCH_SOCKET_ADDR, addrlen));
+	}
+
+	function sysSocketSendTo(fd, bufRaw, lenRaw, flagsRaw, addrRaw, addrlenRaw) {
+		const buf = ptrOf(bufRaw);
+		if (buf === null) return BigInt(-E.EFAULT);
+		const count = lenOf(lenRaw);
+		if (count === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(buf, count)) return BigInt(-E.EFAULT);
+		const chunk = Math.min(count, SCRATCH_SOCKET_BUF_CAP);
+		if (chunk > 0) {
+			kernelMem().set(guestMem().subarray(buf, buf + chunk), SCRATCH);
+		}
+
+		const addrlen = lenOf(addrlenRaw);
+		if (addrlen === null) return BigInt(-E.EFAULT);
+		let addrK = 0;
+		if (BigInt.asUintN(64, addrlenRaw) !== 0n) {
+			const addr = ptrOf(addrRaw);
+			if (addr === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(addr, addrlen)) return BigInt(-E.EFAULT);
+			if (addrlen > 1024) return BigInt(-E.EINVAL);
+			if (addrlen > 0) {
+				kernelMem().set(
+					guestMem().subarray(addr, addr + addrlen),
+					SCRATCH_SOCKET_ADDR
+				);
+			}
+			addrK = SCRATCH_SOCKET_ADDR;
+		}
+		return BigInt(
+			kernelCall(44, fd, SCRATCH, chunk, flagsRaw, addrK, addrlen)
+		);
+	}
+
+	function sysSocketRecvFrom(fd, bufRaw, lenRaw, flagsRaw, addrRaw, addrlenpRaw) {
+		const buf = ptrOf(bufRaw);
+		if (buf === null) return BigInt(-E.EFAULT);
+		const count = lenOf(lenRaw);
+		if (count === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(buf, count)) return BigInt(-E.EFAULT);
+		const chunk = Math.min(count, SCRATCH_SOCKET_BUF_CAP);
+
+		let guestAddr = 0;
+		let guestAddrlen = 0;
+		let guestCap = 0;
+		let addrK = 0;
+		let addrlenK = 0;
+		if (BigInt.asUintN(64, addrlenpRaw) !== 0n) {
+			const addrlenPtr = ptrOf(addrlenpRaw);
+			if (addrlenPtr === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(addrlenPtr, 4)) return BigInt(-E.EFAULT);
+			const addr = ptrOf(addrRaw);
+			if (addr === null) return BigInt(-E.EFAULT);
+			guestCap = guestU32(addrlenPtr);
+			if (guestCap < 16) return BigInt(-E.EINVAL);
+			if (guestCap > 1024) return BigInt(-E.EINVAL);
+			if (!guestRangeOk(addr, guestCap)) return BigInt(-E.EFAULT);
+			guestAddr = addr;
+			guestAddrlen = addrlenPtr;
+			kernelMem().fill(0, SCRATCH_SOCKET_ADDR, SCRATCH_SOCKET_ADDR + 1024);
+			setKernelU32(SCRATCH_SOCKET_ADDRLEN, guestCap);
+			addrK = SCRATCH_SOCKET_ADDR;
+			addrlenK = SCRATCH_SOCKET_ADDRLEN;
+		}
+
+		const ret = kernelCall(
+			45,
+			fd,
+			SCRATCH,
+			chunk,
+			flagsRaw,
+			addrK,
+			addrlenK
+		);
+		if (ret > 0) {
+			guestMem().set(kernelMem().subarray(SCRATCH, SCRATCH + ret), buf);
+		}
+		if (addrK !== 0 && ret >= 0) {
+			const outLen = Math.min(getKernelU32(SCRATCH_SOCKET_ADDRLEN), guestCap);
+			if (outLen > 0) {
+				guestMem().set(
+					kernelMem().subarray(SCRATCH_SOCKET_ADDR, SCRATCH_SOCKET_ADDR + outLen),
+					guestAddr
+				);
+			}
+			setGuestU32(guestAddrlen, outLen);
+		}
+		return BigInt(ret);
+	}
+
+	function sysGetsockopt(fd, levelRaw, optnameRaw, optvalRaw, optlenRaw) {
+		const optval = BigInt.asUintN(64, optvalRaw) === 0n ? null : ptrOf(optvalRaw);
+		if (BigInt.asUintN(64, optvalRaw) !== 0n && optval === null) {
+			return BigInt(-E.EFAULT);
+		}
+		const optlen = BigInt.asUintN(64, optlenRaw) === 0n ? null : ptrOf(optlenRaw);
+		if (BigInt.asUintN(64, optlenRaw) !== 0n && optlen === null) {
+			return BigInt(-E.EFAULT);
+		}
+		if (optval !== null && !guestRangeOk(optval, 4)) return BigInt(-E.EFAULT);
+		if (optlen !== null && !guestRangeOk(optlen, 4)) return BigInt(-E.EFAULT);
+
+		const valK = optval === null ? 0 : SCRATCH_SOCKET_OPTVAL;
+		const lenK = optlen === null ? 0 : SCRATCH_SOCKET_OPTLEN;
+		if (optval !== null) kernelMem().fill(0, SCRATCH_SOCKET_OPTVAL, SCRATCH_SOCKET_OPTVAL + 4);
+		if (optlen !== null) setKernelU32(SCRATCH_SOCKET_OPTLEN, guestU32(optlen));
+
+		const ret = kernelCall(55, fd, levelRaw, optnameRaw, valK, lenK);
+		if (ret === 0) {
+			if (optval !== null) setGuestU32(optval, getKernelU32(SCRATCH_SOCKET_OPTVAL));
+			if (optlen !== null) setGuestU32(optlen, getKernelU32(SCRATCH_SOCKET_OPTLEN));
+		}
+		return BigInt(ret);
+	}
+
+	function getKernelU32(ptr) {
+		return new DataView(kernelMem().buffer, ptr, 4).getUint32(0, true);
+	}
+
+	function setKernelU32(ptr, value) {
+		new DataView(kernelMem().buffer, ptr, 4).setUint32(0, value >>> 0, true);
+	}
+
 	function sysExit(nr, codeRaw) {
 		const code = Number(BigInt.asIntN(64, codeRaw) & 0xffn);
 		state.exitNr = nr;
@@ -771,10 +982,23 @@ async function main() {
 				state.getpidRet = ret;
 				return BigInt(ret);
 			}
+			/* 规范 socket 客户端子集：指针参数按内核内存语义跨内存拷贝，
+			 * 再交给 canonical linux_syscall（44/45 由内核换号到 legacy
+			 * 46/47）。46/47 本身（sendmsg/recvmsg）仍由内核 -ENOSYS。 */
+			case 41: // socket
+				return sysSocket(a[0], a[1], a[2]);
+			case 42: // connect
+				return sysSocketConnect(a[0], a[1], a[2]);
+			case 44: // sendto（x64 的 send 也走这里）
+				return sysSocketSendTo(a[0], a[1], a[2], a[3], a[4], a[5]);
+			case 45: // recvfrom
+				return sysSocketRecvFrom(a[0], a[1], a[2], a[3], a[4], a[5]);
+			case 55: // getsockopt
+				return sysGetsockopt(a[0], a[1], a[2], a[3], a[4]);
 			/* 无指针参数（或指针已在内核内存里）的号：原样转发。
-			 * 规范入口里 brk(12)/rt_sig*(13,14)/socket 族是 -ENOSYS（内核明确
-			 * 拒绝，见 wasm_linux_abi.c6）；只有 legacy 回退才会真落到
-			 * wasm_syscall 的同号分支。 */
+			 * 规范入口里 brk(12)/rt_sig*(13,14)/sendmsg/recvmsg 是 -ENOSYS
+			 * （内核明确拒绝，见 wasm_linux_abi.c6）；只有 legacy 回退才会
+			 * 真落到 wasm_syscall 的同号分支。 */
 			case 12: // brk（规范入口 -ENOSYS；legacy 返回的是内核堆）
 			case 3: // close
 			case 8: // lseek
@@ -782,13 +1006,8 @@ async function main() {
 			case 14: // rt_sigprocmask
 			case 32: // dup
 			case 33: // dup2
-			case 41: // socket
-			case 42: // connect（指针参数原样转发；本 harness 没有 socket fd）
-			case 44: // send
-			case 45: // recv
-			case 46: // sendto
-			case 47: // recvfrom
-			case 55: // getsockopt
+			case 46: // sendmsg
+			case 47: // recvmsg
 			case 72: // fcntl
 			case 186: // gettid
 			case 292: // dup3
@@ -1028,6 +1247,12 @@ async function main() {
 			console.log(`guest_syscall ${line}`);
 		}
 	}
+
+	if (state.netErrors.length !== 0) {
+		fail('net adapter threw: ' + state.netErrors.join('; '));
+	}
+	console.log(`net_calls=${state.netCalls} net_gate=${NET_GATE ? 'on' : 'off'}`);
+	if (netHost !== null) netHost.close();
 
 	console.log('PASS: wasm-linux-abi x64lang-shaped guest');
 }

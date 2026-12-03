@@ -38,11 +38,12 @@ guest 线性内存 <--copy-- c6os scratch           <--linux_syscall-- c6os
 make build/wasm-core/c6os.wasm WASM_C6=/home/winger/.c6os/bin/c6.bak
 ```
 
-两个验收（`make check-wasm-linux-abi` 就是依次跑它们）：
+三个验收（`make check-wasm-linux-abi` 就是依次跑它们）：
 
 ```sh
 node tools/wasm-linux-abi/run-x64lang-guest.mjs    # 合成 guest 端到端
 node tools/wasm-linux-abi/check-linux-syscall.mjs  # 直接驱动 i64 导出
+node tools/wasm-linux-abi/check-socket-echo.mjs    # 真实本地 TCP echo
 ```
 
 一键（同样要显式传 `WASM_C6`，目标里不硬编码工具链）：
@@ -105,8 +106,40 @@ PASS: wasm-linux-abi x64lang-shaped guest
 0；`write` 的指针是 x64lang `x64_addr()` 之后的本线性内存偏移（10080），c6os
 侧只做跨内存拷贝与规范语义，不需要为真实产物加任何特例。
 
-`make check-wasm-linux-abi` 仍然只有前面两个 gate：真实产物是可选环境变量，
-不进 Makefile（避免依赖仓库外的 `/tmp` 产物和 x64lang 工具链）。
+`make check-wasm-linux-abi` 现在有三个 gate：合成 guest、直接驱动 `i64` 导出、
+以及真实本地 TCP echo（见下节）。真实 x64lang 产物仍是可选环境变量，不进
+Makefile（避免依赖仓库外的 `/tmp` 产物和 x64lang 工具链）。
+
+## 真实 Node TCP 宿主（C6_WASM_NET=1）与 echo 验收
+
+`run-x64lang-guest.mjs` 默认把 `c6_wasm_socket_*` 全部实现为 `-ENOSYS`（保持
+既有 gate 的确定性）。设置 `C6_WASM_NET=1` 后，socket imports 改由
+`tools/wasm-host/imports.mjs` 的**同一个** `makeImports({memory})` 实例接住，
+`memory` 就是 `c6os.exports.memory`；网络 I/O 走 `tools/wasm-host/net-worker.mjs`
+的真实 Node `net`/`dgram`，没有解释器回退，也没有假的成功返回值。宿主桥仍负责
+guest 线性内存 ↔ 内核 scratch 的 sockaddr/payload 拷贝。
+
+`check-socket-echo.mjs` 是该路径的验收：它在 127.0.0.1:0 起一个真实
+`net.createServer` echo listener，用 canonical wasm32 guest 配方编译
+`echo-guest.c`（`clang --target=wasm32 ... --sysroot=build/wasm-linux/sysroot
+-nostdlib`，端口用 `-DC6_ECHO_PORT=` 带入），然后：
+
+- `C6_WASM_NET=1`：guest 走 `socket(41)` → `connect(42)` →
+  `sendto(44,"ping")` → `recvfrom(45)`，再 echo `"pong"`；要求 guest exit 0、
+  stdout 精确 `echo-ok\n`、server 恰好 1 条连接且收/回的字节精确
+  `pingpong`（hex `70696e67706f6e67`）；
+- `C6_WASM_NET` 未设置/为 0：同一个 guest 必须在 `socket(41)` 先得到
+  `-ENOSYS`（trace 里 `socket(...) = -38n`），证明默认行为没有变化。
+
+单独运行（`c6os.wasm` 作为唯一位置参数，或留空用默认 build 产物）：
+
+```sh
+node tools/wasm-linux-abi/check-socket-echo.mjs
+node tools/wasm-linux-abi/check-socket-echo.mjs build/wasm-core/c6os.wasm
+```
+
+成功末行固定 `PASS: wasm-linux-abi TCP echo`。`make check-wasm-linux-abi`
+已经把它作为第三条命令；`make` 本身不设置 `C6_WASM_NET`，由脚本给子进程设置。
 
 ## check-linux-syscall.mjs 断言（直接驱动导出，不经过 guest）
 
@@ -120,8 +153,9 @@ PASS: wasm-linux-abi x64lang-shaped guest
 - `fstat(5, 1, ptr)` 写满 144 字节的 x64 `struct stat`；
 - `exit_group(0) == 0` 且 `linux_exit_code() == 0`，`exit_group(7)` 后为 7，
   `exit(60, 3)` 后为 3（低 8 位），全程不调 `c6_wasm_exit`；
-- `brk(12)` / `rt_sigaction(13)` / `rt_sigprocmask(14)` / socket 族
-  （41/42/44/45/46/47/50/51/52/53/55/288/299）各回 `-38`；
+- `brk(12)` / `rt_sigaction(13)` / `rt_sigprocmask(14)` 各回 `-38`；
+- socket 客户端子集 `41/42/44/45/55` 映射到 legacy socket 通道（44→46、
+  45→47），46/47/48/49/50/51/52/53/54/288/299 仍回 `-38`；
 - legacy `lx_syscall_wasm` 仍在且语义未变（brk 仍回内核堆 0x100000、
   rt_sigaction 仍是假成功 0）。
 
@@ -142,12 +176,14 @@ PASS: wasm-linux-abi x64lang-shaped guest
    必须由宿主在 guest 线性内存里实现。
 2. **rt_sigaction(13)/rt_sigprocmask(14)**：浏览器/独立内核里没有真信号，
    legacy 的"假成功"不再从规范入口暴露。
-3. **socket 族**：legacy 号表 send=44/recv=45/sendto=46/recvfrom=47 与 x64 的
-   44=sendto/45=recvfrom/46=sendmsg/47=recvmsg 不同义，无法给出规范语义，也
-   没有跨内存指针拷贝表；接真实网络前需要独立的 socket 通道。
+3. **socket 族的宿主侧**：规范入口只开放客户端 TCP 子集 41/42/44/45/55；
+   真实网络需要宿主提供 `c6_wasm_socket_*` 实现（本仓库的独立 harness 用
+   `C6_WASM_NET=1` 接 `makeImports`，默认仍是 `-ENOSYS`）。46 sendmsg、
+   47 recvmsg、48 shutdown、49 bind、50 listen、51/52 get*sockname、
+   53 socketpair、54 setsockopt、288 accept4、299 recvmmsg 仍 `-ENOSYS`。
 4. **mmap/mprotect/munmap/futex/clone/execve/statx** 等未收录 → `-ENOSYS`。
 5. **exit 不展开栈**：独立模式没有 task，`exit/exit_group` 只记账；宿主桥靠
-   sentinel 展开 guest 栈（本目录的两个 harness 都这么做）。
+   sentinel 展开 guest 栈（本目录的 harness 都这么做）。
 
 ## 回退路径
 

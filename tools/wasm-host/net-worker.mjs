@@ -125,7 +125,9 @@ async function connectDirect(s, host, port) {
     await onceEvent(sock, 'secureConnect', 8000);
   } else {
     sock = net.connect(opts);
+    trace('net.connect fd=' + s.fd + ' -> ' + ip + ':' + port);
     await onceEvent(sock, 'connect', 8000);
+    trace('net.connect ok fd=' + s.fd);
   }
   sock.setTimeout(0);
   return sock;
@@ -161,6 +163,7 @@ async function connectProxy(proxy, host, port, wantTls, servername) {
 function attach(s, sock, prefix) {
   s.err = 0; // a failed direct attempt must not poison a successful proxy tunnel
   s.socket = sock;
+  trace('attach fd=' + s.fd + ' state=' + s.state);
   if (prefix && prefix.length) { try { sock.unshift(prefix); } catch { /* best effort */ } }
   sock.on('data', chunk => { s.rx.push(chunk); });
   sock.on('end', () => { s.eof = true; });
@@ -296,6 +299,12 @@ async function dispatch(cmd, a, req) {
     }
     case CMD.RECVFROM: {
       const s = sockOf(a[0]);
+      // Same blocking wait as CMD.RECV: c6os canonical recvfrom(45) maps to
+      // legacy 47 and guests issue it as a blocking read, not a poll.
+      const deadline = Date.now() + 5000;
+      while (!s.rx.length && !s.err && !s.eof && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
       const item = s.rx.shift();
       if (!item) return s.err ? { ret: s.err } : s.eof ? { ret: 0 } : { ret: ERR.EAGAIN };
       const data = Buffer.isBuffer(item) ? item : item.data;
