@@ -19,6 +19,9 @@
  *   - 本入口**绝不**把这些"近似成功"暴露给规范 guest：白名单外的号一律
  *     -ENOSYS，白名单内的号复用 wasm_syscall() 的实现（参数/返回原样），
  *     所以两套入口共享 fd/对象表、时钟与宿主 c6_wasm_* 通道，不复制代码。
+ *   - socket 只开放客户端 TCP 子集（41/42/44/45/55）：44 sendto/45 recvfrom
+ *     在 lx_socket_call() 里显式换号到 legacy 46/47，绝不落进同号分支；
+ *     其余 socket 号仍 -ENOSYS。
  *   - legacy 分支与 wasm_abi.h 的 legacy 号值/结构保持不动，老宿主照旧工作。
  *
  * 三条硬语义：
@@ -68,6 +71,78 @@ static int lx_nr_ok(i64 nr) {
         return 0;
     }
     return 1;
+}
+
+/* 规范 socket 客户端子集：号是 x64 号（44=sendto、45=recvfrom），legacy 的
+ * sendto/recvfrom 在 46/47。先按内核线性内存校验跨内存指针，再换号交给
+ * wasm_syscall()，保证 44/45 不会落到 legacy 的 send(44)/recv(45) 分支。 */
+static i64 lx_socket_call(u32 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
+                          i64 a5) {
+    if (nr == 41u) {                    /* socket */
+        return wasm_syscall(41, a0, a1, a2, a3, a4, a5);
+    }
+    if (nr == 42u) {                    /* connect */
+        u32 addr = (u32)a1;
+        u32 addrlen = (u32)a2;
+        if (addrlen < (u32)sizeof(WasmSockAddr)) {
+            return (i64)(-WASM_EINVAL);
+        }
+        if (addr == 0u || lx_range_ok(addr, addrlen) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        return wasm_syscall(42, a0, a1, a2, a3, a4, a5);
+    }
+    if (nr == 44u) {                    /* sendto -> legacy 46 */
+        u32 buf = (u32)a1;
+        u32 len = (u32)a2;
+        u32 addr = (u32)a4;
+        u32 addrlen = (u32)a5;
+        if (lx_range_ok(buf, len) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if (addrlen != 0u) {
+            if (addr == 0u) {
+                return (i64)(-WASM_EFAULT);
+            }
+            if (addrlen < (u32)sizeof(WasmSockAddr)) {
+                return (i64)(-WASM_EINVAL);
+            }
+            if (lx_range_ok(addr, addrlen) == 0) {
+                return (i64)(-WASM_EFAULT);
+            }
+        }
+        return wasm_syscall(46, a0, a1, a2, a3, a4, a5);
+    }
+    if (nr == 45u) {                    /* recvfrom -> legacy 47 */
+        u32 buf = (u32)a1;
+        u32 len = (u32)a2;
+        u32 addr = (u32)a4;
+        u32 addrlenp = (u32)a5;
+        u32 addrlen = 0u;
+        if (lx_range_ok(buf, len) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if (addrlenp != 0u) {
+            if (lx_range_ok(addrlenp, (u32)sizeof(u32)) == 0) {
+                return (i64)(-WASM_EFAULT);
+            }
+            if (addr == 0u) {
+                return (i64)(-WASM_EFAULT);
+            }
+            addrlen = *(u32 *)(void *)addrlenp;
+            if (addrlen < (u32)sizeof(WasmSockAddr)) {
+                return (i64)(-WASM_EINVAL);
+            }
+            if (lx_range_ok(addr, addrlen) == 0) {
+                return (i64)(-WASM_EFAULT);
+            }
+        }
+        return wasm_syscall(47, a0, a1, a2, a3, a4, a5);
+    }
+    if (nr == 55u) {                    /* getsockopt */
+        return wasm_syscall(55, a0, a1, a2, a3, a4, a5);
+    }
+    return (i64)(-WASM_ENOSYS);
 }
 
 /* 白名单：可以原样交给 legacy 分发层的 x86_64 号。这些号在 legacy 表里
@@ -139,17 +214,15 @@ static int lx_reject_nr(u32 nr) {
     if (nr == 13u || nr == 14u) {       /* rt_sigaction / rt_sigprocmask */
         return 1;
     }
-    /* socket 族：legacy 号表 send=44/recv=45/sendto=46/recvfrom=47 与 x64 的
-     * 44=sendto/45=recvfrom/46=sendmsg/47=recvmsg 不同义，无法给出规范语义；
-     * 其余 socket 号在 wasm 侧也没有跨内存指针拷贝表。 */
-    if (nr == 41u || nr == 42u || nr == 44u || nr == 45u || nr == 46u ||
-        nr == 47u) {                    /* socket/connect/sendto/recvfrom/
-                                         * sendmsg/recvmsg */
+    /* socket 族：规范入口只支持客户端 TCP 子集 41 socket / 42 connect /
+     * 44 sendto / 45 recvfrom / 55 getsockopt（44/45 由 lx_socket_call()
+     * 换号到 legacy 46/47）。其余 socket 号没有跨内存指针拷贝语义，明确
+     * -ENOSYS：43 accept、46 sendmsg、47 recvmsg、48 shutdown、49 bind、
+     * 50 listen、51 getsockname、52 getpeername、53 socketpair、
+     * 54 setsockopt、288 accept4、299 recvmmsg。 */
+    if (nr == 43u || nr == 46u || nr == 47u || nr == 48u || nr == 49u ||
+        nr == 50u || nr == 51u || nr == 52u || nr == 53u || nr == 54u) {
         return 1;
-    }
-    if (nr == 50u || nr == 51u || nr == 52u || nr == 53u || nr == 55u) {
-        return 1;                       /* listen/getsockname/getpeername/
-                                         * socketpair/getsockopt */
     }
     if (nr == 288u || nr == 299u) {     /* accept4 / recvmmsg */
         return 1;
@@ -170,6 +243,13 @@ i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
 
     if (lx_reject_nr(sysnr) != 0) {
         return (i64)(-WASM_ENOSYS);
+    }
+
+    /* 规范 socket 客户端子集：显式映射到 legacy 号表（44 sendto -> 46，
+     * 45 recvfrom -> 47），绝不能原样落进 lx_forward_nr 的同号分支。 */
+    if (sysnr == 41u || sysnr == 42u || sysnr == 44u || sysnr == 45u ||
+        sysnr == 55u) {
+        return lx_socket_call(sysnr, a0, a1, a2, a3, a4, a5);
     }
 
     /* exit(60)/exit_group(231)：只记账，不调 wasm_task_exit()。

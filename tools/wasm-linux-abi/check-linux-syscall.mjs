@@ -14,8 +14,11 @@
  *   - not in the whitelist -> -ENOSYS (never a legacy same-number forward);
  *   - pointer arguments are *kernel* linear-memory offsets; a bad one is
  *     -EFAULT, not a trap;
- *   - brk / rt_sigaction / rt_sigprocmask / socket family -> -ENOSYS
- *     (the legacy dispatcher's fake success must not leak through this entry);
+ *   - brk / rt_sigaction / rt_sigprocmask -> -ENOSYS (the legacy dispatcher's
+ *     fake success must not leak through this entry);
+ *   - socket client subset: 41/42/44/45/55 map to the legacy socket
+ *     implementation (44 sendto -> legacy 46, 45 recvfrom -> legacy 47),
+ *     while 43/46/47/48/49/50/51/52/53/54/288/299 stay -ENOSYS;
  *   - exit / exit_group only record the low 8 bits and return 0, so a host
  *     bridge can raise its GuestExit sentinel; `linux_exit_code()` reads it;
  *   - getcwd returns the Linux length *including* the trailing NUL.
@@ -71,17 +74,16 @@ const REJECT_NRS = new Map([
 	[12, 'brk'],
 	[13, 'rt_sigaction'],
 	[14, 'rt_sigprocmask'],
-	[41, 'socket'],
-	[42, 'connect'],
-	[44, 'sendto'],
-	[45, 'recvfrom'],
+	[43, 'accept'],
 	[46, 'sendmsg'],
 	[47, 'recvmsg'],
+	[48, 'shutdown'],
+	[49, 'bind'],
 	[50, 'listen'],
 	[51, 'getsockname'],
 	[52, 'getpeername'],
 	[53, 'socketpair'],
-	[55, 'getsockopt'],
+	[54, 'setsockopt'],
 	[288, 'accept4'],
 	[299, 'recvmmsg'],
 ]);
@@ -104,6 +106,8 @@ const state = {
 	nowCalls: 0,
 	hostExit: null, // set if the kernel calls c6_wasm_exit (it must not)
 	getcwdCalls: 0,
+	socketCalls: [], // fake c6_wasm_socket_* invocations, in order
+	socketRecvPayload: Buffer.from('pong!', 'latin1'),
 	traps: [],
 };
 
@@ -197,14 +201,75 @@ const c6env = {
 	c6_wasm_fs_fstat: () => -E.ENOSYS,
 	c6_wasm_fs_lseek: () => BigInt(-E.ENOSYS), // i64 return must be BigInt
 
-	c6_wasm_socket_open: () => -E.ENOSYS,
-	c6_wasm_socket_connect: () => -E.ENOSYS,
-	c6_wasm_socket_send: () => -E.ENOSYS,
-	c6_wasm_socket_recv: () => -E.ENOSYS,
-	c6_wasm_socket_sendto: () => -E.ENOSYS,
-	c6_wasm_socket_recvfrom: () => -E.ENOSYS,
-	c6_wasm_socket_close: () => -E.ENOSYS,
-	c6_wasm_getsockopt: () => -E.ENOSYS,
+	/* Socket host imports: deterministic fake transport. Every call is
+	 * recorded so the gate can assert the canonical number mapping. */
+	c6_wasm_socket_open: (domain, type, protocol) => {
+		state.socketCalls.push({
+			name: 'open',
+			args: [domain >>> 0, type >>> 0, protocol >>> 0],
+		});
+		return 7;
+	},
+	c6_wasm_socket_connect: (fd, addr, addrlen) => {
+		state.socketCalls.push({
+			name: 'connect',
+			args: [fd >>> 0, addr >>> 0, addrlen >>> 0],
+		});
+		return 0;
+	},
+	c6_wasm_socket_send: (...args) => {
+		state.socketCalls.push({ name: 'send', args: args.map((v) => v >>> 0) });
+		return -E.ENOSYS;
+	},
+	c6_wasm_socket_recv: (...args) => {
+		state.socketCalls.push({ name: 'recv', args: args.map((v) => v >>> 0) });
+		return -E.ENOSYS;
+	},
+	c6_wasm_socket_sendto: (fd, buf, len, flags, addr, addrlen) => {
+		const p = buf >>> 0;
+		const n = len >>> 0;
+		if (!kernelRangeOk(p, n)) return -E.EFAULT;
+		const bytes = Buffer.from(kernelMem().subarray(p, p + n));
+		state.socketCalls.push({
+			name: 'sendto',
+			args: [fd >>> 0, p, n, flags >>> 0, addr >>> 0, addrlen >>> 0],
+			bytes,
+		});
+		return n;
+	},
+	c6_wasm_socket_recvfrom: (fd, buf, len, flags, addr, addrlenp) => {
+		const p = buf >>> 0;
+		const n = len >>> 0;
+		if (!kernelRangeOk(p, n)) return -E.EFAULT;
+		const payload = state.socketRecvPayload.subarray(
+			0,
+			Math.min(n, state.socketRecvPayload.length)
+		);
+		kernelMem().set(payload, p);
+		state.socketCalls.push({
+			name: 'recvfrom',
+			args: [fd >>> 0, p, n, flags >>> 0, addr >>> 0, addrlenp >>> 0],
+			bytes: Buffer.from(payload),
+		});
+		return payload.length;
+	},
+	c6_wasm_socket_close: (fd) => {
+		state.socketCalls.push({ name: 'close', args: [fd >>> 0] });
+		return 0;
+	},
+	c6_wasm_getsockopt: (fd, level, optname, optval, optlen) => {
+		const vp = optval >>> 0;
+		const lp = optlen >>> 0;
+		if (vp !== 0 && !kernelRangeOk(vp, 4)) return -E.EFAULT;
+		if (lp !== 0 && !kernelRangeOk(lp, 4)) return -E.EFAULT;
+		if (vp !== 0) writeU32(vp, 0x12345678);
+		if (lp !== 0) writeU32(lp, 4);
+		state.socketCalls.push({
+			name: 'getsockopt',
+			args: [fd >>> 0, level >>> 0, optname >>> 0, vp, lp],
+		});
+		return 0;
+	},
 
 	__c6_th_join_all: () => {},
 };
@@ -251,6 +316,37 @@ function readI64(ptr) {
 function readU32(ptr) {
 	const dv = new DataView(kernelMem().buffer, ptr, 4);
 	return dv.getUint32(0, true);
+}
+
+function writeU32(ptr, value) {
+	const dv = new DataView(kernelMem().buffer, ptr, 4);
+	dv.setUint32(0, value >>> 0, true);
+}
+
+/* Assert the last fake host-socket invocation: exact import and exact
+ * (already zero-extended u32) arguments. Returns the recorded call so a test
+ * can inspect the bytes it copied. */
+function expectSocketCall(label, name, expectedArgs) {
+	const call = state.socketCalls[state.socketCalls.length - 1];
+	if (!call || call.name !== name) {
+		fail(
+			`${label}: last host socket call was ${call ? call.name : 'none'}, ` +
+				`want ${name}`
+		);
+	}
+	const actual = call.args.map((value) => value >>> 0);
+	const wanted = expectedArgs.map((value) => value >>> 0);
+	if (
+		actual.length !== wanted.length ||
+		actual.some((value, index) => value !== wanted[index])
+	) {
+		fail(
+			`${label}: ${name} args [${actual.join(', ')}], ` +
+				`want [${wanted.join(', ')}]`
+		);
+	}
+	ok(label, `${name}(${actual.join(', ')})`);
+	return call;
 }
 
 /* ---------------- main ---------------------------------------------------- */
@@ -419,12 +515,177 @@ async function main() {
 	}
 	ok('c6_wasm_exit never called', 'local bookkeeping only');
 
-	/* ---- 7. rejects: no legacy fake success ---------------------------- */
+	/* ---- 7. socket client subset: canonical numbers -> legacy calls ---- */
+	const SOCKADDR_PTR = SCRATCH + 768; // 16-byte x64 sockaddr_in
+	const SOCKADDR_PTR2 = SCRATCH + 800;
+	const SEND_PTR = SCRATCH + 832;
+	const RECV_PTR = SCRATCH + 864;
+	const OPTVAL_PTR = SCRATCH + 896;
+	const OPTLEN_PTR = SCRATCH + 900;
+	const ADDRLEN_PTR = SCRATCH + 904;
+
+	const mem = kernelMem();
+	mem.fill(0, SOCKADDR_PTR, SOCKADDR_PTR + 16);
+	mem[SOCKADDR_PTR] = 0x02; // sin_family = AF_INET (little-endian)
+	mem[SOCKADDR_PTR + 1] = 0x00;
+	mem[SOCKADDR_PTR + 2] = 0x1f; // sin_port = 8080 (network order)
+	mem[SOCKADDR_PTR + 3] = 0x90;
+	mem[SOCKADDR_PTR + 4] = 127; // sin_addr = 127.0.0.1 (network order)
+	mem[SOCKADDR_PTR + 5] = 0;
+	mem[SOCKADDR_PTR + 6] = 0;
+	mem[SOCKADDR_PTR + 7] = 1;
+
+	state.socketCalls.length = 0;
+	expectInt('socket(AF_INET, SOCK_STREAM, 0)', call(41, 2, 1, 0), 7);
+	expectSocketCall('socket(41) -> c6_wasm_socket_open', 'open', [2, 1, 0]);
+
+	expectInt(
+		'connect(fd=7, sockaddr_in:8080)',
+		call(42, 7, SOCKADDR_PTR, 16),
+		0
+	);
+	expectSocketCall('connect(42) -> c6_wasm_socket_connect', 'connect', [
+		7,
+		SOCKADDR_PTR,
+		16,
+	]);
+	const family = readU32(SOCKADDR_PTR) & 0xffff; // sin_family is u16
+	if (family !== 2) {
+		fail(`sockaddr sin_family=${family}, want 2`);
+	}
+	const portBytes =
+		(kernelMem()[SOCKADDR_PTR + 2] << 8) | kernelMem()[SOCKADDR_PTR + 3];
+	if (portBytes !== 8080) {
+		fail(`sockaddr sin_port=${portBytes}, want 8080`);
+	}
+	if (readU32(SOCKADDR_PTR + 4) !== 0x0100007f) {
+		fail(
+			`sockaddr sin_addr=${hex(readU32(SOCKADDR_PTR + 4))}, ` +
+				'want 127.0.0.1 (0x0100007f)'
+		);
+	}
+	ok('WasmSockAddr layout', 'family=2 port=8080 addr=127.0.0.1');
+
+	const sockPayload = Buffer.from('hello', 'latin1');
+	kernelMem().set(sockPayload, SEND_PTR);
+	state.socketCalls.length = 0;
+	expectInt(
+		'sendto(fd=7, buf, 5, 0, sockaddr_in, 16)',
+		call(44, 7, SEND_PTR, sockPayload.length, 0, SOCKADDR_PTR, 16),
+		sockPayload.length
+	);
+	const sendtoCall = expectSocketCall(
+		'sendto(44) -> c6_wasm_socket_sendto',
+		'sendto',
+		[7, SEND_PTR, sockPayload.length, 0, SOCKADDR_PTR, 16]
+	);
+	expectBytes('sendto host payload', sendtoCall.bytes, sockPayload);
+
+	state.socketCalls.length = 0;
+	expectInt(
+		'sendto(fd=7, connected, addr=0, addrlen=0)',
+		call(44, 7, SEND_PTR, sockPayload.length, 0, 0, 0),
+		sockPayload.length
+	);
+	expectSocketCall('connected sendto -> c6_wasm_socket_sendto', 'sendto', [
+		7,
+		SEND_PTR,
+		sockPayload.length,
+		0,
+		0,
+		0,
+	]);
+
+	kernelMem().fill(0xaa, RECV_PTR, RECV_PTR + 32);
+	writeU32(ADDRLEN_PTR, 16);
+	state.socketCalls.length = 0;
+	expectInt(
+		'recvfrom(fd=7, buf, 32, 0, sockaddr_out, &addrlen)',
+		call(45, 7, RECV_PTR, 32, 0, SOCKADDR_PTR2, ADDRLEN_PTR),
+		state.socketRecvPayload.length
+	);
+	expectSocketCall(
+		'recvfrom(45) -> c6_wasm_socket_recvfrom',
+		'recvfrom',
+		[7, RECV_PTR, 32, 0, SOCKADDR_PTR2, ADDRLEN_PTR]
+	);
+	expectBytes(
+		'recvfrom wrote payload',
+		Buffer.from(
+			kernelMem().subarray(
+				RECV_PTR,
+				RECV_PTR + state.socketRecvPayload.length
+			)
+		),
+		state.socketRecvPayload
+	);
+
+	state.socketCalls.length = 0;
+	expectInt(
+		'recvfrom(fd=7, null address)',
+		call(45, 7, RECV_PTR, 32, 0, 0, 0),
+		state.socketRecvPayload.length
+	);
+	expectSocketCall(
+		'recvfrom null address -> c6_wasm_socket_recvfrom',
+		'recvfrom',
+		[7, RECV_PTR, 32, 0, 0, 0]
+	);
+
+	kernelMem().fill(0xaa, OPTVAL_PTR, OPTVAL_PTR + 8);
+	writeU32(OPTLEN_PTR, 4);
+	state.socketCalls.length = 0;
+	expectInt(
+		'getsockopt(fd=7, SOL_SOCKET, SO_ERROR)',
+		call(55, 7, 1, 4, OPTVAL_PTR, OPTLEN_PTR),
+		0
+	);
+	expectSocketCall(
+		'getsockopt(55) -> c6_wasm_getsockopt',
+		'getsockopt',
+		[7, 1, 4, OPTVAL_PTR, OPTLEN_PTR]
+	);
+	expectInt('getsockopt wrote optval', readU32(OPTVAL_PTR), 0x12345678);
+	expectInt('getsockopt wrote optlen', readU32(OPTLEN_PTR), 4);
+
+	/* Negative cases: canonical entry must reject without trapping. */
+	expectInt(
+		'connect(bad sockaddr ptr)',
+		call(42, 7, 0xfffffff0, 16),
+		-E.EFAULT
+	);
+	expectInt(
+		'connect(short sockaddr=15)',
+		call(42, 7, SOCKADDR_PTR, 15),
+		-E.EINVAL
+	);
+	expectInt(
+		'sendto(bad buf ptr)',
+		call(44, 7, 0xfffffff0, 4, 0, 0, 0),
+		-E.EFAULT
+	);
+	expectInt(
+		'sendto(short sockaddr=8)',
+		call(44, 7, SEND_PTR, sockPayload.length, 0, SOCKADDR_PTR, 8),
+		-E.EINVAL
+	);
+	expectInt(
+		'recvfrom(bad buf ptr)',
+		call(45, 7, 0xfffffff0, 4, 0, 0, 0),
+		-E.EFAULT
+	);
+	expectInt(
+		'getsockopt(bad optval ptr)',
+		call(55, 7, 1, 4, 0xfffffff0, OPTLEN_PTR),
+		-E.EFAULT
+	);
+
+	/* ---- 8. rejects: no legacy fake success ---------------------------- */
 	for (const [nr, name] of REJECT_NRS) {
 		expectInt(`${name}(${nr}) rejected`, call(nr), -E.ENOSYS);
 	}
 
-	/* ---- 8. legacy entry untouched (same module, same fd tables) -------- */
+	/* ---- 9. legacy entry untouched (same module, same fd tables) -------- */
 	const legacyBrk = Number(
 		BigInt.asIntN(64, state.kernel.exports.lx_syscall_wasm(12n, 0n, 0n, 0n, 0n, 0n, 0n))
 	);
@@ -440,7 +701,7 @@ async function main() {
 	}
 	ok('legacy rt_sigaction fake-success preserved', 0);
 
-	/* ---- 9. no kernel trap anywhere ------------------------------------ */
+	/* ---- 10. no kernel trap anywhere ------------------------------------ */
 	if (state.traps.length !== 0) {
 		fail('kernel trapped: ' + state.traps.join('; '));
 	}
