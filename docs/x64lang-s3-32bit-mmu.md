@@ -9,9 +9,14 @@ address-space prototype and must not be copied byte-for-byte to an S3.
 - ESP32-S3: 32-bit address space, 512 KiB internal SRAM, optional 8 MiB PSRAM,
   no x86-style hardware MMU/page table. Any TLB/page table is software.
 - Guest: x86-64 user code translated by x64lang; 4 KiB guest pages.
-- Per-process virtual window: **128 MiB**.
-- Processes: c6os currently allows 8 wasm tasks; 8 x 128 MiB = 1 GiB of virtual
-  address space, well below the 4 GiB 32-bit limit.
+- Per-process virtual window: **128 MiB**, inside that process's own 4 GiB
+  32-bit virtual address space. It is not a slice of one global 4 GiB pool.
+- Processes: c6os currently allows 8 wasm tasks. The process count is set by
+  task slots, page-table memory and physical RAM, not by `4 GiB / window`.
+  A **single shared-window** design (no per-process page-table root) would have
+  to keep the sum of all windows under 4 GiB; with per-process page tables
+  every process gets its own 4 GiB, so 8 x 128 MiB of VA does not consume a
+  global 1 GiB pool.
 
 ## Why the wasm TLB looks huge
 
@@ -33,7 +38,7 @@ an S3 default.
 | parameter | value | reason |
 |---|---:|---|
 | page size | 4 KiB | x86 guest page size; keeps ELF/mmap semantics |
-| VA per process | 128 MiB | user requirement; 8 processes = 1 GiB VA |
+| VA per process | 128 MiB | user requirement; each process has its own 4 GiB VA, so this is a window, not a global partition |
 | L1 (4 KiB) | 128 entries direct-mapped or 32 sets x 4 ways | 512 KiB hot coverage, about the SRAM working set |
 | L1 memory | 2 x 128 x 4 = 1 KiB (R/W split) | 32-bit tags/entries |
 | L2 (2 MiB block) | 16 entries, direct-mapped | 32 MiB block coverage; optional |
@@ -51,6 +56,35 @@ hot ones and the TLB in internal SRAM. Typical sparse guests use far less.
 A smaller alternative for a 512 KiB-SRAM-only board: 64 L1 entries (256 KiB
 coverage), 8 L2 entries (16 MiB), and a 32 MiB process window. The 128 MiB
 window is fine only if PSRAM is present or the guest is sparse.
+
+## If the process VA is 512 MiB
+
+512 MiB fits in a 32-bit process address space; it is a larger **window**, not
+a larger pointer. With 4 KiB pages it is `131072` pages, so a fully populated
+one-level PTE array is `512 KiB` per process (`131072 x 4 B`), and 8 processes
+would need 4 MiB of page tables. That is not something to keep in 512 KiB
+SRAM; use 2-level sparse tables (256 x 2 MiB chunks, root 1 KiB, PTE tables
+allocated only for mapped chunks) and/or put cold tables in PSRAM.
+
+TLB coverage does not have to cover the whole 512 MiB. L1 128 entries still
+covers 512 KiB of hot pages; L2 16 x 2 MiB covers 32 MiB of blocks. If the
+resident working set is only 8 MiB PSRAM, those are the pages that matter; a
+512 MiB VA is mostly unmapped/sparse.
+
+Process count is a separate question:
+
+- **One shared global 32-bit window** (no per-process page-table root): at most
+  `4 GiB / 512 MiB = 8` windows total. This is the only case where 4 GiB is a
+  global limit.
+- **Per-process page tables**: every process has its own 4 GiB VA, so process
+  count is not `4 GiB / 512 MiB`. It is limited by c6os task slots (currently
+  8), page-table memory, ASIDs and physical RAM. Eight processes can each have
+  a 512 MiB VA window and still fit the 32-bit virtual model.
+- **512 MiB of physical PSRAM** is a different resource: it limits resident
+  pages, not VA. At 128 MiB per process, four processes are fully resident; at
+  512 MiB per process, one is fully resident. COW/overcommit and sparse
+  mappings let more processes exist, but they contend for the same physical
+  page frames.
 
 ## 64-bit guest VA -> 32-bit process VA
 
