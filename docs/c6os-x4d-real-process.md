@@ -78,3 +78,19 @@ node web/x64-alpine/tests/check-shell-agent.mjs
 The x64lang-side patch is `tools/x64lang/x4d-process.patch` (baseline:
 `/tmp/x64lang-wasmopt5`); the BusyBox source-side patch is
 `tools/wasm-linux/busybox-patches/x4d-ash-fork.patch`.
+
+## Public deployment
+
+- GitHub Pages workflow run `47230820307` completed successfully for merge
+  commit `9ae3aa7` and force-pushed `gh-pages`.
+- Public URL: `https://c6lang.github.io/c6os/` (HTTP 200, 3,453 B page).
+- Public headless Chromium acceptance (same `check-shell-agent.mjs` flow with
+  `C6OS_PUBLIC_URL=https://c6lang.github.io/c6os/`) returned `PASS` with
+  `crossOriginIsolated=true`, `sabAvailable=true`, real `ls /`, `[x4d] fork` /
+  `[x4d] execve` / `[x4d] wait4`, the real `uya-agent` TUI, Ctrl-C back to the
+  shell, shell-after checks, exit 0, and no page console errors.
+- Public asset checks: `busybox-sh-uya.wasm` 1,821,030 B sha `3855ea37...`,
+  `c6os.wasm` 352,926 B sha `0af881ac...`, `uya-agent-tui.wasm` 44,805,228 B
+  sha `e6af2920...`, gzip copy 9,509,176 B sha `12a73061...`.
+- The public page uses the same X4d artifacts as the local Node/Chromium
+  acceptance runs; no page-side shell or command API was added.
