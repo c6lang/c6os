@@ -1,0 +1,106 @@
+# ESP32-S3 32-bit software MMU: VA window and TLB budget
+
+Status: design note, 2026-12-04. This is a **porting budget**, not a claim that
+x64lang already runs on Xtensa. The current wasm software MMU is a 64-bit
+address-space prototype and must not be copied byte-for-byte to an S3.
+
+## Assumptions
+
+- ESP32-S3: 32-bit address space, 512 KiB internal SRAM, optional 8 MiB PSRAM,
+  no x86-style hardware MMU/page table. Any TLB/page table is software.
+- Guest: x86-64 user code translated by x64lang; 4 KiB guest pages.
+- Per-process virtual window: **128 MiB**.
+- Processes: c6os currently allows 8 wasm tasks; 8 x 128 MiB = 1 GiB of virtual
+  address space, well below the 4 GiB 32-bit limit.
+
+## Why the wasm TLB looks huge
+
+Current W2c wasm configuration (`wasm/x64_mmu.c`):
+
+| structure | geometry | coverage | memory |
+|---|---:|---:|---:|
+| inline L1 4 KiB | 1024 entries direct-mapped, R/W split | 4 MiB VA | 4 x 1024 x 8 = 32 KiB |
+| inline L2 2 MiB | 64 entries, R/W split + generation | 128 MiB VA | 5 x 64 x 8 = 2.5 KiB |
+| C 4-way TLB | 256 -> 1024 sets, 4 ways, 32 B/entry | grows with working set | 32 -> 128 KiB |
+
+The wasm build uses 8-byte tags/entries because guest addresses are 64-bit.
+On a 32-bit S3 those become 4-byte values, and 1024 L1 entries are unnecessary
+for a 512 KiB SRAM working set. A 1024-entry L1 is a desktop/wasm tuning, not
+an S3 default.
+
+## Recommended S3 configuration
+
+| parameter | value | reason |
+|---|---:|---|
+| page size | 4 KiB | x86 guest page size; keeps ELF/mmap semantics |
+| VA per process | 128 MiB | user requirement; 8 processes = 1 GiB VA |
+| L1 (4 KiB) | 128 entries direct-mapped or 32 sets x 4 ways | 512 KiB hot coverage, about the SRAM working set |
+| L1 memory | 2 x 128 x 4 = 1 KiB (R/W split) | 32-bit tags/entries |
+| L2 (2 MiB block) | 16 entries, direct-mapped | 32 MiB block coverage; optional |
+| L2 memory | 16 x 4 = 64 B per array | sparse |
+| ASID | 8 bits in the tag | no flush on every context switch |
+| PTE | 32-bit `pfn | flags` | 8 MiB PSRAM / 4 KiB = 2048 frames, 11 bits |
+| page-table shape | 2-level: 64 x 512 PTEs | 128 MiB / 2 MiB = 64 chunks |
+
+Worst-case PTE storage for a fully populated 128 MiB process:
+`64 x 512 x 4 B = 128 KiB`, plus 256 B of root entries. That is too much to
+keep unconditionally in 512 KiB SRAM; allocate PTE tables only for mapped
+2 MiB chunks, and consider putting cold PTE tables in PSRAM while keeping the
+hot ones and the TLB in internal SRAM. Typical sparse guests use far less.
+
+A smaller alternative for a 512 KiB-SRAM-only board: 64 L1 entries (256 KiB
+coverage), 8 L2 entries (16 MiB), and a 32 MiB process window. The 128 MiB
+window is fine only if PSRAM is present or the guest is sparse.
+
+## 64-bit guest VA -> 32-bit process VA
+
+Do **not** truncate arbitrary 64-bit pointers. Use one fixed low-4 GiB window
+per process and validate before narrowing:
+
+```
+WINDOW_BASE = 0x00400000      // same as x64lang's image base
+WINDOW_SIZE = 0x08000000      // 128 MiB
+WINDOW_END  = 0x08400000
+```
+
+1. **Load/relocate** the x86-64 image at `WINDOW_BASE`, put brk/heap/mmap in
+   the same window, and set the initial RSP near `WINDOW_END - 16`. The current
+   wasm stack at `0x7fffff010000` is above 4 GiB and must be moved down for
+   S3; it is a startup value, not an x86 architectural constant.
+2. In the lifter, after the 64-bit effective address is computed:
+
+```
+if ((u64)va >> 32 != 0) trap/EFAULT;       // no silent wrap
+if (va < WINDOW_BASE || va >= WINDOW_END) trap/EFAULT;
+va32 = (u32)va;
+off  = va32 - WINDOW_BASE;
+vpn  = off >> 12;
+pa   = page_table[root][vpn] + (off & 0xfff);
+```
+
+3. TLB tags are 32-bit `vpn` plus ASID; PTE entries are 32-bit. Context switch
+   changes the page-table root and ASID; it does not rewrite guest pointers.
+4. Syscall pointers go through the same `va64 -> va32` validator. `mmap`,
+   `brk`, `shmat`, etc. return `WINDOW_BASE + offset` as a 64-bit value, so the
+   guest sees a normal x86-64 pointer that happens to fit in 32 bits.
+5. If a guest binary has a fixed non-PIE address outside the window, reject it
+   at load time (or relocate it explicitly); never alias it by masking bits.
+
+Because every process uses the **same** 128 MiB virtual window, two processes
+can have the same guest VA (for example the same ELF at `0x400000`) with
+different page-table roots. That is the process isolation mechanism; ASID/TLB
+tags prevent cross-process hits. Per-process different windows are possible
+but require relocation and more complicated pointer translation.
+
+## Practical checks
+
+- 128 MiB / 4 KiB = 32,768 pages; a full PTE set is 128 KiB. Measure sparse
+  occupancy before choosing PSRAM vs SRAM for page tables.
+- L1 128 entries covers only 512 KiB; a 8 MiB PSRAM working set will miss L1.
+  Use L2 for 2 MiB blocks, or accept page walks; measure with the same
+  hot/cold/wide fixture used by W2c.
+- Keep the TLB and hot page tables in internal SRAM; PSRAM page walks add
+  latency and can be interrupted by cache misses.
+- These numbers are a starting budget, not a benchmark result. Port the W2c
+  `hot 8 pages`, `cold 1024 pages`, and `wide 8 MiB` fixtures and report real
+  S3 p50/p95 before freezing the geometry.
