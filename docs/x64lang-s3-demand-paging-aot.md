@@ -17,6 +17,7 @@ x86_64 `uya-agent` TUI run on the connected ESP32-S3.
 | wasm functions | 10,249 | `wasm-opt --metrics` |
 | wasm table entries | 9,789 | `wasm-opt --metrics` |
 | wasm memory-data | 9,748,910 B | `wasm-opt --metrics` |
+| wasm linear-memory minimum | **49,152,000 B** (750 x 64 KiB pages) | memory section `01 00 ee 05` |
 | gzip -9 | 9,509,195 B | measured |
 | zstd -19 | 6,449,766 B | measured |
 | x64lang software MMU | 4 KiB pages, TLB, COW | W2c |
@@ -26,6 +27,29 @@ x86_64 `uya-agent` TUI run on the connected ESP32-S3.
 The average wasm function body is about 3.4 KiB (34.99 MB / 10,249), so a
 function-level compressed chunk table is technically possible; it is not a
 page-granularity wasm image.
+
+## The hard memory floor
+
+The module's memory section is `01 00 ee 05`: one memory, flags 0, minimum
+`0x2ee` = 750 pages = **49,152,000 B** of linear memory. This is independent of
+how the module is loaded: a normal wasm instantiation must provide that
+address space, and the module's `memoryBytes` observed in the X4c run is
+indeed 49,152,000 B.
+
+Consequences:
+
+- **Normal instantiation on the current S3 is impossible.** 49 MB of linear
+  memory does not fit in 8 MB PSRAM, let alone 512 KiB SRAM.
+- Loading the module bytes (44.8 MB raw) and its memory (49 MB) at the same time
+  needs more than 90 MB of physical memory unless the module is streamed or
+  AOT-compiled and demand-paged.
+- A "guarantee" of arbitrary complete execution requires enough PSRAM for the
+  full 49 MB linear memory plus runtime overhead: **at least 64 MB PSRAM** and
+  enough flash for the code image. Compression alone cannot change this.
+- Demand paging can substitute physical frames with a compressed flash backing
+  store only if the runtime is changed to make wasm linear memory sparse and
+  page-faulted. That is a new runtime milestone, not a flag; and a guarantee
+  still depends on the hot working set being below the PSRAM budget.
 
 ## Demand paging feasibility
 
@@ -161,6 +185,34 @@ AOT a small BusyBox applet set with XIP text and PSRAM data. Gate on code fittin
 Only after AOT-1 passes size gates and flash XIP is stable. Expected to require
 agent trimming or a larger PSRAM/flash board; do not promise it on the current
 board.
+
+## What "guarantee complete run" requires
+
+A complete-run guarantee needs all of these gates, not just "the TUI opened":
+
+1. **Instantiate**: resolve the single `linux.syscall` import, allocate the
+   declared 49,152,000 B linear memory, run all data segments, and start the
+   module. On the current board this gate already fails for a normal
+   instantiation; only a sparse/demand-paged runtime could pass with 8 MB
+   PSRAM.
+2. **Execute**: run all agent code paths without wasm traps or unimplemented
+   opcodes. This requires either a complete wasm engine on S3 (not present) or
+   an AOT backend (not present).
+3. **TUI**: render the full first screen, accept keyboard input, resize,
+   submit a real turn, handle Ctrl-C, and return to the shell. The browser/Node
+   harness already proves this for the web build; it does not prove S3.
+4. **Network**: real HTTPS model request through c6os WiFi/TLS. This is a
+   separate blocker from wasm execution; the current c6os S3 WiFi work is still
+   unstable/has unresolved TX/RX issues.
+5. **Soak**: repeated turns without OOM, leaks, page-fault storms or watchdog
+   resets.
+
+A credible minimum target for a normal (non-demand-paged) S3 build is therefore
+**at least 64 MB PSRAM, 32 MB flash, and an AOT or wasm runtime port**. With
+demand paging, 16 MB PSRAM may be enough only if the measured hot working set
+is comfortably below it; that is not a guarantee for arbitrary workloads.
+On the current 8 MB/16 MB board, no software change alone can guarantee the
+full module; the honest result is a no-go for full execution.
 
 ## Recommendation
 
