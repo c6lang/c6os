@@ -131,3 +131,40 @@ Remaining W2 gaps, stated honestly: no 4-way fast TLB (1024 direct-mapped is
 enough for the cold fixture but conflicts on a >4 MiB hot working set); no
 RELRO-specific write protection; no guest instruction fetch. W3 should pin the
 final numbers and verify no default-mode drift before this is merged.
+
+## W2c result: inline multi-level TLB (2026-12-04)
+
+Working copy `/tmp/x64lang-wasmopt5`. This closes the gap above: W2's 2 MiB
+block TLB was only consulted by the C helper `mmu_resolve`; W2c puts it in the
+generated wasm fast path too. The inline hierarchy is now L0a 4 KiB
+(1024-entry direct-mapped, read/write split) -> L0b 2 MiB block (64 sets,
+per-pid generation) -> C 4-way TLB -> page walk.
+
+- `tests/mmu_sw.sh`: **207 ok, 0 fail, PASS**; 11 build checks. New coverage:
+  8 MiB (2048-page) wide fixture, mprotect/COW/unmap invalidation inside a
+  2 MiB block, two-pid same-VA block isolation (no cross-pid hit), and a
+  check-count floor of 160.
+- Benchmark (9 whole-fixture runs, p50/p95 ns/access):
+
+| workload | W2 L1-only | W2c L1+L2 | change |
+|---|---:|---:|---:|
+| hot 8 pages | 8.31 / 8.48 | 8.31 / 8.52 | equal (L2 not on the hot path) |
+| cold 1024 pages | 8.32 / 8.83 | 8.38 / 8.52 | noise |
+| wide 8 MiB / 2048 pages | 55.73 / 57.41 | **18.24 / 19.05** | **3.06x faster** |
+
+  Counters on the wide fixture: L1 906,674 hits, inline L2 936,524 hits,
+  helper misses 2; W2 was 1,840,046 L1 hits and 3,154 helper misses. This is
+  the real multi-level win: the 1024-entry direct-mapped L1 conflict half is
+  served by the 2 MiB block TLB instead of falling into the C helper.
+- Wasm sizes: hello-mmu 20,818 B (+935), mmu-all 45,874 B (+9,673),
+  bench-hot-mmu 22,537 B, bench-wide-mmu 22,910 B, bench-mprotect-mmu
+  24,073 B. Default (non-MMU) hello-mmu and mmu-all SHA-256 are byte-identical
+  to W2; default `tests/run.sh` 560 ok, 1 skip (pre-existing m3_cache only).
+- Stale-entry checks: mprotect PROT_READ traps on write, COW child gets a
+  private frame, unmap inside a block traps as unmapped, and pid0/pid1 same-VA
+  blocks do not share an entry.
+
+Honest limits: the inline L2 only serves uniform 2 MiB chunks with a
+consecutive frame run; mixed chunks fall back to L1/helper. There is still no
+4-way *fast* L1 and no RELRO-specific protection. W3 must rerun the gate after
+W2c; W2c is not merged to the real x64lang tree yet.
