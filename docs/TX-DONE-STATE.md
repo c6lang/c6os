@@ -60,3 +60,52 @@
 4. **ISR 内调用 windowed 代码**；ISR 只设 pending + 任务上下文 pump。
 5. **在 call0 侧直接 `call8` windowed 函数**（必须走 `s3_w2c_*`）。
 6. 新增 `.bss` —— DRAM 零余量（44 B 即 `S3 main stack < 6KB` 链接失败），诊断只能走 RTC/flash。
+
+## 7. §4496 本轮结论（P0 定案 + P1 一半已修已验）
+
+取证手段：RTC `0x50001010..0x500010FC` 60 字诊断块，**按启动锚定**
+（`0x500007F0` 落在 `start.S` 的 `0x50000200..0x500007FF` 清零区 ⇒ 第一次取样时整块清零，
+绝对值只来自本次启动；此前跨启动累积把上一版的判断污染了）。
+构建 `md5 ffa28c9ea4a49992a1835ec7121ff31e`，`/tmp/capWK2.txt` 200 s：`rst=1 TRAP=0 conn=7 cen=22`。
+
+### 7.1 已定案：23 号消息**过去根本没进过 `xphyQueue`**（P1 已修、已验）
+
+* `[ps] p23=7 ok=7 cb=0 ret=0 ca=1 sig=1` —— 代发改成库自己的
+  `__real_pp_post(23u, 0u)` 后，**每一发都真的入队**（`OsQueue.count` = `xphyQueue+24` 由 0 → 1），
+  且 `pp_sig_cnt[23]` 同步置 1。
+* `[pg] tx=6 s23=1 c=1 ok=5 heal=5 ifl≈4000/轮` —— 代发闸门每步都在跑。
+* 对照：修之前同一套探针 `[ps] pn=0 p23=0`，而 `[txr] r23=0/0`、队列却每轮被填满又取空
+  ⇒ ROM `lmacPostTxComplete`(0x40005358) 在本 ROM 里投的**不是 23 号**，跳表 idx 23 从不进。
+
+### 7.2 新的、也是最后一个断点：ppTask 卡死在 `s3_recv_retry()` 里，`return 0` 不返回
+
+本次启动的判据（全部同启动内，互不矛盾）：
+
+| 探针 | 值 | 含义 |
+|---|---|---|
+| `[ps] p23/ok` | 7 / 7 | 23 号 7 次全部入队成功 |
+| `[txr] r23=0/0`、`[pq] r23=0` | 0 | ppTask **一次也没收到 23** |
+| `[tq] get=9` | 第 1 轮起冻结 | `osi_queue_recv_body` 不再被调用（ppTask 没回到自己的循环） |
+| `[py] bn=0` | 0 | body 里 `s3_recv_retry()` **返回之后**那一段（新加的 `s3_pq_body` 钩子）从没执行 |
+| `[pq] it/iok/ex` | 每轮 +2/+1/+1 | 重试循环在转，且**每轮都成功一次**（`ex` 只在 `rr==0` 时 +1） |
+| `[th] h==t`、`po` | 每轮 +1~2 | 23 号被**重试循环里的 try_get** 吃掉了（`h` 只随成功 get 前进） |
+| `[pc]` 码环 | 7× `0d`，`count_pre` 7→1 | 本启动唯一走 **body 路径**的 7 条是 **13 号**（端口 nudge，不经 `osi_queue_send`，故 `[ps] t=0`） |
+| `[t3] eb=` | 38 个唯一地址，步长 `0x1B0` | 泄漏照旧（432 B/帧） |
+
+机制：`s3_recv_retry()` 在 `s3_w2c_task_delay(1)` 之后再 `return 0` 时，窗口下溢把 **a0 还原成调用点**
+`0x4037d58a`（应为后续 `0x4037d590`）⇒ `l32r a8,s3_recv_retry; callx8 a8` 被**无限重入**，
+于是"每轮成功一次、永不返回 body"。反汇编复核：
+`4037d58d callx8 s3_recv_retry / 4037d590 mov.n a11,a2（正确的续点）/ 4037d594 callx8 s3_pq_body`。
+这与 §4487/§4490 是同一类（端口手写 window spill/underflow 在 ppTask 深链上错位），
+属于 `ctx.S` 的 `_win_ovf*_/_win_unf*` 范围，本轮不改（红线：不动 ABI 配置）。
+
+### 7.3 下一位接手的两条路
+
+1. **真修**：`port/s3/ctx.S` 的 spill/underflow 偏移（a0 错 6 字节）。用 `4037d58a/4037d590`
+   这对地址做判据，单点可测。
+2. **绕开**：让 ppTask 的 recv **第一次 try 就成功**，永不进重试循环。本轮新证据支持这条路：
+   消息在 ppTask **不在 recv 里**时投递会**堆起来**（`[pc] cb=7→1` 的 7 条 13 号），
+   body 路径逐条干净取走（`rx=7`，无阻塞、无窗口问题）。反向的"让 ppTask 用内核阻塞 recv(ticks=-1)"
+   是 §2706 已证伪的老路（返回时窗口坍缩 ⇒ LoadProhibited），别再试。
+3. 回退口径：`s3_tx_post_complete_poll()` 里把 `(void)__real_pp_post(23u,0u);`
+   换回 `lmacPostTxComplete();` 即回到 §4495 行为（但 23 号就又投不进去了）。

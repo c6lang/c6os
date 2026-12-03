@@ -445,6 +445,217 @@ __attribute__((section(".flash.rodata"), used))
 static const char s3_txe[] = "[txe] g=%u t=%u a=%u b=%x s=%x c=%x\n";
 
 /* ==========================================================================
+ * §4496 ★★★★★ **P0 取证 + P1 修法：代发投出去的消息码不是 23。**
+ *
+ * §4495 之后的断点（真板 capF1/capWK1，200 s，rst=1~2）：
+ *   `[tf] rq==pbc+4 rwq==swq==pbc pcn=0 s23=1 s16=0 po=10..16 ry=4..16 ok=2..8`
+ *   `[th] h == t == po`（每一条 put 都被取走）、`qget` 从第 1 轮起不动、`r23=0/0`。
+ * 第一版只读取证（capWK1）定案三条：
+ *   · `[pp] ifl` 每轮 +4000 且 `heal/rom` 每轮 +1~2 ⇒ 代发闸门**在工作**，
+ *     `lmacPostTxComplete()` 确实被叫到（`rom` 与 `po`/`h`/`t` 同步涨）；
+ *   · 队列因此每轮被填满又被取空 ⇒ 消费侧也在跑；
+ *   · 而 `[txr] r23=0/0` —— ppTask **一次都没收到 23 号**。
+ * ⇒ 队列里那条消息的**码不是 23**。ROM `lmacPostTxComplete`(0x40005358)
+ *   在本 ROM 里投的不是 23 号（只有跳表 idx 23 才进 `lmacProcessTxComplete`），
+ *   所以 TX-done 链从来没被触发：`[t3] eb=` 每帧 +0x1B0(432B) 泄漏。
+ *
+ * P1 修法（**一处**）：代发不再绕 ROM，直接用库自己的 `pp_post` 投 23 号，
+ * 与库内 `lmacPostTxComplete` 的语义（`pp_post(23,0)`）一致；受理仍在
+ * ppTask 上下文（红线①：端口绝不调 `lmacProcessTxComplete`）。
+ *
+ * 只读取证保留（每轮打印增量，**按启动锚定**，见 `S3_PQ_EPOCH`）：
+ *   `[pq]` 消费侧：rx 总/23/16、重试迭代/成功/正常退出/不一致
+ *   `[py]` body 在重试返回后看到的 (item, r) —— §2706 帧损坏检查
+ *   `[ps]` 投递侧：两条 put 分支条数、23 的 (cb,ret,ca,sig)
+ *   `[pg]` 代发闸门每步计数 + 代发后 `pp_sig_cnt[23]`/队列深度/`pp_sig_cnt[13]`
+ *   `[pc]` ppTask 收到的码环 16×((count_pre<<8)|code)
+ * 布局（60 字，RTC 0x50001010..0x500010FC：全仓未占用，ctx.S 只到 0x5000100C）：
+ *   [0] magic  [1] rx 环下标  [2] rx 总  [3] rx23  [4] rx16
+ *   [5] 重试迭代  [6] 内层成功  [7] 外层正常退出  [8] 内层成功但外层非 0
+ *   [9..10] 最近一次重试 外层/内层 看到的返回值
+ *   [11] body 重试返回后看到的 item  [12] 同点的 r  [13] 该点命中次数
+ *   [14] try_put 分支投递数  [15] 该分支最近码  [16] 阻塞 put 分支投递数
+ *   [17] 23 投递数  [18] 23 成功数  [19] 23 在途标志
+ *   [20..31] 23 投递环 4×(cb, ret, ca, sig)
+ *   [32] 代发后 sig23  [33] 代发后队列深度  [34] 代发成功数  [35] 代发后 sig13
+ *   [36..51] rx 码环 16×((count_pre<<8)|code)
+ *   [52] 代发调用  [53] 位为 0  [54] 队列全局 0/基址坏  [55] 无可投 k
+ *   [56] e==0 或 st!=1  [57] 在途闸门  [58] 自愈  [59] 已投递
+ * 启动锚：`0x500007F0` 落在 start.S 的清零区(0x200..0x7FF)内 ⇒ 每次启动为 0，
+ * 第一次取样时清零整块并盖 magic ⇒ **绝对值只来自本次启动**（RTC 慢存不复位，
+ * 上一版把跨启动的累积当成单次启动的证据，已作废）。
+ * **不新增任何 .bss/.data**（DRAM 余量 < 64B）；帮手全在 flash，IRAM 只多两处 call8。 */
+#define S3_PQ         ((volatile u32 *)0x50001010u)
+#define S3_PQ_EPOCH   ((volatile u32 *)0x500007F0u)
+#define S3_PQ_MAGIC   0x50513031u
+#define S3_PQ_READY() (S3_PQ[0] == S3_PQ_MAGIC && S3_PQ_EPOCH[0] == S3_PQ_MAGIC)
+
+extern unsigned char pp_sig_cnt[];
+
+__attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
+static void s3_pq_init(void)
+{
+    volatile u32 *p = S3_PQ;
+    u32 i;
+    for (i = 0u; i < 60u; i++) { p[i] = 0u; }
+    p[0] = S3_PQ_MAGIC;
+    S3_PQ_EPOCH[0] = S3_PQ_MAGIC;
+}
+
+/* ---- 投递侧：两条 put 分支都记。pp_post 走的是**阻塞**分支
+ *（IDF 的第三个参数是 `BaseType_t *hptw`，c6LOS 把它当 ticks） ---- */
+__attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
+void s3_pq_pre(void *q, const void *item, u32 blk)
+{
+    volatile u32 *p = S3_PQ;
+    u32 code, i, cb;
+
+    if (!S3_PQ_READY()) { s3_pq_init(); }
+    if (item == 0 || q == 0) { return; }
+    if ((u32)q != *(volatile u32 *)(void *)0x3fcef904u) { return; }
+    code = (u32)*(const volatile u8 *)item;
+    if (blk == 0u) {
+        p[14] = p[14] + 1u;
+        p[15] = code;
+    } else {
+        p[16] = p[16] + 1u;
+    }
+    if (code != 23u) { return; }
+    p[17] = p[17] + 1u;
+    p[19] = 0x2300u;                       /* 在途：put 后由 s3_pq_post 收 */
+    i = 20u + ((p[17] - 1u) & 3u) * 4u;
+    cb = *(volatile u32 *)(void *)((u8 *)q + 24u);
+    p[i]      = cb;                        /* 投递前 count */
+    p[i + 1u] = 0xFFFFFFFFu;               /* ret：put 后回填 */
+    p[i + 2u] = 0u;                        /* ca：put 后回填 */
+    p[i + 3u] = (u32)pp_sig_cnt[23];       /* 库的合并闸门（投递前） */
+}
+
+__attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
+void s3_pq_post(int ret)
+{
+    volatile u32 *p = S3_PQ;
+    u32 i, xq;
+
+    if (!S3_PQ_READY()) { return; }
+    if (p[19] != 0x2300u) { return; }
+    p[19] = 0u;
+    i = 20u + ((p[17] - 1u) & 3u) * 4u;
+    p[i + 1u] = (u32)(int)ret;
+    /* 队列全局与 count 一律**重新物化**（put 是 windowed 调用，寄存器不可信） */
+    xq = *(volatile u32 *)(void *)0x3fcef904u;
+    p[i + 2u] = (xq >= 0x3F000000u && xq < 0x40000000u)
+                ? *(volatile u32 *)(void *)(xq + 24u) : 0xFFFFFFFFu;
+    if (ret == 0) { p[18] = p[18] + 1u; }
+}
+
+/* ---- 消费侧 ---- */
+__attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
+void s3_pq_rx(u32 code, u32 cb)
+{
+    volatile u32 *p = S3_PQ;
+    u32 i;
+
+    if (!S3_PQ_READY()) { s3_pq_init(); }
+    p[2] = p[2] + 1u;
+    if (code == 23u) { p[3] = p[3] + 1u; }
+    else if (code == 16u) { p[4] = p[4] + 1u; }
+    i = p[1] & 15u;
+    p[36u + i] = ((cb & 0xFFFFu) << 8) | (code & 0xFFu);
+    p[1] = p[1] + 1u;
+}
+
+/* body 在 `s3_recv_retry()` 返回之后看到的东西（§2706：跨阻塞点的值不可信）。 */
+__attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
+void s3_pq_body(u32 r, u32 item)
+{
+    volatile u32 *p = S3_PQ;
+
+    if (!S3_PQ_READY()) { s3_pq_init(); }
+    p[11] = item;
+    p[12] = r;
+    p[13] = p[13] + 1u;
+}
+
+/* 重试循环：内层记"我自己看到的结果"，外层记"调用返回后我看到的结果"。 */
+__attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
+void s3_pq_ry_in(u32 inner_r)
+{
+    volatile u32 *p = S3_PQ;
+
+    if (!S3_PQ_READY()) { s3_pq_init(); }
+    p[5] = p[5] + 1u;
+    p[10] = (u32)(int)inner_r;
+    if (inner_r == 0u) { p[6] = p[6] + 1u; }
+}
+
+__attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
+void s3_pq_ry_out(u32 outer_r)
+{
+    volatile u32 *p = S3_PQ;
+
+    if (!S3_PQ_READY()) { s3_pq_init(); }
+    p[9] = (u32)(int)outer_r;
+    if (p[10] == 0u && outer_r != 0u) { p[8] = p[8] + 1u; }
+    if (outer_r == 0u) { p[7] = p[7] + 1u; }
+}
+
+/* 代发之后：库的 pp_post 到底有没有把 sig/队列推进（P1 的直接判据）。 */
+__attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
+void s3_pq_rom(void)
+{
+    volatile u32 *p = S3_PQ;
+    u32 xq, c;
+
+    if (!S3_PQ_READY()) { s3_pq_init(); }
+    p[32] = (u32)pp_sig_cnt[23];
+    p[35] = (u32)pp_sig_cnt[13];
+    xq = *(volatile u32 *)(void *)0x3fcef904u;
+    c = (xq >= 0x3F000000u && xq < 0x40000000u)
+        ? *(volatile u32 *)(void *)(xq + 24u) : 0xFFFFFFFFu;
+    p[33] = c;
+    if (p[32] != 0u && c != 0u && c != 0xFFFFFFFFu) { p[34] = p[34] + 1u; }
+}
+
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf0[] =
+    "[pq] rx=%u r23=%u r16=%u it=%u iok=%u ex=%u bad=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf1[] =
+    "[py] or=%d ir=%d bi=%x br=%d bn=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf2[] =
+    "[ps] t=%u lc=%u b=%u p23=%u ok=%u cb=%u ret=%d ca=%u sig=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf4[] =
+    "[pg] tx=%u s23=%u c=%u ok=%u s13=%u n=%u bz=%u nq=%u ne=%u es=%u ifl=%u heal=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf3[] = "[pc] %08x %08x %08x %08x %08x %08x %08x %08x\n";
+
+__attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
+void s3_pq_print(void)
+{
+    volatile u32 *p = S3_PQ;
+    u32 i, j;
+
+    if (!S3_PQ_READY()) {
+        s3_ets_printf("[pq] none\n");
+        return;
+    }
+    s3_ets_printf(s3_pqf0, p[2], p[3], p[4], p[5], p[6], p[7], p[8]);
+    s3_ets_printf(s3_pqf1, (int)p[9], (int)p[10], p[11], (int)p[12], p[13]);
+    i = (p[17] != 0u) ? (20u + ((p[17] - 1u) & 3u) * 4u) : 20u;
+    s3_ets_printf(s3_pqf2, p[14], p[15], p[16], p[17], p[18],
+                  p[i], (int)p[i + 1u], p[i + 2u], p[i + 3u]);
+    s3_ets_printf(s3_pqf4, p[59], p[32], p[33], p[34], p[35], p[52], p[53],
+                  p[54], p[55], p[56], p[57], p[58]);
+    for (j = 0u; j < 16u; j = j + 8u) {
+        s3_ets_printf(s3_pqf3, p[36u + j], p[37u + j], p[38u + j], p[39u + j],
+                      p[40u + j], p[41u + j], p[42u + j], p[43u + j]);
+    }
+}
+
+/* ==========================================================================
  * §4494 ★★★★★ **P1：完成位还在、bit7 事件却从不置起 ⇒ 端口代发 23 号消息。**
  *
  * §4493 的 P0 真板取证（/tmp/capP0.txt，200 s，md5 cc3c2932）：
@@ -467,21 +678,25 @@ static const char s3_txe[] = "[txe] g=%u t=%u a=%u b=%x s=%x c=%x\n";
 __attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
 void s3_tx_post_complete_poll(void)
 {
-    extern void lmacPostTxComplete(void);
-    extern unsigned char pp_sig_cnt[];
-    u32 b, i, k, e;
+    extern int __real_pp_post(unsigned int ppq, unsigned int data);
+    volatile u32 *pq;
+    u32 b, i, k, e, st;
 
+    /* §4496 P0 只读：代发闸门走到哪一步（每轮打印增量，不改变控制流）。 */
+    pq = S3_PQ;
+    if (!S3_PQ_READY()) { s3_pq_init(); pq = S3_PQ; }
+    pq[52] = pq[52] + 1u;
     b = *(volatile u32 *)(void *)0x60033CB0u & 0xFu;
-    if (b == 0u) { return; }
+    if (b == 0u) { pq[53] = pq[53] + 1u; return; }
     /* ppTask 的队列句柄还没被库写出来（未 init 完）时绝不能投递。 */
-    if (*(volatile u32 *)(void *)0x3fcef904u == 0u) { return; }
+    if (*(volatile u32 *)(void *)0x3fcef904u == 0u) { pq[54] = pq[54] + 1u; return; }
     i = *(volatile u32 *)(void *)0x3ff1ee58u;
-    if (i < 0x3f000000u || i >= 0x40000000u) { return; }
+    if (i < 0x3f000000u || i >= 0x40000000u) { pq[54] = pq[54] + 1u; return; }
     for (k = 0u; k < 4u; k++) {
         if ((b & (1u << k)) == 0u) { continue; }
         e = *(volatile u32 *)(void *)(i + k * 40u);
-        if (e == 0u) { continue; }
-        if (*(volatile u8 *)(void *)(i + k * 40u + 18u) != 1u) { continue; }
+        st = (u32)*(volatile u8 *)(void *)(i + k * 40u + 18u);
+        if (e == 0u || st != 1u) { pq[56] = pq[56] + 1u; continue; }
         /* §4495 ★★★★★ **P0 回归修法：只在"这一发真的会入队"时才调 ROM。**
          *
          * 症状（/tmp/capC1.txt，200 s，md5 f767e365）：`[conn]` 行 = 0，
@@ -513,13 +728,25 @@ void s3_tx_post_complete_poll(void)
             u32 q = *(volatile u32 *)(void *)0x3fcef904u;
             if (q >= 0x3F000000u && q < 0x40000000u
                 && *(volatile u32 *)(void *)(q + 24u) != 0u) {
+                pq[57] = pq[57] + 1u;
                 return;             /* 有一条在途，库会合并，本次不发 */
             }
             pp_sig_cnt[23] = 0u;    /* 队列空 ⇒ 上次投递丢了，重发 */
+            pq[58] = pq[58] + 1u;
         }
-        lmacPostTxComplete();
+        pq[59] = pq[59] + 1u;       /* 已投递（放在调用前：调用后寄存器不可信） */
+        /* §4496 ★★★★★ **P1：直接投 23 号，不再绕 ROM。**
+         * `[txr] r23=0/0` + `[th] h==t==po` ⇒ 队列每轮被填满又取空，可取到的
+         * 从来不是 23 号 ⇒ ROM `lmacPostTxComplete`(0x40005358) 在本 ROM 里
+         * 投的不是 23 号，跳表 idx 23 永远不进 ⇒ TX-done 链不跑、eb 每帧
+         * +0x1B0 泄漏。这里用库自己的 `pp_post(23u,0u)`，语义与库内
+         * `lmacPostTxComplete` 应做的完全一致；受理仍在 ppTask 上下文。
+         * 回退：把这一行换回 `lmacPostTxComplete();` 即可。 */
+        (void)__real_pp_post(23u, 0u);
+        { extern void s3_pq_rom(void); s3_pq_rom(); }
         return;
     }
+    pq[55] = pq[55] + 1u;
 }
 
 /* 诊断：把库的回调序列记进 RTC 慢存（0x50000000 区，CPU/看门狗复位都不丢），
@@ -2470,9 +2697,16 @@ static int osi_queue_send(void *qh, void *item, u32 ticks)
     { extern volatile u32 g_s3_qput; g_s3_qput = g_s3_qput + 1u; }
 #endif
     if (ticks == 0u) {
+        { extern void s3_pq_pre(void *q, const void *item, u32 blk);
+          s3_pq_pre((void *)q, item, 0u); }
         r = s3_w2c_queue_try_put((void *)&q->q, item);
+        { extern void s3_pq_post(int ret); s3_pq_post(r); }
     } else {
+        /* §4496：pp_post 走的是这条（IDF 第三参是 hptw，被当成 ticks）。 */
+        { extern void s3_pq_pre(void *q, const void *item, u32 blk);
+          s3_pq_pre((void *)q, item, 1u); }
         r = s3_w2c_queue_put((void *)&q->q, item, w_ticks(ticks));
+        { extern void s3_pq_post(int ret); s3_pq_post(r); }
     }
     if (r != 0) {
         { extern volatile u32 g_s3_put_bad; g_s3_put_bad = g_s3_put_bad + 1u; }
@@ -3055,6 +3289,10 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
         extern int s3_recv_retry(void *kq, void *item, u32 ticks);
         /* §2706 队列指针/出参一律从 .bss 取，不再依赖桥返回后的寄存器 */
         r = s3_recv_retry((void *)g_recv_q_v, (void *)g_recv_item_v, ticks);
+        /* §4496 P0：重试返回后本帧看到的 (r, item) —— item 若被打成 0，
+         * 下面就跳过 §4493 的取码块（这正是"收到了却不记录"的一种成因）。 */
+        { extern void s3_pq_body(u32 r, u32 item);
+          s3_pq_body((u32)(int)r, (u32)item); }
     }
 #endif
     /* §1878 这里原来写 QDIAG[1..3]（-r/ticks/count），失败信息已由
@@ -3065,6 +3303,9 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
         u32 cd = (u32)*(volatile u8 *)item;
         if (cd == 23u) { s3_txp0_rec(S3P0_R23, 0xFFu); }
         else if (cd == 16u) { s3_txp0_rec(S3P0_R16, 0xFFu); }
+        /* §4496 P0 只读：取到的是什么码、取之前的队列深度（flash 帮手，省 IRAM） */
+        { extern void s3_pq_rx(u32 code, u32 cb);
+          s3_pq_rx(cd, g_recv_cnt_pre); }
     }
 #ifdef S3_RECV_DIAG
     { extern int s3_recv_ret(int r, void *item); return s3_recv_ret(r, item); }
@@ -3467,6 +3708,8 @@ static int s3_recv_retry_once(void)
     if (r == 0) {
         g_s3_ryok = g_s3_ryok + 1u;
     }
+    /* §4496 P0 只读：本帧（内层）看到的 try_get 结果 */
+    { extern void s3_pq_ry_in(u32 inner_r); s3_pq_ry_in((u32)(int)r); }
     return r;
 }
 __attribute__((section(".flash.text")))
@@ -3509,7 +3752,12 @@ int s3_recv_retry(void *kq, void *item, u32 ticks)
         p_[13] = (u32)item;     /* 0x50000E54 */
     }
     for (;;) {
-        if (s3_recv_retry_once() == 0) {
+        /* §4496 P0 只读：把"调用返回后外层看到的值"与内层写在 RTC 的
+         * 成功标志一起记下来。两者不一致 ⇒ 返回值在经过一次阻塞点之后
+         * 不可信，循环就永远不会退出（本轮 P0 的核心判据）。 */
+        int rr = s3_recv_retry_once();
+        { extern void s3_pq_ry_out(u32 outer_r); s3_pq_ry_out((u32)rr); }
+        if (rr == 0) {
             return 0;
         }
         s3_w2c_task_delay(1);
@@ -14012,6 +14260,8 @@ void s3_conn_once(void)
                                   *(volatile u32 *)0x60033CACu,
                                   *(volatile u32 *)0x60034320u,
                                   (u32)pp_sig_cnt[23], pcn_);
+                    /* §4496 P0：投递侧 / 消费侧 / 重试循环 / 代发闸门 的增量判据。 */
+                    { extern void s3_pq_print(void); s3_pq_print(); }
                     /* §4493 P0：三量环的判据行 + 环内原始样本（新样本才打）。 */
                     {
                         volatile u32 *r_ = S3_TXP0;
