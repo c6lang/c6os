@@ -157,3 +157,37 @@ What is scheduled instead:
 So: "no page table/MMU" is correct; it is not being hand-waved as implemented.
 The plan is software page permissions + process contexts + optional separate
 address spaces, and the limits must be stated in any performance/security claim.
+
+## Translation-time software MMU (X2c option)
+
+The user's proposal is valid in principle: x64lang can lower **every guest
+memory access** to a call such as `x64_mmu_load(process, vaddr, size,
+access_kind)` / `x64_mmu_store(...)`, which consults a per-process page table
+and returns a host pointer (or traps). This is a **software MMU**, not a
+hardware one, but it can provide address-space isolation:
+
+- Each process gets a page table mapping guest virtual pages to physical
+  offsets in the runtime's memory (or to a separate wasm memory).
+- A context switch installs the process's page table; the same guest virtual
+  address can map to different physical pages in different processes.
+- Permissions (PROT_NONE/READ/WRITE/EXEC) are checked in the helper; mprotect
+  updates them; a violation traps deterministically.
+- COW for fork: shared physical pages are marked read-only; a write helper
+  copies the page, updates the table and retries. No hardware page fault is
+  needed, but every write goes through the check.
+- Isolation is only as strong as the TCB: every load/store/call, stack access,
+  syscall copy-in/out, atomics and vector access must go through the MMU, and
+  guest code must never receive a raw host pointer. One linear memory contains
+  all physical pages, so a bug in the helper/runtime can break isolation; this
+  is not hardware-grade security.
+- Performance: a page-table/TLB lookup per access is much more expensive than
+  the current window-range check. The benchmark must report both (a) current
+  range-check and (b) software-MMU checked access, with a software TLB fast path
+  and a worst-case page walk. Do not promise native-MMU speed.
+- On a no-MMU MCU (S3), the same software MMU is the only option; it still does
+  not give hardware fault isolation or a privileged kernel.
+
+Acceptance for the POC: two processes map the same virtual address to different
+physical pages; process A cannot read process B's page even though both live in
+one wasm memory; mprotect PROT_NONE traps; a COW write is copied; benchmark
+reports ns/access and page-walk/TLB-hit split.
