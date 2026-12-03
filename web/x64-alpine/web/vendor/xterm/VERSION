@@ -1,0 +1,10 @@
+@xterm/xterm 6.0.0
+source:   npm pack @xterm/xterm@6.0.0  (registry.npmjs.org)
+license:  MIT (see LICENSE, vendored verbatim)
+files:    xterm.js   (= package/lib/xterm.js, UMD build; global `Terminal`)
+          xterm.css (= package/css/xterm.css)
+          11184c135df5826557d5b63d82028d1f28d9ea9b0e60aa0c3e60c6a36bb6a2a9  xterm-xterm-6.0.0.tgz
+          ba2ccd21cae87d6f6dbcfc420cddb3cb744a19eb053e2f27c15d12104e3cd06faa529c83696108f626bd967c138ad894d436d6e302d0700fef16b5738e056477  xterm.js (sha512)
+          cf53598cf599479e4a6fc37fb67507d595328654c02e61ba568f775897738e8dff1ba36c5367ef7f50f21ca5c27d6b850c5a990c6f6ef407b231c2888e818447  xterm.css (sha512)
+note:     vendored on purpose — the page must never load from a CDN; GitHub Pages
+          deployments have to work offline apart from the relay/LLM egress.
