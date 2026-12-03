@@ -63,7 +63,6 @@ native/hardware-MMU and S3 follow only after the wasm numbers are in.
 - Bitmap indexing must cover image/stack/heap/mmap and guard windows without
   overflowing the wasm memory.
 - If wasm branch cost negates the call savings, report it; do not hide.
-EOF
 ## W1 result (2026-12-04)
 
 Working copy `/tmp/x64lang-wasmopt2`; not yet merged to the real x64lang tree.
@@ -92,3 +91,43 @@ unaffected.
 W2 should add a 1024-entry 4-way (or 1024 direct-mapped) TLB, block permissions,
 syscall copy-in/out completeness and COW refcounts; W3 then locks the benchmark
 gate.
+
+## W2 result (recovered after an interrupted worker, 2026-12-04)
+
+Working copy `/tmp/x64lang-wasmopt3`; still not merged to the real x64lang
+tree. The worker was interrupted before its final report, so the results below
+were re-run from its working copy (`/tmp/w2-mmu-recover.log`).
+
+- **Inline TLB capacity**: 1024-entry direct-mapped fast TLB (read/write
+  split), plus a 4-way level-1 C TLB that grows on demand (256 -> 1024 sets
+  for a 4096-page loop). The 1024-page cold fixture now fits: MMU cold
+  **8.40 ns/access** p50 / 8.46 p95, versus direct 8.73 / 9.00. The previous
+  W1 thrash (+3.1 ns) is gone.
+- **64 KiB block summaries + 2 MiB block TLB**: a 2 MiB map publishes 32
+  uniform blocks; an identical mprotect skips 32 blocks and changes no PTE;
+  changing one page retires exactly that block's summary (31 skipped). A 32 MiB
+  map (8192 pages) grows the TLB and maps in one call.
+- **Syscall buffers**: read/clock_gettime/fstat/poll/ioctl/nanosleep/arch_prctl
+  and other out-params now go through the page table; a PROT_READ, PROT_NONE or
+  unmapped buffer returns `-EFAULT` (three fixtures) instead of trapping, and
+  COW out-parameters are copied before the host stores.
+- **COW refcounts**: parent + two children share one frame (refcount 3); a
+  child write copies once (original drops to 2, copy is private); parent stays
+  at 1 after its own write. COW cost in the 64-page fixture is **2980 ns/page**
+  (down from ~13.6 us/page in X2d).
+- **PROT_EXEC**: recorded in the PTE and enforced at the host fetch API
+  (non-executable and PROT_NONE fetches fault, R|X succeeds). Translated wasm
+  still has no guest instruction-fetch path, so this is an API/loader check,
+  not a claim that x86 code can execute from a guest page.
+- `tests/mmu_sw.sh`: **156 ok, 0 fail, PASS**; module sizes hello-mmu 19883 B,
+  mmu-all 36201 B, bench-hot-mmu 21217 B, bench-cold-mmu 21224 B,
+  bench-mprotect-mmu 22101 B. Default (non-MMU) `tests/run.sh`: 560 ok, 1 skip;
+  the only failure is the pre-existing `tests/m3_cache.sh`, reproduced on a
+  pristine copy.
+- mprotect through the MMU path measures 131 ns/op in this fixture (direct
+  window path 1170 ns/op in the same run; do not compare across machines).
+
+Remaining W2 gaps, stated honestly: no 4-way fast TLB (1024 direct-mapped is
+enough for the cold fixture but conflicts on a >4 MiB hot working set); no
+RELRO-specific write protection; no guest instruction fetch. W3 should pin the
+final numbers and verify no default-mode drift before this is merged.
