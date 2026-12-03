@@ -13248,6 +13248,25 @@ static const char s3_tff[] =
 __attribute__((section(".flash.rodata"), used))
 static const char s3_thf[] =
     "[th] buf=%x sz=%u cap=%u h=%u t=%u c=%u m=%x wg=%u wp=%u\n";
+/* §4492 ★★★★★ **P0 三问 + P2 判据的只读取证行（每轮一次，flash 侧打印）。**
+ *
+ *   en  = `0x60033C38`（MAC 中断使能掩码；P0-① 有没有被库改写）
+ *   ev  = `0x60033C3C`（MAC 事件寄存器当时值；P0-③ bit7 现在还在不在）
+ *   or  = `g_s3_macev_or`（ISR 每次读事件后的按位或；**历史出现过哪些位**）
+ *   b0  = `0x60033CB0`（`hal_mac_get_txq_state(2)` 读的就是它的低 4 位；
+ *         0⇒没有待处理的完成位⇒lmacProcessTxComplete 无事可做）
+ *   a8  = `0x60033CA8`（txq0/1 状态/清除口，取证用，只读）
+ *   ac  = `0x60033CAC`（txq2 的 W1C 清除口；读它不会清位）
+ *   pmd = `0x60034320`（q0 PMD；[15:12] 0=TxSuccess 1=RtsError 4=TxError 5=AckTimeout）
+ *   s23 = 库的 `pp_sig_cnt[23]`（合并闸门）
+ *   c   = xphyQueue 实时深度（0 且 s23!=0 ⇒ 闸门卡死，§4492 会自愈）
+ *
+ * `evor`（[td] 里那个）是 §2543 在 `hal_mac_tx_set_ppdu` 之后 256 次紧采样，
+ * **窗口在 kick 之后、完成之前**，采不到 bit7 是正常的 —— 要用 `or` 判定
+ * "历史上有没有出现过 bit7"，用 `ev` 判定"现在是否还挂着"。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_txf[] =
+    "[tx] en=%x ev=%x or=%x b0=%x a8=%x ac=%x pmd=%x s23=%u c=%u\n";
 /* §4120 TX 完成采样：n / 状态位 / 4 个队列 PMD 原字 / PMD[15:12]（0=ACK ok,
  * 5=AckTimeout）。 */
 __attribute__((section(".flash.rodata"), used))
@@ -13753,6 +13772,19 @@ void s3_conn_once(void)
                     const volatile u32 *o = (const volatile u32 *)(void *)(pbc_ + 4u);
                     s3_ets_printf(s3_thf, o[0], o[1], o[2], o[3], o[4],
                                   o[5], o[6], o[7], o[8]);
+                }
+                /* §4492 P0 三问取证（只读寄存器，每轮一次）。 */
+                {
+                    extern volatile u32 g_s3_macev_or;
+                    s3_ets_printf(s3_txf,
+                                  *(volatile u32 *)0x60033C38u,
+                                  *(volatile u32 *)0x60033C3Cu,
+                                  (u32)g_s3_macev_or,
+                                  *(volatile u32 *)0x60033CB0u,
+                                  *(volatile u32 *)0x60033CA8u,
+                                  *(volatile u32 *)0x60033CACu,
+                                  *(volatile u32 *)0x60034320u,
+                                  (u32)pp_sig_cnt[23], pcn_);
                 }
             }
         }
@@ -19164,6 +19196,43 @@ int s3_pp25_dispatch(void)
     return 0;
 }
 
+/* §4492 ★★★★★ **把卡死的 pp_sig_cnt 闸门解开（TX-done 链真正的断点）。**
+ *
+ * 本轮 P0 定案（capV1，md5 见报告）：
+ *   · `[t4]/[t5] ev=80 e7=1` ⇒ `0x60033C3C` bit7 **确实被置起**（TX-done 有发生）；
+ *     `[td] evor=0` 只是 §2543 采样窗口在 kick 之后 256 次读，采不到完成时刻，
+ *     不是"事件没置起"。
+ *   · 端口手动分派已把它消费了 **24 次**：`[td] td=24`（`__wrap_pp_post` 放行
+ *     ppq23/16 且 data==0 的次数）。
+ *   · 但 `[tf] s23=1 s16=0`、`[th] h=11 t=11 c=0 sz=8`、`[td] qput=11 qget=11`
+ *     ⇒ 11 条消息全部投递并被 ppTask 取空，`pp_sig_cnt[23]` 却仍是 1：
+ *     那只可能是"某次 pp_post(23) 把计数器 +1 了、消息却没进这条队列"（首次投递
+ *     时 `xphyQueue` 还是上一轮/未建好）。此后 `pp_post` 的合并闸门
+ *     （反汇编 0x420297e5 `beqz a2` 不成立就 intr_unlock 直接返回）
+ *     把**之后每一次** `pp_post(23,0)` 全部吞掉 ⇒ ppTask 永远收不到 23 号消息
+ *     ⇒ `lmacProcessTxComplete` 一次都不跑 ⇒ 无 `lmacTxDone`/`pp_post(16)`/
+ *     `ppProcTxDone` ⇒ eB 不回收（`[t3] eb=` 每条 +0x1B0、`[lt] f` 每条 -432）。
+ *
+ * 判据与动作（**只在队列确实为空时**才动手，绝不让同一条信号进队两次）：
+ *   `xphyQueue != 0 && count(xphyQueue) == 0 && pp_sig_cnt[sig] != 0`
+ *   ⇒ 这个计数已经没有对应的在途消息（丢了/上次 255 下溢），清零后让
+ *     本次 `__real_pp_post` 正常入队。队列非空时原样放行，不改变库语义。
+ * 该条件对"计数器下溢到 255"同样自愈。
+ * 放 `.flash.text`：IRAM 只剩 0xC0 字节（`_text_end=0x40388640`），
+ * IRAM 侧只留一次 call8；本函数不新增任何 .bss/.data。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_pp_gate_unstick(u32 sig)
+{
+    extern unsigned char pp_sig_cnt[];
+    volatile u32 *xq = (volatile u32 *)0x3fcef904u;
+    u32 q = *xq;
+    if (q < 0x3F000000u || q >= 0x40000000u) { return; }
+    /* WQ{self,+4:OsQueue{buf@0,sz@4,cap@8,h@12,t@16,count@20}}
+     * ⇒ WQ 基址 +24 = OsQueue.count（[th] 的 c= 同一格，实板长期验证）。 */
+    if (*(volatile u32 *)(void *)(q + 24u) != 0u) { return; }
+    if (pp_sig_cnt[sig] != 0u) { pp_sig_cnt[sig] = 0u; }
+}
+
 int __wrap_pp_post(unsigned int ppq, unsigned int data)
 {
     s3_wrap_bump(7u);
@@ -19206,6 +19275,9 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
         if (ppq == 23u || ppq == 16u) {
             extern volatile u32 g_s3_td_post;
             g_s3_td_post = g_s3_td_post + 1u;
+            /* §4492：闸门卡死时把计数器清零，否则这一发会被库的
+             * `pp_sig_cnt` 合并闸门静默丢掉（详见上面的 s3_pp_gate_unstick）。 */
+            s3_pp_gate_unstick(ppq);
         } else {
             return 0;
         }
