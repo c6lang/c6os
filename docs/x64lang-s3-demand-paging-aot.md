@@ -1,8 +1,15 @@
 # S3 demand-paging / AOT feasibility for x64lang and uya-agent
 
-Status: feasibility note, 2026-12-04. This is an analysis, not an implemented
-milestone. It answers whether compressed demand paging or AOT can make the real
-x86_64 `uya-agent` TUI run on the connected ESP32-S3.
+Status: feasibility note, 2026-12-04. This document analyzes the **browser/Node
+wasm artifact** only. Correction: the S3 target is not `uya-agent-tui.wasm`;
+the S3 target is x64lang-compiled native Xtensa code. See
+`docs/x64lang-s3-native-agent.md` for that design. The wasm memory-floor
+analysis here remains valid for any attempt to interpret the wasm artifact on
+an MCU, but it is not the S3 delivery plan.
+
+This is an analysis, not an implemented milestone. It answers whether
+compressed demand paging or AOT can make the real x86_64 `uya-agent` TUI run on
+the connected ESP32-S3 **through the wasm artifact**.
 
 ## Baseline
 
