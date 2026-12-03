@@ -39,6 +39,14 @@ The chat path needed one real runtime fix: `wasm/x64_runtime.c` had
 it to 1024 (x64lang commit `0e7770b`) changed the canonical chat result from
 guest exit 3 to exit 0 with `pong`; the rest of the change set is unrelated.
 
+Real network (not mock): the native one-shot reference reaches the configured
+HTTPS OpenAI-compatible endpoint with HTTP 200, leaf
+`1e7c7edf606d6ebc3a1a91dd1a99c3c62b7d0602fd64ab23c07c986320f48c67`, and a
+real `deepseek-v4.1-flash` completion. The canonical one-import wasm real
+network acceptance is recorded separately in
+`docs/c6os-linux-abi-real-network.md`; it must not be inferred from the native
+reference.
+
 Current acceptance:
 
 ```sh
