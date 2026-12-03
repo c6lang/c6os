@@ -64,3 +64,31 @@ native/hardware-MMU and S3 follow only after the wasm numbers are in.
   overflowing the wasm memory.
 - If wasm branch cost negates the call savings, report it; do not hide.
 EOF
+## W1 result (2026-12-04)
+
+Working copy `/tmp/x64lang-wasmopt2`; not yet merged to the real x64lang tree.
+
+- 256-entry direct-mapped inline TLB, split read/write arrays; hit path has no
+  helper call and no permission-bit test; miss calls the existing C slow path.
+- `tests/mmu_sw.sh`: 76 ok, 0 fail, PASS (two processes/same VA different PA,
+  PROT_NONE/RO faults, mprotect RW, COW, image/stack, wasm host tests).
+- Default mode: lifted IR and three wasm artifacts byte-identical to the
+  pre-change lifter; default suite 560 ok, 1 skip (only pre-existing
+  `tests/m3_cache.sh` failure, reproduced on pristine).
+- Bench (1e6 accesses, 15 runs, p50/p95 ns/access):
+
+| fixture | direct | helper-call (X2d) | inline TLB (W1) |
+|---|---:|---:|---:|
+| hot 8 pages | 8.67 / 8.92 | 26.36 / 28.19 | **8.27 / 8.50** |
+| cold 1024 pages | 8.57 / 8.80 | 66.39 / 67.36 | 69.46 / 72.16 |
+| mprotect | 302 / 813 | 294 / 461 | 297 / 495 |
+
+Hot path is 3.2x faster than helper and below the direct window path. The cold
+1024-page loop thrashes a 256-entry direct-mapped TLB (+3.1 ns/access, +4.6%);
+this is an honest capacity tradeoff, not a hidden win. Wasm sizes: hello-mmu
+14999 B, bench-hot-mmu 16343 B, bench-mprotect 17227 B; default budgets
+unaffected.
+
+W2 should add a 1024-entry 4-way (or 1024 direct-mapped) TLB, block permissions,
+syscall copy-in/out completeness and COW refcounts; W3 then locks the benchmark
+gate.
