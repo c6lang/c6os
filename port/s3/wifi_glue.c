@@ -490,6 +490,54 @@ static const char s3_txe[] = "[txe] g=%u t=%u a=%u b=%x s=%x c=%x\n";
 #define S3_PQ_MAGIC   0x50513031u
 #define S3_PQ_READY() (S3_PQ[0] == S3_PQ_MAGIC && S3_PQ_EPOCH[0] == S3_PQ_MAGIC)
 
+/* ==========================================================================
+ * §4497 ★★★★★ **测量自证块（P0：先修"测量本身"，不改任何控制流）。**
+ *
+ * 上一轮报告的"矛盾"：`[py] or=-1 ir=-1` 与 `[pq] it/iok/ex` 同时增长。
+ * 本轮静态复核（基线镜像 `ffa28c9e`，与本节地址一一对应）：
+ *   · 写侧 `s3_pq_ry_in`  @0x42013c4f / `s3_pq_ry_out` @0x42013cef、
+ *     打印侧 `s3_pq_print` @0x42013e13 —— 三者 `l32r` 的字面量**都是
+ *     `0x50001010`**；全镜像扫描 `0x50001010..0x500010FC` 的引用**只落在
+ *     `s3_pq_*`/`s3_tx_post_complete_poll` 这些诊断函数里**（另两处是
+ *     ctx.S 的 0x50001000/08，不在本块内）⇒ 两侧就是**同一份对象**。
+ *   · `or/ir` 是**最后值**（p[9]/p[10]），`it/iok/ex` 是**累计计数**。
+ *     实测 6 个采样点全部满足 `it==2*ex` 且 `iok==ex`：每消费一条消息
+ *     就是"一次失败尝试 + 一次成功尝试"，打印时刻正好落在重入后的失败
+ *     尝试里（随后 delay(1) 阻塞 ~ms），所以最后值恒为 -1。
+ *   · 独立交叉验证：`[tf] ry/ok`（.bss `g_s3_ry/g_s3_ryok`，同一批写侧
+ *     函数里 +1）与 `[pq] it/iok` 在 6 个采样点**逐点相等**
+ *     （4/2, 8/4, 10/5, 12/6, 14/7, 16/8）⇒ 打印侧读到的就是写侧写的那份。
+ *
+ * 为把这条结论变成**可复验的运行时判据**，这里加 4 个自证字（只读写诊断，
+ * 不参与任何控制流；0x500011C0..0x500011CC 全镜像无人引用）：
+ *   [0] 写侧自报的 S3_PQ 基址（写侧自己取 `p` 存进来）
+ *   [1] 写侧函数地址（证明是哪个函数写的）
+ *   [2] 写侧心跳（每次 ry_in +1）
+ *   [3] `s3_recv_retry` 进入次数（重入的直接判据：en-1 = 重入次数）
+ * 判据：`[pn] pb==wb` ⇒ 同一对象；`wc` 跨采样增长 ⇒ 打印侧读到的是新数据
+ * （不是缓存/别名旧副本）；`en>1 且 bn==0` ⇒ 每次成功返回都重入了函数。
+ * ========================================================================== */
+#define S3_PQX        ((volatile u32 *)0x500011C0u)
+#define S3_PQX_BASE   0u   /* 写侧基址 */
+#define S3_PQX_FN     1u   /* 写侧函数地址 */
+#define S3_PQX_BEAT   2u   /* 写侧心跳 */
+#define S3_PQX_ENTER  3u   /* s3_recv_retry 进入次数 */
+
+/* §4497b 判决实验（只读/自报告）——**已上板判决完毕**（`/tmp/capW2b.txt`）：
+ * 上一版 `[pn] en=`（0x500011CC）六个采样点恒定不动，而 `ex` 从 2 涨到 8，
+ * 只有两种解释：(A) 该字写不进（仪器故障）；(B) 函数只进了一次。
+ * 判决：`[po] w3=5a5a0001`（ry_in 每轮覆盖的常量能读回）⇒ **可写，不是仪器
+ * 故障**；`[po] e2=`（换地址 0x50001148 的第二份进入计数）**同样恒定** ⇒
+ * **(B) 成立**：prologue 只进一次，成功返回落在函数内部而不是入口/caller 续点。
+ * 两个地址（0x50001148 起；0x50001108..0x500011CF 全镜像无人引用）：
+ *   [0] 写侧常量探针 0x5B5B0002（写侧每轮覆盖，证明该 16 字节块可写）
+ *   [1] 写侧 ry_in 计数
+ *   [2] **第二份** s3_recv_retry 进入计数（换地址，避免"字坏了"） */
+#define S3_PQY        ((volatile u32 *)0x50001140u)
+#define S3_PQY_PROBE  0u
+#define S3_PQY_RY     1u
+#define S3_PQY_ENTER  2u
+
 extern unsigned char pp_sig_cnt[];
 
 __attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
@@ -582,7 +630,17 @@ __attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
 void s3_pq_ry_in(u32 inner_r)
 {
     volatile u32 *p = S3_PQ;
+    volatile u32 *x = S3_PQX;
+    volatile u32 *y = S3_PQY;
 
+    /* §4497 写侧自证：本函数自己把**自己的基址**写进独立槽（打印侧比对）。 */
+    x[S3_PQX_BASE] = (u32)p;
+    x[S3_PQX_FN] = (u32)(void *)s3_pq_ry_in;
+    x[S3_PQX_BEAT] = x[S3_PQX_BEAT] + 1u;
+    /* §4497b 判决探针：旧进入计数字可写性 + 新地址的写侧常量/计数。 */
+    x[S3_PQX_ENTER] = 0x5A5A0001u;
+    y[S3_PQY_PROBE] = 0x5B5B0002u;
+    y[S3_PQY_RY] = y[S3_PQY_RY] + 1u;
     if (!S3_PQ_READY()) { s3_pq_init(); }
     p[5] = p[5] + 1u;
     p[10] = (u32)(int)inner_r;
@@ -631,19 +689,64 @@ static const char s3_pqf4[] =
     "[pg] tx=%u s23=%u c=%u ok=%u s13=%u n=%u bz=%u nq=%u ne=%u es=%u ifl=%u heal=%u\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_pqf3[] = "[pc] %08x %08x %08x %08x %08x %08x %08x %08x\n";
+/* §4497 自证行：同一快照下的累计量/最后值 + 两侧基址 + 重入次数。
+ * it==2*ex && iok==ex ⇒ 每消费一条消息 = 一次失败尝试 + 一次成功尝试；
+ * pb==wb ⇒ 打印侧与写侧是同一份 S3_PQ；wc 增长 ⇒ 读到的是新数据；
+ * en>1 && bn==0 ⇒ 成功返回后重入了函数（body 从未执行）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf5[] =
+    "[pn] it=%u iok=%u ex=%u bad=%u or=%d ir=%d bn=%u en=%u pb=%x wb=%x wf=%x wc=%u\n";
+/* §4497b 判决行：e2=新地址的进入计数，w3=旧进入计数字（写侧探针覆盖后，
+ * 读到 0x5a5a0001 ⇒ 该字可写 ⇒ "en 不动"是机制不是仪器故障），
+ * w0=写侧常量探针，ry=ry_in 次数。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf6[] = "[po] e2=%u w3=%x w0=%x ry=%u\n";
 
 __attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
 void s3_pq_print(void)
 {
     volatile u32 *p = S3_PQ;
+    volatile u32 *x = S3_PQX;
+    u32 rx_, r23_, r16_, it_, iok_, ex_, bad_;
+    u32 or_, ir_, bn_, pb_, wb_, wf_, wc_, en_;
     u32 i, j;
 
     if (!S3_PQ_READY()) {
         s3_ets_printf("[pq] none\n");
         return;
     }
-    s3_ets_printf(s3_pqf0, p[2], p[3], p[4], p[5], p[6], p[7], p[8]);
-    s3_ets_printf(s3_pqf1, (int)p[9], (int)p[10], p[11], (int)p[12], p[13]);
+    /* §4497 ★ **一次紧邻取样**（中间不插任何调用）：
+     * 上一版每个字段都是在各自 printf 的参数求值里单独 `l32i`，两条行之间
+     * 隔了两次 UART 打印（~8 ms），于是"累计计数"与"最后值"必然对不上。
+     * 这里先把要判读的字全部取进局部变量，[pq]/[py]/[pn] 三行**同源同刻**。 */
+    rx_  = p[2];
+    r23_ = p[3];
+    r16_ = p[4];
+    it_  = p[5];
+    iok_ = p[6];
+    ex_  = p[7];
+    bad_ = p[8];
+    or_  = p[9];
+    ir_  = p[10];
+    bn_  = p[13];
+    pb_  = (u32)p;
+    wb_  = x[S3_PQX_BASE];
+    wf_  = x[S3_PQX_FN];
+    wc_  = x[S3_PQX_BEAT];
+    en_  = x[S3_PQX_ENTER];
+
+    s3_ets_printf(s3_pqf0, rx_, r23_, r16_, it_, iok_, ex_, bad_);
+    /* 注意：or/ir 是**最后值**（不是累计量），不能拿来否定 it/iok/ex。 */
+    s3_ets_printf(s3_pqf1, (int)or_, (int)ir_, p[11], (int)p[12], bn_);
+    /* §4497 单行自证：同一快照里的累计量 + 最后值 + 两侧基址 + 重入次数。 */
+    s3_ets_printf(s3_pqf5, it_, iok_, ex_, bad_, (int)or_, (int)ir_, bn_,
+                  en_, pb_, wb_, wf_, wc_);
+    /* §4497b 判决行（同一快照）。 */
+    {
+        volatile u32 *y = S3_PQY;
+        s3_ets_printf(s3_pqf6, y[S3_PQY_ENTER], x[S3_PQX_ENTER],
+                      y[S3_PQY_PROBE], y[S3_PQY_RY]);
+    }
     i = (p[17] != 0u) ? (20u + ((p[17] - 1u) & 3u) * 4u) : 20u;
     s3_ets_printf(s3_pqf2, p[14], p[15], p[16], p[17], p[18],
                   p[i], (int)p[i + 1u], p[i + 2u], p[i + 3u]);
@@ -3717,6 +3820,20 @@ int s3_recv_retry(void *kq, void *item, u32 ticks)
 {
     extern int s3_w2c_task_delay(u32 ticks);
     (void)ticks;
+    /* §4497 只读诊断：进入次数。
+     * ★ 实测判决（§4497b，两处独立地址 + 可写性探针）：本计数与
+     *   0x50001148 的第二份计数在 6 个采样点**恒定不动**，而 `ex` 从 2 涨到
+     *   8 ⇒ **prologue 每次开机只执行一次**，成功返回既没经过函数入口，也没
+     *   执行 caller 的 continuation（body 的 p[13]/`bn` 永远是 0）。
+     *   ⇒ §4496 的"a0 被还原成调用点"在本镜像上**不成立**；真正的落点在函数
+     *   内部（或 s3_recv_retry_once 内部），a0 的确切值尚未测（下一轮见
+     *   docs/TX-DONE-STATE.md §8.5：retw 前把 a0 存 RTC）。 */
+    {
+        volatile u32 *x = S3_PQX;
+        volatile u32 *y = S3_PQY;
+        x[S3_PQX_ENTER] = x[S3_PQX_ENTER] + 1u;
+        y[S3_PQY_ENTER] = y[S3_PQY_ENTER] + 1u;   /* §4497b：换地址的第二份 */
+    }
     /* §4490 ★★★★★ **qget=1 / lmac=0 / pp=0 的根因（已定案）与根治。**
      *
      * 取证链：RTC 快照证明首次调用时实参是对的
