@@ -468,6 +468,7 @@ __attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
 void s3_tx_post_complete_poll(void)
 {
     extern void lmacPostTxComplete(void);
+    extern unsigned char pp_sig_cnt[];
     u32 b, i, k, e;
 
     b = *(volatile u32 *)(void *)0x60033CB0u & 0xFu;
@@ -481,6 +482,41 @@ void s3_tx_post_complete_poll(void)
         e = *(volatile u32 *)(void *)(i + k * 40u);
         if (e == 0u) { continue; }
         if (*(volatile u8 *)(void *)(i + k * 40u + 18u) != 1u) { continue; }
+        /* §4495 ★★★★★ **P0 回归修法：只在"这一发真的会入队"时才调 ROM。**
+         *
+         * 症状（/tmp/capC1.txt，200 s，md5 f767e365）：`[conn]` 行 = 0，
+         * 且每个 ROM banner 之间只有 ~5 s —— 设备在**反复软复位**
+         * （`rst:0xc (RTC_SW_CPU_RST)`，36 次/200 s）。RTC 现场
+         * （0x50000100 起）：magic=0xBAD0、exccause=29(StoreProhibited)、
+         * excvaddr=0x145、epc1=0x4037977b（port_task_yield 的 S3_SPILL_ALL）、
+         * depc=0x4037842b（`_win_ovf12` 的 `s32e a0,a13,-16`，a13=0x155）。
+         * ⇒ 窗口溢出处理体拿 a13=0x155 当栈写 ⇒ 双异常 ⇒ `_vec_default`
+         *   ⇒ 复位。而 `[conn]` 永远打不出来：round 1 的 `s3_cen_pass()`
+         *   死在半路（`[wk] r=1 s=2` 之后再无 s=3）。
+         *
+         * 触发源是 §4494 的"代发"被放在了 **每 2 ms 一次的泵**里：§4494
+         * 同时取消了 `s3_pm_sample()` 对 `0x60033CB0` 的 W1C，于是第一条
+         * probe 完成后完成位**永久挂着**，此后每次泵都会调一次 ROM
+         * `lmacPostTxComplete()`（windowed）。RTC 累计 `pe=15718/15718`
+         * ⇒ 单次开机 200 s 内上万次 windowed 调用，窗口文件被反复压到溢出，
+         * 迟早落在一个 a13 不是合法栈指针的帧上。
+         *
+         * 修法：用**库自己的合并闸门** `pp_sig_cnt[23]` 做门（反汇编
+         * `420297e5: l8ui a2,a4,0 / beqz`：非 0 时 `pp_post` 直接
+         * intr_unlock 返回、根本不入队）。所以"闸门非 0 还去调 ROM"
+         * 与"不调"在库语义上**完全等价**，只是白白付一次 windowed 调用。
+         * 闸门为 0 才调 ⇒ 稳态下每次完成只调 1 次（此前是 ~2000 次/秒）。
+         *
+         * 保留 §4492 的卡死自愈语义：若闸门非 0 **但队列为空**，说明那条
+         * 信号已经丢了（不是"在途"），清零后照常投递；队列非空一律不发。 */
+        if (pp_sig_cnt[23] != 0u) {
+            u32 q = *(volatile u32 *)(void *)0x3fcef904u;
+            if (q >= 0x3F000000u && q < 0x40000000u
+                && *(volatile u32 *)(void *)(q + 24u) != 0u) {
+                return;             /* 有一条在途，库会合并，本次不发 */
+            }
+            pp_sig_cnt[23] = 0u;    /* 队列空 ⇒ 上次投递丢了，重发 */
+        }
         lmacPostTxComplete();
         return;
     }
