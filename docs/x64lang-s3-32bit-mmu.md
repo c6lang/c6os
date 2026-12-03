@@ -187,6 +187,49 @@ So "Flash XIP + on-demand decode" is a valid direction for code storage, but it
 does not solve the data-section/PSRAM limit on the current board. Do not claim
 the 44.8 MB agent runs on S3 from gzip or XIP alone.
 
+## Can a compressed agent be loaded into VA?
+
+Yes, but only as **compressed demand paging**, not as a normal file mmap and
+not as XIP. The VA is an address range, not storage: a 44.8 MB agent easily fits
+in a 64-bit VA (a fully mapped 44.8 MB range needs only about 44 KiB of 4 KiB
+PTEs), but every executing/read page still needs a physical frame in SRAM or
+PSRAM.
+
+The workable scheme is:
+
+1. Reserve the agent's VA range with PTEs marked not-present; keep the compressed
+   chunks and a `{VA page -> flash offset, compressed length}` index in the
+   16 MB flash.
+2. On a guest/interpreter access to a missing page, allocate a physical frame,
+   decompress that page/block from flash, install the PTE, and retry the access.
+   Read-only code/rodata pages can be evicted and re-decoded; writable pages need
+   a dirty-page backing store or a fixed resident budget.
+3. Size the cache for the hot working set, not for the whole 44.8 MB. With
+   8 MB PSRAM, the resident hot set must stay below roughly 8 MB minus page
+   tables, stacks and kernel; with 512 KiB SRAM only, only a tiny microbenchmark
+   fits.
+
+Limits on the current implementation:
+
+- c6os's wasm loader currently expects a complete module in its linear-memory
+  budget; it has no compressed backing store or page-fault path. x64lang's
+  software MMU has `mmu_resolve`, but no demand pager and no swap.
+- A **wasm** module cannot simply be mapped compressed into VA and executed:
+  the wasm engine must validate/compile the module bytes. For native AOT code,
+  normal demand paging is straightforward; for wasm, the loader/interpreter
+  must be extended to decode function/data chunks on demand.
+- The agent's data section is 9.78 MB; all-resident is already larger than the
+  8 MB PSRAM. Demand paging can make it fit only if the actual writable/hot
+  working set is substantially smaller and the rest is pageable read-only data.
+- The **browser** does not need this: it has enough memory for the full 44.8 MB
+  module; gzip only reduces transfer. WebAssembly instantiation still needs the
+  full decompressed module.
+
+So "compressed agent in VA" is feasible as a new demand-paging/AOT milestone,
+but it is not a loader flag. It does not make the current 512 KiB SRAM board run
+the full TUI, and on the current 8 MB PSRAM board it depends on measuring a hot
+working set below the PSRAM budget.
+
 ## 64-bit guest VA -> 32-bit process PA
 
 Address translation is the MMU's job. On x86-64 that is hardware; on S3 there
