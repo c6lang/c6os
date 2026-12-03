@@ -191,3 +191,44 @@ Acceptance for the POC: two processes map the same virtual address to different
 physical pages; process A cannot read process B's page even though both live in
 one wasm memory; mprotect PROT_NONE traps; a COW write is copied; benchmark
 reports ns/access and page-walk/TLB-hit split.
+
+## Is the software MMU backend-decoupled?
+
+Yes, the intended architecture is **decoupled at the address-space layer** and
+**coupled only at a small target port layer**:
+
+```
+x64lang lifter / lowering
+        |  every guest load/store/fetch becomes an MMU access
+        v
+portable software-MMU core (C)
+  page tables, map/unmap/protect, per-process AS, COW, TLB,
+  trap reasons, copy-in/out policy
+        |
+        +-- wasm32 port: one linear memory, helper calls, deterministic trap
+        +-- x86-64 native port: optional hardware MMU fast path
+        +-- Xtensa/S3 port: PSRAM arena, software checks, no page faults
+```
+
+The MMU core must not depend on wasm, PSRAM, or x86 page tables. The backend is
+responsible for:
+
+- lowering every guest memory access to `mmu_load`/`mmu_store`/`mmu_fetch`
+  (or an inlined TLB fast path that calls the same core on a miss);
+- preserving access size/alignment/atomic/vector semantics;
+- trapping on MMU faults and delivering the deterministic fault record;
+- context-switch hooks that install the process's address space;
+- code-page execute permission (or an explicit no-execute limitation).
+
+What is **not** fully decoupled:
+
+- the access **lowering** and TLB fast path are per backend (performance);
+- trap/exception delivery and syscall entry are per target/RTOS;
+- physical memory placement differs (single wasm memory vs PSRAM vs host);
+- hardware MMU targets may bypass the software tables, so semantics/perf must
+  be differential-tested;
+- atomics/unaligned/vector accesses need backend-specific handling.
+
+So the page-table/COW/policy layer is portable, but "MMU access" still requires
+a small backend contract. The X2c POC is the portable core; integration must
+define the helper ABI and prove that no raw guest pointer escapes the MMU path.
