@@ -263,8 +263,8 @@ function main() {
       console.log('SKIP: docker build (docker unavailable or base image pull failed: ' +
         tail(b.stderr || b.stdout || (b.error && b.error.message), 1) + ')');
     } else {
-      const r = spawnSync('docker', ['run', '--rm', tag,
-        './bin/run-busybox.sh', 'sh', '-c', 'echo hi | grep hi'], {
+      const r = spawnSync('docker', ['run', '--rm', '--entrypoint', './bin/run-busybox.sh', tag,
+        'sh', '-c', 'echo hi | grep hi'], {
         encoding: 'utf8',
         timeout: 180000,
         maxBuffer: 16 * 1024 * 1024,

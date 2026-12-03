@@ -817,6 +817,10 @@ function ensureAgentWasm() {
       uya_windows_host_closedir: () => 0,
       sigaction: () => 0,
       setenv: (kp, vp) => { extraAgentEnv.set(cstr(kp), cstr(vp)); return 0; },
+      // The accepted 12 MB agent imports env.unsetenv (used by its own SHELL
+      // selftest); without this import WebAssembly.Instance rejects the whole
+      // module ("function import requires a callable").
+      unsetenv: (kp) => { extraAgentEnv.delete(cstr(kp)); return 0; },
       __multi3: (ret, lo1, hi1, lo2, hi2) => {
         const a = (big(hi1) << 64n) | (big(lo1) & 0xffffffffffffffffn);
         const b = (big(hi2) << 64n) | (big(lo2) & 0xffffffffffffffffn);

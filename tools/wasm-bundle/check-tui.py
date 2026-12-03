@@ -48,7 +48,10 @@ REPLY_RE = re.compile(
     r'What\s+can\s+I\s+(?:help|do)',
     re.IGNORECASE)
 ASSISTANT_RE = re.compile(
-    r'[◆◇]\s*助手\s*(.{1,400}?)'
+    # Real replies from the agent are routinely longer than 400 characters;
+    # 400 made the checker reject a valid answer and then wait for the
+    # auto-continue loop to spin.  Keep the marker/body/lookahead contract.
+    r'[◆◇]\s*助手\s*(.{1,4000}?)'
     r'(?=思考中|待发|tok/s|tokens/s|esc 中断|▎|◆|█|轮 ·|$)')
 SPINNER_RE = re.compile(r'[\u2800-\u28ff]')
 PENDING_RE = re.compile(r'待发|思考中|thinking|tok/s|tokens/s', re.IGNORECASE)
