@@ -58,6 +58,7 @@ jobs:
       - name: Verify deployable tree
         run: |
           set -euo pipefail
+          # Real assets must exist and be non-empty.
           for required in \
             index.html \
             web/page.js \
@@ -66,14 +67,19 @@ jobs:
             build/busybox-sh-uya.wasm \
             build/uya-agent-tui.wasm \
             build/uya-agent-tui.wasm.gz \
-            image/image.bin \
-            .nojekyll
+            image/image.bin
           do
             if [ ! -s "web/dist/$required" ]; then
               echo "::error::web/dist is missing required file: $required"
               exit 1
             fi
           done
+          # .nojekyll is the zero-byte Jekyll opt-out marker: require existence,
+          # not a non-empty file.
+          if [ ! -e web/dist/.nojekyll ]; then
+            echo "::error::web/dist is missing required file: .nojekyll"
+            exit 1
+          fi
           if [ ! -d web/dist/web/vendor/xterm ]; then
             echo "::error::web/dist is missing web/vendor/xterm"
             exit 1
@@ -107,6 +113,7 @@ jobs:
           # `cp -a src/. dest` keeps hidden files such as .nojekyll.
           git rm -rf --quiet .
           cp -a "${GITHUB_WORKSPACE}/web/dist/." .
+          # Real assets must exist and be non-empty.
           for required in \
             index.html \
             web/page.js \
@@ -115,14 +122,19 @@ jobs:
             build/busybox-sh-uya.wasm \
             build/uya-agent-tui.wasm \
             build/uya-agent-tui.wasm.gz \
-            image/image.bin \
-            .nojekyll
+            image/image.bin
           do
             if [ ! -s "$required" ]; then
               echo "::error::deployed tree is missing required file: $required"
               exit 1
             fi
           done
+          # .nojekyll is the zero-byte Jekyll opt-out marker: require existence,
+          # not a non-empty file.
+          if [ ! -e .nojekyll ]; then
+            echo "::error::deployed tree is missing required file: .nojekyll"
+            exit 1
+          fi
 
           git add -A
           if git diff --cached --quiet; then
