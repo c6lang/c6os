@@ -91,9 +91,17 @@ x64lang/c6os 桥用真实 agent 验证通过。
   `--version` 16 B、`--help` 12,611 B（sha256
   `6d75be58…ef7f`）经规范入口逐字节一致；默认 hello 仍 10 imports、
   sha256 `79e39487…fcd3d`。变体运行在 `/home/winger/x64lang`，尚未提交。
-- 仍缺：M3 启动/进程状态号、M4 信号处置表、P3 网络号在 x64lang
-  变体中的显式转发（`41/42/44/45/54/55`），以及真实 agent
-  `--probe/--chat` 的规范入口端到端。
+- M4 已合入 `80248b9`：`rt_sigaction`/`rt_sigprocmask`/`kill` 等真实单进程
+  处置表、阻塞掩码和 pending 位；`check-signals` checks=64。明确不做异步
+  投递，`rt_sigreturn(15)`/`sigaltstack(131)` 仍 `-ENOSYS`。
+- 网络已合入 x64lang `3f09ae9`：真实 one-shot `--probe` 经规范入口、
+  `C6_WASM_NET=1` 和本地 mock 返回 HTTP 200，trace 命中
+  `socket=1/connect=1/setsockopt=2`；对应 canonical artifact
+  `/tmp/uya-agent-canonical-probe.wasm`（35,496,820 B，
+  sha256 `8378d5a6…c9bb7`，1 import `linux.syscall`）。
+- 仍缺：M3 启动/进程状态号与文件记录号正在合入（E 的 checks=194 隔离
+  通过）；`--chat` 的真实规范入口端到端仍在诊断；服务端 socket 子集和
+  selftest-only 号单列。
 
 ## 验收命令
 
