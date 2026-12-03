@@ -145,6 +145,30 @@ With 8 MB PSRAM, full text + rodata + bss + heap + page cache is too tight; a
 smaller AOT image or a larger PSRAM board is required. Compression reduces
 flash usage, not the live RSS.
 
+### DP-1 POC status
+
+The portable mechanism is implemented and verified on the host, not yet on the
+S3 board:
+
+- 64 MiB guest VA split into 16,384 independent 4 KiB blocks; all blocks
+  decompress byte-for-byte.
+- PackBits-style byte-RLE backing store: 1,277,560 bytes for 67,108,864 raw
+  bytes (1.90%); this is a POC codec, not zlib/gzip.
+- 4 MiB cache (1024 frames): 6,000 random reads caused 5,684 page-ins; page-in
+  p50 **4.9 µs**, p95 **8.2 µs**; 4,660 clean evictions.
+- Dirty 8 MiB phase: p50 **7.7 µs**, p95 **10.9 µs**; 3,584 writebacks.
+- Two processes with the same VA and different page-table roots stay isolated;
+  COW: 64 copies, page-out/writeback preserves parent/child isolation.
+- Lifted wasm guest starts with page 0 and page 1 non-present; first reads fault
+  them in; `mprotect` read-only trapping and dirty writeback recovery pass.
+- `DEMAND: 83 ok, 0 fail`; existing W2c `MMU-HOST: 207 ok, 0 fail` remains.
+
+Limitations of DP-1: the backing store is append-only (repeated dirty writebacks
+grow it), writable demand pages are conservatively marked dirty at page-in, and
+cross-page wide accesses still use the old compaction path. These are POC
+limits, not architectural blockers. The S3 native backend still needs an
+Xtensa code generator and code-page entry checks.
+
 ### Acceptance for the demand-paging milestone
 
 - synthetic 64 MB sparse VA guest with 4-8 MB page cache: correct data, COW,
