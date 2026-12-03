@@ -10,6 +10,15 @@ narrows the physical address to 32 bits.
 - ESP32-S3: 32-bit **physical** address, 512 KiB internal SRAM, optional
   8 MiB PSRAM, no x86-style hardware MMU/page table. Any TLB/page table is a
   software MMU (SMMU here means software MMU, not Arm System MMU).
+- The board currently connected on `/dev/ttyACM0` reports **16 MB flash and
+  8 MB embedded PSRAM** (`esptool flash-id`: ESP32-S3 QFN56 rev v0.2,
+  `Embedded PSRAM 8MB (AP_3v3)`). The PSRAM is **not enabled or used by the
+  current c6os S3 port**; all current c6os data still lives in the 512 KiB
+  SRAM. Flash XIP is only partially working: `port/s3/flash.c` maps IROM/DROM
+  and configures I-cache, but large/high-offset flash code still has
+  unresolved fetch traps (see `docs/wifi-plan.md` §82-83). Treat this board as
+  512 KiB SRAM + 16 MB flash storage until PSRAM and full XIP are actually
+  implemented.
 - Guest: x86-64 user code translated by x64lang; **64-bit guest VA**, 4 KiB
   guest pages.
 - Per-process VA: the x86-64 canonical lower half (47-bit VA for 4-level
