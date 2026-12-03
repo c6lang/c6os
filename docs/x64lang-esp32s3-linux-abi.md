@@ -1,0 +1,92 @@
+# x64lang on ESP32-S3 and a future Linux ABI
+
+Status: feasibility notes, 2026-12-03. Not implemented, not measured on S3.
+
+## Short answer
+
+- x64lang has no hardware MMU; its "MMU" is four software address windows with
+  bounds/translation helpers. That model is **portable in principle** to a
+  no-MMU MCU, but it needs a code-generation/execution backend and a memory
+  budget, not just a flag.
+- A **static DBT** is usually faster than an x86 interpreter for hot code, but
+  this is not guaranteed on ESP32-S3. Current x64lang wasm shows 12-83x slower
+  than native for guest-memory loops; an S3 build adds a 240 MHz Xtensa core,
+  no hardware page protection, PSRAM/cache latency, and software checks on
+  every access. Compare on the actual board before claiming a win.
+- Adding an "x64lang ESP32-S3 backend" alone is **not enough**. It also needs
+  the runtime memory windows shrunk to S3 RAM/PSRAM, a syscall/pointer model,
+  and a process/memory policy (software COW if fork is wanted).
+- c6os on S3 currently **refuses** the Linux ABI: the Makefile capability gate
+  requires `MMU|USER|IRQ_USER = 0x7`, while port `s3` has `0x0`. A future
+  "software Linux ABI" tier is feasible for pointer-safe syscalls, but without
+  hardware isolation/faults it cannot honestly be the same Linux ABI as
+  x86_64/wasm. fork/COW remains a software process layer.
+
+## Execution options on S3
+
+1. **WAMR/WASM interpreter** of the existing x64lang wasm32 artifact.
+   - No new compiler backend; portable C; runs in PSRAM.
+   - Slow (wasm interpreter on 240 MHz) and x64lang's lifted code is large.
+   - First thing to benchmark; best effort/feasibility ratio.
+2. **WAMR AOT / LLVM Xtensa backend** of the wasm/x64lang IR.
+   - Requires a working Xtensa LLVM backend (Espressif toolchain is GCC-based;
+     upstream LLVM Xtensa is not a normal target).
+   - Best steady-state speed if code fits flash/PSRAM.
+3. **x64lang IR → C → xtensa-esp32s3-elf-gcc**.
+   - Reuses the existing GCC toolchain; avoids writing an LLVM backend.
+   - Needs a correct IR-to-C runtime for 64-bit ops, guest memory windows,
+     traps, and syscalls; code size large; long build times.
+4. **Native Xtensa lowering inside x64lang** (new backend).
+   - Most work; must lower x86 flags, 64-bit ops, atomics, SSE, traps to
+     Xtensa; then link a runtime for a 32-bit, no-MMU target.
+
+## Memory budget reality
+
+- x64lang guest windows today: image up to ~9.25 MiB, stack 8 MiB, heap 4 MiB,
+  mmap 16 MiB; ~37 MiB plus code. ESP32-S3 has 512 KiB SRAM and (board
+  dependent) 2-8 MiB PSRAM; code lives in flash.
+- A static BusyBox is ~1 MiB x86; lifted code/runtime is far larger. The static
+  x86_64 uya-agent is 7.7 MiB; lifted code and windows will not fit in internal
+  RAM. Only a heavily reduced guest (small static applet, tiny windows) is a
+  realistic first target.
+- Shrink windows, use PSRAM for data, keep hot code/stack in SRAM; measure
+  cache misses and PSRAM latency.
+
+## Linux ABI on S3: what is missing
+
+- No MMU, no page faults, no privilege separation; `copy_from_user` cannot rely
+  on hardware faults. Every pointer validation is software.
+- No hardware user/kernel transition; syscall entry/exit must be a software
+  gate (or Xtensa exception), with the kernel and user sharing one address
+  space.
+- c6os currently gates Linux ABI on `MMU|USER|IRQ_USER`; a new capability tier
+  (e.g. `C6OS_LINUX_ABI_SOFTWARE`) would need to be explicit in the port
+  capabilities and docs, and must not be described as equivalent isolation.
+- fork/exec/wait need software process contexts and memory snapshots/COW; the
+  x64lang POC already showed an Asyncify fork/wait4 with a full 32.25 MiB
+  snapshot, which is far too heavy for S3. A dirty-page/segment model is
+  required.
+- User/kernel pointer safety and syscall coverage are separate from the
+  instruction backend; both must be implemented and tested.
+
+## Recommended sequence
+
+1. Measure the existing x64lang wasm32 artifact under WAMR on an S3 (or a
+   cycle-accurate proxy) with a tiny static guest and PSRAM; report boot, code
+   size, memory, and benchmark numbers. Do not claim native speed.
+2. If feasible, shrink windows and try IR→C/GCC or an AOT path for a small
+   static program.
+3. Only then design the software Linux ABI tier and process layer; keep it
+   single-process first, no fork guarantee.
+4. Compare against an x86 interpreter/LiteOS baseline on the same board; report
+   both, not a theoretical multiplier.
+
+## Honest claims
+
+- "x64lang's software address windows can be ported to a no-MMU MCU" — yes, in
+  principle.
+- "An S3 backend alone makes it work" — no.
+- "It is faster than emulation" — likely for hot static code, but unproven;
+  measure on S3.
+- "c6os S3 can have the same Linux ABI" — only as a software, weaker tier;
+  current code explicitly refuses the normal Linux ABI gate.
