@@ -1,0 +1,1051 @@
+/*
+ * adapter.mjs — shared c6os + x64lang guest adapter (Node and browser).
+ *
+ * One module hosts the whole stack:
+ *
+ *   c6os.wasm (canonical `linux_syscall` i64 entry)
+ *        ▲  env.c6_wasm_*  host services (VFS image, TTY, clock, entropy)
+ *        │
+ *   guest wasm built by x64lang (one import `linux.syscall`)
+ *
+ * The guest is a real lifted x86_64 Alpine BusyBox; this file only translates
+ * the guest's Linux ABI into the c6os canonical ABI.  Every pointer argument
+ * is validated in the guest address space and copied through c6os's 0x180000
+ * scratch page — a guest pointer is never handed to the kernel.
+ *
+ * Host bindings (the only difference between Node and the browser Worker):
+ *   tty   { read(maxBytes)->Uint8Array, write(bytes), poll(), setTermios(),
+ *           windowSize() }
+ *   image { manifest, blob } from build-image.mjs
+ *
+ * Both Node and the Worker call createRuntime()/run() from this file; there is
+ * no second guest execution path in the page.
+ */
+
+const PAGE_SIZE = 65536;
+const KERNEL_MEM_LIMIT = 0x200000;
+const SCRATCH = 0x180000;
+const SCRATCH_CAP = KERNEL_MEM_LIMIT - SCRATCH; // 512 KiB
+
+const S_PATH = SCRATCH;                 // NUL-terminated path slot (8 KiB)
+const S_STAT = SCRATCH + 0x2000;        // x86-64 struct stat, 144 B
+const S_AUX = SCRATCH + 0x2400;         // termios/winsize/timespec scratch
+const S_LINK = SCRATCH + 0x3000;        // readlinkat output (4 KiB)
+const S_DATA = SCRATCH + 0x4000;        // bulk read/write/getdents buffer
+const S_DATA_CAP = SCRATCH_CAP - 0x4000;
+
+const E = {
+	EPERM: -1, ENOENT: -2, EBADF: -9, EAGAIN: -11, EFAULT: -14, EBUSY: -16,
+	EEXIST: -17, ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22,
+	ENOSYS: -38, ENOTTY: -25, EIO: -5,
+};
+
+const AT_FDCWD = -100;
+
+/* X4c: the shell builtin `uya-agent` asks c6os to load/start the prebuilt
+ * uya-agent module through the kernel's own c6os_module_* lifecycle.  The
+ * request crosses the guest boundary as one x86-64 syscall number; the x64
+ * runtime forwards it and this adapter implements the host side.  It is not a
+ * page-side command path: the request originates in the guest ash process. */
+const C6OS_NR_MODULE_RUN = 0x434F5301;
+
+export class GuestExit extends Error {
+	constructor(code) {
+		super(`guest exit_group(${code})`);
+		this.name = 'GuestExit';
+		this.code = code;
+	}
+}
+
+export class GuestTrap extends Error {
+	constructor(message) {
+		super(message);
+		this.name = 'GuestTrap';
+	}
+}
+
+function asU32(v) {
+	return Number(BigInt.asUintN(32, BigInt(v)));
+}
+
+function normName(nr) {
+	const names = {
+		0: 'read', 1: 'write', 2: 'open', 3: 'close', 4: 'stat', 5: 'fstat',
+		6: 'lstat', 7: 'poll', 8: 'lseek', 9: 'mmap', 10: 'mprotect',
+		11: 'munmap', 12: 'brk', 13: 'rt_sigaction', 14: 'rt_sigprocmask',
+		16: 'ioctl', 20: 'writev', 21: 'access', 28: 'madvise', 32: 'dup',
+		33: 'dup2', 35: 'nanosleep', 39: 'getpid', 41: 'socket', 42: 'connect',
+		44: 'sendto', 45: 'recvfrom', 54: 'setsockopt', 55: 'getsockopt',
+		60: 'exit', 63: 'uname', 72: 'fcntl', 79: 'getcwd', 83: 'mkdir',
+		0x434F5301: 'c6os_module_run',
+		96: 'gettimeofday', 102: 'getuid', 104: 'getgid', 107: 'geteuid',
+		108: 'getegid', 110: 'getppid', 111: 'getpgrp', 157: 'prctl',
+		158: 'arch_prctl', 160: 'setrlimit', 186: 'gettid', 204: 'sched_getaffinity',
+		217: 'getdents64', 218: 'set_tid_address', 228: 'clock_gettime',
+		230: 'clock_nanosleep', 231: 'exit_group', 257: 'openat',
+		262: 'newfstatat', 267: 'readlinkat', 273: 'set_robust_list',
+		292: 'dup3', 302: 'prlimit64', 318: 'getrandom', 332: 'statx',
+		334: 'rseq', 439: 'faccessat2',
+	};
+	return names[nr] || `syscall_${nr}`;
+}
+
+export class Runtime {
+	constructor(options = {}) {
+		this.options = options;
+		this.tty = options.tty;
+		this.log = options.log || (() => {});
+		this.image = options.image;
+		this.counters = {
+			guestCalls: 0,
+			kernelCalls: 0,
+			kernelWriteCalls: 0,
+			kernelWriteBytes: 0,
+			kernelReadCalls: 0,
+			kernelReadBytes: 0,
+			ttyReadCallBytes: 0,
+			ttyEchoBytes: 0,
+			syscalls: new Map(),
+			traps: [],
+			exitCode: null,
+			exitNr: null,
+		};
+		this.state = { guestMemory: null, running: false };
+		this._pollCtx = null; /* set by sysPoll for c6_wasm_poll_get */
+		/* X4c module lifecycle: the agent image is kept out-of-band because
+		 * c6os's 2 MiB linear memory cannot hold a 44.8 MB wasm module. */
+		this.agentWasmBytes = options.agentWasm ? new Uint8Array(options.agentWasm) : null;
+		this.agentWebModule = null;
+		this.moduleRecords = new Map();
+		this.nextModuleId = 1;
+		this.moduleRuns = [];
+		this.lastModuleRun = null;
+		this._moduleActive = false;
+		this._guestMemRef = null;
+		this._guestDispatch = null;
+		if (!options.c6osWasm || !options.guestWasm) {
+			throw new Error('createRuntime needs c6osWasm and guestWasm');
+		}
+		this.c6osModule = new WebAssembly.Module(options.c6osWasm);
+		this.guestModule = new WebAssembly.Module(options.guestWasm);
+		this.fs = options.fs || null;
+	}
+
+	/* --------------------------------------------------------------------- */
+	/* c6os host imports                                                     */
+	/* --------------------------------------------------------------------- */
+	_kernelBytes() {
+		return new Uint8Array(this.kernelMemory.buffer);
+	}
+
+	_kernelRangeOk(ptr, len) {
+		const size = this.kernelMemory.buffer.byteLength;
+		const p = asU32(ptr);
+		const n = asU32(len);
+		return p <= size && n <= size - p;
+	}
+
+	async instantiateKernel() {
+		const fs = this.fs;
+		const counters = this.counters;
+		const tty = this.tty;
+		const self = this;
+
+		const env = {
+			c6_wasm_now: () => BigInt(Date.now()) * 1000000n,
+
+			c6_wasm_write: (ptr, len) => {
+				const p = asU32(ptr);
+				const n = Number(BigInt.asIntN(32, BigInt(len)));
+				if (n < 0) return E.EINVAL;
+				if (!self._kernelRangeOk(p, n)) return E.EFAULT;
+				const bytes = self._kernelBytes().slice(p, p + n);
+				counters.kernelWriteCalls += 1;
+				counters.kernelWriteBytes += n;
+				try {
+					const writeFn = typeof tty.writeGuest === 'function' ? tty.writeGuest.bind(tty) : tty.write.bind(tty);
+					writeFn(bytes);
+				} catch (err) {
+					self.log(`[c6os] tty write failed: ${err && err.message}`);
+					return E.EIO;
+				}
+				return n;
+			},
+
+			c6_wasm_read: (ptr, len) => {
+				const p = asU32(ptr);
+				const n = Number(BigInt.asIntN(32, BigInt(len)));
+				if (n < 0) return E.EINVAL;
+				if (!self._kernelRangeOk(p, n)) return E.EFAULT;
+				counters.kernelReadCalls += 1;
+				if (typeof tty.readInto === 'function') {
+					let got;
+					try {
+						got = tty.readInto(self._kernelBytes(), p, n);
+					} catch (err) {
+						self.log(`[c6os] tty read failed: ${err && err.message}`);
+						return E.EIO;
+					}
+					if (!(got > 0)) return 0;
+					counters.kernelReadBytes += got;
+					return got;
+				}
+				let bytes;
+				try {
+					bytes = tty.read(n);
+				} catch (err) {
+					self.log(`[c6os] tty read failed: ${err && err.message}`);
+					return E.EIO;
+				}
+				if (!bytes || bytes.length === 0) return 0;
+				const take = Math.min(bytes.length, n);
+				self._kernelBytes().set(bytes.subarray(0, take), p);
+				counters.kernelReadBytes += take;
+				if (typeof tty.noteReadBytes === 'function') tty.noteReadBytes(take);
+				return take;
+			},
+
+			/* c6os legacy poll asks the host once per fd.  For stdin this is
+			 * the only blocking point: the guest's poll timeout is remembered
+			 * in self._pollCtx by sysPoll, and SabTty.pollWait() sleeps on the
+			 * SAB IN ring (Atomics.notify from the page wakes it immediately).
+			 * A real TTY is always writable; regular files/sockets are ready
+			 * for our purposes (socket imports themselves stay -ENOSYS). */
+			c6_wasm_poll_get: (fd) => {
+				const f = asU32(fd);
+				if (f === 0) {
+					if (!tty || typeof tty.poll !== 'function') return 0;
+					const ready = tty.poll(0);
+					if (ready) return ready;
+					const ctx = self._pollCtx;
+					if (!ctx || ctx.nfds !== 1 || ctx.timeout === 0) return 0;
+					const waitMs = ctx.timeout < 0 ? 1000 : Math.min(ctx.timeout, 250);
+					if (typeof tty.pollWait === 'function') return tty.pollWait(0, waitMs);
+					return 0;
+				}
+				if (f === 1 || f === 2) return 0x4; /* POLLOUT */
+				return 0x5; /* POLLIN|POLLOUT */
+			},
+
+			c6_wasm_module_load: (namePtr, nameLen, bytesPtr, bytesLen) =>
+				self._moduleHostLoad(namePtr, nameLen, bytesPtr, bytesLen),
+			c6_wasm_module_start: (id, argc, argvPtr) =>
+				self._moduleHostStart(id, argc, argvPtr),
+			c6_wasm_module_step: (id) => self._moduleHostStep(id),
+			c6_wasm_module_exit: (id, code) => self._moduleHostExit(id, code),
+
+			/* ---- filesystem: the image-backed VFS -------------------------- */
+			c6_wasm_fs_open: (dirfd, pathPtr, pathLen, flags, mode) =>
+				fs.open(self._kernelBytes(), dirfd, pathPtr, pathLen, flags, mode),
+			c6_wasm_fs_read: (fd, buf, len) => fs.read(self._kernelBytes(), fd, buf, len),
+			c6_wasm_fs_write: (fd, buf, len) => fs.write(self._kernelBytes(), fd, buf, len),
+			c6_wasm_fs_close: (fd) => fs.close(fd),
+			c6_wasm_fs_fstat: (fd, st) => fs.fstat(self._kernelBytes(), fd, st),
+			c6_wasm_fs_lseek: (fd, off, whence) => BigInt(fs.lseek(fd, off, whence)),
+			c6_wasm_fs_getcwd: (buf, len) => fs.getcwd(self._kernelBytes(), buf, len),
+			c6_wasm_fs_stat: (dirfd, pathPtr, pathLen, flags, st) =>
+				fs.stat(self._kernelBytes(), dirfd, pathPtr, st, flags),
+			c6_wasm_fs_access: (dirfd, pathPtr, pathLen, mode, flags) =>
+				fs.access(self._kernelBytes(), pathPtr),
+			c6_wasm_fs_mkdir: (dirfd, pathPtr, pathLen, mode) =>
+				fs.mkdir(self._kernelBytes(), dirfd, pathPtr, pathLen, mode),
+			c6_wasm_fs_getdents64: (fd, buf, count) =>
+				fs.getdents64(self._kernelBytes(), fd, buf, count),
+			c6_wasm_fs_readlinkat: (dirfd, pathPtr, pathLen, buf, bufsiz) =>
+				fs.readlinkat(self._kernelBytes(), dirfd, pathPtr, pathLen, buf, bufsiz),
+
+			c6_wasm_getrandom: (buf, len, flags) => {
+				const p = asU32(buf);
+				const n = asU32(len);
+				if (!self._kernelRangeOk(p, n)) return E.EFAULT;
+				const view = new Uint8Array(self.kernelMemory.buffer, p, n);
+				const c = globalThis.crypto;
+				if (!c || typeof c.getRandomValues !== 'function') return E.ENOSYS;
+				for (let off = 0; off < n; off += 65536) {
+					c.getRandomValues(view.subarray(off, Math.min(n, off + 65536)));
+				}
+				return n;
+			},
+
+			/* ---- sockets: disabled for this demo, honest -ENOSYS ---------- */
+			c6_wasm_socket_open: () => E.ENOSYS,
+			c6_wasm_socket_connect: () => E.ENOSYS,
+			c6_wasm_socket_send: () => E.ENOSYS,
+			c6_wasm_socket_recv: () => E.ENOSYS,
+			c6_wasm_socket_sendto: () => E.ENOSYS,
+			c6_wasm_socket_recvfrom: () => E.ENOSYS,
+			c6_wasm_socket_close: () => E.ENOSYS,
+			c6_wasm_getsockopt: () => E.ENOSYS,
+			c6_wasm_setsockopt: () => E.ENOSYS,
+		};
+
+		const imports = WebAssembly.Module.imports(this.c6osModule);
+		for (const imp of imports) {
+			if (imp.module !== 'env' || imp.kind !== 'function' || typeof env[imp.name] !== 'function') {
+				throw new Error(`c6os.wasm imports ${imp.module}.${imp.name} (${imp.kind}) but the adapter does not provide it`);
+			}
+		}
+		this.kernel = new WebAssembly.Instance(this.c6osModule, { env });
+		this.kernelMemory = this.kernel.exports.memory;
+		if (!(this.kernelMemory instanceof WebAssembly.Memory)) throw new Error('c6os.wasm exports no memory');
+		if (this.kernelMemory.buffer.byteLength < KERNEL_MEM_LIMIT) {
+			throw new Error(`c6os memory ${this.kernelMemory.buffer.byteLength} B < ${KERNEL_MEM_LIMIT}`);
+		}
+		this.kernel.exports.c6os_init();
+		this.envImports = imports.length;
+		return this;
+	}
+
+	/* --------------------------------------------------------------------- */
+	/* Guest bridge: guest `linux.syscall` -> c6os canonical entry           */
+	/* --------------------------------------------------------------------- */
+	instantiateGuest() {
+		const self = this;
+		const counters = this.counters;
+
+		const guestMemoryRef = { mem: null };
+		const guestBytes = () => new Uint8Array(guestMemoryRef.mem.buffer);
+		const guestSize = () => guestMemoryRef.mem.buffer.byteLength;
+		const guestRangeOk = (ptr, len) => {
+			const size = guestSize();
+			return ptr <= size && len <= size - ptr;
+		};
+		const kernelBytes = () => self._kernelBytes();
+		const kernelMem = () => self._kernelBytes();
+
+		const ptrOf = (value) => {
+			const u = BigInt.asUintN(64, BigInt(value));
+			if ((u >> 32n) !== 0n) return null;
+			return Number(u);
+		};
+		const lenOf = (value) => {
+			const u = BigInt.asUintN(64, BigInt(value));
+			if (u > 0xffffffffn) return null;
+			return Number(u);
+		};
+
+		const kernelCall = (nr, ...args) => {
+			counters.kernelCalls += 1;
+			const a = [];
+			for (let i = 0; i < 6; i += 1) a.push(i < args.length ? BigInt(args[i]) : 0n);
+			const nrBig = BigInt.asIntN(64, BigInt(nr));
+			counters.syscalls.set(Number(nrBig), (counters.syscalls.get(Number(nrBig)) || 0) + 1);
+			try {
+				const ret = self.kernel.exports.linux_syscall(nrBig, ...a);
+				return Number(BigInt.asIntN(64, ret));
+			} catch (err) {
+				counters.traps.push(`${normName(Number(nrBig))}: ${(err && err.message) || err}`);
+				throw new GuestTrap(`kernel trapped in ${normName(Number(nrBig))}: ${err && err.message}`);
+			}
+		};
+
+		const guestCstr = (ptr, max) => {
+			const gb = guestBytes();
+			const end = Math.min(gb.length, ptr + max);
+			for (let i = ptr; i < end; i += 1) if (gb[i] === 0) return i - ptr;
+			return null;
+		};
+
+		function sysWrite(fd, ptrRaw, countRaw) {
+			const ptr = ptrOf(ptrRaw);
+			if (ptr === null) return BigInt(-E.EFAULT);
+			const count = lenOf(countRaw);
+			if (count === null) return BigInt(-E.EFAULT);
+			if (count === 0) return 0n;
+			if (!guestRangeOk(ptr, count)) return BigInt(-E.EFAULT);
+			const src = guestBytes();
+			let done = 0;
+			while (done < count) {
+				const chunk = Math.min(count - done, S_DATA_CAP);
+				kernelMem().set(src.subarray(ptr + done, ptr + done + chunk), S_DATA);
+				const ret = kernelCall(1, fd, S_DATA, chunk);
+				if (ret < 0) return BigInt(done > 0 ? done : ret);
+				done += ret;
+				if (ret < chunk) break;
+			}
+			return BigInt(done);
+		}
+
+		function sysRead(fd, ptrRaw, countRaw) {
+			const ptr = ptrOf(ptrRaw);
+			if (ptr === null) return BigInt(-E.EFAULT);
+			const count = lenOf(countRaw);
+			if (count === null) return BigInt(-E.EFAULT);
+			if (count === 0) return 0n;
+			if (!guestRangeOk(ptr, count)) return BigInt(-E.EFAULT);
+			const ret = kernelCall(0, fd, S_DATA, Math.min(count, S_DATA_CAP));
+			if (ret > 0) {
+				const n = Math.min(ret, count);
+				guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + n), ptr);
+			}
+			return BigInt(ret);
+		}
+
+		function sysClockGettime(clk, tsRaw) {
+			const ts = ptrOf(tsRaw);
+			if (ts === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(ts, 16)) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_AUX, S_AUX + 16);
+			const ret = kernelCall(228, clk, S_AUX);
+			if (ret === 0) guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + 16), ts);
+			return BigInt(ret);
+		}
+
+		function sysGettimeofday(tvRaw, tzRaw) {
+			const tv = ptrOf(tvRaw);
+			if (tv === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(tv, 16)) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_AUX, S_AUX + 32);
+			const ret = kernelCall(96, S_AUX, 0);
+			if (ret === 0) guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + 16), tv);
+			return BigInt(ret);
+		}
+
+		function sysGetcwd(bufRaw, sizeRaw) {
+			const buf = ptrOf(bufRaw);
+			if (buf === null) return BigInt(-E.EFAULT);
+			const size = lenOf(sizeRaw);
+			if (size === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, size)) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_PATH, S_PATH + Math.min(size, 4096));
+			const ret = kernelCall(79, S_PATH, size);
+			if (ret > 0) guestBytes().set(kernelMem().subarray(S_PATH, S_PATH + Math.min(ret, size)), buf);
+			return BigInt(ret);
+		}
+
+		function copyPathIn(pathRaw) {
+			const pathPtr = ptrOf(pathRaw);
+			if (pathPtr === null) return null;
+			const n = guestCstr(pathPtr, 4096);
+			if (n === null) return null;
+			kernelMem().set(guestBytes().subarray(pathPtr, pathPtr + n + 1), S_PATH);
+			return n;
+		}
+
+		function sysOpen(pathRaw, flagsRaw, modeRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(2, S_PATH, flagsRaw, modeRaw));
+		}
+
+		function sysOpenat(dirfd, pathRaw, flagsRaw, modeRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(257, dirfd, S_PATH, flagsRaw, modeRaw));
+		}
+
+		function sysReadlinkat(dirfdRaw, pathRaw, bufRaw, bufsizRaw) {
+			const dirfd = Number(BigInt.asIntN(32, dirfdRaw));
+			const bufsiz = Number(BigInt.asIntN(32, bufsizRaw));
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			if (bufsiz <= 0) return BigInt(kernelCall(267, dirfd, S_PATH, 0, bufsizRaw));
+			const buf = ptrOf(bufRaw);
+			if (buf === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, bufsiz)) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_LINK, S_LINK + Math.min(bufsiz, 4096));
+			const ret = kernelCall(267, dirfd, S_PATH, S_LINK, bufsiz);
+			if (ret > 0) guestBytes().set(kernelMem().subarray(S_LINK, S_LINK + ret), buf);
+			return BigInt(ret);
+		}
+
+		function sysFstat(fd, stRaw) {
+			const st = ptrOf(stRaw);
+			if (st === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(st, 144)) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_STAT, S_STAT + 144);
+			const ret = kernelCall(5, fd, S_STAT);
+			if (ret === 0) guestBytes().set(kernelMem().subarray(S_STAT, S_STAT + 144), st);
+			return BigInt(ret);
+		}
+
+		function sysStatPath(nr, pathRaw, stRaw) {
+			const st = ptrOf(stRaw);
+			if (st === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(st, 144)) return BigInt(-E.EFAULT);
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_STAT, S_STAT + 144);
+			const ret = kernelCall(nr, S_PATH, S_STAT);
+			if (ret === 0) guestBytes().set(kernelMem().subarray(S_STAT, S_STAT + 144), st);
+			return BigInt(ret);
+		}
+
+		function sysNewfstatat(dirfd, pathRaw, stRaw, flagsRaw) {
+			const st = ptrOf(stRaw);
+			if (st === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(st, 144)) return BigInt(-E.EFAULT);
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_STAT, S_STAT + 144);
+			const ret = kernelCall(262, dirfd, S_PATH, S_STAT, flagsRaw);
+			if (ret === 0) guestBytes().set(kernelMem().subarray(S_STAT, S_STAT + 144), st);
+			return BigInt(ret);
+		}
+
+		function sysAccess(pathRaw, modeRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(21, S_PATH, modeRaw));
+		}
+
+		function sysFaccessat2(dirfd, pathRaw, modeRaw, flagsRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(439, dirfd, S_PATH, modeRaw, flagsRaw));
+		}
+
+		function sysMkdir(pathRaw, modeRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(83, S_PATH, modeRaw));
+		}
+
+		function sysGetdents64(fd, bufRaw, countRaw) {
+			const buf = ptrOf(bufRaw);
+			const count = lenOf(countRaw);
+			if (buf === null || count === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, count)) return BigInt(-E.EFAULT);
+			const cap = Math.min(count, S_DATA_CAP);
+			const ret = kernelCall(217, fd, S_DATA, cap);
+			if (ret > 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + Math.min(ret, count)), buf);
+			return BigInt(ret);
+		}
+
+		function sysIoctl(fd, reqRaw, argRaw) {
+			const req = Number(BigInt.asUintN(32, BigInt(reqRaw)));
+			const TCGETS = 0x5401;
+			const TCSETS = 0x5402;
+			const GWINSZ = 0x5413;
+			const SWINSZ = 0x5414;
+			let size = 0;
+			let copyOut = false;
+			/* x86-64 glibc struct termios is 60 bytes (NCCS=32 + ispeed +
+			 * ospeed); c6os stores the same 60-byte image.  The earlier 36
+			 * was the wasm32-musl kernel-uapi shape and would truncate the
+			 * glibc termios the real uya-agent passes. */
+			if (req === TCGETS) { size = 60; copyOut = true; }
+			else if (req === TCSETS) { size = 60; }
+			else if (req === GWINSZ) { size = 8; copyOut = true; }
+			else if (req === SWINSZ) { size = 8; }
+			if (size === 0) return BigInt(kernelCall(16, fd, req, 0));
+			const arg = ptrOf(argRaw);
+			if (arg === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(arg, size)) return BigInt(-E.EFAULT);
+			kernelMem().set(guestBytes().subarray(arg, arg + size), S_AUX);
+			const ret = kernelCall(16, fd, req, S_AUX);
+			if (ret === 0 && copyOut) guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + size), arg);
+			if (ret === 0 && req === TCSETS && self.tty && typeof self.tty.setTermios === 'function') {
+				self.tty.setTermios(kernelMem().slice(S_AUX, S_AUX + size));
+			}
+			return BigInt(ret);
+		}
+
+		function sysPoll(fdsRaw, nfdsRaw, timeoutRaw) {
+			const fds = ptrOf(fdsRaw);
+			if (fds === null) return BigInt(-E.EFAULT);
+			const nfds = lenOf(nfdsRaw);
+			if (nfds === null || nfds > S_DATA_CAP / 8) return BigInt(-E.EFAULT);
+			const bytes = nfds * 8;
+			if (bytes > 0 && !guestRangeOk(fds, bytes)) return BigInt(-E.EFAULT);
+			if (bytes > 0) kernelMem().set(guestBytes().subarray(fds, fds + bytes), S_DATA);
+			self._pollCtx = {
+				nfds,
+				timeout: Number(BigInt.asIntN(32, BigInt(timeoutRaw))),
+			};
+			let ret;
+			try {
+				ret = kernelCall(7, fds === 0 ? 0 : S_DATA, nfds, timeoutRaw);
+			} finally {
+				self._pollCtx = null;
+			}
+			if (ret > 0 && bytes > 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + bytes), fds);
+			return BigInt(ret);
+		}
+
+		function sysFcntl(fd, cmdRaw, argRaw) {
+			return BigInt(kernelCall(72, fd, cmdRaw, argRaw));
+		}
+
+		function sysNanosleep(reqRaw, remRaw) {
+			const req = ptrOf(reqRaw);
+			if (req === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(req, 16)) return BigInt(-E.EFAULT);
+			let rem = 0;
+			if (BigInt.asUintN(64, BigInt(remRaw)) !== 0n) {
+				const p = ptrOf(remRaw);
+				if (p === null) return BigInt(-E.EFAULT);
+				if (!guestRangeOk(p, 16)) return BigInt(-E.EFAULT);
+				rem = p;
+			}
+			kernelMem().set(guestBytes().subarray(req, req + 16), S_AUX);
+			const ret = kernelCall(35, S_AUX, rem ? S_AUX + 16 : 0);
+			if (ret === 0 && rem) guestBytes().set(kernelMem().subarray(S_AUX + 16, S_AUX + 32), rem);
+			return BigInt(ret);
+		}
+
+		function sysClockNanosleep(clk, flags, reqRaw, remRaw) {
+			const req = ptrOf(reqRaw);
+			if (req === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(req, 16)) return BigInt(-E.EFAULT);
+			let rem = 0;
+			if (BigInt.asUintN(64, BigInt(remRaw)) !== 0n) {
+				const p = ptrOf(remRaw);
+				if (p === null) return BigInt(-E.EFAULT);
+				if (!guestRangeOk(p, 16)) return BigInt(-E.EFAULT);
+				rem = p;
+			}
+			kernelMem().set(guestBytes().subarray(req, req + 16), S_AUX);
+			kernelMem().fill(0, S_AUX + 16, S_AUX + 32);
+			const ret = kernelCall(230, clk, flags, S_AUX, rem ? S_AUX + 16 : 0);
+			if (ret === 0 && rem) guestBytes().set(kernelMem().subarray(S_AUX + 16, S_AUX + 32), rem);
+			return BigInt(ret);
+		}
+
+		function sysGetrandom(bufRaw, lenRaw, flagsRaw) {
+			const len = lenOf(lenRaw);
+			if (len === null) return BigInt(-E.EINVAL);
+			if (len === 0) return BigInt(kernelCall(318, 0, 0, flagsRaw));
+			const buf = ptrOf(bufRaw);
+			if (buf === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, len)) return BigInt(-E.EFAULT);
+			const chunk = Math.min(len, S_DATA_CAP);
+			const ret = kernelCall(318, S_DATA, chunk, flagsRaw);
+			if (ret > 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + ret), buf);
+			return BigInt(ret);
+		}
+
+		function sysUname(utsRaw) {
+			const uts = ptrOf(utsRaw);
+			if (uts === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(uts, 390)) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_DATA, S_DATA + 390);
+			const ret = kernelCall(63, S_DATA);
+			if (ret === 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + 390), uts);
+			return BigInt(ret);
+		}
+
+		function sysSchedGetaffinity(pid, sizeRaw, maskRaw) {
+			const size = lenOf(sizeRaw);
+			if (size === null) return BigInt(-E.EINVAL);
+			const mask = ptrOf(maskRaw);
+			if (mask === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(mask, size)) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_DATA, S_DATA + Math.min(size, S_DATA_CAP));
+			const ret = kernelCall(204, pid, sizeRaw, S_DATA);
+			if (ret > 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + Math.min(ret, size)), mask);
+			return BigInt(ret);
+		}
+
+		function sysMadvise(addrRaw, lenRaw, adviceRaw) {
+			const len = lenOf(lenRaw);
+			if (len === null) return BigInt(-E.EINVAL);
+			const addr = ptrOf(addrRaw);
+			if (addr === null) return BigInt(-E.EFAULT);
+			if (len > 0 && !guestRangeOk(addr, len)) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(28, S_DATA, Math.min(len, S_DATA_CAP), adviceRaw));
+		}
+
+		function sysSigaction(sigRaw, actRaw, oldRaw, setsizeRaw) {
+			const act = BigInt.asUintN(64, BigInt(actRaw));
+			const old = BigInt.asUintN(64, BigInt(oldRaw));
+			let actK = 0;
+			let oldK = 0;
+			let oldGuest = 0;
+			if (act !== 0n) {
+				const p = ptrOf(actRaw);
+				if (p === null) return BigInt(-E.EFAULT);
+				if (!guestRangeOk(p, 32)) return BigInt(-E.EFAULT);
+				kernelMem().set(guestBytes().subarray(p, p + 32), S_AUX);
+				actK = S_AUX;
+			}
+			if (old !== 0n) {
+				oldGuest = ptrOf(oldRaw);
+				if (oldGuest === null) return BigInt(-E.EFAULT);
+				if (!guestRangeOk(oldGuest, 32)) return BigInt(-E.EFAULT);
+				oldK = S_AUX + 32;
+			}
+			const ret = kernelCall(13, sigRaw, actK, oldK, setsizeRaw);
+			if (ret === 0 && oldK) guestBytes().set(kernelMem().subarray(S_AUX + 32, S_AUX + 64), oldGuest);
+			return BigInt(ret);
+		}
+
+		function sysSigprocmask(howRaw, setRaw, oldRaw, setsizeRaw) {
+			const set = BigInt.asUintN(64, BigInt(setRaw));
+			const old = BigInt.asUintN(64, BigInt(oldRaw));
+			let setK = 0;
+			let oldK = 0;
+			let oldGuest = 0;
+			if (set !== 0n) {
+				const p = ptrOf(setRaw);
+				if (p === null) return BigInt(-E.EFAULT);
+				if (!guestRangeOk(p, 8)) return BigInt(-E.EFAULT);
+				kernelMem().set(guestBytes().subarray(p, p + 8), S_AUX);
+				setK = S_AUX;
+			}
+			if (old !== 0n) {
+				oldGuest = ptrOf(oldRaw);
+				if (oldGuest === null) return BigInt(-E.EFAULT);
+				if (!guestRangeOk(oldGuest, 8)) return BigInt(-E.EFAULT);
+				oldK = S_AUX + 8;
+			}
+			const ret = kernelCall(14, howRaw, setK, oldK, setsizeRaw);
+			if (ret === 0 && oldK) guestBytes().set(kernelMem().subarray(S_AUX + 8, S_AUX + 16), oldGuest);
+			return BigInt(ret);
+		}
+
+		function sysSetTidAddress(ptrRaw) {
+			if (BigInt.asUintN(64, BigInt(ptrRaw)) === 0n) return BigInt(kernelCall(218, 0));
+			const p = ptrOf(ptrRaw);
+			if (p === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(p, 8)) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(218, S_AUX));
+		}
+
+		function sysSetRobustList(headRaw, lenRaw) {
+			if (BigInt.asUintN(64, BigInt(headRaw)) === 0n) return BigInt(kernelCall(273, 0, lenRaw));
+			const p = ptrOf(headRaw);
+			if (p === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(p, 24)) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(273, S_AUX, lenRaw));
+		}
+
+		function sysRseq(ptrRaw, lenRaw, flagsRaw, sigRaw) {
+			const p = ptrOf(ptrRaw);
+			if (p === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(p, 32)) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(334, S_AUX, lenRaw, flagsRaw, sigRaw));
+		}
+
+		function sysPrlimit64(pidRaw, resRaw, newRaw, oldRaw) {
+			let newPtr = 0;
+			let oldPtr = 0;
+			if (BigInt.asUintN(64, BigInt(newRaw)) !== 0n) {
+				newPtr = ptrOf(newRaw);
+				if (newPtr === null) return BigInt(-E.EFAULT);
+				if (!guestRangeOk(newPtr, 16)) return BigInt(-E.EFAULT);
+				kernelMem().set(guestBytes().subarray(newPtr, newPtr + 16), S_AUX);
+			}
+			if (BigInt.asUintN(64, BigInt(oldRaw)) !== 0n) {
+				oldPtr = ptrOf(oldRaw);
+				if (oldPtr === null) return BigInt(-E.EFAULT);
+				if (!guestRangeOk(oldPtr, 16)) return BigInt(-E.EFAULT);
+				kernelMem().fill(0, S_AUX + 16, S_AUX + 32);
+			}
+			const ret = kernelCall(302, pidRaw, resRaw, newPtr ? S_AUX : 0, oldPtr ? S_AUX + 16 : 0);
+			if (ret === 0 && oldPtr) guestBytes().set(kernelMem().subarray(S_AUX + 16, S_AUX + 32), oldPtr);
+			return BigInt(ret);
+		}
+
+		function sysSetrlimit(resRaw, limRaw) {
+			const p = ptrOf(limRaw);
+			if (p === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(p, 16)) return BigInt(-E.EFAULT);
+			kernelMem().set(guestBytes().subarray(p, p + 16), S_AUX);
+			return BigInt(kernelCall(160, resRaw, S_AUX));
+		}
+
+		function sysExit(nr, codeRaw) {
+			const code = Number(BigInt.asIntN(64, BigInt(codeRaw)) & 0xffn);
+			counters.exitNr = nr;
+			counters.exitCode = code;
+			const ret = kernelCall(nr, codeRaw);
+			if (ret !== 0) throw new GuestTrap(`${normName(nr)}(${code}) returned ${ret}, expected 0`);
+			throw new GuestExit(code);
+		}
+
+		const dispatch = (rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5) => {
+			const nrU = BigInt.asUintN(64, BigInt(rawNr));
+			if ((nrU >> 32n) !== 0n) return BigInt(kernelCall(rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5));
+			const nr = Number(nrU & 0xffffffffn);
+			counters.guestCalls += 1;
+			const a = [rawA0, rawA1, rawA2, rawA3, rawA4, rawA5].map((v) => BigInt.asIntN(64, BigInt(v)));
+			switch (nr) {
+				case 1: return sysWrite(a[0], a[1], a[2]);
+				case 0: return sysRead(a[0], a[1], a[2]);
+				case 228: return sysClockGettime(a[0], a[1]);
+				case 96: return sysGettimeofday(a[0], a[1]);
+				case 79: return sysGetcwd(a[0], a[1]);
+				case 2: return sysOpen(a[0], a[1], a[2]);
+				case 257: return sysOpenat(a[0], a[1], a[2], a[3]);
+				case 267: return sysReadlinkat(a[0], a[1], a[2], a[3]);
+				case 5: return sysFstat(a[0], a[1]);
+				case 4: return sysStatPath(4, a[0], a[1]);
+				case 6: return sysNewfstatat(AT_FDCWD, a[0], a[1], 0x100);
+				case 262: return sysNewfstatat(a[0], a[1], a[2], a[3]);
+				case 21: return sysAccess(a[0], a[1]);
+				case 439: return sysFaccessat2(a[0], a[1], a[2], a[3]);
+				case 83: return sysMkdir(a[0], a[1]);
+				case 217: return sysGetdents64(a[0], a[1], a[2]);
+				case 16: return sysIoctl(a[0], a[1], a[2]);
+				case 7: return sysPoll(a[0], a[1], a[2]);
+				case 72: return sysFcntl(a[0], a[1], a[2]);
+				case 35: return sysNanosleep(a[0], a[1]);
+				case 230: return sysClockNanosleep(a[0], a[1], a[2], a[3]);
+				case 318: return sysGetrandom(a[0], a[1], a[2]);
+				case 63: return sysUname(a[0]);
+				case 204: return sysSchedGetaffinity(a[0], a[1], a[2]);
+				case 28: return sysMadvise(a[0], a[1], a[2]);
+				case 13: return sysSigaction(a[0], a[1], a[2], a[3]);
+				case 14: return sysSigprocmask(a[0], a[1], a[2], a[3]);
+				case 218: return sysSetTidAddress(a[0]);
+				case 273: return sysSetRobustList(a[0], a[1]);
+				case 334: return sysRseq(a[0], a[1], a[2], a[3]);
+				case 302: return sysPrlimit64(a[0], a[1], a[2], a[3]);
+				case 160: return sysSetrlimit(a[0], a[1]);
+				case 8: return BigInt(kernelCall(8, a[0], a[1], a[2]));
+				case 3: return BigInt(kernelCall(3, a[0]));
+				case 32: return BigInt(kernelCall(32, a[0]));
+				case 33: return BigInt(kernelCall(33, a[0], a[1]));
+				case 292:
+					if (a[0] === 0x434F5301n) return self.runModule();
+					return BigInt(kernelCall(292, a[0], a[1], a[2]));
+				case 39: return BigInt(kernelCall(39));
+				case 186: return BigInt(kernelCall(186));
+				case 102: case 104: case 107: case 108: case 110: case 111:
+					return BigInt(kernelCall(nr));
+				case 157: return BigInt(kernelCall(157, a[0], a[1]));
+				case 60:
+				case 231: return sysExit(nr, a[0]);
+				case C6OS_NR_MODULE_RUN: return self.runModule();
+				default: return BigInt(kernelCall(nr, a[0], a[1], a[2], a[3], a[4], a[5]));
+			}
+		};
+
+		const imports = WebAssembly.Module.imports(this.guestModule);
+		const guestImport = {};
+		for (const imp of imports) {
+			if (imp.module !== 'linux' || imp.name !== 'syscall' || imp.kind !== 'function') {
+				throw new Error(`guest imports ${imp.module}.${imp.name} (${imp.kind}); expected only linux.syscall`);
+			}
+		}
+		guestImport.linux = { syscall: dispatch };
+		this.guest = new WebAssembly.Instance(this.guestModule, guestImport);
+		guestMemoryRef.mem = this.guest.exports.memory;
+		if (!(guestMemoryRef.mem instanceof WebAssembly.Memory)) throw new Error('guest exports no memory');
+		this.guestMemory = guestMemoryRef.mem;
+		/* The same dispatch closure is reused by the agent module; runModule()
+		 * temporarily points the closure at the agent's linear memory. */
+		this._guestMemRef = guestMemoryRef;
+		this._guestDispatch = guestImport.linux.syscall;
+		return this;
+	}
+
+	/* --------------------------------------------------------------------- */
+	/* c6os dynamic module lifecycle (X4c)                                   */
+	/* --------------------------------------------------------------------- */
+	_moduleHostLoad(namePtr, nameLen, bytesPtr, bytesLen) {
+		const name = new TextDecoder().decode(
+			this._kernelBytes().subarray(asU32(namePtr), asU32(namePtr) + asU32(nameLen)));
+		const bytes = this.agentWasmBytes;
+		/* c6os validates bytesPtr/bytesLen inside its own 2 MiB memory.  The
+		 * host import takes the real image from this JS-side buffer, exactly
+		 * like c6os/web/host-worker.js does for real modules. */
+		if (!bytes || bytes.length < 1000000) return E.ENOSYS;
+		try {
+			if (!this.agentWebModule) this.agentWebModule = new WebAssembly.Module(bytes);
+			const imports = WebAssembly.Module.imports(this.agentWebModule);
+			if (imports.length !== 1 || imports[0].module !== 'linux' ||
+				imports[0].name !== 'syscall' || imports[0].kind !== 'function') {
+				throw new Error('agent module imports ' +
+					imports.map((i) => i.module + '.' + i.name).join(',') +
+					'; expected only linux.syscall');
+			}
+			const memRef = { mem: null };
+			const instance = new WebAssembly.Instance(this.agentWebModule, {
+				linux: {
+					syscall: (...args) => {
+						const saved = this._guestMemRef.mem;
+						this._guestMemRef.mem = memRef.mem;
+						try {
+							return this._guestDispatch(...args);
+						} finally {
+							this._guestMemRef.mem = saved;
+						}
+					},
+				},
+			});
+			memRef.mem = instance.exports.memory;
+			if (!(memRef.mem instanceof WebAssembly.Memory)) throw new Error('agent exports no memory');
+			const id = this.nextModuleId++;
+			this.moduleRecords.set(id, {
+				id, name, instance, memory: memRef.mem, done: false,
+				rc: null, exitNr: null, returned: false, trap: null,
+				guestCalls: 0, started: false,
+			});
+			this.log(`[c6os] module_load id=${id} name=${name} bytes=${bytes.length} ` +
+				`memory=${memRef.mem.buffer.byteLength} imports=linux.syscall`);
+			return id;
+		} catch (err) {
+			this.log(`[c6os] module_load failed: ${err && err.message}`);
+			return E.EINVAL;
+		}
+	}
+
+	_moduleHostStart(id, argc, argvPtr) {
+		const rec = this.moduleRecords.get(id);
+		if (!rec) return E.EBADF;
+		const argv = [];
+		const view = new DataView(this.kernelMemory.buffer);
+		const kb = this._kernelBytes();
+		try {
+			for (let i = 0; i < argc; i += 1) {
+				const p = view.getUint32(argvPtr + i * 4, true);
+				let end = p;
+				while (end < kb.length && kb[end] !== 0) end += 1;
+				argv.push(new TextDecoder().decode(kb.subarray(p, end)));
+			}
+		} catch (err) {
+			this.log(`[c6os] module_start argv failed: ${err && err.message}`);
+			return E.EFAULT;
+		}
+		rec.argv = argv;
+		this.log(`[c6os] module_start id=${id} argv=${JSON.stringify(argv)} (argv baked into guest)`);
+		return 0;
+	}
+
+	_moduleHostStep(id) {
+		const rec = this.moduleRecords.get(id);
+		if (!rec || rec.done) return E.EBADF;
+		rec.started = true;
+		const before = this.counters.guestCalls;
+		const saved = this._guestMemRef.mem;
+		this._guestMemRef.mem = rec.memory;
+		try {
+			rec.instance.exports._start();
+			rec.done = true;
+			rec.rc = 0;
+			rec.returned = true;
+		} catch (err) {
+			if (err instanceof GuestExit) {
+				rec.done = true;
+				rec.rc = err.code;
+				rec.exitNr = this.counters.exitNr;
+			} else {
+				rec.done = true;
+				rec.rc = -1;
+				rec.trap = String((err && err.message) || err);
+				this.log(`[c6os] module_step trapped: ${rec.trap}`);
+				return -1;
+			}
+		} finally {
+			this._guestMemRef.mem = saved;
+			rec.guestCalls = this.counters.guestCalls - before;
+		}
+		this.log(`[c6os] module_step id=${id} rc=${rec.rc} guestCalls=${rec.guestCalls}`);
+		return 0;
+	}
+
+	_moduleHostExit(id, code) {
+		const rec = this.moduleRecords.get(id);
+		if (!rec) return E.EBADF;
+		const rc = rec.rc !== null ? rec.rc : Number(BigInt.asIntN(64, BigInt(code)));
+		this.lastModuleRun = {
+			id, name: rec.name, rc, exitNr: rec.exitNr,
+			returned: rec.returned, trap: rec.trap,
+			guestCalls: rec.guestCalls, memoryBytes: rec.memory.buffer.byteLength,
+		};
+		this.moduleRuns.push(this.lastModuleRun);
+		this.moduleRecords.delete(id);
+		this.log(`[c6os] module_exit id=${id} name=${rec.name} code=${rc}`);
+		return 0;
+	}
+
+	/* Called by the guest's `uya-agent` builtin through C6OS_NR_MODULE_RUN.
+	 * Drives the kernel's own module load -> start -> scheduler -> exit path. */
+	runModule() {
+		if (!this.agentWasmBytes) return BigInt(-E.ENOSYS);
+		if (this._moduleActive) return BigInt(-E.EBUSY);
+		this._moduleActive = true;
+		const kernelMem = this._kernelBytes();
+		const TCGETS = 0x5401n;
+		const TCSETS = 0x5402n;
+		let savedTermios = null;
+		try {
+			kernelMem.fill(0, S_AUX, S_AUX + 60);
+			const r = this.kernel.exports.linux_syscall(16n, 0n, TCGETS, BigInt(S_AUX), 0n, 0n, 0n);
+			if (Number(BigInt.asIntN(64, r)) === 0) savedTermios = kernelMem.slice(S_AUX, S_AUX + 60);
+		} catch (err) {
+			this.log(`[c6os] pre-module TCGETS failed: ${err && err.message}`);
+		}
+		const enc = new TextEncoder();
+		const nameBytes = enc.encode('uya-agent\0');
+		kernelMem.set(nameBytes, S_DATA);
+		const namePtr = S_DATA;
+		const argvPtr = S_DATA + 0x100;
+		new DataView(this.kernelMemory.buffer).setUint32(argvPtr, namePtr, true);
+		let id = -1;
+		try {
+			id = Number(this.kernel.exports.c6os_module_load(namePtr, nameBytes.length - 1,
+				S_DATA + 0x200, 4));
+			if (!(id > 0)) {
+				this.log(`[c6os] c6os_module_load -> ${id}`);
+				return BigInt(id);
+			}
+			const startRc = Number(this.kernel.exports.c6os_module_start(id, 1, argvPtr));
+			if (startRc < 0) {
+				this.kernel.exports.c6os_module_exit(id, startRc);
+				return BigInt(startRc);
+			}
+			this.kernel.exports.c6os_run();
+			const rec = this.moduleRecords.get(id);
+			const rc = rec && rec.done ? rec.rc : -E.EIO;
+			this.kernel.exports.c6os_module_exit(id, rc);
+			return BigInt(rc & 0xff);
+		} catch (err) {
+			this.log(`[c6os] module run failed: ${err && err.message}`);
+			try {
+				if (id > 0) this.kernel.exports.c6os_module_exit(id, -E.EIO);
+			} catch { /* already gone */ }
+			return BigInt(-E.EIO);
+		} finally {
+			/* Give the shell its cooked termios back even if the TUI exited
+			 * through a path that did not restore it itself. */
+			if (savedTermios) {
+				kernelMem.set(savedTermios, S_AUX);
+				try {
+					this.kernel.exports.linux_syscall(16n, 0n, TCSETS, BigInt(S_AUX), 0n, 0n, 0n);
+				} catch { /* kernel state already gone */ }
+				if (this.tty && typeof this.tty.setTermios === 'function') {
+					this.tty.setTermios(savedTermios);
+				}
+			}
+			this._moduleActive = false;
+		}
+	}
+
+	/** Run the guest `_start`. Returns { exitCode, exitNr } (never throws GuestExit). */
+	run() {
+		this.state.running = true;
+		try {
+			this.guest.exports._start();
+			return { exitCode: 0, exitNr: null, returned: true };
+		} catch (err) {
+			if (err instanceof GuestExit) {
+				return { exitCode: err.code, exitNr: this.counters.exitNr, returned: false };
+			}
+			throw err;
+		} finally {
+			this.state.running = false;
+		}
+	}
+
+	stats() {
+		const syscalls = {};
+		for (const [nr, count] of this.counters.syscalls) syscalls[NORM(nr)] = count;
+		function NORM(nr) { return normName(nr); }
+		return {
+			guestCalls: this.counters.guestCalls,
+			kernelCalls: this.counters.kernelCalls,
+			c6WriteCalls: this.counters.kernelWriteCalls,
+			c6WriteBytes: this.counters.kernelWriteBytes,
+			c6ReadCalls: this.counters.kernelReadCalls,
+			c6ReadBytes: this.counters.kernelReadBytes,
+			ttyEchoBytes: this.counters.ttyEchoBytes,
+			exitCode: this.counters.exitCode,
+			exitNr: this.counters.exitNr,
+			syscalls,
+			traps: this.counters.traps,
+			moduleRuns: this.moduleRuns.slice(),
+		};
+	}
+}
+
+export async function createRuntime(options) {
+	const rt = new Runtime(options);
+	await rt.instantiateKernel();
+	rt.instantiateGuest();
+	return rt;
+}

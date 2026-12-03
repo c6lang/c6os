@@ -2,15 +2,18 @@
 #
 # The live site is served from the root of the `gh-pages` branch (repository
 # setting: "Deploy from a branch: gh-pages / (root)").  This workflow builds
-# web/dist from main and force-pushes it as a new gh-pages commit, so the Pages
-# source setting never has to change.  No Pages deployment action is used (that
-# would require switching the source to "GitHub Actions"), and no third-party
-# deploy action either, to keep the dependency surface at zero.
+# web/dist from the committed `web/x64-alpine/` page and force-pushes it as a
+# new gh-pages commit, so the Pages source setting never has to change.  No
+# Pages deployment action is used (that would require switching the source to
+# "GitHub Actions"), and no third-party deploy action either, to keep the
+# dependency surface at zero.
 #
-# The two wasm binaries are build products and are NOT tracked on main.  They
-# already live on gh-pages, so the job copies the published ones from there:
-# uya-agent.wasm is a 17 MB single translation unit that needs the Uya compiler
-# and cannot be rebuilt in CI.  Only build-pages.mjs (plain Node, no deps) runs.
+# web/x64-alpine/ is the complete static page: index.html, the page modules
+# under web/, the vendored xterm.js and three prebuilt wasm binaries plus the
+# Alpine image blob.  The binaries are build products committed alongside the
+# page (they need the Uya compiler / x64lang and cannot be rebuilt in CI).
+# The build script only stages them into web/dist and validates the result;
+# it never downloads anything.
 
 name: Pages
 
@@ -33,54 +36,48 @@ jobs:
     steps:
       - name: Check out main
         uses: actions/checkout@v4
+        with:
+          # The 44.8 MB uya-agent TUI module and the 8.3 MB image are part of
+          # the page source; a plain checkout is enough (no submodules/LFS).
+          fetch-depth: 1
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      # The published binaries are the only source of truth for the wasm files:
-      # they are not in main and cannot be produced here.  Fail loudly if the
-      # branch or a binary is missing/truncated instead of deploying a site
-      # whose wasm/ directory is empty.
-      - name: Fetch wasm binaries from gh-pages
+      # Stage only the deployable files from web/x64-alpine, add .nojekyll,
+      # and fail on missing assets or root-relative URLs.
+      - name: Build Pages site from web/x64-alpine
         run: |
           set -euo pipefail
-          mkdir -p .pages-wasm
-          git fetch --no-tags --depth=1 origin gh-pages:refs/remotes/origin/gh-pages
-          git show origin/gh-pages:wasm/c6os.wasm > .pages-wasm/c6os.wasm
-          git show origin/gh-pages:wasm/uya-agent.wasm > .pages-wasm/uya-agent.wasm
+          node tools/wasm-browser/build-x64-alpine.mjs --root web/dist
 
-          check_wasm() {
-            local file="$1" min_bytes="$2" label="$3" magic size
-            magic=$(od -An -tx1 -N4 "$file" | tr -d ' \n')
-            size=$(stat -c '%s' "$file")
-            if [ "$magic" != "0061736d" ]; then
-              echo "::error::${label} from gh-pages is not a wasm binary (magic '${magic}', file $file)"
-              exit 1
-            fi
-            if [ "$size" -lt "$min_bytes" ]; then
-              echo "::error::${label} from gh-pages is truncated (${size} B < ${min_bytes} B, file $file)"
-              exit 1
-            fi
-            echo "${label}: ${size} B, wasm magic 0x${magic}"
-          }
-
-          check_wasm .pages-wasm/c6os.wasm 100000 c6os.wasm
-          check_wasm .pages-wasm/uya-agent.wasm 1000000 uya-agent.wasm
-
-      # Public page defaults only: relay/base/model are prefilled in config.js,
-      # never an API key.  build-pages.mjs validates each URL and refuses keys.
-      - name: Build Pages site
-        env:
-          PAGES_RELAY_URL: https://relay.ersunfu.cn/public
-          PAGES_BASE_URL: https://opencode.ai/zen/go/v1/
-          PAGES_MODEL: hy4-flash-free
+      # Explicit deploy gate: these are the exact files the page needs.  Do
+      # not require the old `wasm/c6os.wasm` or `wasm/uya-agent.wasm` layout.
+      - name: Verify deployable tree
         run: |
           set -euo pipefail
-          PAGES_C6OS_WASM="$PWD/.pages-wasm/c6os.wasm" \
-          PAGES_AGENT_WASM="$PWD/.pages-wasm/uya-agent.wasm" \
-            node tools/wasm-browser/build-pages.mjs --root web/dist
+          for required in \
+            index.html \
+            web/page.js \
+            web/worker.js \
+            web/vendor/xterm/xterm.js \
+            build/busybox-sh-uya.wasm \
+            build/uya-agent-tui.wasm \
+            image/image.bin \
+            .nojekyll
+          do
+            if [ ! -s "web/dist/$required" ]; then
+              echo "::error::web/dist is missing required file: $required"
+              exit 1
+            fi
+          done
+          if [ ! -d web/dist/web/vendor/xterm ]; then
+            echo "::error::web/dist is missing web/vendor/xterm"
+            exit 1
+          fi
+          echo "web/dist: $(find web/dist -type f | wc -l) files, $(du -sh web/dist | cut -f1)"
 
       # Deploy by force-pushing a fresh commit to gh-pages.  The temporary
       # repository is a separate directory, so the main checkout, its index and
@@ -109,16 +106,21 @@ jobs:
           # `cp -a src/. dest` keeps hidden files such as .nojekyll.
           git rm -rf --quiet .
           cp -a "${GITHUB_WORKSPACE}/web/dist/." .
-          for required in index.html config.js .nojekyll wasm/c6os.wasm wasm/uya-agent.wasm; do
-            if [ ! -f "$required" ]; then
-              echo "::error::web/dist is missing $required"
+          for required in \
+            index.html \
+            web/page.js \
+            web/worker.js \
+            web/vendor/xterm/xterm.js \
+            build/busybox-sh-uya.wasm \
+            build/uya-agent-tui.wasm \
+            image/image.bin \
+            .nojekyll
+          do
+            if [ ! -s "$required" ]; then
+              echo "::error::deployed tree is missing required file: $required"
               exit 1
             fi
           done
-          if [ ! -d vendor/xterm ]; then
-            echo "::error::web/dist is missing vendor/xterm"
-            exit 1
-          fi
 
           git add -A
           if git diff --cached --quiet; then

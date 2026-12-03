@@ -10,3 +10,9 @@ build/
 __pycache__/
 .cache/
 port/s3/wifi_creds_local.h
+
+# web/x64-alpine is the deployable GitHub Pages source: its prebuilt wasm
+# binaries live under build/ and the Alpine image blob is image/image.bin.
+!web/x64-alpine/build/
+!web/x64-alpine/c6os/build/
+!web/x64-alpine/image/image.bin
