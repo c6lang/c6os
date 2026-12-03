@@ -45,6 +45,40 @@ is a different, slower option and must not be described as native S3 code.
   The agent's text/rodata plus the 8.3 MB Alpine image and flash XIP already
   compete for the 16 MB flash; the 8 MB PSRAM must hold data/bss/heap/stack.
 
+## Compression for the native S3 agent
+
+Compression is useful for storage and flashing, but it is not an execution
+mode. Measurements of the real native agent:
+
+| item | bytes |
+|---|---:|
+| x86-64 ELF (not stripped) | 7,736,712 |
+| ELF gzip -9 | 2,349,638 |
+| ELF zstd -19 | 1,811,544 |
+| `.text` | 5,083,455 |
+| `.rodata` | 1,345,516 |
+| `.bss` | 2,329,792 |
+
+The compressed ELF fits comfortably in the 16 MB flash. However:
+
+- **Flash XIP cannot fetch compressed Xtensa instructions.** The compressed
+  image must first be decompressed into PSRAM; executing from the compressed
+  image is impossible.
+- Boot-time full decompression needs roughly the text size plus data/bss and
+  heap. `.text` 5.08 MB + `.bss` 2.33 MB already exceeds the useful part of
+  8 MB PSRAM before the TUI heap/stack, so full-image decompression on the
+  current board is not a guarantee.
+- A better design is **compressed page/chunk storage + on-demand decode into a
+  PSRAM code/data cache**. Keep interrupt entry and the hottest startup path
+  uncompressed in SRAM or directly XIP from flash; compress cold text/rodata;
+  decode a page when first touched and evict clean pages under pressure.
+  This needs a loader/page-fault path in the S3 runtime, similar to the demand
+  paging work, but for native Xtensa pages rather than wasm.
+- For a boot-time full decompression guarantee, use at least **16-32 MB PSRAM**
+  and leave headroom for the TUI heap; compression reduces flash, not RAM.
+- The x64lang AOT code size may be larger than the x86 `.text`; measure N0/N1
+  before choosing the compressed image format.
+
 ## Complete-run guarantee: five gates
 
 A "complete run" is not one screenshot. Guaranteeing it requires all five gates
