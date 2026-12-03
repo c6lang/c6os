@@ -275,10 +275,17 @@ void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
             extern volatile unsigned int g_s3_lock_ch;
             unsigned int ach = g_s3_lock_ch;
 
-            if (ach < 1u || ach > 13u) {
-                ach = (g_s3_ap_ch != 0u) ? g_s3_ap_ch : 6u;
-            }
-            if (chmp) {
+            if (ach < 1u || ach > 13u) { ach = g_s3_ap_ch; }
+            /* §4483 ★★★★★ **未锁定且未命中时不再硬编码 ch6。**
+             *
+             * 原来这里是 `(g_s3_ap_ch ? g_s3_ap_ch : 6u)`：开机播种连接链
+             * 发第一条 AUTH 时既没有扫描命中也没有端口锁，于是被钉在 ch6
+             * （真板 `[chf] h=6 c=6`），而目标实际在 ch13 ⇒ 这一枪白打。
+             * 现在只有"已锁定/已命中"（1..13）才写 chm 的 home/current；
+             * 未锁定时保持库自己的信道，`[chf]` 打印 chm 的**回读值**，
+             * 不再谎报 6。命中后 `s3_pin_chan()` 会重钉（§4440），这个
+             * wrapper 在提交前再写一次。 */
+            if (ach >= 1u && ach <= 13u && chmp) {
                 *(volatile unsigned char *)(chmp + 80u) = (unsigned char)ach;
                 *(volatile unsigned char *)(chmp + 82u) = (unsigned char)ach;
             }
@@ -306,12 +313,14 @@ void *__wrap_ieee80211_send_mgmt(void *buf, int subtype, int extra)
              * 会动射频的 PLL 写挪到编译开关后面，默认不打。
              * 需要时用 `-DS3_CHF_RFPLL` 打开（打开后复现 assoc 回归）。 */
 #ifdef S3_CHF_RFPLL
-            (void)set_channel_rfpll_freq(ach);
+            if (ach >= 1u && ach <= 13u) { (void)set_channel_rfpll_freq(ach); }
 #else
             (void)set_channel_rfpll_freq;
 #endif
-            home = ach;
-            cur  = ach;
+            /* §4483 打印 chm 的**回读值**：未锁定时就是库当前的信道，
+             * 不再用 `ach` 替库撒谎（那正是 [chf] h=6 的来源）。 */
+            home = chmp ? *(volatile unsigned char *)(chmp + 80u) : 0u;
+            cur  = chmp ? *(volatile unsigned char *)(chmp + 82u) : 0u;
             g_lwip_stage[2] = (g_lwip_stage[2] & 0xffffu) | (home << 16) | (cur << 24);
             s3_ets_printf(f_chf, home, cur);
         }

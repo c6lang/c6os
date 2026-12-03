@@ -4774,9 +4774,14 @@ void s3_auth_node_fix(void)
      * 没命中时退回 6（保持原行为）。 */
     {
         extern volatile u32 g_s3_ap_ch;
-        u32 ach = (g_s3_ap_ch != 0u) ? g_s3_ap_ch : 6u;
+        /* §4483 **未命中时不写 chm**：以前这里在 `g_s3_ap_ch==0` 时把
+         * home/current 都写成 6 ⇒ 开机播种连接链的 AUTH 被钉在 ch6
+         * （真板 `[chf] h=6`），而目标在别的信道 ⇒ 白打。只有命中
+         * （1..13）才对齐；未命中就把信道留给库自己（= 未锁定）。 */
+        u32 ach = g_s3_ap_ch;
         u32 chm = *(volatile u32 *)(void *)0x3fcef850u;
-        if (chm >= 0x3f000000u && chm < 0x40000000u) {
+        if (ach >= 1u && ach <= 13u
+            && chm >= 0x3f000000u && chm < 0x40000000u) {
             *(volatile unsigned char *)(void *)(chm + 80u) = (u8)ach;
             *(volatile unsigned char *)(void *)(chm + 82u) = (u8)ach;
         }
@@ -4861,9 +4866,23 @@ int s3_fsm_kick_once(void)
         /* §3300 **在发之前**把 RC 记录的 +0 修成库的 vif（见上面的函数）。 */
         { extern void s3_auth_node_fix(void); s3_auth_node_fix(); }
 #endif
-        ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);        /* §3203 这里在 scan-done 回调的深窗口里，`getmgtframe` 很可能返回 0
+        /* §3203 这里在 scan-done 回调的深窗口里，`getmgtframe` 很可能返回 0
          * （真板 `[kick] auth=1`）⇒ **失败时保留 RTC 槽**，让
          * s3_wifi_associate 在 scan 返回后的浅上下文重试（见那里）。 */
+        /* §4483 ★★★★★ **未命中信道 ⇒ 不发 AUTH。**
+         *
+         * 旧行为在 g_s3_ap_ch==0 时也让这条路发 AUTH，而 chm 被上面
+         * `s3_auth_node_fix()` 钉成 ch6 ⇒ 开机就白打一枪
+         * （真板 `[chf] h=6` / `[t7] ch=6 len=34`），目标在 ch13 时纯浪费。
+         * 现在只有"已命中/已锁定"（1..13）才发；未命中保留 RTC 槽，
+         * 由 `s3_direct_ch_once()` 在命中后用命中信道重发。 */
+        { extern volatile u32 g_s3_ap_ch;
+          if (g_s3_ap_ch >= 1u && g_s3_ap_ch <= 13u) {
+              ar = ieee80211_send_mgmt((void *)np, 0xB0, 0x00010000);
+          } else {
+              ar = -1;
+          }
+        }
         if (ar == 0) { *(volatile u32 *)(void *)0x500003E4u = 0u; }
         {
             /* §3202 AUTH 帧取证：lwip 侧的 `__wrap_ieee80211_send_mgmt`
@@ -5164,7 +5183,17 @@ int s3_seed_bss_list(void)
     rec[14] = 'r'; rec[15] = 'p'; rec[16] = 'a'; rec[17] = 'y';
     rec[18] = '.'; rec[19] = 'c'; rec[20] = 'o'; rec[21] = 'm';
     rec[42] = 12u;                       /* SSID 长度 */
-    rec[43] = 6u;                        /* 主信道 */
+    /* §4483 ★★★★★ **播种记录不再预锁 ch6。**
+     *
+     * 原来这里硬编码 6：开机播种 → 库的连接链把这条记录当目标 ⇒ 每条
+     * AUTH 都被钉在 ch6（真板 `[chf] h=6 c=6`），而目标在 ch13 ⇒ 这些
+     * AUTH 全部浪费。现在只有**已经命中**（`g_s3_ap_ch` 有效）时才写
+     * 命中信道；未命中写 0 = "未知"，由 `s3_direct_ch_once()` 命中后
+     * 动态钉住并在提交前重钉（判据：开机不再出现 h=6，命中后
+     * `[chf] h=N c=N` / `[t7] ch=N`）。 */
+    { extern volatile u32 g_s3_ap_ch;
+      rec[43] = (g_s3_ap_ch >= 1u && g_s3_ap_ch <= 13u)
+                ? (unsigned char)g_s3_ap_ch : 0u; }
     rec[44] = 0u;                        /* 次信道 */
     rec[45] = 0xC8u;                     /* RSSI = -56 */
     *(volatile u32 *)(void *)(rec + 46u) = 3u;   /* WPA2_PSK */
@@ -9528,7 +9557,10 @@ int s3_scan_force(void)
     u32 k;
     for (k = 0u; k < 24u; k++) { m[k] = 0u; }
     ((u8 *)(void *)m)[0] = 5u;      /* 扫描消息码 */
-    ((u8 *)(void *)m)[8] = 6u;      /* channel = 6 */
+    /* §4483 不再把库的扫描预锁在 ch6：未命中（0）就让库按自己的信道表扫。 */
+    { extern volatile u32 g_s3_ap_ch;
+      ((u8 *)(void *)m)[8] = (g_s3_ap_ch >= 1u && g_s3_ap_ch <= 13u)
+                             ? (u8)g_s3_ap_ch : 0u; }
     ((u8 *)(void *)m)[9] = 0u;      /* secondary = none */
     return __real_wifi_scan_start_process((void *)m);
 }
@@ -9593,9 +9625,11 @@ unsigned char *s3_rc_rec(void)
     r[4] = 0xdcu; r[5] = 0xd8u; r[6] = 0x7cu;
     r[7] = 0x5au; r[8] = 0x7au; r[9] = 0x46u;
 #endif
-    /* §3920 主信道用定向 probe/全信道扫描的实测结果（0 ⇒ 保持 ch6）。 */
+    /* §4483 主信道用定向 probe/全信道扫描的实测结果；**未命中写 0（未知），
+     * 不再默认 6** —— 硬编码 6 会让库的连接链在开机时就把 AUTH 钉在 ch6。 */
     { extern volatile u32 g_s3_ap_ch;
-      r[171] = (g_s3_ap_ch != 0u) ? (unsigned char)g_s3_ap_ch : 6u; }
+      r[171] = (g_s3_ap_ch >= 1u && g_s3_ap_ch <= 13u)
+               ? (unsigned char)g_s3_ap_ch : 0u; }
     r[172] = 0u;
     s_rec = r;
     return r;
@@ -9747,7 +9781,11 @@ void s3_set_scan_params(void *buf)
          * msg[0]/msg[4]，所以库的扫描永远 `channel=0`（信道列表为空、
          * 从不换信道）⇒ 库扫描一个信标也收不到（`scan_get_ap_num=0`）。
          * 目标 AP 在 6 信道，这里填 6。 */
-        msg[8] = 6u;
+        /* §4483 扫描参数里不再填 6：未命中时用 0（库自己决定/全信道），
+         * 已命中时用命中信道（动态锁，命中前不预锁）。 */
+        { extern volatile u32 g_s3_ap_ch;
+          msg[8] = (g_s3_ap_ch >= 1u && g_s3_ap_ch <= 13u)
+                   ? (u8)g_s3_ap_ch : 0u; }
 #endif
         /* §1623 ★ 参数**自建**，不再借用 scan cfg 的尾部 ——
          * 那会破坏扫描配置本身（`msg+20` 的 44 字节就是从 cfg 复制的）。 */
@@ -9816,7 +9854,10 @@ void s3_set_scan_params(void *buf)
             g_s3_chan_rc = ach;
         }
 #endif
-        msg[8] = 6u;                         /* channel = 6 */
+        /* §4483 扫描参数不再无条件锁 ch6（见上：未命中 0 / 命中 hit_ch）。 */
+        { extern volatile u32 g_s3_ap_ch;
+          msg[8] = (g_s3_ap_ch >= 1u && g_s3_ap_ch <= 13u)
+                   ? (u8)g_s3_ap_ch : 0u; }
         msg[9] = 0u;                         /* secondary = none */
         *(u32 *)(void *)(msg + 20) = 100u;   /* active_min  */
         *(u32 *)(void *)(msg + 24) = 150u;   /* active_max  */
@@ -10853,7 +10894,9 @@ static void s3_pin_chan(u32 ch)
     extern void phy_set_freq(unsigned int freq, int offset);
     u32 freq, chm;
 
-    if (ch < 1u || ch > 13u) { ch = 6u; }
+    /* §4483 **非法信道不再回落到硬编码 6**：调用者（命中/直连/ABC）都已
+     * 校验过信道，非法值说明"还没有命中"，此时不钉、不锁。 */
+    if (ch < 1u || ch > 13u) { return; }
     freq = 2407u + 5u * ch;
     set_chanfreq(freq, 0u);
     phy_set_freq(freq, 0);
@@ -11203,6 +11246,31 @@ static void s3_hunt_tune(u32 ch)
  * 发送接口/同一条 kick 闸门（`s3_tx_probe_kick()` 只看 fc=0x0040），
  * 所以同轮对比只差 SSID IE 这一个变量。
  * `S3_P0ABC` 仍然只保留四臂实验的诊断（`[p0a..h]`/逐字节 dump）。 */
+/* §4484 ★★★★★ **probe eb 归还的记账（P1：432 B/条 私有堆泄漏）。**
+ *
+ * 真板 capH20 逐条对账（W 臂）：每条 probe 的 eb 地址都 +0x1B0（432 B）、
+ * 私有堆同步下降 432 B，而 `[eb] a` 显示**上一条 probe 的 eb 已经被
+ * `s3_probe_eb_recycle()` 挂进了 type-2 空闲链**（`h2` 恰好等于上一条 eb）。
+ * 也就是说：归还本身成功了，但**归错了 type** —— 库真正分配 probe 帧的
+ * 描述符不是 type 2（否则下一条会直接从 `h2` 弹出来、地址不会继续涨）。
+ *
+ * 这里改成"按库实际用的 type 归还"：
+ *   · 每次 send 前给 desc[0..10].used 拍快照（`s3_eb_used_snapshot()`）；
+ *   · send 返回后，`used` 唯一增加的那个 type 就是库这次分配用的 type；
+ *   · 归还时 `s3_eb_give(type, eb)`（挂链头 + used 减一），下一条 probe
+ *     就能从同一条链上弹回这个 eb ⇒ **净耗堆 = 0**。
+ * `s_pr_prev_type` 存 `type + 1`（0 = 未知），未知时仍回落到 eb+26 的
+ * 旧行为（保证不倒退）。 */
+__attribute__((section(".bss")))
+static volatile u32 s_pr_prev_type;      /* 上一帧分配 type + 1；0 = 未知 */
+__attribute__((section(".bss")))
+static volatile u32 s_p0_alloc_type;     /* probe 实际分配 type；>10 = 未探到 */
+__attribute__((section(".bss")))
+static u16 s_eb_used_snap[11];           /* send 前 desc[0..10].used 快照 */
+static void s3_eb_used_snapshot(void);
+/* 泄漏自测（-DS3_LEAK_TEST）的判据行：n=条数 f=私有堆 t=探测到的 type。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ltf[] = "[lt] n=%u f=%d t=%d\n";
 static int s3_p0_send(u32 arm);
 __attribute__((section(".flash.text"), noinline))
 static u32 s3_hunt_probe(u32 ch, u32 n, u32 arm)
@@ -11429,6 +11497,9 @@ static int s3_p0_send(u32 arm)
         sl = 0u;
     }
     s3_eb_unstick(0);
+    /* §4484 分配前拍 used 快照：send 返回后唯一 `used` 增加的描述符就是
+     * 库这次真正用的 type（unstick 刚把 0..4 清零，快照不受上一帧干扰）。 */
+    s3_eb_used_snapshot();
     r = __real_ieee80211_send_probereq(vap, (u32)(void *)mac, da, da, ss, sl, x7, x8);
     return r;
 }
@@ -12238,7 +12309,9 @@ static int s3_d6_auth_once(u32 mode)
      * 这两个字节）。§4030 从固定 ch6 改成 `s_d6_ch`。 */
     dch = s_d6_ch;
     if (dch < 1u || dch > 13u) { dch = (u32)g_s3_ap_ch; }
-    if (dch < 1u || dch > 13u) { dch = 6u; }
+    /* §4483 **未命中/未锁定时不再回落到硬编码 6**：没有目标信道就不发
+     * AUTH（打了也是打在没人应答的频点上，还会污染 chm 的 home/current）。 */
+    if (dch < 1u || dch > 13u) { return -1; }
     chm = *(volatile u32 *)(void *)0x3fcef850u;
     if (chm >= 0x3f000000u && chm < 0x40000000u) {
         *(volatile u8 *)(void *)(chm + 80u) = (u8)dch;
@@ -13190,6 +13263,11 @@ void s3_conn_once(void)
         u32 ach = (g_s3_ap_ch >= 1u && g_s3_ap_ch <= 13u)
                   ? (u32)g_s3_ap_ch : 0u;
 #endif
+#ifdef S3_BLIND_CH13
+        /* §4483 盲发验收：不依赖命中，直接锁 ch13 发 2 条 AUTH。
+         * 判据：`[chf] h=13 c=13`、`[t7] ch=13`。 */
+        ach = 13u;
+#endif
         s3_ets_printf(s3_btf, ach, (u32)g_s3_mgm[3], s3_d6_cst());
         s3_ets_printf(s3_btpf, (int)g_s3_tp_set, (int)g_s3_tp_get,
                       (u32)g_s3_tp_val);
@@ -13199,6 +13277,9 @@ void s3_conn_once(void)
         s_d6_cap = 2u;
 #else
         s_d6_cap = 6u;
+#endif
+#ifdef S3_BLIND_CH13
+        s_d6_cap = 2u;                 /* 盲发验收：只打 2 条，日志干净 */
 #endif
         if (ach >= 1u && ach <= 13u) { s3_direct_ch_once(ach); }
         s_d6_cap = 0u;
@@ -13252,6 +13333,23 @@ void s3_conn_once(void)
     }
     used = 2000u;                       /* 暖机时间同样计入 450 s 预算 */
     s3_ets_printf(s3_wuf, 1u, (u32)g_s3_ap_ch, s3_d6_cst(), used);
+#ifdef S3_LEAK_TEST
+    /* §4484 泄漏验收：**连续 200 条 probe**（ch13、定向 SSID），每 20 条
+     * 打一行 `[lt] n= f= t=`（t = 探测到的分配 type）。
+     * 判据：f 不随 n 单调下降（修复前真板是 432 B/条，35 条就撞 7000
+     * 闸门）；t<=10 说明确实探到了库用的描述符。 */
+    {
+        u32 lt;
+        for (lt = 1u; lt <= 200u; lt++) {
+            (void)s3_hunt_probe(13u, lt, (u32)'D');
+            s3_conn_pump_ms(20u);
+            if (lt == 1u || (lt % 20u) == 0u) {
+                s3_ets_printf(s3_ltf, lt, (int)s3_wh_free(),
+                              (int)s_p0_alloc_type);
+            }
+        }
+    }
+#endif
     /* 每轮最多 64 轮；时间预算 450 s（见上：分段累加，避免 u32 ccount 回绕）。 */
     for (round = 1u; round <= 64u; round++) {
         u32 ch, t0;
@@ -16223,10 +16321,16 @@ void s3_scan_iter(u32 i)
          * 消息才跑，早注册的表可能被 ic_init 清掉。这一步在 connect/AUTH
          * 之前、扫描之后，正好赶在 AP 发 Msg1 之前。 */
         { extern void c6_wpa_supp_init(void); c6_wpa_supp_init(); }
-        prm6[0] = 0u; prm6[1] = 0u; prm6[2] = 0u; prm6[3] = 0u;
-        ((u8 *)prm6)[8] = 6u;
-        (void)wifi_set_channel_process((void *)prm6);
-        (void)__real_set_channel_rfpll_freq(6u);
+        /* §4483 **未命中不预锁 ch6**：旧代码在这里无条件把库信道和 RF PLL
+         * 都切到 6，结果后面的 AUTH 全打在 ch6。只有命中（1..13）才锁。 */
+        { extern volatile u32 g_s3_ap_ch;
+          if (g_s3_ap_ch >= 1u && g_s3_ap_ch <= 13u) {
+              prm6[0] = 0u; prm6[1] = 0u; prm6[2] = 0u; prm6[3] = 0u;
+              ((u8 *)prm6)[8] = (u8)g_s3_ap_ch;
+              (void)wifi_set_channel_process((void *)prm6);
+              (void)__real_set_channel_rfpll_freq(g_s3_ap_ch);
+          }
+        }
     }
     /* §1809 ★★★ **在扫描表还在的时候发起 connect。**
      *
@@ -16330,13 +16434,15 @@ void s3_scan_iter(u32 i)
                  * 或者状态不一致导致后续崩溃。这里把 home/current 都设成 6，
                  * 并把 RF PLL 真正切到 6 信道。 */
                 {
+                    extern volatile u32 g_s3_ap_ch;
                     u32 chmp0 = *(volatile u32 *)0x3fcef850u;
-                    if (chmp0 != 0u) {
-                        *(volatile u8 *)(chmp0 + 80u) = 6u;
-                        *(volatile u8 *)(chmp0 + 82u) = 6u;
+                    if (g_s3_ap_ch >= 1u && g_s3_ap_ch <= 13u
+                        && chmp0 != 0u) {
+                        *(volatile u8 *)(chmp0 + 80u) = (u8)g_s3_ap_ch;
+                        *(volatile u8 *)(chmp0 + 82u) = (u8)g_s3_ap_ch;
+                        (void)__real_set_channel_rfpll_freq(g_s3_ap_ch);
                     }
                 }
-                (void)__real_set_channel_rfpll_freq(6u);
                 g_s3_diag[36] = (u32)s3_call_win_a2((void *)&cnx_connect_next_ap, 0);
                 s3_ets_printf("[cone] r=%d\n", (int)g_s3_diag[36]);
 #ifdef S3_NEWSTATE_AUTH
@@ -20894,25 +21000,56 @@ static volatile u32 s_pr_prev_eb;
  * （不调 ROM 函数：它的 memset/lock/refcount 分支对我们这条已构造好的帧
  * 没有意义，且全局锁上下文不可控）。安全性：只在"下一帧要发之前"归还
  * 上一帧 —— 两帧间隔 ≥120ms，61 字节的 probe 早已离开 PHY。 */
+/* §4484 ★★★★★ **按库真正用的 type 归还，别再归到 type 2。**
+ *
+ * 真板 capH20 逐条对账（W 臂 3 轮）：每条 probe 的 eb 地址都 +0x1B0
+ * （432 B）、私有堆同步下降；而 `[eb] a` 里 `h2` 恰好等于**上一条**
+ * probe 的 eb ⇒ `s3_probe_eb_recycle()` 每次都把上一帧挂进了 type-2
+ * 空闲链，可库下一条 probe 的分配**从不从 h2 弹**（eb 地址继续涨）
+ * ⇒ 库实际用的描述符不是 type 2。
+ *
+ * 修法：`s3_eb_used_snapshot()` 在 send 前记下 desc[0..10].used，
+ * send 返回后唯一 `used > 快照` 的 type 就是库这次真正用的 type，
+ * 记进 `s_p0_alloc_type`；归还时用 `s3_eb_give(type, eb)`（挂链头 +
+ * used 减一）⇒ 下一条 probe 从**同一条链**取回这个 eb，净耗堆 = 0。
+ * type 探不到（多个描述符同时增加）时回落到 eb+26 的旧行为。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_eb_used_snapshot(void)
+{
+    u32 t;
+    for (t = 0u; t < 11u; t++) {
+        s_eb_used_snap[t] =
+            *(volatile u16 *)(void *)(s3_eb_desc(t) + 14u);
+    }
+}
+
+__attribute__((section(".flash.text"), noinline))
+static u32 s3_eb_used_delta_type(void)
+{
+    u32 t, cand = 0xFFFFFFFFu, n = 0u;
+    for (t = 0u; t < 11u; t++) {
+        u32 u = (u32)*(volatile u16 *)(void *)(s3_eb_desc(t) + 14u);
+        if (u > (u32)s_eb_used_snap[t]) { cand = t; n = n + 1u; }
+    }
+    return (n == 1u) ? cand : 0xFFFFFFFFu;
+}
+
 __attribute__((section(".flash.text"), noinline))
 static void s3_probe_eb_recycle(void)
 {
-    extern unsigned char g_eb_list_desc[];
-    extern unsigned char *g_eb_list_desc_ptr;
-    u32 base, type;
-    volatile u32 *d;
+    u32 type, pt = s_pr_prev_type;
 
     if (s_pr_prev_eb < 0x3f000000u || s_pr_prev_eb >= 0x40000000u) { return; }
-    base = (u32)g_eb_list_desc_ptr;
-    if (base < 0x3fc00000u || base >= 0x40000000u) {
-        base = (u32)(void *)g_eb_list_desc;
+    if (pt >= 1u && pt <= 11u) {
+        type = pt - 1u;
+    } else {
+        type = (u32)*(volatile u8 *)(void *)(s_pr_prev_eb + 26u);
     }
-    type = (u32)*(volatile u8 *)(void *)(s_pr_prev_eb + 26u);
-    if (type < 1u || type > 10u) { s_pr_prev_eb = 0u; return; }
-    d = (volatile u32 *)(void *)(base + type * 20u);
-    *(volatile u32 *)(void *)(s_pr_prev_eb + 40u) = *d;   /* next = head */
-    *d = s_pr_prev_eb;                                    /* head = eb   */
+    if (type > 10u) { s_pr_prev_eb = 0u; s_pr_prev_type = 0u; return; }
+    /* 挂链头 + used 减一（`esf_buf_recycle` 的同一套约定，见 s3_eb_give）。 */
+    s3_eb_give(type, s_pr_prev_eb);
     s_pr_prev_eb = 0u;
+    s_pr_prev_type = 0u;
 }
 
 __attribute__((section(".flash.text"), noinline))
@@ -20959,7 +21096,15 @@ void s3_tx_probe_kick(u32 eb)
     }
     /* 只有真的从 AC 队列里摘下来并交给 MAC 的帧才登记归还；
      * `found==0` 说明库已经自己处理/回收了这个 eb，再还就是双重归还。 */
-    if (s3_tx_data_kick(eb) != 0) { s_pr_prev_eb = eb; }
+    if (s3_tx_data_kick(eb) != 0) {
+        /* §4484 这条 probe 到底用了哪个描述符：send 前后 `used` 唯一增加
+         * 的那个 type。一旦探到就固定下来（后续归还都按它）。 */
+        u32 at = s3_eb_used_delta_type();
+        if (at <= 10u) { s_p0_alloc_type = at; }
+        s_pr_prev_eb = eb;
+        s_pr_prev_type = (s_p0_alloc_type <= 10u)
+                         ? (s_p0_alloc_type + 1u) : 0u;
+    }
 }
 
 __attribute__((section(".flash.text"), noinline))
