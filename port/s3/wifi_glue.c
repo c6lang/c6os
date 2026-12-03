@@ -10028,7 +10028,7 @@ __attribute__((section(".flash.rodata"), used))
 static const char s3_cenf1[] = "[cen] table full n=32\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_cen1f[] =
-    "[cen1] ch=%u bcn=%u n_bssid=%u rssi=%d f=%d\n";
+    "[cen1] ch=%u bcn=%u prb=%u n_bssid=%u rssi=%d f=%d\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_csf[] =
     "[cs] ch=%u bcn=%u prb=%u rssi=%d lib=%u/%u f=%d\n";
@@ -10951,24 +10951,71 @@ static void s3_chan_sweep_ex(u32 probes)
 }
 
 /* ============================================================================
- * §4460 ★★★★★ **P1 长驻留被动普查（每信道 1 s，单遍 13 信道）。**
+ * §4471 ★★★★★ **P0：ch13 定向 probe 猎捕（取代 §4460 的被动普查）。**
  *
- * 背景：快速扫频每信道只驻留 300/200 ms（约 3/2 个 beacon 周期），2.5 小时
- * 零命中无法区分"目标 AP 的 2.4G 射频没在广播"与"我们驻留太短漏了 beacon"。
- * 本函数把每个信道驻留拉到 **1 s（≈10 个 beacon 周期）**，只被动收、不发
- * probe，由 `s3_conn_once()` 的 450 s 预算连续跑 20~30 轮：
- *   · 每信道驻留结束打 `[cen1] ch=.. bcn=.. n_bssid=..`（本驻留 beacon 数 +
- *     distinct BSSID 数，直接证明该信道的 RX 是否健康）；
- *   · 每个新 BSSID 由 `s3_cs_frame()` 打一行
- *     `[cen] ch=.. bssid=.. ssid=.. rssi=.. st=..`（整次抓包去重）。
- * 命中目标（BSSID 或 SSID，判定在 `s3_cs_frame` 里**无条件**做）后立刻退出，
- * 保持在本信道，由外层既有的 AUTH → assoc → 握手链接手 —— 本函数不碰握手。
+ * 决定性事实（IDF 同板全频段扫描 `/tmp/cap-idf-scan.txt`，09:32）：
+ *   PASSIVE 轮（只听 beacon）26 条 AP 记录里**没有** weforpay.com；
+ *   ACTIVE 轮（发 probe request）第一条就是
+ *     `[AP] i=0 ch=13 sec=2 rssi=-51 bw=2 auth=4
+ *            bssid=dc:d8:7c:5a:7a:46 ssid=weforpay.com`
+ * ⇒ 这个 AP 在 ch13 上**不发可被被动捕获的 beacon，但对 probe request 有响应**。
+ * 所以 §4460 那套"只被动收、不发定向 probe"的普查对目标**永远 bcn=0**，
+ * 等不到它；本函数把它换成**整段守候窗口都在 ch13 上主动 probe**。
  *
- * 与 `s3_chan_sweep_ex()` 的区别只有三点：单遍、驻留 1 s、不发定向 probe。
- * 调谐/开窗/2 ms 泵事件/定时器信箱清理全部沿用 sweep 里**已验证**的同一套
- * 调用；`S3_CC_PER_MS` 已按真值 80 MHz 修正（§4455），1 s 就是真 1 s。
+ * 为什么只打 ch13（不再扫其余信道）：
+ *   · 目标只在 ch13（用户已把 AP 固定到 ch13，IDF 主动扫描也在 ch13）；
+ *   · 本镜像实测**每换一个信道就掉 864 B 私有堆**（§4471 抓包 `[cen1] f=`
+ *     逐信道严格等差：21296/20432/19568/.../11792），一轮 12 个信道 ≈10.4 KB
+ *     ⇒ 第 3 轮起 `ieee80211_send_probereq()` 恒返回 1（帧构造失败），
+ *     整段 190 s 窗口只发出 **51** 条 probe（`[pr] tx r=0` 51 条 / `r=1` 295 条）。
+ *     守在一个信道上不换，这一项开销就没有了，probe 能一直发下去。
+ *   · AP 是**间歇性**的：09:32 IDF 主动扫描 -51 dBm 见到，09:39 同一镜像的
+ *     主动扫描就没有它了 ⇒ 必须在 450 s 窗口里持续 probe 才抓得到。
+ *
+ * §4472 ★★★★★ **probe 预算必须摊到整个 450 s 窗口（真板实测）。**
+ * 上一版（§4471）每轮 30 条、间隔 300 ms，真板结果（`/tmp/cap-hunt.txt`）：
+ *   · 第 1 轮 7 s 内发出 21 条（`[pr] tx ch=13 n=1..21 r=0`，`[t7] ch=13
+ *     len=61`、`[pk] kick` 齐全 ⇒ 空口已发），随后 `r=1`；
+ *   · 私有堆 `[cen1] f=`：22432 → **9472**（第 1 轮末）→ **208**（第 2 轮末）
+ *     ⇒ 每条定向 probe 净耗 **~432 B**（库分配 mgmt 帧/eb，TX-done 路径
+ *     不跑就没人回收；端口只能把 eb 还回空闲链，帧缓冲回不来）；
+ *   · `[pf] n=21 head=3fcd7210 used=0 lim=48 try=0 f=208`：池子健康（head
+ *     非空、used<limit），失败的是 `ic_ebuf_alloc` 里那次**堆分配**；
+ *   · 堆一死 RX 也一起死：`[rx2] evz` 470 s 只涨到 978（正常约 30/s），
+ *     `[cen1] ch=13 bcn=0 prb=0` 43 轮全零，`[rx4] lastfc=0000`。
+ * ⇒ 22 KB 的私有堆**总共只够 ~50 条 probe**。所以改成：
+ *   · 每轮 `S3_HUNT_PROBES`(10) 条、间隔 `S3_HUNT_GAP_MS`(10 s) = 100 s/轮，
+ *     450 s ≈ 4.5 轮 ≈ **45 条**，平均分布在整个窗口（而不是 7 s 打完）；
+ *   · `s3_wh_free() < 7000` 就停发（`[plow]`），把 ≥7 KB 留给命中后的
+ *     AUTH → assoc → 4 帧握手；
+ *   · 每条 probe 前用 `phy_set_freq(2472,0)` + chm 字节把射频钉回 ch13
+ *     （不分配内存），排除"射频跑飞"；
+ *   · `[cen1]` 改为**每个 10 s 间隔一条**，RX 死亡时刻和收帧率一眼可见。
+ *
+ * 判据：
+ *   `[pr] tx ch=13 n=.. r=0`      probe 真的构造并下发（每条都打）
+ *   `[t7] rate=0 ch=13 len=61`    同一帧交给 MAC 的现场（既有取样）
+ *   `[pr] HIT ch=13 ... ssid=weforpay.com`   AP 应答（P0 命中）
+ *   `[cen1] ch=13 bcn=.. prb=..`  每个 10 s 间隔的 RX 健康度
+ *   `[pf] ...`                    probe 构造失败时 type-3 池/堆现场（上限 12 条）
+ *   `[plow] f=..`                 堆阈值停发（保留 AUTH/握手内存）
  * ========================================================================== */
-#define S3_CEN_DWELL_MS 1000u
+#define S3_HUNT_PROBES 10u          /* 每轮 10 条 ⇒ 10 s × 10 = 100 s/轮 */
+#define S3_HUNT_GAP_MS 10000u       /* 一条 probe 间隔 10 s（见 §4472 预算） */
+
+__attribute__((section(".bss")))
+static u32 s_hunt_rd;               /* hunt 轮次（`[pr] done` 里可见） */
+__attribute__((section(".bss")))
+static u32 s_hunt_nf;               /* `[pf]` 已打条数（上限 12） */
+__attribute__((section(".bss")))
+static u32 s_hunt_low;              /* 堆低于 7000 后停发 probe（只打一次） */
+
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pff[] =
+    "[pf] n=%u head=%x used=%u lim=%u try=%x f=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_plowf[] =
+    "[plow] f=%d stop probing (keep heap for auth/assoc/handshake)\n";
 
 __attribute__((section(".flash.text"), noinline))
 static void s3_cen_pass(void)
@@ -10977,35 +11024,94 @@ static void s3_cen_pass(void)
     extern void s3_wifi_isr_poll(void);
     extern void s3_wifi_isr_dispatch(void);
     extern int phy_get_rssi(void);
-    u32 ch;
+    extern void phy_set_freq(unsigned int freq, int offset);
+    u32 i, t0, tp, tlast, it, ptx = 0u;
 
-    g_s3_ap_ch = 0u;                    /* 与 sweep 一致：每轮重新判定命中 */
-    s_cs_apn = 0x80000000u;             /* bit31 = 端口 RX 计数窗口打开 */
-    s_cs_h[6] = 0u;                     /* 本遍原始 beacon 数 */
-    s_cs_h[7] = 0u;                     /* 本遍原始 probe-resp 数 */
-    for (ch = 1u; ch <= 13u; ch++) {
-        u32 r0, t0, tp, tlast, it = 0u;
-        s3_chan_set(2407u + 5u * ch);
-        g_s3_diag[11] = ch;
-        s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (ch << 24u);
+    g_s3_ap_ch = 0u;                    /* 每轮重新判定命中 */
+    s_cs_h[6] = 0u;                     /* 本轮原始 beacon 数 */
+    s_cs_h[7] = 0u;                     /* 本轮原始 probe-resp 数 */
+    s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (13u << 24u);
+    /* §4471 **只在不在 ch13 时调谐**：`s3_chan_set()` 每次都走
+     * `s3_tx_gain_apply()`（每信道一次 864 B 私有堆分配，见上），
+     * 守在同一信道上就不要再付这笔钱。 */
+    if (g_s3_diag[11] != 13u) {
+        s3_chan_set(2472u);             /* ch13 = 2407 + 5*13 = 2472 MHz */
+        g_s3_diag[11] = 13u;
         {
             u32 chmp = *(volatile u32 *)0x3fcef850u;
             if (chmp != 0u) {
-                *(volatile u8 *)(chmp + 80u) = (u8)ch;
-                *(volatile u8 *)(chmp + 82u) = (u8)ch;
+                *(volatile u8 *)(chmp + 80u) = 13u;
+                *(volatile u8 *)(chmp + 82u) = 13u;
             }
         }
-        s_cen_bm = 0u;                  /* 本驻留 distinct 计数从 0 起 */
-        s_cen_cn = 0u;
-        r0 = s_cs_h[6];
+    }
+    s_cen_bm = 0u;                      /* 本轮 distinct 计数从 0 起 */
+    s_cen_cn = 0u;
+    for (i = 0u; i < S3_HUNT_PROBES; i++) {
+        int r;
+        /* §4472 ★★★★★ **每条 probe 之前把 RF 钉回 2472，且用最便宜的方式。**
+         *
+         * 上一版只在每轮开头调一次 `s3_chan_set(2472)`（带 `s3_tx_gain_apply`
+         * 的 864 B 分配），之后 9 s 内打 30 条 probe。真板结果：`[tp] ch=13`
+         * 只出现一次、2472 上 470 s 一帧都没收到（`[cen1] bcn=0`、`[rx5]
+         * recvmgmt=0`、`[rx4] lastfc=0000`），而同一镜像上一版在 ch13 驻留
+         * 1 s 就能收到 1 个 beacon + 3 个 probe response ⇒ 射频没有被钉住
+         * 的把握不足。这里改成**每条 probe 前都重写一次 RF PLL + chm 字节**
+         * （`phy_set_freq` 只写 PLL，不分配内存、不碰增益表），把"跑飞"
+         * 的可能性彻底排掉。 */
+        phy_set_freq(2472u, 0);
+        {
+            u32 chmp = *(volatile u32 *)0x3fcef850u;
+            if (chmp != 0u) {
+                *(volatile u8 *)(chmp + 80u) = 13u;
+                *(volatile u8 *)(chmp + 82u) = 13u;
+            }
+        }
+        /* §4472 **堆预算闸门**：真板实测每条定向 probe 净耗 **~432 B**
+         * 私有 WiFi 堆（库分配 mgmt 帧/eb，TX-done 路径不跑 ⇒ 没人回收；
+         * 端口只能把 eb 还回空闲链，帧缓冲回不来）。上一版 30 条/轮：
+         * 第 1 轮 22432→9472，第 2 轮就 `f=208`，之后 43 轮 probe 全 `r=1`、
+         * RX 也一起死（`[rx2] evz` 470 s 只涨到 978，正常约 30/s）。
+         * 所以留 **7000 B** 给命中后的 AUTH/assoc/握手（assoc req 104B +
+         * 节点 968B + 四个 EAPOL 帧），低于它就不再发 probe，只收。 */
+        if (s3_wh_free() < 7000) {
+            r = -4;                     /* 内存不足，本轮不发 */
+            if (s_hunt_low == 0u) {
+                s_hunt_low = 1u;
+                s3_ets_printf(s3_plowf, (int)s3_wh_free());
+            }
+        } else {
+            r = s3_dir_probe(13u);      /* SSID = weforpay.com，DA/BSSID 广播 */
+            ptx = ptx + 1u;
+        }
+        if (r >= 0) {
+            if (r != 0) {
+                /* §4471 构造/入队失败：把 type-3 池与私有堆的现场打出来
+                 * （上限 12 条）。`try` 是一次真实的 `ic_ebuf_alloc` 验收
+                 * （成功就立刻还回链头，不影响后续 AUTH/probe）。 */
+                if (s_hunt_nf < 12u) {
+                    extern void *ic_ebuf_alloc(u32, u32, u32);
+                    volatile u8 *d3 = s3_eb_desc(3u);
+                    void *e = ic_ebuf_alloc(0u, 3u, 64u);
+                    s_hunt_nf = s_hunt_nf + 1u;
+                    s3_ets_printf(s3_pff, i,
+                                  (u32)*(volatile u32 *)(void *)d3,
+                                  (u32)*(volatile u16 *)(void *)(d3 + 14u),
+                                  (u32)*(volatile u16 *)(void *)(d3 + 16u),
+                                  (u32)e, (int)s3_wh_free());
+                    if (e != (void *)0) { s3_eb_give(3u, (u32)e); }
+                }
+            }
+            s3_ets_printf(s3_prt, 13u, i + 1u, r);
+        }
+        /* 10 s 驻留：每 2 ms 泵一次 RX；§4451 同款时间基准停摆保险。 */
         t0 = s3_w2c_ccount_now();
         tp = t0;
         tlast = t0;
+        it = 0u;
         for (;;) {
             u32 t = s3_w2c_ccount_now();
-            if ((t - t0) >= (S3_CC_PER_MS * S3_CEN_DWELL_MS)) { break; }
-            /* §4451 同款时间基准停摆保险：ccount 不动时每 256 次轮询手动泵
-             * 一次 RX；同一信道最多 2000 万次轮询（正常 1 s ≈ 3M 次）。 */
+            if ((t - t0) >= (S3_CC_PER_MS * S3_HUNT_GAP_MS)) { break; }
             it = it + 1u;
             if (t == tlast) {
                 if ((it & 0xFFu) == 0u) {
@@ -11015,24 +11121,33 @@ static void s3_cen_pass(void)
             } else {
                 tlast = t;
             }
-            if (it > 20000000u) { break; }
-            if ((t - tp) >= (S3_CC_PER_MS * 2u)) {   /* 每 2ms 泵一次 */
+            /* §4473 迭代上限必须**远大于** 10 s 的轮询次数，否则它会先于
+             * 时间判据触发：上一版上限 2000 万 ≈ 4.8 s（真板 `[conn] round=1
+             * miss ms=48388`，10 条 probe 只摊了 4.8 s/条），10 s 间隔根本没
+             * 生效。放到 4 亿（≈60 s 纯计数）后，8e8 tick 的时间判据先到，
+             * 间隔回到设计值；只有 ccount 真的停摆时才由它兜底。 */
+            if (it > 400000000u) { break; }
+            if ((t - tp) >= (S3_CC_PER_MS * 2u)) {
                 tp = t;
                 s3_wifi_isr_poll();
                 s3_wifi_isr_dispatch();
             }
         }
         s3_d6_timer_drain();
-        s3_ets_printf(s3_cen1f, ch, s_cs_h[6] - r0, s_cen_cn,
+        /* §4472 每个 10 s 间隔都打一条 RX 健康度：`bcn/prb` 是本间隔的增量，
+         * `n_bssid` 是本轮累计。这样 470 s 里 RX 什么时候死的、死之前的
+         * 收帧率是多少，一条时间线就能看出来（上一版只有每轮末尾一条）。 */
+        s3_ets_printf(s3_cen1f, 13u, s_cs_h[6], s_cs_h[7], s_cen_cn,
                       phy_get_rssi(), (int)s3_wh_free());
-        /* 命中：保持在本信道，立刻回外层 `s3_conn_once()` 走 AUTH。 */
+        s_cs_h[6] = 0u;
+        s_cs_h[7] = 0u;
+        /* 命中：保持 ch13，立刻回外层 `s3_conn_once()` 走 AUTH。 */
         if (g_s3_ap_ch != 0u) { break; }
     }
     s_cs_apn = s_cs_apn & 0x00FFFFFFu;   /* 关窗口 */
-    if (g_s3_ap_ch == 0u) {
-        s3_chan_set(2437u);              /* 无命中回 ch6（沿用 sweep 收尾） */
-        g_s3_diag[11] = 6u;
-    }
+    if (ptx != 0u) { s3_probe_eb_recycle(); }
+    s3_ets_printf(s3_prs, ptx, g_s3_ap_ch);
+    s_hunt_rd = s_hunt_rd + 1u;
 }
 
 /* 老入口（保持原签名/行为：带定向 probe 的完整扫描）。 */
@@ -12603,10 +12718,13 @@ void s3_conn_once(void)
          * 和后续握手用。放在扫描**之前**，不碰本轮命中要用的节点。 */
         (void)s3_node_reap();
         s3_ets_printf(s3_wkf, round, 2u, used);
-        /* ① §4460 **长驻留被动普查（替代快速扫频）**：13 信道 × 1 s、单遍、
-         * 不发定向 probe，只被动收 beacon/probe-resp。命中结果在 g_s3_ap_ch，
-         * 本函数命中即提前返回，紧接着走既有 AUTH/assoc/握手链。
-         * 每轮 ≈13 s，450 s 预算内连续跑 20~30 轮。 */
+        /* ① §4471/§4472 **ch13 定向 probe 猎捕（替代 §4460 的被动普查）**：
+         * 10 条 probe/轮、间隔 10 s（≈100 s/轮），全部打在 2472 MHz。
+         * 目标 AP 不广播 beacon、只在 ch13 回应 probe，而且是间歇性的；
+         * 私有堆每条 probe 净耗 ~432 B、总共只够 ~50 条，所以必须把预算
+         * 摊到整个 450 s 窗口，并在 f<7000 时停发（见 s3_cen_pass 的 §4472）。
+         * 命中结果在 g_s3_ap_ch，本函数命中即提前返回，紧接着走既有
+         * AUTH/assoc/握手链。 */
         t0 = s3_w2c_ccount_now();
         s3_cen_pass();
         /* §4044 记账窗口 2 收官：第 1 轮普查内 >=1KB 的分配（含调用者 ra）
@@ -19279,7 +19397,15 @@ __attribute__((section(".bss"))) static u32 s_ab_n;   /* A/B 交替序号 */
 #ifdef S3_WRAP_TXPPDU
 int __real_hal_mac_tx_set_ppdu(void *ti, u32 x);
 
-__attribute__((section(".flash.text"), noinline))
+/* §4471 **独立输入段 + 4 字节对齐**：本函数被 `__wrap_ieee80211_send_probereq()`
+ * 用长调用（`l32r` + `callx8`）调用，链接器松弛（`--relax`，`.xt.prop` 表在）
+ * 会把它折叠成 `call8`，而 `call8` 丢掉目标地址低 2 位 ⇒ 目标必须 4 字节对齐。
+ * 上一版目标被松到 0x42019473（3 mod 4）⇒
+ * `dangerous relocation: call8: misaligned call target`。
+ * 只加 `aligned(4)` 没用（对象里本来就是 4 对齐，是**松弛后的最终地址**乱了）；
+ * 把它放进独立的 `.flash.text.ppdu` 输入段后，链接器在最终布局时会按该输入段
+ * 的 sh_addralign 对齐段首，符号就在段首 ⇒ 最终地址必然 4 对齐。 */
+__attribute__((section(".flash.text.ppdu"), noinline, aligned(4)))
 int __wrap_hal_mac_tx_set_ppdu(void *ti, u32 x)
 {
     extern int s3_ets_printf(const char *, ...);
