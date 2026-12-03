@@ -1633,7 +1633,11 @@ u32 s3_win_wifi_main(void)
         }
         WSTAGE(0x1011u);
         s3_ets_printf("[lwip] polled %u\n", (unsigned)n);
-#ifdef S3_WITH_HTTPS
+        /* §4014 ★ 唯一的 HTTPS 调用点（默认关：默认构建带 -DS3_NO_TCPIP_TASK，
+         * 上面整段 `#ifndef` 已经把它编译掉了；这里再要求显式的
+         * -DS3_HTTPS_DEMO（`https` 目标在 HTTPS_CDEFS 里给），
+         * 使"起 tcpip"与"跑 HTTPS 验收"可以独立开关）。 */
+#if defined(S3_WITH_HTTPS) && defined(S3_HTTPS_DEMO)
         {
             /* §4012 ★★★★★ HTTPS 验收接线：`c6_https_demo()` 在 ELF 里一直存在
              * （`nm` 有 `T c6_https_demo`）却**没有任何调用点**，所以之前
