@@ -232,6 +232,7 @@ x64 语义，不是 wasm32 asm-generic 语义。
 | 81 | fchdir | fd | 0 / -errno |  |
 | 268 | fchmodat | dirfd,path,mode,flags | 0 / -errno |  |
 | 260 | fchownat | dirfd,path,uid,gid,flags | 0 / -errno |  |
+| 2 | open | path,flags,mode | fd / -errno | 等价 openat(AT_FDCWD,path,flags,mode) |
 | 257 | openat | dirfd,path,flags,mode | fd / -errno |  |
 | 3 | close | fd | 0 / -errno |  |
 | 293 | pipe2 | fds,flags | 0 / -errno | fds 是 guest 内 int[2] |
