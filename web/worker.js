@@ -1,0 +1,205 @@
+/*
+ * worker.js — the browser Worker that hosts the SAME c6os wasm core and the
+ * x86_64 Alpine BusyBox guest that the Node smoke uses.
+ *
+ * Responsibilities:
+ *   - fetch c6os.wasm, the x64lang guest wasm and the Alpine image;
+ *   - build the image VFS (read-only minirootfs + tmpfs overlay);
+ *   - attach the SharedArrayBuffer TTY (tty-host.mjs SabTty) as the c6os
+ *     console, so `read(0)`/`write(1)` in the kernel reach xterm;
+ *   - run guest `_start` through web/adapter.mjs — the exact module
+ *     smoke-node.mjs uses.  This Worker has no page-command path at all: the
+ *     only guest program is the one built into the wasm by x64lang.
+ *
+ * Messages to the page:
+ *   stage/log  -> boot lines (page prints with the [c6os] prefix)
+ *   exit       -> { rc, stats } when the guest ends
+ *   echo       -> periodic TTY counter snapshot while the page types
+ */
+import { createRuntime } from './adapter.mjs';
+import { ImageFs } from './vfs.mjs';
+import { SabTty } from './tty-host.mjs';
+import { TTY_INDEX as I } from './tty-layout.mjs';
+
+const log = (line) => console.log('[worker] ' + line);
+const post = (message) => self.postMessage(message);
+
+let tty = null;
+let rt = null;
+let ctrl = null;
+let pumpTimer = null;
+
+function snapshot() {
+	if (!ctrl) return null;
+	return {
+		c6WriteCalls: Atomics.load(ctrl, I.C6_WRITE_CALLS),
+		c6WriteBytes: Atomics.load(ctrl, I.C6_WRITE_BYTES),
+		ttyEchoBytes: Atomics.load(ctrl, I.TTY_ECHO_BYTES),
+		guestInBytes: Atomics.load(ctrl, I.GUEST_IN_BYTES),
+		guestOutBytes: Atomics.load(ctrl, I.GUEST_OUT_BYTES),
+		readCalls: Atomics.load(ctrl, I.READ_CALLS),
+		waitCalls: Atomics.load(ctrl, I.WAIT_CALLS),
+		inHead: Atomics.load(ctrl, I.IN_HEAD),
+		inTail: Atomics.load(ctrl, I.IN_TAIL),
+		outHead: Atomics.load(ctrl, I.OUT_HEAD),
+		outTail: Atomics.load(ctrl, I.OUT_TAIL),
+		state: Atomics.load(ctrl, I.GUEST_STATE),
+	};
+}
+
+async function fetchBinary(url) {
+	const res = await fetch(url, { cache: 'no-store' });
+	if (!res.ok) throw new Error(`fetch ${url}: HTTP ${res.status}`);
+	return new Uint8Array(await res.arrayBuffer());
+}
+async function fetchJson(url) {
+	const res = await fetch(url, { cache: 'no-store' });
+	if (!res.ok) throw new Error(`fetch ${url}: HTTP ${res.status}`);
+	return res.json();
+}
+
+async function boot(message) {
+	const started = performance.now();
+	ctrl = new Int32Array(message.sab, 0, message.ctrlInts);
+	tty = new SabTty(message.sab, { log });
+	Atomics.store(ctrl, I.GUEST_STATE, 0);
+	Atomics.store(ctrl, I.COLS, message.cols || 100);
+	Atomics.store(ctrl, I.ROWS, message.rows || 30);
+
+	post({ type: 'stage', stage: 'fetch' });
+	const [c6osBytes, guestBytes, manifest, blob, agentBytes] = await Promise.all([
+		fetchBinary(message.c6osUrl),
+		fetchBinary(message.guestUrl),
+		fetchJson(message.imageManifestUrl),
+		fetchBinary(message.imageBlobUrl),
+		message.agentUrl ? fetchBinary(message.agentUrl) : Promise.resolve(null),
+	]);
+	post({
+		type: 'meta',
+		image: {
+			format: manifest.format,
+			entries: manifest.entries.length,
+			blobBytes: manifest.blobBytes,
+			writable: manifest.writable,
+			source: manifest.source,
+		},
+		wasm: {
+			c6osBytes: c6osBytes.length,
+			guestBytes: guestBytes.length,
+			agentBytes: agentBytes ? agentBytes.length : 0,
+		},
+	});
+	post({ type: 'log', line: `c6os kernel: ${c6osBytes.length} B (canonical linux_syscall ABI)` });
+	post({ type: 'log', line: `guest: x64lang x86_64 wasm, ${guestBytes.length} B, imports [linux.syscall]` });
+	if (agentBytes) {
+		post({
+			type: 'log',
+			line: `agent module staged out-of-band: ${agentBytes.length} B ` +
+				'(loaded only when the guest shell runs `uya-agent`)',
+		});
+	}
+	post({
+		type: 'log',
+		line: `VFS: ${manifest.format}, ${manifest.entries.length} entries, ` +
+			`${manifest.blobBytes} B image.bin, tmpfs ${manifest.writable.join(' ')}`,
+	});
+
+	const fs = new ImageFs(manifest, blob);
+	const image = { manifest, blob };
+	post({ type: 'stage', stage: 'instantiate' });
+	rt = await createRuntime({
+		c6osWasm: c6osBytes,
+		guestWasm: guestBytes,
+		agentWasm: agentBytes || undefined,
+		image,
+		fs,
+		tty,
+		log: (line) => {
+			log(line);
+			post({ type: 'log', line });
+		},
+	});
+	const counter = {
+		envImports: rt.envImports,
+		kernelMemory: rt.kernelMemory.buffer.byteLength,
+		guestMemory: rt.guestMemory.buffer.byteLength,
+		agentBytes: agentBytes ? agentBytes.length : 0,
+	};
+	post({ type: 'booted', counter });
+
+	/* Run the guest.  The worker thread is synchronous inside _start; the page
+	 * may type meanwhile and those bytes queue in the SAB input ring. */
+	post({ type: 'stage', stage: 'running' });
+	Atomics.store(ctrl, I.GUEST_STATE, 1);
+	let result;
+	try {
+		result = rt.run();
+	} catch (err) {
+		Atomics.store(ctrl, I.GUEST_STATE, 3);
+		post({
+			type: 'exit',
+			rc: -1,
+			error: `${err && err.message}`,
+			stats: rt.stats(),
+			sab: snapshot(),
+			elapsedMs: Math.round(performance.now() - started),
+		});
+		return;
+	}
+	Atomics.store(ctrl, I.GUEST_STATE, 2);
+	post({ type: 'stage', stage: 'exited' });
+
+	/* Non-interactive guest (sh -c): its stdin was part of the command line,
+	 * so typed keys were only seen by the TTY driver.  Drain them once here so
+	 * the canonical line and ECHO counters are complete. */
+	try {
+		tty.pumpInput();
+	} catch (err) {
+		log(`pumpInput: ${err && err.message}`);
+	}
+
+	const stats = rt.stats();
+	post({
+		type: 'exit',
+		rc: result.exitCode,
+		code: result.exitCode,
+		exitNr: result.exitNr,
+		returned: result.returned,
+		stats,
+		sab: snapshot(),
+		elapsedMs: Math.round(performance.now() - started),
+	});
+
+	/* Keep the TTY host alive so the page's typed bytes still exercise the
+	 * line-discipline echo path (counters + xterm output) after the guest is
+	 * gone.  This is not a shell: the guest process has exited. */
+	pumpTimer = setInterval(() => {
+		if (!tty) return;
+		try {
+			tty.pumpInput();
+		} catch (err) {
+			log(`pumpInput: ${err && err.message}`);
+		}
+		post({ type: 'echo', sab: snapshot() });
+	}, 120);
+}
+
+self.onmessage = async (event) => {
+	const message = event.data;
+	if (!message || typeof message !== 'object') return;
+	try {
+		if (message.type === 'start') {
+			await boot(message);
+		} else if (message.type === 'poke') {
+			if (!tty) return;
+			tty.pumpInput();
+			post({ type: 'echo', sab: snapshot() });
+		} else if (message.type === 'close') {
+			if (pumpTimer) clearInterval(pumpTimer);
+			if (tty) tty.pageClosed();
+		}
+	} catch (err) {
+		console.error('[worker] fatal: ' + (err && err.stack ? err.stack : err));
+		post({ type: 'error', error: String((err && err.message) || err) });
+	}
+};
