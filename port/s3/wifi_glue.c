@@ -701,6 +701,31 @@ static const char s3_pqf5[] =
  * w0=写侧常量探针，ry=ry_in 次数。 */
 __attribute__((section(".flash.rodata"), used))
 static const char s3_pqf6[] = "[po] e2=%u w3=%x w0=%x ry=%u\n";
+/* §4498 返回地址测量（写侧在 port/s3/ctx.S 的 s3_recv_retry，布局见那里注释）：
+ *   [pz] m    = magic（本函数 prologue 跑过才写）      ea0 = 入口 a0
+ *        ewb  = 入口 wb|ws<<16                          ea9 = 入口 a9
+ *        p1a0 = 第一次 call8 返回后的 a0                p1wb/p1a9 = 同一刻的 wb/a9
+ *        p1d  = 该样本已写过（1）
+ *   [p0] n    = 成功返回次数（环形索引）                ps  = retw 前的 PS
+ *        s16  = [a1-16]   sp16 = [a1+16]   sm12 = [a1-12]
+ *        a9m16= [a9-16]   w38/w3c/w40/w44/w20/w2c = 0x50001138/3C/40/44/20/2C
+ *   [p1]..[p4] = 8 次返回的 a0 / wb / a9 / [a1-16]（环形，最旧 → 最新）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf7[] =
+    "[pz] m=%x ea0=%x ewb=%x ea9=%x p1a0=%x p1wb=%x p1a9=%x p1d=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf8[] =
+    "[p0] n=%u ps=%x s16=%x sp16=%x sm12=%x a9m16=%x w38=%x w3c=%x w40=%x w44=%x w20=%x w2c=%x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf9[]  = "[p1] a0 %x %x %x %x %x %x %x %x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf10[] = "[p2] wb %x %x %x %x %x %x %x %x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf11[] = "[p3] a9 %x %x %x %x %x %x %x %x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf12[] = "[p4] s16 %x %x %x %x %x %x %x %x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_pqf13[] = "[pz] none m=%x\n";
 
 __attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
 void s3_pq_print(void)
@@ -746,6 +771,30 @@ void s3_pq_print(void)
         volatile u32 *y = S3_PQY;
         s3_ets_printf(s3_pqf6, y[S3_PQY_ENTER], x[S3_PQX_ENTER],
                       y[S3_PQY_PROBE], y[S3_PQY_RY]);
+    }
+    /* §4498 ★ 只读测量：s3_recv_retry（ctx.S 汇编版）的返回地址现场。
+     * 表头 0x50001380 / 环 0x50001404（8 × 6 字），布局见 ctx.S 的 §4498 注释。
+     * 这里只读 RTC，不写任何参与控制流的字。 */
+    {
+        volatile u32 *h_ = (volatile u32 *)0x50001380u;
+        volatile u32 *g_ = (volatile u32 *)0x50001404u;
+        if (h_[0] == 0x5A410001u) {
+            s3_ets_printf(s3_pqf7, h_[0], h_[1], h_[2], h_[3], h_[4], h_[5],
+                          h_[6], h_[7]);
+            s3_ets_printf(s3_pqf8, h_[8], h_[9], h_[10], h_[11], h_[12],
+                          h_[13], h_[14], h_[15], h_[16], h_[17], h_[18],
+                          h_[19]);
+            s3_ets_printf(s3_pqf9,  g_[0], g_[6], g_[12], g_[18], g_[24],
+                          g_[30], g_[36], g_[42]);
+            s3_ets_printf(s3_pqf10, g_[1], g_[7], g_[13], g_[19], g_[25],
+                          g_[31], g_[37], g_[43]);
+            s3_ets_printf(s3_pqf11, g_[2], g_[8], g_[14], g_[20], g_[26],
+                          g_[32], g_[38], g_[44]);
+            s3_ets_printf(s3_pqf12, g_[3], g_[9], g_[15], g_[21], g_[27],
+                          g_[33], g_[39], g_[45]);
+        } else {
+            s3_ets_printf(s3_pqf13, h_[0]);
+        }
     }
     i = (p[17] != 0u) ? (20u + ((p[17] - 1u) & 3u) * 4u) : 20u;
     s3_ets_printf(s3_pqf2, p[14], p[15], p[16], p[17], p[18],
@@ -3796,8 +3845,11 @@ void s3_pp_task_entry(void *arg)
  * delay 空转（其它任务照常跑），也不能让它返回失败。 */
 /* §4490 见 s3_recv_retry() 顶部的长注释：实参只从 RTC 取，且必须在一个
  * **全新的 call8 帧**里取（不能在本帧跨阻塞点保活）。 */
+/* §4498：本轮把 s3_recv_retry 的循环落到 port/s3/ctx.S 测返回地址，
+ * 汇编侧要 `call8 s3_recv_retry_once` ⇒ 去掉 static（局部符号跨对象不可见）。
+ * 函数体一字未动。 */
 __attribute__((section(".flash.text"), noinline))
-static int s3_recv_retry_once(void)
+int s3_recv_retry_once(void)
 {
     extern int s3_w2c_queue_try_get(void *q, void *out);
     extern volatile u32 g_s3_ry, g_s3_ryok;
@@ -3815,8 +3867,11 @@ static int s3_recv_retry_once(void)
     { extern void s3_pq_ry_in(u32 inner_r); s3_pq_ry_in((u32)(int)r); }
     return r;
 }
-__attribute__((section(".flash.text")))
-int s3_recv_retry(void *kq, void *item, u32 ticks)
+/* §4498：真正被调用的 s3_recv_retry 现在在 port/s3/ctx.S（与原 C 版逐条对齐，
+ * 只增加 RTC 采样：入口 a0 / 首次 call8 返回后的 a0 / retw 前的 a0 + 窗口现场）。
+ * 这一份保留为参考实现（不再被调用），改动最小、可一键改回。 */
+__attribute__((section(".flash.text"), used))
+int s3_recv_retry_c_ref(void *kq, void *item, u32 ticks)
 {
     extern int s3_w2c_task_delay(u32 ticks);
     (void)ticks;
