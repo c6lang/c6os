@@ -90,3 +90,40 @@ Status: feasibility notes, 2026-12-03. Not implemented, not measured on S3.
   measure on S3.
 - "c6os S3 can have the same Linux ABI" — only as a software, weaker tier;
   current code explicitly refuses the normal Linux ABI gate.
+## Native S3 backend vs wasm
+
+Yes: a real x64lang S3 backend means **x86-64 guest code is lowered ahead of
+time to Xtensa code and linked with a C runtime**, not run through WebAssembly.
+The existing pipeline is:
+
+```
+x86-64 ELF -> x64lang -> LLVM IR -> clang/wasm-ld -> wasm32
+                             \-> clang -> native x86-64 / aarch64 / riscv64
+```
+
+An S3 native target replaces the last arrow with Xtensa code generation and a
+target-specific runtime (or, if a reliable LLVM Xtensa backend is unavailable,
+IR -> C -> xtensa-esp32s3-elf-gcc). The guest memory windows, traps, syscall
+entry, 64-bit helpers and flags stay in the C runtime; there is no wasm
+interpreter in that path.
+
+Using WAMR/wasm on S3 is the other option: it still runs the wasm32 artifact
+(translated code interpreted/AOT'd), so it is not "native S3 code". It is easier
+to port but adds the wasm engine and its memory footprint.
+
+Consequences of native AOT:
+
+- **Speed**: no wasm interpreter; hot guest code runs as Xtensa instructions.
+  This is the path that can plausibly beat an x86 interpreter, but it still pays
+  software address checks and 64-bit emulation on a 32-bit core.
+- **Code size**: all lifted functions are compiled into flash; static BusyBox or
+  a 7.7 MB agent can produce a very large image. Select/reach only needed
+  code; no JIT.
+- **Build time**: AOT happens on the host; the S3 does not compile x86 at boot.
+- **Backend work**: Xtensa instruction selection, 64-bit ops, flags/condition
+  codes, atomics, SSE lowering, trap/syscall ABI, stack alignment/windowed ABI.
+- **No MMU**: permissions remain software; fork/COW remain a software process
+  layer.
+
+So: native S3 backend = x86 -> Xtensa, not wasm. A WAMR path = still wasm, and
+should not be described as native.
