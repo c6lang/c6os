@@ -27,6 +27,29 @@ inherited from an MMU:
 
 This is a new milestone; do not claim it exists.
 
+## Asyncify: not a requirement
+
+`Asyncify` is a Binaryen transform that snapshots a wasm call stack/locals so
+one instance can suspend and resume. It is **not** the process model:
+
+- The current browser page (X4c) does not need it. The Alpine shell is one
+  guest module; `uya-agent` is a second c6os module run, and module
+  load/start/step/exit already gives a cooperative boundary. No fork is
+  involved.
+- A real `fork()` in one wasm instance does need a continuation snapshot
+  (COW page tables duplicate memory, not the wasm host call stack). But the
+  preferred design is **one wasm instance per process** with its own linear
+  memory (or software-MMU page table), forking at the syscall boundary with
+  saved guest CPU state and a resume trampoline. That avoids Asyncify and is
+  the better fit for the browser and ESP32-S3.
+- If separate instances are impossible for BusyBox ash, Asyncify is a
+  fallback for a specific test only. It should not be enabled globally: it
+  grows code, adds a shadow stack and slows every call, which is the wrong
+  trade on 512 KiB SRAM.
+- COW and Asyncify are orthogonal: COW handles memory pages; a separate
+  instance or a saved continuation handles control state. Do not present COW
+  alone as a fork implementation.
+
 ## Milestones
 
 ### X1. x86_64 Alpine BusyBox through x64lang/c6os (single process)
