@@ -134,3 +134,35 @@ clang --target=wasm32 -E -DX64_LINUX_ABI=1 wasm/x64_runtime.c | grep -c __x64_ho
 - **诊断依赖 fd 2 的 write**：`__x64_bad_addr/__x64_trap/__x64_smc` 和进程预算失败的报错走 `write(2, ...)`；宿主不实现就会静默失败（之后仍以对应 status 退出/抛错）。
 - **退出必须由宿主抛哨兵展开**：桥返回后落到 `__builtin_trap()`（宿主看到 wasm trap），这是有意为之的“宿主没接住”报错。
 - **未接进 `tests/run.sh`**：为保持默认门（227 ok / 1 skip，PASS: x64lang M4）与基线一致，变体验证是独立命令；要进 CI 只需在 run.sh 里再加一条 leg。
+
+## X4d 真实进程运行时补丁（`x4d-process.patch`）
+
+`x4d-process.patch` 是 **X4d 真实进程模型**在 x64lang 侧的完整 diff，基线为
+`/tmp/x64lang-wasmopt5`（已包含 `--linux-abi` 变体的树），目标为
+`/tmp/c6os-x4d/x64lang-w2c`；只改两个文件：
+
+- `wasm/x64_runtime.c` —— `CLONE=56`、`FORK=57`、`VFORK=58`、`EXECVE=59`、
+  `WAIT4=61` 以及 `X64_NR_MODULE_RUN=0x434F5301`；`-DX64_ENABLE_FORK` 时新增
+  7 个 `env.__x64_host_*` 导入（`fork`/`wait4`/`execve`/`argc`/`envc`/`arg`/`env`），
+  `sys_execve()` 把 argv/envp 拷进 `g_exec_buf`（绝对 wasm 地址），
+  `sys_wait4()` 把 status 写回翻译后的 guest 指针，`sys_clone()` 拒绝
+  `CLONE_VM`/非空 child stack 并把普通 fork 路由到 `__x64_host_fork()`。
+  `-DX64_ENABLE_FORK` 是编译期开关，默认构建不受影响。
+- `wasm/x64_mmu.c` —— 保留既有 opt-in 软件 MMU COW 核心
+  （`x64_mmu_fork`、`X64_PTE_COW`、4 KiB 首写页拷贝、`g_stats.cow_copies`，
+  编译条件 `-DX64_SOFT_MMU=1`），并新增 `x64_mmu_reserve()` /
+  `x64_mmu_bytes_used()`，供宿主在 MMU bump 分配器里为每个进程的 Asyncify
+  stack 预留私有内存。最终页面路径用的是非 soft-MMU 窗口 lift，所以 fork
+  由 adapter 的整块线性内存快照实现（见 `web/x64-alpine/web/adapter.mjs`
+  的 `_snapshotProcess`/`_restoreSnapshot`）。
+
+应用到 x64lang 基线（只用于复现 X4d 构建，不在本仓库编译）：
+
+```sh
+git apply --check tools/x64lang/x4d-process.patch
+git apply         tools/x64lang/x4d-process.patch
+```
+
+补丁只覆盖 `wasm/x64_runtime.c` 与 `wasm/x64_mmu.c`；BusyBox 源码侧的
+`APPLET(ls)`/`exitcmd→_exit` 改动见
+`tools/wasm-linux/busybox-patches/x4d-ash-fork.patch`。

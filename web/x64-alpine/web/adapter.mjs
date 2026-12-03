@@ -141,6 +141,14 @@ export class GuestExit extends Error {
 	}
 }
 
+export class GuestExec extends Error {
+	constructor(req) {
+		super(`guest execve(${req && req.path ? req.path : ''})`);
+		this.name = 'GuestExec';
+		this.req = req;
+	}
+}
+
 export class GuestTrap extends Error {
 	constructor(message) {
 		super(message);
@@ -160,6 +168,7 @@ function normName(nr) {
 		16: 'ioctl', 20: 'writev', 21: 'access', 28: 'madvise', 32: 'dup',
 		33: 'dup2', 35: 'nanosleep', 39: 'getpid', 41: 'socket', 42: 'connect',
 		44: 'sendto', 45: 'recvfrom', 54: 'setsockopt', 55: 'getsockopt',
+		56: 'clone', 57: 'fork', 58: 'vfork', 59: 'execve', 61: 'wait4',
 		60: 'exit', 63: 'uname', 72: 'fcntl', 79: 'getcwd', 83: 'mkdir',
 		0x434F5301: 'c6os_module_run',
 		96: 'gettimeofday', 102: 'getuid', 104: 'getgid', 107: 'geteuid',
@@ -219,6 +228,25 @@ export class Runtime {
 		this.c6osModule = new WebAssembly.Module(options.c6osWasm);
 		this.guestModule = new WebAssembly.Module(options.guestWasm);
 		this.fs = options.fs || null;
+		/* X4d: argv/envp of the initial process, and later of every execve.
+		 * The lifted runtime asks through env.__x64_host_*; one module image can
+		 * therefore run as `sh` and as any applet without a rebuild. */
+		this.processArgv = Array.isArray(options.argv) ? options.argv.map(String) : ['busybox', 'sh'];
+		this.processEnvp = Array.isArray(options.envp) ? options.envp.map(String) : [];
+		/* X4d process table.  Each guest process is one WebAssembly.Instance
+		 * of the same module; fork snapshots the parent's linear memory and
+		 * exported globals, and the child is rewound from a private copy.
+		 * `kernelSlot` selects the c6os per-process fd/signal row. */
+		this.processes = new Map();
+		this.nextPid = 1;
+		this.nextKernelSlot = 0;
+		this.forkCount = 0;
+		this.execCount = 0;
+		this.processMemoryBytes = 0;
+		this.snapshotBytes = 0;
+		this.guestImports = null;
+		this.currentProc = null;
+		this._initialProcess = null;
 	}
 
 	/* --------------------------------------------------------------------- */
@@ -422,6 +450,7 @@ export class Runtime {
 			counters.syscalls.set(Number(nrBig), (counters.syscalls.get(Number(nrBig)) || 0) + 1);
 			try {
 				const ret = self.kernel.exports.linux_syscall(nrBig, ...a);
+				if (self.options.trace) self.log(`[sys] ${normName(Number(nrBig))}(${a.map((v) => v.toString()).join(',')}) = ${Number(BigInt.asIntN(64, ret))}`);
 				return Number(BigInt.asIntN(64, ret));
 			} catch (err) {
 				counters.traps.push(`${normName(Number(nrBig))}: ${(err && err.message) || err}`);
@@ -882,9 +911,12 @@ export class Runtime {
 				case 292:
 					if (a[0] === 0x434F5301n) return self.runModule();
 					return BigInt(kernelCall(292, a[0], a[1], a[2]));
-				case 39: return BigInt(kernelCall(39));
-				case 186: return BigInt(kernelCall(186));
-				case 102: case 104: case 107: case 108: case 110: case 111:
+				/* X4d: the host process table is authoritative for pid/ppid;
+				 * c6os's single-task scheduler has no per-process pid. */
+				case 39: return BigInt(self.currentProc ? self.currentProc.pid : 1);
+				case 186: return BigInt(self.currentProc ? self.currentProc.pid : 1);
+				case 110: return BigInt(self.currentProc ? self.currentProc.ppid : 0);
+				case 102: case 104: case 107: case 108: case 111:
 					return BigInt(kernelCall(nr));
 				case 157: return BigInt(kernelCall(157, a[0], a[1]));
 				case 60:
@@ -894,23 +926,378 @@ export class Runtime {
 			}
 		};
 
+		/* X4d env imports: argv/envp for the exec-capable lift, plus the
+		 * fork/wait4/execve bridge.  A non-fork build imports none of these,
+		 * so the same host accepts both module shapes. */
+		const copyHostString = (str, dstRaw, capRaw) => {
+			const dst = ptrOf(dstRaw);
+			const cap = Number(BigInt.asIntN(32, BigInt(capRaw)));
+			if (dst === null || !guestMemoryRef.mem) return -E.EFAULT;
+			const bytes = new TextEncoder().encode(String(str));
+			if (cap === 0) return bytes.length;
+			if (cap < bytes.length + 1) return -2;
+			const mem = new Uint8Array(guestMemoryRef.mem.buffer);
+			if (dst + bytes.length + 1 > mem.length) return -E.EFAULT;
+			mem.set(bytes, dst);
+			mem[dst + bytes.length] = 0;
+			return bytes.length;
+		};
+		const guestEnv = {
+			__x64_host_argc: () => self.processArgv.length,
+			__x64_host_envc: () => self.processEnvp.length,
+			__x64_host_arg: (i, dst, cap) => copyHostString(
+				self.processArgv[Number(i)] ?? '', dst, cap),
+			__x64_host_env: (i, dst, cap) => copyHostString(
+				self.processEnvp[Number(i)] ?? '', dst, cap),
+			__x64_host_fork: () => self._hostFork(),
+			__x64_host_wait4: (pid, status, options, rusage) => self._hostWait4(pid, status, options, rusage),
+			__x64_host_execve: (pathOff, argvPtr, argc, envpPtr, envc) => self._hostExecve(pathOff, argvPtr, argc, envpPtr, envc),
+		};
 		const imports = WebAssembly.Module.imports(this.guestModule);
 		const guestImport = {};
 		for (const imp of imports) {
-			if (imp.module !== 'linux' || imp.name !== 'syscall' || imp.kind !== 'function') {
-				throw new Error(`guest imports ${imp.module}.${imp.name} (${imp.kind}); expected only linux.syscall`);
+			if (imp.kind !== 'function') {
+				throw new Error(`guest imports ${imp.module}.${imp.name} (${imp.kind})`);
 			}
+			if (imp.module === 'linux' && imp.name === 'syscall') continue;
+			if (imp.module === 'env' && typeof guestEnv[imp.name] === 'function') continue;
+			throw new Error(`guest imports ${imp.module}.${imp.name}; expected linux.syscall` +
+				' or a known env.__x64_host_* service');
 		}
 		guestImport.linux = { syscall: dispatch };
-		this.guest = new WebAssembly.Instance(this.guestModule, guestImport);
-		guestMemoryRef.mem = this.guest.exports.memory;
-		if (!(guestMemoryRef.mem instanceof WebAssembly.Memory)) throw new Error('guest exports no memory');
-		this.guestMemory = guestMemoryRef.mem;
+		guestImport.env = guestEnv;
+		this.guestEnv = guestEnv;
+		this.guestImports = guestImport;
 		/* The same dispatch closure is reused by the agent module; runModule()
 		 * temporarily points the closure at the agent's linear memory. */
 		this._guestMemRef = guestMemoryRef;
-		this._guestDispatch = guestImport.linux.syscall;
+		this._guestDispatch = dispatch;
+		this._initialProcess = this._createGuestProcess({
+			pid: 1, ppid: 0, kernelSlot: 0,
+			argv: this.processArgv, envp: this.processEnvp, startMode: 'normal',
+		});
+		this.guest = this._initialProcess.instance;
+		this.guestMemory = this._initialProcess.memory;
+		guestMemoryRef.mem = this.guestMemory;
+		if (!(guestMemoryRef.mem instanceof WebAssembly.Memory)) throw new Error('guest exports no memory');
 		return this;
+	}
+
+	/* --------------------------------------------------------------------- */
+	/* X4d process table and fork/execve/wait4 host bridge                   */
+	/* --------------------------------------------------------------------- */
+	_createGuestProcess(spec = {}) {
+		const instance = new WebAssembly.Instance(this.guestModule, this.guestImports);
+		const memory = instance.exports.memory;
+		if (!(memory instanceof WebAssembly.Memory)) throw new Error('guest exports no memory');
+		const pid = spec.pid !== undefined ? spec.pid : this.nextPid++;
+		const kernelSlot = spec.kernelSlot !== undefined ? spec.kernelSlot : this.nextKernelSlot++;
+		/* Explicit pid/slot allocations (the initial process and execve's
+		 * same-pid replacement) must not leave the counters pointing at an
+		 * already-used id: the next implicit fork has to get a fresh row. */
+		if (pid >= this.nextPid) this.nextPid = pid + 1;
+		if (kernelSlot >= this.nextKernelSlot) this.nextKernelSlot = kernelSlot + 1;
+		const proc = {
+			pid,
+			ppid: spec.ppid || 0,
+			kernelSlot,
+			instance,
+			memory,
+			exports: instance.exports,
+			argv: Array.isArray(spec.argv) ? spec.argv.map(String) : [],
+			envp: Array.isArray(spec.envp) ? spec.envp.map(String) : [],
+			execPath: spec.execPath || (spec.argv && spec.argv[0]) || 'busybox',
+			state: 'runnable',
+			exitCode: null,
+			termSignal: null,
+			trap: null,
+			children: [],
+			waiters: new Set(),
+			reaped: false,
+			snapshot: spec.snapshot || null,
+			startMode: spec.startMode || 'normal',
+			forkRequests: [],
+			forkReturn: spec.forkReturn || 0,
+			asyncBuf: 0,
+			startNs: Date.now(),
+			endNs: null,
+			bytesAtStart: memory.buffer.byteLength,
+		};
+		if (typeof instance.exports.x64_async_buf === 'function') {
+			proc.asyncBuf = Number(instance.exports.x64_async_buf());
+			/* Asyncify's buffer begins with two u32 fields: data_start and
+			 * data_end.  The spill area itself starts after that 8-byte
+			 * header.  See c6os/tools/wasm-linux/linux-host.mjs. */
+			const view = new DataView(memory.buffer);
+			view.setUint32(proc.asyncBuf, proc.asyncBuf + 8, true);
+			view.setUint32(proc.asyncBuf + 4, proc.asyncBuf + 4 * 1024 * 1024, true);
+		}
+		/* A fork child gets its fd row from wasm_proc_clone() after the
+		 * parent snapshot; do not pre-initialize it here or the clone would
+		 * double-count the stdio objects. */
+		if (!spec.snapshot && this.kernel && this.kernel.exports &&
+			typeof this.kernel.exports.wasm_proc_alloc === 'function') {
+			const actual = Number(this.kernel.exports.wasm_proc_alloc(pid, proc.ppid, kernelSlot));
+			if (actual >= 0) proc.kernelSlot = actual;
+		}
+		this.processes.set(pid, proc);
+		return proc;
+	}
+
+	_activateProcess(proc) {
+		this.currentProc = proc;
+		this.processArgv = proc.argv;
+		this.processEnvp = proc.envp;
+		this._guestMemRef.mem = proc.memory;
+		this.guest = proc.instance;
+		this.guestMemory = proc.memory;
+		if (this.kernel && this.kernel.exports) {
+			try {
+				if (typeof this.kernel.exports.wasm_proc_select === 'function') {
+					this.kernel.exports.wasm_proc_select(proc.kernelSlot);
+				}
+				if (typeof this.kernel.exports.linux_proc_ids === 'function') {
+					this.kernel.exports.linux_proc_ids(proc.kernelSlot, proc.pid, proc.ppid);
+				}
+			} catch (err) {
+				this.log(`[x4d] process select failed: ${err && err.message}`);
+			}
+		}
+	}
+
+	_snapshotProcess(proc) {
+		const bytes = new Uint8Array(proc.memory.buffer).slice();
+		const globals = [];
+		for (const exp of WebAssembly.Module.exports(this.guestModule)) {
+			if (exp.kind !== 'global') continue;
+			try {
+				const g = proc.instance.exports[exp.name];
+				if (g && typeof g.value === 'number') globals.push([exp.name, g.value]);
+			} catch { /* read-only or not exported on this instance */ }
+		}
+		this.snapshotBytes += bytes.length;
+		return { bytes, globals, fromPid: proc.pid };
+	}
+
+	_restoreSnapshot(proc, snap) {
+		const mem = new Uint8Array(proc.memory.buffer);
+		if (snap.bytes.length > mem.length) {
+			proc.memory.grow(Math.ceil((snap.bytes.length - mem.length) / PAGE_SIZE));
+		}
+		new Uint8Array(proc.memory.buffer).set(snap.bytes);
+		for (const [name, value] of snap.globals) {
+			try {
+				const g = proc.instance.exports[name];
+				if (g && typeof g.value === 'number') g.value = value;
+			} catch { /* immutable global */ }
+		}
+	}
+
+	_readGuestString(proc, off, max = 65536) {
+		if (off < 0 || off >= proc.memory.buffer.byteLength) return '';
+		const bytes = new Uint8Array(proc.memory.buffer, off, Math.min(max, proc.memory.buffer.byteLength - off));
+		const nul = bytes.indexOf(0);
+		return new TextDecoder().decode(nul >= 0 ? bytes.subarray(0, nul) : bytes);
+	}
+
+	_readGuestVec(proc, ptr, count) {
+		const out = [];
+		const mem = new Uint8Array(proc.memory.buffer);
+		for (let i = 0; i < count; i++) {
+			const off = ptr + i * 4;
+			if (off + 4 > mem.length) break;
+			const strOff = mem[off] | (mem[off + 1] << 8) | (mem[off + 2] << 16) | (mem[off + 3] << 24);
+			out.push(this._readGuestString(proc, strOff));
+		}
+		return out;
+	}
+
+	_hostExecve(pathOff, argvPtr, argc, envpPtr, envc) {
+		const proc = this.currentProc;
+		if (!proc) return BigInt(-E.EINVAL);
+		const pathOffN = Number(BigInt.asIntN(32, BigInt(pathOff)));
+		const argvPtrN = Number(BigInt.asIntN(32, BigInt(argvPtr)));
+		const argcN = Number(BigInt.asIntN(32, BigInt(argc)));
+		const envpPtrN = Number(BigInt.asIntN(32, BigInt(envpPtr)));
+		const envcN = Number(BigInt.asIntN(32, BigInt(envc)));
+		const path = this._readGuestString(proc, pathOffN);
+		const argv = this._readGuestVec(proc, argvPtrN, argcN);
+		const envp = this._readGuestVec(proc, envpPtrN, envcN);
+		if (argv.length === 0) argv.push(path.split('/').pop() || 'busybox');
+		this.log(`[x4d] execve pid=${proc.pid} path=${JSON.stringify(path)} argv=${JSON.stringify(argv)}`);
+		throw new GuestExec({ path, argv, envp });
+	}
+
+	_hostFork() {
+		const proc = this.currentProc;
+		if (!proc) return BigInt(-E.EINVAL);
+		const st = proc.exports.asyncify_get_state ? proc.exports.asyncify_get_state() : 0;
+		if (st === 2) {
+			proc.exports.asyncify_stop_rewind();
+			return BigInt(proc.forkReturn);
+		}
+		/* The Asyncify-instrumented import unwinds here.  `_runProcess` sees
+		 * forkRequests after `_start` returns, snapshots the parent, then
+		 * rewinds this same process with forkReturn=child pid. */
+		proc.forkRequests.push(proc.pid);
+		if (st === 0) proc.exports.asyncify_start_unwind(proc.asyncBuf);
+		return -1n;
+	}
+
+	_hostWait4(pidRaw, statusOffRaw, optionsRaw, rusageRaw) {
+		const parent = this.currentProc;
+		if (!parent) return BigInt(-E.EINVAL);
+		const pidArg = Number(BigInt.asIntN(32, BigInt(pidRaw)));
+		const options = Number(BigInt.asIntN(32, BigInt(optionsRaw)));
+		let candidates = parent.children.filter((c) => !c.reaped);
+		if (pidArg > 0) candidates = candidates.filter((c) => c.pid === pidArg);
+		if (candidates.length === 0) return BigInt(-10); /* ECHILD */
+		const child = candidates[0];
+		if (child.state !== 'done' && child.exitCode === null) {
+			this._runProcess(child);
+		}
+		if (child.exitCode === null && child.termSignal === null) {
+			if (options & 0x40) return 0n; /* WNOHANG */
+			return BigInt(-E.EAGAIN);
+		}
+		child.reaped = true;
+		const status = (child.exitCode === null ? 0 : (child.exitCode & 0xff)) << 8;
+		if (statusOffRaw) {
+			const off = Number(BigInt.asIntN(32, BigInt(statusOffRaw)));
+			if (off >= 0 && off + 4 <= parent.memory.buffer.byteLength) {
+				new DataView(parent.memory.buffer).setInt32(off, status, true);
+			}
+		}
+		this.log(`[x4d] wait4 parent=${parent.pid} child=${child.pid} status=${status} exit=${child.exitCode}`);
+		return BigInt(child.pid);
+	}
+
+	_runExec(proc, req) {
+		const oldPid = proc.pid;
+		const oldKernelSlot = proc.kernelSlot;
+		const next = this._createGuestProcess({
+			pid: oldPid,
+			ppid: proc.ppid,
+			kernelSlot: oldKernelSlot,
+			argv: req.argv,
+			envp: req.envp,
+			startMode: 'normal',
+			execPath: req.path,
+		});
+		next.children = proc.children;
+		proc.state = 'replaced';
+		proc.replacedBy = next;
+		for (const p of this.processes.values()) {
+			const idx = p.children.indexOf(proc);
+			if (idx >= 0) p.children[idx] = next;
+		}
+		this.execCount++;
+		this.log(`[x4d] exec pid=${oldPid} -> argv=${JSON.stringify(next.argv)} (same pid and fd slot)`);
+		return next;
+	}
+
+	/* Recursive child runs (fork/wait4) must restore the caller's process
+	 * context: the parent is suspended in the middle of its own `_start`, and
+	 * its syscall pointers must keep resolving against the parent memory. */
+	_runProcess(proc) {
+		const saved = {
+			currentProc: this.currentProc,
+			processArgv: this.processArgv,
+			processEnvp: this.processEnvp,
+			mem: this._guestMemRef ? this._guestMemRef.mem : null,
+			guest: this.guest,
+			guestMemory: this.guestMemory,
+		};
+		try {
+			return this._runProcessInner(proc);
+		} finally {
+			if (saved.currentProc) this._activateProcess(saved.currentProc);
+		}
+	}
+
+	_runProcessInner(proc) {
+		if (!proc) return 0;
+		if (proc.state === 'done' || proc.state === 'replaced') return proc.exitCode ?? 0;
+		if (proc.state === 'running') return undefined;
+		this._activateProcess(proc);
+		if (proc.snapshot) {
+			this._restoreSnapshot(proc, proc.snapshot);
+			proc.snapshot = null;
+		}
+		let mode = proc.startMode;
+		for (;;) {
+			proc.state = 'running';
+			let rc = 0;
+			try {
+				if (mode === 'unwind') {
+					proc.exports.asyncify_start_unwind(proc.asyncBuf);
+				} else if (mode === 'rewind') {
+					proc.exports.asyncify_start_rewind(proc.asyncBuf);
+				}
+				proc.instance.exports._start();
+			} catch (err) {
+				if (err instanceof GuestExit) {
+					rc = err.code;
+				} else if (err instanceof GuestExec) {
+					const next = this._runExec(proc, err.req);
+					const nextRc = this._runProcess(next);
+					proc.exitCode = nextRc;
+					proc.state = 'replaced';
+					return nextRc;
+				} else {
+					proc.trap = String((err && err.message) || err);
+					proc.exitCode = 127;
+					proc.state = 'done';
+					proc.endNs = Date.now();
+					if (proc.pid === 1) throw err;
+					this.log(`[x4d] pid=${proc.pid} trapped: ${proc.trap}`);
+					return 127;
+				}
+			}
+			/* A fork request leaves `_start` through Asyncify. */
+			if (proc.forkRequests.length > 0) {
+				proc.forkRequests.shift();
+				const snap = this._snapshotProcess(proc);
+				proc.exports.asyncify_stop_unwind();
+				const childPid = this.nextPid++;
+				const childSlot = this.nextKernelSlot++;
+				const child = this._createGuestProcess({
+					pid: childPid,
+					ppid: proc.pid,
+					kernelSlot: childSlot,
+					argv: proc.argv,
+					envp: proc.envp,
+					execPath: proc.execPath,
+					snapshot: snap,
+					startMode: 'rewind',
+					forkReturn: 0,
+				});
+				if (this.kernel && this.kernel.exports && typeof this.kernel.exports.wasm_proc_clone === 'function') {
+					this.kernel.exports.wasm_proc_clone(proc.kernelSlot, childSlot);
+				}
+				proc.forkReturn = childPid;
+				proc.children.push(child);
+				proc.state = 'runnable';
+				this.forkCount++;
+				this.log(`[x4d] fork parent=${proc.pid} child=${childPid} snapshot=${snap.bytes.length}B`);
+				mode = 'rewind';
+				continue;
+			}
+			/* Normal return: the guest returned from main(). */
+			if (proc.exports.asyncify_get_state) {
+				const st = proc.exports.asyncify_get_state();
+				if (st !== 0) {
+					if (mode === 'unwind') proc.exports.asyncify_stop_unwind();
+					else proc.exports.asyncify_stop_rewind();
+				}
+			}
+			proc.exitCode = rc & 0xff;
+			proc.state = 'done';
+			proc.endNs = Date.now();
+			this.counters.exitCode = proc.exitCode;
+			if (proc.pid === 1) this.counters.exitCode = proc.exitCode;
+			return proc.exitCode;
+		}
 	}
 
 	/* --------------------------------------------------------------------- */
@@ -1037,6 +1424,7 @@ export class Runtime {
 	/* Called by the guest's `uya-agent` builtin through C6OS_NR_MODULE_RUN.
 	 * Drives the kernel's own module load -> start -> scheduler -> exit path. */
 	runModule() {
+		this.log('[c6os] runModule requested');
 		if (!this.agentWasmBytes) return BigInt(-E.ENOSYS);
 		if (this._moduleActive) return BigInt(-E.EBUSY);
 		this._moduleActive = true;
@@ -1101,13 +1489,15 @@ export class Runtime {
 	run() {
 		this.state.running = true;
 		try {
-			this.guest.exports._start();
-			return { exitCode: 0, exitNr: null, returned: true };
-		} catch (err) {
-			if (err instanceof GuestExit) {
-				return { exitCode: err.code, exitNr: this.counters.exitNr, returned: false };
-			}
-			throw err;
+			this._activateProcess(this._initialProcess);
+			const code = this._runProcess(this._initialProcess) ?? 0;
+			return {
+				exitCode: code & 0xff,
+				exitNr: this.counters.exitNr,
+				returned: false,
+				forkCount: this.forkCount,
+				execCount: this.execCount,
+			};
 		} finally {
 			this.state.running = false;
 		}
@@ -1132,6 +1522,33 @@ export class Runtime {
 			moduleRuns: this.moduleRuns.slice(),
 			agentWasmEncoding: this.agentWasmEncoding,
 			agentWasmTransferBytes: this.agentWasmTransferBytes,
+			forkCount: this.forkCount,
+			execCount: this.execCount,
+			processMemoryBytes: this.processMemoryBytes,
+			snapshotBytes: this.snapshotBytes,
+			processes: [...this.processes.values()].map((p) => ({
+				pid: p.pid, ppid: p.ppid, kernelSlot: p.kernelSlot,
+				state: p.state, exitCode: p.exitCode, trap: p.trap,
+				argv: p.argv, memoryBytes: p.memory.buffer.byteLength,
+				fdCount: (() => {
+					try {
+						if (this.kernel && this.kernel.exports &&
+							typeof this.kernel.exports.wasm_proc_fd_count === 'function') {
+							return Number(this.kernel.exports.wasm_proc_fd_count(p.kernelSlot));
+						}
+					} catch { /* older kernel */ }
+					return null;
+				})(),
+				signalMask: (() => {
+					try {
+						if (this.kernel && this.kernel.exports &&
+							typeof this.kernel.exports.wasm_proc_sig_mask === 'function') {
+							return Number(this.kernel.exports.wasm_proc_sig_mask(p.kernelSlot));
+						}
+					} catch { /* older kernel */ }
+					return null;
+				})(),
+			})),
 		};
 	}
 }

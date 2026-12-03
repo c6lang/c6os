@@ -149,7 +149,7 @@ async function boot(message) {
 		post({
 			type: 'exit',
 			rc: -1,
-			error: `${err && err.message}`,
+			error: `${err && err.stack ? err.stack : (err && err.message)}`,
 			stats: rt.stats(),
 			sab: snapshot(),
 			elapsedMs: Math.round(performance.now() - started),

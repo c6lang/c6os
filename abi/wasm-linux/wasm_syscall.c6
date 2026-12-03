@@ -58,7 +58,7 @@ extern i32 c6_wasm_fs_getcwd(u32 buf, u32 len);
 
 /* ---- fd 表 / 对象表 --------------------------------------------------- */
 /* 描述符只是 0..WASM_FD_MAX-1 的整数；真正被复制、被关闭的是"对象"。
- * g_fd_obj[fd] = 对象号（0 = 该描述符空闲）；别名描述符只加 g_obj_refs。 */
+ * g_fd_obj[g_wasm_proc_slot][fd] = 对象号（0 = 该描述符空闲）；别名描述符只加 g_obj_refs。 */
 #define OBJ_FREE   0u
 #define OBJ_STDIN  1u
 #define OBJ_TTY    2u
@@ -68,12 +68,16 @@ extern i32 c6_wasm_fs_getcwd(u32 buf, u32 len);
 static u32 g_brk = WASM_BRK_BASE;
 static i32 g_exit_code = 0;
 
-static u32 g_fd_obj[WASM_FD_MAX];
+/* 每个进程一列 fd 描述符表；对象表仍全局共享，dup/fork 只增加对象引用。
+ * g_wasm_proc_slot 由宿主在每次 guest syscall 前用 wasm_proc_select() 选择。 */
+static u32 g_fd_obj[WASM_PROC_MAX][WASM_FD_MAX];
 static u32 g_obj_kind[WASM_OBJ_MAX];
 static u32 g_obj_refs[WASM_OBJ_MAX];
 static i32 g_obj_hostfd[WASM_OBJ_MAX];
 static u32 g_obj_nonblock[WASM_OBJ_MAX];
-static u32 g_fd_ready = 0u;
+static u32 g_fd_ready[WASM_PROC_MAX];
+static u32 g_obj_ready = 0u;
+u32 g_wasm_proc_slot = 0u;
 
 /* 最近一次 TCSETS 写进来的 termios（TCGETS 优先返回它）。布局 = 4×u32 +
  * c_line(1) + c_cc[32] + pad(3) + 2×u32，共 60 字节。 */
@@ -97,16 +101,11 @@ static int range_ok(u32 ptr, u32 len) {
     return 1;
 }
 
-static void fd_table_init(void) {
-    u32 i = 0;
-    if (g_fd_ready != 0u) {
+static void obj_table_init(void) {
+    u32 i = 0u;
+    if (g_obj_ready != 0u) {
         return;
     }
-    while (i < WASM_FD_MAX) {
-        g_fd_obj[i] = 0u;
-        i = i + 1u;
-    }
-    i = 0;
     while (i < WASM_OBJ_MAX) {
         g_obj_kind[i] = OBJ_FREE;
         g_obj_refs[i] = 0u;
@@ -117,13 +116,101 @@ static void fd_table_init(void) {
     g_obj_kind[1] = OBJ_STDIN;
     g_obj_kind[2] = OBJ_TTY;
     g_obj_kind[3] = OBJ_TTY;
-    g_obj_refs[1] = 1u;
-    g_obj_refs[2] = 1u;
-    g_obj_refs[3] = 1u;
-    g_fd_obj[0] = 1u;
-    g_fd_obj[1] = 2u;
-    g_fd_obj[2] = 3u;
-    g_fd_ready = 1u;
+    g_obj_refs[1] = 0u;
+    g_obj_refs[2] = 0u;
+    g_obj_refs[3] = 0u;
+    g_obj_ready = 1u;
+}
+
+static void fd_table_init_slot(u32 slot) {
+    u32 i = 0u;
+    if (slot >= WASM_PROC_MAX) {
+        return;
+    }
+    obj_table_init();
+    if (g_fd_ready[slot] != 0u) {
+        return;
+    }
+    while (i < WASM_FD_MAX) {
+        g_fd_obj[slot][i] = 0u;
+        i = i + 1u;
+    }
+    g_fd_obj[slot][0] = 1u;
+    g_fd_obj[slot][1] = 2u;
+    g_fd_obj[slot][2] = 3u;
+    g_obj_refs[1] = g_obj_refs[1] + 1u;
+    g_obj_refs[2] = g_obj_refs[2] + 1u;
+    g_obj_refs[3] = g_obj_refs[3] + 1u;
+    g_fd_ready[slot] = 1u;
+}
+
+static void fd_table_init(void) {
+    fd_table_init_slot(g_wasm_proc_slot);
+}
+
+/* Host process-table hooks (exported through the c6os wasm link). */
+u32 wasm_proc_slot_get(void) {
+    return g_wasm_proc_slot;
+}
+
+void wasm_proc_select(i32 slot) {
+    if (slot >= 0 && (u32)slot < WASM_PROC_MAX) {
+        g_wasm_proc_slot = (u32)slot;
+    }
+}
+
+i32 wasm_proc_alloc(i32 pid, i32 ppid, i32 slot) {
+    (void)pid;
+    (void)ppid;
+    if (slot < 0 || (u32)slot >= WASM_PROC_MAX) {
+        return -1;
+    }
+    g_wasm_proc_slot = (u32)slot;
+    fd_table_init_slot((u32)slot);
+    return slot;
+}
+
+/* fork(2): copy the descriptor rows and take one object reference per shared
+ * object.  execve keeps the same slot, so its fd table survives unchanged. */
+i32 wasm_proc_clone(i32 parent, i32 child) {
+    u32 fd = 0u;
+    if (parent < 0 || child < 0 ||
+        (u32)parent >= WASM_PROC_MAX || (u32)child >= WASM_PROC_MAX ||
+        parent == child) {
+        return -1;
+    }
+    fd_table_init_slot((u32)parent);
+    fd_table_init_slot((u32)child);
+    while (fd < WASM_FD_MAX) {
+        u32 obj = g_fd_obj[(u32)parent][fd];
+        g_fd_obj[(u32)child][fd] = obj;
+        if (obj != 0u && obj < WASM_OBJ_MAX) {
+            g_obj_refs[obj] = g_obj_refs[obj] + 1u;
+        }
+        fd = fd + 1u;
+    }
+    return 0;
+}
+
+/* Host-visible evidence for the Node/Chromium acceptance: number of live
+ * descriptors in one process row.  Does not initialize a fresh row: a fork
+ * child is counted only after wasm_proc_clone() has populated it. */
+i32 wasm_proc_fd_count(i32 slot) {
+    u32 fd = 0u;
+    u32 count = 0u;
+    if (slot < 0 || (u32)slot >= WASM_PROC_MAX) {
+        return -1;
+    }
+    if (g_fd_ready[(u32)slot] == 0u) {
+        return 0;
+    }
+    while (fd < WASM_FD_MAX) {
+        if (g_fd_obj[(u32)slot][fd] != 0u) {
+            count = count + 1u;
+        }
+        fd = fd + 1u;
+    }
+    return (i32)count;
 }
 
 static u32 obj_alloc(u32 kind, i32 hostfd) {
@@ -149,12 +236,12 @@ static void fd_mark(i32 fd, u32 kind) {
     if (fd < 0 || (u32)fd >= WASM_FD_MAX) {
         return;
     }
-    if (g_fd_obj[(u32)fd] != 0u) {
+    if (g_fd_obj[g_wasm_proc_slot][(u32)fd] != 0u) {
         /* 宿主 fd 号是单调递增的（浏览器宿主从不回收号），正常不会撞；
          * 真撞了就以新对象为准，免得旧记录把新文件的写路由到错误的宿主 fd。 */
-        g_fd_obj[(u32)fd] = 0u;
+        g_fd_obj[g_wasm_proc_slot][(u32)fd] = 0u;
     }
-    g_fd_obj[(u32)fd] = obj_alloc(kind, fd);
+    g_fd_obj[g_wasm_proc_slot][(u32)fd] = obj_alloc(kind, fd);
 }
 
 /* 规范入口 abi/wasm-linux/wasm_linux_abi.c6 复用同一张 fd/对象表：open(2)
@@ -187,7 +274,7 @@ static u32 fd_obj(i32 fd) {
     if (fd < 0 || (u32)fd >= WASM_FD_MAX) {
         return 0u;
     }
-    return g_fd_obj[(u32)fd];
+    return g_fd_obj[g_wasm_proc_slot][(u32)fd];
 }
 
 static u32 obj_kind(i32 fd) {
@@ -209,7 +296,7 @@ static i32 fd_alloc_desc(void) {
         if (fd < 4u) {
             break;
         }
-        if (g_fd_obj[fd] == 0u) {
+        if (g_fd_obj[g_wasm_proc_slot][fd] == 0u) {
             return (i32)fd;
         }
     }
@@ -222,7 +309,7 @@ static i32 fd_close_desc(i32 fd) {
     if (obj == 0u) {
         return (i32)(-WASM_EBADF);
     }
-    g_fd_obj[(u32)fd] = 0u;
+    g_fd_obj[g_wasm_proc_slot][(u32)fd] = 0u;
     g_obj_refs[obj] = g_obj_refs[obj] - 1u;
     if (g_obj_refs[obj] == 0u) {
         u32 kind = g_obj_kind[obj];
@@ -249,10 +336,10 @@ static i32 fd_dup_assign(i32 oldfd, i32 newfd) {
         return (i32)(-WASM_EBADF);
     }
     fd_table_init();
-    if (g_fd_obj[(u32)newfd] != 0u) {
+    if (g_fd_obj[g_wasm_proc_slot][(u32)newfd] != 0u) {
         return (i32)(-WASM_EBADF);
     }
-    g_fd_obj[(u32)newfd] = obj;
+    g_fd_obj[g_wasm_proc_slot][(u32)newfd] = obj;
     g_obj_refs[obj] = g_obj_refs[obj] + 1u;
     return newfd;
 }

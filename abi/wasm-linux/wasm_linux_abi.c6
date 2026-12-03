@@ -184,7 +184,19 @@ typedef struct Lx64ProcState {
     Lx64SigAction sig_action[WASM_NSIG];
 } Lx64ProcState;
 
-static Lx64ProcState g_lx64_proc;
+/* X4d: one disposition/mask/pending row per guest process.  The host selects
+ * the row with wasm_proc_select() before entering linux_syscall; the macro
+ * keeps the rest of this file (and the signal helpers) source-compatible. */
+extern u32 wasm_proc_slot_get(void);
+static Lx64ProcState g_lx64_procs[WASM_PROC_MAX];
+static Lx64ProcState *lx_proc_state(void) {
+    u32 slot = wasm_proc_slot_get();
+    if (slot >= WASM_PROC_MAX) {
+        slot = 0u;
+    }
+    return &g_lx64_procs[slot];
+}
+#define g_lx64_proc (*lx_proc_state())
 
 /* SIGKILL/SIGSTOP 不可屏蔽：mask 里永远清掉这两个 bit。 */
 #define LX64_SIG_HARD_MASK ((1ull << ((u32)WASM_SIGKILL - 1u)) | \
@@ -427,6 +439,14 @@ static i64 lx_tgkill(i64 a0, i64 a1, i64 a2) {
 }
 
 /* 诊断/测试用：当前 pending 位图（真实状态，读不回就等于没有实现）。 */
+/* Host-visible evidence for per-process signal-mask isolation. */
+i64 wasm_proc_sig_mask(i32 slot) {
+    if (slot < 0 || (u32)slot >= WASM_PROC_MAX) {
+        return -1ll;
+    }
+    return (i64)g_lx64_procs[(u32)slot].sig_blocked;
+}
+
 i64 linux_sig_pending(void) {
     lx_sig_ensure();
     return (i64)g_lx64_proc.sig_pending;

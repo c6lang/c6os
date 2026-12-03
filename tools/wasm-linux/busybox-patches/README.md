@@ -2,9 +2,10 @@
 
 `build-busybox.sh` extracts a pristine BusyBox 1.38.0 tree under
 `build/wasm-linux/busybox-src/` and applies every `*.patch` here (sorted by
-name, `patch -p1`) before configuring. The tarball and any vendored source are
-never modified; the patch hash is part of `busybox.stamp`, so editing a patch
-forces a rebuild.
+name, `patch -p1`) before configuring, except the `x4d-*.patch` files, which
+belong to the separate x86_64-musl source tree used by the x64lang lift (see
+the last section). The tarball and any vendored source are never modified; the
+patch hash is part of `busybox.stamp`, so editing a patch forces a rebuild.
 
 ## 0001-ash-cd-report-error-without-longjmp.patch
 
@@ -106,4 +107,32 @@ Observable behavior now matches x86-64 BusyBox ash and dash: `sh -c 'echo A;
 echo B'` exits 0 after printing both lines, `sh -c 'exit 7'` exits 7 (through
 `busybox.wasm` and through `sh-async.wasm`), and an `EXIT` trap runs once with
 the right status (`trap 'exit 5' EXIT; exit 3` still exits 5).
+
+## x4d-ash-fork.patch (x64lang x86_64-musl flavour, not applied here)
+
+This patch records the BusyBox source changes behind
+`web/x64-alpine/build/busybox-sh-uya.wasm` (X4d, 1,821,030 B, sha256
+`3855ea37...`), which is built with the **x86_64-linux-musl** target and then
+lifted to wasm32 by x64lang.  It is *not* used by `build-busybox.sh`; the build
+script skips `x4d-*.patch` on purpose because the wasm32 artifact stays a
+single-process image and relies on `0003-ash-exit-without-longjmp.patch`.
+
+Against pristine BusyBox 1.38.0 it changes:
+
+- `coreutils/ls.c` and `include/applets.h`: `APPLET_NOEXEC(ls, ...)` becomes
+  plain `APPLET(ls, ...)`, so `ls` is a real fork + execve child instead of an
+  in-process noexec applet.  This is what makes the X4d `forkCount=1
+  execCount=1` evidence possible.
+- `shell/ash.c`: the `uya-agent` builtin (`C6OS_NR_MODULE_RUN` syscall), the
+  `evalstring()` `EV_EXIT` normal return and the `pwd` direct `full_write1_str`
+  output used by the X4d lift, and `exitcmd()` calling the libc `_exit(...)`
+  (`exit_group`) directly instead of `raise_exception(EXEXIT)`, because the
+  x64lang lift cannot unwind ash's `longjmp()` exception path (the saved target
+  is observed as a bad guest address).
+
+Apply it only to the x86_64-musl BusyBox tree used for the x64lang lift:
+
+```sh
+patch -p1 < tools/wasm-linux/busybox-patches/x4d-ash-fork.patch
+```
 
