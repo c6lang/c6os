@@ -1,0 +1,104 @@
+# x86_64 Alpine on c6os via x64lang
+
+Status: active design, 2026-12-03. Supersedes the wasm32 BusyBox-on-c6os MVP
+(`docs/c6os-wasm-alpine-tty.md`); the wasm32 evidence is kept as a regression
+path, not the final architecture.
+
+## Decision
+
+Use **x86_64 Alpine userland** and the **x64lang** x86-64 static DBT, with the
+**c6os canonical Linux ABI** as the kernel. Node and browser share the same c6os
+wasm core and adapter. The browser uses xterm.js as the c6os TTY. Inside the
+Alpine shell, run the real static x86_64 `uya-agent` TUI.
+
+## Correction on the MMU
+
+x64lang currently has **no page table / MMU**. It maps four software windows
+(image, stack, heap, mmap) into wasm linear memory; `mprotect` is a validated
+no-op (`wasm/x64_runtime.c` says so explicitly). `fork`/`exec` are outside its
+M1–M3 scope. Multi-process must therefore be added as a real process layer, not
+inherited from an MMU:
+
+- per-process x64lang context (memory windows + CPU state),
+- memory snapshot and copy-on-write policy over those windows,
+- per-process fd/signal/termios tables (c6os fd state is global today),
+- fork/exec/wait4/clone with an address-space copy strategy,
+- scheduler cooperation with c6os tasks.
+
+This is a new milestone; do not claim it exists.
+
+## Milestones
+
+### X1. x86_64 Alpine BusyBox through x64lang/c6os (single process)
+
+- Source: official Alpine `alpine-minirootfs-3.22.8-x86_64` (already cached as
+  `build/alpine-rootfs/alpine-minirootfs-3.22.8-x86_64.tar.gz`), plus a static
+  BusyBox 1.38.0 for x86_64 (build from the existing BusyBox source with
+  `-static`, or an official static package).
+- Lift the static BusyBox ELF with x64lang; link the canonical one-import wasm
+  variant; run it on the current c6os kernel.
+- Acceptance: `busybox sh -c 'echo hi; ls /'` prints `hi` and a real Alpine root
+  listing, with output through c6os, no linux-host guest. Node first.
+- Dynamic Alpine `/bin/busybox` is PIE with `DT_RELR`, which current x64lang
+  rejects; do not pretend it lifted. The static build or a relinked
+  `-z nopack-relative-relocs` build is required.
+
+### X2. Real process layer in x64lang
+
+- Start with a static hello/reparent POC: a parent forks, child writes/exit,
+  parent waits and gets the status. Then exec.
+- Then per-process fd tables and a shell that can run two applets concurrently.
+- Acceptance: a Node test with parent/child pids, exit statuses, no host JS
+  `spawn` or second independent shell; memory windows copied/COW-accounted.
+- Only after this can we claim multi-process Alpine. If the POC is impossible
+  without a rewrite, report the exact blocker before touching the Page.
+
+### X2b. Real `mprotect` / software page protection
+
+`mprotect` is currently a validated no-op; there is no hardware page table to
+program. The real implementation is a **software page-permission table**:
+
+- `mmap`/`munmap`/`mprotect` maintain per-page PROT_NONE/READ/WRITE/EXEC state
+  over the four software windows.
+- Guest load/store/call sites that reach protected pages must trap with a
+  deterministic fault (or `-EFAULT` where the ABI only permits errno); no silent
+  success.
+- Because wasm linear memory has no page-fault mechanism, the check lives in
+  the lifted access path (or a helper called by it). This costs performance;
+  the memory benchmark must report the checked variant too.
+- Acceptance: PROT_NONE read/write traps; read-only write traps; adding write
+  permission makes the same access succeed; `mprotect` returns `-ENOMEM` for
+  unmapped ranges; benchmark reports the overhead.
+
+### X3. Browser: same c6os/x64lang core + xterm.js TTY
+
+- Worker hosts c6os and the x64lang Alpine guest; SAB input/output ring;
+  xterm.js raw input.
+- VFS from the Alpine minirootfs (read-only files; writable tmpfs).
+- Acceptance: headless Chromium prompt, `echo hi`, `ls /`, `uya-agent` later;
+  COOP/COEP headers or the existing COI service worker.
+
+### X4. `uya-agent` in the Alpine shell
+
+- Static x86_64 `uya-agent` binary is available at `/home/winger/.local/bin/uya-agent`
+  and is already liftable by x64lang. Install it in the Alpine VFS.
+- The shell must `exec`/launch it through the real process layer (X2), with the
+  same c6os TTY and the existing agent TUI/settings. No iframe, no fake applet.
+
+### X5. Public Pages
+
+- Build static site; deploy `gh-pages`. Public URL
+  `https://c6lang.github.io/c6os/` (custom domain requires DNS/CNAME control).
+- No API key in repo/build; the TUI keeps using the local settings panel.
+
+## Risks
+
+- x64lang static DBT supports static ET_EXEC/ET_DYN + a closed DSO set but not
+  arbitrary dynamic loaders; Alpine dynamic binaries may not lift directly.
+- The current x64lang image/stack/heap/mmap windows are fixed-size; copy-on-write
+  over the whole windows is memory-heavy. Measure before promising a full shell.
+- c6os canonical ABI covers file/process-state/network subsets, not fork/exec.
+- c6os fd/termios tables are global; process isolation needs kernel changes.
+- Browser memory: c6os 2 MiB + Alpine guest + agent 7.7 MB static + x64lang
+  runtime; test the actual footprint.
+- Do not use the wasm32 host-fork adapter as evidence for x64lang multiprocess.
