@@ -553,6 +553,14 @@ function ensureAgentWasm() {
       cmem().set(cwd, p);
       return cwd.length - 1;
     },
+    /* M3 canonical-path imports: this harness drives the legacy uya_wasm_syscall
+     * path, where mkdir/access are handled in agentSyscall; the canonical
+     * linux_syscall entry is not used here. Keep deterministic stubs so the
+     * kernel links if a module still references them. */
+    c6_wasm_fs_mkdir: () => -38,
+    c6_wasm_fs_stat: () => -38,
+    c6_wasm_fs_access: () => -38,
+    c6_wasm_fs_getdents64: () => -38,
 
     // ---- dynamic module lifecycle (c6os holds only a u32 host id) ----
     c6_wasm_module_load: (namePtr, nameLen, bytesPtr, bytesLen) => {

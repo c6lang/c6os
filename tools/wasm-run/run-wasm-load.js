@@ -85,6 +85,10 @@ const imports = {
     c6_wasm_fs_lseek: () => -38n,
     c6_wasm_fs_getcwd: () => -38,
     c6_wasm_fs_readlinkat: () => -38,
+    c6_wasm_fs_mkdir: () => -38,
+    c6_wasm_fs_stat: () => -38,
+    c6_wasm_fs_access: () => -38,
+    c6_wasm_fs_getdents64: () => -38,
 
     // 动态装载：宿主 instantiate，c6 侧只拿到 u32 id。
     c6_wasm_module_load: (namePtr, nameLen, bytesPtr, bytesLen) => {

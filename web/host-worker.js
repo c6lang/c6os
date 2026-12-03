@@ -906,6 +906,92 @@ function fsReadlinkat(dirfd, pathPtr, pathLen, bufPtr, bufsiz) {
   return E.ENOSYS;
 }
 
+/* M3 path metadata over the in-page VFS.  These channels receive kernel
+ * linear-memory offsets from the canonical linux_syscall entry. */
+function fsResolve(dirfd, pathPtr, pathLen) {
+  const raw = cstrFromMemory(kernelMem(), pathPtr, Math.max(0, pathLen) + 1);
+  let base = fsStats.cwd || '/';
+  if (dirfd !== -100) {
+    const dirRec = openFiles.get(dirfd);
+    if (!dirRec || !dirRec.path) return { err: E.EBADF };
+    base = dirRec.dir ? dirRec.path : dirname(dirRec.path);
+  }
+  return { path: normPath(base, raw), raw };
+}
+
+function fsMkdir(dirfd, pathPtr, pathLen, mode) {
+  const r = fsResolve(dirfd, pathPtr, pathLen);
+  if (r.err !== undefined) return r.err;
+  if (vfsStat(r.path)) return E.EEXIST;
+  if (!vfsStat(dirname(r.path))) return E.ENOENT;
+  vfs.set(r.path, {
+    dir: true,
+    data: new Uint8Array(0),
+    mode: S_IFDIR | ((mode >>> 0) & 0o7777),
+    mtime: Math.floor(Date.now() / 1000),
+  });
+  return 0;
+}
+
+function fsStat(dirfd, pathPtr, pathLen, flags, ptr) {
+  const r = fsResolve(dirfd, pathPtr, pathLen);
+  if (r.err !== undefined) return r.err;
+  const ent = vfsStat(r.path);
+  if (!ent) return E.ENOENT;
+  return fillStat(ptr, ent) ? 0 : E.EFAULT;
+}
+
+function fsAccess(dirfd, pathPtr, pathLen, mode, flags) {
+  if ((mode >>> 0) & ~7) return E.EINVAL;
+  const r = fsResolve(dirfd, pathPtr, pathLen);
+  if (r.err !== undefined) return r.err;
+  // The browser VFS has no uid/gid ownership: existence is the access answer,
+  // matching a world-readable tree.
+  return vfsStat(r.path) ? 0 : E.ENOENT;
+}
+
+function fsGetdents64(fd, bufPtr, count) {
+  const rec = openFiles.get(fd);
+  if (!rec) return E.EBADF;
+  if (!rec.dir) return E.ENOTDIR;
+  const cap = count >>> 0;
+  if (!cap) return 0;
+  if (kernelMem().length - (bufPtr >>> 0) < cap) return E.EFAULT;
+  if (!rec.dirents) {
+    rec.dirents = [{ name: '.', type: 4 }, { name: '..', type: 4 }];
+    const prefix = rec.path === '/' ? '/' : rec.path + '/';
+    for (const key of Array.from(vfs.keys()).sort()) {
+      if (!key.startsWith(prefix) || key === rec.path) continue;
+      const rest = key.slice(prefix.length);
+      if (!rest || rest.includes('/')) continue;
+      const ent = vfs.get(key);
+      rec.dirents.push({
+        name: rest,
+        type: ent && ent.dir ? 4 : (ent && typeof ent.symlink === 'string' ? 10 : 8),
+      });
+    }
+    rec.direntIndex = 0;
+  }
+  let written = 0;
+  const view = kernelView();
+  while (rec.direntIndex < rec.dirents.length) {
+    const ent = rec.dirents[rec.direntIndex];
+    const name = enc.encode(ent.name);
+    const reclen = (19 + name.length + 1 + 7) & ~7;
+    if (written + reclen > cap) break;
+    const p = (bufPtr >>> 0) + written;
+    view.setBigUint64(p, BigInt(rec.direntIndex + 1), true);   // d_ino
+    view.setBigInt64(p + 8, BigInt(rec.direntIndex + 1), true); // d_off
+    view.setUint16(p + 16, reclen, true);
+    view.setUint8(p + 18, ent.type & 0xff);
+    kcopyIn(p + 19, name);
+    kernelMem()[p + 19 + name.length] = 0;
+    written += reclen;
+    rec.direntIndex += 1;
+  }
+  return written;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Agent (guest) argv / envp / helpers                                       */
 /* ------------------------------------------------------------------------- */
@@ -1800,6 +1886,10 @@ function makeKernelImports() {
     c6_wasm_fs_lseek: (...a) => (isRealMode() ? fsLseek(...a) : -38n),
     c6_wasm_fs_getcwd: (...a) => (isRealMode() ? fsGetcwd(...a) : -38),
     c6_wasm_fs_readlinkat: (...a) => (isRealMode() ? fsReadlinkat(...a) : -38),
+    c6_wasm_fs_mkdir: (...a) => (isRealMode() ? fsMkdir(...a) : -38),
+    c6_wasm_fs_stat: (...a) => (isRealMode() ? fsStat(...a) : -38),
+    c6_wasm_fs_access: (...a) => (isRealMode() ? fsAccess(...a) : -38),
+    c6_wasm_fs_getdents64: (...a) => (isRealMode() ? fsGetdents64(...a) : -38),
 
     c6_wasm_module_load: (namePtr, nameLen, bytesPtr, bytesLen) => {
       let name = '';

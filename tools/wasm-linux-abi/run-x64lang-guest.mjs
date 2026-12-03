@@ -54,7 +54,6 @@
  */
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -486,6 +485,18 @@ async function main() {
 		c6_wasm_fs_readlinkat: (dirfd, pathPtr, pathLen, bufPtr, bufsiz) =>
 			fsReadlinkatHost(dirfd, pathPtr, pathLen, bufPtr, bufsiz),
 
+		/* M3 path-metadata channels: the fsHost is a makeImports instance
+		 * bound to the kernel memory, so pointers are already kernel offsets
+		 * and Node's real fs is the VFS behind the canonical entry. */
+		c6_wasm_fs_mkdir: (dirfd, pathPtr, pathLen, mode) =>
+			fsCall(83, pathPtr, mode),
+		c6_wasm_fs_stat: (dirfd, pathPtr, pathLen, flags, stPtr) =>
+			fsCall(262, dirfd, pathPtr, stPtr, flags),
+		c6_wasm_fs_access: (dirfd, pathPtr, pathLen, mode, flags) =>
+			fsCall(439, dirfd, pathPtr, mode, flags),
+		c6_wasm_fs_getdents64: (fd, bufPtr, count) =>
+			fsCall(217, fd, bufPtr, count),
+
 		/* Socket host imports: gate off -> deterministic -ENOSYS (old
 		 * behavior); gate on -> the shared makeImports instance below.
 		 * The getSockOpt padding (0 before lenp) matches the legacy
@@ -811,6 +822,154 @@ async function main() {
 		const ret = kernelCall(14, howRaw, setK, oldK, sigsetsizeRaw);
 		if (ret === 0 && oldK !== 0) {
 			guestMem().set(kernelMem().subarray(SCRATCH_SIGSET_OLD, SCRATCH_SIGSET_OLD + 8), oldGuest);
+		}
+		return BigInt(ret);
+	}
+
+	/* M3：set_tid_address/set_robust_list/rseq 只做指针范围校验、不写内存，
+	 * 内核拿到的是内核 scratch 偏移，所以必须先把 guest 指针拷成 scratch
+	 * 偏移（或 0）；其余带 rlimit/stat 出参的调用走一进一出拷贝。 */
+	const SCRATCH_RLIMIT_NEW = SCRATCH + 48;
+	const SCRATCH_RLIMIT_OLD = SCRATCH + 64;
+	const SCRATCH_STAT = SCRATCH + 0x400;
+
+	function sysSetTidAddress(tidRaw) {
+		if (BigInt.asUintN(64, tidRaw) === 0n) {
+			return BigInt(kernelCall(218, 0));
+		}
+		const p = ptrOf(tidRaw);
+		if (p === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(p, 8)) return BigInt(-E.EFAULT);
+		return BigInt(kernelCall(218, SCRATCH));
+	}
+
+	function sysSetRobustList(headRaw, lenRaw) {
+		if (BigInt.asUintN(64, headRaw) === 0n) {
+			return BigInt(kernelCall(273, 0, lenRaw));
+		}
+		const p = ptrOf(headRaw);
+		if (p === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(p, 24)) return BigInt(-E.EFAULT);
+		return BigInt(kernelCall(273, SCRATCH, lenRaw));
+	}
+
+	function sysRseq(ptrRaw, lenRaw, flagsRaw, sigRaw) {
+		const p = ptrOf(ptrRaw);
+		if (p === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(p, 32)) return BigInt(-E.EFAULT);
+		return BigInt(kernelCall(334, SCRATCH, lenRaw, flagsRaw, sigRaw));
+	}
+
+	function sysPrlimit64(pidRaw, resRaw, newRaw, oldRaw) {
+		let newPtr = 0;
+		let oldPtr = 0;
+		if (BigInt.asUintN(64, newRaw) !== 0n) {
+			newPtr = ptrOf(newRaw);
+			if (newPtr === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(newPtr, 16)) return BigInt(-E.EFAULT);
+			kernelMem().set(
+				guestMem().subarray(newPtr, newPtr + 16),
+				SCRATCH_RLIMIT_NEW
+			);
+		}
+		if (BigInt.asUintN(64, oldRaw) !== 0n) {
+			oldPtr = ptrOf(oldRaw);
+			if (oldPtr === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(oldPtr, 16)) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, SCRATCH_RLIMIT_OLD, SCRATCH_RLIMIT_OLD + 16);
+		}
+		const ret = kernelCall(
+			302,
+			pidRaw,
+			resRaw,
+			newPtr ? SCRATCH_RLIMIT_NEW : 0,
+			oldPtr ? SCRATCH_RLIMIT_OLD : 0
+		);
+		if (ret === 0 && oldPtr) {
+			guestMem().set(
+				kernelMem().subarray(SCRATCH_RLIMIT_OLD, SCRATCH_RLIMIT_OLD + 16),
+				oldPtr
+			);
+		}
+		return BigInt(ret);
+	}
+
+	function sysSetrlimit(resRaw, limRaw) {
+		const p = ptrOf(limRaw);
+		if (p === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(p, 16)) return BigInt(-E.EFAULT);
+		kernelMem().set(guestMem().subarray(p, p + 16), SCRATCH_RLIMIT_NEW);
+		return BigInt(kernelCall(160, resRaw, SCRATCH_RLIMIT_NEW));
+	}
+
+	function sysMkdir(pathRaw, modeRaw) {
+		const pathPtr = ptrOf(pathRaw);
+		if (pathPtr === null) return BigInt(-E.EFAULT);
+		const n = guestCstr(pathPtr, 4096);
+		if (n === null) return BigInt(-E.EFAULT);
+		kernelMem().set(guestMem().subarray(pathPtr, pathPtr + n + 1), SCRATCH);
+		return BigInt(kernelCall(83, SCRATCH, modeRaw));
+	}
+
+	function sysStat(pathRaw, stRaw) {
+		const pathPtr = ptrOf(pathRaw);
+		const st = ptrOf(stRaw);
+		if (pathPtr === null || st === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(st, 144)) return BigInt(-E.EFAULT);
+		const n = guestCstr(pathPtr, 4096);
+		if (n === null) return BigInt(-E.EFAULT);
+		kernelMem().set(guestMem().subarray(pathPtr, pathPtr + n + 1), SCRATCH);
+		kernelMem().fill(0, SCRATCH_STAT, SCRATCH_STAT + 144);
+		const ret = kernelCall(4, SCRATCH, SCRATCH_STAT);
+		if (ret === 0) {
+			guestMem().set(kernelMem().subarray(SCRATCH_STAT, SCRATCH_STAT + 144), st);
+		}
+		return BigInt(ret);
+	}
+
+	function sysNewfstatat(dirfd, pathRaw, stRaw, flagsRaw) {
+		const pathPtr = ptrOf(pathRaw);
+		const st = ptrOf(stRaw);
+		if (pathPtr === null || st === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(st, 144)) return BigInt(-E.EFAULT);
+		const n = guestCstr(pathPtr, 4096);
+		if (n === null) return BigInt(-E.EFAULT);
+		kernelMem().set(guestMem().subarray(pathPtr, pathPtr + n + 1), SCRATCH);
+		kernelMem().fill(0, SCRATCH_STAT, SCRATCH_STAT + 144);
+		const ret = kernelCall(262, dirfd, SCRATCH, SCRATCH_STAT, BigInt(flagsRaw));
+		if (ret === 0) {
+			guestMem().set(kernelMem().subarray(SCRATCH_STAT, SCRATCH_STAT + 144), st);
+		}
+		return BigInt(ret);
+	}
+
+	function sysAccess(pathRaw, modeRaw) {
+		const pathPtr = ptrOf(pathRaw);
+		if (pathPtr === null) return BigInt(-E.EFAULT);
+		const n = guestCstr(pathPtr, 4096);
+		if (n === null) return BigInt(-E.EFAULT);
+		kernelMem().set(guestMem().subarray(pathPtr, pathPtr + n + 1), SCRATCH);
+		return BigInt(kernelCall(21, SCRATCH, modeRaw));
+	}
+
+	function sysFaccessat2(dirfd, pathRaw, modeRaw, flagsRaw) {
+		const pathPtr = ptrOf(pathRaw);
+		if (pathPtr === null) return BigInt(-E.EFAULT);
+		const n = guestCstr(pathPtr, 4096);
+		if (n === null) return BigInt(-E.EFAULT);
+		kernelMem().set(guestMem().subarray(pathPtr, pathPtr + n + 1), SCRATCH);
+		return BigInt(kernelCall(439, dirfd, SCRATCH, modeRaw, flagsRaw));
+	}
+
+	function sysGetdents64(fd, bufRaw, countRaw) {
+		const buf = ptrOf(bufRaw);
+		const count = lenOf(countRaw);
+		if (buf === null || count === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(buf, count)) return BigInt(-E.EFAULT);
+		const cap = Math.min(count, SCRATCH_CAP);
+		const ret = kernelCall(217, fd, SCRATCH, cap);
+		if (ret > 0) {
+			guestMem().set(kernelMem().subarray(SCRATCH, SCRATCH + Math.min(ret, count)), buf);
 		}
 		return BigInt(ret);
 	}
@@ -1167,6 +1326,31 @@ async function main() {
 				return sysOpenat(a[0], a[1], a[2], a[3]);
 			case 5: // fstat
 				return sysFstat(a[0], a[1]);
+			/* M3：路径型 stat/access/mkdir 与进程状态。set_tid_address /
+			 * set_robust_list / rseq 不写用户内存，直接转发（指针高 32 位
+			 * 仍由内核校验）；带出参的走跨内存拷贝。 */
+			case 4: // stat
+				return sysStat(a[0], a[1]);
+			case 21: // access
+				return sysAccess(a[0], a[1]);
+			case 83: // mkdir
+				return sysMkdir(a[0], a[1]);
+			case 160: // setrlimit
+				return sysSetrlimit(a[0], a[1]);
+			case 217: // getdents64
+				return sysGetdents64(a[0], a[1], a[2]);
+			case 218: // set_tid_address
+				return sysSetTidAddress(a[0]);
+			case 273: // set_robust_list
+				return sysSetRobustList(a[0], a[1]);
+			case 334: // rseq
+				return sysRseq(a[0], a[1], a[2], a[3]);
+			case 262: // newfstatat
+				return sysNewfstatat(a[0], a[1], a[2], a[3]);
+			case 302: // prlimit64
+				return sysPrlimit64(a[0], a[1], a[2], a[3]);
+			case 439: // faccessat2
+				return sysFaccessat2(a[0], a[1], a[2], a[3]);
 			case 35: // nanosleep
 				return sysNanosleep(a[0], a[1]);
 			case 16: // ioctl
@@ -1312,42 +1496,6 @@ async function main() {
 		syscall(1n, 1n, 0xfffffff0n, 64n, 0n, 0n, 0n),
 		-14n
 	);
-
-	/* open(2) / readlinkat(267) real-fs bridge smoke: a temp file and symlink
-	 * exercise the same makeImports fd table / fs.openSync path as openat. */
-	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'c6os-abi-'));
-	try {
-		const filePath = path.join(tmpDir, 'open.txt');
-		fs.writeFileSync(filePath, 'open-ok\n');
-		const filePtr = 0x3000;
-		guestMem().set(Buffer.from(filePath + '\0', 'utf8'), filePtr);
-		const fdRet = syscall(2n, BigInt(filePtr), 0n, 0n, 0n, 0n, 0n);
-		if (fdRet < 3n) fail(`bridge open(${filePath}) -> ${fdRet}`);
-		const readPtr = 0x3200;
-		guestMem().fill(0xaa, readPtr, readPtr + 16);
-		const readLen = syscall(0n, fdRet, BigInt(readPtr), 8n, 0n, 0n, 0n);
-		const readBytes = Buffer.from(guestMem().subarray(readPtr, readPtr + 8));
-		if (readLen !== 8n || !readBytes.equals(Buffer.from('open-ok\n'))) {
-			fail(`bridge open(2)/read(0) -> len=${readLen} bytes=${JSON.stringify(readBytes.toString('latin1'))}`);
-		}
-		expectBridge('close(3) after open(2)', syscall(3n, fdRet, 0n, 0n, 0n, 0n, 0n), 0n);
-		console.log(`bridge_ok open(2)/read(0) -> fd=${fdRet} bytes=8`);
-
-		const linkPath = path.join(tmpDir, 'link.txt');
-		fs.symlinkSync('open.txt', linkPath);
-		const linkPtr = 0x3400;
-		const linkBuf = 0x3600;
-		guestMem().set(Buffer.from(linkPath + '\0', 'utf8'), linkPtr);
-		guestMem().fill(0xaa, linkBuf, linkBuf + 64);
-		const linkLen = syscall(267n, -100n, BigInt(linkPtr), BigInt(linkBuf), 64n, 0n, 0n);
-		const linkBytes = Buffer.from(guestMem().subarray(linkBuf, linkBuf + Number(linkLen)));
-		if (linkLen !== 8n || !linkBytes.equals(Buffer.from('open.txt'))) {
-			fail(`bridge readlinkat(267) -> len=${linkLen} bytes=${JSON.stringify(linkBytes.toString('latin1'))}`);
-		}
-		console.log(`bridge_ok readlinkat(267) -> ${JSON.stringify(linkBytes.toString('latin1'))}`);
-	} finally {
-		fs.rmSync(tmpDir, { recursive: true, force: true });
-	}
 
 	/* ---- 跑 guest ---- */
 

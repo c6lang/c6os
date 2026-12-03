@@ -223,6 +223,10 @@ export function runC6osHello(options = {}) {
 		c6_wasm_fs_fstat: () => ENOSYS,
 		c6_wasm_fs_getcwd: () => ENOSYS,
 		c6_wasm_fs_readlinkat: () => ENOSYS,
+		c6_wasm_fs_mkdir: () => ENOSYS,
+		c6_wasm_fs_stat: () => ENOSYS,
+		c6_wasm_fs_access: () => ENOSYS,
+		c6_wasm_fs_getdents64: () => ENOSYS,
 
 		c6_wasm_socket_open: () => ENOSYS,
 		c6_wasm_socket_connect: () => ENOSYS,

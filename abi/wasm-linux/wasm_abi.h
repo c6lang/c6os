@@ -18,6 +18,7 @@
 #define LX_SYS_read             0
 #define LX_SYS_write            1
 #define LX_SYS_close            3
+#define LX_SYS_stat             4
 #define LX_SYS_fstat            5
 #define LX_SYS_poll             7
 #define LX_SYS_lseek            8
@@ -25,6 +26,7 @@
 #define LX_SYS_rt_sigaction    13
 #define LX_SYS_rt_sigprocmask 14
 #define LX_SYS_ioctl           16
+#define LX_SYS_access          21
 #define LX_SYS_dup             32
 #define LX_SYS_dup2            33
 #define LX_SYS_nanosleep       35
@@ -39,11 +41,20 @@
 #define LX_SYS_exit            60
 #define LX_SYS_fcntl           72
 #define LX_SYS_getcwd          79
+#define LX_SYS_mkdir           83
 #define LX_SYS_gettimeofday    96
+#define LX_SYS_setrlimit      160
+#define LX_SYS_getdents64     217
+#define LX_SYS_set_tid_address 218
 #define LX_SYS_openat         257
 #define LX_SYS_clock_gettime  228
 #define LX_SYS_gettid         186
+#define LX_SYS_newfstatat     262
+#define LX_SYS_set_robust_list 273
 #define LX_SYS_dup3           292
+#define LX_SYS_prlimit64      302
+#define LX_SYS_rseq           334
+#define LX_SYS_faccessat2     439
 #define LX_SYS_rt_sigreturn    15
 #define LX_SYS_kill            62
 #define LX_SYS_sigaltstack    131
@@ -53,6 +64,7 @@
 #define WASM_LX_SYS_read          LX_SYS_read
 #define WASM_LX_SYS_write         LX_SYS_write
 #define WASM_LX_SYS_close         LX_SYS_close
+#define WASM_LX_SYS_stat          LX_SYS_stat
 #define WASM_LX_SYS_fstat         LX_SYS_fstat
 #define WASM_LX_SYS_poll          LX_SYS_poll
 #define WASM_LX_SYS_lseek         LX_SYS_lseek
@@ -60,6 +72,7 @@
 #define WASM_LX_SYS_rt_sigaction  LX_SYS_rt_sigaction
 #define WASM_LX_SYS_rt_sigprocmask LX_SYS_rt_sigprocmask
 #define WASM_LX_SYS_ioctl         LX_SYS_ioctl
+#define WASM_LX_SYS_access        LX_SYS_access
 #define WASM_LX_SYS_dup           LX_SYS_dup
 #define WASM_LX_SYS_dup2          LX_SYS_dup2
 #define WASM_LX_SYS_dup3          LX_SYS_dup3
@@ -75,10 +88,19 @@
 #define WASM_LX_SYS_exit          LX_SYS_exit
 #define WASM_LX_SYS_fcntl         LX_SYS_fcntl
 #define WASM_LX_SYS_getcwd        LX_SYS_getcwd
+#define WASM_LX_SYS_mkdir         LX_SYS_mkdir
 #define WASM_LX_SYS_gettimeofday  LX_SYS_gettimeofday
+#define WASM_LX_SYS_setrlimit     LX_SYS_setrlimit
+#define WASM_LX_SYS_getdents64    LX_SYS_getdents64
+#define WASM_LX_SYS_set_tid_address LX_SYS_set_tid_address
 #define WASM_LX_SYS_openat        LX_SYS_openat
 #define WASM_LX_SYS_clock_gettime LX_SYS_clock_gettime
 #define WASM_LX_SYS_gettid        LX_SYS_gettid
+#define WASM_LX_SYS_newfstatat    LX_SYS_newfstatat
+#define WASM_LX_SYS_set_robust_list LX_SYS_set_robust_list
+#define WASM_LX_SYS_prlimit64     LX_SYS_prlimit64
+#define WASM_LX_SYS_rseq          LX_SYS_rseq
+#define WASM_LX_SYS_faccessat2    LX_SYS_faccessat2
 
 /* ---- 规范 i64 入口（c6os-linux-abi v0 / M2）---------------------------
  * 实现在 abi/wasm-linux/wasm_linux_abi.c6；宿主把 guest 的
@@ -110,6 +132,16 @@ i64 linux_sig_pending(void);
 #define LX_EINTR    4
 #define LX_ENOPROTOOPT 92
 #define LX_EOPNOTSUPP  95
+#define LX_EPERM    1
+#define LX_ESRCH    3
+#define LX_EEXIST  17
+#define LX_ENOTDIR 20
+#define LX_EISDIR  21
+#define LX_ENOSPC  28
+#define LX_EROFS   30
+#define LX_ENAMETOOLONG 36
+#define LX_ENOTEMPTY 39
+#define LX_ELOOP   40
 #endif
 #define WASM_EBADF      LX_EBADF
 #define WASM_EFAULT     LX_EFAULT
@@ -125,6 +157,16 @@ i64 linux_sig_pending(void);
 #define WASM_EINTR      LX_EINTR
 #define WASM_ENOPROTOOPT LX_ENOPROTOOPT
 #define WASM_EOPNOTSUPP  LX_EOPNOTSUPP
+#define WASM_EPERM      LX_EPERM
+#define WASM_ESRCH      LX_ESRCH
+#define WASM_EEXIST     LX_EEXIST
+#define WASM_ENOTDIR    LX_ENOTDIR
+#define WASM_EISDIR     LX_EISDIR
+#define WASM_ENOSPC     LX_ENOSPC
+#define WASM_EROFS      LX_EROFS
+#define WASM_ENAMETOOLONG LX_ENAMETOOLONG
+#define WASM_ENOTEMPTY  LX_ENOTEMPTY
+#define WASM_ELOOP      LX_ELOOP
 
 /* ---- 信号（规范入口 rt_sigaction(13)/rt_sigprocmask(14)/kill(62)）------ */
 /* SIG_DFL/SIG_IGN 是 handler 的两个特殊值；SA_RESTORER/SA_RESTART 必须
@@ -155,6 +197,14 @@ i64 linux_sig_pending(void);
 #define WASM_IPPROTO_TCP  6
 #define WASM_TCP_NODELAY  1
 #define WASM_AT_FDCWD     (-100)
+#define WASM_AT_SYMLINK_NOFOLLOW 0x100
+#define WASM_AT_EACCESS   0x200
+#define WASM_AT_NO_AUTOMOUNT 0x800
+#define WASM_AT_EMPTY_PATH 0x1000
+#define WASM_R_OK         4u
+#define WASM_W_OK         2u
+#define WASM_X_OK         1u
+#define WASM_F_OK         0u
 #define WASM_O_RDONLY     0
 #define WASM_O_WRONLY     1
 #define WASM_O_RDWR       2
@@ -221,6 +271,40 @@ typedef struct WasmTimeval {
     i64 tv_sec;
     i64 tv_usec;
 } WasmTimeval;
+
+/* Linux x86-64 `struct rlimit`：两个 unsigned long（rlim_t）各 8 字节，
+ * 共 16 字节。prlimit64(302)/setrlimit(160) 共用同一张表。 */
+typedef struct WasmLimit {
+    u64 rlim_cur;
+    u64 rlim_max;
+} WasmLimit;
+
+#define WASM_RLIMIT_CPU        0u
+#define WASM_RLIMIT_FSIZE      1u
+#define WASM_RLIMIT_DATA       2u
+#define WASM_RLIMIT_STACK      3u
+#define WASM_RLIMIT_CORE       4u
+#define WASM_RLIMIT_RSS        5u
+#define WASM_RLIMIT_NPROC      6u
+#define WASM_RLIMIT_NOFILE     7u
+#define WASM_RLIMIT_MEMLOCK    8u
+#define WASM_RLIMIT_AS         9u
+#define WASM_RLIMIT_LOCKS     10u
+#define WASM_RLIMIT_SIGPENDING 11u
+#define WASM_RLIMIT_MSGQUEUE  12u
+#define WASM_RLIMIT_NICE      13u
+#define WASM_RLIMIT_RTPRIO    14u
+#define WASM_RLIMIT_RTTIME    15u
+#define WASM_RLIMIT_NLIMITS   16u
+#define WASM_RLIM_INFINITY    (~0ull)
+
+/* set_tid_address(218) 的 tidptr、set_robust_list(273) 的 head/len 与
+ * rseq(334) 的 struct rseq 大小（x86_64 UAPI）。 */
+#define WASM_ROBUST_LIST_SIZE 24u
+#define WASM_RSEQ_SIZE        32u
+/* Linux 的 sys_rseq 不校验 sig（只把它留给用户态 abort handler），但真实
+ * glibc 启动固定传 RSEQ_SIG；除此之外的"任意签名"不接受。 */
+#define WASM_RSEQ_SIG         0x53053053u
 
 /* struct sockaddr_in: 16 字节，addr 用网络字节序的 u32。 */
 typedef struct WasmSockAddr {

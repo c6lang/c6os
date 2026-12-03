@@ -14,10 +14,12 @@ import { Worker } from 'node:worker_threads';
 import { CMD, ERR, TARGET } from './net-worker.mjs';
 
 export const SYS = Object.freeze({
-  READ: 0, WRITE: 1, CLOSE: 3, FSTAT: 5, POLL: 7, LSEEK: 8,
-  SOCKET: 41, CONNECT: 42, SEND: 44, RECV: 45, SENDTO: 46, RECVFROM: 47,
-  SETSOCKOPT: 54, GETSOCKOPT: 55, GETTIMEOFDAY: 96, CLOCK_GETTIME: 228, OPENAT: 257,
-  NANOSLEEP: 35, GETTID: 186,
+  READ: 0, WRITE: 1, CLOSE: 3, STAT: 4, FSTAT: 5, POLL: 7, LSEEK: 8,
+  ACCESS: 21, SOCKET: 41, CONNECT: 42, SEND: 44, RECV: 45, SENDTO: 46, RECVFROM: 47,
+  SETSOCKOPT: 54, GETSOCKOPT: 55, MKDIR: 83, GETTIMEOFDAY: 96,
+  SETRLIMIT: 160, GETDENTS64: 217, SET_TID_ADDRESS: 218, CLOCK_GETTIME: 228,
+  NEWFSTATAT: 262, SET_ROBUST_LIST: 273, PRLIMIT64: 302, RSEQ: 334,
+  FACCESSAT2: 439, OPENAT: 257, NANOSLEEP: 35, GETTID: 186,
   // wasm-host extensions (well above the Linux number range)
   SETTLS: 0x5554, DNS: 0x5555,
 });
@@ -216,6 +218,84 @@ export function makeImports(options = {}) {
     return result;
   };
 
+  /* Linux x86-64 struct stat (144 bytes). Node Stats already carries the file
+   * type bits in .mode, so st_mode can be copied verbatim. */
+  function fillStatFromNode(p, st) {
+    const mem = memoryBuffer();
+    if (!p || p + 144 > mem.byteLength) return false;
+    new Uint8Array(mem).fill(0, p, p + 144);
+    const v = view();
+    v.setBigUint64(p, BigInt(st.dev || 0), true);
+    v.setBigUint64(p + 8, BigInt(st.ino || 0), true);
+    v.setBigUint64(p + 16, BigInt(st.nlink || 1), true);
+    v.setUint32(p + 24, st.mode >>> 0, true);
+    v.setUint32(p + 28, st.uid >>> 0, true);
+    v.setUint32(p + 32, st.gid >>> 0, true);
+    v.setBigUint64(p + 40, BigInt(st.rdev || 0), true);
+    v.setBigInt64(p + 48, BigInt(st.size || 0), true);
+    v.setBigInt64(p + 56, BigInt(st.blksize || 4096), true);
+    v.setBigInt64(p + 64, BigInt(st.blocks || 0), true);
+    const setTimes = (off, ms) => {
+      let n = Number.isFinite(ms) ? ms : 0;
+      const sec = Math.floor(n / 1000);
+      const nsec = Math.round((n - sec * 1000) * 1e6);
+      v.setBigInt64(p + off, BigInt(sec), true);
+      v.setBigInt64(p + off + 8, BigInt(nsec), true);
+    };
+    setTimes(72, st.atimeMs);
+    setTimes(88, st.mtimeMs);
+    setTimes(104, st.ctimeMs);
+    return true;
+  }
+
+  /* dirfd + path -> a path Node's fs can open. AT_FDCWD keeps the process cwd;
+   * other dirfds are real host fds, so /proc/self/fd/<fd>/<rel> resolves them. */
+  function nodePath(dirfd, pathPtr) {
+    const raw = str(pathPtr);
+    if (dirfd !== -100 && !raw.startsWith('/')) {
+      return `/proc/self/fd/${dirfd}/${raw}`;
+    }
+    return raw;
+  }
+
+  /* linux_dirent64 records for one getdents64 read. Node has no readdir(fd), but
+   * /proc/self/fd/<fd> is a symlink to the open directory, so readdirSync sees
+   * the real entries; "." and ".." are added explicitly like Linux does. */
+  function buildDirents(fd) {
+    const base = `/proc/self/fd/${fd}`;
+    const dirStat = fs.fstatSync(fd);
+    const entries = [
+      { name: '.', type: 4, ino: dirStat.ino },
+      { name: '..', type: 4, ino: dirStat.ino },
+    ];
+    for (const ent of fs.readdirSync(base, { withFileTypes: true })) {
+      let type = 0;
+      if (ent.isDirectory()) type = 4;
+      else if (ent.isSymbolicLink()) type = 10;
+      else if (ent.isFile()) type = 8;
+      else if (ent.isFIFO()) type = 1;
+      else if (ent.isSocket()) type = 12;
+      else if (ent.isCharacterDevice()) type = 2;
+      else if (ent.isBlockDevice()) type = 6;
+      let ino = 0n;
+      try { ino = BigInt(fs.lstatSync(`${base}/${ent.name}`).ino || 0); } catch { /* keep 0 */ }
+      entries.push({ name: ent.name, type, ino });
+    }
+    return entries;
+  }
+
+  function formatDirent64(ent, offset, pos) {
+    const name = Buffer.from(ent.name, 'utf8');
+    const reclen = (19 + name.length + 1 + 7) & ~7;
+    const out = Buffer.alloc(reclen);
+    out.writeBigUInt64LE(BigInt(ent.ino || 0), 0);
+    out.writeBigInt64LE(BigInt(offset), 8);
+    out.writeUInt16LE(reclen, 16);
+    out.writeUInt8(ent.type & 0xff, 18);
+    name.copy(out, 19);
+    return out;
+  }
+
   function defaultSyscall(nr, a) {
     switch (nr) {
       case SYS.GETTID:
@@ -260,6 +340,81 @@ export function makeImports(options = {}) {
             nonblocking: Boolean(flags & 0x800), path });
           return fd;
         } catch (err) { return fsErr(err); }
+      }
+      case SYS.STAT:
+      case SYS.NEWFSTATAT: {
+        // stat(path, st) or newfstatat(dirfd, path, st, flags)
+        const isAt = nr === SYS.NEWFSTATAT;
+        const dirfd = isAt ? n(a[0]) : -100;
+        const pathArg = isAt ? a[1] : a[0];
+        const stArg = isAt ? a[2] : a[1];
+        const flags = isAt ? n(a[3]) : 0;
+        const p = ptr(stArg);
+        if (!p || p + 144 > memoryBuffer().byteLength) return E.EFAULT;
+        const raw = str(pathArg);
+        try {
+          let st = null;
+          if (raw === '') {
+            if (!(flags & 0x1000)) return E.ENOENT; // AT_EMPTY_PATH
+            const e = fds.get(dirfd);
+            if (!e) return E.EBADF;
+            st = fs.fstatSync(e.handle);
+          } else {
+            const full = nodePath(dirfd, pathArg);
+            st = (flags & 0x100) ? fs.lstatSync(full) : fs.statSync(full);
+          }
+          return fillStatFromNode(p, st) ? 0 : E.EFAULT;
+        } catch (err) { return fsErr(err); }
+      }
+      case SYS.ACCESS:
+      case SYS.FACCESSAT2: {
+        const isAt = nr === SYS.FACCESSAT2;
+        const dirfd = isAt ? n(a[0]) : -100;
+        const pathArg = isAt ? a[1] : a[0];
+        const mode = n(isAt ? a[2] : a[1]) & 7;
+        const flags = isAt ? n(a[3]) : 0;
+        if (flags & ~(0x100 | 0x200 | 0x1000)) return E.EINVAL;
+        const raw = str(pathArg);
+        try {
+          if (raw === '') {
+            if (!(flags & 0x1000)) return E.ENOENT; // AT_EMPTY_PATH
+            const e = fds.get(dirfd);
+            if (!e) return E.EBADF;
+            fs.accessSync(`/proc/self/fd/${e.fd}`, mode);
+          } else {
+            fs.accessSync(nodePath(dirfd, pathArg), mode);
+          }
+          return 0;
+        } catch (err) { return fsErr(err); }
+      }
+      case SYS.MKDIR: {
+        try {
+          fs.mkdirSync(str(a[0]), n(a[1]) & 0o7777);
+          return 0;
+        } catch (err) { return fsErr(err); }
+      }
+      case SYS.GETDENTS64: {
+        const fd = n(a[0]);
+        const e = fds.get(fd);
+        if (!e) return E.EBADF;
+        const p = ptr(a[1]);
+        const count = u32(a[2]);
+        const mem = memoryBuffer();
+        if (count !== 0 && (!p || p + count > mem.byteLength)) return E.EFAULT;
+        if (count === 0) return 0;
+        if (!e.dirents) {
+          try { e.dirents = buildDirents(fd); } catch (err) { return fsErr(err); }
+          e.direntPos = 0;
+        }
+        let written = 0;
+        while (e.direntPos < e.dirents.length) {
+          const rec = formatDirent64(e.dirents[e.direntPos], e.direntPos + 1, e.direntPos);
+          if (written + rec.length > count) break;
+          Buffer.from(mem, p + written, rec.length).set(rec);
+          written += rec.length;
+          e.direntPos += 1;
+        }
+        return written;
       }
       case SYS.CLOSE: {
         const fd = n(a[0]);

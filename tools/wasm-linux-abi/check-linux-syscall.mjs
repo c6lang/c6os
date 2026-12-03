@@ -74,6 +74,10 @@ const E = Object.freeze({
 	ERANGE: 34,
 	ENOENT: 2,
 	ENOPROTOOPT: 92,
+	ESRCH: 3,
+	EEXIST: 17,
+	EACCES: 13,
+	ENOTDIR: 20,
 });
 
 /* x86_64 numbers that must be rejected even though the *legacy* dispatcher
@@ -113,6 +117,11 @@ const state = {
 	getcwdCalls: 0,
 	fsOpenCalls: [], // fake c6_wasm_fs_open invocations, in order
 	readlinkCalls: [], // fake c6_wasm_fs_readlinkat invocations, in order
+	mkdirCalls: [], // fake c6_wasm_fs_mkdir invocations, in order
+	statCalls: [], // fake c6_wasm_fs_stat invocations, in order
+	fstatCalls: [], // fake c6_wasm_fs_fstat invocations, in order
+	accessCalls: [], // fake c6_wasm_fs_access invocations, in order
+	getdentsCalls: [], // fake c6_wasm_fs_getdents64 invocations, in order
 	setsockoptCalls: [], // fake c6_wasm_setsockopt invocations, in order
 	socketCalls: [], // fake c6_wasm_socket_* invocations, in order
 	socketRecvPayload: Buffer.from('pong!', 'latin1'),
@@ -136,6 +145,27 @@ function kernelMem() {
 function kernelRangeOk(ptr, len) {
 	const mem = kernelMem();
 	return ptr <= mem.length && len <= mem.length - ptr;
+}
+
+/* Deterministic 144-byte x64 struct stat for the fake host VFS. */
+function fillFakeStat(ptr, mode, size, ino) {
+	const mem = kernelMem();
+	const dv = new DataView(mem.buffer);
+	const p = ptr >>> 0;
+	mem.fill(0, p, p + 144);
+	dv.setBigUint64(p, 1n, true); // st_dev
+	dv.setBigUint64(p + 8, ino, true); // st_ino
+	dv.setBigUint64(p + 16, 1n, true); // st_nlink
+	dv.setUint32(p + 24, mode >>> 0, true); // st_mode
+	dv.setUint32(p + 28, 1000, true); // st_uid
+	dv.setUint32(p + 32, 1000, true); // st_gid
+	dv.setBigInt64(p + 48, BigInt(size), true); // st_size
+	dv.setBigInt64(p + 56, 4096n, true); // st_blksize
+	dv.setBigInt64(p + 64, (BigInt(size) + 511n) / 512n, true); // st_blocks
+	for (const off of [72, 88, 104]) {
+		dv.setBigInt64(p + off, 1700000000n, true);
+		dv.setBigInt64(p + off + 8, 0n, true);
+	}
 }
 
 const c6env = {
@@ -229,7 +259,17 @@ const c6env = {
 	c6_wasm_fs_read: () => -E.ENOSYS,
 	c6_wasm_fs_write: () => -E.ENOSYS,
 	c6_wasm_fs_close: () => -E.ENOSYS,
-	c6_wasm_fs_fstat: () => -E.ENOSYS,
+	/* fstat(5) host fake: the canonical entry calls this for tty fds itself
+	 * (fill_chr_stat) but newfstatat(fd, "", AT_EMPTY_PATH) reaches here.
+	 * Fill all 144 bytes so a partial write is detectable. */
+	c6_wasm_fs_fstat: (fd, stPtr) => {
+		const p = stPtr >>> 0;
+		state.fstatCalls.push({ fd: fd | 0, st: p });
+		if (fd !== 9) return -E.EBADF;
+		if (!kernelRangeOk(p, 144)) return -E.EFAULT;
+		fillFakeStat(p, 0x81a4, 4096n, 11n);
+		return 0;
+	},
 	c6_wasm_fs_lseek: () => BigInt(-E.ENOSYS), // i64 return must be BigInt
 	c6_wasm_fs_readlinkat: (dirfd, path, pathlen, buf, bufsiz) => {
 		const p = path >>> 0;
@@ -251,6 +291,62 @@ const c6env = {
 		const count = Math.min(bytes.length, size);
 		if (count > 0) kernelMem().set(bytes.subarray(0, count), b);
 		return count;
+	},
+
+	/* M3 path-metadata host fakes: deterministic VFS answers. Each one records
+	 * exactly what the canonical handler passed after its own validation. */
+	c6_wasm_fs_mkdir: (dirfd, path, pathlen, mode) => {
+		const p = path >>> 0;
+		const n = pathlen >>> 0;
+		if (!kernelRangeOk(p, n + 1)) return -E.EFAULT;
+		const name = Buffer.from(kernelMem().subarray(p, p + n)).toString('latin1');
+		state.mkdirCalls.push({ dirfd: dirfd | 0, path: name, mode: mode >>> 0 });
+		return name === '/tmp/c6os-exists' ? -E.EEXIST : 0;
+	},
+	c6_wasm_fs_stat: (dirfd, path, pathlen, flags, stPtr) => {
+		const p = path >>> 0;
+		const n = pathlen >>> 0;
+		const sp = stPtr >>> 0;
+		if (!kernelRangeOk(p, n + 1)) return -E.EFAULT;
+		if (!kernelRangeOk(sp, 144)) return -E.EFAULT;
+		const name = Buffer.from(kernelMem().subarray(p, p + n)).toString('latin1');
+		state.statCalls.push({ dirfd: dirfd | 0, path: name, flags: flags | 0, st: sp });
+		if (name === '/tmp/c6os-missing') return -E.ENOENT;
+		if (name === '/tmp/c6os-notdir') return -E.ENOTDIR;
+		fillFakeStat(sp, 0x81a4, 1234n, 7n);
+		return 0;
+	},
+	c6_wasm_fs_access: (dirfd, path, pathlen, mode, flags) => {
+		const p = path >>> 0;
+		const n = pathlen >>> 0;
+		if (!kernelRangeOk(p, n + 1)) return -E.EFAULT;
+		const name = Buffer.from(kernelMem().subarray(p, p + n)).toString('latin1');
+		state.accessCalls.push({
+			dirfd: dirfd | 0,
+			path: name,
+			mode: mode >>> 0,
+			flags: flags | 0,
+		});
+		if (name === '/tmp/c6os-missing') return -E.ENOENT;
+		if (name === '/tmp/c6os-noperm') return -E.EACCES;
+		return 0;
+	},
+	c6_wasm_fs_getdents64: (fd, buf, count) => {
+		const p = buf >>> 0;
+		const n = count >>> 0;
+		state.getdentsCalls.push({ fd: fd | 0, buf: p, count: n });
+		if (fd !== 9) return -E.EBADF;
+		if (!kernelRangeOk(p, n)) return -E.EFAULT;
+		const name = Buffer.from('file.txt\0', 'latin1');
+		const reclen = (19 + name.length + 7) & ~7; // name.length includes NUL
+		if (n < reclen) return -E.EINVAL;
+		const dv = new DataView(kernelMem().buffer);
+		dv.setBigUint64(p, 42n, true); // d_ino
+		dv.setBigInt64(p + 8, 1n, true); // d_off
+		dv.setUint16(p + 16, reclen, true); // d_reclen
+		dv.setUint8(p + 18, 8); // DT_REG
+		kernelMem().set(name, p + 19);
+		return reclen;
 	},
 
 	/* Socket host imports: deterministic fake transport. Every call is
@@ -379,6 +475,16 @@ function expectBytes(label, actual, expected) {
 function readI64(ptr) {
 	const dv = new DataView(kernelMem().buffer, ptr, 8);
 	return dv.getBigInt64(0, true);
+}
+
+function readU64(ptr) {
+	const dv = new DataView(kernelMem().buffer, ptr, 8);
+	return dv.getBigUint64(0, true);
+}
+
+function writeU64(ptr, value) {
+	const dv = new DataView(kernelMem().buffer, ptr, 8);
+	dv.setBigUint64(0, BigInt(value), true);
 }
 
 function readU32(ptr) {
@@ -685,6 +791,269 @@ async function main() {
 	}
 	ok('fstat wrote 144-byte x64 stat', `st_mode=${hex(mode)} st_nlink=${readI64(STAT_PTR + 16)}`);
 	expectInt('fstat(bad statbuf)', call(5, 1, 0x1ffff0), -E.EFAULT);
+
+	/* ---- 5b. M3 startup/process state -------------------------------- */
+	const TID_PTR = SCRATCH + 0x600;
+	const ROBUST_PTR = SCRATCH + 0x640;
+	const RSEQ_PTR = SCRATCH + 0x680;
+	const LIMIT_PTR = SCRATCH + 0x700;
+	const LIMIT_OLD = SCRATCH + 0x720;
+	const STAT2_PTR = SCRATCH + 0x760;
+	const DENTS_BUF = SCRATCH + 0x800;
+	const MK_PATH = SCRATCH + 0x900;
+	const STAT_PATH = SCRATCH + 0x940;
+	const STAT_REL = SCRATCH + 0x980;
+	const MK_EXISTS = SCRATCH + 0x9c0;
+	const NOPERM_PATH = SCRATCH + 0xa00;
+	const EMPTY_PATH = SCRATCH + 0xa40;
+
+	kernelMem().set(Buffer.from('/tmp/c6os-mkdir\0', 'latin1'), MK_PATH);
+	kernelMem().set(Buffer.from('/tmp/c6os-exists\0', 'latin1'), MK_EXISTS);
+	kernelMem().set(Buffer.from('/tmp/c6os-stat\0', 'latin1'), STAT_PATH);
+	kernelMem().set(Buffer.from('relfile\0', 'latin1'), STAT_REL);
+	kernelMem().set(Buffer.from('/tmp/c6os-noperm\0', 'latin1'), NOPERM_PATH);
+	kernelMem()[EMPTY_PATH] = 0;
+
+	const tid = call(186);
+	expectInt('gettid()', tid, 1);
+	expectInt('set_tid_address(ptr) returns gettid', call(218, TID_PTR), tid);
+	expectInt('set_tid_address(NULL) returns gettid', call(218, 0), tid);
+	expectInt('set_tid_address(bad ptr)', call(218, 0xfffffff0), -E.EFAULT);
+	expectInt(
+		'set_tid_address(high bits ptr)',
+		call(218, 0x100000000n),
+		-E.EFAULT
+	);
+
+	expectInt('set_robust_list(head, 24)', call(273, ROBUST_PTR, 24), 0);
+	expectInt('set_robust_list(NULL, 24)', call(273, 0, 24), 0);
+	expectInt('set_robust_list(head, 16)', call(273, ROBUST_PTR, 16), -E.EINVAL);
+	expectInt('set_robust_list(head, 0)', call(273, ROBUST_PTR, 0), -E.EINVAL);
+	expectInt('set_robust_list(bad ptr)', call(273, 0xfffffff0, 24), -E.EFAULT);
+
+	expectInt('rseq(ptr, 32, 0, 0)', call(334, RSEQ_PTR, 32, 0, 0), 0);
+	expectInt(
+		'rseq(ptr, 32, 0, RSEQ_SIG)',
+		call(334, RSEQ_PTR, 32, 0, 0x53053053),
+		0
+	);
+	expectInt('rseq(ptr, 31, 0, 0)', call(334, RSEQ_PTR, 31, 0, 0), -E.EINVAL);
+	expectInt('rseq(ptr, 33, 0, 0)', call(334, RSEQ_PTR, 33, 0, 0), -E.EINVAL);
+	expectInt('rseq(ptr, 32, 1, 0)', call(334, RSEQ_PTR, 32, 1, 0), -E.EINVAL);
+	expectInt('rseq(ptr, 32, 0, 0x1234)', call(334, RSEQ_PTR, 32, 0, 0x1234), -E.EINVAL);
+	expectInt('rseq(NULL, 32, 0, 0)', call(334, 0, 32, 0, 0), -E.EFAULT);
+	expectInt('rseq(bad ptr, 32, 0, 0)', call(334, 0xfffffff0, 32, 0, 0), -E.EFAULT);
+
+	/* prlimit64/setrlimit share one table: query -> write -> read back. */
+	const STACK_DEFAULT = 8n * 1024n * 1024n;
+	kernelMem().fill(0xaa, LIMIT_OLD, LIMIT_OLD + 16);
+	expectInt(
+		'prlimit64(0, RLIMIT_STACK, NULL, old)',
+		call(302, 0, 3, 0, LIMIT_OLD),
+		0
+	);
+	expectBig('prlimit64 RLIMIT_STACK cur default', readU64(LIMIT_OLD), STACK_DEFAULT);
+	expectBig('prlimit64 RLIMIT_STACK max default', readU64(LIMIT_OLD + 8), STACK_DEFAULT);
+	expectInt(
+		'prlimit64(0, RLIMIT_NOFILE, NULL, old)',
+		call(302, 0, 7, 0, LIMIT_OLD),
+		0
+	);
+	expectBig('prlimit64 RLIMIT_NOFILE cur default', readU64(LIMIT_OLD), 256n);
+	expectBig('prlimit64 RLIMIT_NOFILE max default', readU64(LIMIT_OLD + 8), 256n);
+
+	writeU64(LIMIT_PTR, 2n * 1024n * 1024n);
+	writeU64(LIMIT_PTR + 8, 4n * 1024n * 1024n);
+	expectInt(
+		'prlimit64(0, RLIMIT_STACK, {2M,4M}, old)',
+		call(302, 0, 3, LIMIT_PTR, LIMIT_OLD),
+		0
+	);
+	expectBig('prlimit64 old before write', readU64(LIMIT_OLD), STACK_DEFAULT);
+	expectInt(
+		'prlimit64 query after write',
+		call(302, 1, 3, 0, LIMIT_OLD),
+		0
+	);
+	expectBig('prlimit64 round-trip cur', readU64(LIMIT_OLD), 2n * 1024n * 1024n);
+	expectBig('prlimit64 round-trip max', readU64(LIMIT_OLD + 8), 4n * 1024n * 1024n);
+
+	writeU64(LIMIT_PTR, 5n * 1024n * 1024n);
+	writeU64(LIMIT_PTR + 8, 4n * 1024n * 1024n);
+	expectInt(
+		'prlimit64(cur > max) rejected',
+		call(302, 0, 3, LIMIT_PTR, 0),
+		-E.EINVAL
+	);
+	expectInt('prlimit64(pid=2) ESRCH', call(302, 2, 3, 0, 0), -E.ESRCH);
+	expectInt('prlimit64(pid=-1) EINVAL', call(302, -1, 3, 0, 0), -E.EINVAL);
+	expectInt('prlimit64(resource=16) EINVAL', call(302, 0, 16, 0, LIMIT_OLD), -E.EINVAL);
+	expectInt(
+		'prlimit64(bad old ptr)',
+		call(302, 0, 3, 0, 0xfffffff0),
+		-E.EFAULT
+	);
+
+	writeU64(LIMIT_PTR, 128n);
+	writeU64(LIMIT_PTR + 8, 256n);
+	expectInt('setrlimit(RLIMIT_NOFILE, {128,256})', call(160, 7, LIMIT_PTR), 0);
+	expectInt(
+		'setrlimit round-trip query',
+		call(302, 0, 7, 0, LIMIT_OLD),
+		0
+	);
+	expectBig('setrlimit round-trip cur', readU64(LIMIT_OLD), 128n);
+	expectBig('setrlimit round-trip max', readU64(LIMIT_OLD + 8), 256n);
+	writeU64(LIMIT_PTR, 4n * 1024n * 1024n);
+	writeU64(LIMIT_PTR + 8, 2n * 1024n * 1024n);
+	expectInt('setrlimit(cur > max) EINVAL', call(160, 3, LIMIT_PTR), -E.EINVAL);
+	expectInt('setrlimit(resource=16) EINVAL', call(160, 16, LIMIT_PTR), -E.EINVAL);
+	expectInt('setrlimit(bad ptr)', call(160, 3, 0xfffffff0), -E.EFAULT);
+
+	/* ---- 5c. M3 path metadata: mkdir/stat/newfstatat/access ------- */
+	state.mkdirCalls.length = 0;
+	expectInt('mkdir(path, 0755)', call(83, MK_PATH, 0o755), 0);
+	let last = state.mkdirCalls[state.mkdirCalls.length - 1];
+	if (!last || last.dirfd !== -100 || last.path !== '/tmp/c6os-mkdir' || last.mode !== 0o755) {
+		fail(`mkdir host call ${JSON.stringify(last)}`);
+	}
+	ok('mkdir -> c6_wasm_fs_mkdir', JSON.stringify(last));
+	expectInt('mkdir(existing) EEXIST', call(83, MK_EXISTS, 0o755), -E.EEXIST);
+	expectInt('mkdir(NULL path)', call(83, 0, 0o755), -E.EFAULT);
+	expectInt('mkdir(bad path ptr)', call(83, 0xfffffff0, 0o755), -E.EFAULT);
+	expectInt('mkdir(path, mode high bits truncated)', call(83, MK_PATH, 0o10755), 0);
+	last = state.mkdirCalls[state.mkdirCalls.length - 1];
+	if (!last || last.mode !== 0o755) fail(`mkdir mode not masked: ${JSON.stringify(last)}`);
+	ok('mkdir mode mask', `mode=${last.mode.toString(8)}`);
+
+	kernelMem().fill(0xaa, STAT2_PTR, STAT2_PTR + 144);
+	state.statCalls.length = 0;
+	expectInt('stat(path, st)', call(4, STAT_PATH, STAT2_PTR), 0);
+	let statUntouched = 0;
+	for (let i = 0; i < 144; i += 1) {
+		if (kernelMem()[STAT2_PTR + i] === 0xaa) statUntouched += 1;
+	}
+	if (statUntouched !== 0) fail(`stat wrote only ${144 - statUntouched}/144 bytes`);
+	expectInt('stat st_mode', readU32(STAT2_PTR + 24), 0x81a4);
+	expectBig('stat st_size', readI64(STAT2_PTR + 48), 1234n);
+	expectBig('stat st_ino', readU64(STAT2_PTR + 8), 7n);
+	expectInt('stat(bad statbuf)', call(4, STAT_PATH, 0x1ffff0), -E.EFAULT);
+	expectInt('stat(missing path)', call(4, OPEN_MISSING, STAT2_PTR), -E.ENOENT);
+	expectInt('stat(NULL path)', call(4, 0, STAT2_PTR), -E.EFAULT);
+	expectInt('stat(bad path ptr)', call(4, 0xfffffff0, STAT2_PTR), -E.EFAULT);
+
+	state.statCalls.length = 0;
+	expectInt(
+		'newfstatat(AT_FDCWD, path, st, 0)',
+		call(262, -100, STAT_PATH, STAT2_PTR, 0),
+		0
+	);
+	last = state.statCalls[state.statCalls.length - 1];
+	if (!last || last.dirfd !== -100 || last.path !== '/tmp/c6os-stat' || last.flags !== 0) {
+		fail(`newfstatat host call ${JSON.stringify(last)}`);
+	}
+	ok('newfstatat -> c6_wasm_fs_stat', JSON.stringify(last));
+	state.statCalls.length = 0;
+	expectInt(
+		'newfstatat(fd=9, "", st, AT_EMPTY_PATH)',
+		call(262, 9, EMPTY_PATH, STAT2_PTR, 0x1000),
+		0
+	);
+	last = state.statCalls[state.statCalls.length - 1];
+	if (last) fail('AT_EMPTY_PATH must use fstat host channel, not fs_stat');
+	const fstatCall = state.fstatCalls[state.fstatCalls.length - 1];
+	if (!fstatCall || fstatCall.fd !== 9) fail('AT_EMPTY_PATH did not call fstat(9)');
+	ok('newfstatat AT_EMPTY_PATH -> c6_wasm_fs_fstat', `fd=${fstatCall.fd}`);
+	expectInt(
+		'newfstatat(fd=9, "", st, 0) ENOENT',
+		call(262, 9, EMPTY_PATH, STAT2_PTR, 0),
+		-E.ENOENT
+	);
+	expectInt(
+		'newfstatat(unknown flags)',
+		call(262, -100, STAT_PATH, STAT2_PTR, 0x4000),
+		-E.EINVAL
+	);
+	expectInt(
+		'newfstatat(bad statbuf)',
+		call(262, -100, STAT_PATH, 0x1ffff0, 0),
+		-E.EFAULT
+	);
+	state.statCalls.length = 0;
+	expectInt(
+		'newfstatat(9, relative)',
+		call(262, 9, STAT_REL, STAT2_PTR, 0),
+		0
+	);
+	last = state.statCalls[state.statCalls.length - 1];
+	if (!last || last.dirfd !== 9) fail(`newfstatat relative dirfd ${JSON.stringify(last)}`);
+	ok('newfstatat relative dirfd -> host fd', `dirfd=${last.dirfd}`);
+	expectInt(
+		'newfstatat(bad relative dirfd)',
+		call(262, 77, STAT_REL, STAT2_PTR, 0),
+		-E.EBADF
+	);
+	expectInt(
+		'newfstatat(bad absolute dirfd ignored)',
+		call(262, 77, STAT_PATH, STAT2_PTR, 0),
+		0
+	);
+
+	state.accessCalls.length = 0;
+	expectInt('access(path, F_OK)', call(21, STAT_PATH, 0), 0);
+	expectInt('access(missing) ENOENT', call(21, OPEN_MISSING, 4), -E.ENOENT);
+	expectInt('access(noperm) EACCES', call(21, NOPERM_PATH, 4), -E.EACCES);
+	expectInt('access(mode=8) EINVAL', call(21, STAT_PATH, 8), -E.EINVAL);
+	expectInt('access(NULL path)', call(21, 0, 0), -E.EFAULT);
+	expectInt('access(bad path ptr)', call(21, 0xfffffff0, 0), -E.EFAULT);
+	state.accessCalls.length = 0;
+	expectInt(
+		'faccessat2(AT_FDCWD, path, X_OK, 0)',
+		call(439, -100, STAT_PATH, 1, 0),
+		0
+	);
+	last = state.accessCalls[state.accessCalls.length - 1];
+	if (!last || last.mode !== 1 || last.flags !== 0) {
+		fail(`faccessat2 host call ${JSON.stringify(last)}`);
+	}
+	ok('faccessat2 -> c6_wasm_fs_access', JSON.stringify(last));
+	expectInt(
+		'faccessat2(unknown flags)',
+		call(439, -100, STAT_PATH, 0, 0x4000),
+		-E.EINVAL
+	);
+	expectInt(
+		'faccessat2(9, relative)',
+		call(439, 9, STAT_REL, 0, 0),
+		0
+	);
+	last = state.accessCalls[state.accessCalls.length - 1];
+	if (!last || last.dirfd !== 9) fail(`faccessat2 relative dirfd ${JSON.stringify(last)}`);
+	ok('faccessat2 relative dirfd -> host fd', `dirfd=${last.dirfd}`);
+	expectInt(
+		'faccessat2(77, relative) EBADF',
+		call(439, 77, STAT_REL, 0, 0),
+		-E.EBADF
+	);
+
+	/* getdents64: kernel validates the buffer/fd and forwards to the host,
+	 * which formats linux_dirent64 records. */
+	state.getdentsCalls.length = 0;
+	kernelMem().fill(0xaa, DENTS_BUF, DENTS_BUF + 64);
+	const dentLen = call(217, 9, DENTS_BUF, 64);
+	expectInt('getdents64(fd=9, buf, 64)', dentLen, 32);
+	expectBig('getdents64 d_ino', readU64(DENTS_BUF), 42n);
+	expectBig('getdents64 d_off', readI64(DENTS_BUF + 8), 1n);
+	expectInt('getdents64 d_reclen', new DataView(kernelMem().buffer).getUint16(DENTS_BUF + 16, true), 32);
+	expectInt('getdents64 d_type', kernelMem()[DENTS_BUF + 18], 8);
+	expectBytes(
+		'getdents64 d_name',
+		Buffer.from(kernelMem().subarray(DENTS_BUF + 19, DENTS_BUF + 27)),
+		Buffer.from('file.txt', 'latin1')
+	);
+	expectInt('getdents64(bad buf ptr)', call(217, 9, 0xfffffff0, 64), -E.EFAULT);
+	expectInt('getdents64(dead fd)', call(217, 77, DENTS_BUF, 64), -E.EBADF);
+	expectInt('getdents64(count too small)', call(217, 9, DENTS_BUF, 8), -E.EINVAL);
 
 	/* ---- 6. exit / exit_group: bookkeeping only ------------------------ */
 	expectInt('exit_group(0)', call(231, 0), 0);

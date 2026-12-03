@@ -47,9 +47,21 @@ extern i32 c6_wasm_fs_open(i32 dirfd, u32 path, u32 pathlen, i32 flags,
 extern i32 c6_wasm_fs_readlinkat(i32 dirfd, u32 path, u32 pathlen, u32 buf,
                                  u32 bufsiz);
 
+/* fstat(5) 的宿主通道：newfstatat(262) 的 AT_EMPTY_PATH 分支复用它。 */
+extern i32 c6_wasm_fs_fstat(i32 fd, u32 st);
+
 /* setsockopt(54)：只传已经通过规范校验的选项，宿主要负责真正落到 socket。 */
 extern i32 c6_wasm_setsockopt(i32 fd, i32 level, i32 optname, u32 val,
                               u32 len);
+
+/* M3 文件/进程通道：路径型 stat/access/mkdir 与目录读取都交给宿主 VFS。
+ * 指针仍是内核线性内存偏移，宿主侧只处理已经校验过的区间；返回 -errno。 */
+extern i32 c6_wasm_fs_mkdir(i32 dirfd, u32 path, u32 pathlen, u32 mode);
+extern i32 c6_wasm_fs_stat(i32 dirfd, u32 path, u32 pathlen, i32 flags,
+                           u32 st);
+extern i32 c6_wasm_fs_access(i32 dirfd, u32 path, u32 pathlen, u32 mode,
+                             i32 flags);
+extern i32 c6_wasm_fs_getdents64(i32 fd, u32 buf, u32 count);
 
 /* 复用 wasm_syscall.c6 的 fd/对象表（同模块内普通符号，不新增 wasm 导出）。 */
 extern i32 wasm_file_hostfd(i32 fd);
@@ -69,6 +81,17 @@ extern u32 wasm_task_self(void);
 
 /* exit/exit_group 记下的退出码（低 8 位）。linux_exit_code() 供宿主读取。 */
 static i64 g_linux_exit_code = 0;
+
+/* M3 进程状态：独立内核没有 task 表，这些静态量就是"当前进程"的状态。
+ * set_tid_address/set_robust_list/rseq 只记录指针（真正的清/回滚动作需要
+ * 线程退出模型，单进程 wasm 内核没有），prlimit64/setrlimit 共用一张表。 */
+static u32 g_linux_tidptr = 0u;
+static u32 g_linux_robust_head = 0u;
+static u32 g_linux_robust_len = 0u;
+static u32 g_linux_rseq_ptr = 0u;
+static u32 g_linux_rseq_len = 0u;
+static u32 g_linux_rlimit_ready = 0u;
+static WasmLimit g_linux_rlimits[WASM_RLIMIT_NLIMITS];
 
 i64 linux_exit_code(void) {
     return g_linux_exit_code;
@@ -406,6 +429,330 @@ i64 linux_sig_pending(void) {
 /* 读取内核内存的一个字节（用于 readlinkat 的绝对路径判断）。 */
 static u8 lx_load_u8(u32 ptr) {
     return *((u8 *)(void *)ptr);
+}
+
+/* 与 legacy gettid 同源：wasm_task_self() 的 0 表示没有 task 模型 -> 1。 */
+extern u32 wasm_task_self(void);
+
+static i64 lx_tid(void) {
+    u32 self = wasm_task_self();
+    return (i64)(self == 0u ? 1u : self);
+}
+
+/* 指针参数：先拒绝高 32 位非 0（guest 指针没有翻译到内核线性内存），再按
+ * [0, WASM_MEM_LIMIT) 区间校验。两者任一失败都返回 -EFAULT。 */
+static int lx_ptr_ok(i64 value, u32 len) {
+    u64 u = (u64)value;
+    if ((u >> 32) != 0ull) {
+        return 0;
+    }
+    return lx_range_ok((u32)value, len);
+}
+
+/* 非对齐安全的 64-bit 读写：rlimit 缓冲区只保证自然对齐，逐字节拼装避免
+ * C 结构体赋值隐含的 8 字节对齐假设。 */
+static u64 lx_load_u64(u32 ptr) {
+    u64 v = 0ull;
+    u32 i = 0u;
+    while (i < 8u) {
+        v = v | (((u64)((u8 *)(void *)ptr)[i]) << (i * 8u));
+        i = i + 1u;
+    }
+    return v;
+}
+
+static void lx_store_u64(u32 ptr, u64 v) {
+    u32 i = 0u;
+    while (i < 8u) {
+        ((u8 *)(void *)ptr)[i] = (u8)((v >> (i * 8u)) & 0xffull);
+        i = i + 1u;
+    }
+}
+
+/* 初始 rlimit：栈给 8 MiB（c6os native 的默认 RLIMIT_STACK），fd 上限就是
+ * wasm fd 表大小，其余资源不设人为限制。之后 setrlimit/prlimit64 返回的都是
+ * 这张表里真实存下来的值。 */
+static void lx_rlimits_init(void) {
+    u32 i = 0u;
+    if (g_linux_rlimit_ready != 0u) {
+        return;
+    }
+    while (i < WASM_RLIMIT_NLIMITS) {
+        g_linux_rlimits[i].rlim_cur = WASM_RLIM_INFINITY;
+        g_linux_rlimits[i].rlim_max = WASM_RLIM_INFINITY;
+        i = i + 1u;
+    }
+    g_linux_rlimits[WASM_RLIMIT_STACK].rlim_cur = 8ull * 1024ull * 1024ull;
+    g_linux_rlimits[WASM_RLIMIT_STACK].rlim_max = 8ull * 1024ull * 1024ull;
+    g_linux_rlimits[WASM_RLIMIT_NOFILE].rlim_cur = (u64)WASM_FD_MAX;
+    g_linux_rlimits[WASM_RLIMIT_NOFILE].rlim_max = (u64)WASM_FD_MAX;
+    g_linux_rlimit_ready = 1u;
+}
+
+/* 写入一张 16 字节 rlimit；返回 0 或 -errno。resource 和指针都按 64-bit
+ * 入参先校验，再截断到内核内部宽度，避免高 32 位被静默丢弃。 */
+static i64 lx_rlimit_set(i64 resource, i64 ptr) {
+    u64 cur = 0ull;
+    u64 max = 0ull;
+    if (resource < 0ll || resource >= (i64)WASM_RLIMIT_NLIMITS) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (lx_ptr_ok(ptr, (u32)sizeof(WasmLimit)) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    cur = lx_load_u64((u32)ptr);
+    max = lx_load_u64((u32)ptr + 8u);
+    /* 与 Linux do_prlimit 一致：软上限不能高于硬上限。 */
+    if (cur > max) {
+        return (i64)(-WASM_EINVAL);
+    }
+    lx_rlimits_init();
+    g_linux_rlimits[(u32)resource].rlim_cur = cur;
+    g_linux_rlimits[(u32)resource].rlim_max = max;
+    return 0;
+}
+
+/* prlimit64(302)：pid 只接受 0/self（单进程模型其它 pid = ESRCH）。new/old
+ * 指针都可为 NULL；先校验两个指针和写入内容，再写 old、再落 new，保证失败
+ * 时不会留下半更新状态。 */
+static i64 lx_prlimit64(i64 pid, i64 resource, i64 newp, i64 oldp) {
+    i64 self = lx_tid();
+    u32 res = 0u;
+    u64 cur = 0ull;
+    u64 max = 0ull;
+    if (pid < 0ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (pid != 0ll && pid != self) {
+        return (i64)(-WASM_ESRCH);
+    }
+    if (resource < 0ll || resource >= (i64)WASM_RLIMIT_NLIMITS) {
+        return (i64)(-WASM_EINVAL);
+    }
+    res = (u32)resource;
+    if (newp != 0ll) {
+        if (lx_ptr_ok(newp, (u32)sizeof(WasmLimit)) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        cur = lx_load_u64((u32)newp);
+        max = lx_load_u64((u32)newp + 8u);
+        if (cur > max) {
+            return (i64)(-WASM_EINVAL);
+        }
+    }
+    if (oldp != 0ll) {
+        if (lx_ptr_ok(oldp, (u32)sizeof(WasmLimit)) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+    }
+    lx_rlimits_init();
+    if (oldp != 0ll) {
+        lx_store_u64((u32)oldp, g_linux_rlimits[res].rlim_cur);
+        lx_store_u64((u32)oldp + 8u, g_linux_rlimits[res].rlim_max);
+    }
+    if (newp != 0ll) {
+        g_linux_rlimits[res].rlim_cur = cur;
+        g_linux_rlimits[res].rlim_max = max;
+    }
+    return 0;
+}
+
+/* set_tid_address(218)：tidptr 可为 NULL 或指向 8 字节 tid 槽；返回 gettid
+ * 同源的本进程 tid。没有 task 模型时 tid 固定为 1。 */
+static i64 lx_set_tid_address(i64 tidptr) {
+    if (tidptr != 0ll && lx_ptr_ok(tidptr, 8u) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    g_linux_tidptr = (u32)tidptr;
+    return lx_tid();
+}
+
+/* set_robust_list(273)：x64 struct robust_list_head = 24 字节；head 可为
+ * NULL（len 仍必须是 24）。 */
+static i64 lx_set_robust_list(i64 head, i64 len) {
+    if (len != (i64)WASM_ROBUST_LIST_SIZE) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (head != 0ll && lx_ptr_ok(head, WASM_ROBUST_LIST_SIZE) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    g_linux_robust_head = (u32)head;
+    g_linux_robust_len = WASM_ROBUST_LIST_SIZE;
+    return 0;
+}
+
+/* rseq(334)：rseq 指针必须是 32 字节 struct rseq，len=32，flags=0。Linux
+ * 内核对第 4 个参数 sig 不做校验（它是用户态 abort 签名），但 glibc 启动
+ * 固定传 RSEQ_SIG；这里只接受 0 或该常量，任意签名一律 -EINVAL。 */
+static i64 lx_rseq(i64 rseqp, i64 len, i64 flags, i64 sig) {
+    if (len != (i64)WASM_RSEQ_SIZE || flags != 0ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (sig != 0ll && (u64)sig != (u64)WASM_RSEQ_SIG) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (rseqp == 0ll || lx_ptr_ok(rseqp, WASM_RSEQ_SIZE) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    g_linux_rseq_ptr = (u32)rseqp;
+    g_linux_rseq_len = WASM_RSEQ_SIZE;
+    return 0;
+}
+
+/* dirfd + 内核内存路径 -> 宿主 dirfd。/ 开头的绝对路径按 Linux 忽略 dirfd；
+ * 否则 dirfd 必须是已打开的文件对象（映射到宿主 fd）。失败 -EBADF。 */
+static i64 lx_dirfd_host(i32 dirfd, u32 path) {
+    i32 hostfd = 0;
+    if (dirfd == (i32)WASM_AT_FDCWD) {
+        return (i64)WASM_AT_FDCWD;
+    }
+    if (lx_load_u8(path) == (u8)0x2f) {
+        return (i64)WASM_AT_FDCWD;
+    }
+    hostfd = wasm_file_hostfd(dirfd);
+    if (hostfd < 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    return (i64)hostfd;
+}
+
+/* newfstatat(262)：flags 只接受 AT_SYMLINK_NOFOLLOW / AT_NO_AUTOMOUNT /
+ * AT_EMPTY_PATH（后者用于 newfstatat(fd, "", st, AT_EMPTY_PATH) —— glibc 的
+ * fstat 快路径会走它）。空路径没有 AT_EMPTY_PATH 时是 -ENOENT。 */
+static i64 lx_newfstatat(i64 dirfd, i64 path, i64 st, i64 flags) {
+    u32 pathptr = 0u;
+    u32 stptr = 0u;
+    i32 n = 0;
+    i32 fl = (i32)flags;
+    i64 hostdir = 0;
+    if (lx_ptr_ok(st, (u32)sizeof(WasmStat)) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (dirfd < -2147483648ll || dirfd > 2147483647ll) {
+        return (i64)(-WASM_EBADF);
+    }
+    if (flags < 0ll || flags > 0xffffffffll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (path == 0ll || lx_ptr_ok(path, 1u) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if ((fl & ~(WASM_AT_SYMLINK_NOFOLLOW | WASM_AT_NO_AUTOMOUNT |
+                WASM_AT_EMPTY_PATH)) != 0) {
+        return (i64)(-WASM_EINVAL);
+    }
+    pathptr = (u32)path;
+    n = lx_cstr_len(pathptr, 4096u);
+    if (n < 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    stptr = (u32)st;
+    if (n == 0) {
+        i32 hostfd = 0;
+        if ((fl & WASM_AT_EMPTY_PATH) == 0) {
+            return (i64)(-WASM_ENOENT);
+        }
+        hostfd = wasm_file_hostfd((i32)dirfd);
+        if (hostfd < 0) {
+            return (i64)(-WASM_EBADF);
+        }
+        return (i64)c6_wasm_fs_fstat(hostfd, stptr);
+    }
+    hostdir = lx_dirfd_host((i32)dirfd, pathptr);
+    if (hostdir != (i64)WASM_AT_FDCWD && hostdir < 0) {
+        return hostdir;
+    }
+    return (i64)c6_wasm_fs_stat((i32)hostdir, pathptr, (u32)n, fl, stptr);
+}
+
+/* stat(4) 就是 newfstatat(AT_FDCWD, path, st, 0)。 */
+static i64 lx_stat(i64 path, i64 st) {
+    return lx_newfstatat((i64)WASM_AT_FDCWD, path, st, 0ll);
+}
+
+/* faccessat2(439)：mode 只允许 R_OK/W_OK/X_OK/F_OK；flags 只接受
+ * AT_EACCESS/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH。 */
+static i64 lx_faccessat2(i64 dirfd, i64 path, i64 mode, i64 flags) {
+    u32 pathptr = 0u;
+    u32 m = (u32)mode;
+    i32 n = 0;
+    i32 fl = (i32)flags;
+    i64 hostdir = 0;
+    if (dirfd < -2147483648ll || dirfd > 2147483647ll) {
+        return (i64)(-WASM_EBADF);
+    }
+    if (flags < 0ll || flags > 0xffffffffll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if ((fl & ~(WASM_AT_EACCESS | WASM_AT_SYMLINK_NOFOLLOW |
+                WASM_AT_EMPTY_PATH)) != 0) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if ((m & ~7u) != 0u) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (path == 0ll || lx_ptr_ok(path, 1u) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    pathptr = (u32)path;
+    n = lx_cstr_len(pathptr, 4096u);
+    if (n < 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (n == 0) {
+        i32 hostfd = 0;
+        if ((fl & WASM_AT_EMPTY_PATH) == 0) {
+            return (i64)(-WASM_ENOENT);
+        }
+        hostfd = wasm_file_hostfd((i32)dirfd);
+        if (hostfd < 0) {
+            return (i64)(-WASM_EBADF);
+        }
+        return (i64)c6_wasm_fs_access(hostfd, pathptr, 0u, m, fl);
+    }
+    hostdir = lx_dirfd_host((i32)dirfd, pathptr);
+    if (hostdir != (i64)WASM_AT_FDCWD && hostdir < 0) {
+        return hostdir;
+    }
+    return (i64)c6_wasm_fs_access((i32)hostdir, pathptr, (u32)n, m, fl);
+}
+
+/* mkdir(83)：没有 dirfd，固定 AT_FDCWD；mode 只保留权限位（umode_t 语义）。 */
+static i64 lx_mkdir(i64 path, i64 mode) {
+    u32 pathptr = 0u;
+    i32 n = 0;
+    if (path == 0ll || lx_ptr_ok(path, 1u) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    pathptr = (u32)path;
+    n = lx_cstr_len(pathptr, 4096u);
+    if (n < 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    return (i64)c6_wasm_fs_mkdir((i32)WASM_AT_FDCWD, pathptr, (u32)n,
+                                 ((u32)mode & 4095u));
+}
+
+/* getdents64(217)：fd 必须是本内核的文件对象；缓冲区校验在宿主侧前完成，
+ * 记录由宿主 VFS 按 linux_dirent64 布局填充（内核只做 fd -> 宿主 fd 映射）。 */
+static i64 lx_getdents64(i64 fd, i64 buf, i64 count) {
+    i32 hostfd = 0;
+    u32 n = 0u;
+    if (fd < 0ll || fd > 2147483647ll) {
+        return (i64)(-WASM_EBADF);
+    }
+    if (count < 0ll || count > 0xffffffffll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    n = (u32)count;
+    if (n != 0u && lx_ptr_ok(buf, n) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    hostfd = wasm_file_hostfd((i32)fd);
+    if (hostfd < 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    return (i64)c6_wasm_fs_getdents64(hostfd, (u32)buf, n);
 }
 
 /* setsockopt(54)：只收 c6os wasm 宿主真正能落到 Node socket 上的选项：
@@ -750,6 +1097,45 @@ i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         }
         return (i64)c6_wasm_fs_readlinkat(dirfd, path, (u32)n, buf,
                                           (u32)bufsiz);
+    }
+
+    /* ---- M3 启动/进程状态与路径型文件元数据 -------------------------- */
+    /* 这些号在 glibc 静态启动时每条路径都会出现：set_tid_address(218)、
+     * set_robust_list(273)、rseq(334)、prlimit64(302)、setrlimit(160)，
+     * 以及 agent 读配置/建目录/探测可执行文件用的 stat(4)/newfstatat(262)/
+     * mkdir(83)/access(21)/faccessat2(439)。全部按 x64 参数/结构实现。 */
+    if (sysnr == 218u) {
+        return lx_set_tid_address(a0);
+    }
+    if (sysnr == 273u) {
+        return lx_set_robust_list(a0, a1);
+    }
+    if (sysnr == 334u) {
+        return lx_rseq(a0, a1, a2, a3);
+    }
+    if (sysnr == 302u) {
+        return lx_prlimit64(a0, a1, a2, a3);
+    }
+    if (sysnr == 160u) {
+        return lx_rlimit_set(a0, a1);
+    }
+    if (sysnr == 4u) {
+        return lx_stat(a0, a1);
+    }
+    if (sysnr == 262u) {
+        return lx_newfstatat(a0, a1, a2, a3);
+    }
+    if (sysnr == 83u) {
+        return lx_mkdir(a0, a1);
+    }
+    if (sysnr == 21u) {
+        return lx_faccessat2((i64)WASM_AT_FDCWD, a0, a1, 0ll);
+    }
+    if (sysnr == 439u) {
+        return lx_faccessat2(a0, a1, a2, a3);
+    }
+    if (sysnr == 217u) {
+        return lx_getdents64(a0, a1, a2);
     }
 
     /* 白名单：参数与返回原样交给 legacy 分发层（7 个 i64 原样转发，a5 不再
