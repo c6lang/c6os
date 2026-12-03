@@ -2,11 +2,12 @@
 /* Build the GitHub Pages site (web/dist) from web/x64-alpine.
  *
  * The source tree is already a complete static page: index.html + web/ page
- * modules + the xterm vendor copy + the three prebuilt wasm binaries + the
- * Alpine image blob.  This script only copies that tree, adds the .nojekyll
- * marker, and validates the result before the workflow force-pushes it to
- * gh-pages.  It NEVER rebuilds the wasm binaries (they need the Uya compiler
- * and x64lang) and never fetches them from the network.
+ * modules + the xterm vendor copy + the prebuilt wasm binaries (plus the
+ * gzip delivery copy of the uya-agent module) + the Alpine image blob.  This
+ * script only copies that tree, adds the .nojekyll marker, and validates the
+ * result before the workflow force-pushes it to gh-pages.  It NEVER rebuilds
+ * the wasm binaries (they need the Uya compiler and x64lang) and never
+ * fetches them from the network.
  *
  * All page references are relative, so the same dist works at a server root
  * and under the GitHub project-page prefix https://<user>.github.io/<repo>/.
@@ -18,6 +19,7 @@ import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
@@ -41,6 +43,7 @@ const FILES = [
   ['web/vendor/xterm/VERSION', 'web/vendor/xterm/VERSION'],
   ['build/busybox-sh-uya.wasm', 'build/busybox-sh-uya.wasm'],
   ['build/uya-agent-tui.wasm', 'build/uya-agent-tui.wasm'],
+  ['build/uya-agent-tui.wasm.gz', 'build/uya-agent-tui.wasm.gz'],
   ['image/manifest.json', 'image/manifest.json'],
   ['image/image.bin', 'image/image.bin'],
   ['c6os/build/wasm-load/c6os.wasm', 'c6os/build/wasm-load/c6os.wasm'],
@@ -54,6 +57,7 @@ const REQUIRED = [
   'web/vendor/xterm/xterm.js',
   'build/busybox-sh-uya.wasm',
   'build/uya-agent-tui.wasm',
+  'build/uya-agent-tui.wasm.gz',
   'image/image.bin',
 ];
 
@@ -73,6 +77,17 @@ const WASM_MIN_BYTES = {
   'build/busybox-sh-uya.wasm': 100000,
   'build/uya-agent-tui.wasm': 1000000,
   'c6os/build/wasm-load/c6os.wasm': 10000,
+};
+
+/* Gzip delivery assets: the browser fetches these as ordinary files and
+ * inflates them in JS (GitHub Pages has no content-encoding negotiation), so
+ * the deploy gate must prove the magic and that each .gz inflates byte-for-
+ * byte to its raw .wasm sibling. */
+const GZIP_ASSETS = {
+  'build/uya-agent-tui.wasm.gz': {
+    raw: 'build/uya-agent-tui.wasm',
+    minBytes: 1000000,
+  },
 };
 
 const log = (...args) => console.log('[x64-alpine-pages]', ...args);
@@ -145,6 +160,30 @@ async function main(argv) {
     if (buf.length < minBytes) throw new Error(rel + ' is truncated (' + buf.length + ' B)');
   }
 
+  for (const [rel, spec] of Object.entries(GZIP_ASSETS)) {
+    const gz = await fsp.readFile(path.join(SRC, rel));
+    if (gz.length < 2 || gz[0] !== 0x1f || gz[1] !== 0x8b) {
+      throw new Error(rel + ' is not a gzip stream (magic 0x' +
+        gz.subarray(0, 2).toString('hex') + '; expected 1f8b)');
+    }
+    if (gz.length < spec.minBytes) throw new Error(rel + ' is truncated (' + gz.length + ' B)');
+    const raw = await fsp.readFile(path.join(SRC, spec.raw));
+    if (gz.length >= raw.length) {
+      throw new Error(rel + ' (' + gz.length + ' B) is not smaller than ' + spec.raw +
+        ' (' + raw.length + ' B)');
+    }
+    let expanded;
+    try {
+      expanded = gunzipSync(gz);
+    } catch (err) {
+      throw new Error(rel + ' does not gunzip: ' + ((err && err.message) || err));
+    }
+    if (expanded.length !== raw.length || sha256(expanded) !== sha256(raw)) {
+      throw new Error(rel + ' does not inflate byte-for-byte to ' + spec.raw +
+        ' (got ' + expanded.length + ' B)');
+    }
+  }
+
   /* Rebuild from scratch so repeated builds leave exactly the same tree. */
   await fsp.rm(dist, { recursive: true, force: true });
   await fsp.mkdir(dist, { recursive: true });
@@ -170,9 +209,13 @@ async function main(argv) {
 
   /* Report the hashes that identify the prebuilt binary assets. */
   const hashes = [];
-  for (const rel of REQUIRED.filter((r) => /\.(wasm|bin)$/.test(r))) {
+  for (const rel of REQUIRED.filter((r) => /\.(wasm|bin|gz)$/.test(r))) {
     hashes.push(rel + ' sha256=' + sha256(await fsp.readFile(path.join(dist, rel))));
   }
+  const rawAgent = await fsp.stat(path.join(dist, 'build/uya-agent-tui.wasm'));
+  const gzAgent = await fsp.stat(path.join(dist, 'build/uya-agent-tui.wasm.gz'));
+  log('agent delivery: raw=' + rawAgent.size + ' B gzip=' + gzAgent.size + ' B (' +
+    (100 * gzAgent.size / rawAgent.size).toFixed(2) + '% of raw)');
   log('built ' + path.relative(REPO_ROOT, dist) + ': ' + FILES.length + ' files, ' +
     total + ' B (+ .nojekyll)');
   for (const line of hashes) log(line);

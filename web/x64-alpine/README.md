@@ -20,6 +20,7 @@ Pages root page and is served under the repository project prefix:
     web/vendor/xterm/                   vendored xterm.js 5.x (MIT)
     build/busybox-sh-uya.wasm           x64lang Alpine BusyBox ash (1.6 MB)
     build/uya-agent-tui.wasm            real uya-agent TUI module (44.8 MB)
+    build/uya-agent-tui.wasm.gz         gzip -9 delivery copy (9.5 MB, fetched by default)
     image/manifest.json                 c6os-x64-alpine-image/1 manifest
     image/image.bin                     Alpine minirootfs image blob (8.3 MB)
     c6os/build/wasm-load/c6os.wasm      canonical c6os kernel (332 KB)
@@ -27,9 +28,16 @@ Pages root page and is served under the repository project prefix:
 Everything in `index.html` and `web/` uses relative URLs.  The page and Worker
 therefore work both at a server root and under `/c6os/` without a `<base>` tag
 or a build-time prefix rewrite.  `page.js` resolves the configurable asset
-paths (`guestUrl`, `agentUrl`, `c6osUrl`, `imageManifestUrl`, `imageBlobUrl`)
-against `document.baseURI` and creates the Worker with
+paths (`guestUrl`, `agentUrl`, `agentGzUrl`, `c6osUrl`, `imageManifestUrl`,
+`imageBlobUrl`) against `document.baseURI` and creates the Worker with
 `new URL('./worker.js', import.meta.url)`.
+
+GitHub Pages cannot send `content-encoding`, so the page never relies on
+server-side gzip: the Worker fetches `build/uya-agent-tui.wasm.gz` as an
+ordinary `application/gzip` file and inflates it with the platform
+`DecompressionStream('gzip')`.  If that fetch or decompression fails it falls
+back to the raw `build/uya-agent-tui.wasm`; the same helper is used by the
+Node smoke worker.  The page and Worker therefore work on a plain static host.
 
 GitHub Pages cannot send custom response headers, so `coi-serviceworker.js`
 registers a same-origin service worker that adds `Cross-Origin-Opener-Policy:
@@ -61,6 +69,7 @@ page or by CI:
 
     busybox-sh-uya.wasm     72786aa0149e48e242eee690e1b68289442acaa241e4af65f7ed286f8c5f61d3
     uya-agent-tui.wasm      e6af2920f11c28c6c0cd9cf057617f6227ed55e22aa0a1d23772d8d373332be5
+    uya-agent-tui.wasm.gz   12a730615d78ee7e4430db1c1bfa23b94aed2e62802fc3c6d727ebc6dda7b378
     c6os.wasm               04a66528b220411030f144471d6f6d518542006f3941a359e134afd59d8f1747
     manifest.json           c7722ca87b34680aaff29fb7db26a4e6e30d3289b445f5f1ef605e26eb46f62e
     image.bin               64327505bcfc30c828e68a3f1015f269ff50645747dd6803887eb0fcd521e7b1

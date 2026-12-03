@@ -12,7 +12,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
 
 const load = (name) => import(pathToFileURL(path.join(workerData.modulesDir, name)).href);
-const { createRuntime } = await load('adapter.mjs');
+const { createRuntime, loadWasmAsset } = await load('adapter.mjs');
 const { ImageFs } = await load('vfs.mjs');
 const { SabTty } = await load('tty-host.mjs');
 
@@ -21,10 +21,20 @@ const manifest = JSON.parse(fs.readFileSync(path.join(workerData.imageDir, 'mani
 const blob = fs.readFileSync(path.join(workerData.imageDir, manifest.blob || 'image.bin'));
 const image = { manifest, blob, fs: new ImageFs(manifest, blob) };
 
+/* Node mirrors the browser Worker: prefer the gzip asset, fall back to the
+ * raw .wasm if the .gz is absent or cannot be inflated. */
+const agentAsset = await loadWasmAsset({
+	gzBytes: workerData.agentGzPath && fs.existsSync(workerData.agentGzPath)
+		? fs.readFileSync(workerData.agentGzPath) : null,
+	bytes: fs.readFileSync(workerData.agentPath),
+}, 'uya-agent-tui');
+
 const rt = await createRuntime({
 	c6osWasm: fs.readFileSync(workerData.c6osPath),
 	guestWasm: fs.readFileSync(workerData.guestPath),
-	agentWasm: fs.readFileSync(workerData.agentPath),
+	agentWasm: agentAsset.bytes,
+	agentWasmEncoding: agentAsset.encoding,
+	agentWasmTransferBytes: agentAsset.transferBytes,
 	image,
 	fs: image.fs,
 	tty,
@@ -35,6 +45,8 @@ parentPort.postMessage({
 	envImports: rt.envImports,
 	kernelMemory: rt.kernelMemory.buffer.byteLength,
 	guestMemory: rt.guestMemory.buffer.byteLength,
+	agentEncoding: agentAsset.encoding,
+	agentTransferBytes: agentAsset.transferBytes,
 });
 try {
 	const result = rt.run();

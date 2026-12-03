@@ -42,6 +42,90 @@ const E = {
 
 const AT_FDCWD = -100;
 
+/* -------------------------------------------------------------------------
+ * Wasm delivery assets.
+ *
+ * The uya-agent module is 44.8 MB raw.  It ships next to the raw file as a
+ * gzip file (`uya-agent-tui.wasm.gz`, magic 1f 8b) because GitHub Pages has
+ * no content-encoding negotiation: `fetch()` downloads the .gz as an ordinary
+ * application/gzip file and the page inflates it with the platform
+ * DecompressionStream('gzip') (Node >= 18 and Chromium).  Every path here
+ * falls back to the raw .wasm if the .gz is missing or decompression fails.
+ * ---------------------------------------------------------------------- */
+export const wasmAssetLoad = {
+	gzipAttempts: 0,
+	gzipHits: 0,
+	gzipBytes: 0,
+	gzipErrors: [],
+	rawHits: 0,
+	rawBytes: 0,
+};
+
+export function isGzipBytes(bytes) {
+	return !!bytes && bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+export async function gunzipBytes(bytes) {
+	if (!isGzipBytes(bytes)) throw new Error('gzip magic 1f 8b missing');
+	if (typeof DecompressionStream !== 'function') {
+		throw new Error('DecompressionStream is unavailable');
+	}
+	const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+	return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/* Load one wasm asset, preferring gzip.
+ *   { gzBytes, bytes }  in-memory sources (Node)
+ *   { gzUrl, url }      URL sources (browser Worker / page)
+ * Returns { bytes, encoding: 'gzip'|'raw', transferBytes, label }.
+ */
+export async function loadWasmAsset(source, label = 'wasm') {
+	source = source || {};
+	let gzBytes = source.gzBytes ? new Uint8Array(source.gzBytes) : null;
+	if (gzBytes) {
+		wasmAssetLoad.gzipAttempts += 1;
+		try {
+			const bytes = await gunzipBytes(gzBytes);
+			if (!bytes.length) throw new Error('decompressed to 0 B');
+			wasmAssetLoad.gzipHits += 1;
+			wasmAssetLoad.gzipBytes += gzBytes.length;
+			return { bytes, encoding: 'gzip', transferBytes: gzBytes.length, label };
+		} catch (err) {
+			wasmAssetLoad.gzipErrors.push(label + ': ' + ((err && err.message) || err));
+		}
+	}
+	if (source.gzUrl) {
+		wasmAssetLoad.gzipAttempts += 1;
+		try {
+			const res = await fetch(source.gzUrl, { cache: 'no-store' });
+			if (!res.ok) throw new Error('fetch ' + source.gzUrl + ': HTTP ' + res.status);
+			gzBytes = new Uint8Array(await res.arrayBuffer());
+			const bytes = await gunzipBytes(gzBytes);
+			if (!bytes.length) throw new Error('decompressed to 0 B');
+			wasmAssetLoad.gzipHits += 1;
+			wasmAssetLoad.gzipBytes += gzBytes.length;
+			return { bytes, encoding: 'gzip', transferBytes: gzBytes.length, label };
+		} catch (err) {
+			wasmAssetLoad.gzipErrors.push(label + ': ' + ((err && err.message) || err));
+		}
+	}
+	if (source.bytes) {
+		const bytes = new Uint8Array(source.bytes);
+		wasmAssetLoad.rawHits += 1;
+		wasmAssetLoad.rawBytes += bytes.length;
+		return { bytes, encoding: 'raw', transferBytes: bytes.length, label };
+	}
+	if (source.url) {
+		const res = await fetch(source.url, { cache: 'no-store' });
+		if (!res.ok) throw new Error('fetch ' + source.url + ': HTTP ' + res.status);
+		const bytes = new Uint8Array(await res.arrayBuffer());
+		wasmAssetLoad.rawHits += 1;
+		wasmAssetLoad.rawBytes += bytes.length;
+		return { bytes, encoding: 'raw', transferBytes: bytes.length, label };
+	}
+	throw new Error(label + ': no wasm asset source (need gzUrl/url or gzBytes/bytes)');
+}
+
 /* X4c: the shell builtin `uya-agent` asks c6os to load/start the prebuilt
  * uya-agent module through the kernel's own c6os_module_* lifecycle.  The
  * request crosses the guest boundary as one x86-64 syscall number; the x64
@@ -115,6 +199,12 @@ export class Runtime {
 		/* X4c module lifecycle: the agent image is kept out-of-band because
 		 * c6os's 2 MiB linear memory cannot hold a 44.8 MB wasm module. */
 		this.agentWasmBytes = options.agentWasm ? new Uint8Array(options.agentWasm) : null;
+		this.agentWasmEncoding = this.agentWasmBytes
+			? (options.agentWasmEncoding || 'raw') : null;
+		this.agentWasmTransferBytes = this.agentWasmBytes
+			? (Number.isFinite(options.agentWasmTransferBytes)
+				? options.agentWasmTransferBytes : this.agentWasmBytes.length)
+			: 0;
 		this.agentWebModule = null;
 		this.moduleRecords = new Map();
 		this.nextModuleId = 1;
@@ -866,6 +956,7 @@ export class Runtime {
 				guestCalls: 0, started: false,
 			});
 			this.log(`[c6os] module_load id=${id} name=${name} bytes=${bytes.length} ` +
+				`encoding=${this.agentWasmEncoding} transfer=${this.agentWasmTransferBytes} ` +
 				`memory=${memRef.mem.buffer.byteLength} imports=linux.syscall`);
 			return id;
 		} catch (err) {
@@ -1039,6 +1130,8 @@ export class Runtime {
 			syscalls,
 			traps: this.counters.traps,
 			moduleRuns: this.moduleRuns.slice(),
+			agentWasmEncoding: this.agentWasmEncoding,
+			agentWasmTransferBytes: this.agentWasmTransferBytes,
 		};
 	}
 }
