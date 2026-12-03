@@ -10096,8 +10096,10 @@ static const char s3_prd[] =
 __attribute__((section(".flash.rodata"), used))
 static const char s3_prh[] =
     "[pr] HIT ch=%u da=%08x%04x bssid=%08x%04x ssid=%s rssi=%d m=%u\n";
+/* §4482 `a=` 是本条 probe 的臂（W=通配 / D=定向 weforpay.com）：
+ * 每条信道都应各出现一次 W 和 D，用来和 `[p0k] tx=` 逐信道对账。 */
 __attribute__((section(".flash.rodata"), used))
-static const char s3_prt[] = "[pr] tx ch=%u n=%u r=%d\n";
+static const char s3_prt[] = "[pr] tx ch=%u n=%u r=%d a=%c\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_prn[] = "[pr] nosrc ch=%u\n";
 __attribute__((section(".flash.rodata"), used))
@@ -10959,7 +10961,7 @@ static void s3_chan_sweep_ex(u32 probes)
             int pr0 = s3_dir_probe(ch);
             pn = 1u;
             ptx = ptx + 1u;
-            if (pass == 0u) { s3_ets_printf(s3_prt, ch, 1u, pr0); }
+            if (pass == 0u) { s3_ets_printf(s3_prt, ch, 1u, pr0, (u32)'D'); }
         }
         {
         u32 tlast = t0;
@@ -10997,7 +10999,7 @@ static void s3_chan_sweep_ex(u32 probes)
                 int pr1 = s3_dir_probe(ch);
                 pn = 2u;
                 ptx = ptx + 1u;
-                if (pass == 0u) { s3_ets_printf(s3_prt, ch, 2u, pr1); }
+                if (pass == 0u) { s3_ets_printf(s3_prt, ch, 2u, pr1, (u32)'D'); }
             }
             if ((t - tp) >= (S3_CC_PER_MS * 2u)) {         /* 每 2ms 泵一次 */
                 tp = t;
@@ -11109,8 +11111,27 @@ static void s3_chan_sweep_ex(u32 probes)
  *   `[cen1] ch=N bcn=.. prb=.. n_bssid=.. f=..`  逐信道 RX 健康度 + 堆水位
  *   `[plow] f=..`                堆阈值停发（把内存留给 AUTH/握手）
  * ========================================================================== */
-#define S3_HUNT_DWELL_MS 600u       /* 每信道驻留 = 2 条 probe × 300 ms */
-#define S3_HUNT_GAP_MS   300u       /* 驻留中点的第二条 probe */
+/* §4482 ★★★★★ **收官轮驻留预算：ch13 占 50%，其余 12 信道均分 50%。**
+ *
+ * 目标 `weforpay.com` 最后一次出现是 **ch13/40D/-51 dBm**（IDF 09:32 扫到并
+ * 连上），所以 ch13 必须拿到最多的 probe 事件；同时 P0 要求每个信道都在
+ * **同一次驻留里**发通配 W 和定向 D，做"隐藏 SSID AP 只回答定向 probe"
+ * 的同轮对照。
+ *
+ * 条数必须服从私有堆：真板实测每条 probe 净耗 **432 B**，开机余量
+ * ~22.3 KB、堆闸门 7000 B ⇒ **一条命最多 ~35 条**。52 条（13×4）在一条命里
+ * 发不完，硬发只会让堆在轮到 ch13 之前见底（§4480 的教训）。因此：
+ *   · **ch13 先跑**：`S3_HUNT13_N`(10) 个事件 × `S3_HUNT13_GAP_MS`(200 ms)
+ *     ⇒ 10 条 probe（W/D 交替），把探针放在堆最充裕时；
+ *   · 其余 12 信道各 1 个事件、事件内 **W 后紧跟 D** ⇒ 24 条；
+ *   · 合计 34 条 ≈ 14.7 KB，留 ~1 KB 余量给本轮的其它分配。
+ * 驻留：ch13 = `S3_HUNT13_MS`(4200)（前 2 s 每 200 ms 一发、后 2.2 s 静听，
+ * 覆盖"间歇 AP 只在特定时刻可闻"）；其余每个 = `S3_HUNT_OTH_MS`(350)，
+ * 12×350 = 4200 ⇒ **ch13 恰好占总驻留 50%**。 */
+#define S3_HUNT13_MS     4200u      /* ch13 驻留（= 一轮总驻留的 50%） */
+#define S3_HUNT13_GAP_MS 200u       /* ch13 probe 事件间隔（150~250 ms 区间内） */
+#define S3_HUNT13_N      10u        /* ch13 probe 事件数（W/D 交替 ⇒ 10 条） */
+#define S3_HUNT_OTH_MS   350u       /* 其余 12 信道各 350 ms（12×350=4200） */
 #define S3_HUNT_IT_MAX   40000000u  /* ccount 停摆兜底（≈10 s @4M iter/s） */
 
 __attribute__((section(".bss")))
@@ -11175,13 +11196,16 @@ static void s3_hunt_tune(u32 ch)
  * 路径不跑 ⇒ 帧缓冲回不来）。留 7000 B 给命中后的 AUTH/assoc/握手
  * （assoc req 104B + 节点 968B + 四个 EAPOL 帧），低于它就只收不发。
  *
- * §4481 ★ **默认构建就走通配 probe，不再有 #ifdef 分支**：四臂实验已定案
- * "广播 + 通配 SSID 是唯一能拿到响应的臂"，定向 `weforpay.com` 在这里
- * 只是"一种 SSID"，对发现目标毫无优势。`S3_P0ABC` 现在只保留诊断
- * （`[p0a..h]`/逐字节 dump/四臂入口），不影响本函数的发送内容。 */
+ * §4481 ★ **发送内容不再有 #ifdef 分支**：四臂实验已定案"广播 + 通配 SSID
+ * 是唯一稳定拿到响应的臂"，但隐藏 SSID 的 AP 有时只回答"定向" probe，
+ * 所以 §4482 起由调用者用 `arm` 显式选：`'W'` = 通配广播（SSID IE 长度 0）、
+ * `'D'` = 定向广播（SSID IE = `weforpay.com`，长度 12）。两臂走**同一条**
+ * 发送接口/同一条 kick 闸门（`s3_tx_probe_kick()` 只看 fc=0x0040），
+ * 所以同轮对比只差 SSID IE 这一个变量。
+ * `S3_P0ABC` 仍然只保留四臂实验的诊断（`[p0a..h]`/逐字节 dump）。 */
 static int s3_p0_send(u32 arm);
 __attribute__((section(".flash.text"), noinline))
-static u32 s3_hunt_probe(u32 ch, u32 n)
+static u32 s3_hunt_probe(u32 ch, u32 n, u32 arm)
 {
     int r;
 
@@ -11193,9 +11217,9 @@ static u32 s3_hunt_probe(u32 ch, u32 n)
         return 0u;
     }
     s3_hunt_tune(ch);                   /* 每条 probe 前重钉该信道 */
-    /* §4481 通配广播 probe（DA/BSSID 广播、SSID IE 长度 0）——**无条件**，
-     * 已被 P0 四臂证明是本镜像唯一能拿到 probe response 的构造。 */
-    r = s3_p0_send((u32)'W');
+    /* §4482 由调用者选臂：W = DA/BSSID 广播 + SSID IE 长度 0；
+     * D = 同样的广播 DA/BSSID，只把 SSID IE 换成 12 字节 weforpay.com。 */
+    r = s3_p0_send(arm);
     if (r >= 0) {
         if (r != 0) {
             /* §4471 构造/入队失败：把 type-3 池与私有堆的现场打出来
@@ -11214,7 +11238,7 @@ static u32 s3_hunt_probe(u32 ch, u32 n)
                 if (e != (void *)0) { s3_eb_give(3u, (u32)e); }
             }
         }
-        s3_ets_printf(s3_prt, ch, n, r);
+        s3_ets_printf(s3_prt, ch, n, r, arm);
     }
     return 1u;
 }
@@ -11542,85 +11566,114 @@ static void s3_p0abc_exp(void)
 }
 #endif /* S3_P0ABC */
 
-/* §4474 **全信道猎捕**：每轮 ch1..ch13，每信道驻留 600 ms，
- * 起点/中点各发 1 条定向 probe，逐信道记录 RX 健康度与堆水位。
- * 命中 `[pr] HIT`/`[cs] HIT` 后立即 break，RF 留在命中信道，
- * 由外层 `s3_conn_once()` → `s3_direct_ch_once(ch)` 走既有握手链。 */
+/* §4482 单信道驻留：调谐 → 在 t=0,gap,2gap… 发 `npts` 个 probe 事件 →
+ * 收满 `dwell_ms`。`pair`=1 时每个事件 = 通配 W + 定向 D **背靠背**
+ * （P0 同轮对照：DA/BSSID/速率/接口全同，只差 SSID IE 一个变量）；
+ * `pair`=0 时事件内交替 W/D（ch13 长驻留，省堆）。`nbase` 只用于
+ * `[pr] tx n=` 的流水号。返回本信道通过堆闸门的 probe 事件数。
+ * 驻留期间的 RX 泵与 §4451 时间基准停摆保险完全沿用旧逻辑；
+ * 本函数只读计数器，`[cen1]`/`[p0k]` 按本信道增量打印。 */
 __attribute__((section(".flash.text"), noinline))
-static void s3_cen_pass(void)
+static u32 s3_hunt_chan(u32 ch, u32 dwell_ms, u32 npts, u32 gap_ms, u32 pair,
+                        u32 nbase)
 {
     extern u32 s3_w2c_ccount_now(void);
     extern void s3_wifi_isr_poll(void);
     extern void s3_wifi_isr_dispatch(void);
     extern int phy_get_rssi(void);
-    u32 ch, t0, tp, tlast, it, pn, ptx = 0u;
+    u32 k = 0u, ptx = 0u, t0, tp, tlast, it, b0, p0;
+    u32 r0 = s_p0_rsp, a0 = s_p0_any, t0p = s_p0_txd;
+
+    s3_hunt_tune(ch);               /* 先把射频切到本信道再开驻留 */
+    b0 = s_cs_h[6];
+    p0 = s_cs_h[7];
+    t0 = s3_w2c_ccount_now();
+    tp = t0;
+    tlast = t0;
+    it = 0u;
+    for (;;) {
+        u32 t = s3_w2c_ccount_now();
+        if ((t - t0) >= (S3_CC_PER_MS * dwell_ms)) { break; }
+        it = it + 1u;
+        /* §4451 同款时间基准停摆保险：ccount 连续两次读到同一个值
+         * 就每 256 次轮询手动泵一遍 RX；另有纯迭代上限兜底。 */
+        if (t == tlast) {
+            if ((it & 0xFFu) == 0u) {
+                s3_wifi_isr_poll();
+                s3_wifi_isr_dispatch();
+            }
+        } else {
+            tlast = t;
+        }
+        if (it > S3_HUNT_IT_MAX) { break; }
+        /* 事件调度：第 k 个事件在 t0 + k*gap 发出（k=0 ⇒ 一进循环就发）。 */
+        if (k < npts && (t - t0) >= (S3_CC_PER_MS * gap_ms * k)) {
+            if (pair != 0u) {
+                ptx = ptx + s3_hunt_probe(ch, nbase + k, (u32)'W');
+                ptx = ptx + s3_hunt_probe(ch, nbase + k, (u32)'D');
+            } else if ((k & 1u) == 0u) {
+                ptx = ptx + s3_hunt_probe(ch, nbase + k, (u32)'W');
+            } else {
+                ptx = ptx + s3_hunt_probe(ch, nbase + k, (u32)'D');
+            }
+            k = k + 1u;
+        }
+        if ((t - tp) >= (S3_CC_PER_MS * 2u)) {
+            tp = t;
+            s3_wifi_isr_poll();
+            s3_wifi_isr_dispatch();
+        }
+    }
+    s3_d6_timer_drain();
+    /* 逐信道 RX 健康度：`bcn/prb` 是本信道驻留的增量，
+     * `n_bssid` 是本轮累计 distinct BSSID，`f` 是私有堆空闲字节。
+     * 目标 AP 换信道/换时刻都能从这一串里看出来。 */
+    s3_ets_printf(s3_cen1f, ch, s_cs_h[6] - b0, s_cs_h[7] - p0,
+                  s_cen_cn, phy_get_rssi(), (int)s3_wh_free());
+    /* §4481/§4482 **本信道判据行（无条件，收官轮的核心证据）**：
+     *   rsp > 0 ⇒ 有 AP 听见了本信道的 W/D probe 并回帧（`[p0r]` 给出
+     *             BSSID/SSID/RSSI，`[pr]` 给出信道）；
+     *   tx      ⇒ 本信道真正交给 MAC 的 probe request 条数，应与本信道
+     *             `[pr] tx` 的条数一致（判据 A）；
+     *   any     ⇒ 任何 DA 的 probe response（RX 活性对照）；
+     *   f       ⇒ 本信道驻留后的私有堆余量。
+     * 只读计数，不改描述符、不改派发闸门。 */
+    s3_ets_printf(s3_p0kf, ch, s_p0_rsp - r0,
+                  s_p0_any - a0, s_p0_txd - t0p, (int)s3_wh_free());
+    return ptx;
+}
+
+/* §4482 **收官猎捕**：ch13 优先（50% 驻留、10 条 W/D 交替），随后
+ * ch1..ch12 各 1 次"通配 W + 定向 D"背靠背对照（每信道 350 ms）。
+ * 命中 `[pr] HIT`/`[cs] HIT` 后立即 break，RF 留在命中信道，
+ * 由外层 `s3_conn_once()` → `s3_direct_ch_once(ch)` 走既有握手链
+ * （P3：同一轮内 `[ack]/[d6]/assoc/[w2]/connect status` 取证）。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_cen_pass(void)
+{
+    u32 ch, n, ptx = 0u;
 
     g_s3_ap_ch = 0u;                    /* 每轮重新判定命中 */
     s_cs_h[6] = 0u;                     /* 本轮原始 beacon 数 */
     s_cs_h[7] = 0u;                     /* 本轮原始 probe-resp 数 */
     s_cen_bm = 0u;                      /* 本轮 distinct 计数从 0 起 */
     s_cen_cn = 0u;
-    s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (1u << 24u);
+    s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (13u << 24u);
 
-    for (ch = 1u; ch <= 13u; ch++) {
-        u32 b0, p0, t0p;
-        u32 r0 = s_p0_rsp, a0 = s_p0_any;
-
-        t0p = s_p0_txd;                 /* 本信道发射前快照（判据 A 对账） */
-        s3_hunt_tune(ch);               /* 先把射频切到本信道再开驻留 */
-        b0 = s_cs_h[6];
-        p0 = s_cs_h[7];
-        ptx = ptx + s3_hunt_probe(ch, 1u);
-        pn = 0u;
-        t0 = s3_w2c_ccount_now();
-        tp = t0;
-        tlast = t0;
-        it = 0u;
-        for (;;) {
-            u32 t = s3_w2c_ccount_now();
-            if ((t - t0) >= (S3_CC_PER_MS * S3_HUNT_DWELL_MS)) { break; }
-            it = it + 1u;
-            /* §4451 同款时间基准停摆保险：ccount 连续两次读到同一个值
-             * 就每 256 次轮询手动泵一遍 RX；另有纯迭代上限兜底。 */
-            if (t == tlast) {
-                if ((it & 0xFFu) == 0u) {
-                    s3_wifi_isr_poll();
-                    s3_wifi_isr_dispatch();
-                }
-            } else {
-                tlast = t;
-            }
-            if (it > S3_HUNT_IT_MAX) { break; }
-            /* §4480 驻留中点不再补第二条 probe：每条净耗 ~432 B 私有堆，
-             * 2 条/信道只能撑 1 轮多，1 条/信道能撑 2~3 轮；而通配 probe
-             * 一条就足以让本信道所有 AP 回应，第二条的边际收益接近 0。 */
-            if (pn == 0u && (t - t0) >= (S3_CC_PER_MS * S3_HUNT_GAP_MS)) {
-                pn = 1u;
-            }
-            if ((t - tp) >= (S3_CC_PER_MS * 2u)) {
-                tp = t;
-                s3_wifi_isr_poll();
-                s3_wifi_isr_dispatch();
-            }
+    /* ① ch13 优先：目标最后已知信道（09:32 IDF 在 ch13 扫到并连上）。
+     * 10 个事件 × 200 ms，W/D 交替，占本轮总驻留的 50%。 */
+    ptx = ptx + s3_hunt_chan(13u, S3_HUNT13_MS, S3_HUNT13_N,
+                             S3_HUNT13_GAP_MS, 0u, 1u);
+    n = S3_HUNT13_N;
+    /* ② 其余 12 信道：每个 350 ms，事件内 W+D 背靠背（P0 同轮对照）。
+     * 堆预算 34 条 = 10(ch13) + 12×2，正好在 7000 B 闸门之上。 */
+    if (g_s3_ap_ch == 0u) {
+        for (ch = 1u; ch <= 12u; ch++) {
+            ptx = ptx + s3_hunt_chan(ch, S3_HUNT_OTH_MS, 1u, 0u, 1u, n + 1u);
+            n = n + 2u;
+            /* 命中：RF 已在本信道，立刻回外层 `s3_conn_once()`。 */
+            if (g_s3_ap_ch != 0u) { break; }
         }
-        s3_d6_timer_drain();
-        /* 逐信道 RX 健康度：`bcn/prb` 是本信道驻留的增量，
-         * `n_bssid` 是本轮累计 distinct BSSID，`f` 是私有堆空闲字节。
-         * 目标 AP 换信道/换时刻都能从这一串里看出来。 */
-        s3_ets_printf(s3_cen1f, ch, s_cs_h[6] - b0, s_cs_h[7] - p0,
-                      s_cen_cn, phy_get_rssi(), (int)s3_wh_free());
-        /* §4481 **本信道判据行（无条件，默认构建的核心证据）**：
-         *   rsp > 0 ⇒ 有 AP 听见了我们的通配 probe 并回帧（`[p0r]` 给出
-         *             BSSID/SSID/RSSI）；
-         *   tx      ⇒ 本信道真正交给 MAC 的 probe request 条数，应与
-         *             本信道 `[pr] tx` 的条数一致（判据 A）；
-         *   any     ⇒ 任何 DA 的 probe response（RX 活性对照）；
-         *   f       ⇒ 本信道驻留后的私有堆余量。
-         * 只读计数，不改描述符、不改派发闸门。 */
-        s3_ets_printf(s3_p0kf, ch, s_p0_rsp - r0,
-                      s_p0_any - a0, s_p0_txd - t0p, (int)s3_wh_free());
-        /* 命中：RF 已在本信道，立刻回外层 `s3_conn_once()` 走 AUTH/握手。 */
-        if (g_s3_ap_ch != 0u) { break; }
     }
     s_cs_apn = s_cs_apn & 0x00FFFFFFu;   /* 关窗口 */
     if (ptx != 0u) { s3_probe_eb_recycle(); }
