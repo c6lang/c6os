@@ -16,9 +16,14 @@
  *     -EFAULT, not a trap;
  *   - brk / rt_sigaction / rt_sigprocmask -> -ENOSYS (the legacy dispatcher's
  *     fake success must not leak through this entry);
- *   - socket client subset: 41/42/44/45/55 map to the legacy socket
- *     implementation (44 sendto -> legacy 46, 45 recvfrom -> legacy 47),
- *     while 43/46/47/48/49/50/51/52/53/54/288/299 stay -ENOSYS;
+ *   - socket client subset: 41/42/44/45/54/55 map to the legacy socket
+ *     implementation (44 sendto -> legacy 46, 45 recvfrom -> legacy 47);
+ *     54 setsockopt is handled by the canonical entry with x64 optval/optlen
+ *     semantics (TCP_NODELAY / SO_KEEPALIVE / SO_RCVTIMEO / SO_SNDTIMEO only),
+ *     while 43/46/47/48/49/50/51/52/53/288/299 stay -ENOSYS;
+ *   - open(2) reuses the openat host channel with AT_FDCWD and returns a real
+ *     fd; readlinkat(267) copies link bytes without a trailing NUL and applies
+ *     Linux truncation for short buffers;
  *   - exit / exit_group only record the low 8 bits and return 0, so a host
  *     bridge can raise its GuestExit sentinel; `linux_exit_code()` reads it;
  *   - getcwd returns the Linux length *including* the trailing NUL.
@@ -66,6 +71,8 @@ const E = Object.freeze({
 	EINVAL: 22,
 	ENOSYS: 38,
 	ERANGE: 34,
+	ENOENT: 2,
+	ENOPROTOOPT: 92,
 });
 
 /* x86_64 numbers that must be rejected even though the *legacy* dispatcher
@@ -83,7 +90,6 @@ const REJECT_NRS = new Map([
 	[51, 'getsockname'],
 	[52, 'getpeername'],
 	[53, 'socketpair'],
-	[54, 'setsockopt'],
 	[288, 'accept4'],
 	[299, 'recvmmsg'],
 ]);
@@ -106,12 +112,23 @@ const state = {
 	nowCalls: 0,
 	hostExit: null, // set if the kernel calls c6_wasm_exit (it must not)
 	getcwdCalls: 0,
+	fsOpenCalls: [], // fake c6_wasm_fs_open invocations, in order
+	readlinkCalls: [], // fake c6_wasm_fs_readlinkat invocations, in order
+	setsockoptCalls: [], // fake c6_wasm_setsockopt invocations, in order
 	socketCalls: [], // fake c6_wasm_socket_* invocations, in order
 	socketRecvPayload: Buffer.from('pong!', 'latin1'),
 	traps: [],
 };
 
 let nowNanos = 1700000000n * 1000000000n; // 2023-11-14T22:13:20Z
+
+/* Deterministic fake readlink targets.  The canonical entry must copy exactly
+ * these bytes (no NUL) and truncate to bufsiz like Linux. */
+const READLINK_TARGET = 'target-link-long';
+const READLINK_TARGETS = new Map([
+	['/tmp/c6os-link', READLINK_TARGET],
+	['/proc/self/exe', '/usr/local/bin/uya-agent'],
+]);
 
 function kernelMem() {
 	return new Uint8Array(state.kernel.exports.memory.buffer);
@@ -194,12 +211,48 @@ const c6env = {
 	c6_wasm_module_step: () => -E.ENOSYS,
 	c6_wasm_module_exit: () => -E.ENOSYS,
 
-	c6_wasm_fs_open: () => -E.ENOSYS,
+	/* File host imports: deterministic fake for open(2)/readlinkat(267).  The
+	 * kernel validates guest/kernel pointers; this fake validates the kernel
+	 * side again and records exactly what the canonical handler passed. */
+	c6_wasm_fs_open: (dirfd, path, pathlen, flags, mode) => {
+		const p = path >>> 0;
+		const n = pathlen >>> 0;
+		if (!kernelRangeOk(p, n + 1)) return -E.EFAULT;
+		const name = Buffer.from(kernelMem().subarray(p, p + n)).toString('latin1');
+		state.fsOpenCalls.push({
+			dirfd: dirfd | 0,
+			path: name,
+			flags: flags | 0,
+			mode: mode >>> 0,
+		});
+		return name === '/tmp/c6os-missing' ? -E.ENOENT : 9;
+	},
 	c6_wasm_fs_read: () => -E.ENOSYS,
 	c6_wasm_fs_write: () => -E.ENOSYS,
 	c6_wasm_fs_close: () => -E.ENOSYS,
 	c6_wasm_fs_fstat: () => -E.ENOSYS,
 	c6_wasm_fs_lseek: () => BigInt(-E.ENOSYS), // i64 return must be BigInt
+	c6_wasm_fs_readlinkat: (dirfd, path, pathlen, buf, bufsiz) => {
+		const p = path >>> 0;
+		const n = pathlen >>> 0;
+		const b = buf >>> 0;
+		const size = bufsiz >>> 0;
+		if (!kernelRangeOk(p, n + 1)) return -E.EFAULT;
+		if (!kernelRangeOk(b, size)) return -E.EFAULT;
+		const name = Buffer.from(kernelMem().subarray(p, p + n)).toString('latin1');
+		state.readlinkCalls.push({
+			dirfd: dirfd | 0,
+			path: name,
+			buf: b,
+			bufsiz: size,
+		});
+		const target = READLINK_TARGETS.get(name);
+		if (target === undefined) return -E.ENOENT;
+		const bytes = Buffer.from(target, 'latin1');
+		const count = Math.min(bytes.length, size);
+		if (count > 0) kernelMem().set(bytes.subarray(0, count), b);
+		return count;
+	},
 
 	/* Socket host imports: deterministic fake transport. Every call is
 	 * recorded so the gate can assert the canonical number mapping. */
@@ -269,6 +322,22 @@ const c6env = {
 			args: [fd >>> 0, level >>> 0, optname >>> 0, vp, lp],
 		});
 		return 0;
+	},
+	c6_wasm_setsockopt: (fd, level, optname, optval, optlen) => {
+		const vp = optval >>> 0;
+		const n = optlen >>> 0;
+		if (!kernelRangeOk(vp, n)) return -E.EFAULT;
+		state.setsockoptCalls.push({
+			name: 'setsockopt',
+			args: [fd >>> 0, level >>> 0, optname >>> 0, vp, n],
+		});
+		if (
+			(level === 1 && (optname === 9 || optname === 20 || optname === 21)) ||
+			(level === 6 && optname === 1)
+		) {
+			return 0;
+		}
+		return -E.ENOPROTOOPT;
 	},
 
 	__c6_th_join_all: () => {},
@@ -346,6 +415,40 @@ function expectSocketCall(label, name, expectedArgs) {
 		);
 	}
 	ok(label, `${name}(${actual.join(', ')})`);
+	return call;
+}
+
+function expectSetSockoptCall(label, expectedArgs) {
+	const call = state.setsockoptCalls[state.setsockoptCalls.length - 1];
+	if (!call || call.name !== 'setsockopt') {
+		fail(`${label}: last host setsockopt call was ${call ? call.name : 'none'}`);
+	}
+	const actual = call.args.map((value) => value >>> 0);
+	const wanted = expectedArgs.map((value) => value >>> 0);
+	if (
+		actual.length !== wanted.length ||
+		actual.some((value, index) => value !== wanted[index])
+	) {
+		fail(`${label}: setsockopt args [${actual.join(', ')}], want [${wanted.join(', ')}]`);
+	}
+	ok(label, `setsockopt(${actual.join(', ')})`);
+	return call;
+}
+
+function expectLastFsOpen(label, expected) {
+	const call = state.fsOpenCalls[state.fsOpenCalls.length - 1];
+	if (!call) fail(`${label}: c6_wasm_fs_open was never called`);
+	if (
+		call.dirfd !== expected.dirfd ||
+		call.path !== expected.path ||
+		call.flags !== expected.flags ||
+		call.mode !== expected.mode
+	) {
+		fail(
+			`${label}: fs_open ${JSON.stringify(call)}, want ${JSON.stringify(expected)}`
+		);
+	}
+	ok(label, `fs_open(${call.dirfd}, ${JSON.stringify(call.path)}, ${call.flags}, ${call.mode})`);
 	return call;
 }
 
@@ -483,6 +586,89 @@ async function main() {
 	expectInt('getcwd(buf, size=4097)', call(79, CWD_PTR, 4097), -E.EINVAL);
 	expectInt('getcwd(bad-ptr, 64)', call(79, 0xfffff000, 64), -E.EFAULT);
 	if (state.getcwdCalls < 1) fail('c6_wasm_fs_getcwd was never called');
+
+	/* ---- 4b. open(2) / readlinkat(267) -------------------------------- */
+	const OPEN_PATH = SCRATCH + 960;
+	const OPEN_MISSING = SCRATCH + 1024;
+	const LINK_PATH = SCRATCH + 1088;
+	const LINK_BUF = SCRATCH + 1152;
+	kernelMem().set(Buffer.from('/tmp/c6os-open\0', 'latin1'), OPEN_PATH);
+	kernelMem().set(Buffer.from('/tmp/c6os-missing\0', 'latin1'), OPEN_MISSING);
+	kernelMem().set(Buffer.from('/tmp/c6os-link\0', 'latin1'), LINK_PATH);
+
+	state.fsOpenCalls.length = 0;
+	expectInt('open(path, O_RDONLY)', call(2, OPEN_PATH, 0, 0), 9);
+	expectLastFsOpen('open(2) -> c6_wasm_fs_open', {
+		dirfd: -100,
+		path: '/tmp/c6os-open',
+		flags: 0,
+		mode: 0,
+	});
+	expectInt('open(path, O_CREAT, 0600)', call(2, OPEN_PATH, 0x40, 0o600), 9);
+	expectLastFsOpen('open(2) flags/mode preserved', {
+		dirfd: -100,
+		path: '/tmp/c6os-open',
+		flags: 0x40,
+		mode: 0o600,
+	});
+	expectInt('open(missing path)', call(2, OPEN_MISSING, 0, 0), -E.ENOENT);
+	expectInt('open(NULL path)', call(2, 0, 0, 0), -E.EFAULT);
+	expectInt('open(bad path ptr)', call(2, 0xfffffff0, 0, 0), -E.EFAULT);
+	expectInt('open(path, access-mode 3)', call(2, OPEN_PATH, 3, 0), -E.EINVAL);
+
+	state.readlinkCalls.length = 0;
+	kernelMem().fill(0xaa, LINK_BUF, LINK_BUF + 64);
+	const linkRet = call(267, -100, LINK_PATH, LINK_BUF, 64);
+	expectInt('readlinkat(AT_FDCWD, link, buf, 64)', linkRet, READLINK_TARGET.length);
+	expectBytes(
+		'readlinkat bytes (no trailing NUL)',
+		Buffer.from(kernelMem().subarray(LINK_BUF, LINK_BUF + linkRet)),
+		Buffer.from(READLINK_TARGET, 'latin1')
+	);
+	expectInt(
+		'readlinkat leaves byte after target untouched',
+		kernelMem()[LINK_BUF + READLINK_TARGET.length],
+		0xaa
+	);
+
+	kernelMem().fill(0xaa, LINK_BUF, LINK_BUF + 8);
+	expectInt(
+		'readlinkat(link, bufsiz=4) truncates',
+		call(267, -100, LINK_PATH, LINK_BUF, 4),
+		4
+	);
+	expectBytes(
+		'readlinkat truncated bytes',
+		Buffer.from(kernelMem().subarray(LINK_BUF, LINK_BUF + 4)),
+		Buffer.from('targ', 'latin1')
+	);
+	expectInt(
+		'readlinkat truncation leaves byte 4 untouched',
+		kernelMem()[LINK_BUF + 4],
+		0xaa
+	);
+	expectInt('readlinkat(bufsiz=0)', call(267, -100, LINK_PATH, LINK_BUF, 0), -E.EINVAL);
+	expectInt('readlinkat(bufsiz=-1)', call(267, -100, LINK_PATH, LINK_BUF, -1), -E.EINVAL);
+	expectInt(
+		'readlinkat(bad buf ptr)',
+		call(267, -100, LINK_PATH, 0xfffffff0, 16),
+		-E.EFAULT
+	);
+	expectInt('readlinkat(missing path)', call(267, -100, OPEN_MISSING, LINK_BUF, 16), -E.ENOENT);
+	expectInt('readlinkat(bad path ptr)', call(267, -100, 0xfffffff0, LINK_BUF, 16), -E.EFAULT);
+	/* Linux ignores dirfd for an absolute path. */
+	expectInt(
+		'readlinkat(bad dirfd, absolute path) succeeds',
+		call(267, 77, LINK_PATH, LINK_BUF, 16),
+		16
+	);
+	const LINK_REL = SCRATCH + 1216;
+	kernelMem().set(Buffer.from('c6os-link\0', 'latin1'), LINK_REL);
+	expectInt(
+		'readlinkat(bad dirfd, relative path)',
+		call(267, 77, LINK_REL, LINK_BUF, 16),
+		-E.EBADF
+	);
 
 	/* ---- 5. fstat(5, tty-fd): 144-byte x64 struct stat ------------------ */
 	kernelMem().fill(0xaa, STAT_PTR, STAT_PTR + 144);
@@ -647,6 +833,99 @@ async function main() {
 	);
 	expectInt('getsockopt wrote optval', readU32(OPTVAL_PTR), 0x12345678);
 	expectInt('getsockopt wrote optlen', readU32(OPTLEN_PTR), 4);
+
+	/* setsockopt(54): x64 fd/level/optname/optval/optlen (optlen is a value). */
+	const SETOPT_TV = SCRATCH + 920;
+	const tv = new DataView(kernelMem().buffer);
+	writeU32(OPTVAL_PTR, 1);
+	state.setsockoptCalls.length = 0;
+	expectInt(
+		'setsockopt(fd=7, IPPROTO_TCP, TCP_NODELAY, &one, 4)',
+		call(54, 7, 6, 1, OPTVAL_PTR, 4),
+		0
+	);
+	expectSetSockoptCall('setsockopt(54) -> c6_wasm_setsockopt', [
+		7,
+		6,
+		1,
+		OPTVAL_PTR,
+		4,
+	]);
+	expectInt(
+		'setsockopt(fd=7, SOL_SOCKET, SO_KEEPALIVE, &one, 4)',
+		call(54, 7, 1, 9, OPTVAL_PTR, 4),
+		0
+	);
+	expectSetSockoptCall('SO_KEEPALIVE -> c6_wasm_setsockopt', [
+		7,
+		1,
+		9,
+		OPTVAL_PTR,
+		4,
+	]);
+	tv.setBigInt64(SETOPT_TV, 120n, true);
+	tv.setBigInt64(SETOPT_TV + 8, 0n, true);
+	expectInt(
+		'setsockopt(fd=7, SOL_SOCKET, SO_RCVTIMEO, timeval(120s), 16)',
+		call(54, 7, 1, 20, SETOPT_TV, 16),
+		0
+	);
+	expectSetSockoptCall('SO_RCVTIMEO -> c6_wasm_setsockopt', [
+		7,
+		1,
+		20,
+		SETOPT_TV,
+		16,
+	]);
+	expectInt(
+		'setsockopt(fd=7, SOL_SOCKET, SO_SNDTIMEO, timeval(120s), 16)',
+		call(54, 7, 1, 21, SETOPT_TV, 16),
+		0
+	);
+	expectSetSockoptCall('SO_SNDTIMEO -> c6_wasm_setsockopt', [
+		7,
+		1,
+		21,
+		SETOPT_TV,
+		16,
+	]);
+
+	/* Unsupported / malformed setsockopt: honest errno, no host call. */
+	let sockoptCallsBefore = state.setsockoptCalls.length;
+	expectInt(
+		'setsockopt(unknown level=999)',
+		call(54, 7, 999, 1, OPTVAL_PTR, 4),
+		-E.ENOPROTOOPT
+	);
+	expectInt(
+		'setsockopt(SOL_SOCKET, unknown optname=99)',
+		call(54, 7, 1, 99, OPTVAL_PTR, 4),
+		-E.ENOPROTOOPT
+	);
+	if (state.setsockoptCalls.length !== sockoptCallsBefore) {
+		fail('unsupported setsockopt must not reach the host channel');
+	}
+	expectInt(
+		'setsockopt(TCP_NODELAY, optlen=2)',
+		call(54, 7, 6, 1, OPTVAL_PTR, 2),
+		-E.EINVAL
+	);
+	expectInt(
+		'setsockopt(TCP_NODELAY, bad optval ptr)',
+		call(54, 7, 6, 1, 0xfffffff0, 4),
+		-E.EFAULT
+	);
+	expectInt(
+		'setsockopt(dead fd=77, TCP_NODELAY)',
+		call(54, 77, 6, 1, OPTVAL_PTR, 4),
+		-E.EBADF
+	);
+	tv.setBigInt64(SETOPT_TV + 8, 2000000n, true);
+	expectInt(
+		'setsockopt(SO_RCVTIMEO, tv_usec=2000000)',
+		call(54, 7, 1, 20, SETOPT_TV, 16),
+		-E.EINVAL
+	);
 
 	/* Negative cases: canonical entry must reject without trapping. */
 	expectInt(

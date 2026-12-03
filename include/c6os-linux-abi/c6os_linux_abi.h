@@ -799,6 +799,9 @@ enum c6os_socket_type {
 #define C6OS_SO_RCVTIMEO 20
 #define C6OS_SO_SNDTIMEO 21
 
+#define C6OS_IPPROTO_TCP 6
+#define C6OS_TCP_NODELAY 1
+
 #define C6OS_SHUT_RD 0
 #define C6OS_SHUT_WR 1
 #define C6OS_SHUT_RDWR 2

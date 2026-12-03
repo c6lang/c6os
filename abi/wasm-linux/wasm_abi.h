@@ -99,6 +99,8 @@ i64 linux_exit_code(void);
 #define LX_ENOTCONN 107
 #define LX_ENOTTY  25
 #define LX_EINTR    4
+#define LX_ENOPROTOOPT 92
+#define LX_EOPNOTSUPP  95
 #endif
 #define WASM_EBADF      LX_EBADF
 #define WASM_EFAULT     LX_EFAULT
@@ -112,6 +114,8 @@ i64 linux_exit_code(void);
 #define WASM_ENOTCONN   LX_ENOTCONN
 #define WASM_ENOTTY     LX_ENOTTY
 #define WASM_EINTR      LX_EINTR
+#define WASM_ENOPROTOOPT LX_ENOPROTOOPT
+#define WASM_EOPNOTSUPP  LX_EOPNOTSUPP
 
 /* ---- 常用 Linux 标志位 ------------------------------------------------ */
 #define WASM_AF_INET      2
@@ -120,10 +124,16 @@ i64 linux_exit_code(void);
 #define WASM_SOCK_DGRAM   2
 #define WASM_SOL_SOCKET   1
 #define WASM_SO_ERROR     4
+#define WASM_SO_KEEPALIVE 9
+#define WASM_SO_RCVTIMEO  20
+#define WASM_SO_SNDTIMEO  21
+#define WASM_IPPROTO_TCP  6
+#define WASM_TCP_NODELAY  1
 #define WASM_AT_FDCWD     (-100)
 #define WASM_O_RDONLY     0
 #define WASM_O_WRONLY     1
 #define WASM_O_RDWR       2
+#define WASM_O_ACCMODE    3u
 #define WASM_O_CREAT     0x40
 #define WASM_O_TRUNC     0x200
 #define WASM_O_APPEND    0x400

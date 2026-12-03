@@ -882,6 +882,30 @@ function fsGetcwd(bufPtr, len) {
   return cwd.length;
 }
 
+/* readlinkat(267): the browser VFS has no symlink objects yet.  Resolve the
+ * path so missing entries get ENOENT (the common /proc/self/exe probe), and
+ * report ENOSYS for anything that would need a real host readlink channel
+ * instead of silently fabricating a target. */
+function fsReadlinkat(dirfd, pathPtr, pathLen, bufPtr, bufsiz) {
+  const raw = cstrFromMemory(kernelMem(), pathPtr, Math.max(0, pathLen) + 1);
+  let base = fsStats.cwd || '/';
+  if (dirfd !== -100) {
+    const dirRec = openFiles.get(dirfd);
+    if (!dirRec || !dirRec.path) return E.EBADF;
+    base = dirRec.dir ? dirRec.path : dirname(dirRec.path);
+  }
+  const path = normPath(base, raw);
+  const ent = vfs.get(path) || vfsStat(path);
+  if (!ent) return E.ENOENT;
+  if (typeof ent.symlink === 'string') {
+    const bytes = enc.encode(ent.symlink);
+    const n = Math.min(bytes.length, bufsiz >>> 0);
+    kcopyIn(bufPtr, bytes.subarray(0, n));
+    return n;
+  }
+  return E.ENOSYS;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Agent (guest) argv / envp / helpers                                       */
 /* ------------------------------------------------------------------------- */
@@ -1657,6 +1681,11 @@ function socketImport(kind, args) {
       fdKinds.delete(fd);
       return netRequest(NET_CMD.CLOSE, [fd], null).ret;
     }
+    case 'setsockopt': {
+      // The browser transport is a WebSocket tunnel; it cannot apply TCP
+      // socket options.  Never acknowledge an option the host cannot honor.
+      return E.ENOPROTOOPT;
+    }
     case 'getsockopt': {
       const fd = args[0] | 0;
       const level = args[1] | 0;
@@ -1761,6 +1790,7 @@ function makeKernelImports() {
     c6_wasm_socket_close: (...a) => kernelSocket('close')(...a),
     c6_wasm_poll_get: (fd) => (isRealMode() ? c6PollGet(fd) : 0),
     c6_wasm_getsockopt: (...a) => (isRealMode() ? socketImport('getsockopt', a) : -38),
+    c6_wasm_setsockopt: (...a) => (isRealMode() ? socketImport('setsockopt', a) : -38),
 
     c6_wasm_fs_open: (...a) => (isRealMode() ? fsOpen(...a) : -38),
     c6_wasm_fs_read: (...a) => (isRealMode() ? fsRead(...a) : -38),
@@ -1769,6 +1799,7 @@ function makeKernelImports() {
     c6_wasm_fs_fstat: (...a) => (isRealMode() ? fsFstat(...a) : -38),
     c6_wasm_fs_lseek: (...a) => (isRealMode() ? fsLseek(...a) : -38n),
     c6_wasm_fs_getcwd: (...a) => (isRealMode() ? fsGetcwd(...a) : -38),
+    c6_wasm_fs_readlinkat: (...a) => (isRealMode() ? fsReadlinkat(...a) : -38),
 
     c6_wasm_module_load: (namePtr, nameLen, bytesPtr, bytesLen) => {
       let name = '';

@@ -17,12 +17,13 @@ import { resolveHost } from './dns.mjs';
 
 export const CMD = Object.freeze({
   SOCKET: 1, CONNECT: 2, SEND: 3, RECV: 4, SENDTO: 5, RECVFROM: 6,
-  CLOSE: 7, GETSOCKOPT: 8, POLL: 9, SETTLS: 10, DNS: 11,
+  CLOSE: 7, GETSOCKOPT: 8, POLL: 9, SETTLS: 10, DNS: 11, SETSOCKOPT: 12,
 });
 export const ERR = Object.freeze({
   EAGAIN: -11, EFAULT: -14, ENOTSOCK: -88, EPIPE: -32, EINVAL: -22,
   EIO: -5, ECONNREFUSED: -111, ETIMEDOUT: -110, ECONNRESET: -104,
   ENETUNREACH: -101, EHOSTUNREACH: -113, EMFILE: -24, EAFNOSUPPORT: -97,
+  ENOPROTOOPT: -92,
 });
 export const TARGET = Object.freeze({
   SAB_SIZE: 256 + 65536 + 65536,
@@ -163,6 +164,12 @@ async function connectProxy(proxy, host, port, wantTls, servername) {
 function attach(s, sock, prefix) {
   s.err = 0; // a failed direct attempt must not poison a successful proxy tunnel
   s.socket = sock;
+  if (s.nodelay !== null) {
+    try { sock.setNoDelay(s.nodelay); } catch { /* best effort */ }
+  }
+  if (s.keepalive !== null) {
+    try { sock.setKeepAlive(s.keepalive); } catch { /* best effort */ }
+  }
   trace('attach fd=' + s.fd + ' state=' + s.state);
   if (prefix && prefix.length) { try { sock.unshift(prefix); } catch { /* best effort */ } }
   sock.on('data', chunk => { s.rx.push(chunk); });
@@ -224,6 +231,8 @@ async function dispatch(cmd, a, req) {
         fd, domain, type, kind: type === 2 ? 'udp' : 'tcp', state: 'new',
         rx: [], pending: [], eof: false, err: 0, wantTls: false, servername: '',
         socket: null, dgram: null, peer: null, nonblocking: true,
+        nodelay: null, keepalive: null, rcvTimeoutMs: null, sndTimeoutMs: null,
+        unsupportedOpts: [],
       };
       if (s.kind === 'udp') {
         s.dgram = dgram.createSocket(domain === 10 ? 'udp6' : 'udp4');
@@ -261,7 +270,12 @@ async function dispatch(cmd, a, req) {
       }
       if (s.state === 'connecting') { s.pending.push(Buffer.from(req)); return { ret: req.length }; }
       if (s.state !== 'connected') return { ret: ERR.EPIPE };
-      s.socket.write(req);
+      const wrote = s.socket.write(req);
+      if (!wrote && s.sndTimeoutMs !== null) {
+        if (s.sndTimeoutMs === 0) return { ret: ERR.EAGAIN };
+        try { await onceEvent(s.socket, 'drain', s.sndTimeoutMs); }
+        catch (e) { return { ret: errno(e) }; }
+      }
       return { ret: req.length };
     }
     case CMD.SENDTO: {
@@ -280,7 +294,9 @@ async function dispatch(cmd, a, req) {
       // The agent's TLS reader treats EAGAIN as a fatal transport error, so
       // wait briefly for the peer's flight instead of returning immediately.
       // This also lets libuv flush UDP writes for guests that spin on recv().
-      const deadline = Date.now() + 5000;
+      // SO_RCVTIMEO overrides the default 5 s adapter wait (0 = poll once).
+      const waitMs = s.rcvTimeoutMs === null ? 5000 : Math.max(0, s.rcvTimeoutMs);
+      const deadline = Date.now() + waitMs;
       while (!s.rx.length && !s.err && !s.eof && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 5));
       }
@@ -301,7 +317,8 @@ async function dispatch(cmd, a, req) {
       const s = sockOf(a[0]);
       // Same blocking wait as CMD.RECV: c6os canonical recvfrom(45) maps to
       // legacy 47 and guests issue it as a blocking read, not a poll.
-      const deadline = Date.now() + 5000;
+      const waitMs = s.rcvTimeoutMs === null ? 5000 : Math.max(0, s.rcvTimeoutMs);
+      const deadline = Date.now() + waitMs;
       while (!s.rx.length && !s.err && !s.eof && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 5));
       }
@@ -315,6 +332,31 @@ async function dispatch(cmd, a, req) {
       head.writeUInt32BE(port, 0);
       const out = Buffer.concat([head, Buffer.from(addr + '\0', 'utf8'), data.subarray(0, n)]);
       return { ret: n, buf: out, aux: port, aux2: a[2] };
+    }
+    case CMD.SETSOCKOPT: {
+      const s = sockOf(a[0]);
+      const level = a[1], optname = a[2], value = a[3];
+      if (s.kind !== 'tcp') return { ret: ERR.ENOPROTOOPT };
+      if (level === 1 && optname === 9) {           // SOL_SOCKET / SO_KEEPALIVE
+        s.keepalive = value !== 0;
+        if (s.socket) { try { s.socket.setKeepAlive(s.keepalive); } catch { /* best effort */ } }
+        return { ret: 0 };
+      }
+      if (level === 6 && optname === 1) {           // IPPROTO_TCP / TCP_NODELAY
+        s.nodelay = value !== 0;
+        if (s.socket) { try { s.socket.setNoDelay(s.nodelay); } catch { /* best effort */ } }
+        return { ret: 0 };
+      }
+      if (level === 1 && (optname === 20 || optname === 21)) {
+        if (optname === 20) s.rcvTimeoutMs = value;
+        else s.sndTimeoutMs = value;
+        return { ret: 0 };
+      }
+      // Unrepresentable option: record it and return a deterministic errno
+      // instead of pretending the kernel accepted arbitrary setsockopt calls.
+      s.unsupportedOpts.push([level, optname]);
+      trace('setsockopt unsupported fd=' + a[0] + ' level=' + level + ' opt=' + optname);
+      return { ret: ERR.ENOPROTOOPT };
     }
     case CMD.GETSOCKOPT: {
       const s = sockOf(a[0]);

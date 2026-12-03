@@ -7,13 +7,14 @@
  *
  * 流程与验收一一对应：
  *   socket(41, AF_INET, SOCK_STREAM, 0)
+ *   setsockopt(54, IPPROTO_TCP, TCP_NODELAY, &one, 4)
  *   connect(42, fd, sockaddr_in{127.0.0.1:port}, 16)
  *   sendto(44, fd, "ping", 4, 0, NULL, 0)  // x64 的 send() 就是 sendto(NULL)
  *   recvfrom(45, fd, buf, 4, 0, NULL, 0)
  *   -> 回显必须是 "ping"；再用 "pong" 做第二条往返
  *   close(3, fd); write(1, "echo-ok\n"); exit_group(231, 0)
  *
- * 任何一步失败都往 fd 1 写 "echo-fail\n" 并以非 0 退出（2..6 区分步骤），
+ * 任何一步失败都往 fd 1 写 "echo-fail\n" 并以非 0 退出（2..7 区分步骤），
  * 绝不静默成功。只使用 linux.syscall，无 libc。 */
 #include <c6os-linux-abi/c6os_linux_abi_call.h>
 
@@ -32,6 +33,7 @@ _Static_assert(sizeof(echo_sockaddr_in) == 16, "sockaddr_in must be 16 bytes");
 
 static echo_sockaddr_in g_sa;
 static unsigned char g_buf[8] __attribute__((aligned(8)));
+static c6os_i32 g_nodelay = 1;
 
 static const char k_ping[4] = {'p', 'i', 'n', 'g'};
 static const char k_pong[4] = {'p', 'o', 'n', 'g'};
@@ -108,6 +110,13 @@ __attribute__((export_name("_start"))) void _start(void)
                            (c6os_word_t)C6OS_SOCK_STREAM, 0, 0, 0, 0);
     if (r < 0) fail(2);
     fd = (c6os_word_t)r;
+
+    r = c6os_linux_syscall(C6OS_NR_setsockopt, fd,
+                           (c6os_word_t)C6OS_IPPROTO_TCP,
+                           (c6os_word_t)C6OS_TCP_NODELAY,
+                           (c6os_word_t)(unsigned long)&g_nodelay,
+                           (c6os_word_t)4, 0);
+    if (r != 0) fail(7);
 
     r = c6os_linux_syscall(C6OS_NR_connect, fd,
                            (c6os_word_t)(unsigned long)&g_sa, (c6os_word_t)16,

@@ -142,6 +142,8 @@ static u32 obj_alloc(u32 kind, i32 hostfd) {
 }
 
 /* 宿主返回新 fd（open/socket）时登记对象。 */
+static u32 fd_obj(i32 fd);
+
 static void fd_mark(i32 fd, u32 kind) {
     fd_table_init();
     if (fd < 0 || (u32)fd >= WASM_FD_MAX) {
@@ -153,6 +155,30 @@ static void fd_mark(i32 fd, u32 kind) {
         g_fd_obj[(u32)fd] = 0u;
     }
     g_fd_obj[(u32)fd] = obj_alloc(kind, fd);
+}
+
+/* 规范入口 abi/wasm-linux/wasm_linux_abi.c6 复用同一张 fd/对象表：open(2)
+ * 直接调 c6_wasm_fs_open() 后需要登记成文件对象；readlinkat(267) 的 dirfd
+ * 和 setsockopt(54) 的 fd 需要映射回宿主 fd。只暴露查询/登记，不改变
+ * legacy 号表语义。 */
+i32 wasm_file_hostfd(i32 fd) {
+    u32 obj = fd_obj(fd);
+    if (obj == 0u || g_obj_kind[obj] != OBJ_FILE) {
+        return -1;
+    }
+    return g_obj_hostfd[obj];
+}
+
+i32 wasm_socket_hostfd(i32 fd) {
+    u32 obj = fd_obj(fd);
+    if (obj == 0u || g_obj_kind[obj] != OBJ_SOCKET) {
+        return -1;
+    }
+    return g_obj_hostfd[obj];
+}
+
+void wasm_fd_mark_file(i32 fd) {
+    fd_mark(fd, OBJ_FILE);
 }
 
 /* 描述符 -> 对象；0 = 无效。 */

@@ -222,6 +222,7 @@ export function runC6osHello(options = {}) {
 		c6_wasm_fs_close: () => ENOSYS,
 		c6_wasm_fs_fstat: () => ENOSYS,
 		c6_wasm_fs_getcwd: () => ENOSYS,
+		c6_wasm_fs_readlinkat: () => ENOSYS,
 
 		c6_wasm_socket_open: () => ENOSYS,
 		c6_wasm_socket_connect: () => ENOSYS,
@@ -231,6 +232,7 @@ export function runC6osHello(options = {}) {
 		c6_wasm_socket_recvfrom: () => ENOSYS,
 		c6_wasm_socket_close: () => ENOSYS,
 		c6_wasm_getsockopt: () => ENOSYS,
+		c6_wasm_setsockopt: () => ENOSYS,
 
 		// i64-returning imports must yield BigInt in JS.
 		c6_wasm_fs_lseek: () => BigInt(ENOSYS),

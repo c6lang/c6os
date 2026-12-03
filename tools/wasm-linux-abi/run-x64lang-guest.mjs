@@ -54,6 +54,7 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -89,6 +90,9 @@ const SCRATCH = 0x180000;
 const SCRATCH_CAP = KERNEL_MEM_LIMIT - SCRATCH; // 512 KiB
 const SCRATCH_TZ = SCRATCH + 16;
 const SCRATCH_REM = SCRATCH + 32;
+/* readlinkat bridge: path at SCRATCH, link contents written to a separate
+ * 4 KiB page so a full path never overlaps the output. */
+const SCRATCH_LINKBUF = SCRATCH + 0x2000;
 /* Socket bridge scratch: buffers use the low part of the scratch block, the
  * descriptor/result metadata lives in its last 4 KiB so a 508 KiB payload
  * cannot overwrite it. */
@@ -107,6 +111,12 @@ const E = Object.freeze({
 	ENOSYS: 38,
 	ERANGE: 34,
 	ENOTTY: 25,
+	ENOENT: 2,
+	ENOTDIR: 20,
+	EACCES: 13,
+	ELOOP: 40,
+	ENAMETOOLONG: 36,
+	ENOPROTOOPT: 92,
 });
 
 /*
@@ -125,14 +135,14 @@ const LEGACY_KNOWN = new Set([
 
 /* 仅用于诊断输出；不是白名单（号表由内核负责）。 */
 const NAME = new Map([
-	[0, 'read'], [1, 'write'], [3, 'close'], [5, 'fstat'], [7, 'poll'],
+	[0, 'read'], [1, 'write'], [2, 'open'], [3, 'close'], [5, 'fstat'], [7, 'poll'],
 	[8, 'lseek'], [12, 'brk'], [13, 'rt_sigaction'], [14, 'rt_sigprocmask'],
 	[16, 'ioctl'], [32, 'dup'], [33, 'dup2'], [35, 'nanosleep'],
 	[39, 'getpid'], [41, 'socket'], [42, 'connect'], [44, 'send'],
-	[45, 'recv'], [46, 'sendto'], [47, 'recvfrom'], [55, 'getsockopt'],
+	[45, 'recv'], [46, 'sendto'], [47, 'recvfrom'], [54, 'setsockopt'], [55, 'getsockopt'],
 	[60, 'exit'], [72, 'fcntl'], [79, 'getcwd'], [96, 'gettimeofday'],
 	[186, 'gettid'], [228, 'clock_gettime'], [231, 'exit_group'],
-	[257, 'openat'], [292, 'dup3'],
+	[257, 'openat'], [267, 'readlinkat'], [292, 'dup3'],
 ]);
 
 class GuestExit extends Error {
@@ -297,6 +307,60 @@ async function main() {
 	 * 内核 offset，无需额外拷贝）。 */
 	const NET_GATE = process.env.C6_WASM_NET === '1';
 	let netHost = null;
+	/* File host：始终开启的 makeImports 实例，只用于 c6_wasm_fs_*。它提供
+	 * 真实的 Node fs fd 表（open/read/write/close/fstat/lseek），与 socket
+	 * gate 无关——C6_WASM_NET 关闭时 socket 仍然必须 -ENOSYS。 */
+	let fsHost = null;
+
+	function fsCall(nr, ...args) {
+		if (fsHost === null) return -E.ENOSYS;
+		try {
+			const ret = fsHost.syscall(BigInt(nr), ...args.map((v) => BigInt(v)));
+			return Number(BigInt.asIntN(32, ret));
+		} catch (err) {
+			const code = err && typeof err.syserrno === 'number' ? err.syserrno : -E.EIO;
+			state.netErrors.push(`${nameOf(nr)}: ${(err && err.stack) || err}`);
+			return code;
+		}
+	}
+
+	function fsErrno(err) {
+		const map = {
+			ENOENT: -E.ENOENT,
+			ENOTDIR: -E.ENOTDIR,
+			EACCES: -E.EACCES,
+			ELOOP: -E.ELOOP,
+			ENAMETOOLONG: -E.ENAMETOOLONG,
+			EINVAL: -E.EINVAL,
+			EFAULT: -E.EFAULT,
+			EIO: -E.EIO,
+			EBADF: -E.EBADF,
+		};
+		return map[err && err.code] || -E.EIO;
+	}
+
+	/* 与 runner 的 c6_wasm_fs_open 同一口径：dirfd==AT_FDCWD 时按进程 cwd
+	 * 解析；其余 dirfd 是宿主 fd（内核已校验过是文件对象），用 /proc/self/fd
+	 * 交给 Node；绝对路径按 Linux 忽略 dirfd。 */
+	function fsReadlinkatHost(dirfd, pathPtr, pathLen, bufPtr, bufsizRaw) {
+		const mem = kernelMem();
+		const path = Buffer.from(mem.subarray(pathPtr, pathPtr + pathLen)).toString('utf8');
+		const bufsiz = bufsizRaw >>> 0;
+		let target = '';
+		try {
+			let full = path;
+			if (dirfd !== -100 && !path.startsWith('/')) {
+				full = `/proc/self/fd/${dirfd}/${path}`;
+			}
+			const out = fs.readlinkSync(full, { encoding: 'buffer' });
+			target = out;
+		} catch (err) {
+			return fsErrno(err);
+		}
+		const n = Math.min(target.length, bufsiz);
+		if (n > 0) mem.set(target.subarray(0, n), bufPtr >>> 0);
+		return n;
+	}
 
 	function netCall(nr, ...args) {
 		if (netHost === null) return -E.ENOSYS;
@@ -401,12 +465,19 @@ async function main() {
 		c6_wasm_module_step: () => -E.ENOSYS,
 		c6_wasm_module_exit: () => -E.ENOSYS,
 
-		c6_wasm_fs_open: () => -E.ENOSYS,
-		c6_wasm_fs_read: () => -E.ENOSYS,
-		c6_wasm_fs_write: () => -E.ENOSYS,
-		c6_wasm_fs_close: () => -E.ENOSYS,
-		c6_wasm_fs_fstat: () => -E.ENOSYS,
-		c6_wasm_fs_lseek: () => BigInt(-E.ENOSYS), // i64 返回必须是 BigInt
+		/* File host imports: real Node fs through makeImports, always on and
+		 * independent of the C6_WASM_NET socket gate. c6_wasm_fs_open uses
+		 * the same fs.openSync path as openat (AT_FDCWD resolved by the
+		 * kernel to dirfd=-100); the returned fd is a real makeImports fd. */
+		c6_wasm_fs_open: (dirfd, pathPtr, pathLen, flags, mode) =>
+			fsCall(257, dirfd, pathPtr, flags, mode),
+		c6_wasm_fs_read: (fd, buf, len) => fsCall(0, fd, buf, len),
+		c6_wasm_fs_write: (fd, buf, len) => fsCall(1, fd, buf, len),
+		c6_wasm_fs_close: (fd) => fsCall(3, fd),
+		c6_wasm_fs_fstat: (fd, st) => fsCall(5, fd, st),
+		c6_wasm_fs_lseek: (fd, off, whence) => BigInt(fsCall(8, fd, off, whence)),
+		c6_wasm_fs_readlinkat: (dirfd, pathPtr, pathLen, bufPtr, bufsiz) =>
+			fsReadlinkatHost(dirfd, pathPtr, pathLen, bufPtr, bufsiz),
 
 		/* Socket host imports: gate off -> deterministic -ENOSYS (old
 		 * behavior); gate on -> the shared makeImports instance below.
@@ -425,6 +496,8 @@ async function main() {
 		c6_wasm_socket_close: (fd) => netCall(3, fd),
 		c6_wasm_getsockopt: (fd, level, optname, optval, optlen) =>
 			netCall(55, fd, level, optname, optval, 0, optlen),
+		c6_wasm_setsockopt: (fd, level, optname, optval, optlen) =>
+			netCall(54, fd, level, optname, optval, optlen),
 
 		__c6_th_join_all: () => {},
 	};
@@ -459,6 +532,11 @@ async function main() {
 		`kernel_init=ok memory=${kernelMemory.buffer.byteLength} ` +
 			`imports=${kernelImports.length}`
 	);
+
+	/* File host：始终创建（与 NET_GATE 无关）。socket gate 关闭时 netHost
+	 * 仍为 null，socket imports 继续返回 -ENOSYS；fs imports 用 fsHost。 */
+	fsHost = makeImports({ memory: kernelMemory });
+	console.log(`fs_host=on adapter=makeImports memory=${kernelMemory.buffer.byteLength}`);
 
 	/* ONE makeImports instance, bound to the same linear memory the c6os
 	 * kernel sees.  Created only after the kernel instance exists, because
@@ -651,6 +729,15 @@ async function main() {
 		if (n === null) return BigInt(-E.EFAULT);
 		kernelMem().set(guestMem().subarray(pathPtr, pathPtr + n + 1), SCRATCH);
 		return BigInt(kernelCall(257, dirfd, SCRATCH, flagsRaw, modeRaw));
+	}
+
+	function sysOpen(pathRaw, flagsRaw, modeRaw) {
+		const pathPtr = ptrOf(pathRaw);
+		if (pathPtr === null) return BigInt(-E.EFAULT);
+		const n = guestCstr(pathPtr, 4096);
+		if (n === null) return BigInt(-E.EFAULT);
+		kernelMem().set(guestMem().subarray(pathPtr, pathPtr + n + 1), SCRATCH);
+		return BigInt(kernelCall(2, SCRATCH, flagsRaw, modeRaw));
 	}
 
 	function sysFstat(fd, stRaw) {
@@ -875,6 +962,51 @@ async function main() {
 		return BigInt(ret);
 	}
 
+	function sysReadlinkat(dirfdRaw, pathRaw, bufRaw, bufsizRaw) {
+		const dirfd = Number(BigInt.asIntN(32, dirfdRaw));
+		const pathPtr = ptrOf(pathRaw);
+		if (pathPtr === null) return BigInt(-E.EFAULT);
+		const n = guestCstr(pathPtr, 4096);
+		if (n === null) return BigInt(-E.EFAULT);
+
+		const bufsiz = Number(BigInt.asIntN(32, bufsizRaw));
+		if (bufsiz <= 0) {
+			/* 内核会先按 Linux 语义回 -EINVAL；不需要解引用 buf。 */
+			return BigInt(kernelCall(267, dirfd, SCRATCH, 0, bufsizRaw));
+		}
+		const buf = ptrOf(bufRaw);
+		if (buf === null) return BigInt(-E.EFAULT);
+		if (!guestRangeOk(buf, bufsiz)) return BigInt(-E.EFAULT);
+
+		kernelMem().set(guestMem().subarray(pathPtr, pathPtr + n + 1), SCRATCH);
+		kernelMem().fill(0, SCRATCH_LINKBUF, SCRATCH_LINKBUF + Math.min(bufsiz, 4096));
+		const ret = kernelCall(267, dirfd, SCRATCH, SCRATCH_LINKBUF, bufsiz);
+		if (ret > 0) {
+			guestMem().set(kernelMem().subarray(SCRATCH_LINKBUF, SCRATCH_LINKBUF + ret), buf);
+		}
+		return BigInt(ret);
+	}
+
+	/* setsockopt 的 optlen 是**值**不是指针；optval 指向 guest 内 optlen
+	 * 字节的选项值（int 4B、timeval 16B）。拷到 socket meta 的 OPTVAL 页，
+	 * 由内核按 level/optname 校验后调 c6_wasm_setsockopt。 */
+	function sysSetSockOpt(fd, levelRaw, optnameRaw, optvalRaw, optlenRaw) {
+		const optlen = lenOf(optlenRaw);
+		if (optlen === null || optlen > 256) return BigInt(-E.EINVAL);
+		let valK = 0;
+		if (optlen > 0) {
+			const optval = ptrOf(optvalRaw);
+			if (optval === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(optval, optlen)) return BigInt(-E.EFAULT);
+			kernelMem().set(
+				guestMem().subarray(optval, optval + optlen),
+				SCRATCH_SOCKET_OPTVAL
+			);
+			valK = SCRATCH_SOCKET_OPTVAL;
+		}
+		return BigInt(kernelCall(54, fd, levelRaw, optnameRaw, valK, optlen));
+	}
+
 	function getKernelU32(ptr) {
 		return new DataView(kernelMem().buffer, ptr, 4).getUint32(0, true);
 	}
@@ -964,6 +1096,10 @@ async function main() {
 				return sysGettimeofday(a[0], a[1]);
 			case 79: // getcwd
 				return sysGetcwd(a[0], a[1]);
+			case 2: // open
+				return sysOpen(a[0], a[1], a[2]);
+			case 267: // readlinkat
+				return sysReadlinkat(a[0], a[1], a[2], a[3]);
 			case 257: // openat
 				return sysOpenat(a[0], a[1], a[2], a[3]);
 			case 5: // fstat
@@ -993,6 +1129,8 @@ async function main() {
 				return sysSocketSendTo(a[0], a[1], a[2], a[3], a[4], a[5]);
 			case 45: // recvfrom
 				return sysSocketRecvFrom(a[0], a[1], a[2], a[3], a[4], a[5]);
+			case 54: // setsockopt
+				return sysSetSockOpt(a[0], a[1], a[2], a[3], a[4]);
 			case 55: // getsockopt
 				return sysGetsockopt(a[0], a[1], a[2], a[3], a[4]);
 			/* 无指针参数（或指针已在内核内存里）的号：原样转发。
@@ -1104,6 +1242,42 @@ async function main() {
 		syscall(1n, 1n, 0xfffffff0n, 64n, 0n, 0n, 0n),
 		-14n
 	);
+
+	/* open(2) / readlinkat(267) real-fs bridge smoke: a temp file and symlink
+	 * exercise the same makeImports fd table / fs.openSync path as openat. */
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'c6os-abi-'));
+	try {
+		const filePath = path.join(tmpDir, 'open.txt');
+		fs.writeFileSync(filePath, 'open-ok\n');
+		const filePtr = 0x3000;
+		guestMem().set(Buffer.from(filePath + '\0', 'utf8'), filePtr);
+		const fdRet = syscall(2n, BigInt(filePtr), 0n, 0n, 0n, 0n, 0n);
+		if (fdRet < 3n) fail(`bridge open(${filePath}) -> ${fdRet}`);
+		const readPtr = 0x3200;
+		guestMem().fill(0xaa, readPtr, readPtr + 16);
+		const readLen = syscall(0n, fdRet, BigInt(readPtr), 8n, 0n, 0n, 0n);
+		const readBytes = Buffer.from(guestMem().subarray(readPtr, readPtr + 8));
+		if (readLen !== 8n || !readBytes.equals(Buffer.from('open-ok\n'))) {
+			fail(`bridge open(2)/read(0) -> len=${readLen} bytes=${JSON.stringify(readBytes.toString('latin1'))}`);
+		}
+		expectBridge('close(3) after open(2)', syscall(3n, fdRet, 0n, 0n, 0n, 0n, 0n), 0n);
+		console.log(`bridge_ok open(2)/read(0) -> fd=${fdRet} bytes=8`);
+
+		const linkPath = path.join(tmpDir, 'link.txt');
+		fs.symlinkSync('open.txt', linkPath);
+		const linkPtr = 0x3400;
+		const linkBuf = 0x3600;
+		guestMem().set(Buffer.from(linkPath + '\0', 'utf8'), linkPtr);
+		guestMem().fill(0xaa, linkBuf, linkBuf + 64);
+		const linkLen = syscall(267n, -100n, BigInt(linkPtr), BigInt(linkBuf), 64n, 0n, 0n);
+		const linkBytes = Buffer.from(guestMem().subarray(linkBuf, linkBuf + Number(linkLen)));
+		if (linkLen !== 8n || !linkBytes.equals(Buffer.from('open.txt'))) {
+			fail(`bridge readlinkat(267) -> len=${linkLen} bytes=${JSON.stringify(linkBytes.toString('latin1'))}`);
+		}
+		console.log(`bridge_ok readlinkat(267) -> ${JSON.stringify(linkBytes.toString('latin1'))}`);
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
 
 	/* ---- 跑 guest ---- */
 
@@ -1253,6 +1427,7 @@ async function main() {
 	}
 	console.log(`net_calls=${state.netCalls} net_gate=${NET_GATE ? 'on' : 'off'}`);
 	if (netHost !== null) netHost.close();
+	if (fsHost !== null) fsHost.close();
 
 	console.log('PASS: wasm-linux-abi x64lang-shaped guest');
 }

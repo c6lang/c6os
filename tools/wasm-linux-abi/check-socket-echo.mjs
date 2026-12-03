@@ -236,6 +236,11 @@ async function main() {
 		const fd = Number(socket[1]);
 		if (!(fd >= 3)) fail(`socket returned unexpected fd ${fd}`);
 		expectMatch(
+			'setsockopt(TCP_NODELAY) trace',
+			gateOn.stdout,
+			new RegExp(`guest_syscall setsockopt\\(${fd}, 6, 1, \\d+, 4, 0\\) = 0n`)
+		);
+		expectMatch(
 			'connect trace',
 			gateOn.stdout,
 			new RegExp(`guest_syscall connect\\(${fd}, \\d+, 16, 0, 0, 0\\) = 0n`)

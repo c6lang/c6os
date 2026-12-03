@@ -16,7 +16,7 @@ import { CMD, ERR, TARGET } from './net-worker.mjs';
 export const SYS = Object.freeze({
   READ: 0, WRITE: 1, CLOSE: 3, FSTAT: 5, POLL: 7, LSEEK: 8,
   SOCKET: 41, CONNECT: 42, SEND: 44, RECV: 45, SENDTO: 46, RECVFROM: 47,
-  GETSOCKOPT: 55, GETTIMEOFDAY: 96, CLOCK_GETTIME: 228, OPENAT: 257,
+  SETSOCKOPT: 54, GETSOCKOPT: 55, GETTIMEOFDAY: 96, CLOCK_GETTIME: 228, OPENAT: 257,
   NANOSLEEP: 35, GETTID: 186,
   // wasm-host extensions (well above the Linux number range)
   SETTLS: 0x5554, DNS: 0x5555,
@@ -373,6 +373,36 @@ export function makeImports(options = {}) {
           }
         }
         return r.ret;
+      }
+      case SYS.SETSOCKOPT: {
+        const e = entry(n(a[0]), 'socket');
+        const level = n(a[1]);
+        const optname = n(a[2]);
+        const optlen = u32(a[4]);
+        const off = ptr(a[3]);
+        const mem = memoryBuffer();
+        let value = 0;
+        if (level === 1 && optname === 9) {           // SOL_SOCKET / SO_KEEPALIVE
+          if (optlen < 4) return E.EINVAL;
+          if (!off || off + 4 > mem.byteLength) return E.EFAULT;
+          value = view().getInt32(off, true);
+        } else if (level === 6 && optname === 1) {    // IPPROTO_TCP / TCP_NODELAY
+          if (optlen < 4) return E.EINVAL;
+          if (!off || off + 4 > mem.byteLength) return E.EFAULT;
+          value = view().getInt32(off, true);
+        } else if (level === 1 && (optname === 20 || optname === 21)) {
+          // SOL_SOCKET / SO_RCVTIMEO or SO_SNDTIMEO: struct timeval (16 B).
+          if (optlen < 16) return E.EINVAL;
+          if (!off || off + 16 > mem.byteLength) return E.EFAULT;
+          const sec = view().getBigInt64(off, true);
+          const usec = view().getBigInt64(off + 8, true);
+          if (sec < 0n || usec < 0n || usec >= 1000000n) return E.EINVAL;
+          const ms = sec * 1000n + usec / 1000n;
+          value = ms > 2147483647n ? 2147483647 : Number(ms);
+        } else {
+          return E.ENOPROTOOPT;
+        }
+        return rpc(CMD.SETSOCKOPT, [e.fd, level, optname, value]).ret;
       }
       case SYS.GETSOCKOPT: {
         const e = entry(n(a[0]), 'socket');

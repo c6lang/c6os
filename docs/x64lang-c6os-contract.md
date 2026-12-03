@@ -205,7 +205,7 @@ c6os wasm 内核的线性内存是 **2 MiB**（`WASM_MEM_LIMIT = 0x200000`）。
 | 49 | bind | a2 sockaddr in 16 | 待（当前 -ENOSYS） | 无 |
 | 51 | getsockname | a2 sockaddr out 16；a3 addrlen inout u32 | 待（当前 -ENOSYS） | 无 |
 | 52 | getpeername | 同 getsockname | 待（当前 -ENOSYS） | 无 |
-| 54 | setsockopt | a4 optval in（a5）；a5 optlen | 待（当前 -ENOSYS） | 无 |
+| 54 | setsockopt | a4 optval in（a5）；a5 optlen | Y（TCP_NODELAY/SO_KEEPALIVE/SO_RCVTIMEO/SO_SNDTIMEO） | 无 |
 | 55 | getsockopt | a4 optval out；a5 optlen inout u32 | 待（当前 -ENOSYS） | L |
 | 60 | exit | 无；不返回（桥抛异常） | N（当前记账返回 0） | L（task exit，返回 0） |
 | 62 | kill | 无 | N | 无 |

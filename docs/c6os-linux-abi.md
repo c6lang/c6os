@@ -279,7 +279,7 @@ x64 语义，不是 wasm32 asm-generic 语义。
 | 52 | getpeername | fd,addr,addrlen | 0 / -errno |  |
 | 44 | sendto | fd,buf,len,flags,addr,addrlen | 字节数 / -errno |  |
 | 45 | recvfrom | fd,buf,len,flags,addr,addrlen | 字节数 / -errno |  |
-| 54 | setsockopt | fd,level,optname,optval,optlen | 0 / -errno | 有限选项；其余 -EOPNOTSUPP |
+| 54 | setsockopt | fd,level,optname,optval,optlen | 0 / -errno | 有限选项（TCP_NODELAY/SO_KEEPALIVE/SO_RCVTIMEO/SO_SNDTIMEO）；其余 -ENOPROTOOPT |
 | 55 | getsockopt | fd,level,optname,optval,optlen | 0 / -errno | SO_ERROR 等 |
 | 48 | shutdown | fd,how | 0 / -errno |  |
 | 46 | sendmsg | fd,msghdr,flags | 字节数 / -errno | msghdr 56 字节；无 ancillary data |

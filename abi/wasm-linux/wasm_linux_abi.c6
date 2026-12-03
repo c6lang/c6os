@@ -19,9 +19,10 @@
  *   - 本入口**绝不**把这些"近似成功"暴露给规范 guest：白名单外的号一律
  *     -ENOSYS，白名单内的号复用 wasm_syscall() 的实现（参数/返回原样），
  *     所以两套入口共享 fd/对象表、时钟与宿主 c6_wasm_* 通道，不复制代码。
- *   - socket 只开放客户端 TCP 子集（41/42/44/45/55）：44 sendto/45 recvfrom
- *     在 lx_socket_call() 里显式换号到 legacy 46/47，绝不落进同号分支；
- *     其余 socket 号仍 -ENOSYS。
+ *   - socket 只开放客户端 TCP 子集（41/42/44/45/54/55）：44 sendto/45
+ *     recvfrom 在 lx_socket_call() 里显式换号到 legacy 46/47，绝不落进同号
+ *     分支；54 setsockopt 只收真正能落到宿主 socket 上的有限选项，其余
+ *     level/optname 回 -ENOPROTOOPT；其余 socket 号仍 -ENOSYS。
  *   - legacy 分支与 wasm_abi.h 的 legacy 号值/结构保持不动，老宿主照旧工作。
  *
  * 三条硬语义：
@@ -37,6 +38,23 @@ extern i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
 
 /* getcwd(79) 的宿主通道：写 "cwd\0"，返回**不含** NUL 的长度（或 -errno）。 */
 extern i32 c6_wasm_fs_getcwd(u32 buf, u32 len);
+
+/* open(2) 复用 openat 的宿主通道：path 是内核内存里以 NUL 结尾的路径。 */
+extern i32 c6_wasm_fs_open(i32 dirfd, u32 path, u32 pathlen, i32 flags,
+                           u32 mode);
+
+/* readlinkat(267)：把链接内容写进 buf（不追加 NUL），返回字节数或 -errno。 */
+extern i32 c6_wasm_fs_readlinkat(i32 dirfd, u32 path, u32 pathlen, u32 buf,
+                                 u32 bufsiz);
+
+/* setsockopt(54)：只传已经通过规范校验的选项，宿主要负责真正落到 socket。 */
+extern i32 c6_wasm_setsockopt(i32 fd, i32 level, i32 optname, u32 val,
+                              u32 len);
+
+/* 复用 wasm_syscall.c6 的 fd/对象表（同模块内普通符号，不新增 wasm 导出）。 */
+extern i32 wasm_file_hostfd(i32 fd);
+extern i32 wasm_socket_hostfd(i32 fd);
+extern void wasm_fd_mark_file(i32 fd);
 
 /* ERANGE 没进 wasm_abi.h 的 legacy errno 子集（那里只收 uya-agent 用到的号）。
  * 值同 x86_64 Linux；本入口的 getcwd 需要它。 */
@@ -64,6 +82,27 @@ static int lx_range_ok(u32 ptr, u32 len) {
     return 1;
 }
 
+/* 内核内存里的 NUL 结尾字符串长度；越界/无结尾返回 -1（=> EFAULT）。
+ * 与 legacy 的 cstr_len() 不同，这里先按 WASM_MEM_LIMIT 截断扫描上限，
+ * 指针在末尾附近时不会读穿线性内存。 */
+static i32 lx_cstr_len(u32 ptr, u32 max) {
+    u32 n = 0u;
+    u8 *p = (u8 *)(void *)ptr;
+    if (ptr >= WASM_MEM_LIMIT) {
+        return -1;
+    }
+    if (max > (WASM_MEM_LIMIT - ptr)) {
+        max = WASM_MEM_LIMIT - ptr;
+    }
+    while (n < max) {
+        if (p[n] == 0u) {
+            return (i32)n;
+        }
+        n = n + 1u;
+    }
+    return -1;
+}
+
 /* nr 高 32 位非 0（含负数）= 不是 x86_64 Linux 号。 */
 static int lx_nr_ok(i64 nr) {
     u64 un = (u64)nr;
@@ -73,9 +112,65 @@ static int lx_nr_ok(i64 nr) {
     return 1;
 }
 
+/* 读取内核内存的一个字节（用于 readlinkat 的绝对路径判断）。 */
+static u8 lx_load_u8(u32 ptr) {
+    return *((u8 *)(void *)ptr);
+}
+
+/* setsockopt(54)：只收 c6os wasm 宿主真正能落到 Node socket 上的选项：
+ *   - SOL_SOCKET/SO_KEEPALIVE(1/9)        int，setKeepAlive()
+ *   - IPPROTO_TCP/TCP_NODELAY(6/1)        int，setNoDelay()
+ *   - SOL_SOCKET/SO_RCVTIMEO(1/20)        struct timeval 16B，读等待超时
+ *   - SOL_SOCKET/SO_SNDTIMEO(1/21)        struct timeval 16B，写等待超时
+ * 其余 level/optname 一律 -ENOPROTOOPT（不是静默成功）。optlen/指针按
+ * Linux 校验：短于选项最小长度 -EINVAL，空/越界 -EFAULT；timeval 的
+ * tv_sec<0、tv_usec 越界按 Linux 回 -EINVAL。 */
+static i64 lx_setsockopt(i64 a0, i64 a1, i64 a2, i64 a3, i64 a4) {
+    i32 fd = (i32)a0;
+    i32 level = (i32)a1;
+    i32 optname = (i32)a2;
+    u32 optval = (u32)a3;
+    i32 optlen = (i32)a4;
+    i32 hostfd = 0;
+    u32 need = 0u;
+
+    if (optlen < 0) {
+        return (i64)(-WASM_EINVAL);
+    }
+    hostfd = wasm_socket_hostfd(fd);
+    if (hostfd < 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    if (level == WASM_SOL_SOCKET && optname == WASM_SO_KEEPALIVE) {
+        need = 4u;
+    } else if (level == WASM_SOL_SOCKET &&
+               (optname == WASM_SO_RCVTIMEO || optname == WASM_SO_SNDTIMEO)) {
+        need = 16u;
+    } else if (level == WASM_IPPROTO_TCP && optname == WASM_TCP_NODELAY) {
+        need = 4u;
+    } else {
+        return (i64)(-WASM_ENOPROTOOPT);
+    }
+    if ((u32)optlen < need) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (optval == 0u || lx_range_ok(optval, need) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (need == 16u) {
+        i64 sec = *(i64 *)(void *)optval;
+        i64 usec = *(i64 *)(void *)(optval + 8u);
+        if (sec < 0ll || usec < 0ll || usec >= 1000000ll) {
+            return (i64)(-WASM_EINVAL);
+        }
+    }
+    return (i64)c6_wasm_setsockopt(hostfd, level, optname, optval, need);
+}
+
 /* 规范 socket 客户端子集：号是 x64 号（44=sendto、45=recvfrom），legacy 的
  * sendto/recvfrom 在 46/47。先按内核线性内存校验跨内存指针，再换号交给
- * wasm_syscall()，保证 44/45 不会落到 legacy 的 send(44)/recv(45) 分支。 */
+ * wasm_syscall()，保证 44/45 不会落到 legacy 的 send(44)/recv(45) 分支。
+ * 54 setsockopt 走本文件的有限选项校验（x64 optval/optlen 语义）。 */
 static i64 lx_socket_call(u32 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
                           i64 a5) {
     if (nr == 41u) {                    /* socket */
@@ -138,6 +233,9 @@ static i64 lx_socket_call(u32 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
             }
         }
         return wasm_syscall(47, a0, a1, a2, a3, a4, a5);
+    }
+    if (nr == 54u) {                    /* setsockopt */
+        return lx_setsockopt(a0, a1, a2, a3, a4);
     }
     if (nr == 55u) {                    /* getsockopt */
         return wasm_syscall(55, a0, a1, a2, a3, a4, a5);
@@ -215,13 +313,13 @@ static int lx_reject_nr(u32 nr) {
         return 1;
     }
     /* socket 族：规范入口只支持客户端 TCP 子集 41 socket / 42 connect /
-     * 44 sendto / 45 recvfrom / 55 getsockopt（44/45 由 lx_socket_call()
-     * 换号到 legacy 46/47）。其余 socket 号没有跨内存指针拷贝语义，明确
-     * -ENOSYS：43 accept、46 sendmsg、47 recvmsg、48 shutdown、49 bind、
-     * 50 listen、51 getsockname、52 getpeername、53 socketpair、
-     * 54 setsockopt、288 accept4、299 recvmmsg。 */
+     * 44 sendto / 45 recvfrom / 54 setsockopt / 55 getsockopt（44/45 由
+     * lx_socket_call() 换号到 legacy 46/47，54 走本文件的 x64 选项校验）。
+     * 其余 socket 号没有跨内存指针拷贝语义，明确 -ENOSYS：43 accept、
+     * 46 sendmsg、47 recvmsg、48 shutdown、49 bind、50 listen、
+     * 51 getsockname、52 getpeername、53 socketpair、288 accept4。 */
     if (nr == 43u || nr == 46u || nr == 47u || nr == 48u || nr == 49u ||
-        nr == 50u || nr == 51u || nr == 52u || nr == 53u || nr == 54u) {
+        nr == 50u || nr == 51u || nr == 52u || nr == 53u) {
         return 1;
     }
     if (nr == 288u || nr == 299u) {     /* accept4 / recvmmsg */
@@ -248,7 +346,7 @@ i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     /* 规范 socket 客户端子集：显式映射到 legacy 号表（44 sendto -> 46，
      * 45 recvfrom -> 47），绝不能原样落进 lx_forward_nr 的同号分支。 */
     if (sysnr == 41u || sysnr == 42u || sysnr == 44u || sysnr == 45u ||
-        sysnr == 55u) {
+        sysnr == 54u || sysnr == 55u) {
         return lx_socket_call(sysnr, a0, a1, a2, a3, a4, a5);
     }
 
@@ -282,6 +380,67 @@ i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         }
         *((u8 *)(void *)(buf + (u32)r)) = 0u;
         return (i64)((u32)r + 1u);
+    }
+
+    /* open(2)：x64 的 open(path,flags,mode) 就是 openat(AT_FDCWD,...)。
+     * 复用 c6_wasm_fs_open() 宿主通道并登记文件对象；不伪造 fd。 */
+    if (sysnr == 2u) {
+        i32 flags = (i32)a1;
+        i32 n = 0;
+        i32 fd = 0;
+        if ((u32)a0 == 0u) {
+            return (i64)(-WASM_EFAULT);
+        }
+        n = lx_cstr_len((u32)a0, 4096u);
+        if (n < 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        /* x64 open 的 flags 是 int；负值/访问模式 3 在 Linux 都是 EINVAL。 */
+        if (flags < 0 || ((u32)flags & WASM_O_ACCMODE) == WASM_O_ACCMODE) {
+            return (i64)(-WASM_EINVAL);
+        }
+        fd = c6_wasm_fs_open((i32)WASM_AT_FDCWD, (u32)a0, (u32)n, flags,
+                             (u32)a2);
+        if (fd >= 0) {
+            wasm_fd_mark_file(fd);
+        }
+        return (i64)fd;
+    }
+
+    /* readlinkat(267)：Linux 语义写 min(target_len, bufsiz) 字节且**不**追加
+     * NUL；bufsiz <= 0 是 EINVAL，buf 空/越界是 EFAULT。dirfd 支持 AT_FDCWD
+     * 或已打开文件描述符（映射到宿主 fd）；绝对路径按 Linux 忽略 dirfd。 */
+    if (sysnr == 267u) {
+        i32 dirfd = (i32)a0;
+        u32 path = (u32)a1;
+        u32 buf = (u32)a2;
+        i32 bufsiz = (i32)a3;
+        i32 n = 0;
+        if (bufsiz <= 0) {
+            return (i64)(-WASM_EINVAL);
+        }
+        if (path == 0u || buf == 0u) {
+            return (i64)(-WASM_EFAULT);
+        }
+        n = lx_cstr_len(path, 4096u);
+        if (n < 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if (lx_range_ok(buf, (u32)bufsiz) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if (dirfd != (i32)WASM_AT_FDCWD) {
+            if (lx_load_u8(path) != (u8)0x2f) {
+                dirfd = wasm_file_hostfd(dirfd);
+                if (dirfd < 0) {
+                    return (i64)(-WASM_EBADF);
+                }
+            } else {
+                dirfd = (i32)WASM_AT_FDCWD;
+            }
+        }
+        return (i64)c6_wasm_fs_readlinkat(dirfd, path, (u32)n, buf,
+                                          (u32)bufsiz);
     }
 
     /* 白名单：参数与返回原样交给 legacy 分发层（7 个 i64 原样转发，a5 不再

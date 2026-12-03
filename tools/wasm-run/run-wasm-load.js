@@ -76,6 +76,7 @@ const imports = {
     c6_wasm_socket_close: () => -38,
     c6_wasm_poll_get: () => 0,
     c6_wasm_getsockopt: () => -38,
+    c6_wasm_setsockopt: () => -38,
     c6_wasm_fs_open: () => -38,
     c6_wasm_fs_read: () => -38,
     c6_wasm_fs_write: () => -38,
@@ -83,6 +84,7 @@ const imports = {
     c6_wasm_fs_fstat: () => -38,
     c6_wasm_fs_lseek: () => -38n,
     c6_wasm_fs_getcwd: () => -38,
+    c6_wasm_fs_readlinkat: () => -38,
 
     // 动态装载：宿主 instantiate，c6 侧只拿到 u32 id。
     c6_wasm_module_load: (namePtr, nameLen, bytesPtr, bytesLen) => {

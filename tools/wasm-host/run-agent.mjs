@@ -523,6 +523,7 @@ function ensureAgentWasm() {
     c6_wasm_socket_close: (fd) => num(hs(SYS.CLOSE, fd)),
     c6_wasm_poll_get: (fd) => c6PollGet(fd),
     c6_wasm_getsockopt: (fd, l, o, val, lenp) => num(hs(SYS.GETSOCKOPT, fd, l, o, val, 0, lenp)),
+    c6_wasm_setsockopt: (fd, l, o, val, len) => num(hs(SYS.SETSOCKOPT, fd, l, o, val, len, 0)),
     c6_wasm_fs_open: (dirfd, p, plen, flags, mode) => {
       if (TRACE) console.error('[c6] fs_open path=' + Buffer.from(cmem().subarray(p, p + plen)).toString('utf8').replace(/\0.*$/, ''));
       return num(hs(SYS.OPENAT, dirfd, p, plen, flags, mode));
@@ -532,6 +533,20 @@ function ensureAgentWasm() {
     c6_wasm_fs_close: (fd) => num(hs(SYS.CLOSE, fd)),
     c6_wasm_fs_fstat: (fd, st) => num(hs(SYS.FSTAT, fd, st)),
     c6_wasm_fs_lseek: (fd, off, whence) => hs(SYS.LSEEK, fd, off, whence),
+    c6_wasm_fs_readlinkat: (dirfd, p, plen, buf, bufsiz) => {
+      const rel = Buffer.from(cmem().subarray(p, p + plen)).toString('utf8');
+      let full = rel;
+      if (dirfd !== -100 && !rel.startsWith('/')) full = `/proc/self/fd/${dirfd}/${rel}`;
+      try {
+        const target = fs.readlinkSync(full, { encoding: 'buffer' });
+        const n = Math.min(target.length, bufsiz >>> 0);
+        if (n > 0) cmem().set(target.subarray(0, n), buf >>> 0);
+        return n;
+      } catch (e) {
+        const map = { ENOENT: -2, EACCES: -13, EINVAL: -22, ELOOP: -40, ENAMETOOLONG: -36, ENOTDIR: -20 };
+        return map[e && e.code] || -5;
+      }
+    },
     c6_wasm_fs_getcwd: (p, n) => {
       const cwd = Buffer.from(process.cwd() + '\0', 'utf8');
       if (cwd.length > n) return -34;
