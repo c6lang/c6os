@@ -10102,8 +10102,35 @@ __attribute__((section(".flash.rodata"), used))
 static const char s3_prn[] = "[pr] nosrc ch=%u\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_prs[] = "[pr] done tx=%u hit=%u\n";
+#ifdef S3_P0ABC
+/* §4480 **"有 AP 回应我们"的唯一判据行**：只在 probe response 的
+ * addr1（DA）== 本机 MAC 时打印 —— 这是 P0 三臂实验里"我们被听见"
+ * 的直接证据。`ch` 是当前钉住的信道，`n` 是本轮已累计的条数。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_p0rf[] =
+    "[p0r] RESP da=%08x%04x bssid=%08x%04x ssid=%s rssi=%d n=%u\n";
+#endif
 __attribute__((section(".flash.rodata"), used))
 static const char s3_pk[] = "[pk] kick eb=%x\n";
+
+/* 本机 MAC（probe 的 SA = 任何应答的 DA）。**声明提前到 `s3_cs_frame`
+ * 之前**：P0 的接收侧计数（§4480）直接在 RX 走链上比较 DA，不能等
+ * 到 10395 行才定义。 */
+static u32 s_pt_d0, s_pt_d1;
+#ifdef S3_P0ABC
+/* §4480 P0 对照实验的接收侧计数器（同样必须在 `s3_cs_frame` 之前）。 */
+static u32 s_p0_on;      /* 1 = 计数窗口打开 */
+static u32 s_p0_rsp;     /* DA=本机 MAC 的 probe response 条数 */
+static u32 s_p0_any;     /* 任何 DA 的 probe response 条数 */
+static u32 s_p0_bcn;     /* beacon 条数 */
+/* §4480 **发送侧确认**：由 `__wrap_hal_mac_tx_set_ppdu` 在帧真正被交给
+ * MAC（= 编程 PLCP/PPDU，开闸前最后一刻）时 +1，并记下那一刻的
+ * PLCP0/PLCP1 ⇒ 每一条 probe 都能证明"它到底有没有上过空口"，
+ * 而不是只看 `ppTxPkt` 的入队返回值。 */
+static u32 s_p0_txd;
+static u32 s_p0_pl0;
+static u32 s_p0_pl1;
+#endif
 
 /* 在 p[0..n) 里找 pat[0..pl)。**不依赖帧首对齐**：真板见过同一缓冲里
  * BSSID 解析差一字节的帧（`[apf] b0=9af1179a`，而缓冲里是 98:17:f1:ba），
@@ -10220,6 +10247,46 @@ static void s3_cs_frame(u32 b, u32 off, u32 len)
     b0 = (u32)p[off + 16u] | ((u32)p[off + 17u] << 8)
        | ((u32)p[off + 18u] << 16) | ((u32)p[off + 19u] << 24);
     b1 = (u32)p[off + 20u] | ((u32)p[off + 21u] << 8);
+#ifdef S3_P0ABC
+    /* §4480 P0 对照实验的**接收侧计数器**（只读 rxinfo/帧字节，不改描述符、
+     * 不改派发闸门）。三件事各记一笔：
+     *   s_p0_bcn  = 本窗口收到的 beacon 数（证明 RX 是活的）；
+     *   s_p0_any  = 本窗口收到的 probe response 总数（任何 DA）；
+     *   s_p0_rsp  = 其中 **DA = 本机 MAC** 的条数（= 有人回应我们）。
+     * 只有 `s_p0_rsp` 才是"我们的 probe 被听见"的判据；`any/bcn` 排除
+     * "窗口里根本没收到帧"这个假阴性。 */
+    /* §4480 ★ **无条件计数**（原来挂 `s_p0_on`，而该标志只有 P0 实验会置 1
+     * ⇒ 猎捕阶段 `[p0k] rsp=0 any=0` 是"计数器没开"的假象，不是"没人回"）。
+     * 计数与打印都只读 rxinfo/帧字节，不改描述符、不改派发闸门。 */
+    {
+        if (st == 8u) {
+            s_p0_bcn = s_p0_bcn + 1u;
+        } else {
+            u32 e0, e1;
+            s_p0_any = s_p0_any + 1u;
+            e0 = (u32)p[off + 4u] | ((u32)p[off + 5u] << 8)
+               | ((u32)p[off + 6u] << 16) | ((u32)p[off + 7u] << 24);
+            e1 = (u32)p[off + 8u] | ((u32)p[off + 9u] << 8);
+            if (e0 == s_pt_d0 && e1 == s_pt_d1) {
+                extern int s3_ets_printf(const char *, ...);
+                extern int phy_get_rssi(void);
+                char sb2[20];
+                u32 sl2 = 0u;
+                if (off + 38u <= len && p[off + 36u] == 0u) {
+                    sl2 = (u32)p[off + 37u];
+                    if (sl2 > 16u) { sl2 = 16u; }
+                    for (i = 0u; i < sl2; i++) { sb2[i] = (char)p[off + 38u + i]; }
+                    sb2[sl2] = 0;
+                } else {
+                    sb2[0] = 0;
+                }
+                s_p0_rsp = s_p0_rsp + 1u;
+                s3_ets_printf(s3_p0rf, e0, e1, b0, b1, sb2,
+                              phy_get_rssi(), s_p0_rsp);
+            }
+        }
+    }
+#endif
     /* §3912 ★★★★★ **目标判定（无条件，不受 6-AP 去重上限影响）。**
      *
      * 本函数在**端口自己的 RX 走链**上、库分发之前执行，因此不依赖
@@ -10348,7 +10415,7 @@ __attribute__((section(".flash.rodata"), used))
 static const char s3_rx_auf[] = "[rx] AUTH st=%u\n";
 
 static volatile u32 s_pt_watch;      /* 1 = 正在等本机定向 probe 的应答 */
-static u32 s_pt_d0, s_pt_d1;        /* 本机 MAC（probe 的 SA = 应答的 DA） */
+/* `s_pt_d0/s_pt_d1` 的**定义**已提前到 `s3_cs_frame` 之前（P0 计数要用）。 */
 static volatile u32 s_rx_win;        /* 1 = 打印窗口内每个 mgmt 帧 */
 static u32 s_rx_win_n;              /* 已打印行数（上限 60） */
 static u32 s_rx_dedup_n;            /* 去重环写指针 */
@@ -11083,11 +11150,34 @@ static void s3_hunt_tune(u32 ch)
     s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (ch << 24u);
 }
 
-/* §4474 发一条定向 probe（SSID=weforpay.com），**每条之前都重新钉信道**。
+/* §4480 ★★★★★ **全信道发现改成"通配 probe"（P0 已定案）。**
+ *
+ * 真板 cap-p0b 的 P0 四臂对照（ch6，每条都用 `[p0a] tx=` 证明真的上了空口）：
+ *     W（广播 + 通配 SSID，SSID IE 长度 0）→ **7 条 probe response 回到本机
+ *         MAC**（`[p0r] ssid=307 bssid=50:ae:86:72:a1:16`、
+ *         `ssid=CMCC-dGXx bssid=bc:f8:8b:7c:5f:a1`）
+ *     D（广播 + 定向 weforpay.com）/ U（单播）/ S（定向真实 SSID）→ 0
+ * ⇒ 发射通路、帧构造、速率/PLCP（1 Mbps，`plcp=31/400020`）**全部正常**，
+ *    "AP 听不见我们"这个假设被证伪。之前 864 条 0 响应只有一个原因：
+ *    **我们一直只发定向 `weforpay.com`**，而那 13 个信道上没有这个 SSID 的 AP
+ *    会回答；`s3_tx_probe_kick()` 当时还只认 `00 0C "we"`，把通配/单播帧
+ *    静默丢在队列里，所以"通配也试过了"这件事从来没发生过。
+ *
+ * 因此猎捕改为**每信道 1 条通配广播 probe**（`s3_p0_send('W')`）：
+ *   · 通配 probe 会让该信道上**所有** AP（含隐藏 SSID 的）回一条 response，
+ *     隐藏 AP 回的是 SSID 长度 0 的 response，但 addr2 = 它的 BSSID，
+ *     `[p0r]` 照样把 BSSID 打出来 ⇒ 目标（已知 BSSID dc:d8:7c:5a:7a:46）
+ *     无论隐藏与否都能被认出来；
+ *   · 定向 probe 只在"已知 SSID + 已知信道"时才有意义，作为发现手段
+ *     天生漏掉一切 SSID 不匹配的 AP。
+ * 条数上 1 条/信道（13/轮 ≈ 5.6 KB 私有堆）比原来 2 条/信道多撑一倍轮数。
  * 返回 1 = 真调用过库的发送接口（无论成功失败），0 = 被堆闸门挡住。
  * 堆闸门：真板实测每条净耗 ~432 B 私有堆（库分配 mgmt 帧/eb，TX-done
  * 路径不跑 ⇒ 帧缓冲回不来）。留 7000 B 给命中后的 AUTH/assoc/握手
  * （assoc req 104B + 节点 968B + 四个 EAPOL 帧），低于它就只收不发。 */
+#ifdef S3_P0ABC
+static int s3_p0_send(u32 arm);
+#endif
 __attribute__((section(".flash.text"), noinline))
 static u32 s3_hunt_probe(u32 ch, u32 n)
 {
@@ -11101,7 +11191,12 @@ static u32 s3_hunt_probe(u32 ch, u32 n)
         return 0u;
     }
     s3_hunt_tune(ch);                   /* 每条 probe 前重钉该信道 */
+#ifdef S3_P0ABC
+    /* §4480 通配广播 probe（DA/BSSID 广播、SSID IE 长度 0）。 */
+    r = s3_p0_send((u32)'W');
+#else
     r = s3_dir_probe(ch);               /* SSID = weforpay.com，DA/BSSID 广播 */
+#endif
     if (r >= 0) {
         if (r != 0) {
             /* §4471 构造/入队失败：把 type-3 池与私有堆的现场打出来
@@ -11125,6 +11220,319 @@ static u32 s3_hunt_probe(u32 ch, u32 n)
     return 1u;
 }
 
+#ifdef S3_P0ABC
+/* ==========================================================================
+ * §4480 ★★★★★ **P0 对照实验：我们发出去的 probe 到底有没有被 AP 听见？**
+ *
+ * 事实（24 轮 / 864 条定向 probe / 85.5 min，`[pr] tx r=0` 且 `[t7]`
+ * 证明帧进了 MAC）：
+ *   · 同时段收到 236 个 BSSID 的 beacon ⇒ **RX 健康**；
+ *   · 回本机 MAC 的 probe response = **0 条**（177 min / 50 窗口）。
+ * 这有两个完全不同的解释，必须用**对照**区分：
+ *   (A) 我们的 probe 帧构造有问题（SSID IE / 速率 / 长度 / DA），AP 收到
+ *       但不回应 ⇒ 修构造；
+ *   (B) 我们的发射**根本没被任何 AP 听见**（PPDU/PLCP/功率/时序）⇒ 那是
+ *       TX 空口链路问题，跟 probe 构造无关，改 SSID/DA 一辈子也没用。
+ *
+ * 实验设计（**同信道、同发送接口、同接收窗口**，每臂只改一个变量）：
+ *   · 信道固定 **ch6**，对端是空口上最强的 AP
+ *     `CMCC-dGXx` = bc:f8:8b:7c:5f:a1（多次抓包 -83..-91 dBm）。强信号把
+ *     "链路预算不够"这个变量去掉。
+ *   · 三臂各 8 条，每条后开 400 ms 收帧窗口：
+ *       W = **广播通配 probe**（SSID IE 长度 0）—— 正常 AP **必然**回应；
+ *       D = 广播定向 probe（SSID IE = `weforpay.com`，即现网猎捕用的帧）；
+ *       U = **单播 probe**（DA = BSSID = 该强 AP）—— AP 必须回 probe
+ *           response，而且单播帧 AP 还**必须回 ACK**（`[p0a] s=0`）。
+ *   · 每条前重钉 ch6、并等上一条的 MAC 完成位被库消费掉，避免拿上一条的
+ *     完成位冒充本条。
+ *   · 每臂记 `s_p0_rsp`（DA = 本机 MAC 的 probe response）、`s_p0_any`
+ *     （任何 DA 的 probe response）、`s_p0_bcn`（beacon）的增量 ⇒ 三臂的
+ *     "回本机条数"直接可比；`any/bcn` 同时证明 RX 窗口在这 400 ms 里是活的。
+ *   · 先做 1.5 s **被动基线**（不发任何帧）⇒ 该信道的 RX 速率基准。
+ *
+ * 判据：
+ *   (A) W 有响应（`[p0b] a=W rsp>0`）⇒ 发射通路好，问题在 D 的构造；
+ *   (B) W/D/U/S 全 0，而同一窗口 `any/bcn` 在涨 ⇒ 没人听见我们 / 没人理我们；
+ *   (C) 只有 U 有响应 ⇒ 广播/组播过滤问题；
+ *   (D) **只有 S 有响应** ⇒ 我们发得出去、也被听见，但"通配 probe"和
+ *       "weforpay.com 定向 probe"在这个信道上没人回答 —— 说明目标不在
+ *       这个信道上（或目标 AP 只认真实 SSID），继续换信道找。
+ *
+ * ★ §4480 **必须是四臂**，因为上一版只有三臂时 W/U 两臂**从没上过空口**：
+ * `s3_tx_probe_kick()` 当时只认 `SSID IE = 00 0C "we..."`，通配/单播 probe
+ * 被它静默丢弃（有 `[pr] tx r=0` 却没有 `[hw]`），于是"W=0 U=0"是假的。
+ * 现在实验期间该闸门放开（`s_p0_on`），并且每条都用 `[p0a] tx=`
+ * （= `__wrap_hal_mac_tx_set_ppdu` 的计数增量）**逐条证明它真的上了空口**，
+ * `tx=-1` 的那条直接不计入判据。
+ *
+ * `[p0a]` 的 `pre/st/s` 是每条的 MAC 完成位与 PMD[15:12] 状态
+ * （0=TxSuccess 收到 ACK、5=AckTimeout），`pre!=0` 说明发之前就有残留完成位、
+ * 本条 `st/s` 不可信；`plcp` 是编程那一刻的 PLCP0/PLCP1。
+ * `[p0g]` 是发射数字增益/功率索引（`ram_wifi_tx_dig_gain_reg` 落地值）。
+ * ========================================================================== */
+#define S3_P0_N      6u      /* 每臂条数（4 臂 × 6 = 24 条 ≈ 10 KB 私有堆） */
+#define S3_P0_GAP_MS 400u    /* 每条之后的收帧窗口 */
+#define S3_P0_TXW_MS 800u    /* 等"帧真的交给 MAC"的上限 */
+
+__attribute__((section(".flash.rodata"), used))
+static const char s3_p0af[] =
+    "[p0a] a=%c n=%u r=%d idle=%u pre=%x st=%x s=%u tx=%d plcp=%x/%x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_p0bf[] =
+    "[p0b] a=%c n=%u tx=%d rsp=%u any=%u bcn=%u f=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_p0cf[] =
+    "[p0c] base bcn=%u any=%u f=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_p0df[] =
+    "[p0d] verdict W=%u D=%u U=%u S=%u (rsp to our MAC)\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_p0ef[] =
+    "[p0e] mymac=%08x%04x ap=%02x%02x%02x%02x%02x%02x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_p0gf[] =
+    "[p0g] tp=%02x%02x%02x ch=%u g=%08x/%08x/%08x/%08x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_p0hf[] = "[p0h] a=%c nosrc\n";
+/* §4480 逐信道"回本机 MAC"的响应数（猎捕判据行）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_p0kf[] = "[p0k] ch=%u rsp=%u any=%u f=%d\n";
+/* 对照目标：`CMCC-dGXx`（ch6 最强，多次抓包 -83..-91 dBm）。 */
+__attribute__((section(".flash.rodata"), used))
+static const u8 s3_p0_ap[6] =
+    { 0xbcu, 0xf8u, 0x8bu, 0x7cu, 0x5fu, 0xa1u };
+/* §4480 **S 臂**：用该 AP 的**真实 SSID** "CMCC-dGXx"（9 字节）做广播定向
+ * probe。这是比通配 probe 更强的对照：只要帧格式/发射正常，这个 AP
+ * **必须**回 probe response（通配对"不回应通配的 AP"还有漏洞，真实 SSID
+ * 没有）。 */
+__attribute__((section(".flash.rodata"), used))
+static const u8 s3_p0_ssid[9] =
+    { 'C', 'M', 'C', 'C', '-', 'd', 'G', 'X', 'x' };
+
+__attribute__((section(".bss"))) static u32 s_p0_vw;   /* 四臂结果（计数槽
+                                                        * s_p0_on/rsp/any/bcn
+                                                        * 已提前到 10114 附近） */
+__attribute__((section(".bss"))) static u32 s_p0_vd;
+__attribute__((section(".bss"))) static u32 s_p0_vu;
+__attribute__((section(".bss"))) static u32 s_p0_vs;
+
+/* 纯泵 RX（与 `s3_cen_pass()` 的驻留循环同款：每 2 ms 一次；
+ * ccount 停摆时每 256 次轮询手动泵一遍）。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_p0_pump(u32 ms)
+{
+    extern u32 s3_w2c_ccount_now(void);
+    extern void s3_wifi_isr_poll(void);
+    extern void s3_wifi_isr_dispatch(void);
+    u32 t0 = s3_w2c_ccount_now();
+    u32 tp = t0, tlast = t0, it = 0u;
+
+    for (;;) {
+        u32 t = s3_w2c_ccount_now();
+        if ((t - t0) >= (S3_CC_PER_MS * ms)) { break; }
+        it = it + 1u;
+        if (t == tlast) {
+            if ((it & 0xFFu) == 0u) { s3_wifi_isr_poll(); s3_wifi_isr_dispatch(); }
+        } else {
+            tlast = t;
+        }
+        if (it > 40000000u) { break; }
+        if ((t - tp) >= (S3_CC_PER_MS * 2u)) {
+            tp = t;
+            s3_wifi_isr_poll();
+            s3_wifi_isr_dispatch();
+        }
+    }
+}
+
+/* 发一条 probe（arm: 'W' 通配广播 / 'D' weforpay 定向广播 /
+ * 'U' 单播到强 AP / 'S' 该 AP 真实 SSID 的定向广播）。
+ * 与 `s3_dir_probe()` 完全同一条库接口，只改 DA/BSSID/SSID 长度。 */
+__attribute__((section(".flash.text"), noinline))
+static int s3_p0_send(u32 arm)
+{
+    extern int __real_ieee80211_send_probereq(u32, u32, u32, u32, u32, u32, u32, u32);
+    extern u32 g_wifi_heap_mem[];
+    extern int ets_efuse_get_mac(void *out);
+    extern unsigned char g_ic[];
+    extern volatile u32 g_s3_diag[];
+    extern void s3_eb_unstick(int do_print);
+    volatile u32 *pa = (volatile u32 *)(void *)((u8 *)g_wifi_heap_mem
+                                                + sizeof(g_wifi_heap_mem) - 64u);
+    u8 mac[8];
+    u32 vap, x7, x8, q, da, ss, sl;
+    int r;
+
+    vap = pa[0];
+    x7 = pa[6];
+    x8 = pa[7];
+    if (vap < 0x3f000000u || vap >= 0x40000000u) { vap = (u32)g_s3_diag[28]; }
+    if (vap < 0x3f000000u || vap >= 0x40000000u) {
+        s3_ets_printf(s3_p0hf, arm);
+        return -3;
+    }
+    for (q = 0u; q < 8u; q++) { mac[q] = 0u; }
+    (void)ets_efuse_get_mac(mac);
+    s_pt_d0 = (u32)mac[0] | ((u32)mac[1] << 8) | ((u32)mac[2] << 16)
+            | ((u32)mac[3] << 24);
+    s_pt_d1 = (u32)mac[4] | ((u32)mac[5] << 8);
+    if (*(volatile u32 *)(void *)vap == 0u) {
+        *(volatile u32 *)(void *)vap = (u32)(void *)g_ic;
+    }
+    if (arm == (u32)'U') {
+        da = (u32)(const void *)s3_p0_ap;
+        ss = 0u;                     /* 单播 + 通配 SSID：任何 AP 都必须回 */
+        sl = 0u;
+    } else if (arm == (u32)'D') {
+        da = (u32)(const void *)s3_pr_bc;
+        ss = (u32)(const void *)s3_cs_ssid;
+        sl = 12u;
+    } else if (arm == (u32)'S') {
+        da = (u32)(const void *)s3_pr_bc;
+        ss = (u32)(const void *)s3_p0_ssid;
+        sl = 9u;
+    } else {
+        da = (u32)(const void *)s3_pr_bc;
+        ss = 0u;
+        sl = 0u;
+    }
+    s3_eb_unstick(0);
+    r = __real_ieee80211_send_probereq(vap, (u32)(void *)mac, da, da, ss, sl, x7, x8);
+    return r;
+}
+
+/* §4480 **等这一帧真的被交给 MAC**（`__wrap_hal_mac_tx_set_ppdu` 的
+ * `s_p0_txd` +1）。返回排队延迟 ms；-1 = 超时（帧没上过空口）。 */
+__attribute__((section(".flash.text"), noinline))
+static int s3_p0_wait_tx(u32 base)
+{
+    extern u32 s3_w2c_ccount_now(void);
+    u32 t0 = s3_w2c_ccount_now();
+    for (;;) {
+        if (s_p0_txd != base) { return (int)((s3_w2c_ccount_now() - t0) / S3_CC_PER_MS); }
+        if ((s3_w2c_ccount_now() - t0) >= (S3_CC_PER_MS * S3_P0_TXW_MS)) { return -1; }
+        s3_p0_pump(2u);
+    }
+}
+
+/* 等上一条帧的 MAC 完成位消失（最多 30 ms），**不清库的状态位**
+ * （§4120：清了库就收不到 lmacProcessTxComplete，eb 永远不回收）。 */
+__attribute__((section(".flash.text"), noinline))
+static u32 s3_p0_txq_idle(void)
+{
+    u32 n = 0u;
+    for (;;) {
+        if ((*(volatile u32 *)(void *)0x60033cb0u & 0xFu) == 0u) { break; }
+        n = n + 1u;
+        if (n > 15u) { break; }
+        s3_p0_pump(2u);
+    }
+    return n;
+}
+
+/* 采样本条帧的完成状态。返回 st（bit0..3 = 各 AC 完成位）。 */
+__attribute__((section(".flash.text"), noinline))
+static u32 s3_p0_ack(u32 *pq, u32 *ppm, u32 *ps, u32 *pus)
+{
+    extern u32 s3_w2c_ccount_now(void);
+    u32 t0 = s3_w2c_ccount_now();
+    u32 st = 0u, q = 0u, pm = 0u, s = 0u, us = 0u;
+
+    for (;;) {
+        st = *(volatile u32 *)(void *)0x60033cb0u & 0xFu;
+        if (st != 0u) { break; }
+        if ((s3_w2c_ccount_now() - t0) >= (S3_CC_PER_MS * 20u)) { break; }
+    }
+    if (st != 0u) {
+        us = (s3_w2c_ccount_now() - t0) / 80u;      /* 80000 cyc/ms = 80 cyc/µs */
+        while (q < 4u && (st & (1u << q)) == 0u) { q = q + 1u; }
+        if (q >= 4u) { q = 3u; }
+        pm = *(volatile u32 *)(void *)(0x60034320u - q * 76u);
+        s = (pm >> 12) & 0xFu;
+    }
+    *pq = q; *ppm = pm; *ps = s; *pus = us;
+    return st;
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_p0abc_exp(void)
+{
+    u32 arm, n, r, st, q, aq, pm, s, us, rb, ab, bb;
+
+    s_p0_on = 1u;
+    s_p0_rsp = 0u; s_p0_any = 0u; s_p0_bcn = 0u;
+    s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (6u << 24u);
+    s3_hunt_tune(6u);
+
+    /* 本机 MAC + 对照 AP 的字节（内存序，便于和 `[t1]`/`[fb]` 对照）。 */
+    {
+        extern int ets_efuse_get_mac(void *out);
+        u8 m[8];
+        u32 i4;
+        for (i4 = 0u; i4 < 8u; i4++) { m[i4] = 0u; }
+        (void)ets_efuse_get_mac(m);
+        s3_ets_printf(s3_p0ef,
+                      (u32)m[0] | ((u32)m[1] << 8) | ((u32)m[2] << 16) | ((u32)m[3] << 24),
+                      (u32)m[4] | ((u32)m[5] << 8),
+                      (u32)s3_p0_ap[0], (u32)s3_p0_ap[1], (u32)s3_p0_ap[2],
+                      (u32)s3_p0_ap[3], (u32)s3_p0_ap[4], (u32)s3_p0_ap[5]);
+    }
+    /* TX 数字增益/功率索引（`ram_wifi_tx_dig_gain_reg` 的落地寄存器）。 */
+    {
+        extern unsigned char phy_param[];
+        s3_ets_printf(s3_p0gf,
+                      (u32)phy_param[0x16Fu], (u32)phy_param[0x170u],
+                      (u32)phy_param[0x171u], (u32)phy_param[0x1F2u],
+                      *(volatile u32 *)(void *)0x60006024u,
+                      *(volatile u32 *)(void *)0x60006028u,
+                      *(volatile u32 *)(void *)0x6000602cu,
+                      *(volatile u32 *)(void *)0x60006030u);
+    }
+
+    /* ① 被动基线 1.5 s（不发任何帧）：证明 ch6 上 RX 是活的。 */
+    s3_p0_pump(1500u);
+    s3_ets_printf(s3_p0cf, s_p0_bcn, s_p0_any, (int)s3_wh_free());
+
+    for (arm = 0u; arm < 4u; arm++) {
+        u32 ch = (arm == 0u) ? (u32)'W' : ((arm == 1u) ? (u32)'D'
+                 : ((arm == 2u) ? (u32)'U' : (u32)'S'));
+        u32 txb = s_p0_txd, txn = 0u;
+        rb = s_p0_rsp; ab = s_p0_any; bb = s_p0_bcn;
+        for (n = 1u; n <= S3_P0_N; n++) {
+            u32 pre, txn0 = s_p0_txd;
+            int txl;
+            s3_hunt_tune(6u);               /* 每条前重钉 ch6 */
+            q = s3_p0_txq_idle();           /* 上一条的完成位先被库消费掉 */
+            pre = *(volatile u32 *)(void *)0x60033cb0u & 0xFu;
+            r = s3_p0_send(ch);
+            txl = s3_p0_wait_tx(txn0);
+            if (s_p0_txd != txn0) { txn = txn + 1u; }
+            st = s3_p0_ack(&aq, &pm, &s, &us);
+            /* `tx` = 这一帧从入队到被交给 MAC 的延迟（ms，-1 = 这次没发出去）；
+             * `pre` = 发之前就存在的完成位（非 0 ⇒ 本条 `st/s` 不可信）；
+             * `plcp` = 真正编程那一刻的 PLCP0/PLCP1（长度/速率/格式）。 */
+            s3_ets_printf(s3_p0af, ch, n, r, q, pre, st, s, txl,
+                          s_p0_pl0, s_p0_pl1);
+            (void)aq; (void)pm; (void)us;
+            s3_p0_pump(S3_P0_GAP_MS);
+        }
+        s3_ets_printf(s3_p0bf, ch, S3_P0_N,
+                      (int)(s_p0_txd - txb), s_p0_rsp - rb,
+                      s_p0_any - ab, s_p0_bcn - bb,
+                      (int)s3_wh_free());
+        if (arm == 0u) { s_p0_vw = s_p0_rsp - rb; }
+        else if (arm == 1u) { s_p0_vd = s_p0_rsp - rb; }
+        else if (arm == 2u) { s_p0_vu = s_p0_rsp - rb; }
+        else { s_p0_vs = s_p0_rsp - rb; }
+        (void)txn;
+    }
+    s3_ets_printf(s3_p0df, s_p0_vw, s_p0_vd, s_p0_vu, s_p0_vs);
+    s_p0_on = 0u;
+    s_cs_apn = s_cs_apn & 0x00FFFFFFu;      /* 关窗口 */
+    s3_probe_eb_recycle();
+}
+#endif /* S3_P0ABC */
+
 /* §4474 **全信道猎捕**：每轮 ch1..ch13，每信道驻留 600 ms，
  * 起点/中点各发 1 条定向 probe，逐信道记录 RX 健康度与堆水位。
  * 命中 `[pr] HIT`/`[cs] HIT` 后立即 break，RF 留在命中信道，
@@ -11147,6 +11555,9 @@ static void s3_cen_pass(void)
 
     for (ch = 1u; ch <= 13u; ch++) {
         u32 b0, p0;
+#ifdef S3_P0ABC
+        u32 r0 = s_p0_rsp, a0 = s_p0_any;
+#endif
 
         s3_hunt_tune(ch);               /* 先把射频切到本信道再开驻留 */
         b0 = s_cs_h[6];
@@ -11172,10 +11583,11 @@ static void s3_cen_pass(void)
                 tlast = t;
             }
             if (it > S3_HUNT_IT_MAX) { break; }
-            /* 驻留中点补第二条 probe（`s3_hunt_probe` 内部会先重钉信道）。 */
+            /* §4480 驻留中点不再补第二条 probe：每条净耗 ~432 B 私有堆，
+             * 2 条/信道只能撑 1 轮多，1 条/信道能撑 2~3 轮；而通配 probe
+             * 一条就足以让本信道所有 AP 回应，第二条的边际收益接近 0。 */
             if (pn == 0u && (t - t0) >= (S3_CC_PER_MS * S3_HUNT_GAP_MS)) {
                 pn = 1u;
-                ptx = ptx + s3_hunt_probe(ch, 2u);
             }
             if ((t - tp) >= (S3_CC_PER_MS * 2u)) {
                 tp = t;
@@ -11189,6 +11601,14 @@ static void s3_cen_pass(void)
          * 目标 AP 换信道/换时刻都能从这一串里看出来。 */
         s3_ets_printf(s3_cen1f, ch, s_cs_h[6] - b0, s_cs_h[7] - p0,
                       s_cen_cn, phy_get_rssi(), (int)s3_wh_free());
+#ifdef S3_P0ABC
+        /* §4480 **本信道"回本机 MAC"的响应数**（判据核心）：
+         * `rsp` > 0 就说明这个信道上有 AP 听见了我们的通配 probe 并回了帧，
+         * `[p0r]` 那一行给出它的 BSSID/SSID/RSSI。`any` 是任何 DA 的
+         * response（含别人发的 probe 引出的），用作 RX 活性对照。 */
+        s3_ets_printf(s3_p0kf, ch, s_p0_rsp - r0,
+                      s_p0_any - a0, (int)s3_wh_free());
+#endif
         /* 命中：RF 已在本信道，立刻回外层 `s3_conn_once()` 走 AUTH/握手。 */
         if (g_s3_ap_ch != 0u) { break; }
     }
@@ -11458,6 +11878,20 @@ static const char s3_ti2f[] =
 __attribute__((section(".flash.rodata"), used))
 static const char s3_fbf[] =
     "[fb] p=%u h=%u b=%u pl=%u f=%x/%x/%x/%x/%x/%x/%x/%x\n";
+#ifdef S3_P0ABC
+/* §4480 **probe request 的逐字节 dump**（P1 判据）。与 `[t1]`/`[fb]` 同一
+ * 现场（`hal_mac_tx_set_ppdu` 之前）：`w=` 是 MAC 头 24 字节（fc/dur/
+ * a1/a2/a3/seq 六字），`[fbc]` 是正文按 o=0/o=32 两行的 64 字节 ——
+ * 覆盖 SSID IE(id=0)、Supported Rates(id=1)、Extended Rates(id=50)、
+ * DS 参数(id=3)、HT Cap(id=45) 的 id/len/内容。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_fbbf[] =
+    "[fbb] n=%u h=%u b=%u pl=%u w=%x/%x/%x/%x/%x/%x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_fbcf[] =
+    "[fbc] o=%u w=%x/%x/%x/%x/%x/%x/%x/%x\n";
+__attribute__((section(".bss"))) static u32 s_p0_fb;   /* dump 计数器 */
+#endif
 __attribute__((section(".bss"))) static u32 s_abc_ic;  /* 1=调用来自 __wrap_ic_tx_pkt */
 __attribute__((section(".bss"))) static u32 s_ti2_n;   /* [ti2]/[fb] 限流 */
 #endif /* S3_ABC_EXP */
@@ -12774,6 +13208,15 @@ void s3_conn_once(void)
          * 命中结果在 g_s3_ap_ch，本函数命中即提前返回，紧接着走既有
          * AUTH/assoc/握手链。 */
         t0 = s3_w2c_ccount_now();
+#ifdef S3_P0ABC
+        /* §4480 **P0 对照实验先跑**（只在第 1 轮、猎捕之前）：
+         * 堆还满（≈22 KB）时做三臂 probe 对照，判 "我们的 probe 有没有
+         * 被听见"；实验完再进 13 信道猎捕。实验本身只用 ~10 KB，
+         * 留 12 KB 给 AUTH/assoc/握手。 */
+#ifdef S3_P0_RUN
+        if (round == 1u) { s3_p0abc_exp(); }
+#endif
+#endif
         s3_cen_pass();
         /* §4044 记账窗口 2 收官：第 1 轮普查内 >=1KB 的分配（含调用者 ra）
          * 全部打出来，正好回答「21120 字节是谁吃的」。只在第 1 轮打。 */
@@ -19546,6 +19989,58 @@ int __wrap_hal_mac_tx_set_ppdu(void *ti, u32 x)
         }
     }
 #endif
+#ifdef S3_P0ABC
+    /* §4480 **发送侧确认（唯一可信的"上过空口"证据）。**
+     * `hal_mac_tx_set_ppdu` 是 `lmacSetTxFrame` 里紧接 `hal_mac_txq_enable`
+     * 之前的最后一步；本 wrap 返回后硬件就开闸。所以这里 +1 就等于
+     * "这一帧真的被编程进了 PPDU"，同时把那一刻的 PLCP0/PLCP1 记下来
+     * （长度/速率/格式位），供 `[p0a] tx=/plcp=` 逐条比对。
+     * 与 `[hw]` 的 80 条限流无关：计数永远执行。 */
+    if (fc == 0x0040u) {
+        s_p0_txd = s_p0_txd + 1u;
+        s_p0_pl0 = p0;
+        s_p0_pl1 = p3;
+    }
+#endif
+#ifdef S3_P0ABC
+    /* §4480 **probe request 逐字节 dump**（只在 P0 实验期间、前 12 条）。 */
+    if (fc == 0x0040u && s_p0_on != 0u && s_p0_fb < 12u
+        && eb >= 0x3f000000u && eb < 0x40000000u) {
+        u32 f0 = *(volatile u32 *)(void *)(eb + 4u);
+        u32 f1 = (f0 >= 0x3f000000u && f0 < 0x40000000u)
+                 ? *(volatile u32 *)(void *)(f0 + 4u) : 0u;
+        u32 h9 = (u32)*(volatile u16 *)(void *)(eb + 20u);
+        u32 b9 = (u32)*(volatile u16 *)(void *)(eb + 22u);
+        if (f1 >= 0x3f000000u && f1 < 0x40000000u) {
+            s_p0_fb = s_p0_fb + 1u;
+            s3_ets_printf(s3_fbbf, s_p0_fb, h9, b9, p0 & 0xFFFu,
+                *(volatile u32 *)(void *)(f1 + 0u),
+                *(volatile u32 *)(void *)(f1 + 4u),
+                *(volatile u32 *)(void *)(f1 + 8u),
+                *(volatile u32 *)(void *)(f1 + 12u),
+                *(volatile u32 *)(void *)(f1 + 16u),
+                *(volatile u32 *)(void *)(f1 + 20u));
+            s3_ets_printf(s3_fbcf, 0u,
+                *(volatile u32 *)(void *)(f1 + 24u),
+                *(volatile u32 *)(void *)(f1 + 28u),
+                *(volatile u32 *)(void *)(f1 + 32u),
+                *(volatile u32 *)(void *)(f1 + 36u),
+                *(volatile u32 *)(void *)(f1 + 40u),
+                *(volatile u32 *)(void *)(f1 + 44u),
+                *(volatile u32 *)(void *)(f1 + 48u),
+                *(volatile u32 *)(void *)(f1 + 52u));
+            s3_ets_printf(s3_fbcf, 32u,
+                *(volatile u32 *)(void *)(f1 + 56u),
+                *(volatile u32 *)(void *)(f1 + 60u),
+                *(volatile u32 *)(void *)(f1 + 64u),
+                *(volatile u32 *)(void *)(f1 + 68u),
+                *(volatile u32 *)(void *)(f1 + 72u),
+                *(volatile u32 *)(void *)(f1 + 76u),
+                *(volatile u32 *)(void *)(f1 + 80u),
+                *(volatile u32 *)(void *)(f1 + 84u));
+        }
+    }
+#endif
     n = s_hw_n;
     if (n < 80u) {
         s_hw_n = n + 1u;
@@ -20371,10 +20866,30 @@ void s3_tx_probe_kick(u32 eb)
         if (f0 < 0x3f000000u || f0 >= 0x40000000u) { return; }
         if (*(volatile u8 *)(void *)(f0 + 0u) != 0x40u
             || *(volatile u8 *)(void *)(f0 + 1u) != 0x00u) { return; }
+/* §4480 ★★★★★ **唯一的 probe 放行判据就是"它是 probe request"。**
+ *
+ * 历史：这里原来还要求 `SSID IE == 00 0C "weforpay.com"`，目的是"只认
+ * 我们自己那条定向 probe、不碰库自己的 wildcard probe"。真板两轮实测
+ * （cap-prc / cap-hunt）证明这个额外条件是**致命**的：
+ *
+ *   · cap-hunt（通配猎捕版）：13 信道 × 3 轮 = **36 条 `[pr] tx r=0`**
+ *     （`ppTxPkt` 全部成功入队）但 `[pk] kick` **0 条**、`[hw]` 只有最初
+ *     那条 AUTH ⇒ 36 条通配 probe **一条都没上过空口**，`[p0k]` 全信道
+ *     `rsp=0 any=0` 是"根本没发"的假象；
+ *   · cap-p0b（同一份代码，仅 `s_p0_on=1` 把这个闸门打开）：ch6 上 6 条
+ *     通配 probe 立刻换回 **7 条回本机 MAC 的 probe response**
+ *     （`[p0r] ssid=307 / ssid=CMCC-dGXx`）。
+ *   ⇒ 通配/单播 probe 不是"AP 不回"，是被这一行**静默丢弃**。
+ *
+ * 现在只按 fc 放行：凡 `fc=0x0040`（probe request）都走"摘链 + lmacTxFrame
+ * + set_ppdu"这条已验证的手工提交路径；库自己发的 wildcard probe 同样
+ * 受益（它本来也是"我们的 probe"，躺在队列里从没上过空口）。 */
+#ifndef S3_P0ABC
         if (*(volatile u8 *)(void *)(f0 + 24u) != 0x00u
             || *(volatile u8 *)(void *)(f0 + 25u) != 0x0Cu
             || *(volatile u8 *)(void *)(f0 + 26u) != 0x77u   /* 'w' */
             || *(volatile u8 *)(void *)(f0 + 27u) != 0x65u) { return; } /* 'e' */
+#endif
     }
     /* 先把上一帧的 eb 还回空闲链，再发这一帧（顺序不能反）。 */
     s3_probe_eb_recycle();
