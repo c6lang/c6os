@@ -323,6 +323,169 @@ __attribute__((section(".flash.text"))) static void s3_cnt(u32 addr)
 }
 extern int s3_ets_printf(const char *fmt, ...);
 
+/* ==========================================================================
+ * §4493 ★★★★★ **TX 完成链 P0：三个量的 RTC 环取样（纯只读，不改行为）。**
+ *
+ * §4492 定案（反汇编 0x4038304c `lmacProcessTxComplete`）：
+ *     a8 = *(u8*)(our_instances[ac] + 18)          ; 40383092
+ *     beqi a8, 1, <受理>                           ; 40383095
+ * 不满足 ⇒ 只 `hal_mac_clr_txq_state(2, bit)` 清完成位、**不读 PMD**、
+ * 不进 `lmacProcessTxSuccess` ⇒ eb 不回收（`[t3] eb=` 每条 +0x1B0）。
+ * 而 `lmacTxFrame`（0x40381648）只在**正常提交路径的末尾**
+ * （0x40381800）写 `inst+18 = 1`；丢帧分支（0x40381678）把它写 0。
+ *
+ * 本段只读三个量并写 RTC，在五个时刻取样，用来判定三种可能：
+ *   KICK   `s3_tx_frame_dump()` 里 `lmacTxFrame()` 刚返回（+18 应刚置 1）
+ *   B7A/B7B `s3_wifi_isr_poll()` 的 bit7 分支，`lmacPostTxComplete()` 前/后
+ *   PM     `s3_pm_sample()` 调 `hal_mac_clr_txq_state()` **之前**
+ *   R23/R16 ppTask 从队列取到 23/16 号消息时（真正受理点的最近邻）
+ *   PE     `s3_wifi_isr_poll()` 入口且完成位非 0
+ * 三个量：b0 = `0x60033CB0 & 0xF`；s = `our_instances[0..3]+18` 打包成 4 字节；
+ *         c = `0x60033CAC`（W1C 口，只读）。
+ *
+ * 布局（64 字，RTC 0x50000900..0x500009FC：全仓未占用、不在 start.S 的
+ * 0x200..0x7FF 清零区、也不在 0x800 recv 环 / 0xA00 ctx 诊断区内）：
+ *   [0] magic         [1] seq
+ *   [2..15] 14 个计数器（成对：与 +18==1 相符数 / 总数）
+ *   [16..18] K/B/P 环下标
+ *   [19..30] K 环 4 条  [31..48] B 环 6 条  [49..57] P 环 3 条
+ *   [58] 已打印 seq
+ * 每条 3 字：w0 = (tag<<28)|(ac<<24)|b0、w1 = 4×state、w2 = c。
+ * **不新增任何 .bss/.data**（DRAM 零余量），格式串全在 .flash.rodata。 */
+#define S3_TXP0         ((volatile u32 *)0x50000900u)
+#define S3_TXP0_MAGIC   0x50433031u
+#define S3P0_PE         1u
+#define S3P0_B7A        2u
+#define S3P0_B7B        3u
+#define S3P0_KICK       4u
+#define S3P0_PM         5u
+#define S3P0_R23        6u
+#define S3P0_R16        7u
+
+/* §4493 取样体**只放 flash、且不内联**：IRAM 只剩 0xB8，内联 5 份会把
+ * IRAM 撑爆（第一次构建就 overflowed by 256 bytes）。调用点全在 flash
+ * 函数里，ISR 那条也只是普通调用（不进 windowed 窗口，安全）。
+ * `no-jump-tables`：-Os 会把 tag 比较链变成跳表放进 `.rodata`，而 `.rodata`
+ * 在 link.ld 里落 DRAM（主栈只剩 30 字节余量），实测立即 `main stack < 6KB`。 */
+__attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
+static void s3_txp0_rec(u32 tag, u32 ac)
+{
+    volatile u32 *r = S3_TXP0;
+    volatile u32 *rp;
+    u32 b0, cac, base, packed = 0u, i, st, w0;
+
+    if (r[0] != S3_TXP0_MAGIC) {
+        for (i = 0u; i < 64u; i++) { r[i] = 0u; }
+        r[0] = S3_TXP0_MAGIC;
+    }
+    b0 = *(volatile u32 *)(void *)0x60033CB0u & 0xFu;
+    cac = *(volatile u32 *)(void *)0x60033CACu;
+    base = *(volatile u32 *)(void *)0x3ff1ee58u;
+    if (base >= 0x3f000000u && base < 0x40000000u) {
+        for (i = 0u; i < 4u; i++) {
+            packed |= (u32)*(volatile u8 *)(void *)(base + i * 40u + 18u)
+                      << (i * 8u);
+        }
+    }
+    if (ac > 3u) {                  /* 未指定 ⇒ 取完成位图里第一个 AC */
+        ac = 0u;
+        for (i = 0u; i < 4u; i++) {
+            if ((b0 & (1u << i)) != 0u) { ac = i; break; }
+        }
+    }
+    st = (packed >> (ac * 8u)) & 0xFFu;
+    r[1] = r[1] + 1u;
+    rp = 0;
+    if (tag == S3P0_KICK) {
+        r[2] = r[2] + 1u;
+        if (st == 1u) { r[3] = r[3] + 1u; }
+        i = r[16];
+        if (i < 4u) { rp = &r[19u + i * 3u]; r[16] = i + 1u; }
+    } else if (tag == S3P0_B7A) {
+        r[4] = r[4] + 1u;
+        if (st == 1u) { r[5] = r[5] + 1u; }
+        if (b0 != 0u) { r[6] = r[6] + 1u; }
+        if (b0 != 0u && st == 1u) { r[7] = r[7] + 1u; }
+        i = r[17];
+        if (i < 6u) { rp = &r[31u + i * 3u]; r[17] = i + 1u; }
+    } else if (tag == S3P0_B7B) {
+        i = r[17];
+        if (i < 6u) { rp = &r[31u + i * 3u]; r[17] = i + 1u; }
+    } else if (tag == S3P0_PM) {
+        r[8] = r[8] + 1u;
+        if (st == 1u) { r[9] = r[9] + 1u; }
+        i = r[18];
+        if (i < 3u) { rp = &r[49u + i * 3u]; r[18] = i + 1u; }
+    } else if (tag == S3P0_R23) {
+        r[10] = r[10] + 1u;
+        if (st == 1u) { r[11] = r[11] + 1u; }
+    } else if (tag == S3P0_R16) {
+        r[12] = r[12] + 1u;
+        if (st == 1u) { r[13] = r[13] + 1u; }
+    } else {                        /* S3P0_PE */
+        r[14] = r[14] + 1u;
+        if (st == 1u) { r[15] = r[15] + 1u; }
+    }
+    if (rp != 0) {
+        w0 = (tag << 28) | ((ac & 0xFu) << 24) | b0;
+        rp[0] = w0;
+        rp[1] = packed;
+        rp[2] = cac;
+    }
+}
+/* §4493 判据行：`kick=1相符/总` `b7=+18==1/总` `b0nz=位图非0/其中+18==1`
+ * `pm=` `r23=` `r16=` `pe=`；环值 `[txe] g/t/a/b/s/c`（g: 0=K 1=B 2=P）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_txr1[] =
+    "[txr] kick=%u/%u b7=%u/%u b0nz=%u/%u pm=%u/%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_txr2[] =
+    "[txr] r23=%u/%u r16=%u/%u pe=%u/%u n=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_txe[] = "[txe] g=%u t=%u a=%u b=%x s=%x c=%x\n";
+
+/* ==========================================================================
+ * §4494 ★★★★★ **P1：完成位还在、bit7 事件却从不置起 ⇒ 端口代发 23 号消息。**
+ *
+ * §4493 的 P0 真板取证（/tmp/capP0.txt，200 s，md5 cc3c2932）：
+ *   `[txr] kick=0/0 b7=0/0 b0nz=0/0 pm=2/2` / `pe=8257/8257`
+ *   `[txr] r23=0/0 r16=0/0`
+ * 判读（三档问询的答案）：
+ *   · `pe=8257/8257`：凡是 `0x60033CB0 & 0xF != 0` 的时刻，`our_instances[ac]+18`
+ *     **恒为 1** ⇒ "提交没记账"与"记账被抹掉"两种可能**都不成立**，
+ *     受理闸门 `40383095: beqi a8,1` 本来就是满足的；
+ *   · `b7=0/0`：`0x60033C3C` 的 bit7 **一次都没置起**（整机按位或只有
+ *     `0x1004020`，即 bit5/14/24）⇒ 链路第一步 `lmacPostTxComplete()`
+ *     （ROM 0x40005358，实为 `pp_post(23,0)`）从来没被调用过 ⇒ ppq 23
+ *     一条都没有（`r23=0/0`）⇒ 库永远不受理 ⇒ eb 不回收；
+ *   · 完成位只增不减（`pe` 一直涨）⇒ 没有任何人消费它。
+ * 修法（**一处逻辑**）：端口在"完成位非 0 且该 AC 的实例有效"时代发库本该
+ * 由 bit7 发出的那一条 `pp_post(23,0)`。**绝不在端口里调
+ * `lmacProcessTxComplete`**（红线①：200 ms 内必 TRAP），受理仍发生在
+ * ppTask 上下文；配套 `s3_pm_sample()` 不再抢清完成位（见该处 §4494）。
+ * `inst[0] == 0` 时不投递，避免库拿空 eb 走 `esf_buf_recycle`。 */
+__attribute__((section(".flash.text"), noinline, optimize("no-jump-tables")))
+void s3_tx_post_complete_poll(void)
+{
+    extern void lmacPostTxComplete(void);
+    u32 b, i, k, e;
+
+    b = *(volatile u32 *)(void *)0x60033CB0u & 0xFu;
+    if (b == 0u) { return; }
+    /* ppTask 的队列句柄还没被库写出来（未 init 完）时绝不能投递。 */
+    if (*(volatile u32 *)(void *)0x3fcef904u == 0u) { return; }
+    i = *(volatile u32 *)(void *)0x3ff1ee58u;
+    if (i < 0x3f000000u || i >= 0x40000000u) { return; }
+    for (k = 0u; k < 4u; k++) {
+        if ((b & (1u << k)) == 0u) { continue; }
+        e = *(volatile u32 *)(void *)(i + k * 40u);
+        if (e == 0u) { continue; }
+        if (*(volatile u8 *)(void *)(i + k * 40u + 18u) != 1u) { continue; }
+        lmacPostTxComplete();
+        return;
+    }
+}
+
 /* 诊断：把库的回调序列记进 RTC 慢存（0x50000000 区，CPU/看门狗复位都不丢），
  * 串口不可靠时用 `esptool read-mem 0x50000200` 直接读回来。
  *   0x50000200 = 回调总次数
@@ -2860,6 +3023,13 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
 #endif
     /* §1878 这里原来写 QDIAG[1..3]（-r/ticks/count），失败信息已由
      * s3_recv_retry() 的"绝不返回 0"策略取代，删掉省 IRAM。 */
+    /* §4493 P0：ppTask 真正取到 23(TX完成)/16(TX-done) 号消息的时刻，
+     * 此时库马上就要进 `lmacProcessTxComplete` / `ppProcTxDone`。 */
+    if (r == 0 && item != 0) {
+        u32 cd = (u32)*(volatile u8 *)item;
+        if (cd == 23u) { s3_txp0_rec(S3P0_R23, 0xFFu); }
+        else if (cd == 16u) { s3_txp0_rec(S3P0_R16, 0xFFu); }
+    }
 #ifdef S3_RECV_DIAG
     { extern int s3_recv_ret(int r, void *item); return s3_recv_ret(r, item); }
 #else
@@ -6291,6 +6461,13 @@ void s3_rx_diag_print(u32 n, u32 ev)
 
 void s3_wifi_isr_poll(void)
 {
+    /* §4494 P1：完成位非 0 ⇒ 代发 `lmacPostTxComplete()`（bit7 事件实测从不置起）。
+     * 只投递消息，受理仍在 ppTask 上下文；位为 0 时是一次读+返回。 */
+    { extern void s3_tx_post_complete_poll(void);
+      s3_tx_post_complete_poll(); }
+    /* §4493 P0：入口只有在完成位非 0 时才取样（记录"位还在"的窗口）。 */
+    { if ((*(volatile u32 *)(void *)0x60033CB0u & 0xFu) != 0u) {
+          s3_txp0_rec(S3P0_PE, 0xFFu); } }
 #ifdef S3_RXBASE_FIX
     {   /* §2746 ★★★★★ **RX 基址指向了全 0 内存。**
          *
@@ -6982,8 +7159,11 @@ void s3_wifi_isr_poll(void)
             }
             if ((ev & 0x00000080u) != 0u) {
                 extern void lmacPostTxComplete(void);
+                /* §4493 P0：受理点最近邻取样（post 之前先记一次）。 */
+                s3_txp0_rec(S3P0_B7A, 0xFFu);
                 *mclr = 0x00000080u;
                 lmacPostTxComplete();
+                s3_txp0_rec(S3P0_B7B, 0xFFu);
             }
             if ((ev & 0x00080000u) != 0u) {
                 extern void lmacProcessAllTxTimeout(void);
@@ -13321,7 +13501,18 @@ static void s3_pm_sample(void)
                       (p0 >> 12) & 0xFu, (p1 >> 12) & 0xFu,
                       (p2 >> 12) & 0xFu, (p3 >> 12) & 0xFu);
     }
-    hal_mac_clr_txq_state(2u, stx);
+    /* §4493 P0 ★★★★★ **本函数是端口唯一"吃完成位"的地方**：调用前先取样，
+     * 判"库还没机会受理，位就被端口清了"（`[txe] g=2` 的 b 字段即证据）。 */
+    s3_txp0_rec(S3P0_PM, 0xFFu);
+    /* §4494 ★★★★★ **不再在这里清完成位（P1 的另一半）。**
+     *
+     * 库的 `lmacProcessTxComplete`（0x4038304c）受理时要先读
+     * `hal_mac_get_txq_state(2)` = `0x60033CB0 & 0xF`，**再按位**读 PMD；
+     * 而本函数在 AUTH 窗口每 2 ms 泵一次、每次都对 `0x60033CAC` 做 W1C；
+     * ppTask 只在轮末那个 `s3_w2c_task_delay(1)` 才被调度 ⇒ 等它跑起来，
+     * 位图早被端口清光，库只能空转（P0 的 `[txe] g=2` 就是这条路径）。
+     * 清理由库在受理时自己做：成功分支 403830e6、失败分支 4038309c
+     * 都会调 `hal_mac_clr_txq_state(2, bits)`，位不会永远挂着。 */
 }
 
 /* 轮间/等待用泵：与 `s3_chan_sweep()` 驻留期、`s3_direct_ch_once()` AUTH
@@ -13785,6 +13976,34 @@ void s3_conn_once(void)
                                   *(volatile u32 *)0x60033CACu,
                                   *(volatile u32 *)0x60034320u,
                                   (u32)pp_sig_cnt[23], pcn_);
+                    /* §4493 P0：三量环的判据行 + 环内原始样本（新样本才打）。 */
+                    {
+                        volatile u32 *r_ = S3_TXP0;
+                        if (r_[0] == S3_TXP0_MAGIC) {
+                            s3_ets_printf(s3_txr1, r_[3], r_[2], r_[5], r_[4],
+                                          r_[7], r_[6], r_[9], r_[8]);
+                            s3_ets_printf(s3_txr2, r_[11], r_[10], r_[13], r_[12],
+                                          r_[15], r_[14], r_[1]);
+                            if (r_[58] != r_[1]) {
+                                u32 q_, o_, g_, w0_;
+                                r_[58] = r_[1];
+                                for (q_ = 0u; q_ < 13u; q_++) {
+                                    if (q_ < 4u) {
+                                        o_ = 19u + q_ * 3u; g_ = 0u;
+                                    } else if (q_ < 10u) {
+                                        o_ = 31u + (q_ - 4u) * 3u; g_ = 1u;
+                                    } else {
+                                        o_ = 49u + (q_ - 10u) * 3u; g_ = 2u;
+                                    }
+                                    w0_ = r_[o_];
+                                    s3_ets_printf(s3_txe, g_, w0_ >> 28,
+                                                  (w0_ >> 24) & 0xFu,
+                                                  w0_ & 0xFu,
+                                                  r_[o_ + 1u], r_[o_ + 2u]);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -21046,6 +21265,9 @@ void s3_tx_frame_dump(u32 eb, int rv)
              * 漏了它 ⇒ ACK 窗口按"已过期"处理（s=5/立即完成）。 */
             s3_tx_stamp(eb);
             lmacTxFrame((void *)eb, (int)ac);
+            /* §4493 P0：lmacTxFrame 刚返回 ⇒ 取样看 inst+18 是否真被置 1、
+             * 完成位图此刻是什么、0x60033CAC 有没有残留。 */
+            s3_txp0_rec(S3P0_KICK, ac);
             { extern void s3_tx_ppdu_kick(u32, u32, u32);
               s3_tx_ppdu_kick(eb, ac, 0u); }
         }
