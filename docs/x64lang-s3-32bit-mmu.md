@@ -18,6 +18,23 @@ address-space prototype and must not be copied byte-for-byte to an S3.
   every process gets its own 4 GiB, so 8 x 128 MiB of VA does not consume a
   global 1 GiB pool.
 
+## Is there an SMMU on ESP32-S3?
+
+No. "SMMU" normally means an Arm System MMU / IO-MMU; ESP32-S3 is Xtensa and has
+no such block. What it has is an **external-memory MMU** used by the flash/PSRAM
+cache: 64 KiB pages, 512 table entries, 32 MB instruction and 32 MB data
+windows, mapping external flash/PSRAM only. Internal SRAM is not translated by
+it, and it is not a per-process 4 KiB paging MMU. Access permissions are
+enforced by a separate PMS (Permission Management System) block, not by the
+MMU.
+
+Therefore an "S3 SMMU port" is not a meaningful target. If the question means
+the S3 external-memory MMU, it can be used as a large fixed mapping layer for
+flash/PSRAM (and as a second-level cache of 64 KiB pages), but the software page
+table/TLB in this document is still required for per-process 4 KiB isolation
+and COW. No S3 SMMU or hardware-MMU backend is being implemented in this
+project; only the design budget and the wasm software-MMU prototype exist.
+
 ## Why the wasm TLB looks huge
 
 Current W2c wasm configuration (`wasm/x64_mmu.c`):
