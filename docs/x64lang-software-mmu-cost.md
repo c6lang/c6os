@@ -121,3 +121,39 @@ the check; RELRO not protected; mprotect on wholly unmapped ranges returns
 6. COW: share read-only physical pages, copy only on first write; avoid the
    32.25 MiB full snapshot fork.
 7. Hardware-MMU target: real page tables/faults; remove software checks.
+
+## X2c software-MMU isolation POC (standalone, 2026-12-03)
+
+POC only, not integrated into x64lang yet. 4 KiB page tables, 2 processes,
+16 MiB arena, 64-entry TLB; PROT_NONE/read-only faults, mprotect RW, fork/COW,
+context switch and TLB invalidation all pass (6/6 acceptance rows; C99 -O2
+warning-clean; ASAN/UBSAN clean).
+
+Measured on the POC (1,000,000 accesses/workload; direct baseline):
+
+| workload | direct ns/op | MMU ns/op | ratio |
+| --- | ---: | ---: | ---: |
+| read hot (TLB hits) | 0.647 | 20.303 | 31.4x |
+| read cold (page walk) | 2.497 | 28.130 | 11.3x |
+| read hot no TLB | 2.497 (approx.) | 21.147 | 32.7x |
+| write hot (TLB hits) | 0.545 | 18.729 | 34.4x |
+| write cold (page walk) | 3.548 | 34.193 | 9.6x |
+
+Micro-costs: mprotect 4 KiB page 64.7 ns; fork page-table clone 7.2 us; COW
+first write + 4 KiB copy 679 ns.
+
+Integration recommendation: 256-entry 4-way TLB (or 512 direct-mapped with
+ASID) and 512-2048 TB entries per process. These numbers are a helper-call POC,
+not the final x64lang with inline fast path.
+
+## Sequencing (important)
+
+W1 (inline wasm fast path, sub-212) was started against the **old call-based
+mprotect permission table**. It was stopped: optimizing that layer before X2c
+integration would likely be thrown away. Correct order is now:
+
+1. X2c POC done (this section).
+2. X2d: integrate the page table/TLB/context/COW core into x64lang wasm access
+   lowering as an opt-in mode; default semantics preserved.
+3. W1: inline the TLB fast path on the integrated layer (in x64lang), then W2
+   completeness and W3 benchmark gates.
