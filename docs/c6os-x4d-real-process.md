@@ -1,0 +1,80 @@
+# X4d: real fork/execve/wait4 in c6os x86_64 Alpine
+
+Status: implemented and verified, 2026-12-04. This is the current browser/Node
+path under `web/x64-alpine/`; it supersedes the X4a fork-free BusyBox
+workaround and the X4e fork-only POC.
+
+## What is real
+
+- BusyBox ash runs as a real x64lang-lifted x86_64 Alpine guest on the c6os
+  canonical `linux.syscall` ABI.
+- `clone(56)` with fork-like flags, `fork(57)` and `vfork(58)` create a new
+  guest process with a distinct pid. `execve(59)` re-runs the same
+  `busybox-sh-uya.wasm` image with a new argv, and `wait4(61)` returns the
+  child status. `ls /` is no longer `APPLET_NOFORK`: it is a real
+  fork + execve + wait4 child.
+- c6os has 32 process slots, each with its own fd descriptor row (shared fd
+  objects with reference counts) and its own signal disposition/mask/pending
+  row. `test-proc-tables.mjs` observes parent fdCount=3 / child fdCount=3 and
+  parent signal mask `0x200` / child `0x0`.
+- The x64lang host bridge exports `__x64_host_fork`, `__x64_host_wait4` and
+  `__x64_host_execve`. The adapter keeps one `WebAssembly.Instance` per
+  process and snapshots the parent's linear memory on fork.
+- The shipped BusyBox ash uses `wasm-opt --asyncify` with
+  `asyncify-imports@env.__x64_host_fork` only to unwind and resume the host
+  call stack at the fork boundary. The process model itself is the c6os
+  process table plus per-process wasm instances; the 44.8 MB agent module is
+  not Asyncified.
+- `uya-agent` still starts the real 44,805,228 B `uya-agent-tui.wasm` module
+  from the Alpine shell, renders its TUI through the c6os TTY, and Ctrl-C
+  returns to the same shell.
+
+## Evidence
+
+| test | result |
+|---|---|
+| `tests/x4d/test-x4d.mjs` | `forkCount=1 execCount=1`, parent pid 1, child pid 2, child ppid 1, `wait4Status=0`, `PASS` |
+| `tests/x4d/test-proc-tables.mjs` | fd parent/child `3/3`; signal mask parent `0x200`, child `0x0`; `syscallRc=0` |
+| `web/x64-alpine/tests/smoke-shell-agent-node.mjs` | real `ls /`, real `uya-agent` TUI, Ctrl-C back to shell, `agentEncoding=gzip`, transfer `9,509,176 B`, `PASS` |
+| `web/x64-alpine/tests/check-shell-agent.mjs` | Chromium: `[x4d] fork parent=1 child=2`, `[x4d] execve pid=2 argv=["ls","/"]`, `[x4d] wait4 ... status=0`, TUI, shell continues, `PASS` |
+
+Artifacts:
+
+| file | bytes | sha256 |
+|---|---:|---|
+| `web/x64-alpine/build/busybox-sh-uya.wasm` | 1,821,030 | `3855ea372d92ce4fde3f8b71436d632caab849b000294d0a2ea09b650fe7d0e9` |
+| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 352,926 | `0af881acb91bd687c347f4b17dea80a377cb9e0251209d60ca38da98c2c90724` |
+| `web/x64-alpine/build/uya-agent-tui.wasm` | 44,805,228 | `e6af2920f11c28c6c0cd9cf057617f6227ed55e22aa0a1d23772d8d373332be5` |
+
+## Honest boundaries
+
+- `clone(56)` accepts only fork-like flags (`0` or `SIGCHLD`) with a null
+  child stack; `CLONE_VM` and thread semantics are rejected with `-EINVAL`.
+  `clone3` and `pipe2` remain `-ENOSYS`.
+- `vfork(58)` is modeled as the same private-snapshot fork, not a shared
+  address space.
+- Each fork snapshots the full **34,340,864 B** wasm linear memory; the
+  opt-in software-MMU COW core is not used by this non-soft-MMU shipped
+  guest. This is memory-heavy but correct for the shell/agent path.
+- `execve` re-runs the same `busybox-sh-uya.wasm` module with new argv. It
+  does not load arbitrary x86_64 ELF binaries from the Alpine image; that
+  would require a static-ELF loader in x64lang.
+- There is still no hardware MMU or hardware page-fault isolation. The c6os
+  process table is a software boundary; a buggy guest and the shared wasm
+  runtime are not a hardware security boundary.
+- ash's `exitshell()` `setjmp`/`longjmp` unwind remains a lift limitation;
+  `exitcmd` uses the real libc `_exit(...)` / `exit_group` path instead.
+
+## Reproduce
+
+```sh
+node tools/wasm-browser/build-x64-alpine.mjs --root web/dist
+node tests/x4d/test-proc-tables.mjs
+node tests/x4d/test-x4d.mjs
+node web/x64-alpine/tests/smoke-shell-agent-node.mjs
+node web/x64-alpine/tests/check-shell-agent.mjs
+```
+
+The x64lang-side patch is `tools/x64lang/x4d-process.patch` (baseline:
+`/tmp/x64lang-wasmopt5`); the BusyBox source-side patch is
+`tools/wasm-linux/busybox-patches/x4d-ash-fork.patch`.

@@ -1,8 +1,9 @@
 # x86_64 Alpine on c6os via x64lang
 
-Status: active design, 2026-12-03. Supersedes the wasm32 BusyBox-on-c6os MVP
-(`docs/c6os-wasm-alpine-tty.md`); the wasm32 evidence is kept as a regression
-path, not the final architecture.
+Status: active design, 2026-12-03; **implemented as X4d on 2026-12-04**.
+Supersedes the wasm32 BusyBox-on-c6os MVP (`docs/c6os-wasm-alpine-tty.md`);
+the wasm32 evidence is kept as a regression path, not the final architecture.
+Current implementation and evidence: `docs/c6os-x4d-real-process.md`.
 
 ## Decision
 
@@ -25,7 +26,13 @@ inherited from an MMU:
 - fork/exec/wait4/clone with an address-space copy strategy,
 - scheduler cooperation with c6os tasks.
 
-This is a new milestone; do not claim it exists.
+X4d now implements the process layer: 32 c6os process slots, per-process
+fd/signal rows, fork/vfork/clone-fork, same-image execve and wait4 in the
+browser/Node path; the real Alpine shell's `ls` is a fork+execve+wait4 child.
+The **hardware MMU/page-table** part of this correction remains true:
+x64lang still has no hardware page table, `mprotect` is software, and the
+shipped X4d guest uses a full 34,340,864 B memory snapshot per fork rather
+than page-sharing COW. See `docs/c6os-x4d-real-process.md` for the boundaries.
 
 ## Asyncify: not a requirement
 
@@ -120,8 +127,11 @@ program. The real implementation is a **software page-permission table**:
   arbitrary dynamic loaders; Alpine dynamic binaries may not lift directly.
 - The current x64lang image/stack/heap/mmap windows are fixed-size; copy-on-write
   over the whole windows is memory-heavy. Measure before promising a full shell.
-- c6os canonical ABI covers file/process-state/network subsets, not fork/exec.
-- c6os fd/termios tables are global; process isolation needs kernel changes.
+- c6os canonical ABI originally covered file/process-state/network subsets but
+  not fork/exec; X4d now adds fork/vfork/clone-fork, same-image execve and
+  wait4 (see `docs/c6os-x4d-real-process.md`).
+- c6os fd and signal rows are now per-process; termios remains a single shared
+  TTY object. Full COW page sharing is not used by the shipped X4d guest.
 - Browser memory: c6os 2 MiB + Alpine guest + agent 7.7 MB static + x64lang
   runtime; test the actual footprint.
 - Do not use the wasm32 host-fork adapter as evidence for x64lang multiprocess.

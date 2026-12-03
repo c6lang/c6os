@@ -74,10 +74,20 @@ Networking: `41 socket`, `42 connect`, `44 sendto`, `45 recvfrom`,
 I/O core served by the same canonical bridge: `read`, `write`, `close`,
 `gettimeofday`, `getpid`, `gettid`, `dup`, `dup2`, `fcntl`.
 
+## Process creation/execution implemented by X4d
+
+- `fork(57)`, `vfork(58)` and `clone(56)` with fork-like flags (`0` or
+  `SIGCHLD`, null child stack; `CLONE_VM`/threads rejected), `execve(59)` for
+  the same `busybox-sh-uya.wasm` image, and `wait4(61)` with a real status.
+- 32 c6os process slots, per-process fd descriptor rows with shared
+  object/refcount semantics, and per-process signal disposition/mask/pending
+  rows. This is a software process boundary, not a hardware MMU.
+- Details and evidence: `docs/c6os-x4d-real-process.md`.
+
 ## Explicitly not implemented (kept `-ENOSYS`)
 
-- Process creation/execution: `fork`, `vfork`, `clone`, `clone3`, `execve`,
-  `wait4`, `pipe2`.
+- `clone3`, `pipe2`; `CLONE_VM`/thread semantics; arbitrary ELF `execve`
+  loading from the Alpine image (X4d re-runs the same BusyBox module).
 - Cross-process event/thread objects: `futex`, `epoll_*`, `eventfd2`,
   `signalfd4` (no thread/event model in the single-guest kernel).
 - `socketpair`, `sendmsg`, `recvmsg` (only the connected TCP subset is real).
