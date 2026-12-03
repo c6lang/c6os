@@ -79,6 +79,81 @@ The compressed ELF fits comfortably in the 16 MB flash. However:
 - The x64lang AOT code size may be larger than the x86 `.text`; measure N0/N1
   before choosing the compressed image format.
 
+## Compressed demand paging into VA
+
+The correct mechanism is **not** whole-image decompression. It is a
+software-MMU page-in path over a compressed flash backing store:
+
+```
+guest VA (64-bit, x86-64 canonical)
+   |
+   v
+4-level software page table (PML4/PDPT/PD/PT, 4 KiB pages)
+   | present?
+   +-- yes -> PA32 frame + offset
+   +-- no  -> page fault handler
+                |  backing index: VA page -> flash offset, compressed len,
+                |                 uncompressed len, flags (R/W/X)
+                |  allocate a PSRAM frame (evict a clean page if needed)
+                |  decompress one page/block from flash
+                |  install PTE (present, permissions, dirty/COW)
+                v
+             retry the access
+```
+
+Required implementation details:
+
+1. **Compressed backing store**: store a native-agent image as independently
+   compressed 4 KiB (or 64 KiB) pages/blocks in flash. A whole-file gzip file is
+   not random-access and cannot be used for page-in; use per-block compression
+   (LZ4, heatshrink or zlib per block) plus an index with CRC.
+2. **PTE state**: present, readable, writable, executable, dirty, COW and a
+   backing-block number. A not-present PTE must be distinguishable from an
+   invalid pointer/`-EFAULT`.
+3. **Page fault is software on S3**: ESP32-S3 has no hardware page-fault/MMU
+   protection for internal RAM. The checker must be inserted into every lifted
+   load/store and every code-fetch path; "MMU fault" is a helper trap, not a
+   CPU exception. If any access path bypasses the check, the guarantee is
+   void.
+4. **Code pages**: native Xtensa instruction fetch cannot execute compressed
+   bytes. Either:
+   - preload/decompress all text into an executable PSRAM region at boot
+     (simple, but needs text ~5-10 MB PSRAM), or
+   - use function/page-entry trampolines that page-in a code page before
+     executing it and evict clean code pages under pressure. This must cover
+     direct calls, indirect calls/jumps, returns and interrupt entries.
+5. **Writable data**: clean read-only pages can be evicted and re-decoded.
+   Dirty data pages need a writable backing store (PSRAM swap or a reserved
+   compression arena); if dirty pages exceed the budget, the completion
+   guarantee fails.
+6. **BSS/zero pages**: allocate on demand as zero pages; do not decompress a
+   `.bss` image. This is important for the agent's 2.33 MB `.bss`.
+
+### Budget
+
+| item | native evidence | demand-paging budget |
+|---|---:|---|
+| text | 5.08 MB x86 (AOT may grow) | executable PSRAM/code cache or flash XIP |
+| rodata | 1.35 MB | pageable read-only |
+| data/relro | ~0.18 MB | writable pages |
+| bss | 2.33 MB | demand-zero |
+| page tables | 4-level sparse | ~16-40 KiB |
+| decompressor | LZ4/zlib | tens of KiB SRAM/flash |
+| PSRAM | 8 MB current | **16-32 MB recommended** for full TUI |
+
+With 8 MB PSRAM, full text + rodata + bss + heap + page cache is too tight; a
+smaller AOT image or a larger PSRAM board is required. Compression reduces
+flash usage, not the live RSS.
+
+### Acceptance for the demand-paging milestone
+
+- synthetic 64 MB sparse VA guest with 4-8 MB page cache: correct data, COW,
+  eviction, and no stale pages;
+- cold page-in p50/p95 latency and eviction rate measured;
+- agent first frame, line editing, help and exit pass with the compressed
+  backing store on Node/host simulation;
+- S3 board run only after the native backend and page-fault path exist.
+
 ## Complete-run guarantee: five gates
 
 A "complete run" is not one screenshot. Guaranteeing it requires all five gates
