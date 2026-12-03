@@ -54,6 +54,27 @@ window is fine only if PSRAM is present or the guest is sparse.
 
 ## 64-bit guest VA -> 32-bit process VA
 
+Address translation is the MMU's job. On x86-64 that is hardware; on S3 there
+is no equivalent general-purpose per-process MMU, so `wasm/x64_mmu.c` plays
+the MMU role in software. The lifter only computes the guest's 64-bit
+effective address and narrows it to the process window; it must not own the
+page table. The exact division is:
+
+```
+guest x86-64 EA (64-bit)
+  -> lifter: canonical/range check, subtract/validate window -> VA32
+  -> software MMU: TLB lookup -> page-table walk -> PTE permissions/COW
+  -> PA32 (SRAM/PSRAM)
+```
+
+Keep that split: `mmu_fast_probe` is the TLB fast path, `mmu_resolve` is the
+page-table walk, and `mprotect`/COW/fault handling are MMU operations. The
+lifter's narrowing is not a substitute for the MMU and never produces a
+physical address by itself. If S3's external-memory MMU is used, it can map a
+large fixed physical window (like a hardware second level); it still does not
+provide per-process 4 KiB permissions, so the software page table remains the
+authority for isolation.
+
 Do **not** truncate arbitrary 64-bit pointers. Use one fixed low-4 GiB window
 per process and validate before narrowing:
 
@@ -67,18 +88,19 @@ WINDOW_END  = 0x08400000
    the same window, and set the initial RSP near `WINDOW_END - 16`. The current
    wasm stack at `0x7fffff010000` is above 4 GiB and must be moved down for
    S3; it is a startup value, not an x86 architectural constant.
-2. In the lifter, after the 64-bit effective address is computed:
+2. In the lifter, after the 64-bit effective address is computed, narrow and
+   validate (the MMU lookup is a separate step):
 
 ```
 if ((u64)va >> 32 != 0) trap/EFAULT;       // no silent wrap
 if (va < WINDOW_BASE || va >= WINDOW_END) trap/EFAULT;
 va32 = (u32)va;
 off  = va32 - WINDOW_BASE;
-vpn  = off >> 12;
-pa   = page_table[root][vpn] + (off & 0xfff);
 ```
 
-3. TLB tags are 32-bit `vpn` plus ASID; PTE entries are 32-bit. Context switch
+3. The software MMU turns `off` into a physical address:
+   `vpn = off >> 12; pa = page_table[root][vpn] + (off & 0xfff);`
+   TLB tags are 32-bit `vpn` plus ASID; PTE entries are 32-bit. Context switch
    changes the page-table root and ASID; it does not rewrite guest pointers.
 4. Syscall pointers go through the same `va64 -> va32` validator. `mmap`,
    `brk`, `shmat`, etc. return `WINDOW_BASE + offset` as a 64-bit value, so the
