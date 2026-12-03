@@ -1,0 +1,97 @@
+# c6os-linux-abi: uya-agent syscall coverage
+
+Status: implementation and real-agent verification record, 2026-12-03.
+Scope: the canonical `c6os-linux-abi` entry (`linux.syscall`, x86-64 syscall
+numbers) used by the one-import x64lang guest. The legacy Uya number table is
+not used as a fallback: a canonical number never forwards to the same-numbered
+legacy call.
+
+## Hard contract
+
+- `linux.syscall(nr, a1..a6) = >=0` is a real result, or `-errno`.
+- Unknown/unreachable numbers stay `-ENOSYS`; we do not fake success and do not
+  silently skip an instruction.
+- A non-zero high 32 bits of `nr` is `-EINVAL`.
+- User pointers are 32-bit offsets into the kernel linear memory; the host
+  bridge performs guest-memory <-> kernel-scratch copies.
+- `brk` is never forwarded to the kernel brk: the guest image is ~9.25 MiB and
+  the kernel brk is a 2 MiB-capped kernel heap, so forwarding would corrupt the
+  guest. `brk/mmap/mprotect/munmap/arch_prctl` are served by the x64lang
+  user-mode runtime; x64lang's local mini-syscall numbers 9/10/11/12/158 are
+  intentionally not canonical numbers.
+
+## Verified real uya-agent paths
+
+A real one-shot `uya-agent` was built as a wasm32 x64lang guest with only the
+`linux.syscall` import, loaded by the canonical c6os kernel, and run with a
+local mock OpenAI endpoint (dummy key, no network secrets).
+
+| path | result |
+| --- | --- |
+| `--version` | 16 B, exit 0 |
+| `--help` | 12,611 B, sha256 `6d75be58abb489bf09961406e8ddc1594127d9e5ad60f822408c5b738765ef7f`, exit 0 |
+| `--probe` | HTTP 200, mock logged `POST /v1/chat/completions`; socket/connect/setsockopt hit |
+| `--chat "reply OK only"` | exit 0, `pong`, 128 B stdout; mock logged the POST |
+| no `C6_WASM_NET` | `socket(41) = -ENOSYS` (gate off, honest refusal) |
+
+The chat path needed one real runtime fix: `wasm/x64_runtime.c` had
+`X64_MAX_MAPS 64`; the agent's allocator/config load needs more slots. Raising
+it to 1024 (x64lang commit `0e7770b`) changed the canonical chat result from
+guest exit 3 to exit 0 with `pong`; the rest of the change set is unrelated.
+
+Current acceptance:
+
+```sh
+make check-wasm-linux-abi WASM_C6=/home/winger/.c6os/bin/c6.bak
+# PASS: x64lang-shaped guest, canonical linux_syscall (checks=260),
+# PASS: TCP echo, PASS: signal dispositions (checks=64)
+```
+
+## Canonical numbers implemented
+
+Startup/process state: `60 exit`, `231 exit_group`, `102 getuid`, `104 getgid`,
+`107 geteuid`, `108 getegid`, `110 getppid`, `111 getpgrp`, `157 prctl`,
+`160 setrlimit`, `204 sched_getaffinity`, `218 set_tid_address`,
+`273 set_robust_list`, `302 prlimit64`, `334 rseq`.
+Memory/random/time: `28 madvise`, `63 uname`, `230 clock_nanosleep`,
+`318 getrandom`, `79 getcwd`, `2 open`, `4 stat`, `21 access`,
+`83 mkdir`, `217 getdents64`, `262 newfstatat`, `267 readlinkat`,
+`439 faccessat2`.
+Signals: `13 rt_sigaction`, `14 rt_sigprocmask`, `62 kill`, `200 tkill`,
+`234 tgkill` (real disposition/mask/pending tables; no asynchronous delivery
+engine, so `rt_sigreturn`/`sigaltstack` remain outside the implemented set).
+Networking: `41 socket`, `42 connect`, `44 sendto`, `45 recvfrom`,
+`54 setsockopt`, `55 getsockopt` (real TCP to the host worker; gate off returns
+`-ENOSYS`).
+I/O core served by the same canonical bridge: `read`, `write`, `close`,
+`gettimeofday`, `getpid`, `gettid`, `dup`, `dup2`, `fcntl`.
+
+## Explicitly not implemented (kept `-ENOSYS`)
+
+- Process creation/execution: `fork`, `vfork`, `clone`, `clone3`, `execve`,
+  `wait4`, `pipe2`.
+- Cross-process event/thread objects: `futex`, `epoll_*`, `eventfd2`,
+  `signalfd4` (no thread/event model in the single-guest kernel).
+- `socketpair`, `sendmsg`, `recvmsg` (only the connected TCP subset is real).
+- Asynchronous signal delivery: `rt_sigreturn`, `sigaltstack` (the disposition
+  table is real, but there is no delivery engine).
+- `sysinfo`/`getrusage` (no trustworthy host statistics to report).
+
+These are listed rather than returning a fabricated success. Child-only numbers
+seen only in bwrap/git/selftest subprocesses are likewise not claimed as agent
+coverage; the main agent paths use the set above.
+
+## Production changes
+
+- c6os: `c7e6001` open/readlinkat/setsockopt, `4e7e289` M3 file/process state,
+  `80248b9` M4 signals, `42f65e1` misc (`getrandom`, `uname`, `prctl`, ...).
+- x64lang: `29e2d0b` one-import `X64_LINUX_ABI` variant, `3f09ae9` canonical
+  TCP forwarding, `0e7770b` `X64_MAX_MAPS 1024`.
+
+## Open follow-ups
+
+Server-side socket calls (`bind/listen/accept/getsockname/getpeername/shutdown`)
+and file mutation calls (`unlink/rename/symlink/chmod/chdir/umask/pread64/
+statfs/statx`) are being implemented on isolated copies and will be merged only
+after their own checks pass. They are not counted in this record until merged
+and independently verified.

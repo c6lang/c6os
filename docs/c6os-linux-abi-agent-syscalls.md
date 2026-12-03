@@ -94,14 +94,23 @@ x64lang/c6os 桥用真实 agent 验证通过。
 - M4 已合入 `80248b9`：`rt_sigaction`/`rt_sigprocmask`/`kill` 等真实单进程
   处置表、阻塞掩码和 pending 位；`check-signals` checks=64。明确不做异步
   投递，`rt_sigreturn(15)`/`sigaltstack(131)` 仍 `-ENOSYS`。
+- M3 已合入 `4e7e289`：`stat(4)`/`newfstatat(262)`/`access(21)`/
+  `faccessat2(439)`/`mkdir(83)`/`getdents64(217)`，以及 `prlimit64`/
+  `setrlimit`/`set_tid_address`/`set_robust_list`/`rseq` 的启动/进程状态
+  子集；真实树 canonical checks=194、信号 checks=64。
 - 网络已合入 x64lang `3f09ae9`：真实 one-shot `--probe` 经规范入口、
   `C6_WASM_NET=1` 和本地 mock 返回 HTTP 200，trace 命中
   `socket=1/connect=1/setsockopt=2`；对应 canonical artifact
   `/tmp/uya-agent-canonical-probe.wasm`（35,496,820 B，
   sha256 `8378d5a6…c9bb7`，1 import `linux.syscall`）。
-- 仍缺：M3 启动/进程状态号与文件记录号正在合入（E 的 checks=194 隔离
-  通过）；`--chat` 的真实规范入口端到端仍在诊断；服务端 socket 子集和
-  selftest-only 号单列。
+- M5 真实 agent 收敛：`--version` 16 B、`--help` 12,611 B（sha256
+  `6d75be58…ef7f`）、`--probe` HTTP 200、`--chat "reply OK only"` exit 0
+  且 stdout 128 B 含 `pong`；chat 的真实根因是 x64lang
+  `X64_MAX_MAPS=64` 不足，不是 env（env 通道 Q/S 已停止，不作为依赖）。
+  x64lang 已提交 `0e7770b`（64→1024），当前 M3/K 内核复验通过。
+- 仍缺：服务端 socket 子集、文件变更类（unlink/rename/symlink/chmod/
+  chdir/umask/pread64/statfs/statx）正在隔离副本实现；selftest-only 号、
+  进程模型（fork/exec/wait/pipe2）单列，不能靠返回成功冒充。
 
 ## 验收命令
 
