@@ -29,6 +29,7 @@ const staged = {
 	c6os: path.join(DIST, 'c6os', 'build', 'wasm-load', 'c6os.wasm'),
 	guest: path.join(DIST, 'build', 'busybox-sh-uya.wasm'),
 	agent: path.join(DIST, 'build', 'uya-agent-tui.wasm'),
+	agentGz: path.join(DIST, 'build', 'uya-agent-tui.wasm.gz'),
 	imageDir: path.join(DIST, 'image'),
 	modulesDir: path.join(DIST, 'web'),
 };
@@ -46,6 +47,7 @@ console.log('dist=' + DIST);
 console.log('base=file://' + DIST + '/');
 console.log('guestUrl=./build/busybox-sh-uya.wasm -> ' + staged.guest);
 console.log('agentUrl=./build/uya-agent-tui.wasm -> ' + staged.agent);
+console.log('agentGzUrl=./build/uya-agent-tui.wasm.gz -> ' + staged.agentGz);
 console.log('c6osUrl=./c6os/build/wasm-load/c6os.wasm -> ' + staged.c6os);
 console.log('imageManifestUrl=./image/manifest.json -> ' + path.join(staged.imageDir, 'manifest.json'));
 console.log('imageBlobUrl=./image/image.bin -> ' + path.join(staged.imageDir, 'image.bin'));
@@ -109,13 +111,19 @@ const worker = new Worker(new URL('./smoke-worker.mjs', import.meta.url), {
 		c6osPath: staged.c6os,
 		guestPath: staged.guest,
 		agentPath: staged.agent,
+		agentGzPath: staged.agentGz,
 		imageDir: staged.imageDir,
 		modulesDir: staged.modulesDir,
 	},
 });
 let reply = null;
+let readyInfo = null;
 worker.on('message', (m) => {
-	if (m.type === 'ready') console.log('worker ready: kernelMemory=' + m.kernelMemory + ' guestMemory=' + m.guestMemory);
+	if (m.type === 'ready') {
+		readyInfo = m;
+		console.log('worker ready: kernelMemory=' + m.kernelMemory + ' guestMemory=' + m.guestMemory +
+			' agentEncoding=' + m.agentEncoding + ' agentTransferBytes=' + m.agentTransferBytes);
+	}
 	reply = m;
 });
 worker.on('error', (err) => { reply = { type: 'error', error: String((err && err.stack) || err) }; });
@@ -209,6 +217,18 @@ try {
 		if (!(run.guestCalls > 0)) failures.push('module guestCalls=0');
 	}
 	if (stats.traps.length) failures.push('adapter traps=' + stats.traps.join('|'));
+	if (!readyInfo || readyInfo.agentEncoding !== 'gzip') {
+		failures.push('agent was not loaded through the gzip path: ' +
+			(readyInfo && readyInfo.agentEncoding));
+	}
+	if (!readyInfo || !(readyInfo.agentTransferBytes > 0 &&
+		readyInfo.agentTransferBytes < guestBytes.length)) {
+		failures.push('agent gzip transferBytes=' + (readyInfo && readyInfo.agentTransferBytes) +
+			' (raw=' + guestBytes.length + ')');
+	}
+	if (stats.agentWasmEncoding !== 'gzip') {
+		failures.push('runtime agentWasmEncoding=' + stats.agentWasmEncoding);
+	}
 	if (!(counters.c6WriteCalls > 0)) failures.push('no c6_wasm_write');
 	if (!(counters.c6WriteBytes > 0)) failures.push('no c6 bytes');
 	if (!(counters.readCalls > 0)) failures.push('no read calls');
@@ -220,6 +240,9 @@ try {
 		'dist=' + DIST,
 		'guest=' + staged.guest,
 		'agent=' + staged.agent,
+		'agentGz=' + staged.agentGz,
+		'agentEncoding=' + (readyInfo && readyInfo.agentEncoding),
+		'agentTransferBytes=' + (readyInfo && readyInfo.agentTransferBytes),
 		'agentBytes=' + guestBytes.length,
 		'rc=' + reply.rc,
 		'moduleRuns=' + JSON.stringify(runs),

@@ -357,6 +357,7 @@ typedef struct WasmStat {
 /* 描述符背后的"对象"表（dup/dup2 复制描述符、对象单独计引用；见
  * wasm_syscall.c6 的 fd 表注释）。 */
 #define WASM_OBJ_MAX    128u
+#define WASM_PROC_MAX   32u
 #define WASM_EMFILE     24
 
 #endif /* C6OS_WASM_ABI_H */

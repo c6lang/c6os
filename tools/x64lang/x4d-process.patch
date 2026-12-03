@@ -1,0 +1,623 @@
+--- a/wasm/x64_runtime.c
++++ b/wasm/x64_runtime.c
+@@ -225,6 +225,7 @@
+ 
+ /* errno values used by the syscalls below (Linux generic numbers). */
+ #define X64_EPERM   (-1)
++#define X64_E2BIG   (-7)
+ #define X64_EBADF   (-9)
+ #define X64_ENOMEM  (-12)
+ #define X64_EFAULT  (-14)
+@@ -238,7 +239,10 @@
+ #define X64_NR_WRITE          1
+ #define X64_NR_OPEN           2
+ #define X64_NR_CLOSE          3
++#define X64_NR_STAT           4
+ #define X64_NR_FSTAT          5
++#define X64_NR_LSTAT          6
++#define X64_NR_ACCESS         21
+ #define X64_NR_POLL           7
+ #define X64_NR_LSEEK          8
+ #define X64_NR_MMAP           9
+@@ -251,6 +255,11 @@
+ #define X64_NR_DUP2          33
+ #define X64_NR_NANOSLEEP     35
+ #define X64_NR_GETPID        39
++#define X64_NR_CLONE         56
++#define X64_NR_FORK          57
++#define X64_NR_VFORK         58
++#define X64_NR_EXECVE        59
++#define X64_NR_WAIT4         61
+ #define X64_NR_SOCKET        41
+ #define X64_NR_CONNECT       42
+ #define X64_NR_SENDTO        44
+@@ -262,12 +271,16 @@
+ #define X64_NR_GETTIMEOFDAY  96
+ #define X64_NR_EXIT          60
+ #define X64_NR_ARCH_PRCTL   158
++#define X64_NR_GETDENTS64   217
+ #define X64_NR_GETTID       186
+ #define X64_NR_CLOCK_GETTIME 228
+ #define X64_NR_EXIT_GROUP    231
++#define X64_NR_MODULE_RUN 0x434F5301ll
+ #define X64_NR_OPENAT       257
++#define X64_NR_NEWFSTATAT   262
+ #define X64_NR_READLINKAT   267
+ #define X64_NR_DUP3         292
++#define X64_NR_FACCESSAT2   439
+ 
+ /* arch_prctl(2) codes, <asm/prctl.h> on x86-64. */
+ #define X64_ARCH_SET_GS 0x1001
+@@ -439,6 +452,35 @@
+     return (i64)(unsigned long)p;
+ }
+ 
++/* X4d process extension (opt-in with -DX64_ENABLE_FORK).  The canonical
++ * linux.syscall import cannot return twice from one call site, so fork/vfork
++ * and a blocking wait4 cross a dedicated `env` import that the host drives
++ * with Asyncify: the import starts an unwind, `_start` returns to the host,
++ * and the host later rewinds the same wasm stack with the result.  execve is
++ * a normal import because the old image's stack is discarded, never resumed.
++ * The argv/env imports let one lifted module run as different BusyBox applets
++ * after execve. */
++#if defined(X64_ENABLE_FORK)
++#define X64_FORK_IMPORT(name) \
++    __attribute__((import_module("env"), import_name(#name)))
++
++X64_FORK_IMPORT(__x64_host_fork)
++extern i64 __x64_host_fork(void);
++X64_FORK_IMPORT(__x64_host_wait4)
++extern i64 __x64_host_wait4(i64 pid, i64 status, i64 options, i64 rusage);
++X64_FORK_IMPORT(__x64_host_execve)
++extern i64 __x64_host_execve(i64 path_off, i64 argv_off, i64 argc,
++                             i64 envp_off, i64 envc);
++X64_FORK_IMPORT(__x64_host_argc)
++extern int __x64_host_argc(void);
++X64_FORK_IMPORT(__x64_host_envc)
++extern int __x64_host_envc(void);
++X64_FORK_IMPORT(__x64_host_arg)
++extern int __x64_host_arg(int index, void *dst, int cap);
++X64_FORK_IMPORT(__x64_host_env)
++extern int __x64_host_env(int index, void *dst, int cap);
++#endif /* X64_ENABLE_FORK */
++
+ /* Host termination for the diagnostic paths (bad address, guest trap, SMC and
+  * the process-interface failures): exit_group through the one import. The
+  * caller's own __builtin_trap() stays as the guard, because this host is
+@@ -492,16 +534,19 @@
+ 
+ static int proc_fetch_string(int index, int is_env, void *dst, int cap)
+ {
+-#ifdef X64_LINUX_ABI_ARGV
+-    const char *name;
+-    int len;
++#if defined(X64_ENABLE_FORK)
++    /* Execve replaces the image but keeps one lifted module: every new
++     * process instance gets its own argv/envp from the host process record. */
++    return is_env ? __x64_host_env(index, dst, cap)
++                  : __x64_host_arg(index, dst, cap);
+ #else
+-    static const char name[] = "x64lang";
+-#endif
+     unsigned char *out = (unsigned char *)dst;
+     int i;
+ 
+-#ifdef X64_LINUX_ABI_ARGV
++#if defined(X64_LINUX_ABI_ARGV)
++    const char *name;
++    int len;
++
+     if (is_env || index < 0 || index >= X64_LINUX_ARGC)
+         return -1;
+     name = x64_linux_argv[index];
+@@ -516,6 +561,8 @@
+         out[i] = (unsigned char)name[i];
+     return len;
+ #else
++    static const char name[] = "x64lang";
++
+     (void)index;
+     (void)is_env; /* envc is 0, so this is never an environment string */
+     if (cap == 0)
+@@ -526,6 +573,7 @@
+         out[i] = (unsigned char)name[i];
+     return 7;
+ #endif
++#endif /* X64_ENABLE_FORK */
+ }
+ 
+ #else /* native reference: raw host syscalls for the build architecture */
+@@ -1200,6 +1248,20 @@
+     *addr = s->p;
+ }
+ 
++/* Asyncify spill area for the fork/exec build.  It lives in the wasm module's
++ * linear memory like every other C object, but outside the guest address
++ * windows (the guest never sees a pointer to it), so a fork snapshot copies it
++ * together with the guest pages.  4 MiB is several times the deepest shell
++ * evalcommand call chain; wasm-opt's Asyncify pass rewinds from the saved
++ * spill stack. */
++#if defined(X64_ENABLE_FORK)
++static unsigned char g_x64_async_buf[4u * 1024u * 1024u];
++X64_ENTRY_API unsigned long long x64_async_buf(void)
++{
++    return (unsigned long long)(unsigned long)g_x64_async_buf;
++}
++#endif
++
+ /* docs/m3-design.md §2.2: called by @_start between @x64_apply_relocs() and
+  * the rflags store, before @x64_init_program(). Returns the new guest rsp. */
+ X64_ENTRY_API unsigned long long x64_init_stack(void)
+@@ -1225,7 +1287,15 @@
+      * previous trap on the same instance cannot leak into this one. This has
+      * to precede the argc == -1 legacy return below. */
+     trap_record_reset();
+-#ifdef X64_LINUX_ABI_ARGV
++#if defined(X64_ENABLE_FORK)
++    /* The exec-capable build asks the host for the process image's argv and
++     * environment: the same lifted module runs as `busybox sh` and, after
++     * execve, as any BusyBox applet with the caller's arguments. */
++    argc = __x64_host_argc();
++    envc = __x64_host_envc();
++    if (argc < 0 || envc < 0 || argc > X64_ARGV_MAX || envc > X64_ENVC_MAX)
++        proc_fail_budget(argc, envc, 0);
++#elif defined(X64_LINUX_ABI_ARGV)
+     /* Diagnostic build extension: compile-time argv, so a host without a
+      * process interface can still exercise argument-selected code paths. */
+     argc = X64_LINUX_ARGC;
+@@ -2159,22 +2229,39 @@
+ /* brk(2): the break starts at x64_heap_base and may move anywhere inside
+  * [heap_base, heap_base + heap_size]. Outside that range Linux does not
+  * report an error: it returns the old break unchanged. */
++#if defined(X64_SOFT_MMU) && defined(X64_ENABLE_FORK)
++/* X4d: one instance hosts every process, so process-private runtime state is
++ * indexed by the software-MMU pid. Slots are never reused; execve gives the
++ * new image a fresh MMU pid, which resets its break and mapping table. */
++#define X64_PROC_SLOTS 32
++static u32 x64_proc_slot(void)
++{
++    return (u32)x64_mmu_current_pid() % (u32)X64_PROC_SLOTS;
++}
++static u64 g_break_by_slot[X64_PROC_SLOTS];
++static int g_break_ready_by_slot[X64_PROC_SLOTS];
++#define X64_BREAK g_break_by_slot[x64_proc_slot()]
++#define X64_BREAK_READY g_break_ready_by_slot[x64_proc_slot()]
++#else
+ static u64 g_break;
+ static int g_break_ready;
++#define X64_BREAK g_break
++#define X64_BREAK_READY g_break_ready
++#endif
+ 
+ static i64 sys_brk(i64 new_break)
+ {
+     u64 base = x64_heap_base;
+     u64 size = x64_heap_size;
+ 
+-    if (!g_break_ready) {
+-        g_break = base;
+-        g_break_ready = 1;
++    if (!X64_BREAK_READY) {
++        X64_BREAK = base;
++        X64_BREAK_READY = 1;
+     }
+     if ((u64)new_break < base || (u64)new_break - base > size)
+-        return (i64)g_break;
+-    g_break = (u64)new_break;
+-    return (i64)g_break;
++        return (i64)X64_BREAK;
++    X64_BREAK = (u64)new_break;
++    return (i64)X64_BREAK;
+ }
+ 
+ /* mmap(2): anonymous private mappings only, bump-allocated inside
+@@ -2187,11 +2274,29 @@
+ #define X64_PROT_MASK   0x7ULL
+ #define X64_MAX_MAPS    1024
+ 
++#if defined(X64_SOFT_MMU) && defined(X64_ENABLE_FORK)
++static u64 g_mmap_used_by_slot[X64_PROC_SLOTS];
++static int g_mmap_ready_by_slot[X64_PROC_SLOTS];
++static u64 g_map_addr_by_slot[X64_PROC_SLOTS][X64_MAX_MAPS];
++static u64 g_map_len_by_slot[X64_PROC_SLOTS][X64_MAX_MAPS];
++static u64 g_map_prot_by_slot[X64_PROC_SLOTS][X64_MAX_MAPS];
++#define X64_MMAP_USED g_mmap_used_by_slot[x64_proc_slot()]
++#define X64_MMAP_READY g_mmap_ready_by_slot[x64_proc_slot()]
++#define X64_MAP_ADDR g_map_addr_by_slot[x64_proc_slot()]
++#define X64_MAP_LEN g_map_len_by_slot[x64_proc_slot()]
++#define X64_MAP_PROT g_map_prot_by_slot[x64_proc_slot()]
++#else
+ static u64 g_mmap_used;
+ static int g_mmap_ready;
+ static u64 g_map_addr[X64_MAX_MAPS];
+ static u64 g_map_len[X64_MAX_MAPS];
+ static u64 g_map_prot[X64_MAX_MAPS];
++#define X64_MMAP_USED g_mmap_used
++#define X64_MMAP_READY g_mmap_ready
++#define X64_MAP_ADDR g_map_addr
++#define X64_MAP_LEN g_map_len
++#define X64_MAP_PROT g_map_prot
++#endif
+ 
+ /* ---- software page permissions ------------------------------------------
+  *
+@@ -2313,8 +2418,8 @@
+ {
+     int i;
+     for (i = 0; i < X64_MAX_MAPS; i++) {
+-        if (g_map_len[i] != 0
+-            && x64_range_in_window(addr, len, g_map_addr[i], g_map_len[i]))
++        if (X64_MAP_LEN[i] != 0
++            && x64_range_in_window(addr, len, X64_MAP_ADDR[i], X64_MAP_LEN[i]))
+             return i;
+     }
+     return -1;
+@@ -2358,7 +2463,7 @@
+     if (page >= x64_mmap_base && page - x64_mmap_base < x64_mmap_size) {
+         slot = x64_map_slot_for(page, 1);
+         if (slot >= 0)
+-            return x64_prot_to_perm(g_map_prot[slot]);
++            return x64_prot_to_perm(X64_MAP_PROT[slot]);
+         return 0; /* inside the mmap window but not a live mapping */
+     }
+     return X64_PERM_READ | X64_PERM_WRITE;
+@@ -2413,7 +2518,7 @@
+         u8 def = X64_PERM_READ | X64_PERM_WRITE;
+         int slot = x64_map_slot_for(page, 1);
+         if (slot >= 0)
+-            def = x64_prot_to_perm(g_map_prot[slot]);
++            def = x64_prot_to_perm(X64_MAP_PROT[slot]);
+         if (x64_page_find(page) == 0 && want != def)
+             need++;
+         if (page == last)
+@@ -2426,7 +2531,7 @@
+         u8 def = X64_PERM_READ | X64_PERM_WRITE;
+         int slot = x64_map_slot_for(page, 1);
+         if (slot >= 0)
+-            def = x64_prot_to_perm(g_map_prot[slot]);
++            def = x64_prot_to_perm(X64_MAP_PROT[slot]);
+         if (want == def) {
+             if (x64_page_find(page) != 0)
+                 changed = 1;
+@@ -2502,17 +2607,17 @@
+         return X64_ENOMEM;
+     rounded = ((u64)len + (X64_PAGE_SIZE - 1)) & ~(X64_PAGE_SIZE - 1);
+ 
+-    if (!g_mmap_ready) {
+-        g_mmap_used = 0;
+-        g_mmap_ready = 1;
++    if (!X64_MMAP_READY) {
++        X64_MMAP_USED = 0;
++        X64_MMAP_READY = 1;
+     }
+     size = x64_mmap_size;
+-    used = g_mmap_used;
++    used = X64_MMAP_USED;
+     if (used > size || rounded > size - used)
+         return X64_ENOMEM;
+ 
+     for (i = 0; i < X64_MAX_MAPS; i++) {
+-        if (g_map_len[i] == 0) {
++        if (X64_MAP_LEN[i] == 0) {
+             slot = i;
+             break;
+         }
+@@ -2527,14 +2632,14 @@
+                     (u32)((u64)prot & X64_PROT_MASK)) != 0)
+         return X64_ENOMEM;
+ #endif
+-    g_map_addr[slot] = base;
+-    g_map_len[slot] = rounded;
+-    g_map_prot[slot] = (u64)prot & X64_PROT_MASK;
++    X64_MAP_ADDR[slot] = base;
++    X64_MAP_LEN[slot] = rounded;
++    X64_MAP_PROT[slot] = (u64)prot & X64_PROT_MASK;
+     g_prot_any = 1;
+     /* The mmap window needs the table even for a plain RW mapping: an address
+      * in that window with no live mapping is PROT_NONE, so the lookup cannot
+      * be skipped once any anonymous mapping exists. */
+-    g_mmap_used = used + rounded;
++    X64_MMAP_USED = used + rounded;
+     /* The windows start zero-initialized and are never reused, so a fresh
+      * mapping needs no explicit clearing; dropping any stale software
+      * permission entries keeps the invariant even if a caller reuses the
+@@ -2556,16 +2661,16 @@
+     if (len <= 0)
+         return X64_EINVAL;
+     for (i = 0; i < X64_MAX_MAPS; i++) {
+-        if (g_map_len[i] != 0 && g_map_addr[i] == (u64)addr) {
+-            if (g_map_len[i] != (u64)len)
++        if (X64_MAP_LEN[i] != 0 && X64_MAP_ADDR[i] == (u64)addr) {
++            if (X64_MAP_LEN[i] != (u64)len)
+                 return X64_EINVAL;
+ #ifdef X64_SOFT_MMU
+             if (x64_mmu_unmap((u32)x64_mmu_current_pid(), (u64)addr,
+                               (u64)len) != 0)
+                 return X64_EINVAL;
+ #endif
+-            g_map_len[i] = 0; /* the address range stays burned */
+-            g_map_prot[i] = 0;
++            X64_MAP_LEN[i] = 0; /* the address range stays burned */
++            X64_MAP_PROT[i] = 0;
+             g_prot_any = 1;
+             x64_page_clear_range((u64)addr, (u64)len);
+             return 0;
+@@ -2991,6 +3096,81 @@
+                                0, 0, 0, 0);
+ }
+ 
++static i64 sys_stat_path(i64 nr, i64 path, i64 st)
++{
++    i64 n = sys_path_len(path);
++
++    if (n < 0)
++        return n;
++    if (st == 0)
++        return X64_EFAULT;
++    x64_check_range(path, n + 1);
++    x64_check_range(st, X64_STAT_SIZE);
++    if (!x64_out_ok((u64)st, X64_STAT_SIZE))
++        return X64_EFAULT;
++    return __x64_linux_syscall(nr, linux_offset(x64_addr(path, n + 1)),
++                               linux_offset(x64_out_ptr(st, X64_STAT_SIZE)),
++                               0, 0, 0, 0);
++}
++
++static i64 sys_newfstatat(i64 dirfd, i64 path, i64 st, i64 flags)
++{
++    i64 n;
++
++    if (st == 0)
++        return X64_EFAULT;
++    x64_check_range(st, X64_STAT_SIZE);
++    if (!x64_out_ok((u64)st, X64_STAT_SIZE))
++        return X64_EFAULT;
++    /* AT_EMPTY_PATH: newfstatat(fd, "", st, AT_EMPTY_PATH). */
++    n = sys_path_len(path);
++    if (n < 0)
++        return n;
++    x64_check_range(path, n + 1);
++    return __x64_linux_syscall(X64_NR_NEWFSTATAT, dirfd,
++                               linux_offset(x64_addr(path, n + 1)),
++                               linux_offset(x64_out_ptr(st, X64_STAT_SIZE)),
++                               flags, 0, 0);
++}
++
++static i64 sys_access_path(i64 path, i64 mode)
++{
++    i64 n = sys_path_len(path);
++
++    if (n < 0)
++        return n;
++    x64_check_range(path, n + 1);
++    return __x64_linux_syscall(X64_NR_ACCESS,
++                               linux_offset(x64_addr(path, n + 1)), mode,
++                               0, 0, 0, 0);
++}
++
++static i64 sys_getdents64(i64 fd, i64 dirp, i64 count)
++{
++    if (count < 0)
++        return X64_EINVAL;
++    if (dirp == 0)
++        return X64_EFAULT;
++    x64_check_range(dirp, count);
++    if (!x64_out_ok((u64)dirp, (u64)count))
++        return X64_EFAULT;
++    return __x64_linux_syscall(X64_NR_GETDENTS64, fd,
++                               linux_offset(x64_out_ptr(dirp, count)), count,
++                               0, 0, 0);
++}
++
++static i64 sys_faccessat2(i64 dirfd, i64 path, i64 mode, i64 flags)
++{
++    i64 n = sys_path_len(path);
++
++    if (n < 0)
++        return n;
++    x64_check_range(path, n + 1);
++    return __x64_linux_syscall(X64_NR_FACCESSAT2, dirfd,
++                               linux_offset(x64_addr(path, n + 1)), mode,
++                               flags, 0, 0);
++}
++
+ static i64 sys_poll(i64 fds, i64 nfds, i64 timeout)
+ {
+     i64 bytes;
+@@ -3263,6 +3443,122 @@
+                                linux_offset(x64_out_ptr(optlenp, 4)), 0);
+ }
+ 
++#if defined(X64_ENABLE_FORK)
++/* execve argument marshalling: the host has no guest address-space reader
++ * beyond raw linear offsets, so argv/envp strings and vectors are copied into
++ * one static BSS buffer the host can read. BusyBox applet argument lists are
++ * far below these ceilings; a larger one is -E2BIG, as on Linux. */
++#define X64_EXEC_BUF_SIZE 32768
++#define X64_EXEC_MAX_VEC  512
++
++static unsigned char g_exec_buf[X64_EXEC_BUF_SIZE];
++static int g_exec_argv[X64_EXEC_MAX_VEC];
++static int g_exec_envp[X64_EXEC_MAX_VEC];
++
++static i64 exec_copy_string(i64 guest, u32 *used, int *off_out)
++{
++    i64 n = sys_path_len(guest);
++    const unsigned char *src;
++    u32 i;
++
++    if (n < 0)
++        return n;
++    x64_check_range(guest, n + 1);
++    if (n > (i64)X64_EXEC_BUF_SIZE ||
++        *used > (u32)X64_EXEC_BUF_SIZE - (u32)n - 1u)
++        return X64_E2BIG;
++    *off_out = (int)*used;
++    src = (const unsigned char *)x64_addr(guest, n + 1);
++    for (i = 0; i <= (u32)n; i++)
++        g_exec_buf[*used + i] = src[i];
++    *used += (u32)n + 1u;
++    return 0;
++}
++
++static i64 exec_copy_vec(i64 vec, int *offs, i64 *count_out, u32 *used)
++{
++    i64 count = 0;
++
++    if (vec == 0) {
++        *count_out = 0;
++        return 0;
++    }
++    while (count < X64_EXEC_MAX_VEC) {
++        i64 p;
++        i64 rc;
++
++        x64_check_range(vec + count * 8, 8);
++        p = (i64)load_u64_le((const unsigned char *)x64_addr(vec + count * 8, 8));
++        if (p == 0)
++            break;
++        {
++            int off = 0;
++            rc = exec_copy_string(p, used, &off);
++            if (rc != 0)
++                return rc;
++            /* Store the absolute wasm linear-memory address of the copy, not
++             * an offset into g_exec_buf: the host import reads plain guest
++             * addresses with the same _readGuestString helper as the path. */
++            offs[count] = (int)(unsigned long)(g_exec_buf + off);
++        }
++        count++;
++    }
++    if (count == X64_EXEC_MAX_VEC)
++        return X64_E2BIG;
++    *count_out = count;
++    return 0;
++}
++
++static i64 sys_execve(i64 path, i64 argv, i64 envp)
++{
++    u32 used = 0;
++    int path_off = 0;
++    i64 argc = 0;
++    i64 envc = 0;
++    i64 rc;
++
++    rc = exec_copy_string(path, &used, &path_off);
++    if (rc != 0)
++        return rc;
++    rc = exec_copy_vec(argv, g_exec_argv, &argc, &used);
++    if (rc != 0)
++        return rc;
++    rc = exec_copy_vec(envp, g_exec_envp, &envc, &used);
++    if (rc != 0)
++        return rc;
++    return __x64_host_execve((i64)(unsigned long)(g_exec_buf + path_off),
++                             (i64)(unsigned long)(void *)g_exec_argv, argc,
++                             (i64)(unsigned long)(void *)g_exec_envp, envc);
++}
++
++static i64 sys_wait4(i64 pid, i64 status, i64 options, i64 rusage)
++{
++    i64 status_off = 0;
++
++    if (rusage != 0)
++        return X64_EINVAL; /* rusage is not part of the lifted process model */
++    if (status != 0) {
++        x64_check_range(status, 4);
++        if (!x64_out_ok((u64)status, 4))
++            return X64_EFAULT;
++        status_off = linux_offset(x64_out_ptr(status, 4));
++    }
++    return __x64_host_wait4(pid, status_off, options, 0);
++}
++
++static i64 sys_clone(i64 flags, i64 child_stack, i64 ptid, i64 ctid, i64 tls)
++{
++    (void)ptid;
++    (void)ctid;
++    (void)tls;
++    /* CLONE_VM asks for threads, which this address-space model does not
++     * provide. A NULL child stack and no CLONE_VM is fork(2). */
++    if ((flags & 0x00000100LL) != 0 || child_stack != 0)
++        return X64_ENOSYS;
++    return __x64_host_fork();
++}
++#endif /* X64_ENABLE_FORK */
++
+ #endif /* X64_LINUX_ABI */
+ 
+ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4,
+@@ -3318,8 +3614,19 @@
+         return sys_getsockopt(a1, a2, a3, a4, a5);
+     case X64_NR_OPEN:
+         return sys_open(a1, a2, a3);
++    case X64_NR_STAT:
++    case X64_NR_LSTAT:
++        return sys_stat_path(nr, a1, a2);
+     case X64_NR_FSTAT:
+         return sys_fstat(a1, a2);
++    case X64_NR_NEWFSTATAT:
++        return sys_newfstatat(a1, a2, a3, a4);
++    case X64_NR_GETDENTS64:
++        return sys_getdents64(a1, a2, a3);
++    case X64_NR_ACCESS:
++        return sys_access_path(a1, a2);
++    case X64_NR_FACCESSAT2:
++        return sys_faccessat2(a1, a2, a3, a4);
+     case X64_NR_POLL:
+         return sys_poll(a1, a2, a3);
+     case X64_NR_LSEEK:
+@@ -3346,6 +3653,24 @@
+         return sys_readlinkat(a1, a2, a3, a4);
+     case X64_NR_DUP3:
+         return __x64_linux_syscall(X64_NR_DUP3, a1, a2, a3, 0, 0, 0);
++#if defined(X64_ENABLE_FORK)
++    case X64_NR_CLONE:
++        return sys_clone(a1, a2, a3, a4, a5);
++    case X64_NR_FORK:
++    case X64_NR_VFORK:
++        return __x64_host_fork();
++    case X64_NR_EXECVE:
++        return sys_execve(a1, a2, a3);
++    case X64_NR_WAIT4:
++        return sys_wait4(a1, a2, a3, a4);
++#endif /* X64_ENABLE_FORK */
++#endif
++#ifdef X64_LINUX_ABI
++    /* X4d: the BusyBox `uya-agent` builtin issues a host-private syscall;
++     * route it through the single linux.syscall import so the host can run
++     * the prebuilt agent module. */
++    case X64_NR_MODULE_RUN:
++        return __x64_linux_syscall(nr, a1, a2, a3, a4, a5, 0);
+ #endif
+     case X64_NR_ARCH_PRCTL:
+         return sys_arch_prctl(st, a1, a2);
+--- a/wasm/x64_mmu.c
++++ b/wasm/x64_mmu.c
+@@ -2358,6 +2358,26 @@
+     return (i64)(x64_usize)(void *)g_scratch;
+ }
+ 
++/* X4d: reserve a block of linear memory through the MMU's own bump allocator
++ * so process-private host buffers (the Asyncify stacks) can never overlap the
++ * frame arena or page tables. */
++X64_MMU_ENTRY X64_MMU_EXPORT(x64_mmu_reserve)
++i64 x64_mmu_reserve(i64 bytes)
++{
++    if (bytes <= 0 || (u64)bytes > 0xfffffff0u)
++        return 0;
++    return (i64)(x64_usize)mmu_alloc((u32)bytes);
++}
++
++/* Bytes of linear memory handed out by the MMU bump allocator. The adapter
++ * samples this around a fork to report the exact page-table cost. */
++X64_MMU_ENTRY X64_MMU_EXPORT(x64_mmu_bytes_used)
++i64 x64_mmu_bytes_used(void)
++{
++    mmu_brk_init();
++    return (i64)g_brk;
++}
++
+ X64_MMU_ENTRY X64_MMU_EXPORT(x64_mmu_stat)
+ i64 x64_mmu_stat(i64 index)
+ {

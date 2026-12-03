@@ -16,7 +16,7 @@
  *   exit       -> { rc, stats } when the guest ends
  *   echo       -> periodic TTY counter snapshot while the page types
  */
-import { createRuntime } from './adapter.mjs';
+import { createRuntime, loadWasmAsset } from './adapter.mjs';
 import { ImageFs } from './vfs.mjs';
 import { SabTty } from './tty-host.mjs';
 import { TTY_INDEX as I } from './tty-layout.mjs';
@@ -67,13 +67,16 @@ async function boot(message) {
 	Atomics.store(ctrl, I.ROWS, message.rows || 30);
 
 	post({ type: 'stage', stage: 'fetch' });
-	const [c6osBytes, guestBytes, manifest, blob, agentBytes] = await Promise.all([
+	const [c6osBytes, guestBytes, manifest, blob, agentAsset] = await Promise.all([
 		fetchBinary(message.c6osUrl),
 		fetchBinary(message.guestUrl),
 		fetchJson(message.imageManifestUrl),
 		fetchBinary(message.imageBlobUrl),
-		message.agentUrl ? fetchBinary(message.agentUrl) : Promise.resolve(null),
+		message.agentUrl
+			? loadWasmAsset({ gzUrl: message.agentGzUrl || null, url: message.agentUrl }, 'uya-agent-tui')
+			: Promise.resolve(null),
 	]);
+	const agentBytes = agentAsset ? agentAsset.bytes : null;
 	post({
 		type: 'meta',
 		image: {
@@ -87,6 +90,8 @@ async function boot(message) {
 			c6osBytes: c6osBytes.length,
 			guestBytes: guestBytes.length,
 			agentBytes: agentBytes ? agentBytes.length : 0,
+			agentEncoding: agentAsset ? agentAsset.encoding : null,
+			agentTransferBytes: agentAsset ? agentAsset.transferBytes : 0,
 		},
 	});
 	post({ type: 'log', line: `c6os kernel: ${c6osBytes.length} B (canonical linux_syscall ABI)` });
@@ -95,7 +100,10 @@ async function boot(message) {
 		post({
 			type: 'log',
 			line: `agent module staged out-of-band: ${agentBytes.length} B ` +
-				'(loaded only when the guest shell runs `uya-agent`)',
+				`(${agentAsset.encoding}` +
+				(agentAsset.encoding === 'gzip'
+					? `, ${agentAsset.transferBytes} B fetched)` : ')') +
+				'; loaded only when the guest shell runs `uya-agent`',
 		});
 	}
 	post({
@@ -111,6 +119,8 @@ async function boot(message) {
 		c6osWasm: c6osBytes,
 		guestWasm: guestBytes,
 		agentWasm: agentBytes || undefined,
+		agentWasmEncoding: agentAsset ? agentAsset.encoding : undefined,
+		agentWasmTransferBytes: agentAsset ? agentAsset.transferBytes : 0,
 		image,
 		fs,
 		tty,
@@ -139,7 +149,7 @@ async function boot(message) {
 		post({
 			type: 'exit',
 			rc: -1,
-			error: `${err && err.message}`,
+			error: `${err && err.stack ? err.stack : (err && err.message)}`,
 			stats: rt.stats(),
 			sab: snapshot(),
 			elapsedMs: Math.round(performance.now() - started),

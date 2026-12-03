@@ -268,7 +268,13 @@ import {
 			case 'meta':
 				status.meta = { image: message.image, wasm: message.wasm };
 				hostLine(`guest wasm ${message.wasm.guestBytes} B; kernel ${message.wasm.c6osBytes} B` +
-					(message.wasm.agentBytes ? `; agent module ${message.wasm.agentBytes} B` : ''));
+					(message.wasm.agentBytes
+						? `; agent module ${message.wasm.agentBytes} B via ${message.wasm.agentEncoding || 'raw'}` +
+							(message.wasm.agentEncoding === 'gzip'
+								? ` (${message.wasm.agentTransferBytes} B fetched, ` +
+									`${(100 * message.wasm.agentTransferBytes / message.wasm.agentBytes).toFixed(1)}%)`
+								: '')
+						: ''));
 				hostLine(`VFS ${message.image.entries} entries, image.bin ${message.image.blobBytes} B, ` +
 					`writable ${message.image.writable.join(' ')}`);
 				return;
@@ -345,6 +351,7 @@ import {
 			c6osUrl: assetUrl(PAGE.c6osUrl, '../c6os/build/wasm-load/c6os.wasm'),
 			guestUrl: assetUrl(PAGE.guestUrl, '../build/busybox-sh-uya.wasm'),
 			agentUrl: PAGE.agentUrl === null ? null : assetUrl(PAGE.agentUrl, '../build/uya-agent-tui.wasm'),
+			agentGzUrl: PAGE.agentGzUrl === null ? null : assetUrl(PAGE.agentGzUrl, '../build/uya-agent-tui.wasm.gz'),
 			imageManifestUrl: assetUrl(PAGE.imageManifestUrl, '../image/manifest.json'),
 			imageBlobUrl: assetUrl(PAGE.imageBlobUrl, '../image/image.bin'),
 		});

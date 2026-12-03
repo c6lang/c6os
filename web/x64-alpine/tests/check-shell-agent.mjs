@@ -350,6 +350,17 @@ async function main() {
 			throw new Error('page failed before done: ' + JSON.stringify(finalStatus.error || finalStatus));
 		}
 		const stats = finalStatus.stats || {};
+		const wasmMeta = (finalStatus.meta && finalStatus.meta.wasm) || {};
+		log('wasm delivery: agentEncoding=' + wasmMeta.agentEncoding +
+			' agentTransferBytes=' + wasmMeta.agentTransferBytes +
+			' agentBytes=' + wasmMeta.agentBytes);
+		if (wasmMeta.agentEncoding !== 'gzip') {
+			failures.push('agent was not loaded through the gzip path: ' + wasmMeta.agentEncoding);
+		}
+		if (!(wasmMeta.agentTransferBytes > 0 && wasmMeta.agentTransferBytes < wasmMeta.agentBytes)) {
+			failures.push('agent gzip transferBytes=' + wasmMeta.agentTransferBytes +
+				' (raw=' + wasmMeta.agentBytes + ')');
+		}
 		const moduleRuns = stats.moduleRuns || [];
 		if (moduleRuns.length !== 1) failures.push('expected one uya-agent module run, got ' + moduleRuns.length);
 		else {
@@ -482,6 +493,9 @@ async function main() {
 			`exit=${finalStatus.exit.rc}`,
 			`c6_wasm_write_calls=${finalStatus.c6WriteCalls}`,
 			`c6_wasm_write_bytes=${finalStatus.c6WriteBytes}`,
+			`agent_encoding=${wasmMeta.agentEncoding}`,
+			`agent_transfer_bytes=${wasmMeta.agentTransferBytes}`,
+			`agent_wasm_bytes=${wasmMeta.agentBytes}`,
 			`tty_echo_bytes=${echoStatus.ttyEchoBytes}`,
 			`guest_in_bytes=${echoStatus.guestInBytes}`,
 			`read_calls=${echoStatus.readCalls}`,

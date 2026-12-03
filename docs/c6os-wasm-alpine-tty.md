@@ -1,7 +1,9 @@
 # Real Alpine wasm userland on c6os + xterm.js TTY
 
-Status: active design, 2026-12-03. Supersedes the page-iframe bridge idea in
-`docs/pages-alpine-agent-command.md`.
+Status: historical wasm32 design note, 2026-12-03. Superseded by the
+x86_64/x64lang path in `docs/x64lang-alpine-on-c6os.md` and implemented by
+`docs/c6os-x4d-real-process.md`. The "no fork/exec" statements below describe
+the old wasm32 single-process image, not the current X4d path.
 
 ## Clarified requirement
 
