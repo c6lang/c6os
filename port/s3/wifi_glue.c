@@ -2254,8 +2254,11 @@ static int osi_queue_send(void *qh, void *item, u32 ticks)
     { extern void s3_ppq_count(void *h, void *i); s3_ppq_count(qh, item); }
 #endif
     { extern void s3_cap_scan_msg(u32 d); s3_cap_scan_msg((u32)(void *)item); }
+    /* §4489：记下投递方解析到的队列对象（只读诊断，不参与控制流）。 */
+    { extern volatile u32 g_s3_send_wq; g_s3_send_wq = (u32)(void *)q; }
 
     if (q == 0 || q->magic != WQ_MAGIC) {
+        { extern volatile u32 g_s3_magbad; g_s3_magbad = g_s3_magbad + 1u; }
         SDIAG[0] = (u32)qh;                 /* 句柄不像队列 */
         SDIAG[1] = (u32)((WQ *)qh)->magic;
         return 0;
@@ -2273,10 +2276,13 @@ static int osi_queue_send(void *qh, void *item, u32 ticks)
         r = s3_w2c_queue_put((void *)&q->q, item, w_ticks(ticks));
     }
     if (r != 0) {
+        { extern volatile u32 g_s3_put_bad; g_s3_put_bad = g_s3_put_bad + 1u; }
         SDIAG[3] = 0xBAD10000u | (u32)(-r);
         SDIAG[2] = ticks;
         SDIAG[1] = q->q.count;
         SDIAG[0] = (u32)item;
+    } else {
+        { extern volatile u32 g_s3_put_ok; g_s3_put_ok = g_s3_put_ok + 1u; }
     }
     return (r == 0) ? 1 : 0;
 }
@@ -2683,6 +2689,8 @@ int osi_queue_recv_body(void *qh, void *item, u32 ticks)
         }
 #endif
     }
+    /* §4489：记下接收方解析到的队列对象（只读诊断，不参与控制流）。 */
+    { extern volatile u32 g_s3_recv_wq; g_s3_recv_wq = (u32)(void *)q; }
     if (q == 0 || q->magic != WQ_MAGIC) {
         QDIAG[0] = (u32)qh;                 /* 句柄不像我们的队列 */
         QDIAG[1] = (u32)((WQ *)qh)->magic;  /* 那里到底放的是什么 */
@@ -2934,6 +2942,33 @@ volatile u32 g_s3_isr_call    = 0u;         /* §2548: 库 ISR 被调用次数 *
 volatile u32 g_s3_ev_clr40    = 0u;         /* §2549: 写 0x60033C40 清事件次数 */
 volatile u32 g_s3_qput        = 0u;         /* §2551: 队列投递次数 */
 volatile u32 g_s3_qget        = 0u;         /* §2551: 队列消费次数 */
+/* §4489 ★★★★ **P0 定案后的队列对账计数（全部 .bss，只写一次，零行为变化）。**
+ *
+ * §4488 的配对取证已证明"中断/上下文地基是好的"：`sw1/sw2` 在涨（0x48 才是
+ * switches）、`g_sched[0].sp` 在引导栈上、与任何任务的 ctx->sp 都不相同、
+ * yield 存进自己 ctx、switch 从目标 ctx 读 —— 没有别名、没有错位。
+ *
+ * 剩下的唯一事实是：`[tq] get=1` 一直不涨、`lm=pp=0`，而 ppTask 的
+ * `switches` 在涨 ⇒ **它确实被调度、但每次恢复后都停在同一个 EPC**
+ * （0x42020763 = `s3_w2c_task_delay` 里 `callx0 os_task_delay` 的下一条）
+ * ⇒ 它被**困在 `s3_recv_retry()` 的 try_get+delay 死循环**里，
+ * 一次都回不到库的分发循环。`g_s3_qget` 只在 `osi_queue_recv` **入口**
+ * 自增，所以 get 恒为 1 正是"只进过一次 recv"。
+ *
+ * 于是问题收缩成一句：**投递方和接收方是不是同一个队列对象？**
+ * 这里各记一份（绝不参与控制流）：
+ *   g_s3_recv_wq = osi_queue_recv 解析出来的 WQ*
+ *   g_s3_send_wq = osi_queue_send 解析出来的 WQ*
+ *   g_s3_put_ok / g_s3_put_bad = try_put/put 的返回 0 / 非 0 次数
+ *   g_s3_magbad  = 句柄连 WQ_MAGIC 都不过的次数
+ *   g_s3_ry      = s3_recv_retry 的轮询圈数（ppTask 被困的圈数） */
+volatile u32 g_s3_recv_wq     = 0u;
+volatile u32 g_s3_send_wq     = 0u;
+volatile u32 g_s3_put_ok      = 0u;
+volatile u32 g_s3_put_bad     = 0u;
+volatile u32 g_s3_magbad      = 0u;
+volatile u32 g_s3_ry          = 0u;
+volatile u32 g_s3_ryok        = 0u;
 volatile u32 g_s3_late_n      = 0u;         /* §2554: 来自 AP 的 AUTH 帧数 */
 volatile u32 g_s3_rxst[6];  /* §2698 */
 volatile u32 g_s3_xtal[4];  /* §2704 */
@@ -3199,8 +3234,12 @@ int s3_recv_retry(void *kq, void *item, u32 ticks)
     int r;
     (void)ticks;
     for (;;) {
+        { extern volatile u32 g_s3_ry; g_s3_ry = g_s3_ry + 1u; }
         r = s3_w2c_queue_try_get(kq, item);
-        if (r == 0) { return 0; }
+        if (r == 0) {
+            { extern volatile u32 g_s3_ryok; g_s3_ryok = g_s3_ryok + 1u; }
+            return 0;
+        }
         s3_w2c_task_delay(1);
     }
 }
@@ -13066,6 +13105,83 @@ static const char s3_wkf[] = "[wk] r=%u s=%u ms=%u\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_tqf[] =
     "[tq] get=%u lm=%u pp=%u sw2=%u pc0=%x k1=%x k2=%x sw1=%u sl=%u st=%u y=%u\n";
+/* §4488 ★★★★★ **P0 配对取证行（只读）。**
+ *
+ * 先纠正上一轮的一个**读数错误**：`OsTask.switches` 不在 `+0x44`。
+ * 用真编译器（`xtensa-esp32s3-elf-gcc -mabi=call0`，本仓 link 用的就是它）
+ * 取 `__builtin_offsetof(OsTask, ...)` 实测：
+ *     ctx@0  state@34  wait_kind@36  wait_obj@40  wait_arg@48
+ *     run_cycles@64(0x40, u64)   switches@72(0x48)   name@76(0x4C)  sizeof=96(0x60)
+ * 所以 §4487 读的 `+0x44` 是 **run_cycles 的高 32 位**，不是 switches。
+ * 而 `run_cycles`/`switches` 都只在 `port_task_switch` **返回之后**才更新
+ * （kernel/task.c6:767-768）⇒ 只要调度器没被交接回来，两者恒为 0，
+ * "sw1/sw2 == 0" 既可能是真的、也可能只是**从没更新过**，区分不了。
+ * 本行改用 0x48，并同时打印下面的配对字段。
+ *
+ * 配对字段（回答"帧存到哪 / 又从哪读"）：
+ *   gs0   = `g_sched[0].sp`（调度器保存栈指针的位置，ctx.S 里 `s32i a1,a3,64`）
+ *   gepc  = gs0 那个帧里存的 EPC（恢复调度器时会跳到这里）
+ *   swc   = `g_sw_cnt`（port_task_switch 体自增）
+ *   ycnt  = yield 入口次数（RTC 0x50001800+28，ctx.S 自增）
+ *   wctx  = 最近一次 port_task_switch 的目标 ctx（RTC +4）
+ *   wsp   = 最近一次 port_task_switch 从目标 ctx 读出的 sp（RTC +8）
+ *   yctx  = 最近一次 yield 保存时用的 ctx（RTC +16）
+ *   ysp   = 最近一次 yield 保存的帧基址（RTC +20）
+ *   k1sp  = 主任务 ctx->sp        k2sp = ppTask ctx->sp
+ *   cur   = 内核视角的当前任务槽+1（os_task_current_slot）
+ * 判读：
+ *   · gs0 == ysp（或 == k1sp）      ⇒ **别名**：调度器的槽里是任务自己的帧，
+ *                                     yield 等于原地恢复自己 ⇒ 调度器永不推进；
+ *   · wctx == k2 && wsp == k2sp     ⇒ 真的切到过 ppTask；
+ *   · ycnt 涨而 swc 不涨           ⇒ yield 进去了但从未回到调度器。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_tcf[] =
+    "[tc] gs0=%x gepc=%x swc=%u ycnt=%u wctx=%x wsp=%x yctx=%x ysp=%x k1sp=%x k2sp=%x cur=%u\n";
+/* §4488 第二行：两个任务各自的"保存帧里存的 EPC"和 ppTask 的等待账目。
+ *   k1epc/k2epc = ctx->sp 指向的帧的 EPC 槽（+60）
+ *     · ppTask 从没跑过 ⇒ k2epc == s3_task_tramp（初始帧）
+ *     · 跑过并阻塞   ⇒ k2epc 落在库代码里
+ *   pkst/pkwd/pkwo = ppTask 的 state/wait_kind/wait_obj（+0x22/+0x24/+0x28）
+ *     · pkwd==0 ⇒ 它**没在等待任何东西**，纯饿死（调度器不选它）
+ *   sl1 = 主任务（id 1）的槽+1 —— 校验 "g_tasks[0] 就是主任务" 这个假设 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_tef[] =
+    "[te] k1epc=%x k2epc=%x pkst=%u pkwd=%u pkwo=%x sl1=%u\n";
+/* §4489 ★★★★★ **队列对账行。**
+ *   rwq = osi_queue_recv 解析出的 WQ*      swq = osi_queue_send 解析出的 WQ*
+ *   pbc = 库全局 xphyQueue 当前值（0x3fcef904 解引用）
+ *   pcn = 该队列的实时深度（WQ+20 = OsQueue.count）
+ *   s23/s16 = 库的 `pp_sig_cnt[23]/[16]` —— **pp_post 的合并闸门**：
+ *        见反汇编 `4202966b: add a4,a4,a2` + `l8ui a2,a4,0` + `beqz`，
+ *        `pp_sig_cnt[ppq] != 0` 时**直接 intr_unlock 返回、根本不入队**；
+ *        而它只在 ppTask 分发时回退 ⇒ ppTask 不跑 ⇒ 每个信号只可能进队一次。
+ *   ry = s3_recv_retry 轮询圈数（>1000 = ppTask 被困在这一个 recv 里）
+ *   po/pb/mb = put 成功 / put 失败 / 句柄不过 magic 的次数
+ * 判读：
+ *   · rwq != pbc  ⇒ **投递与接收不是同一个队列对象**（ppTask 首次 recv 时
+ *                   xphyQueue 还是 NULL，被 wq_resolve 回退到了别的队列）；
+ *   · rwq == pbc && pb > 0 ⇒ 投递失败（队列满/句柄坏）；
+ *   · rwq == pbc && po > 0 && pcn == 0 ⇒ 见 [th]：put 说成功了而 count 仍是 0；
+ *   · rwq == pbc && s23 != 0 && po 不再涨 ⇒ 信号被 pp_sig_cnt 吃掉。
+ * `pcn` = kernel `OsQueue.count`（pbc+24，**不是** +20，+20 是 tail）。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_tff[] =
+    "[tf] rwq=%x swq=%x pbc=%x pcn=%u s23=%u s16=%u ry=%u ok=%u po=%u pb=%u mb=%u\n";
+/* §4491 ★★★★★ **主任务侧对同一个队列的实时九字段读。**
+ *
+ * `WQ` 的第一个字段是 `self`（见 WQ 的定义），所以内核 `OsQueue` 从
+ * **pbc+4** 起；九个字段的顺序由本轮反汇编
+ * `os_queue_try_put_item`(0x4201e340) / `os_queue_try_get_item` 逐条锁定：
+ *   +0 buf +4 item_size +8 cap +12 head +16 tail +20 count +24 magic
+ *   +28 waiters_get +32 waiters_put
+ * 三个函数（init/try_put/try_get）用的偏移**完全一致**，put 成功路径必做
+ * `tail++` 与 `count++`，get 成功路径要求 `magic==0x51E5C6A5 && cap!=0 && count!=0`。
+ *
+ * 因此 `[th]` 的 `c=`（真 count）与 `[tf]` 的 `po=`（put 成功次数）一旦对不上，
+ * 就说明"put 记的数没落到 get 读的那一格"，而不是调度/上下文的问题。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_thf[] =
+    "[th] buf=%x sz=%u cap=%u h=%u t=%u c=%u m=%x wg=%u wp=%u\n";
 /* §4120 TX 完成采样：n / 状态位 / 4 个队列 PMD 原字 / PMD[15:12]（0=ACK ok,
  * 5=AckTimeout）。 */
 __attribute__((section(".flash.rodata"), used))
@@ -13497,12 +13613,17 @@ void s3_conn_once(void)
             extern int s3_w2c_task_delay(u32 ticks);
             extern u32 s3_w2c_task_probe(u32 id, u32 what);
             extern u32 s3_w2c_slot_of_id(u32 id);
+            extern u32 s3_w2c_current_task(void);
             extern void *g_s3_cur[];
             extern volatile u32 g_s3_pp_pump_n;
             extern volatile u32 g_s3_qget;
             extern volatile u32 g_s3_lmac_txdone, g_s3_pp_txdone;
             extern unsigned char g_tasks[];
+            extern unsigned char g_sched[];   /* S3Ctx g_sched[C6OS_MAX_CORES] */
+            extern u32 g_sw_cnt;
             u32 sl_, base_, sw1_, sw2_, k1_, k2_, pc0_, st_;
+            u32 gs0_, gepc_, wctx_, wsp_, yctx_, ysp_, k1sp_, k2sp_, cur_;
+            volatile u32 *ry_ = (volatile u32 *)0x50001800u;
 
             g_s3_pp_pump_n = g_s3_pp_pump_n + 1u;
             (void)s3_w2c_task_delay(1u);
@@ -13510,18 +13631,63 @@ void s3_conn_once(void)
             sl_ = s3_w2c_slot_of_id(2u);          /* 返回 slot+1，0=没找到 */
             base_ = (sl_ >= 1u && sl_ <= 16u)
                     ? (u32)(void *)(g_tasks + (sl_ - 1u) * 0x60u) : 0u;
+            /* §4488：switches 在 +0x48（0x44 是 run_cycles 高 32 位，见 s3_tcf 注释）。 */
             sw2_ = (base_ != 0u)
-                   ? *(volatile u32 *)(void *)(base_ + 0x44u) : 0xFFFFFFFFu;
+                   ? *(volatile u32 *)(void *)(base_ + 0x48u) : 0xFFFFFFFFu;
             k2_ = (base_ != 0u)
                   ? *(volatile u32 *)(void *)base_ : 0xFFFFFFFFu;
             k1_ = *(volatile u32 *)(void *)g_tasks;
-            sw1_ = *(volatile u32 *)(void *)(g_tasks + 0x44u);
+            sw1_ = *(volatile u32 *)(void *)(g_tasks + 0x48u);
             pc0_ = (u32)(void *)g_s3_cur[0];
             st_ = s3_w2c_task_probe(2u, 0u);
+            /* §4488 P0 配对字段（全只读）。 */
+            gs0_  = *(volatile u32 *)(void *)(g_sched + 64u);
+            gepc_ = (gs0_ >= 0x3FCA0000u && gs0_ < 0x3FCF0000u)
+                    ? *(volatile u32 *)(void *)(gs0_ + 60u) : 0u;
+            wctx_ = ry_[1];
+            wsp_  = ry_[2];
+            yctx_ = ry_[4];
+            ysp_  = ry_[5];
+            k1sp_ = (k1_ != 0u && k1_ != 0xFFFFFFFFu)
+                    ? *(volatile u32 *)(void *)(k1_ + 64u) : 0u;
+            k2sp_ = (k2_ != 0u && k2_ != 0xFFFFFFFFu)
+                    ? *(volatile u32 *)(void *)(k2_ + 64u) : 0u;
+            cur_  = s3_w2c_current_task();
             s3_ets_printf(s3_tqf, (u32)g_s3_qget,
                           (u32)g_s3_lmac_txdone, (u32)g_s3_pp_txdone,
                           sw2_, pc0_, k1_, k2_, sw1_, sl_, st_,
                           (u32)g_s3_pp_pump_n);
+            s3_ets_printf(s3_tcf, gs0_, gepc_, (u32)g_sw_cnt, ry_[7],
+                          wctx_, wsp_, yctx_, ysp_,
+                          k1sp_, k2sp_, cur_);
+            s3_ets_printf(s3_tef,
+                          (k1sp_ != 0u && k1sp_ >= 0x3FCA0000u && k1sp_ < 0x3FCF0000u)
+                              ? *(volatile u32 *)(void *)(k1sp_ + 60u) : 0u,
+                          (k2sp_ != 0u && k2sp_ >= 0x3FCA0000u && k2sp_ < 0x3FCF0000u)
+                              ? *(volatile u32 *)(void *)(k2sp_ + 60u) : 0u,
+                          (base_ != 0u) ? *(volatile u32 *)(void *)(base_ + 0x22u) : 0u,
+                          (base_ != 0u) ? *(volatile u32 *)(void *)(base_ + 0x24u) : 0u,
+                          (base_ != 0u) ? *(volatile u32 *)(void *)(base_ + 0x28u) : 0u,
+                          s3_w2c_slot_of_id(1u));
+            {
+                extern volatile u32 g_s3_recv_wq, g_s3_send_wq;
+                extern volatile u32 g_s3_put_ok, g_s3_put_bad, g_s3_magbad;
+                extern volatile u32 g_s3_ry, g_s3_ryok;
+                extern unsigned char pp_sig_cnt[];
+                u32 pbc_ = *(volatile u32 *)0x3fcef904u;
+                u32 pcn_ = (pbc_ >= 0x3F000000u && pbc_ < 0x40000000u)
+                           ? *(volatile u32 *)(void *)(pbc_ + 24u) : 0xFFFFFFFFu;
+                s3_ets_printf(s3_tff, (u32)g_s3_recv_wq, (u32)g_s3_send_wq,
+                              pbc_, pcn_,
+                              (u32)pp_sig_cnt[23], (u32)pp_sig_cnt[16],
+                              (u32)g_s3_ry, (u32)g_s3_ryok, (u32)g_s3_put_ok,
+                              (u32)g_s3_put_bad, (u32)g_s3_magbad);
+                if (pbc_ >= 0x3F000000u && pbc_ < 0x40000000u) {
+                    const volatile u32 *o = (const volatile u32 *)(void *)(pbc_ + 4u);
+                    s3_ets_printf(s3_thf, o[0], o[1], o[2], o[3], o[4],
+                                  o[5], o[6], o[7], o[8]);
+                }
+            }
         }
     }
     s3_ets_printf(s3_conn_givef, (round > 64u) ? 64u : (round - 1u), hits, used);
