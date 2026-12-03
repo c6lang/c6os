@@ -13034,6 +13034,38 @@ __attribute__((section(".flash.rodata"), used))
 static const char s3_wuf[] = "[wu] s=%u ap=%u cst=%u ms=%u\n";
 __attribute__((section(".flash.rodata"), used))
 static const char s3_wkf[] = "[wk] r=%u s=%u ms=%u\n";
+/* §4487 ★★★★★ **P0 决定性实验的观测行**（只读，放在轮末让出之后）。
+ *
+ * 背景：§4485 已把 TX-done 事件（pp_post(23,0)/pp_post(16,0)）放行进队列，
+ * 真板 `[td] ... qput=9/12` 证明事件确实入队，但 `qget=1`、`lmac=0 pp=0`
+ * ⇒ ppTask 一次都没把消息取走。§4486 把 ppTask 优先级 2→1 后仍是 `qget=1`。
+ * 本轮 P0：在守候主循环**每轮末尾让出一次**，单变量切开两种可能：
+ *   · `get` 上涨、`lm/pp` 变正 ⇒ 调度器能切，只是主循环从无调度点；
+ *   · `get` 仍为 1 ⇒ 调度器/ppTask 就绪链本身有问题（转 P1）。
+ * 字段：r=轮次 put=pp_post 总数 get=队列接收成功数 lm=lmacTxDone 次数
+ *       pp=ppProcTxDone 次数 q=ppTask 队列当前深度 st/wk=ppTask(id2)
+ *       状态/等待类型 y=累计让出次数。格式串在 .flash.rodata，不占 DRAM。 */
+/* §4487c ★ **P1 定案字段**（capSC2 已排除队列句柄/任务创建/阻塞三项）：
+ *
+ * capSC2（md5 a735d12a，真实阻塞调度点 s3_w2c_task_delay(1)）11 行 [tq] 全部：
+ *   get=1 lm=0 pp=0 st=1 wk=0 qh=qg=3fcc7fc8 pw=10101
+ * ⇒ ① 队列句柄一致（qh == 库全局 qg）；② ppTask 存在且 READY/prio1/core0；
+ *   ③ 未阻塞在任何对象上（wk=0）。但**它一次都没被运行**。
+ * 同一份抓包还发现：真实调度点返回后，主任务从**陈旧帧**继续（[wk] r 恒 1、
+ * `used` 从 9961 回退到 30）⇒ 嫌疑落在"每个任务 ctx 的保存/恢复账目"上。
+ *
+ * 本行因此改为打印 ctx 账目（全部只读，不动行为）：
+ *   sw2 = ppTask 的 switches（g_tasks[slot].switches，+0x44）
+ *   pc0 = port 侧 `g_s3_cur[0]`（yield/block 时把当前帧写进的那个 ctx）
+ *   k1  = 主任务槽的 ctx   k2 = ppTask 槽的 ctx
+ *   sw1 = 主任务 switches
+ * 判读：
+ *   · sw2 == 0                    ⇒ 调度器从未 port_task_switch 到 ppTask；
+ *   · sw2 > 0 且 pc0 == k2 != k1  ⇒ 切进去了但恢复的是别人的帧（ctx 别名）；
+ *   · pc0 != 主任务 ctx           ⇒ port 侧"当前 ctx"与内核当前任务不一致。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_tqf[] =
+    "[tq] get=%u lm=%u pp=%u sw2=%u pc0=%x k1=%x k2=%x sw1=%u sl=%u st=%u y=%u\n";
 /* §4120 TX 完成采样：n / 状态位 / 4 个队列 PMD 原字 / PMD[15:12]（0=ACK ok,
  * 5=AckTimeout）。 */
 __attribute__((section(".flash.rodata"), used))
@@ -13437,6 +13469,60 @@ void s3_conn_once(void)
         s3_conn_pump_ms(1500u);
         used = used + 1500u;
         s3_ets_printf(s3_wkf, round, 5u, used);
+        /* ④ §4487 ★★★★★ **P0 决定性实验：主循环每轮末尾插入一个调度点。**
+         *
+         * P0-a（capSC1，md5 ddba961b）：同一位置用 `s3_w2c_port_task_yield()`。
+         * 结果：让出**没有**把 ppTask 调度起来（`get=1 lm=0 pp=0`，与基线
+         * qget=1 完全一致），而且轮末让出之后主循环再也不打 `[wk] r>=2`
+         * （188 s 里只剩内层 `s3_cen_pass` 的 `[pr]/[cen1]`），说明从该深度
+         * 直接 yield 的返回路径在这个端口里不健全（与 §1700/§1714 的
+         * "深层 yield 会毁返回地址"历史一致）。
+         *
+         * P0-b（capSC2，md5 a735d12a）：换成本端口已被验证可用的标准阻塞
+         * 调度点 `s3_w2c_task_delay(1)`。它确实是一个真调度点（主任务 BLOCKED
+         * → 调度器必须选下一个 READY），[wk] r=1..11 证明主循环在继续跑。
+         * **但 ppTask 仍然一次都没跑**：11 行 [tq] 全部 get=1 lm=0 pp=0
+         * st=1(READY) wk=0(未阻塞) pw=10101(prio1/base1/core0)，且
+         * qh == qg == 3fcc7fc8（recv 句柄与库队列全局一致）。
+         * 同一份抓包暴露了新事实：调度点返回后主任务从**陈旧帧**继续
+         * （[wk] r 恒 1、`used` 从 9961 回退到 30 再走一遍）⇒ 嫌疑在
+         * "每任务 ctx 的保存/恢复账目"，而不在优先级/队列/阻塞。
+         *
+         * 本轮（capSC3）**只加只读诊断**，不再改行为：打印 ppTask/main 的
+         * ctx 与 switches，以及 port 侧 `g_s3_cur[0]`，用来判定
+         *   ① 调度器有没有真正 port_task_switch 到 ppTask（sw2）；
+         *   ② 切进去时恢复的是不是它自己的帧（k2 vs pc0/k1）。
+         * 回退：删掉本块即回到基线。 */
+        {
+            extern int s3_w2c_task_delay(u32 ticks);
+            extern u32 s3_w2c_task_probe(u32 id, u32 what);
+            extern u32 s3_w2c_slot_of_id(u32 id);
+            extern void *g_s3_cur[];
+            extern volatile u32 g_s3_pp_pump_n;
+            extern volatile u32 g_s3_qget;
+            extern volatile u32 g_s3_lmac_txdone, g_s3_pp_txdone;
+            extern unsigned char g_tasks[];
+            u32 sl_, base_, sw1_, sw2_, k1_, k2_, pc0_, st_;
+
+            g_s3_pp_pump_n = g_s3_pp_pump_n + 1u;
+            (void)s3_w2c_task_delay(1u);
+            /* 以下全部在**调度点返回之后**读。 */
+            sl_ = s3_w2c_slot_of_id(2u);          /* 返回 slot+1，0=没找到 */
+            base_ = (sl_ >= 1u && sl_ <= 16u)
+                    ? (u32)(void *)(g_tasks + (sl_ - 1u) * 0x60u) : 0u;
+            sw2_ = (base_ != 0u)
+                   ? *(volatile u32 *)(void *)(base_ + 0x44u) : 0xFFFFFFFFu;
+            k2_ = (base_ != 0u)
+                  ? *(volatile u32 *)(void *)base_ : 0xFFFFFFFFu;
+            k1_ = *(volatile u32 *)(void *)g_tasks;
+            sw1_ = *(volatile u32 *)(void *)(g_tasks + 0x44u);
+            pc0_ = (u32)(void *)g_s3_cur[0];
+            st_ = s3_w2c_task_probe(2u, 0u);
+            s3_ets_printf(s3_tqf, (u32)g_s3_qget,
+                          (u32)g_s3_lmac_txdone, (u32)g_s3_pp_txdone,
+                          sw2_, pc0_, k1_, k2_, sw1_, sl_, st_,
+                          (u32)g_s3_pp_pump_n);
+        }
     }
     s3_ets_printf(s3_conn_givef, (round > 64u) ? 64u : (round - 1u), hits, used);
 }
