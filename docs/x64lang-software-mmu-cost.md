@@ -83,3 +83,41 @@ access will be far slower than the current 12-83x and is not acceptable.
   no-op.
 - Do not claim process isolation from mprotect alone; it needs per-process
   address spaces/contexts and a TCB boundary.
+
+## Measured software mprotect POC (X2b, 2026-12-03)
+
+Working copy only; real tree not yet changed. 4 KiB sparse page-permission table
+(8192 slots) + call-based `__x64_perm_read/__x64_perm_write` after every guest
+load/store; real mprotect updates permissions, `read`/`write`/`writev` return
+`-EFAULT`; no host mprotect. Nine-mode fixture passes; full x64lang suite
+`529 ok, 1 skip`; wasm size budget still 8175 B.
+
+Pinned memory loop (50M iterations, one 1-byte load + one 1-byte store each =
+100M guest accesses, taskset -c 0, 5 runs):
+
+- unmodified baseline median: **604 ms**
+- patched software-permission median: **1462 ms**
+- overhead: **~2.4x**, **+8.6 ns per guest access** (~17 ns per load+store)
+
+This is on top of the existing 12-83x native-vs-lifted wasm gap. The call-based
+check is the obvious target: an inlined tag/bitmap check or a TLB fast path
+should reduce the per-access cost, and pages that never use mprotect should stay
+on a single range-check path.
+
+Known limits: PROT_EXEC not enforced (translated wasm code, no guest fetch path);
+ranges must stay within one window/mapping; several syscall out-params bypass
+the check; RELRO not protected; mprotect on wholly unmapped ranges returns
+`-ENOMEM` unlike Linux's 0 (model divergence, tested).
+
+## Concrete optimization backlog from the measurement
+
+1. Inline the permission test in lifted load/store lowering; remove the C call
+   from the hot path (expected largest win).
+2. Per-page 2-bit RW permission bitmap + single mask/compare; no page object.
+3. Only switch a region to checked mode after the first mprotect/mmap that
+   needs it; keep the plain `(addr-base)<size` range path otherwise.
+4. Huge software pages (64 KiB/1 MiB) for image/mmap; block permission updates.
+5. Extend syscall copy-in/out to the same table (close the documented gaps).
+6. COW: share read-only physical pages, copy only on first write; avoid the
+   32.25 MiB full snapshot fork.
+7. Hardware-MMU target: real page tables/faults; remove software checks.
