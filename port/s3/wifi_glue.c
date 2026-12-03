@@ -2905,6 +2905,10 @@ volatile u32 g_s3_ets_armf = 0u;    /* osi_timer_arm_ms 找不到槽位(fail)次
  * ppProcTxDone 同理（PP 层的完成回调）。 */
 volatile u32 g_s3_lmac_txdone = 0u;
 volatile u32 g_s3_pp_txdone   = 0u;
+/* §4485 TX-done 事件真正被放行（进入 pp 队列）的次数：ppq 23 / 16。
+ * 与 `[td] lmac=`（lmacTxDone 经 wdev_funcs 表回调）配合，用于区分
+ * "事件没投递" 与 "投递了但 ppTask 没消费/链没跑"。 */
+volatile u32 g_s3_td_post    = 0u;
 volatile u32 g_s3_txbit0      = 0u;   /* §2488: 发射前补设 TX 使能位次数 */
 volatile u32 g_s3_clkbits     = 0u;   /* §2492: 补设 0x600330d8 bit8/11 次数 */
 volatile u32 g_s3_chan_rc     = 0xFFFFFFFFu; /* §2498: esp_wifi_set_channel(6) 返回值 */
@@ -16988,7 +16992,19 @@ int __wrap_pp_create_task(void)
         unsigned h = *(volatile u32 *)(void *)pp_task_hdl;
         if (h != 0u && h < 32u) {
             extern int s3_w2c_task_set_prio(u32 id, u32 prio);
-            int pr = s3_w2c_task_set_prio((u32)h, 2u);
+            /* §4486 ★★★★★ **2 → 1：ppTask 必须高于主任务。**
+             *
+             * §4485 已把 TX-done 事件（`pp_post(23,0)`/`pp_post(16,0)`）放行
+             * 进队列：真板 `[td] ... td=15/19` 证明事件确实投递成功。
+             * 但同一次抓包里 `qget=1`、`lmac=0 pp=0` ⇒ **ppTask 一次都没把
+             * 消息取走**。任务表取证（§1468）：
+             *     id1 : prio=2 state=2 (RUNNING)
+             *     id2 : prio=2 state=1 (READY，从不被调度)
+             * 内核是 `S3_NO_PREEMPT=1` 协作式，且 `S3_ADVANCE_NOYIELD` 下主任务
+             * 的延时循环不让出 ⇒ **同优先级（2）的 ppTask 永远拿不到 CPU**。
+             * 升到 1（高于主任务）后，只要主任务进入任何一次调度点，
+             * ppTask 就会被选中；它取空队列时自己阻塞在 recv 里，不会霸占。 */
+            int pr = s3_w2c_task_set_prio((u32)h, 1u);
             (void)pr;   /* §1890 省 IRAM：boost 结果打印已删 */
         }
     }
@@ -18854,12 +18870,27 @@ int __wrap_pp_post(unsigned int ppq, unsigned int data)
      * `ieee80211_ioctl_process` 的 `l8ui a8, a2, 1`（excvaddr=1），
      * 而库里那条 NULL 分支（0x42039fd5 打印 "ioctl process null msg"）
      * **打完不返回、直接落到解引用**，所以空消息一旦进队列必崩。 */
-#ifdef S3_PP23_PASS
-    /* P1 集成：只放行 TX-done 信号 pp_post(23,0)，其它 data==0 仍按 §1919 丢弃。 */
-    if (data == 0u && ppq != 23u) { return 0; }
-#else
-    if (data == 0u) { return 0; }
-#endif
+    /* §4485 ★★★★★ **例外：TX-done 链的两个事件必须放行。**
+     *
+     * 真板反汇编 + 抓包定案的完整链（本轮 P0）：
+     *   MAC 事件寄存器 `0x60033C3C` bit7（真板 `[t5] ev=80 e7=1`）
+     *     → `lmacPostTxComplete()` → `pp_post(23, 0)`
+     *     → ppTask 跳表 idx 23 → `lmacProcessTxComplete`
+     *     → `lmacProcessTxSuccess` → … → `lmacTxDone`
+     *     → `ppEnqueueTxDone(eb)` + `pp_post(16, 0)`
+     *     → ppTask 跳表 idx 16 → `ppProcTxDone` → `esf_buf_recycle`
+     * 这两条都是 `data == 0` 的消息，过去被下面这条闸门**整条丢弃** ⇒
+     * 库的 TX-done 回收链一次都没跑（`[td] lmac=0 pp=0`、`[t3] eb=` 每条
+     * +0x1B0=432B、`[t5] fl=0` 状态位永不消）。§1919 那条闸门本来只为挡
+     * ioctl 的 NULL 消息，不该连带 TX-done。其余 `data == 0` 仍然丢弃。 */
+    if (data == 0u) {
+        if (ppq == 23u || ppq == 16u) {
+            extern volatile u32 g_s3_td_post;
+            g_s3_td_post = g_s3_td_post + 1u;
+        } else {
+            return 0;
+        }
+    }
 #ifdef S3_DROP_PP6
     /* §1900 ★★★★ **丢掉 ppq==6 的 config/ioctl 消息。**
      * §1899 真板：泵 ppTask 时崩在 `ieee80211_ioctl_process` 内部
@@ -19967,7 +19998,7 @@ S3_TFR static const char s3_tf5[] =
  * 库函数，调用即代表 MAC 完成发送（管理帧的完成含 ACK 处理）；
  * g_s3_ev_or 是 ISR 里 MAC 事件寄存器的按位或（bit7=TxComplete）。 */
 S3_TFR static const char s3_td[] =
-    "[td] lmac=%u pp=%u evor=%x qput=%u qget=%u\n";
+    "[td] lmac=%u pp=%u evor=%x qput=%u qget=%u td=%u\n";
 S3_TFR static const char s3_tf7[] =
     "[t7] rate=%u ch=%u len=%u plcp=%x/%x\n";
 /* §4320 ★★★★★ **P0：`tx_info` 逐字 dump。**
@@ -20823,10 +20854,10 @@ void s3_tx_ppdu_kick(u32 eb, u32 ac, u32 st)
             ev5, b1 - b0, (ev5 >> 7) & 1u, lf5);
         {
             extern volatile u32 g_s3_lmac_txdone, g_s3_pp_txdone;
-            extern volatile u32 g_s3_ev_or, g_s3_qput, g_s3_qget;
+            extern volatile u32 g_s3_ev_or, g_s3_qput, g_s3_qget, g_s3_td_post;
             s3_ets_printf(s3_td, (u32)g_s3_lmac_txdone,
                           (u32)g_s3_pp_txdone, (u32)g_s3_ev_or,
-                          (u32)g_s3_qput, (u32)g_s3_qget);
+                          (u32)g_s3_qput, (u32)g_s3_qget, (u32)g_s3_td_post);
         }
     }
 }
