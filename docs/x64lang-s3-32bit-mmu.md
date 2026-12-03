@@ -106,6 +106,11 @@ First separate **resident memory** from **virtual address window**:
   350-400 KiB for guest pages. At 32 KiB RSS/process that is 8 processes
   (c6os cap); at 64 KiB about 5-6; at 128 KiB about 3; at 256 KiB 1; at 128 MiB
   zero. These are budgets, not measured S3 numbers.
+- The real x64lang Alpine BusyBox shell is a 1.6 MB wasm module, and the real
+  uya-agent TUI module is 44.8 MB. Neither can live in 512 KiB SRAM. A
+  512 KiB-only board can run microbenchmarks and tiny translated guests, not
+  the real Alpine shell/TUI unless code is executed from external flash or
+  PSRAM (and even then the working data set is limited).
 
 For a 512 KiB-SRAM-only board, use a 32 MiB VA window per process rather than
 128 MiB: a fully populated 32 MiB page table is 32 KiB, and a 64-entry L1
