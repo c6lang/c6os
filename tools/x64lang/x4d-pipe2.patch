@@ -1,0 +1,50 @@
+--- a/wasm/x64_runtime.c
++++ b/wasm/x64_runtime.c
+@@ -252,6 +252,7 @@
+ #define X64_NR_IOCTL         16
+ #define X64_NR_PREAD64       17
+ #define X64_NR_WRITEV        20
++#define X64_NR_PIPE          22
+ #define X64_NR_DUP           32
+ #define X64_NR_DUP2          33
+ #define X64_NR_NANOSLEEP     35
+@@ -296,6 +297,7 @@
+ #define X64_NR_READLINKAT   267
+ #define X64_NR_FCHMODAT     268
+ #define X64_NR_DUP3         292
++#define X64_NR_PIPE2        293
+ #define X64_NR_RENAMEAT2    316
+ #define X64_NR_STATX        332
+ #define X64_NR_FACCESSAT2   439
+@@ -3957,6 +3959,31 @@
+         return __x64_linux_syscall(X64_NR_DUP, a1, 0, 0, 0, 0, 0);
+     case X64_NR_DUP2:
+         return __x64_linux_syscall(X64_NR_DUP2, a1, a2, 0, 0, 0, 0);
++    /* pipe(22)/pipe2(293): both numbers end at the canonical pipe2(293)
++     * entry, which writes two little-endian i32 fds through one 8-byte out
++     * pointer.  pipe(2) is pipe2(fds, 0).  The pair is range-checked and
++     * resolved through x64_out_ptr() like every other syscall output buffer,
++     * so the host only ever sees a wasm linear-memory offset.  flags crosses
++     * untouched: an unsupported flag is the kernel's -EINVAL, never a locally
++     * faked success. */
++    case X64_NR_PIPE:
++        if (a1 == 0)
++            return X64_EFAULT;
++        x64_check_range(a1, 8);
++        if (!x64_out_ok((u64)a1, 8))
++            return X64_EFAULT;
++        return __x64_linux_syscall(X64_NR_PIPE2,
++                                   linux_offset(x64_out_ptr(a1, 8)), 0,
++                                   0, 0, 0, 0);
++    case X64_NR_PIPE2:
++        if (a1 == 0)
++            return X64_EFAULT;
++        x64_check_range(a1, 8);
++        if (!x64_out_ok((u64)a1, 8))
++            return X64_EFAULT;
++        return __x64_linux_syscall(X64_NR_PIPE2,
++                                   linux_offset(x64_out_ptr(a1, 8)), a2,
++                                   0, 0, 0, 0);
+     case X64_NR_NANOSLEEP:
+         return sys_nanosleep(a1, a2);
+     case X64_NR_FCNTL:

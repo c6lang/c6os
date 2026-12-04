@@ -31,6 +31,7 @@ const S_PATH = SCRATCH;                 // NUL-terminated path slot (8 KiB)
 const S_PATH2 = SCRATCH + 0x1000;       // second path slot (rename/symlink)
 const S_STAT = SCRATCH + 0x2000;        // x86-64 struct stat, 144 B
 const S_AUX = SCRATCH + 0x2400;         // termios/winsize/timespec/statx scratch
+const S_PIPE = SCRATCH + 0x2800;        // pipe/pipe2 fd pair (8 B)
 const S_LINK = SCRATCH + 0x3000;        // readlinkat output (4 KiB)
 const S_DATA = SCRATCH + 0x4000;        // bulk read/write/getdents buffer
 const S_DATA_CAP = SCRATCH_CAP - 0x4000;
@@ -166,7 +167,7 @@ function normName(nr) {
 		0: 'read', 1: 'write', 2: 'open', 3: 'close', 4: 'stat', 5: 'fstat',
 		6: 'lstat', 7: 'poll', 8: 'lseek', 9: 'mmap', 10: 'mprotect',
 		11: 'munmap', 12: 'brk', 13: 'rt_sigaction', 14: 'rt_sigprocmask',
-		16: 'ioctl', 20: 'writev', 21: 'access', 28: 'madvise', 32: 'dup',
+		16: 'ioctl', 20: 'writev', 21: 'access', 22: 'pipe', 28: 'madvise', 32: 'dup',
 		33: 'dup2', 35: 'nanosleep', 39: 'getpid', 41: 'socket', 42: 'connect',
 		44: 'sendto', 45: 'recvfrom', 54: 'setsockopt', 55: 'getsockopt',
 		56: 'clone', 57: 'fork', 58: 'vfork', 59: 'execve', 61: 'wait4',
@@ -178,7 +179,7 @@ function normName(nr) {
 		217: 'getdents64', 218: 'set_tid_address', 228: 'clock_gettime',
 		230: 'clock_nanosleep', 231: 'exit_group', 257: 'openat',
 		262: 'newfstatat', 267: 'readlinkat', 273: 'set_robust_list',
-		292: 'dup3', 302: 'prlimit64', 318: 'getrandom', 332: 'statx',
+		292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 318: 'getrandom', 332: 'statx',
 		334: 'rseq', 439: 'faccessat2',
 		17: 'pread64', 80: 'chdir', 81: 'fchdir', 82: 'rename', 87: 'unlink',
 		88: 'symlink', 90: 'chmod', 91: 'fchmod', 95: 'umask',
@@ -527,6 +528,25 @@ export class Runtime {
 			if (ret > 0) {
 				const n = Math.min(ret, count);
 				guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + n), ptr);
+			}
+			return BigInt(ret);
+		}
+
+		/* pipe(22)/pipe2(293): the canonical c6os kernel implements both
+		 * through wasm_pipe2(293), which writes two little-endian i32 fds
+		 * into kernel memory.  Marshal the guest's 8-byte fd pair through
+		 * S_PIPE -- the guest pointer itself never reaches the kernel. */
+		function sysPipe2(fdsRaw, flagsRaw) {
+			const fds = ptrOf(fdsRaw);
+			if (fds === null) return BigInt(E.EFAULT);
+			if (!guestRangeOk(fds, 8)) return BigInt(E.EFAULT);
+			kernelMem().fill(0, S_PIPE, S_PIPE + 8);
+			const ret = kernelCall(293, S_PIPE, flagsRaw);
+			if (ret === 0) {
+				const kv = new DataView(self.kernelMemory.buffer);
+				const gv = new DataView(guestMemoryRef.mem.buffer);
+				gv.setInt32(fds, kv.getInt32(S_PIPE, true), true);
+				gv.setInt32(fds + 4, kv.getInt32(S_PIPE + 4, true), true);
 			}
 			return BigInt(ret);
 		}
@@ -1071,6 +1091,8 @@ export class Runtime {
 				case 3: return BigInt(kernelCall(3, a[0]));
 				case 32: return BigInt(kernelCall(32, a[0]));
 				case 33: return BigInt(kernelCall(33, a[0], a[1]));
+				case 22: return sysPipe2(a[0], 0);
+				case 293: return sysPipe2(a[0], a[1]);
 				case 292:
 					if (a[0] === 0x434F5301n) return self.runModule();
 					return BigInt(kernelCall(292, a[0], a[1], a[2]));

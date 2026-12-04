@@ -98,3 +98,34 @@ node tests/x4d/test-clone3.mjs
 
 The fixture never touches the c6os kernel or the shipped BusyBox guest; it
 proves the x64lang runtime decode and host-bridge routing in isolation.
+
+## X4f pipe2 forwarding fixture
+
+`test-pipe2-forward.mjs` runs a small synthetic x64 fixture
+(`fixtures/pipe2.c`) linked against the same `wasm/x64_runtime.c` as the
+BusyBox guest.  It proves that guest `pipe(22)` and `pipe2(293)` both reach
+the canonical `linux.syscall` number `293` with the 8-byte fd pair translated
+to a wasm linear-memory offset: the host writes two little-endian i32 fds and
+the fixture reads them back.  `pipe(22)` arrives with flags 0, `pipe2` flags
+cross untouched (`O_NONBLOCK` as `0x800`; an unknown flag is the host's
+`-EINVAL`), and a NULL fd-pair pointer is `-EFAULT` without a host call.
+
+Build it from an x64lang tree (`$X64LANG`), then run the test:
+
+```sh
+gcc -nostdlib -static -no-pie -O1 -fno-asynchronous-unwind-tables \
+    -fno-stack-protector -fcf-protection=none -fno-pic \
+    tests/x4d/fixtures/pipe2.c -o /tmp/c6os-x4d/build/pipe2
+$X64LANG/build/x64lang --lift-all /tmp/c6os-x4d/build/pipe2 \
+    -o /tmp/c6os-x4d/build/pipe2.ll
+clang --target=wasm32 -Oz -Wno-override-module -nostdlib \
+    -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory \
+    -Wl,--allow-undefined -fno-builtin -DX64_LINUX_ABI=1 \
+    /tmp/c6os-x4d/build/pipe2.ll $X64LANG/wasm/x64_runtime.c \
+    -o /tmp/c6os-x4d/build/pipe2.wasm
+node tests/x4d/test-pipe2-forward.mjs
+```
+
+The fixture never touches the c6os kernel or the shipped BusyBox guest; the
+canonical kernel-side `wasm_pipe2(293)` wiring is exercised by the real page
+flow once that kernel wasm is rebuilt.
