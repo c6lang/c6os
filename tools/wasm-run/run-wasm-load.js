@@ -89,6 +89,18 @@ const imports = {
     c6_wasm_fs_stat: () => -38,
     c6_wasm_fs_access: () => -38,
     c6_wasm_fs_getdents64: () => -38,
+    c6_wasm_fs_unlinkat: () => -38,
+    c6_wasm_fs_renameat: () => -38,
+    c6_wasm_fs_symlinkat: () => -38,
+    c6_wasm_fs_chmod: () => -38,
+    c6_wasm_fs_fchmod: () => -38,
+    c6_wasm_fs_chdir: () => -38,
+    c6_wasm_fs_fchdir: () => -38,
+    c6_wasm_fs_umask: () => -38,
+    c6_wasm_fs_pread64: () => -38,
+    c6_wasm_fs_statfs: () => -38,
+    c6_wasm_fs_fstatfs: () => -38,
+    c6_wasm_fs_statx: () => -38,
 
 /* UNIT-TEST-ONLY deterministic xorshift32 stub: fills the requested range
      * so callers see real-shaped entropy.  Production hosts use

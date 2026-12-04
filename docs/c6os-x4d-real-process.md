@@ -37,20 +37,25 @@ workaround and the X4e fork-only POC.
 | `tests/x4d/test-proc-tables.mjs` | fd parent/child `3/3`; signal mask parent `0x200`, child `0x0`; `syscallRc=0` |
 | `web/x64-alpine/tests/smoke-shell-agent-node.mjs` | real `ls /`, real `uya-agent` TUI, Ctrl-C back to shell, `agentEncoding=gzip`, transfer `9,509,176 B`, `PASS` |
 | `web/x64-alpine/tests/check-shell-agent.mjs` | Chromium: `[x4d] fork parent=1 child=2`, `[x4d] execve pid=2 argv=["ls","/"]`, `[x4d] wait4 ... status=0`, TUI, shell continues, `PASS` |
+| `web/x64-alpine/tests/smoke-pipe2-node.mjs` | real builtin `echo hi \| cat` -> `hi`, no guest trap and no `EAGAIN`, shell prompt continues, `PASS` |
 
 Artifacts:
 
 | file | bytes | sha256 |
 |---|---:|---|
-| `web/x64-alpine/build/busybox-sh-uya.wasm` | 1,821,030 | `3855ea372d92ce4fde3f8b71436d632caab849b000294d0a2ea09b650fe7d0e9` |
-| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 352,926 | `0af881acb91bd687c347f4b17dea80a377cb9e0251209d60ca38da98c2c90724` |
+| `web/x64-alpine/build/busybox-sh-uya.wasm` | 1,822,611 | `8dba04f6d59237ac1547260666736c0a0cc355d82511d6fd451ce30a89fcc253` |
+| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 457,599 | `e79fe5fc7bdd4c9ea09a27a0d9ce48ad3e5b764cfceaf92d38aa1a1fe9884dbc` |
 | `web/x64-alpine/build/uya-agent-tui.wasm` | 44,805,228 | `e6af2920f11c28c6c0cd9cf057617f6227ed55e22aa0a1d23772d8d373332be5` |
 
 ## Honest boundaries
 
 - `clone(56)` accepts only fork-like flags (`0` or `SIGCHLD`) with a null
   child stack; `CLONE_VM` and thread semantics are rejected with `-EINVAL`.
-  `clone3` and `pipe2` remain `-ENOSYS`.
+  `clone3(435)` accepts the same fork-like shape; `CLONE_VM`, a non-null child
+  stack and thread-like flags are refused. `pipe(22)`/`pipe2(293)` are real
+  16-slot in-kernel pipes (4 KiB each, nonblocking, EOF/EPIPE/EAGAIN, FIFO
+  `fstat`, in-kernel `poll`); their real shell pipeline is covered by
+  `web/x64-alpine/tests/smoke-pipe2-node.mjs`.
 - `vfork(58)` is modeled as the same private-snapshot fork, not a shared
   address space.
 - Each fork snapshots the full **34,340,864 B** wasm linear memory; the

@@ -561,6 +561,18 @@ function ensureAgentWasm() {
     c6_wasm_fs_stat: () => -38,
     c6_wasm_fs_access: () => -38,
     c6_wasm_fs_getdents64: () => -38,
+    c6_wasm_fs_unlinkat: () => -38,
+    c6_wasm_fs_renameat: () => -38,
+    c6_wasm_fs_symlinkat: () => -38,
+    c6_wasm_fs_chmod: () => -38,
+    c6_wasm_fs_fchmod: () => -38,
+    c6_wasm_fs_chdir: () => -38,
+    c6_wasm_fs_fchdir: () => -38,
+    c6_wasm_fs_umask: () => -38,
+    c6_wasm_fs_pread64: () => -38,
+    c6_wasm_fs_statfs: () => -38,
+    c6_wasm_fs_fstatfs: () => -38,
+    c6_wasm_fs_statx: () => -38,
 
     /* getrandom(318) host channel: REAL Node CSPRNG entropy (never a
      * deterministic fake).  buf/len are kernel linear-memory offsets already

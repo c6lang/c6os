@@ -1890,6 +1890,18 @@ function makeKernelImports() {
     c6_wasm_fs_stat: (...a) => (isRealMode() ? fsStat(...a) : -38),
     c6_wasm_fs_access: (...a) => (isRealMode() ? fsAccess(...a) : -38),
     c6_wasm_fs_getdents64: (...a) => (isRealMode() ? fsGetdents64(...a) : -38),
+    c6_wasm_fs_unlinkat: () => -38,
+    c6_wasm_fs_renameat: () => -38,
+    c6_wasm_fs_symlinkat: () => -38,
+    c6_wasm_fs_chmod: () => -38,
+    c6_wasm_fs_fchmod: () => -38,
+    c6_wasm_fs_chdir: () => -38,
+    c6_wasm_fs_fchdir: () => -38,
+    c6_wasm_fs_umask: () => -38,
+    c6_wasm_fs_pread64: () => -38,
+    c6_wasm_fs_statfs: () => -38,
+    c6_wasm_fs_fstatfs: () => -38,
+    c6_wasm_fs_statx: () => -38,
 
     /* getrandom(318): REAL WebCrypto entropy (never a deterministic fake).
      * getRandomValues() fills at most 65536 bytes, so fill in chunks. */

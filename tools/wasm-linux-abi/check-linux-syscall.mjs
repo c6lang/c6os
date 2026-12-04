@@ -48,6 +48,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { ImageFs } from '../../web/x64-alpine/web/vfs.mjs';
 
 const TOOLS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TOOLS_DIR, '../..');
@@ -78,6 +79,9 @@ const E = Object.freeze({
 	EEXIST: 17,
 	EACCES: 13,
 	ENOTDIR: 20,
+	EISDIR: 21,
+	EROFS: 30,
+	ENOTEMPTY: 39,
 });
 
 /* x86_64 numbers that must be rejected even though the *legacy* dispatcher
@@ -122,10 +126,25 @@ const state = {
 	fstatCalls: [], // fake c6_wasm_fs_fstat invocations, in order
 	accessCalls: [], // fake c6_wasm_fs_access invocations, in order
 	getdentsCalls: [], // fake c6_wasm_fs_getdents64 invocations, in order
+	unlinkCalls: [], // fake c6_wasm_fs_unlinkat invocations, in order
+	renameCalls: [], // fake c6_wasm_fs_renameat invocations, in order
+	symlinkCalls: [], // fake c6_wasm_fs_symlinkat invocations, in order
+	chmodCalls: [], // fake c6_wasm_fs_chmod invocations, in order
+	fchmodCalls: [], // fake c6_wasm_fs_fchmod invocations, in order
+	chdirCalls: [], // fake c6_wasm_fs_chdir invocations, in order
+	fchdirCalls: [], // fake c6_wasm_fs_fchdir invocations, in order
+	umaskCalls: [], // fake c6_wasm_fs_umask invocations, in order
+	preadCalls: [], // fake c6_wasm_fs_pread64 invocations, in order
+	statfsCalls: [], // fake c6_wasm_fs_statfs invocations, in order
+	fstatfsCalls: [], // fake c6_wasm_fs_fstatfs invocations, in order
+	statxCalls: [], // fake c6_wasm_fs_statx invocations, in order
 	setsockoptCalls: [], // fake c6_wasm_setsockopt invocations, in order
 	getrandomCalls: [], // fake c6_wasm_getrandom invocations, in order
 	socketCalls: [], // fake c6_wasm_socket_* invocations, in order
 	socketRecvPayload: Buffer.from('pong!', 'latin1'),
+	fsCwd: '/',
+	fsUmask: 0o022,
+	preadContent: Buffer.from('0123456789abcdef', 'latin1'),
 	traps: [],
 };
 
@@ -171,6 +190,60 @@ function fillFakeStat(ptr, mode, size, ino) {
 		dv.setBigInt64(p + off, 1700000000n, true);
 		dv.setBigInt64(p + off + 8, 0n, true);
 	}
+}
+
+/* Deterministic 120-byte x64 struct statfs: nonzero 4 KiB blocks and sane
+ * free counts, so the gate can assert the exact offsets the kernel forwards. */
+function fillFakeStatfs(ptr) {
+	const mem = kernelMem();
+	const dv = new DataView(mem.buffer);
+	const p = ptr >>> 0;
+	mem.fill(0, p, p + 120);
+	dv.setBigInt64(p, 0x01021994n, true); // f_type = TMPFS_MAGIC
+	dv.setBigInt64(p + 8, 4096n, true); // f_bsize
+	dv.setBigInt64(p + 16, 2048n, true); // f_blocks
+	dv.setBigInt64(p + 24, 1024n, true); // f_bfree
+	dv.setBigInt64(p + 32, 1024n, true); // f_bavail
+	dv.setBigInt64(p + 40, 32n, true); // f_files
+	dv.setBigInt64(p + 48, 16n, true); // f_ffree
+	dv.setUint32(p + 56, 0x63, true); // f_fsid.val[0]
+	dv.setUint32(p + 60, 0x6f73, true); // f_fsid.val[1]
+	dv.setBigInt64(p + 64, 255n, true); // f_namelen
+	dv.setBigInt64(p + 72, 4096n, true); // f_frsize
+	dv.setBigInt64(p + 80, 0n, true); // f_flags
+	for (let i = 0; i < 4; i += 1) dv.setBigInt64(p + 88 + i * 8, 0n, true);
+}
+
+/* Deterministic 256-byte x64 struct statx. */
+function fillFakeStatx(ptr) {
+	const mem = kernelMem();
+	const dv = new DataView(mem.buffer);
+	const p = ptr >>> 0;
+	mem.fill(0, p, p + 256);
+	dv.setUint32(p, 0x7ff, true); // stx_mask = STATX_BASIC_STATS
+	dv.setUint32(p + 4, 4096, true); // stx_blksize
+	dv.setBigUint64(p + 8, 0n, true); // stx_attributes
+	dv.setUint32(p + 16, 1, true); // stx_nlink
+	dv.setUint32(p + 20, 0, true); // stx_uid
+	dv.setUint32(p + 24, 0, true); // stx_gid
+	dv.setUint16(p + 28, 0x81a4, true); // stx_mode = S_IFREG|0644
+	dv.setUint16(p + 30, 0, true); // __spare0
+	dv.setBigUint64(p + 32, 42n, true); // stx_ino
+	dv.setBigInt64(p + 40, 1234n, true); // stx_size
+	dv.setBigInt64(p + 48, 3n, true); // stx_blocks
+	dv.setBigUint64(p + 56, 0n, true); // stx_attributes_mask
+	for (const off of [64, 80, 96, 112]) {
+		dv.setBigInt64(p + off, 1700000000n, true);
+		dv.setUint32(p + off + 8, 0, true);
+		dv.setInt32(p + off + 12, 0, true);
+	}
+	dv.setUint32(p + 128, 0, true); // stx_rdev_major
+	dv.setUint32(p + 132, 0, true); // stx_rdev_minor
+	dv.setUint32(p + 136, 0, true); // stx_dev_major
+	dv.setUint32(p + 140, 1, true); // stx_dev_minor
+	dv.setBigUint64(p + 144, 1n, true); // stx_mnt_id
+	dv.setUint32(p + 152, 0, true);
+	dv.setUint32(p + 156, 0, true);
 }
 
 const c6env = {
@@ -230,12 +303,13 @@ const c6env = {
 	c6_wasm_fs_getcwd: (buf, len) => {
 		const p = buf >>> 0;
 		const n = len >>> 0;
-		const cwd = Buffer.from('/\0', 'latin1');
+		const text = state.fsCwd;
+		const cwd = Buffer.from(text + '\0', 'latin1');
 		state.getcwdCalls += 1;
 		if (n < cwd.length) return -E.ERANGE;
 		if (!kernelRangeOk(p, cwd.length)) return -E.EFAULT;
 		kernelMem().set(cwd, p);
-		return 1;
+		return Buffer.byteLength(text, 'latin1');
 	},
 
 	c6_wasm_poll_get: () => 0,
@@ -374,6 +448,135 @@ const c6env = {
 		dv.setUint8(p + 18, 8); // DT_REG
 		kernelMem().set(name, p + 19);
 		return reclen;
+	},
+
+	/* X4d follow-up fake host VFS: deterministic path-mutation results. The
+	 * kernel validates pointers/fds and only then calls these; each call is
+	 * recorded so the gate asserts the exact forwarded path/flags/mode. */
+	c6_wasm_fs_unlinkat: (dirfd, path, pathlen, flags) => {
+		const p = path >>> 0;
+		const n = pathlen >>> 0;
+		if (!kernelRangeOk(p, n + 1)) return -E.EFAULT;
+		const name = Buffer.from(kernelMem().subarray(p, p + n)).toString('latin1');
+		state.unlinkCalls.push({ dirfd: dirfd | 0, path: name, flags: flags | 0 });
+		if (name === '/tmp/c6os-unlink-missing') return -E.ENOENT;
+		if (name === '/tmp/c6os-unlink-dir') {
+			return (flags & 0x200) !== 0 ? 0 : -E.EISDIR;
+		}
+		return 0;
+	},
+	c6_wasm_fs_renameat: (olddirfd, oldpath, oldpathlen, newdirfd, newpath, newpathlen, flags) => {
+		const op = oldpath >>> 0;
+		const np = newpath >>> 0;
+		const on = oldpathlen >>> 0;
+		const nn = newpathlen >>> 0;
+		if (!kernelRangeOk(op, on + 1) || !kernelRangeOk(np, nn + 1)) return -E.EFAULT;
+		const oldName = Buffer.from(kernelMem().subarray(op, op + on)).toString('latin1');
+		const newName = Buffer.from(kernelMem().subarray(np, np + nn)).toString('latin1');
+		state.renameCalls.push({
+			olddirfd: olddirfd | 0, oldpath: oldName,
+			newdirfd: newdirfd | 0, newpath: newName, flags: flags | 0,
+		});
+		if (oldName === '/tmp/c6os-rename-missing') return -E.ENOENT;
+		if (newName === '/tmp/c6os-exists' && (flags & 1) !== 0) return -E.EEXIST;
+		return 0;
+	},
+	c6_wasm_fs_symlinkat: (target, targetlen, dirfd, path, pathlen) => {
+		const tp = target >>> 0;
+		const pp = path >>> 0;
+		const tn = targetlen >>> 0;
+		const pn = pathlen >>> 0;
+		if (!kernelRangeOk(tp, tn + 1) || !kernelRangeOk(pp, pn + 1)) return -E.EFAULT;
+		const targetName = Buffer.from(kernelMem().subarray(tp, tp + tn)).toString('latin1');
+		const linkName = Buffer.from(kernelMem().subarray(pp, pp + pn)).toString('latin1');
+		state.symlinkCalls.push({
+			target: targetName, dirfd: dirfd | 0, path: linkName,
+		});
+		if (linkName === '/tmp/c6os-exists') return -E.EEXIST;
+		return 0;
+	},
+	c6_wasm_fs_chmod: (dirfd, path, pathlen, mode) => {
+		const p = path >>> 0;
+		const n = pathlen >>> 0;
+		if (!kernelRangeOk(p, n + 1)) return -E.EFAULT;
+		const name = Buffer.from(kernelMem().subarray(p, p + n)).toString('latin1');
+		state.chmodCalls.push({ dirfd: dirfd | 0, path: name, mode: mode >>> 0 });
+		if (name === '/tmp/c6os-chmod-missing') return -E.ENOENT;
+		return 0;
+	},
+	c6_wasm_fs_fchmod: (fd, mode) => {
+		state.fchmodCalls.push({ fd: fd | 0, mode: mode >>> 0 });
+		return fd === 9 ? 0 : -E.EBADF;
+	},
+	c6_wasm_fs_chdir: (dirfd, path, pathlen) => {
+		const p = path >>> 0;
+		const n = pathlen >>> 0;
+		if (!kernelRangeOk(p, n + 1)) return -E.EFAULT;
+		const name = Buffer.from(kernelMem().subarray(p, p + n)).toString('latin1');
+		state.chdirCalls.push({ dirfd: dirfd | 0, path: name });
+		if (name === '/tmp/c6os-chdir-missing') return -E.ENOENT;
+		state.fsCwd = name;
+		return 0;
+	},
+	c6_wasm_fs_fchdir: (fd) => {
+		state.fchdirCalls.push({ fd: fd | 0 });
+		if (fd !== 9) return -E.EBADF;
+		state.fsCwd = '/tmp/fd-dir';
+		return 0;
+	},
+	c6_wasm_fs_umask: (mask) => {
+		const old = state.fsUmask;
+		state.umaskCalls.push({ mask: mask >>> 0, old });
+		state.fsUmask = mask & 0o777;
+		return old;
+	},
+	c6_wasm_fs_pread64: (fd, buf, len, off) => {
+		const p = buf >>> 0;
+		const n = len >>> 0;
+		state.preadCalls.push({ fd: fd | 0, buf: p, len: n, off: Number(off) });
+		if (fd !== 9) return -E.EBADF;
+		if (!kernelRangeOk(p, n)) return -E.EFAULT;
+		const offset = Number(off);
+		if (!Number.isFinite(offset) || offset < 0) return -E.EINVAL;
+		if (offset >= state.preadContent.length) return 0;
+		const take = Math.min(n, state.preadContent.length - offset);
+		kernelMem().set(state.preadContent.subarray(offset, offset + take), p);
+		return take;
+	},
+	c6_wasm_fs_statfs: (path, pathlen, st) => {
+		const p = path >>> 0;
+		const n = pathlen >>> 0;
+		const sp = st >>> 0;
+		if (!kernelRangeOk(p, n + 1)) return -E.EFAULT;
+		if (!kernelRangeOk(sp, 120)) return -E.EFAULT;
+		const name = Buffer.from(kernelMem().subarray(p, p + n)).toString('latin1');
+		state.statfsCalls.push({ path: name, st: sp });
+		if (name === '/tmp/c6os-statfs-missing') return -E.ENOENT;
+		fillFakeStatfs(sp);
+		return 0;
+	},
+	c6_wasm_fs_fstatfs: (fd, st) => {
+		const sp = st >>> 0;
+		state.fstatfsCalls.push({ fd: fd | 0, st: sp });
+		if (fd !== 9) return -E.EBADF;
+		if (!kernelRangeOk(sp, 120)) return -E.EFAULT;
+		fillFakeStatfs(sp);
+		return 0;
+	},
+	c6_wasm_fs_statx: (dirfd, path, pathlen, flags, mask, st) => {
+		const p = path >>> 0;
+		const n = pathlen >>> 0;
+		const sp = st >>> 0;
+		if (!kernelRangeOk(p, n + 1)) return -E.EFAULT;
+		if (!kernelRangeOk(sp, 256)) return -E.EFAULT;
+		const name = Buffer.from(kernelMem().subarray(p, p + n)).toString('latin1');
+		state.statxCalls.push({
+			dirfd: dirfd | 0, path: name, flags: flags | 0,
+			mask: mask >>> 0, st: sp,
+		});
+		if (name === '/tmp/c6os-statx-missing') return -E.ENOENT;
+		fillFakeStatx(sp);
+		return 0;
 	},
 
 	/* Socket host imports: deterministic fake transport. Every call is
@@ -1303,6 +1506,401 @@ async function main() {
 	expectInt('getdents64(bad buf ptr)', call(217, 9, 0xfffffff0, 64), -E.EFAULT);
 	expectInt('getdents64(dead fd)', call(217, 77, DENTS_BUF, 64), -E.EBADF);
 	expectInt('getdents64(count too small)', call(217, 9, DENTS_BUF, 8), -E.EINVAL);
+
+	/* ---- 5d. X4d follow-up: path mutations, cwd, umask, pread, statfs,
+	 * statx.  The canonical entry validates the pointers before the fake
+	 * host VFS sees them, so bad-pointer cases must be -EFAULT without a
+	 * host call.  Each success path asserts the exact forwarded arguments
+	 * and, for the struct calls, the exact x64 byte layout. --------------- */
+	const NL_UNLINK = SCRATCH + 0xb00;
+	const NL_UNLINK_MISSING = SCRATCH + 0xb40;
+	const NL_UNLINK_DIR = SCRATCH + 0xb80;
+	const NL_RENAME1 = SCRATCH + 0xbc0;
+	const NL_RENAME2 = SCRATCH + 0xc00;
+	const NL_RENAME_MISSING = SCRATCH + 0xc40;
+	const NL_EXISTS = SCRATCH + 0xc80;
+	const NL_TARGET = SCRATCH + 0xcc0;
+	const NL_LINK = SCRATCH + 0xd00;
+	const NL_CHMOD = SCRATCH + 0xd40;
+	const NL_CHMOD_MISSING = SCRATCH + 0xd80;
+	const NL_STATFS_MISSING = SCRATCH + 0x1100;
+	const NL_TMP = SCRATCH + 0xdc0;
+	const NL_CHDIR_MISSING = SCRATCH + 0xe00;
+	const NL_REL = SCRATCH + 0xe40;
+	const STATFS_PTR = SCRATCH + 0xe80;
+	const STATX_PTR = SCRATCH + 0xf40;
+	const PREAD_BUF = SCRATCH + 0x1040;
+	const CWD2_PTR = SCRATCH + 0x1080;
+
+	kernelMem().set(Buffer.from('/tmp/c6os-unlink\0', 'latin1'), NL_UNLINK);
+	kernelMem().set(Buffer.from('/tmp/c6os-unlink-missing\0', 'latin1'), NL_UNLINK_MISSING);
+	kernelMem().set(Buffer.from('/tmp/c6os-unlink-dir\0', 'latin1'), NL_UNLINK_DIR);
+	kernelMem().set(Buffer.from('/tmp/c6os-rename\0', 'latin1'), NL_RENAME1);
+	kernelMem().set(Buffer.from('/tmp/c6os-rename2\0', 'latin1'), NL_RENAME2);
+	kernelMem().set(Buffer.from('/tmp/c6os-rename-missing\0', 'latin1'), NL_RENAME_MISSING);
+	kernelMem().set(Buffer.from('/tmp/c6os-exists\0', 'latin1'), NL_EXISTS);
+	kernelMem().set(Buffer.from('/tmp/c6os-target\0', 'latin1'), NL_TARGET);
+	kernelMem().set(Buffer.from('/tmp/c6os-link2\0', 'latin1'), NL_LINK);
+	kernelMem().set(Buffer.from('/tmp/c6os-chmod\0', 'latin1'), NL_CHMOD);
+	kernelMem().set(Buffer.from('/tmp/c6os-chmod-missing\0', 'latin1'), NL_CHMOD_MISSING);
+	kernelMem().set(Buffer.from('/tmp/c6os-statfs-missing\0', 'latin1'), NL_STATFS_MISSING);
+	kernelMem().set(Buffer.from('/tmp\0', 'latin1'), NL_TMP);
+	kernelMem().set(Buffer.from('/tmp/c6os-chdir-missing\0', 'latin1'), NL_CHDIR_MISSING);
+	kernelMem().set(Buffer.from('relfile\0', 'latin1'), NL_REL);
+
+	/* unlink(87) / unlinkat(263). */
+	state.unlinkCalls.length = 0;
+	expectInt('unlink(path)', call(87, NL_UNLINK), 0);
+	let unlinkCall = state.unlinkCalls[state.unlinkCalls.length - 1];
+	if (!unlinkCall || unlinkCall.dirfd !== -100 ||
+		unlinkCall.path !== '/tmp/c6os-unlink' || unlinkCall.flags !== 0) {
+		fail(`unlink host call ${JSON.stringify(unlinkCall)}`);
+	}
+	ok('unlink -> c6_wasm_fs_unlinkat', JSON.stringify(unlinkCall));
+	expectInt('unlink(missing) ENOENT', call(87, NL_UNLINK_MISSING), -E.ENOENT);
+	expectInt('unlink(NULL path)', call(87, 0), -E.EFAULT);
+	expectInt('unlink(bad path ptr)', call(87, 0xfffffff0), -E.EFAULT);
+	state.unlinkCalls.length = 0;
+	expectInt('unlinkat(-100, dir, 0) EISDIR', call(263, -100, NL_UNLINK_DIR, 0), -E.EISDIR);
+	expectInt('unlinkat(-100, dir, AT_REMOVEDIR)', call(263, -100, NL_UNLINK_DIR, 0x200), 0);
+	unlinkCall = state.unlinkCalls[state.unlinkCalls.length - 1];
+	if (!unlinkCall || unlinkCall.flags !== 0x200) {
+		fail(`unlinkat AT_REMOVEDIR host flags ${JSON.stringify(unlinkCall)}`);
+	}
+	ok('unlinkat AT_REMOVEDIR forwarded', `flags=0x${unlinkCall.flags.toString(16)}`);
+	expectInt('unlinkat(unknown flags)', call(263, -100, NL_UNLINK, 0x400), -E.EINVAL);
+	state.unlinkCalls.length = 0;
+	expectInt('unlinkat(9, relative)', call(263, 9, STAT_REL, 0), 0);
+	unlinkCall = state.unlinkCalls[state.unlinkCalls.length - 1];
+	if (!unlinkCall || unlinkCall.dirfd !== 9) {
+		fail(`unlinkat relative dirfd ${JSON.stringify(unlinkCall)}`);
+	}
+	ok('unlinkat relative dirfd -> host fd', `dirfd=${unlinkCall.dirfd}`);
+	expectInt('unlinkat(77, relative) EBADF', call(263, 77, STAT_REL, 0), -E.EBADF);
+
+	/* rename(82) / renameat(264) / renameat2(316). */
+	state.renameCalls.length = 0;
+	expectInt('rename(old, new)', call(82, NL_RENAME1, NL_RENAME2), 0);
+	let renameCall = state.renameCalls[state.renameCalls.length - 1];
+	if (!renameCall || renameCall.olddirfd !== -100 || renameCall.newdirfd !== -100 ||
+		renameCall.oldpath !== '/tmp/c6os-rename' ||
+		renameCall.newpath !== '/tmp/c6os-rename2' || renameCall.flags !== 0) {
+		fail(`rename host call ${JSON.stringify(renameCall)}`);
+	}
+	ok('rename -> c6_wasm_fs_renameat', JSON.stringify(renameCall));
+	expectInt('rename(missing) ENOENT', call(82, NL_RENAME_MISSING, NL_RENAME2), -E.ENOENT);
+	expectInt('rename(NULL old)', call(82, 0, NL_RENAME2), -E.EFAULT);
+	expectInt('rename(bad new ptr)', call(82, NL_RENAME1, 0xfffffff0), -E.EFAULT);
+	state.renameCalls.length = 0;
+	expectInt('renameat(9, rel, -100, abs)', call(264, 9, STAT_REL, -100, NL_RENAME2), 0);
+	renameCall = state.renameCalls[state.renameCalls.length - 1];
+	if (!renameCall || renameCall.olddirfd !== 9) {
+		fail(`renameat relative dirfd ${JSON.stringify(renameCall)}`);
+	}
+	ok('renameat relative dirfd -> host fd', `dirfd=${renameCall.olddirfd}`);
+	expectInt('renameat(77, rel) EBADF', call(264, 77, STAT_REL, -100, NL_RENAME2), -E.EBADF);
+	expectInt(
+		'renameat2(RENAME_NOREPLACE existing) EEXIST',
+		call(316, -100, NL_RENAME1, -100, NL_EXISTS, 1),
+		-E.EEXIST
+	);
+	expectInt(
+		'renameat2(RENAME_EXCHANGE unsupported) EINVAL',
+		call(316, -100, NL_RENAME1, -100, NL_RENAME2, 2),
+		-E.EINVAL
+	);
+
+	/* symlink(88) / symlinkat(266). */
+	state.symlinkCalls.length = 0;
+	expectInt('symlink(target, link)', call(88, NL_TARGET, NL_LINK), 0);
+	let symlinkCall = state.symlinkCalls[state.symlinkCalls.length - 1];
+	if (!symlinkCall || symlinkCall.target !== '/tmp/c6os-target' ||
+		symlinkCall.dirfd !== -100 || symlinkCall.path !== '/tmp/c6os-link2') {
+		fail(`symlink host call ${JSON.stringify(symlinkCall)}`);
+	}
+	ok('symlink -> c6_wasm_fs_symlinkat', JSON.stringify(symlinkCall));
+	expectInt('symlink(existing) EEXIST', call(88, NL_TARGET, NL_EXISTS), -E.EEXIST);
+	expectInt('symlink(NULL target)', call(88, 0, NL_LINK), -E.EFAULT);
+	expectInt('symlink(bad target ptr)', call(88, 0xfffffff0, NL_LINK), -E.EFAULT);
+	state.symlinkCalls.length = 0;
+	expectInt('symlinkat(target, 9, relative)', call(266, NL_TARGET, 9, STAT_REL), 0);
+	symlinkCall = state.symlinkCalls[state.symlinkCalls.length - 1];
+	if (!symlinkCall || symlinkCall.dirfd !== 9) {
+		fail(`symlinkat relative dirfd ${JSON.stringify(symlinkCall)}`);
+	}
+	ok('symlinkat relative dirfd -> host fd', `dirfd=${symlinkCall.dirfd}`);
+
+	/* chmod(90) / fchmod(91) / fchmodat(268). */
+	state.chmodCalls.length = 0;
+	expectInt('chmod(path, 0640)', call(90, NL_CHMOD, 0o640), 0);
+	let chmodCall = state.chmodCalls[state.chmodCalls.length - 1];
+	if (!chmodCall || chmodCall.dirfd !== -100 ||
+		chmodCall.path !== '/tmp/c6os-chmod' || chmodCall.mode !== 0o640) {
+		fail(`chmod host call ${JSON.stringify(chmodCall)}`);
+	}
+	ok('chmod -> c6_wasm_fs_chmod', JSON.stringify(chmodCall));
+	expectInt('chmod(missing) ENOENT', call(90, NL_CHMOD_MISSING, 0o640), -E.ENOENT);
+	expectInt('chmod(NULL path)', call(90, 0, 0o640), -E.EFAULT);
+	expectInt('chmod(bad path ptr)', call(90, 0xfffffff0, 0o640), -E.EFAULT);
+	state.fchmodCalls.length = 0;
+	expectInt('fchmod(9, 0600)', call(91, 9, 0o600), 0);
+	const fchmodCall = state.fchmodCalls[state.fchmodCalls.length - 1];
+	if (!fchmodCall || fchmodCall.fd !== 9 || fchmodCall.mode !== 0o600) {
+		fail(`fchmod host call ${JSON.stringify(fchmodCall)}`);
+	}
+	ok('fchmod -> c6_wasm_fs_fchmod', JSON.stringify(fchmodCall));
+	expectInt('fchmod(77) EBADF', call(91, 77, 0o600), -E.EBADF);
+	state.chmodCalls.length = 0;
+	expectInt('fchmodat(-100, path, 0644)', call(268, -100, NL_CHMOD, 0o644), 0);
+	chmodCall = state.chmodCalls[state.chmodCalls.length - 1];
+	if (!chmodCall || chmodCall.dirfd !== -100 || chmodCall.mode !== 0o644) {
+		fail(`fchmodat host call ${JSON.stringify(chmodCall)}`);
+	}
+	ok('fchmodat -> c6_wasm_fs_chmod', JSON.stringify(chmodCall));
+
+	/* chdir(80) / fchdir(81): the fake getcwd observes the new cwd. */
+	state.chdirCalls.length = 0;
+	expectInt('chdir(/tmp)', call(80, NL_TMP), 0);
+	let chdirCall = state.chdirCalls[state.chdirCalls.length - 1];
+	if (!chdirCall || chdirCall.dirfd !== -100 || chdirCall.path !== '/tmp') {
+		fail(`chdir host call ${JSON.stringify(chdirCall)}`);
+	}
+	ok('chdir -> c6_wasm_fs_chdir', JSON.stringify(chdirCall));
+	kernelMem().fill(0xaa, CWD2_PTR, CWD2_PTR + 64);
+	expectInt('getcwd after chdir(/tmp)', call(79, CWD2_PTR, 64), 5);
+	expectBytes(
+		'getcwd after chdir bytes',
+		Buffer.from(kernelMem().subarray(CWD2_PTR, CWD2_PTR + 5)),
+		Buffer.from('/tmp\0', 'latin1')
+	);
+	expectInt('chdir(missing) ENOENT', call(80, NL_CHDIR_MISSING), -E.ENOENT);
+	expectInt('chdir(NULL) EFAULT', call(80, 0), -E.EFAULT);
+	expectInt('chdir(bad ptr) EFAULT', call(80, 0xfffffff0), -E.EFAULT);
+	state.fchdirCalls.length = 0;
+	expectInt('fchdir(9)', call(81, 9), 0);
+	const fchdirCall = state.fchdirCalls[state.fchdirCalls.length - 1];
+	if (!fchdirCall || fchdirCall.fd !== 9) fail(`fchdir host call ${JSON.stringify(fchdirCall)}`);
+	expectInt('getcwd after fchdir', call(79, CWD2_PTR, 64), 12);
+	expectBytes(
+		'getcwd after fchdir bytes',
+		Buffer.from(kernelMem().subarray(CWD2_PTR, CWD2_PTR + 12)),
+		Buffer.from('/tmp/fd-dir\0', 'latin1')
+	);
+	expectInt('fchdir(77) EBADF', call(81, 77), -E.EBADF);
+	expectInt('chdir(relative from fake cwd)', call(80, NL_REL), 0);
+	kernelMem().set(Buffer.from('/\0', 'latin1'), SCRATCH + 0x10c0);
+	expectInt('chdir(/) reset', call(80, SCRATCH + 0x10c0), 0);
+
+	/* umask(95): returns the previous mask and stores the new one. */
+	state.umaskCalls.length = 0;
+	expectInt('umask(077)', call(95, 0o077), 0o022);
+	expectInt('umask(022)', call(95, 0o022), 0o077);
+	expectInt('umask host calls', state.umaskCalls.length, 2);
+	if (state.umaskCalls[1].mask !== 0o022 || state.fsUmask !== 0o022) {
+		fail(`umask state ${JSON.stringify(state.umaskCalls)} fsUmask=${state.fsUmask.toString(8)}`);
+	}
+	ok('umask stores the masked value', `fsUmask=${state.fsUmask.toString(8)}`);
+
+	/* pread64(17): explicit offset, exact bytes, fd position not consumed. */
+	state.preadCalls.length = 0;
+	kernelMem().fill(0xaa, PREAD_BUF, PREAD_BUF + 16);
+	expectInt('pread64(9, buf, 8, 4)', call(17, 9, PREAD_BUF, 8, 4), 8);
+	expectBytes(
+		'pread64 bytes at offset 4',
+		Buffer.from(kernelMem().subarray(PREAD_BUF, PREAD_BUF + 8)),
+		Buffer.from('456789ab', 'latin1')
+	);
+	const preadCall = state.preadCalls[state.preadCalls.length - 1];
+	if (!preadCall || preadCall.fd !== 9 || preadCall.off !== 4 || preadCall.len !== 8) {
+		fail(`pread64 host call ${JSON.stringify(preadCall)}`);
+	}
+	ok('pread64 -> c6_wasm_fs_pread64', JSON.stringify(preadCall));
+	expectInt('pread64(negative offset) EINVAL', call(17, 9, PREAD_BUF, 8, -1), -E.EINVAL);
+	expectInt('pread64(bad buf ptr)', call(17, 9, 0xfffffff0, 8, 0), -E.EFAULT);
+	expectInt('pread64(dead fd) EBADF', call(17, 77, PREAD_BUF, 8, 0), -E.EBADF);
+	expectInt('pread64(tty fd 0) ESPIPE', call(17, 0, PREAD_BUF, 8, 0), -29);
+	expectInt('pread64(count=0)', call(17, 9, 0, 0, 0), 0);
+
+	/* statfs(137) / fstatfs(138): exact 120-byte x64 struct statfs. */
+	kernelMem().fill(0xaa, STATFS_PTR, STATFS_PTR + 128);
+	state.statfsCalls.length = 0;
+	expectInt('statfs(/tmp, buf)', call(137, NL_TMP, STATFS_PTR), 0);
+	expectBig('statfs f_type@0', readI64(STATFS_PTR), 0x01021994n);
+	expectBig('statfs f_bsize@8', readI64(STATFS_PTR + 8), 4096n);
+	expectBig('statfs f_blocks@16', readI64(STATFS_PTR + 16), 2048n);
+	expectBig('statfs f_bfree@24', readI64(STATFS_PTR + 24), 1024n);
+	expectBig('statfs f_namelen@64', readI64(STATFS_PTR + 64), 255n);
+	if (kernelMem()[STATFS_PTR + 120] !== 0xaa) {
+		fail('statfs wrote past the 120-byte struct');
+	}
+	ok('statfs wrote exactly 120 bytes', 'f_bsize=4096 f_bfree=1024');
+	expectInt('statfs(missing) ENOENT', call(137, NL_STATFS_MISSING, STATFS_PTR), -E.ENOENT);
+	expectInt('statfs(NULL buf)', call(137, NL_TMP, 0), -E.EFAULT);
+	expectInt('statfs(bad path ptr)', call(137, 0xfffffff0, STATFS_PTR), -E.EFAULT);
+	state.fstatfsCalls.length = 0;
+	expectInt('fstatfs(9, buf)', call(138, 9, STATFS_PTR), 0);
+	expectBig('fstatfs f_bsize@8', readI64(STATFS_PTR + 8), 4096n);
+	expectInt('fstatfs(77) EBADF', call(138, 77, STATFS_PTR), -E.EBADF);
+	expectInt('fstatfs(bad buf ptr)', call(138, 9, 0x1ffff0), -E.EFAULT);
+
+	/* statx(332): exact 256-byte x64 struct statx, field offsets asserted. */
+	kernelMem().fill(0xaa, STATX_PTR, STATX_PTR + 264);
+	state.statxCalls.length = 0;
+	expectInt(
+		'statx(-100, path, 0, STATX_BASIC_STATS, buf)',
+		call(332, -100, NL_CHMOD, 0, 0x7ff, STATX_PTR),
+		0
+	);
+	const stxDv = new DataView(kernelMem().buffer);
+	expectInt('statx stx_mask@0', stxDv.getUint32(STATX_PTR, true), 0x7ff);
+	expectInt('statx stx_blksize@4', stxDv.getUint32(STATX_PTR + 4, true), 4096);
+	expectInt('statx stx_nlink@16', stxDv.getUint32(STATX_PTR + 16, true), 1);
+	expectInt('statx stx_mode@28', stxDv.getUint16(STATX_PTR + 28, true), 0x81a4);
+	expectBig('statx stx_ino@32', readU64(STATX_PTR + 32), 42n);
+	expectBig('statx stx_size@40', readI64(STATX_PTR + 40), 1234n);
+	expectBig('statx stx_blocks@48', readI64(STATX_PTR + 48), 3n);
+	expectBig('statx stx_mtime.tv_sec@112', readI64(STATX_PTR + 112), 1700000000n);
+	expectInt('statx stx_dev_minor@140', stxDv.getUint32(STATX_PTR + 140, true), 1);
+	expectBig('statx stx_mnt_id@144', readU64(STATX_PTR + 144), 1n);
+	if (kernelMem()[STATX_PTR + 256] !== 0xaa) {
+		fail('statx wrote past the 256-byte struct');
+	}
+	ok('statx wrote exactly 256 bytes', 'stx_mode@28 stx_size@40 stx_mtime@112');
+	const statxCall = state.statxCalls[state.statxCalls.length - 1];
+	if (!statxCall || statxCall.dirfd !== -100 ||
+		statxCall.path !== '/tmp/c6os-chmod' ||
+		statxCall.flags !== 0 || statxCall.mask !== 0x7ff) {
+		fail(`statx host call ${JSON.stringify(statxCall)}`);
+	}
+	ok('statx -> c6_wasm_fs_statx', JSON.stringify(statxCall));
+	expectInt(
+		'statx(unknown flags) EINVAL',
+		call(332, -100, NL_CHMOD, 0x8000, 0, STATX_PTR),
+		-E.EINVAL
+	);
+	expectInt('statx(bad buf ptr)', call(332, -100, NL_CHMOD, 0, 0, 0x1ffff0), -E.EFAULT);
+	expectInt('statx(bad path ptr)', call(332, -100, 0xfffffff0, 0, 0, STATX_PTR), -E.EFAULT);
+	expectInt(
+		'statx(empty path without AT_EMPTY_PATH) ENOENT',
+		call(332, 9, EMPTY_PATH, 0, 0, STATX_PTR),
+		-E.ENOENT
+	);
+	state.statxCalls.length = 0;
+	expectInt(
+		'statx(9, "", AT_EMPTY_PATH)',
+		call(332, 9, EMPTY_PATH, 0x1000, 0x7ff, STATX_PTR),
+		0
+	);
+	const statxFdCall = state.statxCalls[state.statxCalls.length - 1];
+	if (!statxFdCall || statxFdCall.dirfd !== 9 || statxFdCall.path !== '') {
+		fail(`statx AT_EMPTY_PATH host call ${JSON.stringify(statxFdCall)}`);
+	}
+	ok('statx AT_EMPTY_PATH -> fd host object', `dirfd=${statxFdCall.dirfd}`);
+
+	/* ---- 5e. ImageFs direct: the real host VFS that Node/Chromium use.
+	 * This asserts the cwd/umask/statfs/statx semantics the fake host above
+	 * only forwards.  It is deterministic and needs no wasm instance. ------ */
+	{
+		const manifest = {
+			format: 'c6os-x64-alpine-image/1',
+			writable: ['/tmp'],
+			entries: [
+				{ path: '/', kind: 'dir', mode: 0o755, mtimeMs: 1700000000000 },
+				{ path: '/tmp', kind: 'dir', mode: 0o777, mtimeMs: 1700000000000 },
+				{ path: '/bin', kind: 'dir', mode: 0o755, mtimeMs: 1700000000000 },
+				{ path: '/bin/busybox', kind: 'file', mode: 0o755, offset: 0, bytes: 4, mtimeMs: 1700000000000 },
+			],
+		};
+		const vfs = new ImageFs(manifest, Uint8Array.from([0x7f, 0x45, 0x4c, 0x46]));
+		const vmem = new Uint8Array(65536);
+		const vput = (off, text) => {
+			const bytes = new TextEncoder().encode(text + '\0');
+			vmem.set(bytes, off);
+			return bytes.length - 1;
+		};
+		const expectVfs = (label, actual, expected) => {
+			if (actual !== expected) {
+				fail(`ImageFs ${label}: expected ${expected}, got ${actual}`);
+			}
+			ok(`ImageFs ${label}`, actual);
+		};
+
+		expectVfs('initial getcwd length', vfs.getcwd(vmem, 0x100, 64), 1);
+		if (vmem[0x100] !== 0x2f) fail('ImageFs initial cwd is not "/"');
+		expectVfs('initial umask', vfs.umask(0o022), 0o022);
+		vput(0x200, '/tmp/d');
+		expectVfs('mkdir(/tmp/d, 0777) with umask 022', vfs.mkdir(vmem, -100, 0x200, 5, 0o777), 0);
+		expectVfs('mkdir mode masked', vfs.nodes.get('/tmp/d').mode, 0o755);
+		expectVfs('chdir(/tmp/d)', vfs.chdir(vmem, -100, 0x200, 5), 0);
+		expectVfs('cwd after chdir', vfs.cwd, '/tmp/d');
+		vput(0x240, 'a');
+		const vfd = vfs.open(vmem, -100, 0x240, 1, 0x42, 0o666); // O_CREAT|O_RDWR
+		if (vfd < 3) fail(`ImageFs open(O_CREAT) returned ${vfd}`);
+		expectVfs('open(O_CREAT) mode masked', vfs.nodes.get('/tmp/d/a').mode, 0o644);
+		vput(0x280, 'hi');
+		expectVfs('write(a)', vfs.write(vmem, vfd, 0x280, 2), 2);
+		expectVfs('pread64(a, 0)', vfs.pread64(vmem, vfd, 0x2c0, 2, 0), 2);
+		if (vmem[0x2c0] !== 0x68 || vmem[0x2c1] !== 0x69) fail('ImageFs pread64 bytes != "hi"');
+		ok('ImageFs pread64 bytes', 'hi');
+		expectVfs('pread64 past EOF', vfs.pread64(vmem, vfd, 0x2c0, 2, 99), 0);
+
+		vmem.fill(0xaa, 0x300, 0x300 + 264);
+		expectVfs('statx(relative a)', vfs.statx(vmem, -100, 0x240, 1, 0, 0x7ff, 0x300), 0);
+		const vdv = new DataView(vmem.buffer);
+		expectVfs('statx stx_mask', vdv.getUint32(0x300, true), 0x7ff);
+		expectVfs('statx stx_blksize', vdv.getUint32(0x304, true), 4096);
+		expectVfs('statx stx_mode', vdv.getUint16(0x31c, true), 0o100644);
+		expectVfs('statx stx_size', Number(vdv.getBigInt64(0x328, true)), 2);
+		if (vmem[0x300 + 256] !== 0xaa) fail('ImageFs statx wrote past 256 bytes');
+
+		vput(0x500, '/tmp');
+		vmem.fill(0xaa, 0x540, 0x540 + 128);
+		expectVfs('statfs(/tmp)', vfs.statfs(vmem, 0x500, 4, 0x540), 0);
+		expectVfs('statfs f_bsize', Number(vdv.getBigInt64(0x548, true)), 4096);
+		if (vdv.getBigInt64(0x550, true) <= 0n) fail('ImageFs statfs f_blocks must be nonzero');
+		if (vdv.getBigInt64(0x558, true) <= 0n) fail('ImageFs statfs f_bfree must be nonzero');
+		ok('ImageFs statfs sane block counts', `${vdv.getBigInt64(0x550, true)}/${vdv.getBigInt64(0x558, true)}`);
+		if (vmem[0x540 + 120] !== 0xaa) fail('ImageFs statfs wrote past 120 bytes');
+
+		vput(0x380, 'b');
+		expectVfs('rename(a -> b)', vfs.rename(vmem, -100, 0x240, 1, -100, 0x380, 1, 0), 0);
+		if (vfs.nodes.has('/tmp/d/a') || !vfs.nodes.has('/tmp/d/b')) fail('ImageFs rename did not move a -> b');
+		expectVfs('rename missing same path ENOENT', vfs.rename(vmem, -100, 0x240, 1, -100, 0x240, 1, 0), -2);
+		vput(0x700, '/tmp/d/sub');
+		expectVfs('rename dir into own subtree EINVAL', vfs.rename(vmem, -100, 0x200, 6, -100, 0x700, 10, 0), -22);
+		vput(0x3c0, 'b');
+		vput(0x400, 'link');
+		expectVfs('symlink(b, link)', vfs.symlink(vmem, 0x3c0, 1, -100, 0x400, 4), 0);
+		expectVfs('readlinkat(link)', vfs.readlinkat(vmem, -100, 0x400, 4, 0x440, 16), 1);
+		if (vmem[0x440] !== 0x62) fail('ImageFs readlinkat bytes != "b"');
+		ok('ImageFs readlinkat bytes', 'b');
+		expectVfs('lstat(link)', vfs.stat(vmem, -100, 0x400, 0x480, 0x100), 0);
+		expectVfs('lstat(link) st_mode', vdv.getUint32(0x480 + 24, true) & 0o170000, 0o120000);
+		expectVfs('chmod(b, 0600)', vfs.chmod(vmem, -100, 0x380, 1, 0o600), 0);
+		expectVfs('chmod mode stored', vfs.nodes.get('/tmp/d/b').mode, 0o600);
+
+		expectVfs('unlink(link)', vfs.unlink(vmem, -100, 0x400, 4, 0), 0);
+		expectVfs('unlink(b)', vfs.unlink(vmem, -100, 0x380, 1, 0), 0);
+		expectVfs('stat(b) after unlink', vfs.stat(vmem, -100, 0x380, 0x480, 0), -2);
+		expectVfs('rmdir(/tmp/d)', vfs.unlink(vmem, -100, 0x200, 5, 0x200), 0);
+
+		/* Writes outside the manifest's writable tmpfs stay -EROFS. */
+		vput(0x600, '/bin/busybox');
+		vput(0x640, '/tmp/copy');
+		expectVfs('unlink(/bin/busybox) EROFS', vfs.unlink(vmem, -100, 0x600, 12, 0), -30);
+		expectVfs('chmod(/bin/busybox) EROFS', vfs.chmod(vmem, -100, 0x600, 12, 0o777), -30);
+		expectVfs('rename(/bin/busybox) EROFS', vfs.rename(vmem, -100, 0x600, 12, -100, 0x640, 9, 0), -30);
+
+		/* fchdir from an O_DIRECTORY fd is real cwd state. */
+		vput(0x680, '/tmp');
+		const dirfd = vfs.open(vmem, -100, 0x680, 4, 0x10000, 0);
+		if (dirfd < 3) fail(`ImageFs open(O_DIRECTORY) returned ${dirfd}`);
+		vput(0x6c0, '/');
+		expectVfs('chdir(/)', vfs.chdir(vmem, -100, 0x6c0, 1), 0);
+		expectVfs('fchdir(dirfd)', vfs.fchdir(dirfd), 0);
+		expectVfs('cwd after fchdir', vfs.cwd, '/tmp');
+		ok('ImageFs cwd/umask/statfs/statx', 'direct VFS assertions');
+	}
 
 	/* ---- 6. exit / exit_group: bookkeeping only ------------------------ */
 	expectInt('exit_group(0)', call(231, 0), 0);

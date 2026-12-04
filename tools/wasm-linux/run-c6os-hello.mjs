@@ -227,6 +227,18 @@ export function runC6osHello(options = {}) {
 		c6_wasm_fs_stat: () => ENOSYS,
 		c6_wasm_fs_access: () => ENOSYS,
 		c6_wasm_fs_getdents64: () => ENOSYS,
+		c6_wasm_fs_unlinkat: () => ENOSYS,
+		c6_wasm_fs_renameat: () => ENOSYS,
+		c6_wasm_fs_symlinkat: () => ENOSYS,
+		c6_wasm_fs_chmod: () => ENOSYS,
+		c6_wasm_fs_fchmod: () => ENOSYS,
+		c6_wasm_fs_chdir: () => ENOSYS,
+		c6_wasm_fs_fchdir: () => ENOSYS,
+		c6_wasm_fs_umask: () => ENOSYS,
+		c6_wasm_fs_pread64: () => ENOSYS,
+		c6_wasm_fs_statfs: () => ENOSYS,
+		c6_wasm_fs_fstatfs: () => ENOSYS,
+		c6_wasm_fs_statx: () => ENOSYS,
 
 /* UNIT-TEST-ONLY deterministic xorshift32 stub: fills the requested
 		 * range so callers see real-shaped entropy.  Production hosts use

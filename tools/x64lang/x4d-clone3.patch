@@ -1,0 +1,98 @@
+--- a/wasm/x64_runtime.c
++++ b/wasm/x64_runtime.c
+@@ -260,6 +260,7 @@
+ #define X64_NR_VFORK         58
+ #define X64_NR_EXECVE        59
+ #define X64_NR_WAIT4         61
++#define X64_NR_CLONE3       435
+ #define X64_NR_SOCKET        41
+ #define X64_NR_CONNECT       42
+ #define X64_NR_SENDTO        44
+@@ -3557,6 +3558,78 @@
+         return X64_ENOSYS;
+     return __x64_host_fork();
+ }
++
++/* clone3(2)'s argument block: the x86-64 `struct clone_args`, eleven u64
++ * fields (88 bytes).  This runtime only decodes the fork-like head; the
++ * offset constants below are spelled out instead of using a C struct so the
++ * guest layout is explicit and does not depend on the compiler's alignment. */
++#define X64_CLONE_ARGS_SIZE         88
++#define X64_CLONE_ARGS_FLAGS         0
++#define X64_CLONE_ARGS_PIDFD         8
++#define X64_CLONE_ARGS_CHILD_TID    16
++#define X64_CLONE_ARGS_PARENT_TID   24
++#define X64_CLONE_ARGS_EXIT_SIGNAL  32
++#define X64_CLONE_ARGS_STACK        40
++#define X64_CLONE_ARGS_STACK_SIZE   48
++#define X64_CLONE_ARGS_TLS          56
++#define X64_CLONE_ARGS_SET_TID      64
++#define X64_CLONE_ARGS_SET_TID_SIZE 72
++#define X64_CLONE_ARGS_CGROUP       80
++#define X64_CLONE_VM                0x00000100ULL
++#define X64_CLONE_SIGNAL_MASK       0x000000ffULL
++#define X64_SIGCHLD                 0x00000011ULL
++
++/* clone3(2) is fork-like here, never a thread creator.  Linux puts the
++ * termination signal in the low byte of `flags` and repeats it in
++ * `exit_signal`; the remaining flag bits and every optional clone_args pointer
++ * ask for shared address spaces, namespaces, pidfds or thread bookkeeping that
++ * the lifted one-address-space process model cannot honour.  Those requests
++ * are refused with the same honest -ENOSYS that sys_clone() returns for
++ * CLONE_VM -- a caller must not observe a fake success.  A NULL child stack
++ * and a zero stack_size are the fork(2) shape, and only that shape reaches
++ * __x64_host_fork(). */
++static i64 sys_clone3(i64 args, i64 size)
++{
++    const unsigned char *p;
++    u64 flags, exit_signal, stack, stack_size, unsupported;
++
++    if (size != (i64)X64_CLONE_ARGS_SIZE)
++        return X64_EINVAL;
++    /* x64_probe() is the non-trapping window/page-table test: a syscall with a
++     * bad user pointer answers -EFAULT, it does not raise the guest's fatal
++     * bad-address trap. */
++    if (args == 0 || x64_probe(args, (i64)X64_CLONE_ARGS_SIZE) == 0)
++        return X64_EFAULT;
++    x64_check_range(args, (i64)X64_CLONE_ARGS_SIZE);
++    p = (const unsigned char *)x64_addr(args, (i64)X64_CLONE_ARGS_SIZE);
++
++    flags = load_u64_le(p + X64_CLONE_ARGS_FLAGS);
++    exit_signal = load_u64_le(p + X64_CLONE_ARGS_EXIT_SIGNAL);
++    stack = load_u64_le(p + X64_CLONE_ARGS_STACK);
++    stack_size = load_u64_le(p + X64_CLONE_ARGS_STACK_SIZE);
++    unsupported = load_u64_le(p + X64_CLONE_ARGS_PIDFD)
++                | load_u64_le(p + X64_CLONE_ARGS_CHILD_TID)
++                | load_u64_le(p + X64_CLONE_ARGS_PARENT_TID)
++                | load_u64_le(p + X64_CLONE_ARGS_TLS)
++                | load_u64_le(p + X64_CLONE_ARGS_SET_TID)
++                | load_u64_le(p + X64_CLONE_ARGS_SET_TID_SIZE)
++                | load_u64_le(p + X64_CLONE_ARGS_CGROUP);
++
++    /* CLONE_VM (0x100) is the thread switch; every other bit above the
++     * signal byte is also outside the fork-like contract. */
++    if ((flags & X64_CLONE_VM) != 0
++        || (flags & ~X64_CLONE_SIGNAL_MASK) != 0
++        || ((flags & X64_CLONE_SIGNAL_MASK) != 0
++            && (flags & X64_CLONE_SIGNAL_MASK) != X64_SIGCHLD))
++        return X64_ENOSYS;
++    if (exit_signal != 0 && exit_signal != X64_SIGCHLD)
++        return X64_EINVAL;
++    if (stack != 0 || stack_size != 0)
++        return X64_ENOSYS;
++    if (unsupported != 0)
++        return X64_ENOSYS;
++    return __x64_host_fork();
++}
+ #endif /* X64_ENABLE_FORK */
+ 
+ #endif /* X64_LINUX_ABI */
+@@ -3656,6 +3729,8 @@
+ #if defined(X64_ENABLE_FORK)
+     case X64_NR_CLONE:
+         return sys_clone(a1, a2, a3, a4, a5);
++    case X64_NR_CLONE3:
++        return sys_clone3(a1, a2);
+     case X64_NR_FORK:
+     case X64_NR_VFORK:
+         return __x64_host_fork();

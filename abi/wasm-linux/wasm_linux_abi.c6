@@ -36,6 +36,9 @@
 extern i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
                         i64 a5);
 
+/* 内核内存管道（wasm_syscall.c6）：fds 是内核线性内存偏移，写两个 i32 fd。 */
+extern i32 wasm_pipe2(u32 fds, u32 flags);
+
 /* getcwd(79) 的宿主通道：写 "cwd\0"，返回**不含** NUL 的长度（或 -errno）。 */
 extern i32 c6_wasm_fs_getcwd(u32 buf, u32 len);
 
@@ -62,6 +65,25 @@ extern i32 c6_wasm_fs_stat(i32 dirfd, u32 path, u32 pathlen, i32 flags,
 extern i32 c6_wasm_fs_access(i32 dirfd, u32 path, u32 pathlen, u32 mode,
                              i32 flags);
 extern i32 c6_wasm_fs_getdents64(i32 fd, u32 buf, u32 count);
+
+/* X4d follow-up 文件变更通道：unlink/rename/symlink/chmod/chdir/umask、
+ * pread64、statfs/fstatfs、statx。指针仍是内核线性内存里已校验的区间，
+ * 宿主 VFS 负责真实语义；返回 -errno，绝不返回假成功。 */
+extern i32 c6_wasm_fs_unlinkat(i32 dirfd, u32 path, u32 pathlen, i32 flags);
+extern i32 c6_wasm_fs_renameat(i32 olddirfd, u32 oldpath, u32 oldpathlen,
+                                i32 newdirfd, u32 newpath, u32 newpathlen,
+                                i32 flags);
+extern i32 c6_wasm_fs_symlinkat(u32 target, u32 targetlen, i32 dirfd,
+                                u32 path, u32 pathlen);
+extern i32 c6_wasm_fs_chmod(i32 dirfd, u32 path, u32 pathlen, u32 mode);
+extern i32 c6_wasm_fs_fchmod(i32 fd, u32 mode);
+extern i32 c6_wasm_fs_chdir(i32 dirfd, u32 path, u32 pathlen);
+extern i32 c6_wasm_fs_fchdir(i32 fd);
+extern i32 c6_wasm_fs_umask(u32 mask);
+extern i32 c6_wasm_fs_statfs(u32 path, u32 pathlen, u32 st);
+extern i32 c6_wasm_fs_fstatfs(i32 fd, u32 st);
+extern i32 c6_wasm_fs_statx(i32 dirfd, u32 path, u32 pathlen, i32 flags,
+                             u32 mask, u32 st);
 
 /* getrandom(318) 的宿主通道：把真实熵写进内核线性内存 buf，返回字节数或
  * -errno。Node 宿主用 crypto.randomFillSync()，浏览器宿主用
@@ -781,6 +803,315 @@ static i64 lx_getdents64(i64 fd, i64 buf, i64 count) {
     return (i64)c6_wasm_fs_getdents64(hostfd, (u32)buf, n);
 }
 
+/* ====================================================================== */
+/* X4d follow-up：路径变更、cwd、pread64、statfs/statx                     */
+/*                                                                        */
+/* 这些号在旧白名单里只能 -ENOSYS；这里全部落到宿主 VFS 的真实方法：     */
+/*   - unlink/unlinkat（AT_REMOVEDIR 也只删除已空目录）                    */
+/*   - rename/renameat/renameat2（只支持 RENAME_NOREPLACE；EXCHANGE/       */
+/*     WHITEOUT 明确 -EINVAL）                                             */
+/*   - symlink/symlinkat、chmod/fchmod/fchmodat、chdir/fchdir、umask       */
+/*   - pread64（fd 对象表 -> 宿主文件，偏移不动 fd 位置）                  */
+/*   - statfs/fstatfs（120 字节 x64 struct statfs）                        */
+/*   - statx（256 字节 x64 struct statx）                                 */
+/* 指针参数先按内核线性内存校验；坏指针在进入宿主前就是 -EFAULT。          */
+/* ====================================================================== */
+
+#define LX64_AT_REMOVEDIR        0x200
+#define LX64_AT_STATX_SYNC_TYPE  0x6000
+#define LX64_RENAME_NOREPLACE    1
+#define LX64_STATFS_SIZE         120u
+#define LX64_STATX_SIZE          256u
+#define LX64_STATX_BASIC_STATS   0x7ffu
+#define LX64_ESPIPE              29
+
+/* 路径参数：NULL/高 32 位非 0/越界/无 NUL 结尾都是 -EFAULT（返回 0）。 */
+static int lx_path_arg(i64 value, u32 *out_ptr, u32 *out_len) {
+    u32 p = 0u;
+    i32 n = 0;
+    if (value == 0ll || lx_ptr_ok(value, 1u) == 0) {
+        return 0;
+    }
+    p = (u32)value;
+    n = lx_cstr_len(p, 4096u);
+    if (n < 0) {
+        return 0;
+    }
+    *out_ptr = p;
+    *out_len = (u32)n;
+    return 1;
+}
+
+/* i64 参数 -> int32 fd/dirfd；超过 int32 的值按 Linux 的 s32 截断前拒绝。 */
+static int lx_i32_arg(i64 value, i32 *out) {
+    if (value < -2147483648ll || value > 2147483647ll) {
+        return 0;
+    }
+    *out = (i32)value;
+    return 1;
+}
+
+/* unlink(87) 与 unlinkat(263) 的公共实现（unlink 固定 AT_FDCWD / flags=0）。 */
+static i64 lx_unlinkat_call(i64 dirfd_value, i64 path_value, i64 flags_value) {
+    i32 dirfd = 0;
+    i32 flags = 0;
+    u32 path = 0u;
+    u32 len = 0u;
+    i64 hostdir = 0;
+
+    if (lx_i32_arg(dirfd_value, &dirfd) == 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    if (flags_value < 0ll || flags_value > 0xffffffffll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    flags = (i32)flags_value;
+    if ((flags & ~(i32)LX64_AT_REMOVEDIR) != 0) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (lx_path_arg(path_value, &path, &len) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (len == 0u) {
+        return (i64)(-WASM_ENOENT);
+    }
+    hostdir = lx_dirfd_host(dirfd, path);
+    if (hostdir != (i64)WASM_AT_FDCWD && hostdir < 0) {
+        return hostdir;
+    }
+    return (i64)c6_wasm_fs_unlinkat((i32)hostdir, path, len, flags);
+}
+
+/* rename(82)/renameat(264)/renameat2(316) 的公共实现。 */
+static i64 lx_renameat_call(i64 olddirfd_value, i64 oldpath_value,
+                            i64 newdirfd_value, i64 newpath_value,
+                            i64 flags_value) {
+    i32 olddirfd = 0;
+    i32 newdirfd = 0;
+    i32 flags = 0;
+    u32 oldpath = 0u;
+    u32 newpath = 0u;
+    u32 oldlen = 0u;
+    u32 newlen = 0u;
+    i64 hostold = 0;
+    i64 hostnew = 0;
+
+    if (lx_i32_arg(olddirfd_value, &olddirfd) == 0 ||
+        lx_i32_arg(newdirfd_value, &newdirfd) == 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    if (flags_value < 0ll || flags_value > 0xffffffffll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    flags = (i32)flags_value;
+    if ((flags & ~(i32)LX64_RENAME_NOREPLACE) != 0) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (lx_path_arg(oldpath_value, &oldpath, &oldlen) == 0 ||
+        lx_path_arg(newpath_value, &newpath, &newlen) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (oldlen == 0u || newlen == 0u) {
+        return (i64)(-WASM_ENOENT);
+    }
+    hostold = lx_dirfd_host(olddirfd, oldpath);
+    if (hostold != (i64)WASM_AT_FDCWD && hostold < 0) {
+        return hostold;
+    }
+    hostnew = lx_dirfd_host(newdirfd, newpath);
+    if (hostnew != (i64)WASM_AT_FDCWD && hostnew < 0) {
+        return hostnew;
+    }
+    return (i64)c6_wasm_fs_renameat((i32)hostold, oldpath, oldlen,
+                                     (i32)hostnew, newpath, newlen, flags);
+}
+
+/* symlink(88)/symlinkat(266)：target 是原样保存的链接内容（不解析），
+ * linkpath 才按 dirfd/cwd 解析。 */
+static i64 lx_symlinkat_call(i64 target_value, i64 dirfd_value,
+                             i64 path_value) {
+    i32 dirfd = 0;
+    u32 target = 0u;
+    u32 path = 0u;
+    u32 targetlen = 0u;
+    u32 pathlen = 0u;
+    i64 hostdir = 0;
+
+    if (lx_i32_arg(dirfd_value, &dirfd) == 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    if (lx_path_arg(target_value, &target, &targetlen) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (lx_path_arg(path_value, &path, &pathlen) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (targetlen == 0u || pathlen == 0u) {
+        return (i64)(-WASM_ENOENT);
+    }
+    hostdir = lx_dirfd_host(dirfd, path);
+    if (hostdir != (i64)WASM_AT_FDCWD && hostdir < 0) {
+        return hostdir;
+    }
+    return (i64)c6_wasm_fs_symlinkat(target, targetlen, (i32)hostdir,
+                                      path, pathlen);
+}
+
+/* chmod(90)/fchmodat(268)：x64 mode_t 只保留 07777。 */
+static i64 lx_chmod_call(i64 dirfd_value, i64 path_value, i64 mode_value) {
+    i32 dirfd = 0;
+    u32 path = 0u;
+    u32 len = 0u;
+    i64 hostdir = 0;
+
+    if (lx_i32_arg(dirfd_value, &dirfd) == 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    if (lx_path_arg(path_value, &path, &len) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (len == 0u) {
+        return (i64)(-WASM_ENOENT);
+    }
+    hostdir = lx_dirfd_host(dirfd, path);
+    if (hostdir != (i64)WASM_AT_FDCWD && hostdir < 0) {
+        return hostdir;
+    }
+    return (i64)c6_wasm_fs_chmod((i32)hostdir, path, len,
+                                  (u32)mode_value & 0x0fffu);
+}
+
+/* fchmod(91)：fd 必须是本内核的文件对象（目录对象也可 fchmod）。 */
+static i64 lx_fchmod_call(i64 fd_value, i64 mode_value) {
+    i32 fd = 0;
+    i32 hostfd = 0;
+
+    if (lx_i32_arg(fd_value, &fd) == 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    hostfd = wasm_file_hostfd(fd);
+    if (hostfd < 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    return (i64)c6_wasm_fs_fchmod(hostfd, (u32)mode_value & 0x0fffu);
+}
+
+/* chdir(80)：路径按 cwd 或者 dirfd 解析（没有 dirfd 参数，固定 AT_FDCWD）。 */
+static i64 lx_chdir_call(i64 path_value) {
+    u32 path = 0u;
+    u32 len = 0u;
+
+    if (lx_path_arg(path_value, &path, &len) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (len == 0u) {
+        return (i64)(-WASM_ENOENT);
+    }
+    return (i64)c6_wasm_fs_chdir((i32)WASM_AT_FDCWD, path, len);
+}
+
+/* fchdir(81)：fd 必须是已打开目录对象。 */
+static i64 lx_fchdir_call(i64 fd_value) {
+    i32 fd = 0;
+    i32 hostfd = 0;
+
+    if (lx_i32_arg(fd_value, &fd) == 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    hostfd = wasm_file_hostfd(fd);
+    if (hostfd < 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    return (i64)c6_wasm_fs_fchdir(hostfd);
+}
+
+/* umask(95)：返回旧掩码，宿主 VFS 的 mkdir/open(O_CREAT) 真正应用新掩码。 */
+static i64 lx_umask_call(i64 mask_value) {
+    return (i64)c6_wasm_fs_umask((u32)mask_value & 0x01ffu);
+}
+
+/* statfs(137)：120 字节 x64 struct statfs；路径按 cwd 解析。 */
+static i64 lx_statfs_call(i64 path_value, i64 buf_value) {
+    u32 path = 0u;
+    u32 len = 0u;
+
+    if (buf_value == 0ll || lx_ptr_ok(buf_value, LX64_STATFS_SIZE) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (lx_path_arg(path_value, &path, &len) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (len == 0u) {
+        return (i64)(-WASM_ENOENT);
+    }
+    return (i64)c6_wasm_fs_statfs(path, len, (u32)buf_value);
+}
+
+/* fstatfs(138)：fd -> 宿主文件对象；结构同 statfs。 */
+static i64 lx_fstatfs_call(i64 fd_value, i64 buf_value) {
+    i32 fd = 0;
+    i32 hostfd = 0;
+
+    if (lx_i32_arg(fd_value, &fd) == 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    if (buf_value == 0ll || lx_ptr_ok(buf_value, LX64_STATFS_SIZE) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    hostfd = wasm_file_hostfd(fd);
+    if (hostfd < 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    return (i64)c6_wasm_fs_fstatfs(hostfd, (u32)buf_value);
+}
+/* statx(332)：x64 256 字节 struct statx。flags 只接受 Linux 定义的位；
+ * 空路径只有配合 AT_EMPTY_PATH 才用 fd（glibc 的 fstat 快路径）。 */
+static i64 lx_statx_call(i64 dirfd_value, i64 path_value, i64 flags_value,
+                          i64 mask_value, i64 buf_value) {
+    i32 dirfd = 0;
+    i32 flags = 0;
+    u32 path = 0u;
+    u32 len = 0u;
+    i64 hostdir = 0;
+
+    if (lx_i32_arg(dirfd_value, &dirfd) == 0) {
+        return (i64)(-WASM_EBADF);
+    }
+    if (flags_value < 0ll || flags_value > 0xffffffffll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    flags = (i32)flags_value;
+    if ((flags & ~(i32)(WASM_AT_SYMLINK_NOFOLLOW | WASM_AT_NO_AUTOMOUNT |
+                         WASM_AT_EMPTY_PATH | WASM_AT_STATX_SYNC_TYPE)) != 0) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (mask_value < 0ll || mask_value > 0xffffffffll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (buf_value == 0ll || lx_ptr_ok(buf_value, LX64_STATX_SIZE) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (lx_path_arg(path_value, &path, &len) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    if (len == 0u) {
+        if ((flags & (i32)WASM_AT_EMPTY_PATH) == 0) {
+            return (i64)(-WASM_ENOENT);
+        }
+        hostdir = (i64)wasm_file_hostfd(dirfd);
+        if (hostdir < 0) {
+            return (i64)(-WASM_EBADF);
+        }
+    } else {
+        hostdir = lx_dirfd_host(dirfd, path);
+        if (hostdir != (i64)WASM_AT_FDCWD && hostdir < 0) {
+            return hostdir;
+        }
+    }
+    return (i64)c6_wasm_fs_statx((i32)hostdir, path, len, flags,
+                                  (u32)mask_value, (u32)buf_value);
+}
+
 /* setsockopt(54)：只收 c6os wasm 宿主真正能落到 Node socket 上的选项：
  *   - SOL_SOCKET/SO_KEEPALIVE(1/9)        int，setKeepAlive()
  *   - IPPROTO_TCP/TCP_NODELAY(6/1)        int，setNoDelay()
@@ -1188,6 +1519,9 @@ static int lx_forward_nr(u32 nr) {
     if (nr == 1u) {                     /* write */
         return 1;
     }
+    if (nr == 17u) {                    /* pread64 */
+        return 1;
+    }
     if (nr == 3u) {                     /* close */
         return 1;
     }
@@ -1273,6 +1607,14 @@ i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
 
     if (lx_reject_nr(sysnr) != 0) {
         return (i64)(-WASM_ENOSYS);
+    }
+
+    /* pipe(22)/pipe2(293)：内核内存管道，不经过任何宿主导入。 */
+    if (sysnr == 22u) {
+        return (i64)wasm_pipe2((u32)a0, 0u);
+    }
+    if (sysnr == 293u) {
+        return (i64)wasm_pipe2((u32)a0, (u32)a1);
     }
 
     /* 规范 socket 客户端子集：显式映射到 legacy 号表（44 sendto -> 46，
@@ -1393,6 +1735,57 @@ i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         }
         return (i64)c6_wasm_fs_readlinkat(dirfd, path, (u32)n, buf,
                                           (u32)bufsiz);
+    }
+
+    /* ---- X4d follow-up：路径变更 / cwd / statfs / statx ------------- */
+    if (sysnr == 87u) {                 /* unlink */
+        return lx_unlinkat_call((i64)WASM_AT_FDCWD, a0, 0ll);
+    }
+    if (sysnr == 263u) {                /* unlinkat */
+        return lx_unlinkat_call(a0, a1, a2);
+    }
+    if (sysnr == 82u) {                 /* rename */
+        return lx_renameat_call((i64)WASM_AT_FDCWD, a0,
+                                 (i64)WASM_AT_FDCWD, a1, 0ll);
+    }
+    if (sysnr == 264u) {                /* renameat */
+        return lx_renameat_call(a0, a1, a2, a3, 0ll);
+    }
+    if (sysnr == 316u) {                /* renameat2 */
+        return lx_renameat_call(a0, a1, a2, a3, a4);
+    }
+    if (sysnr == 88u) {                 /* symlink(target, linkpath) */
+        return lx_symlinkat_call(a0, (i64)WASM_AT_FDCWD, a1);
+    }
+    if (sysnr == 266u) {                /* symlinkat(target, dirfd, path) */
+        return lx_symlinkat_call(a0, a1, a2);
+    }
+    if (sysnr == 90u) {                 /* chmod */
+        return lx_chmod_call((i64)WASM_AT_FDCWD, a0, a1);
+    }
+    if (sysnr == 91u) {                 /* fchmod */
+        return lx_fchmod_call(a0, a1);
+    }
+    if (sysnr == 268u) {                /* fchmodat */
+        return lx_chmod_call(a0, a1, a2);
+    }
+    if (sysnr == 80u) {                 /* chdir */
+        return lx_chdir_call(a0);
+    }
+    if (sysnr == 81u) {                 /* fchdir */
+        return lx_fchdir_call(a0);
+    }
+    if (sysnr == 95u) {                 /* umask */
+        return lx_umask_call(a0);
+    }
+    if (sysnr == 137u) {                /* statfs */
+        return lx_statfs_call(a0, a1);
+    }
+    if (sysnr == 138u) {                /* fstatfs */
+        return lx_fstatfs_call(a0, a1);
+    }
+    if (sysnr == 332u) {                /* statx */
+        return lx_statx_call(a0, a1, a2, a3, a4);
     }
 
     /* ---- M3 启动/进程状态与路径型文件元数据 -------------------------- */

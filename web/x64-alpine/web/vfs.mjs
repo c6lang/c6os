@@ -9,8 +9,13 @@
  *
  * The class implements the *host-side* half of the c6os fs channel
  * (c6_wasm_fs_open/read/write/close/fstat/lseek/getcwd/stat/access/mkdir/
- * getdents64/readlinkat).  It takes kernel-linear-memory offsets, exactly the
- * ABI documented in include/c6os-linux-abi/c6os_linux_abi.h.
+ * getdents64/readlinkat plus the X4d follow-up unlink/rename/symlink/chmod/
+ * chdir/umask/pread64/statfs/statx).  It takes kernel-linear-memory offsets,
+ * exactly the ABI documented in include/c6os-linux-abi/c6os_linux_abi.h.
+ *
+ * The VFS keeps a per-instance cwd and umask: relative paths resolve against
+ * the cwd (or an open directory fd), and mkdir/open(O_CREAT) get their mode
+ * masked by umask, exactly like Linux.
  */
 
 const S_IFMT = 0o170000;
@@ -26,11 +31,16 @@ const O_TRUNC = 0x200;
 const O_APPEND = 0x400;
 const O_DIRECTORY = 0x10000;
 const AT_FDCWD = -100;
+const AT_SYMLINK_NOFOLLOW = 0x100;
+const AT_REMOVEDIR = 0x200;
+const AT_EMPTY_PATH = 0x1000;
+const RENAME_NOREPLACE = 1;
 
 const E = {
 	EPERM: -1, ENOENT: -2, EBADF: -9, EACCES: -13, EFAULT: -14, EEXIST: -17,
 	ENOTDIR: -20, EISDIR: -21, EINVAL: -22, EMFILE: -24, ENOSPC: -28,
-	EROFS: -30, ERANGE: -34, ENAMETOOLONG: -36, ENOSYS: -38, ELOOP: -40,
+	EROFS: -30, ERANGE: -34, ENAMETOOLONG: -36, ENOSYS: -38, ENOTEMPTY: -39,
+	ELOOP: -40,
 };
 
 function norm(p) {
@@ -48,11 +58,19 @@ function dirname(p) {
 	return i <= 0 ? '/' : p.slice(0, i);
 }
 
+function fileSize(ent) {
+	if (!ent) return 0;
+	if (ent.kind === 'dir') return 4096;
+	if (ent.kind === 'symlink') return new TextEncoder().encode(ent.target || '').length;
+	return ent.data ? ent.data.length : 0;
+}
+
 /** Write an x86-64 `struct stat` (144 bytes) at kernel offset `ptr`. */
 export function writeStat(mem, ptr, ent) {
 	const dv = new DataView(mem.buffer, ptr, 144);
 	const isDir = ent.kind === 'dir';
 	const isLink = ent.kind === 'symlink';
+	const size = fileSize(ent);
 	dv.setBigUint64(0, 1n, true);                       // st_dev
 	dv.setBigUint64(8, BigInt(ent.ino || 0), true);     // st_ino
 	dv.setBigUint64(16, isDir ? 2n : 1n, true);         // st_nlink
@@ -61,9 +79,9 @@ export function writeStat(mem, ptr, ent) {
 	dv.setUint32(32, 0, true);                          // st_gid (root)
 	dv.setUint32(36, 0, true);                          // __pad0
 	dv.setBigUint64(40, 0n, true);                      // st_rdev
-	dv.setBigInt64(48, BigInt(isDir ? 4096 : (ent.data ? ent.data.length : 0)), true); // st_size
+	dv.setBigInt64(48, BigInt(size), true);             // st_size
 	dv.setBigInt64(56, 4096n, true);                    // st_blksize
-	dv.setBigInt64(64, BigInt(isDir ? 8 : Math.ceil((ent.data ? ent.data.length : 0) / 512)), true); // st_blocks
+	dv.setBigInt64(64, BigInt(isDir ? 8 : Math.ceil(size / 512)), true); // st_blocks
 	const sec = BigInt(Math.floor((ent.mtimeMs || 1700000000000) / 1000));
 	const nsec = BigInt(Math.floor(((ent.mtimeMs || 1700000000000) % 1000) * 1e6));
 	for (const off of [72, 88, 104]) {
@@ -71,6 +89,69 @@ export function writeStat(mem, ptr, ent) {
 		dv.setBigInt64(off + 8, nsec, true);
 	}
 	for (const off of [120, 128, 136]) dv.setBigInt64(off, 0n, true);
+}
+
+/**
+ * Write an x86-64 `struct statfs` (120 bytes) at kernel offset `ptr`.
+ * The VFS is a tmpfs-like table: f_bsize/f_frsize are real 4096, the block
+ * counts are derived from the table contents and never zero.
+ */
+export function writeStatfs(mem, ptr, info) {
+	const dv = new DataView(mem.buffer, ptr, 120);
+	dv.setBigInt64(0, 0x01021994n, true);               // f_type = TMPFS_MAGIC
+	dv.setBigInt64(8, 4096n, true);                     // f_bsize
+	dv.setBigInt64(16, BigInt(info.blocks), true);      // f_blocks
+	dv.setBigInt64(24, BigInt(info.free), true);        // f_bfree
+	dv.setBigInt64(32, BigInt(info.free), true);        // f_bavail
+	dv.setBigInt64(40, BigInt(info.files), true);       // f_files
+	dv.setBigInt64(48, BigInt(info.ffree), true);       // f_ffree
+	dv.setUint32(56, 0x63, true);                       // f_fsid.val[0]
+	dv.setUint32(60, 0x6f73, true);                     // f_fsid.val[1]
+	dv.setBigInt64(64, 255n, true);                     // f_namelen
+	dv.setBigInt64(72, 4096n, true);                    // f_frsize
+	dv.setBigInt64(80, 0n, true);                       // f_flags
+	for (let i = 0; i < 4; i += 1) dv.setBigInt64(88 + i * 8, 0n, true); // f_spare
+}
+
+/** Write an x86-64 `struct statx` (256 bytes) at kernel offset `ptr`. */
+export function writeStatx(mem, ptr, ent) {
+	const dv = new DataView(mem.buffer, ptr, 256);
+	new Uint8Array(mem.buffer, ptr, 256).fill(0);
+	const isDir = ent.kind === 'dir';
+	const isLink = ent.kind === 'symlink';
+	const size = fileSize(ent);
+	const mode = isDir ? S_IFDIR | (ent.mode & 0o7777)
+		: isLink ? S_IFLNK | 0o777
+		: S_IFREG | (ent.mode & 0o7777);
+	dv.setUint32(0, 0x7ff, true);                       // stx_mask = STATX_BASIC_STATS
+	dv.setUint32(4, 4096, true);                        // stx_blksize
+	dv.setBigUint64(8, 0n, true);                       // stx_attributes
+	dv.setUint32(16, isDir ? 2 : 1, true);              // stx_nlink
+	dv.setUint32(20, 0, true);                          // stx_uid (root)
+	dv.setUint32(24, 0, true);                          // stx_gid (root)
+	dv.setUint16(28, mode & 0xffff, true);              // stx_mode
+	dv.setUint16(30, 0, true);                          // __spare0
+	dv.setBigUint64(32, BigInt(ent.ino || 0), true);    // stx_ino
+	dv.setBigInt64(40, BigInt(size), true);             // stx_size
+	dv.setBigInt64(48, BigInt(isDir ? 8 : Math.ceil(size / 512)), true); // stx_blocks
+	dv.setBigUint64(56, 0n, true);                      // stx_attributes_mask
+	const ms = ent.mtimeMs || 1700000000000;
+	const sec = BigInt(Math.floor(ms / 1000));
+	const nsec = Math.floor((ms % 1000) * 1e6);
+	/* stx_atime @64, stx_btime @80, stx_ctime @96, stx_mtime @112:
+	 * each is { s64 tv_sec; u32 tv_nsec; s32 __reserved }. */
+	for (const off of [64, 80, 96, 112]) {
+		dv.setBigInt64(off, sec, true);
+		dv.setUint32(off + 8, nsec, true);
+		dv.setInt32(off + 12, 0, true);
+	}
+	dv.setUint32(128, 0, true);                         // stx_rdev_major
+	dv.setUint32(132, 0, true);                         // stx_rdev_minor
+	dv.setUint32(136, 0, true);                         // stx_dev_major
+	dv.setUint32(140, 1, true);                         // stx_dev_minor
+	dv.setBigUint64(144, 1n, true);                     // stx_mnt_id
+	dv.setUint32(152, 0, true);                         // stx_dio_mem_align
+	dv.setUint32(156, 0, true);                         // stx_dio_offset_align
 }
 
 export class ImageFs {
@@ -87,6 +168,8 @@ export class ImageFs {
 		this.fds = new Map();
 		this.tmpfiles = new Map(); // path -> Uint8Array (tmpfs regular files)
 		this.tmpdirs = new Set();  // extra tmpfs directories
+		this.cwd = '/';
+		this.umaskValue = 0o022;
 		let ino = 1;
 		for (const e of manifest.entries) {
 			const node = {
@@ -118,7 +201,24 @@ export class ImageFs {
 		return false;
 	}
 
-	lookup(p, depth = 0) {
+	/* Resolve a guest path against dirfd (an open directory) or the VFS cwd.
+	 * Returns { path } or { err }.  An absolute path ignores dirfd exactly
+	 * like Linux; "" is ENOENT (never silently the root). */
+	resolvePath(p, dirfd = AT_FDCWD) {
+		const raw = String(p);
+		if (raw === '') return { err: E.ENOENT };
+		if (raw.startsWith('/')) return { path: norm(raw) };
+		let base = this.cwd;
+		if (dirfd !== undefined && dirfd !== null && dirfd !== AT_FDCWD && dirfd !== -100) {
+			const d = this.fds.get(dirfd);
+			if (!d) return { err: E.EBADF };
+			if (d.kind !== 'dir') return { err: E.ENOTDIR };
+			base = d.path;
+		}
+		return { path: norm(base + '/' + raw) };
+	}
+
+	lookup(p, depth = 0, follow = true) {
 		if (depth > 40) return { err: E.ELOOP };
 		p = norm(p);
 		if (p === '/') return { node: this.nodes.get('/') };
@@ -135,9 +235,14 @@ export class ImageFs {
 				return { err: E.ENOENT };
 			}
 			if (node.kind === 'symlink') {
-				const target = node.target.startsWith('/') ? node.target : norm(dirname(next) + '/' + node.target);
+				/* The final component is only followed when `follow` is set;
+				 * lstat/unlink/readlink operate on the link itself. */
+				if (!follow && i === parts.length - 1) return { node };
+				const target = node.target.startsWith('/')
+					? node.target
+					: norm(dirname(next) + '/' + node.target);
 				const rest = parts.slice(i + 1).join('/');
-				return this.lookup(target + (rest ? '/' + rest : ''), depth + 1);
+				return this.lookup(target + (rest ? '/' + rest : ''), depth + 1, follow);
 			}
 			if (i < parts.length - 1 && node.kind !== 'dir') return { err: E.ENOTDIR };
 			cur = next;
@@ -150,6 +255,41 @@ export class ImageFs {
 		const r = this.lookup(p);
 		if (r.err) return r;
 		return { node: r.node };
+	}
+
+	/* Every mutation invalidates open directory iterators: the next
+	 * getdents64 must see the new table, not the stale snapshot. */
+	invalidateDirents() {
+		for (const e of this.fds.values()) {
+			if (e.kind === 'dir') {
+				delete e.dirents;
+				delete e.direntPos;
+			}
+		}
+	}
+
+	ensureParent(full) {
+		const parent = dirname(full);
+		const r = this.lookup(parent);
+		if (r.err) return r.err;
+		if (r.node.kind !== 'dir') return E.ENOTDIR;
+		return 0;
+	}
+
+	dirNotEmpty(path) {
+		for (const p of this.nodes.keys()) {
+			if (p !== path && dirname(p) === path) return true;
+		}
+		for (const p of this.tmpdirs) {
+			if (p !== path && dirname(p) === path) return true;
+		}
+		return false;
+	}
+
+	removeNode(path) {
+		this.nodes.delete(path);
+		this.tmpfiles.delete(path);
+		this.tmpdirs.delete(path);
 	}
 
 	readCString(mem, ptr, max = 4096) {
@@ -177,36 +317,37 @@ export class ImageFs {
 	open(mem, dirfd, pathPtr, pathLen, flags, mode) {
 		const p = this.readCString(mem, pathPtr);
 		if (p === null) return E.EFAULT;
-		let full = norm(p);
-		if (dirfd !== AT_FDCWD && dirfd !== undefined && dirfd !== -100 && !p.startsWith('/')) {
-			const dir = this.fds.get(dirfd);
-			if (!dir || dir.kind !== 'dir') return E.EBADF;
-			full = norm(dir.path + '/' + p);
-		}
+		const resolved = this.resolvePath(p, dirfd);
+		if (resolved.err) return resolved.err;
+		const full = resolved.path;
 		const acc = flags & O_ACCMODE;
 		const wantDir = (flags & O_DIRECTORY) !== 0;
 		let r = this.lookup(full);
 		if (r.err === E.ENOENT) {
 			if (!(flags & O_CREAT)) return E.ENOENT;
-			if (!this.isWritablePath(full)) return E.ROFS;
-			if (r.err === E.ENOENT) {
-				this.tmpfiles.set(full, new Uint8Array(0));
-				this.nodes.set(full, {
-					path: full, kind: 'file', mode: (mode || 0o666) & 0o7777,
-					ino: this.nextIno++, mtimeMs: Date.now(), data: null,
-				});
-				r = this.lookup(full);
-			}
+			if (!this.isWritablePath(full)) return E.EROFS;
+			const parentErr = this.ensureParent(full);
+			if (parentErr) return parentErr;
+			const perm = (mode === undefined ? 0o666 : Number(mode) & 0o7777) & ~this.umaskValue;
+			this.tmpfiles.set(full, new Uint8Array(0));
+			this.nodes.set(full, {
+				path: full, kind: 'file', mode: perm,
+				ino: this.nextIno++, mtimeMs: Date.now(), data: null,
+			});
+			this.invalidateDirents();
+			r = this.lookup(full);
+		} else if ((flags & O_CREAT) && (flags & O_EXCL) && !r.err) {
+			return E.EEXIST;
 		}
 		if (r.err) return r.err;
 		const node = r.node;
 		if (wantDir && node.kind !== 'dir') return E.ENOTDIR;
 		if (acc !== 0 && node.kind === 'dir') return EISDIR;
-		if (acc !== 0 && !this.isWritablePath(full)) return E.ROFS;
+		if (acc !== 0 && !this.isWritablePath(full)) return E.EROFS;
 		if ((flags & O_TRUNC) && node.kind === 'file') {
-			if (!this.isWritablePath(full)) return E.ROFS;
+			if (!this.isWritablePath(full)) return E.EROFS;
 			if (this.tmpfiles.has(full)) this.tmpfiles.set(full, new Uint8Array(0));
-			this.nodes.get(full).data = new Uint8Array(0);
+			node.data = new Uint8Array(0);
 		}
 		if (node.kind === 'dir') {
 			return this.allocFd({ kind: 'dir', path: full, pos: 0, node });
@@ -231,6 +372,20 @@ export class ImageFs {
 		return n;
 	}
 
+	/* pread64: read at an explicit offset without touching e.pos. */
+	pread64(mem, fd, bufPtr, len, offset) {
+		const e = this.fds.get(fd);
+		if (!e) return E.EBADF;
+		if (e.kind !== 'file') return E.EISDIR;
+		const off = Number(offset);
+		if (!Number.isFinite(off) || off < 0) return E.EINVAL;
+		if (len === 0) return 0;
+		const start = Math.min(off, e.data.length);
+		const n = Math.max(0, Math.min(len, e.data.length - start));
+		if (n > 0) new Uint8Array(mem.buffer).set(e.data.subarray(start, start + n), bufPtr >>> 0);
+		return n;
+	}
+
 	write(mem, fd, bufPtr, len) {
 		const e = this.fds.get(fd);
 		if (!e) return E.EBADF;
@@ -243,6 +398,8 @@ export class ImageFs {
 			out.set(cur); out.set(src, cur.length);
 			this.tmpfiles.set(e.path, out);
 			e.data = out; e.pos = out.length;
+			const node = this.nodes.get(e.path);
+			if (node) node.data = out;
 			return len;
 		}
 		const cur = this.tmpfiles.get(e.path) || e.data || new Uint8Array(0);
@@ -256,7 +413,8 @@ export class ImageFs {
 		this.tmpfiles.set(e.path, out);
 		e.data = out;
 		e.pos = end;
-		this.nodes.get(e.path).data = out;
+		const node = this.nodes.get(e.path);
+		if (node) node.data = out;
 		return len;
 	}
 
@@ -294,21 +452,13 @@ export class ImageFs {
 	stat(mem, dirfd, pathPtr, stPtr, flags) {
 		const p = this.readCString(mem, pathPtr);
 		if (p === null) return E.EFAULT;
-		let full = norm(p);
-		if (dirfd !== AT_FDCWD && dirfd !== -100 && !p.startsWith('/')) {
-			const d = this.fds.get(dirfd);
-			if (!d) return E.EBADF;
-			full = norm(d.path + '/' + p);
-		}
-		let r = this.lookup(full);
-		if (r.err === E.ENOENT && (flags & 0x100) === 0) {
-			// AT_SYMLINK_NOFOLLOW: report the link itself
-		}
+		const resolved = this.resolvePath(p, dirfd);
+		if (resolved.err) return resolved.err;
+		const full = resolved.path;
+		const follow = (flags & AT_SYMLINK_NOFOLLOW) === 0;
+		const r = this.lookup(full, 0, follow);
 		if (r.err) return r.err;
 		let node = r.node;
-		if ((flags & 0x100) && node.kind !== 'symlink') {
-			// lstat of a normal entry is the same node
-		}
 		if (this.tmpfiles.has(full)) node = { ...node, data: this.tmpfiles.get(full) };
 		writeStat(new Uint8Array(mem.buffer), stPtr >>> 0, node);
 		return 0;
@@ -317,25 +467,35 @@ export class ImageFs {
 	access(mem, pathPtr) {
 		const p = this.readCString(mem, pathPtr);
 		if (p === null) return E.EFAULT;
-		const r = this.lookup(p);
+		const resolved = this.resolvePath(p, AT_FDCWD);
+		if (resolved.err) return resolved.err;
+		const r = this.lookup(resolved.path);
 		return r.err || 0;
 	}
 
 	mkdir(mem, dirfd, pathPtr, pathLen, mode) {
 		const p = this.readCString(mem, pathPtr);
 		if (p === null) return E.EFAULT;
-		const full = norm(p);
-		if (this.lookup(full).node) return E.EEXIST;
-		if (!this.isWritablePath(full)) return E.ROFS;
+		const resolved = this.resolvePath(p, dirfd);
+		if (resolved.err) return resolved.err;
+		const full = resolved.path;
+		if (!this.lookup(full, 0, false).err) return E.EEXIST;
+		if (!this.isWritablePath(full)) return E.EROFS;
+		const parentErr = this.ensureParent(full);
+		if (parentErr) return parentErr;
+		const perm = ((mode === undefined ? 0o755 : Number(mode)) & 0o7777) & ~this.umaskValue;
 		this.tmpdirs.add(full);
-		this.nodes.set(full, { path: full, kind: 'dir', mode: (mode || 0o755) & 0o7777, ino: this.nextIno++, mtimeMs: Date.now() });
+		this.nodes.set(full, { path: full, kind: 'dir', mode: perm, ino: this.nextIno++, mtimeMs: Date.now() });
+		this.invalidateDirents();
 		return 0;
 	}
 
 	readlinkat(mem, dirfd, pathPtr, pathLen, bufPtr, bufsiz) {
 		const p = this.readCString(mem, pathPtr);
 		if (p === null) return E.EFAULT;
-		const r = this.lookup(p);
+		const resolved = this.resolvePath(p, dirfd);
+		if (resolved.err) return resolved.err;
+		const r = this.lookup(resolved.path, 0, false);
 		if (r.err) return r.err;
 		if (r.node.kind !== 'symlink') return E.EINVAL;
 		const target = new TextEncoder().encode(r.node.target);
@@ -397,9 +557,209 @@ export class ImageFs {
 	}
 
 	getcwd(mem, bufPtr, len) {
-		const cwd = new TextEncoder().encode('/\0');
-		if (len < cwd.length) return E.ERANGE;
-		new Uint8Array(mem.buffer).set(cwd, bufPtr >>> 0);
-		return 1;
+		const bytes = new TextEncoder().encode(this.cwd + '\0');
+		if (len < bytes.length) return E.ERANGE;
+		new Uint8Array(mem.buffer).set(bytes, bufPtr >>> 0);
+		return bytes.length - 1;
+	}
+
+	/* ---- X4d follow-up: path mutations / cwd / statfs / statx ----------- */
+	unlink(mem, dirfd, pathPtr, pathLen, flags) {
+		const p = this.readCString(mem, pathPtr);
+		if (p === null) return E.EFAULT;
+		const resolved = this.resolvePath(p, dirfd);
+		if (resolved.err) return resolved.err;
+		const full = resolved.path;
+		if (full === '/') return E.EPERM;
+		const r = this.lookup(full, 0, false);
+		if (r.err) return r.err;
+		const isDir = r.node.kind === 'dir';
+		if (isDir) {
+			if ((flags & AT_REMOVEDIR) === 0) return E.EISDIR;
+			if (this.dirNotEmpty(full)) return E.ENOTEMPTY;
+		} else if ((flags & AT_REMOVEDIR) !== 0) {
+			return E.ENOTDIR;
+		}
+		if (!this.isWritablePath(full)) return E.EROFS;
+		this.removeNode(full);
+		this.invalidateDirents();
+		return 0;
+	}
+
+	rename(mem, olddirfd, oldPathPtr, oldPathLen, newdirfd, newPathPtr, newPathLen, flags) {
+		const oldRaw = this.readCString(mem, oldPathPtr);
+		const newRaw = this.readCString(mem, newPathPtr);
+		if (oldRaw === null || newRaw === null) return E.EFAULT;
+		const o = this.resolvePath(oldRaw, olddirfd);
+		const n = this.resolvePath(newRaw, newdirfd);
+		if (o.err) return o.err;
+		if (n.err) return n.err;
+		const oldEnt = this.lookup(o.path, 0, false);
+		if (oldEnt.err) return oldEnt.err;
+		if (o.path === n.path) return 0;
+		if (oldEnt.node.kind === 'dir' && n.path.startsWith(o.path + '/')) return E.EINVAL;
+		if (!this.isWritablePath(o.path) || !this.isWritablePath(n.path)) return E.EROFS;
+		const parentErr = this.ensureParent(n.path);
+		if (parentErr) return parentErr;
+		const newEnt = this.lookup(n.path, 0, false);
+		if (!newEnt.err) {
+			if ((flags & RENAME_NOREPLACE) !== 0) return E.EEXIST;
+			if (oldEnt.node.kind === 'dir' && newEnt.node.kind !== 'dir') return E.ENOTDIR;
+			if (oldEnt.node.kind !== 'dir' && newEnt.node.kind === 'dir') return E.EISDIR;
+			if (newEnt.node.kind === 'dir' && this.dirNotEmpty(n.path)) return E.ENOTEMPTY;
+			this.removeNode(n.path);
+		} else if (newEnt.err !== E.ENOENT) {
+			return newEnt.err;
+		}
+		const node = oldEnt.node;
+		this.nodes.delete(o.path);
+		node.path = n.path;
+		this.nodes.set(n.path, node);
+		const data = this.tmpfiles.get(o.path);
+		this.tmpfiles.delete(o.path);
+		if (data) this.tmpfiles.set(n.path, data);
+		if (node.kind === 'dir') {
+			const prefix = o.path + '/';
+			for (const [p, child] of [...this.nodes]) {
+				if (!p.startsWith(prefix)) continue;
+				this.nodes.delete(p);
+				child.path = n.path + p.slice(o.path.length);
+				this.nodes.set(child.path, child);
+				const childData = this.tmpfiles.get(p);
+				if (childData) {
+					this.tmpfiles.delete(p);
+					this.tmpfiles.set(child.path, childData);
+				}
+			}
+			if (this.tmpdirs.has(o.path)) {
+				this.tmpdirs.delete(o.path);
+				this.tmpdirs.add(n.path);
+			}
+		}
+		this.invalidateDirents();
+		return 0;
+	}
+
+	symlink(mem, targetPtr, targetLen, dirfd, pathPtr, pathLen) {
+		const target = this.readCString(mem, targetPtr);
+		const linkRaw = this.readCString(mem, pathPtr);
+		if (target === null || linkRaw === null) return E.EFAULT;
+		if (target === '') return E.ENOENT;
+		const resolved = this.resolvePath(linkRaw, dirfd);
+		if (resolved.err) return resolved.err;
+		const full = resolved.path;
+		if (!this.lookup(full, 0, false).err) return E.EEXIST;
+		if (!this.isWritablePath(full)) return E.EROFS;
+		const parentErr = this.ensureParent(full);
+		if (parentErr) return parentErr;
+		this.nodes.set(full, {
+			path: full, kind: 'symlink', target, mode: 0o777,
+			ino: this.nextIno++, mtimeMs: Date.now(), data: null,
+		});
+		this.invalidateDirents();
+		return 0;
+	}
+
+	chmod(mem, dirfd, pathPtr, pathLen, mode) {
+		const p = this.readCString(mem, pathPtr);
+		if (p === null) return E.EFAULT;
+		const resolved = this.resolvePath(p, dirfd);
+		if (resolved.err) return resolved.err;
+		const full = resolved.path;
+		if (!this.isWritablePath(full)) return E.EROFS;
+		const r = this.lookup(full);
+		if (r.err) return r.err;
+		r.node.mode = Number(mode) & 0o7777;
+		return 0;
+	}
+
+	fchmod(fd, mode) {
+		const e = this.fds.get(fd);
+		if (!e) return E.EBADF;
+		if (!this.isWritablePath(e.path)) return E.EROFS;
+		const node = this.nodes.get(e.path) || e.node;
+		if (!node) return E.EBADF;
+		node.mode = Number(mode) & 0o7777;
+		e.node = node;
+		return 0;
+	}
+
+	chdir(mem, dirfd, pathPtr, pathLen) {
+		const p = this.readCString(mem, pathPtr);
+		if (p === null) return E.EFAULT;
+		const resolved = this.resolvePath(p, dirfd);
+		if (resolved.err) return resolved.err;
+		const r = this.lookup(resolved.path);
+		if (r.err) return r.err;
+		if (r.node.kind !== 'dir') return E.ENOTDIR;
+		this.cwd = resolved.path;
+		return 0;
+	}
+
+	fchdir(fd) {
+		const e = this.fds.get(fd);
+		if (!e) return E.EBADF;
+		if (e.kind !== 'dir') return E.ENOTDIR;
+		this.cwd = e.path;
+		return 0;
+	}
+
+	umask(mask) {
+		const old = this.umaskValue;
+		this.umaskValue = Number(mask) & 0o777;
+		return old;
+	}
+
+	statfsInfo() {
+		let bytes = 0;
+		for (const node of this.nodes.values()) {
+			bytes += node.kind === 'dir' ? 4096 : fileSize(node);
+		}
+		const blocks = Math.max(1024, Math.ceil(bytes / 4096) + 1024);
+		const free = Math.max(512, Math.floor(blocks / 2));
+		return { blocks, free, files: this.nodes.size, ffree: 1024 };
+	}
+
+	statfs(mem, pathPtr, pathLen, stPtr) {
+		const p = this.readCString(mem, pathPtr);
+		if (p === null) return E.EFAULT;
+		const resolved = this.resolvePath(p, AT_FDCWD);
+		if (resolved.err) return resolved.err;
+		const r = this.lookup(resolved.path);
+		if (r.err) return r.err;
+		writeStatfs(new Uint8Array(mem.buffer), stPtr >>> 0, this.statfsInfo());
+		return 0;
+	}
+
+	fstatfs(mem, fd, stPtr) {
+		const e = this.fds.get(fd);
+		if (!e) return E.EBADF;
+		writeStatfs(new Uint8Array(mem.buffer), stPtr >>> 0, this.statfsInfo());
+		return 0;
+	}
+
+	statx(mem, dirfd, pathPtr, pathLen, flags, mask, stPtr) {
+		const p = this.readCString(mem, pathPtr);
+		if (p === null) return E.EFAULT;
+		let node;
+		if (p === '' && (flags & AT_EMPTY_PATH) !== 0) {
+			const e = this.fds.get(dirfd);
+			if (!e) return E.EBADF;
+			node = e.kind === 'dir'
+				? (this.nodes.get(e.path) || { kind: 'dir', mode: 0o755, ino: 1, mtimeMs: Date.now() })
+				: { ...e.node, data: this.tmpfiles.get(e.path) || e.data };
+		} else {
+			const resolved = this.resolvePath(p, dirfd);
+			if (resolved.err) return resolved.err;
+			const follow = (flags & AT_SYMLINK_NOFOLLOW) === 0;
+			const r = this.lookup(resolved.path, 0, follow);
+			if (r.err) return r.err;
+			node = r.node;
+			if (this.tmpfiles.has(resolved.path)) {
+				node = { ...node, data: this.tmpfiles.get(resolved.path) };
+			}
+		}
+		writeStatx(new Uint8Array(mem.buffer), stPtr >>> 0, node);
+		return 0;
 	}
 }

@@ -22,7 +22,20 @@
  IF_SHA3SUM(APPLET_NOEXEC(sha3sum, md5_sha1_sum, BB_DIR_USR_BIN, BB_SUID_DROP, sha3sum))
 --- a/shell/ash.c
 +++ b/shell/ash.c
-@@ -9803,7 +9803,11 @@
+@@ -6852,7 +6852,9 @@
+ static ALWAYS_INLINE NORETURN void
+ evaltreenr(union node *n, int flags)
+ {
+-	evaltree(n, flags);
+-	bb_unreachable(abort());
+-	/* NOTREACHED */
++	evaltree(n, flags);
++	/* X4f: EV_EXIT returns normally from evaltree() on this lift; abort()'s
++	 * privileged hlt is not executable, so end the process with the status. */
++	_exit((int)(unsigned char)exitstatus);
++	/* NOTREACHED */
+ }
+@@ -9803,7 +9805,11 @@
  	}
  	if (flags & EV_EXIT) {
   exexit:
@@ -35,7 +48,7 @@
  	}
  
  	popstackmark(&smark);
-@@ -10613,7 +10617,11 @@
+@@ -10613,7 +10619,11 @@
  			setpwd(dir, 0);
  		dir = physdir;
  	}
@@ -48,7 +61,7 @@
  	return 0;
  }
  
-@@ -10738,6 +10746,22 @@
+@@ -10738,6 +10748,22 @@
  static int FAST_FUNC sleepcmd(int argc, char **argv)  { return sleep_main(argc, argv); }
  #endif
  
@@ -71,7 +84,7 @@
  /* Keep these in proper order since it is searched via bsearch() */
  static const struct builtincmd builtintab[] = {
  	{ BUILTIN_SPEC_REG      "."       +1, dotcmd     },
-@@ -10831,6 +10855,7 @@
+@@ -10831,6 +10857,7 @@
  	{ BUILTIN_REGULAR       "unalias" +1, unaliascmd },
  #endif
  	{ BUILTIN_SPEC_REG      "unset"   +1, unsetcmd   },
@@ -79,7 +92,7 @@
  	{ BUILTIN_REGULAR       "wait"    +1, waitcmd    },
  };
  
-@@ -14295,13 +14320,12 @@
+@@ -14295,13 +14322,12 @@
  	if (argv[1])
  		savestatus = number(argv[1]);
  

@@ -497,6 +497,21 @@ async function main() {
 			fsCall(439, dirfd, pathPtr, mode, flags),
 		c6_wasm_fs_getdents64: (fd, bufPtr, count) =>
 			fsCall(217, fd, bufPtr, count),
+		/* X4d follow-up path mutations: the synthetic guest in this gate never
+		 * issues them, so deterministic -ENOSYS stubs keep the link honest;
+		 * check-linux-syscall.mjs and the real adapter carry the semantics. */
+		c6_wasm_fs_unlinkat: () => -E.ENOSYS,
+		c6_wasm_fs_renameat: () => -E.ENOSYS,
+		c6_wasm_fs_symlinkat: () => -E.ENOSYS,
+		c6_wasm_fs_chmod: () => -E.ENOSYS,
+		c6_wasm_fs_fchmod: () => -E.ENOSYS,
+		c6_wasm_fs_chdir: () => -E.ENOSYS,
+		c6_wasm_fs_fchdir: () => -E.ENOSYS,
+		c6_wasm_fs_umask: () => -E.ENOSYS,
+		c6_wasm_fs_pread64: () => -E.ENOSYS,
+		c6_wasm_fs_statfs: () => -E.ENOSYS,
+		c6_wasm_fs_fstatfs: () => -E.ENOSYS,
+		c6_wasm_fs_statx: () => -E.ENOSYS,
 
 		/* getrandom(318) host channel: REAL entropy from Node's CSPRNG, never
 		 * a deterministic fake.  The canonical kernel validates buf/len/flags
