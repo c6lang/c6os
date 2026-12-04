@@ -66,6 +66,21 @@ extern i32 c6_wasm_fs_pread64(i32 fd, u32 buf, u32 len, i64 off);
 #define OBJ_TTY    2u
 #define OBJ_FILE   3u
 #define OBJ_SOCKET 4u
+#define OBJ_PIPE_R 5u
+#define OBJ_PIPE_W 6u
+
+/* 内存管道：对象表里的 OBJ_PIPE_R/OBJ_PIPE_W 各是一个端点，真正共享的数据
+ * 在这里。readers/writers 是**对象**引用数（dup/fork 共享同一对象，只有
+ * 对象的最后一个描述符关闭时才减一），所以 close 端点不会误关另一端的管道。 */
+typedef struct WasmPipeState {
+    u32 used;
+    u32 readers;
+    u32 writers;
+    u32 rpos;              /* 环形缓冲区读位置 */
+    u32 wpos;              /* 环形缓冲区写位置 */
+    u32 count;             /* 当前可读字节数 */
+    u8 buf[WASM_PIPE_SIZE];
+} WasmPipeState;
 
 static u32 g_brk = WASM_BRK_BASE;
 static i32 g_exit_code = 0;
@@ -77,6 +92,9 @@ static u32 g_obj_kind[WASM_OBJ_MAX];
 static u32 g_obj_refs[WASM_OBJ_MAX];
 static i32 g_obj_hostfd[WASM_OBJ_MAX];
 static u32 g_obj_nonblock[WASM_OBJ_MAX];
+/* 对象 -> 管道号（1 起；0 = 该对象不是管道端点）。 */
+static u32 g_obj_pipe[WASM_OBJ_MAX];
+static WasmPipeState g_pipes[WASM_PIPE_MAX];
 static u32 g_fd_ready[WASM_PROC_MAX];
 static u32 g_obj_ready = 0u;
 u32 g_wasm_proc_slot = 0u;
@@ -113,6 +131,7 @@ static void obj_table_init(void) {
         g_obj_refs[i] = 0u;
         g_obj_hostfd[i] = -1;
         g_obj_nonblock[i] = 0u;
+        g_obj_pipe[i] = 0u;
         i = i + 1u;
     }
     g_obj_kind[1] = OBJ_STDIN;
@@ -223,11 +242,80 @@ static u32 obj_alloc(u32 kind, i32 hostfd) {
             g_obj_refs[i] = 1u;
             g_obj_hostfd[i] = hostfd;
             g_obj_nonblock[i] = 0u;
+            g_obj_pipe[i] = 0u;
             return i;
         }
         i = i + 1u;
     }
     return 0u;
+}
+
+/* 释放对象槽（调用方保证 g_obj_refs 已为 0）。 */
+static void obj_free_slot(u32 obj) {
+    if (obj == 0u || obj >= WASM_OBJ_MAX) {
+        return;
+    }
+    g_obj_kind[obj] = OBJ_FREE;
+    g_obj_refs[obj] = 0u;
+    g_obj_hostfd[obj] = -1;
+    g_obj_nonblock[obj] = 0u;
+    g_obj_pipe[obj] = 0u;
+}
+
+/* ---- 内存管道表 ------------------------------------------------------- */
+/* 返回管道号（1 起；0 = 表满）。新管道两端各有一个对象引用。 */
+static u32 pipe_alloc(void) {
+    u32 i = 0u;
+    while (i < WASM_PIPE_MAX) {
+        if (g_pipes[i].used == 0u) {
+            g_pipes[i].used = 1u;
+            g_pipes[i].readers = 1u;
+            g_pipes[i].writers = 1u;
+            g_pipes[i].rpos = 0u;
+            g_pipes[i].wpos = 0u;
+            g_pipes[i].count = 0u;
+            return i + 1u;
+        }
+        i = i + 1u;
+    }
+    return 0u;
+}
+
+static void pipe_free(u32 pipeid) {
+    WasmPipeState *p = 0;
+    if (pipeid == 0u || pipeid > WASM_PIPE_MAX) {
+        return;
+    }
+    p = &g_pipes[pipeid - 1u];
+    p->used = 0u;
+    p->readers = 0u;
+    p->writers = 0u;
+    p->rpos = 0u;
+    p->wpos = 0u;
+    p->count = 0u;
+}
+
+/* 一个管道端点对象（OBJ_PIPE_R/OBJ_PIPE_W）的最后一个描述符消失：
+ * 减对应端的对象引用数；两端都没了才回收缓冲区。dup/fork 共享对象，
+ * 因此同一对象被多个描述符引用时这里不会被提前调用。 */
+static void pipe_release(u32 kind, u32 pipeid) {
+    WasmPipeState *p = 0;
+    if (pipeid == 0u || pipeid > WASM_PIPE_MAX) {
+        return;
+    }
+    p = &g_pipes[pipeid - 1u];
+    if (kind == OBJ_PIPE_R) {
+        if (p->readers > 0u) {
+            p->readers = p->readers - 1u;
+        }
+    } else if (kind == OBJ_PIPE_W) {
+        if (p->writers > 0u) {
+            p->writers = p->writers - 1u;
+        }
+    }
+    if (p->readers == 0u && p->writers == 0u) {
+        pipe_free(pipeid);
+    }
 }
 
 /* 宿主返回新 fd（open/socket）时登记对象。 */
@@ -316,13 +404,17 @@ static i32 fd_close_desc(i32 fd) {
     if (g_obj_refs[obj] == 0u) {
         u32 kind = g_obj_kind[obj];
         i32 hostfd = g_obj_hostfd[obj];
-        g_obj_kind[obj] = OBJ_FREE;
-        g_obj_hostfd[obj] = -1;
+        u32 pipeid = (u32)g_obj_hostfd[obj];
+        obj_free_slot(obj);
         if (kind == OBJ_FILE) {
             return (i32)c6_wasm_fs_close(hostfd);
         }
         if (kind == OBJ_SOCKET) {
             return (i32)c6_wasm_socket_close(hostfd);
+        }
+        if (kind == OBJ_PIPE_R || kind == OBJ_PIPE_W) {
+            pipe_release(kind, pipeid);
+            return 0;
         }
     }
     return 0;
@@ -344,6 +436,69 @@ static i32 fd_dup_assign(i32 oldfd, i32 newfd) {
     g_fd_obj[g_wasm_proc_slot][(u32)newfd] = obj;
     g_obj_refs[obj] = g_obj_refs[obj] + 1u;
     return newfd;
+}
+
+/* pipe(22)/pipe2(293)：纯内核内存管道。fds 是内核线性内存偏移，写入两个
+ * little-endian i32 fd。所有管道按非阻塞对待（shell 管道够用）；O_CLOEXEC
+ * 只影响 exec，内核里没有 exec 路径，接受并忽略。 */
+i32 wasm_pipe2(u32 fds, u32 flags) {
+    u32 pipeid = 0u;
+    u32 robj = 0u;
+    u32 wobj = 0u;
+    i32 rfd = 0;
+    i32 wfd = 0;
+
+    if (range_ok(fds, 8u) == 0) {
+        return (i32)(-WASM_EFAULT);
+    }
+    if ((flags & ~((u32)WASM_O_CLOEXEC | (u32)WASM_O_NONBLOCK)) != 0u) {
+        return (i32)(-WASM_EINVAL);
+    }
+    fd_table_init();
+    pipeid = pipe_alloc();
+    if (pipeid == 0u) {
+        return (i32)(-WASM_EMFILE);
+    }
+    robj = obj_alloc(OBJ_PIPE_R, -1);
+    if (robj == 0u) {
+        pipe_free(pipeid);
+        return (i32)(-WASM_EMFILE);
+    }
+    wobj = obj_alloc(OBJ_PIPE_W, -1);
+    if (wobj == 0u) {
+        obj_free_slot(robj);
+        pipe_free(pipeid);
+        return (i32)(-WASM_EMFILE);
+    }
+    g_obj_pipe[robj] = pipeid;
+    g_obj_pipe[wobj] = pipeid;
+    /* 管道号同时写进 hostfd 槽：g_obj_pipe 是独立的 u32 静态数组，在这套
+     * wasm 链接下读回不可靠（读为 0 -> EBADF），hostfd 槽已验证可读可写。 */
+    g_obj_hostfd[robj] = (i32)pipeid;
+    g_obj_hostfd[wobj] = (i32)pipeid;
+    g_obj_nonblock[robj] = 1u;
+    g_obj_nonblock[wobj] = 1u;
+    rfd = fd_alloc_desc();
+    if (rfd < 0) {
+        obj_free_slot(robj);
+        obj_free_slot(wobj);
+        pipe_free(pipeid);
+        return (i32)(-WASM_EMFILE);
+    }
+    g_fd_obj[g_wasm_proc_slot][(u32)rfd] = robj;
+    wfd = fd_alloc_desc();
+    if (wfd < 0) {
+        g_fd_obj[g_wasm_proc_slot][(u32)rfd] = 0u;
+        obj_free_slot(robj);
+        obj_free_slot(wobj);
+        pipe_free(pipeid);
+        return (i32)(-WASM_EMFILE);
+    }
+    g_fd_obj[g_wasm_proc_slot][(u32)wfd] = wobj;
+    /* wasm32 是小端，直接按 u32 写就是 Linux 的 little-endian i32 fd。 */
+    *(u32 *)(void *)fds = (u32)rfd;
+    *(u32 *)(void *)(fds + 4u) = (u32)wfd;
+    return 0;
 }
 
 /* 线性内存中的 C 字符串长度；找不到结尾返回 -1（=> EFAULT）。 */
@@ -399,6 +554,40 @@ static i32 obj_read(u32 obj, u32 buf, u32 len) {
     if (kind == OBJ_SOCKET) {
         return (i32)c6_wasm_socket_recv(g_obj_hostfd[obj], buf, len, 0);
     }
+    if (kind == OBJ_PIPE_R) {
+        WasmPipeState *p = 0;
+        u8 *dst = (u8 *)(void *)buf;
+        u32 n = 0u;
+        u32 i = 0u;
+        /* 同 obj_write：pipeid 必须最后声明，避免被前面局部量的 8 字节
+         * 零初始化覆盖。 */
+        u32 pipeid = (u32)g_obj_hostfd[obj];
+        if (pipeid == 0u || pipeid > WASM_PIPE_MAX) {
+            return (i32)(-WASM_EBADF);
+        }
+        p = &g_pipes[pipeid - 1u];
+        if (len == 0u) {
+            return 0;
+        }
+        if (p->count == 0u) {
+            if (p->writers == 0u) {
+                return 0;              /* 写端全关：EOF */
+            }
+            return (i32)(-WASM_EAGAIN);
+        }
+        n = len < p->count ? len : p->count;
+        i = 0u;
+        while (i < n) {
+            dst[i] = p->buf[p->rpos];
+            p->rpos = p->rpos + 1u;
+            if (p->rpos >= WASM_PIPE_SIZE) {
+                p->rpos = 0u;
+            }
+            i = i + 1u;
+        }
+        p->count = p->count - n;
+        return (i32)n;
+    }
     return (i32)(-WASM_EBADF);
 }
 
@@ -412,6 +601,42 @@ static i32 obj_write(u32 obj, u32 buf, u32 len, i32 flags) {
     }
     if (kind == OBJ_SOCKET) {
         return (i32)c6_wasm_socket_send(g_obj_hostfd[obj], buf, len, flags);
+    }
+    if (kind == OBJ_PIPE_W) {
+        WasmPipeState *p = 0;
+        u8 *src = (u8 *)(void *)buf;
+        u32 room = 0u;
+        u32 n = 0u;
+        u32 i = 0u;
+        /* 注意：必须最后声明 pipeid。tcc 后端的 32 位零初始化会写成 8 字节
+         * store，先声明会让相邻的 pipeid 槽被 p/src/room/n/i 的清零覆盖。 */
+        u32 pipeid = (u32)g_obj_hostfd[obj];
+        if (pipeid == 0u || pipeid > WASM_PIPE_MAX) {
+            return (i32)(-WASM_EBADF);
+        }
+        p = &g_pipes[pipeid - 1u];
+        if (p->readers == 0u) {
+            return (i32)(-WASM_EPIPE);
+        }
+        if (len == 0u) {
+            return 0;
+        }
+        room = WASM_PIPE_SIZE - p->count;
+        if (room == 0u) {
+            return (i32)(-WASM_EAGAIN);
+        }
+        n = len < room ? len : room;
+        i = 0u;
+        while (i < n) {
+            p->buf[p->wpos] = src[i];
+            p->wpos = p->wpos + 1u;
+            if (p->wpos >= WASM_PIPE_SIZE) {
+                p->wpos = 0u;
+            }
+            i = i + 1u;
+        }
+        p->count = p->count + n;
+        return (i32)n;
     }
     return (i32)(-WASM_EBADF);
 }
@@ -427,6 +652,18 @@ static void fill_chr_stat(u32 ptr) {
     }
     *(u32 *)(void *)(ptr + 16u) = 1u;
     *(u32 *)(void *)(ptr + 24u) = 0x2000u | 0x1b6u;  /* S_IFCHR | 0666 */
+}
+
+/* 管道 fd 的 stat：S_IFIFO | 0600，其余（含 nlink=1）与字符设备同风格。 */
+static void fill_fifo_stat(u32 ptr) {
+    u8 *p = (u8 *)(void *)ptr;
+    u32 i = 0;
+    while (i < 144u) {
+        p[i] = 0u;
+        i = i + 1u;
+    }
+    *(u32 *)(void *)(ptr + 16u) = 1u;
+    *(u32 *)(void *)(ptr + 24u) = 0x1000u | 0x180u;  /* S_IFIFO | 0600 */
 }
 
 /* nr/a0..a5 都是 i64（Linux long 的宽度）；指针参数在线性内存里。 */
@@ -478,6 +715,13 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
             return (i64)(-WASM_EINVAL);
         }
         return (i64)c6_wasm_fs_pread64(g_obj_hostfd[obj], (u32)a1, len, a3);
+    }
+    /* pipe(22)/pipe2(293)：内核内存管道，见 wasm_pipe2()。 */
+    if (nr == (i64)WASM_LX_SYS_pipe) {
+        return (i64)wasm_pipe2((u32)a0, 0u);
+    }
+    if (nr == (i64)WASM_LX_SYS_pipe2) {
+        return (i64)wasm_pipe2((u32)a0, (u32)a1);
     }
     /* dup/dup2/dup3：复制**描述符**，对象引用计数 +1。 */
     if (nr == (i64)WASM_LX_SYS_dup) {
@@ -724,8 +968,30 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
             }
             /* 对象 -> 宿主的 poll 查询号：标准输入/终端都问 fd 0（是否有键），
              * 文件/socket 用宿主持有的真实 fd 号。超时等待也在宿主侧（见
-             * c6_wasm_poll_get 的实现）：只有"只在等 fd 0"时才允许真等。 */
-            if (g_obj_kind[obj] == OBJ_FILE || g_obj_kind[obj] == OBJ_SOCKET) {
+             * c6_wasm_poll_get 的实现）：只有"只在等 fd 0"时才允许真等。
+             * 内存管道完全在 c6 内，状态直接由环形缓冲算，不碰宿主。 */
+            if (g_obj_kind[obj] == OBJ_PIPE_R ||
+                g_obj_kind[obj] == OBJ_PIPE_W) {
+                WasmPipeState *p = 0;
+                /* 同 obj_write：pipeid 最后声明，避免 8 字节零初始化覆盖。 */
+                u32 pipeid = (u32)g_obj_hostfd[obj];
+                if (pipeid == 0u || pipeid > WASM_PIPE_MAX) {
+                    fds[i].revents = (u16)WASM_POLLNVAL;
+                    i = i + 1u;
+                    continue;
+                }
+                p = &g_pipes[pipeid - 1u];
+                if (p->count > 0u || p->writers == 0u) {
+                    mask = mask | WASM_POLLIN;
+                }
+                if (p->count < WASM_PIPE_SIZE || p->readers == 0u) {
+                    mask = mask | WASM_POLLOUT;
+                }
+                if (p->writers == 0u) {
+                    mask = mask | WASM_POLLHUP;
+                }
+            } else if (g_obj_kind[obj] == OBJ_FILE ||
+                       g_obj_kind[obj] == OBJ_SOCKET) {
                 mask = c6_wasm_poll_get(g_obj_hostfd[obj]);
             } else {
                 mask = c6_wasm_poll_get(0);
@@ -767,6 +1033,10 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         kind = g_obj_kind[obj];
         if (kind == OBJ_TTY || kind == OBJ_STDIN) {
             fill_chr_stat((u32)a1);
+            return 0;
+        }
+        if (kind == OBJ_PIPE_R || kind == OBJ_PIPE_W) {
+            fill_fifo_stat((u32)a1);
             return 0;
         }
         return (i64)c6_wasm_fs_fstat(g_obj_hostfd[obj], (u32)a1);

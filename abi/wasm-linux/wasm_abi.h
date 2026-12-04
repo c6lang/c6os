@@ -26,6 +26,7 @@
 #define LX_SYS_rt_sigaction    13
 #define LX_SYS_rt_sigprocmask 14
 #define LX_SYS_ioctl           16
+#define LX_SYS_pipe            22
 #define LX_SYS_access          21
 #define LX_SYS_dup             32
 #define LX_SYS_dup2            33
@@ -52,6 +53,7 @@
 #define LX_SYS_newfstatat     262
 #define LX_SYS_set_robust_list 273
 #define LX_SYS_dup3           292
+#define LX_SYS_pipe2          293
 #define LX_SYS_prlimit64      302
 #define LX_SYS_rseq           334
 #define LX_SYS_faccessat2     439
@@ -72,6 +74,8 @@
 #define WASM_LX_SYS_rt_sigaction  LX_SYS_rt_sigaction
 #define WASM_LX_SYS_rt_sigprocmask LX_SYS_rt_sigprocmask
 #define WASM_LX_SYS_ioctl         LX_SYS_ioctl
+#define WASM_LX_SYS_pipe          LX_SYS_pipe
+#define WASM_LX_SYS_pipe2         LX_SYS_pipe2
 #define WASM_LX_SYS_access        LX_SYS_access
 #define WASM_LX_SYS_dup           LX_SYS_dup
 #define WASM_LX_SYS_dup2          LX_SYS_dup2
@@ -124,6 +128,7 @@ i64 linux_sig_pending(void);
 #define LX_EINVAL  22
 #define LX_ENOSYS  38
 #define LX_EAGAIN  11
+#define LX_EPIPE   32
 #define LX_ENOENT  2
 #define LX_EACCES  13
 #define LX_EINPROGRESS 115
@@ -150,6 +155,7 @@ i64 linux_sig_pending(void);
 #define WASM_EINVAL     LX_EINVAL
 #define WASM_ENOSYS     LX_ENOSYS
 #define WASM_EAGAIN     LX_EAGAIN
+#define WASM_EPIPE      LX_EPIPE
 #define WASM_ENOENT     LX_ENOENT
 #define WASM_EACCES     LX_EACCES
 #define WASM_EINPROGRESS LX_EINPROGRESS
@@ -219,6 +225,7 @@ i64 linux_sig_pending(void);
 #define WASM_O_TRUNC     0x200
 #define WASM_O_APPEND    0x400
 #define WASM_O_NONBLOCK  0x800
+#define WASM_O_CLOEXEC   0x80000
 #define WASM_F_GETFL     3
 #define WASM_F_SETFL     4
 #define WASM_SEEK_SET     0
@@ -364,6 +371,10 @@ typedef struct WasmStat {
  * wasm_syscall.c6 的 fd 表注释）。 */
 #define WASM_OBJ_MAX    128u
 #define WASM_PROC_MAX   32u
+/* 内存管道表：每条管道一个环形缓冲区。16 条 × 4 KiB 足够 shell 管道，
+ * 同时把 wasm BSS 控制在 64 KiB；表满时 pipe2 返回 -EMFILE。 */
+#define WASM_PIPE_MAX   16u
+#define WASM_PIPE_SIZE  4096u
 #define WASM_EMFILE     24
 
 #endif /* C6OS_WASM_ABI_H */
