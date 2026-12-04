@@ -408,3 +408,24 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
 - 边界：host adapter 本身是受信的（`map_backed`/`poke` 接受宿主指针）；
   若把 `x64_mmu_*` 导出给 guest 代码，模型即失效；识别依赖 MMU 内部编码，
   编码变化会显式失败；仅覆盖 wasm32 soft-MMU、pid 0 的页粒度扫描。
+
+#### Wave 2 item 1 结果（2026-12-04）
+
+- PASS。`item1.patch`（5 文件，+792/−33，应用到 merged 树干净并逐字节复现）：
+  - 需求页用 `X64_PTE_DEMAND` marker PTE，`mmu_resolve` 首次触达时分配一帧
+    （image 为连续 run）；bootstrap 不再预映射/拷贝。
+  - per-pid plain 快路径 `g_plain[pid]` + `plain_refresh/note/publish`：
+    inline 探针在 L1 miss 时一次 range compare 直接 `run + (addr-base)`；
+    mprotect/munmap/fork/mmap-with-prot 会 retire，恢复 RWX 重新 arm。
+- 数据：bootstrap frames **3092 → 0**；hello 运行后 **3092 → 3**
+  （12.66 MB → 12.3 KB），初始线性内存 **45.15 → 31.98 MB（−13.1 MB）**，
+  `_start` **1.13 → 0.99 ms**。per-access hot/cold/wide 在噪声内
+  （8.20→8.33 / 8.01→8.23 / 14.00→14.08 ns），mprotect/fork/COW 计数一致。
+- 门禁：`mmu_sw.sh` **428 ok / 0 fail**（363 baseline 全保留），默认产物
+  **102/102**，`run.sh` 570/1 skip/失败集一致。
+- 遗留：image 仍整体 materialize 连续 run（大 .bss 同前）；`dem_run` 的
+  backing 拷贝目前是 zeroinitializer（真实字节由 loader 写入），跳过需
+  lifter/runtime 标志；部分失败（OOM）会泄漏未安装的 run 帧；
+  `x64_mmu_translate` 对 demand 页故意报 “no translation”；4096 L1 下
+  16 MiB 以内 image 常驻 L1，plain 块主要在冷触达/flush 后生效，收益主要在
+  frames/memory/startup。
