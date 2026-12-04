@@ -44,6 +44,8 @@
 	#hud .ok { color: #23d18b; }
 	#hud .bad { color: #f14c4c; }
 	#hud .warn { color: #e5e510; }
+	#hud a { color: var(--accent); text-decoration: none; border-bottom: 1px dotted currentColor; }
+	#hud a:hover { color: #fff; }
 	#term {
 		position: fixed;
 		inset: 30px 0 0 0;
@@ -76,6 +78,7 @@
 	<span id="stage"></span>
 	<span class="grow"></span>
 	<span id="counters"></span>
+	<a id="full-tools" href="./full/index.html" title="Full-feature 48-applet wasm32 Alpine BusyBox shell (alternate route)">full tools</a>
 	<span id="isolation"></span>
 </div>
 <div id="term"></div>

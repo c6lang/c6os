@@ -57,6 +57,17 @@ gets `crossOriginIsolated === true` and `SharedArrayBuffer` on the reload.
 There is no page-side command API: every byte typed in xterm travels through
 the shared-memory IN ring to the c6os tty host and the guest's `read(2)`.
 
+## Alternate full-feature route: `/c6os/full/`
+
+The build also stages the committed `web/alpine/` page under `full/`: the
+48-BusyBox-applet wasm32 Alpine shell with `ps`, `top`, `wget`, `ifconfig`,
+`ping`, the `apk` package manager, the `curl` wrapper, procfs and the
+WebSocket/DoH net bridge.  The link in this page's HUD (`full tools`) opens
+`./full/index.html`; `full/config.js` carries only the public relay default
+(overridable with `PAGES_RELAY_URL` at build time), and `full/agent.html`
+redirects back to this page because the actual uya-agent TUI lives here.  The
+main x64 guest, its adapter and its sockets are unchanged.
+
 ## Build and test
 
 ```sh
@@ -70,6 +81,10 @@ node web/x64-alpine/tests/smoke-shell-agent-node.mjs
 # Headless Chromium against http://127.0.0.1:<port>/c6os/ (GitHub Pages
 # semantics: no COOP/COEP headers; isolation comes from coi-serviceworker).
 node web/x64-alpine/tests/check-shell-agent.mjs
+
+# Headless Chromium for the alternate 48-applet wasm32 page at /c6os/full/:
+# worker + crossOriginIsolated + BusyBox v1.38.0 + guest echo.
+node web/x64-alpine/tests/check-full-page.mjs
 ```
 
 ## Provenance
