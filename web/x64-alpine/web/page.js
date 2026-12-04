@@ -32,6 +32,14 @@ import {
 	/* Optional per-page configuration, set by a small inline script before
 	 * this module loads (see index.html). */
 	const PAGE = window.__C6OS_PAGE || {};
+
+	/* Host logging is opt-in: `debug: true` in the page config, or the URL
+	 * query `?debug=1` / `?debug` / `?debug=true`.  With logging off the page
+	 * prints nothing to xterm or the host console; guest bytes are unaffected
+	 * and fatal errors always reach the #err box + console.error. */
+	const debugParam = new URLSearchParams(location.search).get('debug');
+	const DEBUG = PAGE.debug === true ||
+		debugParam === '' || debugParam === '1' || debugParam === 'true';
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
 	const MAX_TRANSCRIPT = 1024 * 1024;
@@ -119,6 +127,7 @@ import {
 		while (hostQueue.length) term.write(hostQueue.shift());
 	}
 	function hostLine(text) {
+		if (!DEBUG) return;
 		hostQueue.push('\x1b[2m[c6os] ' + String(text).replace(/\r?\n/g, '\r\n\x1b[2m[c6os] ') + '\x1b[0m\r\n');
 		flushHost();
 	}
@@ -127,7 +136,7 @@ import {
 		const text = String(line);
 		status.workerLog.push(text);
 		if (status.workerLog.length > 200) status.workerLog.shift();
-		console.log('[c6os-page] ' + text);
+		if (DEBUG) console.log('[c6os-page] ' + text);
 	}
 
 	function renderHud() {
@@ -348,6 +357,7 @@ import {
 			ctrlInts: TTY_LAYOUT.ctrlInts,
 			cols: status.cols,
 			rows: status.rows,
+			debug: DEBUG,
 			relayUrl: window.__C6OS_PAGE && window.__C6OS_PAGE.relayUrl,
 			c6osUrl: assetUrl(PAGE.c6osUrl, '../c6os/build/wasm-load/c6os.wasm'),
 			guestUrl: assetUrl(PAGE.guestUrl, '../build/busybox-sh-uya.wasm'),

@@ -22,7 +22,13 @@ import { ImageFs } from './vfs.mjs';
 import { SabTty } from './tty-host.mjs';
 import { TTY_INDEX as I } from './tty-layout.mjs';
 
-const log = (line) => console.log('[worker] ' + line);
+/* Host logging is opt-in: the page passes `debug: true` in the start message
+ * (window.__C6OS_PAGE.debug or `?debug=1`).  Off by default: no [worker] /
+ * adapter console output; fatal errors still use console.error below. */
+let debug = false;
+const log = (line) => {
+	if (debug) console.log('[worker] ' + line);
+};
 const post = (message) => self.postMessage(message);
 
 let tty = null;
@@ -251,6 +257,7 @@ self.onmessage = async (event) => {
 	if (!message || typeof message !== 'object') return;
 	try {
 		if (message.type === 'start') {
+			debug = message.debug === true;
 			await boot(message);
 		} else if (message.type === 'poke') {
 			if (!tty) return;

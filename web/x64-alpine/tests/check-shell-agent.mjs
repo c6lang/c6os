@@ -32,6 +32,10 @@ const DIST = process.env.C6OS_DIST
 const LOG_DIR = process.env.C6OS_LOG_DIR || path.join(REPO, 'build', 'x64-alpine-tests');
 const CHROMIUM = process.env.CHROMIUM || '/usr/bin/chromium';
 const TIMEOUT_MS = Number(process.env.C6OS_PAGE_TIMEOUT_MS || 120000);
+/* Host logging is opt-in in the page (index.html `debug: false`).  The
+ * default run proves it stays silent; C6OS_PAGE_DEBUG=1 loads ?debug=1 and
+ * proves the same [c6os] host lines appear when asked for. */
+const PAGE_DEBUG = process.env.C6OS_PAGE_DEBUG === '1';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (...a) => console.log('[check]', ...a);
@@ -289,9 +293,10 @@ async function main() {
 		});
 		await cdp.send('Runtime.enable');
 		await cdp.send('Page.enable');
-		const interactiveUrl = server.url;
+		const interactiveUrl = server.url + (PAGE_DEBUG ? '?debug=1' : '');
 		await cdp.send('Page.navigate', { url: interactiveUrl });
-		log('navigated ' + interactiveUrl + ' (default guest: interactive Alpine ash)');
+		log('navigated ' + interactiveUrl + ' (default guest: interactive Alpine ash' +
+			(PAGE_DEBUG ? ', page debug logging on' : ', page debug logging off') + ')');
 
 		/* ---- drive the interactive ash shell with real keystrokes ------- */
 		/* First load registers coi-serviceworker and reloads; wait until the
@@ -439,8 +444,28 @@ async function main() {
 				failures.push(`guest ls / output missing "${name}"`);
 			}
 		}
-		if (!/\[c6os\] booting c6os wasm kernel/.test(stripAnsi(screenAll(screenBefore, screenAfter)))) {
-			failures.push('no visible c6os boot line in xterm');
+		/* Host logging is off by default; the same [c6os] host lines must come
+		 * back when the page is loaded with ?debug=1 (C6OS_PAGE_DEBUG=1). */
+		const screenText = stripAnsi(screenAll(screenBefore, screenAfter));
+		if (PAGE_DEBUG) {
+			if (!/\[c6os\] booting c6os wasm kernel/.test(screenText)) {
+				failures.push('no visible c6os boot line in xterm (debug on)');
+			}
+			if (!/guest program \(built into the wasm by x64lang\): busybox ash \(interactive\)/.test(stripAnsi(screenBefore))) {
+				failures.push('page does not state the interactive guest provenance (debug on)');
+			}
+			if (!consoleLines.some((l) => l.includes('[c6os-page]'))) {
+				failures.push('no [c6os-page] console log with debug on');
+			}
+		} else {
+			if (/\[c6os\]/.test(screenText)) {
+				failures.push('host [c6os] line rendered in xterm with debug off');
+			}
+			const hostConsole = consoleLines.filter((l) => /\[c6os-page\]|\[worker\]|\[x4d\]/.test(l));
+			if (hostConsole.length) {
+				failures.push('host console logging emitted with debug off: ' +
+					hostConsole.slice(0, 5).join(' | '));
+			}
 		}
 		if (!/typed via xterm/.test(stripAnsi(screenAfter))) {
 			failures.push('typed line did not render in xterm');
@@ -448,9 +473,6 @@ async function main() {
 		if (stats.traps && stats.traps.length) failures.push('adapter traps: ' + stats.traps.join(' | '));
 		if (!(stats.guestCalls > 0 && stats.kernelCalls > 0)) failures.push('adapter counters are empty');
 		if (!(stats.syscalls && stats.syscalls.getdents64 > 0)) failures.push('guest never called getdents64');
-		if (!/guest program \(built into the wasm by x64lang\): busybox ash \(interactive\)/.test(stripAnsi(screenBefore))) {
-			failures.push('page does not state the interactive guest provenance');
-		}
 		if (!(finalStatus.exit && finalStatus.exit.rc === 0)) failures.push('interactive shell exit code is not 0');
 		if (!/(^|\n)# /.test(stripAnsi(text))) failures.push('interactive prompt "# " missing');
 		/* No page-side command execution surface. */

@@ -60,6 +60,15 @@ gets `crossOriginIsolated === true` and `SharedArrayBuffer` on the reload.
 There is no page-side command API: every byte typed in xterm travels through
 the shared-memory IN ring to the c6os tty host and the guest's `read(2)`.
 
+## Host debug logging
+
+Page and Worker host logging is OFF by default: no `[c6os]` boot lines are
+written into xterm and no `[c6os-page]` / `[worker]` / adapter lines reach the
+host console.  Guest output and the `window.__C6OS` acceptance surface are
+unchanged either way; fatal errors always appear in the `#err` box and via
+`console.error`.  To opt in, load the page with `?debug=1` (also `?debug` or
+`?debug=true`) or set `debug: true` in `window.__C6OS_PAGE` in `index.html`.
+
 ## Browser network bridge
 
 The x64 page starts a browser net bridge when `window.__C6OS_PAGE.relayUrl`

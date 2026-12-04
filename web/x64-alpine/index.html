@@ -96,6 +96,10 @@
  * the GitHub project-page prefix (c6os/). */
 window.__C6OS_PAGE = {
 	title: 'c6os · Alpine shell + uya-agent',
+	/* Host debug logging is OFF by default: the dim [c6os] boot lines and the
+	 * page/Worker console logs stay silent.  Set this to true (or open the
+	 * page with ?debug=1) to see them; guest output is identical either way. */
+	debug: false,
 	guestUrl: './build/busybox-sh-uya.wasm',
 	agentUrl: './build/uya-agent-tui.wasm',
 	agentGzUrl: './build/uya-agent-tui.wasm.gz',
