@@ -368,3 +368,19 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
 结论：浏览器页面继续用 guest 内软 MMU 作为**性能与故障语义层**；隔离边界靠
 每进程一个 wasm 实例 + 宿主 adapter。若将来要求“宿主拥有页表”，优先评估方案 3
 （TLB-miss-only import）或方案 4（multi-memory 可用后），而不是每次访问 syscall。
+
+#### Wave 1 合并结果（2026-12-04）
+
+- `merged.patch`（11 文件，2385 行，无二进制/构建产物）：应用到 pristine
+  `/tmp/x64lang-pad` 干净，并逐字节复现合并树。
+- 门禁：`tests/mmu_sw.sh` **363 ok / 0 fail / 14 build checks**（base 207 +
+  item2 236 + item3 253 + item6 274 的并集，floor 350）；默认非 MMU 产物
+  `sha256sum -c` **102/102**；`tests/run.sh` 570 ok/1 skip/20 FAIL，失败集与
+  基线逐行一致。
+- 合并后基准（p50/p95）：hot 8.02/8.42 ns；wide ~15 ns；mprotect 32 MiB
+  112.6/148.5 µs；fork 1 页 10.52 µs、32 MiB 71.2/118.0 µs；context switch
+  0.4/1.8 µs；COW 首次写仍 ~3.2–3.9 µs/页（alloc+zero+`-Oz` 拷贝主导）。
+- 已知遗留（NOTES-MERGED）：COW 拷贝下限需要 `-O2` 链接/免清零分配；epoch
+  回绕时 page 0 的潜在别名；`--native --soft-mmu` 仍 trap reason 3；
+  `fork_copy_level` OOM 路径父进程保持 COW-armed。item 1 的前置条件见
+  NOTES-MERGED §6。
