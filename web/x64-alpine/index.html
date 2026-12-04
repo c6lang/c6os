@@ -107,6 +107,9 @@ window.__C6OS_PAGE = {
 	cols: 100,
 	rows: 30,
 	workerName: 'c6os-shell-agent',
+	/* Public WebSocket relay only (never an API key): the Worker starts the
+	 * browser net bridge for guest client sockets when this is configured. */
+	relayUrl: 'wss://relay.ersunfu.cn/public',
 	bootNotes: [
 		'the shell is the real x64lang-lifted x86_64 Alpine BusyBox ash; its stdin is read through c6os termios + read(2).',
 		'type `uya-agent` at the prompt: the guest builtin asks c6os to load/start the prebuilt uya-agent TUI module in this same c6os instance.',

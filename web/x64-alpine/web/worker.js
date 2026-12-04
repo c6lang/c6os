@@ -17,6 +17,7 @@
  *   echo       -> periodic TTY counter snapshot while the page types
  */
 import { createRuntime, loadWasmAsset } from './adapter.mjs';
+import { createNetBridge } from './net-bridge.mjs';
 import { ImageFs } from './vfs.mjs';
 import { SabTty } from './tty-host.mjs';
 import { TTY_INDEX as I } from './tty-layout.mjs';
@@ -28,6 +29,7 @@ let tty = null;
 let rt = null;
 let ctrl = null;
 let pumpTimer = null;
+let bridge = null;
 
 function snapshot() {
 	if (!ctrl) return null;
@@ -58,6 +60,51 @@ async function fetchJson(url) {
 	return res.json();
 }
 
+async function startNetBridge(message) {
+	const relayUrl = String(message.relayUrl ?? message.net?.relayUrl ?? '');
+	const dohEndpoints = Array.isArray(message.dohEndpoints)
+		? message.dohEndpoints
+		: (Array.isArray(message.net?.dohEndpoints) ? message.net.dohEndpoints : undefined);
+	post({ type: 'stage', stage: 'net-bridge-start', relay: relayUrl });
+	try {
+		bridge = await createNetBridge({
+			// The nested worker must carry the same asset version as this module;
+			// import.meta.url resolves under /web/ for the browser Worker.
+			workerUrl: new URL('./net-worker.bundle.js', import.meta.url).href,
+			config: {
+				relayUrl,
+				dohEndpoints,
+			},
+			readyTimeoutMs: 2500,
+		});
+		post({
+			type: 'stage',
+			stage: 'net-bridge',
+			ready: bridge.ready === true,
+			error: bridge.error || '',
+			workerUrl: bridge.workerUrl,
+			relay: relayUrl,
+		});
+		if (bridge.ready) {
+			post({
+				type: 'log',
+				line: 'net bridge ready' + (relayUrl
+					? ' relay=' + relayUrl
+					: ' (no relay configured; external TCP will report an error)'),
+			});
+			return bridge.net || null;
+		}
+		post({ type: 'log', line: 'net bridge unavailable: ' + (bridge.error || 'not ready') });
+		return null;
+	} catch (err) {
+		const error = String((err && (err.message || err)) || err);
+		bridge = null;
+		post({ type: 'stage', stage: 'net-bridge', ready: false, error, workerUrl: '', relay: relayUrl });
+		post({ type: 'log', line: 'net bridge error: ' + error });
+		return null;
+	}
+}
+
 async function boot(message) {
 	const started = performance.now();
 	ctrl = new Int32Array(message.sab, 0, message.ctrlInts);
@@ -65,6 +112,8 @@ async function boot(message) {
 	Atomics.store(ctrl, I.GUEST_STATE, 0);
 	Atomics.store(ctrl, I.COLS, message.cols || 100);
 	Atomics.store(ctrl, I.ROWS, message.rows || 30);
+
+	const net = await startNetBridge(message);
 
 	post({ type: 'stage', stage: 'fetch' });
 	const [c6osBytes, guestBytes, manifest, blob, agentAsset] = await Promise.all([
@@ -124,6 +173,7 @@ async function boot(message) {
 		image,
 		fs,
 		tty,
+		net: net || null,
 		log: (line) => {
 			log(line);
 			post({ type: 'log', line });
@@ -151,6 +201,7 @@ async function boot(message) {
 			rc: -1,
 			error: `${err && err.stack ? err.stack : (err && err.message)}`,
 			stats: rt.stats(),
+			net: bridge && bridge.ready ? bridge.stats() : null,
 			sab: snapshot(),
 			elapsedMs: Math.round(performance.now() - started),
 		});
@@ -176,6 +227,7 @@ async function boot(message) {
 		exitNr: result.exitNr,
 		returned: result.returned,
 		stats,
+		net: bridge && bridge.ready ? bridge.stats() : null,
 		sab: snapshot(),
 		elapsedMs: Math.round(performance.now() - started),
 	});
@@ -206,6 +258,7 @@ self.onmessage = async (event) => {
 			post({ type: 'echo', sab: snapshot() });
 		} else if (message.type === 'close') {
 			if (pumpTimer) clearInterval(pumpTimer);
+			if (bridge) { bridge.terminate(); bridge = null; }
 			if (tty) tty.pageClosed();
 		}
 	} catch (err) {

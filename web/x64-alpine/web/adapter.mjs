@@ -22,6 +22,8 @@
  * no second guest execution path in the page.
  */
 
+import { SocketHost } from './net-host.mjs';
+
 const PAGE_SIZE = 65536;
 const KERNEL_MEM_LIMIT = 0x200000;
 const SCRATCH = 0x180000;
@@ -32,6 +34,8 @@ const S_PATH2 = SCRATCH + 0x1000;       // second path slot (rename/symlink)
 const S_STAT = SCRATCH + 0x2000;        // x86-64 struct stat, 144 B
 const S_AUX = SCRATCH + 0x2400;         // termios/winsize/timespec/statx scratch
 const S_PIPE = SCRATCH + 0x2800;        // pipe/pipe2 fd pair (8 B)
+const S_SOCKADDR = SCRATCH + 0x2a00;    // x86_64 sockaddr_in/in6 (128 B)
+const S_SOCKLEN = S_SOCKADDR + 0x80;    // socklen_t scratch
 const S_LINK = SCRATCH + 0x3000;        // readlinkat output (4 KiB)
 const S_DATA = SCRATCH + 0x4000;        // bulk read/write/getdents buffer
 const S_DATA_CAP = SCRATCH_CAP - 0x4000;
@@ -39,7 +43,8 @@ const S_DATA_CAP = SCRATCH_CAP - 0x4000;
 const E = {
 	EPERM: -1, ENOENT: -2, EBADF: -9, EAGAIN: -11, EFAULT: -14, EBUSY: -16,
 	EEXIST: -17, ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22,
-	ENOSYS: -38, ENOTTY: -25, EIO: -5,
+	ENOSYS: -38, ENOTTY: -25, EIO: -5, EMSGSIZE: -90, ENOPROTOOPT: -92,
+	EAFNOSUPPORT: -97,
 };
 
 const AT_FDCWD = -100;
@@ -234,6 +239,12 @@ export class Runtime {
 		this.c6osModule = new WebAssembly.Module(options.c6osWasm);
 		this.guestModule = new WebAssembly.Module(options.guestWasm);
 		this.fs = options.fs || null;
+		/* Browser only: the synchronous net bridge created by the Worker before
+		 * createRuntime().  Node has no Worker global, so this stays null and
+		 * every socket import below remains an honest -ENOSYS. */
+		this.net = options.net || null;
+		this.socketHost = null;
+		this.nextHostFd = 3;
 		/* X4d: argv/envp of the initial process, and later of every execve.
 		 * The lifted runtime asks through env.__x64_host_*; one module image can
 		 * therefore run as `sh` and as any applet without a rebuild. */
@@ -269,11 +280,50 @@ export class Runtime {
 		return p <= size && n <= size - p;
 	}
 
+	/* The c6os kernel uses the *host* fd returned by c6_wasm_socket_open() as
+	 * the guest fd (fd_mark(fd, OBJ_SOCKET)).  It must therefore come from the
+	 * same monotonic allocator as ImageFs.open(), or a socket would overwrite
+	 * an open file descriptor in the kernel's per-process fd table.  ImageFs
+	 * exposes reserveFd() for exactly this; the fallback advances a private
+	 * counter and, for ImageFs-shaped objects without reserveFd(), also skips
+	 * their open file fds and advances their nextFd so a later open cannot
+	 * reuse the socket's number. */
+	_allocHostFd() {
+		if (this.fs && typeof this.fs.reserveFd === 'function') {
+			return this.fs.reserveFd();
+		}
+		const used = new Set();
+		if (this.fs && this.fs.fds && typeof this.fs.fds.keys === 'function') {
+			for (const fd of this.fs.fds.keys()) used.add(fd | 0);
+		}
+		if (this.socketHost) {
+			for (const fd of this.socketHost.fds) used.add(fd | 0);
+		}
+		let fd = Math.max(3, this.nextHostFd || 3);
+		if (this.fs && Number.isInteger(this.fs.nextFd)) {
+			fd = Math.max(fd, this.fs.nextFd);
+		}
+		while (used.has(fd)) fd += 1;
+		this.nextHostFd = fd + 1;
+		if (this.fs && Number.isInteger(this.fs.nextFd) && this.fs.nextFd <= fd) {
+			this.fs.nextFd = fd + 1;
+		}
+		return fd;
+	}
+
 	async instantiateKernel() {
 		const fs = this.fs;
 		const counters = this.counters;
 		const tty = this.tty;
 		const self = this;
+
+		const socketHost = new SocketHost({
+			net: this.net,
+			memoryOf: () => self.kernelMemory,
+			allocFd: () => self._allocHostFd(),
+			log: this.log,
+		});
+		this.socketHost = socketHost;
 
 		const env = {
 			c6_wasm_now: () => BigInt(Date.now()) * 1000000n,
@@ -347,6 +397,23 @@ export class Runtime {
 					if (typeof tty.pollWait === 'function') return tty.pollWait(0, waitMs);
 					return 0;
 				}
+				if (self.socketHost && self.socketHost.has(f)) {
+					let events = 0x5;
+					const ctx = self._pollCtx;
+					if (ctx && ctx.nfds > 0) {
+						const dv = new DataView(self.kernelMemory.buffer, S_DATA, ctx.nfds * 8);
+						for (let i = 0; i < ctx.nfds; i += 1) {
+							if (dv.getInt32(i * 8, true) === f) {
+								events = dv.getInt16(i * 8 + 4, true) & 0xffff;
+								break;
+							}
+						}
+					}
+					const timeout = ctx
+						? (ctx.timeout < 0 ? 3000 : Math.max(1, Math.min(ctx.timeout, 3000)))
+						: 0;
+					return self.socketHost.poll(f, events, timeout);
+				}
 				if (f === 1 || f === 2) return 0x4; /* POLLOUT */
 				return 0x5; /* POLLIN|POLLOUT */
 			},
@@ -417,16 +484,27 @@ export class Runtime {
 				return n;
 			},
 
-			/* ---- sockets: disabled for this demo, honest -ENOSYS ---------- */
-			c6_wasm_socket_open: () => E.ENOSYS,
-			c6_wasm_socket_connect: () => E.ENOSYS,
-			c6_wasm_socket_send: () => E.ENOSYS,
-			c6_wasm_socket_recv: () => E.ENOSYS,
-			c6_wasm_socket_sendto: () => E.ENOSYS,
-			c6_wasm_socket_recvfrom: () => E.ENOSYS,
-			c6_wasm_socket_close: () => E.ENOSYS,
-			c6_wasm_getsockopt: () => E.ENOSYS,
-			c6_wasm_setsockopt: () => E.ENOSYS,
+			/* ---- sockets: net bridge when the Worker could start one ------
+			 * With no bridge (Node smoke, or a browser whose nested worker
+			 * never became ready) SocketHost.net is null and every entry
+			 * point returns the same honest -ENOSYS as before. */
+			c6_wasm_socket_open: (domain, type, protocol) =>
+				socketHost.open(domain, type, protocol),
+			c6_wasm_socket_connect: (fd, addr, addrlen) =>
+				socketHost.connect(fd, addr, addrlen),
+			c6_wasm_socket_send: (fd, buf, len, flags) =>
+				socketHost.send(fd, buf, len, flags),
+			c6_wasm_socket_recv: (fd, buf, len, flags) =>
+				socketHost.recv(fd, buf, len, flags),
+			c6_wasm_socket_sendto: (fd, buf, len, flags, addr, addrlen) =>
+				socketHost.sendto(fd, buf, len, flags, addr, addrlen),
+			c6_wasm_socket_recvfrom: (fd, buf, len, flags, addr, addrlenp) =>
+				socketHost.recvfrom(fd, buf, len, flags, addr, addrlenp),
+			c6_wasm_socket_close: (fd) => socketHost.close(fd),
+			c6_wasm_getsockopt: (fd, level, optname, val, lenp) =>
+				socketHost.getsockopt(fd, level, optname, val, lenp),
+			c6_wasm_setsockopt: (fd, level, optname, val, len) =>
+				socketHost.setsockopt(fd, level, optname, val, len),
 		};
 
 		const imports = WebAssembly.Module.imports(this.c6osModule);
@@ -789,6 +867,126 @@ export class Runtime {
 			return BigInt(ret);
 		}
 
+		/* x86_64 socket syscalls use the same guest -> kernel-scratch copy
+		 * discipline as the fs calls: the c6os kernel validates pointers in
+		 * its own 2 MiB memory, so a guest pointer must never be passed on. */
+		function sysSocket(domainRaw, typeRaw, protocolRaw) {
+			return BigInt(kernelCall(41, domainRaw, typeRaw, protocolRaw));
+		}
+
+		function sysConnect(fd, addrRaw, addrLenRaw) {
+			const addr = ptrOf(addrRaw);
+			const addrLen = lenOf(addrLenRaw);
+			if (addr === null || addrLen === null) return BigInt(-E.EFAULT);
+			if (addrLen < 16) return BigInt(-E.EINVAL);
+			if (!guestRangeOk(addr, addrLen)) return BigInt(-E.EFAULT);
+			const copy = Math.min(addrLen, 128);
+			kernelMem().fill(0, S_SOCKADDR, S_SOCKADDR + copy);
+			kernelMem().set(guestBytes().subarray(addr, addr + copy), S_SOCKADDR);
+			return BigInt(kernelCall(42, fd, S_SOCKADDR, addrLen));
+		}
+
+		function sysSendto(fd, bufRaw, lenRaw, flagsRaw, addrRaw, addrLenRaw) {
+			const buf = ptrOf(bufRaw);
+			const len = lenOf(lenRaw);
+			if (buf === null || len === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, len)) return BigInt(-E.EFAULT);
+			let addr = 0;
+			let addrLen = 0;
+			if (BigInt.asUintN(64, BigInt(addrRaw)) !== 0n ||
+				BigInt.asUintN(64, BigInt(addrLenRaw)) !== 0n) {
+				const p = ptrOf(addrRaw);
+				const n = lenOf(addrLenRaw);
+				if (p === null || n === null) return BigInt(-E.EFAULT);
+				if (n < 16) return BigInt(-E.EINVAL);
+				if (!guestRangeOk(p, n)) return BigInt(-E.EFAULT);
+				const copy = Math.min(n, 128);
+				kernelMem().fill(0, S_SOCKADDR, S_SOCKADDR + copy);
+				kernelMem().set(guestBytes().subarray(p, p + copy), S_SOCKADDR);
+				addr = S_SOCKADDR;
+				addrLen = n;
+			}
+			const src = guestBytes();
+			let done = 0;
+			while (done < len) {
+				const chunk = Math.min(len - done, S_DATA_CAP);
+				kernelMem().set(src.subarray(buf + done, buf + done + chunk), S_DATA);
+				const ret = kernelCall(44, fd, S_DATA, chunk, flagsRaw, addr, addrLen);
+				if (ret < 0) return BigInt(done > 0 ? done : ret);
+				done += ret;
+				if (ret < chunk) break;
+			}
+			return BigInt(done);
+		}
+
+		function sysRecvfrom(fd, bufRaw, lenRaw, flagsRaw, addrRaw, addrLenPtrRaw) {
+			const buf = ptrOf(bufRaw);
+			const len = lenOf(lenRaw);
+			if (buf === null || len === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, len)) return BigInt(-E.EFAULT);
+			const hasAddr = BigInt.asUintN(64, BigInt(addrRaw)) !== 0n;
+			const hasLen = BigInt.asUintN(64, BigInt(addrLenPtrRaw)) !== 0n;
+			const addr = hasAddr ? ptrOf(addrRaw) : 0;
+			const lenp = hasLen ? ptrOf(addrLenPtrRaw) : 0;
+			if (hasAddr && addr === null) return BigInt(-E.EFAULT);
+			if (hasLen && lenp === null) return BigInt(-E.EFAULT);
+			let guestAddrLen = 0;
+			if (lenp) {
+				if (!guestRangeOk(lenp, 4)) return BigInt(-E.EFAULT);
+				guestAddrLen = new DataView(guestBytes().buffer).getUint32(lenp, true);
+				if (guestAddrLen < 16) return BigInt(-E.EINVAL);
+				if (!guestRangeOk(addr, guestAddrLen)) return BigInt(-E.EFAULT);
+				kernelMem().fill(0, S_SOCKADDR, S_SOCKADDR + Math.min(guestAddrLen, 128));
+				kernelMem().set(
+					guestBytes().subarray(addr, addr + Math.min(guestAddrLen, 128)), S_SOCKADDR);
+				new DataView(kernelMemory.buffer).setUint32(S_SOCKLEN, guestAddrLen, true);
+			}
+			const ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
+				lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
+			if (ret > 0) {
+				guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + ret), buf);
+			}
+			if (ret >= 0 && lenp) {
+				const newLen = new DataView(kernelMemory.buffer).getUint32(S_SOCKLEN, true);
+				const copy = Math.min(newLen, guestAddrLen);
+				if (copy > 0) {
+					guestBytes().set(kernelMem().subarray(S_SOCKADDR, S_SOCKADDR + copy), addr);
+				}
+				new DataView(guestBytes().buffer).setUint32(lenp, newLen, true);
+			}
+			return BigInt(ret);
+		}
+
+		function sysGetsockopt(fd, levelRaw, optRaw, valRaw, lenpRaw) {
+			const hasVal = BigInt.asUintN(64, BigInt(valRaw)) !== 0n;
+			const hasLen = BigInt.asUintN(64, BigInt(lenpRaw)) !== 0n;
+			const val = hasVal ? ptrOf(valRaw) : 0;
+			const lenp = hasLen ? ptrOf(lenpRaw) : 0;
+			if (hasVal && (val === null || !guestRangeOk(val, 4))) return BigInt(-E.EFAULT);
+			if (hasLen && (lenp === null || !guestRangeOk(lenp, 4))) return BigInt(-E.EFAULT);
+			if (lenp) new DataView(kernelMemory.buffer).setUint32(S_SOCKLEN, 4, true);
+			const ret = kernelCall(55, fd, levelRaw, optRaw,
+				val ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
+			if (ret === 0) {
+				if (val) guestBytes().set(kernelMem().subarray(S_SOCKADDR, S_SOCKADDR + 4), val);
+				if (lenp) {
+					new DataView(guestBytes().buffer).setUint32(
+						lenp, new DataView(kernelMemory.buffer).getUint32(S_SOCKLEN, true), true);
+				}
+			}
+			return BigInt(ret);
+		}
+
+		function sysSetsockopt(fd, levelRaw, optRaw, valRaw, lenRaw) {
+			const val = ptrOf(valRaw);
+			const len = lenOf(lenRaw);
+			if (val === null || len === null) return BigInt(-E.EFAULT);
+			if (len < 0 || len > 64) return BigInt(-E.EINVAL);
+			if (!guestRangeOk(val, len)) return BigInt(-E.EFAULT);
+			if (len) kernelMem().set(guestBytes().subarray(val, val + len), S_AUX);
+			return BigInt(kernelCall(54, fd, levelRaw, optRaw, S_AUX, len));
+		}
+
 		function sysIoctl(fd, reqRaw, argRaw) {
 			const req = Number(BigInt.asUintN(32, BigInt(reqRaw)));
 			const TCGETS = 0x5401;
@@ -1072,6 +1270,12 @@ export class Runtime {
 				case 332: return sysStatx(a[0], a[1], a[2], a[3], a[4]);
 				case 217: return sysGetdents64(a[0], a[1], a[2]);
 				case 16: return sysIoctl(a[0], a[1], a[2]);
+				case 41: return sysSocket(a[0], a[1], a[2]);
+				case 42: return sysConnect(a[0], a[1], a[2]);
+				case 44: return sysSendto(a[0], a[1], a[2], a[3], a[4], a[5]);
+				case 45: return sysRecvfrom(a[0], a[1], a[2], a[3], a[4], a[5]);
+				case 54: return sysSetsockopt(a[0], a[1], a[2], a[3], a[4]);
+				case 55: return sysGetsockopt(a[0], a[1], a[2], a[3], a[4]);
 				case 7: return sysPoll(a[0], a[1], a[2]);
 				case 72: return sysFcntl(a[0], a[1], a[2]);
 				case 35: return sysNanosleep(a[0], a[1]);

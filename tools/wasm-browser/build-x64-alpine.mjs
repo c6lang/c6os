@@ -45,6 +45,9 @@ const FILES = [
   ['web/adapter.mjs', 'web/adapter.mjs'],
   ['web/vfs.mjs', 'web/vfs.mjs'],
   ['web/tty-host.mjs', 'web/tty-host.mjs'],
+  ['web/net-host.mjs', 'web/net-host.mjs'],
+  ['web/net-bridge.mjs', 'web/net-bridge.mjs'],
+  ['web/net-worker.bundle.js', 'web/net-worker.bundle.js'],
   ['web/tty-layout.mjs', 'web/tty-layout.mjs'],
   ['web/vendor/xterm/xterm.js', 'web/vendor/xterm/xterm.js'],
   ['web/vendor/xterm/xterm.css', 'web/vendor/xterm/xterm.css'],
@@ -120,6 +123,7 @@ const REQUIRED = [
   'index.html',
   'web/page.js',
   'web/worker.js',
+  'web/net-worker.bundle.js',
   'web/vendor/xterm/xterm.js',
   'build/busybox-sh-uya.wasm',
   'build/uya-agent-tui.wasm',
@@ -135,6 +139,8 @@ const TEXT_FILES = [
   'web/adapter.mjs',
   'web/vfs.mjs',
   'web/tty-host.mjs',
+  'web/net-host.mjs',
+  'web/net-bridge.mjs',
   'web/tty-layout.mjs',
   'coi-serviceworker.js',
 ];
@@ -147,6 +153,15 @@ const WASM_MIN_BYTES = {
   'build/uya-agent-tui.wasm': 1000000,
   'c6os/build/wasm-load/c6os.wasm': 10000,
 };
+
+/* The x64 page's nested network worker is a generated classic JS bundle (no
+ * wasm magic).  Require a non-empty `"use strict"` prologue and a sane
+ * minimum size so a missing, empty or accidentally substituted stub cannot be
+ * deployed as the browser net bridge. */
+const JS_BUNDLE_MIN_BYTES = {
+  'web/net-worker.bundle.js': 8192,
+};
+const JS_BUNDLE_PROLOGUE = /^\s*(?:"use strict"|'use strict')\s*;/;
 
 /* Gzip delivery assets: the browser fetches these as ordinary files and
  * inflates them in JS (GitHub Pages has no content-encoding negotiation), so
@@ -378,6 +393,18 @@ async function main(argv) {
     if (buf.length < minBytes) throw new Error(rel + ' is truncated (' + buf.length + ' B)');
   }
 
+  for (const [rel, minBytes] of Object.entries(JS_BUNDLE_MIN_BYTES)) {
+    const buf = await fsp.readFile(path.join(SRC, rel));
+    if (buf.length < minBytes) throw new Error(rel + ' is truncated (' + buf.length + ' B)');
+    const prologue = buf.subarray(0, 64).toString('utf8');
+    if (!JS_BUNDLE_PROLOGUE.test(prologue)) {
+      throw new Error(rel + ' is not a JavaScript bundle (missing "use strict" prologue)');
+    }
+    if (buf.subarray(0, 4).toString('hex') === '0061736d') {
+      throw new Error(rel + ' is a wasm binary, not a JS bundle');
+    }
+  }
+
   for (const [rel, spec] of Object.entries(GZIP_ASSETS)) {
     const gz = await fsp.readFile(path.join(SRC, rel));
     if (gz.length < 2 || gz[0] !== 0x1f || gz[1] !== 0x8b) {
@@ -474,6 +501,12 @@ async function main(argv) {
       throw new Error('built dist is missing required full-page file: ' + rel);
     }
   }
+  for (const [rel, minBytes] of Object.entries(JS_BUNDLE_MIN_BYTES)) {
+    const st = await fsp.stat(path.join(dist, rel));
+    if (st.size < minBytes) {
+      throw new Error('built ' + rel + ' is truncated (' + st.size + ' B)');
+    }
+  }
 
   /* Full-page gates: the busybox image must be a real wasm module and the
    * generated config must not contain a key/token. */
@@ -509,8 +542,10 @@ async function main(argv) {
   hashes.push('full/image/bin/busybox sha256=' + sha256(fullBusybox));
   const rawAgent = await fsp.stat(path.join(dist, 'build/uya-agent-tui.wasm'));
   const gzAgent = await fsp.stat(path.join(dist, 'build/uya-agent-tui.wasm.gz'));
+  const netWorker = await fsp.stat(path.join(dist, 'web/net-worker.bundle.js'));
   log('agent delivery: raw=' + rawAgent.size + ' B gzip=' + gzAgent.size + ' B (' +
     (100 * gzAgent.size / rawAgent.size).toFixed(2) + '% of raw)');
+  log('x64 net bridge: web/net-worker.bundle.js ' + netWorker.size + ' B (JS bundle)');
   log('full page: ' + FULL_FILES.length + ' page files + ' + FULL_SHARED_FILES.length +
     ' shared + image/' + fullImage.files.length + ' files + ' + FULL_LICENSE_FILES.length +
     ' licenses; relay=' + JSON.stringify(fullConfig.relayUrl) + ' (public defaults only)');
