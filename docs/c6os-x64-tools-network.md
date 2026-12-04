@@ -1,0 +1,81 @@
+# x64 Alpine tools/network parity — design note
+
+## Goal
+
+The public `web/x64-alpine` shell should provide the common BusyBox commands
+users expect from an Alpine shell and should make the real `uya-agent` client
+network path work when a relay is configured. The current x64lang guest is a
+deliberately minimal 7-applet BusyBox (`cat echo ls pwd true false ash`), and
+`web/x64-alpine/web/adapter.mjs` returns `-ENOSYS` for every socket import.
+The legacy `web/alpine` page has a 48-applet wasm32 BusyBox and a proven
+browser WebSocket relay, but is not the x64lang guest.
+
+## Decomposition
+
+1. **Applet inventory/build**: establish whether the x86_64-musl BusyBox tree
+   used for the x64lang lift can enable `ps`, `top`, `wget`, `ifconfig` and
+   `ping` (plus dependencies) without breaking the X4d ash/fork patches and
+   the 2 MiB c6os kernel memory limit. Build in scratch first; only replace
+   the committed guest artifact after a real shell smoke passes.
+2. **Curl boundary**: `curl` is not a BusyBox applet. Either provide the
+   legacy page's POSIX `wget`-compatible `/usr/bin/curl` wrapper (clearly not
+   libcurl, unsupported flags fail honestly) or report it as unavailable.
+   Do not pretend a missing binary works.
+3. **Browser client network**: wire the existing synchronous
+   `net-bridge.mjs`/`net-worker.bundle.js` WebSocket relay into the
+   `web/x64-alpine` adapter socket imports (`socket/connect/send/recv/
+   sendto/recvfrom/close/getsockopt/setsockopt`), keeping no-relay behavior a
+   clean documented failure and never accepting server sockets. Add page
+   relay configuration/default only from public config, never an API key.
+4. **uya-agent**: the prebuilt TUI is a one-import `linux.syscall` guest; once
+   guest sockets and DNS work, its `--probe` path must reach the local mock
+   and/or real endpoint. `--tls-verify=none` is a TLS policy, not a socket
+   substitute; report a missing relay or `-ENOSYS` as a failure, not success.
+5. **Acceptance**: `busybox --list` contains the target applets; real shell
+   commands (`ps`, `top -b -n 1`, `ifconfig`, `wget` to a local mock, `ping`
+   where relay ICMP exists) succeed or fail with explicit errors; `uya-agent`
+   reaches the configured endpoint; existing X4d/pipe2/Chromium smoke suites
+   do not regress; deploy only after the staged tree passes.
+
+## Acceptance criteria
+
+- No regression in `web/x64-alpine/tests/smoke-shell-agent-node.mjs`,
+  `smoke-pipe2-node.mjs`, or `check-shell-agent.mjs`.
+- The new guest's `busybox --list` proves `ps`, `top`, `wget`, `ifconfig`,
+  `ping` are present; real command output comes from the guest, not static
+  page text.
+- A local relay integration proves the browser path carries guest TCP bytes
+  and DNS without `-ENOSYS` on the reached path.
+- `uya-agent --probe` against a local mock (and the real endpoint when
+  credentials are available) has a real HTTP status and body; failures are
+  reported verbatim.
+- Raw TCP server sockets remain `-ENOSYS` and are documented as a browser
+  boundary.
+
+## Current status
+
+- `f5e697a` adds the tested `/c6os/full/` alternate page from `web/alpine`:
+  Chromium PASS, `crossOriginIsolated=true`, 48 BusyBox applets, curl
+  compatibility layer, procfs, and the WebSocket/DoH relay.
+- `5467395` wires the x64 adapter/worker/page socket path through the same
+  browser net bridge. The `SocketHost` unit test and real-kernel socket test
+  PASS; Node/no-relay runs remain `-ENOSYS`, and no-relay browser runs report
+  a clean failure. The x64 guest itself is still the minimal 7-applet image,
+  so a guest-side `wget` proof needs the experimental full-applet rebuild or
+  the `/full/` route.
+- The x64lang full-applet experiment reaches 47 applets and a 4,898,638 B wasm
+  artifact, but `top`/`ifconfig` still need kernel `sysinfo`/`/proc/net`
+  support and it is not shipped. The shipped x64 guest stays the minimal
+  image until that support is integrated.
+
+## Risks / boundaries
+
+- Full BusyBox x64lang lift may be too large or may hit unsupported guest
+  instructions; a failed/partial build must be reported, not turned into a
+  textual stub.
+- Browser pages cannot create listening TCP sockets; only client TCP through
+  the WebSocket relay is in scope. ICMP requires a relay `/icmp` endpoint.
+- `wget` uses BusyBox internal TLS without CA verification; `curl` remains a
+  compatibility wrapper at best, not libcurl.
+- The c6os kernel's 2 MiB linear memory and the x64lang per-process snapshot
+  size are hard constraints; applet expansion must be measured.
