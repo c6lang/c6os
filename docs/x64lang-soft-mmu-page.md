@@ -384,3 +384,27 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
   回绕时 page 0 的潜在别名；`--native --soft-mmu` 仍 trap reason 3；
   `fork_copy_level` OOM 路径父进程保持 COW-armed。item 1 的前置条件见
   NOTES-MERGED §6。
+
+#### MMU 私有状态不可达测试结果（2026-12-04）
+
+- 结论：**claim 成立，未发现别名/逃逸**。测试在 wasm32 soft-MMU 路径上：
+  - 用内容特征定位 MMU 自身线性地址（inline TLB tag=vpn+1、8192B 数组间隔、
+    pfn<<12 PTE、frame table u32[]、arena = `x64_mmu_bytes_used()`）：
+    arena `0x1c53f90`、TLB tags/entries `0x1c405d0/0x1c425d0`、
+    `0x1c3b590/0x1c3d590`、frame table `0x1e6b000`、leaf PT `0x1c66108` 等。
+  - 6 阶段矩阵（pristine / guest mmap / mprotect / fork 父子 / COW 写）：
+    对每个状态字 `translate` 失败、`load/store` 在“该 guest VA”上
+    `MMU_FAULT_UNMAPPED`、`probe_range` 为否。
+  - `[0, brk)` 的 **10,886 页别名扫描**：0 个 identity mapping、0 个映射到
+    state page；`[stateLo, brk)` 的 3,660 页没有任何一页被映射成 guest VA。
+  - guest 侧真实 lifted load/store 访问 4 个 runtime 地址：trap
+    `exit 134 / bad guest address 0x…`；映射该 VA 后只看到 0/自己的数据；
+    guest `mprotect(A)` 返回 -ENOMEM/-EINVAL 且不建立映射；guest `mmap` hint
+    落在 MMU 状态区会被忽略；image 窗口被证明是**拷贝**（fixture 写 image
+    不改变模块 `.data` 哨兵）。
+- 门禁：`mmu_sw.sh` **MMU-HOST 708 ok / 0 fail**（+501），默认产物 102/102，
+  `run.sh` 失败集逐字节一致。补丁：`/tmp/x64lang-boundary/boundary.patch`
+  （仅测试；fixture modes 20–23 与合并树冲突，最终集成需重编号）。
+- 边界：host adapter 本身是受信的（`map_backed`/`poke` 接受宿主指针）；
+  若把 `x64_mmu_*` 导出给 guest 代码，模型即失效；识别依赖 MMU 内部编码，
+  编码变化会显式失败；仅覆盖 wasm32 soft-MMU、pid 0 的页粒度扫描。
