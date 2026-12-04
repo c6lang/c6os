@@ -99,3 +99,30 @@ The x64lang-side patch is `tools/x64lang/x4d-process.patch` (baseline:
   sha `e6af2920...`, gzip copy 9,509,176 B sha `12a73061...`.
 - The public page uses the same X4d artifacts as the local Node/Chromium
   acceptance runs; no page-side shell or command API was added.
+
+## 2026-12-04 更新：软 MMU、top/ifconfig、默认日志
+
+- 两个 shipped 客户机都改为 **x64lang 软 MMU** 构建（lift `--soft-mmu`，
+  wasm 链接 `-DX64_SOFT_MMU=1` + `wasm/x64_mmu.c`）：4 KiB 页表、内联 L1
+  TLB、2 MiB block TLB、C 4-way TLB、真实 `mprotect`/fault 与 refcounted
+  COW。BusyBox 客户机仍保留 X4d fork/execve/wait4 进程模型。
+- 当前产物（替换本文上方的旧 X4d 数字）：
+  | 文件 | bytes | sha256 |
+  |---|---:|---|
+  | `web/x64-alpine/build/busybox-sh-uya.wasm` | 9,308,932 | `3b2cb3eb55b5aa2886323199fba09545dbd370ff623f4b112a83a994ba0934c8` |
+  | `web/x64-alpine/build/uya-agent-tui.wasm` | 98,324,120 | `81034cf3dbbb276829ca245c68e697b74ba318d98b4bcbd341f61cae7054e7bf` |
+  | `web/x64-alpine/build/uya-agent-tui.wasm.gz` | 10,074,581 | `71d6e3a587aa962dfff89f6d287ea4a4e8add9e4db6b5208893dc41a44a1cc6f` |
+- 页面路径仍为“每进程一个 `WebAssembly.Instance` + fork 全内存快照”：软
+  MMU 的页表/权限/COW 在进程内生效，但页帧不跨实例共享，因此不宣称页面
+  fork 已使用跨进程 COW（x64lang 运行时的 COW 核心已在
+  `docs/x64lang-wasm-mmu-opt.md` 的 W2/W2c 中验证）。
+- `top`/`ifconfig` 已可用：`top -b -n 1` 输出真实 Mem/CPU/PID 表，交互
+  `top` 可 `q`/Ctrl-C 退出；`ifconfig`/`ifconfig lo` 输出
+  `lo 127.0.0.1 Mask:255.0.0.0`。需要三个 guest 侧修复（PANDN 操作数顺序、
+  x64 runtime 未知 ioctl 参数与 `ppoll`/`mkdir`/`utimensat` 转发、软 MMU
+  栈窗口 4 KiB pad）以及页面适配器的 `SIOCGIF*`/真实 `TIOCGWINSZ`/
+  `sysinfo(99)`/fork cwd 继承修复。验收：
+  `node web/x64-alpine/tests/check-top-ifconfig-node.mjs`。
+- 页面/Worker 主机日志默认关闭；`?debug=1`（或
+  `window.__C6OS_PAGE.debug = true`）恢复，错误仍显示。见
+  `docs/x64lang-soft-mmu-page.md`。

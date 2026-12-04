@@ -60,13 +60,18 @@ browser WebSocket relay, but is not the x64lang guest.
 - `5467395` wires the x64 adapter/worker/page socket path through the same
   browser net bridge. The `SocketHost` unit test and real-kernel socket test
   PASS; Node/no-relay runs remain `-ENOSYS`, and no-relay browser runs report
-  a clean failure. The shipped x64 guest is now the 47-applet build `b7cd144`
-  with procfs-backed `ps` from `45ea64e`; `top`/`ifconfig` still expose
-  residual kernel gaps and are reported, not hidden.
-- The x64lang full-applet build now ships as the x64 guest (`b7cd144`,
-  4,898,638 B, 47 applets). Shell/TUI/pipe2/Chromium smoke pass; `ps` prints
-  its header and `top`/`ifconfig` still need the procfs/loopback-ioctl
-  integration from phase 2 before they produce real output.
+  a clean failure. The shipped x64 guest is now the 47-applet build with
+  procfs-backed `ps` from `45ea64e`.
+- **2026-12-04 resolved**: `top` and `ifconfig` now produce real guest output.
+  `top -b -n 1` reads `/proc/meminfo`/`/proc/stat` (PANDN lifter fix), uses
+  `sysinfo(99)` and the real tty winsize, and exits on `q`/Ctrl-C; `ifconfig`
+  / `ifconfig lo` print `lo 127.0.0.1 Mask:255.0.0.0` through the adapter's
+  `SIOCGIF*` control socket (no relay required). The shipped guests are also
+  software-MMU builds now. Acceptance:
+  `node web/x64-alpine/tests/check-top-ifconfig-node.mjs`; see
+  `docs/x64lang-soft-mmu-page.md` and `docs/c6os-x4d-real-process.md`.
+- The x64lang full-applet build now ships as the x64 guest (47 applets,
+  9,308,932 B soft-MMU build). Shell/TUI/pipe2/Chromium smoke pass.
 
 ## Phase 2 (in progress)
 
