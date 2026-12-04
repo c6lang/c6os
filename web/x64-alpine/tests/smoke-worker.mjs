@@ -22,11 +22,14 @@ const blob = fs.readFileSync(path.join(workerData.imageDir, manifest.blob || 'im
 const image = { manifest, blob, fs: new ImageFs(manifest, blob) };
 
 /* Node mirrors the browser Worker: prefer the gzip asset, fall back to the
- * raw .wasm if the .gz is absent or cannot be inflated. */
+ * raw .wasm only if one is actually present.  The shipped page is gz-only (the
+ * raw 115.7 MB module exceeds GitHub's 100 MB limit), so agentPath is normally
+ * absent and the gz must inflate on its own. */
 const agentAsset = await loadWasmAsset({
 	gzBytes: workerData.agentGzPath && fs.existsSync(workerData.agentGzPath)
 		? fs.readFileSync(workerData.agentGzPath) : null,
-	bytes: fs.readFileSync(workerData.agentPath),
+	bytes: workerData.agentPath && fs.existsSync(workerData.agentPath)
+		? fs.readFileSync(workerData.agentPath) : null,
 }, 'uya-agent-tui');
 
 const rt = await createRuntime({

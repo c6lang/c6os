@@ -37,8 +37,10 @@ jobs:
       - name: Check out main
         uses: actions/checkout@v4
         with:
-          # The 44.8 MB uya-agent TUI module and the 8.3 MB image are part of
-          # the page source; a plain checkout is enough (no submodules/LFS).
+          # The 11.3 MB gzip uya-agent TUI module and the 8.3 MB image are part
+          # of the page source; a plain checkout is enough (no submodules/LFS).
+          # The uya-agent module is gz-only: its raw 115.7 MB form exceeds
+          # GitHub's 100 MB per-file limit and is never committed.
           fetch-depth: 1
 
       - name: Set up Node.js
@@ -65,7 +67,6 @@ jobs:
             web/worker.js \
             web/vendor/xterm/xterm.js \
             build/busybox-sh-uya.wasm \
-            build/uya-agent-tui.wasm \
             build/uya-agent-tui.wasm.gz \
             image/image.bin
           do
@@ -120,7 +121,6 @@ jobs:
             web/worker.js \
             web/vendor/xterm/xterm.js \
             build/busybox-sh-uya.wasm \
-            build/uya-agent-tui.wasm \
             build/uya-agent-tui.wasm.gz \
             image/image.bin
           do

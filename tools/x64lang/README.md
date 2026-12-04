@@ -196,3 +196,51 @@ X4e 合成验证见仓库 `tests/x4d/fixtures/path-syscalls.c` 与
 `tests/x4d/test-path-syscalls.mjs`：fixture 逐个发出上述 17 个号，宿主断言
 路径字符串/输出缓冲区都已按线性内存偏移翻译（至少覆盖 unlink、chdir、statx、
 pread64）。
+
+## 软 MMU 性能补丁（`soft-mmu-perf.patch`）
+
+`soft-mmu-perf.patch` 是**软 MMU 优化路径 1-6** 的合并 diff（2026-12-04/05），
+配套说明见 `soft-mmu-perf-notes.md`。它**不是**上游 `0e7770b` 的独立 diff：
+基线 `/tmp/x64lang-pad` 已包含页面客户机必需的修复——
+
+- PANDN 操作数顺序（`src/x64/lower/sse.c6`，`~dst & src`）；
+- `wasm/x64_runtime.c` 的未知 ioctl 参数转发 + `ppoll(271)`/`mkdir(83)`/
+  `utimensat(280)` 转发；
+- 软 MMU 栈窗口 4 KiB pad（`src/x64/lift.c6`，`STACK_SIZE + LF_STACK_PAD`）；
+- W2c 的 1024 组内联 L1 + 2 MiB block L2 + C 4-way TLB/COW 基础。
+
+补丁内容（15 个源文件）：
+
+| 项 | 内容 |
+| --- | --- |
+| item 1 | 按需窗口（`X64_PTE_DEMAND` marker）+ per-pid plain 快路径；frames 3092→0/3，线性内存 −13.1 MB，`_start` 1.13→0.99 ms |
+| item 2 | 4096 组内联 L1 + epoch 标签 + O(1) flush；wide 18.45→14.83 ns，L2 命中 934k→4.9k，ctx switch 5.9→0.4 µs |
+| item 3 | 2 幂软 MMU 窗口 + 窗口内 guard 页（只改 soft-MMU 窗口表，默认产物不变） |
+| item 4 | 2 MiB huge chunk entry、split-on-write、huge-aware fork/range；mprotect 32 MiB 121→9 µs，fork 74→14.4 µs |
+| item 5 | per-leaf present/writable/COW bitsets；fork −9%，但 PTE 模式 mprotect +23~36%（已记录回归） |
+| item 6 | COW 每页/块失效替代全 pid flush；fork-32MiB 82.5→75.9 µs |
+| boundary | 仅测试：MMU 私有状态不可达/不可别名（6 阶段矩阵 + 10,886 页扫描） |
+
+门禁：`tests/mmu_sw.sh` **1104 ok / 0 fail**；默认（非 soft-MMU）产物
+`sha256sum -c` **102/102**；`tests/run.sh` 570 ok/1 skip/20 个既有 FAIL（集合
+逐字节一致）。未达项（item 5 的 PTE mprotect 回归、item 4 的 fork ~5 µs 目标、
+COW 3.5–4 µs/页等）在 `soft-mmu-perf-notes.md` §7 中如实列出。
+
+应用与重建（在 x64lang clone 内，基线为上述 `/tmp/x64lang-pad` 状态）：
+
+```sh
+rsync -a /tmp/x64lang-pad/ work/ && cd work
+# 补丁头是绝对树路径（/tmp/x64lang-pad/…），因此 strip 3 层：
+patch -p3 < <repo>/tools/x64lang/soft-mmu-perf.patch
+C6C=/media/winger/_dde_data/superc/c6c/build/c6c ./build.sh
+./tests/mmu_sw.sh          # 1104 ok
+sha256sum -c tests/expected/default-artifacts.sha256   # 102/102
+```
+
+补丁大小 322414 B，sha256 `e2b1d2ba…f1b07d0d`，15 文件 / 110 hunks；
+在 pristine `/tmp/x64lang-pad` 上 `patch -p3 --dry-run` 0 fail/0 fuzz，实际
+应用后逐字节复现最终树。
+
+页面两个客户机的 lift/link 配方见 `docs/x64lang-soft-mmu-page.md`（BusyBox
+`--lift-all --soft-mmu` + `X64_LINUX_ABI=1 X64_ENABLE_FORK=1 X64_SOFT_MMU=1`；
+agent `--soft-mmu` + `X64_LINUX_ABI=1 X64_SOFT_MMU=1` + 编译期 argv 头）。

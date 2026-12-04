@@ -90,14 +90,22 @@
 <script>
 /* X4c: one Alpine shell page.  The guest shell is the real x64lang-lifted
  * x86_64 Alpine BusyBox ash; its own `uya-agent` shell builtin asks c6os to
- * load/start build/uya-agent-tui.wasm into the same c6os instance.  This
- * inline object only selects files; it has no command string or JS runner.
+ * load/start the prebuilt uya-agent TUI module (gz-only delivery) into the
+ * same c6os instance.  This inline object only selects files; it has no
+ * command string or JS runner.
  * Every URL is relative so the same tree works at a server root and under
  * the GitHub project-page prefix (c6os/). */
 window.__C6OS_PAGE = {
 	title: 'c6os · Alpine shell + uya-agent',
+	/* Host debug logging is OFF by default: the dim [c6os] boot lines and the
+	 * page/Worker console logs stay silent.  Set this to true (or open the
+	 * page with ?debug=1) to see them; guest output is identical either way. */
+	debug: false,
 	guestUrl: './build/busybox-sh-uya.wasm',
-	agentUrl: './build/uya-agent-tui.wasm',
+	/* The raw uya-agent module is 115.7 MB, above GitHub's 100 MB per-file
+	 * limit, so it is not published.  The page loads the gzip copy only
+	 * (`uya-agent-tui.wasm.gz`, inflated with DecompressionStream). */
+	agentUrl: null,
 	agentGzUrl: './build/uya-agent-tui.wasm.gz',
 	c6osUrl: './c6os/build/wasm-load/c6os.wasm',
 	imageManifestUrl: './image/manifest.json',

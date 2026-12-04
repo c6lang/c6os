@@ -55,7 +55,6 @@ const FILES = [
   ['web/vendor/xterm/LICENSE', 'web/vendor/xterm/LICENSE'],
   ['web/vendor/xterm/VERSION', 'web/vendor/xterm/VERSION'],
   ['build/busybox-sh-uya.wasm', 'build/busybox-sh-uya.wasm'],
-  ['build/uya-agent-tui.wasm', 'build/uya-agent-tui.wasm'],
   ['build/uya-agent-tui.wasm.gz', 'build/uya-agent-tui.wasm.gz'],
   ['image/manifest.json', 'image/manifest.json'],
   ['image/image.bin', 'image/image.bin'],
@@ -127,7 +126,6 @@ const REQUIRED = [
   'web/net-worker.bundle.js',
   'web/vendor/xterm/xterm.js',
   'build/busybox-sh-uya.wasm',
-  'build/uya-agent-tui.wasm',
   'build/uya-agent-tui.wasm.gz',
   'image/image.bin',
 ];
@@ -151,7 +149,6 @@ const FULL_TEXT_FILES = ['index.html', 'alpine-page.js', 'tty-layout.mjs'];
 
 const WASM_MIN_BYTES = {
   'build/busybox-sh-uya.wasm': 100000,
-  'build/uya-agent-tui.wasm': 1000000,
   'c6os/build/wasm-load/c6os.wasm': 10000,
 };
 
@@ -166,12 +163,15 @@ const JS_BUNDLE_PROLOGUE = /^\s*(?:"use strict"|'use strict')\s*;/;
 
 /* Gzip delivery assets: the browser fetches these as ordinary files and
  * inflates them in JS (GitHub Pages has no content-encoding negotiation), so
- * the deploy gate must prove the magic and that each .gz inflates byte-for-
- * byte to its raw .wasm sibling. */
+ * the deploy gate must prove the magic, that each .gz inflates, and that the
+ * expanded bytes match the expected size + sha256.  The uya-agent module is
+ * gz-only: its 115.7 MB raw form exceeds GitHub's 100 MB per-file limit, so no
+ * raw sibling exists (or is allowed) to compare against. */
 const GZIP_ASSETS = {
   'build/uya-agent-tui.wasm.gz': {
-    raw: 'build/uya-agent-tui.wasm',
     minBytes: 1000000,
+    expandedBytes: 115719512,
+    expandedSha256: '6bae96fadacfe6066fcb15e5a4cf6e05a10e2b30f65fc0bef997a742522d88ab',
   },
 };
 
@@ -413,20 +413,20 @@ async function main(argv) {
         gz.subarray(0, 2).toString('hex') + '; expected 1f8b)');
     }
     if (gz.length < spec.minBytes) throw new Error(rel + ' is truncated (' + gz.length + ' B)');
-    const raw = await fsp.readFile(path.join(SRC, spec.raw));
-    if (gz.length >= raw.length) {
-      throw new Error(rel + ' (' + gz.length + ' B) is not smaller than ' + spec.raw +
-        ' (' + raw.length + ' B)');
-    }
     let expanded;
     try {
       expanded = gunzipSync(gz);
     } catch (err) {
       throw new Error(rel + ' does not gunzip: ' + ((err && err.message) || err));
     }
-    if (expanded.length !== raw.length || sha256(expanded) !== sha256(raw)) {
-      throw new Error(rel + ' does not inflate byte-for-byte to ' + spec.raw +
-        ' (got ' + expanded.length + ' B)');
+    if (expanded.length !== spec.expandedBytes) {
+      throw new Error(rel + ' inflates to ' + expanded.length + ' B; expected ' +
+        spec.expandedBytes + ' B');
+    }
+    const gotSha = sha256(expanded);
+    if (gotSha !== spec.expandedSha256) {
+      throw new Error(rel + ' inflates to sha256 ' + gotSha + '; expected ' +
+        spec.expandedSha256);
     }
   }
 
@@ -541,11 +541,12 @@ async function main(argv) {
     hashes.push(rel + ' sha256=' + sha256(await fsp.readFile(path.join(dist, rel))));
   }
   hashes.push('full/image/bin/busybox sha256=' + sha256(fullBusybox));
-  const rawAgent = await fsp.stat(path.join(dist, 'build/uya-agent-tui.wasm'));
-  const gzAgent = await fsp.stat(path.join(dist, 'build/uya-agent-tui.wasm.gz'));
+  const agentGzRel = 'build/uya-agent-tui.wasm.gz';
+  const gzAgent = await fsp.stat(path.join(dist, agentGzRel));
   const netWorker = await fsp.stat(path.join(dist, 'web/net-worker.bundle.js'));
-  log('agent delivery: raw=' + rawAgent.size + ' B gzip=' + gzAgent.size + ' B (' +
-    (100 * gzAgent.size / rawAgent.size).toFixed(2) + '% of raw)');
+  log('agent delivery: ' + agentGzRel + ' ' + gzAgent.size + ' B -> ' +
+    GZIP_ASSETS[agentGzRel].expandedBytes + ' B expanded, gz-only (the raw module ' +
+    'exceeds the GitHub 100 MB per-file limit and is not in the repo)');
   log('x64 net bridge: web/net-worker.bundle.js ' + netWorker.size + ' B (JS bundle)');
   log('full page: ' + FULL_FILES.length + ' page files + ' + FULL_SHARED_FILES.length +
     ' shared + image/' + fullImage.files.length + ' files + ' + FULL_LICENSE_FILES.length +
