@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
+<title>wasm-linux Alpine BusyBox + apk TTY</title>
+<link rel="stylesheet" href="./vendor/xterm/xterm.css">
+<style>
+	:root { color-scheme: dark; --bg:#0d1117; --panel:#161b22; --fg:#e6edf3;
+	         --dim:#8b949e; --line:#30363d; --accent:#9ecbff; --bad:#f85149; }
+	* { box-sizing: border-box; }
+	body { margin:0; padding:14px 18px 22px; background:var(--bg); color:var(--fg);
+	       font:13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+	h1 { font-size:16px; margin:0 0 2px; color:var(--accent); font-weight:600; }
+	.sub { color:var(--dim); margin-bottom:10px; }
+	#banner { display:inline-block; padding:2px 9px; border-radius:6px;
+	          background:#21262d; border:1px solid var(--line); font-weight:700;
+	          letter-spacing:.02em; }
+	#banner.running, #banner.starting { color:#d29922; border-color:#d29922; }
+	#banner.done { color:#3fb950; border-color:#3fb950; }
+	#banner.failed { color:var(--bad); border-color:var(--bad); }
+	.rowline { display:flex; gap:16px; flex-wrap:wrap; color:var(--dim);
+	           margin:8px 0 10px; align-items:center; }
+	.rowline b { color:var(--fg); font-weight:600; }
+	#termwrap { background:#000; border:1px solid var(--line); border-radius:8px;
+	            padding:6px; display:inline-block; max-width:100%; }
+	#term { width:900px; height:540px; }
+	#err { margin-top:12px; padding:10px 12px; border:1px solid var(--bad);
+	       border-radius:8px; background:#1b1113; color:#ffb4ab;
+	       white-space:pre-wrap; word-break:break-word; }
+	footer { margin-top:12px; color:var(--dim); max-width:1000px; }
+	footer p { margin:6px 0; }
+	footer code { color:var(--fg); }
+	#relay-input { background:#0d1117; color:var(--fg); border:1px solid var(--line);
+	               border-radius:5px; padding:2px 6px; font:inherit; width:320px; }
+	#relay-save { background:#21262d; color:var(--fg); border:1px solid var(--line);
+	              border-radius:5px; padding:2px 9px; font:inherit; cursor:pointer; }
+	#net-hint { color:var(--dim); }
+</style>
+<!-- GitHub Pages cannot send COOP/COEP; this registers itself only when the
+     document is not already cross-origin isolated. -->
+<script src="./coi-serviceworker.js"></script>
+<script src="./vendor/xterm/xterm.js"></script>
+<!-- Build-time page defaults (window.__B3_DEFAULTS__, e.g. the public relay).
+     The committed copy is an empty stub; the deploy step regenerates it from
+     PAGES_* and the page reads relayUrl only as a fallback. -->
+<script src="./config.js"></script>
+</head>
+<body>
+<h1>wasm-linux Alpine BusyBox + apk in the browser (pure wasm)</h1>
+<div class="sub">
+	<span id="banner">BOOT</span>
+	&nbsp; real BusyBox v1.38.0 ash plus real apk-tools 2.14.13 (wasm32) from
+	<code>build/wasm-linux/sh-async.wasm</code> and
+	<code>build/wasm-apk/apk.wasm</code>, running under
+	<code>tools/wasm-linux/linux-host.mjs</code> inside a Worker &mdash;
+	no emulator, no remote terminal.
+</div>
+<div class="rowline">
+	<span>tty <b id="kv-cols">-</b>&times;<b id="kv-rows">-</b></span>
+	<span>guest bytes <b id="kv-bytes">0</b></span>
+	<span>stage <b id="kv-stage">boot</b></span>
+</div>
+<div class="rowline">
+	<span>relay <input id="relay-input" type="text" spellcheck="false"
+		placeholder="wss://relay.example/connect" autocomplete="off"></span>
+	<button id="relay-save" type="button">Save relay</button>
+	<span id="net-state">network: not configured</span>
+</div>
+<div id="termwrap"><div id="term"></div></div>
+<pre id="err" hidden></pre>
+<footer>
+	<p>
+		Input is edited by this page: printable characters are echoed locally and
+		buffered until Enter sends the whole line through the SharedArrayBuffer
+		input ring. Full-screen commands (<code>top</code>, <code>vi</code>,
+		<code>less</code>, <code>more</code>) switch to raw key passthrough, so
+		<code>q</code>, <code>ESC</code> sequences and <code>Ctrl+C</code> reach
+		the guest immediately. In normal line editing, <code>Ctrl+C</code> is
+		also a real interrupt: the Worker's TTY line discipline consumes the
+		VINTR byte and signals the foreground guest process. The guest has no
+		kernel PTY, so it cannot echo for you. Guest fd 1/2 bytes come back
+		through the output ring; click the terminal if it is not focused.
+	</p>
+	<p>
+		<code>help</code> (or <code>?</code>) shows the 48 BusyBox applets plus
+		the separate <code>apk</code> binary, and <code>busybox --list</code>
+		(or <code>ls /bin; ls /usr/bin</code>) is the guest's own list.
+		<code>/usr/bin/apk</code> is real apk-tools 2.14.13 (wasm32) and
+		<code>/repo/wasm</code> is a local wasm-only package repository:
+		<code>apk add --allow-untrusted --repository /repo/wasm hello</code>,
+		then <code>hello</code>, <code>apk info</code>, <code>apk del hello</code>.
+		Official Alpine x86_64 packages are not usable here: x86 ELF cannot run
+		in this wasm guest. <code>wget</code> is built in (HTTP and HTTPS) and
+		<code>git</code> is absent.
+		<code>clear</code> clears the screen locally. Local echo and the help
+		text are page UI, not guest output.
+	</p>
+	<p>
+		<code>Tab</code> completion is handled by this page (it never sends a Tab
+		byte to the guest): command names use the applet list, paths use the
+		image manifest and the cwd learned from the real prompt.
+		<code>ls</code> colors files with real ANSI SGR from <code>LS_COLORS</code>
+		and <code>TERM</code>. <code>curl</code> is a
+		<code>/usr/bin/curl</code> wget-compatible subset over the real
+		<code>/bin/wget</code> (not libcurl): <code>curl -sS URL</code>,
+		<code>-o FILE</code>, <code>-O</code>, <code>-L</code>, <code>-k</code>,
+		<code>--version</code> and <code>--help</code> work; unsupported
+		<code>-X/-d/-H/-I/-u/--json</code> exit 2 instead of being ignored.
+		<code>ifconfig</code> shows only the guest virtual <code>lo</code>
+		(127.0.0.1/8); <code>ping</code> uses the relay ICMP endpoint when one is
+		configured and otherwise reports a clean unavailable error, never a fake
+		RTT.
+	</p>
+	<p id="net-hint">
+		Network: <code>nslookup</code> resolves names over DNS-over-HTTPS
+		(configure the endpoint with <code>?doh=https://…/dns-query</code>).
+		External TCP (<code>nc</code>, <code>wget</code>) needs a
+		WebSocket&nbsp;&rarr;&nbsp;TCP relay: set one with
+		<code>?relay=wss://…/connect</code> or the relay field above; without a
+		relay it reports a clean error instead of hanging. HTTP stays plaintext
+		all the way to the relay, and HTTPS uses BusyBox's internal TLS
+		<b>without certificate verification</b> &mdash; this is not a secure
+		general-purpose client. The guest's virtual <code>/etc/resolv.conf</code>
+		points at 127.0.0.1:53, which the Worker answers; no guest binary
+		dials DNS directly.
+	</p>
+	<p>
+		<a href="./agent.html">uya-agent TUI</a> &mdash; the separate terminal
+		agent page (also reachable as <code>agent.html</code> next to this one).
+		This Alpine page stays the plain wasm guest shell.
+	</p>
+	<p>
+		<a href="./licenses/NOTICE.md">Licenses and notices</a> for BusyBox,
+		apk-tools, musl, the wasm package and this page.
+	</p>
+</footer>
+<script type="module" src="./alpine-page.js?v=13"></script>
+</body>
+</html>

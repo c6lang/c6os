@@ -348,6 +348,7 @@ import {
 			ctrlInts: TTY_LAYOUT.ctrlInts,
 			cols: status.cols,
 			rows: status.rows,
+			relayUrl: window.__C6OS_PAGE && window.__C6OS_PAGE.relayUrl,
 			c6osUrl: assetUrl(PAGE.c6osUrl, '../c6os/build/wasm-load/c6os.wasm'),
 			guestUrl: assetUrl(PAGE.guestUrl, '../build/busybox-sh-uya.wasm'),
 			agentUrl: PAGE.agentUrl === null ? null : assetUrl(PAGE.agentUrl, '../build/uya-agent-tui.wasm'),

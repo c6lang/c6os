@@ -16,6 +16,9 @@ Pages root page and is served under the repository project prefix:
     web/adapter.mjs                     c6os <-> x86_64 linux.syscall adapter
     web/vfs.mjs                         image.bin VFS
     web/tty-host.mjs                    SAB tty line discipline host
+    web/net-host.mjs                    c6os socket imports -> synchronous net bridge
+    web/net-bridge.mjs                  SAB RPC bridge to the nested network Worker
+    web/net-worker.bundle.js            generated WebSocket relay + DoH Worker
     web/tty-layout.mjs                  SAB layout shared by page and Worker
     web/vendor/xterm/                   vendored xterm.js 5.x (MIT)
     build/busybox-sh-uya.wasm           x64lang Alpine BusyBox ash (1,822,611 B)
@@ -57,6 +60,28 @@ gets `crossOriginIsolated === true` and `SharedArrayBuffer` on the reload.
 There is no page-side command API: every byte typed in xterm travels through
 the shared-memory IN ring to the c6os tty host and the guest's `read(2)`.
 
+## Browser network bridge
+
+The x64 page starts a browser net bridge when `window.__C6OS_PAGE.relayUrl`
+is configured (the committed page uses the public
+`wss://relay.ersunfu.cn/public`).  `web/worker.js` creates the nested
+`web/net-worker.bundle.js` through `web/net-bridge.mjs`, and `web/adapter.mjs`
+routes guest socket imports through `web/net-host.mjs` into that bridge.  With
+no relay configured, or where no Worker is available (the Node smoke), the
+bridge is absent and every socket entry point remains a clean `-ENOSYS`
+failure: the page never fabricates a successful connection.
+
+## Alternate full-feature route: `/c6os/full/`
+
+The build also stages the committed `web/alpine/` page under `full/`: the
+48-BusyBox-applet wasm32 Alpine shell with `ps`, `top`, `wget`, `ifconfig`,
+`ping`, the `apk` package manager, the `curl` wrapper, procfs and the
+WebSocket/DoH net bridge.  The link in this page's HUD (`full tools`) opens
+`./full/index.html`; `full/config.js` carries only the public relay default
+(overridable with `PAGES_RELAY_URL` at build time), and `full/agent.html`
+redirects back to this page because the actual uya-agent TUI lives here.  The
+main x64 guest, its adapter and its sockets are unchanged.
+
 ## Build and test
 
 ```sh
@@ -70,6 +95,10 @@ node web/x64-alpine/tests/smoke-shell-agent-node.mjs
 # Headless Chromium against http://127.0.0.1:<port>/c6os/ (GitHub Pages
 # semantics: no COOP/COEP headers; isolation comes from coi-serviceworker).
 node web/x64-alpine/tests/check-shell-agent.mjs
+
+# Headless Chromium for the alternate 48-applet wasm32 page at /c6os/full/:
+# worker + crossOriginIsolated + BusyBox v1.38.0 + guest echo.
+node web/x64-alpine/tests/check-full-page.mjs
 ```
 
 ## Provenance

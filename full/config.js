@@ -1,0 +1,1 @@
+window.__B3_DEFAULTS__ = Object.freeze({"relayUrl":"https://relay.ersunfu.cn/public"});
