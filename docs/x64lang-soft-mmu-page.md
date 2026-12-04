@@ -262,3 +262,29 @@ TLB + page walk）基础上补齐并量化：
   并记录。
 - `/tmp` 树为共享工作副本：只在独立 scratch 目录构建，不改动原树。
 - 日志关闭会削弱现场诊断，debug 开关与错误路径必须保留。
+### R4 基线与实施顺序（2026-12-04，P0 完成）
+
+基线（/tmp/x64lang-pad，`tests/mmu_sw.sh` 207 ok/0 fail）：
+- 每访问 p50/p95 ns：hot 8 页 8.68/9.43；cold 1024 页 8.11/9.53；
+  wide 8 MiB/2048 页 17.89/19.73（L1 1024 组冲突，L2 命中 934,480）。
+- 纯计算 floor 3.26 ns；内联 L1 命中 ≈1.1 ns；默认窗口路径 ≈2.0 ns。
+- 启动：hello-mmu bootstrap 3092 帧 = 12.66 MB，线性内存 29.75→45.02 MB，
+  `_start` 1.13 ms；fork 32 MiB 79.7 µs（零帧复制）；mprotect 32 MiB
+  123.2 µs；COW 首次写 3223 ns/页。
+- 默认非 MMU 产物 manifest：
+  `/tmp/x64lang-perf-base/logs/default-artifacts.sha256`（99 个产物）；
+  `tests/run.sh` 570 ok/1 skip/20 FAIL 为 decoder/diagnostic 层既有失败，
+  不是本次六项引入。
+
+结论：MMU 每访问成本已经很便宜（约 1–2 ns），**剩余大项是 L1 容量
+（item 2）、内存/启动（item 1）、COW 失效范围（item 6）**，以及
+mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 1 的
+前置。实施顺序：**2 → 1 → 6 → 5 → 4 → 3**（2/3/6 可并行，1 依赖 2+3，
+4/5 同核顺序，3 最后合入）。
+
+当前波次：
+- Wave 1（并行，各自独立树 + patch）：item 2（4096 组 L1 + epoch）、
+  item 3（2 幂窗口 + guard，仅 soft-MMU 窗口表）、item 6（COW 每页失效）。
+- Wave 2：合并 Wave 1 后做 item 1（惰性/按需窗口 + per-pid plain 快路径）。
+- Wave 3：item 4（huge pages）→ item 5（稀疏/dirty bitset）。
+- 合并后重建 BusyBox/agent 软 MMU 产物并重跑页面全量验收。
