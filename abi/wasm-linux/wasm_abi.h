@@ -142,6 +142,7 @@ i64 linux_sig_pending(void);
 #define LX_ENAMETOOLONG 36
 #define LX_ENOTEMPTY 39
 #define LX_ELOOP   40
+#define LX_ESPIPE  29
 #endif
 #define WASM_EBADF      LX_EBADF
 #define WASM_EFAULT     LX_EFAULT
@@ -167,6 +168,7 @@ i64 linux_sig_pending(void);
 #define WASM_ENAMETOOLONG LX_ENAMETOOLONG
 #define WASM_ENOTEMPTY  LX_ENOTEMPTY
 #define WASM_ELOOP      LX_ELOOP
+#define WASM_ESPIPE     LX_ESPIPE
 
 /* ---- 信号（规范入口 rt_sigaction(13)/rt_sigprocmask(14)/kill(62)）------ */
 /* SIG_DFL/SIG_IGN 是 handler 的两个特殊值；SA_RESTORER/SA_RESTART 必须
@@ -199,8 +201,12 @@ i64 linux_sig_pending(void);
 #define WASM_AT_FDCWD     (-100)
 #define WASM_AT_SYMLINK_NOFOLLOW 0x100
 #define WASM_AT_EACCESS   0x200
+/* unlinkat(263): the same bit as AT_EACCESS, but only for that call. */
+#define WASM_AT_REMOVEDIR 0x200
 #define WASM_AT_NO_AUTOMOUNT 0x800
 #define WASM_AT_EMPTY_PATH 0x1000
+/* statx(332): AT_STATX_SYNC_TYPE mask (SYNC_AS_STAT / FORCE_SYNC / DONT_SYNC). */
+#define WASM_AT_STATX_SYNC_TYPE 0x6000
 #define WASM_R_OK         4u
 #define WASM_W_OK         2u
 #define WASM_X_OK         1u

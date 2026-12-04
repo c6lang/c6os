@@ -166,3 +166,33 @@ git apply         tools/x64lang/x4d-process.patch
 补丁只覆盖 `wasm/x64_runtime.c` 与 `wasm/x64_mmu.c`；BusyBox 源码侧的
 `APPLET(ls)`/`exitcmd→_exit` 改动见
 `tools/wasm-linux/busybox-patches/x4d-ash-fork.patch`。
+
+## X4e 路径类系统调用补丁（`x4d-path-syscalls.patch`）
+
+`x4d-path-syscalls.patch` 是 **X4e 路径类转发**在 x64lang 侧的增量 diff，基线
+与 `x4d-process.patch` 相同（`/tmp/x64lang-wasmopt5`），但应在
+`x4d-process.patch` **之后**应用（两者是同一基线上的补丁系列）。只改
+`wasm/x64_runtime.c`，新增 17 个显式 case：
+
+```
+17 pread64, 80 chdir, 81 fchdir, 82 rename, 87 unlink, 88 symlink,
+90 chmod, 91 fchmod, 95 umask, 137 statfs, 138 fstatfs, 263 unlinkat,
+264 renameat, 266 symlinkat, 268 fchmodat, 316 renameat2, 332 statx
+```
+
+每个路径参数都经 `sys_path_len()`（逐字节 `x64_addr()`）再 `x64_check_range()`，
+随后转成 wasm 线性内存偏移；`statfs`（120 B）与 `statx`（256 B）的输出结构走
+`x64_out_ptr()`/`x64_out_ok()`，与 `stat`/`newfstatat` 相同。指针未翻译的号
+不会被放行，未知号仍由 `__x64_syscall()` 默认返回 `-ENOSYS`。
+
+```sh
+git apply --check tools/x64lang/x4d-process.patch
+git apply         tools/x64lang/x4d-process.patch
+git apply --check tools/x64lang/x4d-path-syscalls.patch
+git apply         tools/x64lang/x4d-path-syscalls.patch
+```
+
+X4e 合成验证见仓库 `tests/x4d/fixtures/path-syscalls.c` 与
+`tests/x4d/test-path-syscalls.mjs`：fixture 逐个发出上述 17 个号，宿主断言
+路径字符串/输出缓冲区都已按线性内存偏移翻译（至少覆盖 unlink、chdir、statx、
+pread64）。

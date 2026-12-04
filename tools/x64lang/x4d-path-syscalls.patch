@@ -1,0 +1,294 @@
+--- a/wasm/x64_runtime.c
++++ b/wasm/x64_runtime.c
+@@ -250,6 +250,7 @@
+ #define X64_NR_MUNMAP        11
+ #define X64_NR_BRK           12
+ #define X64_NR_IOCTL         16
++#define X64_NR_PREAD64       17
+ #define X64_NR_WRITEV        20
+ #define X64_NR_DUP           32
+ #define X64_NR_DUP2          33
+@@ -268,7 +269,17 @@
+ #define X64_NR_GETSOCKOPT    55
+ #define X64_NR_FCNTL         72
+ #define X64_NR_GETCWD        79
++#define X64_NR_CHDIR         80
++#define X64_NR_FCHDIR        81
++#define X64_NR_RENAME        82
++#define X64_NR_UNLINK        87
++#define X64_NR_SYMLINK       88
++#define X64_NR_CHMOD         90
++#define X64_NR_FCHMOD        91
++#define X64_NR_UMASK         95
+ #define X64_NR_GETTIMEOFDAY  96
++#define X64_NR_STATFS       137
++#define X64_NR_FSTATFS      138
+ #define X64_NR_EXIT          60
+ #define X64_NR_ARCH_PRCTL   158
+ #define X64_NR_GETDENTS64   217
+@@ -278,8 +289,14 @@
+ #define X64_NR_MODULE_RUN 0x434F5301ll
+ #define X64_NR_OPENAT       257
+ #define X64_NR_NEWFSTATAT   262
++#define X64_NR_UNLINKAT     263
++#define X64_NR_RENAMEAT     264
++#define X64_NR_SYMLINKAT    266
+ #define X64_NR_READLINKAT   267
++#define X64_NR_FCHMODAT     268
+ #define X64_NR_DUP3         292
++#define X64_NR_RENAMEAT2    316
++#define X64_NR_STATX        332
+ #define X64_NR_FACCESSAT2   439
+ 
+ /* arch_prctl(2) codes, <asm/prctl.h> on x86-64. */
+@@ -3035,6 +3052,8 @@
+ 
+ #define X64_PATH_MAX     4096
+ #define X64_STAT_SIZE    144
++#define X64_STATFS_SIZE  120
++#define X64_STATX_SIZE   256
+ #define X64_POLLFD_SIZE  8
+ #define X64_POLL_MAX     65536 /* the bridge scratch holds 512 KiB of pollfd */
+ #define X64_TERMIOS_SIZE 36
+@@ -3133,6 +3152,196 @@
+                                flags, 0, 0);
+ }
+ 
++/* X4e path-mutation and metadata forwarding.  Every path operand is walked
++ * byte by byte through x64_addr() by sys_path_len(), then the whole string
++ * range is checked once; output structures go through x64_out_ptr()/
++ * x64_out_ok() the same way stat/newfstatat does.  The host bridge therefore
++ * only ever sees wasm linear-memory offsets. */
++static i64 sys_path_offset(i64 path)
++{
++    i64 n = sys_path_len(path);
++
++    if (n < 0)
++        return n;
++    x64_check_range(path, n + 1);
++    return linux_offset(x64_addr(path, n + 1));
++}
++
++static i64 sys_pread64(i64 fd, i64 buf, i64 count, i64 pos)
++{
++    if (count < 0)
++        return X64_EINVAL;
++    if (count == 0)
++        return 0;
++    if (fd < 0 || fd > 0xffff)
++        return X64_EBADF;
++    x64_check_range(buf, count);
++    if (!x64_out_ok((u64)buf, (u64)count))
++        return X64_EFAULT;
++    return __x64_linux_syscall(X64_NR_PREAD64, fd,
++                               linux_offset(x64_out_ptr(buf, count)), count,
++                               pos, 0, 0);
++}
++
++static i64 sys_chdir(i64 path)
++{
++    i64 p = sys_path_offset(path);
++
++    if (p < 0)
++        return p;
++    return __x64_linux_syscall(X64_NR_CHDIR, p, 0, 0, 0, 0, 0);
++}
++
++static i64 sys_rename(i64 oldpath, i64 newpath)
++{
++    i64 from = sys_path_offset(oldpath);
++    i64 to;
++
++    if (from < 0)
++        return from;
++    to = sys_path_offset(newpath);
++    if (to < 0)
++        return to;
++    return __x64_linux_syscall(X64_NR_RENAME, from, to, 0, 0, 0, 0);
++}
++
++static i64 sys_unlink(i64 path)
++{
++    i64 p = sys_path_offset(path);
++
++    if (p < 0)
++        return p;
++    return __x64_linux_syscall(X64_NR_UNLINK, p, 0, 0, 0, 0, 0);
++}
++
++static i64 sys_symlink(i64 target, i64 linkpath)
++{
++    i64 t = sys_path_offset(target);
++    i64 l;
++
++    if (t < 0)
++        return t;
++    l = sys_path_offset(linkpath);
++    if (l < 0)
++        return l;
++    return __x64_linux_syscall(X64_NR_SYMLINK, t, l, 0, 0, 0, 0);
++}
++
++static i64 sys_chmod(i64 path, i64 mode)
++{
++    i64 p = sys_path_offset(path);
++
++    if (p < 0)
++        return p;
++    return __x64_linux_syscall(X64_NR_CHMOD, p, mode, 0, 0, 0, 0);
++}
++
++static i64 sys_statfs(i64 path, i64 buf)
++{
++    i64 p;
++    i64 b;
++
++    if (buf == 0)
++        return X64_EFAULT;
++    x64_check_range(buf, X64_STATFS_SIZE);
++    if (!x64_out_ok((u64)buf, X64_STATFS_SIZE))
++        return X64_EFAULT;
++    p = sys_path_offset(path);
++    if (p < 0)
++        return p;
++    b = linux_offset(x64_out_ptr(buf, X64_STATFS_SIZE));
++    return __x64_linux_syscall(X64_NR_STATFS, p, b, 0, 0, 0, 0);
++}
++
++static i64 sys_fstatfs(i64 fd, i64 buf)
++{
++    if (buf == 0)
++        return X64_EFAULT;
++    x64_check_range(buf, X64_STATFS_SIZE);
++    if (!x64_out_ok((u64)buf, X64_STATFS_SIZE))
++        return X64_EFAULT;
++    return __x64_linux_syscall(X64_NR_FSTATFS, fd,
++                               linux_offset(x64_out_ptr(buf, X64_STATFS_SIZE)),
++                               0, 0, 0, 0);
++}
++
++static i64 sys_unlinkat(i64 dirfd, i64 path, i64 flags)
++{
++    i64 p = sys_path_offset(path);
++
++    if (p < 0)
++        return p;
++    return __x64_linux_syscall(X64_NR_UNLINKAT, dirfd, p, flags, 0, 0, 0);
++}
++
++static i64 sys_renameat(i64 olddirfd, i64 oldpath, i64 newdirfd, i64 newpath)
++{
++    i64 from = sys_path_offset(oldpath);
++    i64 to;
++
++    if (from < 0)
++        return from;
++    to = sys_path_offset(newpath);
++    if (to < 0)
++        return to;
++    return __x64_linux_syscall(X64_NR_RENAMEAT, olddirfd, from, newdirfd, to,
++                               0, 0);
++}
++
++static i64 sys_symlinkat(i64 target, i64 newdirfd, i64 linkpath)
++{
++    i64 t = sys_path_offset(target);
++    i64 l;
++
++    if (t < 0)
++        return t;
++    l = sys_path_offset(linkpath);
++    if (l < 0)
++        return l;
++    return __x64_linux_syscall(X64_NR_SYMLINKAT, t, newdirfd, l, 0, 0, 0);
++}
++
++static i64 sys_fchmodat(i64 dirfd, i64 path, i64 mode, i64 flags)
++{
++    i64 p = sys_path_offset(path);
++
++    if (p < 0)
++        return p;
++    return __x64_linux_syscall(X64_NR_FCHMODAT, dirfd, p, mode, flags, 0, 0);
++}
++
++static i64 sys_renameat2(i64 olddirfd, i64 oldpath, i64 newdirfd, i64 newpath,
++                         i64 flags)
++{
++    i64 from = sys_path_offset(oldpath);
++    i64 to;
++
++    if (from < 0)
++        return from;
++    to = sys_path_offset(newpath);
++    if (to < 0)
++        return to;
++    return __x64_linux_syscall(X64_NR_RENAMEAT2, olddirfd, from, newdirfd, to,
++                               flags, 0);
++}
++
++static i64 sys_statx(i64 dirfd, i64 path, i64 flags, i64 mask, i64 buf)
++{
++    i64 p;
++
++    if (buf == 0)
++        return X64_EFAULT;
++    x64_check_range(buf, X64_STATX_SIZE);
++    if (!x64_out_ok((u64)buf, X64_STATX_SIZE))
++        return X64_EFAULT;
++    p = sys_path_offset(path);
++    if (p < 0)
++        return p;
++    return __x64_linux_syscall(X64_NR_STATX, dirfd, p, flags, mask,
++                               linux_offset(x64_out_ptr(buf, X64_STATX_SIZE)),
++                               0);
++}
++
+ static i64 sys_access_path(i64 path, i64 mode)
+ {
+     i64 n = sys_path_len(path);
+@@ -3621,6 +3830,44 @@
+         return sys_fstat(a1, a2);
+     case X64_NR_NEWFSTATAT:
+         return sys_newfstatat(a1, a2, a3, a4);
++    /* X4e: path-mutation and metadata syscalls.  The pointer operands are
++     * already translated by the sys_* helpers above; a number the pinned
++     * kernel does not implement yet simply comes back as -ENOSYS from that
++     * one import instead of being rejected here before validation. */
++    case X64_NR_PREAD64:
++        return sys_pread64(a1, a2, a3, a4);
++    case X64_NR_CHDIR:
++        return sys_chdir(a1);
++    case X64_NR_FCHDIR:
++        return __x64_linux_syscall(X64_NR_FCHDIR, a1, 0, 0, 0, 0, 0);
++    case X64_NR_RENAME:
++        return sys_rename(a1, a2);
++    case X64_NR_UNLINK:
++        return sys_unlink(a1);
++    case X64_NR_SYMLINK:
++        return sys_symlink(a1, a2);
++    case X64_NR_CHMOD:
++        return sys_chmod(a1, a2);
++    case X64_NR_FCHMOD:
++        return __x64_linux_syscall(X64_NR_FCHMOD, a1, a2, 0, 0, 0, 0);
++    case X64_NR_UMASK:
++        return __x64_linux_syscall(X64_NR_UMASK, a1, 0, 0, 0, 0, 0);
++    case X64_NR_STATFS:
++        return sys_statfs(a1, a2);
++    case X64_NR_FSTATFS:
++        return sys_fstatfs(a1, a2);
++    case X64_NR_UNLINKAT:
++        return sys_unlinkat(a1, a2, a3);
++    case X64_NR_RENAMEAT:
++        return sys_renameat(a1, a2, a3, a4);
++    case X64_NR_SYMLINKAT:
++        return sys_symlinkat(a1, a2, a3);
++    case X64_NR_FCHMODAT:
++        return sys_fchmodat(a1, a2, a3, a4);
++    case X64_NR_RENAMEAT2:
++        return sys_renameat2(a1, a2, a3, a4, a5);
++    case X64_NR_STATX:
++        return sys_statx(a1, a2, a3, a4, a5);
+     case X64_NR_GETDENTS64:
+         return sys_getdents64(a1, a2, a3);
+     case X64_NR_ACCESS:

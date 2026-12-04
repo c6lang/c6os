@@ -52,6 +52,8 @@ extern i32 c6_wasm_fs_close(i32 fd);
 extern i32 c6_wasm_fs_fstat(i32 fd, u32 st);
 extern i64 c6_wasm_fs_lseek(i32 fd, i64 off, i32 whence);
 extern i32 c6_wasm_fs_getcwd(u32 buf, u32 len);
+/* pread64(17)：从宿主文件对象的给定偏移读，不改变 fd 的当前位置。 */
+extern i32 c6_wasm_fs_pread64(i32 fd, u32 buf, u32 len, i64 off);
 
 #define WASM_NS_PER_SEC 1000000000ll
 #define WASM_NS_PER_TICK ((u64)WASM_NS_PER_SEC / (u64)C6OS_TICK_HZ)
@@ -454,6 +456,28 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
             return (i64)(-WASM_EFAULT);
         }
         return (i64)obj_read(obj, (u32)a1, len);
+    }
+    /* pread64(17)：与 read 共用文件对象表，但显式 offset 且不动 fd 位置。 */
+    if (nr == 17) {
+        i32 fd = (i32)a0;
+        u32 obj = fd_obj(fd);
+        u32 len = (u32)a2;
+        if (obj == 0u) {
+            return (i64)(-WASM_EBADF);
+        }
+        if (g_obj_kind[obj] != OBJ_FILE) {
+            return (i64)(-WASM_ESPIPE);
+        }
+        if (len != 0u && (u32)a1 == 0u) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if (range_ok((u32)a1, len) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        if (a3 < 0ll) {
+            return (i64)(-WASM_EINVAL);
+        }
+        return (i64)c6_wasm_fs_pread64(g_obj_hostfd[obj], (u32)a1, len, a3);
     }
     /* dup/dup2/dup3：复制**描述符**，对象引用计数 +1。 */
     if (nr == (i64)WASM_LX_SYS_dup) {
