@@ -429,3 +429,23 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
   `x64_mmu_translate` 对 demand 页故意报 “no translation”；4096 L1 下
   16 MiB 以内 image 常驻 L1，plain 块主要在冷触达/flush 后生效，收益主要在
   frames/memory/startup。
+
+#### Wave 3 item 4 / item 5 结果（2026-12-04，PARTIAL）
+
+- **item 4（huge 2 MiB chunk entry）**：功能与门禁 PASS。
+  `X64_PTE_HUGE` chunk entry + `chunk_lookup/demote`、huge-aware
+  `mmu_resolve`（split-on-write 只复制 1 页）、range 引擎整块 mprotect/unmap、
+  huge-aware fork（帧 refcount 精确）。数据：32 MiB map 的 pool tables
+  19→3；mprotect 32 MiB **121.4/123.7 → 9.0/20.2 µs**；fork 32 MiB
+  **74.0/84.6 → 14.4/15.9 µs**；hot/cold/wide 不变。
+- **item 5（per-leaf present/writable/COW bitsets，192 B/leaf）**：
+  功能与门禁 PASS，但性能部分未达：fork 84.1→**76.5 µs（−9%）**；
+  mprotect **120.4→148.1 µs（+23%，回归）**，原因是 writable/cow 位图维护
+  在 PTE 引擎上约 55 µs/512 blocks（stub 掉后 91–96 µs）；item 5 的
+  fork 20–30 µs 目标未达（固定 fork 成本 ~12.9 µs 未动）。
+- 门禁（两项各自）：`mmu_sw.sh` 442→**499 ok/0 fail**（floor 480），默认
+  产物 **102/102**，`run.sh` 570 ok/1 skip/失败集一致。补丁：
+  `/tmp/x64lang-opt-45/items4-5.patch`。
+- 遗留（如实记录）：item 5 的 PTE 模式 mprotect 回归、fork 目标未达；
+  huge-aware `mmu_compact_range` 在帧已连续时仍不必要地 demote；
+  `set_huge_enabled(0)` 只影响新 map。
