@@ -22,7 +22,13 @@ import { ImageFs } from './vfs.mjs';
 import { SabTty } from './tty-host.mjs';
 import { TTY_INDEX as I } from './tty-layout.mjs';
 
-const log = (line) => console.log('[worker] ' + line);
+/* Host logging is opt-in: the page passes `debug: true` in the start message
+ * (window.__C6OS_PAGE.debug or `?debug=1`).  Off by default: no [worker] /
+ * adapter console output; fatal errors still use console.error below. */
+let debug = false;
+const log = (line) => {
+	if (debug) console.log('[worker] ' + line);
+};
 const post = (message) => self.postMessage(message);
 
 let tty = null;
@@ -121,8 +127,8 @@ async function boot(message) {
 		fetchBinary(message.guestUrl),
 		fetchJson(message.imageManifestUrl),
 		fetchBinary(message.imageBlobUrl),
-		message.agentUrl
-			? loadWasmAsset({ gzUrl: message.agentGzUrl || null, url: message.agentUrl }, 'uya-agent-tui')
+		message.agentGzUrl || message.agentUrl
+			? loadWasmAsset({ gzUrl: message.agentGzUrl || null, url: message.agentUrl || null }, 'uya-agent-tui')
 			: Promise.resolve(null),
 	]);
 	const agentBytes = agentAsset ? agentAsset.bytes : null;
@@ -174,18 +180,35 @@ async function boot(message) {
 		fs,
 		tty,
 		net: net || null,
+		/* Opt-in enforcement: the page config `requireSoftMmu` turns a
+		 * non-MMU guest into a clean boot failure instead of silently
+		 * running with window range checks only.  Default false. */
+		requireSoftMmu: message.requireSoftMmu === true,
 		log: (line) => {
 			log(line);
 			post({ type: 'log', line });
 		},
 	});
+	const mmuStats = rt.stats();
+	const mmu = {
+		mode: mmuStats.mmu,
+		present: mmuStats.mmu === 'soft',
+		api: mmuStats.mmuApi,
+	};
 	const counter = {
 		envImports: rt.envImports,
 		kernelMemory: rt.kernelMemory.buffer.byteLength,
 		guestMemory: rt.guestMemory.buffer.byteLength,
 		agentBytes: agentBytes ? agentBytes.length : 0,
 	};
-	post({ type: 'booted', counter });
+	post({ type: 'booted', counter, mmu, mmuApi: mmu.api });
+	post({
+		type: 'log',
+		line: `guest MMU capability: ${mmu.mode}` +
+			(mmu.mode === 'soft'
+				? ` (${mmu.api.length} x64_mmu_* exports, software page tables)`
+				: ' (no x64_mmu_* exports; window range checks only)'),
+	});
 
 	/* Run the guest.  The worker thread is synchronous inside _start; the page
 	 * may type meanwhile and those bytes queue in the SAB input ring. */
@@ -251,6 +274,7 @@ self.onmessage = async (event) => {
 	if (!message || typeof message !== 'object') return;
 	try {
 		if (message.type === 'start') {
+			debug = message.debug === true;
 			await boot(message);
 		} else if (message.type === 'poke') {
 			if (!tty) return;

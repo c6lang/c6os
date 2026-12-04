@@ -336,6 +336,14 @@ export class ImageFs {
 		return fd;
 	}
 
+	/* Reserve a guest-visible fd without a backing table entry.  c6os uses the
+	 * host fd returned by c6_wasm_socket_open() (and the adapter's no-relay
+	 * control sockets) as the guest fd, so those numbers must come from the
+	 * same monotonic allocator as open(2) or a socket would shadow a file. */
+	reserveFd() {
+		return this.nextFd++;
+	}
+
 	/* ---- host channel: c6_wasm_fs_* ------------------------------------- */
 	open(mem, dirfd, pathPtr, pathLen, flags, mode) {
 		const p = this.readCString(mem, pathPtr);
@@ -739,6 +747,38 @@ export class ImageFs {
 		const old = this.umaskValue;
 		this.umaskValue = Number(mask) & 0o777;
 		return old;
+	}
+
+	/* utimensat(2)/futimens(3): the VFS tracks one mtime per node, so the
+	 * timestamp update is real.  Synthetic procfs nodes are not writable
+	 * (EROFS), matching a read-only proc mount.  `times` is
+	 * { sec, nsec } for mtime, or null for "now". */
+	touchNode(node, times) {
+		if (!node) return E.EBADF;
+		const ms = times
+			? Number(times.sec) * 1000 + Math.floor(Number(times.nsec) / 1e6)
+			: Date.now();
+		node.mtimeMs = ms;
+		return 0;
+	}
+
+	utimensat(mem, dirfd, pathPtr, pathLen, times, flags) {
+		const p = this.readCString(mem, pathPtr);
+		if (p === null) return E.EFAULT;
+		const resolved = this.resolvePath(p, dirfd);
+		if (resolved.err) return resolved.err;
+		const r = this.lookup(resolved.path);
+		if (r.err) return r.err;
+		if (r.node.proc) return E.EROFS;
+		return this.touchNode(this.nodes.get(resolved.path) || r.node, times);
+	}
+
+	futimens(fd, times) {
+		const e = this.fds.get(fd);
+		if (!e) return E.EBADF;
+		if (e.kind !== 'file') return E.EINVAL;
+		if (e.node && e.node.proc) return E.EROFS;
+		return this.touchNode(this.nodes.get(e.path) || e.node, times);
 	}
 
 	statfsInfo() {

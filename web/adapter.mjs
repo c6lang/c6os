@@ -45,20 +45,61 @@ const E = {
 	EPERM: -1, ENOENT: -2, EBADF: -9, EAGAIN: -11, EFAULT: -14, EBUSY: -16,
 	EEXIST: -17, ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22,
 	ENOSYS: -38, ENOTTY: -25, EIO: -5, EMSGSIZE: -90, ENOPROTOOPT: -92,
-	EAFNOSUPPORT: -97,
+	EOPNOTSUPP: -95, EAFNOSUPPORT: -97,
 };
 
 const AT_FDCWD = -100;
 
+/* x86-64 `struct ifreq` is name[16] + a 24-byte union (40 bytes) and
+ * `struct ifconf` is { int ifc_len; char *ifc_buf } (16 bytes; the pointer is
+ * 8-byte aligned at +8).  `struct sockaddr_in` is 16 bytes: u16 family in host
+ * order at +0, sin_port in network order at +2, sin_addr at +4.
+ *
+ * A socket fd answers these from the adapter: an interface list is host state,
+ * not socket state, and ifconfig only needs the one interface this page really
+ * has, `lo` (the same one /proc/net/dev shows).  Requests that would change
+ * interface state (SIOCSIFFLAGS, ...) are not modelled and stay -ENOTTY
+ * instead of pretending the change was accepted. */
+const IFNAMSIZ = 16;
+const IFREQ_SIZE = 40;
+const LO_IFNAME = 'lo';
+const LO_IFACE_FLAGS = 0x0001 | 0x0008 | 0x0040; /* UP | LOOPBACK | RUNNING */
+const LO_MTU = 65536;
+const LO_TXQLEN = 1000;
+const ARPHRD_LOOPBACK = 772;
+const LO_ADDR = [127, 0, 0, 1];
+const LO_NETMASK = [255, 0, 0, 0];
+const LO_BROADCAST = [0, 0, 0, 0];
+const SIOCGIFCONF = 0x8912;
+const SIOCGIFFLAGS = 0x8913;
+const SIOCGIFADDR = 0x8915;
+const SIOCGIFDSTADDR = 0x8917;
+const SIOCGIFBRDADDR = 0x8919;
+const SIOCGIFNETMASK = 0x891b;
+const SIOCGIFMETRIC = 0x891d;
+const SIOCGIFMTU = 0x8921;
+const SIOCGIFHWADDR = 0x8927;
+const SIOCGIFINDEX = 0x8933;
+const SIOCGIFTXQLEN = 0x8942;
+const SIOCGIFMAP = 0x8970;
+const IF_IOCTLS = new Set([
+	SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFDSTADDR, SIOCGIFBRDADDR,
+	SIOCGIFNETMASK, SIOCGIFMETRIC, SIOCGIFMTU, SIOCGIFHWADDR, SIOCGIFINDEX,
+	SIOCGIFTXQLEN, SIOCGIFMAP,
+]);
+
 /* -------------------------------------------------------------------------
  * Wasm delivery assets.
  *
- * The uya-agent module is 44.8 MB raw.  It ships next to the raw file as a
- * gzip file (`uya-agent-tui.wasm.gz`, magic 1f 8b) because GitHub Pages has
- * no content-encoding negotiation: `fetch()` downloads the .gz as an ordinary
- * application/gzip file and the page inflates it with the platform
- * DecompressionStream('gzip') (Node >= 18 and Chromium).  Every path here
- * falls back to the raw .wasm if the .gz is missing or decompression fails.
+ * The uya-agent module is delivered gz-only: its raw form is 115.7 MB, above
+ * GitHub's 100 MB per-file limit, so it is never published.  The repo and the
+ * deployed page carry just `uya-agent-tui.wasm.gz` (magic 1f 8b, ~11.3 MB):
+ * GitHub Pages has no content-encoding negotiation, so `fetch()` downloads the
+ * .gz as an ordinary application/gzip file and the page inflates it with the
+ * platform DecompressionStream('gzip') (Node >= 18 and Chromium).  A raw URL
+ * or in-memory `bytes` source is still accepted as a fallback, but with none
+ * configured a gzip failure is a hard error that names the fetch/inflate
+ * problem instead of silently loading nothing.
  * ---------------------------------------------------------------------- */
 export const wasmAssetLoad = {
 	gzipAttempts: 0,
@@ -78,8 +119,15 @@ export async function gunzipBytes(bytes) {
 	if (typeof DecompressionStream !== 'function') {
 		throw new Error('DecompressionStream is unavailable');
 	}
-	const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-	return new Uint8Array(await new Response(stream).arrayBuffer());
+	try {
+		const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+		return new Uint8Array(await new Response(stream).arrayBuffer());
+	} catch (err) {
+		/* DecompressionStream failures are often a bare TypeError with no
+		 * message; name the input size so the gz-only page error is actionable. */
+		throw new Error('gzip inflate failed (' + bytes.length + ' B): ' +
+			((err && (err.name || err.message)) || err));
+	}
 }
 
 /* Load one wasm asset, preferring gzip.
@@ -131,6 +179,14 @@ export async function loadWasmAsset(source, label = 'wasm') {
 		wasmAssetLoad.rawBytes += bytes.length;
 		return { bytes, encoding: 'raw', transferBytes: bytes.length, label };
 	}
+	/* The shipped page is gz-only (no raw fallback), so a failure here is
+	 * always the gzip delivery: name the fetch/inflate reason instead of a
+	 * generic "no source" message. */
+	if (source.gzUrl || source.gzBytes) {
+		throw new Error(label + ': gzip delivery failed' +
+			(wasmAssetLoad.gzipErrors.length
+				? ' (' + wasmAssetLoad.gzipErrors.join('; ') + ')' : ''));
+	}
 	throw new Error(label + ': no wasm asset source (need gzUrl/url or gzBytes/bytes)');
 }
 
@@ -179,8 +235,8 @@ function normName(nr) {
 		56: 'clone', 57: 'fork', 58: 'vfork', 59: 'execve', 61: 'wait4',
 		60: 'exit', 63: 'uname', 72: 'fcntl', 79: 'getcwd', 83: 'mkdir',
 		0x434F5301: 'c6os_module_run',
-		96: 'gettimeofday', 102: 'getuid', 104: 'getgid', 107: 'geteuid',
-		108: 'getegid', 110: 'getppid', 111: 'getpgrp', 157: 'prctl',
+		96: 'gettimeofday', 99: 'sysinfo', 102: 'getuid', 104: 'getgid',
+		107: 'geteuid', 108: 'getegid', 110: 'getppid', 111: 'getpgrp', 157: 'prctl',
 		158: 'arch_prctl', 160: 'setrlimit', 186: 'gettid', 204: 'sched_getaffinity',
 		217: 'getdents64', 218: 'set_tid_address', 228: 'clock_gettime',
 		230: 'clock_nanosleep', 231: 'exit_group', 257: 'openat',
@@ -193,6 +249,107 @@ function normName(nr) {
 		266: 'symlinkat', 268: 'fchmodat', 316: 'renameat2',
 	};
 	return names[nr] || `syscall_${nr}`;
+}
+
+/* --------------------------------------------------------------------- */
+/* Guest software-MMU capability detection                               */
+/* --------------------------------------------------------------------- */
+/* The x64lang guest wasm has an *opt-in* software MMU.  A build that
+ * enables it (X64_SOFT_MMU=1 + wasm/x64_mmu.c) exports the X64_MMU_EXPORT
+ * symbols below; a plain build exports none of them.  Presence is a
+ * capability claim only: the adapter can prove that the API is exported,
+ * not that every guest load/store actually goes through the page table.
+ * A module with hand-written stubs would still look "present" — that is
+ * why the UI/docs call this a capability, not a guarantee. */
+export const SOFT_MMU_API_PREFIX = 'x64_mmu_';
+/* Minimum honest shape: bootstrap must exist and at least one table
+ * operation must be callable.  This rejects a module that exports only
+ * unrelated `x64_mmu_*` helpers. */
+export const SOFT_MMU_REQUIRED = Object.freeze(['x64_mmu_bootstrap']);
+export const SOFT_MMU_PROBES = Object.freeze(['x64_mmu_stat', 'x64_mmu_translate']);
+/* Informational: the names emitted by X64_MMU_EXPORT in wasm/x64_mmu.c.
+ * `api` is computed from the instance, so a future build that grows the
+ * API is still reported correctly. */
+export const SOFT_MMU_KNOWN_API = Object.freeze([
+	'x64_mmu_bootstrap', 'x64_mmu_bytes_used', 'x64_mmu_context_switch',
+	'x64_mmu_current_pid', 'x64_mmu_fault_ptr', 'x64_mmu_fetch',
+	'x64_mmu_fork', 'x64_mmu_frame_addr', 'x64_mmu_frame_refcount',
+	'x64_mmu_init', 'x64_mmu_load', 'x64_mmu_map', 'x64_mmu_map_backed',
+	'x64_mmu_peek', 'x64_mmu_poke', 'x64_mmu_probe_range',
+	'x64_mmu_protect', 'x64_mmu_reserve', 'x64_mmu_reset',
+	'x64_mmu_scratch_ptr', 'x64_mmu_set_tlb_enabled', 'x64_mmu_stat',
+	'x64_mmu_stats_reset', 'x64_mmu_store', 'x64_mmu_tlb_lookup',
+	'x64_mmu_translate', 'x64_mmu_unmap', 'x64_mmu_window_check',
+	'x64_mmu_window_count', 'x64_mmu_window_get',
+]);
+/* x64_mmu_stat(i64 index) -> i64.  Indices come from wasm/x64_mmu.c; only
+ * read the counters that are useful to a host summary. */
+const SOFT_MMU_STAT_INDEX = Object.freeze({
+	accesses: 0, loads: 1, stores: 2, fetches: 3,
+	tlbHits: 4, tlbMisses: 5, walks: 6, cowCopies: 7,
+	protFaults: 8, unmappedFaults: 9, oobFaults: 10, nomemFaults: 11,
+	maps: 12, unmaps: 13, mprotects: 14, forks: 15,
+	frameUsed: 23, frameCap: 28,
+});
+
+function mmuExportsOf(instanceOrExports) {
+	if (!instanceOrExports || typeof instanceOrExports !== 'object') return {};
+	const ex = instanceOrExports.exports;
+	if (ex && typeof ex === 'object' && !Array.isArray(ex)) return ex;
+	return instanceOrExports;
+}
+
+function readSoftMmuStats(exports) {
+	const stat = exports && exports.x64_mmu_stat;
+	if (typeof stat !== 'function') return null;
+	const out = {};
+	let any = false;
+	for (const [name, index] of Object.entries(SOFT_MMU_STAT_INDEX)) {
+		try {
+			out[name] = Number(stat(BigInt(index)));
+			any = true;
+		} catch { /* stub, wrong signature, or a trapped caller */ }
+	}
+	return any ? out : null;
+}
+
+/**
+ * Inspect a guest `WebAssembly.Instance` (or its `.exports` object) for the
+ * opt-in software-MMU API.  Returns an additive capability record:
+ *
+ *   { present, api: string[], required: string[], probes: string[],
+ *     missing: string[], stats: { ... } | null }
+ *
+ * `present` is true only when `x64_mmu_bootstrap` and at least one of
+ * `x64_mmu_stat` / `x64_mmu_translate` are callable functions.  `stats` is
+ * a best-effort read of `x64_mmu_stat` and stays null for a non-MMU guest
+ * or a stub that throws.
+ */
+export function detectSoftMmu(instanceOrExports, options = {}) {
+	const exports = mmuExportsOf(instanceOrExports);
+	let names = [];
+	try {
+		names = Object.keys(exports)
+			.filter((name) => name.startsWith(SOFT_MMU_API_PREFIX) &&
+				typeof exports[name] === 'function')
+			.sort();
+	} catch { /* exotic exports proxy */ }
+	const missing = SOFT_MMU_REQUIRED.filter((name) => typeof exports[name] !== 'function');
+	const probes = SOFT_MMU_PROBES.filter((name) => typeof exports[name] === 'function');
+	const present = missing.length === 0 && probes.length > 0;
+	return {
+		present,
+		api: names,
+		required: [...SOFT_MMU_REQUIRED],
+		probes: [...SOFT_MMU_PROBES],
+		missing,
+		stats: present && options.stats !== false ? readSoftMmuStats(exports) : null,
+	};
+}
+
+/** Convenience alias: pass either an instance or its exports object. */
+export function softMmuInfo(instanceOrExports, options = {}) {
+	return detectSoftMmu(instanceOrExports, options);
 }
 
 export class Runtime {
@@ -245,6 +402,12 @@ export class Runtime {
 		 * every socket import below remains an honest -ENOSYS. */
 		this.net = options.net || null;
 		this.socketHost = null;
+		/* Sockets the adapter owns because there is no relay to own them:
+		 * AF_INET/SOCK_DGRAM control sockets.  They exist so ifconfig can do
+		 * SIOCGIFCONF/SIOCGIF* (an interface query needs no network stack) and
+		 * are honest -ENOSYS for connect/send/recv.  With a relay, real
+		 * sockets stay on the kernel/net-bridge path. */
+		this.controlSockets = new Set();
 		this.nextHostFd = 3;
 		/* X4d: argv/envp of the initial process, and later of every execve.
 		 * The lifted runtime asks through env.__x64_host_*; one module image can
@@ -269,6 +432,12 @@ export class Runtime {
 		this.procfs = null;
 		this.bootMs = Date.now();
 		this.memTotalBytes = 2 * 1024 * 1024 * 1024;
+		/* Guest software-MMU capability (see detectSoftMmu above).  `present`
+		 * is a capability claim from the guest exports; `stats` is a
+		 * best-effort snapshot of x64_mmu_stat.  A module without the API is
+		 * honestly reported as 'none'. */
+		this.mmu = null;
+		this.requireSoftMmu = options.requireSoftMmu === true;
 	}
 
 	/* --------------------------------------------------------------------- */
@@ -314,6 +483,20 @@ export class Runtime {
 			this.fs.nextFd = fd + 1;
 		}
 		return fd;
+	}
+
+	/* Allocate an adapter-owned socket fd for the no-relay case.  It uses the
+	 * same monotonic guest-fd space as ImageFs/socketHost, so it cannot
+	 * shadow an open file, and the adapter intercepts ioctl/close for it. */
+	_openControlSocket(reason) {
+		const fd = this._allocHostFd();
+		this.controlSockets.add(fd);
+		this.log(`[socket] control fd=${fd} (${reason}); network I/O stays ENOSYS`);
+		return fd;
+	}
+
+	_isControlSocket(fd) {
+		return this.controlSockets.has(fd | 0);
 	}
 
 	async instantiateKernel() {
@@ -880,11 +1063,35 @@ export class Runtime {
 		/* x86_64 socket syscalls use the same guest -> kernel-scratch copy
 		 * discipline as the fs calls: the c6os kernel validates pointers in
 		 * its own 2 MiB memory, so a guest pointer must never be passed on. */
+		const socketIsControl = (fdRaw) => {
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			return self._isControlSocket(fd);
+		};
+
 		function sysSocket(domainRaw, typeRaw, protocolRaw) {
-			return BigInt(kernelCall(41, domainRaw, typeRaw, protocolRaw));
+			const domain = Number(BigInt.asIntN(32, BigInt(domainRaw)));
+			const type = Number(BigInt.asIntN(32, BigInt(typeRaw)));
+			const baseType = type & 0xff;
+			/* ifconfig's control socket: AF_INET + SOCK_DGRAM.  Without a
+			 * relay the kernel has no net stack and the host import returns
+			 * -ENOSYS, which would make `ifconfig` die at socket() before it
+			 * can even enumerate interfaces.  Allocate a truthful control fd
+			 * that answers the interface ioctls and close, and keeps
+			 * connect/send/recv at -ENOSYS. */
+			const wantControl = domain === 2 && baseType === 2;
+			if (wantControl && !(self.socketHost && self.socketHost.enabled)) {
+				return BigInt(self._openControlSocket('AF_INET/SOCK_DGRAM, no relay'));
+			}
+			const ret = kernelCall(41, domainRaw, typeRaw, protocolRaw);
+			if (ret < 0 && wantControl &&
+				(ret === E.ENOSYS || ret === E.EOPNOTSUPP)) {
+				return BigInt(self._openControlSocket('AF_INET/SOCK_DGRAM, relay refused'));
+			}
+			return BigInt(ret);
 		}
 
 		function sysConnect(fd, addrRaw, addrLenRaw) {
+			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const addr = ptrOf(addrRaw);
 			const addrLen = lenOf(addrLenRaw);
 			if (addr === null || addrLen === null) return BigInt(-E.EFAULT);
@@ -897,6 +1104,7 @@ export class Runtime {
 		}
 
 		function sysSendto(fd, bufRaw, lenRaw, flagsRaw, addrRaw, addrLenRaw) {
+			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const buf = ptrOf(bufRaw);
 			const len = lenOf(lenRaw);
 			if (buf === null || len === null) return BigInt(-E.EFAULT);
@@ -930,6 +1138,7 @@ export class Runtime {
 		}
 
 		function sysRecvfrom(fd, bufRaw, lenRaw, flagsRaw, addrRaw, addrLenPtrRaw) {
+			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const buf = ptrOf(bufRaw);
 			const len = lenOf(lenRaw);
 			if (buf === null || len === null) return BigInt(-E.EFAULT);
@@ -968,6 +1177,7 @@ export class Runtime {
 		}
 
 		function sysGetsockopt(fd, levelRaw, optRaw, valRaw, lenpRaw) {
+			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const hasVal = BigInt.asUintN(64, BigInt(valRaw)) !== 0n;
 			const hasLen = BigInt.asUintN(64, BigInt(lenpRaw)) !== 0n;
 			const val = hasVal ? ptrOf(valRaw) : 0;
@@ -988,6 +1198,7 @@ export class Runtime {
 		}
 
 		function sysSetsockopt(fd, levelRaw, optRaw, valRaw, lenRaw) {
+			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const val = ptrOf(valRaw);
 			const len = lenOf(lenRaw);
 			if (val === null || len === null) return BigInt(-E.EFAULT);
@@ -997,12 +1208,147 @@ export class Runtime {
 			return BigInt(kernelCall(54, fd, levelRaw, optRaw, S_AUX, len));
 		}
 
-		function sysIoctl(fd, reqRaw, argRaw) {
+		/* ---- socket interface ioctls (ifconfig) ------------------------- */
+		const kernView = () => new DataView(self.kernelMemory.buffer);
+		const putSockaddrIn = (off, ip) => {
+			const kv = kernView();
+			kv.setUint16(off, 2, true);         /* AF_INET */
+			kv.setUint16(off + 2, 0, false);    /* sin_port, network order */
+			for (let i = 0; i < 4; i += 1) kv.setUint8(off + 4 + i, ip[i]);
+			kv.setUint32(off + 8, 0, true);
+			kv.setUint32(off + 12, 0, true);
+		};
+
+		function ifIoctl(req, argRaw) {
+			/* The x64 runtime hands ioctl arguments over as linear-memory
+			 * offsets, but an absent pointer (0) is still -EFAULT: never write
+			 * synthesised data through address 0. */
+			const arg = ptrOf(argRaw);
+			if (arg === null || arg === 0) return BigInt(-E.EFAULT);
+			const gv = new DataView(guestMemoryRef.mem.buffer);
+			if (req === SIOCGIFCONF) {
+				/* struct ifconf { int ifc_len; char *ifc_buf; } */
+				if (!guestRangeOk(arg, 16)) return BigInt(-E.EFAULT);
+				const cap = gv.getInt32(arg, true);
+				if (cap < 0) return BigInt(-E.EINVAL);
+				if (cap < IFREQ_SIZE) {
+					/* Linux writes back how much fit (nothing) and succeeds;
+					 * busybox only retries the ioctl when the buffer came back
+					 * exactly full. */
+					gv.setInt32(arg, 0, true);
+					return 0n;
+				}
+				const bufPtr = Number(gv.getBigUint64(arg + 8, true));
+				if (!bufPtr) return BigInt(-E.EFAULT);
+				/* ifconf.ifc_buf is a nested pointer the x64 runtime does not
+				 * translate (it only translates the ioctl argument itself).
+				 * A guest heap/mmap address is therefore not a linear-memory
+				 * offset; report "nothing fit" (ifc_len = 0) instead of
+				 * -EFAULT so callers fall back to /proc/net/dev, which lists
+				 * the same single `lo` interface. */
+				if (!guestRangeOk(bufPtr, IFREQ_SIZE)) {
+					gv.setInt32(arg, 0, true);
+					return 0n;
+				}
+				kernelMem().fill(0, S_AUX, S_AUX + IFREQ_SIZE);
+				kernelMem().set(new TextEncoder().encode(LO_IFNAME), S_AUX);
+				putSockaddrIn(S_AUX + IFNAMSIZ, LO_ADDR);
+				guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + IFREQ_SIZE), bufPtr);
+				gv.setInt32(arg, IFREQ_SIZE, true);
+				return 0n;
+			}
+			if (!guestRangeOk(arg, IFREQ_SIZE)) return BigInt(-E.EFAULT);
+			/* ifr_name may fill all 16 bytes without a NUL. */
+			const rawName = guestBytes().subarray(arg, arg + IFNAMSIZ);
+			let len = 0;
+			while (len < IFNAMSIZ && rawName[len] !== 0) len += 1;
+			if (new TextDecoder().decode(rawName.subarray(0, len)) !== LO_IFNAME) {
+				return BigInt(-E.ENODEV);
+			}
+			kernelMem().set(guestBytes().subarray(arg, arg + IFREQ_SIZE), S_AUX);
+			const kv = kernView();
+			const u = S_AUX + IFNAMSIZ;
+			switch (req) {
+				case SIOCGIFFLAGS:
+					kv.setUint16(u, LO_IFACE_FLAGS, true);
+					break;
+				case SIOCGIFADDR:
+				case SIOCGIFDSTADDR:
+					putSockaddrIn(u, LO_ADDR);
+					break;
+				case SIOCGIFBRDADDR:
+					putSockaddrIn(u, LO_BROADCAST);
+					break;
+				case SIOCGIFNETMASK:
+					putSockaddrIn(u, LO_NETMASK);
+					break;
+				case SIOCGIFMTU:
+					kv.setInt32(u, LO_MTU, true);
+					break;
+				case SIOCGIFTXQLEN:
+					kv.setInt32(u, LO_TXQLEN, true);
+					break;
+				case SIOCGIFMETRIC:
+					kv.setInt32(u, 0, true);
+					break;
+				case SIOCGIFINDEX:
+					kv.setInt32(u, 1, true);
+					break;
+				case SIOCGIFHWADDR:
+					kv.setUint16(u, ARPHRD_LOOPBACK, true);
+					break;                 /* sa_data all-zero: lo has no MAC */
+				case SIOCGIFMAP:
+					kv.setBigUint64(u, 0n, true);
+					kv.setBigUint64(u + 8, 0n, true);
+					kv.setUint16(u + 16, 0, true);
+					kv.setUint16(u + 18, 0, true);
+					kv.setUint8(u + 20, 0);
+					kv.setUint8(u + 21, 0);
+					break;
+				default:
+					return BigInt(-E.ENOTTY);
+			}
+			guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + IFREQ_SIZE), arg);
+			return 0n;
+		}
+
+		function sysIoctl(fdRaw, reqRaw, argRaw) {
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
 			const req = Number(BigInt.asUintN(32, BigInt(reqRaw)));
 			const TCGETS = 0x5401;
 			const TCSETS = 0x5402;
 			const GWINSZ = 0x5413;
 			const SWINSZ = 0x5414;
+			const controlFd = self._isControlSocket(fd);
+			const isSock = controlFd || (self.socketHost && self.socketHost.has(fd));
+			if (isSock && IF_IOCTLS.has(req)) return ifIoctl(req, argRaw);
+			if (controlFd) return BigInt(-E.ENOTTY);
+			/* TIOCGWINSZ/TIOCSWINSZ: answer from the real host tty.  The c6os
+			 * kernel's fixed 24x80 is not the page size; interactive top
+			 * refuses rows<5 || cols<10 and sleeps forever on a zeroed
+			 * winsize.  Values are synthesised here, so the kernel never sees
+			 * the guest pointer. */
+			if (req === GWINSZ || req === SWINSZ) {
+				const arg = ptrOf(argRaw);
+				if (arg === null || arg === 0) return BigInt(-E.EFAULT);
+				if (!guestRangeOk(arg, 8)) return BigInt(-E.EFAULT);
+				if (req === SWINSZ) return 0n; /* one shared tty: accepted */
+				let cols = 80;
+				let rows = 24;
+				if (self.tty && typeof self.tty.windowSize === 'function') {
+					const ws = self.tty.windowSize();
+					if (ws && ws.cols > 0 && ws.rows > 0) {
+						cols = Math.min(ws.cols, 0xffff);
+						rows = Math.min(ws.rows, 0xffff);
+					}
+				}
+				const gv = new DataView(guestMemoryRef.mem.buffer);
+				gv.setUint16(arg, rows, true);
+				gv.setUint16(arg + 2, cols, true);
+				gv.setUint16(arg + 4, 0, true);
+				gv.setUint16(arg + 6, 0, true);
+				return 0n;
+			}
 			let size = 0;
 			let copyOut = false;
 			/* x86-64 glibc struct termios is 60 bytes (NCCS=32 + ispeed +
@@ -1011,19 +1357,101 @@ export class Runtime {
 			 * glibc termios the real uya-agent passes. */
 			if (req === TCGETS) { size = 60; copyOut = true; }
 			else if (req === TCSETS) { size = 60; }
-			else if (req === GWINSZ) { size = 8; copyOut = true; }
-			else if (req === SWINSZ) { size = 8; }
 			if (size === 0) return BigInt(kernelCall(16, fd, req, 0));
 			const arg = ptrOf(argRaw);
-			if (arg === null) return BigInt(-E.EFAULT);
+			if (arg === null || arg === 0) return BigInt(-E.EFAULT);
 			if (!guestRangeOk(arg, size)) return BigInt(-E.EFAULT);
 			kernelMem().set(guestBytes().subarray(arg, arg + size), S_AUX);
 			const ret = kernelCall(16, fd, req, S_AUX);
-			if (ret === 0 && copyOut) guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + size), arg);
+			if (ret === 0 && copyOut) {
+				guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + size), arg);
+				/* The c6os termios default leaves the control characters at
+				 * zero; a real terminal has VINTR=^C (3) and VEOF=^D (4).
+				 * Interactive top compares input against
+				 * initial_settings.c_cc[VINTR], so without this Ctrl-C is not
+				 * recognized as its exit key.  Only fill the unset entries. */
+				const gb = guestBytes();
+				const cc = arg + 17;           /* c_cc[] starts at offset 17 */
+				if (gb[cc] === 0) gb[cc] = 3;       /* VINTR */
+				if (gb[cc + 4] === 0) gb[cc + 4] = 4; /* VEOF */
+			}
 			if (ret === 0 && req === TCSETS && self.tty && typeof self.tty.setTermios === 'function') {
 				self.tty.setTermios(kernelMem().slice(S_AUX, S_AUX + size));
 			}
 			return BigInt(ret);
+		}
+
+		/* utimensat(2)/futimens(3): touch needs it and the c6os canonical
+		 * kernel does not implement it, so the VFS updates the node mtime
+		 * directly.  path==0 is futimens(fd) (the x64 runtime forwards both
+		 * through syscall 280); times==0 means "now". */
+		function sysUtimensat(dirfdRaw, pathRaw, timesRaw, flagsRaw) {
+			const dirfd = Number(BigInt.asIntN(32, BigInt(dirfdRaw)));
+			const flags = Number(BigInt.asIntN(32, BigInt(flagsRaw)));
+			const pathU = BigInt.asUintN(64, BigInt(pathRaw));
+			const timesU = BigInt.asUintN(64, BigInt(timesRaw));
+			let times = null;
+			if (timesU !== 0n) {
+				const p = ptrOf(timesRaw);
+				if (p === null) return BigInt(-E.EFAULT);
+				if (!guestRangeOk(p, 32)) return BigInt(-E.EFAULT);
+				const dv = new DataView(guestMemoryRef.mem.buffer);
+				/* struct timespec[2] { atime, mtime }: mtime at +16. */
+				const sec = Number(dv.getBigInt64(p + 16, true));
+				const nsec = Number(dv.getBigInt64(p + 24, true));
+				if (!(sec >= 0) || !(nsec >= 0) || nsec >= 1000000000) {
+					return BigInt(-E.EINVAL);
+				}
+				times = { sec, nsec };
+			}
+			const fs = self.fs;
+			try {
+				if (pathU === 0n) {
+					if (!fs || typeof fs.futimens !== 'function') return BigInt(-E.ENOSYS);
+					return BigInt(fs.futimens(dirfd, times));
+				}
+				if (!fs || typeof fs.utimensat !== 'function') return BigInt(-E.ENOSYS);
+				if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+				return BigInt(fs.utimensat(kernelMem(), dirfd, S_PATH, 0, times, flags));
+			} catch (err) {
+				self.log(`[utimensat] ${err && err.message}`);
+				return BigInt(-E.EIO);
+			}
+		}
+
+		/* sysinfo(99): the x86-64 struct is 112 bytes (u64 fields; musl's
+		 * declaration adds a 256-byte reserved tail, and the kernel only copies
+		 * this prefix).  The numbers are the same synthetic-but-truthful ones
+		 * /proc already reports, so `top`/`free`-style code sees one consistent
+		 * machine: mem_unit=1 keeps the byte totals exact. */
+		const SYSINFO_SIZE = 112;
+		function sysSysinfo(bufRaw) {
+			const buf = ptrOf(bufRaw);
+			if (buf === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, SYSINFO_SIZE)) return BigInt(-E.EFAULT);
+			const i = self.procfs ? self.procfs.info() : {
+				uptimeSec: (Date.now() - self.bootMs) / 1000,
+				loads: [0, 0, 0],
+				totalBytes: self.memTotalBytes,
+				freeBytes: self.memTotalBytes,
+				procs: self.processes.size,
+			};
+			const dv = new DataView(guestMemoryRef.mem.buffer, buf, SYSINFO_SIZE);
+			dv.setBigUint64(0, BigInt(Math.max(0, Math.floor(i.uptimeSec))), true);
+			for (let k = 0; k < 3; k += 1) {
+				dv.setBigUint64(8 + k * 8,
+					BigInt(Math.max(0, Math.round(i.loads[k] * 65536))), true);
+			}
+			dv.setBigUint64(32, BigInt(Math.max(0, Math.floor(i.totalBytes))), true);
+			dv.setBigUint64(40, BigInt(Math.max(0, Math.floor(i.freeBytes))), true);
+			/* sharedram / bufferram / totalswap / freeswap: no such pools. */
+			for (let off = 48; off <= 72; off += 8) dv.setBigUint64(off, 0n, true);
+			dv.setUint16(80, Math.min(0xffff, i.procs), true);
+			dv.setUint16(82, 0, true);          /* pad */
+			dv.setBigUint64(88, 0n, true);      /* totalhigh */
+			dv.setBigUint64(96, 0n, true);      /* freehigh */
+			dv.setUint32(104, 1, true);         /* mem_unit */
+			return 0n;
 		}
 
 		function sysPoll(fdsRaw, nfdsRaw, timeoutRaw) {
@@ -1280,6 +1708,8 @@ export class Runtime {
 				case 332: return sysStatx(a[0], a[1], a[2], a[3], a[4]);
 				case 217: return sysGetdents64(a[0], a[1], a[2]);
 				case 16: return sysIoctl(a[0], a[1], a[2]);
+				case 99: return sysSysinfo(a[0]);
+				case 280: return sysUtimensat(a[0], a[1], a[2], a[3]);
 				case 41: return sysSocket(a[0], a[1], a[2]);
 				case 42: return sysConnect(a[0], a[1], a[2]);
 				case 44: return sysSendto(a[0], a[1], a[2], a[3], a[4], a[5]);
@@ -1287,6 +1717,11 @@ export class Runtime {
 				case 54: return sysSetsockopt(a[0], a[1], a[2], a[3], a[4]);
 				case 55: return sysGetsockopt(a[0], a[1], a[2], a[3], a[4]);
 				case 7: return sysPoll(a[0], a[1], a[2]);
+				/* ppoll(2): BusyBox's read_key()/safe_poll() use ppoll, not
+				 * poll.  The fixed x64 guest runtime converts the timespec to
+				 * milliseconds before forwarding, so this is the same
+				 * marshalling as poll(2) with an already-computed timeout. */
+				case 271: return sysPoll(a[0], a[1], a[2]);
 				case 72: return sysFcntl(a[0], a[1], a[2]);
 				case 35: return sysNanosleep(a[0], a[1]);
 				case 230: return sysClockNanosleep(a[0], a[1], a[2], a[3]);
@@ -1302,7 +1737,14 @@ export class Runtime {
 				case 302: return sysPrlimit64(a[0], a[1], a[2], a[3]);
 				case 160: return sysSetrlimit(a[0], a[1]);
 				case 8: return BigInt(kernelCall(8, a[0], a[1], a[2]));
-				case 3: return BigInt(kernelCall(3, a[0]));
+				case 3: {
+					const fd = Number(BigInt.asIntN(32, a[0]));
+					if (self._isControlSocket(fd)) {
+						self.controlSockets.delete(fd);
+						return 0n;
+					}
+					return BigInt(kernelCall(3, a[0]));
+				}
 				case 32: return BigInt(kernelCall(32, a[0]));
 				case 33: return BigInt(kernelCall(33, a[0], a[1]));
 				case 22: return sysPipe2(a[0], 0);
@@ -1423,6 +1865,11 @@ export class Runtime {
 			endNs: null,
 			bytesAtStart: memory.buffer.byteLength,
 		};
+		/* Capability is a property of the module, so every process of the
+		 * same guest reports the same API.  Do not let a later fork child
+		 * replace the runtime-level record (its counters start at zero). */
+		proc.mmu = detectSoftMmu(instance.exports, { stats: false });
+		if (!this.mmu) this.mmu = proc.mmu;
 		if (typeof instance.exports.x64_async_buf === 'function') {
 			proc.asyncBuf = Number(instance.exports.x64_async_buf());
 			/* Asyncify's buffer begins with two u32 fields: data_start and
@@ -1464,6 +1911,30 @@ export class Runtime {
 				this.log(`[x4d] process select failed: ${err && err.message}`);
 			}
 		}
+	}
+
+	/* Re-read the guest's software-MMU exports from a live process.  Called
+	 * after the initial process is created and again as rt.run() starts, so
+	 * `this.mmu` reflects the instance that is actually about to execute. */
+	_detectGuestMmu(proc = this.currentProc || this._initialProcess) {
+		if (!proc || !proc.instance) return this.mmu;
+		const info = detectSoftMmu(proc.instance);
+		proc.mmu = info;
+		this.mmu = info;
+		return info;
+	}
+
+	/* Explicit opt-in: a page that requires the soft MMU must fail on a guest
+	 * that does not export the API instead of silently running with window
+	 * range checks only. */
+	_assertSoftMmu() {
+		if (!this.requireSoftMmu) return;
+		if (this.mmu && this.mmu.present === true) return;
+		const missing = this.mmu ? this.mmu.missing.join(', ') : 'all x64_mmu_* exports';
+		throw new Error('requireSoftMmu: guest wasm exports no software MMU API ' +
+			`(missing ${missing}; need x64_mmu_bootstrap and x64_mmu_translate or ` +
+			'x64_mmu_stat). Rebuild the guest with -DX64_SOFT_MMU=1 + wasm/x64_mmu.c, ' +
+			'or drop requireSoftMmu.');
 	}
 
 	_snapshotProcess(proc) {
@@ -1692,6 +2163,16 @@ export class Runtime {
 					startMode: 'rewind',
 					forkReturn: 0,
 				});
+				/* fork(2) inherits the parent's cwd.  The VFS keys cwd by pid
+				 * (one shell per process), so the child must be given its own
+				 * copy of the parent row; execve keeps the pid, so a
+				 * `fork; chdir; exec` applet starts in the right directory. */
+				if (this.fs && this.fs.cwdByPid instanceof Map) {
+					const parentCwd = this.fs.cwdByPid.get(proc.pid);
+					if (parentCwd !== undefined) {
+						this.fs.cwdByPid.set(childPid, parentCwd);
+					}
+				}
 				if (this.kernel && this.kernel.exports && typeof this.kernel.exports.wasm_proc_clone === 'function') {
 					this.kernel.exports.wasm_proc_clone(proc.kernelSlot, childSlot);
 				}
@@ -1908,6 +2389,11 @@ export class Runtime {
 
 	/** Run the guest `_start`. Returns { exitCode, exitNr } (never throws GuestExit). */
 	run() {
+		/* Capability is re-read from the live instance at the moment the first
+		 * process starts: a worker can call stats() between createRuntime()
+		 * and run(), and both surfaces must agree. */
+		this._detectGuestMmu(this._initialProcess);
+		this._assertSoftMmu();
 		this.state.running = true;
 		try {
 			this._activateProcess(this._initialProcess);
@@ -1925,6 +2411,11 @@ export class Runtime {
 	}
 
 	stats() {
+		/* Refresh the capability + counters from the live initial process.
+		 * If the instance can no longer be queried (already torn down), the
+		 * last detected record is kept. */
+		try { this._detectGuestMmu(this._initialProcess); } catch { /* keep last */ }
+		const mmu = this.mmu;
 		const syscalls = {};
 		for (const [nr, count] of this.counters.syscalls) syscalls[NORM(nr)] = count;
 		function NORM(nr) { return normName(nr); }
@@ -1947,10 +2438,19 @@ export class Runtime {
 			execCount: this.execCount,
 			processMemoryBytes: this.processMemoryBytes,
 			snapshotBytes: this.snapshotBytes,
+			/* Additive capability surface: 'soft' when the guest exports the
+			 * software-MMU API, 'none' otherwise.  This is a claim from the
+			 * exports (see detectSoftMmu), not proof that every access uses
+			 * the page table. */
+			mmu: mmu && mmu.present ? 'soft' : 'none',
+			mmuApi: mmu ? mmu.api.slice() : [],
+			mmuStats: mmu ? mmu.stats : null,
+			mmuRequired: this.requireSoftMmu,
 			processes: [...this.processes.values()].map((p) => ({
 				pid: p.pid, ppid: p.ppid, kernelSlot: p.kernelSlot,
 				state: p.state, exitCode: p.exitCode, trap: p.trap,
 				argv: p.argv, memoryBytes: p.memory.buffer.byteLength,
+				mmu: p.mmu && p.mmu.present ? 'soft' : 'none',
 				fdCount: (() => {
 					try {
 						if (this.kernel && this.kernel.exports &&
@@ -1978,5 +2478,9 @@ export async function createRuntime(options) {
 	const rt = new Runtime(options);
 	await rt.instantiateKernel();
 	rt.instantiateGuest();
+	/* Record the capability as soon as the initial guest instance exists; the
+	 * run()/stats() paths refresh it from the live instance later. */
+	rt._detectGuestMmu(rt._initialProcess);
+	rt._assertSoftMmu();
 	return rt;
 }
