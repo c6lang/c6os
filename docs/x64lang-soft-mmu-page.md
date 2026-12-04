@@ -484,3 +484,8 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
   `agentUrl: null`，Worker 仅从 `.gz` 解压（`DecompressionStream`，无 raw
   回退）；`build-x64-alpine.mjs` / `pages.yml` 的必填清单改为只校验 gz，
   并按 raw 的 size+sha256 校验解压结果。
+
+- 仓库内补丁：`tools/x64lang/soft-mmu-perf.patch`（322414 B，sha256
+  `e2b1d2ba…f1b07d0d`，15 文件/110 hunks，`patch -p3` 应用到
+  `/tmp/x64lang-pad` 逐字节复现最终树）+ `tools/x64lang/soft-mmu-perf-notes.md`
+  （详细设计/基准/遗留）。应用与重建说明见 `tools/x64lang/README.md`。
