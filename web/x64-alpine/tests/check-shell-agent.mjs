@@ -36,6 +36,14 @@ const TIMEOUT_MS = Number(process.env.C6OS_PAGE_TIMEOUT_MS || 120000);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (...a) => console.log('[check]', ...a);
 
+/* termText() is the raw worker transcript; the full-applet BusyBox `ls`
+ * colorizes paths, so word-boundary assertions must run on ANSI-stripped
+ * text.  `from` is an optional transcript offset expression. */
+const termPlain = (from = null) =>
+	'String(window.__C6OS.termText() || "")' +
+	(from === null ? '' : '.slice(' + from + ')') +
+	'.replace(/\\u001b\\[[0-?]*[ -/]*[@-~]/g, "")';
+
 function connectCdp(wsUrl) {
 	return new Promise((resolve, reject) => {
 		const ws = new WebSocket(wsUrl);
@@ -300,7 +308,7 @@ async function main() {
 			(t) => /(^|\n)# /.test(t || '') && /(^|\n)hi(\r?\n|$)/.test(t || ''),
 			30000, 'interactive prompt and echo hi');
 		await typeText(cdp, 'ls /\r');
-		await waitFor(cdp, 'window.__C6OS.termText()',
+		await waitFor(cdp, termPlain(),
 			(t) => /\bbin\b/.test(t || '') && /\betc\b/.test(t || '') && /\busr\b/.test(t || ''),
 			30000, 'interactive ls / output');
 		/* ---- run the real uya-agent TUI through the guest shell ---------- */
@@ -338,7 +346,7 @@ async function main() {
 		console.log('shell still works after agent: echo after -> after');
 		const afterLen = String(await evalInPage(cdp, 'window.__C6OS.termText()')).length;
 		await typeText(cdp, 'ls /\r');
-		await waitFor(cdp, `window.__C6OS.termText().slice(${afterLen})`,
+		await waitFor(cdp, termPlain(afterLen),
 			(t) => /\bbin\b/.test(String(t || '')) && /\betc\b/.test(String(t || '')), 10000, 'ls / after TUI');
 		console.log('shell still works after agent: ls / -> real listing');
 		await typeText(cdp, 'exit\r');
@@ -376,7 +384,7 @@ async function main() {
 		}
 		/* The page drains the OUT ring on a timer; wait until every guest byte
 		 * of `echo hi` + `ls /` has reached xterm before asserting. */
-		await waitFor(cdp, 'window.__C6OS.termText()',
+		await waitFor(cdp, termPlain(),
 			(t) => /(^|\n)hi(\r?\n|$)/.test(t || '') &&
 				/\bbin\b/.test(t || '') && /\betc\b/.test(t || '') && /\busr\b/.test(t || ''),
 			15000, 'guest output drained to xterm');

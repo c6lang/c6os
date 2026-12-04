@@ -154,6 +154,18 @@ export function writeStatx(mem, ptr, ent) {
 	dv.setUint32(156, 0, true);                         // stx_dio_offset_align
 }
 
+function procToNode(pn, path) {
+	if (pn.kind === 'dir') {
+		return { path, kind: 'dir', mode: 0o555, ino: pn.ino || 1, mtimeMs: Date.now(), entries: pn.entries || [], proc: true };
+	}
+	if (pn.kind === 'link') {
+		return { path, kind: 'symlink', target: pn.target, mode: 0o777, ino: pn.ino || 1, mtimeMs: Date.now(), proc: true };
+	}
+	const content = pn.content ?? '';
+	const data = typeof content === 'string' ? new TextEncoder().encode(content) : new Uint8Array(content);
+	return { path, kind: 'file', mode: pn.mode ?? 0o444, ino: pn.ino || 1, mtimeMs: Date.now(), data, proc: true };
+}
+
 export class ImageFs {
 	constructor(manifest, blob) {
 		if (!manifest || manifest.format !== 'c6os-x64-alpine-image/1') {
@@ -168,8 +180,10 @@ export class ImageFs {
 		this.fds = new Map();
 		this.tmpfiles = new Map(); // path -> Uint8Array (tmpfs regular files)
 		this.tmpdirs = new Set();  // extra tmpfs directories
-		this.cwd = '/';
+		this.procPid = 1;
+		this.cwdByPid = new Map();
 		this.umaskValue = 0o022;
+		this.procfs = null;
 		let ino = 1;
 		for (const e of manifest.entries) {
 			const node = {
@@ -189,6 +203,9 @@ export class ImageFs {
 			this.nodes.set(node.path, node);
 		}
 	}
+
+	get cwd() { return this.cwdByPid ? (this.cwdByPid.get(this.procPid) ?? '/') : '/'; }
+	set cwd(v) { if (!this.cwdByPid) this.cwdByPid = new Map(); this.cwdByPid.set(this.procPid, v); }
 
 	/* ---- helpers -------------------------------------------------------- */
 	parentOf(p) { return dirname(p); }
@@ -221,6 +238,12 @@ export class ImageFs {
 	lookup(p, depth = 0, follow = true) {
 		if (depth > 40) return { err: E.ELOOP };
 		p = norm(p);
+		if (this.procfs && (p === '/proc' || p.startsWith('/proc/'))) {
+			const pn = this.procfs.lookup(this.procPid, p, { follow });
+			if (!pn) return { err: E.ENOENT };
+			if (pn.kind === 'redirect') return this.lookup(pn.path, depth + 1, follow);
+			return { node: procToNode(pn, p) };
+		}
 		if (p === '/') return { node: this.nodes.get('/') };
 		const parts = p.split('/').filter(Boolean);
 		let cur = '/';
@@ -343,6 +366,7 @@ export class ImageFs {
 		const node = r.node;
 		if (wantDir && node.kind !== 'dir') return E.ENOTDIR;
 		if (acc !== 0 && node.kind === 'dir') return EISDIR;
+		if (acc !== 0 && node.proc) return E.EACCES;
 		if (acc !== 0 && !this.isWritablePath(full)) return E.EROFS;
 		if ((flags & O_TRUNC) && node.kind === 'file') {
 			if (!this.isWritablePath(full)) return E.EROFS;
@@ -428,7 +452,7 @@ export class ImageFs {
 		const e = this.fds.get(fd);
 		if (!e) return E.EBADF;
 		const node = e.kind === 'dir'
-			? (this.nodes.get(e.path) || { kind: 'dir', mode: 0o755, ino: 1, mtimeMs: Date.now() })
+			? (e.node || this.nodes.get(e.path) || { kind: 'dir', mode: 0o755, ino: 1, mtimeMs: Date.now() })
 			: { ...e.node, data: this.tmpfiles.get(e.path) || e.data };
 		writeStat(new Uint8Array(mem.buffer), stPtr >>> 0, node);
 		return 0;
@@ -514,6 +538,13 @@ export class ImageFs {
 			entries.push({ name: '.', type: 4, ino: e.node ? e.node.ino : 1 });
 			entries.push({ name: '..', type: 4, ino: 1 });
 			const seen = new Set();
+			if (e.node && Array.isArray(e.node.entries)) {
+				for (const ent of e.node.entries) {
+					if (seen.has(ent.name)) continue;
+					seen.add(ent.name);
+					entries.push({ name: ent.name, type: ent.d_type ?? 8, ino: ent.ino || 0 });
+				}
+			}
 			for (const [p, node] of this.nodes) {
 				if (p === '/' || p === base) continue;
 				if (dirname(p) !== base) continue;

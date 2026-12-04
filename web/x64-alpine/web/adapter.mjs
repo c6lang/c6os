@@ -23,6 +23,7 @@
  */
 
 import { SocketHost } from './net-host.mjs';
+import { createProcfs } from './procfs.mjs';
 
 const PAGE_SIZE = 65536;
 const KERNEL_MEM_LIMIT = 0x200000;
@@ -264,6 +265,10 @@ export class Runtime {
 		this.guestImports = null;
 		this.currentProc = null;
 		this._initialProcess = null;
+		/* /proc is synthesized from the live process table. */
+		this.procfs = null;
+		this.bootMs = Date.now();
+		this.memTotalBytes = 2 * 1024 * 1024 * 1024;
 	}
 
 	/* --------------------------------------------------------------------- */
@@ -520,6 +525,11 @@ export class Runtime {
 			throw new Error(`c6os memory ${this.kernelMemory.buffer.byteLength} B < ${KERNEL_MEM_LIMIT}`);
 		}
 		this.kernel.exports.c6os_init();
+		if (this.fs) {
+			this.procfs = createProcfs(this);
+			this.fs.procfs = this.procfs;
+			this.fs.procPid = 1;
+		}
 		this.envImports = imports.length;
 		return this;
 	}
@@ -1436,6 +1446,7 @@ export class Runtime {
 
 	_activateProcess(proc) {
 		this.currentProc = proc;
+		if (this.fs) this.fs.procPid = proc.pid;
 		this.processArgv = proc.argv;
 		this.processEnvp = proc.envp;
 		this._guestMemRef.mem = proc.memory;
