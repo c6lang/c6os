@@ -11936,13 +11936,17 @@ __attribute__((section(".flash.rodata"), used))
 static const char s3_plowf[] =
     "[plow] f=%d stop probing (keep heap for auth/assoc/handshake)\n";
 
-#ifdef S3_CH13_PIN
+#if defined(S3_CH13_PIN) || defined(S3_DIRECTED_SWEEP)
 /* §4499 **ch13 钉死实验（-DS3_CH13_PIN）的判据计数器。**
  * 全部放 RTC 空窗 0x50001604..0x5000167C（本文件与 port/s3/*.c 都不使用
  * 这一段；0x50001600/0x50001680 已被 console/其它诊断占用），**不新增
  * 任何 .bss**。布局：[0..7] 帧去重环、[8] 环指针、[9..16] 计数/现场、
  * [17] 当前相位信道、[18..24] 第一阶段（ch13）汇总、[25] txd 快照、
- * [26] 待回收 probe eb、[27] 该 eb 的 kick ccount。 */
+ * [26] 待回收 probe eb、[27] 该 eb 的 kick ccount。
+ *
+ * §4506 `S3_DIRECTED_SWEEP` **复用这一整块**（同一套计数/去重/逐帧记录
+ * 机制），只是把 [18..24] 改作逐信道汇总用（见 DS_*）。两个宏互斥地
+ * 驱动 `s3_cen_pass()`，所以同一时刻只有一套消费者。 */
 #define S3_X13_RTC ((volatile u32 *)(void *)0x50001604u)
 #define X13_DEDUP 0u
 #define X13_DN    8u
@@ -11959,6 +11963,21 @@ static const char s3_plowf[] =
 #define X13_TXD0  25u
 #define X13_EB    26u
 #define X13_EBT   27u
+#ifdef S3_DIRECTED_SWEEP
+/* §4506 逐信道定向扫的汇总格（复用第一阶段 [18..24]，CH13 汇总本构建不编译）。
+ * 全部同在这块 RTC 空窗里，零 .bss 增量。
+ *   DS_NB0/DS_NB1 = 本信道收到的**首个非目标 BSSID**（自然字节序，方便直接
+ *                   打印成 MAC；NB0==0 表示本信道只收到目标或一帧没有）；
+ *   DS_HITS = 全局目标命中帧数；DS_MASK = 命中信道位图（bit ch）；
+ *   DS_TOT  = 全局已入队 probe 数；DS_TXD0/DS_HIT0 = 本信道起始快照。 */
+#define DS_NB0   X13_S0
+#define DS_NB1   (X13_S0 + 1u)
+#define DS_HITS  (X13_S0 + 2u)
+#define DS_MASK  (X13_S0 + 3u)
+#define DS_TOT   (X13_S0 + 4u)
+#define DS_TXD0  (X13_S0 + 5u)
+#define DS_HIT0  (X13_S0 + 6u)
+#endif
 #endif
 
 /* §4474 把 RF PLL + chm home/current + sweep 信道一起钉到 ch（**不分配内存**）。
@@ -12058,7 +12077,7 @@ static u32 s3_hunt_probe(u32 ch, u32 n, u32 arm)
     /* §4482 由调用者选臂：W = DA/BSSID 广播 + SSID IE 长度 0；
      * D = 同样的广播 DA/BSSID，只把 SSID IE 换成 12 字节 weforpay.com。 */
     r = s3_p0_send(arm);
-#ifdef S3_CH13_PIN
+#if defined(S3_CH13_PIN) || defined(S3_DIRECTED_SWEEP)
     /* §4499 实验计数：txa = 真正调用过发送接口的次数，txo = 入队成功（r==0）。 */
     {
         volatile u32 *xr = S3_X13_RTC;
@@ -12238,7 +12257,7 @@ static int s3_p0_send(u32 arm)
     volatile u32 *pa = (volatile u32 *)(void *)((u8 *)g_wifi_heap_mem
                                                 + sizeof(g_wifi_heap_mem) - 64u);
     u8 mac[8];
-#ifdef S3_CH13_PIN
+#if defined(S3_CH13_PIN) || defined(S3_DIRECTED_SWEEP)
     u32 vap, x7, x8, q, da, ss, sl, bs;
 #else
     u32 vap, x7, x8, q, da, ss, sl;
@@ -12269,7 +12288,7 @@ static int s3_p0_send(u32 arm)
         da = (u32)(const void *)s3_pr_bc;
         ss = (u32)(const void *)s3_cs_ssid;
         sl = 12u;
-#ifdef S3_CH13_PIN
+#if defined(S3_CH13_PIN) || defined(S3_DIRECTED_SWEEP)
     } else if (arm == (u32)'T') {
         /* §4499 **BSSID 定向 probe**：DA 仍是广播，但 BSSID 填目标
          * dc:d8:7c:5a:7a:46。802.11 规定只有该 BSSID 的 AP 才应答，
@@ -12287,7 +12306,7 @@ static int s3_p0_send(u32 arm)
         ss = 0u;
         sl = 0u;
     }
-#ifdef S3_CH13_PIN
+#if defined(S3_CH13_PIN) || defined(S3_DIRECTED_SWEEP)
     bs = da;
     if (arm == (u32)'T') { bs = (u32)(const void *)s3_cs_bssid; }
 #endif
@@ -12295,7 +12314,7 @@ static int s3_p0_send(u32 arm)
     /* §4484 分配前拍 used 快照：send 返回后唯一 `used` 增加的描述符就是
      * 库这次真正用的 type（unstick 刚把 0..4 清零，快照不受上一帧干扰）。 */
     s3_eb_used_snapshot();
-#ifdef S3_CH13_PIN
+#if defined(S3_CH13_PIN) || defined(S3_DIRECTED_SWEEP)
     r = __real_ieee80211_send_probereq(vap, (u32)(void *)mac, da, bs, ss, sl, x7, x8);
 #else
     r = __real_ieee80211_send_probereq(vap, (u32)(void *)mac, da, da, ss, sl, x7, x8);
@@ -12513,7 +12532,7 @@ static u32 s3_hunt_chan(u32 ch, u32 dwell_ms, u32 npts, u32 gap_ms, u32 pair,
     return ptx;
 }
 
-#ifdef S3_CH13_PIN
+#if defined(S3_CH13_PIN) || defined(S3_DIRECTED_SWEEP)
 /* ============================================================================
  * §4499 **ch13 钉死实验镜像（-DS3_CH13_PIN，本轮 P1 主戏）。**
  *
@@ -12555,6 +12574,37 @@ static const char s3_x13df[] =
 __attribute__((section(".flash.rodata"), used))
 static const char s3_x13lf[] =
     "[x13] fc=%04x l=%u ch=%u a1=%08x%04x a2=%08x%04x a3=%08x%04x rssi=%d\n";
+#ifdef S3_DIRECTED_SWEEP
+/* §4506 逐信道定向扫的判据行。**每个信道至少两行**：开扫一行（带空闲堆，
+ * 用于看堆曲线）+ 收尾一行（信道号、实发/入队/上过 MAC 的条数、收帧统计、
+ * 本信道目标命中数、空闲堆），另加一行"首个非目标 BSSID"（自然字节序，
+ * 直接就是 MAC 字符串），和一行逐帧记录（fc/长度/收方/发方/rssi）。
+ * 全部走 .flash.rodata 常量 —— DRAM 余量只有约 144 B。 */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ds_bf[] =
+    "[ds] begin ch=%u..%u dur=%us/ch f=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ds_af[] =
+    "[ds] ch=%u start f=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ds_sf[] =
+    "[ds] ch=%u tx=%u txo=%u txd=%u rx=%u bcn=%u prb=%u oth=%u hit=%u f=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ds_nf[] =
+    "[ds] nb ch=%u %08x%04x\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ds_lf[] =
+    "[ds] frame fc=%04x l=%u ch=%u a1=%08x%04x bssid=%08x%04x rssi=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ds_pf[] =
+    "[ds] p ch=%u ms=%u rx=%u tx=%u txo=%u txd=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ds_ef[] =
+    "[ds] end mask=%x hit=%u tx=%u f=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_ds_gf[] =
+    "[ds] stay ch=%u\n";
+#endif
 
 /* 逐帧记录：所有管理帧（beacon/probe-resp/auth/assoc/…）+ EAPOL 数据帧，
  * 含**非目标 AP** 的帧（判断 ch13 RX 是否活着的关键对照）。只读帧字节，
@@ -12595,8 +12645,36 @@ static void s3_x13_log(u32 b, u32 off, u32 len, u32 fcv)
     else { x[X13_OTH] = x[X13_OTH] + 1u; }
     x[X13_LFC] = fcv;
     x[X13_LLN] = len;
+#ifdef S3_DIRECTED_SWEEP
+    /* §4506 目标识别 + "首个非目标 BSSID" 记录。
+     * `s3_mgmt_at()` 已经保证 addr2 == addr3（AP 帧），所以 addr2 就是 BSSID。
+     * 这里再用**自然字节序**重排一次，只为让日志/汇总行直接就是 MAC 字符串
+     * （原有的 a2l/a2h 是 little-endian 读数，人看着是反的）。 */
+    {
+        u32 a1n0, a1n1, b2n0, b2n1;
+        a1n0 = ((u32)p[off + 4u] << 24) | ((u32)p[off + 5u] << 16)
+             | ((u32)p[off + 6u] << 8) | (u32)p[off + 7u];
+        a1n1 = ((u32)p[off + 8u] << 8) | (u32)p[off + 9u];
+        b2n0 = ((u32)p[off + 10u] << 24) | ((u32)p[off + 11u] << 16)
+             | ((u32)p[off + 12u] << 8) | (u32)p[off + 13u];
+        b2n1 = ((u32)p[off + 14u] << 8) | (u32)p[off + 15u];
+        if (b2n0 == 0xDCD87C5Au && b2n1 == 0x7A46u) {
+            /* 目标 AP！记录命中数与信道位图（判据 A 的铁证）。 */
+            x[DS_HITS] = x[DS_HITS] + 1u;
+            x[DS_MASK] = x[DS_MASK] | (1u << x[X13_PH]);
+        } else if (x[DS_NB0] == 0u) {
+            /* 本信道第一个"别的 AP"——RX 活着的阳性对照。 */
+            x[DS_NB0] = b2n0;
+            x[DS_NB1] = b2n1;
+        }
+        s3_ets_printf(s3_ds_lf, fcv, len, x[X13_PH],
+                      a1n0, a1n1, b2n0, b2n1, phy_get_rssi());
+    }
+    (void)a1l; (void)a1h; (void)a3h;   /* 只在 CH13 的逐帧行里用 */
+#else
     s3_ets_printf(s3_x13lf, fcv, len, x[X13_PH],
                   a1l, a1h, a2l, a2h, a3l, a3h, phy_get_rssi());
+#endif
 }
 
 /* §4499 **补完 TX-done 的最后一环：用库自己的 `esf_buf_recycle` 释放
@@ -12658,6 +12736,19 @@ static void s3_x13_seg(u32 ch, u32 ms, u32 do_probe)
             tlast = t;
         }
         if (it > 40000000u) { break; }
+#ifdef S3_DIRECTED_SWEEP
+        if (do_probe == 2u) {
+            /* §4506 定向扫相位：头 12 s 每秒 1 条 **BSSID 定向** probe（'T'），
+             * 凑满 8 条入队（txo>=8）就停；之后到本相位结束是**纯被动监听**
+             * （≥8 s，20 s 相位 ⇒ 至少 8 s 无声）。 */
+            if (x[X13_TXO] < 8u && (t - t0) < (S3_CC_PER_MS * 12000u)) {
+                if (x[X13_TXA] == 0u || (t - lastp) >= (S3_CC_PER_MS * 1000u)) {
+                    lastp = t;
+                    (void)s3_hunt_probe(ch, x[X13_TXA] + 1u, (u32)'T');
+                }
+            }
+        } else
+#endif
         if (do_probe != 0u && (t - lastp) >= (S3_CC_PER_MS * 2000u)) {
             u32 n = x[X13_TXA];
             lastp = t;
@@ -12669,6 +12760,13 @@ static void s3_x13_seg(u32 ch, u32 ms, u32 do_probe)
         }
         if ((t - lastpr) >= (S3_CC_PER_MS * 10000u)) {
             lastpr = t;
+#ifdef S3_DIRECTED_SWEEP
+            if (do_probe == 2u) {
+                s3_ets_printf(s3_ds_pf, ch, (t - t0) / S3_CC_PER_MS,
+                              x[X13_RX], x[X13_TXA], x[X13_TXO],
+                              (u32)s_p0_txd);
+            } else
+#endif
             s3_ets_printf(s3_x13pf, (t - t0) / S3_CC_PER_MS, ch,
                           x[X13_RX], x[X13_BCN], x[X13_PRB], x[X13_OTH],
                           x[X13_TXA], x[X13_TXO], (u32)s_p0_txd,
@@ -12715,6 +12813,7 @@ static void s3_x13_phase(u32 ch, u32 total_ms, u32 do_probe)
 /* 实验总入口：150 s ch13（每 2 s 一条 'T' BSSID 定向 + 每 10 s 一条 'D'
  * 广播对照 ⇒ 约 75 条 T + 15 条 D），随后 30 s ch6 静听做 RX 阳性对照。
  * 结束后回到 ch13 并**驻留**（不再进入外层 AUTH/扫描，保证日志干净）。 */
+#ifdef S3_CH13_PIN
 __attribute__((section(".flash.text"), noinline))
 static void s3_x13_exp(void)
 {
@@ -12755,6 +12854,113 @@ static void s3_x13_exp(void)
 }
 #endif /* S3_CH13_PIN */
 
+#ifdef S3_DIRECTED_SWEEP
+/* ============================================================================
+ * §4506 **逐信道定向扫（-DS3_DIRECTED_SWEEP，本轮 P1 主戏）。**
+ *
+ * 背景：§4505 已证明 ch13 上目标 AP（dc:d8:7c:5a:7a:46 / weforpay.com）
+ * **一帧都没有**；而 ch13 能收到别的 BSSID ⇒ 我们的 ch13 收发都活着。
+ * 历史：目标只应答 probe request、不发 beacon ⇒ 被动手段永远看不到它，
+ * 必须主动问。此前全信道只用过**通配** probe（不带 SSID），而有些 AP
+ * 只应答**定向** probe ⇒ 本轮把 §4499 的 `'T'`（DA 广播 + BSSID=目标 +
+ * SSID=weforpay.com）从"只打 ch13"扩成 **逐信道**扫，直接回答
+ * "它到底在哪个信道"。
+ *
+ * 每信道 20 s（一条 ccount 段，不开新计数区）：
+ *   · 头 12 s 每秒 1 条定向 'T'，**凑满 8 条入队即停**；
+ *   · 其后到 20 s 结束是纯被动监听（≥8 s），逐帧记录任何管理帧；
+ *   · 收尾一行 `[ds] ch=… tx=… txo=… txd=… rx=… hit=…`，
+ *     若收到非目标 AP 再补一行 `[ds] nb ch=… <MAC>`。
+ *
+ * 信道范围由 `S3_DS_CH_LO/HI` 选择（默认 1..13）。私有堆每条约 237 B
+ * 不可回收（§4484：TX-done 链不跑），13×8=104 条会超过开机时的 22.6 KB，
+ * 所以实验按两半构建（1..7 / 8..13），各自 56/48 条，离 7000 B 闸门有余量。
+ *
+ * 机制零新增：调谐复用 `s3_hunt_tune()`、发送复用
+ * `s3_hunt_probe()/s3_p0_send('T')`、回收复用 `s3_x13_reap()`、
+ * 计数全部在 RTC 0x50001604（X13_ 与 DS_ 两套下标）—— **零 .bss 增量**。
+ * ========================================================================== */
+#ifndef S3_DS_CH_LO
+#define S3_DS_CH_LO 1
+#endif
+#ifndef S3_DS_CH_HI
+#define S3_DS_CH_HI 13
+#endif
+#define S3_DS_MS 20000u                 /* 每信道驻留 20 s */
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_ds_phase(u32 ch)
+{
+    extern volatile u32 g_s3_diag[40];
+    volatile u32 *x = S3_X13_RTC;
+    u32 k;
+
+    for (k = 0u; k < 8u; k++) { x[X13_DEDUP + k] = 0u; }
+    x[X13_DN] = 0u;
+    x[X13_RX] = 0u; x[X13_BCN] = 0u; x[X13_PRB] = 0u; x[X13_OTH] = 0u;
+    x[X13_LFC] = 0u; x[X13_LLN] = 0u;
+    x[X13_TXA] = 0u; x[X13_TXO] = 0u;
+    x[DS_NB0] = 0u; x[DS_NB1] = 0u;
+    x[DS_HIT0] = x[DS_HITS];
+    x[DS_TXD0] = (u32)s_p0_txd;
+    x[X13_PH] = ch;
+    g_s3_diag[11] = ch;
+    s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (ch << 24u);
+    s_cen_bm = 0u;
+    s_cen_cn = 0u;
+    s3_hunt_tune(ch);
+    s3_ets_printf(s3_ds_af, ch, (int)s3_wh_free());
+    s3_x13_seg(ch, S3_DS_MS, 2u);
+    s3_ets_printf(s3_ds_sf, ch, x[X13_TXA], x[X13_TXO],
+                  (u32)s_p0_txd - x[DS_TXD0],
+                  x[X13_RX], x[X13_BCN], x[X13_PRB], x[X13_OTH],
+                  x[DS_HITS] - x[DS_HIT0], (int)s3_wh_free());
+    if (x[DS_NB0] != 0u) {
+        s3_ets_printf(s3_ds_nf, ch, x[DS_NB0], x[DS_NB1]);
+    }
+    x[DS_TOT] = x[DS_TOT] + x[X13_TXO];
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_ds_exp(void)
+{
+    extern u32 s3_w2c_ccount_now(void);
+    extern void s3_wifi_isr_poll(void);
+    extern void s3_wifi_isr_dispatch(void);
+    volatile u32 *x = S3_X13_RTC;
+    u32 k, ch, stay, b;
+
+    for (k = 0u; k < 31u; k++) { x[k] = 0u; }   /* 0x50001604..0x5000167C */
+    s3_ets_printf(s3_ds_bf, (u32)S3_DS_CH_LO, (u32)S3_DS_CH_HI,
+                  S3_DS_MS / 1000u, (int)s3_wh_free());
+    for (ch = (u32)S3_DS_CH_LO; ch <= (u32)S3_DS_CH_HI && ch <= 13u; ch++) {
+        s3_ds_phase(ch);
+    }
+    s3_ets_printf(s3_ds_ef, x[DS_MASK], x[DS_HITS], x[DS_TOT],
+                  (int)s3_wh_free());
+    /* 收尾：**命中信道优先驻留**（判据 A 的信道号），否则驻留最后一个
+     * 扫过的信道；之后只泵 RX，绝不返回外层（避免 AUTH/换信道污染日志）。 */
+    stay = (u32)S3_DS_CH_HI;
+    if (stay > 13u) { stay = 13u; }
+    for (b = 13u; b >= 1u; b--) {
+        if ((x[DS_MASK] & (1u << b)) != 0u) { stay = b; break; }
+    }
+    s3_hunt_tune(stay);
+    x[X13_PH] = stay;
+    s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (stay << 24u);
+    s3_ets_printf(s3_ds_gf, stay);
+    for (;;) {
+        u32 t0 = s3_w2c_ccount_now();
+        s3_x13_reap();
+        s3_wifi_isr_poll();
+        s3_wifi_isr_dispatch();
+        while ((s3_w2c_ccount_now() - t0) < (S3_CC_PER_MS * 100u)) { }
+        s3_d6_timer_drain();
+    }
+}
+#endif /* S3_DIRECTED_SWEEP */
+#endif /* S3_CH13_PIN || S3_DIRECTED_SWEEP */
+
 /* §4482 **收官猎捕**：ch13 优先（50% 驻留、10 条 W/D 交替），随后
  * ch1..ch12 各 1 次"通配 W + 定向 D"背靠背对照（每信道 350 ms）。
  * 命中 `[pr] HIT`/`[cs] HIT` 后立即 break，RF 留在命中信道，
@@ -12763,7 +12969,18 @@ static void s3_x13_exp(void)
 __attribute__((section(".flash.text"), noinline))
 static void s3_cen_pass(void)
 {
-#ifdef S3_CH13_PIN
+#if defined(S3_DIRECTED_SWEEP)
+    /* §4506 实验镜像：整轮只做**逐信道定向扫**，且只跑一次。 */
+    if (s_hunt_rd != 0u) { return; }
+    s_hunt_rd = 1u;
+    g_s3_ap_ch = 0u;
+    s_cs_h[6] = 0u;
+    s_cs_h[7] = 0u;
+    s_cen_bm = 0u;
+    s_cen_cn = 0u;
+    s3_ds_exp();
+    return;
+#elif defined(S3_CH13_PIN)
     /* §4499 实验镜像：整轮只做 ch13 钉死探测 + 监听，且只跑一次。 */
     if (s_hunt_rd != 0u) { return; }
     s_hunt_rd = 1u;
@@ -19874,9 +20091,9 @@ void s3_rx_hdr_fix(void)
                             | ((u32)*(volatile u8 *)(void *)(buf + off + 1u) << 8);
                     }
                     g_s3_rxo[6] = len;
-#ifdef S3_CH13_PIN
-                    /* §4499 实验镜像：逐帧记录（含非目标 AP），只在实验
-                     * 相位窗口内生效（X13_PH 由 s3_x13_phase 设置）。 */
+#if defined(S3_CH13_PIN) || defined(S3_DIRECTED_SWEEP)
+                    /* §4499/§4506 实验镜像：逐帧记录（含非目标 AP），只在
+                     * 实验相位窗口内生效（X13_PH 由相位入口设置）。 */
                     s3_x13_log(buf, off, len, fcv);
 #endif
                 }
@@ -22504,8 +22721,8 @@ void s3_tx_probe_kick(u32 eb)
  * 判据只看 frame control/subtype，**不再看 body 内容**。 */
     }
     /* 先把上一帧的 eb 还回空闲链，再发这一帧（顺序不能反）。 */
-#ifdef S3_CH13_PIN
-    /* §4499 实验镜像：上一帧由实验循环里的 `s3_x13_reap()` 用库自己的
+#if defined(S3_CH13_PIN) || defined(S3_DIRECTED_SWEEP)
+    /* §4499/§4506 实验镜像：上一帧由实验循环里的 `s3_x13_reap()` 用库自己的
      * `esf_buf_recycle()` 完整释放（含 432 B 动态 eb，见该函数注释）。
      * 这里跳过端口的手工挂链，避免同一 eb 既挂链又被 `_free`。 */
 #else
@@ -22522,8 +22739,9 @@ void s3_tx_probe_kick(u32 eb)
          * 的那个 type。一旦探到就固定下来（后续归还都按它）。 */
         u32 at = s3_eb_used_delta_type();
         if (at <= 10u) { s_p0_alloc_type = at; }
-#ifdef S3_CH13_PIN
-        /* §4499 实验：只登记，等实验循环 ≥500 ms 后用 esf_buf_recycle 释放。 */
+#if defined(S3_CH13_PIN) || defined(S3_DIRECTED_SWEEP)
+        /* §4499/§4506 实验：只登记，等实验循环 ≥500 ms 后用
+         * esf_buf_recycle 释放。 */
         {
             extern u32 s3_w2c_ccount_now(void);
             *(volatile u8 *)(void *)(eb + 26u) = 3u;
