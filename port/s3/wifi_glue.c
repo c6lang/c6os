@@ -1092,13 +1092,13 @@ void s3_drive_connect(void)
             u32 nv = *(volatile u32 *)(void *)g_wifi_nvs;
             if (nv != 0u) {
                 volatile u8 *p = (volatile u8 *)(void *)nv;
-                static const char ssid_t[] = "weforpay.com";
-                static const u8 bssid_t[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+                static const char ssid_t[] __attribute__((section(".flash.rodata"), used)) = S3_WIFI_SSID;
+                static const u8 bssid_t[6] __attribute__((section(".flash.rodata"), used)) = { S3_WIFI_BSSID_LIST };
                 u32 k;
-                p[4] = 12u; p[5] = 0u; p[6] = 0u; p[7] = 0u;
-                for (k = 0u; k < 12u; k++) { p[8u + k] = (u8)ssid_t[k]; }
-                for (k = 12u; k < 32u; k++) { p[8u + k] = 0u; }
-                p[144] = 6u; p[145] = 1u; p[146] = 1u;
+                p[4] = (u8)S3_WIFI_SSID_LEN; p[5] = 0u; p[6] = 0u; p[7] = 0u;
+                for (k = 0u; k < S3_WIFI_SSID_LEN; k++) { p[8u + k] = (u8)ssid_t[k]; }
+                for (k = S3_WIFI_SSID_LEN; k < 32u; k++) { p[8u + k] = 0u; }
+                p[144] = (u8)S3_WIFI_CHAN; p[145] = 1u; p[146] = 1u;
                 for (k = 0u; k < 6u; k++) { p[147u + k] = bssid_t[k]; }
                 *(volatile u32 *)(void *)0x500003DCu = 1u;
             }
@@ -1742,7 +1742,7 @@ void s3_rx_scan_mgmt(void)
      *   buffer 落在 DRAM
      * 并且**只在 [buffer, buffer+length) 范围内**解析，绝不越界。 */
     {
-        static const u8 apw[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+        static const u8 apw[6] = { S3_WIFI_BSSID_LIST };
         static u8 s_bssid_hist[8][6];
         u32 dd = d, k;
         u32 nad = 0u, nfr = 0u, nbea = 0u, naut = 0u, nus = 0u, nrep = 0u;
@@ -1901,7 +1901,7 @@ void s3_rx_scan_mgmt(void)
                      *   > 0 ⇒ 在正确信道上（RX 侧）
                      *   == 0 ⇒ **信道不对**，这是此前从未验证过的前提 */
                     {
-                        static const u8 apb2[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+                        static const u8 apb2[6] = { S3_WIFI_BSSID_LIST };
                         u32 v2;
                         for (v2 = 0u; v2 < 6u; v2++) {
                             if (b[i + 16u + v2] != apb2[v2]) { break; }
@@ -1984,7 +1984,7 @@ void s3_rx_scan_mgmt(void)
                      *   [14] addr2 == 本机 MAC 的 AUTH 帧        ⇒ 这些 AUTH 是**我们发的**
                      * 若 [14] > 0，就说明 TX 其实一直在辐射（自环回）。 */
                     {
-                        static const u8 apb[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+                        static const u8 apb[6] = { S3_WIFI_BSSID_LIST };
                         u32 v;
                         for (v = 0u; v < 6u; v++) {
                             if (b[i + 16u + v] != apb[v]) { break; }
@@ -4790,8 +4790,9 @@ void s3_node_fix_bssid(void *p, u32 n)
 {
     if (n == 24u && p != (void *)0) {
         volatile unsigned char *q = (volatile unsigned char *)p;
-        q[4] = 0xDCu; q[5] = 0xD8u; q[6] = 0x7Cu;
-        q[7] = 0x5Au; q[8] = 0x7Au; q[9] = 0x46u;
+        q[4] = (u8)S3_WIFI_BSSID0; q[5] = (u8)S3_WIFI_BSSID1;
+        q[6] = (u8)S3_WIFI_BSSID2; q[7] = (u8)S3_WIFI_BSSID3;
+        q[8] = (u8)S3_WIFI_BSSID4; q[9] = (u8)S3_WIFI_BSSID5;
     }
 }
 #endif
@@ -5886,6 +5887,9 @@ int s3_start_direct(void)
 __attribute__((section(".flash.text"), noinline))
 int s3_seed_bss_list(void)
 {
+    /* §4507 已知目标信道先落到 g_s3_ap_ch（见变量处的说明）。 */
+    { extern volatile u32 g_s3_ap_ch;
+      if (g_s3_ap_ch == 0u) { g_s3_ap_ch = (u32)S3_WIFI_CHAN; } }
     extern unsigned char g_ic[];
     extern void *g_osi_funcs_p;
     void *(*am)(u32);
@@ -5912,12 +5916,14 @@ int s3_seed_bss_list(void)
     rec = (unsigned char *)am(96u);
     if (rec == (unsigned char *)0) return -2;
     for (n = 0u; n < 96u; n++) rec[n] = 0u;
-    rec[4] = 0xDCu; rec[5] = 0xD8u; rec[6] = 0x7Cu;
-    rec[7] = 0x5Au; rec[8] = 0x7Au; rec[9] = 0x46u;
-    rec[10] = 'w'; rec[11] = 'e'; rec[12] = 'f'; rec[13] = 'o';
-    rec[14] = 'r'; rec[15] = 'p'; rec[16] = 'a'; rec[17] = 'y';
-    rec[18] = '.'; rec[19] = 'c'; rec[20] = 'o'; rec[21] = 'm';
-    rec[42] = 12u;                       /* SSID 长度 */
+    {
+        static const u8 bssid_s[6] __attribute__((section(".flash.rodata"), used)) = { S3_WIFI_BSSID_LIST };
+        static const char ssid_s[] __attribute__((section(".flash.rodata"), used)) = S3_WIFI_SSID;
+        u32 ks;
+        for (ks = 0u; ks < 6u; ks++) { rec[4u + ks] = bssid_s[ks]; }
+        for (ks = 0u; ks < S3_WIFI_SSID_LEN; ks++) { rec[10u + ks] = (unsigned char)ssid_s[ks]; }
+        rec[42] = (unsigned char)S3_WIFI_SSID_LEN;   /* SSID 长度 */
+    }
     /* §4483 ★★★★★ **播种记录不再预锁 ch6。**
      *
      * 原来这里硬编码 6：开机播种 → 库的连接链把这条记录当目标 ⇒ 每条
@@ -6566,7 +6572,7 @@ void s3_late_walk(void)
     extern volatile u32 g_s3_late_n, g_s3_late_desc, g_s3_late_auth;
     extern volatile u32 g_s3_late_head, g_s3_late_tick;
     extern volatile u32 g_s3_late_beacon, g_s3_late_beacon_any;
-    static const u8 apw3[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+    static const u8 apw3[6] = { S3_WIFI_BSSID_LIST };
     u32 head, dd, k3, nd;
     s_tick = s_tick + 1u;
     if (s_stage == 0u) { if (s_tick < 500u) { return; } }
@@ -7787,9 +7793,7 @@ void s3_ap_probe_print(void)
      * beacon 里 BSSID 固定在头 +16，所以命中偏移就直接给出"头从第几字节开始"
      *（= hit-16），这也顺便解释了为什么 `b[0] != 0x80` 时仍可能收到过信标。 */
     {
-        static const unsigned char tb[6] = {
-            0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46
-        };
+        static const unsigned char tb[6] = { S3_WIFI_BSSID_LIST };
         volatile unsigned char *b = (volatile unsigned char *)(void *)g_s3_ring;
         u32 k, hit = 0xFFFFFFFFu, fc, ty, sub;
         fc  = (u32)b[0] | ((u32)b[1] << 8);
@@ -8836,7 +8840,7 @@ int s3_direct_send_auth(void)
     extern void *osi_malloc(u32 n);
     extern int ppTxPkt(void *eb, int ac);
     extern void *ic_ebuf_alloc(u32 a, u32 b, u32 c);
-    static const u8 ap[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+    static const u8 ap[6] = { S3_WIFI_BSSID_LIST };
     static const u8 sta[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc4 };
     /* §2279 用 RTC 有效区（0x50001C80~，在 8KB 之内）做诊断。 */
     volatile u32 *r = (volatile u32 *)(void *)0x50001C80u;
@@ -8976,15 +8980,16 @@ void s3_top_send_auth(void)
              *   +4  bssid[6]   +10 ssid[32]   +42 ssid_len
              *   +43 channel    +44 rssi      +45 authmode(3=WPA2_PSK) */
             u8 *b = (u8 *)(void *)bss;
-            static const char ss[13] = "weforpay.com";
+            static const char ss[] __attribute__((section(".flash.rodata"), used)) = S3_WIFI_SSID;
             u32 k;
-            b[4] = 0xdcu; b[5] = 0xd8u; b[6] = 0x7cu;
-            b[7] = 0x5au; b[8] = 0x7au; b[9] = 0x46u;
-            for (k = 0u; k < 13u; k++) { b[10u + k] = (u8)ss[k]; }
-            b[42] = 12u;      /* ssid_len */
+            b[4] = (u8)S3_WIFI_BSSID0; b[5] = (u8)S3_WIFI_BSSID1;
+            b[6] = (u8)S3_WIFI_BSSID2; b[7] = (u8)S3_WIFI_BSSID3;
+            b[8] = (u8)S3_WIFI_BSSID4; b[9] = (u8)S3_WIFI_BSSID5;
+            for (k = 0u; k < S3_WIFI_SSID_LEN; k++) { b[10u + k] = (u8)ss[k]; }
+            b[42] = (u8)S3_WIFI_SSID_LEN;      /* ssid_len */
             /* §3920 信道用定向 probe/全信道扫描的实测结果（0 ⇒ ch6）。 */
             { extern volatile u32 g_s3_ap_ch;
-              b[43] = (g_s3_ap_ch != 0u) ? (u8)g_s3_ap_ch : 6u; }
+              b[43] = (g_s3_ap_ch != 0u) ? (u8)g_s3_ap_ch : (u8)S3_WIFI_CHAN; }
             b[44] = 0xd0u;    /* rssi = -48 */
             b[45] = 3u;       /* authmode = WPA2_PSK */
         }
@@ -9020,7 +9025,7 @@ void s3_top_send_auth(void)
             s3_ets_printf("[cone] r=%d\n", g);
             if (frm >= 0x3f000000u && frm < 0x40000000u) {
                 volatile u8 *fr = (volatile u8 *)(void *)frm;
-                static const u8 fb[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+                static const u8 fb[6] = { S3_WIFI_BSSID_LIST };
                 u8 smac[6];
                 extern int esp_wifi_get_mac(u32 ifx, u8 *mac);
                 u32 q;
@@ -9419,10 +9424,10 @@ u32 s3_wifi_associate(const char *ssid, const char *pass)
      * IDF 6.0.1 wifi_sta_config_t: bssid_set@100, bssid@101, channel@107。 */
     ((u8 *)cfg)[96] = 0u;                        /* scan_method = WIFI_FAST_SCAN */
     ((u8 *)cfg)[100] = 1u;                       /* bssid_set */
-    ((u8 *)cfg)[101] = 0xdcu; ((u8 *)cfg)[102] = 0xd8u;
-    ((u8 *)cfg)[103] = 0x7cu; ((u8 *)cfg)[104] = 0x5au;
-    ((u8 *)cfg)[105] = 0x7au; ((u8 *)cfg)[106] = 0x46u;
-    ((u8 *)cfg)[107] = 6u;                       /* channel */
+    ((u8 *)cfg)[101] = (u8)S3_WIFI_BSSID0; ((u8 *)cfg)[102] = (u8)S3_WIFI_BSSID1;
+    ((u8 *)cfg)[103] = (u8)S3_WIFI_BSSID2; ((u8 *)cfg)[104] = (u8)S3_WIFI_BSSID3;
+    ((u8 *)cfg)[105] = (u8)S3_WIFI_BSSID4; ((u8 *)cfg)[106] = (u8)S3_WIFI_BSSID5;
+    ((u8 *)cfg)[107] = (u8)S3_WIFI_CHAN;         /* channel */
 #endif
     /* §1868 打印已删（IRAM 紧张，换取 ioctl 分发取证的一次调用）。 */
     /* wifi_storage_t: 0 = WIFI_STORAGE_FLASH, 1 = WIFI_STORAGE_RAM */
@@ -10348,6 +10353,9 @@ int s3_lock_ch6_msg(void)
 __attribute__((section(".flash.text")))
 unsigned char *s3_rc_rec(void)
 {
+    /* §4507 已知目标信道先落到 g_s3_ap_ch（见变量处的说明）。 */
+    { extern volatile u32 g_s3_ap_ch;
+      if (g_s3_ap_ch == 0u) { g_s3_ap_ch = (u32)S3_WIFI_CHAN; } }
     extern void *g_osi_funcs_p;
     static unsigned char *s_rec;
     void *(*am)(u32);
@@ -10367,8 +10375,9 @@ unsigned char *s3_rc_rec(void)
     r[4] = 0x24u; r[5] = 0xcfu; r[6] = 0x24u;
     r[7] = 0x24u; r[8] = 0x39u; r[9] = 0xdfu;
 #else
-    r[4] = 0xdcu; r[5] = 0xd8u; r[6] = 0x7cu;
-    r[7] = 0x5au; r[8] = 0x7au; r[9] = 0x46u;
+    r[4] = (u8)S3_WIFI_BSSID0; r[5] = (u8)S3_WIFI_BSSID1;
+    r[6] = (u8)S3_WIFI_BSSID2; r[7] = (u8)S3_WIFI_BSSID3;
+    r[8] = (u8)S3_WIFI_BSSID4; r[9] = (u8)S3_WIFI_BSSID5;
 #endif
     /* §4483 主信道用定向 probe/全信道扫描的实测结果；**未命中写 0（未知），
      * 不再默认 6** —— 硬编码 6 会让库的连接链在开机时就把 AUTH 钉在 ch6。 */
@@ -10761,6 +10770,15 @@ int s3_find_ap(void)
  * `g_s3_ap_ch`（0 = 全信道都没收到）。
  * ========================================================================== */
 __attribute__((section(".bss")))
+/* §4507 目标 AP 信道：**必须是 0 初始化**（本变量在 `.bss` 段，非零初值
+ * 链接期直接报错）。配置里的已知信道由下面两个播种函数在入口补写：
+ *   · `s3_rc_rec()`        —— 最早（扫描参数构建时就可能调用）；
+ *   · `s3_seed_bss_list()` —— handoff/connect 之前。
+ * 补写的意义：§4483 的动态命中判据仍然有效（运行期扫到目标会改写成实测
+ * 信道），但"还没扫到"时不再是 0 —— 信道 0 会让库的
+ * `chm_get_chan_info(0)` 返回 NULL（p2 抓包 `pc=4205331d vaddr=0x8`），
+ * 也会让 §4483 的 AUTH 闸门（1..13 才发）把开机第一次 AUTH 挡掉
+ * （p2 `[kick] auth=-1`）。 */
 volatile u32 g_s3_ap_ch = 0u;      /* 目标 AP 实测信道（0 = 全信道未收到） */
 /* §4440 ★★★★★ **端口锁定的目标信道（0 = 未锁定）。**
  *
@@ -10853,10 +10871,9 @@ static const u8 s3_cs_ssid[12] =
 #else
 __attribute__((section(".flash.rodata"), used))
 static const u8 s3_cs_bssid[6] =
-    { 0xdcu, 0xd8u, 0x7cu, 0x5au, 0x7au, 0x46u };
+    { S3_WIFI_BSSID_LIST };
 __attribute__((section(".flash.rodata"), used))
-static const u8 s3_cs_ssid[12] =
-    { 'w', 'e', 'f', 'o', 'r', 'p', 'a', 'y', '.', 'c', 'o', 'm' };
+static const u8 s3_cs_ssid[] = S3_WIFI_SSID;
 #endif /* S3_RF_EXP2 */
 
 /* §3920 ★★★★★ **定向 probe request。**
@@ -10957,7 +10974,7 @@ void s3_ap_note(u32 fr, u32 ch, int rssi, int r0)
     /* beacon / probe-resp 的 BSSID = addr3（帧偏移 +16） */
     b0 = (u32)f[16] | ((u32)f[17] << 8) | ((u32)f[18] << 16) | ((u32)f[19] << 24);
     b1 = (u32)f[20] | ((u32)f[21] << 8);
-    if (b0 == 0x5A7CD8DCu && b1 == 0x467Au) { hit = 1u; }
+    if (b0 == (u32)S3_WIFI_BSSID_W0 && b1 == (u32)S3_WIFI_BSSID_W4) { hit = 1u; }
     /* 固定字段 12 字节之后是 IE 链，首个 IE 就是 SSID（id=0） */
     if (f[36] == 0u) {
         sl = (u32)f[37];
@@ -10965,20 +10982,20 @@ void s3_ap_note(u32 fr, u32 ch, int rssi, int r0)
     }
     for (i = 0u; i < sl; i++) { sb[i] = (char)f[38u + i]; }
     sb[sl] = 0;
-    /* SSID "weforpay.com" 的前 4 字节 "wefo"：0x6f666577（小端）。
-     * 用前缀常量比对，避免为这个函数再新增一条 .rodata 字符串
-     * （本镜像 DRAM 余量极紧）。长度必须正好 12。 */
-    if (hit == 0u && sl == 12u) {
+    /* SSID 前 4 字节（小端）与配置的 S3_WIFI_SSID 比对，长度必须与
+     * 配置完全一致（S3_WIFI_SSID_LEN）；用前缀常量比对，避免为这个
+     * 函数再新增一条 .rodata 字符串（本镜像 DRAM 余量极紧）。 */
+    if (hit == 0u && sl == S3_WIFI_SSID_LEN) {
         u32 w = (u32)(u8)sb[0] | ((u32)(u8)sb[1] << 8)
               | ((u32)(u8)sb[2] << 16) | ((u32)(u8)sb[3] << 24);
-        if (w == 0x6F666577u) { hit = 1u; }
+        if (w == (u32)S3_WIFI_SSID_W0) { hit = 1u; }
     }
     /* §3912 **命中判定再加一条字节搜索兜底**：库交给这里的帧首指针偶尔
      * 与真实 802.11 头差一字节（[apf] b0 与缓冲内容对不上），固定偏移
      * 读 +16/+36 会漏掉目标。beacon/probe-resp 的前 256 字节足够覆盖
      * SSID + 地址。BSSID 与 SSID 任一命中即算命中。 */
     if (hit == 0u
-        && s3_cs_has(f, 256u, s3_cs_ssid, 12u) != 0) { hit = 2u; }
+        && s3_cs_has(f, 256u, s3_cs_ssid, S3_WIFI_SSID_LEN) != 0) { hit = 2u; }
     if (hit == 0u
         && s3_cs_has(f, 256u, s3_cs_bssid, 6u) != 0) { hit = 1u; }
     /* §3910/§3912 信道改用 sweep 内部值（`g_s3_diag[11]` 不再被 ISR OR）。
@@ -11094,9 +11111,9 @@ static void s3_cs_frame(u32 b, u32 off, u32 len)
     } else {
         sb[0] = 0;
     }
-    if (b0 == 0x5A7CD8DCu && b1 == 0x467Au) { m = 1u; }
+    if (b0 == (u32)S3_WIFI_BSSID_W0 && b1 == (u32)S3_WIFI_BSSID_W4) { m = 1u; }
     else if (s3_cs_has(p + off, n, s3_cs_bssid, 6u) != 0) { m = 1u; }
-    else if (s3_cs_has(p + off, n, s3_cs_ssid, 12u) != 0) { m = 2u; }
+    else if (s3_cs_has(p + off, n, s3_cs_ssid, S3_WIFI_SSID_LEN) != 0) { m = 2u; }
     /* §3920 **每条 probe response 都打一行 `[pr]`**（本信道驻留期间
      * 新收到的）。隐藏 SSID 的 AP 对定向 probe 的回应也走这里 ⇒
      * 目标在不在本信道、真实 SSID 是什么，一眼可判。
@@ -11267,7 +11284,7 @@ static int s3_dir_probe(u32 ch)
                                        (u32)(const void *)s3_pr_bc,
                                        (u32)(const void *)s3_pr_bc,
                                        (u32)(const void *)s3_cs_ssid,
-                                       12u, x7, x8);
+                                       S3_WIFI_SSID_LEN, x7, x8);
 #ifdef S3_EB_REBUILD
     if (r != 0) {
         /* §3920 池子被前面的帧占满（type3 limit 只有 4）。用端口既有的
@@ -11279,7 +11296,7 @@ static int s3_dir_probe(u32 ch)
                                            (u32)(const void *)s3_pr_bc,
                                            (u32)(const void *)s3_pr_bc,
                                            (u32)(const void *)s3_cs_ssid,
-                                           12u, x7, x8);
+                                           S3_WIFI_SSID_LEN, x7, x8);
     }
 #endif
     return r;
@@ -12287,7 +12304,7 @@ static int s3_p0_send(u32 arm)
     } else if (arm == (u32)'D') {
         da = (u32)(const void *)s3_pr_bc;
         ss = (u32)(const void *)s3_cs_ssid;
-        sl = 12u;
+        sl = S3_WIFI_SSID_LEN;
 #if defined(S3_CH13_PIN) || defined(S3_DIRECTED_SWEEP)
     } else if (arm == (u32)'T') {
         /* §4499 **BSSID 定向 probe**：DA 仍是广播，但 BSSID 填目标
@@ -12295,7 +12312,7 @@ static int s3_p0_send(u32 arm)
          * 用来把"目标在不在 ch13"与"其它 AP 在不在"彻底分开。 */
         da = (u32)(const void *)s3_pr_bc;
         ss = (u32)(const void *)s3_cs_ssid;
-        sl = 12u;
+        sl = S3_WIFI_SSID_LEN;
 #endif
     } else if (arm == (u32)'S') {
         da = (u32)(const void *)s3_pr_bc;
@@ -15459,14 +15476,14 @@ int s3_wifi_scan(void)
                         u32 nv2 = *(volatile u32 *)(void *)g_wifi_nvs;
                         if (nv2 != 0u) {
                             volatile u8 *p2 = (volatile u8 *)(void *)nv2;
-                            static const char sid2[] = "weforpay.com";
-                            static const u8 bid2[6] =
-                                { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+                            static const char sid2[] __attribute__((section(".flash.rodata"), used)) = S3_WIFI_SSID;
+                            static const u8 bid2[6] __attribute__((section(".flash.rodata"), used)) =
+                                { S3_WIFI_BSSID_LIST };
                             u32 k2;
-                            p2[4] = 12u; p2[5] = 0u; p2[6] = 0u; p2[7] = 0u;
-                            for (k2 = 0u; k2 < 12u; k2++) { p2[8u + k2] = (u8)sid2[k2]; }
-                            for (k2 = 12u; k2 < 32u; k2++) { p2[8u + k2] = 0u; }
-                            p2[144] = 6u; p2[145] = 1u; p2[146] = 1u;
+                            p2[4] = (u8)S3_WIFI_SSID_LEN; p2[5] = 0u; p2[6] = 0u; p2[7] = 0u;
+                            for (k2 = 0u; k2 < S3_WIFI_SSID_LEN; k2++) { p2[8u + k2] = (u8)sid2[k2]; }
+                            for (k2 = S3_WIFI_SSID_LEN; k2 < 32u; k2++) { p2[8u + k2] = 0u; }
+                            p2[144] = (u8)S3_WIFI_CHAN; p2[145] = 1u; p2[146] = 1u;
                             for (k2 = 0u; k2 < 6u; k2++) { p2[147u + k2] = bid2[k2]; }
                         }
                     }
@@ -16428,13 +16445,13 @@ void s3_timer_sweep(void)
         u32 nv3 = *(volatile u32 *)(void *)g_wifi_nvs;
         if (nv3 >= 0x3f000000u && nv3 < 0x40000000u) {
             volatile u8 *p3 = (volatile u8 *)(void *)nv3;
-            static const char sid3[] = "weforpay.com";
-            static const u8 bid3[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+            static const char sid3[] __attribute__((section(".flash.rodata"), used)) = S3_WIFI_SSID;
+            static const u8 bid3[6] __attribute__((section(".flash.rodata"), used)) = { S3_WIFI_BSSID_LIST };
             u32 k3;
-            p3[4] = 12u; p3[5] = 0u; p3[6] = 0u; p3[7] = 0u;
-            for (k3 = 0u; k3 < 12u; k3++) { p3[8u + k3] = (u8)sid3[k3]; }
-            for (k3 = 12u; k3 < 32u; k3++) { p3[8u + k3] = 0u; }
-            p3[144] = 6u; p3[145] = 1u; p3[146] = 1u;
+            p3[4] = (u8)S3_WIFI_SSID_LEN; p3[5] = 0u; p3[6] = 0u; p3[7] = 0u;
+            for (k3 = 0u; k3 < S3_WIFI_SSID_LEN; k3++) { p3[8u + k3] = (u8)sid3[k3]; }
+            for (k3 = S3_WIFI_SSID_LEN; k3 < 32u; k3++) { p3[8u + k3] = 0u; }
+            p3[144] = (u8)S3_WIFI_CHAN; p3[145] = 1u; p3[146] = 1u;
             for (k3 = 0u; k3 < 6u; k3++) { p3[147u + k3] = bid3[k3]; }
         }
     }
@@ -16549,7 +16566,7 @@ void s3_timer_sweep(void)
                 u32 bas = *(volatile u32 *)(void *)(d + 4);
                 volatile u8 *fr = (volatile u8 *)(void *)
                     (*(volatile u32 *)(void *)(bas + 4) + 24u);
-                static const u8 fixed_bssid[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+                static const u8 fixed_bssid[6] = { S3_WIFI_BSSID_LIST };
                 volatile u8 *bid = (volatile u8 *)(void *)fixed_bssid;
                 u32 q;
                 /* §2022 addr2 必须是**本机 STA MAC**，否则 AP 直接丢弃。
@@ -19558,8 +19575,8 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
                  *   g_ic+0x1FE(cipher)  = 4 (CCMP) —— `ieee80211_getcapinfo` 用它
                  *   置 assoc/auth 的 **Privacy 位**（否则是 0x0021，WPA2 AP 会拒）。 */
                 {
-                    static const char pf_ssid[13]
-                        __attribute__((section(".flash.rodata"))) = "weforpay.com";                    /* {u16 总长=22; RSN IE 22 字节} */
+                    static const char pf_ssid[]
+                        __attribute__((section(".flash.rodata"))) = S3_WIFI_SSID;                    /* {u16 总长=22; RSN IE 22 字节} */
                     static const u8 pf_rsn[24]
                         __attribute__((section(".flash.rodata"))) = {
                         22u, 0u,
@@ -19579,12 +19596,12 @@ static void *s3_mgm_probe(void *ni, void *esf, void *x3, void *x4, void *x5)
                     u32 nv = *(volatile u32 *)(void *)g_wifi_nvs;
                     if (nv >= 0x3f000000u && nv < 0x40000000u) {
                         u32 ii;
-                        *(volatile u32 *)(void *)(nv + 4u) = 12u;
-                        for (ii = 0u; ii < 12u; ii++) {
+                        *(volatile u32 *)(void *)(nv + 4u) = S3_WIFI_SSID_LEN;
+                        for (ii = 0u; ii < S3_WIFI_SSID_LEN; ii++) {
                             *(volatile u8 *)(void *)(nv + 8u + ii) =
                                 (u8)pf_ssid[ii];
                         }
-                        *(volatile u8 *)(void *)(nv + 20u) = 0u;
+                        *(volatile u8 *)(void *)(nv + 8u + S3_WIFI_SSID_LEN) = 0u;
                         *(volatile u32 *)(void *)(g_ic + 52u) =
                             (u32)(void *)pf_rsn;
                         *(volatile u32 *)(void *)(g_ic + 56u) = 0u;
@@ -21966,6 +21983,22 @@ void s3_tx_frame_dump(u32 eb, int rv)
     }
     fc = (u32)*(volatile u8 *)(void *)(fr + 0u)
        | ((u32)*(volatile u8 *)(void *)(fr + 1u) << 8);
+    /* §4508 ★★★★★ **AUTH/ASSOC 的 addr1（DA = AP 的 BSSID）由库从它自己
+     * 那份 BSS 记录里填，而那份记录仍是旧 AP 的 BSSID**
+     * （`[t1] a1=5a7cd8dc467a`，而 profile / RC 槽 / 扫描种子 / `[kick] n=`
+     * 都已经换成配置的目标 d2:1b:42:3a:85:f2；addr3 也是新的）。
+     * 这正是"`ap found, mac=0:0:0:0:0:0`"同一条链在发送侧的体现：
+     * 帧头 addr1 是旧的 ⇒ 真 AP 直接丢弃，AUTH 永远等不到响应。
+     * 帧已经构造完、还没编程 PPDU，这里把单播管理帧（AUTH 0x00b0 /
+     * assoc request 0x0000）的 addr1 改成配置的目标 BSSID；只写 +4..+9。 */
+    if (fc == 0x00b0u || fc == 0x0000u) {
+        *(volatile u8 *)(void *)(fr + 4u) = (u8)S3_WIFI_BSSID0;
+        *(volatile u8 *)(void *)(fr + 5u) = (u8)S3_WIFI_BSSID1;
+        *(volatile u8 *)(void *)(fr + 6u) = (u8)S3_WIFI_BSSID2;
+        *(volatile u8 *)(void *)(fr + 7u) = (u8)S3_WIFI_BSSID3;
+        *(volatile u8 *)(void *)(fr + 8u) = (u8)S3_WIFI_BSSID4;
+        *(volatile u8 *)(void *)(fr + 9u) = (u8)S3_WIFI_BSSID5;
+    }
     d0  = *(volatile u32 *)(void *)0x60033d00u;
     d8  = *(volatile u32 *)(void *)0x60033d08u;
     d14 = *(volatile u32 *)(void *)0x60033d14u;

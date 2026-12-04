@@ -41,6 +41,8 @@
 
 #include <string.h>
 
+#include "wifi_creds.h"
+
 typedef unsigned char u8;
 typedef unsigned int u32;
 
@@ -72,7 +74,7 @@ typedef unsigned int u32;
 
 /* AP / STA 的 MAC。端口里这两个地址本来就是写死的（同一块板、同一个 AP）。 */
 __attribute__((section(".flash.rodata")))
-static const u8 g_ap_mac[6] = { 0xdc, 0xd8, 0x7c, 0x5a, 0x7a, 0x46 };
+static const u8 g_ap_mac[6] = { S3_WIFI_BSSID_LIST };
 __attribute__((section(".flash.rodata")))
 static const u8 g_sta_mac[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc4 };
 
@@ -81,9 +83,9 @@ static const u8 g_sta_mac[6] = { 0xcc, 0x8d, 0xa2, 0xec, 0x99, 0xc4 };
  * 反汇编里没有百分百确认（+40 / +47 两种说法），而 PBKDF2 只要错一个字节
  * 就整条 PTK 全错。这里先用已知值，并在 `[w2]pmk` 行把 SSID 打出来对照。 */
 __attribute__((section(".flash.rodata")))
-static const char g_ssid[] = "weforpay.com";
+static const char g_ssid[] = S3_WIFI_SSID;
 __attribute__((section(".flash.rodata")))
-static const char g_pass[] = "weforpay";
+static const char g_pass[] = S3_WIFI_PASS;
 
 /* AP 的 RSN IE（WPA2-PSK / CCMP），`g_ic+52` 不可用时的回退值 */
 __attribute__((section(".flash.rodata")))
@@ -104,7 +106,7 @@ static const u8 g_rsn_def[22] = {
 __attribute__((section(".flash.rodata")))
 static const u8 g_bss_stub[64] = {
     0u, 0u, 0u, 0u,
-    0xdcu, 0xd8u, 0x7cu, 0x5au, 0x7au, 0x46u,
+    S3_WIFI_BSSID_LIST,
     0u, 0u, 0u, 0u
 };
 
@@ -336,7 +338,7 @@ static void supp_make_pmk(void)
     int r;
 
     if (g_s.pmk_ok != 0u) { return; }
-    r = c6_pbkdf2_sha1(g_pass, g_ssid, 12u, 4096, g_s.pmk, 32u);
+    r = c6_pbkdf2_sha1(g_pass, g_ssid, (u32)(sizeof g_ssid - 1u), 4096, g_s.pmk, 32u);
     s3_ets_printf(f_w2_02, g_ssid, r);
     if (r == 0) {
         g_s.pmk_ok = 1u;
