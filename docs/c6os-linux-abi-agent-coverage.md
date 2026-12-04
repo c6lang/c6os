@@ -1,6 +1,6 @@
 # c6os-linux-abi: uya-agent syscall coverage
 
-Status: implementation and real-agent verification record, 2026-12-03.
+Status: implementation and real-agent verification record, 2026-12-04.
 Scope: the canonical `c6os-linux-abi` entry (`linux.syscall`, x86-64 syscall
 numbers) used by the one-import x64lang guest. The legacy Uya number table is
 not used as a fallback: a canonical number never forwards to the same-numbered
@@ -72,13 +72,20 @@ Networking: `41 socket`, `42 connect`, `44 sendto`, `45 recvfrom`,
 `54 setsockopt`, `55 getsockopt` (real TCP to the host worker; gate off returns
 `-ENOSYS`).
 I/O core served by the same canonical bridge: `read`, `write`, `close`,
-`gettimeofday`, `getpid`, `gettid`, `dup`, `dup2`, `fcntl`.
+`gettimeofday`, `getpid`, `gettid`, `dup`, `dup2`, `fcntl`, `pipe(22)` and
+`pipe2(293)`.
 
 ## Process creation/execution implemented by X4d
 
 - `fork(57)`, `vfork(58)` and `clone(56)` with fork-like flags (`0` or
   `SIGCHLD`, null child stack; `CLONE_VM`/threads rejected), `execve(59)` for
   the same `busybox-sh-uya.wasm` image, and `wait4(61)` with a real status.
+- `clone3(435)` with fork-like flags (`0` or `SIGCHLD`, null child stack);
+  `CLONE_VM`, a non-null child stack and thread-like flags are refused, never
+  faked as threads.
+- `pipe(22)`/`pipe2(293)` use 16 in-kernel 4 KiB nonblocking pipes with real
+  EOF/EPIPE/EAGAIN behavior, FIFO `fstat` and in-kernel `poll`; no host
+  imports are involved.
 - 32 c6os process slots, per-process fd descriptor rows with shared
   object/refcount semantics, and per-process signal disposition/mask/pending
   rows. This is a software process boundary, not a hardware MMU.
@@ -86,8 +93,8 @@ I/O core served by the same canonical bridge: `read`, `write`, `close`,
 
 ## Explicitly not implemented (kept `-ENOSYS`)
 
-- `clone3`, `pipe2`; `CLONE_VM`/thread semantics; arbitrary ELF `execve`
-  loading from the Alpine image (X4d re-runs the same BusyBox module).
+- `CLONE_VM`/thread semantics; arbitrary ELF `execve` loading from the Alpine
+  image (X4d re-runs the same BusyBox module).
 - Cross-process event/thread objects: `futex`, `epoll_*`, `eventfd2`,
   `signalfd4` (no thread/event model in the single-guest kernel).
 - `socketpair`, `sendmsg`, `recvmsg` (only the connected TCP subset is real).
@@ -102,14 +109,21 @@ coverage; the main agent paths use the set above.
 ## Production changes
 
 - c6os: `c7e6001` open/readlinkat/setsockopt, `4e7e289` M3 file/process state,
-  `80248b9` M4 signals, `42f65e1` misc (`getrandom`, `uname`, `prctl`, ...).
+  `80248b9` M4 signals, `42f65e1` misc (`getrandom`, `uname`, `prctl`, ...),
+  `ce59eaf` X4e path mutation, `444b571` X4f in-kernel `pipe2`, `1f9d53b`
+  process fd-row release on exit.
 - x64lang: `29e2d0b` one-import `X64_LINUX_ABI` variant, `3f09ae9` canonical
-  TCP forwarding, `0e7770b` `X64_MAX_MAPS 1024`.
+  TCP forwarding, `0e7770b` `X64_MAX_MAPS 1024`, `a762836` fork-like `clone3`
+  forwarding, `137ab06` `pipe(22)/pipe2(293)` forwarding; `84a69ad` rebuilds
+  the web guest for the clean `echo hi | cat` pipeline.
 
 ## Open follow-ups
 
 Server-side socket calls (`bind/listen/accept/getsockname/getpeername/shutdown`)
-and file mutation calls (`unlink/rename/symlink/chmod/chdir/umask/pread64/
-statfs/statx`) are being implemented on isolated copies and will be merged only
-after their own checks pass. They are not counted in this record until merged
-and independently verified.
+remain a documented browser/Pages boundary. The X4e file mutation calls
+(`unlink/rename/symlink/chmod/chdir/umask/pread64/statfs/statx`) are implemented
+in `ce59eaf`; X4f `clone3` forwarding and kernel `pipe(22)/pipe2(293)` are
+implemented in `a762836`/`444b571` and verified by the X4d/X4f fixtures and the
+canonical `check-linux-syscall`/`check-pipe2-kernel` gates. The final real
+pipeline `echo hi | cat` also passes in `smoke-pipe2-node.mjs` without a guest
+trap or `EAGAIN`.
