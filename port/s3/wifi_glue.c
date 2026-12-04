@@ -11936,6 +11936,31 @@ __attribute__((section(".flash.rodata"), used))
 static const char s3_plowf[] =
     "[plow] f=%d stop probing (keep heap for auth/assoc/handshake)\n";
 
+#ifdef S3_CH13_PIN
+/* §4499 **ch13 钉死实验（-DS3_CH13_PIN）的判据计数器。**
+ * 全部放 RTC 空窗 0x50001604..0x5000167C（本文件与 port/s3/*.c 都不使用
+ * 这一段；0x50001600/0x50001680 已被 console/其它诊断占用），**不新增
+ * 任何 .bss**。布局：[0..7] 帧去重环、[8] 环指针、[9..16] 计数/现场、
+ * [17] 当前相位信道、[18..24] 第一阶段（ch13）汇总、[25] txd 快照、
+ * [26] 待回收 probe eb、[27] 该 eb 的 kick ccount。 */
+#define S3_X13_RTC ((volatile u32 *)(void *)0x50001604u)
+#define X13_DEDUP 0u
+#define X13_DN    8u
+#define X13_RX    9u
+#define X13_BCN   10u
+#define X13_PRB   11u
+#define X13_OTH   12u
+#define X13_LFC   13u
+#define X13_LLN   14u
+#define X13_TXA   15u
+#define X13_TXO   16u
+#define X13_PH    17u
+#define X13_S0    18u
+#define X13_TXD0  25u
+#define X13_EB    26u
+#define X13_EBT   27u
+#endif
+
 /* §4474 把 RF PLL + chm home/current + sweep 信道一起钉到 ch（**不分配内存**）。
  * 刻意不走 `s3_chan_set()`：那条路经 `s3_tx_gain_apply()` 每换一个信道吃
  * 864 B 私有堆（§4471 实测逐信道严格等差），一轮 13 个信道就是 11 KB，
@@ -12033,6 +12058,14 @@ static u32 s3_hunt_probe(u32 ch, u32 n, u32 arm)
     /* §4482 由调用者选臂：W = DA/BSSID 广播 + SSID IE 长度 0；
      * D = 同样的广播 DA/BSSID，只把 SSID IE 换成 12 字节 weforpay.com。 */
     r = s3_p0_send(arm);
+#ifdef S3_CH13_PIN
+    /* §4499 实验计数：txa = 真正调用过发送接口的次数，txo = 入队成功（r==0）。 */
+    {
+        volatile u32 *xr = S3_X13_RTC;
+        xr[X13_TXA] = xr[X13_TXA] + 1u;
+        if (r == 0) { xr[X13_TXO] = xr[X13_TXO] + 1u; }
+    }
+#endif
     if (r >= 0) {
         if (r != 0) {
             /* §4471 构造/入队失败：把 type-3 池与私有堆的现场打出来
@@ -12205,7 +12238,11 @@ static int s3_p0_send(u32 arm)
     volatile u32 *pa = (volatile u32 *)(void *)((u8 *)g_wifi_heap_mem
                                                 + sizeof(g_wifi_heap_mem) - 64u);
     u8 mac[8];
+#ifdef S3_CH13_PIN
+    u32 vap, x7, x8, q, da, ss, sl, bs;
+#else
     u32 vap, x7, x8, q, da, ss, sl;
+#endif
     int r;
 
     vap = pa[0];
@@ -12232,6 +12269,15 @@ static int s3_p0_send(u32 arm)
         da = (u32)(const void *)s3_pr_bc;
         ss = (u32)(const void *)s3_cs_ssid;
         sl = 12u;
+#ifdef S3_CH13_PIN
+    } else if (arm == (u32)'T') {
+        /* §4499 **BSSID 定向 probe**：DA 仍是广播，但 BSSID 填目标
+         * dc:d8:7c:5a:7a:46。802.11 规定只有该 BSSID 的 AP 才应答，
+         * 用来把"目标在不在 ch13"与"其它 AP 在不在"彻底分开。 */
+        da = (u32)(const void *)s3_pr_bc;
+        ss = (u32)(const void *)s3_cs_ssid;
+        sl = 12u;
+#endif
     } else if (arm == (u32)'S') {
         da = (u32)(const void *)s3_pr_bc;
         ss = (u32)(const void *)s3_p0_ssid;
@@ -12241,11 +12287,19 @@ static int s3_p0_send(u32 arm)
         ss = 0u;
         sl = 0u;
     }
+#ifdef S3_CH13_PIN
+    bs = da;
+    if (arm == (u32)'T') { bs = (u32)(const void *)s3_cs_bssid; }
+#endif
     s3_eb_unstick(0);
     /* §4484 分配前拍 used 快照：send 返回后唯一 `used` 增加的描述符就是
      * 库这次真正用的 type（unstick 刚把 0..4 清零，快照不受上一帧干扰）。 */
     s3_eb_used_snapshot();
+#ifdef S3_CH13_PIN
+    r = __real_ieee80211_send_probereq(vap, (u32)(void *)mac, da, bs, ss, sl, x7, x8);
+#else
     r = __real_ieee80211_send_probereq(vap, (u32)(void *)mac, da, da, ss, sl, x7, x8);
+#endif
     return r;
 }
 
@@ -12459,6 +12513,248 @@ static u32 s3_hunt_chan(u32 ch, u32 dwell_ms, u32 npts, u32 gap_ms, u32 pair,
     return ptx;
 }
 
+#ifdef S3_CH13_PIN
+/* ============================================================================
+ * §4499 **ch13 钉死实验镜像（-DS3_CH13_PIN，本轮 P1 主戏）。**
+ *
+ * 只回答三个问题，别的都不做：
+ *   ① ch13 上到底能不能收到帧（任何 AP 都算）？
+ *   ② 目标 AP（dc:d8:7c:5a:7a:46 / weforpay.com）在 ch13 上应不应答
+ *      **BSSID 定向** probe？
+ *   ③ 若 ch13 一帧都收不到，换 ch6 做 30 s 对照，区分"ch13 没有 AP"与
+ *      "我们的 RX 在 ch13 上坏了"。
+ *
+ * 机制全部复用现成的（不新造发送/调谐路径）：
+ *   · `s3_hunt_tune()`：phy_set_freq + chm home/current + g_s3_diag[11]，
+ *     不分配内存；
+ *   · `s3_hunt_probe()/s3_p0_send()`：库自己的 ieee80211_send_probereq；
+ *     `'T'` = DA 广播 + **BSSID=目标** + SSID=weforpay.com（BSSID 定向），
+ *     `'D'` = DA/BSSID 全广播 + SSID 定向（做同轮对照）；
+ *   · `s3_tx_probe_kick()`：fc=0x0040 的手工提交链；
+ *   · `esf_buf_recycle()`：补上 TX-done 没跑的那一环，每帧回收 432 B
+ *     私有堆（`s3_x13_reap()`，只在实验循环里、kick 后 ≥500 ms 调用）。
+ * 时间基准仍是 `S3_CC_PER_MS=80000`（ccount 80 MHz，§4475 实测锚定）。
+ * 每 30 s 一段（< ccount 53 s 回绕），150 s ch13 + 30 s ch6 对照。
+ * 所有计数放 RTC 0x50001604..（见 X13_*），**零 .bss 增量**。
+ * ========================================================================== */
+__attribute__((section(".flash.rodata"), used))
+static const char s3_x13bf[] =
+    "[x13] begin ch=%u listen=%us probe=%c f=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_x13hf[] =
+    "[x13] phase ch=%u dur=%us probe=%u f=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_x13pf[] =
+    "[x13] t=%u ch=%u rx=%u bcn=%u prb=%u oth=%u tx=%u txo=%u txd=%u last=%04x/%u f=%d\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_x13ff[] =
+    "[x13] end ch=%u rx=%u bcn=%u prb=%u oth=%u tx=%u txo=%u txd=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_x13df[] =
+    "[x13] done ch13 rx=%u bcn=%u prb=%u oth=%u tx=%u txo=%u txd=%u | ch6 rx=%u bcn=%u prb=%u oth=%u\n";
+__attribute__((section(".flash.rodata"), used))
+static const char s3_x13lf[] =
+    "[x13] fc=%04x l=%u ch=%u a1=%08x%04x a2=%08x%04x a3=%08x%04x rssi=%d\n";
+
+/* 逐帧记录：所有管理帧（beacon/probe-resp/auth/assoc/…）+ EAPOL 数据帧，
+ * 含**非目标 AP** 的帧（判断 ch13 RX 是否活着的关键对照）。只读帧字节，
+ * 不改描述符、不改派发闸门。8 格签名环去重：同一 RX 描述符被轮询重复
+ * 看到时只记一次；正常 beacon 的 seqctl 递增，不会被误去重。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_x13_log(u32 b, u32 off, u32 len, u32 fcv)
+{
+    extern int phy_get_rssi(void);
+    volatile u8 *p = (volatile u8 *)(void *)b;
+    volatile u32 *x = S3_X13_RTC;
+    u32 a1l, a1h, a2l, a2h, a3l, a3h, sig, i, st, ty;
+
+    if (x[X13_PH] == 0u || x[X13_PH] > 13u) { return; }
+    if (off + 24u > len) { return; }
+    a1l = (u32)p[off + 4u] | ((u32)p[off + 5u] << 8)
+        | ((u32)p[off + 6u] << 16) | ((u32)p[off + 7u] << 24);
+    a1h = (u32)p[off + 8u] | ((u32)p[off + 9u] << 8);
+    a2l = (u32)p[off + 10u] | ((u32)p[off + 11u] << 8)
+        | ((u32)p[off + 12u] << 16) | ((u32)p[off + 13u] << 24);
+    a2h = (u32)p[off + 14u] | ((u32)p[off + 15u] << 8);
+    a3l = (u32)p[off + 16u] | ((u32)p[off + 17u] << 8)
+        | ((u32)p[off + 18u] << 16) | ((u32)p[off + 19u] << 24);
+    a3h = (u32)p[off + 20u] | ((u32)p[off + 21u] << 8);
+    sig = fcv ^ (len << 16) ^ ((u32)p[off + 22u] << 8)
+        ^ ((u32)p[off + 23u] << 24) ^ (a2l >> 7) ^ (a3l << 3);
+    if (sig == 0u) { sig = 1u; }
+    for (i = 0u; i < 8u; i++) {
+        if (x[X13_DEDUP + i] == sig) { return; }
+    }
+    x[X13_DEDUP + (x[X13_DN] & 7u)] = sig;
+    x[X13_DN] = x[X13_DN] + 1u;
+    ty = (fcv >> 2) & 3u;
+    st = (fcv >> 4) & 0xFu;
+    x[X13_RX] = x[X13_RX] + 1u;
+    if (ty == 0u && st == 8u) { x[X13_BCN] = x[X13_BCN] + 1u; }
+    else if (ty == 0u && st == 5u) { x[X13_PRB] = x[X13_PRB] + 1u; }
+    else { x[X13_OTH] = x[X13_OTH] + 1u; }
+    x[X13_LFC] = fcv;
+    x[X13_LLN] = len;
+    s3_ets_printf(s3_x13lf, fcv, len, x[X13_PH],
+                  a1l, a1h, a2l, a2h, a3l, a3h, phy_get_rssi());
+}
+
+/* §4499 **补完 TX-done 的最后一环：用库自己的 `esf_buf_recycle` 释放
+ * 已经上过空口的 probe eb。**
+ *
+ * `[eb] a` 逐条对账（/tmp/capAfterIDF.txt）：h3 每条 +0x1B0、私有堆每条
+ * −432 B ⇒ 我们手工提交的那条 probe eb 从私有堆分配后**从没被释放**
+ * （端口原来只把它挂回空闲链，动态 eb 的 432 B 还在堆上）。库的
+ * `esf_buf_recycle(eb)` 对 type 2/3/4/7 走的是 `_free(eb)` 分支
+ * （0x4038541d：`callx8 _free` 后只改 used/计数，**不挂链**），正是
+ * TX-done 本该做的事。
+ *
+ * 调用点放在实验循环里（普通任务上下文、不持 `g_wifi_global_lock`），
+ * 且只回收 **kick 后 ≥500 ms** 的上一帧；探针间隔 2 s，帧早已离开 PHY。
+ * 绝不从 `s3_tx_probe_kick()`（库的 pp_post 上下文）里调，避免重入
+ * 全局锁。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_x13_reap(void)
+{
+    extern void esf_buf_recycle(void *eb);
+    extern u32 s3_w2c_ccount_now(void);
+    volatile u32 *x = S3_X13_RTC;
+    u32 eb = x[X13_EB];
+
+    if (eb < 0x3f000000u || eb >= 0x40000000u) { return; }
+    if ((s3_w2c_ccount_now() - x[X13_EBT]) < (S3_CC_PER_MS * 500u)) { return; }
+    *(volatile u8 *)(void *)(eb + 26u) = 3u;    /* type 3 = 动态 mgmt eb */
+    esf_buf_recycle((void *)eb);
+    x[X13_EB] = 0u;
+}
+
+/* 一段 ≤30 s 的驻留（ccount 80 MHz 下 30 s = 2.4e9 < 2^32，避开回绕）。 */
+#define S3_X13_SEG_MS 30000u
+__attribute__((section(".flash.text"), noinline))
+static void s3_x13_seg(u32 ch, u32 ms, u32 do_probe)
+{
+    extern u32 s3_w2c_ccount_now(void);
+    extern void s3_wifi_isr_poll(void);
+    extern void s3_wifi_isr_dispatch(void);
+    volatile u32 *x = S3_X13_RTC;
+    u32 t0, tp, tlast, it, lastp, lastpr;
+
+    t0 = s3_w2c_ccount_now();
+    tp = t0;
+    lastp = t0;
+    lastpr = t0;
+    tlast = t0;
+    it = 0u;
+    for (;;) {
+        u32 t = s3_w2c_ccount_now();
+        if ((t - t0) >= (S3_CC_PER_MS * ms)) { break; }
+        it = it + 1u;
+        if (t == tlast) {
+            if ((it & 0xFFu) == 0u) {
+                s3_wifi_isr_poll();
+                s3_wifi_isr_dispatch();
+            }
+        } else {
+            tlast = t;
+        }
+        if (it > 40000000u) { break; }
+        if (do_probe != 0u && (t - lastp) >= (S3_CC_PER_MS * 2000u)) {
+            u32 n = x[X13_TXA];
+            lastp = t;
+            /* 每 5 个事件（10 s）先补一条广播 BSSID 的 'D' 做同轮对照。 */
+            if ((n % 5u) == 0u) {
+                (void)s3_hunt_probe(ch, n + 1u, (u32)'D');
+            }
+            (void)s3_hunt_probe(ch, n + 2u, (u32)'T');
+        }
+        if ((t - lastpr) >= (S3_CC_PER_MS * 10000u)) {
+            lastpr = t;
+            s3_ets_printf(s3_x13pf, (t - t0) / S3_CC_PER_MS, ch,
+                          x[X13_RX], x[X13_BCN], x[X13_PRB], x[X13_OTH],
+                          x[X13_TXA], x[X13_TXO], (u32)s_p0_txd,
+                          x[X13_LFC], x[X13_LLN], (int)s3_wh_free());
+            s3_d6_timer_drain();
+        }
+        if ((t - tp) >= (S3_CC_PER_MS * 2u)) {
+            tp = t;
+            s3_x13_reap();              /* 上一帧 ≥500 ms ⇒ 归还 432 B */
+            s3_wifi_isr_poll();
+            s3_wifi_isr_dispatch();
+        }
+    }
+}
+
+__attribute__((section(".flash.text"), noinline))
+static void s3_x13_phase(u32 ch, u32 total_ms, u32 do_probe)
+{
+    extern volatile u32 g_s3_diag[40];
+    volatile u32 *x = S3_X13_RTC;
+    u32 k, done;
+
+    for (k = 0u; k < 8u; k++) { x[X13_DEDUP + k] = 0u; }
+    x[X13_DN] = 0u;
+    x[X13_RX] = 0u; x[X13_BCN] = 0u; x[X13_PRB] = 0u; x[X13_OTH] = 0u;
+    x[X13_LFC] = 0u; x[X13_LLN] = 0u;
+    x[X13_TXA] = 0u; x[X13_TXO] = 0u;
+    x[X13_PH] = ch;
+    g_s3_diag[11] = ch;
+    s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (ch << 24u);
+    s_cen_bm = 0u;
+    s_cen_cn = 0u;
+    s3_hunt_tune(ch);
+    s3_ets_printf(s3_x13hf, ch, total_ms / 1000u, do_probe, (int)s3_wh_free());
+    for (done = 0u; done < total_ms; done = done + S3_X13_SEG_MS) {
+        u32 ms = total_ms - done;
+        if (ms > S3_X13_SEG_MS) { ms = S3_X13_SEG_MS; }
+        s3_x13_seg(ch, ms, do_probe);
+    }
+    s3_ets_printf(s3_x13ff, ch, x[X13_RX], x[X13_BCN], x[X13_PRB],
+                  x[X13_OTH], x[X13_TXA], x[X13_TXO], (u32)s_p0_txd);
+}
+
+/* 实验总入口：150 s ch13（每 2 s 一条 'T' BSSID 定向 + 每 10 s 一条 'D'
+ * 广播对照 ⇒ 约 75 条 T + 15 条 D），随后 30 s ch6 静听做 RX 阳性对照。
+ * 结束后回到 ch13 并**驻留**（不再进入外层 AUTH/扫描，保证日志干净）。 */
+__attribute__((section(".flash.text"), noinline))
+static void s3_x13_exp(void)
+{
+    extern u32 s3_w2c_ccount_now(void);
+    extern void s3_wifi_isr_poll(void);
+    extern void s3_wifi_isr_dispatch(void);
+    volatile u32 *x = S3_X13_RTC;
+    u32 k;
+
+    for (k = 0u; k < 31u; k++) { x[k] = 0u; }   /* 0x50001604..0x5000167C */
+    s3_ets_printf(s3_x13bf, 13u, 150u, (u32)'T', (int)s3_wh_free());
+    s3_x13_phase(13u, 150000u, 1u);
+    x[X13_S0 + 0u] = x[X13_RX];
+    x[X13_S0 + 1u] = x[X13_BCN];
+    x[X13_S0 + 2u] = x[X13_PRB];
+    x[X13_S0 + 3u] = x[X13_OTH];
+    x[X13_S0 + 4u] = x[X13_TXA];
+    x[X13_S0 + 5u] = x[X13_TXO];
+    x[X13_S0 + 6u] = (u32)s_p0_txd;
+    s3_x13_phase(6u, 30000u, 0u);
+    s3_ets_printf(s3_x13df,
+                  x[X13_S0 + 0u], x[X13_S0 + 1u], x[X13_S0 + 2u],
+                  x[X13_S0 + 3u], x[X13_S0 + 4u], x[X13_S0 + 5u],
+                  x[X13_S0 + 6u],
+                  x[X13_RX], x[X13_BCN], x[X13_PRB], x[X13_OTH]);
+    /* 收尾：钉回 ch13，只泵 RX；绝不返回外层（避免 AUTH/换信道污染日志）。 */
+    s3_hunt_tune(13u);                  /* 单独 tune 回 ch13，不再清计数 */
+    x[X13_PH] = 13u;
+    s_cs_apn = (s_cs_apn & 0x00FFFFFFu) | 0x80000000u | (13u << 24u);
+    for (;;) {
+        u32 t0 = s3_w2c_ccount_now();
+        s3_x13_reap();
+        s3_wifi_isr_poll();
+        s3_wifi_isr_dispatch();
+        while ((s3_w2c_ccount_now() - t0) < (S3_CC_PER_MS * 100u)) { }
+        s3_d6_timer_drain();
+    }
+}
+#endif /* S3_CH13_PIN */
+
 /* §4482 **收官猎捕**：ch13 优先（50% 驻留、10 条 W/D 交替），随后
  * ch1..ch12 各 1 次"通配 W + 定向 D"背靠背对照（每信道 350 ms）。
  * 命中 `[pr] HIT`/`[cs] HIT` 后立即 break，RF 留在命中信道，
@@ -12467,6 +12763,18 @@ static u32 s3_hunt_chan(u32 ch, u32 dwell_ms, u32 npts, u32 gap_ms, u32 pair,
 __attribute__((section(".flash.text"), noinline))
 static void s3_cen_pass(void)
 {
+#ifdef S3_CH13_PIN
+    /* §4499 实验镜像：整轮只做 ch13 钉死探测 + 监听，且只跑一次。 */
+    if (s_hunt_rd != 0u) { return; }
+    s_hunt_rd = 1u;
+    g_s3_ap_ch = 0u;
+    s_cs_h[6] = 0u;
+    s_cs_h[7] = 0u;
+    s_cen_bm = 0u;
+    s_cen_cn = 0u;
+    s3_x13_exp();
+    return;
+#endif
     u32 ch, n, ptx = 0u;
 
     g_s3_ap_ch = 0u;                    /* 每轮重新判定命中 */
@@ -19566,6 +19874,11 @@ void s3_rx_hdr_fix(void)
                             | ((u32)*(volatile u8 *)(void *)(buf + off + 1u) << 8);
                     }
                     g_s3_rxo[6] = len;
+#ifdef S3_CH13_PIN
+                    /* §4499 实验镜像：逐帧记录（含非目标 AP），只在实验
+                     * 相位窗口内生效（X13_PH 由 s3_x13_phase 设置）。 */
+                    s3_x13_log(buf, off, len, fcv);
+#endif
                 }
                 if (eap != 0u) {
                     u32 eo = s3_eapol_off(buf, off, len);
@@ -22191,7 +22504,13 @@ void s3_tx_probe_kick(u32 eb)
  * 判据只看 frame control/subtype，**不再看 body 内容**。 */
     }
     /* 先把上一帧的 eb 还回空闲链，再发这一帧（顺序不能反）。 */
+#ifdef S3_CH13_PIN
+    /* §4499 实验镜像：上一帧由实验循环里的 `s3_x13_reap()` 用库自己的
+     * `esf_buf_recycle()` 完整释放（含 432 B 动态 eb，见该函数注释）。
+     * 这里跳过端口的手工挂链，避免同一 eb 既挂链又被 `_free`。 */
+#else
     s3_probe_eb_recycle();
+#endif
     {
         extern volatile u32 g_s3_drain[];
         if (g_s3_drain[1] < 8u) { s3_ets_printf(s3_pk, eb); }
@@ -22203,9 +22522,19 @@ void s3_tx_probe_kick(u32 eb)
          * 的那个 type。一旦探到就固定下来（后续归还都按它）。 */
         u32 at = s3_eb_used_delta_type();
         if (at <= 10u) { s_p0_alloc_type = at; }
+#ifdef S3_CH13_PIN
+        /* §4499 实验：只登记，等实验循环 ≥500 ms 后用 esf_buf_recycle 释放。 */
+        {
+            extern u32 s3_w2c_ccount_now(void);
+            *(volatile u8 *)(void *)(eb + 26u) = 3u;
+            S3_X13_RTC[X13_EB] = eb;
+            S3_X13_RTC[X13_EBT] = s3_w2c_ccount_now();
+        }
+#else
         s_pr_prev_eb = eb;
         s_pr_prev_type = (s_p0_alloc_type <= 10u)
                          ? (s_p0_alloc_type + 1u) : 0u;
+#endif
     }
 }
 
