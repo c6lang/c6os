@@ -288,3 +288,83 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
 - Wave 2：合并 Wave 1 后做 item 1（惰性/按需窗口 + per-pid plain 快路径）。
 - Wave 3：item 4（huge pages）→ item 5（稀疏/dirty bitset）。
 - 合并后重建 BusyBox/agent 软 MMU 产物并重跑页面全量验收。
+
+#### Wave 1 结果
+
+- **item 2（4096 组内联 L1 + epoch 标签 + O(1) flush）**：PASS。
+  `tests/mmu_sw.sh` 236 ok/0 fail；wide 18.45→**14.83** ns/access，
+  wide4096 20.89→15.84，hot 8.35→8.14（噪声内）；wide 的 `L2_hits`
+  934,480→4,904；context switch 5.9→**0.4 µs**。默认非 MMU 产物
+  `sha256sum -c` 102/102 OK，`tests/run.sh` 失败集与既有 20 项完全一致。
+  注：计划中的 wide ~9–10 ns 未达到，原因是数据轴/访存本身受限（见
+  `/tmp/x64lang-opt-2/NOTES.md` §3.4）；wasm globals 提升在 clang wasm32
+  IR 下不可表达，未做。补丁：`/tmp/x64lang-opt-2/item2.patch`。
+
+- **item 6（COW 每页/块失效，替代全 pid flush）**：PASS（目标部分达成）。
+  `tests/mmu_sw.sh` 274 ok/0 fail；fork-1pg 16.41→**13.09 µs**，
+  fork-32MiB 82.5→**75.9 µs**；COW+2-reads 4989→4530 ns，page walk
+  192→66、block hits 0→126。COW 首次写 ns/page 仍 ~3.7 µs（alloc+copy 主导，
+  未达 700–1200 ns 目标；需 `-Oz`→`-O2` 链接与零成本 frame 分配，属
+  item 4/5 的范围）。默认产物 102/102 OK，run.sh 失败集一致。补丁：
+  `/tmp/x64lang-opt-6/item6.patch`。
+
+- **item 3（2 幂软 MMU 窗口 + 窗口内 guard 页）**：PASS。
+  `tests/mmu_sw.sh` 253 ok/0 fail（12 build checks）；越界 trap 覆盖
+  image/heap/rt/mmap（`0x04400000`/`0x06010000`/`0x7fffff811010`/
+  `0x05fff000`），mmap bump 越界返回 -ENOMEM；per-access 基线噪声内；
+  默认产物 102/102 OK，`tests/run.sh` 失败集一致。注意：image 窗口放大是
+  inert 元数据，item 1 需要从 `data` base 计算 offset（first-match-wins）；
+  soft-MMU mmap 容量减少一个 guard 页（已在 NOTES 记录）。补丁：
+  `/tmp/x64lang-opt-3/item3-vs-pad.patch`。
+
+## 安全边界 / threat model（2026-12-04）
+
+用户指出“MMU 是嵌进 app 里的，很容易破”——这个判断基本正确，需要把边界说清：
+
+- **软 MMU 是进程内故障/保护模型，不是安全边界。** 它和 guest 代码编译进同一个
+  wasm 模块，宿主无法验证页表内容；恶意或被替换的模块可以不带 MMU、或在
+  lifter/syscall 路径上找漏洞绕过保护。页面的信任锚是预构建 wasm 产物与
+  GitHub Pages 的交付链，不是运行时。
+- **真正的边界是 wasm 实例 + 宿主适配器。** `web/adapter.mjs` 每个进程一个
+  `WebAssembly.Instance`：线性内存不共享，guest 只能通过 imports 与宿主交互；
+  syscall 指针按线性内存偏移校验并经 kernel scratch 拷贝，坏指针返回
+  `-EFAULT`。一个 guest 不能读写另一个实例或宿主 JS 堆。
+- **guest 不能直接寻址 MMU 私有状态。** 页表/TLB/帧表/arena 在 runtime-owned
+  线性内存中，不映射进 guest VA；soft-MMU lift 把 `@x64_addr`/`@x64_store_addr`
+  重写成 `x64_mmu_read/write`，guest 的一切实存都经过页表翻译；guest VA 只会
+  映射到分配给它自己的帧，不能“指向”页表所在线性地址。也就是说，它能破坏
+  自己的映射（通过合法 mmap/mprotect），但不能伪造一个指向页表的线性指针。
+- **软 MMU 真正保证的**：mprotect/RELRO/guard 页语义、PROT_NONE/只读 fault、
+  COW 记账、以及“bug 触发确定性 fault”而不是静默越界。它不保证抵抗恶意
+  guest 的自修改，也不是进程隔离。
+- **要更强隔离**：硬件 MMU 后端（native ARM64/RISC-V/x86-64），或维持
+  host-owned 安全状态（当前 c6os adapter 模型）；S3 无 MMU，软件 MMU 只能
+  做容错。可加固项：为 runtime 私有线性地址加“不可映射”断言/测试、host 侧
+  继续校验所有 syscall 指针、评估把 MMU 移到 host（代价是内联快路径）。
+
+### MMU 放在哪里：guest 内 / 宿主 / 内核
+
+“把 MMU 放内核、通过 syscall/import 调用”在技术上可行，但要和性能、浏览器能力
+一起权衡：
+
+1. **guest 内（当前实现）**：页表/TLB/arena 在模块线性内存，lift 出的
+   load/store 直接内联查 TLB。L1 命中实测 ≈1.1 ns/access，是唯一能保住
+   “50x native 里 MMU 只占 1–3 ns”的方案。代价是宿主无法验证页表，不是
+   安全边界（见上一节）。
+2. **宿主/内核集中，每次访问一个 import/syscall**：X2b 实测 call-based 检查
+   约 +8.6 ns/access（2.4x）；跨 wasm↔JS/内核边界每次访问还要参数校验与拷贝，
+   实际会到几十 ns/access（1e6 次 = 几十 ms）。它能把页表放在 guest 不可写的
+   地方，但基本放弃内联快路径，只适合“慢但可信”的模式。
+3. **混合：宿主拥有页表，guest 内只缓存翻译**：快路径查 guest 内 TLB，miss
+   才调宿主 import；宿主在 miss 时校验并回填。这样 TLB 伪造只能影响本实例
+   自己的内存（跨进程仍是 per-instance 隔离），但宿主仍拥有最终授权。代价是
+   miss 路径跨边界，冷工作集会明显变慢。
+4. **独立 wasm memory（multi-memory）**：把页表放进 guest 不能寻址的第二块
+   memory，内联检查仍在，速度接近方案 1 且宿主可写；但 wasm multi-memory
+   在浏览器/Node 的可用性还不统一，页面不能依赖。
+5. **native 硬件 MMU 后端**：ARM64/RISC-V/x86-64 上直接映射 guest 窗口、用硬件
+   fault，才是真正的隔离；wasm/S3 没有这一层。
+
+结论：浏览器页面继续用 guest 内软 MMU 作为**性能与故障语义层**；隔离边界靠
+每进程一个 wasm 实例 + 宿主 adapter。若将来要求“宿主拥有页表”，优先评估方案 3
+（TLB-miss-only import）或方案 4（multi-memory 可用后），而不是每次访问 syscall。
