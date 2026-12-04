@@ -28,8 +28,10 @@ const SCRATCH = 0x180000;
 const SCRATCH_CAP = KERNEL_MEM_LIMIT - SCRATCH; // 512 KiB
 
 const S_PATH = SCRATCH;                 // NUL-terminated path slot (8 KiB)
+const S_PATH2 = SCRATCH + 0x1000;       // second path slot (rename/symlink)
 const S_STAT = SCRATCH + 0x2000;        // x86-64 struct stat, 144 B
-const S_AUX = SCRATCH + 0x2400;         // termios/winsize/timespec scratch
+const S_AUX = SCRATCH + 0x2400;         // termios/winsize/timespec/statx scratch
+const S_PIPE = SCRATCH + 0x2800;        // pipe/pipe2 fd pair (8 B)
 const S_LINK = SCRATCH + 0x3000;        // readlinkat output (4 KiB)
 const S_DATA = SCRATCH + 0x4000;        // bulk read/write/getdents buffer
 const S_DATA_CAP = SCRATCH_CAP - 0x4000;
@@ -165,7 +167,7 @@ function normName(nr) {
 		0: 'read', 1: 'write', 2: 'open', 3: 'close', 4: 'stat', 5: 'fstat',
 		6: 'lstat', 7: 'poll', 8: 'lseek', 9: 'mmap', 10: 'mprotect',
 		11: 'munmap', 12: 'brk', 13: 'rt_sigaction', 14: 'rt_sigprocmask',
-		16: 'ioctl', 20: 'writev', 21: 'access', 28: 'madvise', 32: 'dup',
+		16: 'ioctl', 20: 'writev', 21: 'access', 22: 'pipe', 28: 'madvise', 32: 'dup',
 		33: 'dup2', 35: 'nanosleep', 39: 'getpid', 41: 'socket', 42: 'connect',
 		44: 'sendto', 45: 'recvfrom', 54: 'setsockopt', 55: 'getsockopt',
 		56: 'clone', 57: 'fork', 58: 'vfork', 59: 'execve', 61: 'wait4',
@@ -177,8 +179,12 @@ function normName(nr) {
 		217: 'getdents64', 218: 'set_tid_address', 228: 'clock_gettime',
 		230: 'clock_nanosleep', 231: 'exit_group', 257: 'openat',
 		262: 'newfstatat', 267: 'readlinkat', 273: 'set_robust_list',
-		292: 'dup3', 302: 'prlimit64', 318: 'getrandom', 332: 'statx',
+		292: 'dup3', 293: 'pipe2', 302: 'prlimit64', 318: 'getrandom', 332: 'statx',
 		334: 'rseq', 439: 'faccessat2',
+		17: 'pread64', 80: 'chdir', 81: 'fchdir', 82: 'rename', 87: 'unlink',
+		88: 'symlink', 90: 'chmod', 91: 'fchmod', 95: 'umask',
+		137: 'statfs', 138: 'fstatfs', 263: 'unlinkat', 264: 'renameat',
+		266: 'symlinkat', 268: 'fchmodat', 316: 'renameat2',
 	};
 	return names[nr] || `syscall_${nr}`;
 }
@@ -372,6 +378,32 @@ export class Runtime {
 			c6_wasm_fs_readlinkat: (dirfd, pathPtr, pathLen, buf, bufsiz) =>
 				fs.readlinkat(self._kernelBytes(), dirfd, pathPtr, pathLen, buf, bufsiz),
 
+			/* ---- X4d follow-up: real path mutations and metadata ------- */
+			c6_wasm_fs_unlinkat: (dirfd, pathPtr, pathLen, flags) =>
+				fs.unlink(self._kernelBytes(), dirfd, pathPtr, pathLen, flags),
+			c6_wasm_fs_renameat: (olddirfd, oldpathPtr, oldpathLen, newdirfd,
+				newpathPtr, newpathLen, flags) =>
+				fs.rename(self._kernelBytes(), olddirfd, oldpathPtr, oldpathLen,
+					newdirfd, newpathPtr, newpathLen, flags),
+			c6_wasm_fs_symlinkat: (targetPtr, targetLen, dirfd, pathPtr, pathLen) =>
+				fs.symlink(self._kernelBytes(), targetPtr, targetLen, dirfd,
+					pathPtr, pathLen),
+			c6_wasm_fs_chmod: (dirfd, pathPtr, pathLen, mode) =>
+				fs.chmod(self._kernelBytes(), dirfd, pathPtr, pathLen, mode),
+			c6_wasm_fs_fchmod: (fd, mode) => fs.fchmod(fd, mode),
+			c6_wasm_fs_chdir: (dirfd, pathPtr, pathLen) =>
+				fs.chdir(self._kernelBytes(), dirfd, pathPtr, pathLen),
+			c6_wasm_fs_fchdir: (fd) => fs.fchdir(fd),
+			c6_wasm_fs_umask: (mask) => fs.umask(mask),
+			c6_wasm_fs_pread64: (fd, buf, len, off) =>
+				fs.pread64(self._kernelBytes(), fd, buf, len, off),
+			c6_wasm_fs_statfs: (pathPtr, pathLen, st) =>
+				fs.statfs(self._kernelBytes(), pathPtr, pathLen, st),
+			c6_wasm_fs_fstatfs: (fd, st) => fs.fstatfs(self._kernelBytes(), fd, st),
+			c6_wasm_fs_statx: (dirfd, pathPtr, pathLen, flags, mask, st) =>
+				fs.statx(self._kernelBytes(), dirfd, pathPtr, pathLen, flags,
+					mask, st),
+
 			c6_wasm_getrandom: (buf, len, flags) => {
 				const p = asU32(buf);
 				const n = asU32(len);
@@ -500,6 +532,25 @@ export class Runtime {
 			return BigInt(ret);
 		}
 
+		/* pipe(22)/pipe2(293): the canonical c6os kernel implements both
+		 * through wasm_pipe2(293), which writes two little-endian i32 fds
+		 * into kernel memory.  Marshal the guest's 8-byte fd pair through
+		 * S_PIPE -- the guest pointer itself never reaches the kernel. */
+		function sysPipe2(fdsRaw, flagsRaw) {
+			const fds = ptrOf(fdsRaw);
+			if (fds === null) return BigInt(E.EFAULT);
+			if (!guestRangeOk(fds, 8)) return BigInt(E.EFAULT);
+			kernelMem().fill(0, S_PIPE, S_PIPE + 8);
+			const ret = kernelCall(293, S_PIPE, flagsRaw);
+			if (ret === 0) {
+				const kv = new DataView(self.kernelMemory.buffer);
+				const gv = new DataView(guestMemoryRef.mem.buffer);
+				gv.setInt32(fds, kv.getInt32(S_PIPE, true), true);
+				gv.setInt32(fds + 4, kv.getInt32(S_PIPE + 4, true), true);
+			}
+			return BigInt(ret);
+		}
+
 		function sysClockGettime(clk, tsRaw) {
 			const ts = ptrOf(tsRaw);
 			if (ts === null) return BigInt(-E.EFAULT);
@@ -532,12 +583,12 @@ export class Runtime {
 			return BigInt(ret);
 		}
 
-		function copyPathIn(pathRaw) {
+		function copyPathIn(pathRaw, slot = S_PATH) {
 			const pathPtr = ptrOf(pathRaw);
 			if (pathPtr === null) return null;
 			const n = guestCstr(pathPtr, 4096);
 			if (n === null) return null;
-			kernelMem().set(guestBytes().subarray(pathPtr, pathPtr + n + 1), S_PATH);
+			kernelMem().set(guestBytes().subarray(pathPtr, pathPtr + n + 1), slot);
 			return n;
 		}
 
@@ -610,6 +661,121 @@ export class Runtime {
 		function sysMkdir(pathRaw, modeRaw) {
 			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
 			return BigInt(kernelCall(83, S_PATH, modeRaw));
+		}
+
+		/* ---- X4d follow-up: path mutation / cwd / statfs / statx ------- */
+		function sysUnlink(pathRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(87, S_PATH));
+		}
+
+		function sysUnlinkat(dirfd, pathRaw, flagsRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(263, dirfd, S_PATH, flagsRaw));
+		}
+
+		function sysRename(oldRaw, newRaw) {
+			if (copyPathIn(oldRaw, S_PATH) === null) return BigInt(-E.EFAULT);
+			if (copyPathIn(newRaw, S_PATH2) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(82, S_PATH, S_PATH2));
+		}
+
+		function sysRenameat(olddirfd, oldRaw, newdirfd, newRaw, flagsRaw) {
+			if (copyPathIn(oldRaw, S_PATH) === null) return BigInt(-E.EFAULT);
+			if (copyPathIn(newRaw, S_PATH2) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(264, olddirfd, S_PATH, newdirfd, S_PATH2, flagsRaw));
+		}
+
+		function sysRenameat2(olddirfd, oldRaw, newdirfd, newRaw, flagsRaw) {
+			if (copyPathIn(oldRaw, S_PATH) === null) return BigInt(-E.EFAULT);
+			if (copyPathIn(newRaw, S_PATH2) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(316, olddirfd, S_PATH, newdirfd, S_PATH2, flagsRaw));
+		}
+
+		function sysSymlink(targetRaw, linkRaw) {
+			if (copyPathIn(targetRaw, S_PATH2) === null) return BigInt(-E.EFAULT);
+			if (copyPathIn(linkRaw, S_PATH) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(88, S_PATH2, S_PATH));
+		}
+
+		function sysSymlinkat(targetRaw, dirfd, linkRaw) {
+			if (copyPathIn(targetRaw, S_PATH2) === null) return BigInt(-E.EFAULT);
+			if (copyPathIn(linkRaw, S_PATH) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(266, S_PATH2, dirfd, S_PATH));
+		}
+
+		function sysChmod(pathRaw, modeRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(90, S_PATH, modeRaw));
+		}
+
+		function sysFchmod(fd, modeRaw) {
+			return BigInt(kernelCall(91, fd, modeRaw));
+		}
+
+		function sysFchmodat(dirfd, pathRaw, modeRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(268, dirfd, S_PATH, modeRaw));
+		}
+
+		function sysChdir(pathRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return BigInt(kernelCall(80, S_PATH));
+		}
+
+		function sysFchdir(fd) {
+			return BigInt(kernelCall(81, fd));
+		}
+
+		function sysUmask(maskRaw) {
+			return BigInt(kernelCall(95, maskRaw));
+		}
+
+		function sysPread64(fd, bufRaw, countRaw, offRaw) {
+			const count = lenOf(countRaw);
+			if (count === null) return BigInt(-E.EFAULT);
+			if (count === 0) return BigInt(kernelCall(17, fd, 0, 0, offRaw));
+			const buf = ptrOf(bufRaw);
+			if (buf === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, count)) return BigInt(-E.EFAULT);
+			const chunk = Math.min(count, S_DATA_CAP);
+			const ret = kernelCall(17, fd, S_DATA, chunk, offRaw);
+			if (ret > 0) {
+				guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + Math.min(ret, count)), buf);
+			}
+			return BigInt(ret);
+		}
+
+		function sysStatfs(pathRaw, bufRaw) {
+			const buf = ptrOf(bufRaw);
+			if (buf === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, 120)) return BigInt(-E.EFAULT);
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_AUX, S_AUX + 120);
+			const ret = kernelCall(137, S_PATH, S_AUX);
+			if (ret === 0) guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + 120), buf);
+			return BigInt(ret);
+		}
+
+		function sysFstatfs(fd, bufRaw) {
+			const buf = ptrOf(bufRaw);
+			if (buf === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, 120)) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_AUX, S_AUX + 120);
+			const ret = kernelCall(138, fd, S_AUX);
+			if (ret === 0) guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + 120), buf);
+			return BigInt(ret);
+		}
+
+		function sysStatx(dirfd, pathRaw, flagsRaw, maskRaw, bufRaw) {
+			const buf = ptrOf(bufRaw);
+			if (buf === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, 256)) return BigInt(-E.EFAULT);
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_AUX, S_AUX + 256);
+			const ret = kernelCall(332, dirfd, S_PATH, flagsRaw, maskRaw, S_AUX);
+			if (ret === 0) guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + 256), buf);
+			return BigInt(ret);
 		}
 
 		function sysGetdents64(fd, bufRaw, countRaw) {
@@ -887,6 +1053,23 @@ export class Runtime {
 				case 21: return sysAccess(a[0], a[1]);
 				case 439: return sysFaccessat2(a[0], a[1], a[2], a[3]);
 				case 83: return sysMkdir(a[0], a[1]);
+				case 87: return sysUnlink(a[0]);
+				case 263: return sysUnlinkat(a[0], a[1], a[2]);
+				case 82: return sysRename(a[0], a[1]);
+				case 264: return sysRenameat(a[0], a[1], a[2], a[3], 0n);
+				case 316: return sysRenameat2(a[0], a[1], a[2], a[3], a[4]);
+				case 88: return sysSymlink(a[0], a[1]);
+				case 266: return sysSymlinkat(a[0], a[1], a[2]);
+				case 90: return sysChmod(a[0], a[1]);
+				case 91: return sysFchmod(a[0], a[1]);
+				case 268: return sysFchmodat(a[0], a[1], a[2]);
+				case 80: return sysChdir(a[0]);
+				case 81: return sysFchdir(a[0]);
+				case 95: return sysUmask(a[0]);
+				case 17: return sysPread64(a[0], a[1], a[2], a[3]);
+				case 137: return sysStatfs(a[0], a[1]);
+				case 138: return sysFstatfs(a[0], a[1]);
+				case 332: return sysStatx(a[0], a[1], a[2], a[3], a[4]);
 				case 217: return sysGetdents64(a[0], a[1], a[2]);
 				case 16: return sysIoctl(a[0], a[1], a[2]);
 				case 7: return sysPoll(a[0], a[1], a[2]);
@@ -908,6 +1091,8 @@ export class Runtime {
 				case 3: return BigInt(kernelCall(3, a[0]));
 				case 32: return BigInt(kernelCall(32, a[0]));
 				case 33: return BigInt(kernelCall(33, a[0], a[1]));
+				case 22: return sysPipe2(a[0], 0);
+				case 293: return sysPipe2(a[0], a[1]);
 				case 292:
 					if (a[0] === 0x434F5301n) return self.runModule();
 					return BigInt(kernelCall(292, a[0], a[1], a[2]));
@@ -1014,6 +1199,7 @@ export class Runtime {
 			children: [],
 			waiters: new Set(),
 			reaped: false,
+			kernelFdsReleased: false,
 			snapshot: spec.snapshot || null,
 			startMode: spec.startMode || 'normal',
 			forkRequests: [],
@@ -1196,6 +1382,24 @@ export class Runtime {
 		return next;
 	}
 
+	/* Release the exiting process's kernel fd row exactly once.  execve keeps
+	 * its kernel slot for the replacement process, so `replaced` processes
+	 * must never reach this hook. */
+	_releaseProcessKernelFds(proc) {
+		if (!proc || proc.kernelFdsReleased) return;
+		proc.kernelFdsReleased = true;
+		if (!this.kernel || !this.kernel.exports ||
+			typeof this.kernel.exports.wasm_proc_free !== 'function') {
+			return;
+		}
+		try {
+			const rc = Number(this.kernel.exports.wasm_proc_free(proc.kernelSlot));
+			if (rc < 0) this.log(`[x4d] proc_free pid=${proc.pid} slot=${proc.kernelSlot} -> ${rc}`);
+		} catch (err) {
+			this.log(`[x4d] proc_free pid=${proc.pid} slot=${proc.kernelSlot} failed: ${err && err.message}`);
+		}
+	}
+
 	/* Recursive child runs (fork/wait4) must restore the caller's process
 	 * context: the parent is suspended in the middle of its own `_start`, and
 	 * its syscall pointers must keep resolving against the parent memory. */
@@ -1249,6 +1453,7 @@ export class Runtime {
 					proc.exitCode = 127;
 					proc.state = 'done';
 					proc.endNs = Date.now();
+					this._releaseProcessKernelFds(proc);
 					if (proc.pid === 1) throw err;
 					this.log(`[x4d] pid=${proc.pid} trapped: ${proc.trap}`);
 					return 127;
@@ -1294,6 +1499,7 @@ export class Runtime {
 			proc.exitCode = rc & 0xff;
 			proc.state = 'done';
 			proc.endNs = Date.now();
+			this._releaseProcessKernelFds(proc);
 			this.counters.exitCode = proc.exitCode;
 			if (proc.pid === 1) this.counters.exitCode = proc.exitCode;
 			return proc.exitCode;
