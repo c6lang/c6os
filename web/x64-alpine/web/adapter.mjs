@@ -1199,6 +1199,7 @@ export class Runtime {
 			children: [],
 			waiters: new Set(),
 			reaped: false,
+			kernelFdsReleased: false,
 			snapshot: spec.snapshot || null,
 			startMode: spec.startMode || 'normal',
 			forkRequests: [],
@@ -1381,6 +1382,24 @@ export class Runtime {
 		return next;
 	}
 
+	/* Release the exiting process's kernel fd row exactly once.  execve keeps
+	 * its kernel slot for the replacement process, so `replaced` processes
+	 * must never reach this hook. */
+	_releaseProcessKernelFds(proc) {
+		if (!proc || proc.kernelFdsReleased) return;
+		proc.kernelFdsReleased = true;
+		if (!this.kernel || !this.kernel.exports ||
+			typeof this.kernel.exports.wasm_proc_free !== 'function') {
+			return;
+		}
+		try {
+			const rc = Number(this.kernel.exports.wasm_proc_free(proc.kernelSlot));
+			if (rc < 0) this.log(`[x4d] proc_free pid=${proc.pid} slot=${proc.kernelSlot} -> ${rc}`);
+		} catch (err) {
+			this.log(`[x4d] proc_free pid=${proc.pid} slot=${proc.kernelSlot} failed: ${err && err.message}`);
+		}
+	}
+
 	/* Recursive child runs (fork/wait4) must restore the caller's process
 	 * context: the parent is suspended in the middle of its own `_start`, and
 	 * its syscall pointers must keep resolving against the parent memory. */
@@ -1434,6 +1453,7 @@ export class Runtime {
 					proc.exitCode = 127;
 					proc.state = 'done';
 					proc.endNs = Date.now();
+					this._releaseProcessKernelFds(proc);
 					if (proc.pid === 1) throw err;
 					this.log(`[x4d] pid=${proc.pid} trapped: ${proc.trap}`);
 					return 127;
@@ -1479,6 +1499,7 @@ export class Runtime {
 			proc.exitCode = rc & 0xff;
 			proc.state = 'done';
 			proc.endNs = Date.now();
+			this._releaseProcessKernelFds(proc);
 			this.counters.exitCode = proc.exitCode;
 			if (proc.pid === 1) this.counters.exitCode = proc.exitCode;
 			return proc.exitCode;

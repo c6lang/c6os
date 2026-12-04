@@ -4666,6 +4666,7 @@ WASM_CLANGFLAGS := --target=wasm32-unknown-unknown -nostdlib -Wl,--no-entry \
                 -Wl,--export=wasm_proc_select \
                 -Wl,--export=wasm_proc_alloc \
                 -Wl,--export=wasm_proc_clone \
+                -Wl,--export=wasm_proc_free \
                 -Wl,--export=wasm_proc_fd_count \
                 -Wl,--export=wasm_proc_sig_mask
 WASM_SRCS := kernel/tick.c6 \
