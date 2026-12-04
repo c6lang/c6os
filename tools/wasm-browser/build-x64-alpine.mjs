@@ -44,6 +44,7 @@ const FILES = [
   ['web/worker.js', 'web/worker.js'],
   ['web/adapter.mjs', 'web/adapter.mjs'],
   ['web/vfs.mjs', 'web/vfs.mjs'],
+  ['web/procfs.mjs', 'web/procfs.mjs'],
   ['web/tty-host.mjs', 'web/tty-host.mjs'],
   ['web/net-host.mjs', 'web/net-host.mjs'],
   ['web/net-bridge.mjs', 'web/net-bridge.mjs'],

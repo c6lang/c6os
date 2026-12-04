@@ -63,10 +63,27 @@ browser WebSocket relay, but is not the x64lang guest.
   a clean failure. The x64 guest itself is still the minimal 7-applet image,
   so a guest-side `wget` proof needs the experimental full-applet rebuild or
   the `/full/` route.
-- The x64lang full-applet experiment reaches 47 applets and a 4,898,638 B wasm
-  artifact, but `top`/`ifconfig` still need kernel `sysinfo`/`/proc/net`
-  support and it is not shipped. The shipped x64 guest stays the minimal
-  image until that support is integrated.
+- The x64lang full-applet build now ships as the x64 guest (`b7cd144`,
+  4,898,638 B, 47 applets). Shell/TUI/pipe2/Chromium smoke pass; `ps` prints
+  its header and `top`/`ifconfig` still need the procfs/loopback-ioctl
+  integration from phase 2 before they produce real output.
+
+## Phase 2 (in progress)
+
+The remaining work is to make the x64 main page itself useful rather than
+requiring the `/full/` detour:
+
+- Replace the shipped minimal x64lang guest with the 47-applet
+  `busybox-full.wasm` artifact only after shell/TUI/pipe2 smoke passes.
+- Port the verified procfs provider and loopback `SIOCGIF*`/`/proc/net`
+  prototypes so `ps`, `top -b -n 1` and `ifconfig lo` produce genuine guest
+  output; no static text.
+- Add a synthetic `/etc/resolv.conf` (`nameserver 127.0.0.1`) and the legacy
+  wget-compatible `curl` wrapper where the image/VFS can provide it; document
+  that this is not libcurl and HTTPS has no CA verification.
+- Exercise `wget` and the uya-agent socket path through the browser net bridge
+  with a local relay/mock; report any failing applet or missing base-url
+  configuration rather than claiming success.
 
 ## Risks / boundaries
 
