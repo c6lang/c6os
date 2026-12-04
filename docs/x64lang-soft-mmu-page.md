@@ -463,3 +463,24 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
 - 遗留（NOTES-FINAL §7）：item 4 fork/mprotect 目标、item 5 page-granular
   mprotect（+36%）与 fork（71–89 µs）、COW 3.5–4 µs/page、plain 路径命中率、
   native pool 路径（既有）。均为已记录的诚实缺口，不是门禁失败。
+
+#### 最终产物（最终树重建，2026-12-05）
+
+- **BusyBox**：`/tmp/c6os-final-guest/busybox-final.wasm`
+  **10,586,959 B，sha256
+  `9dcaf0927640a8cc58c29f7e6bf5cd6b0bad401bfdd5e5b67e4c8c33e87bbe53`**；
+  lift `--lift-all --soft-mmu`（7 s，1184 函数）→ 链接 230 s → asyncify
+  257 s；8 个 imports；页面测试 a–f（top/ifconfig、x4d、proc-tables、
+  shell+TUI、pipe2、47-applet）全 PASS；初始 guest memory 35,520,512 B。
+- **agent TUI**：最终树重建 raw **115,719,512 B，sha256
+  `6bae96fadacfe6066fcb15e5a4cf6e05a10e2b30f65fc0bef997a742522d88ab`**，
+  gzip `-9 -n` **11,267,624 B，sha256
+  `1f63000199096873dfea1bf0211a69b24b009b169f10df3824d121391c783f43`**；
+  lift 104 s（7875 函数）→ 链接 3043 s（峰值 28.48 GiB）；1 条
+  `linux.syscall` import、35 个 `x64_mmu_*` 导出；TUI/capability/top-ifconfig/
+  pipe2 全 PASS；agent 初始内存 64,552,960 B。
+- **发布决策**：raw agent 115.7 MB 超过 GitHub 100 MiB 单文件限制，因此
+  **agent gz-only**：仓库/部署不包含 raw agent，`index.html` 设
+  `agentUrl: null`，Worker 仅从 `.gz` 解压（`DecompressionStream`，无 raw
+  回退）；`build-x64-alpine.mjs` / `pages.yml` 的必填清单改为只校验 gz，
+  并按 raw 的 size+sha256 校验解压结果。

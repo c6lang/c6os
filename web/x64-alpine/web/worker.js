@@ -127,8 +127,8 @@ async function boot(message) {
 		fetchBinary(message.guestUrl),
 		fetchJson(message.imageManifestUrl),
 		fetchBinary(message.imageBlobUrl),
-		message.agentUrl
-			? loadWasmAsset({ gzUrl: message.agentGzUrl || null, url: message.agentUrl }, 'uya-agent-tui')
+		message.agentGzUrl || message.agentUrl
+			? loadWasmAsset({ gzUrl: message.agentGzUrl || null, url: message.agentUrl || null }, 'uya-agent-tui')
 			: Promise.resolve(null),
 	]);
 	const agentBytes = agentAsset ? agentAsset.bytes : null;

@@ -91,12 +91,15 @@ const IF_IOCTLS = new Set([
 /* -------------------------------------------------------------------------
  * Wasm delivery assets.
  *
- * The uya-agent module is 44.8 MB raw.  It ships next to the raw file as a
- * gzip file (`uya-agent-tui.wasm.gz`, magic 1f 8b) because GitHub Pages has
- * no content-encoding negotiation: `fetch()` downloads the .gz as an ordinary
- * application/gzip file and the page inflates it with the platform
- * DecompressionStream('gzip') (Node >= 18 and Chromium).  Every path here
- * falls back to the raw .wasm if the .gz is missing or decompression fails.
+ * The uya-agent module is delivered gz-only: its raw form is 115.7 MB, above
+ * GitHub's 100 MB per-file limit, so it is never published.  The repo and the
+ * deployed page carry just `uya-agent-tui.wasm.gz` (magic 1f 8b, ~11.3 MB):
+ * GitHub Pages has no content-encoding negotiation, so `fetch()` downloads the
+ * .gz as an ordinary application/gzip file and the page inflates it with the
+ * platform DecompressionStream('gzip') (Node >= 18 and Chromium).  A raw URL
+ * or in-memory `bytes` source is still accepted as a fallback, but with none
+ * configured a gzip failure is a hard error that names the fetch/inflate
+ * problem instead of silently loading nothing.
  * ---------------------------------------------------------------------- */
 export const wasmAssetLoad = {
 	gzipAttempts: 0,
@@ -116,8 +119,15 @@ export async function gunzipBytes(bytes) {
 	if (typeof DecompressionStream !== 'function') {
 		throw new Error('DecompressionStream is unavailable');
 	}
-	const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-	return new Uint8Array(await new Response(stream).arrayBuffer());
+	try {
+		const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+		return new Uint8Array(await new Response(stream).arrayBuffer());
+	} catch (err) {
+		/* DecompressionStream failures are often a bare TypeError with no
+		 * message; name the input size so the gz-only page error is actionable. */
+		throw new Error('gzip inflate failed (' + bytes.length + ' B): ' +
+			((err && (err.name || err.message)) || err));
+	}
 }
 
 /* Load one wasm asset, preferring gzip.
@@ -168,6 +178,14 @@ export async function loadWasmAsset(source, label = 'wasm') {
 		wasmAssetLoad.rawHits += 1;
 		wasmAssetLoad.rawBytes += bytes.length;
 		return { bytes, encoding: 'raw', transferBytes: bytes.length, label };
+	}
+	/* The shipped page is gz-only (no raw fallback), so a failure here is
+	 * always the gzip delivery: name the fetch/inflate reason instead of a
+	 * generic "no source" message. */
+	if (source.gzUrl || source.gzBytes) {
+		throw new Error(label + ': gzip delivery failed' +
+			(wasmAssetLoad.gzipErrors.length
+				? ' (' + wasmAssetLoad.gzipErrors.join('; ') + ')' : ''));
 	}
 	throw new Error(label + ': no wasm asset source (need gzUrl/url or gzBytes/bytes)');
 }

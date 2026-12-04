@@ -12,6 +12,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -28,7 +29,6 @@ const LOG_DIR = process.env.C6OS_LOG_DIR || path.join(REPO, 'build', 'x64-alpine
 const staged = {
 	c6os: path.join(DIST, 'c6os', 'build', 'wasm-load', 'c6os.wasm'),
 	guest: path.join(DIST, 'build', 'busybox-sh-uya.wasm'),
-	agent: path.join(DIST, 'build', 'uya-agent-tui.wasm'),
 	agentGz: path.join(DIST, 'build', 'uya-agent-tui.wasm.gz'),
 	imageDir: path.join(DIST, 'image'),
 	modulesDir: path.join(DIST, 'web'),
@@ -40,13 +40,13 @@ const { createTtySab, attachTtyViews, TTY_LAYOUT, TTY_INDEX: I } =
 	await import(pathToFileURL(path.join(staged.modulesDir, 'tty-layout.mjs')).href);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const guestBytes = fs.readFileSync(staged.agent);
+const guestBytes = gunzipSync(fs.readFileSync(staged.agentGz));
 const imports = WebAssembly.Module.imports(new WebAssembly.Module(guestBytes));
 
 console.log('dist=' + DIST);
 console.log('base=file://' + DIST + '/');
 console.log('guestUrl=./build/busybox-sh-uya.wasm -> ' + staged.guest);
-console.log('agentUrl=./build/uya-agent-tui.wasm -> ' + staged.agent);
+console.log('agentUrl=null (gz-only; raw module exceeds the GitHub 100 MB limit)');
 console.log('agentGzUrl=./build/uya-agent-tui.wasm.gz -> ' + staged.agentGz);
 console.log('c6osUrl=./c6os/build/wasm-load/c6os.wasm -> ' + staged.c6os);
 console.log('imageManifestUrl=./image/manifest.json -> ' + path.join(staged.imageDir, 'manifest.json'));
@@ -110,7 +110,7 @@ const worker = new Worker(new URL('./smoke-worker.mjs', import.meta.url), {
 		sab,
 		c6osPath: staged.c6os,
 		guestPath: staged.guest,
-		agentPath: staged.agent,
+		agentPath: null,
 		agentGzPath: staged.agentGz,
 		imageDir: staged.imageDir,
 		modulesDir: staged.modulesDir,
@@ -239,7 +239,7 @@ try {
 	fs.writeFileSync(path.join(LOG_DIR, 'smoke-shell-agent-node.log'), [
 		'dist=' + DIST,
 		'guest=' + staged.guest,
-		'agent=' + staged.agent,
+		'agent=gz-only (no raw module published)',
 		'agentGz=' + staged.agentGz,
 		'agentEncoding=' + (readyInfo && readyInfo.agentEncoding),
 		'agentTransferBytes=' + (readyInfo && readyInfo.agentTransferBytes),
