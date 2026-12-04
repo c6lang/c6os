@@ -449,3 +449,17 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
 - 遗留（如实记录）：item 5 的 PTE 模式 mprotect 回归、fork 目标未达；
   huge-aware `mmu_compact_range` 在帧已连续时仍不必要地 demote；
   `set_huge_enabled(0)` 只影响新 map。
+
+#### 最终合并（六项 + boundary，2026-12-04）
+
+- `/tmp/x64lang-final/x64lang` + `final-vs-pad.patch`（15 文件，相对
+  `/tmp/x64lang-pad`；应用到 pristine pad → build RC=0 → 门禁全绿）。
+- 门禁：`tests/mmu_sw.sh` **1104 ok / 0 fail**（Wave1 363 + item1 65 +
+  items4/5 136 + boundary ~500 + 交互回归）；默认非 MMU 产物 **102/102**；
+  `tests/run.sh` 570 ok/1 skip、失败集逐字节一致。
+- 合并中发现并修复 3 个交互 bug（marker 分支遮挡 bitset fork 导致子进程
+  stale bitset；部分覆盖 word 的 frame-0 破坏/`-1`；`DEMAND` 与 64 KiB
+  summary 冲突），均有 `== merge:` 断言覆盖。
+- 遗留（NOTES-FINAL §7）：item 4 fork/mprotect 目标、item 5 page-granular
+  mprotect（+36%）与 fork（71–89 µs）、COW 3.5–4 µs/page、plain 路径命中率、
+  native pool 路径（既有）。均为已记录的诚实缺口，不是门禁失败。
