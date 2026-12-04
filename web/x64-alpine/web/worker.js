@@ -180,18 +180,35 @@ async function boot(message) {
 		fs,
 		tty,
 		net: net || null,
+		/* Opt-in enforcement: the page config `requireSoftMmu` turns a
+		 * non-MMU guest into a clean boot failure instead of silently
+		 * running with window range checks only.  Default false. */
+		requireSoftMmu: message.requireSoftMmu === true,
 		log: (line) => {
 			log(line);
 			post({ type: 'log', line });
 		},
 	});
+	const mmuStats = rt.stats();
+	const mmu = {
+		mode: mmuStats.mmu,
+		present: mmuStats.mmu === 'soft',
+		api: mmuStats.mmuApi,
+	};
 	const counter = {
 		envImports: rt.envImports,
 		kernelMemory: rt.kernelMemory.buffer.byteLength,
 		guestMemory: rt.guestMemory.buffer.byteLength,
 		agentBytes: agentBytes ? agentBytes.length : 0,
 	};
-	post({ type: 'booted', counter });
+	post({ type: 'booted', counter, mmu, mmuApi: mmu.api });
+	post({
+		type: 'log',
+		line: `guest MMU capability: ${mmu.mode}` +
+			(mmu.mode === 'soft'
+				? ` (${mmu.api.length} x64_mmu_* exports, software page tables)`
+				: ' (no x64_mmu_* exports; window range checks only)'),
+	});
 
 	/* Run the guest.  The worker thread is synchronous inside _start; the page
 	 * may type meanwhile and those bytes queue in the SAB input ring. */

@@ -76,6 +76,14 @@ import {
 		counter: null,
 		stats: null,
 		exit: null,
+		/* Guest software-MMU capability, reported by the Worker after the
+		 * guest instance exists: 'soft' | 'none' | null (not yet known).
+		 * `mmuApi` lists the exported x64_mmu_* names.  Presence is a
+		 * capability claim; it is not proof that every access uses the page
+		 * table (see README "Software MMU"). */
+		mmu: null,
+		mmuApi: [],
+		requireSoftMmu: PAGE.requireSoftMmu === true,
 		workerLog: [],
 	};
 
@@ -144,9 +152,15 @@ import {
 		stateEl.className = status.state === 'DONE' ? 'ok' : status.state === 'FAILED' ? 'bad' : '';
 		stageEl.textContent = status.stage ? '/ ' + status.stage : '';
 		isolationEl.className = status.crossOriginIsolated && status.sabAvailable ? 'ok' : 'bad';
-		isolationEl.textContent = status.crossOriginIsolated && status.sabAvailable
+		let isolationText = status.crossOriginIsolated && status.sabAvailable
 			? 'crossOriginIsolated'
 			: 'NOT isolated';
+		/* Compact MMU capability indicator.  Only shown once the Worker has
+		 * reported it; the text is UI, not a host log. */
+		if (status.mmu === 'soft' || status.mmu === 'none') {
+			isolationText += ' · MMU ' + status.mmu;
+		}
+		isolationEl.textContent = isolationText;
 		if (ctrl) {
 			countersEl.textContent =
 				`write ${Atomics.load(ctrl, I.C6_WRITE_CALLS)} calls / ${Atomics.load(ctrl, I.C6_WRITE_BYTES)} B` +
@@ -293,6 +307,13 @@ import {
 				return;
 			case 'booted':
 				status.counter = message.counter;
+				if (message.mmu) {
+					status.mmu = typeof message.mmu === 'string' ? message.mmu : message.mmu.mode;
+					status.mmuApi = Array.isArray(message.mmuApi)
+						? message.mmuApi
+						: (Array.isArray(message.mmu.api) ? message.mmu.api : []);
+				}
+				renderHud();
 				hostLine(`kernel ready: ${message.counter.envImports} host imports, ` +
 					`${message.counter.kernelMemory} B linear memory; guest memory ` +
 					`${message.counter.guestMemory} B`);
@@ -308,6 +329,10 @@ import {
 			case 'exit':
 				status.exit = message;
 				status.stats = message.stats || null;
+				if (message.stats && message.stats.mmu) {
+					status.mmu = message.stats.mmu;
+					if (Array.isArray(message.stats.mmuApi)) status.mmuApi = message.stats.mmuApi;
+				}
 				if (message.error) {
 					fail(message.error);
 					return;
@@ -358,6 +383,7 @@ import {
 			cols: status.cols,
 			rows: status.rows,
 			debug: DEBUG,
+			requireSoftMmu: PAGE.requireSoftMmu === true,
 			relayUrl: window.__C6OS_PAGE && window.__C6OS_PAGE.relayUrl,
 			c6osUrl: assetUrl(PAGE.c6osUrl, '../c6os/build/wasm-load/c6os.wasm'),
 			guestUrl: assetUrl(PAGE.guestUrl, '../build/busybox-sh-uya.wasm'),

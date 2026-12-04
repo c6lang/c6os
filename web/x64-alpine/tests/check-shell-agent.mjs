@@ -432,6 +432,26 @@ async function main() {
 		const lines = plainLines(stripAnsi(text));
 		if (!(finalStatus.crossOriginIsolated === true)) failures.push('crossOriginIsolated is false');
 		if (!(finalStatus.sabAvailable === true)) failures.push('SharedArrayBuffer unavailable');
+		/* Guest software-MMU capability: the shipped x64 guest exports the
+		 * opt-in API, the Worker forwards it in `booted`/`exit`, status()
+		 * reports 'soft', and the HUD carries the compact indicator.  This is
+		 * a capability claim from the exports, not proof of every access. */
+		if (finalStatus.mmu !== 'soft') {
+			failures.push('status.mmu=' + JSON.stringify(finalStatus.mmu) + " (expected 'soft')");
+		}
+		if (!Array.isArray(finalStatus.mmuApi) ||
+			!finalStatus.mmuApi.includes('x64_mmu_bootstrap')) {
+			failures.push('status.mmuApi lacks x64_mmu_bootstrap: ' +
+				JSON.stringify(finalStatus.mmuApi));
+		}
+		const hudText = await evalInPage(cdp,
+			"document.getElementById('isolation').textContent");
+		log('HUD isolation=' + JSON.stringify(hudText) + ' status.mmu=' + finalStatus.mmu +
+			' mmuApi=' + finalStatus.mmuApi.length + ' exports');
+		if (!/MMU soft/.test(String(hudText || ''))) {
+			failures.push('HUD isolation indicator lacks "MMU soft": ' +
+				JSON.stringify(hudText));
+		}
 		if (!(finalStatus.c6WriteCalls > 0)) failures.push('no c6_wasm_write calls from the guest');
 		if (!(finalStatus.c6WriteBytes > 0)) failures.push('c6_wasm_write byte counter is zero');
 		if (!(echoStatus.ttyEchoBytes > baseEcho)) failures.push('typed keystrokes were not echoed by the TTY host');

@@ -233,6 +233,107 @@ function normName(nr) {
 	return names[nr] || `syscall_${nr}`;
 }
 
+/* --------------------------------------------------------------------- */
+/* Guest software-MMU capability detection                               */
+/* --------------------------------------------------------------------- */
+/* The x64lang guest wasm has an *opt-in* software MMU.  A build that
+ * enables it (X64_SOFT_MMU=1 + wasm/x64_mmu.c) exports the X64_MMU_EXPORT
+ * symbols below; a plain build exports none of them.  Presence is a
+ * capability claim only: the adapter can prove that the API is exported,
+ * not that every guest load/store actually goes through the page table.
+ * A module with hand-written stubs would still look "present" — that is
+ * why the UI/docs call this a capability, not a guarantee. */
+export const SOFT_MMU_API_PREFIX = 'x64_mmu_';
+/* Minimum honest shape: bootstrap must exist and at least one table
+ * operation must be callable.  This rejects a module that exports only
+ * unrelated `x64_mmu_*` helpers. */
+export const SOFT_MMU_REQUIRED = Object.freeze(['x64_mmu_bootstrap']);
+export const SOFT_MMU_PROBES = Object.freeze(['x64_mmu_stat', 'x64_mmu_translate']);
+/* Informational: the names emitted by X64_MMU_EXPORT in wasm/x64_mmu.c.
+ * `api` is computed from the instance, so a future build that grows the
+ * API is still reported correctly. */
+export const SOFT_MMU_KNOWN_API = Object.freeze([
+	'x64_mmu_bootstrap', 'x64_mmu_bytes_used', 'x64_mmu_context_switch',
+	'x64_mmu_current_pid', 'x64_mmu_fault_ptr', 'x64_mmu_fetch',
+	'x64_mmu_fork', 'x64_mmu_frame_addr', 'x64_mmu_frame_refcount',
+	'x64_mmu_init', 'x64_mmu_load', 'x64_mmu_map', 'x64_mmu_map_backed',
+	'x64_mmu_peek', 'x64_mmu_poke', 'x64_mmu_probe_range',
+	'x64_mmu_protect', 'x64_mmu_reserve', 'x64_mmu_reset',
+	'x64_mmu_scratch_ptr', 'x64_mmu_set_tlb_enabled', 'x64_mmu_stat',
+	'x64_mmu_stats_reset', 'x64_mmu_store', 'x64_mmu_tlb_lookup',
+	'x64_mmu_translate', 'x64_mmu_unmap', 'x64_mmu_window_check',
+	'x64_mmu_window_count', 'x64_mmu_window_get',
+]);
+/* x64_mmu_stat(i64 index) -> i64.  Indices come from wasm/x64_mmu.c; only
+ * read the counters that are useful to a host summary. */
+const SOFT_MMU_STAT_INDEX = Object.freeze({
+	accesses: 0, loads: 1, stores: 2, fetches: 3,
+	tlbHits: 4, tlbMisses: 5, walks: 6, cowCopies: 7,
+	protFaults: 8, unmappedFaults: 9, oobFaults: 10, nomemFaults: 11,
+	maps: 12, unmaps: 13, mprotects: 14, forks: 15,
+	frameUsed: 23, frameCap: 28,
+});
+
+function mmuExportsOf(instanceOrExports) {
+	if (!instanceOrExports || typeof instanceOrExports !== 'object') return {};
+	const ex = instanceOrExports.exports;
+	if (ex && typeof ex === 'object' && !Array.isArray(ex)) return ex;
+	return instanceOrExports;
+}
+
+function readSoftMmuStats(exports) {
+	const stat = exports && exports.x64_mmu_stat;
+	if (typeof stat !== 'function') return null;
+	const out = {};
+	let any = false;
+	for (const [name, index] of Object.entries(SOFT_MMU_STAT_INDEX)) {
+		try {
+			out[name] = Number(stat(BigInt(index)));
+			any = true;
+		} catch { /* stub, wrong signature, or a trapped caller */ }
+	}
+	return any ? out : null;
+}
+
+/**
+ * Inspect a guest `WebAssembly.Instance` (or its `.exports` object) for the
+ * opt-in software-MMU API.  Returns an additive capability record:
+ *
+ *   { present, api: string[], required: string[], probes: string[],
+ *     missing: string[], stats: { ... } | null }
+ *
+ * `present` is true only when `x64_mmu_bootstrap` and at least one of
+ * `x64_mmu_stat` / `x64_mmu_translate` are callable functions.  `stats` is
+ * a best-effort read of `x64_mmu_stat` and stays null for a non-MMU guest
+ * or a stub that throws.
+ */
+export function detectSoftMmu(instanceOrExports, options = {}) {
+	const exports = mmuExportsOf(instanceOrExports);
+	let names = [];
+	try {
+		names = Object.keys(exports)
+			.filter((name) => name.startsWith(SOFT_MMU_API_PREFIX) &&
+				typeof exports[name] === 'function')
+			.sort();
+	} catch { /* exotic exports proxy */ }
+	const missing = SOFT_MMU_REQUIRED.filter((name) => typeof exports[name] !== 'function');
+	const probes = SOFT_MMU_PROBES.filter((name) => typeof exports[name] === 'function');
+	const present = missing.length === 0 && probes.length > 0;
+	return {
+		present,
+		api: names,
+		required: [...SOFT_MMU_REQUIRED],
+		probes: [...SOFT_MMU_PROBES],
+		missing,
+		stats: present && options.stats !== false ? readSoftMmuStats(exports) : null,
+	};
+}
+
+/** Convenience alias: pass either an instance or its exports object. */
+export function softMmuInfo(instanceOrExports, options = {}) {
+	return detectSoftMmu(instanceOrExports, options);
+}
+
 export class Runtime {
 	constructor(options = {}) {
 		this.options = options;
@@ -313,6 +414,12 @@ export class Runtime {
 		this.procfs = null;
 		this.bootMs = Date.now();
 		this.memTotalBytes = 2 * 1024 * 1024 * 1024;
+		/* Guest software-MMU capability (see detectSoftMmu above).  `present`
+		 * is a capability claim from the guest exports; `stats` is a
+		 * best-effort snapshot of x64_mmu_stat.  A module without the API is
+		 * honestly reported as 'none'. */
+		this.mmu = null;
+		this.requireSoftMmu = options.requireSoftMmu === true;
 	}
 
 	/* --------------------------------------------------------------------- */
@@ -1740,6 +1847,11 @@ export class Runtime {
 			endNs: null,
 			bytesAtStart: memory.buffer.byteLength,
 		};
+		/* Capability is a property of the module, so every process of the
+		 * same guest reports the same API.  Do not let a later fork child
+		 * replace the runtime-level record (its counters start at zero). */
+		proc.mmu = detectSoftMmu(instance.exports, { stats: false });
+		if (!this.mmu) this.mmu = proc.mmu;
 		if (typeof instance.exports.x64_async_buf === 'function') {
 			proc.asyncBuf = Number(instance.exports.x64_async_buf());
 			/* Asyncify's buffer begins with two u32 fields: data_start and
@@ -1781,6 +1893,30 @@ export class Runtime {
 				this.log(`[x4d] process select failed: ${err && err.message}`);
 			}
 		}
+	}
+
+	/* Re-read the guest's software-MMU exports from a live process.  Called
+	 * after the initial process is created and again as rt.run() starts, so
+	 * `this.mmu` reflects the instance that is actually about to execute. */
+	_detectGuestMmu(proc = this.currentProc || this._initialProcess) {
+		if (!proc || !proc.instance) return this.mmu;
+		const info = detectSoftMmu(proc.instance);
+		proc.mmu = info;
+		this.mmu = info;
+		return info;
+	}
+
+	/* Explicit opt-in: a page that requires the soft MMU must fail on a guest
+	 * that does not export the API instead of silently running with window
+	 * range checks only. */
+	_assertSoftMmu() {
+		if (!this.requireSoftMmu) return;
+		if (this.mmu && this.mmu.present === true) return;
+		const missing = this.mmu ? this.mmu.missing.join(', ') : 'all x64_mmu_* exports';
+		throw new Error('requireSoftMmu: guest wasm exports no software MMU API ' +
+			`(missing ${missing}; need x64_mmu_bootstrap and x64_mmu_translate or ` +
+			'x64_mmu_stat). Rebuild the guest with -DX64_SOFT_MMU=1 + wasm/x64_mmu.c, ' +
+			'or drop requireSoftMmu.');
 	}
 
 	_snapshotProcess(proc) {
@@ -2235,6 +2371,11 @@ export class Runtime {
 
 	/** Run the guest `_start`. Returns { exitCode, exitNr } (never throws GuestExit). */
 	run() {
+		/* Capability is re-read from the live instance at the moment the first
+		 * process starts: a worker can call stats() between createRuntime()
+		 * and run(), and both surfaces must agree. */
+		this._detectGuestMmu(this._initialProcess);
+		this._assertSoftMmu();
 		this.state.running = true;
 		try {
 			this._activateProcess(this._initialProcess);
@@ -2252,6 +2393,11 @@ export class Runtime {
 	}
 
 	stats() {
+		/* Refresh the capability + counters from the live initial process.
+		 * If the instance can no longer be queried (already torn down), the
+		 * last detected record is kept. */
+		try { this._detectGuestMmu(this._initialProcess); } catch { /* keep last */ }
+		const mmu = this.mmu;
 		const syscalls = {};
 		for (const [nr, count] of this.counters.syscalls) syscalls[NORM(nr)] = count;
 		function NORM(nr) { return normName(nr); }
@@ -2274,10 +2420,19 @@ export class Runtime {
 			execCount: this.execCount,
 			processMemoryBytes: this.processMemoryBytes,
 			snapshotBytes: this.snapshotBytes,
+			/* Additive capability surface: 'soft' when the guest exports the
+			 * software-MMU API, 'none' otherwise.  This is a claim from the
+			 * exports (see detectSoftMmu), not proof that every access uses
+			 * the page table. */
+			mmu: mmu && mmu.present ? 'soft' : 'none',
+			mmuApi: mmu ? mmu.api.slice() : [],
+			mmuStats: mmu ? mmu.stats : null,
+			mmuRequired: this.requireSoftMmu,
 			processes: [...this.processes.values()].map((p) => ({
 				pid: p.pid, ppid: p.ppid, kernelSlot: p.kernelSlot,
 				state: p.state, exitCode: p.exitCode, trap: p.trap,
 				argv: p.argv, memoryBytes: p.memory.buffer.byteLength,
+				mmu: p.mmu && p.mmu.present ? 'soft' : 'none',
 				fdCount: (() => {
 					try {
 						if (this.kernel && this.kernel.exports &&
@@ -2305,5 +2460,9 @@ export async function createRuntime(options) {
 	const rt = new Runtime(options);
 	await rt.instantiateKernel();
 	rt.instantiateGuest();
+	/* Record the capability as soon as the initial guest instance exists; the
+	 * run()/stats() paths refresh it from the live instance later. */
+	rt._detectGuestMmu(rt._initialProcess);
+	rt._assertSoftMmu();
 	return rt;
 }

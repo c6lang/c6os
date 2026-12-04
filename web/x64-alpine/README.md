@@ -77,6 +77,43 @@ real inside a process, but frames are **not** shared across processes, so the
 page does not claim cross-process COW or a memory saving on fork.  A real
 hardware MMU is still out of scope.
 
+### Capability, not proof
+
+The guest wasm is loaded by the page adapter as an opaque module, so c6os can
+only inspect its exports.  A soft-MMU build exports the opt-in API
+(`x64_mmu_bootstrap`, `x64_mmu_init`, `x64_mmu_map`, `x64_mmu_protect`,
+`x64_mmu_translate`, `x64_mmu_stat`, `x64_mmu_fork`, …); a plain build exports
+none of them.  `detectSoftMmu()` (in `web/adapter.mjs`) reports
+`{ present, api, stats }`, the runtime stores it as `rt.mmu`, and `rt.stats()`
+adds `mmu: 'soft' | 'none'`, `mmuApi` and `mmuStats`.  The Worker forwards the
+same capability in its `booted` message; `window.__C6OS.status().mmu` and the
+HUD (`crossOriginIsolated · MMU soft|none`) show it, and it is carried in the
+exit stats.
+
+**What c6os cannot know:** exporting the names is a capability claim, not proof
+that every guest load/store goes through the page table.  A modified module
+could export stubs, and the adapter would still report `'soft'`.  Nothing in
+the host can validate the lifted instruction stream, so the UI and this README
+call it a capability rather than a guarantee.  A non-MMU guest reports `'none'`
+honestly, but the host cannot turn a lying module into a real MMU.
+
+**What changes for a non-MMU guest:** guest pointers are only range-checked
+against the linear memory window; `mprotect` is not enforced,
+`PROT_NONE`/read-only accesses do not fault, there is no COW page sharing, and
+fork is a full linear-memory snapshot (which it already is per process).  The
+wasm-instance/host-adapter boundary is unchanged: the same `linux.syscall`
+import, the same per-process `WebAssembly.Instance` table, the same VFS and the
+same SAB TTY.  A non-MMU guest is still a real x86_64 guest; it just has a
+weaker memory-isolation story inside the process.
+
+Enforcement is opt-in through the page config `requireSoftMmu` (default
+`false`).  When it is `true` and the guest exports no MMU API, the Worker's
+`createRuntime()` fails with a `requireSoftMmu:` error, which reaches the
+page's existing `fail()` path instead of booting a guest that would silently
+run with window range checks only.  It is not enabled by default because the
+alternate `/full/` wasm32 route is a different guest and does not use x64lang's
+MMU.
+
 The shipped artifacts were built from an x64lang tree with three guest-side
 fixes that are required for the tools to work: the PANDN operand order
 (`~dst & src`), the x64 runtime unknown-ioctl argument / `ppoll` / `mkdir` /
@@ -133,6 +170,10 @@ node web/x64-alpine/tests/check-full-applets-node.mjs
 # Adapter-level check for ifconfig/top and fork+exec cwd inheritance (real
 # guest output: lo 127.0.0.1, top batch/interactive, wc/touch/mkdir).
 node web/x64-alpine/tests/check-top-ifconfig-node.mjs
+
+# Guest software-MMU capability: shipped guest reports 'soft' + API names,
+# a non-MMU module reports 'none', requireSoftMmu:true rejects it cleanly.
+node web/x64-alpine/tests/check-mmu-capability-node.mjs
 
 # Headless Chromium against http://127.0.0.1:<port>/c6os/ (GitHub Pages
 # semantics: no COOP/COEP headers; isolation comes from coi-serviceworker).
