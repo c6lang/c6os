@@ -60,9 +60,9 @@ browser WebSocket relay, but is not the x64lang guest.
 - `5467395` wires the x64 adapter/worker/page socket path through the same
   browser net bridge. The `SocketHost` unit test and real-kernel socket test
   PASS; Node/no-relay runs remain `-ENOSYS`, and no-relay browser runs report
-  a clean failure. The x64 guest itself is still the minimal 7-applet image,
-  so a guest-side `wget` proof needs the experimental full-applet rebuild or
-  the `/full/` route.
+  a clean failure. The shipped x64 guest is now the 47-applet build `b7cd144`
+  with procfs-backed `ps` from `45ea64e`; `top`/`ifconfig` still expose
+  residual kernel gaps and are reported, not hidden.
 - The x64lang full-applet build now ships as the x64 guest (`b7cd144`,
   4,898,638 B, 47 applets). Shell/TUI/pipe2/Chromium smoke pass; `ps` prints
   its header and `top`/`ifconfig` still need the procfs/loopback-ioctl
@@ -84,6 +84,16 @@ requiring the `/full/` detour:
 - Exercise `wget` and the uya-agent socket path through the browser net bridge
   with a local relay/mock; report any failing applet or missing base-url
   configuration rather than claiming success.
+
+## uya-agent status
+
+The committed `build/uya-agent-tui.wasm` is a TUI build, not the separate
+`--probe` artifact. It has a default base URL of `http://127.0.0.1:9/v1` and
+needs a real `UYA_AGENT_BASE_URL` / model / API key configuration to make a
+live request. The browser socket bridge is now wired and unit/kernel tested,
+but `--probe --tls-verify=none` only changes TLS verification; it cannot turn
+the TUI into a network probe or supply a missing base URL. A live request will
+therefore report a network/config error until those values are provided.
 
 ## Risks / boundaries
 
