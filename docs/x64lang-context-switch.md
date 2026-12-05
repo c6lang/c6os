@@ -115,9 +115,37 @@ setjmp/longjmp 现在能用，改动要单独一轮验证。
 - **性能回归**：ret 分支对所有 applet 生效，要用 `top -b -n 3`/`sort` 之类
   的 call-heavy 场景量一遍（与 S2 的 asyncify 代价表对照）。
 
+## 实测证据（2026-12-05）
+
+- **诊断**（手写 asm fixture，x64lang lift → wasm，Node 宿主）：
+  `getcontext`+`setcontext` 单次恢复 → `SINGLE-OK` rc 0；同一 fixture 把恢复
+  地址改成"函数中间但不是块首"→ 派发器 reason 4 陷阱（说明**恢复的 rip 必须
+  是派发器表里的地址**，即函数入口或块首）。双向 `swapcontext` 循环：
+  node 栈 984 KB 时 **2659 次**通过、2660 次
+  `Maximum call stack size exceeded`；栈上限 984→6000 KB 时次数
+  2659→5600→8500→11550→17500（**线性**），`wasm-ld -z stack-size=16 MiB`
+  无影响（限制来自 V8 的 JS 主栈）——这就是"每次切换漏一截 wasm 栈"的定量
+  证据。走完整 c6os 内核路径时同样表现（2500 通过 / 2550 溢出）。
+- **修复原型**（`/tmp/ctxfix`，lifter 补丁 `ctxswitch.patch`）：LLVM 19 只有
+  **legacy EH**（无 `try_table`/exnref），入口一个 landing pad +
+  `catch_all`，展开靠 `llvm.wasm.throw`；除了这**一个** pad，其它所有 wasm
+  帧零插桩。实测 10^6 次切换 1.48–1.81 s、10^7 次 14.9 s 无溢出；同样的 IR
+  把 throw 换成今天的 `call @__x64_call` + `ret`（负对照）在 **2239 次**
+  处溢出。Chromium 139 里同一模块 10^6 次 1994.9 ms 通过（`PRM-OK`），
+  legacy EH 在 Node 24 与 Chromium 139 都**默认开启**。
+- `floating` 分支在真实 lift 产物上验证过：`emit_guest_ret` 里
+  `br i1 %isfl` → `x64flout`（弹 `[%rsp]` 后 `call @__x64_call`）或原
+  `ret void`；基线/补丁/强制 floating=1/再过 `wasm-opt -O2` 四种都能跑出
+  `EXITCODE: 42`，lifter 自身回归 `ok=57 fail=0 skipped=12` 与未打补丁一致。
+- 剩下的坑：LLVM 19 只给**一个硬编码 tag** + `catch_all`（想要专用
+  `x64_ctxswitch` tag 需要 exnref/更新 LLVM、libc++abi 的
+  `__wasm_lpad_context`，或链接后改 tag 段）；以及 setcontext 的
+  `ucontext_t` 编组、fork 的 `%st` 快照、信号路径统一都还没做。
+
 ## 阶段
 
-- C0 诊断（进行中）：确认"单次可用、循环 N 次溢出"以及溢出的 N、错误文本。
+- C0 诊断（已完成，见上）：确认"单次可用、循环 N 次溢出"以及溢出的 N、
+  错误文本。
 - C1 不变量验证：块首自包含、`[rsp]` 返回地址可派发、EH 在工具链/引擎可用。
 - C2 原型：小 fixture 上实现 `setcontext` 一次 + `swapcontext` 10^6 次，
   输出与 native 一致且 wasm 栈不增长；给出 `emit_guest_ret` 的 IR diff。

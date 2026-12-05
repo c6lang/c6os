@@ -69,6 +69,30 @@ unwind / rewind 一遍。
 asyncify 收紧到 `add-list`。所有这些都必须在同一套 fork 语义 gate 下
 验收，不能只看"ping/shell 还能跑"。
 
+## 实测（2026-12-05，可行性 spike）
+
+- **压平可行**：LLVM 19.1.4 的 `-mtail-call` + IR `musttail` 确实降成 wasm
+  `return_call`/`return_call_indirect`，且允许参数不同（`void(ptr)` 尾调
+  `void(i64,ptr)` 可编译），所以冻结的 `@__x64_call(i64,ptr)` 签名不用改。
+  lifter 6 文件 +253/−19 的原型（`/tmp/flatstack/flat-call-stack.patch`）在
+  静态 fixture 上跑 **250 000 层递归** `depth=250000 result=250007`，与
+  native 逐字节一致；同样 fixture 用今天的 lowering 在 **10 000 层**
+  就 `Maximum call stack size exceeded`。`wasm-dis` 里 16 个
+  `return_call` + 1 个 `return_call_indirect`。Node 24 与 headless
+  Chromium 139 都能跑 10M 层尾调用模块。
+- **代价**：派发器（二分查找，65 536 行）每次 51.3 ns，直接调用 0.36 ns；
+  shell guest 的表约 216 k 行 → 每次**调用和返回**各约 57 ns。这是全量压平
+  的主要风险点，必须和 asyncify 的状态检查开销对比后再定。
+- **硬要求**（压平后必须补）：调用者的"期望返回地址"现在存在 SSA 临时值里
+  跨 wasm `call`，压平后要改成线性内存里的显式返回栈；`syscall` 之后的指令
+  要成为块首；signal/init-fini/IFUNC 这类运行时发起的入口需要非尾调用的
+  派发变体；`longjmp`/`rt_sigreturn` 要回卷返回栈深度。预计全量落地
+  ~700–900 行。
+- **更轻的替代路径已原型**：`docs/x64lang-context-switch.md` 的
+  "EH 回卷 + floating ret" 不需要压平全部调用，正常路径只在 guest `ret`
+  处加一个分支，同样能让 fork 子进程从复制的 `%st` 直接进派发器——如果
+  压平的性能测量不理想，这条是首选落点。
+
 ## 阶段 1（本轮，只做可行性与失败基线，不动线上路径）
 
 - **P0 失败基线**：按线上配方但去掉 `--asyncify` 重建 shell guest，跑
