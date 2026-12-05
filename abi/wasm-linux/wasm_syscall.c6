@@ -55,12 +55,109 @@ extern i32 c6_wasm_fs_getcwd(u32 buf, u32 len);
 /* pread64(17)：从宿主文件对象的给定偏移读，不改变 fd 的当前位置。 */
 extern i32 c6_wasm_fs_pread64(i32 fd, u32 buf, u32 len, i64 off);
 
+/* abi/wasm-linux/wasm_mem.ll（手写 IR，链接期提供符号，**不是**宿主导入：
+ * c6 没有 __builtin_wasm_memory_grow，写 builtin 名字会变成新导入）。 */
+extern i32 c6_wasm_mem_grow(i32 pages);
+/* wasm_linux_abi.c6：把槽位的信号行（处置/pending/blocked/pid）清零。 */
+extern i64 wasm_proc_sig_reset(u32 slot);
+
 #define WASM_NS_PER_SEC 1000000000ll
 #define WASM_NS_PER_TICK ((u64)WASM_NS_PER_SEC / (u64)C6OS_TICK_HZ)
 
+/* ================= 内核线性内存 bump arena ==============================
+ * 进程槽位表（fd 行 / 信号行 / pid 映射）是动态分配的：首次用到 slot N 时
+ * 扩表，表体从 WASM_ARENA_BASE（初始 2 MiB 之后的第一个字节）向上按 8 字节
+ * 对齐 bump。空间不够就用 wasm 的 memory.grow 加页——那两条指令由
+ * abi/wasm-linux/wasm_mem.ll 手写提供。
+ *
+ * 为什么从 2 MiB 起：--initial-memory=2097152 时 wasm-ld 把栈放在
+ * [WASM_STACK_TOP, 2 MiB)、data/BSS 在更低处；memory.grow 只在末尾追加页面，
+ * 所以 [2 MiB, 当前内存末尾) 从来没人用，正好做 arena。guest 指针窗口是
+ * [WASM_GUEST_BASE, WASM_MEM_LIMIT)（见 wasm_abi.h），arena 完全在它外面，
+ * 不会被 wasm_guest_ptr() 当成 guest 缓冲区。
+ *
+ * 分配器只 bump 不回收：扩表时旧表留在 arena 里（-nostdlib 没有 free），
+ * 所以表的实际占用 ≤ 2× 最终大小。槽位复用（宿主 free list）保证表容量
+ * 不随会话长度增长。
+ */
+#define WASM_ARENA_ALIGN 8u
+
+static u32 g_arena_lo = WASM_ARENA_BASE;   /* 下一个空闲字节 */
+static u32 g_arena_hi = WASM_ARENA_BASE;   /* 已映射到的末尾 */
+static u32 g_arena_pages = 0u;             /* 累计 grow 的页数 */
+
+/* 8 字节粒度清零/搬运：表行按 8 字节对齐、字节数是 8 的倍数；用 u64 存取
+ * 而不是 memcpy/memset 调用（后者会变成新的宿主导入）。 */
+void wasm_mem_zero(u32 addr, u32 bytes) {
+    u32 off = 0u;
+    while (off < bytes) {
+        *(u64 *)(void *)(addr + off) = 0ull;
+        off = off + 8u;
+    }
+}
+
+void wasm_mem_copy8(u32 dst, u32 src, u32 bytes) {
+    u32 off = 0u;
+    while (off < bytes) {
+        *(u64 *)(void *)(dst + off) = *(u64 *)(void *)(src + off);
+        off = off + 8u;
+    }
+}
+
+/* 分配 bytes 字节（8 字节对齐）；0 = 线性内存已经加不上去（OOM）。 */
+u32 wasm_arena_alloc(u32 bytes) {
+    u32 p = 0u;
+    u32 pages = 0u;
+    u32 base = 0u;
+    i32 old = 0;
+    if (bytes == 0u) {
+        return 0u;
+    }
+    p = (g_arena_lo + (WASM_ARENA_ALIGN - 1u)) & ~(WASM_ARENA_ALIGN - 1u);
+    if (p + bytes >= p && p + bytes <= g_arena_hi) {
+        g_arena_lo = p + bytes;
+        return p;
+    }
+    /* 需要 [p, p+bytes)：缺口 + 本次请求，按页向上取整。 */
+    pages = (p - g_arena_hi + bytes + (WASM_ARENA_PAGE - 1u)) / WASM_ARENA_PAGE;
+    if (pages < WASM_ARENA_MIN_PAGES) {
+        pages = WASM_ARENA_MIN_PAGES;
+    }
+    old = c6_wasm_mem_grow((i32)pages);
+    if (old < 0) {
+        return 0u;
+    }
+    base = (u32)old * WASM_ARENA_PAGE;
+    if (base > g_arena_hi) {
+        /* 别人也 grow 过：中间缺口不可用，从新页起点重新对齐。 */
+        g_arena_lo = base;
+        p = (base + (WASM_ARENA_ALIGN - 1u)) & ~(WASM_ARENA_ALIGN - 1u);
+    }
+    g_arena_hi = base + pages * WASM_ARENA_PAGE;
+    g_arena_pages = g_arena_pages + pages;
+    g_arena_lo = p + bytes;
+    return p;
+}
+
+/* 宿主可见的诊断：arena 起点 / 已用字节 / 已映射字节 / 累计 grow 页数。
+ * "已用"是真实的高水位（旧表也算在内），"已映射"是 memory.grow 的结果。 */
+u32 wasm_arena_base(void) {
+    return WASM_ARENA_BASE;
+}
+u32 wasm_arena_used(void) {
+    return g_arena_lo - WASM_ARENA_BASE;
+}
+u32 wasm_arena_bytes(void) {
+    return g_arena_hi - WASM_ARENA_BASE;
+}
+u32 wasm_arena_pages(void) {
+    return g_arena_pages;
+}
+
 /* ---- fd 表 / 对象表 --------------------------------------------------- */
 /* 描述符只是 0..WASM_FD_MAX-1 的整数；真正被复制、被关闭的是"对象"。
- * g_fd_obj[g_wasm_proc_slot][fd] = 对象号（0 = 该描述符空闲）；别名描述符只加 g_obj_refs。 */
+ * FD_OBJ(当前槽位, fd) = 对象号（0 = 该描述符空闲）；别名描述符只加
+ * g_obj_refs。 */
 #define OBJ_FREE   0u
 #define OBJ_STDIN  1u
 #define OBJ_TTY    2u
@@ -86,8 +183,17 @@ static u32 g_brk = WASM_BRK_BASE;
 static i32 g_exit_code = 0;
 
 /* 每个进程一列 fd 描述符表；对象表仍全局共享，dup/fork 只增加对象引用。
- * g_wasm_proc_slot 由宿主在每次 guest syscall 前用 wasm_proc_select() 选择。 */
-static u32 g_fd_obj[WASM_PROC_MAX][WASM_FD_MAX];
+ * g_wasm_proc_slot 由宿主在每次 guest syscall 前用 wasm_proc_select() 选择。
+ *
+ * 行表按槽位动态扩（见上面的 arena 说明）：g_fd_obj 是
+ * g_fd_cap × WASM_FD_MAX 的扁平 u32 表，槽位 N 的 fd 行从 N*WASM_FD_MAX
+ * 开始；g_fd_ready 是每个槽位一字节的行状态（这里也存成 u32，方便按 8 字节
+ * 粒度为 0 搬表）。两表都由 fd_slot_grow() 按 2 倍扩容。 */
+static u32 *g_fd_obj = 0;
+static u32 *g_fd_ready = 0;
+static u32 g_fd_cap = 0u;
+#define FD_OBJ(slot, fd) (g_fd_obj[(slot) * WASM_FD_MAX + (fd)])
+#define FD_READY(slot)   (g_fd_ready[(slot)])
 static u32 g_obj_kind[WASM_OBJ_MAX];
 static u32 g_obj_refs[WASM_OBJ_MAX];
 static i32 g_obj_hostfd[WASM_OBJ_MAX];
@@ -95,7 +201,6 @@ static u32 g_obj_nonblock[WASM_OBJ_MAX];
 /* 对象 -> 管道号（1 起；0 = 该对象不是管道端点）。 */
 static u32 g_obj_pipe[WASM_OBJ_MAX];
 static WasmPipeState g_pipes[WASM_PIPE_MAX];
-static u32 g_fd_ready[WASM_PROC_MAX];
 static u32 g_obj_ready = 0u;
 u32 g_wasm_proc_slot = 0u;
 
@@ -108,17 +213,87 @@ i32 wasm_syscall_exit_code(void) {
     return g_exit_code;
 }
 
-static int range_ok(u32 ptr, u32 len) {
+/* ================= guest 指针校验（全套内核唯一入口）====================
+ * P0：内核永不信任 guest 指针。wasm 只有一条线性内存，内核 data/BSS/栈就在
+ * guest 窗口的低地址那一段，所以：
+ *
+ *   - NULL（0）是**内核地址**，不是"空指针错误"的意思：写它就静默改内核
+ *     数据（pipe2(fds=0) 曾经真的在地址 0 写入两个 fd）。这里一律拒绝；
+ *   - 窗口只有 [WASM_GUEST_BASE, WASM_MEM_LIMIT)：宿主桥的跨内存拷贝暂存
+ *     区。窗口外的指针不可能来自真实链路（宿主都先拷进暂存区），出现就是
+ *     bug 或攻击，返回 -EFAULT；
+ *   - i64 参数的高 32 位不许截断：截断会把 0x7fff_ffff_0000 折成 0 或某个
+ *     窗口内地址，等于把坏指针变成好指针。
+ *
+ * 成本：一次 u64 比较 + 两次 u32 比较（无内存访问、无函数调用以外的开销）。
+ * len == 0 的短路在最前面，所以 read/write(len=0) 这种热路径不付窗口比较。
+ */
+static u32 g_kernel_dispatch = 0u;   /* 1 = 内核自己编译的调用（可信指针） */
+
+i32 wasm_guest_range(u32 ptr, u32 len) {
     if (len == 0u) {
-        return 1;
+        return 1;                      /* 不解引用任何字节：Linux 也放行 */
     }
+    if (ptr < WASM_GUEST_BASE) {       /* NULL 与内核 data/BSS 都在这里 */
+        return 0;
+    }
+    /* 必须先夹住 ptr 的上界：ptr >= LIMIT 时下面的减法会按 u32 wrap 成一个
+     * 很大的正数，于是 0xFFFF_FFFF + 16 这样的地址反而"通过"校验，内核就会
+     * 去读写自己的线性内存（2 MiB 之后是槽位表的 bump arena）。 */
     if (ptr >= WASM_MEM_LIMIT) {
         return 0;
     }
-    if (len > (WASM_MEM_LIMIT - ptr)) {
+    if (len > (WASM_MEM_LIMIT - ptr)) { /* ptr < LIMIT，减法不 wrap */
         return 0;
     }
     return 1;
+}
+
+i32 wasm_guest_ptr(i64 value, u32 len) {
+    u64 u = (u64)value;
+    if (g_kernel_dispatch != 0u) {
+        /* 内核内部调用（tests/wasm/wasm_core_main.c6）：指针是内核自己编译
+         * 进来的地址（data/BSS/栈），只做线性内存 wrap 校验，不做窗口限制。
+         * 这条路径对 guest 不可达：wasm_syscall 不在导出表里。 */
+        if (len == 0u) {
+            return 1;
+        }
+        if ((u32)value >= WASM_MEM_LIMIT) {
+            return 0;
+        }
+        if ((u64)len > (u64)(WASM_MEM_LIMIT - (u32)value)) {
+            return 0;
+        }
+        return 1;
+    }
+    if (u > 0xffffffffull) {           /* 负数/高 32 位非 0：不截断 */
+        return 0;
+    }
+    return wasm_guest_range((u32)value, len);
+}
+
+/* guest 指针必须是窗口内的 NUL 结尾字符串：返回长度（不含 NUL），找不到
+ * 结尾（或起点非法）返回 -1 => 调用方 -EFAULT。扫描上限同时被 max 与窗口
+ * 边界夹住，指针在窗口末尾附近时不会读穿线性内存（旧 cstr_len 会）。 */
+i32 wasm_guest_cstr(i64 value, u32 max) {
+    u32 ptr = 0u;
+    u32 n = 0u;
+    u8 *p = 0;
+    if (wasm_guest_ptr(value, 1u) == 0) {
+        return -1;                     /* NULL/高 32 位/窗口外/窗口末尾 */
+    }
+    ptr = (u32)value;
+    if (max > (WASM_MEM_LIMIT - ptr)) {
+        max = WASM_MEM_LIMIT - ptr;    /* 扫描上限夹到窗口内 */
+    }
+    p = (u8 *)(void *)ptr;
+    while (n < max) {
+        if (p[n] == 0x00u) {
+            return (i32)n;
+        }
+        n = n + 1u;
+    }
+    return -1;                         /* 窗口内没有 NUL */
 }
 
 static void obj_table_init(void) {
@@ -143,30 +318,76 @@ static void obj_table_init(void) {
     g_obj_ready = 1u;
 }
 
-static void fd_table_init_slot(u32 slot) {
-    u32 i = 0u;
-    if (slot >= WASM_PROC_MAX) {
-        return;
+/* 保证槽位 slot 的 fd 行表存在；容量按 2 倍扩（8 → 16 → … → > slot）。
+ * 1 = 该槽位可用，0 = 线性内存加不上去（调用方按 -ENOMEM 处理）。 */
+static int fd_slot_grow(u32 slot) {
+    u32 cap = 0u;
+    u32 objbytes = 0u;
+    u32 readybytes = 0u;
+    u32 nobj = 0u;
+    u32 nready = 0u;
+    if (slot >= WASM_PROC_SLOT_MAX) {
+        return 0;
     }
+    if (slot < g_fd_cap) {
+        return 1;
+    }
+    cap = g_fd_cap == 0u ? WASM_PROC_SLOT_INIT : g_fd_cap;
+    while (cap <= slot) {
+        cap = cap * 2u;
+    }
+    objbytes = cap * WASM_FD_MAX * 4u;
+    readybytes = cap * 4u;
+    nobj = wasm_arena_alloc(objbytes);
+    if (nobj == 0u) {
+        return 0;
+    }
+    nready = wasm_arena_alloc(readybytes);
+    if (nready == 0u) {
+        return 0;
+    }
+    wasm_mem_zero(nobj, objbytes);
+    wasm_mem_zero(nready, readybytes);
+    if (g_fd_cap != 0u) {
+        wasm_mem_copy8(nobj, (u32)g_fd_obj, g_fd_cap * WASM_FD_MAX * 4u);
+        wasm_mem_copy8(nready, (u32)g_fd_ready, g_fd_cap * 4u);
+    }
+    g_fd_obj = (u32 *)(void *)nobj;
+    g_fd_ready = (u32 *)(void *)nready;
+    g_fd_cap = cap;
+    return 1;
+}
+
+/* 宿主可见：当前 fd 行表容量（槽位号上界，不是并发进程上限）。 */
+u32 wasm_proc_fd_cap(void) {
+    return g_fd_cap;
+}
+
+static int fd_table_init_slot(u32 slot) {
+    u32 i = 0u;
     obj_table_init();
+    if (fd_slot_grow(slot) == 0) {
+        return 0;
+    }
     if (g_fd_ready[slot] != 0u) {
-        return;
+        return 1;
     }
     while (i < WASM_FD_MAX) {
-        g_fd_obj[slot][i] = 0u;
+        FD_OBJ(slot, i) = 0u;
         i = i + 1u;
     }
-    g_fd_obj[slot][0] = 1u;
-    g_fd_obj[slot][1] = 2u;
-    g_fd_obj[slot][2] = 3u;
+    FD_OBJ(slot, 0u) = 1u;
+    FD_OBJ(slot, 1u) = 2u;
+    FD_OBJ(slot, 2u) = 3u;
     g_obj_refs[1] = g_obj_refs[1] + 1u;
     g_obj_refs[2] = g_obj_refs[2] + 1u;
     g_obj_refs[3] = g_obj_refs[3] + 1u;
     g_fd_ready[slot] = 1u;
+    return 1;
 }
 
 static void fd_table_init(void) {
-    fd_table_init_slot(g_wasm_proc_slot);
+    (void)fd_table_init_slot(g_wasm_proc_slot);
 }
 
 /* Zero one slot's descriptor row without installing the std fds.  clone(2)
@@ -174,11 +395,11 @@ static void fd_table_init(void) {
  * object gets exactly one extra reference. */
 static void fd_table_zero_slot(u32 slot) {
     u32 fd = 0u;
-    if (slot >= WASM_PROC_MAX) {
+    if (fd_slot_grow(slot) == 0) {
         return;
     }
     while (fd < WASM_FD_MAX) {
-        g_fd_obj[slot][fd] = 0u;
+        FD_OBJ(slot, fd) = 0u;
         fd = fd + 1u;
     }
     g_fd_ready[slot] = 1u;
@@ -191,20 +412,45 @@ u32 wasm_proc_slot_get(void) {
     return g_wasm_proc_slot;
 }
 
+/* 槽位选择失败时**不**静默沿用旧槽位（旧实现在 slot 越界时既不报错也不改
+ * g_wasm_proc_slot，宿主以为切过去了，实际所有 fd/signal 操作落在上一个
+ * 进程的行上 —— 跨进程的 wrong-row 访问）。这里记下原因，由**下一次**
+ * syscall 原样吐出并清掉：
+ *   slot < 0 或 >= WASM_PROC_SLOT_MAX  -> -ESRCH（没有这个进程）
+ *   行表扩不出来（arena/memory.grow）  -> -ENOMEM
+ * 下一次进程选择成功就恢复正常。wasm_proc_alloc 的失败也用同一个闩。 */
+static u32 g_proc_slot_err = 0u;
+
 void wasm_proc_select(i32 slot) {
-    if (slot >= 0 && (u32)slot < WASM_PROC_MAX) {
-        g_wasm_proc_slot = (u32)slot;
+    if (slot < 0 || (u32)slot >= WASM_PROC_SLOT_MAX) {
+        g_proc_slot_err = (u32)WASM_ESRCH;
+        return;
     }
+    /* 行表惰性建立挪到这里：能在这里就发现 OOM，而不是让第一次 syscall
+     * 在 fd_obj() 里访问一张没建起来的表。已存在的行立刻返回 1。 */
+    if (fd_table_init_slot((u32)slot) == 0) {
+        g_proc_slot_err = (u32)WASM_ENOMEM;
+        return;
+    }
+    g_wasm_proc_slot = (u32)slot;
+    g_proc_slot_err = 0u;
 }
 
 i32 wasm_proc_alloc(i32 pid, i32 ppid, i32 slot) {
     (void)pid;
     (void)ppid;
-    if (slot < 0 || (u32)slot >= WASM_PROC_MAX) {
+    if (slot < 0 || (u32)slot >= WASM_PROC_SLOT_MAX) {
+        g_proc_slot_err = (u32)WASM_ESRCH;
+        return -1;
+    }
+    if (fd_table_init_slot((u32)slot) == 0) {
+        /* 宿主拿到 -1 就不该让这个进程跑；真跑了，它的第一条 syscall 得到
+         * -ENOMEM（而不是落到别的进程的行上）。 */
+        g_proc_slot_err = (u32)WASM_ENOMEM;
         return -1;
     }
     g_wasm_proc_slot = (u32)slot;
-    fd_table_init_slot((u32)slot);
+    g_proc_slot_err = 0u;
     return slot;
 }
 
@@ -213,21 +459,26 @@ i32 wasm_proc_alloc(i32 pid, i32 ppid, i32 slot) {
 i32 wasm_proc_clone(i32 parent, i32 child) {
     u32 fd = 0u;
     if (parent < 0 || child < 0 ||
-        (u32)parent >= WASM_PROC_MAX || (u32)child >= WASM_PROC_MAX ||
+        (u32)parent >= WASM_PROC_SLOT_MAX || (u32)child >= WASM_PROC_SLOT_MAX ||
         parent == child) {
         return -1;
     }
-    fd_table_init_slot((u32)parent);
+    if (fd_table_init_slot((u32)parent) == 0) {
+        return -1;
+    }
     /* Do not call fd_table_init_slot(child): that would install std fds and
      * take extra object references which the copied row takes again.  If the
      * child slot still holds an old row, release its descriptors first. */
-    if (g_fd_ready[(u32)child] != 0u) {
+    if ((u32)child < g_fd_cap && g_fd_ready[(u32)child] != 0u) {
         (void)fd_row_release((u32)child);
     }
     fd_table_zero_slot((u32)child);
+    if ((u32)child >= g_fd_cap) {
+        return -1;
+    }
     while (fd < WASM_FD_MAX) {
-        u32 obj = g_fd_obj[(u32)parent][fd];
-        g_fd_obj[(u32)child][fd] = obj;
+        u32 obj = FD_OBJ((u32)parent, fd);
+        FD_OBJ((u32)child, fd) = obj;
         if (obj != 0u && obj < WASM_OBJ_MAX) {
             g_obj_refs[obj] = g_obj_refs[obj] + 1u;
         }
@@ -242,14 +493,14 @@ i32 wasm_proc_clone(i32 parent, i32 child) {
 i32 wasm_proc_fd_count(i32 slot) {
     u32 fd = 0u;
     u32 count = 0u;
-    if (slot < 0 || (u32)slot >= WASM_PROC_MAX) {
+    if (slot < 0 || (u32)slot >= g_fd_cap) {
         return -1;
     }
     if (g_fd_ready[(u32)slot] == 0u) {
         return 0;
     }
     while (fd < WASM_FD_MAX) {
-        if (g_fd_obj[(u32)slot][fd] != 0u) {
+        if (FD_OBJ((u32)slot, fd) != 0u) {
             count = count + 1u;
         }
         fd = fd + 1u;
@@ -354,17 +605,52 @@ static void pipe_release(u32 kind, u32 pipeid) {
 /* 宿主返回新 fd（open/socket）时登记对象。 */
 static u32 fd_obj(i32 fd);
 
-static void fd_mark(i32 fd, u32 kind) {
-    fd_table_init();
-    if (fd < 0 || (u32)fd >= WASM_FD_MAX) {
+/* 关掉一个**宿主侧**对象（fd_mark 失败时回收已打开的文件/socket）。
+ * 返回 -WASM_EMFILE，让调用方直接把它交给 guest。 */
+static i32 host_kind_close(u32 kind, i32 hostfd) {
+    if (kind == OBJ_FILE) {
+        (void)c6_wasm_fs_close(hostfd);
+    } else if (kind == OBJ_SOCKET) {
+        (void)c6_wasm_socket_close(hostfd);
+    }
+    return (i32)(-WASM_EMFILE);
+}
+
+/* 宿主 fd 号被复用时，行里可能还留着指向旧对象的记录。那是上次没清干净的
+ * 引用：只减引用、**不**关宿主 —— 这个号现在是新文件的，关掉就是关错文件。 */
+static void fd_drop_stale(i32 fd) {
+    u32 obj = FD_OBJ(g_wasm_proc_slot, (u32)fd);
+    FD_OBJ(g_wasm_proc_slot, (u32)fd) = 0u;
+    if (obj == 0u || obj >= WASM_OBJ_MAX) {
         return;
     }
-    if (g_fd_obj[g_wasm_proc_slot][(u32)fd] != 0u) {
-        /* 宿主 fd 号是单调递增的（浏览器宿主从不回收号），正常不会撞；
-         * 真撞了就以新对象为准，免得旧记录把新文件的写路由到错误的宿主 fd。 */
-        g_fd_obj[g_wasm_proc_slot][(u32)fd] = 0u;
+    if (g_obj_refs[obj] > 0u) {
+        g_obj_refs[obj] = g_obj_refs[obj] - 1u;
     }
-    g_fd_obj[g_wasm_proc_slot][(u32)fd] = obj_alloc(kind, fd);
+    if (g_obj_refs[obj] == 0u && obj > 3u) {
+        obj_free_slot(obj);
+    }
+}
+
+/* 宿主返回新 fd（open/socket）时登记对象。
+ * 返回 0 = 已登记；-WASM_EMFILE = 描述符表/对象表满（含宿主 fd 号 >=
+ * WASM_FD_MAX）。失败时**不**给 guest 留一个假的成功 fd：宿主资源由这里
+ * 关掉，调用方把 -EMFILE 交回去。旧实现在 obj 表满后仍然返回正 fd，之后
+ * 所有 I/O 都是 -EBADF（"129th open 成功但文件不可用"），也静默丢掉了
+ * 宿主 fd >= 256 的打开结果。 */
+static i32 fd_mark(i32 fd, u32 kind) {
+    fd_table_init();
+    if (fd < 0 || (u32)fd >= WASM_FD_MAX) {
+        return host_kind_close(kind, fd);
+    }
+    if (FD_OBJ(g_wasm_proc_slot, (u32)fd) != 0u) {
+        fd_drop_stale(fd);
+    }
+    FD_OBJ(g_wasm_proc_slot, (u32)fd) = obj_alloc(kind, fd);
+    if (FD_OBJ(g_wasm_proc_slot, (u32)fd) == 0u) {
+        return host_kind_close(kind, fd);
+    }
+    return 0;
 }
 
 /* 规范入口 abi/wasm-linux/wasm_linux_abi.c6 复用同一张 fd/对象表：open(2)
@@ -387,8 +673,9 @@ i32 wasm_socket_hostfd(i32 fd) {
     return g_obj_hostfd[obj];
 }
 
-void wasm_fd_mark_file(i32 fd) {
-    fd_mark(fd, OBJ_FILE);
+/* 规范入口 open(2) 用：0 = 已登记，-WASM_EMFILE = 表满（宿主文件已被关掉）。 */
+i32 wasm_fd_mark_file(i32 fd) {
+    return fd_mark(fd, OBJ_FILE);
 }
 
 /* 描述符 -> 对象；0 = 无效。 */
@@ -397,7 +684,7 @@ static u32 fd_obj(i32 fd) {
     if (fd < 0 || (u32)fd >= WASM_FD_MAX) {
         return 0u;
     }
-    return g_fd_obj[g_wasm_proc_slot][(u32)fd];
+    return FD_OBJ(g_wasm_proc_slot, (u32)fd);
 }
 
 static u32 obj_kind(i32 fd) {
@@ -419,7 +706,7 @@ static i32 fd_alloc_desc(void) {
         if (fd < 4u) {
             break;
         }
-        if (g_fd_obj[g_wasm_proc_slot][fd] == 0u) {
+        if (FD_OBJ(g_wasm_proc_slot, fd) == 0u) {
             return (i32)fd;
         }
     }
@@ -432,7 +719,7 @@ static i32 fd_close_desc(i32 fd) {
     if (obj == 0u) {
         return (i32)(-WASM_EBADF);
     }
-    g_fd_obj[g_wasm_proc_slot][(u32)fd] = 0u;
+    FD_OBJ(g_wasm_proc_slot, (u32)fd) = 0u;
     g_obj_refs[obj] = g_obj_refs[obj] - 1u;
     if (g_obj_refs[obj] == 0u) {
         u32 kind = g_obj_kind[obj];
@@ -460,21 +747,21 @@ static i32 fd_close_desc(i32 fd) {
 static i32 fd_row_release(u32 slot) {
     u32 fd = 0u;
     u32 saved = 0u;
-    if (slot >= WASM_PROC_MAX || g_fd_ready[slot] == 0u) {
+    if (slot >= g_fd_cap || g_fd_ready[slot] == 0u) {
         return 0;
     }
     fd = 0u;
     saved = g_wasm_proc_slot;
     g_wasm_proc_slot = slot;
     while (fd < WASM_FD_MAX) {
-        if (g_fd_obj[slot][fd] != 0u) {
+        if (FD_OBJ(slot, fd) != 0u) {
             (void)fd_close_desc((i32)fd);
         }
         fd = fd + 1u;
     }
     fd = 0u;
     while (fd < WASM_FD_MAX) {
-        g_fd_obj[slot][fd] = 0u;
+        FD_OBJ(slot, fd) = 0u;
         fd = fd + 1u;
     }
     g_fd_ready[slot] = 0u;
@@ -487,15 +774,18 @@ static i32 fd_row_release(u32 slot) {
  * not outlive the guest process.  execve keeps its slot, so the host must not
  * call this for a process it replaced. */
 i32 wasm_proc_free(i32 slot) {
-    if (slot < 0 || (u32)slot >= WASM_PROC_MAX) {
+    if (slot < 0 || (u32)slot >= WASM_PROC_SLOT_MAX) {
         return -1;
     }
-    if (g_fd_ready[(u32)slot] == 0u) {
-        return -1;
+    if ((u32)slot < g_fd_cap && g_fd_ready[(u32)slot] != 0u) {
+        if (fd_row_release((u32)slot) == 0) {
+            return -1;
+        }
     }
-    if (fd_row_release((u32)slot) == 0) {
-        return -1;
-    }
+    /* 槽位回收：fd 行已经释放，信号行（处置/pending/blocked/pid）也回到
+     * 未初始化状态，复用这个槽位的下一个进程从干净状态开始。宿主据此把
+     * 槽位号放回 free list（见 adapter.mjs 的 _releaseKernelSlot）。 */
+    (void)wasm_proc_sig_reset((u32)slot);
     return 0;
 }
 
@@ -509,27 +799,30 @@ static i32 fd_dup_assign(i32 oldfd, i32 newfd) {
         return (i32)(-WASM_EBADF);
     }
     fd_table_init();
-    if (g_fd_obj[g_wasm_proc_slot][(u32)newfd] != 0u) {
+    if (FD_OBJ(g_wasm_proc_slot, (u32)newfd) != 0u) {
         return (i32)(-WASM_EBADF);
     }
-    g_fd_obj[g_wasm_proc_slot][(u32)newfd] = obj;
+    FD_OBJ(g_wasm_proc_slot, (u32)newfd) = obj;
     g_obj_refs[obj] = g_obj_refs[obj] + 1u;
     return newfd;
 }
 
-/* pipe(22)/pipe2(293)：纯内核内存管道。fds 是内核线性内存偏移，写入两个
- * little-endian i32 fd。所有管道按非阻塞对待（shell 管道够用）；O_CLOEXEC
- * 只影响 exec，内核里没有 exec 路径，接受并忽略。 */
-i32 wasm_pipe2(u32 fds, u32 flags) {
+/* pipe(22)/pipe2(293)：纯内核内存管道。fds_value 是 guest 传进来的 i64 参数
+ * （**不是**已经截断的 u32），写入两个 little-endian i32 fd。所有管道按非阻塞
+ * 对待（shell 管道够用）；O_CLOEXEC 只影响 exec，内核里没有 exec 路径，接受
+ * 并忽略。fds 为 NULL/窗口外/高 32 位非 0 都是 -EFAULT（旧实现写地址 0）。 */
+i32 wasm_pipe2(i64 fds_value, u32 flags) {
+    u32 fds = 0u;
     u32 pipeid = 0u;
     u32 robj = 0u;
     u32 wobj = 0u;
     i32 rfd = 0;
     i32 wfd = 0;
 
-    if (range_ok(fds, 8u) == 0) {
+    if (wasm_guest_ptr(fds_value, 8u) == 0) {
         return (i32)(-WASM_EFAULT);
     }
+    fds = (u32)fds_value;
     if ((flags & ~((u32)WASM_O_CLOEXEC | (u32)WASM_O_NONBLOCK)) != 0u) {
         return (i32)(-WASM_EINVAL);
     }
@@ -564,33 +857,20 @@ i32 wasm_pipe2(u32 fds, u32 flags) {
         pipe_free(pipeid);
         return (i32)(-WASM_EMFILE);
     }
-    g_fd_obj[g_wasm_proc_slot][(u32)rfd] = robj;
+    FD_OBJ(g_wasm_proc_slot, (u32)rfd) = robj;
     wfd = fd_alloc_desc();
     if (wfd < 0) {
-        g_fd_obj[g_wasm_proc_slot][(u32)rfd] = 0u;
+        FD_OBJ(g_wasm_proc_slot, (u32)rfd) = 0u;
         obj_free_slot(robj);
         obj_free_slot(wobj);
         pipe_free(pipeid);
         return (i32)(-WASM_EMFILE);
     }
-    g_fd_obj[g_wasm_proc_slot][(u32)wfd] = wobj;
+    FD_OBJ(g_wasm_proc_slot, (u32)wfd) = wobj;
     /* wasm32 是小端，直接按 u32 写就是 Linux 的 little-endian i32 fd。 */
     *(u32 *)(void *)fds = (u32)rfd;
     *(u32 *)(void *)(fds + 4u) = (u32)wfd;
     return 0;
-}
-
-/* 线性内存中的 C 字符串长度；找不到结尾返回 -1（=> EFAULT）。 */
-static i32 cstr_len(u32 ptr, u32 limit) {
-    u8 *p = (u8 *)(void *)ptr;
-    u32 n = 0;
-    while (n < limit) {
-        if (p[n] == 0u) {
-            return (i32)n;
-        }
-        n = n + 1u;
-    }
-    return -1;
 }
 
 /* ---- termios / winsize ------------------------------------------------ */
@@ -745,9 +1025,20 @@ static void fill_fifo_stat(u32 ptr) {
     *(u32 *)(void *)(ptr + 24u) = 0x1000u | 0x180u;  /* S_IFIFO | 0600 */
 }
 
-/* nr/a0..a5 都是 i64（Linux long 的宽度）；指针参数在线性内存里。 */
-i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
+/* nr/a0..a5 都是 i64（Linux long 的宽度）；指针参数在线性内存里。
+ *
+ * 这是唯一的实现：wasm_syscall()（guest 入口）和 wasm_kernel_syscall()（内核
+ * 自测入口）都走它，只有指针校验规则不同（g_kernel_dispatch）。 */
+static i64 wasm_syscall_impl(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
+                             i64 a5) {
+    u32 slot_err = g_proc_slot_err;
     (void)a5;
+    if (slot_err != 0u) {
+        /* 上一次 wasm_proc_select/wasm_proc_alloc 失败：这一条 syscall 报错，
+         * 绝不落到旧槽位的 fd/signal 行上。闩只用一次。 */
+        g_proc_slot_err = 0u;
+        return (i64)(-(i64)slot_err);
+    }
     fd_table_init();
     if (nr == (i64)WASM_LX_SYS_write) {
         i32 fd = (i32)a0;
@@ -756,7 +1047,7 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         if (obj == 0u) {
             return (i64)(-WASM_EBADF);
         }
-        if (range_ok((u32)a1, len) == 0) {
+        if (wasm_guest_ptr(a1, len) == 0) {
             return (i64)(-WASM_EFAULT);
         }
         return (i64)obj_write(obj, (u32)a1, len, (i32)a3);
@@ -768,7 +1059,7 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         if (obj == 0u) {
             return (i64)(-WASM_EBADF);
         }
-        if (range_ok((u32)a1, len) == 0) {
+        if (wasm_guest_ptr(a1, len) == 0) {
             return (i64)(-WASM_EFAULT);
         }
         return (i64)obj_read(obj, (u32)a1, len);
@@ -784,10 +1075,7 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         if (g_obj_kind[obj] != OBJ_FILE) {
             return (i64)(-WASM_ESPIPE);
         }
-        if (len != 0u && (u32)a1 == 0u) {
-            return (i64)(-WASM_EFAULT);
-        }
-        if (range_ok((u32)a1, len) == 0) {
+        if (wasm_guest_ptr(a1, len) == 0) {
             return (i64)(-WASM_EFAULT);
         }
         if (a3 < 0ll) {
@@ -797,10 +1085,10 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     }
     /* pipe(22)/pipe2(293)：内核内存管道，见 wasm_pipe2()。 */
     if (nr == (i64)WASM_LX_SYS_pipe) {
-        return (i64)wasm_pipe2((u32)a0, 0u);
+        return (i64)wasm_pipe2(a0, 0u);
     }
     if (nr == (i64)WASM_LX_SYS_pipe2) {
-        return (i64)wasm_pipe2((u32)a0, (u32)a1);
+        return (i64)wasm_pipe2(a0, (u32)a1);
     }
     /* dup/dup2/dup3：复制**描述符**，对象引用计数 +1。 */
     if (nr == (i64)WASM_LX_SYS_dup) {
@@ -842,7 +1130,7 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     if (nr == (i64)WASM_LX_SYS_ioctl) {
         i32 fd = (i32)a0;
         u32 req = (u32)a1;
-        u32 arg = (u32)a2;
+        u32 arg = 0u;      /* 校验通过后才 (u32)a2 */
         u32 kind = obj_kind(fd);
         if (kind == OBJ_FREE) {
             return (i64)(-WASM_EBADF);
@@ -851,9 +1139,10 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
             if (kind != OBJ_TTY && kind != OBJ_STDIN) {
                 return (i64)(-WASM_ENOTTY);
             }
-            if (arg == 0u || range_ok(arg, WASM_TERMIOS_SIZE) == 0) {
+            if (wasm_guest_ptr(a2, WASM_TERMIOS_SIZE) == 0) {
                 return (i64)(-WASM_EFAULT);
             }
+            arg = (u32)a2;
             if (req == WASM_TCGETS) {
                 u8 *dst = (u8 *)(void *)arg;
                 u32 i = 0;
@@ -877,15 +1166,15 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
             return 0;
         }
         if (req == WASM_TIOCGWINSZ) {
-            if (arg == 0u || range_ok(arg, (u32)sizeof(WasmWinSize)) == 0) {
+            if (wasm_guest_ptr(a2, (u32)sizeof(WasmWinSize)) == 0) {
                 return (i64)(-WASM_EFAULT);
             }
-            winsize_fill(arg, (u16)WASM_WINSIZE_DEF_ROWS,
+            winsize_fill((u32)a2, (u16)WASM_WINSIZE_DEF_ROWS,
                          (u16)WASM_WINSIZE_DEF_COLS);
             return 0;
         }
         if (req == WASM_TIOCSWINSZ) {
-            if (arg == 0u || range_ok(arg, (u32)sizeof(WasmWinSize)) == 0) {
+            if (wasm_guest_ptr(a2, (u32)sizeof(WasmWinSize)) == 0) {
                 return (i64)(-WASM_EFAULT);
             }
             return 0;
@@ -926,13 +1215,15 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         if (dirfd != WASM_AT_FDCWD && obj_kind(dirfd) != OBJ_FILE) {
             return (i64)(-WASM_EBADF);
         }
-        n = cstr_len((u32)a1, 4096u);
+        n = wasm_guest_cstr(a1, 4096u);
         if (n < 0) {
             return (i64)(-WASM_EFAULT);
         }
         fd = c6_wasm_fs_open(dirfd, (u32)a1, (u32)n, (i32)a2, (u32)a3);
         if (fd >= 0) {
-            fd_mark(fd, OBJ_FILE);
+            if (fd_mark(fd, OBJ_FILE) < 0) {
+                return (i64)(-WASM_EMFILE);
+            }
         }
         return (i64)fd;
     }
@@ -946,23 +1237,26 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     if (nr == (i64)WASM_LX_SYS_socket) {
         i32 fd = c6_wasm_socket_open((i32)a0, (i32)a1, (i32)a2);
         if (fd >= 0) {
-            fd_mark(fd, OBJ_SOCKET);
+            if (fd_mark(fd, OBJ_SOCKET) < 0) {
+                return (i64)(-WASM_EMFILE);
+            }
         }
         return (i64)fd;
     }
     if (nr == (i64)WASM_LX_SYS_connect) {
         i32 fd = (i32)a0;
+        u32 addrlen = (u32)a2;
         u32 obj = fd_obj(fd);
         if (obj == 0u || g_obj_kind[obj] != OBJ_SOCKET) {
             return (i64)(-WASM_EBADF);
         }
-        if ((u32)a2 < (u32)sizeof(WasmSockAddr)) {
+        if (addrlen < (u32)sizeof(WasmSockAddr)) {
             return (i64)(-WASM_EINVAL);
         }
-        if (range_ok((u32)a1, (u32)a2) == 0) {
+        if (wasm_guest_ptr(a1, addrlen) == 0) {
             return (i64)(-WASM_EFAULT);
         }
-        return (i64)c6_wasm_socket_connect(g_obj_hostfd[obj], (u32)a1, (u32)a2);
+        return (i64)c6_wasm_socket_connect(g_obj_hostfd[obj], (u32)a1, addrlen);
     }
     if (nr == (i64)WASM_LX_SYS_send || nr == (i64)WASM_LX_SYS_recv) {
         i32 fd = (i32)a0;
@@ -971,7 +1265,7 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         if (obj == 0u || g_obj_kind[obj] != OBJ_SOCKET) {
             return (i64)(-WASM_EBADF);
         }
-        if (range_ok((u32)a1, len) == 0) {
+        if (wasm_guest_ptr(a1, len) == 0) {
             return (i64)(-WASM_EFAULT);
         }
         if (nr == (i64)WASM_LX_SYS_send) {
@@ -983,21 +1277,27 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     if (nr == (i64)WASM_LX_SYS_sendto) {
         i32 fd = (i32)a0;
         u32 len = (u32)a2;
+        u32 addrlen = (u32)a5;
         u32 obj = fd_obj(fd);
         if (obj == 0u || g_obj_kind[obj] != OBJ_SOCKET) {
             return (i64)(-WASM_EBADF);
         }
-        if (range_ok((u32)a1, len) == 0) {
+        if (wasm_guest_ptr(a1, len) == 0) {
             return (i64)(-WASM_EFAULT);
         }
-        if ((u32)a5 != 0u) {
-            if ((u32)a5 < (u32)sizeof(WasmSockAddr) ||
-                range_ok((u32)a4, (u32)a5) == 0) {
+        /* addrlen == 0 时允许 addr == NULL（Linux 语义），否则两个都要校验。
+         * 长度非法是 EINVAL（Linux move_addr_to_kernel 先看长度），指针
+         * 非法才是 EFAULT：两者不能合并成同一个返回值。 */
+        if (addrlen != 0u) {
+            if (addrlen < (u32)sizeof(WasmSockAddr)) {
+                return (i64)(-WASM_EINVAL);
+            }
+            if (wasm_guest_ptr(a4, addrlen) == 0) {
                 return (i64)(-WASM_EFAULT);
             }
         }
         return (i64)c6_wasm_socket_sendto(g_obj_hostfd[obj], (u32)a1, len,
-                                          (i32)a3, (u32)a4, (u32)a5);
+                                          (i32)a3, (u32)a4, addrlen);
     }
     if (nr == (i64)WASM_LX_SYS_recvfrom) {
         i32 fd = (i32)a0;
@@ -1007,16 +1307,20 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         if (obj == 0u || g_obj_kind[obj] != OBJ_SOCKET) {
             return (i64)(-WASM_EBADF);
         }
-        if (range_ok((u32)a1, len) == 0) {
+        if (wasm_guest_ptr(a1, len) == 0) {
             return (i64)(-WASM_EFAULT);
         }
-        if ((u32)a5 != 0u) {
-            if (range_ok((u32)a5, (u32)sizeof(u32)) == 0) {
+        /* addr/addrlenp 都可为 NULL（不关心对端地址）；只给一个时必须两个都
+         * 给，且都必须在窗口里。NULL 判定用 i64 原值：高 32 位全是 1 的伪
+         * NULL 不是 NULL，必须走校验。 */
+        if (a5 != 0ll) {
+            if (wasm_guest_ptr(a5, (u32)sizeof(u32)) == 0 ||
+                wasm_guest_ptr(a4, (u32)sizeof(WasmSockAddr)) == 0) {
                 return (i64)(-WASM_EFAULT);
             }
             addrlen = *(u32 *)(void *)(u32)a5;
             if (addrlen < (u32)sizeof(WasmSockAddr) ||
-                range_ok((u32)a4, addrlen) == 0) {
+                wasm_guest_ptr(a4, addrlen) == 0) {
                 return (i64)(-WASM_EFAULT);
             }
         }
@@ -1024,16 +1328,18 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
                                             (i32)a3, (u32)a4, (u32)a5);
     }
     if (nr == (i64)WASM_LX_SYS_poll) {
-        WasmPollFd *fds = (WasmPollFd *)(void *)(u32)a0;
+        WasmPollFd *fds = 0;
         u32 nfds = (u32)a1;
         u32 i = 0;
         u32 ready = 0;
         if (nfds > (WASM_MEM_LIMIT / (u32)sizeof(WasmPollFd))) {
             return (i64)(-WASM_EINVAL);
         }
-        if (range_ok((u32)a0, nfds * (u32)sizeof(WasmPollFd)) == 0) {
+        /* nfds 上限已经保证 nfds*8 <= 2 MiB，不会 wrap。 */
+        if (wasm_guest_ptr(a0, nfds * (u32)sizeof(WasmPollFd)) == 0) {
             return (i64)(-WASM_EFAULT);
         }
+        fds = (WasmPollFd *)(void *)(u32)a0;
         (void)a2;
         while (i < nfds) {
             u32 mask = 0u;
@@ -1091,10 +1397,13 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         if (obj == 0u || g_obj_kind[obj] != OBJ_SOCKET) {
             return (i64)(-WASM_EBADF);
         }
-        if (valp != 0u && range_ok(valp, (u32)sizeof(i32)) == 0) {
+        /* optval 和 optlen 都是必填：Linux 的 getsockopt 先 get_user(len,
+         * optlen) 再 copy_to_user(optval)，两个 NULL 都是 -EFAULT。NULL 判定
+         * 用 i64 原值，伪 NULL 的高 32 位不会被当成 NULL 放过。 */
+        if (wasm_guest_ptr(a3, (u32)sizeof(i32)) == 0) {
             return (i64)(-WASM_EFAULT);
         }
-        if (lenp != 0u && range_ok(lenp, (u32)sizeof(u32)) == 0) {
+        if (wasm_guest_ptr(a4, (u32)sizeof(u32)) == 0) {
             return (i64)(-WASM_EFAULT);
         }
         return (i64)c6_wasm_getsockopt(g_obj_hostfd[obj], (i32)a1, (i32)a2,
@@ -1106,7 +1415,7 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         if (obj == 0u) {
             return (i64)(-WASM_EBADF);
         }
-        if (range_ok((u32)a1, (u32)sizeof(WasmStat)) == 0) {
+        if (wasm_guest_ptr(a1, (u32)sizeof(WasmStat)) == 0) {
             return (i64)(-WASM_EFAULT);
         }
         kind = g_obj_kind[obj];
@@ -1128,17 +1437,18 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         return c6_wasm_fs_lseek(g_obj_hostfd[obj], a1, (i32)a2);
     }
     if (nr == (i64)WASM_LX_SYS_getcwd) {
-        if (range_ok((u32)a0, (u32)a1) == 0) {
+        if (wasm_guest_ptr(a0, (u32)a1) == 0) {
             return (i64)(-WASM_EFAULT);
         }
         return (i64)c6_wasm_fs_getcwd((u32)a0, (u32)a1);
     }
     if (nr == (i64)WASM_LX_SYS_clock_gettime) {
-        WasmTimespec *ts = (WasmTimespec *)(void *)(u32)a1;
+        WasmTimespec *ts = 0;
         i64 ns = 0;
-        if (range_ok((u32)a1, (u32)sizeof(WasmTimespec)) == 0) {
+        if (wasm_guest_ptr(a1, (u32)sizeof(WasmTimespec)) == 0) {
             return (i64)(-WASM_EFAULT);
         }
+        ts = (WasmTimespec *)(void *)(u32)a1;
         if ((i32)a0 == WASM_CLOCK_REALTIME) {
             ns = c6_wasm_now();
         } else if ((i32)a0 == WASM_CLOCK_MONOTONIC) {
@@ -1151,35 +1461,34 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         return 0;
     }
     if (nr == (i64)WASM_LX_SYS_gettimeofday) {
-        WasmTimeval *tv = (WasmTimeval *)(void *)(u32)a0;
+        WasmTimeval *tv = 0;
         i64 ns = 0;
-        if ((u32)a0 == 0u) {
-            return (i64)(-WASM_EFAULT);
-        }
-        if (range_ok((u32)a0, (u32)sizeof(WasmTimeval)) == 0) {
+        if (wasm_guest_ptr(a0, (u32)sizeof(WasmTimeval)) == 0) {
             return (i64)(-WASM_EFAULT);
         }
         /* 第二参 struct timezone 可为 null；若非 null，线性内存里清零。 */
-        if ((u32)a1 != 0u) {
-            if (range_ok((u32)a1, 2u * (u32)sizeof(i32)) == 0) {
+        if (a1 != 0ll) {
+            if (wasm_guest_ptr(a1, 2u * (u32)sizeof(i32)) == 0) {
                 return (i64)(-WASM_EFAULT);
             }
             *(i32 *)(void *)(u32)a1 = 0;
             *(i32 *)(void *)((u32)a1 + (u32)sizeof(i32)) = 0;
         }
+        tv = (WasmTimeval *)(void *)(u32)a0;
         ns = c6_wasm_now();
         tv->tv_sec = ns / WASM_NS_PER_SEC;
         tv->tv_usec = (ns % WASM_NS_PER_SEC) / 1000ll;
         return 0;
     }
     if (nr == (i64)WASM_LX_SYS_nanosleep) {
-        WasmTimespec *req = (WasmTimespec *)(void *)(u32)a0;
+        WasmTimespec *req = 0;
         u64 ns = 0;
         u64 ticks = 0;
         u64 rem = 0;
-        if (range_ok((u32)a0, (u32)sizeof(WasmTimespec)) == 0) {
+        if (wasm_guest_ptr(a0, (u32)sizeof(WasmTimespec)) == 0) {
             return (i64)(-WASM_EFAULT);
         }
+        req = (WasmTimespec *)(void *)(u32)a0;
         if (req->tv_sec < 0 || req->tv_nsec < 0 ||
             req->tv_nsec >= (i64)WASM_NS_PER_SEC) {
             return (i64)(-WASM_EINVAL);
@@ -1196,11 +1505,12 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         if (ticks > 0xFFFFFFFFull) {
             return (i64)(-WASM_EINVAL);
         }
-        if ((u32)a1 != 0u) {
-            WasmTimespec *out = (WasmTimespec *)(void *)(u32)a1;
-            if (range_ok((u32)a1, (u32)sizeof(WasmTimespec)) == 0) {
+        if (a1 != 0ll) {
+            WasmTimespec *out = 0;
+            if (wasm_guest_ptr(a1, (u32)sizeof(WasmTimespec)) == 0) {
                 return (i64)(-WASM_EFAULT);
             }
+            out = (WasmTimespec *)(void *)(u32)a1;
             out->tv_sec = 0;
             out->tv_nsec = 0;
         }
@@ -1230,6 +1540,32 @@ i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
         return (i64)(self == 0u ? 1u : self);
     }
     return (i64)(-WASM_ENOSYS);
+}
+
+/* guest 入口：规范入口（linux_syscall 的转发分支）和 legacy 宿主
+ * （lx_syscall_wasm -> uya-agent）都走这里。所有指针参数按 guest 窗口
+ * [WASM_GUEST_BASE, WASM_MEM_LIMIT) 校验，坏指针 -EFAULT，绝不 trap。 */
+i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
+    u32 saved = g_kernel_dispatch;
+    i64 r = 0;
+    g_kernel_dispatch = 0u;
+    r = wasm_syscall_impl(nr, a0, a1, a2, a3, a4, a5);
+    g_kernel_dispatch = saved;
+    return r;
+}
+
+/* 内核内部入口（tests/wasm/wasm_core_main.c6 的内核自测）：参数里的指针是
+ * 内核自己编译进来的地址（data/BSS/栈），不是 guest 输入，所以不做窗口
+ * 限制——只做线性内存 wrap 校验。这个符号**不在** wasm 导出表里，宿主
+ * 只能看到 wasm_syscall / lx_syscall_wasm / linux_syscall。 */
+i64 wasm_kernel_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
+                        i64 a5) {
+    u32 saved = g_kernel_dispatch;
+    i64 r = 0;
+    g_kernel_dispatch = 1u;
+    r = wasm_syscall_impl(nr, a0, a1, a2, a3, a4, a5);
+    g_kernel_dispatch = saved;
+    return r;
 }
 
 /* 宿主 shim 的统一入口：uya-agent.wasm 只导入 env.uya_wasm_syscall，

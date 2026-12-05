@@ -659,7 +659,14 @@ async function main() {
 	expectInt('wasm_proc_set_ids(3, pid 103, pgrp 300)', setIds(3, 103, 300, 0), 0);
 	expectInt('duplicate pid across slots rejected', setIds(3, 102, 300, 0), -E.EINVAL);
 	expectInt('negative pid rejected', setIds(3, -5, 300, 0), -E.EINVAL);
-	expectInt('slot >= WASM_PROC_MAX rejected', setIds(32, 200, 200, 0), -E.EINVAL);
+	/* The per-process tables are dynamic now (no WASM_PROC_MAX=32): slot 32
+	 * must be accepted and grown on demand.  A slot number beyond the address
+	 * space arithmetic limit is still rejected.  The probe row is unregistered
+	 * again so the pgrp totals below stay about slots 0-3. */
+	expectInt('slot 32 accepted (dynamic tables)', setIds(32, 3200, 3200, 0), 0);
+	expectInt('slot 32 unregistered for the checks below', setIds(32, 0, 0, 0), 0);
+	expectInt('slot >= WASM_PROC_SLOT_MAX rejected',
+		setIds(262144, 200, 200, 0), -E.EINVAL);
 
 	/* ---- 10a. self kill by pid, cross-slot kill/tkill/tgkill ---------- */
 	selectSlot(0);
@@ -777,11 +784,33 @@ async function main() {
 		eng('wasm_proc_sig_action', 0, SIGUSR1, 0xfffffff0),
 		-E.EFAULT
 	);
-	expectInt('wasm_proc_sig_send(slot=32)', eng('wasm_proc_sig_send', 32, SIGUSR1), -E.EINVAL);
+	/* The slot tables are dynamic (no WASM_PROC_MAX=32): slot 32 and slot 99
+	 * are legal and grow the table; only a slot number past
+	 * WASM_PROC_SLOT_MAX is out of range. */
+	expectInt('wasm_proc_sig_send(slot=32) is legal now',
+		eng('wasm_proc_sig_send', 32, SIGUSR1), 0);
+	expectInt('wasm_proc_sig_send(slot=99) is legal now',
+		eng('wasm_proc_sig_send', 99, SIGUSR1), 0);
+	expectInt('wasm_proc_sig_send(slot=262144) out of range',
+		eng('wasm_proc_sig_send', 262144, SIGUSR1), -E.EINVAL);
 	expectInt('wasm_proc_sig_send(sig=65)', eng('wasm_proc_sig_send', 0, 65), -E.EINVAL);
-	expectInt('wasm_proc_sig_take(slot=99)', eng('wasm_proc_sig_take', 99), -E.EINVAL);
-	expectInt('wasm_proc_sig_blocked(slot=32)', eng('wasm_proc_sig_blocked', 32), -E.EINVAL);
-	expectInt('wasm_proc_sig_pending(slot=32)', eng('wasm_proc_sig_pending', 32), -E.EINVAL);
+	expectInt('wasm_proc_sig_take(slot=99) is legal now',
+		eng('wasm_proc_sig_take', 99), SIGUSR1);
+	expectInt('wasm_proc_sig_take(slot=262144) out of range',
+		eng('wasm_proc_sig_take', 262144), -E.EINVAL);
+	expectInt('wasm_proc_sig_blocked(slot=32)', eng('wasm_proc_sig_blocked', 32), 0);
+	expectInt('wasm_proc_sig_blocked(slot=262144) out of range',
+		eng('wasm_proc_sig_blocked', 262144), -E.EINVAL);
+	/* The SIGUSR1 queued on slot 32 above is real: take it, then the row is
+	 * empty again (and slot 0's own pending bits are untouched by it). */
+	expectInt('wasm_proc_sig_pending(slot=32) carries the queued SIGUSR1',
+		eng('wasm_proc_sig_pending', 32), 1 << (SIGUSR1 - 1));
+	expectInt('wasm_proc_sig_take(slot=32) returns it',
+		eng('wasm_proc_sig_take', 32), SIGUSR1);
+	expectInt('wasm_proc_sig_pending(slot=32) is empty again',
+		eng('wasm_proc_sig_pending', 32), 0);
+	expectInt('wasm_proc_sig_pending(slot=262144) out of range',
+		eng('wasm_proc_sig_pending', 262144), -E.EINVAL);
 
 	/* ---- 10h. documented default actions ------------------------------ */
 	for (const [sig, want] of [

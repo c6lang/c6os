@@ -13,10 +13,19 @@ workaround and the X4e fork-only POC.
   `busybox-sh-uya.wasm` image with a new argv, and `wait4(61)` returns the
   child status. `ls /` is no longer `APPLET_NOFORK`: it is a real
   fork + execve + wait4 child.
-- c6os has 32 process slots, each with its own fd descriptor row (shared fd
-  objects with reference counts) and its own signal disposition/mask/pending
-  row. `test-proc-tables.mjs` observes parent fdCount=3 / child fdCount=3 and
-  parent signal mask `0x200` / child `0x0`.
+- The c6os per-process tables are **dynamic**, not a fixed 32 slots: each
+  process has an fd descriptor row (shared fd objects with reference counts), a
+  signal disposition/mask/pending row, and a pid->slot index, all grown on
+  first use (2x doubling from `WASM_ARENA_BASE`, the end of the initial 2 MiB
+  linear memory, extended with `memory.grow`), so the live process count is
+  bounded by wasm linear memory instead of by a table size. The adapter also
+  **recycles** kernel slots (sorted free list, slot 0 reserved for the pid-1
+  shell): a session that forks 1000 processes still uses slots 0..2.
+  `test-proc-tables.mjs` observes parent fdCount=3 / child fdCount=3 and parent
+  signal mask `0x200` / child `0x0`;
+  `web/x64-alpine/tests/check-proc-slot-node.mjs` pins the recycled slot
+  numbers, the >32-slot concurrency path and the per-slot kernel footprint
+  (200 sequential fork+exec, 64 co-resident children, 1000-iteration loop).
 - The x64lang host bridge exports `__x64_host_fork`, `__x64_host_wait4` and
   `__x64_host_execve`. The adapter keeps one `WebAssembly.Instance` per
   process and snapshots the parent's linear memory on fork.
@@ -38,13 +47,14 @@ workaround and the X4e fork-only POC.
 | `web/x64-alpine/tests/smoke-shell-agent-node.mjs` | real `ls /`, real `uya-agent` TUI, Ctrl-C back to shell, `agentEncoding=gzip`, transfer `9,509,176 B`, `PASS` |
 | `web/x64-alpine/tests/check-shell-agent.mjs` | Chromium: `[x4d] fork parent=1 child=2`, `[x4d] execve pid=2 argv=["ls","/"]`, `[x4d] wait4 ... status=0`, TUI, shell continues, `PASS` |
 | `web/x64-alpine/tests/smoke-pipe2-node.mjs` | real builtin `echo hi \| cat` -> `hi`, no guest trap and no `EAGAIN`, shell prompt continues, `PASS` |
+| `web/x64-alpine/tests/check-proc-slot-node.mjs` | 200 x `sh -c true` all rc 0 with the slot high-water mark flat at 2 (199 slot reuses); 64 co-resident children -> slots 0..65 with `fdCap`/`sigCap` 128 (the old build rejected slot 32); 1000-iteration fork+exec loop still slots 0..1; kernel tables at 1024 slots = 6,271 KiB arena / 8,320 KiB linear memory; `PASS` |
 
 Artifacts:
 
 | file | bytes | sha256 |
 |---|---:|---|
 | `web/x64-alpine/build/busybox-sh-uya.wasm` | 1,822,611 | `8dba04f6d59237ac1547260666736c0a0cc355d82511d6fd451ce30a89fcc253` |
-| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 515,479 | `77d27fc9e785737d5ae1ba9c099ee8adfdc9a4884451424cda50407f1d23cc93` |
+| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 540,161 | `f89e9a747562b760b20c3a49989e3d35bd48c3e23a094be2e40c6bc5ff14f998` |
 | `web/x64-alpine/build/uya-agent-tui.wasm` | 44,805,228 | `e6af2920f11c28c6c0cd9cf057617f6227ed55e22aa0a1d23772d8d373332be5` |
 
 ## Honest boundaries

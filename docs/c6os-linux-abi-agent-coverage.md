@@ -86,9 +86,11 @@ I/O core served by the same canonical bridge: `read`, `write`, `close`,
 - `pipe(22)`/`pipe2(293)` use 16 in-kernel 4 KiB nonblocking pipes with real
   EOF/EPIPE/EAGAIN behavior, FIFO `fstat` and in-kernel `poll`; no host
   imports are involved.
-- 32 c6os process slots, per-process fd descriptor rows with shared
-  object/refcount semantics, and per-process signal disposition/mask/pending
-  rows. This is a software process boundary, not a hardware MMU.
+- Dynamic per-process c6os tables (grown on first use with `memory.grow`; no
+  fixed 32-slot ceiling): fd descriptor rows with shared object/refcount
+  semantics, and per-process signal disposition/mask/pending rows. The host
+  recycles kernel slots instead of burning one slot number per process ever
+  forked. This is a software process boundary, not a hardware MMU.
 - Details and evidence: `docs/c6os-x4d-real-process.md`.
 
 ## Explicitly not implemented (kept `-ENOSYS`)

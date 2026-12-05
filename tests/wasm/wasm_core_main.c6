@@ -3,11 +3,18 @@
 #include "wasm_sched.h"
 
 /* P2 最小测试任务：写一行到宿主 -> 读时钟 -> tick/nanosleep -> 读宿主输入
- * -> brk -> 错误路径 -> exit(0)。所有系统调用走 abi/wasm-linux 的
- * wasm_syscall()，不碰 LxRegs / x86-64 地址。 */
+ * -> brk -> 错误路径 -> exit(0)。不碰 LxRegs / x86-64 地址。
+ *
+ * 入口选择：本文件是**内核自测**，缓冲区是自己的 .rodata/.bss/栈（低地址），
+ * 所以走 wasm_kernel_syscall()（可信指针，只做线性内存 wrap 校验）。
+ * guest 入口 wasm_syscall() 只认 [WASM_GUEST_BASE, WASM_MEM_LIMIT) 的指针，
+ * 下面 ptrguard 那段就是证明：拿同样的 .rodata 指针走 guest 入口，必须是
+ * -EFAULT 而不是被当成 guest 缓冲区。 */
 
 extern void c6_wasm_exit(i32 code);
 extern i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5);
+extern i64 wasm_kernel_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
+                               i64 a5);
 
 static const char s_hello[] = "c6os wasm core: hello\n";
 static const char s_ticks[] = "c6os wasm core: ticks=";
@@ -20,10 +27,12 @@ static const char s_brk_ok[] = "c6os wasm core: brk=ok\n";
 static const char s_brk_bad[] = "c6os wasm core: brk=bad\n";
 static const char s_badfd_ok[] = "c6os wasm core: badfd=ok\n";
 static const char s_badfd_bad[] = "c6os wasm core: badfd=bad\n";
+static const char s_guard_ok[] = "c6os wasm core: ptrguard=ok\n";
+static const char s_guard_bad[] = "c6os wasm core: ptrguard=bad\n";
 static const char s_nl[] = "\n";
 
 static void emit(const char *s, u32 n) {
-    (void)wasm_syscall((i64)WASM_LX_SYS_write, (i64)1,
+    (void)wasm_kernel_syscall((i64)WASM_LX_SYS_write, (i64)1,
                        (i64)(u32)(void *)s, (i64)n, 0, 0, 0);
 }
 
@@ -68,7 +77,7 @@ static void wasm_core_task(void *arg) {
     emit_dec(ticks0);
     emit(&s_nl[0], 1u);
 
-    r = wasm_syscall((i64)WASM_LX_SYS_clock_gettime,
+    r = wasm_kernel_syscall((i64)WASM_LX_SYS_clock_gettime,
                      (i64)WASM_CLOCK_REALTIME, (i64)(u32)(void *)&ts,
                      0, 0, 0, 0);
     if (r == 0 && ts.tv_sec > 0 && ts.tv_nsec >= 0 &&
@@ -80,7 +89,7 @@ static void wasm_core_task(void *arg) {
 
     req.tv_sec = 0;
     req.tv_nsec = 20000000ll;        /* 2 tick @ C6OS_TICK_HZ=100 */
-    r = wasm_syscall((i64)WASM_LX_SYS_nanosleep, (i64)(u32)(void *)&req,
+    r = wasm_kernel_syscall((i64)WASM_LX_SYS_nanosleep, (i64)(u32)(void *)&req,
                      0, 0, 0, 0, 0);
     if (r == 0) {
         emit(&s_sleep[0], (u32)sizeof(s_sleep) - 1u);
@@ -90,7 +99,7 @@ static void wasm_core_task(void *arg) {
     emit_dec(ticks1);
     emit(&s_nl[0], 1u);
 
-    r = wasm_syscall((i64)WASM_LX_SYS_read, (i64)0,
+    r = wasm_kernel_syscall((i64)WASM_LX_SYS_read, (i64)0,
                      (i64)(u32)(void *)&buf[0], (i64)sizeof(buf),
                      0, 0, 0);
     if (r > 0) {
@@ -101,16 +110,16 @@ static void wasm_core_task(void *arg) {
         }
     }
 
-    b0 = wasm_syscall((i64)WASM_LX_SYS_brk, 0, 0, 0, 0, 0, 0);
-    b1 = wasm_syscall((i64)WASM_LX_SYS_brk, b0 + 64, 0, 0, 0, 0, 0);
-    r = wasm_syscall((i64)WASM_LX_SYS_brk, (i64)0x300000, 0, 0, 0, 0, 0);
+    b0 = wasm_kernel_syscall((i64)WASM_LX_SYS_brk, 0, 0, 0, 0, 0, 0);
+    b1 = wasm_kernel_syscall((i64)WASM_LX_SYS_brk, b0 + 64, 0, 0, 0, 0, 0);
+    r = wasm_kernel_syscall((i64)WASM_LX_SYS_brk, (i64)0x300000, 0, 0, 0, 0, 0);
     if (b1 == b0 + 64 && r == (i64)(-WASM_ENOMEM)) {
         emit(&s_brk_ok[0], (u32)sizeof(s_brk_ok) - 1u);
     } else {
         emit(&s_brk_bad[0], (u32)sizeof(s_brk_bad) - 1u);
     }
 
-    r = wasm_syscall((i64)WASM_LX_SYS_write, (i64)99,
+    r = wasm_kernel_syscall((i64)WASM_LX_SYS_write, (i64)99,
                      (i64)(u32)(void *)&s_hello[0], 1u, 0, 0, 0);
     if (r == (i64)(-WASM_EBADF)) {
         emit(&s_badfd_ok[0], (u32)sizeof(s_badfd_ok) - 1u);
@@ -118,7 +127,16 @@ static void wasm_core_task(void *arg) {
         emit(&s_badfd_bad[0], (u32)sizeof(s_badfd_bad) - 1u);
     }
 
-    (void)wasm_syscall((i64)WASM_LX_SYS_exit, 0, 0, 0, 0, 0, 0);
+    /* P0 guest 指针窗口：同一份 .rodata 指针走 guest 入口必须 -EFAULT。 */
+    r = wasm_syscall((i64)WASM_LX_SYS_write, (i64)1,
+                     (i64)(u32)(void *)&s_hello[0], 1, 0, 0, 0);
+    if (r == (i64)(-WASM_EFAULT)) {
+        emit(&s_guard_ok[0], (u32)sizeof(s_guard_ok) - 1u);
+    } else {
+        emit(&s_guard_bad[0], (u32)sizeof(s_guard_bad) - 1u);
+    }
+
+    (void)wasm_kernel_syscall((i64)WASM_LX_SYS_exit, 0, 0, 0, 0, 0, 0);
     return;
 }
 

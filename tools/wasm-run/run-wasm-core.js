@@ -176,6 +176,8 @@ function fail(msg) {
     ['echo', /c6os wasm core: echo=from-host\n/],
     ['brk', /c6os wasm core: brk=ok\n/],
     ['badfd', /c6os wasm core: badfd=ok\n/],
+    /* P0: the guest entry must reject a kernel .rodata pointer with -EFAULT. */
+    ['ptrguard', /c6os wasm core: ptrguard=ok\n/],
   ];
   for (const [name, re] of checks) {
     if (!re.test(text)) fail('missing ' + name + ' in host writes: ' + JSON.stringify(text));

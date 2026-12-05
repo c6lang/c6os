@@ -4677,20 +4677,40 @@ WASM_CLANGFLAGS := --target=wasm32-unknown-unknown -nostdlib -Wl,--no-entry \
                 -Wl,--export=wasm_proc_sig_pending \
                 -Wl,--export=wasm_proc_sig_default \
                 -Wl,--export=wasm_proc_set_ids \
-                -Wl,--export=wasm_proc_set_fore
+                -Wl,--export=wasm_proc_set_fore \
+                -Wl,--export=wasm_proc_sig_reset \
+                -Wl,--export=wasm_proc_fd_cap \
+                -Wl,--export=wasm_proc_sig_cap \
+                -Wl,--export=wasm_arena_base \
+                -Wl,--export=wasm_arena_used \
+                -Wl,--export=wasm_arena_bytes \
+                -Wl,--export=wasm_arena_pages
 WASM_SRCS := kernel/tick.c6 \
              port/wasm/port_wasm.c6 port/wasm/c6os_wasm.c6 \
              abi/wasm-linux/wasm_syscall.c6 \
              abi/wasm-linux/wasm_linux_abi.c6 \
              tests/wasm/wasm_core_main.c6
-WASM_LLS  := $(patsubst %.c6,$(WASM_BUILD)/%.ll,$(WASM_SRCS))
+# 手写 IR：memory.size/memory.grow 原语（c6 没有对应 __builtin，见文件头）。
+# 它是内核按需扩线性内存的唯一来源，链接期提供符号，不新增宿主导入。
+WASM_MEM_LL  := abi/wasm-linux/wasm_mem.ll
+# c6 emits no dependency file: list the shared headers explicitly so editing
+# wasm_abi.h rebuilds every .ll.  Without this an incremental link silently
+# mixes .ll files generated from different headers/flags.
+WASM_HDRS := abi/wasm-linux/wasm_abi.h $(wildcard include/*.h) \
+             $(wildcard port/wasm/*.h)
+WASM_LLS  := $(patsubst %.c6,$(WASM_BUILD)/%.ll,$(WASM_SRCS)) \
+             $(WASM_BUILD)/abi/wasm-linux/wasm_mem.ll
+
+$(WASM_BUILD)/abi/wasm-linux/wasm_mem.ll: $(WASM_MEM_LL)
+	@mkdir -p $(dir $@)
+	cp $< $@
 
 ifeq ($(WASM_GUEST),1)
 # Guest-mode IR rule: deliberately no `>$@.log 2>&1` redirect.  Under
 # linux-host.mjs a recipe that redirects a forked child's stdio silences all
 # later recipe output (including the guest validator's PASS line); leaving the
 # guest c6 diagnostics on make's stdout/stderr keeps the chain observable.
-$(WASM_BUILD)/%.ll: %.c6
+$(WASM_BUILD)/%.ll: %.c6 $(WASM_HDRS)
 	@mkdir -p $(dir $@)
 	$(WASM_C6) $(WASM_C6FLAGS) -o $@ $<
 
@@ -4704,7 +4724,7 @@ $(WASM_BUILD)/c6os.wasm: $(WASM_LLS)
 check-wasm-core: $(WASM_BUILD)/c6os.wasm
 	$(WASM_VALIDATE) $<
 else
-$(WASM_BUILD)/%.ll: %.c6
+$(WASM_BUILD)/%.ll: %.c6 $(WASM_HDRS)
 	@mkdir -p $(dir $@)
 	$(WASM_C6) $(WASM_C6FLAGS) -o $@ $< >$@.log 2>&1 || { cat $@.log; exit 1; }
 
@@ -4751,12 +4771,17 @@ check-wasm-core-guest:
 WASM_LOAD_BUILD := build/wasm-load
 WASM_LOAD_SRCS := $(filter-out tests/wasm/wasm_core_main.c6,$(WASM_SRCS)) \
                   tests/wasm/wasm_load_main.c6
-WASM_LOAD_LLS := $(patsubst %.c6,$(WASM_LOAD_BUILD)/%.ll,$(WASM_LOAD_SRCS))
+WASM_LOAD_LLS := $(patsubst %.c6,$(WASM_LOAD_BUILD)/%.ll,$(WASM_LOAD_SRCS)) \
+                 $(WASM_LOAD_BUILD)/abi/wasm-linux/wasm_mem.ll
 FAKE_AGENT_WASM := $(WASM_LOAD_BUILD)/fake_agent.wasm
 
-$(WASM_LOAD_BUILD)/%.ll: %.c6
+$(WASM_LOAD_BUILD)/%.ll: %.c6 $(WASM_HDRS)
 	@mkdir -p $(dir $@)
 	$(WASM_C6) $(WASM_C6FLAGS) -o $@ $< >$@.log 2>&1 || { cat $@.log; exit 1; }
+
+$(WASM_LOAD_BUILD)/abi/wasm-linux/wasm_mem.ll: $(WASM_MEM_LL)
+	@mkdir -p $(dir $@)
+	cp $< $@
 
 $(FAKE_AGENT_WASM): tests/wasm/fake_agent.c
 	@mkdir -p $(dir $@)
