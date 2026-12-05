@@ -27,7 +27,7 @@ import {
 	ttyColumns,
 	ttyRows,
 } from './tty-state.mjs';
-import { TTY_INDEX as I, attachTtyViews } from './tty-layout.mjs';
+import { TTY_INDEX as I, TTY_LAYOUT, attachTtyViews } from './tty-layout.mjs';
 import { createNetBridge } from './net-bridge.mjs';
 import { runWasm } from '../../wasm-linux/linux-host.mjs';
 
@@ -144,6 +144,20 @@ function publishStats(stats, force) {
 	if (!force && now - lastStatsAt < 120) return;
 	lastStatsAt = now;
 	post({ type: 'stats', ...stats, net: netStats(true), elapsedMs: now - startedAt });
+}
+
+/* Output wake (see OUT_NOTIFY in tty-layout.mjs): the page used to poll the
+ * OUT ring every 8 ms, which is a timer and stops in a hidden tab.  The tty
+ * layer calls the observer for every write/read, so this posts exactly one
+ * `tty-out` per page drain: 0 -> 1 here, the page clears it before it reads
+ * OUT_HEAD/OUT_TAIL.  A write that races the drain re-posts, so no wakeup is
+ * ever lost.  Deliberately unthrottled: one message is far cheaper than the
+ * ring scan the page would otherwise do on a timer. */
+function wakeOutput(ctrl) {
+	if (Atomics.load(ctrl, TTY_INDEX.OUT_NOTIFY) === 0) {
+		Atomics.store(ctrl, TTY_INDEX.OUT_NOTIFY, 1);
+		post({ type: 'tty-out' });
+	}
 }
 
 /* ---- image --------------------------------------------------------------- */
@@ -272,13 +286,21 @@ async function main() {
 	Atomics.store(ctrl, I.COLS, Math.max(20, Number(config.cols) || 80));
 	Atomics.store(ctrl, I.ROWS, Math.max(4, Number(config.rows) || 24));
 	Atomics.store(ctrl, I.GUEST_STATE, 0);
-	setTtyObserver((stats) => publishStats(stats, false));
+	setTtyObserver((stats) => {
+		wakeOutput(ctrl);
+		publishStats(stats, false);
+	});
 	post({
 		type: 'stage',
 		stage: 'tty-attached',
 		cols: ttyColumns(),
 		rows: ttyRows(),
 		sabBytes: config.sab.byteLength,
+		/* The page verifies these against its own import.  CTRL_BYTES grew
+		 * from 64 to 72 when OUT_NOTIFY/WORKER_BEAT were appended; a cached
+		 * half of the pair must fail loudly, not read the wrong words. */
+		ctrlInts: TTY_LAYOUT.ctrlInts,
+		ctrlBytes: TTY_LAYOUT.ctrlBytes,
 	});
 
 	/*

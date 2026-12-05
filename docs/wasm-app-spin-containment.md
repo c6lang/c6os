@@ -1,10 +1,13 @@
 # A spinning user app in the page: today's behaviour, and the containment options
 
-Status: measured, not a shipped feature. No production page code was changed for
-this document; every number below comes from
+Status: **shipped for `web/alpine`** (asset version 14; the liveness watchdog was
+ported from `web/x64-alpine`, which already had it). The "before" column below is
+the measurement this document was originally written from; the "after" column is
+the same command run against the shipped page. Every number comes from
 `node tools/wasm-browser/check-app-spin.mjs`, which builds a real spinning
 wasm32 app (and an apk for it), serves both page trees, and drives a real
-Chromium over CDP.
+Chromium over CDP. What remains genuinely unfixable (a call-free loop) is called
+out as such, in the page and here.
 
 ## 1. The question
 
@@ -16,7 +19,9 @@ run on that thread. Everything the page can still do is on the **main thread**.
 The two page variants in this repo both keep the guest in one Worker, so the
 expected answer is "the Worker wedges, the page stays alive, only killing the
 Worker recovers". That is what was measured. The interesting part is what each
-page does with it, and what each containment design would cost.
+page does with it: `web/x64-alpine` already turned the kill into a 4 s notice
+and a button; `web/alpine` now does the same (this document records the
+measurement before and after that change).
 
 ## 2. How it was measured
 
@@ -48,12 +53,12 @@ page does with it, and what each containment design would cost.
 * CPU is read from `/proc/<pid>/stat` (utime+stime) for the whole process tree
   of the Chromium this test launched, sampled over 8 s.
 
-Rerun (about 3 minutes, both variants, 25 stable checks):
+Rerun (about 3 minutes; the `web/alpine` half is 32 stable checks):
 
 ```sh
-node tools/wasm-browser/check-app-spin.mjs            # PASS: user-app spin containment (25 checks)
+node tools/wasm-browser/check-app-spin.mjs --variant alpine   # PASS: user-app spin containment (32 checks)
 node tools/wasm-browser/check-app-spin.mjs --variant x64 --no-build
-JSON_OUT=/tmp/spin.json node tools/wasm-browser/check-app-spin.mjs
+JSON_OUT=/tmp/spin.json node tools/wasm-browser/check-app-spin.mjs   # both variants
 ```
 
 It needs Chromium (`CHROMIUM=/usr/bin/chromium`) and
@@ -62,30 +67,40 @@ checkout/worktree); without the sysroot the alpine half **skips with a printed
 reason** and the x64 half still runs. The x64 half needs `web/dist`
 (`tools/wasm-browser/build-x64-alpine.mjs --root web/dist` stages it).
 
-## 3. Today (web/alpine — wasm32 userland)
+## 3. web/alpine — before and after shipping the watchdog
 
-| What | Measured |
-| --- | --- |
-| Boot to a usable shell prompt | **460 ms** (localhost) |
-| Normal guest command round trip (`echo SPINBASE`) | **108 ms** |
-| `apk add` of `spin` + `spinio` from `/repo/wasm` | **206 ms** (`(1/2) Installing spin (1.0-r0)` …) |
-| Spinning app starts (first write reaches the terminal) | **206 ms** after Enter |
-| Terminal echoes typed bytes afterwards | **yes** — the page line editor keeps working (local echo of `echo NEVERREAD` is visible) |
-| Guest consumes typed bytes (30 s window) | **no** — `GUEST_IN_BYTES 90 → 90`, `READ_CALLS 4 → 4`, no prompt, guest transcript byte-identical (frozen) |
-| `^C` | **nothing in the guest.** The page prints `^C` locally and writes `0x03` to the input ring; the guest never reads it, so no SIGINT, no prompt |
-| `^\` and `^Z` | **nothing — they never even reach the ring.** The line editor drops every other C0 control (`alpine-page.js:738`) |
-| Page main thread alive | **yes** — a page-owned 20 ms interval ticked **+1473** times in 30 s; `__ALPINE.status()` still answers; HUD still renders |
-| HUD honesty | `banner=RUNNING`, `stage=shell-starting`, `kv-bytes` frozen at 1026 — no notice, no error, no wedge field |
-| Any watchdog on this variant | **none** (`terminate`/`watchdog`/`stall`/`restart` never appear in `alpine-page.js`; the only buttons are the relay ones) |
-| Worker CPU / process count | **100.6 % of one core** in the renderer process (Chromium tree: 8 processes) |
-| How long until the page notices | **never** (30 s measured, nothing changes at all) |
-| Recovery | only **reload the tab** (there is no terminate/restart control, and no shell command can reach it) |
-| Reload → usable prompt | prompt **326 ms**, first command round trip **433 ms**; the apk-installed app is gone (memfs reset: `ls /usr/bin/spin` → `No such file`) |
-| Syscall-rich spinner (`spinio`) | **still unread**: +10 478 bytes of guest output in 6 s (page looks alive!), `GUEST_IN_BYTES +0`, `READ_CALLS +0`, no prompt |
+Both columns are the same test (`--variant alpine --hold-ms 8000`) against the
+same overlay; only `web/alpine` changed (v13 → v14). "Before" = the page this
+document originally measured; "after" = the shipped page.
 
-Bottom line for this variant: the page is fine and looks fine, the Worker burns
-one core forever, `^C`/`^\`/`^Z` do nothing, no timeout exists, and the user can
-only reload the tab.
+| What | Before (v13, no liveness channel) | After (v14, shipped) |
+| --- | --- | --- |
+| TTY control SAB | 16 ints / 64 B, no heartbeat | 18 ints / 72 B — `OUT_NOTIFY` (output wake) + `WORKER_BEAT` (liveness) |
+| Boot to a usable shell prompt | 460 ms | 531 ms (same path; run variance) |
+| Normal guest command round trip (`echo SPINBASE`) | 108 ms | 7 ms (event-driven pump: the page drains on the `tty-out` message instead of a timer) |
+| `apk add spin spinio` from `/repo/wasm` | 206 ms | 203 ms |
+| Spinning app starts (first write reaches the terminal) | 206 ms | 206 ms |
+| Terminal echoes typed bytes afterwards | yes (local echo) | yes (local echo) — and now `status().unreadInput` counts them |
+| Guest consumes typed bytes | no — `GUEST_IN_BYTES 90 → 90`, `READ_CALLS 4 → 4` | no — `GUEST_IN_BYTES 90 → 90`, `READ_CALLS 4 → 4` |
+| `^C` on a **call-free** spin | printed locally, `0x03` written to the ring, nothing else | same, and the notice now says it is stuck: `（含 ^C，送不进去）` |
+| `^C` on a **syscall-rich** spin (`spinio`, `write(2)` loop) | not measurable — the byte could never be delivered | **prompt back in 104 ms** (real SIGINT at the next syscall boundary), next command usable |
+| `^\` / `^Z` | dropped silently by the line editor | still not delivered (no VQUIT/VSUSP, no job control), but the page prints one line saying so |
+| Page main thread alive | yes (+369 20 ms ticks in 8 s) | yes (+369 20 ms ticks in 8 s) |
+| HUD honesty | `banner=RUNNING`, `kv-bytes` frozen, no notice, no field | `客机 N 秒未读输入（M B 排队）` + `重启客机`; `status()` carries `workerBeat`, `beatAgeMs`, `unreadInput`, `stallMs`, `pumpMs`, `wedge`, `guestFault`, `layout` |
+| Time until the page notices | **never** (30 s measured) | **4549 ms after the spin started** (4 s of frozen beat); notice showed `7 秒未读输入（16 B 排队）` |
+| Watchdog text | — | says the tty is not being read; never claims CPU is high |
+| Does the page kill anything on its own | — | **no** — never auto-kills; the user presses 重启客机 |
+| Worker CPU / process count | 100.6 % of one core (8 processes) | 100.7 % of one core (8 processes) — unchanged, a spinning guest is a spinning guest |
+| Recovery | reload the tab only (no terminate path) | **重启客机 = `worker.terminate()` + fresh Worker**: prompt **213 ms**, usable **217 ms**, notice cleared, wedged loop gone |
+| Recovery cost | reload loses the whole page (memfs reset) | same memfs reset (the UI says so): `/usr/bin/spin` → `No such file` after the restart |
+| Idle pump | `setInterval(drain, 8)` — 125 Hz of SAB polling forever | event-driven (`tty-out` message) + a 200 ms backstop, the same backstop `web/x64-alpine` uses; **0.19 % of one core** of renderer main-thread script time while idle (whole Chromium tree 1.8 %, of which the browser process alone is 1.2 %) |
+| Watchdog false positives | — | a long silent computation with queued input shows the same notice — by design: it is a liveness signal, not a CPU limit |
+
+Bottom line for this variant: the page still cannot preempt a call-free loop and
+the Worker still burns one core while it spins, but the page now **says** the tty
+stopped being read within ~4 s of the input being queued, reports the queue depth
+and age, offers one button that ends the spin, and `^C` reaches any app that makes
+a syscall. Only a genuinely call-free loop still needs the restart.
 
 ## 4. Today (web/x64-alpine — lifted x86-64 guest)
 
@@ -118,8 +133,11 @@ for a running app.
 
 `web/alpine` (wasm32):
 
-* `web/alpine/alpine-page.js:1286` — the page creates exactly one Worker
+* `web/alpine/alpine-page.js:1602` — the page creates exactly one Worker
   (`new Worker(status.workerUrl, { type: 'module', name: 'wasm-alpine-tty' })`).
+  `restartGuest()` (`:1717`) is the only terminate path: `stopWorker()`
+  (`:1657`) calls `worker.terminate()` and `startWorker()` builds a fresh Worker,
+  so the SAB views, the transcript and the guest are all new.
 * `tools/wasm-alpine-pages/browser/entry-worker.mjs:12-18` — that Worker calls
   the unmodified `runWasm()` and "the guest runs synchronously on this Worker
   thread, so once runWasm() starts the only channel that can still reach the
@@ -133,13 +151,32 @@ for a running app.
   the host "runs the new one inline" (`:4780`); `fork`/`wait4` are a JS
   snapshot and a cooperative queue (`forkImport()` at `:4671`,
   `snapshotProcess()` at `:1240`, `pump()`/`runProcess()`), not threads.
-* `web/alpine/alpine-page.js:724-727` — line-mode `^C` calls `interruptLine()`
-  (`:1037`), which writes `0x03` into the ring; only the **guest's read(2)**
-  turns that byte into SIGINT (the Worker's tty line discipline). A guest that
-  never reads therefore never sees it. `:738` drops `^\\`/`^Z` before the ring.
-* No terminate path exists: `alpine-page.js` has no `worker.terminate()`, no
-  watchdog and no restart control; the shell has no command that can reach the
-  page. Reload is the only recovery.
+* `web/alpine/alpine-page.js:1182` — line-mode `^C` calls `interruptLine()`,
+  which writes `0x03` into the ring. Two delivery points turn that byte into a
+  real SIGINT: the Worker's `ttyRead()` line discipline (when the guest reads),
+  and — for an app that keeps making syscalls without reading stdin —
+  `tools/wasm-linux/linux-host.mjs:4617-4630`, which polls
+  `fs.takePendingInterruptSync()` at **every syscall boundary** and calls
+  `sysSignalSend(2, …)`, so that syscall (and the next read) returns `-EINTR`.
+  A guest that makes **no** syscall has neither point; that is the case that
+  still needs the restart, and the page says so.
+* `web/alpine/alpine-page.js:1204` — `^\`/`^Z` are still not delivered: this
+  line discipline has no VQUIT/VSUSP and there is no job control to send them
+  to. The page now echoes them and prints one explanatory line instead of
+  dropping them silently.
+* Liveness channel (new in v14): `web/alpine/tty-layout.mjs` appends
+  `OUT_NOTIFY` (page-side output wake — the Worker posts `tty-out` when output
+  is pending, so the pump is event-driven) and `WORKER_BEAT` (bumped on every
+  tty `read`/`write` path; source of truth
+  `tools/wasm-alpine-pages/browser/tty-state.mjs:137,195,224,230`).
+  `checkLiveness()` (`alpine-page.js:1399`) shows the notice when
+  `unreadInput > 0` and the beat has been frozen for `STALL_MS = 4000` (`:76`) —
+  the same number and the same text as `web/x64-alpine` — and never auto-kills.
+  A SAB size / ctrl-int mismatch fails loudly at `tty-attached`
+  (`TTY layout mismatch: … reload the page …`).
+* Idle cost: the only page polling is a 200 ms backstop (`:1650`, `PUMP_MS`),
+  and the beat is written only when the guest touches the tty — no per-frame
+  work, nothing in the guest's hot path.
 
 `web/x64-alpine` (lifted x86-64):
 
@@ -234,8 +271,9 @@ third-party wasm, and it costs runtime on every tight loop.
 
 Cost: **medium** for the x64 lifter we own (rebuild + JS scheduler wiring +
 the measured overhead); **large** for wasm32 (new compiler/instrumentation
-work). This is the only option that makes `^C` actually work on the spin for
-our own apps.
+work). For our own apps that make syscalls, `^C` already works today via the
+host's per-syscall interrupt poll (§5); this option is what would also cover a
+**call-free** loop while keeping the guest's state.
 
 ### (c) JSPI / asyncify
 
@@ -254,60 +292,77 @@ target shape at all.
 Cost: no protection gained for the case this document is about; not worth the
 complexity.
 
-### (d) Timeout supervisor (watchdog → terminate the guest's Worker)
+### (d) Timeout supervisor (watchdog → terminate the guest's Worker) — **shipped**
 
-* Already shipped on `web/x64-alpine`: 4 s without a tty read while input is
-  queued → notice + 重启客机 → `worker.terminate()` + fresh Worker, measured
-  **1126 ms** to a usable prompt.
-* Missing on `web/alpine`: no beat, no watchdog, no terminate, no button. The
-  page's SAB already carries `GUEST_STATE`, `READ_CALLS`, `WAIT_CALLS`; it
-  needs one `WORKER_BEAT` word bumped by the bundle's tty read/write path plus
-  the page-side policy.
+* Shipped on `web/x64-alpine`: 4 s without a tty read while input is queued →
+  notice + 重启客机 → `worker.terminate()` + fresh Worker, measured **1126 ms**
+  to a usable prompt.
+* **Now also shipped on `web/alpine`** (asset version 14): `WORKER_BEAT` +
+  `OUT_NOTIFY` in the tty SAB, the beat bumped by the Worker's tty read/write
+  path, and the x64 `checkLiveness` policy ported verbatim — `STALL_MS = 4000`,
+  `unreadInput > 0 && beatAge >= STALL_MS`, the same `客机 N 秒未读输入（M B
+  排队）` text, no auto-kill. Measured: notice **4.6 s** after the spin started,
+  重启客机 → prompt **213 ms** / usable **217 ms**, notice cleared, wedged loop
+  gone. `^C` reaches a spinning app that still makes syscalls (prompt **104 ms**,
+  real SIGINT at a syscall boundary, see §5); a genuinely call-free loop keeps
+  the byte queued, and the notice says `（含 ^C，送不进去）`.
 * What it can interrupt: the **whole guest Worker** (every process, every open
   pipe), so a pipeline dies together and the running command's state is lost.
   It cannot deliver SIGINT to just one app.
 * Policy question: a legitimately long computation that reads no input (a
-  `tar`/`gzip` of a big tree, a numeric loop) trips the same rule. The honest
-  default is what `web/x64-alpine` does today: **notice + explicit user action,
-  never an automatic kill**, and describe the threshold as "the tty is not
-  being read", not as a CPU budget. An opt-in `run --timeout N` wrapper is the
-  right place for an automatic kill.
+  `tar`/`gzip` of a big tree, a numeric loop) trips the same rule. The shipped
+  behaviour is the honest one: **notice + explicit user action, never an
+  automatic kill**, and the threshold is described as "the tty is not being
+  read", not as a CPU budget. An opt-in `run --timeout N` wrapper is the right
+  place for an automatic kill.
 
-Cost: **small** (port an existing, tested mechanism: a beat word in the bundle,
-~80-120 lines page-side, one HUD notice/button; reuse the same SAB layout).
-Risk: **low**, with one policy footgun (false positives); it is coarse.
+Cost: **small** (ported an existing, tested mechanism: two words in the SAB
+layout, the beat on the existing read/write paths, ~200 lines page-side, one HUD
+notice/button, plus the event-driven pump). Risk: **low**, with one policy
+footgun (false positives); it is coarse.
 
-## 7. Ranking and the first thing to ship
+## 7. Ranking, and what was shipped
 
 Ranked by protection gained / (work + risk):
 
 1. **(d) timeout supervisor on `web/alpine`** — covers every wedge shape
    (third-party wasm included), reuses a mechanism already measured on the
    other page, small work, low risk. It is coarse (kills the whole guest), but
-   today the alternative on that page is "reload the tab".
-2. **(b) `--preempt` for the lifted guest** — the only option that makes `^C`
-   really interrupt a spinning app while keeping the guest; medium work and a
-   measured +66 % tight-loop cost; does not cover third-party wasm.
+   before it the alternative on that page was "reload the tab". **Shipped.**
+2. **(b) `--preempt` for the lifted guest** — the only option that would make
+   `^C` interrupt a **call-free** spin while keeping the guest; medium work and
+   a measured +66 % tight-loop cost; does not cover third-party wasm.
 3. **(a) one Worker per app** — the correct long-term model (per-app SIGKILL,
    honest `Killed` status, isolation), but the largest change: kernel/VFS/fd/
    pipe/`wait4` relocation, ~1 s per process instance, one linear memory per
    idle process, 8-9 browser processes already for one page.
 4. **(c) JSPI/asyncify** — cannot interrupt a call-free loop; no gain here.
 
-**Ship (d) first.** Smallest first step, in one PR:
+Shipped in one change (asset version 14), exactly the first step this document
+recommended:
 
-1. add `WORKER_BEAT` to the wasm32 tty SAB and bump it in the Worker bundle's
-   tty read/write path (the same place `READ_CALLS`/`GUEST_STATE` are written);
-2. port `web/x64-alpine/web/page.js`'s `checkLiveness` policy verbatim
-   (`STALL_MS = 4000`, `queued > 0 && quiet >= STALL_MS`, notice text, no
-   auto-kill) and add a `重启客机` button that does
-   `worker.terminate(); startWorker();` — the page has no terminate path today;
-3. flip this script's alpine assertions from "no notice" to "notice at ~4 s +
-   recovery in ~0.5 s", which is the acceptance evidence.
+1. `WORKER_BEAT` (plus `OUT_NOTIFY`, the event-driven output wake) in the
+   wasm32 tty SAB, bumped in the Worker's tty read/write path — the same place
+   `READ_CALLS`/`GUEST_STATE` are written; the layout size and ctrl-int count
+   are checked at `tty-attached` and a mismatch fails loudly;
+2. `web/x64-alpine/web/page.js`'s `checkLiveness` policy ported verbatim
+   (`STALL_MS = 4000`, `queued > 0 && quiet >= STALL_MS`, the same notice text,
+   no auto-kill) with a `重启客机` button that does
+   `worker.terminate(); startWorker();` — plus a `FAILED`-guest case that offers
+   the same button;
+3. this script's alpine assertions flipped from "no notice" to the fixed
+   behaviour: notice at ~4 s with age + queue depth, restart in ~0.2 s,
+   `^C` interruptible for a syscalling spinner, and the call-free spin still
+   needing the restart (asserted, not hidden);
+4. the page and this document now state the split plainly: `^C` reaches any app
+   that makes a syscall, `^\`/`^Z` cannot be delivered (no VQUIT/VSUSP, no job
+   control), and a call-free loop can only be ended by 重启客机 (which resets
+   memfs, so apk-installed apps are gone).
 
 That gets the wasm32 page from "silently wedged forever" to "honest notice +
 one-click recovery" without touching the execution model. (a) and (b) remain
-the follow-ups if per-app `Killed` semantics or a working `^C` are required.
+the follow-ups if per-app `Killed` semantics or an interruptible call-free loop
+are required.
 
 ## 8. What this measurement does not prove
 
@@ -322,3 +377,13 @@ the follow-ups if per-app `Killed` semantics or a working `^C` are required.
   image sizes are given); no WASM RSS figure is claimed.
 * The 4000 ms watchdog is a tty-read policy, not a CPU/time budget: a long
   silent computation and a wedged Worker look the same to it by design.
+* Shipped `web/alpine` still cannot preempt a call-free loop: the Worker keeps
+  one core busy until the user presses 重启客机. `^C` works only for apps that
+  make syscalls (the host polls at each syscall boundary); a wasm32 app that
+  makes no call at all is asserted un-interruptible, not hidden.
+* Restarting the guest resets memfs: apps installed with `apk add` are gone.
+  That is stated in the page footer and in the restart notice; it is a
+  consequence of the guest's in-memory root, not of the watchdog.
+* The notice numbers are measured on loopback with a warm cache; on a slow
+  deploy the 4 s is still wall-clock from the last tty touch, but the first
+  paint of the HUD can add latency that this run does not show.

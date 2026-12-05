@@ -133,6 +133,8 @@ export function ttyTakePendingInterrupt() {
 	if (intrAt < 0) return false;
 	Atomics.store(ctrl, I.IN_TAIL, tail + intrAt + 1);
 	Atomics.notify(ctrl, I.IN_TAIL);
+	// Consuming a VINTR proves this thread is running: it is also a heartbeat.
+	Atomics.add(ctrl, I.WORKER_BEAT, 1);
 	notifyObserver();
 	return true;
 }
@@ -187,6 +189,10 @@ export function ttyRead(buffer, offset, length) {
 		// A user who typed nothing yet is not an error: wait for the page.
 		Atomics.add(ctrl, I.WAIT_CALLS, 1);
 		Atomics.wait(ctrl, I.IN_HEAD, head, 250);
+		// Idle wake (250 ms timeout or a page notify): the Worker is alive and
+		// this terminal is still being serviced.  A frozen beat is what the
+		// page calls "nobody is reading the tty" (see WORKER_BEAT).
+		Atomics.add(ctrl, I.WORKER_BEAT, 1);
 	}
 }
 
@@ -215,9 +221,13 @@ export function ttyWrite(view) {
 		}
 		Atomics.add(ctrl, I.WAIT_CALLS, 1);
 		Atomics.wait(ctrl, I.OUT_TAIL, tail, 250);
+		Atomics.add(ctrl, I.WORKER_BEAT, 1);
 	}
 
 	Atomics.add(ctrl, I.GUEST_OUT_BYTES, written);
+	// Guest output is the other proof of life: a boot prompt or a running
+	// command keeps the beat moving even if it never reads stdin.
+	Atomics.add(ctrl, I.WORKER_BEAT, 1);
 	notifyObserver();
 	return written;
 }

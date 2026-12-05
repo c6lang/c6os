@@ -1844,7 +1844,7 @@ function attachTtyViews(sab) {
   }
   if (sab.byteLength !== TTY_LAYOUT.sabBytes) {
     throw new Error(
-      "TTY SAB size " + sab.byteLength + " != expected " + TTY_LAYOUT.sabBytes
+      "TTY layout mismatch: SAB is " + sab.byteLength + " bytes, this build expects " + TTY_LAYOUT.sabBytes + " (" + CTRL_INTS + " control ints). Reload the page; a cached alpine-page.js/alpine-worker.bundle.js pair from different versions cannot share a terminal."
     );
   }
   return {
@@ -1858,7 +1858,7 @@ var init_tty_layout = __esm({
   "tools/wasm-alpine-pages/browser/tty-layout.mjs"() {
     init_inject_process();
     init_inject_buffer();
-    CTRL_INTS = 16;
+    CTRL_INTS = 18;
     TTY_INDEX = Object.freeze({
       // page -> worker input ring
       IN_HEAD: 0,
@@ -1888,7 +1888,10 @@ var init_tty_layout = __esm({
       READ_CALLS: 12,
       WAIT_CALLS: 13,
       RESIZE_SEQ: 14,
-      OUT_ACK_BYTES: 15
+      OUT_ACK_BYTES: 15,
+      // liveness channel: output wake handshake + monotonic worker beat
+      OUT_NOTIFY: 16,
+      WORKER_BEAT: 17
     });
     INPUT_CAP = 8192;
     OUTPUT_CAP = 262144;
@@ -1972,6 +1975,8 @@ function ttyTakePendingInterrupt() {
   if (intrAt < 0) return false;
   Atomics.store(ctrl, TTY_INDEX.IN_TAIL, tail + intrAt + 1);
   Atomics.notify(ctrl, TTY_INDEX.IN_TAIL);
+  // Consuming a VINTR proves this thread is running: it is also a heartbeat.
+  Atomics.add(ctrl, TTY_INDEX.WORKER_BEAT, 1);
   notifyObserver();
   return true;
 }
@@ -2017,6 +2022,10 @@ function ttyRead(buffer, offset, length) {
     if (Atomics.load(ctrl, TTY_INDEX.IN_CLOSED)) return 0;
     Atomics.add(ctrl, TTY_INDEX.WAIT_CALLS, 1);
     Atomics.wait(ctrl, TTY_INDEX.IN_HEAD, head, 250);
+    // Idle wake (250 ms timeout or a page notify): the Worker is alive and
+    // this terminal is still being serviced.  A frozen beat is what the page
+    // calls "nobody is reading the tty" (see WORKER_BEAT).
+    Atomics.add(ctrl, TTY_INDEX.WORKER_BEAT, 1);
   }
 }
 function ttyWrite(view) {
@@ -2042,8 +2051,12 @@ function ttyWrite(view) {
     }
     Atomics.add(ctrl, TTY_INDEX.WAIT_CALLS, 1);
     Atomics.wait(ctrl, TTY_INDEX.OUT_TAIL, tail, 250);
+    Atomics.add(ctrl, TTY_INDEX.WORKER_BEAT, 1);
   }
   Atomics.add(ctrl, TTY_INDEX.GUEST_OUT_BYTES, written);
+  // Guest output is the other proof of life: a boot prompt or a running
+  // command keeps the beat moving even if it never reads stdin.
+  Atomics.add(ctrl, TTY_INDEX.WORKER_BEAT, 1);
   notifyObserver();
   return written;
 }
@@ -20349,6 +20362,12 @@ function publishStats(stats, force) {
   lastStatsAt = now;
   post({ type: "stats", ...stats, net: netStats(true), elapsedMs: now - startedAt });
 }
+function wakeOutput(ctrl) {
+  if (Atomics.load(ctrl, TTY_INDEX.OUT_NOTIFY) === 0) {
+    Atomics.store(ctrl, TTY_INDEX.OUT_NOTIFY, 1);
+    post({ type: "tty-out" });
+  }
+}
 function sha256Hex(bytes) {
   const subtle = globalThis.crypto && globalThis.crypto.subtle;
   if (!subtle) return Promise.resolve(null);
@@ -20461,13 +20480,18 @@ async function main() {
   Atomics.store(ctrl, TTY_INDEX.COLS, Math.max(20, Number(config.cols) || 80));
   Atomics.store(ctrl, TTY_INDEX.ROWS, Math.max(4, Number(config.rows) || 24));
   Atomics.store(ctrl, TTY_INDEX.GUEST_STATE, 0);
-  setTtyObserver((stats2) => publishStats(stats2, false));
+  setTtyObserver((stats2) => {
+    wakeOutput(ctrl);
+    publishStats(stats2, false);
+  });
   post({
     type: "stage",
     stage: "tty-attached",
     cols: ttyColumns(),
     rows: ttyRows(),
-    sabBytes: config.sab.byteLength
+    sabBytes: config.sab.byteLength,
+    ctrlInts: TTY_LAYOUT.ctrlInts,
+    ctrlBytes: TTY_LAYOUT.ctrlBytes
   });
   const assetVersion = String(
     config.assetVersion || (() => {

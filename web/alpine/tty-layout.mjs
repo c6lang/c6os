@@ -7,7 +7,7 @@
  *
  * Byte layout (one SharedArrayBuffer):
  *
- *   0                    CTRL_BYTES (64 B)   Int32 control words, see TTY_INDEX
+ *   0                    CTRL_BYTES (72 B)   Int32 control words, see TTY_INDEX
  *   CTRL_BYTES           INPUT_OFF+INPUT_CAP  page -> guest  keyboard byte ring
  *   OUTPUT_OFF           ...+OUTPUT_CAP       guest -> page  terminal byte ring
  *
@@ -15,9 +15,19 @@
  * publish a monotonically increasing head; consumers publish a tail.  The
  * buffers are shared, so this is the only path between the page's main thread
  * and the Worker while the Worker is blocked inside a guest read(2).
+ *
+ * LAYOUT VERSION (do not reorder existing words)
+ *   The first 16 words are the original wasm32 layout.  OUT_NOTIFY and
+ *   WORKER_BEAT were appended for the liveness watchdog, so CTRL_BYTES grew
+ *   from 64 to 72 and the SAB grew by 8 bytes.  Both sides verify the SAB
+ *   size (attachTtyViews) and the page also verifies the `ctrlInts` the Worker
+ *   reports in its `tty-attached` stage message: a cached page paired with a
+ *   fresh Worker (or the reverse) fails loudly with a layout-mismatch message
+ *   instead of silently reading the wrong words.  Never reuse this buffer
+ *   layout with a different meaning.
  */
 
-export const CTRL_INTS = 16;
+export const CTRL_INTS = 18;
 
 export const TTY_INDEX = Object.freeze({
 	// page -> worker input ring
@@ -41,6 +51,22 @@ export const TTY_INDEX = Object.freeze({
 	WAIT_CALLS: 13,
 	RESIZE_SEQ: 14,
 	OUT_ACK_BYTES: 15,
+	/* ---- liveness channel (app-spin containment) -------------------------
+	 * OUT_NOTIFY is the output wake handshake.  The Worker writes bytes into
+	 * the OUT ring and, only when this word is 0, sets it to 1 and posts one
+	 * `tty-out` message.  The page clears it to 0 *before* it reads
+	 * OUT_HEAD/OUT_TAIL (so a write that races the drain always re-posts) and
+	 * then drains.  Exactly one message is in flight per drain, no polling,
+	 * and a message task is not a timer: it runs in a hidden tab. */
+	OUT_NOTIFY: 16,
+	/* Monotonic Worker liveness counter.  Bumped by the tty layer on every
+	 * blocking idle wake (a read/poll with nothing to do), on every guest
+	 * write, and when it consumes a VINTR.  If the page has queued input and
+	 * this counter has not moved for STALL_MS, no thread is consuming it: the
+	 * guest is spinning (it never reaches the tty) or the Worker is gone.
+	 * That is the only honest way for the page to tell "slow" from "dead" --
+	 * a frozen or terminated Worker delivers no event. */
+	WORKER_BEAT: 17,
 });
 
 export const INPUT_CAP = 8192;
@@ -76,8 +102,13 @@ export function attachTtyViews(sab) {
 		throw new Error('attachTtyViews needs a SharedArrayBuffer');
 	}
 	if (sab.byteLength !== TTY_LAYOUT.sabBytes) {
+		/* Loud, never silent: a page and a Worker from different builds would
+		 * disagree about every word after OUT_ACK_BYTES. */
 		throw new Error(
-			'TTY SAB size ' + sab.byteLength + ' != expected ' + TTY_LAYOUT.sabBytes
+			'TTY layout mismatch: SAB is ' + sab.byteLength + ' bytes, this build ' +
+			'expects ' + TTY_LAYOUT.sabBytes + ' (' + CTRL_INTS + ' control ints). ' +
+			'Reload the page; a cached alpine-page.js/alpine-worker.bundle.js pair ' +
+			'from different versions cannot share a terminal.'
 		);
 	}
 	return {

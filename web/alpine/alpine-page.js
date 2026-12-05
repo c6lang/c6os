@@ -20,11 +20,25 @@
  *   screenText()           -> what the terminal displays (local echo + guest)
  *   localEchoText()        -> raw local writes, for diagnostics
  *
+ * Liveness watchdog
+ *   Wasm has no preemption: a guest loop with no import call returns to this
+ *   thread never, so the Worker can wedge while the page stays healthy.  The
+ *   page does not guess from CPU; it reads the SAB.  Typed bytes that are
+ *   still queued while WORKER_BEAT has been frozen for STALL_MS mean nothing
+ *   is reading this terminal (a long silent computation and a wedged Worker
+ *   look the same by design).  It then says so in the HUD with the queued
+ *   byte count and a live age, and offers 重启客机 (worker.terminate() + a
+ *   fresh Worker).  It never kills on its own: the notice is the user's
+ *   decision to make.  The same notice carries a FAILED guest, because a dead
+ *   process tree is exactly when the restart control has to be reachable.
+ *
  * window.__ALPINE is the headless acceptance surface:
  *   termText()  -> everything actually received from the guest
  *   screenText()-> rendered terminal text, including the page's local echo
  *   type(text)  -> feed text through the same line editor (CR enters a line)
- *   status()    -> plain-object snapshot (worker stages, image, counters, errors)
+ *   status()    -> plain-object snapshot (worker stages, image, counters, errors,
+ *                  watchdog: workerBeat/beatAgeMs/unreadInput/stallMs/wedge)
+ *   restart()   -> the same terminate + restart the HUD button performs
  *   resize(), focus(), close()
  */
 import {
@@ -32,7 +46,7 @@ import {
 	TTY_INDEX as I,
 	attachTtyViews,
 	createTtySab,
-} from './tty-layout.mjs?v=13';
+} from './tty-layout.mjs?v=14';
 
 (() => {
 	'use strict';
@@ -45,7 +59,7 @@ import {
 	 * tty-layout.mjs, starts the TTY Worker and the nested net Worker with
 	 * the same version.
 	 */
-	const ASSET_VERSION = '13';
+	const ASSET_VERSION = '14';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
@@ -53,6 +67,18 @@ import {
 	const MAX_LOCAL_ECHO = 64 * 1024;
 	const MAX_HISTORY = 200;
 	const SCREEN_LINES = 600;
+	/*
+	 * How long a typed, unconsumed byte may wait before the page says the tty
+	 * is not being read.  Same budget as web/x64-alpine/web/page.js (measured
+	 * there): long enough that a command's own output never trips it, short
+	 * enough that a user who typed something finds out in one breath.
+	 */
+	const STALL_MS = 4000;
+	/* The pump is event-driven (the Worker's `tty-out` message).  This timer
+	 * is only a backstop for a lost wake, a queued-input flush and the
+	 * watchdog age; it is the same 200 ms web/x64-alpine uses, and unlike the
+	 * old 8 ms drain it is not the thing that keeps the terminal alive. */
+	const PUMP_MS = 200;
 
 	/*
 	 * The guest owns PS1.  The Worker sets PS1='${PWD} # ' and ash re-expands
@@ -123,6 +149,11 @@ import {
 	const relayInput = document.getElementById('relay-input');
 	const relaySave = document.getElementById('relay-save');
 	const netState = document.getElementById('net-state');
+	/* Liveness notice: the only control the page offers when the tty is not
+	 * being consumed (see checkLiveness) or the guest is already gone. */
+	const wedgeEl = document.getElementById('wedge');
+	const wedgeTextEl = document.getElementById('wedge-text');
+	const wedgeRestartBtn = document.getElementById('wedge-restart');
 
 	/*
 	 * Network configuration comes from the URL query, from localStorage (the
@@ -207,6 +238,12 @@ import {
 		localEchoBytes: 0,
 		submittedLines: 0,
 		helpCount: 0,
+		/* Liveness/watchdog snapshot.  `wedge` is non-null only while typed
+		 * bytes are queued and the Worker beat is frozen; `guestFault` records
+		 * why the guest process tree is gone (so FAILED still offers 重启). */
+		wedge: null,
+		guestFault: null,
+		stallMs: STALL_MS,
 		netConfig,
 		netBridge: null,
 		net: null,
@@ -245,6 +282,15 @@ import {
 	let pendingInput = [];
 	let finished = false;
 	let inputClosed = false;
+	/* Worker generation: messages from a terminated Worker must never touch
+	 * the state of the one that replaced it. */
+	let workerEpoch = 0;
+
+	// ---- liveness watchdog state --------------------------------------------
+	let lastBeat = -1;
+	let lastBeatAt = Date.now();
+	let lastOutAt = Date.now();
+	let stallNoticeShown = false;
 
 	// ---- page-side line editor state ----------------------------------------
 	let lineText = '';
@@ -343,7 +389,25 @@ import {
 				status.waitCalls = Atomics.load(ctrl, I.WAIT_CALLS);
 				status.outAckBytes = Atomics.load(ctrl, I.OUT_ACK_BYTES);
 				status.guestState = Atomics.load(ctrl, I.GUEST_STATE);
+				// Watchdog evidence: the same numbers the notice is built from.
+				status.workerBeat = Atomics.load(ctrl, I.WORKER_BEAT);
+				status.beatAgeMs = Math.max(0, Date.now() - lastBeatAt);
+				status.unreadInput = Math.max(0,
+					Atomics.load(ctrl, I.IN_HEAD) - Atomics.load(ctrl, I.IN_TAIL));
+				status.pendingOutput = Math.max(0,
+					Atomics.load(ctrl, I.OUT_HEAD) - Atomics.load(ctrl, I.OUT_TAIL));
+				status.outQuietMs = Math.max(0, Date.now() - lastOutAt);
 			}
+			status.stallMs = STALL_MS;
+			status.pumpMs = PUMP_MS;
+			status.layout = status.layout || {
+				ctrlInts: TTY_LAYOUT.ctrlInts,
+				ctrlBytes: TTY_LAYOUT.ctrlBytes,
+				sabBytes: TTY_LAYOUT.sabBytes,
+			};
+			status.wedge = status.wedge ? JSON.parse(JSON.stringify(status.wedge)) : null;
+			status.guestFault = status.guestFault
+				? JSON.parse(JSON.stringify(status.guestFault)) : null;
 			status.lineLength = lineText.length;
 			status.historyEntries = history.length;
 			status.interactive = interactive;
@@ -356,6 +420,10 @@ import {
 				error: completionError || null,
 			};
 			return JSON.parse(JSON.stringify(status));
+		},
+		/* The same terminate + fresh Worker the HUD's 重启客机 button runs. */
+		restart(reason) {
+			return restartGuest(reason || 'acceptance API');
 		},
 		resize(cols, rows) {
 			return applySize(Number(cols) || status.cols, Number(rows) || status.rows, true);
@@ -390,6 +458,37 @@ import {
 		kvRows.textContent = String(status.rows);
 		kvBytes.textContent = String(status.termBytes);
 		document.title = status.state;
+		renderLiveness();
+	}
+
+	/*
+	 * "Nothing happens when I type" gets a visible reason instead of a frozen
+	 * HUD.  Two cases share the one element the user is looking at:
+	 *   - a stall: typed bytes queued, Worker beat frozen for STALL_MS;
+	 *   - a failed guest: the process tree is gone, so the restart control
+	 *     must stay reachable (a FAILED page that hides it is a dead end).
+	 * The text is the honest one -- the tty is not being read, which is also
+	 * what a legitimately long silent computation looks like.
+	 */
+	function renderLiveness() {
+		if (!wedgeEl) return;
+		const w = status.wedge;
+		const fault = status.guestFault;
+		wedgeEl.hidden = !w && !fault;
+		if (fault) {
+			if (wedgeTextEl) {
+				wedgeTextEl.textContent = '客机已退出：' + (fault.short || 'guest fault');
+			}
+		} else if (w && wedgeTextEl) {
+			wedgeTextEl.textContent = '客机 ' + w.seconds + ' 秒未读输入' +
+				(w.queued ? '（' + w.queued + ' B 排队）' : '') +
+				(w.interrupt ? '（含 ^C，送不进去）' : '');
+		}
+	}
+
+	function errorShort() {
+		return String(status.error || 'guest fault').split(/\r?\n/)[0].slice(0, 160) ||
+			'guest fault';
 	}
 
 	function setState(next, extra) {
@@ -402,12 +501,37 @@ import {
 		if (finished) return;
 		finished = true;
 		status.error = String(message);
+		/* A guest that existed and died is recoverable in place: the image,
+		 * the SAB and the settings survive a Worker restart, so the notice
+		 * keeps the 重启客机 button.  A page-level failure (no SAB, no COI,
+		 * nothing to restart) is shown in #err only. */
+		if (status.worker) {
+			status.guestFault = {
+				reason: status.error,
+				short: errorShort(),
+				at: Date.now(),
+			};
+			status.wedge = null;
+		}
 		setState('FAILED');
 		if (errBox) {
 			errBox.hidden = false;
 			errBox.textContent = status.error;
 		}
 		console.error('[alpine] FAILED: ' + status.error);
+	}
+
+	/* Record why the guest process tree ended without a page-level failure
+	 * (runWasm() returned an error, or the Worker reported one). */
+	function markGuestFault(message) {
+		const text = String(message || 'guest fault');
+		status.error = text;
+		status.guestFault = {
+			reason: text,
+			short: errorShort(),
+			at: Date.now(),
+		};
+		status.wedge = null;
 	}
 
 	function showExitError(message) {
@@ -736,8 +860,17 @@ import {
 				continue;
 			}
 			if (code < 0x20) {
-				// The other C0 controls have no local editor meaning; never
-				// print them as characters (Tab is handled above).
+				// The other C0 controls have no local editor meaning and are
+				// not data for the guest, so they are not put in the ring.
+				// ^\ (FS, SIGQUIT) and ^Z (SUB, SIGTSTP) are the two a user
+				// may actually press: this page has no VQUIT/VSUSP in its tty
+				// line discipline and no job control to resume a stopped
+				// guest, so neither can become a signal.  Saying so once is
+				// better than a key that does nothing for no visible reason.
+				if (ch === '\x1c' || ch === '\x1a') {
+					localWrite(ch === '\x1c' ? '^\\\r\n' : '^Z\r\n');
+					noteUnsupportedControl(ch);
+				}
 				continue;
 			}
 			appendChar(ch);
@@ -1027,6 +1160,18 @@ import {
 			'  Keys: Enter submits; Backspace edits; Up/Down history; Tab completes',
 			'        command names and paths in the page (never in the guest);',
 			'        Ctrl+C interrupts the foreground guest; Ctrl+D sends EOF.',
+			'        Ctrl+C is read by the Worker tty layer at read(2) or at the next',
+			'        syscall boundary, so a syscall-making loop still gets SIGINT; a',
+			'        loop that makes no syscall at all cannot take any signal.',
+			'        Ctrl+\\ and Ctrl+Z are not delivered: this page has no SIGQUIT',
+			'        handling and no job control to resume a stopped guest.',
+			'  Watchdog: if typed bytes stay unread while the Worker heartbeat is',
+			'        frozen for 4 s, the page shows "客机 N 秒未读输入" plus a',
+			'        "重启客机" button (terminate the Worker and boot the image',
+			'        again). It is a tty-read policy, not a CPU limit: a long',
+			'        silent computation shows the same notice. Nothing is killed',
+			'        automatically; a call-free spin is only recoverable this way,',
+			'        and the restart loses everything installed into the memfs.',
 			'  Full-screen keys go straight to the guest (top: q/Ctrl+C;',
 			'        vi: :q; less/more: q) and the shell prompt returns.',
 			'  clear clears this screen locally; help or ? shows this text.',
@@ -1039,7 +1184,33 @@ import {
 		historyIndex = history.length;
 		historyDraft = '';
 		localWrite('^C\r\n');
+		/*
+		 * The Worker's tty layer owns VINTR: it consumes 0x03 either in the
+		 * guest's read(2) or at the next syscall boundary (linux-host polls
+		 * takePendingInterruptSync at every syscall), and turns it into a real
+		 * SIGINT for the foreground process.  So a guest that syscalls -- even
+		 * one that never reads stdin, like a write() loop -- is interrupted by
+		 * this byte.  A loop with NO syscall never reaches a poll point: the
+		 * byte stays queued, the beat stays frozen, and only 重启客机 can end
+		 * it (the watchdog notice says exactly that).
+		 */
 		sendToGuest('\x03');
+	}
+
+	/* ^\ and ^Z cannot be delivered on this page (no VQUIT/VSUSP handling in
+	 * the tty line discipline, no job control to resume).  Explain it once per
+	 * key instead of silently swallowing the keystroke. */
+	const unsupportedControls = new Set();
+	function noteUnsupportedControl(ch) {
+		if (unsupportedControls.has(ch)) return;
+		unsupportedControls.add(ch);
+		const name = ch === '\x1c' ? '^\\' : '^Z';
+		const why = ch === '\x1c'
+			? '这台页面只有一个 Worker，tty 行规程不处理 SIGQUIT，字节送进去只会被当成数据。'
+			: '这台页面没有作业控制：挂起的客机没有可恢复的 shell，只会永久卡住。';
+		note(name + ' is not delivered: ' + why);
+		localWrite('[tty] ' + name + ' 送不进客机：' + why +
+			'中断进程请用 ^C（不做系统调用的循环只能重启客机）。\r\n');
 	}
 
 	function eofByte() {
@@ -1123,13 +1294,22 @@ import {
 	}
 
 	// ---- output ring ---------------------------------------------------------
+	/* One drain pass.  Returns true when bytes were consumed.
+	 *
+	 * OUT_NOTIFY is cleared *before* OUT_HEAD/OUT_TAIL are read: the Worker
+	 * only posts its `tty-out` message on a 0 -> 1 transition, so a write that
+	 * lands between "clear" and "read" is either seen here or re-posts, and a
+	 * write during the drain re-posts too.  No lost wakeup, no polling. */
 	function drain() {
-		if (!ctrl || !outRing) return;
+		if (!ctrl || !outRing) return false;
+		Atomics.store(ctrl, I.OUT_NOTIFY, 0);
 		flushPendingInput();
 
 		const head = Atomics.load(ctrl, I.OUT_HEAD);
 		const tail = Atomics.load(ctrl, I.OUT_TAIL);
+		let drained = false;
 		if (head !== tail) {
+			drained = true;
 			const len = Math.min(head - tail, TTY_LAYOUT.outputCap);
 			const bytes = new Uint8Array(len);
 			const start = tail & TTY_LAYOUT.outputMask;
@@ -1169,6 +1349,101 @@ import {
 		if (status.stats) {
 			kvBytes.textContent = String(status.stats.guestOutBytes);
 		}
+		return drained;
+	}
+
+	/* the pump ------------------------------------------------------------- */
+	/* Called from the Worker's `tty-out` message (output is ready), from a
+	 * visibility/resume transition, and from the PUMP_MS backstop.  A message
+	 * task is not a timer, so terminal output keeps arriving in a hidden tab
+	 * even when the backstop is throttled to 1/min. */
+	function pumpNow(reason) {
+		if (!ctrl) return;
+		const drained = drain() === true;
+		checkLiveness(drained, reason);
+	}
+
+	/* ---- liveness watchdog (idle-freeze fix) -----------------------------
+	 * Ported from web/x64-alpine/web/page.js.  The page is allowed to be slow;
+	 * it is not allowed to lie.  Wasm cannot be preempted, so a guest loop
+	 * with no import call wedges the Worker with no event at all: no
+	 * `worker.onerror`, no timer, nothing.  The honest signal is the SAB:
+	 * typed bytes that are still unconsumed (IN_HEAD != IN_TAIL) while
+	 * WORKER_BEAT has not moved for STALL_MS mean no thread is reading this
+	 * terminal.  Either the guest is spinning in a command that never reaches
+	 * the tty, or nothing is running any more; both are worth saying out loud,
+	 * and the second is only recoverable by restarting the guest.  This is a
+	 * tty-read policy, not a CPU budget: a legitimate long silent computation
+	 * trips the same notice on purpose.
+	 */
+
+	/* Is an unconsumed VINTR (0x03) still sitting in the IN ring?  Read-only:
+	 * the line discipline lives in the Worker and the page only needs to know
+	 * whether the byte is still queued.  Two Atomics.loads in the common
+	 * (empty-ring) case, a short scan otherwise. */
+	function queuedInterrupt() {
+		if (!ctrl || !inRing) return false;
+		const head = Atomics.load(ctrl, I.IN_HEAD);
+		const tail = Atomics.load(ctrl, I.IN_TAIL);
+		let avail = Math.max(0, head - tail);
+		if (avail <= 0) return false;
+		avail = Math.min(avail, TTY_LAYOUT.inputCap);
+		let at = tail & TTY_LAYOUT.inputMask;
+		for (let i = 0; i < avail; i += 1) {
+			if (inRing[at] === 0x03) return true;
+			at = (at + 1) & TTY_LAYOUT.inputMask;
+		}
+		return false;
+	}
+
+	function checkLiveness(drained) {
+		if (!ctrl || !worker) return;
+		const now = Date.now();
+		const beat = Atomics.load(ctrl, I.WORKER_BEAT);
+		if (beat !== lastBeat) {
+			lastBeat = beat;
+			lastBeatAt = now;
+		}
+		if (drained) lastOutAt = now;
+		const queued = Math.max(0, Atomics.load(ctrl, I.IN_HEAD) - Atomics.load(ctrl, I.IN_TAIL));
+		const pendingOut = Math.max(0, Atomics.load(ctrl, I.OUT_HEAD) - Atomics.load(ctrl, I.OUT_TAIL));
+		const quietMs = now - lastBeatAt;
+		const guestRunning = Atomics.load(ctrl, I.GUEST_STATE) === 1;
+		/* The guest is only "readable" from GUEST_STATE=1 on: before that the
+		 * Worker is still installing the image (a user typing during boot must
+		 * not be told the guest is wedged), and afterwards there is no guest
+		 * left to read anything. */
+		const stuck = !finished && guestRunning && queued > 0 && quietMs >= STALL_MS;
+		if (stuck) {
+			const seconds = Math.round(quietMs / 1000);
+			const interrupt = queuedInterrupt();
+			status.wedge = {
+				seconds,
+				queued,
+				pendingOut,
+				outQuietSeconds: Math.round((now - lastOutAt) / 1000),
+				beat: beat | 0,
+				interrupt,
+			};
+			if (!stallNoticeShown) {
+				stallNoticeShown = true;
+				note('stall: ' + queued + ' typed byte(s) unread for ' + seconds +
+					' s; worker beat stopped at ' + (beat | 0) +
+					(interrupt ? ' (^C still queued)' : ''));
+				/* One host line explains the notice once.  It is page UI, not
+				 * fabricated guest output (termText() does not see it). */
+				localWrite('\r\n[watchdog] 客机 ' + seconds + ' 秒没有读取终端输入（Worker 心跳停止）。' +
+					'这不是 CPU 超限：可能它正在跑一条不读输入的计算，也可能浏览器把 Worker 挂起/回收了。' +
+					'命令跑完会自己恢复；一直不动就点页面上的“重启客机”（会终止整个客机 Worker，' +
+					'正在跑的命令丢失）。不做系统调用的死循环 ^C 也送不进去，只能用重启。\r\n');
+			}
+			renderLiveness();
+		} else if (status.wedge && (queued === 0 || quietMs < STALL_MS || !guestRunning)) {
+			if (stallNoticeShown) note('stall cleared');
+			status.wedge = null;
+			stallNoticeShown = false;
+			renderLiveness();
+		}
 	}
 
 	function screenText() {
@@ -1198,6 +1473,30 @@ import {
 					note('worker scope=' + message.env.scope +
 						' coi=' + message.env.crossOriginIsolated +
 						' sab=' + message.env.sharedArrayBuffer);
+				}
+				if (message.stage === 'tty-attached') {
+					/* Loud layout handshake.  CTRL_BYTES grew from 64 to 72 when
+					 * OUT_NOTIFY/WORKER_BEAT were appended; a page and a Worker
+					 * from different builds must never quietly share a SAB (the
+					 * Worker checks the byte length too). */
+					const gotBytes = Number(message.sabBytes) || 0;
+					const gotInts = Number(message.ctrlInts) || 0;
+					if (gotBytes !== TTY_LAYOUT.sabBytes ||
+						gotInts !== TTY_LAYOUT.ctrlInts) {
+						fail('TTY layout mismatch: this page expects ' +
+							TTY_LAYOUT.ctrlInts + ' control ints / ' +
+							TTY_LAYOUT.sabBytes + ' B, but the Worker reported ' +
+							gotInts + ' ints / ' + gotBytes + ' B. Reload the page: ' +
+							'a cached alpine-worker.bundle.js?v=' + ASSET_VERSION +
+							' does not match this alpine-page.js.');
+						return;
+					}
+					status.layout = {
+						ctrlInts: gotInts,
+						ctrlBytes: Number(message.ctrlBytes) || gotInts * 4,
+						sabBytes: gotBytes,
+						ok: true,
+					};
 				}
 				if (message.options) status.options = message.options;
 				if (message.image) status.imageMeta = message.image;
@@ -1235,6 +1534,12 @@ import {
 				}));
 				return;
 			}
+			case 'tty-out': {
+				// The Worker wrote guest bytes into the OUT ring (event-driven
+				// pump; see OUT_NOTIFY in tty-layout.mjs).
+				pumpNow('tty-out');
+				return;
+			}
 			case 'stats': {
 				status.stats = message;
 				status.guestOutBytes = message.guestOutBytes;
@@ -1260,12 +1565,15 @@ import {
 				if (message.net) status.net = message.net;
 				note('guest exited rc=' + message.rc +
 					(message.error ? ' error=' + message.error : ''));
+				finished = true;
 				if (message.error) {
 					showExitError(message.error);
+					markGuestFault(message.error);
 					setState('FAILED');
 				} else {
 					setState('DONE');
 				}
+				renderLiveness();
 				return;
 			}
 			default:
@@ -1281,6 +1589,14 @@ import {
 		outRing = views.output;
 		Atomics.store(ctrl, I.COLS, status.cols);
 		Atomics.store(ctrl, I.ROWS, status.rows);
+		/* A fresh Worker is a fresh heartbeat: never carry the old one's stall
+		 * age into the new boot. */
+		lastBeat = -1;
+		lastBeatAt = Date.now();
+		lastOutAt = Date.now();
+		stallNoticeShown = false;
+		status.wedge = null;
+		status.guestFault = null;
 
 		try {
 			worker = new Worker(status.workerUrl, {
@@ -1292,15 +1608,25 @@ import {
 			return;
 		}
 		status.worker = true;
+		const epoch = ++workerEpoch;
 
-		worker.onmessage = (event) => handleMessage(event.data);
+		worker.onmessage = (event) => {
+			// A terminated Worker's queued messages must not touch the state of
+			// the one that replaced it.
+			if (epoch !== workerEpoch) return;
+			handleMessage(event.data);
+		};
 		worker.onerror = (event) => {
+			if (epoch !== workerEpoch) return;
 			const message = 'Worker error: ' + (event.message || 'unknown') +
 				(event.filename ? ' at ' + event.filename + ':' + event.lineno : '');
 			if (typeof event.preventDefault === 'function') event.preventDefault();
 			fail(message);
 		};
-		worker.onmessageerror = () => fail('Worker message could not be deserialized');
+		worker.onmessageerror = () => {
+			if (epoch !== workerEpoch) return;
+			fail('Worker message could not be deserialized');
+		};
 
 		worker.postMessage({
 			type: 'start',
@@ -1312,11 +1638,91 @@ import {
 			assetVersion: ASSET_VERSION,
 			net: status.netConfig,
 		});
-		note('worker started; SAB ' + TTY_LAYOUT.sabBytes + ' bytes ' +
+		note('worker started; SAB ' + TTY_LAYOUT.sabBytes + ' bytes (' +
+			TTY_LAYOUT.ctrlInts + ' control ints, incl. WORKER_BEAT/OUT_NOTIFY); ' +
 			status.cols + 'x' + status.rows + '; hostExec disabled; relay=' +
 			(status.netConfig.relayUrl || '(none)'));
 		setState('STARTING');
-		drainTimer = setInterval(drain, 8);
+		/* Backstop only; the terminal itself is driven by the Worker's
+		 * `tty-out` message (see pumpNow).  Same 200 ms budget as
+		 * web/x64-alpine: ~0.05 % of a core, and a hidden tab may throttle it
+		 * to 1/min without stalling output. */
+		drainTimer = setInterval(() => pumpNow('backstop'), PUMP_MS);
+	}
+
+	/* Tear the current Worker down and reset every page-side tty view.  This
+	 * is the only terminate path the page has: the guest cannot kill its own
+	 * Worker, and a call-free loop never returns to a point where any guest
+	 * code could run. */
+	function stopWorker() {
+		if (drainTimer) {
+			clearInterval(drainTimer);
+			drainTimer = null;
+		}
+		if (ctrl) {
+			try {
+				Atomics.store(ctrl, I.PAGE_CLOSED, 1);
+				Atomics.notify(ctrl, I.OUT_TAIL);
+				Atomics.notify(ctrl, I.IN_HEAD);
+			} catch { /* the old SAB is irrelevant now */ }
+		}
+		if (worker) {
+			try { worker.terminate(); } catch { /* already gone */ }
+			worker = null;
+		}
+		workerEpoch += 1;
+		status.worker = false;
+		ctrl = null;
+		inRing = null;
+		outRing = null;
+		workerSab = null;
+		pendingInput = [];
+		transcript = '';
+		localEcho = '';
+		lineText = '';
+		historyIndex = history.length;
+		historyDraft = '';
+		interactive = false;
+		interactiveCommand = '';
+		interactiveTail = '';
+		status.termBytes = 0;
+		status.stats = null;
+		status.exit = null;
+		status.error = null;
+		status.promptSeen = false;
+		status.wedge = null;
+		status.guestFault = null;
+		finished = false;
+		inputClosed = false;
+		lastBeat = -1;
+		lastBeatAt = Date.now();
+		lastOutAt = Date.now();
+		stallNoticeShown = false;
+		if (errBox) {
+			errBox.hidden = true;
+			errBox.textContent = '';
+		}
+		/* The new guest gets a clean screen: the old transcript would mix two
+		 * different root filesystems (the memfs reset loses apk-installed
+		 * packages), and the wedged command's output is no longer real. */
+		try {
+			if (typeof term.reset === 'function') term.reset();
+			else term.clear();
+		} catch { /* renderer-only */ }
+		render();
+	}
+
+	/* Restart = terminate + fresh Worker with the same image.  This is what the
+	 * HUD's 重启客机 button does, and the only recovery a wedged guest has. */
+	function restartGuest(reason) {
+		if (!status.sabAvailable) {
+			note('restart requested but SharedArrayBuffer is unavailable');
+			return false;
+		}
+		note('restart requested: ' + String(reason || 'HUD liveness notice'));
+		stopWorker();
+		startWorker();
+		return true;
 	}
 
 	window.addEventListener('beforeunload', () => {
@@ -1356,5 +1762,18 @@ import {
 	// served; either way Tab never writes bytes into the guest ring.
 	initCompletionPaths();
 	loadCompletionPaths();
+	/* Liveness: the HUD notice + "restart the guest" are the only actions this
+	 * page offers when the tty is not being consumed (see checkLiveness) or
+	 * the guest process tree is gone.  Never automatic. */
+	if (wedgeRestartBtn) {
+		wedgeRestartBtn.addEventListener('click', () => {
+			restartGuest('HUD 重启客机 button');
+		});
+	}
+	/* A message task is not a timer: when the tab comes back, drain before the
+	 * next 200 ms backstop tick instead of waiting for it. */
+	document.addEventListener('visibilitychange', () => {
+		if (!document.hidden) pumpNow('visibility');
+	});
 	startWorker();
 })();

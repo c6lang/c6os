@@ -38,6 +38,14 @@
 	#relay-save { background:#21262d; color:var(--fg); border:1px solid var(--line);
 	              border-radius:5px; padding:2px 9px; font:inherit; cursor:pointer; }
 	#net-hint { color:var(--dim); }
+	/* Liveness notice: only shown when the tty is not being read (typed bytes
+	   queued, Worker heartbeat frozen) or the guest is gone.  It is the one
+	   place the restart control lives, so it must never be hidden by a FAILED
+	   state. */
+	#wedge { color:#e5e510; display:inline-flex; gap:8px; align-items:center; }
+	#wedge[hidden] { display:none; }
+	#wedge-restart { background:#21262d; color:var(--fg); border:1px solid var(--line);
+	                 border-radius:5px; padding:2px 9px; font:inherit; cursor:pointer; }
 </style>
 <!-- GitHub Pages cannot send COOP/COEP; this registers itself only when the
      document is not already cross-origin isolated. -->
@@ -62,6 +70,16 @@
 	<span>tty <b id="kv-cols">-</b>&times;<b id="kv-rows">-</b></span>
 	<span>guest bytes <b id="kv-bytes">0</b></span>
 	<span>stage <b id="kv-stage">boot</b></span>
+	<!-- Liveness notice.  Shown when typed bytes are queued but the Worker
+	     heartbeat has been frozen for 4 s (nothing is reading the tty), or
+	     when the guest process tree is gone.  It never kills anything on its
+	     own: 重启客机 is the user's decision and the only way out of a
+	     call-free wasm spin. -->
+	<span id="wedge" hidden>
+		<span id="wedge-text"></span>
+		<button id="wedge-restart" type="button"
+			title="终止当前客机 Worker 并用同一镜像重新启动它。只在客机确实不读输入、或客机进程已经退出时使用：正在跑的命令会丢失，apk 装进内存的文件也会丢失（镜像会重新安装）。">重启客机</button>
+	</span>
 </div>
 <div class="rowline">
 	<span>relay <input id="relay-input" type="text" spellcheck="false"
@@ -80,9 +98,27 @@
 		<code>q</code>, <code>ESC</code> sequences and <code>Ctrl+C</code> reach
 		the guest immediately. In normal line editing, <code>Ctrl+C</code> is
 		also a real interrupt: the Worker's TTY line discipline consumes the
-		VINTR byte and signals the foreground guest process. The guest has no
-		kernel PTY, so it cannot echo for you. Guest fd 1/2 bytes come back
+		VINTR byte at the guest's <code>read(2)</code> or at the next syscall
+		boundary, and signals the foreground guest process. A loop that makes
+		<em>no</em> syscall at all (a pure wasm spin) can never take that
+		signal: the byte stays queued and only 重启客机 ends it. The guest has
+		no kernel PTY, so it cannot echo for you. Guest fd 1/2 bytes come back
 		through the output ring; click the terminal if it is not focused.
+	</p>
+	<p>
+		Watchdog: wasm has no preemption, so a guest loop that never calls an
+		import wedges the Worker while the page stays healthy. The page reads
+		the shared buffer instead of guessing: typed bytes still queued while
+		the Worker heartbeat has been frozen for 4 s mean nothing is reading
+		the tty. It then shows <code>客机 N 秒未读输入（M B 排队）</code> and a
+		<code>重启客机</code> button (terminate the Worker, boot the image
+		again). This is a tty-read policy, not a CPU limit &mdash; a long silent
+		computation shows the same notice; nothing is killed automatically, and
+		the restart loses the running command and everything
+		<code>apk add</code> wrote into the in-memory filesystem.
+		<code>Ctrl+\</code> and <code>Ctrl+Z</code> are not delivered: this page
+		has no SIGQUIT handling and no job control to resume a stopped guest,
+		so they are reported locally instead of being swallowed.
 	</p>
 	<p>
 		<code>help</code> (or <code>?</code>) shows the 48 BusyBox applets plus
@@ -137,6 +173,6 @@
 		apk-tools, musl, the wasm package and this page.
 	</p>
 </footer>
-<script type="module" src="./alpine-page.js?v=13"></script>
+<script type="module" src="./alpine-page.js?v=14"></script>
 </body>
 </html>

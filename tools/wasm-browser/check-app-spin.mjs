@@ -34,25 +34,34 @@
  *   not modified.
  *
  * ASSERTED (stable facts only)
- *   web/alpine:
+ *   web/alpine (shipped watchdog, ported from web/x64-alpine):
  *     1. the spin app starts (its first write reaches the terminal);
  *     2. the page's main thread is alive (a page setInterval keeps ticking,
  *        __ALPINE.status() answers, local echo still edits a line);
  *     3. the guest does not consume typed bytes while the app spins: after a
  *        submitted line, GUEST_IN_BYTES / READ_CALLS stay frozen and no
  *        prompt returns (measured for --hold-ms);
- *     4. Ctrl+C prints the page's local ^C and sends 0x03, but changes
- *        nothing in the guest (no signal, no prompt); ^\ and ^Z never even
- *        reach the input ring (the line editor drops them);
- *     5. there is no watchdog/restart control on this variant, so the only
- *        recovery is reloading the page — which does recover to a usable
- *        prompt (timed).
+ *     4. a call-free spin cannot be interrupted (no syscall = no signal
+ *        point): Ctrl+C is echoed, written to the ring and stays queued;
+ *        Ctrl+\ and Ctrl+Z are still not delivered (no VQUIT/VSUSP, no job
+ *        control), but the page explains both instead of swallowing them;
+ *     5. the 4 s liveness watchdog fires: typed bytes queued + frozen
+ *        WORKER_BEAT => #wedge shows the live age and queued byte count and
+ *        offers 重启客机; the text says the tty is not being read (not that
+ *        CPU is high), and the page never kills anything by itself;
+ *     6. 重启客机 (worker.terminate + fresh Worker) gives a usable prompt
+ *        back, clears the notice and ends the wedged loop; the apk-installed
+ *        app is gone (memfs reset, stated in the UI);
+ *     7. a syscall-rich spinner (write(2), no read(2)) keeps the Worker beat
+ *        moving (so the notice correctly stays hidden while its output
+ *        flows) and Ctrl+C reaches it as a real SIGINT -- the case the old
+ *        page could never interrupt.
  *   web/x64-alpine:
- *     6. a shell loop with no syscall wedges the Worker: the worker heartbeat
+ *     8. a shell loop with no syscall wedges the Worker: the worker heartbeat
  *        stops while the page keeps running;
- *     7. after a byte is typed, the 4 s watchdog notice (#wedge) appears with
+ *     9. after a byte is typed, the 4 s watchdog notice (#wedge) appears with
  *        the stall text, and Ctrl+C does not clear it or restore a prompt;
- *     8. clicking 重启客机 (worker.terminate + fresh Worker) yields a usable
+ *    10. clicking 重启客机 (worker.terminate + fresh Worker) yields a usable
  *        prompt again (timed), and the wedged loop is gone.
  *
  *   Anything that is a policy choice (how long is "too long", what default
@@ -73,6 +82,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { startPagesServer } from './serve-pages.mjs';
+/* The layout the page/Worker must agree on, imported from the page source (not
+ * duplicated here) so this check fails if the SAB contract drifts. */
+import { TTY_LAYOUT as ALPINE_LAYOUT } from '../../web/alpine/tty-layout.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -723,16 +735,32 @@ async function alpineWaitGuestText(cdp, needle, timeoutMs) {
 	return { ok: false, ms: Date.now() - started, text };
 }
 
-function alpineNoticeProbe() {
-	return `(() => {
-		const ids = ['wedge','wedge-text','wedge-restart','restart','spin-restart','stall'];
-		const found = ids.filter((id) => document.getElementById(id));
-		const text = (document.body && document.body.innerText) || '';
-		const watch = /未读|重启|stalled|no longer reading/i.test(text);
-		return { elements: found, noticeText: watch, hasStatusWatchdogField:
-			!!(window.__ALPINE && window.__ALPINE.status && 'wedge' in window.__ALPINE.status()) };
-	})()`;
-}
+/* The page's liveness notice is a HUD element, not terminal output: read only
+ * that element so the explanatory host line in the terminal (which does
+ * mention "CPU" to rule it out) cannot pollute the "is this a CPU claim?"
+ * assertion. */
+const ALPINE_LIVENESS = `(() => {
+	const el = document.getElementById('wedge');
+	const text = document.getElementById('wedge-text');
+	const btn = document.getElementById('wedge-restart');
+	const s = (window.__ALPINE && window.__ALPINE.status) ? window.__ALPINE.status() : {};
+	return {
+		hasWedgeEl: !!el,
+		visible: el ? el.hidden === false : false,
+		text: text ? text.textContent : null,
+		hasButton: !!btn,
+		buttonText: btn ? btn.textContent.trim() : null,
+		stallMs: s.stallMs,
+		pumpMs: s.pumpMs,
+		wedge: s.wedge || null,
+		guestFault: s.guestFault || null,
+		workerBeat: s.workerBeat,
+		beatAgeMs: s.beatAgeMs,
+		unreadInput: s.unreadInput,
+		state: s.state,
+		layout: s.layout || null,
+	};
+})()`;
 
 async function measureAlpine(apps) {
 	log('=== web/alpine: wasm32 user app in the shell Worker ===');
@@ -755,6 +783,44 @@ async function measureAlpine(apps) {
 		out.baselineMs = Date.now() - t0;
 		out.baselineGuestSaw = base.ok;
 		log('baseline: guest ran echo in ' + out.baselineMs + ' ms (guest-saw=' + out.baselineGuestSaw + ')');
+
+		/* Idle budget: the watchdog must cost nothing when the guest is healthy.
+		 * With the guest at a prompt the beat is never written, the pump only
+		 * does one SAB head read per 200 ms backstop (or one per tty-out
+		 * message), and there is no per-frame work.  Sample the whole browser
+		 * tree so the page cannot hide work in a child process. */
+		out.cpuIdle = await cpuWindow(6000, chrome.rootPid);
+		log('CPU at an idle prompt: total ' + out.cpuIdle.totalPct + '% of one core, hot ' +
+			JSON.stringify(out.cpuIdle.hot) + ' (the watchdog adds one SAB read per ' +
+			'200 ms backstop and no per-frame work)');
+		ok(out.cpuIdle.totalPct < 10,
+			'web/alpine: an idle page with a healthy guest stays near zero CPU (' +
+			out.cpuIdle.totalPct + '% of one core for the whole browser tree)');
+		/* The whole-tree figure is dominated by Chromium itself, so also measure
+		 * the page's own JS: TaskDuration from CDP Performance metrics (the
+		 * renderer main thread), which is what the watchdog could add. */
+		{
+			const metricOf = (resp) => {
+				const m = (resp.metrics || []).find((x) => x.name === 'TaskDuration');
+				return m ? m.value : null;
+			};
+			await chrome.cdp.send('Performance.enable');
+			const p0 = await chrome.cdp.send('Performance.getMetrics');
+			const idleStart = Date.now();
+			await sleep(6000);
+			const p1 = await chrome.cdp.send('Performance.getMetrics');
+			const secs = (Date.now() - idleStart) / 1000;
+			const d0 = metricOf(p0), d1 = metricOf(p1);
+			out.idleMainThreadPct = d0 === null || d1 === null
+				? null : Math.round(((d1 - d0) / secs) * 10000) / 100;
+			log('idle renderer main-thread script time: ' +
+				(out.idleMainThreadPct === null ? 'unavailable' :
+					out.idleMainThreadPct + '% of one core') +
+				' (TaskDuration over ' + Math.round(secs) + ' s)');
+			ok(out.idleMainThreadPct !== null && out.idleMainThreadPct <= 0.5,
+				'web/alpine: the watchdog costs <= 0.5 % of the renderer main thread ' +
+				'while the guest is idle (' + out.idleMainThreadPct + '%)');
+		}
 
 		/* install both apps with the repo's apk mechanism */
 		await alpineType(chrome.cdp,
@@ -784,26 +850,66 @@ async function measureAlpine(apps) {
 		log('spin started in ' + out.spinStartedMs + ' ms; state=' + afterStart.state +
 			' guestState=' + afterStart.guestState + ' stage=' + afterStart.stage);
 		/* Guest bytes stop here: everything the guest already wrote has been
-		 * drained by now (the page drains on every OUT-notify). */
+		 * drained by now (the pump runs on the Worker's tty-out message). */
 		const guestTextAtSpin = String(await evalInPage(chrome.cdp, ALPINE_GUEST));
 
-		/* freeze window: is anything consumed? */
+		/* Healthy guest: the watchdog must stay silent (it needs unread bytes),
+		 * and the HUD must already carry the control it will need.  The layout
+		 * numbers also prove the page and the bundle share one SAB contract
+		 * (WORKER_BEAT/OUT_NOTIFY appended; CTRL_BYTES 64 -> 72). */
+		const healthy = await evalInPage(chrome.cdp, ALPINE_LIVENESS);
+		out.healthy = {
+			hasWedgeEl: healthy.hasWedgeEl, hasButton: healthy.hasButton,
+			visible: healthy.visible, stallMs: healthy.stallMs, pumpMs: healthy.pumpMs,
+			layout: healthy.layout, beatAgeMs: healthy.beatAgeMs,
+			unreadInput: healthy.unreadInput, workerBeat: healthy.workerBeat,
+		};
+		log('healthy watchdog state: visible=' + healthy.visible +
+			' stallMs=' + healthy.stallMs + ' pumpMs=' + healthy.pumpMs +
+			' layout=' + JSON.stringify(healthy.layout) +
+			' beatAgeMs=' + healthy.beatAgeMs);
+		ok(healthy.hasWedgeEl === true && healthy.hasButton === true,
+			'web/alpine: the HUD carries a liveness notice and a 重启客机 button');
+		ok(healthy.visible === false && healthy.wedge === null,
+			'web/alpine: no stall notice while the guest is healthy and nothing is queued');
+		ok(healthy.stallMs === 4000,
+			'web/alpine: the watchdog budget is the same 4000 ms as web/x64-alpine (' +
+			healthy.stallMs + ' ms)');
+		ok(healthy.layout && healthy.layout.ctrlInts === ALPINE_LAYOUT.ctrlInts &&
+			healthy.layout.sabBytes === ALPINE_LAYOUT.sabBytes,
+			'web/alpine: page and Worker agree on the SAB layout with WORKER_BEAT/OUT_NOTIFY (' +
+			JSON.stringify(healthy.layout) + ', expected ' + ALPINE_LAYOUT.ctrlInts +
+			' ints / ' + ALPINE_LAYOUT.sabBytes + ' B)');
+
+		/* freeze window: is anything consumed?  The call-free spinner writes its
+		 * banner (one beat) and then never reaches the tty again.  Typed bytes
+		 * are echoed by the page but stay queued; the watchdog must say so. */
 		const holdStart = Date.now();
 		const samples = [];
+		let typedAt = 0;
+		let noticeAt = 0;
+		let live = healthy;
 		while (Date.now() - holdStart < HOLD_MS) {
 			const at = Math.round((Date.now() - holdStart) / 1000);
 			const s = await evalInPage(chrome.cdp, ALPINE_STATUS);
 			const ticks = await evalInPage(chrome.cdp, MAIN_TICKS_EXPR);
 			const hud = await evalInPage(chrome.cdp,
 				'({banner: document.getElementById("banner").textContent, stage: document.getElementById("kv-stage").textContent, bytes: document.getElementById("kv-bytes").textContent})');
+			live = await evalInPage(chrome.cdp, ALPINE_LIVENESS);
+			if (live.visible && !noticeAt) noticeAt = Date.now();
 			samples.push({
 				at, state: s.state, stage: s.stage, guestState: s.guestState,
 				guestOutBytes: s.guestOutBytes, guestInBytes: s.guestInBytes,
 				readCalls: s.readCalls, waitCalls: s.waitCalls,
-				mainTicks: ticks, banner: hud.banner, hudStage: hud.stage, hudBytes: hud.bytes,
+				workerBeat: s.workerBeat, beatAgeMs: s.beatAgeMs,
+				unreadInput: s.unreadInput, mainTicks: ticks,
+				banner: hud.banner, hudStage: hud.stage, hudBytes: hud.bytes,
+				noticeVisible: live.visible, noticeText: live.text, wedge: live.wedge,
 			});
-			if (at >= 2 && !samples.some((x) => x.localEcho !== undefined)) {
-				/* typed bytes that the page echoes locally but the guest never reads */
+			if (at >= 2 && !typedAt) {
+				typedAt = Date.now();
+				/* bytes the page echoes locally but the guest never reads: the
+				 * watchdog trigger. */
 				await alpineType(chrome.cdp, 'echo NEVERREAD');
 				const local = String(await evalInPage(chrome.cdp, ALPINE_LOCAL));
 				samples[samples.length - 1].localEcho = local.includes('echo NEVERREAD');
@@ -815,18 +921,14 @@ async function measureAlpine(apps) {
 				const afterCtrl = await evalInPage(chrome.cdp, ALPINE_STATUS);
 				const localCtrl = String(await evalInPage(chrome.cdp, ALPINE_LOCAL));
 				await alpineType(chrome.cdp, '\x1c\x1a');
-				const localBs = String(await evalInPage(chrome.cdp, ALPINE_LOCAL));
 				const afterBs = await evalInPage(chrome.cdp, ALPINE_STATUS);
 				samples[samples.length - 1].ctrl = {
 					ctrlCechoed: localCtrl.includes('^C'),
 					ctrlCguestInDelta: afterCtrl.guestInBytes - beforeCtrl.guestInBytes,
 					ctrlCreadDelta: afterCtrl.readCalls - beforeCtrl.readCalls,
-					ctrlBackslashZechoed: localBs.includes('\x1c') || localBs.includes('\x1a'),
 					ctrlBackslashZguestInDelta: afterBs.guestInBytes - afterCtrl.guestInBytes,
 					state: afterBs.state,
 				};
-				const notice = await evalInPage(chrome.cdp, alpineNoticeProbe());
-				samples[samples.length - 1].notice = notice;
 			}
 			await sleep(1000);
 		}
@@ -838,11 +940,37 @@ async function measureAlpine(apps) {
 		out.guestTextFrozen = guestTextEnd === guestTextAtSpin;
 		log('freeze window ' + Math.round(HOLD_MS / 1000) + ' s: guestInBytes ' +
 			first.guestInBytes + ' -> ' + last.guestInBytes + ', readCalls ' +
-			first.readCalls + ' -> ' + last.readCalls + ', main-thread ticks +' + out.mainThreadTicks +
-			', HUD banner ' + JSON.stringify(last.banner) + ' stage ' + JSON.stringify(last.hudStage) +
+			first.readCalls + ' -> ' + last.readCalls + ', main-thread ticks +' +
+			out.mainThreadTicks + ', HUD banner ' + JSON.stringify(last.banner) +
+			' stage ' + JSON.stringify(last.hudStage) +
 			', guest bytes frozen=' + out.guestTextFrozen);
-		out.notice = (samples.find((s) => s.notice) || {}).notice || null;
-		log('page notice elements: ' + JSON.stringify(out.notice));
+
+		/* The notice appears when the beat has been frozen for STALL_MS; the
+		 * last beat was the spin banner, so this is independent of --hold-ms.
+		 * If the hold window ended early, wait out the rest here. */
+		const noticeDeadline = Date.now() + 16000;
+		while ((!live || live.visible !== true) && Date.now() < noticeDeadline) {
+			await sleep(200);
+			live = await evalInPage(chrome.cdp, ALPINE_LIVENESS);
+			if (live.visible && !noticeAt) noticeAt = Date.now();
+		}
+		out.notice = {
+			visible: live.visible,
+			text: live.text,
+			buttonText: live.buttonText,
+			stallMs: live.stallMs,
+			wedge: live.wedge,
+			beatAgeMs: live.beatAgeMs,
+			unreadInput: live.unreadInput,
+			msFromTyped: noticeAt && typedAt ? noticeAt - typedAt : -1,
+			msFromSpin: noticeAt ? noticeAt - spinAt : -1,
+		};
+		log('watchdog notice: visible=' + live.visible +
+			' text=' + JSON.stringify(live.text) +
+			' button=' + JSON.stringify(live.buttonText) +
+			' wedge=' + JSON.stringify(live.wedge) +
+			' beatAge=' + live.beatAgeMs + ' unread=' + live.unreadInput +
+			' msFromSpin=' + out.notice.msFromSpin);
 
 		ok(out.mainThreadTicks > 50,
 			'web/alpine: the page main thread stays alive while the Worker spins (' +
@@ -857,92 +985,168 @@ async function measureAlpine(apps) {
 		ok(out.guestTextFrozen === true,
 			'web/alpine: no prompt and no command output appear while the app spins');
 		const ctrl = typed.ctrl || {};
-		ok(ctrl.ctrlCechoed === true && ctrl.ctrlCguestInDelta === 0 && ctrl.ctrlCreadDelta === 0,
-			'web/alpine: Ctrl+C is echoed as ^C and written to the input ring, but the guest never reads it (no SIGINT)');
-		ok(ctrl.ctrlBackslashZechoed === false && ctrl.ctrlBackslashZguestInDelta === 0,
-			'web/alpine: Ctrl+\\ and Ctrl+Z are dropped by the line editor and never reach the input ring');
-		ok(out.notice && Array.isArray(out.notice.elements) && out.notice.elements.length === 0 &&
-			out.notice.hasStatusWatchdogField === false,
-			'web/alpine: the page has no stall notice, restart control or watchdog status field');
+		/* This part genuinely cannot be fixed: a loop that makes no syscall has
+		 * no host poll point, so 0x03 stays queued and never becomes SIGINT. */
+		ok(ctrl.ctrlCechoed === true && ctrl.ctrlCguestInDelta === 0 &&
+			ctrl.ctrlCreadDelta === 0,
+			'web/alpine: Ctrl+C is echoed, written to the ring and NOT delivered to a ' +
+			'call-free spin (no syscall = no signal point) -- only a restart can end it');
+		ok(ctrl.ctrlBackslashZguestInDelta === 0,
+			'web/alpine: Ctrl+\\ and Ctrl+Z are still not delivered (no VQUIT/VSUSP, no job control)');
+		ok(out.notice.visible === true,
+			'web/alpine: the 4 s watchdog notice appears while the call-free spinner wedges the tty');
+		ok(out.notice.msFromSpin >= 0 && out.notice.msFromSpin <= 12000,
+			'web/alpine: notice appeared ' + out.notice.msFromSpin +
+			' ms after the spin started (4 s budget + slack)');
+		ok(/未读输入|没有读取/.test(String(out.notice.text || '')) &&
+			!/CPU/.test(String(out.notice.text || '')),
+			'web/alpine: the notice says the tty is not being read, not that CPU is high (' +
+			JSON.stringify(out.notice.text) + ')');
+		ok(String(out.notice.buttonText || '').includes('重启客机'),
+			'web/alpine: the notice offers 重启客机 (' + JSON.stringify(out.notice.buttonText) + ')');
+		ok(out.notice.wedge && out.notice.wedge.queued > 0 &&
+			out.notice.wedge.seconds >= 4,
+			'web/alpine: the notice state carries the live age and queued byte count (' +
+			JSON.stringify(out.notice.wedge) + ')');
+		ok(out.notice.wedge && out.notice.wedge.interrupt === true,
+			'web/alpine: the notice says the queued ^C itself could not be delivered');
+		ok(out.notice.beatAgeMs >= 4000 && out.notice.unreadInput > 0,
+			'web/alpine: status() exposes the frozen beat age (' + out.notice.beatAgeMs +
+			' ms) and the queued bytes (' + out.notice.unreadInput + ' B)');
 
 		/* CPU of the wedged Worker */
 		out.cpuWedged = await cpuWindow(8000, chrome.rootPid);
 		log('CPU while wedged: total ' + out.cpuWedged.totalPct + '% of one core, hot ' +
 			JSON.stringify(out.cpuWedged.hot) + ', chromium processes ' + out.cpuWedged.processes);
 
-		/* recovery: this variant has no terminate path, so reload the page */
-		log('recovery: there is no terminate/restart control; reloading the page');
-		const reloadAt = Date.now();
-		await chrome.cdp.send('Page.reload', { ignoreCache: true });
-		const boot2 = await alpineBoot(chrome.cdp, server.url, false);
+		/* recovery: the HUD's 重启客机 (worker.terminate + fresh Worker) is the
+		 * page's only terminate path, and it must work without a reload. */
+		const restartAt = Date.now();
+		await evalInPage(chrome.cdp, 'document.getElementById("wedge-restart").click()');
+		await waitFor(chrome.cdp, ALPINE_STATUS,
+			(s) => s && s.guestState === 1 && s.promptSeen === true,
+			BOOT_TIMEOUT_MS, 'restarted alpine prompt');
+		const promptAt = Date.now();
 		await evalInPage(chrome.cdp, MAIN_TICK_EXPR);
 		const t1 = Date.now();
-		await alpineType(chrome.cdp, 'echo AFTERRELOAD\r');
-		const after = await alpineWaitGuestText(chrome.cdp, 'AFTERRELOAD', 30000);
+		await alpineType(chrome.cdp, 'echo AFTERRESTART\r');
+		const after = await alpineWaitGuestText(chrome.cdp, 'AFTERRESTART', 30000);
 		out.recovery = {
-			kind: 'reload',
-			toPromptMs: boot2.bootMs,
-			toUsableMs: Date.now() - reloadAt,
+			kind: 'wedge-restart (worker.terminate + fresh Worker)',
+			toPromptMs: promptAt - restartAt,
+			toUsableMs: Date.now() - restartAt,
 			echoMs: Date.now() - t1,
 			ok: after.ok,
 			guestTextLength: String(await evalInPage(chrome.cdp, ALPINE_GUEST)).length,
 		};
-		log('reload recovery: prompt in ' + boot2.bootMs + ' ms, usable in ' +
-			out.recovery.toUsableMs + ' ms (echo ' + out.recovery.echoMs + ' ms, ok=' + after.ok + ')');
-		ok(after.ok, 'web/alpine: reloading the page recovers a usable guest prompt (' +
+		const liveAfterRestart = await evalInPage(chrome.cdp, ALPINE_LIVENESS);
+		out.noticeHiddenAfterRestart = liveAfterRestart.visible === false;
+		out.wedgeAfterRestart = liveAfterRestart.wedge;
+		const afterRestartGuest = String(await evalInPage(chrome.cdp, ALPINE_GUEST));
+		out.spinGoneAfterRestart = !afterRestartGuest.includes('spin: entered pure loop');
+		log('restart recovery: prompt in ' + out.recovery.toPromptMs + ' ms, usable in ' +
+			out.recovery.toUsableMs + ' ms (echo ' + out.recovery.echoMs + ' ms, ok=' +
+			after.ok + '), notice hidden=' + out.noticeHiddenAfterRestart +
+			', old spin gone=' + out.spinGoneAfterRestart);
+		ok(after.ok, 'web/alpine: 重启客机 recovers a usable guest prompt without a reload (' +
 			out.recovery.toUsableMs + ' ms)');
+		ok(out.noticeHiddenAfterRestart === true && out.wedgeAfterRestart === null,
+			'web/alpine: the stall notice clears after the restart');
+		ok(out.spinGoneAfterRestart === true,
+			'web/alpine: the wedged loop is gone after the restart');
 
-		/* with the fresh root, the apk packages are gone (memfs): prove the spin
-		 * app is not a persistent part of the image */
+		/* the fresh root is the image again: the apk-installed app was only in
+		 * memfs, and the page must not pretend otherwise */
 		await alpineType(chrome.cdp, 'ls /usr/bin/spin\r');
 		const gone = await alpineWaitGuestText(chrome.cdp, 'No such file', 15000);
-		out.spinGoneAfterReload = gone.ok;
-		log('after reload /usr/bin/spin is ' + (gone.ok ? 'gone (memfs reset)' : 'still present'));
-		ok(gone.ok, 'web/alpine: the app installed with apk lives in memfs and disappears on reload');
+		out.spinGoneAfterRestartMemfs = gone.ok;
+		log('after restart /usr/bin/spin is ' + (gone.ok ? 'gone (memfs reset)' : 'still present'));
+		ok(gone.ok, 'web/alpine: the app installed with apk lives in memfs and disappears on restart');
 
-		/* A syscall-rich spinner: write(2) every 200000 iterations.  On wasm32
-		 * the syscall traffic is visible on the OUT ring, but the Worker still
-		 * never returns to its event loop: input is consumed only by read(2),
-		 * and this app never calls read.  Reinstall first (memfs was reset). */
+		/* A syscall-rich spinner: write(2) every 200000 iterations.  Those writes
+		 * are host poll points, so the page's ^C can reach it as a real SIGINT
+		 * even though the loop never reads stdin -- the case the old page could
+		 * never interrupt.  It also keeps the Worker beat moving (every write
+		 * bumps it), so the stall notice correctly does NOT fire while its own
+		 * output still flows.  Reinstall first (the restart reset memfs). */
 		await alpineType(chrome.cdp, 'apk add --allow-untrusted --repository /repo/wasm spinio\r');
 		const reinstalled = await alpineWaitGuestText(chrome.cdp, '(1/1) Installing spinio', 60000);
 		const ioStartAt = Date.now();
 		await alpineType(chrome.cdp, 'spinio\r');
 		const ioEntered = await alpineWaitGuestText(chrome.cdp, 'spinio: entered write-loop', 15000);
-		await sleep(1000);
+		await sleep(1200);
 		const ioA = await evalInPage(chrome.cdp, ALPINE_STATUS);
 		const ticksA = await evalInPage(chrome.cdp, MAIN_TICKS_EXPR);
 		const ioTextA = String(await evalInPage(chrome.cdp, ALPINE_GUEST));
-		await sleep(6000);
+		/* queue a line the spinner never reads, then let it run longer than
+		 * the 4 s stall budget: the beat moves (writes), so no notice. */
+		await alpineType(chrome.cdp, 'echo IONEVER\r');
+		await sleep(5000);
 		const ioB = await evalInPage(chrome.cdp, ALPINE_STATUS);
 		const ioTextB = String(await evalInPage(chrome.cdp, ALPINE_GUEST));
-		await alpineType(chrome.cdp, 'echo IONEVER\r');
-		await sleep(500);
+		const ioLive = await evalInPage(chrome.cdp, ALPINE_LIVENESS);
+		/* ^C: taken by linux-host at the next syscall boundary and turned into
+		 * SIGINT for the foreground (spinning) process. */
+		const ctrlCAt = Date.now();
+		await alpineType(chrome.cdp, '\x03');
+		let promptBackMs = -1;
+		{
+			const deadline = Date.now() + 20000;
+			while (Date.now() < deadline) {
+				const text = String(await evalInPage(chrome.cdp, ALPINE_GUEST).catch(() => ''));
+				if (/# $/.test(text.slice(-8))) { promptBackMs = Date.now() - ctrlCAt; break; }
+				await sleep(100);
+			}
+		}
 		const ioC = await evalInPage(chrome.cdp, ALPINE_STATUS);
 		const ticksB = await evalInPage(chrome.cdp, MAIN_TICKS_EXPR);
+		const ioTextC = String(await evalInPage(chrome.cdp, ALPINE_GUEST));
+		await alpineType(chrome.cdp, 'echo AFTERINTR\r');
+		const afterIntr = await alpineWaitGuestText(chrome.cdp, 'AFTERINTR', 20000);
 		out.spinio = {
 			reinstalled: reinstalled.ok,
 			started: ioEntered.ok,
 			startMs: Date.now() - ioStartAt,
 			outBytesDelta: ioB.guestOutBytes - ioA.guestOutBytes,
-			inBytesDelta: ioC.guestInBytes - ioA.guestInBytes,
-			readCallsDelta: ioC.readCalls - ioA.readCalls,
+			beatBefore: ioA.workerBeat,
+			beatAfter: ioB.workerBeat,
+			beatAgeMs: ioLive.beatAgeMs,
+			unreadInput: ioLive.unreadInput,
+			noticeVisibleWhileWriting: ioLive.visible,
+			wedge: ioLive.wedge,
+			ctrlCMs: promptBackMs,
+			guestStateAfter: ioC.guestState,
+			neverRan: ioTextC.includes('IONEVER') === false,
 			mainTicks: ticksB - ticksA,
-			// the guest transcript still ends in the spinner's own dots, not a prompt
-			promptBack: /# $/.test(ioTextB.slice(-8)),
+			// the transcript before ^C still ends in the spinner's own dots
+			promptBeforeCtrlC: /# $/.test(ioTextB.slice(-8)),
 			textLen: ioTextB.length,
+			usable: afterIntr.ok,
 		};
-		log('spinio: outBytes +' + out.spinio.outBytesDelta + ', inBytes +' + out.spinio.inBytesDelta +
-			', readCalls +' + out.spinio.readCallsDelta + ', main ticks +' + out.spinio.mainTicks +
-			', promptBack=' + out.spinio.promptBack);
+		log('spinio: outBytes +' + out.spinio.outBytesDelta + ', beat ' +
+			out.spinio.beatBefore + ' -> ' + out.spinio.beatAfter +
+			' (age ' + out.spinio.beatAgeMs + ' ms, unread ' + out.spinio.unreadInput +
+			' B, notice=' + out.spinio.noticeVisibleWhileWriting + '), ^C -> prompt in ' +
+			promptBackMs + ' ms, next command usable=' + afterIntr.ok);
 		ok(out.spinio.started, 'web/alpine: the write-loop spinner starts');
 		ok(out.spinio.outBytesDelta > 0,
 			'web/alpine: the write-loop spinner keeps producing guest output (' +
-			out.spinio.outBytesDelta + ' bytes in 6 s, so the page looks alive)');
-		ok(out.spinio.inBytesDelta === 0 && out.spinio.readCallsDelta === 0,
-			'web/alpine: syscall traffic does not make the guest consume input (no read(2) in the loop)');
-		ok(out.spinio.promptBack === false,
+			out.spinio.outBytesDelta + ' bytes in 5 s, so the page looks alive)');
+		ok(out.spinio.promptBeforeCtrlC === false,
 			'web/alpine: no prompt returns while the write-loop spinner runs');
+		ok(out.spinio.beatAfter !== out.spinio.beatBefore &&
+			out.spinio.noticeVisibleWhileWriting === false,
+			'web/alpine: syscalls that write keep the Worker beat moving, so the stall ' +
+			'notice correctly does not fire while its output flows');
+		ok(out.spinio.unreadInput > 0,
+			'web/alpine: the typed line is still unread while the write-loop spinner runs (' +
+			out.spinio.unreadInput + ' B queued)');
+		ok(promptBackMs >= 0 && promptBackMs < 8000,
+			'web/alpine: Ctrl+C now reaches a spinning-but-syscalling app as SIGINT ' +
+			'(prompt in ' + promptBackMs + ' ms)');
+		ok(out.spinio.neverRan && out.spinio.usable,
+			'web/alpine: that was a real signal, not the queued line executing (next ' +
+			'command usable=' + afterIntr.ok + ')');
 	} finally {
 		await chrome.close();
 		await server.close();
@@ -1043,30 +1247,11 @@ async function measureX64() {
 		ok(mid.wedge === null && out.wedgeHiddenBeforeTyping === true,
 			'web/x64-alpine: before anything is typed the page reports no stall (watchdog needs unread bytes)');
 
-		/* Ctrl+C is the first thing a user tries.  It cannot reach the guest:
-		 * the tty host that would turn 0x03 into SIGINT runs inside the wedged
-		 * Worker, and the loop has no syscall boundary to deliver a signal at. */
-		const textBeforeCtrlC = String(await evalInPage(chrome.cdp, X64_TERM));
-		await x64Type(chrome.cdp, '\x03');
-		await sleep(1200);
-		const afterCtrlC = await evalInPage(chrome.cdp, X64_STATUS);
-		const textAfterCtrlC = String(await evalInPage(chrome.cdp, X64_TERM));
-		out.ctrlC = {
-			workerBeatBefore: mid.workerBeat,
-			workerBeatAfter: afterCtrlC.workerBeat,
-			guestStateBefore: mid.guestState,
-			guestStateAfter: afterCtrlC.guestState,
-			promptBack: /# $/.test(textAfterCtrlC.slice(-8)),
-			termGrew: textAfterCtrlC.length !== textBeforeCtrlC.length,
-			unreadInput: afterCtrlC.unreadInput,
-		};
-		ok(out.ctrlC.guestStateAfter === 1 && out.ctrlC.workerBeatAfter === out.ctrlC.workerBeatBefore &&
-			out.ctrlC.promptBack === false && out.ctrlC.termGrew === false,
-			'web/x64-alpine: Ctrl+C changes nothing (no signal, no output, no prompt, beat still frozen)');
-
-		/* The watchdog needs unread input; ^C above already queued one byte.
-		 * Measure how long until the notice appears. */
+		/* The stall watchdog is about a byte nothing reads.  Type an ordinary
+		 * one (^C is a keystroke with its own behaviour, measured below) and
+		 * measure how long the page takes to name the stall. */
 		const noticeAt = Date.now();
+		await x64Type(chrome.cdp, 'X');
 		let wedge = { hidden: null, text: null, restart: false };
 		let msToNotice = -1;
 		while (Date.now() - noticeAt < 15000) {
@@ -1133,35 +1318,128 @@ async function measureX64() {
 		ok(String(await evalInPage(chrome.cdp, X64_TERM)).includes('NEVERREAD') === false,
 			'web/x64-alpine: the wedged loop is gone after the restart');
 
-		/* Measurement only (no assertion): a syscall-rich lifted spinner.  Each
-		 * iteration runs ash's echo builtin with a redirection, so it makes
-		 * openat/write/close syscalls every time but writes no tty output.  If
-		 * the shipped build delivered tty input or a signal at every syscall
-		 * boundary, ^C would work here.  (There is no `yes` applet in this
-		 * 48-applet guest, so `yes > /dev/null` cannot be used.) */
+		/* Ctrl+C is the first thing a user tries against a wedged guest.  What
+		 * the page must guarantee is the outcome: the keystroke is honoured by
+		 * exactly one of two paths and never silently dropped —
+		 *   - the guest takes the byte at a host poll point (a preemptive build
+		 *     calls back into the host at loop back edges, so a loop with no
+		 *     syscall still has poll points and the loop stops in place), or
+		 *   - nothing ever reads it, and the page escalates it to a restart
+		 *     (`status().recovery.kind === 'interrupt-undeliverable'`).
+		 * Which one runs is a property of the shipped guest, so both are
+		 * measured and the path is reported; before the fixes neither happened
+		 * and the byte sat in the ring forever. */
+		await x64Type(chrome.cdp, 'while :; do :; done\r');
+		await sleep(1200);
+		const c0 = await evalInPage(chrome.cdp, X64_STATUS);
+		const cText0 = String(await evalInPage(chrome.cdp, X64_TERM));
+		await x64Type(chrome.cdp, '\x03');
+		await sleep(300);
+		const c1 = await evalInPage(chrome.cdp, X64_STATUS);
+		const cText1 = String(await evalInPage(chrome.cdp, X64_TERM));
+		const tookInGuest = c1.inTail > c0.inTail || c1.ttyEchoBytes > c0.ttyEchoBytes ||
+			c1.workerBeat !== c0.workerBeat || c1.guestOutBytes > c0.guestOutBytes;
+		out.ctrlC = {
+			workerBeatBefore: c0.workerBeat,
+			workerBeatAfter: c1.workerBeat,
+			guestStateBefore: c0.guestState,
+			guestStateAfter: c1.guestState,
+			promptBack: /# $/.test(cText1.slice(-8)),
+			termGrew: cText1.length !== cText0.length,
+			unreadBefore: c0.unreadInput,
+			unreadAfter: c1.unreadInput,
+			inTailBefore: c0.inTail, inTailAfter: c1.inTail,
+			echoBefore: c0.ttyEchoBytes, echoAfter: c1.ttyEchoBytes,
+			tookInGuest,
+			interruptQueued: c1.interruptQueued,
+			interruptGraceMs: c1.interruptGraceMs,
+		};
+		ok(c1.unreadInput >= c0.unreadInput + 1 || tookInGuest,
+			'web/x64-alpine: Ctrl+C reaches the guest input ring (unread ' + c0.unreadInput + ' -> ' +
+			c1.unreadInput + ', takenInGuest=' + tookInGuest + ')');
+		const escAt = Date.now();
+		let esc = null;
+		let promptAfterCtrlC = -1;
+		{
+			const deadline = Date.now() + 20000;
+			while (Date.now() < deadline) {
+				const t = String(await evalInPage(chrome.cdp, X64_TERM).catch(() => ''));
+				if (/# $/.test(t.slice(-8))) { promptAfterCtrlC = Date.now() - escAt; break; }
+				const st = await evalInPage(chrome.cdp, X64_STATUS).catch(() => null);
+				if (st && st.recovery && st.recovery.toPromptMs !== null) esc = st;
+				await sleep(100);
+			}
+		}
+		const escMs = Date.now() - escAt;
+		await x64Type(chrome.cdp, 'echo AFTERCTRLC\r');
+		const afterCtrlC = await x64WaitCount(chrome.cdp, 'AFTERCTRLC', 2, 20000);
+		const c2 = await evalInPage(chrome.cdp, X64_STATUS);
+		const honourPath = tookInGuest ? 'in-guest'
+			: (c2.recovery && c2.recovery.kind === 'interrupt-undeliverable' ? 'escalated' : 'dropped');
+		out.ctrlCEscalation = {
+			path: honourPath,
+			kind: c2.recovery ? c2.recovery.kind : null,
+			toPromptMs: promptAfterCtrlC,
+			elapsedMs: escMs,
+			graceMs: c2.recovery ? c2.recovery.graceMs : null,
+			usable: afterCtrlC.ok,
+			recovery: c2.recovery,
+		};
+		log('Ctrl+C into a syscall-free loop: path=' + honourPath + ', prompt in ' +
+			promptAfterCtrlC + ' ms, recovery=' + JSON.stringify(c2.recovery) +
+			', usable=' + afterCtrlC.ok);
+		ok(honourPath === 'in-guest' || honourPath === 'escalated',
+			'web/x64-alpine: the page never drops a Ctrl+C the guest did not read (' + honourPath +
+			(tookInGuest ? ': taken at a host poll point' : ': escalation kind ' +
+				(c2.recovery && c2.recovery.kind)) + ')');
+		ok(afterCtrlC.ok && promptAfterCtrlC >= 0 && promptAfterCtrlC < 20000,
+			'web/x64-alpine: Ctrl+C against a wedged guest ends at a usable prompt (' +
+			promptAfterCtrlC + ' ms, path ' + honourPath + ')');
+
+		/* A syscall-rich lifted spinner.  Each iteration runs ash's echo builtin
+		 * with a redirection, so it makes openat/write/close syscalls every time
+		 * but writes no tty output: those syscalls are host poll points, so the
+		 * adapter's Ctrl+C hook sees the byte and raises a real SIGINT for the
+		 * running shell (pid 1 included).  This is the case the old code could
+		 * never interrupt.  (There is no `yes` applet in this 48-applet guest,
+		 * so `yes > /dev/null` cannot be used.) */
 		const y1 = await evalInPage(chrome.cdp, X64_STATUS);
 		const yesAt = Date.now();
 		await x64Type(chrome.cdp, 'while :; do echo x > /dev/null; done\r');
 		await sleep(1500);
 		const y2 = await evalInPage(chrome.cdp, X64_STATUS);
+		const ctrlCAt = Date.now();
 		await x64Type(chrome.cdp, '\x03');
-		await sleep(1500);
+		let promptBackMs = -1;
+		try {
+			await waitFor(chrome.cdp, X64_TERM, (x) => typeof x === 'string' && /# $/.test(x.slice(-8)),
+				20000, 'prompt after Ctrl+C on the syscall-rich loop');
+			promptBackMs = Date.now() - ctrlCAt;
+		} catch { /* reported below */ }
 		const y3 = await evalInPage(chrome.cdp, X64_STATUS);
 		const yText = String(await evalInPage(chrome.cdp, X64_TERM));
+		await x64Type(chrome.cdp, 'echo AFTERYES\r');
+		const afterYes = await x64WaitCount(chrome.cdp, 'AFTERYES', 2, 20000);
 		out.syscallRich = {
 			beatBefore: y2.workerBeat, beatAfter: y3.workerBeat,
-			beatAgeBeforeMs: y2.beatAgeMs, beatAgeAfterMs: y3.beatAgeMs,
-			promptBack: /# $/.test(yText.slice(-8)),
+			promptBackMs,
+			recovery: y3.recovery,
 			wedge: y3.wedge, unreadInput: y3.unreadInput,
 			ctrlCMovedBeat: y3.workerBeat !== y2.workerBeat,
 			elapsedMs: Date.now() - yesAt,
+			usable: afterYes.ok,
 			textTail: yText.slice(-200),
 		};
-		log('syscall-rich `while :; do echo x > /dev/null; done`: beat ' +
-			y2.workerBeat + ' -> ' + y3.workerBeat +
-			', promptBack=' + out.syscallRich.promptBack +
-			', unreadInput=' + y3.unreadInput + ', wedge=' + JSON.stringify(y3.wedge) +
-			', beatAge=' + y2.beatAgeMs + ' -> ' + y3.beatAgeMs);
+		log('syscall-rich `while :; do echo x > /dev/null; done` + ^C: prompt in ' + promptBackMs +
+			' ms, beat ' + y2.workerBeat + ' -> ' + y3.workerBeat +
+			', recovery=' + JSON.stringify(y3.recovery) + ', usable=' + afterYes.ok +
+			', beatAge ' + y1.beatAgeMs + ' -> ' + y3.beatAgeMs);
+		ok(promptBackMs >= 0 && promptBackMs < 4000,
+			'web/x64-alpine: Ctrl+C now interrupts a syscall-taking shell loop (prompt in ' +
+			promptBackMs + ' ms)');
+		ok(afterYes.ok && y3.recovery === null && y3.guestState === 1,
+			'web/x64-alpine: that was a real SIGINT, not a restart (recovery ' +
+			JSON.stringify(y3.recovery) + ', next command ' + afterYes.ok + ')');
 	} finally {
 		await chrome.close();
 		await server.close();
