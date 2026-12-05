@@ -21,7 +21,7 @@
     {"path": "repo/wasm/wasm32/APKINDEX.tar.gz", "mode": "644", "size": 308, "sha256": "c4223fdf4412f143b5304cdb3bc3e4478b14054bf0ff4fc9eb8435424fee8360"},
     {"path": "repo/wasm/wasm32/hello-1.0-r0.apk", "mode": "644", "size": 3794, "sha256": "791eae1f02c1f185d6b5f3c0c61b1e24805267778da605080203dad80bd89b13"},
     {"path": "usr/bin/apk", "mode": "755", "size": 391996, "sha256": "41ed182b5c2b7c755f10749890a283aee9cd2933d264dc4b87390579bc42f371"},
-    {"path": "usr/bin/curl", "mode": "755", "size": 4299, "sha256": "70f09e33e106cfbdb3e66c96e6d479866b634977f08dc471db7b7b4146461425"}
+    {"path": "usr/bin/curl", "mode": "755", "size": 4305, "sha256": "e1e5830725cc80abd09ddc1509760360f72fdc73e7f8169df04e65829bc0d2b5"}
   ],
   "symlinks": [
     {"path": "bin/ash", "target": "busybox"},

@@ -201,7 +201,7 @@
 			"kind": "file",
 			"mode": "0644",
 			"bytes": 5189,
-			"sha256": "b6a8134b290fde335bcb5c84f577b38e4be49388cb24b80523f05bfa82b03c46",
+			"sha256": "bef8ae5167036f8f870c4e71d58dcdd2c6cfe8044c33822c010328c8387d9384",
 			"url": "image/image.json"
 		},
 		{
@@ -312,8 +312,8 @@
 			"path": "/usr/bin/curl",
 			"kind": "file",
 			"mode": "0755",
-			"bytes": 4299,
-			"sha256": "70f09e33e106cfbdb3e66c96e6d479866b634977f08dc471db7b7b4146461425",
+			"bytes": 4305,
+			"sha256": "e1e5830725cc80abd09ddc1509760360f72fdc73e7f8169df04e65829bc0d2b5",
 			"url": "image/usr/bin/curl"
 		},
 		{
