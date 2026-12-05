@@ -244,3 +244,48 @@ sha256sum -c tests/expected/default-artifacts.sha256   # 102/102
 页面两个客户机的 lift/link 配方见 `docs/x64lang-soft-mmu-page.md`（BusyBox
 `--lift-all --soft-mmu` + `X64_LINUX_ABI=1 X64_ENABLE_FORK=1 X64_SOFT_MMU=1`；
 agent `--soft-mmu` + `X64_LINUX_ABI=1 X64_SOFT_MMU=1` + 编译期 argv 头）。
+
+## 构建速度：`build-guest-fast.sh`（增量 + 并行拆分）
+
+提升后的 IR 很大（shell ~103 MB、agent ~1.16 GB），单发 `clang -Oz big.ll …` 每次都把
+整份 IR 的 `-O` 流水线重跑一遍。`build-guest-fast.sh` 把它拆成可缓存的阶段：
+
+```sh
+# 只改了 wasm/x64_runtime.c 之后的重建：缓存命中，只重编小 C + 重链
+tools/x64lang/build-guest-fast.sh --ir uya-agent-hostargv.ll --out uya-agent.wasm \
+    --agent --opt O1 --split 16 --jobs 8 --runtime-dir <tree>/wasm --gzip
+```
+
+实测（44 核 / 62 GB，详见 `docs/x64lang-build-speed.md`）：agent 冷构建
+**708 s / 整树峰值 27 GB**（单发同工作量约 49 CPU-min），改 runtime 后重链
+**4.5 s**（`--no-post-opt`，含 gzip 11.4 s）/ **46.7 s**（默认，含 37 s 的
+post-link `wasm-opt`）；shell `-O1` 比 `-Oz` 只大 1.07 % 却快 42 s。
+
+两个容易踩的点：
+
+- clang 对 wasm 目标在链接后会补一段 `wasm-opt <out> -O<level> -o <out>`（`-O0`
+  没有）。脚本默认复现它，因此**缓存路径的产物与单发 `clang -O1` 逐字节相同**
+  （sha256 `e17a82e4…`）；漏掉它会多出 ~44 KB name section、代码大约 +7 %。
+- 逐字节比较要求**输出文件名相同**：`wasm-ld` 会把输出名写进 name 段。
+
+另外提供 `mtime.py`（本机没有 `/usr/bin/time`，它报单进程与整树峰值 RSS）。
+
+## 从 Docker 镜像构建 guest：`tools/x64-docker-guest.mjs`
+
+镜像引用（docker.io/ghcr / `docker://` / `/v2/...` manifest URL）或 `--rootfs` /
+`--image-tar` → 选入口 ELF（`readelf` 校验 ELF64/x86-64，拒绝 `PT_INTERP` 动态 ELF 与
+stripped 二进制）→ `fix-start-sym.py` → `x64lang --lift-all --soft-mmu` →
+`build-guest-fast.sh` → `guest.wasm`（可 `--gzip`），并可把同一 rootfs 打成页面可上传的
+`.c6img.gz`（`--firmware`）。同一入口 ELF 的修符号产物放在稳定路径，第二次构建直接命中
+对象缓存（跳过 IR 的 `-Oz` 编译）。
+
+```sh
+# 入口必须是静态且未 strip 的 ELF（官方 busybox/alpine 不满足，见 docs）
+node tools/x64-docker-guest.mjs ghcr.io/org/static-app:tag --exe /usr/bin/app \
+    --out guest.wasm --gzip --firmware guest.c6img.gz
+node tools/x64-docker-guest.mjs --rootfs /tmp/bb-rootfs --exe /bin/busybox
+node tools/x64-docker-guest.test.mjs     # 端到端断言（adapter 里真跑 echo / --list）
+```
+
+用法、静态限制（官方 busybox/alpine 二进制要么动态要么 stripped）、实测计时与页面上传
+的配合见 `docs/x64lang-docker-guest.md`。
