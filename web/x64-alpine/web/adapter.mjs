@@ -45,7 +45,7 @@ const E = {
 	EPERM: -1, ENOENT: -2, EBADF: -9, EAGAIN: -11, EFAULT: -14, EBUSY: -16,
 	EEXIST: -17, ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22,
 	ENOSYS: -38, ENOTTY: -25, EIO: -5, EMSGSIZE: -90, ENOPROTOOPT: -92,
-	EOPNOTSUPP: -95, EAFNOSUPPORT: -97,
+	EOPNOTSUPP: -95, EAFNOSUPPORT: -97, EADDRNOTAVAIL: -99, ENOTCONN: -107,
 };
 
 const AT_FDCWD = -100;
@@ -262,7 +262,9 @@ function normName(nr) {
 		11: 'munmap', 12: 'brk', 13: 'rt_sigaction', 14: 'rt_sigprocmask',
 		16: 'ioctl', 20: 'writev', 21: 'access', 22: 'pipe', 28: 'madvise', 32: 'dup',
 		33: 'dup2', 35: 'nanosleep', 39: 'getpid', 41: 'socket', 42: 'connect',
-		44: 'sendto', 45: 'recvfrom', 54: 'setsockopt', 55: 'getsockopt',
+		43: 'accept', 44: 'sendto', 45: 'recvfrom', 49: 'bind', 50: 'listen',
+		51: 'getsockname', 52: 'getpeername', 54: 'setsockopt',
+		55: 'getsockopt',
 		56: 'clone', 57: 'fork', 58: 'vfork', 59: 'execve', 61: 'wait4',
 		60: 'exit', 63: 'uname', 72: 'fcntl', 79: 'getcwd', 83: 'mkdir',
 		0x434F5301: 'c6os_module_run',
@@ -444,6 +446,14 @@ export class Runtime {
 		 * are honest -ENOSYS for connect/send/recv.  With a relay, real
 		 * sockets stay on the kernel/net-bridge path. */
 		this.controlSockets = new Set();
+		/* Adapter-owned socket *names* (bind/getsockname/getpeername).
+		 * The wasm-linux ABI entry (abi/wasm-linux/wasm_syscall.c6) is a
+		 * closed list that stops at -ENOSYS and implements none of 49/51/52,
+		 * and the kernel's own INET stack is compiled out of the browser
+		 * build, so every socket fd of this page is one of the two kinds
+		 * above (relay socket / control socket) and this table is the only
+		 * record of a local or peer name.  It is local state: see sysBind. */
+		this.sockNames = new Map();
 		this.nextHostFd = 3;
 		/* X4d: argv/envp of the initial process, and later of every execve.
 		 * The lifted runtime asks through env.__x64_host_*; one module image can
@@ -546,6 +556,34 @@ export class Runtime {
 
 	_isControlSocket(fd) {
 		return this.controlSockets.has(fd | 0);
+	}
+
+	/* The per-fd name record used by bind/getsockname/getpeername.  Created
+	 * lazily; sysSocket() stamps the domain/type it was opened with so bind
+	 * can reject a sockaddr of the wrong family (Linux: EINVAL) instead of
+	 * recording a name the descriptor could never carry. */
+	_sockName(fd) {
+		const key = fd | 0;
+		let rec = this.sockNames.get(key);
+		if (!rec) {
+			rec = {
+				family: 0,        /* AF_* of socket(2): 0 = not recorded yet */
+				type: 0,          /* SOCK_STREAM / SOCK_DGRAM */
+				bound: false,
+				localAddr: null,  /* 4- or 16-byte address, null = unspecified */
+				localPort: 0,
+				unixPath: null,   /* sockaddr_un sun_path bytes, or null */
+				peerAddr: null,
+				peerPort: 0,
+				peerUnixPath: null,
+			};
+			this.sockNames.set(key, rec);
+		}
+		return rec;
+	}
+
+	_forgetSockName(fd) {
+		this.sockNames.delete(fd | 0);
 	}
 
 	async instantiateKernel() {
@@ -1125,6 +1163,14 @@ export class Runtime {
 			return self._isControlSocket(fd);
 		};
 
+		/* kernelCall() bumps the syscall counter for everything the kernel
+		 * answers; the adapter-only socket calls below never reach it, so they
+		 * record themselves here.  stats().syscalls then stays one complete
+		 * profile of what the guest asked for and who answered it. */
+		const bump = (nr) => {
+			counters.syscalls.set(nr, (counters.syscalls.get(nr) || 0) + 1);
+		};
+
 		function sysSocket(domainRaw, typeRaw, protocolRaw) {
 			const domain = Number(BigInt.asIntN(32, BigInt(domainRaw)));
 			const type = Number(BigInt.asIntN(32, BigInt(typeRaw)));
@@ -1136,28 +1182,244 @@ export class Runtime {
 			 * that answers the interface ioctls and close, and keeps
 			 * connect/send/recv at -ENOSYS. */
 			const wantControl = domain === 2 && baseType === 2;
+			let fd;
 			if (wantControl && !(self.socketHost && self.socketHost.enabled)) {
-				return BigInt(self._openControlSocket('AF_INET/SOCK_DGRAM, no relay'));
+				bump(41);
+				fd = self._openControlSocket('AF_INET/SOCK_DGRAM, no relay');
+			} else {
+				const ret = kernelCall(41, domainRaw, typeRaw, protocolRaw);
+				if (ret < 0) {
+					if (!wantControl || (ret !== E.ENOSYS && ret !== E.EOPNOTSUPP)) {
+						return BigInt(ret);
+					}
+					bump(41);
+					fd = self._openControlSocket('AF_INET/SOCK_DGRAM, relay refused');
+				} else {
+					fd = ret;
+				}
 			}
-			const ret = kernelCall(41, domainRaw, typeRaw, protocolRaw);
-			if (ret < 0 && wantControl &&
-				(ret === E.ENOSYS || ret === E.EOPNOTSUPP)) {
-				return BigInt(self._openControlSocket('AF_INET/SOCK_DGRAM, relay refused'));
+			/* Remember the family/type the descriptor was opened with: bind(2)
+			 * rejects a sockaddr of another family with -EINVAL, and
+			 * getsockname(51) needs to know which sockaddr layout to write. */
+			const rec = self._sockName(fd);
+			rec.family = domain;
+			rec.type = baseType;
+			return BigInt(fd);
+		}
+
+		/* ---- bind(49) / getsockname(51) / getpeername(52) ----------------
+		 * The browser build has no kernel-side socket names: the wasm-linux
+		 * ABI entry (abi/wasm-linux/wasm_syscall.c6) is a closed list that
+		 * ends in -ENOSYS for 49/51/52, and linux/socket.c's INET name
+		 * functions are under C6OS_NET=0 for this port, so the kernel cannot
+		 * answer even for an fd it owns.  Every socket fd of this page is a
+		 * relay socket (SocketHost) or a no-relay control socket, so the
+		 * adapter keeps the names itself.
+		 *
+		 * Honesty boundary: nothing here invents reachability.  bind()
+		 * records a *local* name only (an address the sandbox cannot own is
+		 * -EADDRNOTAVAIL), the relay's net.bind() is the documented no-op of
+		 * net-bridge.mjs (the worker protocol has no listen side), and
+		 * listen()/accept() stay -ENOSYS.
+		 *
+		 * Sign: `E` holds the negative errno the kernel and the host imports
+		 * use, so an adapter-answered failure is `BigInt(E.Exxx)` -- the guest
+		 * runtime passes the value straight to musl, which reads musl's usual
+		 * -errno. (The older `-E.*` spelling in this file is a different,
+		 * pre-existing convention in paths the shipped guest does not hit.)
+		 */
+		const AF_UNIX = 1;
+		const AF_INET = 2;
+		const AF_INET6 = 10;
+		const SOCKADDR_IN = 16;       /* sizeof(struct sockaddr_in) */
+		const SOCKADDR_IN6 = 28;      /* sizeof(struct sockaddr_in6) */
+		const SUN_PATH_MAX = 108;     /* sizeof(((struct sockaddr_un *)0)->sun_path) */
+		/* Deterministic ephemeral port for bind(0): 40000 + fd is stable
+		 * across runs of the same guest and inside 1024..65535. */
+		const EPHEMERAL_BASE = 40000;
+		const EPHEMERAL_SPAN = 20000;
+
+		const isSocketFd = (fd) => socketIsControl(fd) ||
+			!!(self.socketHost && self.socketHost.has(fd));
+
+		const ephemeralPort = (fd) => EPHEMERAL_BASE + ((fd | 0) % EPHEMERAL_SPAN);
+
+		const bytesAreAny = (b) => b.every((v) => v === 0);
+		const bytesAreLoopback = (b) => b.length === 4
+			? b[0] === 127
+			: b.slice(0, 15).every((v) => v === 0) && b[15] === 1;
+
+		/** Decode a guest sockaddr into plain bytes; never yields a pointer. */
+		function readSockaddr(addr, len) {
+			if (!addr) return { err: E.EFAULT };
+			if (len < 2) return { err: E.EINVAL };
+			if (!guestRangeOk(addr, Math.min(len, 2))) return { err: E.EFAULT };
+			const dv = new DataView(guestMemoryRef.mem.buffer);
+			const gb = guestBytes();
+			const family = dv.getUint16(addr, true);
+			const port = dv.getUint16(addr + 2, false);
+			if (family === AF_UNIX) {
+				if (!guestRangeOk(addr, Math.min(len, 2 + SUN_PATH_MAX))) {
+					return { err: E.EFAULT };
+				}
+				const n = Math.min(Math.max(0, len - 2), SUN_PATH_MAX);
+				return { family, port: 0, addr: null, unixPath: gb.slice(addr + 2, addr + 2 + n) };
 			}
-			return BigInt(ret);
+			if (family !== AF_INET && family !== AF_INET6) {
+				return { err: E.EAFNOSUPPORT };
+			}
+			const size = family === AF_INET6 ? SOCKADDR_IN6 : SOCKADDR_IN;
+			if (len < size) return { err: E.EINVAL };
+			if (!guestRangeOk(addr, size)) return { err: E.EFAULT };
+			const off = family === AF_INET6 ? 8 : 4;
+			return {
+				family, port,
+				addr: gb.slice(addr + off, addr + off + (family === AF_INET6 ? 16 : 4)),
+				unixPath: null,
+			};
+		}
+
+		/** Write a sockaddr back into the guest's own memory. */
+		function writeSockaddr(addr, family, bytes, port, unixPath) {
+			const dv = new DataView(guestMemoryRef.mem.buffer);
+			const gb = guestBytes();
+			dv.setUint16(addr, family, true);
+			if (family === AF_UNIX) {
+				const path = unixPath || new Uint8Array(0);
+				gb.fill(0, addr + 2, addr + 2 + SUN_PATH_MAX);
+				gb.set(path.subarray(0, SUN_PATH_MAX), addr + 2);
+				return 2 + path.length;
+			}
+			dv.setUint16(addr + 2, port & 0xffff, false);
+			if (family === AF_INET6) {
+				gb.fill(0, addr + 4, addr + 28);       /* flowinfo + scope_id */
+				gb.set(bytes && bytes.length === 16 ? bytes : new Uint8Array(16), addr + 8);
+				return SOCKADDR_IN6;
+			}
+			gb.set(bytes && bytes.length === 4 ? bytes : new Uint8Array(4), addr + 4);
+			gb.fill(0, addr + 8, addr + 16);         /* sin_zero */
+			return SOCKADDR_IN;
+		}
+
+		function sysBind(fdRaw, addrRaw, lenRaw) {
+			bump(49);
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			const addr = ptrOf(addrRaw);
+			const len = lenOf(lenRaw);
+			if (addr === null || len === null) return BigInt(E.EFAULT);
+			if (!isSocketFd(fd)) return BigInt(E.EBADF);
+			const sa = readSockaddr(addr, len);
+			if (sa.err) return BigInt(sa.err);
+			const rec = self._sockName(fd);
+			if (rec.bound) return BigInt(E.EINVAL);      /* Linux: rebind */
+			if (rec.family && rec.family !== sa.family) return BigInt(E.EINVAL);
+			/* Only an address this sandbox can really own is accepted: the
+			 * wildcard or loopback.  A remote address is not a local bind. */
+			if (sa.family === AF_INET || sa.family === AF_INET6) {
+				if (!bytesAreAny(sa.addr) && !bytesAreLoopback(sa.addr)) {
+					return BigInt(E.EADDRNOTAVAIL);
+				}
+			}
+			/* A relay socket goes through the bridge's documented no-op
+			 * bind(): the worker owns no local port, and a failure there is
+			 * the worker's answer, not a locally faked success. */
+			if (self.socketHost && self.socketHost.has(fd) && self.net &&
+				typeof self.net.bind === 'function') {
+				const host = sa.family === AF_INET
+					? sa.addr.join('.') : '';
+				const nret = self.net.bind(fd, host, sa.port);
+				if (nret < 0) return BigInt(nret);
+			}
+			rec.bound = true;
+			rec.localAddr = sa.addr;
+			rec.localPort = sa.port || ephemeralPort(fd);
+			rec.unixPath = sa.unixPath;
+			self.log(`[socket] bind fd=${fd} family=${sa.family} ` +
+				`port=${rec.localPort}${sa.port ? '' : ' (ephemeral)'}`);
+			return 0n;
+		}
+
+		function sockNameOf(fdRaw, addrRaw, lenpRaw, wantPeer) {
+			bump(wantPeer ? 52 : 51);
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			if (!isSocketFd(fd)) return BigInt(E.EBADF);
+			const addr = ptrOf(addrRaw);
+			const lenp = ptrOf(lenpRaw);
+			if (addr === null || lenp === null || addr === 0 || lenp === 0) {
+				return BigInt(E.EFAULT);
+			}
+			if (!guestRangeOk(lenp, 4)) return BigInt(E.EFAULT);
+			const dv = new DataView(guestMemoryRef.mem.buffer);
+			const cap = dv.getUint32(lenp, true);
+			const rec = self._sockName(fd);
+			const family = rec.family || AF_INET;
+			let bytes;
+			let port;
+			let unixPath;
+			if (wantPeer) {
+				if (!rec.peerPort && !rec.peerUnixPath) return BigInt(E.ENOTCONN);
+				bytes = rec.peerAddr;
+				port = rec.peerPort;
+				unixPath = rec.peerUnixPath;
+			} else {
+				bytes = rec.localAddr;
+				port = rec.localPort;
+				unixPath = rec.unixPath;
+			}
+			const size = family === AF_UNIX
+				? 2 + (unixPath ? unixPath.length : 0)
+				: (family === AF_INET6 ? SOCKADDR_IN6 : SOCKADDR_IN);
+			if (cap < size) return BigInt(E.EINVAL);
+			if (!guestRangeOk(addr, size)) return BigInt(E.EFAULT);
+			const written = writeSockaddr(addr, family, bytes, port, unixPath);
+			dv.setUint32(lenp, written, true);
+			return 0n;
+		}
+
+		function sysGetsockname(fd, addrRaw, lenpRaw) {
+			return sockNameOf(fd, addrRaw, lenpRaw, false);
+		}
+
+		function sysGetpeername(fd, addrRaw, lenpRaw) {
+			return sockNameOf(fd, addrRaw, lenpRaw, true);
 		}
 
 		function sysConnect(fd, addrRaw, addrLenRaw) {
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const addr = ptrOf(addrRaw);
 			const addrLen = lenOf(addrLenRaw);
-			if (addr === null || addrLen === null) return BigInt(-E.EFAULT);
-			if (addrLen < 16) return BigInt(-E.EINVAL);
-			if (!guestRangeOk(addr, addrLen)) return BigInt(-E.EFAULT);
+			if (addr === null || addrLen === null) return BigInt(E.EFAULT);
+			if (addrLen < 16) return BigInt(E.EINVAL);
+			if (!guestRangeOk(addr, addrLen)) return BigInt(E.EFAULT);
 			const copy = Math.min(addrLen, 128);
 			kernelMem().fill(0, S_SOCKADDR, S_SOCKADDR + copy);
 			kernelMem().set(guestBytes().subarray(addr, addr + copy), S_SOCKADDR);
-			return BigInt(kernelCall(42, fd, S_SOCKADDR, addrLen));
+			const ret = kernelCall(42, fd, S_SOCKADDR, addrLen);
+			if (ret === 0) {
+				/* Linux implicitly binds an unbound socket before it connects.
+				 * The peer is the guest's own sockaddr; the local name is the
+				 * loopback identity of the relay hop, which is where the
+				 * browser socket really terminates. */
+				const fdv = Number(BigInt.asIntN(32, BigInt(fd)));
+				const sa = readSockaddr(addr, addrLen);
+				const rec = self._sockName(fdv);
+				if (!sa.err) {
+					rec.peerAddr = sa.addr;
+					rec.peerPort = sa.port;
+					rec.peerUnixPath = sa.unixPath;
+					rec.family = sa.family;
+				}
+				if (!rec.localPort) {
+					rec.localPort = ephemeralPort(fdv);
+				}
+				if (!rec.localAddr || bytesAreAny(rec.localAddr)) {
+					/* The browser socket terminates at the page's own relay
+					 * hop, so its local identity is loopback.  This is the only
+					 * address this sandbox can honestly claim. */
+					rec.localAddr = new Uint8Array([127, 0, 0, 1]);
+				}
+			}
+			return BigInt(ret);
 		}
 
 		function sysSendto(fd, bufRaw, lenRaw, flagsRaw, addrRaw, addrLenRaw) {
@@ -1511,6 +1773,60 @@ export class Runtime {
 			return 0n;
 		}
 
+		/* ---- poll(2) and adapter-only control sockets ---------------------
+		 * A control socket (see _openControlSocket) is a descriptor the adapter
+		 * answers itself because no socket exists behind it in the kernel: it
+		 * is there so ifconfig can run its interface ioctls, and every data
+		 * path on it stays -ENOSYS (connect/sendto/recvfrom, socketIsControl
+		 * above).  Nothing can ever make one ready, and the kernel's poll does
+		 * not even know the object: it answers 0 ("timeout") immediately, on
+		 * every call, forever, without spending the requested time.
+		 *
+		 * That combination wedges musl's resolver.  res_msend.c waits in
+		 *     for (; t2-t0 < timeout; t2 = mtime())
+		 *         if (poll(pfd, nqueries+1, t1+retry_interval-t2) <= 0) continue;
+		 * with mtime() = CLOCK_MONOTONIC in milliseconds, so `poll() <= 0`
+		 * only makes it loop again -- the resolver's only deadline is the
+		 * clock.  In this cooperative build the clock is the kernel tick
+		 * counter, which advances only when the guest waits on it through
+		 * nanosleep(2) (os_tick_advance); a forwarded poll never does.  With
+		 * no relay, `curl -sS http://example.com/` and `wget
+		 * http://example.com/` therefore burned 100% CPU in ~2900 identical
+		 * poll([-1,3], 2500) = 0 calls and never reached the 5 s deadline.
+		 * (-ENOSYS and POLLERR|POLLHUP were tried and are worse: musl's loop
+		 * continues on either, so it stays just as unbounded.)
+		 *
+		 * So classify the wait set first, and give a wait that cannot be
+		 * satisfied the one honest poll answer: a *timeout*.  revents stay 0,
+		 * the call returns 0, and the requested time is spent the way this
+		 * kernel models time -- by handing it the same struct timespec
+		 * nanosleep(2) advances the tick counter with.  CLOCK_MONOTONIC then
+		 * really does pass the caller's deadline: the resolver gives up with
+		 * EAI_AGAIN after two waits, no wall-clock stall and no busy loop.
+		 *
+		 * A set that mixes a control socket with real descriptors (tty, pipe,
+		 * relay socket, file) keeps the kernel's own wait for those, and the
+		 * control row reports POLLERR|POLLHUP -- Linux reports those
+		 * unconditionally for a socket whose transport is gone, so the caller
+		 * can stop waiting on that one descriptor.  Relay-backed sockets are
+		 * SocketHost descriptors, never control sockets, so their poll path is
+		 * untouched; so are pipes, tty and regular files. */
+		const POLLERR = 0x8;
+		const POLLHUP = 0x10;
+
+		/* Spend `ms` of the kernel's virtual time, exactly as nanosleep(2)
+		 * spends it (abi/wasm-linux/wasm_syscall.c6: os_tick_advance(ticks)),
+		 * so every clock_gettime(CLOCK_MONOTONIC) the caller makes afterwards
+		 * sees the timeout it asked poll() for. */
+		function pollSpendVirtualTime(ms) {
+			const sec = Math.floor(ms / 1000);
+			const nsec = Math.round((ms - sec * 1000) * 1000000);
+			const dv = new DataView(kernelMem().buffer);
+			dv.setBigInt64(S_AUX, BigInt(sec), true);
+			dv.setBigInt64(S_AUX + 8, BigInt(nsec), true);
+			kernelCall(35, S_AUX, 0);
+		}
+
 		function sysPoll(fdsRaw, nfdsRaw, timeoutRaw) {
 			const fds = ptrOf(fdsRaw);
 			if (fds === null) return BigInt(-E.EFAULT);
@@ -1518,6 +1834,29 @@ export class Runtime {
 			if (nfds === null || nfds > S_DATA_CAP / 8) return BigInt(-E.EFAULT);
 			const bytes = nfds * 8;
 			if (bytes > 0 && !guestRangeOk(fds, bytes)) return BigInt(-E.EFAULT);
+			/* One pass over the guest's struct pollfd array: an entry with a
+			 * negative fd is ignored by poll(2), and every non-negative fd is
+			 * either an adapter-only control socket or a real descriptor. */
+			const pfd = bytes > 0 ? new DataView(guestBytes().buffer) : null;
+			let live = 0;
+			let control = 0;
+			for (let i = 0; i < nfds; i += 1) {
+				const fd = pfd.getInt32(fds + i * 8, true);
+				if (fd < 0) continue;
+				live += 1;
+				if (self._isControlSocket(fd)) control += 1;
+			}
+			if (control > 0 && control === live) {
+				bump(7);                    /* adapter-answered, not kernel */
+				/* 0 ms is a readiness probe and must not consume time; a
+				 * negative (infinite) wait cannot be honored on a descriptor
+				 * that will never be ready, so it spends one bounded slice and
+				 * reports the timeout for the caller to re-poll. */
+				const timeoutMs = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
+				if (timeoutMs > 0) pollSpendVirtualTime(timeoutMs);
+				else if (timeoutMs < 0) pollSpendVirtualTime(250);
+				return 0n;
+			}
 			if (bytes > 0) kernelMem().set(guestBytes().subarray(fds, fds + bytes), S_DATA);
 			self._pollCtx = {
 				nfds,
@@ -1530,6 +1869,21 @@ export class Runtime {
 				self._pollCtx = null;
 			}
 			if (ret > 0 && bytes > 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + bytes), fds);
+			if (control > 0 && ret >= 0) {
+				/* Mixed set: the kernel's revents are in the guest array and
+				 * the control rows are still 0, so write POLLERR|POLLHUP
+				 * there and count them as ready.  (The kernel never counts a
+				 * control fd as ready, so this cannot double count.) */
+				const gdv = new DataView(guestBytes().buffer);
+				let marked = 0;
+				for (let i = 0; i < nfds; i += 1) {
+					const fd = gdv.getInt32(fds + i * 8, true);
+					if (fd < 0 || !self._isControlSocket(fd)) continue;
+					gdv.setInt16(fds + i * 8 + 6, POLLERR | POLLHUP, true);
+					marked += 1;
+				}
+				return BigInt(ret + marked);
+			}
 			return BigInt(ret);
 		}
 
@@ -1806,6 +2160,17 @@ export class Runtime {
 				case 280: return sysUtimensat(a[0], a[1], a[2], a[3]);
 				case 41: return sysSocket(a[0], a[1], a[2]);
 				case 42: return sysConnect(a[0], a[1], a[2]);
+				case 49: return sysBind(a[0], a[1], a[2]);
+				case 51: return sysGetsockname(a[0], a[1], a[2]);
+				case 52: return sysGetpeername(a[0], a[1], a[2]);
+				/* Server sockets are a documented browser boundary: the relay
+				 * protocol is client-only, so a socket fd gets the adapter's
+				 * honest -ENOSYS instead of a kernel round trip that can only
+				 * fail differently. */
+				case 43:
+				case 50:
+					return BigInt(isSocketFd(Number(BigInt.asIntN(32, BigInt(a[0]))))
+						? E.ENOSYS : kernelCall(nr, a[0], a[1], a[2]));
 				case 44: return sysSendto(a[0], a[1], a[2], a[3], a[4], a[5]);
 				case 45: return sysRecvfrom(a[0], a[1], a[2], a[3], a[4], a[5]);
 				case 54: return sysSetsockopt(a[0], a[1], a[2], a[3], a[4]);
@@ -1833,6 +2198,9 @@ export class Runtime {
 				case 8: return BigInt(kernelCall(8, a[0], a[1], a[2]));
 				case 3: {
 					const fd = Number(BigInt.asIntN(32, a[0]));
+					/* The adapter's name record dies with the descriptor:
+					 * a later open()/socket() may reuse the number. */
+					self._forgetSockName(fd);
 					if (self._isControlSocket(fd)) {
 						/* Adapter-owned socket: close it and give the pool slot
 						 * back (the kernel never marked it, so there is no

@@ -22,19 +22,17 @@
  IF_SHA3SUM(APPLET_NOEXEC(sha3sum, md5_sha1_sum, BB_DIR_USR_BIN, BB_SUID_DROP, sha3sum))
 --- a/shell/ash.c
 +++ b/shell/ash.c
-@@ -6852,7 +6852,9 @@
- static ALWAYS_INLINE NORETURN void
+@@ -6853,7 +6853,9 @@
  evaltreenr(union node *n, int flags)
  {
--	evaltree(n, flags);
+ 	evaltree(n, flags);
 -	bb_unreachable(abort());
--	/* NOTREACHED */
-+	evaltree(n, flags);
 +	/* X4f: EV_EXIT returns normally from evaltree() on this lift; abort()'s
 +	 * privileged hlt is not executable, so end the process with the status. */
 +	_exit((int)(unsigned char)exitstatus);
-+	/* NOTREACHED */
+ 	/* NOTREACHED */
  }
+ 
 @@ -9803,7 +9805,11 @@
  	}
  	if (flags & EV_EXIT) {
@@ -61,19 +59,39 @@
  	return 0;
  }
  
-@@ -10738,6 +10748,22 @@
+@@ -10738,6 +10748,42 @@
  static int FAST_FUNC sleepcmd(int argc, char **argv)  { return sleep_main(argc, argv); }
  #endif
  
 +/* X4c: `uya-agent` shell builtin.  The command is handled entirely inside the
 + * guest ash process: it issues the c6os module-run syscall, whose host side
 + * (web/adapter.mjs) drives c6os_module_load -> start -> scheduler -> exit for
-+ * the prebuilt build/uya-agent-tui.wasm image.  The module argv is baked into
-+ * the guest wasm at build time, so no guest pointers cross this boundary. */
++ * the prebuilt build/uya-agent-tui.wasm image.  The command's own argv and the
++ * exported shell environment cross the boundary as guest pointers; the host
++ * copies the strings out of this instance's linear memory before it creates
++ * the module instance, so the TUI sees `uya-agent --base-url ...` and
++ * `UYA_AGENT_BASE_URL=... uya-agent` exactly as typed. */
 +#define C6OS_NR_MODULE_RUN 0x434F5301L
 +static int FAST_FUNC uyaagentcmd(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
 +{
-+	int rc = (int)syscall(C6OS_NR_MODULE_RUN, 0, 0, 0, 0, 0, 0);
++	char **sv_environ = environ;
++	char **envp;
++	int envc = 0;
++	int rc;
++
++	/* ash keeps the C-level `environ` at the process's *initial* environment:
++	 * `export` and `VAR=VAL cmd` only mark entries in vartab (the nofork-applet
++	 * path below rebuilds the vector for the same reason).  Build the exported
++	 * vector here so `export UYA_AGENT_BASE_URL=...` and
++	 * `UYA_AGENT_BASE_URL=... uya-agent` both reach the module. */
++	environ = listvars(VEXPORT, VUNSET, /*strlist:*/ NULL, /*end:*/ NULL);
++	envp = environ;
++	if (envp)
++		while (envp[envc])
++			envc++;
++	rc = (int)syscall(C6OS_NR_MODULE_RUN, (long)argv, (long)argc,
++	                  (long)envp, (long)envc, 0, 0);
++	environ = sv_environ;
 +	if (rc < 0) {
 +		bb_error_msg("uya-agent: c6os module run failed");
 +		return 126;
@@ -84,7 +102,7 @@
  /* Keep these in proper order since it is searched via bsearch() */
  static const struct builtincmd builtintab[] = {
  	{ BUILTIN_SPEC_REG      "."       +1, dotcmd     },
-@@ -10831,6 +10857,7 @@
+@@ -10831,6 +10877,7 @@
  	{ BUILTIN_REGULAR       "unalias" +1, unaliascmd },
  #endif
  	{ BUILTIN_SPEC_REG      "unset"   +1, unsetcmd   },
@@ -92,7 +110,7 @@
  	{ BUILTIN_REGULAR       "wait"    +1, waitcmd    },
  };
  
-@@ -14295,13 +14322,12 @@
+@@ -14295,13 +14342,12 @@
  	if (argv[1])
  		savestatus = number(argv[1]);
  

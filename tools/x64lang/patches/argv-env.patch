@@ -1,0 +1,89 @@
+diff -ruN '--exclude=build' '--exclude=.git' x64lang-final/x64lang/wasm/x64_runtime.c argv-env/x64lang/wasm/x64_runtime.c
+--- x64lang-final/x64lang/wasm/x64_runtime.c	2026-12-04 22:06:33.294440553 +0800
++++ argv-env/x64lang/wasm/x64_runtime.c	2026-12-05 08:16:05.397089126 +0800
+@@ -489,10 +489,12 @@
+  * a normal import because the old image's stack is discarded, never resumed.
+  * The argv/env imports let one lifted module run as different BusyBox applets
+  * after execve. */
+-#if defined(X64_ENABLE_FORK)
++#if defined(X64_ENABLE_FORK) || defined(X64_HOST_ARGV)
+ #define X64_FORK_IMPORT(name) \
+     __attribute__((import_module("env"), import_name(#name)))
++#endif
+ 
++#if defined(X64_ENABLE_FORK)
+ X64_FORK_IMPORT(__x64_host_fork)
+ extern i64 __x64_host_fork(void);
+ X64_FORK_IMPORT(__x64_host_wait4)
+@@ -500,6 +502,15 @@
+ X64_FORK_IMPORT(__x64_host_execve)
+ extern i64 __x64_host_execve(i64 path_off, i64 argv_off, i64 argc,
+                              i64 envp_off, i64 envc);
++#endif /* X64_ENABLE_FORK */
++
++/* X64_HOST_ARGV (opt-in with -DX64_HOST_ARGV): the process-string imports
++ * without the fork machinery.  A module that has to receive its argv/envp
++ * from the host process record while keeping the single linux.syscall bridge
++ * (the page's prebuilt uya-agent TUI module) declares only these four env
++ * imports.  The shapes are identical to the X64_ENABLE_FORK block above, so
++ * one host serves both; X64_ENABLE_FORK already implies them. */
++#if defined(X64_ENABLE_FORK) || defined(X64_HOST_ARGV)
+ X64_FORK_IMPORT(__x64_host_argc)
+ extern int __x64_host_argc(void);
+ X64_FORK_IMPORT(__x64_host_envc)
+@@ -508,7 +519,7 @@
+ extern int __x64_host_arg(int index, void *dst, int cap);
+ X64_FORK_IMPORT(__x64_host_env)
+ extern int __x64_host_env(int index, void *dst, int cap);
+-#endif /* X64_ENABLE_FORK */
++#endif /* X64_ENABLE_FORK || X64_HOST_ARGV */
+ 
+ /* Host termination for the diagnostic paths (bad address, guest trap, SMC and
+  * the process-interface failures): exit_group through the one import. The
+@@ -550,11 +561,12 @@
+ }
+ 
+ /* One host string into `dst` (cap bytes), returning its length; cap == 0 is
+- * the size query. There is no process interface here, so the only strings
+- * that can be asked for are the compile-time argv vector (when
+- * X64_LINUX_ABI_ARGV is defined) or the fixed argv[0] "x64lang":
+- * x64_init_stack() pins envc to 0, the same shape the native reference builds
+- * (docs/m3-design.md §2.7). */
++ * the size query.  With X64_ENABLE_FORK or X64_HOST_ARGV the strings are the
++ * host process record's argv/envp.  Without either, there is no process
++ * interface here, so the only strings that can be asked for are the
++ * compile-time argv vector (when X64_LINUX_ABI_ARGV is defined) or the fixed
++ * argv[0] "x64lang": x64_init_stack() pins envc to 0, the same shape the
++ * native reference builds (docs/m3-design.md §2.7). */
+ #ifdef X64_LINUX_ABI_ARGV
+ static const char *const x64_linux_argv[] = X64_LINUX_ABI_ARGV;
+ #define X64_LINUX_ARGC \
+@@ -563,9 +575,10 @@
+ 
+ static int proc_fetch_string(int index, int is_env, void *dst, int cap)
+ {
+-#if defined(X64_ENABLE_FORK)
++#if defined(X64_ENABLE_FORK) || defined(X64_HOST_ARGV)
+     /* Execve replaces the image but keeps one lifted module: every new
+-     * process instance gets its own argv/envp from the host process record. */
++     * process instance gets its own argv/envp from the host process record.
++     * X64_HOST_ARGV is the same record without the fork/execve machinery. */
+     return is_env ? __x64_host_env(index, dst, cap)
+                   : __x64_host_arg(index, dst, cap);
+ #else
+@@ -1316,10 +1329,13 @@
+      * previous trap on the same instance cannot leak into this one. This has
+      * to precede the argc == -1 legacy return below. */
+     trap_record_reset();
+-#if defined(X64_ENABLE_FORK)
++#if defined(X64_ENABLE_FORK) || defined(X64_HOST_ARGV)
+     /* The exec-capable build asks the host for the process image's argv and
+      * environment: the same lifted module runs as `busybox sh` and, after
+-     * execve, as any BusyBox applet with the caller's arguments. */
++     * execve, as any BusyBox applet with the caller's arguments.
++     * X64_HOST_ARGV asks the same host record without fork/execve, so a
++     * prebuilt module (uya-agent) gets the argv/envp of the shell command
++     * that ran it instead of a compile-time vector. */
+     argc = __x64_host_argc();
+     envc = __x64_host_envc();
+     if (argc < 0 || envc < 0 || argc > X64_ARGV_MAX || envc > X64_ENVC_MAX)
