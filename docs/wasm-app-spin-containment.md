@@ -419,9 +419,41 @@ output, while H1 covers third-party wasm too.
   one core busy until the user presses 重启客机. `^C` works only for apps that
   make syscalls (the host polls at each syscall boundary); a wasm32 app that
   makes no call at all is asserted un-interruptible, not hidden.
-* Restarting the guest resets memfs: apps installed with `apk add` are gone.
-  That is stated in the page footer and in the restart notice; it is a
-  consequence of the guest's in-memory root, not of the watchdog.
+* Restarting the guest resets the guest's in-memory root.  Apps installed with
+  `apk add` now come back from OPFS (§9 below), but every other write (`vi`, a
+  shell redirect, `wget`) is still lost with memfs — a real persistence layer
+  for arbitrary guest files is not implemented and is not claimed.
 * The notice numbers are measured on loopback with a warm cache; on a slow
   deploy the 4 s is still wall-clock from the last tty touch, but the first
   paint of the HUD can add latency that this run does not show.
+
+## 9. Implemented since: a restart no longer re-instruments the image
+
+The watchdog story above is unchanged. What changed is the cost of the recovery
+path: the installed-app store (§9/§9.1 of
+`docs/wasm-app-interrupt-options.md`, implemented here as
+`tools/wasm-alpine-pages/browser/installer.mjs` + `app-store.mjs`) keeps every
+instrumented module in OPFS, keyed by `sha256(raw)` + instrumenter rev + emitted
+code policy, and overlays the verified entries into the guest VFS before the
+shell starts.
+
+Consequences for containment, measured by `check-app-install.mjs`:
+
+| before | now |
+| --- | --- |
+| a restart or reload re-instruments BusyBox (~610-1 030 ms to the first prompt) | prompt **420-533 ms**, of which the store's verification pass is **191-206 ms**, **0 rewrites** (1 pass-through scan for the `/bin/sh` → busybox alias) |
+| an app installed with `apk add` disappeared on restart, so the watchdog's only recovery also destroyed the user's install | the app is verified and overlaid back at its apk path; it runs from the store with 0 rewrites |
+| a module the rewriter refuses was retried on every launch | the refusal is sticky in the store (`status: unsupported`), so a launch costs one lookup, not one failed rewrite |
+| a torn/corrupt cached module could have been executed | the entry is rejected (never executed), the raw bytes run under the watchdog, and the next boot heals with exactly one rewrite |
+
+The kill path itself is untouched: `KILL_REQ` → the instrumented back-edge check →
+`SIGKILL` → exit 137, and the page still never kills on its own.
+
+Idle cost: nothing in the store runs on a timer, so a healthy prompt costs
+**1.5 ms of script time over 6 s = 0.026 %** (`ScriptDuration`,
+`check-app-install.mjs`) and **0.01 % of the renderer main thread's samples**
+(1 sample in 18 617, the 200 ms terminal backstop, `check-app-spin.mjs`). The
+renderer's *total* task time at an idle prompt is reported rather than asserted,
+because on a loaded host it moves by a full point between two runs of the same
+build (0.15-0.26 % vs 0.56-2.32 %) and contains no JS of ours — see
+`docs/wasm-app-interrupt-options.md` §11.10.

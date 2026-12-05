@@ -952,7 +952,11 @@ export function runWasm(wasmPath, options = {}) {
 		const startedAt = Date.now();
 		let entry;
 		try {
-			const result = instrumentBytes(original);
+			/* The host path is the second argument so a content-keyed installer
+			 * (tools/wasm-alpine-pages/browser/installer.mjs) can answer from its
+			 * own store without rewriting anything; a hook that ignores it is
+			 * still a valid `(bytes) => result` rewriter. */
+			const result = instrumentBytes(original, hostPath);
 			// Compile inside the try: a rewrite that does not compile is a
 			// failure, not something to hand to the guest.
 			const compiled = new WebAssembly.Module(result.bytes);

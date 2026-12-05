@@ -9,17 +9,21 @@
  *      Alpine/BusyBox image into a fresh memfs volume;
  *   2. attaches the TTY rings (tty-state.mjs) so fd 0 blocks for page input
  *      and fd 1/2 flow-control terminal output;
- *   3. rewrites every wasm binary in that image (tools/wasm-browser/
- *      instrument-budget.mjs) so each loop back edge calls env.__budget once,
- *      and writes the instrumented bytes back into memfs: every later fork
- *      and execve instantiates the instrumented module, so the rewrite is paid
- *      once per Worker.  The host's loader hook (options.instrument, see
- *      linux-host.mjs) covers the rest -- an app that `apk add` writes into
- *      the guest VFS after boot is rewritten on its first execve(), with the
- *      same path+size+mtime cache, so nothing runs un-instrumented by
- *      accident.  A module the rewriter must reject (wasm exception
- *      handling would swallow the kill, SIMD/GC are not decoded) keeps its
- *      original bytes and the page falls back to the tty watchdog for it;
+ *   3. installs an app *once* and then runs it from a content-keyed OPFS store
+ *      (installer.mjs + app-store.mjs, docs/wasm-app-interrupt-options.md §9):
+ *      every verified entry is overlaid onto the read-only image at its guest
+ *      path before the shell starts, the image's own modules are instrumented
+ *      on first sight only (tools/wasm-browser/instrument-budget.mjs, one
+ *      env.__budget call per loop back edge) and persisted, and an app that
+ *      `apk add` writes into the guest VFS is instrumented at unpack time (the
+ *      fs-shim write hook) so its first execve is already a cache hit.  The
+ *      loader hook (linux-host.mjs options.instrument) answers execve from the
+ *      same store: a hit returns the stored bytes without touching the
+ *      rewriter, a stored `unsupported` refusal is never retried, and only a
+ *      module nobody has seen is rewritten, exactly once.  A module the
+ *      rewriter must reject (wasm exception handling would swallow the kill,
+ *      SIMD/GC are not decoded) keeps its original bytes and the tty watchdog
+ *      is its only recovery -- the page never claims otherwise;
  *   4. calls the UNMODIFIED tools/wasm-linux/linux-host.mjs runWasm() with
  *      hostExec disabled, so /bin/sh, its applets, fork and execve are real
  *      wasm execution, not scripted text.
@@ -41,7 +45,7 @@ import {
 import { TTY_INDEX as I, TTY_LAYOUT, attachTtyViews } from './tty-layout.mjs';
 import { createNetBridge } from './net-bridge.mjs';
 import { runWasm } from '../../wasm-linux/linux-host.mjs';
-import { instrumentModule } from '../../wasm-browser/instrument-budget.mjs';
+import { createInstaller } from './installer.mjs';
 
 const startedAt = Date.now();
 
@@ -91,9 +95,10 @@ const WORKER_ENV = {
 	processShim: processShim.versions['wasm-alpine-pages'],
 };
 
-function post(message) {
+function post(message, transfer) {
 	try {
-		self.postMessage(message);
+		if (transfer && transfer.length) self.postMessage(message, transfer);
+		else self.postMessage(message);
 	} catch {
 		// A posting failure must not turn into a guest crash.
 	}
@@ -166,8 +171,8 @@ function publishStats(stats, force) {
  * ever lost.  Deliberately unthrottled: one message is far cheaper than the
  * ring scan the page would otherwise do on a timer. */
 function wakeOutput(ctrl) {
-	if (Atomics.load(ctrl, TTY_INDEX.OUT_NOTIFY) === 0) {
-		Atomics.store(ctrl, TTY_INDEX.OUT_NOTIFY, 1);
+	if (Atomics.load(ctrl, I.OUT_NOTIFY) === 0) {
+		Atomics.store(ctrl, I.OUT_NOTIFY, 1);
 		post({ type: 'tty-out' });
 	}
 }
@@ -281,81 +286,74 @@ async function installImage(manifest, baseUrl) {
 	};
 }
 
-/* ---- loop-back-edge instrumentation (H1) --------------------------------- */
-
-const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
-
-function looksLikeWasm(bytes) {
-	return bytes.byteLength > 8 && WASM_MAGIC.every((byte, index) => bytes[index] === byte);
-}
+/* ---- the installer: store, overlay and installation-time instrumentation -- */
 
 /*
- * Rewrite the loop back edges of every wasm binary in the just-installed image
- * and put the instrumented bytes back into memfs.
+ * `web/alpine` used to instrument every wasm binary of the just-installed image
+ * on every boot (once per Worker) and forget everything on reload: the guest
+ * root is memfs.  That is now an *installation* (docs/wasm-app-interrupt-
+ * options.md §9/§9.1):
  *
- * Why at load: the host execve()s from the VFS, so whatever memfs holds is what
- * every later process instantiates.  Rewriting here means busybox is rewritten
- * once per Worker no matter how many times the user runs it, and the cost is
- * paid during boot instead of on the first ^C.
+ *   - the image is installed raw;
+ *   - installer.boot() reads the OPFS store, verifies raw+instrumented shas,
+ *     repairs what is provably broken, and overlays every verified entry onto
+ *     the read-only image at its guest path BEFORE the shell starts;
+ *   - whatever the store did not cover is instrumented once, here — the
+ *     load-time first-sight path — and persisted as part of the same store
+ *     (`installer.instrumentImage`, same report shape as before);
+ *   - after that, every execve is answered from memory (zero rewriter calls),
+ *     and an `apk add`ed app is instrumented at unpack time by fs-shim's hook.
  *
- * Failure is per file and honest: a module the rewriter refuses (wasm EH would
- * swallow the budget throw; SIMD/GC immediates are not modelled) keeps its
- * original bytes, and `path: 'fallback'` tells the page that this session can
- * only be recovered with the tty watchdog.  It never silently claims coverage.
+ * The page (a free thread) is the writer of record for OPFS during the session:
+ * once runWasm() starts this Worker is one long synchronous call and cannot
+ * await anything.  At boot it still can, which is why verification and repair
+ * happen here.
+ *
+ * Created after the `start` message (it carries the store-ceiling seam) and
+ * before the image is installed, so the two fs hooks below always see it.
  */
-function instrumentImage(manifest) {
-	const modules = [];
-	const failures = [];
-	let loops = 0;
-	let spentMs = 0;
-	for (const entry of manifest.entries) {
-		if (entry.kind !== 'file') continue; // symlinks resolve to their target
-		let original;
-		try {
-			original = fs.readFileSync(entry.path);
-		} catch {
-			continue; // not readable: not our file to rewrite
-		}
-		if (!looksLikeWasm(original)) continue;
-		const startedAt = Date.now();
-		try {
-			const result = instrumentModule(original, { validate: true });
-			const elapsedMs = Date.now() - startedAt;
-			spentMs += elapsedMs;
-			if (result.alreadyInstrumented) {
-				modules.push({ path: entry.path, loops: 0, bytes: original.byteLength,
-					elapsedMs, already: true });
-				continue;
-			}
-			fs.writeFileSync(entry.path, result.bytes);
-			loops += result.loops;
-			modules.push({
-				path: entry.path,
-				loops: result.loops,
-				bytesIn: result.bytesIn,
-				bytes: result.bytesOut,
-				elapsedMs,
-			});
-		} catch (error) {
-			failures.push({
-				path: entry.path,
-				reason: String((error && (error.reason || error.message)) || error),
-				offset: Number.isInteger(error && error.offset) ? error.offset : null,
-			});
-		}
-	}
-	const shell = modules.find((m) => m.path === '/bin/busybox') ??
-		modules.find((m) => m.path.endsWith('busybox'));
-	const report = {
-		path: shell ? 'instrumented' : (failures.length ? 'fallback' : 'absent'),
-		modules,
-		failures,
-		loops,
-		elapsedMs: spentMs,
-		shell: shell ? shell.path : null,
-		shellLoops: shell ? shell.loops | 0 : 0,
+let installer = null;
+
+fs.__setFileInstalledHook((path, bytes) => {
+	if (installer) installer.unpacked(path, bytes);
+});
+fs.__setFileRenamedHook((from, to) => {
+	if (installer) installer.renamed(from, to);
+});
+
+function storeMessage() {
+	const report = installer ? installer.report() : null;
+	if (!report) return null;
+	return {
+		available: report.available,
+		rev: report.identity.rev,
+		policy: report.identity.policy,
+		format: report.identity.format,
+		entries: report.entries,
+		overlaid: report.overlaid,
+		installed: report.installed,
+		rejected: report.rejected,
+		stale: report.stale,
+		invalidated: report.invalidated,
+		orphaned: report.orphaned,
+		unsupported: report.unsupported,
+		pending: report.pending,
+		bytes: report.bytes,
+		quota: report.quota,
+		quotaPolicy: report.quotaPolicy,
+		degraded: report.degraded,
+		maxBytes: report.maxBytes,
+		bootMs: report.bootMs,
+		hits: report.hits,
+		misses: report.misses,
+		rewrites: report.rewrites,
+		scans: report.scans,
+		passthrough: report.passthrough,
+		unpacked: report.unpacked,
+		refusals: report.refusals,
+		sticky: report.sticky,
+		puts: report.puts,
 	};
-	return report;
 }
 
 /* ---- main ---------------------------------------------------------------- */
@@ -470,11 +468,32 @@ async function main() {
 	}
 
 	/*
-	 * H1: instrument the image now.  Deliberately after the probe above (which
-	 * checks the bytes the manifest promised) and before the shell starts, so
-	 * a broken rewrite can never hide behind a "the image is fine" report.
+	 * The installer: verification, repair and overlay come first, and they run
+	 * after the probe above (which checks the bytes the manifest promised) so a
+	 * store overlay can never hide behind a "the image is fine" report.
+	 *
+	 * `boot()` is awaited, which is only possible here: after runWasm() starts
+	 * this Worker is one synchronous wasm call and cannot await anything. That
+	 * is exactly why OPFS writes during the session are the page's job.
 	 */
-	const budget = instrumentImage(manifest);
+	installer = createInstaller({
+		post: (message, transfer) => post(message, transfer),
+		maxStoreBytes: Number(config.storeMaxBytes) || 0,
+		/* ?storeRev= override: the acceptance gate stands in a different
+		 * instrumenter revision to prove invalidation happens exactly once. */
+		rev: Number(config.storeRev) || 0,
+	});
+	const storeReport = await installer.boot(manifest);
+	post({ type: 'stage', stage: 'store', store: storeMessage() });
+
+	/*
+	 * H1 + §9: instrument whatever the store did not already overlay.  On a
+	 * warm store this loop makes no rewriter call at all (every path is a
+	 * cache hit) — that is the "second boot rewrites nothing" measurement —
+	 * and on a cold one it is the load-time first-sight path, which is also
+	 * where a shipped image module gets persisted for the next boot.
+	 */
+	const budget = installer.instrumentImage(manifest);
 	post({
 		type: 'stage',
 		stage: 'budget',
@@ -486,6 +505,11 @@ async function main() {
 			modules: budget.modules,
 			failures: budget.failures,
 			elapsedMs: budget.elapsedMs,
+			cached: budget.cached | 0,
+			/* The store report is re-sent here because instrumentImage() added
+			 * the image entries it just persisted; the page's HUD shows one
+			 * number, not one per stage. */
+			store: storeMessage(),
 		},
 	});
 	if (budget.path !== 'instrumented') {
@@ -516,6 +540,7 @@ async function main() {
 			net: bridge.ready,
 			budget: budget.path,
 			budgetLoops: budget.loops,
+			storeEntries: storeReport.installed.length,
 		},
 	});
 
@@ -537,10 +562,11 @@ async function main() {
 			// Real AF_INET via the nested worker when its handshake succeeded;
 			// absent keeps the host's loopback-only datagram model.
 			net: bridge.net ?? undefined,
-			/* H1: rewrite loop back edges on the loader, not just on the image.
-			 * Without this an `apk add`ed app would run un-instrumented and
-			 * could never be killed. */
-			instrument: (bytes) => instrumentModule(bytes, { validate: true }),
+			/* §9 install point (b)/(c): the loader asks the installer, which
+			 * answers from the store on a hit (no rewriter call), refuses a
+			 * sticky `unsupported` module without retrying, and rewrites a
+			 * module it has never seen exactly once. */
+			instrument: (bytes, path) => installer.execHook(bytes, path),
 			budgetSink,
 			verbose: false,
 		});
@@ -573,6 +599,9 @@ async function main() {
 			/* What the execve-time loader did after boot (apk-installed apps). */
 			exec: budgetSink.exec || null,
 		},
+		/* The installer's post-run accounting: rewrites/scans/hits are the
+		 * numbers that prove a warm store did no work. */
+		store: storeMessage(),
 		stats,
 		net: finalNet,
 		hostStdout: __hostStdout(),

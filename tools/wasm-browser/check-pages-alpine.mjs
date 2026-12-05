@@ -54,7 +54,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
 const WEB = path.join(REPO_ROOT, 'web');
 const DEFAULT_ROOT = path.join(WEB, 'alpine');
-const EXPECTED_ASSET_VERSION = '15';
+const EXPECTED_ASSET_VERSION = '16';
 const EXPECTED_APPLET_COUNT = 48;
 
 /* License/NOTICE files are Pages-root static assets, not guest files.  They

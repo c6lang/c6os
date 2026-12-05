@@ -59,11 +59,100 @@
  * `env.__budget` with the `(i32) -> ()` signature it is returned unchanged
  * with `alreadyInstrumented: true`, so instrumenting an already-instrumented
  * memfs file costs one import-section scan and never double-inserts.
+ *
+ * THE STAMP (installation, not just instrumentation)
+ *   Every module this rewriter emits carries a `c6os.budget` custom section
+ *   with `{"tool","rev","on","import"}`.  A content-keyed store
+ *   (tools/wasm-alpine-pages/browser/app-store.mjs) can therefore prove *how*
+ *   a cached `instr.wasm` was produced, not merely that it "looks
+ *   instrumented", and `instrumenter_rev` becomes the one thing that
+ *   invalidates an installed cache.  The stamp is the only part of the emitted
+ *   bytes that does not depend on the input, so it is reported separately
+ *   (`stampBytes`) and `bytesOut === bytesIn + insertedBytes + stampBytes`.
+ *
+ *   What invalidates a cached rewrite is `instrumenter_rev` plus the policy
+ *   that changes emitted code (`on: 'loop'`, the import name and signature) —
+ *   never the runtime slice/timeout/kill policy, which lives in the host.
  */
 const MAGIC = [0x00, 0x61, 0x73, 0x6d];
 const VERSION = 1;
 const IMPORT_MODULE = 'env';
 const IMPORT_FIELD = '__budget';
+
+/*
+ * Installer-facing identity of the emitted code.  Bump INSTRUMENTER_REV for any
+ * change that alters the bytes this rewriter emits for the same input (a new
+ * insertion point, an extra check, a different shift, a new stamp shape) — that
+ * is what makes an installed app rewrite exactly once instead of never.
+ */
+export const INSTRUMENTER_REV = 1;
+export const BUDGET_SECTION = 'c6os.budget';
+export const INSTRUMENTER_POLICY = Object.freeze({
+	on: 'loop',                 // one check per loop header
+	importModule: IMPORT_MODULE,
+	importField: IMPORT_FIELD,
+	signature: '(i32)->()',
+});
+/* Short, filename-safe tag for the parts of INSTRUMENTER_POLICY that change the
+ * emitted code.  A cache key is sha256(raw) + rev + this tag; slice, timeout
+ * and kill policy are runtime state and must not invalidate anything. */
+export function emittedPolicyTag() {
+	return INSTRUMENTER_POLICY.on + '-' +
+		INSTRUMENTER_POLICY.importModule + '.' + INSTRUMENTER_POLICY.importField;
+}
+
+function stampBytes(rev = INSTRUMENTER_REV) {
+	const json = JSON.stringify({
+		tool: 'instrument-budget',
+		rev,
+		on: INSTRUMENTER_POLICY.on,
+		import: INSTRUMENTER_POLICY.importModule + '.' + INSTRUMENTER_POLICY.importField,
+	});
+	const name = BUDGET_SECTION;
+	const payload = new Uint8Array(1 + name.length + json.length);
+	payload[0] = name.length; // one LEB byte: the name is 11 characters
+	for (let i = 0; i < name.length; i += 1) payload[1 + i] = name.charCodeAt(i) & 0x7f;
+	for (let i = 0; i < json.length; i += 1) payload[1 + name.length + i] = json.charCodeAt(i) & 0xff;
+	const out = new Writer(payload.length + 8);
+	out.u8(SECTION.CUSTOM);
+	out.u32(payload.length);
+	out.bytes(payload);
+	return out.result();
+}
+
+/**
+ * Read the `c6os.budget` stamp out of an already-instrumented module.
+ * @returns {{rev:number, on:string, import:string, tool:string}|null}
+ */
+export function readBudgetStamp(input) {
+	const b = input instanceof Uint8Array ? input : new Uint8Array(input);
+	let sections;
+	try {
+		sections = parseSections(b);
+	} catch {
+		return null;
+	}
+	for (const section of sections) {
+		if (section.id !== SECTION.CUSTOM) continue;
+		const nameLen = readU32(section.payload, 0, section.payload.length, section.start);
+		const name = latin1(section.payload.subarray(nameLen.next, nameLen.next + nameLen.value));
+		if (name !== BUDGET_SECTION) continue;
+		const start = nameLen.next + nameLen.value;
+		try {
+			const parsed = JSON.parse(latin1(section.payload.subarray(start)));
+			if (!parsed || typeof parsed !== 'object') return null;
+			return {
+				tool: String(parsed.tool || ''),
+				rev: Number(parsed.rev) || 0,
+				on: String(parsed.on || ''),
+				import: String(parsed.import || ''),
+			};
+		} catch {
+			return null;
+		}
+	}
+	return null;
+}
 const SECTION = {
 	CUSTOM: 0, TYPE: 1, IMPORT: 2, FUNCTION: 3, TABLE: 4, MEMORY: 5,
 	GLOBAL: 6, EXPORT: 7, START: 8, ELEMENT: 9, CODE: 10, DATA: 11,
@@ -894,6 +983,16 @@ export function instrumentModule(input, options = {}) {
 		return Math.round((now - started) * 1000) / 1000;
 	};
 
+	/*
+	 * `options.rev` lets the installer declare which instrumenter revision it
+	 * is emitting (the acceptance gate stands in `?storeRev=`), so the stamp in
+	 * the bytes and the revision recorded in the store agree.  Without it a
+	 * claimed bump would rewrite forever: the bytes would keep stamping the
+	 * compiled-in constant.
+	 */
+	const emittedRev = Number(options.rev) > 0
+		? Math.floor(Number(options.rev)) : INSTRUMENTER_REV;
+
 	const sections = parseSections(b);
 	const typeSection = sections.find((s) => s.id === SECTION.TYPE);
 	if (!typeSection) {
@@ -901,7 +1000,7 @@ export function instrumentModule(input, options = {}) {
 		return {
 			bytes: b, loops: 0, alreadyInstrumented: false, bytesIn: b.length,
 			bytesOut: b.length, elapsedMs: elapsed(),
-			stats: { loops: 0, funcRefsShifted: 0, insertedBytes: 0, droppedSections: [] },
+			stats: { loops: 0, funcRefsShifted: 0, insertedBytes: 0, stampBytes: 0, replacedStamp: false, droppedSections: [] },
 		};
 	}
 	const types = parseTypeSection(typeSection.payload, typeSection.start);
@@ -918,7 +1017,9 @@ export function instrumentModule(input, options = {}) {
 			return {
 				bytes: b, loops: null, alreadyInstrumented: true, bytesIn: b.length,
 				bytesOut: b.length, elapsedMs: elapsed(),
-				stats: { loops: 0, funcRefsShifted: 0, insertedBytes: 0, droppedSections: [] },
+				rev: readBudgetStamp(b) ? readBudgetStamp(b).rev : emittedRev,
+				stamp: readBudgetStamp(b),
+				stats: { loops: 0, funcRefsShifted: 0, insertedBytes: 0, stampBytes: 0, replacedStamp: false, droppedSections: [] },
 			};
 		}
 		throw new InstrumentError(
@@ -931,7 +1032,7 @@ export function instrumentModule(input, options = {}) {
 	}
 	const funcImports = imports.funcImports + (options.extraFunctionImports || 0);
 	const budgetIndex = funcImports;
-	const stats = { loops: 0, funcRefsShifted: 0, insertedBytes: 0, droppedSections: [] };
+	const stats = { loops: 0, funcRefsShifted: 0, insertedBytes: 0, stampBytes: 0, replacedStamp: false, droppedSections: [] };
 
 	// Rebuild the body of every section in its original order (only the type
 	// and import sections move to the front, which is where wasm requires them
@@ -1005,6 +1106,13 @@ export function instrumentModule(input, options = {}) {
 					}
 					break;
 				}
+				/* Never emit two stamps: a re-emitted module keeps exactly one
+				 * (the fresh one appended below), so the section is unique and
+				 * the cache can read it without guessing. */
+				if (customName === BUDGET_SECTION) {
+					stats.replacedStamp = true;
+					break;
+				}
 				out.section(SECTION.CUSTOM, section.payload);
 				break;
 			}
@@ -1020,9 +1128,17 @@ export function instrumentModule(input, options = {}) {
 		// import section to append to.
 		throw new InstrumentError('module has no import section to extend', -1);
 	}
+	/* Installation identity: the one part of the output that does not depend on
+	 * the input.  Appended last so no existing section index moves. */
+	const stamp = stampBytes(emittedRev);
+	out.bytes(stamp);
+	stats.stampBytes = stamp.length;
 	const bytes = out.result();
 	const copy = new Uint8Array(bytes.length);
 	copy.set(bytes);
+	/* Exact accounting: the code splice (insertedBytes), the stamp, and the
+	 * new type/import entries (sectionBytes) must add up to the growth. */
+	stats.sectionBytes = copy.length - b.length - stats.insertedBytes - stats.stampBytes;
 	if (options.validate !== false &&
 		typeof WebAssembly.validate === 'function' && !WebAssembly.validate(copy)) {
 		throw new InstrumentError(
@@ -1043,6 +1159,10 @@ export function instrumentModule(input, options = {}) {
 		bytesIn: b.length,
 		bytesOut: copy.length,
 		elapsedMs: elapsed(),
+		rev: emittedRev,
+		stamp: { tool: 'instrument-budget', rev: emittedRev,
+			on: INSTRUMENTER_POLICY.on,
+			import: INSTRUMENTER_POLICY.importModule + '.' + INSTRUMENTER_POLICY.importField },
 		stats,
 	};
 }
@@ -1062,7 +1182,7 @@ export function countLoops(input) {
 	let loops = 0;
 	let p = count.next;
 	const sink = new Writer(16);
-	const stats = { loops: 0, funcRefsShifted: 0, insertedBytes: 0, droppedSections: [] };
+	const stats = { loops: 0, funcRefsShifted: 0, insertedBytes: 0, stampBytes: 0, replacedStamp: false, droppedSections: [] };
 	for (let i = 0; i < count.value; i += 1) {
 		const size = readU32(code.payload, p, code.payload.length, code.start);
 		p = size.next;

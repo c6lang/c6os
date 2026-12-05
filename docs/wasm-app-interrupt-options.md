@@ -714,7 +714,7 @@ observation; it would have left `apk add foo; foo` unkillable).
 
 ### 11.5 Acceptance gate — `check-app-spin.mjs --variant alpine --hold-ms 8000`
 
-`PASS: user-app spin containment (49 checks)`. The H1 additions:
+`PASS: user-app spin containment (49 checks)` for the alpine half at that point (the whole file is now 69 checks across both variants, 55 for `--variant alpine`). The H1 additions:
 
 | assertion | measured |
 | --- | --- |
@@ -764,7 +764,156 @@ make a spinning app cheap.
 * A kill is only as timely as the guest's next back edge and the page's 200 ms
   pump, so 208 ms end-to-end; a guest blocked in `Atomics.wait`/a syscall is not
   killable at all (that is H4's park, not H1).
-* The cache is per-Worker, so a restart re-instruments (see §11.5) and the lifted
-  11 MB guest would cost ~1 s per restart.
-* No content-keyed OPFS cache (§9) yet; that is the next step, and it is what the
-  restart number is waiting for.
+* The *image* rewrite cache is still per-Worker and in-memory; what survives a
+  reload is the installed-app store of §11.8 (content-keyed, OPFS).  An image
+  module that is not in the store is rewritten once per Worker.
+* Wasm-EH/SIMD/GC modules stay refused across launches (the refusal is sticky in
+  the store), so a guest that needs one keeps the watchdog as its only recovery.
+* The store never re-verifies bytes it did not just write: a first boot trusts
+  the sha256 it recorded at install time, and a later boot compares the file
+  shas before overlaying (§11.8).
+
+### 11.8 Installed apps survive a reload: the content-keyed OPFS store (§9, §9.1)
+
+`apk add foo` → reload the page → `foo` still runs, and the second launch does
+**zero** rewrites. That is `tools/wasm-alpine-pages/browser/installer.mjs` plus
+`app-store.mjs`, measured end to end in a real Chromium profile by
+`tools/wasm-browser/check-app-install.mjs` (64 checks).
+
+Store layout, under OPFS for this origin:
+
+```
+/c6os/installed/index.json            { format, rev, policy, entries[] }
+/c6os/installed/<rawSha>/raw.wasm     exactly the bytes apk (or the drop) wrote
+/c6os/installed/<rawSha>/instr.wasm   the rewriter's output for them
+```
+
+* **Content key** = `sha256(raw bytes)` + instrumenter rev + emitted-code policy
+  (`loop-env.__budget`), i.e. the entry key is `<rawSha>.<rev>.<policy>`. Slice
+  size and the watchdog timeout are *not* in the key: they do not change a byte
+  of emitted code, so they must not invalidate anything.
+* The entry *directory* is keyed by `rawSha` alone, so a rev bump replaces
+  `instr.wasm` in place — one rewrite, not a second megabyte of orphan.
+* `index.json` records both shas and sizes, `loops`, `rev`, `ms`, `status`
+  (`instrumented` | `unsupported` | `pending` | `rejected`), the apk owner and
+  the install time.
+
+**Install points**, in the order they are tried:
+
+1. **unpack** — the fs shim reports every file written and closed, and every
+   rename. A `*.wasm` module is instrumented *before* the first `execve` can see
+   it and persisted under its final path. apk hands the payload over twice
+   (`/usr/bin/.apk.<sha>` and then the real name); the second sight adopts the
+   first rewrite, so an install costs **exactly one rewrite** (asserted).
+2. **first execve** — a host-directory drop is instrumented on first execution
+   and cached then.
+3. **load time** — `instrumentImage()` is kept only as the first-sight fallback
+   for an image module the store does not have yet.
+
+**Boot** verifies, then overlays: `rawSha`/size against the image (a torn or
+mismatched entry is *never* executed), `instrSha`/size plus the `c6os.budget`
+stamp's rev and policy, then `writeFileSync` into the guest VFS before the shell
+starts. Two failures are distinguished on purpose:
+
+* **invalidated** — a rev or policy change: the entry is rewritten in this same
+  launch, exactly once, and from then on it is a hit again.
+* **rejected** — a torn/corrupt `instr.wasm`: the raw bytes run this launch with
+  the watchdog, the entry drops to `raw.wasm` only and is marked `pending`, and
+  the next boot heals it with exactly one rewrite.
+
+**Idempotency** comes from the `c6os.budget` custom section: a module that
+already carries the stamp and the `env.__budget` import passes through
+untouched (`passthrough`, no bytes emitted). A guest may overwrite an installed
+file with the pristine payload; that still counts as a store hit, because those
+are the bytes the entry was made from.
+
+**Quota**: the store reports its own bytes against
+`navigator.storage.estimate()`; over its share it drops `instr.wasm` (LRU),
+keeps `raw.wasm`, marks the entry `pending` and says so in the HUD. Losing an
+`instr.wasm` costs one rewrite on the next launch, not an uninstall.
+
+Measured (`check-app-install.mjs`, headless Chromium 139, one profile reused
+across the reload so OPFS survives):
+
+| step | measurement |
+| --- | --- |
+| first boot, empty store | prompt **2 093 ms** (1 183-1 251 ms on an idle machine); 3 image modules rewritten (BusyBox 1 418 loops, 371 ms) |
+| `apk add appinst` | 408 ms wall; app 6 440 B → 6 645 B, 25 loops, ~4 ms; **1 rewrite, 1 scan** in the session |
+| store after install | 5 entries, HUD `2 apps + 3 image · 5.5 MiB`, key `<rawSha>.1.loop-env.__budget` |
+| **reload** | prompt **752 ms**, store boot **206 ms**, 5 entries overlaid, **0 rewrites**, 1 scan (the `/bin/sh` → busybox alias, a pass-through), 3 hits, 0 puts, `index.json` untouched |
+| second launch of the app | runs from the store, 0 rewrites |
+| rev bump (`?storeRev=2`) | 4 instrumented entries invalidated, 3 image modules rewritten at boot + the app rebuilt once on its first `execve` (4 total), next launch 0 rewrites / 0 emitting scans |
+| tampered `instr.wasm` | entry rejected (`size mismatch`), 0 rewrites, app runs on raw + watchdog; healed with exactly 1 rewrite |
+| forced ceiling (`?storeMaxBytes=4096`) | `degraded{reason:"forced store ceiling", dropped:4, freed:2 875 113 B, keptRaw:true}`; next launch rewrites exactly those 4 |
+| idle cost at a prompt | **0.026 %** of script time (1.5 ms over 6 002 ms, `ScriptDuration`) and **0.01 %** of the renderer's sampled main-thread time (1 sample in 18 617 — the 200 ms terminal backstop); the renderer's *total* task time is reported, not asserted (§11.10) |
+
+Reading the numbers: the reload is dominated by the *image* install into memfs
+(98 entries, 2.88 MB) and the two module instantiations the shell needs; the
+store's own share is the 191-206 ms verification pass, and it removes every
+rewrite (≈610 ms of BusyBox rewriting in v15, §11.5).
+
+### 11.9 Measured limits of the host around a kill (not the store)
+
+Two behaviours of `tools/wasm-linux/linux-host.mjs` show up when a guest is
+*pushed* (many applets, many modules) and they are recorded here because the
+acceptance gate has to work around them — they are not store bugs and the store
+does not cause them:
+
+* **A child started right after a SIGKILL can exit 0 and print nothing.** After
+  `杀掉卡住的进程` killed a `sh -c 'while :; do :; done'` child, the next
+  `awk 'BEGIN{print "AWKPROBE"}'` left `$?` = 0 and the terminal never saw the
+  line; `echo` builtins and the shell's own prompt kept working, and a Worker
+  restart restored printing immediately. A restart is therefore inserted before
+  the applet checks in `check-app-spin.mjs`; with the store that restart costs
+  **0 rewrites** and one prompt-to-prompt Worker boot.
+* **Executing BusyBox through a second distinct applet path can trap the shell**
+  (`RuntimeError: unreachable`, same wasm stack every time, e.g.
+  `wasm-function[352]`). Reproduced with the exec hook bypassed entirely (no
+  rewriter call, no store hit), so it is the host's per-path module cache plus
+  the asyncify fork/exec path, not the installer. Repeated execution of the
+  *same* applet path is unaffected (8 × `ls /` in a row), and a fresh Worker
+  resets it. The installer still makes this cheap to recover from, and the
+  reload check in `check-app-install.mjs` deliberately exercises one applet
+  (`ls /`) so it proves the overlay wrote runnable bytes without asserting on
+  that host bug.
+
+Both are candidates for the same fix in the host later (a content-keyed module
+cache keyed by the resolved image, plus releasing a killed child's snapshot
+before the next fork); neither affects the store's guarantees.
+
+### 11.10 Why the idle assertion is a share, not an absolute percentage
+
+The store is passive when nothing happens: it has no timer, no periodic
+refresh and no background write, and that is the property the idle check has to
+prove. The first version of `check-app-spin.mjs` asserted it with one absolute
+number, the renderer's `TaskDuration` over 6 s, and called it "script time".
+That conflates two different things, and on a 44-core developer box the second
+one is not stable:
+
+| measurement, same build | window 1..5 |
+| --- | --- |
+| `TaskDuration`, cursor repaint on | 0.56 / 0.58 / 0.60 / **1.32** / **2.32** % |
+| `TaskDuration`, cursor repaint on, next run | 0.15 / 0.15 / 0.18 / 0.18 / 0.26 % |
+| `TaskDuration`, cursor repaint off | 0.14 / 0.14 / 0.15 / 0.15 / 0.15 % |
+| this page's own JS (CDP sampling profile, 250 µs) | **0.01 %** — one sample, `pumpNow` |
+
+`TaskDuration` is the renderer main thread's *total* task time: Blink's
+style/layout/paint, GC and the host's own tasks all land in it, and the docs'
+pre-change baseline (0.19 %) sits inside the very same band. A ceiling on it is
+therefore a coin flip against host load — so the gate reports all of it
+(distribution per configuration, plus the delta between repaint-on and
+repaint-off, which is 0.01-0.02 points: even the terminal's own periodic
+repaint is not our cost) and asserts the measurements a regression would move:
+
+* this page's own JS is **≤ 0.2 %** of the renderer main thread while idle
+  (measured 0.01 %, i.e. the 200 ms terminal backstop and nothing else);
+* **no** store, OPFS or index frame appears in the idle profile at all;
+* the store's `puts` / `writes` / `rewrites` / `scans` are unchanged across the
+  whole 60 s measurement, and `index.json.updatedAt` is unchanged in
+  `check-app-install.mjs`;
+* the coarse whole-tree CPU figure stays far below a busy page, and the worst
+  window is an order of magnitude under it.
+
+`check-app-install.mjs` keeps an absolute assertion because it measures the
+other metric — `ScriptDuration`, JS only, 1.5 ms over 6 s = **0.026 %** against
+a 0.5 % bar — which is stable because it excludes Blink's work entirely.

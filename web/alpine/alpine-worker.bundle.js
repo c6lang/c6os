@@ -1853,13 +1853,13 @@ function attachTtyViews(sab) {
     output: new Uint8Array(sab, TTY_LAYOUT.outputOff, OUTPUT_CAP)
   };
 }
-var CTRL_INTS, TTY_INDEX2, INPUT_CAP, OUTPUT_CAP, TTY_LAYOUT;
+var CTRL_INTS, TTY_INDEX, INPUT_CAP, OUTPUT_CAP, TTY_LAYOUT;
 var init_tty_layout = __esm({
   "tools/wasm-alpine-pages/browser/tty-layout.mjs"() {
     init_inject_process();
     init_inject_buffer();
     CTRL_INTS = 20;
-    TTY_INDEX2 = Object.freeze({
+    TTY_INDEX = Object.freeze({
       // page -> worker input ring
       IN_HEAD: 0,
       // producer (page) counter, bytes pushed
@@ -1936,7 +1936,7 @@ var init_tty_layout = __esm({
       inputOff: CTRL_INTS * 4,
       outputOff: CTRL_INTS * 4 + INPUT_CAP,
       sabBytes: CTRL_INTS * 4 + INPUT_CAP + OUTPUT_CAP,
-      index: TTY_INDEX2
+      index: TTY_INDEX
     });
   }
 });
@@ -1976,25 +1976,25 @@ function isTtyAttached() {
 }
 function ttyColumns() {
   if (!state) return 80;
-  const cols = Atomics.load(state.ctrl, TTY_INDEX2.COLS);
+  const cols = Atomics.load(state.ctrl, TTY_INDEX.COLS);
   return cols >= 20 && cols <= 1e3 ? cols : 80;
 }
 function ttyRows() {
   if (!state) return 24;
-  const rows = Atomics.load(state.ctrl, TTY_INDEX2.ROWS);
+  const rows = Atomics.load(state.ctrl, TTY_INDEX.ROWS);
   return rows >= 4 && rows <= 500 ? rows : 24;
 }
 function ttyInputAvailable() {
   if (!state) return 0;
-  const head = Atomics.load(state.ctrl, TTY_INDEX2.IN_HEAD);
-  const tail = Atomics.load(state.ctrl, TTY_INDEX2.IN_TAIL);
+  const head = Atomics.load(state.ctrl, TTY_INDEX.IN_HEAD);
+  const tail = Atomics.load(state.ctrl, TTY_INDEX.IN_TAIL);
   return head > tail ? head - tail : 0;
 }
 function ttyTakePendingInterrupt() {
   if (!state) return false;
   const { ctrl, input, inMask } = state;
-  const head = Atomics.load(ctrl, TTY_INDEX2.IN_HEAD);
-  const tail = Atomics.load(ctrl, TTY_INDEX2.IN_TAIL);
+  const head = Atomics.load(ctrl, TTY_INDEX.IN_HEAD);
+  const tail = Atomics.load(ctrl, TTY_INDEX.IN_TAIL);
   if (head <= tail) return false;
   let intrAt = -1;
   for (let index = 0; index < head - tail; index++) {
@@ -2004,19 +2004,19 @@ function ttyTakePendingInterrupt() {
     }
   }
   if (intrAt < 0) return false;
-  Atomics.store(ctrl, TTY_INDEX2.IN_TAIL, tail + intrAt + 1);
-  Atomics.notify(ctrl, TTY_INDEX2.IN_TAIL);
-  Atomics.add(ctrl, TTY_INDEX2.WORKER_BEAT, 1);
+  Atomics.store(ctrl, TTY_INDEX.IN_TAIL, tail + intrAt + 1);
+  Atomics.notify(ctrl, TTY_INDEX.IN_TAIL);
+  Atomics.add(ctrl, TTY_INDEX.WORKER_BEAT, 1);
   notifyObserver();
   return true;
 }
 function ttyTakeKillRequest() {
   if (!state) return false;
-  return Atomics.exchange(state.ctrl, TTY_INDEX2.KILL_REQ, 0) === 1;
+  return Atomics.exchange(state.ctrl, TTY_INDEX.KILL_REQ, 0) === 1;
 }
 function ttyPublishBudgetEdges(edges) {
   if (!state) return;
-  Atomics.store(state.ctrl, TTY_INDEX2.BUDGET_EDGES, edges | 0);
+  Atomics.store(state.ctrl, TTY_INDEX.BUDGET_EDGES, edges | 0);
 }
 function ttyRead(buffer, offset, length) {
   if (!state) return 0;
@@ -2027,10 +2027,10 @@ function ttyRead(buffer, offset, length) {
     throw ttyError("EINVAL", "ttyRead buffer range");
   }
   const { ctrl, input, inMask } = state;
-  Atomics.add(ctrl, TTY_INDEX2.READ_CALLS, 1);
+  Atomics.add(ctrl, TTY_INDEX.READ_CALLS, 1);
   for (; ; ) {
-    const head = Atomics.load(ctrl, TTY_INDEX2.IN_HEAD);
-    const tail = Atomics.load(ctrl, TTY_INDEX2.IN_TAIL);
+    const head = Atomics.load(ctrl, TTY_INDEX.IN_HEAD);
+    const tail = Atomics.load(ctrl, TTY_INDEX.IN_TAIL);
     const available = head - tail;
     if (available > 0) {
       const n = Math.min(available, len);
@@ -2043,24 +2043,24 @@ function ttyRead(buffer, offset, length) {
       }
       if (intrAt >= 0) {
         const consumed = intrAt + 1;
-        Atomics.store(ctrl, TTY_INDEX2.IN_TAIL, tail + consumed);
-        Atomics.notify(ctrl, TTY_INDEX2.IN_TAIL);
+        Atomics.store(ctrl, TTY_INDEX.IN_TAIL, tail + consumed);
+        Atomics.notify(ctrl, TTY_INDEX.IN_TAIL);
         notifyObserver();
         throw new TtyInterrupt();
       }
       for (let index = 0; index < n; index++) {
         buffer[offset + index] = input[tail + index & inMask];
       }
-      Atomics.store(ctrl, TTY_INDEX2.IN_TAIL, tail + n);
-      Atomics.notify(ctrl, TTY_INDEX2.IN_TAIL);
-      Atomics.add(ctrl, TTY_INDEX2.GUEST_IN_BYTES, n);
+      Atomics.store(ctrl, TTY_INDEX.IN_TAIL, tail + n);
+      Atomics.notify(ctrl, TTY_INDEX.IN_TAIL);
+      Atomics.add(ctrl, TTY_INDEX.GUEST_IN_BYTES, n);
       notifyObserver();
       return n;
     }
-    if (Atomics.load(ctrl, TTY_INDEX2.IN_CLOSED)) return 0;
-    Atomics.add(ctrl, TTY_INDEX2.WAIT_CALLS, 1);
-    Atomics.wait(ctrl, TTY_INDEX2.IN_HEAD, head, 250);
-    Atomics.add(ctrl, TTY_INDEX2.WORKER_BEAT, 1);
+    if (Atomics.load(ctrl, TTY_INDEX.IN_CLOSED)) return 0;
+    Atomics.add(ctrl, TTY_INDEX.WAIT_CALLS, 1);
+    Atomics.wait(ctrl, TTY_INDEX.IN_HEAD, head, 250);
+    Atomics.add(ctrl, TTY_INDEX.WORKER_BEAT, 1);
   }
 }
 function ttyWrite(view) {
@@ -2068,28 +2068,28 @@ function ttyWrite(view) {
   const { ctrl, output, outCap, outMask } = state;
   let written = 0;
   while (written < view.byteLength) {
-    const head = Atomics.load(ctrl, TTY_INDEX2.OUT_HEAD);
-    const tail = Atomics.load(ctrl, TTY_INDEX2.OUT_TAIL);
+    const head = Atomics.load(ctrl, TTY_INDEX.OUT_HEAD);
+    const tail = Atomics.load(ctrl, TTY_INDEX.OUT_TAIL);
     const free = outCap - (head - tail);
     if (free > 0) {
       const n = Math.min(free, view.byteLength - written);
       for (let index = 0; index < n; index++) {
         output[head + index & outMask] = view[written + index];
       }
-      Atomics.store(ctrl, TTY_INDEX2.OUT_HEAD, head + n);
-      Atomics.notify(ctrl, TTY_INDEX2.OUT_HEAD);
+      Atomics.store(ctrl, TTY_INDEX.OUT_HEAD, head + n);
+      Atomics.notify(ctrl, TTY_INDEX.OUT_HEAD);
       written += n;
       continue;
     }
-    if (Atomics.load(ctrl, TTY_INDEX2.PAGE_CLOSED)) {
+    if (Atomics.load(ctrl, TTY_INDEX.PAGE_CLOSED)) {
       throw ttyError("EPIPE", "terminal page closed while guest was writing");
     }
-    Atomics.add(ctrl, TTY_INDEX2.WAIT_CALLS, 1);
-    Atomics.wait(ctrl, TTY_INDEX2.OUT_TAIL, tail, 250);
-    Atomics.add(ctrl, TTY_INDEX2.WORKER_BEAT, 1);
+    Atomics.add(ctrl, TTY_INDEX.WAIT_CALLS, 1);
+    Atomics.wait(ctrl, TTY_INDEX.OUT_TAIL, tail, 250);
+    Atomics.add(ctrl, TTY_INDEX.WORKER_BEAT, 1);
   }
-  Atomics.add(ctrl, TTY_INDEX2.GUEST_OUT_BYTES, written);
-  Atomics.add(ctrl, TTY_INDEX2.WORKER_BEAT, 1);
+  Atomics.add(ctrl, TTY_INDEX.GUEST_OUT_BYTES, written);
+  Atomics.add(ctrl, TTY_INDEX.WORKER_BEAT, 1);
   notifyObserver();
   return written;
 }
@@ -2111,17 +2111,17 @@ function ttyStats() {
   }
   const ctrl = state.ctrl;
   return {
-    guestOutBytes: Atomics.load(ctrl, TTY_INDEX2.GUEST_OUT_BYTES),
-    guestInBytes: Atomics.load(ctrl, TTY_INDEX2.GUEST_IN_BYTES),
-    readCalls: Atomics.load(ctrl, TTY_INDEX2.READ_CALLS),
-    waitCalls: Atomics.load(ctrl, TTY_INDEX2.WAIT_CALLS),
-    outAcked: Atomics.load(ctrl, TTY_INDEX2.OUT_ACK_BYTES),
+    guestOutBytes: Atomics.load(ctrl, TTY_INDEX.GUEST_OUT_BYTES),
+    guestInBytes: Atomics.load(ctrl, TTY_INDEX.GUEST_IN_BYTES),
+    readCalls: Atomics.load(ctrl, TTY_INDEX.READ_CALLS),
+    waitCalls: Atomics.load(ctrl, TTY_INDEX.WAIT_CALLS),
+    outAcked: Atomics.load(ctrl, TTY_INDEX.OUT_ACK_BYTES),
     cols: ttyColumns(),
     rows: ttyRows(),
-    inputClosed: Atomics.load(ctrl, TTY_INDEX2.IN_CLOSED) === 1,
-    guestState: Atomics.load(ctrl, TTY_INDEX2.GUEST_STATE),
-    budgetEdges: Atomics.load(ctrl, TTY_INDEX2.BUDGET_EDGES),
-    killRequested: Atomics.load(ctrl, TTY_INDEX2.KILL_REQ) === 1
+    inputClosed: Atomics.load(ctrl, TTY_INDEX.IN_CLOSED) === 1,
+    guestState: Atomics.load(ctrl, TTY_INDEX.GUEST_STATE),
+    budgetEdges: Atomics.load(ctrl, TTY_INDEX.BUDGET_EDGES),
+    killRequested: Atomics.load(ctrl, TTY_INDEX.KILL_REQ) === 1
   };
 }
 var state, observer, TtyInterrupt;
@@ -14768,6 +14768,8 @@ var require_lib8 = __commonJS({
 // tools/wasm-alpine-pages/browser/fs-shim.mjs
 var fs_shim_exports = {};
 __export(fs_shim_exports, {
+  __setFileInstalledHook: () => __setFileInstalledHook,
+  __setFileRenamedHook: () => __setFileRenamedHook,
   __setGuestRoot: () => __setGuestRoot,
   closeSync: () => closeSync,
   default: () => fs_shim_default,
@@ -14776,10 +14778,12 @@ __export(fs_shim_exports, {
   fsyncSync: () => fsyncSync,
   ftruncateSync: () => ftruncateSync,
   lstatSync: () => lstatSync,
+  openSync: () => openSync,
   publishBudgetEdges: () => publishBudgetEdges,
   readSync: () => readSync,
   readlinkSync: () => readlinkSync,
   realpathSync: () => realpathSync,
+  renameSync: () => renameSync,
   takeBudgetKill: () => takeBudgetKill,
   takePendingInterruptSync: () => takePendingInterruptSync,
   writeSync: () => writeSync
@@ -14875,10 +14879,55 @@ function takeBudgetKill() {
 function publishBudgetEdges(edges) {
   ttyPublishBudgetEdges(edges);
 }
+function __setFileInstalledHook(hook) {
+  fileInstalledHook = typeof hook === "function" ? hook : null;
+}
+function __setFileRenamedHook(hook) {
+  fileRenamedHook = typeof hook === "function" ? hook : null;
+}
+function opensForWrite(flags) {
+  if (typeof flags === "number") return (flags & WRITE_BITS) !== 0;
+  if (typeof flags === "string") return /[wa+]/.test(flags);
+  return false;
+}
+function reportWritten(path3) {
+  if (!fileInstalledHook || typeof path3 !== "string" || !path3.startsWith("/")) return;
+  let bytes;
+  try {
+    bytes = memfs.readFileSync(path3);
+  } catch {
+    return;
+  }
+  try {
+    fileInstalledHook(path3, new Uint8Array(bytes));
+  } catch {
+  }
+}
+function openSync(file, flags, mode) {
+  const fd = memfs.openSync(file, flags, mode);
+  if (opensForWrite(flags) && typeof file === "string") writeFds.set(fd, file);
+  return fd;
+}
+function renameSync(from, to) {
+  memfs.renameSync(from, to);
+  if (fileRenamedHook) {
+    try {
+      fileRenamedHook(String(from), String(to));
+    } catch {
+    }
+  }
+  for (const [fd, path3] of writeFds) {
+    if (path3 === from) writeFds.set(fd, to);
+  }
+}
 function closeSync(fd) {
   fd = fd | 0;
   if (fd >= 0 && fd <= 2) return;
-  return memfs.closeSync(fd);
+  const written = writeFds.get(fd);
+  if (written !== void 0) writeFds.delete(fd);
+  const result = memfs.closeSync(fd);
+  if (written !== void 0) reportWritten(written);
+  return result;
 }
 function fstatSync(fd, options) {
   fd = fd | 0;
@@ -14901,7 +14950,7 @@ function lstatSync(file, options) {
 function readlinkSync(file, options) {
   return memfs.readlinkSync(file, options);
 }
-var import_memfs, memfs, guestRoot, memfsRealpathSync, fs, fs_shim_default;
+var import_memfs, memfs, guestRoot, memfsRealpathSync, fileInstalledHook, fileRenamedHook, writeFds, C, WRITE_BITS, fs, fs_shim_default;
 var init_fs_shim = __esm({
   "tools/wasm-alpine-pages/browser/fs-shim.mjs"() {
     init_inject_process();
@@ -14911,12 +14960,19 @@ var init_fs_shim = __esm({
     memfs = import_memfs.default.fs ?? import_memfs.default;
     guestRoot = null;
     memfsRealpathSync = memfs.realpathSync;
+    fileInstalledHook = null;
+    fileRenamedHook = null;
+    writeFds = /* @__PURE__ */ new Map();
+    C = import_memfs.default.constants ?? memfs.constants ?? {};
+    WRITE_BITS = (C.O_WRONLY || 1) | (C.O_RDWR || 2) | (C.O_CREAT || 64) | (C.O_TRUNC || 512) | (C.O_APPEND || 1024);
     fs = {
       ...memfs,
       constants: import_memfs.default.constants ?? memfs.constants,
       readSync,
       writeSync,
+      openSync,
       closeSync,
+      renameSync,
       fstatSync,
       fsyncSync,
       ftruncateSync,
@@ -14924,7 +14980,9 @@ var init_fs_shim = __esm({
       takePendingInterruptSync,
       takeBudgetKill,
       publishBudgetEdges,
-      realpathSync
+      realpathSync,
+      __setFileInstalledHook,
+      __setFileRenamedHook
     };
     fs_shim_default = fs;
   }
@@ -14964,10 +15022,65 @@ var init_child_process_shim = __esm({
 // tools/wasm-browser/instrument-budget.mjs
 var instrument_budget_exports = {};
 __export(instrument_budget_exports, {
+  BUDGET_SECTION: () => BUDGET_SECTION,
+  INSTRUMENTER_POLICY: () => INSTRUMENTER_POLICY,
+  INSTRUMENTER_REV: () => INSTRUMENTER_REV,
   InstrumentError: () => InstrumentError,
   countLoops: () => countLoops,
-  instrumentModule: () => instrumentModule
+  emittedPolicyTag: () => emittedPolicyTag,
+  instrumentModule: () => instrumentModule,
+  readBudgetStamp: () => readBudgetStamp
 });
+function emittedPolicyTag() {
+  return INSTRUMENTER_POLICY.on + "-" + INSTRUMENTER_POLICY.importModule + "." + INSTRUMENTER_POLICY.importField;
+}
+function stampBytes(rev = INSTRUMENTER_REV) {
+  const json = JSON.stringify({
+    tool: "instrument-budget",
+    rev,
+    on: INSTRUMENTER_POLICY.on,
+    import: INSTRUMENTER_POLICY.importModule + "." + INSTRUMENTER_POLICY.importField
+  });
+  const name = BUDGET_SECTION;
+  const payload = new Uint8Array(1 + name.length + json.length);
+  payload[0] = name.length;
+  for (let i = 0; i < name.length; i += 1) payload[1 + i] = name.charCodeAt(i) & 127;
+  for (let i = 0; i < json.length; i += 1) payload[1 + name.length + i] = json.charCodeAt(i) & 255;
+  const out = new Writer(payload.length + 8);
+  out.u8(SECTION.CUSTOM);
+  out.u32(payload.length);
+  out.bytes(payload);
+  return out.result();
+}
+function readBudgetStamp(input) {
+  const b = input instanceof Uint8Array ? input : new Uint8Array(input);
+  let sections;
+  try {
+    sections = parseSections(b);
+  } catch {
+    return null;
+  }
+  for (const section of sections) {
+    if (section.id !== SECTION.CUSTOM) continue;
+    const nameLen = readU32(section.payload, 0, section.payload.length, section.start);
+    const name = latin1(section.payload.subarray(nameLen.next, nameLen.next + nameLen.value));
+    if (name !== BUDGET_SECTION) continue;
+    const start = nameLen.next + nameLen.value;
+    try {
+      const parsed = JSON.parse(latin1(section.payload.subarray(start)));
+      if (!parsed || typeof parsed !== "object") return null;
+      return {
+        tool: String(parsed.tool || ""),
+        rev: Number(parsed.rev) || 0,
+        on: String(parsed.on || ""),
+        import: String(parsed.import || "")
+      };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 function latin1(bytes) {
   let text = "";
   for (let i = 0; i < bytes.length; i += 1) text += String.fromCharCode(bytes[i]);
@@ -15669,6 +15782,7 @@ function instrumentModule(input, options = {}) {
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
     return Math.round((now - started) * 1e3) / 1e3;
   };
+  const emittedRev = Number(options.rev) > 0 ? Math.floor(Number(options.rev)) : INSTRUMENTER_REV;
   const sections = parseSections(b);
   const typeSection = sections.find((s) => s.id === SECTION.TYPE);
   if (!typeSection) {
@@ -15679,7 +15793,7 @@ function instrumentModule(input, options = {}) {
       bytesIn: b.length,
       bytesOut: b.length,
       elapsedMs: elapsed(),
-      stats: { loops: 0, funcRefsShifted: 0, insertedBytes: 0, droppedSections: [] }
+      stats: { loops: 0, funcRefsShifted: 0, insertedBytes: 0, stampBytes: 0, replacedStamp: false, droppedSections: [] }
     };
   }
   const types = parseTypeSection(typeSection.payload, typeSection.start);
@@ -15697,7 +15811,9 @@ function instrumentModule(input, options = {}) {
         bytesIn: b.length,
         bytesOut: b.length,
         elapsedMs: elapsed(),
-        stats: { loops: 0, funcRefsShifted: 0, insertedBytes: 0, droppedSections: [] }
+        rev: readBudgetStamp(b) ? readBudgetStamp(b).rev : emittedRev,
+        stamp: readBudgetStamp(b),
+        stats: { loops: 0, funcRefsShifted: 0, insertedBytes: 0, stampBytes: 0, replacedStamp: false, droppedSections: [] }
       };
     }
     throw new InstrumentError(
@@ -15711,7 +15827,7 @@ function instrumentModule(input, options = {}) {
   }
   const funcImports = imports.funcImports + (options.extraFunctionImports || 0);
   const budgetIndex = funcImports;
-  const stats = { loops: 0, funcRefsShifted: 0, insertedBytes: 0, droppedSections: [] };
+  const stats = { loops: 0, funcRefsShifted: 0, insertedBytes: 0, stampBytes: 0, replacedStamp: false, droppedSections: [] };
   const out = new Writer(b.length + 1024 * 1024);
   for (const m of MAGIC) out.u8(m);
   out.u8(VERSION & 255);
@@ -15797,6 +15913,10 @@ function instrumentModule(input, options = {}) {
           }
           break;
         }
+        if (customName === BUDGET_SECTION) {
+          stats.replacedStamp = true;
+          break;
+        }
         out.section(SECTION.CUSTOM, section.payload);
         break;
       }
@@ -15808,9 +15928,13 @@ function instrumentModule(input, options = {}) {
   if (!importSection) {
     throw new InstrumentError("module has no import section to extend", -1);
   }
+  const stamp = stampBytes(emittedRev);
+  out.bytes(stamp);
+  stats.stampBytes = stamp.length;
   const bytes = out.result();
   const copy = new Uint8Array(bytes.length);
   copy.set(bytes);
+  stats.sectionBytes = copy.length - b.length - stats.insertedBytes - stats.stampBytes;
   if (options.validate !== false && typeof WebAssembly.validate === "function" && !WebAssembly.validate(copy)) {
     throw new InstrumentError(
       "rewritten module does not validate \u2014 refusing to emit broken bytes",
@@ -15829,6 +15953,13 @@ function instrumentModule(input, options = {}) {
     bytesIn: b.length,
     bytesOut: copy.length,
     elapsedMs: elapsed(),
+    rev: emittedRev,
+    stamp: {
+      tool: "instrument-budget",
+      rev: emittedRev,
+      on: INSTRUMENTER_POLICY.on,
+      import: INSTRUMENTER_POLICY.importModule + "." + INSTRUMENTER_POLICY.importField
+    },
     stats
   };
 }
@@ -15844,7 +15975,7 @@ function countLoops(input) {
   let loops = 0;
   let p = count.next;
   const sink = new Writer(16);
-  const stats = { loops: 0, funcRefsShifted: 0, insertedBytes: 0, droppedSections: [] };
+  const stats = { loops: 0, funcRefsShifted: 0, insertedBytes: 0, stampBytes: 0, replacedStamp: false, droppedSections: [] };
   for (let i = 0; i < count.value; i += 1) {
     const size = readU32(code.payload, p, code.payload.length, code.start);
     p = size.next;
@@ -15988,7 +16119,7 @@ function invokedAsCli() {
     return false;
   }
 }
-var MAGIC, VERSION, IMPORT_MODULE, IMPORT_FIELD, SECTION, KNOWN_SECTIONS, SINGLE_BYTE_BLOCKTYPE, I32, FUNC_FORM, InstrumentError, Writer;
+var MAGIC, VERSION, IMPORT_MODULE, IMPORT_FIELD, INSTRUMENTER_REV, BUDGET_SECTION, INSTRUMENTER_POLICY, SECTION, KNOWN_SECTIONS, SINGLE_BYTE_BLOCKTYPE, I32, FUNC_FORM, InstrumentError, Writer;
 var init_instrument_budget = __esm({
   "tools/wasm-browser/instrument-budget.mjs"() {
     init_inject_process();
@@ -15997,6 +16128,15 @@ var init_instrument_budget = __esm({
     VERSION = 1;
     IMPORT_MODULE = "env";
     IMPORT_FIELD = "__budget";
+    INSTRUMENTER_REV = 1;
+    BUDGET_SECTION = "c6os.budget";
+    INSTRUMENTER_POLICY = Object.freeze({
+      on: "loop",
+      // one check per loop header
+      importModule: IMPORT_MODULE,
+      importField: IMPORT_FIELD,
+      signature: "(i32)->()"
+    });
     SECTION = {
       CUSTOM: 0,
       TYPE: 1,
@@ -18417,7 +18557,7 @@ function runWasm(wasmPath, options = {}) {
     const startedAt2 = Date.now();
     let entry;
     try {
-      const result = instrumentBytes(original);
+      const result = instrumentBytes(original, hostPath);
       const compiled = new WebAssembly.Module(result.bytes);
       entry = {
         size: stat ? stat.size : original.length,
@@ -21793,8 +21933,984 @@ if (invokedAsCli2) {
   }
 }
 
-// tools/wasm-alpine-pages/browser/entry-worker.mjs
+// tools/wasm-alpine-pages/browser/installer.mjs
+init_inject_process();
+init_inject_buffer();
+init_fs_shim();
 init_instrument_budget();
+
+// tools/wasm-alpine-pages/browser/app-store.mjs
+init_inject_process();
+init_inject_buffer();
+init_instrument_budget();
+var STORE_FORMAT = "c6os-installed/1";
+var STORE_ROOT_DIR = "c6os";
+var STORE_INSTALLED_DIR = "installed";
+var STORE_INDEX_FILE = "index.json";
+var STORE_RAW_FILE = "raw.wasm";
+var STORE_INSTR_FILE = "instr.wasm";
+function entryKey(rawSha, rev = INSTRUMENTER_REV, policy = emittedPolicyTag()) {
+  return String(rawSha) + "." + (rev | 0) + "." + String(policy);
+}
+function storeIdentity() {
+  return { rev: INSTRUMENTER_REV, policy: emittedPolicyTag(), format: STORE_FORMAT };
+}
+function emptyIndex() {
+  return {
+    format: STORE_FORMAT,
+    rev: INSTRUMENTER_REV,
+    policy: emittedPolicyTag(),
+    updatedAt: 0,
+    entries: {}
+  };
+}
+function normalizeIndex(parsed) {
+  if (!parsed || typeof parsed !== "object" || typeof parsed.entries !== "object" || parsed.entries === null) {
+    return emptyIndex();
+  }
+  const entries = {};
+  for (const [key, value] of Object.entries(parsed.entries)) {
+    if (!value || typeof value !== "object") continue;
+    const rawSha = String(value.rawSha || "");
+    if (!/^[0-9a-f]{64}$/.test(rawSha)) continue;
+    entries[key] = {
+      key,
+      rawSha,
+      rawBytes: Number(value.rawBytes) || 0,
+      instrSha: typeof value.instrSha === "string" ? value.instrSha : "",
+      instrBytes: Number(value.instrBytes) || 0,
+      loops: Number(value.loops) || 0,
+      rev: Number(value.rev) || 0,
+      policy: String(value.policy || ""),
+      ms: Number(value.ms) || 0,
+      status: value.status === "unsupported" || value.status === "pending" ? value.status : "instrumented",
+      reason: value.reason ? String(value.reason) : null,
+      offset: Number.isInteger(value.offset) ? value.offset : null,
+      path: typeof value.path === "string" ? value.path : "",
+      source: value.source === "image" || value.source === "exec" ? value.source : "apk",
+      apk: value.apk && typeof value.apk === "object" ? {
+        name: String(value.apk.name || ""),
+        version: String(value.apk.version || ""),
+        provides: Array.isArray(value.apk.provides) ? value.apk.provides.map(String) : [],
+        origin: value.apk.origin ? String(value.apk.origin) : ""
+      } : null,
+      installedAt: Number(value.installedAt) || 0,
+      lastUsedAt: Number(value.lastUsedAt) || 0,
+      uses: Number(value.uses) || 0,
+      verifyError: value.verifyError ? String(value.verifyError) : null,
+      bytesIn: Number(value.bytesIn) || 0,
+      bytesOut: Number(value.bytesOut) || 0
+    };
+  }
+  return {
+    format: STORE_FORMAT,
+    rev: Number(parsed.rev) || 0,
+    policy: String(parsed.policy || ""),
+    updatedAt: Number(parsed.updatedAt) || 0,
+    entries
+  };
+}
+function storeCapability() {
+  try {
+    const storage = globalThis.navigator && globalThis.navigator.storage;
+    if (!storage || typeof storage.getDirectory !== "function") {
+      return { available: false, reason: "navigator.storage.getDirectory is unavailable" };
+    }
+    return { available: true, reason: null };
+  } catch (error) {
+    return { available: false, reason: String(error && error.message || error) };
+  }
+}
+async function installedDir(create) {
+  if (!storeCapability().available) throw new Error("OPFS is unavailable");
+  const root = await navigator.storage.getDirectory();
+  const c6os = await root.getDirectoryHandle(STORE_ROOT_DIR, { create: !!create });
+  return c6os.getDirectoryHandle(STORE_INSTALLED_DIR, { create: !!create });
+}
+async function entryDir(rawSha, create) {
+  const parent = await installedDir(create);
+  return parent.getDirectoryHandle(rawSha, { create: !!create });
+}
+async function readFileFrom(dir, name) {
+  try {
+    const handle = await dir.getFileHandle(name);
+    const file = await handle.getFile();
+    return new Uint8Array(await file.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+async function writeFileTo(dir, name, bytes) {
+  const handle = await dir.getFileHandle(name, { create: true });
+  const writable = await handle.createWritable();
+  try {
+    await writable.write(bytes);
+  } finally {
+    await writable.close();
+  }
+  return bytes.byteLength;
+}
+async function removeFileFrom(dir, name) {
+  try {
+    await dir.removeEntry(name);
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function readIndex() {
+  try {
+    const dir = await installedDir(false);
+    const bytes = await readFileFrom(dir, STORE_INDEX_FILE);
+    if (!bytes) return emptyIndex();
+    return normalizeIndex(JSON.parse(new TextDecoder().decode(bytes)));
+  } catch {
+    return emptyIndex();
+  }
+}
+async function writeIndex(index) {
+  const dir = await installedDir(true);
+  index.format = STORE_FORMAT;
+  index.rev = INSTRUMENTER_REV;
+  index.policy = emittedPolicyTag();
+  index.updatedAt = Date.now();
+  const bytes = new TextEncoder().encode(JSON.stringify(index));
+  await writeFileTo(dir, STORE_INDEX_FILE, bytes);
+  return bytes.byteLength;
+}
+async function readEntryFile(rawSha, name) {
+  try {
+    const dir = await entryDir(rawSha, false);
+    return await readFileFrom(dir, name);
+  } catch {
+    return null;
+  }
+}
+async function dropEntryInstr(rawSha) {
+  try {
+    const dir = await entryDir(rawSha, false);
+    return await removeFileFrom(dir, STORE_INSTR_FILE);
+  } catch {
+    return false;
+  }
+}
+async function deleteEntry(rawSha) {
+  try {
+    const parent = await installedDir(false);
+    await parent.removeEntry(rawSha, { recursive: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function measureStore(index) {
+  const bytes = { raw: 0, instr: 0, index: 0, entries: 0, instrEntries: 0 };
+  try {
+    const dir = await installedDir(false);
+    const indexBytes = await readFileFrom(dir, STORE_INDEX_FILE);
+    bytes.index = indexBytes ? indexBytes.byteLength : 0;
+    for (const rawDirName of Object.keys(index.entries)) {
+      const sha = index.entries[rawDirName].rawSha;
+      const raw = await readEntryFile(sha, STORE_RAW_FILE);
+      if (raw) bytes.raw += raw.byteLength;
+      const instr = await readEntryFile(sha, STORE_INSTR_FILE);
+      if (instr) {
+        bytes.instr += instr.byteLength;
+        bytes.instrEntries += 1;
+      }
+      bytes.entries += 1;
+    }
+  } catch {
+  }
+  return bytes;
+}
+async function storageEstimate() {
+  try {
+    const storage = globalThis.navigator && globalThis.navigator.storage;
+    if (!storage || typeof storage.estimate !== "function") return null;
+    const estimate = await storage.estimate();
+    if (!estimate) return null;
+    const usage = Number(estimate.usage) || 0;
+    const quota = Number(estimate.quota) || 0;
+    return {
+      usage,
+      quota,
+      ratio: quota > 0 ? usage / quota : null,
+      details: estimate.usageDetails || null
+    };
+  } catch {
+    return null;
+  }
+}
+async function sha256Hex(bytes) {
+  const subtle = globalThis.crypto && globalThis.crypto.subtle;
+  if (!subtle) return null;
+  const digest = await subtle.digest("SHA-256", bytes);
+  const view = new Uint8Array(digest);
+  let hex = "";
+  for (const byte of view) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+}
+
+// tools/wasm-alpine-pages/browser/installer.mjs
+var WASM_MAGIC = [0, 97, 115, 109];
+var APK_DB = "/lib/apk/db/installed";
+var MAX_QUOTA_SHARE = 0.02;
+var HIGH_WATER = 0.8;
+var DEGRADE_TARGET = 0.5;
+function looksLikeWasm(bytes) {
+  if (!bytes || bytes.byteLength <= 8) return false;
+  return WASM_MAGIC.every((byte, index) => bytes[index] === byte);
+}
+function copyBytes(bytes) {
+  const out = new Uint8Array(bytes.byteLength);
+  out.set(bytes);
+  return out;
+}
+function sameBytes(a, b) {
+  if (!a || !b || a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+function offsetOf(error) {
+  return Number.isInteger(error && error.offset) ? error.offset : null;
+}
+function reasonOf(error) {
+  return String(error && (error.reason || error.message) || error);
+}
+function createInstaller(options = {}) {
+  const post2 = typeof options.post === "function" ? options.post : () => {
+  };
+  const persist = options.persist !== false;
+  const forcedMaxBytes = Number(options.maxStoreBytes) || 0;
+  const activeRev = Number(options.rev) > 0 ? Math.floor(Number(options.rev)) : INSTRUMENTER_REV;
+  const session = /* @__PURE__ */ new Map();
+  const counters = {
+    scans: 0,
+    // instrumentModule() invocations
+    rewrites: 0,
+    // of those, the ones that emitted new bytes
+    passthrough: 0,
+    // already carried env.__budget
+    hits: 0,
+    // answered from the store with no rewriter call
+    unpacked: 0,
+    // files instrumented at unpack time
+    misses: 0,
+    // execve of a module the store did not have
+    refusals: 0,
+    // rewriter rejected (first time)
+    sticky: 0,
+    // rejected again? no: served from a stored refusal
+    puts: 0
+    // store writes requested
+  };
+  let apkDb = { source: null, byPath: /* @__PURE__ */ new Map() };
+  let bootReport = null;
+  const startedAt2 = Date.now();
+  function apkIndex() {
+    let text = "";
+    try {
+      text = fs_shim_default.readFileSync(APK_DB, "utf8");
+    } catch {
+      return apkDb.byPath;
+    }
+    if (text === apkDb.source) return apkDb.byPath;
+    const byPath = /* @__PURE__ */ new Map();
+    let pkg = null;
+    let dir = [];
+    const flush = () => {
+      if (pkg && pkg.paths.length) {
+        for (const path3 of pkg.paths) {
+          byPath.set(path3, {
+            name: pkg.name,
+            version: pkg.version,
+            provides: pkg.provides.slice(),
+            origin: pkg.origin
+          });
+        }
+      }
+    };
+    for (const rawLine of text.split("\n")) {
+      const line = rawLine.replace(/\r$/, "");
+      if (!line) {
+        flush();
+        pkg = null;
+        dir = [];
+        continue;
+      }
+      const tag = line[0];
+      const value = line.slice(2);
+      if (tag === "P") {
+        pkg = { name: value, version: "", provides: [], origin: "", paths: [] };
+        dir = [];
+        continue;
+      }
+      if (!pkg) continue;
+      if (tag === "V") pkg.version = value;
+      else if (tag === "o") pkg.origin = value;
+      else if (tag === "p") pkg.provides.push(value);
+      else if (tag === "F") dir = value && value !== "." ? value.split("/") : [];
+      else if (tag === "R" && value) {
+        pkg.paths.push("/" + dir.concat(value).join("/"));
+      }
+    }
+    flush();
+    apkDb = { source: text, byPath };
+    return byPath;
+  }
+  function apkFor(path3) {
+    const found = apkIndex().get(path3);
+    return found ? { ...found, provides: found.provides.slice() } : null;
+  }
+  function refreshApkMeta() {
+    if (!persist) return 0;
+    let updated = 0;
+    for (const [path3, known] of session) {
+      if (known.apk || known.source !== "apk" && known.source !== "drop") continue;
+      const owner = apkFor(path3);
+      if (!owner) continue;
+      known.apk = owner;
+      updated += 1;
+      try {
+        post2({
+          type: "store-meta",
+          entry: { path: path3, apk: owner, uses: known.uses | 0 },
+          counters: { ...counters }
+        });
+      } catch {
+      }
+    }
+    return updated;
+  }
+  function queuePut(path3, detail) {
+    if (!persist) return;
+    const rawView = detail.raw ? copyBytes(detail.raw) : null;
+    const instrView = detail.instr ? copyBytes(detail.instr) : null;
+    const entry = {
+      path: path3,
+      // The page fills rawSha/instrSha/key/bytes: it is the writer and it
+      // can await crypto.subtle, this hook cannot.
+      key: null,
+      rawSha: null,
+      rawBytes: rawView ? rawView.byteLength : 0,
+      instrSha: null,
+      instrBytes: instrView ? instrView.byteLength : 0,
+      loops: detail.loops | 0,
+      rev: activeRev,
+      policy: emittedPolicyTag(),
+      ms: Math.round((detail.ms || 0) * 1e3) / 1e3,
+      status: detail.status,
+      reason: detail.reason || null,
+      offset: Number.isInteger(detail.offset) ? detail.offset : null,
+      source: detail.source || "apk",
+      apk: detail.apk || apkFor(path3),
+      installedAt: Date.now(),
+      lastUsedAt: Date.now(),
+      uses: detail.uses | 0,
+      bytesIn: detail.bytesIn | 0,
+      bytesOut: detail.bytesOut | 0
+    };
+    counters.puts += 1;
+    const transfer = [];
+    if (rawView) transfer.push(rawView.buffer);
+    if (instrView) transfer.push(instrView.buffer);
+    try {
+      post2({
+        type: "store-put",
+        entry,
+        raw: rawView,
+        instr: instrView,
+        counters: { ...counters }
+      }, transfer);
+    } catch {
+    }
+  }
+  function postStat(kind) {
+    try {
+      post2({ type: "store-stat", kind, counters: { ...counters } });
+    } catch {
+    }
+  }
+  function refusal(known) {
+    const error = new InstrumentError(
+      known.reason || "module refused by the loop rewriter",
+      known.offset ?? -1
+    );
+    error.cached = true;
+    return error;
+  }
+  function installNow(path3, bytes, source, options2 = {}) {
+    const began = Date.now();
+    counters.scans += 1;
+    let result;
+    try {
+      result = instrumentModule(bytes, { validate: true, rev: activeRev });
+    } catch (error) {
+      counters.refusals += 1;
+      const known2 = {
+        status: "unsupported",
+        reason: reasonOf(error),
+        offset: offsetOf(error),
+        loops: 0,
+        source,
+        rawBytes: bytes,
+        uses: 1
+      };
+      session.set(path3, known2);
+      if (options2.persist !== false) {
+        queuePut(path3, {
+          raw: bytes,
+          instr: null,
+          status: "unsupported",
+          reason: known2.reason,
+          offset: known2.offset,
+          loops: 0,
+          ms: Date.now() - began,
+          source,
+          uses: 1
+        });
+      }
+      throw error;
+    }
+    if (result.alreadyInstrumented) {
+      counters.passthrough += 1;
+      const known2 = {
+        status: "instrumented",
+        instrBytes: bytes,
+        rawBytes: null,
+        loops: result.loops | 0,
+        source,
+        uses: 1,
+        unstored: true
+      };
+      session.set(path3, known2);
+      return {
+        bytes,
+        loops: known2.loops,
+        alreadyInstrumented: true,
+        bytesIn: bytes.byteLength,
+        bytesOut: bytes.byteLength,
+        elapsedMs: result.elapsedMs,
+        stats: result.stats
+      };
+    }
+    counters.rewrites += 1;
+    const known = {
+      status: "instrumented",
+      instrBytes: result.bytes,
+      rawBytes: bytes,
+      loops: result.loops | 0,
+      source,
+      uses: 1,
+      ms: result.elapsedMs
+    };
+    session.set(path3, known);
+    if (options2.persist !== false) {
+      queuePut(path3, {
+        raw: bytes,
+        instr: result.bytes,
+        status: "instrumented",
+        loops: result.loops,
+        bytesIn: result.bytesIn,
+        bytesOut: result.bytesOut,
+        ms: result.elapsedMs,
+        source,
+        uses: 1
+      });
+    }
+    return result;
+  }
+  function execHook(bytes, path3) {
+    const known = session.get(path3);
+    if (known) {
+      if (known.status === "instrumented" && known.instrBytes) {
+        if (sameBytes(bytes, known.instrBytes) || known.rawBytes && sameBytes(bytes, known.rawBytes)) {
+          counters.hits += 1;
+          known.uses = (known.uses | 0) + 1;
+          known.lastUsedAt = Date.now();
+          refreshApkMeta();
+          postStat("hit");
+          return {
+            bytes: known.instrBytes,
+            loops: known.loops | 0,
+            alreadyInstrumented: true,
+            bytesIn: known.instrBytes.byteLength,
+            bytesOut: known.instrBytes.byteLength,
+            elapsedMs: 0,
+            cached: true
+          };
+        }
+        session.delete(path3);
+      } else if (known.status === "unsupported" || known.status === "rejected") {
+        counters.sticky += 1;
+        refreshApkMeta();
+        postStat("sticky");
+        throw refusal(known);
+      } else if (known.status === "pending") {
+        counters.misses += 1;
+        const result2 = installNow(path3, bytes, known.source || "exec");
+        postStat("rewrite-pending");
+        return result2;
+      }
+    }
+    counters.misses += 1;
+    const result = installNow(path3, bytes, "exec");
+    postStat("rewrite-new");
+    return result;
+  }
+  function unpacked(path3, bytes, detail = {}) {
+    if (!looksLikeWasm(bytes)) return null;
+    const known = session.get(path3);
+    if (known && known.status === "instrumented" && (sameBytes(bytes, known.instrBytes) || known.rawBytes && sameBytes(bytes, known.rawBytes))) {
+      return known;
+    }
+    counters.unpacked += 1;
+    const transient = /\.apk\./.test(path3.slice(path3.lastIndexOf("/") + 1));
+    if (!transient && adoptTransient(path3, bytes)) {
+      refreshApkMeta();
+      return session.get(path3) || null;
+    }
+    try {
+      const result = installNow(path3, bytes, detail.source || "apk", { persist: !transient });
+      refreshApkMeta();
+      postStat(transient ? "unpack-temp" : "unpack");
+      return session.get(path3) || result;
+    } catch {
+      postStat("unpack-refused");
+      return session.get(path3) || null;
+    }
+  }
+  function adoptTransient(path3, bytes) {
+    for (const [from, known] of session) {
+      if (!known || !known.rawBytes) continue;
+      if (!/\.apk\./.test(from.slice(from.lastIndexOf("/") + 1))) continue;
+      if (!sameBytes(bytes, known.rawBytes)) continue;
+      session.delete(from);
+      session.set(path3, known);
+      if (persist) {
+        queuePut(path3, {
+          raw: known.rawBytes,
+          instr: known.instrBytes || null,
+          status: known.status,
+          reason: known.reason,
+          offset: known.offset,
+          loops: known.loops,
+          source: known.source,
+          uses: known.uses | 0,
+          ms: known.ms || 0
+        });
+        post2({ type: "store-delete", entry: { path: from } });
+      }
+      postStat("adopt-transient");
+      return true;
+    }
+    return false;
+  }
+  function renamed(from, to) {
+    const known = session.get(from);
+    if (!known) return false;
+    session.delete(from);
+    session.set(to, known);
+    if (persist && known.rawBytes) {
+      queuePut(to, {
+        raw: known.rawBytes,
+        instr: known.instrBytes || null,
+        status: known.status,
+        reason: known.reason,
+        offset: known.offset,
+        loops: known.loops,
+        source: known.source,
+        uses: known.uses | 0,
+        ms: known.ms || 0
+      });
+      if (from !== to && /\.apk\./.test(from.slice(from.lastIndexOf("/") + 1))) {
+        post2({ type: "store-delete", entry: { path: from } });
+      }
+      postStat("rename");
+    }
+    return true;
+  }
+  function imageFileMap(manifest) {
+    const map = /* @__PURE__ */ new Map();
+    for (const entry of manifest.entries) {
+      if (entry.kind !== "file") continue;
+      map.set(entry.path, {
+        sha256: entry.sha256 || null,
+        bytes: Number(entry.bytes) || 0,
+        mode: entry.mode ? parseInt(entry.mode, 8) : 493
+      });
+    }
+    return map;
+  }
+  function overlay(path3, bytes, mode) {
+    const parent = path3.slice(0, path3.lastIndexOf("/")) || "/";
+    try {
+      fs_shim_default.mkdirSync(parent, { recursive: true });
+    } catch {
+    }
+    fs_shim_default.writeFileSync(path3, bytes);
+    try {
+      fs_shim_default.chmodSync(path3, Number.isInteger(mode) ? mode : 493);
+    } catch {
+    }
+  }
+  async function boot(manifest) {
+    const began = Date.now();
+    const report2 = {
+      available: false,
+      reason: null,
+      identity: storeIdentity(),
+      entries: 0,
+      installed: [],
+      overlaid: [],
+      rejected: [],
+      stale: [],
+      invalidated: [],
+      orphaned: [],
+      unsupported: [],
+      pending: [],
+      repaired: { deleted: 0, droppedInstr: 0 },
+      hits: 0,
+      misses: 0,
+      rewrites: 0,
+      scans: 0,
+      puts: 0,
+      bytes: { raw: 0, instr: 0, index: 0, total: 0 },
+      quota: null,
+      degraded: null,
+      ms: 0
+    };
+    const capability = storeCapability();
+    if (!persist || !capability.available) {
+      report2.reason = persist ? capability.reason : "persistence disabled";
+      bootReport = report2;
+      return report2;
+    }
+    report2.available = true;
+    const index = await readIndex();
+    const image = imageFileMap(manifest);
+    let dirty = false;
+    const rawRefs = /* @__PURE__ */ new Map();
+    for (const entry of Object.values(index.entries)) {
+      rawRefs.set(entry.rawSha, (rawRefs.get(entry.rawSha) || 0) + 1);
+    }
+    const dropFiles = async (rawSha) => {
+      if (!rawSha) return;
+      const refs = (rawRefs.get(rawSha) || 1) - 1;
+      rawRefs.set(rawSha, refs);
+      if (refs > 0) return;
+      await deleteEntry(rawSha).catch(() => {
+      });
+      report2.repaired.deleted += 1;
+    };
+    const paths = Object.keys(index.entries);
+    for (const path3 of paths) {
+      const entry = index.entries[path3];
+      if (!entry) continue;
+      if (!entry.path) entry.path = path3;
+      const drop = (why, kind) => {
+        if (entry.rawSha) {
+          dropFiles(entry.rawSha).catch(() => {
+          });
+        }
+        dirty = true;
+        report2[kind].push({ path: path3, reason: why });
+        delete index.entries[path3];
+      };
+      const raw = await readEntryFile(entry.rawSha, STORE_RAW_FILE);
+      if (!raw) {
+        drop("raw.wasm is missing", "rejected");
+        continue;
+      }
+      const rawSha = await sha256Hex(raw);
+      if (!rawSha || rawSha !== entry.rawSha || raw.byteLength !== entry.rawBytes) {
+        drop("raw.wasm does not match the index (torn write)", "rejected");
+        continue;
+      }
+      const inImage = image.get(path3);
+      if (inImage && inImage.sha256 && inImage.sha256 !== entry.rawSha) {
+        report2.stale.push({ path: path3, imageSha: inImage.sha256, rawSha: entry.rawSha });
+        dirty = true;
+        await dropFiles(entry.rawSha);
+        delete index.entries[path3];
+        continue;
+      }
+      let status = entry.status;
+      let instr = null;
+      if (status === "instrumented") {
+        instr = await readEntryFile(entry.rawSha, STORE_INSTR_FILE);
+        let problem = null;
+        if (!instr) problem = "instr.wasm is missing";
+        else if (instr.byteLength !== entry.instrBytes) problem = "instr.wasm size mismatch";
+        else {
+          const instrSha = await sha256Hex(instr);
+          if (!instrSha || instrSha !== entry.instrSha) problem = "instr.wasm does not match instrSha";
+        }
+        if (!problem) {
+          const stamp = readBudgetStamp(instr);
+          if (!stamp || stamp.rev !== activeRev || entry.rev !== activeRev || entry.policy !== emittedPolicyTag()) {
+            problem = "instrumenter_rev changed (" + entry.rev + " -> " + activeRev + ")";
+            report2.invalidated.push({ path: path3, from: entry.rev, to: activeRev });
+          }
+        }
+        if (problem) {
+          const invalidated = report2.invalidated.some((i) => i.path === path3);
+          if (!invalidated) report2.rejected.push({ path: path3, reason: problem });
+          instr = null;
+          status = invalidated ? "pending" : "rejected";
+          entry.status = "pending";
+          entry.verifyError = problem;
+          dirty = true;
+          await dropEntryInstr(entry.rawSha).catch(() => {
+          });
+          report2.repaired.droppedInstr += 1;
+        }
+      } else if (status === "unsupported") {
+        instr = null;
+        report2.unsupported.push({ path: path3, reason: entry.reason });
+      } else {
+        instr = null;
+        report2.pending.push({ path: path3, reason: entry.verifyError || entry.reason || null });
+      }
+      const payload = status === "instrumented" ? instr : raw;
+      if (entry.source === "image" && !inImage) {
+        report2.orphaned.push({ path: path3 });
+      }
+      overlay(path3, payload, inImage ? inImage.mode : 493);
+      report2.overlaid.push({ path: path3, status, bytes: payload.byteLength });
+      session.set(path3, {
+        status,
+        instrBytes: status === "instrumented" ? instr : null,
+        rawBytes: status === "instrumented" ? null : raw,
+        loops: entry.loops | 0,
+        reason: entry.reason || entry.verifyError || null,
+        offset: entry.offset,
+        source: entry.source,
+        apk: entry.apk,
+        uses: entry.uses | 0
+      });
+      report2.installed.push({
+        path: path3,
+        status,
+        rawSha: entry.rawSha,
+        source: entry.source || null,
+        apk: entry.apk || null
+      });
+    }
+    report2.entries = report2.installed.length;
+    const bytes = await measureStore(index);
+    report2.bytes = {
+      raw: bytes.raw,
+      instr: bytes.instr,
+      index: bytes.index,
+      total: bytes.raw + bytes.instr + bytes.index,
+      entries: bytes.entries,
+      instrEntries: bytes.instrEntries
+    };
+    const estimate = await storageEstimate();
+    report2.quota = estimate;
+    const maxBytes = forcedMaxBytes || (estimate && estimate.quota > 0 ? Math.max(4 * 1024 * 1024, Math.floor(estimate.quota * MAX_QUOTA_SHARE)) : 0);
+    const usageRatio = estimate && estimate.ratio !== null ? estimate.ratio : null;
+    const pressure = usageRatio !== null && usageRatio > HIGH_WATER || maxBytes > 0 && report2.bytes.total > maxBytes;
+    report2.quotaPolicy = {
+      maxBytes,
+      usageRatio,
+      highWater: HIGH_WATER,
+      share: MAX_QUOTA_SHARE,
+      forced: forcedMaxBytes > 0,
+      pressure
+    };
+    if (pressure) {
+      const target = Math.floor((maxBytes || report2.bytes.total) * DEGRADE_TARGET);
+      const order = Object.values(index.entries).filter((entry) => entry.status === "instrumented" && entry.instrBytes > 0).sort((a, b) => (a.lastUsedAt || a.installedAt || 0) - (b.lastUsedAt || b.installedAt || 0));
+      let total = report2.bytes.total;
+      let dropped = 0;
+      let freed = 0;
+      const droppedRaws = /* @__PURE__ */ new Set();
+      for (const entry of order) {
+        if (total <= target) break;
+        const known = session.get(entry.path);
+        if (!droppedRaws.has(entry.rawSha)) {
+          droppedRaws.add(entry.rawSha);
+          await dropEntryInstr(entry.rawSha).catch(() => {
+          });
+          freed += entry.instrBytes;
+          total -= entry.instrBytes;
+          dropped += 1;
+          report2.repaired.droppedInstr += 1;
+        }
+        entry.status = "pending";
+        entry.instrSha = "";
+        entry.instrBytes = 0;
+        report2.degraded = report2.degraded || {
+          reason: forcedMaxBytes > 0 ? "forced store ceiling" : usageRatio !== null && usageRatio > HIGH_WATER ? "origin usage over " + Math.round(HIGH_WATER * 100) + "% of quota" : "store over its quota share",
+          targetBytes: target,
+          dropped: 0,
+          freedBytes: 0,
+          keptRaw: true,
+          paths: []
+        };
+        report2.degraded.dropped = dropped;
+        report2.degraded.freedBytes = freed;
+        report2.degraded.paths.push(entry.path);
+        if (known) {
+          known.status = "pending";
+          known.instrBytes = null;
+        }
+        dirty = true;
+      }
+      report2.bytes.instr -= freed;
+      report2.bytes.total -= freed;
+    }
+    if (dirty) {
+      try {
+        index.entries = Object.fromEntries(
+          Object.entries(index.entries).filter(([, entry]) => entry && entry.rawSha)
+        );
+        await writeIndex(index);
+      } catch {
+      }
+    }
+    report2.ms = Date.now() - began;
+    bootReport = report2;
+    return report2;
+  }
+  function instrumentImage(manifest) {
+    const modules = [];
+    const failures = [];
+    let loops = 0;
+    let spentMs = 0;
+    let cached = 0;
+    for (const entry of manifest.entries) {
+      if (entry.kind !== "file") continue;
+      let original;
+      try {
+        original = fs_shim_default.readFileSync(entry.path);
+      } catch {
+        continue;
+      }
+      if (!looksLikeWasm(original)) continue;
+      const known = session.get(entry.path);
+      if (known && known.status === "instrumented") {
+        counters.hits += 1;
+        cached += 1;
+        loops += known.loops | 0;
+        modules.push({
+          path: entry.path,
+          loops: known.loops | 0,
+          bytes: original.byteLength,
+          elapsedMs: 0,
+          cached: true
+        });
+        continue;
+      }
+      if (known && (known.status === "unsupported" || known.status === "rejected")) {
+        failures.push({
+          path: entry.path,
+          reason: known.reason || "refused by the loop rewriter (cached)",
+          offset: Number.isInteger(known.offset) ? known.offset : null,
+          cached: true
+        });
+        continue;
+      }
+      const began = Date.now();
+      try {
+        const before = counters.rewrites;
+        const result = installNow(entry.path, original, "image");
+        const elapsedMs = Date.now() - began;
+        if (counters.rewrites !== before) {
+          fs_shim_default.writeFileSync(entry.path, result.bytes);
+          loops += result.loops | 0;
+          spentMs += elapsedMs;
+          modules.push({
+            path: entry.path,
+            loops: result.loops,
+            bytesIn: result.bytesIn,
+            bytes: result.bytesOut,
+            elapsedMs
+          });
+        } else {
+          modules.push({
+            path: entry.path,
+            loops: 0,
+            bytes: original.byteLength,
+            elapsedMs,
+            already: true
+          });
+        }
+      } catch (error) {
+        failures.push({
+          path: entry.path,
+          reason: reasonOf(error),
+          offset: offsetOf(error)
+        });
+      }
+    }
+    const shell = modules.find((m) => m.path === "/bin/busybox") ?? modules.find((m) => m.path.endsWith("busybox"));
+    return {
+      path: shell ? "instrumented" : failures.length ? "fallback" : "absent",
+      modules,
+      failures,
+      loops,
+      elapsedMs: spentMs,
+      cached,
+      shell: shell ? shell.path : null,
+      shellLoops: shell ? shell.loops | 0 : 0
+    };
+  }
+  function report() {
+    refreshApkMeta();
+    const countersNow = { ...counters };
+    const maxBytes = bootReport && bootReport.quotaPolicy ? bootReport.quotaPolicy.maxBytes : 0;
+    return {
+      available: !!(bootReport && bootReport.available),
+      identity: storeIdentity(),
+      entries: session.size,
+      overlaid: bootReport ? bootReport.overlaid.length : 0,
+      installed: bootReport ? bootReport.installed : [],
+      rejected: bootReport ? bootReport.rejected : [],
+      stale: bootReport ? bootReport.stale : [],
+      invalidated: bootReport ? bootReport.invalidated : [],
+      orphaned: bootReport ? bootReport.orphaned : [],
+      unsupported: bootReport ? bootReport.unsupported : [],
+      pending: bootReport ? bootReport.pending : [],
+      bytes: bootReport ? bootReport.bytes : null,
+      quota: bootReport ? bootReport.quota : null,
+      quotaPolicy: bootReport ? bootReport.quotaPolicy : null,
+      degraded: bootReport ? bootReport.degraded : null,
+      maxBytes,
+      bootMs: bootReport ? bootReport.ms : 0,
+      hits: countersNow.hits,
+      misses: countersNow.misses,
+      rewrites: countersNow.rewrites,
+      scans: countersNow.scans,
+      passthrough: countersNow.passthrough,
+      unpacked: countersNow.unpacked,
+      refusals: countersNow.refusals,
+      sticky: countersNow.sticky,
+      puts: countersNow.puts,
+      elapsedMs: Date.now() - startedAt2
+    };
+  }
+  return {
+    boot,
+    instrumentImage,
+    execHook,
+    unpacked,
+    renamed,
+    report,
+    apkFor,
+    key: (rawSha) => entryKey(rawSha),
+    manifestFor: imageFileMap,
+    session,
+    counters
+  };
+}
+
+// tools/wasm-alpine-pages/browser/entry-worker.mjs
 var startedAt = Date.now();
 var GUEST_LS_COLORS = "rs=0:di=01;34:ln=01;36:mh=00:pi=40;33:so=01;35:do=01;35:bd=40;33;01:cd=40;33;01:or=40;31;01:mi=00:su=37;41:sg=30;43:ca=30;41:tw=30;42:ow=34;42:st=37;44:ex=01;32";
 var GUEST_ENV = {
@@ -21829,9 +22945,10 @@ var WORKER_ENV = {
   sharedArrayBuffer: typeof SharedArrayBuffer !== "undefined",
   processShim: processShim.versions["wasm-alpine-pages"]
 };
-function post(message) {
+function post(message, transfer) {
   try {
-    self.postMessage(message);
+    if (transfer && transfer.length) self.postMessage(message, transfer);
+    else self.postMessage(message);
   } catch {
   }
 }
@@ -21882,7 +22999,7 @@ function wakeOutput(ctrl) {
     post({ type: "tty-out" });
   }
 }
-function sha256Hex(bytes) {
+function sha256Hex2(bytes) {
   const subtle = globalThis.crypto && globalThis.crypto.subtle;
   if (!subtle) return Promise.resolve(null);
   return subtle.digest("SHA-256", bytes).then((digest) => {
@@ -21944,7 +23061,7 @@ async function installImage(manifest, baseUrl) {
       );
     }
     if (entry.sha256) {
-      const actual = await sha256Hex(bytes);
+      const actual = await sha256Hex2(bytes);
       if (actual && actual !== entry.sha256) {
         throw new Error(
           "image file " + entry.path + " sha256 " + actual + " != manifest " + entry.sha256
@@ -21981,67 +23098,46 @@ async function installImage(manifest, baseUrl) {
     source: manifest.source || "unknown"
   };
 }
-var WASM_MAGIC = [0, 97, 115, 109];
-function looksLikeWasm(bytes) {
-  return bytes.byteLength > 8 && WASM_MAGIC.every((byte, index) => bytes[index] === byte);
-}
-function instrumentImage(manifest) {
-  const modules = [];
-  const failures = [];
-  let loops = 0;
-  let spentMs = 0;
-  for (const entry of manifest.entries) {
-    if (entry.kind !== "file") continue;
-    let original;
-    try {
-      original = fs_shim_default.readFileSync(entry.path);
-    } catch {
-      continue;
-    }
-    if (!looksLikeWasm(original)) continue;
-    const startedAt2 = Date.now();
-    try {
-      const result = instrumentModule(original, { validate: true });
-      const elapsedMs = Date.now() - startedAt2;
-      spentMs += elapsedMs;
-      if (result.alreadyInstrumented) {
-        modules.push({
-          path: entry.path,
-          loops: 0,
-          bytes: original.byteLength,
-          elapsedMs,
-          already: true
-        });
-        continue;
-      }
-      fs_shim_default.writeFileSync(entry.path, result.bytes);
-      loops += result.loops;
-      modules.push({
-        path: entry.path,
-        loops: result.loops,
-        bytesIn: result.bytesIn,
-        bytes: result.bytesOut,
-        elapsedMs
-      });
-    } catch (error) {
-      failures.push({
-        path: entry.path,
-        reason: String(error && (error.reason || error.message) || error),
-        offset: Number.isInteger(error && error.offset) ? error.offset : null
-      });
-    }
-  }
-  const shell = modules.find((m) => m.path === "/bin/busybox") ?? modules.find((m) => m.path.endsWith("busybox"));
-  const report = {
-    path: shell ? "instrumented" : failures.length ? "fallback" : "absent",
-    modules,
-    failures,
-    loops,
-    elapsedMs: spentMs,
-    shell: shell ? shell.path : null,
-    shellLoops: shell ? shell.loops | 0 : 0
+var installer = null;
+fs_shim_default.__setFileInstalledHook((path3, bytes) => {
+  if (installer) installer.unpacked(path3, bytes);
+});
+fs_shim_default.__setFileRenamedHook((from, to) => {
+  if (installer) installer.renamed(from, to);
+});
+function storeMessage() {
+  const report = installer ? installer.report() : null;
+  if (!report) return null;
+  return {
+    available: report.available,
+    rev: report.identity.rev,
+    policy: report.identity.policy,
+    format: report.identity.format,
+    entries: report.entries,
+    overlaid: report.overlaid,
+    installed: report.installed,
+    rejected: report.rejected,
+    stale: report.stale,
+    invalidated: report.invalidated,
+    orphaned: report.orphaned,
+    unsupported: report.unsupported,
+    pending: report.pending,
+    bytes: report.bytes,
+    quota: report.quota,
+    quotaPolicy: report.quotaPolicy,
+    degraded: report.degraded,
+    maxBytes: report.maxBytes,
+    bootMs: report.bootMs,
+    hits: report.hits,
+    misses: report.misses,
+    rewrites: report.rewrites,
+    scans: report.scans,
+    passthrough: report.passthrough,
+    unpacked: report.unpacked,
+    refusals: report.refusals,
+    sticky: report.sticky,
+    puts: report.puts
   };
-  return report;
 }
 async function main() {
   post({ type: "stage", stage: "worker-start", env: WORKER_ENV });
@@ -22053,9 +23149,9 @@ async function main() {
   ]);
   const views = attachTty(attachTtyViews(config.sab));
   const ctrl = views.ctrl;
-  Atomics.store(ctrl, TTY_INDEX2.COLS, Math.max(20, Number(config.cols) || 80));
-  Atomics.store(ctrl, TTY_INDEX2.ROWS, Math.max(4, Number(config.rows) || 24));
-  Atomics.store(ctrl, TTY_INDEX2.GUEST_STATE, 0);
+  Atomics.store(ctrl, TTY_INDEX.COLS, Math.max(20, Number(config.cols) || 80));
+  Atomics.store(ctrl, TTY_INDEX.ROWS, Math.max(4, Number(config.rows) || 24));
+  Atomics.store(ctrl, TTY_INDEX.GUEST_STATE, 0);
   setTtyObserver((stats2) => {
     wakeOutput(ctrl);
     publishStats(stats2, false);
@@ -22141,7 +23237,16 @@ async function main() {
       "/bin/busybox did not read back the image: " + probe.busyboxBytes + " vs " + (installed.busybox && installed.busybox.bytes)
     );
   }
-  const budget = instrumentImage(manifest);
+  installer = createInstaller({
+    post: (message, transfer) => post(message, transfer),
+    maxStoreBytes: Number(config.storeMaxBytes) || 0,
+    /* ?storeRev= override: the acceptance gate stands in a different
+     * instrumenter revision to prove invalidation happens exactly once. */
+    rev: Number(config.storeRev) || 0
+  });
+  const storeReport = await installer.boot(manifest);
+  post({ type: "stage", stage: "store", store: storeMessage() });
+  const budget = installer.instrumentImage(manifest);
   post({
     type: "stage",
     stage: "budget",
@@ -22152,7 +23257,12 @@ async function main() {
       shellLoops: budget.shellLoops,
       modules: budget.modules,
       failures: budget.failures,
-      elapsedMs: budget.elapsedMs
+      elapsedMs: budget.elapsedMs,
+      cached: budget.cached | 0,
+      /* The store report is re-sent here because instrumentImage() added
+       * the image entries it just persisted; the page's HUD shows one
+       * number, not one per stage. */
+      store: storeMessage()
     }
   });
   if (budget.path !== "instrumented") {
@@ -22164,7 +23274,7 @@ async function main() {
     });
   }
   __setGuestRoot("/");
-  Atomics.store(ctrl, TTY_INDEX2.GUEST_STATE, 1);
+  Atomics.store(ctrl, TTY_INDEX.GUEST_STATE, 1);
   post({
     type: "stage",
     stage: "shell-starting",
@@ -22177,7 +23287,8 @@ async function main() {
       hostExec: { enabled: false },
       net: bridge.ready,
       budget: budget.path,
-      budgetLoops: budget.loops
+      budgetLoops: budget.loops,
+      storeEntries: storeReport.installed.length
     }
   });
   let rc = 1;
@@ -22195,10 +23306,11 @@ async function main() {
       // Real AF_INET via the nested worker when its handshake succeeded;
       // absent keeps the host's loopback-only datagram model.
       net: bridge.net ?? void 0,
-      /* H1: rewrite loop back edges on the loader, not just on the image.
-       * Without this an `apk add`ed app would run un-instrumented and
-       * could never be killed. */
-      instrument: (bytes) => instrumentModule(bytes, { validate: true }),
+      /* §9 install point (b)/(c): the loader asks the installer, which
+       * answers from the store on a hit (no rewriter call), refuses a
+       * sticky `unsupported` module without retrying, and rewrites a
+       * module it has never seen exactly once. */
+      instrument: (bytes, path3) => installer.execHook(bytes, path3),
       budgetSink,
       verbose: false
     });
@@ -22206,9 +23318,9 @@ async function main() {
     error = failureText(err);
     rc = 1;
   }
-  Atomics.store(ctrl, TTY_INDEX2.GUEST_STATE, 2);
-  Atomics.store(ctrl, TTY_INDEX2.OUT_CLOSED, 1);
-  Atomics.notify(ctrl, TTY_INDEX2.OUT_CLOSED);
+  Atomics.store(ctrl, TTY_INDEX.GUEST_STATE, 2);
+  Atomics.store(ctrl, TTY_INDEX.OUT_CLOSED, 1);
+  Atomics.notify(ctrl, TTY_INDEX.OUT_CLOSED);
   const stats = ttyStats();
   publishStats(stats, true);
   const finalNet = netStats(true);
@@ -22230,6 +23342,9 @@ async function main() {
       /* What the execve-time loader did after boot (apk-installed apps). */
       exec: budgetSink.exec || null
     },
+    /* The installer's post-run accounting: rewrites/scans/hits are the
+     * numbers that prove a warm store did no work. */
+    store: storeMessage(),
     stats,
     net: finalNet,
     hostStdout: __hostStdout(),

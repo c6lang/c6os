@@ -180,10 +180,87 @@ export function publishBudgetEdges(edges) {
 	ttyPublishBudgetEdges(edges);
 }
 
+/* ---- install point (a): the guest just wrote a file --------------------- */
+
+/*
+ * `apk add` unpacks a package by opening each member for write, writing its
+ * bytes and closing it — through Vfs.write(), i.e. through these three calls.
+ * That makes "the guest installed a `*.wasm` app" observable exactly at the
+ * moment it becomes one, before any execve can see it.
+ *
+ * The hook is registered by installer.mjs and is deliberately dumb here: this
+ * shim only reports `(path, bytes)` for files that were *written* and closed
+ * (or renamed into place). Deciding whether the bytes are a wasm module, and
+ * instrumenting them once, happens there.
+ */
+let fileInstalledHook = null;
+let fileRenamedHook = null;
+
+export function __setFileInstalledHook(hook) {
+	fileInstalledHook = typeof hook === 'function' ? hook : null;
+}
+
+export function __setFileRenamedHook(hook) {
+	fileRenamedHook = typeof hook === 'function' ? hook : null;
+}
+
+/* Host fds opened for writing, mapped to their memfs path.  Only these can turn
+ * into an installed app; every other close is untouched (the check on close is
+ * one Set lookup). */
+const writeFds = new Map();
+
+const C = memfsPkg.constants ?? memfs.constants ?? {};
+const WRITE_BITS = (C.O_WRONLY || 1) | (C.O_RDWR || 2) | (C.O_CREAT || 64) |
+	(C.O_TRUNC || 512) | (C.O_APPEND || 1024);
+
+function opensForWrite(flags) {
+	if (typeof flags === 'number') return (flags & WRITE_BITS) !== 0;
+	if (typeof flags === 'string') return /[wa+]/.test(flags);
+	return false;
+}
+
+function reportWritten(path) {
+	if (!fileInstalledHook || typeof path !== 'string' || !path.startsWith('/')) return;
+	let bytes;
+	try {
+		bytes = memfs.readFileSync(path);
+	} catch {
+		return; // removed again before we looked
+	}
+	try {
+		fileInstalledHook(path, new Uint8Array(bytes));
+	} catch {
+		/* An install hook failure must never break the guest's close(2). */
+	}
+}
+
+export function openSync(file, flags, mode) {
+	const fd = memfs.openSync(file, flags, mode);
+	if (opensForWrite(flags) && typeof file === 'string') writeFds.set(fd, file);
+	return fd;
+}
+
+export function renameSync(from, to) {
+	memfs.renameSync(from, to);
+	if (fileRenamedHook) {
+		try {
+			fileRenamedHook(String(from), String(to));
+		} catch { /* same rule as above */ }
+	}
+	/* A write fd that was renamed keeps writing to the new path. */
+	for (const [fd, path] of writeFds) {
+		if (path === from) writeFds.set(fd, to);
+	}
+}
+
 export function closeSync(fd) {
 	fd = fd | 0;
 	if (fd >= 0 && fd <= 2) return; // stdio is owned by the page, not memfs
-	return memfs.closeSync(fd);
+	const written = writeFds.get(fd);
+	if (written !== undefined) writeFds.delete(fd);
+	const result = memfs.closeSync(fd);
+	if (written !== undefined) reportWritten(written);
+	return result;
 }
 
 export function fstatSync(fd, options) {
@@ -217,7 +294,9 @@ const fs = {
 	constants: memfsPkg.constants ?? memfs.constants,
 	readSync,
 	writeSync,
+	openSync,
 	closeSync,
+	renameSync,
 	fstatSync,
 	fsyncSync,
 	ftruncateSync,
@@ -226,6 +305,8 @@ const fs = {
 	takeBudgetKill,
 	publishBudgetEdges,
 	realpathSync,
+	__setFileInstalledHook,
+	__setFileRenamedHook,
 };
 
 export default fs;
