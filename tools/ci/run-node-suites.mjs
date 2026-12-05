@@ -89,6 +89,15 @@ const SUITES = [
 		why: 'net worker DNS-over-TCP first, DoH fallback, honest SERVFAIL/timeout/no-relay (114 assertions)',
 	},
 	{
+		id: 'wget-tls',
+		file: 'web/x64-alpine/tests/check-wget-tls-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'socketpair(2): adapter pair contract plus the real guest following http -> https ' +
+			'through a real relay and a real TLS 1.2 handshake (the live "wget: socketpair: ' +
+			'Function not implemented")',
+	},
+	{
 		id: 'pty',
 		file: 'web/x64-alpine/tests/check-pty-node.mjs',
 		args: [],

@@ -23,7 +23,7 @@
 <!-- provenance:table:begin -->
 | artifact | bytes | sha256 |
 | --- | ---: | --- |
-| `web/x64-alpine/build/busybox-sh-uya.wasm` | 11,346,722 | `a71cb6bd958f0964e3c14b804b40b99d6a22aef3d09fc731335e8443edad5a73` |
+| `web/x64-alpine/build/busybox-sh-uya.wasm` | 11,346,777 | `e2edd99ddf121b1d343114ab8bfc84fd28ff36c954cc4167f7a3cbae6d6a9f54` |
 | `web/x64-alpine/build/uya-agent-tui.wasm.gz` | 15,769,072 | `413d1823fc3de6738f7a95992808e0e5c6a8fdb826c8765a4438997125e38762` |
 | `build/uya-agent-tui.wasm` (inflated from the shipped `.gz`; not committed) | 172,940,902 | `5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067` |
 | `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 540,161 | `f89e9a747562b760b20c3a49989e3d35bd48c3e23a094be2e40c6bc5ff14f998` |
@@ -561,8 +561,9 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
   `PING qq.com (1.2.3.4)` + 一条真实 reply 行 +
   `1 packets transmitted, 1 packets received` + 退出码 0；SERVFAIL / 静默
   relay / 无 relay 仍是 ≤ 6 s 的诚实 `bad address`（EAI_AGAIN）。
-- 另缺：`nslookup: bind: ENOSYS`、`wget` HTTPS helper 的 `socketpair`。
-  shell 重定向需要的 `fcntl(F_DUPFD)` 已补。
+- `wget` HTTPS 需要的 `socketpair(2)` **已落地**（2026-12-05，见下面
+  §2.1）。仍缺：`nslookup: bind: ENOSYS`。shell 重定向需要的
+  `fcntl(F_DUPFD)` 已补。
 - 与 ping 相关但**独立于 DNS** 的两个既有缺口（都记在
   `docs/c6os-wasm-ping-raw-socket.md`「仍然缺的」）：
   - `setitimer(38)`/`alarm(37)` 没有转发给 adapter，`ping -c N>1` 的第 2..N
@@ -579,8 +580,57 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
     sha256 `3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb`
     （11,060,056 B）：`^C` 打印真实统计、`PRC=0`、无 trap。
 - 修复方向（已完成的部分不再列）：adapter 的 `bind`/`getsockname`/
-  `fcntl(F_DUPFD)` 已补；HTTPS wget 的 socketpair/辅助进程仍记为限制
-  （uya-agent 自身 TLS 不依赖它）。
+  `fcntl(F_DUPFD)` 已补；HTTPS wget 的 `socketpair(2)` 已落地（§2.1）；剩下的
+  只有 `nslookup` 需要的 `bind`，以及浏览器页面不能 `listen`/`accept`。
+- uya-agent 自身的 TLS 在进程内完成，不依赖 `socketpair`。
+
+#### 2.1 socketpair(2)（2026-12-05 落地）
+
+- 症状：`wget http://…` 被 301 重定向到 `https://…` 时直接死掉，报
+  `wget: socketpair: Function not implemented`。BusyBox 1.38 这个构建是
+  `FEATURE_WGET_HTTPS` + `BB_MMU`，`spawn_ssl_client()` 只做
+  `socketpair(AF_UNIX, SOCK_STREAM, 0, sp)` + `xfork()`，TLS 协处理器是
+  **同一个二进制里的子进程**（`tls_run_copy_loop`），没有外部
+  `openssl`/`ssl_client` 可执行文件可 exec。
+- 两道门都是真的：`wasm/x64_runtime.c` 的 `X64_LINUX_ABI` 分支没有
+  `X64_NR_SOCKETPAIR`，53 落到 `default: return X64_ENOSYS`；adapter 的
+  `dispatch` 也没有 `case 53`，而 kernel 的 `abi/wasm-linux/wasm_syscall.c6`
+  对 53 一律 `-ENOSYS`。
+- 设计（**不**在 wasm kernel 里加 AF_UNIX）：运行时补
+  `sys_socketpair()`，用与 `getsockname` 相同的出参翻译把 guest 的
+  `int sv[2]` 指针换成 host 偏移，再 `__x64_linux_syscall(53, …)` 转给
+  adapter；adapter 在**宿主侧**造 pair（`_allocHostFd()`，绝不
+  `kernelCall(53,…)`）。kernel 一行没动，ABI 里 53 仍然记为 missing 是对的。
+- pair 语义：`q[e]` 是 end `e` 可读的字节队列（cap 1 MiB），`refs[e]` 是
+  end `e` 上打开的 fd 数；对端把最后一个 fd 关掉时读端出 EOF(`0`)、写端出
+  `-EPIPE`。两个 fd 号来自页面共享的 fd 池（`FD_MAX=256`），`fork` 复制
+  fd 表时连同 `refs` 一起加一，`dup`/`dup2` 也是加引用，最后一个引用消失才
+  归还号码。`poll` 把这些行从交给 kernel 的数组里改写成 fd `-1`，由 adapter
+  自己答 `POLLIN`/`POLLOUT`/`POLLHUP`。
+- 阻塞语义：BusyBox 的 copier 把 `EAGAIN` 当致命错误，所以 pair 读必须
+  **等**：adapter 在 `PAIR_BLOCK_MS = 120000` 的墙钟上限内轮流步进其它可运行
+  guest 进程（`stepped` 计数），超时答 `-EAGAIN`，`^C`/`SIGALRM` 走
+  `-EINTR`；两个进程互相等待时内层返回 `'nested'`，外层答 `-EAGAIN`，避免
+  相互递归。
+- 顺带修的洞：镜像没有 `/dev/urandom`，`tls_get_random()` 直接 ENOENT，
+  握手在同一处再死一次。现在 devfs 有 `/dev/urandom`
+  （`web/x64-alpine/web/image-extra.mjs`），读用宿主 WebCrypto
+  （`crypto.getRandomValues`）填字节，没有 WebCrypto 就诚实答 `-EIO`，不拿
+  假随机数糊过去。
+- 验收：新的 `web/x64-alpine/tests/check-wget-tls-node.mjs` 用真 guest +
+  真 relay + 真 TLS 1.2 服务器跑 `wget -O - http://…/body.txt`（301 到
+  https），断言没有 `Function not implemented`、无 trap、退出码 0、body
+  正确、`syscalls.socketpair > 0`、服务器侧 `TLSv1.2` 握手成功，并检查
+  pair 计数器（created/ends/closed/blocked/stepped/bytes，`epipes`/
+  `timeouts`/`interrupted` 为 0，跑完 `openPairs=0`）；另有 60 条 adapter
+  侧 pair 契约断言（双向字节、F_SETFL 非阻塞 EAGAIN、dup/dup2 别名、
+  poll 就绪与 revents、EOF/EPIPE/POLLHUP、EAFNOSUPPORT/EINVAL/EFAULT、
+  `SOCK_NONBLOCK|SOCK_CLOEXEC` 掩码、`SOCK_DGRAM` 被拒）。已注册进
+  `tools/ci/run-node-suites.mjs`（id `wget-tls`），13/13 套件全绿。
+- 产物：运行时 `wasm/x64_runtime.c` `7e0859b3…` + `socketpair.patch` =
+  `528d323f…`（234,086 B）；guest 重建为
+  `e2edd99ddf121b1d343114ab8bfc84fd28ff36c954cc4167f7a3cbae6d6a9f54`
+  （11,346,777 B），kernel `c6os.wasm` 未变。
 
 ### 3. shell 功能（进行中）
 
