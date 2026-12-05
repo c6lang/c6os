@@ -17,6 +17,7 @@
  *   echo       -> periodic TTY counter snapshot while the page types
  */
 import { createRuntime, loadWasmAsset } from './adapter.mjs';
+import { parseFirmwareContainer } from './image-firmware.mjs';
 import { createNetBridge } from './net-bridge.mjs';
 import { ImageFs } from './vfs.mjs';
 import { SabTty } from './tty-host.mjs';
@@ -64,6 +65,43 @@ async function fetchJson(url) {
 	const res = await fetch(url, { cache: 'no-store' });
 	if (!res.ok) throw new Error(`fetch ${url}: HTTP ${res.status}`);
 	return res.json();
+}
+
+/* ---- manual firmware upload -------------------------------------------- */
+/* page.js has already inflated and validated the file (so a bad upload never
+ * reaches this Worker and the previous guest keeps running).  The start
+ * message still carries the *file* bytes, because this Worker owns the real
+ * boot path: sniff the gzip magic and inflate here, then parse the container
+ * with the same shared module the packer uses.  `imageManifestUrl` /
+ * `imageBlobUrl` are ignored when firmware is supplied. */
+function asBytes(value, what) {
+	if (value instanceof Uint8Array) return value;
+	if (value instanceof ArrayBuffer) return new Uint8Array(value);
+	if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+	throw new Error(`${what} must be an ArrayBuffer or Uint8Array`);
+}
+
+function isGzip(bytes) {
+	return bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+async function inflateGzip(bytes) {
+	if (typeof DecompressionStream !== 'function') {
+		throw new Error('gzip firmware needs DecompressionStream (not available in this Worker)');
+	}
+	post({ type: 'stage', stage: 'upload-inflate' });
+	const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+	return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function loadUploadedFirmware(message) {
+	const name = String(message.imageFirmware || 'uploaded.c6img');
+	const fileBytes = asBytes(message.imageFirmwareBytes, 'imageFirmwareBytes');
+	const encoding = isGzip(fileBytes) ? 'gzip' : 'raw';
+	const container = encoding === 'gzip' ? await inflateGzip(fileBytes) : fileBytes;
+	post({ type: 'stage', stage: 'upload-parse' });
+	const { manifest, blob, meta } = parseFirmwareContainer(container);
+	return { name, encoding, fileBytes, container, manifest, blob, meta };
 }
 
 async function startNetBridge(message) {
@@ -122,15 +160,30 @@ async function boot(message) {
 	const net = await startNetBridge(message);
 
 	post({ type: 'stage', stage: 'fetch' });
-	const [c6osBytes, guestBytes, manifest, blob, agentAsset] = await Promise.all([
+	/* Uploaded firmware replaces the fetched image pair entirely; otherwise
+	 * the page boots the staged image/manifest.json + image/image.bin. */
+	const firmware = message.imageFirmwareBytes
+		? await loadUploadedFirmware(message)
+		: null;
+	const [c6osBytes, guestBytes, agentAsset] = await Promise.all([
 		fetchBinary(message.c6osUrl),
 		fetchBinary(message.guestUrl),
-		fetchJson(message.imageManifestUrl),
-		fetchBinary(message.imageBlobUrl),
 		message.agentGzUrl || message.agentUrl
 			? loadWasmAsset({ gzUrl: message.agentGzUrl || null, url: message.agentUrl || null }, 'uya-agent-tui')
 			: Promise.resolve(null),
 	]);
+	let manifest;
+	let blob;
+	if (firmware) {
+		manifest = firmware.manifest;
+		blob = firmware.blob;
+	} else {
+		[manifest, blob] = await Promise.all([
+			fetchJson(message.imageManifestUrl),
+			fetchBinary(message.imageBlobUrl),
+		]);
+	}
+	const imageSource = firmware ? 'upload' : manifest.source;
 	const agentBytes = agentAsset ? agentAsset.bytes : null;
 	post({
 		type: 'meta',
@@ -139,7 +192,7 @@ async function boot(message) {
 			entries: manifest.entries.length,
 			blobBytes: manifest.blobBytes,
 			writable: manifest.writable,
-			source: manifest.source,
+			source: imageSource,
 		},
 		wasm: {
 			c6osBytes: c6osBytes.length,
@@ -166,6 +219,14 @@ async function boot(message) {
 		line: `VFS: ${manifest.format}, ${manifest.entries.length} entries, ` +
 			`${manifest.blobBytes} B image.bin, tmpfs ${manifest.writable.join(' ')}`,
 	});
+	if (firmware) {
+		post({
+			type: 'log',
+			line: `image: uploaded firmware ${firmware.name} (${firmware.encoding}, ` +
+				`${firmware.fileBytes.byteLength} B file -> ${firmware.container.byteLength} B container, ` +
+				`${firmware.meta.entries} entries, ${firmware.meta.blobBytes} B blob)`,
+		});
+	}
 
 	const fs = new ImageFs(manifest, blob);
 	const image = { manifest, blob };

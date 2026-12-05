@@ -46,6 +46,27 @@
 	#hud .warn { color: #e5e510; }
 	#hud a { color: var(--accent); text-decoration: none; border-bottom: 1px dotted currentColor; }
 	#hud a:hover { color: #fff; }
+	/* Firmware upload box: a compact label button; the <input type=file> is
+	 * visually hidden but still a real, keyboard-reachable file picker. */
+	#upload-label {
+		color: var(--accent);
+		cursor: pointer;
+		border-bottom: 1px dotted currentColor;
+	}
+	#upload-label:hover { color: #fff; }
+	#upload-label input[type=file] {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		margin: -1px;
+		padding: 0;
+		border: 0;
+		overflow: hidden;
+		clip: rect(0 0 0 0);
+		white-space: nowrap;
+	}
+	#upload-label:focus-within { outline: 1px dotted currentColor; }
+	#upload-status { color: var(--dim); }
 	#term {
 		position: fixed;
 		inset: 30px 0 0 0;
@@ -78,6 +99,19 @@
 	<span id="stage"></span>
 	<span class="grow"></span>
 	<span id="counters"></span>
+	<span id="upload-status"></span>
+	<!-- Manual firmware upload: pick a .c6img.gz built by
+	     tools/x64-docker-image.mjs (or a bare .c6img container) and the page
+	     re-boots the SAME wasm guest from that image instead of the fetched
+	     image/manifest.json + image/image.bin.  The file is read locally in
+	     this tab, inflated/validated in the page, and handed to the Worker;
+	     nothing is uploaded to a server.  The image is untrusted content and
+	     runs inside the wasm guest (same sandbox as the fetched image). -->
+	<label id="upload-label"
+		title="Boot the wasm guest from a local firmware file (.c6img.gz from tools/x64-docker-image.mjs). Read locally in this page; nothing is uploaded to a server. The image is untrusted content running inside the wasm guest.">upload image<input
+			type="file" id="image-upload"
+			accept=".c6img,.c6img.gz,.gz,application/gzip"
+			aria-label="upload c6os firmware image"></label>
 	<a id="full-tools" href="./full/index.html" title="Full-feature 48-applet wasm32 Alpine BusyBox shell (alternate route)">full tools</a>
 	<span id="isolation"></span>
 </div>
@@ -112,6 +146,11 @@ window.__C6OS_PAGE = {
 	imageBlobUrl: './image/image.bin',
 	guestLabel: 'x86_64 Alpine BusyBox ash (x64lang)',
 	program: 'busybox ash (interactive); type `uya-agent` to start the real TUI module',
+	/* Geometry fallback only: page.js fits the terminal to the real viewport
+	 * after xterm opens (and re-fits on window resize / after the font loads),
+	 * then sends the fitted cols/rows to the Worker.  These values are used
+	 * only if the fit cannot measure the page, so the TTY is not pinned to a
+	 * 100x30 block of a large window. */
 	cols: 100,
 	rows: 30,
 	workerName: 'c6os-shell-agent',

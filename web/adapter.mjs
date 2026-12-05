@@ -45,10 +45,41 @@ const E = {
 	EPERM: -1, ENOENT: -2, EBADF: -9, EAGAIN: -11, EFAULT: -14, EBUSY: -16,
 	EEXIST: -17, ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22,
 	ENOSYS: -38, ENOTTY: -25, EIO: -5, EMSGSIZE: -90, ENOPROTOOPT: -92,
-	EOPNOTSUPP: -95, EAFNOSUPPORT: -97,
+	EOPNOTSUPP: -95, EAFNOSUPPORT: -97, EADDRNOTAVAIL: -99, ENOTCONN: -107,
 };
 
 const AT_FDCWD = -100;
+
+/* Environment the interactive shell starts with.  PATH lets the shell search
+ * /bin, /sbin and /usr/bin.  ENV is the file BusyBox ash sources for an
+ * interactive non-login shell (`sh` started on the guest tty): a small profile
+ * fragment that defines the `curl` shell function over the wget-compatible
+ * /usr/bin/curl front end (see web/x64-alpine/web/image-extra.mjs).  It points
+ * at the fragment, not at /etc/profile, because the stock Alpine profile uses
+ * command substitution -- `$(hostname)` and `$(id -u)` -- which never returns
+ * in the shipped guest, so sourcing it would wedge the prompt; the fragment is
+ * sourced through exactly the same ash code path.  A caller may pass its own
+ * envp: its entries win and missing defaults are appended, so the page, the
+ * TUI and the Node acceptance harnesses all get the same shell environment. */
+const DEFAULT_ENVP = [
+	'PATH=/bin:/sbin:/usr/bin:/usr/sbin',
+	'ENV=/etc/profile.d/c6os-curl.sh',
+];
+
+function envName(entry) {
+	const s = String(entry);
+	const i = s.indexOf('=');
+	return i < 0 ? s : s.slice(0, i);
+}
+
+function initialEnvp(envp) {
+	const out = Array.isArray(envp) ? envp.map(String) : [];
+	const have = new Set(out.map(envName));
+	for (const entry of DEFAULT_ENVP) {
+		if (!have.has(envName(entry))) out.push(entry);
+	}
+	return out;
+}
 
 /* x86-64 `struct ifreq` is name[16] + a 24-byte union (40 bytes) and
  * `struct ifconf` is { int ifc_len; char *ifc_buf } (16 bytes; the pointer is
@@ -231,7 +262,9 @@ function normName(nr) {
 		11: 'munmap', 12: 'brk', 13: 'rt_sigaction', 14: 'rt_sigprocmask',
 		16: 'ioctl', 20: 'writev', 21: 'access', 22: 'pipe', 28: 'madvise', 32: 'dup',
 		33: 'dup2', 35: 'nanosleep', 39: 'getpid', 41: 'socket', 42: 'connect',
-		44: 'sendto', 45: 'recvfrom', 54: 'setsockopt', 55: 'getsockopt',
+		43: 'accept', 44: 'sendto', 45: 'recvfrom', 49: 'bind', 50: 'listen',
+		51: 'getsockname', 52: 'getpeername', 54: 'setsockopt',
+		55: 'getsockopt',
 		56: 'clone', 57: 'fork', 58: 'vfork', 59: 'execve', 61: 'wait4',
 		60: 'exit', 63: 'uname', 72: 'fcntl', 79: 'getcwd', 83: 'mkdir',
 		0x434F5301: 'c6os_module_run',
@@ -389,6 +422,11 @@ export class Runtime {
 		this.moduleRuns = [];
 		this.lastModuleRun = null;
 		this._moduleActive = false;
+		/* argv/envp the guest builtin passed to C6OS_NR_MODULE_RUN; the agent
+		 * module instance reads them through env.__x64_host_arg*.  Null keeps
+		 * the old contract: the module image carries its own baked argv. */
+		this._modulePendingArgv = null;
+		this._modulePendingEnvp = null;
 		this._guestMemRef = null;
 		this._guestDispatch = null;
 		if (!options.c6osWasm || !options.guestWasm) {
@@ -408,12 +446,20 @@ export class Runtime {
 		 * are honest -ENOSYS for connect/send/recv.  With a relay, real
 		 * sockets stay on the kernel/net-bridge path. */
 		this.controlSockets = new Set();
+		/* Adapter-owned socket *names* (bind/getsockname/getpeername).
+		 * The wasm-linux ABI entry (abi/wasm-linux/wasm_syscall.c6) is a
+		 * closed list that stops at -ENOSYS and implements none of 49/51/52,
+		 * and the kernel's own INET stack is compiled out of the browser
+		 * build, so every socket fd of this page is one of the two kinds
+		 * above (relay socket / control socket) and this table is the only
+		 * record of a local or peer name.  It is local state: see sysBind. */
+		this.sockNames = new Map();
 		this.nextHostFd = 3;
 		/* X4d: argv/envp of the initial process, and later of every execve.
 		 * The lifted runtime asks through env.__x64_host_*; one module image can
 		 * therefore run as `sh` and as any applet without a rebuild. */
 		this.processArgv = Array.isArray(options.argv) ? options.argv.map(String) : ['busybox', 'sh'];
-		this.processEnvp = Array.isArray(options.envp) ? options.envp.map(String) : [];
+		this.processEnvp = initialEnvp(options.envp);
 		/* X4d process table.  Each guest process is one WebAssembly.Instance
 		 * of the same module; fork snapshots the parent's linear memory and
 		 * exported globals, and the child is rewound from a private copy.
@@ -456,7 +502,7 @@ export class Runtime {
 
 	/* The c6os kernel uses the *host* fd returned by c6_wasm_socket_open() as
 	 * the guest fd (fd_mark(fd, OBJ_SOCKET)).  It must therefore come from the
-	 * same monotonic allocator as ImageFs.open(), or a socket would overwrite
+	 * same recycled fd pool as ImageFs.open(), or a socket would overwrite
 	 * an open file descriptor in the kernel's per-process fd table.  ImageFs
 	 * exposes reserveFd() for exactly this; the fallback advances a private
 	 * counter and, for ImageFs-shaped objects without reserveFd(), also skips
@@ -486,17 +532,58 @@ export class Runtime {
 	}
 
 	/* Allocate an adapter-owned socket fd for the no-relay case.  It uses the
-	 * same monotonic guest-fd space as ImageFs/socketHost, so it cannot
-	 * shadow an open file, and the adapter intercepts ioctl/close for it. */
+	 * same recycled guest-fd space as ImageFs/socketHost, so it cannot shadow
+	 * an open file, the adapter intercepts ioctl/close for it, and closing it
+	 * returns the number to the pool. */
 	_openControlSocket(reason) {
 		const fd = this._allocHostFd();
+		if (!(fd >= 0)) return fd;   /* -EMFILE: the pool is full */
 		this.controlSockets.add(fd);
 		this.log(`[socket] control fd=${fd} (${reason}); network I/O stays ENOSYS`);
 		return fd;
 	}
 
+	/* Return a host descriptor number that no longer backs a socket.  The
+	 * kernel's socket close path (fd_close_desc -> c6_wasm_socket_close) never
+	 * reaches ImageFs, so without this every socket would burn one number for
+	 * the lifetime of the page and a long session would exhaust the pool. */
+	_releaseHostFd(fd) {
+		fd = fd | 0;
+		this.controlSockets.delete(fd);
+		if (this.fs && typeof this.fs.releaseFd === 'function') return this.fs.releaseFd(fd);
+		return false;
+	}
+
 	_isControlSocket(fd) {
 		return this.controlSockets.has(fd | 0);
+	}
+
+	/* The per-fd name record used by bind/getsockname/getpeername.  Created
+	 * lazily; sysSocket() stamps the domain/type it was opened with so bind
+	 * can reject a sockaddr of the wrong family (Linux: EINVAL) instead of
+	 * recording a name the descriptor could never carry. */
+	_sockName(fd) {
+		const key = fd | 0;
+		let rec = this.sockNames.get(key);
+		if (!rec) {
+			rec = {
+				family: 0,        /* AF_* of socket(2): 0 = not recorded yet */
+				type: 0,          /* SOCK_STREAM / SOCK_DGRAM */
+				bound: false,
+				localAddr: null,  /* 4- or 16-byte address, null = unspecified */
+				localPort: 0,
+				unixPath: null,   /* sockaddr_un sun_path bytes, or null */
+				peerAddr: null,
+				peerPort: 0,
+				peerUnixPath: null,
+			};
+			this.sockNames.set(key, rec);
+		}
+		return rec;
+	}
+
+	_forgetSockName(fd) {
+		this.sockNames.delete(fd | 0);
 	}
 
 	async instantiateKernel() {
@@ -688,7 +775,15 @@ export class Runtime {
 				socketHost.sendto(fd, buf, len, flags, addr, addrlen),
 			c6_wasm_socket_recvfrom: (fd, buf, len, flags, addr, addrlenp) =>
 				socketHost.recvfrom(fd, buf, len, flags, addr, addrlenp),
-			c6_wasm_socket_close: (fd) => socketHost.close(fd),
+			/* The kernel drops the last reference to the socket object here, so
+			 * the host number it was using is free again.  Releasing it keeps a
+			 * long session (ifconfig/curl in a loop) from leaking one pool slot
+			 * per socket. */
+			c6_wasm_socket_close: (fd) => {
+				const ret = socketHost.close(fd);
+				self._releaseHostFd(fd);
+				return ret;
+			},
 			c6_wasm_getsockopt: (fd, level, optname, val, lenp) =>
 				socketHost.getsockopt(fd, level, optname, val, lenp),
 			c6_wasm_setsockopt: (fd, level, optname, val, len) =>
@@ -1068,6 +1163,14 @@ export class Runtime {
 			return self._isControlSocket(fd);
 		};
 
+		/* kernelCall() bumps the syscall counter for everything the kernel
+		 * answers; the adapter-only socket calls below never reach it, so they
+		 * record themselves here.  stats().syscalls then stays one complete
+		 * profile of what the guest asked for and who answered it. */
+		const bump = (nr) => {
+			counters.syscalls.set(nr, (counters.syscalls.get(nr) || 0) + 1);
+		};
+
 		function sysSocket(domainRaw, typeRaw, protocolRaw) {
 			const domain = Number(BigInt.asIntN(32, BigInt(domainRaw)));
 			const type = Number(BigInt.asIntN(32, BigInt(typeRaw)));
@@ -1079,28 +1182,244 @@ export class Runtime {
 			 * that answers the interface ioctls and close, and keeps
 			 * connect/send/recv at -ENOSYS. */
 			const wantControl = domain === 2 && baseType === 2;
+			let fd;
 			if (wantControl && !(self.socketHost && self.socketHost.enabled)) {
-				return BigInt(self._openControlSocket('AF_INET/SOCK_DGRAM, no relay'));
+				bump(41);
+				fd = self._openControlSocket('AF_INET/SOCK_DGRAM, no relay');
+			} else {
+				const ret = kernelCall(41, domainRaw, typeRaw, protocolRaw);
+				if (ret < 0) {
+					if (!wantControl || (ret !== E.ENOSYS && ret !== E.EOPNOTSUPP)) {
+						return BigInt(ret);
+					}
+					bump(41);
+					fd = self._openControlSocket('AF_INET/SOCK_DGRAM, relay refused');
+				} else {
+					fd = ret;
+				}
 			}
-			const ret = kernelCall(41, domainRaw, typeRaw, protocolRaw);
-			if (ret < 0 && wantControl &&
-				(ret === E.ENOSYS || ret === E.EOPNOTSUPP)) {
-				return BigInt(self._openControlSocket('AF_INET/SOCK_DGRAM, relay refused'));
+			/* Remember the family/type the descriptor was opened with: bind(2)
+			 * rejects a sockaddr of another family with -EINVAL, and
+			 * getsockname(51) needs to know which sockaddr layout to write. */
+			const rec = self._sockName(fd);
+			rec.family = domain;
+			rec.type = baseType;
+			return BigInt(fd);
+		}
+
+		/* ---- bind(49) / getsockname(51) / getpeername(52) ----------------
+		 * The browser build has no kernel-side socket names: the wasm-linux
+		 * ABI entry (abi/wasm-linux/wasm_syscall.c6) is a closed list that
+		 * ends in -ENOSYS for 49/51/52, and linux/socket.c's INET name
+		 * functions are under C6OS_NET=0 for this port, so the kernel cannot
+		 * answer even for an fd it owns.  Every socket fd of this page is a
+		 * relay socket (SocketHost) or a no-relay control socket, so the
+		 * adapter keeps the names itself.
+		 *
+		 * Honesty boundary: nothing here invents reachability.  bind()
+		 * records a *local* name only (an address the sandbox cannot own is
+		 * -EADDRNOTAVAIL), the relay's net.bind() is the documented no-op of
+		 * net-bridge.mjs (the worker protocol has no listen side), and
+		 * listen()/accept() stay -ENOSYS.
+		 *
+		 * Sign: `E` holds the negative errno the kernel and the host imports
+		 * use, so an adapter-answered failure is `BigInt(E.Exxx)` -- the guest
+		 * runtime passes the value straight to musl, which reads musl's usual
+		 * -errno. (The older `-E.*` spelling in this file is a different,
+		 * pre-existing convention in paths the shipped guest does not hit.)
+		 */
+		const AF_UNIX = 1;
+		const AF_INET = 2;
+		const AF_INET6 = 10;
+		const SOCKADDR_IN = 16;       /* sizeof(struct sockaddr_in) */
+		const SOCKADDR_IN6 = 28;      /* sizeof(struct sockaddr_in6) */
+		const SUN_PATH_MAX = 108;     /* sizeof(((struct sockaddr_un *)0)->sun_path) */
+		/* Deterministic ephemeral port for bind(0): 40000 + fd is stable
+		 * across runs of the same guest and inside 1024..65535. */
+		const EPHEMERAL_BASE = 40000;
+		const EPHEMERAL_SPAN = 20000;
+
+		const isSocketFd = (fd) => socketIsControl(fd) ||
+			!!(self.socketHost && self.socketHost.has(fd));
+
+		const ephemeralPort = (fd) => EPHEMERAL_BASE + ((fd | 0) % EPHEMERAL_SPAN);
+
+		const bytesAreAny = (b) => b.every((v) => v === 0);
+		const bytesAreLoopback = (b) => b.length === 4
+			? b[0] === 127
+			: b.slice(0, 15).every((v) => v === 0) && b[15] === 1;
+
+		/** Decode a guest sockaddr into plain bytes; never yields a pointer. */
+		function readSockaddr(addr, len) {
+			if (!addr) return { err: E.EFAULT };
+			if (len < 2) return { err: E.EINVAL };
+			if (!guestRangeOk(addr, Math.min(len, 2))) return { err: E.EFAULT };
+			const dv = new DataView(guestMemoryRef.mem.buffer);
+			const gb = guestBytes();
+			const family = dv.getUint16(addr, true);
+			const port = dv.getUint16(addr + 2, false);
+			if (family === AF_UNIX) {
+				if (!guestRangeOk(addr, Math.min(len, 2 + SUN_PATH_MAX))) {
+					return { err: E.EFAULT };
+				}
+				const n = Math.min(Math.max(0, len - 2), SUN_PATH_MAX);
+				return { family, port: 0, addr: null, unixPath: gb.slice(addr + 2, addr + 2 + n) };
 			}
-			return BigInt(ret);
+			if (family !== AF_INET && family !== AF_INET6) {
+				return { err: E.EAFNOSUPPORT };
+			}
+			const size = family === AF_INET6 ? SOCKADDR_IN6 : SOCKADDR_IN;
+			if (len < size) return { err: E.EINVAL };
+			if (!guestRangeOk(addr, size)) return { err: E.EFAULT };
+			const off = family === AF_INET6 ? 8 : 4;
+			return {
+				family, port,
+				addr: gb.slice(addr + off, addr + off + (family === AF_INET6 ? 16 : 4)),
+				unixPath: null,
+			};
+		}
+
+		/** Write a sockaddr back into the guest's own memory. */
+		function writeSockaddr(addr, family, bytes, port, unixPath) {
+			const dv = new DataView(guestMemoryRef.mem.buffer);
+			const gb = guestBytes();
+			dv.setUint16(addr, family, true);
+			if (family === AF_UNIX) {
+				const path = unixPath || new Uint8Array(0);
+				gb.fill(0, addr + 2, addr + 2 + SUN_PATH_MAX);
+				gb.set(path.subarray(0, SUN_PATH_MAX), addr + 2);
+				return 2 + path.length;
+			}
+			dv.setUint16(addr + 2, port & 0xffff, false);
+			if (family === AF_INET6) {
+				gb.fill(0, addr + 4, addr + 28);       /* flowinfo + scope_id */
+				gb.set(bytes && bytes.length === 16 ? bytes : new Uint8Array(16), addr + 8);
+				return SOCKADDR_IN6;
+			}
+			gb.set(bytes && bytes.length === 4 ? bytes : new Uint8Array(4), addr + 4);
+			gb.fill(0, addr + 8, addr + 16);         /* sin_zero */
+			return SOCKADDR_IN;
+		}
+
+		function sysBind(fdRaw, addrRaw, lenRaw) {
+			bump(49);
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			const addr = ptrOf(addrRaw);
+			const len = lenOf(lenRaw);
+			if (addr === null || len === null) return BigInt(E.EFAULT);
+			if (!isSocketFd(fd)) return BigInt(E.EBADF);
+			const sa = readSockaddr(addr, len);
+			if (sa.err) return BigInt(sa.err);
+			const rec = self._sockName(fd);
+			if (rec.bound) return BigInt(E.EINVAL);      /* Linux: rebind */
+			if (rec.family && rec.family !== sa.family) return BigInt(E.EINVAL);
+			/* Only an address this sandbox can really own is accepted: the
+			 * wildcard or loopback.  A remote address is not a local bind. */
+			if (sa.family === AF_INET || sa.family === AF_INET6) {
+				if (!bytesAreAny(sa.addr) && !bytesAreLoopback(sa.addr)) {
+					return BigInt(E.EADDRNOTAVAIL);
+				}
+			}
+			/* A relay socket goes through the bridge's documented no-op
+			 * bind(): the worker owns no local port, and a failure there is
+			 * the worker's answer, not a locally faked success. */
+			if (self.socketHost && self.socketHost.has(fd) && self.net &&
+				typeof self.net.bind === 'function') {
+				const host = sa.family === AF_INET
+					? sa.addr.join('.') : '';
+				const nret = self.net.bind(fd, host, sa.port);
+				if (nret < 0) return BigInt(nret);
+			}
+			rec.bound = true;
+			rec.localAddr = sa.addr;
+			rec.localPort = sa.port || ephemeralPort(fd);
+			rec.unixPath = sa.unixPath;
+			self.log(`[socket] bind fd=${fd} family=${sa.family} ` +
+				`port=${rec.localPort}${sa.port ? '' : ' (ephemeral)'}`);
+			return 0n;
+		}
+
+		function sockNameOf(fdRaw, addrRaw, lenpRaw, wantPeer) {
+			bump(wantPeer ? 52 : 51);
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			if (!isSocketFd(fd)) return BigInt(E.EBADF);
+			const addr = ptrOf(addrRaw);
+			const lenp = ptrOf(lenpRaw);
+			if (addr === null || lenp === null || addr === 0 || lenp === 0) {
+				return BigInt(E.EFAULT);
+			}
+			if (!guestRangeOk(lenp, 4)) return BigInt(E.EFAULT);
+			const dv = new DataView(guestMemoryRef.mem.buffer);
+			const cap = dv.getUint32(lenp, true);
+			const rec = self._sockName(fd);
+			const family = rec.family || AF_INET;
+			let bytes;
+			let port;
+			let unixPath;
+			if (wantPeer) {
+				if (!rec.peerPort && !rec.peerUnixPath) return BigInt(E.ENOTCONN);
+				bytes = rec.peerAddr;
+				port = rec.peerPort;
+				unixPath = rec.peerUnixPath;
+			} else {
+				bytes = rec.localAddr;
+				port = rec.localPort;
+				unixPath = rec.unixPath;
+			}
+			const size = family === AF_UNIX
+				? 2 + (unixPath ? unixPath.length : 0)
+				: (family === AF_INET6 ? SOCKADDR_IN6 : SOCKADDR_IN);
+			if (cap < size) return BigInt(E.EINVAL);
+			if (!guestRangeOk(addr, size)) return BigInt(E.EFAULT);
+			const written = writeSockaddr(addr, family, bytes, port, unixPath);
+			dv.setUint32(lenp, written, true);
+			return 0n;
+		}
+
+		function sysGetsockname(fd, addrRaw, lenpRaw) {
+			return sockNameOf(fd, addrRaw, lenpRaw, false);
+		}
+
+		function sysGetpeername(fd, addrRaw, lenpRaw) {
+			return sockNameOf(fd, addrRaw, lenpRaw, true);
 		}
 
 		function sysConnect(fd, addrRaw, addrLenRaw) {
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
 			const addr = ptrOf(addrRaw);
 			const addrLen = lenOf(addrLenRaw);
-			if (addr === null || addrLen === null) return BigInt(-E.EFAULT);
-			if (addrLen < 16) return BigInt(-E.EINVAL);
-			if (!guestRangeOk(addr, addrLen)) return BigInt(-E.EFAULT);
+			if (addr === null || addrLen === null) return BigInt(E.EFAULT);
+			if (addrLen < 16) return BigInt(E.EINVAL);
+			if (!guestRangeOk(addr, addrLen)) return BigInt(E.EFAULT);
 			const copy = Math.min(addrLen, 128);
 			kernelMem().fill(0, S_SOCKADDR, S_SOCKADDR + copy);
 			kernelMem().set(guestBytes().subarray(addr, addr + copy), S_SOCKADDR);
-			return BigInt(kernelCall(42, fd, S_SOCKADDR, addrLen));
+			const ret = kernelCall(42, fd, S_SOCKADDR, addrLen);
+			if (ret === 0) {
+				/* Linux implicitly binds an unbound socket before it connects.
+				 * The peer is the guest's own sockaddr; the local name is the
+				 * loopback identity of the relay hop, which is where the
+				 * browser socket really terminates. */
+				const fdv = Number(BigInt.asIntN(32, BigInt(fd)));
+				const sa = readSockaddr(addr, addrLen);
+				const rec = self._sockName(fdv);
+				if (!sa.err) {
+					rec.peerAddr = sa.addr;
+					rec.peerPort = sa.port;
+					rec.peerUnixPath = sa.unixPath;
+					rec.family = sa.family;
+				}
+				if (!rec.localPort) {
+					rec.localPort = ephemeralPort(fdv);
+				}
+				if (!rec.localAddr || bytesAreAny(rec.localAddr)) {
+					/* The browser socket terminates at the page's own relay
+					 * hop, so its local identity is loopback.  This is the only
+					 * address this sandbox can honestly claim. */
+					rec.localAddr = new Uint8Array([127, 0, 0, 1]);
+				}
+			}
+			return BigInt(ret);
 		}
 
 		function sysSendto(fd, bufRaw, lenRaw, flagsRaw, addrRaw, addrLenRaw) {
@@ -1454,6 +1773,60 @@ export class Runtime {
 			return 0n;
 		}
 
+		/* ---- poll(2) and adapter-only control sockets ---------------------
+		 * A control socket (see _openControlSocket) is a descriptor the adapter
+		 * answers itself because no socket exists behind it in the kernel: it
+		 * is there so ifconfig can run its interface ioctls, and every data
+		 * path on it stays -ENOSYS (connect/sendto/recvfrom, socketIsControl
+		 * above).  Nothing can ever make one ready, and the kernel's poll does
+		 * not even know the object: it answers 0 ("timeout") immediately, on
+		 * every call, forever, without spending the requested time.
+		 *
+		 * That combination wedges musl's resolver.  res_msend.c waits in
+		 *     for (; t2-t0 < timeout; t2 = mtime())
+		 *         if (poll(pfd, nqueries+1, t1+retry_interval-t2) <= 0) continue;
+		 * with mtime() = CLOCK_MONOTONIC in milliseconds, so `poll() <= 0`
+		 * only makes it loop again -- the resolver's only deadline is the
+		 * clock.  In this cooperative build the clock is the kernel tick
+		 * counter, which advances only when the guest waits on it through
+		 * nanosleep(2) (os_tick_advance); a forwarded poll never does.  With
+		 * no relay, `curl -sS http://example.com/` and `wget
+		 * http://example.com/` therefore burned 100% CPU in ~2900 identical
+		 * poll([-1,3], 2500) = 0 calls and never reached the 5 s deadline.
+		 * (-ENOSYS and POLLERR|POLLHUP were tried and are worse: musl's loop
+		 * continues on either, so it stays just as unbounded.)
+		 *
+		 * So classify the wait set first, and give a wait that cannot be
+		 * satisfied the one honest poll answer: a *timeout*.  revents stay 0,
+		 * the call returns 0, and the requested time is spent the way this
+		 * kernel models time -- by handing it the same struct timespec
+		 * nanosleep(2) advances the tick counter with.  CLOCK_MONOTONIC then
+		 * really does pass the caller's deadline: the resolver gives up with
+		 * EAI_AGAIN after two waits, no wall-clock stall and no busy loop.
+		 *
+		 * A set that mixes a control socket with real descriptors (tty, pipe,
+		 * relay socket, file) keeps the kernel's own wait for those, and the
+		 * control row reports POLLERR|POLLHUP -- Linux reports those
+		 * unconditionally for a socket whose transport is gone, so the caller
+		 * can stop waiting on that one descriptor.  Relay-backed sockets are
+		 * SocketHost descriptors, never control sockets, so their poll path is
+		 * untouched; so are pipes, tty and regular files. */
+		const POLLERR = 0x8;
+		const POLLHUP = 0x10;
+
+		/* Spend `ms` of the kernel's virtual time, exactly as nanosleep(2)
+		 * spends it (abi/wasm-linux/wasm_syscall.c6: os_tick_advance(ticks)),
+		 * so every clock_gettime(CLOCK_MONOTONIC) the caller makes afterwards
+		 * sees the timeout it asked poll() for. */
+		function pollSpendVirtualTime(ms) {
+			const sec = Math.floor(ms / 1000);
+			const nsec = Math.round((ms - sec * 1000) * 1000000);
+			const dv = new DataView(kernelMem().buffer);
+			dv.setBigInt64(S_AUX, BigInt(sec), true);
+			dv.setBigInt64(S_AUX + 8, BigInt(nsec), true);
+			kernelCall(35, S_AUX, 0);
+		}
+
 		function sysPoll(fdsRaw, nfdsRaw, timeoutRaw) {
 			const fds = ptrOf(fdsRaw);
 			if (fds === null) return BigInt(-E.EFAULT);
@@ -1461,6 +1834,29 @@ export class Runtime {
 			if (nfds === null || nfds > S_DATA_CAP / 8) return BigInt(-E.EFAULT);
 			const bytes = nfds * 8;
 			if (bytes > 0 && !guestRangeOk(fds, bytes)) return BigInt(-E.EFAULT);
+			/* One pass over the guest's struct pollfd array: an entry with a
+			 * negative fd is ignored by poll(2), and every non-negative fd is
+			 * either an adapter-only control socket or a real descriptor. */
+			const pfd = bytes > 0 ? new DataView(guestBytes().buffer) : null;
+			let live = 0;
+			let control = 0;
+			for (let i = 0; i < nfds; i += 1) {
+				const fd = pfd.getInt32(fds + i * 8, true);
+				if (fd < 0) continue;
+				live += 1;
+				if (self._isControlSocket(fd)) control += 1;
+			}
+			if (control > 0 && control === live) {
+				bump(7);                    /* adapter-answered, not kernel */
+				/* 0 ms is a readiness probe and must not consume time; a
+				 * negative (infinite) wait cannot be honored on a descriptor
+				 * that will never be ready, so it spends one bounded slice and
+				 * reports the timeout for the caller to re-poll. */
+				const timeoutMs = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
+				if (timeoutMs > 0) pollSpendVirtualTime(timeoutMs);
+				else if (timeoutMs < 0) pollSpendVirtualTime(250);
+				return 0n;
+			}
 			if (bytes > 0) kernelMem().set(guestBytes().subarray(fds, fds + bytes), S_DATA);
 			self._pollCtx = {
 				nfds,
@@ -1473,10 +1869,62 @@ export class Runtime {
 				self._pollCtx = null;
 			}
 			if (ret > 0 && bytes > 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + bytes), fds);
+			if (control > 0 && ret >= 0) {
+				/* Mixed set: the kernel's revents are in the guest array and
+				 * the control rows are still 0, so write POLLERR|POLLHUP
+				 * there and count them as ready.  (The kernel never counts a
+				 * control fd as ready, so this cannot double count.) */
+				const gdv = new DataView(guestBytes().buffer);
+				let marked = 0;
+				for (let i = 0; i < nfds; i += 1) {
+					const fd = gdv.getInt32(fds + i * 8, true);
+					if (fd < 0 || !self._isControlSocket(fd)) continue;
+					gdv.setInt16(fds + i * 8 + 6, POLLERR | POLLHUP, true);
+					marked += 1;
+				}
+				return BigInt(ret + marked);
+			}
 			return BigInt(ret);
 		}
 
+		/* fcntl(2).  The c6os wasm-load kernel's legacy dispatcher (the one the
+		 * lifted guest reaches through linux.syscall) implements F_GETFL and
+		 * F_SETFL for non-blocking sockets and answers EINVAL for everything
+		 * else -- including the F_DUPFD family.  BusyBox ash's savefd() needs
+		 * F_DUPFD_CLOEXEC for *every* setinputfile(), and that is the path
+		 * taken by `ENV`, `/etc/profile`, `/etc/profile.d/*.sh` and `.`/source:
+		 * without it the shell prints "sh: 3: Invalid argument" and never runs
+		 * the profile (verified against the shipped guest).  The kernel does
+		 * implement dup(2) and registers the duplicate in its fd/object table,
+		 * so the dup number is a real guest descriptor that read(2)/fstat(2)/
+		 * close(2) accept; emulating the F_DUPFD family over it changes no
+		 * kernel and no guest binary.
+		 *
+		 * The minimum is best effort: dup(2) hands back the highest free
+		 * descriptor, which covers ash's `savefd()` (asks for >= 10), but ash
+		 * also calls F_DUPFD with `avoid_fd + 1` where avoid_fd is the fd it
+		 * just opened -- for a here-doc that is a pipe from the top of this
+		 * same 256-entry table, so the minimum can be 255/256 and therefore
+		 * unreachable by a top-down allocator (the script's own parse file may
+		 * hold the top slot).  The caller's intent there is "a fresh descriptor
+		 * that is not the one I want to avoid", which the duplicate is; failing
+		 * with EINVAL instead aborts the redirect (the unmodified dist dies
+		 * with "dup2(22,0): Bad file descriptor" on `cat <<EOF`).  So a
+		 * duplicate below the minimum is returned rather than rejected.
+		 *
+		 * FD_CLOEXEC needs no bookkeeping: the adapter keeps the same kernel fd
+		 * row across execve, so there is nothing to close on exec. */
+		const F_DUPFD = 0;
+		const F_GETFD = 1;
+		const F_SETFD = 2;
+		const F_DUPFD_CLOEXEC = 1030;
 		function sysFcntl(fd, cmdRaw, argRaw) {
+			const cmd = Number(BigInt.asIntN(32, BigInt(cmdRaw)));
+			if (cmd === F_DUPFD || cmd === F_DUPFD_CLOEXEC) {
+				return BigInt(kernelCall(32, fd));
+			}
+			if (cmd === F_GETFD) return 0n;
+			if (cmd === F_SETFD) return 0n;
 			return BigInt(kernelCall(72, fd, cmdRaw, argRaw));
 		}
 
@@ -1712,6 +2160,17 @@ export class Runtime {
 				case 280: return sysUtimensat(a[0], a[1], a[2], a[3]);
 				case 41: return sysSocket(a[0], a[1], a[2]);
 				case 42: return sysConnect(a[0], a[1], a[2]);
+				case 49: return sysBind(a[0], a[1], a[2]);
+				case 51: return sysGetsockname(a[0], a[1], a[2]);
+				case 52: return sysGetpeername(a[0], a[1], a[2]);
+				/* Server sockets are a documented browser boundary: the relay
+				 * protocol is client-only, so a socket fd gets the adapter's
+				 * honest -ENOSYS instead of a kernel round trip that can only
+				 * fail differently. */
+				case 43:
+				case 50:
+					return BigInt(isSocketFd(Number(BigInt.asIntN(32, BigInt(a[0]))))
+						? E.ENOSYS : kernelCall(nr, a[0], a[1], a[2]));
 				case 44: return sysSendto(a[0], a[1], a[2], a[3], a[4], a[5]);
 				case 45: return sysRecvfrom(a[0], a[1], a[2], a[3], a[4], a[5]);
 				case 54: return sysSetsockopt(a[0], a[1], a[2], a[3], a[4]);
@@ -1739,8 +2198,14 @@ export class Runtime {
 				case 8: return BigInt(kernelCall(8, a[0], a[1], a[2]));
 				case 3: {
 					const fd = Number(BigInt.asIntN(32, a[0]));
+					/* The adapter's name record dies with the descriptor:
+					 * a later open()/socket() may reuse the number. */
+					self._forgetSockName(fd);
 					if (self._isControlSocket(fd)) {
-						self.controlSockets.delete(fd);
+						/* Adapter-owned socket: close it and give the pool slot
+						 * back (the kernel never marked it, so there is no
+						 * fd_close_desc for it). */
+						self._releaseHostFd(fd);
 						return 0n;
 					}
 					return BigInt(kernelCall(3, a[0]));
@@ -1750,7 +2215,11 @@ export class Runtime {
 				case 22: return sysPipe2(a[0], 0);
 				case 293: return sysPipe2(a[0], a[1]);
 				case 292:
-					if (a[0] === 0x434F5301n) return self.runModule();
+					/* Legacy shape of the module-run request: the number in
+					 * a0, the builtin's own args after it. */
+					if (a[0] === 0x434F5301n) {
+						return self.runModule(a[1], a[2], a[3], a[4]);
+					}
 					return BigInt(kernelCall(292, a[0], a[1], a[2]));
 				/* X4d: the host process table is authoritative for pid/ppid;
 				 * c6os's single-task scheduler has no per-process pid. */
@@ -1762,7 +2231,11 @@ export class Runtime {
 				case 157: return BigInt(kernelCall(157, a[0], a[1]));
 				case 60:
 				case 231: return sysExit(nr, a[0]);
-				case C6OS_NR_MODULE_RUN: return self.runModule();
+				case C6OS_NR_MODULE_RUN:
+					/* a0=argv vector, a1=argc, a2=environ vector, a3=envc;
+					 * all four are wasm linear-memory offsets/ints of the
+					 * *shell's* instance (see uyaagentcmd in ash.c). */
+					return self.runModule(a[0], a[1], a[2], a[3]);
 				default: return BigInt(kernelCall(nr, a[0], a[1], a[2], a[3], a[4], a[5]));
 			}
 		};
@@ -1996,8 +2469,48 @@ export class Runtime {
 		const argv = this._readGuestVec(proc, argvPtrN, argcN);
 		const envp = this._readGuestVec(proc, envpPtrN, envcN);
 		if (argv.length === 0) argv.push(path.split('/').pop() || 'busybox');
+		const script = this._scriptExec(path, argv, envp);
+		if (script) {
+			this.log(`[x4d] execve pid=${proc.pid} path=${JSON.stringify(path)} ` +
+				`is a script -> ${JSON.stringify(script.path)} ` +
+				`argv=${JSON.stringify(script.argv)}`);
+			throw new GuestExec(script);
+		}
 		this.log(`[x4d] execve pid=${proc.pid} path=${JSON.stringify(path)} argv=${JSON.stringify(argv)}`);
 		throw new GuestExec({ path, argv, envp });
+	}
+
+	/* The x4d exec bridge starts one instance of the same wasm module per
+	 * process, so an exec'd path only names the applet to run: there is no
+	 * ELF loader and no binfmt_script, and exec'ing a shebang script fails.
+	 * Resolve the target in the VFS and, when it is a regular file that starts
+	 * with `#!`, exec the interpreter with the script path as its first
+	 * argument -- what the kernel's binfmt_script would do.  This is what makes
+	 * /usr/bin/curl (a POSIX-sh script, see image-extra.mjs) runnable from the
+	 * interactive shell, from `sh -c`, from the agent and from `xargs curl`,
+	 * independently of the `curl` shell function the login profile defines.
+	 * Non-script paths (applet symlinks, the agent module) are untouched, so
+	 * the TUI/agent argv handling keeps working exactly as before. */
+	_scriptExec(path, argv, envp) {
+		const fs = this.fs;
+		if (!fs || typeof fs.lookup !== 'function' || !path) return null;
+		const r = fs.lookup(path);
+		if (r.err || !r.node || r.node.kind !== 'file') return null;
+		const data = (fs.tmpfiles && fs.tmpfiles.get(r.node.path)) || r.node.data;
+		if (!data || data.length < 3 || data[0] !== 0x23 || data[1] !== 0x21) return null;
+		let end = data.indexOf(0x0a, 2);
+		if (end < 0) end = data.length;
+		const line = new TextDecoder().decode(data.subarray(2, end)).trim();
+		if (line === '') return null;
+		const parts = line.split(/\s+/).filter(Boolean);
+		const interp = parts[0];
+		if (!interp || interp[0] !== '/') return null;   /* no relative interpreters */
+		if (interp === path) return null;                 /* never rewrite onto itself */
+		return {
+			path: interp,
+			argv: [interp, ...parts.slice(1), path, ...argv.slice(1)],
+			envp,
+		};
 	}
 
 	_hostFork() {
@@ -2205,6 +2718,178 @@ export class Runtime {
 	/* --------------------------------------------------------------------- */
 	/* c6os dynamic module lifecycle (X4c)                                   */
 	/* --------------------------------------------------------------------- */
+
+	/* The page's prebuilt agent module is linked with X64_HOST_ARGV: its
+	 * x64_init_stack() asks env.__x64_host_argc/envc/arg/env for the process
+	 * image instead of using a compile-time vector.  These are the launch
+	 * defaults the offline page needs (no fork/exec/network in the guest):
+	 * the TUI, no session log, no DSH/MCP/sandbox/worktree probes, the
+	 * agent-home on the guest tmpfs, an unreachable loopback endpoint with a
+	 * bogus key, no retries, and a fixed 256-colour title-free terminal.
+	 *
+	 * A user command line and/or a user env var for the endpoint replaces
+	 * the whole endpoint group (--base-url/--api-key/--model), so
+	 * `uya-agent --base-url …` and `UYA_AGENT_BASE_URL=… uya-agent` reach
+	 * the TUI instead of being shadowed by the baked defaults; user argv is
+	 * appended last, which is also how the CLI resolves duplicates. */
+	_agentModuleArgv(userArgv, envp) {
+		const base = [
+			'uya-agent', '--tui', '--no-save', '--no-dsh-config', '--no-mcp',
+			'--no-sandbox', '--no-worktree', '--agent-home', '/root/.uya-agent',
+			'--base-url', 'http://127.0.0.1:9/v1', '--api-key',
+			'sk-c6os-x4b-offline', '--model', 'deepseek-chat',
+			'--api-retry-max', '0', '--turn-retry-max', '0', '--color=256',
+			'--no-title',
+		];
+		const endpointArgs = ['--base-url', '--api-key', '--model'];
+		const endpointEnv = [
+			'UYA_AGENT_BASE_URL', 'UYA_AGENT_API_KEY', 'DEEPSEEK_API_KEY',
+			'OPENAI_API_KEY', 'UYA_AGENT_MODEL', 'UYA_AGENT_API', 'UYA_AGENT_PROVIDER',
+		];
+		const user = userArgv.slice(1);
+		const envNames = new Set(envp.map((entry) => {
+			const s = String(entry);
+			const i = s.indexOf('=');
+			return i < 0 ? s : s.slice(0, i);
+		}));
+		const endpointGiven = endpointEnv.some((k) => envNames.has(k)) ||
+			user.some((a) => endpointArgs.some((f) => a === f || a.startsWith(f + '=')));
+		const argv = [];
+		for (let i = 0; i < base.length; i += 1) {
+			if (endpointGiven && endpointArgs.includes(base[i])) {
+				i += 1; /* drop the flag and its value */
+				continue;
+			}
+			argv.push(base[i]);
+		}
+		return argv.concat(user);
+	}
+
+	/* One host string into the agent instance's linear memory (cap == 0 is the
+	 * runtime's size query).  Returns the byte length or a negative errno. */
+	_copyModuleString(memRef, str, dstRaw, capRaw) {
+		const mem = memRef.mem;
+		if (!(mem instanceof WebAssembly.Memory)) return E.EFAULT;
+		const dst = asU32(dstRaw);
+		const cap = Number(BigInt.asIntN(32, BigInt(capRaw)));
+		const bytes = new TextEncoder().encode(String(str));
+		if (cap === 0) return bytes.length;
+		if (cap < bytes.length + 1) return -2;
+		const buf = new Uint8Array(mem.buffer);
+		if (dst + bytes.length + 1 > buf.length) return E.EFAULT;
+		buf.set(bytes, dst);
+		buf[dst + bytes.length] = 0;
+		return bytes.length;
+	}
+
+	/* The module-run syscall's pointer arguments are guest virtual addresses.
+	 * The runtime translates the pointers of every syscall it knows (see the
+	 * per-number cases in x64_runtime.c); its MODULE_RUN case deliberately
+	 * forwards the builtin's registers raw, because only the guest's own
+	 * address model can resolve a lifted stack/heap pointer.  A soft-MMU guest
+	 * exports x64_mmu_peek/probe_range, which walk the same page tables a
+	 * guest load does (faulting in demand pages), so the host can read the
+	 * calling process's argv/env strings without knowing frame addresses. */
+	_guestMmuReader(mem) {
+		const inst = this.guest && this.guest.exports &&
+			this.guest.exports.memory === mem ? this.guest : null;
+		const ex = inst ? inst.exports : null;
+		if (ex && typeof ex.x64_mmu_peek === 'function' &&
+			typeof ex.x64_mmu_probe_range === 'function') {
+			return ex;
+		}
+		return null;
+	}
+
+	/* Copy a guest argv/envp vector out of an instance with full range
+	 * validation.  x86-64 vectors are arrays of 8-byte pointers; each string
+	 * is read byte by byte through the MMU (or linearly for a non-MMU guest,
+	 * where the runtime leaves the arguments as linear offsets). */
+	_readGuestVector(mem, ptrRaw, countRaw, what, maxCount, maxBytes) {
+		if (!(mem instanceof WebAssembly.Memory)) throw new Error(what + ': no guest memory');
+		const count = Number(BigInt.asIntN(32, BigInt(countRaw)));
+		if (count < 0 || count > maxCount) {
+			throw new Error(what + ' count ' + count + ' out of range 0..' + maxCount);
+		}
+		if (count === 0) return [];
+		const ex = this._guestMmuReader(mem);
+		const buf = () => new Uint8Array(mem.buffer);
+		const probe = (va, len) => {
+			if (ex) {
+				return Number(BigInt(ex.x64_mmu_probe_range(BigInt(va), BigInt(len), 0n))) === 1;
+			}
+			const b = buf();
+			return va >= 0 && va + len <= b.length;
+		};
+		const byteAt = (va) => {
+			if (ex) {
+				return Number(BigInt.asUintN(64, BigInt(ex.x64_mmu_peek(0, BigInt(va), 1n)))) & 0xff;
+			}
+			return buf()[va];
+		};
+		const read8 = (va) => {
+			if (ex) {
+				return Number(BigInt.asUintN(64, BigInt(ex.x64_mmu_peek(0, BigInt(va), 8n))));
+			}
+			return Number(new DataView(mem.buffer).getBigUint64(va, true));
+		};
+		const ptr = Number(BigInt.asUintN(64, BigInt(ptrRaw)));
+		if (ptr === 0 || !probe(ptr, count * 8)) {
+			throw new Error(what + ' vector 0x' + ptr.toString(16) + '+' + (count * 8) +
+				' is not mapped in the calling guest');
+		}
+		const out = [];
+		for (let i = 0; i < count; i += 1) {
+			const p = read8(ptr + i * 8);
+			if (p === 0 || !probe(p, 1)) {
+				throw new Error(what + '[' + i + '] pointer 0x' + p.toString(16) +
+					' is not mapped in the calling guest');
+			}
+			const bytes = [];
+			let va = p;
+			for (;;) {
+				if (bytes.length > maxBytes) {
+					throw new Error(what + ' strings exceed ' + maxBytes + ' B');
+				}
+				if (!probe(va, 1)) {
+					throw new Error(what + '[' + i + '] string at 0x' + p.toString(16) +
+						' runs off a mapped page');
+				}
+				const b = byteAt(va);
+				if (b === 0) break;
+				bytes.push(b);
+				va += 1;
+			}
+			out.push(new TextDecoder().decode(Uint8Array.from(bytes)));
+		}
+		return out;
+	}
+
+	/* Stage an argv vector in the kernel's scratch memory for the kernel's
+	 * c6os_module_start(id, argc, argvPtr) bookkeeping (it validates that the
+	 * pointer vector is inside its own 2 MiB memory).  The strings themselves
+	 * are only read back by _moduleHostStart; the agent instance gets the
+	 * JS-side copy through the env imports. */
+	_stageModuleArgv(argv) {
+		const argvPtr = S_DATA + 0x100;
+		const base = S_DATA + 0x1000;
+		const kv = this._kernelBytes();
+		const view = new DataView(this.kernelMemory.buffer);
+		const enc = new TextEncoder();
+		let off = base;
+		for (let i = 0; i < argv.length; i += 1) {
+			const bytes = enc.encode(argv[i]);
+			if (off + bytes.length + 1 > KERNEL_MEM_LIMIT) {
+				throw new Error('module argv too large for the kernel scratch');
+			}
+			kv.set(bytes, off);
+			kv[off + bytes.length] = 0;
+			view.setUint32(argvPtr + i * 4, off, true);
+			off += bytes.length + 1;
+		}
+		return { argc: argv.length, argvPtr };
+	}
+
 	_moduleHostLoad(namePtr, nameLen, bytesPtr, bytesLen) {
 		const name = new TextDecoder().decode(
 			this._kernelBytes().subarray(asU32(namePtr), asU32(namePtr) + asU32(nameLen)));
@@ -2216,13 +2901,58 @@ export class Runtime {
 		try {
 			if (!this.agentWebModule) this.agentWebModule = new WebAssembly.Module(bytes);
 			const imports = WebAssembly.Module.imports(this.agentWebModule);
-			if (imports.length !== 1 || imports[0].module !== 'linux' ||
-				imports[0].name !== 'syscall' || imports[0].kind !== 'function') {
-				throw new Error('agent module imports ' +
-					imports.map((i) => i.module + '.' + i.name).join(',') +
-					'; expected only linux.syscall');
+			/* Accepted shapes: the canonical linux.syscall bridge, plus the
+			 * four X64_HOST_ARGV process-string imports.  A one-import module
+			 * with a baked argv (the previous artifact) still loads. */
+			const hostArgv = new Set([
+				'__x64_host_argc', '__x64_host_envc', '__x64_host_arg', '__x64_host_env',
+			]);
+			const shape = [];
+			const hostArgvUsed = new Set();
+			let linuxSyscall = 0;
+			for (const imp of imports) {
+				shape.push(imp.module + '.' + imp.name);
+				if (imp.kind !== 'function') {
+					throw new Error('agent module imports ' + imp.module + '.' + imp.name +
+						' (' + imp.kind + '); only functions are supported');
+				}
+				if (imp.module === 'linux' && imp.name === 'syscall') {
+					linuxSyscall += 1;
+					continue;
+				}
+				if (imp.module === 'env' && hostArgv.has(imp.name)) {
+					hostArgvUsed.add(imp.name);
+					continue;
+				}
+				throw new Error('agent module imports ' + shape.join(',') +
+					'; expected linux.syscall plus optional env.__x64_host_argc/envc/arg/env');
 			}
+			if (linuxSyscall !== 1) {
+				throw new Error('agent module imports linux.syscall ' + linuxSyscall +
+					' times; expected exactly once');
+			}
+			const id = this.nextModuleId++;
+			/* Record first: the env closures below read argv/envp lazily, and
+			 * _moduleHostStart fills them from the shell's process record just
+			 * before the module's _start runs. */
+			const rec = {
+				id, name, instance: null, memory: null, done: false,
+				rc: null, exitNr: null, returned: false, trap: null,
+				guestCalls: 0, started: false,
+				argv: (this._modulePendingArgv || []).slice(),
+				envp: (this._modulePendingEnvp || []).slice(),
+			};
+			this.moduleRecords.set(id, rec);
 			const memRef = { mem: null };
+			const moduleEnv = {};
+			if (hostArgvUsed.size) {
+				moduleEnv.__x64_host_argc = () => rec.argv.length;
+				moduleEnv.__x64_host_envc = () => rec.envp.length;
+				moduleEnv.__x64_host_arg = (i, dst, cap) =>
+					this._copyModuleString(memRef, rec.argv[Number(i)] ?? '', dst, cap);
+				moduleEnv.__x64_host_env = (i, dst, cap) =>
+					this._copyModuleString(memRef, rec.envp[Number(i)] ?? '', dst, cap);
+			}
 			const instance = new WebAssembly.Instance(this.agentWebModule, {
 				linux: {
 					syscall: (...args) => {
@@ -2235,18 +2965,16 @@ export class Runtime {
 						}
 					},
 				},
+				env: moduleEnv,
 			});
 			memRef.mem = instance.exports.memory;
 			if (!(memRef.mem instanceof WebAssembly.Memory)) throw new Error('agent exports no memory');
-			const id = this.nextModuleId++;
-			this.moduleRecords.set(id, {
-				id, name, instance, memory: memRef.mem, done: false,
-				rc: null, exitNr: null, returned: false, trap: null,
-				guestCalls: 0, started: false,
-			});
+			rec.instance = instance;
+			rec.memory = memRef.mem;
 			this.log(`[c6os] module_load id=${id} name=${name} bytes=${bytes.length} ` +
 				`encoding=${this.agentWasmEncoding} transfer=${this.agentWasmTransferBytes} ` +
-				`memory=${memRef.mem.buffer.byteLength} imports=linux.syscall`);
+				`memory=${memRef.mem.buffer.byteLength} imports=${shape.join(',') || 'none'} ` +
+				`hostArgv=${hostArgvUsed.size ? [...hostArgvUsed].sort().join('+') : 'baked'}`);
 			return id;
 		} catch (err) {
 			this.log(`[c6os] module_load failed: ${err && err.message}`);
@@ -2257,22 +2985,29 @@ export class Runtime {
 	_moduleHostStart(id, argc, argvPtr) {
 		const rec = this.moduleRecords.get(id);
 		if (!rec) return E.EBADF;
-		const argv = [];
-		const view = new DataView(this.kernelMemory.buffer);
-		const kb = this._kernelBytes();
-		try {
-			for (let i = 0; i < argc; i += 1) {
-				const p = view.getUint32(argvPtr + i * 4, true);
-				let end = p;
-				while (end < kb.length && kb[end] !== 0) end += 1;
-				argv.push(new TextDecoder().decode(kb.subarray(p, end)));
+		/* The host-side copy taken from the shell's argv in runModule() is
+		 * authoritative; the kernel vector is the fallback for a module
+		 * started by the kernel itself (no pending record). */
+		let argv = Array.isArray(this._modulePendingArgv) ? this._modulePendingArgv.slice() : [];
+		if (!argv.length) {
+			const view = new DataView(this.kernelMemory.buffer);
+			const kb = this._kernelBytes();
+			try {
+				for (let i = 0; i < argc; i += 1) {
+					const p = view.getUint32(argvPtr + i * 4, true);
+					let end = p;
+					while (end < kb.length && kb[end] !== 0) end += 1;
+					argv.push(new TextDecoder().decode(kb.subarray(p, end)));
+				}
+			} catch (err) {
+				this.log(`[c6os] module_start argv failed: ${err && err.message}`);
+				return E.EFAULT;
 			}
-		} catch (err) {
-			this.log(`[c6os] module_start argv failed: ${err && err.message}`);
-			return E.EFAULT;
 		}
 		rec.argv = argv;
-		this.log(`[c6os] module_start id=${id} argv=${JSON.stringify(argv)} (argv baked into guest)`);
+		rec.envp = Array.isArray(this._modulePendingEnvp) ? this._modulePendingEnvp.slice() : [];
+		this.log(`[c6os] module_start id=${id} argc=${argv.length} envc=${rec.envp.length} ` +
+			`argv=${JSON.stringify(argv)} (host argv/env)`);
 		return 0;
 	}
 
@@ -2324,11 +3059,27 @@ export class Runtime {
 	}
 
 	/* Called by the guest's `uya-agent` builtin through C6OS_NR_MODULE_RUN.
-	 * Drives the kernel's own module load -> start -> scheduler -> exit path. */
-	runModule() {
+	 * a0/a1 are the builtin's argv vector and argc, a2/a3 the exported shell
+	 * environ vector and its count -- four values of the *calling* (shell)
+	 * instance.  The strings are copied out with range validation before the
+	 * module instance exists, then served to the agent through the runtime's
+	 * env.__x64_host_arg* imports.  Drives the kernel's own module load ->
+	 * start -> scheduler -> exit path. */
+	runModule(argvPtrRaw, argcRaw, envPtrRaw, envcRaw) {
 		this.log('[c6os] runModule requested');
-		if (!this.agentWasmBytes) return BigInt(-E.ENOSYS);
-		if (this._moduleActive) return BigInt(-E.EBUSY);
+		if (!this.agentWasmBytes) return BigInt(E.ENOSYS);
+		if (this._moduleActive) return BigInt(E.EBUSY);
+		const shellMem = this._guestMemRef ? this._guestMemRef.mem : null;
+		let argv;
+		let envp;
+		try {
+			argv = this._readGuestVector(shellMem, argvPtrRaw, argcRaw, 'argv', 64, 0x10000);
+			envp = this._readGuestVector(shellMem, envPtrRaw, envcRaw, 'envp', 512, 0x40000);
+		} catch (err) {
+			this.log(`[c6os] runModule rejected the guest argv/env: ${err && err.message}`);
+			return BigInt(E.EFAULT);
+		}
+		argv = this._agentModuleArgv(argv.length ? argv : ['uya-agent'], envp);
 		this._moduleActive = true;
 		const kernelMem = this._kernelBytes();
 		const TCGETS = 0x5401n;
@@ -2345,32 +3096,36 @@ export class Runtime {
 		const nameBytes = enc.encode('uya-agent\0');
 		kernelMem.set(nameBytes, S_DATA);
 		const namePtr = S_DATA;
-		const argvPtr = S_DATA + 0x100;
-		new DataView(this.kernelMemory.buffer).setUint32(argvPtr, namePtr, true);
 		let id = -1;
 		try {
+			/* The kernel validates the argv vector against its own 2 MiB
+			 * memory, so the staged copy has to live there; the strings are
+			 * only read back by _moduleHostStart. */
+			const staged = this._stageModuleArgv(argv);
+			this._modulePendingArgv = argv;
+			this._modulePendingEnvp = envp;
 			id = Number(this.kernel.exports.c6os_module_load(namePtr, nameBytes.length - 1,
 				S_DATA + 0x200, 4));
 			if (!(id > 0)) {
 				this.log(`[c6os] c6os_module_load -> ${id}`);
 				return BigInt(id);
 			}
-			const startRc = Number(this.kernel.exports.c6os_module_start(id, 1, argvPtr));
+			const startRc = Number(this.kernel.exports.c6os_module_start(id, staged.argc, staged.argvPtr));
 			if (startRc < 0) {
 				this.kernel.exports.c6os_module_exit(id, startRc);
 				return BigInt(startRc);
 			}
 			this.kernel.exports.c6os_run();
 			const rec = this.moduleRecords.get(id);
-			const rc = rec && rec.done ? rec.rc : -E.EIO;
+			const rc = rec && rec.done ? rec.rc : E.EIO;
 			this.kernel.exports.c6os_module_exit(id, rc);
 			return BigInt(rc & 0xff);
 		} catch (err) {
 			this.log(`[c6os] module run failed: ${err && err.message}`);
 			try {
-				if (id > 0) this.kernel.exports.c6os_module_exit(id, -E.EIO);
+				if (id > 0) this.kernel.exports.c6os_module_exit(id, E.EIO);
 			} catch { /* already gone */ }
-			return BigInt(-E.EIO);
+			return BigInt(E.EIO);
 		} finally {
 			/* Give the shell its cooked termios back even if the TUI exited
 			 * through a path that did not restore it itself. */
@@ -2384,6 +3139,8 @@ export class Runtime {
 				}
 			}
 			this._moduleActive = false;
+			this._modulePendingArgv = null;
+			this._modulePendingEnvp = null;
 		}
 	}
 
