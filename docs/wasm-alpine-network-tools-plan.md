@@ -115,6 +115,15 @@ WebSocket 的 `error` 事件把 503 表现成 `EHOSTUNREACH`，BusyBox wget 因�
   limit_conn；实际走 `/public/connect` + 真实 TLS，并跟随到 www.qq.com。
 - 这是 relay 端 nginx 配置，不在本仓库源码内；公开页和产品代码没有为
   此放宽任何错误或伪造结果。
+- 2026-12-05 用并发连接实测了现有每 IP 限制（不修改配置）：从同一出口 IP
+  对 `/public/connect` 保持 8 条隧道 → 全部 `101`，第 9 条 → nginx `503`，
+  error log 写 `limiting connections by zone "uya_relay_conn"`；`/public/icmp`
+  同样 8 条；10 条立刻并发 → `6×101 + 4×503`（`limiting requests, excess
+  ~6 by zone "uya_relay_req"`）。三条 location 共用同一个 per-IP 计数
+  （token 4 与 public 8 不独立，`/public/icmp` 与 `/public/connect` 抢同一批
+  名额），`/public/health` 不带任何 limit，`limit_*_status` 未覆盖所以是
+  nginx 默认 HTML `503`。完整策略、验证步骤和注意点见
+  `tools/ws-relay/README.md` 的 “Per-IP concurrency / request limits”。
 
 ## x64 c6os-wasm 主页面接入 raw socket（2026-12-05）
 
