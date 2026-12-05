@@ -489,3 +489,115 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
   `e2b1d2ba…f1b07d0d`，15 文件/110 hunks，`patch -p3` 应用到
   `/tmp/x64lang-pad` 逐字节复现最终树）+ `tools/x64lang/soft-mmu-perf-notes.md`
   （详细设计/基准/遗留）。应用与重建说明见 `tools/x64lang/README.md`。
+
+## 2026-12-05 页面功能补齐（进行中）
+
+用户在真机验收后追加的缺口与当前处理：
+
+### 1. top 长时间运行 OOM（已定位，修复中）
+
+- 现象：交互 `top` 约 19 次刷新（~20 s）后 `top: out of memory`。
+- 根因（`/tmp/top-oom-debug/summary.txt`）：guest runtime 的匿名 mmap VA
+  窗口固定 16 MiB，`sys_mmap` 只 bump、`sys_munmap` 只接受整段映射、无
+  `mremap(25)`、freed VA 不回收；top 每刷新 mmap +217 页/+7 次调用
+  （≈868 KB）且 0 munmap，18 屏后窗口用到 16,760,832 B（99.9%）。native
+  对照 `top -b -n 10` 是 85 mmap / 86 munmap / 41 mremap；`sort`/`grep`
+  也 OOM。非 MMU 构建同样复现（VA 记账问题，不是软 MMU 帧泄漏）。
+- 修复方向（sub-34）：实现 `mremap`（MAYMOVE grow/shrink + 拷贝 + 回收）、
+  区间 `munmap`（trim/split）、freed-VA first-fit 复用，重建 guest 后跑
+  `top -b -n 100`、交互 top 150 次刷新、`sort`/`grep` 与页面回归。
+
+### 2. 网络（已定位，修复中）
+
+- relay 正常：页面内 WS 升级成功，guest `nc 1.1.1.1 80` 返回真实
+  `HTTP/1.1 301`。
+- DNS 断：net worker 的 browser `fetch()` DoH（cloudflare/1.1.1.1）在嵌套
+  worker 内 6–8 s abort；镜像无 `/etc/resolv.conf`。
+- 另缺：`nslookup: bind: ENOSYS`、`wget` HTTPS helper 的 `socketpair`、
+  shell 重定向需要的 `fcntl(F_DUPFD)`。
+- 修复方向：`/etc/resolv.conf`（nameserver 127.0.0.1）+ net worker 增加
+  **DNS-over-TCP via relay**（2 字节长度前缀，失败回退 DoH）（sub-33）；
+  adapter 补 `bind`/`getsockname`/`fcntl(F_DUPFD)`；HTTPS wget 的
+  socketpair/辅助进程先记录为限制（uya-agent 自身 TLS 不依赖它）。
+
+### 3. shell 功能（进行中）
+
+- tab 补全 / 上箭头历史：当前 BusyBox 配置
+  `FEATURE_EDITING`/`FEATURE_TAB_COMPLETION`/`ASH_BASH_COMPAT` 全关；
+  sub-29 打开 `FEATURE_EDITING`、`FEATURE_EDITING_HISTORY=64`、
+  `FEATURE_TAB_COMPLETION`、`ASH_BASH_COMPAT` 重建，验收
+  `ech<Tab>`→`echo`、`echo one`+上箭头+Enter 重跑、路径补全。
+- `curl`：x64 镜像没有 `/usr/bin/curl`；sub-28 用 VFS 合成文件加入
+  legacy `web/alpine/image/usr/bin/curl`（wget 兼容 POSIX-sh 子集），并在
+  `/etc/profile` 提供 `curl()` 函数（x4d 不支持 shebang 脚本 execve），
+  adapter envp 加 `ENV=/etc/profile`。
+
+### 4. uya-agent 参数/env（进行中）
+
+- 当前 agent 是编译期 argv（`X64_LINUX_ABI_ARGV`）+ `envc=0`，所以
+  `uya-agent --base-url …` / `UYA_AGENT_BASE_URL=…` 无效。
+- sub-30：BusyBox builtin 把 `argv`/`environ` 通过 module-run syscall 传出，
+  adapter 拷贝字符串并作为 agent 实例的 argv/env；x64lang 增加
+  `X64_HOST_ARGV` 变体（4 个 `env.__x64_host_arg*` import），重建 agent。
+
+### 5. TTY 行列（进行中）
+
+- 页面硬编码 `100x30`，大屏只用一小块；guest 的 `TIOCGWINSZ` 也来自 SAB
+  的 COLS/ROWS。
+- sub-31：按 `#term` 容器 + xterm cell size 自动 fit（clamp 20–300 /
+  5–120），字体加载/窗口 resize 时重算，fit 在 Worker 启动前完成，保留
+  `__C6OS.resize` 手动覆盖；Chromium 1600×900 断言 cols≥120/rows≥30，
+  640×480 回退，回归现有测试。
+
+### 6. Docker 镜像 → 压缩固件 + 页面手动上传
+
+- sub-32 已完成：`tools/x64-docker-image.mjs`（任意 x64 Docker ref/URL →
+  docker pull/export → `manifest+blob` → 单文件 `.c6img.gz`）；
+  `web/x64-alpine/web/image-firmware.mjs` 共享解析；29 项测试通过；
+  `alpine:3.22` 产物 3,759,689 B sha `99408b2a…`，真实 `ImageFs` 527 nodes；
+  离线 `docker import → --no-pull` 通过。当前 rootless dockerd 的
+  slirp 代理使 `127.0.0.1:2334` 不可达（`10.0.2.2:2334` 可用），在线 pull
+  需修正 daemon `HTTPS_PROXY`；工具侧无需改动。
+- 待做：页面 HUD 增加文件选择，上传后解析固件并用它启动 guest（Worker
+  image override），加 Chromium/Node 上传测试。
+
+### 2026-12-05 进展快照（供合并/验收）
+
+已完成并有独立证据：
+
+- **TTY 自适应**（sub-31）：`check-tty-fit.mjs` PASS；1600×900 → 187×53，
+  SAB/guest 一致；manual 80×24；640×480 → 73×27；clamp 20×5；
+  回归 `check-top-ifconfig`/`smoke-shell-agent`/`mmu-capability`/Chromium
+  全 PASS。`web/image-extra.mjs` 已加入 dist 构建。
+- **BusyBox tab/历史**（sub-29）：`/tmp/busybox-feat/busybox-feat.wasm`
+  sha256 `caa08c3c36b35597a1a67c8eca6edb24b5f939c71f0cc5058bfbd6b280d9c94b`
+  （+4.36%）；`tabtest-final.log`：TAB/history/line-edit PASS；x4d、
+  proc-tables、top/ifconfig、shell-agent TUI、pipe2、48-applet 回归全 PASS。
+  fancy prompt 按设计关闭。
+- **DNS-over-TCP**（sub-33）：`check-dns-tcp-node.mjs` **114 assertions
+  PASS**，加载源 + x64/alpine 两个 bundle；覆盖 TCP 优先、DoH 回退、
+  SERVFAIL、禁用、超时、ID 不匹配、无 relay、host:port、非 A/AAAA。
+- **resolv.conf/curl/profile**（sub-28）：`check-shell-netfs-node.mjs` PASS；
+  `/etc/resolv.conf`=nameserver 127.0.0.1、`/usr/bin/curl` 可执行、
+  `/etc/profile.d/c6os-curl.sh` 提供 `curl()`；同时实现 shebang 脚本 exec
+  与 `fcntl(F_DUPFD)`。stock `/etc/profile` 的 `$(hostname)`/`$(id -u)`
+  会卡住 guest（既有），故 ENV 指向 profile.d。
+- **Docker 固件**（sub-32）：`tools/x64-docker-image.mjs` +
+  `web/x64-alpine/web/image-firmware.mjs`；29 tests；`alpine:3.22` →
+  3,759,689 B `.c6img.gz` sha `99408b2a…`，真实 ImageFs 527 nodes；
+  离线 docker import → `--no-pull` PASS。当前 rootless dockerd slirp 代理
+  使 `127.0.0.1:2334` 不可达（`10.0.2.2:2334` 可用），在线 pull 需修
+  daemon `HTTPS_PROXY`。
+
+进行中/待办：
+
+- **top OOM 修复**（sub-34）：当前 `/tmp/oom-fix/busybox-oomfix.wasm`
+  （sha `6cb1dfae…`）仍未修好——`top -b -n 100` 仍 18 屏 OOM；
+  `unmaps 1980` 说明区间 munmap 生效，但 freed-VA 未被 first-fit 复用
+  （`maps` 仍 4092、窗口仍耗尽）；需 VA 回收后再复验。
+- **uya-agent argv/env**（sub-30）：host-argv runtime 变体 + BusyBox
+  builtin 传 argv/environ + adapter 转发；agent host-argv 链接进行中。
+- **页面固件上传**（sub-35）：HUD 文件选择 + image-firmware 解析 + Worker
+  image override + Node/Chromium 测试。
+- **bind/getsockname**（nslookup）仍未实现；HTTPS wget 的 socketpair/
+  辅助进程需如实记录为限制。

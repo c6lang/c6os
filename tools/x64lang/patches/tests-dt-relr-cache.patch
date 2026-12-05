@@ -1,0 +1,669 @@
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' '--exclude=tests-dt-relr-cache.patch' callseed-check/docs/m2-design.md x64lang-tests/docs/m2-design.md
+--- callseed-check/docs/m2-design.md	2026-12-03 01:21:16.765843415 +0800
++++ x64lang-tests/docs/m2-design.md	2026-12-05 10:02:13.561318379 +0800
+@@ -59,8 +59,8 @@
+ 
+ - 运行时提升任意新 `.so`；卸载后重新加载；JIT；解释执行回退；增量重提升。
+ - TLS（`%fs`、`R_X86_64_TLSGD/TLSIE/TPOFF*`、`TLSDESC`）、线程、信号、`fork`。
+-- IFUNC（`STT_GNU_IFUNC`、`R_X86_64_IRELATIVE`）、版本化符号选择、`DT_RELR`、
+-  `DT_REL`、`DT_TEXTREL`、`DT_FILTER`/`DT_AUXILIARY`、`DT_SYMBOLIC`。
++- IFUNC（`STT_GNU_IFUNC`、`R_X86_64_IRELATIVE`）、版本化符号选择、`DT_REL`、
++  `DT_TEXTREL`、`DT_FILTER`/`DT_AUXILIARY`、`DT_SYMBOLIC`。
+ - `PT_GNU_RELRO` 的页保护（GOT 仍是普通可写客户机内存）、`mprotect`。
+ - 真实 libc：M2 的“程序”是自包含二进制 + 本文夹具；`libc.so.6` 出现在
+   `DT_NEEDED` 时会在符号解析处报缺失符号，不假装能跑。
+@@ -137,7 +137,7 @@
+     u64 relacount, relcount;
+     u64 hash, gnu_hash;             /* 只记录，M2 不用（§4.5） */
+     bool has_rel;                   /* DT_REL：拒绝 */
+-    bool has_relr;                  /* DT_RELR：拒绝并给重建建议 */
++    bool has_relr;                  /* DT_RELR：解码成 RELATIVE 行（§1.5） */
+     bool has_textrel;               /* DT_TEXTREL / DF_TEXTREL：拒绝 */
+     bool has_symbolic;              /* DT_SYMBOLIC / DF_SYMBOLIC：拒绝 */
+ };
+@@ -218,7 +218,7 @@
+ | `DT_FINI_ARRAY`/`DT_FINI_ARRAYSZ` | 26/28 | §7 |
+ | `DT_FLAGS` | 30 | 只看 `DF_TEXTREL`/`DF_SYMBOLIC` |
+ | `DT_PREINIT_ARRAY`/`SZ` | 32/33 | 拒绝（只对主程序合法，M2 不需要） |
+-| `DT_RELRSZ`/`DT_RELR` | 35/36 | 拒绝并给重建命令（§1.5） |
++| `DT_RELRSZ`/`DT_RELR`/`DT_RELRENT` | 35/36/37 | 解码成 `R_X86_64_RELATIVE` 行（§1.5） |
+ | `DT_GNU_HASH` | `0x6ffffef5` | 记录，不用（§4.5） |
+ | `DT_SYMTAB_SHNDX` | 34 | 拒绝（需要辅助节表） |
+ | `DT_FLAGS_1` | `0x6ffffffb` | 记录；`DF_1_NOW` 接受，其余忽略 |
+@@ -227,10 +227,15 @@
+ 
+ ### 1.5 明确不支持，以及要给的错误文本
+ 
+-- **`DT_RELR`**（新版 binutils 默认 `-z pack-relative-relocs`）：
+-  `libadd.so: DT_RELR is not supported; relink with -Wl,-z,nopack-relative-relocs`。
+-  夹具构建命令因此固定带 `-Wl,-z,nopack-relative-relocs`，测试工具链不支持该
+-  选项时跳过对应负向腿（§11.4）。
++- **`DT_RELR`**（新版 binutils 默认 `-z pack-relative-relocs`）：**支持**。地址字
++  （bit 0 清）给一个槽并把游标移到它之后，bitmap 字（bit 0 置）给
++  `where + 8*(bit-1)` 的每个置位槽并把游标移过 63 槽块；每个槽在文件映像里已经
++  存着 `base + addend`，所以直接成为一条 `R_X86_64_RELATIVE` 行，追加在
++  `.rela.dyn`/`.rela.plt` 之后，并计入 `--stats relocs=`。只有**畸形的表**是
++  硬错误：`DT_RELRENT` 不是 8、`DT_RELRSZ` 不是 8 的倍数、`DT_RELR` 与
++  `DT_RELRSZ` 只出现一个、表不被 `PT_LOAD` 覆盖、bitmap 先于任何地址字
++  （`DT_RELR starts with a bitmap word`）、槽落在装载映像之外
++  （`DT_RELR slot is outside the loadable image`）。
+ - **`DT_REL`**：x86-64 Linux 用 RELA；REL 直接拒绝。
+ - **`DT_TEXTREL`/`DF_TEXTREL`**：M2 不写可执行页（§9），文本重定位没有落点。
+ - **`DT_SYMBOLIC`/`DF_SYMBOLIC`**：会改变符号查找序，M2 不实现“自优先”作用域，
+@@ -780,8 +785,10 @@
+   这条腿同时钉住“不会因为没 `dlopen` 就把错误推迟到运行期”这个契约。
+ - `libtls.c` → `__thread` 变量（若工具链不生成 TLS 重定位则跳过该腿），
+   用来触发“不支持的重定位类型”错误。
+-- `libpacked.c` → 不带 `-z nopack-relative-relocs` 生成 `DT_RELR`（工具链不支持
+-  该特性时跳过），触发 `DT_RELR` 错误。
++- `libpacked.c` → 不带 `-z nopack-relative-relocs` 构建；工具链默认打包时直接
++  得到 `DT_RELR`，否则测试用 `-Wl,-z,pack-relative-relocs` 显式重建一份
++  `libpacked-relr.so`（工具链不支持该特性时跳过）。`main_packed.c` 的
++  `DT_NEEDED` 指向它，正例断言解码后的 `relocs=`，畸形副本断言 §1.5 的错误。
+ 
+ ## 6. GOT/PLT 与间接控制流
+ 
+@@ -1493,7 +1500,7 @@
+ | L11 | 提升 `main_add` 但不给 `--lib` | 非 0 退出；stderr 含 `DT_NEEDED 'libadd.so'`；不留 `.ll` |
+ | L12 | `main_add --lib libundef.so` | stderr 含模块名、符号名、`GLOB_DAT`、偏移 |
+ | L12b | `libtls.so`（若生成 TLS 重定位） | stderr 含 `TLS is not supported in M2`；否则 `skip:` |
+-| L12c | `libpacked.so`（若生成 `DT_RELR`） | stderr 含 `DT_RELR` 与重建建议；否则 `skip:` |
++| L12c | `libpacked-relr.so` + `main_packed`（若生成 `DT_RELR`） | 提升被接受并写出 IR；`relocs=` 等于 readelf 的 RELA 行数加 `.relr.dyn` 槽数；畸形副本（bitmap 先于地址字、槽越出映像）被拒绝；否则 `skip:` |
+ | L12d | 两个 `--lib` 声明同一 SONAME（`cp` 一份） | stderr 含 `two inputs claim SONAME` |
+ 
+ `skip:` 只在工具链确实无法生成该特性时打印，且不影响 `PASS`——这与
+@@ -1550,8 +1557,9 @@
+ 
+ ### 12.3 ELF 生态现实
+ 
+-- **现代工具链默认 `DT_RELR`**：夹具固定 `-z nopack-relative-relocs`，错误消息
+-  给出重建命令；M2 不实现打包相对重定位。
++- **现代工具链默认 `DT_RELR`**：M2 解码 packed bitmap（§1.5），把每个槽当作
++  `R_X86_64_RELATIVE`；夹具仍固定 `-z nopack-relative-relocs` 以保持 M2 其他腿的
++  `.rela.dyn` 形状可预期，L12c 单独构建打包版本。
+ - **`-fno-plt` 的 GOTPCREL 家族**：M2 只做“编码值一致性校验”，不重写；如果某个
+   链接器把它留成需要改写的动态重定位，报 `unsupported relocation` 而不是猜。
+ - **PLT stub 地址作为数据**（`lea foo@plt`）：M2 不支持（§6.2），GLOB_DAT 槽里
+@@ -1608,7 +1616,7 @@
+ | 18 | `DYNSYM` | `.dynsym` 形状错 | `dynsym size is not a multiple of 24` |
+ | 19 | `RELOC` | 重定位表越界/不整除 | `relocation entry past end of file` |
+ | 20 | `RELOC_TYPE` | 类型不支持 | `unsupported relocation R_X86_64_TLSDESC at 0x…` |
+-| 21 | `RELR` | 存在 `DT_RELR` | `DT_RELR is not supported; rebuild with -z nopack-relative-relocs` |
++| 21 | `RELR` | `DT_RELR` 表畸形 | `DT_RELR starts with a bitmap word` / `DT_RELR slot is outside the loadable image at 0x…` |
+ | 22 | `NEEDED` | `DT_NEEDED` 过多/命名坏 | `more DT_NEEDED entries than NEEDED_MAX` |
+ 
+ `x64.machine`（从 `BAD_SYM = 12` 之后追加）：
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' '--exclude=tests-dt-relr-cache.patch' callseed-check/docs/m3-design.md x64lang-tests/docs/m3-design.md
+--- callseed-check/docs/m3-design.md	2026-12-03 03:02:47.223690774 +0800
++++ x64lang-tests/docs/m3-design.md	2026-12-05 10:07:06.071700289 +0800
+@@ -73,9 +73,10 @@
+ - TLS（`%fs`、`R_X86_64_TLS*`、`TLSDESC`）、线程、信号、`fork`/`exec`、
+   `clone`、`/proc`、`io_uring`、socket、文件打开/`stat`。
+ - 真实 libc userland；M3 的“程序”仍是自包含二进制 + `--lib` 闭集。
+-- `STT_GNU_IFUNC` 符号查找、版本化符号选择、`DT_RELR`、`DT_REL`、
+-  `DT_TEXTREL`、`DT_SYMBOLIC`；这些仍是硬错误。（`R_X86_64_IRELATIVE`
+-  槽已支持：入口前运行客户机 resolver 填槽，见 `docs/semantics.md` §12.7。）
++- `STT_GNU_IFUNC` 符号查找、版本化符号选择、`DT_REL`、`DT_TEXTREL`、
++  `DT_SYMBOLIC`；这些仍是硬错误。（`DT_RELR` 的 packed bitmap 自 M2 起解码成
++  `R_X86_64_RELATIVE` 行，畸形的表仍是硬错误；`R_X86_64_IRELATIVE` 槽也已支持，
++  入口前运行客户机 resolver 填槽，见 `docs/semantics.md` §12.7。）
+ - 完整内核保真：`mmap` 仅匿名私有，`munmap` 仅整段，地址不复用；
+   `brk` 只在 4 MiB 堆内；没有 `MAP_FIXED`/文件映射。
+ - 授权绕过、DRM/许可证检查规避、反调试规避、解密；`--notice` 明确
+@@ -1463,7 +1464,7 @@
+ abi=3
+ main=<kind>:<hex>
+ lib=<kind>:<hex>        # 每个模块一行，按模块 id 升序
+-opt=lift_all=<0|1>
++opt=lift_all=<0|1> soft_mmu=<0|1>
+ ```
+ 
+ - `<kind>` 是 `build-id` 或 `sha256`；`<hex>` 是小写十六进制。
+@@ -1471,6 +1472,7 @@
+   `(主程序, --lib, 文件内容)` 永远同一键。
+ - `--lib-path` 不单独进键：它只影响解析到哪个文件，而解析结果
+   已经以每个模块的 build-id 进键。
++- 所有改变 IR 的开关都在 `opt=` 行：`--lift-all` 与 `--soft-mmu`。
+ - 输出路径、`--dump-ir`、`--dump-symbols`、`--stats` 不进键
+   （它们不改变 IR）。
+ - 键 = `sha256(规范字符串)` 的 64 位小写 hex。
+@@ -1492,6 +1494,7 @@
+ ir_sha256 <64 hex>
+ ir_size <decimal>
+ lift_all <0|1>
++soft_mmu <0|1>
+ input 0 build-id <hex>
+ input 1 build-id <hex>
+ stats functions=<n> instructions=<n> syscalls=<n> traps=<n>
+@@ -1545,7 +1548,7 @@
+ - 工具版本变 → 键变（所有条目自然失效）。
+ - ABI 变 → 键变。
+ - 任一输入 DSO 变 → 该模块 build-id 变 → 键变。
+-- `--lift-all` 翻转 → 键变。
++- `--lift-all` 或 `--soft-mmu` 翻转 → 键变。
+ - 缓存条目 SHA 不匹配 → `corrupt` + 重建。
+ - 不做 TTL、不做 LRU 清理（M3）；缓存目录由用户管理。
+ - 缓存目录权限 0700；不跟随 `<key>` 里的符号链接（打开时用
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' '--exclude=tests-dt-relr-cache.patch' callseed-check/docs/product.md x64lang-tests/docs/product.md
+--- callseed-check/docs/product.md	2026-12-02 04:15:27.820490751 +0800
++++ x64lang-tests/docs/product.md	2026-12-05 10:02:22.278336392 +0800
+@@ -144,7 +144,8 @@
+   `COPY` 等；闭集 `dlopen`/`dlsym`/`dlclose`/`dlerror`；init/fini 顺序；
+   `@x64_store_addr` 的 SMC 诊断（trap，不重提升）。
+ - 明确未实现：TLS/线程/信号、任意 `.so` 热加载/卸载、惰性绑定、PLT 提升、
+-  JIT/解释器回退、`STT_GNU_IFUNC` 符号查找、`DT_RELR`（argv/env 由 M3 的初始栈补上，见下）。
++  JIT/解释器回退、`STT_GNU_IFUNC` 符号查找（`DT_RELR` 的 packed bitmap 会解码成
++  `R_X86_64_RELATIVE`；argv/env 由 M3 的初始栈补上，见下）。
+ - 验收：`./tests/run.sh` 末行 `PASS: x64lang M2`（172 ok / 0 FAIL / 1 skip），
+   `tests/m2_runtime.sh` 29 ok，C6 单元测试全绿；三路差分（native/提升
+   native/wasm32）42；`smc_trap`/`badcall` 只对诊断与退出码断言。
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' '--exclude=tests-dt-relr-cache.patch' callseed-check/docs/roadmap.md x64lang-tests/docs/roadmap.md
+--- callseed-check/docs/roadmap.md	2026-12-02 18:08:25.143401183 +0800
++++ x64lang-tests/docs/roadmap.md	2026-12-05 10:02:22.277336390 +0800
+@@ -110,8 +110,9 @@
+ - 自修改代码（SMC）：写已提升的可执行字节 → `x64lang: self-modifying code at
+   0x...: write to 0x... width N`，退出 132；**不做运行时重提升**。数据驱动派发
+   （改写函数指针/GOT）仍然生效；
+-- 不支持：TLS、IFUNC、`DT_RELR`（带重建建议的类型化错误）、`DT_REL`、
+-  `TEXTREL`、线程、信号、`fork`/`exec`、guest argv/env。
++- 不支持：TLS、IFUNC、`DT_REL`、`TEXTREL`、线程、信号、`fork`/`exec`、guest
++  argv/env。`DT_RELR` 的 packed bitmap 解码成 `R_X86_64_RELATIVE` 行，只有畸形
++  的表是类型化错误。
+ 
+ 验收（`./tests/run.sh` 末行 `PASS: x64lang M2`，172 个 ok / 0 个 FAIL /
+ 1 个 skip）：
+@@ -124,8 +125,8 @@
+   补丁）；
+ - `main_add` 缺 `--lib` → `DT_NEEDED 'libadd.so'` 硬错误且不留 `.ll`；
+   `libundef.so` → 含模块名、符号名、`GLOB_DAT`、偏移；重复 SONAME 硬错误；
+-  TLS 重定位 → `TLS is not supported in M2`；`DT_RELR` → 类型化错误 + 重建
+-  建议；
++  TLS 重定位 → `TLS is not supported in M2`；`DT_RELR` → 提升被接受，`relocs=`
++  等于 readelf 的 RELA 行数加 `.relr.dyn` 槽数，畸形表才是类型化错误；
+ - 同一输入两次 `.wasm` 构建字节相同；
+ - C6 模块测试 620 test(s)（9 个模块，逐模块 `c6c -test`），0 失败。
+ 
+@@ -184,8 +185,8 @@
+ - 仍不在门禁内（详见 `TODO.md` 的“剩余 / 限制”）：浏览器 Cache API、
+   Node-worker 冷启动预算断言、S-1 文件规模拆分、大端后端与未对齐访存验证。
+ - 已知限制与 M2 相同并加上 M3 的取舍：没有解释器/JIT/运行时重提升，SMC 是
+-  trap（132）；`dlopen` 闭集；没有 TLS/`STT_GNU_IFUNC` 符号查找/`DT_RELR`/线程/信号/`fork`/
+-  `exec`/guest 信号；`call`/`ret` 平坦；`timeoutMs`/AbortSignal 在主线程是
++  trap（132）；`dlopen` 闭集；没有 TLS/`STT_GNU_IFUNC` 符号查找/线程/信号/
++  `fork`/`exec`/guest 信号；`call`/`ret` 平坦；`timeoutMs`/AbortSignal 在主线程是
+   协作式的，只在 host import 边界检查；没有真实 libc userland。
+ 
+ ## M4 — ARM64 / RISC-V（已完成）
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' '--exclude=tests-dt-relr-cache.patch' callseed-check/docs/semantics.md x64lang-tests/docs/semantics.md
+--- callseed-check/docs/semantics.md	2026-12-03 23:10:49.967736405 +0800
++++ x64lang-tests/docs/semantics.md	2026-12-05 10:01:19.461195266 +0800
+@@ -89,8 +89,8 @@
+ **硬错误**：`ET_REL`（`.o`）、大端、非 ELF、截断、符号表缺失、入口或可达
+ `call` 目标没有长度（零长度 `.init`/`.fini` 例外见上节）、可达函数互相重叠、
+ 指令越过函数末尾、入口不是有长度函数的起点等。M2 另加：`DT_NEEDED`
+-找不到、重复 `DT_SONAME`、重定位指向未定义强符号、不支持的 TLS/`DT_RELR`
+-重定位、代码重定位未被提升器消费、`jmp`/`call` 落到不是指令边界的函数中段或
++找不到、重复 `DT_SONAME`、重定位指向未定义强符号、不支持的 TLS 重定位、畸形的 `DT_RELR` 表、代码重定位
++未被提升器消费、`jmp`/`call` 落到不是指令边界的函数中段或
+ 定界有歧义的中段（§12.7）。
+ 
+ ## 2. 指令子集与逐条语义
+@@ -1607,7 +1607,7 @@
+ ```text
+ x64lang: libtls.so: unsupported relocation R_X86_64_TPOFF64 at 0x0000000000001007
+          (TLS is not supported in M2)
+-x64lang: libpacked.so: DT_RELR is not supported; rebuild with -z nopack-relative-relocs
++x64lang: libpacked.so: DT_RELR starts with a bitmap word
+ ```
+ 
+ `R_X86_64_IRELATIVE` 不再拒绝。静态映像没有 `PT_DYNAMIC` 时，提升器按节头读
+@@ -1638,8 +1638,11 @@
+   `@__x64_call`”（§12.3）；tail 形式再补 `ret void`。提升器在任何情况下都不把
+   resolver 地址或 `.plt` 桩地址当作实现。
+ 
+-`DT_RELR`/`DT_REL`/`TEXTREL`/`DT_SYMBOLIC`/版本化符号都不支持；`DT_RELR`
+-的错误带重建建议。符号解析失败（`DT_NEEDED` 找不到、重复 SONAME、
++`DT_RELR` 支持：packed bitmap 解码成 `R_X86_64_RELATIVE` 行，追加在
++`.rela.dyn`/`.rela.plt` 之后，计数进 `--stats relocs=`；只有畸形的表是硬错误
++（bitmap 先于地址字、槽落在 `PT_LOAD` 之外、`DT_RELRSZ` 不是 8 的倍数、
++`DT_RELRENT` 不是 8）。`DT_REL`/`TEXTREL`/`DT_SYMBOLIC`/版本化符号都不支持。
++符号解析失败（`DT_NEEDED` 找不到、重复 SONAME、
+ 未定义强符号）在提升期报错，消息带模块名、重定位类型、
+ 偏移与符号名，例如：
+ 
+@@ -1659,7 +1662,7 @@
+ - 运行时提升/重提升、JIT、checkpoint/resume、解释器回退；任意新 `.so` 的
+   `dlopen`；卸载后重新加载；
+ - TLS、线程、信号、`fork`/`exec`、guest argv/env；
+-- `STT_GNU_IFUNC` 符号查找、版本化符号、`DT_RELR`、`DT_REL`、`TEXTREL`、
++- `STT_GNU_IFUNC` 符号查找、版本化符号、`DT_REL`、`TEXTREL`、
+   `DT_SYMBOLIC`、`DT_PREINIT_ARRAY`、`DT_FILTER`/`DT_AUXILIARY`；
+ - 惰性绑定、非 IFUNC 的 `foo@plt` 作为函数指针（IFUNC 桩地址见 §12.3）、
+   `jmp` 进入另一个函数中间；
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' '--exclude=tests-dt-relr-cache.patch' callseed-check/docs/wasm.md x64lang-tests/docs/wasm.md
+--- callseed-check/docs/wasm.md	2026-12-04 23:44:40.981577388 +0800
++++ x64lang-tests/docs/wasm.md	2026-12-05 10:01:36.600236443 +0800
+@@ -708,8 +708,8 @@
+   仍然生效。上面第三条实际是一行，这里折行只为排版。
+ - 三条诊断都只写 fd 2；fd 2 也写不出去时仍然以对应状态退出。M3 **不**在
+   stderr 追加字节/符号行：结构化字段只走 `x64_last_trap` 记录与 JS 对象，
+-  否则 M1/M2 的逐字节 `cmp` 腿会红。提升期错误（badop、TLS/`DT_RELR`、
+-  未定义符号等）由 CLI 打印 `x64lang: ...` 并退出 1，不写 `.ll`。
++  否则 M1/M2 的逐字节 `cmp` 腿会红。提升期错误（badop、TLS、畸形的
++  `DT_RELR` 表、未定义符号等）由 CLI 打印 `x64lang: ...` 并退出 1，不写 `.ll`。
+ 
+ ### 6.2 JS 错误面板
+ 
+@@ -870,8 +870,8 @@
+   `aluops`/`multi` 的 stdout 与退出码（0/55/45/26）、`badaddr` 的 134 与
+   `x64lang: bad guest address 0x0000000000001000 width 8`、`reachable` 的不可达
+   SSE 不进 IR。M2 腿覆盖 `main_add`、`indirect`、`smc_ok`、`dlopen`、`badcall`、
+-  `smc_trap`，以及缺 `DT_NEEDED`、未定义 `GLOB_DAT`、TLS/`DT_RELR`、重复
+-  SONAME 负向腿。M3 的 L20–L36 已由 M3-A 接入，末行是 `PASS: x64lang M3`。
++  `smc_trap`，缺 `DT_NEEDED`、未定义 `GLOB_DAT`、TLS、重复 SONAME 的负向腿，
++  以及 `DT_RELR` 解码与畸形表的负向腿。M3 的 L20–L36 已由 M3-A 接入，末行是 `PASS: x64lang M3`。
+ - `tests/insns.sh`：`insns.c` 的 59 条记录在 native 与提升后逐字节比较
+   stdout/退出码；`divzero`/`divzero32`/`idivovf`/`idivovf32` 对齐 #DE 路径，
+   `ud2`/`int3` 对齐未定义指令路径（native 退出状态 136/132/133，提升后 132）。
+@@ -908,7 +908,8 @@
+   没有 `execve`/`getauxval`/`/proc/self/cmdline`。
+ - 只有 fd 0/1/2；没有 open/stat/socket 等文件与网络系统调用，未实现编号返回
+   `-ENOSYS`。
+-- 没有线程、信号、`fork`/`exec`，也没有 TLS/`DT_RELR`（两者是提升期硬错误）；
++- 没有线程、信号、`fork`/`exec`，也没有 TLS（提升期硬错误）；`DT_RELR` 的
++  packed bitmap 会解码成 `R_X86_64_RELATIVE` 行，畸形的表才是硬错误；
+   `R_X86_64_IRELATIVE` 槽在入口前由客户机 resolver 填好，不依赖宿主。Node 的 SIGINT/SIGTERM 不会变成 guest 退出码。
+ - **自修改代码只诊断，不重提升**：客户机 store 走 `@x64_store_addr`，写
+   已提升的可执行字节时调 `@__x64_smc` 并退出 132；没有 JIT、checkpoint/resume
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' '--exclude=tests-dt-relr-cache.patch' callseed-check/README.md x64lang-tests/README.md
+--- callseed-check/README.md	2026-12-03 22:28:00.825782902 +0800
++++ x64lang-tests/README.md	2026-12-05 10:02:35.785363350 +0800
+@@ -393,10 +393,11 @@
+ - `--cache-dir <dir>` enables the lift cache: `<dir>/lift/<key>.ll` plus a
+   line-oriented `.manifest`. The key is SHA-256 of `x64lang-cache-v1`,
+   `tool=0.4.0-m3`, `abi=3`, each module's `build-id:<hex>` (or
+-  `sha256:<hex>` when the ELF has no build-id), and `lift_all=<0|1>`. A hit
+-  prints `cache=hit` (plus `build_id=` on `--stats`) and reuses the IR; a
+-  missing entry is `cache=miss`; a damaged entry is deleted, re-lifted and
+-  reported as `cache=corrupt`.
++  `sha256:<hex>` when the ELF has no build-id), plus the `opt=` line with
++  `lift_all=<0|1> soft_mmu=<0|1>`. A hit prints `cache=hit` (plus
++  `build_id=` on `--stats`) and reuses the IR; a missing entry is
++  `cache=miss`; a damaged entry is deleted, re-lifted and reported as
++  `cache=corrupt`.
+ - `--no-cache` never reads, writes or deletes a lift-cache entry and adds no
+   `cache=` field to stats. The cache is off by default; there is no implicit
+   cache directory and no `X64LANG_CACHE_DIR` fallback in this tree.
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' '--exclude=tests-dt-relr-cache.patch' callseed-check/tests/fixtures/m2/libpacked.c x64lang-tests/tests/fixtures/m2/libpacked.c
+--- callseed-check/tests/fixtures/m2/libpacked.c	2026-12-01 20:45:59.756502185 +0800
++++ x64lang-tests/tests/fixtures/m2/libpacked.c	2026-12-05 10:01:58.820286797 +0800
+@@ -1,20 +1,27 @@
+ /* SPDX-License-Identifier: MIT */
+-/* tests/fixtures/m2/libpacked.c — the DT_RELR negative fixture.
++/* tests/fixtures/m2/libpacked.c — the DT_RELR fixture.
+  *
+  * Built without -Wl,-z,nopack-relative-relocs so a modern binutils, when the
+  * distribution enables packed relative relocations by default, turns the
+- * pointer below into DT_RELR instead of .rela.dyn RELATIVE. M2 must reject it
+- * (docs/m2-design.md 1.5 / 11.4 L12c) with a message that names DT_RELR and
+- * suggests relinking with -z nopack-relative-relocs.
++ * pointer below into a DT_RELR bitmap instead of .rela.dyn RELATIVE. M2
++ * decodes that table into the flat relocation array (src/x64/elf.c6
++ * relr_decode / relr_emit), so the lift accepts the module and counts the
++ * decoded slots in --stats relocs= (docs/m2-design.md 11.4 L12c):
++ *
++ *   relocs = .rela.dyn entries + .rela.plt entries + DT_RELR decoded slots
+  *
+  * Toolchain outcome (gcc 12.3, GNU ld 2.41): the exact command below still
+  * emits a plain .rela.dyn with RELACOUNT (4) and no DT_RELR, so unless the
+  * runner adds -Wl,-z,pack-relative-relocs the L12c leg is skip:, not FAIL.
+- * With that extra flag this ld does emit DT_RELR, so the negative leg can be
+- * made live on this toolchain rather than skipped.
++ * With that extra flag this ld emits 2 table words that decode to 4 slots;
++ * readelf -r prints them as "4 offsets" under .relr.dyn, and L12c compares
++ * that number with the tool's own relocs= counter.
+  *
+  * build (docs/m2-design.md 11.2):
+  *   gcc -shared -fPIC -O1 tests/fixtures/m2/libpacked.c -o libpacked.so
++ *   gcc -shared -fPIC -O1 -Wl,-z,pack-relative-relocs \
++ *       -Wl,-soname,libpacked-relr.so tests/fixtures/m2/libpacked.c \
++ *       -o libpacked-relr.so
+  */
+ static const char packed_text[] = "packed";
+ 
+@@ -24,4 +31,4 @@
+ long packed_first(void)
+ {
+     return (long)packed_ptr[0];
+-}
++}
+\ 文件末尾没有换行符
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' '--exclude=tests-dt-relr-cache.patch' callseed-check/tests/fixtures/m2/main_packed.c x64lang-tests/tests/fixtures/m2/main_packed.c
+--- callseed-check/tests/fixtures/m2/main_packed.c	1970-01-01 08:00:00.000000000 +0800
++++ x64lang-tests/tests/fixtures/m2/main_packed.c	2026-12-05 09:56:01.556960247 +0800
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: MIT */
++/* tests/fixtures/m2/main_packed.c — a PIE that needs libpacked.so.
++ *
++ * _start calls packed_first() through the PLT (the relocatable object carries
++ * R_X86_64_PLT32 against packed_first) and exits with packed_first() - 'p',
++ * so a native run of a working pair is exit 0. The DT_NEEDED on the packed
++ * DSO is what makes libpacked-relr.so a real input of the lift, not just an
++ * extra --lib module (M2 L12c).
++ *
++ * build (docs/m2-design.md 11.2):
++ *   gcc -pie -O1 -nostdlib -Wl,-e,_start -Wl,-z,nopack-relative-relocs \
++ *       -Wl,--unresolved-symbols=ignore-all -Wl,-rpath,'$ORIGIN' \
++ *       tests/fixtures/m2/main_packed.c <dir>/libpacked-relr.so -o main_packed
++ */
++#define SYS_exit 60
++
++long packed_first(void);
++
++static __attribute__((noreturn)) void exit_now(long code)
++{
++    __asm__ volatile ("syscall"
++                      :
++                      : "a"((long)SYS_exit), "D"(code)
++                      : "rcx", "r11", "memory");
++    __builtin_unreachable();
++}
++
++void _start(void)
++{
++    exit_now(packed_first() - 'p');
++}
+\ 文件末尾没有换行符
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' '--exclude=tests-dt-relr-cache.patch' callseed-check/tests/m3_cache.sh x64lang-tests/tests/m3_cache.sh
+--- callseed-check/tests/m3_cache.sh	2026-12-01 20:45:59.758502188 +0800
++++ x64lang-tests/tests/m3_cache.sh	2026-12-05 10:03:26.795455213 +0800
+@@ -10,8 +10,8 @@
+ #   hit       a second run reads the entry, prints cache=hit, does not lift and
+ #             writes byte-identical IR; --dump-ir streams the same bytes;
+ #   key       the key is sha256 of the canonical 7.4 text built from each
+-#             module's build-id (or its file sha256); a second main program and
+-#             a flipped --lift-all each address a distinct entry;
++#             module's build-id (or its file sha256); a second main program, a
++#             flipped --lift-all and --soft-mmu each address a distinct entry;
+ #   corrupt   truncated/modified IR, modified key/ir_sha256, a short or missing
+ #             manifest, a directory and a symlink are all cache=corrupt and are
+ #             re-lifted, never used as-is; the entry is rebuilt after repair;
+@@ -128,8 +128,10 @@
+     fi
+ }
+ 
+-# key_of <main> <lib-or-empty> <lift_all>: the expected sha256 of the
+-# canonical 7.4 text, computed independently of x64lang.
++# key_of <main> <lib-or-empty> <lift_all> <soft_mmu>: the expected sha256 of
++# the canonical 7.4 text, computed independently of x64lang. The opt line
++# carries every flag that changes the IR; src/main.c6 cache_prepare() writes
++# "opt=lift_all=<0|1> soft_mmu=<0|1>", so the test spells out both.
+ key_of() {
+     canon="x64lang-cache-v1
+ tool=0.4.0-m3
+@@ -140,7 +142,7 @@
+ lib=$(key_part "$2")"
+     fi
+     canon="$canon
+-opt=lift_all=$3"
++opt=lift_all=$3 soft_mmu=$4"
+     printf '%s\n' "$canon" | sha256sum | awk '{print $1}'
+ }
+ 
+@@ -222,7 +224,7 @@
+     bad "$CACHE/lift mode is $(stat -c %a "$CACHE/lift" 2>/dev/null), want 700"
+ fi
+ 
+-WANT_KEY=$(key_of "$MAIN" "$LIB" 0)
++WANT_KEY=$(key_of "$MAIN" "$LIB" 0 0)
+ if [ "$KEY" = "$WANT_KEY" ]; then
+     ok "the key matches sha256 of the canonical 7.4 text"
+ else
+@@ -250,10 +252,11 @@
+ WANT_IR_SIZE=$(wc -c <"$LL" | tr -d ' ')
+ check_manifest "ir_size $WANT_IR_SIZE"
+ check_manifest 'lift_all 0'
++check_manifest 'soft_mmu 0'
+ check_manifest "$(input_line 0 "$MAIN")"
+ check_manifest "$(input_line 1 "$LIB")"
+ if [ "$MANIFEST_OK" -eq 1 ]; then
+-    ok "the manifest header, key, tool/abi, ir_sha256/ir_size and lift_all match"
++    ok "the manifest header, key, tool/abi, ir_sha256/ir_size, lift_all and soft_mmu match"
+ fi
+ if [ "$(grep -c '^input ' "$MAN")" -eq 2 ]; then
+     ok "the manifest has one input line per module (main + lib)"
+@@ -357,7 +360,7 @@
+ fi
+ 
+ say "a second main program and --lift-all each change the key"
+-SUB_KEY=$(key_of "$MAIN_SUB" "$LIB" 0)
++SUB_KEY=$(key_of "$MAIN_SUB" "$LIB" 0 0)
+ rm -f "$WORK/out/sub.ll" "$WORK/out/sub.err"
+ if lift "$MAIN_SUB" --lib "$LIB" -o "$WORK/out/sub.ll" \
+         --cache-dir "$CACHE" --stats 2>"$WORK/out/sub.err" \
+@@ -371,7 +374,7 @@
+     bad "the second main program's cached run failed: $(cat "$WORK/out/sub.err")"
+ fi
+ 
+-ALL_KEY=$(key_of "$MAIN" "$LIB" 1)
++ALL_KEY=$(key_of "$MAIN" "$LIB" 1 0)
+ rm -f "$WORK/out/all.ll" "$WORK/out/all.err"
+ if lift "$MAIN" --lib "$LIB" --lift-all -o "$WORK/out/all.ll" \
+         --cache-dir "$CACHE" --stats 2>"$WORK/out/all.err" \
+@@ -398,6 +401,45 @@
+     bad "found $DISTINCT distinct keys, want 3"
+ fi
+ 
++# --soft-mmu changes the IR, so the canonical text's opt line must carry it:
++# a default lift and a --soft-mmu lift of the same inputs may never collide.
++say "--soft-mmu keys a fourth, distinct entry"
++CACHE_S=$WORK/cache-soft
++SOFT_KEY=$(key_of "$MAIN" "$LIB" 0 1)
++rm -rf "$CACHE_S" "$WORK/out/soft.ll" "$WORK/out/soft.err"
++if lift "$MAIN" --lib "$LIB" --soft-mmu -o "$WORK/out/soft.ll" \
++        --cache-dir "$CACHE_S" --stats 2>"$WORK/out/soft.err" \
++        && grep -q ' cache=miss' "$WORK/out/soft.err"; then
++    if [ -f "$CACHE_S/lift/$SOFT_KEY.ll" ]; then
++        ok "--soft-mmu stores its entry under $SOFT_KEY"
++    else
++        bad "--soft-mmu did not create $SOFT_KEY.ll"
++    fi
++    if cmp -s "$WORK/out/soft.ll" "$WORK/baseline.ll"; then
++        bad "--soft-mmu produced the default IR, so its separate key is pointless"
++    else
++        ok "--soft-mmu IR differs from the default lift"
++    fi
++else
++    bad "the --soft-mmu cached run failed: $(cat "$WORK/out/soft.err")"
++fi
++if [ "$SOFT_KEY" != "$WANT_KEY" ] && [ "$SOFT_KEY" != "$ALL_KEY" ]; then
++    ok "--soft-mmu's key differs from the default and from --lift-all"
++else
++    bad "--soft-mmu collides with another program shape"
++fi
++if lift "$MAIN" --lib "$LIB" --soft-mmu -o "$WORK/out/soft2.ll" \
++        --cache-dir "$CACHE_S" --stats 2>"$WORK/out/soft2.err" \
++        && grep -q ' cache=hit' "$WORK/out/soft2.err"; then
++    if cmp -s "$WORK/out/soft2.ll" "$WORK/out/soft.ll"; then
++        ok "--soft-mmu hits its own entry with byte-identical IR"
++    else
++        bad "--soft-mmu's hit returned different IR"
++    fi
++else
++    bad "--soft-mmu did not hit on the next run: $(cat "$WORK/out/soft2.err")"
++fi
++
+ # ---------------------------------------------------------------------------
+ # 4. corrupt entries: never used, always re-lifted, then rebuilt.
+ # ---------------------------------------------------------------------------
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' '--exclude=tests-dt-relr-cache.patch' callseed-check/tests/run.sh x64lang-tests/tests/run.sh
+--- callseed-check/tests/run.sh	2026-12-05 09:41:59.080858103 +0800
++++ x64lang-tests/tests/run.sh	2026-12-05 09:59:49.008941217 +0800
+@@ -3617,7 +3617,7 @@
+ #   L11  main_add without --lib: DT_NEEDED 'libadd.so' and no .ll
+ #   L12  main_add --lib libundef.so: module, symbol, GLOB_DAT and offset
+ #   L12b libtls.so: TLS is not supported in M2 (skip if no TLS relocation)
+-#   L12c libpacked.so: DT_RELR + relink advice (skip if no DT_RELR)
++#   L12c libpacked.so: DT_RELR decoded + reloc count (skip if no DT_RELR)
+ #   L12d two --lib inputs with one SONAME: two inputs claim SONAME
+ #   L13  two wasm builds of one M2 target: byte-identical sha256
+ #   L14  --version, --stats keys, --dump-symbols module prefixes
+@@ -4071,39 +4071,143 @@
+     skip "libtls.so: this toolchain emitted no TLS relocation"
+ fi
+ 
+-# --- M2 L12c: DT_RELR is rejected, if the toolchain can emit it -----------
+-say "M2 L12c: a packed-relative relocation is refused with relink advice"
++# --- M2 L12c: a DT_RELR table is decoded, if the toolchain can emit it ----
++say "M2 L12c: a packed-relative table is decoded into RELATIVE relocations"
++
++# readelf_words <file> <section>: readelf's "<n> entries" count for one
++# relocation section, 0 when the section is absent. Section-content
++# relocations (.rela.text, .rela.eh_frame) are not DT_RELA/DT_JMPREL inputs
++# and are deliberately not counted.
++readelf_words() {
++    LC_ALL=C readelf -rW "$1" 2>/dev/null | awk -v want="$2" '
++        $1 == "Relocation" && $2 == "section" {
++            n = 0
++            for (i = 1; i <= NF; i++)
++                if ($i ~ /^entr(y|ies):$/) n = $(i - 1)
++            if (index($3, want) > 0) total += n
++        }
++        END { printf "%d", total }'
++}
++
++# rela_words <file>: the relocations x64lang reads from a module's DT_RELA
++# (.rela.dyn) and DT_JMPREL (.rela.plt) tables.
++rela_words() {
++    printf '%d' $(( $(readelf_words "$1" .rela.dyn) \
++        + $(readelf_words "$1" .rela.plt) ))
++}
++
++# relr_words <file>: the slots a DT_RELR bitmap decodes to, which readelf
++# prints as "  <n> offsets" right below the .relr.dyn table. Prints nothing
++# when this binutils does not decode RELR at all.
++relr_words() {
++    LC_ALL=C readelf -rW "$1" 2>/dev/null | awk '
++        /\.relr\.dyn/ { inrelr = 1; next }
++        /^Relocation section/ { inrelr = 0; next }
++        inrelr && $2 == "offsets" { printf "%d", $1; exit }'
++}
++
++# relr_patch <src> <dst> <word>: copy a packed module and overwrite its first
++# DT_RELR table word with <word> (a shell arithmetic constant such as
++# 0xffffffffffffffff), little-endian. The .relr.dyn file offset comes from
++# readelf -SW, so the patch carries no hardcoded layout.
++relr_patch() {
++    lock cp "$1" "$2" || return 1
++    m2_off=$(LC_ALL=C readelf -SW "$2" 2>/dev/null | awk '
++        { for (i = 1; i <= NF; i++)
++              if ($i == ".relr.dyn") { printf "0x%s", $(i + 3); exit } }')
++    [ -n "$m2_off" ] || return 1
++    m2_bytes=""
++    m2_word=$3
++    m2_i=0
++    while [ "$m2_i" -lt 8 ]; do
++        m2_bytes="$m2_bytes\\$(printf '%03o' $((m2_word & 255)))"
++        m2_word=$((m2_word >> 8))
++        m2_i=$((m2_i + 1))
++    done
++    printf '%b' "$m2_bytes" \
++        | dd of="$2" bs=1 seek=$((m2_off)) conv=notrunc status=none
++}
++
+ m2_packed=""
+ if [ "$m2_have_libpacked" -eq 1 ] \
+         && readelf_has "$M2FIX/libpacked.so" -d 'RELR'; then
+     m2_packed="$M2FIX/libpacked.so"
+ else
+     # The §11.2 build deliberately omits -z pack-relative-relocs, and this
+-    # binutils keeps a plain .rela.dyn for it. Probe once with the explicit
+-    # flag so the negative leg is live where the toolchain supports DT_RELR;
+-    # a toolchain that cannot emit it still skips rather than fails.
++    # binutils keeps a plain .rela.dyn for it. Build the packing variant with
++    # the explicit flag so the leg is live wherever the toolchain supports
++    # DT_RELR; one that cannot emit it skips instead of failing. The SONAME is
++    # pinned so main_packed's DT_NEEDED names the module under test.
+     if m2_gcc_try "$M2OUT/libpacked-relr.so" libpacked.c \
+-            "-shared -fPIC -O1 -Wl,-z,pack-relative-relocs" "" \
++            "-shared -fPIC -O1 -Wl,-z,pack-relative-relocs -Wl,-soname,libpacked-relr.so" "" \
+             >"$M2OUT/libpacked-probe.log" 2>&1 \
+             && readelf_has "$M2OUT/libpacked-relr.so" -d 'RELR'; then
+         m2_packed="$M2OUT/libpacked-relr.so"
+-        ok "rebuilt libpacked.c with -z pack-relative-relocs: DT_RELR present"
++        ok "built libpacked.c with -z pack-relative-relocs: DT_RELR present"
+     fi
+ fi
++m2_packed_ok=0
+ if [ -n "$m2_packed" ]; then
+-    if m2_lift "$M2FIX/main_add" --lib "$m2_packed" \
+-            --lib "$M2FIX/libadd.so" -o "$M2OUT/libpacked.ll" \
+-            2>"$M2OUT/libpacked.err"; then
+-        bad "x64lang accepted $m2_packed's DT_RELR"
+-    elif grep -q 'DT_RELR' "$M2OUT/libpacked.err" \
+-            && grep -q 'nopack-relative-relocs' "$M2OUT/libpacked.err"; then
+-        ok "refused: $(cat "$M2OUT/libpacked.err")"
++    if m2_gcc_try "$M2OUT/main_packed" main_packed.c "$M2_MAIN_FLAGS" \
++            "$m2_packed" >"$M2OUT/main_packed-gcc.log" 2>&1; then
++        m2_packed_ok=1
++        ok "built main_packed: a PIE whose DT_NEEDED needs $(basename "$m2_packed")"
+     else
+-        bad "the DT_RELR error lacks the relink advice: $(cat "$M2OUT/libpacked.err")"
++        bad "cannot build main_packed against $m2_packed"
++        sed -n '1,5p' "$M2OUT/main_packed-gcc.log"
+     fi
+ else
+     skip "libpacked.so: this toolchain emitted no DT_RELR"
+ fi
++if [ "$m2_packed_ok" -eq 1 ]; then
++    if m2_lift "$M2OUT/main_packed" --lib "$m2_packed" \
++            -o "$M2OUT/libpacked.ll" --stats 2>"$M2OUT/libpacked.err"; then
++        ok "accepted the DT_RELR module: $(grep -E '^x64lang: stats ' "$M2OUT/libpacked.err" | tail -1)"
++    else
++        bad "x64lang refused $m2_packed: $(cat "$M2OUT/libpacked.err")"
++    fi
++    if [ -s "$M2OUT/libpacked.ll" ]; then
++        ok "the lift wrote $(wc -c <"$M2OUT/libpacked.ll" | tr -d ' ') bytes of IR"
++    else
++        bad "the accepted DT_RELR lift produced no IR"
++    fi
++    # The decoded total must equal readelf's own view of the two DT_RELA /
++    # DT_JMPREL tables plus the slots the DT_RELR bitmap packs. A tool that
++    # still dropped DT_RELR would report only the RELA rows.
++    m2_relr_n=$(relr_words "$m2_packed")
++    m2_rela_main=$(rela_words "$M2OUT/main_packed")
++    m2_rela_lib=$(rela_words "$m2_packed")
++    m2_relocs=$(grep -E '^x64lang: stats ' "$M2OUT/libpacked.err" | tail -1 \
++        | sed -n 's/.* relocs=\([0-9][0-9]*\).*/\1/p')
++    m2_want=$((m2_rela_main + m2_rela_lib + ${m2_relr_n:-0}))
++    if [ -z "$m2_relr_n" ]; then
++        bad "readelf did not decode $m2_packed's DT_RELR table, so relocs= is unchecked"
++    elif [ "${m2_relocs:-none}" = "$m2_want" ]; then
++        ok "relocs=$m2_relocs matches readelf: $m2_rela_main + $m2_rela_lib RELA rows plus $m2_relr_n DT_RELR slots"
++    else
++        bad "relocs=${m2_relocs:-none}, readelf gives $m2_want ($((m2_rela_main + m2_rela_lib)) RELA rows plus $m2_relr_n DT_RELR slots)"
++    fi
++    # The elf.c6 shape validation is still exercised against a real DT_RELR
++    # image: a bitmap word before any address word (no base address exists)
++    # and an address word outside the loadable image (no slot to relocate).
++    m2_bad=$M2OUT/libpacked-bad
++    lock mkdir -p "$m2_bad"
++    m2_bad_so=$m2_bad/$(basename "$m2_packed")
++    m2_neg() {   # <label> <first-table-word> <extended regex>
++        if ! relr_patch "$m2_packed" "$m2_bad_so" "$2"; then
++            bad "$1: cannot patch a copy of $(basename "$m2_packed")"
++        elif m2_lift "$M2OUT/main_packed" --lib "$m2_bad_so" \
++                -o "$m2_bad/$1.ll" 2>"$m2_bad/$1.err"; then
++            bad "$1: x64lang accepted a malformed DT_RELR table"
++        elif grep -Eq "$3" "$m2_bad/$1.err"; then
++            ok "$1: refused: $(cat "$m2_bad/$1.err")"
++        else
++            bad "$1: the malformed-DT_RELR error is wrong: $(cat "$m2_bad/$1.err")"
++        fi
++    }
++    m2_neg bitmap-first 0xffffffffffffffff 'DT_RELR starts with a bitmap word'
++    m2_neg out-of-image 0x100000000 'DT_RELR slot is outside the loadable image'
++fi
+ 
+ # --- M2 L12d: two --lib inputs claiming one SONAME -------------------------
+ say "M2 L12d: two --lib inputs may not claim the same SONAME"

@@ -1,0 +1,21 @@
+--- /tmp/guest-tty/read_key.c.orig	2026-12-05 10:35:07.833889300 +0800
++++ /tmp/guest-tty/bb/libbb/read_key.c	2026-12-05 10:35:07.847889267 +0800
+@@ -134,6 +134,18 @@
+ 			if (n < 0 && errno == EINTR)
+ 				return n;
+ 			if (n == 0) {
++				/* c6os: timeout == -1 asks for an infinite wait, so a
++				 * poll() that reports "nothing is ready" cannot be a
++				 * timeout.  The wasm tty host has to serve an infinite
++				 * poll as a bounded wait (that is the only way it stays
++				 * interruptible), and when the slice expires it reports
++				 * 0 ready fds.  Treating that as EAGAIN makes the line
++				 * editor return an empty line, which an interactive ash
++				 * takes for EOF and exits.  Re-poll instead: the host
++				 * blocks again until a key really arrives.  A finite
++				 * timeout (TMOUT) keeps reporting EAGAIN as before. */
++				if (timeout < 0)
++					goto start_over;
+ 				/* Timed out */
+ 				errno = EAGAIN;
+ 				return -1;

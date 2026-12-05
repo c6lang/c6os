@@ -21,10 +21,25 @@
  *
  * DNS: there is no UDP in a browser.  The guest is given a virtual
  * /etc/resolv.conf with `nameserver 127.0.0.1`; its UDP:53 query is answered
- * here by a DNS-over-HTTPS (application/dns-json) lookup and re-encoded as a
- * DNS wire reply, so the guest's own resolver stays unchanged.  The DoH
- * endpoint list is runtime config (default: Cloudflare DNS; an explicitly
- * empty list disables DoH and answers SERVFAIL instead of pretending).
+ * here, so the guest's own resolver stays unchanged.  Two transports exist:
+ *
+ *   1. DNS-over-TCP through the very same relay TCP tunnel the guest's own
+ *      `nc`/wget uses: <relay>/connect?host=<server>&port=53 carries
+ *      u16be(len)+message (RFC 1035 4.2.2).  The relayed reply is handed back
+ *      to the guest *verbatim* (same bytes the resolver sent), so the guest
+ *      parser sees a normal DNS response with the original message ID.
+ *   2. DNS-over-HTTPS (application/dns-json) re-encoded as a DNS wire reply.
+ *
+ * Order (config.dnsOrder = 'auto' | 'tcp' | 'doh'): 'auto' asks the relay over
+ * TCP first, because a nested worker's `fetch()` to a public DoH endpoint is
+ * what actually fails on the deployed page (both default endpoints abort after
+ * ~6-8 s), while the relay WebSocket demonstrably works.  A page that pinned
+ * explicit `dohEndpoints` keeps DoH first: that is an operator choice, not a
+ * guess.  Every transport falls back to the other one, then SERVFAIL.
+ * The DoH endpoint list is runtime config (default: Cloudflare DNS; an
+ * explicitly empty list disables DoH); `dnsTcpServers` (default
+ * ['1.1.1.1', '8.8.8.8'], an explicitly empty list disables TCP) picks the
+ * DNS-over-TCP servers, and `dnsTcpTimeoutMs` (default 6000) bounds each one.
  *
  * No wasm interpreter and no mock output: this file only moves bytes.
  */
@@ -66,6 +81,13 @@ const DEFAULT_DOH = [
   'https://1.1.1.1/dns-query',
 ];
 
+/* DNS-over-TCP through the relay: RFC 1035 4.2.2 framing on port 53. */
+const DEFAULT_DNS_TCP = ['1.1.1.1', '8.8.8.8'];
+const DNS_TCP_PORT = 53;
+const DNS_TCP_TIMEOUT_MS = 6000;
+const DNS_TCP_MAX_BYTES = 65535 + 2;
+const DNS_HEADER_BYTES = 12;
+
 let ctrl = null;
 let reqArea = null;
 let resArea = null;
@@ -89,6 +111,10 @@ const stats = {
   dohOk: 0,
   dohFailed: 0,
   dohVia: '',
+  dnsTcpAttempts: 0,
+  dnsTcpOk: 0,
+  dnsTcpFailed: 0,
+  dnsTcpVia: '',
   dnsQueries: 0,
   dnsAnswers: 0,
   lastQname: '',
@@ -302,12 +328,18 @@ function dohEndpoints() {
   return DEFAULT_DOH;
 }
 
+/*
+ * Resolve one name over DNS-over-HTTPS (application/dns-json).  `answered` is
+ * true only when an endpoint actually returned a DNS payload: a transport
+ * failure (no endpoint, HTTP error, abort, CORS) must not be reported as the
+ * resolver's verdict, because answerDns then tries the other transport.
+ */
 async function dohLookup(name, type) {
   const endpoints = dohEndpoints();
   if (!endpoints.length) {
     noteError('doh not configured');
     stats.dohFailed++;
-    return { answers: [], rcode: 2, via: '' }; // SERVFAIL
+    return { answers: [], rcode: 2, answered: false, via: '' }; // SERVFAIL
   }
   for (const endpoint of endpoints) {
     let url;
@@ -331,7 +363,9 @@ async function dohLookup(name, type) {
       const json = await res.json();
       const via = res.headers.get('x-b2-doh-transport') || url.host;
       stats.dohVia = via;
-      if (json && json.Status === 3) return { answers: [], rcode: 3, via };
+      if (json && json.Status === 3) {
+        return { answers: [], rcode: 3, answered: true, via };
+      }
       const wantType = type === 'AAAA' ? 28 : 1;
       const answers = [];
       for (const record of Array.isArray(json && json.Answer) ? json.Answer : []) {
@@ -340,7 +374,8 @@ async function dohLookup(name, type) {
         if (type === 'AAAA' ? isIPv6(value) : isIPv4(value)) answers.push(value);
       }
       stats.dohOk++;
-      return { answers, rcode: 0, via };
+      const rcode = json && Number.isInteger(json.Status) ? json.Status & 0x0f : 0;
+      return { answers, rcode, answered: true, via };
     } catch (error) {
       stats.dohFailed++;
       noteError('doh ' + url.host + ': ' + (error && (error.message || error)));
@@ -348,10 +383,229 @@ async function dohLookup(name, type) {
       clearTimeout(timer);
     }
   }
-  return { answers: [], rcode: 2, via: '' }; // SERVFAIL
+  return { answers: [], rcode: 2, answered: false, via: '' }; // transport failure
 }
 
-// Answer one guest UDP:53 payload with a DoH lookup re-encoded as DNS wire.
+/* ------------------------------------------------------------------------- */
+/* DNS over TCP through the relay tunnel                                     */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * The relay's /connect endpoint is a transparent TCP byte tunnel, so a normal
+ * DNS resolver is reachable on port 53: send u16be(len) + query, read
+ * u16be(len) + response, close.  This is the path that works when the page's
+ * nested-worker `fetch()` cannot reach a DoH endpoint.
+ *
+ * One TCP connection per query, one query in flight per connection (RFC 7766
+ * allows pipelining; nothing here needs it, and a fresh socket keeps a slow or
+ * failing resolver from blocking an answer).  Every settle path closes the
+ * socket, so a failed attempt cannot leak one.
+ */
+
+function dnsTcpServers() {
+  if (!config) return DEFAULT_DNS_TCP;
+  // An explicitly empty list disables DNS-over-TCP, exactly like dohEndpoints.
+  if (Array.isArray(config.dnsTcpServers)) {
+    return config.dnsTcpServers.filter((item) => typeof item === 'string' && item);
+  }
+  return DEFAULT_DNS_TCP;
+}
+
+function dnsTcpTimeout() {
+  const value = Number(config && config.dnsTcpTimeoutMs);
+  return Number.isFinite(value) && value > 0
+    ? Math.min(Math.round(value), 30000)
+    : DNS_TCP_TIMEOUT_MS;
+}
+
+/* 'host' or 'host:port' (default 53); an IPv6 literal must stay bracketed. */
+function parseDnsTcpServer(entry) {
+  const text = String(entry == null ? '' : entry).trim();
+  if (!text) return null;
+  let host = text;
+  let port = DNS_TCP_PORT;
+  const colon = text.lastIndexOf(':');
+  const isBracketed = text.startsWith('[') && text.indexOf(']') > 0;
+  if (colon > 0 && (isBracketed || text.indexOf(':') === colon)) {
+    const candidate = Number(text.slice(colon + 1));
+    if (Number.isInteger(candidate) && candidate > 0 && candidate <= 65535) {
+      host = text.slice(0, colon);
+      port = candidate;
+    }
+  }
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (!host || host.length > 253) return null;
+  if (!isIPv4(host) && !isIPv6(host)) {
+    if (host.startsWith('-') || host.includes('..')) return null;
+    if (!/^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/i.test(host)) return null;
+  }
+  return { host, port };
+}
+
+/*
+ * Transport order.  'auto' (default) picks DNS-over-TCP first because the
+ * browser DoH fetch from this nested worker is the part that fails on the
+ * deployed page, while the relay WebSocket is proven by the guest's own
+ * connections.  A page that pinned explicit dohEndpoints keeps DoH first: it
+ * named that resolver, so it is configuration, not a fallback guess.
+ */
+function dnsOrder() {
+  const pinned = String((config && config.dnsOrder) || '').toLowerCase();
+  if (pinned === 'tcp') return ['tcp', 'doh'];
+  if (pinned === 'doh') return ['doh', 'tcp'];
+  return Array.isArray(config && config.dohEndpoints) ? ['doh', 'tcp'] : ['tcp', 'doh'];
+}
+
+/*
+ * True when `reply` answers `question`: same message ID, QR set, and the same
+ * single question (name compared case-insensitively, as DNS requires).  A
+ * relay hiccup, a truncated read or a stale reply must never reach the guest
+ * as an answer for a different query.
+ */
+function dnsReplyProblem(reply, question) {
+  if (reply.length < DNS_HEADER_BYTES) return 'short DNS reply (' + reply.length + ' bytes)';
+  if (!(reply[2] & 0x80)) return 'reply has QR=0';
+  const id = (reply[0] << 8) | reply[1];
+  if (id !== question.id) return 'id mismatch (' + id + ' != ' + question.id + ')';
+  let parsed;
+  try {
+    parsed = parseDnsQuestion(reply);
+  } catch (error) {
+    return 'bad reply question: ' + (error && error.message);
+  }
+  if (parsed.qtype !== question.qtype || parsed.qclass !== question.qclass) {
+    return 'qtype/qclass mismatch';
+  }
+  if (parsed.name.toLowerCase() !== question.name.toLowerCase()) {
+    return 'qname mismatch (' + parsed.name + ' != ' + question.name + ')';
+  }
+  return '';
+}
+
+/* Concatenate two byte arrays (DNS frames are small; one copy is fine). */
+function concatBytes(a, b) {
+  if (!a.length) return b;
+  if (!b.length) return a;
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+/* One DNS-over-TCP exchange; resolves { ok, message } or { ok:false, error }. */
+function dnsTcpExchange(server, query, question, timeoutMs) {
+  return new Promise((resolve) => {
+    let ws = null;
+    let settled = false;
+    let timer = null;
+    let buffered = new Uint8Array(0);
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (ws) {
+        try { ws.close(); } catch (_) { /* ignore */ }
+        ws = null;
+      }
+      resolve(value);
+    };
+    let url;
+    try {
+      url = relayUrlFor(server.host, server.port);
+    } catch (error) {
+      settle({ ok: false, error: 'no relay: ' + (error && error.message) });
+      return;
+    }
+    try {
+      ws = new WebSocket(url);
+    } catch (error) {
+      settle({ ok: false, error: 'WebSocket ctor: ' + (error && error.message) });
+      return;
+    }
+    ws.binaryType = 'arraybuffer';
+    timer = setTimeout(() => {
+      settle({ ok: false, error: 'no DNS reply within ' + timeoutMs + ' ms' });
+    }, timeoutMs);
+
+    ws.onopen = () => {
+      const framed = new Uint8Array(2 + query.length);
+      framed[0] = (query.length >>> 8) & 0xff;
+      framed[1] = query.length & 0xff;
+      framed.set(query, 2);
+      try {
+        ws.send(framed);
+      } catch (error) {
+        settle({ ok: false, error: 'send failed: ' + (error && error.message) });
+      }
+    };
+    ws.onmessage = (event) => {
+      if (settled || typeof event.data === 'string') return;
+      buffered = concatBytes(buffered, new Uint8Array(event.data));
+      if (buffered.length < 2) return;
+      const length = (buffered[0] << 8) | buffered[1];
+      if (length < DNS_HEADER_BYTES || length > DNS_TCP_MAX_BYTES - 2) {
+        settle({ ok: false, error: 'bad length prefix ' + length });
+        return;
+      }
+      if (buffered.length < 2 + length) return; // wait for the rest
+      const message = buffered.slice(2, 2 + length);
+      const problem = dnsReplyProblem(message, question);
+      if (problem) {
+        settle({ ok: false, error: problem });
+        return;
+      }
+      settle({ ok: true, message });
+    };
+    ws.onerror = () => {
+      settle({ ok: false, error: 'relay websocket error' });
+    };
+    ws.onclose = (event) => {
+      settle({
+        ok: false,
+        error: 'relay closed before the DNS reply (code ' +
+          ((event && event.code) || 0) + ')',
+      });
+    };
+  });
+}
+
+/*
+ * Answer `query` from the first configured DNS-over-TCP server that returns a
+ * validated reply.  Resolves the raw DNS wire response (the guest's resolver
+ * parses it, so an NXDOMAIN or an empty NOERROR is passed through untouched)
+ * or null when no server answered.
+ */
+async function dnsTcpResolve(query, question) {
+  const servers = dnsTcpServers();
+  if (!servers.length) return null;
+  if (!relayBase()) return null; // no relay: this transport is not applicable
+  const timeoutMs = dnsTcpTimeout();
+  for (const entry of servers) {
+    const server = parseDnsTcpServer(entry);
+    if (!server) {
+      stats.dnsTcpFailed++;
+      noteError('dns-tcp bad server ' + String(entry).slice(0, 60));
+      continue;
+    }
+    const via = server.host + ':' + server.port;
+    stats.dnsTcpAttempts++;
+    const started = Date.now();
+    const result = await dnsTcpExchange(server, query, question, timeoutMs);
+    if (result.ok) {
+      stats.dnsTcpOk++;
+      stats.dnsTcpVia = via;
+      const ancount = (result.message[6] << 8) | result.message[7];
+      if (ancount > 0) stats.dnsAnswers++;
+      pushEvent('dnsTcp', -1, Date.now() - started, via + ' ' + result.message.length + 'B');
+      return result.message;
+    }
+    stats.dnsTcpFailed++;
+    noteError('dns-tcp ' + via + ': ' + result.error);
+  }
+  return null;
+}
+
+/* Answer one guest UDP:53 payload over the configured transport order. */
 async function answerDns(queryBytes, sock) {
   const query = new Uint8Array(queryBytes);
   let question;
@@ -369,12 +623,24 @@ async function answerDns(queryBytes, sock) {
     // Only A/AAAA are used by the agent; answer NOERROR with no records.
     return buildDnsReply(question, [], 0);
   }
-  const result = await dohLookup(question.name, qtype);
-  if (result.answers.length) stats.dnsAnswers++;
-  if (result.rcode !== 0 || !result.answers.length) {
-    noteError('dns ' + question.name + ' ' + qtype + ' rcode=' + result.rcode);
+  for (const transport of dnsOrder()) {
+    if (transport === 'tcp') {
+      const raw = await dnsTcpResolve(query, question);
+      if (raw) return raw; // already DNS wire: hand it back verbatim
+      continue;
+    }
+    const result = await dohLookup(question.name, qtype);
+    // A transport failure and a SERVFAIL verdict both mean "ask the other
+    // transport"; a real NXDOMAIN/NODATA answer is final either way.
+    if (!result.answered || result.rcode === 2) continue;
+    if (result.answers.length) stats.dnsAnswers++;
+    if (result.rcode !== 0 || !result.answers.length) {
+      noteError('dns ' + question.name + ' ' + qtype + ' rcode=' + result.rcode);
+    }
+    return buildDnsReply(question, result.answers, result.rcode);
   }
-  return buildDnsReply(question, result.answers, result.rcode);
+  noteError('dns ' + question.name + ' ' + qtype + ' failed on every transport');
+  return buildDnsReply(question, [], 2); // SERVFAIL
 }
 
 /* ------------------------------------------------------------------------- */

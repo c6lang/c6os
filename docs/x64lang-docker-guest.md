@@ -1,0 +1,224 @@
+# 从 Docker 镜像构建 c6os wasm guest（x64lang）
+
+状态：2026-12-05。工具 `tools/x64-docker-guest.mjs`（本文件是它的说明）。
+
+一句话：给它一个 x86_64 Docker 镜像引用（或已导出的 rootfs / rootfs tar），
+它解析/导出镜像 → 选中入口 ELF → `fix-start-sym.py` → `x64lang --lift-all
+--soft-mmu` → `build-guest-fast.sh` 链接 → 输出 `guest.wasm`（可 `--gzip`），
+并可把同一 rootfs 打成页面可上传的 `.c6img.gz`。
+
+## 1. 用法
+
+```sh
+# 工作示例：rootfs 的入口是静态、未 strip 的 ELF（§3）→ guest wasm + 页面固件
+node tools/x64-docker-guest.mjs --rootfs /tmp/bb-rootfs --exe /bin/busybox \
+	--out guest.wasm --gzip --firmware guest.c6img.gz
+
+# 镜像引用 / URL / tar 四种输入，任选其一（入口同样要满足 §3）
+node tools/x64-docker-guest.mjs ghcr.io/org/static-app:tag --exe /usr/bin/app --json
+node tools/x64-docker-guest.mjs docker://alpine:3.22 --no-pull     # 动态入口 → 被拒绝
+node tools/x64-docker-guest.mjs https://ghcr.io/v2/org/img/manifests/v1.0
+node tools/x64-docker-guest.mjs --image-tar rootfs.tar --no-pull
+```
+
+主要选项（完整列表见 `--help`）：
+
+| 选项 | 含义 |
+| --- | --- |
+| `--exe <guest path>` | 指定要 lift 的 ELF；默认按镜像 `Entrypoint`/`Cmd` 的 argv[0]，再试 `/bin/busybox`、`/bin/sh`、`/usr/bin/env` 等 |
+| `--out <file>` | wasm 输出，默认 `./guest.wasm` |
+| `--gzip` | 额外写 `<out>.gz`（`gzip -9 -n`，确定性） |
+| `--firmware <file>` | 把镜像 rootfs 打成页面可上传的 `.c6img.gz` |
+| `--x64lang <bin>` / `--runtime-dir <dir>` | 编译器与 `x64_runtime.c`/`x64_mmu.c` 所在目录（默认 `$X64LANG_BIN`、PATH、`/tmp/x64lang-final/x64lang/build/x64lang`；runtime 默认取该树的 `wasm/`） |
+| `--opt <O0\|O1\|O2\|Oz>` | 链接优化级，默认 `Oz`（与页面客户机配方一致） |
+| `--split N\|auto` / `--jobs N` | 透传 `build-guest-fast.sh`，大 IR 并行分割编译 |
+| `--fork` / `--asyncify` | shell profile（默认已含 `X64_ENABLE_FORK=1`）；`--asyncify` 追加 `wasm-opt --asyncify` |
+| `--no-pull` | 只用本地镜像，绝不联网 |
+| `--keep` | 保留临时 rootfs / 工作目录（默认全部删除） |
+| `--json` | stdout 只输出一个 JSON 摘要（进度日志走 stderr） |
+| `--allow-dynamic` | 强制 lift 带 `PT_INTERP` 的动态 ELF（会给出警告：产物启动即 trap） |
+| `--lib` / `--lib-path` | 透传 `x64lang` 多 DSO 参数（动态镜像后续路线的入口） |
+| `--max-bytes` | 限制导出的 rootfs/tar 大小，超限直接拒绝 |
+
+临时目录默认 `/tmp/c6os-x64-docker-guest`（lift 出来的 IR 约 100 MB，小机器
+的 `/tmp` tmpfs 可能不够）：可用 `C6X_GUEST_WORK` 或 `TMPDIR` 指到更大的
+文件系统；工具在 lift 前测一次剩余空间，不够会直接报 `ENOSPC` 而不是让
+x64lang 写半截 IR。
+
+退出码：`0` 成功；`1` 构建/校验失败；`2` 用法错误。失败时**不会**留下任何
+`<out>`/`<out>.gz`/`<firmware>` 半成品（先在临时目录构建，最后“写下临时名 +
+rename”安装；中途失败会回滚已装文件）。
+
+## 2. 管线（命令级，便于手工复现）
+
+工具内部实际执行的就是下面这些命令（`<work>` 是临时目录）：
+
+```sh
+# 1) 解析 + 导出（复用 tools/x64-docker-image.mjs 的 exportDockerRootfs）
+docker pull --platform linux/amd64 <ref>
+docker create --platform linux/amd64 <ref> true       # -> <cid>
+docker export -o <work>/rootfs.tar <cid>
+tar -C <work>/rootfs -xf <work>/rootfs.tar --no-same-owner --numeric-owner
+docker rm -f <cid>
+
+# 2) 选 ELF：镜像 Config 的 Entrypoint/Cmd argv[0]，否则候选列表；
+#    rootfs 内解析符号链接（绝不跟随宿主路径）
+readelf -h/-l/-SW/-sW <rootfs>/<exe>                 # 校验 ELF64 / x86-64 / PT_INTERP / 符号
+
+# 3) 修入口符号（st_size 为 0 的 _start 用下一个函数符号补长度）
+python3 tools/x64lang/fix-start-sym.py <exe> <fixed>
+
+# 4) lift
+<tree>/build/x64lang <fixed> --lift-all --soft-mmu -o <work>/guest.ll --stats
+
+# 5) 链接（对象缓存 + wasm-ld + post-opt；shell profile）
+sh tools/x64lang/build-guest-fast.sh --ir <work>/guest.ll --out <work>/guest.wasm \
+	--runtime-dir <tree>/wasm --opt Oz --wait
+# 需要 fork 语义的 shell 客户机再加上 --asyncify（页面当前客户机就是这么做的）
+# build-guest-fast.sh 默认在 wasm-ld 之后跑 post-link `wasm-opt -Oz`（复现单发
+# clang 的行为；`--no-post-opt` 可关，但本工具用默认值，产物更小且确定性更好）
+
+# 6) 固件：manifest+blob → C6XIMG1 容器 → gzip（web/x64-alpine/web/image-firmware.mjs）
+#    manifest.format = c6os-x64-alpine-image/1，blob 按 entry 顺序拼接所有普通文件
+
+# 7) 安装：cp 到 <dest>.part-<pid> 再 rename
+```
+
+`fix-start-sym.py` 只用下一步函数符号补 `_start` 的长度（原脚本原地改写；
+本仓库版本改为可给出输出路径，便于“临时名 + rename”原子安装）。
+
+`build-guest-fast.sh` 的 lift 输入路径会被 x64lang **写进 IR**：同一路径才
+有同一 IR、才能命中内容寻址对象缓存。工具因此把修好的 ELF 放在稳定路径
+`/tmp/c6os-x64-docker-guest/elf/<fixer-sha>/<exe-sha16>/guest.fixed.elf`，
+同一镜像第二次构建直接命中缓存（IR → 对象那次约 220 s 的 `-Oz` 编译跳过）。
+
+## 3. 静态限制（最重要）
+
+x64lang 把**静态、自包含**的 ELF 提成 wasm；运行时的导入只有
+`linux.syscall` 和 `env.__x64_host_*`，**没有动态加载器/ld.so**。因此：
+
+- 带 `PT_INTERP` 的 ELF（动态 glibc/musl PIE）被直接拒绝，报错里给出
+  interpreter 与 `DT_NEEDED`，并提示 `--allow-dynamic`（只用于观察/调试：
+  动态镜像现在多半在 lift 阶段就因 `DT_RELR` 失败；即便 lift 通过，产物
+  也会因为没有 loader 在启动时 trap）。
+- 只有 `.dynsym` 而没有函数符号的“静态 PIE”也无法 lift（没有函数可提）。
+- **完全 stripped 的 ELF 也被拒绝**：x64lang 需要 `.symtab`/`.dynsym` 的
+  `FUNC` 符号来找代码（错误码 `ESTRIPPED`）。
+
+现实中的官方镜像基本都踩在上面几条上：
+
+| 镜像 / 二进制 | 链接方式 | 符号 | 本管线 |
+| --- | --- | --- | --- |
+| `busybox:1.36`（Docker Hub 当前 tag） | 动态 glibc PIE（`/lib64/ld-linux-x86-64.so.2`） | 有 `.dynsym` | ❌ 动态，拒绝 |
+| `busybox:1.36.1-musl` | static-PIE（无 `PT_INTERP`） | 只剩 1 个空 `.dynsym` | ❌ stripped |
+| `busybox:1.36.1-uclibc` | 静态 ET_EXEC | 无符号表 | ❌ stripped |
+| `alpine:3.22 /bin/busybox` | 动态 musl（`/lib/ld-musl-x86_64.so.1`） | 无 `.symtab` | ❌ 动态，拒绝 |
+| 项目自建的 BusyBox 1.38.0（zig cc，静态、带调试符号） | 静态 ET_EXEC | `.symtab` 1337 个 FUNC | ✅ 全流程通过 |
+
+所以“任意镜像直接出 c6os wasm”目前只对**入口是静态且未 strip 的 ELF** 的
+镜像成立。对动态镜像，正确路线是 x64lang 的多 DSO 静态绑定
+（`--lib`/`--lib-path` + 解析 `PT_INTERP`/`DT_NEEDED`、支持 `DT_RELR`），
+安排见 `docs/x64lang-dynamic-linking.md`；工具已经预留 `--lib`/`--lib-path`
+透传与 `--allow-dynamic`，但动态 `busybox` 现在会在 lift 阶段因 DT_RELR
+失败，还不是可用产物。
+
+## 4. 产物与页面
+
+- `guest.wasm`（+ `.gz`）：c6os wasm 客户机。导入应为
+  `linux.syscall` + 若干 `env.__x64_host_*`；软 MMU 导出 `x64_mmu_*`。
+- `<firmware>.c6img.gz`：与 `tools/x64-docker-image.mjs` 完全相同的容器
+  （`C6XIMG1\n` + u32 LE manifest 长度 + manifest JSON + blob，再 gzip）。
+  页面 `web/x64-alpine/index.html` 的 **upload image** 按钮接受
+  `.c6img/.c6img.gz/.gz`，`web/worker.js` 用
+  `parseFirmwareContainer()` 解析成 `manifest`+`blob` 并交给 `ImageFs`，
+  于是同一个 wasm 客户机从上传的 rootfs 启动（`meta.image.source='upload'`）。
+
+注意上传与客户机是**两件事**：上传的 `.c6img.gz` 只换**文件系统**，执行
+代码仍是页面加载的那个 guest wasm（`adapter.mjs` 对每个进程只实例化同一个
+`guestWasm`，execve 只换 argv/文件系统视图）。要用镜像自己的二进制运行，
+必须同时把它的 wasm guest 换进页面 —— 页面的 guest wasm 覆盖（guest
+override）尚未接入上传 UI，是后续项。本工具产出的 wasm + `.c6img.gz` 这一
+对是配对使用的。
+
+## 5. 实测（本机 2026-12-05，项目 BusyBox 1.38.0，静态 3,339,576 B）
+
+| 阶段 | 冷启动 | 说明 |
+| --- | --- | --- |
+| 解析/选 ELF | 0.03 s | `readelf -h/-l/-S/-s` 校验 + 符号计数 |
+| lift | 7.0–8.0 s | IR ≈98.3 MB，`functions=1184 instructions=79428` |
+| 链接（`-Oz`，IR→对象，冷） | 220–246 s | 对象 40.5 MB；`wasm-ld` 0.1 s |
+| 链接（同镜像第二次） | 26–28 s | 稳定 ELF 路径 → IR 命中 → 对象缓存命中，只剩 `wasm-ld` + post-opt |
+| post-link `wasm-opt -Oz` | 25–27 s | 默认开启（去掉 name 段，代码约 −7%）；冷链接时间之外再加这一段 |
+| 产物 | 9,956,266 B wasm | `sha256 9d4037733e6a1a3a…`；`gzip -9` 1,637,833 B |
+| 固件打包（3.2 MB rootfs） | 0.1 s | 54–66 entries，blob ≈3.34 MB，`.c6img.gz` ≈1.1 MB |
+
+（IR 里嵌着 lift 输入的路径字符串，所以 IR 字节数/sha 会随临时路径长度变化；
+`build-guest-fast.sh` 的缓存按 IR 内容寻址，工具用稳定路径保证可命中。上面
+的 wasm 大小/sha 取自 2026-12-05 的 `build-guest-fast.sh` 默认 post-opt。）
+
+同一个 wasm 在 x4d adapter + `c6os.wasm` 内核里实测：`busybox echo hello`
+输出 `hello`（rc=0，`mmu=soft`，无 trap）；`busybox --list` 输出 48 个 applet，
+含 `sh`/`echo`/`top`。
+
+## 6. 验收测试
+
+```sh
+node tools/x64-docker-guest.test.mjs
+```
+
+测试做 13 项断言（本地镜像、不联网）：
+
+1. 构建一个静态、未 strip 的 BusyBox 镜像（`docker import`，`CMD ["sh"]`），
+   走完整镜像引用路径（`--no-pull`）：
+   入口自动选择 `CMD -> /bin/sh -> /bin/busybox`、ELF 校验、wasm 字节/sha、
+   `linux.syscall` 导入、`--gzip`、阶段计时、`--json` 摘要；
+2. `--firmware` 产物用 `web/x64-alpine/web/image-firmware.mjs` 解析：
+   `c6os-x64-alpine-image/1`、blob 长度一致、`/bin/busybox` 普通文件、
+   `/bin/sh -> /bin/busybox` 符号链接、`source` 为镜像引用、`writable` 含 `/tmp`；
+3. 该 wasm + 固件在 x4d adapter 里真跑：`busybox echo hello` 输出 `hello`，
+   `busybox --list` 含 `sh`/`echo`/`top`；
+4. 动态镜像（`alpine:3.22`，本地存在时）被拒绝：非 0 退出、无输出文件、
+   错误信息含 dynamic/PT_INTERP 与 `--allow-dynamic` 提示；
+5. 静态但 stripped 的镜像（`busybox:1.36.1-uclibc`，本地存在时）被拒绝：
+   非 0 退出、无输出文件、错误信息指出缺少符号表/函数符号。
+
+可调环境变量：`X64LANG_BIN`（=`X64LANG`/`C6X_X64LANG`）、
+`X64LANG_RUNTIME_DIR`（=`C6X_RUNTIME_DIR`）、`C6X_TEST_BUSYBOX_ELF`（静态未
+strip 的 BusyBox ELF，默认探测 `/tmp/tools-parity-bb/busybox-full-lift.elf`、
+`/tmp/argv-env/bb/busybox_unstripped`）、`C6X_TEST_IMAGE`（可直接给一个已
+import 好的镜像）、`C6X_TEST_DYNAMIC_IMAGE`/`C6X_TEST_STRIPPED_IMAGE`、
+`C6X_GUEST_WORK`/`TMPDIR`（工作目录）、`C6X_GUEST_TIMEOUT_MS`、
+`C6X_BUILD_TIMEOUT_MS`。
+
+本机 2026-12-05 的两次实测：冷启动（首次编译 IR）**254.0 s**，同镜像第二次
+**35.4 s**（13/13 PASS；`lift 7.0 s`、`link 27.9 s`，其中 25–27 s 是 post-opt
+`wasm-opt`）。选哪个 BusyBox ELF 由 `C6X_TEST_BUSYBOX_ELF` 决定，产物
+字节只对同一 ELF 可复现；想稳定命中缓存就把该变量钉死。
+
+没有 x64lang、docker 或静态 ELF 时，相关段落打印 `SKIP` 并以 0 退出；有断言
+失败时退出 1。首次运行会编译 98 MB IR（约 4 分钟，缓存到
+`~/.cache/x64lang-wasm`），之后同一镜像秒级 relink。
+
+## 7. 失败模式速查
+
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| `dynamic ELF (PT_INTERP …)` | 镜像入口是动态可执行文件；换静态镜像，或 `--exe` 指到 rootfs 里的静态程序 |
+| `the ELF is stripped (no .symtab/.dynsym)` | 换未 strip 的构建；官方 busybox 全部不可用 |
+| `ELF has no .symtab (stripped)`（fix-start-sym） | 同上（工具在符号预检后一般已经先报错） |
+| `x64lang lift failed … DT_RELR is not supported` | 动态镜像的已知缺口，见 `docs/x64lang-dynamic-linking.md` |
+| `cache lock busy` | 另一个大链接持有 `build-guest-fast.sh` 的锁；工具默认 `--wait` 排队 |
+| `ENOSPC`（`work dir: only … free`） | `/tmp` 太小；设 `C6X_GUEST_WORK`/`TMPDIR` 到更大的盘，或清理临时文件 |
+| `image … is not available locally (--no-pull)` | 去掉 `--no-pull`，或先用 `docker pull`/`--rootfs` |
+| `registry unreachable` | docker daemon 的代理/镜像源问题（拉取发生在 daemon 里，不在本工具） |
+
+## 8. 已知缺口
+
+- 动态镜像：多 DSO（`PT_INTERP`/`DT_NEEDED`/`DT_RELR`）尚未实现，见
+  `docs/x64lang-dynamic-linking.md`。
+- stripped 静态二进制：没有函数符号就无法 lift，暂无 objdump 反推函数的
+  自动路径。
+- 页面 guest override：上传 `.c6img.gz` 只替换文件系统，不能替换客户机
+  wasm；页面尚未提供 guest 上传/选择。
+- 固件打包在内存里拼 blob（与 `tools/x64-docker-image.mjs` 相同限制），
+  超大镜像请配合 `--max-bytes`。

@@ -1,0 +1,762 @@
+diff -ruN a/src/x64/lift/discover.c6 b/src/x64/lift/discover.c6
+--- a/src/x64/lift/discover.c6	2026-12-05 10:12:09.869759271 +0800
++++ b/src/x64/lift/discover.c6	2026-12-05 10:31:10.960500749 +0800
+@@ -1348,9 +1348,384 @@
+     return 0;
+ }
+ 
++/* ---- relative-32 jump tables ---------------------------------------------
++ *
++ * The scan above reads absolute words: a pointer slot holds the address of a
++ * function or of a case label, so the file bytes are the value the guest uses.
++ * A PIE/DSO switch table is different. It stores *signed 32-bit offsets from
++ * the table base*, and the code computes the target itself:
++ *
++ *     lea    table(%rip),%r10
++ *     movslq (%r10,%idx,4),%r9
++ *     add    %r10,%r9              (or `lea (%r10,%r9,1),%r10`)
++ *     jmp    *%r9
++ *
++ * which is exactly how glibc spells __strncmp_sse2's 16-way alignment switch
++ * (uya-agent's 0x88325a/0xa12480). Such an entry is half an absolute pointer
++ * and carries no relocation, so neither the absolute-word scan nor a call/jump
++ * target can see it: the case labels are only ever named by the offsets, and
++ * the base exists only as an immediate materialised in code.
++ *
++ * The base therefore comes from the one static spelling a compiler emits for a
++ * local table: a RIP-relative LEA (`8d /r` with mod=00, rm=101, optionally
++ * behind a REX prefix). This pass scans every executable section for that byte
++ * shape, keeps each materialised address that lands in an allocated
++ * non-executable section the absolute scan already treats as a table home
++ * (.rodata*, .data*, .got*), and reads the signed 32-bit words there. A base is
++ * accepted only when at least two of its first eight entries name executable
++ * code of this module (and, for a module that has a symbol table, a sized
++ * STT_FUNC range). Each accepted entry becomes:
++ *
++ *   - a hard seed when it is the exact start of a sized STT_FUNC (a relative
++ *     table of function pointers); or
++ *   - an extra block label (lf_add_extra_block) when it lies inside one, so the
++ *     leader pass promotes the instruction to a dispatcher-visible block. An
++ *     address that is not a decoded instruction boundary changes nothing:
++ *     lf_mark_leaders matches exact instruction addresses only, so a sentinel
++ *     or an over-read entry can never start a block at a guessed offset; or
++ *   - nothing, when the module has no symbol table and the address is not in
++ *     an executable section.
++ *
++ * Tables are emitted back to back and one function's table can start exactly
++ * where the previous one ends (glibc's __strncmp_sse2 and __strncmp_sse42
++ * tables are adjacent in one delta block), so a table ends at the next accepted
++ * base in the same section: reading past it would reinterpret the next table's
++ * offsets against this base and invent targets. The pass is bounded
++ * (LF_MAX_REL32_BASES bases, LF_MAX_REL32_TABLE entries per table,
++ * LF_MAX_REL32_ENTRIES seeds per module) and deterministic -- sections and
++ * bases are visited in ascending address order, and the extra-block and
++ * function seeds are address de-duplicated, so repeated bases and repeated
++ * LEAs are harmless. A module with no such table adds nothing and keeps its IR
++ * byte for byte. */
++
++/* The allocated non-executable section that holds `vaddr` and that the
++ * absolute pointer scan already treats as a table home, or NULL. */
++static Section *lf_table_section_at(LiftMod *m, u64 vaddr)
++{
++    u32 i = 0;
++    while (i < m->elf->nsec) {
++        Section *s = &m->elf->secs[i];
++        i++;
++        if ((s->flags & (u64)SHF_ALLOC) == 0 || (s->flags & (u64)SHF_EXEC) != 0)
++            continue;
++        if (!lf_data_pointer_section(s) || s->size > (u64)LF_MAX_DATA_SCAN)
++            continue;
++        if (!x64.elf.has_bytes(m->elf, s) || vaddr < s->addr
++            || vaddr - s->addr >= s->size)
++            continue;
++        return s;
++    }
++    return 0;
++}
++
++/* One signed 32-bit little-endian word of `sec` at `vaddr`, or false when it is
++ * past the section bytes. A machine word, never a relocation addend: a relative
++ * jump-table entry is not relocated, so the file bytes are the runtime value. */
++static bool lf_rel32_at(u8[:] code, Section *sec, u64 vaddr, i64 *out)
++{
++    if (vaddr < sec->addr)
++        return 0;
++    u64 off = vaddr - sec->addr;
++    if (off + 4 > code.len || off + 4 > sec->size)
++        return 0;
++    u32 v = 0;
++    u32 b = 0;
++    while (b < 4) {
++        v |= ((u32)code[off + (u64)b]) << (u32)(8 * b);
++        b++;
++    }
++    *out = (i64)(i32)v;
++    return 1;
++}
++
++/* True when `vaddr` is inside an executable section of this module and is not a
++ * .plt stub (those are jumped through their GOT slot and never lifted). The
++ * cheap half of the target test: the section walk is O(nsec), the symbol walk
++ * below is O(nsym), and the acceptance scan calls this on every candidate
++ * word. */
++static bool lf_rel32_in_text(LiftMod *m, u64 vaddr)
++{
++    if (lf_exec_section_at(m, vaddr) == 0)
++        return 0;
++    return lf_plt_section(m, vaddr) == 0;
++}
++
++/* The innermost sized, defined STT_FUNC symbol whose range holds `vaddr`, or
++ * NULL. A symbol table also carries rows for executable data (an STT_OBJECT
++ * inside .text is the addrfunc fixture's shape) and for symbols in other
++ * sections, so the row's own start must be executable code as well. */
++static Symbol *lf_symbol_holding(LiftMod *m, u64 vaddr)
++{
++    Symbol *best = 0;
++    u32 i = 0;
++    while (i < m->elf->nsym) {
++        Symbol *s = &m->elf->syms[i];
++        i++;
++        if (s->type != (u8)LF_STT_FUNC || s->size == 0
++            || s->shndx == (u16)LF_SHN_UNDEF)
++            continue;
++        if (vaddr < s->value || vaddr - s->value >= s->size)
++            continue;
++        if (best != 0 && s->value <= best->value)
++            continue;
++        if (lf_exec_section_at(m, s->value) == 0)
++            continue;
++        best = s;
++    }
++    return best;
++}
++
++/* Append one candidate base, keeping the list ascending and unique. The scan
++ * visits code in ascending address order, so the append at the end is the
++ * common case and the shift below only runs for a LEA that names an earlier
++ * byte (a table reached again from a later function). The list cap silently
++ * drops the candidates past it: a hostile image must not make discovery
++ * allocate without a bound, and the truncation is deterministic. */
++static void!error lf_base_add(struct LfBases *b, u64 base)
++{
++    u32 lo = 0;
++    u32 hi = b->n;
++    while (lo < hi) {
++        u32 mid = lo + (hi - lo) / 2;
++        if (b->v[mid] < base)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    if (lo < b->n && b->v[lo] == base)
++        return 0;
++    if (b->n >= (u32)LF_MAX_REL32_BASES)
++        return 0;
++    if (b->n >= b->cap) {
++        u32 cap = b->cap == 0 ? 256 : b->cap * 2;
++        if (cap > (u32)LF_MAX_REL32_BASES)
++            cap = (u32)LF_MAX_REL32_BASES;
++        u64 *grown = realloc(b->v, (usize)cap * sizeof(u64));
++        if (grown == 0)
++            return err(x64.machine.OOM,
++                       diag.plain("out of memory for relative jump-table bases"));
++        b->v = grown;
++        b->cap = cap;
++    }
++    u32 i = b->n;
++    while (i > lo) {
++        b->v[i] = b->v[i - 1];
++        i--;
++    }
++    b->v[lo] = base;
++    b->n++;
++    return 0;
++}
++
++static void lf_bases_free(struct LfBases *b)
++{
++    free(b->v);
++    b->v = 0;
++    b->n = 0;
++    b->cap = 0;
++}
++
++/* Collect every address a RIP-relative LEA materialises into an allocated
++ * non-executable section of this module. The walk is a byte scan, not a decode:
++ * every byte offset is a candidate, so a LEA that starts inside a template the
++ * byte walk mistook for a longer instruction is still found, and the mod=00
++ * rm=101 ModRM plus a displacement that lands in a data section is specific
++ * enough that the table validation below discards the rest. */
++static void!error lf_collect_rel32_bases(LiftMod *m, struct LfBases *b)
++{
++    Elf *e = m->elf;
++    u32 si = 0;
++    while (si < e->nsec) {
++        Section *sec = &e->secs[si];
++        si++;
++        if ((sec->flags & (u64)SHF_ALLOC) == 0
++            || (sec->flags & (u64)SHF_EXEC) == 0)
++            continue;
++        u8[:] code = x64.elf.bytes_of(e, sec);
++        if (code.len < 7)
++            continue;
++        u64 i = 0;
++        while (i + 7 <= code.len) {
++            u64 p = i;
++            if (code[p] >= 0x40 && code[p] <= 0x4f)
++                p++;
++            if (p + 6 > code.len)
++                break;
++            if (code[p] != 0x8d) {
++                i++;
++                continue;
++            }
++            if ((code[p + 1] & 0xc7) != 0x05) {  /* mod=00, rm=101 */
++                i++;
++                continue;
++            }
++            u32 raw = 0;
++            u32 k = 0;
++            while (k < 4) {
++                raw |= ((u32)code[p + 2 + (u64)k]) << (u32)(8 * k);
++                k++;
++            }
++            /* The displacement is relative to the end of the instruction,
++             * which is `p + 6` bytes from the section start: `i`..`p` is the
++             * optional REX prefix, then 8d, ModRM and the disp32. */
++            u64 next = sec->addr + (p + 6);
++            u64 target = next + (u64)(i64)(i32)raw;
++            Section *tsec = lf_table_section_at(m, target);
++            if (tsec != 0 && (target - tsec->addr) % 4 == 0)
++                try lf_base_add(b, target);
++            i++;
++        }
++    }
++    return 0;
++}
++
++/* Record every entry of the relative table at `base` that names code of this
++ * module. `end` is where the table stops (the next table base in the same
++ * section, or the section end). Entries are positional, so a word that is not a
++ * plausible target is skipped instead of ending the table; two consecutive
++ * misses do end it, because that is past the table into unrelated data. */
++static void!error lf_seed_rel32_entries(Prog *p, LiftMod *m, struct LfBases *b,
++                                        u32 at, u64 end, u32 *added)
++{
++    Section *sec = lf_table_section_at(m, b->v[at]);
++    if (sec == 0)
++        return 0;
++    u8[:] code = x64.elf.bytes_of(m->elf, sec);
++    u64 base = b->v[at];
++    u64 vaddr = base;
++    u32 miss = 0;
++    u32 n = 0;
++    while (n < (u32)LF_MAX_REL32_TABLE && vaddr + 4 <= end) {
++        i64 off = 0;
++        if (!lf_rel32_at(code, sec, vaddr, &off))
++            break;
++        /* Every entry is an offset from the table base the LEA named, never
++         * from the entry's own address: that is the whole point of the shape
++         * (`add %r10,%r9` with %r10 = base). */
++        u64 target = base + (u64)off;
++        n++;
++        if (!lf_rel32_in_text(m, target)) {
++            miss++;
++            vaddr += 4;
++            if (miss >= 2)
++                break;
++            continue;
++        }
++        miss = 0;
++        if (*added >= (u32)LF_MAX_REL32_ENTRIES)
++            break;
++        u64 abs = lf_abs(m, target);
++        Symbol *s = lf_symbol_holding(m, target);
++        if (s == 0) {
++            /* A stripped module has no row to vouch for the target; the
++             * executable-section test above is its whole bound, exactly like
++             * lf_seed_stripped_pointers. An unstripped module only accepts an
++             * address the symbol table places inside a sized function. */
++            if (!lf_symtab_stripped(m)) {
++                vaddr += 4;
++                continue;
++            }
++            try lf_add_extra_block(p, abs);
++        } else if (s->value == target) {
++            try lf_add_func_sized(p, m, s, abs, s->size);
++        } else {
++            try lf_add_extra_block(p, abs);
++        }
++        (*added)++;
++        vaddr += 4;
++    }
++    return 0;
++}
++
++static void!error lf_seed_rel32_tables(Prog *p, LiftMod *m)
++{
++    struct LfBases b = {0};
++    defer lf_bases_free(&b);
++    try lf_collect_rel32_bases(m, &b);
++    if (b.n == 0)
++        return 0;
++    u8 *ok = calloc((usize)b.n, sizeof(u8));
++    if (ok == 0)
++        return err(x64.machine.OOM,
++                   diag.plain("out of memory for relative jump-table validation"));
++    defer free(ok);
++    /* Pass 1: which bases describe a table. The base is materialised by a LEA,
++     * so it is already the compiler's own answer; this only rejects the byte
++     * scan's false positives (a LEA-shaped run inside an immediate), and two
++     * entries inside executable code are far more evidence than chance
++     * supplies (a random word lands in text with probability ~1e-3). */
++    u32 i = 0;
++    while (i < b.n) {
++        Section *sec = lf_table_section_at(m, b.v[i]);
++        if (sec != 0) {
++            u8[:] code = x64.elf.bytes_of(m->elf, sec);
++            u64 base = b.v[i];
++            u64 vaddr = base;
++            u64 end = sec->addr + sec->size;
++            u32 good = 0;
++            u32 miss = 0;
++            u32 n = 0;
++            while (n < 8 && vaddr + 4 <= end) {
++                i64 off = 0;
++                if (!lf_rel32_at(code, sec, vaddr, &off))
++                    break;
++                n++;
++                if (lf_rel32_in_text(m, base + (u64)off)) {
++                    good++;
++                    miss = 0;
++                } else if (++miss >= 2) {
++                    break;
++                }
++                vaddr += 4;
++            }
++            if (good >= 2)
++                ok[i] = 1;
++        }
++        i++;
++    }
++    /* Pass 2: seed each accepted table, bounded by the next accepted base in
++     * the same section. The look-ahead is materialised by carrying the previous
++     * accepted index forward instead of searching it again, so the pass stays
++     * linear in the number of candidate bases. */
++    u32 added = 0;
++    u32 prev = b.n;                     /* none pending */
++    i = 0;
++    while (i < b.n) {
++        if (ok[i] != 0) {
++            if (prev != b.n) {
++                /* Close the pending table at this base when it lives in the
++                 * same section: tables are contiguous, so the next base is
++                 * where this one ends. */
++                Section *psec = lf_table_section_at(m, b.v[prev]);
++                if (psec != 0) {
++                    u64 end = psec->addr + psec->size;
++                    if (b.v[i] > b.v[prev] && b.v[i] < end)
++                        end = b.v[i];
++                    try lf_seed_rel32_entries(p, m, &b, prev, end, &added);
++                }
++            }
++            prev = i;
++        }
++        i++;
++    }
++    if (prev != b.n) {
++        Section *psec = lf_table_section_at(m, b.v[prev]);
++        if (psec != 0)
++            try lf_seed_rel32_entries(p, m, &b, prev, psec->addr + psec->size,
++                                      &added);
++    }
++    return 0;
++}
++
+ static void!error lf_seed_data_refs(Prog *p, LiftMod *m)
+ {
+     Elf *e = m->elf;
++    /* A relative-32 jump table needs no relocation even in a PIE/DSO, because
++     * its entries are offsets from a base the code materialises itself, so this
++     * pass runs for every module type -- unlike the absolute-word scan below,
++     * whose slots in a dynamic image are relocation addends. It also runs
++     * before that scan's ET_EXEC gate for exactly that reason. */
++    try lf_seed_rel32_tables(p, m);
+     if (e->type != (u16)LF_ET_EXEC)
+         return 0;
+     u32 si = 0;
+diff -ruN a/src/x64/lift/driver.c6 b/src/x64/lift/driver.c6
+--- a/src/x64/lift/driver.c6	2026-12-05 10:09:11.903755844 +0800
++++ b/src/x64/lift/driver.c6	2026-12-05 10:28:26.886004212 +0800
+@@ -20,6 +20,20 @@
+      * at most IMAGE_MAX (16 MiB), so a valid section fits; the explicit check
+      * keeps a hostile section header from making one pass unbounded. */
+     LF_MAX_DATA_SCAN = 16 * 1024 * 1024,
++    /* Relative-32 jump tables (lf_seed_rel32_tables). A PIE/DSO switch table
++     * stores one signed 32-bit offset per case instead of an absolute address,
++     * so nothing relocates it and no 8-byte word names a case label: the base
++     * exists only as a RIP-relative LEA in code. LF_MAX_REL32_BASES bounds the
++     * candidate bases collected from code (a static glibc image has ~49k
++     * data-pointing LEAs), LF_MAX_REL32_TABLE the entries read from one table,
++     * and LF_MAX_REL32_ENTRIES the seeds one module may add. A table ends at
++     * the next base found in the same section, because compilers emit the
++     * tables back to back (glibc's __strncmp_sse2/__strncmp_sse42 share one
++     * delta block); reading past that would reinterpret the next table's
++     * offsets against this base and invent targets. */
++    LF_MAX_REL32_BASES = 262144,
++    LF_MAX_REL32_TABLE = 4096,
++    LF_MAX_REL32_ENTRIES = 65536,
+     /* Hard bound on one synthesised function. Such a function has no st_size,
+      * so lf_synth_bounds walks its bytes from the seed to the first
+      * architectural terminator (the same walk the zero-sized symbol rule uses,
+@@ -182,6 +196,17 @@
+     u64 slot;                       /* guest address of its IRELATIVE GOT slot */
+ };
+ 
++/* The candidate relative-32 jump-table bases found in a module's code, held
++ * ascending and de-duplicated. lf_collect_rel32_bases fills it from the
++ * RIP-relative LEAs the byte scan finds; lf_seed_rel32_tables consumes it. It
++ * is a discovery-time scratch list, not part of Prog: nothing downstream of
++ * discovery reads it, so lift_program drops it with the pass. */
++struct LfBases {
++    u64 *v;                         /* ascending, unique guest addresses */
++    u32 n;
++    u32 cap;
++};
++
+ /* One function skipped because its code uses an instruction the decoder
+  * rejects as a not-yet-implemented CPU feature (VEX/EVEX/AVX/XSAVE): every
+  * such function of a --lift-all survey, and in reachable mode only a candidate
+diff -ruN a/tests/fixtures/jumptable_bad.c b/tests/fixtures/jumptable_bad.c
+--- a/tests/fixtures/jumptable_bad.c	1970-01-01 08:00:00.000000000 +0800
++++ b/tests/fixtures/jumptable_bad.c	2026-12-05 10:34:13.335020419 +0800
+@@ -0,0 +1,55 @@
++/* SPDX-License-Identifier: MIT */
++/* tests/fixtures/jumptable_bad.c — a relative-32 jump table whose only entries
++ * name two bytes into the instruction they point at (the immediate byte of
++ * `mov $0x11223344,%eax`), the negative of tests/fixtures/jumptable.c.
++ *
++ * The base is a real RIP-relative LEA and the entries pass every *static* test
++ * the pass can apply -- they point inside a sized function of an executable
++ * section -- so the lift must accept the shape and succeed. But the target is
++ * not an instruction boundary of the containing function's decode, so it can
++ * never become a block leader: the dispatcher must not invent a case for it,
++ * and the lifted run must stop at the reason-4 trap naming the exact guest
++ * address instead of executing from a guessed offset. This is the reason-4
++ * answer midind_bad pins for an absolute target, in the relative-table spelling.
++ *
++ * There is no native reference: the native binary would really jump into the
++ * middle of an instruction.
++ *
++ * build: gcc -nostdlib -static -no-pie -O1 -fno-pic -fcf-protection=none ...
++ */
++__asm__(
++    ".text\n"
++    ".globl jt_bad\n"
++    ".type jt_bad,@function\n"
++    "jt_bad:\n"
++    "  lea jt_bad_table(%rip), %r10\n"
++    "  movslq (%r10,%rdi,4), %rax\n"
++    "  add %r10, %rax\n"
++    "  jmp *%rax\n"
++    "  nop\n"
++    ".globl jt_bad_label\n"
++    ".type jt_bad_label,@notype\n"
++    "jt_bad_label:\n"
++    "  mov $0x11223344, %eax\n"
++    "  ret\n"
++    ".size jt_bad, . - jt_bad\n"
++
++    ".section .rodata\n"
++    ".align 4\n"
++    "jt_bad_table:\n"
++    "  .long jt_bad_label + 2 - jt_bad_table\n"
++    "  .long jt_bad_label + 2 - jt_bad_table\n"
++    ".text\n"
++);
++
++extern long jt_bad(long);
++
++void _start(void)
++{
++    long rc;
++    (void)jt_bad(0);
++    __asm__ volatile("syscall" : "=a"(rc) : "a"(60L), "D"(1L)
++                     : "rcx", "r11", "memory");
++    for (;;)
++        ;
++}
+diff -ruN a/tests/fixtures/jumptable.c b/tests/fixtures/jumptable.c
+--- a/tests/fixtures/jumptable.c	1970-01-01 08:00:00.000000000 +0800
++++ b/tests/fixtures/jumptable.c	2026-12-05 10:34:13.334020421 +0800
+@@ -0,0 +1,83 @@
++/* SPDX-License-Identifier: MIT */
++/* tests/fixtures/jumptable.c — a relative-32 jump table, the shape a PIE/DSO
++ * compiler emits for a switch and the shape uya-agent's __strncmp_sse2 uses at
++ * 0x88325a (table at 0xa12480):
++ *
++ *     lea    jt_table(%rip),%r10
++ *     movslq (%r10,%rdi,4),%rax
++ *     add    %r10,%rax
++ *     jmp    *%rax
++ *
++ * The table holds *signed 32-bit offsets from its own base*, not absolute
++ * addresses, so no relocation fills it and no 8-byte word in .rodata names a
++ * case: the absolute-pointer scan sees nothing and nothing branches to the
++ * labels. The case labels follow non-terminator instructions (`nop`, `mov`,
++ * `add`), so no branch edge makes them block leaders either. Only
++ * lf_seed_rel32_tables (src/x64/lift/discover.c6) puts them in the dispatcher;
++ * without it the indirect jump traps reason 4 at the first case.
++ *
++ * jt_low sits inside jt_switch and is reached by indices 0, 1 and 3; jt_high
++ * sits inside jt_tail and is reached by index 2 -- an indirect jump into a
++ * *different* function's block, which glibc's shared string tails really do
++ * (the sse2 table's high entries land inside __strncmp_sse42). _start adds
++ * every result to the exit code, so 11 + 11 + 31 + 11 + 31 = 95 proves all
++ * five transfers ran the block the table named.
++ *
++ * build: gcc -nostdlib -static -no-pie -O1 -fno-pic -fcf-protection=none ...
++ */
++__asm__(
++    ".text\n"
++    ".globl jt_switch\n"
++    ".type jt_switch,@function\n"
++    "jt_switch:\n"
++    "  lea jt_table(%rip), %r10\n"
++    "  movslq (%r10,%rdi,4), %rax\n"
++    "  add %r10, %rax\n"
++    "  jmp *%rax\n"
++    "  nop\n"
++    ".globl jt_low\n"
++    ".type jt_low,@notype\n"
++    "jt_low:\n"
++    "  mov $11, %eax\n"
++    "  jmp .Ljt_done\n"
++    ".Ljt_done:\n"
++    "  ret\n"
++    ".size jt_switch, . - jt_switch\n"
++
++    ".globl jt_tail\n"
++    ".type jt_tail,@function\n"
++    "jt_tail:\n"
++    "  mov $7, %eax\n"
++    "  nop\n"
++    ".globl jt_high\n"
++    ".type jt_high,@notype\n"
++    "jt_high:\n"
++    "  mov $31, %eax\n"
++    "  ret\n"
++    ".size jt_tail, . - jt_tail\n"
++
++    ".section .rodata\n"
++    ".align 4\n"
++    "jt_table:\n"
++    "  .long jt_low - jt_table\n"
++    "  .long jt_low - jt_table\n"
++    "  .long jt_high - jt_table\n"
++    "  .long jt_low - jt_table\n"
++    ".text\n"
++);
++
++extern long jt_switch(long);
++extern long jt_tail(void);
++
++void _start(void)
++{
++    long sum = 0;
++    sum += jt_switch(0);
++    sum += jt_switch(1);
++    sum += jt_switch(2);
++    sum += jt_switch(3);
++    sum += jt_tail();
++    __asm__ volatile("syscall" : : "a"(60L), "D"(sum) : "rcx", "r11", "memory");
++    for (;;)
++        ;
++}
+diff -ruN a/tests/run.sh b/tests/run.sh
+--- a/tests/run.sh	2026-12-05 10:09:22.248758239 +0800
++++ b/tests/run.sh	2026-12-05 10:35:25.309848275 +0800
+@@ -342,6 +342,15 @@
+ # (a long straight line of arithmetic), so the seed must stop at its cap with a
+ # clear error instead of decoding into the next function. See section 8q.
+ build_fixture callseed_cap.c callseed_cap
++# jumptable / jumptable_bad: a relative-32 jump table, the PIE/DSO switch
++# shape uya-agent's __strncmp_sse2 dispatches through at 0x88325a (table at
++# 0xa12480): `lea table(%rip),%r10; movslq (%r10,%rdi,4),%rax; add %r10,%rax;
++# jmp *%rax` with signed 32-bit offsets from the table base. No absolute word
++# in .rodata and no branch names a case, so only the relative-32 scan can put
++# the labels in the dispatcher. jumptable_bad's entries point two bytes into an
++# instruction and must stay a reason-4 trap. See section 8r.
++build_fixture jumptable.c jumptable
++build_fixture jumptable_bad.c jumptable_bad
+ if command -v objcopy >/dev/null; then
+     lock cp "$FIXTURES/callseed" "$FIXTURES/callseed_stripped"
+     if lock objcopy --strip-symbol=callseed_inner "$FIXTURES/callseed_stripped"; then
+@@ -3501,6 +3510,166 @@
+     fi
+ fi
+ 
++# --- 8r. jumptable: relative-32 table entries become dispatcher cases ------
++# A PIE/DSO switch table holds signed 32-bit offsets from the table base, so no
++# 8-byte word in .rodata names a case and no branch reaches one: uya-agent's
++# __strncmp_sse2 at 0x88325a dispatches through 0xa12480 this way and trapped
++# reason 4 at 0x8837c0. lf_seed_rel32_tables scans the LEA bases, follows the
++# entries into the executable segment and promotes them as block labels.
++say "jumptable: a relative-32 jump table seeds its case labels"
++if lock ./"$BUILD/x64lang" "$FIXTURES/jumptable" -o "$BUILD/jumptable.ll" \
++        --stats >"$BUILD/jumptable.out" 2>"$BUILD/jumptable.err"; then
++    ok "lifted the relative-32 table: \
++$(grep -o 'functions=[0-9]* instructions=[0-9]* dispatcher=[0-9]*' \
++    "$BUILD/jumptable.err" | head -1)"
++else
++    bad "x64lang refused a relative-32 jump table: $(head -1 "$BUILD/jumptable.err")"
++fi
++jt_low=$(readelf -sW "$FIXTURES/jumptable" \
++    | awk '$4=="NOTYPE" && $8=="jt_low" {print $2; exit}')
++jt_high=$(readelf -sW "$FIXTURES/jumptable" \
++    | awk '$4=="NOTYPE" && $8=="jt_high" {print $2; exit}')
++jt_switch=$(readelf -sW "$FIXTURES/jumptable" \
++    | awk '$4=="FUNC" && $8=="jt_switch" {print $2; exit}')
++jt_tail=$(readelf -sW "$FIXTURES/jumptable" \
++    | awk '$4=="FUNC" && $8=="jt_tail" {print $2; exit}')
++if [ -n "$jt_low" ] && [ -n "$jt_high" ] \
++        && dispatch_has "$BUILD/jumptable.ll" "$((16#$jt_low))" \
++        && dispatch_has "$BUILD/jumptable.ll" "$((16#$jt_high))"; then
++    ok "the dispatcher includes both table targets 0x$jt_low and 0x$jt_high"
++else
++    bad "the dispatcher is missing a relative-32 table target"
++fi
++if ! grep -q "_sub_" "$BUILD/jumptable.ll"; then
++    ok "a table target inside a sized function was not seeded as a new function"
++else
++    bad "a mid-function table target became a separate lifted function"
++fi
++jt_switch_case=0
++if [ -n "$jt_switch" ] && [ -n "$jt_low" ] \
++        && awk -v f="define internal void @x64_${jt_switch}_jt_switch(ptr %st) {" \
++               -v c="i64 $((16#$jt_low)), label %L$((16#$jt_low))" \
++            'index($0,f)==1 {inf=1} inf&&index($0,c) {found=1} inf&&/^}/ {exit}
++             END{exit found?0:1}' "$BUILD/jumptable.ll"; then
++    jt_switch_case=1
++fi
++jt_tail_case=0
++if [ -n "$jt_tail" ] && [ -n "$jt_high" ] \
++        && awk -v f="define internal void @x64_${jt_tail}_jt_tail(ptr %st) {" \
++               -v c="i64 $((16#$jt_high)), label %L$((16#$jt_high))" \
++            'index($0,f)==1 {inf=1} inf&&index($0,c) {found=1} inf&&/^}/ {exit}
++             END{exit found?0:1}' "$BUILD/jumptable.ll"; then
++    jt_tail_case=1
++fi
++if [ "$jt_switch_case" -eq 1 ] && [ "$jt_tail_case" -eq 1 ]; then
++    ok "each containing function switches on %st.rip to its own table label"
++else
++    bad "a containing function has no resume case for its relative-32 label"
++fi
++if [ -f "$BUILD/jumptable.ll" ] && command -v opt >/dev/null; then
++    if lock opt -passes=verify -disable-output "$BUILD/jumptable.ll" \
++            2>"$BUILD/jumptable.verify"; then
++        ok "LLVM verifier accepts jumptable.ll"
++    else
++        cat "$BUILD/jumptable.verify"
++        bad "jumptable.ll does not verify"
++    fi
++fi
++jt_native_rc=0
++"$FIXTURES/jumptable" || jt_native_rc=$?
++if lock ./scripts/build-wasm.sh --native "$BUILD/jumptable.ll" \
++        "$BUILD/jumptable.native" >"$BUILD/jumptable-link.log" 2>&1; then
++    jt_lifted_rc=0
++    lock "$BUILD/jumptable.native" || jt_lifted_rc=$?
++    if [ "$jt_native_rc" -eq "$jt_lifted_rc" ] && [ "$jt_lifted_rc" -eq 95 ]; then
++        ok "the table transfers ran: native and lifted both exit 95"
++    else
++        bad "jumptable exit codes differ or are not 95: \
++native=$jt_native_rc lifted=$jt_lifted_rc"
++    fi
++else
++    cat "$BUILD/jumptable-link.log"
++    bad "build-wasm.sh --native failed on jumptable"
++fi
++if lock ./scripts/build-wasm.sh "$BUILD/jumptable.ll" "$BUILD/jumptable.wasm" \
++        >"$BUILD/jumptable-wasm.log" 2>&1; then
++    if lock "$NODE" tests/run_host.mjs "$BUILD/jumptable.wasm" \
++            --expect-exit 95 --expect-out "$EXPECTED/empty.out" \
++            --save-out "$BUILD/jumptable.wasm.out" \
++            >"$BUILD/jumptable.host.log" 2>&1; then
++        ok "wasm32 ran the table targets and exited 95"
++    else
++        cat "$BUILD/jumptable.host.log"
++        bad "wasm32 jumptable did not exit 95"
++    fi
++else
++    cat "$BUILD/jumptable-wasm.log"
++    bad "build-wasm.sh could not build jumptable.wasm"
++fi
++
++# --- 8r1. jumptable_bad: an entry into an instruction is never a block -----
++say "jumptable_bad: a table entry into an instruction is still a reason-4 trap"
++if lock ./"$BUILD/x64lang" "$FIXTURES/jumptable_bad" \
++        -o "$BUILD/jumptable_bad.ll" --stats >"$BUILD/jumptable_bad.out" \
++        2>"$BUILD/jumptable_bad.err"; then
++    ok "lifted the relative-32 table without guessing a run-time target"
++else
++    bad "x64lang refused a valid relative-32 table: \
++$(head -1 "$BUILD/jumptable_bad.err")"
++fi
++jt_bad_label=$(readelf -sW "$FIXTURES/jumptable_bad" \
++    | awk '$4=="NOTYPE" && $8=="jt_bad_label" {print $2; exit}')
++jt_bad_hex=""
++[ -n "$jt_bad_label" ] && jt_bad_hex=$(printf '%016x' "$((16#$jt_bad_label + 2))")
++if [ -n "$jt_bad_hex" ] \
++        && ! grep -q "i64 $((16#$jt_bad_hex)), label %" "$BUILD/jumptable_bad.ll" \
++        && ! grep -q "L$((16#$jt_bad_hex))" "$BUILD/jumptable_bad.ll"; then
++    ok "no block case or label was invented for mid-instruction 0x$jt_bad_hex"
++else
++    bad "a mid-instruction table entry 0x${jt_bad_hex:-?} became a block leader"
++fi
++if [ -f "$BUILD/jumptable_bad.ll" ] && command -v opt >/dev/null; then
++    if lock opt -passes=verify -disable-output "$BUILD/jumptable_bad.ll" \
++            2>"$BUILD/jumptable_bad.verify"; then
++        ok "LLVM verifier accepts jumptable_bad.ll"
++    else
++        cat "$BUILD/jumptable_bad.verify"
++        bad "jumptable_bad.ll does not verify"
++    fi
++fi
++if lock ./scripts/build-wasm.sh --native "$BUILD/jumptable_bad.ll" \
++        "$BUILD/jumptable_bad.native" >"$BUILD/jumptable_bad-link.log" 2>&1; then
++    jt_bad_lifted_rc=0
++    lock "$BUILD/jumptable_bad.native" 2>"$BUILD/jumptable_bad.run.err" \
++        || jt_bad_lifted_rc=$?
++    if [ "$jt_bad_lifted_rc" -eq 132 ] && [ -n "$jt_bad_hex" ] \
++            && grep -q "guest trap at 0x$jt_bad_hex reason 4" \
++                    "$BUILD/jumptable_bad.run.err"; then
++        ok "the lifted run reported the exact unknown target 0x$jt_bad_hex (reason 4)"
++    else
++        bad "jumptable_bad did not report reason 4 at 0x${jt_bad_hex:-?}: \
++lifted=$jt_bad_lifted_rc $(head -1 "$BUILD/jumptable_bad.run.err")"
++    fi
++else
++    cat "$BUILD/jumptable_bad-link.log"
++    bad "build-wasm.sh --native failed on jumptable_bad"
++fi
++if lock ./scripts/build-wasm.sh "$BUILD/jumptable_bad.ll" \
++        "$BUILD/jumptable_bad.wasm" >"$BUILD/jumptable_bad-wasm.log" 2>&1; then
++    if lock "$NODE" tests/run_host.mjs "$BUILD/jumptable_bad.wasm" \
++            --expect-exit 132 \
++            --expect-err-regex "guest trap at 0x$jt_bad_hex reason 4" \
++            >"$BUILD/jumptable_bad.host.log" 2>&1; then
++        ok "wasm32 reported the same reason-4 trap at 0x$jt_bad_hex"
++    else
++        cat "$BUILD/jumptable_bad.host.log"
++        bad "wasm32 jumptable_bad did not report reason 4"
++    fi
++else
++    cat "$BUILD/jumptable_bad-wasm.log"
++    bad "build-wasm.sh could not build jumptable_bad.wasm"
++fi
++
+ # --- 9. unsupported input is refused, with an address ---------------------
+ say "badop: an opcode outside the subset must be a hard error"
+ start_addr=$(nm "$FIXTURES/badop" | awk '$3=="_start"{print $1}')

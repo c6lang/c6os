@@ -60,6 +60,11 @@
     "https://cloudflare-dns.com/dns-query",
     "https://1.1.1.1/dns-query"
   ];
+  var DEFAULT_DNS_TCP = ["1.1.1.1", "8.8.8.8"];
+  var DNS_TCP_PORT = 53;
+  var DNS_TCP_TIMEOUT_MS = 6e3;
+  var DNS_TCP_MAX_BYTES = 65535 + 2;
+  var DNS_HEADER_BYTES = 12;
   var ctrl = null;
   var reqArea = null;
   var resArea = null;
@@ -81,6 +86,10 @@
     dohOk: 0,
     dohFailed: 0,
     dohVia: "",
+    dnsTcpAttempts: 0,
+    dnsTcpOk: 0,
+    dnsTcpFailed: 0,
+    dnsTcpVia: "",
     dnsQueries: 0,
     dnsAnswers: 0,
     lastQname: "",
@@ -301,7 +310,7 @@
     if (!endpoints.length) {
       noteError("doh not configured");
       stats.dohFailed++;
-      return { answers: [], rcode: 2, via: "" };
+      return { answers: [], rcode: 2, answered: false, via: "" };
     }
     for (const endpoint of endpoints) {
       let url;
@@ -325,7 +334,9 @@
         const json = await res.json();
         const via = res.headers.get("x-b2-doh-transport") || url.host;
         stats.dohVia = via;
-        if (json && json.Status === 3) return { answers: [], rcode: 3, via };
+        if (json && json.Status === 3) {
+          return { answers: [], rcode: 3, answered: true, via };
+        }
         const wantType = type === "AAAA" ? 28 : 1;
         const answers = [];
         for (const record of Array.isArray(json && json.Answer) ? json.Answer : []) {
@@ -334,7 +345,8 @@
           if (type === "AAAA" ? isIPv6(value) : isIPv4(value)) answers.push(value);
         }
         stats.dohOk++;
-        return { answers, rcode: 0, via };
+        const rcode = json && Number.isInteger(json.Status) ? json.Status & 15 : 0;
+        return { answers, rcode, answered: true, via };
       } catch (error) {
         stats.dohFailed++;
         noteError("doh " + url.host + ": " + (error && (error.message || error)));
@@ -342,7 +354,181 @@
         clearTimeout(timer);
       }
     }
-    return { answers: [], rcode: 2, via: "" };
+    return { answers: [], rcode: 2, answered: false, via: "" };
+  }
+  function dnsTcpServers() {
+    if (!config) return DEFAULT_DNS_TCP;
+    if (Array.isArray(config.dnsTcpServers)) {
+      return config.dnsTcpServers.filter((item) => typeof item === "string" && item);
+    }
+    return DEFAULT_DNS_TCP;
+  }
+  function dnsTcpTimeout() {
+    const value = Number(config && config.dnsTcpTimeoutMs);
+    return Number.isFinite(value) && value > 0 ? Math.min(Math.round(value), 3e4) : DNS_TCP_TIMEOUT_MS;
+  }
+  function parseDnsTcpServer(entry) {
+    const text = String(entry == null ? "" : entry).trim();
+    if (!text) return null;
+    let host = text;
+    let port = DNS_TCP_PORT;
+    const colon = text.lastIndexOf(":");
+    const isBracketed = text.startsWith("[") && text.indexOf("]") > 0;
+    if (colon > 0 && (isBracketed || text.indexOf(":") === colon)) {
+      const candidate = Number(text.slice(colon + 1));
+      if (Number.isInteger(candidate) && candidate > 0 && candidate <= 65535) {
+        host = text.slice(0, colon);
+        port = candidate;
+      }
+    }
+    if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+    if (!host || host.length > 253) return null;
+    if (!isIPv4(host) && !isIPv6(host)) {
+      if (host.startsWith("-") || host.includes("..")) return null;
+      if (!/^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/i.test(host)) return null;
+    }
+    return { host, port };
+  }
+  function dnsOrder() {
+    const pinned = String(config && config.dnsOrder || "").toLowerCase();
+    if (pinned === "tcp") return ["tcp", "doh"];
+    if (pinned === "doh") return ["doh", "tcp"];
+    return Array.isArray(config && config.dohEndpoints) ? ["doh", "tcp"] : ["tcp", "doh"];
+  }
+  function dnsReplyProblem(reply, question) {
+    if (reply.length < DNS_HEADER_BYTES) return "short DNS reply (" + reply.length + " bytes)";
+    if (!(reply[2] & 128)) return "reply has QR=0";
+    const id = reply[0] << 8 | reply[1];
+    if (id !== question.id) return "id mismatch (" + id + " != " + question.id + ")";
+    let parsed;
+    try {
+      parsed = parseDnsQuestion(reply);
+    } catch (error) {
+      return "bad reply question: " + (error && error.message);
+    }
+    if (parsed.qtype !== question.qtype || parsed.qclass !== question.qclass) {
+      return "qtype/qclass mismatch";
+    }
+    if (parsed.name.toLowerCase() !== question.name.toLowerCase()) {
+      return "qname mismatch (" + parsed.name + " != " + question.name + ")";
+    }
+    return "";
+  }
+  function concatBytes(a, b) {
+    if (!a.length) return b;
+    if (!b.length) return a;
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    return out;
+  }
+  function dnsTcpExchange(server, query, question, timeoutMs) {
+    return new Promise((resolve) => {
+      let ws = null;
+      let settled = false;
+      let timer = null;
+      let buffered = new Uint8Array(0);
+      const settle = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (ws) {
+          try {
+            ws.close();
+          } catch (_) {
+          }
+          ws = null;
+        }
+        resolve(value);
+      };
+      let url;
+      try {
+        url = relayUrlFor(server.host, server.port);
+      } catch (error) {
+        settle({ ok: false, error: "no relay: " + (error && error.message) });
+        return;
+      }
+      try {
+        ws = new WebSocket(url);
+      } catch (error) {
+        settle({ ok: false, error: "WebSocket ctor: " + (error && error.message) });
+        return;
+      }
+      ws.binaryType = "arraybuffer";
+      timer = setTimeout(() => {
+        settle({ ok: false, error: "no DNS reply within " + timeoutMs + " ms" });
+      }, timeoutMs);
+      ws.onopen = () => {
+        const framed = new Uint8Array(2 + query.length);
+        framed[0] = query.length >>> 8 & 255;
+        framed[1] = query.length & 255;
+        framed.set(query, 2);
+        try {
+          ws.send(framed);
+        } catch (error) {
+          settle({ ok: false, error: "send failed: " + (error && error.message) });
+        }
+      };
+      ws.onmessage = (event) => {
+        if (settled || typeof event.data === "string") return;
+        buffered = concatBytes(buffered, new Uint8Array(event.data));
+        if (buffered.length < 2) return;
+        const length = buffered[0] << 8 | buffered[1];
+        if (length < DNS_HEADER_BYTES || length > DNS_TCP_MAX_BYTES - 2) {
+          settle({ ok: false, error: "bad length prefix " + length });
+          return;
+        }
+        if (buffered.length < 2 + length) return;
+        const message = buffered.slice(2, 2 + length);
+        const problem = dnsReplyProblem(message, question);
+        if (problem) {
+          settle({ ok: false, error: problem });
+          return;
+        }
+        settle({ ok: true, message });
+      };
+      ws.onerror = () => {
+        settle({ ok: false, error: "relay websocket error" });
+      };
+      ws.onclose = (event) => {
+        settle({
+          ok: false,
+          error: "relay closed before the DNS reply (code " + (event && event.code || 0) + ")"
+        });
+      };
+    });
+  }
+  async function dnsTcpResolve(query, question) {
+    const servers = dnsTcpServers();
+    if (!servers.length) return null;
+    if (!relayBase()) return null;
+    const timeoutMs = dnsTcpTimeout();
+    for (const entry of servers) {
+      const server = parseDnsTcpServer(entry);
+      if (!server) {
+        stats.dnsTcpFailed++;
+        noteError("dns-tcp bad server " + String(entry).slice(0, 60));
+        continue;
+      }
+      const via = server.host + ":" + server.port;
+      stats.dnsTcpAttempts++;
+      const started = Date.now();
+      const result = await dnsTcpExchange(server, query, question, timeoutMs);
+      if (result.ok) {
+        stats.dnsTcpOk++;
+        stats.dnsTcpVia = via;
+        const ancount = result.message[6] << 8 | result.message[7];
+        if (ancount > 0) stats.dnsAnswers++;
+        pushEvent("dnsTcp", -1, Date.now() - started, via + " " + result.message.length + "B");
+        return result.message;
+      }
+      stats.dnsTcpFailed++;
+      noteError("dns-tcp " + via + ": " + result.error);
+    }
+    return null;
   }
   async function answerDns(queryBytes, sock) {
     const query = new Uint8Array(queryBytes);
@@ -360,12 +546,22 @@
     if (!qtype) {
       return buildDnsReply(question, [], 0);
     }
-    const result = await dohLookup(question.name, qtype);
-    if (result.answers.length) stats.dnsAnswers++;
-    if (result.rcode !== 0 || !result.answers.length) {
-      noteError("dns " + question.name + " " + qtype + " rcode=" + result.rcode);
+    for (const transport of dnsOrder()) {
+      if (transport === "tcp") {
+        const raw = await dnsTcpResolve(query, question);
+        if (raw) return raw;
+        continue;
+      }
+      const result = await dohLookup(question.name, qtype);
+      if (!result.answered || result.rcode === 2) continue;
+      if (result.answers.length) stats.dnsAnswers++;
+      if (result.rcode !== 0 || !result.answers.length) {
+        noteError("dns " + question.name + " " + qtype + " rcode=" + result.rcode);
+      }
+      return buildDnsReply(question, result.answers, result.rcode);
     }
-    return buildDnsReply(question, result.answers, result.rcode);
+    noteError("dns " + question.name + " " + qtype + " failed on every transport");
+    return buildDnsReply(question, [], 2);
   }
   function relayBase() {
     let base = String(config && config.relayUrl || "").trim().replace(/\/+$/, "");

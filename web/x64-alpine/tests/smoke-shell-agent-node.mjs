@@ -203,8 +203,19 @@ try {
 	};
 	console.log('counters=' + JSON.stringify(counters));
 
-	if (imports.length !== 1 || imports[0].module !== 'linux' || imports[0].name !== 'syscall') {
-		failures.push('agent imports not exactly linux.syscall');
+	/* Accepted agent shapes: the old baked-argv artifact imports only
+	 * linux.syscall, the host-argv build adds the four process-string
+	 * imports so the guest builtin's argv/environ reach the module. */
+	const importNames = imports.map((x) => x.module + '.' + x.name);
+	const hostArgvImports = new Set([
+		'env.__x64_host_argc', 'env.__x64_host_envc',
+		'env.__x64_host_arg', 'env.__x64_host_env',
+	]);
+	const bakedArgv = importNames.length === 1 && importNames[0] === 'linux.syscall';
+	const hostArgv = importNames.length === 5 && importNames[0] === 'linux.syscall' &&
+		importNames.slice(1).every((n) => hostArgvImports.has(n));
+	if (!bakedArgv && !hostArgv) {
+		failures.push('agent imports not linux.syscall[:host argv]: ' + importNames.join(','));
 	}
 	if (reply.rc !== 0) failures.push('worker rc=' + reply.rc);
 	if (!runs.length) failures.push('no module run recorded');

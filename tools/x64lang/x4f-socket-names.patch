@@ -1,0 +1,127 @@
+x4f-socket-names.patch — x64lang guest runtime: forward bind(49),
+getsockname(51) and getpeername(52) to the c6os `linux.syscall` import.
+
+Why: on the x64-alpine page `nslookup example.com` died with
+    nslookup: bind: Function not implemented
+because __x64_syscall()'s X64_LINUX_ABI allowlist stops at `default: return
+X64_ENOSYS` and has no case for 49/51/52 (socket/connect/sendto/recvfrom/
+setsockopt/getsockopt are listed, bind/listen/accept/getsockname/getpeername are
+not).  The adapter side is implemented and covered
+(web/x64-alpine/web/adapter.mjs sysBind/sysGetsockname/sysGetpeername,
+web/x64-alpine/tests/check-bind-node.mjs), so the guest only has to forward the
+numbers: the adapter answers from its own per-fd name record plus the bridge's
+documented no-op bind().
+
+Apply to the tree the shipped guest is built from.  That tree must already
+carry linux-abi-variant.patch and the x4d-* patches in this directory; this
+patch only touches the `#ifdef X64_LINUX_ABI` block and adds no local policy:
+
+    cd <x64lang-clone>
+    patch -p1 --dry-run < tools/x64lang/x4f-socket-names.patch   # or git apply --check
+    patch -p1         < tools/x64lang/x4f-socket-names.patch
+
+What changes after a guest rebuild (the receiving side is already proven by the
+adapter's dispatch-level test cases, which need no rebuild):
+  - bind(49) crosses with the guest sockaddr as a wasm linear-memory offset and
+    its addrlen.  The adapter records the local name and returns 0, or its own
+    -errno (EINVAL for a rebind/wrong family/short record, EFAULT for a bad
+    pointer, EBADF for a non-socket fd, EADDRNOTAVAIL for an address this
+    sandbox cannot own).
+  - getsockname(51)/getpeername(52) cross with both output buffers.  The
+    adapter writes the sockaddr_in and the real length back through them, and
+    answers -ENOTCONN until the socket is connected.
+  - listen(50)/accept(43) stay -ENOSYS: the relay protocol is client-only, so
+    there is no server side to fake.
+
+Pointer discipline: every guest pointer goes through x64_check_range() before
+x64_addr(); bind's record uses the in-pointer translation, the two name calls
+use x64_out_ptr()/x64_out_ok() because they store into the guest.  The adapter
+only ever sees linear offsets, exactly like connect(42)/recvfrom(45).
+
+--- a/wasm/x64_runtime.c
++++ b/wasm/x64_runtime.c
+@@ -274,6 +274,9 @@
+ #define X64_NR_CLONE3       435
+ #define X64_NR_SOCKET        41
+ #define X64_NR_CONNECT       42
++#define X64_NR_BIND          49
++#define X64_NR_GETSOCKNAME   51
++#define X64_NR_GETPEERNAME   52
+ #define X64_NR_SENDTO        44
+ #define X64_NR_RECVFROM      45
+ #define X64_NR_SETSOCKOPT    54
+@@ -3654,6 +3657,61 @@
+                                0, 0, 0);
+ }
+ 
++/* bind(49), getsockname(51) and getpeername(52).
++ *
++ * The wasm-load c6os build has no kernel-side socket names: the wasm-linux ABI
++ * entry (abi/wasm-linux/wasm_syscall.c6) is a closed list that answers -ENOSYS
++ * for these numbers, and linux/socket.c's INET name functions are compiled out
++ * under C6OS_NET=0. The x64-alpine adapter therefore keeps the local/peer name
++ * of every socket fd it handed out (see web/x64-alpine/web/adapter.mjs). These
++ * three cases only marshal the guest pointers:
++ *
++ *   bind         the sockaddr is an *input* record (x64_addr); the caller's
++ *                full addrlen crosses so the adapter can validate the family
++ *                and reject a length that cannot hold that family.
++ *   getsockname  sockaddr and socklen_t are *output* buffers; the caller's
++ *   getpeername  capacity is read here first (Linux reads it before the call)
++ *                and the adapter writes back the real size.
++ *
++ * Nothing is decided locally: the adapter's -errno (EINVAL/EFAULT/EBADF/
++ * EADDRNOTAVAIL/ENOTCONN/ENOSYS) crosses to the guest unchanged, so this patch
++ * stays a pure forwarder.
++ */
++static i64 sys_bind(i64 fd, i64 addr, i64 addrlen)
++{
++    if (fd < 0 || fd > 0xffff)
++        return X64_EBADF;
++    if (addrlen < X64_SOCKADDR_IN || addrlen > X64_SOCKADDR_MAX)
++        return X64_EINVAL;
++    if (addr == 0)
++        return X64_EFAULT;
++    x64_check_range(addr, addrlen);
++    return __x64_linux_syscall(X64_NR_BIND, fd,
++                               linux_offset(x64_addr(addr, addrlen)), addrlen,
++                               0, 0, 0);
++}
++
++static i64 sys_sockname(i64 nr, i64 fd, i64 addr, i64 addrlenp)
++{
++    u64 want;
++
++    if (fd < 0 || fd > 0xffff)
++        return X64_EBADF;
++    if (addr == 0 || addrlenp == 0)
++        return X64_EFAULT;
++    x64_check_range(addrlenp, 4);
++    want = load_u32_le((const unsigned char *)x64_addr(addrlenp, 4));
++    if (want < 2 || want > X64_SOCKADDR_MAX)
++        return X64_EINVAL;
++    x64_check_range(addr, (i64)want);
++    if (!x64_out_ok((u64)addr, want) || !x64_out_ok((u64)addrlenp, 4))
++        return X64_EFAULT;
++    return __x64_linux_syscall(nr, fd,
++                               linux_offset(x64_out_ptr(addr, (i64)want)),
++                               linux_offset(x64_out_ptr(addrlenp, 4)),
++                               0, 0, 0);
++}
++
+ static i64 sys_sendto(i64 fd, i64 buf, i64 len, i64 flags, i64 addr,
+                       i64 addrlen)
+ {
+@@ -3987,6 +4045,12 @@
+         return sys_socket(a1, a2, a3);
+     case X64_NR_CONNECT:
+         return sys_connect(a1, a2, a3);
++    case X64_NR_BIND:
++        return sys_bind(a1, a2, a3);
++    case X64_NR_GETSOCKNAME:
++        return sys_sockname(X64_NR_GETSOCKNAME, a1, a2, a3);
++    case X64_NR_GETPEERNAME:
++        return sys_sockname(X64_NR_GETPEERNAME, a1, a2, a3);
+     case X64_NR_SENDTO:
+         return sys_sendto(a1, a2, a3, a4, a5, a6);
+     case X64_NR_RECVFROM:

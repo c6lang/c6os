@@ -357,16 +357,19 @@ FORKSHIM_SHA="$(sha256_file "${TOOLS_DIR}/forkshim.c")"
 # inventory at the pinned 48 names if BusyBox ever adds the standalone-shell
 # `busybox` table entry again; 0003-* makes ash's normal exit (EXEXIT/EXEND)
 # leave via _exit() instead of the unsupported longjmp().
-# x4d-ash-fork.patch documents the *x86_64-linux-musl* BusyBox tree used by the
-# x64lang lift in web/x64-alpine, where a real fork/exec process model is
-# wanted.  It is intentionally not part of the wasm32 build (whose single
-# process model and 0003 semantics must stay unchanged), so skip x4d-* here.
+# x4d-ash-fork.patch and x4e-tty-repoll.patch document the *x86_64-linux-musl*
+# BusyBox tree used by the x64lang lift in web/x64-alpine, where a real
+# fork/exec process model and ash line editing are wanted.  They are
+# intentionally not part of the wasm32 build (whose single process model and
+# 0003 semantics must stay unchanged), so skip the whole x4[de]-* family here.
+# x4e's diff header carries the feature tree's own paths, so it is applied with
+# `patch -p4` (see README.md), not the -p1 below.
 PATCH_DIR="${TOOLS_DIR}/busybox-patches"
 PATCHES=()
 if [ -d "${PATCH_DIR}" ]; then
   while IFS= read -r p; do PATCHES+=("${p}"); done \
     < <(find "${PATCH_DIR}" -maxdepth 1 -name '*.patch' -type f \
-         ! -name 'x4d-*.patch' | LC_ALL=C sort)
+         ! -name 'x4[de]-*.patch' | LC_ALL=C sort)
 fi
 PATCH_SHA=""
 if [ "${#PATCHES[@]}" -gt 0 ]; then

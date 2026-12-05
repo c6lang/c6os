@@ -16,7 +16,27 @@
  * The VFS keeps a per-instance cwd and umask: relative paths resolve against
  * the cwd (or an open directory fd), and mkdir/open(O_CREAT) get their mode
  * masked by umask, exactly like Linux.
+ *
+ * Descriptor numbers are a *recycled* space, not a monotonic counter.  The
+ * c6os kernel stores every guest descriptor in a WASM_FD_MAX-entry row
+ * (abi/wasm-linux/wasm_abi.h: 256 entries, valid indices 0..255) and answers
+ * fd_obj()/fd_mark() outside that range with -EBADF, so a host fd >= 256 is a
+ * number the kernel refuses: read(256)/close(256) fail, and the guest sees
+ * files it just opened as "Bad file descriptor".  A long-running BusyBox app
+ * (top refreshes /proc on every screen, ls/sort/grep open their inputs) used
+ * to walk past that limit after ~250 opens.  close(2) therefore returns the
+ * number to a free list and the next open/reserve takes the lowest free one --
+ * Linux's rule, deterministic, and it keeps the numbers far below the kernel's
+ * own top-down dup() range.  The pool hands out -EMFILE once all 256 slots are
+ * taken instead of producing numbers the kernel cannot represent.
+ *
+ * After the manifest entries are loaded, `image-extra.mjs` installs the extra
+ * read-only nodes the page needs on top of the stock Alpine rootfs
+ * (/etc/resolv.conf, /usr/bin/curl, the curl() append to /etc/profile).  They
+ * live in this same table, so every path lookup below sees them.
  */
+
+import { installImageExtras } from './image-extra.mjs';
 
 const S_IFMT = 0o170000;
 const S_IFREG = 0o100000;
@@ -35,6 +55,12 @@ const AT_SYMLINK_NOFOLLOW = 0x100;
 const AT_REMOVEDIR = 0x200;
 const AT_EMPTY_PATH = 0x1000;
 const RENAME_NOREPLACE = 1;
+
+/* Host descriptor space.  0/1/2 belong to the kernel's std fds, and the kernel
+ * indexes its per-process fd row with the host number, so nothing >= FD_MAX
+ * (WASM_FD_MAX in abi/wasm-linux/wasm_abi.h) may ever be handed to the guest. */
+const FD_FIRST = 3;
+const FD_MAX = 256;
 
 const E = {
 	EPERM: -1, ENOENT: -2, EBADF: -9, EACCES: -13, EFAULT: -14, EEXIST: -17,
@@ -175,7 +201,13 @@ export class ImageFs {
 		this.blob = blob instanceof Uint8Array ? blob : new Uint8Array(blob);
 		this.nodes = new Map();
 		this.writable = manifest.writable.map(norm);
-		this.nextFd = 3;
+		/* Host fd pool: `nextFd` is the high-water mark, `freeFds` holds the
+		 * numbers released by close(2) in ascending order, and `reservedFds`
+		 * marks numbers handed out by reserveFd() (sockets / control sockets)
+		 * that have no entry in `fds` but are still taken. */
+		this.nextFd = FD_FIRST;
+		this.freeFds = [];
+		this.reservedFds = new Set();
 		this.nextIno = 100;
 		this.fds = new Map();
 		this.tmpfiles = new Map(); // path -> Uint8Array (tmpfs regular files)
@@ -202,6 +234,10 @@ export class ImageFs {
 			}
 			this.nodes.set(node.path, node);
 		}
+		/* Synthetic read-only nodes on top of the image (see image-extra.mjs).
+		 * They are ordinary table rows, so lookup/stat/open/access/getdents64
+		 * resolve them; image.bin and manifest.json stay untouched. */
+		installImageExtras(this);
 	}
 
 	get cwd() { return this.cwdByPid ? (this.cwdByPid.get(this.procPid) ?? '/') : '/'; }
@@ -330,8 +366,44 @@ export class ImageFs {
 		}
 	}
 
+	/* ---- host descriptor pool ------------------------------------------- */
+	/* Lowest free descriptor, or -1 when the space is full.  The free list is
+	 * kept sorted, so a released number is reused before the high-water mark
+	 * moves -- Linux's "lowest unused fd" rule. */
+	allocFdNum() {
+		const free = this.freeFds;
+		while (free.length > 0) {
+			const fd = free.shift();
+			if (this.fds.has(fd) || this.reservedFds.has(fd)) continue;
+			return fd;
+		}
+		if (this.nextFd < FD_MAX) {
+			const fd = this.nextFd;
+			this.nextFd += 1;
+			return fd;
+		}
+		return -1;
+	}
+
+	/* Put a descriptor number back, once, keeping the list ascending. */
+	pushFreeFd(fd) {
+		fd = fd | 0;
+		if (fd < FD_FIRST || fd >= FD_MAX) return;
+		const free = this.freeFds;
+		let lo = 0;
+		let hi = free.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >> 1;
+			if (free[mid] < fd) lo = mid + 1;
+			else hi = mid;
+		}
+		if (free[lo] === fd) return;              /* already free */
+		free.splice(lo, 0, fd);
+	}
+
 	allocFd(entry) {
-		const fd = this.nextFd++;
+		const fd = this.allocFdNum();
+		if (fd < 0) return E.EMFILE;
 		this.fds.set(fd, entry);
 		return fd;
 	}
@@ -339,9 +411,38 @@ export class ImageFs {
 	/* Reserve a guest-visible fd without a backing table entry.  c6os uses the
 	 * host fd returned by c6_wasm_socket_open() (and the adapter's no-relay
 	 * control sockets) as the guest fd, so those numbers must come from the
-	 * same monotonic allocator as open(2) or a socket would shadow a file. */
+	 * same pool as open(2) or a socket would shadow a file.  A full pool is
+	 * reported as -EMFILE, which socket(2)/openat(2) pass straight to the
+	 * guest. */
 	reserveFd() {
-		return this.nextFd++;
+		const fd = this.allocFdNum();
+		if (fd < 0) return E.EMFILE;
+		this.reservedFds.add(fd);
+		return fd;
+	}
+
+	/* Release a number reserved by reserveFd().  The adapter calls this when a
+	 * socket (or a control socket) is closed: the kernel's c6_wasm_socket_close
+	 * path never touches this table, so without it every socket would leak a
+	 * descriptor for the lifetime of the page.  Returns true when the number
+	 * belonged to this pool. */
+	releaseFd(fd) {
+		fd = fd | 0;
+		if (!this.reservedFds.delete(fd)) return false;
+		this.pushFreeFd(fd);
+		return true;
+	}
+
+	/* Number of free descriptors left (before the high-water mark is used up).
+	 * Cheap, and used by the acceptance test to assert the pool is recycled. */
+	fdCounts() {
+		return {
+			open: this.fds.size,
+			reserved: this.reservedFds.size,
+			free: this.freeFds.length,
+			highWater: this.nextFd,
+			limit: FD_MAX,
+		};
 	}
 
 	/* ---- host channel: c6_wasm_fs_* ------------------------------------- */
@@ -450,9 +551,15 @@ export class ImageFs {
 		return len;
 	}
 
+	/* close(2) on a file/directory fd.  The number goes back to the pool
+	 * exactly once: a second close finds no table entry (and no reservation)
+	 * and answers -EBADF without touching the free list, so a stale close can
+	 * never hand the same number to two opens.  A reserved socket number is
+	 * not a file fd here either -- close(2) for it travels the socket path. */
 	close(fd) {
-		if (!this.fds.has(fd)) return E.EBADF;
-		this.fds.delete(fd);
+		fd = fd | 0;
+		if (!this.fds.delete(fd)) return E.EBADF;
+		this.pushFreeFd(fd);
 		return 0;
 	}
 

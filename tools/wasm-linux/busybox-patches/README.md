@@ -2,10 +2,11 @@
 
 `build-busybox.sh` extracts a pristine BusyBox 1.38.0 tree under
 `build/wasm-linux/busybox-src/` and applies every `*.patch` here (sorted by
-name, `patch -p1`) before configuring, except the `x4d-*.patch` files, which
-belong to the separate x86_64-musl source tree used by the x64lang lift (see
-the last section). The tarball and any vendored source are never modified; the
-patch hash is part of `busybox.stamp`, so editing a patch forces a rebuild.
+name, `patch -p1`) before configuring, except the `x4d-*.patch` and
+`x4e-*.patch` files, which belong to the separate x86_64-musl source tree used
+by the x64lang lift (see the last sections). The tarball and any vendored source
+are never modified; the patch hash is part of `busybox.stamp`, so editing a
+patch forces a rebuild.
 
 ## 0001-ash-cd-report-error-without-longjmp.patch
 
@@ -110,12 +111,16 @@ the right status (`trap 'exit 5' EXIT; exit 3` still exits 5).
 
 ## x4d-ash-fork.patch (x64lang x86_64-musl flavour, not applied here)
 
-This patch records the BusyBox source changes behind
-`web/x64-alpine/build/busybox-sh-uya.wasm` (X4d, 1,821,030 B, sha256
-`3855ea37...`), which is built with the **x86_64-linux-musl** target and then
-lifted to wasm32 by x64lang.  It is *not* used by `build-busybox.sh`; the build
-script skips `x4d-*.patch` on purpose because the wasm32 artifact stays a
-single-process image and relies on `0003-ash-exit-without-longjmp.patch`.
+This patch records the BusyBox source changes behind the x64lang guest that
+first shipped as `web/x64-alpine/build/busybox-sh-uya.wasm` (11,055,149 B,
+sha256 `5213d6728cec83eff1f9899768dd6784f57afae0aa6875be61299750ac8b5ebb`; that
+build is now **superseded** by the `x4e-*` tty fix, i.e. the current
+11,055,688 B / sha256
+`90f67937f5449c4983a8e417800281326411a4c1405b3e8111817648bc9901d2`). It is built
+with the **x86_64-linux-musl** target and then lifted to wasm32 by x64lang.  It
+is *not* used by `build-busybox.sh`; the build script skips `x4d-*.patch` on
+purpose because the wasm32 artifact stays a single-process image and relies on
+`0003-ash-exit-without-longjmp.patch`.
 
 Against pristine BusyBox 1.38.0 it changes:
 
@@ -129,10 +134,98 @@ Against pristine BusyBox 1.38.0 it changes:
   (`exit_group`) directly instead of `raise_exception(EXEXIT)`, because the
   x64lang lift cannot unwind ash's `longjmp()` exception path (the saved target
   is observed as a bad guest address).
+- `shell/ash.c`, the `uya-agent` builtin's arguments: the module-run syscall
+  now carries the command's own `argv` and the exported shell environment
+  (`C6OS_NR_MODULE_RUN` takes `(long)argv, (long)argc, (long)envp, (long)envc`),
+  so the module instance sees `uya-agent --base-url ...` exactly as typed
+  instead of a build-time constant vector.  `environ` is rebuilt through
+  `listvars(VEXPORT, ...)` for the call and restored afterwards, because ash
+  keeps the C-level `environ` at the *initial* environment and only marks
+  changes in `vartab`; that is the same reason the nofork-applet path rebuilds
+  the vector.  The runtime side is `tools/x64lang/patches/argv-env.patch`
+  (X64_HOST_ARGV: `env.__x64_host_argc/envc/env/arg`), and the guest's
+  `web/adapter.mjs` host copies the strings out of the instance's linear memory
+  before it instantiates the module.
+
+### Why the argv/env builtin change is folded in (not a `0004-*.patch`)
+
+`build-busybox.sh` applies every `*.patch` here except `x4d-*.patch` to the
+pristine wasm32 tree, and this hunk's context is the **already x4d-patched**
+`ash.c` (both the comment and `uyaagentcmd()` come from this file).  A separate
+`0004-ash-host-argv.patch` would therefore fail the wasm32 build, so the change
+is folded into `x4d-ash-fork.patch`, which `build-busybox.sh` skips.  The fold
+was verified by reverse-applying both original patches to the built tree,
+regenerating the diff, and re-applying it: the result is byte-identical to the
+tree the shipped guest was built from.
+
+### `.config` delta for the x64lang flavour (config-only, no source patch)
+
+The merged guest turns ash's line editor on.  The wasm32 image keeps the same
+options off and `0002-*` covers that side; no source patch is involved here, it
+is configuration only:
+
+| symbol | x86_64-musl (x4d guest) | wasm32 (`build-busybox.sh`) |
+| --- | --- | --- |
+| `CONFIG_FEATURE_EDITING` | `y` | not set |
+| `CONFIG_FEATURE_EDITING_MAX_LEN` | `1024` | `0` |
+| `CONFIG_FEATURE_EDITING_HISTORY` | `64` | `0` |
+| `CONFIG_FEATURE_TAB_COMPLETION` | `y` | not set |
+| `CONFIG_FEATURE_USERNAME_COMPLETION` | `y` | not set |
+| `CONFIG_FEATURE_EDITING_FANCY_PROMPT` | `y` | not set |
+| `CONFIG_ASH_BASH_COMPAT` | `y` | not set |
+
+The x64lang guest reads its stdin through the page's tty ring, which delivers
+keystrokes instead of the poll/read `EAGAIN` that disables line editing in the
+PTY-less wasm32 image.  Because `CONFIG_FEATURE_TAB_COMPLETION` is on in this
+flavour, keep checking that `busybox --list` still reports the pinned 48
+applets after a rebuild (the `0002-*` concern).
 
 Apply it only to the x86_64-musl BusyBox tree used for the x64lang lift:
 
 ```sh
 patch -p1 < tools/wasm-linux/busybox-patches/x4d-ash-fork.patch
 ```
+
+## x4e-tty-repoll.patch (x64lang x86_64-musl flavour, not applied here)
+
+sha256 `3c4898d009b7f65a507e94568c7e4323a90477ab7b779b33d7e7a7f252432afd`
+(943 B, one hunk, +12 lines, in `libbb/read_key.c`).  It belongs to the same
+x86_64-musl/line-editing feature tree as `x4d-ash-fork.patch`, so
+`build-busybox.sh` skips the whole `x4[de]-*` family and this patch is never
+applied to the wasm32 tree.
+
+**What it fixes:** an interactive ash used to exit after ~1 s of idle at the
+prompt.  The wasm tty host can only serve `poll(fd, 1, -1)` as a bounded slice
+(that is the only way to stay interruptible), and it reports 0 ready fds when
+the slice expires.  `libbb/read_key.c` treated that `poll()==0` as a real
+timeout and returned `EAGAIN`; `lineedit_read_key()` broke out,
+`read_line_input()` returned length 0, and ash's `preadfd()` read `nr == 0` as
+EOF and exited.  When the caller asked for an **infinite** wait (`timeout < 0`)
+a zero-ready poll cannot be a timeout, so the patch re-polls (`goto
+start_over`) instead of returning `EAGAIN`.  Finite timeouts (TMOUT) keep
+returning `EAGAIN`, so nothing else changes.
+
+**It cannot apply with the `-p1` the wasm32 build uses:** the diff was captured
+from the feature tree and its header carries that tree's absolute paths
+(`/tmp/guest-tty/.../libbb/read_key.c`), so it applies with `patch -p4`.  The
+hunk context itself does match pristine BusyBox 1.38.0 `libbb/read_key.c`, so it
+is a pure feature-tree addition rather than a wasm32 change:
+
+```sh
+patch -p4 < tools/wasm-linux/busybox-patches/x4e-tty-repoll.patch
+```
+
+**Rebuilt guest (supersedes `5213d672…`):**
+
+| | bytes | sha256 |
+| --- | --- | --- |
+| `busybox-sh-uya.wasm` (old, `x4d` only) | 11,055,149 | `5213d6728cec83eff1f9899768dd6784f57afae0aa6875be61299750ac8b5ebb` |
+| `busybox-sh-uya.wasm` (new, `x4d` + `x4e`) | 11,055,688 | `90f67937f5449c4983a8e417800281326411a4c1405b3e8111817648bc9901d2` |
+| new `.wasm.gz` | 2,005,679 | `b655aaebe00837f8e1d3c61bf8be3829480975c152f07f4138d6679768943f65` |
+
+The lift recipe also needed the layout patcher fixed: use
+`tools/x64lang/patch-layout.py` (the `patch-layout3.py` lineage — literal
+string replacements with exact-occurrence checks), not the older
+`re.search()`/`assert len(parts)==6` version that aborts on the `[i64 …]`
+table rows.
 

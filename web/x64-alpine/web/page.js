@@ -18,6 +18,7 @@
  *   screenText() -> rendered xterm buffer
  *   type(text)   -> same bytes path as a keyboard onData event
  *   status()     -> SAB counters, worker stage, exit stats
+ *   upload(input, name) -> boot from a local .c6img(.gz) firmware file
  */
 import {
 	TTY_LAYOUT,
@@ -25,6 +26,7 @@ import {
 	attachTtyViews,
 	createTtySab,
 } from './tty-layout.mjs';
+import { parseFirmwareContainer } from './image-firmware.mjs';
 
 (() => {
 	'use strict';
@@ -43,6 +45,11 @@ import {
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
 	const MAX_TRANSCRIPT = 1024 * 1024;
+	/* Upload bound: a firmware file larger than this is rejected before it is
+	 * read into memory.  The Alpine image is ~8 MB and a big distro rootfs is
+	 * tens of MB, so 256 MiB leaves generous headroom without letting a stray
+	 * multi-GB file wedge the tab. */
+	const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
 
 	/* Asset URLs are configurable as relative strings (document-relative);
 	 * the fallbacks are page-module-relative so the page works at a server
@@ -58,6 +65,7 @@ import {
 	const stateEl = document.getElementById('state');
 	const stageEl = document.getElementById('stage');
 	const countersEl = document.getElementById('counters');
+	const uploadStatusEl = document.getElementById('upload-status');
 	const isolationEl = document.getElementById('isolation');
 	const errEl = document.getElementById('err');
 	const termEl = document.getElementById('term');
@@ -84,6 +92,13 @@ import {
 		mmu: null,
 		mmuApi: [],
 		requireSoftMmu: PAGE.requireSoftMmu === true,
+		/* Last accepted manual firmware upload: { name, bytes, encoding,
+		 * entries, blobBytes, source:'upload' }.  Bytes is the file size as
+		 * read from disk; encoding is 'gzip' for .c6img.gz, 'raw' for a bare
+		 * container.  `uploadError` is the last rejected upload reason. */
+		upload: null,
+		uploadError: null,
+		uploadMaxBytes: MAX_UPLOAD_BYTES,
 		workerLog: [],
 	};
 
@@ -114,12 +129,119 @@ import {
 	term.focus();
 	termEl.addEventListener('mousedown', () => term.focus());
 
+	/* ---- geometry: the terminal follows the page -------------------------- */
+	/* The page used to be pinned to 100x30, so only a small block of a normal
+	 * viewport was used and the guest was told the same wrong size through
+	 * the SAB COLS/ROWS words (the adapter answers TIOCGWINSZ from them).
+	 * fitTerminal() sizes xterm to the #term box; it runs once after open()
+	 * and *before* the Worker starts, so the guest's very first windowSize()
+	 * already matches the page, then again on window resize / font load. */
+	const FIT = Object.freeze({
+		minCols: 20, maxCols: 300,
+		minRows: 5, maxRows: 120,
+		fallbackCellW: 9, fallbackCellH: 18,
+	});
+
+	/* Cell metrics live in the renderer's dimensions (xterm >= 5).  Before
+	 * the first render / before the webfont lands they can be absent, so a
+	 * conservative default keeps the fit in a sane range; the fonts.ready
+	 * re-fit replaces it with real metrics. */
+	function cellSize() {
+		try {
+			const core = term._core;
+			const dims = core && core._renderService && core._renderService.dimensions;
+			const cell = dims && dims.css && dims.css.cell;
+			if (cell && cell.width > 0 && cell.height > 0) {
+				return { w: cell.width, h: cell.height };
+			}
+		} catch {
+			/* xterm internals moved: fall through to the default */
+		}
+		return { w: FIT.fallbackCellW, h: FIT.fallbackCellH };
+	}
+
+	function clampInt(value, lo, hi) {
+		const n = Math.floor(Number(value) || 0);
+		return Math.max(lo, Math.min(hi, n));
+	}
+
+	/* Usable pixels of #term: its client box minus the CSS padding, or the
+	 * window minus the HUD when the container has no measurable box. */
+	function fitBox() {
+		if (termEl) {
+			const cs = getComputedStyle(termEl);
+			const w = termEl.clientWidth -
+				(parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+			const h = termEl.clientHeight -
+				(parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0);
+			if (w > 0 && h > 0) return { w, h };
+		}
+		const hud = document.getElementById('hud');
+		const hudH = hud ? hud.getBoundingClientRect().height : 30;
+		return {
+			w: Math.max(0, window.innerWidth || 1280),
+			h: Math.max(0, (window.innerHeight || 900) - hudH),
+		};
+	}
+
+	function fitTerminal() {
+		const cell = cellSize();
+		const box = fitBox();
+		const cols = clampInt(box.w / cell.w, FIT.minCols, FIT.maxCols);
+		const rows = clampInt(box.h / cell.h, FIT.minRows, FIT.maxRows);
+		/* #term is a fixed full-viewport box in index.html, so only xterm is
+		 * resized to fill it: the element keeps its CSS size and the pixel
+		 * size is never written, which would fight the CSS layout. */
+		term.resize(cols, rows); /* -> onResize -> SAB COLS/ROWS + RESIZE_SEQ */
+		status.cols = cols;
+		status.rows = rows;
+		renderHud();
+		return { cols, rows, cell, box };
+	}
+
+	let fitTimer = 0;
+	function scheduleFit() {
+		if (fitTimer) clearTimeout(fitTimer);
+		fitTimer = setTimeout(() => { fitTimer = 0; fitTerminal(); }, 80);
+	}
+	window.addEventListener('resize', scheduleFit);
+	/* The monospace cell changes once the webfont (if any) has loaded; the
+	 * first fit may therefore run on fallback metrics. */
+	if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+		document.fonts.ready.then(() => scheduleFit()).catch(() => {});
+	}
+	if (typeof ResizeObserver === 'function' && termEl) {
+		/* Only re-fit when the container box really changed, so the observer
+		 * cannot loop on the resize it just caused. */
+		let observedW = 0;
+		let observedH = 0;
+		const observer = new ResizeObserver(() => {
+			if (termEl.clientWidth === observedW && termEl.clientHeight === observedH) return;
+			observedW = termEl.clientWidth;
+			observedH = termEl.clientHeight;
+			scheduleFit();
+		});
+		observer.observe(termEl);
+	}
+
 	let ctrl = null;
 	let inRing = null;
 	let outRing = null;
 	let worker = null;
 	let transcript = '';
 	let pendingInput = [];
+	let drainTimer = 0;
+	let flushTimer = 0;
+	/* Last accepted manual firmware: { name, bytes: Uint8Array (the file as
+	 * read from disk) }.  startWorker() sends it to the Worker, which inflates
+	 * and parses it exactly like the URL path parses image/manifest.json. */
+	let pendingImage = null;
+	/* One upload at a time; a second change event while inflating is ignored. */
+	let uploadBusy = false;
+	/* Set only once the page's prerequisites hold (http(s), isolated, SAB) and
+	 * the initial Worker has been started: an upload before that is rejected
+	 * instead of trying to boot a Worker that cannot run. */
+	let pageReady = false;
 
 	/* ---- page log lines (host console, NOT guest output) ----------------- */
 	/* Host lines are queued until the guest's OUT ring is empty, so the page
@@ -167,6 +289,12 @@ import {
 				` · echo ${Atomics.load(ctrl, I.TTY_ECHO_BYTES)} B` +
 				` · read ${Atomics.load(ctrl, I.READ_CALLS)} calls / ${Atomics.load(ctrl, I.GUEST_IN_BYTES)} B`;
 		}
+		if (uploadStatusEl) {
+			uploadStatusEl.textContent = status.upload
+				? '· image ' + status.upload.name + ' (' + status.upload.encoding + ', ' +
+					status.upload.entries + ' files, ' + status.upload.blobBytes + ' B)'
+				: '';
+		}
 		document.title = (PAGE.title || 'c6os') + ' · ' + status.state;
 	}
 
@@ -176,12 +304,35 @@ import {
 		renderHud();
 	}
 
+	function showErr(text) {
+		errEl.style.display = 'block';
+		errEl.textContent = String(text);
+	}
+
+	function clearErr() {
+		errEl.style.display = 'none';
+		errEl.textContent = '';
+	}
+
 	function fail(message) {
 		status.error = String(message);
 		setState('FAILED');
-		errEl.style.display = 'block';
-		errEl.textContent = status.error;
+		showErr(status.error);
 		console.error('[c6os-page] FAILED: ' + status.error);
+	}
+
+	/* An upload is rejected *without* touching the running guest: the page
+	 * validates the file before it terminates anything, so the old shell keeps
+	 * working and only the #err box reports the bad file.  This deliberately
+	 * does not move `state` to FAILED (that would claim the live guest died). */
+	function failUpload(message) {
+		status.uploadError = 'image upload rejected: ' + String(message);
+		showErr(status.uploadError);
+		/* An ordinary bad file is not a host log line: #err + status carry it.
+		 * Only ?debug=1 mirrors it to the console (the page's hygiene rule is
+		 * "no host logging by default"). */
+		if (DEBUG) console.error('[c6os-page] ' + status.uploadError);
+		renderHud();
 	}
 
 	/* ---- input ring ------------------------------------------------------ */
@@ -354,6 +505,46 @@ import {
 		}
 	}
 
+	/* Tear the current Worker down and reset the page-side TTY state.  Only
+	 * called once an upload has been fully validated, so a rejected file never
+	 * reaches this path and the old guest keeps running. */
+	function stopWorker() {
+		if (drainTimer) { clearInterval(drainTimer); drainTimer = 0; }
+		if (flushTimer) { clearInterval(flushTimer); flushTimer = 0; }
+		if (ctrl) {
+			try {
+				Atomics.store(ctrl, I.PAGE_CLOSED, 1);
+				Atomics.notify(ctrl, I.OUT_TAIL);
+				Atomics.notify(ctrl, I.IN_HEAD);
+			} catch { /* the old SAB is irrelevant now */ }
+		}
+		if (worker) {
+			try { worker.postMessage({ type: 'close' }); } catch { /* already gone */ }
+			try { worker.terminate(); } catch { /* already gone */ }
+			worker = null;
+		}
+		status.worker = false;
+		ctrl = null;
+		inRing = null;
+		outRing = null;
+		pendingInput = [];
+		hostQueue.length = 0;
+		transcript = '';
+		status.termBytes = 0;
+		status.meta = null;
+		status.counter = null;
+		status.stats = null;
+		status.exit = null;
+		status.mmu = null;
+		status.mmuApi = [];
+		/* The new guest gets a clean screen; the old transcript would otherwise
+		 * mix two different root filesystems in termText(). */
+		try {
+			if (typeof term.reset === 'function') term.reset();
+			else term.clear();
+		} catch { /* renderer-only */ }
+	}
+
 	function startWorker() {
 		const sab = createTtySab();
 		const views = attachTtyViews(sab);
@@ -363,7 +554,8 @@ import {
 		Atomics.store(ctrl, I.COLS, status.cols);
 		Atomics.store(ctrl, I.ROWS, status.rows);
 
-		hostLine(`booting c6os wasm kernel + ${PAGE.guestLabel || 'x64lang Alpine BusyBox guest'}…`);
+		hostLine(`booting c6os wasm kernel + ${PAGE.guestLabel || 'x64lang Alpine BusyBox guest'}…` +
+			(pendingImage ? ` from uploaded firmware ${pendingImage.name}` : ''));
 		worker = new Worker(new URL('./worker.js', import.meta.url), {
 			type: 'module',
 			name: PAGE.workerName || 'c6os-x64lang-tty',
@@ -376,7 +568,7 @@ import {
 				(event.filename ? ' at ' + event.filename + ':' + event.lineno : ''));
 		};
 		worker.onmessageerror = () => fail('worker message could not be deserialized');
-		worker.postMessage({
+		const startMessage = {
 			type: 'start',
 			sab,
 			ctrlInts: TTY_LAYOUT.ctrlInts,
@@ -391,11 +583,118 @@ import {
 			agentGzUrl: PAGE.agentGzUrl === null ? null : assetUrl(PAGE.agentGzUrl, '../build/uya-agent-tui.wasm.gz'),
 			imageManifestUrl: assetUrl(PAGE.imageManifestUrl, '../image/manifest.json'),
 			imageBlobUrl: assetUrl(PAGE.imageBlobUrl, '../image/image.bin'),
-		});
+		};
+		if (pendingImage) {
+			/* The file bytes, not the inflated container: the Worker owns the
+			 * gzip step (and transfer keeps the copy out of the page heap).
+			 * Slice first so transferring cannot detach a caller's buffer
+			 * passed to __C6OS.upload(). */
+			const copy = pendingImage.bytes.slice();
+			startMessage.imageFirmware = pendingImage.name;
+			startMessage.imageFirmwareBytes = copy.buffer;
+			worker.postMessage(startMessage, [copy.buffer]);
+		} else {
+			worker.postMessage(startMessage);
+		}
 		setState('STARTING');
-		setInterval(drain, 8);
-		setInterval(flushHost, 200);
-		note(`worker started; SAB ${TTY_LAYOUT.sabBytes} B; ${status.cols}x${status.rows}`);
+		drainTimer = setInterval(drain, 8);
+		flushTimer = setInterval(flushHost, 200);
+		note(`worker started; SAB ${TTY_LAYOUT.sabBytes} B; ${status.cols}x${status.rows}` +
+			(pendingImage ? '; firmware ' + pendingImage.name : ''));
+	}
+
+	/* ---- manual firmware upload ------------------------------------------ */
+	/* The page is a transport: it reads the picked file, inflates/validates it
+	 * with the shared container parser (so a bad file is rejected while the old
+	 * guest still runs), then restarts the Worker with those bytes.  Nothing is
+	 * uploaded to a server and the page gains no command path: the new image is
+	 * untrusted content that boots inside the same wasm guest. */
+
+	async function readUploadBytes(input) {
+		if (input === null || input === undefined) throw new Error('no file selected');
+		if (typeof input.arrayBuffer === 'function') {
+			return new Uint8Array(await input.arrayBuffer());
+		}
+		if (input instanceof ArrayBuffer) return new Uint8Array(input);
+		if (ArrayBuffer.isView(input)) {
+			return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+		}
+		throw new Error('upload expects a File/Blob, ArrayBuffer or Uint8Array');
+	}
+
+	async function inflateFirmware(bytes) {
+		const gzip = bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+		if (!gzip) return { container: bytes, encoding: 'raw' };
+		if (typeof DecompressionStream !== 'function') {
+			throw new Error('this browser cannot inflate gzip (no DecompressionStream)');
+		}
+		const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+		let container;
+		try {
+			container = new Uint8Array(await new Response(stream).arrayBuffer());
+		} catch (err) {
+			/* Chrome reports a corrupt stream as a bare "Failed to fetch"; say
+			 * what actually failed so the #err box is actionable. */
+			throw new Error('gzip inflate failed: ' + String((err && err.message) || err));
+		}
+		return { container, encoding: 'gzip' };
+	}
+
+	async function applyUpload(input, name) {
+		if (!pageReady) {
+			failUpload('the page has not booted a guest yet');
+			return { ok: false, bytes: 0, error: status.uploadError };
+		}
+		if (uploadBusy) {
+			return { ok: false, bytes: 0, error: 'an image upload is already in progress' };
+		}
+		uploadBusy = true;
+		const prevStage = status.stage;
+		status.stage = 'upload';
+		status.uploadError = null;
+		renderHud();
+		try {
+			const bytes = await readUploadBytes(input);
+			const label = String(name || (input && input.name) || 'image.c6img.gz');
+			if (bytes.byteLength === 0) throw new Error('the selected file is empty');
+			if (bytes.byteLength > MAX_UPLOAD_BYTES) {
+				throw new Error('the selected file is ' + bytes.byteLength + ' B; the limit is ' +
+					MAX_UPLOAD_BYTES + ' B (256 MiB)');
+			}
+			if (!pageReady) throw new Error('the page has not booted a guest yet');
+			const { container, encoding } = await inflateFirmware(bytes);
+			/* Throws FirmwareError (stable `code`) on a truncated/garbage file;
+			 * nothing has been terminated at this point. */
+			const parsed = parseFirmwareContainer(container);
+			pendingImage = { name: label, bytes };
+			status.upload = {
+				name: label,
+				bytes: bytes.byteLength,
+				encoding,
+				entries: parsed.meta.entries,
+				blobBytes: parsed.meta.blobBytes,
+				source: 'upload',
+			};
+			clearErr();
+			stopWorker();
+			startWorker();
+			return {
+				ok: true,
+				bytes: bytes.byteLength,
+				name: label,
+				encoding,
+				entries: parsed.meta.entries,
+				blobBytes: parsed.meta.blobBytes,
+			};
+		} catch (err) {
+			status.stage = prevStage;
+			const detail = err && err.code ? err.code + ': ' + err.message : String((err && err.message) || err);
+			failUpload(detail);
+			return { ok: false, bytes: 0, error: status.uploadError };
+		} finally {
+			uploadBusy = false;
+			renderHud();
+		}
 	}
 
 	/* ---- acceptance API --------------------------------------------------- */
@@ -409,10 +708,22 @@ import {
 		type(text) {
 			return pushBytes(enc.encode(String(text == null ? '' : text)));
 		},
+		/* Boot the guest from a local firmware file instead of the fetched
+		 * image.  Accepts a File/Blob, ArrayBuffer or Uint8Array; resolves to
+		 * { ok, bytes, ... } or { ok:false, bytes:0, error }.  This is the
+		 * same path the HUD file picker takes (acceptance tests call it). */
+		async upload(input, name) {
+			return applyUpload(input, name);
+		},
 		status() {
 			const out = JSON.parse(JSON.stringify(status));
+			out.cell = cellSize();
 			if (ctrl) {
 				out.sabAttached = true;
+				/* Geometry the Worker/adapter actually read for TIOCGWINSZ. */
+				out.sabCols = Atomics.load(ctrl, I.COLS);
+				out.sabRows = Atomics.load(ctrl, I.ROWS);
+				out.resizeSeq = Atomics.load(ctrl, I.RESIZE_SEQ);
 				out.guestOutBytes = Atomics.load(ctrl, I.GUEST_OUT_BYTES);
 				out.guestInBytes = Atomics.load(ctrl, I.GUEST_IN_BYTES);
 				out.readCalls = Atomics.load(ctrl, I.READ_CALLS);
@@ -429,9 +740,11 @@ import {
 			}
 			return out;
 		},
+		/* Manual geometry override.  It is not immediately undone: the next
+		 * window resize / font re-fit may replace it with the page fit. */
 		resize(cols, rows) {
-			const c = Math.max(20, Math.min(300, Number(cols) || status.cols));
-			const r = Math.max(5, Math.min(120, Number(rows) || status.rows));
+			const c = Math.max(FIT.minCols, Math.min(FIT.maxCols, Number(cols) || status.cols));
+			const r = Math.max(FIT.minRows, Math.min(FIT.maxRows, Number(rows) || status.rows));
 			term.resize(c, r);
 			status.cols = c;
 			status.rows = r;
@@ -458,7 +771,10 @@ import {
 
 	/* ---- boot ------------------------------------------------------------- */
 	renderHud();
-	term.resize(status.cols, status.rows);
+	/* Fit the real viewport first: the SAB COLS/ROWS the Worker receives (and
+	 * the first TIOCGWINSZ the guest makes) then describe the page, not the
+	 * PAGE.cols/rows fallback. */
+	fitTerminal();
 	if (location.protocol !== 'http:' && location.protocol !== 'https:') {
 		fail('page must be served over http(s) so Workers and SAB have a real origin');
 		return;
@@ -471,5 +787,18 @@ import {
 		fail('SharedArrayBuffer is unavailable');
 		return;
 	}
+	/* HUD file picker: a real <input type=file>; the label is the button.  The
+	 * value is cleared after each pick so re-selecting the same file fires
+	 * `change` again. */
+	const uploadInput = document.getElementById('image-upload');
+	if (uploadInput) {
+		uploadInput.addEventListener('change', () => {
+			const file = uploadInput.files && uploadInput.files[0];
+			uploadInput.value = '';
+			if (!file) return;
+			void applyUpload(file, file.name);
+		});
+	}
+	pageReady = true;
 	startWorker();
 })();
