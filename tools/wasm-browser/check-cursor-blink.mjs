@@ -49,7 +49,11 @@
  *           TaskDuration and RecalcStyleCount/LayoutCount, i.e. the repaint
  *           wakeups), and keystroke echo latency (median/p95/max) in both
  *           legs.  --cost-window-ms / --hidden-window-ms / --echo-samples
- *           tune it.
+ *           tune it.  With --cost the run FAILS if the blink-on leg costs
+ *           more than 0.3 CPU points over the `?noblink=1` control, or
+ *           recalculates style more than 2 times per 45 s: a regression back
+ *           to xterm's per-frame `background-color` blink (~60 recalcs/s)
+ *           cannot land unnoticed.
  *
  * Usage:
  *   node tools/wasm-browser/check-cursor-blink.mjs [--dist web/dist] [--no-build]
@@ -738,8 +742,13 @@ async function performanceMetrics(cdp) {
 	return metrics;
 }
 
-/* An idle window: only the cursor can be animating, nothing else changes. */
-async function idleWindow(cdp, windowMs) {
+/* An idle window: only the cursor can be animating, nothing else changes.
+ * `settleMs` lets the renders caused by the preceding echo phase (xterm paints
+ * output on the next frame) quiesce before the counters are sampled; the window
+ * is about steady-state idle, and a 60 Hz blink would still show ~45*60
+ * recalcs in it. */
+async function idleWindow(cdp, windowMs, settleMs = 750) {
+	if (settleMs > 0) await sleep(settleMs);
 	const before = await performanceMetrics(cdp);
 	const startedAt = Date.now();
 	await sleep(windowMs);
@@ -1166,12 +1175,24 @@ async function main() {
 
 		/* ---- 7. optional cost measurement (the price of blinking) ------ */
 		if (opt.cost) {
-			const measureLeg = async (label, url) => {
+			const measureLeg = async (label, url, expectBlink) => {
 				await cdp.send('Page.navigate', { url });
 				await waitFor(cdp, shellState,
 					(s) => !!s && s.ready === true && s.termBytes > 0, 120000,
 					'the shell prompt (' + label + ')');
 				await focusTerminal(cdp);
+				/* `termBytes > 0` can be true before finishBoot() has armed the
+				 * blink policy, and the renderer applies `.xterm-cursor-blink` on
+				 * the render that follows focus + cursorBlink=true.  Wait for the
+				 * leg to be in its measured state instead of sampling a frame too
+				 * early (the ?noblink=1 control must conversely settle to no
+				 * animation). */
+				await waitFor(cdp,
+					'(() => (window.__C6OS && window.__C6OS.cursor ? window.__C6OS.cursor() : null))()',
+					(c) => !!c && c.bootDone === true && (expectBlink
+						? c.focused === true && c.blink === true && c.animated === true
+						: c.blink === false && c.animated === false),
+					10000, 'the ' + label + ' cursor state');
 				const cursor = await pageCursor(cdp);
 				const echoSamples = await evalInPage(cdp, echoLatencyScript(opt.echoSamples));
 				const idle = await idleWindow(cdp, opt.costWindowMs);
@@ -1184,8 +1205,8 @@ async function main() {
 					' max=' + echo.max.toFixed(2) + ' ms');
 				return { cursor, idle, echo, echoSamples };
 			};
-			measurements.costOn = await measureLeg('blink on', pageUrl);
-			measurements.costOff = await measureLeg('blink off (?noblink=1)', pageUrl + '?noblink=1');
+			measurements.costOn = await measureLeg('blink on', pageUrl, true);
+			measurements.costOff = await measureLeg('blink off (?noblink=1)', pageUrl + '?noblink=1', false);
 			check(measurements.costOn.cursor.blink === true &&
 				measurements.costOn.cursor.animated === true,
 				'the blink-on cost leg was not actually blinking', measurements.costOn.cursor);
@@ -1210,7 +1231,7 @@ async function main() {
 			 *     points.  A 60 Hz blink is ~10 points and fails loudly. */
 			const recalcBudgetPer45s = 2;
 			const recalcBudget = Math.max(recalcBudgetPer45s,
-				Math.ceil((measurements.costOn.idle.wallMs / 45000) * recalcBudgetPer45s));
+				Math.ceil((opt.costWindowMs / 45000) * recalcBudgetPer45s));
 			check(measurements.costOn.idle.recalcStyle <= recalcBudget,
 				'the idle blink still recalculates style ' +
 				measurements.costOn.idle.recalcStyle + ' times in ' +

@@ -285,14 +285,82 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	 * term.onData keeps those bytes out of a guest that is not running yet. */
 	termEl.addEventListener('mousedown', () => term.focus());
 
+	/* ---- caret idle suppression (what makes the blinking cursor cheap) ---- */
+	/* xterm puts keyboard input in a hidden <textarea>.  While that textarea
+	 * is focused AND editable, Chrome blinks its (invisible, off-screen) caret
+	 * about twice a second, and every caret tick runs a main-thread lifecycle
+	 * that re-styles any active CSS animation - including the cursor blink
+	 * below.  That is worth ~2 style recalcs/s for a cursor that changes
+	 * twice a second, forever.  While the user is not typing we therefore make
+	 * the textarea readOnly: focus and keydown handling are unchanged (xterm
+	 * sends each key from keydown, and we have measured the guest still
+	 * receives it), but Chrome stops the caret timer, so the composited cursor
+	 * animation costs no style recalcs at all.
+	 *
+	 * Any real input turns the textarea editable again *before* the browser
+	 * acts on that event, so IME composition and paste keep their normal
+	 * editable path; compositionstart..compositionend are never allowed to idle
+	 * out from under an open composition.  The helper textarea is 0x0,
+	 * off-screen and opacity:0 - its readOnly state is not user-visible. */
+	const CARET_IDLE_MS = 400;
+	const helperTextarea = termEl.querySelector('.xterm-helper-textarea');
+	let caretIdleTimer = 0;
+	let caretComposing = false;
+
+	function caretIdleNow() {
+		if (!helperTextarea || caretComposing) return;
+		helperTextarea.readOnly = true;
+	}
+
+	function caretActive() {
+		if (!helperTextarea) return;
+		/* disableStdin is xterm's own reason to keep the textarea readOnly. */
+		if (term.options.disableStdin !== true) helperTextarea.readOnly = false;
+		if (caretIdleTimer) clearTimeout(caretIdleTimer);
+		caretIdleTimer = setTimeout(() => {
+			caretIdleTimer = 0;
+			caretIdleNow();
+		}, CARET_IDLE_MS);
+	}
+
+	if (helperTextarea) {
+		/* Capture phase: we run before xterm's own handlers, so the textarea is
+		 * already editable when the event's default action (composition/paste)
+		 * is evaluated. */
+		for (const name of ['keydown', 'keyup', 'beforeinput', 'input', 'paste',
+			'cut', 'copy', 'focus', 'pointerdown']) {
+			helperTextarea.addEventListener(name, caretActive, true);
+		}
+		helperTextarea.addEventListener('compositionstart', () => {
+			caretComposing = true;
+			caretActive();
+		}, true);
+		helperTextarea.addEventListener('compositionupdate', caretActive, true);
+		helperTextarea.addEventListener('compositionend', () => {
+			caretComposing = false;
+			caretActive();
+		}, true);
+		helperTextarea.addEventListener('blur', () => {
+			caretComposing = false;
+			if (caretIdleTimer) { clearTimeout(caretIdleTimer); caretIdleTimer = 0; }
+			helperTextarea.readOnly = true;
+		}, true);
+		caretIdleNow();
+	}
+
 	/* ---- cursor blink ------------------------------------------------------ */
 	/* A real terminal blinks its cursor while you are typing into it and shows
 	 * a hollow (inactive) cursor when it does not have focus.  xterm already
 	 * implements both halves: the blink is a CSS animation on the cursor cell
 	 * and it is applied only while the terminal textarea has focus; otherwise
-	 * the renderer draws `cursorInactiveStyle` ('outline').  What is left for
-	 * the page is a *policy* on top of that, because two of its states must
-	 * not blink even when the terminal has focus:
+	 * the renderer draws `cursorInactiveStyle` ('outline').  The animation
+	 * itself is replaced in index.html: xterm 6 animates the cursor cell's
+	 * `background-color`/`color`, which Chrome recalculates style for on every
+	 * animation frame (~60 recalcs/s); the page's rule swaps in a compositor-only
+	 * `opacity` blink, and the caret idle suppression above keeps the focused
+	 * textarea's caret timer from dragging it back onto the main thread.
+	 * What is left for the page is a *policy* on top of that, because two of
+	 * its states must not blink even when the terminal has focus:
 	 *
 	 *   - before the guest shell exists the input gate below is still closed,
 	 *     so a blinking cursor would claim "type here" while every byte is
