@@ -46,6 +46,13 @@
 #   --asyncify        run `wasm-opt --asyncify` over the linked wasm (shell
 #                     guests with fork); the asyncify imports stay
 #                     env.__x64_host_fork
+#   --preempt         link the M2 preemption runtime: adds -DX64_PREEMPT=1 and
+#                     -DX64_FLAT_CALL=1 (the guest must have been lifted with
+#                     `x64lang --preempt`).  The IR carries `musttail` calls,
+#                     so clang is given -mtail-call automatically when the IR
+#                     has any.  No asyncify pass: a preemptive guest leaves a
+#                     blocking host call by returning to the scheduler
+#                     (docs/x64lang-asyncify-retirement.md).
 #   --smp             build the M1 thread runtime: adds -DX64_SMP=1 and
 #                     env.__x64_host_switch to the asyncify import list (so it
 #                     implies --asyncify).  The host must then answer
@@ -99,6 +106,7 @@ WAIT=0
 GZIP=0
 ASYNCIFY_LEVEL=O2
 SMP=0
+PREEMPT=0
 FORK_IMPORTS='env.__x64_host_fork'
 
 while [ $# -gt 0 ]; do
@@ -111,6 +119,7 @@ while [ $# -gt 0 ]; do
 	--jobs) JOBS=$2; shift 2 ;;
 	--asyncify) ASYNCIFY=1; shift ;;
 	--smp) SMP=1; ASYNCIFY=1; shift ;;
+	--preempt) PREEMPT=1; shift ;;
 	--post-opt) POST_OPT=1; shift ;;
 	--no-post-opt) POST_OPT=0; shift ;;
 	--asyncify-level) ASYNCIFY_LEVEL=$2; shift 2 ;;
@@ -151,6 +160,9 @@ esac
 if [ "$SMP" = 1 ]; then
 	DEFS="$DEFS -DX64_SMP=1"
 	FORK_IMPORTS="$FORK_IMPORTS,env.__x64_host_switch"
+fi
+if [ "$PREEMPT" = 1 ]; then
+	DEFS="$DEFS -DX64_PREEMPT=1 -DX64_FLAT_CALL=1"
 fi
 
 # -------------------------------------------------------------- wasm EH mode
@@ -200,6 +212,16 @@ fi
 mkdir -p "$CACHE" || die "cannot create cache dir $CACHE"
 OUT_DIR=$(dirname -- "$OUT")
 mkdir -p "$OUT_DIR"
+
+# ------------------------------------------------------- wasm tail calls
+# A flat-call-stack IR (lifted with `x64lang --preempt`) chains the dispatcher
+# with `musttail`, and the wasm backend only lowers `musttail` when the
+# tail-call feature is on.  Detected from the IR itself so a build of an
+# ordinary IR gets exactly the old flags and the old bytes.
+TS_TAIL=
+if grep -q 'musttail' "$IR"; then
+	TS_TAIL=-mtail-call
+fi
 
 # ------------------------------------------------------------------- timing
 now() { date +%s.%N; }
@@ -297,7 +319,8 @@ if [ "$SPLIT" = 0 ]; then
 		t1=$(now)
 		tmp=$IR_KEY.tmp.$$
 		# -Wno-override-module: the lifted IR carries no target triple.
-		"$CC" --target=wasm32 -"$OPT" -Wno-override-module $EH_FLAGS -c "$IR" -o "$tmp" ||
+		"$CC" --target=wasm32 -"$OPT" -Wno-override-module $EH_FLAGS $TS_TAIL \
+			-c "$IR" -o "$tmp" ||
 			{ rm -f "$tmp"; die "clang -c failed for $IR"; }
 		mv -f "$tmp" "$IR_KEY"
 		stage "compile ir (-$OPT)" "$(since "$t1" "$(now)")" "$(human "$(size_of "$IR_KEY")")" "MISS $(basename "$IR_KEY")"
@@ -342,7 +365,7 @@ else
 			while [ "$i" -lt "$end" ]; do
 				(
 					"$CC" --target=wasm32 -"$OPT" -Wno-override-module \
-						$EH_FLAGS \
+						$EH_FLAGS $TS_TAIL \
 						-c "$SPLIT_DIR/part-$i.bc" -o "$SPLIT_DIR/p$i.o.tmp.$$" &&
 						mv -f "$SPLIT_DIR/p$i.o.tmp.$$" "$SPLIT_DIR/p$i.o"
 				) || : >"$FAIL_MARK" &

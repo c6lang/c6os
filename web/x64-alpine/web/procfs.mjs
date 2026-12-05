@@ -366,6 +366,24 @@ export function createProcfs(runtime) {
 	function fileNode(path, content) { return { kind: 'file', ino: procIno(path), content }; }
 	function linkNode(path, target) { return { kind: 'link', ino: procIno(path), target }; }
 
+	/* /proc/mounts: the image root plus whatever the mount layer reports.
+	 * procfs does not own a mount table; it asks the fs it is running over
+	 * (`runtime.fs`) through the optional `procMounts()` hook, so a host
+	 * directory mounted at e.g. /mnt/usb appears here (and disappears on
+	 * unmount) without procfs knowing what a host mount is.  An fs without the
+	 * hook prints the single rootfs line, exactly as before. */
+	function mountsText() {
+		const lines = ['rootfs / rootfs rw,relatime 0 0'];
+		const fs = runtime && runtime.fs;
+		if (fs && typeof fs.procMounts === 'function') {
+			const extra = fs.procMounts();
+			if (Array.isArray(extra)) for (const line of extra) {
+				if (typeof line === 'string' && line) lines.push(line);
+			}
+		}
+		return lines.join('\n') + '\n';
+	}
+
 	const ROOT_FILES = ['uptime', 'meminfo', 'loadavg', 'version', 'stat', 'mounts', 'cpuinfo'];
 	const PID_FILES = ['stat', 'status', 'cmdline', 'comm', 'maps'];
 	const PID_LINKS = ['exe', 'cwd', 'root'];
@@ -403,7 +421,7 @@ export function createProcfs(runtime) {
 				case 'version': return fileNode(path, 'Linux version 6.0.0-c6os-x64 (c6os@x64lang) #1 x86_64\n');
 				case 'cpuinfo': return fileNode(path, cpuinfoText());
 				case 'stat': return fileNode(path, statText());
-				case 'mounts': return fileNode(path, 'rootfs / rootfs rw,relatime 0 0\n');
+				case 'mounts': return fileNode(path, mountsText());
 				default: return null;
 			}
 		}

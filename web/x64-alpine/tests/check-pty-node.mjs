@@ -82,10 +82,19 @@ const TIOCGWINSZ = 0x5413;
 const TIOCSWINSZ = 0x5414;
 const TCGETS = 0x5401;
 const TCSETS = 0x5402;
+const TCSETSW = 0x5403;
+const TCSETSF = 0x5404;
+const TCFLSH = 0x540b;
+const TIOCGPGRP = 0x540f;
+const TIOCSPGRP = 0x5410;
+const TIOCNOTTY = 0x5422;
+const TIOCINQ = 0x541b;
 const EAGAIN = -11;
 const EIO = -5;
 const ENOENT = -2;
 const ENOTTY = -25;
+const EINVAL = -22;
+const EPERM = -1;
 const S_IFMT = 0o170000;
 const S_IFCHR = 0o020000;
 const DT_CHR = 2;
@@ -93,11 +102,16 @@ const DT_DIR = 4;
 const ISIG = 0x1;
 const ICANON = 0x2;
 const ECHO = 0x8;
+const ECHOCTL = 0x200;
+const NOFLSH = 0x80;
+const ECHOE = 0x10;
 const ICRNL = 0x100;
 const IXON = 0x400;
 const OPOST = 0x1;
 const ONLCR = 0x4;
 const POLLIN = 0x1;
+const POLLOUT = 0x4;
+const POLLHUP = 0x10;
 
 /* The Phase A probe script: every line is one acceptance case, and each ends by
  * printing a marker that can only come from the command's own output (the
@@ -310,6 +324,15 @@ if (process.argv[2] === '--case') {
 			if (n <= 0) return { n, text: null };
 			return { n, text: Buffer.from(bytes().subarray(G_BUF, G_BUF + n)).toString('latin1') };
 		};
+		/* The controlling-terminal requests (TIOCSCTTY/GPGRP/SPGRP/NOTTY,
+		 * setsid) are answered against the calling *process*: which session
+		 * it leads and which group is the terminal foreground.  The real page
+		 * always has one (the lifted guest's linux.syscall runs inside
+		 * _runProcess); this harness drives the exported dispatch directly, so
+		 * it stands in for the console shell here.  `kernelSlot` is left unset
+		 * on purpose: no kernel signal row is involved in these assertions. */
+		const proc = { pid: 1, ppid: 0, pgrp: 1, sid: 1, forePgrp: 1, state: 'running' };
+		rt.currentProc = proc;
 		const writeText = (fd, s) => {
 			const b = new TextEncoder().encode(s);
 			bytes().set(b, G_BUF);
@@ -471,6 +494,139 @@ if (process.argv[2] === '--case') {
 		want('master revents is POLLIN', view().getInt16(G_PFD + 6, true), POLLIN);
 		want('read(master) takes the "q"', readText(mfd, 16).text, 'q');
 
+		/* ---- Phase C: the terminal driver (termios, queue, flow) ---------
+		 * Every case below is a *real* ioctl/read/write through the exported
+		 * dispatch: nothing reaches into the VFS internals, so a regression in
+		 * the syscall path is caught here and not in a unit test of the class. */
+		const inq = (fd) => {
+			view().setInt32(G_INT, -1, true);
+			const r = call(16, fd, TIOCINQ, G_INT);
+			return r === 0 ? view().getInt32(G_INT, true) : r;
+		};
+
+		/* TIOCINQ/FIONREAD: bytes the next read would return.  A partial
+		 * canonical line counts: it is waiting only for its terminator. */
+		want('write(master,"hi") before TIOCINQ', writeText(mfd, 'hi'), 2);
+		want('TIOCINQ on the slave counts the pending line', inq(sfd), 2);
+		want('ECHO already put "hi" on the master', readText(mfd, 16).text, 'hi');
+		want('read(slave) takes the partial line', readText(sfd, 16).text, 'hi');
+		want('the queue is empty again', inq(sfd), 0);
+
+		/* TCFLSH(TCIFLUSH): the queued input is gone, the echo already
+		 * delivered to the master is not rewound. */
+		want('write(master,"junk") before TCFLSH', writeText(mfd, 'junk'), 4);
+		want('TIOCINQ sees the 4 queued bytes', inq(sfd), 4);
+		want('TCFLSH(slave, TCIFLUSH) answers 0', call(16, sfd, TCFLSH, 0), 0);
+		want('the flushed line is gone (EAGAIN)', readText(sfd, 16).n, EAGAIN);
+		want('TCFLSH with an out-of-range queue is EINVAL',
+			call(16, sfd, TCFLSH, 7), EINVAL);
+		want('the echo of "junk" stayed on the master',
+			readText(mfd, 16).text, 'junk');
+
+		/* ECHOCTL: a control byte is echoed as ^X instead of itself. */
+		want('write(master,"\\x01")', writeText(mfd, '\x01'), 1);
+		want('ECHOCTL renders it as "^A" on the master',
+			readText(mfd, 16).text, '^A');
+		want('the byte itself still reaches the slave',
+			readText(sfd, 16).text, '\x01');
+
+		/* IXON: VSTOP swallows input until VSTART (Linux checks it before
+		 * ICANON), and a swallowed byte is never echoed. */
+		want('write(master,"\\x13") is VSTOP', writeText(mfd, '\x13'), 1);
+		want('write(master,"k") while stopped', writeText(mfd, 'k'), 1);
+		want('IXON holds the byte back', inq(sfd), 0);
+		want('the stopped byte is not echoed either', readText(mfd, 16).n, EAGAIN);
+		want('write(master,"\\x11") is VSTART', writeText(mfd, '\x11'), 1);
+		want('write(master,"k") after VSTART', writeText(mfd, 'k'), 1);
+		want('IXON released the byte', readText(sfd, 16).text, 'k');
+		want('...and it is echoed now', readText(mfd, 16).text, 'k');
+
+		/* TCSETSF: the input queue is dropped before the new termios applies. */
+		want('write(master,"zz") before TCSETSF', writeText(mfd, 'zz'), 2);
+		readText(mfd, 16);                                  /* drop the echo */
+		view().setUint32(G_TERM + 12, lflag & ~(ICANON | ECHO), true);
+		want('TCSETSF(raw) answers 0', call(16, sfd, TCSETSF, G_TERM), 0);
+		want('TCSETSF flushed the queued input', readText(sfd, 16).n, EAGAIN);
+		want('raw: write(master,"z") is immediate', writeText(mfd, 'z'), 1);
+		want('raw: the slave reads it without a newline',
+			readText(sfd, 16).text, 'z');
+		view().setUint32(G_TERM + 12, lflag, true);
+		want('TCSETSW restores canonical mode', call(16, sfd, TCSETSW, G_TERM), 0);
+
+		/* ISIG: VINTR becomes a signal request for the pair, is echoed as ^C,
+		 * and (NOFLSH clear) drops the pending input. */
+		want('write(master,"ab") before ^C', writeText(mfd, 'ab'), 2);
+		readText(mfd, 16);                                  /* drop the echo */
+		const sentBefore = rt.ptyStats.sent;
+		want('write(master,"\\x03") is VINTR', writeText(mfd, '\x03'), 1);
+		wantTrue('^C asks the pair for a signal',
+			rt.ptyStats.sent > sentBefore, JSON.stringify(rt.ptyStats));
+		want('^C is echoed as "^C" + CRLF', readText(mfd, 16).text, '^C\r\n');
+		want('^C emptied the input queue', readText(sfd, 16).n, EAGAIN);
+
+		/* NOFLSH: the same ^C keeps the pending line. */
+		view().setUint32(G_TERM + 12, lflag | NOFLSH, true);
+		want('TCSETS sets NOFLSH', call(16, sfd, TCSETS, G_TERM), 0);
+		want('write(master,"cd") with NOFLSH', writeText(mfd, 'cd'), 2);
+		readText(mfd, 16);
+		want('write(master,"\\x03") with NOFLSH', writeText(mfd, '\x03'), 1);
+		readText(mfd, 16);                                  /* drop the ^C echo */
+		want('NOFLSH kept the pending line', readText(sfd, 16).text, 'cd');
+		view().setUint32(G_TERM + 12, lflag, true);
+		want('TCSETS restores the default lflag', call(16, sfd, TCSETS, G_TERM), 0);
+
+		/* VEOF mid-line: the partial line is delivered, and only an empty
+		 * line makes the *next* read report EOF. */
+		want('write(master,"ef") before ^D', writeText(mfd, 'ef'), 2);
+		readText(mfd, 16);
+		want('write(master,"\\x04") mid-line', writeText(mfd, '\x04'), 1);
+		want('the partial line is delivered first', readText(sfd, 16).text, 'ef');
+		want('no EOF was queued by a mid-line ^D', readText(sfd, 16).n, EAGAIN);
+
+		/* -- Phase E: controlling terminal, session, foreground group ------ */
+		/* Not a session leader yet: Linux refuses TIOCSCTTY with EPERM. */
+		proc.pid = 7;
+		proc.ppid = 1;
+		proc.pgrp = 1;      /* still in the console shell's group: not a leader */
+		proc.sid = 1;
+		proc.forePgrp = 1;
+		want('TIOCSCTTY from a non-session-leader is EPERM',
+			call(16, sfd, TIOCSCTTY, 0), EPERM);
+		/* setsid(2): a leader cannot call it again, the others get a new
+		 * session whose id is their own pid (and a new process group). */
+		want('setsid() makes pid 7 a session leader', call(112), 7);
+		want('getpgid(0) follows the new session', call(121, 0), 7);
+		want('getsid(0) is the new session id', call(124, 0), 7);
+		want('a second setsid() is EPERM', call(112), EPERM);
+		/* The pair is still owned by session 1, so taking it needs steal. */
+		want('TIOCSCTTY without steal on a foreign pair is EPERM',
+			call(16, sfd, TIOCSCTTY, 0), EPERM);
+		want('TIOCSCTTY with steal (arg != 0) answers 0',
+			call(16, sfd, TIOCSCTTY, 1), 0);
+		view().setInt32(G_INT, -1, true);
+		want('TIOCGPGRP answers 0', call(16, sfd, TIOCGPGRP, G_INT), 0);
+		want('the new foreground group is the session leader',
+			view().getInt32(G_INT, true), 7);
+		view().setInt32(G_INT, 7, true);
+		want('TIOCSPGRP(pgrp 7) answers 0', call(16, sfd, TIOCSPGRP, G_INT), 0);
+		view().setInt32(G_INT, -1, true);
+		want('TIOCGPGRP reads the group back', (() => {
+			const r = call(16, sfd, TIOCGPGRP, G_INT);
+			return r === 0 ? view().getInt32(G_INT, true) : r;
+		})(), 7);
+		const hupBefore = rt.ptyStats.hup;
+		want('TIOCNOTTY from the session leader detaches', call(16, sfd, TIOCNOTTY, 0), 0);
+		wantTrue('the detach hung the pair up (SIGHUP)',
+			rt.ptyStats.hup > hupBefore, JSON.stringify(rt.ptyStats));
+		want('after TIOCNOTTY the pair has no controlling terminal',
+			call(16, sfd, TIOCGPGRP, G_INT), ENOTTY);
+		/* Back to the console shell for the teardown assertions. */
+		proc.pid = 1;
+		proc.ppid = 0;
+		proc.pgrp = 1;
+		proc.sid = 1;
+		proc.forePgrp = 1;
+
 		/* -- close: hangup on the orphaned end, then the pair disappears --- */
 		want('close(slave)', call(3, sfd, 0), 0);
 		want('master read after the slave closed reports hangup (EIO)',
@@ -488,6 +644,27 @@ if (process.argv[2] === '--case') {
 		call(16, mfd2, TIOCGPTN, G_INT);
 		want('the reused pair is N=0 again', view().getInt32(G_INT, true), 0);
 		want('close the reused master', call(3, mfd2, 0), 0);
+
+		/* The other direction: a closed master hangs up the slave, whose read
+		 * reports EIO and whose poll reports POLLHUP -- a shell in a pane must
+		 * not block forever on a terminal that no longer exists. */
+		const mfd3 = call(2, cstr('/dev/ptmx'), O_RDWR | O_NOCTTY, 0);
+		wantTrue('a third /dev/ptmx opens', mfd3 >= 3, 'fd=' + mfd3);
+		view().setInt32(G_INT, 0, true);
+		want('unlock the third pair', call(16, mfd3, TIOCSPTLCK, G_INT), 0);
+		const sfd3 = call(2, cstr('/dev/pts/0'), O_RDWR | O_NOCTTY, 0);
+		wantTrue('its slave opens', sfd3 >= 3, 'fd=' + sfd3);
+		want('close(third master)', call(3, mfd3, 0), 0);
+		want('the orphaned slave read reports hangup (EIO)',
+			readText(sfd3, 16).n, EIO);
+		view().setInt32(G_PFD, sfd3, true);
+		view().setInt16(G_PFD + 4, POLLIN, true);
+		view().setInt16(G_PFD + 6, 0, true);
+		want('poll(orphaned slave) reports the hangup', call(7, G_PFD, 1, 0), 1);
+		wantTrue('POLLHUP is set on the orphaned slave',
+			(view().getInt16(G_PFD + 6, true) & POLLHUP) !== 0,
+			'revents=0x' + view().getInt16(G_PFD + 6, true).toString(16));
+		want('close(orphaned slave)', call(3, sfd3, 0), 0);
 	} else {
 		fail.push('unknown case ' + name);
 	}

@@ -35,7 +35,7 @@
 │   ├─ 异步代理（net worker 或主线程）:                          │
 │   │    · socket/connect → WebSocket(relay) → TCP 隧道         │
 │   │    · DNS → fetch DoH → DNS 应答（喂回 UDP sendto/recvfrom）│
-│   │    · fs → OPFS/IndexedDB/内存 VFS（无真文件系统）         │
+│   │    · fs → 只读镜像 + tmpfs；可挂本机目录（见下文档）      │
 │   └─ TTY: TCGETS/TCSETS/TIOCGWINSZ/WINSZ 由 shim 模拟         │
 └─────────────────────────────────────────────────────────────┘
                  │ wss://relay/connect?host=opencode.ai&port=443
@@ -73,7 +73,11 @@
 - **17MB wasm**：Pages 单文件上限足够；首屏下载慢 → service worker 缓存 +
   显示进度；`wasm-opt -Oz` 可选优化。
 - **无真文件系统**：会话/工作区用 OPFS 或 IndexedDB；`/etc/resolv.conf`、
-  `/etc/hosts` 等用虚拟文件喂给 agent。
+  `/etc/hosts` 等用虚拟文件喂给 agent。要让客机直接读写**用户的真实目录**，
+  x64-alpine 页面已经支持把浏览器里 `showDirectoryPicker()` 选中的目录挂在**任意挂载点**
+  （默认 `/host`，HUD 里可改，`/proc/mounts` 与 `df` 都跟着走）（File System Access API，
+  同步 syscall 用 SAB + Atomics 桥接异步句柄调用）：
+  见 `docs/x64lang-host-dir-mount.md`。
 
 ## 3.9 验收结果（B0–B4，实测）
 

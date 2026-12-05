@@ -47,17 +47,37 @@
  * in the fd pool below, so the kernel keeps marking them OBJ_FILE and forwards
  * read/write/close/fstat/poll by host fd (see docs/x64lang-page-pty.md).  The
  * pair owns two byte rings: master->slave is fed through the *same* line
- * discipline the console uses (`tty-host.mjs` SabTty: ICANON buffering, erase,
- * CR->NL under ICRNL, ECHO, ^D/VEOF, ISIG ^C), and slave->master is the slave's
- * output with OPOST|ONLCR applied.  A read with nothing to deliver answers
+ * discipline the console uses (`tty-host.mjs` LineDiscipline: ICANON editing,
+ * erase/kill/werase/rprint, ICRNL/INLCR/IGNCR, IXON, ECHO family, ^D/VEOF,
+ * ISIG ^C/^\^Z, OPOST family, queue limits and flush), and slave->master is the
+ * slave's output with c_oflag applied.  A read with nothing to deliver answers
  * -EAGAIN, never 0: the agent's pane reader treats `<=0` as "nothing this
- * frame" and would take 0 for EOF, and a blocking host read would wedge the
- * only guest thread (there is no second scheduler until Phase D).
+ * frame" and would take 0 for EOF.  Phase D2 turns exactly that -EAGAIN into a
+ * cooperative yield for a child that is being stepped by its parent; a process
+ * with no stepper still sees -EAGAIN (there is only one guest thread).
+ *
+ * Controlling terminal (Phase E)
+ * ------------------------------
+ * Each pair carries `ctty = { sid, holder, fgPgrp }`.  TIOCSCTTY attaches the
+ * pair to the caller's session and makes the caller's process group the
+ * foreground group (Linux's proc_set_tty does exactly this); TIOCSPGRP moves
+ * it (same-session only), TIOCGPGRP reads it.  VINTR/VQUIT/VSUSP, SIGWINCH on
+ * TIOCSWINSZ and SIGHUP on master close are delivered to that group through
+ * the `onPtySignal` hook the adapter installs.
  */
 
 import { installImageExtras } from './image-extra.mjs';
-import { SabTty } from './tty-host.mjs';
-import { createTtySab } from './tty-layout.mjs';
+import {
+	LineDiscipline, ISIG, ICANON, ECHO, ECHOE, ECHOK, ECHOCTL, ECHOKE, IEXTEN,
+} from './tty-host.mjs';
+
+/* Linux's `tty_std_termios` lflag for a fresh pty: canonical, echo with the
+ * ^X rendering of control bytes (ECHOCTL) and ECHOKE.  The c6os kernel's own
+ * default (used by the console, which shares its termios row) omits both, so
+ * the pair carries its own default instead of agreeing with the kernel row;
+ * a program that does TCGETS on a slave gets what a Linux pty gives it. */
+const PTY_DEFAULT_LFLAG = ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL |
+	ECHOKE | IEXTEN;
 
 const S_IFMT = 0o170000;
 const S_IFREG = 0o100000;
@@ -80,13 +100,6 @@ const POLLHUP = 0x0010;
  * host memory without bound (an unbounded ring is a page-level OOM, not a
  * backpressure signal; Phase C/D own a blocking write). */
 const PTY_RING_CAP = 0x40000;
-
-/* A termios image the kernel also understands: 4 x u32 + c_line + c_cc[32] +
- * pad + 2 x u32 = 60 bytes (x86-64 glibc, abi/wasm-linux/wasm_abi.h:253). */
-const TERMIOS_SIZE = 60;
-const TERMIOS_OFLAG = 0x00000001;      /* OPOST */
-const TERMIOS_ONLCR = 0x00000004;      /* ONLCR */
-const TERMIOS_CFLAG = 0x00bf;          /* CS8|CREAD|B38400 */
 
 const O_ACCMODE = 3;
 const O_CREAT = 0x40;
@@ -144,35 +157,58 @@ function devRdev(major, minor) {
  * The slave half of a pty pair, built on the console's line discipline.
  *
  * Instead of a second implementation of canonical input/erase/CR->NL/ECHO/^D,
- * this subclasses `tty-host.mjs`'s SabTty and only replaces the two places
- * where the console talks to the page's SAB ring:
+ * this subclasses `tty-host.mjs`'s LineDiscipline and only supplies the two
+ * device-bound pieces:
  *
- *   write(bytes)   echo (SabTty.echoBytes) and slave output (writeGuest, which
- *                  applies OPOST|ONLCR) both end up here -> the pair's
- *                  slave->master ring instead of the page's OUT ring;
+ *   emit(bytes)    echo (LineDiscipline.echoBytes) and the slave's own output
+ *                  (writeGuest, which applies c_oflag through mapOutput) both
+ *                  end up in the pair's slave->master ring instead of the
+ *                  page's OUT ring;
  *   readInto       a slave read takes what the discipline has buffered and
  *                  reports -EAGAIN when there is nothing, instead of waiting on
  *                  Atomics.wait (the adapter's read is synchronous and there is
  *                  no second guest thread to deliver more input).
  *
- * Everything else -- processByte (ICRNL, erase+ECHOE, VEOF at line start, ECHO,
- * ISIG ^C), deliver/hasDeliverable, setTermios/getTermiosFlags and the default
- * termios image -- is the deployed console code, unmodified.
+ * processByte (ICRNL/INLCR/IGNCR, erase/kill/werase/rprint, VEOF at line start,
+ * ECHO/ECHOE/ECHOK/ECHOCTL/ECHONL, IXON, ISIG ^C), deliver/hasDeliverable,
+ * setTermiosImage/getTermiosImage and the default termios image are the
+ * deployed console code, unmodified -- and with no SAB: unlike the old
+ * `SabTty` subclass this allocates nothing (a pair used to cost a 270 KB
+ * SharedArrayBuffer).
  */
-class PtyDiscipline extends SabTty {
+class PtyDiscipline extends LineDiscipline {
 	constructor(pair) {
-		super(createTtySab(), { log: () => {} });
+		super({ log: () => {}, defaultLflag: PTY_DEFAULT_LFLAG });
 		this.pair = pair;
 	}
 
+	/* Everything that leaves the discipline (echo, output) goes to the master. */
+	emit(bytes) {
+		return this.pushToMaster(bytes);
+	}
+
 	write(bytes) {
+		return this.pushToMaster(bytes);
+	}
+
+	writeGuest(bytes) {
+		if (!bytes || !bytes.length) return 0;
+		return this.pushToMaster(this.mapOutput(bytes));
+	}
+
+	pushToMaster(bytes) {
 		if (!bytes || !bytes.length) return 0;
 		const ring = this.pair.toMaster;
+		let n = 0;
 		for (let i = 0; i < bytes.length; i += 1) {
-			if (ring.length >= PTY_RING_CAP) break;
+			if (ring.length >= PTY_RING_CAP) {
+				this.pair.droppedOutput += 1;
+				break;
+			}
 			ring.push(bytes[i] & 0xff);
+			n += 1;
 		}
-		return bytes.length;
+		return n;
 	}
 
 	readInto(mem, ptr, len) {
@@ -325,6 +361,11 @@ export class ImageFs {
 		 * than inventing a second terminal.  A host with no tty answers -ENXIO
 		 * (Linux's "no controlling terminal"). */
 		this.consoleTty = null;
+		/* Signal hook for pty pairs (Phase E): the adapter installs
+		 * (pair, sig) => boolean here so VINTR/VQUIT/VSUSP, SIGWINCH and
+		 * SIGHUP reach the pair's foreground process group.  Without a hook a
+		 * pair still echoes ^C and clears the line, but no signal is invented. */
+		this.onPtySignal = null;
 		let ino = 1;
 		for (const e of manifest.entries) {
 			const node = {
@@ -589,7 +630,7 @@ export class ImageFs {
 		if (full === '/dev/ptmx') return this.openPtyMaster(flags);
 		const rest = full.slice('/dev/pts/'.length);
 		if (!/^\d{1,6}$/.test(rest)) return E.ENOENT;
-		return this.openPtySlave(Number(rest));
+		return this.openPtySlave(Number(rest), flags);
 	}
 
 	/* open("/dev/ptmx", O_RDWR|O_NOCTTY): allocate pair N (locked, like Linux --
@@ -608,6 +649,12 @@ export class ImageFs {
 			slaveClosed: false,
 			locked: true,
 			winsize: { rows: 24, cols: 80 },
+			/* Controlling terminal bookkeeping (Phase E).  `null` = the pair
+			 * has no ctty; `{ sid, holder, fgPgrp }` after TIOCSCTTY. */
+			ctty: null,
+			droppedOutput: 0,
+			/* TIOCINQ/TIOCOUTQ counters survive a flush, like Linux's. */
+			hupCount: 0,
 			node: {
 				path: '/dev/pts/' + n,
 				kind: 'chr',
@@ -620,14 +667,8 @@ export class ImageFs {
 				rdev: devRdev(PTS_MAJOR + Math.floor(n / 256), n % 256),
 			},
 		};
-		try {
-			pair.disc = new PtyDiscipline(pair);
-		} catch {
-			/* No SharedArrayBuffer (the page must be cross-origin isolated for the
-			 * console SAB too): without the console discipline there is no line
-			 * discipline to reuse, so the honest answer is "not implemented". */
-			return E.ENOSYS;
-		}
+		pair.disc = new PtyDiscipline(pair);
+		pair.disc.onSignal = (sig) => this.ptyRaise(pair, sig);
 		const entry = {
 			kind: 'pty', role: 'master', pair, path: '/dev/ptmx',
 			node: this.nodes.get('/dev/ptmx'),
@@ -642,8 +683,12 @@ export class ImageFs {
 
 	/* open("/dev/pts/N", O_RDWR): the slave end of live pair N.  A locked pair
 	 * answers -EIO (Linux devpts: unlockpt() must come first), a freed number is
-	 * ENOENT (the devpts entry ceased to exist). */
-	openPtySlave(n) {
+	 * ENOENT (the devpts entry ceased to exist).
+	 *
+	 * Linux's tty_open() also hands the tty to a session leader that opens it
+	 * without O_NOCTTY; `onPtyOpen` is that rule (the adapter knows the caller's
+	 * session, this VFS does not).  Without the hook nothing is attached. */
+	openPtySlave(n, flags = 0) {
 		const pair = this.ptys[n];
 		if (!pair) return E.ENOENT;
 		if (pair.locked) return E.EIO;
@@ -653,6 +698,11 @@ export class ImageFs {
 		entry.fd = fd;
 		pair.slaveFds.add(fd);
 		pair.slaveClosed = false;
+		if (typeof this.onPtyOpen === 'function') {
+			try {
+				this.onPtyOpen(entry, flags | 0);
+			} catch { /* a host without a session model just does not attach */ }
+		}
 		return fd;
 	}
 
@@ -670,13 +720,19 @@ export class ImageFs {
 		return e && e.kind === 'pty' ? e : null;
 	}
 
-	/* Is there buffered slave input?  Deliberately NOT SabTty.hasDeliverable():
-	 * that waits for a complete canonical line, while this slice delivers a
-	 * partial line (see ptyRead -- a canonical read that withholds bytes would
-	 * have to block, and the guest has one thread until Phase D). */
+	/* Is there buffered slave input?  Deliberately NOT the console's
+	 * hasDeliverable(): that waits for a complete canonical line, while a pty
+	 * slave delivers a partial line (see ptyRead -- a canonical read that
+	 * withholds bytes would have to block, and the guest has one thread unless
+	 * Phase D2's stepper is running this process). */
 	ptyDeliverable(pair) {
-		const d = pair.disc;
-		return d.line.length > 0 || d.rawBytes.length > 0 || d.eofPending;
+		return pair.disc.readableNow();
+	}
+
+	/* Bytes a read on this end would return right now (TIOCINQ/FIONREAD). */
+	ptyInq(pair, role) {
+		if (role === 'master') return pair.toMaster.length;
+		return pair.disc.pendingInput();
 	}
 
 	ptyRead(e, mem, bufPtr, len) {
@@ -684,11 +740,11 @@ export class ImageFs {
 		if (e.role === 'master') {
 			const ring = pair.toMaster;
 			if (ring.length === 0) {
-				/* The slave end is gone: a real master read reports the hangup as
-				 * EIO (see docs/x64lang-page-pty.md).  The agent's pane reader
-				 * maps every errno it does not know to "nothing this frame", so
-				 * this can never be mistaken for data or for its -2 close
-				 * sentinel. */
+				/* The slave end is gone: a real master read reports the hangup.
+				 * Linux answers EIO for a hung-up tty (n_tty_read) -- the
+				 * agent's pane reader maps every unknown errno to "nothing this
+				 * frame", so this can never be mistaken for data or for its -2
+				 * close sentinel.  Not 0: 0 is EOF and would end the pane. */
 				return pair.slaveClosed ? E.EIO : E.EAGAIN;
 			}
 			const n = Math.min(len, ring.length);
@@ -701,6 +757,10 @@ export class ImageFs {
 			pair.disc.eofPending = false;
 			return 0;                       /* ^D on an empty line: EOF */
 		}
+		/* Master closed: the slave is a hung-up tty.  Linux answers EIO (the
+		 * same answer `read(2)` gives on a tty whose carrier is gone); 0 would
+		 * tell a shell that a *clean* end-of-file happened, which is a
+		 * different story for an interactive session. */
 		return pair.masterClosed ? E.EIO : E.EAGAIN;
 	}
 
@@ -710,13 +770,15 @@ export class ImageFs {
 		const src = new Uint8Array(mem.buffer).subarray(bufPtr >>> 0, (bufPtr >>> 0) + len);
 		if (e.role === 'slave') {
 			if (pair.masterClosed) return E.EIO;
-			/* SabTty.writeGuest applies OPOST|ONLCR and then this pair's write()
+			/* The discipline applies c_oflag (OPOST/ONLCR/OCRNL/ONOCR) and
 			 * appends to the slave->master ring. */
 			pair.disc.writeGuest(src);
 			return len;
 		}
-		/* master -> slave: the console line discipline, byte by byte, exactly as
-		 * the page's keyboard bytes enter SabTty (ICRNL, erase, ECHO, ^D, ^C). */
+		/* master -> slave: the line discipline, byte by byte, exactly as the
+		 * page's keyboard bytes enter the console (ICRNL, erase, ECHO, ^D,
+		 * ^C/^Z).  A master whose slave is gone still accepts writes (Linux
+		 * takes the bytes and nobody reads them) -- the caller is not told. */
 		for (let i = 0; i < src.length; i += 1) pair.disc.processByte(src[i]);
 		return len;
 	}
@@ -756,19 +818,27 @@ export class ImageFs {
 	}
 
 	/* Readiness for the kernel's poll (c6_wasm_poll_get -> here), or null when the
-	 * fd is not a device this VFS owns. */
+	 * fd is not a device this VFS owns.
+	 *
+	 * Both ends report POLLIN when a read would not block: data, a pending ^D
+	 * (EOF), or a hangup (a hung-up tty is readable and read(2) answers EIO at
+	 * once).  POLLOUT means "a write of at least one byte is accepted", so it
+	 * disappears when the feeding ring is full -- that is the backpressure the
+	 * bounded rings exist for. */
 	ptyPoll(fd) {
 		const e = this.fds.get(fd | 0);
 		if (!e) return null;
 		if (e.kind === 'pty') {
 			const pair = e.pair;
-			let mask = POLLOUT;
+			let mask = 0;
 			if (e.role === 'master') {
-				if (pair.toMaster.length > 0) mask |= POLLIN;
+				if (pair.toMaster.length > 0 || pair.slaveClosed) mask |= POLLIN;
 				if (pair.slaveClosed) mask |= POLLHUP;
+				if (pair.toMaster.length < PTY_RING_CAP) mask |= POLLOUT;
 			} else {
-				if (this.ptyDeliverable(pair)) mask |= POLLIN;
+				if (this.ptyDeliverable(pair) || pair.masterClosed) mask |= POLLIN;
 				if (pair.masterClosed) mask |= POLLHUP;
+				if (pair.disc.pendingInput() < pair.disc.lineLimit) mask |= POLLOUT;
 			}
 			return mask;
 		}
@@ -793,61 +863,142 @@ export class ImageFs {
 		return { rows: pair.winsize.rows, cols: pair.winsize.cols };
 	}
 
+	/* TIOCSWINSZ: returns true when the size actually changed, which is when
+	 * Linux sends SIGWINCH to the foreground group. */
 	ptySetWinsize(pair, rows, cols) {
-		if (rows > 0 && rows <= 0xffff) pair.winsize.rows = rows;
-		if (cols > 0 && cols <= 0xffff) pair.winsize.cols = cols;
-		return true;
+		let changed = false;
+		if (rows > 0 && rows <= 0xffff && rows !== pair.winsize.rows) {
+			pair.winsize.rows = rows;
+			changed = true;
+		}
+		if (cols > 0 && cols <= 0xffff && cols !== pair.winsize.cols) {
+			pair.winsize.cols = cols;
+			changed = true;
+		}
+		return changed;
 	}
 
-	/* TCGETS image: the pair's live flags (which start as the console's own
-	 * default in SabTty) plus Linux's default control characters, in the
-	 * 60-byte x86-64 layout the kernel and this guest both use. */
+	/* TCGETS image: the pair's live flags and c_cc in the 60-byte x86-64
+	 * layout the kernel and this guest both use. */
 	ptyGetTermios(pair) {
-		const out = new Uint8Array(TERMIOS_SIZE);
-		const dv = new DataView(out.buffer);
-		const f = pair.disc.getTermiosFlags();
-		dv.setUint32(0, f.iflag >>> 0, true);        /* c_iflag: ICRNL|IXON */
-		dv.setUint32(4, f.oflag >>> 0, true);        /* c_oflag: OPOST|ONLCR */
-		dv.setUint32(8, TERMIOS_CFLAG, true);        /* c_cflag: CS8|CREAD|B38400 */
-		dv.setUint32(12, f.lflag >>> 0, true);       /* c_lflag: ISIG|ICANON|ECHO|... */
-		out[16] = 0;                                 /* c_line */
-		out[17 + 0] = 0x03;                          /* VINTR */
-		out[17 + 1] = 0x1c;                          /* VQUIT */
-		out[17 + 2] = 0x7f;                          /* VERASE */
-		out[17 + 3] = 0x15;                          /* VKILL */
-		out[17 + 4] = 0x04;                          /* VEOF */
-		out[17 + 5] = 0;                             /* VTIME */
-		out[17 + 6] = 1;                             /* VMIN */
-		out[17 + 8] = 0x11;                          /* VSTART */
-		out[17 + 9] = 0x13;                          /* VSTOP */
-		out[17 + 10] = 0x1a;                         /* VSUSP */
-		out[17 + 12] = 0x12;                         /* VREPRINT */
-		out[17 + 14] = 0x17;                         /* VWERASE */
-		out[17 + 15] = 0x16;                         /* VLNEXT */
-		dv.setUint32(49, 0x0f, true);                /* c_ispeed = B38400 */
-		dv.setUint32(53, 0x0f, true);                /* c_ospeed = B38400 */
-		return out;
+		return pair.disc.getTermiosImage();
 	}
 
 	ptySetTermios(pair, bytes) {
-		if (!bytes || bytes.length < 16) return false;
-		pair.disc.setTermios(bytes);   /* c_iflag/c_oflag/c_lflag, as the console */
+		return pair.disc.setTermiosImage(bytes);
+	}
+
+	/* TCFLSH: which queue is dropped depends on which end asks.  For the slave
+	 * "input" is the discipline and output is the slave->master ring; for the
+	 * master it is the other way round. */
+	ptyFlush(pair, role, queue) {
+		const inputSide = role === 'slave' ? 'disc' : 'master';
+		if (queue === 'if' || queue === 'io') {
+			if (inputSide === 'disc') pair.disc.flushQueue('if');
+			else pair.toMaster.length = 0;
+		}
+		if (queue === 'of' || queue === 'io') {
+			if (inputSide === 'disc') pair.toMaster.length = 0;
+			else pair.disc.flushQueue('if');
+		}
 		return true;
 	}
 
-	/* close(2) on a pty end.  A pair dies when both ends are gone: the number is
-	 * released so the next /dev/ptmx open reuses it and /dev/pts/N disappears. */
+	/* ---- controlling terminal / job control (Phase E) ------------------- */
+
+	/* TIOCSCTTY: attach the pair to the calling session.  Linux's
+	 * proc_set_tty() makes the caller's process group the terminal's
+	 * foreground group, which is why the session leader's own pgrp is what a
+	 * later tcgetpgrp() sees.  `steal` is the ioctl's arg != 0 (glibc passes an
+	 * int; the agent passes a pointer, which is likewise non-zero). */
+	ptyAcquireCtty(pair, spec) {
+		const sid = spec.sid | 0;
+		const pgrp = spec.pgrp | 0;
+		const owner = pair.ctty;
+		if (owner && owner.sid !== sid) {
+			if (!spec.steal) return -1;          /* EPERM: another session owns it */
+			/* Stealing (POSIX: allowed when the caller is a session leader or
+			 * asks explicitly with arg != 0): the previous owner's foreground
+			 * group is hung up, exactly like a session detach. */
+			this.ptyRaise(pair, 1 /* SIGHUP */);
+		}
+		pair.ctty = { sid, holder: spec.pid | 0, fgPgrp: pgrp > 0 ? pgrp : sid };
+		return 0;
+	}
+
+	ptyCtty(pair) {
+		return pair.ctty;
+	}
+
+	/* TIOCNOTTY: drop the association.  A session leader gets SIGHUP+SIGCONT
+	 * for its (former) foreground group, which is what makes an orphaned
+	 * session die instead of running on a terminal nobody owns. */
+	ptyReleaseCtty(pair, spec) {
+		const owner = pair.ctty;
+		if (!owner) return -1;                    /* ENOTTY: no ctty here */
+		if (spec.sessionLeader) {
+			this.ptyRaise(pair, 1 /* SIGHUP */);
+			this.ptyRaise(pair, 18 /* SIGCONT */);
+		}
+		pair.ctty = null;
+		return 0;
+	}
+
+	/* TIOCSPGRP: same-session only (POSIX: EPERM otherwise). */
+	ptySetForeground(pair, pgrp, sid) {
+		const owner = pair.ctty;
+		if (!owner) return -1;
+		if (sid !== undefined && owner.sid !== (sid | 0)) return -1;
+		owner.fgPgrp = pgrp | 0;
+		return 0;
+	}
+
+	ptyForeground(pair) {
+		const owner = pair.ctty;
+		return owner ? (owner.fgPgrp | 0) : 0;
+	}
+
+	/* The pair this pid holds the controlling terminal of, or null. */
+	ptyHeldBy(pid) {
+		for (const pair of this.ptys) {
+			if (pair && pair.ctty && pair.ctty.holder === (pid | 0)) return pair;
+		}
+		return null;
+	}
+
+	/* Deliver `sig` to the pair's foreground group through the adapter hook.
+	 * Returns false when nobody accepted it (no hook / no foreground group). */
+	ptyRaise(pair, sig) {
+		if (sig === 1 /* SIGHUP */) pair.hupCount += 1;
+		if (typeof this.onPtySignal !== 'function') return false;
+		try {
+			return this.onPtySignal(pair, sig | 0) === true;
+		} catch {
+			return false;
+		}
+	}
+
+	/* close(2) on a pty end.  The master going away hangs the slave up: the
+	 * slave's queued input is discarded, reads answer EIO and the foreground
+	 * group gets SIGHUP (Linux's __tty_hangup).  A pair dies when both ends are
+	 * gone: the number is released so the next /dev/ptmx open reuses it and
+	 * /dev/pts/N disappears. */
 	closePty(entry) {
 		const pair = entry.pair;
 		if (entry.role === 'master') {
-			pair.masterClosed = true;
-			pair.masterFd = null;
+			if (!pair.masterClosed) {
+				pair.masterClosed = true;
+				pair.masterFd = null;
+				pair.disc.flushInput();
+				if (pair.ctty) this.ptyRaise(pair, 1 /* SIGHUP */);
+			}
 		} else {
 			pair.slaveFds.delete(entry.fd);
 			if (pair.slaveFds.size === 0) pair.slaveClosed = true;
 		}
 		if (pair.masterClosed && pair.slaveClosed) {
 			pair.toMaster.length = 0;
+			pair.ctty = null;
 			if (this.ptys[pair.n] === pair) this.ptys[pair.n] = null;
 		}
 	}

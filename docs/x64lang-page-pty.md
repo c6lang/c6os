@@ -1,29 +1,30 @@
-# 页面上的 `/tty` 与 pty：为什么打不开 `/dev/ptmx`，要补什么
+# 页面上的 `/tty` 与 pty：A+B+C+D2+E 已落地，只剩 D1
 
 ## 结论（2026-12-05 实测）
 
-不是"pty 用完了"。页面路径上**根本没有 pty**：`/dev` 是个空目录
-（`image/manifest.json` 520 条里只有 `/dev` 与 `/dev/shm`），
-`open("/dev/ptmx", O_RDWR|O_NOCTTY)` 直接拿到 `-ENOENT`。agent 里那句
-"打不开 /dev/ptmx（pty 用完了？）"是它自己给 ENOENT 配的文案。
+**一个真实的 BusyBox ash 现在可以完整地跑在一对 pty 的 slave 上**：宿主从
+master 打分、读回显，`stty` 级别的 termios、`^C` 只打前台作业、`SIGWINCH`、
+`^D`/EOF、hangup 全部按 Linux 语义生效，且页面在整个过程中一直握着帧
+（`tests/check-pty-shell-node.mjs`，27 条断言，0.35 s）。
+
+A+B（devfs/最小 pty）之前已落地；本轮的 C（行规程/termios/winsize/HUP）、
+E（控制终端/会话/作业控制）、D2（协作调度）都只在**纯 JS**
+（`web/tty-host.mjs`、`web/vfs.mjs`、`web/adapter.mjs`）里做，`c6os.wasm`
+一个字节都没动（pty fd 在内核眼里仍是 `OBJ_FILE`，ioctl 在
+`kernelCall(16,…)` 之前就被 adapter 拦掉）。
+
+历史背景（保留）：最初页面路径上**根本没有 pty**——`/dev` 是空目录，
+`open("/dev/ptmx", O_RDWR|O_NOCTTY)` 拿到 `-ENOENT`，agent 那句
+"打不开 /dev/ptmx（pty 用完了？）"是它给 ENOENT 配的文案。
 
 ```
 openLog=[{"p":"/dev/urandom","flags":"0x0","ret":-2},
          {"p":"/dev/ptmx","flags":"0x102","ret":-2}]      # 0x102 = O_RDWR|O_NOCTTY
 ```
 
-顺带查出的两个既有缺陷：
-
-- `/dev/null` 也不存在：`cat /dev/null` → ENOENT；`echo hi >/dev/null` →
-  **EROFS**（ash 重定向带 `O_CREAT`，`vfs.mjs:460` 对未知路径 + `O_CREAT`
-  直接回 `-EROFS`），而且**每次失败的重定向都会把整个 guest 打死**：
-  `x64lang: bad guest address 0x0000000000000001 width 1`，rc=134。
-  也就是说今天 `2>/dev/null` 不是"失败"，是"会话崩"。
-- uya-agent 的 wasm 模块**没有 fork 桥**：`fork(57)`/`clone(56)`/`vfork(58)`
-  根本到不了 adapter（模块 imports 只有 `linux.syscall` +
-  `__x64_host_arg*`，也没有 asyncify 导出），而 busybox guest 的 imports 里
-  有 `__x64_host_fork/wait4/execve` + 4 个 asyncify 导出。所以在 /tmp 里把
-  pty 假实现补上之后，`/tty` 的下一步失败是 `fork 失败（进程/内存不够）`。
+同时查出的两个既有缺陷（A 阶段已解决其一）：`/dev/null` 不存在导致
+`2>/dev/null` → EROFS 并打死会话；uya-agent 的 wasm 模块没有 fork 桥
+（D1，见"仍然缺的"）。
 
 ## 分层与归属
 
@@ -31,27 +32,12 @@ openLog=[{"p":"/dev/urandom","flags":"0x0","ret":-2},
 | --- | --- | --- |
 | agent ELF（已 lift） | `~/.local/bin/uya-agent` 的 `term_pty_*`/`atabs_user_*` | pty 调用序列，不可改 |
 | lift 产物 | `build/uya-agent-tui.wasm.gz`、`build/busybox-sh-uya.wasm` | 是否有 fork/asyncify 桥就在这里决定 |
-| adapter（JS） | `web/adapter.mjs`：`:2551` 分派、`:1299/:1304` open、`:1974` ioctl、`:2206` poll、`:2995` `_hostFork`、`:3014` `_hostWait4` | 指针/flag 翻译、宿主侧 ioctl、唯一的进程调度器 |
-| 宿主 VFS（JS） | `web/vfs.mjs`：`:449` open、`:459` ENOENT、`:460` EROFS、`:95` `writeStat`（无 `S_IFCHR`、`st_rdev` 恒 0） | 路径→对象→fd；pty 对象必须在这里出生 |
-| wasm 内核 | `abi/wasm-linux/wasm_syscall.c6` | fd→对象表；ioctl 白名单。A/B 阶段**不需要改内核**（`sysIoctl` 在进内核前就被 JS 拦掉） |
-| tty 宿主服务 | `web/tty-host.mjs` | 单控制台 tty；pty slave 的行规程可以复用它 |
+| adapter（JS） | `web/adapter.mjs`：`dispatch` 分派、`sysIoctl` 的 pty 块、`_ptyRaiseSignal`、`_sysSetsid/_sysSetpgid/_sysGetpgid/_sysGetsid`、`_ptyAutoCtty`、`_hostWait4`/`_stepChild`/`_idleOnce`/`_ptySlaveWait` | 指针/flag 翻译、宿主侧 ioctl、会话与作业控制、唯一的进程调度器 |
+| 宿主 VFS（JS） | `web/vfs.mjs`：`open`、`writeStat`、pty 表与 `PtyDiscipline`、`pty*` 方法族 | 路径→对象→fd；pty 对与会话记录在这里出生 |
+| 行规程（JS） | `web/tty-host.mjs`：`LineDiscipline`（纯策略）+ `SabTty`（控制台 SAB 环） | termios/特殊字符/回声/OPOST，pty 与 console 共用同一份代码 |
+| wasm 内核 | `abi/wasm-linux/wasm_syscall.c6` | fd→对象表、信号行。A/B/C/E/D2 **都不需要改内核** |
 
-## 已落地：A+B（2026-12-05，纯 JS，无内核改动）
-
-现在 `/dev` 不再是空目录，`/tty` 已经走过 `open("/dev/ptmx")` 与
-`/dev/pts/0`，卡在下一层（fork）。实测（真实 agent，
-`MODE=agent node /tmp/ptyfix/drive.mjs`）：
-
-```
-openLog=[{"p":"/dev/urandom","flags":"0x0","ret":-2},
-         {"p":"/proc/self/stat","flags":"0x0","ret":3},
-         {"p":"/dev/ptmx","flags":"0x102","ret":3},      # master fd 3
-         {"p":"/dev/pts/0","flags":"0x102","ret":4}]     # slave  fd 4
-transcript: / · /tty
-            · fork 失败（进程/内存不够）
-```
-
-### Phase A：devfs 与字符设备 stat
+## 已落地：A（devfs 与字符设备 stat）
 
 - `web/image-extra.mjs` 的 `installImageExtras` 安装 `EXTRA_DEVICES`：
   `/dev`(目录)、`/dev/null`(1,3)、`/dev/zero`(1,5)、`/dev/tty`(5,0)、
@@ -68,106 +54,187 @@ transcript: / · /tty
   `ls -l /dev` 打印 `crw-rw-rw- 1 1, 3 null` 等行、`ls -l /dev/pts` 打印
   `crw--w---- 1 136, 0 0`；`cat /dev/null`、`echo hi >/dev/null`、
   `echo hi 2>/dev/null`、`exec 3</dev/ptmx` 全部 rc 0，**不再出现
-  `bad guest address`**。ash 重定向的 lift 缺陷本身仍在（见"仍然缺的"），
-  只是最常见的触发点没有了。
+  `bad guest address`**。
 
-### Phase B：最小 pty
+## 已落地：B（最小 pty）
 
 - `web/vfs.mjs` 有 pty 表（`this.ptys`）。`open("/dev/ptmx", O_RDWR|O_NOCTTY)`
   分配最小空闲编号 N、**默认 locked**、返回 master fd；`open("/dev/pts/N")`
   返回同一对的 slave fd；两者都从同一个 256 槽 fd 池（`FD_FIRST..FD_MAX`）
   出号，所以 `dup`/`fd` 上限语义不变。
-- 两条字节环：master→slave 走 **控制台的行规程**（`tty-host.mjs` 的
-  `PtyDiscipline extends SabTty`，只重写 `write()`（回声/从端输出落到
-  本对的 slave→master 环）与 `readInto()`（不 `Atomics.wait`），
-  `processByte`/`deliver`/`setTermios`/`getTermiosFlags` 全是线上那份代码）；
-  slave→master 是 slave 输出，走 `SabTty.writeGuest` 的 `OPOST|ONLCR`。
+- 两条字节环：master→slave 走行规程（`PtyDiscipline extends LineDiscipline`），
+  slave→master 是 slave 输出（`OPOST|ONLCR`）。
 - 语义（每条都有断言）：
 
   | 操作 | 行为 |
   | --- | --- |
-  | read 空 master | `-EAGAIN`(-11)，**不是 0**：agent 把 `<=0` 当"本帧没数据"、0 是 EOF |
-  | read 空 slave | `-EAGAIN` |
-  | read 对端已关 | `-EIO`(-5)：Linux 对 hangup 的答案，agent 同样只当"本帧没数据"，不会被误认成它的 `-2` 关闭哨兵 |
-  | lock 未解时 open `/dev/pts/N` | `-EIO`(-5)（Linux devpts） |
-  | 对已销毁的 N open/stat `/dev/pts/N` | `-ENOENT`，且下一个 `/dev/ptmx` 复用同一编号 |
-  | `TIOCSPTLCK` | 返回 0（arg 指针，写 0 = 解锁；非 0 加锁）；非 master → `-ENOTTY` |
-  | `TIOCGPTN` | 返回 0 并把 N 写进 guest 指针 |
-  | `TIOCSCTTY` | slave → 0（否则 agent 的子进程"not a tty"退出）；master → `-ENOTTY` |
-  | `TIOCSWINSZ`/`TIOCGWINSZ` | 每对一份 winsize（master 设、slave 读） |
-  | `TCGETS`/`TCSETS` | 每对一份 60 字节 termios 镜像；默认 `ICRNL|IXON`、`OPOST|ONLCR`、`CS8|CREAD|B38400`、`ISIG|ICANON|ECHO|ECHOE|ECHOK|IEXTEN`，`VINTR=3`/`VEOF=4`/`VERASE=0x7f`。agent 从不设置 slave termios，所以它拿到的就是这份 |
-  | poll | master 只在 slave 侧真有字节（含回声）时 `POLLIN`，`POLLOUT` 常在；对端关了加 `POLLHUP`。由 `c6_wasm_poll_get` → `vfs.ptyPoll(fd)` 回答（内核 poll 对 `OBJ_FILE` 正好问宿主） |
+  | read 空 master | `-EAGAIN`(-11)，**不是 0**（agent 把 `<=0` 当"本帧没数据"、0 是 EOF） |
+  | read 空 slave | 阻塞读（见 C/D2）：有帧源时阻塞，独立 harness 里 `-EAGAIN` |
+  | read 对端已关 | `-EIO`(-5)：Linux 对 hangup 的答案 |
+  | lock 未解时 open `/dev/pts/N` | `-EIO`（Linux devpts） |
+  | 对已销毁的 N open/stat | `-ENOENT`，且下一个 `/dev/ptmx` 复用同一编号 |
+  | `TIOCSPTLCK` / `TIOCGPTN` | 解锁/写编号；非 master → `-ENOTTY` |
   | close | 两端都关后销毁该对并归还 fd 号 |
 
-- **有意的偏离**：本片的"canonical"只做行编辑（VERASE 删当前行、`^D` 在行首
-  = EOF、`ICRNL` 的 CR→NL、ECHO），**不扣留未完成的行**——真正的
-  canonical 读要阻塞到换行，而这个 guest 只有一个线程（Phase D 之前），
-  阻塞读会把页面钉死。Phase C 在有调度之后再把扣留/阻塞补上。
-- ioctl 全在 `adapter.mjs` 的 `sysIoctl` 里、进 `kernelCall(16,…)` 之前拦截，
-  guest 指针一律先过 `guestRangeOk`；内核层面 pty fd 仍是 `OBJ_FILE`，
-  所以 A/B **不需要重编 `c6os.wasm`**。
+## 已落地：C（行规程、termios、winsize、HUP）
 
-## 分阶段
+`web/tty-host.mjs` 现在把"终端驱动是什么"完整拆成 `LineDiscipline`（纯策略，
+不持有缓冲区以外的设备状态），`SabTty`（控制台）与 `PtyDiscipline`（slave）
+都继承它，所以**同一个 pty 上的行为和控制台逐字节一致**。
 
-- **A 设备文件系统（已落地，见上）**：`installImageExtras` 造 `/dev/null`、
-  `/dev/zero`、`/dev/tty`、`/dev/ptmx`、`/dev/pts/`；`writeStat` 支持
-  `S_IFCHR` + `st_rdev`；`getdents64` 报 `DT_CHR`；`read`→0、`write`→吞掉。
-  验收已在 `tests/check-pty-node.mjs --case devfs` 里钉死。
-- **B 最小 pty（已落地，见上）**：`/dev/ptmx` 分配一对 + 一个 fd，
-  `/dev/pts/N` 打开同一对的另一端，两个字节环；`read` 空时返回 `-EAGAIN`
-  （agent 把 `<=0` 当"没数据"、`-2` 当"pane 已关"）；adapter 拦
-  `TIOCSPTLCK`/`TIOCGPTN`/`TIOCSCTTY`/`TIOCSWINSZ`/`TIOCGWINSZ`/
-  `TCGETS`/`TCSETS`，poll 报可读。验收在 `check-pty-node.mjs --case pty`
-  与真实 `/tty` 的下一句错（fork 失败）。
-- **C slave 行规程/termios/winsize/echo**（3–5 天）：本片已经复用了
-  `tty-host.mjs` 的 canonical/erase/CR→NL/ECHO/`OPOST|ONLCR`/`^D` 与每对一份
-  termios/winsize，**还没做**的是：真正的 canonical 扣留（阻塞到换行，
-  需要 D2 的调度才敢阻塞）、`IEXTEN` 的 `VWERASE`/`VKILL` 完整集合、
-  master 关闭 → SIGHUP、`TIOCSWINSZ` 触发 SIGWINCH。
-- **D fork + 协作调度**（真正的解锁，1–2 周，含仓外依赖）：
-  D1 用 x64lang 重建 uya-agent-tui.wasm，带 asyncify 与
-  `__x64_host_fork/wait4/execve` 桥（和 busybox guest 同一套）；
-  D2 adapter 让 `_hostWait4` 尊重 `WNOHANG`（现在它先 `_runProcess(child)`
-  再判断，交互式子进程会把页面卡死）、按帧做有界步进、slave 无数据时让出、
-  收 SIGCHLD。
-- **E 控制终端/作业控制**（3–5 天）：每个 pane 的 sessid、前台进程组、
-  `TIOCSCTTY` 抢占规则、SIGWINCH、`^C` 只发给前台组、关闭时 SIGHUP。
+- **termios**：x86-64 glibc 的 60 字节镜像（4×u32 flags + `c_line` + `c_cc[32]`
+  + 两个 speed）。`TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF` 都在 adapter 里回答；
+  `TCSETSF` 先清输入队列再换设置（Linux 顺序）。
+- **flag 全集**：iflag `IGNBRK|BRKINT|IGNPAR|PARMRK|INPCK|ISTRIP|INLCR|IGNCR|ICRNL|IXON`
+  等；lflag `ISIG|ICANON|ECHO|ECHOE|ECHOK|ECHONL|NOFLSH|ECHOCTL|ECHOKE|IEXTEN`；
+  oflag `OPOST|ONLCR|OCRNL|ONOCR|ONLRET`；cflag 透传 `CS8|CREAD|B38400`。
+- **特殊字符**（`c_cc` 索引全按 Linux）：`VINTR`/`VQUIT`/`VSUSP`（ISIG，发信号并
+  按 `NOFLSH` 决定是否丢队列、`ECHOCTL` 显示成 `^C`）、`VERASE`/`VKILL`/
+  `VWERASE`/`VREPRINT`/`VLNEXT`（IEXTEN）、`VEOF`（行首 → EOF；行中 → 先交出
+  未完成的行）、`VEOL`/`VEOL2`、`VSTART`/`VSTOP`（IXON，连回声一起吞掉）、
+  `ISTRIP`、`INLCR`/`IGNCR`/`ICRNL`。
+- **canonical 队列**：Linux 的 N_TTY 是 4096 字节，超了丢弃并（ECHO 时）响铃；
+  这里 `lineLimit=4096`，`droppedInput` 计数，不无界增长。
+- **winsize**：每对一份；`TIOCSWINSZ` 真的改了才给前台组发 `SIGWINCH`
+  （Linux `tiocswinsz`），`TIOCGWINSZ` 由宿主一次性合成。
+- **hangup**：master 关闭 → slave 读 `-EIO`、poll 带 `POLLHUP`，并给控制终端
+  的会话发 `SIGHUP`；slave 全关 → master 读 `-EIO`；master 写永远接受（Linux
+  允许"对着无人 slave 打字"，输入进队列）。
+- **`TCFLSH`/`TIOCINQ`(=`FIONREAD`)**：按队列 flush（`TCIFLUSH`/`TCOFLUSH`/
+  `TCIOFLUSH`，越界 `-EINVAL`）；`TIOCINQ` 报"下一次读会拿到多少字节"。
+- **poll**：master 只在真有字节（含回声）时 `POLLIN`；`POLLOUT` 只在环/队列
+  没满时给；hangup 加 `POLLHUP`。pty fd 在内核里是 `OBJ_FILE`，内核 poll 正好
+  问宿主（`c6_wasm_poll_get` → `vfs.ptyPoll`）。
+- **pty 的默认 lflag 用 Linux 的 `tty_std_termios`**（含 `ECHOCTL|ECHOKE`），
+  与控制台那份（内核 `termios_reset()` 的 `0x70`，缺这两个）**有意不同**：
+  pty 对是我们自己的设备，没有内核行要"agree"，程序 `TCGETS` 拿到的该是
+  Linux pty 的答案。
 
-A+B 已落地：报告的错误已经变成诚实的下一步错误（fork 失败）。要真正看见一个
-pane 仍需要 C（补完）+D1+D2；"可用"还要 E。验收命令：
+## 已落地：E（控制终端、会话、作业控制）
+
+内核没有会话表，也没有 `setsid/setpgid/getpgid/getsid`（112/109/121/124），
+所以会话身份放在 adapter 的宿主进程表里（它本来就对 pid/pgid 权威）：
+
+- `proc.sid`：0 = 不是会话首领；pid 1 是 session 1 的首领（像 login shell）。
+  `setsid(2)` 让调用者成为新会话 + 新进程组首领，返回**新 session id**
+  （Linux 的返回值就是 sid，不是 0），已经是组长则 `-EPERM`。
+- `setpgid(2)` 按 Linux 检查：目标必须在同会话（否则 `-EPERM`）、会话首领的
+  进程组不可改（`-EPERM`）、目标组必须在同会话存在（`-EPERM`）。
+- 每对 pty 有自己的控制终端记录 `pair.ctty = { sid, holder, fgPgrp }`：
+  - `TIOCSCTTY`：只有**会话首领**能拿（否则 `-EPERM`）；已被别的会话占着时
+    需要 `arg != 0` 才抢（POSIX 的 steal 规则，抢的时候给原前台组 SIGHUP）；
+    成功时把调用者的进程组设为该终端前台（Linux `proc_set_tty()`）。
+  - **自动挂接**：`open("/dev/pts/N")` 不带 `O_NOCTTY`、且调用者是会话首领、
+    且该对还没有控制终端时，自动成为它的控制终端 —— 这就是 Linux
+    `tty_open()` 的规则（`vfs.onPtyOpen` → `adapter._ptyAutoCtty`）。有了它，
+    一个 shell 只要把自己 `exec 0</dev/pts/0 …` 就"在 pane 里"了。
+  - `TIOCGPGRP`/`TIOCSPGRP`：没有控制终端 → `-ENOTTY`（Linux）；组号必须 > 0
+    且同会话。
+  - `TIOCNOTTY`：会话首领 detach 时给原前台组 `SIGHUP` + `SIGCONT`。
+  - 持有者退出 → 该对 hangup（SIGHUP）并清空 `ctty`。
+- **信号归属**：pty 上的 `VINTR`/`VQUIT`/`VSUSP`、`SIGWINCH`、`SIGHUP` 走
+  `_ptyRaiseSignal` → 该对**自己的**前台组，不回落到控制台的全局
+  `forePgrp`（`pair.ctty.fgPgrp` 为空才回退）。
+- **作业控制（最小但真实）**：控制台的规则是"pid 1 的直接子进程各成一个进程组
+  并成为前台"；E 把同一条规则推广到每个 pane —— **持有某个 pane 控制终端的
+  那个进程（pane shell）** 的直接子进程各成一个组并成为该 pane 的前台，深层
+  fork 继承父组（Linux fork 语义）。作业被收割后前台组交还给 shell。
+
+## 已落地：D2（协作调度）
+
+- `_hostWait4` 不再"跑完子进程再判断"，而是**有界步进**：
+  `_stepChild()` 一次步进 = 一次 `_runProcess`，子进程退出 / `WNOHANG` /
+  空闲一轮就回到父进程的循环；`WNOHANG` 先判后步进（原来那个"先跑完再看
+  WNOHANG"的写法会把页面钉死）。
+- **阻塞的终端读**：pty slave 读到空时不再把 `-EAGAIN` 塞回 guest（busybox
+  会当成读错误），而是像控制台的 `SabTty.read` 一样**阻塞**在宿主侧：
+  每 4 ms 调一次页面给的 `idle` 钩子（= 浏览器的帧槽）再重试，直到有数据、
+  master hangup 或信号到来（`-EINTR`）。上限 120 s 只是"页面卡死要响亮失败"，
+  不是语义。
+- `idle` 钩子是页面唯一的帧入口，**任何深度**的阻塞点都会调到它
+  （最外层进程的读、被步进子进程的读、父进程等待时的空闲），所以嵌套
+  wait4（shell → 作业 → 更深）也不会把帧吞掉。
+- `SIGCHLD`：父进程从 `wait4` 拿到 pid 时向自己的 slot 投一次
+  `SIGCHLD`（每个子进程一次，先发再回收槽）。
+- **试过但放弃的方案**：在 slave 读处用 Asyncify unwind 把子进程"停放"，
+  让控制权真正回到父进程的 wait4 循环。它会在 guest 自己的 asyncify 保存路径
+  里 `unreachable` trap——因为这次 unwind 是从**内核回填的宿主 import**
+  （`c6_wasm_fs_read` 位于 `kernelCall` 的帧下面）里发起的，跨了第二个 wasm
+  实例。现有 fork 桥能动，是因为 `__x64_host_fork` 是 guest 自己的 import。
+  结论：帧槽由 `idle` 钩子给（页面真正需要的东西），不为"停放"引入 trap 风险。
+
+## 分阶段（现状）
+
+- **A 设备文件系统**：已落地。
+- **B 最小 pty**：已落地。
+- **C 行规程/termios/winsize/HUP**：已落地（见上）。
+- **D fork + 协作调度**：**D2 已落地**（见上）。**D1 未做**：需要用户外的
+  工具链重建 `uya-agent-tui.wasm`，给它 asyncify + `__x64_host_fork/wait4/
+  execve` 桥（和 busybox guest 同一套）——那是仓外依赖，本轮不碰
+  `tools/x64lang/patches/*`。
+- **E 控制终端/作业控制**：已落地（见上）。
+
+## 验收
 
 ```
-node web/x64-alpine/tests/check-pty-node.mjs     # A+B，PASS
-MODE=agent node /tmp/ptyfix/drive.mjs            # /tty → fork 失败
+node web/x64-alpine/tests/check-pty-node.mjs        # A+B+C+E，pty 118ms / devfs 544ms
+node web/x64-alpine/tests/check-pty-shell-node.mjs  # 真实 ash 跑在 slave 上，27 条，346ms
 ```
 
-## 仍然缺的（C/D/E 之前不要当成"能用"）
+`check-pty-node.mjs --case pty` 的 C/E 断言（全部走导出的 `linux.syscall`，
+不碰 VFS 内部）：`TIOCINQ` 计数、`TCFLSH` 清队列/坏队列 `-EINVAL`、`ECHOCTL`
+的 `^A`、`IXON` 的 `^S…^Q` 扣留、`TCSETSF` 先清后设、`^C` 发信号 + 清队列、
+`NOFLSH` 保留、行中 `^D` 先交行、非会话首领 `TIOCSCTTY` → `-EPERM`、
+`setsid` 返回新 sid / 二次 `-EPERM`、steal 规则、`TIOCGPGRP/SPGRP`、
+`TIOCNOTTY` 的 SIGHUP、master 关 → slave `-EIO` + `POLLHUP`。
 
-- **fork 桥是唯一的门槛**：agent 模块没有 asyncify、也没有
-  `__x64_host_fork/wait4/execve` 导入，所以 `/tty` 现在停在
-  `fork 失败（进程/内存不够）`——这是 pty 通了之后的第一句真话，不是 pty 的
-  问题。
-- **`_hostWait4` 仍不尊重 `WNOHANG`**（`adapter.mjs:3014` 先
-  `_runProcess(child)` 再判断），交互式子进程一旦存在就会把页面卡死；必须和
-  D2 一起改，不能之后补。
-- **`/dev/urandom` 仍是 ENOENT**（manifest 里没有），agent 容忍它，但它是同一个
-  devfs 缺口；要补就在 `EXTRA_DEVICES` 里加一个随机源行为。
+`check-pty-shell-node.mjs` 的端到端路径：控制台上只打一行
+`exec 0</dev/pts/0 1>/dev/pts/0 2>/dev/pts/0`（三次普通 open，没有 `O_NOCTTY`，
+也没有 `dup2`），第一句 `open` 就按 `tty_open()` 规则把该对变成 pid 1 的控制
+终端；之后宿主只跟 master 打交道（`TIOCSWINSZ`、键入、读回显）。脚本化地
+验证：`echo` 往返 → `trap "echo WINCHSEEN" WINCH` + 宿主 resize → `cat` 阻塞在
+slave 上 → 打一行、`cat` 回吐、`^C` 只杀 `cat`（`$?`=130，shell 活着）→
+`exit`。宿主帧计数器在结尾打印（`frames`/`in`/`out`/`sched`/`pty`）。
+
+回归（本轮全 PASS）：
+`check-shell-netfs-node.mjs`、`check-vfs-fd-node.mjs`、`check-signal-node.mjs`、
+`check-top-ifconfig-node.mjs`、`GUEST=…/busybox-sh-uya.wasm
+check-ping-node.mjs`、`tests/x4d/test-x4d.mjs`。
+
+## 仍然缺的
+
+- **D1：agent 模块没有 fork 桥**（asyncify + `__x64_host_fork/wait4/execve`）。
+  所以页面里的 `/tty` 仍然停在 `fork 失败（进程/内存不够）`——这是 pty 通了
+  之后的第一句真话，不是 pty 的问题。pty 本身已经能跑真实 shell。
+- **每个 pane 的控制终端只有"最小作业控制"**：前台组是按"控制终端持有者的
+  直接子进程"推出来的，不读 shell 自己的 `tcsetpgrp`（BusyBox ash 在无作业
+  控制模式下也不调）；`cmd &` 会抢前台。要完全对齐需要一个真正调用
+  `tcsetpgrp` 的 shell，或 D1 之后由 agent 自己设。
+- **`TIOCSPGRP` 不检查组是否存在**（只检查会话），Linux 会查同会话是否有该组。
+- **`/dev/urandom` 仍是 ENOENT**（manifest 里没有）。
 - **ash 重定向失败的 lift 陷阱**（`bad guest address 0x1`）是独立的 guest
   构建缺陷：`/dev/null` 让最常见的那条路不再触发，但别的失败重定向仍会打死
   会话。
-- **每个 pty 对占一个 270 KB 的 SAB**（复用 `SabTty` 的代价：
-  `createTtySab()` 是 `CTRL+8K+256K`）。一个 pane 无所谓，几十个 pane 要改成
-  共享一个 SAB 或把行规程抽成不依赖 SAB 的类。
+- **pty 对不再占 SAB**：C 阶段把行规程抽成 `LineDiscipline` 之后，
+  `PtyDiscipline` 只是两个 `Uint8Array` 环（`PTY_RING_CAP = 0x40000`），
+  不再 `createTtySab()`，所以几十个 pane 也只有控制台一个 SAB。
+- **`-EAGAIN` 的独立 harness 语义**：没有 `idle` 钩子时（Node 里直接打
+  `rt._guestDispatch`），空 slave 读仍然返回 `-EAGAIN`，因为没人能打字；
+  这不是 Linux 语义，是为可测性保留的入口，页面路径上不会走到。
 
 ## 别的相关事实
 
 - 内核可复现重建：`make build/wasm-load/c6os.wasm
   WASM_C6=/home/winger/.c6os/bin/c6.bak` → 0.56 s，产物与入库的
   `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` 逐字节一致
-  （`77d27fc9…3cc93`，515,479 B）。A/B 不需要改内核，所以没有二进制 churn。
+  （`77d27fc9…3cc93`，515,479 B）。A/B/C/E/D2 没改内核，所以没有二进制 churn。
 - 可以复用/参考：`tools/wasm-linux/pty-shim.c`（原生 wasm32-linux 客机的
   shim，不适用于已 lift 的 agent）、`tools/wasm-alpine/src/shim/musl-compat/`
-  的常量、`abi/wasm_abi.h:241-274` 的 termios/ioctl 定义、
-  `web/tty-host.mjs` 的行规程。
-- fd 池是 256（`vfs.mjs:63`），一对 pty 占 2 个；内核不会为 file 对象睡眠
-  （`wasm_syscall.c6:1037`），空闲 pane 需要宿主有界等待，否则空转。
+  的常量、`abi/wasm_abi.h:241-274` 的 termios/ioctl 定义。
+- fd 池是 256（`vfs.mjs`），一对 pty 占 2 个（每个 endpoint 一个 fd；一个
+  进程里 `exec 0<… 1>… 2>…` 会占 3 个）；内核不会为 file 对象睡眠，
+  空闲 pane 的"睡眠"由宿主的 `_idleOnce()` 有界等待提供。
+- `LineDiscipline` 里有一处约定：`E`/errno 一律用**已带负号**的值
+  （`E.EAGAIN === -11`），adapter 返回给 guest 时不要再取负。本文件新增的
+  代码遵守这条；`adapter.mjs` 里历史遗留的 `-E.` 写法（正数）是既有缺陷，
+  本轮未触碰。

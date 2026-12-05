@@ -26,6 +26,27 @@ import { SocketHost } from './net-host.mjs';
 import { createProcfs } from './procfs.mjs';
 
 const PAGE_SIZE = 65536;
+/* Phase D2: one host idle slice while a blocking wait4() has no runnable
+ * child.  Short enough to stay frame-like (typing latency), long enough not
+ * to spin the host CPU at 100%. */
+const IDLE_SLICE_MS = 4;
+/* Upper bound on a blocking pty slave read serviced from the host (a *page*
+ * reader that cannot park itself).  A terminal read blocks indefinitely in
+ * Linux; the cap only exists so a wedged page fails loudly instead of hanging
+ * the tab forever. */
+const PTY_BLOCK_MS = 120000;
+/* C6OS_TRAP_LOG=1 makes every guest stop print one structured line on stderr
+ * (pid, kind, pc, si_addr, signal, symbol).  Off by default: the page has no
+ * stderr, and the structured record is already in stats().traps. */
+const LOG_TRAPS = typeof process !== 'undefined' && !!process.env &&
+	process.env.C6OS_TRAP_LOG === '1';
+const IDLE_WORD = (() => {
+	try {
+		return new Int32Array(new SharedArrayBuffer(4));
+	} catch {
+		return null;   /* no cross-origin isolation: fall back to a busy slice */
+	}
+})();
 const KERNEL_MEM_LIMIT = 0x200000;
 const SCRATCH = 0x180000;
 const SCRATCH_CAP = KERNEL_MEM_LIMIT - SCRATCH; // 512 KiB
@@ -48,9 +69,10 @@ const S_SIGACT = SCRATCH + 0x2c00;
 const SIGINT = 2;
 
 const E = {
-	EPERM: -1, ENOENT: -2, EBADF: -9, EAGAIN: -11, EFAULT: -14, EBUSY: -16,
+	EPERM: -1, ENOENT: -2, ESRCH: -3, EINTR: -4, EIO: -5, ENXIO: -6,
+	EBADF: -9, EAGAIN: -11, EFAULT: -14, EBUSY: -16,
 	EEXIST: -17, ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22,
-	ENOSYS: -38, ENOTTY: -25, EIO: -5, EMSGSIZE: -90, ENOPROTOOPT: -92,
+	ENOSYS: -38, ENOTTY: -25, EMSGSIZE: -90, ENOPROTOOPT: -92,
 	EOPNOTSUPP: -95, EAFNOSUPPORT: -97, EADDRNOTAVAIL: -99, ENOTCONN: -107,
 };
 
@@ -472,7 +494,18 @@ export class Runtime {
 		 * `kernelSlot` selects the c6os per-process fd/signal row. */
 		this.processes = new Map();
 		this.nextPid = 1;
+		/* Kernel slots are recycled, not burned: the c6os kernel grows its
+		 * per-process tables on demand (no more WASM_PROC_MAX=32), but a page
+		 * that forks 1000 times must still not grow them to 1000 rows.
+		 * `freeKernelSlots` is a sorted free list (smallest reused first, which
+		 * keeps the live set contiguous for the kernel's 2x growth), and
+		 * `nextKernelSlot` is only the high-water mark.  Slot 0 is reserved for
+		 * the pid-1 shell and is never handed out again. */
 		this.nextKernelSlot = 0;
+		this.freeKernelSlots = [];
+		this.maxKernelSlot = 1;      /* high-water mark of handed-out slots */
+		this.releasedKernelSlots = 0;
+		this.kernelSlotStats = { allocs: 0, reuses: 0 };
 		this.forkCount = 0;
 		this.execCount = 0;
 		this.processMemoryBytes = 0;
@@ -510,6 +543,37 @@ export class Runtime {
 		if (this.tty && typeof this.tty === 'object') {
 			this.tty.onSignal = (sig) => this._ttyRaiseSignal(sig);
 		}
+		/* ---- Phase E: per-pair controlling terminals ---------------------
+		 * A pty pair carries its own session/foreground group, so its ISIG
+		 * signals, SIGWINCH and SIGHUP must not go to the console's group.
+		 * vfs.mjs calls this hook; `_ptyRaiseSignal` resolves the pair's group
+		 * and counts what it did (a host with no pair group is a no-op). */
+		this.ptyStats = { sent: 0, group: 0, hup: 0, winch: 0, none: 0, autoCtty: 0 };
+		if (this.fs && typeof this.fs === 'object') {
+			this.fs.onPtySignal = (pair, sig) => this._ptyRaiseSignal(pair, sig);
+			/* Linux's tty_open() rule: a session leader that opens a tty
+			 * without O_NOCTTY acquires it as its controlling terminal.  This
+			 * is what makes `/dev/pts/N` usable by a shell that does not call
+			 * TIOCSCTTY itself (the agent's child does both). */
+			this.fs.onPtyOpen = (entry, flags) => this._ptyAutoCtty(entry, flags);
+		}
+		/* ---- Phase D2: cooperative scheduling ---------------------------
+		 * `idleHook` is the page's frame slot: it is called when every runnable
+		 * guest process is blocked in the host bridge and only the host can
+		 * make progress (a key typed into a pty master, a packet, a timer).
+		 * The default spends one short host slice so a page that types from
+		 * another thread wakes us; tests install their own to model the frame
+		 * loop (see tests/check-pty-shell-node.mjs). */
+		this.idleHook = typeof options.idle === 'function' ? options.idle : null;
+		this._step = null;             /* { proc } while a parent steps a child */
+		this.schedStats = {
+			steps: 0,       /* _runProcess calls made from a wait4 step */
+			idles: 0,       /* idle hook rounds spent (the page's frame slot) */
+			chldSent: 0,    /* SIGCHLD queued for a reaped child */
+			reaps: 0,       /* wait4 calls that returned a pid */
+			blocked: 0,     /* empty pty slave reads that had to block */
+			eagain: 0,      /* ...of those, the ones with no frame source */
+		};
 	}
 
 	/* --------------------------------------------------------------------- */
@@ -603,6 +667,21 @@ export class Runtime {
 		return ex && typeof ex[name] === 'function' ? ex[name] : null;
 	}
 
+	/* Call a zero-argument kernel export that returns an i32/i64 counter
+	 * (the dynamic-table diagnostics wasm_proc_fd_cap, wasm_arena_used, ...).
+	 * Returns null when this kernel does not export it, so stats() stays
+	 * honest on an older c6os.wasm. */
+	_kernExport(name) {
+		const fn = this._sigExport(name);
+		if (!fn) return null;
+		try {
+			return Number(fn());
+		} catch (err) {
+			this.log(`[x4d] ${name}() failed: ${err && err.message}`);
+			return null;
+		}
+	}
+
 	/* Additive capability record; the page/tests print this instead of
 	 * guessing whether a signal can be delivered at all. */
 	signalCapability() {
@@ -631,6 +710,51 @@ export class Runtime {
 			deliverable: take,
 			forePgrp: this.forePgrp | 0,
 		};
+	}
+
+	/* ---- kernel slot allocation (recycled) -------------------------------
+	 * A slot is live iff some process still owns a kernel row for it.  A
+	 * process that exited and went through _releaseProcessKernelFds() has
+	 * `kernelFdsReleased` set and no longer blocks reuse; an execve'd
+	 * (`replaced`) process hands its row to the replacement and is marked the
+	 * same way. */
+	_kernelSlotInUse(slot, except) {
+		for (const p of this.processes.values()) {
+			if (p === except || p.kernelSlot !== slot) continue;
+			if (p.kernelFdsReleased) continue;
+			return true;
+		}
+		return false;
+	}
+
+	/* Hand out the smallest free slot, else a fresh one. */
+	_allocKernelSlot() {
+		while (this.freeKernelSlots.length > 0) {
+			const slot = this.freeKernelSlots.shift();
+			if (!this._kernelSlotInUse(slot)) {
+				this.kernelSlotStats.allocs += 1;
+				this.kernelSlotStats.reuses += 1;
+				return slot;
+			}
+		}
+		const slot = this.nextKernelSlot++;
+		if (slot + 1 > this.maxKernelSlot) this.maxKernelSlot = slot + 1;
+		this.kernelSlotStats.allocs += 1;
+		return slot;
+	}
+
+	/* Return a slot whose kernel row has been freed.  Slot 0 (the pid-1
+	 * shell) is never recycled: the shell outlives every other process and
+	 * its row must stay where the boot path put it. */
+	_releaseKernelSlot(slot) {
+		if (!Number.isInteger(slot) || slot <= 0) return false;
+		if (this.freeKernelSlots.includes(slot)) return false;
+		if (this._kernelSlotInUse(slot)) return false;
+		let i = 0;
+		while (i < this.freeKernelSlots.length && this.freeKernelSlots[i] < slot) i += 1;
+		this.freeKernelSlots.splice(i, 0, slot);
+		this.releasedKernelSlots += 1;
+		return true;
 	}
 
 	/* Kernel slot of the process whose per-process row is selected.  The
@@ -808,6 +932,234 @@ export class Runtime {
 		this.signalStats.dropped += 1;
 		if (this.options.trace) this.log(`[signal] tty sig=${s} dropped (no kernel export or no target)`);
 		return { via: 'none' };
+	}
+
+	/* ---- Phase E: signals for a pty pair's own foreground group ---------
+	 * A pty pair carries its own controlling-terminal record
+	 * ({ sid, holder, fgPgrp } in vfs.mjs), so its VINTR/VQUIT/VSUSP,
+	 * SIGWINCH and SIGHUP go to *that* group -- not to the console's global
+	 * `forePgrp`.  The kernel rows are unchanged: `_signalGroupSend` is the
+	 * existing wasm_proc_sig_group_send(pgrp, sig) path.  Without a
+	 * foreground group (no TIOCSCTTY yet) the pair falls back to the generic
+	 * terminal target so a bare `^C` on a just-opened pty still reaches the
+	 * running child. */
+	_ptyRaiseSignal(pair, sig) {
+		const s = Number(sig) | 0;
+		if (!(s > 0 && s <= 64)) return false;
+		this.ptyStats.sent += 1;
+		if (s === 1) this.ptyStats.hup += 1;
+		if (s === 28) this.ptyStats.winch += 1;
+		const fore = pair && typeof pair === 'object'
+			? this.fs.ptyForeground(pair) : 0;
+		if (fore > 0) {
+			const n = this._signalGroupSend(fore, s);
+			if (n > 0) {
+				this.ptyStats.group += 1;
+				this.signalStats.groupSends += 1;
+				if (this.options.trace) {
+					this.log(`[signal] pty${pair.n} sig=${s} -> pgrp ${fore} (${n} proc)`);
+				}
+				return true;
+			}
+		}
+		this.ptyStats.none += 1;
+		if (this.options.trace) this.log(`[signal] pty sig=${s} dropped (no foreground group)`);
+		return false;
+	}
+
+	/* Signal a pty end is allowed to generate from its line discipline:
+	 * ISIG characters and SIGWINCH/SIGHUP.  Everything else stays the
+	 * caller's business. */
+	_ptySignalAllowed(sig) {
+		return sig === 1 || sig === 2 || sig === 3 || sig === 18 || sig === 20 || sig === 28;
+	}
+
+	/* ---- sessions (Phase E) ---------------------------------------------
+	 * c6os keeps a per-slot signal row but no session table, and the lifted
+	 * x86-64 guest reaches setsid(112)/setpgid(109) through this adapter, so
+	 * the session id lives here next to pid/ppid/pgrp -- the authoritative
+	 * host process table.  `sid` is 0 for "not a session leader"; the initial
+	 * process is the session leader of session 1, like a login shell. */
+	_ensureSession(proc) {
+		if (!proc) return 0;
+		if (!Number.isInteger(proc.sid)) proc.sid = proc.pid === 1 ? 1 : 0;
+		return proc.sid | 0;
+	}
+
+	/* Linux setsid(2): the caller becomes the leader of a new session and a
+	 * new process group; EPERM when it already is a process group leader. */
+	_sysSetsid() {
+		const proc = this.currentProc;
+		if (!proc) return E.EINVAL;
+		this._ensureSession(proc);
+		if ((proc.pgrp | 0) === (proc.pid | 0)) return E.EPERM;
+		proc.sid = proc.pid | 0;
+		proc.pgrp = proc.pid | 0;
+		/* A new session has no controlling terminal. */
+		for (const pair of this.fs && this.fs.ptys ? this.fs.ptys : []) {
+			if (pair && pair.ctty && pair.ctty.sid !== proc.sid &&
+				pair.ctty.holder === proc.pid) pair.ctty = null;
+		}
+		this._registerProcessIds(proc);
+		/* Linux returns the new session id (= the caller's pid), not 0. */
+		return proc.sid | 0;
+	}
+
+	/* Linux setpgid(2): pid 0 = the caller, pgid 0 = a new group named after
+	 * the target.  A session leader's pgrp cannot change (EPERM), and the
+	 * target must be in the caller's session (EPERM). */
+	_sysSetpgid(pidRaw, pgidRaw) {
+		const caller = this.currentProc;
+		if (!caller) return E.EINVAL;
+		let pid = Number(BigInt.asIntN(32, BigInt(pidRaw)));
+		let pgid = Number(BigInt.asIntN(32, BigInt(pgidRaw)));
+		if (pid === 0) pid = caller.pid;
+		if (pgid === 0) pgid = pid;
+		const target = pid === caller.pid ? caller : this.processes.get(pid);
+		if (!target || target.reaped) return E.ESRCH;
+		this._ensureSession(target);
+		this._ensureSession(caller);
+		if (target.sid !== caller.sid) return E.EPERM;
+		if (target.pid === target.sid) return E.EPERM;
+		if (pgid < 0) return -EINVAL;
+		if (pgid !== target.pid) {
+			/* The target group must already exist in this session. */
+			let found = false;
+			for (const p of this.processes.values()) {
+				if (!p.reaped && (p.pgrp | 0) === pgid && p.sid === caller.sid) { found = true; break; }
+			}
+			if (!found) return E.EPERM;
+		}
+		target.pgrp = pgid | 0;
+		this._registerProcessIds(target);
+		return 0;
+	}
+
+	_sysGetpgid(pidRaw) {
+		const caller = this.currentProc;
+		let pid = Number(BigInt.asIntN(32, BigInt(pidRaw)));
+		if (pid === 0) pid = caller ? caller.pid : 1;
+		const target = caller && pid === caller.pid ? caller : this.processes.get(pid);
+		if (!target || target.reaped) return E.ESRCH;
+		return target.pgrp | 0;
+	}
+
+	_sysGetsid(pidRaw) {
+		const caller = this.currentProc;
+		let pid = Number(BigInt.asIntN(32, BigInt(pidRaw)));
+		if (pid === 0) pid = caller ? caller.pid : 1;
+		const target = caller && pid === caller.pid ? caller : this.processes.get(pid);
+		if (!target || target.reaped) return E.ESRCH;
+		this._ensureSession(target);
+		return (target.sid || target.pid) | 0;
+	}
+
+	/* Linux tty_open(): the first tty a session leader opens without
+	 * O_NOCTTY becomes the controlling terminal of its session, and its
+	 * process group becomes the foreground group. */
+	_ptyAutoCtty(entry, flags) {
+		const O_NOCTTY = 0x100;
+		if ((flags & O_NOCTTY) !== 0) return false;
+		const caller = this.currentProc;
+		if (!caller) return false;
+		if (!this.fs || entry.role !== 'slave') return false;
+		const pair = entry.pair;
+		if (pair.ctty) return false;                    /* already attached */
+		const sid = this._ensureSession(caller) || caller.pid;
+		if ((caller.pid | 0) !== sid) return false;     /* not a session leader */
+		if (typeof this.fs.ptyHeldBy === 'function' && this.fs.ptyHeldBy(caller.pid)) return false;
+		const rc = this.fs.ptyAcquireCtty(pair, {
+			sid, pid: caller.pid, pgrp: caller.pgrp || caller.pid, steal: false,
+		});
+		if (rc < 0) return false;
+		this.ptyStats.autoCtty += 1;
+		caller.forePgrp = caller.pgrp || caller.pid;
+		this._registerProcessIds(caller);
+		if (this.options.trace) this.log(`[pty] pid=${caller.pid} open acquired ctty pty${pair.n}`);
+		return true;
+	}
+
+	/* ---- Phase C/D2: blocking reads on a pty slave ----------------------
+	 * An empty slave read returns -EAGAIN from the VFS.  When the reader is a
+	 * child being stepped by its parent's wait4(), -EAGAIN must not become a
+	 * spin loop *and* must not keep the host frame slot: unwind the child's
+	 * wasm stack (Asyncify) back to the parent, which then runs its frame
+	 * loop, and re-enter this same read on the next step.  The read is
+	 * re-executed from scratch on every resume, so the guest's own buffer
+	 * pointer is re-validated and no partial state is kept here.
+	 *
+	 * Returns true when the caller should retry now (the rewind reached this
+	 * import again and data is available), false when the caller should
+	 * report -EAGAIN (top-level process, non-asyncify module, or after having
+	 * requested the unwind). */
+	_ptySlaveWait(fd) {
+		const entry = this.fs && typeof this.fs.ptyFor === 'function'
+			? this.fs.ptyFor(fd) : null;
+		if (!entry || entry.role !== 'slave') return 'skip';
+		/* A terminal read that has nothing to return must *block*, exactly like
+		 * the console's SabTty.read: the host keeps the page's frame slot
+		 * through the idle hook and retries until input arrives, the master
+		 * hangs up, or a signal interrupts.  Without a frame source (the
+		 * standalone syscall harness) nobody can type, so the read honestly
+		 * reports -EAGAIN instead of wedging the caller.
+		 *
+		 * Parking the child's wasm stack here (Asyncify unwind) was prototyped
+		 * and rejected: an unwind started from a host import that the c6os
+		 * kernel re-enters (`c6_wasm_fs_read` sits under kernelCall's frame)
+		 * traps with `unreachable` inside the guest's own asyncify save.  The
+		 * page's frame slot is what a blocked reader actually needs, and the
+		 * idle hook already provides it -- see docs/x64lang-page-pty.md. */
+		this.schedStats.blocked = (this.schedStats.blocked || 0) + 1;
+		if (typeof this.idleHook !== 'function') {
+			this.schedStats.eagain = (this.schedStats.eagain || 0) + 1;
+			return 'skip';
+		}
+		if (this._signalWantsEintr()) return 'intr';
+		return 'busy';
+	}
+
+	/* Step one child: run it under `_step` so its guest syscalls know they may
+	 * yield, and restore the caller's step/memory context afterwards. */
+	_stepChild(child) {
+		this.schedStats.steps += 1;
+		if (this.options.trace) this.log(`[sched] step pid=${child.pid} state=${child.state}`);
+		const saved = this._step;
+		this._step = { proc: child };
+		try {
+			this._runProcess(child);
+		} finally {
+			this._step = saved;
+		}
+	}
+
+	/* Give the host its frame slot while a blocking wait has nothing to run.
+	 * The page supplies an idle hook; standalone (Node tests) it waits on a
+	 * shared word or, without SharedArrayBuffer, briefly yields the loop. */
+	_idleOnce() {
+		this.schedStats.idles += 1;
+		if (typeof this.idleHook === 'function') {
+			try {
+				this.idleHook();
+				return;
+			} catch (err) {
+				this.log(`[sched] idle hook failed: ${err && err.message}`);
+			}
+		}
+		if (IDLE_WORD && typeof Atomics === 'object' &&
+			typeof Atomics.wait === 'function') {
+			try {
+				Atomics.wait(IDLE_WORD, 0, 0, IDLE_SLICE_MS);
+				return;
+			} catch { /* Atomics.wait not allowed on this thread */ }
+		}
+		const until = Date.now() + IDLE_SLICE_MS;
+		while (Date.now() < until) { /* last resort: burn one slice */ }
+	}
+
+	/* The pair a process holds as its controlling terminal (or null). */
+	_ptyOf(proc) {
+		if (!proc || !this.fs || typeof this.fs.ptyHeldBy !== 'function') return null;
+		return this.fs.ptyHeldBy(proc.pid);
 	}
 
 	/* A child runs synchronously inside the parent's wait4(), so the normal
@@ -1048,7 +1400,25 @@ export class Runtime {
 			/* ---- filesystem: the image-backed VFS -------------------------- */
 			c6_wasm_fs_open: (dirfd, pathPtr, pathLen, flags, mode) =>
 				fs.open(self._kernelBytes(), dirfd, pathPtr, pathLen, flags, mode),
-			c6_wasm_fs_read: (fd, buf, len) => fs.read(self._kernelBytes(), fd, buf, len),
+			/* A blocking read on a pty *slave* that currently has no data
+			 * returns -EAGAIN from the VFS.  When the reader is a child being
+			 * stepped by its parent's wait4(), park it (Asyncify unwind) and
+			 * redo the read on the next step instead of spinning; see
+			 * _ptySlaveBlock().  Every other read keeps its status quo. */
+			c6_wasm_fs_read: (fd, buf, len) => {
+				const deadline = Date.now() + PTY_BLOCK_MS;
+				for (;;) {
+					const ret = fs.read(self._kernelBytes(), fd, buf, len);
+					if (ret !== E.EAGAIN) return ret;
+					const why = self._ptySlaveWait(fd);
+					if (why === 'retry') continue;
+					if (why === 'intr') return E.EINTR;
+					if (why === 'skip' || why === 'unwind') return ret;
+					/* 'busy': blocked on a pty slave with a live frame source */
+					if (Date.now() > deadline) return ret;
+					self._idleOnce();
+				}
+			},
 			c6_wasm_fs_write: (fd, buf, len) => fs.write(self._kernelBytes(), fd, buf, len),
 			c6_wasm_fs_close: (fd) => fs.close(fd),
 			c6_wasm_fs_fstat: (fd, st) => fs.fstat(self._kernelBytes(), fd, st),
@@ -1200,7 +1570,16 @@ export class Runtime {
 				if (self.options.trace) self.log(`[sys] ${normName(Number(nrBig))}(${a.map((v) => v.toString()).join(',')}) = ${Number(BigInt.asIntN(64, ret))}`);
 				return Number(BigInt.asIntN(64, ret));
 			} catch (err) {
-				counters.traps.push(`${normName(Number(nrBig))}: ${(err && err.message) || err}`);
+				/* Structured since the fault work: see _noteGuestStop. A
+				 * kernel-bridge trap has no guest pc, only the syscall that
+				 * crossed it, and `kind` says so. */
+				counters.traps.push({
+					kind: 'kernel',
+					pid: self.currentProc ? self.currentProc.pid : null,
+					syscall: normName(Number(nrBig)),
+					nr: Number(nrBig),
+					message: String((err && err.message) || err),
+				});
 				throw new GuestTrap(`kernel trapped in ${normName(Number(nrBig))}: ${err && err.message}`);
 			}
 		};
@@ -2013,41 +2392,112 @@ export class Runtime {
 				const TIOCSPTLCK = 0x40045431;   /* _IOW('T', 0, int) */
 				const TIOCGPTN = 0x80045430;     /* _IOR('T', 0, unsigned int) */
 				const TIOCSCTTY = 0x540e;
+				const TIOCGPGRP = 0x540f;
+				const TIOCSPGRP = 0x5410;
+				const TIOCNOTTY = 0x5422;
+				const TCSETSW = 0x5403;
+				const TCSETSF = 0x5404;
+				const TCFLSH = 0x540b;
+				const TIOCINQ = 0x541b;          /* FIONREAD on a tty */
 				const ptyArg = (size) => {
 					const p = ptrOf(argRaw);
 					if (p === null || p === 0) return null;
 					return guestRangeOk(p, size) ? p : null;
 				};
 				const gdv = () => new DataView(guestMemoryRef.mem.buffer);
+				/* The ioctl *value* (not a pointer), for the requests glibc
+				 * passes by value: TIOCSCTTY's arg and TCFLSH's queue. */
+				const rawArg = Number(BigInt.asUintN(64, BigInt(argRaw)));
 				if (req === TIOCSPTLCK) {
-					if (pty.role !== 'master') return BigInt(-E.ENOTTY);
+					if (pty.role !== 'master') return BigInt(E.ENOTTY);
 					const p = ptyArg(4);
-					if (p === null) return BigInt(-E.EFAULT);
+					if (p === null) return BigInt(E.EFAULT);
 					/* unlockpt(3): 0 unlocks, nonzero re-locks (Linux semantics,
 					 * and a locked pair refuses /dev/pts/N with -EIO). */
 					self.fs.ptySetLocked(pty.pair, gdv().getInt32(p, true) === 0);
 					return 0n;
 				}
 				if (req === TIOCGPTN) {
-					if (pty.role !== 'master') return BigInt(-E.ENOTTY);
+					if (pty.role !== 'master') return BigInt(E.ENOTTY);
 					const p = ptyArg(4);
-					if (p === null) return BigInt(-E.EFAULT);
+					if (p === null) return BigInt(E.EFAULT);
 					gdv().setInt32(p, pty.pair.n, true);
 					return 0n;
 				}
 				if (req === TIOCSCTTY) {
-					/* "not a tty" is what makes the agent's child exit.  Session and
-					 * controlling-terminal stealing rules (who may claim a ctty) are
-					 * Phase E; here the slave is the pane's terminal, so accept it. */
-					return BigInt(pty.role === 'slave' ? 0 : E.ENOTTY);
+					/* Phase E: only a session leader may acquire a controlling
+					 * terminal (POSIX/Linux: EPERM otherwise), and a pair owned
+					 * by another session needs arg != 0 to steal it.  Linux's
+					 * proc_set_tty() also makes the caller's process group the
+					 * terminal's foreground group, which is what a later
+					 * tcgetpgrp() must see. */
+					if (pty.role !== 'slave') return BigInt(E.ENOTTY);
+					const caller = self.currentProc;
+					if (!caller) return BigInt(E.EINVAL);
+					const sid = self._ensureSession(caller) || caller.pid;
+					if ((caller.pid | 0) !== sid) return BigInt(E.EPERM);
+					const rc = self.fs.ptyAcquireCtty(pty.pair, {
+						sid,
+						pid: caller.pid,
+						pgrp: caller.pgrp || caller.pid,
+						steal: rawArg !== 0,
+					});
+					if (rc < 0) return BigInt(E.EPERM);
+					caller.forePgrp = caller.pgrp || caller.pid;
+					self._registerProcessIds(caller);
+					return 0n;
+				}
+				if (req === TIOCNOTTY) {
+					/* The caller detaches from its controlling terminal.  A
+					 * session leader's detach hangs the session up: SIGHUP +
+					 * SIGCONT for the former foreground group (POSIX). */
+					const caller = self.currentProc;
+					const leader = !!caller && (caller.pid | 0) ===
+						(self._ensureSession(caller) || caller.pid);
+					const rc = self.fs.ptyReleaseCtty(pty.pair, {
+						sessionLeader: leader,
+						pid: caller ? caller.pid : 0,
+					});
+					if (rc < 0) return BigInt(E.ENOTTY);
+					if (caller) { caller.forePgrp = 0; self._registerProcessIds(caller); }
+					return 0n;
+				}
+				if (req === TIOCGPGRP || req === TIOCSPGRP) {
+					const p = ptyArg(4);
+					if (p === null) return BigInt(E.EFAULT);
+					const gv = gdv();
+					const ctty = self.fs.ptyCtty(pty.pair);
+					if (!ctty) return BigInt(E.ENOTTY);   /* no controlling terminal */
+					if (req === TIOCGPGRP) {
+						gv.setInt32(p, self.fs.ptyForeground(pty.pair), true);
+						return 0n;
+					}
+					const caller = self.currentProc;
+					const pgrp = gv.getInt32(p, true);
+					if (!(pgrp > 0)) return BigInt(E.EINVAL);
+					const sid = caller ? (self._ensureSession(caller) || caller.sid || 0) : ctty.sid;
+					const rc = self.fs.ptySetForeground(pty.pair, pgrp, sid);
+					if (rc < 0) return BigInt(E.EPERM);
+					if (caller) {
+						caller.forePgrp = pgrp;
+						self._registerProcessIds(caller);
+					}
+					return 0n;
 				}
 				if (req === GWINSZ || req === SWINSZ) {
 					const p = ptyArg(8);
-					if (p === null) return BigInt(-E.EFAULT);
+					if (p === null) return BigInt(E.EFAULT);
 					const gv = gdv();
 					if (req === SWINSZ) {
-						self.fs.ptySetWinsize(pty.pair,
-							gv.getUint16(p, true), gv.getUint16(p + 2, true));
+						const rows = gv.getUint16(p, true);
+						const cols = gv.getUint16(p + 2, true);
+						if (rows === 0 || cols === 0) return BigInt(E.EINVAL);
+						/* Master change propagates to the slave (one per-pair
+						 * winsize) and a real change sends SIGWINCH to the
+						 * foreground group, like Linux's tiocswinsz. */
+						if (self.fs.ptySetWinsize(pty.pair, rows, cols)) {
+							self.fs.ptyRaise(pty.pair, 28 /* SIGWINCH */);
+						}
 						return 0n;
 					}
 					const ws = self.fs.ptyWinsize(pty.pair);
@@ -2057,18 +2507,38 @@ export class Runtime {
 					gv.setUint16(p + 6, 0, true);
 					return 0n;
 				}
-				if (req === TCGETS || req === TCSETS) {
+				if (req === TCGETS || req === TCSETS || req === TCSETSW || req === TCSETSF) {
 					const p = ptyArg(60);      /* x86-64 glibc struct termios */
-					if (p === null) return BigInt(-E.EFAULT);
+					if (p === null) return BigInt(E.EFAULT);
 					if (req === TCGETS) {
 						guestBytes().set(self.fs.ptyGetTermios(pty.pair), p);
 						return 0n;
 					}
-					/* The agent never sets the slave's termios, so this is what a
-					 * program in the pane gets when it does raw mode itself. */
-					self.fs.ptySetTermios(pty.pair, guestBytes().subarray(p, p + 60));
+					/* TCSETSF drops queued input first (Linux: the change is
+					 * applied after the input queue is flushed). */
+					if (req === TCSETSF) self.fs.ptyFlush(pty.pair, pty.role, 'if');
+					if (!self.fs.ptySetTermios(pty.pair, guestBytes().subarray(p, p + 60))) {
+						return BigInt(E.EINVAL);
+					}
 					return 0n;
 				}
+				if (req === TCFLSH) {
+					/* arg is the queue by value: 0 in, 1 out, 2 both. */
+					const q = Number(BigInt.asIntN(32, BigInt(argRaw)));
+					if (q < 0 || q > 2) return BigInt(E.EINVAL);
+					self.fs.ptyFlush(pty.pair, pty.role, q === 0 ? 'if' : (q === 1 ? 'of' : 'io'));
+					return 0n;
+				}
+				if (req === TIOCINQ) {
+					/* FIONREAD / TIOCINQ: bytes a read would return now. */
+					const p = ptyArg(4);
+					if (p === null) return BigInt(E.EFAULT);
+					gdv().setInt32(p, self.fs.ptyInq(pty.pair, pty.role), true);
+					return 0n;
+				}
+				/* Anything else on a pty end: the kernel answers -ENOTTY for a
+				 * non-tty object, which is the honest answer for a request this
+				 * driver does not implement (ENOTTY, never a fake success). */
 			}
 			/* TIOCGWINSZ/TIOCSWINSZ: answer from the real host tty.  The c6os
 			 * kernel's fixed 24x80 is not the page size; interactive top
@@ -2777,6 +3247,16 @@ export class Runtime {
 				case 110: return BigInt(self.currentProc ? self.currentProc.ppid : 0);
 				case 102: case 104: case 107: case 108: case 111:
 					return BigInt(kernelCall(nr));
+				/* Phase E: session/job-control identity lives in this adapter
+				 * (the host process table is authoritative for pid/pgrp), so
+				 * setsid/setpgid/getpgid/getsid are answered here instead of
+				 * falling into the kernel, which has no session table and would
+				 * answer -ENOSYS.  TIOCSCTTY's "must be a session leader" rule
+				 * depends on setsid(112) actually working. */
+				case 112: return BigInt(self._sysSetsid());
+				case 109: return BigInt(self._sysSetpgid(a[0], a[1]));
+				case 121: return BigInt(self._sysGetpgid(a[0]));
+				case 124: return BigInt(self._sysGetsid(a[0]));
 				case 157: return BigInt(kernelCall(157, a[0], a[1]));
 				case 60:
 				case 231: return sysExit(nr, a[0]);
@@ -2874,12 +3354,15 @@ export class Runtime {
 		const memory = instance.exports.memory;
 		if (!(memory instanceof WebAssembly.Memory)) throw new Error('guest exports no memory');
 		const pid = spec.pid !== undefined ? spec.pid : this.nextPid++;
-		const kernelSlot = spec.kernelSlot !== undefined ? spec.kernelSlot : this.nextKernelSlot++;
+		const kernelSlot = spec.kernelSlot !== undefined ? spec.kernelSlot : this._allocKernelSlot();
 		/* Explicit pid/slot allocations (the initial process and execve's
 		 * same-pid replacement) must not leave the counters pointing at an
-		 * already-used id: the next implicit fork has to get a fresh row. */
+		 * already-used id: the next implicit fork has to get a fresh row.
+		 * The slot high-water mark must move too, or the first fork would be
+		 * handed the pid-1 shell's own slot 0. */
 		if (pid >= this.nextPid) this.nextPid = pid + 1;
 		if (kernelSlot >= this.nextKernelSlot) this.nextKernelSlot = kernelSlot + 1;
+		if (kernelSlot + 1 > this.maxKernelSlot) this.maxKernelSlot = kernelSlot + 1;
 		const proc = {
 			pid,
 			ppid: spec.ppid || 0,
@@ -2909,6 +3392,10 @@ export class Runtime {
 			 * tcsetpgrp), while a deeper fork inherits its parent's pgrp. */
 			pgrp: spec.pgrp !== undefined ? (spec.pgrp | 0) : (pid === 1 ? 1 : pid),
 			forePgrp: spec.forePgrp !== undefined ? (spec.forePgrp | 0) : 0,
+			/* Session id (Phase E).  0 = "not a session leader"; pid 1 is the
+			 * session leader of session 1, like a login shell.  setsid(112)
+			 * rewrites this row. */
+			sid: spec.sid !== undefined ? (spec.sid | 0) : (pid === 1 ? 1 : 0),
 			startNs: Date.now(),
 			endNs: null,
 			bytesAtStart: memory.buffer.byteLength,
@@ -2943,7 +3430,25 @@ export class Runtime {
 		return proc;
 	}
 
+	/* Drop the guest image of a process that can never run again (fork+exec
+	 * churn).  The proc record itself stays: pid/exitCode/pid-slot bookkeeping
+	 * and the parent's children[] list still reference it. */
+	_retireProcessMemory(proc) {
+		if (!proc) return false;
+		if (proc === this._initialProcess || proc === this.currentProc) return false;
+		if (!proc.instance) return false;
+		proc.instance = null;
+		proc.memory = null;
+		proc.exports = null;
+		proc.snapshot = null;
+		proc.asyncBuf = 0;
+		return true;
+	}
+
 	_activateProcess(proc) {
+		/* A retired process has no instance left; activating it would leave
+		 * the runtime pointing at freed guest memory. */
+		if (!proc || !proc.instance) return;
 		this.currentProc = proc;
 		if (this.fs) this.fs.procPid = proc.pid;
 		this.processArgv = proc.argv;
@@ -3041,7 +3546,7 @@ export class Runtime {
 
 	_hostExecve(pathOff, argvPtr, argc, envpPtr, envc) {
 		const proc = this.currentProc;
-		if (!proc) return BigInt(-E.EINVAL);
+		if (!proc) return BigInt(E.EINVAL);
 		const pathOffN = Number(BigInt.asIntN(32, BigInt(pathOff)));
 		const argvPtrN = Number(BigInt.asIntN(32, BigInt(argvPtr)));
 		const argcN = Number(BigInt.asIntN(32, BigInt(argc)));
@@ -3097,7 +3602,7 @@ export class Runtime {
 
 	_hostFork() {
 		const proc = this.currentProc;
-		if (!proc) return BigInt(-E.EINVAL);
+		if (!proc) return BigInt(E.EINVAL);
 		const st = proc.exports.asyncify_get_state ? proc.exports.asyncify_get_state() : 0;
 		if (st === 2) {
 			proc.exports.asyncify_stop_rewind();
@@ -3113,35 +3618,90 @@ export class Runtime {
 
 	_hostWait4(pidRaw, statusOffRaw, optionsRaw, rusageRaw) {
 		const parent = this.currentProc;
-		if (!parent) return BigInt(-E.EINVAL);
+		if (!parent) return BigInt(E.EINVAL);
 		const pidArg = Number(BigInt.asIntN(32, BigInt(pidRaw)));
 		const options = Number(BigInt.asIntN(32, BigInt(optionsRaw)));
 		let candidates = parent.children.filter((c) => !c.reaped);
 		if (pidArg > 0) candidates = candidates.filter((c) => c.pid === pidArg);
 		if (candidates.length === 0) return BigInt(-10); /* ECHILD */
 		const child = candidates[0];
-		if (child.state !== 'done' && child.exitCode === null) {
-			this._runProcess(child);
+		const nohang = (options & 0x40) !== 0; /* WNOHANG */
+		/* ---- Phase D2: bounded stepping -----------------------------------
+		 * A child used to be run to completion *inside* this wait4, which
+		 * froze the whole page whenever the child blocked on its terminal
+		 * (the frame loop never got the slot back, so nothing the user typed
+		 * ever arrived).  The child is now stepped: it runs until it exits,
+		 * until it asks to yield (a pty slave read with no data), or -- with
+		 * WNOHANG -- for one step.  Between steps the host gets the frame
+		 * slot back through the idle hook. */
+		for (;;) {
+			/* execve keeps the pid but swaps the process object; keep stepping
+			 * (and later reap) the live one. */
+			if (child.replacedBy) child = child.replacedBy;
+			if (child.state === 'running') return BigInt(E.EAGAIN);
+			if (child.exitCode === null && child.termSignal === null &&
+				child.state !== 'done' && child.state !== 'replaced') {
+				this._stepChild(child);
+			}
+			if (child.exitCode !== null || child.termSignal !== null) break;
+			if (nohang) return 0n;
+			/* A signal for the parent (^C, a reaped sibling's SIGCHLD)
+			 * interrupts a blocking wait, exactly like Linux. */
+			if (this._signalWantsEintr()) return BigInt(E.EINTR);
+			this._idleOnce();
 		}
-		if (child.exitCode === null && child.termSignal === null) {
-			if (options & 0x40) return 0n; /* WNOHANG */
-			return BigInt(-E.EAGAIN);
+		/* Phase D2: the parent has now seen the death, so deliver SIGCHLD.
+		 * One per child; the kernel row is unregistered afterwards, so send
+		 * it before the reap clears the slot. */
+		if (!child.chldSent) {
+			child.chldSent = true;
+			if (parent.state !== 'done') {
+				if (this._signalSend(parent.kernelSlot, 17 /* SIGCHLD */)) {
+					this.schedStats.chldSent += 1;
+				}
+			}
 		}
 		child.reaped = true;
+		/* A reaped child will never run again: drop its instance, linear
+		 * memory and Asyncify buffer so a long fork/exec loop (thousands of
+		 * short commands) does not accumulate one ~40 MB guest image per
+		 * child.  The kernel rows were already released in
+		 * _releaseProcessKernelFds() when the child exited. */
+		this._retireProcessMemory(child);
 		/* The shell takes the terminal back once its foreground job is gone:
 		 * a later ^C must not target the dead group. */
 		if (this.forePgrp && child.pgrp === this.forePgrp) {
 			parent.forePgrp = 0;
 			this._setForeground(0);
 		}
-		const status = (child.exitCode === null ? 0 : (child.exitCode & 0xff)) << 8;
+		/* Phase E: the same hand-back on the pane's own terminal -- the shell
+		 * that holds the ctty gets its foreground group back from the job it
+		 * just reaped. */
+		{
+			const pane = this._ptyOf(parent);
+			if (pane && pane.ctty && this.fs.ptyForeground(pane) === (child.pgrp | 0)) {
+				this.fs.ptySetForeground(pane, parent.pgrp || parent.pid, pane.ctty.sid);
+				parent.forePgrp = parent.pgrp || parent.pid;
+				this._registerProcessIds(parent);
+			}
+		}
+		/* wait status: a signal death is WIFSIGNALED with WTERMSIG in the low
+		 * seven bits and *no* core bit, so ash prints `Segmentation fault`
+		 * (not `(core dumped)`) exactly as Linux would.  Everything else is
+		 * WIFEXITED with the 8-bit code.  Without this the parent only saw
+		 * `exitCode`, which cannot express a signal at all. */
+		const status = (child.termSignal !== null && child.termSignal !== undefined)
+			? (child.termSignal & 0x7f)
+			: ((child.exitCode === null ? 0 : (child.exitCode & 0xff)) << 8);
 		if (statusOffRaw) {
 			const off = Number(BigInt.asIntN(32, BigInt(statusOffRaw)));
 			if (off >= 0 && off + 4 <= parent.memory.buffer.byteLength) {
 				new DataView(parent.memory.buffer).setInt32(off, status, true);
 			}
 		}
-		this.log(`[x4d] wait4 parent=${parent.pid} child=${child.pid} status=${status} exit=${child.exitCode}`);
+		this.schedStats.reaps += 1;
+		this.log(`[x4d] wait4 parent=${parent.pid} child=${child.pid} status=${status} exit=${child.exitCode}` +
+			`${child.termSignal ? ` sig=${child.termSignal}` : ''}`);
 		return BigInt(child.pid);
 	}
 
@@ -3156,13 +3716,20 @@ export class Runtime {
 			envp: req.envp,
 			startMode: 'normal',
 			execPath: req.path,
-			/* execve keeps pid and process group; only the image changes. */
+			/* execve keeps pid, process group and session; only the image
+			 * changes. */
 			pgrp: proc.pgrp,
 			forePgrp: proc.forePgrp,
+			sid: proc.sid | 0,
 		});
 		next.children = proc.children;
 		proc.state = 'replaced';
 		proc.replacedBy = next;
+		/* The kernel row (fd table + signal row) now belongs to the
+		 * replacement, so this object must never release it again -- and it
+		 * must not keep the slot marked as in use either (see
+		 * _kernelSlotInUse), or the slot could never be recycled. */
+		proc.kernelFdsReleased = true;
 		for (const p of this.processes.values()) {
 			const idx = p.children.indexOf(proc);
 			if (idx >= 0) p.children[idx] = next;
@@ -3197,21 +3764,149 @@ export class Runtime {
 			const parent = this.processes.get(proc.ppid);
 			if (parent && parent.forePgrp === proc.pgrp) parent.forePgrp = 0;
 		}
+		/* Phase E: a pane whose controlling-terminal holder dies is hung up
+		 * (Linux: the session leader's exit disassociates the tty and the
+		 * foreground group gets SIGHUP). */
+		if (this.fs && typeof this.fs.ptyHeldBy === 'function') {
+			const pair = this.fs.ptyHeldBy(proc.pid);
+			if (pair && pair.ctty) {
+				if (this.fs.ptyForeground(pair) > 0) {
+					this.fs.ptyRaise(pair, 1 /* SIGHUP */);
+				}
+				pair.ctty = null;
+			}
+		}
 		if (!this.kernel || !this.kernel.exports ||
 			typeof this.kernel.exports.wasm_proc_free !== 'function') {
+			/* No kernel rows exist, so nothing can be aliased by reuse. */
+			this._releaseKernelSlot(proc.kernelSlot);
 			return;
 		}
+		let freed = false;
 		try {
 			const rc = Number(this.kernel.exports.wasm_proc_free(proc.kernelSlot));
 			if (rc < 0) this.log(`[x4d] proc_free pid=${proc.pid} slot=${proc.kernelSlot} -> ${rc}`);
+			freed = rc >= 0;
 		} catch (err) {
 			this.log(`[x4d] proc_free pid=${proc.pid} slot=${proc.kernelSlot} failed: ${err && err.message}`);
 		}
+		/* Only recycle a slot whose kernel row is really gone; a failed free
+		 * must not alias the next process onto somebody else's fds. */
+		if (freed) this._releaseKernelSlot(proc.kernelSlot);
 	}
 
 	/* Recursive child runs (fork/wait4) must restore the caller's process
 	 * context: the parent is suspended in the middle of its own `_start`, and
 	 * its syscall pointers must keep resolving against the parent memory. */
+	/* --------------------------------------------------------------------- */
+	/* Guest fault records                                                    */
+	/*                                                                        */
+	/* The lifted runtime keeps one 144-byte record describing the last trap  */
+	/* (docs/m3-design.md §6.2) and x64_last_trap() hands out its linear-      */
+	/* memory offset. Kinds 1..3 are the diagnostic traps M1/M2 exited on;    */
+	/* kind 4 is a guest fault the signal engine turned into a Linux signal    */
+	/* (docs/x64lang-fault-signals.md), whose value is (sig << 32) | si_code.  */
+	/* Reading it is how the host learns *what* died and *where* instead of    */
+	/* only that _start threw.                                                 */
+	/*                                                                        */
+	/* This is a report, never a kill: the guest's own status is already the   */
+	/* exit code the runtime asked for (128 + sig for a default-terminated     */
+	/* fault), and nothing here changes it.                                    */
+	/* --------------------------------------------------------------------- */
+	_guestTrapRecord(proc) {
+		const ex = proc && proc.instance ? proc.instance.exports : null;
+		if (!ex || typeof ex.x64_last_trap !== 'function') return null;
+		let base;
+		try {
+			base = Number(ex.x64_last_trap());
+		} catch {
+			return null;
+		}
+		const mem = ex.memory;
+		if (!mem || !(base > 0) || base + 144 > mem.buffer.byteLength) return null;
+		const dv = new DataView(mem.buffer);
+		if (dv.getBigUint64(base, true) !== 0x3350415254583436n) return null; /* "X64TRAP3" */
+		const kind = Number(dv.getBigUint64(base + 16, true));
+		const where = dv.getBigUint64(base + 24, true);
+		const addr = dv.getBigUint64(base + 32, true);
+		const value = dv.getBigUint64(base + 40, true);
+		const nbytes = Number(dv.getBigUint64(base + 48, true));
+		const nameLen = Number(dv.getBigUint64(base + 56, true));
+		let bytes = '';
+		if (nbytes > 0 && nbytes <= 16 && base + 64 + nbytes <= mem.buffer.byteLength) {
+			const b = new Uint8Array(mem.buffer, base + 64, nbytes);
+			bytes = [...b].map((v) => v.toString(16).padStart(2, '0')).join('');
+		}
+		let name = '';
+		if (nameLen > 0 && nameLen <= 64 && base + 80 + nameLen <= mem.buffer.byteLength) {
+			const b = new Uint8Array(mem.buffer, base + 80, nameLen);
+			name = new TextDecoder().decode(b);
+		}
+		const rec = {
+			kind,
+			pc: `0x${where.toString(16)}`,
+			pcValue: Number(where),
+			bytes,
+			name,
+			pid: proc.pid,
+		};
+		if (typeof ex.x64_last_trap_module === 'function') {
+			try { rec.module = Number(ex.x64_last_trap_module()); } catch { rec.module = null; }
+			try { rec.offset = `0x${Number(ex.x64_last_trap_offset()).toString(16)}`; } catch { rec.offset = null; }
+		}
+		if (kind === 4) {
+			/* sig is the high half, si_code the low half (the value encoding
+			 * kind 4 added so one record names both). */
+			rec.signal = Number((value >> 32n) & 0xffn);
+			rec.siCode = Number(value & 0xffn);
+			rec.addr = `0x${addr.toString(16)}`;
+			rec.addrValue = Number(addr);
+		} else {
+			rec.reason = Number(value);
+			rec.addr = `0x${addr.toString(16)}`;
+		}
+		return rec;
+	}
+
+	/* Called once per process stop: turn the record into the process's death
+	 * report (termSignal for a signal-terminated guest, a structured entry in
+	 * stats().traps) and out of the runtime's silent-diagnostic past. */
+	_noteGuestStop(proc, exitCode) {
+		/* One report per process stop.  The pid-1 path notes the stop in the
+		 * trap catch and again on the way out of run(), and the record itself
+		 * is stable for the life of the instance, so without this the same
+		 * fault would be counted twice. */
+		if (proc.trapNoted) return proc.trapRecord || null;
+		const rec = this._guestTrapRecord(proc);
+		if (!rec) return null;
+		proc.trapNoted = true;
+		proc.trapRecord = rec;
+		if (LOG_TRAPS) {
+			const bits = [`pid ${proc.pid}`, `kind ${rec.kind}`,
+				`pc ${rec.pc}`, `addr ${rec.addr}`];
+			if (rec.signal != null) bits.push(`sig ${rec.signal}`, `code ${rec.siCode}`);
+			if (rec.name) bits.push(`at ${rec.name}`);
+			if (rec.module != null) bits.push(`module ${rec.module}+${rec.offset}`);
+			console.error('[c6os trap] ' + bits.join(' '));
+		}
+		const code = Number.isInteger(exitCode) ? exitCode : proc.exitCode;
+		if (rec.kind === 4 && Number.isInteger(rec.signal) && rec.signal > 0 &&
+			code === 128 + rec.signal) {
+			/* What the kernel would have recorded: death by that signal, so a
+			 * parent's wait4 sees WIFSIGNALED and every status derivation
+			 * downstream is Linux-correct.  The status test is what keeps a
+			 * *survived* fault out of it: the record outlives the fault when a
+			 * handler recovered (that is the point of the record), so only a
+			 * status the signal itself explains may become termSignal. */
+			proc.termSignal = rec.signal;
+		}
+		this.counters.traps.push(rec);
+		this.log(`[x4d] pid=${proc.pid} guest ${rec.kind === 4 ? 'fault' : 'trap'} ` +
+			`pc=${rec.pc}${rec.signal ? ` sig=${rec.signal} si_code=${rec.siCode} addr=${rec.addr}` : ` reason=${rec.reason}`}` +
+			`${rec.name ? ` in ${rec.name}` : ''}`);
+		return rec;
+	}
+
 	_runProcess(proc) {
 		const saved = {
 			currentProc: this.currentProc,
@@ -3251,6 +3946,11 @@ export class Runtime {
 			} catch (err) {
 				if (err instanceof GuestExit) {
 					rc = err.code;
+					/* The exit status is the runtime's (128 + sig for a
+					 * default-terminated fault); the record says which signal
+					 * and at which instruction, and is what wait4 turns into
+					 * WIFSIGNALED. See _noteGuestStop. */
+					this._noteGuestStop(proc, err.code);
 				} else if (err instanceof GuestExec) {
 					const next = this._runExec(proc, err.req);
 					const nextRc = this._runProcess(next);
@@ -3263,6 +3963,7 @@ export class Runtime {
 					proc.state = 'done';
 					proc.endNs = Date.now();
 					this._releaseProcessKernelFds(proc);
+					this._noteGuestStop(proc, 127);
 					if (proc.pid === 1) throw err;
 					this.log(`[x4d] pid=${proc.pid} trapped: ${proc.trap}`);
 					return 127;
@@ -3274,12 +3975,17 @@ export class Runtime {
 				const snap = this._snapshotProcess(proc);
 				proc.exports.asyncify_stop_unwind();
 				const childPid = this.nextPid++;
-				const childSlot = this.nextKernelSlot++;
+				const childSlot = this._allocKernelSlot();
 				/* Minimum job model (this kernel has no tcsetpgrp): a direct
 				 * child of the shell becomes its own process group and that
 				 * group becomes the terminal foreground; deeper forks inherit
-				 * the parent's pgrp (Linux fork semantics). */
-				const shellChild = proc.pid === 1;
+				 * the parent's pgrp (Linux fork semantics).  "The shell" is
+				 * pid 1 on the console *and* the holder of a pty pair's
+				 * controlling terminal (Phase E): the same rule applied to the
+				 * pane's own terminal, so `^C` in a pane reaches the job and
+				 * not the pane shell. */
+				const pane = this._ptyOf(proc);
+				const shellChild = proc.pid === 1 || pane !== null;
 				const childPgrp = shellChild ? childPid : (proc.pgrp || proc.pid);
 				const child = this._createGuestProcess({
 					pid: childPid,
@@ -3293,6 +3999,7 @@ export class Runtime {
 					forkReturn: 0,
 					pgrp: childPgrp,
 					forePgrp: 0,
+					sid: proc.sid | 0,
 				});
 				/* fork(2) inherits the parent's cwd.  The VFS keys cwd by pid
 				 * (one shell per process), so the child must be given its own
@@ -3309,7 +4016,14 @@ export class Runtime {
 				}
 				proc.forkReturn = childPid;
 				proc.children.push(child);
-				if (shellChild) {
+				if (shellChild && pane && pane.ctty) {
+					/* The pane shell hands its terminal to the job it just
+					 * started (what an interactive shell does with
+					 * tcsetpgrp), so the job's group owns the foreground. */
+					this.fs.ptySetForeground(pane, childPgrp, pane.ctty.sid);
+					proc.forePgrp = childPgrp;
+					this._registerProcessIds(proc);
+				} else if (shellChild) {
 					proc.forePgrp = childPgrp;
 					this._setForeground(childPgrp);
 					this._registerProcessIds(proc);
@@ -3328,10 +4042,12 @@ export class Runtime {
 					else proc.exports.asyncify_stop_rewind();
 				}
 			}
+			if (this.options.trace) this.log(`[x4d] exit pid=${proc.pid} rc=${rc} mode=${mode}`);
 			proc.exitCode = rc & 0xff;
 			proc.state = 'done';
 			proc.endNs = Date.now();
 			this._releaseProcessKernelFds(proc);
+			this._noteGuestStop(proc, proc.exitCode);
 			this.counters.exitCode = proc.exitCode;
 			if (proc.pid === 1) this.counters.exitCode = proc.exitCode;
 			return proc.exitCode;
@@ -3793,8 +4509,22 @@ export class Runtime {
 	stats() {
 		/* Refresh the capability + counters from the live initial process.
 		 * If the instance can no longer be queried (already torn down), the
-		 * last detected record is kept. */
+		 * last detected record is kept.  stats() is also the one call that
+		 * must survive a torn-down or half-built runtime: the worker reports
+		 * it from the catch that handles a failed run (web/worker.js), so a
+		 * throw here would replace the real error with a diagnostics one. */
 		try { this._detectGuestMmu(this._initialProcess); } catch { /* keep last */ }
+		/* A kernel counter is optional in every sense: an older c6os.wasm
+		 * may not export it, the kernel may be gone, and this object may even
+		 * be a runtime whose prototype lost the helper.  Never let one
+		 * missing counter turn stats() into a throw. */
+		const kstat = (name) => {
+			try {
+				return typeof this._kernExport === 'function' ? this._kernExport(name) : null;
+			} catch {
+				return null;
+			}
+		};
 		const mmu = this.mmu;
 		const syscalls = {};
 		for (const [nr, count] of this.counters.syscalls) syscalls[NORM(nr)] = count;
@@ -3818,6 +4548,27 @@ export class Runtime {
 			execCount: this.execCount,
 			processMemoryBytes: this.processMemoryBytes,
 			snapshotBytes: this.snapshotBytes,
+			/* Kernel slot recycling: `nextKernelSlot` is the high-water mark
+			 * of handed-out slot numbers, `maxKernelSlot` the largest one ever
+			 * used, and `freeKernelSlots` the recycled rows the next fork will
+			 * reuse (smallest first).  A long fork/exec session must keep
+			 * maxKernelSlot flat instead of growing it once per process. */
+			kernelSlots: {
+				next: this.nextKernelSlot,
+				max: this.maxKernelSlot,
+				free: this.freeKernelSlots.slice(),
+				released: this.releasedKernelSlots,
+				allocs: this.kernelSlotStats.allocs,
+				reuses: this.kernelSlotStats.reuses,
+				fdCap: kstat('wasm_proc_fd_cap'),
+				sigCap: kstat('wasm_proc_sig_cap'),
+				arenaBase: kstat('wasm_arena_base'),
+				arenaUsed: kstat('wasm_arena_used'),
+				arenaBytes: kstat('wasm_arena_bytes'),
+				arenaPages: kstat('wasm_arena_pages'),
+				kernelMemoryBytes: this.kernelMemory && this.kernelMemory.buffer
+					? this.kernelMemory.buffer.byteLength : null,
+			},
 			/* Additive capability surface: 'soft' when the guest exports the
 			 * software-MMU API, 'none' otherwise.  This is a claim from the
 			 * exports (see detectSoftMmu), not proof that every access uses
@@ -3843,7 +4594,9 @@ export class Runtime {
 				pid: p.pid, ppid: p.ppid, kernelSlot: p.kernelSlot,
 				pgrp: p.pgrp, forePgrp: p.forePgrp,
 				state: p.state, exitCode: p.exitCode, trap: p.trap,
-				argv: p.argv, memoryBytes: p.memory.buffer.byteLength,
+				argv: p.argv,
+				/* 0 once the child has been reaped and its image retired. */
+				memoryBytes: p.memory ? p.memory.buffer.byteLength : 0,
 				mmu: p.mmu && p.mmu.present ? 'soft' : 'none',
 				fdCount: (() => {
 					try {
