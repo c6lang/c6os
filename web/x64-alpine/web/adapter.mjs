@@ -1817,7 +1817,7 @@ export class Runtime {
 				kernelMem().fill(0, S_SOCKADDR, S_SOCKADDR + Math.min(guestAddrLen, 128));
 				kernelMem().set(
 					guestBytes().subarray(addr, addr + Math.min(guestAddrLen, 128)), S_SOCKADDR);
-				new DataView(kernelMemory.buffer).setUint32(S_SOCKLEN, guestAddrLen, true);
+				new DataView(kernelMem().buffer).setUint32(S_SOCKLEN, guestAddrLen, true);
 			}
 			const ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
 				lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
@@ -1825,7 +1825,7 @@ export class Runtime {
 				guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + ret), buf);
 			}
 			if (ret >= 0 && lenp) {
-				const newLen = new DataView(kernelMemory.buffer).getUint32(S_SOCKLEN, true);
+				const newLen = new DataView(kernelMem().buffer).getUint32(S_SOCKLEN, true);
 				const copy = Math.min(newLen, guestAddrLen);
 				if (copy > 0) {
 					guestBytes().set(kernelMem().subarray(S_SOCKADDR, S_SOCKADDR + copy), addr);
@@ -1843,14 +1843,14 @@ export class Runtime {
 			const lenp = hasLen ? ptrOf(lenpRaw) : 0;
 			if (hasVal && (val === null || !guestRangeOk(val, 4))) return BigInt(-E.EFAULT);
 			if (hasLen && (lenp === null || !guestRangeOk(lenp, 4))) return BigInt(-E.EFAULT);
-			if (lenp) new DataView(kernelMemory.buffer).setUint32(S_SOCKLEN, 4, true);
+			if (lenp) new DataView(kernelMem().buffer).setUint32(S_SOCKLEN, 4, true);
 			const ret = kernelCall(55, fd, levelRaw, optRaw,
 				val ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
 			if (ret === 0) {
 				if (val) guestBytes().set(kernelMem().subarray(S_SOCKADDR, S_SOCKADDR + 4), val);
 				if (lenp) {
 					new DataView(guestBytes().buffer).setUint32(
-						lenp, new DataView(kernelMemory.buffer).getUint32(S_SOCKLEN, true), true);
+						lenp, new DataView(kernelMem().buffer).getUint32(S_SOCKLEN, true), true);
 				}
 			}
 			return BigInt(ret);

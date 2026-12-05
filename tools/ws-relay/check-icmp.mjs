@@ -20,7 +20,14 @@
 //   9. the browser net worker (tools/wasm-alpine-pages/browser/net-worker.js),
 //      driven through the real command SAB, returns the measurement and builds
 //      a well-formed synthetic ICMP echo reply; with an unusable relay it
-//      returns -EOPNOTSUPP instead of a packet.
+//      returns -EOPNOTSUPP instead of a packet;
+//  10. an AF_INET/SOCK_RAW/IPPROTO_ICMP socket, opened through that same worker
+//      SAB, really sends and receives: SOCKET -> SENDTO (a real ICMP echo
+//      request) -> POLL -> RECVFROM (IPv4 + echo reply carrying the request
+//      id/seq/payload with a valid checksum), the whole-IPv4-packet send form,
+//      an empty queue answering -EAGAIN, CLOSE making the fd dead (-ENOTSOCK),
+//      and the honest failure modes (no usable ping -> -EOPNOTSUPP, unreachable
+//      target -> negative errno) that never queue a fabricated packet.
 //
 // Success ends with exactly: PASS: ws-relay icmp echo
 import fs from 'node:fs';
@@ -35,7 +42,17 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const NET_WORKER = path.resolve(HERE, '..', 'wasm-alpine-pages', 'browser', 'net-worker.js');
+
+/* Linux errno values the net worker must answer with (asm-generic, negative). */
+const EAGAIN = -11;
+const EINVAL = -22;
+const ENOTSOCK = -88;
+const EPROTONOSUPPORT = -93;
 const EOPNOTSUPP = -95;
+
+/* poll(2) event bits, same numbers the worker and net-bridge.mjs use. */
+const POLLIN = 0x0001;
+const POLLOUT = 0x0004;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (...args) => console.log('[check-icmp]', ...args);
@@ -161,9 +178,18 @@ parentPort.on('message', (message) => {
 parentPort.postMessage({ type: 'harness-ready' });
 `;
 
-async function runNetWorkerIcmp(relayUrl) {
+/*
+ * Boot one net worker against `relayUrl` and return its rpc(kind, args,
+ * request, timeoutMs): every command goes through the very SAB slot the page
+ * uses, so these tests exercise the shipped protocol, not a re-implementation.
+ * The caller must call terminate().
+ */
+async function startNetWorker(relayUrl) {
 	const source = fs.readFileSync(NET_WORKER, 'utf8');
 	const worker = new Worker(NET_WORKER_HARNESS, { eval: true, workerData: { source } });
+	const terminate = () => {
+		try { worker.terminate(); } catch { /* ignore */ }
+	};
 	try {
 		await new Promise((resolve, reject) => {
 			const timer = setTimeout(() => reject(new Error('net worker harness did not load')), 10000);
@@ -214,7 +240,26 @@ async function runNetWorkerIcmp(relayUrl) {
 				NET_LAYOUT.RES_CAP));
 			return { ret, buf: length ? resArea.slice(0, length) : new Uint8Array(0) };
 		}
+		return { rpc, terminate };
+	} catch (error) {
+		terminate();
+		throw error;
+	}
+}
 
+/* Run `fn` with a live net worker for this relay; always terminates it. */
+async function withNetWorker(relayUrl, fn) {
+	const net = await startNetWorker(relayUrl);
+	try {
+		return await fn(net);
+	} finally {
+		net.terminate();
+	}
+}
+
+async function runNetWorkerIcmp(relayUrl) {
+	const { rpc, terminate } = await startNetWorker(relayUrl);
+	try {
 		const payload = Buffer.from('c6os-icmp-check');
 		const request = new Uint8Array(8 + payload.length);
 		request[0] = 8;                              // echo request
@@ -241,7 +286,7 @@ async function runNetWorkerIcmp(relayUrl) {
 		}
 		return { ret: out.ret, detail, payload };
 	} finally {
-		try { worker.terminate(); } catch { /* ignore */ }
+		terminate();
 	}
 }
 
@@ -251,6 +296,67 @@ function onesComplementSum(buffer) {
 	if (buffer.length & 1) sum += buffer[buffer.length - 1] << 8;
 	while (sum >>> 16) sum = (sum & 0xffff) + (sum >>> 16);
 	return sum;
+}
+
+/* ---- raw ICMP socket helpers (AF_INET/SOCK_RAW/IPPROTO_ICMP) ------------ */
+
+/* SENDTO request as net-bridge.mjs builds it: BE port + NUL host + body. */
+function sendtoFrame(host, port, body) {
+	const hostBytes = Buffer.from(String(host) + '\0');
+	const frame = Buffer.alloc(4 + hostBytes.length + body.length);
+	frame.writeUInt32BE(port >>> 0, 0);
+	hostBytes.copy(frame, 4);
+	Buffer.from(body).copy(frame, 4 + hostBytes.length);
+	return frame;
+}
+
+/* Splits the recvfrom(2) framing exactly like net-bridge.mjs's readPeer(). */
+function readPeerFrame(buffer) {
+	if (buffer.length < 5) return { host: '', port: 0, data: buffer };
+	const port = ((buffer[0] << 24) | (buffer[1] << 16) | (buffer[2] << 8) | buffer[3]) >>> 0;
+	let end = 4;
+	while (end < buffer.length && buffer[end] !== 0) end++;
+	return {
+		host: Buffer.from(buffer.subarray(4, end)).toString('utf8'),
+		port,
+		data: buffer.subarray(Math.min(buffer.length, end + 1)),
+	};
+}
+
+/* The echo request a guest ping(1) writes: 8-byte header + payload, checksum. */
+function icmpEchoRequest(id, seq, text) {
+	const payload = Buffer.from(text);
+	const packet = Buffer.alloc(8 + payload.length);
+	packet[0] = 8;                                   // echo request
+	packet[1] = 0;                                   // code
+	packet.writeUInt16BE(id & 0xffff, 4);
+	packet.writeUInt16BE(seq & 0xffff, 6);
+	payload.copy(packet, 8);
+	packet.writeUInt16BE((~onesComplementSum(packet)) & 0xffff, 2);
+	return packet;
+}
+
+/* Some SOCK_RAW callers hand a whole IPv4 packet to sendto(2) instead. */
+function ipv4Packet(src, dst, icmp) {
+	const packet = Buffer.alloc(20 + icmp.length);
+	packet[0] = 0x45;                                // version 4, IHL 5
+	packet.writeUInt16BE(packet.length, 2);
+	packet[8] = 64;                                  // ttl
+	packet[9] = 1;                                   // IPPROTO_ICMP
+	for (const [offset, address] of [[12, src], [16, dst]]) {
+		String(address).split('.').forEach((part, i) => {
+			packet[offset + i] = Number(part);
+		});
+	}
+	packet.writeUInt16BE((~onesComplementSum(packet.subarray(0, 20))) & 0xffff, 10);
+	icmp.copy(packet, 20);
+	return packet;
+}
+
+/* The worker's STATS command: the counters the page shows, incl. the last rtt. */
+async function rawStats(rpc) {
+	const out = await rpc(NET_CMD.STATS, [], null, 5000);
+	return JSON.parse(decode(out.buf));
 }
 
 /* ---- main ---------------------------------------------------------------- */
@@ -431,6 +537,202 @@ async function main() {
 			assert(!failed.detail.packet, 'a failure must not carry a reply packet');
 			log('worker: unusable probe -> ret=' + failed.ret +
 				' (' + failed.detail.code + ')');
+		});
+
+		/* 10. raw ICMP socket: AF_INET/SOCK_RAW/IPPROTO_ICMP -------------- */
+		await withRelay({}, async (relay) => {
+			await withNetWorker(relay.url, async ({ rpc }) => {
+				/* 10.1 open: only ICMP raw sockets exist ------------------- */
+				const fd = 7;
+				let out = await rpc(NET_CMD.SOCKET, [fd, 2, 3, 1], null, 5000);
+				assert(out.ret === fd,
+					'SOCKET(AF_INET, SOCK_RAW, IPPROTO_ICMP) must return the fd, got ' + out.ret);
+				const notIcmp = await rpc(NET_CMD.SOCKET, [9, 2, 3, 17], null, 5000);
+				assert(notIcmp.ret === EPROTONOSUPPORT,
+					'SOCK_RAW with IPPROTO_UDP must be refused with -EPROTONOSUPPORT, got ' +
+					notIcmp.ret);
+
+				const id = 0x4242;
+				const seq = 7;
+				const text = 'c6os-raw-ping';
+				const request = icmpEchoRequest(id, seq, text);
+
+				const idle = await rpc(NET_CMD.POLL, [fd, POLLIN | POLLOUT, 0], null, 5000);
+				assert((idle.ret & POLLOUT) !== 0 && (idle.ret & POLLIN) === 0,
+					'a fresh raw socket must be writable and not readable, got 0x' +
+					idle.ret.toString(16));
+
+				/* 10.2 a non-echo ICMP message is refused, not sent -------- */
+				const bogus = icmpEchoRequest(id, 1, 'x');
+				bogus[0] = 3;                          // destination unreachable
+				bogus.writeUInt16BE((~onesComplementSum(bogus)) & 0xffff, 2);
+				out = await rpc(NET_CMD.SENDTO, [fd], sendtoFrame('127.0.0.1', 0, bogus), 12000);
+				assert(out.ret === EINVAL,
+					'SENDTO of a non-echo ICMP message must return -EINVAL, got ' + out.ret);
+
+				/* 10.3 a real round trip through the relay's real ping ----- */
+				out = await rpc(NET_CMD.SENDTO, [fd],
+					sendtoFrame('127.0.0.1', 0, request), 20000);
+				assert(out.ret === request.length,
+					'SENDTO must report the bytes the caller sent, got ' + out.ret +
+					' for ' + request.length);
+
+				const readable = await rpc(NET_CMD.POLL, [fd, POLLIN | POLLOUT, 0], null, 5000);
+				assert((readable.ret & POLLIN) !== 0,
+					'POLL after a real probe must report POLLIN, got 0x' +
+					readable.ret.toString(16));
+
+				out = await rpc(NET_CMD.RECVFROM, [fd, 1500], null, 12000);
+				assert(out.ret === 20 + 8 + text.length,
+					'RECVFROM must return the IPv4 packet (20 + 8 + payload), got ' + out.ret);
+				const peer = readPeerFrame(out.buf);
+				assert(peer.host === '127.0.0.1',
+					'the recvfrom peer must be the responder, got ' + peer.host);
+				const ip = Buffer.from(peer.data);
+				assert(ip.length === out.ret,
+					'the recvfrom framing must leave exactly the packet, got ' + ip.length);
+				assert(ip[0] === 0x45,
+					'the reply must start with an IPv4 header (0x45), got 0x' +
+					ip[0].toString(16));
+				assert(ip[9] === 1,
+					'the reply IP protocol must be IPPROTO_ICMP, got ' + ip[9]);
+				assert(ip.subarray(12, 16).equals(Buffer.from([127, 0, 0, 1])),
+					'the reply IP source must be 127.0.0.1, got ' +
+					[...ip.subarray(12, 16)].join('.'));
+				const icmp = ip.subarray((ip[0] & 0x0f) * 4);
+				assert(icmp[0] === 0 && icmp[1] === 0,
+					'the reply must be an ICMP echo reply (type 0 code 0), got ' +
+					icmp[0] + '/' + icmp[1]);
+				assert(icmp.readUInt16BE(4) === id && icmp.readUInt16BE(6) === seq,
+					'the reply must carry the request id/seq');
+				assert(icmp.subarray(8).equals(Buffer.from(text)),
+					'the reply payload must be the request payload');
+				assert(onesComplementSum(icmp) === 0xffff,
+					'the reply ICMP checksum must verify');
+
+				const stats = await rawStats(rpc);
+				assert(Number.isFinite(stats.icmpLastRtt) && stats.icmpLastRtt >= 0,
+					'the worker must report the relay-measured rtt, got ' + stats.icmpLastRtt);
+				assert(Number.isInteger(stats.icmpLastTtl) &&
+					stats.icmpLastTtl >= 1 && stats.icmpLastTtl <= 255,
+					'the worker must report the relay-measured ttl, got ' + stats.icmpLastTtl);
+				log('raw: SOCKET(7, AF_INET, SOCK_RAW, IPPROTO_ICMP) -> 7; SENDTO -> ' +
+					'RECVFROM ' + ip.length + 'B (IPv4+ICMP), rttMs=' + stats.icmpLastRtt +
+					' ttl=' + stats.icmpLastTtl + ' checksum ok');
+
+				/* 10.4 a whole IPv4 packet is accepted by sendto(2) -------- */
+				const request2 = icmpEchoRequest(id, seq + 1, 'ip-header-form');
+				const wrapped = ipv4Packet('127.0.0.1', '127.0.0.1', request2);
+				out = await rpc(NET_CMD.SENDTO, [fd],
+					sendtoFrame('127.0.0.1', 0, wrapped), 20000);
+				assert(out.ret === wrapped.length,
+					'SENDTO of a whole IPv4 packet must report the bytes sent, got ' + out.ret);
+				out = await rpc(NET_CMD.RECV, [fd, 200], null, 12000);
+				assert(out.ret === 20 + 8 + 'ip-header-form'.length,
+					'RECV must return just the reply packet, got ' + out.ret);
+				const body = Buffer.from(out.buf);
+				assert(body[0] === 0x45 && body[9] === 1,
+					'RECV must return the raw IPv4 ICMP packet (0x' +
+					body[0].toString(16) + ')');
+				assert(body.readUInt16BE(26) === seq + 1,
+					'the second reply must carry the second request seq');
+				log('raw: whole IPv4 packet send accepted, RECV -> ' + body.length + 'B');
+
+				/* 10.5 an empty queue is a plain -EAGAIN, never a packet --- */
+				out = await rpc(NET_CMD.RECV, [fd, 1500], null, 12000);
+				assert(out.ret === EAGAIN,
+					'RECV with nothing queued must return -EAGAIN, got ' + out.ret);
+				out = await rpc(NET_CMD.RECVFROM, [fd, 1500], null, 12000);
+				assert(out.ret === EAGAIN,
+					'RECVFROM with nothing queued must return -EAGAIN, got ' + out.ret);
+
+				/* 10.6 close: the fd must be dead, the host socket freed --- */
+				const before = await rawStats(rpc);
+				out = await rpc(NET_CMD.CLOSE, [fd], null, 5000);
+				assert(out.ret === 0, 'CLOSE on a raw socket must return 0, got ' + out.ret);
+				out = await rpc(NET_CMD.CLOSE, [fd], null, 5000);
+				assert(out.ret === ENOTSOCK,
+					'CLOSE again must return -ENOTSOCK, got ' + out.ret);
+				out = await rpc(NET_CMD.RECV, [fd, 64], null, 8000);
+				assert(out.ret === ENOTSOCK,
+					'RECV on a closed fd must return -ENOTSOCK, got ' + out.ret);
+				out = await rpc(NET_CMD.SENDTO, [fd],
+					sendtoFrame('127.0.0.1', 0, request), 8000);
+				assert(out.ret === ENOTSOCK,
+					'SENDTO on a closed fd must return -ENOTSOCK, got ' + out.ret);
+
+				out = await rpc(NET_CMD.SOCKET, [8, 2, 3, 1], null, 5000);
+				assert(out.ret === 8, 'a second raw socket must open on fd 8, got ' + out.ret);
+				out = await rpc(NET_CMD.SENDTO, [8],
+					sendtoFrame('127.0.0.1', 0, icmpEchoRequest(id, seq + 2, 'after-close')),
+					20000);
+				assert(out.ret > 0, 'the new raw socket must be able to probe, got ' + out.ret);
+				const after = await rawStats(rpc);
+				assert(after.icmpOpened > before.icmpOpened,
+					'closing must release the host /icmp socket, opened ' +
+					before.icmpOpened + ' -> ' + after.icmpOpened);
+				out = await rpc(NET_CMD.RECVFROM, [8, 1500], null, 12000);
+				assert(out.ret === 20 + 8 + 'after-close'.length,
+					'the new socket must receive its own reply, got ' + out.ret);
+				out = await rpc(NET_CMD.CLOSE, [8], null, 5000);
+				assert(out.ret === 0, 'CLOSE(8) must return 0, got ' + out.ret);
+				log('raw: CLOSE freed the socket (later fd use -> -ENOTSOCK, /icmp reopened ' +
+					before.icmpOpened + ' -> ' + after.icmpOpened + ')');
+			});
+		});
+
+		/* 10b. raw socket with no usable ping ---------------------------- */
+		await withRelay({ pingBin: '/nonexistent/c6os-ping-missing' }, async (relay) => {
+			await withNetWorker(relay.url, async ({ rpc }) => {
+				const fd = 5;
+				let out = await rpc(NET_CMD.SOCKET, [fd, 2, 3, 1], null, 5000);
+				assert(out.ret === fd, 'SOCKET on the ping-less relay must return the fd, got '
+					+ out.ret);
+				out = await rpc(NET_CMD.SENDTO, [fd],
+					sendtoFrame('127.0.0.1', 0, icmpEchoRequest(1, 1, 'no-ping')), 20000);
+				assert(out.ret === EOPNOTSUPP,
+					'SENDTO with no usable ping must return -EOPNOTSUPP, got ' + out.ret);
+				const poll = await rpc(NET_CMD.POLL, [fd, POLLIN | POLLOUT, 0], null, 5000);
+				assert((poll.ret & POLLIN) === 0,
+					'a failed probe must not queue a packet (POLL 0x' +
+					poll.ret.toString(16) + ')');
+				out = await rpc(NET_CMD.RECVFROM, [fd, 1500], null, 12000);
+				assert(out.ret === EAGAIN,
+					'no reply may be fabricated after a failed probe, got ' + out.ret);
+				out = await rpc(NET_CMD.CLOSE, [fd], null, 5000);
+				assert(out.ret === 0, 'CLOSE after a failed probe must return 0, got ' + out.ret);
+				log('raw: no usable ping -> SENDTO=' + EOPNOTSUPP +
+					', POLL has no POLLIN, RECVFROM=' + EAGAIN);
+			});
+		});
+
+		/* 10c. raw socket to an unreachable target ----------------------- */
+		await withRelay({}, async (relay) => {
+			await withNetWorker(relay.url, async ({ rpc }) => {
+				const fd = 6;
+				const opened = await rpc(NET_CMD.SOCKET, [fd, 2, 3, 1], null, 5000);
+				assert(opened.ret === fd, 'SOCKET must return the fd, got ' + opened.ret);
+				const probeStart = Date.now();
+				const out = await rpc(NET_CMD.SENDTO, [fd],
+					sendtoFrame('192.0.2.1', 0, icmpEchoRequest(2, 2, 'nowhere')), 20000);
+				// Measured here, not after the empty-queue RECVFROM below: that
+				// one legitimately waits ~5 s for a datagram that must never come.
+				const probeElapsed = Date.now() - probeStart;
+				assert(out.ret < 0,
+					'SENDTO to an unreachable target must return a negative errno, got ' +
+					out.ret);
+				const poll = await rpc(NET_CMD.POLL, [fd, POLLIN | POLLOUT, 0], null, 5000);
+				assert((poll.ret & POLLIN) === 0,
+					'an unanswered probe must not make the socket readable (POLL 0x' +
+					poll.ret.toString(16) + ')');
+				const recv = await rpc(NET_CMD.RECVFROM, [fd, 1500], null, 12000);
+				assert(recv.ret === EAGAIN,
+					'an unanswered probe must never yield a fabricated reply, got ' + recv.ret);
+				const closed = await rpc(NET_CMD.CLOSE, [fd], null, 5000);
+				assert(closed.ret === 0, 'CLOSE must return 0, got ' + closed.ret);
+				log('raw: 192.0.2.1 -> SENDTO=' + out.ret + ' in ' + probeElapsed +
+					'ms, POLL 0x' + poll.ret.toString(16) + ', RECVFROM=' + recv.ret);
+			});
 		});
 
 		const elapsed = ((Date.now() - started) / 1000).toFixed(1);

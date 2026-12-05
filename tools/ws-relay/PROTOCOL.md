@@ -259,6 +259,32 @@ to `net-worker.js`, command `ICMP = 11`) and returns:
   the table above (`-EOPNOTSUPP` when `/icmp` is unavailable), which
   `linux-host.mjs` turns into the guest's `errno` and error text.
 
+### Guest `AF_INET/SOCK_RAW/IPPROTO_ICMP` sockets
+
+Both browser hosts expose ping's raw socket on top of the same `/icmp`
+endpoint; nothing else is emulated.
+
+- **wasm32 page** (`tools/wasm-linux/linux-host.mjs`): `socket(2,3,1)` returns
+  an `icmp` descriptor. `sendto` calls `net.icmpEcho()` synchronously and queues
+  the reply; `recvfrom` returns the synthetic IPv4+ICMP bytes; with no
+  `net.icmpEcho` the `socket()` itself fails with `-EOPNOTSUPP`.
+- **x64 c6os-wasm page** (`web/x64-alpine/web/net-host.mjs` +
+  `net-worker.js`): `net-host.open()` accepts only
+  `AF_INET + SOCK_RAW + IPPROTO_ICMP` (`-EOPNOTSUPP` without `icmpEcho`,
+  `-EPROTONOSUPPORT` for any other raw protocol). The worker's `SOCKET` command
+  creates a `kind:'icmp'` socket; `SENDTO` carries the guest's echo request and
+  performs one probe (`icmpEcho`, bounded budget), `RECV`/`RECVFROM` dequeue
+  the reply with `-EAGAIN` when none is pending, `POLL` reports `POLLIN` only
+  with a queued reply, and `CLOSE` drops the socket (and the host's `/icmp`
+  WebSocket when no other socket uses it). A closed fd answers `-ENOTSOCK`.
+- The raw socket reports the bytes the caller sent from `sendto`, and the
+  reply bytes a raw reader gets are the *synthetic* IPv4+ICMP packet described
+  above; only `rttMs`/`ttl`/`src` are measurements.
+- One probe per `sendto` and no timer: probes 2..N of `ping -c N` would need
+  `setitimer`/SIGALRM in the guest runtime, which is a separate feature.
+  Relay-side failures arrive as the guest's `errno` (`-EOPNOTSUPP`,
+  `-EHOSTUNREACH`, `-ETIMEDOUT`, `-EAGAIN`); no packet is ever invented.
+
 ## What the relay can see
 
 - For `port=443`, it sees a TLS byte stream (ciphertext). It cannot read HTTP

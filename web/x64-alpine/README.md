@@ -145,6 +145,16 @@ no relay configured, or where no Worker is available (the Node smoke), the
 bridge is absent and every socket entry point remains a clean `-ENOSYS`
 failure: the page never fabricates a successful connection.
 
+`ping` uses `AF_INET/SOCK_RAW/IPPROTO_ICMP`: `web/net-host.mjs` accepts that
+one raw combination only when the bridge can really ask the relay
+(`net.icmpEcho`), otherwise `socket()` fails with `-EOPNOTSUPP`; the nested
+worker turns `SENDTO` into one `/icmp` probe and queues the reply packet for
+`RECV`/`RECVFROM`.  The relay measures the round trip with its own `ping`; the
+echo-reply packet the guest reads is synthetic, and `rttMs`/`ttl`/`src` are the
+only measured values.  `ping -c 1` therefore prints a real RTT; probes 2..N of
+`ping -c N` need `setitimer`/SIGALRM in the guest runtime, which is still
+missing (see `docs/c6os-wasm-ping-raw-socket.md`).
+
 ## Alternate full-feature route: `/c6os/full/`
 
 The build also stages the committed `web/alpine/` page under `full/`: the

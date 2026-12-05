@@ -23,6 +23,10 @@
  * returns -ENOSYS (setsockopt included); nothing here fabricates success.
  * Server/listen sockets are not supported by the bridge protocol, so the
  * guest sees the kernel's own clean errors for those syscalls.
+ *
+ * SOCK_RAW: only AF_INET/SOCK_RAW/IPPROTO_ICMP exists, and only when the
+ * bridge exposes icmpEcho() (the relay measures the real round trip, the
+ * reply bytes are labelled synthetic).  Everything else is refused at open().
  */
 
 export const NET_REQ_CAP = 64 * 1024;   // must match net-bridge REQ_CAP
@@ -31,6 +35,7 @@ export const NET_RES_CAP = 256 * 1024;  // must match net-bridge RES_CAP
 const E = Object.freeze({
 	EBADF: -9, EFAULT: -14, EINVAL: -22, EIO: -5, ENOPROTOOPT: -92,
 	EAFNOSUPPORT: -97, EMSGSIZE: -90, ENOSYS: -38,
+	EPROTONOSUPPORT: -93, EOPNOTSUPP: -95,
 });
 
 export class SocketHost {
@@ -140,10 +145,39 @@ export class SocketHost {
 	open(domain, type, protocol) {
 		if (!this.net) return E.ENOSYS;
 		const baseType = type & 0xff; // strip SOCK_CLOEXEC/SOCK_NONBLOCK
+		// AF_INET/SOCK_RAW is the guest ping(1) path (BusyBox builds an
+		// IPPROTO_ICMP raw socket).  It is ICMP-only and needs the bridge's
+		// real relay echo; see openRaw().
+		if (baseType === 3) return this.openRaw(domain, protocol);
 		if (domain !== 2 && domain !== 10) return E.EAFNOSUPPORT;
 		if (baseType !== 1 && baseType !== 2) return E.EAFNOSUPPORT;
 		const fd = this.allocFd();
 		const ret = this.net.socket(fd, domain, baseType, protocol);
+		if (ret < 0) return ret;
+		this.fds.add(fd);
+		return ret;
+	}
+
+	/*
+	 * AF_INET/SOCK_RAW.  Only ICMP echo is implemented, and only when the
+	 * bridge can really ask the relay for a measured echo (net.icmpEcho,
+	 * net-bridge.mjs).  Without it the socket would have no source of truth
+	 * for a reply, so the open fails with EOPNOTSUPP instead of handing the
+	 * guest a descriptor whose recvfrom() could only invent an answer.
+	 * The worker owns the ICMP queue: sendto() carries the guest's echo
+	 * request, recvfrom() returns the reply bytes plus the reply source host.
+	 */
+	openRaw(domain, protocol) {
+		if (domain !== 2) return E.EAFNOSUPPORT;
+		// IPPROTO_ICMP is 1; 0 is "default protocol" and, for a raw socket
+		// that can only ever do ICMP, means ICMP as well.
+		const proto = protocol | 0;
+		if (proto !== 1 && proto !== 0) return E.EPROTONOSUPPORT;
+		if (!this.net || typeof this.net.icmpEcho !== 'function') {
+			return E.EOPNOTSUPP;
+		}
+		const fd = this.allocFd();
+		const ret = this.net.socket(fd, 2, 3, 1);
 		if (ret < 0) return ret;
 		this.fds.add(fd);
 		return ret;
