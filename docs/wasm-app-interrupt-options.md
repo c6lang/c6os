@@ -246,6 +246,20 @@ Other traps, found while doing this:
 
 ## 3. H2 — the same instrumentation, suspended instead of killed (JSPI)
 
+> **Optional, never required (2026-12-05).** H1 alone already delivers what the
+> user asked for: `^C` kills a spinning app as **one process** (`Killed`, `137`,
+> 219 ms measured on the shipped page) while the shell survives. JSPI only adds
+> "freeze instead of kill, and resume later with state preserved" — a nicety for a
+> future `^Z`-style freeze, not a dependency. It is **feature-detected**:
+> `WebAssembly.Suspending` present → offer the pause affordance; absent → that
+> affordance is not shown and the notice → kill/restart path is used unchanged.
+> Nothing else in the design changes without it. As of today it is Chromium-only
+> (Chrome 137+); Firefox ships it behind a flag and Safari has not shipped it, and
+> Node 24 does not have it at all, so treat it strictly as progressive
+> enhancement. It also cannot act as a scheduler — §3.4's deadlock measurement
+> (entering wasm while suspended) rules that out — so it is not a substitute for
+> the guest-side preemption points we already have.
+
 ### 3.1 Availability in Chromium 139
 
 Probed in the repo's browser (`jspi-probe.html`):
@@ -437,9 +451,11 @@ bookkeeping. It is a worse Worker, not a better one.
 1. **H1 — load-time loop-head instrumentation + throwing check import.** Per-app
    `SIGKILL` with a real `137`, inside the Worker we already have; `^C` works;
    covers third-party modules; +13.7 % on a real workload. **Build it.**
-2. **H2 — JSPI on top of H1** (feature-detected). Adds pause/resume with state
-   preserved and a clean kill by rejection at 1.3 µs. Do not use it as a
-   scheduler (measured deadlock when entering wasm while suspended).
+2. **H2 — JSPI on top of H1** (optional, feature-detected, **not on the critical
+   path**). Adds pause/resume with state preserved and a clean kill by rejection
+   at 1.3 µs. Absent in the browser → no pause affordance, everything else
+   unchanged; Chromium-only today. Do not use it as a scheduler (measured
+   deadlock when entering wasm while suspended).
 3. **H4 — park** as the escalation for apps that catch our exception (EH
    modules), and as "freeze, the human decides". Small addition to the same check
    import.
