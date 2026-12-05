@@ -1,0 +1,498 @@
+# Stopping a spinning wasm32 app without a Worker per app
+
+Status: measured research, nothing shipped. Every number below comes from the
+experiments in `/tmp/nokill` (scratch, not in the repo): a loop-head
+instrumenter, a toy wasm32 app, the repo's **real** wasm32 BusyBox
+(`web/alpine/image/bin/busybox`) run under a patched `tools/wasm-linux/linux-host.mjs`,
+and a Chromium harness that runs the same modules in a real `Worker`.
+
+Companion documents:
+
+* `docs/wasm-app-spin-containment.md` — what the two pages do **today** when a
+  user app spins (nothing on `web/alpine`, a 4 s notice + restart on
+  `web/x64-alpine`). That document's §6(c) conclusion — "JSPI/asyncify can only
+  suspend at an import call, so they cannot interrupt `jmp $`" — is correct for
+  **uninstrumented** code and is what this document re-tests with instrumentation.
+* `docs/x64lang-preemption.md` — the lifter's own preemption points, which is
+  hypothesis H5 (the compile-time contract) for code we build.
+
+## 0. Answer in one page
+
+| # | Option | What the user gets | Cost | Verdict |
+| --- | --- | --- | --- | --- |
+| H1 | **rewrite the module at load time so every loop back edge calls an imported `__budget(n)`; the import `throw`s when the slice is spent** | **per-app SIGKILL inside the one existing Worker**; `wait4` `WIFSIGNALED(SIGKILL)`, shell status `137`, ash prints `Killed`; `^C` works because the check import can read a SAB word the page writes at any time; the shell/other apps keep running | **1.9 ns (Node) / 3.4-6.2 ns (Chromium) per back edge**; +13.7 % on a real `awk` loop; **~2-2.4 s of rewrite time per MB** with a text-round-trip rewriter (needs a binary rewriter for the 11 MB lifted guest); no change to instantiation time | **build it — best non-Worker option** |
+| H2 | same instrumentation, but the check import returns a `Promise` (`WebAssembly.Suspending`), entry wrapped in `WebAssembly.promising` | **suspend with state preserved** in the same Worker; the loader is back in control and can update the page, read the SAB, and either resume or **kill by rejecting** (`137`); no unhandled rejection | **1.3 µs per suspend+resume** (microtask resume); **~4.05 ms** if the yield goes through `setTimeout` (nested-timer clamp) | available in Chromium 139; **add on top of H1 where present**, feature-detect and fall back |
+| H3 | V8/engine budget, `--wasm-*` flags, `Atomics` tricks | nothing | — | **ruled out**, see §4 |
+| H4 | SAB "deadline" word the app never reads / `Atomics.wait` park inside the check | without instrumentation: **nothing** (measured); with instrumentation: a **resumable freeze** that frees the CPU (`~0 %`) — a whole-guest SIGSTOP in the one-Worker model, not per-app preemption | park+notify works; re-park needs the expected-value handshake | keep as the **escalation** for apps that catch our exception, not as the mechanism |
+| H5 | compile-time contract (our lifter, or a `-mbudget-checks` toolchain patch) | same kill, no load-time rewrite | per-iteration call **+282 %** on a tight loop; **amortized check (1 call / 4096 iterations) costs nothing measurable**; covers only apps we build | keep for our own output; **not** the containment mechanism |
+| H6 | iframe / `<object>` / second realm | same-site iframe: **wedges the whole page** (measured, no isolation). Cross-site iframe: process-isolated and discardable, but no sync IPC/`wait4`, whole-frame granularity | — | **not usable** as the guest's execution bin |
+
+**Recommendation:** build H1 now (it is the smallest change that makes `^C` and a
+real `Killed` status work for any instrumentable module, in the architecture that
+exists today), put H2 behind a feature detect on top of it, and keep per-app
+Workers as the long-term model — H1 does **not** replace them (see §9).
+
+---
+
+## 1. Method
+
+Host: Deepin 25, **Chromium 139.0.7258.66** (`--headless=new`), **Node v24.13.1**,
+`wasm-opt`/binaryen **120** (native), `wasm-as` (wabt 120), `clang-19`
+(`--target=wasm32 -nostdlib`, freestanding).
+
+Scratch tree `/tmp/nokill`:
+
+| file | what |
+| --- | --- |
+| `instr-text.mjs` | the instrumenter: `wasm-opt -S` → insert `(call $__budget)` after every `(loop` header (+ the import) → `wasm-opt --all-features` back to wasm |
+| `spin.c` → `spin.wasm` / `spin-it.wasm` | toy wasm32 app: `spinlog` (call-free spinner that logs every 100k iterations), `work(n)` (counted loop), `work_chk` / `work_chk4k` (compile-time checks, H5) |
+| `eh.wat` → `eh.wasm` | a module whose loop head is inside `try_table (catch_all)` — the exception-handling trap (H1 limitation) |
+| `busybox32.wasm` → `busybox32-it.wasm` | the repo's real wasm32 BusyBox, instrumented (1418 loops) |
+| `host-patched.mjs` + `image/` | copy of `tools/wasm-linux/linux-host.mjs` with a per-process `env.__budget` import and `BudgetExceeded → SIGKILL`; `image/bin/busybox` replaced by the instrumented module |
+| `www/`, `serve.mjs` | Chromium harness: COOP/COEP static server, per-mode page + Worker, `/proc`-based CPU sampling of the whole Chromium tree |
+
+Instrumentation is **one check per loop header**, i.e. exactly one per back edge
+(the first iteration also passes through it, which only makes the accounting
+slightly stricter). Loop counts were cross-checked against
+`wasm-opt --print | grep -c '(loop'` on every module.
+
+Repro (all in `/tmp/nokill`):
+
+```sh
+node instr-text.mjs busybox32.wasm busybox32-it.wasm
+cp busybox32-it.wasm image/bin/busybox
+BUDGET_MS=200 node host-patched.mjs --root /tmp/nokill/image /tmp/nokill/image/bin/busybox \
+     sh -c '( while :; do :; done ) & p=$!; wait $p; echo status=$?; echo SHELL-ALIVE'
+node serve.mjs 'harness.html?mode=throw&limitCalls=2000000'      # H1 in a Worker
+node serve.mjs 'harness.html?mode=jspi&slices=20&cancelAfterMs=1500'
+node serve.mjs 'harness.html?mode=park&parkAfterMs=200&notifyAfterMs=1500&cancelAfterMs=3000'
+node serve.mjs 'harness.html?mode=eh'                            # EH trap
+node serve.mjs 'iframe.html?kind=wasm'                           # H6
+```
+
+## 2. H1 — load-time instrumentation + throw
+
+### 2.1 The mechanism, in the loader we already have
+
+`tools/wasm-linux/linux-host.mjs` already has the right shape: `runProcess()`
+(`tools/wasm-linux/linux-host.mjs:1418`) calls `proc.start()` inside
+`try { } catch (err)`, and its `catch` (`:1439-1451`) already classifies `GuestExit`, `SignalTermination` and
+`ExecRequest`. A throw from an *import* unwinds the whole wasm stack — there is
+no JS-visible frame in between — and lands in exactly that `catch`, as the same
+JS object. Nothing new is needed but the classification:
+
+```js
+else if (err instanceof BudgetExceeded) signal = 9;   // SIGKILL, this process only
+```
+
+With the patch in place, the real guest gives:
+
+```
+[budget] kill pid 2 calls 5497088 dt 200.1 ms
+Killed
+status=137
+SHELL-ALIVE
+NODE_EXIT=0
+```
+
+That is `busybox sh` forking a subshell that spins (`( while :; do :; done )`),
+the **child** being killed after 200 ms of syscall-free compute, `wait4`
+returning `WIFSIGNALED` with signal 9, ash printing its own `Killed`, `$?` = 137,
+and the shell carrying on to the next command in the same thread. A root-level
+spin (`busybox sh -c 'while :; do :; done'`) makes the CLI exit **137**.
+
+Status semantics, concretely (the encodings are the host's, not the OS's):
+
+* `runProcess`'s `catch` sets `proc.termSignal = 9` → `runProcess` returns
+  `128 + 9 = 137` for the shell and `wait4` (`linux-host.mjs:1325`) puts
+  `termSignal & 0x7f` in the low byte → `WIFSIGNALED(status)` true.
+* Any `SIGKILL`-reporting tooling (`wait`, `$?`, `ps` state) then sees the same
+  thing it would from a real kernel.
+* No `Killed` can be produced today, because the loop never returns and
+  `Worker.terminate()` kills the whole guest instead of one process.
+
+### 2.2 The same thing in a real browser `Worker`
+
+Harness: one Worker, three sequential apps, SAB control block, page main thread
+ticking at 25 ms.
+
+| measured | value |
+| --- | --- |
+| app 1 (instrumented spinner, 2 000 000 back edges of budget) | **killed**, `signal 9`, `exitCode 137`, 43-56 ms, `err.constructor.name === 'Error'` — the throw landed in the loader, **not** as a V8 unhandled rejection |
+| app 2 (same Worker, afterwards, `work(3e6)`) | **ran to completion**, returned its value (750 000 back edges, 22 ms) |
+| app 3 (spinner again) | **killed** again — three apps, one Worker, no `terminate()` |
+| page main thread during all of it | 8 ticks / 201 ms, **max tick gap 37.7 ms** |
+| `^C` from the page (SAB word written at t=300 ms) | app killed **272 ms** after the write, after 12 950 517 back-edge checks |
+| control: **uninstrumented** spinner, same setup | page timeout at 3 s, 120 ticks, max gap 26.6 ms, **CPU 118 %**, worker never returns, **no notice**; and with the SAB cancel word set at 300 ms: **nothing happens**, still spinning at 2.5 s |
+
+The `^C` result is the important one operationally: the check import can read a
+`SharedArrayBuffer` word the page writes whenever it likes, so the *interrupt is
+asynchronous from the page's point of view* even though the guest is inside one
+`WebAssembly` call. That is what turns "reload the tab" into a real `^C`.
+
+### 2.3 Per-back-edge cost
+
+| measurement | plain | instrumented | delta |
+| --- | --- | --- | --- |
+| Node, `work(2e7)` tight loop, 5 000 000 back edges | 50.6 ms | 59.9 ms | **+18.3 %**, **1.9 ns/back edge** |
+| Chromium, same loop, best of 5 | 51.1 / 53.4 ms | 67.9 / 84.5 ms | **+33 % … +58 %**, **3.4-6.2 ns/back edge** |
+| real app: instrumented wasm32 BusyBox `awk 'BEGIN{for(i=0;i<5e6;i++)x+=i}'` | 18 034 ms | 20 508 ms | **+13.7 %** |
+| wasm32 BusyBox `sh -c true` (startup, syscalls, no hot loop) | 91 ms | 92 ms | none |
+| wasm32 BusyBox `sh -c '( echo x ); ( echo y )'` (fork+exec) | 267 ms | 276 ms | none |
+
+Per-back-edge cost is the price of one wasm→JS import call with no arguments; it
+is the dominant term on a 4-instruction loop and irrelevant on real code (a
+`grep`/`tar`/`awk` workload spends its time elsewhere). H5 shows how to get it
+to ~0 with a wasm-side counter, at the price of owning the compiler.
+
+### 2.4 Instrumentation cost per MB
+
+Measured with the text round trip (`wasm-opt -S` → edit → `wasm-opt`), which is
+what was available offline without writing a binary rewriter:
+
+| module | bytes in | bytes out | loops | wasm→text | edit | text→wasm | **total** | intermediate text |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| toy `spin.wasm` | 929 | 831 | 6 | 18 ms | 1 ms | 16 ms | **35 ms** | 6.6 kB |
+| `c6os.wasm` | 540 161 | 504 887 | 49 | 158 ms | 179 ms | 931 ms | **1.27 s** | 12.2 MB |
+| wasm32 BusyBox | 1 607 573 | 1 409 537 | 1 418 | 379 ms | 478 ms | 2 436 ms | **3.29 s** | 24.3 MB |
+| lifted BusyBox (`web/x64-alpine/build/busybox-sh-uya.wasm`) | 11 060 056 | 11 062 422 | 1 234 | 2 899 ms | 4 981 ms | 18 821 ms | **26.7 s** | **425.8 MB** |
+
+So ~2 µs/byte for the text pipeline: fine for a 1.6 MB userland (`web/alpine`,
+3.3 s once per page load, or cache the instrumented bytes), **not fine** for the
+11 MB lifted x64 guest (26.7 s and 425 MB of intermediate text on the page's
+thread). The production version should insert bytes in the binary instead:
+`call $__budget` is `0x10 <leb128>` = 2-3 bytes placed immediately after a
+`loop` opcode and its block type. That needs a full instruction decode of the
+code section (to tell a real `loop` opcode from an immediate), but it is a pure
+copy with 2-3 bytes spliced in per loop: no re-encoding, no intermediate text,
+and it preserves the module byte-for-byte elsewhere (including custom sections,
+which the text round trip drops). Expected cost is dominated by the decode —
+low single-digit seconds even for 11 MB, **unmeasured here**.
+
+Note that the re-encode shrinks the two real modules (busybox32 −12 %): a
+content-addressed cache (`web/alpine/image.json` records `bytes` and `sha256`)
+must be regenerated after instrumentation.
+
+### 2.5 The compatibility trap that matters: modules with wasm exception handling
+
+`www/eh.wat` is the realistic shape of `clang -fwasm-exceptions` output: the loop
+head is inside `try_table (catch_all $h)`, the app catches, counts, and continues
+*inside the protected region*.
+
+| measured | value |
+| --- | --- |
+| budget limit | 500 checks (every subsequent check throws again) |
+| exceptions the app **caught** | **287 in 24 ms wall** |
+| times the loader regained control | **0** |
+| app state after 287 kills "issued" | still running, still spinning, still inside the Worker |
+
+So: **a module that uses wasm EH can swallow the budget exception and cannot be
+killed this way.** It never becomes a V8 unhandled rejection — it is an ordinary
+JS exception crossing a wasm frame, and `catch_all` catches it. The app is
+*contained* in the sense that it makes almost no forward progress (every back
+edge throws), but it burns a core and the loader never gets control.
+
+Escalation that does work (measured, §5): **park instead of throw** — the check
+import enters `Atomics.wait`, which raises no exception, so there is nothing to
+catch; CPU drops to 0-10 %, the page stays alive and can offer `重启客机`.
+The app cannot be *killed* this way (a notify resumes it), so for an EH module
+the honest options are park (freeze) and `Worker.terminate()`.
+
+Other traps, found while doing this:
+
+1. **Name collision / signature**: if a module already imports `env.__budget`
+   with a different signature, the inserted no-arg call makes the module fail
+   validation. Detect it and pick a unique symbol (the text form lets you name
+   the import anything; the binary form needs a fresh function index and a
+   second import entry, which is legal even for a duplicate `env`/`__budget`
+   pair).
+2. **Feature flags**: the wasm32 BusyBox needs bulk-memory; `wasm-opt` refuses
+   to re-parse without `--all-features` (and `wasm-as` needs
+   `--enable-exception-handling` for `try_table`). A flag mismatch looks like a
+   corrupt module, so the rewriter must always use `--all-features`.
+3. **Instrument before instantiation**: the check runs at first load; a warm
+   compiled-module cache has to be keyed by the instrumented bytes. Instrument
+   once and cache, do not instrument per process (`execve` in `linux-host.mjs`
+   re-instantiates the same module — the instrumented bytes, not the original,
+   must be what the VFS holds; that is why the demo copies the instrumented
+   module into `image/bin/busybox`).
+4. **Per-process budget**: `fork` copies the process, `execve` replaces it; the
+   budget must live per process and be reset when a process is created and when
+   it re-enters wasm (the patched `runProcess` resets on entry, and on both sides
+   of every syscall/fork import so that time spent inside *other* processes —
+   `wait4` and pipe pumps run nested in the parent's import — is not charged to
+   the parent).
+5. **No loops, no check**: loop-head instrumentation cannot see deep recursion or
+   one very long straight-line block. Both terminate (stack exhaustion traps,
+   straight-line code is finite), but a recursive function with no loop can run
+   for a long time without a check. Adding a second insertion point at function
+   entry closes most of it.
+6. **Modules with their own memory / imported globals / start function**: not
+   touched. The instrumented wasm32 BusyBox keeps its `__heap_base`,
+   `__stack_pointer`, `__indirect_function_table`, asyncify exports and start
+   path and runs `sh`, `awk`, `fork`/`exec`/`wait4` unchanged.
+7. **Timing**: a legitimately long syscall-free computation is indistinguishable
+   from a spin, so the budget should default to "notice + explicit user action",
+   not to an automatic kill (the same policy question
+   `docs/wasm-app-spin-containment.md` §6(d) already raises).
+
+## 3. H2 — the same instrumentation, suspended instead of killed (JSPI)
+
+### 3.1 Availability in Chromium 139
+
+Probed in the repo's browser (`jspi-probe.html`):
+
+| API | result |
+| --- | --- |
+| `WebAssembly.Suspending` | **function** (constructor) |
+| `WebAssembly.promising` | **function** |
+| `WebAssembly.Function` | **`undefined`** (the old way to build a suspending export is gone — use `new WebAssembly.Suspending(fn)` and `WebAssembly.promising(fn)`) |
+| `WebAssembly.JSTag` | present (object) |
+| `new WebAssembly.Exception(WebAssembly.JSTag, …)` | throws (do not try to build one by hand) |
+
+JSPI is **available, unflagged**, in Chromium 139 — the document that said JSPI
+cannot help was right about *uninstrumented* code and wrong about the
+instrumented case.
+
+### 3.2 Cost
+
+`work(2000)` (500 back-edge checks), instrumented, three host variants, best of 5
+in the same Worker:
+
+| variant | best | median | per suspend+resume |
+| --- | --- | --- | --- |
+| no JSPI (plain import, no suspension) | 0.08 ms | 0.32 ms | — |
+| suspending import, resume from `queueMicrotask` | **0.74 ms** | 0.77 ms | **1.3 µs** |
+| suspending import, resume from `setTimeout(…, 0)` | **2 026.8 ms** | 2 050.5 ms | **4.05 ms** |
+
+The 4 ms is not JSPI: it is Chromium's nested-timer clamp. A real scheduler in a
+page will pay either the clamp (timer/message-driven) or must use a SAB
+request/reply scheme (`hostdir-fs.mjs` pattern) to get sub-ms slices. **The bare
+switch is 1.3 µs.**
+
+### 3.3 Behaviour
+
+* **State is preserved.** A spinner suspended 20 times continued from the same
+  stack: 8 058 300 budget checks total, and the app's own progress word read from
+  the SAB rose monotonically across all 20 suspensions — `0, 4, 10, 15, 21, 26,
+  31, 36, 42, 48, 54, 59, 65, 71, …` (same shape with timer-based resumes,
+  7 633 350 checks). No restart, no replay — unlike asyncify, which re-executes
+  guest instructions on rewind.
+* **Kill by rejection.** The page sets the SAB cancel word; the check import
+  returns `Promise.reject(new Error('cancelled'))`; the rejection is thrown at
+  the import call site inside wasm, unwinds, and `await entry()` rejects in the
+  loader → `signal 9 / exitCode 137`. Measured: killed at 1 156 ms after 4 slices
+  and 6 590 137 checks, Worker alive afterwards.
+* **It is not a scheduler.** While one app is suspended, entering *any* wasm from
+  that isolate hangs the Worker. Trace from the minimal probe
+  (`www/jmin-worker.js`): `suspended(calls=500000)` → `timer-fired` → the
+  following `instB.exports.work(2e6)` **never returns** (no `B-ran` message, CPU
+  idle, page still ticking at 25 ms). So JSPI buys "yield to JS, then resume or
+  kill", **not** "run another guest process in the gap". Per-app Workers remain
+  the only way to actually overlap two guests.
+* **EH modules still swallow it**: a rejection is delivered as a throw at the
+  check call site, exactly like H1's exception, so `catch_all` can catch it.
+  (This is argued from the measured H1 result; the JSPI-rejection-through-EH case
+  itself was not re-measured. Smallest experiment: `www/eh.wat` with
+  `runAppJspi` instead of `runApp`.)
+
+### 3.4 Fallback without JSPI
+
+The instrumentation is identical; only the host's check function changes
+(`throw` vs `return new Promise`). Feature-detect with
+`typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function'`
+and fall back to H1. No module rebuild, no second code path in the guest. The
+fallback path is the one measured in §2.2.
+
+## 4. H3 — engine-level budget: ruled out
+
+Enumerated in Chromium 139 (`h3.html`):
+
+```
+Object.keys(WebAssembly) = compile, compileStreaming, instantiate, instantiateStreaming, promising, validate
+(non-enumerable: Suspending, JSTag, Module, Instance, Memory, Table, Global, Tag, Exception, …)
+WebAssembly.Module.prototype    = [constructor]
+WebAssembly.Instance.prototype  = [constructor, exports]
+```
+
+1. **No execution-control API at all.** There is no `fuel`, no interrupt handle, no
+   per-call time limit, no cancel token — search over `WebAssembly` and its
+   prototypes finds nothing resembling them. Compilation is bounded by
+   `WebAssembly.validate`/`compile`; execution is not bounded by anything.
+2. **Chromium/V8 flags are process-startup only.** `--js-flags=--wasm-…`
+   (`--liftoff`, `--no-liftoff`, `--wasm-tier-up`, `--wasm-dynamic-tiering`, …)
+   are read by the browser process before any renderer is created; a page cannot
+   set them for its own renderer (it would have to relaunch the process, which a
+   page cannot do). There is no wall-clock wasm budget flag in the first place.
+3. **`Atomics` cannot interrupt execution.** `Atomics.wait` blocks the calling
+   thread, and the page's main thread cannot even call it
+   (`TypeError: Atomics.wait cannot be called in this context`, measured).
+   `Atomics.notify` wakes a *waiter* — i.e. you need a park point, which is
+   instrumentation (§5). A `SharedArrayBuffer` word is only observed by code that
+   reads it: with the uninstrumented spinner the page wrote the cancel word at
+   300 ms and the app was still spinning at 2 500 ms (§2.2).
+4. The only engine-level kill is `Worker.terminate()` (whole Worker) or
+   discarding a frame/process (§8).
+
+## 5. H4 — SAB deadline word, and `Atomics.wait` as a park
+
+**Without instrumentation it cannot work** — measured: cancel word at 300 ms,
+uninstrumented spinner still running at 2 500 ms, page fine, CPU 118 %.
+
+**With the check import, parking does work, and the hypothesis's parenthetical is
+wrong: a parked thread *can* be resumed.** The check import does
+`Atomics.wait(i32, W_NOTIFY, expected, timeout)`; the page does
+`Atomics.notify(...)` from the main thread (it is not blocked, the worker is):
+
+| measured (`mode=park`, park at 200 ms, notify at 1 500 ms, `^C` at 3 000 ms) | value |
+| --- | --- |
+| CPU per 200 ms sample | 269 %, 85 %, then **0, 0, 0, 0, 0, 0, 0** while parked, then 90, 100, 130, 119, 104, 100, 105 after the notify |
+| app progress while parked | frozen (shared log word stops moving) |
+| resume | **works**, state preserved (log/calls continue from where they stopped) |
+| `^C` after the resume | killed, `signal 9`, `exitCode 137`, 63 312 692 checks |
+| re-park | needs the expected-value handshake: after the first notify the word no longer matches, so `Atomics.wait` returns `not-equal` immediately and the app runs free (measured in the EH-park run: after the notify the CPU went back to ~100 %) |
+
+What it can and cannot do:
+
+* **Can**: free the CPU (~0 %) while a human decides, then resume *or* (if the
+  release path throws) kill; cannot be caught by a `catch_all` app, which makes
+  it the only in-thread containment for EH modules (§2.5).
+* **Cannot**: preempt one app in favour of another. In the single-Worker model a
+  park freezes the *whole guest* (all processes share the thread), so it is a
+  guest-wide SIGSTOP, not per-app scheduling. It also gives no status to report
+  unless it is followed by a kill.
+
+## 6. H5 — the compile-time contract
+
+Same counted loop, same module, three ways of getting the check in (Node, best of
+5, `work(2e7)` = 5 000 000 back edges):
+
+| build | time | delta |
+| --- | --- | --- |
+| `work(n)`, no check | 50.6 ms | — |
+| `work(n)` + **load-time** loop-head instrumentation (§2.3) | 59.9 ms | **+18.3 %** (1.9 ns/edge) |
+| `work_chk(n)`: C source calls `__budget()` **every iteration** | 193.5 ms | **+282 %** — and it also stops LLVM's unrolling (20 M calls instead of 5 M) |
+| `work_chk4k(n)`: `if ((i & 0xfff) == 0) __budget();` | 44.2 ms | **within noise (−12.7 %, i.e. codegen luck)** |
+
+So a compile-time contract is *not* cheaper by construction: a naive per-iteration
+call is much worse than the load-time pass, because the inserted call defeats
+unrolling. It is cheaper only when the check is amortized by a wasm-side counter,
+and then it is essentially free. That is the shape to give our own toolchains:
+
+* the **lifter** already has this (`tools/x64lang/patches/preempt-sched.patch`:
+  back-edge leaders, `rep` loop heads, a mid-block point every 256 instructions;
+  slice p50 221 µs / p99 782 µs, switch 0.9-1.9 µs, +66 % on a 6-instruction
+  loop, **3.65 ns per checkpoint**), and it is not shipped (the pinned
+  `busybox-sh-uya.wasm` exports no `x64_sched_*`);
+* for wasm32 user apps a `-mbudget-checks`-style patch would do the same, but it
+  only covers apps we build — third-party modules still need H1's load-time pass.
+
+Verdict: **load-time instrumentation is the mechanism; compile-time checks are a
+per-toolchain optimization.** Use one check import for both so the host has a
+single implementation.
+
+## 7. H6 — iframe / `<object>` / second realm
+
+Same page, iframe running a `WebAssembly` spin (`iframe.html?kind=wasm`):
+
+| arrangement | parent's 50 ms interval | Chromium-tree CPU | verdict |
+| --- | --- | --- | --- |
+| same-origin iframe (`/spin-frame.html`) | **0 ticks** — the parent never fires again, its own timeout handler never runs (harness reports `kind: timeout`, no result POST) | 100-125 % | **no isolation at all**: the iframe shares the renderer main thread, so a spinning frame wedges the whole page — strictly worse than a Worker |
+| different port, same site (`127.0.0.1:8081`) | **0 ticks** | 100 % | still wedged — site isolation is per *site*, not per origin/port |
+| different site (`localhost:8081`) | **100 ticks / 5 s** (parent stays alive) | 100 % | process-isolated: the frame's renderer spins, the parent is fine |
+| different site, **`iframe.remove()` at 2 000 ms** | 100 ticks / 5 s | **drops to 5-10 %** after removal | the frame's renderer is discarded, so this *is* a kill — but see below |
+
+Why it is still not usable as the guest's execution bin: a cross-site frame
+cannot share a `SharedArrayBuffer` with the parent (that needs same-origin +
+COOP/COEP, which is exactly what makes it not cross-site), so the synchronous
+syscall/tty bridge the host relies on is impossible — only `postMessage`
+(async, per-task) remains; there is no `wait4` status, the guest's process table
+and VFS would have to live in the frame, and the "kill" is whole-frame with no
+bookkeeping. It is a worse Worker, not a better one.
+
+## 8. Ranking
+
+1. **H1 — load-time loop-head instrumentation + throwing check import.** Per-app
+   `SIGKILL` with a real `137`, inside the Worker we already have; `^C` works;
+   covers third-party modules; +13.7 % on a real workload. **Build it.**
+2. **H2 — JSPI on top of H1** (feature-detected). Adds pause/resume with state
+   preserved and a clean kill by rejection at 1.3 µs. Do not use it as a
+   scheduler (measured deadlock when entering wasm while suspended).
+3. **H4 — park** as the escalation for apps that catch our exception (EH
+   modules), and as "freeze, the human decides". Small addition to the same check
+   import.
+4. **H5 — compile-time checks** for our own toolchains (the lifter already has
+   them). Keep it, but as an optimization on top of H1's import, not as the
+   containment mechanism.
+5. **H3 — engine flags/APIs**: nothing exists.
+6. **H6 — iframe/realm**: no usable isolation, no usable kill.
+
+### Best non-Worker option, and whether to build it instead of per-app Workers
+
+**H1 + H2 + H4 behind one check import.** It gives, today, in the architecture
+that exists:
+
+* `^C` and any timeout policy kill **one app**, not the session;
+* `wait4` reports `WIFSIGNALED(SIGKILL)` / `137` — the shell can print `Killed`
+  and go on;
+* the page's notice/restart machinery becomes a last resort instead of the only
+  recovery;
+* it works for the wasm32 userland (`web/alpine`, 3.3 s to instrument 1.6 MB) and
+  for the lifted guest (`web/x64-alpine`) once the rewriter inserts bytes
+  directly instead of going through text.
+
+It does **not** give: isolation from a hostile module (it can `catch_all`, it can
+call our imports directly, it can rewrite its own memory), a way to kill an EH
+module, memory/CPU accounting per process, or protection for a module whose
+instrumentation fails. Those are the reasons per-app Workers remain the right
+long-term model — the two are complementary, not alternatives:
+
+* **H1's check import is the SIGKILL/SIGINT *policy* channel** and works inside
+  whatever container the app runs in. Under a per-app Worker it becomes the
+  graceful SIGINT path, with `terminate()` as SIGKILL.
+* **A per-app Worker is the only hard boundary** (uncooperative/EH modules,
+  third-party wasm, a wedged host import) and the only way to overlap two guests.
+
+### Concrete first PR (small, testable)
+
+1. `tools/wasm-browser/instrument-budget.mjs` — binary rewriter: decode the code
+   section, append `0x10 <leb>` after every `loop` block type, add an
+   `env.__budget` import; validate with `WebAssembly.validate` and check the loop
+   count against `wasm-opt --print | grep -c '(loop'`. Fall back to the text
+   pipeline for modules it cannot decode.
+2. `tools/wasm-linux/linux-host.mjs`: add `env: { __budget }` to the import
+   object (`:4700`), `BudgetExceeded → signal = 9` in `runProcess`'s `catch`
+   (`:1439-1441`), a per-process budget created in `createProcess`, reset on process
+   entry and on both sides of `syscall`/`fork`; default "200 ms of syscall-free
+   compute, notice first, kill on request", with `run --timeout N` for an
+   automatic kill.
+3. `tools/wasm-alpine-pages/browser/entry-worker.mjs` (and the built bundle):
+   instrument the module at first load, keep the instrumented bytes in the memfs
+   so `execve` re-instantiates instrumented bytes, not the original.
+4. Page: add a `BUDGET_CANCEL` word next to `GUEST_STATE`/`READ_CALLS` in the
+   existing SAB and set it from `^C` (`alpine-page.js:1037 interruptLine`), so
+   `^C` reaches a spinner; keep the watchdog/restart from
+   `web/x64-alpine/web/page.js:721` for everything the budget cannot reach.
+5. Tests: extend `tools/wasm-browser/check-app-spin.mjs` with the instrumented
+   cases (kill within one slice, status `137`, page unchanged, second command
+   runs afterwards) and keep `eh.wasm` as the documented
+   known-limitation/escalation case.
+
+## 9. What this does not prove
+
+* No real infinite-loop **ELF** ran on `web/x64-alpine` — that page cannot run one
+  (every `execve` starts the same lifted module, no ELF loader,
+  `adapter.mjs:3570-3575`). The lifted module *was* instrumented (1 234 loops,
+  26.7 s, 425.8 MB of text) but not executed instrumented: that page needs the
+  binary rewriter first.
+* In-browser instrumentation cost was **not** measured with binaryen.js; the
+  numbers in §2.4 are native `wasm-opt`. A JS rewriter in a Worker should be
+  faster than the text pipeline but is unbuilt.
+* The JSPI-rejection-into-EH-module case is argued, not measured (§3.3).
+* Slice/yield cost of a *real* scheduler is not settled: 1.3 µs is the bare
+  switch, 4.05 ms is the timer clamp; a SAB park/notify handshake (the
+  `hostdir-fs.mjs` pattern) was not measured for this use.
+* Memory per Worker, per instrumented module and per suspended wasm stack was not
+  measured (only byte sizes of modules and intermediate text are given).
+* `worker.terminate()` while the app is parked in `Atomics.wait` was not measured
+  (it is expected to work, but "expected" is not "measured").
