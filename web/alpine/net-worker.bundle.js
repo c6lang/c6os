@@ -24,6 +24,7 @@
     ENOTSOCK: -88,
     EMSGSIZE: -90,
     ENOPROTOOPT: -92,
+    EPROTONOSUPPORT: -93,
     EOPNOTSUPP: -95,
     EAFNOSUPPORT: -97,
     ECONNREFUSED: -111,
@@ -648,6 +649,12 @@
   }
   function readiness(sock) {
     if (!sock) return POLLNVAL;
+    if (sock.kind === "icmp") {
+      let mask2 = 0;
+      if (sock.err) mask2 |= POLLERR;
+      mask2 |= sock.queue.length ? POLLIN : POLLOUT;
+      return mask2;
+    }
     let mask = 0;
     if (sock.err) mask |= POLLERR;
     if (sock.rx.length || sock.eof) mask |= POLLIN;
@@ -656,6 +663,10 @@
     return mask;
   }
   var ICMP_SOCKET_ERROR = "ICMP relay unavailable";
+  var ICMP_RAW_TIMEOUT_MS = 2e3;
+  var ICMP_RAW_BUDGET_MS = 8e3;
+  var ICMP_RAW_RECV_WAIT_MS = 5e3;
+  var ICMP_RAW_QUEUE_MAX = 8;
   function bytesToBase64(bytes) {
     let text = "";
     for (let i = 0; i < bytes.length; i += 32768) {
@@ -962,6 +973,41 @@
       ipPacket: buildIpv4Packet(src, ttl, icmpPacket)
     };
   }
+  function icmpMessageOf(bytes) {
+    if (bytes.length >= 20 && bytes[0] >> 4 === 4 && bytes[9] === 1) {
+      const ihl = (bytes[0] & 15) * 4;
+      if (ihl >= 20 && ihl <= bytes.length) return bytes.subarray(ihl);
+    }
+    return bytes;
+  }
+  function frameIcmpPeer(host, port, bytes, n) {
+    const head = new Uint8Array(4);
+    head[0] = port >>> 24 & 255;
+    head[1] = port >>> 16 & 255;
+    head[2] = port >>> 8 & 255;
+    head[3] = port & 255;
+    const hostBytes = new TextEncoder().encode(String(host || "") + "\0");
+    const out = new Uint8Array(head.length + hostBytes.length + n);
+    out.set(head, 0);
+    out.set(hostBytes, head.length);
+    out.set(bytes.subarray(0, n), head.length + hostBytes.length);
+    return out;
+  }
+  async function icmpRawEcho(spec, budgetMs) {
+    let timer = null;
+    const expired = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({
+        ok: false,
+        code: "timeout",
+        error: "ICMP echo did not complete within " + budgetMs + " ms"
+      }), Math.max(500, budgetMs));
+    });
+    try {
+      return await Promise.race([icmpEcho(spec), expired]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
   var EMPTY = new Uint8Array(0);
   async function dispatch(kind, args, req) {
     switch (kind) {
@@ -969,7 +1015,37 @@
         const fd = args[0] | 0;
         const domain = args[1] | 0;
         const type = args[2] | 0;
+        const protocol = args[3] | 0;
         if (domain !== 2 && domain !== 10) return { ret: E.EAFNOSUPPORT };
+        if (domain === 2 && (type & 255) === 3) {
+          if (protocol !== 1 && protocol !== 0) return { ret: E.EPROTONOSUPPORT };
+          sockets.set(fd, {
+            fd,
+            domain,
+            type,
+            protocol,
+            kind: "icmp",
+            queue: [],
+            // reply datagrams waiting for recv/recvfrom
+            host: "",
+            // last host a probe was sent to
+            hosts: /* @__PURE__ */ new Set(),
+            // every host this socket probed (one ws each)
+            peer: null,
+            // { host, port } of that probe (recvfrom frame)
+            closed: false,
+            state: "open",
+            rx: [],
+            pending: [],
+            waiters: [],
+            eof: false,
+            err: 0,
+            ws: null,
+            closeCode: 0
+          });
+          pushEvent("socket", fd, 0, "icmp");
+          return { ret: fd };
+        }
         if (type !== 1 && type !== 2) return { ret: E.EAFNOSUPPORT };
         sockets.set(fd, {
           fd,
@@ -995,6 +1071,12 @@
         const port = args[1] | 0;
         const host = cstr(new Uint8Array(req));
         if (!host || !port) return { ret: E.EINVAL };
+        if (sock.kind === "icmp") {
+          sock.peer = { host, port };
+          sock.host = host;
+          sock.state = "connected";
+          return { ret: 0 };
+        }
         if (sock.kind === "udp") {
           sock.peer = { host, port };
           sock.dns = port === 53;
@@ -1035,6 +1117,17 @@
       case CMD.RECV: {
         const sock = sockOf(args[0]);
         const max = Math.max(0, args[1] | 0);
+        if (sock.kind === "icmp") {
+          await waitFor(
+            sock,
+            () => sock.queue.length > 0 || sock.closed,
+            ICMP_RAW_RECV_WAIT_MS
+          );
+          const item = sock.queue.shift();
+          if (!item) return { ret: sock.closed ? E.ENOTSOCK : E.EAGAIN };
+          const n = Math.min(item.bytes.length, max);
+          return { ret: n, buf: item.bytes.subarray(0, n) };
+        }
         await waitFor(sock, () => sock.rx.length > 0 || sock.err || sock.eof, 5e3);
         const first = sock.rx[0];
         if (first) {
@@ -1049,6 +1142,54 @@
       }
       case CMD.SENDTO: {
         const sock = sockOf(args[0]);
+        if (sock.kind === "icmp") {
+          if (req.length < 5) return { ret: E.EINVAL };
+          const port2 = (req[0] << 24 | req[1] << 16 | req[2] << 8 | req[3]) >>> 0;
+          let at2 = 4;
+          while (at2 < req.length && req[at2] !== 0) at2++;
+          const sent = req.subarray(Math.min(at2 + 1, req.length));
+          const host2 = bytesToText(req.subarray(4, at2)) || sock.peer && sock.peer.host || sock.host;
+          const icmp = icmpMessageOf(sent);
+          if (icmp.length < 8 || icmp[0] !== 8 || icmp[1] !== 0) return { ret: E.EINVAL };
+          if (!validIcmpHost(host2)) return { ret: E.EINVAL };
+          const id = icmp[4] << 8 | icmp[5];
+          const seq = icmp[6] << 8 | icmp[7];
+          sock.host = host2;
+          sock.hosts.add(host2);
+          sock.peer = { host: host2, port: port2 };
+          stats.icmpAttempts++;
+          const result = await icmpRawEcho({
+            host: host2,
+            id,
+            seq,
+            timeoutMs: ICMP_RAW_TIMEOUT_MS,
+            payload: bytesToBase64(icmp.subarray(8))
+          }, ICMP_RAW_BUDGET_MS);
+          if (!result.ok) {
+            stats.icmpFailed++;
+            noteError("icmp raw " + result.error);
+            pushEvent("icmpFail", sock.fd, 0, result.code + " " + result.error);
+            return { ret: icmpErrno(result.code) };
+          }
+          stats.icmpOk++;
+          const packet = result.ipPacket && result.ipPacket.length ? result.ipPacket : result.icmpPacket;
+          if (sock.queue.length >= ICMP_RAW_QUEUE_MAX) sock.queue.shift();
+          sock.queue.push({
+            bytes: new Uint8Array(packet),
+            host: result.src || host2,
+            port: port2,
+            rttMs: result.rttMs,
+            ttl: result.ttl
+          });
+          pushEvent(
+            "icmpRaw",
+            sock.fd,
+            Math.round(result.rttMs),
+            host2 + " ttl=" + result.ttl + " " + packet.length + "B"
+          );
+          notify(sock);
+          return { ret: sent.length };
+        }
         if (sock.kind !== "udp") return { ret: E.EINVAL };
         if (req.length < 5) return { ret: E.EINVAL };
         const port = (req[0] << 24 | req[1] << 16 | req[2] << 8 | req[3]) >>> 0;
@@ -1068,6 +1209,18 @@
       case CMD.RECVFROM: {
         const sock = sockOf(args[0]);
         const max = Math.max(0, args[1] | 0);
+        if (sock.kind === "icmp") {
+          await waitFor(
+            sock,
+            () => sock.queue.length > 0 || sock.closed,
+            ICMP_RAW_RECV_WAIT_MS
+          );
+          const item = sock.queue.shift();
+          if (!item) return { ret: sock.closed ? E.ENOTSOCK : E.EAGAIN };
+          const n2 = Math.min(item.bytes.length, max);
+          const host = item.host || sock.host || "127.0.0.1";
+          return { ret: n2, buf: frameIcmpPeer(host, item.port | 0, item.bytes, n2) };
+        }
         await waitFor(sock, () => sock.rx.length > 0 || sock.err || sock.eof, 5e3);
         const first = sock.rx.shift();
         if (!first) {
@@ -1097,9 +1250,36 @@
         return { ret: sock.err || 0 };
       }
       case CMD.CLOSE: {
-        const sock = sockets.get(args[0] | 0);
-        pushEvent("closeCmd", args[0], 0, sock ? sock.kind : "no-socket");
+        const fd = args[0] | 0;
+        const sock = sockets.get(fd);
+        pushEvent("closeCmd", fd, 0, sock ? sock.kind : "no-socket");
         if (!sock) return { ret: E.ENOTSOCK };
+        if (sock.kind === "icmp") {
+          sockets.delete(fd);
+          sock.closed = true;
+          sock.queue.length = 0;
+          notify(sock);
+          const hosts = sock.hosts && sock.hosts.size ? [...sock.hosts] : sock.host ? [sock.host] : [];
+          for (const host of hosts) {
+            let inUse = false;
+            for (const other of sockets.values()) {
+              if (other.kind !== "icmp" || other === sock) continue;
+              if (other.hosts && other.hosts.has(host) || other.host === host) {
+                inUse = true;
+                break;
+              }
+            }
+            if (inUse) continue;
+            const entry = icmpSockets.get(host);
+            if (entry) {
+              try {
+                if (entry.ws) entry.ws.close();
+              } catch (_) {
+              }
+            }
+          }
+          return { ret: 0 };
+        }
         try {
           if (sock.ws) sock.ws.close();
         } catch (_) {

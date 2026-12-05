@@ -115,8 +115,9 @@ This patch records the BusyBox source changes behind the x64lang guest that
 first shipped as `web/x64-alpine/build/busybox-sh-uya.wasm` (11,055,149 B,
 sha256 `5213d6728cec83eff1f9899768dd6784f57afae0aa6875be61299750ac8b5ebb`; that
 build is now **superseded** by the `x4e-*` tty fix, i.e. the current
-11,055,688 B / sha256
-`90f67937f5449c4983a8e417800281326411a4c1405b3e8111817648bc9901d2`). It is built
+11,058,873 B / sha256
+`d30b3f46d5b1ee8be7e492eab6721298ee515b6a0fb4f7ed2ba89cf627c8fe08`; the page
+guest also carries the signal-engine runtime). It is built
 with the **x86_64-linux-musl** target and then lifted to wasm32 by x64lang.  It
 is *not* used by `build-busybox.sh`; the build script skips `x4d-*.patch` on
 purpose because the wasm32 artifact stays a single-process image and relies on
@@ -220,7 +221,7 @@ patch -p4 < tools/wasm-linux/busybox-patches/x4e-tty-repoll.patch
 | | bytes | sha256 |
 | --- | --- | --- |
 | `busybox-sh-uya.wasm` (old, `x4d` only) | 11,055,149 | `5213d6728cec83eff1f9899768dd6784f57afae0aa6875be61299750ac8b5ebb` |
-| `busybox-sh-uya.wasm` (new, `x4d` + `x4e`) | 11,055,688 | `90f67937f5449c4983a8e417800281326411a4c1405b3e8111817648bc9901d2` |
+| `busybox-sh-uya.wasm` (new, `x4d` + `x4e` + signal runtime) | 11,058,873 | `d30b3f46d5b1ee8be7e492eab6721298ee515b6a0fb4f7ed2ba89cf627c8fe08` |
 | new `.wasm.gz` | 2,005,679 | `b655aaebe00837f8e1d3c61bf8be3829480975c152f07f4138d6679768943f65` |
 
 The lift recipe also needed the layout patcher fixed: use

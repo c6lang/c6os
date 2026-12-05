@@ -208,6 +208,54 @@ Verified from a normal client: WSS → TCP → TLS (`CN=opencode.ai`) →
 `HTTP/1.1 200`; allowed Origin handshake returns `101`, non-allowlisted
 Origin returns `403`.
 
+### Per-IP concurrency / request limits (Shenzhen deployment)
+
+The deployed vhost is server-side configuration, not repository code:
+`/etc/nginx/conf.d/relay.ersunfu.cn.conf` on `sz.ersunfu.cn`. It limits each
+client IP (`$binary_remote_addr`) with two zones:
+
+| zone | locations | limit |
+|---|---|---|
+| `uya_relay_conn` (10m) | `<token>/connect` | 4 concurrent connections |
+| | `/public/connect` | 8 concurrent connections |
+| | `/public/icmp` | 8 concurrent connections |
+| `uya_relay_req` (10m, `rate=2r/s`) | `/public/connect`, `/public/icmp` | `burst=5 nodelay` |
+
+Measured 2026-12-05 from one egress IP (all sockets held open, handshakes
+spaced ~600 ms): 8 tunnels to `/public/connect` → `101`, the 9th → nginx `503`
+with `limiting connections by zone "uya_relay_conn"` in
+`/var/log/nginx/uya-relay.error.log`; the same for `/public/icmp`. Ten
+immediate handshakes gave `6 × 101 + 4 × 503` with
+`limiting requests, excess: ~6 by zone "uya_relay_req"`.
+
+Things the numbers do not say by themselves:
+
+- **All three locations share one per-IP counter.** The token limit of 4 and
+  the public limit of 8 are not independent: 4 token tunnels plus 4 public
+  tunnels already reach 8, and `/public/icmp` competes with `/public/connect`
+  for the same slots.
+- **Rejections are nginx's default HTML `503`** (no `limit_*_status`
+  override), which a browser's `WebSocket` surface turns into a generic error;
+  the guest's `wget` reports it as `EHOSTUNREACH`. The page cannot distinguish
+  "too many connections from this IP" from "host unreachable" — the error log
+  is the only place that says which zone fired.
+- **Burst behaviour**: `burst=5 nodelay` at 2 r/s admits roughly six
+  handshakes immediately, then 503s until the queue drains; sequential
+  connects that each close first stay inside the burst.
+- **`GET /public/health` carries neither limit** and must stay reachable, so
+  probes never 503 while a client is at its connection cap.
+- A relay behind a NAT shares one counter for everyone behind that NAT: that
+  is why the public limits are 8 rather than 2 (see the `qq.com` incident in
+  `docs/wasm-alpine-network-tools-plan.md`) — do not tighten them without
+  re-running the live `curl https://qq.com` check.
+
+Re-verify after any change (keep the sockets open): 8 spaced handshakes with
+`Origin: https://c6lang.github.io` to
+`/public/connect?host=example.com&port=80` must return `101` and the 9th `503`,
+with the `limiting connections by zone` line in the error log; repeat for
+`/public/icmp?host=127.0.0.1`. Changing the values means editing the vhost,
+`nginx -t`, then `systemctl reload nginx`.
+
 ### Deno Deploy / Deno host
 
 Deno can implement the same contract with `Deno.serve` + `Deno.upgradeWebSocket`

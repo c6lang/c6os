@@ -54,7 +54,8 @@ const CMD = Object.freeze({
 /* Linux asm-generic errno values (negative). */
 const E = Object.freeze({
   EBADF: -9, EAGAIN: -11, EFAULT: -14, EINVAL: -22, EIO: -5, EPIPE: -32,
-  ENOTSOCK: -88, EMSGSIZE: -90, ENOPROTOOPT: -92, EOPNOTSUPP: -95,
+  ENOTSOCK: -88, EMSGSIZE: -90, ENOPROTOOPT: -92, EPROTONOSUPPORT: -93,
+  EOPNOTSUPP: -95,
   EAFNOSUPPORT: -97, ECONNREFUSED: -111, ECONNRESET: -104, ETIMEDOUT: -110,
   ENETUNREACH: -101, EHOSTUNREACH: -113,
 });
@@ -738,6 +739,14 @@ function connectTcp(sock, host, port) {
 
 function readiness(sock) {
   if (!sock) return POLLNVAL;
+  if (sock.kind === 'icmp') {
+    // A raw ICMP socket is always writable (sendto() performs the probe
+    // synchronously) and readable only when a reply datagram is queued.
+    let mask = 0;
+    if (sock.err) mask |= POLLERR;
+    mask |= sock.queue.length ? POLLIN : POLLOUT;
+    return mask;
+  }
   let mask = 0;
   if (sock.err) mask |= POLLERR;
   if (sock.rx.length || sock.eof) mask |= POLLIN;
@@ -763,6 +772,17 @@ function readiness(sock) {
  *     tools/ws-relay/PROTOCOL.md).  Only the numbers come from real ICMP.
  */
 const ICMP_SOCKET_ERROR = 'ICMP relay unavailable';
+
+/*
+ * AF_INET/SOCK_RAW/IPPROTO_ICMP sockets (the guest's BusyBox `ping`).  The
+ * probe budget is derived from the same rules as CMD.ICMP: one echo per
+ * sendto(), the relay's own max delay plus slack, and hard bounds so a
+ * sendto(2) inside the guest can never park the bridge past its RPC grace.
+ */
+const ICMP_RAW_TIMEOUT_MS = 2000;      // what the relay is asked to wait
+const ICMP_RAW_BUDGET_MS = 8000;       // hard bound for the whole exchange
+const ICMP_RAW_RECV_WAIT_MS = 5000;    // same bound the tcp/udp reads use
+const ICMP_RAW_QUEUE_MAX = 8;          // pending reply datagrams per socket
 
 function bytesToBase64(bytes) {
   let text = '';
@@ -1081,6 +1101,55 @@ async function icmpEcho(spec) {
   };
 }
 
+/*
+ * A raw ICMP socket's write may carry a whole IPv4 packet (some stacks build
+ * one) or the bare ICMP message.  Strip the header when it is really there:
+ * version 4 and IPPROTO_ICMP, with a sane IHL.
+ */
+function icmpMessageOf(bytes) {
+  if (bytes.length >= 20 && (bytes[0] >> 4) === 4 && bytes[9] === 1) {
+    const ihl = (bytes[0] & 0x0f) * 4;
+    if (ihl >= 20 && ihl <= bytes.length) return bytes.subarray(ihl);
+  }
+  return bytes;
+}
+
+/* recvfrom(2) framing shared with the udp path: 4-byte port, NUL host, body. */
+function frameIcmpPeer(host, port, bytes, n) {
+  const head = new Uint8Array(4);
+  head[0] = (port >>> 24) & 0xff;
+  head[1] = (port >>> 16) & 0xff;
+  head[2] = (port >>> 8) & 0xff;
+  head[3] = port & 0xff;
+  const hostBytes = new TextEncoder().encode(String(host || '') + '\0');
+  const out = new Uint8Array(head.length + hostBytes.length + n);
+  out.set(head, 0);
+  out.set(hostBytes, head.length);
+  out.set(bytes.subarray(0, n), head.length + hostBytes.length);
+  return out;
+}
+
+/*
+ * Bounded wrapper around icmpEcho().  icmpEcho() waits for the host's /icmp
+ * WebSocket to finish opening, which has no timeout of its own; a relay that
+ * accepts the TCP connection and never upgrades would otherwise hold sendto(2)
+ * past the bridge's RPC grace.  Timing out is reported, never invented.
+ */
+async function icmpRawEcho(spec, budgetMs) {
+  let timer = null;
+  const expired = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({
+      ok: false, code: 'timeout',
+      error: 'ICMP echo did not complete within ' + budgetMs + ' ms',
+    }), Math.max(500, budgetMs));
+  });
+  try {
+    return await Promise.race([icmpEcho(spec), expired]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Command dispatch                                                          */
 /* ------------------------------------------------------------------------- */
@@ -1093,7 +1162,32 @@ async function dispatch(kind, args, req) {
       const fd = args[0] | 0;
       const domain = args[1] | 0;
       const type = args[2] | 0;
+      const protocol = args[3] | 0;
       if (domain !== 2 && domain !== 10) return { ret: E.EAFNOSUPPORT };
+      /*
+       * AF_INET/SOCK_RAW/IPPROTO_ICMP.  A browser cannot open a raw socket, so
+       * this kind is served by the relay's /icmp endpoint: sendto(2) performs
+       * the probe and queues the reply packet, recv(2)/recvfrom(2) hand it
+       * back.  Only ICMP is meaningful here; everything else is refused with
+       * the errno Linux uses for an unsupported raw protocol.
+       */
+      if (domain === 2 && (type & 0xff) === 3) {
+        // protocol 0 means "unspecified", which for a raw ICMP socket is the
+        // same request; refusing it would break callers that pass 0.
+        if (protocol !== 1 && protocol !== 0) return { ret: E.EPROTONOSUPPORT };
+        sockets.set(fd, {
+          fd, domain, type, protocol, kind: 'icmp',
+          queue: [],            // reply datagrams waiting for recv/recvfrom
+          host: '',             // last host a probe was sent to
+          hosts: new Set(),     // every host this socket probed (one ws each)
+          peer: null,           // { host, port } of that probe (recvfrom frame)
+          closed: false, state: 'open',
+          rx: [], pending: [], waiters: [], eof: false, err: 0,
+          ws: null, closeCode: 0,
+        });
+        pushEvent('socket', fd, 0, 'icmp');
+        return { ret: fd };
+      }
       if (type !== 1 && type !== 2) return { ret: E.EAFNOSUPPORT };
       sockets.set(fd, {
         fd, domain, type, kind: type === 2 ? 'udp' : 'tcp',
@@ -1109,6 +1203,14 @@ async function dispatch(kind, args, req) {
       const port = args[1] | 0;
       const host = cstr(new Uint8Array(req));
       if (!host || !port) return { ret: E.EINVAL };
+      if (sock.kind === 'icmp') {
+        // connect(2) on a raw ICMP socket only records a default peer; the
+        // probe itself happens in sendto(2)/send(2).
+        sock.peer = { host, port };
+        sock.host = host;
+        sock.state = 'connected';
+        return { ret: 0 };
+      }
       if (sock.kind === 'udp') {
         sock.peer = { host, port };
         sock.dns = port === 53;
@@ -1152,6 +1254,15 @@ async function dispatch(kind, args, req) {
     case CMD.RECV: {
       const sock = sockOf(args[0]);
       const max = Math.max(0, args[1] | 0);
+      if (sock.kind === 'icmp') {
+        await waitFor(sock, () => sock.queue.length > 0 || sock.closed,
+          ICMP_RAW_RECV_WAIT_MS);
+        const item = sock.queue.shift();
+        if (!item) return { ret: sock.closed ? E.ENOTSOCK : E.EAGAIN };
+        // Datagram semantics: a short read truncates and the tail is dropped.
+        const n = Math.min(item.bytes.length, max);
+        return { ret: n, buf: item.bytes.subarray(0, n) };
+      }
       await waitFor(sock, () => sock.rx.length > 0 || sock.err || sock.eof, 5000);
       const first = sock.rx[0];
       if (first) {
@@ -1167,6 +1278,58 @@ async function dispatch(kind, args, req) {
 
     case CMD.SENDTO: {
       const sock = sockOf(args[0]);
+      /*
+       * Raw ICMP: the payload is an echo request (or a whole IPv4 packet
+       * carrying one).  The probe is performed here, so sendto(2) either has
+       * a reply queued for recv(2) or returns a negative errno -- it never
+       * reports success without a real measurement.
+       */
+      if (sock.kind === 'icmp') {
+        if (req.length < 5) return { ret: E.EINVAL };
+        const port = ((req[0] << 24) | (req[1] << 16) | (req[2] << 8) | req[3]) >>> 0;
+        let at = 4;
+        while (at < req.length && req[at] !== 0) at++;
+        const sent = req.subarray(Math.min(at + 1, req.length));
+        const host = bytesToText(req.subarray(4, at)) ||
+          (sock.peer && sock.peer.host) || sock.host;
+        const icmp = icmpMessageOf(sent);
+        if (icmp.length < 8 || icmp[0] !== 8 || icmp[1] !== 0) return { ret: E.EINVAL };
+        if (!validIcmpHost(host)) return { ret: E.EINVAL };
+        const id = (icmp[4] << 8) | icmp[5];
+        const seq = (icmp[6] << 8) | icmp[7];
+        sock.host = host;
+        sock.hosts.add(host);
+        sock.peer = { host, port };
+        stats.icmpAttempts++;
+        const result = await icmpRawEcho({
+          host, id, seq, timeoutMs: ICMP_RAW_TIMEOUT_MS,
+          payload: bytesToBase64(icmp.subarray(8)),
+        }, ICMP_RAW_BUDGET_MS);
+        if (!result.ok) {
+          stats.icmpFailed++;
+          noteError('icmp raw ' + result.error);
+          pushEvent('icmpFail', sock.fd, 0, result.code + ' ' + result.error);
+          return { ret: icmpErrno(result.code) };
+        }
+        stats.icmpOk++;
+        // A raw-socket reader expects the whole IPv4 packet; the ICMP message
+        // alone is the fallback if a reply ever arrives without its wrapper.
+        const packet = result.ipPacket && result.ipPacket.length
+          ? result.ipPacket : result.icmpPacket;
+        if (sock.queue.length >= ICMP_RAW_QUEUE_MAX) sock.queue.shift();
+        sock.queue.push({
+          bytes: new Uint8Array(packet),
+          host: result.src || host,
+          port,
+          rttMs: result.rttMs,
+          ttl: result.ttl,
+        });
+        pushEvent('icmpRaw', sock.fd, Math.round(result.rttMs),
+          host + ' ttl=' + result.ttl + ' ' + packet.length + 'B');
+        notify(sock);
+        // sendto(2) reports the bytes the caller handed over, not the reply.
+        return { ret: sent.length };
+      }
       if (sock.kind !== 'udp') return { ret: E.EINVAL };
       if (req.length < 5) return { ret: E.EINVAL };
       const port = (req[0] << 24 | req[1] << 16 | req[2] << 8 | req[3]) >>> 0;
@@ -1187,6 +1350,18 @@ async function dispatch(kind, args, req) {
     case CMD.RECVFROM: {
       const sock = sockOf(args[0]);
       const max = Math.max(0, args[1] | 0);
+      if (sock.kind === 'icmp') {
+        await waitFor(sock, () => sock.queue.length > 0 || sock.closed,
+          ICMP_RAW_RECV_WAIT_MS);
+        const item = sock.queue.shift();
+        if (!item) return { ret: sock.closed ? E.ENOTSOCK : E.EAGAIN };
+        // Datagram semantics: truncate to the caller's buffer, drop the tail.
+        const n = Math.min(item.bytes.length, max);
+        const host = item.host || sock.host || '127.0.0.1';
+        // Same framing as the udp path so net-bridge.mjs's readPeer() works
+        // unchanged; a raw ICMP socket has no meaningful port, so it is 0.
+        return { ret: n, buf: frameIcmpPeer(host, item.port | 0, item.bytes, n) };
+      }
       await waitFor(sock, () => sock.rx.length > 0 || sock.err || sock.eof, 5000);
       const first = sock.rx.shift();
       if (!first) {
@@ -1218,9 +1393,40 @@ async function dispatch(kind, args, req) {
     }
 
     case CMD.CLOSE: {
-      const sock = sockets.get(args[0] | 0);
-      pushEvent('closeCmd', args[0], 0, sock ? sock.kind : 'no-socket');
+      const fd = args[0] | 0;
+      const sock = sockets.get(fd);
+      pushEvent('closeCmd', fd, 0, sock ? sock.kind : 'no-socket');
       if (!sock) return { ret: E.ENOTSOCK };
+      if (sock.kind === 'icmp') {
+        // Deregister first: from here on sockOf(fd) fails with ENOTSOCK, so a
+        // closed descriptor can never be used again even if a late reply
+        // arrives.  Wake any pending read so it returns instead of waiting.
+        sockets.delete(fd);
+        sock.closed = true;
+        sock.queue.length = 0;
+        notify(sock);
+        // Drop each probed host's /icmp WebSocket unless another icmp socket
+        // still uses that host; an entry removes itself from icmpSockets in
+        // its own onclose handler.
+        const hosts = sock.hosts && sock.hosts.size
+          ? [...sock.hosts] : (sock.host ? [sock.host] : []);
+        for (const host of hosts) {
+          let inUse = false;
+          for (const other of sockets.values()) {
+            if (other.kind !== 'icmp' || other === sock) continue;
+            if ((other.hosts && other.hosts.has(host)) || other.host === host) {
+              inUse = true;
+              break;
+            }
+          }
+          if (inUse) continue;
+          const entry = icmpSockets.get(host);
+          if (entry) {
+            try { if (entry.ws) entry.ws.close(); } catch (_) { /* ignore */ }
+          }
+        }
+        return { ret: 0 };
+      }
       try { if (sock.ws) sock.ws.close(); } catch (_) { /* ignore */ }
       sockets.delete(args[0] | 0);
       return { ret: 0 };

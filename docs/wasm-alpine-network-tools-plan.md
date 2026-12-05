@@ -115,6 +115,45 @@ WebSocket 的 `error` 事件把 503 表现成 `EHOSTUNREACH`，BusyBox wget 因�
   limit_conn；实际走 `/public/connect` + 真实 TLS，并跟随到 www.qq.com。
 - 这是 relay 端 nginx 配置，不在本仓库源码内；公开页和产品代码没有为
   此放宽任何错误或伪造结果。
+- 2026-12-05 用并发连接实测了现有每 IP 限制（不修改配置）：从同一出口 IP
+  对 `/public/connect` 保持 8 条隧道 → 全部 `101`，第 9 条 → nginx `503`，
+  error log 写 `limiting connections by zone "uya_relay_conn"`；`/public/icmp`
+  同样 8 条；10 条立刻并发 → `6×101 + 4×503`（`limiting requests, excess
+  ~6 by zone "uya_relay_req"`）。三条 location 共用同一个 per-IP 计数
+  （token 4 与 public 8 不独立，`/public/icmp` 与 `/public/connect` 抢同一批
+  名额），`/public/health` 不带任何 limit，`limit_*_status` 未覆盖所以是
+  nginx 默认 HTML `503`。完整策略、验证步骤和注意点见
+  `tools/ws-relay/README.md` 的 “Per-IP concurrency / request limits”。
+
+## x64 c6os-wasm 主页面接入 raw socket（2026-12-05）
+
+之前只有 wasm32 `full/` 页面（`tools/wasm-linux/linux-host.mjs`）有
+`AF_INET/SOCK_RAW/IPPROTO_ICMP`；线上主页面
+（`https://c6lang.github.io/c6os/`，由 `web/x64-alpine` 构建，x64lang 提升
+的 Alpine BusyBox + c6os.wasm）里 `ping` 一直停在 “can't create raw socket”。
+现在把同一条 `/icmp` 链路接到 x64 侧：
+
+- `tools/wasm-alpine-pages/browser/net-worker.js`：`CMD.SOCKET` 新增
+  `kind:'icmp'`（仅 `AF_INET/SOCK_RAW/IPPROTO_ICMP`）；`SENDTO` 同步调用
+  既有 `icmpEcho()` 做一次真实探测并把合成 echo reply 排队；`RECV`/
+  `RECVFROM`/`POLL`/`CLOSE` 都按 datagram 语义处理，空队列 `-EAGAIN`。
+  bundle 用 `node tools/wasm-alpine-pages/browser/build.mjs
+  --net-worker-only` 重新生成（`web/x64-alpine/web/` 与 `web/alpine/`
+  必须一致）。
+- `web/x64-alpine/web/net-host.mjs`：`open()` 放行 raw ICMP；没有
+  `net.icmpEcho` 时 `-EOPNOTSUPP`，别的 raw 协议 `-EPROTONOSUPPORT`。
+- `web/x64-alpine/web/adapter.mjs`：修掉 `sysRecvfrom`/`sysGetsockopt` 里
+  未定义的 `kernelMemory` 绑定（`recvfrom` 带 peer sockaddr 时会抛
+  `ReferenceError`，raw 读回包正好走这条路径）。
+- 验收：`tools/ws-relay/check-icmp.mjs` 85 条断言（含 raw socket 的 SAB
+  级 SOCKET/SENDTO/RECVFROM/POLL/CLOSE 与失败面）；
+  `web/x64-alpine/tests/check-ping-node.mjs` 用 FakeRelay 断言真实
+  `time=` 行、失败码、Ctrl+C 与不卡死。relay 一侧无需重新部署
+  （`/public/icmp` 2026-12-01 已上线，实测 101 + 真实 rtt/ttl）。
+- 已知边界：`ping -c N`（N>1）和不带 `-c` 的连续 ping 仍只发一个探测，
+  因为 BusyBox 靠 `setitimer`/SIGALRM handler 发后续包，而本 guest 的
+  lift/ABI 没有定时器信号；补齐需要 kernel/ABI + x64lang lift 的独立改动。
+  详见 `docs/c6os-wasm-ping-raw-socket.md`。
 
 ## 边界/风险
 

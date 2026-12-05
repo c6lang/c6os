@@ -40,6 +40,12 @@ const S_SOCKLEN = S_SOCKADDR + 0x80;    // socklen_t scratch
 const S_LINK = SCRATCH + 0x3000;        // readlinkat output (4 KiB)
 const S_DATA = SCRATCH + 0x4000;        // bulk read/write/getdents buffer
 const S_DATA_CAP = SCRATCH_CAP - 0x4000;
+/* 32-byte x86-64 struct sigaction scratch for wasm_proc_sig_action().
+ * Free window between S_SOCKLEN (0x2a80) and S_LINK (0x3000). */
+const S_SIGACT = SCRATCH + 0x2c00;
+
+/* x86-64 signal numbers the adapter itself raises (tty ^C). */
+const SIGINT = 2;
 
 const E = {
 	EPERM: -1, ENOENT: -2, EBADF: -9, EAGAIN: -11, EFAULT: -14, EBUSY: -16,
@@ -484,6 +490,26 @@ export class Runtime {
 		 * honestly reported as 'none'. */
 		this.mmu = null;
 		this.requireSoftMmu = options.requireSoftMmu === true;
+		/* ---- x64 signal engine bookkeeping (docs/x64lang-signal-engine-design.md)
+		 * The kernel owns dispositions/masks/pending per process slot; the
+		 * adapter only tracks which process slot is the terminal's foreground
+		 * group and forwards tty ^C/^Z.  Everything here degrades to a no-op
+		 * when the kernel exports are absent (older c6os.wasm): the page keeps
+		 * its old line-discipline behaviour and nothing fakes a signal. */
+		this.forePgrp = 0;             /* foreground pgrp, 0 = none */
+		this.signalStats = {
+			raised: 0,      /* tty ^C/^Z seen with ISIG */
+			groupSends: 0,  /* delivered through wasm_proc_sig_group_send */
+			slotSends: 0,   /* delivered through wasm_proc_sig_send */
+			takes: 0,       /* wasm_proc_sig_take results handed to the runtime */
+			dropped: 0,     /* no kernel export / no target: honest no-op */
+		};
+		this.lastSignal = 0;
+		/* The tty driver calls back here for VINTR/VQUIT (ISIG).  A host tty
+		 * object that has no such hook keeps the old behaviour. */
+		if (this.tty && typeof this.tty === 'object') {
+			this.tty.onSignal = (sig) => this._ttyRaiseSignal(sig);
+		}
 	}
 
 	/* --------------------------------------------------------------------- */
@@ -558,6 +584,286 @@ export class Runtime {
 		return this.controlSockets.has(fd | 0);
 	}
 
+	/* --------------------------------------------------------------------- */
+	/* x64 signal engine bridge (docs/x64lang-signal-engine-design.md §3)     */
+	/*                                                                        */
+	/* The c6os wasm kernel owns one disposition/mask/pending row per process  */
+	/* slot and exposes wasm_proc_sig_* for the host.  This adapter is the     */
+	/* transport half: it registers pid/pgrp/foreground pgrp per row, feeds    */
+	/* the guest runtime's __x64_host_signal_* imports from those exports, and */
+	/* turns a tty ^C into SIGINT for the foreground process group.           */
+	/*                                                                        */
+	/* Every entry point feature-detects the export.  A kernel (or a runtime) */
+	/* that does not have the signal engine leaves the adapter in the old      */
+	/* single-process, no-signal behaviour -- it never invents a signal and    */
+	/* never kills a process on its own.                                      */
+	/* --------------------------------------------------------------------- */
+	_sigExport(name) {
+		const ex = this.kernel && this.kernel.exports;
+		return ex && typeof ex[name] === 'function' ? ex[name] : null;
+	}
+
+	/* Additive capability record; the page/tests print this instead of
+	 * guessing whether a signal can be delivered at all. */
+	signalCapability() {
+		const send = !!this._sigExport('wasm_proc_sig_send');
+		const groupSend = !!this._sigExport('wasm_proc_sig_group_send');
+		const take = !!this._sigExport('wasm_proc_sig_take');
+		return {
+			send,
+			groupSend,
+			take,
+			action: !!this._sigExport('wasm_proc_sig_action'),
+			blocked: !!this._sigExport('wasm_proc_sig_blocked'),
+			pending: !!this._sigExport('wasm_proc_sig_pending'),
+			setIds: !!this._sigExport('wasm_proc_set_ids'),
+			setFore: !!this._sigExport('wasm_proc_set_fore'),
+			/* The staged guest wasm imports env.__x64_host_signal_take: only
+			 * then can a queued signal actually be consumed (and only then is
+			 * a blocking tty read allowed to report EINTR). */
+			runtimeImports: this.guestSignalImports === true,
+			interruptibleRead: this.guestSignalImports === true &&
+				!!this._sigExport('wasm_proc_sig_pending'),
+			/* "queue a signal at all": the minimum the tty path needs. */
+			available: send || groupSend,
+			/* "hand a queued signal to the guest": only exists with a runtime
+			 * that imports __x64_host_signal_* and a kernel delivery point. */
+			deliverable: take,
+			forePgrp: this.forePgrp | 0,
+		};
+	}
+
+	/* Kernel slot of the process whose per-process row is selected.  The
+	 * existing fd/signal rows are selected by _activateProcess(); the signal
+	 * exports take an explicit slot, so this is the same selection. */
+	_procSlot(proc) {
+		const p = proc || this.currentProc;
+		return p && Number.isInteger(p.kernelSlot) ? p.kernelSlot : -1;
+	}
+
+	/* Queue sig for one slot.  Returns true when the kernel accepted it. */
+	_signalSend(slot, sig) {
+		const fn = this._sigExport('wasm_proc_sig_send');
+		if (!fn || !(slot >= 0) || !(sig >= 1 && sig <= 64)) return false;
+		try {
+			const rc = Number(BigInt.asIntN(64, BigInt(fn(slot, sig))));
+			return rc >= 0;
+		} catch (err) {
+			this.log(`[signal] send slot=${slot} sig=${sig} failed: ${err && err.message}`);
+			return false;
+		}
+	}
+
+	/* Queue sig for every live slot in pgrp; returns the target count (0 when
+	 * the export is missing or the group is empty). */
+	_signalGroupSend(pgrp, sig) {
+		const fn = this._sigExport('wasm_proc_sig_group_send');
+		if (!fn || !(pgrp >= 1) || !(sig >= 1 && sig <= 64)) return 0;
+		try {
+			const rc = Number(BigInt.asIntN(64, BigInt(fn(pgrp, sig))));
+			return rc > 0 ? rc : 0;
+		} catch (err) {
+			this.log(`[signal] group_send pgrp=${pgrp} sig=${sig} failed: ${err && err.message}`);
+			return 0;
+		}
+	}
+
+	/* Pending & !blocked for the selected row (the runtime's -EINTR probe). */
+	_signalPending(proc) {
+		const fn = this._sigExport('wasm_proc_sig_pending');
+		const slot = this._procSlot(proc);
+		if (!fn || slot < 0) return 0n;
+		try {
+			return BigInt.asUintN(64, BigInt(fn(slot)));
+		} catch (err) {
+			this.log(`[signal] pending slot=${slot} failed: ${err && err.message}`);
+			return 0n;
+		}
+	}
+
+	_signalBlocked(proc) {
+		const fn = this._sigExport('wasm_proc_sig_blocked');
+		const slot = this._procSlot(proc);
+		if (!fn || slot < 0) return 0n;
+		try {
+			return BigInt.asUintN(64, BigInt(fn(slot)));
+		} catch (err) {
+			this.log(`[signal] blocked slot=${slot} failed: ${err && err.message}`);
+			return 0n;
+		}
+	}
+
+	/* Lowest pending & !blocked signal, cleared in the kernel (delivery). */
+	_signalTake(proc) {
+		const fn = this._sigExport('wasm_proc_sig_take');
+		const slot = this._procSlot(proc);
+		if (!fn || slot < 0) return 0;
+		try {
+			const sig = Number(BigInt.asIntN(64, BigInt(fn(slot))));
+			if (sig > 0) this.signalStats.takes += 1;
+			return sig > 0 ? sig : 0;
+		} catch (err) {
+			this.log(`[signal] take slot=${slot} failed: ${err && err.message}`);
+			return 0;
+		}
+	}
+
+	/* One 64-bit field of the 32-byte x64 sigaction for (slot, sig):
+	 * kind 0 handler, 1 flags, 2 restorer, 3 mask.  Read through the kernel's
+	 * own wasm_proc_sig_action() into the scratch page; 0 when unavailable. */
+	_signalInfo(proc, sig, kind) {
+		const fn = this._sigExport('wasm_proc_sig_action');
+		const slot = this._procSlot(proc);
+		const k = Number(kind) | 0;
+		if (!fn || slot < 0 || !(sig >= 1 && sig <= 64) || k < 0 || k > 3) return 0n;
+		try {
+			const rc = Number(BigInt.asIntN(64, BigInt(fn(slot, sig, S_SIGACT))));
+			if (rc !== 0) return 0n;
+			return new DataView(this.kernelMemory.buffer).getBigUint64(S_SIGACT + k * 8, true);
+		} catch (err) {
+			this.log(`[signal] action slot=${slot} sig=${sig} failed: ${err && err.message}`);
+			return 0n;
+		}
+	}
+
+	/* Register the row's pid/pgrp/foreground pgrp (no-op without the export). */
+	_registerProcessIds(proc) {
+		if (!proc) return false;
+		const fn = this._sigExport('wasm_proc_set_ids');
+		if (!fn) return false;
+		try {
+			const rc = Number(BigInt.asIntN(64, BigInt(
+				fn(proc.kernelSlot, proc.pid | 0, (proc.pgrp || proc.pid) | 0, (proc.forePgrp || 0) | 0))));
+			if (rc < 0) {
+				this.log(`[signal] set_ids slot=${proc.kernelSlot} pid=${proc.pid} -> ${rc}`);
+				return false;
+			}
+			return true;
+		} catch (err) {
+			this.log(`[signal] set_ids slot=${proc.kernelSlot} failed: ${err && err.message}`);
+			return false;
+		}
+	}
+
+	_setForeground(pgrp) {
+		const next = pgrp > 0 ? pgrp | 0 : 0;
+		this.forePgrp = next;
+		const fn = this._sigExport('wasm_proc_set_fore');
+		if (!fn) return false;
+		try {
+			const rc = Number(BigInt.asIntN(64, BigInt(fn(this._procSlot(), next))));
+			return rc >= 0;
+		} catch (err) {
+			this.log(`[signal] set_fore pgrp=${next} failed: ${err && err.message}`);
+			return false;
+		}
+	}
+
+	/* The child that currently owns the terminal: the running child, else the
+	 * most recently forked live child of the shell (the documented fallback
+	 * for this kernel, which has no tcsetpgrp/job control). */
+	_signalTargetSlot() {
+		const cur = this.currentProc;
+		if (cur && cur.pid !== 1 && (cur.state === 'running' || cur.state === 'runnable')) {
+			return cur.kernelSlot;
+		}
+		const shell = this.processes.get(1);
+		if (shell) {
+			for (let i = shell.children.length - 1; i >= 0; i -= 1) {
+				const c = shell.children[i];
+				if (!c.reaped && c.exitCode === null && c.state !== 'done' &&
+					c.state !== 'replaced') return c.kernelSlot;
+			}
+		}
+		for (const p of this.processes.values()) {
+			if (p.pid !== 1 && p.state === 'running' && !p.reaped) return p.kernelSlot;
+		}
+		return -1;
+	}
+
+	/* tty ^C/^Z with ISIG: SIGINT to the foreground process group; fall back
+	 * to the current child slot when the group is empty.  With no kernel
+	 * export this is a clean no-op (the tty still echoes ^C and clears the
+	 * line, exactly as before). */
+	_ttyRaiseSignal(sig) {
+		const s = Number(sig) | 0;
+		this.signalStats.raised += 1;
+		this.lastSignal = s;
+		if (!(s > 0 && s <= 64)) return { via: 'none' };
+		const fore = this.forePgrp | 0;
+		if (fore > 0) {
+			const n = this._signalGroupSend(fore, s);
+			if (n > 0) {
+				this.signalStats.groupSends += 1;
+				if (this.options.trace) this.log(`[signal] tty sig=${s} -> pgrp ${fore} (${n} proc)`);
+				return { via: 'group', pgrp: fore, n };
+			}
+		}
+		const slot = this._signalTargetSlot();
+		if (slot >= 0 && this._signalSend(slot, s)) {
+			this.signalStats.slotSends += 1;
+			if (this.options.trace) this.log(`[signal] tty sig=${s} -> slot ${slot}`);
+			return { via: 'slot', slot };
+		}
+		this.signalStats.dropped += 1;
+		if (this.options.trace) this.log(`[signal] tty sig=${s} dropped (no kernel export or no target)`);
+		return { via: 'none' };
+	}
+
+	/* A child runs synchronously inside the parent's wait4(), so the normal
+	 * tty drain never runs while it executes.  Called at every guest syscall
+	 * boundary: when the selected process is a child and the page queued a
+	 * ^C, consume that byte through the line discipline (which raises the
+	 * signal).  Only checks a child (never the idle shell), and only reads
+	 * the ring -- no busy loop. */
+	_checkChildInterrupt() {
+		const tty = this.tty;
+		if (!tty || typeof tty.peekInterrupt !== 'function') return false;
+		const cur = this.currentProc;
+		if (!cur || cur.pid === 1) return false;
+		let queued = false;
+		try {
+			queued = tty.peekInterrupt();
+		} catch (err) {
+			this.log(`[signal] peekInterrupt failed: ${err && err.message}`);
+			return false;
+		}
+		if (!queued) return false;
+		try {
+			if (typeof tty.takeInterrupt === 'function') tty.takeInterrupt();
+			else tty.drainInputRing();
+			if (this.options.trace) {
+				this.log(`[signal] ^C taken at pid=${cur.pid} syscall boundary (slot ${cur.kernelSlot})`);
+			}
+		} catch (err) {
+			this.log(`[signal] takeInterrupt failed: ${err && err.message}`);
+			return false;
+		}
+		return true;
+	}
+
+	/* Wire the tty's blocking waits to the kernel's pending mask, but only
+	 * when the guest runtime can consume a signal (it imports
+	 * env.__x64_host_signal_take).  An old guest keeps the blocking read: a
+	 * queued SIGINT would otherwise turn read(2) into an -EINTR spin that
+	 * nothing ever takes. */
+	_wireTtyInterrupts() {
+		if (!this.tty || typeof this.tty !== 'object') return false;
+		const usable = this.guestSignalImports === true &&
+			!!this._sigExport('wasm_proc_sig_pending') &&
+			!!this._sigExport('wasm_proc_sig_take');
+		this.tty.shouldInterrupt = usable
+			? () => this._signalWantsEintr()
+			: null;
+		return usable;
+	}
+
+	/* Pending & unblocked for the selected row: an interruptible wait aborts. */
+	_signalWantsEintr() {
+		if (!this.currentProc) return false;
+		return this._signalPending(this.currentProc) !== 0n;
+	}
+
 	/* The per-fd name record used by bind/getsockname/getpeername.  Created
 	 * lazily; sysSocket() stamps the domain/type it was opened with so bind
 	 * can reject a sockaddr of the wrong family (Linux: EINVAL) instead of
@@ -603,6 +909,32 @@ export class Runtime {
 		const env = {
 			c6_wasm_now: () => BigInt(Date.now()) * 1000000n,
 
+			/* port_wasm.c6 declares these three as harness services: os_panic()
+			 * ends the guest through c6_wasm_exit, and clang lowers struct
+			 * zeroing/copies to memset/memmove.  They are supplied here (they
+			 * were missing from the adapter while the staged kernel did not
+			 * import them); a kernel that imports neither is unaffected. */
+			c6_wasm_exit: (code) => {
+				const rc = Number(BigInt.asIntN(32, BigInt(code))) & 0xff;
+				self.log(`[c6os] kernel exit(${rc})`);
+				throw new GuestExit(rc);
+			},
+			memset: (dst, value, count) => {
+				const p = asU32(dst);
+				const n = asU32(count);
+				if (!self._kernelRangeOk(p, n)) return dst;
+				new Uint8Array(self.kernelMemory.buffer, p, n).fill(asU32(value) & 0xff);
+				return dst;
+			},
+			memmove: (dst, src, count) => {
+				const d = asU32(dst);
+				const s = asU32(src);
+				const n = asU32(count);
+				if (!self._kernelRangeOk(d, n) || !self._kernelRangeOk(s, n)) return dst;
+				new Uint8Array(self.kernelMemory.buffer).copyWithin(d, s, s + n);
+				return dst;
+			},
+
 			c6_wasm_write: (ptr, len) => {
 				const p = asU32(ptr);
 				const n = Number(BigInt.asIntN(32, BigInt(len)));
@@ -635,6 +967,10 @@ export class Runtime {
 						self.log(`[c6os] tty read failed: ${err && err.message}`);
 						return E.EIO;
 					}
+					/* A negative value is the tty's EINTR: the guest runtime
+					 * that asked for signal delivery owns the handler/restart
+					 * decision, so pass the errno through untouched. */
+					if (got < 0) return got;
 					if (!(got > 0)) return 0;
 					counters.kernelReadBytes += got;
 					return got;
@@ -864,6 +1200,7 @@ export class Runtime {
 		};
 
 		function sysWrite(fd, ptrRaw, countRaw) {
+			noteSocketProgress(Number(BigInt.asIntN(32, BigInt(fd))));
 			const ptr = ptrOf(ptrRaw);
 			if (ptr === null) return BigInt(-E.EFAULT);
 			const count = lenOf(countRaw);
@@ -884,6 +1221,7 @@ export class Runtime {
 		}
 
 		function sysRead(fd, ptrRaw, countRaw) {
+			noteSocketProgress(Number(BigInt.asIntN(32, BigInt(fd))));
 			const ptr = ptrOf(ptrRaw);
 			if (ptr === null) return BigInt(-E.EFAULT);
 			const count = lenOf(countRaw);
@@ -1424,6 +1762,7 @@ export class Runtime {
 
 		function sysSendto(fd, bufRaw, lenRaw, flagsRaw, addrRaw, addrLenRaw) {
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
+			noteSocketProgress(Number(BigInt.asIntN(32, BigInt(fd))));
 			const buf = ptrOf(bufRaw);
 			const len = lenOf(lenRaw);
 			if (buf === null || len === null) return BigInt(-E.EFAULT);
@@ -1458,6 +1797,7 @@ export class Runtime {
 
 		function sysRecvfrom(fd, bufRaw, lenRaw, flagsRaw, addrRaw, addrLenPtrRaw) {
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
+			noteSocketProgress(Number(BigInt.asIntN(32, BigInt(fd))));
 			const buf = ptrOf(bufRaw);
 			const len = lenOf(lenRaw);
 			if (buf === null || len === null) return BigInt(-E.EFAULT);
@@ -1477,7 +1817,7 @@ export class Runtime {
 				kernelMem().fill(0, S_SOCKADDR, S_SOCKADDR + Math.min(guestAddrLen, 128));
 				kernelMem().set(
 					guestBytes().subarray(addr, addr + Math.min(guestAddrLen, 128)), S_SOCKADDR);
-				new DataView(kernelMemory.buffer).setUint32(S_SOCKLEN, guestAddrLen, true);
+				new DataView(kernelMem().buffer).setUint32(S_SOCKLEN, guestAddrLen, true);
 			}
 			const ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
 				lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
@@ -1485,7 +1825,7 @@ export class Runtime {
 				guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + ret), buf);
 			}
 			if (ret >= 0 && lenp) {
-				const newLen = new DataView(kernelMemory.buffer).getUint32(S_SOCKLEN, true);
+				const newLen = new DataView(kernelMem().buffer).getUint32(S_SOCKLEN, true);
 				const copy = Math.min(newLen, guestAddrLen);
 				if (copy > 0) {
 					guestBytes().set(kernelMem().subarray(S_SOCKADDR, S_SOCKADDR + copy), addr);
@@ -1503,14 +1843,14 @@ export class Runtime {
 			const lenp = hasLen ? ptrOf(lenpRaw) : 0;
 			if (hasVal && (val === null || !guestRangeOk(val, 4))) return BigInt(-E.EFAULT);
 			if (hasLen && (lenp === null || !guestRangeOk(lenp, 4))) return BigInt(-E.EFAULT);
-			if (lenp) new DataView(kernelMemory.buffer).setUint32(S_SOCKLEN, 4, true);
+			if (lenp) new DataView(kernelMem().buffer).setUint32(S_SOCKLEN, 4, true);
 			const ret = kernelCall(55, fd, levelRaw, optRaw,
 				val ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
 			if (ret === 0) {
 				if (val) guestBytes().set(kernelMem().subarray(S_SOCKADDR, S_SOCKADDR + 4), val);
 				if (lenp) {
 					new DataView(guestBytes().buffer).setUint32(
-						lenp, new DataView(kernelMemory.buffer).getUint32(S_SOCKLEN, true), true);
+						lenp, new DataView(kernelMem().buffer).getUint32(S_SOCKLEN, true), true);
 				}
 			}
 			return BigInt(ret);
@@ -1809,8 +2149,10 @@ export class Runtime {
 		 * control row reports POLLERR|POLLHUP -- Linux reports those
 		 * unconditionally for a socket whose transport is gone, so the caller
 		 * can stop waiting on that one descriptor.  Relay-backed sockets are
-		 * SocketHost descriptors, never control sockets, so their poll path is
-		 * untouched; so are pipes, tty and regular files. */
+		 * SocketHost descriptors, never control sockets, so their readiness
+		 * comes from the relay; a relay-backed/forwarded wait set that reports
+		 * a *timeout* charges the same virtual time (see the tail of sysPoll),
+		 * while tty/pipe/file-only waits keep the kernel's answer as is. */
 		const POLLERR = 0x8;
 		const POLLHUP = 0x10;
 
@@ -1827,6 +2169,40 @@ export class Runtime {
 			kernelCall(35, S_AUX, 0);
 		}
 
+		/* ---- progress watchdog for relay-backed socket waits ---------------
+		 * A socket that the relay holds data for is truthfully "ready", so the
+		 * kernel answers POLLIN and a caller that actually reads it (recvfrom,
+		 * read, send+recv, ...) makes progress: noteSocketProgress() bumps
+		 * `seq` and the watchdog starts over.  A caller that *cannot* read the
+		 * data re-polls the identical socket set over and over with nothing in
+		 * between, and in this guest that is exactly musl's resolver:
+		 * res_msend.c reads its answer with recvmsg(2), and recvmsg/recvfrom's
+		 * sibling 47 never reaches this adapter at all in the shipped lifted
+		 * guest (the wasm-linux ABI entry rejects 46/47 outright, and the
+		 * guest's own libc fails it before any linux.syscall import happens),
+		 * so the loop is
+		 *     poll() -> POLLIN -> recvmsg() -> -ENOSYS -> break -> mtime() -> poll()
+		 * with the answer still sitting in the relay's queue.  poll() keeps
+		 * saying "ready", mtime() never moves (the kernel tick only advances
+		 * when the guest asks the kernel to wait), and the worker thread never
+		 * yields: the page stops reacting and the Ctrl-C byte is never read.
+		 *
+		 * A descriptor whose readiness the caller has not acted on twice in a
+		 * row is therefore charged the wait the caller asked for, the same way
+		 * a poll timeout is (see the tail of sysPoll): the caller's clock-based
+		 * deadline becomes reachable and the resolver gives up with EAI_AGAIN
+		 * instead of spinning forever.  Any real read/write on the socket
+		 * clears the streak, so a working poll/read loop is never charged. */
+		const socketWait = { key: '', seq: 0, seen: 0, hits: 0 };
+		const SOCKET_POLL_SPIN_LIMIT = 2;
+
+		/* Called by every socket data path: the caller made progress, so a
+		 * following identical poll is not a spin. */
+		function noteSocketProgress(fd) {
+			if (fd === undefined || !isSocketFd(fd)) return;
+			socketWait.seq += 1;
+		}
+
 		function sysPoll(fdsRaw, nfdsRaw, timeoutRaw) {
 			const fds = ptrOf(fdsRaw);
 			if (fds === null) return BigInt(-E.EFAULT);
@@ -1840,12 +2216,17 @@ export class Runtime {
 			const pfd = bytes > 0 ? new DataView(guestBytes().buffer) : null;
 			let live = 0;
 			let control = 0;
+			const socketIds = [];
 			for (let i = 0; i < nfds; i += 1) {
 				const fd = pfd.getInt32(fds + i * 8, true);
 				if (fd < 0) continue;
 				live += 1;
 				if (self._isControlSocket(fd)) control += 1;
+				if (isSocketFd(fd)) socketIds.push(fd);
 			}
+			/* Identity of the socket part of this wait set: the watchdog only
+			 * charges a *repeated* wait on the same descriptors. */
+			const socketKey = socketIds.length ? socketIds.join(',') : '';
 			if (control > 0 && control === live) {
 				bump(7);                    /* adapter-answered, not kernel */
 				/* 0 ms is a readiness probe and must not consume time; a
@@ -1869,22 +2250,80 @@ export class Runtime {
 				self._pollCtx = null;
 			}
 			if (ret > 0 && bytes > 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + bytes), fds);
+			let marked = 0;
 			if (control > 0 && ret >= 0) {
 				/* Mixed set: the kernel's revents are in the guest array and
 				 * the control rows are still 0, so write POLLERR|POLLHUP
 				 * there and count them as ready.  (The kernel never counts a
 				 * control fd as ready, so this cannot double count.) */
 				const gdv = new DataView(guestBytes().buffer);
-				let marked = 0;
 				for (let i = 0; i < nfds; i += 1) {
 					const fd = gdv.getInt32(fds + i * 8, true);
 					if (fd < 0 || !self._isControlSocket(fd)) continue;
 					gdv.setInt16(fds + i * 8 + 6, POLLERR | POLLHUP, true);
 					marked += 1;
 				}
-				return BigInt(ret + marked);
 			}
-			return BigInt(ret);
+			const total = ret + marked;
+			/* A socket wait set that answered "timeout" has to spend that
+			 * time too, for the same reason the control-socket branch above
+			 * does: a 0 return *is* the statement "your deadline expired", and
+			 * in this cooperative build the only clock the guest can read is
+			 * the kernel tick, which advances only when the guest asks the
+			 * kernel to wait.  The kernel's forwarded poll does wait for the
+			 * relay (SocketHost -> net-bridge -> net-worker, which sleeps up to
+			 * the timeout), but that real elapsed wait leaves CLOCK_MONOTONIC
+			 * untouched, so a caller whose only deadline is the clock loops
+			 * forever.
+			 *
+			 * That is exactly musl's resolver: res_msend.c waits in
+			 *     for (; t2-t0 < timeout; t2 = mtime())
+			 *         if (poll(pfd, nqueries+1, t1+retry_interval-t2) <= 0) continue;
+			 * with mtime() = CLOCK_MONOTONIC in ms.  Once the DNS transport
+			 * fails (a relay that answers SERVFAIL, or one that answers
+			 * nothing at all), every poll returned 0 while t2 stayed == t0, so
+			 * `ping qq.com` never reached its 5 s deadline: the guest spun
+			 * inside the resolver, the worker never returned to the JS event
+			 * loop, and the queued Ctrl-C byte was never read (the ^C path only
+			 * runs when the guest touches fd 0, which a socket-only wait set
+			 * never does).  Spending the requested timeout makes the deadline
+			 * reachable: the resolver gives up with EAI_AGAIN after two waits,
+			 * exactly as it does on a real host.
+			 *
+			 * Only socket wait sets are charged: a poll on tty/pipe/file
+			 * descriptors keeps the old behaviour, so an idle shell or a TUI
+			 * event loop does not race its own clock forward.  As in the
+			 * control branch, a 0 ms probe spends nothing and an infinite wait
+			 * (which this sandbox cannot honor on a descriptor that is silently
+			 * not ready) spends one bounded slice.  A *ready* socket wait is
+			 * charged only by the progress watchdog above -- when the caller
+			 * re-polls the same descriptors without ever touching them. */
+			const timeoutMs = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
+			let charge = false;
+			if (socketKey === '') {
+				socketWait.key = '';
+				socketWait.hits = 0;
+			} else if (total === 0) {
+				/* The kernel/host reported a timeout: the wait expired. */
+				socketWait.key = socketKey;
+				socketWait.hits = 0;
+				charge = timeoutMs !== 0;
+			} else {
+				const same = socketWait.key === socketKey;
+				const progressed = socketWait.seen !== socketWait.seq;
+				socketWait.hits = same && !progressed ? socketWait.hits + 1 : 0;
+				socketWait.key = socketKey;
+				socketWait.seen = socketWait.seq;
+				if (socketWait.hits >= SOCKET_POLL_SPIN_LIMIT) {
+					socketWait.hits = 0;
+					charge = true;
+				}
+			}
+			if (charge) {
+				if (timeoutMs > 0) pollSpendVirtualTime(timeoutMs);
+				else if (timeoutMs < 0) pollSpendVirtualTime(250);
+			}
+			return BigInt(total);
 		}
 
 		/* fcntl(2).  The c6os wasm-load kernel's legacy dispatcher (the one the
@@ -2116,6 +2555,13 @@ export class Runtime {
 		}
 
 		const dispatch = (rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5) => {
+			/* A child runs synchronously inside its parent's wait4(), so the
+			 * tty's normal drain never runs while it is inside wasm.  This is
+			 * the child's syscall boundary: a ^C the page queued in the SAB
+			 * ring is consumed here and becomes SIGINT for the child.  Only
+			 * the child path is probed (never the idle shell) and only the
+			 * ring is read, so this cannot turn into a spin. */
+			self._checkChildInterrupt();
 			const nrU = BigInt.asUintN(64, BigInt(rawNr));
 			if ((nrU >> 32n) !== 0n) return BigInt(kernelCall(rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5));
 			const nr = Number(nrU & 0xffffffffn);
@@ -2266,6 +2712,20 @@ export class Runtime {
 			__x64_host_fork: () => self._hostFork(),
 			__x64_host_wait4: (pid, status, options, rusage) => self._hostWait4(pid, status, options, rusage),
 			__x64_host_execve: (pathOff, argvPtr, argc, envpPtr, envc) => self._hostExecve(pathOff, argvPtr, argc, envpPtr, envc),
+			/* x64 runtime signal engine (docs/x64lang-signal-engine-design.md
+			 * §2): the runtime owns the guest frame, the kernel owns the
+			 * disposition/mask/pending state, and these four imports are the
+			 * only bridge between them.  i64 results, as the runtime declares
+			 * them.  An older guest does not import them (so they are simply
+			 * unused), and an older kernel makes them answer 0 -- "no signal",
+			 * never a fabricated one. */
+			__x64_host_signal_take: () => BigInt(self._signalTake(self.currentProc) | 0),
+			__x64_host_signal_info: (sig, kind) => self._signalInfo(
+				self.currentProc,
+				Number(BigInt.asIntN(64, BigInt(sig))),
+				Number(BigInt.asIntN(64, BigInt(kind)))),
+			__x64_host_signal_pending: () => self._signalPending(self.currentProc),
+			__x64_host_signal_blocked: () => self._signalBlocked(self.currentProc),
 		};
 		const imports = WebAssembly.Module.imports(this.guestModule);
 		const guestImport = {};
@@ -2282,6 +2742,12 @@ export class Runtime {
 		guestImport.env = guestEnv;
 		this.guestEnv = guestEnv;
 		this.guestImports = guestImport;
+		/* Does this guest image link the runtime signal engine?  The four
+		 * host services are always supplied; only a rebuilt guest imports
+		 * them, and only then can a queued signal be taken. */
+		this.guestSignalImports = imports.some((imp) =>
+			imp.module === 'env' && imp.name === '__x64_host_signal_take');
+		this._wireTtyInterrupts();
 		/* The same dispatch closure is reused by the agent module; runModule()
 		 * temporarily points the closure at the agent's linear memory. */
 		this._guestMemRef = guestMemoryRef;
@@ -2334,6 +2800,12 @@ export class Runtime {
 			forkRequests: [],
 			forkReturn: spec.forkReturn || 0,
 			asyncBuf: 0,
+			/* Signal-engine identity.  pid 1 is the session/shell: it owns the
+			 * terminal.  A direct child of the shell becomes its own process
+			 * group (the documented minimum job model -- this kernel has no
+			 * tcsetpgrp), while a deeper fork inherits its parent's pgrp. */
+			pgrp: spec.pgrp !== undefined ? (spec.pgrp | 0) : (pid === 1 ? 1 : pid),
+			forePgrp: spec.forePgrp !== undefined ? (spec.forePgrp | 0) : 0,
 			startNs: Date.now(),
 			endNs: null,
 			bytesAtStart: memory.buffer.byteLength,
@@ -2361,6 +2833,10 @@ export class Runtime {
 			if (actual >= 0) proc.kernelSlot = actual;
 		}
 		this.processes.set(pid, proc);
+		/* Publish pid/pgrp/foreground pgrp to the kernel's signal rows.  The
+		 * export is optional: an older kernel keeps its single-process
+		 * fallback (self pid, pgrp == pid) and this call is a no-op. */
+		this._registerProcessIds(proc);
 		return proc;
 	}
 
@@ -2383,6 +2859,9 @@ export class Runtime {
 			} catch (err) {
 				this.log(`[x4d] process select failed: ${err && err.message}`);
 			}
+			/* Keep the signal row's pid/pgrp/foreground in step with the row
+			 * the fd state was just selected on (no-op without the export). */
+			this._registerProcessIds(proc);
 		}
 	}
 
@@ -2546,6 +3025,12 @@ export class Runtime {
 			return BigInt(-E.EAGAIN);
 		}
 		child.reaped = true;
+		/* The shell takes the terminal back once its foreground job is gone:
+		 * a later ^C must not target the dead group. */
+		if (this.forePgrp && child.pgrp === this.forePgrp) {
+			parent.forePgrp = 0;
+			this._setForeground(0);
+		}
 		const status = (child.exitCode === null ? 0 : (child.exitCode & 0xff)) << 8;
 		if (statusOffRaw) {
 			const off = Number(BigInt.asIntN(32, BigInt(statusOffRaw)));
@@ -2568,6 +3053,9 @@ export class Runtime {
 			envp: req.envp,
 			startMode: 'normal',
 			execPath: req.path,
+			/* execve keeps pid and process group; only the image changes. */
+			pgrp: proc.pgrp,
+			forePgrp: proc.forePgrp,
 		});
 		next.children = proc.children;
 		proc.state = 'replaced';
@@ -2587,6 +3075,25 @@ export class Runtime {
 	_releaseProcessKernelFds(proc) {
 		if (!proc || proc.kernelFdsReleased) return;
 		proc.kernelFdsReleased = true;
+		/* Unregister the pid from the kernel's signal pid->slot table before
+		 * the fd row is recycled; otherwise a dead pid would keep matching a
+		 * reused slot (the kernel documents set_ids(slot,0,0,0) for this). */
+		const setIdFn = this._sigExport('wasm_proc_set_ids');
+		if (setIdFn) {
+			try {
+				Number(setIdFn(proc.kernelSlot, 0, 0, 0));
+			} catch (err) {
+				this.log(`[signal] unregister slot=${proc.kernelSlot} failed: ${err && err.message}`);
+			}
+		}
+		if (this.forePgrp && proc.pgrp === this.forePgrp) {
+			/* The foreground job is gone: the terminal has no owner until the
+			 * shell forks the next command, and the parent row must not keep
+			 * a dead pgrp as its foreground group. */
+			this.forePgrp = 0;
+			const parent = this.processes.get(proc.ppid);
+			if (parent && parent.forePgrp === proc.pgrp) parent.forePgrp = 0;
+		}
 		if (!this.kernel || !this.kernel.exports ||
 			typeof this.kernel.exports.wasm_proc_free !== 'function') {
 			return;
@@ -2665,6 +3172,12 @@ export class Runtime {
 				proc.exports.asyncify_stop_unwind();
 				const childPid = this.nextPid++;
 				const childSlot = this.nextKernelSlot++;
+				/* Minimum job model (this kernel has no tcsetpgrp): a direct
+				 * child of the shell becomes its own process group and that
+				 * group becomes the terminal foreground; deeper forks inherit
+				 * the parent's pgrp (Linux fork semantics). */
+				const shellChild = proc.pid === 1;
+				const childPgrp = shellChild ? childPid : (proc.pgrp || proc.pid);
 				const child = this._createGuestProcess({
 					pid: childPid,
 					ppid: proc.pid,
@@ -2675,6 +3188,8 @@ export class Runtime {
 					snapshot: snap,
 					startMode: 'rewind',
 					forkReturn: 0,
+					pgrp: childPgrp,
+					forePgrp: 0,
 				});
 				/* fork(2) inherits the parent's cwd.  The VFS keys cwd by pid
 				 * (one shell per process), so the child must be given its own
@@ -2691,6 +3206,11 @@ export class Runtime {
 				}
 				proc.forkReturn = childPid;
 				proc.children.push(child);
+				if (shellChild) {
+					proc.forePgrp = childPgrp;
+					this._setForeground(childPgrp);
+					this._registerProcessIds(proc);
+				}
 				proc.state = 'runnable';
 				this.forkCount++;
 				this.log(`[x4d] fork parent=${proc.pid} child=${childPid} snapshot=${snap.bytes.length}B`);
@@ -3203,8 +3723,22 @@ export class Runtime {
 			mmuApi: mmu ? mmu.api.slice() : [],
 			mmuStats: mmu ? mmu.stats : null,
 			mmuRequired: this.requireSoftMmu,
+			/* Additive signal-engine surface: which kernel exports exist, what
+			 * the adapter raised, and the terminal foreground group.  'sent'
+			 * only counts a signal the kernel accepted. */
+			signal: {
+				...this.signalCapability(),
+				raised: this.signalStats.raised,
+				groupSends: this.signalStats.groupSends,
+				slotSends: this.signalStats.slotSends,
+				takes: this.signalStats.takes,
+				dropped: this.signalStats.dropped,
+				ttySignalRaises: (this.tty && Number.isInteger(this.tty.signalRaises))
+					? this.tty.signalRaises : null,
+			},
 			processes: [...this.processes.values()].map((p) => ({
 				pid: p.pid, ppid: p.ppid, kernelSlot: p.kernelSlot,
+				pgrp: p.pgrp, forePgrp: p.forePgrp,
 				state: p.state, exitCode: p.exitCode, trap: p.trap,
 				argv: p.argv, memoryBytes: p.memory.buffer.byteLength,
 				mmu: p.mmu && p.mmu.present ? 'soft' : 'none',

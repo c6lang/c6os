@@ -22,6 +22,16 @@
  *   8. kill(62)/tkill(200)/tgkill(234) keep honest pending-bit state: a blocked
  *      signal is recorded, SIG_IGN is dropped, SIG_DFL cannot be delivered but
  *      is recorded as pending, and non-self targets are -ESRCH.
+ *   9. the per-slot engine (wasm_proc_sig_* / wasm_proc_set_ids exports):
+ *      self kill, cross-slot kill/tkill/tgkill, kill(-pgrp)/kill(0)/kill(-1)
+ *      and wasm_proc_sig_group_send, take returns the lowest and clears it,
+ *      blocked-then-unblocked delivery, SIG_IGN drop at send time, SIGKILL
+ *      delivery (and the fact it cannot be blocked), per-slot isolation of
+ *      masks/pending/dispositions, foreground-pgrp routing, and the documented
+ *      default-action table.
+ *  10. a non-signal syscall fingerprint (pid/tid/write/read/uname/getcwd/
+ *      clock_gettime/prlimit64/sched_getaffinity/madvise/prctl) is byte
+ *      identical before and after the engine work.
  *
  * Usage:
  *   node tools/wasm-linux-abi/check-signals.mjs [c6os.wasm]
@@ -59,12 +69,16 @@ const E = Object.freeze({
 	ENOSYS: 38,
 });
 
+const SIGINT = 2;
 const SIGKILL = 9;
 const SIGUSR1 = 10;
 const SIGUSR2 = 12;
 const SIGPIPE = 13;
 const SIGTERM = 15;
+const SIGCHLD = 17;
+const SIGCONT = 18;
 const SIGSTOP = 19;
+const SIGWINCH = 28;
 
 const SIG_DFL = 0n;
 const SIG_IGN = 1n;
@@ -303,6 +317,17 @@ async function main() {
 		'linux_syscall',
 		'linux_exit_code',
 		'linux_sig_pending',
+		'wasm_proc_select',
+		'wasm_proc_set_ids',
+		'wasm_proc_set_fore',
+		'wasm_proc_sig_mask',
+		'wasm_proc_sig_send',
+		'wasm_proc_sig_group_send',
+		'wasm_proc_sig_take',
+		'wasm_proc_sig_action',
+		'wasm_proc_sig_blocked',
+		'wasm_proc_sig_pending',
+		'wasm_proc_sig_default',
 	]) {
 		if (!exportsList.includes(wanted)) {
 			fail(`c6os.wasm does not export '${wanted}'`);
@@ -557,7 +582,235 @@ async function main() {
 	expectInt('tkill(non-self tid)', call(200, pid + 1, SIGUSR2), -E.ESRCH);
 	expectInt('tkill(tid=0)', call(200, 0, SIGUSR2), -E.EINVAL);
 
-	/* ---- 9. no kernel trap anywhere ------------------------------------ */
+	/* ==== 10. per-slot signal engine (kill/pid/pgrp/take/defaults) ====== */
+
+	/* Non-signal syscall fingerprint, taken BEFORE any slot is registered and
+	 * compared again after everything is unregistered: the signal engine must
+	 * not perturb ordinary calls. */
+	const FP_UTS = SCRATCH + 0x200; /* 390-byte struct utsname */
+	const FP_CWD = SCRATCH + 0x300; /* 64-byte cwd buffer */
+	const FP_TS = SCRATCH + 0x380; /* 16-byte timespec */
+	const FP_RLIM = SCRATCH + 0x3a0; /* 16-byte rlimit */
+	const FP_CPU = SCRATCH + 0x3c0; /* 8-byte cpumask */
+	const FP_SMALL = SCRATCH + 0x3d0; /* 16-byte scratch for -EBADF probes */
+	const SLOT_ACT = SCRATCH + 0x400; /* 32-byte sigaction readback buffer */
+	const FP_BYTES = FP_CPU + 8 - FP_UTS;
+
+	function nonSignalFingerprint() {
+		/* Poison the write targets so a missing write is visible in the hex. */
+		kernelMem().fill(0x5a, FP_UTS, FP_CPU + 8);
+		const results = [
+			call(39), /* getpid */
+			call(186), /* gettid */
+			call(110), /* getppid */
+			call(1, 99, FP_SMALL, 1), /* write(bad fd) -> -EBADF */
+			call(0, 99, FP_SMALL, 1), /* read(bad fd) -> -EBADF */
+			call(63, FP_UTS), /* uname */
+			call(79, FP_CWD, 64), /* getcwd */
+			call(228, 0, FP_TS), /* clock_gettime */
+			call(302, 0, 0, 0, FP_RLIM), /* prlimit64(old) */
+			call(204, 0, 8, FP_CPU), /* sched_getaffinity */
+			call(28, 0, 0, 0), /* madvise(len=0) */
+			call(157, 3, 0), /* prctl(PR_GET_DUMPABLE) */
+		];
+		const written = Buffer.from(kernelMem().subarray(FP_UTS, FP_UTS + FP_BYTES));
+		return `${JSON.stringify(results)}:${written.toString('hex')}`;
+	}
+
+	const fpBefore = nonSignalFingerprint();
+
+	/* i64 exports take/return BigInt; i32 (slot/sig/pid) exports take Numbers. */
+	const eng = (name, ...args) => {
+		if (typeof state.kernel.exports[name] !== 'function') {
+			fail(`missing kernel export '${name}'`);
+		}
+		return Number(BigInt.asIntN(64, state.kernel.exports[name](...args)));
+	};
+	const engU = (name, ...args) => BigInt.asUintN(64, state.kernel.exports[name](...args));
+	const bitOf = (sig) => 1n << BigInt(sig - 1);
+	const selectSlot = (slot) => state.kernel.exports.wasm_proc_select(slot);
+	const setIds = (slot, slotPid, slotPgrp, slotFore) =>
+		eng('wasm_proc_set_ids', slot, slotPid, slotPgrp, slotFore);
+	const slotPending = (slot) => engU('wasm_proc_sig_pending', slot);
+	const slotBlocked = (slot) => engU('wasm_proc_sig_blocked', slot);
+	const slotTake = (slot) => eng('wasm_proc_sig_take', slot);
+
+	/* Sections 1-8 intentionally left real pending bits on slot 0 (blocked
+	 * SIGUSR1, SIGTERM, ...). Drain them first so every engine expectation
+	 * below is about this section only. */
+	const drainSlot = (slot) => {
+		let n = 0;
+		while (slotTake(slot) !== 0) {
+			n += 1;
+			if (n > 64) fail(`slot ${slot} pending never drained`);
+		}
+		return n;
+	};
+	const drained = [0, 1, 2, 3].map(drainSlot);
+	expectInt('slot 0 had earlier pending bits to drain', drained[0] >= 1 ? 1 : 0, 1);
+	expectInt('slot 1 starts clean', drained[1], 0);
+	expectInt('slot 2 starts clean', drained[2], 0);
+	expectInt('slot 3 starts clean', drained[3], 0);
+
+	/* Four guest processes: 100/100 (the shell), 101/200, 102/200, 103/300. */
+	expectInt('wasm_proc_set_ids(0, pid 100, pgrp 100)', setIds(0, 100, 100, 0), 0);
+	expectInt('wasm_proc_set_ids(1, pid 101, pgrp 200)', setIds(1, 101, 200, 0), 0);
+	expectInt('wasm_proc_set_ids(2, pid 102, pgrp 200)', setIds(2, 102, 200, 0), 0);
+	expectInt('wasm_proc_set_ids(3, pid 103, pgrp 300)', setIds(3, 103, 300, 0), 0);
+	expectInt('duplicate pid across slots rejected', setIds(3, 102, 300, 0), -E.EINVAL);
+	expectInt('negative pid rejected', setIds(3, -5, 300, 0), -E.EINVAL);
+	expectInt('slot >= WASM_PROC_MAX rejected', setIds(32, 200, 200, 0), -E.EINVAL);
+
+	/* ---- 10a. self kill by pid, cross-slot kill/tkill/tgkill ---------- */
+	selectSlot(0);
+	expectInt('kill(self pid 100, SIGTERM)', call(62, 100, SIGTERM), 0);
+	expectBig('slot 0 pending has SIGTERM', slotPending(0), bitOf(SIGTERM));
+	expectBig('slot 1 untouched by self kill', slotPending(1), 0n);
+
+	expectInt('kill(101, SIGUSR1) from slot 0', call(62, 101, SIGUSR1), 0);
+	expectBig('slot 1 got SIGUSR1', slotPending(1), bitOf(SIGUSR1));
+	expectBig('slot 0 unchanged (still only SIGTERM)', slotPending(0), bitOf(SIGTERM));
+	expectInt('kill(9999, SIGUSR1)', call(62, 9999, SIGUSR1), -E.ESRCH);
+	expectInt('kill(self pid, sig=0) probe', call(62, 100, 0), 0);
+	expectInt('tkill(101, SIGUSR2)', call(200, 101, SIGUSR2), 0);
+	expectBig('slot 1 pending is USR1|USR2', slotPending(1), bitOf(SIGUSR1) | bitOf(SIGUSR2));
+	expectInt('tgkill(101, 101, SIGINT)', call(234, 101, 101, SIGINT), 0);
+	expectInt('tgkill(101, 100, SIGINT) -> ESRCH', call(234, 101, 100, SIGINT), -E.ESRCH);
+
+	/* ---- 10b. take returns the lowest and clears it ------------------- */
+	expectInt('take slot 1 -> SIGINT (lowest)', slotTake(1), SIGINT);
+	expectBig('slot 1 pending after INT take', slotPending(1), bitOf(SIGUSR1) | bitOf(SIGUSR2));
+	expectInt('take slot 1 -> SIGUSR1', slotTake(1), SIGUSR1);
+	expectInt('take slot 1 -> SIGUSR2', slotTake(1), SIGUSR2);
+	expectInt('take slot 1 -> none left', slotTake(1), 0);
+	expectBig('slot 1 pending is empty', slotPending(1), 0n);
+
+	/* ---- 10c. SIGKILL/SIGSTOP are unblockable and always delivered ---- */
+	selectSlot(1);
+	writeU64(SET_PTR, bitOf(SIGKILL) | bitOf(SIGSTOP));
+	expectInt('slot 1 SETMASK {SIGKILL,SIGSTOP}', call(14, SIG_SETMASK, SET_PTR, 0, 8), 0);
+	expectBig('SIGKILL/SIGSTOP never enter the blocked mask', slotBlocked(1), 0n);
+	expectInt('wasm_proc_sig_send(1, SIGKILL)', eng('wasm_proc_sig_send', 1, SIGKILL), 0);
+	expectBig('SIGKILL pending despite mask attempts', slotPending(1), bitOf(SIGKILL));
+	expectInt('take slot 1 -> SIGKILL', slotTake(1), SIGKILL);
+	expectInt('wasm_proc_sig_send(1, SIGSTOP)', eng('wasm_proc_sig_send', 1, SIGSTOP), 0);
+	expectInt('take slot 1 -> SIGSTOP', slotTake(1), SIGSTOP);
+
+	/* ---- 10d. SIG_IGN is dropped at the send point -------------------- */
+	writeAction(ACT_NEW, SIG_IGN, 0n, 0n, 0n);
+	expectInt('slot 1 rt_sigaction(SIGUSR1, SIG_IGN)', call(13, SIGUSR1, ACT_NEW, 0, 8), 0);
+	expectInt('wasm_proc_sig_send(1, SIGUSR1) with SIG_IGN', eng('wasm_proc_sig_send', 1, SIGUSR1), 0);
+	expectBig('SIG_IGN dropped, no pending bit', slotPending(1), 0n);
+	expectInt('take slot 1 -> none after SIG_IGN', slotTake(1), 0);
+
+	/* ---- 10e. blocked -> pending -> unblock -> delivered -------------- */
+	writeU64(SET_PTR, bitOf(SIGUSR1));
+	expectInt('slot 1 block SIGUSR1', call(14, SIG_BLOCK, SET_PTR, OLD_PTR, 8), 0);
+	expectBig('slot 1 blocked mask holds SIGUSR1', slotBlocked(1), bitOf(SIGUSR1));
+	expectInt('wasm_proc_sig_send(1, SIGUSR1) while blocked', eng('wasm_proc_sig_send', 1, SIGUSR1), 0);
+	expectBig('blocked signal is not deliverable yet', slotPending(1), 0n);
+	expectBig(
+		'raw pending still holds the blocked signal',
+		engU('linux_sig_pending'),
+		bitOf(SIGUSR1)
+	);
+	expectInt('take slot 1 while blocked -> none', slotTake(1), 0);
+	expectInt('slot 1 unblock SIGUSR1', call(14, SIG_UNBLOCK, SET_PTR, OLD_PTR, 8), 0);
+	expectBig('unblock makes the signal deliverable', slotPending(1), bitOf(SIGUSR1));
+	expectInt('take slot 1 after unblock -> SIGUSR1', slotTake(1), SIGUSR1);
+	expectBig('slot 1 pending empty again', slotPending(1), 0n);
+
+	/* ---- 10f. group send / kill(-pgrp) / kill(0) / kill(-1) ----------- */
+	expectInt('wasm_proc_sig_send(1, 0) probe', eng('wasm_proc_sig_send', 1, 0), 0);
+	expectInt('group_send(pgrp 200, SIGUSR2) -> 2 procs', eng('wasm_proc_sig_group_send', 200, SIGUSR2), 2);
+	expectBig('slot 1 (pgrp 200) got SIGUSR2', slotPending(1), bitOf(SIGUSR2));
+	expectBig('slot 2 (pgrp 200) got SIGUSR2', slotPending(2), bitOf(SIGUSR2));
+	expectBig('slot 3 (pgrp 300) untouched', slotPending(3), 0n);
+	expectInt('group_send(999, SIGUSR2)', eng('wasm_proc_sig_group_send', 999, SIGUSR2), -E.ESRCH);
+	expectInt('group_send(-1, SIGUSR2)', eng('wasm_proc_sig_group_send', -1, SIGUSR2), -E.EINVAL);
+	expectInt('group_send(200, sig 65)', eng('wasm_proc_sig_group_send', 200, 65), -E.EINVAL);
+
+	selectSlot(0);
+	expectInt('kill(-200, SIGTERM) from slot 0', call(62, -200, SIGTERM), 0);
+	expectBig('slot 1 got group SIGTERM', slotPending(1) & bitOf(SIGTERM), bitOf(SIGTERM));
+	expectBig('slot 2 got group SIGTERM', slotPending(2) & bitOf(SIGTERM), bitOf(SIGTERM));
+	expectBig('slot 3 untouched by kill(-200)', slotPending(3), 0n);
+	expectInt('kill(-999, SIGTERM)', call(62, -999, SIGTERM), -E.ESRCH);
+	expectInt('kill(0, SIGINT) from slot 0 (own pgrp)', call(62, 0, SIGINT), 0);
+	expectBig('slot 0 got SIGINT', slotPending(0) & bitOf(SIGINT), bitOf(SIGINT));
+	expectBig('slot 1 untouched by kill(0)', slotPending(1) & bitOf(SIGINT), 0n);
+	expectInt('kill(-1, SIGCONT)', call(62, -1, SIGCONT), 0);
+	expectBig('slot 1 got SIGCONT', slotPending(1) & bitOf(SIGCONT), bitOf(SIGCONT));
+	expectBig('slot 2 got SIGCONT', slotPending(2) & bitOf(SIGCONT), bitOf(SIGCONT));
+	expectBig('slot 3 got SIGCONT', slotPending(3) & bitOf(SIGCONT), bitOf(SIGCONT));
+	expectBig('caller excluded from kill(-1)', slotPending(0) & bitOf(SIGCONT), 0n);
+
+	/* Foreground pgrp: group_send(0, ...) targets it (the tty ^C path). */
+	expectInt('wasm_proc_set_fore(0, pgrp 200)', eng('wasm_proc_set_fore', 0, 200), 0);
+	expectInt('group_send(0, SIGWINCH) -> foreground pgrp', eng('wasm_proc_sig_group_send', 0, SIGWINCH), 2);
+	expectBig('slot 1 got WINCH', slotPending(1) & bitOf(SIGWINCH), bitOf(SIGWINCH));
+	expectInt('wasm_proc_set_fore(0, 0) clears it', eng('wasm_proc_set_fore', 0, 0), 0);
+	expectInt('group_send(0, ...) with no foreground pgrp', eng('wasm_proc_sig_group_send', 0, SIGWINCH), -E.ESRCH);
+
+	/* ---- 10g. per-slot dispositions are isolated ---------------------- */
+	selectSlot(0);
+	writeAction(ACT_NEW, 0x401000n, SA_RESTART, 0x402000n, bitOf(SIGINT));
+	expectInt('slot 0 rt_sigaction(SIGUSR1, handler)', call(13, SIGUSR1, ACT_NEW, 0, 8), 0);
+	expectInt('wasm_proc_sig_action(0, SIGUSR1)', eng('wasm_proc_sig_action', 0, SIGUSR1, SLOT_ACT), 0);
+	expectAction('slot 0 disposition via export', readAction(SLOT_ACT), {
+		handler: 0x401000n,
+		flags: SA_RESTART,
+		restorer: 0x402000n,
+		mask: bitOf(SIGINT),
+	});
+	expectInt('wasm_proc_sig_action(1, SIGUSR1)', eng('wasm_proc_sig_action', 1, SIGUSR1, SLOT_ACT), 0);
+	expectAction('slot 1 disposition stays SIG_IGN', readAction(SLOT_ACT), {
+		handler: SIG_IGN,
+		flags: 0n,
+		restorer: 0n,
+		mask: 0n,
+	});
+	expectInt('wasm_proc_sig_action(sig=0)', eng('wasm_proc_sig_action', 0, 0, SLOT_ACT), -E.EINVAL);
+	expectInt('wasm_proc_sig_action(sig=65)', eng('wasm_proc_sig_action', 0, 65, SLOT_ACT), -E.EINVAL);
+	expectInt(
+		'wasm_proc_sig_action(out of range)',
+		eng('wasm_proc_sig_action', 0, SIGUSR1, 0xfffffff0),
+		-E.EFAULT
+	);
+	expectInt('wasm_proc_sig_send(slot=32)', eng('wasm_proc_sig_send', 32, SIGUSR1), -E.EINVAL);
+	expectInt('wasm_proc_sig_send(sig=65)', eng('wasm_proc_sig_send', 0, 65), -E.EINVAL);
+	expectInt('wasm_proc_sig_take(slot=99)', eng('wasm_proc_sig_take', 99), -E.EINVAL);
+	expectInt('wasm_proc_sig_blocked(slot=32)', eng('wasm_proc_sig_blocked', 32), -E.EINVAL);
+	expectInt('wasm_proc_sig_pending(slot=32)', eng('wasm_proc_sig_pending', 32), -E.EINVAL);
+
+	/* ---- 10h. documented default actions ------------------------------ */
+	for (const [sig, want] of [
+		[1, 1], [SIGINT, 1], [3, 1], [4, 1], [6, 1], [8, 1], [SIGKILL, 1],
+		[SIGUSR1, 1], [11, 1], [SIGUSR2, 1], [14, 1], [SIGTERM, 1],
+		[SIGCHLD, 0], [SIGCONT, 0], [23, 0], [SIGWINCH, 0],
+		[SIGSTOP, 2], [20, 2], [21, 2], [22, 2],
+	]) {
+		expectInt(`wasm_proc_sig_default(${sig})`, eng('wasm_proc_sig_default', sig), want);
+	}
+	expectInt('wasm_proc_sig_default(0)', eng('wasm_proc_sig_default', 0), -E.EINVAL);
+	expectInt('wasm_proc_sig_default(65)', eng('wasm_proc_sig_default', 65), -E.EINVAL);
+
+	/* ---- 10i. unregister: back to the legacy single-process mapping --- */
+	expectInt('unregister slot 0', setIds(0, 0, 0, 0), 0);
+	expectInt('unregister slot 1', setIds(1, 0, 0, 0), 0);
+	expectInt('unregister slot 2', setIds(2, 0, 0, 0), 0);
+	expectInt('unregister slot 3', setIds(3, 0, 0, 0), 0);
+	selectSlot(0);
+	expectInt('pid 100 is gone after unregister', call(62, 100, SIGUSR1), -E.ESRCH);
+	expectInt('kill(self pid 1, SIGTERM) works again', call(62, 1, SIGTERM), 0);
+
+	const fpAfter = nonSignalFingerprint();
+	if (fpAfter !== fpBefore) {
+		fail(`non-signal syscalls changed:\n  before=${fpBefore}\n  after =${fpAfter}`);
+	}
+	ok('non-signal syscall fingerprint byte-identical', '12 calls + 464 bytes');
+
+	/* ---- 11. no kernel trap anywhere ---------------------------------- */
 	if (state.traps.length !== 0) {
 		fail('kernel trapped: ' + state.traps.join('; '));
 	}

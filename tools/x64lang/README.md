@@ -289,3 +289,96 @@ node tools/x64-docker-guest.test.mjs     # 端到端断言（adapter 里真跑 e
 
 用法、静态限制（官方 busybox/alpine 二进制要么动态要么 stripped）、实测计时与页面上传
 的配合见 `docs/x64lang-docker-guest.md`。
+
+## 信号引擎补丁（`signal-engine.patch`）
+
+设计见 `docs/x64lang-signal-engine-design.md`。运行时侧（本补丁）负责“真正投递”：
+`__x64_syscall()` 是唯一的投递点，每个系统调用边界向宿主问一个“pending 且未被
+block”的信号，然后
+
+- `SIG_IGN` / 默认忽略集（`CHLD/CONT/URG/WINCH`）→ 吞掉后继续；
+- `SIG_DFL` → 以 `128 + sig` 结束（`SIGKILL`、`SIGSTOP` 无条件走这条；本模型没有
+  stop，`SIGSTOP` 文档化为按终止处理）；
+- handler → 在 guest 栈上按 x86-64 内核布局生成 `rt_sigframe`（`pretcode`、
+  `ucontext`（含完整 `sigcontext`）、`siginfo`、`sigset_t`），经 `@__x64_call` 以
+  `%rdi=sig %rsi=&siginfo %rdx=&ucontext` 进入 handler，并施加 action 的 mask（除
+  `SA_NODEFER` 外再加被投递信号本身）。handler 的 `ret` 弹出的是 `SA_RESTORER`
+  给的 restorer 地址，没有 `SA_RESTORER` 时是运行时的 trampoline 标记
+  `0x0600f000`：两者都不执行，由运行时在其返回后完成 rt_sigreturn 的工作（恢复
+  `gpr/%rip/%rsp/%rflags` 与 blocked mask），被中断的代码从系统调用之后继续。
+
+`rt_sigreturn(15)` 也是真实 case：从 `%rsp - 8`（内核给 restorer 的约定）恢复
+同一份上下文；只接受运行时自己压入、且尚未消费的帧，其它一律 `-EINVAL`（不假装）。
+
+中断语义：`read/write/poll/ppoll/nanosleep/clock_nanosleep/wait4/connect/accept/
+recvfrom/recvmsg/pause/rt_sigsuspend/futex` 在入口和出口都是投递点；投递过 handler
+且 action 没有 `SA_RESTART` 时返回 `-EINTR`，有 `SA_RESTART` 则重试该系统调用
+（上限 8 次）。`poll/ppoll`（`0` = 超时）和 `nanosleep`（`0` = 睡满）只在“正常完成”
+时改写为 `-EINTR`；`read/write` 保留宿主真正返回的结果，宿主要打断阻塞读时自己
+返回 `-EINTR`（页面 adapter 的 wake 路径，见设计文档 §3）。
+
+### 宿主导入契约
+
+`X64_LINUX_ABI` 构建新增四条 `env.__x64_host_signal_*`（全是 i64，JS 侧必须返回
+`BigInt`）：
+
+```c
+i64 __x64_host_signal_take(void);              /* 0 = 无，否则 1..64；取走即清除 */
+i64 __x64_host_signal_info(i64 sig, i64 kind); /* 0 handler,1 flags,2 restorer,3 mask */
+i64 __x64_host_signal_pending(void);           /* pending & !blocked，不清除 */
+i64 __x64_host_signal_blocked(void);           /* 当前 blocked mask */
+```
+
+adapter 应把它们接到内核的 `wasm_proc_sig_take/action/pending/blocked`（先选当前
+slot）。同时本补丁把 `rt_sigaction(13)`、`rt_sigprocmask(14)`、`kill(62)`、
+`tkill(200)`、`tgkill(234)`、`pause(34)`、`rt_sigsuspend(130)` 加进
+`linux.syscall` 白名单（指针参数照旧先 `x64_check_range` / `x64_out_ptr` 再转成线性
+内存偏移），让内核继续独占 disposition 与 mask 的所有权。`rt_sigreturn(15)` 由运行时
+自己回答；`sigaltstack(131)` 保持 `-ENOSYS`（没有真实消费者就不假装）。
+
+### 构建
+
+```sh
+# 1) 打补丁（参照树：/tmp/argv-env/x64lang）
+cd /tmp/argv-env && patch -p1 < .../tools/x64lang/patches/signal-engine.patch
+# 2) 重建 guest：唯一变化是这四条 import，页面 guest 的构建命令不变
+sh tools/x64lang/build-guest-fast.sh \
+    --ir busybox-argv.ll --out busybox-sh-uya.wasm \
+    --opt Oz --split auto --jobs 8 --asyncify \
+    --runtime-dir /tmp/argv-env/x64lang/wasm --wait
+# 3) 等价的一次性命令（与 build-shell.sh 相同，只是 runtime 换成打过补丁的）
+clang --target=wasm32 -Oz -Wno-override-module -nostdlib \
+    -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory \
+    -Wl,--allow-undefined -fno-builtin -DX64_LINUX_ABI=1 -DX64_ENABLE_FORK=1 -DX64_SOFT_MMU=1 \
+    busybox-argv.ll <runtime>/x64_runtime.c <runtime>/x64_mmu.c -o guest.wasm
+```
+
+没有信号时只多一次 i64 import 调用（`take()` 返回 0），其它路径逐指令不变；
+`-DX64_SIG_ENGINE` 未定义时（默认构建、原 native reference）文件行为与补丁前一致，
+只有 `X64_LINUX_ABI`（页面）和显式 `-DX64_SIG_ENGINE=1`（native 测试）启用。
+
+### 测试
+
+```sh
+# native reference（同一份 lifted guest，x86-64 宿主直接跑）
+X64LANG_RT=/tmp/argv-env/x64lang sh tools/x64lang/tests/signal-engine/run.sh
+# wasm32（生产 import 形状 + Node stub 宿主）
+X64LANG_RT=/tmp/argv-env/x64lang sh tools/x64lang/tests/signal-engine/run-wasm.sh
+```
+
+`run.sh` 里 `t_sig` 覆盖 ignore、`SA_RESTORER` handler、运行时 trampoline、block/
+unblock、显式 `rt_sigreturn`、`SIG_DFL` 终止（退出码 130）；`t_sig_restart` 覆盖
+`-EINTR`、`SA_RESTART` 重试、宿主自己返回 `-EINTR` 的情形。`run-wasm.sh` 用同一份
+guest 在 wasm32 上跑同样的断言，并核对 import 形状正好是
+`linux.syscall` + 四条 `env.__x64_host_signal_*`。
+
+### 已知偏差
+
+- 没有 stop：`SIGSTOP/SIGTSTP` 的 `SIG_DFL` 按终止处理（`128+sig`），job control 留给
+  tty 宿主。
+- `siginfo.si_pid/si_uid` 恒为 0、`si_code = SI_KERNEL`：导入契约没有发送者信息。
+- 帧里保存的 `%rip` 是“最近一个已知 guest 地址”（块首或返回地址）。lifted 模型里
+  系统调用之后是内联继续执行，不依赖这个值；恢复用它只是为了 ucontext 自洽。
+- handler 里自己发 `rt_sigreturn(15)`：上下文会恢复、帧标记为已消费，但 lifted 的
+  `ret` 之后仍会走帧检查。支持路径是“restorer/trampoline 作为返回地址”，此时运行时
+  在 handler 返回后做恢复（即 trampoline 语义）。
