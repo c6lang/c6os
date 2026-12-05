@@ -119,8 +119,8 @@ The x64lang-side patch is `tools/x64lang/x4d-process.patch` (baseline:
 - 当前产物（替换本文上方的旧 X4d 数字）：
   | 文件 | bytes | sha256 |
   |---|---:|---|
-  | `web/x64-alpine/build/busybox-sh-uya.wasm` | 10,586,959 | `9dcaf0927640a8cc58c29f7e6bf5cd6b0bad401bfdd5e5b67e4c8c33e87bbe53` |
-  | `web/x64-alpine/build/uya-agent-tui.wasm.gz` | 11,267,624 | `1f63000199096873dfea1bf0211a69b24b009b169f10df3824d121391c783f43` (gz-only; raw 115,719,512 B sha `6bae96fa…` exceeds GitHub 100 MiB) |
+  | `web/x64-alpine/build/busybox-sh-uya.wasm` | 11,060,056 | `3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb` |
+  | `web/x64-alpine/build/uya-agent-tui.wasm.gz` | 15,769,072 | `413d1823fc3de6738f7a95992808e0e5c6a8fdb826c8765a4438997125e38762` (gz-only; raw 172,940,902 B exceeds GitHub 100 MiB) |
 - 页面路径仍为“每进程一个 `WebAssembly.Instance` + fork 全内存快照”：软
   MMU 的页表/权限/COW 在进程内生效，但页帧不跨实例共享，因此不宣称页面
   fork 已使用跨进程 COW（x64lang 运行时的 COW 核心已在

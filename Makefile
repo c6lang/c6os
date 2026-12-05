@@ -4910,3 +4910,63 @@ check-wasm-browser-all: check-wasm-core check-wasm-load check-relay \
 	check-wasm-browser-offline check-wasm-browser-hi \
 	check-wasm-browser-tui check-wasm-pages
 	@echo "PASS: wasm browser all"
+
+# ---- Provenance / CI：出货产物哈希门禁 + 共享 Node 套件 ---------------------
+# `docs/PROVENANCE.md` 是唯一机器可读的出货产物记录：字节数、sha256、来源树
+# 与工具链、精确构建命令、输入哈希。README 与
+# `docs/x64lang-soft-mmu-page.md` 里的产物表由它生成，不能手改。
+# check-wasm-provenance 对每个产物重算 sha256（gzip-only 的 agent 先解压，
+# 校验展开后的大小/哈希），校验已发布表格与记录逐字节一致，并按记录启动
+# 客户机核对 `busybox --list`。内核与提交树不同代是具名 warning（重新钉住后
+# 由集成者删除该块），不是静默通过。漂移只有一条修复命令：
+# `make check-wasm-provenance-update`（按磁盘文件重写记录并重生成表格）。
+PROVENANCE_CHECK := tools/ci/check-wasm-provenance.mjs
+NODE_SUITES := tools/ci/run-node-suites.mjs
+
+.PHONY: check-wasm-provenance
+check-wasm-provenance:
+	$(WASM_NODE) $(PROVENANCE_CHECK)
+
+.PHONY: check-wasm-provenance-update
+check-wasm-provenance-update:
+	$(WASM_NODE) $(PROVENANCE_CHECK) --update
+
+# check-node-suites 是 CI 与本地共用的唯一套件清单
+# （tools/ci/run-node-suites.mjs）：确定性 Node 套件全部直接跑仓库里的产物
+# （`--dist web/x64-alpine`、`GUEST=web/x64-alpine/build/busybox-sh-uya.wasm`），
+# 不落 web/dist、不出网、不需要浏览器，并在末尾打印每个套件的真实耗时。
+# 已知红的两条（Chromium 的 check-shell-agent / check-full-page）在脚本
+# KNOWN_RED 里带 TODO 原因打印，既不算通过也不静默跳过。
+.PHONY: check-node-suites
+check-node-suites:
+	$(WASM_NODE) $(NODE_SUITES)
+
+# ---- CI 输入门禁：构建输入必须在干净 checkout 里存活 + 干净树重建 ----------
+# check-tracked-inputs 把构建规则真正读取的源文件列出来（Makefile 的 WASM_*
+# 源/IR/头列表、wasm 规则的显式前置、c6 -I 目录下的头、guest 构建脚本、两个
+# 页面 dist builder 的资产清单与整目录拷贝、x64lang 补丁序列），逐个用
+# `git ls-files` 与 `git check-ignore --no-index` 判定：
+#   - 命中 ignore 规则（无论是否已 tracked）：失败。`git add -A` 看不见它，
+#     下一次干净 checkout 就会静默丢文件 —— 这正是 wasm_mem.ll 的 bug：
+#     `.gitignore:7 *.ll` 吞掉手写 IR，注释里的 `!abi/wasm-linux/wasm_mem.ll`
+#     是唯一修复；
+#   - 未跟踪但没有 ignore 规则：只报 pending-add（脏树里的并行改动由集成者
+#     commit 带走；干净 checkout 里这种文件不存在，所以 CI 与本地同判）。
+# 需要把 pending-add 也当失败时加 STRICT=1。
+TRACKED_INPUTS_CHECK := tools/ci/check-tracked-inputs.mjs
+CLEAN_TREE_BUILD_CHECK := tools/ci/check-clean-tree-build.mjs
+
+.PHONY: check-tracked-inputs
+check-tracked-inputs:
+	$(WASM_NODE) $(TRACKED_INPUTS_CHECK) $(if $(STRICT),--strict,)
+
+# check-clean-tree-build 只把 tracked 文件放进 /tmp（--include-dirty 用工作树
+# 版本的 tracked 文件，干净 checkout 上等价于 git archive HEAD），在那里重建
+# 内核并与页面出货的 c6os.wasm 比 sha256。字节相同才证明“构建输入没丢”。
+# c6 不在仓库里，由调用方给：make check-clean-tree-build WASM_C6=/path/to/c6
+# （缺 c6 时脚本打印 SKIP 并以 0 退出，见 tools/ci/check-clean-tree-build.mjs）。
+# 默认 --keep 关闭；排查时 CLEAN_TREE_KEEP=1 保留临时树。
+.PHONY: check-clean-tree-build
+check-clean-tree-build:
+	$(WASM_NODE) $(CLEAN_TREE_BUILD_CHECK) --include-dirty --c6 "$(WASM_C6)" \
+		$(if $(CLEAN_TREE_KEEP),--keep,)

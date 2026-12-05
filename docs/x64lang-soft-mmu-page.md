@@ -14,34 +14,65 @@
    `console.log`）**默认关闭**；`__C6OS_PAGE.debug=true` 或 URL `?debug=1`
    时全部恢复。致命错误仍然显示在页面错误条与 console。
 
-## 资产与现有构建配方（侦察结论）
+## 资产与可重建性（2026-12-05 现状）
 
-当前提交的客户机（非 MMU）：
+出货产物的唯一权威记录是 `docs/PROVENANCE.md`（机器可读）。下表由它生成，
+`make check-wasm-provenance` 逐字节校验；不要手改，重建后跑
+`make check-wasm-provenance-update` 重新钉住：
 
-- `web/x64-alpine/build/busybox-sh-uya.wasm` 4,898,638 B sha `273b225b…`
-- `web/x64-alpine/build/uya-agent-tui.wasm` 44,805,228 B sha `e6af2920…`
-  （+ `.gz` 9,509,176 B）
+<!-- provenance:table:begin -->
+| artifact | bytes | sha256 |
+| --- | ---: | --- |
+| `web/x64-alpine/build/busybox-sh-uya.wasm` | 11,060,056 | `3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb` |
+| `web/x64-alpine/build/uya-agent-tui.wasm.gz` | 15,769,072 | `413d1823fc3de6738f7a95992808e0e5c6a8fdb826c8765a4438997125e38762` |
+| `build/uya-agent-tui.wasm` (inflated from the shipped `.gz`; not committed) | 172,940,902 | `5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067` |
+| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 540,161 | `f89e9a747562b760b20c3a49989e3d35bd48c3e23a094be2e40c6bc5ff14f998` |
+| `web/x64-alpine/image/manifest.json` | 71,879 | `c7722ca87b34680aaff29fb7db26a4e6e30d3289b445f5f1ef605e26eb46f62e` |
+| `web/x64-alpine/image/image.bin` | 8,297,278 | `64327505bcfc30c828e68a3f1015f269ff50645747dd6803887eb0fcd521e7b1` |
+<!-- provenance:table:end -->
 
-BusyBox 客户机的完整配方记录在 `/tmp/tools-parity-bb/REPORT.md`：
-BusyBox 1.38.0 x86_64-musl（zig cc）→ `fix-start-sym.py` → 
-`/tmp/x64lang-x4d-w2c/build/x64lang --lift-all` → clang wasm32 `-Oz` 链接
-（`-DX64_LINUX_ABI=1 -DX64_ENABLE_FORK=1`，运行时
-`/tmp/x64lang-x4d-w2c/wasm/x64_runtime.c`）→ `wasm-opt -O2 --asyncify`
-（只 asyncify `env.__x64_host_fork`）。软 MMU 只需在 lift 加 `--soft-mmu`、
-链接加 `-DX64_SOFT_MMU=1` 与 `wasm/x64_mmu.c`。
+**当前 x64lang 树不能重建这个客户机。** 本机 `~/x64lang` 在 `main`
+`0e7770b760855a3700b4a21e37e368e04a0411ee`：没有 `wasm/x64_mmu.c`，且
+`grep -c X64_SOFT_MMU wasm/x64_runtime.c` = **0**，lift/link 路径上也没有
+`--soft-mmu`。本文早先记录“当前树含 `--soft-mmu`、`wasm/x64_mmu.c`”
+（`/tmp/x64lang-x4d-w2c`）已不成立——那棵树同样没有 `wasm/x64_mmu.c`，
+`X64_SOFT_MMU` 出现 0 次。
 
-x64lang 侧源码树：
+出货产物来自按内容固定的快照，而不是某个 git checkout：
 
-- `/tmp/x64lang-x4d-w2c`：当前 47-applet 客户机所用树（含
-  `--soft-mmu`、`wasm/x64_mmu.c`，运行时含 `X64_SOFT_MMU && X64_ENABLE_FORK`
-  每 pid 槽位支持）。
-- `src/x64/lift/dispatch.c6` 在软 MMU 模式入口调用 `x64_mmu_bootstrap()`；
-  `wasm/x64_mmu.c` 的 `mmu_bootstrap()` 把 image/stack/heap/mmap 窗口映射成
-  页帧。宿主不需要额外初始化。
-- 历史证据：`/tmp/c6os-x4d/build/busybox-sh-mmu-all2.wasm`（3.19 MB，05:18）
-  在旧 c6os 内核上能跑 `echo hi`，随后在 `ls` 的间接控制流上报 reason 4；
-  之后客户机转为非 MMU 并在更晚的 lifter 修复后通过。该失败是**旧内核/旧
-  lift 组合**，不是软 MMU 的必然失败；本次用当前树重建并复测。
+- `/tmp/sig-verify/base/x64lang`：`wasm/x64_runtime.c` sha256
+  `dd4a2f31ffb41b5072ee0e71fe8a5272…`（198,216 B）、`wasm/x64_mmu.c`
+  sha256 `c99fa0ce2b9bef231453336cdca8cf9a…`（168,906 B）、
+  `src/x64/lift.c6` sha256 `1360b5e2…`、`build/x64lang` sha256 `710f6581…`。
+- 在快照上按顺序叠加仓库内补丁：`signal-engine.patch`（已在快照中）→
+  `tools/x64lang/patches/msg-sendmsg-recvmsg.patch`（`04d33f9c…`）→
+  `tools/x64lang/patches/sigframe-rsp-parity.patch`（`5f116d8a…`）。
+- 输入 IR：`/tmp/guest-tty/busybox-tty-layout.ll`，sha256 `2563d1f8…`，
+  107,570,659 B（BusyBox 1.38.0 x86_64-musl 经 `--lift-all --soft-mmu`）。
+- 工具链：clang / wasm-ld **19.1.4**（Deepin，`/usr/lib/llvm-19/bin`），
+  node **v24.13.1**。
+
+### 客户机重建配方（今天实测可复现出货字节）
+
+```sh
+patch -p1 < tools/x64lang/patches/msg-sendmsg-recvmsg.patch    # 04d33f9c…
+patch -p1 < tools/x64lang/patches/sigframe-rsp-parity.patch     # 5f116d8a…
+sh tools/x64lang/build-guest-fast.sh \
+  --ir /tmp/guest-tty/busybox-tty-layout.ll \
+  --out web/x64-alpine/build/busybox-sh-uya.wasm \
+  --opt Oz --split auto --jobs 8 \
+  --runtime-dir /tmp/sig-verify/base/x64lang/wasm \
+  --asyncify --cache-dir /tmp/sig/cache
+```
+
+`--split auto` 是配方的一部分：脚本用**未解析**的 `--split` 字符串做对象
+cache 的 salt，写成 `--split 0` 会换 salt、重新编译 102.6 MB IR，产物功能
+等价但字节不同。实测 301.8 s，`IR` / `x64_runtime` / `x64_mmu` 三个目标文件
+全部 cache HIT，产物逐字节等于出货的 11,060,056 B / `3ac7e279…`。
+
+历史证据（保留）：`/tmp/c6os-x4d/build/busybox-sh-mmu-all2.wasm`（3.19 MB）
+在旧 c6os 内核上能跑 `echo hi`，随后在 `ls` 的间接控制流上报 reason 4；那是
+**旧内核/旧 lift 组合**，不是软 MMU 的必然失败。
 
 ## 分解
 
@@ -125,7 +156,8 @@ TLB + page walk）基础上补齐并量化：
    这一点必须在文档里如实保留（不宣称页面 fork 已 COW）。
 
 验收（每项与合并后都要有）：
-- `tests/mmu_sw.sh` 全 PASS（当前 207 ok）且新增用例覆盖该项。
+- x64lang 树内的 `tests/mmu_sw.sh` 全 PASS（该套件在 x64lang 仓库里，**不在本
+  仓库**；当时基线 207 ok）且新增用例覆盖该项。
 - 基准：hot 8 pages / cold 1024 pages / wide 8 MiB / mprotect，p50/p95
   ns/access；与 W2c 基线对比，不达标要如实报告。
 - 默认（非 soft-mmu）构建的 lifted IR / wasm 与基线逐字节一致。
@@ -134,6 +166,11 @@ TLB + page walk）基础上补齐并量化：
   重跑页面全量验收（x4d/proc-tables/top-ifconfig/smoke/Chromium）。
 
 ## 进展记录
+
+> 本节按日期保留当时的构建/验收记录，其中的大小、sha256 与 applet 数是**当时
+> 产物**，不是当前发布值；当前出货产物的唯一权威值见顶部产物表与
+> `docs/PROVENANCE.md`（`make check-wasm-provenance` 校验）。文中 `tests/…`、
+> `/tmp/…` 路径指当时的 x64lang 工作树，不在本仓库。
 
 ### R1-A 初版（2026-12-04，已被最终产物取代）
 
@@ -243,7 +280,8 @@ TLB + page walk）基础上补齐并量化：
 - `node web/x64-alpine/tests/smoke-shell-agent-node.mjs`：PASS（真实 `ls /`、
   TUI 首屏、Ctrl-C 回 shell），客户机由软 MMU 构建。
 - `node web/x64-alpine/tests/smoke-pipe2-node.mjs`：PASS（`echo hi | cat`）。
-- `node web/x64-alpine/tests/check-full-applets-node.mjs`：PASS（47 applet）。
+- `node web/x64-alpine/tests/check-full-applets-node.mjs`：PASS（48 applet，
+  清单与 not-built-in 列表见 `docs/PROVENANCE.md`）。
 - Chromium `node web/x64-alpine/tests/check-shell-agent.mjs`：PASS（若本机
   headless Chromium 可用）。
 - 默认日志：smoke 输出的终端 transcript 不含 `[c6os]` 主机引导行，页面
