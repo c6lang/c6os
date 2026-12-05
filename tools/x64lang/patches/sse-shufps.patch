@@ -1,0 +1,1017 @@
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' callseed-check/docs/semantics.md x64lang-sse/docs/semantics.md
+--- callseed-check/docs/semantics.md	2026-12-03 23:10:49.967736405 +0800
++++ x64lang-sse/docs/semantics.md	2026-12-05 10:01:25.299209526 +0800
+@@ -860,6 +860,70 @@
+ 单元测试钉住两个前缀、寄存器/16 字节内存源、REX.R/REX.B、对齐 trap 与
+ `f2`/`f3` 拒绝。
+ 
++### 2.13.2 `shufps`（`0f c6 /r ib`）
++
++| 编码 | 指令 | 语义 |
++| --- | --- | --- |
++| `0f c6 /r ib` | `shufps $imm, %xmm, %xmm` 或 `shufps $imm, m128, %xmm` | 车道 0/1 取自目的、车道 2/3 取自源 |
++| `66 0f c6 /r ib` | `shufpd $imm, %xmm, %xmm` 或 `shufpd $imm, m128, %xmm` | 同上，64 位车道（§2.13.2 的 pd 兄弟编码） |
++
++`0f c6` 一个操作码、两种前缀：没有 `0x66` 是 SSE 的 32 位车道 `shufps`，
++有 `0x66` 是 SSE2 的 64 位车道 `shufpd`；解码成 `SS_SHUFPS`/`SS_SHUFPD`，
++下降各自实现。要点：
++
++- **车道定义**（Intel SDM）：`dst[31:0] = xmm1[imm[1:0]]`、
++  `dst[63:32] = xmm1[imm[3:2]]`、`dst[95:64] = xmm2[imm[5:4]]`、
++  `dst[127:96] = xmm2[imm[7:6]]`。`xmm1` 就是目的寄存器——所以低两个车道
++  取自目的、高两个车道取自源。立即数按**无符号位字段**取，`0xff` 与 `0x7f`
++  只在最高两位上不同，不做符号扩展；
++- **实现**：常量掩码的 `shufflevector <4 x i32>`（`shufpd` 用 `<2 x i64>`），
++  两个输入同型，第二个源的索引从 4 起（`4 + imm[5:4]`、`4 + imm[7:6]`）。
++  这是纯位置换：不涉及浮点语义，不置异常、不做舍入；
++- **目的兼第一源**，整 128 位被结果覆盖；不写 flags；
++- **内存形式是 m128 且要求 16 字节对齐**：**实测**（`tests/fixtures/shufps.c`
++  之外的探针，8 mod 16 的 `shufps (%rax),%xmm0`）触发 `#GP(0)`，与 `movdqa`
++  同类，而**不是** `movups`/`movdqu` 的免对齐规则；非对齐地址发射 reason 6
++  （`misaligned SSE memory operand`）的确定性 trap。`shufpd` 同样如此（此前
++  下降漏了这个检查，随本次一起修正）；
++- **前缀**：`f2 0f c6`、`f3 0f c6` 不是这两个指令的别名（SSE3 没有对应形
++  式），按前缀硬错误拒绝；
++- **REX**：REX.R 扩展目的（ModRM.reg）、REX.B 扩展源（r/m）；REX.W 对该编码
++  无意义（WIG），既不改宽度也不报错。
++
++**测试**：`src/x64/decode/sse_forms.c6` 与 `src/x64/lower/sse_forms.c6` 的
++单元测试钉住四个立即数（`0x00`/`0x1b`/`0x4e`/`0xff`）、寄存器/16 字节内存
++源、REX.R/REX.B/REX.W、对齐 trap 与 `f2`/`f3` 拒绝；`tests/fixtures/shufps.c`
++在 native、提升后的 native 与 wasm32 三方之间逐字节比较 29 条记录（四种立
++即数 × 两种操作数形式 × 两组数据，加两条 gcc 为 `_mm_shuffle_ps` 生成的
++`0f c6`），`src` 记录证明编码源寄存器不被写。
++
++### 2.13.3 `sqrtss` / `sqrtsd`（`f3 0f 51`、`f2 0f 51`）
++
++| 编码 | 指令 | 语义 |
++| --- | --- | --- |
++| `f3 0f 51 /r` | `sqrtss %xmm, %xmm` 或 `sqrtss m32, %xmm` | `dst[31:0] = sqrt(src[31:0])`，其余位保留 |
++| `f2 0f 51 /r` | `sqrtsd %xmm, %xmm` 或 `sqrtsd m64, %xmm` | 同上，64 位 |
++
++- **只写低车道**：低 32（ss）/64（sd）位是结果，其余位保持目的原值——所以
++  目的也是第一源，下降走 `insertelement` 而不是整寄存器覆盖；
++- **内存形式是 m32/m64，不要求对齐**：这是标量形式与 packed 形式的关键区
++  别，4 mod 16（m32）与 8 mod 16（m64）的地址都能读，不能发射 §2.13 的
++  reason 6 对齐 trap；
++- **语义是 `llvm.sqrt`**：IEEE 单/双精度的**正确舍入**平方根。模型不建模
++  MXCSR 的舍入控制（与 `addss`/`addsd` 等所有 SSE 算术一致），也没有浮点异
++  常位；负数输入得到 NaN 是 IEEE 行为，不是本模型的近似；
++- **packed 形式不在子集内**：`0f 51`（`sqrtps`）、`66 0f 51`（`sqrtpd`）按
++  名字硬错误拒绝——把 packed 编码当标量下降会只对一个车道开方，是静默错
++  误而不是缺功能；
++- **为什么需要它**：musl 的 `sqrtf` 就是 `f3 0f 51`。libc 动态镜像的提升补
++  上 `shufps` 之后，下一站正是 `sqrtf` 里的这条指令（`0x12054a71`）。
++
++**测试**：decode/lower 单元测试钉住两个前缀、寄存器与 m32/m64 源、REX.R、
++packed 形式按名字拒绝、`llvm.sqrt` 的 f32/f64 两条路径；`tests/fixtures/
++sqrtss.c` 用 sentinel 预填目的，逐字节比较 15 条记录（0/1/4/2/10/0.1/最大
++float/1e30 八个输入、寄存器与 4/8 mod 16 内存源、f32/f64），每条记录同时钉
++住车道 0 的位模式与上面三个车道的保留。
++
+ ### 2.14 `rdtsc`（`0f 31`）
+ 
+ `0f 31` 没有操作数：把 64 位计数器写进 `EDX:EAX`——`EAX` 是低 32 位、
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' callseed-check/src/x64/decode/sse.c6 x64lang-sse/src/x64/decode/sse.c6
+--- callseed-check/src/x64/decode/sse.c6	2026-12-04 02:52:16.199571427 +0800
++++ x64lang-sse/src/x64/decode/sse.c6	2026-12-05 09:55:32.675791886 +0800
+@@ -365,14 +365,22 @@
+         out->sse_op = px == SP_F2 ? SS_PSHUFLW : SS_PSHUFD;
+         return 1;
+     case 0xc6:
+-        /* 66 0f c6: shufpd xmm, xmm/m128, imm8 (dst is also the first
+-         * source: the mask picks one qword from each side). */
+-        if (px != SP_66)
++        /* 0f c6: shufps xmm, xmm/m128, imm8; 66 0f c6: shufpd, the same
++         * opcode byte under the 0x66 mandatory prefix. In both forms the
++         * destination is also the first source: the imm8 selects one lane per
++         * output lane from the low half (the destination) and the high half
++         * (the source), dwords for ps and qwords for pd. They stay one decode
++         * arm because the operands, the ModRM handling and the imm8 position
++         * are identical -- only the lane width the lifter sees differs, which
++         * is 16 bytes of XMM either way. F2/F3 are not this instruction under
++         * another prefix (no SSE3 spelling), so they fall back to the caller's
++         * hard error instead of being decoded by analogy. */
++        if (px != SP_66 && px != SP_NONE)
+             return 0;
+         try read_rm_xmm(c, rex, &out->src, &reg);
+         op_xmm(&out->dst, reg);
+         op_imm(&out->aux, try cur_byte(c), 1);
+-        out->sse_op = SS_SHUFPD;
++        out->sse_op = px == SP_66 ? SS_SHUFPD : SS_SHUFPS;
+         return 1;
+     case 0x71:
+     case 0x72: {
+@@ -493,6 +501,25 @@
+         out->sse_op = op;
+         return 1;
+     }
++    case 0x51:
++        /* sqrtss (f3 0f 51) / sqrtsd (f2 0f 51): the scalar square roots.
++         * Like addss/addsd they read-modify-write the destination -- only the
++         * low 32 (ss) or 64 (sd) bits are written and the rest of the
++         * destination is preserved -- and the memory operand is the scalar
++         * width (m32/m64), never m128. The packed forms under the other two
++         * prefixes (0f 51 sqrtps, 66 0f 51 sqrtpd) are refused by name: they
++         * would need a lane-wise floating-point model this subset does not
++         * have, and decoding them as the scalar form would silently square-root
++         * one lane instead of four. */
++        if (px != SP_F3 && px != SP_F2)
++            return err(OPCODE, diag.at_insn(px == SP_66
++                                            ? "unsupported 66 0f 51 (sqrtpd, packed)"
++                                            : "unsupported 0f 51 (sqrtps, packed)",
++                                            out->addr, consumed(c)));
++        try read_rm_xmm_or(c, rex, px == SP_F3 ? 4 : 8, &out->src, &reg);
++        op_xmm(&out->dst, reg);
++        out->sse_op = px == SP_F3 ? SS_SQRTSS : SS_SQRTSD;
++        return 1;
+     case 0x2a:
+         /* cvtsi2ss / cvtsi2sd: a GPR or memory integer source, 32 bits, or 64
+          * under REX.W. */
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' callseed-check/src/x64/decode/sse_forms.c6 x64lang-sse/src/x64/decode/sse_forms.c6
+--- callseed-check/src/x64/decode/sse_forms.c6	2026-12-02 09:35:36.083381981 +0800
++++ x64lang-sse/src/x64/decode/sse_forms.c6	2026-12-05 09:57:10.409317705 +0800
+@@ -641,3 +641,108 @@
+     };
+     return err(10, "f3 0f 50 must not decode");
+ }
++
++test "SSE shufps/shufpd：一个操作码、两种前缀、imm8 的四个车道" {
++    /* 0f c6 /r ib is shufps; 66 0f c6 /r ib is shufpd. The prefix is the only
++     * difference, so both must decode through the same arm -- as shufps
++     * without it and as shufpd with it, never as a neighbour. */
++    if (check_sse_xr((const u8[]){0x0f, 0xc6, 0xc1, 0x00}, 4,
++                     (int)x64.decode.SS_SHUFPS, 4, 0, 1) != 0)
++        return err(1, "0f c6 c1 00 must be shufps xmm1 -> xmm0");
++    if (check_sse_xr((const u8[]){0x0f, 0xc6, 0xc1, 0x1b}, 4,
++                     (int)x64.decode.SS_SHUFPS, 4, 0, 1) != 0)
++        return err(2, "0f c6 c1 1b must stay shufps");
++    if (check_sse_xr((const u8[]){0x0f, 0xc6, 0xc1, 0x4e}, 4,
++                     (int)x64.decode.SS_SHUFPS, 4, 0, 1) != 0)
++        return err(3, "0f c6 c1 4e must stay shufps");
++    if (check_sse_xr((const u8[]){0x0f, 0xc6, 0xc1, 0xff}, 4,
++                     (int)x64.decode.SS_SHUFPS, 4, 0, 1) != 0)
++        return err(4, "0f c6 c1 ff must stay shufps");
++    /* The memory form is m128: the source is 16 bytes of guest memory, the
++     * destination is still the register in ModRM.reg. */
++    if (check_sse_xm((const u8[]){0x0f, 0xc6, 0x01, 0x1b}, 4,
++                     (int)x64.decode.SS_SHUFPS, 4, 0, 16) != 0)
++        return err(5, "0f c6 01 1b must be shufps with an m128 source");
++    /* A disp8 memory operand: the imm8 comes after the displacement, not
++     * after the ModRM byte. */
++    if (check_sse_xm((const u8[]){0x0f, 0xc6, 0x45, 0xec, 0x4e}, 5,
++                     (int)x64.decode.SS_SHUFPS, 5, 0, 16) != 0)
++        return err(6, "0f c6 45 ec 4e must carry the imm8 after the disp8");
++    /* REX.R extends the destination (ModRM.reg), REX.B the source (r/m). */
++    if (check_sse_xr((const u8[]){0x44, 0x0f, 0xc6, 0xc1, 0x1b}, 5,
++                     (int)x64.decode.SS_SHUFPS, 5, 8, 1) != 0)
++        return err(7, "REX.R must extend the shufps destination");
++    if (check_sse_xr((const u8[]){0x41, 0x0f, 0xc6, 0xc1, 0x1b}, 5,
++                     (int)x64.decode.SS_SHUFPS, 5, 0, 9) != 0)
++        return err(8, "REX.B must extend the shufps source");
++    /* REX.W is WIG for this encoding: it must not turn into a different
++     * instruction or a different operand width. */
++    if (check_sse_xr((const u8[]){0x48, 0x0f, 0xc6, 0xc1, 0x1b}, 5,
++                     (int)x64.decode.SS_SHUFPS, 5, 0, 1) != 0)
++        return err(9, "REX.W must be ignored on shufps");
++    /* The immediate really is the last byte, carried in aux as a raw imm8 of
++     * size 1 -- the lifter selects lanes from it, so a decoder that dropped it
++     * or sign-extended it would silently permute to lane 0 or lane 3. */
++    u8 imm4[] = {0x0f, 0xc6, 0xc1, 0x4e};
++    u8[:] iv = {imm4, 4};
++    Insn fi = {0};
++    x64.decode.decode(iv, 0, 0x401000, &fi) catch ex {
++        return err(10, "0f c6 c1 4e must decode");
++    };
++    if (fi.aux.kind != (int)x64.decode.K_IMM || fi.aux.imm != 0x4e
++        || fi.aux.size != 1)
++        return err(11, "shufps must carry imm8 0x4e in aux");
++    u8 immf[] = {0x0f, 0xc6, 0xc1, 0xff};
++    u8[:] fv = {immf, 4};
++    Insn ff = {0};
++    x64.decode.decode(fv, 0, 0x401000, &ff) catch ex {
++        return err(12, "0f c6 c1 ff must decode");
++    };
++    if (ff.aux.imm != 0xff || ff.aux.size != 1)
++        return err(13, "shufps imm8 0xff must not be sign-extended");
++    /* F2/F3 are not shufps under another prefix: the encoding must stay the
++     * unsupported-prefix hard error, not become SHUFPS or SHUFPD. */
++    u8 f3[] = {0xf3, 0x0f, 0xc6, 0xc1, 0x1b};
++    u8[:] f3v = {f3, 5};
++    Insn i3 = {0};
++    x64.decode.decode(f3v, 0, 0x401000, &i3) catch ex {
++        if (ex.id != (int)x64.decode.PREFIX || ex.msg == 0
++            || strstr(ex.msg, "0xf3") == 0)
++            return err(14, "f3 0f c6 must stay an unsupported-prefix error");
++        return 0;
++    };
++    return err(15, "f3 0f c6 must not decode");
++}
++
++test "SSE sqrtss/sqrtsd：标量根、m32/m64 源、packed 形式按名字拒绝" {
++    /* f3 0f 51 = sqrtss: XMM source, then the m32 memory form. The memory
++     * width is the scalar one, never m128. */
++    if (check_sse_xr((const u8[]){0xf3, 0x0f, 0x51, 0xc1}, 4,
++                     (int)x64.decode.SS_SQRTSS, 4, 0, 1) != 0)
++        return err(1, "f3 0f 51 c1 must be sqrtss xmm1 -> xmm0");
++    if (check_sse_xm((const u8[]){0xf3, 0x0f, 0x51, 0x01}, 4,
++                     (int)x64.decode.SS_SQRTSS, 4, 0, 4) != 0)
++        return err(2, "f3 0f 51 01 must read an m32 source");
++    /* f2 0f 51 = sqrtsd: 8 bytes of memory when it is not a register. */
++    if (check_sse_xr((const u8[]){0xf2, 0x0f, 0x51, 0xc1}, 4,
++                     (int)x64.decode.SS_SQRTSD, 4, 0, 1) != 0)
++        return err(3, "f2 0f 51 c1 must be sqrtsd xmm1 -> xmm0");
++    if (check_sse_xm((const u8[]){0xf2, 0x0f, 0x51, 0x45, 0xec}, 5,
++                     (int)x64.decode.SS_SQRTSD, 5, 0, 8) != 0)
++        return err(4, "f2 0f 51 45 ec must read an m64 source");
++    /* REX.R extends the destination. */
++    if (check_sse_xr((const u8[]){0xf3, 0x44, 0x0f, 0x51, 0xc1}, 5,
++                     (int)x64.decode.SS_SQRTSS, 5, 8, 1) != 0)
++        return err(5, "REX.R must extend the sqrtss destination");
++    /* The packed forms under the other two prefixes are a *different*
++     * instruction: refused by name, never decoded as the scalar form. */
++    u8 p1[] = {0x0f, 0x51, 0xc1};
++    u8[:] p1v = {p1, 3};
++    if (expect_msg(p1v, 0x401000, (int)x64.decode.OPCODE, "sqrtps") != 0)
++        return err(6, "0f 51 (sqrtps) must be refused by name");
++    u8 p2[] = {0x66, 0x0f, 0x51, 0xc1};
++    u8[:] p2v = {p2, 4};
++    if (expect_msg(p2v, 0x401000, (int)x64.decode.OPCODE, "sqrtpd") != 0)
++        return err(7, "66 0f 51 (sqrtpd) must be refused by name");
++    return 0;
++}
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' callseed-check/src/x64/decode.c6 x64lang-sse/src/x64/decode.c6
+--- callseed-check/src/x64/decode.c6	2026-12-04 02:52:16.199571427 +0800
++++ x64lang-sse/src/x64/decode.c6	2026-12-05 09:55:39.131830524 +0800
+@@ -762,6 +762,21 @@
+     SS_PSRLD_IMM = 83,   /* 66 0f 72 /2 ib psrld xmm, imm8 */
+     SS_PMULUDQ = 84,     /* 66 0f f4 pmuludq xmm, xmm/m128 */
+     SS_PCMPGTD = 85,     /* 66 0f 66 pcmpgtd xmm, xmm/m128 */
++    /* The packed single-precision lane shuffle: the same opcode byte as
++     * shufpd (0f c6) but with no mandatory prefix instead of 0x66, so the two
++     * differ only in the prefix and the lane granularity -- dwords for ps,
++     * qwords for pd. Both read the destination as the first source and carry
++     * an imm8 that selects one lane per output lane. The memory form is m128
++     * and requires 16-byte alignment (#GP): probed on the CPU, an 8 mod 16
++     * operand raises #GP(0) exactly like xorps/andps (unlike movups). F2/F3
++     * are not this instruction under another prefix and are refused. */
++    SS_SHUFPS = 86,      /* 0f c6 /r ib  shufps xmm, xmm/m128, imm8 */
++    /* The scalar square roots. Like addss/addsd they write only the low
++     * 32/64 bits of the destination and take a scalar m32/m64 memory operand,
++     * so they share the scalar-float shaping; the packed sqrtps/sqrtpd are
++     * *not* implied by these ids and are refused by name in the decoder. */
++    SS_SQRTSS = 87,      /* f3 0f 51 /r  sqrtss xmm, xmm/m32 */
++    SS_SQRTSD = 88,      /* f2 0f 51 /r  sqrtsd xmm, xmm/m64 */
+ };
+ 
+ /* Mandatory-prefix class of an SSE encoding. */
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' callseed-check/src/x64/lift.c6 x64lang-sse/src/x64/lift.c6
+--- callseed-check/src/x64/lift.c6	2026-12-04 23:17:00.604923740 +0800
++++ x64lang-sse/src/x64/lift.c6	2026-12-05 09:55:58.500942971 +0800
+@@ -760,6 +760,12 @@
+      * lifter's select can discard it (x64.lower). */
+     try x64.machine.line(l, "declare i64 @llvm.cttz.i64(i64, i1 immarg)");
+     try x64.machine.line(l, "declare i64 @llvm.ctlz.i64(i64, i1 immarg)");
++    /* sqrtss/sqrtsd: llvm.sqrt is the correctly-rounded IEEE square root of a
++     * single float/double, which is exactly what f3/f2 0f 51 specify (no
++     * MXCSR rounding control is modelled). Declared unconditionally, like the
++     * other intrinsics: a program without the opcode never calls them. */
++    try x64.machine.line(l, "declare float @llvm.sqrt.f32(float)");
++    try x64.machine.line(l, "declare double @llvm.sqrt.f64(double)");
+     try ir.put(l->out, "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly,");
+     try x64.machine.line(l, " ptr noalias nocapture readonly, i64, i1 immarg)");
+     return 0;
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' callseed-check/src/x64/lower/sse.c6 x64lang-sse/src/x64/lower/sse.c6
+--- callseed-check/src/x64/lower/sse.c6	2026-12-04 18:40:25.392100685 +0800
++++ x64lang-sse/src/x64/lower/sse.c6	2026-12-05 09:55:50.555897468 +0800
+@@ -832,10 +832,13 @@
+     }
+     case SS_SHUFPD: {
+         /* Like pshufd but one bit per lane, and lanes 2 and 3 select the low
+-         * lane of the register operand. */
++         * lane of the register operand. The memory form is the *aligned* m128
++         * one: hardware raises #GP(0) on an 8 mod 16 operand (probed, like
++         * xorps/andps in docs/semantics.md 2.13), so it passes aligned = 1
++         * rather than silently reading the 16 bytes. */
+         u64 imm = ins->aux.imm;
+         u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+-        u32 b = try sse_ld128(l, ins, &ins->src, 0);
++        u32 b = try sse_ld128(l, ins, &ins->src, 1);
+         u32 av = try bits_to(l, a, "<2 x i64>");
+         u32 bv = try bits_to(l, b, "<2 x i64>");
+         u32 rv = x64.machine.tnew(l);
+@@ -846,6 +849,31 @@
+         try x64.machine.store_xmm(l, ins->dst.reg, out);
+         return 0;
+     }
++    case SS_SHUFPS: {
++        /* shufps is a pure lane permutation of 128 bits, so it needs no
++         * floating-point model at all: the lanes are viewed as <4 x i32> and
++         * picked by a constant shufflevector mask, exactly like pshufd. The
++         * destination (xmm1, also the first source) supplies output lanes 0
++         * and 1 from imm[1:0] and imm[3:2]; the source (xmm2/m128) supplies
++         * lanes 2 and 3 from imm[5:4] and imm[7:6]. With two input vectors the
++         * mask indices 4..7 name the second vector, so the high lanes are
++         * 4 + that field. The memory form is the aligned m128 one (#GP on an
++         * 8 mod 16 operand, probed on the CPU), so it passes aligned = 1. */
++        u64 imm = ins->aux.imm;
++        u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
++        u32 b = try sse_ld128(l, ins, &ins->src, 1);
++        u32 av = try bits_to(l, a, "<4 x i32>");
++        u32 bv = try bits_to(l, b, "<4 x i32>");
++        u32 rv = x64.machine.tnew(l);
++        try ir.put(l->out, f"  {r_tmp(rv)} = shufflevector <4 x i32> {r_tmp(av)},");
++        try ir.put(l->out, f" <4 x i32> {r_tmp(bv)}, <4 x i32> <i32 {r_u64(imm & 3)},");
++        try ir.put(l->out, f" i32 {r_u64((imm >> 2) & 3)},");
++        try ir.put(l->out, f" i32 {r_u64(4 + ((imm >> 4) & 3))},");
++        try x64.machine.line(l, f" i32 {r_u64(4 + ((imm >> 6) & 3))}>");
++        u32 out = try bits_from(l, rv, "<4 x i32>");
++        try x64.machine.store_xmm(l, ins->dst.reg, out);
++        return 0;
++    }
+     case SS_PSHUFB:
+         try sse_pshufb(l, ins);
+         return 0;
+@@ -950,6 +978,26 @@
+         try sse_scalar_put(l, ins, "<2 x double>", "double", r);
+         return 0;
+     }
++    /* sqrtss/sqrtsd: llvm.sqrt is the exactly-rounded IEEE square root of one
++     * float/double, which is what the encoding specifies (the MXCSR rounding
++     * control is not modelled here, like every other SSE arithmetic form in
++     * this lifter). Only lane 0 is written; the rest of the destination is
++     * preserved by sse_scalar_put, and the memory operand is the scalar width
++     * the decoder recorded, so nothing needs an alignment check. */
++    case SS_SQRTSS: {
++        u32 a = try sse_ld_f32(l, ins, &ins->src);
++        u32 r = x64.machine.tnew(l);
++        try x64.machine.line(l, f"  {r_tmp(r)} = call float @llvm.sqrt.f32(float {r_tmp(a)})");
++        try sse_scalar_put(l, ins, "<4 x float>", "float", r);
++        return 0;
++    }
++    case SS_SQRTSD: {
++        u32 a = try sse_ld_f64(l, ins, &ins->src);
++        u32 r = x64.machine.tnew(l);
++        try x64.machine.line(l, f"  {r_tmp(r)} = call double @llvm.sqrt.f64(double {r_tmp(a)})");
++        try sse_scalar_put(l, ins, "<2 x double>", "double", r);
++        return 0;
++    }
+ 
+     /* ---- Conversions. sitofp/fpext/fptrunc are the exact IEEE operations the
+      * encodings name; the signed integer read uses the encoded width, so a
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' callseed-check/src/x64/lower/sse_forms.c6 x64lang-sse/src/x64/lower/sse_forms.c6
+--- callseed-check/src/x64/lower/sse_forms.c6	2026-12-02 09:37:04.845433060 +0800
++++ x64lang-sse/src/x64/lower/sse_forms.c6	2026-12-05 09:59:42.554920546 +0800
+@@ -438,3 +438,89 @@
+         return err(rc, "REX.R 目的必须写到 r8 的槽");
+     return 0;
+ }
++
++test "SSE shufps 的四个车道取自两个源，内存形式要求 16 字节对齐" {
++    /* imm 0x1b = 0b00011011: 车道 0 <- dst[3]、车道 1 <- dst[2]、车道 2 <-
++     * src[1]、车道 3 <- src[0]。两个 shufflevector 输入向量同型，所以第二
++     * 个源的索引从 4 起。 */
++    u8 a[4] = {0x0f, 0xc6, 0xc1, 0x1b};         /* shufps $0x1b,%xmm1,%xmm0 */
++    u8[:] av = {a, 4};
++    int rc = sse_case(av, "= shufflevector <4 x i32> %t",
++                      "<4 x i32> <i32 3, i32 2, i32 5, i32 4>",
++                      "= bitcast <4 x i32>", 10);
++    if (rc != 0)
++        return err(rc, "shufps $0x1b 的低两车道取 dst、高两车道取 src（索引 4 起）");
++    /* 0x00: 四个车道全取各自的 0 号车道。 */
++    u8 z[4] = {0x0f, 0xc6, 0xc1, 0x00};         /* shufps $0,%xmm1,%xmm0 */
++    u8[:] zv = {z, 4};
++    rc = sse_case(zv, "= shufflevector <4 x i32> %t",
++                  "<4 x i32> <i32 0, i32 0, i32 4, i32 4>", "store i128 %t", 20);
++    if (rc != 0)
++        return err(rc, "shufps $0 是 dst[0] dst[0] src[0] src[0]");
++    /* 0xff: 四个车道全取各自的 3 号车道（立即数不按有符号解释）。 */
++    u8 f[4] = {0x0f, 0xc6, 0xc1, 0xff};         /* shufps $0xff,%xmm1,%xmm0 */
++    u8[:] fv = {f, 4};
++    rc = sse_case(fv, "= shufflevector <4 x i32> %t",
++                  "<4 x i32> <i32 3, i32 3, i32 7, i32 7>", "store i128 %t", 30);
++    if (rc != 0)
++        return err(rc, "shufps $0xff 是 dst[3] dst[3] src[3] src[3]");
++    /* 0x4e = 0b01001110: 2、3、0、1 —— 混合了两个源的四个不同车道。 */
++    u8 e[4] = {0x0f, 0xc6, 0xc1, 0x4e};         /* shufps $0x4e,%xmm1,%xmm0 */
++    u8[:] ev = {e, 4};
++    rc = sse_case(ev, "= shufflevector <4 x i32> %t",
++                  "<4 x i32> <i32 2, i32 3, i32 4, i32 5>", "store i128 %t", 40);
++    if (rc != 0)
++        return err(rc, "shufps $0x4e 是 dst[2] dst[3] src[0] src[1]");
++    /* 内存形式：先查 16 字节对齐（reason 6），再整 16 字节 volatile 读。 */
++    u8 m[4] = {0x0f, 0xc6, 0x00, 0x1b};         /* shufps $0x1b,(%rax),%xmm0 */
++    u8[:] mv = {m, 4};
++    rc = sse_case(mv, "= and i64 %t", ", 15", "i64 6)", 50);
++    if (rc != 0)
++        return err(rc, "shufps 的内存形式必须先查 16 字节对齐（reason 6）");
++    rc = sse_case(mv, "= call ptr @x64_addr(i64 %t", "load volatile i128, ptr %t",
++                  "<4 x i32> <i32 3, i32 2, i32 5, i32 4>", 60);
++    if (rc != 0)
++        return err(rc, "shufps 的内存源必须是 16 字节 volatile 读");
++    /* 寄存器形式的 shufps 不能有对齐检查（寄存器没有地址）。 */
++    rc = sse_absent(av, "= and i64 %t, 15", 70);
++    if (rc != 0)
++        return err(rc, "寄存器形式的 shufps 不能发射对齐 trap");
++    /* shufpd 的内存形式同样是要求 16 字节对齐的 m128，不是 movups 规则。 */
++    u8 p[5] = {0x66, 0x0f, 0xc6, 0x00, 0x03};   /* shufpd $3,(%rax),%xmm0 */
++    u8[:] pv = {p, 5};
++    rc = sse_case(pv, "= and i64 %t", ", 15", "i64 6)", 80);
++    if (rc != 0)
++        return err(rc, "shufpd 的内存形式同样要求 16 字节对齐");
++    return 0;
++}
++
++test "SSE sqrtss/sqrtsd 用 llvm.sqrt 只写回低车道" {
++    /* f3 0f 51 c1 = sqrtss %xmm1,%xmm0: 单精度根，结果写回车道 0，其余位
++     * 保持不变（insertelement 而不是整寄存器覆盖）。 */
++    u8 a[4] = {0xf3, 0x0f, 0x51, 0xc1};
++    u8[:] av = {a, 4};
++    int rc = sse_case(av, "= call float @llvm.sqrt.f32(float %t",
++                      "= extractelement <4 x float> %t",
++                      "= insertelement <4 x float> %t", 10);
++    if (rc != 0)
++        return err(rc, "sqrtss 必须调用 llvm.sqrt.f32 并把结果插回车道 0");
++    /* f3 0f 51 01 = sqrtss (%rcx),%xmm0: 内存源是 4 字节，且不要求对齐。 */
++    u8 m[4] = {0xf3, 0x0f, 0x51, 0x01};
++    u8[:] mv = {m, 4};
++    rc = sse_case(mv, "= call float @llvm.sqrt.f32(float %t",
++                  "= load volatile float, ptr %t", "= insertelement <4 x float> %t", 20);
++    if (rc != 0)
++        return err(rc, "sqrtss 的 m32 源必须是无对齐要求的 volatile 读");
++    rc = sse_absent(mv, "= and i64 %t, 15", 30);
++    if (rc != 0)
++        return err(rc, "标量 sqrtss 的内存源不能发射 16 字节对齐 trap");
++    /* f2 0f 51 c1 = sqrtsd %xmm1,%xmm0: 双精度根走 llvm.sqrt.f64。 */
++    u8 d[4] = {0xf2, 0x0f, 0x51, 0xc1};
++    u8[:] dv = {d, 4};
++    rc = sse_case(dv, "= call double @llvm.sqrt.f64(double %t",
++                  "= extractelement <2 x double> %t",
++                  "= insertelement <2 x double> %t", 40);
++    if (rc != 0)
++        return err(rc, "sqrtsd 必须调用 llvm.sqrt.f64 并把结果插回车道 0");
++    return 0;
++}
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' callseed-check/tests/fixtures/shufps.c x64lang-sse/tests/fixtures/shufps.c
+--- callseed-check/tests/fixtures/shufps.c	1970-01-01 08:00:00.000000000 +0800
++++ x64lang-sse/tests/fixtures/shufps.c	2026-12-05 09:53:58.514267810 +0800
+@@ -0,0 +1,255 @@
++/* SPDX-License-Identifier: MIT */
++/* tests/fixtures/shufps.c — shufps (0f c6 /r ib), on real hardware.
++ *
++ * Every record is a whole 128-bit result printed byte by byte, produced by raw
++ * opcode bytes so the encoding under test is exactly the one the lifter sees:
++ *
++ *   0f c6 c1 1b     shufps $0x1b,%xmm1,%xmm0     (register source)
++ *   0f c6 01 1b     shufps $0x1b,(%rcx),%xmm0    (aligned m128 source)
++ *
++ * The four immediates are the four interesting lane selections:
++ *
++ *   0x00  dst[0] dst[0] src[0] src[0]   (one lane of each side, duplicated)
++ *   0x1b  dst[3] dst[2] src[1] src[0]   (both halves reversed)
++ *   0x4e  dst[2] dst[3] src[0] src[1]   (each half in order, halves swapped)
++ *   0xff  dst[3] dst[3] src[3] src[3]   (the top lane of each side; also pins
++ *                                        that imm8 is not sign-extended)
++ *
++ * The two data sets are chosen so the lane model cannot be faked:
++ *   - each 32-bit lane of "mix" is a distinct byte pattern, so any wrong lane
++ *     index (or a byte-level instead of dword-level shuffle) prints a
++ *     different record than the native run;
++ *   - "pair" makes lanes 0 and 1 of the destination equal and lanes 2 and 3 of
++ *     the source equal, so a masking mistake that ignores imm[1]/imm[5] still
++ *     shows up in the other two lanes.
++ *
++ * The register form also prints the *source* XMM afterwards: the destination
++ * is also the first source, but the encoded source register must be left
++ * untouched (shufps writes only the destination).
++ *
++ * The seed buffers are 16-byte aligned, which the memory form requires: a
++ * misaligned SHUFPS raises #GP (SIGSEGV natively), the same rule as
++ * xorps/andps in docs/semantics.md 2.13.
++ *
++ * The last two records are compiler-generated `_mm_shuffle_ps` (the xmmintrin
++ * spelling), so the fixture also covers what ordinary C produces and not only
++ * the hand-written bytes.
++ *
++ * The native binary is the reference: the lifted program must print the same
++ * bytes and exit with the same code.
++ *
++ * build: gcc -nostdlib -static -no-pie -O1 -fcf-protection=none
++ */
++#define SYS_write 1
++#define SYS_exit 60
++
++#include <xmmintrin.h>
++
++/* ---- deterministic output ------------------------------------------------ */
++
++static char obuf[512];
++static unsigned int olen = 0;
++static unsigned long chk = 0;
++
++static void oflush(void)
++{
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"((long)SYS_write), "D"(1L), "S"(obuf), "d"((long)olen)
++                      : "rcx", "r11", "memory");
++    olen = 0;
++}
++
++static void ohex2(unsigned char v)
++{
++    unsigned char hi = (unsigned char)((v >> 4) & 15);
++    unsigned char lo = (unsigned char)(v & 15);
++    obuf[olen] = (char)(hi < 10 ? '0' + hi : 'a' + hi - 10);
++    olen = olen + 1;
++    obuf[olen] = (char)(lo < 10 ? '0' + lo : 'a' + lo - 10);
++    olen = olen + 1;
++    chk = chk + (unsigned long)v;
++}
++
++static void ostr(const char *s)
++{
++    while (*s != 0) {
++        obuf[olen] = *s;
++        olen = olen + 1;
++        s = s + 1;
++    }
++}
++
++/* One record: tag plus `n` raw bytes as hex, one line. */
++static void obytes(const char *tag, const unsigned char *p, unsigned int n)
++{
++    unsigned int i = 0;
++    ostr(tag);
++    obuf[olen] = ':';
++    olen = olen + 1;
++    while (i < n) {
++        ohex2(p[i]);
++        i = i + 1;
++    }
++    obuf[olen] = '\n';
++    olen = olen + 1;
++    oflush();
++}
++
++/* ---- data ---------------------------------------------------------------- */
++
++/* 16-byte aligned: the memory form requires it. */
++static unsigned int A[4] __attribute__((aligned(16)));
++static unsigned int B[4] __attribute__((aligned(16)));
++static unsigned char C[64] __attribute__((aligned(16)));
++
++/* Tag helper: "reg" + two hex digits of the immediate. */
++static void tag_imm(const char *pre, unsigned int imm)
++{
++    ostr(pre);
++    ohex2((unsigned char)imm);
++}
++
++/* ---- the encodings ------------------------------------------------------- */
++
++#define LOAD_BOTH ".byte 0xf3,0x0f,0x6f,0x02\n\t"      /* movdqu (%rdx),%xmm0 */ \
++                  ".byte 0xf3,0x0f,0x6f,0x09\n\t"      /* movdqu (%rcx),%xmm1 */
++#define STORE_BOTH ".byte 0xf3,0x0f,0x7f,0x03\n\t"     /* movdqu %xmm0,(%rbx) */ \
++                   ".byte 0xf3,0x0f,0x7f,0x4b,0x10\n\t" /* movdqu %xmm1,16(%rbx) */
++
++/* xmm0 = A; xmm1 = B; shufps $imm,%xmm1,%xmm0; print the result and the
++ * source. The immediate is a literal in each arm: the encoding under test is
++ * the one below, not something the assembler chose. */
++static void reg_form(unsigned int imm)
++{
++    void *pa = A, *pb = B, *pc = C;
++    switch (imm) {
++    case 0x00:
++        __asm__ volatile (LOAD_BOTH ".byte 0x0f,0xc6,0xc1,0x00\n\t" STORE_BOTH
++                          : : "d"(pa), "c"(pb), "b"(pc) : "xmm0", "xmm1", "memory");
++        break;
++    case 0x1b:
++        __asm__ volatile (LOAD_BOTH ".byte 0x0f,0xc6,0xc1,0x1b\n\t" STORE_BOTH
++                          : : "d"(pa), "c"(pb), "b"(pc) : "xmm0", "xmm1", "memory");
++        break;
++    case 0x4e:
++        __asm__ volatile (LOAD_BOTH ".byte 0x0f,0xc6,0xc1,0x4e\n\t" STORE_BOTH
++                          : : "d"(pa), "c"(pb), "b"(pc) : "xmm0", "xmm1", "memory");
++        break;
++    default:
++        __asm__ volatile (LOAD_BOTH ".byte 0x0f,0xc6,0xc1,0xff\n\t" STORE_BOTH
++                          : : "d"(pa), "c"(pb), "b"(pc) : "xmm0", "xmm1", "memory");
++        break;
++    }
++    tag_imm("reg", imm);
++    obytes("", C, 16);
++    tag_imm("src", imm);
++    obytes("", C + 16, 16);
++}
++
++/* xmm0 = A; shufps $imm,(%rcx),%xmm0 with %rcx = B; print the result. */
++static void mem_form(unsigned int imm)
++{
++    void *pa = A, *pb = B, *pc = C;
++    switch (imm) {
++    case 0x00:
++        __asm__ volatile (".byte 0xf3,0x0f,0x6f,0x02\n\t"
++                          ".byte 0x0f,0xc6,0x01,0x00\n\t"
++                          ".byte 0xf3,0x0f,0x7f,0x03\n\t"
++                          : : "d"(pa), "c"(pb), "b"(pc) : "xmm0", "memory");
++        break;
++    case 0x1b:
++        __asm__ volatile (".byte 0xf3,0x0f,0x6f,0x02\n\t"
++                          ".byte 0x0f,0xc6,0x01,0x1b\n\t"
++                          ".byte 0xf3,0x0f,0x7f,0x03\n\t"
++                          : : "d"(pa), "c"(pb), "b"(pc) : "xmm0", "memory");
++        break;
++    case 0x4e:
++        __asm__ volatile (".byte 0xf3,0x0f,0x6f,0x02\n\t"
++                          ".byte 0x0f,0xc6,0x01,0x4e\n\t"
++                          ".byte 0xf3,0x0f,0x7f,0x03\n\t"
++                          : : "d"(pa), "c"(pb), "b"(pc) : "xmm0", "memory");
++        break;
++    default:
++        __asm__ volatile (".byte 0xf3,0x0f,0x6f,0x02\n\t"
++                          ".byte 0x0f,0xc6,0x01,0xff\n\t"
++                          ".byte 0xf3,0x0f,0x7f,0x03\n\t"
++                          : : "d"(pa), "c"(pb), "b"(pc) : "xmm0", "memory");
++        break;
++    }
++    tag_imm("mem", imm);
++    obytes("", C, 16);
++}
++
++/* The same instruction as ordinary C: _mm_shuffle_ps(a, b, imm) selects
++ * result[0]=a[imm[1:0]], result[1]=a[imm[3:2]], result[2]=b[imm[5:4]],
++ * result[3]=b[imm[7:6]] -- exactly the architectural definition. */
++static void intr_form(const char *tag, int m1, int m2, int m3, int m4)
++{
++    __m128 a = _mm_load_ps((const float *)A);
++    __m128 b = _mm_load_ps((const float *)B);
++    __m128 r = _mm_shuffle_ps(a, b, _MM_SHUFFLE(m1, m2, m3, m4));
++    _mm_store_ps((float *)C, r);
++    obytes(tag, C, 16);
++}
++
++/* ---- one data set -------------------------------------------------------- */
++
++static void one_set(const char *tag)
++{
++    unsigned int imm[4] = {0x00, 0x1b, 0x4e, 0xff};
++    unsigned int i = 0;
++    ostr(tag);
++    ostr(":\n");
++    oflush();
++    while (i < 4) {
++        reg_form(imm[i]);
++        mem_form(imm[i]);
++        i = i + 1;
++    }
++}
++
++int _start(void)
++{
++    /* Set 1: every 32-bit lane a distinct byte pattern. */
++    A[0] = 0x11223344u;
++    A[1] = 0x55667788u;
++    A[2] = 0x99aabbccu;
++    A[3] = 0xddeeff00u;
++    B[0] = 0x01234567u;
++    B[1] = 0x89abcdefu;
++    B[2] = 0xfedcba98u;
++    B[3] = 0x76543210u;
++    one_set("mix");
++
++    /* Set 2: duplicated lanes, so an ignored imm[1] or imm[5] still differs in
++     * the lanes that are not duplicated. */
++    A[0] = 0x0f0f0f0fu;
++    A[1] = 0x0f0f0f0fu;
++    A[2] = 0x12345678u;
++    A[3] = 0x9abcdef0u;
++    B[0] = 0xf0f0f0f0u;
++    B[1] = 0x55555555u;
++    B[2] = 0xaaaaaaaau;
++    B[3] = 0xaaaaaaaau;
++    one_set("pair");
++
++    /* The compiler-generated form: _MM_SHUFFLE(3,2,1,0) is 0xe4 (every half
++     * in order) and _MM_SHUFFLE(3,3,0,0) is 0xf0 (lane 0 twice from the
++     * destination, lane 3 twice from the source). gcc emits `0f c6` for both,
++     * so the fixture covers what ordinary C produces as well. */
++    intr_form("inte4", 3, 2, 1, 0);
++    intr_form("intf0", 3, 3, 0, 0);
++
++    ostr("chk:");
++    ohex2((unsigned char)(chk & 0xffUL));
++    ostr("\n");
++    oflush();
++
++    __asm__ volatile ("syscall"
++                      :
++                      : "a"((long)SYS_exit), "D"((long)(chk & 0xffUL))
++                      : "rcx", "r11", "memory");
++    return 0;
++}
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' callseed-check/tests/fixtures/sqrtss.c x64lang-sse/tests/fixtures/sqrtss.c
+--- callseed-check/tests/fixtures/sqrtss.c	1970-01-01 08:00:00.000000000 +0800
++++ x64lang-sse/tests/fixtures/sqrtss.c	2026-12-05 10:00:17.322027729 +0800
+@@ -0,0 +1,193 @@
++/* SPDX-License-Identifier: MIT */
++/* tests/fixtures/sqrtss.c — sqrtss/sqrtsd (f3/f2 0f 51 /r), on real hardware.
++ *
++ * Every record is a whole 128-bit destination printed byte by byte. The
++ * destination is pre-filled with a sentinel pattern and only lane 0 is
++ * replaced, so each record proves two things at once:
++ *
++ *   - the square root itself is bit-exact (the value lane), and
++ *   - the three lanes above the scalar are *preserved*, not zeroed and not
++ *     overwritten by the source (the sentinel lanes).
++ *
++ * The encodings under test are the raw bytes the lifter sees:
++ *
++ *   f3 0f 51 c1     sqrtss %xmm1,%xmm0          (register source)
++ *   f3 0f 51 01     sqrtss (%rcx),%xmm0         (m32 source, unaligned)
++ *   f2 0f 51 c9     sqrtsd %xmm1,%xmm1          (register source, dst == src)
++ *   f2 0f 51 01     sqrtsd (%rcx),%xmm0         (m64 source)
++ *
++ * The input set is chosen so a wrong implementation cannot hide: 0.0 and 1.0
++ * are fixed points, 4.0/2.0 are exact, 10.0 and 0.1 exercise the rounding
++ * (their roots are inexact), 1e30 exercises a large exponent and the largest
++ * finite float/max finite double pin the exponent range. Every input is a
++ * positive normal number, so every result is finite and correctly rounded --
++ * there is no NaN payload or denormal to disagree about between backends.
++ *
++ * The m32/m64 forms use addresses 4 mod 16 and 8 mod 16: the scalar forms
++ * never require alignment (unlike the packed m128 forms), so those loads must
++ * not raise anything.
++ *
++ * The native binary is the reference: the lifted program must print the same
++ * bytes and exit with the same code.
++ *
++ * build: gcc -nostdlib -static -no-pie -O1 -fcf-protection=none
++ */
++#define SYS_write 1
++#define SYS_exit 60
++
++/* ---- deterministic output ------------------------------------------------ */
++
++static char obuf[512];
++static unsigned int olen = 0;
++static unsigned long chk = 0;
++
++static void oflush(void)
++{
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"((long)SYS_write), "D"(1L), "S"(obuf), "d"((long)olen)
++                      : "rcx", "r11", "memory");
++    olen = 0;
++}
++
++static void ohex2(unsigned char v)
++{
++    unsigned char hi = (unsigned char)((v >> 4) & 15);
++    unsigned char lo = (unsigned char)(v & 15);
++    obuf[olen] = (char)(hi < 10 ? '0' + hi : 'a' + hi - 10);
++    olen = olen + 1;
++    obuf[olen] = (char)(lo < 10 ? '0' + lo : 'a' + lo - 10);
++    olen = olen + 1;
++    chk = chk + (unsigned long)v;
++}
++
++static void ostr(const char *s)
++{
++    while (*s != 0) {
++        obuf[olen] = *s;
++        olen = olen + 1;
++        s = s + 1;
++    }
++}
++
++static void obytes(const char *tag, unsigned int n, const unsigned char *p)
++{
++    unsigned int i = 0;
++    ostr(tag);
++    obuf[olen] = ':';
++    olen = olen + 1;
++    while (i < n) {
++        ohex2(p[i]);
++        i = i + 1;
++    }
++    obuf[olen] = '\n';
++    olen = olen + 1;
++    oflush();
++}
++
++/* ---- data ---------------------------------------------------------------- */
++
++/* 16-byte aligned buffers; the *operand* addresses below are deliberately
++ * shifted off the 16-byte boundary. */
++static float fvals[8] __attribute__((aligned(16)));
++static double dvals[4] __attribute__((aligned(16)));
++static unsigned char sent[16] __attribute__((aligned(16)));
++static unsigned char out[64] __attribute__((aligned(16)));
++
++/* ---- the encodings ------------------------------------------------------- */
++
++/* xmm0 = sentinel; xmm1 = the float at %rdx; sqrtss %xmm1,%xmm0; store 16
++ * bytes. out[0..3] is sqrt(value); out[4..15] is the sentinel above lane 0. */
++static void sqrtss_reg(unsigned int i)
++{
++    void *ps = sent, *pv = (void *)((unsigned char *)fvals + i * 4u), *po = out;
++    __asm__ volatile (".byte 0xf3,0x0f,0x6f,0x03\n\t"       /* movdqu (%rbx),%xmm0 */
++                      ".byte 0xf3,0x0f,0x10,0x0a\n\t"       /* movss (%rdx),%xmm1 */
++                      ".byte 0xf3,0x0f,0x51,0xc1\n\t"       /* sqrtss %xmm1,%xmm0 */
++                      ".byte 0x0f,0x11,0x06\n\t"            /* movups %xmm0,(%rsi) */
++                      : : "b"(ps), "d"(pv), "S"(po) : "xmm0", "xmm1", "memory");
++    obytes("fr", 16, out);
++}
++
++/* xmm0 = sentinel; sqrtss (%rcx),%xmm0 with %rcx = fvals + 1 (4 mod 16). */
++static void sqrtss_mem(void)
++{
++    void *ps = sent, *pv = (void *)((unsigned char *)fvals + 4), *po = out;
++    __asm__ volatile (".byte 0xf3,0x0f,0x6f,0x03\n\t"
++                      ".byte 0xf3,0x0f,0x51,0x01\n\t"       /* sqrtss (%rcx),%xmm0 */
++                      ".byte 0x0f,0x11,0x06\n\t"
++                      : : "b"(ps), "c"(pv), "S"(po) : "xmm0", "memory");
++    obytes("fm", 16, out);
++}
++
++/* xmm0 = sentinel; xmm1 = the double at %rdx; sqrtsd %xmm1,%xmm0. */
++static void sqrtsd_reg(unsigned int i)
++{
++    void *ps = sent, *pv = (void *)((unsigned char *)dvals + i * 8u), *po = out;
++    __asm__ volatile (".byte 0xf3,0x0f,0x6f,0x03\n\t"
++                      ".byte 0xf2,0x0f,0x10,0x0a\n\t"       /* movsd (%rdx),%xmm1 */
++                      ".byte 0xf2,0x0f,0x51,0xc1\n\t"       /* sqrtsd %xmm1,%xmm0 */
++                      ".byte 0x0f,0x11,0x06\n\t"
++                      : : "b"(ps), "d"(pv), "S"(po) : "xmm0", "xmm1", "memory");
++    obytes("dr", 16, out);
++}
++
++/* xmm0 = sentinel; sqrtsd (%rcx),%xmm0 with %rcx = dvals + 1 (8 mod 16). */
++static void sqrtsd_mem(void)
++{
++    void *ps = sent, *pv = (void *)((unsigned char *)dvals + 8), *po = out;
++    __asm__ volatile (".byte 0xf3,0x0f,0x6f,0x03\n\t"
++                      ".byte 0xf2,0x0f,0x51,0x01\n\t"       /* sqrtsd (%rcx),%xmm0 */
++                      ".byte 0x0f,0x11,0x06\n\t"
++                      : : "b"(ps), "c"(pv), "S"(po) : "xmm0", "memory");
++    obytes("dm", 16, out);
++}
++
++int _start(void)
++{
++    unsigned int i = 0;
++    while (i < 16) {
++        sent[i] = (unsigned char)(0xa0u + i);
++        i = i + 1;
++    }
++    /* Positive normals only: 0, 1, 4, 2, 10, 0.1, largest float, 1e30. */
++    fvals[0] = 0.0f;
++    fvals[1] = 1.0f;
++    fvals[2] = 4.0f;
++    fvals[3] = 2.0f;
++    fvals[4] = 10.0f;
++    fvals[5] = 0.1f;
++    fvals[6] = 3.4028234663852886e38f;
++    fvals[7] = 1.0e30f;
++    dvals[0] = 0.0;
++    dvals[1] = 2.0;
++    dvals[2] = 1.0e300;
++    dvals[3] = 0.1;
++
++    /* One record per value: the register form walks the array lane by lane. */
++    i = 0;
++    while (i < 8) {
++        sqrtss_reg(i);
++        i = i + 1;
++    }
++    sqrtss_mem();
++
++    i = 0;
++    while (i < 4) {
++        sqrtsd_reg(i);
++        i = i + 1;
++    }
++    sqrtsd_mem();
++
++    ostr("chk:");
++    ohex2((unsigned char)(chk & 0xffUL));
++    ostr("\n");
++    oflush();
++
++    __asm__ volatile ("syscall"
++                      :
++                      : "a"((long)SYS_exit), "D"((long)(chk & 0xffUL))
++                      : "rcx", "r11", "memory");
++    return 0;
++}
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=*.log' callseed-check/tests/insns.sh x64lang-sse/tests/insns.sh
+--- callseed-check/tests/insns.sh	2026-12-02 10:46:34.673428813 +0800
++++ x64lang-sse/tests/insns.sh	2026-12-05 10:00:58.619142340 +0800
+@@ -14,6 +14,10 @@
+ # ud2/int3 dies with SIGILL/SIGTRAP (132/133), while the lifted runtime reports
+ # every guest trap through @__x64_trap and exits 132.
+ #
++# A differential may also carry a wasm32 leg (differential_wasm): the same
++# lifted IR is linked for wasm32 and run through tests/run_host.mjs, so the
++# fixture proves the encoding on both backends and not only on the host.
++#
+ # Every compiler, lifter, verifier, linker and test-execution is serialised
+ # with flock /tmp/x64lang-verify.lock: the other M1 workers build and test in
+ # this repository at the same time.
+@@ -27,6 +31,7 @@
+ GCC=${GCC:-gcc}
+ CLANG=${CLANG:-clang}
+ OPT=${OPT:-opt}
++NODE=${NODE:-node}
+ LOCK=${LOCK:-/tmp/x64lang-verify.lock}
+ BUILD=build
+ FIXTURES="$BUILD/fixtures"
+@@ -244,6 +249,54 @@
+     fi
+ }
+ 
++# differential_wasm <tag>: the cross-backend half of `differential`. After the
++# fixture has been lifted and linked natively, link the same IR for wasm32 and
++# run it through the real Node host, requiring the native fixture's stdout
++# bytes and exit status. A lane definition that only holds because clang picked
++# one host vector lowering shows up here as a byte difference; there is no
++# "skip if node is missing" -- the M3/M4 gates already require node.
++differential_wasm() {
++    local tag=$1
++    local native_rc=0
++    local wasm_ok=0
++    if [ ! -f "$BUILD/$tag.ll" ] || [ ! -f "$BUILD/$tag.native.out" ]; then
++        bad "$tag: the native differential did not produce the reference to compare against"
++        return 1
++    fi
++    say "$tag: the same lift on wasm32 through the real Node host"
++    if ! command -v "$NODE" >/dev/null; then
++        bad "$tag: missing node ($NODE) for the wasm32 leg"
++        return 1
++    fi
++    if ! lock ./scripts/build-wasm.sh "$FIXTURES/$tag" "$BUILD/$tag.wasm" \
++            >"$BUILD/$tag-wasm.log" 2>&1; then
++        cat "$BUILD/$tag-wasm.log"
++        bad "$tag: build-wasm.sh could not build the wasm32 artifact"
++        return 1
++    fi
++    ok "build-wasm.sh produced $BUILD/$tag.wasm"
++    lock "$FIXTURES/$tag" >/dev/null 2>/dev/null || native_rc=$?
++    if lock "$NODE" tests/run_host.mjs "$BUILD/$tag.wasm" \
++            --expect-exit "$native_rc" --expect-out "$BUILD/$tag.native.out" \
++            --save-out "$BUILD/$tag.wasm.out" \
++            >"$BUILD/$tag-wasm-run.log" 2>&1; then
++        wasm_ok=1
++    fi
++    if [ "$wasm_ok" -eq 1 ]; then
++        ok "$tag: wasm32 exits $native_rc with the native stdout bytes"
++    else
++        sed 's/^/     /' "$BUILD/$tag-wasm-run.log" | head -20
++        bad "$tag: the wasm32 leg disagrees with the native reference"
++        return 1
++    fi
++    if cmp -s "$BUILD/$tag.native.out" "$BUILD/$tag.wasm.out"; then
++        ok "$tag: wasm32 stdout is byte-for-byte the native stdout"
++    else
++        bad "$tag: wasm32 and native stdout differ"
++        diff -u "$BUILD/$tag.native.out" "$BUILD/$tag.wasm.out" | head -40
++    fi
++}
++
+ # lifted_only <tag> <heading> <fixture.c> <want status>
+ # For a fixture whose native and lifted *values* cannot agree (rdtsc is a
+ # monotonic nanosecond model on the lifted side and hardware TSC natively), the
+@@ -292,6 +345,29 @@
+ # record proves the encoded source register is left untouched.
+ differential xorpd "SSE xorps/xorpd" tests/fixtures/xorpd.c
+ 
++# --- 1b2. the SSE lane-shuffle differential -------------------------------
++# 0f c6 /r ib (shufps) at the four lane selections 0x00/0x1b/0x4e/0xff, in
++# both operand forms: the low two lanes come from the destination, the high
++# two from the source, and every 32-bit lane of the "mix" set is a distinct
++# pattern so a wrong lane index (or a byte-level instead of dword-level
++# shuffle) prints a different record than the native run. The two intrinsic
++# records cover what gcc emits for _mm_shuffle_ps. The src records prove the
++# encoded source register is left untouched, and the wasm32 leg proves the
++# lane definition on the second backend as well.
++differential shufps "SSE shufps" tests/fixtures/shufps.c
++differential_wasm shufps
++
++# --- 1b3. the SSE scalar square-root differential ------------------------
++# f3 0f 51 / f2 0f 51 (sqrtss/sqrtsd) with a sentinel-prefilled destination, so
++# every record proves both the correctly-rounded root in lane 0 and that the
++# three lanes above the scalar are preserved. The inputs are positive normals
++# only (fixed points, exact roots, inexact roots, the largest finite float and
++# a large exponent), and the memory forms use 4/8 mod 16 addresses: the scalar
++# forms must not raise the packed 16-byte alignment trap. The wasm32 leg runs
++# the same IR through the second backend.
++differential sqrtss "SSE sqrtss/sqrtsd" tests/fixtures/sqrtss.c
++differential_wasm sqrtss
++
+ # --- 1c. the accumulator-immediate differential ---------------------------
+ # 04/0c/14/1c/24/2c/34/3c/a8 and their wide forms: the whole immediate family
+ # at every width, with carry-in for adc/sbb and the REX.W imm32 sign-extension.
