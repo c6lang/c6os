@@ -29,8 +29,10 @@ Companion documents:
 
 **Recommendation:** build H1 now (it is the smallest change that makes `^C` and a
 real `Killed` status work for any instrumentable module, in the architecture that
-exists today), put H2 behind a feature detect on top of it, and keep per-app
-Workers as the long-term model — H1 does **not** replace them (see §9).
+exists today), put H2 behind a feature detect on top of it, and **instrument at
+install time with a content-keyed cache** rather than on every launch (§9). Per-app
+Workers are not part of the plan (§8 decision); the watchdog stays as the last
+resort for modules H1 cannot instrument.
 
 ---
 
@@ -458,14 +460,12 @@ that exists:
 It does **not** give: isolation from a hostile module (it can `catch_all`, it can
 call our imports directly, it can rewrite its own memory), a way to kill an EH
 module, memory/CPU accounting per process, or protection for a module whose
-instrumentation fails. Those are the reasons per-app Workers remain the right
-long-term model — the two are complementary, not alternatives:
-
-* **H1's check import is the SIGKILL/SIGINT *policy* channel** and works inside
-  whatever container the app runs in. Under a per-app Worker it becomes the
-  graceful SIGINT path, with `terminate()` as SIGKILL.
-* **A per-app Worker is the only hard boundary** (uncooperative/EH modules,
-  third-party wasm, a wedged host import) and the only way to overlap two guests.
+instrumentation fails. A per-app Worker would give the hard boundary back, but it
+is **not** being built (§8 decision): we accept these limits, and the
+module-level gaps are covered by the session watchdog (honest notice + explicit
+restart) rather than by isolation. The two are complementary in principle —
+H1's check import is the SIGKILL/SIGINT *policy* channel, a per-app Worker would
+be the *hard boundary* — but only the policy channel pays for itself here.
 
 ### Concrete first PR (small, testable)
 
@@ -492,7 +492,47 @@ long-term model — the two are complementary, not alternatives:
    runs afterwards) and keep `eh.wasm` as the documented
    known-limitation/escalation case.
 
-## 9. What this does not prove
+## 9. Install once, not rewrite per launch
+
+The first PR above instruments "at first load". That is the wrong *trigger* even
+when the mechanism is right: a 1.6 MB app costs ~3.3 s and the lifted guest
+~25 s per cold launch, and every reload of the page pays it again because the
+guest memfs is memory. Treat instrumentation as an **installation step** with a
+cache keyed on content, so a given module is rewritten at most once per
+instrumenter revision:
+
+* **Key**: `sha256(raw module)` + `instrumenter_rev` + the policy parameters that
+  change the emitted code (`--budget-block K`, block granularity). Anything else
+  (slice length, timeout, kill policy) is runtime state and must **not**
+  invalidate the cache.
+* **Cache**: an OPFS directory (`/c6os/budget/`) holding `<key>.wasm` plus an
+  `index.json` with `{rawSha, rawBytes, instrSha, instrBytes, loops, rev, ms,
+  status}`. OPFS survives reload, `apk add` and reboot of the guest, which the
+  memfs does not; a side copy under `/usr/lib/c6os/budget/` (or the image) keeps
+  it visible and testable from inside the guest.
+* **Install points**: (a) `apk add` / package unpack — instrument each `*.wasm`
+  the package installs, before the first `execve`; (b) a host-directory drop —
+  instrument on first execution and cache; (c) image build — pre-instrument the
+  apps we ship, so the browser never rewrites anything at boot, and pin raw +
+  instrumented sha in `docs/PROVENANCE.md`.
+* **Runner**: `linux-host.mjs` loads the cached instrumented bytes on the key
+  match; on a miss it instruments once (with the boot-loader progress UI, not a
+  frozen page), writes the cache, then instantiates. On a rewriter rejection it
+  records `status: "unsupported"` in the index and runs the raw module with the
+  watchdog as the only recovery — it must **not** retry the rewrite on every
+  launch.
+* **Idempotency**: the rewriter stamps a `c6os.budget` custom section with the
+  rev; an already-instrumented module is passed through untouched (that is also
+  what makes the image path and the runtime path safe to mix).
+* **Invalidation**: bumping `instrumenter_rev` wipes the cache once; the index
+  records the rev per entry so a mixed cache is never silently used.
+* **Tests that make it real**: boot twice and assert **zero** rewrites on the
+  second boot and on the second run of the same app; assert the cache hit is
+  what `execve` instantiated (same `instrSha`); assert a rev bump invalidates
+  exactly once; assert `unsupported` is sticky; and report the cache's bytes on
+  disk against the OPFS quota.
+
+## 10. What this does not prove
 
 * No real infinite-loop **ELF** ran on `web/x64-alpine` — that page cannot run one
   (every `execve` starts the same lifted module, no ELF loader,
