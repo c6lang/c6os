@@ -211,6 +211,8 @@ snapshot=25.8MB`），子进程随后以 `exit=2` 退出，父进程打印
 | `smoke-pipe2-node.mjs --dist …` | PASS |
 | `tests/x4d/test-x4d.mjs` | PASS（`forkCount=1 execCount=1 wait4Status=0`） |
 | `check-pty-shell-node.mjs` | PASS（27 assertions） |
+| `make check-node-suites` | PASS 12/12（105.4 s，与旧件同套） |
+| 浏览器整页 `web/x64-alpine/tests/check-full-page.mjs` | PASS（91 image entries，COI isolated，0 reloads） |
 
 外加 fork-after-fork 压力：50 次 `echo $i | cat`（100 fork / 50 exec）、
 `sh -c 'sh -c "echo deep"'`、三层 `exec` 链、`ls | sort | head`、以及
