@@ -44,7 +44,7 @@ Artifacts:
 | file | bytes | sha256 |
 |---|---:|---|
 | `web/x64-alpine/build/busybox-sh-uya.wasm` | 1,822,611 | `8dba04f6d59237ac1547260666736c0a0cc355d82511d6fd451ce30a89fcc253` |
-| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 457,599 | `e79fe5fc7bdd4c9ea09a27a0d9ce48ad3e5b764cfceaf92d38aa1a1fe9884dbc` |
+| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 515,479 | `77d27fc9e785737d5ae1ba9c099ee8adfdc9a4884451424cda50407f1d23cc93` |
 | `web/x64-alpine/build/uya-agent-tui.wasm` | 44,805,228 | `e6af2920f11c28c6c0cd9cf057617f6227ed55e22aa0a1d23772d8d373332be5` |
 
 ## Honest boundaries

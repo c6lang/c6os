@@ -86,8 +86,8 @@ Node path, with the same `linux.syscall` ABI and no fabricated successes:
   of aborting on `hlt`; `84a69ad` rebuilds the guest. Final artifacts are guest
   1,822,611 B sha256
   `8dba04f6d59237ac1547260666736c0a0cc355d82511d6fd451ce30a89fcc253`
-  and kernel 457,599 B sha256
-  `e79fe5fc7bdd4c9ea09a27a0d9ce48ad3e5b764cfceaf92d38aa1a1fe9884dbc`.
+  and kernel 515,479 B sha256
+  `77d27fc9e785737d5ae1ba9c099ee8adfdc9a4884451424cda50407f1d23cc93`.
 - Real shell pipeline acceptance is now recorded by
   `web/x64-alpine/tests/smoke-pipe2-node.mjs`: builtin `echo hi | cat` prints
   a single `hi`, has no `guest trap`/`EAGAIN`, and the shell prompt continues.

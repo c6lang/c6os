@@ -25,7 +25,7 @@ Pages root page and is served under the repository project prefix:
     build/uya-agent-tui.wasm.gz         gzip-only uya-agent TUI, soft MMU (11,267,624 B)
     image/manifest.json                 c6os-x64-alpine-image/1 manifest
     image/image.bin                     Alpine minirootfs image blob (8.3 MB)
-    c6os/build/wasm-load/c6os.wasm      canonical c6os kernel (457,599 B)
+    c6os/build/wasm-load/c6os.wasm      canonical c6os kernel (515,479 B)
 
 The shell path is the **X4d real process model**: ash uses real
 `clone`/`fork`/`vfork`, `execve` and `wait4`; every guest process has its own
@@ -199,7 +199,7 @@ GitHub 100 MiB per-file limit); the `.gz` is what the Worker fetches and inflate
 
     busybox-sh-uya.wasm     9dcaf0927640a8cc58c29f7e6bf5cd6b0bad401bfdd5e5b67e4c8c33e87bbe53
     uya-agent-tui.wasm.gz   1f63000199096873dfea1bf0211a69b24b009b169f10df3824d121391c783f43
-    c6os.wasm               e79fe5fc7bdd4c9ea09a27a0d9ce48ad3e5b764cfceaf92d38aa1a1fe9884dbc
+    c6os.wasm               77d27fc9e785737d5ae1ba9c099ee8adfdc9a4884451424cda50407f1d23cc93
     manifest.json           c7722ca87b34680aaff29fb7db26a4e6e30d3289b445f5f1ef605e26eb46f62e
     image.bin               64327505bcfc30c828e68a3f1015f269ff50645747dd6803887eb0fcd521e7b1
 
