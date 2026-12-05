@@ -23,7 +23,7 @@
 <!-- provenance:table:begin -->
 | artifact | bytes | sha256 |
 | --- | ---: | --- |
-| `web/x64-alpine/build/busybox-sh-uya.wasm` | 11,345,262 | `fcd73ab92ee01543678b9142452b6d849be14d6478704d9b62055b51e2a943b1` |
+| `web/x64-alpine/build/busybox-sh-uya.wasm` | 11,346,722 | `a71cb6bd958f0964e3c14b804b40b99d6a22aef3d09fc731335e8443edad5a73` |
 | `web/x64-alpine/build/uya-agent-tui.wasm.gz` | 15,769,072 | `413d1823fc3de6738f7a95992808e0e5c6a8fdb826c8765a4438997125e38762` |
 | `build/uya-agent-tui.wasm` (inflated from the shipped `.gz`; not committed) | 172,940,902 | `5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067` |
 | `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 540,161 | `f89e9a747562b760b20c3a49989e3d35bd48c3e23a094be2e40c6bc5ff14f998` |

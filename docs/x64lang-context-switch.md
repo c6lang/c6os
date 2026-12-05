@@ -77,7 +77,12 @@ trampoline，运行时实现：
 - `throw x64_ctxswitch`。
 
 `longjmp` 可以走同一机制的简化版（它只需要回卷+跳），但先别动：
-setjmp/longjmp 现在能用，改动要单独一轮验证。
+平铺（flat/preempt）客户机的 longjmp 已经在 `preempt-sched` 系列里单独修过
+——它不改 member 12 的语义，而是在 setjmp 调用点把 `{ret_top, expected, rsp}`
+记进 `@x64_ljsave`、由 `x64lj<addr>` 续点恢复返回栈深度
+（`docs/x64lang-preemption.md` §1.1）。注意本系列把 member 12 当作 `floating`
+标志，和那边的 `ret_top` 抢同一个成员：两系列不能直接叠加，合流时得先把
+`floating` 挪到别的成员。
 
 ## 收益
 

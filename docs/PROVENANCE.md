@@ -84,15 +84,15 @@ the human record for the same data.
     {
       "id": "guest-x64-alpine-busybox",
       "path": "web/x64-alpine/build/busybox-sh-uya.wasm",
-      "bytes": 11345262,
-      "sha256": "fcd73ab92ee01543678b9142452b6d849be14d6478704d9b62055b51e2a943b1",
-      "what": "x64lang-lifted Alpine BusyBox 1.38.0 ash + applets (x86_64 -> wasm32), soft MMU, X4d fork/execve/wait4, signal engine, sendmsg/recvmsg DNS path, flat call/ret stack + preemption points; **no asyncify instrumentation** (retired 2026-12-05, see docs/x64lang-asyncify-retirement.md)",
+      "bytes": 11346722,
+      "sha256": "a71cb6bd958f0964e3c14b804b40b99d6a22aef3d09fc731335e8443edad5a73",
+      "what": "x64lang-lifted Alpine BusyBox 1.38.0 ash + applets (x86_64 -> wasm32), soft MMU, X4d fork/execve/wait4, signal engine, sendmsg/recvmsg DNS path, flat call/ret stack + preemption points, setjmp/longjmp return-stack reconciliation (`@x64_ljsave`), `uname(2)`; **no asyncify instrumentation** (retired 2026-12-05, see docs/x64lang-asyncify-retirement.md)",
       "record": {
         "source_tree": "/tmp/sig-verify/base/x64lang (content-pinned snapshot, not a git checkout; the canonical ~/x64lang tree cannot build this guest) + the patch series in tools/x64lang/patches applied in the documented order (softmmu-ceiling-windows, flat-call-stack, preempt-sched, msg-sendmsg-recvmsg, sigframe-rsp-parity; signal-engine is already in the snapshot)",
         "source_commit": "snapshot identified by content: wasm/x64_runtime.c dd4a2f31…, wasm/x64_mmu.c c99fa0ce…, src/x64/lift.c6 1360b5e2…, build/x64lang 710f6581…; canonical x64lang main is 0e7770b760855a3700b4a21e37e368e04a0411ee (no wasm/x64_mmu.c, 0 X64_SOFT_MMU)",
         "toolchain": "clang/wasm-ld 19.1.4 (Deepin, /usr/lib/llvm-19/bin), node v24.13.1",
         "build_command": "<patched tree>/build/x64lang /tmp/guest-tty/busybox-tty-lift.elf -o busybox-p.ll --lift-all --soft-mmu --preempt --preempt-block 256 --preempt-retstack 65536 --no-cache && sh tools/x64lang/build-guest-fast.sh --ir busybox-p.ll --out web/x64-alpine/build/busybox-sh-uya.wasm --opt O1 --split 0 --jobs 8 --runtime-dir <patched tree>/wasm --preempt",
-        "measured": "191.8 s for the IR compile stage (one clang -O1 pass over 113 MB of IR); no wasm-opt --asyncify stage (that pass alone was ~260 s). --split 0 is mandatory: llvm-split rejects `musttail call void @__x64_call(i64, ptr)` with mismatched parameter counts",
+        "measured": "182.9 s for the IR compile stage (one clang -O1 pass over 113 MB of IR) and 4.5 s for the wasm-opt -O1 post pass on a cold object cache (188.5 s total); a runtime-only change relinks in 5.8 s off the same IR object. No wasm-opt --asyncify stage (that pass alone was ~260 s). --split 0 is mandatory: llvm-split rejects `musttail call void @__x64_call(i64, ptr)` with mismatched parameter counts",
         "inputs": [
           {
             "path": "/tmp/guest-tty/busybox-tty-lift.elf",
@@ -103,10 +103,10 @@ the human record for the same data.
           },
           {
             "path": "/tmp/fold/busybox-p.ll",
-            "bytes": 113516029,
-            "sha256": "01192a464d1b85d60e5fbe7b5f9fb36758ce6f00e1ab0c7aee9f44a89a7ae8bb",
+            "bytes": 113531711,
+            "sha256": "bea018efeb6e28f1646415cfd789d9382d202398ce72d4960cc9d8fc7b506012",
             "location": "external",
-            "note": "113,516,029 B of LLVM IR with preemption points baked in; byte-identical whether produced in /tmp/fold or /tmp/preempt2"
+            "note": "113,531,711 B of LLVM IR with preemption points, the @x64_ljsave records and the flat longjmp dispatcher rows baked in; deterministic for the same lifter and inputs"
           },
           {
             "path": "/tmp/sig-verify/base/x64lang/wasm/x64_runtime.c",
@@ -130,11 +130,11 @@ the human record for the same data.
             "note": "lifter source (bytes not recorded)"
           },
           {
-            "path": "/tmp/preempt2/tree/build/x64lang",
-            "bytes": 15143608,
-            "sha256": "81c5a7f4f9f47a802f5965731ed7c79131fbe4c032d6c6ed46c578886457094b",
+            "path": "/tmp/ljfix/tree/build/x64lang",
+            "bytes": 15211168,
+            "sha256": "6577fbf3ae590479f7c1633502ae5b6612564982829a61a6f03068ee3c31efd2",
             "location": "external",
-            "note": "patched lifter binary that produced the IR (base snapshot + the five patches)"
+            "note": "patched lifter binary that produced the IR (base snapshot + the five patches, including the setjmp/longjmp return-stack reconciliation)"
           },
           {
             "path": "tools/x64lang/patches/flat-call-stack.patch",
@@ -145,10 +145,10 @@ the human record for the same data.
           },
           {
             "path": "tools/x64lang/patches/preempt-sched.patch",
-            "bytes": 81384,
-            "sha256": "6e0cfec0f9a6755563701d2619233bf0b182c8a737e752c768aafca67a7b5891",
+            "bytes": 94915,
+            "sha256": "9d3033dcbd557f1bc89c0ea69e3b69d1afe3724e66377e149743a55916efa0a5",
             "location": "repo",
-            "note": "applies after flat-call-stack; periodic scheduler, SIGALRM wall timer, per-task return stacks, and the fork fix (syscall result published after the flat-unwind check)"
+            "note": "applies after flat-call-stack; periodic scheduler, SIGALRM wall timer, per-task return stacks, setjmp/longjmp return-stack reconciliation (@x64_ljsave; a longjmp resumes a frame whose abandoned call chain never popped the return stack), the uname(63) syscall, and the fork fix (syscall result published after the flat-unwind check)"
           },
           {
             "path": "tools/x64lang/patches/msg-sendmsg-recvmsg.patch",
@@ -281,7 +281,7 @@ the human record for the same data.
             "bytes": 17327,
             "sha256": "bdc9b35d026f7405391ee4f48011acf928d20aaa4bd78f6717d405caad716076",
             "location": "repo",
-            "note": "same builder as the guest; the builder\u2019s later edits only add the --preempt and --split-0 handling, and the agent module is built with neither, so this artifact is unaffected by the revision bump (the .gz is not rebuilt here)"
+            "note": "same builder as the guest; the builder’s later edits only add the --preempt and --split-0 handling, and the agent module is built with neither, so this artifact is unaffected by the revision bump (the .gz is not rebuilt here)"
           }
         ]
       },
@@ -511,24 +511,34 @@ describes.  Two facts are worth repeating here because they are load-bearing:
 # 1. baseline: /tmp/sig-verify/base/x64lang (wasm/x64_runtime.c dd4a2f31…,
 #    wasm/x64_mmu.c c99fa0ce…, built lifter build/x64lang 710f6581…)
 # 2. patch series on that snapshot, in this order:
-patch -p1 < tools/x64lang/patches/msg-sendmsg-recvmsg.patch    # 04d33f9c…
+patch -p1 < tools/x64lang/patches/softmmu-ceiling-windows.patch
+patch -p1 < tools/x64lang/patches/flat-call-stack.patch
+patch -p1 < tools/x64lang/patches/preempt-sched.patch          # 9d3033dc…
+patch -p1 < tools/x64lang/patches/msg-sendmsg-recvmsg.patch     # 04d33f9c…
 patch -p1 < tools/x64lang/patches/sigframe-rsp-parity.patch     # 5f116d8a…
-#    (signal-engine.patch, 33d215d6…, is already applied in the snapshot)
-# 3. link the pinned IR with the runtime above:
+#    (signal-engine.patch, 33d215d6…, is already applied in the snapshot;
+#     ctxswitch-setcontext.patch is a separate wasm-EH series, not part of this
+#     chain — see docs/x64lang-context-switch.md)
+# 3. lift and link from the patched tree (no asyncify stage any more):
+<patched tree>/build/x64lang /tmp/guest-tty/busybox-tty-lift.elf \
+    -o /tmp/fold/busybox-p.ll --lift-all --soft-mmu --preempt \
+    --preempt-block 256 --preempt-retstack 65536 --no-cache
 sh tools/x64lang/build-guest-fast.sh \
-  --ir /tmp/guest-tty/busybox-tty-layout.ll \
+  --ir /tmp/fold/busybox-p.ll \
   --out web/x64-alpine/build/busybox-sh-uya.wasm \
-  --opt Oz --split auto --jobs 8 \
-  --runtime-dir /tmp/sig-verify/base/x64lang/wasm \
-  --asyncify --cache-dir /tmp/sig/cache
+  --opt O1 --split 0 --jobs 8 \
+  --runtime-dir <patched tree>/wasm --preempt
 ```
 
-`--split auto` is part of the recipe: the builder salts its object-cache keys
-with the raw `--split` argument, so `--split 0` recompiles the 102.6 MB IR and
-produces a functionally equivalent but byte-different module.  The measured run
-is 301.8 s with all three object-cache entries (`IR`, `x64_runtime`,
-`x64_mmu`) HITs, and it reproduces the shipped 11,060,056 B /
-`3ac7e279…` byte for byte.
+`--split 0` is mandatory: `llvm-split` rejects `musttail call void
+@__x64_call(i64, ptr)` on the flat call stack, and the builder salts its
+object-cache keys with the raw `--split` argument, so any other value produces
+a functionally equivalent but byte-different module.  The whole chain was rerun
+from the snapshot above while landing the `@x64_ljsave` fix: the five patches
+apply cleanly in that order, the rebuilt lifter is 15,211,168 B /
+`6577fbf3…`, the runtime is `7e0859b3…`, the relift is 113,531,711 B /
+`bea018ef…`, and a relink off the cached IR object reproduces the shipped
+11,346,722 B / `a71cb6bd…` byte for byte in 5.0 s.
 
 ### Agent rebuild recipe
 

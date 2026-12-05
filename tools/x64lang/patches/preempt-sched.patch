@@ -1,6 +1,6 @@
 diff -ruN x64lang-flat/scripts/build-wasm.sh x64lang-preempt/scripts/build-wasm.sh
---- x64lang-flat/scripts/build-wasm.sh	2026-12-04 00:03:12.208413604 +0800
-+++ x64lang-preempt/scripts/build-wasm.sh	2026-12-05 17:02:28.655972317 +0800
+--- x64lang-flat/scripts/build-wasm.sh	2026-12-05 19:11:53.797022676 +0800
++++ x64lang-preempt/scripts/build-wasm.sh	2026-12-05 19:11:53.800022686 +0800
 @@ -32,6 +32,11 @@
  # guest loads/stores resolve through a per-process page table. The default
  # build never sees either the flag or the extra source file.
@@ -103,8 +103,8 @@ diff -ruN x64lang-flat/scripts/build-wasm.sh x64lang-preempt/scripts/build-wasm.
      add_cc -DX64_SOFT_MMU=1
      EXTRA_C="$ROOT/wasm/x64_mmu.c
 diff -ruN x64lang-flat/src/main.c6 x64lang-preempt/src/main.c6
---- x64lang-flat/src/main.c6	2026-12-04 00:01:20.878623303 +0800
-+++ x64lang-preempt/src/main.c6	2026-12-05 17:02:28.656972319 +0800
+--- x64lang-flat/src/main.c6	2026-12-05 19:11:53.797022676 +0800
++++ x64lang-preempt/src/main.c6	2026-12-05 19:11:53.800022686 +0800
 @@ -46,6 +46,15 @@
      bool lift_all;
      /* X2d opt-in: emit the software-MMU access path. */
@@ -260,8 +260,8 @@ diff -ruN x64lang-flat/src/main.c6 x64lang-preempt/src/main.c6
              return fail_input(c->input, "cannot lift", ex.msg);
          };
 diff -ruN x64lang-flat/src/x64/lift/dispatch.c6 x64lang-preempt/src/x64/lift/dispatch.c6
---- x64lang-flat/src/x64/lift/dispatch.c6	2026-12-05 17:43:27.252665348 +0800
-+++ x64lang-preempt/src/x64/lift/dispatch.c6	2026-12-05 17:02:28.656972319 +0800
+--- x64lang-flat/src/x64/lift/dispatch.c6	2026-12-05 19:11:53.797022676 +0800
++++ x64lang-preempt/src/x64/lift/dispatch.c6	2026-12-05 19:11:53.800022686 +0800
 @@ -328,6 +328,33 @@
      try x64.machine.line(l, "entry:");
      try x64.machine.line(l, "  %st = alloca %x64.state, align 8");
@@ -388,7 +388,30 @@ diff -ruN x64lang-flat/src/x64/lift/dispatch.c6 x64lang-preempt/src/x64/lift/dis
      try x64.machine.line(l, f"  switch i64 {ir.ref_tmp(pc)}, label %{ir.ref_label(l->insns[0].addr)} [");
      u32 li = 0;
      while (li < l->ninsn) {
-@@ -526,8 +617,25 @@
+@@ -521,13 +612,46 @@
+                 try x64.machine.branch_to(l, ins->addr);
+             if (lf_is_setjmp_cont(l, ins->addr)) {
+                 try x64.machine.line(l, f"x64lj{ir.ref_hex(ins->addr, 16)}:");
+-                u32 ep = x64.machine.expected_ptr(l);
+-                try x64.machine.line(l, f"  store i64 -1, ptr {ir.ref_tmp(ep)}");
++                isize site = x64.machine.setjmp_cont_index(l, ins->addr);
++                if (x64.machine.flat_call_enabled() && site >= 0) {
++                    /* A longjmp arrives here without executing the abandoned
++                     * frames' `ret`s, so the return stack is deeper than this
++                     * frame: put back the top and the expected return address
++                     * the setjmp call site recorded (x64.machine.emit_lj_save).
++                     * Without it the next `ret` compares the abandoned chain's
++                     * entry against this frame's return address and traps
++                     * reason 8. */
++                    try x64.machine.emit_lj_restore(l, (u32)site);
++                } else {
++                    /* The wasm-frame model keeps the caller's expected value in
++                     * an SSA temporary that the longjmp path never restores, so
++                     * the resumed frame's `ret` has to accept [%rsp] without
++                     * checking it: the sentinel is that permission. */
++                    u32 ep = x64.machine.expected_ptr(l);
++                    try x64.machine.line(l, f"  store i64 -1, ptr {ir.ref_tmp(ep)}");
++                }
                  try x64.machine.line(l, f"  br label %{ir.ref_label(ins->addr)}");
              }
              try x64.machine.line(l, f"{ir.ref_label(ins->addr)}:");
@@ -416,7 +439,7 @@ diff -ruN x64lang-flat/src/x64/lift/dispatch.c6 x64lang-preempt/src/x64/lift/dis
              open = 1;
          }
          try x64.lower.emit_insn(l, ins);
-@@ -639,6 +747,16 @@
+@@ -639,6 +763,16 @@
      if (leaders == 0)
          return err(x64.machine.OOM, diag.plain("out of memory for the block leaders"));
      defer free(leaders);
@@ -433,7 +456,7 @@ diff -ruN x64lang-flat/src/x64/lift/dispatch.c6 x64lang-preempt/src/x64/lift/dis
      Fixup *fixups = calloc((usize)insn_cap, sizeof(Fixup));
      if (fixups == 0)
          return err(x64.machine.OOM, diag.plain("out of memory for the fixup table"));
-@@ -657,6 +775,7 @@
+@@ -657,6 +791,7 @@
      defer free(p->skips);
      Lifter l = {0};
      try lf_init_prog(p, lk, out, &l, insns, leaders, fixups);
@@ -442,9 +465,53 @@ diff -ruN x64lang-flat/src/x64/lift/dispatch.c6 x64lang-preempt/src/x64/lift/dis
      try lf_collect_entry(p);
      try lf_discover(p, lift_all);
 diff -ruN x64lang-flat/src/x64/lift/scan.c6 x64lang-preempt/src/x64/lift/scan.c6
---- x64lang-flat/src/x64/lift/scan.c6	2026-12-05 17:43:27.252665348 +0800
-+++ x64lang-preempt/src/x64/lift/scan.c6	2026-12-05 17:02:28.656972319 +0800
-@@ -331,6 +331,17 @@
+--- x64lang-flat/src/x64/lift/scan.c6	2026-12-05 19:11:53.798022679 +0800
++++ x64lang-preempt/src/x64/lift/scan.c6	2026-12-05 19:11:53.800022686 +0800
+@@ -208,20 +208,10 @@
+  * block leader at the return site, @__x64_call cannot resolve the longjmp
+  * target and traps reason 4 (unknown control-flow target). Marking only the
+  * continuation of an identified setjmp call keeps every other unknown target a
+- * hard error: the set of names below is exactly the entry points a longjmp can
++ * hard error: `setjmp`/`_setjmp`/`__setjmp`/`sigsetjmp`/`__sigsetjmp`
++ * (x64.machine.setjmp_name) is exactly the set of entry points a longjmp can
+  * name. The fixup carries the sanitized target symbol, so no address is
+  * guessed and no unrelated call is widened. */
+-static bool lf_setjmp_name(const char *name)
+-{
+-    if (name == 0)
+-        return 0;
+-    return strcmp(name, "setjmp") == 0
+-        || strcmp(name, "_setjmp") == 0
+-        || strcmp(name, "__setjmp") == 0
+-        || strcmp(name, "sigsetjmp") == 0
+-        || strcmp(name, "__sigsetjmp") == 0;
+-}
+-
+ static void lf_note_setjmp_cont(Lifter *l, u64 addr)
+ {
+     u32 i = 0;
+@@ -245,16 +235,12 @@
+     return 0;
+ }
+ 
++/* x64.machine.setjmp_call_cont owns the name list: the leader marking here and
++ * the return-stack record the call site emits (emit_lj_save) have to agree on
++ * exactly which calls are setjmp calls. 0 means "not one of them". */
+ static bool lf_setjmp_call(Lifter *l, Insn *ins)
+ {
+-    if (ins->mnem != M_CALL || ins->dst.kind != K_REL)
+-        return 0;
+-    if (ins->fixup == x64.machine.fixup_none())
+-        return 0;
+-    Fixup *fx = x64.machine.fixup_at(l, ins->fixup);
+-    if (fx == 0 || fx->kind != x64.machine.FX_FUNC)
+-        return 0;
+-    return lf_setjmp_name(fx->name);
++    return x64.machine.setjmp_call_cont(l, ins) != 0;
+ }
+ 
+ static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
+@@ -331,6 +317,17 @@
          if (x64.machine.flat_call_enabled()
              && (ins->mnem == M_CALL || ins->mnem == M_CALL_IND) && i + 1 < l->ninsn)
              l->leaders[i + 1] = 1;
@@ -462,7 +529,7 @@ diff -ruN x64lang-flat/src/x64/lift/scan.c6 x64lang-preempt/src/x64/lift/scan.c6
          /* The call to a setjmp-family function is the one place a later
           * longjmp can re-enter this function: the continuation after the call
           * becomes a dispatcher-visible block entry so the restored guest %rip
-@@ -393,6 +404,61 @@
+@@ -393,6 +390,61 @@
          }
          i++;
      }
@@ -525,8 +592,8 @@ diff -ruN x64lang-flat/src/x64/lift/scan.c6 x64lang-preempt/src/x64/lift/scan.c6
  }
  
 diff -ruN x64lang-flat/src/x64/lift.c6 x64lang-preempt/src/x64/lift.c6
---- x64lang-flat/src/x64/lift.c6	2026-12-05 17:43:27.252665348 +0800
-+++ x64lang-preempt/src/x64/lift.c6	2026-12-05 17:02:28.656972319 +0800
+--- x64lang-flat/src/x64/lift.c6	2026-12-05 19:11:53.798022679 +0800
++++ x64lang-preempt/src/x64/lift.c6	2026-12-05 19:11:53.800022686 +0800
 @@ -278,7 +278,14 @@
       * check or restore. It is appended for the same reason as members 5..10. */
      try x64.machine.line(l, "%x64.state = type { [16 x i64], i64, i64, i64, i64,");
@@ -543,7 +610,7 @@ diff -ruN x64lang-flat/src/x64/lift.c6 x64lang-preempt/src/x64/lift.c6
      try x64.machine.line(l, "");
      try x64.machine.line(l, f"@x64_mem = global [{e->image_size} x i8] zeroinitializer, align 16");
      i = 1;
-@@ -294,23 +301,48 @@
+@@ -294,23 +301,58 @@
      try ir.put(l->out, f"@x64_stack = global [{ir.ref_u64(stack_glob_size)} x i8]");
      try x64.machine.line(l, " zeroinitializer, align 16");
      if (x64.machine.flat_call_enabled()) {
@@ -568,6 +635,16 @@ diff -ruN x64lang-flat/src/x64/lift.c6 x64lang-preempt/src/x64/lift.c6
 +         * Defined here rather than in C so a build without X64_ENABLE_FORK
 +         * still links -- nothing writes it, so nothing changes. */
 +        try x64.machine.line(l, "@x64_unwind_flag = global i32 0, align 4");
++        /* The setjmp/longjmp reconciliation record (x64.machine.emit_lj_save):
++         * one {top, expected, rsp} triple per (setjmp continuation, task), so a
++         * longjmp can put the return stack back to the depth of the frame it
++         * resumed in. Nothing is emitted for a program without setjmp calls. */
++        int lj_sites = (int)l->nsetjmp_cont;
++        if (lj_sites > 0) {
++            int lj_n = lj_sites * 8 * 3;
++            try ir.put(l->out, f"@x64_ljsave = global [{lj_n} x i64]");
++            try x64.machine.line(l, " zeroinitializer, align 16");
++        }
 +    }
 +    if (x64.machine.preempt_enabled()) {
 +        /* The instruction budget, as a plain module global: the emitted check
@@ -606,9 +683,9 @@ diff -ruN x64lang-flat/src/x64/lift.c6 x64lang-preempt/src/x64/lift.c6
      u64 mmap_glob = (u64)MMAP_SIZE;
      u64 heap_size = (u64)HEAP_SIZE;
 diff -ruN x64lang-flat/src/x64/lower/int.c6 x64lang-preempt/src/x64/lower/int.c6
---- x64lang-flat/src/x64/lower/int.c6	2026-12-05 17:43:27.252665348 +0800
-+++ x64lang-preempt/src/x64/lower/int.c6	2026-12-05 17:38:52.906129524 +0800
-@@ -498,12 +498,18 @@
+--- x64lang-flat/src/x64/lower/int.c6	2026-12-05 19:11:53.798022679 +0800
++++ x64lang-preempt/src/x64/lower/int.c6	2026-12-05 19:11:53.800022686 +0800
+@@ -498,12 +498,30 @@
       * is not part of any deep guest call chain. */
      bool flat = x64.machine.flat_call_enabled() && fx->kind != x64.machine.FX_RT;
      const char *kw = flat ? "musttail " : "";
@@ -622,13 +699,26 @@ diff -ruN x64lang-flat/src/x64/lower/int.c6 x64lang-preempt/src/x64/lower/int.c6
          /* The return stack keeps the caller's member 11; read it before
           * emit_call_push overwrites the member with this call's return
           * address. */
-         if (flat)
+-        if (flat)
 -            try x64.machine.retstack_push(l);
++        if (flat) {
++            /* A setjmp call site is the only place that knows the state its
++             * continuation must resume in: the top and member 11 as they are
++             * *before* the push below. A longjmp reaches the continuation
++             * without popping the frames it skipped, so the record is what
++             * repairs the return stack (x64.machine.emit_lj_restore). */
++            u64 cont = x64.machine.setjmp_call_cont(l, ins);
++            if (cont != 0) {
++                isize site = x64.machine.setjmp_cont_index(l, cont);
++                if (site >= 0)
++                    try x64.machine.emit_lj_save(l, (u32)site);
++            }
 +            try x64.machine.retstack_push(l, ins->addr);
++        }
          saved = try x64.machine.load_expected(l);
          try x64.machine.emit_call_push(l, retaddr);
      }
-@@ -634,8 +640,10 @@
+@@ -634,8 +652,10 @@
      try x64.machine.emit_set_rip(l, addr);
      /* A leaving jcc edge is a tail call in guest terms: no return address is
       * pushed here, so the flat form can tail into the entry as well. */
@@ -640,7 +730,7 @@ diff -ruN x64lang-flat/src/x64/lower/int.c6 x64lang-preempt/src/x64/lower/int.c6
      else
          try x64.machine.line(l, f"  call void @{name}(ptr %st)");
      try x64.machine.line(l, "  ret void");
-@@ -744,6 +752,47 @@
+@@ -744,6 +764,47 @@
      try ir.put(l->out, f", i64 {ir.ref_tmp(a1)}, i64 {ir.ref_tmp(a2)}, i64 {ir.ref_tmp(a3)}");
      try ir.put(l->out, f", i64 {ir.ref_tmp(a4)}, i64 {ir.ref_tmp(a5)}, i64 {ir.ref_tmp(a6)})");
      try x64.machine.line(l, "");
@@ -689,8 +779,8 @@ diff -ruN x64lang-flat/src/x64/lower/int.c6 x64lang-preempt/src/x64/lower/int.c6
  }
  
 diff -ruN x64lang-flat/src/x64/lower/string.c6 x64lang-preempt/src/x64/lower/string.c6
---- x64lang-flat/src/x64/lower/string.c6	2026-12-02 08:04:00.006317125 +0800
-+++ x64lang-preempt/src/x64/lower/string.c6	2026-12-05 17:02:28.657972321 +0800
+--- x64lang-flat/src/x64/lower/string.c6	2026-12-05 19:11:53.798022679 +0800
++++ x64lang-preempt/src/x64/lower/string.c6	2026-12-05 19:11:53.800022686 +0800
 @@ -175,6 +175,17 @@
      try ir.put(l->out, f"  br i1 {r_tmp(zero)}, label %rep_done{ir.ref_hex(a, 16)},");
      try x64.machine.line(l, f" label %rep_body{ir.ref_hex(a, 16)}");
@@ -710,8 +800,8 @@ diff -ruN x64lang-flat/src/x64/lower/string.c6 x64lang-preempt/src/x64/lower/str
      /* RCX is decremented after the element, so the counter is architectural
       * even when a comparison ends the loop early. */
 diff -ruN x64lang-flat/src/x64/lower/x87.c6 x64lang-preempt/src/x64/lower/x87.c6
---- x64lang-flat/src/x64/lower/x87.c6	2026-12-05 17:43:27.252665348 +0800
-+++ x64lang-preempt/src/x64/lower/x87.c6	2026-12-05 17:02:28.657972321 +0800
+--- x64lang-flat/src/x64/lower/x87.c6	2026-12-05 19:11:53.798022679 +0800
++++ x64lang-preempt/src/x64/lower/x87.c6	2026-12-05 19:11:53.800022686 +0800
 @@ -1179,8 +1179,10 @@
              try x64.machine.line(l, "  unreachable");
              return 0;
@@ -735,8 +825,8 @@ diff -ruN x64lang-flat/src/x64/lower/x87.c6 x64lang-preempt/src/x64/lower/x87.c6
          try x64.machine.emit_call_push(l, (u64)ins->addr + (u64)ins->len);
          if (x64.machine.flat_call_enabled()) {
 diff -ruN x64lang-flat/src/x64/machine.c6 x64lang-preempt/src/x64/machine.c6
---- x64lang-flat/src/x64/machine.c6	2026-12-05 17:43:27.253665347 +0800
-+++ x64lang-preempt/src/x64/machine.c6	2026-12-05 17:02:28.657972321 +0800
+--- x64lang-flat/src/x64/machine.c6	2026-12-05 19:11:53.798022679 +0800
++++ x64lang-preempt/src/x64/machine.c6	2026-12-05 19:11:53.800022686 +0800
 @@ -223,6 +223,17 @@
      Fixup *fixups;
      u32 nfixup;
@@ -944,10 +1034,172 @@ diff -ruN x64lang-flat/src/x64/machine.c6 x64lang-preempt/src/x64/machine.c6
      u32 dv = tnew(l);
      try line(l, f"  {ir.ref_tmp(dv)} = load i64, ptr {ir.ref_tmp(dp)}");
      u32 nd = tnew(l);
-@@ -2257,6 +2357,212 @@
+@@ -2257,6 +2357,374 @@
      try line(l, f"  store i64 {ir.ref_tmp(nd)}, ptr {ir.ref_tmp(dp)}");
  }
  
++/* ---- setjmp/longjmp: reconciling the flat return stack --------------------
++ *
++ * A `longjmp` does not return through the abandoned frames: it publishes the
++ * saved %rip and %rsp and re-enters the dispatcher, so the guest `ret`s of
++ * every frame between the setjmp call and the longjmp are never executed and
++ * their return-stack entries are never popped. The resumed frame is then
++ * *shallower* than the return-stack top claims.
++ *
++ * The setjmp continuation's own dispatcher row (`x64lj<addr>:` in
++ * lift/dispatch.c6) is the only place that can repair that, and the values it
++ * needs are not recoverable from the resumed frame: member 11 has to become
++ * the containing frame's own expected return address, and the top has to name
++ * that frame's slot. Both are exactly what the *call site* knows one
++ * instruction earlier, so the call site records them:
++ *
++ *     @x64_ljsave: one {top, expected, rsp} record per (setjmp continuation,
++ *     task), written before retstack_push in x64.lower.emit_fixup_call.
++ *
++ * The continuation restores the record. `rsp` guards the restore: a legitimate
++ * longjmp resumes at the very %rsp the setjmp call had, because longjmp
++ * restores the value setjmp saved, and that value is the continuation's %rsp.
++ * A record whose %rsp does not match therefore belongs to a *different*
++ * invocation of the same call site (a recursive one that has since returned)
++ * and is left alone -- restoring it would silently rewrite the live frame.
++ *
++ * The task slot is derived from the return-stack top (each task's slice starts
++ * at task * stride), so two cooperative tasks that share this memory do not
++ * overwrite each other's record. */
++static const char *const LJSAVE_GLOBAL = "@x64_ljsave";
++/* Words per record: {top, expected, rsp}. An enum, not a #define, because c6c
++ * does not macro-expand inside an f-string interpolation. */
++enum { LJSAVE_WORDS = 3 };
++
++/* Number of i64s in @x64_ljsave. Emitted only when the program has setjmp
++ * continuations, so the degenerate empty-array type never reaches the IR. */
++static int ljsave_len(Lifter *l)
++{
++    int n = (int)l->nsetjmp_cont * RETSTACK_TASKS * LJSAVE_WORDS;
++    if (n <= 0)
++        return 1;
++    return n;
++}
++
++/* True for exactly the names whose second return a longjmp can name. The
++ * continuation address is the instruction after the call, which is also what
++ * lf_note_setjmp_cont records during discovery. */
++bool setjmp_name(const char *name)
++{
++    return strcmp(name, "setjmp") == 0 || strcmp(name, "_setjmp") == 0
++           || strcmp(name, "__setjmp") == 0
++           || strcmp(name, "sigsetjmp") == 0
++           || strcmp(name, "__sigsetjmp") == 0;
++}
++
++/* Index of a setjmp continuation in Lifter.setjmp_cont, or -1. */
++isize setjmp_cont_index(Lifter *l, u64 addr)
++{
++    u32 i = 0;
++    while (i < l->nsetjmp_cont) {
++        if (l->setjmp_cont[i] == addr)
++            return (isize)i;
++        i++;
++    }
++    return -1;
++}
++
++/* The continuation address of a direct call to a setjmp-family function, or 0.
++ * scan.c6 (leader marking) and lower/int.c6 (record) must agree on the set, so
++ * both ask here. */
++u64 setjmp_call_cont(Lifter *l, Insn *ins)
++{
++    if (ins->mnem != M_CALL || ins->dst.kind != K_REL)
++        return 0;
++    if (ins->fixup == fixup_none())
++        return 0;
++    Fixup *fx = fixup_at(l, ins->fixup);
++    if (fx == 0 || fx->kind != FX_FUNC || !setjmp_name(fx->name))
++        return 0;
++    return (u64)ins->addr + (u64)ins->len;
++}
++
++/* Address of the record's first word for this (site, task). */
++static u32!error ljsave_ptr(Lifter *l, u32 site, u32 task)
++{
++    u64 site_base = (u64)site * (u64)RETSTACK_TASKS * (u64)LJSAVE_WORDS;
++    u32 words = (u32)LJSAVE_WORDS;
++    u32 idx = tnew(l);
++    try line(l, f"  {ir.ref_tmp(idx)} = mul i64 {ir.ref_tmp(task)}, {ir.ref_u64((u64)words)}");
++    u32 base = tnew(l);
++    try line(l, f"  {ir.ref_tmp(base)} = add i64 {ir.ref_tmp(idx)}, {ir.ref_u64(site_base)}");
++    u32 p = tnew(l);
++    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr [{ljsave_len(l)} x i64],");
++    try line(l, f" ptr {LJSAVE_GLOBAL}, i64 0, i64 {ir.ref_tmp(base)}");
++    return p;
++}
++
++/* The task that owns the current return-stack slice, from its absolute top. */
++static u32!error ljsave_task(Lifter *l, u32 top)
++{
++    u32 t = tnew(l);
++    try line(l, f"  {ir.ref_tmp(t)} = udiv i64 {ir.ref_tmp(top)}, {ir.ref_u64((u64)preempt_retstack_entries)}");
++    u32 mask = (u32)RETSTACK_TASKS - 1;
++    u32 m = tnew(l);
++    try line(l, f"  {ir.ref_tmp(m)} = and i64 {ir.ref_tmp(t)}, {ir.ref_u64((u64)mask)}");
++    return m;
++}
++
++/* At a setjmp-family call site, before retstack_push: record the state the
++ * continuation has to come back to. */
++void!error emit_lj_save(Lifter *l, u32 site)
++{
++    u32 dp = try retstack_top_ptr(l);
++    u32 dv = tnew(l);
++    try line(l, f"  {ir.ref_tmp(dv)} = load i64, ptr {ir.ref_tmp(dp)}");
++    u32 tk = try ljsave_task(l, dv);
++    u32 p = try ljsave_ptr(l, site, tk);
++    u32 ev = try load_expected(l);
++    u32 sp = try load_reg(l, RSP, 8);
++    try line(l, f"  store volatile i64 {ir.ref_tmp(dv)}, ptr {ir.ref_tmp(p)}, align 8");
++    u32 p1 = tnew(l);
++    try line(l, f"  {ir.ref_tmp(p1)} = getelementptr i64, ptr {ir.ref_tmp(p)}, i64 1");
++    try line(l, f"  store volatile i64 {ir.ref_tmp(ev)}, ptr {ir.ref_tmp(p1)}, align 8");
++    u32 p2 = tnew(l);
++    try line(l, f"  {ir.ref_tmp(p2)} = getelementptr i64, ptr {ir.ref_tmp(p)}, i64 2");
++    try line(l, f"  store volatile i64 {ir.ref_tmp(sp)}, ptr {ir.ref_tmp(p2)}, align 8");
++}
++
++/* At a setjmp continuation reached through the dispatcher: put the recorded
++ * top and expected back when the record describes *this* invocation. */
++void!error emit_lj_restore(Lifter *l, u32 site)
++{
++    u32 dp = try retstack_top_ptr(l);
++    u32 dv = tnew(l);
++    try line(l, f"  {ir.ref_tmp(dv)} = load i64, ptr {ir.ref_tmp(dp)}");
++    u32 tk = try ljsave_task(l, dv);
++    u32 p = try ljsave_ptr(l, site, tk);
++    u32 p2 = tnew(l);
++    try line(l, f"  {ir.ref_tmp(p2)} = getelementptr i64, ptr {ir.ref_tmp(p)}, i64 2");
++    u32 sv = tnew(l);
++    try line(l, f"  {ir.ref_tmp(sv)} = load volatile i64, ptr {ir.ref_tmp(p2)}, align 8");
++    u32 sp = try load_reg(l, RSP, 8);
++    u32 ok = tnew(l);
++    try line(l, f"  {ir.ref_tmp(ok)} = icmp eq i64 {ir.ref_tmp(sv)}, {ir.ref_tmp(sp)}");
++    /* Label names carry the site index, not a temp: a temp reference prints
++     * as `%tN`, which is not a legal unquoted label character. A continuation
++     * address belongs to exactly one function, so the site is unique here. */
++    try line(l, f"  br i1 {ir.ref_tmp(ok)}, label %Ljsj{site}hit, label %Ljsj{site}miss");
++    try line(l, f"Ljsj{site}hit:");
++    u32 st = tnew(l);
++    try line(l, f"  {ir.ref_tmp(st)} = load volatile i64, ptr {ir.ref_tmp(p)}, align 8");
++    u32 se = tnew(l);
++    u32 p1 = tnew(l);
++    try line(l, f"  {ir.ref_tmp(p1)} = getelementptr i64, ptr {ir.ref_tmp(p)}, i64 1");
++    try line(l, f"  {ir.ref_tmp(se)} = load volatile i64, ptr {ir.ref_tmp(p1)}, align 8");
++    try line(l, f"  store i64 {ir.ref_tmp(st)}, ptr {ir.ref_tmp(dp)}");
++    try store_expected(l, se);
++    try line(l, f"  br label %Ljsj{site}done");
++    try line(l, f"Ljsj{site}miss:");
++    try line(l, f"  br label %Ljsj{site}done");
++    try line(l, f"Ljsj{site}done:");
++}
++
 +/* ---- preemption point -----------------------------------------------------
 + *
 + * Emitted at: (a) every block leader that is the target of a backward edge
@@ -1157,7 +1409,7 @@ diff -ruN x64lang-flat/src/x64/machine.c6 x64lang-preempt/src/x64/machine.c6
  /* Close a flattened call site: `musttail call ...` must be the last
   * instruction before `ret void`. LLVM 19.1.4 silently downgrades a musttail
   * that is not in exact tail position (the check is an assert in an assertions-
-@@ -2439,6 +2745,7 @@
+@@ -2439,6 +2907,7 @@
           * host-entry arm above keeps the plain `ret void`: there is no outer
           * frame to resume and no return-stack entry to pop. */
          try retstack_pop(l);
@@ -1166,9 +1418,17 @@ diff -ruN x64lang-flat/src/x64/machine.c6 x64lang-preempt/src/x64/machine.c6
          try ir.put(l->out, ir.ref_tmp(ra));
          try line(l, ", ptr %st)");
 diff -ruN x64lang-flat/wasm/x64_runtime.c x64lang-preempt/wasm/x64_runtime.c
---- x64lang-flat/wasm/x64_runtime.c	2026-12-05 12:12:59.563908149 +0800
-+++ x64lang-preempt/wasm/x64_runtime.c	2026-12-05 17:43:33.850655362 +0800
-@@ -1157,6 +1157,8 @@
+--- x64lang-flat/wasm/x64_runtime.c	2026-12-05 19:11:53.798022679 +0800
++++ x64lang-preempt/wasm/x64_runtime.c	2026-12-05 19:11:53.801022689 +0800
+@@ -313,6 +313,7 @@
+ #define X64_NR_GETSOCKOPT    55
+ #define X64_NR_FCNTL         72
+ #define X64_NR_GETCWD        79
++#define X64_NR_UNAME         63
+ #define X64_NR_CHDIR         80
+ #define X64_NR_FCHDIR        81
+ #define X64_NR_RENAME        82
+@@ -1157,6 +1158,8 @@
          return "misaligned guest call stack";
      case 8:
          return "guest return address mismatch";
@@ -1177,7 +1437,35 @@ diff -ruN x64lang-flat/wasm/x64_runtime.c x64lang-preempt/wasm/x64_runtime.c
      default:
          return "unknown reason";
      }
-@@ -4481,9 +4483,16 @@
+@@ -4132,6 +4135,27 @@
+     }
+ }
+ 
++/* uname(63): six 65-byte fields, 390 bytes, written into the guest buffer. The
++ * strings belong to the host (sysname/machine are the ABI the guest really runs
++ * on; release/version say c6os wasm), so this is a buffer translation and
++ * nothing else -- the same shape as every other out-pointer syscall here.
++ *
++ * Without the case the dispatcher below answers -ENOSYS, and busybox's uname
++ * prints nothing: `uname()` fails, `struct utsname` stays uninitialized, and
++ * every field is skipped. That is why the guest's `uname -a` looked like a
++ * longjmp bug while the shell stayed healthy. */
++static i64 sys_uname(i64 buf)
++{
++    if (buf == 0)
++        return X64_EFAULT;
++    x64_check_range(buf, 390);
++    if (!x64_out_ok((u64)buf, 390))
++        return X64_EFAULT;
++    return __x64_linux_syscall(X64_NR_UNAME,
++                               linux_offset(x64_out_ptr(buf, 390)),
++                               0, 0, 0, 0, 0);
++}
++
+ static i64 sys_getcwd(i64 buf, i64 size)
+ {
+     if (size <= 0 || (u64)size > 0xffffffffULL)
+@@ -4481,9 +4505,16 @@
      (void)ptid;
      (void)ctid;
      (void)tls;
@@ -1197,7 +1485,7 @@ diff -ruN x64lang-flat/wasm/x64_runtime.c x64lang-preempt/wasm/x64_runtime.c
          return X64_ENOSYS;
      return __x64_host_fork();
  }
-@@ -4988,9 +4997,19 @@
+@@ -4988,9 +5019,19 @@
      g_sig_rec[depth].expected = saved_expected;
      /* The handler is entered exactly like a guest `call` into it would be:
       * %rsp at pretcode, the callee's frame check expecting pretcode, and
@@ -1218,7 +1506,7 @@ diff -ruN x64lang-flat/wasm/x64_runtime.c x64lang-preempt/wasm/x64_runtime.c
      x64_sig_set_mask(st, frame, newmask);
      s->gpr[X64_GPR_RDI] = (u64)sig;
      s->gpr[X64_GPR_RSI] = frame + X64_SF_INFO;
-@@ -5299,6 +5318,565 @@
+@@ -5299,6 +5340,565 @@
  
  #endif /* X64_SIG_ENGINE */
  
@@ -1784,7 +2072,7 @@ diff -ruN x64lang-flat/wasm/x64_runtime.c x64lang-preempt/wasm/x64_runtime.c
  /* The syscall table. __x64_syscall() below is the guest-visible entry: it adds
   * the signal delivery point around this dispatch. */
  static i64 x64_syscall_dispatch(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4,
-@@ -5479,6 +6057,40 @@
+@@ -5479,10 +6079,46 @@
                                     0, 0, 0, 0);
      case X64_NR_NANOSLEEP:
          return sys_nanosleep(a1, a2);
@@ -1825,3 +2113,9 @@ diff -ruN x64lang-flat/wasm/x64_runtime.c x64lang-preempt/wasm/x64_runtime.c
      case X64_NR_FCNTL:
          return sys_fcntl(a1, a2, a3);
      case X64_NR_GETCWD:
+         return sys_getcwd(a1, a2);
++    case X64_NR_UNAME:
++        return sys_uname(a1);
+     case X64_NR_GETTIMEOFDAY:
+         return sys_gettimeofday(a1, a2);
+     case X64_NR_GETTID:

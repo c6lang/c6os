@@ -469,13 +469,16 @@ that owns the target resumes it.
 ```
 
 The last step is why this works where a trampoline does not. The lifter already
-knew about `setjmp` returning twice (`lf_setjmp_call`, `src/x64/lift/scan.c6`):
+knew about `setjmp` returning twice (`setjmp_call_cont`, `src/x64/machine.c6`):
 the instruction after a `call setjmp`/`__setjmp`/`sigsetjmp` is a block leader
-and a dispatcher case, emitted as the `x64lj<addr>` sentinel that stores `-1`
-into the frame's `expected` member and so stands the return-address check down.
-A resumed `longjmp` lands exactly there, in its own function, with the registers
-`longjmp` restored and `%rsp` as it restored it -- and the wasm frames are
-genuinely unwound, not leaked.
+and a dispatcher case, emitted as the `x64lj<addr>` block. In the nested-wasm
+model that block stores `-1` into the frame's `expected` member and so stands
+the return-address check down; in the flat model it restores the return-stack
+top and `expected` the call site recorded, because the abandoned frames'
+`ret`s -- which used to pop that stack -- never run (`docs/x64lang-preemption.md`
+§1.1). A resumed `longjmp` lands exactly there, in its own function, with the
+registers `longjmp` restored and `%rsp` as it restored it -- and the wasm frames
+are genuinely unwound, not leaked.
 
 Two alternatives were tried and rejected first: re-dispatching from the
 `longjmp` site in a loop (the resumed chain's *returns* name mid-function
