@@ -67,6 +67,12 @@ const S_SIGACT = SCRATCH + 0x2c00;
 
 /* x86-64 signal numbers the adapter itself raises (tty ^C). */
 const SIGINT = 2;
+/* A process that dies *inside the host* (wasm/host stack exhaustion on
+ * unbounded recursion, a failed guest memory marshal) did fault; SIGSEGV is
+ * what a real CPU would have raised, and 128+SIGSEGV is the exit status a
+ * shell turns into its `Segmentation fault` message. */
+const SIGSEGV = 11;
+const HOST_FAULT_SIGNAL = SIGSEGV;
 
 const E = {
 	EPERM: -1, ENOENT: -2, ESRCH: -3, EINTR: -4, EIO: -5, ENXIO: -6,
@@ -536,8 +542,16 @@ export class Runtime {
 			slotSends: 0,   /* delivered through wasm_proc_sig_send */
 			takes: 0,       /* wasm_proc_sig_take results handed to the runtime */
 			dropped: 0,     /* no kernel export / no target: honest no-op */
+			hostTakes: 0,   /* ^C bytes turned into a signal at a host poll point */
+			hostSends: 0,   /* ...of those, delivered to the running process */
 		};
 		this.lastSignal = 0;
+		/* The process a ^C is being delivered to *right now* (see
+		 * _checkInterrupt).  While set, _ttyRaiseSignal targets that row
+		 * instead of resolving a foreground group, because the host has
+		 * already decided which process is running. */
+		this._hostInterruptTarget = null;
+		this._takingInterrupt = false;
 		/* The tty driver calls back here for VINTR/VQUIT (ISIG).  A host tty
 		 * object that has no such hook keeps the old behaviour. */
 		if (this.tty && typeof this.tty === 'object') {
@@ -914,6 +928,19 @@ export class Runtime {
 		this.signalStats.raised += 1;
 		this.lastSignal = s;
 		if (!(s > 0 && s <= 64)) return { via: 'none' };
+		/* A host poll point (see _checkInterrupt) already knows which process
+		 * is executing: that row is the terminal's foreground for this byte,
+		 * whether it is a fork child inside wait4 or pid 1 -- the shell itself,
+		 * which used to be excluded and therefore could never be interrupted
+		 * while it was inside a loop. */
+		const forced = this._hostInterruptTarget;
+		if (forced && Number.isInteger(forced.kernelSlot) &&
+			this._signalSend(forced.kernelSlot, s)) {
+			this.signalStats.slotSends += 1;
+			this.signalStats.hostSends += 1;
+			if (this.options.trace) this.log(`[signal] tty sig=${s} -> host slot ${forced.kernelSlot} (pid ${forced.pid})`);
+			return { via: 'host-slot', slot: forced.kernelSlot, pid: forced.pid };
+		}
 		const fore = this.forePgrp | 0;
 		if (fore > 0) {
 			const n = this._signalGroupSend(fore, s);
@@ -1137,6 +1164,10 @@ export class Runtime {
 	 * shared word or, without SharedArrayBuffer, briefly yields the loop. */
 	_idleOnce() {
 		this.schedStats.idles += 1;
+		/* One more host poll point: a blocked wait is exactly when a ^C is
+		 * meant to interrupt the waiting process, and the guest is not inside
+		 * wasm here (see _checkInterrupt). */
+		this._checkInterrupt('idle');
 		if (typeof this.idleHook === 'function') {
 			try {
 				this.idleHook();
@@ -1162,17 +1193,34 @@ export class Runtime {
 		return this.fs.ptyHeldBy(proc.pid);
 	}
 
-	/* A child runs synchronously inside the parent's wait4(), so the normal
-	 * tty drain never runs while it executes.  Called at every guest syscall
-	 * boundary: when the selected process is a child and the page queued a
-	 * ^C, consume that byte through the line discipline (which raises the
-	 * signal).  Only checks a child (never the idle shell), and only reads
-	 * the ring -- no busy loop. */
-	_checkChildInterrupt() {
+	/* A ^C the page queued in the SAB input ring while the worker was inside
+	 * wasm.  A guest process runs synchronously inside the host (a fork child
+	 * inside the parent's wait4, or pid 1 running its own loop), so the tty
+	 * line discipline's normal drain only runs when the guest actually calls
+	 * read(2).  At every point where the host regains control from the
+	 * runtime -- a guest syscall boundary, the runtime's signal take/pending
+	 * poll, the adapter's idle slot -- a queued VINTR is consumed here through
+	 * the same line discipline (so the edited line is cleared, ^C is echoed
+	 * once, and exactly one signal is raised) and turned into a pending
+	 * SIGINT for the process that is running.
+	 *
+	 * The two halves matter:
+	 *   - the *byte* is only consumed when something actually polls, so a
+	 *     syscall-free loop cannot be interrupted here (nothing runs host
+	 *     code at all); that is what the page's ^C escalation covers;
+	 *   - the *process* is the one currently selected, pid 1 included.  The
+	 *     old hook skipped pid 1, which is exactly the process an interactive
+	 *     shell spends its time in.
+	 *
+	 * Cost when nothing is queued: two Atomics.loads and a compare.  No scan
+	 * of the ring happens unless there is something in it.
+	 */
+	_checkInterrupt(where) {
 		const tty = this.tty;
 		if (!tty || typeof tty.peekInterrupt !== 'function') return false;
+		if (this._takingInterrupt) return false;
 		const cur = this.currentProc;
-		if (!cur || cur.pid === 1) return false;
+		if (!cur) return false;
 		let queued = false;
 		try {
 			queued = tty.peekInterrupt();
@@ -1181,17 +1229,24 @@ export class Runtime {
 			return false;
 		}
 		if (!queued) return false;
+		this._takingInterrupt = true;
+		const saved = this._hostInterruptTarget;
+		this._hostInterruptTarget = cur;
 		try {
 			if (typeof tty.takeInterrupt === 'function') tty.takeInterrupt();
 			else tty.drainInputRing();
+			this.signalStats.hostTakes += 1;
 			if (this.options.trace) {
-				this.log(`[signal] ^C taken at pid=${cur.pid} syscall boundary (slot ${cur.kernelSlot})`);
+				this.log(`[signal] ^C taken at ${where || 'host point'} for pid=${cur.pid} (slot ${cur.kernelSlot})`);
 			}
+			return true;
 		} catch (err) {
 			this.log(`[signal] takeInterrupt failed: ${err && err.message}`);
 			return false;
+		} finally {
+			this._hostInterruptTarget = saved;
+			this._takingInterrupt = false;
 		}
-		return true;
 	}
 
 	/* Wire the tty's blocking waits to the kernel's pending mask, but only
@@ -3128,13 +3183,12 @@ export class Runtime {
 		}
 
 		const dispatch = (rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5) => {
-			/* A child runs synchronously inside its parent's wait4(), so the
+			/* A guest process runs synchronously inside its host call, so the
 			 * tty's normal drain never runs while it is inside wasm.  This is
-			 * the child's syscall boundary: a ^C the page queued in the SAB
-			 * ring is consumed here and becomes SIGINT for the child.  Only
-			 * the child path is probed (never the idle shell) and only the
-			 * ring is read, so this cannot turn into a spin. */
-			self._checkChildInterrupt();
+			 * the syscall boundary: a ^C the page queued in the SAB ring is
+			 * consumed here and becomes SIGINT for the process that is running
+			 * (a child, or pid 1 itself -- see _checkInterrupt). */
+			self._checkInterrupt('syscall');
 			const nrU = BigInt.asUintN(64, BigInt(rawNr));
 			if ((nrU >> 32n) !== 0n) return BigInt(kernelCall(rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5));
 			const nr = Number(nrU & 0xffffffffn);
@@ -3302,12 +3356,24 @@ export class Runtime {
 			 * them.  An older guest does not import them (so they are simply
 			 * unused), and an older kernel makes them answer 0 -- "no signal",
 			 * never a fabricated one. */
-			__x64_host_signal_take: () => BigInt(self._signalTake(self.currentProc) | 0),
+			/* The runtime takes a signal at every return from
+			 * __x64_syscall() to guest code, and probes `pending` for its
+			 * EINTR decisions.  Both are host poll points: a ^C the page has
+			 * queued is turned into a pending SIGINT for the process that is
+			 * asking *before* the kernel row is read, so the same call that
+			 * polls also delivers it. */
+			__x64_host_signal_take: () => {
+				self._checkInterrupt('signal-take');
+				return BigInt(self._signalTake(self.currentProc) | 0);
+			},
 			__x64_host_signal_info: (sig, kind) => self._signalInfo(
 				self.currentProc,
 				Number(BigInt.asIntN(64, BigInt(sig))),
 				Number(BigInt.asIntN(64, BigInt(kind)))),
-			__x64_host_signal_pending: () => self._signalPending(self.currentProc),
+			__x64_host_signal_pending: () => {
+				self._checkInterrupt('signal-pending');
+				return self._signalPending(self.currentProc);
+			},
 			__x64_host_signal_blocked: () => self._signalBlocked(self.currentProc),
 		};
 		const imports = WebAssembly.Module.imports(this.guestModule);
@@ -3871,6 +3937,27 @@ export class Runtime {
 	/* Called once per process stop: turn the record into the process's death
 	 * report (termSignal for a signal-terminated guest, a structured entry in
 	 * stats().traps) and out of the runtime's silent-diagnostic past. */
+	/* A host-level fault (no guest trap record exists for it: the failure is
+	 * in the wasm/host boundary, e.g. V8 refusing another stack frame).
+	 * Recorded in the same list as the guest fault records so `stats().traps`
+	 * is the one place that answers "did anything fault?", and paired with
+	 * termSignal so the parent's wait4 sees a signal death. */
+	_noteHostFault(proc, err, sig) {
+		const rec = {
+			kind: 'host-fault',
+			pid: proc.pid,
+			pc: null,
+			name: String((err && err.name) || 'Error'),
+			message: String((err && err.message) || err).slice(0, 240),
+			signal: sig | 0,
+			siCode: 1,   /* SEGV_MAPERR: the runtime could not map a frame */
+			addr: null,
+		};
+		this.counters.traps.push(rec);
+		this.log(`[x4d] pid=${proc.pid} host fault ${rec.name}: ${rec.message} -> SIG${rec.signal}`);
+		return rec;
+	}
+
 	_noteGuestStop(proc, exitCode) {
 		/* One report per process stop.  The pid-1 path notes the stop in the
 		 * trap catch and again on the way out of run(), and the record itself
@@ -3958,15 +4045,28 @@ export class Runtime {
 					proc.state = 'replaced';
 					return nextRc;
 				} else {
-					proc.trap = String((err && err.message) || err);
-					proc.exitCode = 127;
+					/* The guest died inside the host, not through its own
+					 * kernel: wasm/host stack exhaustion on unbounded
+					 * recursion (V8 `RangeError`), a failed guest memory
+					 * marshal, an asyncify buffer overrun.  The process really
+					 * did fault, so it is reported as a fault: SIGSEGV,
+					 * 128+11 exit status and a record in stats().traps.  The
+					 * old `exit 127` made busybox ash print nothing at all
+					 * (`WIFEXITED 127` has no message), which is why an
+					 * unbounded `f(){ f; }` in a subshell used to vanish
+					 * silently.  pid 1 still rethrows: the worker turns that
+					 * into the page's #err box. */
+					proc.trap = String((err && err.stack) || (err && err.message) || err);
+					const sig = HOST_FAULT_SIGNAL;
+					proc.termSignal = sig;
+					proc.exitCode = 128 + sig;
 					proc.state = 'done';
 					proc.endNs = Date.now();
 					this._releaseProcessKernelFds(proc);
-					this._noteGuestStop(proc, 127);
+					this._noteHostFault(proc, err, sig);
 					if (proc.pid === 1) throw err;
-					this.log(`[x4d] pid=${proc.pid} trapped: ${proc.trap}`);
-					return 127;
+					this.log(`[x4d] pid=${proc.pid} host fault (SIG${sig}): ${proc.trap}`);
+					return proc.exitCode;
 				}
 			}
 			/* A fork request leaves `_start` through Asyncify. */
@@ -4587,6 +4687,13 @@ export class Runtime {
 				slotSends: this.signalStats.slotSends,
 				takes: this.signalStats.takes,
 				dropped: this.signalStats.dropped,
+				/* ^C bytes the *host* turned into a pending SIGINT at a poll
+				 * point (syscall boundary / signal take / signal pending /
+				 * idle slot) because the guest was inside wasm and its normal
+				 * read(2) drain could not run.  `hostSends` counts the ones
+				 * the kernel accepted for the running row. */
+				hostTakes: this.signalStats.hostTakes,
+				hostSends: this.signalStats.hostSends,
 				ttySignalRaises: (this.tty && Number.isInteger(this.tty.signalRaises))
 					? this.tty.signalRaises : null,
 			},

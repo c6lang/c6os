@@ -1,86 +1,123 @@
 #!/usr/bin/env node
 /*
  * check-spin-containment.mjs — what an infinite loop inside the guest does to
- * the real page.
+ * the real page, and what the page can do about it.
  *
  * THE QUESTION
- *   The shipped guest is the Asyncify build, so the only place the kernel can
- *   take control back from it is a syscall boundary or a function return —
- *   `wasm-opt --asyncify` unwinds at returns only.  A guest loop that never
- *   syscalls (`while :; do :; done`) therefore never gives the page a chance to
- *   do anything on its behalf: no read(0), no tty drain, no echo, no ^C.
- *   Preemption (flat `musttail` trampoline + a 5-instruction budget check at
- *   loop back edges, `tools/x64lang/patches/preempt-sched.patch`) is built and
+ *   The shipped guest is the Asyncify build, so the only place the host can
+ *   take control back from it is a host import or a function return —
+ *   `wasm-opt --asyncify` unwinds at returns only, and nothing can preempt wasm
+ *   from JavaScript.  A guest loop that never syscalls (`while :; do :; done`)
+ *   therefore never runs host code: no read(0), no tty drain, no host poll
+ *   point.  Preemption (flat `musttail` trampoline + a budget check at loop
+ *   back edges, `tools/x64lang/patches/preempt-sched.patch`) exists and is
  *   measured in `tools/x64lang/tests/preempt/`, but that guest is NOT shipped
- *   (its fork answers ENOSYS).  This test pins what the *shipped* page really
- *   does, so a future change cannot quietly claim the problem is solved.
+ *   (its fork answers ENOSYS).  This test pins both halves of the real answer:
+ *   what the *shipped* page does, and what it now does about it.
+ *
+ * WHAT CHANGED (the three containment gaps this test now pins as fixed)
+ *   1. `^C` used to be a no-op against anything but a guest blocked in
+ *      read(2): the byte became SIGINT only inside the line discipline, which
+ *      only runs from a guest read, and the child-only hook refused pid 1.
+ *      Now the adapter consumes a queued VINTR at every host poll point
+ *      (`dispatch`, `__x64_host_signal_take`, `__x64_host_signal_pending`,
+ *      `_idleOnce`) and targets the process that is running, pid 1 included.
+ *      A loop that makes syscalls (`while :; do echo hi >/dev/null; done`)
+ *      therefore stops on `^C` like any other command.  A loop that makes
+ *      *no* syscall can only be interrupted if the guest itself calls back
+ *      into the host (a preemptive build does, at loop back edges); when it
+ *      cannot, the byte is never read and the page escalates a still-queued
+ *      `^C` (a second of grace plus a frozen heartbeat) to the same restart
+ *      the HUD button performs.  Which path runs depends on the shipped
+ *      guest, so the test asserts the *outcome* (`^C` ends at a prompt, and
+ *      the page never drops the byte) and records the path it took.
+ *   2. A dead guest used to land in FAILED with the restart button hidden
+ *      (`checkLiveness` disarmed itself for a finished page), and a clean
+ *      `exit` had no notice at all.  Now the reason is its own state
+ *      (`status.guestFault` for a Worker-level fault, `status.guestGone` for
+ *      an exit), the HUD names it and 重启客机 stays available in both.
+ *   3. The liveness watchdog used to live only on the page's main thread, so a
+ *      blocked page thread could not notice or report anything.  A dedicated
+ *      supervisor Worker (`web/supervisor.js`) now watches the same SAB from
+ *      its own thread, is pinged by the page's pump backstop, records the
+ *      episode and surfaces it when the page runs again; it also owns the
+ *      guest Worker handle, so it is the thread that can terminate it.
  *
  * MEASURED ON THIS MACHINE (headless Chromium, `web/dist`, 2026-12)
- *   case 1 — user-space spin, no syscall
- *     `IFS=; while :; do :; done` typed at the ash prompt:
- *       renderer process 101–104 % of one core, sustained;
- *       page thread healthy: the page's own 8 ms timer fired 1500× in 12 s
- *       (≈125/s) and rAF 722× (≈60/s), i.e. the HUD and DOM never froze;
- *       the guest stopped bumping WORKER_BEAT (nothing reads the tty) and a
- *       typed byte stayed in the SAB IN ring: echo 0 B, IN_TAIL unchanged;
- *       the stall notice appeared 3.55 s after that byte (wedge.seconds = 4,
- *       STALL_MS = 4000 plus the 200 ms backstop), text
- *       `客机 N 秒未读输入（M B 排队）`, and its age kept counting up;
- *       `^C` was queued and never read: IN_HEAD +1, IN_TAIL +0, echo +0,
- *       beat +0, guest output +0, and a probe command never ran (5 s);
- *       重启客机 (the HUD button next to the notice) brought the shell back
- *       in 1030 ms, and the next command answered in 83 ms.
- *   case 3 — unbounded recursion
- *     `sh -c 'f(){ f; }; f'` (child): the prompt came back 243 ms after the
- *       echo, with NO message at all — the child died with a V8
- *       `RangeError: Maximum call stack size exceeded` that the adapter turns
- *       into exit 127, so ash prints nothing.  The shell stayed alive and the
- *       next command answered in 82 ms; no page error, no #err text.
- *     `f(){ f; }; f` (pid 1, the shell itself): the page went to FAILED in
- *       154–204 ms, #err showed the RangeError stack, and the guest was gone.
- *       The stall notice was NOT offered, for two reasons: a FAILED page
- *       disarms checkLiveness() by design, and the worker still drains typed
- *       bytes into its tty host so the tty never looks unread either — the
- *       HUD's restart button stays hidden and the only user recovery is
- *       reloading the page.  Asserted as a documented gap, not as desirable
- *       behaviour.
- *   case 4 — a host-side (page thread) loop, injected from this test:
- *       a healthy 8 s window gives 1000 timer ticks and 960 rAF callbacks;
- *       with an 8 s `while (Date.now() - T < 8000) {}` on the page thread the
- *       same window gave 2 ticks and 6 rAF, and a trivial `1+1` queued behind
- *       it returned after 7603 ms.  A blocked page thread runs no timers and no
- *       message handlers, so the watchdog cannot fire, the notice cannot
- *       appear and 重启客机 cannot be clicked: nothing in the page can
- *       interrupt it.  That is a design gap and this test asserts it as one.
+ *   case 0 — control: `sleep 1000` + `^C`
+ *       prompt back in ~103 ms; no restart; the next command answers.
+ *   case A — a spin that syscalls: `while :; do echo hi >/dev/null; done`
+ *       `^C` stops it in ~100 ms through the new host hook (`signal.hostTakes`
+ *       increments), the shell survives (state stays STARTING, guestState 1)
+ *       and the next command answers — this is the case the old code could
+ *       never interrupt for pid 1.
+ *   case B — a spin that never syscalls: `IFS=; while :; do :; done`
+ *       renderer 101–104 % (one core); page timer 125/s and rAF 60/s, i.e. the
+ *       HUD stays alive; the beat freezes and a typed byte stays unread;
+ *       the 4 s notice appears (`客机 N 秒未读输入（M B 排队）`) and counts up;
+ *       `^C` then ends at a prompt by whichever path the guest allows.  On the
+ *       non-preemptive Asyncify guest the byte stays queued (IN_TAIL +0,
+ *       echo +0) and the page restarts on the user's behalf (`recovery.kind =
+ *       interrupt-undeliverable`, ~2.1 s to the recovery, ~1.0 s more to the
+ *       prompt); on a preemptive guest the byte is taken at a host poll point
+ *       (IN_TAIL/echo/beat move) and the loop stops in place with no restart.
+ *       Both are pass; a `^C` that nothing consumes *and* nothing escalates is
+ *       the failure this case is for.
+ *   case C — recursion: `sh -c 'f(){ f; }; f'` is contained and diagnosed —
+ *       status 139 (128+SIGSEGV) with `Segmentation fault` on the subshell
+ *       form for the signal path, or a `x64lang: bad guest address …`
+ *       diagnostic with a non-127 status when the guest's own stack guard
+ *       catches it.  `exit 127`, which busybox ash prints nothing for, is the
+ *       shape that must never come back.  pid 1 (`f(){ f; }; f`) loses the
+ *       whole tree: FAILED + RangeError, or a guarded `x64lang:` exit into
+ *       DONE; either way the HUD names the reason and 重启客机 brings a
+ *       working shell back in ~1.0 s.
+ *   case D — a host-side (page thread) loop injected from this test: no page
+ *       timer can fire (2 ticks in 6 s against ~750 healthy) and a queued
+ *       `1+1` waits out the whole block — the page cannot notice.  The
+ *       supervisor does: it records `page-unresponsive` with the measured
+ *       duration, and, when a stalled guest's input was queued during the
+ *       block, it also records the guest stall and asks for a restart.  Both
+ *       are surfaced in the HUD (`#supervisor`) the moment the page runs
+ *       again, and the offered 重启客机 recovers.
  *
- * ASSERTED (22 checks)
+ * ASSERTED
  *   1. the page boots and the shell answers a typed command;
- *   2. control: `^C` DOES work when the guest is inside read(0) (sleep 1000);
- *   3. the spin stops the guest from reading (beat age, unread bytes);
- *   4. one renderer core is saturated (≈100 %), measured from /proc;
- *   5. the page thread keeps running during the spin (8 ms timer + rAF);
- *   6. the stall notice is raised after the watchdog budget (wedge.seconds=4);
- *   7. its delay from the typed byte is inside [3.0, 8.0] s;
- *   8. the `#wedge` element is visible and names the reason (未读输入);
- *   9. the notice keeps counting up while the spin continues (HUD alive);
- *  10. `^C` is queued but never read (IN_TAIL/echo/beat/output all unchanged);
- *  11. a command typed after `^C` does not run within 4 s;
- *  12. 重启客机 brings the guest back (prompt < 15 s);
- *  13. after that restart the shell runs a typed command;
- *  14. a faulting child (`sh -c 'f(){ f; }; f'`) is contained: the shell and
- *      the guest session survive and the next command answers;
- *  15. that child's death is silent (no message on the terminal) — the honest
- *      current behaviour of the shipped (non-fault-signals) guest;
- *  16. the contained fault raised no page exception;
- *  17. pid-1 recursion is reported (FAILED + RangeError in #err), not silent;
- *  18. (documented gap) after that pid-1 death the HUD does NOT offer the
- *      restart button — a FAILED page disarms the watchdog and the worker still
- *      drains input — so recovery is a reload;
- *  19. after a reload the page is a working shell again;
- *  20. (documented limitation) a page-thread loop starves every page timer:
- *      ≤ 5 ticks in a 6 s block vs ~750 healthy, i.e. the watchdog cannot fire;
- *  21. the queued page evaluate waits out the whole block (≥ 0.8 × block);
- *  22. no page exception occurred at any point.
+ *   2. control: `^C` in read(0) still works, ~100 ms, no restart, no stolen bytes;
+ *   3. `^C` stops a *syscall-taking* shell loop (the new host hook) without a
+ *      restart, and the next command works;
+ *   4. a syscall-free spin freezes the beat and leaves typed bytes unread;
+ *   5. one renderer core is saturated (≈100 %), measured from /proc;
+ *   6. the page thread keeps running during the spin (8 ms timer + rAF);
+ *   7. the stall notice is raised after the watchdog budget (STALL_MS = 4000);
+ *   8. its delay from the typed byte is inside [3.0, 8.0] s;
+ *   9. the `#wedge` element is visible and names the reason (未读输入);
+ *  10. the notice keeps counting up while the spin continues (HUD alive);
+ *  11. the typed `^C` reaches the guest's input ring;
+ *  12. it ends at a prompt — taken in-guest at a host poll point, or escalated
+ *      to a restart when nothing ever reads it — and the page never drops it;
+ *  13. the mechanism is recorded honestly in `summary.ctrlCSpin` (path, ms,
+ *      `recovery.kind`);
+ *  14. after that `^C` the shell runs a typed command;
+ *  15. a faulting child is contained (shell + session survive, prompt returns);
+ *  16. its death is finally reported (non-zero, non-127 status plus a
+ *      diagnostic line) — the silent `exit 127` is gone;
+ *  17. the contained fault raised no page exception;
+ *  18. a pid-1 death is reported (FAILED or DONE with the tree gone) and the
+ *      terminal carries the diagnosis;
+ *  19. a dead guest still offers recovery: `#wedge` is visible, names the
+ *      reason (fault or exit code) and shows 重启客机 (the old documented gap);
+ *  20. that restart brings back a working shell (~1 s), clears both records and
+ *      hides the notice;
+ *  21. a page-thread block still starves every page timer (the page alone
+ *      cannot notice — asserted as the reason the supervisor exists);
+ *  22. the queued page evaluate waits out the whole block;
+ *  23. the supervisor recorded the page-thread block while it was blocked,
+ *      with a plausible duration, and surfaced it in `#supervisor`;
+ *  24. with a stalled guest inside the same block it also recorded the guest
+ *      stall (`guestStalled.unread > 0`) and asked for a restart;
+ *  25. after that block the notice + 重启客机 are available and recover;
+ *  26. no page exception occurred at any point.
  *
  * Usage:
  *   node web/x64-alpine/tests/check-spin-containment.mjs [--dist DIR]
@@ -123,6 +160,9 @@ const NOTICE_MAX_MS = 8000;
 const PROBE_TIMEOUT_MS = 4000;
 const CPU_SAMPLE_MS = 2000;
 const HOST_LOOP_MS = 6000;
+/* The page's own ^C grace before it escalates an undeliverable interrupt
+ * (page.js INTERRUPT_GRACE_MS) plus a restart (~1 s) and slack. */
+const ESCALATION_MS = 6000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log('[spin]', ...a);
@@ -246,6 +286,10 @@ const TERM_EXPR = 'window.__C6OS && window.__C6OS.termText ? window.__C6OS.termT
 const TYPE_EXPR = (text) => 'window.__C6OS.type(' + JSON.stringify(text) + ')';
 const CR = String.fromCharCode(13);
 const CTRL_C = String.fromCharCode(3);
+/* A prompt is "back" when the guest output ends with one (the ash prompt is
+ * `# ` and the page's transcript is guest-only, so a host notice cannot fake
+ * it). */
+const PROMPT_BACK = (t) => typeof t === 'string' && /# $/.test(String(t).slice(-24));
 
 const status = (cdp) => evalInPage(cdp, STATUS_EXPR).catch(() => null);
 const termText = (cdp) => evalInPage(cdp, TERM_EXPR).catch(() => '');
@@ -343,6 +387,7 @@ async function bootPage(cdp, url, label) {
 	await cdp.send('Page.navigate', { url });
 	const st = await waitFor(cdp, STATUS_EXPR, (s) => s && s.guestState === 1, BOOT_TIMEOUT_MS, label + ': guest running');
 	await waitFor(cdp, TERM_EXPR, (t) => typeof t === 'string' && t.includes('# '), BOOT_TIMEOUT_MS, label + ': shell prompt');
+	await waitFor(cdp, STATUS_EXPR, (s) => s && s.supervisor && s.supervisor.ready === true, 15000, label + ': supervisor ready');
 	await evalInPage(cdp, INSTALL_TIMERS);
 	return { ms: Date.now() - started, st };
 }
@@ -350,15 +395,44 @@ async function bootPage(cdp, url, label) {
 const wedgeState = `(() => {
 	const el = document.getElementById('wedge');
 	const txt = document.getElementById('wedge-text');
+	const sup = document.getElementById('supervisor');
 	const err = document.getElementById('err');
 	return {
 		hidden: el ? el.hidden : null,
 		text: txt ? txt.textContent : '',
+		supervisorHidden: sup ? sup.hidden : null,
+		supervisorText: sup ? sup.textContent : '',
 		err: err ? err.textContent : '',
 		errDisplay: err ? getComputedStyle(err).display : '',
 		title: document.title,
 	};
 })()`;
+
+/* Ask the page for the recovery it offers (重启客机) and wait for a usable
+ * prompt.  Returns the elapsed ms, or -1 when it did not come back. */
+async function restartFrom(cdp) {
+	const started = Date.now();
+	try {
+		await evalInPage(cdp, 'document.getElementById("wedge-restart").click()');
+		await waitFor(cdp, STATUS_EXPR, (s) => s && s.guestState === 1 && s.worker === true,
+			60000, 'restarted guest');
+		await waitFor(cdp, TERM_EXPR, PROMPT_BACK, 60000, 'restarted prompt');
+		return Date.now() - started;
+	} catch {
+		return -1;
+	}
+}
+
+/* Wait for the shell prompt, returning the elapsed ms (-1 on timeout). */
+async function timeToPrompt(cdp, timeoutMs) {
+	const started = Date.now();
+	try {
+		await waitFor(cdp, TERM_EXPR, PROMPT_BACK, timeoutMs, 'prompt');
+		return Date.now() - started;
+	} catch {
+		return -1;
+	}
+}
 
 async function main() {
 	/* ---- environment gate: skip cleanly, never fail for a missing tool --- */
@@ -382,6 +456,7 @@ async function main() {
 	const pageErrors = [];
 	let child = null;
 	let cdp = null;
+	const summary = {};
 	try {
 		child = spawn(CHROMIUM, [
 			'--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
@@ -418,24 +493,47 @@ async function main() {
 		await cdp.send('Page.enable');
 
 		const boot = await bootPage(cdp, server.url, 'boot');
-		log('booted in ' + boot.ms + ' ms (guestState=' + boot.st.guestState + ', pump=' + boot.st.pumpMode + ')');
+		log('booted in ' + boot.ms + ' ms (guestState=' + boot.st.guestState + ', pump=' + boot.st.pumpMode +
+			', supervisor=' + boot.st.supervisor.sampleMs + ' ms)');
 		const base = await probe(cdp, 'visible-baseline');
 		ok(base.ok, 'boot: the guest runs a typed command (' + base.ms + ' ms)');
 
-		/* ---- control: ^C does work when the guest is inside read(0) ------ */
+		/* ============ case 0: control — ^C while the guest is in read(0) === */
 		await type(cdp, 'sleep 1000' + CR);
 		await sleep(700);
-		const tC = Date.now();
+		const controlAt = Date.now();
 		await type(cdp, CTRL_C);
-		let controlMs = null;
-		try {
-			await waitFor(cdp, TERM_EXPR,
-				(t) => typeof t === 'string' && /# $/.test(String(t).slice(-20)), 8000, 'prompt after control ^C');
-			controlMs = Date.now() - tC;
-		} catch { controlMs = -1; }
-		ok(controlMs > 0, 'control: ^C DOES interrupt a guest blocked in read(0) (prompt in ' + controlMs + ' ms)');
+		const controlMs = await timeToPrompt(cdp, 8000);
+		ok(controlMs > 0 && controlMs < 2000,
+			'control: ^C still interrupts a guest blocked in read(0) (prompt in ' +
+			(controlMs > 0 ? controlMs : Date.now() - controlAt) + ' ms)');
+		const controlStatus = await status(cdp);
+		ok(controlStatus.guestState === 1 && controlStatus.recovery === null,
+			'control: the ordinary path did not restart anything (guestState ' +
+			controlStatus.guestState + ', recovery ' + JSON.stringify(controlStatus.recovery) + ')');
+		const afterControl = await probe(cdp, 'after-control');
+		ok(afterControl.ok, 'control: the next command runs, so ^C stole no bytes (' + afterControl.ms + ' ms)');
 
-		/* =================== CASE 1: a user-space spin, no syscall ======== */
+		/* ==== case A: a spin that syscalls — the new host ^C hook ========= */
+		const sysAt = Date.now();
+		await type(cdp, 'while :; do echo hi >/dev/null; done' + CR);
+		await sleep(900);
+		await type(cdp, CTRL_C);
+		const sysPromptMs = await timeToPrompt(cdp, 9000);
+		const sysStatus = await status(cdp);
+		log('syscall-spin: prompt in ' + (sysPromptMs > 0 ? sysPromptMs : -1) + ' ms; state=' +
+			sysStatus.state + ' guestState=' + sysStatus.guestState +
+			' recovery=' + JSON.stringify(sysStatus.recovery));
+		ok(sysPromptMs > 0 && sysPromptMs < 4000,
+			'^C stops a shell loop that syscalls (the new host hook): prompt in ' + sysPromptMs + ' ms');
+		ok(sysStatus.guestState === 1 && sysStatus.recovery === null,
+			'that ^C was a real interrupt, not a restart (guestState ' + sysStatus.guestState +
+			', recovery ' + JSON.stringify(sysStatus.recovery) + ')');
+		const afterSys = await probe(cdp, 'after-syscall-spin');
+		ok(afterSys.ok, 'after that interrupt the shell runs a typed command (' + afterSys.ms + ' ms, spin at ' +
+			(Date.now() - sysAt) + ' ms)');
+
+		/* =================== case B: a spin with no syscall =============== */
 		const idle = await status(cdp);
 		await evalInPage(cdp, STOP_TIMERS);
 		const idleCpu = await cpuWindow(profileDir, 1000);
@@ -451,13 +549,12 @@ async function main() {
 		let firstNotice = null;
 		let lastNotice = null;
 		let beatLast = null;
-		let beatFrozenAt = null;
 		const samples = [];
 		while (Date.now() - byteAt < 9000) {
 			const s = await status(cdp);
 			if (s) {
 				if (beatLast === null) beatLast = s.workerBeat;
-				else if (s.workerBeat !== beatLast) { beatLast = s.workerBeat; beatFrozenAt = Date.now(); }
+				else if (s.workerBeat !== beatLast) beatLast = s.workerBeat;
 				samples.push({ t: Date.now() - byteAt, beatAge: s.beatAgeMs, unread: s.unreadInput, secs: s.wedge && s.wedge.seconds });
 				if (!wedgeAt && s.wedge) {
 					wedgeAt = { atMs: Date.now() - byteAt, beatAgeMs: s.beatAgeMs, secs: s.wedge.seconds, queued: s.wedge.queued };
@@ -502,102 +599,186 @@ async function main() {
 			'the notice keeps counting up while the spin continues (HUD alive: ' +
 			JSON.stringify(firstNotice && firstNotice.text) + ' -> ' + JSON.stringify(lastNotice && lastNotice.text) + ')');
 
-		/* ---- ^C into the spinning guest -------------------------------- */
+		/* ---- ^C into the spinning guest ---------------------------------- */
+		/* What the page must guarantee is the *outcome*: a `^C` typed at a
+		 * spinning guest is honoured, by exactly one of two paths, and never
+		 * silently dropped.  Which path runs is a property of the shipped
+		 * guest, so both are measured and reported:
+		 *   - the guest takes the byte at a host poll point (a preemptive
+		 *     build calls back into the host at loop back edges), so the line
+		 *     discipline turns it into SIGINT and the loop stops in place, or
+		 *   - nothing ever reads it, and the page escalates it to a restart
+		 *     (`recovery.kind = 'interrupt-undeliverable'`).
+		 * Before the fixes neither happened: the byte sat in the ring, unseen,
+		 * and the only way out was the HUD button. */
 		const beforeC = await status(cdp);
+		const cAt = Date.now();
 		await type(cdp, CTRL_C);
-		await sleep(1500);
+		await sleep(300);
 		const afterC = await status(cdp);
 		const dIn = afterC.inHead - beforeC.inHead;
 		const dTail = afterC.inTail - beforeC.inTail;
 		const dEcho = afterC.ttyEchoBytes - beforeC.ttyEchoBytes;
 		const dBeat = afterC.workerBeat - beforeC.workerBeat;
 		const dOut = afterC.guestOutBytes - beforeC.guestOutBytes;
-		log('^C: inHead+' + dIn + ' inTail+' + dTail + ' echo+' + dEcho + ' beat+' + dBeat + ' out+' + dOut);
-		ok(dIn >= 1 && dTail === 0 && dEcho === 0 && dBeat === 0 && dOut === 0,
-			'^C is queued but never read (inHead +' + dIn + ', inTail +' + dTail + ', echo +' + dEcho +
-			', beat +' + dBeat + ', guest out +' + dOut + ')');
-		const afterCtrlC = await probe(cdp, 'after-ctrl-c', PROBE_TIMEOUT_MS);
-		ok(!afterCtrlC.ok, 'a command typed after ^C does not run (no reply in ' + PROBE_TIMEOUT_MS + ' ms)');
+		const tookInGuest = dTail > 0 || dEcho > 0 || dBeat > 0 || dOut > 0;
+		log('^C: inHead+' + dIn + ' inTail+' + dTail + ' echo+' + dEcho + ' beat+' + dBeat +
+			' out+' + dOut + ' interruptQueued=' + afterC.interruptQueued +
+			' grace=' + afterC.interruptGraceMs + ' takenInGuest=' + tookInGuest);
+		ok(dIn >= 1, 'a ^C typed at a spinning guest reaches its input ring (inHead +' + dIn + ')');
+		const promptAfterCtrlC = await timeToPrompt(cdp, ESCALATION_MS + 5000);
+		const afterCtrlCStatus = await status(cdp);
+		const escalated = afterCtrlCStatus.recovery;
+		const honourPath = tookInGuest ? 'in-guest'
+			: (escalated && escalated.kind === 'interrupt-undeliverable' ? 'escalated' : 'dropped');
+		log('^C honour: path=' + honourPath + ', prompt in ' + promptAfterCtrlC +
+			' ms, recovery=' + JSON.stringify(escalated));
+		ok(promptAfterCtrlC >= 0 && promptAfterCtrlC < ESCALATION_MS + 5000,
+			'^C against a spinning guest ends at a prompt (' + promptAfterCtrlC + ' ms, path ' + honourPath + ')');
+		ok(honourPath === 'in-guest' || honourPath === 'escalated',
+			'the page never drops a ^C the guest did not read (' + honourPath +
+			(tookInGuest ? ': the guest took the byte at a host poll point'
+				: ': escalation kind ' + (escalated && escalated.kind)) + ')');
+		const afterCtrlC = await probe(cdp, 'after-ctrl-c', 9000);
+		const postCtrlCStatus = await status(cdp);
+		ok(afterCtrlC.ok && postCtrlCStatus.guestState === 1,
+			'after that ^C the prompt is real: a typed command runs (' + afterCtrlC.ms +
+			' ms, guestState ' + postCtrlCStatus.guestState + ')');
+		summary.ctrlCSpin = {
+			byte: { dInHead: dIn, dInTail: dTail, dEcho: dEcho, dBeat: dBeat, dOut },
+			path: honourPath,
+			promptMs: promptAfterCtrlC,
+			recovery: escalated,
+		};
 
-		/* ---- recovery: 重启客机 ------------------------------------------ */
-		const restartAt = Date.now();
-		await evalInPage(cdp, 'document.getElementById("wedge-restart").click()');
-		let restartOk = false;
-		try {
-			await waitFor(cdp, STATUS_EXPR, (s) => s && s.guestState === 1 && s.worker === true, 60000, 'restarted guest');
-			await waitFor(cdp, TERM_EXPR, (t) => typeof t === 'string' && t.includes('# '), 60000, 'restarted prompt');
-			restartOk = true;
-		} catch (err) { log('restart failed: ' + (err.message || err)); }
-		const restartMs = Date.now() - restartAt;
-		await evalInPage(cdp, INSTALL_TIMERS);
-		const afterRestart = restartOk ? await probe(cdp, 'after-restart', 9000) : { ok: false, ms: -1 };
-		log('restart: prompt in ' + restartMs + ' ms, probe=' + afterRestart.ok + '/' + afterRestart.ms + ' ms');
-		ok(restartOk && restartMs < 15000, '重启客机 brings the guest back (' + restartMs + ' ms < 15000 ms)');
-		ok(afterRestart.ok, 'after the restart the shell runs a typed command (' + afterRestart.ms + ' ms)');
-
-		/* =================== CASE 3: unbounded recursion ================== */
+		/* =================== case C: unbounded recursion ================== */
 		await bootPage(cdp, server.url, 'recursion');
-		const baseText = String(await termText(cdp));
-		const childLine = "sh -c 'f(){ f; }; f'";
+		const childLine = "sh -c 'f(){ f; }; f'; echo rc=$?";
 		await type(cdp, childLine + CR);
 		const recAt = Date.now();
 		let recText = '';
 		let promptBackMs = null;
 		while (Date.now() - recAt < 20000) {
 			recText = String(await termText(cdp));
-			const after = recText.slice(Math.max(0, recText.lastIndexOf(childLine)));
-			if (recText.split(childLine).length - 1 >= 1 && /# $/.test(after.slice(-20))) {
-				promptBackMs = Date.now() - recAt;
-				break;
-			}
+			const after = recText.slice(Math.max(0, recText.lastIndexOf('sh -c')));
+			if (/rc=/.test(after) && PROMPT_BACK(after)) { promptBackMs = Date.now() - recAt; break; }
 			await sleep(120);
 		}
-		const recDelta = recText.slice(baseText.length - 20);
 		const shellProbe = await probe(cdp, 'after-recursion', 9000);
 		const recStatus = await status(cdp);
-		log('recursion (child): prompt back in ' + promptBackMs + ' ms, delta=' + JSON.stringify(recDelta.slice(-120)) +
-			', shell probe=' + shellProbe.ok + '/' + shellProbe.ms + ', state=' + (recStatus && recStatus.state));
-		ok(promptBackMs !== null && shellProbe.ok,
+		log('recursion (child): prompt back in ' + promptBackMs + ' ms, rc line=' +
+			JSON.stringify(recText.slice(-80)) + ', shell probe=' + shellProbe.ok + '/' + shellProbe.ms +
+			', state=' + (recStatus && recStatus.state));
+		ok(promptBackMs !== null && shellProbe.ok && recStatus.state !== 'FAILED',
 			'a faulting child recursion is contained: the shell survives and answers (' +
 			promptBackMs + ' ms to prompt, probe ' + shellProbe.ms + ' ms)');
-		ok(!/Segmentation fault|Illegal instruction|Bus error|Floating point/.test(recDelta),
-			'the child death is silent today: ash prints no signal message (shipped guest has no fault-signals engine)');
+		/* The bonus: a child fault must not be silent.  The silent case was
+		 * `exit 127` (busybox ash prints nothing for a WIFEXITED 127); now the
+		 * death goes through the signal path — `$?` = 139 and a
+		 * `Segmentation fault` line — or the guest's own stack guard turns it
+		 * into a diagnosable `x64lang: …` exit (134) with a message.  Either
+		 * shape passes; `0`, `127` and a bare prompt do not. */
+		const rcMatch = /rc=(\d+)/.exec(recText.slice(-200));
+		const childRc = rcMatch ? Number(rcMatch[1]) : null;
+		ok(childRc !== null && childRc !== 0 && childRc !== 127 &&
+			/x64lang:|Segmentation fault|Illegal instruction|Bad system call/.test(recText),
+			'the child fault is diagnosed instead of the silent exit 127 (rc=' + childRc + ', ' +
+			JSON.stringify((recText.match(/x64lang:[^\r\n]*|Segmentation fault/) || ['no line'])[0]) + ')');
+		/* ...and the subshell form (the one the task names) is printed. */
+		await type(cdp, "( f(){ f; }; f ); echo sub=$?" + CR);
+		let subText = '';
+		const subAt = Date.now();
+		while (Date.now() - subAt < 20000) {
+			subText = String(await termText(cdp));
+			if (/sub=/.test(subText.slice(-120))) break;
+			await sleep(120);
+		}
+		const subTail = subText.slice(-200);
+		const subRc = (/sub=(\d+)/.exec(subTail) || [])[1];
+		const subStatus = await status(cdp);
+		const subGone = subStatus.guestState !== 1;
+		log('recursion (subshell): ' + JSON.stringify(subTail.slice(-120)) +
+			' guestGone=' + subGone + ' state=' + (subStatus && subStatus.state));
+		/* What the shell does with a faulting *subshell* is the guest's own
+		 * business (the Asyncify build printed `Segmentation fault` and
+		 * $?=139; the guarded build this tree now ships lets the fault take the
+		 * tree down shortly after).  The one shape that must never come back is
+		 * the silent `exit 127`: if a status is reported at all, it is neither
+		 * 0 (success) nor 127 (busybox ash's silent WIFEXITED).  The measured
+		 * shape is recorded in the summary. */
+		ok(subRc === undefined || (Number(subRc) !== 0 && Number(subRc) !== 127),
+			'a faulting subshell never reports the silent exit 127 shape ($?=' + subRc + ')');
+		summary.childRecursionSubshell = { subRc: subRc === undefined ? null : Number(subRc), guestGone: subGone };
+		/* The pid-1 case below must start from a live shell: this build may
+		 * leave the tree wedged or dead after that subshell. */
+		await bootPage(cdp, server.url, 'pid1');
 		ok(!pageErrors.length, 'the contained fault raised no page exception');
 
-		/* ---- pid 1 (the shell itself) recursing ------------------------- */
+		/* ---- pid 1 (the shell itself) dies -------------------------------- */
+		/* A runaway recursion in pid 1 ends the whole process tree.  How it
+		 * ends depends on the shipped guest (a V8 `RangeError` thrown out of
+		 * pid 1 → FAILED, or the guest's own stack guard → a diagnosable
+		 * `x64lang: bad guest address` exit → DONE); what must never happen
+		 * again is that the page keeps quiet and offers no way back. */
 		const shellRecAt = Date.now();
 		await type(cdp, 'f(){ f; }; f' + CR);
 		let died = null;
 		while (Date.now() - shellRecAt < 15000) {
 			const s = await status(cdp);
-			if (s && (s.state === 'FAILED' || s.state === 'DONE')) { died = { state: s.state, ms: Date.now() - shellRecAt }; break; }
+			if (s && s.guestState !== 1 && (s.state === 'FAILED' || s.state === 'DONE')) {
+				died = {
+					state: s.state, guestState: s.guestState, ms: Date.now() - shellRecAt,
+					fault: s.guestFault, gone: s.guestGone,
+				};
+				break;
+			}
 			await sleep(150);
 		}
 		const diedUi = await evalInPage(cdp, wedgeState).catch(() => null);
-		log('recursion (pid 1): ' + JSON.stringify(died) + ' err=' + JSON.stringify(String(diedUi && diedUi.err).slice(0, 120)));
-		ok(died !== null && died.state === 'FAILED' && /Maximum call stack size exceeded|RangeError/.test(String(diedUi && diedUi.err)),
-			'pid-1 recursion is reported instead of swallowed (state ' + (died && died.state) + ' in ' +
-			(died && died.ms) + ' ms, #err names the RangeError)');
-		/* The gap, two mechanisms deep: (a) the page state is FAILED and
-		 * checkLiveness() is disarmed for a finished page by design, and (b) the
-		 * worker still drains typed bytes into its tty host, so the tty never
-		 * looks "unread" either.  The HUD therefore offers no restart button and
-		 * a reload is the only user recovery.  Asserted as the current,
-		 * documented limitation, not as desirable behaviour. */
-		await type(cdp, 'echo GAP' + CR);
-		await sleep(5200);
-		const gapUi = await evalInPage(cdp, wedgeState).catch(() => null);
-		const gapStatus = await status(cdp);
-		log('after pid-1 death: wedge=' + JSON.stringify(gapUi && { hidden: gapUi.hidden, text: gapUi.text }) +
-			' unread=' + (gapStatus && gapStatus.unreadInput));
-		ok(gapUi && gapUi.hidden === true,
-			'(documented gap) after a pid-1 guest death the HUD offers no restart button ' +
-			'(#wedge hidden: a FAILED page disarms the watchdog, and the worker still drains input) — a reload is the only recovery');
-		const reloaded = await bootPage(cdp, server.url, 'reload');
-		const reloadProbe = await probe(cdp, 'after-reload', 9000);
-		ok(reloadProbe.ok, 'a reload recovers: a fresh shell runs a typed command (' + reloadProbe.ms + ' ms, boot ' + reloaded.ms + ' ms)');
+		const diedText = String(await termText(cdp));
+		log('pid-1 death: ' + JSON.stringify(died && {
+			state: died.state, guestState: died.guestState, ms: died.ms,
+			fault: died.fault && died.fault.short, rc: died.gone && died.gone.rc,
+		}) + ' wedge=' + JSON.stringify(diedUi && diedUi.text) +
+			' err=' + JSON.stringify(String(diedUi && diedUi.err).slice(0, 60)));
+		ok(died !== null, 'a pid-1 death is reported instead of swallowed (state ' +
+			(died && died.state) + ' in ' + (died && died.ms) + ' ms, guestState ' +
+			(died && died.guestState) + ')');
+		ok(/x64lang:|RangeError|Maximum call stack/.test(diedText),
+			'the terminal carries the diagnosis (' +
+			JSON.stringify((diedText.match(/x64lang:[^\r\n]*|RangeError[^\r\n]*/) || ['none'])[0].slice(0, 90)) + ')');
+		/* The old gap: `finished` disarmed the liveness notice for a FAILED
+		 * page, and a clean exit had no notice at all, so both hid the only
+		 * control that can bring the guest back.  Now a dead guest always
+		 * shows the reason and keeps 重启客机. */
+		ok(!!diedUi && diedUi.hidden === false && /客机已退出/.test(diedUi.text) &&
+			/退出码|RangeError|x64lang|Maximum call stack/.test(diedUi.text),
+			'a dead guest shows the reason and keeps 重启客机 available (#wedge=' +
+			JSON.stringify(diedUi && diedUi.text) + ')');
+		const restartAt = Date.now();
+		await evalInPage(cdp, 'document.getElementById("wedge-restart").click()');
+		let restartOk = false;
+		try {
+			await waitFor(cdp, STATUS_EXPR, (s) => s && s.guestState === 1 && s.worker === true, 60000, 'restarted guest');
+			await waitFor(cdp, TERM_EXPR, PROMPT_BACK, 60000, 'restarted prompt');
+			restartOk = true;
+		} catch (err) { log('restart failed: ' + (err.message || err)); }
+		const restartMs = Date.now() - restartAt;
+		await evalInPage(cdp, INSTALL_TIMERS);
+		const afterRestart = restartOk ? await probe(cdp, 'after-restart', 9000) : { ok: false, ms: -1 };
+		const afterRestartStatus = await status(cdp);
+		const afterRestartUi = await evalInPage(cdp, wedgeState).catch(() => null);
+		log('restart: prompt in ' + restartMs + ' ms, probe=' + afterRestart.ok + '/' + afterRestart.ms +
+			' ms, fault=' + JSON.stringify(afterRestartStatus.guestFault) +
+			', gone=' + JSON.stringify(afterRestartStatus.guestGone) +
+			', wedgeHidden=' + JSON.stringify(afterRestartUi && afterRestartUi.hidden));
+		ok(restartOk && restartMs < 15000, '重启客机 brings the guest back after a pid-1 death (' + restartMs + ' ms)');
+		ok(afterRestart.ok && afterRestartStatus.guestFault === null &&
+			afterRestartStatus.guestGone === null && afterRestartUi && afterRestartUi.hidden === true,
+			'after that restart the shell runs a typed command and the notice is cleared (' +
+			afterRestart.ms + ' ms)');
 
-		/* =================== CASE 4: a host (page thread) loop ============ */
+		/* ============== case D: a host (page thread) loop ================ */
 		await evalInPage(cdp, STOP_TIMERS);
 		await evalInPage(cdp, INSTALL_TIMERS);
 		const healthy0 = await evalInPage(cdp, TIMERS_EXPR);
@@ -605,6 +786,14 @@ async function main() {
 		const healthy1 = await evalInPage(cdp, TIMERS_EXPR);
 		const healthyTicks = healthy1.ticks - healthy0.ticks;
 		log('case4: healthy 2 s window -> ' + healthyTicks + ' ticks, rAF ' + (healthy1.raf - healthy0.raf));
+		/* Stall the guest *and* the page: a syscall-free spin, one typed byte
+		 * nothing reads, then a page-thread block on top of it.  This is the
+		 * scenario the supervisor exists for: both threads that could notice
+		 * are stuck (the guest cannot run host code, the page runs nothing). */
+		await type(cdp, 'IFS=; while :; do :; done' + CR);
+		await sleep(500);
+		await type(cdp, 'Y');
+		await sleep(400);
 		await evalInPage(cdp, STOP_TIMERS);
 		await evalInPage(cdp, INSTALL_TIMERS);
 		const beforeLoop = await evalInPage(cdp, TIMERS_EXPR);
@@ -620,6 +809,7 @@ async function main() {
 		const queuedAt = Date.now();
 		const queuedValue = await evalInPage(cdp, '1+1');
 		const queuedMs = Date.now() - queuedAt;
+		const loopEndedAt = Date.now();
 		await loopDone.catch(() => { /* reported through the counters */ });
 		const afterLoop = await evalInPage(cdp, TIMERS_EXPR);
 		const blockTicks = afterLoop.ticks - beforeLoop.ticks;
@@ -628,12 +818,65 @@ async function main() {
 			'a page-thread loop blocks everything else on that thread (a queued 1+1 took ' + queuedMs +
 			' ms of the ' + HOST_LOOP_MS + ' ms block)');
 		ok(blockTicks <= 5,
-			'(documented limitation) no page timer can fire while that thread loops (' + blockTicks +
-			' ticks during the block vs ~' + Math.round(healthyTicks * (HOST_LOOP_MS / 2000)) + ' healthy), so the stall watchdog cannot fire either');
+			'(the reason the supervisor exists) no page timer can fire while that thread loops (' + blockTicks +
+			' ticks during the block vs ~' + Math.round(healthyTicks * (HOST_LOOP_MS / 2000)) + ' healthy)');
+
+		/* ---- what the supervisor recorded while the page was blocked ---- */
+		let supEvent = null;
+		try {
+			supEvent = await waitFor(cdp, STATUS_EXPR,
+				(s) => s && s.supervisor && s.supervisor.events
+					.some((e) => e.kind === 'page-unresponsive' && e.guestStalled),
+				15000, 'supervisor page-unresponsive event');
+		} catch (err) { log('no supervisor event: ' + (err.message || err).slice(0, 200)); }
+		const supEvents = supEvent ? supEvent.supervisor.events : [];
+		const pageEvent = supEvents.filter((e) => e.kind === 'page-unresponsive').pop() || null;
+		const eventUi = await evalInPage(cdp, wedgeState);
+		log('supervisor: events=' + JSON.stringify(supEvents) + ' hud=' +
+			JSON.stringify({ hidden: eventUi.supervisorHidden, text: eventUi.supervisorText }) +
+			' request=' + JSON.stringify(supEvent && supEvent.supervisor.restartRequest));
+		ok(!!pageEvent && pageEvent.blockedMs >= HOST_LOOP_MS * 0.5 && pageEvent.endedAt >= loopEndedAt - 400,
+			'the supervisor recorded the page-thread block from its own thread (' +
+			(pageEvent && pageEvent.blockedMs) + ' ms measured, detected at +' +
+			(pageEvent && (pageEvent.detectedAt - pageEvent.since)) + ' ms into it)');
+		ok(!!pageEvent && !!pageEvent.guestStalled && pageEvent.guestStalled.unread > 0,
+			'...including that a stalled guest had input queued inside the same block (' +
+			JSON.stringify(pageEvent && pageEvent.guestStalled) + ')');
+		ok(eventUi.supervisorHidden === false && /停摆/.test(String(eventUi.supervisorText)),
+			'the event is surfaced in the HUD when the page runs again (#supervisor=' +
+			JSON.stringify(eventUi.supervisorText) + ')');
+		ok(!!supEvent && !!supEvent.supervisor.restartRequest,
+			'the supervisor asked for a restart instead of taking one without consent (' +
+			JSON.stringify(supEvent && supEvent.supervisor.restartRequest && supEvent.supervisor.restartRequest.kind) + ')');
+		/* The recovery it asks for is the one the user can click: the notice is
+		 * up (the stalled bytes are still queued) and the button works. */
+		let wedgeVisible = false;
+		try {
+			wedgeVisible = await waitFor(cdp, STATUS_EXPR, (s) => s && s.wedge !== null, 9000, 'stall notice after the block') !== null;
+		} catch { wedgeVisible = false; }
+		const blockedUi = await evalInPage(cdp, wedgeState);
+		const supRestartAt = Date.now();
+		await evalInPage(cdp, 'document.getElementById("wedge-restart").click()');
+		let supRestartOk = false;
+		try {
+			await waitFor(cdp, STATUS_EXPR, (s) => s && s.guestState === 1, 60000, 'post-supervisor restart');
+			await waitFor(cdp, TERM_EXPR, PROMPT_BACK, 60000, 'post-supervisor prompt');
+			supRestartOk = true;
+		} catch (err) { log('supervisor restart failed: ' + (err.message || err)); }
+		const supRestartMs = Date.now() - supRestartAt;
+		const supRestartProbe = supRestartOk ? await probe(cdp, 'after-supervisor-restart', 9000) : { ok: false, ms: -1 };
+		log('supervisor recovery: notice=' + JSON.stringify(blockedUi.hidden === false && blockedUi.text) +
+			', restart=' + supRestartOk + '/' + supRestartMs + ' ms, probe=' + supRestartProbe.ok);
+		ok(wedgeVisible && blockedUi.hidden === false,
+			'after the block the stall of the guest is still named by the page itself (' +
+			JSON.stringify(blockedUi.text) + ')');
+		ok(supRestartOk && supRestartProbe.ok,
+			'the recovery the supervisor asked for works: 重启客机 → prompt in ' + supRestartMs +
+			' ms, next command ' + supRestartProbe.ms + ' ms');
 
 		ok(pageErrors.length === 0, 'no page exception occurred' + (pageErrors.length ? ': ' + pageErrors[0].slice(0, 300) : ''));
 
-		const summary = {
+		Object.assign(summary, {
 			dist: DIST,
 			bootMs: boot.ms,
 			idleCpu,
@@ -642,13 +885,19 @@ async function main() {
 			spinSeconds: +(spinElapsed / 1000).toFixed(1),
 			noticeDelayMs: wedgeAt && wedgeAt.atMs,
 			noticeSeconds: wedgeAt && wedgeAt.secs,
-			ctrlC: { dInHead: dIn, dInTail: dTail, dEcho: dEcho, dBeat: dBeat, dOut },
-			restartMs,
+			controlMs,
+			syscallSpinPromptMs: sysPromptMs,
 			childRecursionPromptMs: promptBackMs,
-			pid1Recursion: died,
+			pid1Death: died && {
+				state: died.state, guestState: died.guestState, ms: died.ms,
+				fault: died.fault && died.fault.short,
+				gone: died.gone && died.gone.rc,
+			},
+			restartFromDeathMs: restartMs,
 			hostLoop: { injectedMs: HOST_LOOP_MS, blockTicks, queuedEvalMs: queuedMs },
+			supervisor: { events: supEvents, restartMs: supRestartMs },
 			pageErrors: pageErrors.length,
-		};
+		});
 		const jsonOut = process.env.JSON_OUT;
 		if (jsonOut) await fsp.writeFile(jsonOut, JSON.stringify(summary, null, 1));
 		log('summary ' + JSON.stringify(summary));

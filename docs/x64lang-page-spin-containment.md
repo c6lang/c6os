@@ -1,34 +1,59 @@
 # What an infinite loop in the guest does to the page
 
 Status: measured on the real page (`web/dist`, headless Chromium, this machine,
-node v24.13.1) against the **shipped Asyncify guest**
+node v24.13.1) against the guest artifact that ships in this tree:
 `web/x64-alpine/build/busybox-sh-uya.wasm`
-(sha256 `3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb`,
-11 060 056 B). Nothing in this document is estimated; every number below came
-out of `web/x64-alpine/tests/check-spin-containment.mjs` or the same driver run
-by hand. The preemption mechanism itself is `docs/x64lang-preemption.md`; this
-file is only about **what the page does when a guest refuses to give control
-back**.
+(sha256 `fcd73ab92ee01543678b9142452b6d849be14d6478704d9b62055b51e2a943b1`,
+11 345 262 B). That build carries `x64_sched_preempts` and the
+`guest return stack exhausted (--preempt-retstack)` guard, and it imports
+`__x64_host_fork`/`execve`/`wait4` — i.e. the **preemptive** guest with the
+return-stack limit (`docs/x64lang-preemption.md`), not the Asyncify one.
+
+The page-side fallback described here exists for the case that artifact *is*
+the Asyncify build with no preemption points, so its numbers are kept too: the
+same page was measured earlier the same day against
+`3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb`
+(11 060 056 B, exported as "asyncify" below). Nothing in this document is
+estimated; every number came out of
+`web/x64-alpine/tests/check-spin-containment.mjs` or the same driver run by
+hand.
 
 ## 0. The short answer
 
-**The system does not die. One core does.** The guest is a wasm module running
-on a Worker thread; a loop that never syscalls keeps that thread inside wasm
-forever. Everything outside that thread stays alive:
+**The system does not die. One core does — and each of the three dead ends is
+now answered.**
 
-* the page thread keeps running — its 8 ms timer fired **1199 × in 9.6 s**
-  (≈125/s) and `requestAnimationFrame` **578 ×** (≈60/s) *while the guest was
+The guest's wasm runs on a Worker thread. A loop that never syscalls keeps that
+thread inside wasm, and **JavaScript cannot preempt wasm**. Everything outside
+that thread stays alive:
+
+* the page thread keeps running — its 8 ms timer fired **1208 × in 9.7 s**
+  (≈125/s) and `requestAnimationFrame` **583 ×** (≈60/s) *while the guest was
   spinning*, so the HUD, the notice and the DOM never froze;
-* the renderer process sat at **101–104 % of one core**, i.e. exactly one
-  thread, sustained (idle baseline on the same page: **0 %**);
-* after **4 s** of unread input the HUD says so
+* the renderer process sat at **101 % of one core**, i.e. exactly one thread,
+  sustained (idle baseline on the same page: **0–1 %**);
+* after **3.66 s** of unread input the HUD says so
   (`客机 N 秒未读输入（M B 排队）`) and offers **重启客机**, which brings a
-  working shell back in **1.03 s** (next command answered in **83–85 ms**);
-* `^C` does **not** work: it is queued and never read.
-
-The genuinely bad cases are not the spin itself; they are (a) a **pid-1 guest
-fault**, after which the page offers no visible restart control at all, and
-(b) a **page-thread loop**, where by construction nothing can fire — see §3.
+  working shell back in **1.02 s** (next command answered in **83 ms**);
+* `^C` reaches the guest again. On the shipped preemptive artifact a
+  syscall-free loop *does* call back into the host (that is what the budget
+  check at loop back edges buys), so the adapter's host hook takes the byte
+  there: measured `IN_TAIL +2`, `TTY_ECHO +5`, `WORKER_BEAT +6` within 300 ms
+  of the keystroke, the loop stops **in place** (no restart, `recovery null`)
+  and the prompt is immediately usable again. In `read(2)` it is **103 ms**
+  (asyncify baseline: 103–104 ms, unchanged);
+* on the non-preemptive asyncify artifact nothing ever reads the byte, and the
+  page now **escalates** it instead of dropping it: `recovery.kind =
+  interrupt-undeliverable` after a 1 s grace with a frozen heartbeat, **2.14 s**
+  to the recovery and **1.00 s** more to the prompt;
+* a pid-1 death is reported and recoverable in place: `客机已退出：退出码 134`
+  (the guest's own `x64lang: bad guest address …` guard) or
+  `客机已退出：RangeError…` (asyncify), with 重启客机 available in both —
+  **1.02 s** back to a working prompt;
+* a **page-thread** loop still starves every page timer (1 tick in 6 s), but the
+  supervisor Worker recorded the episode from its own thread
+  (`blockedMs 6004`, detected **+1743 ms** into it) and surfaced it in the HUD
+  the moment the page ran again.
 
 ## 1. Measured cases
 
@@ -39,157 +64,181 @@ backstop, so 3.5–4.3 s is the designed window.
 
 | case | input | guest CPU | stall notice | `^C` | page / HUD | recovery |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1. user-space spin | `IFS=; while :; do :; done` at the ash prompt | **101–104 %** (one core), guest OUT ring quiet 0 B for 12 s | **3.55–3.59 s** after the first unread byte, `wedge.seconds=4`, text `客机 4 秒未读输入（1 B 排队）`, age counts up to 9 s | queued, never read: `IN_HEAD +1`, `IN_TAIL +0`, echo `+0`, `WORKER_BEAT +0`, guest out `+0` | alive: 125 ticks/s + 60 rAF/s; `#wedge` visible, no exception | **重启客机 → prompt in 1027 ms**, next command 85 ms |
-| 2. spin + a real command in flight | `sh -c 'sleep 1000' &` then the spin; control first: `sleep 1000` + `^C` | 102.7 % (one core) | 4 s, `9 s 未读输入（21 B 排队）` | control `^C` on a foreground `sleep` works (**103–104 ms** to prompt); after the spin `^C` is queued and unread (`IN_TAIL +0`) | alive | same restart: **prompt 1022 ms**, probe 83 ms. `jobs` and `echo …` typed after `^C` were **not even echoed** and never ran (0 bytes consumed) |
-| 3a. guest recursion in a child | `sh -c 'f(){ f; }; f'` | n/a (dies in 243 ms) | none (the shell is healthy) | n/a | no page error, no `#err` | **silent**: echo at 122 ms, prompt back 121 ms later, *no message at all*; shell alive, next command 82 ms |
-| 3b. guest recursion in pid 1 | `f(){ f; }; f` | n/a (dies in 154–204 ms) | **none offered** (`#wedge` hidden) | n/a | `state=FAILED`, `#err` = `RangeError: Maximum call stack size exceeded` + stack | **no visible control**; programmatic click on the (hidden) restart button took 1026 ms, a reload took 1136 ms — a user has only the reload |
-| 4. host (page-thread) loop | `while (Date.now() - T < N) {}` injected via CDP | n/a (page thread, not the guest) | **cannot appear** | n/a | 8 s block: **2** timer ticks and **6** rAF in 8 s (healthy: 1000 / 960); a queued `1+1` returned after **7603 ms** | none in-page; only the browser's own "page unresponsive" UI. Nothing in the page can interrupt it |
+| 0. control | `sleep 1000` + `^C` | n/a (guest in `read(2)`) | none | **works: prompt in 103 ms**, no restart (`recovery null`), next command 83 ms | — | none needed |
+| A. spin **that syscalls** | `while :; do echo hi >/dev/null; done` + `^C` | one core-ish | none (it stops before the budget) | **prompt in 102 ms**, `guestState 1`, `recovery null`: a real interrupt, not a restart | — | none needed; next command 83 ms |
+| B1. syscall-free spin, shipped (preemptive) guest | `IFS=; while :; do :; done` | **101 %** (one core) | **3.66 s**, `wedge.seconds=4`, `客机 4 秒未读输入（1 B 排队）` → counts up to `10 秒` | **taken in-guest** at a host poll point: `IN_TAIL +2`, echo `+5`, beat `+6`, guest out `+9` within 300 ms; loop stops in place, `recovery null` | alive: 125 ticks/s + 60 rAF/s; `#wedge` visible, no exception | none needed; prompt usable at once, next command 84 ms |
+| B2. same spin, asyncify guest (earlier artifact) | same | 101–104 % | 3.55–3.66 s | **queued and never read**: `IN_TAIL +0`, echo `+0`, beat `+0`, `interruptQueued=true` — then **escalated**: `interrupt-undeliverable` at **2.14 s**, prompt **1.00 s** later | alive | automatic (the queued `^C` is the user's request); next command 83 ms |
+| C1. recursion in a child | `sh -c 'f(){ f; }; f'; echo rc=$?` | n/a (dies in 729 ms) | none (the shell is healthy) | n/a | no page error, no `#err` | **contained and diagnosed**: `x64lang: bad guest address … width 8` + `rc=134` (asyncify: `Segmentation fault` + `rc=139`); prompt back 729 ms, next command 82 ms |
+| C2. recursion in pid 1 | `f(){ f; }; f` | n/a (tree gone in 761 ms) | none (no guest left) | n/a | `state=DONE`, `#wedge` **visible**: `客机已退出：退出码 134` + 重启客机 (asyncify: `FAILED`, `#err` + `客机已退出：RangeError…`) | **重启客机 → prompt in 1024 ms**, next command 83 ms, notice cleared |
+| D. host (page-thread) loop | `while (Date.now() - T < N) {}` injected via CDP | n/a (page thread, not the guest) | the page's own notice cannot appear (its thread is looping) | n/a | 6 s block: **1** timer tick (healthy: 250/2 s ≈ 750 per 6 s); a queued `1+1` returned after **5599–5601 ms** | **supervisor**: `page-unresponsive` recorded while blocked (`blockedMs 6004`, detected **+1743 ms**, `guestStalled {unread 1, beatAgeMs 6750}`), HUD `监督: 页面线程停摆 6 s（客机同时未读输入 1 B）`, restart request raised; 重启客机 → prompt 1018–1023 ms |
 
-Case-3 details worth keeping:
+Notes worth keeping:
 
-* the fault is a V8 `RangeError` (wasm stack exhausted), **not** the lifter's
-  return-stack trap: the shipped artifact is the nested-frame Asyncify build, so
-  trap reason 9 (`--preempt-retstack`, §4) does not apply to it;
-* for a child the adapter converts that into `exit 127`, and busybox ash prints
-  nothing for `WIFEXITED 127`. The child's death is therefore **invisible**; the
-  *shipped* artifact has no fault-signals engine (that is a separate build,
-  `docs/x64lang-fault-signals.md`), so no `Segmentation fault` line appears;
-* for pid 1 the adapter re-raises by design (`if (proc.pid === 1) throw err`),
-  the worker posts `{type:'exit', rc:-1, error}`, and the page shows `#err`.
+* the `^C` hook is `adapter.mjs` `_checkInterrupt(where)`: it peeks the ring
+  (`tty.peekInterrupt()`), remembers the **currently running** process as the
+  interrupt target (pid 1 included — the old `_checkChildInterrupt` skipped
+  `cur.pid === 1`), takes the byte through the line discipline so it becomes a
+  pending `SIGINT` for that process's kernel slot, and runs at every point
+  where host code runs inside the guest: `dispatch()`,
+  `__x64_host_signal_take`, `__x64_host_signal_pending`, `_idleOnce()`.
+  `signal.hostTakes`/`hostSends` count the deliveries;
+* a child fault leaves the guest through the *signal* path now
+  (`proc.termSignal = SIGSEGV`, `exitCode = 128 + 11`), so `$?` is `139` and
+  busybox ash prints `Segmentation fault` where it reports a signalled job
+  (measured on the asyncify artifact: the subshell form printed it). The
+  preemptive artifact catches the same fault earlier, in its own return-stack
+  guard, and prints `x64lang: bad guest address …` with status `134`; both are
+  diagnoses, and the silent `exit 127` that busybox ash says nothing about is
+  gone either way;
+* for pid 1 a fault is re-raised by the adapter (`if (proc.pid === 1) throw
+  err`), the worker posts `{type:'exit', rc:-1, error}`, and the page turns that
+  into `status.guestFault`; a guarded or ordinary exit arrives as a plain
+  `{type:'exit', rc}` and the page records `status.guestGone`. Both render the
+  same notice + restart control.
 
-## 2. What the current design actually guarantees
+## 2. What the design guarantees now
 
 | # | guarantee | evidence |
 | --- | --- | --- |
-| 1 | the guest never blocks the **page thread**: the HUD, the notice, timers and repaint keep running during any guest loop | 125 ticks/s + 60 rAF/s during a 101 % spin (case 1) |
-| 2 | a stall that involves unread input is **named** after 4 s, with the unread byte count and a live age counter | `#wedge` text `客机 4→9 秒未读输入（1 B 排队）` |
-| 3 | the offered recovery always works: `worker.terminate()` kills a wasm thread stuck in an infinite loop | 重启客机 → prompt in 1027–1030 ms, 4/4 runs; a new SAB, a cleared transcript, a re-attached host dir |
-| 4 | a guest fault in a **non-pid-1** process is contained: the session survives and the shell keeps answering | case 3a: prompt back in 243 ms, next command 82 ms, no page exception |
-| 5 | a **pid-1** guest fault is reported, not silent | case 3b: `FAILED` in 154–204 ms, `#err` carries the RangeError stack |
-| 6 | the stall watchdog's own contract is machine-readable (`pumpMode`, `stallMs`, `wedge`) and is asserted | `check-idle-hidden.mjs` + `check-spin-containment.mjs` |
+| 1 | the guest never blocks the **page thread**: the HUD, the notice, timers and repaint keep running during any guest loop | 125 ticks/s + 60 rAF/s during a 101 % spin (case B) |
+| 2 | a stall that involves unread input is **named** after 4 s, with the unread byte count and a live age counter | `#wedge` text `客机 4→10 秒未读输入（1 B 排队）` |
+| 3 | `^C` reaches the **selected/foreground process, pid 1 included**, wherever the guest calls into the host | case A: 102 ms to prompt on a syscall-taking spin; case B1: taken in-guest on a syscall-free one; case 0: 103 ms in `read(2)`; all three leave `recovery null` and steal no bytes |
+| 4 | a `^C` that nothing can consume is **not dropped**: after 1 s of grace with a frozen heartbeat the page restarts the guest on the user's behalf and records why | case B2 (asyncify): `recovery.kind = interrupt-undeliverable`, 2.14 s to the recovery, 1.00 s more to the prompt |
+| 5 | the offered recovery always works: `worker.terminate()` kills a wasm thread stuck in an infinite loop | 重启客机 → prompt in 1018–1024 ms, 3/3 runs this session; a new SAB, a cleared transcript, a re-attached host dir |
+| 6 | a guest fault in a **non-pid-1** process is contained and diagnosed | case C1: prompt back in 729 ms, `rc=134` + `x64lang: …` (shipped), next command 82 ms, no page exception |
+| 7 | a **pid-1** death is reported *and recoverable*, whether it ends in `FAILED` (Worker error) or `DONE` (clean/guarded exit) | case C2: tree gone in 761 ms, `#wedge` = `客机已退出：退出码 134` + 重启客机, prompt back in 1024 ms, next command 83 ms |
+| 8 | a page-thread block is **observed, recorded and surfaced** even though the page thread itself cannot run | case D: `page-unresponsive` with `blockedMs 6004`, `#supervisor` text, `supervisor.restartRequest` |
+| 9 | the whole contract is machine-readable (`pumpMode`, `stallMs`, `wedge`, `guestFault`, `guestGone`, `recovery`, `interruptQueued`, `interruptGraceMs`, `supervisor`) and is asserted | `check-idle-hidden.mjs` + `check-spin-containment.mjs` |
 
 What it does **not** guarantee:
 
-1. `^C` into a loop that makes no syscall — the byte is never read, so the line
-   discipline never turns it into `SIGINT` (case 1, case 2);
-2. any guest-side progress while one task spins: the guest has one wasm thread
-   and no preemption, so a background job starves too (case 2);
-3. a diagnostic when a *child* dies from a fault in the shipped artifact
-   (case 3a — silent);
-4. any recovery control after a pid-1 death: `checkLiveness()` is disarmed for a
-   `FAILED` page (`const finished = state === 'DONE' || 'FAILED'`), and the
-   worker still drains typed bytes into its tty host, so the tty never looks
-   unread either. Both roads to the restart button are closed (case 3b);
-5. protection against a **page-thread** loop (case 4).
+1. that a `^C` becomes a `SIGINT` **inside** a guest loop with no host call at
+   all: the byte is never read. The page can only end the guest, and does
+   (case B2). Which of the two happens is a property of the shipped guest, so
+   the test asserts the *outcome* (a prompt comes back, the byte is never
+   dropped) and reports the path;
+2. a prior task keeps running while another spins — unless the guest's own
+   scheduler preempts it, which the shipped build does at its budget-check
+   points (the *mechanism* is measured in `tools/x64lang/tests/preempt/`; this
+   document only measures the page);
+3. a restart that is *automatic* for a legitimate long command: the supervisor
+   only **records, surfaces and asks** (`supervisor-restart-request`); the page
+   restarts only for an explicit user `^C` or a click on 重启客机;
+4. protection against a page-thread loop blocking *itself*: the supervisor
+   reports it after the fact, it cannot interrupt the page thread — no browser
+   API can.
 
-### 2.1 Why `^C` cannot reach a spinning guest (code paths)
+### 2.1 Why `^C` needs both a hook and an escalation
 
 * `tty-host.mjs` turns the `VINTR` byte into `SIGINT` inside the line
-  discipline (`processByte`), which runs only from `drainInputRing()` — i.e. from
-  a guest `read(2)`/`poll(2)` (`SabTty.read()` / `SabTty.pollWait()`).
-* `adapter.mjs:1163` `_checkChildInterrupt()` peeks the ring
-  (`tty.peekInterrupt()`) and takes the `^C` through the line discipline, but
-  **only for a child** (`cur.pid !== 1`) and **only at a guest syscall
-  boundary**.
-* So for a syscall-free loop there is no consumer of the ring at all: the byte
-  stays in the SAB (measured `IN_TAIL +0`), nothing is echoed, and no signal is
-  raised.
+  discipline (`processByte`), which runs from `drainInputRing()` — i.e. from a
+  guest `read(2)`/`poll(2)` (`SabTty.read()` / `SabTty.pollWait()`). Unchanged.
+* `_checkInterrupt(where)` is the host hook (see §1 notes). On a preemptive
+  guest it runs at every host poll point, including the ones a syscall-free
+  loop reaches, so `^C` is an ordinary interrupt (case B1).
+* An asyncify guest has **no** poll point inside a syscall-free loop, so the
+  hook cannot fire. That is why the *page* carries the second half:
+  `checkLiveness()` notices a queued `^C` (`interruptQueued`) whose heartbeat has
+  been frozen for `INTERRUPT_GRACE_MS = 1000` — measured from the later of the
+  last beat and the moment the byte was first seen, so a guest between two
+  syscalls still gets a full second — and restarts the guest on the strength of
+  the user's own keystroke, recording `status.recovery` (case B2). While such a
+  `^C` is in flight the stall notice is deliberately *not* raised: the user's
+  keystroke is not a stall.
 
-## 3. Case 4 is a design gap, not a bug to patch
+## 3. Case D: the supervisor Worker
 
-The watchdog lives on the page's main thread (`checkLiveness`, `drain`,
-`renderWedge`), and so does everything else the user could use: timers, message
-handlers, the restart button. A page thread that loops runs **no** timers and
-**no** message tasks — measured: 1–2 ticks in a 6–8 s block against ~1000, and a
-trivial `1+1` queued behind it took 5600–7603 ms. Therefore:
+The watchdog used to live only on the page's main thread (`checkLiveness`,
+`drain`, `renderWedge`) — the same thread the HUD and the restart button need.
+A page thread that loops runs **no** timers and **no** message tasks (measured:
+1 tick in a 6 s block against ~750, and a trivial `1+1` queued behind it took
+5599 ms), so it cannot notice anything about itself.
 
-* the notice cannot appear (it is produced by the thread that is looping);
-* 重启客机 cannot be clicked (its handler is on the same thread);
-* the OUT ring cannot be drained, so even a *healthy* guest's output would back
-  up behind the loop.
+`web/supervisor.js` is a second Worker on its own thread. It:
 
-Nothing in the page can interrupt it. Only browser-level machinery can (the
-"page unresponsive" dialog, closing the tab). Note this is **independent of the
-guest**: it would also freeze a page with no guest at all. There is no such loop
-in `page.js` today (the drain paths are bounded and the host-dir executor
-awaits), so this is a latent hazard, not a live defect — but a design change,
-not a patch, is what closes it (§5).
+* is handed the tty SAB at start-up (`{type:'watch', sab, ctrlInts, stallMs,
+  pageSilentMs, state, guestAlive}`) and samples 5 `Atomics.load`s every
+  `sampleMs = 250` ms — no polling of the page, no per-frame work;
+* keeps `WORKER_BEAT` and the ring heads as its liveness source: page silence
+  ≥ `pageSilentMs = 1500` ms is a page-thread stall, and
+  `guestState === 1 && unread > 0 && beatAge >= stallMs` is a guest stall (both
+  read from the SAB, not from the page's labels, so they stay true when the page
+  is stuck);
+* **owns the guest Worker handle**: `page.js` creates the guest *through* it
+  (`{type:'guest-start'|'guest-post'|'guest-stop'}`), so the thread that can
+  `terminate()` a wedged guest is not the thread that is wedged;
+* records up to 32 events in a ring (`page-unresponsive` with `blockedMs`,
+  `seconds`, `guestStalled`; `guest-stall` when a frozen beat is followed by
+  progress), pushes them to the page (`{type:'supervisor-event'}`), and — only
+  when the stall coincided with queued guest input — raises
+  `{type:'supervisor-restart-request'}`;
+* **never restarts on its own**. The page shows the event in `#supervisor`
+  (`监督: 页面线程停摆 6 s（客机同时未读输入 1 B）`) and the ordinary notice +
+  重启客机 stay the only actor.
 
-## 4. What preemption changes when the flat guest ships
+Message relay: the guest's messages reach the page as `{type:'guest-message',
+epoch, data}`, with a monotonic `epoch` per guest Worker so a dead guest's late
+`exit {error}` cannot paint a fault over a freshly booted shell (the page drops
+any message with `epoch < guestEpoch`).
 
-The mechanism (flat `musttail` call stack, a 5-instruction budget check at loop
-back edges / `rep` heads / every 256th mid-block instruction, `reason 9` for a
-return stack over 65 536) is built and measured in
-`tools/x64lang/tests/preempt/`; the guest is **not shipped** because its fork
-answers `ENOSYS` (`docs/x64lang-preemption.md` §6.4).
+Cost: the supervisor adds one Worker with a 250 ms timer; the page's own cost is
+unchanged (the existing 200 ms backstop also sends `page-beat`, no new
+interval). The idle gates — `check-idle-node.mjs`, `check-idle-hidden.mjs`,
+`check-cursor-blink.mjs --cost` — are unchanged and green (0 style recalcs/s).
 
-### 4.1 What I could measure on the real page today
+## 4. Preemption, and what it did (not) change
 
-The preemptive guest from the scratch tree (`/tmp/preempt2/guest/busybox-p.wasm`,
-11 343 539 B, sha256 `af87bea1…`) was served to the same page (a copy of
-`web/dist` with that one artifact substituted — the shipped file was not
-touched):
+The shipped artifact is the preemptive build: a flat `musttail` call stack, a
+budget check at loop back edges / `rep` heads / every 256th mid-block
+instruction, and `reason 9` (`guest return stack exhausted
+(--preempt-retstack)`) for a return stack over 65 536. The mechanism and its
+cost (+66 % on a 6-instruction loop, −4 % on call-heavy code, +0.2 % code size
+at K=256) are measured in `tools/x64lang/tests/preempt/` and
+`docs/x64lang-preemption.md`.
+
+Measured on the real page today:
 
 | check | result |
 | --- | --- |
-| boots the ash shell on the real page | **yes**, 1240 ms (asyncify build: 1136–1495 ms) |
-| builtin round trip (`echo`) | **83 ms** — same as the shipped guest |
-| external applet (`ls /`) | `sh: can't fork: Function not implemented` — fork is still not through it |
-| `while :; do :; done` + `^C` | renderer **101.3 %** (one core, unchanged); `^C` queued and unread (`IN_TAIL +0`, echo `+0`); **no prompt in 12 s**; probe after `^C` unanswered in 9 s |
-| page during the preempt spin | 1505 timer ticks in 12 s (≈125/s) — the HUD is alive, as in the shipped build |
+| boots the ash shell | **1390 ms** |
+| builtin round trip (`echo`) | **83 ms** |
+| `while :; do :; done` (no syscall) | renderer **101 %** — one core, unchanged by preemption (it is still one thread) |
+| `^C` into that loop | **taken at a host poll point**: `IN_TAIL +2`, echo `+5`, beat `+6`, prompt back at once, `recovery null`; the page's fallback was not needed |
+| runaway recursion (deep, pid 1) | `x64lang: bad guest address …` + exit status `134`: the guest's own guard, so the page sees a *diagnosable* exit (case C2) rather than the V8 `RangeError` |
+| deep recursion in a non-pid-1 process | same diagnostic, shell survives (case C1) |
+| a **page-thread** loop (case D) | **unchanged**: preemption is guest-side; the supervisor is what reports it |
 
-So **preemption alone does not fix `^C` on the page**: it makes the guest's own
-scheduler fair, but the `^C` byte in the SAB is still only converted into
-`SIGINT` by the line discipline, and the guest's new signal poll asks the
-*kernel* pending mask, not the ring:
+So preemption (a) makes the guest's own `^C` reachable without the restart
+fallback, and (b) turns runaway recursion into a diagnosis instead of silence.
+It does not help the page thread, which is why the supervisor exists. On the
+asyncify artifact the same page measured 2.6/2.9 s to the recovery through the
+escalation path, `rangeError` → FAILED, and 243 ms child-recursion containment;
+those numbers are the B2/C rows above.
 
-* `sched_poll_signals()` → `env.__x64_host_signal_pending` →
-  `adapter.mjs:796 _signalPending()` → `wasm_proc_sig_pending(slot)`, i.e. the
-  c6os kernel's pending word (`adapter.mjs:3310`).
+## 5. The gaps, closed
 
-A host timer therefore *does* reach a spinning guest (proof below), while a
-keyboard `^C` does not — the byte has not become a signal yet.
-
-### 4.2 What the shipped preempt guest will change
-
-| after the flat guest ships | before | after | evidence |
-| --- | --- | --- | --- |
-| interrupt latency for a syscall-free loop | none (never) | bounded: 256 guest instructions ≈ **2.6 µs**, quantum 20 000 points ≈ **221 µs p50 / 302 µs steady max** per slice | `docs/x64lang-preemption.md` §4.2, `fx/spinners` (p50 236 µs, p99 766 µs this run) |
-| a host-timer signal delivered to a spinning guest | not possible | **yes, 5/5**, handler runs on the interrupted stack | rerun today: `node tools/x64lang/tests/preempt/harness.mjs --wasm fx/alarm-preempt.wasm --quantum 20000` → `exit=0 preempts=17`; `--wasm fx/alarm-wall.wasm --quantum 1000000000 --wall 2000000 --wall-period 64` → `exit=0 wallHits=5` |
-| other guest tasks while one spins | starve (one wasm thread, no yield) | run: round robin, **400 switches / 399 preemptions / 200 slices per task, 20 000 guest instructions per slice** in `fx/spinners`, 60–90 ns per switch | same harness, rerun today |
-| deep recursion | V8 `RangeError` → child exits 127 silently (case 3a) | guest trap `reason 9` at the call that would overflow 65 536 frames → `exit=132` on the ordinary fault path | `deep.c -DDEPTH=200000` → `guest trap at 0x401011 reason 9` |
-| `^C` into a spinning guest | never | **still not, unless one host-side hook is added**: at a preemption point the host must `peekInterrupt()/takeInterrupt()` for the selected pid too (what `_checkChildInterrupt()` already does for children, `adapter.mjs:1163`). With that, the `^C` becomes a pending `SIGINT` and the 5/5 delivery path above applies | measured above: the preempt guest alone left `^C` queued and unread for 12 s |
-| a page-thread loop (case 4) | nothing | **nothing** — preemption is guest-side | — |
-
-Cost model to keep in mind (same doc): +66 % on a 6-instruction loop
-(3.65 ns per preemption point), −4 % on call-heavy code, +0.2 % code size for
-mid-block points at K=256.
-
-## 5. What needs a design change (not a patch)
-
-1. **Move the liveness watchdog off the page's main thread.** A second Worker
-   (or the guest Worker's own timer, which keeps running when the page thread is
-   stuck) that owns the SAB, samples `WORKER_BEAT`/ring heads and can
-   `terminate()` the guest Worker would make case 4 recoverable and would keep
-   case 1's notice honest even if the page thread is busy. Today the observer and
-   the observed share one thread.
-2. **Give a `FAILED` page a visible restart control.** After a pid-1 guest death
-   the page knows the guest is gone (`state=FAILED`) and still hides the only
-   button that can bring it back. Either the HUD shows 重启客机 whenever
-   `state === 'FAILED'`, or `checkLiveness()` stops treating `FAILED` as "nothing
-   to report".
-3. **A host-side `^C` peek at preemption points** (see §4.2) so that the one key
-   every user reaches for becomes a real interrupt; that is one hook plus the
-   signal-delivery path that is already proven 5/5.
-4. **Ship the fault-signals engine with the guest** (or accept silence): today a
-   child fault is invisible in the terminal, so "my command did nothing" has no
-   explanation.
+1. **`^C` reaches the foreground process (pid 1 included)** — one hook
+   (`_checkInterrupt`) at every host poll point, replacing the child-only
+   `_checkChildInterrupt`, plus the page-side escalation for a guest that has no
+   poll point at all. Case A, B1, B2.
+2. **A dead guest offers recovery** — the reason is its own state
+   (`status.guestFault` for a Worker-level fault, `status.guestGone` for an
+   exit), rendered independently of the liveness watchdog, so the reason and
+   重启客机 survive the transition to `FAILED` *and* appear for a plain `DONE`.
+   Case C2.
+3. **A watchdog that survives a blocked page thread** — `web/supervisor.js`, a
+   Worker that owns the SAB and the guest Worker handle, samples from its own
+   thread, records the episode (`supervisor.events`) and asks the page to
+   restart. Case D.
+4. (Bonus) **A child fault is reported through the signal path** instead of the
+   silent `exit 127`: `$?` is 139 (asyncify, with `Segmentation fault`) or 134
+   with `x64lang: bad guest address` (shipped). Case C1.
 
 ## 6. Reproduce
 
 ```sh
 # the shipped page (the artifact is not rebuilt by this)
-node web/x64-alpine/tests/check-spin-containment.mjs          # PASS: 22 checks
+node web/x64-alpine/tests/check-spin-containment.mjs          # PASS: 36 checks
 
 # a different staged tree
 node web/x64-alpine/tests/check-spin-containment.mjs --dist /path/to/dist

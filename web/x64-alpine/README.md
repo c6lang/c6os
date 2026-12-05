@@ -20,6 +20,7 @@ Pages root page and is served under the repository project prefix:
     web/net-bridge.mjs                  SAB RPC bridge to the nested network Worker
     web/net-worker.bundle.js            generated WebSocket relay + DoH Worker
     web/tty-layout.mjs                  SAB layout shared by page and Worker
+    web/supervisor.js                   liveness watchdog Worker (own thread; owns the guest Worker handle)
     web/vendor/xterm/                   vendored xterm.js 5.x (MIT)
     build/busybox-sh-uya.wasm           x64lang Alpine BusyBox guest, 48 applets, soft MMU (pinned in docs/PROVENANCE.md)
     build/uya-agent-tui.wasm.gz         gzip-only uya-agent TUI, soft MMU (pinned in docs/PROVENANCE.md)

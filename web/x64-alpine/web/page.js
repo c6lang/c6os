@@ -88,6 +88,7 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	const wedgeEl = document.getElementById('wedge');
 	const wedgeTextEl = document.getElementById('wedge-text');
 	const wedgeRestartBtn = document.getElementById('wedge-restart');
+	const supervisorEl = document.getElementById('supervisor');
 	const errEl = document.getElementById('err');
 	const termEl = document.getElementById('term');
 
@@ -245,6 +246,36 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		 * in the HUD so "nothing happens when I type" has a reason on screen
 		 * instead of a silent dead terminal. */
 		wedge: null,
+		/* Non-null once the guest process tree is gone (pid-1 fault/trap or a
+		 * Worker-level failure): { reason, detail, short, at, rc }.  A dead
+		 * guest is the one state that is *not* a stall and still needs a
+		 * restart control, so it gets its own field and its own HUD text. */
+		guestFault: null,
+		/* Non-null once the guest process tree exited *without* a Worker-level
+		 * error: { reason, short, at, rc }.  `exit` in the shell, or a pid-1
+		 * death the guest's own stack guard turned into a diagnosable exit,
+		 * ends in DONE — where there is nothing left to type at — so the same
+		 * notice + restart control is rendered from here. */
+		guestGone: null,
+		/* The last automatic recovery the page performed, and why:
+		 * { kind, at, unread, beatAgeMs, toPromptMs }.  `kind` is
+		 * 'interrupt-undeliverable' when a queued ^C could not reach a
+		 * spinning guest (no syscall, so no host hook can run) and the only
+		 * honest recovery is a restart. */
+		recovery: null,
+		/* What the supervisor Worker (its own thread) measured: the last
+		 * event, a bounded history, and whether it asked for a restart while
+		 * this thread could not run.  Filled from `supervisor-event`
+		 * messages; see supervisor.js. */
+		supervisor: {
+			ready: false,
+			sampleMs: 0,
+			pageSilentMs: 0,
+			last: null,
+			events: [],
+			restartRequest: null,
+			error: null,
+		},
 		workerLog: [],
 	};
 
@@ -405,7 +436,12 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		return on;
 	}
 
-	document.addEventListener('visibilitychange', () => armCursorBlink('visibility'));
+	document.addEventListener('visibilitychange', () => {
+		armCursorBlink('visibility');
+		/* A hidden tab is throttled by Chromium: its silence must not be read
+		 * as an unresponsive thread (see supervisor.js). */
+		supPost({ type: 'visibility', hidden: !pageVisible() });
+	});
 
 	/* ---- geometry: the terminal follows the page -------------------------- */
 	/* The page used to be pinned to 100x30, so only a small block of a normal
@@ -598,15 +634,40 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		}
 		if (hostdirUnmountBtn) hostdirUnmountBtn.hidden = status.hostDir.mounted !== true;
 		if (hostdirRemountBtn) hostdirRemountBtn.hidden = status.hostDir.mounted !== true;
-		/* "Nothing happens when I type" gets a visible reason: the tty has
-		 * bytes nothing is reading (see checkLiveness).  Hiding the notice is
-		 * automatic as soon as the guest consumes input again. */
+		/* "Nothing happens when I type" gets a visible reason: either the tty has
+		 * bytes nothing is reading (a guest that is spinning or suspended), or
+		 * the guest process tree is gone.  Both are shown here, in the one
+		 * place the user looks, and both keep the restart button reachable:
+		 * a FAILED guest used to hide the only control that could bring it
+		 * back (see setGuestFault). */
 		if (wedgeEl) {
 			const w = status.wedge;
-			wedgeEl.hidden = !w;
-			if (w && wedgeTextEl) {
+			const f = status.guestFault || status.guestGone;
+			wedgeEl.hidden = !w && !f;
+			if (f && wedgeTextEl) {
+				wedgeTextEl.textContent = '客机已退出：' + f.short;
+			} else if (w && wedgeTextEl) {
 				wedgeTextEl.textContent = '客机 ' + w.seconds + ' 秒未读输入' +
 					(w.queued ? '（' + w.queued + ' B 排队）' : '');
+			}
+		}
+		/* The supervisor's own thread measured something this thread could not
+		 * (a page-thread block, or a guest stall inside one).  Surface it as
+		 * its own HUD item so it is never confused with the live notice. */
+		if (supervisorEl) {
+			const s = status.supervisor;
+			if (s.last) {
+				supervisorEl.hidden = false;
+				supervisorEl.textContent = s.error
+					? '监督: 失败 ' + s.error
+					: (s.last.kind === 'page-unresponsive'
+						? '监督: 页面线程停摆 ' + s.last.seconds + ' s' +
+							(s.last.guestStalled ? '（客机同时未读输入 ' + s.last.guestStalled.unread + ' B）' : '')
+						: '监督: 客机 ' + s.last.seconds + ' s 未读输入' +
+							(s.last.whilePageBlocked ? '（页面线程停摆期间）' : ''));
+			} else {
+				supervisorEl.hidden = true;
+				supervisorEl.textContent = '';
 			}
 		}
 		document.title = (PAGE.title || 'c6os') + ' · ' + status.state;
@@ -616,6 +677,9 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		status.state = next;
 		if (extra) Object.assign(status, extra);
 		renderHud();
+		/* The supervisor judges "stalled" differently per run state (a DONE
+		 * or BOOTING guest is not a stalled one), so it is told. */
+		supState();
 	}
 
 	function showErr(text) {
@@ -637,6 +701,54 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		 * #err, which sits under the loader in z-order. */
 		if (loadUi) loadUi.dismiss(status.error);
 		console.error('[c6os-page] FAILED: ' + status.error);
+	}
+
+	/* The guest's whole process tree is gone (pid 1 trapped, the guest Worker
+	 * failed).  This is a FAILED page too, but unlike a page-level failure it
+	 * is recoverable in place: the image, the SAB and the granted host
+	 * directory all survive a Worker restart.  `finished` used to disarm the
+	 * liveness notice for a FAILED page, which hid the only restart control --
+	 * so the reason is recorded here, the notice is re-rendered from
+	 * `status.guestFault`, and checkLiveness() no longer has to carry it. */
+	function setGuestFault(reason, detail) {
+		const text = String(reason || 'guest fault');
+		const short = text.split(/\r?\n/)[0].slice(0, 160) || 'guest fault';
+		status.guestFault = {
+			reason: text,
+			detail: detail ? String(detail).slice(0, 4000) : '',
+			short,
+			at: Date.now(),
+			rc: status.exit ? status.exit.rc : null,
+		};
+		/* Not a stall: there is no guest left to read those bytes. */
+		status.wedge = null;
+		status.error = text;
+		setState('FAILED');
+		showErr(text);
+		if (loadUi) loadUi.dismiss(text);
+		note('guest fault: ' + short);
+		console.error('[c6os-page] guest fault: ' + short);
+	}
+
+	/* The guest's process tree is gone but nothing threw: the shell called
+	 * `exit`, or the guest's own stack guard turned a runaway recursion into a
+	 * diagnosable exit (`x64lang: bad guest address …`).  The state is DONE and
+	 * there is no shell to type at, so the same notice + 重启客机 the fault
+	 * path uses has to stay on screen — before this, `exit` and a guarded pid-1
+	 * death left the page with no in-place recovery at all.  Not a failure: the
+	 * state stays DONE, only the reason is recorded. */
+	function setGuestGone(rc) {
+		const code = typeof rc === 'number' ? rc : null;
+		const short = '退出码 ' + (code === null ? '未知' : code);
+		status.guestGone = {
+			reason: 'guest exit_group(' + (code === null ? '?' : code) + ')',
+			short,
+			at: Date.now(),
+			rc: code,
+		};
+		/* Not a stall: there is no guest left to read those bytes. */
+		status.wedge = null;
+		note('guest gone: exit_group(' + (code === null ? '?' : code) + ')');
 	}
 
 	/* An upload is rejected *without* touching the running guest: the page
@@ -719,9 +831,84 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	 * is running any more; both are worth saying out loud, and the second is
 	 * only recoverable by restarting the guest. */
 	const STALL_MS = 4000;
+	/* How long a queued ^C may stay unread before the page concludes that no
+	 * host code will ever run in this guest (see escalateInterrupt).  The
+	 * ordinary paths are two orders of magnitude faster: a guest inside
+	 * read(0) takes the byte in ~100 ms, and a guest that syscalls takes it at
+	 * the next host poll point (adapter._checkInterrupt). */
+	const INTERRUPT_GRACE_MS = 1000;
 	let lastBeat = -1;
 	let lastBeatAt = Date.now();
 	let lastOutAt = Date.now();
+	/* Set while a restart is in flight so the first guest byte after it can be
+	 * charged to the recovery that caused it. */
+	let recoveryAt = 0;
+	/* When the queued-VINTR scan first saw the byte.  The grace period is
+	 * measured from the *later* of the last heartbeat and this moment, so a
+	 * guest that is merely between two syscalls still gets a full second to
+	 * reach the next host poll point after the key was pressed. */
+	let interruptSeenAt = 0;
+
+	/* Is an unconsumed VINTR (0x03) still sitting in the IN ring?  Read-only:
+	 * the line discipline lives in the Worker, and the page only needs to know
+	 * whether the byte is still queued.  Cost: two Atomics.loads when the ring
+	 * is empty (the common case), a short scan of the queued bytes otherwise. */
+	function queuedInterrupt() {
+		if (!ctrl || !inRing) return false;
+		const head = Atomics.load(ctrl, I.IN_HEAD);
+		const tail = Atomics.load(ctrl, I.IN_TAIL);
+		let avail = Math.max(0, head - tail);
+		if (avail <= 0) return false;
+		avail = Math.min(avail, TTY_LAYOUT.inputCap);
+		let at = tail & TTY_LAYOUT.inputMask;
+		for (let i = 0; i < avail; i += 1) {
+			if (inRing[at] === 0x03) return true;
+			at = (at + 1) & TTY_LAYOUT.inputMask;
+		}
+		return false;
+	}
+
+	/* `^C` must always get the user back to a prompt.
+	 *
+	 *  - inside read(2): the Worker's line discipline turns the byte into
+	 *    SIGINT and the prompt comes back in ~100 ms;
+	 *  - inside a loop that makes syscalls: the adapter consumes the byte at
+	 *    the next host poll point (_checkInterrupt) and queues SIGINT for the
+	 *    process that is running, pid 1 included;
+	 *  - inside a loop that makes *no* syscall: no host code runs at all, so
+	 *    the byte cannot become a signal -- it stays in the ring and the guest
+	 *    keeps the CPU.  Nothing guest-side can fix that without preemption
+	 *    (the preempt guest is not shipped, docs/x64lang-preempt*).
+	 *
+	 * The third case is where this escalates: when a ^C has been sitting in
+	 * the ring for INTERRUPT_GRACE_MS *and* the worker heartbeat has not moved
+	 * (no thread is reading this terminal), the page does the only thing that
+	 * can honour the keystroke -- it restarts the guest (the same action as
+	 * 重启客机, which the user just asked for in the only way they can).  The
+	 * grace period and the frozen-beat condition are what keep it from firing
+	 * on the two working paths, so a pending byte is never stolen from a guest
+	 * that is about to read it. */
+	function escalateInterrupt(queued, quietMs) {
+		if (!pageReady || !worker) return false;
+		const at = Date.now();
+		status.recovery = {
+			kind: 'interrupt-undeliverable',
+			at,
+			unread: queued,
+			beatAgeMs: Math.round(quietMs),
+			toPromptMs: null,
+		};
+		recoveryAt = at;
+		status.wedge = null;
+		note('^C undeliverable: ' + queued + ' B still queued, worker beat frozen for ' +
+			Math.round(quietMs) + ' ms; restarting the guest');
+		hostNotice('^C 送不进客机：它在跑一段不让出 CPU、也不做系统调用的循环（' +
+			queued + ' B 输入没人读）。已按 ^C 重启客机，屏幕上的命令会丢失。');
+		stopWorker();
+		startWorker();
+		return true;
+	}
+
 	function checkLiveness(drained) {
 		if (!ctrl || !status.worker) return;
 		const now = Date.now();
@@ -735,6 +922,24 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		const pendingOut = Math.max(0, Atomics.load(ctrl, I.OUT_HEAD) - Atomics.load(ctrl, I.OUT_TAIL));
 		const quietMs = now - lastBeatAt;
 		const finished = status.state === 'DONE' || status.state === 'FAILED';
+		const guestRunning = Atomics.load(ctrl, I.GUEST_STATE) === 1;
+		/* ^C first: it is the user's own request and must not wait for the
+		 * 4 s stall budget.  Checked only while the guest is still "running"
+		 * in the SAB, so a boot or an exited guest cannot be restarted by a
+		 * stale keystroke. */
+		const interruptQueuedNow = queued > 0 && queuedInterrupt();
+		if (!interruptQueuedNow) interruptSeenAt = 0;
+		if (interruptQueuedNow && !interruptSeenAt) interruptSeenAt = now;
+		if (interruptQueuedNow && guestRunning &&
+			now - Math.max(lastBeatAt, interruptSeenAt) >= INTERRUPT_GRACE_MS) {
+			if (escalateInterrupt(queued, quietMs)) return;
+		}
+		/* A ^C is in flight but the guest has not taken it (yet): either it is
+		 * about to reach a host poll point (the beat moves and any notice
+		 * clears on its own), or the escalation above restarts it.  Reporting
+		 * the keystroke the user just pressed as "unread input" would be the
+		 * wrong diagnosis, and a one-second flash of the notice is noise. */
+		if (interruptQueuedNow) return;
 		const stuck = !finished && queued > 0 && quietMs >= STALL_MS;
 		if (stuck) {
 			const seconds = Math.round(quietMs / 1000);
@@ -792,6 +997,12 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			term.write(text);
 			status.termBytes += bytes.length;
 			renderHud();
+			/* First guest byte after a recovery = the new shell's prompt: this
+			 * is the number the HUD/report quotes for "^C to prompt". */
+			if (recoveryAt && status.recovery) {
+				status.recovery.toPromptMs = Date.now() - recoveryAt;
+				recoveryAt = 0;
+			}
 			/* First guest byte = the shell prompt (or the ash banner): the
 			 * boot overlay has done its job and the terminal takes over. */
 			finishBoot();
@@ -916,13 +1127,16 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 					if (Array.isArray(message.stats.mmuApi)) status.mmuApi = message.stats.mmuApi;
 				}
 				if (message.error) {
-					fail(message.error);
+					/* The guest died inside itself (pid 1 trap): report it and
+					 * keep the restart control, which is the only recovery. */
+					setGuestFault(message.error);
 					return;
 				}
 				hostLine(`guest exit_group(${message.rc}) after ${message.elapsedMs} ms; ` +
 					`c6_wasm_write ${message.stats.c6WriteBytes} B in ${message.stats.c6WriteCalls} calls`);
 				hostLine('guest process has exited. This terminal is now the c6os tty host only ' +
 					'(keystrokes are echoed and counted; no shell is running).');
+				setGuestGone(message.rc);
 				setState('DONE');
 				return;
 			case 'echo':
@@ -954,6 +1168,183 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			default:
 				note('worker message ' + JSON.stringify(message).slice(0, 240));
 		}
+	}
+
+	/* ---- supervisor: the watchdog that is not on this thread ---------------
+	 * Everything above runs on the page's main thread, and so does every way
+	 * the user could react to a stall.  A synchronous loop here therefore
+	 * freezes the observer together with the observed (measured: an injected
+	 * 6 s page-thread loop ran no timer at all, so no notice could appear).
+	 * `supervisor.js` is a dedicated Worker that watches the same SAB from
+	 * outside this thread, is pinged by the 200 ms pump backstop, owns the
+	 * guest Worker handle (so it can terminate it) and reports one event per
+	 * episode.  Its messages queue while this thread is blocked and are
+	 * delivered the moment it runs again: that is how a page-thread stall
+	 * becomes visible at all.
+	 *
+	 * The page still decides *what* to boot and *when* to restart (it owns the
+	 * image, the upload bytes and the host-directory grant); the supervisor
+	 * only observes, relays and, when asked, terminates. */
+	let supervisor = null;
+	/* Monotonic guest generation, stamped by the supervisor on every relayed
+	 * message: a message that arrives after its guest was replaced describes a
+	 * process tree that no longer exists and must not touch this page's state
+	 * (an old guest's `exit {error}` arriving during a fresh boot would
+	 * otherwise paint a fault over a healthy shell). */
+	let guestEpoch = 0;
+	const SUPERVISOR_PAGE_SILENT_MS = 1500;
+	const SUPERVISOR_MAX_EVENTS = 16;
+
+	function supPost(message, transfer) {
+		if (!supervisor) return false;
+		try {
+			supervisor.postMessage(message, transfer || undefined);
+			return true;
+		} catch (err) {
+			status.supervisor.error = String((err && err.message) || err);
+			return false;
+		}
+	}
+
+	function startSupervisor(sab) {
+		if (!supervisor) {
+			try {
+				supervisor = new Worker(new URL('./supervisor.js', import.meta.url), {
+					type: 'module',
+					name: 'c6os-supervisor',
+				});
+			} catch (err) {
+				status.supervisor.error = 'cannot start: ' + String((err && err.message) || err);
+				note('supervisor: ' + status.supervisor.error);
+				return;
+			}
+			supervisor.onmessage = (event) => handleSupervisorMessage(event.data);
+			supervisor.onmessageerror = () => {
+				status.supervisor.error = 'supervisor message could not be deserialized';
+			};
+			supervisor.onerror = (event) => {
+				if (typeof event.preventDefault === 'function') event.preventDefault();
+				status.supervisor.error = String((event && event.message) || 'supervisor error');
+				note('supervisor: ' + status.supervisor.error);
+				renderHud();
+			};
+		}
+		supPost({
+			type: 'watch',
+			sab,
+			ctrlInts: TTY_LAYOUT.ctrlInts,
+			stallMs: STALL_MS,
+			pageSilentMs: SUPERVISOR_PAGE_SILENT_MS,
+			state: status.state,
+			guestAlive: !!worker,
+		});
+		supPost({ type: 'visibility', hidden: !pageVisible() });
+	}
+
+	/* The page -> supervisor half of the liveness channel.  `page-beat` is the
+	 * only periodic message (5/s from the pump backstop, and nothing at all
+	 * while the tab is hidden where timers are throttled by design). */
+	function supBeat() {
+		supPost({ type: 'page-beat' });
+	}
+
+	function supState() {
+		supPost({ type: 'state', state: status.state, guestAlive: !!worker });
+	}
+
+	function handleSupervisorMessage(message) {
+		if (!message || typeof message !== 'object') return;
+		switch (message.type) {
+			case 'supervisor-ready':
+				status.supervisor.ready = true;
+				status.supervisor.sampleMs = message.sampleMs | 0;
+				status.supervisor.pageSilentMs = message.pageSilentMs | 0;
+				status.supervisor.error = null;
+				renderHud();
+				return;
+			case 'supervisor-state':
+				status.supervisor.ready = message.running === true;
+				status.supervisor.sampleMs = message.sampleMs | 0;
+				status.supervisor.pageSilentMs = message.pageSilentMs | 0;
+				status.supervisor.probe = {
+					pageBeatAgeMs: message.pageBeatAgeMs,
+					beatAgeMs: message.beatAgeMs,
+					unread: message.unread,
+					guestStalled: message.guestStalled,
+					pageStalled: message.pageStalled,
+				};
+				if (Array.isArray(message.events)) status.supervisor.events = message.events.slice(-SUPERVISOR_MAX_EVENTS);
+				renderHud();
+				return;
+			case 'supervisor-event': {
+				const event = message.event || {};
+				status.supervisor.last = event;
+				status.supervisor.events.push(event);
+				if (status.supervisor.events.length > SUPERVISOR_MAX_EVENTS) status.supervisor.events.shift();
+				note('supervisor: ' + event.kind + ' ' + JSON.stringify({
+					seconds: event.seconds, blockedMs: event.blockedMs,
+					unread: event.unread, whilePageBlocked: event.whilePageBlocked,
+				}));
+				/* The notice is a HUD element (not terminal output): this fires
+				 * exactly when the page thread starts running again after the
+				 * block the event describes. */
+				renderHud();
+				return;
+			}
+			case 'supervisor-restart-request':
+				/* The supervisor saw a stalled guest *while this thread could
+				 * not run*.  It may not restart on its own (a long command is
+				 * the user's call), so it asks: the notice is already up (the
+				 * stalled bytes are still queued) and 重启客机 is the consent. */
+				status.supervisor.restartRequest = {
+					kind: (message.event && message.event.kind) || 'guest-stall',
+					at: Date.now(),
+					event: message.event || null,
+				};
+				note('supervisor: restart requested (' + status.supervisor.restartRequest.kind + ')');
+				renderHud();
+				return;
+			case 'supervisor-error':
+				status.supervisor.error = String(message.message || 'supervisor error');
+				note('supervisor: ' + status.supervisor.error);
+				renderHud();
+				return;
+			case 'guest-message':
+				if (message.epoch) {
+					if (message.epoch < guestEpoch) return;
+					guestEpoch = message.epoch;
+				}
+				handleMessage(message.data);
+				return;
+			case 'guest-error':
+				if (message.epoch && message.epoch < guestEpoch) return;
+				if (message.epoch) guestEpoch = message.epoch;
+				setGuestFault('Worker error: ' + String(message.message || 'unknown') +
+					(message.filename ? ' at ' + message.filename + ':' + message.lineno : ''));
+				return;
+			case 'guest-stopped':
+				note('supervisor: guest stopped (' + (message.reason || 'stop') + ')');
+				return;
+			default:
+				return;
+		}
+	}
+
+	/* The guest Worker is created by the supervisor (so the handle lives where
+	 * a page-thread wedge cannot take it down with the page) and messages are
+	 * relayed both ways.  This object is the page's whole view of it: the same
+	 * postMessage/terminate surface the code below already used. */
+	function createGuestLink() {
+		return {
+			postMessage(message, transfer) {
+				if (!message || typeof message !== 'object') return;
+				if (message.type === 'start') supPost({ type: 'guest-start', message }, transfer);
+				else supPost({ type: 'guest-post', message }, transfer);
+			},
+			terminate() {
+				supPost({ type: 'guest-stop', reason: 'page stopWorker' });
+			},
+		};
 	}
 
 	/* Tear the current Worker down and reset the page-side TTY state.  Only
@@ -989,11 +1380,17 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		status.mmu = null;
 		status.mmuApi = [];
 		status.wedge = null;
+		/* A new guest is a new chance: the old fault/recovery record would
+		 * describe a process tree that no longer exists. */
+		status.guestFault = null;
+		status.guestGone = null;
+		clearErr();
 		/* A fresh Worker starts with a fresh heartbeat: do not carry the old
 		 * one's stall age into the new boot. */
 		lastBeat = -1;
 		lastBeatAt = Date.now();
 		lastOutAt = Date.now();
+		interruptSeenAt = 0;
 		/* The new guest gets a clean screen; the old transcript would otherwise
 		 * mix two different root filesystems in termText(). */
 		try {
@@ -1020,18 +1417,12 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 
 		hostLine(`booting c6os wasm kernel + ${PAGE.guestLabel || 'x64lang Alpine BusyBox guest'}…` +
 			(pendingImage ? ` from uploaded firmware ${pendingImage.name}` : ''));
-		worker = new Worker(new URL('./worker.js', import.meta.url), {
-			type: 'module',
-			name: PAGE.workerName || 'c6os-x64lang-tty',
-		});
+		/* The supervisor's SAB is the one this boot will use: it must be told
+		 * before the guest starts, or its first samples describe the old one. */
+		startSupervisor(sab);
+		worker = createGuestLink();
 		status.worker = true;
-		worker.onmessage = (event) => handleMessage(event.data);
-		worker.onerror = (event) => {
-			if (typeof event.preventDefault === 'function') event.preventDefault();
-			fail('Worker error: ' + (event.message || 'unknown') +
-				(event.filename ? ' at ' + event.filename + ':' + event.lineno : ''));
-		};
-		worker.onmessageerror = () => fail('worker message could not be deserialized');
+		supState();
 		const startMessage = {
 			type: 'start',
 			sab,
@@ -1079,7 +1470,9 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		 * watchdog.  200 ms polling costs ~0.05 % of a core and, unlike the
 		 * old 8 ms drain, it is not the thing that keeps the terminal alive:
 		 * a hidden tab may throttle it to 1/min with no user-visible effect. */
-		drainTimer = setInterval(() => pumpNow('tick'), 200);
+		/* The same backstop is the supervisor's page heartbeat: if it stops,
+		 * this thread has not run, and only another thread can say so. */
+		drainTimer = setInterval(() => { supBeat(); pumpNow('tick'); }, 200);
 		flushTimer = 0;
 		/* Re-attach a page-granted host directory to the fresh Worker: the SAB,
 		 * the granted handle and the executor survive a firmware-upload reboot
@@ -1578,9 +1971,17 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 				out.unreadInput = Math.max(0, Atomics.load(ctrl, I.IN_HEAD) - Atomics.load(ctrl, I.IN_TAIL));
 				out.undrainedOutput = Math.max(0, Atomics.load(ctrl, I.OUT_HEAD) - Atomics.load(ctrl, I.OUT_TAIL));
 				out.stallMs = STALL_MS;
+				out.interruptGraceMs = INTERRUPT_GRACE_MS;
 				out.visibility = document.visibilityState;
+				/* Is a ^C (or any typed byte with 0x03 in it) still queued?  The
+				 * page scans the ring it owns; this is the read-only half of the
+				 * escalation rule in checkLiveness(). */
+				out.interruptQueued = queuedInterrupt();
 			}
 			out.wedge = status.wedge ? JSON.parse(JSON.stringify(status.wedge)) : null;
+			out.guestFault = status.guestFault ? JSON.parse(JSON.stringify(status.guestFault)) : null;
+			out.recovery = status.recovery ? JSON.parse(JSON.stringify(status.recovery)) : null;
+			out.supervisor = JSON.parse(JSON.stringify(status.supervisor));
 			out.pumpMode = 'worker-tty-out';
 			return out;
 		},
@@ -1695,11 +2096,15 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	};
 
 	window.addEventListener('beforeunload', () => {
-		if (!ctrl) return;
-		Atomics.store(ctrl, I.PAGE_CLOSED, 1);
-		Atomics.notify(ctrl, I.OUT_TAIL);
-		Atomics.notify(ctrl, I.IN_HEAD);
+		if (ctrl) {
+			Atomics.store(ctrl, I.PAGE_CLOSED, 1);
+			Atomics.notify(ctrl, I.OUT_TAIL);
+			Atomics.notify(ctrl, I.IN_HEAD);
+		}
 		if (worker) worker.postMessage({ type: 'close' });
+		/* The supervisor owns the guest Worker handle, so it is the one that
+		 * must let it go. */
+		supPost({ type: 'stop' });
 	});
 
 	/* ---- page-lifecycle wakeups (idle-freeze fix) -------------------------

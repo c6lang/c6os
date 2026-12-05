@@ -98,11 +98,18 @@
 	#hud .hudbtn:hover { color: #fff; }
 	#hud .hudbtn[hidden] { display: none; }
 	#hostdir-status { color: var(--dim); }
-	/* Liveness notice: only visible while the guest has typed bytes it is not
+	/* Liveness notice: visible while the guest has typed bytes it is not
 	 * reading (a CPU-bound command that never syscalls, or a Worker the
-	 * browser suspended/terminated).  See checkLiveness() in page.js. */
+	 * browser suspended/terminated), and also when the guest process tree is
+	 * gone (a pid-1 fault): a FAILED page must still offer the restart.  See
+	 * checkLiveness()/setGuestFault() in page.js. */
 	#wedge { color: #e5e510; }
 	#wedge[hidden] { display: none; }
+	/* Supervised events: what the supervisor Worker measured from its own
+	 * thread while this one could not run (a page-thread stall, or a guest
+	 * stall inside one).  Dim, because it is a report, not a live alarm. */
+	#supervisor { color: var(--dim); }
+	#supervisor[hidden] { display: none; }
 	#term {
 		position: fixed;
 		inset: 30px 0 0 0;
@@ -285,8 +292,13 @@
 	<span id="wedge" hidden>
 		<span id="wedge-text"></span>
 		<button id="wedge-restart" type="button" class="hudbtn"
-			title="终止当前客机 Worker 并用同一镜像重新启动它。只在客机确实不读输入时使用：正在跑的命令会丢失。">重启客机</button>
+			title="终止当前客机 Worker 并用同一镜像重新启动它。只在客机确实不读输入、或客机进程已经退出时使用：正在跑的命令会丢失。">重启客机</button>
 	</span>
+	<!-- Written from `supervisor-event` messages: the dedicated supervisor
+	     Worker watches the same SAB from another thread, so it can report a
+	     stall of *this* thread (or of the guest during one) that the page
+	     itself could not have noticed.  See supervisor.js. -->
+	<span id="supervisor" hidden></span>
 	<span id="isolation"></span>
 </div>
 <div id="term"></div>
