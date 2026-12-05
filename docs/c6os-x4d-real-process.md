@@ -29,11 +29,14 @@ workaround and the X4e fork-only POC.
 - The x64lang host bridge exports `__x64_host_fork`, `__x64_host_wait4` and
   `__x64_host_execve`. The adapter keeps one `WebAssembly.Instance` per
   process and snapshots the parent's linear memory on fork.
-- The shipped BusyBox ash uses `wasm-opt --asyncify` with
-  `asyncify-imports@env.__x64_host_fork` only to unwind and resume the host
-  call stack at the fork boundary. The process model itself is the c6os
-  process table plus per-process wasm instances; the 44.8 MB agent module is
-  not Asyncified.
+- The shipped BusyBox ash no longer uses `wasm-opt --asyncify`: the call
+  stack is flat (`musttail call @__x64_call` + a per-task return stack), so a
+  fork boundary is an ordinary unwind flag and preemption points come from
+  the lifter. The runtime still exports the `asyncify_*` ABI names the adapter
+  calls, so the JS side needed no change
+  (`docs/x64lang-asyncify-retirement.md`). The process model itself is the
+  c6os process table plus per-process wasm instances; the 44.8 MB agent
+  module was never instrumented.
 - `uya-agent` still starts the real 44,805,228 B `uya-agent-tui.wasm` module
   from the Alpine shell, renders its TUI through the c6os TTY, and Ctrl-C
   returns to the same shell.

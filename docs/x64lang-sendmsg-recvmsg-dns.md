@@ -10,8 +10,9 @@
   在那之上又叠加了 `tools/x64lang/patches/sigframe-rsp-parity.patch`
   （`rt_sigframe` 的 `%rsp` 对齐修复，与本 DNS 补丁正交，见
   `docs/c6os-wasm-ping-raw-socket.md`），**当前仓库产物是
-  `3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb`
-  （11,060,056 B）**；本文的 DNS 行为在该产物上重跑同样成立
+  `fcd73ab92ee01543678b9142452b6d849be14d6478704d9b62055b51e2a943b1`
+  （11,345,262 B，flat + `--preempt`，无 asyncify）**；本文的 DNS 行为在
+  asyncify 时代的 `3ac7e279…`（11,060,056 B）和新产物上重跑都成立
   （`check-ping-node.mjs` 13/13、`check-dns-tcp-node.mjs` 114 断言、
   `check-shell-netfs-node.mjs`、`smoke-pipe2-node.mjs`、
   `tests/x4d/test-x4d.mjs` 全部 PASS）。
@@ -120,6 +121,11 @@ gather/scatter 之后，跨内存那一层继续复用 adapter 已经验证过�
 `5abdf9fc207da1f0bf7e508fd3708d5d6d564184ec2b32dde39c09daf82fa189`
 （= 现在仓库里的页面 guest；只差 `x64_runtime.c` 这一处，IR 目标文件按内容
 cache 命中，实测 303.6 s）：
+
+> **已过时（2026-12-05）**：下面这条 `--asyncify` 构建命令属于 asyncify 时代
+> 的 guest；出厂件现在是 flat + `--preempt`，命令与产物钉在
+> `docs/PROVENANCE.md`（`--split 0`、无 `--asyncify`）。本节保留是为了记录
+> 当时为什么必须 `--split auto`、以及 DNS 修复本身的两处 runtime 改动。
 
 ```
 sh tools/x64lang/build-guest-fast.sh \
