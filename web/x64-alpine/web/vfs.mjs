@@ -32,17 +32,61 @@
  *
  * After the manifest entries are loaded, `image-extra.mjs` installs the extra
  * read-only nodes the page needs on top of the stock Alpine rootfs
- * (/etc/resolv.conf, /usr/bin/curl, the curl() append to /etc/profile).  They
+ * (/etc/resolv.conf, /usr/bin/curl, the curl() append to /etc/profile) plus the
+ * synthetic devfs (/dev/null, /dev/zero, /dev/tty, /dev/ptmx, /dev/pts).  They
  * live in this same table, so every path lookup below sees them.
+ *
+ * Char devices and the pty pair
+ * -----------------------------
+ * A char-device node (`kind: 'chr'`) has no data buffer: `read`/`write` are
+ * answered by the device, `writeStat` emits S_IFCHR plus the real `st_rdev`,
+ * and getdents64 reports DT_CHR, so `ls -l /dev` prints `crw-rw-rw-`.
+ *
+ * `/dev/ptmx` allocates a Unix98 pty pair and hands out a *master* descriptor;
+ * `/dev/pts/N` opens the slave of live pair N.  Both ends are ordinary entries
+ * in the fd pool below, so the kernel keeps marking them OBJ_FILE and forwards
+ * read/write/close/fstat/poll by host fd (see docs/x64lang-page-pty.md).  The
+ * pair owns two byte rings: master->slave is fed through the *same* line
+ * discipline the console uses (`tty-host.mjs` SabTty: ICANON buffering, erase,
+ * CR->NL under ICRNL, ECHO, ^D/VEOF, ISIG ^C), and slave->master is the slave's
+ * output with OPOST|ONLCR applied.  A read with nothing to deliver answers
+ * -EAGAIN, never 0: the agent's pane reader treats `<=0` as "nothing this
+ * frame" and would take 0 for EOF, and a blocking host read would wedge the
+ * only guest thread (there is no second scheduler until Phase D).
  */
 
 import { installImageExtras } from './image-extra.mjs';
+import { SabTty } from './tty-host.mjs';
+import { createTtySab } from './tty-layout.mjs';
 
 const S_IFMT = 0o170000;
 const S_IFREG = 0o100000;
 const S_IFDIR = 0o040000;
 const S_IFLNK = 0o120000;
 const S_IFCHR = 0o020000;
+
+/* Linux UNIX98 pty device numbers: the master is the shared /dev/ptmx (5,2),
+ * slave N is (136+N/256, N%256) on devpts. */
+const PTMX_MAJOR = 5;
+const PTMX_MINOR = 2;
+const PTS_MAJOR = 136;
+
+/* poll(2) event bits (a pty answers its own readiness; see ptyPoll). */
+const POLLIN = 0x0001;
+const POLLOUT = 0x0004;
+const POLLHUP = 0x0010;
+
+/* One direction of a pair is capped so a guest that never reads cannot grow
+ * host memory without bound (an unbounded ring is a page-level OOM, not a
+ * backpressure signal; Phase C/D own a blocking write). */
+const PTY_RING_CAP = 0x40000;
+
+/* A termios image the kernel also understands: 4 x u32 + c_line + c_cc[32] +
+ * pad + 2 x u32 = 60 bytes (x86-64 glibc, abi/wasm-linux/wasm_abi.h:253). */
+const TERMIOS_SIZE = 60;
+const TERMIOS_OFLAG = 0x00000001;      /* OPOST */
+const TERMIOS_ONLCR = 0x00000004;      /* ONLCR */
+const TERMIOS_CFLAG = 0x00bf;          /* CS8|CREAD|B38400 */
 
 const O_ACCMODE = 3;
 const O_CREAT = 0x40;
@@ -63,10 +107,10 @@ const FD_FIRST = 3;
 const FD_MAX = 256;
 
 const E = {
-	EPERM: -1, ENOENT: -2, EBADF: -9, EACCES: -13, EFAULT: -14, EEXIST: -17,
-	ENOTDIR: -20, EISDIR: -21, EINVAL: -22, EMFILE: -24, ENOSPC: -28,
-	EROFS: -30, ERANGE: -34, ENAMETOOLONG: -36, ENOSYS: -38, ENOTEMPTY: -39,
-	ELOOP: -40,
+	EPERM: -1, ENOENT: -2, EIO: -5, ENXIO: -6, EBADF: -9, EAGAIN: -11, EACCES: -13,
+	EFAULT: -14, EEXIST: -17, ENOTDIR: -20, EISDIR: -21, EINVAL: -22, EMFILE: -24,
+	ENOTTY: -25, ENOSPC: -28, ESPIPE: -29, EROFS: -30, ERANGE: -34,
+	ENAMETOOLONG: -36, ENOSYS: -38, ENOTEMPTY: -39, ELOOP: -40,
 };
 
 function norm(p) {
@@ -91,20 +135,75 @@ function fileSize(ent) {
 	return ent.data ? ent.data.length : 0;
 }
 
-/** Write an x86-64 `struct stat` (144 bytes) at kernel offset `ptr`. */
+/** glibc's x86-64 dev_t encoding for the device numbers a pty needs. */
+function devRdev(major, minor) {
+	return ((major & 0xfff) << 8) | (minor & 0xff);
+}
+
+/**
+ * The slave half of a pty pair, built on the console's line discipline.
+ *
+ * Instead of a second implementation of canonical input/erase/CR->NL/ECHO/^D,
+ * this subclasses `tty-host.mjs`'s SabTty and only replaces the two places
+ * where the console talks to the page's SAB ring:
+ *
+ *   write(bytes)   echo (SabTty.echoBytes) and slave output (writeGuest, which
+ *                  applies OPOST|ONLCR) both end up here -> the pair's
+ *                  slave->master ring instead of the page's OUT ring;
+ *   readInto       a slave read takes what the discipline has buffered and
+ *                  reports -EAGAIN when there is nothing, instead of waiting on
+ *                  Atomics.wait (the adapter's read is synchronous and there is
+ *                  no second guest thread to deliver more input).
+ *
+ * Everything else -- processByte (ICRNL, erase+ECHOE, VEOF at line start, ECHO,
+ * ISIG ^C), deliver/hasDeliverable, setTermios/getTermiosFlags and the default
+ * termios image -- is the deployed console code, unmodified.
+ */
+class PtyDiscipline extends SabTty {
+	constructor(pair) {
+		super(createTtySab(), { log: () => {} });
+		this.pair = pair;
+	}
+
+	write(bytes) {
+		if (!bytes || !bytes.length) return 0;
+		const ring = this.pair.toMaster;
+		for (let i = 0; i < bytes.length; i += 1) {
+			if (ring.length >= PTY_RING_CAP) break;
+			ring.push(bytes[i] & 0xff);
+		}
+		return bytes.length;
+	}
+
+	readInto(mem, ptr, len) {
+		const n = this.deliver(mem, ptr, len);
+		if (n > 0) return n;
+		if (this.eofPending && this.line.length === 0) {
+			this.eofPending = false;
+			return 0;                       /* ^D on an empty line: EOF */
+		}
+		return this.pair.masterClosed ? E.EIO : E.EAGAIN;
+	}
+}
+
+/** Buffer an x86-64 `struct stat` (144 bytes) at kernel offset `ptr`. */
 export function writeStat(mem, ptr, ent) {
 	const dv = new DataView(mem.buffer, ptr, 144);
 	const isDir = ent.kind === 'dir';
 	const isLink = ent.kind === 'symlink';
+	const isChr = ent.kind === 'chr';
 	const size = fileSize(ent);
 	dv.setBigUint64(0, 1n, true);                       // st_dev
 	dv.setBigUint64(8, BigInt(ent.ino || 0), true);     // st_ino
 	dv.setBigUint64(16, isDir ? 2n : 1n, true);         // st_nlink
-	dv.setUint32(24, isDir ? S_IFDIR | (ent.mode & 0o7777) : isLink ? S_IFLNK | 0o777 : S_IFREG | (ent.mode & 0o7777), true);
+	dv.setUint32(24, isDir ? S_IFDIR | (ent.mode & 0o7777)
+		: isLink ? S_IFLNK | 0o777
+			: isChr ? S_IFCHR | (ent.mode & 0o7777)
+				: S_IFREG | (ent.mode & 0o7777), true);
 	dv.setUint32(28, 0, true);                          // st_uid (root)
 	dv.setUint32(32, 0, true);                          // st_gid (root)
 	dv.setUint32(36, 0, true);                          // __pad0
-	dv.setBigUint64(40, 0n, true);                      // st_rdev
+	dv.setBigUint64(40, BigInt(isChr ? (ent.rdev || 0) : 0), true);  // st_rdev
 	dv.setBigInt64(48, BigInt(size), true);             // st_size
 	dv.setBigInt64(56, 4096n, true);                    // st_blksize
 	dv.setBigInt64(64, BigInt(isDir ? 8 : Math.ceil(size / 512)), true); // st_blocks
@@ -145,10 +244,12 @@ export function writeStatx(mem, ptr, ent) {
 	new Uint8Array(mem.buffer, ptr, 256).fill(0);
 	const isDir = ent.kind === 'dir';
 	const isLink = ent.kind === 'symlink';
+	const isChr = ent.kind === 'chr';
 	const size = fileSize(ent);
 	const mode = isDir ? S_IFDIR | (ent.mode & 0o7777)
 		: isLink ? S_IFLNK | 0o777
-		: S_IFREG | (ent.mode & 0o7777);
+			: isChr ? S_IFCHR | (ent.mode & 0o7777)
+				: S_IFREG | (ent.mode & 0o7777);
 	dv.setUint32(0, 0x7ff, true);                       // stx_mask = STATX_BASIC_STATS
 	dv.setUint32(4, 4096, true);                        // stx_blksize
 	dv.setBigUint64(8, 0n, true);                       // stx_attributes
@@ -171,8 +272,8 @@ export function writeStatx(mem, ptr, ent) {
 		dv.setUint32(off + 8, nsec, true);
 		dv.setInt32(off + 12, 0, true);
 	}
-	dv.setUint32(128, 0, true);                         // stx_rdev_major
-	dv.setUint32(132, 0, true);                         // stx_rdev_minor
+	dv.setUint32(128, isChr ? ((ent.major || 0) & 0xfff) : 0, true);  // stx_rdev_major
+	dv.setUint32(132, isChr ? ((ent.minor || 0) & 0xff) : 0, true);   // stx_rdev_minor
 	dv.setUint32(136, 0, true);                         // stx_dev_major
 	dv.setUint32(140, 1, true);                         // stx_dev_minor
 	dv.setBigUint64(144, 1n, true);                     // stx_mnt_id
@@ -216,6 +317,14 @@ export class ImageFs {
 		this.cwdByPid = new Map();
 		this.umaskValue = 0o022;
 		this.procfs = null;
+		/* pty pairs by /dev/pts number; a freed slot stays null so the next
+		 * /dev/ptmx open takes the lowest number, like Linux devpts. */
+		this.ptys = [];
+		/* The console tty behind fd 0/1/2, installed by the adapter.  /dev/tty
+		 * is the same object, so `cat /dev/tty` reads the page's keyboard rather
+		 * than inventing a second terminal.  A host with no tty answers -ENXIO
+		 * (Linux's "no controlling terminal"). */
+		this.consoleTty = null;
 		let ino = 1;
 		for (const e of manifest.entries) {
 			const node = {
@@ -281,6 +390,8 @@ export class ImageFs {
 			return { node: procToNode(pn, p) };
 		}
 		if (p === '/') return { node: this.nodes.get('/') };
+		const pty = this.ptyNodeAt(p);
+		if (pty) return { node: pty };
 		const parts = p.split('/').filter(Boolean);
 		let cur = '/';
 		for (let i = 0; i < parts.length; i++) {
@@ -445,6 +556,302 @@ export class ImageFs {
 		};
 	}
 
+	/* ---- devfs: char devices and the pty pairs -------------------------- */
+
+	/* The live slave node for /dev/pts/<n>, or null.  devpts entries are not
+	 * table rows: they exist exactly as long as the pair does, so stat/lstat on
+	 * /dev/pts/0 has to consult the pair table (that is what makes
+	 * `ls -l /dev/pts` print a char-device line). */
+	ptyNodeAt(p) {
+		if (!p.startsWith('/dev/pts/')) return null;
+		const rest = p.slice('/dev/pts/'.length);
+		if (!/^\d{1,6}$/.test(rest)) return null;
+		const pair = this.ptys[Number(rest)];
+		return pair ? pair.node : null;
+	}
+
+	/* Lowest free pair number, or -1 when the table cannot grow. */
+	ptyAlloc() {
+		for (let n = 0; n < this.ptys.length; n += 1) {
+			if (!this.ptys[n]) return n;
+		}
+		this.ptys.push(null);
+		return this.ptys.length - 1;
+	}
+
+	/* /dev/ptmx or /dev/pts/<n>?  null for every other path, so open() can take
+	 * the ordinary table route.  These two are decided before the read-only
+	 * rules: /dev is not a writable tmpfs path and a pty fd is created, not
+	 * looked up in the table. */
+	openPtyPath(full, flags) {
+		if (full !== '/dev/ptmx' && !full.startsWith('/dev/pts/')) return null;
+		if ((flags & O_DIRECTORY) !== 0) return E.ENOTDIR;
+		if (full === '/dev/ptmx') return this.openPtyMaster(flags);
+		const rest = full.slice('/dev/pts/'.length);
+		if (!/^\d{1,6}$/.test(rest)) return E.ENOENT;
+		return this.openPtySlave(Number(rest));
+	}
+
+	/* open("/dev/ptmx", O_RDWR|O_NOCTTY): allocate pair N (locked, like Linux --
+	 * unlockpt(3) is the separate TIOCSPTLCK call the agent makes next) and
+	 * return the master descriptor from the same 256-slot fd pool. */
+	openPtyMaster() {
+		const n = this.ptyAlloc();
+		if (n < 0) return E.EMFILE;
+		const pair = {
+			n,
+			disc: null,
+			toMaster: [],           /* slave output + echo, read by the master */
+			masterFd: null,
+			slaveFds: new Set(),
+			masterClosed: false,
+			slaveClosed: false,
+			locked: true,
+			winsize: { rows: 24, cols: 80 },
+			node: {
+				path: '/dev/pts/' + n,
+				kind: 'chr',
+				mode: 0o620,
+				ino: this.nextIno++,
+				mtimeMs: Date.now(),
+				dev: 'pts',
+				major: PTS_MAJOR + Math.floor(n / 256),
+				minor: n % 256,
+				rdev: devRdev(PTS_MAJOR + Math.floor(n / 256), n % 256),
+			},
+		};
+		try {
+			pair.disc = new PtyDiscipline(pair);
+		} catch {
+			/* No SharedArrayBuffer (the page must be cross-origin isolated for the
+			 * console SAB too): without the console discipline there is no line
+			 * discipline to reuse, so the honest answer is "not implemented". */
+			return E.ENOSYS;
+		}
+		const entry = {
+			kind: 'pty', role: 'master', pair, path: '/dev/ptmx',
+			node: this.nodes.get('/dev/ptmx'),
+		};
+		const fd = this.allocFd(entry);
+		if (fd < 0) return fd;
+		entry.fd = fd;
+		pair.masterFd = fd;
+		this.ptys[n] = pair;
+		return fd;
+	}
+
+	/* open("/dev/pts/N", O_RDWR): the slave end of live pair N.  A locked pair
+	 * answers -EIO (Linux devpts: unlockpt() must come first), a freed number is
+	 * ENOENT (the devpts entry ceased to exist). */
+	openPtySlave(n) {
+		const pair = this.ptys[n];
+		if (!pair) return E.ENOENT;
+		if (pair.locked) return E.EIO;
+		const entry = { kind: 'pty', role: 'slave', pair, path: pair.node.path, node: pair.node };
+		const fd = this.allocFd(entry);
+		if (fd < 0) return fd;
+		entry.fd = fd;
+		pair.slaveFds.add(fd);
+		pair.slaveClosed = false;
+		return fd;
+	}
+
+	/* A char-device fd remembers which device it is; read/write/poll dispatch on
+	 * `dev` instead of on a data buffer. */
+	openChr(full, node) {
+		if (node.dev === 'ptmx') return this.openPtyMaster();
+		return this.allocFd({ kind: 'chr', dev: node.dev, path: full, node });
+	}
+
+	/* The pty fd entry ({ role, pair }), or null for every other fd.  The adapter
+	 * asks this before answering a pty ioctl (see sysIoctl). */
+	ptyFor(fd) {
+		const e = this.fds.get(fd | 0);
+		return e && e.kind === 'pty' ? e : null;
+	}
+
+	/* Is there buffered slave input?  Deliberately NOT SabTty.hasDeliverable():
+	 * that waits for a complete canonical line, while this slice delivers a
+	 * partial line (see ptyRead -- a canonical read that withholds bytes would
+	 * have to block, and the guest has one thread until Phase D). */
+	ptyDeliverable(pair) {
+		const d = pair.disc;
+		return d.line.length > 0 || d.rawBytes.length > 0 || d.eofPending;
+	}
+
+	ptyRead(e, mem, bufPtr, len) {
+		const pair = e.pair;
+		if (e.role === 'master') {
+			const ring = pair.toMaster;
+			if (ring.length === 0) {
+				/* The slave end is gone: a real master read reports the hangup as
+				 * EIO (see docs/x64lang-page-pty.md).  The agent's pane reader
+				 * maps every errno it does not know to "nothing this frame", so
+				 * this can never be mistaken for data or for its -2 close
+				 * sentinel. */
+				return pair.slaveClosed ? E.EIO : E.EAGAIN;
+			}
+			const n = Math.min(len, ring.length);
+			new Uint8Array(mem.buffer).set(ring.splice(0, n), bufPtr >>> 0);
+			return n;
+		}
+		const n = pair.disc.deliver(mem, bufPtr >>> 0, len);
+		if (n > 0) return n;
+		if (pair.disc.eofPending && pair.disc.line.length === 0) {
+			pair.disc.eofPending = false;
+			return 0;                       /* ^D on an empty line: EOF */
+		}
+		return pair.masterClosed ? E.EIO : E.EAGAIN;
+	}
+
+	ptyWrite(e, mem, bufPtr, len) {
+		const pair = e.pair;
+		if (len === 0) return 0;
+		const src = new Uint8Array(mem.buffer).subarray(bufPtr >>> 0, (bufPtr >>> 0) + len);
+		if (e.role === 'slave') {
+			if (pair.masterClosed) return E.EIO;
+			/* SabTty.writeGuest applies OPOST|ONLCR and then this pair's write()
+			 * appends to the slave->master ring. */
+			pair.disc.writeGuest(src);
+			return len;
+		}
+		/* master -> slave: the console line discipline, byte by byte, exactly as
+		 * the page's keyboard bytes enter SabTty (ICRNL, erase, ECHO, ^D, ^C). */
+		for (let i = 0; i < src.length; i += 1) pair.disc.processByte(src[i]);
+		return len;
+	}
+
+	chrRead(e, mem, bufPtr, len) {
+		const out = new Uint8Array(mem.buffer);
+		const at = bufPtr >>> 0;
+		if (e.dev === 'null') return 0;                    /* always EOF */
+		if (e.dev === 'zero') { out.fill(0, at, at + len); return len; }
+		if (e.dev === 'tty') {
+			const tty = this.consoleTty;
+			if (!tty || typeof tty.readInto !== 'function') return E.ENXIO;
+			/* The console read blocks on the SAB ring exactly like fd 0 (a
+			 * /dev/tty read is the same wait on a real terminal). */
+			const got = tty.readInto(out, at, len);
+			return got < 0 ? got : (got > 0 ? got : 0);
+		}
+		return E.ENXIO;
+	}
+
+	chrWrite(e, mem, bufPtr, len) {
+		const src = new Uint8Array(mem.buffer).subarray(bufPtr >>> 0, (bufPtr >>> 0) + len);
+		if (e.dev === 'null' || e.dev === 'zero') return len;   /* swallowed */
+		if (e.dev === 'tty') {
+			const tty = this.consoleTty;
+			if (!tty) return E.ENXIO;
+			try {
+				const writeFn = typeof tty.writeGuest === 'function'
+					? tty.writeGuest.bind(tty) : tty.write.bind(tty);
+				writeFn(src.slice());
+			} catch {
+				return E.EIO;
+			}
+			return len;
+		}
+		return E.ENXIO;
+	}
+
+	/* Readiness for the kernel's poll (c6_wasm_poll_get -> here), or null when the
+	 * fd is not a device this VFS owns. */
+	ptyPoll(fd) {
+		const e = this.fds.get(fd | 0);
+		if (!e) return null;
+		if (e.kind === 'pty') {
+			const pair = e.pair;
+			let mask = POLLOUT;
+			if (e.role === 'master') {
+				if (pair.toMaster.length > 0) mask |= POLLIN;
+				if (pair.slaveClosed) mask |= POLLHUP;
+			} else {
+				if (this.ptyDeliverable(pair)) mask |= POLLIN;
+				if (pair.masterClosed) mask |= POLLHUP;
+			}
+			return mask;
+		}
+		if (e.kind !== 'chr') return null;
+		if (e.dev === 'tty') {
+			const tty = this.consoleTty;
+			if (!tty || typeof tty.poll !== 'function') return POLLOUT | POLLHUP;
+			const ready = tty.poll(0) & POLLIN;
+			return POLLOUT | ready;
+		}
+		/* /dev/null, /dev/zero: always readable and writable. */
+		return POLLIN | POLLOUT;
+	}
+
+	/* TIOCSPTLCK: locked until unlockpt() writes 0 through the pointer. */
+	ptySetLocked(pair, unlock) {
+		pair.locked = !unlock;
+		return true;
+	}
+
+	ptyWinsize(pair) {
+		return { rows: pair.winsize.rows, cols: pair.winsize.cols };
+	}
+
+	ptySetWinsize(pair, rows, cols) {
+		if (rows > 0 && rows <= 0xffff) pair.winsize.rows = rows;
+		if (cols > 0 && cols <= 0xffff) pair.winsize.cols = cols;
+		return true;
+	}
+
+	/* TCGETS image: the pair's live flags (which start as the console's own
+	 * default in SabTty) plus Linux's default control characters, in the
+	 * 60-byte x86-64 layout the kernel and this guest both use. */
+	ptyGetTermios(pair) {
+		const out = new Uint8Array(TERMIOS_SIZE);
+		const dv = new DataView(out.buffer);
+		const f = pair.disc.getTermiosFlags();
+		dv.setUint32(0, f.iflag >>> 0, true);        /* c_iflag: ICRNL|IXON */
+		dv.setUint32(4, f.oflag >>> 0, true);        /* c_oflag: OPOST|ONLCR */
+		dv.setUint32(8, TERMIOS_CFLAG, true);        /* c_cflag: CS8|CREAD|B38400 */
+		dv.setUint32(12, f.lflag >>> 0, true);       /* c_lflag: ISIG|ICANON|ECHO|... */
+		out[16] = 0;                                 /* c_line */
+		out[17 + 0] = 0x03;                          /* VINTR */
+		out[17 + 1] = 0x1c;                          /* VQUIT */
+		out[17 + 2] = 0x7f;                          /* VERASE */
+		out[17 + 3] = 0x15;                          /* VKILL */
+		out[17 + 4] = 0x04;                          /* VEOF */
+		out[17 + 5] = 0;                             /* VTIME */
+		out[17 + 6] = 1;                             /* VMIN */
+		out[17 + 8] = 0x11;                          /* VSTART */
+		out[17 + 9] = 0x13;                          /* VSTOP */
+		out[17 + 10] = 0x1a;                         /* VSUSP */
+		out[17 + 12] = 0x12;                         /* VREPRINT */
+		out[17 + 14] = 0x17;                         /* VWERASE */
+		out[17 + 15] = 0x16;                         /* VLNEXT */
+		dv.setUint32(49, 0x0f, true);                /* c_ispeed = B38400 */
+		dv.setUint32(53, 0x0f, true);                /* c_ospeed = B38400 */
+		return out;
+	}
+
+	ptySetTermios(pair, bytes) {
+		if (!bytes || bytes.length < 16) return false;
+		pair.disc.setTermios(bytes);   /* c_iflag/c_oflag/c_lflag, as the console */
+		return true;
+	}
+
+	/* close(2) on a pty end.  A pair dies when both ends are gone: the number is
+	 * released so the next /dev/ptmx open reuses it and /dev/pts/N disappears. */
+	closePty(entry) {
+		const pair = entry.pair;
+		if (entry.role === 'master') {
+			pair.masterClosed = true;
+			pair.masterFd = null;
+		} else {
+			pair.slaveFds.delete(entry.fd);
+			if (pair.slaveFds.size === 0) pair.slaveClosed = true;
+		}
+		if (pair.masterClosed && pair.slaveClosed) {
+			pair.toMaster.length = 0;
+			if (this.ptys[pair.n] === pair) this.ptys[pair.n] = null;
+		}
+	}
+
 	/* ---- host channel: c6_wasm_fs_* ------------------------------------- */
 	open(mem, dirfd, pathPtr, pathLen, flags, mode) {
 		const p = this.readCString(mem, pathPtr);
@@ -454,6 +861,12 @@ export class ImageFs {
 		const full = resolved.path;
 		const acc = flags & O_ACCMODE;
 		const wantDir = (flags & O_DIRECTORY) !== 0;
+		/* Device opens first: /dev is not a writable tmpfs path, /dev/ptmx is not
+		 * a table row, and /dev/pts/N exists only while its pair does.  Doing
+		 * this before the EROFS/ENOENT rules is what makes
+		 * `echo hi >/dev/null` (ash adds O_CREAT) work. */
+		const ptyFd = this.openPtyPath(full, flags);
+		if (ptyFd !== null) return ptyFd;
 		let r = this.lookup(full);
 		if (r.err === E.ENOENT) {
 			if (!(flags & O_CREAT)) return E.ENOENT;
@@ -474,6 +887,9 @@ export class ImageFs {
 		if (r.err) return r.err;
 		const node = r.node;
 		if (wantDir && node.kind !== 'dir') return E.ENOTDIR;
+		/* Char devices: the fd is the device, not a data buffer, and the device
+		 * decides open() success (a locked /dev/pts/N is EIO, not EROFS). */
+		if (node.kind === 'chr') return this.openChr(full, node);
 		if (acc !== 0 && node.kind === 'dir') return EISDIR;
 		if (acc !== 0 && node.proc) return E.EACCES;
 		if (acc !== 0 && !this.isWritablePath(full)) return E.EROFS;
@@ -497,6 +913,8 @@ export class ImageFs {
 	read(mem, fd, bufPtr, len) {
 		const e = this.fds.get(fd);
 		if (!e) return E.EBADF;
+		if (e.kind === 'pty') return this.ptyRead(e, mem, bufPtr, len);
+		if (e.kind === 'chr') return this.chrRead(e, mem, bufPtr, len);
 		if (e.kind !== 'file') return E.EISDIR;
 		const avail = e.data.length - e.pos;
 		const n = Math.max(0, Math.min(len, avail));
@@ -509,6 +927,11 @@ export class ImageFs {
 	pread64(mem, fd, bufPtr, len, offset) {
 		const e = this.fds.get(fd);
 		if (!e) return E.EBADF;
+		/* A pty has no seekable offset (Linux: ESPIPE).  /dev/null and /dev/zero
+		 * accept a pread and answer like read (0 / zero bytes): the offset is
+		 * simply not recorded by the device. */
+		if (e.kind === 'pty') return E.ESPIPE;
+		if (e.kind === 'chr') return this.chrRead(e, mem, bufPtr, len);
 		if (e.kind !== 'file') return E.EISDIR;
 		const off = Number(offset);
 		if (!Number.isFinite(off) || off < 0) return E.EINVAL;
@@ -522,6 +945,8 @@ export class ImageFs {
 	write(mem, fd, bufPtr, len) {
 		const e = this.fds.get(fd);
 		if (!e) return E.EBADF;
+		if (e.kind === 'pty') return this.ptyWrite(e, mem, bufPtr, len);
+		if (e.kind === 'chr') return this.chrWrite(e, mem, bufPtr, len);
 		if (e.kind !== 'file') return E.EISDIR;
 		if (!e.writable) return E.EBADF;
 		const src = new Uint8Array(mem.buffer).slice(bufPtr >>> 0, (bufPtr >>> 0) + len);
@@ -558,7 +983,10 @@ export class ImageFs {
 	 * not a file fd here either -- close(2) for it travels the socket path. */
 	close(fd) {
 		fd = fd | 0;
-		if (!this.fds.delete(fd)) return E.EBADF;
+		const e = this.fds.get(fd);
+		if (!e) return E.EBADF;
+		this.fds.delete(fd);
+		if (e.kind === 'pty') this.closePty(e);
 		this.pushFreeFd(fd);
 		return 0;
 	}
@@ -566,9 +994,18 @@ export class ImageFs {
 	fstat(mem, fd, stPtr) {
 		const e = this.fds.get(fd);
 		if (!e) return E.EBADF;
-		const node = e.kind === 'dir'
-			? (e.node || this.nodes.get(e.path) || { kind: 'dir', mode: 0o755, ino: 1, mtimeMs: Date.now() })
-			: { ...e.node, data: this.tmpfiles.get(e.path) || e.data };
+		let node;
+		if (e.kind === 'dir') {
+			node = e.node || this.nodes.get(e.path) ||
+				{ kind: 'dir', mode: 0o755, ino: 1, mtimeMs: Date.now() };
+		} else if (e.kind === 'pty' || e.kind === 'chr') {
+			/* A device fd stats as its device node, so `ls -l /dev`,
+			 * `fstat(0)`-style checks and statx see S_IFCHR + the real rdev. */
+			node = e.node || this.nodes.get(e.path) || this.ptyNodeAt(e.path) ||
+				{ kind: 'chr', mode: 0o666, ino: 1, mtimeMs: Date.now() };
+		} else {
+			node = { ...e.node, data: this.tmpfiles.get(e.path) || e.data };
+		}
 		writeStat(new Uint8Array(mem.buffer), stPtr >>> 0, node);
 		return 0;
 	}
@@ -576,6 +1013,10 @@ export class ImageFs {
 	lseek(fd, off, whence) {
 		const e = this.fds.get(fd);
 		if (!e) return E.EBADF;
+		/* A pty has no seekable offset (Linux: ESPIPE).  /dev/null, /dev/zero and
+		 * /dev/tty accept lseek and report position 0. */
+		if (e.kind === 'pty') return E.ESPIPE;
+		if (e.kind === 'chr') return 0;
 		if (e.kind !== 'file') return E.EISDIR;
 		const size = (e.data || new Uint8Array(0)).length;
 		let next;
@@ -666,8 +1107,24 @@ export class ImageFs {
 				const name = p.slice(p.lastIndexOf('/') + 1);
 				if (seen.has(name)) continue;
 				seen.add(name);
-				const type = node.kind === 'dir' ? 4 : node.kind === 'symlink' ? 10 : 8;
+				const type = node.kind === 'dir' ? 4
+					: node.kind === 'symlink' ? 10
+						: node.kind === 'chr' ? 2 /* DT_CHR */
+							: 8;
 				entries.push({ name, type, ino: node.ino || 0 });
+			}
+			/* devpts: the live slave nodes are not table rows (they come and go
+			 * with the pair), so list them from the pty table.  `ls -l /dev/pts`
+			 * then shows `crw--w----` entries for the pairs that exist, which is
+			 * what a real /dev/pts mount does. */
+			if (base === '/dev/pts') {
+				for (const pair of this.ptys) {
+					if (!pair) continue;
+					const name = String(pair.n);
+					if (seen.has(name)) continue;
+					seen.add(name);
+					entries.push({ name, type: 2, ino: pair.node.ino || 0 });
+				}
 			}
 			for (const p of this.tmpdirs) {
 				if (dirname(p) !== base) continue;
@@ -925,7 +1382,9 @@ export class ImageFs {
 			if (!e) return E.EBADF;
 			node = e.kind === 'dir'
 				? (this.nodes.get(e.path) || { kind: 'dir', mode: 0o755, ino: 1, mtimeMs: Date.now() })
-				: { ...e.node, data: this.tmpfiles.get(e.path) || e.data };
+				: (e.kind === 'pty' || e.kind === 'chr')
+					? (e.node || this.nodes.get(e.path))
+					: { ...e.node, data: this.tmpfiles.get(e.path) || e.data };
 		} else {
 			const resolved = this.resolvePath(p, dirfd);
 			if (resolved.err) return resolved.err;

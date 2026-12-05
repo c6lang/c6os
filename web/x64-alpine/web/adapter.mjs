@@ -1026,6 +1026,15 @@ export class Runtime {
 					return self.socketHost.poll(f, events, timeout);
 				}
 				if (f === 1 || f === 2) return 0x4; /* POLLOUT */
+				/* Character devices and pty ends own their readiness: `null` means
+				 * "not a device this VFS answers for".  A pty master is POLLIN only
+				 * while the slave side has produced bytes (echo included), so the
+				 * agent's pane reader sees an honest empty poll instead of a
+				 * permanently ready descriptor (docs/x64lang-page-pty.md). */
+				if (self.fs && typeof self.fs.ptyPoll === 'function') {
+					const mask = self.fs.ptyPoll(f);
+					if (mask !== null) return mask;
+				}
 				return 0x5; /* POLLIN|POLLOUT */
 			},
 
@@ -1143,6 +1152,10 @@ export class Runtime {
 			this.procfs = createProcfs(this);
 			this.fs.procfs = this.procfs;
 			this.fs.procPid = 1;
+			/* /dev/tty is the console behind fd 0/1/2: the VFS reads and writes
+			 * through the same SabTty, so `cat /dev/tty` waits on the page's
+			 * keyboard ring instead of inventing a second terminal. */
+			this.fs.consoleTty = this.tty || null;
 		}
 		this.envImports = imports.length;
 		return this;
@@ -1982,6 +1995,81 @@ export class Runtime {
 			const isSock = controlFd || (self.socketHost && self.socketHost.has(fd));
 			if (isSock && IF_IOCTLS.has(req)) return ifIoctl(req, argRaw);
 			if (controlFd) return BigInt(-E.ENOTTY);
+			/* ---- pty ioctls ------------------------------------------------
+			 * A pty end is an ordinary OBJ_FILE to the kernel (the host VFS hands
+			 * out the fd; see docs/x64lang-page-pty.md), so the kernel answers
+			 * TCGETS/TIOCSCTTY/-ENOTTY and knows nothing about ptmx numbering.
+			 * The pair lives in web/vfs.mjs, so these requests are answered here,
+			 * before kernelCall: the guest pointer is range-checked and only ever
+			 * dereferenced in the guest's own linear memory.
+			 *
+			 * The agent's sequence (parent: TIOCSPTLCK then TIOCGPTN -- it unlocks
+			 * BEFORE reading the number, and gives up if the unlock fails; child:
+			 * TIOCSCTTY=1 as the arg pointer is ignored) is exactly what the
+			 * assertions in tests/check-pty-node.mjs pin. */
+			const pty = self.fs && typeof self.fs.ptyFor === 'function'
+				? self.fs.ptyFor(fd) : null;
+			if (pty) {
+				const TIOCSPTLCK = 0x40045431;   /* _IOW('T', 0, int) */
+				const TIOCGPTN = 0x80045430;     /* _IOR('T', 0, unsigned int) */
+				const TIOCSCTTY = 0x540e;
+				const ptyArg = (size) => {
+					const p = ptrOf(argRaw);
+					if (p === null || p === 0) return null;
+					return guestRangeOk(p, size) ? p : null;
+				};
+				const gdv = () => new DataView(guestMemoryRef.mem.buffer);
+				if (req === TIOCSPTLCK) {
+					if (pty.role !== 'master') return BigInt(-E.ENOTTY);
+					const p = ptyArg(4);
+					if (p === null) return BigInt(-E.EFAULT);
+					/* unlockpt(3): 0 unlocks, nonzero re-locks (Linux semantics,
+					 * and a locked pair refuses /dev/pts/N with -EIO). */
+					self.fs.ptySetLocked(pty.pair, gdv().getInt32(p, true) === 0);
+					return 0n;
+				}
+				if (req === TIOCGPTN) {
+					if (pty.role !== 'master') return BigInt(-E.ENOTTY);
+					const p = ptyArg(4);
+					if (p === null) return BigInt(-E.EFAULT);
+					gdv().setInt32(p, pty.pair.n, true);
+					return 0n;
+				}
+				if (req === TIOCSCTTY) {
+					/* "not a tty" is what makes the agent's child exit.  Session and
+					 * controlling-terminal stealing rules (who may claim a ctty) are
+					 * Phase E; here the slave is the pane's terminal, so accept it. */
+					return BigInt(pty.role === 'slave' ? 0 : E.ENOTTY);
+				}
+				if (req === GWINSZ || req === SWINSZ) {
+					const p = ptyArg(8);
+					if (p === null) return BigInt(-E.EFAULT);
+					const gv = gdv();
+					if (req === SWINSZ) {
+						self.fs.ptySetWinsize(pty.pair,
+							gv.getUint16(p, true), gv.getUint16(p + 2, true));
+						return 0n;
+					}
+					const ws = self.fs.ptyWinsize(pty.pair);
+					gv.setUint16(p, ws.rows, true);
+					gv.setUint16(p + 2, ws.cols, true);
+					gv.setUint16(p + 4, 0, true);
+					gv.setUint16(p + 6, 0, true);
+					return 0n;
+				}
+				if (req === TCGETS || req === TCSETS) {
+					const p = ptyArg(60);      /* x86-64 glibc struct termios */
+					if (p === null) return BigInt(-E.EFAULT);
+					if (req === TCGETS) {
+						guestBytes().set(self.fs.ptyGetTermios(pty.pair), p);
+						return 0n;
+					}
+					/* The agent never sets the slave's termios, so this is what a
+					 * program in the pane gets when it does raw mode itself. */
+					self.fs.ptySetTermios(pty.pair, guestBytes().subarray(p, p + 60));
+					return 0n;
+				}
+			}
 			/* TIOCGWINSZ/TIOCSWINSZ: answer from the real host tty.  The c6os
 			 * kernel's fixed 24x80 is not the page size; interactive top
 			 * refuses rows<5 || cols<10 and sleeps forever on a zeroed
@@ -2175,17 +2263,28 @@ export class Runtime {
 		 * read, send+recv, ...) makes progress: noteSocketProgress() bumps
 		 * `seq` and the watchdog starts over.  A caller that *cannot* read the
 		 * data re-polls the identical socket set over and over with nothing in
-		 * between, and in this guest that is exactly musl's resolver:
-		 * res_msend.c reads its answer with recvmsg(2), and recvmsg/recvfrom's
-		 * sibling 47 never reaches this adapter at all in the shipped lifted
-		 * guest (the wasm-linux ABI entry rejects 46/47 outright, and the
-		 * guest's own libc fails it before any linux.syscall import happens),
-		 * so the loop is
+		 * between, and in this guest the historical example is musl's
+		 * resolver: res_msend.c reads its answer with recvmsg(2), and before
+		 * the runtime folded 46/47 onto 44/45 that read never reached this
+		 * adapter at all (the guest's own dispatch answered it with -ENOSYS, so
+		 * no linux.syscall import happened), and the loop was
 		 *     poll() -> POLLIN -> recvmsg() -> -ENOSYS -> break -> mtime() -> poll()
 		 * with the answer still sitting in the relay's queue.  poll() keeps
 		 * saying "ready", mtime() never moves (the kernel tick only advances
 		 * when the guest asks the kernel to wait), and the worker thread never
 		 * yields: the page stops reacting and the Ctrl-C byte is never read.
+		 *
+		 * That particular read is fixed one layer up, deliberately not here:
+		 * the guest runtime marshals the x86-64 msghdr/iovec through the soft
+		 * MMU (which owns the translation of those guest pointers) and
+		 * re-enters sendmsg(46)/recvmsg(47) as sendto(44)/recvfrom(45).  A
+		 * resolver read therefore arrives as the recvfrom this adapter already
+		 * implements, and the adapter/kernel ABI stays unchanged on purpose --
+		 * abi/wasm-linux/wasm_linux_abi.c6 still rejects 46/47 because a
+		 * kernel-side entry cannot carry the cross-memory copy semantics of
+		 * those two.  The watchdog stays as the guard for the *shape*, not for
+		 * that one caller: any caller that polls readiness it never consumes is
+		 * still bounded below, whatever it tried to read with.
 		 *
 		 * A descriptor whose readiness the caller has not acted on twice in a
 		 * row is therefore charged the wait the caller asked for, the same way
@@ -2279,16 +2378,20 @@ export class Runtime {
 			 * That is exactly musl's resolver: res_msend.c waits in
 			 *     for (; t2-t0 < timeout; t2 = mtime())
 			 *         if (poll(pfd, nqueries+1, t1+retry_interval-t2) <= 0) continue;
-			 * with mtime() = CLOCK_MONOTONIC in ms.  Once the DNS transport
-			 * fails (a relay that answers SERVFAIL, or one that answers
-			 * nothing at all), every poll returned 0 while t2 stayed == t0, so
-			 * `ping qq.com` never reached its 5 s deadline: the guest spun
-			 * inside the resolver, the worker never returned to the JS event
-			 * loop, and the queued Ctrl-C byte was never read (the ^C path only
-			 * runs when the guest touches fd 0, which a socket-only wait set
-			 * never does).  Spending the requested timeout makes the deadline
-			 * reachable: the resolver gives up with EAI_AGAIN after two waits,
-			 * exactly as it does on a real host.
+			 * with mtime() = CLOCK_MONOTONIC in ms.  The read half of that
+			 * loop is now real -- the runtime folds recvmsg(47) onto the
+			 * recvfrom this adapter implements, so a relay that answers DNS
+			 * makes `ping qq.com` resolve and this charge is never what ends
+			 * it.  What is left for the charge is the transports that never
+			 * answer: with SERVFAIL/no relay/no reply every poll returns 0
+			 * while t2 stays == t0, so without spending the requested timeout
+			 * `ping qq.com` would never reach its 5 s deadline: the guest
+			 * would spin inside the resolver, the worker never return to the JS
+			 * event loop, and the queued Ctrl-C byte never be read (the ^C path
+			 * only runs when the guest touches fd 0, which a socket-only wait
+			 * set never does).  Spending the requested timeout makes the
+			 * deadline reachable: the resolver gives up with EAI_AGAIN after
+			 * two waits, exactly as it does on a real host.
 			 *
 			 * Only socket wait sets are charged: a poll on tty/pipe/file
 			 * descriptors keeps the old behaviour, so an idle shell or a TUI

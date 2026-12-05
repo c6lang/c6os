@@ -1,0 +1,589 @@
+#!/usr/bin/env node
+/*
+ * check-pty-node.mjs — acceptance for the page's devfs and its first pty pair
+ * (phases A+B of docs/x64lang-page-pty.md).
+ *
+ * THE BUG THIS PINS
+ *   `/tty` on the deployed page said `打不开 /dev/ptmx（pty 用完了？）`.  The
+ *   report in /tmp/ptyfix/REPORT.md showed the message was the agent's wording
+ *   for ENOENT: the image's manifest has exactly one `/dev` row (an empty
+ *   directory), so there was no /dev/ptmx, no /dev/null and no pty table at
+ *   all.  Worse, `echo hi >/dev/null` answered -EROFS (ash passes O_CREAT and
+ *   an unknown write-path is read-only) and then trapped the whole guest with
+ *   `bad guest address 0x1`.
+ *
+ * WHAT IS ASSERTED HERE (all of it through the deployed code paths)
+ *
+ *   A. devfs: /dev/null, /dev/zero, /dev/tty, /dev/ptmx and /dev/pts exist and
+ *      stat as S_IFCHR with a real st_rdev, getdents64 reports DT_CHR (so
+ *      `ls -l /dev` prints `crw-rw-rw-`), /dev/null reads EOF and swallows
+ *      writes, and a real BusyBox ash runs `ls -l /dev`, `cat /dev/null`,
+ *      `echo hi >/dev/null` and `echo hi 2>/dev/null` to rc 0 -- with no
+ *      guest trap.
+ *
+ *   B. pty: open("/dev/ptmx", O_RDWR|O_NOCTTY) allocates pair 0 and a master
+ *      fd from the same recycled 256-slot pool; TIOCSPTLCK unlocks it (the
+ *      agent unlocks BEFORE it reads the number); TIOCGPTN writes N=0 through
+ *      the guest pointer; /dev/pts/0 then opens a slave fd; TIOCSCTTY answers
+ *      0 for the slave; an empty master read is -EAGAIN (never 0: the agent's
+ *      pane reader treats `<=0` as "nothing this frame" and would take 0 for
+ *      EOF); master writes reach the slave through the console line
+ *      discipline (CR->NL, erase, ^D/EOF) with ECHO arriving back on the
+ *      master; slave writes reach the master with OPOST|ONLCR; TCGETS/TCSETS
+ *      and TIOCSWINSZ/TIOCGWINSZ are per-pair; poll(2) on the master is only
+ *      POLLIN when the slave side really produced bytes; and close tears the
+ *      pair down (the orphaned end reads -EIO, then /dev/pts/0 is gone).
+ *
+ * The syscalls in case `pty` are issued through the adapter's own guest
+ * dispatch (`rt._guestDispatch`, the exact closure wired as the guest's
+ * `linux.syscall` import) with pointers into the guest's linear memory, the
+ * same way tests/check-bind-node.mjs and tests/test-kernel-socket.mjs drive
+ * the deployed serializers.  The guest is not run in that case, so nothing else
+ * uses the scratch area.  Case `devfs` runs the real BusyBox ash over the real
+ * SabTty ring, exactly like the page.
+ *
+ * Usage:
+ *   node web/x64-alpine/tests/check-pty-node.mjs
+ *   GUEST=/path/to/busybox-sh-uya.wasm node web/x64-alpine/tests/check-pty-node.mjs
+ *
+ * GUEST defaults to this checkout's build/busybox-sh-uya.wasm; the devfs case
+ * is skipped with a note when it does not exist (the pty case needs the module
+ * too, because createRuntime instantiates the guest image -- it just never runs
+ * it).
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const BASE = path.resolve(HERE, '..');
+const GUEST = process.env.GUEST
+	? path.resolve(process.env.GUEST)
+	: path.join(BASE, 'build', 'busybox-sh-uya.wasm');
+const C6OS = path.join(BASE, 'c6os', 'build', 'wasm-load', 'c6os.wasm');
+const IMAGE_DIR = path.join(BASE, 'image');
+const CASE_TIMEOUT_MS = Number(process.env.CASE_TIMEOUT_MS || 45000);
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+/** Terminal output without ANSI escapes (the ash prompt/TUI colour codes). */
+function plain(text) { return String(text || '').replace(ANSI, ''); }
+
+/* Linux constants the assertions spell out (they are the wire values). */
+const O_RDWR = 2;
+const O_WRONLY = 1;
+const O_CREAT = 0x40;
+const O_NOCTTY = 0x100;
+const O_DIRECTORY = 0x10000;
+const TIOCSPTLCK = 0x40045431;
+const TIOCGPTN = 0x80045430;
+const TIOCSCTTY = 0x540e;
+const TIOCGWINSZ = 0x5413;
+const TIOCSWINSZ = 0x5414;
+const TCGETS = 0x5401;
+const TCSETS = 0x5402;
+const EAGAIN = -11;
+const EIO = -5;
+const ENOENT = -2;
+const ENOTTY = -25;
+const S_IFMT = 0o170000;
+const S_IFCHR = 0o020000;
+const DT_CHR = 2;
+const DT_DIR = 4;
+const ISIG = 0x1;
+const ICANON = 0x2;
+const ECHO = 0x8;
+const ICRNL = 0x100;
+const IXON = 0x400;
+const OPOST = 0x1;
+const ONLCR = 0x4;
+const POLLIN = 0x1;
+
+/* The Phase A probe script: every line is one acceptance case, and each ends by
+ * printing a marker that can only come from the command's own output (the
+ * echoed command line contains `$?`, not the value). */
+const DEVFS_SCRIPT = [
+	'ls -l /dev\r',
+	'cat /dev/null; echo "NULL=$?"\r',
+	'echo hi >/dev/null; echo "W=$?"\r',
+	'echo hi 2>/dev/null; echo "E=$?"\r',
+	'exec 3</dev/ptmx; echo "PTMX=$?"\r',
+	'ls -l /dev/pts\r',
+	'exit\r',
+].join('');
+
+/* -------------------------------------------------------------------------
+ * Child mode: boot the real stack, run one case, print JSON.
+ * ---------------------------------------------------------------------- */
+if (process.argv[2] === '--case') {
+	const name = process.argv[3];
+	const { createRuntime } = await import(pathToFileURL(
+		path.join(BASE, 'web', 'adapter.mjs')).href);
+	const { ImageFs } = await import(pathToFileURL(
+		path.join(BASE, 'web', 'vfs.mjs')).href);
+	const { SabTty } = await import(pathToFileURL(
+		path.join(BASE, 'web', 'tty-host.mjs')).href);
+	const { createTtySab, TTY_INDEX: I, TTY_LAYOUT } = await import(pathToFileURL(
+		path.join(BASE, 'web', 'tty-layout.mjs')).href);
+
+	const t0 = Date.now();
+	const checks = [];
+	const fail = [];
+	function want(label, got, expected) {
+		const ok = got === expected;
+		checks.push({ label, ok, got: JSON.stringify(got), expected: JSON.stringify(expected) });
+		if (!ok) fail.push(`${label}: got ${JSON.stringify(got)}, want ${JSON.stringify(expected)}`);
+		return ok;
+	}
+	function wantTrue(label, cond, detail) {
+		const ok = !!cond;
+		checks.push({ label, ok, detail: detail === undefined ? '' : String(detail) });
+		if (!ok) fail.push(`${label}${detail ? ' (' + detail + ')' : ''}`);
+		return ok;
+	}
+	function eqBytes(label, bytes, text) {
+		const got = Buffer.from(bytes).toString('latin1');
+		return want(label, got, text);
+	}
+
+	const manifest = JSON.parse(fs.readFileSync(
+		path.join(IMAGE_DIR, 'manifest.json'), 'utf8'));
+	const blob = fs.readFileSync(path.join(IMAGE_DIR, manifest.blob || 'image.bin'));
+
+	/* ---- the page: the deployed SabTty over a real SAB ring ------------ */
+	/* For the devfs case the whole probe script is pushed into the IN ring
+	 * before the guest starts, and the OUT ring is drained after every guest
+	 * write, exactly like page.js's term.write() consumer (without a drain the
+	 * 256 KiB ring would eventually block the guest). */
+	class PageTty extends SabTty {
+		constructor(sab, spec) {
+			super(sab, { log: () => {} });
+			this.spec = spec || {};
+			this.chunks = [];
+			this.events = [];
+		}
+		drainOut() {
+			const head = Atomics.load(this.ctrl, I.OUT_HEAD);
+			const tail = Atomics.load(this.ctrl, I.OUT_TAIL);
+			const n = Math.max(0, head - tail);
+			if (!n) return;
+			const start = tail & TTY_LAYOUT.outputMask;
+			const first = Math.min(n, TTY_LAYOUT.outputCap - start);
+			const part1 = Buffer.from(this.outRing.subarray(start, start + first));
+			const part2 = n > first
+				? Buffer.from(this.outRing.subarray(0, n - first))
+				: Buffer.alloc(0);
+			const bytes = Buffer.concat([part1, part2]);
+			this.chunks.push(bytes);
+			this.events.push({ at: Date.now() - t0, text: bytes.toString('utf8') });
+			Atomics.store(this.ctrl, I.OUT_TAIL, tail + n);
+			Atomics.store(this.ctrl, I.OUT_ACK_BYTES, tail + n);
+			Atomics.notify(this.ctrl, I.OUT_TAIL);
+		}
+		write(bytes) {
+			const n = super.write(bytes);
+			this.drainOut();
+			return n;
+		}
+		readInto(dst, off, len) {
+			/* The page types while the worker is inside wasm; here the script
+			 * must already be in the ring before SabTty.read() waits on it. */
+			this.pump();
+			return super.readInto(dst, off, len);
+		}
+		pump() {
+			if (!this.spec.lines || this.spec.sent) return;
+			/* The page types on a wall clock; here the script goes in once, at
+			 * the first guest read, which is the same ring the page writes. */
+			this.spec.sent = true;
+			const bytes = new TextEncoder().encode(this.spec.lines);
+			let off = 0;
+			while (off < bytes.length) {
+				const head = Atomics.load(this.ctrl, I.IN_HEAD);
+				const tail = Atomics.load(this.ctrl, I.IN_TAIL);
+				const free = TTY_LAYOUT.inputCap - (head - tail);
+				if (free <= 0) break;
+				const n = Math.min(free, bytes.length - off);
+				const start = head & TTY_LAYOUT.inputMask;
+				const first = Math.min(n, TTY_LAYOUT.inputCap - start);
+				this.inRing.set(bytes.subarray(off, off + first), start);
+				if (n > first) this.inRing.set(bytes.subarray(off + first, off + n), 0);
+				Atomics.store(this.ctrl, I.IN_HEAD, head + n);
+				Atomics.notify(this.ctrl, I.IN_HEAD);
+				off += n;
+			}
+		}
+		text() { return plain(Buffer.concat(this.chunks).toString('utf8')); }
+	}
+
+	const sab = createTtySab();
+	const tty = new PageTty(sab, name === 'devfs' ? { lines: DEVFS_SCRIPT } : {});
+
+	const rt = await createRuntime({
+		c6osWasm: fs.readFileSync(C6OS),
+		guestWasm: fs.readFileSync(GUEST),
+		tty,
+		fs: new ImageFs(manifest, blob),
+		argv: ['busybox', 'sh'],
+		envp: ['PATH=/bin:/sbin:/usr/bin:/usr/sbin'],
+		net: null,
+		log: () => {},
+	});
+
+	let rc = null;
+	let trap = null;
+
+	if (name === 'devfs') {
+		/* ---- Phase A through the real BusyBox ash ----------------------- */
+		tty.pump();                 /* the probe script is already typed */
+		try {
+			rc = rt.run().exitCode;
+		} catch (err) {
+			trap = String((err && err.message) || err);
+		}
+		tty.drainOut();
+		const out = tty.text();
+		const stats = rt.stats();
+
+		want('guest exits cleanly', rc, 0);
+		wantTrue('no guest trap', !trap, trap || '');
+		wantTrue('no bad-guest-address trap', !/bad guest address/.test(out),
+			out.slice(-200));
+
+		/* `ls -l /dev` must print char-device lines: the leading `c` comes from
+		 * S_IFCHR, the major,minor pair from st_rdev.  BusyBox prints the bare
+		 * name when it lists a directory (and this guest resolves no user/group
+		 * name, so the owner column is empty), hence the name-anchored regex. */
+		const listLines = out.split('\n').map((l) => l.trim()).filter(Boolean);
+		const devLine = (name, rdev) => {
+			const re = new RegExp('^crw\\S*\\s+\\d+\\s+' + rdev[0] + ',\\s+' + rdev[1] +
+				'\\s+' + name + '$');
+			const hit = listLines.find((l) => re.test(l)) || '';
+			return wantTrue(`ls -l /dev: ${name} is a char device ${rdev[0]},${rdev[1]}`,
+				!!hit, hit);
+		};
+		devLine('null', [1, 3]);
+		devLine('zero', [1, 5]);
+		devLine('tty', [5, 0]);
+		devLine('ptmx', [5, 2]);
+		const ptsDir = listLines.find((l) => /^d\S*\s+\d+\s+\d+\s+pts$/.test(l)) || '';
+		wantTrue('ls -l /dev lists pts as a directory', !!ptsDir, ptsDir || 'not found');
+
+		wantTrue('cat /dev/null exits 0', /NULL=0/.test(out), tailOf(out));
+		wantTrue('echo hi >/dev/null exits 0', /W=0/.test(out), tailOf(out));
+		wantTrue('echo hi 2>/dev/null exits 0', /E=0/.test(out), tailOf(out));
+		wantTrue('exec 3</dev/ptmx opens', /PTMX=0/.test(out), tailOf(out));
+		/* A live pair is listed by devpts and stats as (136,0). */
+		const ptsLine = listLines.find((l) => /^crw\S*\s+\d+\s+136,\s+0\s+0$/.test(l)) || '';
+		wantTrue('ls -l /dev/pts lists the live slave as 136,0', !!ptsLine,
+			ptsLine || 'not found');
+		wantTrue('no ash redirection diagnostic',
+			!/can't create \/dev\/null|Read-only file system/.test(out), tailOf(out));
+		wantTrue('pty fds stay inside the 256-slot pool',
+			rt.fs.fdCounts().highWater <= 256, JSON.stringify(rt.fs.fdCounts()));
+		wantTrue('kernel saw the pty open through openat(2)',
+			(stats.syscalls.open || 0) + (stats.syscalls.openat || 0) >= 2,
+			JSON.stringify(stats.syscalls));
+	} else if (name === 'pty') {
+		/* ---- Phase B through the exported linux.syscall dispatch -------- */
+		const size = rt.guestMemory.buffer.byteLength;
+		const G_DIRBUF = size - 8192;      /* getdents64 output */
+		const G_PATH = size - 4096;        /* path scratch */
+		const G_STAT = size - 3800;        /* struct stat (144) */
+		const G_INT = size - 3640;         /* TIOCGPTN/TIOCSPTLCK int */
+		const G_WS = size - 3620;          /* struct winsize (8) */
+		const G_BUF = size - 3600;         /* read/write buffer */
+		const G_TERM = size - 3300;        /* struct termios (60) */
+		const G_PFD = size - 3220;         /* struct pollfd (8) */
+		const bytes = () => new Uint8Array(rt.guestMemory.buffer);
+		const view = () => new DataView(rt.guestMemory.buffer);
+		const call = (nr, ...a) => Number(rt._guestDispatch(
+			BigInt(nr), ...[0, 1, 2, 3, 4, 5].map((i) => BigInt(a[i] ?? 0))));
+		const cstr = (p) => {
+			const b = new TextEncoder().encode(p + '\0');
+			bytes().set(b, G_PATH);
+			return G_PATH;
+		};
+		const readText = (fd, len) => {
+			bytes().fill(0, G_BUF, G_BUF + len + 8);
+			const n = call(0, fd, G_BUF, len);
+			if (n <= 0) return { n, text: null };
+			return { n, text: Buffer.from(bytes().subarray(G_BUF, G_BUF + n)).toString('latin1') };
+		};
+		const writeText = (fd, s) => {
+			const b = new TextEncoder().encode(s);
+			bytes().set(b, G_BUF);
+			return call(1, fd, G_BUF, b.length);
+		};
+
+		/* -- /dev/null and the char-device stat --------------------------- */
+		const nfd = call(2, cstr('/dev/null'), O_WRONLY | O_CREAT, 0o666);
+		wantTrue('/dev/null opens writable with O_CREAT (ash redirection shape)',
+			nfd >= 3, 'fd=' + nfd);
+		want('write("/dev/null") swallows 2 bytes', writeText(nfd, 'hi'), 2);
+		want('close("/dev/null")', call(3, nfd, 0), 0);
+		const cfd = call(2, cstr('/dev/null'), 0, 0);
+		want('/dev/null read-only open', cfd >= 3, true);
+		want('read("/dev/null") is EOF (0)', call(0, cfd, G_BUF, 16), 0);
+		want('close("/dev/null" read fd)', call(3, cfd, 0), 0);
+		want('stat("/dev/null")', call(4, cstr('/dev/null'), G_STAT), 0);
+		want('/dev/null mode is S_IFCHR|0666',
+			view().getUint32(G_STAT + 24, true), S_IFCHR | 0o666);
+		want('/dev/null st_rdev is 1,3', Number(view().getBigUint64(G_STAT + 40, true)),
+			(1 << 8) | 3);
+		const zfd = call(2, cstr('/dev/zero'), 0, 0);
+		bytes().fill(0xaa, G_BUF, G_BUF + 32);
+		want('read("/dev/zero") returns the requested length',
+			call(0, zfd, G_BUF, 16), 16);
+		want('/dev/zero really zeroes',
+			bytes().subarray(G_BUF, G_BUF + 16).every((b) => b === 0), true);
+		want('close("/dev/zero")', call(3, zfd, 0), 0);
+
+		/* -- getdents64 must report DT_CHR for the device nodes ----------- */
+		const dfd = call(2, cstr('/dev'), 0 | O_DIRECTORY, 0);
+		wantTrue('open("/dev", O_DIRECTORY)', dfd >= 3, 'fd=' + dfd);
+		bytes().fill(0, G_DIRBUF, G_DIRBUF + 4096);
+		const dn = call(217, dfd, G_DIRBUF, 4096);
+		wantTrue('getdents64("/dev") returns entries', dn > 0, 'n=' + dn);
+		const dirs = new Map();
+		{
+			let off = 0;
+			while (off + 19 <= dn) {
+				const rec = Number(view().getBigUint64(G_DIRBUF + off + 16, true) & 0xffffn);
+				const type = bytes()[G_DIRBUF + off + 18];
+				let end = G_DIRBUF + off + 19;
+				let len = 0;
+				while (bytes()[end + len] !== 0) len += 1;
+				const nm = Buffer.from(bytes().subarray(end, end + len)).toString();
+				dirs.set(nm, type);
+				if (!rec) break;
+				off += rec;
+			}
+		}
+		want('/dev/null is DT_CHR in getdents64', dirs.get('null'), DT_CHR);
+		want('/dev/zero is DT_CHR', dirs.get('zero'), DT_CHR);
+		want('/dev/tty is DT_CHR', dirs.get('tty'), DT_CHR);
+		want('/dev/ptmx is DT_CHR', dirs.get('ptmx'), DT_CHR);
+		want('/dev/pts is DT_DIR', dirs.get('pts'), DT_DIR);
+		want('close("/dev")', call(3, dfd, 0), 0);
+
+		/* -- open /dev/ptmx, unlock, read the number ---------------------- */
+		const mfd = call(2, cstr('/dev/ptmx'), O_RDWR | O_NOCTTY, 0);
+		wantTrue('/dev/ptmx opens with O_RDWR|O_NOCTTY (0x102)',
+			mfd >= 3, 'fd=' + mfd);
+		/* A fresh pair is LOCKED, like Linux: the slave cannot be opened yet. */
+		view().setInt32(G_INT, 1, true);
+		want('locked /dev/pts/0 is refused with EIO',
+			call(2, cstr('/dev/pts/0'), O_RDWR | O_NOCTTY, 0), EIO);
+		view().setInt32(G_INT, 0, true);
+		want('TIOCSPTLCK(unlock) answers 0',
+			call(16, mfd, TIOCSPTLCK, G_INT), 0);
+		view().setInt32(G_INT, -1, true);
+		want('TIOCGPTN answers 0', call(16, mfd, TIOCGPTN, G_INT), 0);
+		want('TIOCGPTN wrote N=0', view().getInt32(G_INT, true), 0);
+		const sfd = call(2, cstr('/dev/pts/0'), O_RDWR | O_NOCTTY, 0);
+		wantTrue('/dev/pts/0 opens a second fd', sfd >= 3 && sfd !== mfd,
+			'master=' + mfd + ' slave=' + sfd);
+		want('TIOCSCTTY on the slave answers 0', call(16, sfd, TIOCSCTTY, 0), 0);
+		want('TIOCSCTTY on the master is ENOTTY', call(16, mfd, TIOCSCTTY, 0), ENOTTY);
+		want('stat(slave) mode is S_IFCHR|0620',
+			call(5, sfd, G_STAT) === 0 ? view().getUint32(G_STAT + 24, true) : -1,
+			S_IFCHR | 0o620);
+		want('slave st_rdev is 136,0',
+			Number(view().getBigUint64(G_STAT + 40, true)), (136 << 8) | 0);
+
+		/* -- read/write across the pair ----------------------------------- */
+		want('empty master read is -EAGAIN (not 0, not EOF)',
+			readText(mfd, 16).n, EAGAIN);
+		want('write(master,"x")', writeText(mfd, 'x'), 1);
+		const sx = readText(sfd, 16);
+		want('read(slave) delivers "x"', sx.text, 'x');
+		const mx = readText(mfd, 16);
+		want('ECHO puts "x" back on the master', mx.text, 'x');
+		want('master ring is empty again', readText(mfd, 16).n, EAGAIN);
+		want('write(slave,"y")', writeText(sfd, 'y'), 1);
+		want('read(master) delivers "y"', readText(mfd, 16).text, 'y');
+		want('slave output does not echo back to the slave', readText(sfd, 16).n, EAGAIN);
+
+		/* -- the line discipline: CR->NL, erase, ^D, ECHO ------------------ */
+		want('write(master,"a\\r")', writeText(mfd, 'a\r'), 2);
+		want('ICRNL: slave reads "a\\n"', readText(sfd, 16).text, 'a\n');
+		want('ECHO of a completed line is CRLF on the master',
+			readText(mfd, 16).text, 'a\r\n');
+		want('write(master,"bc\\x7f")', writeText(mfd, 'bc\x7f'), 3);
+		want('VERASE removes the "c"', readText(sfd, 16).text, 'b');
+		want('ECHOE erases visually (BS SP BS)',
+			readText(mfd, 16).text, 'bc\x08 \x08');
+		want('write(master,"\\x04") at line start (VEOF)', writeText(mfd, '\x04'), 1);
+		want('^D at line start is EOF (0)', readText(sfd, 16).n, 0);
+
+		/* -- termios image + per-pair winsize ----------------------------- */
+		want('TCGETS on the slave', call(16, sfd, TCGETS, G_TERM), 0);
+		const iflag = view().getUint32(G_TERM + 0, true);
+		const oflag = view().getUint32(G_TERM + 4, true);
+		const cflag = view().getUint32(G_TERM + 8, true);
+		const lflag = view().getUint32(G_TERM + 12, true);
+		wantTrue('default iflag has ICRNL|IXON',
+			(iflag & (ICRNL | IXON)) === (ICRNL | IXON), '0x' + iflag.toString(16));
+		wantTrue('default oflag has OPOST|ONLCR',
+			(oflag & (OPOST | ONLCR)) === (OPOST | ONLCR), '0x' + oflag.toString(16));
+		want('default cflag is CS8|CREAD|B38400', cflag, 0xbf);
+		wantTrue('default lflag has ISIG|ICANON|ECHO',
+			(lflag & (ISIG | ICANON | ECHO)) === (ISIG | ICANON | ECHO),
+			'0x' + lflag.toString(16));
+		want('VINTR is ^C', bytes()[G_TERM + 17 + 0], 3);
+		want('VEOF is ^D', bytes()[G_TERM + 17 + 4], 4);
+		want('VERASE is DEL', bytes()[G_TERM + 17 + 2], 0x7f);
+
+		/* TCSETS raw mode: ICANON|ECHO off -> bytes pass through un-echoed. */
+		view().setUint32(G_TERM + 12, lflag & ~(ICANON | ECHO), true);
+		want('TCSETS clears ICANON|ECHO', call(16, sfd, TCSETS, G_TERM), 0);
+		want('raw: write(master,"z")', writeText(mfd, 'z'), 1);
+		want('raw: slave sees "z" without a newline', readText(sfd, 16).text, 'z');
+		want('raw: no ECHO on the master', readText(mfd, 16).n, EAGAIN);
+		view().setUint32(G_TERM + 12, lflag, true);
+		want('TCSETS restores the defaults', call(16, sfd, TCSETS, G_TERM), 0);
+
+		view().setUint16(G_WS, 40, true);
+		view().setUint16(G_WS + 2, 132, true);
+		view().setUint16(G_WS + 4, 0, true);
+		view().setUint16(G_WS + 6, 0, true);
+		want('TIOCSWINSZ on the master', call(16, mfd, TIOCSWINSZ, G_WS), 0);
+		view().setUint32(G_WS, 0, true);
+		view().setUint32(G_WS + 4, 0, true);
+		want('TIOCGWINSZ on the slave', call(16, sfd, TIOCGWINSZ, G_WS), 0);
+		want('winsize rows are per-pair (40)', view().getUint16(G_WS, true), 40);
+		want('winsize cols are per-pair (132)', view().getUint16(G_WS + 2, true), 132);
+
+		/* -- poll(2) readiness through the kernel ------------------------- */
+		const setPoll = (fd) => {
+			view().setInt32(G_PFD, fd, true);
+			view().setInt16(G_PFD + 4, POLLIN, true);
+			view().setInt16(G_PFD + 6, 0, true);
+		};
+		setPoll(mfd);
+		want('poll(master, POLLIN) is not ready on an idle pair',
+			call(7, G_PFD, 1, 0), 0);
+		want('idle master revents is 0', view().getInt16(G_PFD + 6, true), 0);
+		want('write(slave,"q")', writeText(sfd, 'q'), 1);
+		want('poll(master, POLLIN) is ready with slave output',
+			call(7, G_PFD, 1, 0), 1);
+		want('master revents is POLLIN', view().getInt16(G_PFD + 6, true), POLLIN);
+		want('read(master) takes the "q"', readText(mfd, 16).text, 'q');
+
+		/* -- close: hangup on the orphaned end, then the pair disappears --- */
+		want('close(slave)', call(3, sfd, 0), 0);
+		want('master read after the slave closed reports hangup (EIO)',
+			readText(mfd, 16).n, EIO);
+		want('close(master)', call(3, mfd, 0), 0);
+		want('/dev/pts/0 is gone after teardown',
+			call(2, cstr('/dev/pts/0'), O_RDWR | O_NOCTTY, 0), ENOENT);
+		want('stat("/dev/pts/0") is ENOENT',
+			call(4, cstr('/dev/pts/0'), G_STAT), ENOENT);
+		const mfd2 = call(2, cstr('/dev/ptmx'), O_RDWR | O_NOCTTY, 0);
+		want('the next /dev/ptmx reuses the lowest number', mfd2, mfd);
+		view().setInt32(G_INT, 0, true);
+		call(16, mfd2, TIOCSPTLCK, G_INT);
+		view().setInt32(G_INT, -1, true);
+		call(16, mfd2, TIOCGPTN, G_INT);
+		want('the reused pair is N=0 again', view().getInt32(G_INT, true), 0);
+		want('close the reused master', call(3, mfd2, 0), 0);
+	} else {
+		fail.push('unknown case ' + name);
+	}
+
+	/* stdin's fd 0 poll on a host without the page's keyboard: untouched. */
+	const stats = rt.stats();
+	const payload = '@@CASE@@' + JSON.stringify({
+		name, rc, trap, checks, fail,
+		out: name === 'devfs' ? tty.text().slice(-4000) : '',
+		syscalls: stats.syscalls,
+		elapsed: Date.now() - t0,
+	}) + '\n';
+	fs.writeSync(1, payload);
+	process.exit(0);
+}
+
+function tailOf(text) {
+	return String(text || '').split('\n').filter(Boolean).slice(-6).join(' | ');
+}
+
+/* -------------------------------------------------------------------------
+ * Parent mode
+ * ---------------------------------------------------------------------- */
+const failures = [];
+const notes = [];
+
+function runCase(name) {
+	const started = Date.now();
+	const res = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--case', name], {
+		timeout: CASE_TIMEOUT_MS,
+		encoding: 'utf8',
+		env: { ...process.env, GUEST },
+		maxBuffer: 32 * 1024 * 1024,
+	});
+	const elapsed = Date.now() - started;
+	const text = (res.stdout || '') + (res.stderr || '');
+	const line = text.split('\n').find((l) => l.startsWith('@@CASE@@'));
+	if (res.error && res.error.code === 'ETIMEDOUT') {
+		return { name, elapsed, timedOut: true, error: `child killed after ${CASE_TIMEOUT_MS} ms` };
+	}
+	if (!line) {
+		return { name, elapsed, error: 'no case result (rc=' + res.status + '): ' + text.slice(-1200) };
+	}
+	try {
+		return { name, elapsed, ...JSON.parse(line.slice('@@CASE@@'.length)) };
+	} catch (err) {
+		return { name, elapsed, error: `unreadable case result (${err && err.message})` };
+	}
+}
+
+if (!fs.existsSync(C6OS)) {
+	console.log('FAIL: missing kernel ' + C6OS);
+	process.exit(1);
+}
+if (!fs.existsSync(GUEST)) {
+	console.log('FAIL: missing guest ' + GUEST + ' (set GUEST=)');
+	process.exit(1);
+}
+
+for (const name of ['pty', 'devfs']) {
+	const r = runCase(name);
+	notes.push(`${name}: ${r.timedOut ? 'TIMED OUT' : (r.elapsed + 'ms')}`);
+	if (r.timedOut || r.error) {
+		failures.push(`${name}: ${r.error || 'timed out'}`);
+		continue;
+	}
+	for (const c of r.checks || []) {
+		if (!c.ok) {
+			const detail = c.detail !== undefined
+				? c.detail
+				: `got ${c.got}, want ${c.expected}`;
+			failures.push(`${name}: ${c.label} (${detail})`);
+			console.log(`FAIL ${name}: ${c.label} (${detail})`);
+		} else {
+			console.log(`ok   ${name}: ${c.label}`);
+		}
+	}
+	for (const f of r.fail || []) {
+		if (!(r.checks || []).some((c) => !c.ok && f.startsWith(c.label))) {
+			failures.push(`${name}: ${f}`);
+		}
+	}
+	if (r.out) {
+		console.log(`---- ${name} guest output tail ----`);
+		console.log(plain(r.out));
+		console.log('---- end ----');
+	}
+	if (!(r.checks || []).length) failures.push(`${name}: child reported no checks`);
+}
+
+if (notes.length) for (const note of notes) console.log('[check-pty]', note);
+if (failures.length) {
+	for (const failure of failures) console.log('[check-pty] FAIL:', failure);
+	console.log(`FAIL: x64-alpine devfs + pty (${failures.length} assertion(s))`);
+	process.exit(1);
+}
+console.log('PASS: x64-alpine devfs (/dev/null, S_IFCHR stat, DT_CHR) and a minimal ' +
+	'pty pair (/dev/ptmx + /dev/pts/0, TIOCSPTLCK/TIOCGPTN/TIOCSCTTY, ' +
+	'-EAGAIN on an idle read, console line discipline, poll, close teardown)');
