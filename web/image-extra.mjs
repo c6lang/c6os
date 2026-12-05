@@ -296,6 +296,29 @@ export const EXTRA_FILES = [
 	{ path: '/etc/profile.d/c6os-curl.sh', mode: 0o644, content: ENV_PROFILE_FRAGMENT },
 ];
 
+/**
+ * The synthetic devfs.  The stock Alpine image has exactly one `/dev` row (an
+ * empty directory), so `cat /dev/null`/`open("/dev/ptmx")` answered ENOENT and
+ * `echo hi >/dev/null` answered EROFS (ash passes O_CREAT, and an unknown
+ * write-open is read-only).  These rows are installed into the same table as
+ * the image entries; `vfs.mjs` gives them their behaviour (a char device has no
+ * data buffer, and /dev/ptmx allocates a pty pair instead of returning a row).
+ *
+ * `major`/`minor` are the Linux device numbers; `vfs.mjs` packs them into
+ * st_rdev with the glibc encoding so `ls -l /dev` prints the real
+ * `crw-rw-rw- 1, 3` style line.
+ */
+export const EXTRA_DEVICES = [
+	{ path: '/dev', kind: 'dir', mode: 0o755 },
+	{ path: '/dev/null', kind: 'chr', mode: 0o666, dev: 'null', major: 1, minor: 3 },
+	{ path: '/dev/zero', kind: 'chr', mode: 0o666, dev: 'zero', major: 1, minor: 5 },
+	{ path: '/dev/tty', kind: 'chr', mode: 0o666, dev: 'tty', major: 5, minor: 0 },
+	{ path: '/dev/ptmx', kind: 'chr', mode: 0o666, dev: 'ptmx', major: 5, minor: 2 },
+	/* Devpts root: empty here, but vfs.getdents64 lists the live pairs from the
+	 * pty table, so `ls /dev/pts` shows `0 1 2 ...`. */
+	{ path: '/dev/pts', kind: 'dir', mode: 0o755 },
+];
+
 const EXTRA_MTIME_MS = 1700000000000;
 
 function bytesOf(content) {
@@ -343,5 +366,26 @@ export function installImageExtras(fs) {
 			data,
 			extra: true,
 		});
+	}
+	/* The devfs rows.  A directory replaces the image's empty /dev; a char
+	 * device carries `dev` (which behaviour) and `rdev` (the Linux device
+	 * number, in the glibc encoding: major<<8 | minor for these small ones). */
+	for (const spec of EXTRA_DEVICES) {
+		const node = {
+			path: spec.path,
+			kind: spec.kind,
+			mode: spec.mode,
+			ino: fs.nextIno++,
+			mtimeMs: EXTRA_MTIME_MS,
+			extra: true,
+			data: null,
+		};
+		if (spec.kind === 'chr') {
+			node.dev = spec.dev;
+			node.rdev = ((spec.major & 0xfff) << 8) | (spec.minor & 0xff);
+			node.major = spec.major;
+			node.minor = spec.minor;
+		}
+		fs.nodes.set(spec.path, node);
 	}
 }

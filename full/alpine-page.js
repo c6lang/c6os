@@ -20,11 +20,34 @@
  *   screenText()           -> what the terminal displays (local echo + guest)
  *   localEchoText()        -> raw local writes, for diagnostics
  *
+ * Liveness watchdog
+ *   Wasm has no preemption: a guest loop with no import call returns to this
+ *   thread never, so the Worker can wedge while the page stays healthy.  The
+ *   page does not guess from CPU; it reads the SAB.  Typed bytes that are
+ *   still queued while WORKER_BEAT has been frozen for STALL_MS mean nothing
+ *   is reading this terminal (a long silent computation and a wedged Worker
+ *   look the same by design).  It then says so in the HUD with the queued
+ *   byte count and a live age, and offers 重启客机 (worker.terminate() + a
+ *   fresh Worker).  It never kills on its own: the notice is the user's
+ *   decision to make.  The same notice carries a FAILED guest, because a dead
+ *   process tree is exactly when the restart control has to be reachable.
+ *
+ * With an instrumented image (entry-worker rewrites every loop back edge to
+ * call env.__budget) the page can also kill the ONE process that is spinning:
+ * wedge-kill / ^C-while-wedged sets KILL_REQ in the SAB, the guest's own
+ * budget check throws, that process dies with SIGKILL/137 and the shell that
+ * started it keeps running.  Without instrumentation nothing consumes that
+ * word, so the page says so and falls back to 重启客机.
+ *
  * window.__ALPINE is the headless acceptance surface:
  *   termText()  -> everything actually received from the guest
  *   screenText()-> rendered terminal text, including the page's local echo
  *   type(text)  -> feed text through the same line editor (CR enters a line)
- *   status()    -> plain-object snapshot (worker stages, image, counters, errors)
+ *   status()    -> plain-object snapshot (worker stages, image, counters, errors,
+ *                  watchdog: workerBeat/beatAgeMs/unreadInput/stallMs/wedge,
+ *                  budget: budgetPath/budgetLoops/budgetSpent/killRequests)
+ *   kill()      -> the HUD's 杀掉卡住的进程 action (KILL_REQ, kills one process)
+ *   restart()   -> the same terminate + restart the HUD button performs
  *   resize(), focus(), close()
  */
 import {
@@ -32,7 +55,7 @@ import {
 	TTY_INDEX as I,
 	attachTtyViews,
 	createTtySab,
-} from './tty-layout.mjs?v=13';
+} from './tty-layout.mjs?v=16';
 
 (() => {
 	'use strict';
@@ -45,7 +68,7 @@ import {
 	 * tty-layout.mjs, starts the TTY Worker and the nested net Worker with
 	 * the same version.
 	 */
-	const ASSET_VERSION = '13';
+	const ASSET_VERSION = '16';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
@@ -53,6 +76,18 @@ import {
 	const MAX_LOCAL_ECHO = 64 * 1024;
 	const MAX_HISTORY = 200;
 	const SCREEN_LINES = 600;
+	/*
+	 * How long a typed, unconsumed byte may wait before the page says the tty
+	 * is not being read.  Same budget as web/x64-alpine/web/page.js (measured
+	 * there): long enough that a command's own output never trips it, short
+	 * enough that a user who typed something finds out in one breath.
+	 */
+	const STALL_MS = 4000;
+	/* The pump is event-driven (the Worker's `tty-out` message).  This timer
+	 * is only a backstop for a lost wake, a queued-input flush and the
+	 * watchdog age; it is the same 200 ms web/x64-alpine uses, and unlike the
+	 * old 8 ms drain it is not the thing that keeps the terminal alive. */
+	const PUMP_MS = 200;
 
 	/*
 	 * The guest owns PS1.  The Worker sets PS1='${PWD} # ' and ash re-expands
@@ -123,6 +158,12 @@ import {
 	const relayInput = document.getElementById('relay-input');
 	const relaySave = document.getElementById('relay-save');
 	const netState = document.getElementById('net-state');
+	/* Liveness notice: the only control the page offers when the tty is not
+	 * being consumed (see checkLiveness) or the guest is already gone. */
+	const wedgeEl = document.getElementById('wedge');
+	const wedgeTextEl = document.getElementById('wedge-text');
+	const wedgeRestartBtn = document.getElementById('wedge-restart');
+	const wedgeKillBtn = document.getElementById('wedge-kill');
 
 	/*
 	 * Network configuration comes from the URL query, from localStorage (the
@@ -207,6 +248,27 @@ import {
 		localEchoBytes: 0,
 		submittedLines: 0,
 		helpCount: 0,
+		/* Liveness/watchdog snapshot.  `wedge` is non-null only while typed
+		 * bytes are queued and the Worker beat is frozen; `guestFault` records
+		 * why the guest process tree is gone (so FAILED still offers 重启). */
+		wedge: null,
+		guestFault: null,
+		/* H1 loop-back-edge budget.  budgetPath is what the Worker actually
+		 * did: 'instrumented' (every wasm binary rewritten, a kill request is
+		 * honoured), 'fallback' (the rewriter refused a module: only the tty
+		 * watchdog covers this session) or null while booting. */
+		budgetPath: null,
+		budgetLoops: 0,
+		budgetModules: [],
+		budgetFailures: [],
+		budgetWarning: null,
+		budgetInstallMs: 0,
+		/* Live SAB word + page-side count of kill requests.  budgetSpent is
+		 * read in status() straight from the shared buffer, so it is honest
+		 * even while no Worker message can arrive. */
+		budgetSpent: 0,
+		killRequests: 0,
+		stallMs: STALL_MS,
 		netConfig,
 		netBridge: null,
 		net: null,
@@ -245,6 +307,19 @@ import {
 	let pendingInput = [];
 	let finished = false;
 	let inputClosed = false;
+	/* Worker generation: messages from a terminated Worker must never touch
+	 * the state of the one that replaced it. */
+	let workerEpoch = 0;
+
+	// ---- liveness watchdog state --------------------------------------------
+	let lastBeat = -1;
+	let lastBeatAt = Date.now();
+	/* Budget words are read by the page straight from the SAB; these two keep
+	 * "did it move since the last pump" cheap to answer. */
+	let lastBudgetEdges = 0;
+	let lastBudgetAt = Date.now();
+	let lastOutAt = Date.now();
+	let stallNoticeShown = false;
 
 	// ---- page-side line editor state ----------------------------------------
 	let lineText = '';
@@ -343,7 +418,27 @@ import {
 				status.waitCalls = Atomics.load(ctrl, I.WAIT_CALLS);
 				status.outAckBytes = Atomics.load(ctrl, I.OUT_ACK_BYTES);
 				status.guestState = Atomics.load(ctrl, I.GUEST_STATE);
+				// Watchdog evidence: the same numbers the notice is built from.
+				status.workerBeat = Atomics.load(ctrl, I.WORKER_BEAT);
+				status.beatAgeMs = Math.max(0, Date.now() - lastBeatAt);
+				status.unreadInput = Math.max(0,
+					Atomics.load(ctrl, I.IN_HEAD) - Atomics.load(ctrl, I.IN_TAIL));
+				status.pendingOutput = Math.max(0,
+					Atomics.load(ctrl, I.OUT_HEAD) - Atomics.load(ctrl, I.OUT_TAIL));
+				status.outQuietMs = Math.max(0, Date.now() - lastOutAt);
+				status.budgetSpent = Atomics.load(ctrl, I.BUDGET_EDGES) >>> 0;
+				status.killPending = Atomics.load(ctrl, I.KILL_REQ) === 1;
 			}
+			status.stallMs = STALL_MS;
+			status.pumpMs = PUMP_MS;
+			status.layout = status.layout || {
+				ctrlInts: TTY_LAYOUT.ctrlInts,
+				ctrlBytes: TTY_LAYOUT.ctrlBytes,
+				sabBytes: TTY_LAYOUT.sabBytes,
+			};
+			status.wedge = status.wedge ? JSON.parse(JSON.stringify(status.wedge)) : null;
+			status.guestFault = status.guestFault
+				? JSON.parse(JSON.stringify(status.guestFault)) : null;
 			status.lineLength = lineText.length;
 			status.historyEntries = history.length;
 			status.interactive = interactive;
@@ -357,6 +452,33 @@ import {
 			};
 			return JSON.parse(JSON.stringify(status));
 		},
+		/* Kill the one process that is spinning (H1).  Returns false when the
+		 * image was not instrumented: nothing would consume KILL_REQ. */
+		kill(reason) {
+			return requestKill(reason || 'acceptance API');
+		},
+		/* The same terminate + fresh Worker the HUD's 重启客机 button runs. */
+		restart(reason) {
+			return restartGuest(reason || 'acceptance API');
+		},
+		/* The installer store as it really is on disk (OPFS), read fresh: every
+		 * entry's shas, sizes, rev, status, apk metadata and install time.  The
+		 * gate asserts persistence, the zero-rewrite claim and index integrity
+		 * against this, never against a cached field. */
+		store() {
+			return storeSnapshot();
+		},
+		storeText() {
+			const el = document.getElementById('kv-store');
+			return el ? el.textContent : '';
+		},
+		/* Resolves when every queued OPFS write has landed.  The gate needs it
+		 * before it inspects (or tampers with) the store: the page writes are
+		 * asynchronous, and reading mid-queue would measure a torn store that
+		 * no user could ever see. */
+		storeIdle() {
+			return pumpStore().then(() => ({ queued: storeQueue.length, writes: status.store.writes }));
+		},
 		resize(cols, rows) {
 			return applySize(Number(cols) || status.cols, Number(rows) || status.rows, true);
 		},
@@ -366,6 +488,22 @@ import {
 				return true;
 			} catch {
 				return false;
+			}
+		},
+		/* The terminal cursor is the ONE periodic repaint this page cannot
+		 * remove while somebody is looking at it: xterm keeps a 500 ms blink
+		 * timer and each tick re-paints the cursor cell through Blink (style +
+		 * layout), which lands in the renderer's TaskDuration but in none of
+		 * the page's JS.  The idle-cost check needs both halves of that
+		 * measurement - with the repaint and without it - or a busy host can
+		 * make the page look guilty of work it never did.  Returns the state
+		 * actually applied so the caller never assumes. */
+		cursorBlink(on) {
+			try {
+				term.options.cursorBlink = !!on;
+				return term.options.cursorBlink === true;
+			} catch {
+				return null;
 			}
 		},
 		close() {
@@ -390,6 +528,46 @@ import {
 		kvRows.textContent = String(status.rows);
 		kvBytes.textContent = String(status.termBytes);
 		document.title = status.state;
+		renderLiveness();
+		renderStore();
+	}
+
+	/*
+	 * "Nothing happens when I type" gets a visible reason instead of a frozen
+	 * HUD.  Two cases share the one element the user is looking at:
+	 *   - a stall: typed bytes queued, Worker beat frozen for STALL_MS;
+	 *   - a failed guest: the process tree is gone, so the restart control
+	 *     must stay reachable (a FAILED page that hides it is a dead end).
+	 * The text is the honest one -- the tty is not being read, which is also
+	 * what a legitimately long silent computation looks like.
+	 */
+	function renderLiveness() {
+		if (!wedgeEl) return;
+		const w = status.wedge;
+		const fault = status.guestFault;
+		wedgeEl.hidden = !w && !fault;
+		if (fault) {
+			if (wedgeTextEl) {
+				wedgeTextEl.textContent = '客机已退出：' + (fault.short || 'guest fault');
+			}
+		} else if (w && wedgeTextEl) {
+			wedgeTextEl.textContent = '客机 ' + w.seconds + ' 秒未读输入' +
+				(w.queued ? '（' + w.queued + ' B 排队）' : '') +
+				(w.interrupt ? '（含 ^C，送不进去）' : '') +
+				(w.instrumented
+					? (w.budgetMoving ? '（已跑 ' + w.budgetEdges + ' 条回边）' : '（Worker 无响应）')
+					: '（未插桩）');
+		}
+		/* The kill action only exists where a guest will really consume it. */
+		if (wedgeKillBtn) {
+			wedgeKillBtn.hidden = !(w && w.instrumented && !fault);
+			wedgeKillBtn.disabled = !!(fault);
+		}
+	}
+
+	function errorShort() {
+		return String(status.error || 'guest fault').split(/\r?\n/)[0].slice(0, 160) ||
+			'guest fault';
 	}
 
 	function setState(next, extra) {
@@ -402,12 +580,37 @@ import {
 		if (finished) return;
 		finished = true;
 		status.error = String(message);
+		/* A guest that existed and died is recoverable in place: the image,
+		 * the SAB and the settings survive a Worker restart, so the notice
+		 * keeps the 重启客机 button.  A page-level failure (no SAB, no COI,
+		 * nothing to restart) is shown in #err only. */
+		if (status.worker) {
+			status.guestFault = {
+				reason: status.error,
+				short: errorShort(),
+				at: Date.now(),
+			};
+			status.wedge = null;
+		}
 		setState('FAILED');
 		if (errBox) {
 			errBox.hidden = false;
 			errBox.textContent = status.error;
 		}
 		console.error('[alpine] FAILED: ' + status.error);
+	}
+
+	/* Record why the guest process tree ended without a page-level failure
+	 * (runWasm() returned an error, or the Worker reported one). */
+	function markGuestFault(message) {
+		const text = String(message || 'guest fault');
+		status.error = text;
+		status.guestFault = {
+			reason: text,
+			short: errorShort(),
+			at: Date.now(),
+		};
+		status.wedge = null;
 	}
 
 	function showExitError(message) {
@@ -736,8 +939,17 @@ import {
 				continue;
 			}
 			if (code < 0x20) {
-				// The other C0 controls have no local editor meaning; never
-				// print them as characters (Tab is handled above).
+				// The other C0 controls have no local editor meaning and are
+				// not data for the guest, so they are not put in the ring.
+				// ^\ (FS, SIGQUIT) and ^Z (SUB, SIGTSTP) are the two a user
+				// may actually press: this page has no VQUIT/VSUSP in its tty
+				// line discipline and no job control to resume a stopped
+				// guest, so neither can become a signal.  Saying so once is
+				// better than a key that does nothing for no visible reason.
+				if (ch === '\x1c' || ch === '\x1a') {
+					localWrite(ch === '\x1c' ? '^\\\r\n' : '^Z\r\n');
+					noteUnsupportedControl(ch);
+				}
 				continue;
 			}
 			appendChar(ch);
@@ -1027,6 +1239,28 @@ import {
 			'  Keys: Enter submits; Backspace edits; Up/Down history; Tab completes',
 			'        command names and paths in the page (never in the guest);',
 			'        Ctrl+C interrupts the foreground guest; Ctrl+D sends EOF.',
+			'        Ctrl+C is read by the Worker tty layer at read(2) or at the next',
+			'        syscall boundary; while the guest is wedged it becomes the',
+			'        explicit kill below instead of a queued byte.',
+			'        Ctrl+\\ and Ctrl+Z are not delivered: this page has no SIGQUIT',
+			'        handling and no job control to resume a stopped guest.',
+			'  Budget: this image is instrumented -- every wasm loop back edge',
+			'        calls env.__budget once -- so a wasm loop that makes no',
+			'        syscall at all can still be stopped: 杀掉卡住的进程 (or Ctrl+C',
+			'        while the watchdog notice is up) sets KILL_REQ, the guest',
+			'        throws SIGKILL, that one process dies with status 137 and the',
+			'        shell that started it keeps running (wait reports 137). The',
+			'        page never does that on its own, and a long computation is not',
+			'        touched: the check watches for explicit requests, not CPU',
+			'        time. If the Worker reports path=fallback (the rewriter',
+			'        refused a module), only 重启客机 can recover a spin.',
+			'  Watchdog: if typed bytes stay unread while the Worker heartbeat is',
+			'        frozen for 4 s, the page shows "客机 N 秒未读输入" plus a',
+			'        "重启客机" button (terminate the Worker and boot the image',
+			'        again). It is a tty-read policy, not a CPU limit: a long',
+			'        silent computation shows the same notice. Nothing is killed',
+			'        automatically; a call-free spin is only recoverable this way,',
+			'        and the restart loses everything installed into the memfs.',
 			'  Full-screen keys go straight to the guest (top: q/Ctrl+C;',
 			'        vi: :q; less/more: q) and the shell prompt returns.',
 			'  clear clears this screen locally; help or ? shows this text.',
@@ -1039,7 +1273,91 @@ import {
 		historyIndex = history.length;
 		historyDraft = '';
 		localWrite('^C\r\n');
+		/*
+		 * Two delivery paths, and the page picks the honest one:
+		 *
+		 *  - normal: the Worker's tty layer owns VINTR.  It consumes 0x03 in
+		 *    the guest's read(2) or at the next syscall boundary (linux-host
+		 *    polls takePendingInterruptSync at every syscall) and turns it
+		 *    into a real SIGINT for the foreground process.
+		 *  - wedged (the watchdog notice is up, i.e. typed bytes have been
+		 *    unread for STALL_MS): the guest is not reaching any poll point, so
+		 *    the byte would sit in the ring forever and then interrupt
+		 *    whatever runs next.  ^C is the user's explicit decision here, so
+		 *    it becomes the kill request: the instrumented module's
+		 *    env.__budget consumes it and that one process dies with 137.
+		 *
+		 * A kill request is only ever sent when the Worker said the image is
+		 * instrumented; otherwise nothing would consume it, and pushing a byte
+		 * that can never be read is not an option either -- the notice already
+		 * offers 重启客机.
+		 */
+		if (status.wedge) {
+			if (requestKill('Ctrl+C during the wedge notice')) return;
+			localWrite('[tty] 客机没有插桩（path=' + (status.budgetPath || 'unknown') +
+				'），^C 送不进去；请用“重启客机”。\r\n');
+			return;
+		}
 		sendToGuest('\x03');
+	}
+
+	/*
+	 * Explicit kill of the process that is spinning (H1).  Sets the SAB word
+	 * the instrumented guest consumes in env.__budget; linux-host turns the
+	 * throw into SIGKILL for that one process, so wait4 sees WIFSIGNALED and
+	 * the shell prints status 137 and keeps running.  Returns false when this
+	 * session has no instrumentation (or no live tty), because then nothing
+	 * would ever read the word -- the caller must fall back to 重启客机.
+	 */
+	function requestKill(reason) {
+		if (!ctrl || !worker) return false;
+		if (status.budgetPath === 'fallback' || status.budgetPath === null) {
+			note('kill request refused: budget path=' + status.budgetPath);
+			return false;
+		}
+		status.killRequests += 1;
+		Atomics.store(ctrl, I.KILL_REQ, 1);
+		Atomics.notify(ctrl, I.KILL_REQ);
+		note('kill request #' + status.killRequests + ' (' + String(reason || 'user') +
+			'): KILL_REQ set, the guest kills that process on its next budget poll');
+		localWrite('\r\n[kill] 已请求杀掉正在跑的那个客机进程（SIGKILL）；' +
+			'shell 会收到状态 137 并继续。\r\n');
+		/* The guest only reads the word at a poll, so nothing may look changed
+		 * for a few ms; give it a moment before the watchdog speaks again. */
+		lastBeatAt = Date.now();
+		return true;
+	}
+
+	/* Kill deadline: a request that no poll ever consumes means the Worker is
+	 * gone (not spinning) -- say so instead of leaving a "killing..." line that
+	 * never resolves. */
+	function checkKillOutcome() {
+		if (!status.killRequests || !ctrl) return;
+		if (Atomics.load(ctrl, I.KILL_REQ) !== 1) return;
+		if (Date.now() - lastBeatAt < STALL_MS) return;
+		if (killNoticeShown) return;
+		killNoticeShown = true;
+		localWrite('\r\n[kill] 客机没有响应杀掉请求（线程可能已经不在了）；' +
+			'请用“重启客机”。\r\n');
+		note('kill request not consumed in ' + STALL_MS + ' ms');
+	}
+
+	let killNoticeShown = false;
+
+	/* ^\ and ^Z cannot be delivered on this page (no VQUIT/VSUSP handling in
+	 * the tty line discipline, no job control to resume).  Explain it once per
+	 * key instead of silently swallowing the keystroke. */
+	const unsupportedControls = new Set();
+	function noteUnsupportedControl(ch) {
+		if (unsupportedControls.has(ch)) return;
+		unsupportedControls.add(ch);
+		const name = ch === '\x1c' ? '^\\' : '^Z';
+		const why = ch === '\x1c'
+			? '这台页面只有一个 Worker，tty 行规程不处理 SIGQUIT，字节送进去只会被当成数据。'
+			: '这台页面没有作业控制：挂起的客机没有可恢复的 shell，只会永久卡住。';
+		note(name + ' is not delivered: ' + why);
+		localWrite('[tty] ' + name + ' 送不进客机：' + why +
+			'中断进程请用 ^C（不做系统调用的循环只能重启客机）。\r\n');
 	}
 
 	function eofByte() {
@@ -1123,13 +1441,22 @@ import {
 	}
 
 	// ---- output ring ---------------------------------------------------------
+	/* One drain pass.  Returns true when bytes were consumed.
+	 *
+	 * OUT_NOTIFY is cleared *before* OUT_HEAD/OUT_TAIL are read: the Worker
+	 * only posts its `tty-out` message on a 0 -> 1 transition, so a write that
+	 * lands between "clear" and "read" is either seen here or re-posts, and a
+	 * write during the drain re-posts too.  No lost wakeup, no polling. */
 	function drain() {
-		if (!ctrl || !outRing) return;
+		if (!ctrl || !outRing) return false;
+		Atomics.store(ctrl, I.OUT_NOTIFY, 0);
 		flushPendingInput();
 
 		const head = Atomics.load(ctrl, I.OUT_HEAD);
 		const tail = Atomics.load(ctrl, I.OUT_TAIL);
+		let drained = false;
 		if (head !== tail) {
+			drained = true;
 			const len = Math.min(head - tail, TTY_LAYOUT.outputCap);
 			const bytes = new Uint8Array(len);
 			const start = tail & TTY_LAYOUT.outputMask;
@@ -1169,6 +1496,139 @@ import {
 		if (status.stats) {
 			kvBytes.textContent = String(status.stats.guestOutBytes);
 		}
+		return drained;
+	}
+
+	/* the pump ------------------------------------------------------------- */
+	/* Called from the Worker's `tty-out` message (output is ready), from a
+	 * visibility/resume transition, and from the PUMP_MS backstop.  A message
+	 * task is not a timer, so terminal output keeps arriving in a hidden tab
+	 * even when the backstop is throttled to 1/min. */
+	function pumpNow(reason) {
+		if (!ctrl) return;
+		const drained = drain() === true;
+		checkLiveness(drained, reason);
+		checkKillOutcome();
+	}
+
+	/* ---- liveness watchdog (idle-freeze fix) -----------------------------
+	 * Ported from web/x64-alpine/web/page.js.  The page is allowed to be slow;
+	 * it is not allowed to lie.  Wasm cannot be preempted, so a guest loop
+	 * with no import call wedges the Worker with no event at all: no
+	 * `worker.onerror`, no timer, nothing.  The honest signal is the SAB:
+	 * typed bytes that are still unconsumed (IN_HEAD != IN_TAIL) while
+	 * WORKER_BEAT has not moved for STALL_MS mean no thread is reading this
+	 * terminal.  Either the guest is spinning in a command that never reaches
+	 * the tty, or nothing is running any more; both are worth saying out loud,
+	 * and the second is only recoverable by restarting the guest.  This is a
+	 * tty-read policy, not a CPU budget: a legitimate long silent computation
+	 * trips the same notice on purpose.
+	 */
+
+	/* Is an unconsumed VINTR (0x03) still sitting in the IN ring?  Read-only:
+	 * the line discipline lives in the Worker and the page only needs to know
+	 * whether the byte is still queued.  Two Atomics.loads in the common
+	 * (empty-ring) case, a short scan otherwise. */
+	function queuedInterrupt() {
+		if (!ctrl || !inRing) return false;
+		const head = Atomics.load(ctrl, I.IN_HEAD);
+		const tail = Atomics.load(ctrl, I.IN_TAIL);
+		let avail = Math.max(0, head - tail);
+		if (avail <= 0) return false;
+		avail = Math.min(avail, TTY_LAYOUT.inputCap);
+		let at = tail & TTY_LAYOUT.inputMask;
+		for (let i = 0; i < avail; i += 1) {
+			if (inRing[at] === 0x03) return true;
+			at = (at + 1) & TTY_LAYOUT.inputMask;
+		}
+		return false;
+	}
+
+	function checkLiveness(drained) {
+		if (!ctrl || !worker) return;
+		const now = Date.now();
+		const beat = Atomics.load(ctrl, I.WORKER_BEAT);
+		if (beat !== lastBeat) {
+			lastBeat = beat;
+			lastBeatAt = now;
+		}
+		if (drained) lastOutAt = now;
+		const queued = Math.max(0, Atomics.load(ctrl, I.IN_HEAD) - Atomics.load(ctrl, I.IN_TAIL));
+		const pendingOut = Math.max(0, Atomics.load(ctrl, I.OUT_HEAD) - Atomics.load(ctrl, I.OUT_TAIL));
+		const quietMs = now - lastBeatAt;
+		const guestRunning = Atomics.load(ctrl, I.GUEST_STATE) === 1;
+		/* The guest is only "readable" from GUEST_STATE=1 on: before that the
+		 * Worker is still installing the image (a user typing during boot must
+		 * not be told the guest is wedged), and afterwards there is no guest
+		 * left to read anything. */
+		/*
+		 * H1 evidence: the instrumented guest publishes its back-edge total
+		 * from inside env.__budget's poll.  While the Worker is wedged that
+		 * word is the ONLY thing that can still change, so it answers the
+		 * question the tty cannot: is this a live thread spinning, or a dead
+		 * one?  Read-only and cheap (two Atomics.loads).
+		 */
+		const budgetSpent = Atomics.load(ctrl, I.BUDGET_EDGES) >>> 0;
+		const budgetMoving = budgetSpent !== lastBudgetEdges;
+		if (budgetMoving) {
+			lastBudgetEdges = budgetSpent;
+			lastBudgetAt = now;
+		}
+		/* A wedge is "the tty has not been serviced for STALL_MS".  Typed bytes
+		 * prove it (nothing consumed them); a moving budget counter proves the
+		 * other half -- the guest really is running loop iterations and is
+		 * simply not coming back to the tty, so the notice is not a guess. */
+		const stuck = !finished && guestRunning && quietMs >= STALL_MS &&
+			(queued > 0 || budgetMoving);
+		if (stuck) {
+			const seconds = Math.round(quietMs / 1000);
+			const interrupt = queuedInterrupt();
+			status.wedge = {
+				seconds,
+				queued,
+				pendingOut,
+				outQuietSeconds: Math.round((now - lastOutAt) / 1000),
+				beat: beat | 0,
+				interrupt,
+				/* Which recovery this session really has: 'instrumented' means
+				 * the guest will consume KILL_REQ; anything else means the
+				 * restart button is the only way out. */
+				budgetPath: status.budgetPath,
+				instrumented: status.budgetPath === 'instrumented',
+				budgetEdges: budgetSpent,
+				budgetMoving,
+			};
+			if (!stallNoticeShown) {
+				stallNoticeShown = true;
+				note('stall: ' + queued + ' typed byte(s) unread for ' + seconds +
+					' s; worker beat stopped at ' + (beat | 0) +
+					'; budget=' + (status.budgetPath || '?') +
+					' edges=' + budgetSpent + (budgetMoving ? ' (moving)' : ' (frozen)') +
+					(interrupt ? ' (^C still queued)' : ''));
+				/* One host line explains the notice once, and names what this
+				 * session can actually do about it.  It is page UI, not
+				 * fabricated guest output (termText() does not see it). */
+				const cause = status.budgetPath === 'instrumented'
+					? (budgetMoving
+						? '它确实在跑（已执行 ' + budgetSpent + ' 条循环回边，插桩的预算检查还活着）。'
+						: '插桩的预算检查也停了：线程可能已经不在了。')
+					: '这个镜像没有插桩（path=' + (status.budgetPath || 'unknown') + '）。';
+				const action = status.budgetPath === 'instrumented'
+					? '^C 或“杀掉卡住的进程”只会杀掉正在跑的那一个进程（SIGKILL，shell 看到 137 并继续）；' +
+						'“重启客机”会终止整个 Worker（memfs 里装的东西全丢）。'
+					: '没有插桩就没有进程能读到杀掉请求，只能“重启客机”（会终止整个 Worker）。';
+				localWrite('\r\n[watchdog] 客机 ' + seconds + ' 秒没有读取终端输入（tty 心跳停止）。' +
+					'这不是 CPU 超限：一条不读终端的长计算也会触发同样的提示，算完会自己恢复。' +
+					cause + action + '\r\n');
+			}
+			renderLiveness();
+		} else if (status.wedge && (quietMs < STALL_MS || !guestRunning)) {
+			if (stallNoticeShown) note('stall cleared');
+			status.wedge = null;
+			stallNoticeShown = false;
+			killNoticeShown = false;
+			renderLiveness();
+		}
 	}
 
 	function screenText() {
@@ -1187,6 +1647,457 @@ import {
 		}
 	}
 
+	// ---- OPFS installer store (this page is the writer during a session) ----
+	//
+	// docs/wasm-app-interrupt-options.md §9/§9.1: an installed app has to
+	// outlive the memfs.  The Worker verifies, repairs and overlays the store at
+	// boot (it can still await there), but once runWasm() starts it is one
+	// synchronous wasm call and cannot await anything -- so it posts `store-*`
+	// messages and THIS thread, which is free, does the OPFS work:
+	//
+	//   /c6os/installed/index.json            path -> entry (shas, sizes, rev,
+	//                                         status, apk metadata, install time)
+	//   /c6os/installed/<rawSha>/raw.wasm     the module exactly as installed
+	//   /c6os/installed/<rawSha>/instr.wasm   the rewriter's output for it
+	//
+	// index.json is written here and read by the Worker at boot; the two never
+	// overlap because every boot repair finishes before the shell starts.
+	const STORE_FORMAT = 'c6os-installed/1';
+	/* Diagnostic seam (also what keeps the quota path testable on a machine with
+	 * gigabytes free): ?storeMaxBytes=4096 makes the Worker treat the store as
+	 * over its share and run the documented degradation. */
+	const storeMaxBytes = (() => {
+		const raw = query.get('storeMaxBytes');
+		if (raw === null) return 0;
+		const value = Number(raw);
+		return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+	})();
+	/* Instrumenter-revision override, same purpose: a rev bump must invalidate
+	 * every cached entry exactly once (docs/wasm-app-interrupt-options.md §9). */
+	const storeRev = (() => {
+		const raw = query.get('storeRev');
+		if (raw === null) return 0;
+		const value = Number(raw);
+		return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+	})();
+	status.store = {
+		available: null,
+		boot: null,
+		entries: 0,
+		overlaid: 0,
+		rejected: [],
+		stale: [],
+		invalidated: [],
+		orphaned: [],
+		unsupported: [],
+		pending: [],
+		bytes: null,
+		quota: null,
+		quotaPolicy: null,
+		degraded: null,
+		hits: 0,
+		misses: 0,
+		rewrites: 0,
+		scans: 0,
+		unpacked: 0,
+		refusals: 0,
+		sticky: 0,
+		puts: 0,
+		writes: 0,
+		lastOp: null,
+		lastError: null,
+		queued: 0,
+		maxStoreBytes: storeMaxBytes,
+		/* path -> source ('apk' | 'drop' | 'image'), the HUD's app count. */
+		known: new Map(),
+		persisted: 0,
+		persistedBytes: 0,
+	};
+
+	let storeDirPromise = null;
+	let storeIndex = null; // read lazily on the first session write
+	const storeQueue = [];
+	let storeBusy = false;
+
+	function storeDirHandle() {
+		if (!storeDirPromise) {
+			storeDirPromise = (async () => {
+				if (!navigator.storage || !navigator.storage.getDirectory) {
+					throw new Error('OPFS unavailable: navigator.storage.getDirectory');
+				}
+				const root = await navigator.storage.getDirectory();
+				const c6os = await root.getDirectoryHandle('c6os', { create: true });
+				return c6os.getDirectoryHandle('installed', { create: true });
+			})();
+		}
+		return storeDirPromise;
+	}
+
+	async function storeReadFile(dir, name) {
+		try {
+			const handle = await dir.getFileHandle(name);
+			const file = await handle.getFile();
+			return new Uint8Array(await file.arrayBuffer());
+		} catch {
+			return null;
+		}
+	}
+
+	async function storeWriteFile(dir, name, bytes) {
+		const handle = await dir.getFileHandle(name, { create: true });
+		const writable = await handle.createWritable();
+		try {
+			await writable.write(bytes);
+		} finally {
+			await writable.close();
+		}
+	}
+
+	async function storeRemoveFile(dir, name) {
+		try {
+			await dir.removeEntry(name);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	function normalizeStoreIndex(parsed) {
+		const empty = {
+			format: STORE_FORMAT, rev: 0, policy: '', updatedAt: 0, entries: {},
+		};
+		if (!parsed || typeof parsed !== 'object' || typeof parsed.entries !== 'object' ||
+			parsed.entries === null) {
+			return empty;
+		}
+		return {
+			format: String(parsed.format || STORE_FORMAT),
+			rev: Number(parsed.rev) || 0,
+			policy: String(parsed.policy || ''),
+			updatedAt: Number(parsed.updatedAt) || 0,
+			entries: parsed.entries,
+		};
+	}
+
+	async function storeLoadIndex(dir) {
+		const bytes = await storeReadFile(dir, 'index.json');
+		if (!bytes) return normalizeStoreIndex(null);
+		try {
+			return normalizeStoreIndex(JSON.parse(new TextDecoder().decode(bytes)));
+		} catch {
+			return normalizeStoreIndex(null);
+		}
+	}
+
+	async function storeSaveIndex(dir, index) {
+		index.format = STORE_FORMAT;
+		index.updatedAt = Date.now();
+		await storeWriteFile(dir, 'index.json',
+			new TextEncoder().encode(JSON.stringify(index)));
+	}
+
+	async function sha256Hex(bytes) {
+		const subtle = globalThis.crypto && globalThis.crypto.subtle;
+		if (!subtle) return null;
+		const digest = await subtle.digest('SHA-256', bytes);
+		let hex = '';
+		for (const byte of new Uint8Array(digest)) {
+			hex += byte.toString(16).padStart(2, '0');
+		}
+		return hex;
+	}
+
+	function storeSummary(index, extra) {
+		const entries = index ? Object.values(index.entries) : [];
+		let persistedBytes = 0;
+		for (const entry of entries) {
+			persistedBytes += (Number(entry.rawBytes) || 0) + (Number(entry.instrBytes) || 0);
+		}
+		status.store.persisted = entries.length;
+		status.store.persistedBytes = persistedBytes;
+		if (extra) Object.assign(status.store, extra);
+	}
+
+	function enqueueStore(op) {
+		storeQueue.push(op);
+		status.store.queued = storeQueue.length;
+		pumpStore();
+	}
+
+	async function pumpStore() {
+		if (storeBusy) return;
+		storeBusy = true;
+		try {
+			while (storeQueue.length) {
+				const op = storeQueue.shift();
+				status.store.queued = storeQueue.length;
+				try {
+					await applyStoreOp(op);
+					status.store.lastOp = op.kind + ' ' + (op.entry ? op.entry.path : '');
+					status.store.lastError = null;
+				} catch (error) {
+					status.store.lastError = String((error && error.message) || error);
+					note('store ' + op.kind + ' failed: ' + status.store.lastError);
+				}
+			}
+		} finally {
+			storeBusy = false;
+			status.store.queued = 0;
+			render();
+		}
+	}
+
+	async function applyStoreOp(op) {
+		const dir = await storeDirHandle();
+		if (storeIndex === null) storeIndex = await storeLoadIndex(dir);
+		status.store.writes += 1;
+		if (op.kind === 'put') {
+			const raw = op.raw ? new Uint8Array(op.raw) : null;
+			const instr = op.instr ? new Uint8Array(op.instr) : null;
+			if (!raw) throw new Error('store-put without raw bytes');
+			const entry = Object.assign({}, op.entry);
+			const rawSha = await sha256Hex(raw);
+			if (!rawSha) throw new Error('cannot hash the raw module (no crypto.subtle)');
+			const instrSha = instr ? await sha256Hex(instr) : null;
+			entry.rawSha = rawSha;
+			entry.rawBytes = raw.byteLength;
+			entry.instrSha = instrSha || '';
+			entry.instrBytes = instr ? instr.byteLength : 0;
+			entry.key = rawSha + '.' + (entry.rev | 0) + '.' + entry.policy;
+			entry.status = instr ? 'instrumented' : (entry.status || 'unsupported');
+			const sub = await dir.getDirectoryHandle(rawSha, { create: true });
+			await storeWriteFile(sub, 'raw.wasm', raw);
+			if (instr) await storeWriteFile(sub, 'instr.wasm', instr);
+			else await storeRemoveFile(sub, 'instr.wasm');
+			if (!storeIndex.entries[entry.path] ||
+				storeIndex.entries[entry.path].installedAt !== entry.installedAt) {
+				entry.installedAt = entry.installedAt || Date.now();
+			}
+			storeIndex.entries[entry.path] = entry;
+			const previousRev = storeIndex.rev;
+			storeIndex.rev = entry.rev | 0;
+			storeIndex.policy = entry.policy || storeIndex.policy;
+			await storeSaveIndex(dir, storeIndex);
+			status.store.known.set(entry.path, entry.source || 'apk');
+			storeSummary(storeIndex, {
+				rev: storeIndex.rev,
+				policy: storeIndex.policy,
+				puts: (status.store.puts | 0) + 1,
+				revBumped: previousRev !== storeIndex.rev,
+			});
+			note('store put ' + entry.path + ' (' + entry.status + ', raw ' +
+				entry.rawBytes + ' B, instr ' + entry.instrBytes + ' B, rev ' +
+				entry.rev + ')');
+			return;
+		}
+		if (op.kind === 'drop-instr') {
+			const entry = op.entry || {};
+			if (!entry.rawSha) return;
+			const sub = await dir.getDirectoryHandle(entry.rawSha, { create: false });
+			await storeRemoveFile(sub, 'instr.wasm');
+			if (storeIndex.entries[entry.path]) {
+				storeIndex.entries[entry.path].status = 'pending';
+				storeIndex.entries[entry.path].instrBytes = 0;
+				storeIndex.entries[entry.path].instrSha = '';
+				await storeSaveIndex(dir, storeIndex);
+			}
+			storeSummary(storeIndex);
+			return;
+		}
+		if (op.kind === 'delete') {
+			const entry = op.entry || {};
+			if (entry.rawSha) {
+				try {
+					await dir.removeEntry(entry.rawSha, { recursive: true });
+				} catch { /* already gone */ }
+			}
+			if (entry.path && storeIndex.entries[entry.path]) {
+				delete storeIndex.entries[entry.path];
+				status.store.known.delete(entry.path);
+				await storeSaveIndex(dir, storeIndex);
+			}
+			storeSummary(storeIndex);
+			return;
+		}
+		if (op.kind === 'meta') {
+			if (!op.entry || !storeIndex.entries[op.entry.path]) return;
+			storeIndex.entries[op.entry.path].apk = op.entry.apk || null;
+			storeIndex.entries[op.entry.path].uses = op.entry.uses | 0;
+			await storeSaveIndex(dir, storeIndex);
+			storeSummary(storeIndex);
+		}
+	}
+
+	/*
+	 * The store as the page's acceptance API and the HUD see it.  Read fresh
+	 * from OPFS (not from the write cache), so an external inspection cannot
+	 * disagree with what is really on disk.
+	 */
+	async function storeSnapshot() {
+		const out = {
+			available: false,
+			indexPath: 'c6os/installed/index.json',
+			entries: [],
+			bytes: 0,
+			estimate: null,
+			error: null,
+		};
+		try {
+			const dir = await storeDirHandle();
+			out.available = true;
+			const index = await storeLoadIndex(dir);
+			out.index = index;
+			out.rev = index.rev;
+			out.policy = index.policy;
+			out.updatedAt = index.updatedAt;
+			let total = 0;
+			for (const [path, entry] of Object.entries(index.entries)) {
+				const sub = await dir.getDirectoryHandle(entry.rawSha, { create: false });
+				const raw = await storeReadFile(sub, 'raw.wasm');
+				const instr = await storeReadFile(sub, 'instr.wasm');
+				total += (raw ? raw.byteLength : 0) + (instr ? instr.byteLength : 0);
+				out.entries.push({
+					path,
+					status: entry.status,
+					rev: entry.rev,
+					policy: entry.policy,
+					key: entry.key,
+					rawSha: entry.rawSha,
+					rawBytes: raw ? raw.byteLength : 0,
+					rawShaActual: raw ? await sha256Hex(raw) : null,
+					instrSha: entry.instrSha,
+					instrBytes: instr ? instr.byteLength : 0,
+					instrShaActual: instr ? await sha256Hex(instr) : null,
+					loops: entry.loops | 0,
+					ms: entry.ms,
+					apk: entry.apk || null,
+					source: entry.source,
+					reason: entry.reason || null,
+					installedAt: entry.installedAt,
+					uses: entry.uses | 0,
+				});
+			}
+			out.bytes = total;
+			if (navigator.storage && navigator.storage.estimate) {
+				const est = await navigator.storage.estimate();
+				out.estimate = {
+					usage: Number(est.usage) || 0,
+					quota: Number(est.quota) || 0,
+					ratio: est.quota ? (Number(est.usage) || 0) / Number(est.quota) : null,
+				};
+			}
+		} catch (error) {
+			out.error = String((error && error.message) || error);
+		}
+		return out;
+	}
+
+	function renderStore() {
+		const el = document.getElementById('kv-store');
+		if (!el) return;
+		const s = status.store;
+		if (s.available === false) {
+			el.textContent = 'store off';
+			el.title = 'OPFS is unavailable in this browser: nothing installed survives a reload. ' +
+				(s.boot && s.boot.reason ? s.boot.reason : '');
+			return;
+		}
+		const size = s.persistedBytes || (s.bytes && (s.bytes.raw + s.bytes.instr)) || 0;
+		/* "installed" means apk/drop (an app the user chose to install); the
+		 * image's own modules are cached too, but they are not apps and the HUD
+		 * must not inflate the count. */
+		let appCount = 0;
+		let imageCount = 0;
+		for (const source of s.known.values()) {
+			if (source && source !== 'image') appCount += 1;
+			else imageCount += 1;
+		}
+		let text = appCount + ' apps';
+		if (imageCount) text += ' + ' + imageCount + ' image';
+		text += ' · ' + bytesLabel(size);
+		if (s.degraded && s.degraded.dropped) {
+			text += ' · 已按配额丢弃 ' + s.degraded.dropped + ' 份插桩缓存（raw 保留）';
+		}
+		if (s.rejected && s.rejected.length) text += ' · ' + s.rejected.length + ' 个被拒绝';
+		if (s.orphaned && s.orphaned.length) text += ' · ' + s.orphaned.length + ' 个孤立';
+		el.textContent = text;
+		const ratio = s.estimateRatio !== null && s.estimateRatio !== undefined
+			? s.estimateRatio : (s.quota && s.quota.ratio);
+		el.title = '已安装的应用保存在浏览器 profile 的 OPFS 里（c6os/installed）：' +
+			'刷新页面、重启 Worker、甚至重开浏览器都还在；清除站点数据（"clear site data"）' +
+			'会把它们全部删掉。' +
+			(ratio !== null && ratio !== undefined && s.quota
+				? ' 目前占用 ' + bytesLabel(size) + '，站点已用 ' +
+					(s.quota.usage || 0) + ' B / 配额 ' + (s.quota.quota || 0) + ' B (' +
+					(ratio * 100).toFixed(4) + '%)。'
+				: '');
+	}
+
+	function bytesLabel(bytes) {
+		const value = Number(bytes) || 0;
+		if (value >= 1024 * 1024) return (value / (1024 * 1024)).toFixed(1) + ' MiB';
+		if (value >= 1024) return (value / 1024).toFixed(1) + ' KiB';
+		return value + ' B';
+	}
+
+	/* Counters arrive with every store write as well as with the stage report:
+	 * the Worker cannot be asked (the guest owns that thread), so anything the
+	 * HUD or the acceptance gate reads has to be pushed. */
+	function mergeStoreCounters(counters) {
+		if (!counters) return;
+		for (const name of ['hits', 'misses', 'rewrites', 'scans', 'passthrough',
+			'unpacked', 'refusals', 'sticky', 'puts']) {
+			if (typeof counters[name] === 'number') status.store[name] = counters[name];
+		}
+		renderStore();
+	}
+
+	function applyStoreReport(report) {
+		if (!report) return;
+		status.store.available = report.available === true;
+		status.store.boot = report;
+		for (const item of report.installed || []) {
+			status.store.known.set(item.path, item.source || 'image');
+		}
+		status.store.entries = report.entries | 0;
+		status.store.overlaid = report.overlaid | 0;
+		status.store.rejected = report.rejected || [];
+		status.store.stale = report.stale || [];
+		status.store.invalidated = report.invalidated || [];
+		status.store.orphaned = report.orphaned || [];
+		status.store.unsupported = report.unsupported || [];
+		status.store.pending = report.pending || [];
+		status.store.bytes = report.bytes || null;
+		status.store.quota = report.quota || null;
+		status.store.quotaPolicy = report.quotaPolicy || null;
+		status.store.degraded = report.degraded || null;
+		status.store.rev = report.rev;
+		status.store.policy = report.policy;
+		status.store.maxBytes = report.maxBytes || storeMaxBytes;
+		/* Live counters from the Worker (it is the one that would rewrite). */
+		status.store.rewrites = report.rewrites | 0;
+		status.store.scans = report.scans | 0;
+		status.store.hits = report.hits | 0;
+		status.store.misses = report.misses | 0;
+		status.store.unpacked = report.unpacked | 0;
+		status.store.refusals = report.refusals | 0;
+		status.store.sticky = report.sticky | 0;
+		status.store.puts = report.puts | 0;
+		status.store.bootMs = report.bootMs | 0;
+		status.store.estimateRatio = report.quota && report.quota.ratio !== undefined
+			? report.quota.ratio : null;
+		note('store: ' + (report.available ? 'available' : 'off') +
+			' rev=' + report.rev + ' entries=' + (report.entries | 0) +
+			' overlaid=' + (report.overlaid | 0) +
+			' rewrites=' + (report.rewrites | 0) +
+			' scans=' + (report.scans | 0) +
+			' hits=' + (report.hits | 0) +
+			' puts=' + (report.puts | 0) +
+			(report.rejected.length ? ' rejected=' + report.rejected.length : '') +
+			(report.degraded ? ' degraded=' + report.degraded.dropped : '') +
+			' in ' + (report.bootMs | 0) + ' ms');
+	}
+
 	// ---- worker --------------------------------------------------------------
 	function handleMessage(message) {
 		if (!message || typeof message !== 'object') return;
@@ -1198,6 +2109,58 @@ import {
 					note('worker scope=' + message.env.scope +
 						' coi=' + message.env.crossOriginIsolated +
 						' sab=' + message.env.sharedArrayBuffer);
+				}
+				if (message.stage === 'tty-attached') {
+					/* Loud layout handshake.  CTRL_BYTES grew from 64 to 72 when
+					 * OUT_NOTIFY/WORKER_BEAT were appended; a page and a Worker
+					 * from different builds must never quietly share a SAB (the
+					 * Worker checks the byte length too). */
+					const gotBytes = Number(message.sabBytes) || 0;
+					const gotInts = Number(message.ctrlInts) || 0;
+					if (gotBytes !== TTY_LAYOUT.sabBytes ||
+						gotInts !== TTY_LAYOUT.ctrlInts) {
+						fail('TTY layout mismatch: this page expects ' +
+							TTY_LAYOUT.ctrlInts + ' control ints / ' +
+							TTY_LAYOUT.sabBytes + ' B, but the Worker reported ' +
+							gotInts + ' ints / ' + gotBytes + ' B. Reload the page: ' +
+							'a cached alpine-worker.bundle.js?v=' + ASSET_VERSION +
+							' does not match this alpine-page.js.');
+						return;
+					}
+					status.layout = {
+						ctrlInts: gotInts,
+						ctrlBytes: Number(message.ctrlBytes) || gotInts * 4,
+						sabBytes: gotBytes,
+						ok: true,
+					};
+				}
+				if (message.stage === 'budget') {
+					status.budgetPath = message.budget.path;
+					status.budgetLoops = message.budget.loops | 0;
+					status.budgetModules = message.budget.modules || [];
+					status.budgetFailures = message.budget.failures || [];
+					status.budgetInstallMs = message.budget.elapsedMs | 0;
+					status.budgetShell = message.budget.shell;
+					status.budgetCached = message.budget.cached | 0;
+					if (message.budget.store) applyStoreReport(message.budget.store);
+					renderStore();
+					note('budget: path=' + message.budget.path +
+						' shell=' + (message.budget.shell || '?') +
+						' loops=' + (message.budget.loops | 0) +
+						' modules=' + status.budgetModules.length +
+						' cached=' + status.budgetCached +
+						' failures=' + status.budgetFailures.length +
+						' in ' + status.budgetInstallMs + ' ms');
+				}
+				if (message.stage === 'store' && message.store) {
+					applyStoreReport(message.store);
+					renderStore();
+				}
+				if (message.stage === 'budget-fallback') {
+					status.budgetWarning = message.warning || 'no loop instrumentation';
+					status.budgetPath = 'fallback';
+					status.budgetFailures = (message.budget && message.budget.failures) || [];
+					note('budget fallback: ' + status.budgetWarning);
 				}
 				if (message.options) status.options = message.options;
 				if (message.image) status.imageMeta = message.image;
@@ -1235,6 +2198,12 @@ import {
 				}));
 				return;
 			}
+			case 'tty-out': {
+				// The Worker wrote guest bytes into the OUT ring (event-driven
+				// pump; see OUT_NOTIFY in tty-layout.mjs).
+				pumpNow('tty-out');
+				return;
+			}
 			case 'stats': {
 				status.stats = message;
 				status.guestOutBytes = message.guestOutBytes;
@@ -1252,20 +2221,60 @@ import {
 				fail(message.error + (message.stack ? '\n' + message.stack : ''));
 				return;
 			}
+			/* The Worker cannot await once the guest runs, so OPFS writes are
+			 * posted here and performed on this (free) thread.  See the store
+			 * section above and docs/wasm-app-interrupt-options.md §9. */
+			case 'store-put': {
+				if (message.counters) mergeStoreCounters(message.counters);
+				enqueueStore({
+					kind: 'put', entry: message.entry,
+					raw: message.raw, instr: message.instr,
+				});
+				return;
+			}
+			case 'store-drop-instr': {
+				enqueueStore({ kind: 'drop-instr', entry: message.entry });
+				return;
+			}
+			case 'store-delete': {
+				enqueueStore({ kind: 'delete', entry: message.entry });
+				return;
+			}
+			case 'store-meta': {
+				if (message.counters) mergeStoreCounters(message.counters);
+				enqueueStore({ kind: 'meta', entry: message.entry });
+				return;
+			}
+			/* Live counter update from the Worker (a rewrite, a store hit, a
+			 * refusal).  No OPFS work: this is the HUD/gate read-out only. */
+			case 'store-stat': {
+				mergeStoreCounters(message.counters);
+				return;
+			}
 			case 'exit': {
 				status.exit = message;
 				status.rc = message.rc;
 				status.elapsedMs = message.elapsedMs;
 				if (message.stats) status.stats = message.stats;
 				if (message.net) status.net = message.net;
+				if (message.budget) status.budgetExit = message.budget;
+				/* Final installer accounting: after the guest is gone this is the
+				 * last word on how many rewrites the whole session paid. */
+				if (message.store) {
+					applyStoreReport(message.store);
+					renderStore();
+				}
 				note('guest exited rc=' + message.rc +
 					(message.error ? ' error=' + message.error : ''));
+				finished = true;
 				if (message.error) {
 					showExitError(message.error);
+					markGuestFault(message.error);
 					setState('FAILED');
 				} else {
 					setState('DONE');
 				}
+				renderLiveness();
 				return;
 			}
 			default:
@@ -1281,6 +2290,18 @@ import {
 		outRing = views.output;
 		Atomics.store(ctrl, I.COLS, status.cols);
 		Atomics.store(ctrl, I.ROWS, status.rows);
+		/* A fresh Worker is a fresh heartbeat: never carry the old one's stall
+		 * age into the new boot. */
+		lastBeat = -1;
+		lastBeatAt = Date.now();
+		lastBudgetEdges = 0;
+		lastBudgetAt = Date.now();
+		status.budgetSpent = 0;
+		status.killPending = false;
+		lastOutAt = Date.now();
+		stallNoticeShown = false;
+		status.wedge = null;
+		status.guestFault = null;
 
 		try {
 			worker = new Worker(status.workerUrl, {
@@ -1292,15 +2313,25 @@ import {
 			return;
 		}
 		status.worker = true;
+		const epoch = ++workerEpoch;
 
-		worker.onmessage = (event) => handleMessage(event.data);
+		worker.onmessage = (event) => {
+			// A terminated Worker's queued messages must not touch the state of
+			// the one that replaced it.
+			if (epoch !== workerEpoch) return;
+			handleMessage(event.data);
+		};
 		worker.onerror = (event) => {
+			if (epoch !== workerEpoch) return;
 			const message = 'Worker error: ' + (event.message || 'unknown') +
 				(event.filename ? ' at ' + event.filename + ':' + event.lineno : '');
 			if (typeof event.preventDefault === 'function') event.preventDefault();
 			fail(message);
 		};
-		worker.onmessageerror = () => fail('Worker message could not be deserialized');
+		worker.onmessageerror = () => {
+			if (epoch !== workerEpoch) return;
+			fail('Worker message could not be deserialized');
+		};
 
 		worker.postMessage({
 			type: 'start',
@@ -1311,12 +2342,131 @@ import {
 			// key, so a deploy never pairs a fresh page with a stale worker.
 			assetVersion: ASSET_VERSION,
 			net: status.netConfig,
+			/* Diagnostic seam for the store's quota policy: with a ceiling
+			 * this low every launch runs the documented degradation (drop
+			 * instr.wasm, keep raw.wasm) instead of pretending a full disk. */
+			storeMaxBytes,
+			storeRev,
 		});
-		note('worker started; SAB ' + TTY_LAYOUT.sabBytes + ' bytes ' +
+		note('worker started; SAB ' + TTY_LAYOUT.sabBytes + ' bytes (' +
+			TTY_LAYOUT.ctrlInts + ' control ints, incl. WORKER_BEAT/OUT_NOTIFY); ' +
 			status.cols + 'x' + status.rows + '; hostExec disabled; relay=' +
 			(status.netConfig.relayUrl || '(none)'));
 		setState('STARTING');
-		drainTimer = setInterval(drain, 8);
+		/* Backstop only; the terminal itself is driven by the Worker's
+		 * `tty-out` message (see pumpNow).  Same 200 ms budget as
+		 * web/x64-alpine: ~0.05 % of a core, and a hidden tab may throttle it
+		 * to 1/min without stalling output. */
+		drainTimer = setInterval(() => pumpNow('backstop'), PUMP_MS);
+	}
+
+	/* Tear the current Worker down and reset every page-side tty view.  This
+	 * is the only terminate path the page has: the guest cannot kill its own
+	 * Worker, and a call-free loop never returns to a point where any guest
+	 * code could run. */
+	function stopWorker() {
+		if (drainTimer) {
+			clearInterval(drainTimer);
+			drainTimer = null;
+		}
+		if (ctrl) {
+			try {
+				Atomics.store(ctrl, I.PAGE_CLOSED, 1);
+				Atomics.notify(ctrl, I.OUT_TAIL);
+				Atomics.notify(ctrl, I.IN_HEAD);
+			} catch { /* the old SAB is irrelevant now */ }
+		}
+		if (worker) {
+			try { worker.terminate(); } catch { /* already gone */ }
+			worker = null;
+		}
+		workerEpoch += 1;
+		status.worker = false;
+		ctrl = null;
+		inRing = null;
+		outRing = null;
+		workerSab = null;
+		pendingInput = [];
+		transcript = '';
+		localEcho = '';
+		lineText = '';
+		historyIndex = history.length;
+		historyDraft = '';
+		interactive = false;
+		interactiveCommand = '';
+		interactiveTail = '';
+		status.termBytes = 0;
+		status.stats = null;
+		status.exit = null;
+		status.error = null;
+		status.promptSeen = false;
+		status.wedge = null;
+		status.guestFault = null;
+		/* A fresh Worker re-instruments the image from scratch: never carry the
+		 * old session's budget report into the new one. */
+		status.budgetPath = null;
+		status.budgetLoops = 0;
+		status.budgetModules = [];
+		status.budgetFailures = [];
+		status.budgetWarning = null;
+		status.budgetInstallMs = 0;
+		status.killRequests = 0;
+		status.killPending = false;
+		/* A fresh Worker re-verifies and may repair index.json at boot, so this
+		 * page must not keep writing through a stale copy of it.  The installed
+		 * apps themselves are NOT reset: they live in OPFS, which is the whole
+		 * point of the store (docs/wasm-app-interrupt-options.md §9.1). */
+		storeIndex = null;
+		status.store.boot = null;
+		status.store.rewrites = 0;
+		status.store.scans = 0;
+		status.store.hits = 0;
+		status.store.misses = 0;
+		status.store.unpacked = 0;
+		status.store.refusals = 0;
+		status.store.sticky = 0;
+		status.store.puts = 0;
+		status.store.rejected = [];
+		status.store.stale = [];
+		status.store.invalidated = [];
+		status.store.orphaned = [];
+		status.store.unsupported = [];
+		status.store.pending = [];
+		status.store.degraded = null;
+		lastBudgetEdges = 0;
+		lastBudgetAt = Date.now();
+		killNoticeShown = false;
+		finished = false;
+		inputClosed = false;
+		lastBeat = -1;
+		lastBeatAt = Date.now();
+		lastOutAt = Date.now();
+		stallNoticeShown = false;
+		if (errBox) {
+			errBox.hidden = true;
+			errBox.textContent = '';
+		}
+		/* The new guest gets a clean screen: the old transcript would mix two
+		 * different root filesystems (the memfs reset loses apk-installed
+		 * packages), and the wedged command's output is no longer real. */
+		try {
+			if (typeof term.reset === 'function') term.reset();
+			else term.clear();
+		} catch { /* renderer-only */ }
+		render();
+	}
+
+	/* Restart = terminate + fresh Worker with the same image.  This is what the
+	 * HUD's 重启客机 button does, and the only recovery a wedged guest has. */
+	function restartGuest(reason) {
+		if (!status.sabAvailable) {
+			note('restart requested but SharedArrayBuffer is unavailable');
+			return false;
+		}
+		note('restart requested: ' + String(reason || 'HUD liveness notice'));
+		stopWorker();
+		startWorker();
+		return true;
 	}
 
 	window.addEventListener('beforeunload', () => {
@@ -1356,5 +2506,25 @@ import {
 	// served; either way Tab never writes bytes into the guest ring.
 	initCompletionPaths();
 	loadCompletionPaths();
+	/* Liveness: the HUD notice + "restart the guest" are the only actions this
+	 * page offers when the tty is not being consumed (see checkLiveness) or
+	 * the guest process tree is gone.  Never automatic. */
+	if (wedgeRestartBtn) {
+		wedgeRestartBtn.addEventListener('click', () => {
+			restartGuest('HUD 重启客机 button');
+		});
+	}
+	if (wedgeKillBtn) {
+		wedgeKillBtn.addEventListener('click', () => {
+			if (!requestKill('HUD 杀掉卡住的进程 button')) {
+				note('kill button: no instrumentation, offering 重启客机 instead');
+			}
+		});
+	}
+	/* A message task is not a timer: when the tab comes back, drain before the
+	 * next 200 ms backstop tick instead of waiting for it. */
+	document.addEventListener('visibilitychange', () => {
+		if (!document.hidden) pumpNow('visibility');
+	});
 	startWorker();
 })();

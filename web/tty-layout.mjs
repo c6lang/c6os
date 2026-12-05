@@ -19,7 +19,7 @@
  * The counters are always advanced with Atomics so both threads agree.
  */
 
-export const CTRL_INTS = 20;
+export const CTRL_INTS = 22;
 
 export const TTY_INDEX = Object.freeze({
 	// page -> worker input ring
@@ -51,6 +51,28 @@ export const TTY_INDEX = Object.freeze({
 	TTY_ECHO_BYTES: 18,
 	// Worker-side process counters (fork/exec/wait), same values as exit stats.
 	FORK_COUNT: 19,
+	/* ---- idle/liveness channel (idle-freeze fix) -------------------------
+	 * The page must not be the only thing that advances the terminal: its
+	 * timers are throttled (1/s, then 1/min) or stopped entirely while it is
+	 * hidden / occluded / frozen, and the OUT ring then stops being drained
+	 * -- the shell looks dead until the tab is looked at again.
+	 *
+	 * OUT_NOTIFY is the handshake that makes the pump event-driven instead:
+	 * the Worker writes bytes into the OUT ring and, only when this word is
+	 * 0, sets it to 1 and posts one `tty-out` message.  The page clears it to
+	 * 0 *before* it reads OUT_HEAD/OUT_TAIL (so a write that races the drain
+	 * always re-posts) and then drains.  Exactly one message is in flight per
+	 * drain, no polling, and a message task is not a timer: it runs in a
+	 * hidden tab. */
+	OUT_NOTIFY: 20,
+	/* Monotonic Worker liveness counter.  Bumped by the tty host on every
+	 * idle wake (a blocking read/poll with nothing to do) and on every write.
+	 * If the page has queued input and this counter has not moved for
+	 * STALL_MS, no thread is consuming it: the guest is spinning or the
+	 * Worker is gone.  That is the only honest way for the page to tell
+	 * "slow" from "dead" -- a frozen or terminated Worker delivers no
+	 * event. */
+	WORKER_BEAT: 21,
 });
 
 export const INPUT_CAP = 8192;
