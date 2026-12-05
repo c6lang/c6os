@@ -22,7 +22,9 @@
 import memfsPkg from 'memfs';
 import {
 	ttyInputAvailable,
+	ttyPublishBudgetEdges,
 	ttyRead,
+	ttyTakeKillRequest,
 	ttyTakePendingInterrupt,
 	ttyWrite,
 } from './tty-state.mjs';
@@ -156,6 +158,28 @@ export function takePendingInterruptSync() {
 	return ttyTakePendingInterrupt();
 }
 
+/*
+ * Loop-back-edge budget hooks (H1).  linux-host calls these from env.__budget,
+ * the import that tools/wasm-browser/instrument-budget.mjs splices in after
+ * every `loop` opcode:
+ *
+ *   takeBudgetKill()      - the page asked for this process to die; consumes
+ *                           the request so exactly one process is killed;
+ *   publishBudgetEdges(n) - honest back-edge total for the page's HUD, and the
+ *                           only liveness evidence that escapes a wedged
+ *                           Worker (no messages can be posted from there).
+ *
+ * Both are optional from the host's point of view (node:fs has neither), which
+ * is what keeps the Node CLI working without a page.
+ */
+export function takeBudgetKill() {
+	return ttyTakeKillRequest();
+}
+
+export function publishBudgetEdges(edges) {
+	ttyPublishBudgetEdges(edges);
+}
+
 export function closeSync(fd) {
 	fd = fd | 0;
 	if (fd >= 0 && fd <= 2) return; // stdio is owned by the page, not memfs
@@ -199,6 +223,8 @@ const fs = {
 	ftruncateSync,
 	fdAvailableBytesSync,
 	takePendingInterruptSync,
+	takeBudgetKill,
+	publishBudgetEdges,
 	realpathSync,
 };
 

@@ -9,7 +9,18 @@
  *      Alpine/BusyBox image into a fresh memfs volume;
  *   2. attaches the TTY rings (tty-state.mjs) so fd 0 blocks for page input
  *      and fd 1/2 flow-control terminal output;
- *   3. calls the UNMODIFIED tools/wasm-linux/linux-host.mjs runWasm() with
+ *   3. rewrites every wasm binary in that image (tools/wasm-browser/
+ *      instrument-budget.mjs) so each loop back edge calls env.__budget once,
+ *      and writes the instrumented bytes back into memfs: every later fork
+ *      and execve instantiates the instrumented module, so the rewrite is paid
+ *      once per Worker.  The host's loader hook (options.instrument, see
+ *      linux-host.mjs) covers the rest -- an app that `apk add` writes into
+ *      the guest VFS after boot is rewritten on its first execve(), with the
+ *      same path+size+mtime cache, so nothing runs un-instrumented by
+ *      accident.  A module the rewriter must reject (wasm exception
+ *      handling would swallow the kill, SIMD/GC are not decoded) keeps its
+ *      original bytes and the page falls back to the tty watchdog for it;
+ *   4. calls the UNMODIFIED tools/wasm-linux/linux-host.mjs runWasm() with
  *      hostExec disabled, so /bin/sh, its applets, fork and execve are real
  *      wasm execution, not scripted text.
  *
@@ -30,6 +41,7 @@ import {
 import { TTY_INDEX as I, TTY_LAYOUT, attachTtyViews } from './tty-layout.mjs';
 import { createNetBridge } from './net-bridge.mjs';
 import { runWasm } from '../../wasm-linux/linux-host.mjs';
+import { instrumentModule } from '../../wasm-browser/instrument-budget.mjs';
 
 const startedAt = Date.now();
 
@@ -269,6 +281,83 @@ async function installImage(manifest, baseUrl) {
 	};
 }
 
+/* ---- loop-back-edge instrumentation (H1) --------------------------------- */
+
+const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
+
+function looksLikeWasm(bytes) {
+	return bytes.byteLength > 8 && WASM_MAGIC.every((byte, index) => bytes[index] === byte);
+}
+
+/*
+ * Rewrite the loop back edges of every wasm binary in the just-installed image
+ * and put the instrumented bytes back into memfs.
+ *
+ * Why at load: the host execve()s from the VFS, so whatever memfs holds is what
+ * every later process instantiates.  Rewriting here means busybox is rewritten
+ * once per Worker no matter how many times the user runs it, and the cost is
+ * paid during boot instead of on the first ^C.
+ *
+ * Failure is per file and honest: a module the rewriter refuses (wasm EH would
+ * swallow the budget throw; SIMD/GC immediates are not modelled) keeps its
+ * original bytes, and `path: 'fallback'` tells the page that this session can
+ * only be recovered with the tty watchdog.  It never silently claims coverage.
+ */
+function instrumentImage(manifest) {
+	const modules = [];
+	const failures = [];
+	let loops = 0;
+	let spentMs = 0;
+	for (const entry of manifest.entries) {
+		if (entry.kind !== 'file') continue; // symlinks resolve to their target
+		let original;
+		try {
+			original = fs.readFileSync(entry.path);
+		} catch {
+			continue; // not readable: not our file to rewrite
+		}
+		if (!looksLikeWasm(original)) continue;
+		const startedAt = Date.now();
+		try {
+			const result = instrumentModule(original, { validate: true });
+			const elapsedMs = Date.now() - startedAt;
+			spentMs += elapsedMs;
+			if (result.alreadyInstrumented) {
+				modules.push({ path: entry.path, loops: 0, bytes: original.byteLength,
+					elapsedMs, already: true });
+				continue;
+			}
+			fs.writeFileSync(entry.path, result.bytes);
+			loops += result.loops;
+			modules.push({
+				path: entry.path,
+				loops: result.loops,
+				bytesIn: result.bytesIn,
+				bytes: result.bytesOut,
+				elapsedMs,
+			});
+		} catch (error) {
+			failures.push({
+				path: entry.path,
+				reason: String((error && (error.reason || error.message)) || error),
+				offset: Number.isInteger(error && error.offset) ? error.offset : null,
+			});
+		}
+	}
+	const shell = modules.find((m) => m.path === '/bin/busybox') ??
+		modules.find((m) => m.path.endsWith('busybox'));
+	const report = {
+		path: shell ? 'instrumented' : (failures.length ? 'fallback' : 'absent'),
+		modules,
+		failures,
+		loops,
+		elapsedMs: spentMs,
+		shell: shell ? shell.path : null,
+		shellLoops: shell ? shell.loops | 0 : 0,
+	};
+	return report;
+}
+
 /* ---- main ---------------------------------------------------------------- */
 
 async function main() {
@@ -380,6 +469,38 @@ async function main() {
 		);
 	}
 
+	/*
+	 * H1: instrument the image now.  Deliberately after the probe above (which
+	 * checks the bytes the manifest promised) and before the shell starts, so
+	 * a broken rewrite can never hide behind a "the image is fine" report.
+	 */
+	const budget = instrumentImage(manifest);
+	post({
+		type: 'stage',
+		stage: 'budget',
+		budget: {
+			path: budget.path,
+			shell: budget.shell,
+			loops: budget.loops,
+			shellLoops: budget.shellLoops,
+			modules: budget.modules,
+			failures: budget.failures,
+			elapsedMs: budget.elapsedMs,
+		},
+	});
+	if (budget.path !== 'instrumented') {
+		/* A warning, not an error: the shell still runs.  The page needs to
+		 * know that only the tty watchdog covers this session, so it must not
+		 * offer the "kill that process" action -- nothing would consume it. */
+		post({
+			type: 'stage',
+			stage: 'budget-fallback',
+			warning: 'no loop instrumentation: ' + JSON.stringify(budget.failures) +
+				'; a spinning guest can only be recovered by terminating the Worker',
+			budget: { path: budget.path, failures: budget.failures },
+		});
+	}
+
 	__setGuestRoot('/');
 	Atomics.store(ctrl, I.GUEST_STATE, 1);
 	post({
@@ -393,11 +514,17 @@ async function main() {
 			env: GUEST_ENV,
 			hostExec: { enabled: false },
 			net: bridge.ready,
+			budget: budget.path,
+			budgetLoops: budget.loops,
 		},
 	});
 
 	let rc = 1;
 	let error = null;
+	/* The loader fills this in for every module it instantiates (the shell and
+	 * anything a guest execve()s).  Reported in the exit message: by then the
+	 * cache has seen every binary this session actually ran. */
+	const budgetSink = {};
 	try {
 		rc = runWasm('/bin/sh', {
 			root: '/',
@@ -410,6 +537,11 @@ async function main() {
 			// Real AF_INET via the nested worker when its handshake succeeded;
 			// absent keeps the host's loopback-only datagram model.
 			net: bridge.net ?? undefined,
+			/* H1: rewrite loop back edges on the loader, not just on the image.
+			 * Without this an `apk add`ed app would run un-instrumented and
+			 * could never be killed. */
+			instrument: (bytes) => instrumentModule(bytes, { validate: true }),
+			budgetSink,
 			verbose: false,
 		});
 	} catch (err) {
@@ -431,6 +563,16 @@ async function main() {
 		type: 'exit',
 		rc,
 		error,
+		budget: {
+			path: budget.path,
+			shell: budget.shell,
+			loops: budget.loops,
+			failures: budget.failures,
+			elapsedMs: budget.elapsedMs,
+			tty: ttyStats().budgetEdges,
+			/* What the execve-time loader did after boot (apk-installed apps). */
+			exec: budgetSink.exec || null,
+		},
 		stats,
 		net: finalNet,
 		hostStdout: __hostStdout(),

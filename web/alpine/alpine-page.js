@@ -32,12 +32,21 @@
  *   decision to make.  The same notice carries a FAILED guest, because a dead
  *   process tree is exactly when the restart control has to be reachable.
  *
+ * With an instrumented image (entry-worker rewrites every loop back edge to
+ * call env.__budget) the page can also kill the ONE process that is spinning:
+ * wedge-kill / ^C-while-wedged sets KILL_REQ in the SAB, the guest's own
+ * budget check throws, that process dies with SIGKILL/137 and the shell that
+ * started it keeps running.  Without instrumentation nothing consumes that
+ * word, so the page says so and falls back to 重启客机.
+ *
  * window.__ALPINE is the headless acceptance surface:
  *   termText()  -> everything actually received from the guest
  *   screenText()-> rendered terminal text, including the page's local echo
  *   type(text)  -> feed text through the same line editor (CR enters a line)
  *   status()    -> plain-object snapshot (worker stages, image, counters, errors,
- *                  watchdog: workerBeat/beatAgeMs/unreadInput/stallMs/wedge)
+ *                  watchdog: workerBeat/beatAgeMs/unreadInput/stallMs/wedge,
+ *                  budget: budgetPath/budgetLoops/budgetSpent/killRequests)
+ *   kill()      -> the HUD's 杀掉卡住的进程 action (KILL_REQ, kills one process)
  *   restart()   -> the same terminate + restart the HUD button performs
  *   resize(), focus(), close()
  */
@@ -46,7 +55,7 @@ import {
 	TTY_INDEX as I,
 	attachTtyViews,
 	createTtySab,
-} from './tty-layout.mjs?v=14';
+} from './tty-layout.mjs?v=15';
 
 (() => {
 	'use strict';
@@ -59,7 +68,7 @@ import {
 	 * tty-layout.mjs, starts the TTY Worker and the nested net Worker with
 	 * the same version.
 	 */
-	const ASSET_VERSION = '14';
+	const ASSET_VERSION = '15';
 
 	const enc = new TextEncoder();
 	const decoder = new TextDecoder('utf-8');
@@ -154,6 +163,7 @@ import {
 	const wedgeEl = document.getElementById('wedge');
 	const wedgeTextEl = document.getElementById('wedge-text');
 	const wedgeRestartBtn = document.getElementById('wedge-restart');
+	const wedgeKillBtn = document.getElementById('wedge-kill');
 
 	/*
 	 * Network configuration comes from the URL query, from localStorage (the
@@ -243,6 +253,21 @@ import {
 		 * why the guest process tree is gone (so FAILED still offers 重启). */
 		wedge: null,
 		guestFault: null,
+		/* H1 loop-back-edge budget.  budgetPath is what the Worker actually
+		 * did: 'instrumented' (every wasm binary rewritten, a kill request is
+		 * honoured), 'fallback' (the rewriter refused a module: only the tty
+		 * watchdog covers this session) or null while booting. */
+		budgetPath: null,
+		budgetLoops: 0,
+		budgetModules: [],
+		budgetFailures: [],
+		budgetWarning: null,
+		budgetInstallMs: 0,
+		/* Live SAB word + page-side count of kill requests.  budgetSpent is
+		 * read in status() straight from the shared buffer, so it is honest
+		 * even while no Worker message can arrive. */
+		budgetSpent: 0,
+		killRequests: 0,
 		stallMs: STALL_MS,
 		netConfig,
 		netBridge: null,
@@ -289,6 +314,10 @@ import {
 	// ---- liveness watchdog state --------------------------------------------
 	let lastBeat = -1;
 	let lastBeatAt = Date.now();
+	/* Budget words are read by the page straight from the SAB; these two keep
+	 * "did it move since the last pump" cheap to answer. */
+	let lastBudgetEdges = 0;
+	let lastBudgetAt = Date.now();
 	let lastOutAt = Date.now();
 	let stallNoticeShown = false;
 
@@ -397,6 +426,8 @@ import {
 				status.pendingOutput = Math.max(0,
 					Atomics.load(ctrl, I.OUT_HEAD) - Atomics.load(ctrl, I.OUT_TAIL));
 				status.outQuietMs = Math.max(0, Date.now() - lastOutAt);
+				status.budgetSpent = Atomics.load(ctrl, I.BUDGET_EDGES) >>> 0;
+				status.killPending = Atomics.load(ctrl, I.KILL_REQ) === 1;
 			}
 			status.stallMs = STALL_MS;
 			status.pumpMs = PUMP_MS;
@@ -420,6 +451,11 @@ import {
 				error: completionError || null,
 			};
 			return JSON.parse(JSON.stringify(status));
+		},
+		/* Kill the one process that is spinning (H1).  Returns false when the
+		 * image was not instrumented: nothing would consume KILL_REQ. */
+		kill(reason) {
+			return requestKill(reason || 'acceptance API');
 		},
 		/* The same terminate + fresh Worker the HUD's 重启客机 button runs. */
 		restart(reason) {
@@ -482,7 +518,15 @@ import {
 		} else if (w && wedgeTextEl) {
 			wedgeTextEl.textContent = '客机 ' + w.seconds + ' 秒未读输入' +
 				(w.queued ? '（' + w.queued + ' B 排队）' : '') +
-				(w.interrupt ? '（含 ^C，送不进去）' : '');
+				(w.interrupt ? '（含 ^C，送不进去）' : '') +
+				(w.instrumented
+					? (w.budgetMoving ? '（已跑 ' + w.budgetEdges + ' 条回边）' : '（Worker 无响应）')
+					: '（未插桩）');
+		}
+		/* The kill action only exists where a guest will really consume it. */
+		if (wedgeKillBtn) {
+			wedgeKillBtn.hidden = !(w && w.instrumented && !fault);
+			wedgeKillBtn.disabled = !!(fault);
 		}
 	}
 
@@ -1161,10 +1205,20 @@ import {
 			'        command names and paths in the page (never in the guest);',
 			'        Ctrl+C interrupts the foreground guest; Ctrl+D sends EOF.',
 			'        Ctrl+C is read by the Worker tty layer at read(2) or at the next',
-			'        syscall boundary, so a syscall-making loop still gets SIGINT; a',
-			'        loop that makes no syscall at all cannot take any signal.',
+			'        syscall boundary; while the guest is wedged it becomes the',
+			'        explicit kill below instead of a queued byte.',
 			'        Ctrl+\\ and Ctrl+Z are not delivered: this page has no SIGQUIT',
 			'        handling and no job control to resume a stopped guest.',
+			'  Budget: this image is instrumented -- every wasm loop back edge',
+			'        calls env.__budget once -- so a wasm loop that makes no',
+			'        syscall at all can still be stopped: 杀掉卡住的进程 (or Ctrl+C',
+			'        while the watchdog notice is up) sets KILL_REQ, the guest',
+			'        throws SIGKILL, that one process dies with status 137 and the',
+			'        shell that started it keeps running (wait reports 137). The',
+			'        page never does that on its own, and a long computation is not',
+			'        touched: the check watches for explicit requests, not CPU',
+			'        time. If the Worker reports path=fallback (the rewriter',
+			'        refused a module), only 重启客机 can recover a spin.',
 			'  Watchdog: if typed bytes stay unread while the Worker heartbeat is',
 			'        frozen for 4 s, the page shows "客机 N 秒未读输入" plus a',
 			'        "重启客机" button (terminate the Worker and boot the image',
@@ -1185,17 +1239,75 @@ import {
 		historyDraft = '';
 		localWrite('^C\r\n');
 		/*
-		 * The Worker's tty layer owns VINTR: it consumes 0x03 either in the
-		 * guest's read(2) or at the next syscall boundary (linux-host polls
-		 * takePendingInterruptSync at every syscall), and turns it into a real
-		 * SIGINT for the foreground process.  So a guest that syscalls -- even
-		 * one that never reads stdin, like a write() loop -- is interrupted by
-		 * this byte.  A loop with NO syscall never reaches a poll point: the
-		 * byte stays queued, the beat stays frozen, and only 重启客机 can end
-		 * it (the watchdog notice says exactly that).
+		 * Two delivery paths, and the page picks the honest one:
+		 *
+		 *  - normal: the Worker's tty layer owns VINTR.  It consumes 0x03 in
+		 *    the guest's read(2) or at the next syscall boundary (linux-host
+		 *    polls takePendingInterruptSync at every syscall) and turns it
+		 *    into a real SIGINT for the foreground process.
+		 *  - wedged (the watchdog notice is up, i.e. typed bytes have been
+		 *    unread for STALL_MS): the guest is not reaching any poll point, so
+		 *    the byte would sit in the ring forever and then interrupt
+		 *    whatever runs next.  ^C is the user's explicit decision here, so
+		 *    it becomes the kill request: the instrumented module's
+		 *    env.__budget consumes it and that one process dies with 137.
+		 *
+		 * A kill request is only ever sent when the Worker said the image is
+		 * instrumented; otherwise nothing would consume it, and pushing a byte
+		 * that can never be read is not an option either -- the notice already
+		 * offers 重启客机.
 		 */
+		if (status.wedge) {
+			if (requestKill('Ctrl+C during the wedge notice')) return;
+			localWrite('[tty] 客机没有插桩（path=' + (status.budgetPath || 'unknown') +
+				'），^C 送不进去；请用“重启客机”。\r\n');
+			return;
+		}
 		sendToGuest('\x03');
 	}
+
+	/*
+	 * Explicit kill of the process that is spinning (H1).  Sets the SAB word
+	 * the instrumented guest consumes in env.__budget; linux-host turns the
+	 * throw into SIGKILL for that one process, so wait4 sees WIFSIGNALED and
+	 * the shell prints status 137 and keeps running.  Returns false when this
+	 * session has no instrumentation (or no live tty), because then nothing
+	 * would ever read the word -- the caller must fall back to 重启客机.
+	 */
+	function requestKill(reason) {
+		if (!ctrl || !worker) return false;
+		if (status.budgetPath === 'fallback' || status.budgetPath === null) {
+			note('kill request refused: budget path=' + status.budgetPath);
+			return false;
+		}
+		status.killRequests += 1;
+		Atomics.store(ctrl, I.KILL_REQ, 1);
+		Atomics.notify(ctrl, I.KILL_REQ);
+		note('kill request #' + status.killRequests + ' (' + String(reason || 'user') +
+			'): KILL_REQ set, the guest kills that process on its next budget poll');
+		localWrite('\r\n[kill] 已请求杀掉正在跑的那个客机进程（SIGKILL）；' +
+			'shell 会收到状态 137 并继续。\r\n');
+		/* The guest only reads the word at a poll, so nothing may look changed
+		 * for a few ms; give it a moment before the watchdog speaks again. */
+		lastBeatAt = Date.now();
+		return true;
+	}
+
+	/* Kill deadline: a request that no poll ever consumes means the Worker is
+	 * gone (not spinning) -- say so instead of leaving a "killing..." line that
+	 * never resolves. */
+	function checkKillOutcome() {
+		if (!status.killRequests || !ctrl) return;
+		if (Atomics.load(ctrl, I.KILL_REQ) !== 1) return;
+		if (Date.now() - lastBeatAt < STALL_MS) return;
+		if (killNoticeShown) return;
+		killNoticeShown = true;
+		localWrite('\r\n[kill] 客机没有响应杀掉请求（线程可能已经不在了）；' +
+			'请用“重启客机”。\r\n');
+		note('kill request not consumed in ' + STALL_MS + ' ms');
+	}
+
+	let killNoticeShown = false;
 
 	/* ^\ and ^Z cannot be delivered on this page (no VQUIT/VSUSP handling in
 	 * the tty line discipline, no job control to resume).  Explain it once per
@@ -1361,6 +1473,7 @@ import {
 		if (!ctrl) return;
 		const drained = drain() === true;
 		checkLiveness(drained, reason);
+		checkKillOutcome();
 	}
 
 	/* ---- liveness watchdog (idle-freeze fix) -----------------------------
@@ -1413,7 +1526,25 @@ import {
 		 * Worker is still installing the image (a user typing during boot must
 		 * not be told the guest is wedged), and afterwards there is no guest
 		 * left to read anything. */
-		const stuck = !finished && guestRunning && queued > 0 && quietMs >= STALL_MS;
+		/*
+		 * H1 evidence: the instrumented guest publishes its back-edge total
+		 * from inside env.__budget's poll.  While the Worker is wedged that
+		 * word is the ONLY thing that can still change, so it answers the
+		 * question the tty cannot: is this a live thread spinning, or a dead
+		 * one?  Read-only and cheap (two Atomics.loads).
+		 */
+		const budgetSpent = Atomics.load(ctrl, I.BUDGET_EDGES) >>> 0;
+		const budgetMoving = budgetSpent !== lastBudgetEdges;
+		if (budgetMoving) {
+			lastBudgetEdges = budgetSpent;
+			lastBudgetAt = now;
+		}
+		/* A wedge is "the tty has not been serviced for STALL_MS".  Typed bytes
+		 * prove it (nothing consumed them); a moving budget counter proves the
+		 * other half -- the guest really is running loop iterations and is
+		 * simply not coming back to the tty, so the notice is not a guess. */
+		const stuck = !finished && guestRunning && quietMs >= STALL_MS &&
+			(queued > 0 || budgetMoving);
 		if (stuck) {
 			const seconds = Math.round(quietMs / 1000);
 			const interrupt = queuedInterrupt();
@@ -1424,24 +1555,43 @@ import {
 				outQuietSeconds: Math.round((now - lastOutAt) / 1000),
 				beat: beat | 0,
 				interrupt,
+				/* Which recovery this session really has: 'instrumented' means
+				 * the guest will consume KILL_REQ; anything else means the
+				 * restart button is the only way out. */
+				budgetPath: status.budgetPath,
+				instrumented: status.budgetPath === 'instrumented',
+				budgetEdges: budgetSpent,
+				budgetMoving,
 			};
 			if (!stallNoticeShown) {
 				stallNoticeShown = true;
 				note('stall: ' + queued + ' typed byte(s) unread for ' + seconds +
 					' s; worker beat stopped at ' + (beat | 0) +
+					'; budget=' + (status.budgetPath || '?') +
+					' edges=' + budgetSpent + (budgetMoving ? ' (moving)' : ' (frozen)') +
 					(interrupt ? ' (^C still queued)' : ''));
-				/* One host line explains the notice once.  It is page UI, not
+				/* One host line explains the notice once, and names what this
+				 * session can actually do about it.  It is page UI, not
 				 * fabricated guest output (termText() does not see it). */
-				localWrite('\r\n[watchdog] 客机 ' + seconds + ' 秒没有读取终端输入（Worker 心跳停止）。' +
-					'这不是 CPU 超限：可能它正在跑一条不读输入的计算，也可能浏览器把 Worker 挂起/回收了。' +
-					'命令跑完会自己恢复；一直不动就点页面上的“重启客机”（会终止整个客机 Worker，' +
-					'正在跑的命令丢失）。不做系统调用的死循环 ^C 也送不进去，只能用重启。\r\n');
+				const cause = status.budgetPath === 'instrumented'
+					? (budgetMoving
+						? '它确实在跑（已执行 ' + budgetSpent + ' 条循环回边，插桩的预算检查还活着）。'
+						: '插桩的预算检查也停了：线程可能已经不在了。')
+					: '这个镜像没有插桩（path=' + (status.budgetPath || 'unknown') + '）。';
+				const action = status.budgetPath === 'instrumented'
+					? '^C 或“杀掉卡住的进程”只会杀掉正在跑的那一个进程（SIGKILL，shell 看到 137 并继续）；' +
+						'“重启客机”会终止整个 Worker（memfs 里装的东西全丢）。'
+					: '没有插桩就没有进程能读到杀掉请求，只能“重启客机”（会终止整个 Worker）。';
+				localWrite('\r\n[watchdog] 客机 ' + seconds + ' 秒没有读取终端输入（tty 心跳停止）。' +
+					'这不是 CPU 超限：一条不读终端的长计算也会触发同样的提示，算完会自己恢复。' +
+					cause + action + '\r\n');
 			}
 			renderLiveness();
-		} else if (status.wedge && (queued === 0 || quietMs < STALL_MS || !guestRunning)) {
+		} else if (status.wedge && (quietMs < STALL_MS || !guestRunning)) {
 			if (stallNoticeShown) note('stall cleared');
 			status.wedge = null;
 			stallNoticeShown = false;
+			killNoticeShown = false;
 			renderLiveness();
 		}
 	}
@@ -1497,6 +1647,26 @@ import {
 						sabBytes: gotBytes,
 						ok: true,
 					};
+				}
+				if (message.stage === 'budget') {
+					status.budgetPath = message.budget.path;
+					status.budgetLoops = message.budget.loops | 0;
+					status.budgetModules = message.budget.modules || [];
+					status.budgetFailures = message.budget.failures || [];
+					status.budgetInstallMs = message.budget.elapsedMs | 0;
+					status.budgetShell = message.budget.shell;
+					note('budget: path=' + message.budget.path +
+						' shell=' + (message.budget.shell || '?') +
+						' loops=' + (message.budget.loops | 0) +
+						' modules=' + status.budgetModules.length +
+						' failures=' + status.budgetFailures.length +
+						' in ' + status.budgetInstallMs + ' ms');
+				}
+				if (message.stage === 'budget-fallback') {
+					status.budgetWarning = message.warning || 'no loop instrumentation';
+					status.budgetPath = 'fallback';
+					status.budgetFailures = (message.budget && message.budget.failures) || [];
+					note('budget fallback: ' + status.budgetWarning);
 				}
 				if (message.options) status.options = message.options;
 				if (message.image) status.imageMeta = message.image;
@@ -1563,6 +1733,7 @@ import {
 				status.elapsedMs = message.elapsedMs;
 				if (message.stats) status.stats = message.stats;
 				if (message.net) status.net = message.net;
+				if (message.budget) status.budgetExit = message.budget;
 				note('guest exited rc=' + message.rc +
 					(message.error ? ' error=' + message.error : ''));
 				finished = true;
@@ -1593,6 +1764,10 @@ import {
 		 * age into the new boot. */
 		lastBeat = -1;
 		lastBeatAt = Date.now();
+		lastBudgetEdges = 0;
+		lastBudgetAt = Date.now();
+		status.budgetSpent = 0;
+		status.killPending = false;
 		lastOutAt = Date.now();
 		stallNoticeShown = false;
 		status.wedge = null;
@@ -1692,6 +1867,19 @@ import {
 		status.promptSeen = false;
 		status.wedge = null;
 		status.guestFault = null;
+		/* A fresh Worker re-instruments the image from scratch: never carry the
+		 * old session's budget report into the new one. */
+		status.budgetPath = null;
+		status.budgetLoops = 0;
+		status.budgetModules = [];
+		status.budgetFailures = [];
+		status.budgetWarning = null;
+		status.budgetInstallMs = 0;
+		status.killRequests = 0;
+		status.killPending = false;
+		lastBudgetEdges = 0;
+		lastBudgetAt = Date.now();
+		killNoticeShown = false;
 		finished = false;
 		inputClosed = false;
 		lastBeat = -1;
@@ -1768,6 +1956,13 @@ import {
 	if (wedgeRestartBtn) {
 		wedgeRestartBtn.addEventListener('click', () => {
 			restartGuest('HUD 重启客机 button');
+		});
+	}
+	if (wedgeKillBtn) {
+		wedgeKillBtn.addEventListener('click', () => {
+			if (!requestKill('HUD 杀掉卡住的进程 button')) {
+				note('kill button: no instrumentation, offering 重启客机 instead');
+			}
 		});
 	}
 	/* A message task is not a timer: when the tab comes back, drain before the

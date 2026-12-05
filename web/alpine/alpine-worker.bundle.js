@@ -47,9 +47,9 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 ));
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// ../../../tmp/alpine-spike-deps/node_modules/base64-js/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/base64-js/index.js
 var require_base64_js = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/base64-js/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/base64-js/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -150,9 +150,9 @@ var require_base64_js = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/ieee754/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/ieee754/index.js
 var require_ieee754 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/ieee754/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/ieee754/index.js"(exports) {
     init_inject_process();
     init_inject_buffer();
     exports.read = function(buffer, offset, isLE, mLen, nBytes) {
@@ -235,9 +235,9 @@ var require_ieee754 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/buffer/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/buffer/index.js
 var require_buffer = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/buffer/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/buffer/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -1853,13 +1853,13 @@ function attachTtyViews(sab) {
     output: new Uint8Array(sab, TTY_LAYOUT.outputOff, OUTPUT_CAP)
   };
 }
-var CTRL_INTS, TTY_INDEX, INPUT_CAP, OUTPUT_CAP, TTY_LAYOUT;
+var CTRL_INTS, TTY_INDEX2, INPUT_CAP, OUTPUT_CAP, TTY_LAYOUT;
 var init_tty_layout = __esm({
   "tools/wasm-alpine-pages/browser/tty-layout.mjs"() {
     init_inject_process();
     init_inject_buffer();
-    CTRL_INTS = 18;
-    TTY_INDEX = Object.freeze({
+    CTRL_INTS = 20;
+    TTY_INDEX2 = Object.freeze({
       // page -> worker input ring
       IN_HEAD: 0,
       // producer (page) counter, bytes pushed
@@ -1889,9 +1889,40 @@ var init_tty_layout = __esm({
       WAIT_CALLS: 13,
       RESIZE_SEQ: 14,
       OUT_ACK_BYTES: 15,
-      // liveness channel: output wake handshake + monotonic worker beat
+      /* ---- liveness channel (app-spin containment) -------------------------
+       * OUT_NOTIFY is the output wake handshake.  The Worker writes bytes into
+       * the OUT ring and, only when this word is 0, sets it to 1 and posts one
+       * `tty-out` message.  The page clears it to 0 *before* it reads
+       * OUT_HEAD/OUT_TAIL (so a write that races the drain always re-posts) and
+       * then drains.  Exactly one message is in flight per drain, no polling,
+       * and a message task is not a timer: it runs in a hidden tab. */
       OUT_NOTIFY: 16,
-      WORKER_BEAT: 17
+      /* Monotonic Worker liveness counter.  Bumped by the tty layer on every
+       * blocking idle wake (a read/poll with nothing to do), on every guest
+       * write, and when it consumes a VINTR.  If the page has queued input and
+       * this counter has not moved for STALL_MS, no thread is consuming it: the
+       * guest is spinning (it never reaches the tty) or the Worker is gone.
+       * That is the only honest way for the page to tell "slow" from "dead" --
+       * a frozen or terminated Worker delivers no event. */
+      WORKER_BEAT: 17,
+      /* ---- loop-back-edge budget (H1) --------------------------------------
+       * KILL_REQ is the page telling the Worker to kill whatever guest process
+       * is running right now.  It is the only way to stop a wasm loop that
+       * makes no imports: the instrumented module calls env.__budget once per
+       * backward edge, and that import consumes this word and throws.  The throw
+       * unwinds exactly one process; the shell that started it is a separate
+       * instance and keeps running, so `wait` reports 137 and the prompt comes
+       * back.  A page that has no instrumentation to rely on must NOT set this
+       * word (nothing would consume it) -- it falls back to worker.terminate().
+       */
+      KILL_REQ: 18,
+      /* Monotonic count of loop back edges the instrumented guest has executed,
+       * published by the Worker from inside env.__budget's poll.  While the
+       * Worker is wedged this word is the only thing that still moves: it proves
+       * (a) the module really is instrumented, and (b) the checker is running
+       * and will see KILL_REQ, rather than the thread being gone.  Without it a
+       * stalled page cannot tell "spinning guest" from "dead Worker". */
+      BUDGET_EDGES: 19
     });
     INPUT_CAP = 8192;
     OUTPUT_CAP = 262144;
@@ -1905,7 +1936,7 @@ var init_tty_layout = __esm({
       inputOff: CTRL_INTS * 4,
       outputOff: CTRL_INTS * 4 + INPUT_CAP,
       sabBytes: CTRL_INTS * 4 + INPUT_CAP + OUTPUT_CAP,
-      index: TTY_INDEX
+      index: TTY_INDEX2
     });
   }
 });
@@ -1945,25 +1976,25 @@ function isTtyAttached() {
 }
 function ttyColumns() {
   if (!state) return 80;
-  const cols = Atomics.load(state.ctrl, TTY_INDEX.COLS);
+  const cols = Atomics.load(state.ctrl, TTY_INDEX2.COLS);
   return cols >= 20 && cols <= 1e3 ? cols : 80;
 }
 function ttyRows() {
   if (!state) return 24;
-  const rows = Atomics.load(state.ctrl, TTY_INDEX.ROWS);
+  const rows = Atomics.load(state.ctrl, TTY_INDEX2.ROWS);
   return rows >= 4 && rows <= 500 ? rows : 24;
 }
 function ttyInputAvailable() {
   if (!state) return 0;
-  const head = Atomics.load(state.ctrl, TTY_INDEX.IN_HEAD);
-  const tail = Atomics.load(state.ctrl, TTY_INDEX.IN_TAIL);
+  const head = Atomics.load(state.ctrl, TTY_INDEX2.IN_HEAD);
+  const tail = Atomics.load(state.ctrl, TTY_INDEX2.IN_TAIL);
   return head > tail ? head - tail : 0;
 }
 function ttyTakePendingInterrupt() {
   if (!state) return false;
   const { ctrl, input, inMask } = state;
-  const head = Atomics.load(ctrl, TTY_INDEX.IN_HEAD);
-  const tail = Atomics.load(ctrl, TTY_INDEX.IN_TAIL);
+  const head = Atomics.load(ctrl, TTY_INDEX2.IN_HEAD);
+  const tail = Atomics.load(ctrl, TTY_INDEX2.IN_TAIL);
   if (head <= tail) return false;
   let intrAt = -1;
   for (let index = 0; index < head - tail; index++) {
@@ -1973,12 +2004,19 @@ function ttyTakePendingInterrupt() {
     }
   }
   if (intrAt < 0) return false;
-  Atomics.store(ctrl, TTY_INDEX.IN_TAIL, tail + intrAt + 1);
-  Atomics.notify(ctrl, TTY_INDEX.IN_TAIL);
-  // Consuming a VINTR proves this thread is running: it is also a heartbeat.
-  Atomics.add(ctrl, TTY_INDEX.WORKER_BEAT, 1);
+  Atomics.store(ctrl, TTY_INDEX2.IN_TAIL, tail + intrAt + 1);
+  Atomics.notify(ctrl, TTY_INDEX2.IN_TAIL);
+  Atomics.add(ctrl, TTY_INDEX2.WORKER_BEAT, 1);
   notifyObserver();
   return true;
+}
+function ttyTakeKillRequest() {
+  if (!state) return false;
+  return Atomics.exchange(state.ctrl, TTY_INDEX2.KILL_REQ, 0) === 1;
+}
+function ttyPublishBudgetEdges(edges) {
+  if (!state) return;
+  Atomics.store(state.ctrl, TTY_INDEX2.BUDGET_EDGES, edges | 0);
 }
 function ttyRead(buffer, offset, length) {
   if (!state) return 0;
@@ -1989,10 +2027,10 @@ function ttyRead(buffer, offset, length) {
     throw ttyError("EINVAL", "ttyRead buffer range");
   }
   const { ctrl, input, inMask } = state;
-  Atomics.add(ctrl, TTY_INDEX.READ_CALLS, 1);
+  Atomics.add(ctrl, TTY_INDEX2.READ_CALLS, 1);
   for (; ; ) {
-    const head = Atomics.load(ctrl, TTY_INDEX.IN_HEAD);
-    const tail = Atomics.load(ctrl, TTY_INDEX.IN_TAIL);
+    const head = Atomics.load(ctrl, TTY_INDEX2.IN_HEAD);
+    const tail = Atomics.load(ctrl, TTY_INDEX2.IN_TAIL);
     const available = head - tail;
     if (available > 0) {
       const n = Math.min(available, len);
@@ -2005,27 +2043,24 @@ function ttyRead(buffer, offset, length) {
       }
       if (intrAt >= 0) {
         const consumed = intrAt + 1;
-        Atomics.store(ctrl, TTY_INDEX.IN_TAIL, tail + consumed);
-        Atomics.notify(ctrl, TTY_INDEX.IN_TAIL);
+        Atomics.store(ctrl, TTY_INDEX2.IN_TAIL, tail + consumed);
+        Atomics.notify(ctrl, TTY_INDEX2.IN_TAIL);
         notifyObserver();
         throw new TtyInterrupt();
       }
       for (let index = 0; index < n; index++) {
         buffer[offset + index] = input[tail + index & inMask];
       }
-      Atomics.store(ctrl, TTY_INDEX.IN_TAIL, tail + n);
-      Atomics.notify(ctrl, TTY_INDEX.IN_TAIL);
-      Atomics.add(ctrl, TTY_INDEX.GUEST_IN_BYTES, n);
+      Atomics.store(ctrl, TTY_INDEX2.IN_TAIL, tail + n);
+      Atomics.notify(ctrl, TTY_INDEX2.IN_TAIL);
+      Atomics.add(ctrl, TTY_INDEX2.GUEST_IN_BYTES, n);
       notifyObserver();
       return n;
     }
-    if (Atomics.load(ctrl, TTY_INDEX.IN_CLOSED)) return 0;
-    Atomics.add(ctrl, TTY_INDEX.WAIT_CALLS, 1);
-    Atomics.wait(ctrl, TTY_INDEX.IN_HEAD, head, 250);
-    // Idle wake (250 ms timeout or a page notify): the Worker is alive and
-    // this terminal is still being serviced.  A frozen beat is what the page
-    // calls "nobody is reading the tty" (see WORKER_BEAT).
-    Atomics.add(ctrl, TTY_INDEX.WORKER_BEAT, 1);
+    if (Atomics.load(ctrl, TTY_INDEX2.IN_CLOSED)) return 0;
+    Atomics.add(ctrl, TTY_INDEX2.WAIT_CALLS, 1);
+    Atomics.wait(ctrl, TTY_INDEX2.IN_HEAD, head, 250);
+    Atomics.add(ctrl, TTY_INDEX2.WORKER_BEAT, 1);
   }
 }
 function ttyWrite(view) {
@@ -2033,30 +2068,28 @@ function ttyWrite(view) {
   const { ctrl, output, outCap, outMask } = state;
   let written = 0;
   while (written < view.byteLength) {
-    const head = Atomics.load(ctrl, TTY_INDEX.OUT_HEAD);
-    const tail = Atomics.load(ctrl, TTY_INDEX.OUT_TAIL);
+    const head = Atomics.load(ctrl, TTY_INDEX2.OUT_HEAD);
+    const tail = Atomics.load(ctrl, TTY_INDEX2.OUT_TAIL);
     const free = outCap - (head - tail);
     if (free > 0) {
       const n = Math.min(free, view.byteLength - written);
       for (let index = 0; index < n; index++) {
         output[head + index & outMask] = view[written + index];
       }
-      Atomics.store(ctrl, TTY_INDEX.OUT_HEAD, head + n);
-      Atomics.notify(ctrl, TTY_INDEX.OUT_HEAD);
+      Atomics.store(ctrl, TTY_INDEX2.OUT_HEAD, head + n);
+      Atomics.notify(ctrl, TTY_INDEX2.OUT_HEAD);
       written += n;
       continue;
     }
-    if (Atomics.load(ctrl, TTY_INDEX.PAGE_CLOSED)) {
+    if (Atomics.load(ctrl, TTY_INDEX2.PAGE_CLOSED)) {
       throw ttyError("EPIPE", "terminal page closed while guest was writing");
     }
-    Atomics.add(ctrl, TTY_INDEX.WAIT_CALLS, 1);
-    Atomics.wait(ctrl, TTY_INDEX.OUT_TAIL, tail, 250);
-    Atomics.add(ctrl, TTY_INDEX.WORKER_BEAT, 1);
+    Atomics.add(ctrl, TTY_INDEX2.WAIT_CALLS, 1);
+    Atomics.wait(ctrl, TTY_INDEX2.OUT_TAIL, tail, 250);
+    Atomics.add(ctrl, TTY_INDEX2.WORKER_BEAT, 1);
   }
-  Atomics.add(ctrl, TTY_INDEX.GUEST_OUT_BYTES, written);
-  // Guest output is the other proof of life: a boot prompt or a running
-  // command keeps the beat moving even if it never reads stdin.
-  Atomics.add(ctrl, TTY_INDEX.WORKER_BEAT, 1);
+  Atomics.add(ctrl, TTY_INDEX2.GUEST_OUT_BYTES, written);
+  Atomics.add(ctrl, TTY_INDEX2.WORKER_BEAT, 1);
   notifyObserver();
   return written;
 }
@@ -2071,20 +2104,24 @@ function ttyStats() {
       cols: 80,
       rows: 24,
       inputClosed: false,
-      guestState: 0
+      guestState: 0,
+      budgetEdges: 0,
+      killRequested: false
     };
   }
   const ctrl = state.ctrl;
   return {
-    guestOutBytes: Atomics.load(ctrl, TTY_INDEX.GUEST_OUT_BYTES),
-    guestInBytes: Atomics.load(ctrl, TTY_INDEX.GUEST_IN_BYTES),
-    readCalls: Atomics.load(ctrl, TTY_INDEX.READ_CALLS),
-    waitCalls: Atomics.load(ctrl, TTY_INDEX.WAIT_CALLS),
-    outAcked: Atomics.load(ctrl, TTY_INDEX.OUT_ACK_BYTES),
+    guestOutBytes: Atomics.load(ctrl, TTY_INDEX2.GUEST_OUT_BYTES),
+    guestInBytes: Atomics.load(ctrl, TTY_INDEX2.GUEST_IN_BYTES),
+    readCalls: Atomics.load(ctrl, TTY_INDEX2.READ_CALLS),
+    waitCalls: Atomics.load(ctrl, TTY_INDEX2.WAIT_CALLS),
+    outAcked: Atomics.load(ctrl, TTY_INDEX2.OUT_ACK_BYTES),
     cols: ttyColumns(),
     rows: ttyRows(),
-    inputClosed: Atomics.load(ctrl, TTY_INDEX.IN_CLOSED) === 1,
-    guestState: Atomics.load(ctrl, TTY_INDEX.GUEST_STATE)
+    inputClosed: Atomics.load(ctrl, TTY_INDEX2.IN_CLOSED) === 1,
+    guestState: Atomics.load(ctrl, TTY_INDEX2.GUEST_STATE),
+    budgetEdges: Atomics.load(ctrl, TTY_INDEX2.BUDGET_EDGES),
+    killRequested: Atomics.load(ctrl, TTY_INDEX2.KILL_REQ) === 1
   };
 }
 var state, observer, TtyInterrupt;
@@ -2248,7 +2285,7 @@ var init_inject_process = __esm({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/tslib/tslib.es6.mjs
+// ../../../../../../tmp/alpine-spike-deps/node_modules/tslib/tslib.es6.mjs
 var tslib_es6_exports = {};
 __export(tslib_es6_exports, {
   __addDisposableResource: () => __addDisposableResource,
@@ -2696,7 +2733,7 @@ function __rewriteRelativeImportExtension(path3, preserveJsx, extraExtensions, i
 }
 var extendStatics, __assign, __createBinding, __setModuleDefault, ownKeys, _SuppressedError, tslib_es6_default;
 var init_tslib_es6 = __esm({
-  "../../../tmp/alpine-spike-deps/node_modules/tslib/tslib.es6.mjs"() {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/tslib/tslib.es6.mjs"() {
     init_inject_process();
     init_inject_buffer();
     extendStatics = function(d, b) {
@@ -2784,9 +2821,9 @@ var init_tslib_es6 = __esm({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/path-browserify/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/path-browserify/index.js
 var require_path_browserify = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/path-browserify/index.js"(exports, module) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/path-browserify/index.js"(exports, module) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3193,9 +3230,9 @@ var require_path_browserify = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/path.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/path.js
 var require_path = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/path.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/path.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3232,9 +3269,9 @@ var require_path = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/types.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/types.js
 var require_types = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/types.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/types.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3267,9 +3304,9 @@ var init_node_buffer_shim = __esm({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/buffer.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/buffer.js
 var require_buffer2 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/buffer.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/buffer.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3282,9 +3319,9 @@ var require_buffer2 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/internal/buffer.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/internal/buffer.js
 var require_buffer3 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/internal/buffer.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/internal/buffer.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3304,9 +3341,9 @@ var require_buffer3 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/types/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/types/index.js
 var require_types2 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/types/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/types/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3314,9 +3351,9 @@ var require_types2 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/constants.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/constants.js
 var require_constants = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/constants.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/constants.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3414,9 +3451,9 @@ var require_constants = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/AMODE.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/AMODE.js
 var require_AMODE = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/AMODE.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/AMODE.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3424,9 +3461,9 @@ var require_AMODE = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/FLAG.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/FLAG.js
 var require_FLAG = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/FLAG.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/consts/FLAG.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3458,9 +3495,9 @@ var require_FLAG = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/path.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/path.js
 var require_path2 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/path.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/path.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3482,9 +3519,9 @@ var require_path2 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectPrimitive.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectPrimitive.js
 var require_inspectPrimitive = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectPrimitive.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectPrimitive.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3585,9 +3622,9 @@ var require_inspectPrimitive = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectLayout.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectLayout.js
 var require_inspectLayout = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectLayout.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectLayout.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3684,9 +3721,9 @@ var require_inspectLayout = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectBrand.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectBrand.js
 var require_inspectBrand = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectBrand.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspectBrand.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -3871,9 +3908,9 @@ var require_inspectBrand = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspect.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspect.js
 var require_inspect = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspect.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/inspect.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4170,9 +4207,9 @@ var require_inspect = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/argErrors.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/argErrors.js
 var require_argErrors = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/argErrors.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/argErrors.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4286,9 +4323,9 @@ var require_argErrors = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/encoding.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/encoding.js
 var require_encoding = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/encoding.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/encoding.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4313,9 +4350,9 @@ var require_encoding = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/glob-to-regex.js/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/glob-to-regex.js/lib/index.js
 var require_lib = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/glob-to-regex.js/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/glob-to-regex.js/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4738,9 +4775,9 @@ var require_lib = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/watchIgnore.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/watchIgnore.js
 var require_watchIgnore = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/watchIgnore.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/watchIgnore.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4770,9 +4807,9 @@ var require_watchIgnore = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCallbackApiList.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCallbackApiList.js
 var require_fsCallbackApiList = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCallbackApiList.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCallbackApiList.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4832,9 +4869,9 @@ var require_fsCallbackApiList = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsSynchronousApiList.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsSynchronousApiList.js
 var require_fsSynchronousApiList = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsSynchronousApiList.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsSynchronousApiList.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4888,9 +4925,9 @@ var require_fsSynchronousApiList = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCommonObjectsList.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCommonObjectsList.js
 var require_fsCommonObjectsList = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCommonObjectsList.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/lists/fsCommonObjectsList.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4914,9 +4951,9 @@ var require_fsCommonObjectsList = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/index.js
 var require_lib2 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4945,9 +4982,9 @@ var require_lib2 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/json.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/json.js
 var require_json = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/json.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/json.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4977,9 +5014,9 @@ var require_json = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/constants.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/constants.js
 var require_constants2 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/constants.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/constants.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -4987,9 +5024,9 @@ var require_constants2 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/result.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/result.js
 var require_result = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/result.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/result.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5005,9 +5042,9 @@ var require_result = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/thingies/lib/fanout.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/thingies/lib/fanout.js
 var require_fanout = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/thingies/lib/fanout.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/thingies/lib/fanout.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5030,9 +5067,9 @@ var require_fanout = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/process.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/process.js
 var require_process = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/process.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/process.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5064,9 +5101,9 @@ var require_process = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Node.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Node.js
 var require_Node = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Node.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Node.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5364,9 +5401,9 @@ var require_Node = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Link.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Link.js
 var require_Link = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Link.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Link.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5476,9 +5513,9 @@ var require_Link = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/File.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/File.js
 var require_File = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/File.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/File.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5551,9 +5588,9 @@ var require_File = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/validators.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/validators.js
 var require_validators = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/validators.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/validators.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5637,9 +5674,9 @@ var require_validators = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/util.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/util.js
 var require_util = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/util.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/util.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5771,9 +5808,9 @@ var require_util = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/SystemError.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/SystemError.js
 var require_SystemError = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/SystemError.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/SystemError.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5807,9 +5844,9 @@ var require_SystemError = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/errors.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/errors.js
 var require_errors = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/errors.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/errors.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5904,9 +5941,9 @@ var require_errors = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/FsEvent.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/FsEvent.js
 var require_FsEvent = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/FsEvent.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/FsEvent.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -5925,9 +5962,9 @@ var require_FsEvent = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Superblock.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Superblock.js
 var require_Superblock = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Superblock.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/Superblock.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6691,9 +6728,9 @@ var require_Superblock = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/CoreWatcher.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/CoreWatcher.js
 var require_CoreWatcher = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/CoreWatcher.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/watch/CoreWatcher.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6766,9 +6803,9 @@ var require_CoreWatcher = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/index.js
 var require_lib3 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-core/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6842,9 +6879,9 @@ var require_lib3 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Stats.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Stats.js
 var require_Stats = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Stats.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Stats.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6913,9 +6950,9 @@ var require_Stats = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dirent.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dirent.js
 var require_Dirent = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dirent.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dirent.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -6969,9 +7006,9 @@ var require_Dirent = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/StatFs.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/StatFs.js
 var require_StatFs = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/StatFs.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/StatFs.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7033,9 +7070,9 @@ var init_url_shim = __esm({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/url.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/url.js
 var require_url = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/url.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/url.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7048,9 +7085,9 @@ var require_url = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/readWriteArgs.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/readWriteArgs.js
 var require_readWriteArgs = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/readWriteArgs.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/readWriteArgs.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7355,9 +7392,9 @@ var require_readWriteArgs = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/util.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/util.js
 var require_util2 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/util.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/util.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7460,9 +7497,9 @@ var require_util2 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/glob.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/glob.js
 var require_glob = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/glob.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/glob.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -7496,12 +7533,12 @@ var require_glob = __commonJS({
       return (0, util_1.pathToFilename)(value);
     };
     var GLOBSTAR = /* @__PURE__ */ Symbol("globstar **");
-    var MAGIC = /[*?[]|[!+@]\(/;
+    var MAGIC2 = /[*?[]|[!+@]\(/;
     var OPTS = { extglob: true, dot: false };
     var parsePart = (part) => {
       if (part === "**")
         return GLOBSTAR;
-      if (!MAGIC.test(part))
+      if (!MAGIC2.test(part))
         return part;
       return (0, glob_to_regex_js_1.toRegex)(part, OPTS);
     };
@@ -8043,9 +8080,9 @@ var require_glob = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/setTimeoutUnref.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/setTimeoutUnref.js
 var require_setTimeoutUnref = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/setTimeoutUnref.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-utils/lib/setTimeoutUnref.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8273,9 +8310,9 @@ var init_stream_shim = __esm({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/stream.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/stream.js
 var require_stream = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/stream.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/stream.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8291,9 +8328,9 @@ var require_stream = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/events.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/events.js
 var require_events = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/events.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/events.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8306,9 +8343,9 @@ var require_events = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FileHandle.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FileHandle.js
 var require_FileHandle = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FileHandle.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FileHandle.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8504,9 +8541,9 @@ var require_FileHandle = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/util.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/util.js
 var require_util3 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/util.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node-builtins/lib/util.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -8601,9 +8638,9 @@ var require_util3 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/cp.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/cp.js
 var require_cp = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/cp.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/cp.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9062,9 +9099,9 @@ var require_cp = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FsPromises.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FsPromises.js
 var require_FsPromises = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FsPromises.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/FsPromises.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9250,9 +9287,9 @@ var require_FsPromises = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printTree.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printTree.js
 var require_printTree = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printTree.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printTree.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9279,9 +9316,9 @@ var require_printTree = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printBinary.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printBinary.js
 var require_printBinary = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printBinary.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printBinary.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9300,9 +9337,9 @@ var require_printBinary = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printJson.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printJson.js
 var require_printJson = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printJson.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/printJson.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9313,9 +9350,9 @@ var require_printJson = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/index.js
 var require_lib4 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/tree-dump/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9327,9 +9364,9 @@ var require_lib4 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-print/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-print/lib/index.js
 var require_lib5 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-print/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-print/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9378,9 +9415,9 @@ var require_lib5 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/constants.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/constants.js
 var require_constants3 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/constants.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/constants.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9388,9 +9425,9 @@ var require_constants3 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Slice.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Slice.js
 var require_Slice = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Slice.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Slice.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9411,9 +9448,9 @@ var require_Slice = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Writer.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Writer.js
 var require_Writer = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Writer.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Writer.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9426,7 +9463,7 @@ var require_Writer = __commonJS({
     var utf8Write = hasBuffer ? import_buffer.Buffer.prototype.utf8Write : null;
     var from = hasBuffer ? import_buffer.Buffer.from : null;
     var textEncoder2 = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
-    var Writer = class {
+    var Writer2 = class {
       /**
        * @param allocSize Number of bytes to allocate at a time when buffer ends.
        */
@@ -9653,13 +9690,13 @@ var require_Writer = __commonJS({
         this.x = x;
       }
     };
-    exports.Writer = Writer;
+    exports.Writer = Writer2;
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/shared.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/shared.js
 var require_shared = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/shared.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/shared.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9675,9 +9712,9 @@ var require_shared = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/sync.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/sync.js
 var require_sync = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/sync.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/sync.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9742,9 +9779,9 @@ var require_sync = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/isFloat32.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/isFloat32.js
 var require_isFloat32 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/isFloat32.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/isFloat32.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9759,9 +9796,9 @@ var require_isFloat32 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackExtension.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackExtension.js
 var require_JsonPackExtension = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackExtension.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackExtension.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -9777,9 +9814,9 @@ var require_JsonPackExtension = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoderFast.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoderFast.js
 var require_CborEncoderFast = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoderFast.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoderFast.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10116,9 +10153,9 @@ var require_CborEncoderFast = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackValue.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackValue.js
 var require_JsonPackValue = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackValue.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/JsonPackValue.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10133,9 +10170,9 @@ var require_JsonPackValue = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoder.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoder.js
 var require_CborEncoder = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoder.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborEncoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10220,9 +10257,9 @@ var require_CborEncoder = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/f16.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/f16.js
 var require_f16 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/f16.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/f16.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10238,9 +10275,9 @@ var require_f16 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeAscii.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeAscii.js
 var require_decodeAscii = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeAscii.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeAscii.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10401,9 +10438,9 @@ var require_decodeAscii = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v18.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v18.js
 var require_v18 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v18.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v18.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10446,9 +10483,9 @@ var require_v18 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v16.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v16.js
 var require_v16 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v16.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v16.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10473,9 +10510,9 @@ var require_v16 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/index.js
 var require_decodeUtf8 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10487,9 +10524,9 @@ var require_decodeUtf8 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Reader.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Reader.js
 var require_Reader = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Reader.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/Reader.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10635,9 +10672,9 @@ var require_Reader = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v10.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v10.js
 var require_v10 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v10.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/decodeUtf8/v10.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10683,9 +10720,9 @@ var require_v10 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/CachedUtf8Decoder.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/CachedUtf8Decoder.js
 var require_CachedUtf8Decoder = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/CachedUtf8Decoder.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/CachedUtf8Decoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10750,9 +10787,9 @@ var require_CachedUtf8Decoder = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/sharedCachedUtf8Decoder.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/sharedCachedUtf8Decoder.js
 var require_sharedCachedUtf8Decoder = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/sharedCachedUtf8Decoder.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/buffers/lib/utf8/sharedCachedUtf8Decoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -10762,9 +10799,9 @@ var require_sharedCachedUtf8Decoder = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoderBase.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoderBase.js
 var require_CborDecoderBase = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoderBase.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoderBase.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11115,9 +11152,9 @@ var require_CborDecoderBase = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js
 var require_CborDecoder = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/cbor/CborDecoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11525,9 +11562,9 @@ var require_CborDecoder = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/async.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/async.js
 var require_async = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/async.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/async.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11592,9 +11629,9 @@ var require_async = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/binary.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/binary.js
 var require_binary = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/binary.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/binary.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11630,9 +11667,9 @@ var require_binary = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/constants.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/constants.js
 var require_constants4 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/constants.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/constants.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11643,9 +11680,9 @@ var require_constants4 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createToBase64Bin.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createToBase64Bin.js
 var require_createToBase64Bin = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createToBase64Bin.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createToBase64Bin.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11709,9 +11746,9 @@ var require_createToBase64Bin = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/toBase64Bin.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/toBase64Bin.js
 var require_toBase64Bin = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/toBase64Bin.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/toBase64Bin.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11722,9 +11759,9 @@ var require_toBase64Bin = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonEncoder.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonEncoder.js
 var require_JsonEncoder = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonEncoder.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonEncoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -11999,9 +12036,9 @@ var require_JsonEncoder = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createFromBase64Bin.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createFromBase64Bin.js
 var require_createFromBase64Bin = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createFromBase64Bin.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/createFromBase64Bin.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12092,9 +12129,9 @@ var require_createFromBase64Bin = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/fromBase64Bin.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/fromBase64Bin.js
 var require_fromBase64Bin = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/fromBase64Bin.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/base64/lib/fromBase64Bin.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12105,9 +12142,9 @@ var require_fromBase64Bin = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/util.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/util.js
 var require_util4 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/util.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/util.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12134,9 +12171,9 @@ var require_util4 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonDecoder.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonDecoder.js
 var require_JsonDecoder = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonDecoder.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/node_modules/@jsonjoy.com/json-pack/lib/json/JsonDecoder.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12705,9 +12742,9 @@ var require_JsonDecoder = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/json.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/json.js
 var require_json2 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/json.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/json.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12743,9 +12780,9 @@ var require_json2 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/index.js
 var require_lib6 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-snapshot/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12758,9 +12795,9 @@ var require_lib6 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/options.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/options.js
 var require_options = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/options.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/options.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -12874,9 +12911,9 @@ var require_options = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dir.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dir.js
 var require_Dir = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dir.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/Dir.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -13083,9 +13120,9 @@ var require_Dir = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/volume.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/volume.js
 var require_volume = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/volume.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/volume.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -14576,9 +14613,9 @@ var require_volume = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/index.js
 var require_lib7 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/index.js"(exports) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/@jsonjoy.com/fs-node/lib/index.js"(exports) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -14638,9 +14675,9 @@ var require_lib7 = __commonJS({
   }
 });
 
-// ../../../tmp/alpine-spike-deps/node_modules/memfs/lib/index.js
+// ../../../../../../tmp/alpine-spike-deps/node_modules/memfs/lib/index.js
 var require_lib8 = __commonJS({
-  "../../../tmp/alpine-spike-deps/node_modules/memfs/lib/index.js"(exports, module) {
+  "../../../../../../tmp/alpine-spike-deps/node_modules/memfs/lib/index.js"(exports, module) {
     "use strict";
     init_inject_process();
     init_inject_buffer();
@@ -14728,28 +14765,25 @@ var require_lib8 = __commonJS({
   }
 });
 
-// tools/wasm-alpine-pages/browser/entry-worker.mjs
-init_inject_process();
-init_inject_buffer();
-
-// tools/wasm-alpine-pages/browser/globals-install.mjs
-init_inject_process();
-init_inject_buffer();
-var import_buffer2 = __toESM(require_buffer(), 1);
-init_process_shim();
-if (typeof globalThis !== "undefined") {
-  if (!globalThis.Buffer) globalThis.Buffer = import_buffer2.Buffer;
-  globalThis.process = processShim;
-}
-
 // tools/wasm-alpine-pages/browser/fs-shim.mjs
-init_inject_process();
-init_inject_buffer();
-var import_memfs = __toESM(require_lib8(), 1);
-init_tty_state();
-var memfs = import_memfs.default.fs ?? import_memfs.default;
-var guestRoot = null;
-var memfsRealpathSync = memfs.realpathSync;
+var fs_shim_exports = {};
+__export(fs_shim_exports, {
+  __setGuestRoot: () => __setGuestRoot,
+  closeSync: () => closeSync,
+  default: () => fs_shim_default,
+  fdAvailableBytesSync: () => fdAvailableBytesSync,
+  fstatSync: () => fstatSync,
+  fsyncSync: () => fsyncSync,
+  ftruncateSync: () => ftruncateSync,
+  lstatSync: () => lstatSync,
+  publishBudgetEdges: () => publishBudgetEdges,
+  readSync: () => readSync,
+  readlinkSync: () => readlinkSync,
+  realpathSync: () => realpathSync,
+  takeBudgetKill: () => takeBudgetKill,
+  takePendingInterruptSync: () => takePendingInterruptSync,
+  writeSync: () => writeSync
+});
 function __setGuestRoot(root) {
   guestRoot = typeof root === "string" ? root : null;
 }
@@ -14835,6 +14869,12 @@ function fdAvailableBytesSync(fd) {
 function takePendingInterruptSync() {
   return ttyTakePendingInterrupt();
 }
+function takeBudgetKill() {
+  return ttyTakeKillRequest();
+}
+function publishBudgetEdges(edges) {
+  ttyPublishBudgetEdges(edges);
+}
 function closeSync(fd) {
   fd = fd | 0;
   if (fd >= 0 && fd <= 2) return;
@@ -14855,22 +14895,1256 @@ function ftruncateSync(fd, len) {
   if (fd >= 0 && fd <= 2) throw fsError("EINVAL", "ftruncate on stdio");
   return memfs.ftruncateSync(fd, len);
 }
-var fs = {
-  ...memfs,
-  constants: import_memfs.default.constants ?? memfs.constants,
-  readSync,
-  writeSync,
-  closeSync,
-  fstatSync,
-  fsyncSync,
-  ftruncateSync,
-  fdAvailableBytesSync,
-  takePendingInterruptSync,
-  realpathSync
-};
-var fs_shim_default = fs;
+function lstatSync(file, options) {
+  return memfs.lstatSync(file, options);
+}
+function readlinkSync(file, options) {
+  return memfs.readlinkSync(file, options);
+}
+var import_memfs, memfs, guestRoot, memfsRealpathSync, fs, fs_shim_default;
+var init_fs_shim = __esm({
+  "tools/wasm-alpine-pages/browser/fs-shim.mjs"() {
+    init_inject_process();
+    init_inject_buffer();
+    import_memfs = __toESM(require_lib8(), 1);
+    init_tty_state();
+    memfs = import_memfs.default.fs ?? import_memfs.default;
+    guestRoot = null;
+    memfsRealpathSync = memfs.realpathSync;
+    fs = {
+      ...memfs,
+      constants: import_memfs.default.constants ?? memfs.constants,
+      readSync,
+      writeSync,
+      closeSync,
+      fstatSync,
+      fsyncSync,
+      ftruncateSync,
+      fdAvailableBytesSync,
+      takePendingInterruptSync,
+      takeBudgetKill,
+      publishBudgetEdges,
+      realpathSync
+    };
+    fs_shim_default = fs;
+  }
+});
+
+// tools/wasm-alpine-pages/browser/child-process-shim.mjs
+var child_process_shim_exports = {};
+__export(child_process_shim_exports, {
+  default: () => child_process_shim_default,
+  spawnSync: () => spawnSync
+});
+function spawnSync(command) {
+  const error = new Error(
+    "spawnSync is not available in the browser spike: " + String(command)
+  );
+  error.code = "ENOSYS";
+  return {
+    pid: 0,
+    status: 127,
+    signal: null,
+    output: [null, empty(), empty()],
+    stdout: empty(),
+    stderr: empty(),
+    error
+  };
+}
+var empty, child_process_shim_default;
+var init_child_process_shim = __esm({
+  "tools/wasm-alpine-pages/browser/child-process-shim.mjs"() {
+    init_inject_process();
+    init_inject_buffer();
+    empty = () => new Uint8Array(0);
+    child_process_shim_default = { spawnSync };
+  }
+});
+
+// tools/wasm-browser/instrument-budget.mjs
+var instrument_budget_exports = {};
+__export(instrument_budget_exports, {
+  InstrumentError: () => InstrumentError,
+  countLoops: () => countLoops,
+  instrumentModule: () => instrumentModule
+});
+function latin1(bytes) {
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 1) text += String.fromCharCode(bytes[i]);
+  return text;
+}
+function readU32(b, p, end, base) {
+  let value = 0;
+  let shift = 0;
+  const start = p;
+  for (; ; ) {
+    if (p >= end) throw new InstrumentError("truncated LEB128", base + start);
+    const byte = b[p++];
+    value += (byte & 127) * 2 ** shift;
+    if ((byte & 128) === 0) break;
+    shift += 7;
+    if (shift > 35) throw new InstrumentError("LEB128 too long", base + start);
+  }
+  return { value, next: p };
+}
+function readS32(b, p, end, base) {
+  let shift = 0;
+  let value = 0;
+  const start = p;
+  for (; ; ) {
+    if (p >= end) throw new InstrumentError("truncated signed LEB128", base + start);
+    const byte = b[p++];
+    value |= (byte & 127) << shift;
+    shift += 7;
+    if ((byte & 128) === 0) {
+      if (shift < 32 && byte & 64) value |= ~0 << shift;
+      return { value, next: p };
+    }
+    if (shift > 35) throw new InstrumentError("signed LEB128 too long", base + start);
+  }
+}
+function readName(b, p, end, base) {
+  const len = readU32(b, p, end, base);
+  if (len.next + len.value > end) {
+    throw new InstrumentError("name extends past the section", base + len.next);
+  }
+  return { value: b.subarray(len.next, len.next + len.value), next: len.next + len.value };
+}
+function parseSections(b) {
+  if (b.length < 8) throw new InstrumentError("module shorter than the 8-byte header", 0);
+  for (let i = 0; i < 4; i += 1) {
+    if (b[i] !== MAGIC[i]) throw new InstrumentError("not a wasm module (bad magic)", i);
+  }
+  const version = b[4] | b[5] << 8 | b[6] << 16 | b[7] << 24;
+  if (version !== VERSION) {
+    throw new InstrumentError("unsupported wasm binary version " + version, 4);
+  }
+  const sections = [];
+  const seen = /* @__PURE__ */ new Set();
+  let p = 8;
+  while (p < b.length) {
+    const idPos = p;
+    const id = b[p++];
+    if (!KNOWN_SECTIONS.has(id)) {
+      throw new InstrumentError("unknown section id " + id, idPos);
+    }
+    const size = readU32(b, p, b.length, 0);
+    p = size.next;
+    if (p + size.value > b.length) {
+      throw new InstrumentError("section " + id + " extends past the module end", idPos);
+    }
+    if (id !== SECTION.CUSTOM) {
+      if (seen.has(id)) throw new InstrumentError("duplicate section id " + id, idPos);
+      seen.add(id);
+    }
+    sections.push({ id, idPos, payload: b.subarray(p, p + size.value), start: p });
+    p += size.value;
+  }
+  return sections;
+}
+function parseTypeSection(payload, base) {
+  const count = readU32(payload, 0, payload.length, base);
+  const entries = [];
+  let p = count.next;
+  let budgetType = -1;
+  for (let i = 0; i < count.value; i += 1) {
+    const start = p;
+    if (payload[p++] !== FUNC_FORM) {
+      throw new InstrumentError("type " + i + " is not a function type", base + start);
+    }
+    const params = readU32(payload, p, payload.length, base);
+    p = params.next;
+    let isBudget = params.value === 1;
+    for (let k = 0; k < params.value; k += 1) {
+      if (payload[p] !== I32) isBudget = false;
+      p += 1;
+    }
+    const results = readU32(payload, p, payload.length, base);
+    p = results.next;
+    if (results.value !== 0) isBudget = false;
+    p += results.value;
+    if (p > payload.length) throw new InstrumentError("truncated type entry", base + start);
+    if (isBudget && budgetType < 0) budgetType = i;
+    entries.push({ start, end: p, bytes: payload.subarray(start, p) });
+  }
+  if (p !== payload.length) {
+    throw new InstrumentError("trailing bytes in the type section", base + p);
+  }
+  return { count: count.value, entries, budgetType };
+}
+function parseImportSection(payload, base) {
+  const count = readU32(payload, 0, payload.length, base);
+  const entries = [];
+  let p = count.next;
+  let funcImports = 0;
+  let existingBudget = null;
+  for (let i = 0; i < count.value; i += 1) {
+    const start = p;
+    const mod = readName(payload, p, payload.length, base);
+    const field = readName(payload, mod.next, payload.length, base);
+    p = field.next;
+    const kind = readU32(payload, p, payload.length, base);
+    p = kind.next;
+    let typeIdx = -1;
+    if (kind.value === 0) {
+      const type = readU32(payload, p, payload.length, base);
+      typeIdx = type.value;
+      p = type.next;
+      funcImports += 1;
+    } else if (kind.value === 1) {
+      const elemType = payload[p++];
+      if (elemType === void 0) throw new InstrumentError("truncated table import", base + start);
+      const limits = parseLimits(payload, p, payload.length, base);
+      p = limits.next;
+    } else if (kind.value === 2) {
+      const limits = parseLimits(payload, p, payload.length, base);
+      p = limits.next;
+    } else if (kind.value === 3) {
+      p += 2;
+    } else if (kind.value === 4) {
+      p += 1;
+      const type = readU32(payload, p, payload.length, base);
+      p = type.next;
+    } else {
+      throw new InstrumentError("unknown import kind " + kind.value, base + start);
+    }
+    if (p > payload.length) throw new InstrumentError("truncated import entry", base + start);
+    const modName = latin1(mod.value);
+    const fieldName = latin1(field.value);
+    if (modName === IMPORT_MODULE && fieldName === IMPORT_FIELD) {
+      existingBudget = { index: i, kind: kind.value, typeIdx };
+    }
+    entries.push({ start, end: p, bytes: payload.subarray(start, p) });
+  }
+  if (p !== payload.length) {
+    throw new InstrumentError("trailing bytes in the import section", base + p);
+  }
+  return { count: count.value, entries, funcImports, existingBudget };
+}
+function parseLimits(b, p, end, base) {
+  const flags = b[p++];
+  if (flags === void 0) throw new InstrumentError("truncated limits", base + p - 1);
+  if (flags > 7) throw new InstrumentError("unknown limits flags " + flags, base + p - 1);
+  const min = readU32(b, p, end, base);
+  p = min.next;
+  if (flags & 1) {
+    const max = readU32(b, p, end, base);
+    p = max.next;
+  }
+  return { next: p };
+}
+function scanInstruction(b, p, end, base) {
+  const at = p;
+  const op = b[p++];
+  const res = { next: p, loop: false, funcIdx: -1, funcIdxAt: -1, funcIdxEnd: -1 };
+  const ret = (next, loop) => {
+    res.next = next;
+    res.loop = loop === true;
+    return res;
+  };
+  switch (op) {
+    case 0:
+    // unreachable
+    case 1:
+    // nop
+    case 5:
+    // else
+    case 11:
+    // end
+    case 15:
+    // return
+    case 26:
+    // drop
+    case 27:
+      return ret(p);
+    case 2:
+    // block
+    case 4: {
+      p = scanBlockType(b, p, end, base);
+      return ret(p);
+    }
+    case 3: {
+      p = scanBlockType(b, p, end, base);
+      return ret(p, true);
+    }
+    case 12:
+    // br
+    case 13:
+    // br_if
+    case 32:
+    // local.get
+    case 33:
+    // local.set
+    case 34:
+    // local.tee
+    case 35:
+    // global.get
+    case 36:
+    // global.set
+    case 37:
+    // table.get
+    case 38:
+    // table.set
+    case 63:
+    // memory.size
+    case 64:
+    // memory.grow
+    case 213:
+    // br_on_null
+    case 214: {
+      const v = readU32(b, p, end, base);
+      return ret(v.next);
+    }
+    case 14: {
+      const n = readU32(b, p, end, base);
+      p = n.next;
+      for (let i = 0; i <= n.value; i += 1) {
+        const label = readU32(b, p, end, base);
+        p = label.next;
+      }
+      return ret(p);
+    }
+    case 16:
+    // call
+    case 18:
+    // return_call
+    case 210: {
+      const f = readU32(b, p, end, base);
+      res.funcIdx = f.value;
+      res.funcIdxAt = p;
+      res.funcIdxEnd = f.next;
+      return ret(f.next);
+    }
+    case 17:
+    // call_indirect
+    case 19:
+    // return_call_indirect
+    case 20:
+    // call_ref
+    case 21: {
+      const type = readU32(b, p, end, base);
+      p = type.next;
+      if (op === 17 || op === 19) {
+        const table = readU32(b, p, end, base);
+        p = table.next;
+      }
+      return ret(p);
+    }
+    case 28: {
+      const n = readU32(b, p, end, base);
+      p = n.next;
+      for (let i = 0; i < n.value; i += 1) {
+        p += 1;
+      }
+      return ret(p);
+    }
+    case 40:
+    case 41:
+    case 42:
+    case 43:
+    case 44:
+    case 45:
+    case 46:
+    case 47:
+    case 48:
+    case 49:
+    case 50:
+    case 51:
+    case 52:
+    case 53:
+    case 54:
+    case 55:
+    case 56:
+    case 57:
+    case 58:
+    case 59:
+    case 60:
+    case 61:
+    case 62: {
+      const align = readU32(b, p, end, base);
+      const offset = readU32(b, align.next, end, base);
+      return ret(offset.next);
+    }
+    case 65: {
+      const c = readS32(b, p, end, base);
+      return ret(c.next);
+    }
+    case 66: {
+      const start = p;
+      let byte;
+      do {
+        if (p >= end) throw new InstrumentError("truncated i64.const", base + start);
+        byte = b[p++];
+      } while (byte & 128);
+      return ret(p);
+    }
+    case 67: {
+      return ret(p + 4);
+    }
+    case 68: {
+      return ret(p + 8);
+    }
+    case 208: {
+      const t = readS32(b, p, end, base);
+      p = t.next;
+      return ret(p);
+    }
+    case 209:
+    // ref.is_null
+    case 211:
+    // ref.eq
+    case 212:
+      return ret(p);
+    case 31:
+      throw new InstrumentError(
+        "wasm exception handling (try_table) \u2014 a catch_all around a loop head would swallow the budget throw, so this module cannot be killed this way",
+        base + at
+      );
+    case 6:
+    // legacy try
+    case 7:
+      throw new InstrumentError(
+        "legacy wasm exception handling (try/catch) \u2014 same limitation as try_table",
+        base + at
+      );
+    case 8: {
+      const tag = readU32(b, p, end, base);
+      return ret(tag.next);
+    }
+    case 9: {
+      const label = readU32(b, p, end, base);
+      return ret(label.next);
+    }
+    case 10:
+      return ret(p);
+    case 252: {
+      const sub = readU32(b, p, end, base);
+      p = sub.next;
+      let count = 0;
+      if (sub.value === 8) count = 2;
+      else if (sub.value === 9) count = 1;
+      else if (sub.value === 10) count = 2;
+      else if (sub.value === 11) count = 1;
+      else if (sub.value === 12) count = 2;
+      else if (sub.value === 13) count = 1;
+      else if (sub.value === 14) count = 2;
+      else if (sub.value === 15 || sub.value === 16 || sub.value === 17) count = 1;
+      else if (sub.value <= 7) count = 0;
+      else throw new InstrumentError("unknown 0xfc opcode " + sub.value, base + at);
+      for (let i = 0; i < count; i += 1) {
+        const v = readU32(b, p, end, base);
+        p = v.next;
+      }
+      return ret(p);
+    }
+    case 254: {
+      const sub = readU32(b, p, end, base);
+      p = sub.next;
+      if (sub.value === 3) {
+        p += 1;
+      } else if (sub.value <= 2 || sub.value >= 16 && sub.value <= 78) {
+        const align = readU32(b, p, end, base);
+        const offset = readU32(b, align.next, end, base);
+        p = offset.next;
+      } else {
+        throw new InstrumentError("unknown 0xfe opcode " + sub.value, base + at);
+      }
+      return ret(p);
+    }
+    case 253:
+      throw new InstrumentError(
+        "SIMD opcode (0xfd) \u2014 this decoder does not model its immediates, so it refuses instead of corrupting the module",
+        base + at
+      );
+    case 251:
+      throw new InstrumentError("GC opcode (0xfb)", base + at);
+    default: {
+      if (op >= 69 && op <= 196) {
+        return ret(p);
+      }
+      throw new InstrumentError(
+        "unknown opcode 0x" + op.toString(16).padStart(2, "0"),
+        base + at
+      );
+    }
+  }
+}
+function scanBlockType(b, p, end, base) {
+  const first = b[p];
+  if (first === void 0) throw new InstrumentError("truncated block type", base + p);
+  if (SINGLE_BYTE_BLOCKTYPE.has(first)) {
+    return p + 1;
+  }
+  const start = p;
+  let byte;
+  do {
+    if (p >= end) throw new InstrumentError("truncated block type", base + start);
+    byte = b[p++];
+  } while (byte & 128);
+  return p;
+}
+function copyInstruction(b, p, end, out, base, shift, funcImports, stats) {
+  const ins = scanInstruction(b, p, end, base);
+  if (ins.funcIdx >= funcImports) {
+    stats.funcRefsShifted += 1;
+    out.bytes(b.subarray(p, ins.funcIdxAt));
+    out.u32Padded(ins.funcIdx + shift, ins.funcIdxEnd - ins.funcIdxAt);
+    out.bytes(b.subarray(ins.funcIdxEnd, ins.next));
+  } else {
+    out.bytes(b.subarray(p, ins.next));
+  }
+  return { next: ins.next, loop: ins.loop };
+}
+function instrumentCodeBody(body, base, shift, funcImports, budgetIndex, stats) {
+  let p = 0;
+  const end = body.length;
+  const locals = readU32(body, p, end, base);
+  p = locals.next;
+  for (let i = 0; i < locals.value; i += 1) {
+    const n = readU32(body, p, end, base);
+    p = n.next + 1;
+  }
+  if (p > end) throw new InstrumentError("truncated locals declaration", base);
+  const out = new Writer(body.length + 64);
+  out.bytes(body.subarray(0, p));
+  while (p < end) {
+    const before = out.len;
+    const res = copyInstruction(body, p, end, out, base, shift, funcImports, stats);
+    if (res.next <= p) throw new InstrumentError("decoder made no progress", base + p);
+    if (res.loop) {
+      stats.loops += 1;
+      stats.insertedBytes += 3 + lebLength(budgetIndex);
+      out.u8(65);
+      out.u8(1);
+      out.u8(16);
+      out.u32(budgetIndex);
+    }
+    if (out.len === before) throw new InstrumentError("instruction copied nothing", base + p);
+    p = res.next;
+  }
+  if (p !== end) {
+    throw new InstrumentError(
+      "instruction stream did not end on the body boundary",
+      base + p
+    );
+  }
+  return out.result();
+}
+function lebLength(value) {
+  let v = value >>> 0;
+  let n = 1;
+  while (v >= 128) {
+    v >>>= 7;
+    n += 1;
+  }
+  return n;
+}
+function rewriteConstExpr(b, p, end, out, base, stats) {
+  for (; ; ) {
+    const res = copyInstruction(b, p, end, out, base, 1, 0, stats);
+    const wasEnd = b[p] === 11;
+    p = res.next;
+    if (wasEnd) return p;
+  }
+}
+function rewriteNameSection(payload, base, funcImports, stats) {
+  const nameLen = readU32(payload, 0, payload.length, base);
+  if (nameLen.value !== 4 || latin1(payload.subarray(nameLen.next, nameLen.next + 4)) !== "name") {
+    return { dropped: true };
+  }
+  const out = new Writer(payload.length + 64);
+  out.bytes(payload.subarray(0, nameLen.next + 4));
+  let p = nameLen.next + 4;
+  let dropped = false;
+  while (p < payload.length) {
+    const id = payload[p++];
+    const size = readU32(payload, p, payload.length, base);
+    p = size.next;
+    const sub = payload.subarray(p, p + size.value);
+    if (p + size.value > payload.length) return { dropped: true };
+    p += size.value;
+    if (id !== 1 && id !== 2) {
+      out.u8(id);
+      out.u32(sub.length);
+      out.bytes(sub);
+      continue;
+    }
+    try {
+      const rewritten = id === 1 ? remapNameAssoc(sub, base, funcImports, stats) : remapIndirectNames(sub, base, funcImports, stats);
+      out.u8(id);
+      out.u32(rewritten.length);
+      out.bytes(rewritten);
+    } catch {
+      dropped = true;
+    }
+  }
+  return { payload: dropped ? null : out.result(), dropped };
+}
+function remapNameAssoc(payload, base, funcImports, stats) {
+  const count = readU32(payload, 0, payload.length, base);
+  const out = new Writer(payload.length + 16);
+  out.u32(count.value);
+  let p = count.next;
+  for (let i = 0; i < count.value; i += 1) {
+    const idx = readU32(payload, p, payload.length, base);
+    p = idx.next;
+    const name = readName(payload, p, payload.length, base);
+    p = name.next;
+    const next = idx.value >= funcImports ? idx.value + 1 : idx.value;
+    if (next !== idx.value) stats.funcRefsShifted += 1;
+    out.u32(next);
+    out.u32(name.value.length);
+    out.bytes(name.value);
+  }
+  if (p !== payload.length) throw new InstrumentError("trailing bytes in the name subsection", base + p);
+  return out.result();
+}
+function remapIndirectNames(payload, base, funcImports, stats) {
+  const count = readU32(payload, 0, payload.length, base);
+  const out = new Writer(payload.length + 16);
+  out.u32(count.value);
+  let p = count.next;
+  for (let i = 0; i < count.value; i += 1) {
+    const idx = readU32(payload, p, payload.length, base);
+    p = idx.next;
+    const next = idx.value >= funcImports ? idx.value + 1 : idx.value;
+    if (next !== idx.value) stats.funcRefsShifted += 1;
+    out.u32(next);
+    const names = readU32(payload, p, payload.length, base);
+    p = names.next;
+    out.u32(names.value);
+    for (let k = 0; k < names.value; k += 1) {
+      const nIdx = readU32(payload, p, payload.length, base);
+      p = nIdx.next;
+      const nm = readName(payload, p, payload.length, base);
+      p = nm.next;
+      out.u32(nIdx.value);
+      out.u32(nm.value.length);
+      out.bytes(nm.value);
+    }
+  }
+  if (p !== payload.length) {
+    throw new InstrumentError("trailing bytes in the local-name subsection", base + p);
+  }
+  return out.result();
+}
+function rebuildTypeSection(parsed, addBudgetType) {
+  const out = new Writer(64);
+  out.u32(parsed.count + (addBudgetType ? 1 : 0));
+  for (const entry of parsed.entries) out.bytes(entry.bytes);
+  if (addBudgetType) {
+    out.u8(FUNC_FORM);
+    out.u32(1);
+    out.u8(I32);
+    out.u32(0);
+  }
+  return out.result();
+}
+function rebuildImportSection(parsed, budgetTypeIndex) {
+  const out = new Writer(64);
+  out.u32(parsed.count + 1);
+  for (const entry of parsed.entries) out.bytes(entry.bytes);
+  const modBytes = import_buffer.Buffer.from(IMPORT_MODULE, "latin1");
+  const fieldBytes = import_buffer.Buffer.from(IMPORT_FIELD, "latin1");
+  out.u32(modBytes.length);
+  out.bytes(modBytes);
+  out.u32(fieldBytes.length);
+  out.bytes(fieldBytes);
+  out.u32(0);
+  out.u32(budgetTypeIndex);
+  return out.result();
+}
+function rebuildExportSection(payload, base, shift, funcImports, stats) {
+  const count = readU32(payload, 0, payload.length, base);
+  const out = new Writer(payload.length + 8);
+  out.u32(count.value);
+  let p = count.next;
+  for (let i = 0; i < count.value; i += 1) {
+    const name = readName(payload, p, payload.length, base);
+    out.u32(name.value.length);
+    out.bytes(name.value);
+    p = name.next;
+    const kind = payload[p++];
+    out.u8(kind);
+    const idx = readU32(payload, p, payload.length, base);
+    p = idx.next;
+    if (kind === 0 && idx.value >= funcImports) {
+      if (shift !== 1) throw new InstrumentError("unexpected function index shift", base);
+      out.u32(idx.value + 1);
+      stats.funcRefsShifted += 1;
+    } else {
+      out.u32(idx.value);
+    }
+  }
+  if (p !== payload.length) throw new InstrumentError("trailing bytes in export section", base + p);
+  return out.result();
+}
+function rebuildStartSection(payload, base, funcImports, stats) {
+  const idx = readU32(payload, 0, payload.length, base);
+  const out = new Writer(8);
+  if (idx.value >= funcImports) {
+    out.u32(idx.value + 1);
+    stats.funcRefsShifted += 1;
+  } else {
+    out.u32(idx.value);
+  }
+  if (idx.next !== payload.length) throw new InstrumentError("trailing bytes in start section", base);
+  return out.result();
+}
+function rebuildGlobalSection(payload, base, funcImports, stats) {
+  const count = readU32(payload, 0, payload.length, base);
+  const out = new Writer(payload.length + 8);
+  out.u32(count.value);
+  let p = count.next;
+  for (let i = 0; i < count.value; i += 1) {
+    out.u8(payload[p]);
+    out.u8(payload[p + 1]);
+    p += 2;
+    p = rewriteConstExpr(payload, p, payload.length, out, base, stats);
+  }
+  if (p !== payload.length) throw new InstrumentError("trailing bytes in global section", base + p);
+  return out.result();
+}
+function rebuildElementSection(payload, base, funcImports, stats) {
+  const count = readU32(payload, 0, payload.length, base);
+  const out = new Writer(payload.length + 8);
+  out.u32(count.value);
+  let p = count.next;
+  for (let i = 0; i < count.value; i += 1) {
+    const flags = readU32(payload, p, payload.length, base);
+    p = flags.next;
+    out.u32(flags.value);
+    if (flags.value > 7) throw new InstrumentError("unknown element segment flags", base + p);
+    let exprForm = false;
+    if (flags.value === 2 || flags.value === 6) {
+      const table = readU32(payload, p, payload.length, base);
+      out.u32(table.value);
+      p = table.next;
+    }
+    if (flags.value === 0 || flags.value === 2 || flags.value === 4 || flags.value === 6) {
+      p = rewriteConstExpr(payload, p, payload.length, out, base, stats);
+    }
+    if (flags.value === 1 || flags.value === 2 || flags.value === 3) {
+      out.u8(payload[p]);
+      p += 1;
+    } else if (flags.value >= 4) {
+      exprForm = true;
+      if (flags.value === 4) {
+      } else if (payload[p] === 99 || payload[p] === 100) {
+        const ht = readS32(payload, p + 1, payload.length, base);
+        out.bytes(payload.subarray(p, ht.next));
+        p = ht.next;
+      } else {
+        out.u8(payload[p]);
+        p += 1;
+      }
+    }
+    const n = readU32(payload, p, payload.length, base);
+    out.u32(n.value);
+    p = n.next;
+    if (exprForm) {
+      for (let k = 0; k < n.value; k += 1) {
+        p = rewriteConstExpr(payload, p, payload.length, out, base, stats);
+      }
+    } else {
+      for (let k = 0; k < n.value; k += 1) {
+        const f = readU32(payload, p, payload.length, base);
+        p = f.next;
+        if (f.value >= funcImports) {
+          out.u32(f.value + 1);
+          stats.funcRefsShifted += 1;
+        } else {
+          out.u32(f.value);
+        }
+      }
+    }
+  }
+  if (p !== payload.length) throw new InstrumentError("trailing bytes in element section", base + p);
+  return out.result();
+}
+function instrumentModule(input, options = {}) {
+  const started = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const b = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const elapsed = () => {
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    return Math.round((now - started) * 1e3) / 1e3;
+  };
+  const sections = parseSections(b);
+  const typeSection = sections.find((s) => s.id === SECTION.TYPE);
+  if (!typeSection) {
+    return {
+      bytes: b,
+      loops: 0,
+      alreadyInstrumented: false,
+      bytesIn: b.length,
+      bytesOut: b.length,
+      elapsedMs: elapsed(),
+      stats: { loops: 0, funcRefsShifted: 0, insertedBytes: 0, droppedSections: [] }
+    };
+  }
+  const types = parseTypeSection(typeSection.payload, typeSection.start);
+  const importSection = sections.find((s) => s.id === SECTION.IMPORT);
+  const imports = importSection ? parseImportSection(importSection.payload, importSection.start) : { count: 0, entries: [], funcImports: 0, existingBudget: null };
+  let budgetTypeIndex = types.budgetType;
+  let addBudgetType = false;
+  if (imports.existingBudget) {
+    const entry = imports.existingBudget;
+    if (entry.kind === 0 && entry.typeIdx === types.budgetType) {
+      return {
+        bytes: b,
+        loops: null,
+        alreadyInstrumented: true,
+        bytesIn: b.length,
+        bytesOut: b.length,
+        elapsedMs: elapsed(),
+        stats: { loops: 0, funcRefsShifted: 0, insertedBytes: 0, droppedSections: [] }
+      };
+    }
+    throw new InstrumentError(
+      "module already imports env.__budget but not as (i32) -> () (kind " + entry.kind + ", type " + entry.typeIdx + ")",
+      -1
+    );
+  }
+  if (budgetTypeIndex < 0) {
+    budgetTypeIndex = types.count;
+    addBudgetType = true;
+  }
+  const funcImports = imports.funcImports + (options.extraFunctionImports || 0);
+  const budgetIndex = funcImports;
+  const stats = { loops: 0, funcRefsShifted: 0, insertedBytes: 0, droppedSections: [] };
+  const out = new Writer(b.length + 1024 * 1024);
+  for (const m of MAGIC) out.u8(m);
+  out.u8(VERSION & 255);
+  out.u8(VERSION >>> 8 & 255);
+  out.u8(VERSION >>> 16 & 255);
+  out.u8(VERSION >>> 24 & 255);
+  for (const section of sections) {
+    switch (section.id) {
+      case SECTION.TYPE:
+        out.section(SECTION.TYPE, rebuildTypeSection(types, addBudgetType));
+        break;
+      case SECTION.IMPORT:
+        out.section(SECTION.IMPORT, rebuildImportSection(imports, budgetTypeIndex));
+        break;
+      case SECTION.CODE: {
+        const payload = section.payload;
+        const base = section.start;
+        const count = readU32(payload, 0, payload.length, base);
+        const bodies = new Writer(payload.length + 4096);
+        bodies.u32(count.value);
+        let p = count.next;
+        for (let i = 0; i < count.value; i += 1) {
+          const size = readU32(payload, p, payload.length, base);
+          p = size.next;
+          if (p + size.value > payload.length) {
+            throw new InstrumentError("function body " + i + " extends past the code section", base + p);
+          }
+          const body = instrumentCodeBody(
+            payload.subarray(p, p + size.value),
+            base + p,
+            /* shift */
+            1,
+            funcImports,
+            budgetIndex,
+            stats
+          );
+          bodies.u32(body.length);
+          bodies.bytes(body);
+          p += size.value;
+        }
+        if (p !== payload.length) throw new InstrumentError("trailing bytes in the code section", base + p);
+        out.section(SECTION.CODE, bodies.result());
+        break;
+      }
+      case SECTION.EXPORT:
+        out.section(
+          SECTION.EXPORT,
+          rebuildExportSection(section.payload, section.start, 1, funcImports, stats)
+        );
+        break;
+      case SECTION.START:
+        out.section(
+          SECTION.START,
+          rebuildStartSection(section.payload, section.start, funcImports, stats)
+        );
+        break;
+      case SECTION.GLOBAL:
+        out.section(
+          SECTION.GLOBAL,
+          rebuildGlobalSection(section.payload, section.start, funcImports, stats)
+        );
+        break;
+      case SECTION.ELEMENT:
+        out.section(
+          SECTION.ELEMENT,
+          rebuildElementSection(section.payload, section.start, funcImports, stats)
+        );
+        break;
+      case SECTION.CUSTOM: {
+        const nameLen = readU32(section.payload, 0, section.payload.length, section.start);
+        const customName = nameLen.next + nameLen.value <= section.payload.length ? latin1(section.payload.subarray(nameLen.next, nameLen.next + nameLen.value)) : "";
+        if (customName === "name") {
+          const rewritten = rewriteNameSection(
+            section.payload,
+            section.start,
+            funcImports,
+            stats
+          );
+          if (rewritten.payload) {
+            out.section(SECTION.CUSTOM, rewritten.payload);
+          } else {
+            stats.droppedSections.push("name");
+          }
+          break;
+        }
+        out.section(SECTION.CUSTOM, section.payload);
+        break;
+      }
+      default:
+        out.section(section.id, section.payload);
+        break;
+    }
+  }
+  if (!importSection) {
+    throw new InstrumentError("module has no import section to extend", -1);
+  }
+  const bytes = out.result();
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  if (options.validate !== false && typeof WebAssembly.validate === "function" && !WebAssembly.validate(copy)) {
+    throw new InstrumentError(
+      "rewritten module does not validate \u2014 refusing to emit broken bytes",
+      -1
+    );
+  }
+  try {
+    if (options.validate !== false) new WebAssembly.Module(copy);
+  } catch (error) {
+    throw new InstrumentError("rewritten module does not compile: " + (error && error.message ? error.message : String(error)), -1);
+  }
+  return {
+    bytes: copy,
+    loops: stats.loops,
+    alreadyInstrumented: false,
+    bytesIn: b.length,
+    bytesOut: copy.length,
+    elapsedMs: elapsed(),
+    stats
+  };
+}
+function countLoops(input) {
+  const b = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const sections = parseSections(b);
+  const typeSection = sections.find((s) => s.id === SECTION.TYPE);
+  const importSection = sections.find((s) => s.id === SECTION.IMPORT);
+  const imports = importSection ? parseImportSection(importSection.payload, importSection.start) : { funcImports: 0 };
+  const code = sections.find((s) => s.id === SECTION.CODE);
+  if (!code) return 0;
+  const count = readU32(code.payload, 0, code.payload.length, code.start);
+  let loops = 0;
+  let p = count.next;
+  const sink = new Writer(16);
+  const stats = { loops: 0, funcRefsShifted: 0, insertedBytes: 0, droppedSections: [] };
+  for (let i = 0; i < count.value; i += 1) {
+    const size = readU32(code.payload, p, code.payload.length, code.start);
+    p = size.next;
+    const end = p + size.value;
+    let q = p;
+    const locals = readU32(code.payload, q, end, code.start);
+    q = locals.next + 0;
+    for (let k = 0; k < locals.value; k += 1) {
+      const n = readU32(code.payload, q, end, code.start);
+      q = n.next + 1;
+    }
+    while (q < end) {
+      sink.len = 0;
+      const res = copyInstruction(
+        code.payload,
+        q,
+        end,
+        sink,
+        code.start,
+        0,
+        imports.funcImports,
+        stats
+      );
+      if (res.loop) loops += 1;
+      q = res.next;
+    }
+    p = end;
+  }
+  return loops;
+}
+async function wasmOptLoopCount(file) {
+  let spawnSync2;
+  try {
+    ({ spawnSync: spawnSync2 } = await Promise.resolve().then(() => (init_child_process_shim(), child_process_shim_exports)));
+  } catch (error) {
+    return { ok: false, reason: String(error && error.message || error) };
+  }
+  const quoted = "'" + String(file).replace(/'/g, "'\\''") + "'";
+  for (const flags of ["--all-features", ""]) {
+    const checked = spawnSync2(
+      "bash",
+      [
+        "-c",
+        "wasm-opt " + flags + " --print " + quoted + " > /dev/null 2>/tmp/wasm-opt-err"
+      ],
+      { encoding: "utf8" }
+    );
+    if (checked.status !== 0) continue;
+    const counted = spawnSync2(
+      "bash",
+      [
+        "-c",
+        "wasm-opt " + flags + " --print " + quoted + " 2>/dev/null | grep -a -c '(loop'"
+      ],
+      { encoding: "utf8", maxBuffer: 1 << 20 }
+    );
+    const loops = parseInt(String(counted.stdout || "").trim(), 10);
+    if (Number.isInteger(loops) && loops >= 0) return { ok: true, loops };
+    return { ok: false, reason: "wasm-opt loop count failed" };
+  }
+  return { ok: false, reason: "wasm-opt could not parse the module" };
+}
+async function mainCli(fs2) {
+  const args = process.argv.slice(2);
+  let countOnly = false;
+  let input = null;
+  let output = null;
+  let json = false;
+  let crossCheck = true;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--count") countOnly = true;
+    else if (arg === "--json") json = true;
+    else if (arg === "--no-crosscheck") crossCheck = false;
+    else if (!input) input = arg;
+    else if (!output) output = arg;
+    else throw new Error("unexpected argument: " + arg);
+  }
+  if (!input) {
+    console.error("usage: node " + process.argv[1] + " <in.wasm> [out.wasm] [--count] [--json]");
+    process.exit(2);
+  }
+  const bytes = new Uint8Array(fs2.readFileSync(input));
+  if (countOnly) {
+    const loops = countLoops(bytes);
+    console.log(JSON.stringify({ file: input, bytes: bytes.length, loops }, null, 1));
+    return;
+  }
+  let result;
+  try {
+    result = instrumentModule(bytes);
+  } catch (error) {
+    if (error instanceof InstrumentError) {
+      console.error("[instrument-budget] REJECT: " + error.message);
+      if (json) console.log(JSON.stringify({ file: input, rejected: true, reason: error.reason, offset: error.offset }, null, 1));
+      process.exit(3);
+    }
+    throw error;
+  }
+  let cross = null;
+  if (crossCheck && !result.alreadyInstrumented) {
+    cross = await wasmOptLoopCount(input);
+  }
+  const report = {
+    file: input,
+    out: output || null,
+    bytesIn: result.bytesIn,
+    bytesOut: result.bytesOut,
+    alreadyInstrumented: result.alreadyInstrumented === true,
+    loops: result.loops,
+    wasmOptLoops: cross && cross.ok ? cross.loops : null,
+    wasmOptReason: cross && !cross.ok ? cross.reason : null,
+    loopsAgree: cross && cross.ok ? cross.loops === result.loops : null,
+    funcRefsShifted: result.stats.funcRefsShifted,
+    insertedBytes: result.stats.insertedBytes,
+    droppedSections: result.stats.droppedSections || [],
+    elapsedMs: result.elapsedMs,
+    valid: true
+  };
+  if (output) fs2.writeFileSync(output, result.bytes);
+  if (json) console.log(JSON.stringify(report, null, 1));
+  else {
+    if (result.alreadyInstrumented) {
+      console.log("[instrument-budget] " + input + ": already instrumented, copying unchanged (" + result.bytesOut + " bytes)");
+    } else
+      console.log("[instrument-budget] " + input + ": " + result.bytesIn + " -> " + result.bytesOut + " bytes, " + result.loops + " loops (+" + result.stats.insertedBytes + " B), " + result.stats.funcRefsShifted + " function refs shifted, " + result.elapsedMs + " ms" + (cross && cross.ok ? ", wasm-opt agrees: " + (cross.loops === result.loops ? "yes" : "NO (" + cross.loops + ")") : "") + (output ? " -> " + output : ""));
+  }
+  if (cross && cross.ok && cross.loops !== result.loops) {
+    console.error("[instrument-budget] loop count mismatch: decoder " + result.loops + " vs wasm-opt " + cross.loops);
+    process.exitCode = 4;
+  }
+}
+function invokedAsCli() {
+  try {
+    if (typeof process === "undefined" || !Array.isArray(process.argv)) return false;
+    const entry = process.argv[1];
+    if (!entry) return false;
+    if (!/^file:/.test(import.meta.url)) return false;
+    return import.meta.url === new URL("file://" + entry).href || import.meta.url.endsWith(entry);
+  } catch {
+    return false;
+  }
+}
+var MAGIC, VERSION, IMPORT_MODULE, IMPORT_FIELD, SECTION, KNOWN_SECTIONS, SINGLE_BYTE_BLOCKTYPE, I32, FUNC_FORM, InstrumentError, Writer;
+var init_instrument_budget = __esm({
+  "tools/wasm-browser/instrument-budget.mjs"() {
+    init_inject_process();
+    init_inject_buffer();
+    MAGIC = [0, 97, 115, 109];
+    VERSION = 1;
+    IMPORT_MODULE = "env";
+    IMPORT_FIELD = "__budget";
+    SECTION = {
+      CUSTOM: 0,
+      TYPE: 1,
+      IMPORT: 2,
+      FUNCTION: 3,
+      TABLE: 4,
+      MEMORY: 5,
+      GLOBAL: 6,
+      EXPORT: 7,
+      START: 8,
+      ELEMENT: 9,
+      CODE: 10,
+      DATA: 11,
+      DATA_COUNT: 12,
+      TAG: 13
+    };
+    KNOWN_SECTIONS = new Set(Object.values(SECTION));
+    SINGLE_BYTE_BLOCKTYPE = /* @__PURE__ */ new Set([
+      64,
+      127,
+      126,
+      125,
+      124,
+      123,
+      112,
+      111,
+      107,
+      106,
+      105,
+      104,
+      103,
+      102,
+      101
+    ]);
+    I32 = 127;
+    FUNC_FORM = 96;
+    InstrumentError = class extends Error {
+      constructor(message, offset = -1) {
+        super(message + (offset >= 0 ? " at byte offset " + offset : ""));
+        this.name = "InstrumentError";
+        this.reason = message;
+        this.offset = offset;
+      }
+    };
+    Writer = class {
+      constructor(capacity = 256) {
+        this.buf = new Uint8Array(Math.max(16, capacity));
+        this.len = 0;
+      }
+      _ensure(n) {
+        if (this.len + n <= this.buf.length) return;
+        let size = this.buf.length * 2;
+        while (size < this.len + n) size *= 2;
+        const next = new Uint8Array(size);
+        next.set(this.buf.subarray(0, this.len));
+        this.buf = next;
+      }
+      u8(v) {
+        this._ensure(1);
+        this.buf[this.len++] = v & 255;
+      }
+      bytes(src) {
+        this._ensure(src.length);
+        this.buf.set(src, this.len);
+        this.len += src.length;
+      }
+      u32(value) {
+        let v = value >>> 0;
+        this._ensure(5);
+        do {
+          let byte = v & 127;
+          v >>>= 7;
+          if (v !== 0) byte |= 128;
+          this.buf[this.len++] = byte;
+        } while (v !== 0);
+      }
+      /*
+       * `u32` with a *minimum* width.  Compilers sometimes emit overlong LEBs on
+       * purpose (fixed-width slots the linker patches at a known offset), and
+       * this rewriter must not quietly resize them: keep the original width when
+       * the shifted value still fits, widen only when it no longer does.
+       */
+      u32Padded(value, width) {
+        let v = value >>> 0;
+        const min = lebLength(v);
+        const n = Math.max(min, width | 0);
+        if (n > min) {
+          this._ensure(n);
+          for (let i = 0; i < n - 1; i += 1) {
+            this.buf[this.len++] = v & 127 | 128;
+            v = Math.floor(v / 128);
+          }
+          this.buf[this.len++] = v & 127;
+          return;
+        }
+        this.u32(value);
+      }
+      s32(value) {
+        let v = value | 0;
+        this._ensure(5);
+        for (; ; ) {
+          let byte = v & 127;
+          v >>= 7;
+          const done = v === 0 && (byte & 64) === 0 || v === -1 && (byte & 64) !== 0;
+          if (!done) byte |= 128;
+          this.buf[this.len++] = byte;
+          if (done) break;
+        }
+      }
+      section(id, payload) {
+        this.u8(id);
+        this.u32(payload.length);
+        this.bytes(payload);
+      }
+      result() {
+        return this.buf.subarray(0, this.len);
+      }
+    };
+    if (invokedAsCli()) {
+      Promise.all([Promise.resolve().then(() => (init_fs_shim(), fs_shim_exports)), Promise.resolve().then(() => (init_url_shim(), url_shim_exports))]).then(async ([fs2, url]) => {
+        if (!process.argv[1]) return;
+        const entryHref = url.pathToFileURL(process.argv[1]).href;
+        if (import.meta.url !== entryHref) return;
+        await mainCli(fs2.default ?? fs2);
+      }).catch((error) => {
+        console.error("[instrument-budget] fatal: " + (error && error.stack || error));
+        process.exitCode = 1;
+      });
+    }
+  }
+});
 
 // tools/wasm-alpine-pages/browser/entry-worker.mjs
+init_inject_process();
+init_inject_buffer();
+
+// tools/wasm-alpine-pages/browser/globals-install.mjs
+init_inject_process();
+init_inject_buffer();
+var import_buffer2 = __toESM(require_buffer(), 1);
+init_process_shim();
+if (typeof globalThis !== "undefined") {
+  if (!globalThis.Buffer) globalThis.Buffer = import_buffer2.Buffer;
+  globalThis.process = processShim;
+}
+
+// tools/wasm-alpine-pages/browser/entry-worker.mjs
+init_fs_shim();
 init_process_shim();
 init_tty_state();
 init_tty_layout();
@@ -15252,33 +16526,16 @@ function randomBytes(size) {
 }
 var crypto_shim_default = { randomBytes };
 
-// tools/wasm-alpine-pages/browser/child-process-shim.mjs
-init_inject_process();
-init_inject_buffer();
-var empty = () => new Uint8Array(0);
-function spawnSync(command) {
-  const error = new Error(
-    "spawnSync is not available in the browser spike: " + String(command)
-  );
-  error.code = "ENOSYS";
-  return {
-    pid: 0,
-    status: 127,
-    signal: null,
-    output: [null, empty(), empty()],
-    stdout: empty(),
-    stderr: empty(),
-    error
-  };
-}
-
 // tools/wasm-linux/linux-host.mjs
+init_child_process_shim();
+init_fs_shim();
 var import_node_path2 = __toESM(require_path_browserify(), 1);
 init_url_shim();
 
 // tools/wasm-linux/vfs.mjs
 init_inject_process();
 init_inject_buffer();
+init_fs_shim();
 var import_node_path = __toESM(require_path_browserify(), 1);
 var errno = Object.freeze({
   EPERM: 1,
@@ -16555,6 +17812,7 @@ var MAP_PRIVATE = 2;
 var MAP_ANONYMOUS = 32;
 var MAP_ALLOWED = MAP_PRIVATE | MAP_ANONYMOUS;
 var DEBUG = process.env.WASM_LINUX_DEBUG === "1";
+var BUDGET_QUANTUM = 1 << 14;
 var KSTAT_SIZE = 104;
 var UTSNAME_SIZE = 390;
 var TERMIOS_SIZE = 60;
@@ -16730,6 +17988,13 @@ var ExecRequest = class extends Error {
     super("guest execve request");
     this.name = "ExecRequest";
     this.req = req;
+  }
+};
+var BudgetExceeded = class extends Error {
+  constructor(reason) {
+    super("budget: " + reason);
+    this.name = "BudgetExceeded";
+    this.reason = reason;
   }
 };
 function asI32(value) {
@@ -17106,8 +18371,88 @@ function runWasm(wasmPath, options = {}) {
   const guestEnv = options.env ?? {};
   const verbose = options.verbose ?? true;
   const hostExec = options.hostExec ?? null;
-  const bytes = fs_shim_default.readFileSync(wasmPath);
-  const module = new WebAssembly.Module(bytes);
+  const instrumentBytes = typeof options.instrument === "function" ? options.instrument : null;
+  const budgetSink = options.budgetSink && typeof options.budgetSink === "object" ? options.budgetSink : null;
+  const moduleCache = /* @__PURE__ */ new Map();
+  function recordBudget(kind, detail) {
+    if (!budgetSink) return;
+    budgetSink.exec = budgetSink.exec || {
+      path: "absent",
+      modules: [],
+      failures: [],
+      loops: 0,
+      elapsedMs: 0
+    };
+    const exec = budgetSink.exec;
+    if (kind === "instrumented") {
+      exec.path = "instrumented";
+      exec.loops += detail.loops | 0;
+      exec.elapsedMs += detail.elapsedMs | 0;
+      exec.modules.push({
+        path: detail.path,
+        loops: detail.loops | 0,
+        bytesIn: detail.bytesIn,
+        bytes: detail.bytesOut,
+        elapsedMs: detail.elapsedMs | 0
+      });
+    } else if (kind === "fallback") {
+      exec.path = exec.path === "instrumented" ? "fallback" : "fallback";
+      exec.failures.push(detail);
+    }
+  }
+  function loadModule(hostPath, fallbackRead) {
+    let stat = null;
+    try {
+      stat = fs_shim_default.statSync(hostPath);
+    } catch {
+      stat = null;
+    }
+    if (stat && !stat.isFile()) stat = null;
+    const cached = stat ? moduleCache.get(hostPath) : null;
+    if (cached && stat && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+      return cached;
+    }
+    const original = fallbackRead();
+    if (!instrumentBytes) return { bytes: original, module: null, kind: "absent" };
+    const startedAt2 = Date.now();
+    let entry;
+    try {
+      const result = instrumentBytes(original);
+      const compiled = new WebAssembly.Module(result.bytes);
+      entry = {
+        size: stat ? stat.size : original.length,
+        mtimeMs: stat ? stat.mtimeMs : 0,
+        bytes: result.bytes,
+        module: compiled,
+        kind: "instrumented"
+      };
+      recordBudget("instrumented", {
+        path: hostPath,
+        loops: result.alreadyInstrumented ? 0 : result.loops,
+        bytesIn: result.bytesIn,
+        bytesOut: result.bytesOut,
+        elapsedMs: Date.now() - startedAt2
+      });
+    } catch (error) {
+      entry = {
+        size: stat ? stat.size : original.length,
+        mtimeMs: stat ? stat.mtimeMs : 0,
+        bytes: original,
+        module: null,
+        kind: "fallback"
+      };
+      recordBudget("fallback", {
+        path: hostPath,
+        reason: String(error && (error.reason || error.message) || error),
+        offset: Number.isInteger(error && error.offset) ? error.offset : null
+      });
+    }
+    if (stat) moduleCache.set(hostPath, entry);
+    return entry;
+  }
+  const loaded = loadModule(wasmPath, () => fs_shim_default.readFileSync(wasmPath));
+  const bytes = loaded.bytes;
+  const module = loaded.module ?? new WebAssembly.Module(bytes);
   const imports = WebAssembly.Module.imports(module);
   const exports = WebAssembly.Module.exports(module);
   const vfs = new Vfs({
@@ -17143,6 +18488,9 @@ function runWasm(wasmPath, options = {}) {
   const host = {
     processes: /* @__PURE__ */ new Map(),
     nextPid: 2,
+    // Absolute wall-clock deadline for the whole run (0 = none).  Enforced
+    // by env.__budget, i.e. only for instrumented modules.
+    deadlineMs: options.deadlineMs ?? (options.timeoutMs ? Date.now() + options.timeoutMs : 0),
     // Forked/exec'd children are *runnable*, not running: the guest is
     // single-threaded, so a blocking pipe read or wait4 on this host
     // cooperatively advances them instead of pretending they finished.
@@ -17480,8 +18828,12 @@ function runWasm(wasmPath, options = {}) {
     for (const candidate of [req.path, execResolvePath(proc, req, env)]) {
       try {
         const target = proc.vfs.resolve(-100, candidate);
-        bytes2 = fs_shim_default.readFileSync(target.hostPath);
-        module2 = new WebAssembly.Module(bytes2);
+        const prepared = loadModule(
+          target.hostPath,
+          () => fs_shim_default.readFileSync(target.hostPath)
+        );
+        bytes2 = prepared.bytes;
+        module2 = prepared.module ?? new WebAssembly.Module(bytes2);
         guestPath = candidate;
         execPath = target.guestPath ?? candidate;
         break;
@@ -17532,6 +18884,7 @@ function runWasm(wasmPath, options = {}) {
       let code = 0;
       let signal = 0;
       let replaced = false;
+      proc.budget.edges = 0;
       const cpuStart = process.hrtime.bigint();
       try {
         proc.start();
@@ -17539,7 +18892,10 @@ function runWasm(wasmPath, options = {}) {
       } catch (err) {
         if (err instanceof GuestExit) code = err.code;
         else if (err instanceof SignalTermination) signal = err.signal;
-        else if (err instanceof ExecRequest) {
+        else if (err instanceof BudgetExceeded) {
+          signal = 9;
+          proc.killedByBudget = err.reason;
+        } else if (err instanceof ExecRequest) {
           runExec(proc, err.req);
           replaced = true;
         } else if (proc.pid !== 1) {
@@ -17680,6 +19036,12 @@ function runWasm(wasmPath, options = {}) {
       waiters: /* @__PURE__ */ new Set(),
       exitCode: null,
       reaped: false,
+      // H1 budget state.  Per process: `edges` counts back edges since
+      // the last poll, `spentEdges` is the honest monotonic total the
+      // page shows, and `killed` keeps a decision from being undone by
+      // the next syscall reset.
+      budget: { edges: 0, spentEdges: 0, polls: 0, killed: false, reason: null },
+      killedByBudget: null,
       instance: null,
       ex: null
     };
@@ -20101,6 +21463,68 @@ function runWasm(wasmPath, options = {}) {
       return n;
     }
     function syscall(nr, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0) {
+      if (typeof nr !== "bigint") {
+        return syscallImpl(nr, a1, a2, a3, a4, a5, a6);
+      }
+      return BigInt(syscallX64(nr, a1, a2, a3, a4, a5, a6));
+    }
+    function syscallX64(nr, a1, a2, a3, a4, a5, a6) {
+      void a5;
+      void a6;
+      host.sched.syscalls++;
+      if (asyncify && proc.ex.asyncify_get_state() === 2) {
+        proc.ex.asyncify_stop_rewind();
+      }
+      const n = Number(BigInt.asIntN(64, nr));
+      const num = (v) => Number(BigInt.asIntN(64, v));
+      try {
+        switch (n) {
+          case 0:
+            return sysRead(num(a1), num(a2), num(a3));
+          case 1:
+            return sysWrite(num(a1), num(a2), num(a3));
+          case 3:
+            return sysClose(num(a1));
+          case 8:
+            return Number(vfs2.llseek(num(a1), BigInt.asIntN(64, a2), num(a3)));
+          case 39:
+          // getpid
+          case 186:
+            return proc.pid;
+          case 53:
+            return sysSocketpair(num(a1), num(a2), num(a3), num(a4));
+          case 60:
+          // exit
+          case 231:
+            throw new GuestExit(num(a1) & 255);
+          case 72:
+            return sysFcntl(num(a1), num(a2), num(a3));
+          case 79:
+            return sysGetcwd(num(a1), num(a2));
+          case 96:
+            return sysGettimeofday(num(a1));
+          case 228:
+            return sysClockGettime64(num(a1), num(a2));
+          case 257:
+            return vfs2.openat(
+              num(a1),
+              readGuestString(num(a2)),
+              num(a3),
+              num(a4)
+            );
+          case 263:
+            return vfs2.unlinkat(num(a1), readGuestString(num(a2)), num(a3));
+          default:
+            return -errno.ENOSYS;
+        }
+      } catch (err) {
+        if (err instanceof GuestExit || err instanceof ExecRequest || err instanceof SignalTermination || err instanceof BudgetExceeded) throw err;
+        if (err instanceof VfsError) return -err.errno;
+        if (err instanceof RangeError) return -errno.EFAULT;
+        return -hostErrno(err);
+      }
+    }
+    function syscallImpl(nr, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0) {
       host.sched.syscalls++;
       if (asyncify && proc.ex.asyncify_get_state() === 2) {
         proc.ex.asyncify_stop_rewind();
@@ -20121,7 +21545,7 @@ function runWasm(wasmPath, options = {}) {
         }
         return dispatch(asI32(nr), a1, a2, a3, a4, a5, a6);
       } catch (err) {
-        if (err instanceof GuestExit || err instanceof ExecRequest || err instanceof SignalTermination) throw err;
+        if (err instanceof GuestExit || err instanceof ExecRequest || err instanceof SignalTermination || err instanceof BudgetExceeded) throw err;
         if (err instanceof VfsError && err.signal !== void 0) {
           const sent = sysSignalSend(err.signal, proc.pid, 0);
           if (sent < 0) return sent;
@@ -20135,7 +21559,60 @@ function runWasm(wasmPath, options = {}) {
           console.error(`[linux-host] syscall ${asI32(nr)} -> -${code}: ${err?.message ?? err}`);
         }
         return -code;
+      } finally {
+        proc.budget.edges = 0;
       }
+    }
+    function budgetPoll() {
+      const budget = proc.budget;
+      budget.edges = 0;
+      budget.polls += 1;
+      budget.spentEdges += BUDGET_QUANTUM;
+      if (typeof fs_shim_default.publishBudgetEdges === "function") {
+        try {
+          fs_shim_default.publishBudgetEdges(budget.spentEdges);
+        } catch {
+        }
+      }
+      if (budget.killed) throw new BudgetExceeded(budget.reason || "killed");
+      if (host.deadlineMs && Date.now() >= host.deadlineMs) {
+        budget.killed = true;
+        budget.reason = "timeout";
+        throw new BudgetExceeded("run --timeout expired");
+      }
+      if (typeof fs_shim_default.takeBudgetKill === "function") {
+        let kill = false;
+        try {
+          kill = fs_shim_default.takeBudgetKill() === true;
+        } catch {
+          kill = false;
+        }
+        if (kill) {
+          budget.killed = true;
+          budget.reason = "kill requested";
+          throw new BudgetExceeded("kill requested by the page");
+        }
+      }
+      if (typeof fs_shim_default.takePendingInterruptSync === "function") {
+        let pending = false;
+        try {
+          pending = fs_shim_default.takePendingInterruptSync() === true;
+        } catch {
+          pending = false;
+        }
+        if (pending) {
+          const sent = sysSignalSend(2, proc.pid, 0);
+          if (sent < 0 && DEBUG) {
+            console.error("[linux-host] budget SIGINT -> " + sent);
+          }
+        }
+      }
+    }
+    function budgetImport(n) {
+      const budget = proc.budget;
+      budget.edges += asI32(n) || 0;
+      if (budget.edges < BUDGET_QUANTUM) return;
+      budgetPoll();
     }
     function forkImport() {
       if (!asyncify) {
@@ -20169,6 +21646,13 @@ function runWasm(wasmPath, options = {}) {
       return -1;
     }
     instance = new WebAssembly.Instance(module2, {
+      /*
+       * H1: the rewriter adds `(import "env" "__budget" (func (param i32)))`
+       * and one `call` per loop back edge.  Extra import namespaces are
+       * legal, so every module gets the same object whether or not it was
+       * instrumented; an instrumented module simply calls it.
+       */
+      env: { __budget: budgetImport },
       linux: {
         syscall,
         get_thread_area: getThreadArea,
@@ -20241,10 +21725,12 @@ function runWasm(wasmPath, options = {}) {
   }
   return finalRoot.termSignal ? 128 + finalRoot.termSignal : finalRoot.exitCode ?? 0;
 }
-var invokedAsCli = process.argv[1] && import.meta.url === pathToFileURL(import_node_path2.default.resolve(process.argv[1])).href;
-if (invokedAsCli) {
+var invokedAsCli2 = process.argv[1] && import.meta.url === pathToFileURL(import_node_path2.default.resolve(process.argv[1])).href;
+if (invokedAsCli2) {
   const args = process.argv.slice(2);
   let root = process.env.WASM_LINUX_ROOT ?? process.cwd();
+  let timeoutMs = 0;
+  let instrument = false;
   let moduleArg = null;
   const guestArgs = [];
   for (let i = 0; i < args.length; i++) {
@@ -20258,21 +21744,48 @@ if (invokedAsCli) {
         root = arg.slice("--root=".length);
         continue;
       }
+      if (arg === "--instrument") {
+        instrument = true;
+        continue;
+      }
+      if (arg === "--timeout") {
+        timeoutMs = Number(args[++i]);
+        continue;
+      }
+      if (arg.startsWith("--timeout=")) {
+        timeoutMs = Number(arg.slice("--timeout=".length));
+        continue;
+      }
       moduleArg = arg;
       continue;
     }
     guestArgs.push(arg);
   }
   if (!moduleArg) {
-    console.error("usage: node tools/wasm-linux/linux-host.mjs [--root DIR] <module.wasm> [args...]");
+    console.error(
+      "usage: node tools/wasm-linux/linux-host.mjs [--root DIR] [--timeout MS] <module.wasm> [args...]"
+    );
     process.exit(2);
   }
   try {
+    let instrumenter = null;
+    if (instrument) {
+      const mod = await Promise.resolve().then(() => (init_instrument_budget(), instrument_budget_exports));
+      instrumenter = (bytes) => mod.instrumentModule(bytes, { validate: true });
+    }
+    const budgetSink = {};
     const code = runWasm(import_node_path2.default.resolve(moduleArg), {
       root,
       argv: [import_node_path2.default.basename(moduleArg), ...guestArgs],
+      instrument: instrumenter,
+      budgetSink,
+      timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0,
       verbose: process.env.WASM_LINUX_HOST_QUIET !== "1"
     });
+    if (instrument && budgetSink.exec) {
+      const b = budgetSink.exec;
+      process.stderr.write("[linux-host] budget: " + b.path + ", " + b.modules.length + " module(s), " + b.loops + " loops, " + b.elapsedMs + " ms" + (b.failures.length ? ", refused " + b.failures.length + ": " + b.failures.map((f) => f.path + " (" + f.reason + ")").join("; ") : "") + "\n");
+    }
     process.exitCode = code;
   } catch (err) {
     console.error(err?.stack ?? String(err));
@@ -20281,6 +21794,7 @@ if (invokedAsCli) {
 }
 
 // tools/wasm-alpine-pages/browser/entry-worker.mjs
+init_instrument_budget();
 var startedAt = Date.now();
 var GUEST_LS_COLORS = "rs=0:di=01;34:ln=01;36:mh=00:pi=40;33:so=01;35:do=01;35:bd=40;33;01:cd=40;33;01:or=40;31;01:mi=00:su=37;41:sg=30;43:ca=30;41:tw=30;42:ow=34;42:st=37;44:ex=01;32";
 var GUEST_ENV = {
@@ -20467,6 +21981,68 @@ async function installImage(manifest, baseUrl) {
     source: manifest.source || "unknown"
   };
 }
+var WASM_MAGIC = [0, 97, 115, 109];
+function looksLikeWasm(bytes) {
+  return bytes.byteLength > 8 && WASM_MAGIC.every((byte, index) => bytes[index] === byte);
+}
+function instrumentImage(manifest) {
+  const modules = [];
+  const failures = [];
+  let loops = 0;
+  let spentMs = 0;
+  for (const entry of manifest.entries) {
+    if (entry.kind !== "file") continue;
+    let original;
+    try {
+      original = fs_shim_default.readFileSync(entry.path);
+    } catch {
+      continue;
+    }
+    if (!looksLikeWasm(original)) continue;
+    const startedAt2 = Date.now();
+    try {
+      const result = instrumentModule(original, { validate: true });
+      const elapsedMs = Date.now() - startedAt2;
+      spentMs += elapsedMs;
+      if (result.alreadyInstrumented) {
+        modules.push({
+          path: entry.path,
+          loops: 0,
+          bytes: original.byteLength,
+          elapsedMs,
+          already: true
+        });
+        continue;
+      }
+      fs_shim_default.writeFileSync(entry.path, result.bytes);
+      loops += result.loops;
+      modules.push({
+        path: entry.path,
+        loops: result.loops,
+        bytesIn: result.bytesIn,
+        bytes: result.bytesOut,
+        elapsedMs
+      });
+    } catch (error) {
+      failures.push({
+        path: entry.path,
+        reason: String(error && (error.reason || error.message) || error),
+        offset: Number.isInteger(error && error.offset) ? error.offset : null
+      });
+    }
+  }
+  const shell = modules.find((m) => m.path === "/bin/busybox") ?? modules.find((m) => m.path.endsWith("busybox"));
+  const report = {
+    path: shell ? "instrumented" : failures.length ? "fallback" : "absent",
+    modules,
+    failures,
+    loops,
+    elapsedMs: spentMs,
+    shell: shell ? shell.path : null,
+    shellLoops: shell ? shell.loops | 0 : 0
+  };
+  return report;
+}
 async function main() {
   post({ type: "stage", stage: "worker-start", env: WORKER_ENV });
   const config = await Promise.race([
@@ -20477,9 +22053,9 @@ async function main() {
   ]);
   const views = attachTty(attachTtyViews(config.sab));
   const ctrl = views.ctrl;
-  Atomics.store(ctrl, TTY_INDEX.COLS, Math.max(20, Number(config.cols) || 80));
-  Atomics.store(ctrl, TTY_INDEX.ROWS, Math.max(4, Number(config.rows) || 24));
-  Atomics.store(ctrl, TTY_INDEX.GUEST_STATE, 0);
+  Atomics.store(ctrl, TTY_INDEX2.COLS, Math.max(20, Number(config.cols) || 80));
+  Atomics.store(ctrl, TTY_INDEX2.ROWS, Math.max(4, Number(config.rows) || 24));
+  Atomics.store(ctrl, TTY_INDEX2.GUEST_STATE, 0);
   setTtyObserver((stats2) => {
     wakeOutput(ctrl);
     publishStats(stats2, false);
@@ -20490,6 +22066,9 @@ async function main() {
     cols: ttyColumns(),
     rows: ttyRows(),
     sabBytes: config.sab.byteLength,
+    /* The page verifies these against its own import.  CTRL_BYTES grew
+     * from 64 to 72 when OUT_NOTIFY/WORKER_BEAT were appended; a cached
+     * half of the pair must fail loudly, not read the wrong words. */
     ctrlInts: TTY_LAYOUT.ctrlInts,
     ctrlBytes: TTY_LAYOUT.ctrlBytes
   });
@@ -20562,8 +22141,30 @@ async function main() {
       "/bin/busybox did not read back the image: " + probe.busyboxBytes + " vs " + (installed.busybox && installed.busybox.bytes)
     );
   }
+  const budget = instrumentImage(manifest);
+  post({
+    type: "stage",
+    stage: "budget",
+    budget: {
+      path: budget.path,
+      shell: budget.shell,
+      loops: budget.loops,
+      shellLoops: budget.shellLoops,
+      modules: budget.modules,
+      failures: budget.failures,
+      elapsedMs: budget.elapsedMs
+    }
+  });
+  if (budget.path !== "instrumented") {
+    post({
+      type: "stage",
+      stage: "budget-fallback",
+      warning: "no loop instrumentation: " + JSON.stringify(budget.failures) + "; a spinning guest can only be recovered by terminating the Worker",
+      budget: { path: budget.path, failures: budget.failures }
+    });
+  }
   __setGuestRoot("/");
-  Atomics.store(ctrl, TTY_INDEX.GUEST_STATE, 1);
+  Atomics.store(ctrl, TTY_INDEX2.GUEST_STATE, 1);
   post({
     type: "stage",
     stage: "shell-starting",
@@ -20574,11 +22175,14 @@ async function main() {
       argv: ["/bin/sh"],
       env: GUEST_ENV,
       hostExec: { enabled: false },
-      net: bridge.ready
+      net: bridge.ready,
+      budget: budget.path,
+      budgetLoops: budget.loops
     }
   });
   let rc = 1;
   let error = null;
+  const budgetSink = {};
   try {
     rc = runWasm("/bin/sh", {
       root: "/",
@@ -20591,15 +22195,20 @@ async function main() {
       // Real AF_INET via the nested worker when its handshake succeeded;
       // absent keeps the host's loopback-only datagram model.
       net: bridge.net ?? void 0,
+      /* H1: rewrite loop back edges on the loader, not just on the image.
+       * Without this an `apk add`ed app would run un-instrumented and
+       * could never be killed. */
+      instrument: (bytes) => instrumentModule(bytes, { validate: true }),
+      budgetSink,
       verbose: false
     });
   } catch (err) {
     error = failureText(err);
     rc = 1;
   }
-  Atomics.store(ctrl, TTY_INDEX.GUEST_STATE, 2);
-  Atomics.store(ctrl, TTY_INDEX.OUT_CLOSED, 1);
-  Atomics.notify(ctrl, TTY_INDEX.OUT_CLOSED);
+  Atomics.store(ctrl, TTY_INDEX2.GUEST_STATE, 2);
+  Atomics.store(ctrl, TTY_INDEX2.OUT_CLOSED, 1);
+  Atomics.notify(ctrl, TTY_INDEX2.OUT_CLOSED);
   const stats = ttyStats();
   publishStats(stats, true);
   const finalNet = netStats(true);
@@ -20611,6 +22220,16 @@ async function main() {
     type: "exit",
     rc,
     error,
+    budget: {
+      path: budget.path,
+      shell: budget.shell,
+      loops: budget.loops,
+      failures: budget.failures,
+      elapsedMs: budget.elapsedMs,
+      tty: ttyStats().budgetEdges,
+      /* What the execve-time loader did after boot (apk-installed apps). */
+      exec: budgetSink.exec || null
+    },
     stats,
     net: finalNet,
     hostStdout: __hostStdout(),

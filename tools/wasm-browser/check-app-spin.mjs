@@ -82,6 +82,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { startPagesServer } from './serve-pages.mjs';
+/* The two halves of the H1 contract, imported from the shipped sources: the
+ * rewriter must refuse what it cannot model, and the host must then keep the
+ * ORIGINAL bytes (fallback) instead of failing to run the app. */
+import { instrumentModule } from './instrument-budget.mjs';
+import { runWasm } from '../wasm-linux/linux-host.mjs';
 /* The layout the page/Worker must agree on, imported from the page source (not
  * duplicated here) so this check fails if the SAB contract drifts. */
 import { TTY_LAYOUT as ALPINE_LAYOUT } from '../../web/alpine/tty-layout.mjs';
@@ -705,6 +710,9 @@ const MAIN_TICKS_EXPR = 'window.__SPIN_TICKS || 0';
 /* 3. web/alpine: wasm32 user app, same Worker as the shell                */
 /* ====================================================================== */
 
+const ALPINE_PAGE_SOURCE = fs.readFileSync(
+	path.join(REPO, 'web', 'alpine', 'alpine-page.js'), 'utf8');
+const ALPINE_ASSET_VERSION = (ALPINE_PAGE_SOURCE.match(/ASSET_VERSION = '([^']+)'/) || [])[1] || '?';
 const ALPINE_STATUS = 'window.__ALPINE && window.__ALPINE.status ? window.__ALPINE.status() : null';
 const ALPINE_SCREEN = 'window.__ALPINE && window.__ALPINE.screenText ? window.__ALPINE.screenText() : ""';
 const ALPINE_LOCAL = 'window.__ALPINE && window.__ALPINE.localEchoText ? window.__ALPINE.localEchoText() : ""';
@@ -743,6 +751,7 @@ const ALPINE_LIVENESS = `(() => {
 	const el = document.getElementById('wedge');
 	const text = document.getElementById('wedge-text');
 	const btn = document.getElementById('wedge-restart');
+	const kill = document.getElementById('wedge-kill');
 	const s = (window.__ALPINE && window.__ALPINE.status) ? window.__ALPINE.status() : {};
 	return {
 		hasWedgeEl: !!el,
@@ -750,6 +759,9 @@ const ALPINE_LIVENESS = `(() => {
 		text: text ? text.textContent : null,
 		hasButton: !!btn,
 		buttonText: btn ? btn.textContent.trim() : null,
+		hasKill: !!kill,
+		killVisible: kill ? kill.hidden === false : false,
+		killText: kill ? kill.textContent.trim() : null,
 		stallMs: s.stallMs,
 		pumpMs: s.pumpMs,
 		wedge: s.wedge || null,
@@ -905,28 +917,29 @@ async function measureAlpine(apps) {
 				unreadInput: s.unreadInput, mainTicks: ticks,
 				banner: hud.banner, hudStage: hud.stage, hudBytes: hud.bytes,
 				noticeVisible: live.visible, noticeText: live.text, wedge: live.wedge,
+				budgetSpent: s.budgetSpent, budgetPath: s.budgetPath,
+				budgetLoops: s.budgetLoops, budgetInstallMs: s.budgetInstallMs,
 			});
 			if (at >= 2 && !typedAt) {
 				typedAt = Date.now();
-				/* bytes the page echoes locally but the guest never reads: the
-				 * watchdog trigger. */
-				await alpineType(chrome.cdp, 'echo NEVERREAD');
+				/* A full line the page sends into the ring but the spinning app
+				 * never reads: the watchdog trigger, and the typeahead the shell
+				 * will run once the spin is gone.  `$?` is the killed job's status,
+				 * so the line itself reports the honest signal number. */
+				await alpineType(chrome.cdp, 'echo RC=$?');
 				const local = String(await evalInPage(chrome.cdp, ALPINE_LOCAL));
-				samples[samples.length - 1].localEcho = local.includes('echo NEVERREAD');
+				samples[samples.length - 1].localEcho = local.includes('echo RC=$?');
 				await alpineType(chrome.cdp, '\r');
 				await sleep(300);
-				/* ^C, ^\, ^Z through the page's real input path */
-				const beforeCtrl = await evalInPage(chrome.cdp, ALPINE_STATUS);
-				await alpineType(chrome.cdp, '\x03');
-				const afterCtrl = await evalInPage(chrome.cdp, ALPINE_STATUS);
-				const localCtrl = String(await evalInPage(chrome.cdp, ALPINE_LOCAL));
+				/* ^\ and ^Z through the page's real input path: the page has no
+				 * VQUIT/VSUSP and no job control, so it must explain them and
+				 * write nothing into the ring.  (^C is measured separately below:
+				 * with an instrumented image it is a real signal now.) */
+				const beforeBs = await evalInPage(chrome.cdp, ALPINE_STATUS);
 				await alpineType(chrome.cdp, '\x1c\x1a');
 				const afterBs = await evalInPage(chrome.cdp, ALPINE_STATUS);
 				samples[samples.length - 1].ctrl = {
-					ctrlCechoed: localCtrl.includes('^C'),
-					ctrlCguestInDelta: afterCtrl.guestInBytes - beforeCtrl.guestInBytes,
-					ctrlCreadDelta: afterCtrl.readCalls - beforeCtrl.readCalls,
-					ctrlBackslashZguestInDelta: afterBs.guestInBytes - afterCtrl.guestInBytes,
+					ctrlBackslashZguestInDelta: afterBs.guestInBytes - beforeBs.guestInBytes,
 					state: afterBs.state,
 				};
 			}
@@ -958,6 +971,8 @@ async function measureAlpine(apps) {
 			visible: live.visible,
 			text: live.text,
 			buttonText: live.buttonText,
+			killVisible: live.killVisible,
+			killText: live.killText,
 			stallMs: live.stallMs,
 			wedge: live.wedge,
 			beatAgeMs: live.beatAgeMs,
@@ -985,12 +1000,28 @@ async function measureAlpine(apps) {
 		ok(out.guestTextFrozen === true,
 			'web/alpine: no prompt and no command output appear while the app spins');
 		const ctrl = typed.ctrl || {};
-		/* This part genuinely cannot be fixed: a loop that makes no syscall has
-		 * no host poll point, so 0x03 stays queued and never becomes SIGINT. */
-		ok(ctrl.ctrlCechoed === true && ctrl.ctrlCguestInDelta === 0 &&
-			ctrl.ctrlCreadDelta === 0,
-			'web/alpine: Ctrl+C is echoed, written to the ring and NOT delivered to a ' +
-			'call-free spin (no syscall = no signal point) -- only a restart can end it');
+		const budgetAtStart = Number(first.budgetSpent) | 0;
+		const budgetAtEnd = Number(last.budgetSpent) | 0;
+		out.budget = {
+			spentStart: budgetAtStart,
+			spentEnd: budgetAtEnd,
+			advancing: budgetAtEnd > budgetAtStart,
+			path: last.budgetPath,
+			loops: last.budgetLoops,
+			installMs: last.budgetInstallMs,
+		};
+		log('budget while the app spins: path=' + out.budget.path +
+			' loops=' + out.budget.loops + ', back edges ' + budgetAtStart +
+			' -> ' + budgetAtEnd + ' (advancing=' + out.budget.advancing + ')');
+		/* H1: the image really is instrumented (the Worker rewrote it before the
+		 * shell started) and the check is really running inside the call-free
+		 * loop -- this is what makes the kill below possible at all. */
+		ok(out.budget.path === 'instrumented' && out.budget.loops > 0,
+			'web/alpine: the shipped image is instrumented at load (' +
+			out.budget.loops + ' loop back edges, ' + out.budget.installMs + ' ms)');
+		ok(out.budget.advancing === true,
+			'web/alpine: env.__budget really runs inside the call-free spin (' +
+			budgetAtStart + ' -> ' + budgetAtEnd + ' back edges counted)');
 		ok(ctrl.ctrlBackslashZguestInDelta === 0,
 			'web/alpine: Ctrl+\\ and Ctrl+Z are still not delivered (no VQUIT/VSUSP, no job control)');
 		ok(out.notice.visible === true,
@@ -1008,11 +1039,86 @@ async function measureAlpine(apps) {
 			out.notice.wedge.seconds >= 4,
 			'web/alpine: the notice state carries the live age and queued byte count (' +
 			JSON.stringify(out.notice.wedge) + ')');
-		ok(out.notice.wedge && out.notice.wedge.interrupt === true,
-			'web/alpine: the notice says the queued ^C itself could not be delivered');
+		ok(out.notice.wedge && out.notice.wedge.instrumented === true &&
+			/条回边/.test(String(out.notice.text)),
+			'web/alpine: the notice reports the back edges the in-process check has ' +
+			'seen, so the user can tell a live check from a dead Worker (' +
+			JSON.stringify(out.notice.text) + ')');
 		ok(out.notice.beatAgeMs >= 4000 && out.notice.unreadInput > 0,
 			'web/alpine: status() exposes the frozen beat age (' + out.notice.beatAgeMs +
 			' ms) and the queued bytes (' + out.notice.unreadInput + ' B)');
+		/* The notice must name what this session can actually do, and only
+		 * offer the kill control when a guest will really consume it. */
+		ok(out.notice.wedge && out.notice.wedge.instrumented === true &&
+			out.notice.wedge.budgetMoving === true,
+			'web/alpine: the notice names the cause with live evidence (instrumented, ' +
+			'budget moving: ' + JSON.stringify(out.notice.wedge) + ')');
+		ok(out.notice.killVisible === true &&
+			String(out.notice.killText || '').includes('杀掉'),
+			'web/alpine: the notice offers 杀掉卡住的进程 next to 重启客机 (' +
+			JSON.stringify(out.notice.killText) + ')');
+
+		/* ---- H1: kill ONE process from inside a call-free loop -------------
+		 * Typed ^C while the notice is up is the user's explicit decision, so the
+		 * page turns it into KILL_REQ instead of a doomed byte.  The instrumented
+		 * guest throws SIGKILL at its next budget poll: that process dies with
+		 * status 137, the typeahead line the shell was holding runs (`$?` proves
+		 * the status) and the Worker -- with everything apk installed into its
+		 * memfs -- is still the same one. */
+		const killAt = Date.now();
+		await alpineType(chrome.cdp, '\x03');
+		const killed = await alpineWaitGuestText(chrome.cdp, 'RC=137', 15000);
+		const killMs = Date.now() - killAt;
+		const afterKill = await evalInPage(chrome.cdp, ALPINE_STATUS);
+		const liveAfterKill = await evalInPage(chrome.cdp, ALPINE_LIVENESS);
+		out.kill = {
+			ms: killMs,
+			rc137: killed.ok,
+			signal: afterKill.exit ? afterKill.exit.rc : null,
+			guestState: afterKill.guestState,
+			state: afterKill.state,
+			killRequests: afterKill.killRequests,
+			budgetPath: afterKill.budgetPath,
+			noticeVisible: liveAfterKill.visible,
+			workerSame: afterKill.assetVersion === ALPINE_ASSET_VERSION,
+		};
+		log('kill (^C while wedged): RC=137 in ' + killMs + ' ms, killRequests=' +
+			out.kill.killRequests + ', notice now visible=' + out.kill.noticeVisible +
+			', state=' + out.kill.state + ' guestState=' + out.kill.guestState);
+		ok(killed.ok && killMs < 1500,
+			'web/alpine: ^C kills the call-free spin as ONE process (SIGKILL/137 in ' +
+			killMs + ' ms)');
+		ok(out.kill.noticeVisible === false,
+			'web/alpine: the watchdog notice clears by itself once the process is dead');
+		/* The shell survived: it ran the queued line and answers new input. */
+		await alpineType(chrome.cdp, 'echo AFTERKILL\r');
+		const afterKillEcho = await alpineWaitGuestText(chrome.cdp, 'AFTERKILL', 15000);
+		out.kill.usable = afterKillEcho.ok;
+		ok(afterKillEcho.ok,
+			'web/alpine: the shell that started the spin survives and runs the next command');
+		/* Nothing was restarted: the app installed into memfs is still there. */
+		const stillThere = await (async () => {
+			await alpineType(chrome.cdp, 'ls /usr/bin/spin && echo SPINSTILLTHERE\r');
+			return alpineWaitGuestText(chrome.cdp, 'SPINSTILLTHERE', 15000);
+		})();
+		out.kill.memfsIntact = stillThere.ok;
+		ok(stillThere.ok,
+			'web/alpine: this was a process kill, not a Worker restart -- the ' +
+			'apk-installed app is still in memfs');
+
+		/* Round 4: wedge again, on purpose, to measure the CPU of a wedged
+		 * Worker and then exercise the restart path with a real stall on
+		 * screen (the same scenario the shipped watchdog covered). */
+		await alpineType(chrome.cdp, 'spin\r');
+		await alpineWaitGuestText(chrome.cdp, 'spin: entered pure loop', 15000);
+		{
+			const deadline = Date.now() + 20000;
+			while (Date.now() < deadline) {
+				const l = await evalInPage(chrome.cdp, ALPINE_LIVENESS);
+				if (l.visible === true) break;
+				await sleep(200);
+			}
+		}
 
 		/* CPU of the wedged Worker */
 		out.cpuWedged = await cpuWindow(8000, chrome.rootPid);
@@ -1062,6 +1168,86 @@ async function measureAlpine(apps) {
 		out.spinGoneAfterRestartMemfs = gone.ok;
 		log('after restart /usr/bin/spin is ' + (gone.ok ? 'gone (memfs reset)' : 'still present'));
 		ok(gone.ok, 'web/alpine: the app installed with apk lives in memfs and disappears on restart');
+
+		/* ---- the `sh -c` form -------------------------------------------
+		 * Exactly what a user (or a script) hits: the shell forks, the child
+		 * execs /bin/sh and that image spins with no syscall in the loop.  No
+		 * app is installed, so nothing above can be reused: the recovery must
+		 * work for a bare shell loop too, and it uses the second explicit
+		 * action the page offers (the HUD's 杀掉卡住的进程 button). */
+		await alpineType(chrome.cdp, "sh -c 'while :; do :; done'\r");
+		{
+			const deadline = Date.now() + 25000;
+			while (Date.now() < deadline) {
+				const l = await evalInPage(chrome.cdp, ALPINE_LIVENESS);
+				if (l.visible === true && l.killVisible === true) break;
+				await sleep(200);
+			}
+		}
+		const shLive = await evalInPage(chrome.cdp, ALPINE_LIVENESS);
+		const shKillAt = Date.now();
+		await evalInPage(chrome.cdp, 'document.getElementById("wedge-kill").click()');
+		let shPromptMs = -1;
+		{
+			const deadline = Date.now() + 20000;
+			while (Date.now() < deadline) {
+				const text = String(await evalInPage(chrome.cdp, ALPINE_GUEST).catch(() => ''));
+				if (/# $/.test(text.slice(-8))) { shPromptMs = Date.now() - shKillAt; break; }
+				await sleep(100);
+			}
+		}
+		await alpineType(chrome.cdp, 'echo SHRC=$?\r');
+		const shStatus = await alpineWaitGuestText(chrome.cdp, 'SHRC=137', 15000);
+		await alpineType(chrome.cdp, 'echo SHELLOK\r');
+		const shUsable = await alpineWaitGuestText(chrome.cdp, 'SHELLOK', 15000);
+		out.shellLoop = {
+			noticeVisible: shLive.visible,
+			killVisible: shLive.killVisible,
+			promptMs: shPromptMs,
+			rc137: shStatus.ok,
+			usable: shUsable.ok,
+		};
+		log('sh -c form: notice=' + shLive.visible + ' kill=' + shLive.killVisible +
+			', prompt back in ' + shPromptMs + ' ms, $?=137=' + shStatus.ok +
+			', next command usable=' + shUsable.ok);
+		ok(out.shellLoop.noticeVisible === true && out.shellLoop.killVisible === true,
+			'web/alpine: a bare `sh -c` spin also shows the notice with the kill control');
+		ok(out.shellLoop.promptMs >= 0 && out.shellLoop.promptMs < 2000,
+			'web/alpine: 杀掉卡住的进程 ends the `sh -c` spin (prompt in ' +
+			out.shellLoop.promptMs + ' ms)');
+		ok(out.shellLoop.rc137 === true,
+			'web/alpine: the guest shell reports status 137 for the killed `sh -c` (SIGKILL)');
+		ok(out.shellLoop.usable === true,
+			'web/alpine: the shell is usable again after the `sh -c` kill');
+
+		/* ---- a legitimate long computation must NOT be killed --------------
+		 * The budget watches for explicit requests, not CPU: a 300k-iteration
+		 * awk loop (hundreds of thousands of back edges) runs to completion
+		 * with the right answer and status 0. */
+		const longStart = Date.now();
+		const longBefore = String(await evalInPage(chrome.cdp, ALPINE_GUEST));
+		await alpineType(chrome.cdp,
+			'awk \'BEGIN{for(i=0;i<300000;i++)s+=i; print "SUMLONG", s}\'; echo LONGRC=$?\r');
+		const longSum = await alpineWaitGuestText(chrome.cdp, 'SUMLONG 44999850000', 120000);
+		const longRc = await alpineWaitGuestText(chrome.cdp, 'LONGRC=0', 30000);
+		const longText = String(await evalInPage(chrome.cdp, ALPINE_GUEST));
+		/* Only this command's output: the `sh -c` kill above printed "Killed" too. */
+		const longDelta = longText.slice(longBefore.length);
+		const longKilled = /Killed/.test(longDelta);
+		out.longCompute = {
+			ms: Date.now() - longStart,
+			sumOk: longSum.ok,
+			rc0: longRc.ok,
+			killed: longKilled,
+		};
+		log('long computation: correct sum=' + longSum.ok + ' in ' +
+			out.longCompute.ms + ' ms, status 0=' + longRc.ok +
+			', killed=' + longKilled);
+		ok(out.longCompute.sumOk === true && out.longCompute.rc0 === true,
+			'web/alpine: a legitimate 300k-iteration computation finishes correctly and ' +
+			'is not killed (' + out.longCompute.ms + ' ms, status 0)');
+		ok(out.longCompute.killed === false,
+			'web/alpine: the budget never kills a healthy busy loop (no Killed for it)');
 
 		/* A syscall-rich spinner: write(2) every 200000 iterations.  Those writes
 		 * are host poll points, so the page's ^C can reach it as a real SIGINT
@@ -1473,6 +1659,104 @@ async function measureX64() {
 
 /* ====================================================================== */
 
+/* ====================================================================== */
+/* 4. un-instrumentable modules: refuse loudly, run anyway (fallback)      */
+/* ====================================================================== */
+
+/* A module that must be refused but that the host can still execute: it
+ * carries one v128 constant (0xfd, which the decoder does not model) and
+ * otherwise just exits 7 through the real syscall bridge.  Assembled with
+ * wasm-as so the bytes are exactly what a compiler would emit. */
+const SIMD_FALLBACK_WAT = `(module
+  (import "linux" "syscall" (func $sc (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "_start")
+    (drop (v128.const i32x4 1 2 3 4))
+    (drop (call $sc (i32.const 93) (i32.const 7) (i32.const 0) (i32.const 0)
+                    (i32.const 0) (i32.const 0) (i32.const 0))))
+)`;
+
+/* Legacy wasm exception handling (`try`/`catch_all`, opcodes 0x06/0x19).  It is
+ * *worse* than SIMD for the budget because it would CATCH the thrown kill and
+ * keep looping, so the rewriter must refuse it, never instrument it. */
+const EH_FALLBACK_WAT = `(module
+  (import "linux" "syscall" (func $sc (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "_start")
+    (try (do (nop)) (catch_all (nop)))
+    (drop (call $sc (i32.const 93) (i32.const 0) (i32.const 0) (i32.const 0)
+                    (i32.const 0) (i32.const 0) (i32.const 0))))
+)`;
+
+function assembleWat(name, wat, extraArgs) {
+	const src = path.join(WORK, name + '.wat');
+	const out = path.join(WORK, name + '.wasm');
+	fs.writeFileSync(src, wat, 'utf8');
+	const r = spawnSync(process.env.WASM_AS || 'wasm-as', [...extraArgs, src, '-o', out],
+		{ encoding: 'utf8' });
+	if (r.status !== 0) return null;
+	try { return fs.readFileSync(out); } catch { return null; }
+}
+
+async function measureFallback() {
+	const out = {};
+	/* 1. rejection is loud and specific (a reason + a byte offset), not silent */
+	const simd = assembleWat('fallback-simd', SIMD_FALLBACK_WAT, ['--enable-simd']);
+	const eh = assembleWat('fallback-eh', EH_FALLBACK_WAT, ['--enable-exception-handling']);
+	if (!simd || !eh) {
+		log('SKIP(fallback): wasm-as could not assemble the fixtures');
+		out.skipped = 'no wasm-as';
+		return out;
+	}
+	const reject = (bytes) => {
+		try { instrumentModule(bytes); return null; } catch (e) {
+			return { reason: String(e.reason || e.message || e), offset: e.offset ?? null };
+		}
+	};
+	out.simd = reject(simd);
+	out.eh = reject(eh);
+	log('refusals: SIMD=' + JSON.stringify(out.simd) + ' EH=' + JSON.stringify(out.eh));
+	ok(out.simd && out.simd.reason.includes('SIMD') && Number.isInteger(out.simd.offset),
+		'the rewriter refuses a SIMD module with a reason and a byte offset (' +
+		JSON.stringify(out.simd) + ')');
+	ok(out.eh && /exception/i.test(out.eh.reason) && Number.isInteger(out.eh.offset),
+		'the rewriter refuses wasm exception handling (it would catch the kill) (' +
+		JSON.stringify(out.eh) + ')');
+
+	/* 2. the host keeps the ORIGINAL bytes and still runs the app: a fallback
+	 *    costs the kill path, never the program. */
+	const root = path.join(WORK, 'fallback-root');
+	fs.rmSync(root, { recursive: true, force: true });
+	fs.mkdirSync(path.join(root, 'bin'), { recursive: true });
+	fs.writeFileSync(path.join(root, 'bin', 'simdapp'), simd);
+	const budgetSink = {};
+	let exitCode = null;
+	let crashed = null;
+	try {
+		exitCode = runWasm(path.join(root, 'bin', 'simdapp'), {
+			root,
+			argv: ['simdapp'],
+			instrument: (bytes) => instrumentModule(bytes, { validate: true }),
+			budgetSink,
+			verbose: false,
+		});
+	} catch (e) {
+		crashed = String((e && e.message) || e);
+	}
+	out.exitCode = exitCode;
+	out.crashed = crashed;
+	out.report = budgetSink.exec || null;
+	log('fallback run: exit=' + exitCode + ' crashed=' + crashed +
+		' report=' + JSON.stringify(out.report));
+	ok(crashed === null && exitCode === 7,
+		'a module the rewriter refuses still runs on the original bytes (exit 7, no crash)');
+	ok(out.report && out.report.path === 'fallback' && out.report.failures.length === 1 &&
+		!out.report.modules.length,
+		'the loader reports path=fallback with the refusal, so the page never claims a ' +
+		'kill path it does not have');
+	return out;
+}
+
 async function main() {
 	fs.mkdirSync(WORK, { recursive: true });
 	log('work dir ' + WORK);
@@ -1506,6 +1790,7 @@ async function main() {
 	if (VARIANT === 'both' || VARIANT === 'x64') {
 		summary.x64 = await measureX64();
 	}
+	if (!summary.fallback) summary.fallback = await measureFallback();
 	summary.checks = checks;
 	summary.failures = failures;
 	if (JSON_OUT) {

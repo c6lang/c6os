@@ -20,19 +20,21 @@ Companion documents:
 
 | # | Option | What the user gets | Cost | Verdict |
 | --- | --- | --- | --- | --- |
-| H1 | **rewrite the module at load time so every loop back edge calls an imported `__budget(n)`; the import `throw`s when the slice is spent** | **per-app SIGKILL inside the one existing Worker**; `wait4` `WIFSIGNALED(SIGKILL)`, shell status `137`, ash prints `Killed`; `^C` works because the check import can read a SAB word the page writes at any time; the shell/other apps keep running | **1.9 ns (Node) / 3.4-6.2 ns (Chromium) per back edge**; +13.7 % on a real `awk` loop; **~2-2.4 s of rewrite time per MB** with a text-round-trip rewriter (needs a binary rewriter for the 11 MB lifted guest); no change to instantiation time | **build it — best non-Worker option** |
+| H1 | **rewrite the module at load time so every loop back edge calls an imported `__budget(n)`; the import `throw`s when the slice is spent** | **per-app SIGKILL inside the one existing Worker**; `wait4` `WIFSIGNALED(SIGKILL)`, shell status `137`, ash prints `Killed`; `^C` works because the check import can read a SAB word the page writes at any time; the shell/other apps keep running | **1.9 ns (Node) / 3.4-6.2 ns (Chromium) per back edge**; +13.7 % on a real `awk` loop; **~2-2.4 s of rewrite time per MB** with a text-round-trip rewriter (needs a binary rewriter for the 11 MB lifted guest); no change to instantiation time | **shipped in `web/alpine` v15, see §11 for the measured result** |
 | H2 | same instrumentation, but the check import returns a `Promise` (`WebAssembly.Suspending`), entry wrapped in `WebAssembly.promising` | **suspend with state preserved** in the same Worker; the loader is back in control and can update the page, read the SAB, and either resume or **kill by rejecting** (`137`); no unhandled rejection | **1.3 µs per suspend+resume** (microtask resume); **~4.05 ms** if the yield goes through `setTimeout` (nested-timer clamp) | available in Chromium 139; **add on top of H1 where present**, feature-detect and fall back |
 | H3 | V8/engine budget, `--wasm-*` flags, `Atomics` tricks | nothing | — | **ruled out**, see §4 |
 | H4 | SAB "deadline" word the app never reads / `Atomics.wait` park inside the check | without instrumentation: **nothing** (measured); with instrumentation: a **resumable freeze** that frees the CPU (`~0 %`) — a whole-guest SIGSTOP in the one-Worker model, not per-app preemption | park+notify works; re-park needs the expected-value handshake | keep as the **escalation** for apps that catch our exception, not as the mechanism |
 | H5 | compile-time contract (our lifter, or a `-mbudget-checks` toolchain patch) | same kill, no load-time rewrite | per-iteration call **+282 %** on a tight loop; **amortized check (1 call / 4096 iterations) costs nothing measurable**; covers only apps we build | keep for our own output; **not** the containment mechanism |
 | H6 | iframe / `<object>` / second realm | same-site iframe: **wedges the whole page** (measured, no isolation). Cross-site iframe: process-isolated and discardable, but no sync IPC/`wait4`, whole-frame granularity | — | **not usable** as the guest's execution bin |
 
-**Recommendation:** build H1 now (it is the smallest change that makes `^C` and a
-real `Killed` status work for any instrumentable module, in the architecture that
-exists today), put H2 behind a feature detect on top of it, and **instrument at
-install time with a content-keyed cache** rather than on every launch (§9). Per-app
-Workers are not part of the plan (§8 decision); the watchdog stays as the last
-resort for modules H1 cannot instrument.
+**Recommendation, updated after shipping it:** H1 is built (§11) — `^C` and a real
+`Killed`/`137` now work for any instrumentable module, inside the one Worker, with
+no per-app Worker. What is still open is the *trigger*: it instruments on the
+loader and caches by path+size+mtime for the life of the Worker, so an `execve`
+pays at most once but a Worker restart pays again (§9's install-time,
+content-keyed cache is the fix, and §11.6 gives the numbers it must beat). H2 can
+now sit behind a feature detect on top. The watchdog stays as the last resort for
+modules H1 cannot instrument, and the page says so instead of pretending (§11.4).
 
 ---
 
@@ -591,3 +593,162 @@ app as well:
   measured (only byte sizes of modules and intermediate text are given).
 * `worker.terminate()` while the app is parked in `Atomics.wait` was not measured
   (it is expected to work, but "expected" is not "measured").
+
+## 11. Implemented (`web/alpine` v15): H1 with numbers
+
+The "Concrete first PR" in §8 is shipped. One mechanism changed on purpose — the
+rewrite runs on the **loader**, not on the image bytes (§11.2) — because apps
+arrive through `apk add`, i.e. as files the image never contained.
+
+### 11.1 The rewriter — `tools/wasm-browser/instrument-budget.mjs`
+
+Binary, in JS, browser-safe (every `node:` use sits behind the CLI guard):
+
+* Decodes the code section instruction by instruction — LEB immediates, block
+  types, `br_table`, `call_indirect`, `ref.func`, bulk memory, atomics, tail
+  calls — and **copies every instruction byte verbatim**. The only immediate it
+  re-encodes is the function index of `call` / `ref.func`, shifted by the new
+  import. Anything it does not model (`0xfd` SIMD, `0xfb` GC, `0x06`/`0x1a`
+  try) is **rejected with its byte offset**, never guessed.
+* Preserves **LEB widths** (`u32Padded`). Compilers emit overlong LEBs as
+  fixed-width slots; re-encoding them minimally silently corrupts a module that
+  still validates — measured here: the code section shrank 288 B and
+  `wasm-opt --print` showed `type $4` / `type $5` swapped and
+  `call_indirect (type $5)` become `(type $4)`.
+* Remaps the `name` section (function names, and local names keyed by function
+  index); drops it instead of corrupting it if it cannot be parsed.
+* `WebAssembly.validate`s the result, cross-checks the loop count against
+  `wasm-opt --all-features --print | grep -ac '(loop'`, and reports
+  `bytesOut === bytesIn + insertedBytes`.
+* Idempotent: a module that already imports `env.__budget` is passed through
+  unchanged (`alreadyInstrumented`).
+
+One check per **loop header**, i.e. one per back edge (strictly: the first entry
+also passes it, which only makes the accounting slightly stricter). No
+control-flow matching, so indirect branches are covered by construction.
+
+| module | bytes in → out | loops | shifted refs | rewrite |
+| --- | --- | --- | --- | --- |
+| `build/wasm-tty/wasm/c6os.wasm` (this kernel) | 180 858 → 180 961 | 22 | 157 | 29.8 ms |
+| `spin.wasm` (toy app) | 6 247 → 6 358 | 23 | 18 | 6.9 ms |
+| `image/bin/busybox` (1.6 MB) | 1 607 573 → 1 613 263 | 1 418 | 6 406 | 179.8 ms |
+| lifted 11 MB guest (`busybox-sh-uya.wasm`) | 11 343 539 → 11 347 442 | 971 | 55 573 | 975 ms |
+
+Every case validates, `wasm-opt` agrees on the loop count, and a second run is a
+byte-identical pass-through.
+
+### 11.2 Where it is applied — the loader, not the image
+
+`linux-host.mjs` gained `options.instrument` and instruments **every module it
+instantiates**: the initial `/bin/sh` and anything a guest `execve()`s. That
+covers `apk add`ed apps, which are written into the guest VFS after boot and
+which an image-only rewrite could never reach (the plan in §8.3 predates that
+observation; it would have left `apk add foo; foo` unkillable).
+
+* Cache key: host path + size + mtime, for the life of the Worker. A fork/exec
+  storm pays once; an `apk upgrade` invalidates by itself.
+* Compiled `WebAssembly.Module` is cached with the bytes, so even the
+  compilation is shared between execs.
+* A refused module keeps its **original bytes** and the guest still runs — a
+  fallback costs the kill path, never the program.
+* `entry-worker.mjs` additionally rewrites the image files at boot (610-655 ms
+  for 3 modules in Chromium) and posts `{stage:'budget'}` before the shell
+  starts, so the page knows what this session can do before the first prompt.
+  The loader then sees `alreadyInstrumented` for those paths — no double work.
+* The host fills `budgetSink.exec = {path, modules, failures, loops, elapsedMs}`
+  and the Worker reports it in the `exit` message; the CLI prints
+  `[linux-host] budget: instrumented, 1 module(s), 1418 loops, 172 ms` (and
+  `--instrument` is opt-in there, since a plain Node run must not silently pay
+  the 13 %).
+
+### 11.3 Host wiring
+
+* `BUDGET_QUANTUM = 1 << 14` back edges per poll: one `Atomics.load` + a few
+  integer compares per 16 384 back edges.
+* Per-process state `{edges, spentEdges, polls, killed, reason}`; reset at
+  process entry and in `syscallImpl`'s `finally`, so a syscall boundary never
+  counts as compute.
+* On exhaustion the import **throws** `BudgetExceeded`; `runProcess` classifies
+  it as `signal = 9` and `wait4` computes `termSignal & 0x7f`, which the return
+  convention turns into `128 + 9 = 137`. The shell prints `Killed` and
+  `$?` is 137 — exactly as on Linux for a SIGKILLed child.
+* A poll also delivers a queued `VINTR` as a real SIGINT
+  (`takePendingInterruptSync` + `sysSignalSend(2)`), so `^C` reaches a
+  call-free loop without any page-side restart.
+* `run --timeout N` / `options.timeoutMs` arms `host.deadlineMs`, which the same
+  poll checks: an explicit timeout is the one automatic kill. Nothing else kills.
+
+### 11.4 Page policy — notice first, kill on an explicit action
+
+* `CTRL_INTS` 18 → 20: `KILL_REQ` (18) and `BUDGET_EDGES` (19). `sabBytes`
+  270 416.
+* The page never kills on its own. When the beat freezes it shows
+  `客机 N 秒未读输入（M B 排队）（已跑 K 条回边）` — the back-edge count is the
+  live evidence that the in-process check is alive — plus **杀掉卡住的进程**
+  (`KILL_REQ`) next to **重启客机** (terminate + fresh Worker).
+* `^C` while that notice is up becomes `KILL_REQ` instead of a byte the app
+  cannot read. `^C` at any other time still writes `0x03`, which the budget
+  poll turns into a real SIGINT (status 130).
+* If `KILL_REQ` is not consumed within 4 s the page says so
+  (`客机没有响应杀掉请求`) and points at the restart — the honest answer for a
+  module the rewriter refused.
+* `status()` gained `budgetPath / budgetLoops / budgetModules / budgetFailures /
+  budgetInstallMs / budgetSpent / killRequests / killPending`, and `wedge`
+  carries `instrumented` and `budgetMoving`.
+
+### 11.5 Acceptance gate — `check-app-spin.mjs --variant alpine --hold-ms 8000`
+
+`PASS: user-app spin containment (49 checks)`. The H1 additions:
+
+| assertion | measured |
+| --- | --- |
+| image really instrumented before the shell starts | `path=instrumented`, 3 205 loops, 610-655 ms |
+| the check really runs inside the call-free spin | back edges 7 094 272 → 441 008 128 in 8 s |
+| `^C` on the wedged app | `Killed`, `$?` = **137**, 208 ms |
+| the shell survives and runs the next command | yes |
+| it was a process kill, not a restart | `/usr/bin/spin` still in memfs |
+| `sh -c 'while :; do :; done'` + 杀掉卡住的进程 | prompt in **4 ms**, `$?` = **137** |
+| a legitimate 300 k-iteration `awk` | correct sum, status 0, 1 727 ms, not killed |
+| SIMD / wasm-EH modules | refused with reason + byte offset |
+| a refused module | still runs on its original bytes (fallback), reported as such |
+| restart with a wedge on screen | prompt 1 030 ms, notice clears, memfs reset |
+
+The restart number is the one regression: v14 restarted in 213 ms, v15 pays the
+image rewrite again (~610 ms) because the cache is per-Worker. A restart is an
+explicit, rare action, and §9's install-time cache is what would make it cheap.
+
+### 11.6 Cost, measured
+
+Same host, same image, only `--instrument` differs (median of 3, Node host):
+
+| workload | off | on | total | one-off rewrite | runtime |
+| --- | --- | --- | --- | --- | --- |
+| tight 20 M-iteration loop | 110 ms | 142 ms | +28.4 % | 8 ms | **+21.1 %** = **1.2 ns per back edge** |
+| `awk` 1 M-iteration loop | 3 747 ms | 4 474 ms | +19.4 % | 170 ms | +14.9 % |
+| `sort` 200 k lines | 594 ms | 763 ms | +28.5 % | 169 ms | **0.0 %** |
+| `grep -r` over `/etc` `/lib` | 531 ms | 684 ms | +28.9 % | 167 ms | −2.6 % (noise) |
+| 100 × `echo` in ash | 124 ms | 296 ms | +139 % | 177 ms | −3.8 % (noise) |
+
+Read it as two costs: **1.2 ns per back edge** while a loop runs (1.6 ns of
+theoretical overhead per edge here, in line with the 1.9 ns/edge of §2.3), and
+**~170 ms per module** to rewrite BusyBox once. Short commands are dominated by
+the rewrite; long computations by the per-edge check. Syscall-bound work pays
+nothing measurable, because the check only runs on back edges.
+
+In the browser: **0.15 % of the renderer main thread** while the guest is idle at
+a prompt (`TaskDuration` over 6 s; the whole Chromium tree 1.5 %, browser process
+1.2 %). A wedged guest still burns ~100 % of one core — H1 kills it; it does not
+make a spinning app cheap.
+
+### 11.7 Still true, still open
+
+* Modules with wasm exception handling are **refused** (a `catch_all` would eat
+  the kill), as are SIMD and GC modules; they run uninstrumented and the
+  watchdog/restart is their only recovery. The page never claims otherwise.
+* A kill is only as timely as the guest's next back edge and the page's 200 ms
+  pump, so 208 ms end-to-end; a guest blocked in `Atomics.wait`/a syscall is not
+  killable at all (that is H4's park, not H1).
+* The cache is per-Worker, so a restart re-instruments (see §11.5) and the lifted
+  11 MB guest would cost ~1 s per restart.
+* No content-keyed OPFS cache (§9) yet; that is the next step, and it is what the
+  restart number is waiting for.

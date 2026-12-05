@@ -72,11 +72,19 @@
 	<span>stage <b id="kv-stage">boot</b></span>
 	<!-- Liveness notice.  Shown when typed bytes are queued but the Worker
 	     heartbeat has been frozen for 4 s (nothing is reading the tty), or
-	     when the guest process tree is gone.  It never kills anything on its
-	     own: 重启客机 is the user's decision and the only way out of a
-	     call-free wasm spin. -->
+	     when the guest process tree is gone.  Nothing here is automatic:
+	     the notice names the cause, and the two buttons are the user's
+	     decisions.
+	       - 杀掉卡住的进程 only appears when the image was instrumented
+	         (one env.__budget check per loop back edge): it sets KILL_REQ, the
+	         wedged process throws SIGKILL and dies with status 137 while the
+	         shell that started it keeps running;
+	       - 重启客机 terminates the Worker and reboots the image, the only way
+	         out when the module was not instrumented or the Worker is gone. -->
 	<span id="wedge" hidden>
 		<span id="wedge-text"></span>
+		<button id="wedge-kill" type="button" hidden
+			title="让客机在下一个循环回边杀掉当前正在跑的那个进程（SIGKILL，shell 看到 137 并继续）。前提是这个镜像被插桩过：Worker 启动时会报告 path=instrumented。">杀掉卡住的进程</button>
 		<button id="wedge-restart" type="button"
 			title="终止当前客机 Worker 并用同一镜像重新启动它。只在客机确实不读输入、或客机进程已经退出时使用：正在跑的命令会丢失，apk 装进内存的文件也会丢失（镜像会重新安装）。">重启客机</button>
 	</span>
@@ -173,6 +181,6 @@
 		apk-tools, musl, the wasm package and this page.
 	</p>
 </footer>
-<script type="module" src="./alpine-page.js?v=14"></script>
+<script type="module" src="./alpine-page.js?v=15"></script>
 </body>
 </html>

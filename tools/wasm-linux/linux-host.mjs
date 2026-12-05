@@ -138,6 +138,16 @@ const MAP_ALLOWED = MAP_PRIVATE | MAP_ANONYMOUS;
 
 const DEBUG = process.env.WASM_LINUX_DEBUG === '1';
 
+/*
+ * H1 loop-back-edge budget: a module instrumented by
+ * tools/wasm-browser/instrument-budget.mjs calls `env.__budget(1)` once per
+ * backward edge.  The per-edge cost is one add and one compare; the poll
+ * (host clock plus the page's shared-memory words) runs once per
+ * BUDGET_QUANTUM edges, which is well under the resolution of any clock a
+ * spinner cares about.
+ */
+const BUDGET_QUANTUM = 1 << 14;
+
 /* Guest-side kernel struct sizes (musl wasm32 / asm-generic). */
 const KSTAT_SIZE = 104;
 const UTSNAME_SIZE = 390;
@@ -398,6 +408,23 @@ class ExecRequest extends Error {
 		super('guest execve request');
 		this.name = 'ExecRequest';
 		this.req = req;
+	}
+}
+
+/**
+ * The loop-back-edge budget decided that this process must die.
+ *
+ * Thrown from inside `env.__budget`, i.e. from a wasm import, so it unwinds
+ * exactly the frames of ONE guest process: the shell that started the wedge is
+ * a separate wasm instance on the host's pump stack and keeps running.  The
+ * host converts it into SIGKILL, so wait4 reports WIFSIGNALED and the guest
+ * shell sees the same status 137 a real `kill -9` produces.
+ */
+class BudgetExceeded extends Error {
+	constructor(reason) {
+		super('budget: ' + reason);
+		this.name = 'BudgetExceeded';
+		this.reason = reason;
 	}
 }
 
@@ -840,6 +867,20 @@ function createProcfs(host) {
  * @param {boolean} [options.verbose] print the module's import/export lists
  * @param {object} [options.net] synchronous network bridge (see below);
  *   absent means AF_INET stays the in-memory loopback datagram model
+ * @param {(bytes: Uint8Array) => object} [options.instrument] loop-back-edge
+ *   rewriter (tools/wasm-browser/instrument-budget.mjs).  When given, EVERY
+ *   module this host instantiates -- the initial image and anything a guest
+ *   execve()s, including apps an `apk add` wrote into the guest VFS after boot
+ *   -- is rewritten before instantiation and cached by path+size+mtime, so a
+ *   fork/exec storm pays for the rewrite once.  Without it (plain Node CLI)
+ *   nothing is rewritten and no budget check exists.
+ * @param {object} [options.budgetSink] filled with what the loader did:
+ *   { path: 'instrumented'|'fallback'|'absent', modules, failures, loops,
+ *     elapsedMs } -- the page reports it so it never claims coverage it lacks.
+ * @param {number} [options.timeoutMs] wall-clock deadline for the whole run.
+ *   Only an instrumented module (H1: one `env.__budget` check per loop back
+ *   edge) can honour it while the guest spins; an uninstrumented one keeps
+ *   running because wasm cannot be preempted.
  * @returns {number} process exit code requested by the guest
  */
 export function runWasm(wasmPath, options = {}) {
@@ -851,8 +892,107 @@ export function runWasm(wasmPath, options = {}) {
 	// runs a native command with cwd/env paths translated into the VFS root.
 	const hostExec = options.hostExec ?? null;
 
-	const bytes = fs.readFileSync(wasmPath);
-	const module = new WebAssembly.Module(bytes);
+	/* ---- H1 module loader (loop-back-edge instrumentation) ---------------
+	 * The browser passes tools/wasm-browser/instrument-budget.mjs here.  It has
+	 * to run on the *loader*, not on the image on disk: a wasm app usually
+	 * reaches this guest through `apk add`, which writes the file into the
+	 * guest VFS at runtime, long after the image was built.  Instrumenting
+	 * execve() covers the shipped binaries and those late arrivals with one
+	 * mechanism.
+	 *
+	 * The rewrite costs ~180 ms for the 1.6 MB BusyBox, and applets are forks
+	 * of it that exec /proc/self/exe, so results are cached by
+	 * host path + size + mtime: a fork storm pays once, and replacing the file
+	 * (apk upgrade) invalidates the entry on its own.
+	 */
+	const instrumentBytes = typeof options.instrument === 'function'
+		? options.instrument
+		: null;
+	const budgetSink = options.budgetSink && typeof options.budgetSink === 'object'
+		? options.budgetSink
+		: null;
+	const moduleCache = new Map(); // hostPath -> { size, mtimeMs, bytes, module, kind }
+
+	function recordBudget(kind, detail) {
+		if (!budgetSink) return;
+		budgetSink.exec = budgetSink.exec || {
+			path: 'absent', modules: [], failures: [], loops: 0, elapsedMs: 0,
+		};
+		const exec = budgetSink.exec;
+		if (kind === 'instrumented') {
+			exec.path = 'instrumented';
+			exec.loops += detail.loops | 0;
+			exec.elapsedMs += detail.elapsedMs | 0;
+			exec.modules.push({
+				path: detail.path, loops: detail.loops | 0,
+				bytesIn: detail.bytesIn, bytes: detail.bytesOut,
+				elapsedMs: detail.elapsedMs | 0,
+			});
+		} else if (kind === 'fallback') {
+			exec.path = exec.path === 'instrumented' ? 'fallback' : 'fallback';
+			exec.failures.push(detail);
+		}
+	}
+
+	/*
+	 * Read + (optionally) instrument one module.  Returns { bytes, module }.
+	 * A module the rewriter refuses keeps its original bytes: the guest still
+	 * runs, and the page is told that this session has no kill path for it.
+	 */
+	function loadModule(hostPath, fallbackRead) {
+		let stat = null;
+		try { stat = fs.statSync(hostPath); } catch { stat = null; }
+		if (stat && !stat.isFile()) stat = null;
+		const cached = stat ? moduleCache.get(hostPath) : null;
+		if (cached && stat && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+			return cached; // bytes + module already prepared
+		}
+		const original = fallbackRead();
+		if (!instrumentBytes) return { bytes: original, module: null, kind: 'absent' };
+		const startedAt = Date.now();
+		let entry;
+		try {
+			const result = instrumentBytes(original);
+			// Compile inside the try: a rewrite that does not compile is a
+			// failure, not something to hand to the guest.
+			const compiled = new WebAssembly.Module(result.bytes);
+			entry = {
+				size: stat ? stat.size : original.length,
+				mtimeMs: stat ? stat.mtimeMs : 0,
+				bytes: result.bytes,
+				module: compiled,
+				kind: 'instrumented',
+			};
+			recordBudget('instrumented', {
+				path: hostPath,
+				loops: result.alreadyInstrumented ? 0 : result.loops,
+				bytesIn: result.bytesIn,
+				bytesOut: result.bytesOut,
+				elapsedMs: Date.now() - startedAt,
+			});
+		} catch (error) {
+			entry = {
+				size: stat ? stat.size : original.length,
+				mtimeMs: stat ? stat.mtimeMs : 0,
+				bytes: original,
+				module: null,
+				kind: 'fallback',
+			};
+			recordBudget('fallback', {
+				path: hostPath,
+				reason: String((error && (error.reason || error.message)) || error),
+				offset: Number.isInteger(error && error.offset) ? error.offset : null,
+			});
+		}
+		if (stat) moduleCache.set(hostPath, entry);
+		return entry;
+	}
+
+	/* The loader may return different bytes than the file holds (instrumented),
+	 * so take both from it. */
+	const loaded = loadModule(wasmPath, () => fs.readFileSync(wasmPath));
+	const bytes = loaded.bytes;
+	const module = loaded.module ?? new WebAssembly.Module(bytes);
 	const imports = WebAssembly.Module.imports(module);
 	const exports = WebAssembly.Module.exports(module);
 
@@ -895,6 +1035,10 @@ export function runWasm(wasmPath, options = {}) {
 	const host = {
 		processes: new Map(),
 		nextPid: 2,
+		// Absolute wall-clock deadline for the whole run (0 = none).  Enforced
+		// by env.__budget, i.e. only for instrumented modules.
+		deadlineMs: options.deadlineMs ??
+			(options.timeoutMs ? Date.now() + options.timeoutMs : 0),
 		// Forked/exec'd children are *runnable*, not running: the guest is
 		// single-threaded, so a blocking pipe read or wait4 on this host
 		// cooperatively advances them instead of pretending they finished.
@@ -1370,8 +1514,10 @@ export function runWasm(wasmPath, options = {}) {
 		for (const candidate of [req.path, execResolvePath(proc, req, env)]) {
 			try {
 				const target = proc.vfs.resolve(-100, candidate);
-				bytes = fs.readFileSync(target.hostPath);
-				module = new WebAssembly.Module(bytes);
+				const prepared = loadModule(target.hostPath,
+					() => fs.readFileSync(target.hostPath));
+				bytes = prepared.bytes;
+				module = prepared.module ?? new WebAssembly.Module(bytes);
 				guestPath = candidate;
 				// /proc/self/exe resolves through the VFS to the real guest
 				// path; preserve that identity for cmdline/comm instead of
@@ -1432,6 +1578,9 @@ export function runWasm(wasmPath, options = {}) {
 			let code = 0;
 			let signal = 0; // non-zero: killed by a signal (WIFSIGNALED)
 			let replaced = false;
+			// Fresh budget window: a guest resumed after a blocking syscall or
+			// an Asyncify rewind must not be charged for the time it waited.
+			proc.budget.edges = 0;
 			const cpuStart = process.hrtime.bigint();
 			try {
 				proc.start();
@@ -1439,6 +1588,13 @@ export function runWasm(wasmPath, options = {}) {
 			} catch (err) {
 				if (err instanceof GuestExit) code = err.code;
 				else if (err instanceof SignalTermination) signal = err.signal;
+				else if (err instanceof BudgetExceeded) {
+					// The instrumented loop asked to die (kill request or
+					// --timeout).  Only SIGKILL is produced here, so wait4's
+					// WIFSIGNALED and the shell's 137 match `kill -9`.
+					signal = 9;
+					proc.killedByBudget = err.reason;
+				}
 				else if (err instanceof ExecRequest) {
 					runExec(proc, err.req);
 					replaced = true;
@@ -1450,7 +1606,7 @@ export function runWasm(wasmPath, options = {}) {
 				} else throw err;
 			} finally {
 				// Real guest CPU accounting for /proc/stat and sysinfo(2).
-				host.sched.cpuNs += Number(process.hrtime.bigint() - cpuStart);
+							host.sched.cpuNs += Number(process.hrtime.bigint() - cpuStart);
 			}
 			if (replaced) return undefined; // the new image is on the runnable queue
 
@@ -1605,6 +1761,12 @@ export function runWasm(wasmPath, options = {}) {
 			waiters: new Set(),
 			exitCode: null,
 			reaped: false,
+			// H1 budget state.  Per process: `edges` counts back edges since
+			// the last poll, `spentEdges` is the honest monotonic total the
+			// page shows, and `killed` keeps a decision from being undone by
+			// the next syscall reset.
+			budget: { edges: 0, spentEdges: 0, polls: 0, killed: false, reason: null },
+			killedByBudget: null,
 			instance: null,
 			ex: null,
 		};
@@ -4588,7 +4750,7 @@ export function runWasm(wasmPath, options = {}) {
 			}
 		} catch (err) {
 			if (err instanceof GuestExit || err instanceof ExecRequest ||
-				err instanceof SignalTermination) throw err;
+				err instanceof SignalTermination || err instanceof BudgetExceeded) throw err;
 			if (err instanceof VfsError) return -err.errno;
 			if (err instanceof RangeError) return -E.EFAULT;
 			return -hostErrno(err);
@@ -4629,8 +4791,10 @@ export function runWasm(wasmPath, options = {}) {
 			}
 			return dispatch(asI32(nr), a1, a2, a3, a4, a5, a6);
 		} catch (err) {
+			// A budget kill is a process death, never an errno: let it unwind
+			// to runProcess() so it becomes SIGKILL/137 like any other kill.
 			if (err instanceof GuestExit || err instanceof ExecRequest ||
-				err instanceof SignalTermination) throw err;
+				err instanceof SignalTermination || err instanceof BudgetExceeded) throw err;
 			/*
 			 * The browser TTY consumes VINTR (0x03) in the line discipline and
 			 * reports EINTR plus the signal to deliver.  Turn it into a real
@@ -4653,7 +4817,82 @@ export function runWasm(wasmPath, options = {}) {
 				console.error(`[linux-host] syscall ${asI32(nr)} -> -${code}: ${err?.message ?? err}`);
 			}
 			return -code;
+		} finally {
+			/*
+			 * A syscall ends the current budget window.  A blocking read can
+			 * legitimately wait for seconds; charging that time to the loop
+			 * that sits around it would make the checker report a wedge that
+			 * is not there.  Only the edge counter restarts: `spentEdges`,
+			 * `polls` and a pending `killed` decision are honest totals.
+			 */
+			proc.budget.edges = 0;
 		}
+	}
+
+	/* ---- env.__budget: the H1 loop-back-edge check ----------------------- */
+	/*
+	 * Spliced in by tools/wasm-browser/instrument-budget.mjs after every `loop`
+	 * opcode, so it runs once per iteration of every loop in the module.  It is
+	 * the only thing that can interrupt a guest loop that makes no imports:
+	 * wasm has no preemption, and neither the page nor this host can stop a
+	 * running instance from outside without terminating the whole Worker --
+	 * which would take the shell and every other process with it.
+	 *
+	 * Policy: notice first, kill only on an explicit request.
+	 *   - a poll never kills a healthy process.  A legitimately long
+	 *     computation keeps running: the poll only looks at real signals (a
+	 *     kill request from the page, an expired `--timeout`, a pending VINTR);
+	 *   - SIGKILL is the only kill issued from this path, so wait4 reports
+	 *     WIFSIGNALED and the shell sees 137, exactly like `kill -9`;
+	 *   - a ^C typed while the guest spins becomes a real SIGINT.  A guest that
+	 *     ignores SIGINT (a backgrounded subshell does) keeps running, exactly
+	 *     like Linux; the page's kill request is then the honest way out.
+	 */
+	function budgetPoll() {
+		const budget = proc.budget;
+		budget.edges = 0;
+		budget.polls += 1;
+		budget.spentEdges += BUDGET_QUANTUM;
+		// Publish before anything can throw: this word is how the page tells
+		// "the checker is alive and the app is really looping" from "nobody is
+		// checking" while the Worker thread is wedged inside the guest.
+		if (typeof fs.publishBudgetEdges === 'function') {
+			try { fs.publishBudgetEdges(budget.spentEdges); } catch { /* diagnostics */ }
+		}
+		if (budget.killed) throw new BudgetExceeded(budget.reason || 'killed');
+		if (host.deadlineMs && Date.now() >= host.deadlineMs) {
+			budget.killed = true;
+			budget.reason = 'timeout';
+			throw new BudgetExceeded('run --timeout expired');
+		}
+		if (typeof fs.takeBudgetKill === 'function') {
+			let kill = false;
+			try { kill = fs.takeBudgetKill() === true; } catch { kill = false; }
+			if (kill) {
+				budget.killed = true;
+				budget.reason = 'kill requested';
+				throw new BudgetExceeded('kill requested by the page');
+			}
+		}
+		if (typeof fs.takePendingInterruptSync === 'function') {
+			let pending = false;
+			try { pending = fs.takePendingInterruptSync() === true; } catch { pending = false; }
+			if (pending) {
+				// Same delivery path the syscall boundary uses: SIG_DFL ends the
+				// process here, a guest handler runs, SIG_IGN is a real no-op.
+				const sent = sysSignalSend(2, proc.pid, 0);
+				if (sent < 0 && DEBUG) {
+					console.error('[linux-host] budget SIGINT -> ' + sent);
+				}
+			}
+		}
+	}
+
+	function budgetImport(n) {
+		const budget = proc.budget;
+		budget.edges += asI32(n) || 0;
+		if (budget.edges < BUDGET_QUANTUM) return;
+		budgetPoll();
 	}
 
 	/*
@@ -4698,6 +4937,13 @@ export function runWasm(wasmPath, options = {}) {
 	}
 
 	instance = new WebAssembly.Instance(module, {
+		/*
+		 * H1: the rewriter adds `(import "env" "__budget" (func (param i32)))`
+		 * and one `call` per loop back edge.  Extra import namespaces are
+		 * legal, so every module gets the same object whether or not it was
+		 * instrumented; an instrumented module simply calls it.
+		 */
+		env: { __budget: budgetImport },
 		linux: {
 			syscall,
 			get_thread_area: getThreadArea,
@@ -4799,6 +5045,8 @@ const invokedAsCli =
 if (invokedAsCli) {
 	const args = process.argv.slice(2);
 	let root = process.env.WASM_LINUX_ROOT ?? process.cwd();
+	let timeoutMs = 0;
+	let instrument = false;
 	let moduleArg = null;
 	const guestArgs = [];
 	for (let i = 0; i < args.length; i++) {
@@ -4815,6 +5063,18 @@ if (invokedAsCli) {
 				root = arg.slice('--root='.length);
 				continue;
 			}
+			if (arg === '--instrument') {
+				instrument = true;
+				continue;
+			}
+			if (arg === '--timeout') {
+				timeoutMs = Number(args[++i]);
+				continue;
+			}
+			if (arg.startsWith('--timeout=')) {
+				timeoutMs = Number(arg.slice('--timeout='.length));
+				continue;
+			}
 			moduleArg = arg;
 			continue;
 		}
@@ -4822,16 +5082,41 @@ if (invokedAsCli) {
 	}
 
 	if (!moduleArg) {
-		console.error('usage: node tools/wasm-linux/linux-host.mjs [--root DIR] <module.wasm> [args...]');
+		console.error(
+			'usage: node tools/wasm-linux/linux-host.mjs [--root DIR] [--timeout MS] ' +
+			'<module.wasm> [args...]'
+		);
 		process.exit(2);
 	}
 
 	try {
+		let instrumenter = null;
+		if (instrument) {
+			/* Same rewriter the browser uses.  Opt-in here because a plain Node
+			 * host runs one module and must not silently pay 13 % on guest
+			 * loops; the browser page has a kill policy that needs it. */
+			const mod = await import('../wasm-browser/instrument-budget.mjs');
+			instrumenter = (bytes) => mod.instrumentModule(bytes, { validate: true });
+		}
+		const budgetSink = {};
 		const code = runWasm(path.resolve(moduleArg), {
 			root,
 			argv: [path.basename(moduleArg), ...guestArgs],
+			instrument: instrumenter,
+			budgetSink,
+			timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0,
 			verbose: process.env.WASM_LINUX_HOST_QUIET !== '1',
 		});
+		if (instrument && budgetSink.exec) {
+			const b = budgetSink.exec;
+			process.stderr.write('[linux-host] budget: ' + b.path + ', ' +
+				b.modules.length + ' module(s), ' + b.loops + ' loops, ' +
+				b.elapsedMs + ' ms' +
+				(b.failures.length
+					? ', refused ' + b.failures.length + ': ' +
+						b.failures.map((f) => f.path + ' (' + f.reason + ')').join('; ')
+					: '') + '\n');
+		}
 		process.exitCode = code;
 	} catch (err) {
 		console.error(err?.stack ?? String(err));

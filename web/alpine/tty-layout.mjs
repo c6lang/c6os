@@ -7,7 +7,7 @@
  *
  * Byte layout (one SharedArrayBuffer):
  *
- *   0                    CTRL_BYTES (72 B)   Int32 control words, see TTY_INDEX
+ *   0                    CTRL_BYTES (80 B)   Int32 control words, see TTY_INDEX
  *   CTRL_BYTES           INPUT_OFF+INPUT_CAP  page -> guest  keyboard byte ring
  *   OUTPUT_OFF           ...+OUTPUT_CAP       guest -> page  terminal byte ring
  *
@@ -18,8 +18,10 @@
  *
  * LAYOUT VERSION (do not reorder existing words)
  *   The first 16 words are the original wasm32 layout.  OUT_NOTIFY and
- *   WORKER_BEAT were appended for the liveness watchdog, so CTRL_BYTES grew
- *   from 64 to 72 and the SAB grew by 8 bytes.  Both sides verify the SAB
+ *   WORKER_BEAT were appended for the liveness watchdog (CTRL_BYTES 64 -> 72);
+ *   KILL_REQ and BUDGET_EDGES were appended for the loop-back-edge budget
+ *   (H1: an instrumented guest can kill *itself* -- one process -- from inside
+ *   a call-free loop), so CTRL_BYTES is now 80.  Both sides verify the SAB
  *   size (attachTtyViews) and the page also verifies the `ctrlInts` the Worker
  *   reports in its `tty-attached` stage message: a cached page paired with a
  *   fresh Worker (or the reverse) fails loudly with a layout-mismatch message
@@ -27,7 +29,7 @@
  *   layout with a different meaning.
  */
 
-export const CTRL_INTS = 18;
+export const CTRL_INTS = 20;
 
 export const TTY_INDEX = Object.freeze({
 	// page -> worker input ring
@@ -67,6 +69,24 @@ export const TTY_INDEX = Object.freeze({
 	 * That is the only honest way for the page to tell "slow" from "dead" --
 	 * a frozen or terminated Worker delivers no event. */
 	WORKER_BEAT: 17,
+	/* ---- loop-back-edge budget (H1) --------------------------------------
+	 * KILL_REQ is the page telling the Worker to kill whatever guest process
+	 * is running right now.  It is the only way to stop a wasm loop that
+	 * makes no imports: the instrumented module calls env.__budget once per
+	 * backward edge, and that import consumes this word and throws.  The throw
+	 * unwinds exactly one process; the shell that started it is a separate
+	 * instance and keeps running, so `wait` reports 137 and the prompt comes
+	 * back.  A page that has no instrumentation to rely on must NOT set this
+	 * word (nothing would consume it) -- it falls back to worker.terminate().
+	 */
+	KILL_REQ: 18,
+	/* Monotonic count of loop back edges the instrumented guest has executed,
+	 * published by the Worker from inside env.__budget's poll.  While the
+	 * Worker is wedged this word is the only thing that still moves: it proves
+	 * (a) the module really is instrumented, and (b) the checker is running
+	 * and will see KILL_REQ, rather than the thread being gone.  Without it a
+	 * stalled page cannot tell "spinning guest" from "dead Worker". */
+	BUDGET_EDGES: 19,
 });
 
 export const INPUT_CAP = 8192;

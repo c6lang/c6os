@@ -139,6 +139,35 @@ export function ttyTakePendingInterrupt() {
 	return true;
 }
 
+/** Worker side: consume a pending kill request (true exactly once per ask). */
+export function ttyTakeKillRequest() {
+	if (!state) return false;
+	return Atomics.exchange(state.ctrl, I.KILL_REQ, 0) === 1;
+}
+
+/** Is a kill request pending without consuming it? (diagnostics only) */
+export function ttyKillRequested() {
+	if (!state) return false;
+	return Atomics.load(state.ctrl, I.KILL_REQ) === 1;
+}
+
+/*
+ * Publish the honest back-edge total from env.__budget's poll.  The page reads
+ * this word to tell an instrumented, running-with-a-checker guest from one
+ * where nothing is checking at all; while the Worker is wedged it is the only
+ * evidence that arrives.
+ */
+export function ttyPublishBudgetEdges(edges) {
+	if (!state) return;
+	Atomics.store(state.ctrl, I.BUDGET_EDGES, edges | 0);
+}
+
+/** Total loop back edges executed so far (0 when nothing was published). */
+export function ttyBudgetEdges() {
+	if (!state) return 0;
+	return Atomics.load(state.ctrl, I.BUDGET_EDGES);
+}
+
 /* Vfs calls readSync(0, buffer, 0, len, null) from a guest read(2). */
 export function ttyRead(buffer, offset, length) {
 	if (!state) return 0;
@@ -237,6 +266,7 @@ export function ttyStats() {
 		return {
 			guestOutBytes: 0, guestInBytes: 0, readCalls: 0, waitCalls: 0,
 			outAcked: 0, cols: 80, rows: 24, inputClosed: false, guestState: 0,
+			budgetEdges: 0, killRequested: false,
 		};
 	}
 	const ctrl = state.ctrl;
@@ -250,5 +280,7 @@ export function ttyStats() {
 		rows: ttyRows(),
 		inputClosed: Atomics.load(ctrl, I.IN_CLOSED) === 1,
 		guestState: Atomics.load(ctrl, I.GUEST_STATE),
+		budgetEdges: Atomics.load(ctrl, I.BUDGET_EDGES),
+		killRequested: Atomics.load(ctrl, I.KILL_REQ) === 1,
 	};
 }

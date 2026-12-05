@@ -96,11 +96,39 @@ document originally measured; "after" = the shipped page.
 | Idle pump | `setInterval(drain, 8)` — 125 Hz of SAB polling forever | event-driven (`tty-out` message) + a 200 ms backstop, the same backstop `web/x64-alpine` uses; **0.19 % of one core** of renderer main-thread script time while idle (whole Chromium tree 1.8 %, of which the browser process alone is 1.2 %) |
 | Watchdog false positives | — | a long silent computation with queued input shows the same notice — by design: it is a liveness signal, not a CPU limit |
 
-Bottom line for this variant: the page still cannot preempt a call-free loop and
-the Worker still burns one core while it spins, but the page now **says** the tty
-stopped being read within ~4 s of the input being queued, reports the queue depth
-and age, offers one button that ends the spin, and `^C` reaches any app that makes
-a syscall. Only a genuinely call-free loop still needs the restart.
+Bottom line for v14: the page still could not preempt a call-free loop and the
+Worker still burned one core while it spun, but the page **said** the tty stopped
+being read within ~4 s of the input being queued, reported the queue depth and
+age, offered one button that ended the spin, and `^C` reached any app that made a
+syscall. Only a genuinely call-free loop still needed the restart.
+
+## 3.1 v15 — the call-free loop is now killable (H1 shipped)
+
+`web/alpine` v15 instruments every module the loader instantiates, so a loop back
+edge calls `env.__budget(1)`; the host throws at the next poll when the process
+should die. Mechanism and cost: `docs/wasm-app-interrupt-options.md` §11.
+
+| What | v14 (watchdog only) | v15 (shipped) |
+| --- | --- | --- |
+| TTY control SAB | 18 ints / 72 B | **20 ints / 80 B** — `KILL_REQ` + `BUDGET_EDGES` |
+| Image rewrite before the shell starts | — | `path=instrumented`, 3 205 loops, **610-655 ms** (3 modules) |
+| The in-process check, during an 8 s spin | nothing to count | back edges **7 094 272 → 441 008 128** |
+| `^C` on a **call-free** spin, wedged | byte queued forever; `（含 ^C，送不进去）` | **`Killed`, `$?` = 137, 208 ms** — one process, not the Worker |
+| The shell afterwards | gone (restart reset memfs) | **still running**, runs the next command, `apk`-installed app still in memfs |
+| `sh -c 'while :; do :; done'` + 杀掉卡住的进程 | not possible | prompt **4 ms**, `$?` = **137** |
+| A legitimate 300 k-iteration `awk` | — | correct sum, status 0, 1 727 ms, **not** killed |
+| `^\` / `^Z` | not delivered | still not delivered (no VQUIT/VSUSP) |
+| Notice text | `客机 N 秒未读输入（M B 排队）` | the same **plus `（已跑 K 条回边）`**, so a live check is distinguishable from a dead Worker, and a second button 杀掉卡住的进程 |
+| Recovery | 重启客机 only | 杀掉卡住的进程 **or** 重启客机; restart is still the answer for a refused module, and it is now slower (**1 030 ms** vs 213 ms: a new Worker re-instruments the image) |
+| Idle cost | 0.19 % main-thread script time | **0.15 %** main-thread script time, 1.5 % of one core for the whole Chromium tree |
+| Wedged cost | ~100 % of one core | ~100 % of one core — unchanged; H1 kills it, it does not make it cheap |
+| Runtime cost | — | **1.2 ns per back edge** (tight loop), +14.9 % on an `awk` loop, ~0 % on syscall-bound work, plus ~170 ms once per module |
+
+Bottom line for v15: a call-free spin in `web/alpine` is now **one killable
+process**. `^C` (while the notice is up) or the HUD button ends it with a real
+`Killed`/`137`, the shell and everything `apk` installed survive, and the restart
+button remains for the modules the rewriter refuses (SIMD, GC, wasm exception
+handling) — which the page reports as `fallback` instead of pretending.
 
 ## 4. Today (web/x64-alpine — lifted x86-64 guest)
 
@@ -362,9 +390,17 @@ recommended:
    memfs, so apk-installed apps are gone).
 
 That gets the wasm32 page from "silently wedged forever" to "honest notice +
-one-click recovery" without touching the execution model. (a) and (b) remain
-the follow-ups if per-app `Killed` semantics or an interruptible call-free loop
-are required.
+one-click recovery" without touching the execution model.
+
+**Shipped in v15** (same page, asset version 15): the per-app `Killed` semantics
+this document listed as the follow-up are now there — via load-time
+instrumentation (H1) rather than per-app Workers. Every module the loader
+instantiates gets a check per loop back edge, `^C`/the HUD button set `KILL_REQ`,
+and the guest dies as one process with `signal = 9`, status 137, `Killed` in the
+shell, and no memfs reset (§3.1; mechanism and cost in
+`docs/wasm-app-interrupt-options.md` §11). (a) and (b) stay unbuilt: (a) was
+decided against for the reasons in §6, and (b) covers only our own toolchain
+output, while H1 covers third-party wasm too.
 
 ## 8. What this measurement does not prove
 
