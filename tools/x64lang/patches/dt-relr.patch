@@ -1,0 +1,428 @@
+diff -ruN '--exclude=build' '--exclude=.git' x64lang-final/x64lang/src/x64/elf.c6 x64lang-relr/src/x64/elf.c6
+--- x64lang-final/x64lang/src/x64/elf.c6	2026-12-03 00:19:33.981414698 +0800
++++ x64lang-relr/src/x64/elf.c6	2026-12-05 09:19:23.432174978 +0800
+@@ -81,6 +81,9 @@
+     SHF_ALLOC = 2,
+     SHF_EXEC = 4,
+     STT_FUNC = 2,
++    /* R_X86_64_RELATIVE: the value a DT_RELR slot also holds (packed relative
++     * relocations are just these, with the addend stored in the slot). */
++    RELATIVE = 8,
+     /* R_X86_64_IRELATIVE: the one relocation a static executable's own
+      * startup applies (see parse_static_irelocs below). */
+     IRELATIVE = 37,
+@@ -224,6 +227,12 @@
+     u64 rela;
+     u64 relasz;
+     u64 relaent;
++    /* DT_RELR/DT_RELRSZ/DT_RELRENT: the packed relative-relocation table
++     * (ELF gABI). `relrent` is 0 when the tag is absent, exactly like
++     * `relaent`; the reader defaults it to 8 before checking it. */
++    u64 relr;
++    u64 relrsz;
++    u64 relrent;
+     u64 jmprel;
+     u64 pltrelsz;
+     u64 pltrel;
+@@ -857,6 +866,7 @@
+     };
+     bool terminated = 0;
+     bool seen_relaent = 0;
++    bool seen_relrent = 0;
+     u64 i = 0;
+     while (i < n) {
+         u64 at = off + i * 16;
+@@ -966,9 +976,14 @@
+                 return err(UNSUPPORTED,
+                            diag.at_addr("DT_SYMTAB_SHNDX is not supported", entry));
+             case DT_RELRSZ:
++                e->dyn.relrsz = val;
++                break;
+             case DT_RELR:
++                e->dyn.relr = val;
++                break;
+             case DT_RELRENT:
+-                e->dyn.has_relr = 1;
++                e->dyn.relrent = val;
++                seen_relrent = 1;
+                 break;
+             case DT_GNU_HASH:
+                 e->dyn.gnu_hash = val;
+@@ -1005,9 +1020,25 @@
+         e->dyn.has_symbolic = 1;
+     if (e->dyn.has_rel)
+         return err(UNSUPPORTED, diag.plain("DT_REL is not supported (x86-64 uses RELA)"));
+-    if (e->dyn.has_relr)
+-        return err(RELR, diag.plain("DT_RELR is not supported; "
+-                                    "relink with -Wl,-z,nopack-relative-relocs"));
++    /* DT_RELR is a table of packed R_X86_64_RELATIVE slots, so it decodes into
++     * the same flat Reloc array .rela.dyn feeds (parse_relocs). Only its own
++     * shape is checked here, in the same style as DT_RELA above. */
++    if (!seen_relrent && e->dyn.relr != 0)
++        e->dyn.relrent = 8;
++    if (e->dyn.relr != 0 || e->dyn.relrsz != 0) {
++        if (e->dyn.relrent != 8)
++            return err(DYN_TAG, diag.at_addr("DT_RELRENT is not 8", e->dyn.relrent));
++        if (e->dyn.relr == 0)
++            return err(RELOC, diag.plain("DT_RELRSZ without DT_RELR"));
++        if (e->dyn.relrsz == 0)
++            return err(DYN_TAG, diag.plain("DT_RELR without DT_RELRSZ"));
++        if (e->dyn.relrsz % 8 != 0)
++            return err(RELOC, diag.at_addr("DT_RELRSZ is not a multiple of 8", e->dyn.relrsz));
++        vaddr_to_file(e, e->dyn.relr, e->dyn.relrsz) catch ex {
++            return err(RELOC, diag.at_addr("DT_RELR is not covered by a PT_LOAD", e->dyn.relr));
++        };
++        e->dyn.has_relr = 1;
++    }
+     if (e->dyn.has_textrel)
+         return err(UNSUPPORTED, diag.plain("DT_TEXTREL is not supported "
+                                            "(M2 never writes executable pages)"));
+@@ -1257,8 +1288,80 @@
+     return;
+ }
+ 
++/* One decoded DT_RELR slot becomes a Reloc row. The slot already holds the
++ * addend in the file image -- that is the whole point of the packing -- so the
++ * row is exactly an R_X86_64_RELATIVE entry: x64.link.reloc_value() computes
++ * base + addend for it and no RELR-specific base convention exists. `out == 0`
++ * only counts, so parse_relocs can size the flat table exactly. */
++static void!error relr_emit(Elf *e, Reloc *out, u32 cap, u32 *got, u64 addr)
++{
++    if (*got >= (u32)RELOC_MAX)
++        return err(TOO_MANY,
++                   diag.at_addr("more relocation entries than RELOC_MAX", addr));
++    if (addr < e->image_base || addr - e->image_base >= e->image_size ||
++        e->image_size - (addr - e->image_base) < 8)
++        return err(RELOC,
++                   diag.at_addr("DT_RELR slot is outside the loadable image", addr));
++    u64 at = vaddr_to_file(e, addr, 8) catch ex {
++        return err(RELOC,
++                   diag.at_addr("DT_RELR slot is not covered by a PT_LOAD", addr));
++    };
++    if (out != 0) {
++        if (*got >= cap)
++            return err(TOO_MANY,
++                       diag.at_addr("more relocation entries than RELOC_MAX", addr));
++        out[*got].offset = addr;
++        out[*got].sym = 0;
++        out[*got].type = (u32)RELATIVE;
++        out[*got].addend = (i64)try rd64(e, at);
++        out[*got].plt = 0;
++    }
++    (*got)++;
++    return;
++}
++
++/* Decode a DT_RELR table (ELF gABI packed relative relocations). An address
++ * word (bit 0 clear) names one slot and moves `where` just past it; a bitmap
++ * word (bit 0 set) names the slot at where + 8*(bit-1) for every set bit
++ * 1..63 and moves `where` past the whole 63-slot block. `n` receives the
++ * number of slots decoded; `out == 0` is the counting pass. */
++static void!error relr_decode(Elf *e, Reloc *out, u32 cap, u32 *n)
++{
++    u64 words = e->dyn.relrsz / 8;
++    u64 off = try vaddr_to_file(e, e->dyn.relr, e->dyn.relrsz);
++    u64 where = 0;
++    bool started = 0;
++    u32 got = 0;
++    u64 k = 0;
++    while (k < words) {
++        u64 entry = try rd64(e, off + k * 8);
++        k++;
++        if ((entry & 1) == 0) {
++            where = entry;
++            started = 1;
++            try relr_emit(e, out, cap, &got, where);
++            where += 8;
++            continue;
++        }
++        /* A bitmap with no address word before it has no base address, so the
++         * file is malformed rather than merely odd. */
++        if (!started)
++            return err(RELR, diag.plain("DT_RELR starts with a bitmap word"));
++        u32 bit = 1;
++        while (bit < 64) {
++            if ((entry & ((u64)1 << (u8)bit)) != 0)
++                try relr_emit(e, out, cap, &got, where + 8 * (u64)(bit - 1));
++            bit++;
++        }
++        where += 8 * 63;
++    }
++    *n = got;
++    return;
++}
++
+ /* One flat table: .rela.dyn in file order, then .rela.plt (docs/m2-design.md
+- * 5.4), with the `plt` flag marking JUMP_SLOT inputs. */
++ * 5.4), with the `plt` flag marking JUMP_SLOT inputs; a DT_RELR table appends
++ * its decoded R_X86_64_RELATIVE rows last. */
+ static void!error parse_relocs(Elf *e)
+ {
+     if (!e->has_dyn) {
+@@ -1267,7 +1370,13 @@
+     }
+     u64 nrela = e->dyn.relasz / 24;
+     u64 njmp = e->dyn.pltrelsz / 24;
+-    u64 total = nrela + njmp;
++    u64 nrelr = 0;
++    if (e->dyn.has_relr) {
++        u32 counted = 0;
++        try relr_decode(e, 0, 0, &counted);
++        nrelr = (u64)counted;
++    }
++    u64 total = nrela + njmp + nrelr;
+     if (total == 0)
+         return;
+     if (total > (u64)RELOC_MAX)
+@@ -1292,6 +1401,10 @@
+             k++;
+         }
+     }
++    if (nrelr != 0) {
++        u32 got = 0;
++        try relr_decode(e, &e->relocs[nrela + njmp], (u32)(total - nrela - njmp), &got);
++    }
+ }
+ 
+ void release(Elf *e)
+@@ -1411,12 +1524,17 @@
+     FK_RELA_OFF = 0x600,
+     FK_JMPREL_OFF = 0x700,
+     FK_SHSTR_OFF = 0x800,
++    /* DT_RELR table and the three slots its two words name (the file offset
++     * of a slot is vaddr - FK_BASE, so the payload sits at the same offset). */
++    FK_RELR_OFF = 0x1300,
++    FK_RELR_SLOT = 0x1500,
++    FK_RELR_SZ = 16,
+     FK_DYN_OFF = 0x1000,
+     FK_NOTE_OFF = 0x2000,
+     FK_SHDR_OFF = 0x5000,
+     FK_NSEC = 7,
+     FK_SHSTR_SZ = 53,
+-    FK_DYN_ENTRIES = 35,
++    FK_DYN_ENTRIES = 38,
+     FK_DYNSYM_N = 3,
+     FK_RELA_N = 2,
+     FK_JMPREL_N = 1,
+@@ -1458,7 +1576,10 @@
+     FD_VERDEFNUM = 31,
+     FD_BIND_NOW = 32,
+     FD_DEBUG = 33,
+-    FD_NULL = 34,
++    FD_RELR = 34,
++    FD_RELRSZ = 35,
++    FD_RELRENT = 36,
++    FD_NULL = 37,
+ };
+ 
+ /* .dynstr contents: offsets into the string table. */
+@@ -1541,6 +1662,15 @@
+      * invariant parse_static_irelocs() enforces (r_sym must stay zero). */
+     FK_STATIC_IRELATIVE = 41,
+     FK_STATIC_IRELATIVE_SYM = 42,
++    /* DT_RELR shapes. FK_RELR keeps the table but drops DT_RELRSZ, the other
++     * knobs break exactly one part of the tag triple or of the two words. */
++    FK_RELR_BAD_SZ = 43,
++    FK_RELR_NO_TABLE = 44,
++    FK_RELR_BAD_ENT = 45,
++    FK_RELR_UNMAPPED = 46,
++    FK_RELR_BITMAP_FIRST = 47,
++    FK_RELR_SLOT_OUT = 48,
++    FK_RELR_NO_ENT = 49,
+ };
+ 
+ /* Everything that behaves like a static M1 image: no PT_DYNAMIC segment and
+@@ -1625,6 +1755,24 @@
+     fake64(b, FK_DYN_OFF + idx * 16 + 8, val);
+ }
+ 
++/* The packed relative-relocation table: one address word naming FK_RELR_SLOT,
++ * then one bitmap word whose bits 1 and 2 name the next two slots. Each slot
++ * carries its addend in the image, exactly as a real DT_RELR does, so the
++ * decoder's bit-1/bit-2 arithmetic is what the fixture exercises. */
++static void fake_relr(u8 *b, int knob)
++{
++    u64 addr = FK_BASE + FK_RELR_SLOT;
++    if (knob == FK_RELR_BITMAP_FIRST)
++        addr = 1;                           /* a bitmap with no address word */
++    if (knob == FK_RELR_SLOT_OUT)
++        addr = FK_BASE + FK_SIZE;
++    fake64(b, FK_RELR_OFF, addr);
++    fake64(b, FK_RELR_OFF + 8, 0x7);        /* tag bit | slot 0 | slot 1 */
++    fake64(b, FK_RELR_SLOT, 0x1111);
++    fake64(b, FK_RELR_SLOT + 8, 0x2222);
++    fake64(b, FK_RELR_SLOT + 16, 0x3333);
++}
++
+ /* Bytes of PT_NOTE payload for each synthetic shape. The bytes always exist in
+  * the calloc'd image; the "truncated" shapes shrink p_filesz, not the buffer,
+  * so a parser that ignored p_filesz would wrongly accept them. */
+@@ -1743,6 +1891,8 @@
+               (i64)(FK_BASE + FK_TEXT_OFF));
+     fake_rela(b, FK_RELA_OFF + 24, FK_BASE + 0x1408, 1, FR_GLOB_DAT, 0);
+     fake_rela(b, FK_JMPREL_OFF, FK_BASE + 0x1410, 2, FR_JUMP_SLOT, 0);
++    /* .relr.dyn and the slots it names. */
++    fake_relr(b, knob);
+     /* .shstrtab */
+     fake_str(b, FK_SHSTR_OFF + SS_TEXT, ".text");
+     fake_str(b, FK_SHSTR_OFF + SS_DYNSYM, ".dynsym");
+@@ -1808,6 +1958,11 @@
+     fake_dyn(b, FD_VERDEFNUM, DT_VERDEFNUM, 1);
+     fake_dyn(b, FD_BIND_NOW, DT_BIND_NOW, 0);
+     fake_dyn(b, FD_DEBUG, DT_DEBUG, 0);
++    /* Every well-formed image below carries the packed relative table; the
++     * RELR knobs rewrite exactly one of these three tags. */
++    fake_dyn(b, FD_RELR, DT_RELR, FK_BASE + FK_RELR_OFF);
++    fake_dyn(b, FD_RELRSZ, DT_RELRSZ, FK_RELR_SZ);
++    fake_dyn(b, FD_RELRENT, DT_RELRENT, 8);
+     fake_dyn(b, FD_NULL, DT_NULL, 0);
+     switch (knob) {
+     case FK_BAD_FILESZ:
+@@ -1877,7 +2032,24 @@
+         fake_dyn(b, FD_DEBUG, DT_REL, 0);
+         break;
+     case FK_RELR:
+-        fake_dyn(b, FD_DEBUG, DT_RELR, FK_BASE + 0x1a00);
++        /* DT_RELR with no DT_RELRSZ: the size tag is what bounds the table. */
++        fake_dyn(b, FD_RELRSZ, DT_DEBUG, 0);
++        break;
++    case FK_RELR_BAD_SZ:
++        fake_dyn(b, FD_RELRSZ, DT_RELRSZ, 12);
++        break;
++    case FK_RELR_NO_TABLE:
++        fake_dyn(b, FD_RELR, DT_DEBUG, 0);
++        break;
++    case FK_RELR_BAD_ENT:
++        fake_dyn(b, FD_RELRENT, DT_RELRENT, 16);
++        break;
++    case FK_RELR_UNMAPPED:
++        fake_dyn(b, FD_RELR, DT_RELR, FK_BASE + FK_SIZE - 8);
++        break;
++    case FK_RELR_NO_ENT:
++        /* A missing DT_RELRENT defaults to 8, like DT_RELAENT defaults to 24. */
++        fake_dyn(b, FD_RELRENT, DT_DEBUG, 0);
+         break;
+     case FK_TEXTREL:
+         fake_dyn(b, FD_DEBUG, DT_TEXTREL, 0);
+@@ -1904,6 +2076,11 @@
+         fake_dyn(b, FD_RELA, DT_DEBUG, 0);
+         fake_dyn(b, FD_RELASZ, DT_DEBUG, 0);
+         fake_dyn(b, FD_RELAENT, DT_DEBUG, 0);
++        /* A PIE whose only relative relocations live in .rela.plt has no
++         * packed table either. */
++        fake_dyn(b, FD_RELR, DT_DEBUG, 0);
++        fake_dyn(b, FD_RELRSZ, DT_DEBUG, 0);
++        fake_dyn(b, FD_RELRENT, DT_DEBUG, 0);
+         break;
+     case FK_JMPREL_BAD_RELAENT:
+         fake_dyn(b, FD_RELA, DT_DEBUG, 0);
+@@ -2139,8 +2316,10 @@
+         return err(16, "DT_RELACOUNT/DT_RELCOUNT");
+     if (d->hash != FK_BASE + 0x1900 || d->gnu_hash != FK_BASE + 0x1908)
+         return err(17, "DT_HASH/DT_GNU_HASH");
+-    if (d->has_rel || d->has_relr || d->has_textrel || d->has_symbolic)
+-        return err(18, "a conforming DSO must not set the reject flags");
++    if (d->has_rel || !d->has_relr || d->has_textrel || d->has_symbolic ||
++        d->relr != FK_BASE + FK_RELR_OFF || d->relrsz != FK_RELR_SZ ||
++        d->relrent != 8)
++        return err(18, "a conforming DSO sets only DT_RELR, with its three tags");
+     if (x64.elf.ndynsym(&e) != 3)
+         return err(19, "the null symbol and the SHN_UNDEF entry are both kept");
+     Symbol *nullsym = x64.elf.dynsym_at(&e, 0);
+@@ -2159,8 +2338,8 @@
+         return err(24, "SHN_UNDEF entries keep their index and value");
+     if (x64.elf.dynsym_at(&e, 3) != 0)
+         return err(25, "dynsym_at past the table must return 0");
+-    if (x64.elf.nreloc(&e) != 3)
+-        return err(26, "two .rela.dyn entries plus one .rela.plt entry");
++    if (x64.elf.nreloc(&e) != 6)
++        return err(26, "two .rela.dyn entries, one .rela.plt entry and three RELR slots");
+     Reloc *r = x64.elf.reloc_table(&e);
+     if (r == 0)
+         return err(27, "reloc_table() must point at the flat array");
+@@ -2174,6 +2353,17 @@
+     if (r[2].offset != FK_BASE + 0x1410 || r[2].sym != 2 ||
+         r[2].type != (u32)FR_JUMP_SLOT || r[2].addend != 0 || !r[2].plt)
+         return err(30, "the R_X86_64_JUMP_SLOT entry keeps its plt flag");
++    /* The address word names one slot, the bitmap word's bits 1 and 2 name the
++     * next two, and each carries its addend from the image. */
++    if (r[3].offset != FK_BASE + FK_RELR_SLOT || r[3].sym != 0 ||
++        r[3].type != (u32)FR_RELATIVE || r[3].addend != 0x1111 || r[3].plt)
++        return err(38, "the DT_RELR address-word slot");
++    if (r[4].offset != FK_BASE + FK_RELR_SLOT + 8 || r[4].sym != 0 ||
++        r[4].type != (u32)FR_RELATIVE || r[4].addend != 0x2222 || r[4].plt)
++        return err(39, "the DT_RELR bitmap bit 1 slot");
++    if (r[5].offset != FK_BASE + FK_RELR_SLOT + 16 || r[5].sym != 0 ||
++        r[5].type != (u32)FR_RELATIVE || r[5].addend != 0x3333 || r[5].plt)
++        return err(40, "the DT_RELR bitmap bit 2 slot");
+     u8[:] ds = x64.elf.dynstr_bytes(&e);
+     if (ds.len != (u64)DS_SIZE || ds.data == 0 || ds[0] != 0 || ds[1] != 'l')
+         return err(31, "dynstr_bytes must expose the bounded .dynstr view");
+@@ -2312,8 +2502,26 @@
+     if (got != (int)x64.elf.UNSUPPORTED)
+         return err(20, "DT_REL must be rejected as unsupported");
+     got = fake_parse_code(FK_RELR);
++    if (got != (int)x64.elf.DYN_TAG)
++        return err(21, "DT_RELR without DT_RELRSZ must be DYN_TAG");
++    got = fake_parse_code(FK_RELR_BAD_SZ);
++    if (got != (int)x64.elf.RELOC)
++        return err(29, "DT_RELRSZ % 8 must be RELOC");
++    got = fake_parse_code(FK_RELR_NO_TABLE);
++    if (got != (int)x64.elf.RELOC)
++        return err(30, "DT_RELRSZ without DT_RELR must be RELOC");
++    got = fake_parse_code(FK_RELR_BAD_ENT);
++    if (got != (int)x64.elf.DYN_TAG)
++        return err(31, "DT_RELRENT != 8 must be DYN_TAG");
++    got = fake_parse_code(FK_RELR_UNMAPPED);
++    if (got != (int)x64.elf.RELOC)
++        return err(32, "a DT_RELR table outside PT_LOAD must be RELOC");
++    got = fake_parse_code(FK_RELR_BITMAP_FIRST);
+     if (got != (int)x64.elf.RELR)
+-        return err(21, "DT_RELR must be rejected with a RELR error");
++        return err(33, "a DT_RELR bitmap before any address word must be RELR");
++    got = fake_parse_code(FK_RELR_SLOT_OUT);
++    if (got != (int)x64.elf.RELOC)
++        return err(34, "a DT_RELR slot outside the loadable image must be RELOC");
+     got = fake_parse_code(FK_TEXTREL);
+     if (got != (int)x64.elf.UNSUPPORTED)
+         return err(22, "DT_TEXTREL must be rejected as unsupported");
+@@ -2340,6 +2548,39 @@
+     return 0;
+ }
+ 
++test "DT_RELR 解码：地址字加位图字展开成 R_X86_64_RELATIVE 行" {
++    /* FK_RELR_NO_ENT has the address word and bitmap word but no DT_RELRENT,
++     * so the default entry size is part of what this test proves. */
++    Elf e = {0};
++    if (fake_parse_image(&e, FK_RELR_NO_ENT) != 0)
++        return err(1, "the DT_RELR image must parse");
++    Dynamic *d = dynamic(&e);
++    if (d == 0 || !d->has_relr || d->relrent != 8)
++        return err(2, "a missing DT_RELRENT defaults to 8");
++    if (nreloc(&e) != 6)
++        return err(3, "three RELA entries plus the three decoded RELR slots");
++    Reloc *r = reloc_table(&e);
++    if (r == 0)
++        return err(4, "reloc_table() must point at the flat array");
++    u64 want_addr[3] = {FK_BASE + FK_RELR_SLOT, FK_BASE + FK_RELR_SLOT + 8,
++                        FK_BASE + FK_RELR_SLOT + 16};
++    i64 want_addend[3] = {0x1111, 0x2222, 0x3333};
++    u32 i = 0;
++    while (i < 3) {
++        Reloc *row = &r[3 + i];
++        if (row->offset != want_addr[i] || row->sym != 0 ||
++            row->type != (u32)FR_RELATIVE || row->addend != want_addend[i] ||
++            row->plt)
++            return err(5, "the decoded RELR row must look like R_X86_64_RELATIVE");
++        i++;
++    }
++    /* The row's type is what x64.link.reloc_value() dispatches on, so a
++     * decoded DT_RELR slot computes base + addend exactly like a RELA
++     * R_X86_64_RELATIVE row; no separate base convention exists. */
++    release(&e);
++    return 0;
++}
++
+ test "静态可执行文件按节头读出 IRELATIVE，且跳过其它 RELA 条目" {
+     Elf e = {0};
+     if (fake_parse_image(&e, FK_STATIC_IRELATIVE) != 0)
