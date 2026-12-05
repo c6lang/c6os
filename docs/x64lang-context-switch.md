@@ -139,15 +139,56 @@ setjmp/longjmp 现在能用，改动要单独一轮验证。
   `EXITCODE: 42`，lifter 自身回归 `ok=57 fail=0 skipped=12` 与未打补丁一致。
 - 剩下的坑：LLVM 19 只给**一个硬编码 tag** + `catch_all`（想要专用
   `x64_ctxswitch` tag 需要 exnref/更新 LLVM、libc++abi 的
-  `__wasm_lpad_context`，或链接后改 tag 段）；以及 setcontext 的
-  `ucontext_t` 编组、fork 的 `%st` 快照、信号路径统一都还没做。
+  `__wasm_lpad_context`，或链接后改 tag 段）；以及 fork 的 `%st` 快照、信号
+  路径统一都还没做（`ucontext_t` 编组本轮已做，见下）。
+
+## C2 完成：`getcontext`/`setcontext`/`swapcontext` 落地（2026-12-05）
+
+补丁 `tools/x64lang/patches/ctxswitch-setcontext.patch`（7 文件，+633/−28，
+`patch -p1` 干净地落在 `main` 的 x64lang 基线上）。要点：
+
+- **`ucontext_t` 布局从真机机器码读出**（glibc 2.38：`getcontext` 0x401d0、
+  `setcontext` 0x42220、`swapcontext` 0x4d510）：`uc_mcontext` 在 0x28，
+  `gregs` 顺序、`rip` 存"保存调用的返回地址"、`rsp` 存 +8、12 个 GPR、
+  `%rax` 恒 0、掩码在 0x128（经 `rt_sigprocmask`）。
+- **运行时**：`getcontext`/`setcontext`/`swapcontext` 作为 kind-1 派发行，
+  离开方式是 `throw`；`@__x64_run` 接住后置 `%x64.state` 的 member 12
+  `floating` 并 `call @__x64_call(%rip)` 重入；外来异常按身份 `rethrow`
+  （已验证 `rethrow identity: true boom`）。
+- **构建耦合**：`-fwasm-exceptions` 与 `-DX64_CTXSWITCH=1` 由
+  `scripts/build-wasm.sh` 按**产物**（IR 里有无 `catchswitch`）自动加，不是
+  全局开关——没有 ctx 原语的模块 import/export 列表不变。
+
+### 独立复验（monitor 侧重跑，非 worker 自述）
+
+- `cp -a` 基线 → `patch -p1` → `./build.sh`：lifter 二进制
+  `sha256 1fad2563…` 与 worker 树**逐字节相同**，基线是 `710f6581…`。
+- `SWAPS=1000000`：`ctx_switches=999999`，Node 24（1144.9 ms），
+  `--stack-size=600` 也照样 1e6（1132.3 ms）；未打补丁的 lifter 在
+  2659 次处 `Maximum call stack size exceeded`；把 throw 关掉
+  （`-DX64_CTX_NEG=1`）在 4000 次处 FAIL。
+- 再过 `wasm-opt -O2` 仍是 1e6 次 / 1186.3 ms；headless Chromium 139
+  `SINGLE-OK`、`switches=1`（`CHROMIUM-MATCH`）。
+- **代价**：≈1.08–1.14 µs/次切换；call/ret 热循环（5e6 次调用）
+  186.3/187.2/187.4/189.2/198.6 ms vs 基线 178.9/179.5/182.1/185.2/290.1
+  → **约 +2~4%**；无调用的循环测不出差别。
+- **诚实的回归账**：LLVM 19.1.4 把每个 `catchpad` 都降成 `catch_all`；
+  x64lang 自身 `tests/run.sh` 是 596 ok/33 FAIL，基线 600 ok/29 FAIL，多出的
+  4 个全部来自一个**基线就存在**的前端 bug（`badop` 消息在 throw 与 print
+  之间悬垂：基线把消息截到 48 字符，这棵树打成空串；在**基线**里加一行无关
+  `fprintf` 也同样"修好"）。没有跨过这个块的 pass→fail。
 
 ## 阶段
 
 - C0 诊断（已完成，见上）：确认"单次可用、循环 N 次溢出"以及溢出的 N、
   错误文本。
-- C1 不变量验证：块首自包含、`[rsp]` 返回地址可派发、EH 在工具链/引擎可用。
-- C2 原型：小 fixture 上实现 `setcontext` 一次 + `swapcontext` 10^6 次，
-  输出与 native 一致且 wasm 栈不增长；给出 `emit_guest_ret` 的 IR diff。
-- C3 fork 解绑：`_hostFork` 子实例改走"复制 %st + floating 进派发"，去掉
-  `--asyncify`，全套 fork/exec/wait/pipeline/subshell gate 通过。
+- C1 不变量验证（已完成）：块首自包含、`[rsp]` 返回地址可派发、EH 在
+  工具链/引擎可用。
+- C2 原型（**已完成**，见上）：`getcontext`/`setcontext`/`swapcontext` +
+  10^6 次切换无 wasm 栈增长，Node/Chromium 一致，给出 `rsp`/`rip` 编组与
+  `floating` 重入的 IR 形态。
+- C3 fork 解绑：`_hostFork` 子实例改走"复制 `%st` + floating 进派发"，
+  去掉 `--asyncify`，全套 fork/exec/wait/pipeline/subshell gate 通过。
+- C4（新，SMP/抢占的前置）：`@__x64_run` 的 catch 循环就是任务调度的出口，
+  真抢占调度要求"块首/回边预算检查 → `@__x64_preempt`"与这套 throw 重入
+  合流；见 `docs/x64lang-smp-feasibility.md` 与抢占任务文档。

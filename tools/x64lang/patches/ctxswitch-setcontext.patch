@@ -1,0 +1,847 @@
+--- a/scripts/build-wasm.sh
++++ b/scripts/build-wasm.sh
+@@ -291,18 +291,43 @@
+     exit 0
+ fi
+ 
++# A lifted module that switches contexts carries one landing pad (@__x64_run's
++# ctxswitch catch, see docs/x64lang-context-switch.md); a module that does not
++# carries none. Two things have to follow the module, not the command line:
++#
++#   -fwasm-exceptions  the wasm backend only creates the tag for a
++#                      `llvm.wasm.throw` when the *driver* enables wasm EH. A
++#                      per-function "target-features"="+exception-handling" on
++#                      the pad is not enough, and without the flag cc1 dies with
++#                      "undefined tag symbol cannot be weak".
++#   -DX64_CTXSWITCH=1  tells wasm/x64_runtime.c that the symbol
++#                      @__x64_ctx_throw exists and that a setcontext may unwind.
++#                      Without it the runtime must not reference it, or the
++#                      reference would become a wasm import (--allow-undefined).
++#
++# Both are conditional so that a program that never switches contexts produces
++# exactly the artifact it produced before: no pad, no EH feature, no extra
++# import, same bytes.
++X64_CTX_ARGS=
++if grep -q 'catchswitch' "$LL" 2>/dev/null; then
++    X64_CTX_ARGS="-fwasm-exceptions -DX64_CTXSWITCH=1"
++fi
++
+ # Deterministic wasm32 link. No timestamp or absolute output path enters the
+ # artifact, so building the same input twice yields the same bytes. The M3
+ # probes are exported next to _start so the host can read the runtime ABI and
+ # the frozen trap record (docs/m3-design.md §1.3, §6.2); M1/M2 inputs simply
+ # do not reference them. X64_WASM_OPT carries the optimisation level exactly as
+ # one argument: the default is -Oz, and an explicit value is never re-split.
++# shellcheck disable=SC2086
+ run_clang --target=wasm32 "$X64_WASM_OPT" -Wno-override-module -nostdlib \
++    $X64_CTX_ARGS \
+     -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory \
+     -Wl,--export=x64_runtime_abi -Wl,--export=x64_last_trap \
+     -Wl,--export=x64_last_trap_module -Wl,--export=x64_last_trap_offset \
+     -Wl,--export-if-defined=x64_program_abi \
+     -Wl,--export-if-defined=x64_mod_names \
++    -Wl,--export-if-defined=x64_ctx_switches \
+     -Wl,--allow-undefined
+ 
+ if ! command -v sha256sum >/dev/null 2>&1; then
+--- a/src/x64/lift.c6
++++ b/src/x64/lift.c6
+@@ -275,10 +275,20 @@
+      * call-frame push (docs/semantics.md 5). Zero means "host entry" (the
+      * process entry @_start calls its guest entry without a guest call
+      * frame), which is the one frame that has no guest return address to
+-     * check or restore. It is appended for the same reason as members 5..10. */
++     * check or restore. It is appended for the same reason as members 5..10.
++     *
++     * Member 12 is the ctxswitch `floating` flag (docs/x64lang-context-switch.md
++     * section 2). It is zero for every ordinary run, which is exactly the old
++     * behaviour: `emit_guest_ret` returns through the wasm frame. The runtime
++     * raises it when it installs a restored context -- a setcontext/swapcontext
++     * target or a fork child -- with the setcontext trampoline; from then on
++     * every guest `ret` in the chain resumes through `@__x64_call` instead of
++     * returning into a wasm frame that the unwind already discarded. Appended,
++     * so members 0..11 and every GEP the runtime already uses keep their
++     * numbers; the C mirror in wasm/x64_runtime.c only reads the head. */
+     try x64.machine.line(l, "%x64.state = type { [16 x i64], i64, i64, i64, i64,");
+     try x64.machine.line(l, "                            [16 x i128], [8 x i128], i64, i64, i64,");
+-    try x64.machine.line(l, "                            i64, i64 }");
++    try x64.machine.line(l, "                            i64, i64, i32 }");
+     try x64.machine.line(l, "");
+     try x64.machine.line(l, f"@x64_mem = global [{e->image_size} x i8] zeroinitializer, align 16");
+     i = 1;
+--- a/src/x64/lift/dispatch.c6
++++ b/src/x64/lift/dispatch.c6
+@@ -3,6 +3,40 @@
+ 
+ /* ---- dispatcher, trampolines and _start ---------------------------------- */
+ 
++/* The ucontext switch primitives the runtime answers instead of the lift
++ * (docs/x64lang-context-switch.md section 3).  setcontext and swapcontext are
++ * the two places where guest control leaves the wasm call chain for good: a
++ * lifted `ret`-based transfer returns into the callee's wasm caller instead of
++ * transferring, so their bytes cannot be lifted into something that works.
++ * getcontext is pure data and could stay lifted; it is here so that all three
++ * share one table of ucontext field offsets and one signal-mask policy in the
++ * runtime.
++ *
++ * The lookup is by symbol name because that is what a caller names: the ELF
++ * symbol is the address a direct `call` targets, the address a function
++ * pointer holds, and the address a dispatcher row is keyed on.  A match gives
++ * the row kind = 1 (runtime trampoline) and gives the symbol a one-line body
++ * that calls @__x64_rt_<name>, so every entry path agrees. */
++const char *const LF_CTX_NAMES[3] = {
++    "getcontext", "setcontext", "swapcontext",
++};
++
++/* 0 for an ordinary function, otherwise the 1-based index into LF_CTX_NAMES of
++ * the runtime trampoline that replaces it (1-based so that zero keeps meaning
++ * "none"). */
++u32 lf_ctx_index(const char *name)
++{
++    u32 i = 0;
++    if (name == 0 || name[0] == 0)
++        return 0;
++    while (i < 3) {
++        if (strcmp(name, LF_CTX_NAMES[i]) == 0)
++            return i + 1;
++        i++;
++    }
++    return 0;
++}
++
+ /* The three parallel tables behind @__x64_call, one row per dispatched guest
+  * address:
+  *
+@@ -273,6 +307,112 @@
+     return 0;
+ }
+ 
++/* The ctxswitch entry: run the guest, and rebuild the wasm frame after every
++ * context switch (docs/x64lang-context-switch.md section 1).
++ *
++ * This is the only function in the module with a landing pad, and the only
++ * place a wasm frame is ever discarded without returning from it.  It enters
++ * the guest through an `invoke` of @__x64_call; when the runtime's
++ * setcontext/swapcontext trampoline throws, wasm has already unwound every
++ * abandoned frame -- the guest call chain, @__x64_call, and nothing was
++ * instrumented to make that happen, because a plain call/ret frame is exactly
++ * what wasm EH unwinds for free.  The catch then raises the floating flag
++ * (member 12) and loops back to the dispatch, which re-reads %st.rip: that is
++ * the address the trampoline installed out of the ucontext block.
++ *
++ * The flag is set here rather than by the runtime for one reason: "this chain
++ * was resumed by a throw" is precisely what the catch means, and the runtime
++ * then never needs to know the state layout at all.
++ *
++ * LLVM 19 has no exnref and no try_table: legacy wasm EH is the only spelling
++ * in this toolchain, and a catchpad that never inspects the payload lowers to
++ * `catch_all` (a dedicated tag needs libc++abi's __wasm_lpad_context, or a
++ * newer LLVM).  A lift module has exactly one tag and nothing else in it
++ * throws, so catch_all is behaviourally exact here. */
++static void!error lf_emit_ctx_switch(Prog *p)
++{
++    Lifter *l = p->l;
++    l->fr.tmp = 0;
++    if (!p->has_ctx)
++        return 0;
++    try x64.machine.line(l, "");
++    try x64.machine.line(l, "; ---- context switch: unwind the abandoned chain, then rebuild -------");
++    try x64.machine.line(l, "; The selector global is never compared: the pad does not look at the");
++    try x64.machine.line(l, "; payload, it only means \"resume at %st.rip\". llvm.wasm.throw is the");
++    try x64.machine.line(l, "; legacy wasm EH form LLVM 19 lowers (there is no try_table).");
++    try x64.machine.line(l, "@x64_ctx_selector = private global i8 0, align 1");
++    try x64.machine.line(l, "declare i32 @__gxx_wasm_personality_v0(...)");
++    /* Defined by the runtime (wasm/x64_runtime.c), not here: the whole point is
++     * that the runtime, not the lift, owns the ucontext layout and the signal
++     * mask. Unused declarations cost nothing -- the linker drops them -- and
++     * keeping them unconditional means the dispatcher table never names a
++     * symbol the module cannot resolve. */
++    try x64.machine.line(l, "declare void @__x64_rt_getcontext(ptr)");
++    try x64.machine.line(l, "declare void @__x64_rt_setcontext(ptr)");
++    try x64.machine.line(l, "declare void @__x64_rt_swapcontext(ptr)");
++    try x64.machine.line(l, "declare void @llvm.wasm.throw(i32 immarg, ptr)");
++    try x64.machine.line(l, "declare void @llvm.wasm.rethrow()");
++    /* Owned by the runtime: non-zero for exactly the duration of a ctxswitch
++     * throw, so the catch_all can tell our exception from a foreign one. */
++    try x64.machine.line(l, "@x64_ctx_thrown = external global i64");
++    try x64.machine.line(l, "");
++    try x64.machine.line(l, "; Called by the runtime's setcontext/swapcontext trampolines. Never");
++    try x64.machine.line(l, "; returns: the throw reaches @__x64_run's catch, above every frame the");
++    try x64.machine.line(l, "; abandoned context was using.");
++    try x64.machine.line(l, "define void @__x64_ctx_throw() #1 {");
++    try x64.machine.line(l, "entry:");
++    try x64.machine.line(l, "  call void @llvm.wasm.throw(i32 0, ptr @x64_ctx_selector)");
++    try x64.machine.line(l, "  unreachable");
++    try x64.machine.line(l, "}");
++    try x64.machine.line(l, "");
++    /* No separate `declare` for __x64_run: the definition below comes first in
++     * the file and every reference is after it. clang 19.1.4 (the toolchain
++     * here) rejects any declare+definition pair for one name with "invalid
++     * redefinition of function" even when the types match, so a forward
++     * declaration is not an option anyway. */
++    try x64.machine.line(l, "define void @__x64_run(ptr %st) #1 personality ptr @__gxx_wasm_personality_v0 {");
++    try x64.machine.line(l, "entry:");
++    try x64.machine.line(l, "  br label %x64run");
++    try x64.machine.line(l, "x64run:");
++    try x64.machine.line(l, "  %x64run.rip = getelementptr %x64.state, ptr %st, i32 0, i32 1");
++    try x64.machine.line(l, "  %x64run.pc = load i64, ptr %x64run.rip");
++    try x64.machine.line(l, "  invoke void @__x64_call(i64 %x64run.pc, ptr %st)");
++    try x64.machine.line(l, "          to label %x64run.done unwind label %x64run.cs");
++    try x64.machine.line(l, "x64run.done:");
++    try x64.machine.line(l, "  ret void");
++    try x64.machine.line(l, "x64run.cs:");
++    try x64.machine.line(l, "  %x64run.csw = catchswitch within none [label %x64run.cp] unwind to caller");
++    try x64.machine.line(l, "x64run.cp:");
++    try x64.machine.line(l, "  %x64run.pad = catchpad within %x64run.csw [ptr @x64_ctx_selector]");
++    /* catch_all, not `catch $tag`: see the comment above. That means this pad
++     * also sees every *foreign* exception -- above all the host's own exit
++     * (the runtime asks the host to end the process with an exit_group
++     * syscall, and a host implements that by throwing from the import).  Such
++     * an exception must keep travelling, so the pad asks the runtime whether
++     * it was the ctxswitch throw; if it was not, it rethrows the original
++     * exception, untouched, and the host still sees its own object.  Without
++     * this the loop swallows exit and the guest runs on for ever. */
++    try x64.machine.line(l, "  %x64run.flag = load i64, ptr @x64_ctx_thrown");
++    try x64.machine.line(l, "  store i64 0, ptr @x64_ctx_thrown");
++    try x64.machine.line(l, "  %x64run.ours = icmp ne i64 %x64run.flag, 0");
++    try x64.machine.line(l, "  br i1 %x64run.ours, label %x64run.resume, label %x64run.foreign");
++    try x64.machine.line(l, "x64run.foreign:");
++    try x64.machine.line(l, "  call void @llvm.wasm.rethrow() [ \"funclet\"(token %x64run.pad) ]");
++    try x64.machine.line(l, "  unreachable");
++    try x64.machine.line(l, "x64run.resume:");
++    try x64.machine.line(l, "  %x64run.fl = getelementptr %x64.state, ptr %st, i32 0, i32 12");
++    try x64.machine.line(l, "  store i32 1, ptr %x64run.fl");
++    try x64.machine.line(l, "  catchret from %x64run.pad to label %x64run");
++    try x64.machine.line(l, "}");
++    try x64.machine.line(l, "");
++    /* The wasm backend refuses a catchpad/catchret in a function without the
++     * exception-handling target feature ("Cannot select: ch = catchret"), and
++     * the feature set is the module's, so it is spelled here next to the two
++     * functions that need it. */
++    try x64.machine.line(l, "attributes #1 = { \"target-features\"=\"+exception-handling,+multivalue,+mutable-globals,+reference-types,+sign-ext\" }");
++    return 0;
++}
++
+ /* A runtime trampoline has the same `(ptr %st)` shape as a lifted function, so
+  * the dispatcher handles both identically. SysV: rdi is arg 1, rsi arg 2, rax
+  * is the i64 return value (docs/m2-design.md 6.5). */
+@@ -365,15 +505,26 @@
+     /* Constructors must leave the process %st alone; restore the initial rsp
+      * explicitly anyway so a future init path cannot silently move it. */
+     try x64.machine.line(l, f"  store i64 {ir.ref_tmp(sp0)}, ptr {ir.ref_tmp(sp)}");
+-    char name[MAX_NAME] = {0};
+-    x64.machine.func_ir_name(name, MAX_NAME, 0, p->nmod, f->addr, f->name);
+-    /* The guest entry is called the way the guest's own `call` would call it:
++        /* The guest entry is called the way the guest's own `call` would call it:
+      * the callee address is in rip before the first block runs, so the entry
+-     * switch resumes at the symbol's own label. */
++     * switch resumes at the symbol's own label. It is entered through
++     * @__x64_run, not directly, because that is the one frame in the module
++     * with a landing pad: a setcontext/swapcontext anywhere in the guest has to
++     * be able to discard the wasm frames below it, and this call site is where
++     * the rebuilt frame comes back (docs/x64lang-context-switch.md section 1).
++     * With no context switch in the program @__x64_run is one extra
++     * invoke+dispatch: %st.rip is the entry, the dispatcher finds it, and the
++     * guest runs exactly as before. */
+     try x64.machine.emit_set_rip(l, f->addr);
+-    try ir.put(l->out, "  call void @");
+-    try ir.put(l->out, name);
+-    try x64.machine.line(l, "(ptr %st)");
++    if (p->has_ctx) {
++        try x64.machine.line(l, "  call void @__x64_run(ptr %st)");
++    } else {
++        char name[MAX_NAME] = {0};
++        x64.machine.func_ir_name(name, MAX_NAME, 0, p->nmod, f->addr, f->name);
++        try ir.put(l->out, "  call void @");
++        try ir.put(l->out, name);
++        try x64.machine.line(l, "(ptr %st)");
++    }
+     u32 rax = x64.machine.tnew(l);
+     try ir.put(l->out, f"  {ir.ref_tmp(rax)} = getelementptr %x64.state,");
+     try x64.machine.line(l, " ptr %st, i32 0, i32 0, i64 0");
+@@ -398,6 +549,23 @@
+     try ir.put(l->out, name);
+     try x64.machine.line(l, "(ptr %st) {");
+     l->fr.tmp = 0;
++    if (f->ctx != 0) {
++        /* A runtime trampoline, not lifted code. The guest `call` that got here
++         * already pushed its return address and recorded it as the expected
++         * one, the runtime function reads its arguments out of %st and, for
++         * getcontext, returns -- so the call site's pop is the architectural
++         * `ret`. setcontext/swapcontext never reach that pop: they unwind,
++         * which is the point. */
++        char body[MAX_NAME] = {0};
++        try x64.machine.line(l, "entry:");
++        snprintf(body, sizeof(body), "  call void @__x64_rt_%s(ptr %%st)",
++                 LF_CTX_NAMES[f->ctx - 1]);
++        try x64.machine.line(l, body);
++        try x64.machine.emit_call_pop(l, f->addr);
++        try x64.machine.line(l, "  ret void");
++        try x64.machine.line(l, "}");
++        return 0;
++    }
+     /* LLVM requires a function's first block -- the entry block -- to have no
+      * predecessors, but a lifted function's first instruction may also be a
+      * branch target. Mid-function entries make that the normal case rather
+@@ -452,8 +620,23 @@
+     u32 pc = x64.machine.tnew(l);
+     try x64.machine.line(l, f"  {ir.ref_tmp(pc)} = load i64, ptr {ir.ref_tmp(l->fr.rip_p)}");
+     u32 exp = try x64.machine.load_expected(l);
++    /* Member 12, the ctxswitch floating flag. A chain that @__x64_run resumed
++     * has no recorded call frame: the wasm caller was unwound, and %rsp/%rip
++     * come from the ucontext block instead of from a call site that wrote
++     * member 11. Both checks below describe a frame that no longer exists, so
++     * floating stands them down -- and only them: a non-floating function keeps
++     * the full invariant (docs/x64lang-context-switch.md section 2). */
++    u32 flp = x64.machine.tnew(l);
++    try ir.put(l->out, f"  {ir.ref_tmp(flp)} = getelementptr %x64.state, ptr %st,");
++    try x64.machine.line(l, " i32 0, i32 12");
++    u32 flv = x64.machine.tnew(l);
++    try x64.machine.line(l, f"  {ir.ref_tmp(flv)} = load i32, ptr {ir.ref_tmp(flp)}");
++    u32 nfl = x64.machine.tnew(l);
++    try x64.machine.line(l, f"  {ir.ref_tmp(nfl)} = icmp eq i32 {ir.ref_tmp(flv)}, 0");
++    u32 framed = x64.machine.tnew(l);
++    try x64.machine.line(l, f"  {ir.ref_tmp(framed)} = icmp ne i64 {ir.ref_tmp(exp)}, 0");
+     u32 guest_frame = x64.machine.tnew(l);
+-    try x64.machine.line(l, f"  {ir.ref_tmp(guest_frame)} = icmp ne i64 {ir.ref_tmp(exp)}, 0");
++    try x64.machine.line(l, f"  {ir.ref_tmp(guest_frame)} = and i1 {ir.ref_tmp(framed)}, {ir.ref_tmp(nfl)}");
+     u32 at_entry = x64.machine.tnew(l);
+     try x64.machine.line(l, f"  {ir.ref_tmp(at_entry)} = icmp eq i64 {ir.ref_tmp(pc)}, {ir.ref_u64(f->addr)}");
+     u32 do_check = x64.machine.tnew(l);
+@@ -553,6 +736,16 @@
+                 fi++;
+                 continue;
+             }
++            /* A ucontext switch primitive is not lifted: decoding its bytes
++             * would only make the build fail on an encoding the runtime never
++             * needs to execute, and the lifted body is dead anyway because the
++             * dispatcher row is kind = 1. lf_emit_function emits the one-line
++             * runtime trampoline body for it. */
++            if (m->funcs[fi].ctx != 0) {
++                try lf_emit_function(p, m, &m->funcs[fi]);
++                fi++;
++                continue;
++            }
+             try lf_decode_function(p, m, &m->funcs[fi]);
+             try lf_fill_fixups(p, m, &m->funcs[fi], 0);
+             try lf_mark_leaders(p, m, &m->funcs[fi]);
+@@ -684,6 +877,7 @@
+     try lf_emit_init_program(p, 0);
+     try lf_emit_init_program(p, 1);
+     try lf_emit_functions(p);
++    try lf_emit_ctx_switch(p);
+     try lf_emit_start(p);
+     if (stats != 0) {
+         stats->functions = l.stats.functions;
+--- a/src/x64/lift/driver.c6
++++ b/src/x64/lift/driver.c6
+@@ -176,6 +176,12 @@
+     u32 nexports;
+     u32 ndisp;
+     bool rt_used[4];
++    /* Some symbol in the image is a ucontext switch primitive, so it is
++     * answered by the runtime and the module needs the ctxswitch landing pad
++     * (lf_emit_ctx_switch).  Zero keeps a program that never switches
++     * contexts byte-identical to what the lifter emitted before: no pad, no
++     * EH, no @__x64_run, and the entry is called directly. */
++    bool has_ctx;
+     u32 nifunc;
+     bool lift_all;                  /* the CPU-feature skip is a --lift-all rule */
+     DispCase *disp;
+--- a/src/x64/lift/export.c6
++++ b/src/x64/lift/export.c6
+@@ -3,6 +3,13 @@
+ 
+ /* ---- export table (m2-design.md 4.5) ------------------------------------- */
+ 
++/* Defined in src/x64/lift/dispatch.c6: the ucontext switch primitives the
++ * runtime answers instead of the lift (docs/x64lang-context-switch.md section
++ * 3). Declared here because this file is the one that builds the dispatcher
++ * rows, and a module-wide `static` is not visible across the lift's files. */
++extern const char *const LF_CTX_NAMES[3];
++u32 lf_ctx_index(const char *name);
++
+ static int cmp_export(const void *pa, const void *pb)
+ {
+     const ExportSym *a = (const ExportSym *)pa;
+@@ -134,6 +141,28 @@
+         return err(x64.machine.OOM, diag.plain("out of memory for the dispatcher"));
+     u32 n = 0;
+     u32 mid = 0;
++    /* Mark the ucontext switch primitives before any row is built: a symbol
++     * named getcontext/setcontext/swapcontext is answered by the runtime, not
++     * by its lifted bytes (see lf_ctx_index and lf_emit_function). The flag is
++     * per Func, and only the symbol's own entry can carry it -- a mid-function
++     * fragment of some other symbol never matches, because the name comes from
++     * the STT_FUNC symbol this Func was seeded from. */
++    mid = 0;
++    while (mid < p->nmod) {
++        LiftMod *m = &p->mods[mid];
++        u32 fi = 0;
++        while (fi < m->nfunc) {
++            /* First match wins: two functions seeded from the same symbol (the
++             * symbol entry and a fragment) must not both become trampolines. */
++            if (m->funcs[fi].ctx == 0)
++                m->funcs[fi].ctx = (u8)lf_ctx_index(m->funcs[fi].name);
++            if (m->funcs[fi].ctx != 0)
++                p->has_ctx = 1;
++            fi++;
++        }
++        mid++;
++    }
++    mid = 0;
+     while (mid < p->nmod) {
+         LiftMod *m = &p->mods[mid];
+         u32 fi = 0;
+@@ -148,12 +177,15 @@
+             }
+             DispCase *c = &p->disp[n];
+             c->addr = f->addr;
+-            c->rt = 0;
++            c->rt = f->ctx != 0 ? 1 : 0;
+             c->block = 0;
+-            c->ord = 0;
++            c->ord = f->ctx;
+             c->fn_addr = 0;
+-            x64.machine.func_ir_name(c->name, MAX_NAME, m->id, p->nmod,
+-                                     f->addr, f->name);
++            if (f->ctx != 0)
++                snprintf(c->name, MAX_NAME, "__x64_rt_%s", LF_CTX_NAMES[f->ctx - 1]);
++            else
++                x64.machine.func_ir_name(c->name, MAX_NAME, m->id, p->nmod,
++                                         f->addr, f->name);
+             n++;
+             fi++;
+         }
+--- a/src/x64/machine.c6
++++ b/src/x64/machine.c6
+@@ -153,6 +153,17 @@
+      * answer if the guest selects it. Appended after `skip` so every zero
+      * initialiser keeps its meaning. */
+     u8 cand;
++    /* Non-zero when this function's symbol is one of the ucontext switch
++     * primitives the runtime implements instead of the lift
++     * (docs/x64lang-context-switch.md section 3): 0 = ordinary, 1 = getcontext,
++     * 2 = setcontext, 3 = swapcontext. lf_build_dispatch sets it and gives the
++     * dispatcher row kind = 1; lf_emit_function then emits the one-line runtime
++     * trampoline instead of the lifted instructions. A direct `call`, an
++     * indirect `call *%reg` and a function pointer therefore all reach the
++     * runtime, which is the only way setcontext/swapcontext can leave the wasm
++     * call chain instead of returning into it. Appended after `cand` so every
++     * zero initialiser keeps its meaning. */
++    u8 ctx;
+ };
+ 
+ /* Per-function emission state. SSA names are numbered per function, which
+@@ -2208,10 +2219,27 @@
+ void!error emit_guest_ret(Lifter *l, u64 where, u16 imm)
+ {
+     u32 exp = try load_expected(l);
++    /* Member 12, the ctxswitch `floating` flag (docs/x64lang-context-switch.md
++     * section 2). One load, one compare and one never-taken branch on the
++     * ordinary path; when the runtime raised the flag the whole chain was
++     * resumed by @__x64_call instead of by a wasm call, so no wasm caller is
++     * waiting below this frame and the guest return address has to be reached
++     * through the dispatcher. */
++    u32 flp = tnew(l);
++    try ir.put(l->out, f"  {ir.ref_tmp(flp)} = getelementptr %x64.state, ptr %st,");
++    try line(l, " i32 0, i32 12");
++    u32 fl = tnew(l);
++    try line(l, f"  {ir.ref_tmp(fl)} = load i32, ptr {ir.ref_tmp(flp)}");
++    u32 isfl = tnew(l);
++    try line(l, f"  {ir.ref_tmp(isfl)} = icmp ne i32 {ir.ref_tmp(fl)}, 0");
+     u32 host = tnew(l);
+     try line(l, f"  {ir.ref_tmp(host)} = icmp eq i64 {ir.ref_tmp(exp)}, 0");
++    /* floating also stands the entry check down: the frame is rebuilt from the
++     * real [%rsp], not from a call site that recorded member 11. */
++    u32 flat = tnew(l);
++    try line(l, f"  {ir.ref_tmp(flat)} = or i1 {ir.ref_tmp(host)}, {ir.ref_tmp(isfl)}");
+     u32 id = tnew(l);
+-    try line(l, f"  br i1 {ir.ref_tmp(host)}, label %x64flat{id}, label %x64frame{id}");
++    try line(l, f"  br i1 {ir.ref_tmp(flat)}, label %x64flat{id}, label %x64frame{id}");
+     try line(l, f"x64flat{id}:");
+     if (imm != 0) {
+         u32 sp = try load_reg(l, RSP, 8);
+@@ -2219,6 +2247,8 @@
+         try line(l, f"  {ir.ref_tmp(ns)} = add i64 {ir.ref_tmp(sp)}, {(int)imm}");
+         try store_reg(l, RSP, 8, ns);
+     }
++    /* exp == 0 is the host-entry frame: it has no guest return address, so
++     * returning through wasm stays the only defined action. */
+     try line(l, "  ret void");
+     try line(l, f"x64frame{id}:");
+     u32 sp = try load_reg(l, RSP, 8);
+@@ -2231,7 +2261,9 @@
+     try line(l, f"  {ir.ref_tmp(lj)} = icmp eq i64 {ir.ref_tmp(exp)}, -1");
+     u32 ok = tnew(l);
+     try line(l, f"  {ir.ref_tmp(ok)} = or i1 {ir.ref_tmp(eq)}, {ir.ref_tmp(lj)}");
+-    try emit_cond_trap(l, ok, where, (u32)TRAP_BAD_RETADDR);
++    u32 ok2 = tnew(l);
++    try line(l, f"  {ir.ref_tmp(ok2)} = or i1 {ir.ref_tmp(ok)}, {ir.ref_tmp(isfl)}");
++    try emit_cond_trap(l, ok2, where, (u32)TRAP_BAD_RETADDR);
+     u32 ns = tnew(l);
+     try line(l, f"  {ir.ref_tmp(ns)} = add i64 {ir.ref_tmp(sp)}, {(int)(8 + (u32)imm)}");
+     try store_reg(l, RSP, 8, ns);
+@@ -2239,6 +2271,15 @@
+     try ir.put(l->out, f"  {ir.ref_tmp(rp)} = getelementptr %x64.state, ptr %st,");
+     try line(l, " i32 0, i32 1");
+     try line(l, f"  store i64 {ir.ref_tmp(ra)}, ptr {ir.ref_tmp(rp)}");
++    /* The branch the design asks for. Non-floating: the old flat `ret void`
++     * into the live wasm frame. Floating: resume the popped guest return
++     * address through the dispatcher, because the wasm frame that the guest
++     * `call` pushed was discarded by the ctxswitch unwind. */
++    try line(l, f"  br i1 {ir.ref_tmp(isfl)}, label %x64flout{id}, label %x64fret{id}");
++    try line(l, f"x64flout{id}:");
++    try line(l, f"  call void @__x64_call(i64 {ir.ref_tmp(ra)}, ptr %st)");
++    try line(l, "  ret void");
++    try line(l, f"x64fret{id}:");
+     try line(l, "  ret void");
+ }
+ 
+--- a/wasm/x64_runtime.c
++++ b/wasm/x64_runtime.c
+@@ -236,6 +236,28 @@
+ extern i64 x64_state_seg_base(void *st, i64 which);
+ extern void x64_state_set_seg_base(void *st, i64 which, i64 base);
+ 
++/* Guest register numbers in %x64.state's gpr[16] (src/x64/types.c6).  The
++ * numbering is the decoder's, not the SysV encoding, so it lives here as data
++ * and every user names the register it means.  Both the signal engine and the
++ * ctxswitch trampolines below index gpr[] through these, so the whole runtime
++ * agrees on one table. */
++#define X64_GPR_RAX 0
++#define X64_GPR_RCX 1
++#define X64_GPR_RDX 2
++#define X64_GPR_RBX 3
++#define X64_GPR_RSP 4
++#define X64_GPR_RBP 5
++#define X64_GPR_RSI 6
++#define X64_GPR_RDI 7
++#define X64_GPR_R8  8
++#define X64_GPR_R9  9
++#define X64_GPR_R10 10
++#define X64_GPR_R11 11
++#define X64_GPR_R12 12
++#define X64_GPR_R13 13
++#define X64_GPR_R14 14
++#define X64_GPR_R15 15
++
+ /* Layout constants emitted by the lifter (docs/m1-design.md §2). */
+ extern u64 x64_image_base;
+ extern u64 x64_image_size;
+@@ -4680,21 +4702,13 @@
+ #define X64_SI_INFO_UID     20
+ #define X64_SI_KERNEL       0x80
+ 
+-/* Guest register numbers in %x64.state's gpr[16] (src/x64/types.c6). */
+-#define X64_GPR_RAX 0
+-#define X64_GPR_RCX 1
+-#define X64_GPR_RDX 2
+-#define X64_GPR_RBX 3
+-#define X64_GPR_RSP 4
+-#define X64_GPR_RBP 5
+-#define X64_GPR_RSI 6
+-#define X64_GPR_RDI 7
+-
+ /* The head of %x64.state.  Only gpr[], rip, rflags and member 11
+  * (RET_EXPECTED_MEMBER) are read here: the lifter owns the layout
+  * (`%x64.state = type { [16 x i64], i64, i64, i64, i64, [16 x i128],
+- * [8 x i128], i64, i64, i64, i64, i64 }`, src/x64/lift.c6) and members 5..10
+- * are the FP/XMM state this engine does not touch.  The offsets are asserted
++ * [8 x i128], i64, i64, i64, i64, i64, i32 }`, src/x64/lift.c6) and members
++ * 5..10 are the FP/XMM state this engine does not touch; member 12 (i32) is
++ * the ctxswitch floating flag and is deliberately not part of this struct
++ * (the catch loop in @__x64_run sets it in IR).  The offsets are asserted
+  * against that exact type by tools/x64lang/tests/signal-engine/layout.c. */
+ typedef struct {
+     u64 gpr[16];
+@@ -5555,6 +5569,289 @@
+ #endif
+ }
+ 
++/* ------------------------------------------------------------------------ *
++ * ucontext context switching: getcontext / setcontext / swapcontext
++ * (docs/x64lang-context-switch.md section 3).
++ *
++ * The whole section is compiled only when the lifted module has a ctxswitch
++ * landing pad, which is exactly when the lifter emitted dispatcher rows for
++ * these symbols (scripts/build-wasm.sh sets X64_CTXSWITCH from the module, and
++ * a module gets a pad only if the guest image names one of the three).  Two
++ * reasons it is not conditional-free: a build with no switching must not
++ * reference @__x64_call from here (the M2 mock modules do not define it), and
++ * a non-wasm build has no unwinder, so a context switch there is a link
++ * error rather than a silent misbehaviour.
++ *
++ * These three are the only guest functions the lift hands to the runtime
++ * instead of lifting their bytes: the lifter marks their addresses as
++ * dispatcher rows of kind 1 (a runtime trampoline) and emits a one-line body
++ * for the symbol itself, so a direct `call`, an indirect `call *%reg` and a
++ * function pointer all arrive here.  getcontext is pure data and could stay
++ * lifted; it is here so the three share one table of field offsets and one
++ * sigmask policy.
++ *
++ * The hard part is not the register copy, it is leaving: a context switch
++ * permanently abandons the wasm frames of the context being left, and a wasm
++ * frame is only freed by returning from it.  So setcontext/swapcontext do not
++ * return at all -- x64_ctx_resume() raises the ctxswitch exception and
++ * @__x64_run (emitted by the lifter) catches it, sets the `floating` flag and
++ * re-enters the restored %rip through @__x64_call.  Nothing between the throw
++ * and the catch is instrumented: wasm EH unwinds plain call/ret frames
++ * natively, which is the whole reason this is cheap.
++ * ------------------------------------------------------------------------ */
++#if defined(X64_CTXSWITCH)
++
++/* ucontext_t is a libc/kernel ABI, not a lift layout, so its offsets live
++ * here and nowhere else.  Every x86-64 Linux libc uses the kernel's
++ * `struct sigcontext` for the register block:
++ *
++ *   0x00  uc_flags            8 bytes
++ *   0x08  uc_link             8 bytes
++ *   0x10  uc_stack            stack_t: ss_sp 8, ss_flags 4 + 4 pad, ss_size 8
++ *                             (24 bytes, so the mcontext starts at 0x28)
++ *   0x28  uc_mcontext         gregs[23] (184) + fpregs (8) +
++ *                             __reserved1[8] (64) = 256 bytes
++ *   0x128 uc_sigmask          the kernel's 8-byte signal set
++ *   0x1a8                     glibc's x87 environment / musl's __fpregs_mem
++ *
++ * This was read off real machine code, not remembered: objdump of glibc's
++ * getcontext@@GLIBC_2.2.5 (0x401d0), setcontext (0x42220) and swapcontext
++ * (0x4d510) writes and reads exactly these offsets (see /tmp/ctx2/REPORT.md
++ * for the listings).  musl is the other candidate and it defines the same
++ * layout in arch/x86_64/bits/signal.h (`gregset_t gregs`, `mcontext_t
++ * uc_mcontext`, `sigset_t uc_sigmask`) -- but musl ships no implementation of
++ * these three functions at all (musl-1.2.5/src has no getcontext.c, and its
++ * src/thread/x86_64/ directory has only clone/__set_thread_area/syscall_cp/
++ * __unmapself), so there is no musl machine code to disassemble.  The offsets
++ * below are therefore the kernel ABI both libcs share, cross-checked against
++ * the one that actually ships code for them. */
++#define X64_UC_MCONTEXT 0x28
++#define X64_UC_SIGMASK  0x128
++
++/* gregs[] order: the kernel's struct sigcontext, which is also musl's REG_*
++ * enum.  [0..7] r8..r15, [8..14] rdi rsi rbp rbx rdx rax rcx, [15] rsp,
++ * [16] rip, [17] eflags, [18] csgsfs, [19..22] err trapno oldmask cr2. */
++#define X64_MC_R8    0
++#define X64_MC_R9    1
++#define X64_MC_R12   4
++#define X64_MC_R13   5
++#define X64_MC_R14   6
++#define X64_MC_R15   7
++#define X64_MC_RDI   8
++#define X64_MC_RSI   9
++#define X64_MC_RBP   10
++#define X64_MC_RBX   11
++#define X64_MC_RDX   12
++#define X64_MC_RAX   13
++#define X64_MC_RCX   14
++#define X64_MC_RSP   15
++#define X64_MC_RIP   16
++#define X64_MC_EFL   17
++/* Through rip: the words a save/restore transfers. */
++#define X64_MC_WORDS 17
++
++/* The head of %x64.state as the runtime sees it: the 16 GPRs, rip and rflags.
++ * The signal engine names the same head x64_sig_state and extends it through
++ * member 11; the ctxswitch trampolines only ever touch these three members, so
++ * they do not depend on X64_SIG_ENGINE being compiled in.  The lifter owns the
++ * layout (src/x64/lift.c6); this struct is a mirror of its first three
++ * members, exactly like x64_sig_state is. */
++typedef struct {
++    u64 gpr[16];
++    u64 rip;
++    u64 rflags;
++} x64_state_head;
++
++/* The register pairs glibc's __getcontext stores, as { gregs index, gpr
++ * index }.  One table, used by both directions, so a save and a restore can
++ * never disagree.  It is not all 16 GPRs on purpose: glibc does not save %r10,
++ * %r11 or %rax (they are call-clobbered scratch) and does not save rflags, and
++ * %rsp/%rip are handled separately below because their saved values are the
++ * call frame's, not the live registers'. */
++static const u8 X64_CTX_GPRS[12][2] = {
++    { X64_MC_R8,  X64_GPR_R8  }, { X64_MC_R9,  X64_GPR_R9  },
++    { X64_MC_R12, X64_GPR_R12 }, { X64_MC_R13, X64_GPR_R13 },
++    { X64_MC_R14, X64_GPR_R14 }, { X64_MC_R15, X64_GPR_R15 },
++    { X64_MC_RDI, X64_GPR_RDI }, { X64_MC_RSI, X64_GPR_RSI },
++    { X64_MC_RBP, X64_GPR_RBP }, { X64_MC_RBX, X64_GPR_RBX },
++    { X64_MC_RDX, X64_GPR_RDX }, { X64_MC_RCX, X64_GPR_RCX },
++};
++
++/* The getcontext half: exactly what glibc's __getcontext writes.  %rsp is
++ * saved *past* the return address the running `call` pushed and %rip *is* that
++ * return address, so a setcontext into this block re-enters the instruction
++ * after the save call -- which is what makes a getcontext/setcontext pair
++ * behave like a no-op and a swapcontext pair resume where it left off. */
++static void x64_ctx_save_regs(void *st, i64 ctx)
++{
++    x64_state_head *s = (x64_state_head *)st;
++    u64 mc = (u64)ctx + X64_UC_MCONTEXT;
++    unsigned char *p =
++        (unsigned char *)x64_out_ptr((i64)mc, X64_MC_WORDS * 8);
++    int i;
++
++    for (i = 0; i < 12; i++)
++        store_u64_le(p + (i64)X64_CTX_GPRS[i][0] * 8,
++                     s->gpr[X64_CTX_GPRS[i][1]]);
++    store_u64_le(p + (i64)X64_MC_RSP * 8, s->gpr[X64_GPR_RSP] + 8);
++    store_u64_le(p + (i64)X64_MC_RIP * 8,
++                 load_u64_le((const unsigned char *)x64_addr(
++                     (i64)s->gpr[X64_GPR_RSP], 8)));
++}
++
++/* The setcontext half: what glibc's __setcontext loads before it transfers.
++ * rflags is deliberately not restored: user mode cannot write RFLAGS without
++ * sigreturn, so neither glibc's setcontext nor this restores it (the kernel's
++ * own sigreturn path, x64_sig_restore_frame, does). */
++static void x64_ctx_load_regs(void *st, i64 ctx)
++{
++    x64_state_head *s = (x64_state_head *)st;
++    u64 mc = (u64)ctx + X64_UC_MCONTEXT;
++    const unsigned char *p =
++        (const unsigned char *)x64_addr((i64)mc, X64_MC_WORDS * 8);
++    int i;
++
++    for (i = 0; i < 12; i++)
++        s->gpr[X64_CTX_GPRS[i][1]] =
++            load_u64_le(p + (i64)X64_CTX_GPRS[i][0] * 8);
++    s->gpr[X64_GPR_RSP] = load_u64_le(p + (i64)X64_MC_RSP * 8);
++    s->rip = load_u64_le(p + (i64)X64_MC_RIP * 8);
++    /* glibc ends __setcontext with `xor %eax,%eax` and gregs[REG_RAX] is not
++     * part of the restore, so the resumed context always sees %rax == 0. */
++    s->gpr[X64_GPR_RAX] = 0;
++}
++
++/* The signal mask.  In this runtime the mask belongs to the host kernel
++ * (docs/x64lang-signal-engine-design.md section 2): dispositions, the blocked
++ * set and the pending bits are the wasm kernel's per-process signal row, and
++ * the guest reaches them through rt_sigprocmask.  So a context save/restore
++ * does not keep a second copy that could drift -- it asks through the same
++ * syscall the guest would, and the kernel's 8-byte set stays the single
++ * source of truth.  That is also exactly what glibc's implementations do:
++ * getcontext queries (SIG_BLOCK with a NULL set), setcontext installs
++ * (SIG_SETMASK), and swapcontext does one call that stores the old mask in
++ * oucp and installs ucp's, which is why the mask moves atomically with the
++ * context.  A build without the signal engine has no rt_sigprocmask to ask
++ * (the case is -ENOSYS), so the field is left exactly as it was. */
++static void x64_ctx_mask_query(void *st, i64 ctx)
++{
++#if defined(X64_SIG_ENGINE)
++    (void)__x64_syscall(st, X64_NR_RT_SIGPROCMASK, 0 /* SIG_BLOCK */,
++                        0 /* set: query only */, ctx + X64_UC_SIGMASK,
++                        X64_SIGSET_SIZE, 0, 0);
++#else
++    (void)st;
++    (void)ctx;
++#endif
++}
++
++/* save_into may be -1 (no oldset); install_from may be -1 (no new set). */
++static void x64_ctx_mask_swap(void *st, i64 save_into, i64 install_from)
++{
++#if defined(X64_SIG_ENGINE)
++    (void)__x64_syscall(st, X64_NR_RT_SIGPROCMASK, 2 /* SIG_SETMASK */,
++                        install_from < 0 ? 0 : install_from + X64_UC_SIGMASK,
++                        save_into < 0 ? 0 : save_into + X64_UC_SIGMASK,
++                        X64_SIGSET_SIZE, 0, 0);
++#else
++    (void)st;
++    (void)save_into;
++    (void)install_from;
++#endif
++}
++
++/* X64_CTXSWITCH is set by scripts/build-wasm.sh exactly when the lifted module
++ * contains a ctxswitch landing pad, i.e. when some symbol in the guest image is
++ * getcontext/setcontext/swapcontext.  Without it this file must not reference
++ * @__x64_ctx_throw at all: the link allows undefined symbols, so a reference
++ * from a program that never switches would silently become a wasm import and
++ * every existing host would start failing to instantiate.
++ *
++ * -DX64_CTX_NEG=1 forces the old behaviour even when the pad is there: it is
++ * the control for "what today's lifter does", a plain dispatch into the
++ * restored context that keeps every wasm frame alive. */
++#if defined(X64_CTXSWITCH) && !defined(X64_CTX_NEG)
++#define X64_CTX_THROW 1
++#endif
++/* Read and cleared by the ctxswitch catchpad in @__x64_run: non-zero means the
++ * exception it just caught is the one x64_ctx_resume raised, so it resumes the
++ * context; zero means a foreign exception (the host's own exit, most often) and
++ * the pad rethrows it instead of swallowing the program.  Set for exactly the
++ * duration of the throw, so the two can never be confused. */
++unsigned long long x64_ctx_thrown;
++#if defined(X64_CTX_THROW)
++extern void __x64_ctx_throw(void) __attribute__((noreturn));
++#else
++extern void __x64_call(i64 target, void *st);
++#endif
++
++/* How many context installs the trampolines performed.  Exported so a host can
++ * prove the runtime rows ran instead of the lifted bodies of the same symbols
++ * (scripts/build-wasm.sh --export-if-defined=x64_ctx_switches).  Only a module
++ * that switches contexts has it, so every other artifact keeps exactly the
++ * export list it had before. */
++unsigned long long x64_ctx_switches;
++
++/* Hand the restored context to the catch loop.  %st.rip is the address to
++ * resume at; the loop in @__x64_run reads it back, raises the floating flag
++ * (member 12) and enters by @__x64_call. */
++static void x64_ctx_resume(void *st)
++{
++    x64_ctx_switches++;
++#if defined(X64_CTX_THROW)
++    (void)st;
++    x64_ctx_thrown = 1;
++    __x64_ctx_throw();
++#else
++    /* Control build (-DX64_CTX_NEG=1, or a lifter that emits no pad): the
++     * behaviour before this change -- dispatch into the restored context and
++     * return through the wasm frames that were never popped.  Every switch
++     * keeps a chain alive, so the stack dies after a few thousand of them;
++     * that is the symptom, not a variant. */
++    __x64_call(((x64_state_head *)st)->rip, st);
++#endif
++}
++
++/* getcontext(ucontext_t *ucp): returns 0 (in %rax, where the lifted call site
++ * reads the result) and does not switch anything. */
++X64_ENTRY_API void __x64_rt_getcontext(void *st)
++{
++    x64_state_head *s = (x64_state_head *)st;
++    i64 ctx = (i64)s->gpr[X64_GPR_RDI];
++
++    x64_ctx_save_regs(st, ctx);
++    x64_ctx_mask_query(st, ctx);
++    s->gpr[X64_GPR_RAX] = 0;
++}
++
++/* setcontext(const ucontext_t *ucp): installs ucp and never returns. */
++X64_ENTRY_API void __x64_rt_setcontext(void *st)
++{
++    x64_state_head *s = (x64_state_head *)st;
++    i64 ctx = (i64)s->gpr[X64_GPR_RDI];
++
++    x64_ctx_mask_swap(st, -1, ctx);
++    x64_ctx_load_regs(st, ctx);
++    x64_ctx_resume(st);
++}
++
++/* swapcontext(ucontext_t *oucp, const ucontext_t *ucp): saves oucp, installs
++ * ucp, never returns.  glibc's order is kept: the register save first, then
++ * one rt_sigprocmask that stores the running mask in oucp and installs ucp's,
++ * then the register load. */
++X64_ENTRY_API void __x64_rt_swapcontext(void *st)
++{
++    x64_state_head *s = (x64_state_head *)st;
++    i64 oucp = (i64)s->gpr[X64_GPR_RDI];
++    i64 ucp = (i64)s->gpr[X64_GPR_RSI];
++
++    x64_ctx_save_regs(st, oucp);
++    x64_ctx_mask_swap(st, oucp, ucp);
++    x64_ctx_load_regs(st, ucp);
++    x64_ctx_resume(st);
++}
++#endif /* X64_CTXSWITCH */
++
+ #if defined(__wasm32__)
+ #pragma clang attribute pop
+ #endif
