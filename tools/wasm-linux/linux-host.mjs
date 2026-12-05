@@ -501,9 +501,18 @@ function procIno(guestPath) {
 	return (h >>> 0) & 0x7fffffff || 1;
 }
 
-function procfsMemoryBytes(p) {
+/*
+ * Resident bytes billed for one guest process: its actual wasm linear memory.
+ * A reaped child has already had its runtime released (retireProcessRuntime in
+ * sysWaitStatus), so `ex` is gone and it bills nothing -- the same as a zombie
+ * that has been waited for.  The null checks are deliberate: if the runtime
+ * were ever left behind, this still returns its real size, so a gate that sums
+ * it over host.processes catches the leak.  Exported for those gates.
+ */
+export function procfsMemoryBytes(p) {
 	try {
-		const mem = p.ex?.[p.memoryExport.name];
+		if (!p || !p.ex || !p.memoryExport) return 0;
+		const mem = p.ex[p.memoryExport.name];
 		return mem ? mem.buffer.byteLength : 0;
 	} catch {
 		return 0;
@@ -861,6 +870,31 @@ function createProcfs(host) {
 	return { lookup, info, GUEST_MEM_TOTAL };
 }
 
+/*
+ * vfs.resolve() computes AT_FDCWD host paths from the cwd components but
+ * forgets to prefix them (only dirfd-relative paths keep their base).  Git's
+ * enter_repo() chdir()s into /src/.git and then stats "./HEAD"; spawned
+ * upload-pack processes need cwd-relative names to work for the pipe-driven
+ * clone to reach the real repository.
+ *
+ * This lives at module scope on purpose: a per-process Vfs is kept for the
+ * lifetime of its zombie record (cwd/fd semantics), so a wrapper created
+ * inside makeProcess() would keep that process's whole closure context --
+ * including its WebAssembly.Instance and linear memory -- reachable from
+ * host.processes.  Nothing here references per-process state.
+ */
+function installCwdRelativeResolve(vfs) {
+	const baseResolve = vfs.resolve.bind(vfs);
+	vfs.resolve = (dirfd, raw, options) => {
+		if (typeof raw === 'string' && !raw.startsWith('/') &&
+			(dirfd === AT_FDCWD || dirfd === undefined || dirfd === null)) {
+			const cwd = vfs.getcwd();
+			raw = cwd === '/' ? '/' + raw : cwd + '/' + raw;
+		}
+		return baseResolve(dirfd, raw, options);
+	};
+}
+
 
 /**
  * Run a wasm32-linux module under the `linux.syscall` host.
@@ -888,6 +922,12 @@ function createProcfs(host) {
  *   Only an instrumented module (H1: one `env.__budget` check per loop back
  *   edge) can honour it while the guest spins; an uninstrumented one keeps
  *   running because wasm cannot be preempted.
+ * @param {object} [options.hostSink] diagnostics object for Node gates.
+ *   runWasm stores the live `host` (the guest process table) on it and adds
+ *   `probeWait4(waiter, pid)` (the real wait-status scan, for reaped pids
+ *   only); if the caller defines `sink.onReap(child, waiter)` it is called
+ *   once after every wait4 reap.  `tools/wasm-linux/check-mem-steady.mjs`
+ *   uses this to measure per-process memory without a second runtime copy.
  * @returns {number} process exit code requested by the guest
  */
 export function runWasm(wasmPath, options = {}) {
@@ -917,6 +957,12 @@ export function runWasm(wasmPath, options = {}) {
 		: null;
 	const budgetSink = options.budgetSink && typeof options.budgetSink === 'object'
 		? options.budgetSink
+		: null;
+	/* Diagnostics-only sink (see options.hostSink).  It never changes guest
+	 * behaviour: the host object is stored for inspection and onReap/probe
+	 * are optional callbacks a gate may provide. */
+	const hostSink = options.hostSink && typeof options.hostSink === 'object'
+		? options.hostSink
 		: null;
 	const moduleCache = new Map(); // hostPath -> { size, mtimeMs, bytes, module, kind }
 
@@ -1062,6 +1108,13 @@ export function runWasm(wasmPath, options = {}) {
 
 	const procfs = createProcfs(host);
 	vfs.procfs = procfs;
+	if (hostSink) {
+		hostSink.host = host;
+		/* The real wait4 scan, not a copy of it: gates ask what wait4(pid)
+		 * returns *now*.  Call it only for an already-reaped pid -- a live
+		 * child would run the pump/unwind path. */
+		hostSink.probeWait4 = (waiter, pid) => sysWaitStatus(waiter, pid, 0, 0);
+	}
 
 	/* ---- optional network bridge ----------------------------------------- */
 	/*
@@ -1436,6 +1489,29 @@ export function runWasm(wasmPath, options = {}) {
 		return proc;
 	}
 
+	/*
+	 * A reaped child can never run guest code again.  Its pid, exit status,
+	 * comm/argv and the record itself stay in host.processes (POSIX zombie
+	 * semantics: wait4(-1), /proc bookkeeping and the parent's children list
+	 * still see it), but the wasm runtime behind it -- the instance, its
+	 * exports, `_start`, the /proc/<pid>/maps closure and any fork/wait/pipe
+	 * snapshot of its linear memory -- is unreachable.  Dropping those
+	 * references is what actually frees the per-process linear memory
+	 * (~ASYNCIFY_SCRATCH + heap headroom + image); nothing else ever reads
+	 * them once the child is reaped.
+	 */
+	function retireProcessRuntime(child) {
+		child.instance = null;
+		child.ex = null;
+		child.start = null;
+		child.guestMaps = null;
+		child.memoryExport = null;
+		child.snapshot = null;
+		child.waitSnapshot = null;
+		child.pipeBlockSnapshot = null;
+		child.inetBlockSnapshot = null;
+	}
+
 	/** Reap a finished child and write the Linux wait status into guest memory. */
 	function sysWaitStatus(proc, pid, statusPtr, options) {
 		pid = asI32(pid);
@@ -1472,6 +1548,13 @@ export function runWasm(wasmPath, options = {}) {
 			}
 		}
 		child.reaped = true;
+		/* Reap is the only point where the runtime is released: the child
+		 * exited earlier (runProcess marked it 'done'), and a zombie that has
+		 * not been waited yet must stay resolvable for wait4. */
+		retireProcessRuntime(child);
+		if (hostSink && typeof hostSink.onReap === 'function') {
+			try { hostSink.onReap(child, proc); } catch { /* diagnostics */ }
+		}
 		if (statusPtr) {
 			const mem = proc.ex[proc.memoryExport.name].buffer;
 			if (asU32(statusPtr) + 4 > mem.byteLength) return -E.EFAULT;
@@ -1717,22 +1800,9 @@ export function runWasm(wasmPath, options = {}) {
 		const imports = WebAssembly.Module.imports(module);
 		const exports = WebAssembly.Module.exports(module);
 		const vfs = spec.vfs;
-		// vfs.resolve() computes AT_FDCWD host paths from the cwd components
-		// but forgets to prefix them (only dirfd-relative paths keep their
-		// base).  Git's enter_repo() chdir()s into /src/.git and then stats
-		// "./HEAD"; spawned upload-pack processes need cwd-relative names to
-		// work for the pipe-driven clone to reach the real repository.
-		{
-			const baseResolve = vfs.resolve.bind(vfs);
-			vfs.resolve = (dirfd, raw, options) => {
-				if (typeof raw === 'string' && !raw.startsWith('/') &&
-					(dirfd === AT_FDCWD || dirfd === undefined || dirfd === null)) {
-					const cwd = vfs.getcwd();
-					raw = cwd === '/' ? '/' + raw : cwd + '/' + raw;
-				}
-				return baseResolve(dirfd, raw, options);
-			};
-		}
+		// cwd-relative AT_FDCWD lookups keep working without capturing this
+		// process's closure context (see installCwdRelativeResolve).
+		installCwdRelativeResolve(vfs);
 		const argv = spec.argv;
 		const guestEnv = spec.env;
 		const memoryExport = exports.find((e) => e.kind === 'memory');

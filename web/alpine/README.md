@@ -89,6 +89,35 @@ POSIX sh 兼容层，把 `-s/-S/-L/-k/-o/-O/--version/--help/URL` 映射到真�
 ICMP、否则明确报不可用，不伪造 RTT。`busybox --list`（或
 `ls /bin; ls /usr/bin`）是 guest 自己的清单；页面不会把缺失命令伪装成可用。
 
+## 进程生命周期与内存
+
+`linux-host.mjs` 里每个 guest 进程都有自己的 `WebAssembly.Instance` 和线性内存：
+可 fork 的 BusyBox 一启动就预留 `ASYNCIFY_SCRATCH`（32 MiB）+ 堆 headroom
+（64 MiB）+ 2 MiB 镜像 = **102,760,448 B**。这块运行时只在进程**被 `wait4`
+回收**时释放，不是在它退出时：
+
+- 子进程退出后仍是 zombie 记录：`host.processes` 不删记录，`pid`/`exitCode`/
+  `termSignal`/`comm`/`argv` 和父进程 `children` 里的那一项都保留，所以
+  `wait4(-1)`、`wait4(pid)`、`ps`/`top` 与 `/proc/<pid>` 的判定与之前完全一致
+  （已回收的 pid 再 `wait4` 返回 `ECHILD`，`/proc/<pid>` 从列表里消失，
+  `kill(pid, 0)` 仍是本 host 既有的 ESRCH：它只支持给自身投递信号）。
+- 但记录里的 `instance`/`ex`/`start`/`guestMaps`/`memoryExport` 以及
+  fork/wait/pipe 的内存快照会在回收点被丢弃（`retireProcessRuntime()`），这才是
+  释放那 ~98 MiB 的时机。vfs 的 cwd 相对路径包装函数刻意放在模块作用域：若它由
+  每个进程自己创建，僵尸记录会通过 `vfs.resolve` 的闭包把整个进程上下文（含
+  `WebAssembly.Instance` 和线性内存）一直挂住。
+- 未回收的 zombie 仍然可解析：`runWasm()` 返回时 pid 1 就是这种"已退出、未被
+  wait"的记录，它保留完整运行时，所以 `wait4` 还能取到状态。
+- 结果：执行过的命令不再永久占住 102,760,448 B，浏览器 tab / Worker 的宿主内存
+  不再随命令数线性增长（修复前 20 条命令后进程表 Σ 达 21×102,760,448 B，
+  修复后每次都回到 pid 1 的 1×）。guest 内 `free`/`top` 的读数本来就只统计活
+  进程（zombie 的 `VmRSS` 按 0 报），所以它们的行为不变；真正的诊断量是
+  `Σ procfsMemoryBytes(host.processes)`。`node tools/wasm-linux/check-mem-steady.mjs`
+  是这条约定的回归门：20 条 `sh -c true`，每次回收后 Σ
+  `procfsMemoryBytes(host.processes)` 必须等于 pid1（+64 KiB 余量），
+  `process.memoryUsage().external` 从第一条命令回收后的稳态基线算起（末值和峰值）
+  增长 ≤ 3 × 102,760,448 B，并覆盖上面的 zombie/`wait4`/`/proc`/`kill` 契约。
+
 ## 网络（仅客户端）
 
 页面里的 guest 有**真实客户端网络**，注入点是 `linux-host.mjs` 的
@@ -181,6 +210,10 @@ node tools/wasm-alpine-pages/browser/build.mjs
 # 3) 用生成脚本把 site/ 资产同步到本目录（不要手工复制）
 node tools/wasm-alpine-pages/browser/install-web.mjs
 
+# 3b) 进程内存回归门（纯 Node，不需要浏览器）：20 条 sh -c true 之后
+#     每次 wait4 回收都必须把该进程的运行时释放回 pid1 基线
+node tools/wasm-linux/check-mem-steady.mjs
+
 # 4) 真机（headless Chromium）验收：本地命令行回显 + 真实 guest 输出 +
 #    48 applet help + Tab 补全 + 原始字节彩色 ls + ifconfig lo +
 #    cd /nonexistent 后 echo alive + cat 被 Ctrl+C 真实终止/`$?=130`/ps 无残留 +
@@ -199,6 +232,7 @@ PAGES_URL=https://c6lang.github.io/c6os/ \
 ```
 
 `check-image.mjs` 末行是 `PASS: wasm-linux Alpine image`；
+`check-mem-steady.mjs` 末行是 `PASS <n> checks`（进程回收后内存不增长）；
 `check-browser-tty.mjs` 末行是 `PASS: wasm-alpine 48-applet apk userland`；
 `check-browser-wget.mjs` 末行是
 `PASS: wasm-alpine browser wget+curl http+https+dns`（HTTP、HTTPS、curl 和
