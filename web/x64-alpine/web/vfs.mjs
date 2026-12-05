@@ -16,7 +16,14 @@
  * The VFS keeps a per-instance cwd and umask: relative paths resolve against
  * the cwd (or an open directory fd), and mkdir/open(O_CREAT) get their mode
  * masked by umask, exactly like Linux.
+ *
+ * After the manifest entries are loaded, `image-extra.mjs` installs the extra
+ * read-only nodes the page needs on top of the stock Alpine rootfs
+ * (/etc/resolv.conf, /usr/bin/curl, the curl() append to /etc/profile).  They
+ * live in this same table, so every path lookup below sees them.
  */
+
+import { installImageExtras } from './image-extra.mjs';
 
 const S_IFMT = 0o170000;
 const S_IFREG = 0o100000;
@@ -202,6 +209,10 @@ export class ImageFs {
 			}
 			this.nodes.set(node.path, node);
 		}
+		/* Synthetic read-only nodes on top of the image (see image-extra.mjs).
+		 * They are ordinary table rows, so lookup/stat/open/access/getdents64
+		 * resolve them; image.bin and manifest.json stay untouched. */
+		installImageExtras(this);
 	}
 
 	get cwd() { return this.cwdByPid ? (this.cwdByPid.get(this.procPid) ?? '/') : '/'; }

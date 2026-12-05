@@ -50,6 +50,37 @@ const E = {
 
 const AT_FDCWD = -100;
 
+/* Environment the interactive shell starts with.  PATH lets the shell search
+ * /bin, /sbin and /usr/bin.  ENV is the file BusyBox ash sources for an
+ * interactive non-login shell (`sh` started on the guest tty): a small profile
+ * fragment that defines the `curl` shell function over the wget-compatible
+ * /usr/bin/curl front end (see web/x64-alpine/web/image-extra.mjs).  It points
+ * at the fragment, not at /etc/profile, because the stock Alpine profile uses
+ * command substitution -- `$(hostname)` and `$(id -u)` -- which never returns
+ * in the shipped guest, so sourcing it would wedge the prompt; the fragment is
+ * sourced through exactly the same ash code path.  A caller may pass its own
+ * envp: its entries win and missing defaults are appended, so the page, the
+ * TUI and the Node acceptance harnesses all get the same shell environment. */
+const DEFAULT_ENVP = [
+	'PATH=/bin:/sbin:/usr/bin:/usr/sbin',
+	'ENV=/etc/profile.d/c6os-curl.sh',
+];
+
+function envName(entry) {
+	const s = String(entry);
+	const i = s.indexOf('=');
+	return i < 0 ? s : s.slice(0, i);
+}
+
+function initialEnvp(envp) {
+	const out = Array.isArray(envp) ? envp.map(String) : [];
+	const have = new Set(out.map(envName));
+	for (const entry of DEFAULT_ENVP) {
+		if (!have.has(envName(entry))) out.push(entry);
+	}
+	return out;
+}
+
 /* x86-64 `struct ifreq` is name[16] + a 24-byte union (40 bytes) and
  * `struct ifconf` is { int ifc_len; char *ifc_buf } (16 bytes; the pointer is
  * 8-byte aligned at +8).  `struct sockaddr_in` is 16 bytes: u16 family in host
@@ -389,6 +420,11 @@ export class Runtime {
 		this.moduleRuns = [];
 		this.lastModuleRun = null;
 		this._moduleActive = false;
+		/* argv/envp the guest builtin passed to C6OS_NR_MODULE_RUN; the agent
+		 * module instance reads them through env.__x64_host_arg*.  Null keeps
+		 * the old contract: the module image carries its own baked argv. */
+		this._modulePendingArgv = null;
+		this._modulePendingEnvp = null;
 		this._guestMemRef = null;
 		this._guestDispatch = null;
 		if (!options.c6osWasm || !options.guestWasm) {
@@ -413,7 +449,7 @@ export class Runtime {
 		 * The lifted runtime asks through env.__x64_host_*; one module image can
 		 * therefore run as `sh` and as any applet without a rebuild. */
 		this.processArgv = Array.isArray(options.argv) ? options.argv.map(String) : ['busybox', 'sh'];
-		this.processEnvp = Array.isArray(options.envp) ? options.envp.map(String) : [];
+		this.processEnvp = initialEnvp(options.envp);
 		/* X4d process table.  Each guest process is one WebAssembly.Instance
 		 * of the same module; fork snapshots the parent's linear memory and
 		 * exported globals, and the child is rewound from a private copy.
@@ -1476,7 +1512,44 @@ export class Runtime {
 			return BigInt(ret);
 		}
 
+		/* fcntl(2).  The c6os wasm-load kernel's legacy dispatcher (the one the
+		 * lifted guest reaches through linux.syscall) implements F_GETFL and
+		 * F_SETFL for non-blocking sockets and answers EINVAL for everything
+		 * else -- including the F_DUPFD family.  BusyBox ash's savefd() needs
+		 * F_DUPFD_CLOEXEC for *every* setinputfile(), and that is the path
+		 * taken by `ENV`, `/etc/profile`, `/etc/profile.d/*.sh` and `.`/source:
+		 * without it the shell prints "sh: 3: Invalid argument" and never runs
+		 * the profile (verified against the shipped guest).  The kernel does
+		 * implement dup(2) and registers the duplicate in its fd/object table,
+		 * so the dup number is a real guest descriptor that read(2)/fstat(2)/
+		 * close(2) accept; emulating the F_DUPFD family over it changes no
+		 * kernel and no guest binary.
+		 *
+		 * The minimum is best effort: dup(2) hands back the highest free
+		 * descriptor, which covers ash's `savefd()` (asks for >= 10), but ash
+		 * also calls F_DUPFD with `avoid_fd + 1` where avoid_fd is the fd it
+		 * just opened -- for a here-doc that is a pipe from the top of this
+		 * same 256-entry table, so the minimum can be 255/256 and therefore
+		 * unreachable by a top-down allocator (the script's own parse file may
+		 * hold the top slot).  The caller's intent there is "a fresh descriptor
+		 * that is not the one I want to avoid", which the duplicate is; failing
+		 * with EINVAL instead aborts the redirect (the unmodified dist dies
+		 * with "dup2(22,0): Bad file descriptor" on `cat <<EOF`).  So a
+		 * duplicate below the minimum is returned rather than rejected.
+		 *
+		 * FD_CLOEXEC needs no bookkeeping: the adapter keeps the same kernel fd
+		 * row across execve, so there is nothing to close on exec. */
+		const F_DUPFD = 0;
+		const F_GETFD = 1;
+		const F_SETFD = 2;
+		const F_DUPFD_CLOEXEC = 1030;
 		function sysFcntl(fd, cmdRaw, argRaw) {
+			const cmd = Number(BigInt.asIntN(32, BigInt(cmdRaw)));
+			if (cmd === F_DUPFD || cmd === F_DUPFD_CLOEXEC) {
+				return BigInt(kernelCall(32, fd));
+			}
+			if (cmd === F_GETFD) return 0n;
+			if (cmd === F_SETFD) return 0n;
 			return BigInt(kernelCall(72, fd, cmdRaw, argRaw));
 		}
 
@@ -1750,7 +1823,11 @@ export class Runtime {
 				case 22: return sysPipe2(a[0], 0);
 				case 293: return sysPipe2(a[0], a[1]);
 				case 292:
-					if (a[0] === 0x434F5301n) return self.runModule();
+					/* Legacy shape of the module-run request: the number in
+					 * a0, the builtin's own args after it. */
+					if (a[0] === 0x434F5301n) {
+						return self.runModule(a[1], a[2], a[3], a[4]);
+					}
 					return BigInt(kernelCall(292, a[0], a[1], a[2]));
 				/* X4d: the host process table is authoritative for pid/ppid;
 				 * c6os's single-task scheduler has no per-process pid. */
@@ -1762,7 +1839,11 @@ export class Runtime {
 				case 157: return BigInt(kernelCall(157, a[0], a[1]));
 				case 60:
 				case 231: return sysExit(nr, a[0]);
-				case C6OS_NR_MODULE_RUN: return self.runModule();
+				case C6OS_NR_MODULE_RUN:
+					/* a0=argv vector, a1=argc, a2=environ vector, a3=envc;
+					 * all four are wasm linear-memory offsets/ints of the
+					 * *shell's* instance (see uyaagentcmd in ash.c). */
+					return self.runModule(a[0], a[1], a[2], a[3]);
 				default: return BigInt(kernelCall(nr, a[0], a[1], a[2], a[3], a[4], a[5]));
 			}
 		};
@@ -1996,8 +2077,48 @@ export class Runtime {
 		const argv = this._readGuestVec(proc, argvPtrN, argcN);
 		const envp = this._readGuestVec(proc, envpPtrN, envcN);
 		if (argv.length === 0) argv.push(path.split('/').pop() || 'busybox');
+		const script = this._scriptExec(path, argv, envp);
+		if (script) {
+			this.log(`[x4d] execve pid=${proc.pid} path=${JSON.stringify(path)} ` +
+				`is a script -> ${JSON.stringify(script.path)} ` +
+				`argv=${JSON.stringify(script.argv)}`);
+			throw new GuestExec(script);
+		}
 		this.log(`[x4d] execve pid=${proc.pid} path=${JSON.stringify(path)} argv=${JSON.stringify(argv)}`);
 		throw new GuestExec({ path, argv, envp });
+	}
+
+	/* The x4d exec bridge starts one instance of the same wasm module per
+	 * process, so an exec'd path only names the applet to run: there is no
+	 * ELF loader and no binfmt_script, and exec'ing a shebang script fails.
+	 * Resolve the target in the VFS and, when it is a regular file that starts
+	 * with `#!`, exec the interpreter with the script path as its first
+	 * argument -- what the kernel's binfmt_script would do.  This is what makes
+	 * /usr/bin/curl (a POSIX-sh script, see image-extra.mjs) runnable from the
+	 * interactive shell, from `sh -c`, from the agent and from `xargs curl`,
+	 * independently of the `curl` shell function the login profile defines.
+	 * Non-script paths (applet symlinks, the agent module) are untouched, so
+	 * the TUI/agent argv handling keeps working exactly as before. */
+	_scriptExec(path, argv, envp) {
+		const fs = this.fs;
+		if (!fs || typeof fs.lookup !== 'function' || !path) return null;
+		const r = fs.lookup(path);
+		if (r.err || !r.node || r.node.kind !== 'file') return null;
+		const data = (fs.tmpfiles && fs.tmpfiles.get(r.node.path)) || r.node.data;
+		if (!data || data.length < 3 || data[0] !== 0x23 || data[1] !== 0x21) return null;
+		let end = data.indexOf(0x0a, 2);
+		if (end < 0) end = data.length;
+		const line = new TextDecoder().decode(data.subarray(2, end)).trim();
+		if (line === '') return null;
+		const parts = line.split(/\s+/).filter(Boolean);
+		const interp = parts[0];
+		if (!interp || interp[0] !== '/') return null;   /* no relative interpreters */
+		if (interp === path) return null;                 /* never rewrite onto itself */
+		return {
+			path: interp,
+			argv: [interp, ...parts.slice(1), path, ...argv.slice(1)],
+			envp,
+		};
 	}
 
 	_hostFork() {
@@ -2205,6 +2326,178 @@ export class Runtime {
 	/* --------------------------------------------------------------------- */
 	/* c6os dynamic module lifecycle (X4c)                                   */
 	/* --------------------------------------------------------------------- */
+
+	/* The page's prebuilt agent module is linked with X64_HOST_ARGV: its
+	 * x64_init_stack() asks env.__x64_host_argc/envc/arg/env for the process
+	 * image instead of using a compile-time vector.  These are the launch
+	 * defaults the offline page needs (no fork/exec/network in the guest):
+	 * the TUI, no session log, no DSH/MCP/sandbox/worktree probes, the
+	 * agent-home on the guest tmpfs, an unreachable loopback endpoint with a
+	 * bogus key, no retries, and a fixed 256-colour title-free terminal.
+	 *
+	 * A user command line and/or a user env var for the endpoint replaces
+	 * the whole endpoint group (--base-url/--api-key/--model), so
+	 * `uya-agent --base-url …` and `UYA_AGENT_BASE_URL=… uya-agent` reach
+	 * the TUI instead of being shadowed by the baked defaults; user argv is
+	 * appended last, which is also how the CLI resolves duplicates. */
+	_agentModuleArgv(userArgv, envp) {
+		const base = [
+			'uya-agent', '--tui', '--no-save', '--no-dsh-config', '--no-mcp',
+			'--no-sandbox', '--no-worktree', '--agent-home', '/root/.uya-agent',
+			'--base-url', 'http://127.0.0.1:9/v1', '--api-key',
+			'sk-c6os-x4b-offline', '--model', 'deepseek-chat',
+			'--api-retry-max', '0', '--turn-retry-max', '0', '--color=256',
+			'--no-title',
+		];
+		const endpointArgs = ['--base-url', '--api-key', '--model'];
+		const endpointEnv = [
+			'UYA_AGENT_BASE_URL', 'UYA_AGENT_API_KEY', 'DEEPSEEK_API_KEY',
+			'OPENAI_API_KEY', 'UYA_AGENT_MODEL', 'UYA_AGENT_API', 'UYA_AGENT_PROVIDER',
+		];
+		const user = userArgv.slice(1);
+		const envNames = new Set(envp.map((entry) => {
+			const s = String(entry);
+			const i = s.indexOf('=');
+			return i < 0 ? s : s.slice(0, i);
+		}));
+		const endpointGiven = endpointEnv.some((k) => envNames.has(k)) ||
+			user.some((a) => endpointArgs.some((f) => a === f || a.startsWith(f + '=')));
+		const argv = [];
+		for (let i = 0; i < base.length; i += 1) {
+			if (endpointGiven && endpointArgs.includes(base[i])) {
+				i += 1; /* drop the flag and its value */
+				continue;
+			}
+			argv.push(base[i]);
+		}
+		return argv.concat(user);
+	}
+
+	/* One host string into the agent instance's linear memory (cap == 0 is the
+	 * runtime's size query).  Returns the byte length or a negative errno. */
+	_copyModuleString(memRef, str, dstRaw, capRaw) {
+		const mem = memRef.mem;
+		if (!(mem instanceof WebAssembly.Memory)) return E.EFAULT;
+		const dst = asU32(dstRaw);
+		const cap = Number(BigInt.asIntN(32, BigInt(capRaw)));
+		const bytes = new TextEncoder().encode(String(str));
+		if (cap === 0) return bytes.length;
+		if (cap < bytes.length + 1) return -2;
+		const buf = new Uint8Array(mem.buffer);
+		if (dst + bytes.length + 1 > buf.length) return E.EFAULT;
+		buf.set(bytes, dst);
+		buf[dst + bytes.length] = 0;
+		return bytes.length;
+	}
+
+	/* The module-run syscall's pointer arguments are guest virtual addresses.
+	 * The runtime translates the pointers of every syscall it knows (see the
+	 * per-number cases in x64_runtime.c); its MODULE_RUN case deliberately
+	 * forwards the builtin's registers raw, because only the guest's own
+	 * address model can resolve a lifted stack/heap pointer.  A soft-MMU guest
+	 * exports x64_mmu_peek/probe_range, which walk the same page tables a
+	 * guest load does (faulting in demand pages), so the host can read the
+	 * calling process's argv/env strings without knowing frame addresses. */
+	_guestMmuReader(mem) {
+		const inst = this.guest && this.guest.exports &&
+			this.guest.exports.memory === mem ? this.guest : null;
+		const ex = inst ? inst.exports : null;
+		if (ex && typeof ex.x64_mmu_peek === 'function' &&
+			typeof ex.x64_mmu_probe_range === 'function') {
+			return ex;
+		}
+		return null;
+	}
+
+	/* Copy a guest argv/envp vector out of an instance with full range
+	 * validation.  x86-64 vectors are arrays of 8-byte pointers; each string
+	 * is read byte by byte through the MMU (or linearly for a non-MMU guest,
+	 * where the runtime leaves the arguments as linear offsets). */
+	_readGuestVector(mem, ptrRaw, countRaw, what, maxCount, maxBytes) {
+		if (!(mem instanceof WebAssembly.Memory)) throw new Error(what + ': no guest memory');
+		const count = Number(BigInt.asIntN(32, BigInt(countRaw)));
+		if (count < 0 || count > maxCount) {
+			throw new Error(what + ' count ' + count + ' out of range 0..' + maxCount);
+		}
+		if (count === 0) return [];
+		const ex = this._guestMmuReader(mem);
+		const buf = () => new Uint8Array(mem.buffer);
+		const probe = (va, len) => {
+			if (ex) {
+				return Number(BigInt(ex.x64_mmu_probe_range(BigInt(va), BigInt(len), 0n))) === 1;
+			}
+			const b = buf();
+			return va >= 0 && va + len <= b.length;
+		};
+		const byteAt = (va) => {
+			if (ex) {
+				return Number(BigInt.asUintN(64, BigInt(ex.x64_mmu_peek(0, BigInt(va), 1n)))) & 0xff;
+			}
+			return buf()[va];
+		};
+		const read8 = (va) => {
+			if (ex) {
+				return Number(BigInt.asUintN(64, BigInt(ex.x64_mmu_peek(0, BigInt(va), 8n))));
+			}
+			return Number(new DataView(mem.buffer).getBigUint64(va, true));
+		};
+		const ptr = Number(BigInt.asUintN(64, BigInt(ptrRaw)));
+		if (ptr === 0 || !probe(ptr, count * 8)) {
+			throw new Error(what + ' vector 0x' + ptr.toString(16) + '+' + (count * 8) +
+				' is not mapped in the calling guest');
+		}
+		const out = [];
+		for (let i = 0; i < count; i += 1) {
+			const p = read8(ptr + i * 8);
+			if (p === 0 || !probe(p, 1)) {
+				throw new Error(what + '[' + i + '] pointer 0x' + p.toString(16) +
+					' is not mapped in the calling guest');
+			}
+			const bytes = [];
+			let va = p;
+			for (;;) {
+				if (bytes.length > maxBytes) {
+					throw new Error(what + ' strings exceed ' + maxBytes + ' B');
+				}
+				if (!probe(va, 1)) {
+					throw new Error(what + '[' + i + '] string at 0x' + p.toString(16) +
+						' runs off a mapped page');
+				}
+				const b = byteAt(va);
+				if (b === 0) break;
+				bytes.push(b);
+				va += 1;
+			}
+			out.push(new TextDecoder().decode(Uint8Array.from(bytes)));
+		}
+		return out;
+	}
+
+	/* Stage an argv vector in the kernel's scratch memory for the kernel's
+	 * c6os_module_start(id, argc, argvPtr) bookkeeping (it validates that the
+	 * pointer vector is inside its own 2 MiB memory).  The strings themselves
+	 * are only read back by _moduleHostStart; the agent instance gets the
+	 * JS-side copy through the env imports. */
+	_stageModuleArgv(argv) {
+		const argvPtr = S_DATA + 0x100;
+		const base = S_DATA + 0x1000;
+		const kv = this._kernelBytes();
+		const view = new DataView(this.kernelMemory.buffer);
+		const enc = new TextEncoder();
+		let off = base;
+		for (let i = 0; i < argv.length; i += 1) {
+			const bytes = enc.encode(argv[i]);
+			if (off + bytes.length + 1 > KERNEL_MEM_LIMIT) {
+				throw new Error('module argv too large for the kernel scratch');
+			}
+			kv.set(bytes, off);
+			kv[off + bytes.length] = 0;
+			view.setUint32(argvPtr + i * 4, off, true);
+			off += bytes.length + 1;
+		}
+		return { argc: argv.length, argvPtr };
+	}
+
 	_moduleHostLoad(namePtr, nameLen, bytesPtr, bytesLen) {
 		const name = new TextDecoder().decode(
 			this._kernelBytes().subarray(asU32(namePtr), asU32(namePtr) + asU32(nameLen)));
@@ -2216,13 +2509,58 @@ export class Runtime {
 		try {
 			if (!this.agentWebModule) this.agentWebModule = new WebAssembly.Module(bytes);
 			const imports = WebAssembly.Module.imports(this.agentWebModule);
-			if (imports.length !== 1 || imports[0].module !== 'linux' ||
-				imports[0].name !== 'syscall' || imports[0].kind !== 'function') {
-				throw new Error('agent module imports ' +
-					imports.map((i) => i.module + '.' + i.name).join(',') +
-					'; expected only linux.syscall');
+			/* Accepted shapes: the canonical linux.syscall bridge, plus the
+			 * four X64_HOST_ARGV process-string imports.  A one-import module
+			 * with a baked argv (the previous artifact) still loads. */
+			const hostArgv = new Set([
+				'__x64_host_argc', '__x64_host_envc', '__x64_host_arg', '__x64_host_env',
+			]);
+			const shape = [];
+			const hostArgvUsed = new Set();
+			let linuxSyscall = 0;
+			for (const imp of imports) {
+				shape.push(imp.module + '.' + imp.name);
+				if (imp.kind !== 'function') {
+					throw new Error('agent module imports ' + imp.module + '.' + imp.name +
+						' (' + imp.kind + '); only functions are supported');
+				}
+				if (imp.module === 'linux' && imp.name === 'syscall') {
+					linuxSyscall += 1;
+					continue;
+				}
+				if (imp.module === 'env' && hostArgv.has(imp.name)) {
+					hostArgvUsed.add(imp.name);
+					continue;
+				}
+				throw new Error('agent module imports ' + shape.join(',') +
+					'; expected linux.syscall plus optional env.__x64_host_argc/envc/arg/env');
 			}
+			if (linuxSyscall !== 1) {
+				throw new Error('agent module imports linux.syscall ' + linuxSyscall +
+					' times; expected exactly once');
+			}
+			const id = this.nextModuleId++;
+			/* Record first: the env closures below read argv/envp lazily, and
+			 * _moduleHostStart fills them from the shell's process record just
+			 * before the module's _start runs. */
+			const rec = {
+				id, name, instance: null, memory: null, done: false,
+				rc: null, exitNr: null, returned: false, trap: null,
+				guestCalls: 0, started: false,
+				argv: (this._modulePendingArgv || []).slice(),
+				envp: (this._modulePendingEnvp || []).slice(),
+			};
+			this.moduleRecords.set(id, rec);
 			const memRef = { mem: null };
+			const moduleEnv = {};
+			if (hostArgvUsed.size) {
+				moduleEnv.__x64_host_argc = () => rec.argv.length;
+				moduleEnv.__x64_host_envc = () => rec.envp.length;
+				moduleEnv.__x64_host_arg = (i, dst, cap) =>
+					this._copyModuleString(memRef, rec.argv[Number(i)] ?? '', dst, cap);
+				moduleEnv.__x64_host_env = (i, dst, cap) =>
+					this._copyModuleString(memRef, rec.envp[Number(i)] ?? '', dst, cap);
+			}
 			const instance = new WebAssembly.Instance(this.agentWebModule, {
 				linux: {
 					syscall: (...args) => {
@@ -2235,18 +2573,16 @@ export class Runtime {
 						}
 					},
 				},
+				env: moduleEnv,
 			});
 			memRef.mem = instance.exports.memory;
 			if (!(memRef.mem instanceof WebAssembly.Memory)) throw new Error('agent exports no memory');
-			const id = this.nextModuleId++;
-			this.moduleRecords.set(id, {
-				id, name, instance, memory: memRef.mem, done: false,
-				rc: null, exitNr: null, returned: false, trap: null,
-				guestCalls: 0, started: false,
-			});
+			rec.instance = instance;
+			rec.memory = memRef.mem;
 			this.log(`[c6os] module_load id=${id} name=${name} bytes=${bytes.length} ` +
 				`encoding=${this.agentWasmEncoding} transfer=${this.agentWasmTransferBytes} ` +
-				`memory=${memRef.mem.buffer.byteLength} imports=linux.syscall`);
+				`memory=${memRef.mem.buffer.byteLength} imports=${shape.join(',') || 'none'} ` +
+				`hostArgv=${hostArgvUsed.size ? [...hostArgvUsed].sort().join('+') : 'baked'}`);
 			return id;
 		} catch (err) {
 			this.log(`[c6os] module_load failed: ${err && err.message}`);
@@ -2257,22 +2593,29 @@ export class Runtime {
 	_moduleHostStart(id, argc, argvPtr) {
 		const rec = this.moduleRecords.get(id);
 		if (!rec) return E.EBADF;
-		const argv = [];
-		const view = new DataView(this.kernelMemory.buffer);
-		const kb = this._kernelBytes();
-		try {
-			for (let i = 0; i < argc; i += 1) {
-				const p = view.getUint32(argvPtr + i * 4, true);
-				let end = p;
-				while (end < kb.length && kb[end] !== 0) end += 1;
-				argv.push(new TextDecoder().decode(kb.subarray(p, end)));
+		/* The host-side copy taken from the shell's argv in runModule() is
+		 * authoritative; the kernel vector is the fallback for a module
+		 * started by the kernel itself (no pending record). */
+		let argv = Array.isArray(this._modulePendingArgv) ? this._modulePendingArgv.slice() : [];
+		if (!argv.length) {
+			const view = new DataView(this.kernelMemory.buffer);
+			const kb = this._kernelBytes();
+			try {
+				for (let i = 0; i < argc; i += 1) {
+					const p = view.getUint32(argvPtr + i * 4, true);
+					let end = p;
+					while (end < kb.length && kb[end] !== 0) end += 1;
+					argv.push(new TextDecoder().decode(kb.subarray(p, end)));
+				}
+			} catch (err) {
+				this.log(`[c6os] module_start argv failed: ${err && err.message}`);
+				return E.EFAULT;
 			}
-		} catch (err) {
-			this.log(`[c6os] module_start argv failed: ${err && err.message}`);
-			return E.EFAULT;
 		}
 		rec.argv = argv;
-		this.log(`[c6os] module_start id=${id} argv=${JSON.stringify(argv)} (argv baked into guest)`);
+		rec.envp = Array.isArray(this._modulePendingEnvp) ? this._modulePendingEnvp.slice() : [];
+		this.log(`[c6os] module_start id=${id} argc=${argv.length} envc=${rec.envp.length} ` +
+			`argv=${JSON.stringify(argv)} (host argv/env)`);
 		return 0;
 	}
 
@@ -2324,11 +2667,27 @@ export class Runtime {
 	}
 
 	/* Called by the guest's `uya-agent` builtin through C6OS_NR_MODULE_RUN.
-	 * Drives the kernel's own module load -> start -> scheduler -> exit path. */
-	runModule() {
+	 * a0/a1 are the builtin's argv vector and argc, a2/a3 the exported shell
+	 * environ vector and its count -- four values of the *calling* (shell)
+	 * instance.  The strings are copied out with range validation before the
+	 * module instance exists, then served to the agent through the runtime's
+	 * env.__x64_host_arg* imports.  Drives the kernel's own module load ->
+	 * start -> scheduler -> exit path. */
+	runModule(argvPtrRaw, argcRaw, envPtrRaw, envcRaw) {
 		this.log('[c6os] runModule requested');
-		if (!this.agentWasmBytes) return BigInt(-E.ENOSYS);
-		if (this._moduleActive) return BigInt(-E.EBUSY);
+		if (!this.agentWasmBytes) return BigInt(E.ENOSYS);
+		if (this._moduleActive) return BigInt(E.EBUSY);
+		const shellMem = this._guestMemRef ? this._guestMemRef.mem : null;
+		let argv;
+		let envp;
+		try {
+			argv = this._readGuestVector(shellMem, argvPtrRaw, argcRaw, 'argv', 64, 0x10000);
+			envp = this._readGuestVector(shellMem, envPtrRaw, envcRaw, 'envp', 512, 0x40000);
+		} catch (err) {
+			this.log(`[c6os] runModule rejected the guest argv/env: ${err && err.message}`);
+			return BigInt(E.EFAULT);
+		}
+		argv = this._agentModuleArgv(argv.length ? argv : ['uya-agent'], envp);
 		this._moduleActive = true;
 		const kernelMem = this._kernelBytes();
 		const TCGETS = 0x5401n;
@@ -2345,32 +2704,36 @@ export class Runtime {
 		const nameBytes = enc.encode('uya-agent\0');
 		kernelMem.set(nameBytes, S_DATA);
 		const namePtr = S_DATA;
-		const argvPtr = S_DATA + 0x100;
-		new DataView(this.kernelMemory.buffer).setUint32(argvPtr, namePtr, true);
 		let id = -1;
 		try {
+			/* The kernel validates the argv vector against its own 2 MiB
+			 * memory, so the staged copy has to live there; the strings are
+			 * only read back by _moduleHostStart. */
+			const staged = this._stageModuleArgv(argv);
+			this._modulePendingArgv = argv;
+			this._modulePendingEnvp = envp;
 			id = Number(this.kernel.exports.c6os_module_load(namePtr, nameBytes.length - 1,
 				S_DATA + 0x200, 4));
 			if (!(id > 0)) {
 				this.log(`[c6os] c6os_module_load -> ${id}`);
 				return BigInt(id);
 			}
-			const startRc = Number(this.kernel.exports.c6os_module_start(id, 1, argvPtr));
+			const startRc = Number(this.kernel.exports.c6os_module_start(id, staged.argc, staged.argvPtr));
 			if (startRc < 0) {
 				this.kernel.exports.c6os_module_exit(id, startRc);
 				return BigInt(startRc);
 			}
 			this.kernel.exports.c6os_run();
 			const rec = this.moduleRecords.get(id);
-			const rc = rec && rec.done ? rec.rc : -E.EIO;
+			const rc = rec && rec.done ? rec.rc : E.EIO;
 			this.kernel.exports.c6os_module_exit(id, rc);
 			return BigInt(rc & 0xff);
 		} catch (err) {
 			this.log(`[c6os] module run failed: ${err && err.message}`);
 			try {
-				if (id > 0) this.kernel.exports.c6os_module_exit(id, -E.EIO);
+				if (id > 0) this.kernel.exports.c6os_module_exit(id, E.EIO);
 			} catch { /* already gone */ }
-			return BigInt(-E.EIO);
+			return BigInt(E.EIO);
 		} finally {
 			/* Give the shell its cooked termios back even if the TUI exited
 			 * through a path that did not restore it itself. */
@@ -2384,6 +2747,8 @@ export class Runtime {
 				}
 			}
 			this._moduleActive = false;
+			this._modulePendingArgv = null;
+			this._modulePendingEnvp = null;
 		}
 	}
 

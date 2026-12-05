@@ -44,6 +44,12 @@ const FILES = [
   ['web/worker.js', 'web/worker.js'],
   ['web/adapter.mjs', 'web/adapter.mjs'],
   ['web/vfs.mjs', 'web/vfs.mjs'],
+  /* vfs.mjs imports this module (the synthetic read-only image nodes); the
+   * Worker is a module graph, so a missing copy breaks the whole page. */
+  ['web/image-extra.mjs', 'web/image-extra.mjs'],
+  /* page.js + worker.js import the shared firmware container parser for the
+   * HUD image upload; it must ship in the same module graph. */
+  ['web/image-firmware.mjs', 'web/image-firmware.mjs'],
   ['web/procfs.mjs', 'web/procfs.mjs'],
   ['web/tty-host.mjs', 'web/tty-host.mjs'],
   ['web/net-host.mjs', 'web/net-host.mjs'],

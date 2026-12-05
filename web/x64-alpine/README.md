@@ -202,3 +202,24 @@ GitHub 100 MiB per-file limit); the `.gz` is what the Worker fetches and inflate
     c6os.wasm               e79fe5fc7bdd4c9ea09a27a0d9ce48ad3e5b764cfceaf92d38aa1a1fe9884dbc
     manifest.json           c7722ca87b34680aaff29fb7db26a4e6e30d3289b445f5f1ef605e26eb46f62e
     image.bin               64327505bcfc30c828e68a3f1015f269ff50645747dd6803887eb0fcd521e7b1
+
+## Known limitations (2026-12-05)
+
+- **BusyBox `wget` HTTPS**: the BusyBox build routes HTTPS through
+  `FEATURE_WGET_OPENSSL`/`FEATURE_WGET_HTTPS`, which creates an
+  `AF_UNIX`/`SOCK_STREAM` `socketpair()` and runs a child TLS helper
+  (`openssl`/`ssl_client`). The x4d per-process adapter and the browser kernel
+  have no AF_UNIX socketpair and cannot exec an external helper, so
+  `wget https://…` is not supported. Plain `wget http://…` works; `curl` is the
+  wget-compatible wrapper and inherits the same HTTPS limit. The real
+  `uya-agent` TUI does its TLS in-process and is not affected.
+- **Server sockets**: browser pages cannot listen; `listen`/`accept` stay
+  `-ENOSYS`.
+- **resize/SIGWINCH**: the page fits xterm to the viewport and updates the SAB
+  winsize, but no SIGWINCH is delivered to a running foreground process
+  (pre-existing).
+- **Docker image pulls**: `tools/x64-docker-image.mjs` works from a local
+  daemon/`--rootfs`/`--image-tar`; this host's rootless dockerd currently maps
+  `127.0.0.1:2334` into an unreachable slirp netns (`10.0.2.2:2334` is the
+  working address), so online `docker pull` needs the daemon's `HTTPS_PROXY`
+  fixed first. The tool itself needs no change.

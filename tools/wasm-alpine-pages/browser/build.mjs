@@ -4,6 +4,12 @@
  *
  *   node tools/wasm-alpine-pages/browser/build.mjs
  *
+ *   node tools/wasm-alpine-pages/browser/build.mjs --net-worker-only
+ *     Rebuilds only the classic network Worker (build/.../net-worker.bundle.js)
+ *     and republishes web/x64-alpine/web/net-worker.bundle.js and
+ *     web/alpine/net-worker.bundle.js — the DNS/relay Worker has no wasm
+ *     dependency, so a network change never needs the image build.
+ *
  * Outputs (all under build/, nothing is committed):
  *   build/wasm-alpine-pages/browser/alpine-worker.bundle.js
  *   build/wasm-alpine-pages/browser/image/          BusyBox + apk + local repo
@@ -40,6 +46,16 @@ const SITE_DIR = path.join(BUILD_ROOT, 'site');
 const BUNDLE = path.join(BUILD_ROOT, 'alpine-worker.bundle.js');
 const NET_WORKER_ENTRY = path.join(HERE, 'net-worker.js');
 const NET_WORKER_BUNDLE = path.join(BUILD_ROOT, 'net-worker.bundle.js');
+/* The classic net worker bundle is published in both page trees.  They are
+ * generated copies of NET_WORKER_BUNDLE, never hand-edited:
+ *   node tools/wasm-alpine-pages/browser/build.mjs --net-worker-only
+ * rebuilds the bundle and refreshes both (the full build only writes the
+ * build/ output; a network-only change must not need the wasm image build). */
+const NET_WORKER_PUBLISHED = [
+	path.join(REPO_ROOT, 'web', 'x64-alpine', 'web', 'net-worker.bundle.js'),
+	path.join(REPO_ROOT, 'web', 'alpine', 'net-worker.bundle.js'),
+];
+const NET_WORKER_ONLY = process.argv.includes('--net-worker-only');
 const IMAGE_MANIFEST = path.join(BUILD_ROOT, 'image.json');
 const BUILD_INFO = path.join(BUILD_ROOT, 'build-info.json');
 const ENTRY = path.join(HERE, 'entry-worker.mjs');
@@ -474,8 +490,11 @@ async function buildNetWorker(deps) {
 		fail('net worker bundle is missing net-worker.js');
 	}
 	const text = fs.readFileSync(NET_WORKER_BUNDLE, 'utf8');
-	// The contract must survive bundling: a relay URL builder and real DoH.
-	for (const needle of ['/connect?host=', 'application/dns-json']) {
+	// The contract must survive bundling: a relay URL builder (used by both the
+	// TCP tunnel and DNS-over-TCP), the DoH accept type, and the DNS-over-TCP
+	// framing path itself.
+	for (const needle of ['/connect?host=', 'application/dns-json',
+		'dnsTcpAttempts', 'dnsReplyProblem']) {
 		if (!text.includes(needle)) fail('net worker bundle is missing ' + needle);
 	}
 	if (/^\s*(?:import|export)\s/m.test(text)) {
@@ -495,6 +514,23 @@ async function main() {
 	const deps = loadDeps();
 	log('deps: ' + DEPS_DIR + ' (esbuild ' + deps.esbuildVersion +
 		', memfs ' + deps.memfsVersion + ')');
+
+	if (NET_WORKER_ONLY) {
+		/* Rebuild only the classic network Worker and republish the two
+		 * committed copies.  No image, no TTY bundle, no site: a DNS/relay
+		 * change must be verifiable without the wasm toolchain. */
+		const netWorker = await buildNetWorker(deps);
+		log('net worker: ' + relative(NET_WORKER_BUNDLE) +
+			' (' + netWorker.bytes + ' bytes)');
+		log('net worker sha256: ' + netWorker.sha256);
+		const bytes = fs.readFileSync(NET_WORKER_BUNDLE);
+		for (const target of NET_WORKER_PUBLISHED) {
+			writeFile(target, bytes, 0o644);
+			log('published: ' + relative(target));
+		}
+		log('OK');
+		return;
+	}
 	log('entry: ' + relative(ENTRY));
 
 	const image = buildImage();
