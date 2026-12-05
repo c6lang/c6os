@@ -159,6 +159,10 @@ what was available offline without writing a binary rewriter:
 | wasm32 BusyBox | 1 607 573 | 1 409 537 | 1 418 | 379 ms | 478 ms | 2 436 ms | **3.29 s** | 24.3 MB |
 | lifted BusyBox (`web/x64-alpine/build/busybox-sh-uya.wasm`) | 11 060 056 | 11 062 422 | 1 234 | 2 899 ms | 4 981 ms | 18 821 ms | **26.7 s** | **425.8 MB** |
 
+(The lifted-BusyBox row was measured on the asyncify-era artifact, 11,060,056 B;
+the shipped flat guest is 11,345,262 B, so its numbers are ~2.6 % higher — the
+conclusion is unchanged.)
+
 So ~2 µs/byte for the text pipeline: fine for a 1.6 MB userland (`web/alpine`,
 3.3 s once per page load, or cache the instrumented bytes), **not fine** for the
 11 MB lifted x64 guest (26.7 s and 425 MB of intermediate text on the page's
@@ -531,6 +535,43 @@ instrumenter revision:
   what `execve` instantiated (same `instrSha`); assert a rev bump invalidates
   exactly once; assert `unsupported` is sticky; and report the cache's bytes on
   disk against the OPFS quota.
+
+### 9.1 "Still installed after a restart" is a persistence question, not an instrumentation one
+
+`web/alpine` today has **no persistent filesystem**: the root is memfs, `apk add`
+writes into it, and a page reload erases everything the user installed (measured:
+after a reload the prompt comes back in 326 ms and the `apk`-installed app is
+gone). OPFS is used in this repo only for the `web/x64-alpine` host-directory
+mount test. So an instrumented cache in OPFS would survive while the **app it
+belongs to does not** — an install step that only caches instrumentation is not
+an installer.
+
+For "`apk add foo`, restart, `foo` still runs" the same OPFS layer must own the
+app as well:
+
+* **Layout**: `/c6os/installed/<rawSha>/raw.wasm`, `instr.wasm`, and an entry in
+  `index.json` holding both shas, sizes, `loops`, `rev`, `ms`, `status`, the apk
+  metadata (name, version, provides) and the install time. Storing the raw bytes
+  is what makes the cache self-sufficient after the memfs is gone.
+* **Boot**: read `index.json`, verify each `rawSha` (a torn write must be
+  rejected, not executed), verify each `instrSha` against `instr.wasm`, and
+  overlay the verified entries onto the read-only image at their apk paths before
+  the shell starts — so `apk add` + reload behaves like a real install.
+* **Invalidation**: image bump or apk re-install changes `rawSha` → miss →
+  rewrite once; `instrumenter_rev` bump → rewrite every entry once. An entry
+  whose raw module disappeared from the image is kept (it was installed
+  explicitly) and marked as orphaned in the HUD.
+* **Space**: two copies per app (raw + instrumented); report the total against
+  `navigator.storage.estimate()` and degrade by dropping `instr.wasm` (LRU) while
+  keeping `raw.wasm`, which costs one rewrite on the next launch instead of an
+  uninstall.
+* **Honesty in the UI**: the HUD must say that installed apps live in the browser
+  profile and a "clear site data" removes them — otherwise the installer creates
+  a stronger promise than the platform can keep.
+* **Acceptance**: `apk add` → run → reload → the app is still there, runs, and
+  the second launch performs **zero** rewrites; clear OPFS → install again →
+  exactly one rewrite; quota pressure → the documented degradation, and the app
+  still runs.
 
 ## 10. What this does not prove
 
