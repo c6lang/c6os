@@ -618,6 +618,12 @@ export class Runtime {
 			pending: !!this._sigExport('wasm_proc_sig_pending'),
 			setIds: !!this._sigExport('wasm_proc_set_ids'),
 			setFore: !!this._sigExport('wasm_proc_set_fore'),
+			/* The staged guest wasm imports env.__x64_host_signal_take: only
+			 * then can a queued signal actually be consumed (and only then is
+			 * a blocking tty read allowed to report EINTR). */
+			runtimeImports: this.guestSignalImports === true,
+			interruptibleRead: this.guestSignalImports === true &&
+				!!this._sigExport('wasm_proc_sig_pending'),
 			/* "queue a signal at all": the minimum the tty path needs. */
 			available: send || groupSend,
 			/* "hand a queued signal to the guest": only exists with a runtime
@@ -836,6 +842,28 @@ export class Runtime {
 		return true;
 	}
 
+	/* Wire the tty's blocking waits to the kernel's pending mask, but only
+	 * when the guest runtime can consume a signal (it imports
+	 * env.__x64_host_signal_take).  An old guest keeps the blocking read: a
+	 * queued SIGINT would otherwise turn read(2) into an -EINTR spin that
+	 * nothing ever takes. */
+	_wireTtyInterrupts() {
+		if (!this.tty || typeof this.tty !== 'object') return false;
+		const usable = this.guestSignalImports === true &&
+			!!this._sigExport('wasm_proc_sig_pending') &&
+			!!this._sigExport('wasm_proc_sig_take');
+		this.tty.shouldInterrupt = usable
+			? () => this._signalWantsEintr()
+			: null;
+		return usable;
+	}
+
+	/* Pending & unblocked for the selected row: an interruptible wait aborts. */
+	_signalWantsEintr() {
+		if (!this.currentProc) return false;
+		return this._signalPending(this.currentProc) !== 0n;
+	}
+
 	/* The per-fd name record used by bind/getsockname/getpeername.  Created
 	 * lazily; sysSocket() stamps the domain/type it was opened with so bind
 	 * can reject a sockaddr of the wrong family (Linux: EINVAL) instead of
@@ -939,6 +967,10 @@ export class Runtime {
 						self.log(`[c6os] tty read failed: ${err && err.message}`);
 						return E.EIO;
 					}
+					/* A negative value is the tty's EINTR: the guest runtime
+					 * that asked for signal delivery owns the handler/restart
+					 * decision, so pass the errno through untouched. */
+					if (got < 0) return got;
 					if (!(got > 0)) return 0;
 					counters.kernelReadBytes += got;
 					return got;
@@ -2710,6 +2742,12 @@ export class Runtime {
 		guestImport.env = guestEnv;
 		this.guestEnv = guestEnv;
 		this.guestImports = guestImport;
+		/* Does this guest image link the runtime signal engine?  The four
+		 * host services are always supplied; only a rebuilt guest imports
+		 * them, and only then can a queued signal be taken. */
+		this.guestSignalImports = imports.some((imp) =>
+			imp.module === 'env' && imp.name === '__x64_host_signal_take');
+		this._wireTtyInterrupts();
 		/* The same dispatch closure is reused by the agent module; runModule()
 		 * temporarily points the closure at the agent's linear memory. */
 		this._guestMemRef = guestMemoryRef;
@@ -3048,7 +3086,14 @@ export class Runtime {
 				this.log(`[signal] unregister slot=${proc.kernelSlot} failed: ${err && err.message}`);
 			}
 		}
-		if (this.forePgrp && proc.pgrp === this.forePgrp) this.forePgrp = 0;
+		if (this.forePgrp && proc.pgrp === this.forePgrp) {
+			/* The foreground job is gone: the terminal has no owner until the
+			 * shell forks the next command, and the parent row must not keep
+			 * a dead pgrp as its foreground group. */
+			this.forePgrp = 0;
+			const parent = this.processes.get(proc.ppid);
+			if (parent && parent.forePgrp === proc.pgrp) parent.forePgrp = 0;
+		}
 		if (!this.kernel || !this.kernel.exports ||
 			typeof this.kernel.exports.wasm_proc_free !== 'function') {
 			return;
