@@ -223,7 +223,7 @@ with `DecompressionStream`.
 <!-- provenance:table:begin -->
 | artifact | bytes | sha256 |
 | --- | ---: | --- |
-| `web/x64-alpine/build/busybox-sh-uya.wasm` | 11,346,722 | `a71cb6bd958f0964e3c14b804b40b99d6a22aef3d09fc731335e8443edad5a73` |
+| `web/x64-alpine/build/busybox-sh-uya.wasm` | 11,346,777 | `e2edd99ddf121b1d343114ab8bfc84fd28ff36c954cc4167f7a3cbae6d6a9f54` |
 | `web/x64-alpine/build/uya-agent-tui.wasm.gz` | 15,769,072 | `413d1823fc3de6738f7a95992808e0e5c6a8fdb826c8765a4438997125e38762` |
 | `build/uya-agent-tui.wasm` (inflated from the shipped `.gz`; not committed) | 172,940,902 | `5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067` |
 | `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 540,161 | `f89e9a747562b760b20c3a49989e3d35bd48c3e23a094be2e40c6bc5ff14f998` |
@@ -248,14 +248,25 @@ Not built in (the same probe checks each name is absent): `awk` `base64` `bzip2`
 
 ## Known limitations (2026-12-05)
 
-- **BusyBox `wget` HTTPS**: the BusyBox build routes HTTPS through
-  `FEATURE_WGET_OPENSSL`/`FEATURE_WGET_HTTPS`, which creates an
-  `AF_UNIX`/`SOCK_STREAM` `socketpair()` and runs a child TLS helper
-  (`openssl`/`ssl_client`). The x4d per-process adapter and the browser kernel
-  have no AF_UNIX socketpair and cannot exec an external helper, so
-  `wget https://…` is not supported. Plain `wget http://…` works; `curl` is the
-  wget-compatible wrapper and inherits the same HTTPS limit. The real
-  `uya-agent` TUI does its TLS in-process and is not affected.
+- **BusyBox `wget` HTTPS works through an adapter-owned socketpair**:
+  `FEATURE_WGET_HTTPS` (internal TLS, `BB_MMU`) makes `wget` call
+  `socketpair(AF_UNIX, SOCK_STREAM, 0, sp)`, fork, and run the TLS copier
+  *inside the same binary* (`spawn_ssl_client` in `networking/wget.c`); there is
+  no external `openssl`/`ssl_client` helper to exec. Syscall 53 is now
+  forwarded by the x64lang runtime (`tools/x64lang/patches/socketpair.patch`)
+  and answered by the page adapter, which materialises the pair itself -- the
+  wasm kernel still has no `AF_UNIX` and no `socketpair` branch. The pair ends
+  are ordinary fds out of the page's shared fd pool, they survive `fork`
+  (BusyBox moves one end to fd 0 and dup2's it onto fd 1 in the child), and a
+  blocking read on one end steps the other guest process instead of returning
+  `-EAGAIN` (which BusyBox's copier treats as fatal) -- bounded by a 120 s
+  wall-clock cap, `-EINTR` on `^C`, EOF when the peer's last descriptor closes.
+  `wget http://… -> https://…` redirects now complete; `curl` is the
+  wget-compatible wrapper and inherits the same support. Proof:
+  `node web/x64-alpine/tests/check-wget-tls-node.mjs` boots the shipped guest
+  against a real relay and a real TLS 1.2 server and checks the handshake, the
+  body and the pair counters. `/dev/urandom` exists (WebCrypto-backed) because
+  the TLS handshake reads its randomness there.
 - **Server sockets**: browser pages cannot listen; `listen`/`accept` stay
   `-ENOSYS`.
 - **resize/SIGWINCH**: the page fits xterm to the viewport and updates the SAB

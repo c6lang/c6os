@@ -17960,6 +17960,7 @@ var WINSIZE_SIZE = 8;
 var TIMESPEC64_SIZE = 16;
 var TIMESPEC32_SIZE = 8;
 var TIMEVAL_SIZE = 16;
+var ITIMERVAL_SIZE = 16;
 var POLLFD_SIZE = 8;
 var IOVEC_SIZE = 8;
 var RLIMIT64_SIZE = 16;
@@ -17973,6 +17974,7 @@ var UC_SIGMASK = 40;
 var SA_SIGINFO = 4;
 var SA_RESTORER = 67108864;
 var SI_USER = 0;
+var SIGALRM = 14;
 var SA_RESTART_FLAG = 268435456;
 var SA_NODEFER = 1073741824;
 var SA_RESETHAND = 2147483648;
@@ -18175,7 +18177,8 @@ function procIno(guestPath) {
 }
 function procfsMemoryBytes(p) {
   try {
-    const mem = p.ex?.[p.memoryExport.name];
+    if (!p || !p.ex || !p.memoryExport) return 0;
+    const mem = p.ex[p.memoryExport.name];
     return mem ? mem.buffer.byteLength : 0;
   } catch {
     return 0;
@@ -18506,6 +18509,16 @@ function createProcfs(host) {
   }
   return { lookup, info, GUEST_MEM_TOTAL };
 }
+function installCwdRelativeResolve(vfs) {
+  const baseResolve = vfs.resolve.bind(vfs);
+  vfs.resolve = (dirfd, raw, options) => {
+    if (typeof raw === "string" && !raw.startsWith("/") && (dirfd === AT_FDCWD || dirfd === void 0 || dirfd === null)) {
+      const cwd = vfs.getcwd();
+      raw = cwd === "/" ? "/" + raw : cwd + "/" + raw;
+    }
+    return baseResolve(dirfd, raw, options);
+  };
+}
 function runWasm(wasmPath, options = {}) {
   const argv = options.argv ?? [import_node_path2.default.basename(wasmPath)];
   const guestEnv = options.env ?? {};
@@ -18513,6 +18526,7 @@ function runWasm(wasmPath, options = {}) {
   const hostExec = options.hostExec ?? null;
   const instrumentBytes = typeof options.instrument === "function" ? options.instrument : null;
   const budgetSink = options.budgetSink && typeof options.budgetSink === "object" ? options.budgetSink : null;
+  const hostSink = options.hostSink && typeof options.hostSink === "object" ? options.hostSink : null;
   const moduleCache = /* @__PURE__ */ new Map();
   function recordBudget(kind, detail) {
     if (!budgetSink) return;
@@ -18642,6 +18656,10 @@ function runWasm(wasmPath, options = {}) {
   };
   const procfs = createProcfs(host);
   vfs.procfs = procfs;
+  if (hostSink) {
+    hostSink.host = host;
+    hostSink.probeWait4 = (waiter, pid) => sysWaitStatus(waiter, pid, 0, 0);
+  }
   const net = options.net ?? null;
   function netErrorValue(err) {
     if (err && Number.isInteger(err.syserrno)) return err.syserrno;
@@ -18898,6 +18916,17 @@ function runWasm(wasmPath, options = {}) {
     if (proc.vfs.procfs) proc.vfs.procPid = proc.pid;
     return proc;
   }
+  function retireProcessRuntime(child) {
+    child.instance = null;
+    child.ex = null;
+    child.start = null;
+    child.guestMaps = null;
+    child.memoryExport = null;
+    child.snapshot = null;
+    child.waitSnapshot = null;
+    child.pipeBlockSnapshot = null;
+    child.inetBlockSnapshot = null;
+  }
   function sysWaitStatus(proc, pid, statusPtr, options2) {
     pid = asI32(pid);
     options2 = asI32(options2);
@@ -18929,6 +18958,13 @@ function runWasm(wasmPath, options = {}) {
       }
     }
     child.reaped = true;
+    retireProcessRuntime(child);
+    if (hostSink && typeof hostSink.onReap === "function") {
+      try {
+        hostSink.onReap(child, proc);
+      } catch {
+      }
+    }
     if (statusPtr) {
       const mem = proc.ex[proc.memoryExport.name].buffer;
       if (asU32(statusPtr) + 4 > mem.byteLength) return -errno.EFAULT;
@@ -19118,16 +19154,7 @@ function runWasm(wasmPath, options = {}) {
     const imports2 = WebAssembly.Module.imports(module2);
     const exports2 = WebAssembly.Module.exports(module2);
     const vfs2 = spec.vfs;
-    {
-      const baseResolve = vfs2.resolve.bind(vfs2);
-      vfs2.resolve = (dirfd, raw, options2) => {
-        if (typeof raw === "string" && !raw.startsWith("/") && (dirfd === AT_FDCWD || dirfd === void 0 || dirfd === null)) {
-          const cwd = vfs2.getcwd();
-          raw = cwd === "/" ? "/" + raw : cwd + "/" + raw;
-        }
-        return baseResolve(dirfd, raw, options2);
-      };
-    }
+    installCwdRelativeResolve(vfs2);
     const argv2 = spec.argv;
     const guestEnv2 = spec.env;
     const memoryExport2 = exports2.find((e) => e.kind === "memory");
@@ -19159,6 +19186,11 @@ function runWasm(wasmPath, options = {}) {
       signalTableExport: tableExport ?? null,
       signalFrame: null,
       // lazily allocated guest signal frame
+      // ITIMER_REAL only (see sysSetitimer).  A fresh image starts with
+      // no timer: fork(2) does not inherit interval timers and execve(2)
+      // disarms them (POSIX), and every one of those paths builds its
+      // process here, so no fork/exec site has to clear this.
+      itimerReal: null,
       // A guest handler that used longjmp() traps (see deliverSignal):
       // the interrupted TTY read is resumed with one synthetic newline so
       // the guest's command loop starts a fresh line and re-prompts.
@@ -19628,10 +19660,25 @@ function runWasm(wasmPath, options = {}) {
       const queued = icmpQueueReply(desc, reply, req, dstAddr);
       return queued < 0 ? queued : len;
     }
+    const ICMP_TIMED_WAIT_MS = 1e4;
+    const ICMP_TIMED_POLL_MS = 20;
     function icmpRecvInto(desc, ptr, len, srcPtr, addrlenPtr, nonblock) {
       if (desc.shutRD) return 0;
       if (desc.queue.length === 0) {
-        pump(() => desc.queue.length > 0 || desc.shutRD);
+        const until = Date.now() + Math.min(
+          timerRemainingMs(proc) + 1e3,
+          ICMP_TIMED_WAIT_MS
+        );
+        const armed = () => !!(proc.itimerReal && proc.itimerReal.deadline);
+        while (!nonblock && !icmpNonblock(desc) && armed() && desc.queue.length === 0 && !desc.shutRD && Date.now() < until) {
+          if (fireDueTimers() > 0) return -errno.EINTR;
+          pump(() => desc.queue.length > 0 || desc.shutRD);
+          if (desc.queue.length > 0 || desc.shutRD) break;
+          sleepMs(ICMP_TIMED_POLL_MS);
+        }
+        if (desc.queue.length === 0) {
+          pump(() => desc.queue.length > 0 || desc.shutRD);
+        }
         if (desc.queue.length === 0) {
           if (nonblock || icmpNonblock(desc)) return -errno.EAGAIN;
           return -errno.EAGAIN;
@@ -20418,6 +20465,130 @@ function runWasm(wasmPath, options = {}) {
       dv.setBigInt64(asU32(ptr), BigInt(Math.floor(ms / 1e3)), true);
       dv.setBigInt64(asU32(ptr) + 8, BigInt(ms % 1e3 * 1e3), true);
       return 0;
+    }
+    const MAX_TIMER_MS = 24 * 60 * 60 * 1e3;
+    function timerOf(p) {
+      const target = p || proc;
+      if (!target) return null;
+      if (!target.itimerReal) {
+        target.itimerReal = {
+          deadline: 0,
+          // Date.now() ms of the next expiry; 0 = disarmed
+          interval: 0,
+          // repeat period in ms; 0 = one-shot
+          expiries: 0
+          // how many times this timer really expired
+        };
+      }
+      return target.itimerReal;
+    }
+    function timerRemainingMs(p) {
+      const t = p ? p.itimerReal : null;
+      if (!t || !t.deadline) return 0;
+      return Math.max(0, t.deadline - Date.now());
+    }
+    function timerSet(p, valueMs, intervalMs) {
+      const target = p || proc;
+      const t = timerOf(target);
+      if (!t) return 0;
+      const previous = timerRemainingMs(target);
+      const value = Number.isFinite(valueMs) ? Math.max(0, Math.round(valueMs)) : 0;
+      const interval = Number.isFinite(intervalMs) ? Math.max(0, Math.round(intervalMs)) : 0;
+      if (!(value > 0)) {
+        t.deadline = 0;
+        t.interval = 0;
+        return previous;
+      }
+      t.deadline = Date.now() + Math.min(value, MAX_TIMER_MS);
+      t.interval = Math.min(interval, MAX_TIMER_MS);
+      return previous;
+    }
+    function timerDisarm(p) {
+      const t = p && p.itimerReal;
+      if (!t) return false;
+      t.deadline = 0;
+      t.interval = 0;
+      return true;
+    }
+    function timerWhich(raw) {
+      const which = asI32(raw);
+      if (which === 0) return 0;
+      if (which === 1 || which === 2) return -errno.ENOSYS;
+      return -errno.EINVAL;
+    }
+    function readItimervalMs(ptr) {
+      checkRange(ptr, ITIMERVAL_SIZE);
+      const dv = view();
+      const field = (off) => dv.getInt32(asU32(ptr) + off, true);
+      return {
+        intervalMs: field(0) * 1e3 + field(4) / 1e3,
+        valueMs: field(8) * 1e3 + field(12) / 1e3
+      };
+    }
+    function writeTimevalMs(ptr, off, ms) {
+      const dv = view();
+      const total = Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0;
+      dv.setInt32(asU32(ptr) + off, Math.floor(total / 1e3) | 0, true);
+      dv.setInt32(asU32(ptr) + off + 4, total % 1e3 * 1e3, true);
+    }
+    function writeItimervalMs(ptr, intervalMs, remainingMs) {
+      checkRange(ptr, ITIMERVAL_SIZE);
+      writeTimevalMs(ptr, 0, intervalMs);
+      writeTimevalMs(ptr, 8, remainingMs);
+    }
+    function sysSetitimer(which, newPtr, oldPtr) {
+      const bad = timerWhich(which);
+      if (bad < 0) return bad;
+      if (asU32(newPtr) === 0) return -errno.EFAULT;
+      const next = readItimervalMs(newPtr);
+      if (asU32(oldPtr) !== 0) checkRange(oldPtr, ITIMERVAL_SIZE);
+      const previous = proc.itimerReal;
+      const previousInterval = previous ? previous.interval : 0;
+      const previousRemaining = timerRemainingMs(proc);
+      timerSet(proc, next.valueMs, next.intervalMs);
+      if (asU32(oldPtr) !== 0) {
+        writeItimervalMs(oldPtr, previousInterval, previousRemaining);
+      }
+      return 0;
+    }
+    function sysGetitimer(which, curPtr) {
+      const bad = timerWhich(which);
+      if (bad < 0) return bad;
+      const timer = proc.itimerReal;
+      writeItimervalMs(
+        curPtr,
+        timer ? timer.interval : 0,
+        timerRemainingMs(proc)
+      );
+      return 0;
+    }
+    function fireDueTimers() {
+      if (!host || !host.processes || host.processes.size === 0) return 0;
+      const now = Date.now();
+      let mine = 0;
+      for (const p of host.processes.values()) {
+        const t = p.itimerReal;
+        if (!t || !t.deadline || now < t.deadline) continue;
+        if (p.state === "done" || p.state === "replaced" || p.exitCode !== null) {
+          t.deadline = 0;
+          t.interval = 0;
+          continue;
+        }
+        if (t.interval > 0) {
+          let next = t.deadline;
+          while (next <= now) next += t.interval;
+          t.deadline = next;
+        } else {
+          t.deadline = 0;
+        }
+        t.expiries += 1;
+        if (p === proc) {
+          if (sysSignalSend(SIGALRM, proc.pid, 0) === 0) mine += 1;
+        } else {
+          p.pendingSignals.add(SIGALRM);
+        }
+      }
+      return mine;
     }
     function sysUname(ptr) {
       checkRange(ptr, UTSNAME_SIZE);
@@ -21553,6 +21724,10 @@ function runWasm(wasmPath, options = {}) {
         case 1e3:
           return sysHostExec(a1, a2, a3, a4);
         /* ---- time ---- */
+        case 102:
+          return sysGetitimer(a1, a2);
+        case 103:
+          return sysSetitimer(a1, a2, a3);
         case 113:
           return sysClockGettime32(a1, a2);
         case 116:
@@ -21683,6 +21858,7 @@ function runWasm(wasmPath, options = {}) {
           if (sent < 0) return sent;
           return -errno.EINTR;
         }
+        if (fireDueTimers() > 0) return -errno.EINTR;
         return dispatch(asI32(nr), a1, a2, a3, a4, a5, a6);
       } catch (err) {
         if (err instanceof GuestExit || err instanceof ExecRequest || err instanceof SignalTermination || err instanceof BudgetExceeded) throw err;
