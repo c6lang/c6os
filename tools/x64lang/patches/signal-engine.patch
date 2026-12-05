@@ -71,7 +71,7 @@
  /* arch_prctl(2) codes, <asm/prctl.h> on x86-64. */
  #define X64_ARCH_SET_GS 0x1001
  #define X64_ARCH_SET_FS 0x1002
-@@ -3960,10 +4003,763 @@
+@@ -3960,10 +4003,769 @@
  
  #endif /* X64_LINUX_ABI */
  
@@ -795,10 +795,16 @@
 +            return r;
 +        if (x64_sig_deliver(st, sig) != X64_SIG_HANDLED)
 +            return r;
-+        if (g_sig_restart)
-+            continue; /* SA_RESTART: retry the interrupted call */
-+        if (x64_sig_interruptible(nr) && x64_sig_wants_eintr(nr, r))
++        /* SA_RESTART restarts a call that was interrupted *while* blocking --
++         * and only that. The same predicate that would have reported -EINTR
++         * decides it, so a read(2) that already returned data, or a write(2)
++         * that completed, is never replayed (the guest would see the bytes
++         * twice or read them twice). */
++        if (x64_sig_interruptible(nr) && x64_sig_wants_eintr(nr, r)) {
++            if (g_sig_restart)
++                continue;
 +            return X64_EINTR;
++        }
 +        return r;
 +    }
 +    return r;
@@ -836,7 +842,7 @@
      case X64_NR_READ:
          return sys_read(a1, a2, a3);
      case X64_NR_WRITE:
-@@ -4169,6 +4965,22 @@
+@@ -4169,6 +4971,22 @@
      return X64_ENOSYS;
  }
  
