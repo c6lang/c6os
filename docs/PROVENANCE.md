@@ -84,22 +84,29 @@ the human record for the same data.
     {
       "id": "guest-x64-alpine-busybox",
       "path": "web/x64-alpine/build/busybox-sh-uya.wasm",
-      "bytes": 11060056,
-      "sha256": "3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb",
-      "what": "x64lang-lifted Alpine BusyBox 1.38.0 ash + applets (x86_64 -> wasm32), soft MMU, X4d fork/execve/wait4, signal engine, sendmsg/recvmsg DNS path",
+      "bytes": 11345262,
+      "sha256": "fcd73ab92ee01543678b9142452b6d849be14d6478704d9b62055b51e2a943b1",
+      "what": "x64lang-lifted Alpine BusyBox 1.38.0 ash + applets (x86_64 -> wasm32), soft MMU, X4d fork/execve/wait4, signal engine, sendmsg/recvmsg DNS path, flat call/ret stack + preemption points; **no asyncify instrumentation** (retired 2026-12-05, see docs/x64lang-asyncify-retirement.md)",
       "record": {
-        "source_tree": "/tmp/sig-verify/base/x64lang (content-pinned snapshot, not a git checkout; the canonical ~/x64lang tree cannot build this guest)",
+        "source_tree": "/tmp/sig-verify/base/x64lang (content-pinned snapshot, not a git checkout; the canonical ~/x64lang tree cannot build this guest) + the patch series in tools/x64lang/patches applied in the documented order (softmmu-ceiling-windows, flat-call-stack, preempt-sched, msg-sendmsg-recvmsg, sigframe-rsp-parity; signal-engine is already in the snapshot)",
         "source_commit": "snapshot identified by content: wasm/x64_runtime.c dd4a2f31…, wasm/x64_mmu.c c99fa0ce…, src/x64/lift.c6 1360b5e2…, build/x64lang 710f6581…; canonical x64lang main is 0e7770b760855a3700b4a21e37e368e04a0411ee (no wasm/x64_mmu.c, 0 X64_SOFT_MMU)",
         "toolchain": "clang/wasm-ld 19.1.4 (Deepin, /usr/lib/llvm-19/bin), node v24.13.1",
-        "build_command": "sh tools/x64lang/build-guest-fast.sh --ir /tmp/guest-tty/busybox-tty-layout.ll --out web/x64-alpine/build/busybox-sh-uya.wasm --opt Oz --split auto --jobs 8 --runtime-dir /tmp/sig-verify/base/x64lang/wasm --asyncify --cache-dir /tmp/sig/cache",
-        "measured": "301.8 s, all three object-cache entries HIT (IR + x64_runtime + x64_mmu), byte-identical to the shipped file",
+        "build_command": "<patched tree>/build/x64lang /tmp/guest-tty/busybox-tty-lift.elf -o busybox-p.ll --lift-all --soft-mmu --preempt --preempt-block 256 --preempt-retstack 65536 --no-cache && sh tools/x64lang/build-guest-fast.sh --ir busybox-p.ll --out web/x64-alpine/build/busybox-sh-uya.wasm --opt O1 --split 0 --jobs 8 --runtime-dir <patched tree>/wasm --preempt",
+        "measured": "191.8 s for the IR compile stage (one clang -O1 pass over 113 MB of IR); no wasm-opt --asyncify stage (that pass alone was ~260 s). --split 0 is mandatory: llvm-split rejects `musttail call void @__x64_call(i64, ptr)` with mismatched parameter counts",
         "inputs": [
           {
-            "path": "/tmp/guest-tty/busybox-tty-layout.ll",
-            "bytes": 107570659,
-            "sha256": "2563d1f825351f1359328b0723879c866b10769834adf18ac16443283d224830",
+            "path": "/tmp/guest-tty/busybox-tty-lift.elf",
+            "bytes": 3401048,
+            "sha256": "0b4c9cb9d74885623aebc25fe0a0ded47d9eced7f2760242cd6a9d817b15628b",
             "location": "external",
-            "note": "lifted IR: BusyBox 1.38.0 x86_64-musl -> x64lang --lift-all --soft-mmu"
+            "note": "BusyBox 1.38.0 x86_64-musl ELF fed to the patched lifter (--lift-all --soft-mmu --preempt)"
+          },
+          {
+            "path": "/tmp/fold/busybox-p.ll",
+            "bytes": 113516029,
+            "sha256": "01192a464d1b85d60e5fbe7b5f9fb36758ce6f00e1ab0c7aee9f44a89a7ae8bb",
+            "location": "external",
+            "note": "113,516,029 B of LLVM IR with preemption points baked in; byte-identical whether produced in /tmp/fold or /tmp/preempt2"
           },
           {
             "path": "/tmp/sig-verify/base/x64lang/wasm/x64_runtime.c",
@@ -123,11 +130,25 @@ the human record for the same data.
             "note": "lifter source (bytes not recorded)"
           },
           {
-            "path": "/tmp/sig-verify/base/x64lang/build/x64lang",
-            "bytes": 0,
-            "sha256": "710f6581c5c5eebb757208370d2fdb14477b6e85b02533fd42b2c1e07e5d2b89",
+            "path": "/tmp/preempt2/tree/build/x64lang",
+            "bytes": 15143608,
+            "sha256": "81c5a7f4f9f47a802f5965731ed7c79131fbe4c032d6c6ed46c578886457094b",
             "location": "external",
-            "note": "lifter binary that produced the IR"
+            "note": "patched lifter binary that produced the IR (base snapshot + the five patches)"
+          },
+          {
+            "path": "tools/x64lang/patches/flat-call-stack.patch",
+            "bytes": 18900,
+            "sha256": "6c872857bc4ebbec1453f042085ead5a300f280d8fd42a6ec41360e224000dad",
+            "location": "repo",
+            "note": "musttail call/ret stack so the lifter can emit preemption points; required by preempt-sched"
+          },
+          {
+            "path": "tools/x64lang/patches/preempt-sched.patch",
+            "bytes": 81384,
+            "sha256": "6e0cfec0f9a6755563701d2619233bf0b182c8a737e752c768aafca67a7b5891",
+            "location": "repo",
+            "note": "applies after flat-call-stack; periodic scheduler, SIGALRM wall timer, per-task return stacks, and the fork fix (syscall result published after the flat-unwind check)"
           },
           {
             "path": "tools/x64lang/patches/msg-sendmsg-recvmsg.patch",
@@ -152,14 +173,19 @@ the human record for the same data.
           },
           {
             "path": "tools/x64lang/build-guest-fast.sh",
-            "bytes": 16234,
-            "sha256": "c74e918fa43cebce855640cececf24d2a96cf6bece0cec7498fbafa107d0245c",
+            "bytes": 17327,
+            "sha256": "bdc9b35d026f7405391ee4f48011acf928d20aaa4bd78f6717d405caad716076",
             "location": "repo",
-            "note": "incremental split builder; --split auto is part of the recipe (cache salt)"
+            "note": "incremental builder; --preempt maps to -DX64_PREEMPT=1 -DX64_FLAT_CALL=1 and adds -mtail-call when the IR has musttail; --split 0 is part of this recipe (llvm-split rejects the flat musttail shape)"
           }
         ]
       },
       "superseded": [
+        {
+          "bytes": 11060056,
+          "sha256": "3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb",
+          "note": "asyncify-era guest (shipped until 2026-12-05): same source and patches, lifted without --preempt and instrumented by wasm-opt --asyncify; kept for comparison, cannot fork under the flat scheduler"
+        },
         {
           "bytes": 11058873,
           "sha256": "d30b3f46d5b1ee8be7e492eab6721298ee515b6a0fb4f7ed2ba89cf627c8fe08",
@@ -252,10 +278,10 @@ the human record for the same data.
           },
           {
             "path": "tools/x64lang/build-guest-fast.sh",
-            "bytes": 16234,
-            "sha256": "c74e918fa43cebce855640cececf24d2a96cf6bece0cec7498fbafa107d0245c",
+            "bytes": 17327,
+            "sha256": "bdc9b35d026f7405391ee4f48011acf928d20aaa4bd78f6717d405caad716076",
             "location": "repo",
-            "note": "same builder as the guest"
+            "note": "same builder as the guest; the builder\u2019s later edits only add the --preempt and --split-0 handling, and the agent module is built with neither, so this artifact is unaffected by the revision bump (the .gz is not rebuilt here)"
           }
         ]
       },

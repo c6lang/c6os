@@ -34,6 +34,11 @@ const expectRip = hex(arg('--expect-rip', '0'));
 const stopAfter = Number(arg('--stop', '0'));
 const boundInstr = Number(arg('--bound-instr', '0'));
 const boundUs = Number(arg('--bound-us', '0'));
+/* --expect-trap K: the run is supposed to die with guest trap reason K (a
+ * deliberate bound -- the return-stack depth trap, reason 9), so the guest's
+ * non-zero exit is the pass condition rather than a failure. */
+const expectTrap = Number(arg('--expect-trap', '0'));
+const expectExit = Number(arg('--expect-exit', expectTrap ? '132' : '0'));
 const label = arg('--label', wasm.split('/').pop());
 const json = flag('--json');
 
@@ -139,10 +144,18 @@ const report = {
     rips: rips.map((r) => '0x' + r.toString(16)),
     expectRipHit: expectRip ? rips.includes(expectRip) : null,
 };
+const trapReason = (() => {
+    const m = /reason (\d+)/.exec(errText(host));
+    return m ? Number(m[1]) : 0;
+})();
 const fail = [];
 if (expectRip && !rips.includes(expectRip))
     fail.push(`no switch-in at 0x${expectRip.toString(16)} (saw ${rips.slice(0, 8).map((r) => '0x' + r.toString(16)).join(',')})`);
-if (code !== 0) fail.push(`guest exit ${code}`);
+if (expectTrap) {
+    if (trapReason !== expectTrap)
+        fail.push(`expected trap reason ${expectTrap}, saw ${trapReason || 'none'}`);
+    if (code !== expectExit) fail.push(`guest exit ${code} (expected ${expectExit})`);
+} else if (code !== 0) fail.push(`guest exit ${code}`);
 if (boundInstr && maxInstr > boundInstr) fail.push(`maxInstr ${maxInstr} > ${boundInstr}`);
 if (boundUs && maxUs > boundUs) fail.push(`maxUs ${maxUs.toFixed(1)} > ${boundUs}`);
 report.pass = fail.length === 0;

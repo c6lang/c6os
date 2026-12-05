@@ -52,6 +52,7 @@ in the real guest).
 | `straight` | one 2000-instruction straight-line block (`addq $1, acc(%rip)`), no branch | `0x404e81` (`spin_other`) | `0x405000` (`acc_straight`) |
 | `num` | 20 M-iteration numeric loop, no call, no syscall (overhead) | — | — |
 | `calls` | `fib(32)`, ~7 M guest calls (overhead) | — | — |
+| `deep` | `rec(n)` = `1 + rec(n-1)` (`-O1`, otherwise gcc turns it into a loop), run at depth 60 000 and 200 000 | — | — |
 
 ## Rerun the four correctness runs
 
@@ -126,7 +127,21 @@ done
 --watch-tid T        which task's slices the latency statistics use
 --expect-rip ADDR    fail unless some switch-in resumed at ADDR
 --bound-instr N / --bound-us N   fail unless every slice is under the bound
+--expect-trap K      the guest must exit 132 with trap reason K (`deep200` uses 9)
+--expect-exit N      the guest must exit with this status (default 132 with
+                     `--expect-trap`, 0 otherwise)
 --json               machine-readable report
+```
+
+## Rerun the return-stack depth bound
+
+```sh
+./build-fixtures.sh deep                    # -O1 is required, see the table above
+node harness.mjs --wasm fx/deep60-preempt.wasm  --quantum 20000 --expect-exit 0 --label deep60
+node harness.mjs --wasm fx/deep200-preempt.wasm --quantum 20000 --expect-trap 9 --label deep200
+#   deep60   exit=0
+#   deep200  exit=132, x64lang: guest trap at 0x401011 reason 9
+#            (guest return stack exhausted (--preempt-retstack))
 ```
 
 `exit=0` also requires the guest's own exit status to be 0, so every fixture

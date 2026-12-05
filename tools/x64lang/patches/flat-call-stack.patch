@@ -1,6 +1,6 @@
 diff -ruN x64lang-base/src/x64/lift/dispatch.c6 x64lang-flat/src/x64/lift/dispatch.c6
 --- x64lang-base/src/x64/lift/dispatch.c6	2026-12-04 05:16:44.593818396 +0800
-+++ x64lang-flat/src/x64/lift/dispatch.c6	2026-12-05 15:24:56.518522875 +0800
++++ x64lang-flat/src/x64/lift/dispatch.c6	2026-12-05 17:01:46.416882549 +0800
 @@ -193,7 +193,15 @@
           * guest call would have left it. */
          try x64.machine.line(l, f"  store i64 %target, ptr {ir.ref_tmp(rip)}");
@@ -32,7 +32,7 @@ diff -ruN x64lang-base/src/x64/lift/dispatch.c6 x64lang-flat/src/x64/lift/dispat
      if (open)
 diff -ruN x64lang-base/src/x64/lift/scan.c6 x64lang-flat/src/x64/lift/scan.c6
 --- x64lang-base/src/x64/lift/scan.c6	2026-12-04 05:31:24.584238205 +0800
-+++ x64lang-flat/src/x64/lift/scan.c6	2026-12-05 15:24:56.518522875 +0800
++++ x64lang-flat/src/x64/lift/scan.c6	2026-12-05 17:01:46.417882551 +0800
 @@ -321,6 +321,16 @@
          if ((x64.lower.is_term(ins->mnem) || x64.lower.is_null_direct_branch(ins))
              && i + 1 < l->ninsn)
@@ -51,8 +51,8 @@ diff -ruN x64lang-base/src/x64/lift/scan.c6 x64lang-flat/src/x64/lift/scan.c6
           * longjmp can re-enter this function: the continuation after the call
           * becomes a dispatcher-visible block entry so the restored guest %rip
 diff -ruN x64lang-base/src/x64/lift.c6 x64lang-flat/src/x64/lift.c6
---- x64lang-base/src/x64/lift.c6	2026-12-04 23:17:00.604923740 +0800
-+++ x64lang-flat/src/x64/lift.c6	2026-12-05 15:24:56.519522874 +0800
+--- x64lang-base/src/x64/lift.c6	2026-12-05 17:02:08.317929567 +0800
++++ x64lang-flat/src/x64/lift.c6	2026-12-05 17:01:51.193892894 +0800
 @@ -293,6 +293,14 @@
      u64 stack_glob_size = (u64)STACK_SIZE + LF_STACK_PAD;
      try ir.put(l->out, f"@x64_stack = global [{ir.ref_u64(stack_glob_size)} x i8]");
@@ -65,12 +65,12 @@ diff -ruN x64lang-base/src/x64/lift.c6 x64lang-flat/src/x64/lift.c6
 +        try ir.put(l->out, f"@x64_retstack = global [{ret_n} x i64]");
 +        try x64.machine.line(l, " zeroinitializer, align 16");
 +    }
-     try ir.put(l->out, f"@x64_heap = global [{(int)HEAP_SIZE} x i8]");
-     try x64.machine.line(l, " zeroinitializer, align 16");
-     try ir.put(l->out, f"@x64_mmap = global [{(int)MMAP_SIZE} x i8]");
+     /* X2m: --soft-mmu replaces the heap and mmap windows' backing store with
+      * the page table.  Their pages are materialized per fault from the arena
+      * (x64_mmu.c dem_page for the heap) or by sys_mmap (the mmap window), and
 diff -ruN x64lang-base/src/x64/lower/int.c6 x64lang-flat/src/x64/lower/int.c6
 --- x64lang-base/src/x64/lower/int.c6	2026-12-03 22:05:36.907910079 +0800
-+++ x64lang-flat/src/x64/lower/int.c6	2026-12-05 15:24:56.519522874 +0800
++++ x64lang-flat/src/x64/lower/int.c6	2026-12-05 17:01:46.417882551 +0800
 @@ -491,7 +491,19 @@
                     diag.at_insn("call to a data address is not supported", ins->addr, ins->raw));
      u64 retaddr = (u64)ins->addr + (u64)ins->len;
@@ -140,7 +140,7 @@ diff -ruN x64lang-base/src/x64/lower/int.c6 x64lang-flat/src/x64/lower/int.c6
  }
 diff -ruN x64lang-base/src/x64/lower/x87.c6 x64lang-flat/src/x64/lower/x87.c6
 --- x64lang-base/src/x64/lower/x87.c6	2026-12-04 02:47:55.205850957 +0800
-+++ x64lang-flat/src/x64/lower/x87.c6	2026-12-05 15:24:56.519522874 +0800
++++ x64lang-flat/src/x64/lower/x87.c6	2026-12-05 17:01:46.417882551 +0800
 @@ -1179,11 +1179,23 @@
              try x64.machine.line(l, "  unreachable");
              return 0;
@@ -204,8 +204,8 @@ diff -ruN x64lang-base/src/x64/lower/x87.c6 x64lang-flat/src/x64/lower/x87.c6
      }
      case M_RET:
 diff -ruN x64lang-base/src/x64/machine.c6 x64lang-flat/src/x64/machine.c6
---- x64lang-base/src/x64/machine.c6	2026-12-04 23:17:00.605923737 +0800
-+++ x64lang-flat/src/x64/machine.c6	2026-12-05 15:24:56.519522874 +0800
+--- x64lang-base/src/x64/machine.c6	2026-12-05 17:02:08.317929567 +0800
++++ x64lang-flat/src/x64/machine.c6	2026-12-05 17:01:46.418882553 +0800
 @@ -15,6 +15,7 @@
  module x64.machine;
  
@@ -214,7 +214,7 @@ diff -ruN x64lang-base/src/x64/machine.c6 x64lang-flat/src/x64/machine.c6
  
  import x64.types;
  import x64.diag;
-@@ -1993,6 +1994,22 @@
+@@ -2040,6 +2041,22 @@
      try line(l, f"  call void @__x64_call(i64 {ir.ref_tmp(target_tmp)}, ptr %st)");
  }
  
@@ -237,7 +237,7 @@ diff -ruN x64lang-base/src/x64/machine.c6 x64lang-flat/src/x64/machine.c6
  /* Resolve a guest store address and run the self-modifying-code check that
   * lives in @x64_store_addr (m2-design.md 3.5 and 9.3). The frozen signature is
   * ptr @x64_store_addr(ptr %st, i64 %addr, i64 %width): %st is the first
-@@ -2095,6 +2112,134 @@
+@@ -2142,6 +2159,134 @@
      try line(l, f"  store i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}");
  }
  
@@ -372,7 +372,7 @@ diff -ruN x64lang-base/src/x64/machine.c6 x64lang-flat/src/x64/machine.c6
  /* The trap address reported by a conditional trap is either a compile-time
   * guest address -- the common case: the lowering knows which instruction broke
   * -- or an i64 value already in the block. The dispatcher's table lookup
-@@ -2239,6 +2384,18 @@
+@@ -2286,6 +2431,18 @@
      try ir.put(l->out, f"  {ir.ref_tmp(rp)} = getelementptr %x64.state, ptr %st,");
      try line(l, " i32 0, i32 1");
      try line(l, f"  store i64 {ir.ref_tmp(ra)}, ptr {ir.ref_tmp(rp)}");

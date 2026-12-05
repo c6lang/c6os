@@ -78,9 +78,10 @@ asyncify 收紧到 `add-list`。所有这些都必须在同一套 fork 语义 ga
   （`forkCount=0`，同一 guest 换成线上 asyncify 版则
   `forkCount=1 execCount=1` PASS）、`echo hi | cat` 超时、
   `check-ping --case pingEchoOne` 陷阱（rc=null）。也就是说
-  **asyncify 不只是构建开关，adapter 的 `_hostFork`/子进程启动直接依赖
-  `asyncify_start_unwind/start_rewind` 这组导出**——退役 asyncify 必须
-  同时改 adapter 的 fork 契约（正好落在下面"S7 的 EH+floating"上）。
+  **adapter 的 `_hostFork`/子进程启动调用 `asyncify_start_unwind`/
+  `start_rewind` 这组导出**。这一条当时读成"退役 asyncify 必须改 adapter"，
+  落地时证伪了：flat 运行时可以**自己实现同一组导出**（`x64_fork_*`，
+  `export_name="asyncify_*"`），adapter 一行不改（见文末结论）。
   另外 `--asyncify` 重建在 300.2 s 内逐字节复现了线上 `d30b3f46…`。
 - **压平可行**：LLVM 19.1.4 的 `-mtail-call` + IR `musttail` 确实降成 wasm
   `return_call`/`return_call_indirect`，且允许参数不同（`void(ptr)` 尾调
@@ -143,3 +144,101 @@ asyncify 收紧到 `add-list`。所有这些都必须在同一套 fork 语义 ga
 - asyncify 的移除必须与 fork 语义的完整性一起验收：`vfork`、`clone3`
   子进程栈、`execve` 后的实例、`wait4` 状态、以及 fork 后**不 exec**
   的子 shell（管道/子 shell/命令替换）都要在同一轮 gate 里覆盖。
+
+## 结论（M2，2026-12-05）：flat guest 已出厂，asyncify 已移除
+
+`web/x64-alpine/build/busybox-sh-uya.wasm` 现在是**不带 asyncify** 的 flat +
+`--preempt` 产物，fork/exec/管道/子 shell 全部在同一个 adapter 下工作，六套
+gate 全绿。**adapter 与页面没有为它改一行代码**。
+
+### 产物与构建
+
+```
+sh tools/x64lang/build-guest-fast.sh --ir busybox-p.ll --out busybox-sh-uya.wasm \
+    --opt O1 --split 0 --jobs 8 --runtime-dir <打过补丁的 x64lang>/wasm --preempt
+11 345 262 B   sha256 fcd73ab92ee01543678b9142452b6d849be14d6478704d9b62055b51e2a943b1
+构建 191.8 s（3m12 wall，一次 clang -O1 通吃 113 MB IR）
+```
+
+`--preempt` 给运行时加 `-DX64_PREEMPT=1 -DX64_FLAT_CALL=1`；IR 里出现
+`musttail` 时脚本自己补 `-mtail-call`（wasm 后端不给这个 feature 就报
+`WebAssembly 'tail-call' feature not enabled`）。**必须 `--split 0`**：
+split 路径的 `llvm-split` 会对 `musttail call void @__x64_call(i64, ptr)`
+的参数个数不一致报 `cannot guarantee tail call`（同一份 IR 的 one-shot
+`clang` 路径可以，因为 clang 自己带 `-disable-verify`）。
+asyncify 段（`wasm-opt --asyncify`）在同等规模上要 ~260 s，所以去掉的是那
+260 s；出厂件从 `11 060 056 B` 变成 `11 345 262 B`（+285 206 B，+2.6 %：
+多出返回栈、派发器和 mid-block 点，asyncify 自己的 instrumented 代码不比
+它们小）。
+
+### fork 到底是怎么断的（此前的三条猜测都不对）
+
+ash 用的是 **`fork(57)` / `vfork(58)`**，不是 `clone(56)` 也不是
+`clone3(435)`——给 syscall 默认分支加一次性 nr 记录后直接看到
+`nr=0x39`/`0x3a`，而且 `X64_NR_FORK`/`X64_NR_VFORK` 的 arm 一直在调用
+`__x64_host_fork()`。主机侧 fork 也确实发生了（`fork parent=1 child=2
+snapshot=25.8MB`），子进程随后以 `exit=2` 退出，父进程打印
+`sh: can't fork: Function not implemented`。
+
+真正的缺陷在 lifter 的 `emit_syscall()`：它**先**把返回值写进 `%rax`，
+**再**做 `@x64_unwind_flag` 展开检查。展开后父/子都靠"重入 `@_start` →
+重执行该 syscall 的 leader"恢复，而 syscall 号就住在 `%rax` 里——被返回值
+（`-1`）覆盖后，重放的那条 syscall 变成 `nr = -1`，落进默认分支返回
+`-ENOSYS`。修法是把结果发布挪到检查之后（`src/x64/lower/int.c6`，一行位置
+调整 + 注释）。这也解释了为什么"放宽 `sys_clone` 的 CLONE_VM 检查"毫无
+变化：那条路径根本没被走到。
+
+### 已经在源码树里的桥（保留）
+
+* 展开路径把 `%st.rip` 存成该 syscall 自己的地址（只在 flag 非零分支上存
+  一次），主机快照后父/子都从这条 syscall 恢复，`__x64_host_fork()` 在
+  rewind 状态回答另一个 pid（子进程 0），`stop_rewind()` 清 latch。
+* `asyncify_start_unwind/start_rewind` 的形参必须是 `i32`（Asyncify 自己的
+  ABI）；写 `i64` 会让 JS→wasm 胶水对非整数 `asyncBuf` 做 `BigInt()` 抛
+  `Cannot convert 13730976 to a BigInt`。
+* 展开后 `@_start` 走 `x64_sched_unwound()` 的返回路径，不跑 fini；恢复走
+  `x64_resume_pending()` → `x64_sched_resume()`。
+* `sys_clone` 的 vfork 放宽（`CLONE_VM|CLONE_VFORK`、child_stack=0 当 fork）
+  仍然保留，给直接走 `clone` 的 libc 用。
+
+### 验收（全绿，产物就是上面那个 sha256）
+
+| gate | 结果 |
+|---|---|
+| `check-ping-node.mjs` | PASS（含 127.0.0.1 relay、DNS 名字、Ctrl-C 统计块） |
+| `check-shell-netfs-node.mjs` | PASS |
+| `check-full-applets-node.mjs --dist …` | PASS |
+| `smoke-pipe2-node.mjs --dist …` | PASS |
+| `tests/x4d/test-x4d.mjs` | PASS（`forkCount=1 execCount=1 wait4Status=0`） |
+| `check-pty-shell-node.mjs` | PASS（27 assertions） |
+
+外加 fork-after-fork 压力：50 次 `echo $i | cat`（100 fork / 50 exec）、
+`sh -c 'sh -c "echo deep"'`、三层 `exec` 链、`ls | sort | head`、以及
+33 965 904 B（42×`/bin/busybox`）大文件的写入 + 主机侧 md5 校验
+（`7cc77ef8a82ec27b9f9923e6839e8203`，44 fork / 44 exec），全部 `exit=0`、
+无陷阱。镜像里没有 `md5sum`/`seq`/`awk`/`dd` applet，所以校验和是在主机侧
+对 guest 写出的 VFS 节点算的，`$((...))` 算术在 ash 里也被关掉了——脚本用
+字面量列表。
+
+### guest 级开销（同一宿主，`bench.mjs` 只计 `rt.run()`）
+
+| workload | asyncify 出厂件 | flat + `--preempt` | 变化 |
+|---|---|---|---|
+| shell 启动（`true`） | 8.4 ms | 8.9 ms | +6 % |
+| `ls -l /usr/bin`（要 fork） | 140.8 ms | 97.3 ms | **-31 %** |
+| 内建循环 20×`echo hi >/dev/null` | 35.3 ms | 28.5 ms | **-19 %** |
+| 4×`cat /bin/busybox`（3.2 MB） | 2624 ms | 2468 ms | **-6 %** |
+| `sort /bin/busybox`（108 303 行） | 20 698 ms | 18 918 ms | **-9 %** |
+
+压平 + 抢占点比它替换掉的 asyncify 件**更快**：去掉每函数的 asyncify 状态机
+比抢占点检查贵得多。`--preempt` 开/关在会 fork 的 workload 上没法直接对比
+（非 flat、非 asyncify 的 guest 根本不能 fork）；两个不 fork 的 workload 上
+flat 基线（同运行时，`X64_PREEMPT` 关）是 8.1 ms / 27.2 ms，即检查本身在
+那里分别是 +0.8 ms / +1.3 ms。
+
+### 仍未做
+
+* `fault-signals` / `ctxswitch-setcontext` 两个系列与本补丁栈无关，没进这条
+  五补丁链，仍要各自跑 gate。
+* `ctxswitch`/`setcontext`（EH 回卷路线）没有再走：压平已经解决了 fork 上下文
+  复制，常规路径也没有变慢，这条路线降级为备选。

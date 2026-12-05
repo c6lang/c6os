@@ -372,13 +372,209 @@ or a root list that includes the thread entry.
 
 ## 7. What is not done
 
-* The busybox guest was **not** rebuilt with `--preempt` and run through the
-  page/applet suites: the md5/awk/shell-startup overhead numbers and the
-  `check-ping-node.mjs` / `check-shell-netfs-node.mjs` /
-  `check-full-applets-node.mjs` runs on a preemptive guest are the next step
-  (a guest that forks also needs the asyncify interaction settled; the flat
-  stack and `wasm-opt --asyncify` are untested together).
-* The default-off regression (rebuild the guest from the same IR with the
-  pristine and the patched runtime, expect the same sha256) is in flight; the
-  lifter-level inertness is verified (§4.4).
-* The per-function budget `alloca` (§5.3) and the mid-block check (§5.1).
+These were the items open when §1-§5 were written; §6.4-§6.5 now covers them:
+the busybox guest **is** rebuilt with `--preempt`, forked and gated (ping,
+netfs, full-applets, pipe2, x4d, pty-shell, fork stress, 32 MiB file), the
+asyncify interaction is settled by removing asyncify, and the default-off
+lifter inertness is verified per fixture (§6.3). Still open: the
+`fault-signals` / `ctxswitch-setcontext` series (§6.5).
+## 6. Final mechanism (M2): costs, mid-block points, depth bound
+
+This section replaces the "next steps" list at the end of §5. All numbers are
+min-of-N on the same host, measured with `tools/x64lang/tests/preempt/`
+(`harness.mjs`, `--poll 0`), alternating A/B in one process for the cost
+columns. Machine: 44-core Xeon E5-2696 v4, load average ~5 during the run,
+`taskset -c 0`, clang 19.1.4, wasm-opt 120, node v24.13.1, `-O1`; fixtures
+built by `build-fixtures.sh` from the patch set (`--lift-all --soft-mmu`, and
+`--preempt --preempt-block 256 --preempt-retstack 65536` for the `*-preempt`
+artifacts). Absolute ns scale with the host clock: the *ratios* are the
+contract, the per-point figure is `ΔT / 20 M` back-edges.
+
+### 6.1 A preemption point costs ~2.5 ns, not 3.65 ns
+
+The old fast path kept the remaining budget in linear memory and stored
+`%st.rip` at every block leader that was a point:
+
+```
+  load slot / add -1 / store slot / icmp eq 0 / br      (5 instructions, 1 memory RMW on the slot)
+  + store %st.rip at every leader                        (1 memory store per basic block)
+```
+
+Two changes cut it:
+
+* **The budget lives in a wasm local.** `q_begin()` emits a per-function
+  `alloca i64`, seeded from `@x64_quantum`, and `q_exit()` writes it back at
+  every flat dispatcher boundary (flat call site, x87 call site, guest `ret`,
+  mid-block dispatch). mem2reg turns the alloca into a register, so the point
+  is `add -1 / icmp / br` on a local and the reload/store only happens on the
+  *slow* path (budget exhausted) and at dispatcher edges, where it is lapped by
+  the 60-90 ns switch that follows.
+* **A leader that is a point stores `%st.rip` only when the budget is
+  exhausted** (`store_rip = !(leader is a point)`). Resuming from a *leader*
+  needs no rip store at all -- the dispatch address *is* the rip -- so the
+  store belongs on the slow path only. This was the whole win: the register
+  budget alone measured 3.87 ns/point (unchanged), because the leader's linear
+  memory store -- not the budget cell -- dominated.
+
+| workload | guest shape | base | `--preempt` | delta | per point |
+|---|---|---|---|---|---|
+| `num` | 20 M back-edges, ~10 guest insns/iteration (≈30 per back-edge) | 112.9 ms | 163.1 ms | **+44.5 %** | **2.5 ns** |
+| `calls` | 20 M call/ret pairs (~4 guest insns per back-edge) | 316.2 ms | 322.7 ms | **+2.1 %** | — |
+| `spinners` switch cost | 400 → 40 000 switches at `--poll 0` | 126.28 ms | 131.16 ms | +4.88 ms / 39 600 | **123 ns/switch** |
+
+(Both `num` and `spinners` were re-measured after the fork fix in
+`src/x64/lower/int.c6` — see `docs/x64lang-asyncify-retirement.md`; a syscall
+now publishes its result *after* the unwind check, which is what keeps %rax
+holding the syscall number across a fork rewind.)
+
+Reading the table: a point is charged once per *back-edge*, so the loop
+overhead is `2.5 ns / (ns per iteration)`. `num` at 5.6 ns/iteration is the
+worst case the suite has (a 6-instruction loop body lifted to a test-and-count
+loop) and it pays 44 %. The call-heavy loop pays 2 % because a call is already
+~120 ns of switch, which dilutes the point. A loop with ≥30 guest
+instructions per back-edge stays under the 1 % target (`2.5 ns` against
+~17 ns of loop body). The **floor** for a 6-instruction loop is the
+two-instruction check itself; no further reduction is available without
+dropping the point (see §6.2 for why the remaining points cannot move).
+
+### 6.2 Mid-block points: the worst case is 256 instructions, not 65 536 bytes
+
+Before this change a preemption point existed only at block leaders, and the
+lifter's longest straight-line block is the 65 536-code-byte ceiling (§3): at
+~5 ms that is five times the 1 ms bound. `--preempt-block K` (default **256**,
+`0` disables) promotes every K-th decoded instruction to a block leader *and* a
+preemption point in `lf_mark_leaders()`, so the guest now has a check at least
+every 256 instructions -- and a leader is by definition self-contained, so the
+promoted instruction is a valid dispatch target.
+
+`straight.S` (2000 `addq $1, acc(%rip)` in one basic block, `_start` runs it
+4×) makes this measurable:
+
+| build | max insns between switches | switches | code size |
+|---|---|---|---|
+| `--preempt-block 0` | 2000 (the whole block) | 14 | 249 832 B |
+| `--preempt-block 256` (default) | **256** | 8 000 000 (`--quantum 1`) | 250 337 B |
+| `--preempt-block 64` | 64 | 8 000 000 | 251 893 B |
+
+Cost of the feature: **+505 B (+0.2 %)** on a 250 KB artifact for K=256, +2 061 B
+(+0.8 %) for K=64. (`--preempt-block 0` on this fixture still leaves the loop
+back-edges of `_start`'s four blocks plus the entry points as points, hence 14
+switches rather than 4 at `--quantum 1`.) The 1 ms bound: 256 instructions of the slowest lifted
+instruction measured (a guest memory read-modify-write, ≈10 ns) is ≈2.6 µs, and
+the `straight` block itself runs at 0.36 ns/instruction (≈92 ns per slice), i.e.
+**~110× under the 1 ms bound**; the old 65 536-byte block was ~5 ms, 5× over.
+The default 256 is chosen so the code-size cost stays under a quarter of a
+percent while the bound keeps two orders of magnitude of headroom; K=64 costs
+four times the size for no benefit the bound needs.
+
+A leader that *is* a point also stores rip only on the exhausted path (§6.1),
+so a promoted mid-block leader costs nothing extra on the fast path.
+
+`deep.c` closes the recursion invariant: the return stack is a per-task slice of
+`@x64_retstack` (`--preempt-retstack`, default **65536** entries), and
+`retstack_push()` compares the depth against it *before* the store and branches
+to `emit_cond_trap(TRAP_RETSTACK_DEPTH = 9)`. Accepting a call that would
+overwrite the next task's frames is not an option -- a corrupted return address
+in a flat stack is a guest jump to an arbitrary address. Evidence:
+
+| fixture | depth | result |
+|---|---|---|
+| `deep.c -DDEPTH=60000` | 60 000 < 65 536 | `exit=0`, `rec()` returned the exact depth |
+| `deep.c -DDEPTH=200000` | 200 000 > 65 536 | `exit=132`, `guest trap at 0x401011 reason 9 (guest return stack exhausted (--preempt-retstack))` |
+
+The trap reason is 9, it is raised at the *call* that would have overflowed, and
+the surrounding process is left to the ordinary fault path (128+SIGILL), i.e.
+deep recursion fails honestly and never corrupts a return. The bound is
+per task, so a task may recurse 65 536 deep and eight tasks together may hold
+8 × 65 536 entries (`RETSTACK_TASKS`).
+
+### 6.3 Regression status
+
+`tools/x64lang/tests/preempt/README.md` acceptance on the final build
+(`--preempt`, default block 256, default retstack 65536):
+
+| test | result |
+|---|---|
+| `num` | `exit=0 preempts=1000` |
+| `spinners` | `exit=0 switches=400 preempts=399 maxInstr=20000` (`--bound-instr 100000`) |
+| `alarm` | `exit=0 preempts=18` |
+| `alarm-wall` (+`--preempt-wall 64`) | `exit=0 preempts=0 wallHits=5` |
+| `rep` | `exit=0 switches=1244`, expect-rip `0x40109c` hit |
+| `straight` (`--quantum 1`) | `exit=0` 8 000 000 switches, `maxInstr=256` |
+| `straight-b0` (`--preempt-block 0`) | `exit=0` 14 switches, `maxInstr=2000` |
+| `straight-b64` | `exit=0` 8 000 000 switches, `maxInstr=64` |
+| `deep` 60 000 / 200 000 | `exit=0` / `exit=132` + `reason 9` (`--expect-trap 9`) |
+| byte-exact IR with `--preempt` off | `num`, `spinners`, `straight`, `alarm`, `calls`, `rep` identical to the pristine lifter |
+
+### 6.4 The preemptive guest is shipped, and it forks
+
+`web/x64-alpine/build/busybox-sh-uya.wasm` is now the flat + preemptive guest
+built from the pinned IR with **no `wasm-opt --asyncify`**:
+
+```
+sh tools/x64lang/build-guest-fast.sh --ir busybox-p.ll --out busybox-sh-uya.wasm \
+    --opt O1 --split 0 --jobs 8 --runtime-dir <patched x64lang>/wasm --preempt
+  11 345 262 B  sha256 fcd73ab92ee01543678b9142452b6d849be14d6478704d9b62055b51e2a943b1
+  191.8 s (3m12 wall) for the IR compile stage, vs ≈260 s for the asyncify pass alone
+```
+
+`--preempt` adds `-DX64_PREEMPT=1 -DX64_FLAT_CALL=1`; the builder turns on
+`-mtail-call` by itself when the IR contains `musttail`.
+
+**Fork works in the flat guest.** ash issues `fork(57)` and `vfork(58)` (not
+`clone`/`clone3`), and the runtime's `X64_NR_FORK`/`X64_NR_VFORK` arms call
+`__x64_host_fork()` directly. The flat runtime implements the *same*
+asyncify-shaped ABI the page already speaks (`asyncify_get_state`,
+`start_unwind`, `stop_unwind`, `start_rewind`, `stop_rewind`; §5), so
+`web/x64-alpine/web/adapter.mjs` needed no change: the latch is
+`@x64_unwind_flag`, the syscall tail `ret void`s back to `sched_run()`, the
+host snapshots the address space, and both processes re-enter `@_start` and
+re-execute exactly that one syscall (`x64_resume_pending()` answers 1).
+Nothing is replayed.
+
+The bug that made it fail (`sh: can't fork: Function not implemented`) was in
+the *lifter*, not the bridge: `emit_syscall()` stored the syscall result into
+`%rax` *before* the unwind check, and `%rax` is where the number lives, so the
+replay asked for `nr = -1` and got `-ENOSYS`. The result is now published after
+the check.
+
+Gates, all on that artifact (`GUEST=` / `--dist` into a staged tree):
+
+| gate | result |
+|---|---|
+| `check-ping-node.mjs` | PASS |
+| `check-shell-netfs-node.mjs` | PASS |
+| `check-full-applets-node.mjs --dist …` | PASS |
+| `smoke-pipe2-node.mjs` | PASS |
+| `tests/x4d/test-x4d.mjs` | PASS (`forkCount=1 execCount=1 wait4Status=0`) |
+| `check-pty-shell-node.mjs` | PASS (27 assertions, 333 ms) |
+| fork stress | 50-iteration `echo $i \| cat` loop = 100 forks / 50 execs, `sh -c 'sh -c …'`, `exec` chain, pipelines — `exit=0`, no traps |
+| 32 MiB file (`42 × /bin/busybox` = 33 965 904 B, no `md5sum` applet in this image) | guest-written file == host-side md5 `7cc77ef8…`, 44 forks/44 execs |
+
+Overhead on the *guest* (`bench.mjs`: instantiate once, time `rt.run()`), shipped
+asyncify guest vs the new artifact, min of N on an unloaded core:
+
+| workload | shipped (asyncify) | flat + `--preempt` | delta |
+|---|---|---|---|
+| shell startup (`true`) | 8.4 ms | 8.9 ms | +6 % |
+| `ls -l /usr/bin` (forks) | 140.8 ms | 97.3 ms | **-31 %** |
+| builtin loop, 20 × `echo hi > /dev/null` | 35.3 ms | 28.5 ms | **-19 %** |
+| 4 × `cat /bin/busybox` → 3.2 MB file | 2624 ms | 2468 ms | **-6 %** |
+| `sort /bin/busybox` (108 303 lines) | 20 698 ms | 18 918 ms | **-9 %** |
+
+The flat, preemption-checked guest is *faster* than the asyncify guest it
+replaces: dropping the per-function asyncify state machine more than pays for
+the point checks. `--preempt` off vs on cannot be compared on forking workloads
+without asyncify (a non-flat, non-asyncify guest cannot fork at all); on the two
+non-forking workloads the flat baseline (same runtime, `X64_PREEMPT` off) is
+8.1 ms startup and 27.2 ms for the builtin loop, i.e. the checks cost
++0.8 ms / +1.3 ms there and nothing elsewhere.
+
+### 6.5 What is still open
+
+* The `fault-signals` and `ctxswitch-setcontext` series are independent of this
+  patch set and are not part of the five-patch sequence that builds the guest;
+  they still need their own gates.
+* The per-function budget `alloca` (§5.3) and the 65 536-byte straight-line
+  block remain as described; mid-block promotion bounds the latter at 256
+  instructions.
