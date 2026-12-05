@@ -412,6 +412,20 @@ bookkeeping. It is a worse Worker, not a better one.
 
 ## 8. Ranking
 
+> **Decision (2026-12-05): no per-app Worker.** We are not building the
+> "one Worker per app" model. The measured price is a per-syscall cross-thread
+> round trip (~23 µs for a `postMessage` ping-pong on this host, vs 123 ns for
+> the in-worker task switch and 2.5 ns per preemption point — a ~190× tax), plus
+> one 11 MB linear memory per process (wasm memory cannot be shared or
+> transferred between Workers), plus losing our own quantum/priority/SIGALRM
+> scheduling to the browser, plus rewriting fd/pipe/`wait4`/signal/tty state as
+> cross-thread protocols. That buys memory isolation, which the soft MMU's
+> permission bits already approximate, and which is not what users hit: what
+> users hit is a spinning app they cannot stop. H1 + H2 + H4 closes that in the
+> architecture we already have. The containment policy therefore lives in the
+> check import; the session-level watchdog (`web/alpine` HUD + the x64
+> supervisor Worker) stays as the last resort for modules H1 cannot instrument.
+
 1. **H1 — load-time loop-head instrumentation + throwing check import.** Per-app
    `SIGKILL` with a real `137`, inside the Worker we already have; `^C` works;
    covers third-party modules; +13.7 % on a real workload. **Build it.**

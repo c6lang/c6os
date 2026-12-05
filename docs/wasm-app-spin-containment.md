@@ -332,10 +332,12 @@ Ranked by protection gained / (work + risk):
 2. **(b) `--preempt` for the lifted guest** — the only option that would make
    `^C` interrupt a **call-free** spin while keeping the guest; medium work and
    a measured +66 % tight-loop cost; does not cover third-party wasm.
-3. **(a) one Worker per app** — the correct long-term model (per-app SIGKILL,
-   honest `Killed` status, isolation), but the largest change: kernel/VFS/fd/
-   pipe/`wait4` relocation, ~1 s per process instance, one linear memory per
-   idle process, 8-9 browser processes already for one page.
+3. **(a) one Worker per app** — **decided against (2026-12-05)**, see
+   `docs/wasm-app-interrupt-options.md` §8: per-app SIGKILL and an honest
+   `Killed` status are obtained instead by instrumenting the module at load
+   (H1), and the isolation per-app Workers buy costs a ~23 µs cross-thread
+   round trip per syscall (vs 123 ns for the in-worker switch), one 11 MB
+   linear memory per process, and our own quantum/priority scheduling.
 4. **(c) JSPI/asyncify** — cannot interrupt a call-free loop; no gain here.
 
 Shipped in one change (asset version 14), exactly the first step this document
