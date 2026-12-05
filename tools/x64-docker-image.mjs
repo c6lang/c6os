@@ -216,6 +216,55 @@ export function normalizeImageRef(input) {
 	return finishRef(raw, stripped, registry, repository, finalTag, finalDigest, 'ref');
 }
 
+/**
+ * Loose validation for a *local* docker image spec: the local daemon is the
+ * authority, so this only rejects input docker could never accept — empty
+ * strings, whitespace/control characters, and query/fragment markers.  Bare
+ * image IDs (`9bf0751cbb6f`), `sha256:<64 hex>` IDs and local-only names that
+ * no registry knows are all left for `docker image inspect` to accept/reject.
+ *
+ * Throws an Error with `code === 'EUSAGE'` (the callers map that to exit 2).
+ */
+export function parseLocalImageSpec(raw) {
+	const usageFail = (message) => {
+		const err = new Error(`image reference: ${message}`);
+		err.code = 'EUSAGE';
+		throw err;
+	};
+	if (typeof raw !== 'string') usageFail('input must be a string');
+	if (!raw) usageFail('input is empty');
+	if (/[\u0000-\u0020\u007f]/.test(raw)) usageFail(`input contains whitespace or control characters: ${JSON.stringify(raw)}`);
+	if (/[?#]/.test(raw)) usageFail(`input must not contain a query string or fragment: ${JSON.stringify(raw)}`);
+	return raw;
+}
+
+/**
+ * Ask the local docker daemon whether `raw` resolves to an image, *without*
+ * pulling or normalizing the reference.  Returns `{found, id, shortId}`;
+ * a "no such image" answer is a plain miss, while a broken docker client
+ * surfaces as the usual `EDOCKER` error.
+ *
+ * `opts.docker` overrides the docker executable (tests/`--docker`).
+ */
+export function probeLocalImage(raw, opts = {}) {
+	if (opts.docker) executables.docker = opts.docker;
+	let out;
+	try {
+		out = runDocker(['image', 'inspect', '--format', '{{.Id}}', raw], {
+			options: opts.timeoutMs ? { timeout: opts.timeoutMs } : {},
+		});
+	} catch (err) {
+		/* a non-zero exit is "not here" (docker prints "No such image"); a
+		 * spawn failure (/docker missing, daemon down) is a real error */
+		if (typeof err?.status === 'number') return { found: false, id: null, shortId: null };
+		throw err;
+	}
+	const id = String(out || '').trim().split('\n')[0].trim();
+	if (!/^sha256:[0-9a-f]{64}$/i.test(id) && !/^[0-9a-f]{12,64}$/i.test(id)) return { found: false, id: null, shortId: null };
+	const hex = id.replace(/^sha256:/i, '');
+	return { found: true, id, shortId: hex.slice(0, 12) };
+}
+
 function normalizeManifestUrl(raw) {
 	let url;
 	try {

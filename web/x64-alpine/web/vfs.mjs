@@ -788,6 +788,21 @@ export class ImageFs {
 		const at = bufPtr >>> 0;
 		if (e.dev === 'null') return 0;                    /* always EOF */
 		if (e.dev === 'zero') { out.fill(0, at, at + len); return len; }
+		if (e.dev === 'urandom') {
+			/* The real CSPRNG, never a fabricated pattern: BusyBox's TLS client
+			 * reads its handshake randomness here (tls_get_random in
+			 * networking/tls.c), so a constant or a counter would silently
+			 * weaken every https session this page makes.  A host without
+			 * WebCrypto answers -EIO instead of pretending. */
+			const c = globalThis.crypto;
+			if (!c || typeof c.getRandomValues !== 'function') return E.EIO;
+			try {
+				c.getRandomValues(out.subarray(at, at + len));
+			} catch {
+				return E.EIO;
+			}
+			return len;
+		}
 		if (e.dev === 'tty') {
 			const tty = this.consoleTty;
 			if (!tty || typeof tty.readInto !== 'function') return E.ENXIO;
@@ -801,7 +816,9 @@ export class ImageFs {
 
 	chrWrite(e, mem, bufPtr, len) {
 		const src = new Uint8Array(mem.buffer).subarray(bufPtr >>> 0, (bufPtr >>> 0) + len);
-		if (e.dev === 'null' || e.dev === 'zero') return len;   /* swallowed */
+		/* /dev/null, /dev/zero and /dev/urandom accept and discard writes, as on
+		 * Linux (a write to /dev/urandom is a no-op, not an error). */
+		if (e.dev === 'null' || e.dev === 'zero' || e.dev === 'urandom') return len;
 		if (e.dev === 'tty') {
 			const tty = this.consoleTty;
 			if (!tty) return E.ENXIO;
@@ -849,7 +866,7 @@ export class ImageFs {
 			const ready = tty.poll(0) & POLLIN;
 			return POLLOUT | ready;
 		}
-		/* /dev/null, /dev/zero: always readable and writable. */
+		/* /dev/null, /dev/zero, /dev/urandom: always readable and writable. */
 		return POLLIN | POLLOUT;
 	}
 

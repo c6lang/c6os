@@ -35,6 +35,19 @@ const IDLE_SLICE_MS = 4;
  * Linux; the cap only exists so a wedged page fails loudly instead of hanging
  * the tab forever. */
 const PTY_BLOCK_MS = 120000;
+/* A blocked read/write on an adapter-owned socketpair waits for the *peer
+ * guest process* (BusyBox wget forks a TLS copier that owns the other end), so
+ * the wait is a bounded scheduler loop -- see _pairWaitReady() -- and never an
+ * indefinite park of the worker thread.  Same budget as a terminal read: a TLS
+ * handshake plus the server's first byte is network-bound, but a wedged helper
+ * must fail loudly (-EAGAIN) instead of hanging the tab. */
+const PAIR_BLOCK_MS = 120000;
+/* Per-direction queue ceiling of a pair end, i.e. the socket's send buffer.  A
+ * SOCK_STREAM AF_UNIX socket is ~208 KiB on Linux; 1 MiB is generous for the
+ * one caller this exists for (a copier that drains 4-16 KiB at a time) and
+ * small enough that a writer nobody drains blocks instead of growing the heap
+ * without bound. */
+const PAIR_CAP = 1 << 20;
 /* C6OS_TRAP_LOG=1 makes every guest stop print one structured line on stderr
  * (pid, kind, pc, si_addr, signal, symbol).  Off by default: the page has no
  * stderr, and the structured record is already in stats().traps. */
@@ -67,6 +80,17 @@ const S_SIGACT = SCRATCH + 0x2c00;
 
 /* x86-64 signal numbers the adapter itself raises (tty ^C). */
 const SIGINT = 2;
+/* ITIMER_REAL expiry (setitimer(38)/alarm(37)) is delivered as SIGALRM. */
+const SIGALRM = 14;
+/* An interval timer can be armed for anything a guest likes; the host only
+ * ever needs to honour a bounded, honest amount of it.  24 h is the cap (a
+ * real Linux kernel caps at the time_t range anyway) and it keeps the
+ * deadline arithmetic in plain JS numbers. */
+const MAX_TIMER_MS = 24 * 60 * 60 * 1000;
+/* A timed blocking recvfrom may keep waiting no longer than this, even if the
+ * timer that authorised the wait is armed hours away: the page's worker
+ * thread is inside this call and must never be parked indefinitely. */
+const MAX_TIMED_RECV_MS = 15000;
 /* A process that dies *inside the host* (wasm/host stack exhaustion on
  * unbounded recursion, a failed guest memory marshal) did fault; SIGSEGV is
  * what a real CPU would have raised, and 128+SIGSEGV is the exit status a
@@ -77,6 +101,7 @@ const HOST_FAULT_SIGNAL = SIGSEGV;
 const E = {
 	EPERM: -1, ENOENT: -2, ESRCH: -3, EINTR: -4, EIO: -5, ENXIO: -6,
 	EBADF: -9, EAGAIN: -11, EFAULT: -14, EBUSY: -16,
+	EMFILE: -24, EPIPE: -32,
 	EEXIST: -17, ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22,
 	ENOSYS: -38, ENOTTY: -25, EMSGSIZE: -90, ENOPROTOOPT: -92,
 	EOPNOTSUPP: -95, EAFNOSUPPORT: -97, EADDRNOTAVAIL: -99, ENOTCONN: -107,
@@ -295,10 +320,11 @@ function normName(nr) {
 		6: 'lstat', 7: 'poll', 8: 'lseek', 9: 'mmap', 10: 'mprotect',
 		11: 'munmap', 12: 'brk', 13: 'rt_sigaction', 14: 'rt_sigprocmask',
 		16: 'ioctl', 20: 'writev', 21: 'access', 22: 'pipe', 28: 'madvise', 32: 'dup',
-		33: 'dup2', 35: 'nanosleep', 39: 'getpid', 41: 'socket', 42: 'connect',
+		33: 'dup2', 35: 'nanosleep', 36: 'getitimer', 37: 'alarm',
+		38: 'setitimer', 39: 'getpid', 41: 'socket', 42: 'connect',
 		43: 'accept', 44: 'sendto', 45: 'recvfrom', 49: 'bind', 50: 'listen',
-		51: 'getsockname', 52: 'getpeername', 54: 'setsockopt',
-		55: 'getsockopt',
+		51: 'getsockname', 52: 'getpeername', 53: 'socketpair',
+		54: 'setsockopt', 55: 'getsockopt',
 		56: 'clone', 57: 'fork', 58: 'vfork', 59: 'execve', 61: 'wait4',
 		60: 'exit', 63: 'uname', 72: 'fcntl', 79: 'getcwd', 83: 'mkdir',
 		0x434F5301: 'c6os_module_run',
@@ -488,6 +514,43 @@ export class Runtime {
 		 * above (relay socket / control socket) and this table is the only
 		 * record of a local or peer name.  It is local state: see sysBind. */
 		this.sockNames = new Map();
+		/* ---- adapter-owned socketpairs (socketpair(2), nr 53) -------------
+		 * The wasm-linux kernel has no AF_UNIX object model at all:
+		 * lx_reject_nr() in abi/wasm-linux/wasm_linux_abi.c6 answers 53 with
+		 * -ENOSYS, and linux/socket.c + linux/afunix.c are the native LxFdTab
+		 * flavour that is not linked into this page's kernel.  So a pair is a
+		 * host object and this is its whole state:
+		 *
+		 *   sockPairs      pair id -> { id, q: [out0, out1], refs: [n, n],
+		 *                            pooled: Set<guest fd> }.  q[e] is the byte
+		 *                            stream readable *at* end e (what the other
+		 *                            end wrote); refs[e] counts the open
+		 *                            descriptor copies of end e, which is what
+		 *                            gives the survivor its EOF.
+		 *   proc.pairFds   guest descriptor -> { pair, end, nonblock } in that
+		 *                  process's own table, so fork copies the table (both
+		 *                  processes hold the same ends) and a close in one
+		 *                  process cannot close the other's -- the open/close
+		 *                  semantics a real AF_UNIX pair gets.
+		 *
+		 * No kernel row exists for these numbers, so the adapter also owns
+		 * read/write/close/dup2/poll/fcntl for them; see the socketpair block
+		 * in instantiateGuest(). */
+		this.sockPairs = new Map();
+		this.nextPairId = 1;
+		this.socketpairStats = {
+			created: 0,     /* socketpair(2) calls that returned a pair */
+			ends: 0,        /* descriptors installed (2 per pair + every dup) */
+			closed: 0,      /* descriptor copies released */
+			eofs: 0,        /* reads that saw the writer end fully closed */
+			epipes: 0,      /* writes to a pair whose other end is gone */
+			blocked: 0,     /* reads/writes/polls that had to wait for a peer */
+			stepped: 0,     /* peer process steps taken inside those waits */
+			timeouts: 0,    /* waits that hit PAIR_BLOCK_MS (-EAGAIN) */
+			interrupted: 0, /* waits that reported -EINTR for a signal */
+			bytes: 0,       /* bytes copied through pair ends */
+			peakQueued: 0,  /* high-water mark of one direction's queue */
+		};
 		this.nextHostFd = 3;
 		/* X4d: argv/envp of the initial process, and later of every execve.
 		 * The lifted runtime asks through env.__x64_host_*; one module image can
@@ -546,6 +609,19 @@ export class Runtime {
 			hostSends: 0,   /* ...of those, delivered to the running process */
 		};
 		this.lastSignal = 0;
+		/* ---- per-process interval timers (ITIMER_REAL, see _fireDueTimers) --
+		 * BusyBox ping sends probe #1 inline and arms setitimer(ITIMER_REAL) so
+		 * that probes 2..N are sent from the SIGALRM handler
+		 * (docs/c6os-wasm-ping-raw-socket.md).  These counters are the honest
+		 * record of what the host really did with that clock. */
+		this.timerStats = {
+			armed: 0,      /* setitimer/alarm calls that armed a timer */
+			disarmed: 0,   /* ...of those, the ones that disarmed it (value 0) */
+			fired: 0,      /* expiries turned into a pending SIGALRM */
+			refused: 0,    /* ITIMER_VIRTUAL/PROF: -ENOSYS, never faked */
+			dropped: 0,    /* expiry with no kernel signal row to queue into */
+			interrupted: 0, /* blocking calls that returned -EINTR for SIGALRM */
+		};
 		/* The process a ^C is being delivered to *right now* (see
 		 * _checkInterrupt).  While set, _ttyRaiseSignal targets that row
 		 * instead of resolving a foreground group, because the host has
@@ -660,6 +736,23 @@ export class Runtime {
 
 	_isControlSocket(fd) {
 		return this.controlSockets.has(fd | 0);
+	}
+
+	/* Reserve a *specific* descriptor number for an adapter-owned object.
+	 * dup2(2) can land a socketpair end on a number that already exists in the
+	 * guest's table (BusyBox moves its end onto fd 0/1 and onto the socket fd
+	 * it replaces), and the old object at that number is closed first.  The
+	 * pool must then know the number is taken, or the next open(2) would hand
+	 * the same number back while the pair still uses it.  0/1/2 never come from
+	 * the pool (FD_FIRST == 3), so they cannot be reserved and need not be. */
+	_claimHostFd(fd) {
+		fd |= 0;
+		const fs = this.fs;
+		if (fs && fs.reservedFds instanceof Set && fd >= 3 && fd < 256) {
+			fs.reservedFds.add(fd);
+			return true;
+		}
+		return false;
 	}
 
 	/* --------------------------------------------------------------------- */
@@ -862,6 +955,135 @@ export class Runtime {
 			this.log(`[signal] action slot=${slot} sig=${sig} failed: ${err && err.message}`);
 			return 0n;
 		}
+	}
+
+	/* --------------------------------------------------------------------- */
+	/* Per-process interval timers: setitimer(38) / getitimer(36) / alarm(37) */
+	/*                                                                        */
+	/* BusyBox ping is the case that matters: it sends probe #1 inline and     */
+	/* then arms ITIMER_REAL so probes 2..N are sent from the SIGALRM handler. */
+	/* This guest lift implemented neither the syscalls nor a timer, so musl's */
+	/* clock never fired, no SIGALRM was ever delivered and ping printed       */
+	/* `recvfrom: Resource temporarily unavailable` until ^C                   */
+	/* (docs/c6os-wasm-ping-raw-socket.md, "仍然缺的").                        */
+	/*                                                                        */
+	/* The host side is deliberately thin:                                     */
+	/*   - one timer per process, ITIMER_REAL only.  ITIMER_VIRTUAL/PROF count */
+	/*     *CPU* time, which this cooperative host cannot measure, so they are */
+	/*     refused with -ENOSYS instead of firing at the wrong moment.         */
+	/*   - expiry marks a pending SIGALRM (14) in the same kernel row the ^C   */
+	/*     path uses (wasm_proc_sig_send); delivery is the existing rt_sigframe */
+	/*     engine.  There is no second delivery path.                          */
+	/*   - it is polled at the same host points that already deliver ^C         */
+	/*     (_checkInterrupt: syscall entry, the runtime's signal take/pending  */
+	/*     poll, the idle slot) plus the timed blocking-recvfrom retry loop.    */
+	/*   - fork(2) does not inherit interval timers, execve(2) disarms them and */
+	/*     exit drops them, exactly like Linux.                                */
+	_timerOf(proc) {
+		const p = proc || this.currentProc;
+		if (!p) return null;
+		if (!p.itimerReal) {
+			p.itimerReal = {
+				deadline: 0,   /* Date.now() ms of the next expiry; 0 = disarmed */
+				interval: 0,   /* repeat period in ms; 0 = one-shot */
+				expiries: 0,   /* how many times this timer really expired */
+				arms: 0,       /* how many times it was (re)armed */
+			};
+		}
+		return p.itimerReal;
+	}
+
+	/* Remaining time until the next expiry, in ms (0 when disarmed). */
+	_timerRemainingMs(proc) {
+		const t = proc ? proc.itimerReal : null;
+		if (!t || !t.deadline) return 0;
+		return Math.max(0, t.deadline - Date.now());
+	}
+
+	/* Arm (value > 0) or disarm (value <= 0) ITIMER_REAL.  Returns the time
+	 * that was left on the previous setting, in ms -- what setitimer(2) writes
+	 * into `old_value` and what alarm(2) reports as seconds remaining. */
+	_timerSet(proc, valueMs, intervalMs) {
+		const p = proc || this.currentProc;
+		const t = this._timerOf(p);
+		if (!t) return 0;
+		const previous = this._timerRemainingMs(proc);
+		const value = Number.isFinite(valueMs) ? Math.max(0, Math.round(valueMs)) : 0;
+		const interval = Number.isFinite(intervalMs)
+			? Math.max(0, Math.round(intervalMs)) : 0;
+		if (!(value > 0)) {
+			t.deadline = 0;
+			t.interval = 0;
+			this.timerStats.disarmed += 1;
+			return previous;
+		}
+		const now = Date.now();
+		t.deadline = now + Math.min(value, MAX_TIMER_MS);
+		t.interval = Math.min(interval, MAX_TIMER_MS);
+		t.arms += 1;
+		this.timerStats.armed += 1;
+		if (this.options.trace) {
+			this.log(`[timer] pid=${p.pid} ITIMER_REAL armed value=${value}ms ` +
+				`interval=${t.interval}ms`);
+		}
+		return previous;
+	}
+
+	_timerDisarm(proc) {
+		const t = proc && proc.itimerReal;
+		if (!t) return false;
+		t.deadline = 0;
+		t.interval = 0;
+		return true;
+	}
+
+	/* Turn every due ITIMER_REAL into a pending SIGALRM.  Called from
+	 * _checkInterrupt (the same host poll points as ^C) and from the timed
+	 * recvfrom wait.  Returns how many signals were queued.
+	 *
+	 * Linux coalesces standard signals: however many expirations were missed
+	 * there is at most one pending SIGALRM, and a repeating timer re-arms from
+	 * the expiry, not from the moment the host noticed.  Both are honoured
+	 * here, which is why a page that was busy for 10 intervals fires once. */
+	_fireDueTimers(where) {
+		if (!this.processes || this.processes.size === 0) return 0;
+		const now = Date.now();
+		let fired = 0;
+		for (const p of this.processes.values()) {
+			const t = p.itimerReal;
+			if (!t || !t.deadline) continue;
+			if (now < t.deadline) continue;
+			/* A process that can never run again has no signal to receive. */
+			if (p.state === 'done' || p.state === 'replaced' ||
+				(p.exitCode !== null && p.exitCode !== undefined) ||
+				p.termSignal !== null) {
+				t.deadline = 0;
+				t.interval = 0;
+				continue;
+			}
+			if (t.interval > 0) {
+				let next = t.deadline;
+				while (next <= now) next += t.interval;
+				t.deadline = next;
+			} else {
+				t.deadline = 0;
+			}
+			t.expiries += 1;
+			if (this._signalSend(p.kernelSlot, SIGALRM)) {
+				this.timerStats.fired += 1;
+				fired += 1;
+				if (this.options.trace) {
+					this.log(`[timer] pid=${p.pid} ITIMER_REAL expired at ${where || 'host point'}` +
+						` -> pending SIGALRM${t.deadline ? ` (next in ${t.deadline - now}ms)` : ' (one-shot)'}`);
+				}
+			} else {
+				/* No kernel signal row (or no slot): the timer really expired
+				 * but nothing can receive it.  Count it, never fake delivery. */
+				this.timerStats.dropped += 1;
+				this.log(`[timer] pid=${p.pid} expiry dropped: no signal row (slot ${p.kernelSlot})`);
+			}
+		}
+		return fired;
 	}
 
 	/* Register the row's pid/pgrp/foreground pgrp (no-op without the export). */
@@ -1187,6 +1409,115 @@ export class Runtime {
 		while (Date.now() < until) { /* last resort: burn one slice */ }
 	}
 
+	/* ---- socketpair(2) scheduling --------------------------------------
+	 * A pair end is fed by a *peer guest process*, and only the adapter can
+	 * run that peer while the current process sits inside a host import.  This
+	 * is the same step the wait4() path takes (_stepChild), restricted to
+	 * direct children: they are the only processes that can legitimately hold
+	 * the other end of a pair this process created (BusyBox wget forks its TLS
+	 * copier and never execs it -- FEATURE_WGET_HTTPS runs the TLS in the child
+	 * process itself, no external `openssl` binary is shipped).
+	 *
+	 * A child that is itself blocked on a pair (`pairWait`) is skipped: stepping
+	 * it would nest a second scheduler loop inside the first, and its own read
+	 * is answered -EAGAIN instead. */
+	_pairStepChildren(proc) {
+		if (!proc || !Array.isArray(proc.children)) return 0;
+		let stepped = 0;
+		for (const child of proc.children) {
+			/* execve keeps the pid but swaps the process object. */
+			const c = child.replacedBy || child;
+			if (c.state !== 'runnable' || c.pairWait) continue;
+			try {
+				this._stepChild(c);
+				stepped += 1;
+			} catch (err) {
+				/* The child's own failure is its own (it is recorded in
+				 * stats().traps); one failed step must not take the blocked
+				 * reader down with it. */
+				this.log(`[socketpair] step pid=${c.pid} failed: ${err && err.message}`);
+			}
+		}
+		return stepped;
+	}
+
+	/* Block until `ready()` is true, a signal interrupts, or PAIR_BLOCK_MS of
+	 * wall clock passes.  Returns 'ready' | 'intr' | 'timeout' | 'nested'.
+	 *
+	 * The wait is cooperative: every round first re-tests readiness, then runs
+	 * the current process's runnable children (the peer that produces the
+	 * bytes), and only idles the host frame slot when there is nothing at all
+	 * to run.  It never parks the worker thread indefinitely, never busy-spins
+	 * and never fabricates data.
+	 *
+	 * Signals: _idleOnce() consumes a ^C the page queued (see _checkInterrupt)
+	 * and _signalWantsEintr() is asked explicitly every round, so a blocked pair
+	 * read is interrupted exactly like a blocking recvfrom: the caller reports
+	 * -EINTR and the guest runtime runs the handler (BusyBox's ssl_client treats
+	 * EAGAIN on the pair as fatal, EINTR as a normal interrupted read).  On the
+	 * timeout the caller reports -EAGAIN -- the honest "nobody produced a byte
+	 * within PAIR_BLOCK_MS" answer, never a hang. */
+	_pairWaitReady(proc, ready, kind) {
+		if (!proc) return 'ready';
+		if (proc.pairWait) return 'nested';
+		const st = this.socketpairStats;
+		st.blocked += 1;
+		const deadline = Date.now() + PAIR_BLOCK_MS;
+		proc.pairWait = true;
+		try {
+			for (;;) {
+				if (ready()) return 'ready';
+				this._checkInterrupt(`pair-${kind}`);
+				if (this._signalWantsEintr()) {
+					st.interrupted += 1;
+					return 'intr';
+				}
+				if (Date.now() >= deadline) {
+					st.timeouts += 1;
+					return 'timeout';
+				}
+				const stepped = this._pairStepChildren(proc);
+				if (stepped > 0) st.stepped += stepped;
+				else this._idleOnce();
+			}
+		} finally {
+			proc.pairWait = false;
+		}
+	}
+
+	/* Forget one pair descriptor: decrement its end's reference count and drop
+	 * the pair object once no descriptor refers to either end.  The descriptor
+	 * *numbers* the adapter took from the guest's host-fd pool are released only
+	 * when the pair dies, because after fork the same numbers are live in two
+	 * process tables and releasing them per copy would hand a number still in
+	 * use to the next open(2). */
+	_pairDropFd(proc, fd) {
+		const key = fd | 0;
+		const ep = proc && proc.pairFds ? proc.pairFds.get(key) : null;
+		if (!ep) return null;
+		proc.pairFds.delete(key);
+		const pair = ep.pair;
+		if (pair.refs[ep.end] > 0) pair.refs[ep.end] -= 1;
+		this.socketpairStats.closed += 1;
+		if (pair.refs[0] === 0 && pair.refs[1] === 0) {
+			this.sockPairs.delete(pair.id);
+			if (pair.pooled instanceof Set) {
+				for (const num of pair.pooled) this._releaseHostFd(num);
+				pair.pooled.clear();
+			}
+		}
+		return ep;
+	}
+
+	/* Drop every pair descriptor a process still holds.  The kernel row release
+	 * hook calls this on exit, which is what gives the surviving end its EOF
+	 * when the guest exits *without* closing its descriptor -- exactly what
+	 * BusyBox's TLS copier does after its copy loop. */
+	_releasePairFds(proc) {
+		if (!proc || !proc.pairFds || proc.pairFds.size === 0) return;
+		for (const fd of [...proc.pairFds.keys()]) this._pairDropFd(proc, fd);
+	}
+
 	/* The pair a process holds as its controlling terminal (or null). */
 	_ptyOf(proc) {
 		if (!proc || !this.fs || typeof this.fs.ptyHeldBy !== 'function') return null;
@@ -1216,6 +1547,12 @@ export class Runtime {
 	 * of the ring happens unless there is something in it.
 	 */
 	_checkInterrupt(where) {
+		/* Interval timers are polled at the same host points that deliver ^C:
+		 * every guest syscall entry, the runtime's signal take/pending poll
+		 * and the idle slot (see _fireDueTimers).  This runs first because it
+		 * must not depend on a tty being present (a page can have no
+		 * terminal, and a timer still has to fire). */
+		this._fireDueTimers(where);
 		const tty = this.tty;
 		if (!tty || typeof tty.peekInterrupt !== 'function') return false;
 		if (this._takingInterrupt) return false;
@@ -1646,6 +1983,243 @@ export class Runtime {
 			return null;
 		};
 
+		/* ---- socketpair(2) (nr 53): adapter-owned AF_UNIX pairs ------------
+		 * BusyBox wget's https path is socketpair(AF_UNIX, SOCK_STREAM) +
+		 * fork(): the child moves its end onto fd 0/1 and runs the *internal*
+		 * TLS copier there (FEATURE_WGET_HTTPS -- no external `openssl` binary
+		 * is executed or shipped), the parent reads the decrypted stream from
+		 * its own end.  This page's kernel has no AF_UNIX object model (see
+		 * abi/wasm-linux/wasm_linux_abi.c6's lx_reject_nr and the native
+		 * linux/afunix.c that is not linked in), so the adapter builds the pair
+		 * host-side: two byte queues, reference-counted ends, and a per-process
+		 * fd table (proc.pairFds).  Nothing is handed to kernelCall(53).
+		 *
+		 * Consequence: these numbers have no kernel row, so every syscall that
+		 * can touch one is answered here -- read/write, close, dup/dup2, poll
+		 * and fcntl.  Every other call still goes to the kernel unchanged, and
+		 * the fd numbers themselves come from the same recycled host-fd pool as
+		 * files and relay sockets, so they can never shadow a real descriptor.
+		 *
+		 * Honesty: a non-AF_UNIX family is -EAFNOSUPPORT (there is no other
+		 * family to pair), a type that is not SOCK_STREAM/SOCK_DGRAM is
+		 * -EINVAL, a bad sv[] is -EFAULT (the guest runtime's out-pointer probe
+		 * already answers that one; this is the second line), and a full
+		 * descriptor pool is -EMFILE. */
+		const SOCK_STREAM = 1;
+		const SOCK_DGRAM = 2;
+		const SOCK_NONBLOCK = 0x800;
+		const SOCK_CLOEXEC = 0x80000;
+		const O_NONBLOCK = 0x800;
+		const POLLIN = 0x1;
+		const POLLOUT = 0x4;
+
+		const pairEndAt = (fd) => {
+			const proc = self.currentProc;
+			if (!proc || !proc.pairFds || proc.pairFds.size === 0) return null;
+			if (!Number.isInteger(fd) || fd < 0) return null;
+			return proc.pairFds.get(fd) || null;
+		};
+		/* Bytes readable at this end (what the peer end wrote). */
+		const pairReadable = (ep) => ep.pair.q[ep.end].len;
+		/* True once every descriptor of the *other* end is closed: reads see
+		 * EOF and writes see EPIPE, exactly like a real socket. */
+		const pairPeerGone = (ep) => ep.pair.refs[1 - ep.end] === 0;
+		const pairWritable = (ep) => ep.pair.q[1 - ep.end].len < PAIR_CAP;
+
+		const pairRevents = (ep, events) => {
+			let rev = 0;
+			const want = events | 0;
+			if (pairReadable(ep) > 0) rev |= POLLIN;
+			else if (pairPeerGone(ep)) rev |= POLLIN | POLLHUP;
+			if ((want & POLLOUT) && pairWritable(ep)) rev |= POLLOUT;
+			return rev;
+		};
+
+		const pairInstall = (proc, fd, pair, end, pooled, nonblock) => {
+			if (!proc.pairFds) proc.pairFds = new Map();
+			proc.pairFds.set(fd | 0, { pair, end, nonblock: !!nonblock });
+			pair.refs[end] += 1;
+			if (pooled) pair.pooled.add(fd | 0);
+			self.socketpairStats.ends += 1;
+		};
+
+		/* Copy up to `len` bytes out of end's queue into the guest buffer. */
+		const pairTake = (ep, dst, off, len) => {
+			const q = ep.pair.q[ep.end];
+			let got = 0;
+			while (got < len && q.list.length > 0) {
+				const head = q.list[0];
+				const n = Math.min(head.length, len - got);
+				dst.set(head.subarray(0, n), off + got);
+				got += n;
+				if (n === head.length) q.list.shift();
+				else q.list[0] = head.subarray(n);
+			}
+			q.len -= got;
+			return got;
+		};
+
+		/* Append into the *peer* end's queue; returns the bytes accepted (0 when
+		 * the buffer is full or the peer is gone). */
+		const pairPut = (ep, src) => {
+			const q = ep.pair.q[1 - ep.end];
+			const room = PAIR_CAP - q.len;
+			if (room <= 0 || src.length === 0) return 0;
+			const n = Math.min(src.length, room);
+			/* Copy: the guest's buffer is reused after the syscall returns. */
+			q.list.push(src.slice(0, n));
+			q.len += n;
+			const st = self.socketpairStats;
+			st.bytes += n;
+			if (q.len > st.peakQueued) st.peakQueued = q.len;
+			return n;
+		};
+
+		/* read(2) on a pair end: buffer what is there, report EOF when the other
+		 * end is fully closed, and otherwise *wait* for the peer process rather
+		 * than failing (BusyBox's TLS copier treats EAGAIN on this end as
+		 * fatal, see libbb tls_run_copy_loop). */
+		function pairRead(ep, ptr, count) {
+			bump(0);
+			let n = pairTake(ep, guestBytes(), ptr, count);
+			if (n > 0) return BigInt(n);
+			if (pairPeerGone(ep)) {
+				self.socketpairStats.eofs += 1;
+				return 0n;
+			}
+			if (ep.nonblock) return BigInt(E.EAGAIN);
+			const why = self._pairWaitReady(self.currentProc,
+				() => pairReadable(ep) > 0 || pairPeerGone(ep), 'read');
+			if (why === 'ready') {
+				n = pairTake(ep, guestBytes(), ptr, count);
+				if (n > 0) return BigInt(n);
+				self.socketpairStats.eofs += 1;
+				return 0n;
+			}
+			if (why === 'intr') return BigInt(E.EINTR);
+			return BigInt(E.EAGAIN);
+		}
+
+		/* write(2) on a pair end: partial writes are normal, EPIPE when the
+		 * reader end is gone, and a full buffer waits for the peer to drain it
+		 * (bounded by PAIR_BLOCK_MS, then -EAGAIN). */
+		function pairWrite(ep, ptr, count) {
+			bump(1);
+			const put = () => pairPut(ep, guestBytes().subarray(ptr, ptr + count));
+			/* Nobody can ever read what a gone peer end's queue holds, so a
+			 * write to a half-closed pair is EPIPE before it is a queue
+			 * append -- exactly what write(2) on a closed AF_UNIX socket does
+			 * (and what BusyBox's copier must see instead of silent success). */
+			if (pairPeerGone(ep)) {
+				self.socketpairStats.epipes += 1;
+				return BigInt(E.EPIPE);
+			}
+			let n = put();
+			if (n > 0) return BigInt(n);
+			if (ep.nonblock) return BigInt(E.EAGAIN);
+			const why = self._pairWaitReady(self.currentProc,
+				() => pairWritable(ep) || pairPeerGone(ep), 'write');
+			if (why === 'ready') {
+				n = put();
+				if (n > 0) return BigInt(n);
+				if (pairPeerGone(ep)) {
+					self.socketpairStats.epipes += 1;
+					return BigInt(E.EPIPE);
+				}
+				return BigInt(E.EAGAIN);
+			}
+			if (why === 'intr') return BigInt(E.EINTR);
+			return BigInt(E.EAGAIN);
+		}
+
+		/* dup(2)/dup2(2) of a pair end.  Returns null when the *source* is not a
+		 * pair end, so the caller keeps the kernel path untouched.  `oldDone`
+		 * is the number to give up first (dup2's target), or null for dup. */
+		function pairDup(srcFd, dstFd) {
+			const proc = self.currentProc;
+			const src = srcFd | 0;
+			const ep = proc && proc.pairFds ? proc.pairFds.get(src) : null;
+			if (!ep) return null;
+			let dst;
+			if (dstFd === null) {
+				dst = self._allocHostFd();
+				if (!(dst >= 0)) return BigInt(E.EMFILE);
+			} else {
+				dst = dstFd | 0;
+				/* The kernel's own fd table ceiling: never hand the guest a
+				 * number the c6os rows cannot index. */
+				if (dst < 0 || dst >= 256) return BigInt(E.EBADF);
+				if (dst === src) return BigInt(dst);
+				if (proc.pairFds.has(dst)) {
+					self._pairDropFd(proc, dst);
+				} else if (dst >= 0) {
+					/* dup2 replaces the descriptor: close whatever the kernel
+					 * owns there (a file, a pty, a relay socket) before the
+					 * pair end takes the number.  EBADF when nothing does. */
+					kernelCall(3, dst);
+					self._forgetSockName(dst);
+				}
+			}
+			/* The number is now the adapter's: reserve it so a later open(2)
+			 * cannot hand the same number out while the pair uses it. */
+			pairInstall(proc, dst, ep.pair, ep.end, self._claimHostFd(dst), ep.nonblock);
+			return BigInt(dst);
+		}
+
+		function sysSocketpair(domainRaw, typeRaw, protocolRaw, svRaw) {
+			const proc = self.currentProc;
+			const sv = ptrOf(svRaw);
+			if (sv === null) return BigInt(E.EFAULT);
+			if (!guestRangeOk(sv, 8)) return BigInt(E.EFAULT);
+			const domain = Number(BigInt.asIntN(32, BigInt(domainRaw)));
+			const type = Number(BigInt.asIntN(32, BigInt(typeRaw)));
+			const baseType = type & 0xff;
+			const flags = type & ~0xff;
+			bump(53);
+			if (domain !== AF_UNIX) return BigInt(E.EAFNOSUPPORT);
+			if (baseType !== SOCK_STREAM && baseType !== SOCK_DGRAM) {
+				return BigInt(E.EINVAL);
+			}
+			if (!proc) return BigInt(E.EBADF);
+			const fdA = self._allocHostFd();
+			if (!(fdA >= 0)) return BigInt(E.EMFILE);
+			const fdB = self._allocHostFd();
+			if (!(fdB >= 0)) {
+				self._releaseHostFd(fdA);
+				return BigInt(E.EMFILE);
+			}
+			const pair = {
+				id: self.nextPairId++,
+				/* q[e]: bytes readable at end e */
+				q: [{ list: [], len: 0 }, { list: [], len: 0 }],
+				refs: [0, 0],
+				/* descriptor numbers the host-fd pool must get back when the
+				 * pair dies (see _pairDropFd) */
+				pooled: new Set(),
+				type: baseType,
+			};
+			self.sockPairs.set(pair.id, pair);
+			const nonblock = (flags & SOCK_NONBLOCK) !== 0;
+			pairInstall(proc, fdA, pair, 0, true, nonblock);
+			pairInstall(proc, fdB, pair, 1, true, nonblock);
+			self.socketpairStats.created += 1;
+			/* SOCK_CLOEXEC needs no bookkeeping: this adapter keeps the same
+			 * kernel fd row across execve (see sysFcntl), and the pair table
+			 * follows the process, so there is nothing to close on exec. */
+			void SOCK_CLOEXEC;
+			try {
+				const dv = new DataView(guestBytes().buffer);
+				dv.setInt32(sv, fdA, true);
+				dv.setInt32(sv + 4, fdB, true);
+			} catch (err) {
+				self.log(`[socketpair] sv write failed: ${err && err.message}`);
+				self._pairDropFd(proc, fdA);
+				self._pairDropFd(proc, fdB);
+				return BigInt(E.EFAULT);
+			}
+			return 0n;
+		}
+
 		function sysWrite(fd, ptrRaw, countRaw) {
 			noteSocketProgress(Number(BigInt.asIntN(32, BigInt(fd))));
 			const ptr = ptrOf(ptrRaw);
@@ -1654,6 +2228,8 @@ export class Runtime {
 			if (count === null) return BigInt(-E.EFAULT);
 			if (count === 0) return 0n;
 			if (!guestRangeOk(ptr, count)) return BigInt(-E.EFAULT);
+			const pairEp = pairEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
+			if (pairEp) return pairWrite(pairEp, ptr, count);
 			const src = guestBytes();
 			let done = 0;
 			while (done < count) {
@@ -1675,6 +2251,8 @@ export class Runtime {
 			if (count === null) return BigInt(-E.EFAULT);
 			if (count === 0) return 0n;
 			if (!guestRangeOk(ptr, count)) return BigInt(-E.EFAULT);
+			const pairEp = pairEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
+			if (pairEp) return pairRead(pairEp, ptr, count);
 			const ret = kernelCall(0, fd, S_DATA, Math.min(count, S_DATA_CAP));
 			if (ret > 0) {
 				const n = Math.min(ret, count);
@@ -2214,6 +2792,12 @@ export class Runtime {
 			const len = lenOf(lenRaw);
 			if (buf === null || len === null) return BigInt(-E.EFAULT);
 			if (!guestRangeOk(buf, len)) return BigInt(-E.EFAULT);
+			const pairEp = pairEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
+			if (pairEp) {
+				/* send(2)/sendto(2) on a connected SOCK_STREAM pair end is a
+				 * write: the pair has no destination address to honour. */
+				return pairWrite(pairEp, buf, len);
+			}
 			let addr = 0;
 			let addrLen = 0;
 			if (BigInt.asUintN(64, BigInt(addrRaw)) !== 0n ||
@@ -2249,6 +2833,22 @@ export class Runtime {
 			const len = lenOf(lenRaw);
 			if (buf === null || len === null) return BigInt(-E.EFAULT);
 			if (!guestRangeOk(buf, len)) return BigInt(-E.EFAULT);
+			const pairEp = pairEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
+			if (pairEp) {
+				/* recv(2)/recvfrom(2) on a connected pair end is a read.  A
+				 * caller that passed an address buffer gets a zero-length name
+				 * (the pair has no peer address), which is what Linux reports
+				 * for a connected AF_UNIX socketpair. */
+				const n = pairRead(pairEp, buf, len);
+				if (BigInt.asUintN(64, BigInt(addrLenPtrRaw)) !== 0n) {
+					const lenp = ptrOf(addrLenPtrRaw);
+					if (lenp === null) return BigInt(-E.EFAULT);
+					if (guestRangeOk(lenp, 4)) {
+						new DataView(guestBytes().buffer).setUint32(lenp, 0, true);
+					}
+				}
+				return n;
+			}
 			const hasAddr = BigInt.asUintN(64, BigInt(addrRaw)) !== 0n;
 			const hasLen = BigInt.asUintN(64, BigInt(addrLenPtrRaw)) !== 0n;
 			const addr = hasAddr ? ptrOf(addrRaw) : 0;
@@ -2266,8 +2866,47 @@ export class Runtime {
 					guestBytes().subarray(addr, addr + Math.min(guestAddrLen, 128)), S_SOCKADDR);
 				new DataView(kernelMem().buffer).setUint32(S_SOCKLEN, guestAddrLen, true);
 			}
-			const ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
+			let ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
 				lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
+			/* ---- a blocking recvfrom that a timer interrupts ----------------
+			 * A browser socket has no blocking read: the net worker waits its
+			 * own bounded time (ICMP_RAW_RECV_WAIT_MS) and reports -EAGAIN.
+			 * Linux's blocking recvfrom instead sleeps until data arrives *or a
+			 * signal interrupts it*, returning -EINTR.  BusyBox ping depends on
+			 * that difference: it prints "recvfrom: Resource temporarily
+			 * unavailable" for anything but EINTR (networking/ping.c), so
+			 * -EAGAIN in the one-second gap between probes is a diagnostic the
+			 * user should never see.
+			 *
+			 * So: when this process has an armed ITIMER_REAL, keep waiting in
+			 * the same bounded rounds the worker uses, raising the timer at each
+			 * round, and report -EINTR once it fires (the runtime then runs the
+			 * guest's SIGALRM handler, exactly as it does for ^C).  Without an
+			 * armed timer nothing changes -- one bounded wait, then the same
+			 * -EAGAIN a non-blocking or timer-less caller already gets, so this
+			 * can never turn a poll-driven loop into a spin.
+			 */
+			if (ret === E.EAGAIN && self._timerRemainingMs(self.currentProc) > 0) {
+				const timer = self._timerOf(self.currentProc);
+				const now = Date.now();
+				const guard = Math.min(now + MAX_TIMED_RECV_MS, timer.deadline + 1000);
+				for (;;) {
+					self._checkInterrupt('recvfrom');
+					if (self._signalWantsEintr()) {
+						ret = E.EINTR;
+						self.timerStats.interrupted += 1;
+						break;
+					}
+					/* One-shot expiry (or a disarm) ends the wait: with
+					 * nothing left to interrupt it, the honest answer is the
+					 * worker's own EAGAIN. */
+					if (!(self._timerRemainingMs(self.currentProc) > 0)) break;
+					if (Date.now() >= guard) break;
+					ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
+						lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
+					if (ret !== E.EAGAIN) break;
+				}
+			}
 			if (ret > 0) {
 				guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + ret), buf);
 			}
@@ -2841,11 +3480,20 @@ export class Runtime {
 			let live = 0;
 			let control = 0;
 			const socketIds = [];
+			const pairRows = [];
 			for (let i = 0; i < nfds; i += 1) {
 				const fd = pfd.getInt32(fds + i * 8, true);
 				if (fd < 0) continue;
 				live += 1;
 				if (self._isControlSocket(fd)) control += 1;
+				const ep = pairEndAt(fd);
+				if (ep) {
+					/* Adapter-owned socketpair end: no kernel row exists at
+					 * this number, so it is polled here (see the socketpair
+					 * block) and removed from the copy the kernel sees. */
+					pairRows.push({ i, fd, ep, events: pfd.getInt16(fds + i * 8 + 4, true) });
+					continue;
+				}
 				if (isSocketFd(fd)) socketIds.push(fd);
 			}
 			/* Identity of the socket part of this wait set: the watchdog only
@@ -2863,17 +3511,68 @@ export class Runtime {
 				return 0n;
 			}
 			if (bytes > 0) kernelMem().set(guestBytes().subarray(fds, fds + bytes), S_DATA);
-			self._pollCtx = {
-				nfds,
-				timeout: Number(BigInt.asIntN(32, BigInt(timeoutRaw))),
-			};
+			/* Hide the pair rows from the kernel: fd -1 is poll(2)'s "ignore
+			 * this entry", so a number the kernel has no object for cannot
+			 * turn into POLLNVAL/-EBADF for the caller. */
+			if (pairRows.length > 0) {
+				const kdv = new DataView(kernelMem().buffer);
+				for (const r of pairRows) kdv.setInt32(S_DATA + r.i * 8, -1, true);
+			}
+			const countPairReady = () => pairRows.reduce(
+				(n, r) => n + (pairRevents(r.ep, r.events) ? 1 : 0), 0);
+			let pairReady = countPairReady();
+			const pairTimeoutMs = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
+			const kernelRows = live - pairRows.length;
 			let ret;
-			try {
-				ret = kernelCall(7, fds === 0 ? 0 : S_DATA, nfds, timeoutRaw);
-			} finally {
-				self._pollCtx = null;
+			if (kernelRows === 0 && pairRows.length > 0) {
+				/* Nothing but pair ends: this is BusyBox's TLS copier waiting
+				 * for the other side of its pipe, so run the peer and retry
+				 * instead of pretending a descriptor that will never be ready
+				 * was polled.  A 0 ms probe never waits, and a wait that ends
+				 * with nothing ready spends the timeout the caller asked for
+				 * (the same rule the control-socket branch follows), so its
+				 * clock-based deadline stays reachable. */
+				bump(7);
+				if (pairReady === 0 && pairTimeoutMs !== 0) {
+					const why = self._pairWaitReady(self.currentProc,
+						() => countPairReady() > 0, 'poll');
+					pairReady = countPairReady();
+					if (pairReady === 0) {
+						if (pairTimeoutMs > 0) pollSpendVirtualTime(pairTimeoutMs);
+						else pollSpendVirtualTime(250);
+						return why === 'intr' ? BigInt(E.EINTR) : 0n;
+					}
+				}
+				ret = 0;
+			} else {
+				self._pollCtx = {
+					nfds,
+					timeout: pairTimeoutMs,
+				};
+				try {
+					/* A ready pair row means the wait is already over: ask the
+					 * kernel for a 0 ms readiness probe over its own rows. */
+					ret = kernelCall(7, fds === 0 ? 0 : S_DATA, nfds,
+						pairReady > 0 ? 0n : timeoutRaw);
+				} finally {
+					self._pollCtx = null;
+				}
 			}
 			if (ret > 0 && bytes > 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + bytes), fds);
+			/* The kernel's copy had the pair rows blanked (and a copy-back
+			 * would otherwise hand the guest -1 for them), so restore their
+			 * request fields and write the adapter's own revents. */
+			let pairMarked = 0;
+			if (pairRows.length > 0) {
+				const gdv = new DataView(guestBytes().buffer);
+				for (const r of pairRows) {
+					gdv.setInt32(fds + r.i * 8, r.fd, true);
+					gdv.setInt16(fds + r.i * 8 + 4, r.events, true);
+					const rev = pairRevents(r.ep, r.events);
+					gdv.setInt16(fds + r.i * 8 + 6, rev, true);
+					if (rev) pairMarked += 1;
+				}
+			}
 			let marked = 0;
 			if (control > 0 && ret >= 0) {
 				/* Mixed set: the kernel's revents are in the guest array and
@@ -2888,7 +3587,7 @@ export class Runtime {
 					marked += 1;
 				}
 			}
-			const total = ret + marked;
+			const total = ret + marked + pairMarked;
 			/* A socket wait set that answered "timeout" has to spend that
 			 * time too, for the same reason the control-socket branch above
 			 * does: a 0 return *is* the statement "your deadline expired", and
@@ -2984,9 +3683,38 @@ export class Runtime {
 		const F_DUPFD = 0;
 		const F_GETFD = 1;
 		const F_SETFD = 2;
+		/* File status flags: the kernel answers these for its own fds, so they
+		 * only need names here for the socketpair ends below. */
+		const F_GETFL = 3;
+		const F_SETFL = 4;
 		const F_DUPFD_CLOEXEC = 1030;
 		function sysFcntl(fd, cmdRaw, argRaw) {
 			const cmd = Number(BigInt.asIntN(32, BigInt(cmdRaw)));
+			/* A socketpair end has no kernel row, so the kernel would answer
+			 * -EBADF for every command.  Answer the four that matter for a
+			 * descriptor the guest can actually hold: duplicate it, report the
+			 * (per-end, shared by dup) file status flags, and set O_NONBLOCK.
+			 * Everything else keeps the kernel's honest failure. */
+			const pairEp = pairEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
+			if (pairEp) {
+				if (cmd === F_DUPFD || cmd === F_DUPFD_CLOEXEC) {
+					return pairDup(Number(BigInt.asIntN(32, BigInt(fd))), null);
+				}
+				/* F_GETFD/F_SETFD: FD_CLOEXEC is not tracked (the adapter keeps
+				 * the same kernel fd row across execve), exactly like the
+				 * non-pair path below. */
+				if (cmd === F_GETFD || cmd === F_SETFD) return 0n;
+				if (cmd === F_GETFL) {
+					const O_RDWR = 2;
+					return BigInt(O_RDWR | (pairEp.nonblock ? O_NONBLOCK : 0));
+				}
+				if (cmd === F_SETFL) {
+					const arg = Number(BigInt.asIntN(32, BigInt(argRaw)));
+					pairEp.nonblock = (arg & O_NONBLOCK) !== 0;
+					return 0n;
+				}
+				return BigInt(E.EBADF);
+			}
 			if (cmd === F_DUPFD || cmd === F_DUPFD_CLOEXEC) {
 				return BigInt(kernelCall(32, fd));
 			}
@@ -3028,6 +3756,108 @@ export class Runtime {
 			const ret = kernelCall(230, clk, flags, S_AUX, rem ? S_AUX + 16 : 0);
 			if (ret === 0 && rem) guestBytes().set(kernelMem().subarray(S_AUX + 16, S_AUX + 32), rem);
 			return BigInt(ret);
+		}
+
+		/* ---- interval timers: setitimer(38) / getitimer(36) / alarm(37) ----
+		 * x86-64 LP64 `struct itimerval` is two `struct timeval`s of two
+		 * 64-bit fields each: { it_interval, it_value } = 32 bytes, at
+		 * {tv_sec, tv_usec} = {+0, +8}.  The guest pointer is a soft-MMU
+		 * offset here, so the struct is read/written through guestBytes().
+		 * The clock itself lives in the adapter (_timerSet/_fireDueTimers);
+		 * the values below only marshal Linux's ABI onto it. */
+		const ITIMERVAL_SIZE = 32;
+		const TIMEVAL_SIZE64 = 16;
+
+		function readTimevalMs(dv, off) {
+			/* Clamp to the host's honest range instead of letting a giant
+			 * tv_sec become an Infinity deadline. */
+			const sec = Number(dv.getBigInt64(off, true));
+			const usec = Number(dv.getBigInt64(off + 8, true));
+			if (!Number.isFinite(sec) || !Number.isFinite(usec)) return MAX_TIMER_MS;
+			const ms = sec * 1000 + usec / 1000;
+			if (!Number.isFinite(ms) || ms > MAX_TIMER_MS) return MAX_TIMER_MS;
+			return Math.max(0, ms);
+		}
+
+		function writeTimevalMs(dv, off, ms) {
+			const total = Math.max(0, Math.round(Number.isFinite(ms) ? ms : 0));
+			dv.setBigInt64(off, BigInt(Math.floor(total / 1000)), true);
+			dv.setBigInt64(off + 8, BigInt((total % 1000) * 1000), true);
+		}
+
+		/* ITIMER_REAL(0) is timed; ITIMER_VIRTUAL(1) and ITIMER_PROF(2) count
+		 * CPU time, which this cooperative host cannot measure, so they are
+		 * refused honestly (-ENOSYS, named in the log) instead of firing at a
+		 * moment that has nothing to do with the guest's CPU usage. */
+		function timerWhich(raw) {
+			const which = Number(BigInt.asIntN(32, BigInt(raw)));
+			if (which === 0) return { which };
+			if (which === 1 || which === 2) {
+				self.timerStats.refused += 1;
+				self.log(`[timer] ITIMER_${which === 1 ? 'VIRTUAL' : 'PROF'} refused: ` +
+					'this host has no per-process CPU-time clock (-ENOSYS)');
+				return { err: E.ENOSYS };
+			}
+			return { err: E.EINVAL };
+		}
+
+		function sysSetitimer(whichRaw, newRaw, oldRaw) {
+			const picked = timerWhich(whichRaw);
+			if (picked.err) return BigInt(picked.err);
+			if (BigInt.asUintN(64, BigInt(newRaw)) === 0n) return BigInt(E.EFAULT);
+			const newPtr = ptrOf(newRaw);
+			if (newPtr === null || !guestRangeOk(newPtr, ITIMERVAL_SIZE)) {
+				return BigInt(E.EFAULT);
+			}
+			let oldPtr = 0;
+			if (BigInt.asUintN(64, BigInt(oldRaw)) !== 0n) {
+				oldPtr = ptrOf(oldRaw);
+				if (oldPtr === null) return BigInt(E.EFAULT);
+				if (!guestRangeOk(oldPtr, ITIMERVAL_SIZE)) return BigInt(E.EFAULT);
+			}
+			const dv = new DataView(guestBytes().buffer);
+			const intervalMs = readTimevalMs(dv, newPtr);
+			const valueMs = readTimevalMs(dv, newPtr + TIMEVAL_SIZE64);
+			const proc = self.currentProc;
+			/* An interval timer belongs to a process; without one there is
+			 * nothing to attach it to (and nothing that could receive the
+			 * SIGALRM), so say so instead of arming an orphan. */
+			if (!proc) return BigInt(E.EINVAL);
+			const timer = proc.itimerReal;
+			const prevInterval = timer ? timer.interval : 0;
+			const prevRemaining = self._timerRemainingMs(proc);
+			self._timerSet(proc, valueMs, intervalMs);
+			if (oldPtr) {
+				/* setitimer(2) reports the *previous* setting: the time that
+				 * was left, and the interval it would have repeated at. */
+				writeTimevalMs(dv, oldPtr, prevInterval);
+				writeTimevalMs(dv, oldPtr + TIMEVAL_SIZE64, prevRemaining);
+			}
+			return 0n;
+		}
+
+		function sysGetitimer(whichRaw, curRaw) {
+			const picked = timerWhich(whichRaw);
+			if (picked.err) return BigInt(picked.err);
+			const cur = ptrOf(curRaw);
+			if (cur === null || !guestRangeOk(cur, ITIMERVAL_SIZE)) {
+				return BigInt(E.EFAULT);
+			}
+			const proc = self.currentProc;
+			const timer = proc ? proc.itimerReal : null;
+			const dv = new DataView(guestBytes().buffer);
+			writeTimevalMs(dv, cur, timer ? timer.interval : 0);
+			writeTimevalMs(dv, cur + TIMEVAL_SIZE64, self._timerRemainingMs(proc));
+			return 0n;
+		}
+
+		/* alarm(2) is setitimer(ITIMER_REAL) with it_interval = 0, and returns
+		 * the seconds that were left on the previous alarm (rounded up). */
+		function sysAlarm(secRaw) {
+			const sec = Number(BigInt.asUintN(32, BigInt(secRaw)));
+			const previousMs = self._timerSet(
+				self.currentProc, sec > 0 ? sec * 1000 : 0, 0);
+			return BigInt(previousMs > 0 ? Math.ceil(previousMs / 1000) : 0);
 		}
 
 		function sysGetrandom(bufRaw, lenRaw, flagsRaw) {
@@ -3236,6 +4066,10 @@ export class Runtime {
 				case 49: return sysBind(a[0], a[1], a[2]);
 				case 51: return sysGetsockname(a[0], a[1], a[2]);
 				case 52: return sysGetpeername(a[0], a[1], a[2]);
+				/* socketpair(53): built host-side, never forwarded to the
+				 * kernel (which rejects 53 outright).  See the socketpair
+				 * block above sysWrite(). */
+				case 53: return sysSocketpair(a[0], a[1], a[2], a[3]);
 				/* Server sockets are a documented browser boundary: the relay
 				 * protocol is client-only, so a socket fd gets the adapter's
 				 * honest -ENOSYS instead of a kernel round trip that can only
@@ -3256,6 +4090,12 @@ export class Runtime {
 				case 271: return sysPoll(a[0], a[1], a[2]);
 				case 72: return sysFcntl(a[0], a[1], a[2]);
 				case 35: return sysNanosleep(a[0], a[1]);
+				/* Interval timers: ITIMER_REAL is the one this host can time
+				 * honestly (see _fireDueTimers).  BusyBox ping schedules probes
+				 * 2..N from the SIGALRM handler these arm. */
+				case 36: return sysGetitimer(a[0], a[1]);
+				case 37: return sysAlarm(a[0]);
+				case 38: return sysSetitimer(a[0], a[1], a[2]);
 				case 230: return sysClockNanosleep(a[0], a[1], a[2], a[3]);
 				case 318: return sysGetrandom(a[0], a[1], a[2]);
 				case 63: return sysUname(a[0]);
@@ -3274,6 +4114,15 @@ export class Runtime {
 					/* The adapter's name record dies with the descriptor:
 					 * a later open()/socket() may reuse the number. */
 					self._forgetSockName(fd);
+					/* socketpair end: close *this process's* copy.  The pair
+					 * object's reference count is what decides EOF/EPIPE for
+					 * the surviving end, and the descriptor number itself goes
+					 * back to the pool only when the whole pair dies. */
+					if (pairEndAt(fd)) {
+						bump(3);
+						self._pairDropFd(self.currentProc, fd);
+						return 0n;
+					}
 					if (self._isControlSocket(fd)) {
 						/* Adapter-owned socket: close it and give the pool slot
 						 * back (the kernel never marked it, so there is no
@@ -3283,8 +4132,16 @@ export class Runtime {
 					}
 					return BigInt(kernelCall(3, a[0]));
 				}
-				case 32: return BigInt(kernelCall(32, a[0]));
-				case 33: return BigInt(kernelCall(33, a[0], a[1]));
+				case 32: {
+					const dup = pairDup(Number(BigInt.asIntN(32, a[0])), null);
+					return dup === null ? BigInt(kernelCall(32, a[0])) : dup;
+				}
+				case 33: {
+					const dup = pairDup(Number(BigInt.asIntN(32, a[0])),
+						Number(BigInt.asIntN(32, a[1])));
+					return dup === null
+						? BigInt(kernelCall(33, a[0], a[1])) : dup;
+				}
 				case 22: return sysPipe2(a[0], 0);
 				case 293: return sysPipe2(a[0], a[1]);
 				case 292:
@@ -3323,7 +4180,8 @@ export class Runtime {
 			}
 		};
 
-		/* X4d env imports: argv/envp for the exec-capable lift, plus the
+
+				/* X4d env imports: argv/envp for the exec-capable lift, plus the
 		 * fork/wait4/execve bridge.  A non-fork build imports none of these,
 		 * so the same host accepts both module shapes. */
 		const copyHostString = (str, dstRaw, capRaw) => {
@@ -3452,6 +4310,15 @@ export class Runtime {
 			forkRequests: [],
 			forkReturn: spec.forkReturn || 0,
 			asyncBuf: 0,
+			/* socketpair(2) descriptors of *this* process (fd -> { pair, end,
+			 * nonblock }).  Per process, not global, like the kernel's own fd
+			 * rows: fork copies the table, close(2) is per process, and the
+			 * shared pair object carries the reference counts. */
+			pairFds: new Map(),
+			/* True while this process sits inside a pair wait (see
+			 * _pairWaitReady): a nested wait is refused so two blocked
+			 * processes cannot recurse into each other's scheduler loop. */
+			pairWait: false,
 			/* Signal-engine identity.  pid 1 is the session/shell: it owns the
 			 * terminal.  A direct child of the shell becomes its own process
 			 * group (the documented minimum job model -- this kernel has no
@@ -3789,6 +4656,16 @@ export class Runtime {
 			sid: proc.sid | 0,
 		});
 		next.children = proc.children;
+		/* execve(2) disarms interval timers (POSIX: the new image starts with
+		 * none).  `next` is a fresh process record, so it already has no
+		 * timer; the explicit clear documents the rule and keeps it true if
+		 * the replacement ever starts sharing parent state. */
+		next.itimerReal = null;
+		/* execve(2) keeps every descriptor that is not close-on-exec, and this
+		 * adapter has no exec-time close list (see sysFcntl's FD_CLOEXEC note),
+		 * so the replacement process takes the parent's pair table as is -- no
+		 * reference bump: it is the same descriptors, not a copy. */
+		next.pairFds = proc.pairFds || new Map();
 		proc.state = 'replaced';
 		proc.replacedBy = next;
 		/* The kernel row (fd table + signal row) now belongs to the
@@ -3811,6 +4688,14 @@ export class Runtime {
 	_releaseProcessKernelFds(proc) {
 		if (!proc || proc.kernelFdsReleased) return;
 		proc.kernelFdsReleased = true;
+		/* A process that exits without closing its socketpair ends still closes
+		 * them (Linux closes every descriptor at exit), which is what gives the
+		 * surviving end its EOF.  Do it before the kernel row is recycled so a
+		 * blocked peer sees the hang-up, not a stale reference. */
+		this._releasePairFds(proc);
+		/* Linux drops a process's interval timers when it exits: a dead pid must
+		 * never keep a deadline that would fire into a recycled slot. */
+		this._timerDisarm(proc);
 		/* Unregister the pid from the kernel's signal pid->slot table before
 		 * the fd row is recycled; otherwise a dead pid would keep matching a
 		 * reused slot (the kernel documents set_ids(slot,0,0,0) for this). */
@@ -4101,6 +4986,21 @@ export class Runtime {
 					forePgrp: 0,
 					sid: proc.sid | 0,
 				});
+				/* fork(2) does NOT inherit interval timers (POSIX: the child
+				 * starts with all three disarmed, the parent keeps its own).
+				 * `child` is a fresh process record, so it has none; the
+				 * explicit clear pins the rule. */
+				child.itimerReal = null;
+				/* fork(2) inherits the parent's open descriptors, socketpair
+				 * ends included: the child gets its own copy of the table
+				 * (same numbers, same ends) and every end gains one reference,
+				 * so `close(sp[1])` in the parent leaves the child's sp[1]
+				 * usable and the pair only reaches EOF when *both* processes
+				 * have let go.  The pair object itself is shared, which is what
+				 * a real AF_UNIX pair does across fork. */
+				child.pairFds = new Map(proc.pairFds || []);
+				for (const ep of child.pairFds.values()) ep.pair.refs[ep.end] += 1;
+				this.socketpairStats.ends += child.pairFds.size;
 				/* fork(2) inherits the parent's cwd.  The VFS keys cwd by pid
 				 * (one shell per process), so the child must be given its own
 				 * copy of the parent row; execve keeps the pid, so a
@@ -4697,11 +5597,40 @@ export class Runtime {
 				ttySignalRaises: (this.tty && Number.isInteger(this.tty.signalRaises))
 					? this.tty.signalRaises : null,
 			},
+			/* Interval timers: what the host really did with setitimer(38)/
+			 * getitimer(36)/alarm(37).  `fired` counts expiries that became a
+			 * pending SIGALRM; `interrupted` the blocking recvfrom calls that
+			 * reported -EINTR because of one. */
+			timers: { ...this.timerStats },
+			/* socketpair(2): the adapter-owned pair objects and what the
+			 * blocking wait really had to do.  `blocked` counts waits that had
+			 * a peer to run, `stepped` the child steps taken inside them,
+			 * `timeouts` the ones that ended in -EAGAIN at PAIR_BLOCK_MS, and
+			 * `openEnds` the descriptors currently installed across all
+			 * processes (after fork the same pair is held twice, so 2 per pair
+			 * until a close drops one copy). */
+			socketpair: {
+				...this.socketpairStats,
+				openPairs: this.sockPairs.size,
+				openEnds: [...this.processes.values()].reduce(
+					(n, p) => n + (p.pairFds ? p.pairFds.size : 0), 0),
+				blockMs: PAIR_BLOCK_MS,
+				capBytes: PAIR_CAP,
+			},
 			processes: [...this.processes.values()].map((p) => ({
 				pid: p.pid, ppid: p.ppid, kernelSlot: p.kernelSlot,
 				pgrp: p.pgrp, forePgrp: p.forePgrp,
 				state: p.state, exitCode: p.exitCode, trap: p.trap,
 				argv: p.argv,
+				/* ITIMER_REAL is the only interval timer this host runs (see
+				 * _fireDueTimers); reporting it per process is what lets a test
+				 * state the fork/execve/exit policy instead of guessing. */
+				itimerReal: p.itimerReal ? {
+					armed: !!p.itimerReal.deadline,
+					remainingMs: Math.max(0, (p.itimerReal.deadline || 0) - Date.now()),
+					intervalMs: p.itimerReal.interval,
+					expiries: p.itimerReal.expiries,
+				} : null,
 				/* 0 once the child has been reaped and its image retired. */
 				memoryBytes: p.memory ? p.memory.buffer.byteLength : 0,
 				mmu: p.mmu && p.mmu.present ? 'soft' : 'none',

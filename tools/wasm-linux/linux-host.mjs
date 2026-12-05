@@ -156,6 +156,12 @@ const WINSIZE_SIZE = 8;
 const TIMESPEC64_SIZE = 16;
 const TIMESPEC32_SIZE = 8;
 const TIMEVAL_SIZE = 16;
+/* struct itimerval in the pinned wasm32 sysroot: it_interval + it_value of
+ * struct timeval, and this ILP32 build has 32-bit time_t / suseconds_t, so
+ * the whole struct is 16 bytes (tv_sec@0, tv_usec@4, tv_sec@8, tv_usec@12).
+ * Measured, not assumed: BusyBox ping's one-second probe timer arrives as
+ * { 0, 0, 1, 0 } -- it_value.tv_sec = 1 at offset 8. */
+const ITIMERVAL_SIZE = 16;
 const POLLFD_SIZE = 8;
 const IOVEC_SIZE = 8;
 const RLIMIT64_SIZE = 16;
@@ -175,6 +181,7 @@ const UC_SIGMASK = 40; // offsetof(ucontext_t, uc_sigmask) in the pinned sysroot
 const SA_SIGINFO = 0x00000004;
 const SA_RESTORER = 0x04000000;
 const SI_USER = 0;
+const SIGALRM = 14; // the one signal an ITIMER_REAL expiry raises
 /* SA_RESTART/SA_NODEFER/SA_RESETHAND are harmless for synchronous delivery;
  * SA_ONSTACK/SA_SIGINFO-without-table etc. are validated where relevant.
  * SA_RESTORER is set by musl itself and is required for the wasm32 restorer. */
@@ -494,9 +501,18 @@ function procIno(guestPath) {
 	return (h >>> 0) & 0x7fffffff || 1;
 }
 
-function procfsMemoryBytes(p) {
+/*
+ * Resident bytes billed for one guest process: its actual wasm linear memory.
+ * A reaped child has already had its runtime released (retireProcessRuntime in
+ * sysWaitStatus), so `ex` is gone and it bills nothing -- the same as a zombie
+ * that has been waited for.  The null checks are deliberate: if the runtime
+ * were ever left behind, this still returns its real size, so a gate that sums
+ * it over host.processes catches the leak.  Exported for those gates.
+ */
+export function procfsMemoryBytes(p) {
 	try {
-		const mem = p.ex?.[p.memoryExport.name];
+		if (!p || !p.ex || !p.memoryExport) return 0;
+		const mem = p.ex[p.memoryExport.name];
 		return mem ? mem.buffer.byteLength : 0;
 	} catch {
 		return 0;
@@ -854,6 +870,31 @@ function createProcfs(host) {
 	return { lookup, info, GUEST_MEM_TOTAL };
 }
 
+/*
+ * vfs.resolve() computes AT_FDCWD host paths from the cwd components but
+ * forgets to prefix them (only dirfd-relative paths keep their base).  Git's
+ * enter_repo() chdir()s into /src/.git and then stats "./HEAD"; spawned
+ * upload-pack processes need cwd-relative names to work for the pipe-driven
+ * clone to reach the real repository.
+ *
+ * This lives at module scope on purpose: a per-process Vfs is kept for the
+ * lifetime of its zombie record (cwd/fd semantics), so a wrapper created
+ * inside makeProcess() would keep that process's whole closure context --
+ * including its WebAssembly.Instance and linear memory -- reachable from
+ * host.processes.  Nothing here references per-process state.
+ */
+function installCwdRelativeResolve(vfs) {
+	const baseResolve = vfs.resolve.bind(vfs);
+	vfs.resolve = (dirfd, raw, options) => {
+		if (typeof raw === 'string' && !raw.startsWith('/') &&
+			(dirfd === AT_FDCWD || dirfd === undefined || dirfd === null)) {
+			const cwd = vfs.getcwd();
+			raw = cwd === '/' ? '/' + raw : cwd + '/' + raw;
+		}
+		return baseResolve(dirfd, raw, options);
+	};
+}
+
 
 /**
  * Run a wasm32-linux module under the `linux.syscall` host.
@@ -881,6 +922,12 @@ function createProcfs(host) {
  *   Only an instrumented module (H1: one `env.__budget` check per loop back
  *   edge) can honour it while the guest spins; an uninstrumented one keeps
  *   running because wasm cannot be preempted.
+ * @param {object} [options.hostSink] diagnostics object for Node gates.
+ *   runWasm stores the live `host` (the guest process table) on it and adds
+ *   `probeWait4(waiter, pid)` (the real wait-status scan, for reaped pids
+ *   only); if the caller defines `sink.onReap(child, waiter)` it is called
+ *   once after every wait4 reap.  `tools/wasm-linux/check-mem-steady.mjs`
+ *   uses this to measure per-process memory without a second runtime copy.
  * @returns {number} process exit code requested by the guest
  */
 export function runWasm(wasmPath, options = {}) {
@@ -910,6 +957,12 @@ export function runWasm(wasmPath, options = {}) {
 		: null;
 	const budgetSink = options.budgetSink && typeof options.budgetSink === 'object'
 		? options.budgetSink
+		: null;
+	/* Diagnostics-only sink (see options.hostSink).  It never changes guest
+	 * behaviour: the host object is stored for inspection and onReap/probe
+	 * are optional callbacks a gate may provide. */
+	const hostSink = options.hostSink && typeof options.hostSink === 'object'
+		? options.hostSink
 		: null;
 	const moduleCache = new Map(); // hostPath -> { size, mtimeMs, bytes, module, kind }
 
@@ -1055,6 +1108,13 @@ export function runWasm(wasmPath, options = {}) {
 
 	const procfs = createProcfs(host);
 	vfs.procfs = procfs;
+	if (hostSink) {
+		hostSink.host = host;
+		/* The real wait4 scan, not a copy of it: gates ask what wait4(pid)
+		 * returns *now*.  Call it only for an already-reaped pid -- a live
+		 * child would run the pump/unwind path. */
+		hostSink.probeWait4 = (waiter, pid) => sysWaitStatus(waiter, pid, 0, 0);
+	}
 
 	/* ---- optional network bridge ----------------------------------------- */
 	/*
@@ -1429,6 +1489,29 @@ export function runWasm(wasmPath, options = {}) {
 		return proc;
 	}
 
+	/*
+	 * A reaped child can never run guest code again.  Its pid, exit status,
+	 * comm/argv and the record itself stay in host.processes (POSIX zombie
+	 * semantics: wait4(-1), /proc bookkeeping and the parent's children list
+	 * still see it), but the wasm runtime behind it -- the instance, its
+	 * exports, `_start`, the /proc/<pid>/maps closure and any fork/wait/pipe
+	 * snapshot of its linear memory -- is unreachable.  Dropping those
+	 * references is what actually frees the per-process linear memory
+	 * (~ASYNCIFY_SCRATCH + heap headroom + image); nothing else ever reads
+	 * them once the child is reaped.
+	 */
+	function retireProcessRuntime(child) {
+		child.instance = null;
+		child.ex = null;
+		child.start = null;
+		child.guestMaps = null;
+		child.memoryExport = null;
+		child.snapshot = null;
+		child.waitSnapshot = null;
+		child.pipeBlockSnapshot = null;
+		child.inetBlockSnapshot = null;
+	}
+
 	/** Reap a finished child and write the Linux wait status into guest memory. */
 	function sysWaitStatus(proc, pid, statusPtr, options) {
 		pid = asI32(pid);
@@ -1465,6 +1548,13 @@ export function runWasm(wasmPath, options = {}) {
 			}
 		}
 		child.reaped = true;
+		/* Reap is the only point where the runtime is released: the child
+		 * exited earlier (runProcess marked it 'done'), and a zombie that has
+		 * not been waited yet must stay resolvable for wait4. */
+		retireProcessRuntime(child);
+		if (hostSink && typeof hostSink.onReap === 'function') {
+			try { hostSink.onReap(child, proc); } catch { /* diagnostics */ }
+		}
 		if (statusPtr) {
 			const mem = proc.ex[proc.memoryExport.name].buffer;
 			if (asU32(statusPtr) + 4 > mem.byteLength) return -E.EFAULT;
@@ -1710,22 +1800,9 @@ export function runWasm(wasmPath, options = {}) {
 		const imports = WebAssembly.Module.imports(module);
 		const exports = WebAssembly.Module.exports(module);
 		const vfs = spec.vfs;
-		// vfs.resolve() computes AT_FDCWD host paths from the cwd components
-		// but forgets to prefix them (only dirfd-relative paths keep their
-		// base).  Git's enter_repo() chdir()s into /src/.git and then stats
-		// "./HEAD"; spawned upload-pack processes need cwd-relative names to
-		// work for the pipe-driven clone to reach the real repository.
-		{
-			const baseResolve = vfs.resolve.bind(vfs);
-			vfs.resolve = (dirfd, raw, options) => {
-				if (typeof raw === 'string' && !raw.startsWith('/') &&
-					(dirfd === AT_FDCWD || dirfd === undefined || dirfd === null)) {
-					const cwd = vfs.getcwd();
-					raw = cwd === '/' ? '/' + raw : cwd + '/' + raw;
-				}
-				return baseResolve(dirfd, raw, options);
-			};
-		}
+		// cwd-relative AT_FDCWD lookups keep working without capturing this
+		// process's closure context (see installCwdRelativeResolve).
+		installCwdRelativeResolve(vfs);
 		const argv = spec.argv;
 		const guestEnv = spec.env;
 		const memoryExport = exports.find((e) => e.kind === 'memory');
@@ -1748,6 +1825,11 @@ export function runWasm(wasmPath, options = {}) {
 			pendingSignals: new Set(), // blocked signals waiting for an unmask
 			signalTableExport: tableExport ?? null,
 			signalFrame: null, // lazily allocated guest signal frame
+			// ITIMER_REAL only (see sysSetitimer).  A fresh image starts with
+			// no timer: fork(2) does not inherit interval timers and execve(2)
+			// disarms them (POSIX), and every one of those paths builds its
+			// process here, so no fork/exec site has to clear this.
+			itimerReal: null,
 			// A guest handler that used longjmp() traps (see deliverSignal):
 			// the interrupted TTY read is resumed with one synthetic newline so
 			// the guest's command loop starts a fresh line and re-prompts.
@@ -2293,10 +2375,41 @@ export function runWasm(wasmPath, options = {}) {
 		return queued < 0 ? queued : len;
 	}
 
+	/* How long one raw-ICMP recvfrom may wait for an armed ITIMER_REAL, and
+	 * how often it re-checks.  Bounded on purpose: the timer is the only thing
+	 * that can end such a wait, so after it fires the call returns EINTR. */
+	const ICMP_TIMED_WAIT_MS = 10_000;
+	const ICMP_TIMED_POLL_MS = 20;
+
 	function icmpRecvInto(desc, ptr, len, srcPtr, addrlenPtr, nonblock) {
 		if (desc.shutRD) return 0;
 		if (desc.queue.length === 0) {
-			pump(() => desc.queue.length > 0 || desc.shutRD);
+			/*
+			 * With an armed ITIMER_REAL this is a *blocking* read, like real
+			 * Linux: BusyBox ping arms its probe timer and then waits in
+			 * recvfrom, and a host that answers would-block immediately makes
+			 * it print "recvfrom: Resource temporarily unavailable" once per
+			 * poll instead of waiting for the next probe's reply.  The wait is
+			 * bounded by the timer (which is also the only thing allowed to
+			 * end it) and fires SIGALRM through fireDueTimers(), the same
+			 * signal path as ^C.  With no timer armed nothing changes.
+			 */
+			const until = Date.now() + Math.min(
+				timerRemainingMs(proc) + 1000, ICMP_TIMED_WAIT_MS);
+			/* Armed means "has a deadline", not "time is left": a wait that
+			 * ended on a spent deadline would return would-block instead of
+			 * the EINTR the timer is supposed to raise. */
+			const armed = () => !!(proc.itimerReal && proc.itimerReal.deadline);
+			while (!nonblock && !icmpNonblock(desc) && armed() &&
+				desc.queue.length === 0 && !desc.shutRD && Date.now() < until) {
+				if (fireDueTimers() > 0) return -E.EINTR;
+				pump(() => desc.queue.length > 0 || desc.shutRD);
+				if (desc.queue.length > 0 || desc.shutRD) break;
+				sleepMs(ICMP_TIMED_POLL_MS);
+			}
+			if (desc.queue.length === 0) {
+				pump(() => desc.queue.length > 0 || desc.shutRD);
+			}
 			if (desc.queue.length === 0) {
 				if (nonblock || icmpNonblock(desc)) return -E.EAGAIN;
 				// sendto() already waited for the bridge and queued its reply,
@@ -3240,6 +3353,177 @@ export function runWasm(wasmPath, options = {}) {
 		dv.setBigInt64(asU32(ptr), BigInt(Math.floor(ms / 1000)), true);
 		dv.setBigInt64(asU32(ptr) + 8, BigInt((ms % 1000) * 1000), true);
 		return 0;
+	}
+
+	/* ---- per-process ITIMER_REAL (setitimer/getitimer/alarm) -------------
+	 *
+	 * ITIMER_REAL is the only interval timer this host can back: it is wall
+	 * clock, and everything a handler needs (a signal) already exists here.
+	 * ITIMER_VIRTUAL/ITIMER_PROF would need per-process CPU accounting, which
+	 * this cooperative single-threaded host does not have, so they are
+	 * refused with the reason instead of being faked.
+	 *
+	 * An expiry becomes a real SIGALRM: it is delivered through the same
+	 * sysSignalSend()/deliverSignal() path as kill(2) and ^C -- a handler runs
+	 * synchronously at the syscall boundary and a blocked SIGALRM stays
+	 * pending in proc.pendingSignals until rt_sigprocmask unblocks it.  There
+	 * is no second delivery mechanism.
+	 *
+	 * POSIX semantics honoured here:
+	 *   - it_value = 0 disarms; it_interval = 0 is a one-shot;
+	 *   - a repeating timer re-arms from the expiry, not from the moment the
+	 *     host noticed, and missed expirations coalesce into one pending
+	 *     SIGALRM (standard signals are not queued);
+	 *   - setitimer(2) reports the *previous* setting through old_value, and
+	 *     alarm(2) reports the seconds that were left on the previous alarm;
+	 *   - fork(2) leaves the child disarmed, execve(2) disarms, exit(2) is
+	 *     irrelevant (the process is gone).
+	 * musl implements alarm(2) as setitimer(ITIMER_REAL) with it_interval = 0,
+	 * so syscall 103 is the whole surface; asm-generic has no __NR_alarm.
+	 */
+	const MAX_TIMER_MS = 24 * 60 * 60 * 1000;
+
+	function timerOf(p) {
+		const target = p || proc;
+		if (!target) return null;
+		if (!target.itimerReal) {
+			target.itimerReal = {
+				deadline: 0, // Date.now() ms of the next expiry; 0 = disarmed
+				interval: 0, // repeat period in ms; 0 = one-shot
+				expiries: 0, // how many times this timer really expired
+			};
+		}
+		return target.itimerReal;
+	}
+
+	function timerRemainingMs(p) {
+		const t = p ? p.itimerReal : null;
+		if (!t || !t.deadline) return 0;
+		return Math.max(0, t.deadline - Date.now());
+	}
+
+	/** Arm (valueMs > 0) or disarm, returning the previous remaining ms. */
+	function timerSet(p, valueMs, intervalMs) {
+		const target = p || proc;
+		const t = timerOf(target);
+		if (!t) return 0;
+		const previous = timerRemainingMs(target);
+		const value = Number.isFinite(valueMs) ? Math.max(0, Math.round(valueMs)) : 0;
+		const interval = Number.isFinite(intervalMs)
+			? Math.max(0, Math.round(intervalMs)) : 0;
+		if (!(value > 0)) {
+			t.deadline = 0;
+			t.interval = 0;
+			return previous;
+		}
+		t.deadline = Date.now() + Math.min(value, MAX_TIMER_MS);
+		t.interval = Math.min(interval, MAX_TIMER_MS);
+		return previous;
+	}
+
+	function timerDisarm(p) {
+		const t = p && p.itimerReal;
+		if (!t) return false;
+		t.deadline = 0;
+		t.interval = 0;
+		return true;
+	}
+
+	/** 0 for ITIMER_REAL, else a negative errno with the honest reason. */
+	function timerWhich(raw) {
+		const which = asI32(raw);
+		if (which === 0) return 0;
+		if (which === 1 || which === 2) return -E.ENOSYS; // no guest CPU clock
+		return -E.EINVAL;
+	}
+
+	/** struct itimerval -> { intervalMs, valueMs } (no allocation, like the
+	 *  rest of this host: the values are read straight into Numbers). */
+	function readItimervalMs(ptr) {
+		checkRange(ptr, ITIMERVAL_SIZE);
+		const dv = view();
+		const field = (off) => dv.getInt32(asU32(ptr) + off, true);
+		return {
+			intervalMs: field(0) * 1000 + field(4) / 1000,
+			valueMs: field(8) * 1000 + field(12) / 1000,
+		};
+	}
+
+	function writeTimevalMs(ptr, off, ms) {
+		const dv = view();
+		const total = Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0;
+		dv.setInt32(asU32(ptr) + off, Math.floor(total / 1000) | 0, true);
+		dv.setInt32(asU32(ptr) + off + 4, (total % 1000) * 1000, true);
+	}
+
+	function writeItimervalMs(ptr, intervalMs, remainingMs) {
+		checkRange(ptr, ITIMERVAL_SIZE);
+		writeTimevalMs(ptr, 0, intervalMs);
+		writeTimevalMs(ptr, 8, remainingMs);
+	}
+
+	function sysSetitimer(which, newPtr, oldPtr) {
+		const bad = timerWhich(which);
+		if (bad < 0) return bad;
+		if (asU32(newPtr) === 0) return -E.EFAULT;
+		const next = readItimervalMs(newPtr);
+		if (asU32(oldPtr) !== 0) checkRange(oldPtr, ITIMERVAL_SIZE);
+		const previous = proc.itimerReal;
+		const previousInterval = previous ? previous.interval : 0;
+		const previousRemaining = timerRemainingMs(proc);
+		timerSet(proc, next.valueMs, next.intervalMs);
+		if (asU32(oldPtr) !== 0) {
+			writeItimervalMs(oldPtr, previousInterval, previousRemaining);
+		}
+		return 0;
+	}
+
+	function sysGetitimer(which, curPtr) {
+		const bad = timerWhich(which);
+		if (bad < 0) return bad;
+		const timer = proc.itimerReal;
+		writeItimervalMs(
+			curPtr,
+			timer ? timer.interval : 0,
+			timerRemainingMs(proc)
+		);
+		return 0;
+	}
+
+	/**
+	 * Turn every due ITIMER_REAL into a pending SIGALRM and say how many of
+	 * them belong to the *running* process.  Called at the syscall boundary
+	 * (syscallImpl) -- the same place ^C is taken.  A timer owned by another
+	 * process can only be delivered when that process is the running one, so
+	 * it is left pending instead of being called into from here.
+	 */
+	function fireDueTimers() {
+		if (!host || !host.processes || host.processes.size === 0) return 0;
+		const now = Date.now();
+		let mine = 0;
+		for (const p of host.processes.values()) {
+			const t = p.itimerReal;
+			if (!t || !t.deadline || now < t.deadline) continue;
+			if (p.state === 'done' || p.state === 'replaced' || p.exitCode !== null) {
+				t.deadline = 0;
+				t.interval = 0;
+				continue;
+			}
+			if (t.interval > 0) {
+				let next = t.deadline;
+				while (next <= now) next += t.interval;
+				t.deadline = next;
+			} else {
+				t.deadline = 0;
+			}
+			t.expiries += 1;
+			if (p === proc) {
+				if (sysSignalSend(SIGALRM, proc.pid, 0) === 0) mine += 1;
+			} else {
+				p.pendingSignals.add(SIGALRM);
+			}
+		}
+		return mine;
 	}
 
 	/* ---- uname / ids / limits ------------------------------------------ */
@@ -4622,6 +4906,10 @@ export function runWasm(wasmPath, options = {}) {
 				return sysHostExec(a1, a2, a3, a4);
 
 			/* ---- time ---- */
+			case 102: // getitimer(which, cur_value)
+				return sysGetitimer(a1, a2);
+			case 103: // setitimer(which, new_value, old_value); also musl's alarm(2)
+				return sysSetitimer(a1, a2, a3);
 			case 113:
 				return sysClockGettime32(a1, a2);
 			case 116: // syslog(2): dmesg reads the kernel log ring
@@ -4793,6 +5081,15 @@ export function runWasm(wasmPath, options = {}) {
 				if (sent < 0) return sent;
 				return -E.EINTR;
 			}
+			/*
+			 * An armed ITIMER_REAL is polled at the same boundary: its expiry
+			 * raises SIGALRM through the ordinary signal path (handler runs
+			 * here, or the signal stays pending if it is blocked), and the
+			 * interrupted call reports EINTR exactly like the ^C case above.
+			 * With no timer armed this is a map-size check and nothing else,
+			 * so no syscall gains a wait it did not already have.
+			 */
+			if (fireDueTimers() > 0) return -E.EINTR;
 			return dispatch(asI32(nr), a1, a2, a3, a4, a5, a6);
 		} catch (err) {
 			// A budget kill is a process death, never an errno: let it unwind

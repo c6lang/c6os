@@ -7,11 +7,14 @@
  * image and run the guest from its upload box.
  *
  * WHAT IT DOES
- *   1. resolves `<ref|url>` the same way tools/x64-docker-image.mjs does
- *      (docker.io / ghcr / docker:// / https://<registry>/v2/... manifest URL)
- *      and exports the image with `docker pull --platform linux/amd64`,
- *      `docker create`, `docker export` and system tar; `--rootfs` /
- *      `--image-tar` skip docker entirely.
+ *   1. resolves `<ref|url>` — a plain ref is probed against the *local*
+ *      docker daemon first (`docker image inspect`), and a hit is used
+ *      verbatim with no registry round trip and no `docker pull`; only a miss
+ *      falls back to tools/x64-docker-image.mjs's registry normalization
+ *      (docker.io / ghcr / docker:// / https://<registry>/v2/... manifest
+ *      URL) plus `docker pull --platform linux/amd64`.  The rootfs is then
+ *      exported with `docker create`, `docker export` and system tar;
+ *      `--rootfs` / `--image-tar` skip docker entirely.
  *   2. chooses the ELF to lift: `--exe`, else the image config's
  *      Entrypoint/Cmd argv[0], else /bin/busybox, /bin/sh, /usr/bin/env.
  *      Symlinks are resolved *inside the image rootfs* (never on the host).
@@ -38,13 +41,16 @@
  *   follow-up: docs/x64lang-dynamic-linking.md.
  *
  * USAGE
- *   node tools/x64-docker-guest.mjs <ref|url> [options]
+ *   node tools/x64-docker-guest.mjs <ref|url|local-image> [options]
  *   node tools/x64-docker-guest.mjs --rootfs <dir> [options]
  *   node tools/x64-docker-guest.mjs --image-tar <rootfs.tar> [options]
  *
  *   <ref|url>             alpine:3.22 | docker.io/library/busybox:1.36.1-musl |
  *                         ghcr.io/org/img:tag | docker://<ref> |
  *                         https://<registry>/v2/<repo>/manifests/<tag|digest>
+ *   <local-image>         my-local-image:1.0 | 9bf0751cbb6f | sha256:<64 hex>
+ *                         (a plain ref is looked up on the local daemon first;
+ *                         a hit is used verbatim and never pulled)
  *   --exe <path>          guest path of the ELF to lift
  *   --out <file.wasm>     wasm output (default ./guest.wasm)
  *   --x64lang <bin>       x64lang compiler (default $X64LANG_BIN, PATH, or the
@@ -57,7 +63,10 @@
  *   --firmware <file>     also pack the rootfs as <file> (.c6img.gz)
  *   --rootfs <dir>        pack/lift an existing rootfs, no docker
  *   --image-tar <file>    extract a rootfs tarball, no docker
- *   --no-pull             use the local image only
+ *   --no-pull             never pull; fail if the image is not local
+ *   --pull                always pull first (refresh a local tag)
+ *   --dry-run             resolve + export the rootfs, print the summary, do
+ *                         not lift or link (no toolchain needed)
  *   --keep                keep the temp rootfs and work dir
  *   --json                print one machine-readable JSON summary
  *   --opt <O0|O1|O2|Oz>   wasm link optimisation (default Oz)
@@ -70,6 +79,10 @@
  *   --docker <path>, --tar <path>, --help
  *
  * NOTES
+ *   - Local-first: `node tools/x64-docker-guest.mjs my-local-image:1.0` just
+ *     works off the local daemon (image IDs and local-only names included);
+ *     `--pull` restores the old always-pull behaviour, `--no-pull` never
+ *     pulls.  A local miss falls back to the registry unless --no-pull.
  *   - Big links run one at a time: build-guest-fast.sh takes the per-cache
  *     build lock and this tool passes --wait, so concurrent runs queue
  *     instead of thrashing memory.
@@ -96,6 +109,8 @@ import {
 	normalizeImageRef,
 	packRootfs,
 	parseBytes,
+	parseLocalImageSpec,
+	probeLocalImage,
 	writeFirmware,
 } from './x64-docker-image.mjs';
 import { FIRMWARE_FORMAT } from '../web/x64-alpine/web/image-firmware.mjs';
@@ -118,6 +133,7 @@ const EXE_CANDIDATES = ['/bin/busybox', '/bin/sh', '/usr/bin/env', '/bin/bash', 
 const PATH_DIRS = ['/bin', '/usr/bin', '/sbin', '/usr/sbin', '/'];
 
 const USAGE = `usage: node tools/x64-docker-guest.mjs <ref|url> [options]
+       node tools/x64-docker-guest.mjs <local-image[:tag]|image-id> [options]
        node tools/x64-docker-guest.mjs --rootfs <dir> [options]
        node tools/x64-docker-guest.mjs --image-tar <rootfs.tar> [options]
 
@@ -125,9 +141,13 @@ input
   <ref|url>             alpine:3.22 | docker.io/library/busybox:1.36.1-musl |
                         ghcr.io/org/img:tag | docker://<ref> |
                         https://<registry>/v2/<repo>/manifests/<tag-or-digest>
+  <local-image>         my-local-image:1.0 | 9bf0751cbb6f | sha256:<64 hex>
+                        a plain ref is looked up on the local docker daemon
+                        first; a hit is used verbatim and never pulled
   --rootfs <dir>        use an already-extracted rootfs (no docker)
   --image-tar <file>    extract this rootfs tarball (no docker)
-  --no-pull             use the local image only, never pull
+  --no-pull             never pull; fail if the image is not available locally
+  --pull                always pull before use (refresh an already-local tag)
 
 guest selection
   --exe <path>          guest path of the ELF to lift (default: the image
@@ -146,6 +166,8 @@ output
   --opt <O0|O1|O2|Oz>   wasm link optimisation (default Oz)
   --split <N|auto>      build-guest-fast IR split (default: its own default)
   --jobs <N>            build-guest-fast parallel part compiles (default 8)
+  --dry-run             resolve + export the rootfs and print the summary, but
+                        do not lift or link (no x64lang/wasm toolchain needed)
   --keep                keep the temp rootfs and work dir
   --json                print one machine-readable JSON summary object
 
@@ -170,6 +192,12 @@ profiles (build-guest-fast.sh)
   agent            only when the lifted ELF is \`uya-agent*\`: -DX64_HOST_ARGV=1,
                    no asyncify.  The shipped TUI also needs its compile-time
                    argv header, which this tool does not add.
+
+local-first: a plain image ref is probed against the local docker daemon with
+\`docker image inspect\` before any registry normalization or pull, so
+\`my-local-image:1.0\`, a bare image id or \`sha256:<64 hex>\` is used exactly as
+typed.  A local miss falls back to normalizeImageRef() + \`docker pull\` unless
+--no-pull; --pull always pulls.
 
 note: the entry ELF must be static (no PT_INTERP) AND keep .symtab/.dynsym
 FUNC symbols; official distro images are dynamic and/or stripped, so they are
@@ -287,6 +315,8 @@ function parseArgs(argv) {
 		rootfs: null,
 		imageTar: null,
 		noPull: false,
+		pull: false,
+		dryRun: false,
 		keep: false,
 		json: false,
 		opt: 'Oz',
@@ -343,6 +373,12 @@ function parseArgs(argv) {
 				break;
 			case '--no-pull':
 				opts.noPull = true;
+				break;
+			case '--pull':
+				opts.pull = true;
+				break;
+			case '--dry-run':
+				opts.dryRun = true;
 				break;
 			case '--keep':
 				opts.keep = true;
@@ -404,6 +440,7 @@ function parseArgs(argv) {
 	}
 	if (!opts.ref && positional.length === 1) opts.ref = positional[0];
 	else if (positional.length > 1) throw fail('EUSAGE', `too many positional arguments: ${positional.join(' ')}`);
+	if (opts.pull && opts.noPull) throw fail('EUSAGE', '--pull and --no-pull are mutually exclusive');
 	const inputs = [opts.ref, opts.rootfs, opts.imageTar].filter(Boolean);
 	if (inputs.length > 1) throw fail('EUSAGE', 'pass exactly one input: an image ref/URL, --rootfs, or --image-tar');
 	if (inputs.length === 0 && !opts.help) throw fail('EUSAGE', 'no input: pass an image ref/URL, --rootfs <dir>, or --image-tar <file>');
@@ -766,6 +803,121 @@ function wasmImports(file) {
 	}
 }
 
+/* ---------------------------------------------------- image input resolving -- */
+
+const URL_REF_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+
+/** Hints shown when a local miss has nothing to fall back on. */
+function localImageHints(raw) {
+	return [
+		'pass --pull to fetch it from the registry',
+		'offline image tar: docker load < img.tar, then rerun (a loaded image is used locally, never pulled)',
+		'or pass --rootfs <dir> / --image-tar <file> to skip docker entirely',
+	];
+}
+
+/**
+ * Local-first image resolution for the docker path.
+ *
+ * A plain ref (everything that is not a URL) is probed on the local daemon
+ * with `docker image inspect --format '{{.Id}}'` *before* any registry
+ * normalization or pull, so local-only names, bare image IDs and
+ * `sha256:<64 hex>` IDs work as typed.  A hit returns
+ * `{source: 'local', ref: <verbatim>, imageId, refInfo: null}` and the caller
+ * hands exactly `ref` to `docker create`/`export` with no pull.
+ *
+ * A miss (or `--pull`, which forces refresh semantics) falls back to
+ * `normalizeImageRef()` + `docker pull`.  If the string cannot be parsed as a
+ * registry reference the error is a clean `EUSAGE` (exit 2), not a confusing
+ * registry parse failure.
+ *
+ * `opts` : `{docker, pull, noPull}`.
+ */
+export function resolveDockerInput(raw, opts = {}) {
+	if (opts.pull && opts.noPull) throw fail('EUSAGE', '--pull and --no-pull are mutually exclusive');
+	if (typeof raw !== 'string') throw fail('EUSAGE', 'the image reference must be a string');
+	const urlLike = URL_REF_RE.test(raw);
+	/* URLs keep the registry path (and its normalization) only. */
+	if (!urlLike) parseLocalImageSpec(raw);
+
+	const probe = !urlLike && !opts.pull ? probeLocalImage(raw, { docker: opts.docker }) : null;
+	if (probe && probe.found) {
+		return {
+			raw,
+			/** 'local' = used verbatim off the daemon; 'registry' = normalized */
+			source: 'local',
+			/** exactly what docker is handed (create/export) */
+			ref: raw,
+			refInfo: null,
+			imageId: probe.shortId ?? shortSha(probe.id),
+			probed: true,
+		};
+	}
+
+	let refInfo;
+	try {
+		refInfo = normalizeImageRef(raw);
+	} catch (err) {
+		if (err && err.code === 'EBADREF') {
+			throw fail(
+				'EUSAGE',
+				`image ${JSON.stringify(raw)} is not available locally and is not a valid registry reference: ${err.message}`,
+				[
+					'pass a local image name/tag as `docker images` shows it, an image id (9bf0751cbb6f), or sha256:<64 hex>',
+					...localImageHints(raw).slice(1),
+				]
+			);
+		}
+		throw err;
+	}
+	return { raw, source: 'registry', ref: refInfo.ref, refInfo, imageId: null, probed: !urlLike && !opts.pull };
+}
+
+/** A refInfo-shaped object for `exportDockerRootfs` when the ref is local-only. */
+function localRefInfo(resolved) {
+	const name = String(resolved.raw).replace(/^sha256:/i, '');
+	return { ref: resolved.ref, repository: name.split('/').pop() || 'image' };
+}
+
+/**
+ * Export the resolved image rootfs with tools/x64-docker-image.mjs, translating
+ * its errors into this tool's vocabulary: a hard local miss becomes
+ * `ENOIMAGE` + hints, a failed registry pull is reported as "not available
+ * locally" too, and everything else keeps its code.
+ */
+function exportResolvedImage(resolved, opts) {
+	const noPull = resolved.source === 'local' ? true : opts.noPull;
+	try {
+		return exportDockerRootfs(resolved.refInfo ?? localRefInfo(resolved), {
+			noPull,
+			keep: opts.keep,
+			maxBytes: opts.maxBytes,
+			docker: opts.docker,
+			tar: opts.tar,
+		});
+	} catch (err) {
+		if (err instanceof BuildError) throw err;
+		const code = err?.code ?? 'EBUILD';
+		const message = String(err?.message ?? err);
+		const hints = Array.isArray(err?.hints) ? [...err.hints] : [];
+		if (code === 'ENOIMAGE') {
+			throw fail(
+				'ENOIMAGE',
+				`image ${JSON.stringify(resolved.raw)} is not available locally${opts.noPull ? ' (--no-pull)' : ''}`,
+				localImageHints(resolved.raw)
+			);
+		}
+		if (code === 'EDOCKER' && /^docker pull failed/.test(message)) {
+			throw fail(
+				'ENOIMAGE',
+				`image ${JSON.stringify(resolved.raw)} is not available locally and the registry pull failed\n${message}`,
+				localImageHints(resolved.raw)
+			);
+		}
+		throw fail(code, message, hints);
+	}
+}
+
 /* -------------------------------------------------------------------- main -- */
 
 /**
@@ -786,6 +938,8 @@ export async function buildGuest(inputOpts) {
 		rootfs: null,
 		imageTar: null,
 		noPull: false,
+		pull: false,
+		dryRun: false,
 		keep: false,
 		json: false,
 		opt: 'Oz',
@@ -814,6 +968,8 @@ export async function buildGuest(inputOpts) {
 		]);
 	}
 	let refInfo = null;
+	/** result of resolveDockerInput(); null for --rootfs / --image-tar */
+	let resolved = null;
 	let rootfs = null;
 	let rootfsCleanup = null;
 	let rootfsTempDir = null;
@@ -822,6 +978,30 @@ export async function buildGuest(inputOpts) {
 	let tarPath = null;
 	let firmware = null;
 	const installed = [];
+
+	/** 'local' | 'registry' | 'rootfs' | 'image-tar' */
+	const inputSource = () => (resolved ? resolved.source : opts.imageTar ? 'image-tar' : 'rootfs');
+	const inputMode = () => (resolved ? 'docker' : opts.imageTar ? 'image-tar' : 'rootfs');
+	/** short image id when known (local probe or docker inspect) */
+	const shortImageId = () => resolved?.imageId ?? (imageInfo?.id ? shortSha(imageInfo.id) : null);
+	const imageSummary = () => {
+		if (!resolved) return null;
+		return {
+			input: resolved.raw,
+			/* verbatim for a local hit, canonical registry/repo:tag otherwise */
+			normalized: resolved.refInfo ? resolved.refInfo.normalized : resolved.raw,
+			ref: resolved.ref,
+			source: resolved.source,
+			registry: resolved.refInfo?.registry ?? null,
+			repository: resolved.refInfo?.repository ?? null,
+			tag: resolved.refInfo?.tag ?? null,
+			digest: resolved.refInfo?.digest ?? null,
+			id: imageInfo?.id ?? null,
+			repoDigest: imageInfo?.repoDigest ?? null,
+			architecture: imageInfo?.architecture ?? null,
+			config: imageConfig,
+		};
+	};
 
 	const cleanup = () => {
 		if (opts.keep) return;
@@ -843,8 +1023,14 @@ export async function buildGuest(inputOpts) {
 		/* ---- 1. resolve the input ---------------------------------------- */
 		let t = now();
 		if (opts.ref) {
-			refInfo = normalizeImageRef(opts.ref);
-			log(`image   ${refInfo.normalized}`);
+			resolved = resolveDockerInput(opts.ref, { pull: opts.pull, noPull: opts.noPull, docker: opts.docker });
+			refInfo = resolved.refInfo;
+			if (resolved.source === 'local') {
+				log(`image   ${resolved.ref} (local ${resolved.imageId})`);
+			} else {
+				if (resolved.probed) log(`local   ${resolved.raw} not in the local daemon; using the registry`);
+				log(`image   ${refInfo.normalized}`);
+			}
 		} else if (opts.rootfs) {
 			rootfs = path.resolve(opts.rootfs);
 			log(`rootfs  ${rootfs}`);
@@ -857,14 +1043,8 @@ export async function buildGuest(inputOpts) {
 
 		/* ---- 2. export the rootfs ---------------------------------------- */
 		t = now();
-		if (refInfo) {
-			const exported = exportDockerRootfs(refInfo, {
-				noPull: opts.noPull,
-				keep: opts.keep,
-				maxBytes: opts.maxBytes,
-				docker: opts.docker,
-				tar: opts.tar,
-			});
+		if (resolved) {
+			const exported = exportResolvedImage(resolved, opts);
 			rootfs = exported.rootfs;
 			rootfsCleanup = exported.cleanup;
 			rootfsTempDir = exported.tempDir;
@@ -882,12 +1062,44 @@ export async function buildGuest(inputOpts) {
 		timings.exportMs = now() - t;
 
 		/* ---- 3. image config (exe selection only) ------------------------ */
-		if (refInfo) {
+		if (resolved) {
 			try {
-				imageConfig = dockerImageConfig(refInfo.ref, opts.docker);
+				imageConfig = dockerImageConfig(resolved.ref, opts.docker);
 			} catch (err) {
 				log(`config  unavailable (${err.message}); using the candidate list`);
 			}
+		}
+
+		/* ---- 3b. --dry-run: stop before the toolchain -------------------- */
+		/* resolution + export is what callers want to test/see, and
+		 * everything after this point needs the x64lang toolchain */
+		if (opts.dryRun) {
+			timings.totalMs = now() - started;
+			log(`dry-run resolved ${inputSource()} input, no lift/link`);
+			return {
+				ok: true,
+				tool: 'x64-docker-guest',
+				dryRun: true,
+				mode: inputMode(),
+				source: inputSource(),
+				input: opts.ref ?? opts.imageTar ?? opts.rootfs,
+				imageRef: resolved?.ref ?? null,
+				imageId: shortImageId(),
+				image: imageSummary(),
+				rootfs: opts.keep ? rootfs : null,
+				exe: null,
+				build: null,
+				ir: null,
+				wasm: null,
+				firmware: null,
+				warnings,
+				timings: {
+					resolveMs: timings.resolveMs,
+					exportMs: timings.exportMs,
+					totalMs: timings.totalMs,
+				},
+				kept: opts.keep ? { workDir, rootfs, rootfsTempDir } : null,
+			};
 		}
 
 		/* ---- 4. choose + validate the ELF -------------------------------- */
@@ -1052,9 +1264,15 @@ export async function buildGuest(inputOpts) {
 		/* ---- 7. firmware (last: it is the only RAM-heavy step) ----------- */
 		if (opts.firmware) {
 			t = now();
-			const source = refInfo ? refInfo.input : opts.imageTar ? path.basename(tarPath) : rootfs;
+			const source = resolved
+				? resolved.refInfo
+					? resolved.refInfo.input
+					: resolved.raw
+				: opts.imageTar
+					? path.basename(tarPath)
+					: rootfs;
 			let sourceSha256 = null;
-			if (refInfo) sourceSha256 = imageInfo?.sha256 ?? (tarPath && fs.existsSync(tarPath) ? sha256File(tarPath) : null);
+			if (resolved) sourceSha256 = imageInfo?.sha256 ?? (tarPath && fs.existsSync(tarPath) ? sha256File(tarPath) : null);
 			else if (opts.imageTar) sourceSha256 = sha256File(tarPath);
 			const packed = packRootfs(rootfs, {
 				source,
@@ -1117,23 +1335,14 @@ export async function buildGuest(inputOpts) {
 		const summary = {
 			ok: true,
 			tool: 'x64-docker-guest',
-			mode: refInfo ? 'docker' : opts.imageTar ? 'image-tar' : 'rootfs',
+			mode: inputMode(),
+			source: inputSource(),
 			input: opts.ref ?? opts.imageTar ?? opts.rootfs,
-			image: refInfo
-				? {
-						input: refInfo.input,
-						normalized: refInfo.normalized,
-						ref: refInfo.ref,
-						registry: refInfo.registry,
-						repository: refInfo.repository,
-						tag: refInfo.tag,
-						digest: refInfo.digest,
-						id: imageInfo?.id ?? null,
-						repoDigest: imageInfo?.repoDigest ?? null,
-						architecture: imageInfo?.architecture ?? null,
-						config: imageConfig,
-					}
-				: null,
+			/** the verbatim string handed to docker create/export */
+			imageRef: resolved?.ref ?? null,
+			/** short id of the local image, when known */
+			imageId: shortImageId(),
+			image: imageSummary(),
 			exe: {
 				guestPath: choice.guestPath,
 				size: choice.size,
@@ -1188,9 +1397,21 @@ function shortSha(sha) {
 
 function formatSummary(summary) {
 	const lines = [];
+	if (summary.dryRun) {
+		lines.push('x64-docker-guest: dry run (resolved and exported, nothing lifted)');
+		lines.push(`  source:  ${summary.source}`);
+		lines.push(`  image:   ${summary.imageRef ?? summary.input}${summary.imageId ? `  (${summary.imageId})` : ''}`);
+		if (summary.image?.architecture) lines.push(`  arch:    linux/${summary.image.architecture}`);
+		if (summary.rootfs) lines.push(`  rootfs:  ${summary.rootfs}`);
+		lines.push(`  timings: resolve ${toSecs(summary.timings.resolveMs)}  export ${toSecs(summary.timings.exportMs)}  total ${toSecs(summary.timings.totalMs)}`);
+		for (const warning of summary.warnings) lines.push(`  warning: ${warning}`);
+		if (summary.kept) lines.push(`  kept:    ${summary.kept.workDir}`);
+		return lines.join('\n');
+	}
 	lines.push(`x64-docker-guest: wrote ${summary.wasm.out}`);
 	if (summary.image) {
-		lines.push(`  image:   ${summary.image.normalized}${summary.image.id ? ` (${summary.image.id.slice(0, 19)})` : ''}`);
+		const origin = summary.source === 'local' ? 'local ' : '';
+		lines.push(`  image:   ${summary.image.normalized}${summary.imageId ? `  (${origin}${summary.imageId})` : ''}`);
 	} else {
 		lines.push(`  input:   ${summary.input}`);
 	}
@@ -1238,13 +1459,14 @@ function reportError(err, json) {
 	if (err.code === 'EBADREF' || err.code === 'EUSAGE') {
 		process.stderr.write(
 			'\naccepted inputs: alpine:3.22 | docker.io/library/busybox:1.36.1-musl | ghcr.io/org/img:tag | ' +
-				'docker://<ref> | https://<registry>/v2/<repo>/manifests/<tag-or-digest>\n'
+				'docker://<ref> | https://<registry>/v2/<repo>/manifests/<tag-or-digest> | ' +
+				'my-local-image:1.0 | 9bf0751cbb6f | sha256:<64 hex>\n'
 		);
 	}
-	if (err.code === 'EDOCKER' || err.code === 'ENOIMAGE') {
+	if (err.code === 'EDOCKER') {
 		process.stderr.write(
 			'  hint: registry pulls happen inside the docker daemon — configure its proxy/mirror, ' +
-				'use --no-pull for a local image, or pass --rootfs <dir> / --image-tar <file>\n'
+				'use a local image (used without a pull), or pass --rootfs <dir> / --image-tar <file>\n'
 		);
 	}
 }
@@ -1268,7 +1490,9 @@ export async function main(argv = process.argv.slice(2)) {
 		return summary;
 	} catch (err) {
 		reportError(err, opts.json);
-		process.exitCode = 1;
+		/* usage problems (bad local spec that is not a registry ref, --pull
+		 * with --no-pull, ...) keep docker's conventional exit 2 */
+		process.exitCode = err?.code === 'EUSAGE' ? 2 : 1;
 		return null;
 	}
 }

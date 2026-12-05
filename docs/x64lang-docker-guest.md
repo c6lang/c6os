@@ -14,11 +14,16 @@
 node tools/x64-docker-guest.mjs --rootfs /tmp/bb-rootfs --exe /bin/busybox \
 	--out guest.wasm --gzip --firmware guest.c6img.gz
 
-# 镜像引用 / URL / tar 四种输入，任选其一（入口同样要满足 §3）
+# 镜像引用 / URL / 本地镜像 / tar 四种输入，任选其一（入口同样要满足 §3）
 node tools/x64-docker-guest.mjs ghcr.io/org/static-app:tag --exe /usr/bin/app --json
 node tools/x64-docker-guest.mjs docker://alpine:3.22 --no-pull     # 动态入口 → 被拒绝
 node tools/x64-docker-guest.mjs https://ghcr.io/v2/org/img/manifests/v1.0
 node tools/x64-docker-guest.mjs --image-tar rootfs.tar --no-pull
+
+# 本地镜像直连（local-first）：本机 daemon 已有的镜像/镜像 ID 按你写的原样用，
+# 不查 registry、不 pull（只有 --pull 才刷新）
+node tools/x64-docker-guest.mjs my-local-image:1.0 --exe /usr/bin/app --json
+node tools/x64-docker-guest.mjs 9bf0751cbb6f --dry-run    # 只解析+导出，看摘要
 ```
 
 主要选项（完整列表见 `--help`）：
@@ -33,12 +38,30 @@ node tools/x64-docker-guest.mjs --image-tar rootfs.tar --no-pull
 | `--opt <O0\|O1\|O2\|Oz>` | 链接优化级，默认 `Oz`（与页面客户机配方一致） |
 | `--split N\|auto` / `--jobs N` | 透传 `build-guest-fast.sh`，大 IR 并行分割编译 |
 | `--fork` / `--asyncify` | shell profile（默认已含 `X64_ENABLE_FORK=1`）；`--asyncify` 追加 `wasm-opt --asyncify` |
-| `--no-pull` | 只用本地镜像，绝不联网 |
+| `--no-pull` | 只用本地镜像，绝不联网；本地没有就失败（提示 `--pull`、`docker load` 或 `--rootfs`/`--image-tar`） |
+| `--pull` | 本地已存在也先 `docker pull` 刷新（即旧的“总是先 pull”行为）；与 `--no-pull` 互斥，同时给是用法错误（退出 2） |
+| `--dry-run` | 只解析镜像、导出 rootfs 并打印摘要，不做 lift/link（不需要 x64lang；配合 `--json` 可看 `source`/`imageRef`/`imageId`） |
 | `--keep` | 保留临时 rootfs / 工作目录（默认全部删除） |
 | `--json` | stdout 只输出一个 JSON 摘要（进度日志走 stderr） |
 | `--allow-dynamic` | 强制 lift 带 `PT_INTERP` 的动态 ELF（会给出警告：产物启动即 trap） |
 | `--lib` / `--lib-path` | 透传 `x64lang` 多 DSO 参数（动态镜像后续路线的入口） |
 | `--max-bytes` | 限制导出的 rootfs/tar 大小，超限直接拒绝 |
+
+### 本地镜像直连（local-first）
+
+普通镜像引用（不是 URL、不是 `--rootfs`/`--image-tar`）会**先**用
+`docker image inspect --format '{{.Id}}' <你写的原样字符串>` 问本机 daemon：
+命中就直接拿这个原样字符串做 `docker create`/`docker export`，日志里是
+`image   my-local-image:1.0 (local 9bf0751cbb6f)`，**不会**调用 `docker pull`，
+也没有 registry 往返。因此裸镜像 ID（12–64 位小写十六进制）、
+`sha256:<64 hex>` 以及任何只在本地存在的名字都直接可用：`parseLocalImageSpec()`
+只拒绝空串、空白/控制字符和 `?`/`#`，其余交给 docker 判断。
+
+本地没命中（或给了 `--pull`）才回到 registry 路径：`normalizeImageRef()`
+规范化 + `docker pull --platform linux/amd64`。若这个字符串根本不是合法的
+registry 引用，会得到干净的用法错误（`EUSAGE`，退出 2），而不是一段 registry
+解析报错。`--no-pull` 表示绝不 pull，本地没有就失败并给出 `--pull` /
+`docker load` / `--rootfs` 的提示。
 
 临时目录默认 `/tmp/c6os-x64-docker-guest`（lift 出来的 IR 约 100 MB，小机器
 的 `/tmp` tmpfs 可能不够）：可用 `C6X_GUEST_WORK` 或 `TMPDIR` 指到更大的
@@ -54,8 +77,12 @@ rename”安装；中途失败会回滚已装文件）。
 工具内部实际执行的就是下面这些命令（`<work>` 是临时目录）：
 
 ```sh
-# 1) 解析 + 导出（复用 tools/x64-docker-image.mjs 的 exportDockerRootfs）
+# 0) 本地优先探测（普通引用；URL 直接走 registry）：命中就用原样字符串，不 pull
+docker image inspect --format '{{.Id}}' <as-typed>
+
+# 1) 只在本地未命中、或给了 --pull 时拉取；--no-pull 跳过这一步（本地命中也不拉）
 docker pull --platform linux/amd64 <ref>
+# 解析 + 导出（复用 tools/x64-docker-image.mjs 的 exportDockerRootfs）
 docker create --platform linux/amd64 <ref> true       # -> <cid>
 docker export -o <work>/rootfs.tar <cid>
 tar -C <work>/rootfs -xf <work>/rootfs.tar --no-same-owner --numeric-owner
@@ -209,7 +236,9 @@ import 好的镜像）、`C6X_TEST_DYNAMIC_IMAGE`/`C6X_TEST_STRIPPED_IMAGE`、
 | `x64lang lift failed … DT_RELR is not supported` | 动态镜像的已知缺口，见 `docs/x64lang-dynamic-linking.md` |
 | `cache lock busy` | 另一个大链接持有 `build-guest-fast.sh` 的锁；工具默认 `--wait` 排队 |
 | `ENOSPC`（`work dir: only … free`） | `/tmp` 太小；设 `C6X_GUEST_WORK`/`TMPDIR` 到更大的盘，或清理临时文件 |
-| `image … is not available locally (--no-pull)` | 去掉 `--no-pull`，或先用 `docker pull`/`--rootfs` |
+| `image … is not available locally (--no-pull)` | 本地 daemon 没有该镜像，且 `--no-pull` 禁止拉取：去掉 `--no-pull`（或加 `--pull`）联网拉；离线就先 `docker load < img.tar` 再重跑（本地命中不会联网）；也可 `--rootfs`/`--image-tar` |
+| `image … is not available locally and is not a valid registry reference` | 名字不在本地、也不像合法 registry 引用（拼错或自定义本地名）：`docker images` 核对名字/换镜像 ID；离线用 `docker load`；或 `--rootfs`/`--image-tar` |
+| `--pull and --no-pull are mutually exclusive` | 两个参数语义相反，只留一个（`--pull` 强制刷新，`--no-pull` 绝不联网） |
 | `registry unreachable` | docker daemon 的代理/镜像源问题（拉取发生在 daemon 里，不在本工具） |
 
 ## 8. 已知缺口

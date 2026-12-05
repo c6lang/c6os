@@ -30,15 +30,23 @@
  *
  *   - `ping -c 1 127.0.0.1` gets a real BusyBox reply line (`time=`) plus the
  *     relay's measured `ttl=64`, the "1 packets received" summary, exit 0;
- *   - `ping -c 2 127.0.0.1` is bounded by Ctrl-C and pins the honest shape of
- *     today's guest: BusyBox arms ITIMER_REAL with setitimer(38) to send
- *     probes 2..N, this guest lift does not forward setitimer/alarm, so exactly
- *     one echo is sent (the fake relay records the id/seq/payload it saw), one
- *     measured reply line is printed, and ping then spins on recvfrom()'s own
- *     EAGAIN until ^C -- never a fabricated second reply.  The assertions also
- *     accept and require the full two-echo contract (distinct seq, "2 packets
- *     received", exit 0) the moment the timer path lands
- *     (docs/c6os-wasm-ping-raw-socket.md, "仍然缺的");
+ *   - `ping -c N host` really sends N probes.  BusyBox sends probe 1 inline
+ *     and arms ITIMER_REAL with setitimer(38) so probes 2..N come out of its
+ *     SIGALRM handler; the adapter now runs that timer per process and raises
+ *     SIGALRM through the same signal engine ^C uses (no second delivery
+ *     path).  `ping -c 2 127.0.0.1` and `ping -c 3 qq.com` must therefore show
+ *     N distinct seqs on the wire, N measured reply lines, "N packets
+ *     transmitted, N packets received, 0% packet loss" and exit 0 -- with no
+ *     `recvfrom: Resource temporarily unavailable` diagnostic anywhere.  The
+ *     pre-timer shape (one echo, then recvfrom EAGAIN until ^C) is a FAILURE;
+ *   - a direct-dispatch case pins the timer ABI and semantics themselves:
+ *     it_value arms, it_interval repeats, it_value = 0 disarms, a one-shot
+ *     fires exactly once, missed expirations coalesce into one pending
+ *     SIGALRM(14), `old_value` reports the previous setting, alarm(2) is
+ *     setitimer with interval 0 and returns the previous seconds,
+ *     ITIMER_VIRTUAL/ITIMER_PROF are refused with -ENOSYS (no guest CPU
+ *     clock), a bad `which` is -EINVAL, bad pointers are -EFAULT, and
+ *     execve(2) leaves the new image disarmed;
  *   - a bridge WITHOUT `icmpEcho()` fails BusyBox's own way ("can't create raw
  *     socket"), non-zero status, no reply line, and the prompt still answers;
  *   - an `icmpEcho()` that throws `syserrno = -113` (EHOSTUNREACH) is reported
@@ -61,13 +69,13 @@
  *   - a relay that answers SERVFAIL, one that never answers, and no relay at
  *     all still end in BusyBox's own `bad address` (EAI_AGAIN) with a live
  *     prompt -- an unanswerable name is reported, never invented;
- *   - `ping qq.com` without `-c` resolves, sends its one probe and then pins
- *     the SIGINT path: probes 2..N still need setitimer/SIGALRM, so the guest
- *     prints its own `recvfrom` EAGAIN diagnostic until ^C; ^C then reaches
- *     BusyBox's `print_stats_and_exit`, which prints the real statistics block
- *     and exits 0.  The pre-fix shape (the same handler entered with the wrong
- *     %rsp parity, trapping inside vfprintf at 0x104cd38 with reason 6) is now
- *     a FAILURE, not an accepted alternative: it means the guest was built
+ *   - `ping qq.com` without `-c` keeps probing once a second until ^C: the
+ *     relay measures several distinct probes, no `recvfrom` EAGAIN diagnostic
+ *     appears, and ^C reaches BusyBox's `print_stats_and_exit`, which prints
+ *     the real statistics block (transmitted == received, 0% loss) and exits
+ *     0.  The pre-fix shape (the same handler entered with the wrong %rsp
+ *     parity, trapping inside vfprintf at 0x104cd38 with reason 6) is a
+ *     FAILURE, not an accepted alternative: it means the guest was built
  *     without `tools/x64lang/patches/sigframe-rsp-parity.patch`;
  *   - the old controls stay: `sleep 100` + Ctrl-C, a plain `echo`, and the
  *     poll-budget anti-spin check.
@@ -611,6 +619,136 @@ if (process.argv[2] === '--case') {
 		text() { return this.output().toString('utf8'); }
 	}
 
+	/* ---- direct-dispatch timer semantics ------------------------------- *
+	 * The guest is booted but never run: every number below comes from the
+	 * adapter's own linux.syscall dispatch (setitimer 38, getitimer 36,
+	 * alarm 37), so what this case reports is the ABI and the host's policy,
+	 * not a guess about them.  `struct itimerval` is x86-64 LP64: 32 bytes,
+	 * it_interval{tv_sec@+0, tv_usec@+8} then it_value{+16, +24}.
+	 */
+	async function runTimerSemantics(rt) {
+		rt._activateProcess(rt._initialProcess);
+		const proc = rt._initialProcess;
+		const size = rt.guestMemory.buffer.byteLength;
+		const NEW = size - 512;   /* struct itimerval: the new setting */
+		const OLD = size - 448;   /* old_value / cur_value output */
+		const view = () => new DataView(rt.guestMemory.buffer);
+		const call = (nr, ...args) => Number(rt._guestDispatch(
+			BigInt(nr),
+			...[0, 1, 2, 3, 4, 5].map((i) => BigInt(args[i] ?? 0))).valueOf());
+		const putTv = (at, ms) => {
+			const total = Math.max(0, Math.round(ms));
+			view().setBigInt64(at, BigInt(Math.floor(total / 1000)), true);
+			view().setBigInt64(at + 8, BigInt((total % 1000) * 1000), true);
+		};
+		const getTv = (at) => Number(view().getBigInt64(at, true)) * 1000 +
+			Number(view().getBigInt64(at + 8, true)) / 1000;
+		const setitimer = (which, valueMs, intervalMs, oldPtr = 0) => {
+			putTv(NEW, intervalMs);
+			putTv(NEW + 16, valueMs);
+			return call(38, which, NEW, oldPtr);
+		};
+		const getitimer = (which = 0) => {
+			for (const at of [OLD, OLD + 8, OLD + 16, OLD + 24]) {
+				view().setBigInt64(at, 0n, true);
+			}
+			const rc = call(36, which, OLD);
+			return { rc, intervalMs: getTv(OLD), remainingMs: getTv(OLD + 16) };
+		};
+		const results = {};
+		const expect = (key, got, want) => {
+			results[key] = { got, want, ok: got === want };
+		};
+		const within = (key, got, lo, hi, want) => {
+			results[key] = { got, want, ok: got >= lo && got <= hi };
+		};
+
+		/* 1. nothing is armed on a fresh process */
+		{
+			const cur = getitimer(0);
+			expect('getitimerRc', cur.rc, 0);
+			expect('getitimerDisarmed', cur.intervalMs === 0 && cur.remainingMs === 0, true);
+		}
+		/* 2. only ITIMER_REAL exists here; the refusals say which and why */
+		expect('setitimerVirtual', setitimer(1, 1000, 1000), -38);   /* -ENOSYS */
+		expect('setitimerProf', setitimer(2, 1000, 1000), -38);
+		expect('setitimerBadWhich', setitimer(7, 1000, 1000), -22);  /* -EINVAL */
+		expect('getitimerVirtual', getitimer(1).rc, -38);
+		expect('getitimerBadWhich', getitimer(9).rc, -22);
+		expect('refusalsLeftNoTimer', getitimer(0).remainingMs, 0);
+		/* 3. bad pointers are -EFAULT, never a silent success */
+		expect('setitimerNullNew', call(38, 0, 0, 0), -14);
+		expect('setitimerBadNew', call(38, 0, size - 8, 0), -14);
+		expect('setitimerBadOld', call(38, 0, NEW, size - 8), -14);
+		expect('getitimerBadCur', call(36, 0, size - 8), -14);
+		/* 4. one-shot: it_value arms, it_interval = 0 fires exactly once */
+		expect('oneShotArm', setitimer(0, 200, 0), 0);
+		{
+			const cur = getitimer(0);
+			within('oneShotRemaining', cur.remainingMs, 120, 210, '~200');
+			expect('oneShotInterval', cur.intervalMs, 0);
+		}
+		expect('oneShotNotYetDue', rt._fireDueTimers('timer-case'), 0);
+		sleepSync(260);
+		expect('oneShotFires', rt._fireDueTimers('timer-case'), 1);
+		expect('oneShotPendingAlarm', Number((rt._signalPending(proc) >> 13n) & 1n), 1);
+		expect('oneShotDisarmed', rt._timerRemainingMs(proc), 0);
+		expect('oneShotDoesNotRepeat', rt._fireDueTimers('timer-case'), 0);
+		expect('oneShotTakeSig', rt._signalTake(proc), 14);
+		expect('oneShotPendingCleared', Number(rt._signalPending(proc) & (1n << 13n)), 0);
+		/* 5. repeating: it_interval re-arms from the expiry and keeps firing */
+		expect('repeatArm', setitimer(0, 100, 300), 0);
+		sleepSync(140);
+		expect('repeatFirstFire', rt._fireDueTimers('timer-case'), 1);
+		expect('repeatTakeSig', rt._signalTake(proc), 14);
+		{
+			const cur = getitimer(0);
+			expect('repeatIntervalKept', cur.intervalMs, 300);
+			within('repeatRemaining', cur.remainingMs, 100, 320, '<= it_interval');
+		}
+		sleepSync(320);
+		expect('repeatSecondFire', rt._fireDueTimers('timer-case'), 1);
+		expect('repeatTakeSig2', rt._signalTake(proc), 14);
+		/* 6. it_value = 0 disarms; old_value reports the previous setting */
+		{
+			const rc = setitimer(0, 0, 0, OLD);
+			expect('disarmRc', rc, 0);
+			within('oldValueRemaining', getTv(OLD + 16), 100, 320, 'previous remaining');
+			expect('oldValueInterval', getTv(OLD), 300);
+		}
+		{
+			const cur = getitimer(0);
+			expect('disarmedReports', cur.remainingMs === 0 && cur.intervalMs === 0, true);
+		}
+		sleepSync(350);
+		expect('disarmedDoesNotFire', rt._fireDueTimers('timer-case'), 0);
+		/* 7. alarm(2) is setitimer(ITIMER_REAL) with it_interval = 0 */
+		expect('alarmArms', call(37, 2), 0);
+		{
+			const cur = getitimer(0);
+			within('alarmRemaining', cur.remainingMs, 1000, 2100, '~2000');
+			expect('alarmOneShot', cur.intervalMs, 0);
+		}
+		expect('alarmReplaces', call(37, 1), 2);   /* previous seconds, rounded up */
+		expect('alarmCancelReturns', call(37, 0), 1);
+		expect('alarmCancelled', getitimer(0).remainingMs, 0);
+		sleepSync(1100);
+		expect('cancelledAlarmDoesNotFire', rt._fireDueTimers('timer-case'), 0);
+		/* 8. execve(2) replaces the image with no timer at all (POSIX) */
+		expect('execArm', setitimer(0, 5000, 0), 0);
+		expect('execArmedBefore', rt._timerRemainingMs(proc) > 0, true);
+		{
+			const next = rt._runExec(proc, {
+				path: '/bin/busybox', argv: ['busybox', 'true'], envp: [],
+			});
+			expect('execReplaced', !!(next && next !== proc), true);
+			expect('execDisarmed', rt._timerRemainingMs(next), 0);
+			expect('execNoFire', rt._fireDueTimers('timer-case'), 0);
+		}
+		results.timers = { ...rt.stats().timers };
+		return results;
+	}
+
 	const CMD_AT = 300;
 	/* `echo 'AF''TER-OK'` prints AFTER-OK while the echoed command line keeps
 	 * the quotes, so the marker can only come from the command actually
@@ -646,15 +784,16 @@ if (process.argv[2] === '--case') {
 			mode: 'none', marker: /PRC=\d/,
 			steps: [{ at: CMD_AT, text: 'ping -c 1 qq.com; echo "PRC=$?"\r' }],
 		},
-		/* No -c: resolves through the relay's zone, sends its one probe, then
-		 * pins the SIGINT path.  The follow-up prints the ping child's status
+		/* No -c: resolves through the relay's zone and keeps probing once a
+		 * second (each probe scheduled by the SIGALRM of an ITIMER_REAL
+		 * expiry) until ^C.  The follow-up prints the ping child's status
 		 * *and* proves the prompt, so the case records what ^C really did. */
 		pingNoCount: {
 			mode: 'answer', marker: /AFTER-OK/,
 			steps: [
 				{ at: CMD_AT, text: 'ping qq.com\r' },
-				{ at: 3000, text: '\x03' },
-				{ at: 4000, text: PRC_ALIVE },
+				{ at: 4500, text: '\x03' },
+				{ at: 5600, text: PRC_ALIVE },
 			],
 		},
 		/* The real echo path: the relay measures, BusyBox prints the reply. */
@@ -663,22 +802,25 @@ if (process.argv[2] === '--case') {
 			steps: [{ at: CMD_AT, text: 'ping -c 1 127.0.0.1; echo "PRC=$?"\r' }],
 		},
 		/*
-		 * `-c 2`: BusyBox sends probes 2..N from a SIGALRM handler armed with
-		 * setitimer(ITIMER_REAL).  This guest lift does not forward
-		 * setitimer(38)/alarm(37) to the adapter, so only the first probe is
-		 * ever sent and the process then spins on recvfrom()'s -EAGAIN
-		 * (docs/c6os-wasm-ping-raw-socket.md).  The case is bounded by Ctrl-C
-		 * and accepts the full two-echo contract as soon as the timer path
-		 * lands; until then it pins today's honest shape: one measured reply,
-		 * never a fabricated second one, and a live prompt afterwards.
+		 * `-c 2` on the literal address: BusyBox sends probe 1 inline and
+		 * arms ITIMER_REAL (setitimer 38) with it_interval = 0 to send probe
+		 * 2 from its SIGALRM handler, which is exactly the timer path this
+		 * case is here to pin.  The command terminates on its own, so the
+		 * case never needs ^C.
 		 */
 		pingEchoTwo: {
-			mode: 'answer', icmp: 'ok', marker: /ALIVE-OK/,
-			steps: [
-				{ at: CMD_AT, text: 'ping -c 2 127.0.0.1\r' },
-				{ at: 3000, text: '\x03' },
-				{ at: 4500, text: ALIVE },
-			],
+			mode: 'answer', icmp: 'ok', marker: /PRC=\d/,
+			steps: [{ at: CMD_AT, text: 'ping -c 2 127.0.0.1; echo "PRC=$?"\r' }],
+		},
+		/* `-c 3` on a name: resolution through the relay's zone first, then
+		 * three real probes, three measured replies and a clean exit. */
+		pingEchoThreeQQ: {
+			mode: 'answer', icmp: 'ok', marker: /PRC=\d/,
+			steps: [{ at: CMD_AT, text: 'ping -c 3 qq.com; echo "PRC=$?"\r' }],
+		},
+		/* Direct dispatch, guest never run: the timer ABI/semantics table. */
+		timerSemantics: {
+			mode: 'none', marker: /./, steps: [],
 		},
 		/* Failure a): the bridge cannot do ICMP at all.  net-host.mjs must
 		 * refuse the raw socket with EOPNOTSUPP, and BusyBox must say so in
@@ -743,6 +885,22 @@ if (process.argv[2] === '--case') {
 		net: spec.mode === 'none' ? null : relay,
 		log: () => {},
 	});
+	if (name === 'timerSemantics') {
+		let timer = null;
+		let timerTrap = null;
+		try {
+			timer = await runTimerSemantics(rt);
+		} catch (err) {
+			timerTrap = String((err && err.stack) || err);
+		}
+		const timerStats = rt.stats();
+		fs.writeSync(1, '@@CASE@@' + JSON.stringify({
+			rc: 0, trap: timerTrap, timer,
+			syscalls: timerStats.syscalls, timers: timerStats.timers,
+			elapsed: Date.now() - t0,
+		}) + '\n');
+		process.exit(0);
+	}
 	let rc = null;
 	let trap = null;
 	try {
@@ -757,6 +915,10 @@ if (process.argv[2] === '--case') {
 		events: tty.events,
 		traps: stats.traps,
 		syscalls: stats.syscalls,
+		timers: stats.timers,
+		processes: (stats.processes || []).map((p) => ({
+			pid: p.pid, state: p.state, argv: p.argv, itimerReal: p.itimerReal,
+		})),
 		relayCalls: relay.calls.slice(0, 400),
 		icmp: relay.icmp,
 		dns: relay.dns,
@@ -964,6 +1126,74 @@ function assertPromptAlive(r, label) {
 	check(delay <= 10000, `${label}: prompt answered ${delay} ms after the follow-up was typed (> 10000)`);
 }
 
+/* ---- `ping -c N`: N real probes, N measured replies, exit 0 --------------
+ * The timer contract, asserted on the wire (FakeRelay's own attempt/reply
+ * log), in the guest's transcript and in the adapter's own timer counters.
+ * Nothing here is inferred from an expected count: every reply line must
+ * correspond to a probe the relay really measured. */
+function assertRepeatContract(r, label, { count, host }) {
+	const text = plain(r.out);
+	assertNoTrapNoSpin(r, label);
+	const attempts = (r.icmp && r.icmp.attempts) || [];
+	const replies = (r.icmp && r.icmp.replies) || [];
+	const { lines } = assertReplyProvenance(r, label);
+	check(!/recvfrom: Resource temporarily unavailable/.test(text),
+		`${label}: the guest still reports the pre-timer recvfrom EAGAIN: ` +
+		JSON.stringify(text.slice(-500)));
+	if (check(attempts.length === count,
+		`${label}: the relay measured ${attempts.length} probe(s), want ${count}: ` +
+		JSON.stringify(attempts.map((a) => a.seq)))) {
+		const seqs = attempts.map((a) => a.seq);
+		check(new Set(seqs).size === count,
+			`${label}: seq numbers are not distinct: ${JSON.stringify(seqs)}`);
+		check(attempts.every((a) => a.type === 8 && a.code === 0),
+			`${label}: not an ICMP echo request: ${JSON.stringify(attempts)}`);
+		check(attempts.every((a) => a.host === host),
+			`${label}: wrong probe host: ${JSON.stringify(attempts.map((a) => a.host))}`);
+		check(new Set(attempts.map((a) => a.id)).size <= 1,
+			`${label}: the ICMP id changed between probes: ${JSON.stringify(attempts)}`);
+	}
+	check(lines.length === count,
+		`${label}: ${lines.length} reply line(s) for ${count} probes: ` +
+		JSON.stringify(text.slice(-500)));
+	check(replies.length === count,
+		`${label}: ${replies.length} reply packet(s) queued, want ${count}`);
+	for (const line of lines) {
+		check(/ttl=64\b/.test(line),
+			`${label}: reply line lacks the relay's ttl=64: ${JSON.stringify(line)}`);
+		check(new RegExp('bytes from ' + ICMP_SRC + '\\b').test(line),
+			`${label}: reply line source is not the relay's measured ${ICMP_SRC}: ` +
+			JSON.stringify(line));
+	}
+	check(new RegExp(`\\b${count} packets transmitted\\b`).test(text),
+		`${label}: no "${count} packets transmitted" summary: ` +
+		JSON.stringify(text.slice(-500)));
+	check(new RegExp(`\\b${count} packets received\\b`).test(text),
+		`${label}: no "${count} packets received" summary: ` +
+		JSON.stringify(text.slice(-500)));
+	check(/0% packet loss/.test(text),
+		`${label}: no "0% packet loss" summary: ` + JSON.stringify(text.slice(-500)));
+	assertPrc(r, label, [0]);
+	check(r.rc === 0, `${label}: shell did not exit cleanly (rc=${r.rc} trap=${r.trap})`);
+	/* The adapter's own bookkeeping: probes 2..N are scheduled by a timer
+	 * expiry that became a pending SIGALRM and interrupted the empty
+	 * recvfrom wait.  A guest that printed the right text without this would
+	 * have invented its probes. */
+	const timers = r.timers || {};
+	check(Number(timers.armed || 0) >= count - 1,
+		`${label}: the adapter armed ${timers.armed} ITIMER_REAL timer(s), want >= ` +
+		`${count - 1}: ` + JSON.stringify(timers));
+	check(Number(timers.fired || 0) >= count - 1,
+		`${label}: ${timers.fired} expir(y/ies) became SIGALRM, want >= ${count - 1}: ` +
+		JSON.stringify(timers));
+	check(Number(timers.interrupted || 0) >= count - 1,
+		`${label}: ${timers.interrupted} recvfrom wait(s) reported -EINTR, want >= ` +
+		`${count - 1}: ` + JSON.stringify(timers));
+	check(Number(timers.refused || 0) === 0,
+		`${label}: an honest timer request was refused: ` + JSON.stringify(timers));
+	return { attempts, lines, replies };
+}
+
 /* ---- `-c 1 qq.com` with an answer: the relay's own zone resolves ---------
  * The resolver's queries are answered by FakeRelay (A DNS_A).  Once
  * sendmsg(46)/recvmsg(47) are folded onto 44/45 inside the guest runtime,
@@ -1104,14 +1334,13 @@ for (const spec of [
 	check(r.rc === 0, `${spec.label}: shell did not exit cleanly (rc=${r.rc} trap=${r.trap})`);
 }
 
-/* ---- `ping qq.com` without -c: resolution, one probe, then the SIGINT path -
- * The name resolves now, so ping sends its first probe and prints a real
- * reply; probes 2..N are still armed with setitimer(ITIMER_REAL)/SIGALRM, which
- * this guest lift does not forward, so it then spins on recvfrom()'s -EAGAIN
- * until ^C.  ^C lands in Ping's SIGINT handler (`print_stats_and_exit`), which
- * is where the shipped runtime's wrong %rsp parity shows up.  Both the shipped
- * shape (the pinned reason-6 trap, then a live shell) and the fixed shape (the
- * real statistics block) are accepted -- and nothing in between. */
+/* ---- `ping qq.com` without -c: one probe a second until ^C ---------------
+ * The name resolves from the relay's zone, probe 1 goes out inline and every
+ * later probe is scheduled by an ITIMER_REAL expiry (SIGALRM), so the relay
+ * measures several distinct probes before ^C.  ^C then reaches BusyBox's
+ * `print_stats_and_exit`, which prints the real statistics block and exits 0.
+ * The pre-timer shape -- one echo, then `recvfrom: Resource temporarily
+ * unavailable` until ^C -- is a FAILURE here. */
 {
 	const label = 'ping qq.com (no -c) + Ctrl-C';
 	const r = runCase('pingNoCount');
@@ -1132,40 +1361,68 @@ for (const spec of [
 		const dns = assertDnsProvenance(r, label);
 		check(dns.addresses.length >= 1 && dns.answered >= 1,
 			`${label}: this relay answered no A record: ` + JSON.stringify(dns));
-		/* 2. exactly one probe (probes 2..N need setitimer) and one real reply. */
-		const { lines, attempts } = assertReplyProvenance(r, label);
-		check(attempts.length === 1,
-			`${label}: the relay measured ${attempts.length} probe(s), want 1: ` +
+		/* 2. more than one probe really went out, and it kept its interval. */
+		const attempts = (r.icmp && r.icmp.attempts) || [];
+		const replies = (r.icmp && r.icmp.replies) || [];
+		const seqs = attempts.map((a) => a.seq);
+		check(attempts.length >= 2,
+			`${label}: the relay measured ${attempts.length} probe(s), want >= 2: ` +
 			JSON.stringify(attempts));
-		if (attempts.length) {
-			check(attempts[0].host === DNS_A,
-				`${label}: the probe went to ${attempts[0].host}, not ${DNS_A}`);
+		check(new Set(seqs).size === seqs.length,
+			`${label}: seq numbers repeat: ${JSON.stringify(seqs)}`);
+		check(attempts.every((a) => a.host === DNS_A),
+			`${label}: a probe went somewhere other than the resolved ${DNS_A}: ` +
+			JSON.stringify(attempts.map((a) => a.host)));
+		check(replies.length === attempts.length,
+			`${label}: the relay queued ${replies.length} reply packet(s) for ` +
+			`${attempts.length} measured probe(s)`);
+		/* 3. reply-line provenance by seq, not by count: ^C can land inside the
+		 * reply print, which reprints that one line -- but no reply line may
+		 * exist for a probe the relay never measured, and every measured probe
+		 * must have one. */
+		const lineSeqs = [...text.matchAll(/bytes from [^:\n]*: seq=(\d+)/g)]
+			.map((m) => Number(m[1]));
+		for (const seq of seqs) {
+			check(lineSeqs.includes(seq),
+				`${label}: no reply line for the measured probe seq=${seq}: ` +
+				JSON.stringify(text.slice(-500)));
 		}
-		check(lines.length === 1,
-			`${label}: ${lines.length} reply line(s), want 1: ` + JSON.stringify(text.slice(-400)));
-		/* 3. the timer gap, in the guest's own words. */
-		check(/ping: recvfrom: Resource temporarily unavailable/.test(text),
-			`${label}: expected the guest's own recvfrom EAGAIN diagnostic until ^C: ` +
+		for (const seq of lineSeqs) {
+			check(seqs.includes(seq),
+				`${label}: a reply line for seq=${seq}, which the relay never measured: ` +
+				JSON.stringify(text.slice(-500)));
+		}
+		/* 4. the timer path replaced the EAGAIN spin. */
+		check(!/recvfrom: Resource temporarily unavailable/.test(text),
+			`${label}: the guest still printed the pre-timer recvfrom EAGAIN: ` +
 			JSON.stringify(text.slice(-500)));
-		/* 4. what ^C did.  With sigframe-rsp-parity.patch in the guest the
-		 * handler runs to completion and prints its statistics; the pre-fix
-		 * trap is reported as a failure by checkSigintShape. */
-		const { pinned, stats } = checkSigintShape(r, label, text);
+		/* 5. what ^C did: the real statistics block, no frame trap. */
+		const { stats, pinned } = checkSigintShape(r, label, text);
 		if (check(stats, `${label}: no statistics block after ^C: ` +
 			JSON.stringify(text.slice(-500)))) {
-			check(/\b1 packets transmitted\b/.test(text),
-				`${label}: no "1 packets transmitted" summary after ^C: ` +
-				JSON.stringify(text.slice(-500)));
-			check(/\b1 packets received\b/.test(text),
-				`${label}: no "1 packets received" summary after ^C: ` +
-				JSON.stringify(text.slice(-500)));
+			const m = /(\d+) packets transmitted, (\d+) packets received/.exec(text);
+			if (check(!!m, `${label}: no "N packets transmitted, N packets received" ` +
+				`line: ` + JSON.stringify(text.slice(-500)))) {
+				const transmitted = Number(m[1]);
+				const received = Number(m[2]);
+				check(transmitted >= 2,
+					`${label}: the summary claims ${transmitted} probe(s), want >= 2`);
+				check(received === transmitted,
+					`${label}: ${transmitted} transmitted but ${received} received: ` +
+					JSON.stringify(text.slice(-500)));
+				check(transmitted <= attempts.length,
+					`${label}: ${transmitted} probe(s) claimed but only ${attempts.length} ` +
+					`reached the relay: ` + JSON.stringify(text.slice(-500)));
+			}
+			check(/0% packet loss/.test(text),
+				`${label}: no "0% packet loss": ` + JSON.stringify(text.slice(-500)));
 		}
 		assertPrc(r, label, [0]);
 		if (!pinned.length) {
-			notes.push(`${label}: the SIGINT handler printed its statistics, ping ` +
-				`exited PRC=${prcOf(r)}, no guest trap`);
+			notes.push(`${label}: relay saw seq=[${seqs.join(',')}] -> statistics ` +
+				`printed after ^C, ping exited PRC=${prcOf(r)}, no guest trap`);
 		}
-		/* 5. the shell survived either way and answers its tty. */
+		/* 6. the shell survived and answers its tty. */
 		const after = inputAt(r, PRC_ALIVE);
 		if (check(!!after, `${label}: the follow-up echo was never typed`)) {
 			const echoed = firstMatch(r, /AFTER-OK/, after.at);
@@ -1175,6 +1432,37 @@ for (const spec of [
 			}
 		}
 		check(r.rc === 0, `${label}: shell did not exit cleanly (rc=${r.rc} trap=${r.trap})`);
+	}
+}
+
+/* ---- the timer ABI and its semantics, through the adapter's dispatch ----
+ * Every assertion in this case is a direct linux.syscall call on a booted but
+ * unrun guest, so the table it builds is the host's real answer (rc,
+ * getitimer readback, pending-signal state) rather than a transcript read. */
+{
+	const label = 'setitimer/getitimer/alarm semantics (direct dispatch)';
+	const r = runCase('timerSemantics');
+	notes.push(`${label}: ${r.timedOut ? 'TIMED OUT' : ('child ' + r.elapsed + 'ms')}`);
+	if (check(!r.timedOut && !r.error, `${label}: ${r.error || 'timed out'}`)) {
+		check(!r.trap, `${label}: the case itself trapped: ${JSON.stringify(r.trap)}`);
+		const results = r.timer || {};
+		const keys = Object.keys(results).filter((k) => k !== 'timers');
+		check(keys.length >= 25,
+			`${label}: only ${keys.length} assertion(s) ran, want >= 25`);
+		for (const key of keys) {
+			const item = results[key] || {};
+			check(item.ok, `${label}: ${key}: got ${JSON.stringify(item.got)}, ` +
+				`want ${JSON.stringify(item.want)}`);
+		}
+		const timers = results.timers || {};
+		check(Number(timers.fired || 0) === 3,
+			`${label}: ${timers.fired} expiries became SIGALRM, want exactly 3 ` +
+			`(one one-shot + two from the repeating timer): ` + JSON.stringify(timers));
+		check(Number(timers.refused || 0) === 3,
+			`${label}: ${timers.refused} refusal(s), want 3 (ITIMER_VIRTUAL, ` +
+			`ITIMER_PROF, ITIMER_VIRTUAL/cur_value): ` + JSON.stringify(timers));
+		notes.push(`${label}: ${keys.length} assertion(s); timer stats ` +
+			JSON.stringify(timers));
 	}
 }
 
@@ -1239,71 +1527,63 @@ for (const [name, label, count] of [
 	}
 }
 
-/* ---- `-c 2`: two probes, or the documented single-probe limitation ----- */
+/* ---- `-c 2` / `-c 3`: the timer really schedules probes 2..N ----------- */
 {
-	const label = 'ping -c 2 127.0.0.1 (probes 2..N need setitimer/SIGALRM)';
+	const label = 'ping -c 2 127.0.0.1 (probe 2 scheduled by SIGALRM)';
 	const r = runCase('pingEchoTwo');
 	notes.push(`${label}: ${r.timedOut ? 'TIMED OUT' : ('child ' + r.elapsed + 'ms')}`);
 	if (check(!r.timedOut && !r.error, `${label}: ${r.error || 'timed out'}`)) {
-		const text = plain(r.out);
-		assertNoTrapNoSpin(r, label);
-		const attempts = (r.icmp && r.icmp.attempts) || [];
-		check(attempts.length >= 1,
-			`${label}: the relay saw no probe at all: ` + JSON.stringify(text.slice(-400)));
-		if (attempts.length) {
-			check(attempts[0].type === 8 && attempts[0].code === 0 && attempts[0].seq === 0,
-				`${label}: first probe is not an ICMP echo request seq=0: ` +
-				JSON.stringify(attempts[0]));
-			/* Every probe got exactly one reply line, never more. */
-			const lines = text.match(
-				/[1-9][0-9]* bytes from 127\.0\.0\.1\b[^\n]*\btime=[0-9.]+/g) || [];
-			check(lines.length === attempts.length,
-				`${label}: ${lines.length} reply line(s) for ${attempts.length} measured ` +
-				`probe(s): ` + JSON.stringify(text.slice(-400)));
-			check(!!REPLY_LINE.exec(text),
-				`${label}: no real BusyBox reply line with time=: ` +
-				JSON.stringify(text.slice(-400)));
+		const { attempts } = assertRepeatContract(r, label, {
+			count: 2, host: '127.0.0.1',
+		});
+		/* The shell and the ping child are different processes: the timer must
+		 * live on the child that armed it, and the shell must not inherit one
+		 * (fork/execve start disarmed). */
+		const procs = r.processes || [];
+		const shell = procs.find((p) => p.pid === 1);
+		const child = procs.find((p) => p.pid !== 1 && /ping/.test(
+			JSON.stringify(p.argv || [])));
+		check(!!child, `${label}: no ping process in the process table: ` +
+			JSON.stringify(procs.map((p) => ({ pid: p.pid, argv: p.argv }))));
+		if (check(!!shell, `${label}: no pid 1 in the process table`)) {
+			check(shell.itimerReal === null,
+				`${label}: the shell carried a timer it never armed: ` +
+				JSON.stringify(shell.itimerReal));
 		}
-		if (attempts.length >= 2) {
-			/* Full contract: probes 2..N were scheduled and answered. */
-			const seqs = attempts.map((a) => a.seq);
-			check(new Set(seqs).size === attempts.length,
-				`${label}: seq numbers are not distinct: ${JSON.stringify(seqs)}`);
-			check(/\b2 packets received\b/.test(text),
-				`${label}: no "2 packets received" summary: ` +
-				JSON.stringify(text.slice(-400)));
-			check(prcOf(r) === 0,
-				`${label}: exit status ${prcOf(r)}, want 0`);
-			notes.push(`${label}: relay saw seq=[${seqs.join(',')}] ` +
-				`-> two measured replies`);
-		} else {
-			/*
-			 * Today's honest shape.  BusyBox arms ITIMER_REAL with
-			 * setitimer(38) to send the next probe; the guest lift does not
-			 * forward setitimer/alarm, so the second probe is never sent and
-			 * ping spins on recvfrom()'s -EAGAIN.  Assert the guest's own
-			 * words, not an invented success.
-			 */
-			check(/recvfrom: Resource temporarily unavailable/.test(text),
-				`${label}: expected the guest's own EAGAIN diagnostic after the ` +
-				`single probe: ` + JSON.stringify(text.slice(-400)));
-			check(!/\b2 packets received\b/.test(text),
-				`${label}: a "2 packets received" summary was printed after ONE probe: ` +
-				JSON.stringify(text.slice(-400)));
-			notes.push(`${label}: relay saw ONE probe (id=${attempts.length ? attempts[0].id : '?'} ` +
-				`seq=0); probes 2..N are scheduled by setitimer(ITIMER_REAL)/SIGALRM, ` +
-				`which this guest lift does not forward ` +
-				`(docs/c6os-wasm-ping-raw-socket.md#仍然缺的), so ping spins on ` +
-				`recvfrom EAGAIN until ^C`);
+		if (child) {
+			check(!!child.itimerReal && Number(child.itimerReal.expiries) >= 1,
+				`${label}: the ping child's own ITIMER_REAL never expired: ` +
+				JSON.stringify(child.itimerReal));
 		}
-		/* ^C here takes exactly the same SIGINT path as the no-`-c` case, so
-		 * the same two shapes are the only honest outcomes: the pinned frame
-		 * trap in BusyBox's statistics handler, or (once the rt_sigframe %rsp
-		 * parity is fixed) that handler's real statistics block. */
-		checkSigintShape(r, label, text);
-		assertPromptAlive(r, label);
-		check(r.rc === 0, `${label}: shell did not exit cleanly (rc=${r.rc} trap=${r.trap})`);
 		check(r.elapsed < 20000, `${label}: case took ${r.elapsed} ms`);
+		notes.push(`${label}: relay saw seq=[${attempts.map((a) => a.seq).join(',')}] ` +
+			`-> 2 measured replies, PRC=${prcOf(r)}`);
+	}
+}
+{
+	const label = `ping -c 3 qq.com (name resolved from the relay zone, 3 probes)`;
+	const r = runCase('pingEchoThreeQQ');
+	notes.push(`${label}: ${r.timedOut ? 'TIMED OUT' : ('child ' + r.elapsed + 'ms')}`);
+	if (check(!r.timedOut && !r.error, `${label}: ${r.error || 'timed out'}`)) {
+		const text = plain(r.out);
+		/* The address in the header can only come from the relay's own A. */
+		const headerEvent = firstMatch(r, PING_HEADER_QQ, CMD_AT);
+		if (check(!!headerEvent, `${label}: no \`PING qq.com (${DNS_A})\` header: ` +
+			JSON.stringify(text.slice(-400)))) {
+			check(headerEvent.at - CMD_AT <= 10000,
+				`${label}: the header appeared ${headerEvent.at - CMD_AT} ms after the ` +
+				`command was typed (> 10000)`);
+		}
+		const dns = assertDnsProvenance(r, label);
+		check(dns.addresses.length >= 1 && dns.answered >= 1,
+			`${label}: this relay answered no A record: ` + JSON.stringify(dns));
+		check(!/bad address/.test(text),
+			`${label}: the guest failed the lookup: ` + JSON.stringify(text.slice(-400)));
+		const { attempts } = assertRepeatContract(r, label, {
+			count: 3, host: DNS_A,
+		});
+		notes.push(`${label}: relay saw seq=[${attempts.map((a) => a.seq).join(',')}] ` +
+			`to ${DNS_A} -> 3 measured replies, PRC=${prcOf(r)}`);
 	}
 }
 
@@ -1400,6 +1680,8 @@ if (failures.length) {
 	console.log(`FAIL: x64-alpine ping (${failures.length} assertion(s))`);
 	process.exit(1);
 }
-console.log('PASS: x64-alpine ping measures a real relay RTT, resolves names from ' +
-	'the relay\'s own DNS answer and every failure stays honest (reply bytes are ' +
-	'synthetic, no DNS answer and no reply line is ever invented)');
+console.log('PASS: x64-alpine ping sends every probe it promises (`-c N` and ' +
+	'continuous ping run on the adapter\'s ITIMER_REAL/SIGALRM path), measures a ' +
+	'real relay RTT, resolves names from the relay\'s own DNS answer and every ' +
+	'failure stays honest (reply bytes are synthetic, no DNS answer and no reply ' +
+	'line is ever invented)');

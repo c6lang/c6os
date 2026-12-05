@@ -1,0 +1,125 @@
+# socketpair.patch -- forward socketpair(53) to the host so BusyBox wget can
+# follow an http:// -> https:// redirect.
+#
+# Symptom (shipped guest, `wget http://127.0.0.1:8080/` answered with a 301 to
+# an https:// URL):
+#   wget: socketpair: Function not implemented
+# and the download dies before the TLS hop.  The user sees it on any redirect
+# from plain http to https, e.g. most real sites.
+#
+# Where it comes from: this runtime's syscall dispatcher has a closed list of
+# socket numbers (41/42/44/45/49/51/52/54/55) and everything else that reaches
+# the trailing `default:` is answered `X64_ENOSYS` locally -- the host's
+# linux.syscall import is never entered, so the page adapter cannot even see the
+# call.  That is what the adapter's syscall profile shows: no 53 at all.
+#
+# The change (one define, one forwarder, one dispatcher case):
+#   + #define X64_NR_SOCKETPAIR 53
+#   + sys_socketpair(): sv[2] is an *out* buffer, translated exactly like
+#     getsockname's socklen_t -- x64_check_range() + x64_out_ok() (the soft-MMU
+#     write probe, so a COW page is copied before the host stores into it) and
+#     then x64_out_ptr(); a NULL/unwritable sv is -EFAULT here, before the host
+#     call, with no kernel range fault.
+#   + case X64_NR_SOCKETPAIR: return sys_socketpair(a1, a2, a3, a4);
+# Nothing is decided locally: the adapter owns the pair object and answers with
+# the honest errno for a non-AF_UNIX family (-EAFNOSUPPORT), a bad type
+# (-EINVAL) or a descriptor table it cannot extend (-EMFILE).  This is a pure
+# pointer forwarder, like sys_bind()/sys_sockname() next to it.
+#
+# Why the pair lives in the adapter and not in the kernel: the wasm-mode c6os
+# kernel has no AF_UNIX object model at all.  `lx_reject_nr()` in
+# abi/wasm-linux/wasm_linux_abi.c6 lists 53 and answers -ENOSYS, and
+# linux/socket.c / linux/afunix.c are the native LxFdTab flavour that is not
+# linked into the page kernel (Makefile WASM_SRCS = kernel/tick.c6 +
+# port/wasm/* + abi/wasm-linux/*).  Building AF_UNIX into the wasm kernel would
+# add a second fd model and cross-memory marshalling for no user-visible gain;
+# the adapter already owns every other socket-like object on this page (relay
+# sockets, control sockets).
+#
+# Baseline: the x64lang snapshot /tmp/sig-verify/base/x64lang
+# (wasm/x64_runtime.c dd4a2f31ffb41b5072ee0e71fe8a52722ffa8b1dbfdc6e372edb920fa7268600,
+# 198216 B) with the recorded series applied, i.e. the source that built the
+# 11,346,722 B shipped guest:
+#   wasm/x64_runtime.c
+#   sha256 7e0859b3018582c25ef5db76ab066ec54c2b164f95da11096dde512e7d250ccc
+#   232377 B  (that is the content the builder reports as the object-cache key,
+#   and it is what the five earlier patches produce: softmmu-ceiling-windows,
+#   flat-call-stack, preempt-sched, msg-sendmsg-recvmsg, sigframe-rsp-parity.)
+# Applying this patch on top yields 528d323f07454f0ca117580b2f7390de31e589ec048a28638473e8b92f30b346
+# (234086 B).
+#
+# Apply order (the series that produces the shipped guest):
+#   patch -p1 < tools/x64lang/patches/softmmu-ceiling-windows.patch
+#   patch -p1 < tools/x64lang/patches/flat-call-stack.patch
+#   patch -p1 < tools/x64lang/patches/preempt-sched.patch
+#   patch -p1 < tools/x64lang/patches/msg-sendmsg-recvmsg.patch
+#   patch -p1 < tools/x64lang/patches/sigframe-rsp-parity.patch
+#   patch -p1 < tools/x64lang/patches/socketpair.patch          # this one
+#
+# Build recipe (unchanged apart from the runtime source; a runtime-only change
+# is a relink off the cached IR object):
+#   sh tools/x64lang/build-guest-fast.sh \
+#     --ir /tmp/fold/busybox-p.ll \
+#     --out web/x64-alpine/build/busybox-sh-uya.wasm \
+#     --opt O1 --split 0 --jobs 8 \
+#     --runtime-dir <patched tree>/wasm --preempt
+#
+#   recorded series, no this patch  -> fdc15354…  11,345,319 B
+#   + this patch                    -> e2edd99d…  11,346,777 B
+#   (only x64_runtime.c recompiles; the IR object is a cache HIT, so the relink
+#   is ~5.5 s.  The x64_runtime.c object key changes because the source does.)
+#
+# Verified by web/x64-alpine/tests/check-wget-tls-node.mjs (the http->https
+# redirect end-to-end gate) and by the twelve suites of `make check-node-suites`.
+--- a/wasm/x64_runtime.c
++++ b/wasm/x64_runtime.c
+@@ -309,6 +309,7 @@
+ #define X64_NR_BIND          49
+ #define X64_NR_GETSOCKNAME   51
+ #define X64_NR_GETPEERNAME   52
++#define X64_NR_SOCKETPAIR    53
+ #define X64_NR_SENDTO        44
+ #define X64_NR_RECVFROM      45
+ #define X64_NR_SENDMSG       46
+@@ -4301,6 +4302,32 @@
+                                0, 0, 0);
+ }
+ 
++/* socketpair(53): sv[2] is an *output* buffer of two ints, so this is the
++ * same buffer translation getsockname uses for its socklen_t -- one probe
++ * through the write path, then the host stores the two descriptors into the
++ * translated window.  The pair itself is the *host's* object (the wasm-linux
++ * kernel this guest links has no AF_UNIX: linux/socket.c and linux/afunix.c
++ * are the native LxFdTab flavour and are not part of the page kernel), so the
++ * adapter allocates both ends and answers the family/type validation.  A NULL
++ * or unwritable sv is -EFAULT here, before any host call.
++ *
++ * Why this exists at all: BusyBox wget's https path is
++ * socketpair() + fork() + a TLS copier on the child's end (FEATURE_WGET_HTTPS,
++ * the internal TLS; no external `openssl` binary is shipped).  Without this
++ * case the dispatcher below falls to `default: return X64_ENOSYS`, which is the
++ * `wget: socketpair: Function not implemented` the user sees right after an
++ * http:// -> https:// redirect. */
++static i64 sys_socketpair(i64 domain, i64 type, i64 protocol, i64 sv)
++{
++    if (sv == 0)
++        return X64_EFAULT;
++    x64_check_range(sv, 8);
++    if (!x64_out_ok((u64)sv, 8))
++        return X64_EFAULT;
++    return __x64_linux_syscall(X64_NR_SOCKETPAIR, domain, type, protocol,
++                               linux_offset(x64_out_ptr(sv, 8)), 0, 0);
++}
++
+ static i64 sys_sendto(i64 fd, i64 buf, i64 len, i64 flags, i64 addr,
+                       i64 addrlen)
+ {
+@@ -6239,6 +6266,8 @@
+         return sys_sockname(X64_NR_GETSOCKNAME, a1, a2, a3);
+     case X64_NR_GETPEERNAME:
+         return sys_sockname(X64_NR_GETPEERNAME, a1, a2, a3);
++    case X64_NR_SOCKETPAIR:
++        return sys_socketpair(a1, a2, a3, a4);
+     case X64_NR_SENDTO:
+         return sys_sendto(a1, a2, a3, a4, a5, a6);
+     case X64_NR_RECVFROM:

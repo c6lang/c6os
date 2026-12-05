@@ -312,6 +312,11 @@ export const EXTRA_DEVICES = [
 	{ path: '/dev', kind: 'dir', mode: 0o755 },
 	{ path: '/dev/null', kind: 'chr', mode: 0o666, dev: 'null', major: 1, minor: 3 },
 	{ path: '/dev/zero', kind: 'chr', mode: 0o666, dev: 'zero', major: 1, minor: 5 },
+	/* BusyBox's TLS client reads its handshake randomness from /dev/urandom
+	 * (`open_read_close("/dev/urandom", buf, len)` in networking/tls.c).  The
+	 * node was missing, so `wget https://...` died in tls_handshake with
+	 * ENOENT right after the socketpair fork -- see vfs.mjs chrRead. */
+	{ path: '/dev/urandom', kind: 'chr', mode: 0o666, dev: 'urandom', major: 1, minor: 9 },
 	{ path: '/dev/tty', kind: 'chr', mode: 0o666, dev: 'tty', major: 5, minor: 0 },
 	{ path: '/dev/ptmx', kind: 'chr', mode: 0o666, dev: 'ptmx', major: 5, minor: 2 },
 	/* Devpts root: empty here, but vfs.getdents64 lists the live pairs from the

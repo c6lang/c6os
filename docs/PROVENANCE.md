@@ -84,11 +84,11 @@ the human record for the same data.
     {
       "id": "guest-x64-alpine-busybox",
       "path": "web/x64-alpine/build/busybox-sh-uya.wasm",
-      "bytes": 11346722,
-      "sha256": "a71cb6bd958f0964e3c14b804b40b99d6a22aef3d09fc731335e8443edad5a73",
-      "what": "x64lang-lifted Alpine BusyBox 1.38.0 ash + applets (x86_64 -> wasm32), soft MMU, X4d fork/execve/wait4, signal engine, sendmsg/recvmsg DNS path, flat call/ret stack + preemption points, setjmp/longjmp return-stack reconciliation (`@x64_ljsave`), `uname(2)`; **no asyncify instrumentation** (retired 2026-12-05, see docs/x64lang-asyncify-retirement.md)",
+      "bytes": 11346777,
+      "sha256": "e2edd99ddf121b1d343114ab8bfc84fd28ff36c954cc4167f7a3cbae6d6a9f54",
+      "what": "x64lang-lifted Alpine BusyBox 1.38.0 ash + applets (x86_64 -> wasm32), soft MMU, X4d fork/execve/wait4, signal engine, sendmsg/recvmsg DNS path, flat call/ret stack + preemption points, setjmp/longjmp return-stack reconciliation (`@x64_ljsave`), `uname(2)`, `socketpair(2)` (the AF_UNIX pair itself is owned by the page adapter, not by the wasm kernel -- see web/x64-alpine/README.md); **no asyncify instrumentation** (retired 2026-12-05, see docs/x64lang-asyncify-retirement.md)",
       "record": {
-        "source_tree": "/tmp/sig-verify/base/x64lang (content-pinned snapshot, not a git checkout; the canonical ~/x64lang tree cannot build this guest) + the patch series in tools/x64lang/patches applied in the documented order (softmmu-ceiling-windows, flat-call-stack, preempt-sched, msg-sendmsg-recvmsg, sigframe-rsp-parity; signal-engine is already in the snapshot)",
+        "source_tree": "/tmp/sig-verify/base/x64lang (content-pinned snapshot, not a git checkout; the canonical ~/x64lang tree cannot build this guest) + the patch series in tools/x64lang/patches applied in the documented order (softmmu-ceiling-windows, flat-call-stack, preempt-sched, msg-sendmsg-recvmsg, sigframe-rsp-parity, socketpair; signal-engine is already in the snapshot) After those patches `wasm/x64_runtime.c` is `7e0859b3…` (232,377 B), and with `socketpair.patch` on top it is `528d323f…` (234,086 B)",
         "source_commit": "snapshot identified by content: wasm/x64_runtime.c dd4a2f31…, wasm/x64_mmu.c c99fa0ce…, src/x64/lift.c6 1360b5e2…, build/x64lang 710f6581…; canonical x64lang main is 0e7770b760855a3700b4a21e37e368e04a0411ee (no wasm/x64_mmu.c, 0 X64_SOFT_MMU)",
         "toolchain": "clang/wasm-ld 19.1.4 (Deepin, /usr/lib/llvm-19/bin), node v24.13.1",
         "build_command": "<patched tree>/build/x64lang /tmp/guest-tty/busybox-tty-lift.elf -o busybox-p.ll --lift-all --soft-mmu --preempt --preempt-block 256 --preempt-retstack 65536 --no-cache && sh tools/x64lang/build-guest-fast.sh --ir busybox-p.ll --out web/x64-alpine/build/busybox-sh-uya.wasm --opt O1 --split 0 --jobs 8 --runtime-dir <patched tree>/wasm --preempt",
@@ -165,6 +165,13 @@ the human record for the same data.
             "note": "applies after msg-sendmsg-recvmsg; rt_sigframe %rsp parity"
           },
           {
+            "path": "tools/x64lang/patches/socketpair.patch",
+            "bytes": 6403,
+            "sha256": "225929d56dc8f2cf826432dec0a777100ae698bdf9fd0550ba91653817571653",
+            "location": "repo",
+            "note": "applies last; adds X64_NR_SOCKETPAIR (53) to the runtime dispatcher and forwards it to the guest linux.syscall with the same out-pointer translation as getsockname, so the adapter builds the pair host-side"
+          },
+          {
             "path": "tools/x64lang/patches/signal-engine.patch",
             "bytes": 33149,
             "sha256": "33d215d60f524f8a8b595307d249aaca174e3696a41154d929a68ed4491a3565",
@@ -181,6 +188,11 @@ the human record for the same data.
         ]
       },
       "superseded": [
+        {
+          "bytes": 11346722,
+          "sha256": "a71cb6bd958f0964e3c14b804b40b99d6a22aef3d09fc731335e8443edad5a73",
+          "note": "socketpair-less live guest: `wget http://... -> https://...` aborted with `wget: socketpair: Function not implemented` because runtime syscall 53 still fell through to X64_ENOSYS"
+        },
         {
           "bytes": 11060056,
           "sha256": "3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb",
@@ -537,8 +549,18 @@ a functionally equivalent but byte-different module.  The whole chain was rerun
 from the snapshot above while landing the `@x64_ljsave` fix: the five patches
 apply cleanly in that order, the rebuilt lifter is 15,211,168 B /
 `6577fbf3…`, the runtime is `7e0859b3…`, the relift is 113,531,711 B /
-`bea018ef…`, and a relink off the cached IR object reproduces the shipped
-11,346,722 B / `a71cb6bd…` byte for byte in 5.0 s.
+`bea018ef…`, and a relink off the cached IR object reproduces the
+then-shipped 11,346,722 B / `a71cb6bd…` byte for byte in 5.0 s.
+
+Landing `socketpair(2)` rebuilt the same chain with `socketpair.patch` on top:
+the runtime becomes `528d323f…` (234,086 B), the IR object cache key is
+unchanged (the patch only touches `wasm/x64_runtime.c`), and the guest becomes
+11,346,777 B / `e2edd99d…`.  The runtime stage is byte-reproducible here, but
+the post-link `wasm-opt -O1` stage is not reproducible on this host (wasm-opt
+120 with clang 19.1.4 turns the same `7e0859b3…` runtime into a
+11,345,319 B / `fcd15354…` module), so this pin records the artifact that was
+actually built and verified instead of claiming a byte-for-byte match with the
+previous one.
 
 ### Agent rebuild recipe
 

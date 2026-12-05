@@ -2,6 +2,11 @@
 
 ## 现状（本次实测，2026-12-05）
 
+- **连续 ping 已修好（本轮）**：`ping -c 3 qq.com` 实测发出三个真实探测、
+  三行 reply、`3 packets transmitted, 3 packets received`、退出码 0；不带
+  `-c` 的 `ping qq.com` 每秒一个探测直到 `^C`，`^C` 后打印真实统计、
+  `PRC=0`，中间**不再有** `recvfrom: Resource temporarily unavailable`。
+  原理与实测数字见下面「落地结果」与「曾经缺的两条」。
 - 深圳 relay 已经部署 `/public/icmp`：用页面 Origin
   `https://c6lang.github.io` 做 WSS 握手得到 `101`，发一帧 echo 拿回
   `{"type":"reply","ok":true,"rttMs":0.021,"ttl":64,"src":"127.0.0.1"}`。
@@ -118,18 +123,79 @@
   实测 guest 输出：`64 bytes from 127.0.0.1: seq=0 ttl=64 time=42.000 ms`、
   `1 packets transmitted, 1 packets received`、退出码 0。
 
-## 仍然缺的（第 2 条已修并落地；只剩 setitimer/SIGALRM）
+- `web/x64-alpine/web/adapter.mjs`（本轮）：按进程的 `ITIMER_REAL`
+  （`_timerOf` / `_timerSet` / `_timerRemainingMs` / `_timerDisarm` /
+  `_fireDueTimers`）+ `linux.syscall` 36/37/38 + `sysRecvfrom` 的
+  EINTR 等待。`stats()` 新增 `timers:
+  {armed,disarmed,fired,refused,dropped,interrupted}` 和每进程的
+  `itimerReal`，测试据此证明「定时器真的响了」，而不是只看输出文字。
+- `tools/wasm-linux/linux-host.mjs`（本轮）：asm-generic 数字
+  `getitimer=102` / `setitimer=103`（musl 的 `alarm()` 就是
+  `setitimer(ITIMER_REAL)`，asm-generic 没有 `__NR_alarm`），
+  `fireDueTimers()` 挂在 `syscallImpl` 的 prelude——与 `^C` 同一个位置。
+  该 sysroot 是 ILP32，`struct itimerval` 16 字节（32 位
+  `tv_sec`/`tv_usec`，`it_value` 在 +8），实测 `busybox ping -c 3
+  127.0.0.1` 发出 `seq=0,1,2` 三个探测、三行 reply、`3 packets transmitted,
+  3 packets received`、退出 0；裸 ICMP 读取在有定时器时改为有界阻塞等待，
+  到期返回 `-EINTR`（`tools/wasm-linux/check-net-tools.mjs` 仍 PASS）。
+- `web/x64-alpine/tests/check-ping-node.mjs`（本轮）：用例 13 → 15
+  （新增 `pingEchoThreeQQ`、`timerSemantics`）。`-c 2` / `-c 3` / 不带 `-c`
+  三个用例都按严格契约断言（见下），`timerSemantics` 直接打
+  `_guestDispatch`，46 条断言覆盖 `it_value`/`it_interval`/一次性/重复/
+  合并/撤防/`alarm`/`old_value`/`-ENOSYS`/`-EINVAL`/`-EFAULT`/`execve` 撤防。
 
-- **`ping -c N`（N>1）与不带 `-c` 的连续 ping 还不能连续发包**：BusyBox 的第
-  2..N 个探测由 `setitimer(ITIMER_REAL)`/SIGALRM 的 handler 发出，而这个
-  guest 的 lift 没有把 `setitimer(38)`/`alarm(37)` 转发给 adapter，canonical
-  wasm ABI 也没有定时器信号引擎，所以只会发出一个 `sendto`，之后 `ping` 在
-  socket 的 `-EAGAIN` 上循环打印 `recvfrom: Resource temporarily unavailable`。
-  要补齐需要 kernel/ABI + x64lang lift 两侧的定时器信号实现，属于独立任务。
-  本轮的验收范围是「一次真实探测 + 诚实的失败/Ctrl+C 行为」。
-  （名字解析已经不再是短板：`ping qq.com` 现在会先真实解析，见
-  `docs/x64lang-sendmsg-recvmsg-dns.md`。实测 `ping qq.com`：DNS →
-  1 个 `sendto`(探测) → 真实 reply 行 → 上述 EAGAIN 循环直到 ^C。）
+## 曾经缺的两条（都已修并落地）
+
+- **`ping -c N`（N>1）与不带 `-c` 的连续 ping 不能连续发包——已修并落地
+  （本轮）**：BusyBox 的 `sendping_tail()` 只把第 1 个探测内联发出，第 2..N
+  个由 `setitimer(ITIMER_REAL)` 到期后的 `SIGALRM` handler 发出。原先
+  `setitimer(38)`/`alarm(37)` 直接落进 `kernelCall` 的默认分支，musl 的定时器
+  永远不响，于是 `ping` 在 `recvfrom` 的 `-EAGAIN` 上循环打印
+  `recvfrom: Resource temporarily unavailable`。现在 adapter 有按进程的
+  interval timer：
+
+  | 号 | syscall | 行为 |
+  |----|---------|------|
+  | 38 | `setitimer` | 只支持 `ITIMER_REAL`(0)：`it_value>0` 装订、`it_value=0` 撤防、`it_interval` 到期后重复；`old_value` 回填「上一次剩余时间 + 间隔」；成功返回 0 |
+  | 36 | `getitimer` | 回填 `it_interval` 与当前剩余时间（未装订则全 0） |
+  | 37 | `alarm` | 等价于 `it_interval=0` 的 `setitimer`；返回上一次剩余的整秒（向上取整），`alarm(0)` 撤防 |
+  | 1 / 2 | `ITIMER_VIRTUAL` / `ITIMER_PROF` | 诚实的 `-ENOSYS`（宿主没有按进程 CPU 时钟），并在日志里点名是哪个、为什么 |
+  | 其它 | 任何其它 `which` | `-EINVAL`；空指针/越界指针 `-EFAULT` |
+
+  语义：一次性（`it_interval=0`）只响一次并自动撤防；重复定时器从**到期
+  时刻**重新起算（不是从宿主察觉的时刻），错过的多拍合并成一个待处理
+  `SIGALRM`（标准信号不排队）；`fork` 的子进程从「未装订」开始（父进程保留
+  自己的），`execve` 撤防，进程退出（`_releaseProcessKernelFds`）撤防。
+  `SIGALRM(14)` 走的是**已有的信号引擎**：`_fireDueTimers()` 由
+  `_checkInterrupt()` 调用，也就是 `^C` 用的同一批宿主 poll 点
+  （`syscall` / `signal-take` / `signal-pending` / `idle`，外加 `recvfrom`
+  的等待轮次），没有第二条投递路径；被打断的阻塞 `recvfrom` 按 POSIX 返回
+  `-EINTR`；没有装订定时器时 `poll` 循环的行为完全不变（仍然有界等待 +
+  `-EAGAIN`，不会退化成自旋）。
+
+  实测（`node web/x64-alpine/tests/check-ping-node.mjs`，FakeRelay，本机）：
+
+  ```
+  # ping -c 3 qq.com
+  PING qq.com (1.2.3.4): 56 data bytes
+  64 bytes from 127.0.0.1: seq=0 ttl=64 time=2.000 ms
+  64 bytes from 127.0.0.1: seq=1 ttl=64 time=1.000 ms
+  64 bytes from 127.0.0.1: seq=2 ttl=64 time=1.000 ms
+
+  --- qq.com ping statistics ---
+  3 packets transmitted, 3 packets received, 0% packet loss
+  round-trip min/avg/max = 1.000/1.333/2.000 ms
+  # echo "PRC=$?"
+  PRC=0
+  ```
+
+  `ping qq.com`（不带 `-c`）在 `^C` 之前实测发出 `seq=0..5` 共 6 个真实探测
+  （每秒一个），`^C` 后打印真实统计、`PRC=0`；adapter 自己的计数是
+  `armed=6 / fired=5 / interrupted=5`。反向证据：测试现在要求「`-c N` ⇒
+  恰好 N 个不同 seq 的真实探测 + N 行 reply + `N packets transmitted,
+  N packets received` + 退出 0」，且**任何**
+  `recvfrom: Resource temporarily unavailable` 都算失败；旧的「一个探测之后
+  EAGAIN 自旋」形状直接不通过。
 - **`SIGINT` 打在卡在 `recvfrom` 的 ping 子进程上时 trap（`reason 6`,
   `0x104cd38`）——已修并落地**：
   `tools/x64lang/patches/sigframe-rsp-parity.patch` 改正了 `rt_sigframe` 的
