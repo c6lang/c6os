@@ -71,6 +71,17 @@ asyncify 收紧到 `add-list`。所有这些都必须在同一套 fork 语义 ga
 
 ## 实测（2026-12-05，可行性 spike）
 
+- **无 asyncify 的构建本身是通的**：同一 IR/运行时去掉 `--asyncify`，
+  26.3 s 出 10,394,637 B（`ee90d095…`），12 个 import 里没有 asyncify 名字、
+  仍有 `env.__x64_host_fork`。但一跑就露底：x4d gate 直接
+  `TypeError: proc.exports.asyncify_start_unwind is not a function`
+  （`forkCount=0`，同一 guest 换成线上 asyncify 版则
+  `forkCount=1 execCount=1` PASS）、`echo hi | cat` 超时、
+  `check-ping --case pingEchoOne` 陷阱（rc=null）。也就是说
+  **asyncify 不只是构建开关，adapter 的 `_hostFork`/子进程启动直接依赖
+  `asyncify_start_unwind/start_rewind` 这组导出**——退役 asyncify 必须
+  同时改 adapter 的 fork 契约（正好落在下面"S7 的 EH+floating"上）。
+  另外 `--asyncify` 重建在 300.2 s 内逐字节复现了线上 `d30b3f46…`。
 - **压平可行**：LLVM 19.1.4 的 `-mtail-call` + IR `musttail` 确实降成 wasm
   `return_call`/`return_call_indirect`，且允许参数不同（`void(ptr)` 尾调
   `void(i64,ptr)` 可编译），所以冻结的 `@__x64_call(i64,ptr)` 签名不用改。
