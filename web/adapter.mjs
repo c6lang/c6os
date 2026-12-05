@@ -864,6 +864,7 @@ export class Runtime {
 		};
 
 		function sysWrite(fd, ptrRaw, countRaw) {
+			noteSocketProgress(Number(BigInt.asIntN(32, BigInt(fd))));
 			const ptr = ptrOf(ptrRaw);
 			if (ptr === null) return BigInt(-E.EFAULT);
 			const count = lenOf(countRaw);
@@ -884,6 +885,7 @@ export class Runtime {
 		}
 
 		function sysRead(fd, ptrRaw, countRaw) {
+			noteSocketProgress(Number(BigInt.asIntN(32, BigInt(fd))));
 			const ptr = ptrOf(ptrRaw);
 			if (ptr === null) return BigInt(-E.EFAULT);
 			const count = lenOf(countRaw);
@@ -1424,6 +1426,7 @@ export class Runtime {
 
 		function sysSendto(fd, bufRaw, lenRaw, flagsRaw, addrRaw, addrLenRaw) {
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
+			noteSocketProgress(Number(BigInt.asIntN(32, BigInt(fd))));
 			const buf = ptrOf(bufRaw);
 			const len = lenOf(lenRaw);
 			if (buf === null || len === null) return BigInt(-E.EFAULT);
@@ -1458,6 +1461,7 @@ export class Runtime {
 
 		function sysRecvfrom(fd, bufRaw, lenRaw, flagsRaw, addrRaw, addrLenPtrRaw) {
 			if (socketIsControl(fd)) return BigInt(E.ENOSYS);
+			noteSocketProgress(Number(BigInt.asIntN(32, BigInt(fd))));
 			const buf = ptrOf(bufRaw);
 			const len = lenOf(lenRaw);
 			if (buf === null || len === null) return BigInt(-E.EFAULT);
@@ -1809,8 +1813,10 @@ export class Runtime {
 		 * control row reports POLLERR|POLLHUP -- Linux reports those
 		 * unconditionally for a socket whose transport is gone, so the caller
 		 * can stop waiting on that one descriptor.  Relay-backed sockets are
-		 * SocketHost descriptors, never control sockets, so their poll path is
-		 * untouched; so are pipes, tty and regular files. */
+		 * SocketHost descriptors, never control sockets, so their readiness
+		 * comes from the relay; a relay-backed/forwarded wait set that reports
+		 * a *timeout* charges the same virtual time (see the tail of sysPoll),
+		 * while tty/pipe/file-only waits keep the kernel's answer as is. */
 		const POLLERR = 0x8;
 		const POLLHUP = 0x10;
 
@@ -1827,6 +1833,40 @@ export class Runtime {
 			kernelCall(35, S_AUX, 0);
 		}
 
+		/* ---- progress watchdog for relay-backed socket waits ---------------
+		 * A socket that the relay holds data for is truthfully "ready", so the
+		 * kernel answers POLLIN and a caller that actually reads it (recvfrom,
+		 * read, send+recv, ...) makes progress: noteSocketProgress() bumps
+		 * `seq` and the watchdog starts over.  A caller that *cannot* read the
+		 * data re-polls the identical socket set over and over with nothing in
+		 * between, and in this guest that is exactly musl's resolver:
+		 * res_msend.c reads its answer with recvmsg(2), and recvmsg/recvfrom's
+		 * sibling 47 never reaches this adapter at all in the shipped lifted
+		 * guest (the wasm-linux ABI entry rejects 46/47 outright, and the
+		 * guest's own libc fails it before any linux.syscall import happens),
+		 * so the loop is
+		 *     poll() -> POLLIN -> recvmsg() -> -ENOSYS -> break -> mtime() -> poll()
+		 * with the answer still sitting in the relay's queue.  poll() keeps
+		 * saying "ready", mtime() never moves (the kernel tick only advances
+		 * when the guest asks the kernel to wait), and the worker thread never
+		 * yields: the page stops reacting and the Ctrl-C byte is never read.
+		 *
+		 * A descriptor whose readiness the caller has not acted on twice in a
+		 * row is therefore charged the wait the caller asked for, the same way
+		 * a poll timeout is (see the tail of sysPoll): the caller's clock-based
+		 * deadline becomes reachable and the resolver gives up with EAI_AGAIN
+		 * instead of spinning forever.  Any real read/write on the socket
+		 * clears the streak, so a working poll/read loop is never charged. */
+		const socketWait = { key: '', seq: 0, seen: 0, hits: 0 };
+		const SOCKET_POLL_SPIN_LIMIT = 2;
+
+		/* Called by every socket data path: the caller made progress, so a
+		 * following identical poll is not a spin. */
+		function noteSocketProgress(fd) {
+			if (fd === undefined || !isSocketFd(fd)) return;
+			socketWait.seq += 1;
+		}
+
 		function sysPoll(fdsRaw, nfdsRaw, timeoutRaw) {
 			const fds = ptrOf(fdsRaw);
 			if (fds === null) return BigInt(-E.EFAULT);
@@ -1840,12 +1880,17 @@ export class Runtime {
 			const pfd = bytes > 0 ? new DataView(guestBytes().buffer) : null;
 			let live = 0;
 			let control = 0;
+			const socketIds = [];
 			for (let i = 0; i < nfds; i += 1) {
 				const fd = pfd.getInt32(fds + i * 8, true);
 				if (fd < 0) continue;
 				live += 1;
 				if (self._isControlSocket(fd)) control += 1;
+				if (isSocketFd(fd)) socketIds.push(fd);
 			}
+			/* Identity of the socket part of this wait set: the watchdog only
+			 * charges a *repeated* wait on the same descriptors. */
+			const socketKey = socketIds.length ? socketIds.join(',') : '';
 			if (control > 0 && control === live) {
 				bump(7);                    /* adapter-answered, not kernel */
 				/* 0 ms is a readiness probe and must not consume time; a
@@ -1869,22 +1914,80 @@ export class Runtime {
 				self._pollCtx = null;
 			}
 			if (ret > 0 && bytes > 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + bytes), fds);
+			let marked = 0;
 			if (control > 0 && ret >= 0) {
 				/* Mixed set: the kernel's revents are in the guest array and
 				 * the control rows are still 0, so write POLLERR|POLLHUP
 				 * there and count them as ready.  (The kernel never counts a
 				 * control fd as ready, so this cannot double count.) */
 				const gdv = new DataView(guestBytes().buffer);
-				let marked = 0;
 				for (let i = 0; i < nfds; i += 1) {
 					const fd = gdv.getInt32(fds + i * 8, true);
 					if (fd < 0 || !self._isControlSocket(fd)) continue;
 					gdv.setInt16(fds + i * 8 + 6, POLLERR | POLLHUP, true);
 					marked += 1;
 				}
-				return BigInt(ret + marked);
 			}
-			return BigInt(ret);
+			const total = ret + marked;
+			/* A socket wait set that answered "timeout" has to spend that
+			 * time too, for the same reason the control-socket branch above
+			 * does: a 0 return *is* the statement "your deadline expired", and
+			 * in this cooperative build the only clock the guest can read is
+			 * the kernel tick, which advances only when the guest asks the
+			 * kernel to wait.  The kernel's forwarded poll does wait for the
+			 * relay (SocketHost -> net-bridge -> net-worker, which sleeps up to
+			 * the timeout), but that real elapsed wait leaves CLOCK_MONOTONIC
+			 * untouched, so a caller whose only deadline is the clock loops
+			 * forever.
+			 *
+			 * That is exactly musl's resolver: res_msend.c waits in
+			 *     for (; t2-t0 < timeout; t2 = mtime())
+			 *         if (poll(pfd, nqueries+1, t1+retry_interval-t2) <= 0) continue;
+			 * with mtime() = CLOCK_MONOTONIC in ms.  Once the DNS transport
+			 * fails (a relay that answers SERVFAIL, or one that answers
+			 * nothing at all), every poll returned 0 while t2 stayed == t0, so
+			 * `ping qq.com` never reached its 5 s deadline: the guest spun
+			 * inside the resolver, the worker never returned to the JS event
+			 * loop, and the queued Ctrl-C byte was never read (the ^C path only
+			 * runs when the guest touches fd 0, which a socket-only wait set
+			 * never does).  Spending the requested timeout makes the deadline
+			 * reachable: the resolver gives up with EAI_AGAIN after two waits,
+			 * exactly as it does on a real host.
+			 *
+			 * Only socket wait sets are charged: a poll on tty/pipe/file
+			 * descriptors keeps the old behaviour, so an idle shell or a TUI
+			 * event loop does not race its own clock forward.  As in the
+			 * control branch, a 0 ms probe spends nothing and an infinite wait
+			 * (which this sandbox cannot honor on a descriptor that is silently
+			 * not ready) spends one bounded slice.  A *ready* socket wait is
+			 * charged only by the progress watchdog above -- when the caller
+			 * re-polls the same descriptors without ever touching them. */
+			const timeoutMs = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
+			let charge = false;
+			if (socketKey === '') {
+				socketWait.key = '';
+				socketWait.hits = 0;
+			} else if (total === 0) {
+				/* The kernel/host reported a timeout: the wait expired. */
+				socketWait.key = socketKey;
+				socketWait.hits = 0;
+				charge = timeoutMs !== 0;
+			} else {
+				const same = socketWait.key === socketKey;
+				const progressed = socketWait.seen !== socketWait.seq;
+				socketWait.hits = same && !progressed ? socketWait.hits + 1 : 0;
+				socketWait.key = socketKey;
+				socketWait.seen = socketWait.seq;
+				if (socketWait.hits >= SOCKET_POLL_SPIN_LIMIT) {
+					socketWait.hits = 0;
+					charge = true;
+				}
+			}
+			if (charge) {
+				if (timeoutMs > 0) pollSpendVirtualTime(timeoutMs);
+				else if (timeoutMs < 0) pollSpendVirtualTime(250);
+			}
+			return BigInt(total);
 		}
 
 		/* fcntl(2).  The c6os wasm-load kernel's legacy dispatcher (the one the
