@@ -218,8 +218,33 @@ try {
 	};
 	console.log('counters=' + JSON.stringify(counters));
 
-	if (imports.length !== 1 || imports[0].module !== 'linux' || imports[0].name !== 'syscall') {
-		failures.push('agent imports not exactly linux.syscall');
+	/* The shipped agent imports the one ABI entry point plus the argv/env
+	 * services the x64 host gained in 0e8b225 (env.__x64_host_arg/argc/env/
+	 * envc), so accepting only linux.syscall would reject the real binary.
+	 * The set is still closed: any other module/name, a missing service or a
+	 * duplicate import fails.  Everything must be a function -- the adapter
+	 * provides these five and nothing else to a loaded module. */
+	const EXPECTED_AGENT_IMPORTS = [
+		'env.__x64_host_arg',
+		'env.__x64_host_argc',
+		'env.__x64_host_env',
+		'env.__x64_host_envc',
+		'linux.syscall',
+	];
+	const agentImports = imports.map((x) => x.module + '.' + x.name).sort();
+	const unexpectedImports = agentImports.filter((key) => !EXPECTED_AGENT_IMPORTS.includes(key));
+	const missingImports = EXPECTED_AGENT_IMPORTS.filter((key) => !agentImports.includes(key));
+	const nonFunctionImports = imports.filter((x) => x.kind !== 'function')
+		.map((x) => x.module + '.' + x.name + ' (' + x.kind + ')');
+	if (unexpectedImports.length || missingImports.length ||
+		agentImports.length !== EXPECTED_AGENT_IMPORTS.length) {
+		failures.push('agent imports ' + JSON.stringify(agentImports) +
+			', want exactly ' + JSON.stringify(EXPECTED_AGENT_IMPORTS) +
+			(unexpectedImports.length ? ' (unexpected: ' + unexpectedImports.join(', ') + ')' : '') +
+			(missingImports.length ? ' (missing: ' + missingImports.join(', ') + ')' : ''));
+	}
+	if (nonFunctionImports.length) {
+		failures.push('agent imports a non-function: ' + nonFunctionImports.join(', '));
 	}
 	if (reply.rc !== 0) failures.push('worker rc=' + reply.rc);
 	if (!runs.length) failures.push('no module run recorded');
