@@ -21,11 +21,11 @@ Pages root page and is served under the repository project prefix:
     web/net-worker.bundle.js            generated WebSocket relay + DoH Worker
     web/tty-layout.mjs                  SAB layout shared by page and Worker
     web/vendor/xterm/                   vendored xterm.js 5.x (MIT)
-    build/busybox-sh-uya.wasm           x64lang Alpine BusyBox, 47 applets, soft MMU (10,586,959 B)
+    build/busybox-sh-uya.wasm           x64lang Alpine BusyBox, 47 applets, soft MMU (11,058,873 B, signal-engine runtime)
     build/uya-agent-tui.wasm.gz         gzip-only uya-agent TUI, soft MMU (11,267,624 B)
     image/manifest.json                 c6os-x64-alpine-image/1 manifest
     image/image.bin                     Alpine minirootfs image blob (8.3 MB)
-    c6os/build/wasm-load/c6os.wasm      canonical c6os kernel (457,599 B)
+    c6os/build/wasm-load/c6os.wasm      canonical c6os kernel (515,479 B)
 
 The shell path is the **X4d real process model**: ash uses real
 `clone`/`fork`/`vfork`, `execve` and `wait4`; every guest process has its own
@@ -197,9 +197,9 @@ page or by CI.  The agent module ships gzip-only (its expanded form is
 `6bae96fadacfe6066fcb15e5a4cf6e05a10e2b30f65fc0bef997a742522d88ab`, above the
 GitHub 100 MiB per-file limit); the `.gz` is what the Worker fetches and inflates:
 
-    busybox-sh-uya.wasm     9dcaf0927640a8cc58c29f7e6bf5cd6b0bad401bfdd5e5b67e4c8c33e87bbe53
+    busybox-sh-uya.wasm     d30b3f46d5b1ee8be7e492eab6721298ee515b6a0fb4f7ed2ba89cf627c8fe08
     uya-agent-tui.wasm.gz   1f63000199096873dfea1bf0211a69b24b009b169f10df3824d121391c783f43
-    c6os.wasm               e79fe5fc7bdd4c9ea09a27a0d9ce48ad3e5b764cfceaf92d38aa1a1fe9884dbc
+    c6os.wasm               77d27fc9e785737d5ae1ba9c099ee8adfdc9a4884451424cda50407f1d23cc93
     manifest.json           c7722ca87b34680aaff29fb7db26a4e6e30d3289b445f5f1ef605e26eb46f62e
     image.bin               64327505bcfc30c828e68a3f1015f269ff50645747dd6803887eb0fcd521e7b1
 
