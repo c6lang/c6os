@@ -8,6 +8,12 @@
   说明「真实测量 + 合成 echo reply」的服务端一侧可用，**不需要重新部署**。
 - 仓库内 relay 端点本地验收 `node tools/ws-relay/check-icmp.mjs` → PASS
   （42 条断言，含 `ping-missing`/`no-answer`/`busy`/`1002` 等失败面）。
+- **名字解析（DNS）已修好**（`docs/x64lang-sendmsg-recvmsg-dns.md`）：
+  `ping -c 1 qq.com` 实测先解析出 relay zone 的 A 记录再发探测，输出
+  `PING qq.com (1.2.3.4)` + 真实 reply 行 + `1 packets transmitted,
+  1 packets received`、退出码 0；SERVFAIL / 静默 relay / 无 relay 仍是
+  ≤ 6 s 的诚实 `bad address`（EAI_AGAIN）。所以本文下面「`ping` 只会失败」
+  的说法只适用于 raw socket 那一段的历史。
 - wasm32 页面（`web/alpine`，宿主 `tools/wasm-linux/linux-host.mjs`）已经有
   `AF_INET/SOCK_RAW/IPPROTO_ICMP`：`sendto` 同步调 `net.icmpEcho()`，校验
   type 0 / id / seq 后把「真实测量 + 合成包」排进队列给 `recvfrom`。
@@ -26,11 +32,10 @@
     → wss://relay.ersunfu.cn/public/connect | /icmp
   ```
 
-  其中 `net-host.mjs` 的 `open()` 只接受 `SOCK_STREAM`/`SOCK_DGRAM`，
-  `net-worker.js` 的 `CMD.SOCKET` 也是 `type !== 1 && type !== 2 →
-  -EAFNOSUPPORT`；所以 guest 的 `socket(AF_INET, SOCK_RAW, IPPROTO_ICMP)`
-  直接失败，`ping` 打印 “can't create raw socket”。这正是当前
-  `web/x64-alpine/tests/check-ping-node.mjs` 断言的行为。
+  （开工前 `net-host.mjs` 的 `open()` 只接受 `SOCK_STREAM`/`SOCK_DGRAM`，
+  `net-worker.js` 的 `CMD.SOCKET` 也是其它 type 直接 `-EAFNOSUPPORT`，guest
+  的 `socket(AF_INET, SOCK_RAW, IPPROTO_ICMP)` 因此失败、`ping` 打印
+  “can't create raw socket”；那一段已在下面「落地结果」修好。）
 
 ## 目标
 
@@ -113,7 +118,7 @@
   实测 guest 输出：`64 bytes from 127.0.0.1: seq=0 ttl=64 time=42.000 ms`、
   `1 packets transmitted, 1 packets received`、退出码 0。
 
-## 仍然缺的（本轮不做，已记录）
+## 仍然缺的（第 2 条已修并落地；只剩 setitimer/SIGALRM）
 
 - **`ping -c N`（N>1）与不带 `-c` 的连续 ping 还不能连续发包**：BusyBox 的第
   2..N 个探测由 `setitimer(ITIMER_REAL)`/SIGALRM 的 handler 发出，而这个
@@ -122,10 +127,70 @@
   socket 的 `-EAGAIN` 上循环打印 `recvfrom: Resource temporarily unavailable`。
   要补齐需要 kernel/ABI + x64lang lift 两侧的定时器信号实现，属于独立任务。
   本轮的验收范围是「一次真实探测 + 诚实的失败/Ctrl+C 行为」。
-- `SIGINT` 打在正卡在 `recvfrom` 的 ping 子进程上时，guest 运行时会打印
-  `x64lang: guest trap … reason 6 (misaligned SSE memory operand)` 并以 132
-  退出，shell 仍能恢复。这是既有信号帧路径的问题（`sleep 100` + ^C 不触发），
-  与本轮 socket 改动无关，单列跟进。
+  （名字解析已经不再是短板：`ping qq.com` 现在会先真实解析，见
+  `docs/x64lang-sendmsg-recvmsg-dns.md`。实测 `ping qq.com`：DNS →
+  1 个 `sendto`(探测) → 真实 reply 行 → 上述 EAGAIN 循环直到 ^C。）
+- **`SIGINT` 打在卡在 `recvfrom` 的 ping 子进程上时 trap（`reason 6`,
+  `0x104cd38`）——已修并落地**：
+  `tools/x64lang/patches/sigframe-rsp-parity.patch` 改正了 `rt_sigframe` 的
+  `%rsp` 对齐，页面 guest 随之重建为
+  `3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb`
+  （11,060,056 B）：`^C` 现在打印真实统计、`PRC=0`、无
+  `x64lang: guest trap`。下面是定位过程，保留作证据。
+  1. **是哪条指令**：`0x104cd38` 落在 `vfprintf`
+     （`/tmp/guest-tty/busybox-tty-lift.elf`，`nm` 0x104cd19..0x104ce78）里，
+     是它的第一条 SSE spill
+     `movaps %xmm0,0x10(%r8)`（`%r8 = lea 0x20(%rsp), …`），
+     即要求此处 `%rsp % 16 == 0`，也就是 `vfprintf` 入口必须是 x86-64 ABI 的
+     `%rsp % 16 == 8`；`vfprintf` 的调用者就是 BusyBox ping 的 SIGINT
+     handler `print_stats_and_exit`（`nm` 0x10239ae：先
+     `signal(SIGINT, SIG_DFL)` 再连打 3 个 `printf`），这解释了
+     「`^C` 之后才炸、`sleep 100` + `^C` 不炸」（sleep 没有 handler，走默认
+     处置）。
+  2. **真实 Linux 的对照**：本机实测（`/tmp/fallout/align.c`、`align2.c`，
+     裸汇编 handler 记录入口 `%rsp`）内核进入 handler 时
+     `%rsp % 16 == 8`（多次 `raise()` 与被信号打断的循环都一致）。
+  3. **运行时的错**：`wasm/x64_runtime.c` 的 `x64_sig_call_handler()` 用
+     `frame = (rsp - X64_SF_SIZE) & ~(u64)15` 建 `rt_sigframe`，把 handler
+     入口 `%rsp` 放到 16 字节对齐（`%16 == 0`）——比 ABI 少 8。于是 handler
+     里的第一条 `movaps` 就 fault。这不是 guest 的真实缺陷（真 Linux 上同一
+     条指令不会 fault），也不是本轮 socket/DNS 改动引入的；DNS 修好之前
+     `ping qq.com` 在 `bad address` 就结束了，所以看不到。
+  4. **修法（一行，已落地）**：
+     ```c
+     frame = ((s->gpr[X64_GPR_RSP] - X64_SF_SIZE) & ~(u64)15) - 8;
+     ```
+     即 pretcode 槽按「调用返回地址」落位：handler 入口 `%rsp % 16 == 8`；
+     guest 自己 `rt_sigreturn` 的语义不变（restorer 的 `ret` 弹出 pretcode 后
+     `%rsp - 8` 仍是 frame 基址，`x64_sig_sys_sigreturn()` 的
+     `frame = rsp - 8` 正好对上）；`tools/x64lang/tests/signal-engine/` 的用例
+     不依赖 frame 对齐（整帧是按偏移读写的），不受影响。
+     它现在在 `tools/x64lang/patches/sigframe-rsp-parity.patch`：基线同
+     `msg-sendmsg-recvmsg.patch`（`dd4a2f31…`），应用顺序「先 msg 再 sigframe」
+     （hunk 落在 offset 265 行，只改 `x64_sig_call_handler()`），打完的运行时源
+     `bb7dfc33…`。
+  5. **落地与验证（2026-12-05）**：同一条 recipe（`--split auto` 让未受影响的
+     object 全 cache HIT）三档产物逐字节可复现：
+     - 无补丁基线 → `d30b3f46d5b1ee8be7e492eab6721298ee515b6a0fb4f7ed2ba89cf627c8fe08`
+       （11,058,873 B，与历史页面 guest 一致）；
+     - 只打 msg → `5abdf9fc207da1f0bf7e508fd3708d5d6d564184ec2b32dde39c09daf82fa189`
+       （11,060,056 B）；
+     - msg + sigframe → **`3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb`**
+       （11,060,056 B）= 现在 `web/x64-alpine/build/busybox-sh-uya.wasm`。
+     `GUEST=web/x64-alpine/build/busybox-sh-uya.wasm node
+     web/x64-alpine/tests/check-ping-node.mjs` → **PASS 13/13**，原先 trap 的
+     用例现在打印真实统计、`PRC=0`、无 trap：
+     ```
+     ^C
+     --- qq.com ping statistics ---
+     1 packets transmitted, 1 packets received, 0% packet loss
+     round-trip min/avg/max = 2.000/2.000/2.000 ms
+     ```
+     回归：`check-dns-tcp-node.mjs`（114 断言）、`check-shell-netfs-node.mjs`、
+     `smoke-pipe2-node.mjs`、`tests/x4d/test-x4d.mjs` 全部 PASS。
+     `check-ping-node.mjs` 也随之收紧：`^C` 之后**必须**是真实统计块 +
+     `PRC=0`，出现 `0x104cd38 reason 6` 的 trap 现在算失败（并在信息里点名
+     `sigframe-rsp-parity.patch`），第三种表现同样失败。
 
 ## 风险
 

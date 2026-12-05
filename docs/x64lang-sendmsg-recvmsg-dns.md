@@ -1,5 +1,28 @@
 # Hostname resolution in the x64-alpine guest: sendmsg(46)/recvmsg(47)
 
+状态：**已实现，已建产物，已用 Node harness 验收（2026-12-05）**。
+
+- 运行时补丁：`tools/x64lang/patches/msg-sendmsg-recvmsg.patch`（只改
+  `wasm/x64_runtime.c`）。
+- 页面 guest：`web/x64-alpine/build/busybox-sh-uya.wasm`
+  **11,060,056 B，sha256
+  `5abdf9fc207da1f0bf7e508fd3708d5d6d564184ec2b32dde39c09daf82fa189`**。
+  在那之上又叠加了 `tools/x64lang/patches/sigframe-rsp-parity.patch`
+  （`rt_sigframe` 的 `%rsp` 对齐修复，与本 DNS 补丁正交，见
+  `docs/c6os-wasm-ping-raw-socket.md`），**当前仓库产物是
+  `3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb`
+  （11,060,056 B）**；本文的 DNS 行为在该产物上重跑同样成立
+  （`check-ping-node.mjs` 13/13、`check-dns-tcp-node.mjs` 114 断言、
+  `check-shell-netfs-node.mjs`、`smoke-pipe2-node.mjs`、
+  `tests/x4d/test-x4d.mjs` 全部 PASS）。
+- 可复现性（实测）：基线运行时 sha256 `dd4a2f31…` 打上本补丁后与出货运行时源
+  逐字节一致（`ae03016b2b7cd1ef3510b2212c6da4e481ae9481e996784bf065c74f6cde5000`，
+  209,505 B）；用该源按下面的配方重建，`x64_runtime` 目标文件 cache 按内容命中，
+  产物 sha256 与仓库里的页面 guest 逐字节相同。
+- 验收见文末「验收结果（已跑）」。下面 §症状 / §根因 / §修法 保留当时的分析，
+  作为这次改动的依据；其中「47 会被 adapter/内核拒掉所以只能靠 watchdog 收场」
+  的描述已是历史，现行分层见 §修法 和 `web/x64-alpine/web/adapter.mjs` 里的注释。
+
 ## 症状
 
 线上页面 `https://c6lang.github.io/c6os/`（x64 c6os-wasm 内核 + lift 过的
@@ -90,9 +113,13 @@ gather/scatter 之后，跨内存那一层继续复用 adapter 已经验证过�
 
 ## 产物与可复现性
 
-线上 guest `web/x64-alpine/build/busybox-sh-uya.wasm`
+**打补丁前**的线上 guest `web/x64-alpine/build/busybox-sh-uya.wasm`
 （sha256 `d30b3f46d5b1ee8be7e492eab6721298ee515b6a0fb4f7ed2ba89cf627c8fe08`，
-11,058,873 B）由下面这条命令产生（2026-12-05 signal-engine 那一轮的配方）：
+11,058,873 B）由下面这条命令产生（2026-12-05 signal-engine 那一轮的配方）。
+**打上本补丁后**同一个配方得到 11,060,056 B、
+`5abdf9fc207da1f0bf7e508fd3708d5d6d564184ec2b32dde39c09daf82fa189`
+（= 现在仓库里的页面 guest；只差 `x64_runtime.c` 这一处，IR 目标文件按内容
+cache 命中，实测 303.6 s）：
 
 ```
 sh tools/x64lang/build-guest-fast.sh \
@@ -130,23 +157,32 @@ IR 目标文件缓存不命中、重新编译一遍 IR，产物字节不同（�
 > 拿它做基线会得到一个"修好 DNS 但其它运行时行为也变了"的二进制，
 > 所以打补丁前先核对 sha。
 
-## 验收
+## 验收（已跑，2026-12-05）
 
-1. 用未改动的 `dd4a2f31` 运行时 + `--split auto` 重建 → sha256 必须仍是
-   `d30b3f46…`（证明基线与线上产物逐字节一致；见 §可复现性）。
-2. 打补丁重建 → 新 sha；`node web/x64-alpine/tests/check-ping-node.mjs`
-   （用 `GUEST=<new wasm>`）里 DNS 有答案的用例从"bounded diagnostic"
-   改为断言真实解析：`PING qq.com (1.2.3.4)` + 一条真实 reply 行 + 退出码 0。
-   还能用 `--case pingOneRelay` 单跑一条。
-3. 没有 DNS 答案的用例（SERVFAIL / 静默 relay / 无 relay）仍然 ≤ 10 s
-   返回诚实的 `bad address`，绝不伪造应答。
-4. 回归：`check-dns-tcp-node.mjs`、`check-shell-netfs-node.mjs`、
-   `check-full-applets-node.mjs`、`check-top-ifconfig-node.mjs`、
-   `check-bind-node.mjs`、`check-signal-node.mjs`（运行时改了信号可中断表）、
-   `smoke-shell-agent-node.mjs`。
-5. 部署后线上 `ping qq.com` 拿到真实 RTT；`nslookup qq.com` 同样走通。
-   （`web/x64-alpine/tests/check-dns-tcp-live.mjs` 的 step D 断言
-   `wget -O- http://example.com/` 不含 `bad address`，现在才有条件变绿。）
+1. ~~用未改动的 `dd4a2f31` 运行时 + `--split auto` 重建 → `d30b3f46…`~~（上一轮
+   已做，见 §可复现性）。本轮改用**打补丁后**的运行时源（`ae03016b…`，= 基线 +
+   本补丁，逐字节核对过）重建 → **`5abdf9fc207da1f0bf7e508fd3708d5d6d564184ec2b32dde39c09daf82fa189`，
+   11,060,056 B**，与仓库里的页面 guest 逐字节一致，`x64_runtime` 目标文件
+   cache HIT（说明"只差运行时补丁"成立）。
+2. `GUEST=web/x64-alpine/build/busybox-sh-uya.wasm node
+   web/x64-alpine/tests/check-ping-node.mjs` → **PASS**（13 个 case 全绿）。
+   DNS 有答案的用例现在断言真实解析 + 真实测量：
+   `ping -c 1 qq.com` 的 harness 记录是
+   `relay answered [{"name":"qq.com","qtype":1,"qclass":1,"host":"127.0.0.1","port":53}]`
+   `with A 1.2.3.4; guest probed 1 address(es) ["1.2.3.4"] -> PRC=0`，
+   guest 输出 `PING qq.com (1.2.3.4): 56 data bytes` +
+   `64 bytes from 127.0.0.1: seq=0 ttl=64 time=<n> ms` +
+   `1 packets transmitted, 1 packets received, 0% packet loss`。
+   单跑一条：`--case pingOneRelay`。
+3. 没有 DNS 答案的用例（SERVFAIL / 静默 relay / 挂住的 poll / 无 relay）实测
+   0.45–5.5 s 返回诚实的 `bad address`（`PRC=1`），绝不伪造应答；harness 同时
+   断言这些 case 的 relay 侧确实"答了但 rcode=2 / 一条都没答 / 根本没装 relay"，
+   且 ICMP 探测数为 0。
+4. 回归：`check-dns-tcp-node.mjs` **PASS**（114 断言，3.1 s）、
+   `check-shell-netfs-node.mjs` **PASS**（`/etc/resolv.conf`、`curl` 包装、
+   `curl --version` 等）。
+5. 部署后线上 `ping qq.com` 拿到真实 RTT、`nslookup qq.com` 走通：**本轮未验证**
+   （没有部署动作；`check-dns-tcp-live.mjs` 需要真实 relay）。
 
 ## 风险 / 边界
 
@@ -154,5 +190,12 @@ IR 目标文件缓存不命中、重新编译一遍 IR，产物字节不同（�
   soft-MMU 布局不变（第 4 项回归覆盖）。
 - 只修 BusyBox guest；`uya-agent-tui.wasm.gz` 没重建，它的 46/47 仍是
   `-ENOSYS`（agent 自己不走 libc 解析器）。
-- `abi/wasm-linux` 对 46/47 的拒绝保持原样（adapter 仍不实现它们），
-  文档/注释要同步说明"运行时已 marshalling，所以不经过此入口"。
+- `abi/wasm-linux` 对 46/47 的拒绝保持原样（adapter 仍不实现它们）：
+  注释已同步说明"运行时已 marshalling，所以不经过此入口"
+  （`abi/wasm-linux/wasm_linux_abi.c6` 的 `lx_reject_nr()`、
+  `web/x64-alpine/web/adapter.mjs` 的 poll watchdog 注释）。
+- 名字解析通了以后，`ping qq.com` 会真的进入 raw ICMP 路径（以前在 DNS 就
+  结束了）。由此暴露出两个**既有**缺口，与本补丁无关但会在这条命令上看到：
+  `setitimer/SIGALRM` 未转发（`ping -c N>1` 只发一个探测）、SIGINT 帧的
+  `%rsp` 奇偶性（`reason 6 (misaligned SSE memory operand)` @ `0x104cd38`）。
+  见 `docs/c6os-wasm-ping-raw-socket.md`「仍然缺的」。

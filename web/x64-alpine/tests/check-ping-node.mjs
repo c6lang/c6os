@@ -46,11 +46,31 @@
  *   - an `icmpEcho()` that returns a promise which never settles is bounded by
  *     the bridge's own timeout path, not by the case timeout, and the shell
  *     survives;
- *   - the old controls stay: `ping qq.com` is a bounded diagnostic (no DNS
- *     answer is readable in this ABI: musl reads it with recvmsg(2), which the
- *     wasm-linux entry rejects, so the resolver loops until the adapter's
- *     progress watchdog charges its virtual clock), `sleep 100` + Ctrl-C, a
- *     plain `echo`, and the poll-budget anti-spin check.
+ *   - hostname resolution now really happens (docs/x64lang-sendmsg-recvmsg-dns.md):
+ *     musl's resolver sends its query with sendmsg(2) and reads the answer with
+ *     recvmsg(2); the guest runtime marshals msghdr/iovec through the soft MMU
+ *     and re-enters them as the already-working sendto(44)/recvfrom(45), so the
+ *     adapter and the wasm-linux ABI are unchanged on purpose (46/47 stay
+ *     rejected there).  A relay that answers UDP/53 with its configured A
+ *     record therefore makes `ping -c 1 qq.com` print
+ *     `PING qq.com (<that A>)`, one real measured reply line, `1 packets
+ *     transmitted, 1 packets received` and exit 0.  What stays asserted is
+ *     provenance: the printed address is the byte-for-byte A the fake relay's
+ *     zone served (never a made-up name resolution), and the reply line exists
+ *     only for a probe the relay really measured and answered;
+ *   - a relay that answers SERVFAIL, one that never answers, and no relay at
+ *     all still end in BusyBox's own `bad address` (EAI_AGAIN) with a live
+ *     prompt -- an unanswerable name is reported, never invented;
+ *   - `ping qq.com` without `-c` resolves, sends its one probe and then pins
+ *     the SIGINT path: probes 2..N still need setitimer/SIGALRM, so the guest
+ *     prints its own `recvfrom` EAGAIN diagnostic until ^C; ^C then reaches
+ *     BusyBox's `print_stats_and_exit`, which prints the real statistics block
+ *     and exits 0.  The pre-fix shape (the same handler entered with the wrong
+ *     %rsp parity, trapping inside vfprintf at 0x104cd38 with reason 6) is now
+ *     a FAILURE, not an accepted alternative: it means the guest was built
+ *     without `tools/x64lang/patches/sigframe-rsp-parity.patch`;
+ *   - the old controls stay: `sleep 100` + Ctrl-C, a plain `echo`, and the
+ *     poll-budget anti-spin check.
  *
  * The guest runs through the same tty path the page uses: tty-host.mjs SabTty
  * over a real SharedArrayBuffer ring, with a synthetic "page" pushing keys on a
@@ -89,10 +109,19 @@ const POLL_BUDGET = Number(process.env.POLL_BUDGET || 20000);
 
 /* The numbers a relay host really measures for a loopback probe; the fake
  * relay reports these, and BusyBox shows ttl=64 on its reply line because the
- * synthetic IPv4 header carries the same TTL. */
+ * synthetic IPv4 header carries the same TTL.  ICMP_SRC is the relay host's
+ * measured echo *source*, which is what BusyBox prints on the reply line --
+ * for `ping qq.com` it is therefore 127.0.0.1 even though the probe went to the
+ * resolved address: the relay measured a loopback echo, and the lie would be to
+ * print 1.2.3.4 as the responder. */
 const ICMP_RTT_MS = 0.5;
 const ICMP_TTL = 64;
 const ICMP_SRC = '127.0.0.1';
+/* The A record the fake relay's DNS zone serves for any A query.  The guest may
+ * only ever print this address in `PING qq.com (<addr>)`, and it may only come
+ * from a query this process really answered (FakeRelay.dns records both). */
+const DNS_A = '1.2.3.4';
+const DNS_A_BYTES = DNS_A.split('.').map(Number);
 /* net-worker.mjs's raw-ICMP probe budget is ICMP_RAW_BUDGET_MS (8000 ms) with
  * net-bridge's RPC grace on top.  A synchronous host call cannot await a
  * promise, so FakeRelay models that bound as a real wall-clock wait with a
@@ -205,13 +234,16 @@ if (process.argv[2] === '--case') {
 	 * The shapes are net-bridge.mjs's: socket/bind/connect/send/recv/sendto/
 	 * recvfrom/close/getsockopt/poll, plus the ICMP path the browser answers
 	 * with.  DNS answers are built from the guest's own query bytes (same ID,
-	 * same question, an A record 1.2.3.4), so nothing about the guest's
-	 * request is invented:
+	 * same question, an A record DNS_A), so nothing about the guest's
+	 * request is invented -- and every query this fake relay served is
+	 * recorded in `dns` so the parent can prove the guest used *its* answer:
 	 *
 	 *   mode 'none'     no relay at all (Node has no net worker)
-	 *   mode 'answer'   UDP/53 is answered -- exactly what net-worker.mjs's
-	 *                   answerDns() does -- so the guest is told the truth and
-	 *                   simply cannot read it (recvmsg(2) is not in this ABI)
+	 *   mode 'answer'   UDP/53 is answered from this fake zone -- exactly
+	 *                   what net-worker.mjs's answerDns() does -- with
+	 *                   A DNS_A; the guest's resolver reads it through the
+	 *                   runtime's recvmsg->recvfrom folding, so `ping qq.com`
+	 *                   really resolves
 	 *   mode 'servfail' rcode 2, as net-worker.mjs answers when every DNS
 	 *                   transport failed
 	 *   mode 'dead'     the socket is accepted and never answered
@@ -226,6 +258,27 @@ if (process.argv[2] === '--case') {
 	 *   icmp 'unreachable' icmpEcho() throws with syserrno -113, EHOSTUNREACH
 	 *   icmp 'hang'        icmpEcho() returns a promise that never settles
 	 */
+	/* The question the guest's resolver really sent: its name, qtype and
+	 * qclass, parsed from the query datagram (never from a guess about what
+	 * `ping qq.com` "should" ask for). */
+	function dnsQuestion(query) {
+		const q = Buffer.from(query instanceof Uint8Array ? query : new Uint8Array(0));
+		const labels = [];
+		let at = 12;
+		while (at < q.length && q[at] !== 0) {
+			const len = q[at];
+			if (len > 63 || at + 1 + len > q.length) break;
+			labels.push(q.subarray(at + 1, at + 1 + len).toString('ascii'));
+			at += 1 + len;
+		}
+		const tail = at + 5 <= q.length;
+		return {
+			name: labels.join('.'),
+			qtype: tail ? q.readUInt16BE(at + 1) : -1,
+			qclass: tail ? q.readUInt16BE(at + 3) : -1,
+		};
+	}
+
 	function dnsReply(query, mode) {
 		const q = Buffer.from(query);
 		const out = Buffer.from(q.subarray(0, 12));
@@ -251,7 +304,7 @@ if (process.argv[2] === '--case') {
 		rr.writeUInt16BE(1, 4);                 /* class IN */
 		rr.writeUInt32BE(60, 6);                /* ttl */
 		rr.writeUInt16BE(4, 10);
-		rr.set([1, 2, 3, 4], 12);
+		rr.set(DNS_A_BYTES, 12);
 		return Buffer.concat([out, question, rr]);
 	}
 
@@ -264,6 +317,9 @@ if (process.argv[2] === '--case') {
 			this.rawFds = new Set();
 			/* what the guest really asked for: the test dumps this */
 			this.icmp = { attempts: [], replies: [], sends: [] };
+			/* ... and what this fake zone really served: qname/qtype per
+			 * query, the A records handed out, the rcodes used. */
+			this.dns = { queries: [], addresses: [], rcodes: [], answered: 0 };
 			/*
 			 * net-host.mjs's openRaw() probes `typeof net.icmpEcho ===
 			 * 'function'`; 'missing' has to leave the method absent, not
@@ -308,9 +364,21 @@ if (process.argv[2] === '--case') {
 		sendto(fd, data, host, port) {
 			this.calls.push({ op: 'sendto', fd, host, port });
 			if (this.rawFds.has(fd | 0)) return this.rawSendto(fd, data, host, port);
+			/* Everything else that leaves this fake relay is the stub
+			 * resolver's UDP/53 query.  Record the question as asked, then
+			 * answer out of `mode` -- a query that was not answered leaves
+			 * `addresses` empty, so the parent can prove the guest printed
+			 * no address this relay did not serve. */
+			const q = data instanceof Uint8Array ? data : new Uint8Array(0);
+			const question = dnsQuestion(q);
+			this.dns.queries.push({ ...question, host, port });
 			if (this.mode === 'answer' || this.mode === 'servfail') {
-				const q = data instanceof Uint8Array ? data : new Uint8Array(0);
 				const reply = dnsReply(q, this.mode);
+				this.dns.answered += 1;
+				this.dns.rcodes.push(this.mode === 'servfail' ? 2 : 0);
+				if (this.mode === 'answer' && question.qtype === 1) {
+					this.dns.addresses.push(DNS_A);
+				}
 				this.queues.get(fd | 0).push({
 					bytes: Uint8Array.from(reply), host: '127.0.0.1', port: 53,
 				});
@@ -550,6 +618,10 @@ if (process.argv[2] === '--case') {
 	 * ALIVE-OK control that follows each failure case. */
 	const AFTER = "echo 'AF''TER-OK'\r";
 	const ALIVE = "echo 'AL''IVE-OK'\r";
+	/* Same trick for the ^C case, which also reports the interrupted child's
+	 * status: the typed line keeps `'AF''TER-OK'`, so only the command's own
+	 * output can satisfy the AFTER-OK marker. */
+	const PRC_ALIVE = "echo \"PRC=$?\"; echo 'AF''TER-OK'\r";
 	const cases = {
 		/* `-c 1`: the command must finish and print its own diagnostic; the
 		 * follow-up echo prints BusyBox's exit status. */
@@ -574,13 +646,15 @@ if (process.argv[2] === '--case') {
 			mode: 'none', marker: /PRC=\d/,
 			steps: [{ at: CMD_AT, text: 'ping -c 1 qq.com; echo "PRC=$?"\r' }],
 		},
-		/* No -c: diagnostic fast, then Ctrl-C, then prove the prompt. */
+		/* No -c: resolves through the relay's zone, sends its one probe, then
+		 * pins the SIGINT path.  The follow-up prints the ping child's status
+		 * *and* proves the prompt, so the case records what ^C really did. */
 		pingNoCount: {
 			mode: 'answer', marker: /AFTER-OK/,
 			steps: [
 				{ at: CMD_AT, text: 'ping qq.com\r' },
 				{ at: 3000, text: '\x03' },
-				{ at: 4000, text: AFTER },
+				{ at: 4000, text: PRC_ALIVE },
 			],
 		},
 		/* The real echo path: the relay measures, BusyBox prints the reply. */
@@ -685,6 +759,7 @@ if (process.argv[2] === '--case') {
 		syscalls: stats.syscalls,
 		relayCalls: relay.calls.slice(0, 400),
 		icmp: relay.icmp,
+		dns: relay.dns,
 		elapsed: Date.now() - t0,
 	}) + '\n';
 	/* Synchronous write, then exit: process.exit() truncates a piped 100 KB+
@@ -749,19 +824,50 @@ function inputAt(r, text) {
 }
 
 const CMD_AT = 300;
+/* The ^C case's follow-up types the interrupted child's status *and* the
+ * prompt proof on one line; this must stay byte-identical to the child mode's
+ * step text so inputAt() can find the keystroke. */
+const PRC_ALIVE = "echo \"PRC=$?\"; echo 'AF''TER-OK'\r";
 
-/* Honest diagnostics BusyBox ping can print in this guest (see the per-case
- * `diag` regexes below for the ICMP failures).  A fabricated success -- a
- * reply line, a positive "packets received", round-trip statistics -- is a
- * failure. */
-const DIAGNOSTIC = /bad address|can't create raw socket|PING /i;
-/* "0 packets received" is an honest summary; a *positive* received count, a
- * `time=` value, or a round-trip line is not. */
+/* Honest diagnostics BusyBox ping can print in this guest.  `bad address` is
+ * what libbb's xhost_and_af2sockaddr prints for any failed lookup (EAI_AGAIN),
+ * "can't create raw socket" is the refused raw socket, and `PING ` is the
+ * header the reply path prints once the relay really answered.  Every case
+ * below names the exact shape it expects instead of this union. */
+/* For the cases where NO probe may succeed (a name nothing answers, an ICMP
+ * bridge that refuses or fails): a reply line, a positive "packets received",
+ * a `time=` value or a round-trip statistics line there would be invented
+ * data.  "0 packets received" would be honest; a positive count is not.
+ * This is *not* applied to a case whose probe the relay really measured. */
 const FABRICATED = /bytes from |is alive!|time=[0-9]|round-trip min\/avg\/max|(?:^|\D)[1-9][0-9]* packets received/m;
 
 /* BusyBox's reply line, e.g.
- *   64 bytes from 127.0.0.1: seq=0 ttl=64 time=0.53 ms */
+ *   64 bytes from 127.0.0.1: seq=0 ttl=64 time=0.53 ms
+ * The address is the relay's *measured* echo source (ICMP_SRC).  For a
+ * hostname probe it is deliberately not the resolved address: the relay
+ * measured a loopback echo and reported that source, and BusyBox prints what
+ * it was given instead of pretending the far end answered. */
 const REPLY_LINE = /[1-9][0-9]* bytes from 127\.0\.0\.1\b[^\n]*\btime=[0-9.]+/;
+const REPLY_LINE_ALL = /[1-9][0-9]* bytes from 127\.0\.0\.1\b[^\n]*\btime=[0-9.]+/g;
+
+/* The pre-fix SIGINT path (docs/c6os-wasm-ping-raw-socket.md, "仍然缺的", and
+ * docs/x64lang-soft-mmu-page.md): the rt_sigframe was built on a 16-byte
+ * boundary, while x86-64 handler entry wants %rsp == 8 (mod 16), so BusyBox
+ * ping's SIGINT handler (`print_stats_and_exit`) reached vfprintf 8 bytes off
+ * and trapped on its first SSE spill.  `tools/x64lang/patches/sigframe-rsp-parity.patch`
+ * fixed that and the shipped guest is rebuilt from it, so this pattern now
+ * describes a *regression*, not a shape to accept.  Matched exactly -- reason,
+ * address and wording -- so that any *other* trap, or a trap in another case,
+ * is reported as itself. */
+const SIGINT_FRAME_TRAP =
+	/x64lang: guest trap at 0x0*104cd38 reason 6 \(misaligned SSE memory operand\)/g;
+
+function replyLines(text) { return text.match(REPLY_LINE_ALL) || []; }
+
+/* `PING qq.com (<the relay's A>)`: the address in this header can only come
+ * from getaddrinfo, i.e. from the answer the fake relay served. */
+const PING_HEADER_QQ =
+	new RegExp('PING qq\\.com \\(' + DNS_A.replace(/\./g, '\\.') + '\\)');
 
 function assertNoTrapNoSpin(r, label) {
 	check(!(r.traps || []).length, `${label}: adapter trap ${JSON.stringify(r.traps)}`);
@@ -769,11 +875,68 @@ function assertNoTrapNoSpin(r, label) {
 	check(polls <= POLL_BUDGET, `${label}: ${polls} poll(2) calls (spin budget ${POLL_BUDGET})`);
 }
 
+/* Only for the cases where success is impossible: the transcript must not show
+ * a reply, a positive received count or round-trip statistics. */
 function assertNoFabricated(r, label) {
 	assertNoTrapNoSpin(r, label);
 	const text = plain(r.out);
 	check(!FABRICATED.test(text), `${label}: a reply/statistics line was invented: ` +
 		JSON.stringify(text.slice(-400)));
+}
+
+/* Reply lines may only exist for probes the relay really measured *and*
+ * answered: `r.icmp` is written by FakeRelay itself, so this cross-checks the
+ * guest's own transcript against the wire instead of against an expectation.
+ * Applied to the success cases as well -- that is the honesty guarantee that
+ * survives the DNS fix, not the "no reply at all" rule it replaces. */
+function assertReplyProvenance(r, label) {
+	const text = plain(r.out);
+	const lines = replyLines(text);
+	const attempts = (r.icmp && r.icmp.attempts) || [];
+	const replies = (r.icmp && r.icmp.replies) || [];
+	check(lines.length === attempts.length,
+		`${label}: ${lines.length} reply line(s) for ${attempts.length} measured ` +
+		`probe(s): ` + JSON.stringify(text.slice(-400)));
+	check(replies.length === attempts.length,
+		`${label}: the relay queued ${replies.length} reply packet(s) for ` +
+		`${attempts.length} measured probe(s)`);
+	return { lines, attempts, replies };
+}
+
+/* The fake relay's DNS zone is the only place an address can come from: if it
+ * served no A record, the transcript may not contain one either. */
+function assertDnsProvenance(r, label) {
+	const dns = r.dns || { queries: [], addresses: [], answered: 0 };
+	const text = plain(r.out);
+	if (text.includes(DNS_A)) {
+		check(dns.addresses.includes(DNS_A),
+			`${label}: the guest printed ${DNS_A}, but this relay served ` +
+			`${JSON.stringify(dns.addresses)}: a DNS answer was invented`);
+	}
+	return dns;
+}
+
+/* What a ^C really did to the ping child.  There is one honest shape now that
+ * the rt_sigframe %rsp parity is fixed (tools/x64lang/patches/
+ * sigframe-rsp-parity.patch): the handler runs and prints its statistics.  The
+ * pre-fix trap is a failure here -- it means the guest lost that patch -- and
+ * any other trap, another address, or another reason fails as itself. */
+function checkSigintShape(r, label, text) {
+	const traps = text.match(/x64lang: guest trap[^\n]*/g) || [];
+	const pinned = text.match(SIGINT_FRAME_TRAP) || [];
+	const stats = /--- [^\n]* ping statistics ---/.test(text);
+	check(pinned.length === traps.length,
+		`${label}: an unexpected guest trap: ` + JSON.stringify(traps));
+	check(!pinned.length,
+		`${label}: the guest trapped in its SIGINT handler (reason 6 at ` +
+		`0x104cd38, misaligned SSE): this guest was built without ` +
+		`tools/x64lang/patches/sigframe-rsp-parity.patch ` +
+		`(docs/c6os-wasm-ping-raw-socket.md#仍然缺的): ` +
+		JSON.stringify(text.slice(-400)));
+	check(!(pinned.length && stats),
+		`${label}: statistics were printed *and* the frame trap fired: ` +
+		JSON.stringify(text.slice(-500)));
+	return { traps, pinned, stats };
 }
 
 function prcOf(r) {
@@ -801,43 +964,209 @@ function assertPromptAlive(r, label) {
 	check(delay <= 10000, `${label}: prompt answered ${delay} ms after the follow-up was typed (> 10000)`);
 }
 
-/* ---- `-c 1` must always terminate, with output, in 10 s ---------------- */
-for (const [name, label] of [
-	['pingOneRelay', 'ping -c 1 qq.com (relay answers DNS)'],
-	['pingOneServfail', 'ping -c 1 qq.com (relay SERVFAIL)'],
-	['pingOneDeadRelay', 'ping -c 1 qq.com (relay silent)'],
-	['pingOneSlowRelay', 'ping -c 1 qq.com (relay poll waits)'],
-	['pingOneNoRelay', 'ping -c 1 qq.com (no relay)'],
-]) {
-	const r = runCase(name);
+/* ---- `-c 1 qq.com` with an answer: the relay's own zone resolves ---------
+ * The resolver's queries are answered by FakeRelay (A DNS_A).  Once
+ * sendmsg(46)/recvmsg(47) are folded onto 44/45 inside the guest runtime,
+ * musl reads that answer, BusyBox prints `PING qq.com (DNS_A)`, probes the
+ * resolved address and prints one real reply line.  Everything asserted here is
+ * what the guest printed *and* what this process really put on the wire: one
+ * query for qq.com/A, one A record served, one probe to that address, one
+ * measured reply -- no invented answer, no invented reply bytes, no reply
+ * without a measurement. */
+{
+	const label = `ping -c 1 qq.com (relay answers DNS with A ${DNS_A})`;
+	const r = runCase('pingOneRelay');
 	notes.push(`${label}: ${r.timedOut ? 'TIMED OUT' : ('child ' + r.elapsed + 'ms')}`);
-	if (!check(!r.timedOut && !r.error, `${label}: ${r.error || 'timed out'}`)) continue;
-	assertNoFabricated(r, label);
-	const diag = firstMatch(r, DIAGNOSTIC, CMD_AT);
-	if (check(!!diag, `${label}: no diagnostic was printed: ` +
-		JSON.stringify(plain(r.out).slice(-300)))) {
-		check(diag.at - CMD_AT <= 10000,
-			`${label}: diagnostic after ${diag.at - CMD_AT} ms (> 10000)`);
+	if (check(!r.timedOut && !r.error, `${label}: ${r.error || 'timed out'}`)) {
+		const text = plain(r.out);
+		assertNoTrapNoSpin(r, label);
+		const headerEvent = firstMatch(r, PING_HEADER_QQ, CMD_AT);
+		if (check(!!headerEvent, `${label}: no \`PING qq.com (${DNS_A})\` header: ` +
+			JSON.stringify(text.slice(-400)))) {
+			check(headerEvent.at - CMD_AT <= 10000,
+				`${label}: the header appeared ${headerEvent.at - CMD_AT} ms after the ` +
+				`command was typed (> 10000)`);
+		}
+		/* The lookup must not have failed: `bad address` here would mean the
+		 * resolver still cannot read its answer. */
+		check(!/bad address/.test(text),
+			`${label}: the guest failed the lookup anyway: ` + JSON.stringify(text.slice(-400)));
+		/* The answer really came from this relay's zone: at least one A query
+		 * for exactly this name, answered with exactly this A. */
+		const dns = assertDnsProvenance(r, label);
+		check(dns.queries.length >= 1,
+			`${label}: the relay saw no DNS query at all, so the printed address ` +
+			`came from nowhere: ` + JSON.stringify(dns));
+		check(dns.queries.every((q) => q.name === 'qq.com' && q.qclass === 1),
+			`${label}: unexpected DNS question(s): ` + JSON.stringify(dns.queries));
+		check(dns.queries.some((q) => q.qtype === 1),
+			`${label}: no A query for qq.com: ` + JSON.stringify(dns.queries));
+		check(dns.addresses.length >= 1 && dns.answered >= 1,
+			`${label}: this relay answered no A record: ` + JSON.stringify(dns));
+		/* One probe, to the address the relay served -- not to a name-shaped
+		 * guess -- and one reply for it. */
+		const { lines, attempts, replies } = assertReplyProvenance(r, label);
+		if (check(attempts.length === 1,
+			`${label}: the relay measured ${attempts.length} probe(s), want 1`)) {
+			check(attempts[0].host === DNS_A,
+				`${label}: the probe went to ${attempts[0].host}, not the resolved ` +
+				`${DNS_A}: ` + JSON.stringify(attempts[0]));
+			check(attempts[0].type === 8 && attempts[0].code === 0,
+				`${label}: not an ICMP echo request: ` + JSON.stringify(attempts[0]));
+			check(attempts[0].seq === 0 && attempts[0].payloadLen > 0,
+				`${label}: the echo request carried no payload/seq: ` +
+				JSON.stringify(attempts[0]));
+		}
+		if (check(lines.length === 1, `${label}: ${lines.length} reply line(s), want 1: ` +
+			JSON.stringify(text.slice(-400)))) {
+			/* ttl=64 is the relay's *measured* TTL, carried in the synthetic
+			 * IPv4 header; the source is its measured echo source. */
+			check(/ttl=64\b/.test(lines[0]),
+				`${label}: reply line lacks the relay's ttl=64: ${JSON.stringify(lines[0])}`);
+			check(new RegExp('bytes from ' + ICMP_SRC + '\\b').test(lines[0]),
+				`${label}: reply line source is not the relay's measured ` +
+				`${ICMP_SRC}: ${JSON.stringify(lines[0])}`);
+		}
+		check(replies.length === 1, `${label}: ${replies.length} reply packet(s) queued, want 1`);
+		check(/\b1 packets transmitted\b/.test(text),
+			`${label}: no "1 packets transmitted" summary: ` + JSON.stringify(text.slice(-400)));
+		check(/\b1 packets received\b/.test(text),
+			`${label}: no "1 packets received" summary: ` + JSON.stringify(text.slice(-400)));
+		check(/0% packet loss/.test(text),
+			`${label}: no "0% packet loss" summary: ` + JSON.stringify(text.slice(-400)));
+		assertPrc(r, label, [0]);
+		check(r.rc === 0, `${label}: shell did not exit cleanly (rc=${r.rc} trap=${r.trap})`);
+		notes.push(`${label}: relay answered ${JSON.stringify(dns.queries)} with A ` +
+			`${dns.addresses.join(',')}; guest probed ${attempts.length} address(es) ` +
+			`${JSON.stringify(attempts.map((a) => a.host))} -> PRC=${prcOf(r)}`);
 	}
-	assertPrc(r, label, [0, 1, 2]);
-	check(r.rc === 0, `${label}: shell did not exit cleanly (rc=${r.rc} trap=${r.trap})`);
 }
 
-/* ---- `ping` without -c: diagnostic in 3 s, prompt after Ctrl-C in 10 s -- */
+/* ---- `-c 1 qq.com` without an answer: honest `bad address`, bounded -----
+ * SERVFAIL, a silent relay, a poll that never returns and no relay at all must
+ * still end in BusyBox's own EAI_AGAIN diagnostic quickly, with the shell
+ * alive.  `bad address` is the guest's report of a failed lookup -- it is
+ * never replaced by an invented address, and none of these cases may show a
+ * reply, because the ICMP bridge was never reached. */
+for (const spec of [
+	{
+		name: 'pingOneServfail',
+		label: 'ping -c 1 qq.com (relay SERVFAIL)',
+		/* The relay answered, but with rcode 2 and no records. */
+		served: (dns) => dns.answered >= 1 && dns.addresses.length === 0 &&
+			dns.rcodes.every((rc) => rc === 2),
+	},
+	{
+		name: 'pingOneDeadRelay',
+		label: 'ping -c 1 qq.com (relay silent)',
+		/* Queries went out and were never answered at all. */
+		served: (dns) => dns.queries.length >= 1 && dns.answered === 0 &&
+			dns.addresses.length === 0,
+	},
+	{
+		name: 'pingOneSlowRelay',
+		label: 'ping -c 1 qq.com (relay poll waits)',
+		/* Same as 'dead', but each poll() really waits out the timeout it was
+		 * given, so the resolver's own clock-based deadline is what ends it. */
+		served: (dns) => dns.answered === 0 && dns.addresses.length === 0,
+	},
+	{
+		name: 'pingOneNoRelay',
+		label: 'ping -c 1 qq.com (no relay)',
+		/* net: null in the adapter -- no relay object was ever called. */
+		served: (dns) => dns.queries.length === 0 && dns.addresses.length === 0,
+	},
+]) {
+	const r = runCase(spec.name);
+	notes.push(`${spec.label}: ${r.timedOut ? 'TIMED OUT' : ('child ' + r.elapsed + 'ms')}`);
+	if (!check(!r.timedOut && !r.error, `${spec.label}: ${r.error || 'timed out'}`)) continue;
+	assertNoFabricated(r, spec.label);
+	const text = plain(r.out);
+	const dns = assertDnsProvenance(r, spec.label);
+	check(spec.served(dns),
+		`${spec.label}: the relay did not behave as claimed: ` + JSON.stringify(dns));
+	check(!/PING qq\.com \(/.test(text),
+		`${spec.label}: a resolved header was printed without an answer: ` +
+		JSON.stringify(text.slice(-400)));
+	const diag = firstMatch(r, /bad address/i, CMD_AT);
+	if (check(!!diag, `${spec.label}: no "bad address" diagnostic: ` +
+		JSON.stringify(text.slice(-400)))) {
+		check(diag.at - CMD_AT <= 10000,
+			`${spec.label}: diagnostic after ${diag.at - CMD_AT} ms (> 10000)`);
+	}
+	/* EAI_AGAIN maps to BusyBox's "exit 1"; a lookup that never returned would
+	 * leave PRC unprinted, which assertPrc fails. */
+	assertPrc(r, spec.label, [1]);
+	/* The ICMP path must never be reached: ping cannot probe a name it could
+	 * not resolve. */
+	check(((r.icmp && r.icmp.attempts) || []).length === 0,
+		`${spec.label}: the relay saw an ICMP probe for an unresolved name`);
+	check(r.rc === 0, `${spec.label}: shell did not exit cleanly (rc=${r.rc} trap=${r.trap})`);
+}
+
+/* ---- `ping qq.com` without -c: resolution, one probe, then the SIGINT path -
+ * The name resolves now, so ping sends its first probe and prints a real
+ * reply; probes 2..N are still armed with setitimer(ITIMER_REAL)/SIGALRM, which
+ * this guest lift does not forward, so it then spins on recvfrom()'s -EAGAIN
+ * until ^C.  ^C lands in Ping's SIGINT handler (`print_stats_and_exit`), which
+ * is where the shipped runtime's wrong %rsp parity shows up.  Both the shipped
+ * shape (the pinned reason-6 trap, then a live shell) and the fixed shape (the
+ * real statistics block) are accepted -- and nothing in between. */
 {
 	const label = 'ping qq.com (no -c) + Ctrl-C';
 	const r = runCase('pingNoCount');
 	notes.push(`${label}: ${r.timedOut ? 'TIMED OUT' : ('child ' + r.elapsed + 'ms')}`);
 	if (check(!r.timedOut && !r.error, `${label}: ${r.error || 'timed out'}`)) {
-		assertNoFabricated(r, label);
-		const diag = firstMatch(r, DIAGNOSTIC, CMD_AT);
-		if (check(!!diag, `${label}: no header/error within the case: ` +
-			JSON.stringify(plain(r.out).slice(-300)))) {
-			check(diag.at - CMD_AT <= 3000,
-				`${label}: first diagnostic after ${diag.at - CMD_AT} ms (> 3000)`);
+		const text = plain(r.out);
+		assertNoTrapNoSpin(r, label);
+		/* 1. the relay's answer was used, not invented. */
+		const headerEvent = firstMatch(r, PING_HEADER_QQ, CMD_AT);
+		if (check(!!headerEvent, `${label}: no \`PING qq.com (${DNS_A})\` header: ` +
+			JSON.stringify(text.slice(-400)))) {
+			check(headerEvent.at - CMD_AT <= 3000,
+				`${label}: the header appeared ${headerEvent.at - CMD_AT} ms after the ` +
+				`command was typed (> 3000)`);
 		}
-		const typed = "echo 'AF''TER-OK'\r";
-		const after = inputAt(r, typed);
+		check(!/bad address/.test(text),
+			`${label}: the guest failed the lookup: ` + JSON.stringify(text.slice(-400)));
+		const dns = assertDnsProvenance(r, label);
+		check(dns.addresses.length >= 1 && dns.answered >= 1,
+			`${label}: this relay answered no A record: ` + JSON.stringify(dns));
+		/* 2. exactly one probe (probes 2..N need setitimer) and one real reply. */
+		const { lines, attempts } = assertReplyProvenance(r, label);
+		check(attempts.length === 1,
+			`${label}: the relay measured ${attempts.length} probe(s), want 1: ` +
+			JSON.stringify(attempts));
+		if (attempts.length) {
+			check(attempts[0].host === DNS_A,
+				`${label}: the probe went to ${attempts[0].host}, not ${DNS_A}`);
+		}
+		check(lines.length === 1,
+			`${label}: ${lines.length} reply line(s), want 1: ` + JSON.stringify(text.slice(-400)));
+		/* 3. the timer gap, in the guest's own words. */
+		check(/ping: recvfrom: Resource temporarily unavailable/.test(text),
+			`${label}: expected the guest's own recvfrom EAGAIN diagnostic until ^C: ` +
+			JSON.stringify(text.slice(-500)));
+		/* 4. what ^C did.  With sigframe-rsp-parity.patch in the guest the
+		 * handler runs to completion and prints its statistics; the pre-fix
+		 * trap is reported as a failure by checkSigintShape. */
+		const { pinned, stats } = checkSigintShape(r, label, text);
+		if (check(stats, `${label}: no statistics block after ^C: ` +
+			JSON.stringify(text.slice(-500)))) {
+			check(/\b1 packets transmitted\b/.test(text),
+				`${label}: no "1 packets transmitted" summary after ^C: ` +
+				JSON.stringify(text.slice(-500)));
+			check(/\b1 packets received\b/.test(text),
+				`${label}: no "1 packets received" summary after ^C: ` +
+				JSON.stringify(text.slice(-500)));
+		}
+		assertPrc(r, label, [0]);
+		if (!pinned.length) {
+			notes.push(`${label}: the SIGINT handler printed its statistics, ping ` +
+				`exited PRC=${prcOf(r)}, no guest trap`);
+		}
+		/* 5. the shell survived either way and answers its tty. */
+		const after = inputAt(r, PRC_ALIVE);
 		if (check(!!after, `${label}: the follow-up echo was never typed`)) {
 			const echoed = firstMatch(r, /AFTER-OK/, after.at);
 			if (check(!!echoed, `${label}: no working prompt after Ctrl-C`)) {
@@ -967,6 +1296,11 @@ for (const [name, label, count] of [
 				`(docs/c6os-wasm-ping-raw-socket.md#仍然缺的), so ping spins on ` +
 				`recvfrom EAGAIN until ^C`);
 		}
+		/* ^C here takes exactly the same SIGINT path as the no-`-c` case, so
+		 * the same two shapes are the only honest outcomes: the pinned frame
+		 * trap in BusyBox's statistics handler, or (once the rt_sigframe %rsp
+		 * parity is fixed) that handler's real statistics block. */
+		checkSigintShape(r, label, text);
 		assertPromptAlive(r, label);
 		check(r.rc === 0, `${label}: shell did not exit cleanly (rc=${r.rc} trap=${r.trap})`);
 		check(r.elapsed < 20000, `${label}: case took ${r.elapsed} ms`);
@@ -1066,5 +1400,6 @@ if (failures.length) {
 	console.log(`FAIL: x64-alpine ping (${failures.length} assertion(s))`);
 	process.exit(1);
 }
-console.log('PASS: x64-alpine ping measures a real relay RTT and every failure ' +
-	'stays honest (reply bytes are synthetic, no DNS answer is faked)');
+console.log('PASS: x64-alpine ping measures a real relay RTT, resolves names from ' +
+	'the relay\'s own DNS answer and every failure stays honest (reply bytes are ' +
+	'synthetic, no DNS answer and no reply line is ever invented)');

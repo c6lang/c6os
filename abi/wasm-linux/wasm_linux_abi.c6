@@ -2007,7 +2007,11 @@ static int lx_reject_nr(u32 nr) {
      * lx_socket_call() 换号到 legacy 46/47，54 走本文件的 x64 选项校验）。
      * 其余 socket 号没有跨内存指针拷贝语义，明确 -ENOSYS：43 accept、
      * 46 sendmsg、47 recvmsg、48 shutdown、49 bind、50 listen、
-     * 51 getsockname、52 getpeername、53 socketpair、288 accept4。 */
+     * 51 getsockname、52 getpeername、53 socketpair、288 accept4。
+     * 其中 46/47 是**有意**留在上一层处理的：只有 guest 运行时（持有软 MMU）
+     * 能翻译 msghdr/iovec 里的 guest 虚拟地址，它 gather/scatter 之后按
+     * 44/45 重入，所以本入口保持拒绝，页面链路也不经过这里
+     * （docs/x64lang-sendmsg-recvmsg-dns.md）。 */
     if (nr == 43u || nr == 46u || nr == 47u || nr == 48u || nr == 49u ||
         nr == 50u || nr == 51u || nr == 52u || nr == 53u) {
         return 1;

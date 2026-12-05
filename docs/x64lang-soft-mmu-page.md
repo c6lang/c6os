@@ -507,18 +507,42 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
   区间 `munmap`（trim/split）、freed-VA first-fit 复用，重建 guest 后跑
   `top -b -n 100`、交互 top 150 次刷新、`sort`/`grep` 与页面回归。
 
-### 2. 网络（已定位，修复中）
+### 2. 网络（DNS 已修好；剩余缺口单列）
 
 - relay 正常：页面内 WS 升级成功，guest `nc 1.1.1.1 80` 返回真实
   `HTTP/1.1 301`。
-- DNS 断：net worker 的 browser `fetch()` DoH（cloudflare/1.1.1.1）在嵌套
-  worker 内 6–8 s abort；镜像无 `/etc/resolv.conf`。
-- 另缺：`nslookup: bind: ENOSYS`、`wget` HTTPS helper 的 `socketpair`、
-  shell 重定向需要的 `fcntl(F_DUPFD)`。
-- 修复方向：`/etc/resolv.conf`（nameserver 127.0.0.1）+ net worker 增加
-  **DNS-over-TCP via relay**（2 字节长度前缀，失败回退 DoH）（sub-33）；
-  adapter 补 `bind`/`getsockname`/`fcntl(F_DUPFD)`；HTTPS wget 的
-  socketpair/辅助进程先记录为限制（uya-agent 自身 TLS 不依赖它）。
+- **DNS 已通**（2026-12-05）：镜像有 `/etc/resolv.conf`（`nameserver
+  127.0.0.1`），net worker 用 relay 的 **DNS-over-TCP**（失败回退 DoH）应答
+  UDP/53（sub-33；`check-dns-tcp-node.mjs` 114 断言 PASS）。最后一环不在
+  传输、而在 guest 运行时：musl 的 `__res_msend_rc` 用 `sendmsg(46)`/
+  `recvmsg(47)` 收发，而这个 lift 的 dispatch 只转发 44/45，46/47 直接
+  `-ENOSYS`。现在运行时在软 MMU 里做 msghdr/iovec 的 gather/scatter，再折成
+  `sendto(44)`/`recvfrom(45)` 重入，所以 adapter 与 `abi/wasm-linux` 的 ABI
+  **不变**（`lx_reject_nr()` 仍拒绝 46/47，那层拿不到 guest 指针的翻译）。
+  详见 `docs/x64lang-sendmsg-recvmsg-dns.md`。实测 `ping -c 1 qq.com` →
+  `PING qq.com (1.2.3.4)` + 一条真实 reply 行 +
+  `1 packets transmitted, 1 packets received` + 退出码 0；SERVFAIL / 静默
+  relay / 无 relay 仍是 ≤ 6 s 的诚实 `bad address`（EAI_AGAIN）。
+- 另缺：`nslookup: bind: ENOSYS`、`wget` HTTPS helper 的 `socketpair`。
+  shell 重定向需要的 `fcntl(F_DUPFD)` 已补。
+- 与 ping 相关但**独立于 DNS** 的两个既有缺口（都记在
+  `docs/c6os-wasm-ping-raw-socket.md`「仍然缺的」）：
+  - `setitimer(38)`/`alarm(37)` 没有转发给 adapter，`ping -c N>1` 的第 2..N
+    个探测发不出去，只能看到一条真实 reply + `recvfrom` EAGAIN 循环；
+  - SIGINT 打在卡在 `recvfrom` 的 ping 子进程上时曾
+    `x64lang: guest trap at 0x000000000104cd38 reason 6 (misaligned SSE
+    memory operand)`（shell 仍能恢复）——**已修并落地**。根因是
+    `rt_sigframe` 的 `%rsp` 奇偶性：运行时 `x64_sig_call_handler()` 用
+    `frame = (rsp - X64_SF_SIZE) & ~(u64)15` 建帧，把 handler 入口做成
+    `%rsp%16==0`，而 x86-64 ABI（以及真实 Linux 内核）要求 8，于是
+    BusyBox ping 的 SIGINT handler 在 `vfprintf` 第一条 SSE spill 上 fault。
+    一行修法 `frame = ((rsp - X64_SF_SIZE) & ~(u64)15) - 8` 现在在
+    `tools/x64lang/patches/sigframe-rsp-parity.patch`，页面 guest 重建为
+    sha256 `3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb`
+    （11,060,056 B）：`^C` 打印真实统计、`PRC=0`、无 trap。
+- 修复方向（已完成的部分不再列）：adapter 的 `bind`/`getsockname`/
+  `fcntl(F_DUPFD)` 已补；HTTPS wget 的 socketpair/辅助进程仍记为限制
+  （uya-agent 自身 TLS 不依赖它）。
 
 ### 3. shell 功能（进行中）
 
