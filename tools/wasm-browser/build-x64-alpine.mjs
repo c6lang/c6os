@@ -171,13 +171,13 @@ const JS_BUNDLE_PROLOGUE = /^\s*(?:"use strict"|'use strict')\s*;/;
  * inflates them in JS (GitHub Pages has no content-encoding negotiation), so
  * the deploy gate must prove the magic, that each .gz inflates, and that the
  * expanded bytes match the expected size + sha256.  The uya-agent module is
- * gz-only: its 115.7 MB raw form exceeds GitHub's 100 MB per-file limit, so no
+ * gz-only: its 172.9 MB raw form exceeds GitHub's 100 MB per-file limit, so no
  * raw sibling exists (or is allowed) to compare against. */
 const GZIP_ASSETS = {
   'build/uya-agent-tui.wasm.gz': {
     minBytes: 1000000,
-    expandedBytes: 115719512,
-    expandedSha256: '6bae96fadacfe6066fcb15e5a4cf6e05a10e2b30f65fc0bef997a742522d88ab',
+    expandedBytes: 172940902,
+    expandedSha256: '5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067',
   },
 };
 
