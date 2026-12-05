@@ -36,7 +36,7 @@ export const RESOLV_CONF = 'nameserver 127.0.0.1\n';
 
 /**
  * /usr/bin/curl, byte for byte the file web/alpine/image/usr/bin/curl (207
- * lines, sha256 70f09e33e106cfbdb3e66c96e6d479866b634977f08dc471db7b7b4146461425).
+ * lines, sha256 e1e5830725cc80abd09ddc1509760360f72fdc73e7f8169df04e65829bc0d2b5).
  * Kept as an array of lines so it stays readable and diffable; the acceptance
  * check asserts the joined text equals that source file byte for byte.
  */
@@ -64,8 +64,8 @@ const CURL_SUBSET_LINES = [
 	"  -k, --insecure         accepted (BusyBox TLS never validates certificates)",
 	"  -o FILE, --output FILE write the body to FILE",
 	"  -O, --remote-name      save under wget's remote file name",
-	"  --version              print this implementation's version",
-	"  --help                 print this help",
+	"  -V, --version          print this implementation's version",
+	"  -h, --help             print this help",
 	"  URL                    one or more http://, https:// or ftp:// URLs",
 	"Without -o/-O the body is written to stdout (wget -O -).",
 	"Unsupported: -X/--request, -d/--data*, -H/--header, -I/--head,",
@@ -154,11 +154,11 @@ const CURL_SUBSET_LINES = [
 	"\t\t\toutput=${1#-o}",
 	"\t\t\tshift",
 	"\t\t\t;;",
-	"\t\t--version)",
+	"\t\t-V|--version)",
 	"\t\t\tprintf '%s\\n' \"$VERSION\"",
 	"\t\t\texit 0",
 	"\t\t\t;;",
-	"\t\t--help)",
+	"\t\t-h|--help)",
 	"\t\t\tusage",
 	"\t\t\texit 0",
 	"\t\t\t;;",

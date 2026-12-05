@@ -21,8 +21,8 @@ Supported:
   -k, --insecure         accepted (BusyBox TLS never validates certificates)
   -o FILE, --output FILE write the body to FILE
   -O, --remote-name      save under wget's remote file name
-  --version              print this implementation's version
-  --help                 print this help
+  -V, --version          print this implementation's version
+  -h, --help             print this help
   URL                    one or more http://, https:// or ftp:// URLs
 Without -o/-O the body is written to stdout (wget -O -).
 Unsupported: -X/--request, -d/--data*, -H/--header, -I/--head,
@@ -111,11 +111,11 @@ while :; do
 			output=${1#-o}
 			shift
 			;;
-		--version)
+		-V|--version)
 			printf '%s\n' "$VERSION"
 			exit 0
 			;;
-		--help)
+		-h|--help)
 			usage
 			exit 0
 			;;

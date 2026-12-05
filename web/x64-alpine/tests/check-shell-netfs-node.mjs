@@ -41,6 +41,11 @@
  *     starts with "#!" execs the interpreter with the script path as argv[1]
  *     (what binfmt_script does), so `sh -c 'curl ...'`, `xargs curl` and the
  *     agent all work without $ENV.
+ *   - curl's own option parsing, including the -h/--help and -V/--version
+ *     aliases: all four print the existing usage/version text on stdout and
+ *     exit 0, while a genuinely unsupported option (-X) still prints
+ *     "curl: unsupported option '-X': this is a wget-compatible subset, not
+ *     libcurl" on stderr and exits 2 (no libcurl behaviour is faked).
  *
  * Usage:
  *   node web/x64-alpine/tests/check-shell-netfs-node.mjs
@@ -114,6 +119,15 @@ if (process.argv[2] === '--case') {
 		resolvConf: 'cat /etc/resolv.conf\nexit\n',
 		curlVersion: 'curl --version\nexit\n',
 		curlHelp: 'curl --help\nexit\n',
+		/* curl's short option spellings: `curl -h` and `curl -V`.  The exit
+		 * status is echoed after each run because the interactive shell's own
+		 * `exit` always yields 0; a reject would otherwise look like success. */
+		curlShortFlags: 'curl -h\necho "helprc=$?"\ncurl -V\necho "versionrc=$?"\nexit\n',
+		curlLongFlagsRc:
+			'curl --help\necho "longhelprc=$?"\n' +
+			'curl --version\necho "longversionrc=$?"\nexit\n',
+		/* Still honest about what this is not: unsupported options keep exit 2. */
+		curlUnsupported: 'curl -X POST http://127.0.0.1:1/\necho "unsupportedrc=$?"\nexit\n',
 		curlTcp: 'curl -sS http://127.0.0.1:1/\necho "curlrc=$?"\nexit\n',
 		curlDns: 'curl -sS http://example.com/\necho "curlrc=$?"\nexit\n',
 		envProfile: 'echo "ENV=$ENV"\ncurl --version\nsh -c "curl --version"\nexit\n',
@@ -319,7 +333,8 @@ const NETWORK_FAILURE = /Function not implemented|Network is unreachable|Connect
 const MISSING_COMMAND = /not found|applet not found|exec format error|can't execute/i;
 
 const results = [];
-for (const name of ['resolvConf', 'curlVersion', 'curlHelp', 'curlTcp', 'curlDns',
+for (const name of ['resolvConf', 'curlVersion', 'curlHelp', 'curlShortFlags',
+	'curlLongFlagsRc', 'curlUnsupported', 'curlTcp', 'curlDns',
 	'envProfile', 'curlMode']) {
 	const r = runCase(name);
 	results.push(r);
@@ -352,6 +367,53 @@ for (const name of ['resolvConf', 'curlVersion', 'curlHelp', 'curlTcp', 'curlDns
 			check(out.includes('Without -o/-O the body is written to stdout'),
 				`curlHelp: the here-doc body is truncated: ${JSON.stringify(out.slice(0, 600))}`);
 			check(!MISSING_COMMAND.test(out), 'curlHelp: curl is not installed');
+			break;
+		case 'curlShortFlags':
+			/* `curl -h` and `curl -V`: the short spellings of the aliases the
+			 * page's curl was missing ("curl: unsupported option '-h'").  Both
+			 * must print the existing texts to stdout and exit 0 -- the old
+			 * bundled-short-flag path rejected them with status 2. */
+			check(r.rc === 0, `curlShortFlags: exit code ${r.rc}`);
+			check(/helprc=0/.test(out),
+				`curlShortFlags: curl -h did not exit 0: ${JSON.stringify(out.slice(0, 600))}`);
+			check(out.includes('Usage: curl'),
+				`curlShortFlags: curl -h printed no usage: ${JSON.stringify(out.slice(0, 600))}`);
+			check(out.includes('-h, --help') && out.includes('-V, --version'),
+				`curlShortFlags: usage does not document -h/-V: ${JSON.stringify(out.slice(0, 800))}`);
+			check(!/unsupported option '-h'/.test(out),
+				`curlShortFlags: -h is still rejected: ${JSON.stringify(out.slice(0, 600))}`);
+			check(/versionrc=0/.test(out),
+				`curlShortFlags: curl -V did not exit 0: ${JSON.stringify(out.slice(0, 600))}`);
+			check(/curl \(wget-compatible subset, BusyBox v[\d.]+\)/.test(out),
+				`curlShortFlags: curl -V printed no version: ${JSON.stringify(out.slice(0, 600))}`);
+			check(!/unsupported option '-V'/.test(out),
+				`curlShortFlags: -V is still rejected: ${JSON.stringify(out.slice(0, 600))}`);
+			check(!MISSING_COMMAND.test(out), 'curlShortFlags: curl is not installed');
+			break;
+		case 'curlLongFlagsRc':
+			/* The long spellings must keep their old behaviour *and* exit 0. */
+			check(r.rc === 0, `curlLongFlagsRc: exit code ${r.rc}`);
+			check(/longhelprc=0/.test(out),
+				`curlLongFlagsRc: curl --help did not exit 0: ${JSON.stringify(out.slice(0, 600))}`);
+			check(out.includes('Usage: curl') &&
+				out.includes('Without -o/-O the body is written to stdout'),
+				`curlLongFlagsRc: --help usage is incomplete: ${JSON.stringify(out.slice(0, 800))}`);
+			check(/longversionrc=0/.test(out),
+				`curlLongFlagsRc: curl --version did not exit 0: ${JSON.stringify(out.slice(0, 600))}`);
+			check(/curl \(wget-compatible subset, BusyBox v[\d.]+\)/.test(out),
+				`curlLongFlagsRc: --version printed no banner: ${JSON.stringify(out.slice(0, 600))}`);
+			check(!MISSING_COMMAND.test(out), 'curlLongFlagsRc: curl is not installed');
+			break;
+		case 'curlUnsupported':
+			/* No feature was faked: -X is still refused with the honest
+			 * message on stderr and status 2. */
+			check(r.rc === 0, `curlUnsupported: exit code ${r.rc}`);
+			check(/unsupportedrc=2/.test(out),
+				`curlUnsupported: curl -X POST exited ${JSON.stringify((out.match(/unsupportedrc=\d+/) || [])[0] || 'nothing')}, want 2: ${JSON.stringify(out.slice(0, 600))}`);
+			check(/unsupported option '-X': this is a wget-compatible subset, not libcurl/.test(out),
+				`curlUnsupported: no honest unsupported message: ${JSON.stringify(out.slice(0, 600))}`);
+			check(!out.includes('Usage: curl'),
+				`curlUnsupported: -X printed usage instead of the unsupported message: ${JSON.stringify(out.slice(0, 600))}`);
 			break;
 		case 'curlTcp':
 			/* No relay in Node: the TCP path must reach socket(2) and fail
