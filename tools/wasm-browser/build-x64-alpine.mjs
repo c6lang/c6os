@@ -42,11 +42,27 @@ const FILES = [
   ['README.md', 'README.md'],
   ['web/page.js', 'web/page.js'],
   ['web/worker.js', 'web/worker.js'],
+  /* The liveness watchdog runs on its own thread so it can still observe (and
+   * terminate the guest Worker) when the page thread is blocked.  page.js
+   * creates it by URL, so it must ship next to page.js. */
+  ['web/supervisor.js', 'web/supervisor.js'],
+  /* Loading progress: page.js renders the #boot-loader overlay from this
+   * module and worker.js streams/inflates every boot asset through it, so it
+   * belongs to both module graphs and must ship next to them. */
+  ['web/load-progress.mjs', 'web/load-progress.mjs'],
   ['web/adapter.mjs', 'web/adapter.mjs'],
   ['web/vfs.mjs', 'web/vfs.mjs'],
   /* vfs.mjs imports this module (the synthetic read-only image nodes); the
    * Worker is a module graph, so a missing copy breaks the whole page. */
   ['web/image-extra.mjs', 'web/image-extra.mjs'],
+  /* Host-directory mount (File System Access API): the guest Worker imports
+   * hostdir-mount.mjs (the mount table / MountedFs facade), which imports
+   * hostdir-fs.mjs (the SAB bridge and errno mapping); page.js imports
+   * hostdir-executor.mjs (the async executor on the page's main thread).  A
+   * missing copy breaks the module graph of one side or the other. */
+  ['web/hostdir-fs.mjs', 'web/hostdir-fs.mjs'],
+  ['web/hostdir-executor.mjs', 'web/hostdir-executor.mjs'],
+  ['web/hostdir-mount.mjs', 'web/hostdir-mount.mjs'],
   /* page.js + worker.js import the shared firmware container parser for the
    * HUD image upload; it must ship in the same module graph. */
   ['web/image-firmware.mjs', 'web/image-firmware.mjs'],
@@ -129,6 +145,10 @@ const REQUIRED = [
   'index.html',
   'web/page.js',
   'web/worker.js',
+  'web/supervisor.js',
+  'web/hostdir-fs.mjs',
+  'web/hostdir-executor.mjs',
+  'web/hostdir-mount.mjs',
   'web/net-worker.bundle.js',
   'web/vendor/xterm/xterm.js',
   'build/busybox-sh-uya.wasm',
@@ -141,8 +161,13 @@ const TEXT_FILES = [
   'index.html',
   'web/page.js',
   'web/worker.js',
+  'web/supervisor.js',
+  'web/load-progress.mjs',
   'web/adapter.mjs',
   'web/vfs.mjs',
+  'web/hostdir-fs.mjs',
+  'web/hostdir-executor.mjs',
+  'web/hostdir-mount.mjs',
   'web/tty-host.mjs',
   'web/net-host.mjs',
   'web/net-bridge.mjs',

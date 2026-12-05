@@ -26,9 +26,11 @@ inherited from an MMU:
 - fork/exec/wait4/clone with an address-space copy strategy,
 - scheduler cooperation with c6os tasks.
 
-X4d now implements the process layer: 32 c6os process slots, per-process
-fd/signal rows, fork/vfork/clone-fork, same-image execve and wait4 in the
-browser/Node path; the real Alpine shell's `ls` is a fork+execve+wait4 child.
+X4d now implements the process layer: dynamic c6os process tables
+(per-process fd/signal rows grown on demand, with the host recycling kernel
+slots -- no fixed 32-slot ceiling), fork/vfork/clone-fork, same-image execve and
+wait4 in the browser/Node path; the real Alpine shell's `ls` is a
+fork+execve+wait4 child.
 The **hardware MMU/page-table** part of this correction remains true:
 x64lang still has no hardware page table, `mprotect` is software, and the
 shipped X4d guest uses a full 34,340,864 B memory snapshot per fork rather

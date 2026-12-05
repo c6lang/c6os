@@ -46,6 +46,18 @@
 #   --asyncify        run `wasm-opt --asyncify` over the linked wasm (shell
 #                     guests with fork); the asyncify imports stay
 #                     env.__x64_host_fork
+#   --preempt         link the M2 preemption runtime: adds -DX64_PREEMPT=1 and
+#                     -DX64_FLAT_CALL=1 (the guest must have been lifted with
+#                     `x64lang --preempt`).  The IR carries `musttail` calls,
+#                     so clang is given -mtail-call automatically when the IR
+#                     has any.  No asyncify pass: a preemptive guest leaves a
+#                     blocking host call by returning to the scheduler
+#                     (docs/x64lang-asyncify-retirement.md).
+#   --smp             build the M1 thread runtime: adds -DX64_SMP=1 and
+#                     env.__x64_host_switch to the asyncify import list (so it
+#                     implies --asyncify).  The host must then answer
+#                     env.__x64_host_smp/switch/now_ns/fd_ready in addition to
+#                     the fork services; see docs/x64lang-smp.md.
 #   --post-opt        run clang's own post-link pass, `wasm-opt <out> -O<level>
 #                     -o <out>` (default on: this is what the one-shot
 #                     `clang ... -O1/-O2/-Oz` link does for wasm targets, and it
@@ -93,6 +105,8 @@ FORCE=0
 WAIT=0
 GZIP=0
 ASYNCIFY_LEVEL=O2
+SMP=0
+PREEMPT=0
 FORK_IMPORTS='env.__x64_host_fork'
 
 while [ $# -gt 0 ]; do
@@ -104,6 +118,8 @@ while [ $# -gt 0 ]; do
 	--split) SPLIT=$2; shift 2 ;;
 	--jobs) JOBS=$2; shift 2 ;;
 	--asyncify) ASYNCIFY=1; shift ;;
+	--smp) SMP=1; ASYNCIFY=1; shift ;;
+	--preempt) PREEMPT=1; shift ;;
 	--post-opt) POST_OPT=1; shift ;;
 	--no-post-opt) POST_OPT=0; shift ;;
 	--asyncify-level) ASYNCIFY_LEVEL=$2; shift 2 ;;
@@ -141,6 +157,35 @@ agent)
 	ASYNCIFY=0
 	;;
 esac
+if [ "$SMP" = 1 ]; then
+	DEFS="$DEFS -DX64_SMP=1"
+	FORK_IMPORTS="$FORK_IMPORTS,env.__x64_host_switch"
+fi
+if [ "$PREEMPT" = 1 ]; then
+	DEFS="$DEFS -DX64_PREEMPT=1 -DX64_FLAT_CALL=1"
+fi
+
+# -------------------------------------------------------------- wasm EH mode
+# A lifted module carries a wasm EH landing pad when it was lifted with
+# --fault-signals (docs/x64lang-fault-signals.md): @__x64_run has one invoke of
+# @__x64_call and one catch_all, so a guest fault can unwind to the signal
+# entry instead of killing the page session.  Such a module only links when the
+# driver enables the exception-handling target feature -- clang creates the
+# tag from `llvm.wasm.throw` only under -fwasm-exceptions -- and the runtime
+# must then call the emitted throw helper instead of exiting, which is what
+# -DX64_FAULT_EH says.  Detected from the IR so the artifact and its flags can
+# never disagree: a build of the old IR gets the old flags and the old bytes.
+EH_FLAGS=
+case ${X64_GUEST_EH:-auto} in
+0) ;;
+*)
+	if grep -q 'catchswitch' "$IR"; then
+		EH_FLAGS='-fwasm-exceptions'
+		DEFS="$DEFS -DX64_CTXSWITCH=1 -DX64_FAULT_EH=1"
+	fi
+	;;
+esac
+
 [ -n "$OPT" ] || OPT=O1
 case $OPT in
 O0 | O1 | O2 | O3 | Oz) ;;
@@ -167,6 +212,16 @@ fi
 mkdir -p "$CACHE" || die "cannot create cache dir $CACHE"
 OUT_DIR=$(dirname -- "$OUT")
 mkdir -p "$OUT_DIR"
+
+# ------------------------------------------------------- wasm tail calls
+# A flat-call-stack IR (lifted with `x64lang --preempt`) chains the dispatcher
+# with `musttail`, and the wasm backend only lowers `musttail` when the
+# tail-call feature is on.  Detected from the IR itself so a build of an
+# ordinary IR gets exactly the old flags and the old bytes.
+TS_TAIL=
+if grep -q 'musttail' "$IR"; then
+	TS_TAIL=-mtail-call
+fi
 
 # ------------------------------------------------------------------- timing
 now() { date +%s.%N; }
@@ -264,7 +319,8 @@ if [ "$SPLIT" = 0 ]; then
 		t1=$(now)
 		tmp=$IR_KEY.tmp.$$
 		# -Wno-override-module: the lifted IR carries no target triple.
-		"$CC" --target=wasm32 -"$OPT" -Wno-override-module -c "$IR" -o "$tmp" ||
+		"$CC" --target=wasm32 -"$OPT" -Wno-override-module $EH_FLAGS $TS_TAIL \
+			-c "$IR" -o "$tmp" ||
 			{ rm -f "$tmp"; die "clang -c failed for $IR"; }
 		mv -f "$tmp" "$IR_KEY"
 		stage "compile ir (-$OPT)" "$(since "$t1" "$(now)")" "$(human "$(size_of "$IR_KEY")")" "MISS $(basename "$IR_KEY")"
@@ -309,6 +365,7 @@ else
 			while [ "$i" -lt "$end" ]; do
 				(
 					"$CC" --target=wasm32 -"$OPT" -Wno-override-module \
+						$EH_FLAGS $TS_TAIL \
 						-c "$SPLIT_DIR/part-$i.bc" -o "$SPLIT_DIR/p$i.o.tmp.$$" &&
 						mv -f "$SPLIT_DIR/p$i.o.tmp.$$" "$SPLIT_DIR/p$i.o"
 				) || : >"$FAIL_MARK" &
@@ -334,7 +391,8 @@ PRE=$OUT
 t1=$(now)
 # shellcheck disable=SC2086
 "$CC" --target=wasm32 -nostdlib -Wl,--no-entry -Wl,--allow-undefined \
-	$EXPORTS $OBJS "$RT_OBJ" "$MMU_OBJ" -o "$PRE" || die "wasm-ld link failed"
+	$EH_FLAGS $EXPORTS $OBJS "$RT_OBJ" "$MMU_OBJ" -o "$PRE" ||
+	die "wasm-ld link failed"
 stage "link (wasm-ld)" "$(since "$t1" "$(now)")" "$(human "$(size_of "$PRE")")" "$(basename -- "$PRE")"
 
 # ------------------------------------------------------------------ post-opt

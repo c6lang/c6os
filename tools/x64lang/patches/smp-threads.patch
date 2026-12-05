@@ -1,0 +1,1603 @@
+--- sig-engine/x64lang/wasm/x64_runtime.c	2026-12-05 14:53:21.982622223 +0800
++++ smp/x64lang/wasm/x64_runtime.c	2026-12-05 15:17:03.889776081 +0800
+@@ -126,6 +126,40 @@
+  * it lowers an i64 memcpy intrinsic into a libcall on each target. */
+ typedef unsigned long x64_size;
+ 
++/* M1 thread layer (X64_SMP, wasm only; the implementation is one block after
++ * the signal engine).  These prototypes exist so the syscalls above that block
++ * can call it; the default and native builds compile none of them. */
++#if defined(X64_SMP) && defined(__wasm__)
++#define X64_SMP_BUILD 1
++static i64 smp_clone(u64 flags, u64 child_stack, u64 ptid, u64 ctid, u64 tls);
++static i64 smp_exit(i64 code, int group);
++static i64 smp_futex(u64 uaddr, i64 op, u32 val, u64 timeout, u64 uaddr2,
++                     u64 val3);
++static i64 smp_yield(void);
++static i64 smp_wait_fd(i64 fd);
++static i64 smp_sleep(u64 deadline);
++static void smp_enter(void *st);
++static i64 smp_tkill(i64 tgid, i64 tid, i64 sig);
++static u64 smp_sig_blocked(void);
++static u64 smp_sig_pending(void);
++static i64 smp_sig_take(void);
++static void smp_sig_set_blocked(u64 mask);
++static u32 smp_self_tid(void);
++static int smp_thread_count(void);
++static int smp_thread_exists(u32 tid);
++static i64 smp_now_ns(void);
++static i64 smp_set_affinity(i64 pid, i64 len, i64 mask);
++static i64 smp_get_affinity(i64 pid, i64 len, i64 mask);
++static i64 smp_getcpu(i64 cpu_ptr, i64 node_ptr);
++static i64 smp_set_tid_address(i64 ptr);
++static i64 smp_set_robust_list(i64 head, i64 len);
++static i64 smp_get_robust_list(i64 pid, i64 head_ptr, i64 len_ptr);
++/* the readiness probe is also used by sys_read(), which is compiled before the
++ * task layer's own import block */
++__attribute__((import_module("env"), import_name("__x64_host_fd_ready")))
++extern i64 __x64_host_fd_ready(i64 fd, i64 events);
++#endif
++
+ /* The native reference is linked with `-Wl,-e,_start`, i.e. a C function is
+  * the ELF entry.  On x86-64 the kernel enters with a 16-byte aligned rsp,
+  * while the C ABI expects the call-shaped 8 mod 16; without realignment an
+@@ -266,6 +300,12 @@
+ #define X64_EINVAL  (-22)
+ #define X64_ENAMETOOLONG (-36)
+ #define X64_ENOSYS  (-38)
++/* M1 thread/futex numbers (Linux generic). */
++#define X64_ESRCH   (-3)
++#define X64_ECHILD  (-10)
++#define X64_EAGAIN  (-11)
++#define X64_EBUSY   (-16)
++#define X64_ETIMEDOUT (-110)
+ 
+ /* Linux syscall numbers. */
+ #define X64_NR_READ           0
+@@ -328,6 +368,16 @@
+ #define X64_NR_ARCH_PRCTL   158
+ #define X64_NR_GETDENTS64   217
+ #define X64_NR_GETTID       186
++#define X64_NR_SCHED_YIELD   24
++#define X64_NR_SCHED_GETAFFINITY 204
++#define X64_NR_SCHED_SETAFFINITY 203
++#define X64_NR_GETCPU       309
++#define X64_NR_SET_TID_ADDRESS 218
++#define X64_NR_SET_ROBUST_LIST 273
++#define X64_NR_GET_ROBUST_LIST 274
++#define X64_NR_FUTEX        202
++#define X64_NR_TKILL        200
++#define X64_NR_TGKILL       234
+ #define X64_NR_CLOCK_GETTIME 228
+ #define X64_NR_EXIT_GROUP    231
+ #define X64_NR_MODULE_RUN 0x434F5301ll
+@@ -2218,6 +2268,25 @@
+     if (!x64_perm_allows((u64)buf, (u64)count, 1))
+         return X64_EFAULT;
+ #endif
++#ifdef X64_SMP_BUILD
++    /* A blocked read is a switch point (docs/x64lang-smp.md 2): the host
++     * answers -EAGAIN for a non-blocking fd *or* for a pipe with no data yet.
++     * The readiness probe tells them apart -- a ready fd that still returned
++     * -EAGAIN is the guest's own O_NONBLOCK and must not park -- and a parked
++     * task is woken by a write (or by the host's x64_sched_wake_fd). */
++    for (;;) {
++        i64 r = __x64_linux_syscall(X64_NR_READ, fd,
++                                    linux_offset(x64_out_ptr(buf, count)), count,
++                                    0, 0, 0);
++        if (r != X64_EAGAIN)
++            return r;
++        if (__x64_host_fd_ready(fd, 1) != 0)
++            return r;
++        r = smp_wait_fd(fd);
++        if (r != 0)
++            return r;
++    }
++#endif
+ #ifdef X64_LINUX_ABI
+     /* The validated guest buffer becomes a linear-memory offset and the length
+      * stays an i64, so the host sees exactly the guest's own count. */
+@@ -4110,6 +4179,28 @@
+             return X64_EFAULT;
+         rem_off = linux_offset(x64_out_ptr(rem, X64_TIMESPEC_SIZE));
+     }
++#ifdef X64_SMP_BUILD
++    {
++        /* nanosleep is a switch point: the deadline is the task's, not the
++         * host's, so other tasks keep running while this one sleeps. */
++        const u8 *p = (const u8 *)x64_addr(req, X64_TIMESPEC_SIZE);
++        u64 ns = load_u64_le(p) * 1000000000ULL + load_u64_le(p + 8);
++        u64 start = (u64)smp_now_ns();
++        i64 r = smp_sleep(start + ns);
++        if (r == X64_EINTR && rem != 0) {
++            u64 left = ns;
++            u64 now = (u64)smp_now_ns();
++            if (now > start && now - start < ns)
++                left = ns - (now - start);
++            else
++                left = 0;
++            store_u64_le((u8 *)x64_out_ptr(rem, X64_TIMESPEC_SIZE),
++                         left / 1000000000ULL);
++            store_u64_le((u8 *)x64_out_ptr(rem + 8, 8), left % 1000000000ULL);
++        }
++        return r;
++    }
++#endif
+     return __x64_linux_syscall(X64_NR_NANOSLEEP,
+                                linux_offset(x64_addr(req, X64_TIMESPEC_SIZE)),
+                                rem_off, 0, 0, 0, 0);
+@@ -4473,11 +4564,26 @@
+             return X64_EFAULT;
+         status_off = linux_offset(x64_out_ptr(status, 4));
+     }
++#ifdef X64_SMP_BUILD
++    /* wait4 only sees process children.  A tid of this thread group is not a
++     * child: Linux answers -ECHILD and this model agrees (a thread never
++     * appears in the host's process table at all).  A wait on a *process*
++     * child stays the host's recursive run -- that child is not one of our
++     * tasks, so parking here would deadlock the scheduler. */
++    if (pid > 0 && smp_thread_exists((u32)pid))
++        return X64_ECHILD;
++#endif
+     return __x64_host_wait4(pid, status_off, options, 0);
+ }
+ 
+ static i64 sys_clone(i64 flags, i64 child_stack, i64 ptid, i64 ctid, i64 tls)
+ {
++#ifdef X64_SMP_BUILD
++    /* CLONE_VM is the thread switch: same address space, own task. */
++    if (((u64)flags & 0x00000100ULL) != 0)
++        return smp_clone((u64)flags, (u64)child_stack, (u64)ptid, (u64)ctid,
++                         (u64)tls);
++#endif
+     (void)ptid;
+     (void)ctid;
+     (void)tls;
+@@ -4544,6 +4650,16 @@
+                 | load_u64_le(p + X64_CLONE_ARGS_SET_TID_SIZE)
+                 | load_u64_le(p + X64_CLONE_ARGS_CGROUP);
+ 
++#ifdef X64_SMP_BUILD
++    /* clone3 with CLONE_VM creates a task in the same address space; the
++     * optional child/parent tid and TLS pointers are the thread bookkeeping
++     * the task layer implements. */
++    if ((flags & X64_CLONE_VM) != 0)
++        return smp_clone(flags, stack,
++                         load_u64_le(p + X64_CLONE_ARGS_PARENT_TID),
++                         load_u64_le(p + X64_CLONE_ARGS_CHILD_TID),
++                         load_u64_le(p + X64_CLONE_ARGS_TLS));
++#endif
+     /* CLONE_VM (0x100) is the thread switch; every other bit above the
+      * signal byte is also outside the fork-like contract. */
+     if ((flags & X64_CLONE_VM) != 0
+@@ -4862,6 +4978,11 @@
+  * from the import, the native reference exits with exit_group. */
+ static void x64_sig_terminate(i64 sig)
+ {
++#ifdef X64_SMP_BUILD
++    /* Linux: the default action of a terminating signal kills the whole
++     * thread group, not just the task the signal was aimed at. */
++    (void)smp_exit(128 + sig, 1);
++#endif
+     diag_exit((int)(128 + sig));
+     __builtin_trap();
+ }
+@@ -4942,7 +5063,11 @@
+     p = (u8 *)x64_out_ptr((i64)frame, X64_SF_SIZE);
+     memset(p, 0, X64_SF_SIZE);
+ 
++#ifdef X64_SMP_BUILD
++    saved_mask = smp_sig_blocked();
++#else
+     saved_mask = (u64)__x64_host_signal_blocked();
++#endif
+     newmask = saved_mask | setmask;
+     if ((flags & X64_SA_NODEFER) == 0)
+         newmask |= sig_bit(sig);
+@@ -5111,8 +5236,27 @@
+         o_off = sig_lin_off(x64_out_ptr(oldset, X64_SIGSET_SIZE));
+     }
+ #if defined(X64_LINUX_ABI)
++#ifdef X64_SMP_BUILD
++    {
++        i64 r = sig_forward(X64_NR_RT_SIGPROCMASK, how, s_off, o_off,
++                            X64_SIGSET_SIZE, 0, 0);
++        if (set != 0) {
++            u64 word = load_u64_le((const u8 *)x64_addr(set, X64_SIGSET_SIZE));
++            u64 m = smp_sig_blocked();
++            if (how == 0)
++                m |= word;
++            else if (how == 1)
++                m &= ~word;
++            else
++                m = word;
++            smp_sig_set_blocked(m & ~X64_SIG_UNBLOCKABLE);
++        }
++        return r;
++    }
++#else
+     return sig_forward(X64_NR_RT_SIGPROCMASK, how, s_off, o_off,
+                        X64_SIGSET_SIZE, 0, 0);
++#endif
+ #else
+     {
+         u64 word = set != 0 ? load_u64_le((const u8 *)x64_addr(set, X64_SIGSET_SIZE))
+@@ -5160,6 +5304,13 @@
+ #if defined(X64_LINUX_ABI)
+     if (kind == 1)
+         return sig_forward(X64_NR_KILL, id, sig, 0, 0, 0, 0);
++#ifdef X64_SMP_BUILD
++    /* A thread-directed signal runs its handler on that task: record it on
++     * the target and wake it if it is blocked (the delivery point is that
++     * task's next syscall boundary). */
++    if (kind == 2 || kind == 3)
++        return smp_tkill(kind == 3 ? tgid : 0, id, sig);
++#endif
+     if (kind == 2)
+         return sig_forward(X64_NR_TKILL, id, sig, 0, 0, 0, 0);
+     return sig_forward(X64_NR_TGKILL, tgid, id, sig, 0, 0, 0);
+@@ -5265,8 +5416,13 @@
+         /* peek first: the destructive take only runs when there is something
+          * to deliver, and a signal that arrives after the peek is caught by
+          * this call's exit safe point. */
++#ifdef X64_SMP_BUILD
++        if (smp_sig_pending() != 0) {
++            sig = smp_sig_take();
++#else
+         if (__x64_host_signal_pending() != 0) {
+             sig = __x64_host_signal_take();
++#endif
+             if (sig != 0 && x64_sig_deliver(st, sig) == X64_SIG_HANDLED
+                 && !g_sig_restart)
+                 return X64_EINTR;
+@@ -5277,7 +5433,11 @@
+         if (g_sig_depth != 0)
+             return r;
+         x64_sig_probe_nr = nr;
++#ifdef X64_SMP_BUILD
++        sig = smp_sig_take();
++#else
+         sig = __x64_host_signal_take();
++#endif
+         if (sig == 0)
+             return r;
+         if (x64_sig_deliver(st, sig) != X64_SIG_HANDLED)
+@@ -5299,6 +5459,1262 @@
+ 
+ #endif /* X64_SIG_ENGINE */
+ 
++
++/* ======================================================================== *
++ * M1: guest threads on N emulated vCPUs (docs/x64lang-smp.md).
++ *
++ * The lifted model has one guest address space per wasm instance.  A thread is
++ * therefore a *task* in the same instance: its own register file, its own
++ * guest stack, and a shared linear memory.  The emulated CPUs are not real:
++ * one host thread runs one task at a time, round-robin over N run queues.
++ *
++ * The switch primitive is the wasm stack itself.  A task that blocks or yields
++ * calls env.__x64_host_switch(); the host calls asyncify_start_unwind() on that
++ * task's spill slot, the whole wasm chain unwinds, and the host picks the next
++ * task and asyncify_start_rewind()s its slot.  Nothing else can abandon a
++ * wasm call chain in this toolchain, and it is the same primitive the fork
++ * bridge already uses (docs/x64-context-switch.md records why a plain
++ * @__x64_call jump leaks one wasm stack frame per switch).
++ *
++ * A clone(CLONE_VM) child is created by *copying* the parent's unwound spill
++ * image into an unused slot and giving it a different register file, exactly
++ * like fork() copies the parent's context -- except the address space is not
++ * copied.  So every task is resumed with asyncify_start_rewind(); there is no
++ * fresh-chain entry and therefore no "floating ret" mode and no lifter change.
++ * The one thing this requires is that every task's chain reads and writes its
++ * registers through the same %x64.state address, which the runtime enforces:
++ * one register file lives at the address of the first syscall's %st, and each
++ * task owns a saved copy of it (SmpRegs) swapped in before its rewind.
++ *
++ * Everything here is compiled only for X64_SMP wasm builds; the default and
++ * native builds are byte-identical to before.
++ * ======================================================================== */
++
++#if defined(X64_SMP) && defined(__wasm__)
++#define X64_SMP_BUILD 1
++#endif
++
++#if defined(X64_SMP_BUILD) && !defined(X64_SIG_ENGINE)
++/* The task's blocked mask is the mask the signal engine must honour, so the
++ * thread model needs the engine.  Refuse the combination instead of building
++ * a guest whose per-thread masks mean nothing. */
++#error "X64_SMP requires X64_SIG_ENGINE"
++#endif
++
++#ifdef X64_SMP_BUILD
++
++#define X64_SMP_IMPORT(name) \
++    __attribute__((import_module("env"), import_name(#name)))
++
++/* Host services of the cooperative scheduler.
++ *   __x64_host_smp()        (ncpu << 8) | flags; flags bit0 = asyncify usable
++ *   __x64_host_switch(why)  unwind this task; the host runs the next one
++ *   __x64_host_now_ns()     monotonic host clock, nanoseconds
++ *   __x64_host_fd_ready(fd, events)  1 when a poll would report events
++ * A host without asyncify reports flags bit0 = 0 and clone(CLONE_VM) fails
++ * with -ENOSYS instead of pretending. */
++X64_SMP_IMPORT(__x64_host_smp)
++extern i64 __x64_host_smp(void);
++X64_SMP_IMPORT(__x64_host_switch)
++extern i64 __x64_host_switch(i64 why);
++X64_SMP_IMPORT(__x64_host_now_ns)
++extern i64 __x64_host_now_ns(void);
++X64_SMP_IMPORT(__x64_host_fd_ready)
++extern i64 __x64_host_fd_ready(i64 fd, i64 events);
++
++#ifndef X64_SMP_MAX_TASKS
++#define X64_SMP_MAX_TASKS 8
++#endif
++#ifndef X64_SMP_NCPU_MAX
++#define X64_SMP_NCPU_MAX 8
++#endif
++/* Per-task asyncify spill slot.  The slot holds the spilled locals of the
++ * whole suspended wasm chain, so it scales with guest call depth; 1 MiB is
++ * several times the deepest call chain in the tests (the shell's fork slot is
++ * 4 MiB for the same reason).  -DX64_SMP_BUF_BYTES overrides it. */
++#ifndef X64_SMP_BUF_BYTES
++#define X64_SMP_BUF_BYTES (1024u * 1024u)
++#endif
++/* Quantifiable round-robin timeslice: a task that yields inside its slice
++ * keeps the head of its run queue (no needless switch); one that exceeds it
++ * goes to the tail.  10 ms is the classic HZ=100 tick. */
++#ifndef X64_SMP_SLICE_NS
++#ifndef X64_SMP_SLICE_NS
++#define X64_SMP_SLICE_NS 10000000ULL /* 10 ms */
++#endif
++#endif
++
++#define X64_SMP_RQ_MAX 16
++
++#define X64_SMP_FREE     0
++#define X64_SMP_RUNNABLE 1
++#define X64_SMP_RUNNING  2
++#define X64_SMP_BLOCKED  3
++#define X64_SMP_ZOMBIE   4
++
++#define X64_SMP_W_NONE  0
++#define X64_SMP_W_FUTEX 1
++#define X64_SMP_W_FD    2
++#define X64_SMP_W_SLEEP 3
++
++#define X64_SMP_R_YIELD 0
++#define X64_SMP_R_BLOCK 1
++#define X64_SMP_R_CLONE 2
++#define X64_SMP_R_EXIT  3
++
++/* futex op/flag words and the clone flags this model honours. */
++#define X64_FUTEX_WAIT 0
++#define X64_FUTEX_WAKE 1
++#define X64_FUTEX_REQUEUE 3
++#define X64_FUTEX_CMP_REQUEUE 4
++#define X64_FUTEX_WAIT_BITSET 9
++#define X64_FUTEX_WAKE_BITSET 10
++#define X64_FUTEX_PRIVATE_FLAG 128
++#define X64_FUTEX_CLOCK_REALTIME 256
++#define X64_FUTEX_BITSET_MATCH_ANY 0xffffffffULL
++
++#define X64_CLONE_SETTLS 0x00080000ULL
++#define X64_CLONE_PARENT_SETTID 0x00100000ULL
++#define X64_CLONE_CHILD_CLEARTID 0x00200000ULL
++#define X64_CLONE_CHILD_SETTID 0x01000000ULL
++#define X64_CLONE_THREAD 0x00010000ULL
++#define X64_CLONE_SIGHAND 0x00000800ULL
++#define X64_CLONE_VM 0x00000100ULL
++
++/* The head of %x64.state exactly as src/x64/lift.c6 lays it out:
++ *   { [16 x i64] gpr, i64 rip, i64 rflags, i64 fs_base, i64 gs_base,
++ *     [16 x i128] xmm, [8 x i128] x87, i64 sw, i64 cw, i64 tag, i64 mxcsr,
++ *     i64 ret_expected }                                              = 584 B
++ * padded to the type's 16-byte alignment: 592.  The signal engine asserts the
++ * same layout (tools/x64lang/tests/signal-engine/layout.c, member 11 at 576);
++ * tests/smp/layout.c asserts this one. */
++typedef struct {
++    u64 gpr[16];
++    u64 rip;
++    u64 rflags;
++    u64 fs_base;
++    u64 gs_base;
++    u8  fp[416];   /* xmm[16] (256 B) followed by x87[8] (128 B) and the four
++                    * scalar FP words (32 B) */
++    u64 expected;
++    u64 pad;
++} SmpRegs;
++typedef char smp_regs_size_check[(sizeof(SmpRegs) == 592) ? 1 : -1];
++
++#define SMP_RSP 4 /* gpr[4] is RSP (src/x64/types.c6) */
++
++typedef struct {
++    u32 state;
++    u32 tid;
++    u32 tgid;
++    u32 vcpu;
++    u64 st;            /* %x64.state address this task's chains use */
++    u32 clear_tid;     /* CLONE_CHILD_CLEARTID / set_tid_address word */
++    u32 set_child_tid; /* written once by the child after it starts */
++    u64 robust_head;
++    u64 affinity;             /* 0 = every online vCPU */   /* set_robust_list head, served by get_robust_list */
++    u64 sig_blocked;
++    u64 sig_pending;
++    u64 wait_addr;     /* futex word of a blocked task */
++    u64 wait_bits;     /* FUTEX_WAIT_BITSET / WAKE_BITSET mask */
++    u32 wait_fd;
++    u32 wait_kind;
++    u64 deadline_ns;   /* 0 = no timeout */
++    i64 ret;           /* the value the resumed syscall must report */
++    u64 slice_start_ns;
++    u64 switches;
++    u64 created_ns;
++    u32 exit_code;
++    u32 started;       /* 0 while the copied spill image is still pending */
++} SmpTask;
++
++static SmpTask g_smp_tasks[X64_SMP_MAX_TASKS];
++static SmpRegs g_smp_regs[X64_SMP_MAX_TASKS];
++static unsigned char g_smp_buf[X64_SMP_MAX_TASKS][X64_SMP_BUF_BYTES];
++
++static u8  g_smp_rq[X64_SMP_NCPU_MAX][X64_SMP_RQ_MAX];
++static u32 g_smp_rq_head[X64_SMP_NCPU_MAX];
++static u32 g_smp_rq_len[X64_SMP_NCPU_MAX];
++
++static int g_smp_ncpu;
++static int g_smp_switch_ok;
++static int g_smp_probed;
++static int g_smp_cur = -1;
++static int g_smp_last_vcpu; /* the boot task is on vCPU 0 */
++static int g_smp_replay;
++static int g_smp_clone_child = -1;
++static i64 g_smp_reason;
++static u32 g_smp_next_tid = 1;
++static u32 g_smp_tgid = 1;
++static int g_smp_group_exit;
++static u32 g_smp_exit_code;
++static u64 g_smp_stat_switches;
++static u64 g_smp_stat_creates;
++static u64 g_smp_stat_idle_ns;
++static u64 g_smp_stat_wakes;
++
++static u64 smp_now(void)
++{
++    return (u64)__x64_host_now_ns();
++}
++
++static void smp_probe(void)
++{
++    i64 v;
++
++    if (g_smp_probed)
++        return;
++    g_smp_probed = 1;
++    v = __x64_host_smp();
++    g_smp_ncpu = (int)((v >> 8) & 0xff);
++    g_smp_switch_ok = (int)(v & 1);
++    if (g_smp_ncpu < 1)
++        g_smp_ncpu = 1;
++    if (g_smp_ncpu > X64_SMP_NCPU_MAX)
++        g_smp_ncpu = X64_SMP_NCPU_MAX;
++}
++
++static int smp_threads_ok(void)
++{
++    smp_probe();
++    return g_smp_switch_ok != 0;
++}
++
++/* ---- run queues -------------------------------------------------------- */
++
++static void smp_rq_push(SmpTask *t, int head)
++{
++    u32 v = t->vcpu % (u32)g_smp_ncpu;
++    u32 tail;
++
++    if (g_smp_rq_len[v] >= X64_SMP_RQ_MAX)
++        return;
++    tail = (g_smp_rq_head[v] + g_smp_rq_len[v]) % X64_SMP_RQ_MAX;
++    if (head) {
++        g_smp_rq_head[v] = (g_smp_rq_head[v] + X64_SMP_RQ_MAX - 1) % X64_SMP_RQ_MAX;
++        g_smp_rq[v][g_smp_rq_head[v]] = (u8)(t - g_smp_tasks);
++        g_smp_rq_len[v]++;
++    } else {
++        g_smp_rq[v][tail] = (u8)(t - g_smp_tasks);
++        g_smp_rq_len[v]++;
++    }
++}
++
++static int smp_rq_pop(int v)
++{
++    int idx;
++
++    if (g_smp_rq_len[v] == 0)
++        return -1;
++    idx = g_smp_rq[v][g_smp_rq_head[v]];
++    g_smp_rq_head[v] = (g_smp_rq_head[v] + 1) % X64_SMP_RQ_MAX;
++    g_smp_rq_len[v]--;
++    return idx;
++}
++
++static int smp_pick(void)
++{
++    int v;
++
++    for (v = 0; v < g_smp_ncpu; v++) {
++        int cpu = (g_smp_last_vcpu + 1 + v) % g_smp_ncpu;
++        int idx = smp_rq_pop(cpu);
++        if (idx >= 0) {
++            g_smp_last_vcpu = cpu;
++            return idx;
++        }
++    }
++    return -1;
++}
++
++static int smp_other_runnable(void)
++{
++    int v;
++
++    for (v = 0; v < g_smp_ncpu; v++)
++        if (g_smp_rq_len[v] != 0)
++            return 1;
++    return 0;
++}
++
++static void smp_wake(SmpTask *t, i64 ret)
++{
++    if (t->state != X64_SMP_BLOCKED)
++        return;
++    t->state = X64_SMP_RUNNABLE;
++    t->ret = ret;
++    t->wait_kind = X64_SMP_W_NONE;
++    t->deadline_ns = 0;
++    t->wait_addr = 0;
++    g_smp_stat_wakes++;
++    smp_rq_push(t, 0);
++}
++
++/* ---- the switch ------------------------------------------------------- */
++
++/* Called by the host after the unwind of task `id` has completed.  A clone
++ * request is materialised here: the parent's spill image (written by the
++ * unwind that just finished) is copied into the child's slot and its two
++ * header words are relocated, which is what makes two independent rewind
++ * stacks out of the one chain the parent was suspended in. */
++X64_ENTRY_API __attribute__((export_name("x64_sched_post_unwind")))
++i64 x64_sched_post_unwind(void)
++{
++    if (g_smp_reason == X64_SMP_R_CLONE && g_smp_clone_child >= 0) {
++        SmpTask *par = &g_smp_tasks[g_smp_cur];
++        SmpTask *ch = &g_smp_tasks[g_smp_clone_child];
++        u32 *ph = (u32 *)(void *)g_smp_buf[g_smp_cur];
++        u32 *chh = (u32 *)(void *)g_smp_buf[g_smp_clone_child];
++        u32 start = (u32)(unsigned long)(g_smp_buf[g_smp_cur]) + 8u;
++        u32 curr = ph[0];
++        u32 used = (curr > start) ? (curr - start) : 0u;
++        u32 cstart = (u32)(unsigned long)(g_smp_buf[g_smp_clone_child]) + 8u;
++
++        if (used + 8u > X64_SMP_BUF_BYTES)
++            used = X64_SMP_BUF_BYTES - 8u;
++        chh[0] = cstart + used;
++        chh[1] = cstart + X64_SMP_BUF_BYTES - 8u;
++        memcpy((unsigned char *)g_smp_buf[g_smp_clone_child] + 8,
++               (const unsigned char *)g_smp_buf[g_smp_cur] + 8, used);
++        ch->started = 1;
++        ch->state = X64_SMP_RUNNABLE;
++        (void)par;
++        smp_rq_push(ch, 0);
++        g_smp_clone_child = -1;
++    }
++    g_smp_reason = -1;
++    return 0;
++}
++
++static i64 smp_switch(i64 reason, i64 ret);
++
++#ifdef X64_SMP_PREEMPT
++/* Preemption budget: every syscall that returned still owes the scheduler a
++ * slice check, so a task that only ever makes cheap syscalls (getpid in a loop)
++ * is rotated out after X64_SMP_SLICE_NS instead of running for ever.  This is
++ * the only preemption point the model has: it is bounded by the syscall rate,
++ * and a userspace loop that makes *no* syscall is still never preempted (see
++ * docs/x64lang-smp.md 3 -- closing that needs instrumentation in the lifted
++ * dispatcher, i.e. a lifter change).
++ *
++ * Cost: one comparison against the slice start per syscall, ~1 ns; measured in
++ * tests/smp (t_bench's syscall_per_us line, --preempt build). */
++#ifdef X64_SMP_PREEMPT_STRIDE
++static u32 g_smp_tick_ctr;
++#endif
++
++static void smp_tick(void)
++{
++    SmpTask *t;
++
++    if (!g_smp_switch_ok || g_smp_cur < 0)
++        return;
++#ifdef X64_SMP_PREEMPT_STRIDE
++    /* Reading the clock is a host import call (~0.5 us here), so the slice is
++     * only consulted once every X64_SMP_PREEMPT_STRIDE syscalls: the check then
++     * costs one increment+mask (~2 ns) and the preemption latency is bounded by
++     * the stride, which is nothing against a 10 ms slice. */
++    if ((g_smp_tick_ctr++ & (X64_SMP_PREEMPT_STRIDE - 1u)) != 0)
++        return;
++#endif
++    t = &g_smp_tasks[g_smp_cur];
++    if (t->state != X64_SMP_RUNNING)
++        return;
++    if (g_sig_depth > 0)
++        return; /* inside a handler: the sigframe machinery is mid-flight */
++    if (smp_now() - t->slice_start_ns < X64_SMP_SLICE_NS)
++        return;
++    if (!smp_other_runnable())
++        return;
++    (void)smp_switch(X64_SMP_R_YIELD, 0);
++}
++#endif
++
++/* The one switch primitive.  Two passes through this function are the two
++ * halves of a context switch:
++ *
++ *   unwind pass  (never seen in this source again)  save the register file,
++ *                park the task in its run queue and call the host, which
++ *                starts the asyncify unwind; the whole wasm chain unwinds and
++ *                the host resumes another task.
++ *   rewind pass  asyncify replays this frame, re-calls the host import (which
++ *                stops the rewind) and continues *after* the call site.  The
++ *                code below the call therefore runs only on the rewind pass
++ *                and hands the parked syscall's saved result back to it.
++ *
++ * This is also why the import call is the last statement of the function: the
++ * rewind continuation is whatever follows it. */
++static i64 smp_switch(i64 reason, i64 ret)
++{
++    SmpTask *t;
++
++    smp_probe();
++    if (g_smp_cur < 0)
++        return ret;
++    t = &g_smp_tasks[g_smp_cur];
++    if (!g_smp_replay) {
++        memcpy(&g_smp_regs[g_smp_cur], (const void *)(unsigned long)t->st,
++               sizeof(SmpRegs));
++        t->ret = ret;
++        if (t->state == X64_SMP_RUNNING) {
++            u64 now = smp_now();
++            t->state = X64_SMP_RUNNABLE;
++            /* Inside its slice the task keeps the queue head: a wake-up or a
++             * short yield must not cost a full round trip. */
++            smp_rq_push(t, (now - t->slice_start_ns) < X64_SMP_SLICE_NS);
++        }
++        g_smp_stat_switches++;
++        g_smp_reason = reason;
++        (void)__x64_host_switch(reason);
++        /* an unwinding build returns from this frame right here */
++    }
++    g_smp_replay = 0;
++    return g_smp_tasks[g_smp_cur].ret;
++}
++
++/* Host entry points.  The host loop is:
++ *
++ *   for (;;) {
++ *     const n = exports.x64_sched_pick();          // -1 idle, -2 done
++ *     if (n === -2) break;
++ *     if (n === -1) { sleep(exports.x64_sched_idle_ns()); continue; }
++ *     const buf = exports.x64_sched_prep(n);       // load the register file
++ *     exports.asyncify_start_rewind(buf);
++ *     exports._start();
++ *     exports.asyncify_stop_unwind();              // when it unwound
++ *     exports.x64_sched_post_unwind();
++ *   }
++ */
++/* The spill slot of the task that is switching out, for
++ * asyncify_start_unwind() in the host import. */
++X64_ENTRY_API __attribute__((export_name("x64_switch_buf")))
++i64 x64_switch_buf(void)
++{
++    u32 *h;
++
++    if (g_smp_cur < 0)
++        return 0;
++    /* asyncify's data header: [0] is the spill cursor, [1] the end of the
++     * area.  Every unwind starts a fresh spill, so the cursor goes back to the
++     * first byte after the header (the pass asserts cursor > end). */
++    h = (u32 *)(void *)g_smp_buf[g_smp_cur];
++    h[0] = (u32)(unsigned long)(g_smp_buf[g_smp_cur] + 8u);
++    h[1] = (u32)(unsigned long)(g_smp_buf[g_smp_cur] + X64_SMP_BUF_BYTES);
++    return (i64)(unsigned long)g_smp_buf[g_smp_cur];
++}
++
++X64_ENTRY_API __attribute__((export_name("x64_sched_pick")))
++i64 x64_sched_pick(void)
++{
++    /* Reap: a task that exited has already published its exit status, cleared
++     * its clear-tid word and woken the joiners, so its slot is free the moment
++     * its unwind is over -- which is exactly now, the first scheduler entry
++     * after the switch that killed it.  Without this a program that creates
++     * more than X64_SMP_MAX_TASKS threads over its lifetime would run out of
++     * slots, while Linux recycles the task struct on exit. */
++    {
++        int i;
++        for (i = 0; i < X64_SMP_MAX_TASKS; i++)
++            if (g_smp_tasks[i].state == X64_SMP_ZOMBIE) {
++                memset(&g_smp_tasks[i], 0, sizeof(SmpTask));
++                if (g_smp_cur == i)
++                    g_smp_cur = -1;
++            }
++    }
++    int idx;
++    u64 now;
++    int i;
++
++    smp_probe();
++    if (g_smp_group_exit) {
++        for (i = 0; i < X64_SMP_MAX_TASKS; i++)
++            if (g_smp_tasks[i].state == X64_SMP_RUNNABLE ||
++                g_smp_tasks[i].state == X64_SMP_RUNNING)
++                g_smp_tasks[i].state = X64_SMP_ZOMBIE;
++        g_smp_cur = -1;
++        return -2;
++    }
++    now = smp_now();
++    /* timeout expiry */
++    for (i = 0; i < X64_SMP_MAX_TASKS; i++) {
++        SmpTask *t = &g_smp_tasks[i];
++        if (t->state != X64_SMP_BLOCKED || t->deadline_ns == 0)
++            continue;
++        if (now >= t->deadline_ns) {
++            i64 r = (t->wait_kind == X64_SMP_W_FUTEX) ? X64_ETIMEDOUT : 0;
++            smp_wake(t, r);
++        }
++    }
++    /* fd readiness: a pipe/pty became readable while the task slept */
++    for (i = 0; i < X64_SMP_MAX_TASKS; i++) {
++        SmpTask *t = &g_smp_tasks[i];
++        if (t->state != X64_SMP_BLOCKED || t->wait_kind != X64_SMP_W_FD)
++            continue;
++        if (__x64_host_fd_ready((i64)t->wait_fd, 1) != 0)
++            smp_wake(t, 0);
++    }
++    idx = smp_pick();
++    if (idx >= 0)
++        return (i64)idx;
++    for (i = 0; i < X64_SMP_MAX_TASKS; i++)
++        if (g_smp_tasks[i].state == X64_SMP_RUNNABLE ||
++            g_smp_tasks[i].state == X64_SMP_RUNNING)
++            return (i64)i;
++    /* no runnable task: either every live task is blocked on a timeout (the
++     * host sleeps) or the thread group is gone (the process is done). */
++    for (i = 0; i < X64_SMP_MAX_TASKS; i++)
++        if (g_smp_tasks[i].state != X64_SMP_FREE &&
++            g_smp_tasks[i].state != X64_SMP_ZOMBIE)
++            return -1;
++    g_smp_cur = -1;
++    return -2;
++}
++
++/* Load task `id`'s register file and tell the host which spill slot to rewind.
++ * Returns the buffer address, or 0 for a task that has never been suspended
++ * (which cannot happen in this model: every task is a rewind). */
++X64_ENTRY_API __attribute__((export_name("x64_sched_prep")))
++i64 x64_sched_prep(i64 id)
++{
++    SmpTask *t;
++    u32 *hdr;
++
++    if (id < 0 || id >= X64_SMP_MAX_TASKS)
++        return 0;
++    t = &g_smp_tasks[id];
++    if (t->state != X64_SMP_RUNNABLE)
++        return 0;
++    g_smp_cur = (int)id;
++    t->state = X64_SMP_RUNNING;
++    t->slice_start_ns = smp_now();
++    t->switches++;
++    g_smp_replay = 1;
++    if (t->st != 0)
++        memcpy((void *)(unsigned long)t->st, &g_smp_regs[id], sizeof(SmpRegs));
++    /* CLONE_CHILD_SETTID is the child-context store Linux performs on the
++     * child's first schedule; this model's first schedule is here, immediately
++     * before the first rewind, and the parent has already been told its tid by
++     * CLONE_PARENT_SETTID. */
++    if (t->set_child_tid != 0) {
++        i64 p = (i64)t->set_child_tid;
++        if (x64_out_ok((u64)p, 4))
++            store_u32_le((u8 *)x64_out_ptr(p, 4), (u64)t->tid);
++        t->set_child_tid = 0;
++    }
++    (void)hdr;
++    return (i64)(unsigned long)g_smp_buf[id];
++}
++
++X64_ENTRY_API __attribute__((export_name("x64_sched_idle_ns")))
++i64 x64_sched_idle_ns(void)
++{
++    u64 now = smp_now();
++    u64 best = 0;
++    int i;
++
++    for (i = 0; i < X64_SMP_MAX_TASKS; i++) {
++        SmpTask *t = &g_smp_tasks[i];
++        if (t->state != X64_SMP_BLOCKED || t->deadline_ns == 0)
++            continue;
++        if (t->deadline_ns > now && (best == 0 || t->deadline_ns - now < best))
++            best = t->deadline_ns - now;
++    }
++    if (best == 0 && !smp_other_runnable())
++        return 0; /* nothing to wait for: the process is deadlocked */
++    if (best == 0)
++        return 1000000; /* poll the fd waiters once a millisecond */
++    g_smp_stat_idle_ns += best;
++    return (i64)best;
++}
++
++X64_ENTRY_API __attribute__((export_name("x64_sched_wake_fd")))
++i64 x64_sched_wake_fd(i64 fd)
++{
++    int i;
++    int n = 0;
++
++    for (i = 0; i < X64_SMP_MAX_TASKS; i++) {
++        SmpTask *t = &g_smp_tasks[i];
++        if (t->state == X64_SMP_BLOCKED && t->wait_kind == X64_SMP_W_FD &&
++            t->wait_fd == (u32)fd) {
++            smp_wake(t, 0);
++            n++;
++        }
++    }
++    return n;
++}
++
++X64_ENTRY_API __attribute__((export_name("x64_sched_exit_code")))
++i64 x64_sched_exit_code(void)
++{
++    return (i64)g_smp_exit_code;
++}
++
++X64_ENTRY_API __attribute__((export_name("x64_sched_stat")))
++i64 x64_sched_stat(i64 which)
++{
++    switch (which) {
++    case 0: return (i64)g_smp_stat_switches;
++    case 1: return (i64)g_smp_stat_creates;
++    case 2: return (i64)g_smp_stat_wakes;
++    case 3: return (i64)g_smp_stat_idle_ns;
++    case 4: return (i64)g_smp_ncpu;
++    case 5: return (i64)(g_smp_cur < 0 ? -1 : g_smp_tasks[g_smp_cur].tid);
++    default: return 0;
++    }
++}
++
++/* ---- task bookkeeping -------------------------------------------------- */
++
++static void smp_enter(void *st)
++{
++    smp_probe();
++    if (g_smp_cur >= 0)
++        return;
++    memset(&g_smp_tasks[0], 0, sizeof(SmpTask));
++    g_smp_tasks[0].state = X64_SMP_RUNNING;
++    g_smp_tasks[0].tid = g_smp_next_tid;
++    g_smp_tasks[0].tgid = g_smp_next_tid;
++    g_smp_tasks[0].vcpu = 0;
++    g_smp_tasks[0].st = (u64)(unsigned long)st;
++    g_smp_tasks[0].slice_start_ns = smp_now();
++    g_smp_tasks[0].created_ns = g_smp_tasks[0].slice_start_ns;
++    g_smp_tasks[0].started = 1;
++    g_smp_tgid = g_smp_tasks[0].tid;
++    g_smp_next_tid++;
++    g_smp_cur = 0;
++}
++
++static SmpTask *smp_self(void)
++{
++    if (g_smp_cur < 0)
++        return 0;
++    return &g_smp_tasks[g_smp_cur];
++}
++
++static int smp_by_tid(u32 tid)
++{
++    int i;
++
++    for (i = 0; i < X64_SMP_MAX_TASKS; i++) {
++        if (g_smp_tasks[i].state != X64_SMP_FREE &&
++            g_smp_tasks[i].state != X64_SMP_ZOMBIE &&
++            g_smp_tasks[i].tid == tid)
++            return i;
++    }
++    return -1;
++}
++
++/* Close the task's clear-tid futex: Linux clears the word and wakes one
++ * waiter (pthread_join's futex), and that wake is what makes join return. */
++static i64 smp_futex(u64 uaddr, i64 op, u32 val, u64 timeout, u64 uaddr2,
++                     u64 val3);
++
++static void smp_clear_tid(SmpTask *t)
++{
++    u64 addr = t->clear_tid;
++
++    if (addr == 0)
++        return;
++    t->clear_tid = 0;
++    if (!x64_out_ok(addr, 4))
++        return;
++    store_u32_le((unsigned char *)x64_out_ptr((i64)addr, 4), 0);
++    /* the futex word is 0 now; wake one joiner (pthread_join waits here) */
++    (void)smp_futex(addr, X64_FUTEX_WAKE, 1, 0, 0, X64_FUTEX_BITSET_MATCH_ANY);
++}
++
++static void smp_kill_task(SmpTask *t)
++{
++    smp_clear_tid(t);
++    t->state = X64_SMP_ZOMBIE;
++}
++
++/* Exit(2) from one task: only this task ends.  exit_group(2): the whole
++ * thread group becomes a zombie and the host stops at the next pick. */
++static i64 smp_exit(i64 code, int group)
++{
++    SmpTask *t = smp_self();
++    int i;
++
++    code &= 0xff;
++    if (t == 0) {
++        /* no task table (a build or host without the scheduler): keep the
++         * ordinary process exit */
++        diag_exit((int)code);
++        __builtin_trap();
++    }
++    t->exit_code = (u32)code;
++    t->state = X64_SMP_ZOMBIE;
++    g_smp_exit_code = (u32)code;
++    smp_kill_task(t);
++    if (group) {
++        g_smp_group_exit = 1;
++        for (i = 0; i < X64_SMP_MAX_TASKS; i++) {
++            SmpTask *o = &g_smp_tasks[i];
++            if (o == t || o->state == X64_SMP_FREE)
++                continue;
++            smp_kill_task(o);
++            o->state = X64_SMP_ZOMBIE;
++        }
++    }
++    (void)smp_switch(X64_SMP_R_EXIT, 0);
++    __builtin_trap();
++    return 0;
++}
++
++/* ---- clone ------------------------------------------------------------ */
++
++
++static int smp_alloc(void)
++{
++    int i;
++
++    for (i = 0; i < X64_SMP_MAX_TASKS; i++)
++        if (g_smp_tasks[i].state == X64_SMP_FREE)
++            return i;
++    return -1;
++}
++
++/* clone(2)/clone3(2) with CLONE_VM.  The child task's register file is the
++ * caller's interrupted context with the documented deltas: %rsp is the child
++ * stack, %rax reads 0 when the syscall returns, and %fs is the TLS argument.
++ * The chain itself comes from the spill image copied by
++ * x64_sched_post_unwind(), which is why this function only has to record the
++ * request and switch out. */
++static i64 smp_clone(u64 flags, u64 child_stack, u64 ptid, u64 ctid, u64 tls)
++{
++    SmpTask *par = smp_self();
++    SmpTask *ch;
++    int slot;
++    u32 tid;
++
++    if (par == 0 || !smp_threads_ok())
++        return X64_ENOSYS;
++    /* Linux insists on the trio; anything else here would be a fake thread. */
++    if ((flags & (X64_CLONE_VM | X64_CLONE_THREAD | X64_CLONE_SIGHAND)) !=
++        (X64_CLONE_VM | X64_CLONE_THREAD | X64_CLONE_SIGHAND))
++        return X64_EINVAL;
++    if (child_stack == 0)
++        return X64_EINVAL;
++    slot = smp_alloc();
++    if (slot < 0)
++        return X64_EAGAIN;
++    tid = g_smp_next_tid++;
++    ch = &g_smp_tasks[slot];
++    memset(ch, 0, sizeof(*ch));
++    ch->tid = tid;
++    ch->tgid = g_smp_tgid;
++    ch->state = X64_SMP_BLOCKED; /* materialised by post_unwind */
++    ch->vcpu = (u32)((g_smp_stat_creates + 1) % (u64)g_smp_ncpu);
++    ch->st = par->st;
++    ch->sig_blocked = par->sig_blocked;
++    ch->robust_head = par->robust_head;
++    ch->affinity = par->affinity;
++    ch->created_ns = smp_now();
++    ch->started = 0;
++    if (flags & X64_CLONE_CHILD_CLEARTID)
++        ch->clear_tid = (u32)ctid;
++    if (flags & X64_CLONE_CHILD_SETTID) {
++        /* Linux stores the child tid in the shared address space before either
++         * side returns from clone(2); doing it here is what lets a joiner that
++         * reads the word first still see a live thread. */
++        ch->set_child_tid = 0;
++        if (ctid != 0) {
++            if (!x64_out_ok(ctid, 4))
++                return X64_EFAULT;
++            store_u32_le((u8 *)x64_out_ptr((i64)ctid, 4), (u64)tid);
++        }
++    }
++    if (flags & X64_CLONE_PARENT_SETTID) {
++        if (ptid != 0) {
++            if (!x64_out_ok(ptid, 4))
++                return X64_EFAULT;
++            store_u32_le((unsigned char *)x64_out_ptr((i64)ptid, 4), (u64)tid);
++        }
++    }
++    memcpy(&g_smp_regs[slot], (const void *)(unsigned long)par->st,
++           sizeof(SmpRegs));
++    g_smp_regs[slot].gpr[SMP_RSP] = child_stack;
++    g_smp_regs[slot].gpr[0] = 0; /* rax: overwritten by the syscall return */
++    if (flags & X64_CLONE_SETTLS)
++        g_smp_regs[slot].fs_base = tls;
++    ch->ret = 0; /* the child sees 0 from clone */
++    g_smp_clone_child = slot;
++    g_smp_stat_creates++;
++    return smp_switch(X64_SMP_R_CLONE, (i64)tid);
++}
++
++/* ---- futex ------------------------------------------------------------ */
++
++static int smp_futex_word(u64 uaddr, u32 *out)
++{
++    const unsigned char *p;
++
++    if (uaddr == 0)
++        return X64_EFAULT;
++#ifdef X64_SOFT_MMU
++    if (!x64_mmu_probe_range(uaddr, 4, 0))
++        return X64_EFAULT;
++    p = (const unsigned char *)x64_mmu_read(uaddr, 4);
++#else
++    if (!x64_probe((i64)uaddr, 4))
++        return X64_EFAULT;
++    p = (const unsigned char *)x64_addr((i64)uaddr, 4);
++#endif
++    *out = (u32)load_u32_le(p);
++    return 0;
++}
++
++static u64 smp_timespec_ns(u64 addr)
++{
++    const unsigned char *p;
++
++    if (addr == 0)
++        return 0;
++#ifdef X64_SOFT_MMU
++    if (!x64_mmu_probe_range(addr, 16, 0))
++        return 0;
++    p = (const unsigned char *)x64_mmu_read(addr, 16);
++#else
++    if (!x64_probe((i64)addr, 16))
++        return 0;
++    p = (const unsigned char *)x64_addr((i64)addr, 16);
++#endif
++    return load_u64_le(p) * 1000000000ULL + load_u64_le(p + 8);
++}
++
++static i64 smp_futex(u64 uaddr, i64 op, u32 val, u64 timeout, u64 uaddr2,
++                     u64 val3)
++{
++    SmpTask *t = smp_self();
++    int cmd = (int)(op & 0x7f);
++    int clock_rt = (int)(op & X64_FUTEX_CLOCK_REALTIME) != 0;
++    u32 word;
++    int rc;
++
++    if (t == 0)
++        return X64_ENOSYS;
++    if (cmd == X64_FUTEX_WAIT || cmd == X64_FUTEX_WAIT_BITSET) {
++        u64 bits = X64_FUTEX_BITSET_MATCH_ANY;
++        u64 deadline = 0;
++
++        rc = smp_futex_word(uaddr, &word);
++        if (rc != 0)
++            return rc;
++        if (word != val)
++            return X64_EAGAIN;
++        if (cmd == X64_FUTEX_WAIT_BITSET) {
++            bits = val3;
++            if (bits == 0)
++                return X64_EINVAL;
++        }
++        if (timeout != 0) {
++            u64 ns = smp_timespec_ns(timeout);
++            if (ns == 0 && timeout != 0) {
++                /* an all-zero timespec is a valid absolute epoch deadline */
++            }
++            if (clock_rt || cmd == X64_FUTEX_WAIT_BITSET) {
++                u64 now = smp_now();
++                u64 abs_ns = ns;
++                deadline = (abs_ns > now) ? abs_ns : now;
++            } else {
++                deadline = smp_now() + ns;
++            }
++        }
++        if ((t->sig_pending & ~t->sig_blocked) != 0)
++            return X64_EINTR;
++        t->state = X64_SMP_BLOCKED;
++        t->wait_kind = X64_SMP_W_FUTEX;
++        t->wait_addr = uaddr;
++        t->wait_bits = bits;
++        t->deadline_ns = deadline;
++        return smp_switch(X64_SMP_R_BLOCK, 0);
++    }
++    if (cmd == X64_FUTEX_WAKE || cmd == X64_FUTEX_WAKE_BITSET) {
++        u64 bits = (cmd == X64_FUTEX_WAKE_BITSET) ? val3 : X64_FUTEX_BITSET_MATCH_ANY;
++        i64 n = 0;
++        int i;
++
++        if (cmd == X64_FUTEX_WAKE_BITSET && bits == 0)
++            return X64_EINVAL;
++        for (i = 0; i < X64_SMP_MAX_TASKS && n < (i64)val; i++) {
++            SmpTask *o = &g_smp_tasks[i];
++            if (o->state != X64_SMP_BLOCKED || o->wait_kind != X64_SMP_W_FUTEX)
++                continue;
++            if (o->wait_addr != uaddr)
++                continue;
++            if ((o->wait_bits & bits) == 0)
++                continue;
++            smp_wake(o, 0);
++            n++;
++        }
++        return n;
++    }
++    if (cmd == X64_FUTEX_REQUEUE || cmd == X64_FUTEX_CMP_REQUEUE) {
++        i64 wake_n = (i64)val;
++        i64 requeue_n;
++        i64 done = 0;
++        int i;
++
++        if (cmd == X64_FUTEX_CMP_REQUEUE) {
++            rc = smp_futex_word(uaddr, &word);
++            if (rc != 0)
++                return rc;
++            if (word != val)
++                return X64_EAGAIN;
++            wake_n = (i64)(u32)(unsigned long)timeout;
++            requeue_n = (i64)val3;
++        } else {
++            requeue_n = (i64)(u32)(unsigned long)timeout;
++        }
++        if (wake_n < 0)
++            wake_n = 0;
++        if (requeue_n < 0)
++            requeue_n = 0;
++        for (i = 0; i < X64_SMP_MAX_TASKS && done < wake_n; i++) {
++            SmpTask *o = &g_smp_tasks[i];
++            if (o->state == X64_SMP_BLOCKED && o->wait_kind == X64_SMP_W_FUTEX &&
++                o->wait_addr == uaddr) {
++                smp_wake(o, 0);
++                done++;
++            }
++        }
++        for (i = 0; i < X64_SMP_MAX_TASKS && done < wake_n + requeue_n; i++) {
++            SmpTask *o = &g_smp_tasks[i];
++            if (o->state == X64_SMP_BLOCKED && o->wait_kind == X64_SMP_W_FUTEX &&
++                o->wait_addr == uaddr) {
++                o->wait_addr = uaddr2;
++                done++;
++            }
++        }
++        return done;
++    }
++    if ((op & 0x7f) == 2 /* FUTEX_FD */)
++        return X64_EINVAL;
++    return X64_ENOSYS;
++}
++
++/* ---- blocking helpers used by the regular syscalls --------------------- */
++
++static i64 smp_wait_fd(i64 fd)
++{
++    SmpTask *t = smp_self();
++
++    if (t == 0)
++        return 0;
++    t->state = X64_SMP_BLOCKED;
++    t->wait_kind = X64_SMP_W_FD;
++    t->wait_fd = (u32)fd;
++    t->deadline_ns = 0;
++    return smp_switch(X64_SMP_R_BLOCK, 0);
++}
++
++static i64 smp_sleep(u64 deadline)
++{
++    SmpTask *t = smp_self();
++
++    if (t == 0)
++        return 0;
++    t->state = X64_SMP_BLOCKED;
++    t->wait_kind = X64_SMP_W_SLEEP;
++    t->deadline_ns = deadline;
++    return smp_switch(X64_SMP_R_BLOCK, 0);
++}
++
++static i64 smp_yield(void)
++{
++    SmpTask *t = smp_self();
++
++    if (t == 0)
++        return 0;
++    if (!smp_other_runnable()) {
++        t->slice_start_ns = smp_now();
++        return 0;
++    }
++    return smp_switch(X64_SMP_R_YIELD, 0);
++}
++
++/* ---- per-task signal view --------------------------------------------- */
++
++/* The task's blocked mask is authoritative for delivery; the kernel keeps the
++ * dispositions.  rt_sigprocmask is still forwarded so a single-threaded guest
++ * behaves exactly as before, but the runtime's copy is what the delivery point
++ * consults. */
++static u64 smp_sig_blocked(void)
++{
++    SmpTask *t = smp_self();
++    return t != 0 ? t->sig_blocked : 0;
++}
++
++static u64 smp_sig_pending(void)
++{
++    SmpTask *t = smp_self();
++    u64 host;
++
++    if (t == 0)
++        return 0;
++    host = (u64)__x64_host_signal_pending();
++    return (t->sig_pending | host) & ~t->sig_blocked;
++}
++
++static i64 smp_sig_take(void)
++{
++    SmpTask *t = smp_self();
++    u64 m, host;
++    i64 sig;
++
++    if (t == 0)
++        return __x64_host_signal_take();
++    m = t->sig_pending & ~t->sig_blocked;
++    if (m != 0) {
++        sig = 1;
++        while (sig < 64 && (m & (1ULL << ((u64)sig - 1))) == 0)
++            sig++;
++        t->sig_pending &= ~(1ULL << ((u64)sig - 1));
++        return sig;
++    }
++    host = (u64)__x64_host_signal_pending();
++    if ((host & ~t->sig_blocked) == 0)
++        return 0;
++    return __x64_host_signal_take();
++}
++
++static void smp_sig_set_blocked(u64 mask)
++{
++    SmpTask *t = smp_self();
++    if (t != 0)
++        t->sig_blocked = mask;
++}
++
++/* Pick a task that can take a process-directed signal, for kill(2) semantics:
++ * Linux delivers to any thread that does not block it. */
++static int smp_sig_target(u32 tid)
++{
++    int i;
++
++    if (tid != 0)
++        return smp_by_tid(tid);
++    for (i = 0; i < X64_SMP_MAX_TASKS; i++) {
++        SmpTask *t = &g_smp_tasks[i];
++        if (t->state == X64_SMP_FREE || t->state == X64_SMP_ZOMBIE)
++            continue;
++        if (smp_self() == t)
++            continue;
++        return i;
++    }
++    return g_smp_cur;
++}
++
++/* tkill(2)/tgkill(2) on a thread of this group: record it on the target task,
++ * and wake it if it is blocked in an interruptible syscall. */
++static i64 smp_tkill(i64 tgid, i64 tid, i64 sig)
++{
++    int idx;
++    SmpTask *t;
++
++    if (sig < 0 || sig > 64)
++        return X64_EINVAL;
++    idx = smp_sig_target((u32)tid);
++    if (idx < 0)
++        return X64_ESRCH;
++    t = &g_smp_tasks[idx];
++    if (tgid != 0 && (u32)tgid != t->tgid)
++        return X64_ESRCH;
++    if (sig == 0)
++        return 0;
++    t->sig_pending |= 1ULL << ((u64)sig - 1);
++    if (t->state == X64_SMP_BLOCKED)
++        smp_wake(t, X64_EINTR);
++    return 0;
++}
++
++
++/* ---- ids, affinity, robust list ---------------------------------------- */
++
++static u32 smp_self_tid(void)
++{
++    SmpTask *t = smp_self();
++    return t != 0 ? t->tid : 0;
++}
++
++static i64 smp_now_ns(void)
++{
++    return (i64)smp_now();
++}
++
++static int smp_thread_count(void)
++{
++    int i, n = 0;
++
++    for (i = 0; i < X64_SMP_MAX_TASKS; i++)
++        if (g_smp_tasks[i].state != X64_SMP_FREE &&
++            g_smp_tasks[i].state != X64_SMP_ZOMBIE)
++            n++;
++    return n;
++}
++
++static int smp_thread_exists(u32 tid)
++{
++    return smp_by_tid(tid) >= 0;
++}
++
++/* sched_getaffinity(2): musl's sysconf(_SC_NPROCESSORS_ONLN) and `nproc` count
++ * exactly these bits, so this is where N emulated vCPUs becomes visible. */
++static u64 smp_online_mask(void)
++{
++    return (g_smp_ncpu >= 64) ? ~0ULL : ((1ULL << (u64)g_smp_ncpu) - 1ULL);
++}
++
++static i64 smp_get_affinity(i64 pid, i64 len, i64 mask)
++{
++    u8 *p;
++    i64 i;
++    u64 aff;
++    SmpTask *t;
++
++    if (len < 8)
++        return X64_EINVAL;
++    if (mask == 0)
++        return X64_EFAULT;
++    if (!x64_out_ok((u64)mask, (u64)len))
++        return X64_EFAULT;
++    t = (pid == 0) ? smp_self() : ((smp_by_tid((u32)pid) >= 0)
++                                       ? &g_smp_tasks[smp_by_tid((u32)pid)]
++                                       : 0);
++    if (t == 0)
++        return X64_ESRCH;
++    aff = t->affinity != 0 ? t->affinity : smp_online_mask();
++    p = (u8 *)x64_out_ptr(mask, len);
++    for (i = 0; i < len; i++)
++        p[i] = (i < 8) ? (u8)(aff >> (8u * (u64)i)) : 0u; /* N <= 8 vCPUs */
++    return 0;
++}
++
++static i64 smp_set_affinity(i64 pid, i64 len, i64 mask)
++{
++    const u8 *p;
++    i64 byte, bit, cpu = -1;
++    SmpTask *t;
++
++    if (len < 8)
++        return X64_EINVAL;
++    if (mask == 0)
++        return X64_EFAULT;
++    if (pid != 0) {
++        int idx = smp_by_tid((u32)pid);
++        if (idx < 0)
++            return X64_ESRCH;
++        t = &g_smp_tasks[idx];
++    } else {
++        t = smp_self();
++    }
++    if (t == 0)
++        return X64_ESRCH;
++    if (!x64_out_ok((u64)mask, (u64)len))
++        return X64_EFAULT;
++    p = (const u8 *)x64_addr(mask, len);
++    for (byte = 0; byte < len && cpu < 0; byte++) {
++        for (bit = 0; bit < 8; bit++) {
++            if ((p[byte] & (1u << bit)) != 0) {
++                cpu = byte * 8 + bit;
++                break;
++            }
++        }
++    }
++    if (cpu < 0 || cpu >= g_smp_ncpu)
++        return X64_EINVAL;
++    /* The mask is what the guest asked for, clamped to the online set; the
++     * task runs on the lowest vCPU it allows (the model keeps one vCPU per
++     * task, so an affinity *set* is a placement, exactly as sched_setaffinity
++     * defines for a single-threaded task on a real kernel). */
++    {
++        u64 aff = 0;
++        for (byte = 0; byte < len && byte < 8; byte++)
++            aff |= (u64)p[byte] << (8u * (u64)byte);
++        t->affinity = aff & smp_online_mask();
++        if (t->affinity == 0)
++            return X64_EINVAL;
++        for (cpu = 0; cpu < g_smp_ncpu; cpu++)
++            if ((t->affinity & (1ULL << (u64)cpu)) != 0)
++                break;
++        t->vcpu = (u32)cpu;
++    }
++    return 0;
++}
++
++static i64 smp_getcpu(i64 cpu_ptr, i64 node_ptr)
++{
++    SmpTask *t = smp_self();
++
++    if (cpu_ptr != 0) {
++        if (!x64_out_ok((u64)cpu_ptr, 4))
++            return X64_EFAULT;
++        store_u32_le((u8 *)x64_out_ptr(cpu_ptr, 4), t != 0 ? t->vcpu : 0);
++    }
++    if (node_ptr != 0) {
++        if (!x64_out_ok((u64)node_ptr, 4))
++            return X64_EFAULT;
++        store_u32_le((u8 *)x64_out_ptr(node_ptr, 4), 0);
++    }
++    return 0;
++}
++
++/* set_tid_address(218): the clear-tid word this task writes on exit. */
++static i64 smp_set_tid_address(i64 ptr)
++{
++    SmpTask *t = smp_self();
++
++    if (t == 0)
++        return X64_ENOSYS;
++    if (ptr != 0 && !x64_out_ok((u64)ptr, 4))
++        return X64_EFAULT;
++    t->clear_tid = (u32)ptr;
++    return (i64)t->tid;
++}
++
++/* set_robust_list(273)/get_robust_list(274): the head pointer is recorded and
++ * served honestly.  The list is NOT walked when a thread dies, which is what
++ * pthread robust mutexes need (a dying owner marks EOWNERDEAD for the next
++ * locker); see docs/x64lang-smp.md 6 for what that costs. */
++static i64 smp_set_robust_list(i64 head, i64 len)
++{
++    SmpTask *t = smp_self();
++
++    if (t == 0)
++        return X64_ENOSYS;
++    if (len != 24)
++        return X64_EINVAL;
++    t->robust_head = (u64)head;
++    return 0;
++}
++
++static i64 smp_get_robust_list(i64 pid, i64 head_ptr, i64 len_ptr)
++{
++    int idx;
++    SmpTask *t;
++
++    if (pid == 0) {
++        t = smp_self();
++    } else {
++        idx = smp_by_tid((u32)pid);
++        if (idx < 0)
++            return X64_ESRCH;
++        t = &g_smp_tasks[idx];
++    }
++    if (t == 0)
++        return X64_ESRCH;
++    if (head_ptr == 0 || len_ptr == 0)
++        return X64_EFAULT;
++    if (!x64_out_ok((u64)head_ptr, 8) || !x64_out_ok((u64)len_ptr, 8))
++        return X64_EFAULT;
++    store_u64_le((u8 *)x64_out_ptr(head_ptr, 8), t->robust_head);
++    store_u64_le((u8 *)x64_out_ptr(len_ptr, 8), 24);
++    return 0;
++}
++
++#endif /* X64_SMP_BUILD */
++
+ /* The syscall table. __x64_syscall() below is the guest-visible entry: it adds
+  * the signal delivery point around this dispatch. */
+ static i64 x64_syscall_dispatch(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4,
+@@ -5477,6 +6893,27 @@
+         return __x64_linux_syscall(X64_NR_PIPE2,
+                                    linux_offset(x64_out_ptr(a1, 8)), a2,
+                                    0, 0, 0, 0);
++#ifdef X64_SMP_BUILD
++    /* M1: the thread/futex/scheduler numbers.  Everything here is answered by
++     * the task layer; only the process-directed signal dispositions and the
++     * fd table stay with the host kernel. */
++    case X64_NR_FUTEX:
++        return smp_futex((u64)a1, a2, (u32)a3, (u64)a4, (u64)a5, (u64)a6);
++    case X64_NR_SCHED_YIELD:
++        return smp_yield();
++    case X64_NR_SET_TID_ADDRESS:
++        return smp_set_tid_address(a1);
++    case X64_NR_SET_ROBUST_LIST:
++        return smp_set_robust_list(a1, a2);
++    case X64_NR_GET_ROBUST_LIST:
++        return smp_get_robust_list(a1, a2, a3);
++    case X64_NR_SCHED_GETAFFINITY:
++        return smp_get_affinity(a1, a2, a3);
++    case X64_NR_SCHED_SETAFFINITY:
++        return smp_set_affinity(a1, a2, a3);
++    case X64_NR_GETCPU:
++        return smp_getcpu(a1, a2);
++#endif
+     case X64_NR_NANOSLEEP:
+         return sys_nanosleep(a1, a2);
+     case X64_NR_FCNTL:
+@@ -5486,7 +6923,11 @@
+     case X64_NR_GETTIMEOFDAY:
+         return sys_gettimeofday(a1, a2);
+     case X64_NR_GETTID:
++#ifdef X64_SMP_BUILD
++        return (i64)smp_self_tid();
++#else
+         return __x64_linux_syscall(X64_NR_GETTID, 0, 0, 0, 0, 0, 0);
++#endif
+     case X64_NR_OPENAT:
+         return sys_openat(a1, a2, a3, a4);
+     case X64_NR_READLINKAT:
+@@ -5522,6 +6963,12 @@
+     case X64_NR_EXIT_GROUP:
+         /* POSIX keeps the low 8 bits of the status; do it here so every host
+          * (and the native reference) observes the same value. */
++#ifdef X64_SMP_BUILD
++        /* exit(2) ends this task only; exit_group(2) ends the thread group.
++         * Both abandon the wasm chain through the scheduler, so nothing after
++         * this point runs. */
++        return smp_exit(a1, nr == X64_NR_EXIT_GROUP);
++#endif
+ #ifdef X64_LINUX_ABI
+         /* The guest's own number (60 or 231) crosses the one import, and the
+          * host unwinds by throwing: a returning bridge means the sentinel was
+@@ -5548,8 +6995,21 @@
+ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4,
+                                 i64 a5, i64 a6)
+ {
++#ifdef X64_SMP_BUILD
++    /* The first syscall names the %x64.state of the boot task; the scheduler
++     * later swaps each task's register file into it. */
++    smp_enter(st);
++#endif
+ #ifdef X64_SIG_ENGINE
+-    return x64_sigcall(st, nr, a1, a2, a3, a4, a5, a6);
++    {
++        i64 r = x64_sigcall(st, nr, a1, a2, a3, a4, a5, a6);
++#ifdef X64_SMP_PREEMPT
++        /* The rewind pass of a switch taken here resumes below and keeps `r`
++         * from the spill, so the syscall result survives. */
++        smp_tick();
++#endif
++        return r;
++    }
+ #else
+     return x64_syscall_dispatch(st, nr, a1, a2, a3, a4, a5, a6);
+ #endif

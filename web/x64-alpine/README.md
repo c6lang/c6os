@@ -20,12 +20,13 @@ Pages root page and is served under the repository project prefix:
     web/net-bridge.mjs                  SAB RPC bridge to the nested network Worker
     web/net-worker.bundle.js            generated WebSocket relay + DoH Worker
     web/tty-layout.mjs                  SAB layout shared by page and Worker
+    web/supervisor.js                   liveness watchdog Worker (own thread; owns the guest Worker handle)
     web/vendor/xterm/                   vendored xterm.js 5.x (MIT)
-    build/busybox-sh-uya.wasm           x64lang Alpine BusyBox, 47 applets, soft MMU (11,058,873 B, signal-engine runtime)
-    build/uya-agent-tui.wasm.gz         gzip-only uya-agent TUI, soft MMU (11,267,624 B)
-    image/manifest.json                 c6os-x64-alpine-image/1 manifest
-    image/image.bin                     Alpine minirootfs image blob (8.3 MB)
-    c6os/build/wasm-load/c6os.wasm      canonical c6os kernel (515,479 B)
+    build/busybox-sh-uya.wasm           x64lang Alpine BusyBox guest, 48 applets, soft MMU (pinned in docs/PROVENANCE.md)
+    build/uya-agent-tui.wasm.gz         gzip-only uya-agent TUI, soft MMU (pinned in docs/PROVENANCE.md)
+    image/manifest.json                 c6os-x64-alpine-image/1 manifest (520 entries)
+    image/image.bin                     Alpine minirootfs image blob (pinned in docs/PROVENANCE.md)
+    c6os/build/wasm-load/c6os.wasm      shipped c6os wasm kernel (pinned in docs/PROVENANCE.md)
 
 The shell path is the **X4d real process model**: ash uses real
 `clone`/`fork`/`vfork`, `execve` and `wait4`; every guest process has its own
@@ -49,8 +50,8 @@ GitHub Pages cannot send `content-encoding`, so the page never relies on
 server-side gzip: the Worker fetches `build/uya-agent-tui.wasm.gz` as an
 ordinary `application/gzip` file and inflates it with the platform
 `DecompressionStream('gzip')`.  The agent is **gzip-only**: the expanded module
-is 115,719,512 B, which exceeds GitHub's 100 MiB per-file limit, so the raw
-`.wasm` is not committed or served.  There is no raw fallback for the agent: a
+is 172,940,902 B (pinned in `docs/PROVENANCE.md`), which exceeds GitHub's
+100 MiB per-file limit, so the raw `.wasm` is not committed or served.  There is no raw fallback for the agent: a
 failed fetch or inflate is reported explicitly (the shell and the BusyBox guest
 remain ordinary uncompressed files).  The same helper is used by the Node smoke
 worker, so the page and Worker work on a plain static host.
@@ -116,14 +117,15 @@ run with window range checks only.  It is not enabled by default because the
 alternate `/full/` wasm32 route is a different guest and does not use x64lang's
 MMU.
 
-The shipped artifacts were built from an x64lang tree with three guest-side
-fixes that are required for the tools to work: the PANDN operand order
-(`~dst & src`), the x64 runtime unknown-ioctl argument / `ppoll` / `mkdir` /
-`utimensat` forwarding, and the soft-MMU stack window mapping
-`STACK_SIZE + LF_STACK_PAD` (the 4 KiB pad).  The current sizes are 10.6 MB for
-the shell and 11.3 MB gzip for the agent (the expanded agent is 115.7 MB and is
-not shipped raw); the agent is loaded only when the shell's `uya-agent` builtin
-runs.
+The shipped artifacts are build products of a pinned x64lang snapshot, not of
+the current x64lang tree: the snapshot's `wasm/x64_runtime.c` and
+`wasm/x64_mmu.c`, the patch series that applies on top and the exact build
+command are recorded in `docs/PROVENANCE.md`, together with the input hashes
+(IR, runtime, patches).  The current upstream x64lang tree has no
+`wasm/x64_mmu.c` and zero `X64_SOFT_MMU` references, so it cannot rebuild this
+guest.  The guest carries the signal engine, the X4d process model, the
+sendmsg/recvmsg DNS path and the PANDN / unknown-ioctl / stack-pad fixes; the
+agent is loaded only when the shell's `uya-agent` builtin runs.
 
 ## Host debug logging
 
@@ -176,7 +178,7 @@ node tools/wasm-browser/build-x64-alpine.mjs
 # Node smoke: real ash -> echo hi/ls / -> uya-agent TUI -> Ctrl-C -> shell.
 node web/x64-alpine/tests/smoke-shell-agent-node.mjs
 
-# Node check: the shipped guest is the full 47-applet BusyBox; --list contains
+# Node check: the shipped guest is the full 48-applet BusyBox; --list contains
 # ps/top/wget/ifconfig/ping.
 node web/x64-alpine/tests/check-full-applets-node.mjs
 
@@ -190,7 +192,7 @@ node web/x64-alpine/tests/check-mmu-capability-node.mjs
 
 # Headless Chromium against http://127.0.0.1:<port>/c6os/ (GitHub Pages
 # semantics: no COOP/COEP headers; isolation comes from coi-serviceworker).
-# The 98 MB agent module makes the first TUI start slower; allow 300 s.
+# The 172.9 MB inflated agent module makes the first TUI start slower; allow 300 s.
 node web/x64-alpine/tests/check-shell-agent.mjs
 
 # Headless Chromium for the alternate 48-applet wasm32 page at /c6os/full/:
@@ -200,18 +202,49 @@ node web/x64-alpine/tests/check-full-page.mjs
 
 ## Provenance
 
-The prebuilt binaries are copied byte-for-byte from the full-applet build; the
-build script prints their sha256.  They are build products, not regenerated by this
-page or by CI.  The agent module ships gzip-only (its expanded form is
-115,719,512 B, sha256
-`6bae96fadacfe6066fcb15e5a4cf6e05a10e2b30f65fc0bef997a742522d88ab`, above the
-GitHub 100 MiB per-file limit); the `.gz` is what the Worker fetches and inflates:
+`docs/PROVENANCE.md` is the single machine-readable record of every shipped
+artifact: bytes, sha256, the source tree and toolchain that produced it, the
+exact build command and the input hashes.  The table and the applet manifest
+below are **generated from that record** and validated by
+`make check-wasm-provenance`, which recomputes every digest from the files on
+disk (it also inflates the agent `.gz` and boots the guest to run its
+`busybox --list`).  Do not edit them by hand: rebuild the artifact, then run
+`make check-wasm-provenance-update`, which re-pins the record and regenerates
+this section.
 
-    busybox-sh-uya.wasm     d30b3f46d5b1ee8be7e492eab6721298ee515b6a0fb4f7ed2ba89cf627c8fe08
-    uya-agent-tui.wasm.gz   1f63000199096873dfea1bf0211a69b24b009b169f10df3824d121391c783f43
-    c6os.wasm               77d27fc9e785737d5ae1ba9c099ee8adfdc9a4884451424cda50407f1d23cc93
-    manifest.json           c7722ca87b34680aaff29fb7db26a4e6e30d3289b445f5f1ef605e26eb46f62e
-    image.bin               64327505bcfc30c828e68a3f1015f269ff50645747dd6803887eb0fcd521e7b1
+The prebuilt binaries are build products committed next to the page, not
+regenerated by this page or by CI.  The guest was lifted from x86_64 BusyBox
+1.38.0 with x64lang's soft-MMU runtime from a content-pinned snapshot (not the
+current upstream x64lang tree — see `docs/PROVENANCE.md`), and the agent TUI
+module ships gzip-only because its expanded 172,940,902 B form is above
+GitHub's 100 MiB per-file limit: the Worker fetches the `.gz` and inflates it
+with `DecompressionStream`.
+
+<!-- provenance:table:begin -->
+| artifact | bytes | sha256 |
+| --- | ---: | --- |
+| `web/x64-alpine/build/busybox-sh-uya.wasm` | 11,346,722 | `a71cb6bd958f0964e3c14b804b40b99d6a22aef3d09fc731335e8443edad5a73` |
+| `web/x64-alpine/build/uya-agent-tui.wasm.gz` | 15,769,072 | `413d1823fc3de6738f7a95992808e0e5c6a8fdb826c8765a4438997125e38762` |
+| `build/uya-agent-tui.wasm` (inflated from the shipped `.gz`; not committed) | 172,940,902 | `5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067` |
+| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 540,161 | `f89e9a747562b760b20c3a49989e3d35bd48c3e23a094be2e40c6bc5ff14f998` |
+| `web/x64-alpine/image/manifest.json` | 71,879 | `c7722ca87b34680aaff29fb7db26a4e6e30d3289b445f5f1ef605e26eb46f62e` |
+| `web/x64-alpine/image/image.bin` | 8,297,278 | `64327505bcfc30c828e68a3f1015f269ff50645747dd6803887eb0fcd521e7b1` |
+<!-- provenance:table:end -->
+
+<!-- provenance:applets:begin -->
+Shipped guest `busybox --list` — 48 applets, checked by booting the emitted artifact:
+
+`ash` `busybox` `cat` `clear` `cut` `date` `df` `dmesg`
+`du` `echo` `env` `false` `find` `free` `grep` `gzip`
+`head` `ifconfig` `kill` `less` `ls` `mkdir` `mount` `nc`
+`nslookup` `ping` `printf` `ps` `pwd` `rm` `sed` `sh`
+`sleep` `sort` `stat` `tail` `tar` `top` `touch` `tr`
+`true` `uname` `uptime` `vi` `wc` `wget` `which` `xargs`
+
+Not built in (the same probe checks each name is absent): `awk` `base64` `bzip2` `chmod` `chown` `cp` `curl` `dd` `diff` `hostname` `id` `ln` `mktemp` `mv` `netstat` `nproc` `route` `sha256sum` `telnet` `tftp` `udhcpc` `unzip` `xz`
+
+`curl` is the `/usr/bin/curl` POSIX-sh wrapper plus the `$ENV`-injected `curl()` function, not a BusyBox applet; `nproc` is absent, so `/proc/cpuinfo` is probed with `grep -c '^processor'`.
+<!-- provenance:applets:end -->
 
 ## Known limitations (2026-12-05)
 

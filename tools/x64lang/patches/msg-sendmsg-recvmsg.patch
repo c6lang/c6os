@@ -1,0 +1,364 @@
+# msg-sendmsg-recvmsg.patch -- x86-64 sendmsg(46) / recvmsg(47) in the lifted
+# guest runtime, so musl's stub resolver can read its DNS answer and
+# `ping qq.com` (or any hostname) resolves.
+#
+# Why it is needed: musl's __res_msend_rc() sends its query with sendmsg(2) and
+# reads the answer with recvmsg(2), never sendto/recvfrom. The lifted guest
+# runtime's X64_LINUX_ABI dispatch forwarded 41/42/44/45/54/55 only and answered
+# 46/47 with -ENOSYS, so every lookup ended as BusyBox's `bad address`.
+#
+# Baseline (exactly the file that built the shipped page guest
+# web/x64-alpine/build/busybox-sh-uya.wasm, sha256 d30b3f46...):
+#   wasm/x64_runtime.c
+#   sha256 dd4a2f31ffb41b5072ee0e71fe8a52722ffa8b1dbfdc6e372edb920fa7268600
+#   198216 B
+# i.e. the x64lang runtime tree with the earlier series applied, the
+# signal-engine patch included (/tmp/sig-verify/base/x64lang/wasm/x64_runtime.c).
+#
+# Apply order: after tools/x64lang/patches/signal-engine.patch (and after the
+# rest of the series this baseline already carries). Only wasm/x64_runtime.c is
+# touched:
+#   patch -p1 < tools/x64lang/patches/msg-sendmsg-recvmsg.patch    # or git apply
+#
+# Control (unpatched baseline) and patched build use the same command:
+#   sh tools/x64lang/build-guest-fast.sh \
+#     --ir /tmp/guest-tty/busybox-tty-layout.ll \
+#     --out busybox-sh-uya.wasm --opt Oz --split auto --jobs 8 \
+#     --runtime-dir <tree>/wasm --asyncify --cache-dir <cache>
+# `--split auto` is part of the recipe: the script salts its object-cache keys
+# with the raw --split argument, and the shipped build used `auto`, so this is
+# what makes the x64_runtime/x64_mmu/IR objects cache HITs.
+#
+#   unpatched -> all three objects HIT, guest byte-identical to shipped:
+#     sha256 d30b3f46d5b1ee8be7e492eab6721298ee515b6a0fb4f7ed2ba89cf627c8fe08
+#   patched   -> only x64_runtime.c recompiles (5 min total), guest:
+#     sha256 5abdf9fc207da1f0bf7e508fd3708d5d6d564184ec2b32dde39c09daf82fa189
+#     11060056 B
+#
+# Behaviour with the patch (FakeRelay DNS answer A 1.2.3.4 + measured echo):
+#   # ping -c 1 qq.com
+#   PING qq.com (1.2.3.4): 56 data bytes
+#   64 bytes from 127.0.0.1: seq=0 ttl=64 time=2.000 ms
+#   1 packets transmitted, 1 packets received, 0% packet loss
+#   PRC=0
+# SERVFAIL / silent relay / no relay still end in an honest `bad address`
+# within ~450 ms, with no fabricated answer.
+#
+# What the diff does: walk the guest msghdr/iovec through the soft MMU (only the
+# runtime can translate those guest VAs), gather/scatter one datagram through an
+# 8 KiB bounce buffer, and re-enter the canonical import as sendto(44) /
+# recvfrom(45) -- the path the page adapter already implements and tests. See the
+# block comment above sys_sendmsg().
+--- a/wasm/x64_runtime.c
++++ b/wasm/x64_runtime.c
+@@ -266,6 +266,8 @@
+ #define X64_EINVAL  (-22)
+ #define X64_ENAMETOOLONG (-36)
+ #define X64_ENOSYS  (-38)
++#define X64_EMSGSIZE (-90)
++#define X64_EOPNOTSUPP (-95)
+ 
+ /* Linux syscall numbers. */
+ #define X64_NR_READ           0
+@@ -309,6 +311,8 @@
+ #define X64_NR_GETPEERNAME   52
+ #define X64_NR_SENDTO        44
+ #define X64_NR_RECVFROM      45
++#define X64_NR_SENDMSG       46
++#define X64_NR_RECVMSG       47
+ #define X64_NR_SETSOCKOPT    54
+ #define X64_NR_GETSOCKOPT    55
+ #define X64_NR_FCNTL         72
+@@ -4333,6 +4337,267 @@
+                                addrlenp_off);
+ }
+ 
++/* sendmsg(46) / recvmsg(47).
++ *
++ * These two are assembled here instead of being forwarded like 44/45 because an
++ * x86-64 `struct msghdr` names a guest-memory array of `struct iovec`, and every
++ * iov_base in it is a *guest virtual address*. Only the runtime holds the soft
++ * MMU, so only the runtime can turn those into linear-memory offsets; the host
++ * bridge sees raw linear memory and would read a guest VA as if it were one.
++ * (That is the same reason abi/wasm-linux/wasm_linux_abi.c6's lx_reject_nr()
++ * refuses 46/47 at the canonical entry -- this path never reaches it.) So the
++ * vector is walked here, the datagram is gathered/scattered through the bounce
++ * buffer below, and the canonical import is re-entered with the already-working
++ * sendto(44)/recvfrom(45) numbers: exactly the path the page's adapter
++ * implements and tests for the rest of the socket family.
++ *
++ * Who needs it: musl's stub resolver. __res_msend_rc() sends its DNS query with
++ * sendmsg(2) and reads the answer with recvmsg(2) -- never sendto/recvfrom -- so
++ * without these two the guest can put a query on the wire but cannot read the
++ * reply, and every name fails as BusyBox's `bad address`.
++ *
++ * Layout (x86-64, every pointer a guest VA; the two padding holes at 0x0c and
++ * 0x34 are never written):
++ *   msghdr 56 B: msg_name u64@0x00, msg_namelen u32@0x08, msg_iov u64@0x10,
++ *                msg_iovlen u64@0x18, msg_control u64@0x20,
++ *                msg_controllen u64@0x28, msg_flags i32@0x30
++ *   iovec  16 B: iov_base u64@0x00, iov_len u64@0x08
++ *
++ * One datagram is handled whole: a UDP datagram is never split. The bounce
++ * buffer is X64_MSG_BOUNCE_SIZE bytes -- comfortably above the 4800-byte answer
++ * vector musl's UDP resolver asks for and the <=280-byte two-iovec query its TCP
++ * fallback sends. sendmsg above the cap is -EMSGSIZE rather than a silent split;
++ * recvmsg above it receives the cap and reports MSG_TRUNC, which is the honest
++ * Linux answer for a datagram larger than the caller's vector.
++ *
++ * msg_namelen and msg_flags are stored back on purpose: musl memcmp()s the
++ * returned source sockaddr against the nameserver it configured and gives up on
++ * a length mismatch, and it tests MSG_TRUNC in msg_flags.
++ *
++ * Ancillary data is not carried at all: this ABI has no SCM_RIGHTS provider, so
++ * msg_controllen != 0 is -EOPNOTSUPP and recvmsg reports msg_controllen = 0
++ * rather than inventing a CMSG count.
++ */
++#define X64_MSGHDR_SIZE       56
++#define X64_MSGHDR_NAME        0
++#define X64_MSGHDR_NAMELEN     8
++#define X64_MSGHDR_IOV        16
++#define X64_MSGHDR_IOVLEN     24
++#define X64_MSGHDR_CONTROL    32
++#define X64_MSGHDR_CONTROLLEN 40
++#define X64_MSGHDR_FLAGS      48
++#define X64_MSG_BOUNCE_SIZE 8192
++#define X64_MSG_TRUNC       0x20 /* MSG_TRUNC: the answer did not fit */
++
++/* One datagram at a time: the guest is single-threaded and the buffer is live
++ * only across the single host import call inside each syscall below, so it is
++ * never re-entered (a signal handler runs at the syscall boundary, after that
++ * call has returned). */
++static unsigned char g_msg_bounce[X64_MSG_BOUNCE_SIZE];
++
++/* Read the 56-byte header the guest passed. msghdr is an *input* record, so a
++ * page without read permission is -EFAULT rather than the deterministic trap. */
++static int msg_read_header(i64 msg, u64 *name, u64 *namelen, u64 *iov,
++                           u64 *iovlen, u64 *controllen)
++{
++    const unsigned char *p;
++
++    x64_check_range(msg, X64_MSGHDR_SIZE);
++    if (!x64_perm_allows((u64)msg, X64_MSGHDR_SIZE, 0))
++        return 0;
++    p = (const unsigned char *)x64_addr(msg, X64_MSGHDR_SIZE);
++    *name = load_u64_le(p + X64_MSGHDR_NAME);
++    *namelen = load_u32_le(p + X64_MSGHDR_NAMELEN);
++    *iov = load_u64_le(p + X64_MSGHDR_IOV);
++    *iovlen = load_u64_le(p + X64_MSGHDR_IOVLEN);
++    *controllen = load_u64_le(p + X64_MSGHDR_CONTROLLEN);
++    return 1;
++}
++
++/* Validate the vector and report the byte span this syscall transfers, or a
++ * negative errno. `write` picks the permission the runtime asks for: 0 to
++ * gather a datagram out of guest memory (sendmsg reads each iov_base) and 1 to
++ * scatter one into it (recvmsg stores). A zero-length entry is skipped without
++ * translating its base, like Linux and like sys_writev.
++ *
++ * The span is capped at the bounce buffer: sendmsg is -EMSGSIZE above it, while
++ * recvmsg clamps and says so through *truncated (see the block comment). */
++static i64 msg_iov_span(u64 iov, u64 iovlen, int write, int *truncated)
++{
++    const unsigned char *entries;
++    i64 total = 0;
++    u64 i;
++
++    *truncated = 0;
++    if (iovlen > X64_MAX_IOVECS)
++        return X64_EINVAL;
++    if (iovlen == 0)
++        return 0;
++    if (iov == 0)
++        return X64_EFAULT;
++    x64_check_range((i64)iov, (i64)(iovlen * X64_IOVEC_SIZE));
++    if (!x64_perm_allows(iov, iovlen * X64_IOVEC_SIZE, 0))
++        return X64_EFAULT;
++    entries = (const unsigned char *)x64_addr((i64)iov,
++                                             (i64)(iovlen * X64_IOVEC_SIZE));
++    for (i = 0; i < iovlen; i++) {
++        u64 base = load_u64_le(entries + i * X64_IOVEC_SIZE);
++        u64 len = load_u64_le(entries + i * X64_IOVEC_SIZE + 8);
++
++        if (len == 0)
++            continue;
++        if (base == 0)
++            return X64_EFAULT;
++        if (len > (u64)(X64_MSG_BOUNCE_SIZE - total)) {
++            if (!write)
++                return X64_EMSGSIZE;
++            *truncated = 1;
++            total = X64_MSG_BOUNCE_SIZE;
++            break; /* the rest of the vector is past the buffer */
++        }
++        if (write) {
++            if (!x64_out_ok(base, len))
++                return X64_EFAULT;
++        } else if (!x64_perm_allows(base, len, 0)) {
++            return X64_EFAULT;
++        }
++        total += (i64)len;
++    }
++    return total;
++}
++
++static i64 sys_sendmsg(i64 fd, i64 msg, i64 flags)
++{
++    const unsigned char *entries;
++    u64 name, namelen, iov, iovlen, controllen;
++    i64 name_off = 0;
++    i64 total;
++    i64 copied = 0;
++    u64 i;
++    int truncated;
++
++    if (fd < 0 || fd > 0xffff)
++        return X64_EBADF;
++    if (!msg_read_header(msg, &name, &namelen, &iov, &iovlen, &controllen))
++        return X64_EFAULT;
++    if (controllen != 0)
++        return X64_EOPNOTSUPP; /* no ancillary data in this ABI */
++    total = msg_iov_span(iov, iovlen, 0, &truncated);
++    if (total < 0)
++        return total;
++    if (namelen != 0) {
++        /* Same rules sys_sendto applies to its address: a sockaddr_in is never
++         * clamped below 16 bytes, and the kernel side rejects the rest. */
++        if (namelen < X64_SOCKADDR_IN || namelen > X64_SOCKADDR_MAX)
++            return X64_EINVAL;
++        if (name == 0)
++            return X64_EFAULT;
++        x64_check_range((i64)name, (i64)namelen);
++        if (!x64_perm_allows(name, namelen, 0))
++            return X64_EFAULT;
++        name_off = linux_offset(x64_addr((i64)name, (i64)namelen));
++    }
++    if (total > 0) {
++        entries = (const unsigned char *)x64_addr((i64)iov,
++                                                 (i64)(iovlen * X64_IOVEC_SIZE));
++        for (i = 0; i < iovlen && copied < total; i++) {
++            u64 base = load_u64_le(entries + i * X64_IOVEC_SIZE);
++            u64 len = load_u64_le(entries + i * X64_IOVEC_SIZE + 8);
++
++            if (len == 0)
++                continue;
++            memcpy(g_msg_bounce + copied, x64_addr((i64)base, (i64)len),
++                   (x64_size)len);
++            copied += (i64)len;
++        }
++    }
++    return __x64_linux_syscall(X64_NR_SENDTO, fd, linux_offset(g_msg_bounce),
++                               total, flags, name_off, (i64)namelen);
++}
++
++static i64 sys_recvmsg(i64 fd, i64 msg, i64 flags)
++{
++    const unsigned char *entries;
++    /* Runtime scratch sockaddr: the caller's msg_name is guest memory, so the
++     * source address comes back here first and is copied out after the call. */
++    unsigned char sa[X64_SOCKADDR_MAX];
++    u32 salen = 0;
++    u64 name, namelen, iov, iovlen, controllen;
++    i64 sa_off = 0;
++    i64 salen_off = 0;
++    i64 total;
++    i64 ret;
++    i64 copied = 0;
++    u64 i;
++    int truncated;
++    u32 msg_flags = 0;
++    int want_name;
++
++    if (fd < 0 || fd > 0xffff)
++        return X64_EBADF;
++    if (!msg_read_header(msg, &name, &namelen, &iov, &iovlen, &controllen))
++        return X64_EFAULT;
++    if (controllen != 0)
++        return X64_EOPNOTSUPP; /* no ancillary data in this ABI */
++    total = msg_iov_span(iov, iovlen, 1, &truncated);
++    if (total < 0)
++        return total;
++    if (truncated)
++        msg_flags |= X64_MSG_TRUNC;
++    /* The header fields below are stored back into, so the whole record must be
++     * writable before the host is asked to receive anything. */
++    if (!x64_out_ok((u64)msg, X64_MSGHDR_SIZE))
++        return X64_EFAULT;
++    want_name = namelen != 0;
++    if (want_name) {
++        if (name == 0)
++            return X64_EFAULT;
++        if (namelen < X64_SOCKADDR_IN || namelen > X64_SOCKADDR_MAX)
++            return X64_EINVAL;
++        if (!x64_out_ok(name, namelen))
++            return X64_EFAULT;
++        salen = (u32)namelen;
++        sa_off = linux_offset(sa);
++        salen_off = linux_offset(&salen);
++    }
++    ret = __x64_linux_syscall(X64_NR_RECVFROM, fd, linux_offset(g_msg_bounce),
++                              total, flags, sa_off, salen_off);
++    if (ret < 0)
++        return ret;
++    if (ret > 0) {
++        entries = (const unsigned char *)x64_addr((i64)iov,
++                                                 (i64)(iovlen * X64_IOVEC_SIZE));
++        for (i = 0; i < iovlen && copied < ret; i++) {
++            u64 base = load_u64_le(entries + i * X64_IOVEC_SIZE);
++            u64 len = load_u64_le(entries + i * X64_IOVEC_SIZE + 8);
++            i64 n = (i64)len;
++
++            if (n == 0)
++                continue;
++            if (n > ret - copied)
++                n = ret - copied;
++            memcpy(x64_out_ptr((i64)base, n), g_msg_bounce + copied, (x64_size)n);
++            copied += n;
++        }
++    }
++    if (want_name) {
++        /* msg_namelen = the source length the kernel reported, truncated to the
++         * caller's buffer; musl compares the address it gets back with its own
++         * nameserver, so an unwritten length would discard a good answer. */
++        u32 got = salen > namelen ? (u32)namelen : salen;
++
++        memcpy(x64_out_ptr((i64)name, (i64)got), sa, (x64_size)got);
++        store_u32_le((unsigned char *)x64_out_ptr(msg + X64_MSGHDR_NAMELEN, 4),
++                     (u64)got);
++    }
++    /* No ancillary data was carried (see above), so report exactly that. */
++    store_u64_le((unsigned char *)x64_out_ptr(msg + X64_MSGHDR_CONTROLLEN, 8),
++                 0);
++    store_u32_le((unsigned char *)x64_out_ptr(msg + X64_MSGHDR_FLAGS, 4),
++                 (u64)msg_flags);
++    return ret;
++}
++
+ static i64 sys_setsockopt(i64 fd, i64 level, i64 optname, i64 optval,
+                           i64 optlen)
+ {
+@@ -5217,7 +5482,8 @@
+     case X64_NR_CONNECT:
+     case 43:  /* accept */
+     case X64_NR_RECVFROM:
+-    case 47:  /* recvmsg */
++    case X64_NR_SENDMSG:
++    case X64_NR_RECVMSG:
+     case X64_NR_PAUSE:
+     case X64_NR_RT_SIGSUSPEND:
+     case 202: /* futex */
+@@ -5377,6 +5643,14 @@
+         return sys_sendto(a1, a2, a3, a4, a5, a6);
+     case X64_NR_RECVFROM:
+         return sys_recvfrom(a1, a2, a3, a4, a5, a6);
++    /* 46/47 are marshalled in this file and re-entered as 44/45: the msghdr
++     * names guest VAs, which only the soft MMU can translate. musl's resolver
++     * reads every DNS answer through recvmsg, so this is the pair that makes
++     * `ping qq.com` resolve. */
++    case X64_NR_SENDMSG:
++        return sys_sendmsg(a1, a2, a3);
++    case X64_NR_RECVMSG:
++        return sys_recvmsg(a1, a2, a3);
+     case X64_NR_SETSOCKOPT:
+         return sys_setsockopt(a1, a2, a3, a4, a5);
+     case X64_NR_GETSOCKOPT:

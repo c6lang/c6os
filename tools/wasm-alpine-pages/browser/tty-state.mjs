@@ -133,8 +133,39 @@ export function ttyTakePendingInterrupt() {
 	if (intrAt < 0) return false;
 	Atomics.store(ctrl, I.IN_TAIL, tail + intrAt + 1);
 	Atomics.notify(ctrl, I.IN_TAIL);
+	// Consuming a VINTR proves this thread is running: it is also a heartbeat.
+	Atomics.add(ctrl, I.WORKER_BEAT, 1);
 	notifyObserver();
 	return true;
+}
+
+/** Worker side: consume a pending kill request (true exactly once per ask). */
+export function ttyTakeKillRequest() {
+	if (!state) return false;
+	return Atomics.exchange(state.ctrl, I.KILL_REQ, 0) === 1;
+}
+
+/** Is a kill request pending without consuming it? (diagnostics only) */
+export function ttyKillRequested() {
+	if (!state) return false;
+	return Atomics.load(state.ctrl, I.KILL_REQ) === 1;
+}
+
+/*
+ * Publish the honest back-edge total from env.__budget's poll.  The page reads
+ * this word to tell an instrumented, running-with-a-checker guest from one
+ * where nothing is checking at all; while the Worker is wedged it is the only
+ * evidence that arrives.
+ */
+export function ttyPublishBudgetEdges(edges) {
+	if (!state) return;
+	Atomics.store(state.ctrl, I.BUDGET_EDGES, edges | 0);
+}
+
+/** Total loop back edges executed so far (0 when nothing was published). */
+export function ttyBudgetEdges() {
+	if (!state) return 0;
+	return Atomics.load(state.ctrl, I.BUDGET_EDGES);
 }
 
 /* Vfs calls readSync(0, buffer, 0, len, null) from a guest read(2). */
@@ -187,6 +218,10 @@ export function ttyRead(buffer, offset, length) {
 		// A user who typed nothing yet is not an error: wait for the page.
 		Atomics.add(ctrl, I.WAIT_CALLS, 1);
 		Atomics.wait(ctrl, I.IN_HEAD, head, 250);
+		// Idle wake (250 ms timeout or a page notify): the Worker is alive and
+		// this terminal is still being serviced.  A frozen beat is what the
+		// page calls "nobody is reading the tty" (see WORKER_BEAT).
+		Atomics.add(ctrl, I.WORKER_BEAT, 1);
 	}
 }
 
@@ -215,9 +250,13 @@ export function ttyWrite(view) {
 		}
 		Atomics.add(ctrl, I.WAIT_CALLS, 1);
 		Atomics.wait(ctrl, I.OUT_TAIL, tail, 250);
+		Atomics.add(ctrl, I.WORKER_BEAT, 1);
 	}
 
 	Atomics.add(ctrl, I.GUEST_OUT_BYTES, written);
+	// Guest output is the other proof of life: a boot prompt or a running
+	// command keeps the beat moving even if it never reads stdin.
+	Atomics.add(ctrl, I.WORKER_BEAT, 1);
 	notifyObserver();
 	return written;
 }
@@ -227,6 +266,7 @@ export function ttyStats() {
 		return {
 			guestOutBytes: 0, guestInBytes: 0, readCalls: 0, waitCalls: 0,
 			outAcked: 0, cols: 80, rows: 24, inputClosed: false, guestState: 0,
+			budgetEdges: 0, killRequested: false,
 		};
 	}
 	const ctrl = state.ctrl;
@@ -240,5 +280,7 @@ export function ttyStats() {
 		rows: ttyRows(),
 		inputClosed: Atomics.load(ctrl, I.IN_CLOSED) === 1,
 		guestState: Atomics.load(ctrl, I.GUEST_STATE),
+		budgetEdges: Atomics.load(ctrl, I.BUDGET_EDGES),
+		killRequested: Atomics.load(ctrl, I.KILL_REQ) === 1,
 	};
 }

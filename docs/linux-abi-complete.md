@@ -1596,6 +1596,41 @@ M28–M57 补齐了 ABI 面，但交互式 Alpine 里 `cat /proc/cpuinfo` 仍报
 关键回归 M17/M19/M27/alpine-apps 全 PASS。已知遗留：`head -c N /proc/cpuinfo`
 的 "standard output: I/O error" 在本修复之前即存在，属 T4 范畴。
 
+### M58 附：页面侧 procfs（`web/x64-alpine/web/procfs.mjs`）
+
+浏览器 x64-alpine 页面不经过上面这套内核 `LxProcFile` 表，它的 procfs 由页面
+模块 `web/x64-alpine/web/procfs.mjs` 提供（只读虚拟文件，`vfs.mjs` 转成普通
+node）：根文件 `/proc/{uptime,meminfo,loadavg,version,stat,mounts,cpuinfo}`、
+`/proc/net/{dev,if_inet6}`、`/proc/self`、`/proc/thread-self`，以及活进程目录
+`/proc/<pid>/{stat,status,cmdline,comm,maps,exe,cwd,root}`。
+
+`/proc/cpuinfo` **不是宿主探测**：它描述的是 x64lang 提升器的固定虚拟 CPU
+（`src/x64/lower/m1.c6` 的 `cpuid_value`，`docs/semantics.md` §2.10），所以在
+任何宿主机上提升出的 guest 看到的都是同一颗 CPU。模型值：厂商
+`GenuineIntel`（叶 0 的字节拼写，只为让按厂商分支的库走 SSE2 基线路径）、
+最大基本叶 1、最大扩展叶 `0x80000001`、叶 1 `EAX=0x000006f0`（family 6 /
+model 0xf / stepping 0）、叶 1 `EBX=0`、`ECX=0`、`EDX=0x07008005`
+（`FPU`0 | `DE`2 | `CMOV`15 | `FXSR`24 | `SSE`25 | `SSE2`26）、叶 7 全 0、
+扩展叶 `EDX=0x20000800`（`SYSCALL`11 | `LM`29），其余全部为 0。
+
+因此 `flags` 恰好是 `fpu de cmov fxsr sse sse2 syscall lm`，按 CPUID 能力字
+顺序（叶 1 EDX → 叶 1 ECX → 扩展 EDX → 扩展 ECX，字内位号升序）排列；
+`TSC`、`MSR`、`CX8`、`APIC`、`CLFSH`、`MMX`、`HTT` 与
+`SSE3`/`SSSE3`/`SSE4`/`AVX`/`AVX2`/`FMA`/`FSGSBASE` 一律不声明 —— 声明了
+就会让 ifunc/库代码选到提升器解码不了的路径。其他字段：guest 单线程，所以
+`processor` 只有一行、`siblings`/`cpu cores` 为 1；`cpu MHz` 不输出（模型
+没有时钟）；`bogomips` 固定 `0.00`（没有可标定的定时器，是"未测量"而不是
+频率声明）；`microcode` 不输出（对应 MSR，而 `MSR` 位为 0）；
+`cache_alignment` 不输出（叶 1 `EBX[15:8]` 为 0 且 `CLFSH` 为 0）；
+`address sizes` 不输出（来自叶 `0x80000008`，超出最大扩展叶，答 0）；
+`bugs` 为空（c6os 没有 bug 检测数据库）。文件 `0444`，任何进程可读。
+
+校验：`tests/test-procfs.mjs` 钉住**字节级**全文，并把每个 flag 与模型的
+CPUID 位做**双向**断言（没有无位之 flag，也没有已模型化位不出现为 flag，
+另有 `TSC`/`MMX`/向量/`FSGSBASE` 位的 deny-list）；`tests/check-cpuinfo-node.mjs`
+在页面栈里跑 guest 命令（`cat`、`head -n 3`、`grep -c '^processor'`、
+`grep -q sse2` 成功、`grep -q avx`/`grep -q tsc` 退出码 1）。
+
 ---
 
 ## M59：busybox 全量矩阵 + fd 共享语义（dup2/fork/close 引用计数）

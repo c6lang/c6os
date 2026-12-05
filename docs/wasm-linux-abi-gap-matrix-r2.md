@@ -92,6 +92,21 @@
 | `prlimit64`(261) | stub(写侧假成功) | H:1974-1975、1212-1237 | 写侧"接受并忽略"；读侧是常量表，无真实记账 |
 | `linkat`(37)、`mknodat`(33)、`fchmod`(52)/`fchmodat`(53)、`fchownat`(54)、`flock`(32)、`fallocate`(47)、`statfs`(43)/`fstatfs`(44)、xattr(5-16)、`sync`(81)/`syncfs`(267)、`getgroups`(158) | missing | H:1987-1989；abi-coverage.md:81-137 | `install`/`cp -a`/锁文件/`df` 等失败或降级 |
 
+**`/proc` 完整性（页面侧，见 `web/x64-alpine/web/procfs.mjs`）**：本表其余行是
+wasm32 页面对宿主内核 syscall 的映射；x64-alpine 页面的 `/proc` 则完全由页面
+模块合成，不经过宿主。可用文件：`/proc/{uptime,meminfo,loadavg,version,stat,
+mounts,cpuinfo}`、`/proc/net/{dev,if_inet6}`、`/proc/self`（+`thread-self`）、
+活进程 `/proc/<pid>/{stat,status,cmdline,comm,maps,exe,cwd,root}`，`/proc` 目录
+可 `getdents64` 列举。`/proc/cpuinfo` 是**固定虚拟 CPU 模型**而不是宿主探测：
+值来自 x64lang 提升器的 `cpuid_value`（`docs/semantics.md` §2.10），单处理器，
+`flags` 只有 `fpu de cmov fxsr sse sse2 syscall lm`（叶 1 `EDX=0x07008005`
+= `FPU|DE|CMOV|FXSR|SSE|SSE2`，扩展 `EDX=0x20000800` = `SYSCALL|LM`），
+不声明 `TSC`/`MMX`/`CLFSH`/`HTT`/`SSE3`/`AVX`/`AVX2`/`FMA`/`FSGSBASE`；
+`cpu MHz`/`microcode`/`cache_alignment`/`address sizes` 不输出，`bogomips`
+固定 `0.00`。所以 `cat`/`head`/`grep -q sse2` 这类探测可用，但输出在任何宿主
+上字节相同。证据：`tests/test-procfs.mjs`（字节级 + CPUID 位双向映射）、
+`tests/check-cpuinfo-node.mjs`（页面栈 guest）。
+
 ### 1.7 ioctl / TTY
 
 | syscall (asm nr) | 状态 | 证据 | 后果 |

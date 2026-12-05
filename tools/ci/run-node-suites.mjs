@@ -1,0 +1,312 @@
+#!/usr/bin/env node
+/*
+ * run-node-suites.mjs — the ONE list of deterministic Node suites.
+ *
+ * `make check-node-suites` and .github/workflows/tests.yml both invoke this
+ * file, so the list, the per-suite environment and the timeout live in exactly
+ * one place and cannot drift between the Makefile and CI.
+ *
+ * Every suite here is booted from the committed tree (no `web/dist` staging,
+ * no network, no browser): `--dist web/x64-alpine` points the dist-relative
+ * suites at the source tree, and `GUEST=` pins the guest wasm so a suite can
+ * never silently test a different artifact than the page ships.
+ *
+ * Known-red suites are listed in KNOWN_RED with a TODO reason and are
+ * reported (not silently skipped) on every run.  They are excluded from the
+ * required gate until they are green; `--include-known-red` runs them anyway.
+ *
+ * Usage:
+ *   node tools/ci/run-node-suites.mjs [--list] [--only id[,id]] [--verbose]
+ *                                     [--include-known-red] [--fail-fast]
+ *                                     [--timeout-ms N]
+ *
+ * Exit codes: 0 all required suites passed, 1 a required suite failed/timed
+ * out, 2 usage error.
+ */
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, '..', '..');
+const GUEST_REL = 'web/x64-alpine/build/busybox-sh-uya.wasm';
+const GUEST = path.join(REPO, GUEST_REL);
+const LOG_DIR = path.join(REPO, 'build', 'ci-suites');
+
+/* The required gate.  `args` are appended to the script path; `env` is merged
+ * over the parent environment.  Keep the order cheap-to-expensive so a broken
+ * tree fails in seconds. */
+const SUITES = [
+	{
+		id: 'procfs',
+		file: 'web/x64-alpine/tests/test-procfs.mjs',
+		args: [],
+		why: '/proc text files (cpuinfo/meminfo/stat/uptime) are byte-exact and the cpuinfo model is not host-probed',
+	},
+	{
+		id: 'net-host',
+		file: 'web/x64-alpine/tests/test-net-host.mjs',
+		args: [],
+		why: 'adapter net imports: sockaddr encode/decode and the fd allocator contract',
+	},
+	{
+		id: 'cpuinfo',
+		file: 'web/x64-alpine/tests/check-cpuinfo-node.mjs',
+		args: ['--dist', 'web/x64-alpine'],
+		why: 'real guest `cat /proc/cpuinfo` matches the fixed virtual CPU model',
+	},
+	{
+		id: 'pipe2',
+		file: 'web/x64-alpine/tests/smoke-pipe2-node.mjs',
+		args: ['--dist', 'web/x64-alpine'],
+		why: 'real shell pipeline `echo hi | cat`',
+	},
+	{
+		id: 'x4d',
+		file: 'tests/x4d/test-x4d.mjs',
+		args: [],
+		env: { GUEST, ARGV: '["busybox","sh","-c","echo hi; ls /; exit"]' },
+		why: 'X4d real process model: fork=1 execve=1 wait4=0 on the shipped guest',
+	},
+	{
+		id: 'applets',
+		file: 'web/x64-alpine/tests/check-full-applets-node.mjs',
+		args: ['--dist', 'web/x64-alpine'],
+		why: 'the shipped guest really is the 48-applet BusyBox (the manifest is re-checked by check-wasm-provenance)',
+	},
+	{
+		id: 'shell-netfs',
+		file: 'web/x64-alpine/tests/check-shell-netfs-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: '/etc/resolv.conf, /usr/bin/curl, the $ENV curl() fragment and shebang execve',
+	},
+	{
+		id: 'dns-tcp',
+		file: 'web/x64-alpine/tests/check-dns-tcp-node.mjs',
+		args: [],
+		why: 'net worker DNS-over-TCP first, DoH fallback, honest SERVFAIL/timeout/no-relay (114 assertions)',
+	},
+	{
+		id: 'pty',
+		file: 'web/x64-alpine/tests/check-pty-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'devfs (/dev/null,/dev/zero,/dev/tty) and the first pty pair; green after the TIOCSCTTY fix',
+	},
+	{
+		id: 'vfs-fd',
+		file: 'web/x64-alpine/tests/check-vfs-fd-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'recycled 256-slot host fd pool under fd churn (the `top: no process info` class of bug)',
+	},
+	{
+		id: 'ping',
+		file: 'web/x64-alpine/tests/check-ping-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'raw ICMP through the relay, real RTT, honest errno, DNS via the relay answer',
+	},
+	{
+		id: 'shell-agent',
+		file: 'web/x64-alpine/tests/smoke-shell-agent-node.mjs',
+		args: ['--dist', 'web/x64-alpine'],
+		why: 'shell -> uya-agent TUI -> Ctrl-C -> shell on the shipped gz-only agent module',
+	},
+];
+
+/* Explicit known-red list: a TODO comment, not a silent skip.  These are
+ * printed by every run and can be run with --include-known-red. */
+const KNOWN_RED = [
+	{
+		id: 'chromium-shell-agent',
+		file: 'web/x64-alpine/tests/check-shell-agent.mjs',
+		args: [],
+		env: {},
+		todo: 'RED on 2026-12-05: `counter ttyEchoBytes did not grow across TUI: 0 -> 0` ' +
+			'after the agent starts (web/x64-alpine/web/tty-host.mjs is being changed). ' +
+			'Needs headless Chromium: add a second CI job with playwright/system chromium once green.',
+	},
+	{
+		id: 'chromium-full-page',
+		file: 'web/x64-alpine/tests/check-full-page.mjs',
+		args: [],
+		env: {},
+		todo: 'NOT IN THE GATE: needs a staged web/dist with the /full/ arm and headless Chromium. ' +
+			'The chromium job is added once check-shell-agent.mjs is green too.',
+	},
+];
+
+const argv = process.argv.slice(2);
+let listOnly = false;
+let verbose = false;
+let includeKnownRed = false;
+let failFast = false;
+let only = null;
+let timeoutMs = 300000;
+for (let i = 0; i < argv.length; i += 1) {
+	switch (argv[i]) {
+		case '--list': listOnly = true; break;
+		case '--verbose': verbose = true; break;
+		case '--include-known-red': includeKnownRed = true; break;
+		case '--fail-fast': failFast = true; break;
+		case '--only': only = new Set(String(argv[++i] || '').split(',').filter(Boolean)); break;
+		case '--timeout-ms': timeoutMs = Number(argv[++i]); break;
+		case '-h':
+		case '--help':
+			process.stdout.write('usage: node tools/ci/run-node-suites.mjs [--list] ' +
+				'[--only id[,id]] [--verbose] [--include-known-red] [--fail-fast] ' +
+				'[--timeout-ms N]\n');
+			process.exit(0);
+			break;
+		default:
+			process.stderr.write('[suites] unknown argument: ' + argv[i] + '\n');
+			process.exit(2);
+	}
+}
+if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+	process.stderr.write('[suites] --timeout-ms must be a positive number\n');
+	process.exit(2);
+}
+
+function suiteList() {
+	const list = SUITES.slice();
+	if (includeKnownRed) {
+		for (const k of KNOWN_RED) list.push({ ...k, knownRed: true });
+	}
+	if (only) return list.filter((s) => only.has(s.id));
+	return list;
+}
+
+const planned = suiteList();
+if (only) {
+	const unknown = [...only].filter((id) => !planned.some((s) => s.id === id));
+	if (unknown.length) {
+		process.stderr.write('[suites] unknown suite id(s): ' + unknown.join(', ') +
+			' (see --list)\n');
+		process.exit(2);
+	}
+}
+
+if (listOnly) {
+	for (const s of SUITES) {
+		process.stdout.write('required\t' + s.id + '\t' + s.file + '\n');
+	}
+	for (const k of KNOWN_RED) {
+		process.stdout.write('known-red\t' + k.id + '\t' + k.file + '\t' + k.todo + '\n');
+	}
+	process.exit(0);
+}
+
+/* Fail fast on a list that points at a file that is not there: a missing
+ * suite must never look like a green gate. */
+const missing = planned.filter((s) => !fs.existsSync(path.join(REPO, s.file)));
+if (missing.length) {
+	for (const s of missing) process.stderr.write('[suites] suite file missing: ' + s.file + ' (' + s.id + ')\n');
+	process.exit(2);
+}
+if (!fs.existsSync(GUEST)) {
+	process.stderr.write('[suites] guest wasm missing: ' + GUEST_REL +
+		' (the suites must run against the shipped artifact)\n');
+	process.exit(2);
+}
+
+fs.mkdirSync(LOG_DIR, { recursive: true });
+
+function runOne(suite) {
+	return new Promise((resolve) => {
+		const started = process.hrtime.bigint();
+		const logPath = path.join(LOG_DIR, suite.id + '.log');
+		const out = fs.createWriteStream(logPath);
+		const child = spawn(process.execPath, [suite.file, ...(suite.args || [])], {
+			cwd: REPO,
+			env: { ...process.env, ...(suite.env || {}) },
+			stdio: ['ignore', 'pipe', 'pipe'],
+		});
+		let timedOut = false;
+		let spawnError = null;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill('SIGKILL');
+		}, timeoutMs);
+		child.stdout.pipe(out, { end: false });
+		child.stderr.pipe(out, { end: false });
+		child.on('error', (err) => { spawnError = err; });
+		child.on('close', (code, signal) => {
+			clearTimeout(timer);
+			out.end(() => {
+				const seconds = Number(process.hrtime.bigint() - started) / 1e9;
+				resolve({
+					suite,
+					code,
+					signal,
+					timedOut,
+					spawnError,
+					seconds,
+					logPath,
+				});
+			});
+		});
+	});
+}
+
+function tail(file, lines) {
+	try {
+		return fs.readFileSync(file, 'utf8').split('\n').slice(-lines).join('\n');
+	} catch {
+		return '(no log)';
+	}
+}
+
+const results = [];
+process.stdout.write('[suites] repo: ' + REPO + '\n');
+process.stdout.write('[suites] ' + SUITES.length + ' required, ' + KNOWN_RED.length +
+	' known-red (TODO, not in the gate)' +
+	(includeKnownRed ? '; --include-known-red: running them' : '') + '\n');
+
+for (const k of KNOWN_RED) {
+	process.stdout.write('[suites] SKIP(todo) ' + k.id + ' — ' + k.todo + '\n');
+}
+
+for (const suite of planned) {
+	process.stdout.write('[suites] RUN  ' + suite.id + ' (' + suite.file + ')\n');
+	const r = await runOne(suite);
+	results.push(r);
+	const state = r.spawnError ? 'ERROR' : r.timedOut ? 'TIMEOUT' : r.code === 0 ? 'ok' : 'FAIL';
+	process.stdout.write('[suites] ' + state.padEnd(7) + ' ' + suite.id.padEnd(14) +
+		r.seconds.toFixed(2).padStart(8) + ' s' + (state === 'ok' ? '' : '  (log: ' +
+		path.relative(REPO, r.logPath) + ')') + '\n');
+	if (state !== 'ok') {
+		process.stdout.write('----- tail ' + path.relative(REPO, r.logPath) + ' -----\n' +
+			tail(r.logPath, 40) + '\n----- end tail -----\n');
+		if (failFast) break;
+	}
+}
+
+const failed = results.filter((r) => r.spawnError || r.timedOut || r.code !== 0);
+const total = results.reduce((acc, r) => acc + r.seconds, 0);
+process.stdout.write('[suites] summary (required suites only)\n');
+process.stdout.write('[suites] ' + 'id'.padEnd(16) + 'result'.padEnd(10) + 'seconds\n');
+for (const r of results) {
+	const state = r.spawnError ? 'ERROR' : r.timedOut ? 'TIMEOUT' : r.code === 0 ? 'ok' : 'FAIL';
+	process.stdout.write('[suites] ' + r.suite.id.padEnd(16) + state.padEnd(10) +
+		r.seconds.toFixed(2) + '\n');
+}
+/* Suite-defined runtimes are printed by the suites themselves; the CI job
+ * budget is the total below plus process startup. */
+for (const r of results) {
+	const text = tail(r.logPath, 200);
+	const m = /checks: (\d+) assertions in ([\d.]+)s/.exec(text);
+	if (m && verbose) process.stdout.write('[suites] ' + r.suite.id + ': ' + m[1] +
+		' assertions in ' + m[2] + ' s\n');
+}
+process.stdout.write('[suites] ' + (results.length - failed.length) + '/' +
+	results.length + ' passed' + (failed.length ? '; FAILED: ' +
+	failed.map((r) => r.suite.id).join(', ') : '') + '; total ' +
+	total.toFixed(1) + ' s\n');
+if (!failed.length) process.stdout.write('[suites] PASS: ' + results.length +
+	' deterministic Node suite(s)\n');
+else process.stdout.write('[suites] FAIL: ' + failed.length + ' suite(s) need attention\n');
+process.exit(failed.length ? 1 : 0);

@@ -107,7 +107,7 @@ const PROMPT_RE = /^(?:\/|~)[^\n]* #\s*$/m;
 const INITIAL_PROMPT = '/home/user #';
 const CDP_COMMAND_TIMEOUT_MS = 30000;
 const EXPECTED_APPLET_COUNT = 48;
-const EXPECTED_ASSET_VERSION = '13';
+const EXPECTED_ASSET_VERSION = '16';
 const APK_VERSION = 'apk-tools 2.14.13-r0, compiled for wasm32.';
 const APK_ADD_COMMAND =
   'apk add --root / --allow-untrusted --repository /repo/wasm hello';

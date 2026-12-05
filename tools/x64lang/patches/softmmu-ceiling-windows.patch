@@ -1,0 +1,123 @@
+--- a/src/x64/machine.c6
++++ b/src/x64/machine.c6
+@@ -1300,6 +1300,53 @@
+     return mmu_fast_mode;
+ }
+ 
++/* ---- soft-MMU window geometry (X2m) --------------------------------------
++ *
++ * In --soft-mmu mode a guest window is address space, not storage: the page
++ * table decides every access, kind 1 (an image) is copied once from its module
++ * global, and kinds 2/3 (stack/heap/rt, mmap) are materialized per fault from
++ * the arena (x64_mmu.c dem_page) or by sys_mmap.  The window can therefore be
++ * as large as the guest address space allows instead of as large as a static
++ * global, which is what these three numbers describe.
++ *
++ * Window mode keeps the frozen HEAP_ / MMAP_ constants above: there the global
++ * *is* the memory, so its size is the hard cap, and the emitted IR is pinned
++ * by tests/run.sh and the default-artifact manifest.
++ *
++ * The layout rules the lifter enforces on every row (lf_mmu_win_size) are:
++ * base + data must leave one unmapped guard page inside a power-of-two span,
++ * and the rows' data ranges must not overlap (x64_mmu.c dem_find tests the data
++ * range, first row wins).  Both new windows satisfy them:
++ *
++ *   heap  0x04000000 + 128 MiB  -> data [64 MiB, 192 MiB), span [0, 256 MiB),
++ *                                  guard page at 192 MiB; the module slots
++ *                                  start at MODULE_BASE (256 MiB).
++ *   mmap  0x80000000 + 1 GiB+4K -> data [2 GiB, 3 GiB), usable 1 GiB,
++ *                                  span [2 GiB, 4 GiB), guard page at 3 GiB.
++ *
++ * The mmap base is a span-aligned slot on purpose: a power-of-two span holding
++ * 1 GiB + one guard page is 2 GiB, so a base below 2 GiB would widen the span
++ * down to 0 (harmless, but it hides which bytes the window really owns) instead
++ * of starting at its own base.  The window sits far above the 16 module slots
++ * (256..512 MiB) and far below the stack (0x7fffff010000).  MMAP_SIZE is one
++ * page larger than the usable bytes because the emitter maps MMAP_SIZE - one
++ * page: the top page of the window is the guard that turns a bump-allocator
++ * overrun into a trap (lf_mmu_win_size, x64_mmu_mmap_limit). */
++u64 soft_mmu_heap_size(void)
++{
++    return 134217728;            /* 128 MiB of brk address space */
++}
++
++u64 soft_mmu_mmap_base(void)
++{
++    return 2147483648;           /* 0x80000000: a 2 GiB span starts here */
++}
++
++u64 soft_mmu_mmap_size(void)
++{
++    return 1073745920;           /* 1 GiB usable + one guard page */
++}
++
+ /* Item 1: the plain window.  src/x64/lift.c6 sets it from the emitted window
+  * table in --soft-mmu mode -- row 0, the main module's image, whose data range
+  * is `[base, base + len)`.  The runtime publishes the arena base of that
+--- a/src/x64/lift.c6
++++ b/src/x64/lift.c6
+@@ -293,9 +293,31 @@
+     u64 stack_glob_size = (u64)STACK_SIZE + LF_STACK_PAD;
+     try ir.put(l->out, f"@x64_stack = global [{ir.ref_u64(stack_glob_size)} x i8]");
+     try x64.machine.line(l, " zeroinitializer, align 16");
+-    try ir.put(l->out, f"@x64_heap = global [{(int)HEAP_SIZE} x i8]");
++    /* X2m: --soft-mmu replaces the heap and mmap windows' backing store with
++     * the page table.  Their pages are materialized per fault from the arena
++     * (x64_mmu.c dem_page for the heap) or by sys_mmap (the mmap window), and
++     * @x64_mmu_win_ptr is dereferenced only for a kind-1 row (dem_run).  A
++     * [HEAP_SIZE x i8] here would therefore reserve the window a *second*
++     * time, as .bss the process can never address, and it would pin the window
++     * to a static global's size -- exactly the cap this mode does not need.
++     * One page keeps the emitted shape (a non-null pointer in the window
++     * table) and costs nothing.  Window mode is unchanged: there the global
++     * *is* the memory. */
++    u64 heap_glob = (u64)HEAP_SIZE;
++    u64 mmap_glob = (u64)MMAP_SIZE;
++    u64 heap_size = (u64)HEAP_SIZE;
++    u64 mmap_base_g = (u64)MMAP_BASE;
++    u64 mmap_size = (u64)MMAP_SIZE;
++    if (lf_soft_mmu_mode) {
++        heap_glob = LF_WIN_PAGE;
++        mmap_glob = LF_WIN_PAGE;
++        heap_size = x64.machine.soft_mmu_heap_size();
++        mmap_base_g = x64.machine.soft_mmu_mmap_base();
++        mmap_size = x64.machine.soft_mmu_mmap_size();
++    }
++    try ir.put(l->out, f"@x64_heap = global [{ir.ref_u64(heap_glob)} x i8]");
+     try x64.machine.line(l, " zeroinitializer, align 16");
+-    try ir.put(l->out, f"@x64_mmap = global [{(int)MMAP_SIZE} x i8]");
++    try ir.put(l->out, f"@x64_mmap = global [{ir.ref_u64(mmap_glob)} x i8]");
+     try x64.machine.line(l, " zeroinitializer, align 16");
+     try ir.put(l->out, f"@x64_rt = global [{(int)RT_SIZE} x i8]");
+     try x64.machine.line(l, " zeroinitializer, align 16");
+@@ -318,9 +340,12 @@
+     try x64.machine.line(l, f"@x64_stack_base = global i64 {ir.ref_u64(sb)}, align 8");
+     try x64.machine.line(l, f"@x64_stack_size = global i64 {(int)STACK_SIZE}, align 8");
+     try x64.machine.line(l, f"@x64_heap_base = global i64 {(int)HEAP_BASE}, align 8");
+-    try x64.machine.line(l, f"@x64_heap_size = global i64 {(int)HEAP_SIZE}, align 8");
+-    try x64.machine.line(l, f"@x64_mmap_base = global i64 {(int)MMAP_BASE}, align 8");
+-    try x64.machine.line(l, f"@x64_mmap_size = global i64 {(int)MMAP_SIZE}, align 8");
++    try ir.put(l->out, f"@x64_heap_size = global i64 {ir.ref_u64(heap_size)}");
++    try x64.machine.line(l, ", align 8");
++    try ir.put(l->out, f"@x64_mmap_base = global i64 {ir.ref_u64(mmap_base_g)}");
++    try x64.machine.line(l, ", align 8");
++    try ir.put(l->out, f"@x64_mmap_size = global i64 {ir.ref_u64(mmap_size)}");
++    try x64.machine.line(l, ", align 8");
+     try x64.machine.line(l, f"@x64_rt_base = global i64 {(int)RT_BASE}, align 8");
+     try x64.machine.line(l, f"@x64_rt_size = global i64 {(int)RT_SIZE}, align 8");
+     if (lf_soft_mmu_mode) {
+@@ -354,11 +379,11 @@
+         wk[wn] = 2;
+         wn++;
+         wb[wn] = (u64)HEAP_BASE;
+-        wl[wn] = (u64)HEAP_SIZE;
++        wl[wn] = heap_size;
+         wk[wn] = 2;
+         wn++;
+-        wb[wn] = (u64)MMAP_BASE;
+-        wl[wn] = (u64)MMAP_SIZE - LF_WIN_PAGE; /* top page: guard, never mapped */
++        wb[wn] = mmap_base_g;
++        wl[wn] = mmap_size - LF_WIN_PAGE; /* top page: guard, never mapped */
+         wk[wn] = 3;
+         wn++;
+         wb[wn] = (u64)RT_BASE;

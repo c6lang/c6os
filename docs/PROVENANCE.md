@@ -1,0 +1,578 @@
+# Wasm artifact provenance
+
+Four binaries are published with the GitHub Pages site and cannot be rebuilt in
+CI: the x64lang-lifted Alpine BusyBox guest, the gzip-only uya-agent TUI
+module, the c6os wasm kernel, and the Alpine image pair (`manifest.json` +
+`image.bin`).  Their byte counts and sha256 digests used to be copied by hand
+into `web/x64-alpine/README.md` and `docs/x64lang-soft-mmu-page.md`; that is
+how the tree ended up publishing three different generations of the same file
+(`docs/PROVENANCE.md` is the fix).
+
+**This file is the single machine-readable source of truth.**  The JSON block
+under “Machine-readable record” owns the pins; the tables in the README and in
+`docs/x64lang-soft-mmu-page.md` are generated from it, and
+`make check-wasm-provenance` fails when any of the three disagree with the
+bytes on disk:
+
+```sh
+make check-wasm-provenance          # verify: files vs record vs published tables
+make check-wasm-provenance-update   # re-pin from the files on disk + regenerate tables
+```
+
+Do not hand-edit a published hash anywhere: rebuild/install the artifact, run
+`make check-wasm-provenance-update`, and commit the record with the binary.
+
+## Checker contract
+
+`tools/ci/check-wasm-provenance.mjs` (run by `make check-wasm-provenance`)
+does exactly this, in order:
+
+1. **Artifact pins.** For every entry in `artifacts` it stats the file and
+   recomputes its sha256, then compares both against the record.  A mismatch is
+   a hard failure with the shape
+   `published <recorded>, actual <computed>, file <path>`.  When an artifact has
+   an `expands_to` block (the agent is gzip-only) the file is inflated with
+   zlib and the expanded bytes and digest are checked the same way.
+2. **Published tables.** Every `published_tables` entry with
+   `"mode": "generated"` is a fenced block between the named markers; the
+   checker regenerates that block from the record and compares it byte for
+   byte.  `--update` rewrites it.  Entries with `"mode": "watch"` are files
+   outside this record’s edit scope that are known to carry a *superseded*
+   pin: the checker reports each stale digest it finds there as a named
+   warning so the stale copy cannot be mistaken for the current one.
+3. **Applet manifest.** It boots the shipped guest through the page’s own
+   adapter (`web/x64-alpine/web/adapter.mjs`) and runs the probe argv from
+   `applet_manifest` (`busybox --list`).  The emitted list must equal
+   `applet_manifest.applets` exactly, and every name in
+   `applet_manifest.not_built_in` must be absent.  This is why the README can
+   publish an applet count: the count is checked against the artifact, not
+   against a build log.
+4. **Cross-checks.** `cross_checks` asserts that an independent pin elsewhere
+   in the tree (today: `GZIP_ASSETS` in
+   `tools/wasm-browser/build-x64-alpine.mjs`) still carries the same
+   expanded-agent size and digest.  The checker cannot update that file; if it
+   drifts, the failure names the file and the missing needle.
+5. **Generation warnings.** A `known_mismatch` block on an artifact is a
+   *named warning*, not a pass and not (yet) a failure: it records that the
+   shipped file is not what the committed source builds.  It is printed on
+   every run and summarised as `PASS (N named warning(s))`; `--strict` turns
+   named warnings into failures.  An artifact marked `"repin_pending": true`
+   additionally reports a stale size/digest as a named
+   `kernel-generation (repin pending)` warning instead of a hard failure,
+   because `abi/wasm-linux/*` is still landing and the file is being replaced
+   while this record is in review.  The integrator removes both fields and runs
+   `--update` once the kernel settles; until then the warning is the visible
+   truth, not a silent pass.
+
+Exit codes: `0` verified (named warnings allowed), `1` drift, `2` usage or
+unreadable record.  `--update` re-derives `bytes`/`sha256` (and the expanded
+size/digest) from the files on disk, regenerates the generated tables, then
+runs the full verification again; it never invents a pin for a missing file and
+it never edits a `watch` file.
+
+## Machine-readable record
+
+The JSON between the markers is parsed by the checker; the rest of this file is
+the human record for the same data.
+
+<!-- provenance:json:begin -->
+```json
+{
+  "schema": "c6os-wasm-provenance/1",
+  "updated_by": "node tools/ci/check-wasm-provenance.mjs --update",
+  "artifacts": [
+    {
+      "id": "guest-x64-alpine-busybox",
+      "path": "web/x64-alpine/build/busybox-sh-uya.wasm",
+      "bytes": 11346722,
+      "sha256": "a71cb6bd958f0964e3c14b804b40b99d6a22aef3d09fc731335e8443edad5a73",
+      "what": "x64lang-lifted Alpine BusyBox 1.38.0 ash + applets (x86_64 -> wasm32), soft MMU, X4d fork/execve/wait4, signal engine, sendmsg/recvmsg DNS path, flat call/ret stack + preemption points, setjmp/longjmp return-stack reconciliation (`@x64_ljsave`), `uname(2)`; **no asyncify instrumentation** (retired 2026-12-05, see docs/x64lang-asyncify-retirement.md)",
+      "record": {
+        "source_tree": "/tmp/sig-verify/base/x64lang (content-pinned snapshot, not a git checkout; the canonical ~/x64lang tree cannot build this guest) + the patch series in tools/x64lang/patches applied in the documented order (softmmu-ceiling-windows, flat-call-stack, preempt-sched, msg-sendmsg-recvmsg, sigframe-rsp-parity; signal-engine is already in the snapshot)",
+        "source_commit": "snapshot identified by content: wasm/x64_runtime.c dd4a2f31…, wasm/x64_mmu.c c99fa0ce…, src/x64/lift.c6 1360b5e2…, build/x64lang 710f6581…; canonical x64lang main is 0e7770b760855a3700b4a21e37e368e04a0411ee (no wasm/x64_mmu.c, 0 X64_SOFT_MMU)",
+        "toolchain": "clang/wasm-ld 19.1.4 (Deepin, /usr/lib/llvm-19/bin), node v24.13.1",
+        "build_command": "<patched tree>/build/x64lang /tmp/guest-tty/busybox-tty-lift.elf -o busybox-p.ll --lift-all --soft-mmu --preempt --preempt-block 256 --preempt-retstack 65536 --no-cache && sh tools/x64lang/build-guest-fast.sh --ir busybox-p.ll --out web/x64-alpine/build/busybox-sh-uya.wasm --opt O1 --split 0 --jobs 8 --runtime-dir <patched tree>/wasm --preempt",
+        "measured": "182.9 s for the IR compile stage (one clang -O1 pass over 113 MB of IR) and 4.5 s for the wasm-opt -O1 post pass on a cold object cache (188.5 s total); a runtime-only change relinks in 5.8 s off the same IR object. No wasm-opt --asyncify stage (that pass alone was ~260 s). --split 0 is mandatory: llvm-split rejects `musttail call void @__x64_call(i64, ptr)` with mismatched parameter counts",
+        "inputs": [
+          {
+            "path": "/tmp/guest-tty/busybox-tty-lift.elf",
+            "bytes": 3401048,
+            "sha256": "0b4c9cb9d74885623aebc25fe0a0ded47d9eced7f2760242cd6a9d817b15628b",
+            "location": "external",
+            "note": "BusyBox 1.38.0 x86_64-musl ELF fed to the patched lifter (--lift-all --soft-mmu --preempt)"
+          },
+          {
+            "path": "/tmp/fold/busybox-p.ll",
+            "bytes": 113531711,
+            "sha256": "bea018efeb6e28f1646415cfd789d9382d202398ce72d4960cc9d8fc7b506012",
+            "location": "external",
+            "note": "113,531,711 B of LLVM IR with preemption points, the @x64_ljsave records and the flat longjmp dispatcher rows baked in; deterministic for the same lifter and inputs"
+          },
+          {
+            "path": "/tmp/sig-verify/base/x64lang/wasm/x64_runtime.c",
+            "bytes": 198216,
+            "sha256": "dd4a2f31ffb41b5072ee0e71fe8a52722ffa8b1dbfdc6e372edb920fa7268600",
+            "location": "external",
+            "note": "runtime baseline; the patch series in tools/x64lang/patches applies on top"
+          },
+          {
+            "path": "/tmp/sig-verify/base/x64lang/wasm/x64_mmu.c",
+            "bytes": 168906,
+            "sha256": "c99fa0ce2b9bef231453336cdca8cf9ade1d4be41d5fe838ccf8612e2945f01a",
+            "location": "external",
+            "note": "soft MMU; absent from the canonical tree"
+          },
+          {
+            "path": "/tmp/sig-verify/base/x64lang/src/x64/lift.c6",
+            "bytes": 0,
+            "sha256": "1360b5e24bf4186d21e39a0769ead9530acad18ceec1ac629e3864f6fbe207c6",
+            "location": "external",
+            "note": "lifter source (bytes not recorded)"
+          },
+          {
+            "path": "/tmp/ljfix/tree/build/x64lang",
+            "bytes": 15211168,
+            "sha256": "6577fbf3ae590479f7c1633502ae5b6612564982829a61a6f03068ee3c31efd2",
+            "location": "external",
+            "note": "patched lifter binary that produced the IR (base snapshot + the five patches, including the setjmp/longjmp return-stack reconciliation)"
+          },
+          {
+            "path": "tools/x64lang/patches/flat-call-stack.patch",
+            "bytes": 18900,
+            "sha256": "6c872857bc4ebbec1453f042085ead5a300f280d8fd42a6ec41360e224000dad",
+            "location": "repo",
+            "note": "musttail call/ret stack so the lifter can emit preemption points; required by preempt-sched"
+          },
+          {
+            "path": "tools/x64lang/patches/preempt-sched.patch",
+            "bytes": 94915,
+            "sha256": "9d3033dcbd557f1bc89c0ea69e3b69d1afe3724e66377e149743a55916efa0a5",
+            "location": "repo",
+            "note": "applies after flat-call-stack; periodic scheduler, SIGALRM wall timer, per-task return stacks, setjmp/longjmp return-stack reconciliation (@x64_ljsave; a longjmp resumes a frame whose abandoned call chain never popped the return stack), the uname(63) syscall, and the fork fix (syscall result published after the flat-unwind check)"
+          },
+          {
+            "path": "tools/x64lang/patches/msg-sendmsg-recvmsg.patch",
+            "bytes": 15424,
+            "sha256": "04d33f9cd425489e03166e503402f93219817a63b2d0e7ad545543380fafc47f",
+            "location": "repo",
+            "note": "applies after the baseline; implements sendmsg(46)/recvmsg(47)"
+          },
+          {
+            "path": "tools/x64lang/patches/sigframe-rsp-parity.patch",
+            "bytes": 4843,
+            "sha256": "5f116d8a7704eece618380643b5c3654ff3c7ec49d7aa61b88d4dd7935317d61",
+            "location": "repo",
+            "note": "applies after msg-sendmsg-recvmsg; rt_sigframe %rsp parity"
+          },
+          {
+            "path": "tools/x64lang/patches/signal-engine.patch",
+            "bytes": 33149,
+            "sha256": "33d215d60f524f8a8b595307d249aaca174e3696a41154d929a68ed4491a3565",
+            "location": "repo",
+            "note": "already applied in the baseline snapshot"
+          },
+          {
+            "path": "tools/x64lang/build-guest-fast.sh",
+            "bytes": 17327,
+            "sha256": "bdc9b35d026f7405391ee4f48011acf928d20aaa4bd78f6717d405caad716076",
+            "location": "repo",
+            "note": "incremental builder; --preempt maps to -DX64_PREEMPT=1 -DX64_FLAT_CALL=1 and adds -mtail-call when the IR has musttail; --split 0 is part of this recipe (llvm-split rejects the flat musttail shape)"
+          }
+        ]
+      },
+      "superseded": [
+        {
+          "bytes": 11060056,
+          "sha256": "3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb",
+          "note": "asyncify-era guest (shipped until 2026-12-05): same source and patches, lifted without --preempt and instrumented by wasm-opt --asyncify; kept for comparison, cannot fork under the flat scheduler"
+        },
+        {
+          "bytes": 11058873,
+          "sha256": "d30b3f46d5b1ee8be7e492eab6721298ee515b6a0fb4f7ed2ba89cf627c8fe08",
+          "note": "pre-sendmsg/sigframe signal-engine build"
+        },
+        {
+          "bytes": 11060056,
+          "sha256": "5abdf9fc207da1f0bf7e508fd3708d5d6d564184ec2b32dde39c09daf82fa189",
+          "note": "sendmsg/recvmsg only, before sigframe parity"
+        },
+        {
+          "bytes": 10586959,
+          "sha256": "9dcaf0927640a8cc58c29f7e6bf5cd6b0bad401bfdd5e5b67e4c8c33e87bbe53",
+          "note": "soft-MMU final-tree rebuild, pre-DNS"
+        },
+        {
+          "bytes": 9308932,
+          "sha256": "3b2cb3eb55b5aa2886323199fba09545dbd370ff623f4b112a83a994ba0934c8",
+          "note": "first soft-MMU guest with the stack-pad fix"
+        }
+      ]
+    },
+    {
+      "id": "guest-x64-alpine-agent-gz",
+      "path": "web/x64-alpine/build/uya-agent-tui.wasm.gz",
+      "bytes": 15769072,
+      "sha256": "413d1823fc3de6738f7a95992808e0e5c6a8fdb826c8765a4438997125e38762",
+      "what": "uya-agent TUI module, gzip -9 -n of the 172,940,902 B lifted wasm (agent profile: argv/env imports, soft MMU, no fork)",
+      "expands_to": {
+        "path": "build/uya-agent-tui.wasm",
+        "bytes": 172940902,
+        "sha256": "5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067",
+        "note": "inflated from the shipped .gz; the raw module is not committed (above GitHub's 100 MiB per-file limit)"
+      },
+      "record": {
+        "source_tree": "/tmp/x64lang-jump = canonical x64lang tree + tools/x64lang/patches/callseed.patch + tools/x64lang/patches/jump-table.patch",
+        "source_commit": "canonical x64lang main 0e7770b760855a3700b4a21e37e368e04a0411ee plus the two patches; runtime/argv-env variant under /tmp/argv-env/x64lang/wasm",
+        "toolchain": "clang/wasm-ld 19.1.4 (Deepin, /usr/lib/llvm-19/bin), node v24.13.1",
+        "build_command": "sh tools/x64lang/build-guest-fast.sh --ir /tmp/x64lang-jump/agent.ll --out uya-agent-tui.wasm --agent --opt O1 --split 16 --jobs 8 --gzip --cache-dir /tmp/jump-relift/cache --runtime-dir /tmp/argv-env/x64lang/wasm --wait",
+        "measured": "link 1175 s (wasm 172,940,902 B, gz 15,769,072 B); lift --lift-all --soft-mmu 275 s",
+        "inputs": [
+          {
+            "path": "/tmp/x64lang-jump/agent.ll",
+            "bytes": 1647181963,
+            "sha256": "7e4bd4cb002bcec37cb5cd83cf248436e6ca3c31adf92df841781bfedc870b97",
+            "location": "external",
+            "note": "lifted agent IR (--lift-all --soft-mmu)"
+          },
+          {
+            "path": "/tmp/x64lang-jump/build/x64lang",
+            "bytes": 0,
+            "sha256": "f880d556eda2b68833b32c67c19bbeb1a282c1bf3da3860aa25520f36213c1c1",
+            "location": "external",
+            "note": "lifter binary for the jump-table build"
+          },
+          {
+            "path": "/tmp/argv-env/x64lang/wasm/x64_runtime.c",
+            "bytes": 148456,
+            "sha256": "aaf1c57914e107ccbac27d7aca5fc30461f648a7e8b84e997788b2a7e968dae8",
+            "location": "external",
+            "note": "agent-profile runtime (X64_HOST_ARGV argv/env variant)"
+          },
+          {
+            "path": "/tmp/argv-env/x64lang/wasm/x64_mmu.c",
+            "bytes": 168906,
+            "sha256": "c99fa0ce2b9bef231453336cdca8cf9ade1d4be41d5fe838ccf8612e2945f01a",
+            "location": "external",
+            "note": "same soft MMU source as the guest"
+          },
+          {
+            "path": "tools/x64lang/patches/callseed.patch",
+            "bytes": 43064,
+            "sha256": "bc004ffea1901af6f664b259285464c525a74d84ec1cb44f77a1cbd7ce43d7bc",
+            "location": "repo",
+            "note": "call-target seeding (first half of the agent lift fixes)"
+          },
+          {
+            "path": "tools/x64lang/patches/jump-table.patch",
+            "bytes": 31929,
+            "sha256": "02eb82c3c29b49fda2e55539f50d678397e2569d0c32b48595000a6e0d0ddafc",
+            "location": "repo",
+            "note": "relative-32 jump-table seeding (fixes the reason-4 trap at 0x8837c0)"
+          },
+          {
+            "path": "tools/x64lang/patches/argv-env.patch",
+            "bytes": 4536,
+            "sha256": "e845ff373ca9df2d5553b25c91b6fbdb2d23390b9c3291e43ac4977ab7a61ae6",
+            "location": "repo",
+            "note": "host argv/env imports used by the agent module"
+          },
+          {
+            "path": "tools/x64lang/build-guest-fast.sh",
+            "bytes": 17327,
+            "sha256": "bdc9b35d026f7405391ee4f48011acf928d20aaa4bd78f6717d405caad716076",
+            "location": "repo",
+            "note": "same builder as the guest; the builder’s later edits only add the --preempt and --split-0 handling, and the agent module is built with neither, so this artifact is unaffected by the revision bump (the .gz is not rebuilt here)"
+          }
+        ]
+      },
+      "superseded": [
+        {
+          "bytes": 11267624,
+          "sha256": "1f63000199096873dfea1bf0211a69b24b009b169f10df3824d121391c783f43",
+          "note": "pre-jump-table soft-MMU agent (expanded 115,719,512 B, sha 6bae96fa…)"
+        },
+        {
+          "bytes": 10074581,
+          "sha256": "71d6e3a587aa962dfff89f6d287ea4a4e8add9e4db6b5208893dc41a44a1cc6f",
+          "note": "first live-ELF soft-MMU agent"
+        }
+      ]
+    },
+    {
+      "id": "kernel-c6os-wasm",
+      "path": "web/x64-alpine/c6os/build/wasm-load/c6os.wasm",
+      "bytes": 540161,
+      "sha256": "f89e9a747562b760b20c3a49989e3d35bd48c3e23a094be2e40c6bc5ff14f998",
+      "what": "c6os wasm kernel used by the page (wasm-load flavor: kernel + port/wasm + abi/wasm-linux syscall layer)",
+      "record": {
+        "source_tree": "this repository: kernel/, port/wasm/, abi/wasm-linux/, tests/wasm/wasm_load_main.c6 (built by the Makefile rule for $(WASM_LOAD_BUILD)/c6os.wasm)",
+        "source_commit": "58aa947 (dynamic per-process/object tables, guest-pointer validation, on-demand linear memory)",
+        "toolchain": "c6 0.6.7 (sha256 73cd1078b1527d1290a940c945466970d450cc8f387edc503da4f13f36823199) at ~/.local/bin/c6, wasm-ld/clang 19.1.4 (/usr/lib/llvm-19/bin). The saved older compiler on this host is ~/.c6os/bin/c6.bak, c6 0.6.3 (TinyCC 0.9.28rc, sha256 e07e5a87315f4f8fa5eacfc3305e0b124dea16358eafac3fac9151f581e8f0df).",
+        "build_command": "make build/wasm-load/c6os.wasm WASM_C6=/home/winger/.c6os/bin/c6.bak",
+        "measured": "reproducible from the committed tree: `make check-clean-tree-build` extracts exactly the tracked files and rebuilds in 0.60 s to the byte-identical 540,161 B / f89e9a74… artifact (see tools/ci/check-clean-tree-build.mjs). The kernel reads the hand-written IR abi/wasm-linux/wasm_mem.ll (memory.size/memory.grow); it is a tracked source, and `make check-tracked-inputs` fails if any build input is untracked or ignored.",
+        "inputs": [
+          {
+            "path": "abi/wasm-linux/wasm_mem.ll",
+            "sha256": "cad4de92ff9c02defe477faf93e770d58949705269a5626e933012fd69abfdb0"
+          }
+        ]
+      },
+      "superseded": []
+    },
+    {
+      "id": "image-manifest",
+      "path": "web/x64-alpine/image/manifest.json",
+      "bytes": 71879,
+      "sha256": "c7722ca87b34680aaff29fb7db26a4e6e30d3289b445f5f1ef605e26eb46f62e",
+      "what": "c6os-x64-alpine-image/1 manifest (520 entries) for the Alpine 3.22.8 minirootfs used by the page VFS",
+      "record": {
+        "source_tree": "official alpine-minirootfs-3.22.8-x86_64 tar.gz",
+        "source_commit": "sourceSha256 2d7f46af9b7e86ad64ebeba3fe9b75b62dd5b259e708afb2ab21268f627696e5 (recorded in the manifest itself)",
+        "toolchain": "node v24.13.1 image packer; container/document shape owned by web/x64-alpine/web/image-firmware.mjs",
+        "build_command": "the packer writes manifest.json (format c6os-x64-alpine-image/1, entries sorted depth-first) plus image.bin = every regular file's bytes concatenated in entry order; manifest.generatedAt = 2026-12-03T17:40:05.465Z",
+        "measured": "manifest.blobBytes (8,297,278) equals the image.bin size on disk; verified by the page's own image loader and by the checker",
+        "inputs": [
+          {
+            "path": "web/x64-alpine/image/manifest.json",
+            "bytes": 71879,
+            "sha256": "c7722ca87b34680aaff29fb7db26a4e6e30d3289b445f5f1ef605e26eb46f62e",
+            "location": "repo",
+            "note": "self-pin: the manifest is both an artifact and the image's index"
+          }
+        ]
+      },
+      "superseded": []
+    },
+    {
+      "id": "image-blob",
+      "path": "web/x64-alpine/image/image.bin",
+      "bytes": 8297278,
+      "sha256": "64327505bcfc30c828e68a3f1015f269ff50645747dd6803887eb0fcd521e7b1",
+      "what": "Alpine minirootfs image blob addressed by image/manifest.json (entry offsets)",
+      "record": {
+        "source_tree": "same alpine-minirootfs-3.22.8-x86_64 tar.gz as image-manifest",
+        "source_commit": "sourceSha256 2d7f46af9b7e86ad64ebeba3fe9b75b62dd5b259e708afb2ab21268f627696e5",
+        "toolchain": "node v24.13.1 image packer",
+        "build_command": "concatenate every regular file in manifest entry order (offsets/bytes in the manifest), no compression",
+        "measured": "8,297,278 B = manifest.blobBytes",
+        "inputs": []
+      },
+      "superseded": []
+    }
+  ],
+  "applet_manifest": {
+    "artifact": "guest-x64-alpine-busybox",
+    "probe_argv": [
+      "busybox",
+      "--list"
+    ],
+    "count": 48,
+    "applets": [
+      "ash",
+      "busybox",
+      "cat",
+      "clear",
+      "cut",
+      "date",
+      "df",
+      "dmesg",
+      "du",
+      "echo",
+      "env",
+      "false",
+      "find",
+      "free",
+      "grep",
+      "gzip",
+      "head",
+      "ifconfig",
+      "kill",
+      "less",
+      "ls",
+      "mkdir",
+      "mount",
+      "nc",
+      "nslookup",
+      "ping",
+      "printf",
+      "ps",
+      "pwd",
+      "rm",
+      "sed",
+      "sh",
+      "sleep",
+      "sort",
+      "stat",
+      "tail",
+      "tar",
+      "top",
+      "touch",
+      "tr",
+      "true",
+      "uname",
+      "uptime",
+      "vi",
+      "wc",
+      "wget",
+      "which",
+      "xargs"
+    ],
+    "not_built_in": [
+      "awk",
+      "base64",
+      "bzip2",
+      "chmod",
+      "chown",
+      "cp",
+      "curl",
+      "dd",
+      "diff",
+      "hostname",
+      "id",
+      "ln",
+      "mktemp",
+      "mv",
+      "netstat",
+      "nproc",
+      "route",
+      "sha256sum",
+      "telnet",
+      "tftp",
+      "udhcpc",
+      "unzip",
+      "xz"
+    ],
+    "note": "`curl` is provided as the /usr/bin/curl POSIX-sh wrapper plus the $ENV-injected curl() function, not as a BusyBox applet; `nproc` is absent, so /proc/cpuinfo is probed with `grep -c '^processor'`."
+  },
+  "published_tables": [
+    {
+      "path": "web/x64-alpine/README.md",
+      "mode": "generated",
+      "kind": "artifacts",
+      "begin": "<!-- provenance:table:begin -->",
+      "end": "<!-- provenance:table:end -->"
+    },
+    {
+      "path": "web/x64-alpine/README.md",
+      "mode": "generated",
+      "kind": "applets",
+      "begin": "<!-- provenance:applets:begin -->",
+      "end": "<!-- provenance:applets:end -->"
+    },
+    {
+      "path": "docs/x64lang-soft-mmu-page.md",
+      "mode": "generated",
+      "kind": "artifacts",
+      "begin": "<!-- provenance:table:begin -->",
+      "end": "<!-- provenance:table:end -->"
+    },
+    {
+      "path": "docs/c6os-x4d-real-process.md",
+      "mode": "watch"
+    }
+  ],
+  "cross_checks": [
+    {
+      "file": "tools/wasm-browser/build-x64-alpine.mjs",
+      "needles": [
+        "expandedBytes: 172940902",
+        "expandedSha256: '5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067'"
+      ],
+      "why": "the dist builder independently pins the agent gz expansion; the two copies must agree"
+    }
+  ]
+}
+```
+<!-- provenance:json:end -->
+
+## Artifact records
+
+Each record above answers the four questions the audit requires — which source
+tree, which toolchain, which exact command, which inputs — for the artifact it
+describes.  Two facts are worth repeating here because they are load-bearing:
+
+- **The shipped guest and agent are not reproducible from the canonical
+  x64lang tree.**  `~/x64lang` on this host is `main` at
+  `0e7770b760855a3700b4a21e37e368e04a0411ee`; it has no `wasm/x64_mmu.c` and
+  `grep -c X64_SOFT_MMU wasm/x64_runtime.c` is `0`.  The builds above used
+  content-pinned snapshots (`/tmp/sig-verify/base/x64lang`, `/tmp/x64lang-jump`,
+  `/tmp/argv-env/x64lang`) whose files are pinned by sha256 in the records.
+  The guest recipe below is the one that actually reproduces the shipped
+  `busybox-sh-uya.wasm` today.
+- **The shipped kernel is from a different source generation.**  The
+  `known_mismatch` block is a named warning, not a silent pass: a clean build
+  of the committed tree yields `1e6da699…`, the shipped file is
+  `77d27fc9…`.  The integrator re-pins after the in-flight
+  `abi/wasm-linux/*` work lands.
+
+### Guest rebuild recipe (reproduces the shipped bytes)
+
+```sh
+# 1. baseline: /tmp/sig-verify/base/x64lang (wasm/x64_runtime.c dd4a2f31…,
+#    wasm/x64_mmu.c c99fa0ce…, built lifter build/x64lang 710f6581…)
+# 2. patch series on that snapshot, in this order:
+patch -p1 < tools/x64lang/patches/softmmu-ceiling-windows.patch
+patch -p1 < tools/x64lang/patches/flat-call-stack.patch
+patch -p1 < tools/x64lang/patches/preempt-sched.patch          # 9d3033dc…
+patch -p1 < tools/x64lang/patches/msg-sendmsg-recvmsg.patch     # 04d33f9c…
+patch -p1 < tools/x64lang/patches/sigframe-rsp-parity.patch     # 5f116d8a…
+#    (signal-engine.patch, 33d215d6…, is already applied in the snapshot;
+#     ctxswitch-setcontext.patch is a separate wasm-EH series, not part of this
+#     chain — see docs/x64lang-context-switch.md)
+# 3. lift and link from the patched tree (no asyncify stage any more):
+<patched tree>/build/x64lang /tmp/guest-tty/busybox-tty-lift.elf \
+    -o /tmp/fold/busybox-p.ll --lift-all --soft-mmu --preempt \
+    --preempt-block 256 --preempt-retstack 65536 --no-cache
+sh tools/x64lang/build-guest-fast.sh \
+  --ir /tmp/fold/busybox-p.ll \
+  --out web/x64-alpine/build/busybox-sh-uya.wasm \
+  --opt O1 --split 0 --jobs 8 \
+  --runtime-dir <patched tree>/wasm --preempt
+```
+
+`--split 0` is mandatory: `llvm-split` rejects `musttail call void
+@__x64_call(i64, ptr)` on the flat call stack, and the builder salts its
+object-cache keys with the raw `--split` argument, so any other value produces
+a functionally equivalent but byte-different module.  The whole chain was rerun
+from the snapshot above while landing the `@x64_ljsave` fix: the five patches
+apply cleanly in that order, the rebuilt lifter is 15,211,168 B /
+`6577fbf3…`, the runtime is `7e0859b3…`, the relift is 113,531,711 B /
+`bea018ef…`, and a relink off the cached IR object reproduces the shipped
+11,346,722 B / `a71cb6bd…` byte for byte in 5.0 s.
+
+### Agent rebuild recipe
+
+```sh
+# lift the native uya-agent with the jump-table-patched lifter
+/tmp/x64lang-jump/build/x64lang <uya-agent ELF> --lift-all --soft-mmu \
+  -o /tmp/x64lang-jump/agent.ll --stats
+sh tools/x64lang/build-guest-fast.sh \
+  --ir /tmp/x64lang-jump/agent.ll \
+  --out uya-agent-tui.wasm \
+  --agent --opt O1 --split 16 --jobs 8 --gzip \
+  --cache-dir /tmp/jump-relift/cache \
+  --runtime-dir /tmp/argv-env/x64lang/wasm --wait
+```
+
+The lift takes 275 s and the link 1175 s (1.65 GB IR); `--gzip` writes the
+`gzip -9 -n` delivery copy the page fetches.  The raw module is never
+committed.
+
+### Kernel
+
+```sh
+make build/wasm-load/c6os.wasm C6_ROOT="$HOME/c6" \
+     WASM_CLANG=/usr/lib/llvm-19/bin/clang
+```
+
+This is the command CI would need to reproduce the kernel; it is not part of
+the provenance gate (the gate only *reports* that the committed tree and the
+shipped image are different generations).
+
+## Superseded pins
+
+`superseded` entries are history, not claims: they exist so the checker and
+reviewers can recognise an old digest.  `docs/c6os-x4d-real-process.md` still
+publishes one of them (`1f630001…`, the pre-jump-table agent gz) and is listed
+as `mode: "watch"` because it is outside this record's edit scope; the checker
+reports it as a named warning until that file is re-pinned.

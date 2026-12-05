@@ -67,6 +67,49 @@
 	}
 	#upload-label:focus-within { outline: 1px dotted currentColor; }
 	#upload-status { color: var(--dim); }
+	/* Host-directory mount control: a plain button (unlike the upload label it
+	 * is not a file input) because showDirectoryPicker() needs a click. */
+	#hostdir { display: inline-flex; align-items: center; gap: 6px; }
+	/* The mount point is editable: /host is only the default.  The input is
+	 * sized to the path (about 14 characters) and rejects nothing on its own --
+	 * validation reports a precise reason in #hostdir-status. */
+	#hostdir-point {
+		font: inherit;
+		font-size: 12px;
+		width: 14ch;
+		color: var(--fg, #ddd);
+		background: rgba(255, 255, 255, 0.06);
+		border: 1px solid rgba(255, 255, 255, 0.18);
+		border-radius: 3px;
+		padding: 1px 4px;
+	}
+	#hostdir-point:focus { outline: 1px solid var(--accent); }
+	#hostdir-status[data-bad="1"] { color: #ff9c6b; }
+	#hud .hudbtn {
+		font: inherit;
+		font-size: 12px;
+		color: var(--accent);
+		background: none;
+		border: 0;
+		padding: 0;
+		cursor: pointer;
+		border-bottom: 1px dotted currentColor;
+	}
+	#hud .hudbtn:hover { color: #fff; }
+	#hud .hudbtn[hidden] { display: none; }
+	#hostdir-status { color: var(--dim); }
+	/* Liveness notice: visible while the guest has typed bytes it is not
+	 * reading (a CPU-bound command that never syscalls, or a Worker the
+	 * browser suspended/terminated), and also when the guest process tree is
+	 * gone (a pid-1 fault): a FAILED page must still offer the restart.  See
+	 * checkLiveness()/setGuestFault() in page.js. */
+	#wedge { color: #e5e510; }
+	#wedge[hidden] { display: none; }
+	/* Supervised events: what the supervisor Worker measured from its own
+	 * thread while this one could not run (a page-thread stall, or a guest
+	 * stall inside one).  Dim, because it is a report, not a live alarm. */
+	#supervisor { color: var(--dim); }
+	#supervisor[hidden] { display: none; }
 	#term {
 		position: fixed;
 		inset: 30px 0 0 0;
@@ -85,6 +128,121 @@
 		color: #ffb3b3;
 		font-size: 13px;
 		white-space: pre-wrap;
+	}
+	/* Boot loader.  This block is static markup, not injected by page.js, so
+	   it is on screen at the very first paint — before any wasm byte is
+	   fetched or compiled.  It covers the terminal (so nothing can be typed
+	   into a guest that does not exist yet) and page.js hides it on the first
+	   guest byte, i.e. when the shell prompt really appears.  The rows/phases
+	   are filled in by web/load-progress.mjs (one animation-frame update at a
+	   time); everything here only has to look sane while empty. */
+	#boot-loader {
+		position: fixed;
+		inset: 30px 0 0 0;
+		z-index: 4;
+		display: flex;
+		justify-content: center;
+		align-items: flex-start;
+		overflow: auto;
+		padding: 6vh 16px 24px;
+		background: radial-gradient(1200px 620px at 50% -12%, #131a24, #0b0e13 72%);
+		font-size: 13px;
+		line-height: 1.5;
+	}
+	#boot-loader[hidden] { display: none; }
+	.boot-box { width: min(780px, 100%); }
+	.boot-head {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 12px;
+		margin-bottom: 10px;
+		font-size: 14px;
+		color: var(--fg);
+	}
+	.boot-title { letter-spacing: .02em; }
+	.boot-elapsed { color: var(--dim); font-variant-numeric: tabular-nums; }
+	.boot-phases { list-style: none; margin: 0 0 12px; padding: 0; color: var(--dim); }
+	.boot-phases li { display: flex; align-items: baseline; gap: 8px; }
+	.boot-phases .boot-ico { width: 1.1em; color: #45505f; }
+	.boot-phases .boot-phasems { margin-left: auto; color: #66707f; font-variant-numeric: tabular-nums; }
+	.boot-phases li.active { color: var(--accent); }
+	.boot-phases li.active .boot-ico { animation: bootpulse 1.1s ease-in-out infinite; }
+	.boot-phases li.done { color: #7fbf9f; }
+	.boot-phases li.done .boot-ico { color: #23d18b; }
+	.boot-assets { list-style: none; margin: 0; padding: 0; border-top: 1px solid #1d2430; }
+	.boot-assets li {
+		display: grid;
+		grid-template-columns: minmax(150px, 240px) minmax(90px, 1fr) auto;
+		gap: 10px;
+		align-items: center;
+		padding: 5px 0;
+		border-bottom: 1px solid #131a22;
+		color: var(--dim);
+	}
+	.boot-assets li.active, .boot-assets li.done { color: var(--fg); }
+	.boot-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.boot-bar { position: relative; display: block; height: 8px; border-radius: 4px; background: #1a2029; overflow: hidden; }
+	.boot-bar i { position: absolute; top: 0; bottom: 0; left: 0; width: 0; background: linear-gradient(90deg, #2472c8, #9ecbff); }
+	.boot-bar.indet i { width: 34%; animation: bootslide 1.2s ease-in-out infinite; }
+	.boot-bar.done i { background: #23d18b; }
+	.boot-num { color: #66707f; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+	.boot-assets li.done .boot-num { color: #7fbf9f; }
+	.boot-foot { margin-top: 10px; color: #66707f; }
+	.boot-error {
+		margin-top: 14px;
+		padding: 10px 12px;
+		background: #2a1114;
+		border: 1px solid #f14c4c;
+		color: #ffb3b3;
+	}
+	.boot-error[hidden] { display: none; }
+	.boot-error-title { color: #ff8a8a; margin-bottom: 4px; }
+	.boot-error-url { color: #ffd7d7; word-break: break-all; }
+	.boot-error-detail { color: #d79a9a; margin: 4px 0 8px; word-break: break-word; }
+	.boot-retry {
+		font: inherit;
+		padding: 3px 14px;
+		color: #0b0e13;
+		background: #9ecbff;
+		border: 0;
+		border-radius: 3px;
+		cursor: pointer;
+	}
+	.boot-retry[hidden] { display: none; }
+	.boot-retry[disabled] { opacity: .55; cursor: progress; }
+	@keyframes bootslide { 0% { transform: translateX(-40%); } 100% { transform: translateX(300%); } }
+	@keyframes bootpulse { 50% { opacity: .35; } }
+	@media (prefers-reduced-motion: reduce) {
+		.boot-bar.indet i { animation: none; width: 34%; }
+		.boot-phases li.active .boot-ico { animation: none; }
+	}
+	/* Terminal cursor blink.  xterm 6's DOM renderer blinks by animating the
+	   cursor cell's `background-color` and `color` (it injects
+	   `@keyframes blink_block_<term> { 0% {...} 50% {...} }` and
+	   `animation: blink_block_<term> 1s step-end infinite`).  Neither property
+	   is compositor-animatable, so Chrome ticks that animation on the main
+	   thread and recalculates style on *every* frame: an idle, focused
+	   terminal paid ~60 style recalcs/s and ~10 CPU points for a blink that
+	   really only changes twice a second.
+
+	   This rule replaces that animation with an opacity animation, which the
+	   compositor runs on its own; idle style recalcs drop to zero.  `steps(1)`
+	   keeps it a hard on/off square wave (a real terminal never fades),
+	   `1.06 s` is ~530 ms lit / ~530 ms dim, and `will-change: opacity` keeps
+	   the cell on its own compositor layer between frames.  `!important`
+	   wins over xterm's injected rule, which is inserted after this sheet.
+
+	   The selector deliberately keeps xterm's `.xterm-cursor-blink` class:
+	   that class is the renderer's own "terminal is focused" signal (it is
+	   removed when the textarea blurs, leaving `cursorInactiveStyle:
+	   'outline'` static) and the page's probe keys `animated` off it.  The
+	   page's `armCursorBlink()` policy still owns *whether* the class is
+	   applied at all (off before the shell prompt, off while hidden). */
+	@keyframes c6os-cursor-blink { 50% { opacity: 0; } }
+	.xterm .xterm-cursor.xterm-cursor-blink {
+		animation: c6os-cursor-blink 1.06s steps(1) infinite !important;
+		will-change: opacity;
 	}
 </style>
 </head>
@@ -113,10 +271,54 @@
 			accept=".c6img,.c6img.gz,.gz,application/gzip"
 			aria-label="upload c6os firmware image"></label>
 	<a id="full-tools" href="./full/index.html" title="Full-feature 48-applet wasm32 Alpine BusyBox shell (alternate route)">full tools</a>
+	<!-- Host directory mount (File System Access API, Chromium/Edge desktop).
+	     The button asks the user for ONE local directory with read-write
+	     access; page.js hands the handle to the guest Worker, which mounts it
+	     at /host.  The guest can then ls/cat/mkdir/mv/rm inside that directory
+	     and nowhere else; no file is ever uploaded to a server.  The unmount
+	     button only appears while a directory is mounted. -->
+	<span id="hostdir">
+		<input id="hostdir-point" type="text" value="/host" spellcheck="false"
+			autocomplete="off" aria-label="挂载点 mount point"
+			title="挂载点（默认 /host）：绝对路径，不能是 /，不能以 / 结尾，不能含 // 或 . / ..，不能嵌套在已有挂载里；镜像里已有内容的目录（如 /etc）会被拒绝。"/>
+		<button id="hostdir-open" type="button" class="hudbtn"
+			title="在里面输入的挂载点处挂载你选的本地目录（读写，File System Access API）。客机只能读写这一个目录内的文件，不会上传到任何服务器。">打开本机目录…</button>
+		<button id="hostdir-remount" type="button" class="hudbtn" hidden
+			title="把已授权目录移动到上面输入的挂载点：不重新选目录、不重新申请权限。">更改挂载点</button>
+		<button id="hostdir-unmount" type="button" class="hudbtn" hidden
+			title="卸载：客机立即失去对这个本地目录的访问。">卸载</button>
+		<span id="hostdir-status"></span>
+	</span>
+	<span id="wedge" hidden>
+		<span id="wedge-text"></span>
+		<button id="wedge-restart" type="button" class="hudbtn"
+			title="终止当前客机 Worker 并用同一镜像重新启动它。只在客机确实不读输入、或客机进程已经退出时使用：正在跑的命令会丢失。">重启客机</button>
+	</span>
+	<!-- Written from `supervisor-event` messages: the dedicated supervisor
+	     Worker watches the same SAB from another thread, so it can report a
+	     stall of *this* thread (or of the guest during one) that the page
+	     itself could not have noticed.  See supervisor.js. -->
+	<span id="supervisor" hidden></span>
 	<span id="isolation"></span>
 </div>
 <div id="term"></div>
 <div id="err"></div>
+<!-- Loading-progress overlay: static skeleton (visible at first paint, before
+     page.js runs); web/load-progress.mjs fills in the phase list, one row per
+     asset and the error/retry block.  `data-phase` mirrors the current phase
+     for machine readers/tests; page.js hides the whole overlay on the first
+     guest byte. -->
+<div id="boot-loader" data-phase="prepare" role="status" aria-live="polite" aria-busy="true">
+	<div class="boot-box">
+		<div class="boot-head">
+			<span class="boot-title">c6os · 正在加载内核 / 客户机 / 镜像</span>
+			<span class="boot-elapsed">0.0 s</span>
+		</div>
+		<ol class="boot-phases"></ol>
+		<ul class="boot-assets"></ul>
+		<div class="boot-foot">下载与解压进度按实测字节更新；编译与实例化没有可观测的进度，只报告耗时。</div>
+	</div>
+</div>
 <!-- GitHub Pages cannot send COOP/COEP; this registers itself only when the
      document is not already cross-origin isolated. -->
 <script src="./coi-serviceworker.js"></script>

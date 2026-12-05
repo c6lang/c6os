@@ -1,0 +1,113 @@
+# Required test gate for every push and pull request.
+#
+# The audit finding this workflow answers: the Pages deploy workflow built
+# web/dist, checked that seven files were non-empty and force-pushed — zero
+# tests, zero matrix, zero hash gate.  Nothing verified that the wasm the page
+# publishes is the wasm this tree builds, and nothing ran the Node suites that
+# already existed.  This workflow is that gate.
+#
+# It runs five steps, all on the committed tree (no web/dist staging, no
+# network):
+#
+#   1. `make check-node-suites` — the deterministic Node suites, invoked
+#      through tools/ci/run-node-suites.mjs, the SAME single list the Makefile
+#      uses, so the suite list cannot drift between CI and local runs.  Every
+#      suite boots the shipped artifacts (`--dist web/x64-alpine`,
+#      `GUEST=web/x64-alpine/build/busybox-sh-uya.wasm`) and prints its own
+#      runtime; the runner prints a per-suite table plus the total.
+#   2. `make check-wasm-provenance` — recomputes sha256 for the guest, the
+#      gzip-only agent (expanded), the kernel and the image pair, compares them
+#      with docs/PROVENANCE.md and with the tables published in the README and
+#      docs/x64lang-soft-mmu-page.md, and boots the guest to verify the
+#      48-applet manifest.  The shipped-kernel generation mismatch is a named
+#      warning (see docs/PROVENANCE.md), never a silent pass.
+#   3. `node tools/wasm-browser/check-pages-alpine.mjs` — the static Pages
+#      layout check (relative URLs, manifest/file hashes, licenses, HTTP 200s).
+#      It needs no browser and no network, so it runs in this job and fails
+#      loudly; there is no skip-with-message path.
+#   4. `make check-tracked-inputs` — every file the wasm builds read must be
+#      tracked-able: a build input matched by an ignore rule fails here, because
+#      `git add -A` cannot see it and the next fresh checkout silently loses it
+#      (the abi/wasm-linux/wasm_mem.ll bug: `.gitignore` line 7 `*.ll`).
+#   5. `make check-clean-tree-build` — build the kernel in a /tmp tree made only
+#      from tracked files and compare the sha256 with the shipped
+#      web/x64-alpine/c6os/build/wasm-load/c6os.wasm.  This needs the wasm32 c6
+#      compiler, which a plain ubuntu-latest runner does not carry; the script
+#      then prints one explicit `SKIP: no c6 compiler ...` line and exits 0
+#      (an environment gap is stated, never a silent pass of a wrong hash).
+#
+# KNOWN-RED / NOT YET IN THE GATE (explicit TODO, not a silent skip):
+#   - web/x64-alpine/tests/check-shell-agent.mjs is red on this tree
+#     (`counter ttyEchoBytes did not grow across TUI: 0 -> 0` after the agent
+#     starts; web/x64-alpine/web/tty-host.mjs is being changed).
+#   - web/x64-alpine/tests/check-full-page.mjs needs the /full/ arm of a staged
+#     web/dist.
+#   Both need headless Chromium.  Add a second job with
+#   `npx playwright install --with-deps chromium` (and CHROMIUM=<path>) once
+#   they are green; do not gate on them before that, and do not turn them into
+#   continue-on-error steps.  They are listed in KNOWN_RED inside
+#   tools/ci/run-node-suites.mjs with the same reasons.
+#
+# Measured locally on the tree this gate was added to (2026-12-05, Node
+# v24.13.1): 12 required suites in ~120 s (longest: check-vfs-fd-node 53 s,
+# check-ping-node 33 s), provenance ~2 s, pages layout 0.2 s.  The 30-minute
+# job timeout is headroom, not the expected budget.
+
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node-suites:
+    name: node 24 · suites · wasm provenance · pages layout
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Node version
+        run: node --version
+
+      # The single shared suite list: CI and `make check-node-suites` run the
+      # same file, so a suite can never be added to one and forgotten in the
+      # other.  Known-red Chromium suites are printed as SKIP(todo) with their
+      # reasons by the runner.
+      - name: Deterministic Node suites
+        run: make check-node-suites
+
+      - name: Wasm artifact provenance
+        run: make check-wasm-provenance
+
+      # Every input the wasm builds read must survive a fresh checkout.  An
+      # input matched by .gitignore is invisible to `git add -A`, so it would
+      # vanish from the next clone (the abi/wasm-linux/wasm_mem.ll bug).
+      - name: Build inputs are tracked
+        run: make check-tracked-inputs
+
+      # Regression proof for the same class of bug: build the kernel from
+      # tracked files only and compare the bytes with the shipped artifact.
+      # Without the wasm32 c6 compiler the script prints an explicit SKIP line
+      # and succeeds; it never claims a match it did not compute.
+      - name: Clean-tree kernel build
+        run: make check-clean-tree-build
+
+      - name: Alpine Pages layout
+        run: node tools/wasm-browser/check-pages-alpine.mjs

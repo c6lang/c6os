@@ -5,6 +5,11 @@ build/
 *.elf
 *.bin
 *.ll
+# abi/wasm-linux/wasm_mem.ll is hand-written IR (memory.size/memory.grow) that
+# the kernel build reads; it is a tracked source, not a c6-emitted build
+# product.  Without this negation `git add -A` silently drops it and a fresh
+# checkout can no longer build c6os.wasm.
+!abi/wasm-linux/wasm_mem.ll
 *.map
 *.d
 __pycache__/

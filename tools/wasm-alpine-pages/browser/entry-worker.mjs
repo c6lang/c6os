@@ -9,7 +9,22 @@
  *      Alpine/BusyBox image into a fresh memfs volume;
  *   2. attaches the TTY rings (tty-state.mjs) so fd 0 blocks for page input
  *      and fd 1/2 flow-control terminal output;
- *   3. calls the UNMODIFIED tools/wasm-linux/linux-host.mjs runWasm() with
+ *   3. installs an app *once* and then runs it from a content-keyed OPFS store
+ *      (installer.mjs + app-store.mjs, docs/wasm-app-interrupt-options.md §9):
+ *      every verified entry is overlaid onto the read-only image at its guest
+ *      path before the shell starts, the image's own modules are instrumented
+ *      on first sight only (tools/wasm-browser/instrument-budget.mjs, one
+ *      env.__budget call per loop back edge) and persisted, and an app that
+ *      `apk add` writes into the guest VFS is instrumented at unpack time (the
+ *      fs-shim write hook) so its first execve is already a cache hit.  The
+ *      loader hook (linux-host.mjs options.instrument) answers execve from the
+ *      same store: a hit returns the stored bytes without touching the
+ *      rewriter, a stored `unsupported` refusal is never retried, and only a
+ *      module nobody has seen is rewritten, exactly once.  A module the
+ *      rewriter must reject (wasm exception handling would swallow the kill,
+ *      SIMD/GC are not decoded) keeps its original bytes and the tty watchdog
+ *      is its only recovery -- the page never claims otherwise;
+ *   4. calls the UNMODIFIED tools/wasm-linux/linux-host.mjs runWasm() with
  *      hostExec disabled, so /bin/sh, its applets, fork and execve are real
  *      wasm execution, not scripted text.
  *
@@ -27,9 +42,10 @@ import {
 	ttyColumns,
 	ttyRows,
 } from './tty-state.mjs';
-import { TTY_INDEX as I, attachTtyViews } from './tty-layout.mjs';
+import { TTY_INDEX as I, TTY_LAYOUT, attachTtyViews } from './tty-layout.mjs';
 import { createNetBridge } from './net-bridge.mjs';
 import { runWasm } from '../../wasm-linux/linux-host.mjs';
+import { createInstaller } from './installer.mjs';
 
 const startedAt = Date.now();
 
@@ -79,9 +95,10 @@ const WORKER_ENV = {
 	processShim: processShim.versions['wasm-alpine-pages'],
 };
 
-function post(message) {
+function post(message, transfer) {
 	try {
-		self.postMessage(message);
+		if (transfer && transfer.length) self.postMessage(message, transfer);
+		else self.postMessage(message);
 	} catch {
 		// A posting failure must not turn into a guest crash.
 	}
@@ -144,6 +161,20 @@ function publishStats(stats, force) {
 	if (!force && now - lastStatsAt < 120) return;
 	lastStatsAt = now;
 	post({ type: 'stats', ...stats, net: netStats(true), elapsedMs: now - startedAt });
+}
+
+/* Output wake (see OUT_NOTIFY in tty-layout.mjs): the page used to poll the
+ * OUT ring every 8 ms, which is a timer and stops in a hidden tab.  The tty
+ * layer calls the observer for every write/read, so this posts exactly one
+ * `tty-out` per page drain: 0 -> 1 here, the page clears it before it reads
+ * OUT_HEAD/OUT_TAIL.  A write that races the drain re-posts, so no wakeup is
+ * ever lost.  Deliberately unthrottled: one message is far cheaper than the
+ * ring scan the page would otherwise do on a timer. */
+function wakeOutput(ctrl) {
+	if (Atomics.load(ctrl, I.OUT_NOTIFY) === 0) {
+		Atomics.store(ctrl, I.OUT_NOTIFY, 1);
+		post({ type: 'tty-out' });
+	}
 }
 
 /* ---- image --------------------------------------------------------------- */
@@ -255,6 +286,76 @@ async function installImage(manifest, baseUrl) {
 	};
 }
 
+/* ---- the installer: store, overlay and installation-time instrumentation -- */
+
+/*
+ * `web/alpine` used to instrument every wasm binary of the just-installed image
+ * on every boot (once per Worker) and forget everything on reload: the guest
+ * root is memfs.  That is now an *installation* (docs/wasm-app-interrupt-
+ * options.md §9/§9.1):
+ *
+ *   - the image is installed raw;
+ *   - installer.boot() reads the OPFS store, verifies raw+instrumented shas,
+ *     repairs what is provably broken, and overlays every verified entry onto
+ *     the read-only image at its guest path BEFORE the shell starts;
+ *   - whatever the store did not cover is instrumented once, here — the
+ *     load-time first-sight path — and persisted as part of the same store
+ *     (`installer.instrumentImage`, same report shape as before);
+ *   - after that, every execve is answered from memory (zero rewriter calls),
+ *     and an `apk add`ed app is instrumented at unpack time by fs-shim's hook.
+ *
+ * The page (a free thread) is the writer of record for OPFS during the session:
+ * once runWasm() starts this Worker is one long synchronous call and cannot
+ * await anything.  At boot it still can, which is why verification and repair
+ * happen here.
+ *
+ * Created after the `start` message (it carries the store-ceiling seam) and
+ * before the image is installed, so the two fs hooks below always see it.
+ */
+let installer = null;
+
+fs.__setFileInstalledHook((path, bytes) => {
+	if (installer) installer.unpacked(path, bytes);
+});
+fs.__setFileRenamedHook((from, to) => {
+	if (installer) installer.renamed(from, to);
+});
+
+function storeMessage() {
+	const report = installer ? installer.report() : null;
+	if (!report) return null;
+	return {
+		available: report.available,
+		rev: report.identity.rev,
+		policy: report.identity.policy,
+		format: report.identity.format,
+		entries: report.entries,
+		overlaid: report.overlaid,
+		installed: report.installed,
+		rejected: report.rejected,
+		stale: report.stale,
+		invalidated: report.invalidated,
+		orphaned: report.orphaned,
+		unsupported: report.unsupported,
+		pending: report.pending,
+		bytes: report.bytes,
+		quota: report.quota,
+		quotaPolicy: report.quotaPolicy,
+		degraded: report.degraded,
+		maxBytes: report.maxBytes,
+		bootMs: report.bootMs,
+		hits: report.hits,
+		misses: report.misses,
+		rewrites: report.rewrites,
+		scans: report.scans,
+		passthrough: report.passthrough,
+		unpacked: report.unpacked,
+		refusals: report.refusals,
+		sticky: report.sticky,
+		puts: report.puts,
+	};
+}
+
 /* ---- main ---------------------------------------------------------------- */
 
 async function main() {
@@ -272,13 +373,21 @@ async function main() {
 	Atomics.store(ctrl, I.COLS, Math.max(20, Number(config.cols) || 80));
 	Atomics.store(ctrl, I.ROWS, Math.max(4, Number(config.rows) || 24));
 	Atomics.store(ctrl, I.GUEST_STATE, 0);
-	setTtyObserver((stats) => publishStats(stats, false));
+	setTtyObserver((stats) => {
+		wakeOutput(ctrl);
+		publishStats(stats, false);
+	});
 	post({
 		type: 'stage',
 		stage: 'tty-attached',
 		cols: ttyColumns(),
 		rows: ttyRows(),
 		sabBytes: config.sab.byteLength,
+		/* The page verifies these against its own import.  CTRL_BYTES grew
+		 * from 64 to 72 when OUT_NOTIFY/WORKER_BEAT were appended; a cached
+		 * half of the pair must fail loudly, not read the wrong words. */
+		ctrlInts: TTY_LAYOUT.ctrlInts,
+		ctrlBytes: TTY_LAYOUT.ctrlBytes,
 	});
 
 	/*
@@ -358,6 +467,64 @@ async function main() {
 		);
 	}
 
+	/*
+	 * The installer: verification, repair and overlay come first, and they run
+	 * after the probe above (which checks the bytes the manifest promised) so a
+	 * store overlay can never hide behind a "the image is fine" report.
+	 *
+	 * `boot()` is awaited, which is only possible here: after runWasm() starts
+	 * this Worker is one synchronous wasm call and cannot await anything. That
+	 * is exactly why OPFS writes during the session are the page's job.
+	 */
+	installer = createInstaller({
+		post: (message, transfer) => post(message, transfer),
+		maxStoreBytes: Number(config.storeMaxBytes) || 0,
+		/* ?storeRev= override: the acceptance gate stands in a different
+		 * instrumenter revision to prove invalidation happens exactly once. */
+		rev: Number(config.storeRev) || 0,
+	});
+	const storeReport = await installer.boot(manifest);
+	post({ type: 'stage', stage: 'store', store: storeMessage() });
+
+	/*
+	 * H1 + §9: instrument whatever the store did not already overlay.  On a
+	 * warm store this loop makes no rewriter call at all (every path is a
+	 * cache hit) — that is the "second boot rewrites nothing" measurement —
+	 * and on a cold one it is the load-time first-sight path, which is also
+	 * where a shipped image module gets persisted for the next boot.
+	 */
+	const budget = installer.instrumentImage(manifest);
+	post({
+		type: 'stage',
+		stage: 'budget',
+		budget: {
+			path: budget.path,
+			shell: budget.shell,
+			loops: budget.loops,
+			shellLoops: budget.shellLoops,
+			modules: budget.modules,
+			failures: budget.failures,
+			elapsedMs: budget.elapsedMs,
+			cached: budget.cached | 0,
+			/* The store report is re-sent here because instrumentImage() added
+			 * the image entries it just persisted; the page's HUD shows one
+			 * number, not one per stage. */
+			store: storeMessage(),
+		},
+	});
+	if (budget.path !== 'instrumented') {
+		/* A warning, not an error: the shell still runs.  The page needs to
+		 * know that only the tty watchdog covers this session, so it must not
+		 * offer the "kill that process" action -- nothing would consume it. */
+		post({
+			type: 'stage',
+			stage: 'budget-fallback',
+			warning: 'no loop instrumentation: ' + JSON.stringify(budget.failures) +
+				'; a spinning guest can only be recovered by terminating the Worker',
+			budget: { path: budget.path, failures: budget.failures },
+		});
+	}
+
 	__setGuestRoot('/');
 	Atomics.store(ctrl, I.GUEST_STATE, 1);
 	post({
@@ -371,11 +538,18 @@ async function main() {
 			env: GUEST_ENV,
 			hostExec: { enabled: false },
 			net: bridge.ready,
+			budget: budget.path,
+			budgetLoops: budget.loops,
+			storeEntries: storeReport.installed.length,
 		},
 	});
 
 	let rc = 1;
 	let error = null;
+	/* The loader fills this in for every module it instantiates (the shell and
+	 * anything a guest execve()s).  Reported in the exit message: by then the
+	 * cache has seen every binary this session actually ran. */
+	const budgetSink = {};
 	try {
 		rc = runWasm('/bin/sh', {
 			root: '/',
@@ -388,6 +562,12 @@ async function main() {
 			// Real AF_INET via the nested worker when its handshake succeeded;
 			// absent keeps the host's loopback-only datagram model.
 			net: bridge.net ?? undefined,
+			/* §9 install point (b)/(c): the loader asks the installer, which
+			 * answers from the store on a hit (no rewriter call), refuses a
+			 * sticky `unsupported` module without retrying, and rewrites a
+			 * module it has never seen exactly once. */
+			instrument: (bytes, path) => installer.execHook(bytes, path),
+			budgetSink,
 			verbose: false,
 		});
 	} catch (err) {
@@ -409,6 +589,19 @@ async function main() {
 		type: 'exit',
 		rc,
 		error,
+		budget: {
+			path: budget.path,
+			shell: budget.shell,
+			loops: budget.loops,
+			failures: budget.failures,
+			elapsedMs: budget.elapsedMs,
+			tty: ttyStats().budgetEdges,
+			/* What the execve-time loader did after boot (apk-installed apps). */
+			exec: budgetSink.exec || null,
+		},
+		/* The installer's post-run accounting: rewrites/scans/hits are the
+		 * numbers that prove a warm store did no work. */
+		store: storeMessage(),
 		stats,
 		net: finalNet,
 		hostStdout: __hostStdout(),

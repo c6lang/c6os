@@ -238,6 +238,43 @@ i64 linux_sig_pending(void);
 #define WASM_POLLHUP      0x0010u
 #define WASM_POLLNVAL     0x0020u
 
+/* ---- guest 指针校验（唯一入口；实现在 wasm_syscall.c6）-----------------
+ * 所有 syscall 的指针参数都必须经过这里，绝不裸解引用，也绝不 (u32) 截断
+ * i64 参数（高 32 位非 0 / 负数是 -EFAULT，不是"折成低地址"）。
+ *
+ *   wasm_guest_ptr(i64 value, u32 len)   1 = 可以安全读写 [value, value+len)
+ *   wasm_guest_range(u32 ptr, u32 len)   同上，但参数已经是确认过的 32 位偏移
+ *   wasm_guest_cstr(i64 value, u32 max)  >=0 = 字符串长度（不含 NUL），-1 = EFAULT
+ *
+ * 规则（全部返回 0/-1 => 调用方返回 -EFAULT；永不 trap、永不越窗、永不在
+ * 地址 0 写入）：
+ *   1. len == 0 时不解引用任何字节，任何指针（含 NULL）都通过 —— 与 Linux
+ *      的 read(fd, NULL, 0) == 0 一致；
+ *   2. len > 0 时 NULL（0）与任何 [0, WASM_GUEST_BASE) 的地址都拒绝：那是
+ *      内核的 data/BSS，不是 guest 缓冲区；
+ *   3. [value, value+len) 必须完整落在 [WASM_GUEST_BASE, WASM_MEM_LIMIT) 内；
+ *      算术不 wrap（先比 ptr 再比 len <= LIMIT - ptr，u32 减法）；
+ *   4. 高 32 位非 0（含负数）拒绝 —— 不做 32 位截断。
+ *
+ * 允许 NULL 的调用（在调用点显式判 NULL，不进 helper）：rt_sigaction 的
+ * act（NULL = 只查询，Linux 语义）和 oldact、rt_sigprocmask 的 set/old
+ * （两个都 NULL = 纯 no-op）、gettimeofday 的 tz、nanosleep 的 rem、
+ * prlimit64/setrlimit 的 new/old、set_tid_address 的 tidptr、
+ * set_robust_list 的 head、sendto 的 addr（addrlen==0 时）、recvfrom 的
+ * addr/addrlenp、madvise(len==0)、
+ * getrandom(len==0)、getdents64(count==0)。其余调用（pipe2 的 fds、getcwd
+ * 的 buf、openat 的 path、stat 的 buf …）NULL 一律 -EFAULT。
+ */
+i32 wasm_guest_ptr(i64 value, u32 len);
+i32 wasm_guest_range(u32 ptr, u32 len);
+i32 wasm_guest_cstr(i64 value, u32 max);
+
+/* 内核内部（非 guest）调用入口：指针是内核自己编译进来的地址，不做窗口
+ * 限制，只做 [0, WASM_MEM_LIMIT) 的 wrap 校验。唯一用户是
+ * tests/wasm/wasm_core_main.c6 的内核自测；宿主只能看到 linux_syscall /
+ * lx_syscall_wasm 两个**已校验**入口。 */
+i64 wasm_kernel_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5);
+
 /* ---- tty / ioctl（P6：TUI 页需要的终端语义）-------------------------- */
 /* Linux x86-64 的请求号，与 include/c6os/linux_abi.h、agent 的 term/tty.uya
  * 和我们自己的 web 页保持一致（三处抄错都会表现为「静默什么都不做」）。 */
@@ -358,11 +395,49 @@ typedef struct WasmStat {
 #define WASM_CLOCK_MONOTONIC 1
 
 /* ---- 32 位线性内存布局 ------------------------------------------------
- * 与 wasm-ld 的 --initial-memory 一致；栈由 lld 自己放在高位，
- * 这里的 WASM_STACK_TOP 只是给上层使用的 wasm 专用 32 位常量。
- * brk 从 1 MiB 起向上 bump；0x150000+ 留给 JS 宿主做跨内存拷贝暂存区。
+ * 与 wasm-ld 的 --initial-memory=2097152 一致。实测（build/wasm-load/
+ * c6os.wasm，见 tools/wasm-linux-abi/check-kernel-pointers.mjs）：
+ *
+ *   [0x0, 0x400)        零页（没有任何东西；旧 range_ok 允许往地址 0 写）
+ *   [0x400, ~0x500)     data/BSS（fd/对象表等静态状态）
+ *   [0x112d0, 0x212d0)  lld 预留的 64 KiB 栈（栈顶 __stack_pointer=0x212d0）
+ *   [0x180000, 0x200000) guest 指针窗口 = 宿主跨内存拷贝暂存区
+ *   [0x200000, ...)     bump arena（进程槽位表；memory.grow 从这里向上）
+ *
+ * 关键点：窗口起点 0x180000 在栈顶 0x212d0 **之上**，两者不重叠；窗口里
+ * 在启动时全是 0（check-kernel-pointers.mjs 断言这一点），所以 guest 指针
+ * 既读不到内核 data/BSS/栈，也写不坏它们。
+ *
+ * 下面的 WASM_STACK_TOP / WASM_BRK_* 只是给上层（guest 侧链接脚本提示）
+ * 用的 32 位常量，**不参与**窗口校验；brk 的地址由宿主翻译成暂存区。
+ *
+ * 注意：WASM_MEM_LIMIT 同时是窗口上界和 arena 起点，不是"线性内存上界"
+ * （memory.grow 会让实际内存超过它）。
  */
-#define WASM_MEM_LIMIT  0x200000u   /* 2 MiB 初始线性内存 */
+
+/* ---- guest 指针窗口（P0：内核永不信任 guest 指针）----------------------
+ * wasm 只有一条线性内存：内核的 data/BSS/栈和宿主拷进来的 guest 缓冲区住在
+ * 同一个地址空间。所以 syscall 的指针参数**不能**接受任意 [0, 2 MiB)：
+ * 那样 guest 传 0（NULL）或 0x1000（内核 BSS）都会被当成合法缓冲区，内核
+ * 会真的在地址 0 或自己的表上读写——静默损坏，比 trap 更糟。
+ *
+ * 唯一合法的窗口就是宿主桥的跨内存拷贝暂存区：
+ *
+ *   [WASM_GUEST_BASE, WASM_MEM_LIMIT) = [0x180000, 0x200000)
+ *
+ * 这是宿主的 A/B/C/S_DATA 暂存块（见 web/x64-alpine/web/adapter.mjs、
+ * web/host-worker.js、tools/wasm-host/imports.mjs、tools/wasm-run/
+ * run-wasm-load.js 与各 check-*.mjs）；所有宿主都把 guest 缓冲区拷到这里再
+ * 调 syscall，所以真实链路里窗口外的指针一个都不会出现。
+ *
+ * 校验只有一处：wasm_guest_ptr() / wasm_guest_range() / wasm_guest_cstr()
+ * （实现在 wasm_syscall.c6，语义见那里的注释）。内核自己编译进来的调用
+ * （tests/wasm/wasm_core_main.c6）走 wasm_kernel_syscall()，不做窗口限制：
+ * 那是内核代码，不是 guest 输入。
+ */
+#define WASM_GUEST_BASE 0x180000u   /* 宿主跨内存拷贝暂存区起点 */
+#define WASM_GUEST_SIZE 0x080000u   /* 512 KiB 窗口 */
+#define WASM_MEM_LIMIT  0x200000u   /* 2 MiB：初始线性内存 = 窗口上界 */
 #define WASM_BRK_BASE   0x100000u
 #define WASM_BRK_LIMIT  0x140000u
 #define WASM_STACK_TOP  0x1F0000u
@@ -370,7 +445,31 @@ typedef struct WasmStat {
 /* 描述符背后的"对象"表（dup/dup2 复制描述符、对象单独计引用；见
  * wasm_syscall.c6 的 fd 表注释）。 */
 #define WASM_OBJ_MAX    128u
-#define WASM_PROC_MAX   32u
+
+/* ---- 动态进程槽位表（原来的 WASM_PROC_MAX=32 已删除）------------------
+ * 每进程一行 fd 表（WASM_FD_MAX 项）+ 一行信号状态（处置/屏蔽/挂起）+
+ * 一条 pid->slot 映射，原先是 4 张按 WASM_PROC_MAX 定长的静态表，于是
+ * "第 33 个进程"（即使前 32 个早已退出）必然失败。现在：
+ *
+ *   - 表本身是 growable 的：首次用到 slot N 时按 2 倍扩到 > N（行是定长，
+ *     扩表 = 分配新表 + 8 字节粒度搬旧行，旧表留在 arena 里，因为 c6 没有
+ *     free；总开销 ≤ 2×最终表大小，见 wasm_syscall.c6 的 wasm_arena_alloc）；
+ *   - 表从 WASM_ARENA_BASE（= 初始 2 MiB 之后的第一个字节，原来就是栈顶，
+ *     从来不属于 data/BSS）向上 bump 分配，用 wasm 的 memory.grow 按页扩展
+ *     （指令由 abi/wasm-linux/wasm_mem.ll 手写提供，c6 没有对应 builtin）；
+ *   - 因此**并发进程数只受线性内存限制**，不再有 32 的硬上限；宿主回收
+ *     槽位后槽位号也不会无限增长（见 web/x64-alpine/web/adapter.mjs 的
+ *     freeKernelSlots）。
+ *
+ * WASM_PROC_SLOT_MAX 只是槽位号的算术上限（保证 cap × sizeof 行 不溢出
+ * u32，同时也是 wasm32 地址空间不可能超出的量级），不是并发进程上限。
+ */
+#define WASM_PROC_SLOT_MAX  262144u  /* 2^18 个槽位号；与 arena 大小无关 */
+#define WASM_PROC_SLOT_INIT 8u       /* 首次扩表的最小容量 */
+#define WASM_ARENA_BASE     0x200000u /* 初始线性内存末尾，bump 起点 */
+#define WASM_ARENA_PAGE     65536u    /* wasm 页 */
+#define WASM_ARENA_MIN_PAGES 8u       /* 每次至少扩 512 KiB，避免逐槽 grow */
+
 /* 内存管道表：每条管道一个环形缓冲区。16 条 × 4 KiB 足够 shell 管道，
  * 同时把 wasm BSS 控制在 64 KiB；表满时 pipe2 返回 -EMFILE。 */
 #define WASM_PIPE_MAX   16u

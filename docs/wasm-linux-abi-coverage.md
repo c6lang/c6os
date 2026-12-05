@@ -19,16 +19,16 @@
 
 ## 统计
 
-- **implemented 27 / stub 2 / missing 304 / total 333**
+- **implemented 30 / stub 2 / missing 302 / total 334**
 
 | 级别 | implemented | stub | missing | total |
 |---|---:|---:|---:|---:|
 | L0 | 3 | 0 | 4 | 7 |
 | L1 | 16 | 2 | 2 | 20 |
-| L2 | 1 | 0 | 54 | 55 |
+| L2 | 2 | 0 | 53 | 55 |
 | L3 | 7 | 0 | 18 | 25 |
-| L4 | 0 | 0 | 226 | 226 |
-| all | 27 | 2 | 304 | 333 |
+| L4 | 2 | 0 | 225 | 227 |
+| all | 30 | 2 | 302 | 334 |
 
 ## 号表漂移警告
 
@@ -46,6 +46,7 @@
 - `poll`
 - `recv`
 - `send`
+- `pipe`
 
 ## 清单
 
@@ -99,7 +100,7 @@
 | `getdents64` | 217 | 61 | missing | L2 |
 | `readv` | 19 | 65 | missing | L2 |
 | `writev` | 20 | 66 | missing | L2 |
-| `pread64` | 17 | 67 | missing | L2 |
+| `pread64` | 17 | 67 | implemented | L2 |
 | `pwrite64` | 18 | 68 | missing | L2 |
 | `sendfile` | 40 | 71 | missing | L2 |
 | `pselect6` | 270 | 72 | missing | L2 |
@@ -188,7 +189,7 @@
 | `chroot` | 161 | 51 | missing | L4 |
 | `fchown` | 93 | 55 | missing | L4 |
 | `vhangup` | 153 | 58 | missing | L4 |
-| `pipe2` | 293 | 59 | missing | L4 |
+| `pipe2` | 293 | 59 | implemented | L4 |
 | `quotactl` | 179 | 60 | missing | L4 |
 | `preadv` | 295 | 69 | missing | L4 |
 | `pwritev` | 296 | 70 | missing | L4 |
@@ -384,5 +385,6 @@
 | `process_mrelease` | 448 | 448 | missing | L4 |
 | `futex_waitv` | 449 | 449 | missing | L4 |
 | `set_mempolicy_home_node` | 450 | 450 | missing | L4 |
+| `pipe` | 22 | — | implemented | L4 |
 
-> 末行统计由脚本打印；完整口径以脚本输出为准：`coverage: implemented=27 stub=2 missing=304 total=333`。
+> 末行统计由脚本打印；完整口径以脚本输出为准：`coverage: implemented=30 stub=2 missing=302 total=334`。

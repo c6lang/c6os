@@ -1,0 +1,1511 @@
+# fault-signals: turn a guest fault into a guest signal (SIGSEGV/SIGILL/SIGBUS/SIGFPE)
+#
+# Before this patch a misbehaving guest ended in a runtime diagnostic
+# (x64lang: bad guest address ..., x64lang: guest trap ...) and diag_exit, so a
+# lifted busybox in pid 1 took the whole page session with it.  After it, the
+# access helpers and the trap helpers hand the fault to the Linux signal engine
+# as an ordinary fatal signal: the guest's own handler runs if it installed one,
+# and otherwise the process exits with 128+signo -- which is what a forked child
+# reports to its parent and what makes the shell print "Segmentation fault" and
+# reprompt.  The trap record also carries signal and si_addr, so a host can show
+# what happened instead of "the page went away".
+#
+# The mechanism is a return, not a wasm exception.  The page build needs
+# --asyncify for fork(), and binaryen's asyncify aborts on exception-handling
+# modules of this size (Asyncify.cpp:1142, "unexpected expression type"), so the
+# throw/catchpad machinery (patches ctxswitch-setcontext) cannot be used there.
+# Instead every emitted call site in a fault-signals image checks a bookkeeping
+# global (x64_fault_pending) after calling into a helper, and returns without
+# touching the guest state when it is set; @__x64_run sees the flag, drains it
+# and delivers the signal.  --fault-signals is opt-in: without it the emitted IR
+# is byte-identical to the previous build.
+#
+# Two more pieces ride along, both found the same way (a pid-1 death that
+# survived the signal work):
+#
+#   * longjmp.  `longjmp` restored its jump buffer and then returned into the
+#     abandoned wasm frames, so the resumed setjmp chain ran against a dead
+#     stack and fell off the end of a lifted function (reason 4).  Any ash
+#     error path does this (cat < /nope, cd /nope, uname's exit, every
+#     raise_exception), so it is the other half of the same P0.  Fix: the jump
+#     inside a `*longjmp*` symbol stores its target in @x64_unwind_target and
+#     returns; the per-call-site check above carries it up until the function
+#     whose [addr, addr+size) contains the target clears it, writes %rip and
+#     re-enters its own entry switch (x64sw), which lands on the setjmp
+#     continuation the lifter already marks (x64lj<addr>).  The wasm frames are
+#     really unwound.  A target nobody owns ends in @__x64_run and is reported
+#     as an unknown control-flow target (trap kind 4) rather than silently.
+#
+#   * uname(2).  The runtime's syscall dispatcher had no nr 63 case, so
+#     uname() answered -ENOSYS and busybox printed an empty line.  sys_uname()
+#     only translates the 390-byte guest buffer and forwards the call.
+#
+# Apply with:
+#   cd /tmp && rm -rf x64lang-fault && cp -a x64lang x64lang-fault
+#   cd x64lang-fault && patch -p1 -d . < tools/x64lang/patches/fault-signals.patch
+# then rebuild the lifter (C6C=... sh build.sh) and build a guest with
+#   --fault-signals (tools/x64lang/build-guest-fast.sh picks the matching
+#   runtime defines itself: -DX64_FAULT_UNWIND=1).
+#
+# See docs/x64lang-fault-signals.md (sections 2-6 mechanism, 5 trap record,
+# 7.1 build autodetect, 8 numbers, 10 the longjmp half).
+
+diff -ruN x64lang-base/src/main.c6 x64lang-fault/src/main.c6
+--- x64lang-base/src/main.c6	2026-12-05 14:37:53.075755852 +0800
++++ x64lang-fault/src/main.c6	2026-12-05 15:09:11.614698317 +0800
+@@ -46,6 +46,11 @@
+     bool lift_all;
+     /* X2d opt-in: emit the software-MMU access path. */
+     bool soft_mmu;
++    /* --fault-signals: a guest fault becomes the Linux signal hardware would
++     * raise (delivered through the runtime's signal engine) instead of a fatal
++     * diagnostic (docs/x64lang-fault-signals.md). Part of the cache key: the
++     * IR differs (landing pad, @__x64_run entry, exact-pc stores). */
++    bool fault_signals;
+     bool no_cache;
+     bool done;      /* --version, --help or --notice already produced output */
+ };
+@@ -327,6 +332,11 @@
+             i++;
+             continue;
+         }
++        if (strcmp(arg, "--fault-signals") == 0) {
++            c->fault_signals = 1;
++            i++;
++            continue;
++        }
+         if (strcmp(arg, "-o") == 0) {
+             int rc = need_arg(argc, i, "-o", "a path");
+             if (rc != 0)
+@@ -534,7 +544,7 @@
+ /* Build the lift key and the fixed entry paths. No user input ever becomes a
+  * file name: only cc->key (64 lowercase hex digits) does. */
+ static bool cache_prepare(struct Cache *cc, const char *dir, Linker *lk,
+-                          bool lift_all, bool soft_mmu)
++                          bool lift_all, bool soft_mmu, bool fault_signals)
+ {
+     usize dlen = strlen(dir);
+     if (dlen == 0 || dlen >= sizeof(cc->dir))
+@@ -567,8 +577,8 @@
+         i++;
+     }
+     char opt[CACHE_LINE_MAX] = {0};
+-    snprintf(opt, sizeof(opt), "opt=lift_all=%d soft_mmu=%d\n",
+-             lift_all ? 1 : 0, soft_mmu ? 1 : 0);
++    snprintf(opt, sizeof(opt), "opt=lift_all=%d soft_mmu=%d fault_signals=%d\n",
++             lift_all ? 1 : 0, soft_mmu ? 1 : 0, fault_signals ? 1 : 0);
+     if (!cache_add(text, sizeof(text), &at, opt))
+         return 0;
+ 
+@@ -732,6 +742,7 @@
+ /* Validate the whole manifest against this run: key, tool, ABI, lift_all,
+  * one input line per module in id order, then the two stats lines. */
+ static bool cache_parse_manifest(struct Cache *cc, bool lift_all, bool soft_mmu,
++                                 bool fault_signals,
+                                  char ir_hex[CACHE_HEX + 1], u64 *ir_size)
+ {
+     u8 *raw = 0;
+@@ -764,6 +775,9 @@
+     if (!cache_line(&l, &line) || !cache_value(line, "soft_mmu", &value)
+             || strcmp(value, soft_mmu ? "1" : "0") != 0)
+         return 0;
++    if (!cache_line(&l, &line) || !cache_value(line, "fault_signals", &value)
++            || strcmp(value, fault_signals ? "1" : "0") != 0)
++        return 0;
+     u32 i = 0;
+     while (i < cc->nmod) {
+         char want[CACHE_LINE_MAX] = {0};
+@@ -784,7 +798,8 @@
+ 
+ /* Miss / hit / corrupt. An entry with neither file is a plain miss; any
+  * half-entry, unreadable file, wrong size or wrong SHA is corrupt. */
+-static int cache_lookup(struct Cache *cc, bool lift_all, bool soft_mmu)
++static int cache_lookup(struct Cache *cc, bool lift_all, bool soft_mmu,
++                        bool fault_signals)
+ {
+     struct stat st = {0};
+     bool have_ll = lstat(cc->ll_path, &st) == 0;
+@@ -795,7 +810,8 @@
+         return CACHE_CORRUPT;
+     char ir_hex[CACHE_HEX + 1] = {0};
+     u64 ir_size = 0;
+-    if (!cache_parse_manifest(cc, lift_all, soft_mmu, ir_hex, &ir_size))
++    if (!cache_parse_manifest(cc, lift_all, soft_mmu, fault_signals, ir_hex,
++                              &ir_size))
+         return CACHE_CORRUPT;
+     u8 *ll = 0;
+     u64 ll_size = 0;
+@@ -852,7 +868,8 @@
+ 
+ static bool cache_manifest_text(struct Cache *cc, const char *ir_hex,
+                                 u64 ir_size, u64 *stats, bool lift_all,
+-                                bool soft_mmu, char *out, usize cap)
++                                bool soft_mmu, bool fault_signals, char *out,
++                                usize cap)
+ {
+     usize at = 0;
+     if (!cache_add(out, cap, &at, "x64lang-lift-cache 1\n"))
+@@ -877,6 +894,10 @@
+     snprintf(line, sizeof(line), "soft_mmu %d\n", soft_mmu ? 1 : 0);
+     if (!cache_add(out, cap, &at, line))
+         return 0;
++    snprintf(line, sizeof(line), "fault_signals %d\n",
++             fault_signals ? 1 : 0);
++    if (!cache_add(out, cap, &at, line))
++        return 0;
+     u32 i = 0;
+     while (i < cc->nmod) {
+         snprintf(line, sizeof(line), "input %u %s %s\n", (unsigned)i,
+@@ -902,7 +923,8 @@
+  * temporary and rename. Any failure removes the temporary and returns false;
+  * the caller warns once and keeps the in-memory IR. */
+ static bool cache_store(struct Cache *cc, const char *ir, u64 ir_len,
+-                        Stats *st, bool lift_all, bool soft_mmu)
++                        Stats *st, bool lift_all, bool soft_mmu,
++                        bool fault_signals)
+ {
+     char ir_hex[CACHE_HEX + 1] = {0};
+     u8[:] view = {(u8 *)ir, ir_len};
+@@ -918,6 +940,7 @@
+     stats[7] = st->dispatcher;
+     char man[CACHE_TEXT_MAX] = {0};
+     if (!cache_manifest_text(cc, ir_hex, ir_len, stats, lift_all, soft_mmu,
++                             fault_signals,
+                              man, sizeof(man)))
+         return 0;
+     char ll_tmp[CACHE_PATH_MAX] = {0};
+@@ -1094,14 +1117,15 @@
+     bool cache_on = c->cache_dir != 0 && !c->no_cache;
+     int state = CACHE_OFF;
+     if (cache_on && !cache_prepare(&cc, c->cache_dir, &lk, c->lift_all,
+-                                   c->soft_mmu)) {
++                                   c->soft_mmu, c->fault_signals)) {
+         fprintf(stderr,
+                 "x64lang: cache: cannot prepare a cache directory under %s; "
+                 "continuing without it\n", c->cache_dir);
+         cache_on = 0;
+     }
+     if (cache_on) {
+-        state = cache_lookup(&cc, c->lift_all, c->soft_mmu);
++        state = cache_lookup(&cc, c->lift_all, c->soft_mmu,
++                             c->fault_signals);
+         if (state == CACHE_CORRUPT)
+             cache_discard(&cc);
+     }
+@@ -1113,6 +1137,7 @@
+         ir_len = cc.ll_size;
+     } else {
+         x64.lift.set_soft_mmu(c->soft_mmu);
++        x64.lift.set_fault_signals(c->fault_signals);
+         x64.lift.lift_program(&lk, &buf, c->input, c->lift_all, &st) catch ex {
+             return fail_input(c->input, "cannot lift", ex.msg);
+         };
+@@ -1136,7 +1161,8 @@
+                 c->output, ir_len);
+     }
+     if (cache_on && state != CACHE_HIT) {
+-        if (!cache_store(&cc, ir_text, ir_len, &st, c->lift_all, c->soft_mmu))
++        if (!cache_store(&cc, ir_text, ir_len, &st, c->lift_all, c->soft_mmu,
++                         c->fault_signals))
+             fprintf(stderr,
+                     "x64lang: cache: cannot write an entry under %s; "
+                     "continuing without it\n", cc.dir);
+diff -ruN x64lang-base/src/x64/lift/dispatch.c6 x64lang-fault/src/x64/lift/dispatch.c6
+--- x64lang-base/src/x64/lift/dispatch.c6	2026-12-05 14:21:43.137091547 +0800
++++ x64lang-fault/src/x64/lift/dispatch.c6	2026-12-05 15:59:31.747543370 +0800
+@@ -284,6 +284,7 @@
+         snprintf(stmt, sizeof(stmt), "  call void @__x64_call(i64 %s, ptr %%st)",
+                  ir.ref_tmp(v));
+         try x64.machine.line(l, stmt);
++        try x64.machine.emit_fault_check(l);
+         try x64.machine.line(l, "  ret void");
+         try x64.machine.line(l, "}");
+         i++;
+@@ -333,8 +334,80 @@
+ {
+     Lifter *l = p->l;
+     l->fr.tmp = 0;
+-    if (!p->has_ctx)
++    /* Two independent reasons to need the landing pad:
++     *   - a context switch in the image (p->has_ctx): setcontext/swapcontext
++     *     must discard the abandoned wasm chain;
++     *   - --fault-signals: a guest fault must reach the signal engine as the
++     *     signal hardware would raise, and the fault site is a call inside a
++     *     lifted function, so the nested frames have to be unwound before the
++     *     handler can run on the interrupted state.
++     * Either way the pad is one invoke of @__x64_call with one catch_all, so
++     * a module that needs both gets one pad with both branches. */
++    if (!p->has_ctx && !fault_signals_enabled())
+         return 0;
++    /* ---- fault signalling without a context switch: no landing pad --------
++     *
++     * A fault does not need wasm exceptions here. The runtime raises the Linux
++     * signal, sets @x64_fault_pending and *returns*; every lifted call site
++     * checks that flag and returns too (x64.machine.emit_fault_check), so the
++     * wasm frames unwind one plain return at a time while the guest state --
++     * %rsp, %rip from @x64_fault_pc, every GPR -- stays exactly as the faulting
++     * instruction left it. The loop below is then the entire landing pad:
++     * dispatch, and when the chain came back with a pending fault, deliver it
++     * through the signal engine and re-enter at the %rip the engine left
++     * behind (the faulting instruction after a sigreturn, or the handler's own
++     * entry).
++     *
++     * Why not a throw: binaryen's --asyncify aborts on an exception-handling
++     * module of this size ("unexpected expression type", Asyncify.cpp:1142),
++     * and fork support requires --asyncify, so the page build cannot carry EH
++     * at all. X64_FAULT_EH keeps the throwing shape for an image that already
++     * needs exception handling for setcontext/swapcontext (p->has_ctx below).
++     */
++    if (!p->has_ctx) {
++        try x64.machine.line(l, "");
++        try x64.machine.line(l, "; ---- run the guest entry, delivering faults as signals ----------");
++        try x64.machine.line(l, "; Owned by the runtime: 1 while the guest entry runs, so a fault knows");
++        try x64.machine.line(l, "; it has frames to unwind.");
++        try x64.machine.line(l, "@x64_in_run = external global i64");
++        try x64.machine.line(l, "@x64_fault_pending = external global i64");
++        try x64.machine.line(l, "");
++        try x64.machine.line(l, "define void @__x64_run(ptr %st) {");
++        try x64.machine.line(l, "entry:");
++        try x64.machine.line(l, "  br label %x64run");
++        try x64.machine.line(l, "x64run:");
++        try x64.machine.line(l, "  store i64 1, ptr @x64_in_run");
++        try x64.machine.line(l, "  %x64run.rip = getelementptr %x64.state, ptr %st, i32 0, i32 1");
++        try x64.machine.line(l, "  %x64run.pc = load i64, ptr %x64run.rip");
++        try x64.machine.line(l, "  call void @__x64_call(i64 %x64run.pc, ptr %st)");
++        try x64.machine.line(l, "  %x64run.fault = load i64, ptr @x64_fault_pending");
++        try x64.machine.line(l, "  %x64run.isfault = icmp ne i64 %x64run.fault, 0");
++        if (x64.lift.fault_signals_enabled()) {
++            /* A longjmp target no lifted function owns would unwind every frame
++             * and arrive here with the flag still set. That is a jump into
++             * nothing; report it as the unknown control-flow target it is
++             * instead of returning quietly. */
++            try x64.machine.line(l, "  br i1 %x64run.isfault, label %x64run.deliver, label %x64run.unw");
++            try x64.machine.line(l, "x64run.unw:");
++            try x64.machine.line(l, "  %x64run.u = load volatile i64, ptr @x64_unwind_target");
++            try x64.machine.line(l, "  %x64run.uz = icmp eq i64 %x64run.u, 0");
++            try x64.machine.line(l, "  br i1 %x64run.uz, label %x64run.done, label %x64run.stray");
++            try x64.machine.line(l, "x64run.stray:");
++            try x64.machine.line(l, "  store i64 0, ptr @x64_unwind_target");
++            try x64.machine.line(l, "  call void @__x64_trap(i64 %x64run.u, i64 4)");
++            try x64.machine.line(l, "  br label %x64run");
++        } else {
++            try x64.machine.line(l, "  br i1 %x64run.isfault, label %x64run.deliver, label %x64run.done");
++        }
++        try x64.machine.line(l, "x64run.deliver:");
++        try x64.machine.line(l, "  call void @__x64_fault_deliver(ptr %st)");
++        try x64.machine.line(l, "  br label %x64run");
++        try x64.machine.line(l, "x64run.done:");
++        try x64.machine.line(l, "  ret void");
++        try x64.machine.line(l, "}");
++        try x64.machine.line(l, "");
++        return 0;
++    }
+     try x64.machine.line(l, "");
+     try x64.machine.line(l, "; ---- context switch: unwind the abandoned chain, then rebuild -------");
+     try x64.machine.line(l, "; The selector global is never compared: the pad does not look at the");
+@@ -355,6 +428,12 @@
+     /* Owned by the runtime: non-zero for exactly the duration of a ctxswitch
+      * throw, so the catch_all can tell our exception from a foreign one. */
+     try x64.machine.line(l, "@x64_ctx_thrown = external global i64");
++    /* Both owned by the runtime, both read by the pad: x64_in_run says the
++     * guest entry is running (so a fault has wasm frames to unwind), and
++     * x64_fault_pending says the pending throw is a fault rather than a
++     * context switch (docs/x64lang-fault-signals.md). */
++    try x64.machine.line(l, "@x64_in_run = external global i64");
++    try x64.machine.line(l, "@x64_fault_pending = external global i64");
+     try x64.machine.line(l, "");
+     try x64.machine.line(l, "; Called by the runtime's setcontext/swapcontext trampolines. Never");
+     try x64.machine.line(l, "; returns: the throw reaches @__x64_run's catch, above every frame the");
+@@ -365,6 +444,21 @@
+     try x64.machine.line(l, "  unreachable");
+     try x64.machine.line(l, "}");
+     try x64.machine.line(l, "");
++    if (fault_signals_enabled()) {
++        /* The same throw, for the other reason: the runtime's fault path
++         * (__x64_bad_addr/__x64_trap) calls this instead of exiting, and the
++         * pad below hands the fault to __x64_fault_deliver. One tag, one pad,
++         * two meanings -- x64_fault_pending says which one was thrown. */
++        try x64.machine.line(l, "; Called by the runtime's fault path. Never returns: the throw reaches");
++        try x64.machine.line(l, "; @__x64_run's catch, above every wasm frame between the faulting");
++        try x64.machine.line(l, "; instruction and the guest entry.");
++        try x64.machine.line(l, "define void @__x64_fault_throw() #1 {");
++        try x64.machine.line(l, "entry:");
++        try x64.machine.line(l, "  call void @llvm.wasm.throw(i32 0, ptr @x64_ctx_selector)");
++        try x64.machine.line(l, "  unreachable");
++        try x64.machine.line(l, "}");
++        try x64.machine.line(l, "");
++    }
+     /* No separate `declare` for __x64_run: the definition below comes first in
+      * the file and every reference is after it. clang 19.1.4 (the toolchain
+      * here) rejects any declare+definition pair for one name with "invalid
+@@ -374,6 +468,10 @@
+     try x64.machine.line(l, "entry:");
+     try x64.machine.line(l, "  br label %x64run");
+     try x64.machine.line(l, "x64run:");
++    /* One store per resume, at the top of the loop: the runtime uses it to
++     * tell a fault it can unwind (inside the guest entry) from one it cannot
++     * (loader, relocations, constructors, the MMU bootstrap). */
++    try x64.machine.line(l, "  store i64 1, ptr @x64_in_run");
+     try x64.machine.line(l, "  %x64run.rip = getelementptr %x64.state, ptr %st, i32 0, i32 1");
+     try x64.machine.line(l, "  %x64run.pc = load i64, ptr %x64run.rip");
+     try x64.machine.line(l, "  invoke void @__x64_call(i64 %x64run.pc, ptr %st)");
+@@ -392,6 +490,27 @@
+      * it was the ctxswitch throw; if it was not, it rethrows the original
+      * exception, untouched, and the host still sees its own object.  Without
+      * this the loop swallows exit and the guest runs on for ever. */
++    if (fault_signals_enabled()) {
++        /* A fault first: it is delivered through the signal engine on the
++         * interrupted state, and the loop then re-enters at whatever %rip the
++         * engine left behind -- the faulting instruction when a handler
++         * sigreturned, or the handler's own entry when one was installed. No
++         * `floating` flag: the resumed chain is the guest's, reached through
++         * @__x64_call exactly like any other indirect branch.
++         *
++         * The delivery call sits *outside* the catchpad, in a block reached by
++         * a catchret: a call inside a funclet needs the `"funclet"(token
++         * %pad)` operand bundle, and wasm codegen without it silently drops
++         * the call and emits `unreachable` in its place.  Leaving the funclet
++         * first keeps the pad itself to a load, a compare and a catchret --
++         * exactly the shape the context-switch arm below already has. */
++        try x64.machine.line(l, "  %x64run.fault = load i64, ptr @x64_fault_pending");
++        try x64.machine.line(l, "  %x64run.isfault = icmp ne i64 %x64run.fault, 0");
++        try x64.machine.line(l, "  br i1 %x64run.isfault, label %x64run.faulted, label %x64run.check");
++        try x64.machine.line(l, "x64run.faulted:");
++        try x64.machine.line(l, "  catchret from %x64run.pad to label %x64run.deliver");
++        try x64.machine.line(l, "x64run.check:");
++    }
+     try x64.machine.line(l, "  %x64run.flag = load i64, ptr @x64_ctx_thrown");
+     try x64.machine.line(l, "  store i64 0, ptr @x64_ctx_thrown");
+     try x64.machine.line(l, "  %x64run.ours = icmp ne i64 %x64run.flag, 0");
+@@ -399,10 +518,26 @@
+     try x64.machine.line(l, "x64run.foreign:");
+     try x64.machine.line(l, "  call void @llvm.wasm.rethrow() [ \"funclet\"(token %x64run.pad) ]");
+     try x64.machine.line(l, "  unreachable");
+-    try x64.machine.line(l, "x64run.resume:");
+-    try x64.machine.line(l, "  %x64run.fl = getelementptr %x64.state, ptr %st, i32 0, i32 12");
+-    try x64.machine.line(l, "  store i32 1, ptr %x64run.fl");
+-    try x64.machine.line(l, "  catchret from %x64run.pad to label %x64run");
++    if (p->has_ctx) {
++        try x64.machine.line(l, "x64run.resume:");
++        try x64.machine.line(l, "  %x64run.fl = getelementptr %x64.state, ptr %st, i32 0, i32 12");
++        try x64.machine.line(l, "  store i32 1, ptr %x64run.fl");
++        try x64.machine.line(l, "  catchret from %x64run.pad to label %x64run");
++    } else {
++        /* No context switch in this image, so nothing ever sets the ctx flag:
++         * any exception that is not a fault belongs to the host and must keep
++         * travelling. */
++        try x64.machine.line(l, "x64run.resume:");
++        try x64.machine.line(l, "  call void @llvm.wasm.rethrow() [ \"funclet\"(token %x64run.pad) ]");
++        try x64.machine.line(l, "  unreachable");
++    }
++    if (fault_signals_enabled()) {
++        /* Outside every funclet: deliver the pending fault (which may enter a
++         * guest handler and sigreturn) and go back to the dispatch loop. */
++        try x64.machine.line(l, "x64run.deliver:");
++        try x64.machine.line(l, "  call void @__x64_fault_deliver(ptr %st)");
++        try x64.machine.line(l, "  br label %x64run");
++    }
+     try x64.machine.line(l, "}");
+     try x64.machine.line(l, "");
+     /* The wasm backend refuses a catchpad/catchret in a function without the
+@@ -446,6 +581,10 @@
+ 
+ static void!error lf_emit_start(Prog *p)
+ {
++    /* The bootstrap's own guest memory writes (initial stack, image mapping)
++     * are not guest instructions, so a fault there has no exact pc to publish;
++     * clearing it keeps a stale one from naming the last lifted instruction. */
++    p->l->cur_pc = 0;
+     Lifter *l = p->l;
+     Func *f = l->entry_func;
+     l->fr.tmp = 0;
+@@ -516,7 +655,7 @@
+      * invoke+dispatch: %st.rip is the entry, the dispatcher finds it, and the
+      * guest runs exactly as before. */
+     try x64.machine.emit_set_rip(l, f->addr);
+-    if (p->has_ctx) {
++    if (p->has_ctx || fault_signals_enabled()) {
+         try x64.machine.line(l, "  call void @__x64_run(ptr %st)");
+     } else {
+         char name[MAX_NAME] = {0};
+@@ -540,8 +679,21 @@
+ 
+ /* ---- lifted functions ---------------------------------------------------- */
+ 
++/* `longjmp` and its spellings. The name is the only thing that distinguishes a
++ * context transfer from an ordinary tail jump at the instruction level, and the
++ * image is statically linked, so the symbol is there to be read. */
++static bool fn_is_longjmp(const char *name)
++{
++    if (name == 0 || name[0] == 0)
++        return 0;
++    return strstr(name, "longjmp") != 0;
++}
++
+ static void!error lf_emit_function(Prog *p, LiftMod *m, Func *f)
+ {
++    p->l->cur_longjmp = fn_is_longjmp(f->name);
++    p->l->cur_func_addr = f->addr;
++    p->l->cur_func_span = f->size;
+     Lifter *l = p->l;
+     char name[MAX_NAME] = {0};
+     x64.machine.func_ir_name(name, MAX_NAME, m->id, p->nmod, f->addr, f->name);
+@@ -669,7 +821,18 @@
+      * would otherwise leave a basic block with no instruction at all. */
+     try x64.machine.line(l, f"  br label %x64entryok{eid}");
+     try x64.machine.line(l, f"x64entryok{eid}:");
+-    try x64.machine.line(l, f"  switch i64 {ir.ref_tmp(pc)}, label %{ir.ref_label(l->insns[0].addr)} [");
++    u32 swpc = pc;
++    if (x64.lift.fault_signals_enabled()) {
++        /* The switch gets a label of its own so the longjmp unwind arm
++         * (x64.machine.emit_fault_check) can jump back to it with a new %rip.
++         * Emitted only where that arm exists: without --fault-signals nothing
++         * consumes a longjmp target and the old IR stays byte for byte. */
++        try x64.machine.line(l, "  br label %x64sw");
++        try x64.machine.line(l, "x64sw:");
++        swpc = x64.machine.tnew(l);
++        try x64.machine.line(l, f"  {ir.ref_tmp(swpc)} = load i64, ptr {ir.ref_tmp(l->fr.rip_p)}");
++    }
++    try x64.machine.line(l, f"  switch i64 {ir.ref_tmp(swpc)}, label %{ir.ref_label(l->insns[0].addr)} [");
+     u32 li = 0;
+     while (li < l->ninsn) {
+         /* The first instruction is already the switch's default label; a case
+@@ -705,6 +868,9 @@
+             try x64.machine.line(l, f" ptr {ir.ref_tmp(l->fr.rip_p)}");
+             open = 1;
+         }
++        /* --fault-signals: the access probe publishes this address before it
++         * can fault (see x64.machine.mmu_fast_probe). Zero cost otherwise. */
++        l->cur_pc = ins->addr;
+         try x64.lower.emit_insn(l, ins);
+         if (x64.lower.is_term(ins->mnem) || x64.lower.is_null_direct_branch(ins))
+             open = 0;
+@@ -713,6 +879,9 @@
+     if (open)
+         try x64.machine.emit_trap(l, f->addr + f->size);
+     try x64.machine.line(l, "}");
++    /* The unwind arm is only meaningful inside a lifted body: the PLT alias and
++     * the runtime trampolines that follow must not claim an address range. */
++    l->cur_func_span = 0;
+     return 0;
+ }
+ 
+diff -ruN x64lang-base/src/x64/lift/driver.c6 x64lang-fault/src/x64/lift/driver.c6
+--- x64lang-base/src/x64/lift/driver.c6	2026-12-05 14:16:44.254872381 +0800
++++ x64lang-fault/src/x64/lift/driver.c6	2026-12-05 15:08:54.073684054 +0800
+@@ -225,6 +225,25 @@
+     return lf_soft_mmu_mode;
+ }
+ 
++/* --fault-signals: emit the fault landing pad and the exact-pc store, so a
++ * guest fault becomes the Linux signal hardware raises instead of a fatal
++ * diagnostic (docs/x64lang-fault-signals.md).  Process-wide for the same
++ * reason as --soft-mmu: the emitter helpers have no Prog parameter.  Off by
++ * default, so every existing caller and test keeps its bytes. */
++static bool lf_fault_signals_mode;
++void set_fault_signals(bool enabled)
++{
++    lf_fault_signals_mode = enabled ? 1 : 0;
++    /* The access probe lives in x64.machine, which cannot import x64.lift, so
++     * it keeps its own copy of the flag; set both here so they cannot
++     * disagree. */
++    x64.machine.set_fault_pc(enabled);
++}
++bool fault_signals_enabled(void)
++{
++    return lf_fault_signals_mode;
++}
++
+ static const char DIGITS[16] = "0123456789abcdef";
+ 
+ /* Defined with the rest of the decoding helpers below; declared here because
+diff -ruN x64lang-base/src/x64/lift.c6 x64lang-fault/src/x64/lift.c6
+--- x64lang-base/src/x64/lift.c6	2026-12-05 13:58:03.294714410 +0800
++++ x64lang-fault/src/x64/lift.c6	2026-12-05 15:57:47.099617750 +0800
+@@ -699,6 +699,12 @@
+     try x64.machine.line(l, "declare void @__x64_bad_addr(i64, i64)");
+     try x64.machine.line(l, "declare void @__x64_trap(i64, i64)");
+     try x64.machine.line(l, "declare void @__x64_smc(i64, i64, i64)");
++    if (x64.lift.fault_signals_enabled()) {
++        /* Called by @__x64_run's landing pad after the runtime's fault throw
++         * (dispatch.c6): turns the pending fault into the signal hardware
++         * would raise and runs the disposition on the interrupted state. */
++        try x64.machine.line(l, "declare void @__x64_fault_deliver(ptr)");
++    }
+     /* Software page permissions: the lowering pairs every guest load/store
+      * with these two runtime checks (the model has no hardware MMU). */
+     try x64.machine.line(l, "declare void @__x64_perm_read(i64, i64)");
+@@ -749,6 +755,20 @@
+         try x64.machine.line(l, "@x64_mmu_plain_frame = external global i64");
+         try x64.machine.line(l, "@x64_mmu_plain_hits = external global i64");
+     }
++    if (x64.lift.fault_signals_enabled()) {
++        /* --fault-signals: the access path stores the faulting instruction's
++         * address here before the helper behind it can fault, and the runtime
++         * reads it to name (and resume) exactly that instruction. Declared
++         * outside the software-MMU block because the windowed access path has
++         * the same fault and the same need. */
++        try x64.machine.line(l, "@x64_fault_pc = external global i64");
++        /* The longjmp resume point. A `longjmp` cannot return into the wasm
++         * frames it abandoned (see x64.machine.emit_longjmp_transfer), so it
++         * records the setjmp return address here and returns; every lifted
++         * function's call-site check unwinds until the function that owns the
++         * address resumes there. */
++        try x64.machine.line(l, "@x64_unwind_target = external global i64");
++    }
+     try x64.machine.line(l, "declare i64 @__x64_dlopen(i64, i64)");
+     try x64.machine.line(l, "declare i64 @__x64_dlsym(i64, i64)");
+     try x64.machine.line(l, "declare i64 @__x64_dlclose(i64)");
+diff -ruN x64lang-base/src/x64/lower/int.c6 x64lang-fault/src/x64/lower/int.c6
+--- x64lang-base/src/x64/lower/int.c6	2026-12-03 22:05:36.907910079 +0800
++++ x64lang-fault/src/x64/lower/int.c6	2026-12-05 15:23:44.819572769 +0800
+@@ -506,7 +506,8 @@
+         snprintf(stmt, sizeof(stmt), "  call void @__x64_call(i64 %s, ptr %%st)",
+                  ir.ref_u64(fx->value));
+         try x64.machine.line(l, stmt);
+-        try x64.machine.line(l, "  unreachable");
++        try x64.machine.emit_fault_check(l);
++        try x64.machine.fault_end_block(l);
+         return 0;
+     }
+     if (fx->kind == x64.machine.FX_SLOT) {
+@@ -518,6 +519,7 @@
+                  ir.ref_tmp(p), ir.ref_u64(fx->value));
+         try x64.machine.line(l, stmt);
+         try x64.machine.emit_perm_read_imm(l, fx->value, 8);
++        try x64.machine.emit_fault_check(l);
+         u32 v = x64.machine.tnew(l);
+         snprintf(stmt, sizeof(stmt), "  %s = load volatile i64, ptr %s, align 1",
+                  ir.ref_tmp(v), ir.ref_tmp(p));
+@@ -525,12 +527,15 @@
+         snprintf(stmt, sizeof(stmt), "  call void @__x64_call(i64 %s, ptr %%st)",
+                  ir.ref_tmp(v));
+         try x64.machine.line(l, stmt);
++        try x64.machine.emit_fault_check(l);
+     } else if (fx->kind == x64.machine.FX_FUNC && fx->value == 0 && fx->name[0] == 0) {
+         try x64.machine.line(l, "  call void @__x64_call(i64 0, ptr %st)");
++        try x64.machine.emit_fault_check(l);
+     } else if (fx->kind == x64.machine.FX_RT) {
+         char sym[MAX_NAME] = {0};
+         x64.machine.sanitize(sym, fx->name, MAX_NAME);
+         try x64.machine.line(l, f"  call void @__x64_rt_{sym}(ptr %st)");
++        try x64.machine.emit_fault_check(l);
+         /* The trampoline is a wasm function with no guest `ret` instruction,
+          * so the call site performs the architectural return: pop [rsp], add
+          * 8 and publish the address in %st.rip. Without this the caller's
+@@ -543,6 +548,9 @@
+          * it to resume at the symbol's own block (x64.machine.emit_set_rip). */
+         try x64.machine.emit_set_rip(l, fx->value);
+         try x64.machine.line(l, f"  call void @{name}(ptr %st)");
++        /* The callee returns early when it faulted; the caller leaves with it
++         * instead of restoring its own frame bookkeeping and running on. */
++        try x64.machine.emit_fault_check(l);
+     }
+     if (tail) {
+         try x64.machine.line(l, "  ret void");
+@@ -609,7 +617,8 @@
+         snprintf(stmt, sizeof(stmt), "  call void @__x64_call(i64 %s, ptr %%st)",
+                  ir.ref_u64(addr));
+         try x64.machine.line(l, stmt);
+-        try x64.machine.line(l, "  unreachable");
++        try x64.machine.emit_fault_check(l);
++        try x64.machine.fault_end_block(l);
+         return 0;
+     }
+     char name[MAX_NAME] = {0};
+@@ -680,10 +689,12 @@
+     if (!tail)
+         try x64.machine.emit_call_push(l, retaddr);
+     try x64.machine.line(l, "  call void @__x64_call(i64 0, ptr %st)");
+-    if (tail)
++    if (tail) {
+         try x64.machine.line(l, "  ret void");
+-    else
+-        try x64.machine.line(l, "  unreachable");
++    } else {
++        try x64.machine.emit_fault_check(l);
++        try x64.machine.fault_end_block(l);
++    }
+     return 0;
+ }
+ 
+diff -ruN x64lang-base/src/x64/lower/x87.c6 x64lang-fault/src/x64/lower/x87.c6
+--- x64lang-base/src/x64/lower/x87.c6	2026-12-04 02:47:55.205850957 +0800
++++ x64lang-fault/src/x64/lower/x87.c6	2026-12-05 15:57:47.102617748 +0800
+@@ -1054,7 +1054,8 @@
+             snprintf(stmt, sizeof(stmt), "  call void @__x64_call(i64 %s, ptr %%st)",
+                      ir.ref_u64(target));
+             try x64.machine.line(l, stmt);
+-            try x64.machine.line(l, "  unreachable");
++            try x64.machine.emit_fault_check(l);
++            try x64.machine.fault_end_block(l);
+             return 0;
+         }
+         try x64.machine.branch_to(l, target);
+@@ -1201,8 +1202,17 @@
+     case M_JMP_IND: {
+         /* An indirect jmp is a tail call: no return address is pushed, so the
+          * target's `ret` consumes the outer caller's frame. A runtime
+-         * trampoline target performs that pop in the dispatcher's rt case. */
++         * trampoline target performs that pop in the dispatcher's rt case.
++         *
++         * Inside a `longjmp` the same instruction is a context transfer instead
++         * (it restores %rsp and jumps to a setjmp point frames above), and the
++         * chain that comes back has to be resumed rather than returned into:
++         * x64.machine.emit_tail_dispatch keeps dispatching while %rip moves. */
+         u32 target = try indirect_target(l, ins);
++        if (l->cur_longjmp) {
++            try x64.machine.emit_longjmp_transfer(l, target);
++            return 0;
++        }
+         try x64.machine.emit_dispatch_call(l, target);
+         try x64.machine.line(l, "  ret void");
+         return 0;
+diff -ruN x64lang-base/src/x64/machine.c6 x64lang-fault/src/x64/machine.c6
+--- x64lang-base/src/x64/machine.c6	2026-12-05 14:09:49.935046959 +0800
++++ x64lang-fault/src/x64/machine.c6	2026-12-05 15:59:31.748543369 +0800
+@@ -233,6 +233,20 @@
+     Fixup *fixups;
+     u32 nfixup;
+     u32 nmod;
++    /* Address of the instruction being lowered (--fault-signals). The access
++     * probe has to publish it before it can fault, and only the emit loop in
++     * src/x64/lift/dispatch.c6 knows it; a per-block leader store (%st.rip)
++     * is not exact enough for a handler that has to resume the instruction.
++     * Zero outside an instruction, which emits no store. */
++    u64 cur_pc;
++    /* Non-zero while lowering a `longjmp`-family function: its indirect jump is
++     * a context transfer, not a tail call, so the emitter keeps dispatching
++     * until %rip stops changing (emit_tail_dispatch). */
++    bool cur_longjmp;
++    /* [addr, addr+span) of the function being lowered, for the longjmp unwind
++     * check (0 outside a lifted function, where there is nothing to resume). */
++    u64 cur_func_addr;
++    u64 cur_func_span;
+ };
+ 
+ /* ---- small helpers ------------------------------------------------------- */
+@@ -1311,6 +1325,23 @@
+     return mmu_fast_mode;
+ }
+ 
++/* Set by x64.lift's set_fault_signals() (the same one-place rule as the MMU
++ * flag above): the access probe publishes Lifter.cur_pc in @x64_fault_pc on
++ * the one path that can fault, so a guest fault is delivered to a handler as
++ * the exact interrupted instruction instead of the block's leader. Off by
++ * default: a module built without it keeps its bytes. */
++static bool fault_pc_mode;
++
++void set_fault_pc(bool enabled)
++{
++    fault_pc_mode = enabled ? 1 : 0;
++}
++
++bool fault_pc_enabled(void)
++{
++    return fault_pc_mode;
++}
++
+ /* Item 1: the plain window.  src/x64/lift.c6 sets it from the emitted window
+  * table in --soft-mmu mode -- row 0, the main module's image, whose data range
+  * is `[base, base + len)`.  The runtime publishes the arena base of that
+@@ -1630,6 +1661,14 @@
+     try line(l, f"  br label %x64mj{id}");
+     /* ---- helper fallback ---- */
+     try line(l, f"x64ms{id}:");
++    /* --fault-signals: the helper behind this call is the only access path
++     * that can fault on a bad address or a denied page (it is what calls
++     * __x64_bad_addr/__x64_prot_fault), so it is also the only place that has
++     * to publish the faulting instruction. One store per TLB miss, never on
++     * the L1/L2/plain hit paths. */
++    if (fault_pc_mode && l->cur_pc != 0) {
++        try line(l, f"  store i64 {ir.ref_u64(l->cur_pc)}, ptr @x64_fault_pc");
++    }
+     u32 slow = tnew(l);
+     try line(l, f"  {ir.ref_tmp(slow)} = call ptr @{slow_fn}(i64 {a}, i64 {w})");
+     try line(l, f"  br label %x64mj{id}");
+@@ -1658,6 +1697,104 @@
+     return mmu_fast_probe(l, addr_op, width_op, 0, 1, write);
+ }
+ 
++/* --fault-signals: publish the instruction that is about to touch guest
++ * memory. The inline probe does this itself, once, inside the one block that
++ * can fault (mmu_fast_probe); @x64_addr and @x64_store_addr are emitted once
++ * per module and have no instruction context, so their call sites publish it
++ * instead. A fault with no published pc falls back to %st.rip, which is the
++ * correct basic block and only lacks the exact offset within it. */
++static void!error emit_fault_pc(Lifter *l)
++{
++    if (!fault_pc_mode || l->cur_pc == 0)
++        return 0;
++    try line(l, f"  store i64 {ir.ref_u64(l->cur_pc)}, ptr @x64_fault_pc");
++    return 0;
++}
++
++/* Unwind a faulted guest instruction (docs/x64lang-fault-signals.md 3).
++ *
++ * With --fault-signals a fault must not leave through diag_exit: the runtime
++ * raises the Linux signal, sets @x64_fault_pending and *returns*, and the
++ * lifted code walks out of the wasm frames by plain returns. Nothing else is
++ * allowed to happen on the way out -- in particular no guest `ret` epilogue --
++ * because the signal handler has to run on the state the faulting instruction
++ * left behind (exact %rsp, exact %rip from @x64_fault_pc).
++ *
++ * The check sits at every site that can fault, i.e. after each call that
++ * leaves this function: a helper call (@x64_addr, @x64_store_addr, the MMU
++ * probe's slow path) and a call to another lifted function (@__x64_call). A
++ * fault inside a nested lifted function therefore makes that function return
++ * early, and its caller's own check takes the next step; the chain unwinds one
++ * frame per call site, with no exception tables and no guest stack movement.
++ *
++ * Why not wasm exceptions: binaryen's --asyncify aborts on an
++ * exception-handling module this size (Asyncify.cpp:1142, "unexpected
++ * expression type"), and fork support needs --asyncify, so the page build
++ * cannot carry EH. X64_FAULT_EH keeps the throwing shape for a build that
++ * genuinely needs it (see 3.1 of the doc).
++ */
++void!error emit_fault_check(Lifter *l)
++{
++    if (!fault_pc_mode)
++        return 0;
++    u32 id = tnew(l);
++    u32 f = tnew(l);
++    try line(l, f"  {ir.ref_tmp(f)} = load volatile i64, ptr @x64_fault_pending");
++    u32 nz = tnew(l);
++    try line(l, f"  {ir.ref_tmp(nz)} = icmp ne i64 {ir.ref_tmp(f)}, 0");
++    try line(l, f"  br i1 {ir.ref_tmp(nz)}, label %x64fw{id}, label %x64fn{id}");
++    try line(l, f"x64fw{id}:");
++    try line(l, "  ret void");
++    try line(l, f"x64fn{id}:");
++    /* The same place, a second question: is a longjmp in flight? It unwinds by
++     * returning too, but it stops in the function that owns the resume point,
++     * which then jumps back to its own entry switch (the `x64sw` block) and
++     * lands on the setjmp-continuation leader. Everything between the longjmp
++     * and that owner returns without touching guest state, so a longjmp no
++     * longer runs the abandoned frames' continuations. */
++    if (l->cur_func_span == 0)
++        return 0;
++    u32 u = tnew(l);
++    try line(l, f"  {ir.ref_tmp(u)} = load volatile i64, ptr @x64_unwind_target");
++    u32 uz = tnew(l);
++    try line(l, f"  {ir.ref_tmp(uz)} = icmp eq i64 {ir.ref_tmp(u)}, 0");
++    try line(l, f"  br i1 {ir.ref_tmp(uz)}, label %x64fok{id}, label %x64uw{id}");
++    try line(l, f"x64uw{id}:");
++    u32 lo = tnew(l);
++    try line(l, f"  {ir.ref_tmp(lo)} = icmp uge i64 {ir.ref_tmp(u)}, {ir.ref_u64(l->cur_func_addr)}");
++    u32 hi = tnew(l);
++    try line(l, f"  {ir.ref_tmp(hi)} = icmp ult i64 {ir.ref_tmp(u)}, {ir.ref_u64(l->cur_func_addr + l->cur_func_span)}");
++    u32 mine = tnew(l);
++    try line(l, f"  {ir.ref_tmp(mine)} = and i1 {ir.ref_tmp(lo)}, {ir.ref_tmp(hi)}");
++    try line(l, f"  br i1 {ir.ref_tmp(mine)}, label %x64uwgo{id}, label %x64uwout{id}");
++    try line(l, f"x64uwout{id}:");
++    try line(l, "  ret void");
++    try line(l, f"x64uwgo{id}:");
++    try line(l, "  store i64 0, ptr @x64_unwind_target");
++    u32 rp = tnew(l);
++    try ir.put(l->out, f"  {ir.ref_tmp(rp)} = getelementptr %x64.state, ptr %st,");
++    try line(l, " i32 0, i32 1");
++    try line(l, f"  store i64 {ir.ref_tmp(u)}, ptr {ir.ref_tmp(rp)}");
++    try line(l, "  br label %x64sw");
++    try line(l, f"x64fok{id}:");
++    return 0;
++}
++
++/* How a block that ends on a non-returning runtime call closes. In the plain
++ * build the call really does not return (diag_exit, or a throw), so
++ * `unreachable` documents that. In --fault-signals mode the call returns with
++ * @x64_fault_pending set, and the only legal continuation is to leave this
++ * lifted function the same way emit_fault_check does: a plain `ret void` that
++ * moves the unwind one frame up. */
++void!error fault_end_block(Lifter *l)
++{
++    if (fault_pc_mode)
++        try line(l, "  ret void");
++    else
++        try line(l, "  unreachable");
++    return 0;
++}
++
+ /* Guest address -> host pointer through @x64_addr at a real access width.
+  * Validation needs the width as well as the base address: a 4-byte access at
+  * window_size - 1 is valid while an 8-byte access there is not. */
+@@ -1665,8 +1802,15 @@
+ {
+     /* X2w: in the software-MMU build the inline TLB probe replaces the whole
+      * @x64_addr call for the widths it can serve. */
+-    if (mmu_fast_mode && width <= (u64)MMU_INLINE_MAX)
+-        return mmu_fast_ptr(l, addr, width, 0);
++    if (mmu_fast_mode && width <= (u64)MMU_INLINE_MAX) {
++        u32 fp = try mmu_fast_ptr(l, addr, width, 0);
++        /* The probe's slow path is the one that can fault; in --fault-signals
++         * mode it returns the runtime's scratch page instead of exiting, so
++         * the check has to sit between the probe and the load that uses it. */
++        try emit_fault_check(l);
++        return fp;
++    }
++    try emit_fault_pc(l);
+     u32 t = tnew(l);
+     try ir.put(l->out, f"  {ir.ref_tmp(t)} = call ptr @x64_addr(i64 {ir.ref_tmp(addr)},");
+     try line(l, f" i64 {ir.ref_u64(width)})");
+@@ -1676,6 +1820,7 @@
+      * path, so re-checking it here would be a second, strictly weaker gate. */
+     if (!mmu_fast_mode)
+         try emit_perm_read(l, addr, width);
++    try emit_fault_check(l);
+     return t;
+ }
+ 
+@@ -1972,7 +2117,7 @@
+ void!error emit_trap(Lifter *l, u64 where)
+ {
+     try line(l, f"  call void @__x64_trap(i64 {ir.ref_u64(where)}, i64 1)");
+-    try line(l, "  unreachable");
++    try fault_end_block(l);
+ }
+ 
+ /* ---- dispatcher and SMC -------------------------------------------------- */
+@@ -2002,6 +2147,60 @@
+ void!error emit_dispatch_call(Lifter *l, u32 target_tmp)
+ {
+     try line(l, f"  call void @__x64_call(i64 {ir.ref_tmp(target_tmp)}, ptr %st)");
++    /* --fault-signals: the target may return here with @x64_fault_pending set
++     * (a fault unwound out of it), so the caller has to continue the unwinding
++     * before it runs anything else. */
++    try emit_fault_check(l);
++}
++
++/* The indirect jump of a `longjmp`-family function.
++ *
++ * Everywhere else an indirect `jmp` is a tail call: the target's own `ret`
++ * pops the outer caller's frame, so returning from the dispatched chain lands
++ * in the wasm caller that made the call, which is exactly the frame that should
++ * continue. A longjmp is different -- it restores %rsp and jumps to a `setjmp`
++ * point several frames up, so when the resumed chain later returns, its guest
++ * return address names a caller that is *above* everything the jump abandoned.
++ * Returning through wasm would resume the abandoned frames one by one (and in
++ * practice the first one falls into the code after its `call longjmp`).
++ *
++ * So a longjmp's jump keeps dispatching: when the chain hands control back with
++ * a %rip that is no longer the one we dispatched, the guest has moved on and
++ * this loop re-enters there. The abandoned wasm frames stay on the stack until
++ * the process exits -- that is the cost of not having wasm exception handling
++ * (see the doc, section 9) -- but the guest flow is the one a real longjmp
++ * produces.
++ */
++void!error emit_longjmp_transfer(Lifter *l, u32 target)
++{
++    /* `longjmp` restores %rsp and jumps to a setjmp return point several frames
++     * up. The frames it skips are wasm frames below this one, so there is no
++     * return path that reaches the target with their continuations skipped:
++     * returning would run them (the bug that made every ash error path fall
++     * through into the next basic block and fault), and re-dispatching from
++     * here is impossible because @__x64_call only knows the addresses in its
++     * table.
++     *
++     * So publish the target and return. Every lifted call site checks
++     * @x64_unwind_target and returns too, frame by frame; the one function that
++     * contains the target jumps back to its own entry switch and lands on the
++     * setjmp-continuation leader (lf_is_setjmp_cont), which is emitted as the
++     * `x64lj<addr>` sentinel that stands the return-address check down. The
++     * guest then continues exactly where setjmp returned, with the registers
++     * longjmp restored and %rsp as it restored it.
++     */
++    if (!fault_pc_mode) {
++        /* No --fault-signals: the emitted call-site checks this hand-off needs
++         * do not exist, so keep the old shape (dispatch in place and return;
++         * the tail-call rule, with the abandoned-frame caveat documented in
++         * docs/x64lang-fault-signals.md 10). */
++        try emit_dispatch_call(l, target);
++        try line(l, "  ret void");
++        return 0;
++    }
++    try line(l, f"  store i64 {ir.ref_tmp(target)}, ptr @x64_unwind_target");
++    try line(l, "  ret void");
++    return 0;
+ }
+ 
+ /* Resolve a guest store address and run the self-modifying-code check that
+@@ -2012,6 +2211,7 @@
+  * is the fresh one used in that store; the caller decides its width. */
+ u32!error emit_store_addr_call(Lifter *l, u32 addr_tmp, u32 width_tmp)
+ {
++    try emit_fault_pc(l);
+     u32 t = tnew(l);
+     try ir.put(l->out, f"  {ir.ref_tmp(t)} = call ptr @x64_store_addr(ptr %st,");
+     try line(l, f" i64 {ir.ref_tmp(addr_tmp)}, i64 {ir.ref_tmp(width_tmp)})");
+@@ -2019,6 +2219,9 @@
+      * authoritative page-table check (and COW) itself. */
+     if (!mmu_fast_mode)
+         try emit_perm_write(l, addr_tmp, width_tmp);
++    /* A faulting store must not reach the store itself (it would write through
++     * the scratch page) and must not run the rest of the instruction. */
++    try emit_fault_check(l);
+     return t;
+ }
+ 
+@@ -2124,7 +2327,7 @@
+         try ir.put(l->out, ir.ref_u64(where));
+     }
+     try line(l, f", i64 {reason})");
+-    try line(l, "  unreachable");
++    try fault_end_block(l);
+     try line(l, f"x64ok{id}:");
+ }
+ 
+@@ -2278,6 +2481,7 @@
+     try line(l, f"  br i1 {ir.ref_tmp(isfl)}, label %x64flout{id}, label %x64fret{id}");
+     try line(l, f"x64flout{id}:");
+     try line(l, f"  call void @__x64_call(i64 {ir.ref_tmp(ra)}, ptr %st)");
++    try emit_fault_check(l);
+     try line(l, "  ret void");
+     try line(l, f"x64fret{id}:");
+     try line(l, "  ret void");
+diff -ruN x64lang-base/wasm/x64_mmu.c x64lang-fault/wasm/x64_mmu.c
+--- x64lang-base/wasm/x64_mmu.c	2026-12-04 23:50:52.887757841 +0800
++++ x64lang-fault/wasm/x64_mmu.c	2026-12-05 15:24:47.820529086 +0800
+@@ -4177,6 +4177,11 @@
+ /* IR-facing helpers (called by the emitted @x64_addr family)          */
+ /* ------------------------------------------------------------------ */
+ 
++/* The page a faulted access is pointed at when the fault is being unwound
++ * rather than terminated (docs/x64lang-fault-signals.md 3). Defined in
++ * x64_runtime.c; referenced here only under X64_FAULT_UNWIND. */
++extern void *x64_fault_page(void);
++
+ static void mmu_trap(i64 type, u64 vaddr, u64 width, int access)
+ {
+     if (type == X64_MMU_FAULT_PROT)
+@@ -4184,7 +4189,16 @@
+                          access == X64_MMU_ACCESS_WRITE ? 1 : 0);
+     else
+         __x64_bad_addr((i64)vaddr, (i64)width);
++#ifdef X64_FAULT_UNWIND
++    /* --fault-signals: the fault was turned into a Linux signal and the caller
++     * is being unwound (see x64_fault_page in x64_runtime.c). Coming back here
++     * is the normal case, not an error, so the accessors below hand the
++     * emitted instruction the scratch page and let the fault check at the call
++     * site take over. Every other build keeps the old "a trap never returns". */
++    return;
++#else
+     __builtin_unreachable();
++#endif
+ }
+ 
+ /* ptr @x64_addr(i64 %addr, i64 %width): a read-capable arena pointer. */
+@@ -4194,8 +4208,12 @@
+     u32 pid = g_current_pid;
+     ensure_bootstrap(pid);
+     p = mmu_ptr(pid, vaddr, width, X64_MMU_ACCESS_READ, &g_fault);
+-    if (p == 0)
++    if (p == 0) {
+         mmu_trap(g_fault.type, vaddr, width, X64_MMU_ACCESS_READ);
++#ifdef X64_FAULT_UNWIND
++        return x64_fault_page();
++#endif
++    }
+     return p;
+ }
+ 
+@@ -4207,8 +4225,12 @@
+     u32 pid = g_current_pid;
+     ensure_bootstrap(pid);
+     p = mmu_ptr(pid, vaddr, width, X64_MMU_ACCESS_WRITE, &g_fault);
+-    if (p == 0)
++    if (p == 0) {
+         mmu_trap(g_fault.type, vaddr, width, X64_MMU_ACCESS_WRITE);
++#ifdef X64_FAULT_UNWIND
++        return x64_fault_page();
++#endif
++    }
+     return p;
+ }
+ 
+diff -ruN x64lang-base/wasm/x64_runtime.c x64lang-fault/wasm/x64_runtime.c
+--- x64lang-base/wasm/x64_runtime.c	2026-12-05 14:26:58.235298871 +0800
++++ x64lang-fault/wasm/x64_runtime.c	2026-12-05 16:46:04.570830650 +0800
+@@ -160,6 +160,142 @@
+ #define X64_TRAP_KIND_TRAP     1ULL
+ #define X64_TRAP_KIND_BAD_ADDR 2ULL
+ #define X64_TRAP_KIND_SMC      3ULL
++/* Additive kind 4 (docs/x64lang-fault-signals.md): a guest fault that was
++ * turned into a Linux signal instead of a fatal diagnostic. The frozen field
++ * meanings are kept -- where = the faulting guest pc, addr = si_addr, value =
++ * (sig << 32) | si_code, name/bytes describe `where` -- so the host can name
++ * the signal and the failing instruction from the one record it already
++ * reads. Kinds 1..3 keep their old meaning and their old behaviour in every
++ * build without the signal engine. */
++#define X64_TRAP_KIND_FAULT    4ULL
++
++/* Linux signal numbers and the siginfo si_code values a real x86-64 CPU would
++ * produce for each fault class (<asm/signal.h>, <asm/siginfo.h>). */
++#define X64_SIGILL   4
++#define X64_SIGTRAP  5
++#define X64_SIGBUS   7
++#define X64_SIGFPE   8
++#define X64_SIGSEGV  11
++#define X64_SI_KERNEL_CODE 0x80
++#define X64_SEGV_MAPERR     1
++#define X64_SEGV_ACCERR     2
++#define X64_BUS_ADRALN      1
++#define X64_BUS_OBJERR      3
++#define X64_FPE_INTDIV      1
++#define X64_FPE_INTOVF      2
++#define X64_ILL_ILLOPC      1
++#define X64_ILL_ILLOPN      2
++#define X64_ILL_ILLADR      3
++#define X64_ILL_PRVOPC      5
++
++/* The exact guest pc of the faulting instruction, published by the emitted IR
++ * on the one path that can fault (see src/x64/machine.c6 mmu_fast_probe and
++ * src/x64/lift/addr.c6): a TLB miss stores the accessing instruction's address
++ * here before it calls the runtime helper, so a fault can name the instruction
++ * that raised it instead of only its basic block's leader. Zero means "not
++ * published" and the deliverer falls back to %st.rip. */
++unsigned long long x64_fault_pc;
++/* The longjmp hand-off (docs/x64lang-fault-signals.md section 10): the jump
++ * inside a lifted *longjmp* stores its target here and returns; the per-call
++ * checks carry it up until the function that owns the target consumes it and
++ * re-enters its entry switch. MUST be a real definition: the emitted IR only
++ * declares it (external global), and with wasm-ld's --allow-undefined an
++ * undefined *data* symbol resolves to address 0, so the hand-off silently used
++ * the first 8 bytes of linear memory -- which read back nonzero (spurious
++ * unwinds) and clobbered whatever the runtime keeps at offset 0. */
++unsigned long long x64_unwind_target;
++
++/* Non-zero once the guest entry runs inside @__x64_run (the module's only
++ * landing pad). A fault before that -- the loader, relocations, constructors,
++ * the MMU bootstrap -- has no wasm frame to unwind to, so it can only
++ * terminate; the flag is what tells the two cases apart. */
++unsigned long long x64_in_run;
++
++/* One page the address model may hand back for a guest access that already
++ * faulted (docs/x64lang-fault-signals.md 3). The emitted load/store still has
++ * to be given a pointer: the instruction is being abandoned, not executed, and
++ * the fault unwinds before its result is used. Reads from here are zeroes and
++ * writes to it are discarded, so neither can corrupt guest or runtime state.
++ * Only X64_FAULT_UNWIND builds can reach it -- every other build terminates in
++ * the fault itself. */
++#define X64_FAULT_PAGE_SIZE 4096
++static unsigned char g_fault_page[X64_FAULT_PAGE_SIZE] __attribute__((aligned(64)));
++
++X64_ENTRY_API void *x64_fault_page(void)
++{
++    return (void *)g_fault_page;
++}
++
++#ifdef X64_SIG_ENGINE
++/* Defined with the signal engine below. __x64_bad_addr/__x64_trap live above
++ * it, and both must be able to synthesise the signal a real CPU would raise. */
++static void x64_sig_fault(int sig, int si_code, u64 addr, u64 where);
++static void x64_sig_terminate(i64 sig);
++
++/* The pending fault the landing pad in @__x64_run has to deliver. The throw
++ * itself carries no payload (legacy wasm EH here is catch_all -- see
++ * src/x64/lift/dispatch.c6), so the four words travel through these globals,
++ * exactly like x64_ctx_thrown does for a context switch. x64_fault_pending
++ * is what tells the pad which of the two throws it just caught, so like
++ * x64_ctx_thrown it is a plain global the emitted IR reads. */
++unsigned long long x64_fault_pending;
++static int g_fault_sig;
++static int g_fault_code;
++static u64 g_fault_addr;
++static u64 g_fault_where;
++
++#if defined(X64_FAULT_EH)
++/* Emitted by the lifter (src/x64/lift/dispatch.c6): raises the module's one
++ * wasm EH tag so @__x64_run's catch_all discards the wasm frames between the
++ * fault site and the pad. Only a module built with -fwasm-exceptions has it,
++ * which is what X64_FAULT_EH says. */
++extern void __x64_fault_throw(void) __attribute__((noreturn));
++#endif
++#if defined(X64_FAULT_UNWIND)
++/* Set by tools/x64lang/build-guest-fast.sh when the lifted IR carries the
++ * per-call-site fault checks. This is the page's shape: the fault returns
++ * through the address helper and every call site returns with it, so the wasm
++ * frames unwind without exception handling (binaryen's --asyncify, which fork
++ * support needs, aborts on EH modules of this size). */
++#define X64_FAULT_CAN_RETURN 1
++#endif
++
++/* Turn a guest fault into the signal real hardware would raise, and get to the
++ * signal entry. The fault site is a `call` inside a lifted function, so the
++ * nested wasm frames have to go before a handler can run on the interrupted
++ * state: the throw unwinds them natively and @__x64_run catches, calls
++ * __x64_fault_deliver() and re-enters at the faulting pc with the `floating`
++ * flag raised (which every guest `ret` in the resumed chain obeys).
++ *
++ * Without a landing pad above this frame -- a module built without
++ * -fwasm-exceptions, or a fault before the guest entry (loader, relocations,
++ * constructors, MMU bootstrap) -- there is nothing to unwind to, so the
++ * documented fallback is the pre-existing exit-with-status, with the Linux
++ * signal status (128 + sig) instead of the old 134/132 diagnostics. */
++static void x64_sig_fault(int sig, int si_code, u64 addr, u64 where)
++{
++    g_fault_sig = sig;
++    g_fault_code = si_code;
++    g_fault_addr = addr;
++    g_fault_where = where;
++#if defined(X64_FAULT_EH)
++    if (x64_in_run != 0) {
++        x64_fault_pending = 1;
++        __x64_fault_throw();
++    }
++#elif defined(X64_FAULT_CAN_RETURN)
++    if (x64_in_run != 0) {
++        /* The landing pad is a plain loop, so the way out is a plain return:
++         * this function returns to __x64_bad_addr/x64_mmu_read, which returns
++         * the scratch page to the emitted access, which sees the flag and
++         * leaves its lifted function. Nothing below the fault site runs. */
++        x64_fault_pending = 1;
++        return;
++    }
++#endif
++    x64_sig_terminate(sig);
++}
++#endif /* X64_SIG_ENGINE */
+ 
+ /* Supplied by the lifted module: guest address -> host pointer, or a
+  * diagnosed trap. `width` is the access width in bytes. */
+@@ -335,6 +471,7 @@
+ #define X64_NR_GETSOCKOPT    55
+ #define X64_NR_FCNTL         72
+ #define X64_NR_GETCWD        79
++#define X64_NR_UNAME         63
+ #define X64_NR_CHDIR         80
+ #define X64_NR_FCHDIR        81
+ #define X64_NR_RENAME        82
+@@ -1120,8 +1257,49 @@
+ #endif
+ }
+ 
++/* One entry point for the fault paths below: record the fault for the host and
++ * hand it to the signal engine. `value` is the fault class payload the old
++ * record carried (the access width for a bad address, the trap reason for a
++ * trap) and now rides next to the signal, so the host can report both. */
++#ifdef X64_SIG_ENGINE
++static void x64_fault_report(u64 where, u64 addr, u64 value, int sig, int code)
++{
++#if defined(X64_TRACE_FAULTS)
++    {
++        char m[128];
++        int o = 0;
++        o = put_str(m, o, "X64FAULT sig=");
++        o = put_dec(m, o, sig);
++        o = put_str(m, o, " code=");
++        o = put_dec(m, o, code);
++        o = put_str(m, o, " pc=");
++        o = put_hex64(m, o, where);
++        o = put_str(m, o, " addr=");
++        o = put_hex64(m, o, addr);
++        o = put_str(m, o, " run=");
++        o = put_dec(m, o, (i64)x64_in_run);
++        m[o++] = '\n';
++        diag_write(m, o);
++    }
++#endif
++    trap_record_fill(X64_TRAP_KIND_FAULT, where, addr,
++                     ((u64)(u32)sig << 32) | (u64)(u32)code);
++    x64_sig_fault(sig, code, addr, where);
++}
++#endif
++
++/* A guest load/store the address window does not cover. Real hardware answers
++ * an access to an address that is not mapped with SIGSEGV/SEGV_MAPERR and the
++ * faulting address in si_addr, and so does this: the record carries the exact
++ * faulting pc (x64_fault_pc, published by the emitted access path) so a guest
++ * handler sees the interrupted instruction, and sigreturn resumes there. No
++ * bytes go to fd 2 -- a guest that faults is not a host diagnostic. */
+ X64_ENTRY_API void __x64_bad_addr(i64 addr, i64 width)
+ {
++#ifdef X64_SIG_ENGINE
++    x64_fault_report(x64_fault_pc, (u64)addr, (u64)width, X64_SIGSEGV,
++                     X64_SEGV_MAPERR);
++#else
+     char msg[80];
+     int off = 0;
+     /* docs/m3-design.md §6.2 kind 2: where and addr are the fault address,
+@@ -1136,7 +1314,14 @@
+     msg[off++] = '\n';
+     diag_write(msg, off);
+     diag_exit(134);
++#endif
++#if !defined(X64_FAULT_CAN_RETURN)
++    /* A returning fault is the normal case only in --fault-signals builds:
++     * the signal was raised and the emitted call site unwinds. Every other
++     * build exits above, so this guard documents that the call cannot return
++     * (and keeps the compiler from falling through into the next function). */
+     __builtin_trap();
++#endif
+ }
+ 
+ /* Software page-protection fault: the access fits a guest window, but the
+@@ -1147,6 +1332,12 @@
+  * x64_addr, which is exactly the protected path that faulted. */
+ X64_ENTRY_API void __x64_prot_fault(i64 addr, i64 width, i64 write)
+ {
++#ifdef X64_SIG_ENGINE
++    /* A present page without the access right is SEGV_ACCERR, not MAPERR. */
++    (void)write;
++    x64_fault_report(x64_fault_pc, (u64)addr, (u64)width, X64_SIGSEGV,
++                     X64_SEGV_ACCERR);
++#else
+     char msg[128];
+     int off = 0;
+     (void)write; /* the diagnostic names the address; read vs write is not needed */
+@@ -1158,8 +1349,19 @@
+     msg[off++] = '\n';
+     diag_write(msg, off);
+     diag_exit(134);
++#endif
++#if !defined(X64_FAULT_CAN_RETURN)
++    /* A returning fault is the normal case only in --fault-signals builds:
++     * the signal was raised and the emitted call site unwinds. Every other
++     * build exits above, so this guard documents that the call cannot return
++     * (and keeps the compiler from falling through into the next function). */
++    __builtin_trap();
++#endif
+ }
+ 
++#ifndef X64_SIG_ENGINE
++/* Only the diagnostic (non-engine) trap path spells the reason out on fd 2;
++ * a signal build has no guest-visible text. */
+ static const char *trap_reason_text(i64 reason)
+ {
+     switch (reason) {
+@@ -1183,9 +1385,60 @@
+         return "unknown reason";
+     }
+ }
++#endif /* !X64_SIG_ENGINE */
++
++/* The signal a real x86-64 CPU raises for each trap the lifter can report.
++ * The mapping is the hardware one, so a guest handler's si_code tells it what
++ * an unmodified binary would have been told (docs/x64lang-fault-signals.md):
++ *
++ *   1 fell off the end        executing an address the image does not map as
++ *                             code -> SIGSEGV/SEGV_MAPERR
++ *   2 divide error            #DE -> SIGFPE/FPE_INTDIV
++ *   3 undefined instruction   #UD -> SIGILL/ILL_ILLOPC
++ *   4 unknown control target  jump/call through a value that names no code
++ *                             -> SIGSEGV/SEGV_MAPERR
++ *   5 privileged instruction  #GP from CPL3 (`hlt`, `cli`, ...) -> SIGSEGV/
++ *                             SEGV_ACCERR (what Linux reports for a #GP)
++ *   6 misaligned SSE operand  #GP from a movaps-class access -> SIGSEGV/
++ *                             SEGV_ACCERR (x86 reports AC faults as SIGSEGV)
++ *   7 misaligned call stack   internal ABI violation: a %rsp no `call` can
++ *                             leave behind -> SIGBUS/BUS_ADRALN
++ *   8 return address mismatch a corrupted guest call frame -> SIGSEGV/
++ *                             SEGV_MAPERR
++ */
++static int trap_reason_signal(i64 reason, int *si_code)
++{
++    switch (reason) {
++    case 2:
++        *si_code = X64_FPE_INTDIV;
++        return X64_SIGFPE;
++    case 3:
++        *si_code = X64_ILL_ILLOPC;
++        return X64_SIGILL;
++    case 5:
++        *si_code = X64_SEGV_ACCERR;
++        return X64_SIGSEGV;
++    case 6:
++        *si_code = X64_SEGV_ACCERR;
++        return X64_SIGSEGV;
++    case 7:
++        *si_code = X64_BUS_ADRALN;
++        return X64_SIGBUS;
++    default:
++        *si_code = X64_SEGV_MAPERR;
++        return X64_SIGSEGV;
++    }
++}
+ 
+ X64_ENTRY_API void __x64_trap(i64 where, i64 reason)
+ {
++#ifdef X64_SIG_ENGINE
++    int si_code = 0;
++    int sig = trap_reason_signal(reason, &si_code);
++    /* `where` is already the exact address the lifter trapped at: the end of
++     * the function for reason 1, the offending instruction otherwise. */
++    x64_fault_report((u64)where, (u64)where, (u64)reason, sig, si_code);
++#else
+     char msg[160];
+     int off = 0;
+     /* docs/m3-design.md §6.2 kind 1: where is the trap address, reason is the
+@@ -1201,7 +1454,14 @@
+     off = put_str(msg, off, ")\n");
+     diag_write(msg, off);
+     diag_exit(132);
++#endif
++#if !defined(X64_FAULT_CAN_RETURN)
++    /* A returning fault is the normal case only in --fault-signals builds:
++     * the signal was raised and the emitted call site unwinds. Every other
++     * build exits above, so this guard documents that the call cannot return
++     * (and keeps the compiler from falling through into the next function). */
+     __builtin_trap();
++#endif
+ }
+ 
+ /* ------------------------------------------------------------------------ *
+@@ -2168,7 +2428,11 @@
+ 
+     mi = trap_module_of(where);
+     g_trap_mod = (mi < 0) ? -1 : (i64)mi;
+-    if (mi >= 0 && kind != X64_TRAP_KIND_BAD_ADDR) {
++    /* Kind 4 (fault -> signal) names the faulting pc in `where`, which is
++     * code and normally readable -- but the fault may be exactly the page
++     * table disagreeing about that, so it does not read either. The symbol
++     * lookup below is a pure table scan and always runs. */
++    if (mi >= 0 && kind != X64_TRAP_KIND_BAD_ADDR && kind != X64_TRAP_KIND_FAULT) {
+         u64 off = where - x64_mod_base[mi];
+         if (off < x64_mod_size[mi]) {
+             n = x64_mod_size[mi] - off;
+@@ -4154,6 +4418,24 @@
+     }
+ }
+ 
++/* uname(63): six 65-byte fields, 390 bytes, written into the guest buffer. The
++ * strings belong to the host (sysname/machine are the ABI the guest really runs
++ * on; release/version say c6os wasm), so this is a buffer translation and
++ * nothing else. Without the case the dispatcher below answers -ENOSYS, which is
++ * what made busybox's uname print an empty line: `uname()` fails, uname_info
++ * stays zeroed, and every field is skipped. */
++static i64 sys_uname(i64 buf)
++{
++    if (buf == 0)
++        return X64_EFAULT;
++    x64_check_range(buf, 390);
++    if (!x64_out_ok((u64)buf, 390))
++        return X64_EFAULT;
++    return __x64_linux_syscall(X64_NR_UNAME,
++                               linux_offset(x64_out_ptr(buf, 390)),
++                               0, 0, 0, 0, 0);
++}
++
+ static i64 sys_getcwd(i64 buf, i64 size)
+ {
+     if (size <= 0 || (u64)size > 0xffffffffULL)
+@@ -4700,6 +4982,9 @@
+ #define X64_SI_INFO_CODE    8
+ #define X64_SI_INFO_PID     16
+ #define X64_SI_INFO_UID     20
++/* _sifields._sigfault.si_addr -- the same offset as si_pid, a different union
++ * arm, which is why the code writes only one of the two. */
++#define X64_SI_INFO_ADDR    16
+ #define X64_SI_KERNEL       0x80
+ 
+ /* The head of %x64.state.  Only gpr[], rip, rflags and member 11
+@@ -4923,9 +5208,15 @@
+ 
+ /* Build the frame and enter the handler. Returns X64_SIG_HANDLED once the
+  * handler's outermost frame returned and the interrupted context is back in
+- * place. */
++ * place.
++ *
++ * `si_code` / `si_addr` are the siginfo a kernel-generated fault carries: for
++ * SIGSEGV/SIGBUS they are SEGV_MAPERR/SEGV_ACCERR and the faulting address,
++ * which is what a handler reads through `info->si_addr`. A signal sent by
++ * kill(2) has SI_USER and no address, which is the (0, 0) case. */
+ static int x64_sig_call_handler(void *st, i64 sig, i64 handler, u64 flags,
+-                                u64 restorer, u64 setmask)
++                                u64 restorer, u64 setmask, i64 si_code,
++                                u64 si_addr)
+ {
+     x64_sig_state *s = (x64_sig_state *)st;
+     u64 frame, pretcode, saved_mask, newmask, saved_expected;
+@@ -4990,9 +5281,18 @@
+     sig_st(p, X64_SF_SIGMASK, saved_mask);
+     sig_st(p, X64_SF_INFO + X64_SI_INFO_SIGNO, (u64)sig);
+     sig_st(p, X64_SF_INFO + X64_SI_INFO_ERRNO, 0);
+-    sig_st(p, X64_SF_INFO + X64_SI_INFO_CODE, X64_SI_KERNEL);
+-    sig_st(p, X64_SF_INFO + X64_SI_INFO_PID, 0); /* kernel-generated */
+-    sig_st(p, X64_SF_INFO + X64_SI_INFO_UID, 0);
++    sig_st(p, X64_SF_INFO + X64_SI_INFO_CODE, (u64)si_code);
++    if ((u64)si_code == X64_SI_KERNEL) {
++        /* Sent by the kernel itself (kill(2) through the host): the union arm
++         * is _kill, so pid/uid sit at +16/+20 and there is no si_addr. */
++        sig_st(p, X64_SF_INFO + X64_SI_INFO_PID, 0);
++        sig_st(p, X64_SF_INFO + X64_SI_INFO_UID, 0);
++    } else {
++        /* A hardware fault (SEGV_x, BUS_x, FPE_x, ILL_x): the union arm is
++         * _sigfault, whose only member on x86-64 is si_addr at +16. */
++        sig_st(p, X64_SF_INFO + X64_SI_INFO_ADDR, si_addr);
++        sig_st(p, X64_SF_INFO + X64_SI_INFO_ADDR + 8, 0);
++    }
+ 
+     g_sig_rec[depth].frame = frame;
+     g_sig_rec[depth].consumed = 0;
+@@ -5024,7 +5324,11 @@
+     return X64_SIG_HANDLED;
+ }
+ 
+-static int x64_sig_deliver(void *st, i64 sig)
++/* `si_code`/`si_addr` describe where the signal came from: a hardware fault
++ * carries the SEGV_x/BUS_x/FPE_x/ILL_x code and the faulting address, a
++ * signal
++ * taken from the host queue carries SI_KERNEL and no address. */
++static int x64_sig_deliver2(void *st, i64 sig, i64 si_code, u64 si_addr)
+ {
+     i64 handler, flags, restorer, setmask;
+ 
+@@ -5048,7 +5352,49 @@
+     }
+     g_sig_restart = ((u64)flags & X64_SA_RESTART) != 0;
+     return x64_sig_call_handler(st, sig, handler, (u64)flags, (u64)restorer,
+-                               (u64)setmask);
++                               (u64)setmask, si_code, si_addr);
++}
++
++/* The path the syscall return takes for a signal the host queued (kill(2),
++ * SIGCHLD, ...). No fault payload: SI_KERNEL, the value the frame carried
++ * before hardware faults existed, so every existing frame byte matches. */
++static int x64_sig_deliver(void *st, i64 sig)
++{
++    return x64_sig_deliver2(st, sig, X64_SI_KERNEL, 0);
++}
++
++/* Called by @__x64_run's landing pad after it caught the runtime's wasm EH tag
++ * (src/x64/lift/dispatch.c6). The pad has already unwound every nested wasm
++ * frame; this turns the pending fault into the signal the CPU would have
++ * raised and runs the disposition on the interrupted state. `st` is the
++ * module's one %x64.state, whose %rip the emitted access path patched to the
++ * faulting instruction (x64_fault_pc).
++ *
++ * A handler sees the exact interrupted state and `rt_sigreturn` resumes it; a
++ * process with no handler reaches x64_sig_terminate, whose diag_exit(128+sig)
++ * becomes the wait status the parent shell reports as `Segmentation fault`.
++ */
++X64_ENTRY_API void __x64_fault_deliver(void *st)
++{
++    x64_sig_state *s = (x64_sig_state *)st;
++    int sig = g_fault_sig;
++    int code = g_fault_code;
++    u64 addr = g_fault_addr;
++    u64 where = g_fault_where;
++
++    x64_fault_pending = 0;
++    if (sig < 1 || sig > 64) { /* a torn record: never deliver garbage */
++        sig = X64_SIGSEGV;
++        code = X64_SEGV_MAPERR;
++    }
++    if (s == 0)
++        x64_sig_terminate(sig);
++    /* The faulting instruction, not the basic block's leader: the GPRs, %rsp
++     * and %rflags are already the block's live values, so %rip is the only
++     * piece the block-level store could not keep exact. */
++    if (where != 0)
++        s->rip = where;
++    (void)x64_sig_deliver2(st, sig, code, addr);
+ }
+ 
+ /* ---- the signal syscalls ------------------------------------------------ */
+@@ -5497,6 +5843,8 @@
+         return sys_fcntl(a1, a2, a3);
+     case X64_NR_GETCWD:
+         return sys_getcwd(a1, a2);
++    case X64_NR_UNAME:
++        return sys_uname(a1);
+     case X64_NR_GETTIMEOFDAY:
+         return sys_gettimeofday(a1, a2);
+     case X64_NR_GETTID:

@@ -26,7 +26,20 @@ import {
 	attachTtyViews,
 	createTtySab,
 } from './tty-layout.mjs';
+import { LOAD_ASSETS, LoadProgressUi, streamFetchBytes } from './load-progress.mjs';
 import { parseFirmwareContainer } from './image-firmware.mjs';
+import {
+	HOSTFS,
+	createHostFsSab,
+	fileSystemAccessSupported,
+	forgetHostDir,
+	hostDirPermission,
+	loadHostDir,
+	persistHostDir,
+	sendHostCommand,
+	validateMountPoint,
+} from './hostdir-fs.mjs';
+import { HostFsExecutor } from './hostdir-executor.mjs';
 
 (() => {
 	'use strict';
@@ -66,9 +79,106 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 	const stageEl = document.getElementById('stage');
 	const countersEl = document.getElementById('counters');
 	const uploadStatusEl = document.getElementById('upload-status');
+	const hostdirOpenBtn = document.getElementById('hostdir-open');
+	const hostdirPointInput = document.getElementById('hostdir-point');
+	const hostdirRemountBtn = document.getElementById('hostdir-remount');
+	const hostdirUnmountBtn = document.getElementById('hostdir-unmount');
+	const hostdirStatusEl = document.getElementById('hostdir-status');
 	const isolationEl = document.getElementById('isolation');
+	const wedgeEl = document.getElementById('wedge');
+	const wedgeTextEl = document.getElementById('wedge-text');
+	const wedgeRestartBtn = document.getElementById('wedge-restart');
+	const supervisorEl = document.getElementById('supervisor');
 	const errEl = document.getElementById('err');
 	const termEl = document.getElementById('term');
+
+	/* ---- loading progress ------------------------------------------------- */
+	/* One absolute URL per boot asset: the same values are handed to the
+	 * Worker, and the retry button replays exactly one of them, so a single
+	 * failed fetch never re-downloads the assets that already arrived. */
+	/* The uya-agent module is delivered gz-only (its raw form exceeds the
+	 * GitHub 100 MB per-file limit); keep the encoding next to the URL so the
+	 * Worker gets the right field and the retry button the right URL. */
+	const LOAD_AGENT = PAGE.agentGzUrl === null
+		? (PAGE.agentUrl === null
+			? null
+			: { url: assetUrl(PAGE.agentUrl, '../build/uya-agent-tui.wasm'), gzip: false })
+		: { url: assetUrl(PAGE.agentGzUrl, '../build/uya-agent-tui.wasm.gz'), gzip: true };
+
+	const LOAD_URLS = {
+		kernel: assetUrl(PAGE.c6osUrl, '../c6os/build/wasm-load/c6os.wasm'),
+		guest: assetUrl(PAGE.guestUrl, '../build/busybox-sh-uya.wasm'),
+		agent: LOAD_AGENT ? LOAD_AGENT.url : null,
+		manifest: assetUrl(PAGE.imageManifestUrl, '../image/manifest.json'),
+		image: assetUrl(PAGE.imageBlobUrl, '../image/image.bin'),
+	};
+
+	const query = new URLSearchParams(location.search);
+	/* `?noprogress=1` is the A/B control for the progress-overhead
+	 * measurement: the Worker stages the identical boot but posts no per-chunk
+	 * samples, and the overlay does no DOM work at all. */
+	const PROGRESS = !query.has('noprogress');
+	/* Test-only (honest) failure injection: `?fail=<asset id>` makes the FIRST
+	 * attempt for that one asset use a URL that 404s; the retry button then
+	 * re-runs it against the real URL.  check-load-progress.mjs uses it to
+	 * exercise the error/retry path without a broken deployment. */
+	const failAsset = query.get('fail');
+	const FAIL_FIRST = failAsset && LOAD_URLS[failAsset]
+		? {
+			id: failAsset,
+			url: new URL('./__load-progress-404__/' + failAsset + '.bin', document.baseURI).href,
+		}
+		: null;
+
+	/* The overlay is part of index.html (visible at first paint); this object
+	 * only fills it in.  It must never be able to stop the boot, so a failure
+	 * to construct it is logged and ignored. */
+	const loadRoot = document.getElementById('boot-loader');
+	let loadUi = null;
+	try {
+		loadUi = new LoadProgressUi({
+			root: PROGRESS ? loadRoot : null,
+			assets: LOAD_ASSETS,
+			onRetry: (id) => retryAsset(id),
+		});
+		/* Publish window.__C6OS_load immediately: the tests (and anyone
+		 * looking) can see the phase machine before the first byte. */
+		loadUi.probe();
+		if (!PROGRESS && loadRoot) loadRoot.hidden = true;
+	} catch (err) {
+		console.error('[c6os-page] load-progress UI failed: ' + ((err && err.message) || err));
+	}
+
+	/* Boot is "done" for the page when the first guest byte reaches xterm:
+	 * that byte is the ash prompt/banner, so the overlay disappears exactly
+	 * when the terminal has something real in it, and keystrokes are refused
+	 * until then. */
+	let bootDone = false;
+	let shellStartedAt = 0;
+
+	function retryAsset(id) {
+		if (!worker) return { ok: false, error: 'worker not running' };
+		const url = LOAD_URLS[id] || null;
+		worker.postMessage({ type: 'retry', id: String(id || ''), url });
+		return { ok: true, id, url };
+	}
+
+	function finishBoot() {
+		if (bootDone) return;
+		bootDone = true;
+		if (loadUi) {
+			if (shellStartedAt) {
+				loadUi.finishPhase('shell', performance.now() - shellStartedAt);
+			}
+			loadUi.finish();
+		}
+		/* Now the terminal is the thing to look at (and to type into).  The
+		 * cursor starts blinking only here: before this point the input gate
+		 * is closed (see term.onData), so a blinking cursor would be a lie. */
+		try { term.focus(); } catch { /* renderer-only */ }
+		armCursorBlink('boot');
+		renderHud();
+	}
 
 	const status = {
 		state: 'BOOT',
@@ -79,6 +189,12 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 		cols: PAGE.cols || 100,
 		rows: PAGE.rows || 30,
 		termBytes: 0,
+		/* Effective terminal cursor state, owned by armCursorBlink(): true only
+		 * while the guest shell exists, the page is visible and the blink
+		 * policy is enabled (?noblink=1 turns it off).  xterm draws the
+		 * inactive outline by itself while the terminal is not focused. */
+		cursorBlink: false,
+		cursorInactiveStyle: 'outline',
 		error: null,
 		meta: null,
 		counter: null,
@@ -99,14 +215,82 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 		upload: null,
 		uploadError: null,
 		uploadMaxBytes: MAX_UPLOAD_BYTES,
+		/* Host directory mount ("打开本机目录…"): one local directory the user
+		 * grants with showDirectoryPicker(), mounted at /host in the guest.
+		 * `supported` is the File System Access API probe; `mounted` flips only
+		 * when the Worker confirms it installed the mount; `lastError` is the
+		 * honest reason nothing is mounted (unsupported browser, cancelled
+		 * picker, denied permission). */
+		hostDir: {
+			supported: fileSystemAccessSupported(),
+			point: '/host',
+			mounted: false,
+			name: '',
+			lastError: null,
+			/* Stable reason code of the last refusal (see validateMountPoint):
+			 * 'root', 'nested', 'image-collision', ... plus the human message in
+			 * lastError; null when the last action succeeded. */
+			code: null,
+			restorable: false,
+			permission: null,
+			requests: 0,
+			ops: 0,
+			reads: 0,
+			writes: 0,
+			bytesRead: 0,
+			bytesWritten: 0,
+			workerMounts: [],
+		},
+		/* Non-null while the tty is not being consumed: { seconds, queued,
+		 * pendingOut, outQuietSeconds, beat }.  Set by checkLiveness(); shown
+		 * in the HUD so "nothing happens when I type" has a reason on screen
+		 * instead of a silent dead terminal. */
+		wedge: null,
+		/* Non-null once the guest process tree is gone (pid-1 fault/trap or a
+		 * Worker-level failure): { reason, detail, short, at, rc }.  A dead
+		 * guest is the one state that is *not* a stall and still needs a
+		 * restart control, so it gets its own field and its own HUD text. */
+		guestFault: null,
+		/* Non-null once the guest process tree exited *without* a Worker-level
+		 * error: { reason, short, at, rc }.  `exit` in the shell, or a pid-1
+		 * death the guest's own stack guard turned into a diagnosable exit,
+		 * ends in DONE — where there is nothing left to type at — so the same
+		 * notice + restart control is rendered from here. */
+		guestGone: null,
+		/* The last automatic recovery the page performed, and why:
+		 * { kind, at, unread, beatAgeMs, toPromptMs }.  `kind` is
+		 * 'interrupt-undeliverable' when a queued ^C could not reach a
+		 * spinning guest (no syscall, so no host hook can run) and the only
+		 * honest recovery is a restart. */
+		recovery: null,
+		/* What the supervisor Worker (its own thread) measured: the last
+		 * event, a bounded history, and whether it asked for a restart while
+		 * this thread could not run.  Filled from `supervisor-event`
+		 * messages; see supervisor.js. */
+		supervisor: {
+			ready: false,
+			sampleMs: 0,
+			pageSilentMs: 0,
+			last: null,
+			events: [],
+			restartRequest: null,
+			error: null,
+		},
 		workerLog: [],
 	};
 
+	/* Cursor policy (the whole story is in the "cursor blink" block below):
+	 * `cursorBlink` starts false because the input gate is still closed until
+	 * the shell prompt exists, and armCursorBlink() turns it on at finishBoot.
+	 * When the terminal is not focused xterm draws `cursorInactiveStyle`
+	 * instead - 'outline' is xterm's own default and is written out here so
+	 * the unfocused look is a decision, not a default we happened to inherit. */
 	const term = new Terminal({
 		cols: status.cols,
 		rows: status.rows,
 		scrollback: 5000,
 		cursorBlink: false,
+		cursorInactiveStyle: 'outline',
 		// Guest bytes already carry the CRLF the tty line discipline's OPOST
 		// adds; a real terminal must not rewrite the stream.
 		convertEol: false,
@@ -126,8 +310,138 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 		},
 	});
 	term.open(termEl);
-	term.focus();
+	/* No auto-focus here: the boot overlay covers the terminal and the page
+	 * takes focus only once the shell prompt exists (finishBoot).  A click
+	 * still focuses it while the overlay is up - harmless, the input gate in
+	 * term.onData keeps those bytes out of a guest that is not running yet. */
 	termEl.addEventListener('mousedown', () => term.focus());
+
+	/* ---- caret idle suppression (what makes the blinking cursor cheap) ---- */
+	/* xterm puts keyboard input in a hidden <textarea>.  While that textarea
+	 * is focused AND editable, Chrome blinks its (invisible, off-screen) caret
+	 * about twice a second, and every caret tick runs a main-thread lifecycle
+	 * that re-styles any active CSS animation - including the cursor blink
+	 * below.  That is worth ~2 style recalcs/s for a cursor that changes
+	 * twice a second, forever.  While the user is not typing we therefore make
+	 * the textarea readOnly: focus and keydown handling are unchanged (xterm
+	 * sends each key from keydown, and we have measured the guest still
+	 * receives it), but Chrome stops the caret timer, so the composited cursor
+	 * animation costs no style recalcs at all.
+	 *
+	 * Any real input turns the textarea editable again *before* the browser
+	 * acts on that event, so IME composition and paste keep their normal
+	 * editable path; compositionstart..compositionend are never allowed to idle
+	 * out from under an open composition.  The helper textarea is 0x0,
+	 * off-screen and opacity:0 - its readOnly state is not user-visible. */
+	const CARET_IDLE_MS = 400;
+	const helperTextarea = termEl.querySelector('.xterm-helper-textarea');
+	let caretIdleTimer = 0;
+	let caretComposing = false;
+
+	function caretIdleNow() {
+		if (!helperTextarea || caretComposing) return;
+		helperTextarea.readOnly = true;
+	}
+
+	function caretActive() {
+		if (!helperTextarea) return;
+		/* disableStdin is xterm's own reason to keep the textarea readOnly. */
+		if (term.options.disableStdin !== true) helperTextarea.readOnly = false;
+		if (caretIdleTimer) clearTimeout(caretIdleTimer);
+		caretIdleTimer = setTimeout(() => {
+			caretIdleTimer = 0;
+			caretIdleNow();
+		}, CARET_IDLE_MS);
+	}
+
+	if (helperTextarea) {
+		/* Capture phase: we run before xterm's own handlers, so the textarea is
+		 * already editable when the event's default action (composition/paste)
+		 * is evaluated. */
+		for (const name of ['keydown', 'keyup', 'beforeinput', 'input', 'paste',
+			'cut', 'copy', 'focus', 'pointerdown']) {
+			helperTextarea.addEventListener(name, caretActive, true);
+		}
+		helperTextarea.addEventListener('compositionstart', () => {
+			caretComposing = true;
+			caretActive();
+		}, true);
+		helperTextarea.addEventListener('compositionupdate', caretActive, true);
+		helperTextarea.addEventListener('compositionend', () => {
+			caretComposing = false;
+			caretActive();
+		}, true);
+		helperTextarea.addEventListener('blur', () => {
+			caretComposing = false;
+			if (caretIdleTimer) { clearTimeout(caretIdleTimer); caretIdleTimer = 0; }
+			helperTextarea.readOnly = true;
+		}, true);
+		caretIdleNow();
+	}
+
+	/* ---- cursor blink ------------------------------------------------------ */
+	/* A real terminal blinks its cursor while you are typing into it and shows
+	 * a hollow (inactive) cursor when it does not have focus.  xterm already
+	 * implements both halves: the blink is a CSS animation on the cursor cell
+	 * and it is applied only while the terminal textarea has focus; otherwise
+	 * the renderer draws `cursorInactiveStyle` ('outline').  The animation
+	 * itself is replaced in index.html: xterm 6 animates the cursor cell's
+	 * `background-color`/`color`, which Chrome recalculates style for on every
+	 * animation frame (~60 recalcs/s); the page's rule swaps in a compositor-only
+	 * `opacity` blink, and the caret idle suppression above keeps the focused
+	 * textarea's caret timer from dragging it back onto the main thread.
+	 * What is left for the page is a *policy* on top of that, because two of
+	 * its states must not blink even when the terminal has focus:
+	 *
+	 *   - before the guest shell exists the input gate below is still closed,
+	 *     so a blinking cursor would claim "type here" while every byte is
+	 *     dropped.  `cursorBlink` therefore starts false and is armed by
+	 *     finishBoot(), which is also the moment the terminal takes focus;
+	 *   - a hidden page (background tab) must not keep the cursor animation
+	 *     (and its repaint wakeups) alive: cursorBlink is switched off while
+	 *     document.visibilityState is 'hidden' and back on when it is shown.
+	 *
+	 * Every state change goes through armCursorBlink(), which recomputes the
+	 * flag from those three inputs only.  That is what keeps the guest-output,
+	 * reboot (term.reset()) and focus-handover paths from leaving it off: none
+	 * of them may write cursorBlink directly.
+	 *
+	 * `?noblink=1` is the honest A/B control for measuring the idle cost: the
+	 * identical page and guest, with the blink policy disabled. */
+	const CURSOR_BLINK = PAGE.cursorBlink !== false && !query.has('noblink');
+	/* The inactive look is a decision: xterm's default outline, kept. */
+	const CURSOR_INACTIVE_STYLE = 'outline';
+	let cursorBlinkWanted = false;
+
+	function pageVisible() {
+		return document.visibilityState !== 'hidden';
+	}
+
+	/* Returns the effective cursorBlink value now in force.  Focus is not an
+	 * input: xterm itself suppresses the animation while the terminal is not
+	 * focused.  `reason` is only used for the ?debug=1 log line. */
+	function armCursorBlink(reason) {
+		const on = CURSOR_BLINK && bootDone && pageVisible();
+		if (on !== cursorBlinkWanted) {
+			cursorBlinkWanted = on;
+			try {
+				term.options.cursorBlink = on;
+			} catch { /* renderer-only */ }
+			if (DEBUG) {
+				console.log('[c6os-page] cursor blink ' + (on ? 'on' : 'off') +
+					(reason ? ' (' + reason + ')' : ''));
+			}
+		}
+		status.cursorBlink = on;
+		return on;
+	}
+
+	document.addEventListener('visibilitychange', () => {
+		armCursorBlink('visibility');
+		/* A hidden tab is throttled by Chromium: its silence must not be read
+		 * as an unresponsive thread (see supervisor.js). */
+		supPost({ type: 'visibility', hidden: !pageVisible() });
+	});
 
 	/* ---- geometry: the terminal follows the page -------------------------- */
 	/* The page used to be pinned to 100x30, so only a small block of a normal
@@ -262,6 +576,19 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 		flushHost();
 	}
 
+	/* User-action feedback for the host-directory mount.  Unlike hostLine() it
+	 * is not gated by ?debug: mounting a directory is something the user just
+	 * did, and its confirmation has to be visible.  It is written straight to
+	 * the terminal stream (where the user is looking) and kept out of
+	 * `transcript`, which stays guest output only. */
+	function hostNotice(text) {
+		const line = '[c6os] ' + String(text);
+		note(line);
+		try {
+			term.write('\r\n\x1b[2m' + line + '\x1b[0m\r\n');
+		} catch { /* renderer-only */ }
+	}
+
 	function note(line) {
 		const text = String(line);
 		status.workerLog.push(text);
@@ -295,6 +622,54 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 					status.upload.entries + ' files, ' + status.upload.blobBytes + ' B)'
 				: '';
 		}
+		/* Host directory: the unmount button only exists while something is
+		 * mounted, and the status line stays silent until there is news. */
+		if (hostdirStatusEl) {
+			const h = status.hostDir;
+			hostdirStatusEl.textContent = h.lastError
+				? '· host dir: ' + h.lastError
+				: (h.mounted ? '· ' + h.point + ' ← ' + (h.name || 'local dir') : '');
+			/* A refusal is shown in a warning colour until the next success. */
+			hostdirStatusEl.dataset.bad = h.lastError ? '1' : '0';
+		}
+		if (hostdirUnmountBtn) hostdirUnmountBtn.hidden = status.hostDir.mounted !== true;
+		if (hostdirRemountBtn) hostdirRemountBtn.hidden = status.hostDir.mounted !== true;
+		/* "Nothing happens when I type" gets a visible reason: either the tty has
+		 * bytes nothing is reading (a guest that is spinning or suspended), or
+		 * the guest process tree is gone.  Both are shown here, in the one
+		 * place the user looks, and both keep the restart button reachable:
+		 * a FAILED guest used to hide the only control that could bring it
+		 * back (see setGuestFault). */
+		if (wedgeEl) {
+			const w = status.wedge;
+			const f = status.guestFault || status.guestGone;
+			wedgeEl.hidden = !w && !f;
+			if (f && wedgeTextEl) {
+				wedgeTextEl.textContent = '客机已退出：' + f.short;
+			} else if (w && wedgeTextEl) {
+				wedgeTextEl.textContent = '客机 ' + w.seconds + ' 秒未读输入' +
+					(w.queued ? '（' + w.queued + ' B 排队）' : '');
+			}
+		}
+		/* The supervisor's own thread measured something this thread could not
+		 * (a page-thread block, or a guest stall inside one).  Surface it as
+		 * its own HUD item so it is never confused with the live notice. */
+		if (supervisorEl) {
+			const s = status.supervisor;
+			if (s.last) {
+				supervisorEl.hidden = false;
+				supervisorEl.textContent = s.error
+					? '监督: 失败 ' + s.error
+					: (s.last.kind === 'page-unresponsive'
+						? '监督: 页面线程停摆 ' + s.last.seconds + ' s' +
+							(s.last.guestStalled ? '（客机同时未读输入 ' + s.last.guestStalled.unread + ' B）' : '')
+						: '监督: 客机 ' + s.last.seconds + ' s 未读输入' +
+							(s.last.whilePageBlocked ? '（页面线程停摆期间）' : ''));
+			} else {
+				supervisorEl.hidden = true;
+				supervisorEl.textContent = '';
+			}
+		}
 		document.title = (PAGE.title || 'c6os') + ' · ' + status.state;
 	}
 
@@ -302,6 +677,9 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 		status.state = next;
 		if (extra) Object.assign(status, extra);
 		renderHud();
+		/* The supervisor judges "stalled" differently per run state (a DONE
+		 * or BOOTING guest is not a stalled one), so it is told. */
+		supState();
 	}
 
 	function showErr(text) {
@@ -318,7 +696,59 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 		status.error = String(message);
 		setState('FAILED');
 		showErr(status.error);
+		/* The overlay must not cover the reason: a page-level failure (no
+		 * COOP/COEP, no SharedArrayBuffer, a fatal Worker error) is shown in
+		 * #err, which sits under the loader in z-order. */
+		if (loadUi) loadUi.dismiss(status.error);
 		console.error('[c6os-page] FAILED: ' + status.error);
+	}
+
+	/* The guest's whole process tree is gone (pid 1 trapped, the guest Worker
+	 * failed).  This is a FAILED page too, but unlike a page-level failure it
+	 * is recoverable in place: the image, the SAB and the granted host
+	 * directory all survive a Worker restart.  `finished` used to disarm the
+	 * liveness notice for a FAILED page, which hid the only restart control --
+	 * so the reason is recorded here, the notice is re-rendered from
+	 * `status.guestFault`, and checkLiveness() no longer has to carry it. */
+	function setGuestFault(reason, detail) {
+		const text = String(reason || 'guest fault');
+		const short = text.split(/\r?\n/)[0].slice(0, 160) || 'guest fault';
+		status.guestFault = {
+			reason: text,
+			detail: detail ? String(detail).slice(0, 4000) : '',
+			short,
+			at: Date.now(),
+			rc: status.exit ? status.exit.rc : null,
+		};
+		/* Not a stall: there is no guest left to read those bytes. */
+		status.wedge = null;
+		status.error = text;
+		setState('FAILED');
+		showErr(text);
+		if (loadUi) loadUi.dismiss(text);
+		note('guest fault: ' + short);
+		console.error('[c6os-page] guest fault: ' + short);
+	}
+
+	/* The guest's process tree is gone but nothing threw: the shell called
+	 * `exit`, or the guest's own stack guard turned a runaway recursion into a
+	 * diagnosable exit (`x64lang: bad guest address …`).  The state is DONE and
+	 * there is no shell to type at, so the same notice + 重启客机 the fault
+	 * path uses has to stay on screen — before this, `exit` and a guarded pid-1
+	 * death left the page with no in-place recovery at all.  Not a failure: the
+	 * state stays DONE, only the reason is recorded. */
+	function setGuestGone(rc) {
+		const code = typeof rc === 'number' ? rc : null;
+		const short = '退出码 ' + (code === null ? '未知' : code);
+		status.guestGone = {
+			reason: 'guest exit_group(' + (code === null ? '?' : code) + ')',
+			short,
+			at: Date.now(),
+			rc: code,
+		};
+		/* Not a stall: there is no guest left to read those bytes. */
+		status.wedge = null;
+		note('guest gone: exit_group(' + (code === null ? '?' : code) + ')');
 	}
 
 	/* An upload is rejected *without* touching the running guest: the page
@@ -368,8 +798,12 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 	}
 
 	/* Raw keyboard path: no local echo, no line editing.  The Worker's c6os
-	 * tty host applies canonical mode/ECHO/ICRNL exactly like a tty driver. */
+	 * tty host applies canonical mode/ECHO/ICRNL exactly like a tty driver.
+	 * Until the shell prompt exists the terminal is not usable: the loader
+	 * owns the screen and these bytes are dropped instead of queueing up for
+	 * a guest that has not started. */
 	term.onData((data) => {
+		if (!bootDone) return;
 		const n = pushBytes(enc.encode(String(data)));
 		if (n) status.lastInputBytes = n;
 	});
@@ -386,13 +820,164 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 		renderHud();
 	});
 
+	/* ---- liveness watchdog (idle-freeze fix) -----------------------------
+	 * The page is allowed to be slow; it is not allowed to lie.  A Worker that
+	 * a browser froze, reclaimed or never scheduled again delivers no event at
+	 * all, so `worker.onerror` never fires and keystrokes disappear silently.
+	 * The honest signal is the SAB: typed bytes that are still unconsumed
+	 * (IN_HEAD != IN_TAIL) while the Worker heartbeat (WORKER_BEAT) has not
+	 * moved for STALL_MS mean no thread is reading this terminal.  Either the
+	 * guest is spinning in a CPU-bound command (it never syscalls) or nothing
+	 * is running any more; both are worth saying out loud, and the second is
+	 * only recoverable by restarting the guest. */
+	const STALL_MS = 4000;
+	/* How long a queued ^C may stay unread before the page concludes that no
+	 * host code will ever run in this guest (see escalateInterrupt).  The
+	 * ordinary paths are two orders of magnitude faster: a guest inside
+	 * read(0) takes the byte in ~100 ms, and a guest that syscalls takes it at
+	 * the next host poll point (adapter._checkInterrupt). */
+	const INTERRUPT_GRACE_MS = 1000;
+	let lastBeat = -1;
+	let lastBeatAt = Date.now();
+	let lastOutAt = Date.now();
+	/* Set while a restart is in flight so the first guest byte after it can be
+	 * charged to the recovery that caused it. */
+	let recoveryAt = 0;
+	/* When the queued-VINTR scan first saw the byte.  The grace period is
+	 * measured from the *later* of the last heartbeat and this moment, so a
+	 * guest that is merely between two syscalls still gets a full second to
+	 * reach the next host poll point after the key was pressed. */
+	let interruptSeenAt = 0;
+
+	/* Is an unconsumed VINTR (0x03) still sitting in the IN ring?  Read-only:
+	 * the line discipline lives in the Worker, and the page only needs to know
+	 * whether the byte is still queued.  Cost: two Atomics.loads when the ring
+	 * is empty (the common case), a short scan of the queued bytes otherwise. */
+	function queuedInterrupt() {
+		if (!ctrl || !inRing) return false;
+		const head = Atomics.load(ctrl, I.IN_HEAD);
+		const tail = Atomics.load(ctrl, I.IN_TAIL);
+		let avail = Math.max(0, head - tail);
+		if (avail <= 0) return false;
+		avail = Math.min(avail, TTY_LAYOUT.inputCap);
+		let at = tail & TTY_LAYOUT.inputMask;
+		for (let i = 0; i < avail; i += 1) {
+			if (inRing[at] === 0x03) return true;
+			at = (at + 1) & TTY_LAYOUT.inputMask;
+		}
+		return false;
+	}
+
+	/* `^C` must always get the user back to a prompt.
+	 *
+	 *  - inside read(2): the Worker's line discipline turns the byte into
+	 *    SIGINT and the prompt comes back in ~100 ms;
+	 *  - inside a loop that makes syscalls: the adapter consumes the byte at
+	 *    the next host poll point (_checkInterrupt) and queues SIGINT for the
+	 *    process that is running, pid 1 included;
+	 *  - inside a loop that makes *no* syscall: no host code runs at all, so
+	 *    the byte cannot become a signal -- it stays in the ring and the guest
+	 *    keeps the CPU.  Nothing guest-side can fix that without preemption
+	 *    (the preempt guest is not shipped, docs/x64lang-preempt*).
+	 *
+	 * The third case is where this escalates: when a ^C has been sitting in
+	 * the ring for INTERRUPT_GRACE_MS *and* the worker heartbeat has not moved
+	 * (no thread is reading this terminal), the page does the only thing that
+	 * can honour the keystroke -- it restarts the guest (the same action as
+	 * 重启客机, which the user just asked for in the only way they can).  The
+	 * grace period and the frozen-beat condition are what keep it from firing
+	 * on the two working paths, so a pending byte is never stolen from a guest
+	 * that is about to read it. */
+	function escalateInterrupt(queued, quietMs) {
+		if (!pageReady || !worker) return false;
+		const at = Date.now();
+		status.recovery = {
+			kind: 'interrupt-undeliverable',
+			at,
+			unread: queued,
+			beatAgeMs: Math.round(quietMs),
+			toPromptMs: null,
+		};
+		recoveryAt = at;
+		status.wedge = null;
+		note('^C undeliverable: ' + queued + ' B still queued, worker beat frozen for ' +
+			Math.round(quietMs) + ' ms; restarting the guest');
+		hostNotice('^C 送不进客机：它在跑一段不让出 CPU、也不做系统调用的循环（' +
+			queued + ' B 输入没人读）。已按 ^C 重启客机，屏幕上的命令会丢失。');
+		stopWorker();
+		startWorker();
+		return true;
+	}
+
+	function checkLiveness(drained) {
+		if (!ctrl || !status.worker) return;
+		const now = Date.now();
+		const beat = Atomics.load(ctrl, I.WORKER_BEAT);
+		if (beat !== lastBeat) {
+			lastBeat = beat;
+			lastBeatAt = now;
+		}
+		if (drained) lastOutAt = now;
+		const queued = Math.max(0, Atomics.load(ctrl, I.IN_HEAD) - Atomics.load(ctrl, I.IN_TAIL));
+		const pendingOut = Math.max(0, Atomics.load(ctrl, I.OUT_HEAD) - Atomics.load(ctrl, I.OUT_TAIL));
+		const quietMs = now - lastBeatAt;
+		const finished = status.state === 'DONE' || status.state === 'FAILED';
+		const guestRunning = Atomics.load(ctrl, I.GUEST_STATE) === 1;
+		/* ^C first: it is the user's own request and must not wait for the
+		 * 4 s stall budget.  Checked only while the guest is still "running"
+		 * in the SAB, so a boot or an exited guest cannot be restarted by a
+		 * stale keystroke. */
+		const interruptQueuedNow = queued > 0 && queuedInterrupt();
+		if (!interruptQueuedNow) interruptSeenAt = 0;
+		if (interruptQueuedNow && !interruptSeenAt) interruptSeenAt = now;
+		if (interruptQueuedNow && guestRunning &&
+			now - Math.max(lastBeatAt, interruptSeenAt) >= INTERRUPT_GRACE_MS) {
+			if (escalateInterrupt(queued, quietMs)) return;
+		}
+		/* A ^C is in flight but the guest has not taken it (yet): either it is
+		 * about to reach a host poll point (the beat moves and any notice
+		 * clears on its own), or the escalation above restarts it.  Reporting
+		 * the keystroke the user just pressed as "unread input" would be the
+		 * wrong diagnosis, and a one-second flash of the notice is noise. */
+		if (interruptQueuedNow) return;
+		const stuck = !finished && queued > 0 && quietMs >= STALL_MS;
+		if (stuck) {
+			const seconds = Math.round(quietMs / 1000);
+			const first = !status.wedge;
+			status.wedge = {
+				seconds,
+				queued,
+				pendingOut,
+				outQuietSeconds: Math.round((now - lastOutAt) / 1000),
+				beat: beat | 0,
+			};
+			if (first) {
+				note('stall: ' + queued + ' typed byte(s) unread for ' + seconds + ' s; worker beat stopped at ' + (beat | 0));
+				hostNotice('客机 ' + seconds + ' 秒没有读取输入（Worker 心跳停止）：' +
+					'可能它正在跑一条不让出 CPU 的命令，也可能浏览器把 Worker 挂起/回收了。' +
+					'命令跑完会自己恢复；一直不动就点“重启客机”。');
+			}
+			renderHud();
+		} else if (status.wedge && (queued === 0 || quietMs < STALL_MS)) {
+			status.wedge = null;
+			renderHud();
+		}
+	}
+
 	/* ---- output ring ----------------------------------------------------- */
+	/* One drain pass.  Returns true when bytes were consumed.
+	 *
+	 * OUT_NOTIFY is cleared *before* OUT_HEAD/OUT_TAIL are read: the Worker
+	 * only posts its `tty-out` message on a 0 -> 1 transition, so a write that
+	 * lands between "clear" and "read" is either seen here or re-posts, and a
+	 * write during the drain re-posts too.  No lost wakeup, no polling. */
 	function drain() {
-		if (!ctrl || !outRing) return;
+		if (!ctrl || !outRing) return false;
+		Atomics.store(ctrl, I.OUT_NOTIFY, 0);
 		flushPendingInput();
 		const head = Atomics.load(ctrl, I.OUT_HEAD);
 		const tail = Atomics.load(ctrl, I.OUT_TAIL);
-		if (head === tail) return;
+		if (head === tail) return false;
 		const len = Math.min(head - tail, TTY_LAYOUT.outputCap);
 		const bytes = new Uint8Array(len);
 		const start = tail & TTY_LAYOUT.outputMask;
@@ -412,8 +997,30 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 			term.write(text);
 			status.termBytes += bytes.length;
 			renderHud();
+			/* First guest byte after a recovery = the new shell's prompt: this
+			 * is the number the HUD/report quotes for "^C to prompt". */
+			if (recoveryAt && status.recovery) {
+				status.recovery.toPromptMs = Date.now() - recoveryAt;
+				recoveryAt = 0;
+			}
+			/* First guest byte = the shell prompt (or the ash banner): the
+			 * boot overlay has done its job and the terminal takes over. */
+			finishBoot();
 		}
 		flushHost();
+		return true;
+	}
+
+	/* The event-driven pump: called from the Worker's `tty-out` message, from
+	 * a visibility/resume transition, and from the 200 ms backstop.  Message
+	 * tasks are not timers, so this keeps running in a hidden tab -- the
+	 * reason a backgrounded page no longer freezes (see tty-layout.mjs). */
+	function pumpNow(reason) {
+		if (!ctrl) return;
+		flushPendingInput();
+		const drained = drain();
+		flushHost();
+		checkLiveness(drained, reason);
 	}
 
 	function screenText() {
@@ -435,8 +1042,43 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 	function handleMessage(message) {
 		if (!message || typeof message !== 'object') return;
 		switch (message.type) {
+			case 'phase':
+				/* Loader phase transitions from the Worker: 'begin' before the
+				 * real work, 'done' with the measured elapsed ms. */
+				if (loadUi) {
+					if (message.state === 'begin') loadUi.begin(message.phase);
+					else loadUi.finishPhase(message.phase, message.ms);
+				}
+				return;
+			case 'asset':
+				/* One streamed sample (throttled in the Worker): the overlay
+				 * coalesces them into one animation-frame DOM update. */
+				if (loadUi) loadUi.asset(message);
+				return;
+			case 'asset-error':
+				note('load error: ' + (message.id || '?') + ' ' + (message.url || '') +
+					' ' + (message.status ? 'HTTP ' + message.status : '') +
+					(message.message ? ' ' + message.message : ''));
+				if (loadUi && PROGRESS) {
+					loadUi.fail({
+						phase: message.phase,
+						id: message.id,
+						label: message.label,
+						url: message.url,
+						status: message.status,
+						message: message.message,
+					});
+				} else {
+					fail('asset ' + (message.id || '?') + ' failed: ' + (message.url || '') +
+						' ' + (message.status ? 'HTTP ' + message.status : message.message));
+				}
+				return;
+			case 'asset-retry':
+				note('retrying ' + (message.id || '?') + ' ' + (message.url || ''));
+				return;
 			case 'stage':
 				status.stage = message.stage;
+				if (message.stage === 'running') shellStartedAt = performance.now();
 				renderHud();
 				return;
 			case 'meta':
@@ -485,17 +1127,40 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 					if (Array.isArray(message.stats.mmuApi)) status.mmuApi = message.stats.mmuApi;
 				}
 				if (message.error) {
-					fail(message.error);
+					/* The guest died inside itself (pid 1 trap): report it and
+					 * keep the restart control, which is the only recovery. */
+					setGuestFault(message.error);
 					return;
 				}
 				hostLine(`guest exit_group(${message.rc}) after ${message.elapsedMs} ms; ` +
 					`c6_wasm_write ${message.stats.c6WriteBytes} B in ${message.stats.c6WriteCalls} calls`);
 				hostLine('guest process has exited. This terminal is now the c6os tty host only ' +
 					'(keystrokes are echoed and counted; no shell is running).');
+				setGuestGone(message.rc);
 				setState('DONE');
 				return;
 			case 'echo':
 				renderHud();
+				return;
+			case 'tty-out':
+				/* The Worker has bytes in the OUT ring: this message *is* the
+				 * pump.  A message task is not a timer, so it still runs in a
+				 * hidden/backgrounded tab (and unlike setInterval it costs
+				 * nothing while the guest is idle).  It is also the reason the
+				 * tty is never waiting on the page's timers. */
+				pumpNow();
+				return;
+			case HOSTFS.MSG_REQUEST:
+				/* The guest Worker is parked in Atomics.wait on the bridge SAB:
+				 * this must always answer, even after an unmount, or the guest's
+				 * syscall only ends on the bridge timeout. */
+				status.hostDir.requests += 1;
+				if (lastHostExecutor) {
+					void lastHostExecutor.serve(message);
+				}
+				return;
+			case 'hostdir-status':
+				hostDirPatch({ workerMounts: Array.isArray(message.mounts) ? message.mounts : [] });
 				return;
 			case 'error':
 				fail(message.error || 'worker error');
@@ -503,6 +1168,183 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 			default:
 				note('worker message ' + JSON.stringify(message).slice(0, 240));
 		}
+	}
+
+	/* ---- supervisor: the watchdog that is not on this thread ---------------
+	 * Everything above runs on the page's main thread, and so does every way
+	 * the user could react to a stall.  A synchronous loop here therefore
+	 * freezes the observer together with the observed (measured: an injected
+	 * 6 s page-thread loop ran no timer at all, so no notice could appear).
+	 * `supervisor.js` is a dedicated Worker that watches the same SAB from
+	 * outside this thread, is pinged by the 200 ms pump backstop, owns the
+	 * guest Worker handle (so it can terminate it) and reports one event per
+	 * episode.  Its messages queue while this thread is blocked and are
+	 * delivered the moment it runs again: that is how a page-thread stall
+	 * becomes visible at all.
+	 *
+	 * The page still decides *what* to boot and *when* to restart (it owns the
+	 * image, the upload bytes and the host-directory grant); the supervisor
+	 * only observes, relays and, when asked, terminates. */
+	let supervisor = null;
+	/* Monotonic guest generation, stamped by the supervisor on every relayed
+	 * message: a message that arrives after its guest was replaced describes a
+	 * process tree that no longer exists and must not touch this page's state
+	 * (an old guest's `exit {error}` arriving during a fresh boot would
+	 * otherwise paint a fault over a healthy shell). */
+	let guestEpoch = 0;
+	const SUPERVISOR_PAGE_SILENT_MS = 1500;
+	const SUPERVISOR_MAX_EVENTS = 16;
+
+	function supPost(message, transfer) {
+		if (!supervisor) return false;
+		try {
+			supervisor.postMessage(message, transfer || undefined);
+			return true;
+		} catch (err) {
+			status.supervisor.error = String((err && err.message) || err);
+			return false;
+		}
+	}
+
+	function startSupervisor(sab) {
+		if (!supervisor) {
+			try {
+				supervisor = new Worker(new URL('./supervisor.js', import.meta.url), {
+					type: 'module',
+					name: 'c6os-supervisor',
+				});
+			} catch (err) {
+				status.supervisor.error = 'cannot start: ' + String((err && err.message) || err);
+				note('supervisor: ' + status.supervisor.error);
+				return;
+			}
+			supervisor.onmessage = (event) => handleSupervisorMessage(event.data);
+			supervisor.onmessageerror = () => {
+				status.supervisor.error = 'supervisor message could not be deserialized';
+			};
+			supervisor.onerror = (event) => {
+				if (typeof event.preventDefault === 'function') event.preventDefault();
+				status.supervisor.error = String((event && event.message) || 'supervisor error');
+				note('supervisor: ' + status.supervisor.error);
+				renderHud();
+			};
+		}
+		supPost({
+			type: 'watch',
+			sab,
+			ctrlInts: TTY_LAYOUT.ctrlInts,
+			stallMs: STALL_MS,
+			pageSilentMs: SUPERVISOR_PAGE_SILENT_MS,
+			state: status.state,
+			guestAlive: !!worker,
+		});
+		supPost({ type: 'visibility', hidden: !pageVisible() });
+	}
+
+	/* The page -> supervisor half of the liveness channel.  `page-beat` is the
+	 * only periodic message (5/s from the pump backstop, and nothing at all
+	 * while the tab is hidden where timers are throttled by design). */
+	function supBeat() {
+		supPost({ type: 'page-beat' });
+	}
+
+	function supState() {
+		supPost({ type: 'state', state: status.state, guestAlive: !!worker });
+	}
+
+	function handleSupervisorMessage(message) {
+		if (!message || typeof message !== 'object') return;
+		switch (message.type) {
+			case 'supervisor-ready':
+				status.supervisor.ready = true;
+				status.supervisor.sampleMs = message.sampleMs | 0;
+				status.supervisor.pageSilentMs = message.pageSilentMs | 0;
+				status.supervisor.error = null;
+				renderHud();
+				return;
+			case 'supervisor-state':
+				status.supervisor.ready = message.running === true;
+				status.supervisor.sampleMs = message.sampleMs | 0;
+				status.supervisor.pageSilentMs = message.pageSilentMs | 0;
+				status.supervisor.probe = {
+					pageBeatAgeMs: message.pageBeatAgeMs,
+					beatAgeMs: message.beatAgeMs,
+					unread: message.unread,
+					guestStalled: message.guestStalled,
+					pageStalled: message.pageStalled,
+				};
+				if (Array.isArray(message.events)) status.supervisor.events = message.events.slice(-SUPERVISOR_MAX_EVENTS);
+				renderHud();
+				return;
+			case 'supervisor-event': {
+				const event = message.event || {};
+				status.supervisor.last = event;
+				status.supervisor.events.push(event);
+				if (status.supervisor.events.length > SUPERVISOR_MAX_EVENTS) status.supervisor.events.shift();
+				note('supervisor: ' + event.kind + ' ' + JSON.stringify({
+					seconds: event.seconds, blockedMs: event.blockedMs,
+					unread: event.unread, whilePageBlocked: event.whilePageBlocked,
+				}));
+				/* The notice is a HUD element (not terminal output): this fires
+				 * exactly when the page thread starts running again after the
+				 * block the event describes. */
+				renderHud();
+				return;
+			}
+			case 'supervisor-restart-request':
+				/* The supervisor saw a stalled guest *while this thread could
+				 * not run*.  It may not restart on its own (a long command is
+				 * the user's call), so it asks: the notice is already up (the
+				 * stalled bytes are still queued) and 重启客机 is the consent. */
+				status.supervisor.restartRequest = {
+					kind: (message.event && message.event.kind) || 'guest-stall',
+					at: Date.now(),
+					event: message.event || null,
+				};
+				note('supervisor: restart requested (' + status.supervisor.restartRequest.kind + ')');
+				renderHud();
+				return;
+			case 'supervisor-error':
+				status.supervisor.error = String(message.message || 'supervisor error');
+				note('supervisor: ' + status.supervisor.error);
+				renderHud();
+				return;
+			case 'guest-message':
+				if (message.epoch) {
+					if (message.epoch < guestEpoch) return;
+					guestEpoch = message.epoch;
+				}
+				handleMessage(message.data);
+				return;
+			case 'guest-error':
+				if (message.epoch && message.epoch < guestEpoch) return;
+				if (message.epoch) guestEpoch = message.epoch;
+				setGuestFault('Worker error: ' + String(message.message || 'unknown') +
+					(message.filename ? ' at ' + message.filename + ':' + message.lineno : ''));
+				return;
+			case 'guest-stopped':
+				note('supervisor: guest stopped (' + (message.reason || 'stop') + ')');
+				return;
+			default:
+				return;
+		}
+	}
+
+	/* The guest Worker is created by the supervisor (so the handle lives where
+	 * a page-thread wedge cannot take it down with the page) and messages are
+	 * relayed both ways.  This object is the page's whole view of it: the same
+	 * postMessage/terminate surface the code below already used. */
+	function createGuestLink() {
+		return {
+			postMessage(message, transfer) {
+				if (!message || typeof message !== 'object') return;
+				if (message.type === 'start') supPost({ type: 'guest-start', message }, transfer);
+				else supPost({ type: 'guest-post', message }, transfer);
+			},
+			terminate() {
+				supPost({ type: 'guest-stop', reason: 'page stopWorker' });
+			},
+		};
 	}
 
 	/* Tear the current Worker down and reset the page-side TTY state.  Only
@@ -537,16 +1379,35 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 		status.exit = null;
 		status.mmu = null;
 		status.mmuApi = [];
+		status.wedge = null;
+		/* A new guest is a new chance: the old fault/recovery record would
+		 * describe a process tree that no longer exists. */
+		status.guestFault = null;
+		status.guestGone = null;
+		clearErr();
+		/* A fresh Worker starts with a fresh heartbeat: do not carry the old
+		 * one's stall age into the new boot. */
+		lastBeat = -1;
+		lastBeatAt = Date.now();
+		lastOutAt = Date.now();
+		interruptSeenAt = 0;
 		/* The new guest gets a clean screen; the old transcript would otherwise
 		 * mix two different root filesystems in termText(). */
 		try {
 			if (typeof term.reset === 'function') term.reset();
 			else term.clear();
 		} catch { /* renderer-only */ }
+		/* term.reset() re-renders the screen; the blink flag survives it (it
+		 * lives in the options, not the buffer), but re-asserting it here is
+		 * what keeps a reboot from being the one path that leaves it off. */
+		armCursorBlink('reset');
 	}
 
 	function startWorker() {
 		const sab = createTtySab();
+		/* The host-directory channel SAB outlives a Worker reboot: the page
+		 * keeps granting/holding the directory, only the guest VFS is rebuilt. */
+		const channel = ensureHostChannel();
 		const views = attachTtyViews(sab);
 		ctrl = views.ctrl;
 		inRing = views.input;
@@ -556,18 +1417,12 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 
 		hostLine(`booting c6os wasm kernel + ${PAGE.guestLabel || 'x64lang Alpine BusyBox guest'}…` +
 			(pendingImage ? ` from uploaded firmware ${pendingImage.name}` : ''));
-		worker = new Worker(new URL('./worker.js', import.meta.url), {
-			type: 'module',
-			name: PAGE.workerName || 'c6os-x64lang-tty',
-		});
+		/* The supervisor's SAB is the one this boot will use: it must be told
+		 * before the guest starts, or its first samples describe the old one. */
+		startSupervisor(sab);
+		worker = createGuestLink();
 		status.worker = true;
-		worker.onmessage = (event) => handleMessage(event.data);
-		worker.onerror = (event) => {
-			if (typeof event.preventDefault === 'function') event.preventDefault();
-			fail('Worker error: ' + (event.message || 'unknown') +
-				(event.filename ? ' at ' + event.filename + ':' + event.lineno : ''));
-		};
-		worker.onmessageerror = () => fail('worker message could not be deserialized');
+		supState();
 		const startMessage = {
 			type: 'start',
 			sab,
@@ -577,12 +1432,22 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 			debug: DEBUG,
 			requireSoftMmu: PAGE.requireSoftMmu === true,
 			relayUrl: window.__C6OS_PAGE && window.__C6OS_PAGE.relayUrl,
-			c6osUrl: assetUrl(PAGE.c6osUrl, '../c6os/build/wasm-load/c6os.wasm'),
-			guestUrl: assetUrl(PAGE.guestUrl, '../build/busybox-sh-uya.wasm'),
-			agentUrl: PAGE.agentUrl === null ? null : assetUrl(PAGE.agentUrl, '../build/uya-agent-tui.wasm'),
-			agentGzUrl: PAGE.agentGzUrl === null ? null : assetUrl(PAGE.agentGzUrl, '../build/uya-agent-tui.wasm.gz'),
-			imageManifestUrl: assetUrl(PAGE.imageManifestUrl, '../image/manifest.json'),
-			imageBlobUrl: assetUrl(PAGE.imageBlobUrl, '../image/image.bin'),
+			c6osUrl: LOAD_URLS.kernel,
+			guestUrl: LOAD_URLS.guest,
+			/* The Worker prefers the gz delivery; LOAD_URLS.agent is whichever
+			 * one is configured, which is what the retry button replays. */
+			agentUrl: LOAD_AGENT && !LOAD_AGENT.gzip ? LOAD_AGENT.url : null,
+			agentGzUrl: LOAD_AGENT && LOAD_AGENT.gzip ? LOAD_AGENT.url : null,
+			imageManifestUrl: LOAD_URLS.manifest,
+			imageBlobUrl: LOAD_URLS.image,
+			hostSab: channel.sab,
+			hostPayloadBytes: channel.payloadBytes,
+			hostTimeoutMs: HOSTFS.DEFAULT_TIMEOUT_MS,
+			/* Loading progress: `progress:false` (?noprogress=1) keeps the boot
+			 * path identical and only silences the per-chunk samples;
+			 * `failFirst` is the test-only one-shot 404 injection. */
+			progress: PROGRESS,
+			failFirst: FAIL_FIRST,
 		};
 		if (pendingImage) {
 			/* The file bytes, not the inflated container: the Worker owns the
@@ -597,10 +1462,30 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 			worker.postMessage(startMessage);
 		}
 		setState('STARTING');
-		drainTimer = setInterval(drain, 8);
-		flushTimer = setInterval(flushHost, 200);
+		/* The pump is the Worker's `tty-out` message (see pumpNow).  This
+		 * interval is only a backstop for the cases a message cannot cover:
+		 * the very first bytes of a boot that happened before the page
+		 * installed onmessage (impossible in practice: the handler exists
+		 * before startWorker), a queued-input flush, and the liveness
+		 * watchdog.  200 ms polling costs ~0.05 % of a core and, unlike the
+		 * old 8 ms drain, it is not the thing that keeps the terminal alive:
+		 * a hidden tab may throttle it to 1/min with no user-visible effect. */
+		/* The same backstop is the supervisor's page heartbeat: if it stops,
+		 * this thread has not run, and only another thread can say so. */
+		drainTimer = setInterval(() => { supBeat(); pumpNow('tick'); }, 200);
+		flushTimer = 0;
+		/* Re-attach a page-granted host directory to the fresh Worker: the SAB,
+		 * the granted handle and the executor survive a firmware-upload reboot
+		 * (and a re-load, see restoreHostDir); the Worker's VFS does not. */
+		if (hostMount) {
+			void hostMount.executor.backend.flushAll().catch(() => {});
+			/* The new Worker mounts it again from the SAB command; the old one
+			 * is already gone, so this only re-attaches the guest side. */
+			void hostMountAttach();
+		}
 		note(`worker started; SAB ${TTY_LAYOUT.sabBytes} B; ${status.cols}x${status.rows}` +
-			(pendingImage ? '; firmware ' + pendingImage.name : ''));
+			(pendingImage ? '; firmware ' + pendingImage.name : '') +
+			(hostMount ? `; host ${hostMount.point} <- ${hostMount.name || '(unnamed)'}` : ''));
 	}
 
 	/* ---- manual firmware upload ------------------------------------------ */
@@ -697,6 +1582,346 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 		}
 	}
 
+	/* ---- host directory mount ("打开本机目录…") ---------------------------- */
+	/* The page is the only place that may call showDirectoryPicker() (it needs
+	 * a user gesture) and the only place that can `await` a
+	 * FileSystemDirectoryHandle.  It keeps the handle and runs the
+	 * HostFsExecutor here on the main thread; the guest Worker parks on the
+	 * bridge SAB while this side awaits the real File System Access call.  The
+	 * guest never sees the handle or a host path: only paths relative to the
+	 * granted directory cross the SAB (see hostdir-mount.mjs). */
+	let hostMount = null;        // { handle, executor, sab, payloadBytes, point, name, source }
+	let lastHostExecutor = null; // kept after unmount so late requests still get an answer
+
+	function hostDirPatch(patch) {
+		Object.assign(status.hostDir, patch);
+		renderHud();
+	}
+
+	/* The page owns the channel SAB for its whole lifetime (it is created
+	 * before the Worker starts, so the Worker can attach to it during boot).
+	 * Mount/unmount travel through it as commands: a Worker that is running the
+	 * guest never sees postMessage, and the reply is written back into the same
+	 * SAB by the Worker's tty idle hook. */
+	let hostChannel = null;
+
+	function ensureHostChannel() {
+		if (!hostChannel) {
+			const created = createHostFsSab();
+			hostChannel = {
+				sab: created.sab,
+				ctrl: created.ctrl,
+				payload: created.payload,
+				payloadBytes: created.payloadBytes,
+			};
+		}
+		return hostChannel;
+	}
+
+	/* Ask the guest Worker to mount the granted directory.  Resolves when the
+	 * Worker answered through the SAB (or timed out), never earlier: the HUD
+	 * only shows "mounted" once the guest really has /host. */
+	async function hostMountAttach() {
+		if (!hostMount || !worker) return { ok: false, code: 'not-ready', error: 'guest not booted' };
+		const channel = ensureHostChannel();
+		const mount = hostMount;
+		/* The mount table changed: nothing the executor cached about the old
+		 * point (or about files another app touched since) may be served. */
+		try { mount.executor.backend.refresh(); } catch { /* cache is optional */ }
+		const reply = await sendHostCommand(channel,
+			{ cmd: 'mount', point: mount.point, name: mount.name },
+			{
+				timeoutMs: HOSTFS.DEFAULT_TIMEOUT_MS,
+				isBusy: () => !!lastHostExecutor && lastHostExecutor.busy === true,
+			});
+		if (hostMount !== mount) return reply;      // unmounted while we waited
+		if (reply && reply.ok) {
+			hostDirPatch({
+				mounted: true,
+				point: reply.point || mount.point,
+				name: reply.name || mount.name,
+				lastError: null,
+				code: null,
+				workerMounts: Array.isArray(reply.mounts) ? reply.mounts : [],
+			});
+			if (hostdirPointInput) hostdirPointInput.value = reply.point || mount.point;
+		} else {
+			const detail = (reply && reply.error) || 'the guest Worker did not answer';
+			hostDirPatch({ mounted: false, lastError: detail, code: (reply && reply.code) || 'error' });
+		}
+		return reply;
+	}
+
+	/* What the Worker says is mounted right now (the honest source after a
+	 * failure: a refused remount leaves the old mount in place). */
+	async function hostMountQuery() {
+		if (!worker) return [];
+		const channel = ensureHostChannel();
+		const reply = await sendHostCommand(channel, { cmd: 'status' }, {
+			timeoutMs: HOSTFS.DEFAULT_TIMEOUT_MS,
+			isBusy: () => !!lastHostExecutor && lastHostExecutor.busy === true,
+		});
+		return Array.isArray(reply && reply.mounts) ? reply.mounts : [];
+	}
+
+	/* Syntax/nesting check the page can do without the guest: instant feedback
+	 * for a typo before a picker dialog opens.  The Worker re-checks the same
+	 * function authoritatively (it also knows the image tree). */
+	function hostDirPointCheck(point) {
+		const active = (status.hostDir.workerMounts || []).map((m) => m.point);
+		const current = hostMount ? [hostMount.point] : [];
+		return validateMountPoint(point, { reserved: ['/host', ...current, ...active] });
+	}
+
+	async function mountHostDirHandle(handle, { point = '/host', source = 'picker' } = {}) {
+		if (!handle || handle.kind !== 'directory') {
+			hostDirPatch({ lastError: 'not a directory handle' });
+			return { ok: false, code: 'not-directory', error: 'not a directory handle' };
+		}
+		if (!ctrl || !worker) {
+			hostDirPatch({ lastError: 'the guest has not booted yet' });
+			hostNotice('host directory: the guest has not booted yet; mount it once the shell appears');
+			return { ok: false, code: 'not-ready', error: 'guest not booted' };
+		}
+		const check = hostDirPointCheck(point);
+		if (!check.ok) {
+			hostDirPatch({ lastError: check.message, code: check.code });
+			hostNotice('host directory: ' + check.message);
+			return { ok: false, code: check.code, error: check.message };
+		}
+		if (hostMount) await unmountHostDir({ silent: true });
+		const channel = ensureHostChannel();
+		const executor = new HostFsExecutor({
+			handle,
+			sab: channel.sab,
+			payloadBytes: channel.payloadBytes,
+			log: (line) => note(line),
+		});
+		hostMount = {
+			handle,
+			executor,
+			sab: channel.sab,
+			payloadBytes: channel.payloadBytes,
+			point: check.point,
+			name: String(handle.name || ''),
+			source,
+		};
+		lastHostExecutor = executor;
+		hostDirPatch({
+			name: hostMount.name,
+			point: hostMount.point,
+			mounted: false,
+			lastError: null,
+			code: null,
+			restorable: true,
+		});
+		const reply = await hostMountAttach();
+		if (reply && reply.ok) {
+			await persistHostDir(handle, reply.point || check.point).catch(() => {});
+			hostNotice('mounted "' + (hostMount.name || '(unnamed)') + '" at ' + (reply.point || check.point) +
+				' - the guest can now read and write it with ls/cat/echo/mkdir');
+			return {
+				ok: true,
+				point: hostMount ? hostMount.point : (reply.point || check.point),
+				name: hostMount ? hostMount.name : String(handle.name || ''),
+			};
+		}
+		/* A refused mount leaves the page without a mount (the handle is still
+		 * granted, so the user can retry with another point). */
+		if (hostMount === null) { /* unmounted while we waited */ }
+		return { ok: false, code: (reply && reply.code) || 'error', error: (reply && reply.error) || 'mount failed' };
+	}
+
+	/* Move the *already granted* directory to another mount point: no picker
+	 * and no permission prompt (the grant is on the handle, not on the path).
+	 * The Worker validates against the live mount table and the image, then
+	 * unmounts the old point and mounts the new one in a single command, so the
+	 * guest never sees both points at once. */
+	async function remountHostDir(point) {
+		const mount = hostMount;
+		if (!mount) {
+			const message = 'nothing is mounted yet: open a directory first, then change its mount point';
+			hostDirPatch({ lastError: message, code: 'not-mounted' });
+			hostNotice('host directory: ' + message);
+			return { ok: false, code: 'not-mounted', error: message };
+		}
+		const check = hostDirPointCheck(point);
+		if (!check.ok) {
+			hostDirPatch({ lastError: check.message, code: check.code });
+			hostNotice('host directory: ' + check.message);
+			return { ok: false, code: check.code, error: check.message };
+		}
+		if (check.point === mount.point) {
+			hostDirPatch({ lastError: null, code: null });
+			return { ok: true, point: check.point, name: mount.name, unchanged: true };
+		}
+		const previous = mount.point;
+		mount.point = check.point;
+		const reply = await hostMountAttach();
+		if (reply && reply.ok) {
+			await persistHostDir(mount.handle, check.point).catch(() => {});
+			hostNotice('host directory "' + (mount.name || '(unnamed)') + '" moved from ' +
+				previous + ' to ' + check.point + ' (same directory, no new permission needed)');
+			return { ok: true, point: check.point, name: mount.name, from: previous };
+		}
+		/* The Worker refuses *before* touching the table (validation first), so
+		 * the old mount is normally still live: put the page back in sync with
+		 * whatever the Worker actually has. */
+		mount.point = previous;
+		const live = await hostMountQuery().catch(() => null);
+		const stillMounted = Array.isArray(live) ? live.length > 0 : true;
+		hostDirPatch({
+			point: previous,
+			mounted: stillMounted,
+			workerMounts: Array.isArray(live) ? live : status.hostDir.workerMounts,
+			lastError: (reply && reply.error) || 'remount failed',
+			code: (reply && reply.code) || 'error',
+		});
+		return { ok: false, code: (reply && reply.code) || 'error', error: (reply && reply.error) || 'remount failed' };
+	}
+
+	async function unmountHostDir({ silent = false } = {}) {
+		const mount = hostMount;
+		const channel = hostChannel;
+		const point = mount ? mount.point : status.hostDir.point;
+		hostMount = null;
+		if (mount && channel && worker) {
+			/* The Worker unmounts from its idle hook, i.e. never while a request
+			 * is in flight, so the reply means /host is really gone. */
+			await sendHostCommand(channel, { cmd: 'unmount' }, {
+				timeoutMs: HOSTFS.DEFAULT_TIMEOUT_MS,
+				isBusy: () => !!mount.executor && mount.executor.busy === true,
+			}).catch(() => ({ ok: false }));
+		}
+		if (mount) {
+			/* Close replies -EOPNOTSUPP to anything already in flight, and
+			 * commits the writers that were still open. */
+			try { await mount.executor.close(); } catch { /* ignore */ }
+		}
+		await forgetHostDir().catch(() => {});
+		/* A successful unmount also clears whatever refusal was still on screen
+		 * (it described a mount point that no longer exists). */
+		hostDirPatch({
+			mounted: false, name: '', restorable: false, permission: null,
+			workerMounts: [], code: null, lastError: null,
+		});
+		if (!silent) hostNotice('host directory unmounted; ' + point + ' is gone from the guest');
+		return { ok: true };
+	}
+
+	async function pickHostDir() {
+		if (!fileSystemAccessSupported()) {
+			hostDirPatch({ lastError: 'File System Access API unavailable' });
+			hostNotice('host directory: this browser has no File System Access API ' +
+				'(showDirectoryPicker). Chrome/Edge on desktop can mount a local ' +
+				'directory; Firefox and Safari cannot.');
+			return { ok: false, error: 'unsupported' };
+		}
+		if (!ctrl || !worker) {
+			hostDirPatch({ lastError: 'the guest has not booted yet' });
+			hostNotice('host directory: the guest has not booted yet; try again in a moment');
+			return { ok: false, error: 'guest not booted' };
+		}
+		/* A directory granted earlier can be re-authorized straight from this
+		 * click (a user gesture): after a reload the persisted handle reports
+		 * 'prompt', and requestPermission() is only allowed here. */
+		const wanted = hostdirPointInput ? hostdirPointInput.value : status.hostDir.point;
+		const wantedCheck = hostDirPointCheck(wanted);
+		if (!wantedCheck.ok) {
+			hostDirPatch({ lastError: wantedCheck.message, code: wantedCheck.code });
+			hostNotice('host directory: ' + wantedCheck.message);
+			return { ok: false, code: wantedCheck.code, error: wantedCheck.message };
+		}
+		const stored = await loadHostDir();
+		if (stored) {
+			const state = await hostDirPermission(stored.handle, 'readwrite', { request: true });
+			hostDirPatch({ permission: state, name: String(stored.handle.name || ''), point: wantedCheck.point });
+			if (state === 'granted') {
+				return mountHostDirHandle(stored.handle, { point: wantedCheck.point, source: 'restored' });
+			}
+		}
+		let handle;
+		try {
+			handle = await window.showDirectoryPicker({ mode: 'readwrite', id: 'c6os-host' });
+		} catch (err) {
+			const errName = (err && err.name) || 'Error';
+			if (errName === 'AbortError') {
+				hostDirPatch({ lastError: 'cancelled' });
+				hostNotice('host directory: cancelled (nothing was mounted)');
+				return { ok: false, error: 'cancelled' };
+			}
+			hostDirPatch({ lastError: errName });
+			hostNotice('host directory: could not open the picker (' + errName + ')' +
+				(errName === 'SecurityError' ? ' -- the page must be a secure context (https)' : ''));
+			return { ok: false, error: errName };
+		}
+		const permission = await hostDirPermission(handle, 'readwrite', { request: true });
+		hostDirPatch({ permission });
+		if (permission !== 'granted') {
+			hostNotice('host directory: read-write permission was not granted (' + permission + ')');
+			return { ok: false, code: 'permission', error: 'permission ' + permission };
+		}
+		return mountHostDirHandle(handle, { point: wantedCheck.point, source: 'picker' });
+	}
+
+	/* After a reload: a persisted handle whose permission is still 'granted'
+	 * re-attaches without any gesture; otherwise the button offers the
+	 * one-click re-authorization.  Without permission the mount simply does not
+	 * appear in the guest. */
+	async function restoreHostDir() {
+		if (!fileSystemAccessSupported()) return null;
+		const saved = await loadHostDir();
+		if (!saved) return null;
+		const handle = saved.handle;
+		const point = saved.point || '/host';
+		hostDirPatch({ restorable: true, name: String(handle.name || ''), point });
+		if (hostdirPointInput) hostdirPointInput.value = point;
+		const state = await hostDirPermission(handle, 'readwrite', { request: false });
+		hostDirPatch({ permission: state });
+		if (state !== 'granted' || !ctrl || !worker) return { permission: state, name: handle.name, point };
+		const result = await mountHostDirHandle(handle, { point, source: 'auto' });
+		if (result.ok) {
+			hostNotice('re-attached the previously granted directory "' +
+				(handle.name || '(unnamed)') + '" at ' + (result.point || point) +
+				' (permission remembered by the browser)');
+		} else {
+			hostNotice('host directory: the saved mount at ' + point + ' could not be re-attached: ' +
+				(result.error || 'unknown error'));
+		}
+		return result;
+	}
+
+	function wireHostDirUi() {
+		if (hostdirPointInput) {
+			hostdirPointInput.value = status.hostDir.point || '/host';
+			/* Enter applies: mount when nothing is mounted, otherwise move the
+			 * existing mount (the common case while editing the path). */
+			hostdirPointInput.addEventListener('keydown', (event) => {
+				if (event.key !== 'Enter') return;
+				event.preventDefault();
+				if (hostMount) void remountHostDir(hostdirPointInput.value);
+				else void pickHostDir();
+			});
+			/* A rejected point explains itself in the status line as soon as it
+			 * is typed, without waiting for a button click. */
+			hostdirPointInput.addEventListener('input', () => {
+				const check = hostDirPointCheck(hostdirPointInput.value);
+				hostDirPatch({ lastError: check.ok ? null : check.message, code: check.ok ? null : check.code });
+			});
+		}
+		if (hostdirOpenBtn) {
+			hostdirOpenBtn.addEventListener('click', () => { void pickHostDir(); });
+		}
+		if (hostdirRemountBtn) {
+			hostdirRemountBtn.addEventListener('click', () => {
+				void remountHostDir(hostdirPointInput ? hostdirPointInput.value : status.hostDir.point);
+			});
+		}
+		if (hostdirUnmountBtn) {
+			hostdirUnmountBtn.addEventListener('click', () => { void unmountHostDir(); });
+		}
+	}
+
 	/* ---- acceptance API --------------------------------------------------- */
 	window.__C6OS = {
 		termText() {
@@ -737,8 +1962,50 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 				out.c6WriteCalls = Atomics.load(ctrl, I.C6_WRITE_CALLS);
 				out.c6WriteBytes = Atomics.load(ctrl, I.C6_WRITE_BYTES);
 				out.ttyEchoBytes = Atomics.load(ctrl, I.TTY_ECHO_BYTES);
+				/* Liveness: the Worker heartbeat and what the tty still owes
+				 * the guest/page.  `beatAgeMs` is the honest "how long has
+				 * nothing been running" number the watchdog uses. */
+				out.workerBeat = Atomics.load(ctrl, I.WORKER_BEAT);
+				out.beatAgeMs = Math.max(0, Date.now() - lastBeatAt);
+				out.outNotify = Atomics.load(ctrl, I.OUT_NOTIFY);
+				out.unreadInput = Math.max(0, Atomics.load(ctrl, I.IN_HEAD) - Atomics.load(ctrl, I.IN_TAIL));
+				out.undrainedOutput = Math.max(0, Atomics.load(ctrl, I.OUT_HEAD) - Atomics.load(ctrl, I.OUT_TAIL));
+				out.stallMs = STALL_MS;
+				out.interruptGraceMs = INTERRUPT_GRACE_MS;
+				out.visibility = document.visibilityState;
+				/* Is a ^C (or any typed byte with 0x03 in it) still queued?  The
+				 * page scans the ring it owns; this is the read-only half of the
+				 * escalation rule in checkLiveness(). */
+				out.interruptQueued = queuedInterrupt();
 			}
+			out.wedge = status.wedge ? JSON.parse(JSON.stringify(status.wedge)) : null;
+			out.guestFault = status.guestFault ? JSON.parse(JSON.stringify(status.guestFault)) : null;
+			out.recovery = status.recovery ? JSON.parse(JSON.stringify(status.recovery)) : null;
+			out.supervisor = JSON.parse(JSON.stringify(status.supervisor));
+			out.pumpMode = 'worker-tty-out';
 			return out;
+		},
+		/* Cursor state as the page sees it (check-cursor-blink.mjs uses it).
+		 * `animated` is the renderer's own truth: a cursor cell carrying the
+		 * blink class, i.e. the animation is really running - `blink` is only
+		 * the option, and xterm also needs the terminal to be focused. */
+		cursor() {
+			const textarea = term.textarea || null;
+			let theme = null;
+			try { theme = term.options.theme || null; } catch { /* renderer-only */ }
+			return {
+				blink: term.options.cursorBlink === true,
+				blinkAllowed: CURSOR_BLINK,
+				inactiveStyle: term.options.cursorInactiveStyle || CURSOR_INACTIVE_STYLE,
+				cursorStyle: term.options.cursorStyle || 'block',
+				colour: (theme && theme.cursor) || null,
+				background: (theme && theme.background) || null,
+				focused: !!(textarea && document.activeElement === textarea &&
+					document.hasFocus()),
+				visible: pageVisible(),
+				bootDone,
+				animated: !!(termEl && termEl.querySelector('.xterm-cursor-blink')),
+			};
 		},
 		/* Manual geometry override.  It is not immediately undone: the next
 		 * window resize / font re-fit may replace it with the page fit. */
@@ -758,16 +2025,108 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 				return false;
 			}
 		},
+		/* Host directory mount.  The real path is the HUD "打开本机目录…"
+		 * button (showDirectoryPicker needs a user gesture); these methods are
+		 * the same path with the handle injected, which is what the headless
+		 * acceptance test uses with an OPFS directory handle. */
+		hostDir: {
+			supported() {
+				return fileSystemAccessSupported();
+			},
+			status() {
+				const out = JSON.parse(JSON.stringify(status.hostDir));
+				out.executor = lastHostExecutor ? lastHostExecutor.stats() : null;
+				out.mountedHandle = hostMount ? { point: hostMount.point, name: hostMount.name, source: hostMount.source } : null;
+				return out;
+			},
+			pick() {
+				return pickHostDir();
+			},
+			mountHandle(handle, options) {
+				return mountHostDirHandle(handle, options || {});
+			},
+			/* Change the mount point of the granted directory without a picker. */
+			remount(point) {
+				return remountHostDir(point);
+			},
+			/* Pure validator (no side effect): the HUD and the tests can ask
+			 * what a point would be refused for. */
+			validate(point) {
+				return validateMountPoint(point, { reserved: ['/host'] });
+			},
+			unmount() {
+				return unmountHostDir();
+			},
+			restore() {
+				return restoreHostDir();
+			},
+		},
+		/* Loading progress.  `state()` is the same object as
+		 * window.__C6OS_load (phase, per-asset bytes, error).  `retry()` is
+		 * what the overlay's 重试 button calls; `fetchProbe` runs the real
+		 * streaming fetch against an arbitrary URL and feeds its samples into
+		 * the overlay, so the indeterminate (no Content-Length) rule can be
+		 * exercised end to end without a fake server. */
+		load: {
+			state() {
+				return loadUi ? loadUi.probe() : (window.__C6OS_load || null);
+			},
+			retry(id) {
+				return retryAsset(id || (loadUi && loadUi.error ? loadUi.error.id : ''));
+			},
+			phases: LOAD_ASSETS.map((asset) => asset.id),
+			async fetchProbe(url) {
+				const target = new URL(String(url), document.baseURI).href;
+				const result = await streamFetchBytes(target, {
+					onProgress: (sample) => {
+						if (loadUi) loadUi.asset({ id: 'probe', label: 'chunked probe', url: target, ...sample });
+					},
+				});
+				return {
+					loaded: result.bytes.byteLength,
+					total: result.total,
+					measured: result.measured,
+					declared: result.declared,
+					ms: Math.round(result.ms),
+					url: target,
+				};
+			},
+		},
 		layout: TTY_LAYOUT,
 	};
 
 	window.addEventListener('beforeunload', () => {
-		if (!ctrl) return;
-		Atomics.store(ctrl, I.PAGE_CLOSED, 1);
-		Atomics.notify(ctrl, I.OUT_TAIL);
-		Atomics.notify(ctrl, I.IN_HEAD);
+		if (ctrl) {
+			Atomics.store(ctrl, I.PAGE_CLOSED, 1);
+			Atomics.notify(ctrl, I.OUT_TAIL);
+			Atomics.notify(ctrl, I.IN_HEAD);
+		}
 		if (worker) worker.postMessage({ type: 'close' });
+		/* The supervisor owns the guest Worker handle, so it is the one that
+		 * must let it go. */
+		supPost({ type: 'stop' });
 	});
+
+	/* ---- page-lifecycle wakeups (idle-freeze fix) -------------------------
+	 * Whatever stopped the pump -- a throttled interval, a frozen tab, an
+	 * occluded window, a sleeping machine -- the moment the page runs again it
+	 * must catch up *now*, not at the next timer.  Nothing here advances guest
+	 * time or fakes progress: it only drains bytes the Worker already wrote
+	 * (and the worker's own `tty-out` message is the primary path). */
+	const wakePump = (why) => {
+		try { pumpNow(why); } catch { /* never break a lifecycle event */ }
+	};
+	document.addEventListener('visibilitychange', () => {
+		if (!document.hidden) wakePump('visible');
+	}, { passive: true });
+	/* Page Lifecycle API: `freeze`/`resume` fire when the browser suspends and
+	 * resumes a background tab (Chromium freezes a hidden tab after a few
+	 * minutes and stops every thread it owns, Worker included). */
+	document.addEventListener('resume', () => wakePump('resume'), { passive: true });
+	window.addEventListener('pageshow', (event) => {
+		if (event.persisted) wakePump('pageshow');
+	}, { passive: true });
+	window.addEventListener('focus', () => wakePump('focus'), { passive: true });
 
 	/* ---- boot ------------------------------------------------------------- */
 	renderHud();
@@ -799,6 +2158,23 @@ import { parseFirmwareContainer } from './image-firmware.mjs';
 			void applyUpload(file, file.name);
 		});
 	}
+	/* Host directory: the button calls showDirectoryPicker from the click (the
+	 * API needs a user gesture); the unmount button only appears while mounted. */
+	wireHostDirUi();
+	/* Liveness: the HUD notice + "restart the guest" are the only actions the
+	 * page offers when the tty is not being consumed (see checkLiveness). */
+	if (wedgeRestartBtn) {
+		wedgeRestartBtn.addEventListener('click', () => {
+			if (!pageReady || !worker) return;
+			note('restart requested from the HUD liveness notice');
+			stopWorker();
+			startWorker();
+		});
+	}
 	pageReady = true;
 	startWorker();
+	/* Offer the directory granted in a previous visit.  Chromium usually keeps
+	 * the grant across a reload; when it reports 'prompt' the same button
+	 * re-requests it, and until then /host simply does not exist for the guest. */
+	void restoreHostDir();
 })();

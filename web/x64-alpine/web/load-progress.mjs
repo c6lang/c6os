@@ -1,0 +1,794 @@
+/*
+ * load-progress.mjs — honest loading progress for the x64-alpine page.
+ *
+ * One module, two sides of the same measurement:
+ *
+ *   - the guest Worker (worker.js) streams every asset (`fetch` +
+ *     res.body.getReader()), inflates the gzip-delivered ones and reports
+ *     `{loaded, total, measured, ms, rate}` samples to the page;
+ *   - the page (page.js) renders those samples once per animation frame into
+ *     the #boot-loader overlay, and mirrors them into `window.__C6OS_load`
+ *     (`{ phase, assets: [{url, loaded, total, done, ms}], error }`).
+ *
+ * Nothing here may touch the DOM at import time: the Worker imports this
+ * module too (it has no `document`).  The UI class only touches the DOM when
+ * it is constructed with a real root element.
+ *
+ * Measurement rules (documented in docs/x64lang-page-load-progress.md):
+ *
+ *   - `Content-Length` present and the received byte count never exceeds it
+ *     -> determinate: percent + "MB / MB" + average MB/s;
+ *   - header missing, or the received bytes exceed it (a gzip transfer the
+ *     browser transparently inflates, a chunked response, a service worker
+ *     that re-framed the body) -> indeterminate: a growing MB counter and the
+ *     rate, never a fabricated percent;
+ *   - gzip assets inflated in-page (the uya-agent module) report the inflated
+ *     byte count read from the `DecompressionStream`, with the gzip ISIZE
+ *     trailer as the expected total (only used when it is plausible).
+ */
+
+/* Phases shown to the user, in order.  `kind: 'download'` phases have a byte
+ * counter; `kind: 'spinner'` phases (wasm compile / instantiate) have no
+ * observable progress, so they show the phase name and elapsed ms only. */
+export const LOAD_PHASES = [
+	{ id: 'prepare', label: '准备 (net bridge)', kind: 'spinner' },
+	{ id: 'kernel', label: '内核 (c6os.wasm)', kind: 'download' },
+	{ id: 'kernel-compile', label: '编译内核', kind: 'spinner' },
+	{ id: 'guest', label: '客户机 (busybox wasm)', kind: 'download' },
+	{ id: 'guest-compile', label: '编译客户机', kind: 'spinner' },
+	{ id: 'image', label: '镜像 (image.bin/manifest)', kind: 'download' },
+	{ id: 'instantiate', label: '实例化', kind: 'spinner' },
+	{ id: 'shell', label: '启动 shell', kind: 'spinner' },
+];
+
+export const PHASE_IDS = LOAD_PHASES.map((phase) => phase.id);
+
+/* The assets the page can show a byte counter for.  The page pre-creates a
+ * row per id so a message about any of them always has somewhere to land. */
+export const LOAD_ASSETS = [
+	{ id: 'kernel', label: '内核 (c6os.wasm)', phase: 'kernel' },
+	{ id: 'guest', label: '客户机 (busybox wasm)', phase: 'guest' },
+	{ id: 'agent', label: '附加资源 (uya-agent gz)', phase: 'guest' },
+	{ id: 'agent-inflate', label: '解压 uya-agent (inflate)', phase: 'guest' },
+	{ id: 'manifest', label: '镜像清单 (manifest.json)', phase: 'image' },
+	{ id: 'image', label: '镜像 (image.bin)', phase: 'image' },
+];
+
+const MIB = 1024 * 1024;
+
+export function now() {
+	return typeof performance !== 'undefined' && typeof performance.now === 'function'
+		? performance.now()
+		: Date.now();
+}
+
+/* Human labels.  MB here is MiB (1024^2); the exact byte counts are in
+ * window.__C6OS_load / the HUD, so nothing is rounded away from a machine. */
+export function formatBytes(bytes) {
+	const n = Number(bytes) || 0;
+	if (n < 1024) return n + ' B';
+	if (n < MIB) return (n / 1024).toFixed(1) + ' KB';
+	if (n < 1024 * MIB) return (n / MIB).toFixed(1) + ' MB';
+	return (n / (1024 * MIB)).toFixed(2) + ' GB';
+}
+
+export function formatRate(bytesPerSecond) {
+	const rate = Number(bytesPerSecond) || 0;
+	if (!(rate > 0)) return '';
+	if (rate < 1024) return rate.toFixed(0) + ' B/s';
+	if (rate < MIB) return (rate / 1024).toFixed(0) + ' KB/s';
+	return (rate / MIB).toFixed(1) + ' MB/s';
+}
+
+export function formatMs(ms) {
+	const n = Number(ms);
+	if (!Number.isFinite(n) || n < 0) return '';
+	if (n < 1000) return Math.round(n) + ' ms';
+	return (n / 1000).toFixed(2) + ' s';
+}
+
+/* Coalesce high-frequency samples into at most one call per `minMs`: the
+ * first sample goes through immediately, later ones are folded into a trailing
+ * call so the last (largest) counter is never lost.  Used on both sides: the
+ * Worker throttles what it posts, the page throttles what it paints. */
+export function createThrottle(fn, minMs = 80) {
+	let last = 0;
+	let timer = 0;
+	let pending = null;
+	let hasPending = false;
+	const fire = (value) => {
+		last = now();
+		if (typeof fn === 'function') fn(value);
+	};
+	const trailing = () => {
+		timer = 0;
+		if (!hasPending) return;
+		const value = pending;
+		pending = null;
+		hasPending = false;
+		fire(value);
+	};
+	const throttled = (value) => {
+		const t = now();
+		if (!last || t - last >= minMs) {
+			fire(value);
+			return;
+		}
+		pending = value;
+		hasPending = true;
+		if (!timer) timer = setTimeout(trailing, Math.max(1, minMs - (t - last)));
+	};
+	/* Final sample: deliver a supplied value immediately and drop anything
+	 * still queued, so a done sample can never be followed by a stale
+	 * `done:false` one (that would leave the row looking unfinished). */
+	throttled.flush = (value) => {
+		if (timer) { clearTimeout(timer); timer = 0; }
+		pending = null;
+		hasPending = false;
+		if (value !== undefined) fire(value);
+	};
+	return throttled;
+}
+
+export function isGzipStream(bytes) {
+	return !!bytes && bytes.byteLength > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+/* gzip ISIZE: the uncompressed size modulo 2^32, stored little-endian in the
+ * last four bytes.  Good enough for browser assets (all < 4 GiB); 0 when the
+ * trailer is missing/unreadable. */
+export function gzipIsize(bytes) {
+	if (!bytes || bytes.byteLength < 18) return 0;
+	const n = bytes.byteLength;
+	const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+	const value = (view[n - 4] | (view[n - 3] << 8) | (view[n - 2] << 16) |
+		(view[n - 1] * 0x1000000)) >>> 0;
+	return value;
+}
+
+function describe(err) {
+	if (!err) return 'unknown error';
+	const name = err.name ? err.name + ': ' : '';
+	return name + String(err.message || err);
+}
+
+/* A failed asset fetch.  `status` is the HTTP status (0 for a network error)
+ * and `received` is how many body bytes arrived before the failure. */
+export class AssetError extends Error {
+	constructor(url, status, message, received = 0) {
+		super(message);
+		this.name = 'AssetError';
+		this.url = url;
+		this.status = status;
+		this.received = received;
+	}
+}
+
+/* Stream one URL and report byte progress.  Returns
+ *   { bytes, total, measured, ms, status, samples }
+ * where `total` is the size actually transferred (the declared Content-Length
+ * when it matched, the received byte count otherwise). */
+export async function streamFetchBytes(url, options = {}) {
+	const {
+		onProgress = null,
+		signal = null,
+		minIntervalMs = 80,
+	} = options;
+	const startedAt = now();
+	let response;
+	try {
+		response = await fetch(url, { cache: 'no-store', signal: signal || undefined });
+	} catch (err) {
+		throw new AssetError(url, 0, 'network error: ' + describe(err));
+	}
+	if (!response.ok) {
+		/* Drain/cancel so a rejected response cannot keep a connection open. */
+		try {
+			if (response.body && typeof response.body.cancel === 'function') {
+				await response.body.cancel();
+			}
+		} catch { /* ignore */ }
+		throw new AssetError(url, response.status,
+			'HTTP ' + response.status + (response.statusText ? ' ' + response.statusText : ''));
+	}
+
+	const header = response.headers.get('content-length');
+	const declared = header && /^\d+$/.test(String(header).trim())
+		? Number(String(header).trim())
+		: 0;
+	let loaded = 0;
+	let samples = 0;
+	const chunks = [];
+	const notify = createThrottle((sample) => {
+		samples += 1;
+		if (typeof onProgress === 'function') onProgress(sample);
+	}, minIntervalMs);
+
+	const emit = (done, extra) => {
+		const elapsedMs = Math.max(0.001, now() - startedAt);
+		const measured = declared > 0 && loaded <= declared;
+		notify(Object.assign({
+			url,
+			loaded,
+			total: measured ? declared : loaded,
+			measured,
+			rate: loaded / (elapsedMs / 1000),
+			ms: elapsedMs,
+			done,
+		}, extra || {}));
+	};
+
+	if (response.body && typeof response.body.getReader === 'function') {
+		const reader = response.body.getReader();
+		for (;;) {
+			let chunk;
+			try {
+				chunk = await reader.read();
+			} catch (err) {
+				throw new AssetError(url, response.status,
+					'body stream failed after ' + loaded + ' B: ' + describe(err), loaded);
+			}
+			if (!chunk || chunk.done) break;
+			const value = chunk.value;
+			if (!value || !value.byteLength) continue;
+			chunks.push(value);
+			loaded += value.byteLength;
+			emit(false);
+		}
+	} else {
+		/* No streaming body (an opaque/old response): one honest lump. */
+		const buffer = new Uint8Array(await response.arrayBuffer());
+		chunks.push(buffer);
+		loaded += buffer.byteLength;
+	}
+
+	const bytes = new Uint8Array(loaded);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	const elapsedMs = Math.max(0.001, now() - startedAt);
+	const measured = declared > 0 && loaded === declared;
+	const finalSample = {
+		url,
+		loaded,
+		total: measured ? declared : loaded,
+		measured,
+		rate: loaded / (elapsedMs / 1000),
+		ms: elapsedMs,
+		done: true,
+	};
+	/* Delivered through the throttle's flush so a queued intermediate sample
+	 * cannot land after this one. */
+	if (typeof onProgress === 'function') notify.flush(finalSample);
+	else notify.flush();
+	return {
+		bytes,
+		total: measured ? declared : loaded,
+		measured,
+		declared,
+		ms: elapsedMs,
+		rate: loaded / (elapsedMs / 1000),
+		status: response.status,
+		samples,
+	};
+}
+
+/* Inflate a gzip buffer, reporting the number of *inflated* bytes written so a
+ * 15.7 MB transfer that expands to 172.9 MB is still measured honestly. */
+export async function inflateGzipBytes(gzBytes, options = {}) {
+	const { onProgress = null, minIntervalMs = 80 } = options;
+	if (!isGzipStream(gzBytes)) throw new Error('gzip magic 1f 8b missing');
+	if (typeof DecompressionStream !== 'function') {
+		throw new Error('DecompressionStream is unavailable in this context');
+	}
+	const isize = gzipIsize(gzBytes);
+	const startedAt = now();
+	let reader;
+	try {
+		reader = new Blob([gzBytes]).stream()
+			.pipeThrough(new DecompressionStream('gzip'))
+			.getReader();
+	} catch (err) {
+		throw new Error('gzip inflate failed (' + gzBytes.byteLength + ' B): ' + describe(err));
+	}
+	const chunks = [];
+	let loaded = 0;
+	/* ISIZE is only an upper bound we trust while it stays ahead of the
+	 * counter; if the stream is longer than the trailer claims we drop the
+	 * percent rather than run past 100%. */
+	const notify = createThrottle((sample) => {
+		if (typeof onProgress === 'function') onProgress(sample);
+	}, minIntervalMs);
+	for (;;) {
+		let chunk;
+		try {
+			chunk = await reader.read();
+		} catch (err) {
+			throw new Error('gzip inflate failed after ' + loaded + ' B: ' + describe(err));
+		}
+		if (!chunk || chunk.done) break;
+		const value = chunk.value;
+		if (!value || !value.byteLength) continue;
+		chunks.push(value);
+		loaded += value.byteLength;
+		const measured = isize > 0 && loaded <= isize;
+		notify({
+			loaded,
+			total: measured ? isize : loaded,
+			measured,
+			ms: now() - startedAt,
+			rate: loaded / (Math.max(0.001, now() - startedAt) / 1000),
+			done: false,
+		});
+	}
+	const bytes = new Uint8Array(loaded);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	const elapsedMs = Math.max(0.001, now() - startedAt);
+	/* Same rule as streamFetchBytes: the done sample is flushed, so a queued
+	 * intermediate (done:false) sample cannot overwrite it. */
+	if (typeof onProgress === 'function') {
+		notify.flush({
+			loaded,
+			total: loaded,
+			measured: isize === loaded,
+			ms: elapsedMs,
+			rate: loaded / (elapsedMs / 1000),
+			done: true,
+		});
+	} else {
+		notify.flush();
+	}
+	return {
+		bytes,
+		total: loaded,
+		declared: isize,
+		measured: isize === loaded,
+		ms: elapsedMs,
+		rate: loaded / (elapsedMs / 1000),
+	};
+}
+
+/* ------------------------------------------------------------------------- *
+ * Page-side overlay.
+ * ------------------------------------------------------------------------- */
+
+function el(tag, className, text) {
+	const node = document.createElement(tag);
+	if (className) node.className = className;
+	if (text !== undefined) node.textContent = text;
+	return node;
+}
+
+const ICON = { pending: '·', active: '▸', done: '✓', failed: '✗' };
+
+/*
+ * The overlay is a two-column report:
+ *
+ *   ✓ 内核 (c6os.wasm) 412 ms
+ *   ▸ 客户机 (busybox wasm)
+ *     客戶机 ………… [========      ]  6.2 / 10.6 MB · 58% · 9.1 MB/s
+ *
+ * `state` (what the tests read) is a plain object mirrored into
+ * `window.__C6OS_load` once per animation frame.
+ */
+export class LoadProgressUi {
+	constructor(options = {}) {
+		const {
+			root = null,
+			assets = LOAD_ASSETS,
+			phases = LOAD_PHASES,
+			onRetry = null,
+			minDisplayMs = 0,
+		} = options;
+		this.root = root;
+		this.startedAt = now();
+		this.minDisplayMs = Math.max(0, Number(minDisplayMs) || 0);
+		this.onRetry = typeof onRetry === 'function' ? onRetry : null;
+		this.phaseId = 'prepare';
+		this.finished = false;
+		this.error = null;
+		this.phases = phases.map((phase) => ({
+			id: phase.id, label: phase.label, kind: phase.kind,
+			state: 'pending', ms: null,
+		}));
+		this.assets = new Map();
+		this.order = [];
+		for (const asset of assets) {
+			this._assetEntry(asset.id, asset.label);
+		}
+		this.visible = !!root;
+		this._raf = 0;
+		this._fallbackTimer = 0;
+		this._tick = 0;
+		this._dirty = true;
+		if (root) this._build();
+		else this._publish();
+		this._startClock();
+	}
+
+	/* ---- public state --------------------------------------------------- */
+	_assetEntry(id, label, url) {
+		let entry = this.assets.get(id);
+		if (!entry) {
+			entry = {
+				id, label: label || id, url: url || '',
+				loaded: 0, total: 0, measured: false, done: false, ms: 0,
+				rate: 0, status: 0,
+			};
+			this.assets.set(id, entry);
+			this.order.push(id);
+		} else {
+			if (label) entry.label = label;
+			if (url) entry.url = url;
+		}
+		return entry;
+	}
+
+	/* Upsert one asset sample.  A sample may omit anything it did not
+	 * measure; the previous value is kept, so a `total` can never go back to
+	 * a fabricated number after the Content-Length turned out to be wrong. */
+	asset(sample = {}) {
+		const id = String(sample.id || '');
+		if (!id) return;
+		const entry = this._assetEntry(id, sample.label, sample.url);
+		if (typeof sample.url === 'string' && sample.url) entry.url = sample.url;
+		if (Number.isFinite(sample.loaded)) entry.loaded = Math.max(0, sample.loaded);
+		if (Number.isFinite(sample.total)) entry.total = Math.max(0, sample.total);
+		if (typeof sample.measured === 'boolean') entry.measured = sample.measured;
+		if (Number.isFinite(sample.ms)) entry.ms = sample.ms;
+		if (Number.isFinite(sample.rate)) entry.rate = sample.rate;
+		if (Number.isFinite(sample.status)) entry.status = sample.status;
+		if (sample.done === true) {
+			entry.done = true;
+			if (!entry.measured) entry.total = entry.loaded;
+		} else if (sample.done === false && !entry.done) {
+			/* Monotonic: a stale in-flight sample that arrives after the done
+			 * one must not flip the row back to "in progress". */
+			entry.done = false;
+		}
+		/* A fresh byte sample means the retry worked: clear the error box. */
+		if (this.error && this.error.id === id) this.clearError();
+		this._schedule();
+	}
+
+	/* The root attribute is an exact trace of the phase, so it is written on
+	 * every transition (about ten writes per boot) *and* on each frame flush.
+	 * Short phases (a 1-2 ms compile) share a frame with their neighbour, and
+	 * a frame-throttled attribute would silently skip them. */
+	_markRootPhase() {
+		if (typeof document !== 'undefined' && document.documentElement) {
+			document.documentElement.dataset.phase = this.phaseId;
+		}
+	}
+
+	/* Phase transitions.  `begin(id)` marks every earlier phase done (so the
+	 * list cannot show a later phase as active while an earlier one is still
+	 * pending, even if a message is lost). */
+	begin(phaseId) {
+		const index = this.phases.findIndex((phase) => phase.id === phaseId);
+		if (index < 0) return;
+		for (let i = 0; i < index; i += 1) {
+			const phase = this.phases[i];
+			if (phase.state === 'pending') { phase.state = 'done'; if (phase.ms === null) phase.ms = 0; }
+		}
+		const current = this.phases[index];
+		if (current.state !== 'done') current.state = 'active';
+		this.phaseId = phaseId;
+		this._markRootPhase();
+		this._schedule();
+	}
+
+	finishPhase(phaseId, ms) {
+		const phase = this.phases.find((item) => item.id === phaseId);
+		if (!phase) return;
+		phase.state = 'done';
+		phase.ms = Number.isFinite(ms) ? ms : null;
+		this._schedule();
+	}
+
+	/* A failed asset: the URL, the status/message and (when the page wired
+	 * one) a retry button that re-runs only this fetch. */
+	fail(detail = {}) {
+		this.error = {
+			phase: detail.phase || this.phaseId,
+			id: detail.id || '',
+			label: detail.label || '',
+			url: detail.url || '',
+			status: Number(detail.status) || 0,
+			message: String(detail.message || 'asset fetch failed'),
+			retryable: detail.retryable !== false,
+		};
+		this.phaseId = 'error';
+		this._showError();
+		this._schedule();
+	}
+
+	clearError() {
+		const resume = this.error && this.error.phase ? this.error.phase : 'prepare';
+		this.error = null;
+		if (this._errorBox) this._errorBox.hidden = true;
+		if (this._retryBtn) {
+			this._retryBtn.disabled = false;
+			this._retryBtn.textContent = '重试';
+		}
+		if (this.phaseId === 'error') {
+			this.phaseId = resume;
+			this._markRootPhase();
+		}
+		this._schedule();
+	}
+
+	retryStarted() {
+		if (!this._retryBtn) return;
+		this._retryBtn.disabled = true;
+		this._retryBtn.textContent = '重试中…';
+	}
+
+	/* Boot is done: hide the overlay.  There is deliberately no artificial
+	 * minimum display time (see the doc): a warm load is still long enough
+	 * that the overlay never flashes, and a forced minimum would delay the
+	 * first prompt for no benefit. */
+	finish() {
+		if (this.finished) return;
+		this.finished = true;
+		this._finishedAt = Math.max(0, now() - this.startedAt);
+		for (const phase of this.phases) {
+			if (phase.state !== 'done') { phase.state = 'done'; if (phase.ms === null) phase.ms = 0; }
+		}
+		this.phaseId = 'ready';
+		this._markRootPhase();
+		this._stopClock();
+		this._flush();
+		if (this.root) {
+			this.root.hidden = true;
+			this.root.setAttribute('aria-busy', 'false');
+		}
+		this.visible = false;
+		document.documentElement.dataset.phase = 'ready';
+		this._publish();
+	}
+
+	/* Page-level fatal error (no isolation, no SAB): get out of the way so
+	 * the #err box is what the user sees. */
+	dismiss(reason) {
+		this._stopClock();
+		this.phaseId = 'error';
+		this._markRootPhase();
+		this.visible = false;
+		if (this.root) this.root.hidden = true;
+		document.documentElement.dataset.phase = 'error';
+		if (reason) this.error = { phase: 'boot', id: '', label: '', url: '', status: 0, message: String(reason), retryable: false };
+		this._publish();
+	}
+
+	/* ---- DOM ------------------------------------------------------------ */
+	_build() {
+		const root = this.root;
+		root.hidden = false;
+		root.setAttribute('aria-busy', 'true');
+		this._elapsedEl = root.querySelector('.boot-elapsed') || el('span', 'boot-elapsed', '0.0 s');
+		const phaseList = root.querySelector('.boot-phases');
+		const assetList = root.querySelector('.boot-assets');
+		if (phaseList) phaseList.textContent = '';
+		if (assetList) assetList.textContent = '';
+		this._phaseRows = new Map();
+		this._rows = new Map();
+		for (const phase of this.phases) {
+			if (!phaseList) break;
+			const li = el('li', 'pending');
+			li.dataset.phase = phase.id;
+			li.append(el('span', 'boot-ico', ICON.pending), el('span', 'boot-phasename', phase.label),
+				el('span', 'boot-phasems', ''));
+			phaseList.append(li);
+			this._phaseRows.set(phase.id, li);
+		}
+		for (const id of this.order) {
+			if (!assetList) break;
+			this._addRow(id, assetList);
+		}
+		/* Error/retry block: built here (not in index.html) so the static
+		 * markup stays a small, always-visible skeleton. */
+		const box = el('div', 'boot-error');
+		box.hidden = true;
+		const title = el('div', 'boot-error-title', '资源加载失败');
+		const url = el('div', 'boot-error-url');
+		const detail = el('div', 'boot-error-detail');
+		const retry = el('button', 'boot-retry', '重试');
+		retry.type = 'button';
+		retry.addEventListener('click', () => {
+			if (!this.onRetry || !this.error) return;
+			this.retryStarted();
+			try { this.onRetry(this.error.id, this.error); } catch { /* page handles */ }
+		});
+		box.append(title, url, detail, retry);
+		const foot = root.querySelector('.boot-foot');
+		if (foot && foot.parentNode) foot.parentNode.insertBefore(box, foot);
+		else root.querySelector('.boot-box')?.append(box);
+		this._errorBox = box;
+		this._errorUrl = url;
+		this._errorDetail = detail;
+		this._retryBtn = retry;
+	}
+
+	/* One row per asset.  Rows are created for the known assets up front and on
+	 * demand for anything that shows up later (the test-only `probe`), so an
+	 * unknown sample is never silently dropped from the overlay. */
+	_addRow(id, list = this.root && this.root.querySelector('.boot-assets')) {
+		if (!list || this._rows.has(id)) return null;
+		const entry = this.assets.get(id) || this._assetEntry(id, id);
+		const li = el('li', 'pending');
+		li.dataset.id = id;
+		const bar = el('span', 'boot-bar');
+		const fill = el('i');
+		bar.append(fill);
+		const num = el('span', 'boot-num', '等待');
+		li.append(el('span', 'boot-name', entry.label), bar, num);
+		list.append(li);
+		const row = { li, bar, num, fill };
+		this._rows.set(id, row);
+		return row;
+	}
+
+	_showError() {
+		if (!this._errorBox || !this.error) return;
+		const err = this.error;
+		this._errorBox.hidden = false;
+		this._errorUrl.textContent = err.url || '(no URL)';
+		const status = err.status ? 'HTTP ' + err.status + ' · ' : '';
+		this._errorDetail.textContent = status + err.message +
+			(err.id ? ' · 资源: ' + (err.label || err.id) : '');
+		const canRetry = err.retryable && !!this.onRetry;
+		this._retryBtn.hidden = !canRetry;
+		this._retryBtn.disabled = false;
+		this._retryBtn.textContent = '重试';
+		this.phaseId = 'error';
+		this._markRootPhase();
+		this._setPhaseRow('error');
+	}
+
+	_setPhaseRow() {
+		for (const phase of this.phases) {
+			const li = this._phaseRows.get(phase.id);
+			if (!li) continue;
+			const text = phase.state === 'done'
+				? (phase.ms ? formatMs(phase.ms) : '')
+				: (phase.state === 'active' ? '进行中…' : '');
+			li.className = phase.state;
+			li.querySelector('.boot-ico').textContent = ICON[phase.state] || ICON.pending;
+			li.querySelector('.boot-phasems').textContent = text;
+		}
+	}
+
+	_startClock() {
+		if (this._tick) return;
+		this._tick = setInterval(() => {
+			if (this.finished) { this._stopClock(); return; }
+			this._dirty = true;
+			this._flush();
+		}, 250);
+	}
+
+	_stopClock() {
+		if (this._tick) { clearInterval(this._tick); this._tick = 0; }
+		if (this._raf) { try { cancelAnimationFrame(this._raf); } catch { /* ignore */ } this._raf = 0; }
+		if (this._fallbackTimer) { clearTimeout(this._fallbackTimer); this._fallbackTimer = 0; }
+	}
+
+	/* At most one DOM update per animation frame.  A 250 ms timeout backs the
+	 * rAF up for hidden/headless renderers so `__C6OS_load` keeps advancing
+	 * even when frames are not produced. */
+	_schedule() {
+		this._dirty = true;
+		if (this._raf) return;
+		if (typeof requestAnimationFrame === 'function') {
+			this._raf = requestAnimationFrame(() => {
+				this._raf = 0;
+				this._flush();
+			});
+		}
+		if (!this._fallbackTimer) {
+			this._fallbackTimer = setTimeout(() => {
+				this._fallbackTimer = 0;
+				if (this._dirty) this._flush();
+			}, 250);
+		}
+	}
+
+	_flush() {
+		if (!this._dirty) return;
+		this._dirty = false;
+		if (this._fallbackTimer) { clearTimeout(this._fallbackTimer); this._fallbackTimer = 0; }
+		const elapsedMs = now() - this.startedAt;
+		if (this._elapsedEl) this._elapsedEl.textContent = (elapsedMs / 1000).toFixed(1) + ' s';
+		if (this.root) {
+			this._setPhaseRow();
+			for (const id of this.order) {
+				const entry = this.assets.get(id);
+				const row = this._rows.get(id) || this._addRow(id);
+				if (!row) continue;
+				const pct = entry.total > 0 && entry.measured
+					? Math.min(100, (entry.loaded / entry.total) * 100) : 0;
+				const determinate = entry.measured && entry.total > 0;
+				row.li.className = entry.done ? 'done' : (entry.loaded > 0 ? 'active' : 'pending');
+				/* The bar is indeterminate unless the declared length held:
+				 * a done-but-unmeasurable row shows a full bar (the bytes all
+				 * arrived) while its text still says only "已接收". */
+				row.bar.className = 'boot-bar ' +
+					(entry.done ? 'det done' : (determinate ? 'det' : 'indet'));
+				row.fill.style.width = (entry.done || determinate)
+					? (entry.done ? '100%' : pct.toFixed(1) + '%')
+					: '';
+				let text;
+				if (!entry.loaded && !entry.done) {
+					text = '等待';
+				} else if (determinate) {
+					text = formatBytes(entry.loaded) + ' / ' + formatBytes(entry.total) +
+						' · ' + Math.floor(pct) + '%';
+					const rate = formatRate(entry.rate);
+					if (rate && !entry.done) text += ' · ' + rate;
+				} else {
+					text = formatBytes(entry.loaded) + ' 已接收';
+					const rate = formatRate(entry.rate);
+					if (rate && !entry.done) text += ' · ' + rate;
+					if (entry.done) text += ' · 完成';
+				}
+				if (entry.done && entry.ms) text += ' · ' + formatMs(entry.ms);
+				row.num.textContent = text;
+			}
+			this.root.dataset.phase = this.phaseId;
+		}
+		document.documentElement.dataset.phase = this.phaseId;
+		this._publish();
+	}
+
+	/* Machine-readable mirror, rebuilt every flush (never per chunk). */
+	_publish() {
+		const elapsedMs = this.finished && Number.isFinite(this._finishedAt)
+			? this._finishedAt
+			: Math.max(0, now() - this.startedAt);
+		const state = {
+			phase: this.phaseId,
+			phaseLabel: (this.phases.find((phase) => phase.id === this.phaseId) || {}).label || this.phaseId,
+			phases: this.phases.map((phase) => ({
+				id: phase.id, label: phase.label, state: phase.state,
+				ms: phase.ms === null ? null : Math.round(phase.ms),
+			})),
+			assets: this.order.map((id) => {
+				const entry = this.assets.get(id);
+				return {
+					id: entry.id,
+					label: entry.label,
+					url: entry.url,
+					loaded: entry.loaded,
+					total: entry.total,
+					measured: entry.measured,
+					done: entry.done,
+					ms: Math.round(entry.ms || 0),
+					rate: Math.round(entry.rate || 0),
+					status: entry.status || 0,
+				};
+			}),
+			error: this.error ? { ...this.error } : null,
+			visible: this.visible,
+			startedAt: Math.round(this.startedAt),
+			elapsedMs: Math.round(elapsedMs),
+			updatedAt: Math.round(now()),
+		};
+		if (typeof window !== 'undefined') window.__C6OS_load = state;
+		return state;
+	}
+
+	/* Test-only: force a flush and return the snapshot (used by
+	 * check-load-progress.mjs for the chunked/no-Content-Length case). */
+	probe() {
+		this._dirty = true;
+		this._flush();
+		return this._publish();
+	}
+}

@@ -1,0 +1,87 @@
+# sigframe-rsp-parity.patch -- hand the guest signal handler the stack pointer
+# the x86-64 ABI expects, so a handler that spills SSE registers does not trap.
+#
+# Symptom (shipped guest, `ping qq.com` then Ctrl-C):
+#   x64lang: guest trap at 0x000000000104cd38 reason 6 (misaligned SSE memory operand)
+# and the ping child dies with 132 while the shell survives.  sleep 100 + ^C is
+# fine: sleep has no handler, so it takes the default action.
+#
+# What the address is: 0x104cd38 is the first SSE spill in vfprintf
+# (`movaps %xmm0,0x10(%r8)`, %r8 = %rsp+0x20), which faults unless
+# %rsp % 16 == 0 there -- i.e. unless vfprintf was entered with
+# %rsp % 16 == 8, as the SysV ABI requires (a function is entered through a
+# `call`, which pushes one 8-byte return address).  The caller is BusyBox ping's
+# SIGINT handler print_stats_and_exit(), which prints its statistics through
+# three printf() calls.
+#
+# The change (one line, wasm/x64_runtime.c, x64_sig_call_handler()):
+#   -    frame = (s->gpr[X64_GPR_RSP] - X64_SF_SIZE) & ~(u64)15;
+#   +    frame = ((s->gpr[X64_GPR_RSP] - X64_SF_SIZE) & ~(u64)15) - 8;
+# The kernel builds the rt_sigframe so that the handler is entered exactly like
+# a `call` into it: %rsp points at the pretcode (the handler's return address)
+# and %rsp % 16 == 8 (measured against real Linux: 3/3 entries at 8).  The
+# runtime put the frame base on a 16-byte boundary instead, so the handler saw
+# %rsp % 16 == 0 -- 8 bytes off.  Dropping the frame by 8 puts the pretcode slot
+# where the ABI wants it.  Nothing else moves: the guest's own rt_sigreturn still
+# finds the frame at %rsp-8 after the restorer's `ret` popped pretcode, because
+# the whole frame (and every field in it) is addressed relative to the base.
+#
+# Baseline: the SAME baseline as msg-sendmsg-recvmsg.patch, i.e. the x64lang
+# runtime tree with the earlier series applied (signal-engine.patch included),
+# the file that built the pre-msg page guest:
+#   wasm/x64_runtime.c
+#   sha256 dd4a2f31ffb41b5072ee0e71fe8a52722ffa8b1dbfdc6e372edb920fa7268600
+#   198216 B   (/tmp/sig-verify/base/x64lang/wasm/x64_runtime.c)
+# The hunk touches only x64_sig_call_handler(), which the msg patch does not
+# move, so it applies to the plain baseline as well (with an offset).
+#
+# Apply order (the series that produces the shipped guest):
+#   patch -p1 < tools/x64lang/patches/msg-sendmsg-recvmsg.patch
+#   patch -p1 < tools/x64lang/patches/sigframe-rsp-parity.patch
+#
+# Build recipe (unchanged; `--split auto` keeps the object-cache SALT):
+#   sh tools/x64lang/build-guest-fast.sh \
+#     --ir /tmp/guest-tty/busybox-tty-layout.ll \
+#     --out busybox-sh-uya.wasm --opt Oz --split auto --jobs 8 \
+#     --runtime-dir <tree>/wasm --asyncify --cache-dir <cache>
+#
+#   baseline, no patches        -> all three objects HIT
+#     d30b3f46d5b1ee8be7e492eab6721298ee515b6a0fb4f7ed2ba89cf627c8fe08  11058873 B
+#   + msg-sendmsg-recvmsg.patch -> only x64_runtime.c recompiles
+#     5abdf9fc207da1f0bf7e508fd3708d5d6d564184ec2b32dde39c09daf82fa189  11060056 B
+#   + this patch                -> only x64_runtime.c recompiles
+#     3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb  11060056 B
+#   (after msg + this patch the runtime source is
+#   bb7dfc33aa0f7dd6aa900fd2dfa18be26c64a7b8dc343a97e2a6ef0ed3752681, which is
+#   the object-cache key the build reports as HIT; the hunk lands at offset 265
+#   once msg-sendmsg-recvmsg.patch is applied, and also applies to the plain
+#   baseline on its own.  The guest above is the one now installed at
+#   web/x64-alpine/build/busybox-sh-uya.wasm and exercised by
+#   check-ping-node.mjs (13/13 PASS), check-dns-tcp-node.mjs,
+#   check-shell-netfs-node.mjs, smoke-pipe2-node.mjs and tests/x4d/test-x4d.mjs.)
+#
+# Behaviour with both patches (`ping qq.com`, then Ctrl-C), measured with
+# web/x64-alpine/tests/check-ping-node.mjs:
+#   # ping qq.com
+#   PING qq.com (1.2.3.4): 56 data bytes
+#   64 bytes from 127.0.0.1: seq=0 ttl=64 time=2.000 ms
+#   ... probes 2..N still wait for setitimer/SIGALRM ...
+#   ^C
+#   --- qq.com ping statistics ---
+#   1 packets transmitted, 1 packets received, 0% packet loss
+#   round-trip min/avg/max = 2.000/2.000/2.000 ms
+#   PRC=0
+# no `x64lang: guest trap`; the shell keeps its prompt.  check-ping-node.mjs
+# asserts both the pre-patch shape (that exact trap) and this one, and nothing
+# in between.
+--- a/wasm/x64_runtime.c
++++ b/wasm/x64_runtime.c
+@@ -4933,7 +4933,7 @@
+     if (__x64_call == 0)
+         return X64_SIG_IGNORED;
+ #endif
+-    frame = (s->gpr[X64_GPR_RSP] - X64_SF_SIZE) & ~(u64)15;
++    frame = ((s->gpr[X64_GPR_RSP] - X64_SF_SIZE) & ~(u64)15) - 8;
+     x64_check_range((i64)frame, X64_SF_SIZE);
+     /* The frame is written below the guest stack pointer, which a forked child
+      * only owns as a COW copy: x64_out_ptr resolves the write path (and does

@@ -382,3 +382,49 @@ guest 在 wasm32 上跑同样的断言，并核对 import 形状正好是
 - handler 里自己发 `rt_sigreturn(15)`：上下文会恢复、帧标记为已消费，但 lifted 的
   `ret` 之后仍会走帧检查。支持路径是“restorer/trampoline 作为返回地址”，此时运行时
   在 handler 返回后做恢复（即 trampoline 语义）。
+
+## SMP（线程）补丁（`smp-threads.patch`）
+
+里程碑 1 的实现说明与全部语义、数字、Track B 前提见 `docs/x64lang-smp.md`。
+一句话：`-DX64_SMP=1` 时运行时把 `clone(CLONE_VM|CLONE_THREAD|CLONE_SIGHAND)`
+变成**同一地址空间里的任务**，用 Asyncify（`asyncify_start_unwind/start_rewind`）
+在**单个宿主线程**上按 N 个模拟 vCPU 轮转调度；`futex(202)` 支持
+`WAIT/WAIT_BITSET/WAKE/WAKE_BITSET/REQUEUE/CMP_REQUEUE` + `PRIVATE/CLOCK_REALTIME`，
+`exit`/`exit_group`、`gettid`/`set_tid_address`、`sched_yield`、`sched_get/setaffinity`、
+`getcpu`、`set/get_robust_list`、`tkill`/`tgkill` 都是真实现。N 默认 4，
+`env.__x64_host_smp()` 返回 `(ncpu << 8) | flags`。
+
+补丁顺序：`signal-engine.patch` 之后（补丁对 signal-engine 树的
+`wasm/x64_runtime.c` 生成，`-p1`）。
+
+```sh
+cd /tmp/sig-verify/base && patch -p1 < .../tools/x64lang/patches/smp-threads.patch
+# SMP guest：只多 -DX64_SMP=1 与一个 asyncify import
+sh tools/x64lang/build-guest-fast.sh --ir busybox-tty-layout.ll --out bb-smp.wasm \
+    --opt Oz --split auto --jobs 8 --asyncify --smp \
+    --runtime-dir /tmp/sig-verify/base/x64lang/wasm --wait
+# 测试（自带 Node 协作调度宿主，不碰页面 adapter）
+X64LANG=/tmp/x64lang-final/x64lang/build/x64lang \
+X64LANG_RT=/tmp/sig-verify/base/x64lang sh tools/x64lang/tests/smp/run.sh
+```
+
+`-DX64_SMP` 未定义时整块代码不参与编译：同一份 IR 用补丁前/补丁后的 runtime
+构建出的 wasm **逐字节相同**（`t_pipe.ll`，`-DX64_LINUX_ABI=1 -DX64_SOFT_MMU=1
+-DX64_ENABLE_FORK=1` + `wasm-opt -O2 --asyncify`，sha256 两边都是
+`a07467d00611ca6fb1a2a585bfb037297341693912035b978fe7a29864cd0725`），所以页面
+guest 不需要重建；要跑线程的 guest 才加 `--smp`。
+
+宿主要多答四条 import（全是 i64，JS 返回 `BigInt`）：
+
+```c
+i64 __x64_host_smp(void);                     /* (ncpu << 8) | 1 */
+i64 __x64_host_switch(i64 why);               /* start_unwind / stop_rewind */
+i64 __x64_host_now_ns(void);                  /* 单调纳秒 */
+i64 __x64_host_fd_ready(i64 fd, i64 events);  /* 非阻塞探活 */
+```
+
+另有 `env.__x64_host_switch` 必须进 `--asyncify` 的 import 列表
+（`build-guest-fast.sh --smp` 已加）。页面 adapter 的接入形状（
+`web/x64-alpine/web/adapter.mjs`：接受四条 import，并在
+`_runProcessInner` 里跑 `pick → prep → start_rewind → _start()` 循环）见
+`docs/x64lang-smp.md` §7；默认页面 guest 不 import 它们，因此现状不受影响。
