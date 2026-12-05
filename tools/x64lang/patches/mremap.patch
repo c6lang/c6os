@@ -1,0 +1,830 @@
+diff -ruN '--exclude=build' '--exclude=.git' a/x64lang/docs/semantics.md b/x64lang/docs/semantics.md
+--- a/x64lang/docs/semantics.md	2026-12-03 23:10:49.967736405 +0800
++++ b/x64lang/docs/semantics.md	2026-12-05 08:27:48.533015674 +0800
+@@ -1234,9 +1234,15 @@
+ 
+ `mmap` 用一个固定表记录活映射（`wasm/x64_runtime.c`）：只支持
+ `MAP_PRIVATE|MAP_ANONYMOUS`，按 4 KiB 向上取整，从 `x64_mmap_base` 起 bump
+-分配；返回地址页对齐。`munmap` 只接受与表中某项**起始地址和长度都相等**的
+-整段释放，释放后地址空间**不复用**（表项可复用）。这些数字来自
+-`docs/m1-design.md` §2 与 `src/x64/lift.c6`，运行时不重复写死布局。
++分配；返回地址页对齐。bump 指针 `X64_MMAP_USED` 是**高水位**，仍然是 16 MiB
++窗口的硬上限；但它下方被 `munmap` 释放的 VA 进一个小型 first-fit 表（按地址
++有序、插入即合并），后续 `mmap` 先用复用区间、用不到才推进高水位，所以长时间
++运行的进程（top、grep 这类每轮 mmap/munmap 的程序）不会耗尽窗口。复用区间在
++交给客户机前显式清零（Linux 的匿名映射零填充语义）。`munmap` 走 Linux 语义：
++长度向上取整后，与该区间相交的每个活映射都在边界处被裁剪——整段释放、掐头、
++去尾，或从中间一分为二（拆成两条表项，表满则 `-ENOMEM` 且不做半截修改）；
++释放的 VA 进入复用表。这些数字来自 `docs/m1-design.md` §2 与
++`src/x64/lift.c6`，运行时不重复写死布局。
+ 
+ **软件页权限。** 本模型没有 MMU，`mprotect` 用一张 4 KiB 页粒度的软件页表
+ 实现（`wasm/x64_runtime.c`）。每个 guest load/store 在 `@x64_addr` /
+@@ -1263,8 +1269,9 @@
+ | 3 | `close` | `fd` | `0..0xffff` 交给宿主；Node/Worker 只实现 0/1/2，重复 close 为 `-EBADF` |
+ | 9 | `mmap` | `addr, len, prot, flags, fd, off` | 仅私有匿名映射，见 §6 |
+ | 10 | `mprotect` | `addr, len, prot` | 软件页权限表：校验参数与范围，成功后更新页权限；读/写按 §6 生效（`PROT_EXEC` 不执行） |
+-| 11 | `munmap` | `addr, len` | 仅整段释放，见 §6 |
++| 11 | `munmap` | `addr, len` | 整段/掐头/去尾/中间拆分都支持，释放的 VA 可复用，见 §6 |
+ | 12 | `brk` | `addr` | break 从 `heap_base` 起；`brk(0)` 返回当前值；越界返回旧值 |
++| 25 | `mremap` | `old, oldsz, newsz, flags`, `new` | 原地扩/缩，`MREMAP_MAYMOVE` 时搬迁（映射+拷贝+解映射）；`MREMAP_FIXED`/未知位 `-EINVAL`，见 §6 |
+ | 20 | `writev` | `fd, iov, count` | 每项 16 字节 `{base,len}`，`count <= 1024`；零长度项跳过 |
+ | 39 | `getpid` | — | wasm 恒为 1；native 为真实 pid |
+ | 60 | `exit` | `status` | 调宿主退出，不返回；状态取低 8 位 |
+@@ -1291,8 +1298,17 @@
+   `MAP_SHARED`/`MAP_FIXED` 等其它位、`fd != -1`、`offset != 0` → `-EINVAL`；
+   缺 `MAP_ANONYMOUS` → `-ENODEV`；窗口或固定映射表（1024 项）耗尽 → `-ENOMEM`。`addr` 仅
+   当 hint，运行时忽略它；
+-- **munmap**：`addr` 非 4 KiB 对齐、`len <= 0`、地址不是表中某项起点、或长度
+-  与登记长度不等 → `-EINVAL`；成功返回 0，地址空间不回收；
++- **munmap**：`addr` 非 4 KiB 对齐、`len <= 0`、`addr + len` 回绕 64 位、或
++  整个范围不碰任何活映射 → `-EINVAL`；长度向上取整后，相交的每个活映射在边界处
++  整段释放/掐头/去尾/一分为二，成功返回 0，释放的 VA 进入复用表；
++- **mremap**：`flags` 只接受 `0` 与 `MREMAP_MAYMOVE`(1)，`MREMAP_FIXED`(2)、
++  `MREMAP_DONTUNMAP`(4) 与任何未知位 → `-EINVAL`；`newsz <= 0` → `-EINVAL`；
++  旧地址非 4 KiB 对齐 → `-EINVAL`；恰好命中一条活映射才继续——落在某映射内部是
++  部分区间（`-EINVAL`），完全没映射是 `-EFAULT`；`oldsz` 大于登记长度 →
++  `-EINVAL`。缩小时原子地去掉尾部；扩大时若尾部 VA 空闲则原地扩展（`flags == 0`
++  的唯一可行路径），否则没有 `MREMAP_MAYMOVE` 就是 `-ENOMEM`，有则在新 VA 上
++  映射、`min(旧,新)` 字节拷贝、解映射旧段并返回新地址（保留 `prot`，多出的部分
++  为零）。窗口装不下或表耗尽 → `-ENOMEM`；
+ - **mprotect**：`addr` 非 4 KiB 对齐、`len < 0`、`addr + len` 回绕 64 位、
+   `prot` 含 `0x03000007`（`PROT_READ|PROT_WRITE|PROT_EXEC|PROT_GROWSDOWN|
+   PROT_GROWSUP`）之外的位（包括任意高 32 位非零）→ `-EINVAL`；`len == 0`
+diff -ruN '--exclude=build' '--exclude=.git' a/x64lang/docs/wasm.md b/x64lang/docs/wasm.md
+--- a/x64lang/docs/wasm.md	2026-12-04 23:44:40.981577388 +0800
++++ b/x64lang/docs/wasm.md	2026-12-05 08:28:09.942905841 +0800
+@@ -297,7 +297,7 @@
+   返回 `-EINVAL`（两个宿主实现一致，避免 native/wasm 差分漂移）。
+ - **退出码**：运行时就做 `status & 0xff`，与 POSIX `wait(2)` 保留的 8 位一致。
+ 
+-## 4. mmap / munmap 限制
++## 4. mmap / munmap / mremap
+ 
+ `mmap` 只实现 **私有匿名** 映射，语义范围写死如下（超出即硬失败）：
+ 
+@@ -308,18 +308,39 @@
+ - `prot` 只接受 `0x7` 以内的位，其它位 → `-EINVAL`；映射的 `prot` 作为该段
+   软件页权限的默认值（`PROT_NONE` 的映射不可读/写，`PROT_READ` 的映射不可写）；
+ - `fd` 必须是 `-1`，`offset` 必须是 0，否则 `-EINVAL`；
+-- `addr` 仅当作 hint，运行时忽略它，从 `x64_mmap_base` 起 bump 分配；
+-- 窗口装不下、或固定表（1024 项）耗尽 → `-ENOMEM`；
+-- 返回的地址 4 KiB 对齐；窗口初值为 0 且 **从不复用**，所以新映射天然是零页。
+-
+-`munmap` 只释放 **整段** 映射：
+-
+-- `addr` 必须 4 KiB 对齐、`len > 0`；
+-- 必须命中表中某项的起始地址且 `len` 等于登记长度，否则 `-EINVAL`；
+-- 释放后地址空间 **不回收复用**（`used` 只增不减），表项可以给后续映射复用；
+-- 释放时同时清除该段的软件页权限表项；之后访问该段按 mmap 窗口的默认
+-  `PROT_NONE` 处理，读/写触发 protection fault（exit 134）；
+-- 对已释放或越界的地址调用 `munmap` 返回 `-EINVAL`，不假装成功。
++- `addr` 仅当作 hint，运行时忽略它；分配先走释放过的 VA（first-fit 复用表，
++  升序、插入即合并），没有再推进高水位 `X64_MMAP_USED`；
++- 窗口（16 MiB，顶部留一页 guard）装不下、或固定映射表（1024 项）耗尽 →
++  `-ENOMEM`；
++- 返回的地址 4 KiB 对齐；复用区间在交付前清零，所以新映射总是零页。
++
++高水位只增不减，它仍然是窗口的硬上限；复用表把 `mmap`/`munmap` 反复出现的
++长跑进程（`top`、`grep`）限制在稳态，而不是每轮吃掉新的 VA。复用表满时新释放
++的区间记为“烧掉”（旧行为），不报错。
++
++`munmap` 走 Linux 语义，**不是**只认整段：
++
++- `addr` 必须 4 KiB 对齐、`len > 0`、`addr + len` 不回绕，否则 `-EINVAL`；
++- 长度向上取整到页；与该区间相交的每条活映射都在边界处裁剪：
++  - 完全覆盖 → 删除表项；
++  - 掐头/去尾 → 剩下的半段保留原地址；
++  - 落在中间 → 一分为二（需要空闲表项，否则 `-ENOMEM` 且不做半截修改）；
++- 整个区间不碰任何活映射 → `-EINVAL`（Linux 的“没有这个映射”）；
++- 释放的 VA 进入复用表；同时清除该段的软件页权限表项，之后访问该段按 mmap
++  窗口的默认 `PROT_NONE` 处理，读/写触发 protection fault（exit 134）。
++
++`mremap`（syscall 25）覆盖 libc 真正会用的形状：
++
++- `flags` 只接受 `0` 与 `MREMAP_MAYMOVE`(1)；`MREMAP_FIXED`(2)、
++  `MREMAP_DONTUNMAP`(4) 与未知位 → `-EINVAL`；
++- `newsz <= 0` → `-EINVAL`；旧地址非 4 KiB 对齐 → `-EINVAL`；`oldsz` 超过
++  登记长度 → `-EINVAL`；
++- 旧地址必须**刚好**是一条活映射的起点：落在某映射内部是部分区间
++  （`-EINVAL`），完全没有映射是 `-EFAULT`；
++- 缩小 → 原子地解映射尾部并原地返回；扩大 → 尾部 VA 空闲则原地扩展
++  （`flags == 0` 的唯一可行路径），否则 `flags == 0` 是 `-ENOMEM`，
++  带 `MREMAP_MAYMOVE` 则在新 VA 上映射、拷贝 `min(旧,新)` 字节、解映射旧段，
++  返回新地址（保留 `prot`，新增部分为零）。
+ 
+ ## 4a. 软件页保护（mprotect）
+ 
+@@ -920,8 +941,11 @@
+   空间，窗口总量约 276 MiB（16 × 16 MiB 模块 + stack/heap/mmap/rt）。
+ - Node 侧 stdin 用同步 `readSync`，输出不处理背压（写入即视为接受）；
+   `maxOutputBytes` 是唯一硬闸。Worker 侧 stdin 必须预注入，不能在运行中追加。
+-- mmap 是纯 bump 分配器，`munmap` 只释放整段且空间不复用；`mprotect` 通过
+-  软件页权限表执行读/写保护（`PROT_EXEC` 不执行），见 §4a。
++- mmap 窗口仍是固定的 16 MiB：`mmap` 先复用 `munmap` 释放的 VA，用不到才推进
++  高水位；`munmap` 支持整段/掐头/去尾/中间拆分，`mremap` 支持原地扩缩与
++  `MREMAP_MAYMOVE` 搬迁（`MREMAP_FIXED` 不支持）。活映射表 1024 项、复用表
++  256 项。`mprotect` 通过软件页权限表执行读/写保护（`PROT_EXEC` 不执行），
++  见 §4/§4a。
+ - 时区/单调时钟精度取决于宿主（`Date.now` 毫秒、`performance.now` 微秒级）。
+ - **浏览器 Cache API 未实现**：Node 的 `cacheDir` 是显式、Node-only 的 wasm
+   产物缓存；浏览器只有进程内 `Map`，字节/`Module` 输入永远 `cache='off'`。
+diff -ruN '--exclude=build' '--exclude=.git' a/x64lang/wasm/x64_runtime.c b/x64lang/wasm/x64_runtime.c
+--- a/x64lang/wasm/x64_runtime.c	2026-12-04 22:06:33.294440553 +0800
++++ b/x64lang/wasm/x64_runtime.c	2026-12-05 09:16:12.808615214 +0800
+@@ -255,6 +255,7 @@
+ #define X64_NR_MMAP           9
+ #define X64_NR_MPROTECT      10
+ #define X64_NR_MUNMAP        11
++#define X64_NR_MREMAP        25
+ #define X64_NR_BRK           12
+ #define X64_NR_IOCTL         16
+ #define X64_NR_SYSINFO       99
+@@ -2293,15 +2294,20 @@
+     return (i64)X64_BREAK;
+ }
+ 
+-/* mmap(2): anonymous private mappings only, bump-allocated inside
++/* mmap(2): anonymous private mappings only, allocated inside
+  * [mmap_base, mmap_base + mmap_size). The hint is ignored: the sandbox owns
+- * the layout. A fixed table records the live mappings so munmap can release
+- * them; freed address space is never reused (docs/wasm.md). */
++ * the layout. A fixed table records the live mappings so munmap/mremap can
++ * release and split them, and a small first-fit list records the VA ranges
++ * that munmap released so a long-lived process can map/unmap for ever inside
++ * the fixed window (docs/wasm.md §4). The bump pointer X64_MMAP_USED stays the
++ * high-water mark and still caps the window: a range is only handed out twice
++ * after it was unmapped. */
+ #define X64_PAGE_SIZE   4096ULL
+ #define X64_MAP_PRIVATE 0x02ULL
+ #define X64_MAP_ANON    0x20ULL
+ #define X64_PROT_MASK   0x7ULL
+ #define X64_MAX_MAPS    1024
++#define X64_MAX_FREE    256
+ 
+ #if defined(X64_SOFT_MMU) && defined(X64_ENABLE_FORK)
+ static u64 g_mmap_used_by_slot[X64_PROC_SLOTS];
+@@ -2309,24 +2315,261 @@
+ static u64 g_map_addr_by_slot[X64_PROC_SLOTS][X64_MAX_MAPS];
+ static u64 g_map_len_by_slot[X64_PROC_SLOTS][X64_MAX_MAPS];
+ static u64 g_map_prot_by_slot[X64_PROC_SLOTS][X64_MAX_MAPS];
++static u64 g_free_addr_by_slot[X64_PROC_SLOTS][X64_MAX_FREE];
++static u64 g_free_len_by_slot[X64_PROC_SLOTS][X64_MAX_FREE];
++static u32 g_free_used_by_slot[X64_PROC_SLOTS];
+ #define X64_MMAP_USED g_mmap_used_by_slot[x64_proc_slot()]
+ #define X64_MMAP_READY g_mmap_ready_by_slot[x64_proc_slot()]
+ #define X64_MAP_ADDR g_map_addr_by_slot[x64_proc_slot()]
+ #define X64_MAP_LEN g_map_len_by_slot[x64_proc_slot()]
+ #define X64_MAP_PROT g_map_prot_by_slot[x64_proc_slot()]
++#define X64_FREE_ADDR g_free_addr_by_slot[x64_proc_slot()]
++#define X64_FREE_LEN g_free_len_by_slot[x64_proc_slot()]
++#define X64_FREE_N g_free_used_by_slot[x64_proc_slot()]
+ #else
+ static u64 g_mmap_used;
+ static int g_mmap_ready;
+ static u64 g_map_addr[X64_MAX_MAPS];
+ static u64 g_map_len[X64_MAX_MAPS];
+ static u64 g_map_prot[X64_MAX_MAPS];
++static u64 g_free_addr[X64_MAX_FREE];
++static u64 g_free_len[X64_MAX_FREE];
++static u32 g_free_used;
+ #define X64_MMAP_USED g_mmap_used
+ #define X64_MMAP_READY g_mmap_ready
+ #define X64_MAP_ADDR g_map_addr
+ #define X64_MAP_LEN g_map_len
+ #define X64_MAP_PROT g_map_prot
++#define X64_FREE_ADDR g_free_addr
++#define X64_FREE_LEN g_free_len
++#define X64_FREE_N g_free_used
+ #endif
+ 
++/* Counters for the map/unmap path. They are module-wide (not per pid) and are
++ * read by x64_rt_map_stat() below; the MMU's own counter block is untouched,
++ * so every index the capability probe reads (x64_mmu_stat 0-50) keeps its
++ * meaning. */
++static u64 g_rt_mmaps;
++static u64 g_rt_munmaps;
++static u64 g_rt_mremaps;
++static u64 g_rt_mremap_moves;
++static u64 g_rt_mremap_grows;
++static u64 g_rt_mremap_shrinks;
++static u64 g_rt_va_reused;
++static u64 g_rt_va_freed;
++static u64 g_rt_mmap_enomem;
++static u64 g_rt_unmap_splits;
++static u64 g_rt_unmap_einval;
++
++/* The usable byte count of the anonymous-mmap window. Item 3 of the soft-MMU
++ * work gives the emitted window a top guard page, so the bump allocator stops
++ * one page before MMAP_SIZE; a module without the window table keeps the old
++ * full-window limit. */
++static u64 x64_mmap_span(void)
++{
++    u64 size = x64_mmap_size;
++#ifdef X64_SOFT_MMU
++    u64 limit = (u64)x64_mmu_mmap_limit();
++    if (limit != 0 && limit < size)
++        size = limit;
++#endif
++    return size;
++}
++
++/* ---- released-VA list ---------------------------------------------------
++ *
++ * Entries are sorted by address, non-overlapping, and coalesced on insert.
++ * x64_va_alloc() is a first fit; a range that cannot be recorded (table full)
++ * stays burned, which is exactly the old behaviour, so the list can only make
++ * the window more generous. Address 0 is never a valid window address, so
++ * x64_va_alloc() uses 0 for "no fit". */
++static void x64_va_drop(u32 index)
++{
++    u32 j;
++    for (j = index; j + 1 < X64_FREE_N; j++) {
++        X64_FREE_ADDR[j] = X64_FREE_ADDR[j + 1];
++        X64_FREE_LEN[j] = X64_FREE_LEN[j + 1];
++    }
++    X64_FREE_N--;
++}
++
++static u64 x64_va_alloc(u64 len)
++{
++    u32 i;
++    for (i = 0; i < X64_FREE_N; i++) {
++        u64 addr;
++        if (X64_FREE_LEN[i] < len)
++            continue;
++        addr = X64_FREE_ADDR[i];
++        if (X64_FREE_LEN[i] == len) {
++            x64_va_drop(i);
++        } else {
++            X64_FREE_ADDR[i] = addr + len;
++            X64_FREE_LEN[i] -= len;
++        }
++        return addr;
++    }
++    return 0;
++}
++
++static void x64_va_free(u64 addr, u64 len)
++{
++    u32 i = 0;
++    u32 j;
++    u64 end;
++    if (len == 0)
++        return;
++    end = addr + len;
++    while (i < X64_FREE_N && X64_FREE_ADDR[i] + X64_FREE_LEN[i] < addr)
++        i++;
++    if (i < X64_FREE_N && X64_FREE_ADDR[i] <= end) {
++        /* The entry at i touches or overlaps [addr, end): grow it and absorb
++         * every following entry it now touches. */
++        if (X64_FREE_ADDR[i] > addr)
++            X64_FREE_ADDR[i] = addr;
++        if (end > X64_FREE_ADDR[i] + X64_FREE_LEN[i])
++            X64_FREE_LEN[i] = end - X64_FREE_ADDR[i];
++        while (i + 1 < X64_FREE_N
++               && X64_FREE_ADDR[i] + X64_FREE_LEN[i] >= X64_FREE_ADDR[i + 1]) {
++            u64 next_end = X64_FREE_ADDR[i + 1] + X64_FREE_LEN[i + 1];
++            if (next_end > X64_FREE_ADDR[i] + X64_FREE_LEN[i])
++                X64_FREE_LEN[i] = next_end - X64_FREE_ADDR[i];
++            x64_va_drop(i + 1);
++        }
++        return;
++    }
++    if (X64_FREE_N >= X64_MAX_FREE)
++        return; /* no room: the range stays burned */
++    for (j = X64_FREE_N; j > i; j--) {
++        X64_FREE_ADDR[j] = X64_FREE_ADDR[j - 1];
++        X64_FREE_LEN[j] = X64_FREE_LEN[j - 1];
++    }
++    X64_FREE_ADDR[i] = addr;
++    X64_FREE_LEN[i] = len;
++    X64_FREE_N++;
++}
++
++/* Drop [addr, addr+len) from the released-VA list: an in-place mremap grow
++ * consumed it. Entries split when the range falls in their middle. */
++static void x64_va_remove(u64 addr, u64 len)
++{
++    u32 i = 0;
++    u64 end = addr + len;
++    while (i < X64_FREE_N) {
++        u64 start = X64_FREE_ADDR[i];
++        u64 r_end = start + X64_FREE_LEN[i];
++        if (r_end <= addr) {
++            i++;
++            continue;
++        }
++        if (start >= end)
++            break;
++        if (start >= addr && r_end <= end) {
++            x64_va_drop(i);
++            continue;
++        }
++        if (start < addr && r_end > end) {
++            u32 j;
++            if (X64_FREE_N >= X64_MAX_FREE) {
++                X64_FREE_LEN[i] = addr - start; /* the tail stays burned */
++                return;
++            }
++            for (j = X64_FREE_N; j > i + 1; j--) {
++                X64_FREE_ADDR[j] = X64_FREE_ADDR[j - 1];
++                X64_FREE_LEN[j] = X64_FREE_LEN[j - 1];
++            }
++            X64_FREE_ADDR[i + 1] = end;
++            X64_FREE_LEN[i + 1] = r_end - end;
++            X64_FREE_LEN[i] = addr - start;
++            X64_FREE_N++;
++            i += 2;
++            continue;
++        }
++        if (start < addr) {
++            X64_FREE_LEN[i] = addr - start;
++            i++;
++            continue;
++        }
++        X64_FREE_ADDR[i] = end;
++        X64_FREE_LEN[i] = r_end - end;
++        i++;
++    }
++}
++
++/* 1 when [addr, addr+len) lies inside the window and no live mapping covers
++ * any of it: the test the in-place mremap grow needs. */
++static int x64_va_is_free(u64 addr, u64 len)
++{
++    u64 end;
++    int i;
++    if (addr < x64_mmap_base || len == 0)
++        return 0;
++    if (len > ~0ULL - addr)
++        return 0;
++    end = addr + len;
++    if (end > x64_mmap_base + x64_mmap_span())
++        return 0;
++    for (i = 0; i < X64_MAX_MAPS; i++) {
++        u64 m_start;
++        u64 m_end;
++        if (X64_MAP_LEN[i] == 0)
++            continue;
++        m_start = X64_MAP_ADDR[i];
++        m_end = m_start + X64_MAP_LEN[i];
++        if (m_start < end && addr < m_end)
++            return 0;
++    }
++    return 1;
++}
++
++/* A re-used VA range may still hold the bytes of the mapping it replaced:
++ * Linux guarantees zero-filled anonymous memory, so clear it page by page.
++ * @len is always page-rounded. */
++static void x64_mmap_zero(u64 addr, u64 len)
++{
++    u64 off = 0;
++    while (off < len) {
++        u8 *dst;
++        u64 i;
++#ifdef X64_SOFT_MMU
++        dst = (u8 *)x64_mmu_write(addr + off, X64_PAGE_SIZE);
++#else
++        dst = (u8 *)x64_addr((i64)(addr + off), 1);
++#endif
++        if (dst == 0)
++            return;
++        for (i = 0; i < X64_PAGE_SIZE; i++)
++            dst[i] = 0;
++        off += X64_PAGE_SIZE;
++    }
++}
++
++/* Copy @len page-rounded bytes between two guest mappings. */
++static void x64_mmap_copy(u64 dst, u64 src, u64 len)
++{
++    u64 off = 0;
++    while (off < len) {
++        u64 chunk = len - off;
++        u8 *s;
++        u8 *d;
++        u64 i;
++        if (chunk > X64_PAGE_SIZE)
++            chunk = X64_PAGE_SIZE;
++#ifdef X64_SOFT_MMU
++        s = (u8 *)x64_mmu_read(src + off, chunk);
++        d = (u8 *)x64_mmu_write(dst + off, chunk);
++#else
++        s = (u8 *)x64_addr((i64)(src + off), 1);
++        d = (u8 *)x64_addr((i64)(dst + off), 1);
++#endif
++        if (s == 0 || d == 0)
++            return;
++        for (i = 0; i < chunk; i++)
++            d[i] = s[i];
++        off += chunk;
++    }
++}
++
+ /* ---- software page permissions ------------------------------------------
+  *
+  * This model has no MMU: the guest windows are host buffers, so mprotect has
+@@ -2614,6 +2857,7 @@
+     u64 size;
+     u64 used;
+     u64 base;
++    int reused = 0;
+     int slot = -1;
+     int i;
+ 
+@@ -2640,23 +2884,7 @@
+         X64_MMAP_USED = 0;
+         X64_MMAP_READY = 1;
+     }
+-    size = x64_mmap_size;
+-#ifdef X64_SOFT_MMU
+-    /* Item 3: the kind-3 window keeps its top page as an unmapped guard, so
+-     * the bump allocator stops one page early.  A mapping may never reach the
+-     * guard: MMAP_BASE + MMAP_SIZE is exactly RT_BASE, so an accounting
+-     * overflow here would alias the runtime window instead of faulting.
+-     * x64_mmu_mmap_limit() returns 0 for a module without a window table, and
+-     * the old full-window limit stays in force then. */
+-    {
+-        u64 limit = (u64)x64_mmu_mmap_limit();
+-        if (limit != 0 && limit < size)
+-            size = limit;
+-    }
+-#endif
+-    used = X64_MMAP_USED;
+-    if (used > size || rounded > size - used)
+-        return X64_ENOMEM;
++    size = x64_mmap_span();
+ 
+     for (i = 0; i < X64_MAX_MAPS; i++) {
+         if (X64_MAP_LEN[i] == 0) {
+@@ -2667,58 +2895,332 @@
+     if (slot < 0)
+         return X64_ENOMEM; /* mapping table exhausted */
+ 
+-    base = x64_mmap_base + used;
++    /* The addr argument stays a pure hint that the model ignores, exactly as
++     * docs/wasm.md §4 documents: the sandbox owns the layout, and the lifted
++     * libc adapts to whatever address it gets. (Honouring it is not a win
++     * here: the allocator that passes meaningful hints hands out addresses
++     * below the window base, so they would be refused anyway.) */
++    if ((base = x64_va_alloc(rounded)) != 0) {
++        reused = 1;
++    } else {
++        used = X64_MMAP_USED;
++        if (used > size || rounded > size - used) {
++            g_rt_mmap_enomem++;
++            return X64_ENOMEM;
++        }
++        base = x64_mmap_base + used;
++        X64_MMAP_USED = used + rounded;
++    }
+ #ifdef X64_SOFT_MMU
+     /* X2d: a live anonymous mapping owns real page-table entries. */
+     if (x64_mmu_map((u32)x64_mmu_current_pid(), (u64)base, rounded,
+-                    (u32)((u64)prot & X64_PROT_MASK)) != 0)
++                    (u32)((u64)prot & X64_PROT_MASK)) != 0) {
++        /* Give the range back: a failed map must not burn released VA. */
++        if (reused)
++            x64_va_free(base, rounded);
++        g_rt_mmap_enomem++;
+         return X64_ENOMEM;
++    }
+ #endif
+     X64_MAP_ADDR[slot] = base;
+     X64_MAP_LEN[slot] = rounded;
+     X64_MAP_PROT[slot] = (u64)prot & X64_PROT_MASK;
+     g_prot_any = 1;
+-    /* The mmap window needs the table even for a plain RW mapping: an address
++    /* The bump end is the high-water mark; a re-used range does not move it.
++     * The mmap window needs the table even for a plain RW mapping: an address
+      * in that window with no live mapping is PROT_NONE, so the lookup cannot
+      * be skipped once any anonymous mapping exists. */
+-    X64_MMAP_USED = used + rounded;
+-    /* The windows start zero-initialized and are never reused, so a fresh
+-     * mapping needs no explicit clearing; dropping any stale software
+-     * permission entries keeps the invariant even if a caller reuses the
+-     * table slot after a failed run. */
++    if (reused) {
++        /* Linux hands out zero-filled anonymous pages; the bytes left by the
++         * mapping that used this range before are stale. */
++        x64_mmap_zero(base, rounded);
++        g_rt_va_reused += rounded;
++    }
++    /* A bump-allocated range was never touched, so it is still zero; dropping
++     * any stale software permission entries keeps the invariant even if a
++     * caller reuses the table slot after a failed run. */
+     x64_page_clear_range(base, rounded);
++    g_rt_mmaps++;
+     return (i64)base;
+ }
+ 
+-/* munmap(2): whole mappings only. Freeing half a mapping is not modelled and
+- * is reported as -EINVAL instead of silently splitting it. Releasing a
+- * mapping also drops its software permission entries; the address range
+- * returns to the mmap window's default (PROT_NONE, not a live mapping). */
++/* Release [start, end) out of the live mapping in table slot @index: the whole
++ * mapping, a head or tail trim, or a split in two when both sides survive.
++ * The pages go through the MMU (with @start/@end page-aligned, which every
++ * caller guarantees), the released VA goes back to the first-fit list, and
++ * any stale software permission entries are dropped. */
++static i64 x64_unmap_slice(int index, u64 start, u64 end)
++{
++    u64 m_start = X64_MAP_ADDR[index];
++    u64 m_end = m_start + X64_MAP_LEN[index];
++    int right = -1;
++
++    if (start > m_start && end < m_end) {
++        /* A middle range leaves two live mappings: reserve the slot for the
++         * right half before anything is unmapped, so a full table is -ENOMEM
++         * instead of a half-applied unmap. */
++        int i;
++        for (i = 0; i < X64_MAX_MAPS; i++) {
++            if (X64_MAP_LEN[i] == 0) {
++                right = i;
++                break;
++            }
++        }
++        if (right < 0)
++            return X64_ENOMEM;
++    }
++#ifdef X64_SOFT_MMU
++    if (x64_mmu_unmap((u32)x64_mmu_current_pid(), start, end - start) != 0)
++        return X64_EINVAL;
++#endif
++    x64_page_clear_range(start, end - start);
++    if (start == m_start && end == m_end) {
++        X64_MAP_LEN[index] = 0;
++        X64_MAP_PROT[index] = 0;
++    } else if (start == m_start) {
++        X64_MAP_ADDR[index] = end;
++        X64_MAP_LEN[index] = m_end - end;
++    } else if (end == m_end) {
++        X64_MAP_LEN[index] = start - m_start;
++    } else {
++        X64_MAP_ADDR[right] = end;
++        X64_MAP_LEN[right] = m_end - end;
++        X64_MAP_PROT[right] = X64_MAP_PROT[index];
++        X64_MAP_LEN[index] = start - m_start;
++        g_rt_unmap_splits++;
++    }
++    g_prot_any = 1;
++    x64_va_free(start, end - start);
++    g_rt_va_freed += end - start;
++    return 0;
++}
++
++/* munmap(2): Linux semantics. The length is rounded up to a page, then every
++ * live mapping the range overlaps is released at that boundary: the freed part
++ * leaves the table, the surviving part keeps its address (head trim), and a
++ * range that lands in the middle splits the mapping in two. Released VA goes to
++ * the first-fit list, so the next mmap can re-use it. A range that touches no
++ * live mapping at all is -EINVAL, like Linux's "no such mapping". The common
++ * whole-mapping call is one table scan plus one MMU call, as before. */
+ static i64 sys_munmap(i64 addr, i64 len)
+ {
++    u64 start;
++    u64 rounded;
++    u64 end;
++    int any = 0;
+     int i;
+ 
+-    if (((u64)addr & (X64_PAGE_SIZE - 1)) != 0)
++    if (((u64)addr & (X64_PAGE_SIZE - 1)) != 0
++        || (u64)len > ~0ULL - (X64_PAGE_SIZE - 1)) {
++        g_rt_unmap_einval++;
+         return X64_EINVAL;
+-    if (len <= 0)
++    }
++    if (len <= 0) {
++        g_rt_unmap_einval++;
++        return X64_EINVAL;
++    }
++    rounded = ((u64)len + (X64_PAGE_SIZE - 1)) & ~(X64_PAGE_SIZE - 1);
++    start = (u64)addr;
++    if (rounded > ~0ULL - start) {
++        g_rt_unmap_einval++;
++        return X64_EINVAL;
++    }
++    end = start + rounded;
++    for (i = 0; i < X64_MAX_MAPS; i++) {
++        u64 m_start;
++        u64 m_end;
++        u64 s;
++        u64 e;
++        i64 rc;
++        if (X64_MAP_LEN[i] == 0)
++            continue;
++        m_start = X64_MAP_ADDR[i];
++        m_end = m_start + X64_MAP_LEN[i];
++        s = start > m_start ? start : m_start;
++        e = end < m_end ? end : m_end;
++        if (e <= s)
++            continue;
++        rc = x64_unmap_slice(i, s, e);
++        if (rc != 0) {
++            g_rt_unmap_einval++;
++            return rc;
++        }
++        any = 1;
++    }
++    if (!any) {
++        g_rt_unmap_einval++;
++        return X64_EINVAL;
++    }
++    g_rt_munmaps++;
++    return 0;
++}
++
++/* mremap(2), syscall 25: the shapes libc actually issues.
++ *
++ *   mremap(old, oldsz, newsz, flags)
++ *     flags 0           grow only in place; -ENOMEM when the tail is not free
++ *     MREMAP_MAYMOVE(1) grow in place, else map-copy-unmap and return the new
++ *                       address
++ *     anything else     -EINVAL (MREMAP_FIXED/DONTUNMAP are not modelled)
++ *
++ * Shrinking trims the tail in place. @old must be page-aligned and name a live
++ * mapping exactly (a sub-range is -EINVAL, an address with no mapping at all is
++ * -EFAULT); @newsz == 0 is -EINVAL; a size that cannot fit the window (or a
++ * table with no slot for the move) is -ENOMEM. A move keeps the mapping's
++ * protection and the new memory is zero beyond the copied part. */
++#define X64_MREMAP_MAYMOVE 1ULL
++
++static i64 sys_mremap(i64 old_addr, i64 old_size, i64 new_size, i64 flags,
++                      i64 new_addr)
++{
++    u64 addr = (u64)old_addr;
++    u64 old_len;
++    u64 new_len;
++    int index = -1;
++    int i;
++    i64 rc;
++
++    (void)new_addr; /* MREMAP_FIXED is rejected, so there is no target */
++    if ((u64)flags & ~X64_MREMAP_MAYMOVE)
++        return X64_EINVAL;
++    if (new_size <= 0)
++        return X64_EINVAL;
++    if (old_size < 0 || (u64)old_size > ~0ULL - (X64_PAGE_SIZE - 1))
+         return X64_EINVAL;
++    if ((addr & (X64_PAGE_SIZE - 1)) != 0)
++        return X64_EINVAL;
++    if ((u64)new_size > ~0ULL - (X64_PAGE_SIZE - 1))
++        return X64_ENOMEM;
++    new_len = ((u64)new_size + (X64_PAGE_SIZE - 1)) & ~(X64_PAGE_SIZE - 1);
+     for (i = 0; i < X64_MAX_MAPS; i++) {
+-        if (X64_MAP_LEN[i] != 0 && X64_MAP_ADDR[i] == (u64)addr) {
+-            if (X64_MAP_LEN[i] != (u64)len)
+-                return X64_EINVAL;
++        if (X64_MAP_LEN[i] != 0 && X64_MAP_ADDR[i] == addr) {
++            index = i;
++            break;
++        }
++    }
++    if (index < 0) {
++        /* A page inside some other mapping means a partial-range request
++         * (-EINVAL); nothing mapped at all is the -EFAULT Linux reports. */
++        if (x64_map_slot_for(addr, 1) >= 0)
++            return X64_EINVAL;
++        return X64_EFAULT;
++    }
++    old_len = X64_MAP_LEN[index];
++    if (old_size > 0) {
++        u64 hint = ((u64)old_size + (X64_PAGE_SIZE - 1)) & ~(X64_PAGE_SIZE - 1);
++        if (hint > old_len)
++            return X64_EINVAL;
++    }
++    if (new_len == old_len) {
++        g_rt_mremaps++;
++        return (i64)addr;
++    }
++    if (new_len < old_len) {
++        rc = x64_unmap_slice(index, addr + new_len, addr + old_len);
++        if (rc != 0)
++            return rc;
++        g_rt_mremap_shrinks++;
++        g_rt_mremaps++;
++        return (i64)addr;
++    }
++    /* Grow in place when the tail is free VA inside the window. */
++    if (x64_va_is_free(addr + old_len, new_len - old_len)) {
+ #ifdef X64_SOFT_MMU
+-            if (x64_mmu_unmap((u32)x64_mmu_current_pid(), (u64)addr,
+-                              (u64)len) != 0)
+-                return X64_EINVAL;
+-#endif
+-            X64_MAP_LEN[i] = 0; /* the address range stays burned */
+-            X64_MAP_PROT[i] = 0;
+-            g_prot_any = 1;
+-            x64_page_clear_range((u64)addr, (u64)len);
+-            return 0;
++        if (x64_mmu_map((u32)x64_mmu_current_pid(), addr + old_len,
++                        new_len - old_len, (u32)X64_MAP_PROT[index]) != 0)
++            return X64_ENOMEM;
++#endif
++        x64_va_remove(addr + old_len, new_len - old_len);
++        x64_mmap_zero(addr + old_len, new_len - old_len);
++        X64_MAP_LEN[index] = new_len;
++        /* The new tail may reach past the bump high-water mark.  It is live
++         * now, so the next bump allocation must start after it. */
++        if (addr + new_len - x64_mmap_base > X64_MMAP_USED)
++            X64_MMAP_USED = addr + new_len - x64_mmap_base;
++        g_rt_mremap_grows++;
++        g_rt_mremaps++;
++        return (i64)addr;
++    }
++    if (((u64)flags & X64_MREMAP_MAYMOVE) == 0)
++        return X64_ENOMEM;
++    {
++        u64 na = x64_va_alloc(new_len);
++        int reused = na != 0;
++        if (!reused) {
++            u64 used = X64_MMAP_USED;
++            u64 size = x64_mmap_span();
++            if (used > size || new_len > size - used) {
++                g_rt_mmap_enomem++;
++                return X64_ENOMEM;
++            }
++            na = x64_mmap_base + used;
++            X64_MMAP_USED = used + new_len;
++        }
++#ifdef X64_SOFT_MMU
++        if (x64_mmu_map((u32)x64_mmu_current_pid(), na, new_len,
++                        (u32)X64_MAP_PROT[index]) != 0) {
++            if (reused)
++                x64_va_free(na, new_len);
++            g_rt_mmap_enomem++;
++            return X64_ENOMEM;
+         }
++#endif
++        x64_mmap_zero(na, new_len);
++        x64_mmap_copy(na, addr, old_len);
++#ifdef X64_SOFT_MMU
++        if (x64_mmu_unmap((u32)x64_mmu_current_pid(), addr, old_len) != 0)
++            return X64_EINVAL;
++#endif
++        x64_page_clear_range(addr, old_len);
++        x64_va_free(addr, old_len);
++        g_rt_va_freed += old_len;
++        X64_MAP_ADDR[index] = na;
++        X64_MAP_LEN[index] = new_len;
++        if (reused)
++            g_rt_va_reused += new_len;
++        g_rt_mremap_moves++;
++        g_rt_mremaps++;
++        return (i64)na;
++    }
++}
++
++/* Counters for the map/unmap/mremap path. Index 0-10 are the module-wide
++ * totals; the MMU's own x64_mmu_stat block is untouched, so the capability
++ * probe's indices 0-50 keep their meaning. */
++X64_ENTRY_API i64 x64_rt_map_stat(i64 index)
++{
++    switch (index) {
++    case 0:
++        return (i64)g_rt_mmaps;
++    case 1:
++        return (i64)g_rt_munmaps;
++    case 2:
++        return (i64)g_rt_mremaps;
++    case 3:
++        return (i64)g_rt_mremap_moves;
++    case 4:
++        return (i64)g_rt_va_reused;
++    case 5:
++        return (i64)g_rt_mmap_enomem;
++    case 6:
++        return (i64)g_rt_unmap_splits;
++    case 7:
++        return (i64)X64_MMAP_USED; /* bump high-water mark, bytes */
++    case 8:
++        return (i64)g_rt_unmap_einval;
++    case 9:
++        return (i64)g_rt_mremap_grows;
++    case 10:
++        return (i64)g_rt_mremap_shrinks;
++    case 11:
++        return (i64)X64_FREE_N; /* released-VA ranges currently recorded */
++    case 12:
++        return (i64)x64_mmap_span();
++    case 13:
++        return (i64)g_rt_va_freed;
++    default:
++        return -1;
+     }
+-    return X64_EINVAL;
+ }
+ 
+ /* mprotect(2): the software page-permission state machine. There is no MMU
+@@ -3960,6 +4462,8 @@
+         return sys_mprotect(a1, a2, a3);
+     case X64_NR_MUNMAP:
+         return sys_munmap(a1, a2);
++    case X64_NR_MREMAP:
++        return sys_mremap(a1, a2, a3, a4, a5);
+     case X64_NR_BRK:
+         return sys_brk(a1);
+     case X64_NR_WRITEV:
