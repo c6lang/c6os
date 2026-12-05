@@ -1,0 +1,1616 @@
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=node_modules' '--exclude=*.ll' '--exclude=*.wasm' '--exclude=*.elf' '--exclude=*.log' '--exclude=*.mjs' '--exclude=*.patch' '--exclude=err.bin' '--exclude=TASK-NOTES.md' '--exclude=tests-8q-local.sh' a/src/x64/elf.c6 b/src/x64/elf.c6
+--- a/src/x64/elf.c6	2026-12-05 09:19:23.432174978 +0800
++++ b/src/x64/elf.c6	2026-12-05 09:43:18.386686647 +0800
+@@ -291,6 +291,14 @@
+      * exactly the shape it saw before. */
+     Dynamic dyn;
+     bool has_dyn;
++    /* True when `syms` came from SHT_SYMTAB, i.e. the image is not stripped.
++     * A stripped image (SHT_DYNSYM only, or no symbol table at all) carries no
++     * name and no size for the local functions a whole-program lift seeds, so
++     * x64.lift synthesises those entries instead of requiring a sized STT_FUNC
++     * (see lf_symtab_stripped). This flag is the only thing that gates the
++     * synthesis: an unstripped image keeps every existing path byte for
++     * byte. */
++    bool has_symtab;
+     Symbol *dynsyms;
+     u32 ndynsym;
+     Reloc *relocs;
+@@ -753,9 +761,18 @@
+     return 0;
+ }
+ 
++/* The symbol table a whole-program lift reads. SHT_SYMTAB when it exists
++ * (has_symtab = 1: a normal, unstripped image), otherwise SHT_DYNSYM (a
++ * stripped image, dynsym only). An image with neither -- a statically linked
++ * stripped executable -- is not an error: it has zero symbols, every seed is
++ * synthesised from the code itself (see lf_symtab_stripped in x64.lift), and
++ * the same section/branch checks that bound a synthesised entry still apply.
++ * Nothing is guessed about a symbol that is not there: the parser only stops
++ * rejecting the file. */
+ static void!error parse_syms(Elf *e)
+ {
+     Section *tab = 0;
++    bool full = 1;
+     u32 i = 0;
+     while (i < e->nsec) {
+         if (e->secs[i].type == SHT_SYMTAB) {
+@@ -765,6 +782,7 @@
+         i++;
+     }
+     if (tab == 0) {
++        full = 0;
+         i = 0;
+         while (i < e->nsec) {
+             if (e->secs[i].type == SHT_DYNSYM) {
+@@ -774,8 +792,14 @@
+             i++;
+         }
+     }
+-    if (tab == 0)
+-        return err(SYMTAB, diag.plain("ELF has neither .symtab nor .dynsym"));
++    if (tab == 0) {
++        /* Stripped static image: no symbol table at all. */
++        e->syms = 0;
++        e->nsym = 0;
++        e->has_symtab = 0;
++        return 0;
++    }
++    e->has_symtab = full;
+     if (tab->entsize != 24)
+         return err(SYMTAB, diag.at_addr("symbol entry size is not 24", tab->entsize));
+     if (tab->size % 24 != 0)
+@@ -1434,6 +1458,7 @@
+     e->ndynsym = 0;
+     e->nreloc = 0;
+     e->has_dyn = 0;
++    e->has_symtab = 0;
+     e->image_base = 0;
+     e->image_size = 0;
+     e->build_id_len = 0;
+@@ -2440,6 +2465,63 @@
+     return 0;
+ }
+ 
++/* A whole-program lift needs to know whether the image still has a symbol
++ * table, because that is what decides between "a seed must be a sized
++ * STT_FUNC" and "a seed may be synthesised from the code". has_symtab is that
++ * answer: SHT_SYMTAB is the unstripped shape, SHT_DYNSYM alone is a stripped
++ * shared object, and neither is a statically linked, stripped executable --
++ * which is *not* an error, since the lift synthesises every entry it needs. */
++test "has_symtab 区分 .symtab、仅 .dynsym 与完全没有符号表" {
++    u8 *raw = calloc(FK_SIZE, 1);
++    if (raw == 0)
++        return err(1, "out of memory for the symbol-table fixtures");
++
++    /* The well-formed fixture carries SHT_DYNSYM only: stripped, but parsed. */
++    fake_build(raw, FK_VALID);
++    Elf e = {0};
++    u8[:] img = {raw, FK_SIZE};
++    x64.elf.parse_into(&e, img) catch ex {
++        return err(2, "a dynsym-only image must parse");
++    };
++    if (e.has_symtab)
++        return err(3, "a dynsym-only image is stripped: has_symtab must be 0");
++    if (e.nsym != 1 || find_symbol(&e, "add") == 0)
++        return err(4, "the dynsym fallback still fills the symbol table");
++    release(&e);
++
++    /* The same bytes typed as SHT_SYMTAB are the unstripped shape: the full
++     * table wins, and it is the one has_symtab reports. */
++    fake_shdr(raw, 2, SS_DYNSYM, SHT_SYMTAB, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
++              FK_DYNSYM_OFF, FK_DYNSYM_N * 24, 3, 24);
++    Elf full = {0};
++    x64.elf.parse_into(&full, img) catch ex {
++        return err(5, "an image with SHT_SYMTAB must parse");
++    };
++    if (!full.has_symtab)
++        return err(6, "SHT_SYMTAB present means the image is not stripped");
++    if (full.nsym != 1 || find_symbol(&full, "add") == 0)
++        return err(7, "the full table keeps the same entry as the dynsym fallback");
++    release(&full);
++
++    /* Neither table: a static, fully stripped executable. It must parse with
++     * zero symbols instead of failing the file. */
++    fake_build(raw, FK_VALID);
++    fake_shdr(raw, 2, SS_DYNSYM, 1, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
++              FK_DYNSYM_OFF, FK_DYNSYM_N * 24, 3, 24);
++    Elf none = {0};
++    x64.elf.parse_into(&none, img) catch ex {
++        return err(8, "an image with no symbol table must parse");
++    };
++    if (none.has_symtab)
++        return err(9, "no symbol table at all is not an unstripped image");
++    if (none.nsym != 0 || none.syms != 0)
++        return err(10, "no symbol table at all leaves zero symbols");
++    if (find_symbol(&none, "add") != 0)
++        return err(11, "a stripped image finds no symbols by name");
++    release(&none);
++    return 0;
++}
++
+ test "坏动态元数据逐条给出带地址的错误码" {
+     int got = fake_parse_code(FK_BAD_FILESZ);
+     if (got != (int)x64.elf.DYNAMIC)
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=node_modules' '--exclude=*.ll' '--exclude=*.wasm' '--exclude=*.elf' '--exclude=*.log' '--exclude=*.mjs' '--exclude=*.patch' '--exclude=err.bin' '--exclude=TASK-NOTES.md' '--exclude=tests-8q-local.sh' a/src/x64/lift/discover.c6 b/src/x64/lift/discover.c6
+--- a/src/x64/lift/discover.c6	2026-12-04 05:31:05.221521577 +0800
++++ b/src/x64/lift/discover.c6	2026-12-05 10:12:09.869759271 +0800
+@@ -470,56 +470,104 @@
+     return end;
+ }
+ 
+-/* Bound and linearly decode one zero-sized STT_FUNC that is not in .init/.fini.
+- * The function ends at the first architectural terminator that dominates every
+- * direct branch target already seen. A conditional branch may jump over a tail
+- * `jmp` to a shared return block (glibc's register_tm_clones emits exactly
+- * that), so `need` records the furthest in-function target that still has to be
+- * discovered; the walk may pass a ret/jmp whose end has not reached it yet.
+- * `jmp` to an address outside [st_value, bound) is a tail jump: it ends the
+- * function, and the ordinary branch-target path seeds its destination. */
+-static void!error lf_bound_zero_text_entry(LiftMod *m, Symbol *s, Section *sec,
+-                                           u64 *size)
++/* Which rule bounds one linear function decode; see lf_bound_linear. An enum
++ * rather than a bool because the modes differ in exactly one place and both
++ * call sites should read as what they are. */
++enum LfBoundMode {
++    LF_BOUND_SYMBOL = 0,
++    LF_BOUND_SYNTH = 1,
++};
++
++/* Bound and linearly decode one function whose end no symbol states. `desc`
++ * names the entry in every diagnostic ("zero-sized foo at 0x...",
++ * "entry at 0x..."), `bound_what` names the bound it may not leave ("symbol
++ * bound" for a zero-sized STT_FUNC, "size cap" for a synthesised entry), and
++ * `end` is that bound as a vaddr.
++ *
++ * `mode` selects how much of the linear stream one pass owns:
++ *
++ *   - LF_BOUND_SYMBOL (a zero-sized STT_FUNC): the bound is authoritative, so
++ *     the walk records the furthest in-function branch target in `need` and
++ *     only stops at a terminator that dominates every one of them. A
++ *     conditional branch may jump over a tail `jmp` to a shared return block
++ *     (glibc's register_tm_clones emits exactly that), so the walk may pass a
++ *     ret/jmp whose end has not reached `need` yet, and a `jmp` inside
++ *     [start, end) is a normal control transfer, not an end of body. `jmp`
++ *     outside the bound is a tail jump.
++ *
++ *   - LF_BOUND_SYNTH (a synthesised entry): there is no symbol bound, only the
++ *     section and the size cap, and a body may not borrow the next function's
++ *     bytes. It uses the same `need` rule, because a cold block behind a `ret`
++ *     has to stay in the function that branches to it: a conditional branch
++ *     whose target falls outside [start, end) becomes a cross-entry call that
++ *     returns straight to the caller, so pulling a `ret`-ending cold block out
++ *     of its own frame would corrupt the guest call stack (musl's utimensat
++ *     ends with such a block after its main `ret`). The one difference is that
++ *     an unconditional `jmp` to an address inside [start, end) also ends the
++ *     body once `pos > need`: a loop-closing `jmp` is the last instruction of a
++ *     function far more often than a jump into code that follows it, and
++ *     treating it as a terminator is what keeps the walk from reading the
++ *     *next* function's bytes when the current one ends with a backward `jmp`
++ *     instead of a `ret` (the shape that otherwise runs a 16 KiB window
++ *     through every function in the section).
++ *
++ * `insn_max` is an additional cap on how many instructions one speculative body
++ * may hold (0 = no extra bound). It exists for a bound that came from a byte
++ * cap instead of a symbol: a body with no terminator at all would otherwise
++ * decode the whole cap before the error, and a caller that must name the cap it
++ * hit gets one diagnostic per limit instead of one per byte count.
++ *
++ * Nothing is guessed: an undecodable byte, a target that is not an instruction
++ * boundary, a decode that leaves the bound, or no terminator at all is a hard
++ * error naming the entry, the address and the section. Both callers share this
++ * one decoder, so a synthesised entry is bounded by the same rules as a
++ * zero-sized symbol. */
++static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
++                                  const char *desc, const char *bound_what,
++                                  u32 mode, u32 insn_max, u64 *size)
+ {
+     Elf *e = m->elf;
+-    const char *sym = s->name == 0 ? "<unnamed>" : s->name;
+     if (!x64.elf.has_bytes(e, sec)) {
+         snprintf(lf_msg, sizeof(lf_msg),
+-                 "%s: zero-sized %s at 0x%016llx is in %s, which has no bytes",
+-                 m->mod->name, sym, s->value, sec->name);
++                 "%s: %s is in %s, which has no bytes",
++                 m->mod->name, desc, sec->name);
+         return err(x64.machine.FUNC_RANGE, lf_msg);
+     }
+-    u64 end = lf_zero_func_bound(e, s, sec);
+-    if (s->value < sec->addr || s->value >= end) {
++    if (start < sec->addr || start >= end) {
+         snprintf(lf_msg, sizeof(lf_msg),
+-                 "%s: zero-sized %s at 0x%016llx starts outside %s or its "
+-                 "symbol bound 0x%016llx", m->mod->name, sym, s->value,
+-                 sec->name, end);
++                 "%s: %s starts outside %s or its %s 0x%016llx",
++                 m->mod->name, desc, sec->name, bound_what, end);
+         return err(x64.machine.FUNC_RANGE, lf_msg);
+     }
+     u8[:] code = x64.elf.bytes_of(e, sec);
+-    u64 off = s->value - sec->addr;
++    u64 off = start - sec->addr;
+     u64 limit = end - sec->addr;
+     u64 pos = 0;
+     u64 need = 0;
++    u32 ninsn = 0;
+     while (pos < limit) {
++        if (insn_max != 0 && ninsn >= insn_max) {
++            snprintf(lf_msg, sizeof(lf_msg),
++                     "%s: %s in %s has no ret/hlt/jmp terminator within %u "
++                     "instructions (%s 0x%016llx); refusing to guess its size",
++                     m->mod->name, desc, sec->name, insn_max, bound_what, end);
++            return err(x64.machine.FUNC_RANGE, lf_msg);
++        }
+         Insn ins = {0};
+         ins.fixup = x64.machine.fixup_none();
+-        decode(code, off + pos, s->value + pos, &ins) catch ex {
++        decode(code, off + pos, start + pos, &ins) catch ex {
+             char bytes[32] = {0};
+             lf_fmt_bytes(bytes, sizeof(bytes), code, off + pos);
+             snprintf(lf_msg, sizeof(lf_msg),
+-                     "%s: zero-sized %s at 0x%016llx in %s does not decode at "
+-                     "0x%016llx [%s]: %s", m->mod->name, sym, s->value,
+-                     sec->name, s->value + pos, bytes,
++                     "%s: %s in %s does not decode at 0x%016llx [%s]: %s",
++                     m->mod->name, desc, sec->name, start + pos, bytes,
+                      ex.msg == 0 ? "decode failed" : ex.msg);
+             return err(ex.id, lf_msg);
+         };
+         if (ins.len == 0) {
+             snprintf(lf_msg, sizeof(lf_msg),
+-                     "%s: zero-sized %s at 0x%016llx in %s decoded a "
+-                     "zero-length instruction", m->mod->name, sym, s->value,
+-                     sec->name);
++                     "%s: %s in %s decoded a zero-length instruction",
++                     m->mod->name, desc, sec->name);
+             return err(x64.machine.FUNC_RANGE, lf_msg);
+         }
+         u64 nextpos = pos + (u64)ins.len;
+@@ -527,39 +575,48 @@
+             char bytes[32] = {0};
+             lf_fmt_bytes(bytes, sizeof(bytes), code, off + pos);
+             snprintf(lf_msg, sizeof(lf_msg),
+-                     "%s: zero-sized %s at 0x%016llx in %s runs past its "
+-                     "symbol bound 0x%016llx [%s]", m->mod->name, sym, s->value,
+-                     sec->name, end, bytes);
++                     "%s: %s in %s runs past its %s 0x%016llx [%s]",
++                     m->mod->name, desc, sec->name, bound_what, end, bytes);
+             return err(x64.machine.FUNC_RANGE, lf_msg);
+         }
+         if (need > pos && need < nextpos) {
+             snprintf(lf_msg, sizeof(lf_msg),
+-                     "%s: zero-sized %s at 0x%016llx in %s: direct branch "
+-                     "target 0x%016llx is not an instruction boundary",
+-                     m->mod->name, sym, s->value, sec->name, s->value + need);
++                     "%s: %s in %s: direct branch target 0x%016llx is not an "
++                     "instruction boundary",
++                     m->mod->name, desc, sec->name, start + need);
+             return err(x64.machine.TARGET, lf_msg);
+         }
++        /* A direct target counts as part of this body only when it lands in
++         * the section *and*, for a synthesised entry, close to the branch that
++         * names it: a tail transfer to another function is farther than any
++         * cold block (see LF_SYNTH_NEAR_MAX). */
++        ninsn++;
++        u64 here = start + pos;
++        u64 target = (u64)ins.dst.disp;
++        bool in_range = target >= start && target < end;
++        bool local = in_range && (mode == (u32)LF_BOUND_SYMBOL ||
++                                  target <= here + (u64)LF_SYNTH_NEAR_MAX);
+         bool term = 0;
+         if (ins.mnem == M_RET || ins.mnem == M_RET_IMM || ins.mnem == M_HLT) {
+             term = 1;
+         } else if (ins.mnem == M_JMP) {
+-            u64 target = (u64)ins.dst.disp;
+-            if (target >= s->value && target < end) {
+-                u64 toff = target - s->value;
++            if (local) {
++                u64 toff = target - start;
+                 if (toff > need)
+                     need = toff;
++                /* A loop-closing jmp ends the body once nothing is pending;
++                 * only a synthesised entry may stop on it (see above). */
++                if (mode == (u32)LF_BOUND_SYNTH)
++                    term = 1;
+             } else {
+                 term = 1;
+             }
+         } else if (ins.mnem == M_JMP_IND) {
+             term = 1;
+-        } else if (ins.mnem == M_JCC || ins.mnem == M_JRCXZ) {
+-            u64 target = (u64)ins.dst.disp;
+-            if (target >= s->value && target < end) {
+-                u64 toff = target - s->value;
+-                if (toff > need)
+-                    need = toff;
+-            }
++        } else if ((ins.mnem == M_JCC || ins.mnem == M_JRCXZ) && local) {
++            u64 toff = target - start;
++            if (toff > need)
++                need = toff;
+         }
+         pos = nextpos;
+         if (term && pos > need) {
+@@ -568,12 +625,28 @@
+         }
+     }
+     snprintf(lf_msg, sizeof(lf_msg),
+-             "%s: zero-sized %s at 0x%016llx in %s has no ret/hlt/jmp "
+-             "terminator before its bound 0x%016llx; refusing to guess its size",
+-             m->mod->name, sym, s->value, sec->name, end);
++             "%s: %s in %s has no ret/hlt/jmp terminator before its bound "
++             "0x%016llx; refusing to guess its size",
++             m->mod->name, desc, sec->name, end);
+     return err(x64.machine.FUNC_RANGE, lf_msg);
+ }
+ 
++/* Bound and linearly decode one zero-sized STT_FUNC that is not in .init/.fini
++ * (the glibc `frame_dummy` shape): the next STT_FUNC symbol in the same
++ * section -- or the section end -- is the bound, and lf_bound_linear decides
++ * where the body really ends. */
++static void!error lf_bound_zero_text_entry(LiftMod *m, Symbol *s, Section *sec,
++                                           u64 *size)
++{
++    const char *sym = s->name == 0 ? "<unnamed>" : s->name;
++    char desc[160] = {0};
++    snprintf(desc, sizeof(desc), "zero-sized %s at 0x%016llx", sym, s->value);
++    u64 end = lf_zero_func_bound(m->elf, s, sec);
++    try lf_bound_linear(m, s->value, sec, end, desc, "symbol bound",
++                        (u32)LF_BOUND_SYMBOL, 0, size);
++    return 0;
++}
++
+ /* The function entry at absolute `abs` and the size to lift: a sized STT_FUNC
+  * in .text as before, the narrow zero-sized .init/.fini case, or a zero-sized
+  * STT_FUNC body in any other executable section bounded by its next function
+@@ -706,7 +779,13 @@
+  * .text entry is bounded by its next STT_FUNC symbol (see
+  * lf_zero_func_bound), which is the same end the decoder will stop at. Without
+  * this, a binary whose largest sized function is smaller than its crt sections
+- * or its zero-sized stub could size the arrays below what the decode needs. */
++ * or its zero-sized stub could size the arrays below what the decode needs.
++ *
++ * A stripped module has no symbol to size anything with, and every function it
++ * lifts is synthesised (lf_synth_bounds), so its bound is LF_SYNTH_MAX_BYTES:
++ * that is exactly the longest body lf_synth_bounds will ever accept there. The
++ * floor is applied only when the module has no .symtab, so an unstripped image
++ * allocates exactly what it did before. */
+ static void!error lf_insn_cap(Linker *lk, u32 *out)
+ {
+     u64 max = 0;
+@@ -733,6 +812,8 @@
+             }
+             k++;
+         }
++        if (!e->has_symtab && max < (u64)LF_SYNTH_MAX_BYTES)
++            max = (u64)LF_SYNTH_MAX_BYTES;
+         i++;
+     }
+     if (max > (u64)MAX_INSNS)
+@@ -774,7 +855,12 @@
+  * for the normal path and the decoded end for a zero-sized .init/.fini entry;
+  * a mid-function entry passes the suffix length computed by lf_entry_inside.
+  * Either way it is what lf_decode_function walks. */
+-static void!error lf_add_func_sized(Prog *p, LiftMod *m, Symbol *s, u64 abs, u64 size)
++/* Register one lifted function under an explicit name. The name is the
++ * symbol's for a normal seed and `sub_<addr>` for a synthesised one; both run
++ * through the same sanitizer, so the IR identifier and the diagnostic name are
++ * built exactly as before. */
++static void!error lf_add_func_named(Prog *p, LiftMod *m, const char *name, u64 abs,
++                                    u64 size)
+ {
+     u32 i = 0;
+     while (i < m->nfunc) {
+@@ -793,18 +879,215 @@
+     f->mod = m->id;
+     f->skip = 0;
+     f->cand = 0;
+-    x64.machine.sanitize(f->name, s->name, MAX_NAME);
++    x64.machine.sanitize(f->name, name, MAX_NAME);
+     m->nfunc++;
+     p->total_funcs++;
+     return 0;
+ }
+ 
++static void!error lf_add_func_sized(Prog *p, LiftMod *m, Symbol *s, u64 abs, u64 size)
++{
++    try lf_add_func_named(p, m, s->name, abs, size);
++    return 0;
++}
++
+ static void!error lf_add_func(Prog *p, LiftMod *m, Symbol *s, u64 abs)
+ {
+     try lf_add_func_sized(p, m, s, abs, s->size);
+     return 0;
+ }
+ 
++/* ---- synthesised entries for symbol-less code -----------------------------
++ *
++ * A stripped image is the normal shape of every official Docker image
++ * (`busybox:1.36.1-musl`, alpine's /bin/busybox, debian's /bin/echo): the
++ * linker's .symtab is gone, and only .dynsym survives -- which names imports
++ * and exports, never the local function a seed lands on. Demanding a sized
++ * STT_FUNC for e_entry, DT_INIT/DT_FINI, an init/fini array slot, an IFUNC
++ * resolver or an internal direct-call target therefore rejects the whole
++ * image, not because the code is unliftable but because its name was thrown
++ * away.
++ *
++ * The synthesis below closes exactly that gap and nothing else:
++ *
++ *   - the startup-class seeds (e_entry, DT_INIT/DT_FINI, an init/fini array
++ *     slot, an IFUNC resolver, a materialised immediate, a data-table pointer)
++ *     are gated on the module having no .symtab at all (Elf.has_symtab), so an
++ *     unstripped image keeps every existing path -- and every existing
++ *     diagnostic -- byte for byte;
++ *   - a direct branch target is the one exception, and it is the accepted
++ *     callseed rule: `call libc+0x4229a` names a function that a stripped .dynsym
++ *     has no row for, and the same target in an image whose .symtab simply does
++ *     not cover it must lift the same way. There the symbol paths run first
++ *     (lf_entry_at, lf_entry_inside), so a named target never reaches the
++ *     synthesis and an unstripped image that has a symbol for the address is
++ *     unaffected;
++ *   - the seed address must lie in an executable section and must not be a
++ *     .plt stub (those are resolved through their GOT slot, never lifted);
++ *   - the size is not guessed: lf_synth_bounds linearly decodes the body from
++ *     the seed with the same walk a zero-sized symbol uses (lf_bound_linear),
++ *     stops at the first terminator that dominates every direct branch target
++ *     it has seen, and refuses a body that does not decode, that leaves the
++ *     section, or that never terminates inside LF_SEED_CAP_BYTES /
++ *     LF_SEED_CAP_INSNS;
++ *   - the function is registered under the anonymous name the diagnostic table
++ *     already uses for a nameless function, `sub_<16hex>`, so direct calls and
++ *     relocations can target the exact address and a trap names it;
++ *   - once registered it is decoded, pre-scanned, emitted and dispatched by the
++ *     ordinary reachable-set machinery: no second decoder, no separate
++ *     emission path.
++ *
++ * Every seed site funnels into the one lf_synth_seed below, so no address is
++ * ever synthesised twice and there is exactly one size rule. */
++
++/* True when this module has no SHT_SYMTAB, so no local function carries a name
++ * or a size and a seed that lands on one has to be synthesised. */
++static bool lf_symtab_stripped(LiftMod *m)
++{
++    return m != 0 && m->elf != 0 && !m->elf->has_symtab;
++}
++
++/* Nearest STT_FUNC symbol above module vaddr `vaddr` inside executable section
++ * `sec`, or 0 when the section end is the next boundary. This is the
++ * zero-sized-symbol bound (lf_zero_func_bound) without a symbol to start from,
++ * so both symbol tables are scanned and a symbol in another section, an
++ * undefined one, and one at or below `vaddr` are not bounds. A symbol table is
++ * a better bound than the section end even when the symbol has no size: the
++ * linker still emits one row per function it kept, and the body of a
++ * symbol-less neighbour cannot run past its neighbour's entry. */
++static u64 lf_next_func_vaddr(Elf *e, Section *sec, u64 vaddr)
++{
++    u64 next = 0;
++    u32 tab = 0;
++    while (tab < 2) {
++        Symbol *syms = tab == 0 ? e->syms : e->dynsyms;
++        u32 n = tab == 0 ? e->nsym : e->ndynsym;
++        u32 i = 0;
++        while (i < n) {
++            Symbol *c = &syms[i];
++            i++;
++            if (c->type != (u8)LF_STT_FUNC || c->shndx == (u16)LF_SHN_UNDEF)
++                continue;
++            if (c->value <= vaddr)
++                continue;
++            if (c->value < sec->addr || c->value - sec->addr >= sec->size)
++                continue;
++            if (next == 0 || c->value < next)
++                next = c->value;
++        }
++        tab++;
++    }
++    return next;
++}
++
++/* The size of the function that starts at absolute `abs`. The body is decoded
++ * linearly from the seed with lf_bound_linear, bounded by the nearest STT_FUNC
++ * symbol above it, the end of its own executable section, `byte_cap` bytes and
++ * `insn_max` instructions, whichever comes first, so a seed that never reaches
++ * a terminator (a noreturn call as the last instruction, or a jump table the
++ * decoder walks into) is a hard error naming the address and the cap instead of
++ * a size invented from data. */
++static void!error lf_synth_bounds(LiftMod *m, u64 abs, u64 byte_cap, u32 insn_max,
++                                  u64 *size)
++{
++    if (!lf_has_abs(m, abs)) {
++        snprintf(lf_msg, sizeof(lf_msg),
++                 "%s: synthesised entry 0x%016llx is outside its module image",
++                 m->mod->name, abs);
++        return err(x64.machine.FUNC_RANGE, lf_msg);
++    }
++    u64 vaddr = m->elf->image_base + (abs - m->mod->base);
++    Section *sec = lf_exec_section_at(m, vaddr);
++    if (sec == 0) {
++        snprintf(lf_msg, sizeof(lf_msg),
++                 "%s: synthesised entry 0x%016llx is outside every executable "
++                 "section", m->mod->name, abs);
++        return err(x64.machine.FUNC_RANGE, lf_msg);
++    }
++    /* A .plt stub is a jmp through a GOT slot, not a function: the PLT lookup
++     * already resolved every branch that names one, so a seed that still lands
++     * here is a pointer this model cannot follow. Keep it the same hard error
++     * the resolve path would give rather than lifting the stub. */
++    if (lf_plt_section(m, vaddr) != 0) {
++        snprintf(lf_msg, sizeof(lf_msg),
++                 "%s: synthesised entry 0x%016llx is a PLT stub",
++                 m->mod->name, abs);
++        return err(x64.machine.FIXUP, lf_msg);
++    }
++    u64 end = lf_section_end(m->elf, sec);
++    u64 next = lf_next_func_vaddr(m->elf, sec, vaddr);
++    if (next > vaddr && next < end)
++        end = next;
++    if (end > vaddr && end - vaddr > byte_cap)
++        end = vaddr + byte_cap;
++    char desc[MAX_NAME + 48] = {0};
++    snprintf(desc, sizeof(desc), "synthesized seed sub_%016llx at 0x%016llx",
++             (unsigned long long)abs, (unsigned long long)vaddr);
++    try lf_bound_linear(m, vaddr, sec, end, desc, "decode cap",
++                        (u32)LF_BOUND_SYNTH, insn_max, size);
++    return 0;
++}
++
++/* Seed one synthesised entry at `abs`, and the only place a synthetic entry is
++ * ever registered. Idempotent by address, exactly like lf_add_func_sized: a seed
++ * an earlier pass already registered only updates its hard/optional mark.
++ *
++ * Returns 1 when the address now has a lifted entry, 0 when it is not
++ * executable code this module can name (outside its image, not in an
++ * executable section, in a .plt stub, or in a section with no file bytes); the
++ * caller then keeps its own diagnostic, which is what lets the speculative
++ * passes call this at all. `cand` means the same thing it does for every other
++ * seed -- the entry is an implementation reached through a function pointer, so
++ * the --lift-all CPU-feature skip rule may leave it out. */
++static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
++{
++    LiftMod *m = &p->mods[mod];
++    Func *known = lf_func_in(p, mod, abs);
++    if (known != 0) {
++        known->cand = cand ? 1 : 0;
++        return 1;
++    }
++    if (!lf_has_abs(m, abs))
++        return 0;
++    u64 vaddr = m->elf->image_base + (abs - m->mod->base);
++    Section *sec = lf_exec_section_at(m, vaddr);
++    if (sec == 0 || !x64.elf.has_bytes(m->elf, sec))
++        return 0;
++    if (lf_plt_section(m, vaddr) != 0)
++        return 0;
++    /* The decode arrays are sized from the largest symbol body (lf_insn_cap), so
++     * a speculative body may not be longer than that either. Clamping here turns
++     * the decoder's "more instructions than its byte size" into the clear cap
++     * diagnostic instead. */
++    u64 byte_cap = (u64)LF_SEED_CAP_BYTES;
++    if (p->l->insn_cap != 0 && byte_cap > (u64)p->l->insn_cap)
++        byte_cap = (u64)p->l->insn_cap;
++    u64 size = 0;
++    try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS, &size);
++    char name[MAX_NAME] = {0};
++    snprintf(name, sizeof(name), "sub_%016llx", (unsigned long long)abs);
++    try lf_add_func_named(p, m, name, abs, size);
++    Func *f = lf_func_in(p, mod, abs);
++    if (f != 0 && cand)
++        f->cand = 1;
++    return 1;
++}
++
++/* lf_synth_seed for the passes whose seed is only a possibility: a data-table
++ * word or a materialised immediate that cannot be bounded is dropped and the
++ * caller is told nothing was added. Those passes must never turn a guessed
++ * reference into a whole-image failure, so the error is swallowed here instead
++ * of being re-raised with the caller's code. */
++static bool lf_try_synth_seed(Prog *p, u32 mod, u64 abs)
++{
++    bool made = 0;
++    lf_synth_seed(p, mod, abs, 1) catch ex {
++        return 0;
++    };
++    made = 1;
++    return made;
++}
++
+ /* Record one block-level entry: a basic-block leader of a lifted function.
+  * An indirect branch may name any block of a lifted function, not just its
+  * symbol entry (compiler switch tables point inside the containing function),
+@@ -925,6 +1208,16 @@
+     if (m != 0)
+         s = try lf_entry_at(m, abs, &size);
+     if (s == 0) {
++        /* A stripped image has no symbol to name a constructor: synthesise the
++         * entry from the code at the address it renames. It is a hard edge like
++         * any DT_INIT target, so a body lf_synth_bounds cannot bound stays a
++         * hard error, and an address that is not executable code at all keeps
++         * the diagnostic below. */
++        if (m != 0 && lf_symtab_stripped(m)) {
++            bool made = try lf_synth_seed(p, m->id, abs, 0);
++            if (made)
++                return 0;
++        }
+         if (m == 0)
+             snprintf(lf_msg, sizeof(lf_msg),
+                      "%s 0x%016llx is outside every module image", what, abs);
+@@ -993,8 +1286,21 @@
+     if (m == 0)
+         return 0;
+     Symbol *s = lf_code_func_at(m, abs);
+-    if (s == 0)
++    if (s == 0) {
++        /* A stripped module has no sized symbol to name the callee, but the
++         * materialised address in reachable code is still a real function
++         * entry (a crt's `lea main(%rip),%rdi` is the shape): synthesise it.
++         * This seed stays optional -- `cand` is set below and the failure is
++         * swallowed -- because a materialised immediate can name something
++         * other than a biddable function, and this pass must never turn a
++         * possible value into a whole-program failure. */
++        if (!lf_symtab_stripped(m))
++            return 0;
++        lf_synth_seed(p, m->id, abs, 1) catch ex {
++            return 0;
++        };
+         return 0;
++    }
+     bool fresh = lf_func_in(p, m->id, abs) == 0;
+     try lf_add_func_sized(p, m, s, abs, s->size);
+     if (fresh) {
+@@ -1097,6 +1403,106 @@
+     return 0;
+ }
+ 
++/* ---- stripped data-table pointers ----------------------------------------
++ *
++ * The scan above needs a sized STT_FUNC to tell a table of function pointers
++ * from a table of case labels, and a stripped image has neither. It is run a
++ * second time for a stripped module, after the reachable walk has finished,
++ * where the lifted set itself answers the same question:
++ *
++ *   - a word that names an instruction inside an already lifted function is a
++ *     switch-table case label, exactly like the sized-symbol case above: it is
++ *     recorded as an extra block label so the indirect jump reaches a
++ *     dispatcher case instead of trapping;
++ *   - a word that names bytes in an executable section and that belongs to no
++ *     lifted function is the only reference to a function no direct branch
++ *     reached -- `applet_main[]` in a static BusyBox is the canonical shape --
++ *     so it is seeded as a synthesised entry (lf_synth_seed). The seed is
++ *     optional (`cand`): a word that decodes to no bounded body is dropped
++ *     instead of failing the lift, and the dispatcher's reason-4 trap remains
++ *     the honest answer if the guest ever calls it.
++ *
++ * Running it after the walk is what makes the two cases distinguishable
++ * without symbols, and it stays a fixed point of lf_discover's worklist: the
++ * seeds it adds are drained by the next pass, which can make more words
++ * "inside a lifted function" and repeat. Termination is the ordinary one
++ * (nothing is seeded twice, LF_MAX_FUNCS_TOTAL bounds the total). Only ET_EXEC
++ * is scanned, for the same reason as the scan above: a dynamic image's pointer
++ * slots are relocation addends, not file bytes. */
++static Func *lf_func_holding(Prog *p, LiftMod *m, u64 abs)
++{
++    u32 fi = 0;
++    while (fi < m->nfunc) {
++        Func *f = &m->funcs[fi];
++        if (abs > f->addr && abs - f->addr < f->size)
++            return f;
++        fi++;
++    }
++    return 0;
++}
++
++/* True when this pass added at least one seed or block label, so the caller
++ * drains the worklist again. */
++static bool!error lf_seed_stripped_pointers(Prog *p, LiftMod *m)
++{
++    Elf *e = m->elf;
++    if (e->type != (u16)LF_ET_EXEC)
++        return 0;
++    bool changed = 0;
++    u32 si = 0;
++    while (si < e->nsec) {
++        Section *sec = &e->secs[si];
++        si++;
++        if ((sec->flags & (u64)SHF_ALLOC) == 0)
++            continue;
++        if ((sec->flags & (u64)SHF_EXEC) != 0)
++            continue;
++        if (!lf_data_pointer_section(sec))
++            continue;
++        if (sec->size > (u64)LF_MAX_DATA_SCAN)
++            continue;
++        u8[:] code = x64.elf.bytes_of(e, sec);
++        if (code.len == 0)
++            continue;
++        u64 words = (u64)code.len / 8;
++        u64 wi = 0;
++        while (wi < words) {
++            u64 val = 0;
++            u32 b = 0;
++            while (b < 8) {
++                val |= ((u64)code[wi * 8 + (u64)b]) << (u32)(8 * b);
++                b++;
++            }
++            wi++;
++            if (val < e->image_base || val - e->image_base >= e->image_size)
++                continue;
++            u64 abs = lf_abs(m, val);
++            if (lf_func_in(p, m->id, abs) != 0)
++                continue;
++            if (lf_func_holding(p, m, abs) != 0) {
++                u32 before = p->nxblocks;
++                try lf_add_extra_block(p, abs);
++                if (p->nxblocks != before)
++                    changed = 1;
++                continue;
++            }
++            /* Not inside any lifted function: only an executable section of
++             * this module can make it a seed, and the PLT and the size cap are
++             * the same checks every synthesised entry passes. */
++            if (!lf_has_abs(m, abs))
++                continue;
++            u64 vaddr = e->image_base + (abs - m->mod->base);
++            if (lf_exec_section_at(m, vaddr) == 0)
++                continue;
++            if (lf_plt_section(m, vaddr) != 0)
++                continue;
++            if (lf_try_synth_seed(p, m->id, abs))
++                changed = 1;
++        }
++    }
++    return changed;
++}
++
+ /* ---- startup references ---------------------------------------------------
+  *
+  * The ELF entry function is the oldest user of the rule above: a non-PIE crt's
+@@ -1234,12 +1640,24 @@
+     if (s == 0)
+         s = try lf_entry_inside(m, abs, &size, allow_prefix_skip);
+     if (s == 0) {
+-        snprintf(lf_msg, sizeof(lf_msg),
+-                 "%s: %s 0x%016llx is not a lifted function entry",
+-                 m->mod->name, what, abs);
+-        return err(eid, lf_msg);
++        /* A symbol-less direct branch target gets one synthesised entry at the
++         * address the branch names (lf_synth_seed) -- the accepted callseed rule,
++         * applied to every image: `call libc+0x4229a` names a function that a
++         * stripped .dynsym has no row for, and the symbol paths above already
++         * won whenever a row exists, so an unstripped image whose symbol table
++         * covers the address is untouched. A body the caps cannot bound is that
++         * helper's hard error (it names the seed and the cap); only an address
++         * that is not executable code at all keeps the diagnostic below. */
++        bool made = try lf_synth_seed(p, mod, abs, cand);
++        if (!made) {
++            snprintf(lf_msg, sizeof(lf_msg),
++                     "%s: %s 0x%016llx is not a lifted function entry",
++                     m->mod->name, what, abs);
++            return err(eid, lf_msg);
++        }
++    } else {
++        try lf_add_func_sized(p, m, s, abs, size);
+     }
+-    try lf_add_func_sized(p, m, s, abs, size);
+     known = lf_func_in(p, mod, abs);
+     if (known != 0 && cand)
+         known->cand = 1;
+@@ -1305,6 +1723,12 @@
+  *     Extended-state save/restore is what uya-agent's startup resolver
+  *     variants use, and its __memmove_sse2_unaligned_erms opens with sfence,
+  *     which is now lifted instead of skipped.
++ *   - unprefixed 0f c6: shufps xmm, xmm/m128, imm8. The decoder implements the
++ *     66-prefixed form (shufpd) but not this one, and musl's conjf is compiled
++ *     to it, so a whole-image survey of any musl libc stops there. It is a
++ *     genuinely unimplemented SSE1 encoding, not a mis-bounded function: the
++ *     alternative -- decoding it as shufpd by analogy -- would execute a
++ *     different instruction.
+  *
+  * `--lift-all` is exactly that survey mode: a seeded function that fails to
+  * lift *only* because its first non-decoding instruction is one of those
+@@ -1359,6 +1783,15 @@
+     }
+     if (b1 == 0x38)
+         return "SSSE3/SSE4 0f 38 map";
++    if (b1 == 0xc6) {
++        /* Unprefixed 0f c6 is shufps xmm, xmm/m128, imm8. The 66-prefixed form
++         * (shufpd) is decoded and lowered, but this one is not implemented at
++         * all -- the decoder's SSE table only claims 0f c6 under 0x66 -- so a
++         * function using it cannot be lifted and the survey skips it by name.
++         * Only this opcode byte is listed: every other member of the 0f map the
++         * decoder does not claim stays a hard error. */
++        return "SSE SHUFPS";
++    }
+     if (b1 == 0xc7) {
+         /* 0f c7 memory /3 xrstors, /4 xsavec and /5 xsaves are the XSAVE
+          * group; the register forms /6 and /7 are rdrand/rdseed and stay
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=node_modules' '--exclude=*.ll' '--exclude=*.wasm' '--exclude=*.elf' '--exclude=*.log' '--exclude=*.mjs' '--exclude=*.patch' '--exclude=err.bin' '--exclude=TASK-NOTES.md' '--exclude=tests-8q-local.sh' a/src/x64/lift/driver.c6 b/src/x64/lift/driver.c6
+--- a/src/x64/lift/driver.c6	2026-12-04 05:30:20.391210977 +0800
++++ b/src/x64/lift/driver.c6	2026-12-05 10:09:11.903755844 +0800
+@@ -20,6 +20,43 @@
+      * at most IMAGE_MAX (16 MiB), so a valid section fits; the explicit check
+      * keeps a hostile section header from making one pass unbounded. */
+     LF_MAX_DATA_SCAN = 16 * 1024 * 1024,
++    /* Hard bound on one synthesised function. Such a function has no st_size,
++     * so lf_synth_bounds walks its bytes from the seed to the first
++     * architectural terminator (the same walk the zero-sized symbol rule uses,
++     * see lf_bound_linear), bounded by the nearest symbol above it, its section
++     * end, LF_SEED_CAP_BYTES and LF_SEED_CAP_INSNS. The two caps bound how far
++     * a seed that never reaches a terminator (a noreturn call at the end of a
++     * body, say) can run into the next function or into data, and how long one
++     * speculative decode may be. 8 KiB / 2048 instructions are far above the
++     * largest real function in a musl/busybox image and far below MAX_INSNS, so
++     * a runaway walk is an error instead of an allocation. */
++    LF_SEED_CAP_BYTES = 8192,
++    LF_SEED_CAP_INSNS = 2048,
++    /* The decode arrays are sized from the largest symbol body, and a stripped
++     * module has no sized body at all (lf_insn_cap); this floor reserves enough
++     * entries for any body the caps above can accept, so a synthesised walk can
++     * never outrun them. 16 KiB is LF_SEED_CAP_BYTES worth of one-byte
++     * instructions, rounded up, and is applied only when the module has no
++     * .symtab, so an unstripped image allocates exactly what it did before. */
++    LF_SYNTH_MAX_BYTES = 16 * 1024,
++    /* How far a direct branch may name a cold block of a synthesised entry. A
++     * symbol gives the exact extent of a function without one; the closest
++     * honest substitute is the layout convention every compiler follows: a
++     * block that a conditional branch reaches behind its function's main `ret`
++     * (a cold error path, a shared return) sits immediately after the jmp that
++     * jumps over it, while a branch into a *different* function crosses at
++     * least that function's whole body. 4 KiB covers the largest cold-block
++     * gap in musl and BusyBox (a `jcc` deep inside dash's 3.5 KiB readtoken1)
++     * and is small enough that a tail `jcc other_function` (musl's fgetc ends
++     * with `je __uflow`, 4.9 KiB away) is never mistaken for an in-function
++     * edge: treating it as one starts a walk through every function after it.
++     * A branch beyond this distance is a tail transfer, so its target is a
++     * synthesised entry of its own -- the same rule the symbol-bounded path
++     * applies to a `jmp` outside the symbol. The cost of guessing wrong here is
++     * bounded and diagnosable: the far cold block becomes a separate entry, and
++     * entering it mid-frame is the reason-8 trap named in lf_bound_linear,
++     * never silent code. */
++    LF_SYNTH_NEAR_MAX = 4096,
+     LF_RT_TRAMP_OFF = 4096,         /* 0x1000, appendix B */
+     LF_RT_TRAMP_STRIDE = 16,
+     LF_INITFN_MAX = 128,
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=node_modules' '--exclude=*.ll' '--exclude=*.wasm' '--exclude=*.elf' '--exclude=*.log' '--exclude=*.mjs' '--exclude=*.patch' '--exclude=err.bin' '--exclude=TASK-NOTES.md' '--exclude=tests-8q-local.sh' a/src/x64/lift/initfini.c6 b/src/x64/lift/initfini.c6
+--- a/src/x64/lift/initfini.c6	2026-12-03 03:16:44.285436497 +0800
++++ b/src/x64/lift/initfini.c6	2026-12-05 10:08:56.449751694 +0800
+@@ -270,8 +270,20 @@
+     if (tm == 0)
+         return 0;
+     Symbol *s = lf_sized_func(tm, addr);
+-    if (s == 0 || s->size == 0)
++    if (s == 0 || s->size == 0) {
++        /* A stripped image has no symbol for the implementation, but the
++         * resolver does name its address: synthesise the entry like any other
++         * stripped seed. It stays a candidate (a return value, not a call), and
++         * a body this model cannot bound is left out instead of failing the
++         * lift -- the dispatcher's reason-4 trap is then the honest answer if
++         * the guest selects it. */
++        if (lf_symtab_stripped(tm)) {
++            lf_synth_seed(p, tm->id, addr, 1) catch ex {
++                return 0;
++            };
++        }
+         return 0;
++    }
+     try lf_seed_at(p, tm->id, addr, "IFUNC candidate", x64.machine.FIXUP, 0, 1);
+     return 0;
+ }
+@@ -280,22 +292,27 @@
+  * in its own encoding contributes a candidate. The walk stops at the first
+  * instruction this decoder cannot decode; the resolver itself is lifted by the
+  * normal reachable walk, which raises the authoritative diagnostic (or records
+- * its own CPU-feature skip), so this pass adds nothing that would change it. */
++ * its own CPU-feature skip), so this pass adds nothing that would change it.
++ *
++ * The body is the lifted function's own size, not the symbol's: for a stripped
++ * module that is the size lf_synth_bounds decoded from the resolver's entry,
++ * so the same walk runs on both shapes without a second size rule. */
+ static void!error lf_ifunc_candidates(Prog *p, LiftMod *m, u64 resolver)
+ {
+-    Symbol *rs = lf_sized_func(m, resolver);
+-    if (rs == 0 || rs->size == 0)
++    Func *rf = lf_func_in(p, m->id, resolver);
++    if (rf == 0 || rf->size == 0)
+         return 0;
++    u64 rsize = rf->size;
+     u64 vaddr = m->elf->image_base + (resolver - m->mod->base);
+     Section *sec = lf_exec_section_at(m, vaddr);
+     if (sec == 0)
+         return 0;
+     u8[:] code = x64.elf.bytes_of(m->elf, sec);
+     u64 off = vaddr - sec->addr;
+-    if (off + rs->size > code.len || rs->size > sec->size - off)
++    if (off + rsize > code.len || rsize > sec->size - off)
+         return 0;
+     u64 pos = 0;
+-    while (pos < rs->size) {
++    while (pos < rsize) {
+         Insn ins = {0};
+         ins.fixup = x64.machine.fixup_none();
+         decode(code, off + pos, resolver + pos, &ins) catch ex {
+@@ -381,7 +398,11 @@
+                 }
+                 k++;
+             }
+-            if (lf_sized_func(m, resolver) == 0) {
++            /* A stripped resolver has no sized symbol to check: lf_seed_at
++             * synthesises its entry from the code at the addend, and
++             * lf_synth_bounds is what decides whether its bytes can be bounded
++             * at all (a hard error naming the address when they cannot). */
++            if (lf_sized_func(m, resolver) == 0 && !lf_symtab_stripped(m)) {
+                 snprintf(lf_msg, sizeof(lf_msg),
+                          "%s: R_X86_64_IRELATIVE slot 0x%016llx names resolver "
+                          "0x%016llx, which is not a sized function symbol",
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=node_modules' '--exclude=*.ll' '--exclude=*.wasm' '--exclude=*.elf' '--exclude=*.log' '--exclude=*.mjs' '--exclude=*.patch' '--exclude=err.bin' '--exclude=TASK-NOTES.md' '--exclude=tests-8q-local.sh' a/src/x64/lift/plt.c6 b/src/x64/lift/plt.c6
+--- a/src/x64/lift/plt.c6	2026-12-03 06:24:52.185422114 +0800
++++ b/src/x64/lift/plt.c6	2026-12-05 10:09:22.239758237 +0800
+@@ -324,8 +324,13 @@
+     bool cand = f->cand;
+     lf_decode_function(p, m, f) catch ex {
+         /* The decoder's message lives in a static buffer that the re-walk and
+-         * lf_record_skip may overwrite, so keep a copy for the hard error. */
+-        char msg[512] = {0};
++         * lf_record_skip may overwrite, so keep a copy for the hard error. The
++         * copy is static because err() keeps the pointer it is given (it does
++         * not copy the text), and this frame is gone by the time the CLI
++         * prints it: a stack buffer here would print whatever the unwinding
++         * left in its place instead of the guest address. */
++        static char msg[512];
++        msg[0] = 0;
+         snprintf(msg, sizeof(msg), "%s", ex.msg == 0 ? "decode failed" : ex.msg);
+         /* The CPU-feature skip is a --lift-all rule, plus the one shape the
+          * reachable lift needs it: a candidate seeded from an address
+@@ -395,9 +400,17 @@
+     /* A call found in module j can seed a function in module i that was
+      * already scanned, so this iterates until nothing new appears. It
+      * terminates because nothing is ever seeded twice and MAX_FUNCS_TOTAL
+-     * bounds the total. */
++     * bounds the total.
++     *
++     * A stripped module gets one extra word: the data-table pointer scan for
++     * images whose table entries have no symbol to vouch for them (see
++     * lf_seed_stripped_pointers). It runs only once the reachable set is known,
++     * because that is what tells a function nobody called from a switch-table
++     * case label inside a lifted function, and its seeds are drained by the
++     * next pass of the same loop. */
+     bool more = 1;
+-    while (more) {
++    bool pointers = 1;
++    while (more || pointers) {
+         more = 0;
+         i = 0;
+         while (i < p->nmod) {
+@@ -411,6 +424,20 @@
+             }
+             i++;
+         }
++        if (pointers) {
++            pointers = 0;
++            i = 0;
++            while (i < p->nmod) {
++                LiftMod *m = &p->mods[i];
++                if (lf_symtab_stripped(m))
++                    try lf_seed_stripped_pointers(p, m);
++                i++;
++            }
++            /* One more drain, whether or not a pointer seeded anything: the
++             * pass may only have added block labels, and the loop must end with
++             * an empty worklist. */
++            more = 1;
++        }
+     }
+     return 0;
+ }
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=node_modules' '--exclude=*.ll' '--exclude=*.wasm' '--exclude=*.elf' '--exclude=*.log' '--exclude=*.mjs' '--exclude=*.patch' '--exclude=err.bin' '--exclude=TASK-NOTES.md' '--exclude=tests-8q-local.sh' a/src/x64/lift/scan.c6 b/src/x64/lift/scan.c6
+--- a/src/x64/lift/scan.c6	2026-12-04 05:31:24.584238205 +0800
++++ b/src/x64/lift/scan.c6	2026-12-05 10:08:50.577749935 +0800
+@@ -76,10 +76,24 @@
+     /* Use the same zero-sized-entry rule as other seeds: a relink can drop
+      * _start's STT_FUNC size to zero even though the next symbol bounds it. */
+     Symbol *s = try lf_entry_at(m, abs, &size);
+-    if (s == 0)
++    if (s == 0) {
++        /* A stripped image has no symbol for e_entry at all (a Docker image's
++         * /bin/busybox is the normal case), so the seed is synthesised from the
++         * bytes at the entry point (see lf_synth_seed): the ordinary
++         * reachable-set walk then decodes it, and a direct branch or a
++         * relocation onto the exact address finds it in the table. An
++         * unstripped image keeps the diagnostic below byte for byte. */
++        if (lf_symtab_stripped(m)) {
++            bool made = try lf_synth_seed(p, m->id, abs, 0);
++            if (made) {
++                p->l->entry = abs;
++                return 0;
++            }
++        }
+         return err(x64.machine.ENTRY,
+                    diag.at_addr("entry point is not the start of a sized function",
+                                 m->elf->entry));
++    }
+     p->l->entry = abs;
+     try lf_add_func_sized(p, m, s, abs, size);
+     return 0;
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=node_modules' '--exclude=*.ll' '--exclude=*.wasm' '--exclude=*.elf' '--exclude=*.log' '--exclude=*.mjs' '--exclude=*.patch' '--exclude=err.bin' '--exclude=TASK-NOTES.md' '--exclude=tests-8q-local.sh' a/src/x64/lift/tests.c6 b/src/x64/lift/tests.c6
+--- a/src/x64/lift/tests.c6	2026-12-04 02:26:53.694244160 +0800
++++ b/src/x64/lift/tests.c6	2026-12-05 10:09:22.240758237 +0800
+@@ -1600,3 +1600,102 @@
+         return err(7, "a plain call continuation must not become a dispatcher case");
+     return 0;
+ }
++
++/* A stripped shared object keeps only .dynsym, so its internal functions have
++ * no symbol at all: real musl libc has no row for __syscall_ret, yet every
++ * syscall wrapper calls it directly (`call libc+0x4229a`), and a closed-set
++ * lifter has nothing to seed. The fixture pins both halves of the rule:
++ *
++ *   callseed           callseed_inner is a sized STT_FUNC: the symbol path
++ *                      must lift it under its own name and synthesize nothing.
++ *   callseed_stripped  that one symbol is gone: the two direct calls still
++ *                      name the same address, so exactly one bounded seed must
++ *                      be created there and both call sites must reach it.
++ *
++ * The equal function counts are the sharpest available check that the seed
++ * replaced the missing symbol one-for-one instead of adding a fragment. */
++test "无符号直接调用目标：合成有界函数种子且逐地址唯一" {
++    Elf named = {0};
++    x64.elf.load(&named, "build/fixtures/callseed") catch ex {
++        return err(1, "cannot load build/fixtures/callseed (run tests/run.sh first)");
++    };
++    Elf stripped = {0};
++    x64.elf.load(&stripped, "build/fixtures/callseed_stripped") catch ex {
++        x64.elf.release(&named);
++        return err(2, "cannot load build/fixtures/callseed_stripped (run tests/run.sh first)");
++    };
++    Symbol *inner = lf_test_symbol(&named, "callseed_inner");
++    if (inner == 0) {
++        x64.elf.release(&named);
++        x64.elf.release(&stripped);
++        return err(3, "the callseed fixture lost its callseed_inner symbol");
++    }
++    /* callseed is a static non-PIE, so the module is based at 0 and the
++     * absolute seed address is the symbol value. */
++    u64 addr = inner->value;
++    ir.Buf bn = {0};
++    ir.Buf bs = {0};
++    x64.ir.init(&bn, 65536) catch ex {
++        x64.elf.release(&named);
++        x64.elf.release(&stripped);
++        return err(4, "out of memory");
++    };
++    x64.ir.init(&bs, 65536) catch ex {
++        x64.ir.release(&bn);
++        x64.elf.release(&named);
++        x64.elf.release(&stripped);
++        return err(5, "out of memory");
++    };
++    Stats stn = {0};
++    Stats sts = {0};
++    x64.lift.lift(&named, &bn, "build/fixtures/callseed", &stn) catch ex {
++        x64.ir.release(&bs);
++        x64.ir.release(&bn);
++        x64.elf.release(&named);
++        x64.elf.release(&stripped);
++        return err(6, "the named callseed fixture must lift");
++    };
++    x64.lift.lift(&stripped, &bs, "build/fixtures/callseed_stripped", &sts) catch ex {
++        x64.ir.release(&bs);
++        x64.ir.release(&bn);
++        x64.elf.release(&named);
++        x64.elf.release(&stripped);
++        return err(7, "a symbol-less direct call target must lift");
++    };
++    /* The synthesized entry's name is its address in the same sub_<16hex>
++     * spelling the diagnostic table uses for an anonymous function. */
++    char synth_sym[MAX_NAME] = {0};
++    char named_fn[MAX_NAME] = {0};
++    char synth_fn[MAX_NAME] = {0};
++    char named_def[192] = {0};
++    char synth_def[192] = {0};
++    char synth_call[192] = {0};
++    snprintf(synth_sym, sizeof(synth_sym), "sub_%016llx", (unsigned long long)addr);
++    x64.machine.func_ir_name(named_fn, MAX_NAME, 0, 1, addr, "callseed_inner");
++    x64.machine.func_ir_name(synth_fn, MAX_NAME, 0, 1, addr, synth_sym);
++    snprintf(named_def, sizeof(named_def), "define internal void @%s(ptr %%st)", named_fn);
++    snprintf(synth_def, sizeof(synth_def), "define internal void @%s(ptr %%st)", synth_fn);
++    snprintf(synth_call, sizeof(synth_call), "call void @%s(ptr %%st)", synth_fn);
++    bool named_kept = strstr(bn.p, named_def) != 0;
++    bool named_no_synth = strstr(bn.p, "_sub_") == 0;
++    char *seed_at = strstr(bs.p, synth_def);
++    char *call1 = strstr(bs.p, synth_call);
++    bool one_seed = seed_at != 0 && strstr(seed_at + 1, synth_def) == 0;
++    bool both_calls = call1 != 0 && strstr(call1 + 1, synth_call) != 0;
++    bool same_count = stn.functions == sts.functions;
++    x64.ir.release(&bs);
++    x64.ir.release(&bn);
++    x64.elf.release(&named);
++    x64.elf.release(&stripped);
++    if (!named_kept)
++        return err(8, "a named call target must keep its symbol entry");
++    if (!named_no_synth)
++        return err(9, "an unstripped image must not synthesize a seed");
++    if (!one_seed)
++        return err(10, "a symbol-less target must become exactly one seeded entry");
++    if (!both_calls)
++        return err(11, "both call sites must reach the one seeded entry");
++    if (!same_count)
++        return err(12, "the seed must replace the missing symbol one-for-one");
++    return 0;
++}
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=node_modules' '--exclude=*.ll' '--exclude=*.wasm' '--exclude=*.elf' '--exclude=*.log' '--exclude=*.mjs' '--exclude=*.patch' '--exclude=err.bin' '--exclude=TASK-NOTES.md' '--exclude=tests-8q-local.sh' a/src/x64/link/deps.c6 b/src/x64/link/deps.c6
+--- a/src/x64/link/deps.c6	2026-12-03 01:15:07.490109700 +0800
++++ b/src/x64/link/deps.c6	2026-12-05 10:09:22.242758238 +0800
+@@ -3,9 +3,52 @@
+ 
+ /* ---- dependency search (2.3) --------------------------------------------- */
+ 
++/* ---- names that denote one library ---------------------------------------
++ *
++ * DT_NEEDED records the name a library was linked as, which is not always the
++ * name of the file the caller can supply: a zig-musl binary asks for `libc.so`
++ * while the only libc on the box is alpine's libc.musl-x86_64.so.1, whose
++ * DT_SONAME is that same versioned spelling. A dynamic loader resolves that
++ * through a symlink or the ld.so cache; M2 has neither, so it accepts the one
++ * alias shape that is unambiguous: one side is the library's *unversioned*
++ * name `<stem>.so` and the other is a versioned spelling of the same stem,
++ * where the stem is everything before the first '.' of the name. So `libc.so`
++ * matches `libc.so.6` and `libc.musl-x86_64.so.1`, while `libfoo.so.1` does not
++ * match `libfoo.so.2` -- neither side is the unversioned `<stem>.so`. */
++
++/* `name` up to its first '.': every version spelling of one library shares it.
++ * A name with no '.' is its own stem; the result is always terminated. */
++static void lk_lib_stem(char *out, u32 cap, const char *name)
++{
++    u32 i = 0;
++    if (cap == 0)
++        return;
++    while (name[i] != 0 && name[i] != '.' && i + 1 < cap) {
++        out[i] = name[i];
++        i++;
++    }
++    out[i] = 0;
++}
++
++/* True when `a` and `b` are two names of one library (see above). */
++static bool lk_same_lib(const char *a, const char *b)
++{
++    char sa[LINK_NAME_MAX] = {0};
++    char sb[LINK_NAME_MAX] = {0};
++    char root[LINK_NAME_MAX] = {0};
++    lk_lib_stem(sa, (u32)LINK_NAME_MAX, a);
++    lk_lib_stem(sb, (u32)LINK_NAME_MAX, b);
++    if (sa[0] == 0 || strcmp(sa, sb) != 0)
++        return 0;
++    snprintf(root, sizeof(root), "%s.so", sa);
++    return strcmp(a, root) == 0 || strcmp(b, root) == 0;
++}
++
+ /* An already-loaded module whose path, SONAME or basename matches `want`, in
+  * that priority and module-id order. This is also what keeps two DT_NEEDED
+- * strings pointing at one module a single module. */
++ * strings pointing at one module a single module. The last two passes are the
++ * unversioned-name alias (lk_same_lib), applied to the SONAME first and then to
++ * the file basename, so an alias can never shadow an exact match. */
+ static bool lk_find_loaded(Linker *lk, const char *want, u32 *out)
+ {
+     u32 i = 0;
+@@ -30,6 +73,22 @@
+             *out = i;
+             return 1;
+         }
++        i++;
++    }
++    i = 0;
++    while (i < lk->nmod) {
++        if (lk->mods[i].soname[0] != 0 && lk_same_lib(lk->mods[i].soname, want)) {
++            *out = i;
++            return 1;
++        }
++        i++;
++    }
++    i = 0;
++    while (i < lk->nmod) {
++        if (lk_same_lib(lk_base(lk->mods[i].path), want)) {
++            *out = i;
++            return 1;
++        }
+         i++;
+     }
+     return 0;
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=node_modules' '--exclude=*.ll' '--exclude=*.wasm' '--exclude=*.elf' '--exclude=*.log' '--exclude=*.mjs' '--exclude=*.patch' '--exclude=err.bin' '--exclude=TASK-NOTES.md' '--exclude=tests-8q-local.sh' a/src/x64/link/synth.c6 b/src/x64/link/synth.c6
+--- a/src/x64/link/synth.c6	2026-12-02 08:04:00.267319588 +0800
++++ b/src/x64/link/synth.c6	2026-12-05 10:09:22.243758238 +0800
+@@ -781,3 +781,112 @@
+     if (v != 0x11000200)
+         return err(17, "the value is unchanged without a view");
+ }
++
++/* DT_NEEDED is a link-time name, not a file name: a zig-musl binary asks for
++ * `libc.so` while the only libc available is alpine's libc.musl-x86_64.so.1,
++ * whose DT_SONAME is that versioned spelling (lk_same_lib). The alias must
++ * resolve through the *SONAME*, so `--lib <path>` works even though neither the
++ * path nor the basename ends in `libc.so`; two different versioned spellings
++ * (`libfoo.so.1` vs `libfoo.so.2`) must still be missing, because neither side
++ * is the unversioned `<stem>.so` and guessing a major version would bind the
++ * wrong library. */
++test "link 依赖解析：无版本别名按 SONAME 命中一个库" {
++    char dir[LINK_PATH_MAX] = {0};
++    char dep[LINK_PATH_MAX] = {0};
++    char mainp[LINK_PATH_MAX] = {0};
++    snprintf(dir, LINK_PATH_MAX, "/tmp/x64lang-link-%u", (unsigned)getpid());
++    mkdir(dir, 0700);
++
++    /* NEEDED libc.so -> the module whose SONAME is libc.musl-x86_64.so.1. */
++    snprintf(dep, LINK_PATH_MAX, "%s/libc.musl-x86_64.so.1", dir);
++    snprintf(mainp, LINK_PATH_MAX, "%s/main_alias", dir);
++    remove(dep);
++    remove(mainp);
++    TestDso d = {0};
++    d.path = dep;
++    d.type = (u16)ET_DYN;
++    d.soname = "libc.musl-x86_64.so.1";
++    d.sym_name = "alias_sym";
++    d.sym_bind = (u8)STB_GLOBAL;
++    d.sym_type = (u8)STT_FUNC;
++    d.sym_shndx = 1;
++    d.sym_value = 0x1200;
++    d.sym_size = 8;
++    if (!t_write(&d))
++        return err(1, "write libc.musl-x86_64.so.1");
++    TestDso m = {0};
++    m.path = mainp;
++    m.type = (u16)ET_DYN;
++    m.needed = "libc.so";
++    if (!t_write(&m))
++        return err(2, "write main_alias");
++    Elf me = {0};
++    Elf le = {0};
++    if (!t_load(&me, mainp))
++        return err(3, "load main_alias");
++    if (!t_load(&le, dep))
++        return err(4, "load libc.musl-x86_64.so.1");
++    Linker lk = {0};
++    link_init(&lk);
++    u32 id = 0;
++    id = try t_add(&lk, &me, mainp, 0);
++    if (id != 0)
++        return err(5, "main_alias is module 0");
++    id = try t_add(&lk, &le, dep, 1);
++    if (id != 1)
++        return err(6, "libc.musl-x86_64.so.1 is module 1");
++    try link_resolve_needed(&lk);
++    if (lk.nmod != 2)
++        return err(7, "the unversioned alias must not load a second module");
++    if (lk.mods[0].nneeded != 1 || lk.mods[0].needed[0] != 1)
++        return err(8, "NEEDED libc.so must bind the libc.musl-x86_64.so.1 module");
++    if (!lk.mods[1].active)
++        return err(9, "the alias-resolved dependency is active");
++    link_release(&lk);
++    x64.elf.release(&me);
++    x64.elf.release(&le);
++    remove(mainp);
++    remove(dep);
++
++    /* The negative sibling: libfoo.so.2 is not the library `libfoo.so.1`
++     * names, because neither spelling is the unversioned `libfoo.so`. */
++    snprintf(dep, LINK_PATH_MAX, "%s/libfoo.so.2", dir);
++    snprintf(mainp, LINK_PATH_MAX, "%s/main_alias_bad", dir);
++    remove(dep);
++    remove(mainp);
++    d.path = dep;
++    d.soname = "libfoo.so.2";
++    d.sym_name = "alias_bad_sym";
++    if (!t_write(&d))
++        return err(10, "write libfoo.so.2");
++    m.path = mainp;
++    m.needed = "libfoo.so.1";
++    if (!t_write(&m))
++        return err(11, "write main_alias_bad");
++    Elf me2 = {0};
++    Elf le2 = {0};
++    if (!t_load(&me2, mainp))
++        return err(12, "load main_alias_bad");
++    if (!t_load(&le2, dep))
++        return err(13, "load libfoo.so.2");
++    Linker lk2 = {0};
++    link_init(&lk2);
++    try t_add(&lk2, &me2, mainp, 0);
++    try t_add(&lk2, &le2, dep, 1);
++    link_resolve_needed(&lk2) catch ex {
++        link_release(&lk2);
++        x64.elf.release(&me2);
++        x64.elf.release(&le2);
++        remove(mainp);
++        remove(dep);
++        if (ex.id != (int)MISSING)
++            return err(14, "a two-versioned alias mismatch must be MISSING");
++        return 0;
++    };
++    link_release(&lk2);
++    x64.elf.release(&me2);
++    x64.elf.release(&le2);
++    remove(mainp);
++    remove(dep);
++    return err(15, "libfoo.so.1 must not bind libfoo.so.2");
++}
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=node_modules' '--exclude=*.ll' '--exclude=*.wasm' '--exclude=*.elf' '--exclude=*.log' '--exclude=*.mjs' '--exclude=*.patch' '--exclude=err.bin' '--exclude=TASK-NOTES.md' '--exclude=tests-8q-local.sh' a/tests/fixtures/callseed.c b/tests/fixtures/callseed.c
+--- a/tests/fixtures/callseed.c	1970-01-01 08:00:00.000000000 +0800
++++ b/tests/fixtures/callseed.c	2026-12-05 10:09:22.244758238 +0800
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: MIT */
++/* tests/fixtures/callseed.c — a direct call target with no symbol left.
++ *
++ * A stripped shared object keeps only .dynsym, so its internal helpers have no
++ * symbol at all: real musl libc has no row for __syscall_ret, yet every syscall
++ * wrapper calls it directly (`call libc+0x4229a`). Nothing in such an image
++ * says where that body ends, so the lift synthesizes a bounded entry from the
++ * target address (src/x64/lift/discover.c6, lf_synth_seed).
++ *
++ * The fixture is the same program in both spellings that rule cares about:
++ *
++ *   callseed           callseed_inner keeps its .symtab row: the symbol path
++ *                      must lift it exactly as before, with nothing synthesized.
++ *   callseed_stripped  tests/run.sh copies the binary and removes that one
++ *                      symbol (`objcopy --strip-symbol=callseed_inner`), which
++ *                      is the stripped-libc shape: the two calls below now name
++ *                      an address no symbol describes, and one seed must serve
++ *                      both of them.
++ *
++ * Exit code: callseed_inner(20) + callseed_inner(1) = 42 + 4 = 46. */
++#define SYS_exit 60
++
++static __attribute__((noinline)) long callseed_inner(long x)
++{
++    return x * 2 + 2;
++}
++
++static __attribute__((noreturn)) void exit_now(long code)
++{
++    __asm__ volatile ("syscall"
++                      :
++                      : "a"((long)SYS_exit), "D"(code)
++                      : "rcx", "r11", "memory");
++    __builtin_unreachable();
++}
++
++void _start(void)
++{
++    exit_now(callseed_inner(20) + callseed_inner(1));
++}
+\ 文件末尾没有换行符
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=node_modules' '--exclude=*.ll' '--exclude=*.wasm' '--exclude=*.elf' '--exclude=*.log' '--exclude=*.mjs' '--exclude=*.patch' '--exclude=err.bin' '--exclude=TASK-NOTES.md' '--exclude=tests-8q-local.sh' a/tests/fixtures/callseed_cap.c b/tests/fixtures/callseed_cap.c
+--- a/tests/fixtures/callseed_cap.c	1970-01-01 08:00:00.000000000 +0800
++++ b/tests/fixtures/callseed_cap.c	2026-12-05 10:09:22.246758239 +0800
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: MIT */
++/* tests/fixtures/callseed_cap.c — the cap case of a synthesized seed.
++ *
++ * tests/fixtures/callseed.c covers the seed that can be bounded. This one is
++ * the shape that cannot: the direct call target is symbol-less *and* its body
++ * has no ret/hlt/jmp terminator anywhere near it (a long straight line of
++ * arithmetic), so neither the symbol tables nor the terminator rule can say
++ * where the function ends. The lift must stop at LF_SEED_CAP_INSNS /
++ * LF_SEED_CAP_BYTES with a diagnostic that names the synthesized seed, the
++ * address and the cap -- never guess a size, and never keep decoding into
++ * whatever the next function is.
++ *
++ * tests/run.sh removes callseed_cap_blob's symbol (`objcopy
++ * --strip-symbol=callseed_cap_blob`) and asserts the error. The exit code of
++ * the fixture is unimportant; the lift never gets that far. */
++#define SYS_exit 60
++
++/* 2100 `inc` instructions exceed LF_SEED_CAP_INSNS (2048) before the compiler's
++ * own terminator, and the pair of them is wider than any symbol body in the
++ * image, so whichever cap binds first is the one the diagnostic must name. */
++static __attribute__((noinline)) long callseed_cap_blob(long x)
++{
++    __asm__ volatile (".rept 2100\n\tinc %0\n\t.endr" : "+r"(x));
++    return x;
++}
++
++static __attribute__((noreturn)) void exit_now(long code)
++{
++    __asm__ volatile ("syscall"
++                      :
++                      : "a"((long)SYS_exit), "D"(code)
++                      : "rcx", "r11", "memory");
++    __builtin_unreachable();
++}
++
++void _start(void)
++{
++    exit_now(callseed_cap_blob(1));
++}
+diff -ruN '--exclude=build' '--exclude=.git' '--exclude=node_modules' '--exclude=*.ll' '--exclude=*.wasm' '--exclude=*.elf' '--exclude=*.log' '--exclude=*.mjs' '--exclude=*.patch' '--exclude=err.bin' '--exclude=TASK-NOTES.md' '--exclude=tests-8q-local.sh' a/tests/run.sh b/tests/run.sh
+--- a/tests/run.sh	2026-12-04 02:13:56.454302867 +0800
++++ b/tests/run.sh	2026-12-05 10:09:22.248758239 +0800
+@@ -330,6 +330,35 @@
+ # entry block gives that block a predecessor, which every LLVM consumer
+ # rejects; the emitter must put a synthetic, predecessor-free block in front.
+ build_fixture backedge.c backedge
++# callseed / callseed_stripped: a direct call target with no symbol at all
++# (musl's __syscall_ret in a stripped libc, `call libc+0x4229a`). The fixture
++# calls its static helper twice, so the seeded address must be lifted exactly
++# once and serve both call sites. callseed_stripped is the same binary with
++# that one symbol removed: the named spelling must lift unchanged (no
++# synthesized entry, same function count as before), and the stripped spelling
++# must synthesize the address it no longer names. See section 8q.
++build_fixture callseed.c callseed
++# callseed_cap: the same shape with a body no symbol and no terminator bounds
++# (a long straight line of arithmetic), so the seed must stop at its cap with a
++# clear error instead of decoding into the next function. See section 8q.
++build_fixture callseed_cap.c callseed_cap
++if command -v objcopy >/dev/null; then
++    lock cp "$FIXTURES/callseed" "$FIXTURES/callseed_stripped"
++    if lock objcopy --strip-symbol=callseed_inner "$FIXTURES/callseed_stripped"; then
++        ok "built $FIXTURES/callseed_stripped (without callseed_inner)"
++    else
++        bad "cannot strip callseed_inner from the callseed fixture"
++    fi
++    lock cp "$FIXTURES/callseed_cap" "$FIXTURES/callseed_cap_stripped"
++    if lock objcopy --strip-symbol=callseed_cap_blob \
++            "$FIXTURES/callseed_cap_stripped"; then
++        ok "built $FIXTURES/callseed_cap_stripped (without callseed_cap_blob)"
++    else
++        bad "cannot strip callseed_cap_blob from the callseed_cap fixture"
++    fi
++else
++    bad "objcopy is missing: cannot build the stripped callseed fixtures"
++fi
+ # cpuid: the fixed guest CPUID model (docs/semantics.md 2.10). The native run
+ # prints the host's leaves on purpose; only the lifted run is compared, and it
+ # is compared against the model in tests/expected/cpuid.out, never against
+@@ -3325,6 +3354,153 @@
+     bad "tests/mprotect_sw.sh failed"
+ fi
+ 
++# --- 8q. callseed: a symbol-less direct call target gets a bounded seed ----
++# A stripped shared object keeps only .dynsym, so its internal helpers have no
++# symbol at all: real musl libc has no row for __syscall_ret, yet every syscall
++# wrapper calls it directly (`call libc+0x4229a`). Nothing says where that body
++# ends, so the lift synthesizes a bounded entry from the target address and
++# registers it as sub_<addr>. The fixture is that shape twice: callseed keeps
++# callseed_inner's .symtab row (the symbol path must stay untouched: same
++# function count, no synthesized entry), callseed_stripped is the same binary
++# with that one symbol removed, so its two direct calls must reach exactly one
++# synthesized entry.
++say "callseed: a symbol-less direct call target is synthesized once per address"
++callseed_ok=1
++callseed_named_syms=$(readelf -sW "$FIXTURES/callseed" 2>/dev/null)
++callseed_stripped_syms=$(readelf -sW "$FIXTURES/callseed_stripped" 2>/dev/null)
++case "$callseed_named_syms" in
++*callseed_inner*)
++    ;;
++*)
++    bad "the callseed fixture lost its callseed_inner symbol"
++    callseed_ok=0
++    ;;
++esac
++case "$callseed_stripped_syms" in
++*callseed_inner*)
++    bad "callseed_stripped still carries the callseed_inner symbol"
++    callseed_ok=0
++    ;;
++*)
++    ;;
++esac
++callseed_addr=$(readelf -sW "$FIXTURES/callseed" 2>/dev/null \
++    | awk '$4=="FUNC" && $8=="callseed_inner" {print $2; exit}')
++if [ -z "${callseed_addr:-}" ]; then
++    bad "cannot read callseed_inner's address from the callseed fixture"
++    callseed_ok=0
++fi
++if [ "$callseed_ok" -eq 1 ]; then
++    callseed_hex=$(printf '%016x' "0x$callseed_addr")
++    callseed_def="define internal void @x64_${callseed_hex}_sub_${callseed_hex}(ptr %st)"
++    callseed_call="call void @x64_${callseed_hex}_sub_${callseed_hex}(ptr %st)"
++    callseed_named="define internal void @x64_${callseed_hex}_callseed_inner(ptr %st)"
++
++    if lock ./"$BUILD/x64lang" "$FIXTURES/callseed" -o "$BUILD/callseed.ll" --stats \
++            2>"$BUILD/callseed.stats"; then
++        if grep -qF "$callseed_named" "$BUILD/callseed.ll" \
++                && ! grep -q "_sub_" "$BUILD/callseed.ll"; then
++            ok "the named target keeps its symbol entry and nothing is synthesized"
++        else
++            bad "callseed (named) did not keep its symbol path"
++        fi
++    else
++        bad "x64lang failed on the unstripped callseed: $(tail -1 "$BUILD/callseed.stats")"
++    fi
++
++    if lock ./"$BUILD/x64lang" "$FIXTURES/callseed_stripped" -o "$BUILD/callseed_stripped.ll" \
++            --stats 2>"$BUILD/callseed_stripped.stats"; then
++        ok "the symbol-less direct call target lifted"
++    else
++        bad "the symbol-less direct call target did not lift: \
++$(tail -1 "$BUILD/callseed_stripped.stats")"
++    fi
++    callseed_defs=$(grep -cF "$callseed_def" "$BUILD/callseed_stripped.ll" 2>/dev/null || true)
++    callseed_calls=$(grep -cF "$callseed_call" "$BUILD/callseed_stripped.ll" 2>/dev/null || true)
++    if [ "${callseed_defs:-0}" -eq 1 ]; then
++        ok "one synthesized entry at 0x$callseed_hex serves both call sites"
++    else
++        bad "expected exactly one '$callseed_def', found ${callseed_defs:-0}"
++    fi
++    if [ "${callseed_calls:-0}" -eq 2 ]; then
++        ok "both direct calls reach the synthesized entry"
++    else
++        bad "expected two calls to the synthesized entry, found ${callseed_calls:-0}"
++    fi
++    callseed_named_functions=$(sed -n 's/.* functions=\([0-9]*\).*/\1/p' \
++        "$BUILD/callseed.stats" | tail -1)
++    callseed_anon_functions=$(sed -n 's/.* functions=\([0-9]*\).*/\1/p' \
++        "$BUILD/callseed_stripped.stats" | tail -1)
++    if [ "${callseed_named_functions:-0}" -eq 2 ] \
++            && [ "${callseed_anon_functions:-0}" -eq "${callseed_named_functions:-1}" ]; then
++        ok "the seed replaces the missing symbol one-for-one (functions=\
++$callseed_anon_functions)"
++    else
++        bad "callseed function counts differ or are not 2: named=\
++${callseed_named_functions:-0} stripped=${callseed_anon_functions:-0}"
++    fi
++    if command -v opt >/dev/null; then
++        if lock opt -passes=verify -disable-output "$BUILD/callseed_stripped.ll" \
++                2>"$BUILD/callseed.verify"; then
++            ok "opt -passes=verify accepts the synthesized entry"
++        else
++            cat "$BUILD/callseed.verify"
++            bad "the callseed_stripped.ll does not verify"
++        fi
++    fi
++
++    callseed_native_rc=0
++    "$FIXTURES/callseed" || callseed_native_rc=$?
++    if lock ./scripts/build-wasm.sh --native "$BUILD/callseed_stripped.ll" \
++            "$BUILD/callseed.native" >"$BUILD/callseed-link.log" 2>&1; then
++        callseed_lifted_rc=0
++        lock "$BUILD/callseed.native" || callseed_lifted_rc=$?
++        if [ "$callseed_native_rc" -eq "$callseed_lifted_rc" ] \
++                && [ "$callseed_lifted_rc" -eq 46 ]; then
++            ok "the lifted seed returns the same result: native and lifted both exit 46"
++        else
++            bad "callseed exit codes differ or are not 46: native=$callseed_native_rc \
++lifted=$callseed_lifted_rc"
++        fi
++    else
++        cat "$BUILD/callseed-link.log"
++        bad "build-wasm.sh --native failed on callseed_stripped"
++    fi
++    if lock ./scripts/build-wasm.sh "$BUILD/callseed_stripped.ll" \
++            "$BUILD/callseed.wasm" >"$BUILD/callseed-wasm.log" 2>&1; then
++        if lock "$NODE" tests/run_host.mjs "$BUILD/callseed.wasm" \
++                --expect-exit 46 --save-out "$BUILD/callseed.out" \
++                --save-err "$BUILD/callseed.err" >"$BUILD/callseed.host.log" 2>&1; then
++            ok "wasm32 reaches the synthesized entry and exits 46"
++        else
++            cat "$BUILD/callseed.host.log"
++            bad "wasm32 callseed_stripped did not exit 46"
++        fi
++    else
++        cat "$BUILD/callseed-wasm.log"
++        bad "build-wasm.sh could not build callseed.wasm"
++    fi
++
++    # A symbol-less target whose body carries no terminator cannot be bounded
++    # from the input at all: the seed must stop at its cap with a diagnostic
++    # that names the seed and the cap, never guess a size and never decode on
++    # into whatever follows.
++    if [ -f "$FIXTURES/callseed_cap_stripped" ]; then
++        if lock ./"$BUILD/x64lang" "$FIXTURES/callseed_cap_stripped" \
++                -o "$BUILD/callseed_cap.ll" 2>"$BUILD/callseed_cap.err"; then
++            bad "a terminator-less synthesized seed must be a hard error"
++        elif grep -q 'synthesized seed sub_' "$BUILD/callseed_cap.err" \
++                && grep -q 'cap' "$BUILD/callseed_cap.err"; then
++            ok "a terminator-less synthesized seed stops at its cap"
++        else
++            cat "$BUILD/callseed_cap.err"
++            bad "the cap diagnostic does not name the synthesized seed and its cap"
++        fi
++    else
++        bad "the callseed_cap_stripped fixture is missing"
++    fi
++fi
++
+ # --- 9. unsupported input is refused, with an address ---------------------
+ say "badop: an opcode outside the subset must be a hard error"
+ start_addr=$(nm "$FIXTURES/badop" | awk '$3=="_start"{print $1}')
