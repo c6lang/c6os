@@ -4668,7 +4668,16 @@ WASM_CLANGFLAGS := --target=wasm32-unknown-unknown -nostdlib -Wl,--no-entry \
                 -Wl,--export=wasm_proc_clone \
                 -Wl,--export=wasm_proc_free \
                 -Wl,--export=wasm_proc_fd_count \
-                -Wl,--export=wasm_proc_sig_mask
+                -Wl,--export=wasm_proc_sig_mask \
+                -Wl,--export=wasm_proc_sig_send \
+                -Wl,--export=wasm_proc_sig_group_send \
+                -Wl,--export=wasm_proc_sig_take \
+                -Wl,--export=wasm_proc_sig_action \
+                -Wl,--export=wasm_proc_sig_blocked \
+                -Wl,--export=wasm_proc_sig_pending \
+                -Wl,--export=wasm_proc_sig_default \
+                -Wl,--export=wasm_proc_set_ids \
+                -Wl,--export=wasm_proc_set_fore
 WASM_SRCS := kernel/tick.c6 \
              port/wasm/port_wasm.c6 port/wasm/c6os_wasm.c6 \
              abi/wasm-linux/wasm_syscall.c6 \

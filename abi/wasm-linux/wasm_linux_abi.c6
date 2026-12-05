@@ -171,23 +171,42 @@ static int lx_nr_ok(i64 nr) {
 }
 
 /* ====================================================================== */
-/* 信号处置表（M4：单进程、无异步投递引擎）                                */
+/* 信号处置表 + 进程级投递引擎（每个 guest 进程一行）                      */
 /*                                                                        */
-/* 这里提供的是**真实的状态寄存器**，不是假成功：                          */
+/* 这里实现的是**真实的状态机**，不是假成功：                              */
 /*   - rt_sigaction(13)：1..64，act/old 都是 x64 内核 32 字节              */
 /*     struct sigaction {handler@0, flags@8, restorer@16, mask@24}；      */
-/*     sigsetsize 必须是 8。SIGKILL/SIGSTOP 只允许保持 SIG_DFL，           */
+/*     sigsetsize 必须是 8。SIGKILL/SIGSTOP 只允许保持 SIG_DFL，          */
 /*     改成 SIG_IGN 或 handler 一律 -EINVAL。SA_RESTORER/SA_RESTART 等    */
 /*     flags 原样保存。                                                    */
 /*   - rt_sigprocmask(14)：how ∈ BLOCK/UNBLOCK/SETMASK，set/old 是 8 字节 */
 /*     内核 sigset；保存 blocked 寄存器并返回旧值，KILL/STOP 永不入 mask。 */
-/*   - kill(62)/tkill(200)/tgkill(234)：单进程模型只认 self。被 blocked 的 */
-/*     信号记 pending；SIG_IGN 直接丢弃；SIG_DFL/handler 也只能记 pending。 */
-/*     wasm 没有"异步进入 guest 执行 handler"的投递引擎，所以这里**不**    */
-/*     声称处理器会被调用，也不伪造 rt_sigreturn。                         */
-/*   - rt_sigreturn(15)/sigaltstack(131) 仍是 -ENOSYS：没有真实的          */
-/*     rt_sigframe 可恢复，sigaltstack 也没有投递路径消费它；装一个         */
-/*     "能读回的备用栈"会让人误以为信号投递存在。                          */
+/*   - kill(62)/tkill(200)/tgkill(234)：按 pid/pgrp 解析到槽位（self、表   */
+/*     内其它 pid、0=本组、-1=除自己外全部、<-1=-pid 组）。SIGKILL/       */
+/*     SIGSTOP 永远入 pending；SIG_IGN 在投递点丢弃；blocked 的信号留     */
+/*     pending，等 unblock 后由 take 取走。                               */
+/*   - 投递点：wasm_proc_sig_take(slot) 返回"最低 pending & !blocked"并   */
+/*     清位。**本内核不伪造 rt_sigframe**：x64 的 %rip/%rsp/ucontext 属于 */
+/*     runtime，handler 调用与 rt_sigreturn 由 runtime 完成；内核只提供   */
+/*     处置(wasm_proc_sig_action)、默认动作(wasm_proc_sig_default)、待投   */
+/*     递掩码(wasm_proc_sig_pending)，绝不谎称 handler 已经运行。         */
+/*   - rt_sigreturn(15)/sigaltstack(131) 仍是 -ENOSYS：内核侧没有真实     */
+/*     frame 可恢复，sigaltstack 也没有投递路径消费它；装一个"能读回的    */
+/*     备用栈"只会让人误以为信号投递已经在内核里完成。                    */
+/*                                                                        */
+/* 每进程状态由宿主在每次 guest syscall 前用 wasm_proc_select() 选择；     */
+/* 跨槽位发送（wasm_proc_sig_send/group_send）显式带 slot，不依赖当前选    */
+/* 择。pid/pgrp/前台组由宿主用 wasm_proc_set_ids() 登记；**未登记**的行   */
+/* 沿用旧的单进程回退（当前槽位 pid 仍是 wasm_task_self()/1、pgrp=pid），  */
+/* 所以宿主不登记时行为与 M4 的"单进程"完全一致。                        */
+/*                                                                        */
+/* wasm32 代码生成注意事项（c6 0.6.3 wasm32 后端）：部分 64 位栈槽按 4     */
+/* 字节步进分配，两个 64 位局部量（或"指针/64 位局部量 + 取地址临时量"）   */
+/* 会互相覆盖；把 64 位值或指针存进局部量的函数会静默写坏。因此本节的：    */
+/*   1. 掩码中间量放文件级 scratch（g_lx64_sig_bit/g_lx64_sig_scratch）； */
+/*   2. 状态字段只通过 lx_st_xxx / lx_pidmap_xxx 这些"只有参数、没有局部量" */
+/*      小函数读写（已在 wasm32 上逐字段验证 64 位往返无损）；            */
+/*   3. 调用方只用 u32/i32 局部量。                                        */
 /* ====================================================================== */
 
 typedef struct Lx64SigAction {
@@ -197,12 +216,15 @@ typedef struct Lx64SigAction {
     u64 mask;
 } Lx64SigAction;
 
-/* 规范入口的"每进程"状态（wasm 内核实例即单进程；数组 65 项覆盖 1..64）。 */
+/* 每个 guest 进程一行：处置/屏蔽/挂起 + pid/pgrp/前台 pgrp。数组 65 项
+ * 覆盖 1..64（下标 0 不用）。 */
 typedef struct Lx64ProcState {
     u64 sig_blocked;                    /* bit (sig-1) */
-    u64 sig_pending;                    /* bit (sig-1) */
+    u64 sig_pending;                    /* bit (sig-1)，含被 blocked 的 */
     u32 sig_ready;
-    u32 sig_pad;
+    i32 sig_pid;                        /* 0 = 未登记，回退到 self pid */
+    i32 sig_pgrp;                       /* 0 = 与 pid 相同 */
+    i32 sig_fore_pgrp;                  /* 0 = 没有前台进程组 */
     Lx64SigAction sig_action[WASM_NSIG];
 } Lx64ProcState;
 
@@ -220,6 +242,19 @@ static Lx64ProcState *lx_proc_state(void) {
 }
 #define g_lx64_proc (*lx_proc_state())
 
+/* pid -> slot 表（WASM_PROC_MAX 项，只登记 sig_pid > 0 的行）。宿主每次
+ * wasm_proc_set_ids() 后整表重建；槽位释放时用 set_ids(slot,0,0,0) 注销，
+ * 否则已死的 pid 会继续命中复用的槽位。 */
+typedef struct Lx64PidSlot {
+    i32 pid;
+    i32 slot;
+} Lx64PidSlot;
+static Lx64PidSlot g_lx64_pid_map[WASM_PROC_MAX];
+
+/* 64 位掩码中间量：见上面的 wasm32 栈槽说明。 */
+static u64 g_lx64_sig_bit;
+static u64 g_lx64_sig_scratch;
+
 /* SIGKILL/SIGSTOP 不可屏蔽：mask 里永远清掉这两个 bit。 */
 #define LX64_SIG_HARD_MASK ((1ull << ((u32)WASM_SIGKILL - 1u)) | \
                             (1ull << ((u32)WASM_SIGSTOP - 1u)))
@@ -232,23 +267,116 @@ static void lx_st_u64(u32 ptr, u64 v) {
     *(u64 *)(void *)ptr = v;
 }
 
-/* 零初始化的静态区在 wasm 里本来就是 0；这里显式把 65 个处置都写成
- * SIG_DFL，避免"0 是 SIG_DFL"这种隐含依赖被后来的布局改动破坏。 */
-static void lx_sig_ensure(void) {
+/* 字段访问器：只带参数、没有局部量，避免 c6 wasm32 的 64 位栈槽重叠
+ * （见本节顶部说明）。 */
+static u64 lx_st_blocked(u32 slot) {
+    return g_lx64_procs[slot].sig_blocked;
+}
+static void lx_st_blocked_put(u32 slot, u64 v) {
+    g_lx64_procs[slot].sig_blocked = v;
+}
+static u64 lx_st_pending(u32 slot) {
+    return g_lx64_procs[slot].sig_pending;
+}
+static void lx_st_pending_put(u32 slot, u64 v) {
+    g_lx64_procs[slot].sig_pending = v;
+}
+static u32 lx_st_ready(u32 slot) {
+    return g_lx64_procs[slot].sig_ready;
+}
+static void lx_st_ready_put(u32 slot, u32 v) {
+    g_lx64_procs[slot].sig_ready = v;
+}
+static i32 lx_st_pid(u32 slot) {
+    return g_lx64_procs[slot].sig_pid;
+}
+static void lx_st_pid_put(u32 slot, i32 v) {
+    g_lx64_procs[slot].sig_pid = v;
+}
+static i32 lx_st_pgrp(u32 slot) {
+    return g_lx64_procs[slot].sig_pgrp;
+}
+static void lx_st_pgrp_put(u32 slot, i32 v) {
+    g_lx64_procs[slot].sig_pgrp = v;
+}
+static i32 lx_st_fore(u32 slot) {
+    return g_lx64_procs[slot].sig_fore_pgrp;
+}
+static void lx_st_fore_put(u32 slot, i32 v) {
+    g_lx64_procs[slot].sig_fore_pgrp = v;
+}
+static u64 lx_st_act_handler(u32 slot, u32 sig) {
+    return g_lx64_procs[slot].sig_action[sig].handler;
+}
+static u64 lx_st_act_flags(u32 slot, u32 sig) {
+    return g_lx64_procs[slot].sig_action[sig].flags;
+}
+static u64 lx_st_act_restorer(u32 slot, u32 sig) {
+    return g_lx64_procs[slot].sig_action[sig].restorer;
+}
+static u64 lx_st_act_mask(u32 slot, u32 sig) {
+    return g_lx64_procs[slot].sig_action[sig].mask;
+}
+static void lx_st_act_reset(u32 slot, u32 sig) {
+    g_lx64_procs[slot].sig_action[sig].handler = WASM_SIG_DFL;
+    g_lx64_procs[slot].sig_action[sig].flags = 0ull;
+    g_lx64_procs[slot].sig_action[sig].restorer = 0ull;
+    g_lx64_procs[slot].sig_action[sig].mask = 0ull;
+}
+
+/* pid 表访问器（同上：只有参数、没有局部量）。 */
+static void lx_pidmap_clear(u32 i) {
+    g_lx64_pid_map[i].pid = 0;
+    g_lx64_pid_map[i].slot = -1;
+}
+static void lx_pidmap_put(u32 i, i32 pid, i32 slot) {
+    g_lx64_pid_map[i].pid = pid;
+    g_lx64_pid_map[i].slot = slot;
+}
+static i32 lx_pidmap_pid(u32 i) {
+    return g_lx64_pid_map[i].pid;
+}
+static i32 lx_pidmap_slot(u32 i) {
+    return g_lx64_pid_map[i].slot;
+}
+
+/* sig(1..64) -> 单 bit 掩码；纯表达式，不落栈。 */
+static u64 lx_sig_bit(u32 sig) {
+    return 1ull << ((sig - 1u) & 63u);
+}
+
+/* 不可屏蔽/不可捕获的信号（KILL/STOP）。 */
+static int lx_sig_hard(u32 sig) {
+    if (sig == (u32)WASM_SIGKILL || sig == (u32)WASM_SIGSTOP) {
+        return 1;
+    }
+    return 0;
+}
+
+/* 零初始化的一行写成"65 个 SIG_DFL"，避免依赖"0 == SIG_DFL"这种隐含约定
+ * 被后来的布局改动破坏。 */
+static void lx_sig_ensure_slot(u32 slot) {
     u32 i = 0u;
-    if (g_lx64_proc.sig_ready != 0u) {
+    if (slot >= WASM_PROC_MAX) {
         return;
     }
-    g_lx64_proc.sig_blocked = 0ull;
-    g_lx64_proc.sig_pending = 0ull;
+    if (lx_st_ready(slot) != 0u) {
+        return;
+    }
+    lx_st_blocked_put(slot, 0ull);
+    lx_st_pending_put(slot, 0ull);
+    lx_st_pid_put(slot, 0);
+    lx_st_pgrp_put(slot, 0);
+    lx_st_fore_put(slot, 0);
     while (i < WASM_NSIG) {
-        g_lx64_proc.sig_action[i].handler = WASM_SIG_DFL;
-        g_lx64_proc.sig_action[i].flags = 0ull;
-        g_lx64_proc.sig_action[i].restorer = 0ull;
-        g_lx64_proc.sig_action[i].mask = 0ull;
+        lx_st_act_reset(slot, i);
         i = i + 1u;
     }
-    g_lx64_proc.sig_ready = 1u;
+    lx_st_ready_put(slot, 1u);
+}
+
+static void lx_sig_ensure(void) {
+    lx_sig_ensure_slot(wasm_proc_slot_get());
 }
 
 /* i64 参数 -> 内核线性内存偏移。负数或高 32 位非 0 都不是合法偏移，
@@ -261,7 +389,101 @@ static int lx_ptr_arg(i64 v, u32 *out) {
     return 1;
 }
 
-/* 把 g_lx64_proc 里 sig 的处置写到内核内存 ptr（32 字节 x64 sigaction）。 */
+/* 当前（未登记 pid 的）进程 pid，与 legacy getpid/gettid 的映射一致。 */
+static i64 lx_self_pid(void) {
+    i64 self = (i64)wasm_task_self();
+    if (self <= 0ll) {
+        return 1ll;
+    }
+    return self;
+}
+
+/* 槽位的有效 pid：登记过就是 sig_pid；未登记时只有"当前槽位"沿用旧的
+ * 单进程常量，其它未登记槽位视为不存在（0），不会互相误投。 */
+static i32 lx_slot_pid(u32 slot) {
+    if (slot >= WASM_PROC_MAX) {
+        return 0;
+    }
+    if (lx_st_pid(slot) > 0) {
+        return lx_st_pid(slot);
+    }
+    if (slot == wasm_proc_slot_get()) {
+        return (i32)lx_self_pid();
+    }
+    return 0;
+}
+
+/* 有效 pgrp：登记过就是 sig_pgrp；否则与 pid 相同（Linux 新进程的默认）。 */
+static i32 lx_slot_pgrp(u32 slot) {
+    if (slot >= WASM_PROC_MAX) {
+        return 0;
+    }
+    if (lx_st_pgrp(slot) > 0) {
+        return lx_st_pgrp(slot);
+    }
+    return lx_slot_pid(slot);
+}
+
+/* 槽位是否还存在（有有效 pid）。 */
+static int lx_slot_alive(u32 slot) {
+    if (lx_slot_pid(slot) > 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/* 用各行的 sig_pid 整表重建 pid -> slot 索引。 */
+static void lx_pid_map_rebuild(void) {
+    u32 slot = 0u;
+    u32 i = 0u;
+    while (i < WASM_PROC_MAX) {
+        lx_pidmap_clear(i);
+        i = i + 1u;
+    }
+    i = 0u;
+    while (slot < WASM_PROC_MAX) {
+        if (lx_st_pid(slot) > 0 && i < WASM_PROC_MAX) {
+            lx_pidmap_put(i, lx_st_pid(slot), (i32)slot);
+            i = i + 1u;
+        }
+        slot = slot + 1u;
+    }
+}
+
+/* 表内 pid -> slot；没有登记返回 -1。 */
+static i32 lx_pid_map_find(i32 pid) {
+    u32 i = 0u;
+    if (pid <= 0) {
+        return -1;
+    }
+    while (i < WASM_PROC_MAX) {
+        if (lx_pidmap_slot(i) >= 0 && lx_pidmap_pid(i) == pid) {
+            return lx_pidmap_slot(i);
+        }
+        i = i + 1u;
+    }
+    return -1;
+}
+
+/* pid -> 槽位：先查登记表；没有登记时，只有"当前槽位"沿用旧的单进程
+ * pid（wasm_task_self()/1），保证没接宿主时 kill(getpid(), ...) 依旧有效。 */
+static i32 lx_pid_target(i32 pid) {
+    i32 slot = 0;
+    if (pid <= 0) {
+        return -1;
+    }
+    slot = lx_pid_map_find(pid);
+    if (slot >= 0) {
+        return slot;
+    }
+    slot = (i32)wasm_proc_slot_get();
+    if (lx_slot_pid((u32)slot) == pid) {
+        return slot;
+    }
+    return -1;
+}
+
+/* 把当前行里 sig 的处置写到内核内存 ptr（32 字节 x64 sigaction）。 */
 static void lx_sig_action_store(u32 ptr, u32 sig) {
     lx_st_u64(ptr, g_lx64_proc.sig_action[sig].handler);
     lx_st_u64(ptr + 8u, g_lx64_proc.sig_action[sig].flags);
@@ -302,8 +524,7 @@ static i64 lx_rt_sigaction(i64 a0, i64 a1, i64 a2, i64 a3) {
         restorer = lx_ld_u64(uact + 16u);
         mask = lx_ld_u64(uact + 24u);
         /* KILL/STOP 不能捕获也不能忽略；只允许"保持 SIG_DFL"。 */
-        if ((sig == (u32)WASM_SIGKILL || sig == (u32)WASM_SIGSTOP) &&
-            handler != WASM_SIG_DFL) {
+        if (lx_sig_hard(sig) != 0 && handler != WASM_SIG_DFL) {
             return (i64)(-WASM_EINVAL);
         }
     }
@@ -314,8 +535,7 @@ static i64 lx_rt_sigaction(i64 a0, i64 a1, i64 a2, i64 a3) {
     if (uold != 0u) {
         lx_sig_action_store(uold, sig);
     }
-    if (uact != 0u &&
-        sig != (u32)WASM_SIGKILL && sig != (u32)WASM_SIGSTOP) {
+    if (uact != 0u && lx_sig_hard(sig) == 0) {
         g_lx64_proc.sig_action[sig].handler = handler;
         g_lx64_proc.sig_action[sig].flags = flags;
         g_lx64_proc.sig_action[sig].restorer = restorer;
@@ -325,11 +545,12 @@ static i64 lx_rt_sigaction(i64 a0, i64 a1, i64 a2, i64 a3) {
 }
 
 /* rt_sigprocmask(how, set, old, sigsetsize)。set/old 都是 8 字节内核
- * sigset；先读 set（允许 set 与 old 重叠），再写 old，最后改寄存器。 */
+ * sigset；先校验 set（允许 set 与 old 重叠），再写 old，最后改寄存器。
+ * set 的值只读一次，存进文件级 scratch（64 位局部量会撞栈槽，见顶部说明）。 */
 static i64 lx_rt_sigprocmask(i64 a0, i64 a1, i64 a2, i64 a3) {
     u32 setp = 0u;
     u32 oldp = 0u;
-    u64 set = 0ull;
+    u32 cur = 0u;
 
     if (a3 != 8ll) {
         return (i64)(-WASM_EINVAL);
@@ -340,127 +561,197 @@ static i64 lx_rt_sigprocmask(i64 a0, i64 a1, i64 a2, i64 a3) {
     if (lx_ptr_arg(a1, &setp) == 0 || lx_ptr_arg(a2, &oldp) == 0) {
         return (i64)(-WASM_EFAULT);
     }
-    if (setp != 0u) {
-        if (lx_range_ok(setp, WASM_SIGSET_SIZE) == 0) {
-            return (i64)(-WASM_EFAULT);
-        }
-        set = lx_ld_u64(setp);
+    if (setp != 0u && lx_range_ok(setp, WASM_SIGSET_SIZE) == 0) {
+        return (i64)(-WASM_EFAULT);
     }
     if (oldp != 0u && lx_range_ok(oldp, WASM_SIGSET_SIZE) == 0) {
         return (i64)(-WASM_EFAULT);
     }
     lx_sig_ensure();
+    cur = wasm_proc_slot_get();
     if (oldp != 0u) {
-        lx_st_u64(oldp, g_lx64_proc.sig_blocked);
+        lx_st_u64(oldp, lx_st_blocked(cur));
     }
     if (setp != 0u) {
+        g_lx64_sig_scratch = lx_ld_u64(setp);
         if (a0 == 0ll) {                    /* SIG_BLOCK */
-            g_lx64_proc.sig_blocked = g_lx64_proc.sig_blocked | set;
+            lx_st_blocked_put(cur, lx_st_blocked(cur) | g_lx64_sig_scratch);
         } else if (a0 == 1ll) {             /* SIG_UNBLOCK */
-            g_lx64_proc.sig_blocked = g_lx64_proc.sig_blocked & ~set;
+            lx_st_blocked_put(cur, lx_st_blocked(cur) & ~g_lx64_sig_scratch);
         } else {                            /* SIG_SETMASK */
-            g_lx64_proc.sig_blocked = set;
+            lx_st_blocked_put(cur, g_lx64_sig_scratch);
         }
-        g_lx64_proc.sig_blocked = g_lx64_proc.sig_blocked & ~LX64_SIG_HARD_MASK;
+        lx_st_blocked_put(cur, lx_st_blocked(cur) & ~LX64_SIG_HARD_MASK);
     }
     return 0;
 }
 
-/* 当前（唯一）进程的 pid，与 legacy getpid/gettid 的映射一致。 */
-static i64 lx_self_pid(void) {
-    i64 self = (i64)wasm_task_self();
-    if (self <= 0ll) {
-        return 1ll;
+/* 把 sig(1..64) 投给一个槽位：
+ *   - SIGKILL/SIGSTOP：不管 mask/处置，永远进 pending（不可捕获/忽略）；
+ *   - 被 blocked：进 pending，等 unblock 后由 take 取走；
+ *   - SIG_IGN：投递点直接丢弃；
+ *   - SIG_DFL/handler：进 pending，由 runtime 在安全点 take 后决定动作。 */
+static i64 lx_sig_send_slot(u32 slot, u32 sig) {
+    if (slot >= WASM_PROC_MAX || sig < 1u || sig > 64u) {
+        return (i64)(-WASM_EINVAL);
     }
-    return self;
-}
-
-/* pid 是否指向这个单进程。pid=0（本组）、pid=-1（可发送的全部进程）和
- * pid=-self（以 self 为组号的组）在本模型里都只有 self 一个目标。 */
-static int lx_pid_is_self(i64 pid) {
-    i64 self = lx_self_pid();
-    if (pid == self) {
-        return 1;
+    lx_sig_ensure_slot(slot);
+    g_lx64_sig_bit = lx_sig_bit(sig);
+    if (lx_sig_hard(sig) == 0) {
+        if ((lx_st_blocked(slot) & g_lx64_sig_bit) == 0ull &&
+            lx_st_act_handler(slot, sig) == WASM_SIG_IGN) {
+            return 0;                       /* SIG_IGN：投递点丢弃 */
+        }
     }
-    if (pid == 0ll || pid == -1ll) {
-        return 1;
-    }
-    if (pid == -self) {
-        return 1;
-    }
+    g_lx64_sig_scratch = lx_st_pending(slot);
+    lx_st_pending_put(slot, g_lx64_sig_scratch | g_lx64_sig_bit);
     return 0;
 }
 
-/* 把 sig 记到 pending（真正的 pending 位，bit sig-1）。
- *
- * 没有异步投递引擎，因此：
- *   - blocked 的信号：按 Linux 的 pending 语义挂起；
- *   - SIG_IGN：直接丢弃；
- *   - SIG_DFL 或已装 handler：也只能挂起。wasm 无法在 guest 任意指令点
- *     异步进入 handler；将来有投递引擎时，由它在安全点消费这些位。
- * sig==0 是 kill 的存在性探测，不投递。 */
-static i64 lx_sig_queue(u32 sig) {
-    u64 bit = 0ull;
-    if (sig == 0u) {
+/* sig==0 是 kill 的存在性探测：只校验目标存在，不投递。 */
+static i64 lx_sig_probe_or_send(u32 slot, i64 sig) {
+    if (slot >= WASM_PROC_MAX) {
+        return (i64)(-LX64_ESRCH);
+    }
+    if (sig == 0ll) {
         return 0;
     }
-    lx_sig_ensure();
-    bit = 1ull << (sig - 1u);
-    if ((g_lx64_proc.sig_blocked & bit) != 0ull) {
-        g_lx64_proc.sig_pending = g_lx64_proc.sig_pending | bit;
-        return 0;
-    }
-    if (g_lx64_proc.sig_action[sig].handler == WASM_SIG_IGN) {
-        return 0;
-    }
-    g_lx64_proc.sig_pending = g_lx64_proc.sig_pending | bit;
-    return 0;
+    return lx_sig_send_slot(slot, (u32)sig);
 }
 
-/* kill(pid, sig)：sig 0..64；pid 必须指向单进程里的 self。 */
+/* 向 pgrp 组内所有活着的槽位投 sig（sig==0 只数目标）；返回目标个数。 */
+static i32 lx_sig_group_apply(i32 pgrp, i64 sig) {
+    u32 slot = 0u;
+    i32 n = 0;
+    while (slot < WASM_PROC_MAX) {
+        if (lx_slot_alive(slot) != 0 && lx_slot_pgrp(slot) == pgrp) {
+            if (sig != 0ll) {
+                (void)lx_sig_send_slot(slot, (u32)sig);
+            }
+            n = n + 1;
+        }
+        slot = slot + 1u;
+    }
+    return n;
+}
+
+/* kill(pid, sig)，Linux 语义：
+ *   pid > 0  —— 表内该 pid（含 self）；
+ *   pid == 0 —— 调用者所在进程组；
+ *   pid < -1 —— |pid| 进程组；
+ *   pid == -1—— 除调用者以外的全部活槽位（c6os 没有权限模型，不做 EPERM；
+ *               与 Linux kill_something_info 一致，没有别的目标也返回 0）。
+ * sig==0 只做存在性检查。 */
 static i64 lx_kill(i64 a0, i64 a1) {
-    i64 pid = (i64)(i32)a0;
+    u32 pid = 0u;
+    u32 slot = 0u;
+    u32 self = 0u;
+    u32 i = 0u;
+    i32 n = 0;
+    if (a0 < -2147483648ll || a0 > 2147483647ll) {
+        return (i64)(-WASM_EINVAL);
+    }
     if (a1 < 0ll || a1 > 64ll) {
         return (i64)(-WASM_EINVAL);
     }
-    if (lx_pid_is_self(pid) == 0) {
+    if (a0 > 0ll) {
+        slot = (u32)lx_pid_target((i32)a0);
+        if ((i32)slot < 0) {
+            return (i64)(-LX64_ESRCH);
+        }
+        return lx_sig_probe_or_send(slot, a1);
+    }
+    self = wasm_proc_slot_get();
+    if (a0 == -1ll) {
+        while (i < WASM_PROC_MAX) {
+            if (i != self && lx_slot_alive(i) != 0) {
+                if (a1 != 0ll) {
+                    (void)lx_sig_send_slot(i, (u32)a1);
+                }
+                n = n + 1;
+            }
+            i = i + 1u;
+        }
+        return 0;
+    }
+    if (a0 == 0ll) {
+        n = lx_sig_group_apply(lx_slot_pgrp(self), a1);
+    } else {
+        pid = (u32)(-(i32)a0);
+        n = lx_sig_group_apply((i32)pid, a1);
+    }
+    if (n == 0) {
         return (i64)(-LX64_ESRCH);
     }
-    return lx_sig_queue((u32)a1);
+    return 0;
 }
 
-/* tkill(tid, sig)：单进程/单线程，tid 必须等于 self。 */
+/* tkill(tid, sig)：没有线程模型，tid 就是一个进程的 pid。 */
 static i64 lx_tkill(i64 a0, i64 a1) {
-    i64 tid = (i64)(i32)a0;
+    u32 slot = 0u;
     if (a1 < 0ll || a1 > 64ll) {
         return (i64)(-WASM_EINVAL);
     }
-    if (tid <= 0ll) {
+    if (a0 < 1ll || a0 > 2147483647ll) {
         return (i64)(-WASM_EINVAL);
     }
-    if (tid != lx_self_pid()) {
+    slot = (u32)lx_pid_target((i32)a0);
+    if ((i32)slot < 0) {
         return (i64)(-LX64_ESRCH);
     }
-    return lx_sig_queue((u32)a1);
+    return lx_sig_probe_or_send(slot, a1);
 }
 
-/* tgkill(tgid, tid, sig)：没有线程模型；只有 tgid==tid==self 存在。 */
+/* tgkill(tgid, tid, sig)：tgid 必须在表里，且没有线程模型时 tid==tgid。 */
 static i64 lx_tgkill(i64 a0, i64 a1, i64 a2) {
-    i64 tgid = (i64)(i32)a0;
-    i64 tid = (i64)(i32)a1;
+    u32 slot = 0u;
     if (a2 < 0ll || a2 > 64ll) {
         return (i64)(-WASM_EINVAL);
     }
-    if (tgid <= 0ll || tid <= 0ll) {
+    if (a0 < 1ll || a0 > 2147483647ll ||
+        a1 < 1ll || a1 > 2147483647ll) {
         return (i64)(-WASM_EINVAL);
     }
-    if (tgid != lx_self_pid() || tid != lx_self_pid()) {
+    slot = (u32)lx_pid_target((i32)a0);
+    if ((i32)slot < 0) {
         return (i64)(-LX64_ESRCH);
     }
-    return lx_sig_queue((u32)a2);
+    if (lx_slot_pid(slot) != (i32)a1) {
+        return (i64)(-LX64_ESRCH);
+    }
+    return lx_sig_probe_or_send(slot, a2);
 }
 
-/* 诊断/测试用：当前 pending 位图（真实状态，读不回就等于没有实现）。 */
+/* Linux 默认动作：0=ignore、1=terminate、2=stop。
+ * 忽略：CHLD(17) CONT(18) URG(23) WINCH(28)；停止：STOP(19) TSTP(20)
+ * TTIN(21) TTOU(22)；其余 1..64（HUP/INT/QUIT/ILL/ABRT/FPE/KILL/SEGV/
+ * TERM/USR1/USR2/ALRM、PIPE/BUS/POLL/PROF/VTALRM/XCPU/XFSZ 与实时信号）
+ * 都是 terminate，core 类也归到这里。 */
+static i32 lx_sig_default_kind(u32 sig) {
+    if (sig == 17u || sig == 18u || sig == 23u || sig == 28u) {
+        return 0;
+    }
+    if (sig == 19u || sig == 20u || sig == 21u || sig == 22u) {
+        return 2;
+    }
+    return 1;
+}
+
+/* 最低的置位信号号（1..64），没有返回 0；只用 u32 局部量。 */
+static i32 lx_sig_lowest_sig(u64 avail) {
+    u32 i = 1u;
+    while (i <= 64u) {
+        if ((avail & lx_sig_bit(i)) != 0ull) {
+            return (i32)i;
+        }
+        i = i + 1u;
+    }
+    return 0;
+}
+
+/* ================= 宿主可见导出（adapter 调用，内核拥有状态） ========== */
+
+/* 只读证据：槽位的 blocked 掩码（KILL/STOP 永远不在里面）。 */
 /* Host-visible evidence for per-process signal-mask isolation. */
 i64 wasm_proc_sig_mask(i32 slot) {
     if (slot < 0 || (u32)slot >= WASM_PROC_MAX) {
@@ -469,6 +760,139 @@ i64 wasm_proc_sig_mask(i32 slot) {
     return (i64)g_lx64_procs[(u32)slot].sig_blocked;
 }
 
+/* 给一个槽位投一个信号（adapter 的 tty/输入环注入路径）。sig==0 只探测。
+ * 不依赖当前槽位选择，可以在宿主替别的槽位运行时就注入。 */
+i64 wasm_proc_sig_send(u32 slot, u32 sig) {
+    if (slot >= WASM_PROC_MAX || sig > 64u) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (sig == 0u) {
+        return 0;
+    }
+    return lx_sig_send_slot(slot, sig);
+}
+
+/* kill(-pgrp, sig) 的导出形式：返回投递到的进程数，组内没有活槽位
+ * -> -ESRCH。pgrp==0 表示"当前槽位的前台进程组"（tty 的 ^C/^Z 走的正是
+ * 这条路，前台组由 wasm_proc_set_fore() 记录；没有前台组 -> -ESRCH）。
+ * sig==0 只数目标（不投递）。 */
+i64 wasm_proc_sig_group_send(i32 pgrp, u32 sig) {
+    i32 n = 0;
+    i32 target = 0;
+    if (pgrp < 0 || sig > 64u) {
+        return (i64)(-WASM_EINVAL);
+    }
+    target = pgrp;
+    if (target == 0) {
+        target = lx_st_fore(wasm_proc_slot_get());
+    }
+    if (target <= 0) {
+        return (i64)(-LX64_ESRCH);
+    }
+    n = lx_sig_group_apply(target, (i64)sig);
+    if (n == 0) {
+        return (i64)(-LX64_ESRCH);
+    }
+    return (i64)n;
+}
+
+/* 取走最低的 pending & !blocked 并清位；0 = 没有可投递信号。
+ * 处置过滤（SIG_IGN/SIG_DFL/handler）由 runtime 用
+ * wasm_proc_sig_action() / wasm_proc_sig_default() 决定，内核不伪造 frame。 */
+i64 wasm_proc_sig_take(u32 slot) {
+    i32 sig = 0;
+    if (slot >= WASM_PROC_MAX) {
+        return (i64)(-WASM_EINVAL);
+    }
+    lx_sig_ensure_slot(slot);
+    g_lx64_sig_scratch = lx_st_pending(slot) & ~lx_st_blocked(slot);
+    sig = lx_sig_lowest_sig(g_lx64_sig_scratch);
+    if (sig == 0) {
+        return 0;
+    }
+    lx_st_pending_put(slot, lx_st_pending(slot) & ~lx_sig_bit((u32)sig));
+    return (i64)sig;
+}
+
+/* 槽位的 blocked 掩码。 */
+i64 wasm_proc_sig_blocked(u32 slot) {
+    if (slot >= WASM_PROC_MAX) {
+        return (i64)(-WASM_EINVAL);
+    }
+    return (i64)lx_st_blocked(slot);
+}
+
+/* pending & !blocked：runtime 的 -EINTR / 待投递探针。 */
+i64 wasm_proc_sig_pending(u32 slot) {
+    if (slot >= WASM_PROC_MAX) {
+        return (i64)(-WASM_EINVAL);
+    }
+    lx_sig_ensure_slot(slot);
+    return (i64)(lx_st_pending(slot) & ~lx_st_blocked(slot));
+}
+
+/* 槽位 sig 的 32 字节 x64 sigaction 写进内核线性内存 out_ptr。
+ * runtime 用它决定 handler/SIG_IGN/SIG_DFL、SA_RESTORER/SA_RESTART 与
+ * 进入 handler 时要额外屏蔽的 mask。 */
+i64 wasm_proc_sig_action(u32 slot, u32 sig, u32 out_ptr) {
+    if (slot >= WASM_PROC_MAX || sig < 1u || sig > 64u) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (out_ptr == 0u || lx_range_ok(out_ptr, WASM_SIGACTION_SIZE) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    lx_sig_ensure_slot(slot);
+    lx_st_u64(out_ptr, lx_st_act_handler(slot, sig));
+    lx_st_u64(out_ptr + 8u, lx_st_act_flags(slot, sig));
+    lx_st_u64(out_ptr + 16u, lx_st_act_restorer(slot, sig));
+    lx_st_u64(out_ptr + 24u, lx_st_act_mask(slot, sig));
+    return 0;
+}
+
+/* 登记槽位的 pid/pgrp/前台 pgrp；pid<=0 表示注销该槽位（清 pid/pgrp/前台
+ * 组，不清处置，复用时宿主会重新 rt_sigaction）。同一个 pid 已被别的槽位
+ * 占用 -> -EINVAL（宿主 pid 必须唯一）。 */
+i64 wasm_proc_set_ids(u32 slot, i32 pid, i32 pgrp, i32 fore_pgrp) {
+    if (slot >= WASM_PROC_MAX) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (pid < 0 || pgrp < 0 || fore_pgrp < 0) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (pid > 0) {
+        if (lx_pid_map_find(pid) >= 0 && (u32)lx_pid_map_find(pid) != slot) {
+            return (i64)(-WASM_EINVAL);
+        }
+    }
+    lx_sig_ensure_slot(slot);
+    lx_st_pid_put(slot, pid);
+    lx_st_pgrp_put(slot, pgrp);
+    lx_st_fore_put(slot, fore_pgrp);
+    lx_pid_map_rebuild();
+    return 0;
+}
+
+/* tcsetpgrp/TIOCSPGRP：只改前台进程组；pgrp==0 表示没有前台组。 */
+i64 wasm_proc_set_fore(u32 slot, i32 pgrp) {
+    if (slot >= WASM_PROC_MAX || pgrp < 0) {
+        return (i64)(-WASM_EINVAL);
+    }
+    lx_sig_ensure_slot(slot);
+    lx_st_fore_put(slot, pgrp);
+    return 0;
+}
+
+/* 默认动作：0=ignore、1=terminate、2=stop（见 lx_sig_default_kind）。
+ * runtime 在 take 到信号后按它决定"没有 handler 时"的后果。 */
+i64 wasm_proc_sig_default(u32 sig) {
+    if (sig < 1u || sig > 64u) {
+        return (i64)(-WASM_EINVAL);
+    }
+    return (i64)lx_sig_default_kind(sig);
+}
+
+/* 诊断/测试用：当前槽位 pending 位图（真实状态，含被 blocked 的）。
+ * runtime 判断 -EINTR 用 wasm_proc_sig_pending()（已扣掉 blocked）。 */
 i64 linux_sig_pending(void) {
     lx_sig_ensure();
     return (i64)g_lx64_proc.sig_pending;
@@ -1841,8 +2265,9 @@ i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     if (sysnr == 110u) {                /* getppid：没有父进程 */
         return 0;
     }
-    if (sysnr == 111u) {                /* getpgrp：唯一进程组就是 self */
-        return lx_self_pid();
+    /* getpgrp：宿主登记过 pgrp 就用它，否则回退"一个进程一个组"= self pid。 */
+    if (sysnr == 111u) {
+        return (i64)lx_slot_pgrp(wasm_proc_slot_get());
     }
     if (sysnr == 204u) {                /* sched_getaffinity */
         return lx_sched_getaffinity(a0, a1, a2);
