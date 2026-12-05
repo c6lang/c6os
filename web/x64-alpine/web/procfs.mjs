@@ -2,6 +2,106 @@
 const USER_HZ = 100;
 const PAGE_SIZE = 4096;
 
+/* ---- fixed virtual CPU ---------------------------------------------------
+ *
+ * /proc/cpuinfo describes the CPU the lift actually models, never the host.
+ * The model is the lifter's fixed CPUID table -- x64lang
+ * src/x64/lower/m1.c6 `cpuid_value`, documented in docs/semantics.md §2.10 --
+ * so the two must agree bit for bit and the same guest binary sees the same
+ * features on every host:
+ *
+ *   leaf 0        vendor "GenuineIntel", max basic leaf 1
+ *   leaf 1        EAX 0x000006f0 (family 6, model 0xf, stepping 0)
+ *                 EBX 0 (no brand string, no CLFSH line size)
+ *                 ECX 0 (no SSE3/SSSE3/SSE4/AVX/XSAVE/FMA/POPCNT/AES)
+ *                 EDX 0x07008005 = FPU(0)|DE(2)|CMOV(15)|FXSR(24)|SSE(25)|SSE2(26)
+ *   leaf 7        0
+ *   leaf 0x80000000 EAX 0x80000001 (max extended leaf), rest 0
+ *   leaf 0x80000001 EDX 0x20000800 = SYSCALL(11)|LM(29), rest 0
+ *   other leaves  0
+ *
+ * Both `cpuid` and this module therefore describe one SSE2-only, non-TSC,
+ * non-AVX x86-64 CPU: nothing here may advertise an instruction the lifter
+ * cannot decode. `tests/test-procfs.mjs` checks the flag list against these
+ * words in both directions, so the CPUID model and the strings served by
+ * /proc/cpuinfo cannot silently drift apart.
+ *
+ * Register order inside each leaf is [EAX, EBX, ECX, EDX]; unlisted leaves
+ * answer zero, exactly like the lifter's default. */
+const CPUID_LEAVES = Object.freeze({
+	0x00000000: Object.freeze([0x00000001, 0x756e6547, 0x6c65746e, 0x49656e69]),
+	0x00000001: Object.freeze([0x000006f0, 0x00000000, 0x00000000, 0x07008005]),
+	0x00000007: Object.freeze([0x00000000, 0x00000000, 0x00000000, 0x00000000]),
+	0x80000000: Object.freeze([0x80000001, 0x00000000, 0x00000000, 0x00000000]),
+	0x80000001: Object.freeze([0x00000000, 0x00000000, 0x00000000, 0x20000800]),
+});
+
+export const CPUID_REGISTERS = Object.freeze(['eax', 'ebx', 'ecx', 'edx']);
+
+export const CPUID_MODEL = Object.freeze({
+	vendorId: 'GenuineIntel',
+	maxBasicLeaf: CPUID_LEAVES[0x00000000][0],
+	maxExtendedLeaf: CPUID_LEAVES[0x80000000][0],
+	leaves: CPUID_LEAVES,
+});
+
+/* The model name has to say what this CPU *is*: a lifted virtual x86-64, not
+ * an Intel SKU. `vendor_id` above is "GenuineIntel" only because that is the
+ * byte spelling in leaf 0 (it steers vendor-branched libc code onto the SSE2
+ * baseline path); it is not a claim about real silicon. */
+const CPU_MODEL_NAME = 'c6os virtual x86-64 CPU (x64lang-lifted)';
+
+/* One entry per capability leaf bit the model sets. Order is the print order
+ * and follows Linux's capability-word order -- leaf 1 EDX (word 0), leaf 1
+ * ECX (word 1), 0x80000001 EDX (word 2), 0x80000001 ECX (word 3), ascending
+ * bit inside a word -- so `flags` is deterministic. Flag names and bit numbers
+ * are the CPUID ones; the comments name the lifter's rationale (docs/semantics.md
+ * §2.10):
+ *   fpu    leaf 1 EDX bit 0   x87 is baseline on x86-64
+ *   de     leaf 1 EDX bit 2   debugging extensions (I/O breakpoints)
+ *   cmov   leaf 1 EDX bit 15  baseline integer instruction
+ *   fxsr   leaf 1 EDX bit 24  FXSAVE/FXRSTOR, architectural on x86-64
+ *   sse    leaf 1 EDX bit 25  modelled vector subset
+ *   sse2   leaf 1 EDX bit 26  the baseline the whole lift is built on
+ *   syscall leaf 0x80000001 EDX bit 11  the ABI entry point (m1.c6 §2.10)
+ *   lm     leaf 0x80000001 EDX bit 29  long mode is the execution model
+ * Everything else stays clear: TSC(4)/MSR(5)/CX8(8)/APIC(9)/CLFSH(19)/
+ * MMX(23)/HTT(28) in leaf 1 EDX, every leaf 1 ECX bit, every leaf 7 EBX bit
+ * (FSGSBASE(0), BMI(3,8), AVX2(5), AVX512(16..)) and NX(20)/1GB(26)/
+ * RDTSCP(27) plus all of extended ECX. */
+export const CPUID_FEATURE_FLAGS = Object.freeze([
+	{ flag: 'fpu', leaf: 0x00000001, reg: 3, bit: 0 },
+	{ flag: 'de', leaf: 0x00000001, reg: 3, bit: 2 },
+	{ flag: 'cmov', leaf: 0x00000001, reg: 3, bit: 15 },
+	{ flag: 'fxsr', leaf: 0x00000001, reg: 3, bit: 24 },
+	{ flag: 'sse', leaf: 0x00000001, reg: 3, bit: 25 },
+	{ flag: 'sse2', leaf: 0x00000001, reg: 3, bit: 26 },
+	{ flag: 'syscall', leaf: 0x80000001, reg: 3, bit: 11 },
+	{ flag: 'lm', leaf: 0x80000001, reg: 3, bit: 29 },
+].map(Object.freeze));
+
+/* The CPUID word a feature bit lives in; unlisted leaves read as zero. */
+export function cpuidWord(leaf, reg) {
+	const words = CPUID_LEAVES[leaf];
+	return words ? words[reg] >>> 0 : 0;
+}
+
+/* Intel family/model/stepping decoding of leaf 1 EAX (SDM: the extended
+ * family/model fields only apply when the base field is 0xf/0x6 or 0xf). */
+function cpuIdentity() {
+	const eax = cpuidWord(0x00000001, 0);
+	const baseFamily = (eax >>> 8) & 0xf;
+	const baseModel = (eax >>> 4) & 0xf;
+	const family = baseFamily === 0xf ? baseFamily + ((eax >>> 20) & 0xff) : baseFamily;
+	const model = (baseFamily === 0x6 || baseFamily === 0xf) ? baseModel + (((eax >>> 16) & 0xf) << 4) : baseModel;
+	return { family, model, stepping: eax & 0xf };
+}
+
+function hasCpuidFeature(flag) {
+	const f = CPUID_FEATURE_FLAGS.find((e) => e.flag === flag);
+	return f ? ((cpuidWord(f.leaf, f.reg) >>> f.bit) & 1) === 1 : false;
+}
+
 function procIno(path) {
 	let h = 2166136261;
 	for (let i = 0; i < path.length; i++) {
@@ -118,6 +218,52 @@ export function createProcfs(runtime) {
 			'Slab:           0 kB',
 		].join('\n') + '\n';
 	}
+	/* /proc/cpuinfo: one processor block (the guest is single-threaded, so
+	 * there is exactly one) ended by a blank line, which is how Linux ends a
+	 * processor block and therefore how `grep -c '^processor'` counts CPUs.
+	 *
+	 * Fields are printed only when the model justifies them:
+	 *   - `cpu MHz` is omitted: a frequency would be invented, the lifter has
+	 *     no clock. `bogomips` is printed as 0.00 because Linux computes it
+	 *     from a boot calibration against a timer this model does not have --
+	 *     a visible "not measured" rather than a fabricated number.
+	 *   - `microcode` is omitted: it is MSR 0x8b, and MSR(5) is deliberately
+	 *     not advertised.
+	 *   - `cache_alignment`/`clflush size` are omitted: leaf 1 EBX bits 15:8
+	 *     (CLFLUSH line size) are zero and CLFSH(19) is clear.
+	 *   - `address sizes` is omitted: it comes from leaf 0x80000008, which is
+	 *     past the modelled max extended leaf 0x80000001, so it answers 0.
+	 *   - `physical id`/`core id`/`apicid` are omitted: there is no topology
+	 *     leaf (0xb/4) and no APIC(9) in the model. `siblings`/`cpu cores` are
+	 *     1 because the guest is exactly one processor.
+	 *   - `wp` is not a CPUID bit (it is CR0.WP); long mode implies paging and
+	 *     no lifted instruction can observe or clear CR0, so yes is the only
+	 *     value describing this guest. `fpu_exception` likewise follows from
+	 *     the x86-64 FPU exception model, not from a CPUID bit.
+	 *   - `bugs` stays empty: the c6os shim has no bug-detection database, and
+	 *     inventing spectre/meltdown rows for a host-less CPU would be noise. */
+	function cpuinfoText() {
+		const id = cpuIdentity();
+		const flags = CPUID_FEATURE_FLAGS.filter((f) => ((cpuidWord(f.leaf, f.reg) >>> f.bit) & 1) === 1).map((f) => f.flag);
+		return [
+			'processor\t: 0',
+			`vendor_id\t: ${CPUID_MODEL.vendorId}`,
+			`cpu family\t: ${id.family}`,
+			`model\t\t: ${id.model}`,
+			`model name\t: ${CPU_MODEL_NAME}`,
+			`stepping\t: ${id.stepping}`,
+			'siblings\t: 1',
+			'cpu cores\t: 1',
+			`fpu\t\t: ${hasCpuidFeature('fpu') ? 'yes' : 'no'}`,
+			'fpu_exception\t: yes',
+			`cpuid level\t: ${CPUID_MODEL.maxBasicLeaf}`,
+			'wp\t\t: yes',
+			`flags\t\t: ${flags.join(' ')}`,
+			'bugs\t\t:',
+			'bogomips\t: 0.00',
+		].join('\n') + '\n\n';
+	}
+
 	function statText() {
 		const i = info();
 		const totalTicks = Math.max(0, Math.floor(i.uptimeSec * USER_HZ));
@@ -220,7 +366,7 @@ export function createProcfs(runtime) {
 	function fileNode(path, content) { return { kind: 'file', ino: procIno(path), content }; }
 	function linkNode(path, target) { return { kind: 'link', ino: procIno(path), target }; }
 
-	const ROOT_FILES = ['uptime', 'meminfo', 'loadavg', 'version', 'stat', 'mounts'];
+	const ROOT_FILES = ['uptime', 'meminfo', 'loadavg', 'version', 'stat', 'mounts', 'cpuinfo'];
 	const PID_FILES = ['stat', 'status', 'cmdline', 'comm', 'maps'];
 	const PID_LINKS = ['exe', 'cwd', 'root'];
 
@@ -255,6 +401,7 @@ export function createProcfs(runtime) {
 					return fileNode(path, `${i.loads.map((n) => n.toFixed(2)).join(' ')} ${running}/${i.procs} ${i.lastPid}\n`);
 				}
 				case 'version': return fileNode(path, 'Linux version 6.0.0-c6os-x64 (c6os@x64lang) #1 x86_64\n');
+				case 'cpuinfo': return fileNode(path, cpuinfoText());
 				case 'stat': return fileNode(path, statText());
 				case 'mounts': return fileNode(path, 'rootfs / rootfs rw,relatime 0 0\n');
 				default: return null;

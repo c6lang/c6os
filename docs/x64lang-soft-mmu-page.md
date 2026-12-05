@@ -601,6 +601,27 @@ mprotect/fork 的块级更新（item 4/5）；item 3 主要是健壮性与 item 
 - **DNS-over-TCP**（sub-33）：`check-dns-tcp-node.mjs` **114 assertions
   PASS**，加载源 + x64/alpine 两个 bundle；覆盖 TCP 优先、DoH 回退、
   SERVFAIL、禁用、超时、ID 不匹配、无 relay、host:port、非 A/AAAA。
+- **`/proc/cpuinfo`**（页面 procfs）：`web/x64-alpine/web/procfs.mjs` 新增
+  `/proc/cpuinfo`（同时加入 `ROOT_FILES`，`/proc` 目录里是 `d_type=8`）。
+  内容取自 x64lang 的**固定虚拟 CPU 模型**（`src/x64/lower/m1.c6` 的
+  `cpuid_value`，`docs/semantics.md` §2.10），不是宿主探测：厂商
+  `GenuineIntel`、最大基本叶 1、最大扩展叶 `0x80000001`、叶 1
+  `EAX=0x000006f0`（family 6 / model 0xf / stepping 0）、`EDX=0x07008005`
+  （`FPU|DE|CMOV|FXSR|SSE|SSE2`）、叶 7 全 0、扩展 `EDX=0x20000800`
+  （`SYSCALL|LM`）。单处理器，`flags` 恰好是
+  `fpu de cmov fxsr sse sse2 syscall lm`；`TSC`/`MSR`/`CX8`/`APIC`/`CLFSH`/
+  `MMX`/`HTT` 与 `SSE3`/`SSSE3`/`SSE4`/`AVX`/`AVX2`/`FMA`/`FSGSBASE` 不声明
+  （声明了库代码就会走进提升器解码不了的路径）。`cpu MHz` 不输出（模型没有
+  时钟）、`bogomips` 固定 `0.00`（"未测量"，不是频率）、`microcode` 不输出
+  （MSR 位为 0）、`cache_alignment` 不输出（叶 1 `EBX[15:8]`=0 且 `CLFSH`=0）、
+  `address sizes` 不输出（叶 `0x80000008` 超出最大扩展叶，答 0）、`bugs` 为空。
+  文件 `0444`，任何进程可读。校验：`tests/test-procfs.mjs`（字节级全文 +
+  每个 flag 与模型 CPUID 位双向断言 + `TSC`/向量/`FSGSBASE` deny-list）、
+  `tests/check-cpuinfo-node.mjs`（页面栈 guest：`cat /proc/cpuinfo` 字节相同、
+  `head -n 3`、`grep -c '^processor'`=1、`grep -q sse2` 成功、`grep -q avx`/
+  `grep -q tsc` 退出码 1）。注：`busybox-sh-uya.wasm` 没有编译 `nproc`
+  applet，nproc 规则用 `grep -c '^processor'` 覆盖；busybox `head` 不支持
+  GNU 的 `-3` 简写，用 `-n 3`。
 - **resolv.conf/curl/profile**（sub-28）：`check-shell-netfs-node.mjs` PASS；
   `/etc/resolv.conf`=nameserver 127.0.0.1、`/usr/bin/curl` 可执行、
   `/etc/profile.d/c6os-curl.sh` 提供 `curl()`；同时实现 shebang 脚本 exec
