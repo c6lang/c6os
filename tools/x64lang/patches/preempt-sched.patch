@@ -1,0 +1,1156 @@
+diff -ruN x64lang-flat/scripts/build-wasm.sh x64lang-preempt/scripts/build-wasm.sh
+--- x64lang-flat/scripts/build-wasm.sh	2026-12-04 00:03:12.208413604 +0800
++++ x64lang-preempt/scripts/build-wasm.sh	2026-12-05 15:14:27.856802702 +0800
+@@ -54,6 +54,7 @@
+ NATIVE=0
+ LINUX_ABI=0
+ SOFT_MMU=0
++PREEMPT=0
+ TARGET=
+ TARGET_SET=
+ INPUT=
+@@ -81,6 +82,12 @@
+   --linux-abi   wasm32-only variant with one import: linux.syscall
+                 (replaces the ten env.__x64_host_* services; needs no host)
+   --soft-mmu    opt-in software-MMU build (page tables, mprotect, COW)
++  --preempt     lift preemption points + the flat call stack and link the
++                scheduler core (-DX64_PREEMPT=1 -DX64_FLAT_CALL=1 -mtail-call)
++  --preempt-quantum N / --preempt-wall K
++                pass the budget knobs to the lifter (implies --preempt)
++  --lift-all    lift every STT_FUNC, not only what is reachable from the entry
++                (a preemptive task entry is only dispatchable if it was lifted)
+   --target <triple>
+                 cross-link the native reference (needs --native), e.g.
+                 aarch64-linux-gnu or riscv64-linux-gnu
+@@ -149,6 +156,33 @@
+         SOFT_MMU=1
+         shift
+         ;;
++    --preempt)
++        PREEMPT=1
++        add_lift "--preempt" ""
++        shift
++        ;;
++    --lift-all)
++        add_lift "--lift-all" ""
++        shift
++        ;;
++    --preempt-quantum)
++        if [ $# -lt 2 ]; then
++            echo "build-wasm.sh: --preempt-quantum needs a count" >&2
++            exit 2
++        fi
++        PREEMPT=1
++        add_lift "--preempt-quantum" "$2"
++        shift 2
++        ;;
++    --preempt-wall)
++        if [ $# -lt 2 ]; then
++            echo "build-wasm.sh: --preempt-wall needs a count" >&2
++            exit 2
++        fi
++        PREEMPT=1
++        add_lift "--preempt-wall" "$2"
++        shift 2
++        ;;
+     --target)
+         if [ $# -lt 2 ]; then
+             echo "build-wasm.sh: --target needs a triple" >&2
+@@ -215,6 +249,15 @@
+ if [ "$LINUX_ABI" -eq 1 ]; then
+     add_cc -DX64_LINUX_ABI=1
+ fi
++if [ "$PREEMPT" -eq 1 ]; then
++    if [ "$NATIVE" -eq 1 ]; then
++        echo "build-wasm.sh: --preempt is a wasm32 scheduler build" >&2
++        exit 2
++    fi
++    add_cc -DX64_PREEMPT=1
++    add_cc -DX64_FLAT_CALL=1
++    add_cc -mtail-call
++fi
+ if [ "$SOFT_MMU" -eq 1 ]; then
+     add_cc -DX64_SOFT_MMU=1
+     EXTRA_C="$ROOT/wasm/x64_mmu.c
+diff -ruN x64lang-flat/src/main.c6 x64lang-preempt/src/main.c6
+--- x64lang-flat/src/main.c6	2026-12-04 00:01:20.878623303 +0800
++++ x64lang-preempt/src/main.c6	2026-12-05 14:50:17.371911904 +0800
+@@ -46,6 +46,13 @@
+     bool lift_all;
+     /* X2d opt-in: emit the software-MMU access path. */
+     bool soft_mmu;
++    /* Preemptive scheduling of the lifted guest: emit the budget check at
++     * loop back edges, `rep` loop heads and lifted function entries, and
++     * force the flat call stack (a preemption point has to return to the
++     * scheduler, which needs a frame-free call chain). */
++    bool preempt;
++    u32 preempt_quantum;
++    u32 preempt_wall;
+     bool no_cache;
+     bool done;      /* --version, --help or --notice already produced output */
+ };
+@@ -58,6 +65,7 @@
+     printf("usage: x64lang <exe> [-o <out.ll>] [--lib <path>]... [--lib-path <dir>]...\n");
+     printf("               [--lift-all] [--dump-ir] [--stats] [--dump-symbols]\n");
+     printf("               [--cache-dir <dir>] [--no-cache]\n");
++    printf("               [--preempt [--preempt-quantum N] [--preempt-wall K]]\n");
+     printf("\n");
+     printf("options:\n");
+     printf("  -o <path>        write the lifted LLVM IR to <path> (optional with --dump-ir)\n");
+@@ -70,6 +78,11 @@
+     printf("  --stats          print one lift-statistics line to stderr\n");
+     printf("  --dump-symbols   print each module's header, sections and symbols\n");
+     printf("  --cache-dir <dir> enable the on-disk lift cache under <dir> (off by default)\n");
++    printf("  --preempt        emit preemption points (loop back edges, rep loop heads,\n");
++    printf("                   lifted function entries) and force the flat call stack;\n");
++    printf("                   needs a runtime built with -DX64_PREEMPT=1 and a scheduler\n");
++    printf("  --preempt-quantum N  preemption points per quantum (default 20000)\n");
++    printf("  --preempt-wall K ask the runtime for wall-time preemption every K points\n");
+     printf("  --no-cache       never read, write or delete lift-cache entries\n");
+     printf("  --version        print the version and exit\n");
+     printf("  --notice         print license/limits and exit\n");
+@@ -327,6 +340,43 @@
+             i++;
+             continue;
+         }
++        if (strcmp(arg, "--preempt") == 0) {
++            c->preempt = 1;
++            i++;
++            continue;
++        }
++        if (strcmp(arg, "--preempt-quantum") == 0) {
++            int rc = need_arg(argc, i, "--preempt-quantum", "a count");
++            if (rc != 0)
++                return rc;
++            long v = strtol(argv[i + 1], 0, 10);
++            if (v <= 0 || v > 1000000000L) {
++                fprintf(stderr,
++                        "x64lang: --preempt-quantum needs a positive count, got '%s'\n",
++                        argv[i + 1]);
++                return 2;
++            }
++            c->preempt = 1;
++            c->preempt_quantum = (u32)v;
++            i += 2;
++            continue;
++        }
++        if (strcmp(arg, "--preempt-wall") == 0) {
++            int rc = need_arg(argc, i, "--preempt-wall", "a count");
++            if (rc != 0)
++                return rc;
++            long v = strtol(argv[i + 1], 0, 10);
++            if (v <= 0 || v > 1000000000L) {
++                fprintf(stderr,
++                        "x64lang: --preempt-wall needs a positive count, got '%s'\n",
++                        argv[i + 1]);
++                return 2;
++            }
++            c->preempt = 1;
++            c->preempt_wall = (u32)v;
++            i += 2;
++            continue;
++        }
+         if (strcmp(arg, "-o") == 0) {
+             int rc = need_arg(argc, i, "-o", "a path");
+             if (rc != 0)
+@@ -1091,7 +1141,9 @@
+      * (program, --lib, contents, --lift-all) always addresses one entry. */
+     struct Cache cc = {0};
+     defer cache_release(&cc);
+-    bool cache_on = c->cache_dir != 0 && !c->no_cache;
++    /* A --preempt module is a different artifact, and the cache key does not
++     * know about the flag: never serve or store one under the other's key. */
++    bool cache_on = c->cache_dir != 0 && !c->no_cache && !c->preempt;
+     int state = CACHE_OFF;
+     if (cache_on && !cache_prepare(&cc, c->cache_dir, &lk, c->lift_all,
+                                    c->soft_mmu)) {
+@@ -1113,6 +1165,14 @@
+         ir_len = cc.ll_size;
+     } else {
+         x64.lift.set_soft_mmu(c->soft_mmu);
++        if (c->preempt) {
++            /* The on-disk cache key does not know about --preempt, and a
++             * preempt-enabled module is a different artifact: disable the
++             * cache instead of returning non-preemptible IR under the wrong
++             * key. */
++            cache_on = 0;
++            x64.machine.set_preempt(c->preempt_quantum, c->preempt_wall);
++        }
+         x64.lift.lift_program(&lk, &buf, c->input, c->lift_all, &st) catch ex {
+             return fail_input(c->input, "cannot lift", ex.msg);
+         };
+diff -ruN x64lang-flat/src/x64/lift/dispatch.c6 x64lang-preempt/src/x64/lift/dispatch.c6
+--- x64lang-flat/src/x64/lift/dispatch.c6	2026-12-05 15:24:56.518522875 +0800
++++ x64lang-preempt/src/x64/lift/dispatch.c6	2026-12-05 14:52:48.237676405 +0800
+@@ -379,6 +379,24 @@
+      * the callee address is in rip before the first block runs, so the entry
+      * switch resumes at the symbol's own label. */
+     try x64.machine.emit_set_rip(l, f->addr);
++    if (x64.machine.preempt_enabled()) {
++        /* --preempt: hand the initialised context to the preemptive
++         * scheduler instead of calling the guest entry directly. Task 0 is
++         * the process entry; @x64_sched_enter runs the round robin, and a
++         * preemption point abandons this wasm frame and resumes at a
++         * dispatcher row, so the guest's %st must not be the only copy of the
++         * context. The scheduler copies it into its task pool first. */
++        u32 rv = x64.machine.tnew(l);
++        try ir.put(l->out, f"  {ir.ref_tmp(rv)} = call i64 @x64_sched_enter(i64 ");
++        try ir.put(l->out, f"{ir.ref_u64(f->addr)}, ptr %st)");
++        try x64.machine.line(l, "");
++        try x64.machine.line(l, "  call void @x64_fini_program()");
++        try x64.machine.line(l, f"  ret i64 {ir.ref_tmp(rv)}");
++        try x64.machine.line(l, "}");
++        try x64.machine.line(l, "");
++        try x64.machine.line(l, "attributes #0 = { \"stackrealign\" }");
++        return 0;
++    }
+     try ir.put(l->out, "  call void @");
+     try ir.put(l->out, name);
+     try x64.machine.line(l, "(ptr %st)");
+@@ -494,6 +512,34 @@
+      * would otherwise leave a basic block with no instruction at all. */
+     try x64.machine.line(l, f"  br label %x64entryok{eid}");
+     try x64.machine.line(l, f"x64entryok{eid}:");
++    /* The dispatcher preemption point. Every guest call and every flattened
++     * guest `ret` resumes through a lifted function entry block (the ret's
++     * continuation is a block leader of its owning function), so this one
++     * check covers call-heavy code that runs for a long time without a loop.
++     * %st.rip already holds the resume pc here, so a yield does not rewrite
++     * it; a runtime-initiated entry (signal handler, init/fini) answers 0 and
++     * continues in place. */
++    if (x64.machine.preempt_enabled()) {
++        /* Only a guest frame (expected != 0) may be left here. A frame the
++         * runtime entered itself -- the process entry, a signal handler, an
++         * init/fini or an IFUNC resolver -- has expected == 0, and its caller
++         * is C code that is waiting for the call to return normally, so a
++         * `ret void` would look like "the callee ran". The `guest_frame` value
++         * is the same i1 the call-ABI check just computed, so the guard costs
++         * one branch. */
++        u32 gid = x64.machine.tnew(l);
++        char gchk[MAX_NAME] = {0};
++        char gbody[MAX_NAME] = {0};
++        snprintf(gchk, sizeof(gchk), "x64gchk%u", gid);
++        snprintf(gbody, sizeof(gbody), "x64gbody%u", gid);
++        try ir.put(l->out, f"  br i1 {ir.ref_tmp(guest_frame)}, label %{gchk},");
++        try x64.machine.line(l, f" label %{gbody}");
++        try x64.machine.line(l, f"{gchk}:");
++        try x64.machine.emit_preempt_check_to(l, 0, 0, gbody);
++        try x64.machine.line(l, f"{gbody}:");
++        if (x64.machine.preempt_wall() != 0)
++            try x64.machine.emit_preempt_wall_check(l, 0, 0);
++    }
+     try x64.machine.line(l, f"  switch i64 {ir.ref_tmp(pc)}, label %{ir.ref_label(l->insns[0].addr)} [");
+     u32 li = 0;
+     while (li < l->ninsn) {
+@@ -528,6 +574,15 @@
+             try x64.machine.line(l, f"{ir.ref_label(ins->addr)}:");
+             try ir.put(l->out, f"  store i64 {ir.ref_u64(ins->addr)},");
+             try x64.machine.line(l, f" ptr {ir.ref_tmp(l->fr.rip_p)}");
++            /* The loop-back-edge preemption point. The leader prologue has
++             * already published its own address in %st.rip, so the slow path
++             * needs no second store. */
++            if (x64.machine.preempt_enabled() && l->preempt_at != 0
++                && l->preempt_at[i]) {
++                try x64.machine.emit_preempt_check(l, ins->addr, 0);
++                if (x64.machine.preempt_wall() != 0)
++                    try x64.machine.emit_preempt_wall_check(l, ins->addr, 0);
++            }
+             open = 1;
+         }
+         try x64.lower.emit_insn(l, ins);
+@@ -639,6 +694,16 @@
+     if (leaders == 0)
+         return err(x64.machine.OOM, diag.plain("out of memory for the block leaders"));
+     defer free(leaders);
++    /* --preempt only: the back-edge preemption-point flags, one per decoded
++     * instruction, same capacity as the leaders. */
++    bool *preempt_at = 0;
++    if (x64.machine.preempt_enabled()) {
++        preempt_at = calloc((usize)insn_cap, sizeof(bool));
++        if (preempt_at == 0)
++            return err(x64.machine.OOM,
++                       diag.plain("out of memory for the preemption points"));
++        defer free(preempt_at);
++    }
+     Fixup *fixups = calloc((usize)insn_cap, sizeof(Fixup));
+     if (fixups == 0)
+         return err(x64.machine.OOM, diag.plain("out of memory for the fixup table"));
+@@ -657,6 +722,7 @@
+     defer free(p->skips);
+     Lifter l = {0};
+     try lf_init_prog(p, lk, out, &l, insns, leaders, fixups);
++    l.preempt_at = preempt_at;
+     p->lift_all = lift_all;
+     try lf_collect_entry(p);
+     try lf_discover(p, lift_all);
+diff -ruN x64lang-flat/src/x64/lift/scan.c6 x64lang-preempt/src/x64/lift/scan.c6
+--- x64lang-flat/src/x64/lift/scan.c6	2026-12-05 15:24:56.518522875 +0800
++++ x64lang-preempt/src/x64/lift/scan.c6	2026-12-05 14:49:35.982974282 +0800
+@@ -393,6 +393,39 @@
+         }
+         i++;
+     }
++    /* --preempt: record the block leaders a backward edge targets (the loop
++     * back edges) and promote each lowered `rep` loop to its own block. Both
++     * are legal preemption points: the leader's prologue stores its own
++     * address in %st.rip before the check, and a rep loop writes rcx/rsi/rdi
++     * plus the flags word back to %st on every iteration, so re-entering at
++     * the instruction address resumes the loop exactly where it stopped. */
++    if (l->preempt_at != 0) {
++        u32 k = 0;
++        while (k < l->ninsn) {
++            l->preempt_at[k] = 0;
++            k++;
++        }
++        k = 0;
++        while (k < l->ninsn) {
++            Insn *ins = &l->insns[k];
++            if ((ins->mnem == M_JMP || ins->mnem == M_JCC
++                 || ins->mnem == M_JRCXZ || ins->mnem == M_XBEGIN)
++                && ins->dst.kind == K_REL) {
++                isize ti = x64.machine.find_insn(l, (u64)ins->dst.disp);
++                /* A backward edge to a decoded instruction of this function is
++                 * a loop back edge; forward edges and cross-function tail
++                 * jumps are not (they end a block, they do not repeat it). */
++                if (ti >= 0 && (u32)ti <= k)
++                    l->preempt_at[(u32)ti] = 1;
++            }
++            if (ins->rep != 0
++                && (ins->mnem == M_MOVS || ins->mnem == M_STOS
++                    || ins->mnem == M_LODS || ins->mnem == M_CMPS
++                    || ins->mnem == M_SCAS))
++                l->leaders[k] = 1;
++            k++;
++        }
++    }
+     return 0;
+ }
+ 
+diff -ruN x64lang-flat/src/x64/lift.c6 x64lang-preempt/src/x64/lift.c6
+--- x64lang-flat/src/x64/lift.c6	2026-12-05 15:24:56.519522874 +0800
++++ x64lang-preempt/src/x64/lift.c6	2026-12-05 15:21:25.974659717 +0800
+@@ -278,7 +278,14 @@
+      * check or restore. It is appended for the same reason as members 5..10. */
+     try x64.machine.line(l, "%x64.state = type { [16 x i64], i64, i64, i64, i64,");
+     try x64.machine.line(l, "                            [16 x i128], [8 x i128], i64, i64, i64,");
+-    try x64.machine.line(l, "                            i64, i64 }");
++    /* Member 12 (ret_top) exists only in flat-call mode, where the return stack
++     * is per task and its top must live in the context a switch saves. Every
++     * other build keeps the exact 12-member layout, so its IR -- and therefore
++     * every released artifact -- is byte-for-byte what it was. */
++    if (x64.machine.flat_call_enabled())
++        try x64.machine.line(l, "                            i64, i64, i64 }");
++    else
++        try x64.machine.line(l, "                            i64, i64 }");
+     try x64.machine.line(l, "");
+     try x64.machine.line(l, f"@x64_mem = global [{e->image_size} x i8] zeroinitializer, align 16");
+     i = 1;
+@@ -294,12 +301,33 @@
+     try ir.put(l->out, f"@x64_stack = global [{ir.ref_u64(stack_glob_size)} x i8]");
+     try x64.machine.line(l, " zeroinitializer, align 16");
+     if (x64.machine.flat_call_enabled()) {
+-        /* The explicit return stack of the flat model (x64.machine): slot 0 is
+-         * the depth, slots 1.. are the per-depth expected return addresses.
+-         * Linear memory, so a fork snapshot copies it with the rest. */
+-        int ret_n = 262145;
++        /* The explicit return stack of the flat model (x64.machine): one slice
++         * of 262144 entries per preemptible task; the task's next free index
++         * lives in %x64.state member 12, so a task switch leaves every other
++         * task's chain untouched. Linear memory, so a fork snapshot copies it
++         * with the rest. */
++        int ret_n = 65536 * 8;
+         try ir.put(l->out, f"@x64_retstack = global [{ret_n} x i64]");
+         try x64.machine.line(l, " zeroinitializer, align 16");
++        try x64.machine.line(l, "@x64_retstack_stride = global i64 65536, align 8");
++    }
++    if (x64.machine.preempt_enabled()) {
++        /* The instruction budget, as a plain module global: the emitted check
++         * is one load + add + store + compare + branch, and the runtime resets
++         * it (and reads it as the quantum) through these symbols. External
++         * linkage on purpose -- LLVM must not forward a stored value across
++         * the call to @__x64_preempt, which is what makes the reset visible.
++         *
++         * The wall cell is the second counter: every N preemption points the
++         * emitted code asks the runtime whether the wall deadline expired. */
++        try ir.put(l->out, f"@x64_quantum = global i64 {ir.ref_u64((u64)x64.machine.preempt_quantum())}");
++        try x64.machine.line(l, ", align 8");
++        try ir.put(l->out, f"@x64_quantum_wall = global i64 {ir.ref_u64((u64)x64.machine.preempt_wall())}");
++        try x64.machine.line(l, ", align 8");
++        try x64.machine.line(l, "declare i32 @__x64_preempt(ptr)");
++        try x64.machine.line(l, "declare i64 @x64_sched_enter(i64, ptr)");
++        if (x64.machine.preempt_wall() != 0)
++            try x64.machine.line(l, "declare i32 @__x64_preempt_wall(ptr)");
+     }
+     try ir.put(l->out, f"@x64_heap = global [{(int)HEAP_SIZE} x i8]");
+     try x64.machine.line(l, " zeroinitializer, align 16");
+diff -ruN x64lang-flat/src/x64/lower/string.c6 x64lang-preempt/src/x64/lower/string.c6
+--- x64lang-flat/src/x64/lower/string.c6	2026-12-02 08:04:00.006317125 +0800
++++ x64lang-preempt/src/x64/lower/string.c6	2026-12-05 14:50:17.371911904 +0800
+@@ -175,6 +175,17 @@
+     try ir.put(l->out, f"  br i1 {r_tmp(zero)}, label %rep_done{ir.ref_hex(a, 16)},");
+     try x64.machine.line(l, f" label %rep_body{ir.ref_hex(a, 16)}");
+     try x64.machine.line(l, f"rep_body{ir.ref_hex(a, 16)}:");
++    /* --preempt: a `rep movsb`-style instruction is one guest instruction that
++     * can run for a long time; the lifter lowers it to a wasm loop, and the
++     * loop head is a legal preemption point because every iteration reloads
++     * rcx/rsi/rdi and the flags from %st and writes them back. On a yield the
++     * resume pc is the instruction's own address (a block leader in preempt
++     * mode), whose guard re-tests rcx and then re-enters this loop head. */
++    if (x64.machine.preempt_enabled()) {
++        try x64.machine.emit_preempt_check(l, a, 1);
++        if (x64.machine.preempt_wall() != 0)
++            try x64.machine.emit_preempt_wall_check(l, a, 1);
++    }
+     try str_step(l, ins);
+     /* RCX is decremented after the element, so the counter is architectural
+      * even when a comparison ends the loop early. */
+diff -ruN x64lang-flat/src/x64/machine.c6 x64lang-preempt/src/x64/machine.c6
+--- x64lang-flat/src/x64/machine.c6	2026-12-05 15:24:56.519522874 +0800
++++ x64lang-preempt/src/x64/machine.c6	2026-12-05 14:52:36.449695214 +0800
+@@ -223,6 +223,10 @@
+     Fixup *fixups;
+     u32 nfixup;
+     u32 nmod;
++    /* --preempt: one flag per decoded instruction, 1 when that instruction is
++     * a block leader a backward edge targets (x64.lift.lf_mark_leaders). Same
++     * capacity as `leaders`; null in a build without --preempt. */
++    bool *preempt_at;
+ };
+ 
+ /* ---- small helpers ------------------------------------------------------- */
+@@ -2061,6 +2065,10 @@
+  */
+ enum RetState {
+     RET_EXPECTED_MEMBER = 11,
++    /* Member 12: the task's next free @x64_retstack slot (see RETSTACK_MAX).
++     * Appended after member 11 so every existing member index -- and the
++     * runtime's 584-byte x64_sig_state mirror -- keeps its offset. */
++    RET_TOP_MEMBER = 12,
+     /* Reasons appended to docs/semantics.md 12.12. They are deterministic
+      * traps, never an alignment fudge: a broken call frame is a guest bug and
+      * must not be papered over by masking %rsp. */
+@@ -2138,10 +2146,26 @@
+  * snapshotted address space, needs no runtime struct change, and survives the
+  * copy. A real conversion should size it from STACK_SIZE and range-check the
+  * depth instead of trusting the guest stack bound. */
+-#define RETSTACK_MAX 262144
++#define RETSTACK_MAX 65536
++/* One retstack slice per preemptible task, so a task switch is a pointer swap
++ * instead of an O(depth) save/restore. Task k owns slots
++ * [k*RETSTACK_MAX, (k+1)*RETSTACK_MAX); the current top index lives in
++ * %x64.state member 12 (RET_TOP_MEMBER), which makes it per-task, fork-
++ * snapshottable and part of the copied context for free. */
++#define RETSTACK_TASKS 8
++/* LLVM global names the runtime reads (external linkage, one definition).
++ * c6c does not macro-expand inside an f-string interpolation, so these are
++ * real const objects, not #defines. */
++static const char *const RETSTACK_GLOBAL = "@x64_retstack";
++static const char *const RETSTACK_STRIDE_GLOBAL = "@x64_retstack_stride";
++static const char *const QUANTUM_GLOBAL = "@x64_quantum";
++static const char *const QUANTUM_WALL_GLOBAL = "@x64_quantum_wall";
+ 
+ static bool flat_call_mode;
+ static bool flat_call_read;
++static bool preempt_mode;
++static u32 preempt_quantum_value = 20000;
++static u32 preempt_wall_period;
+ 
+ /* Read once: main() never changes its environment. */
+ bool flat_call_enabled(void)
+@@ -2151,17 +2175,47 @@
+         flat_call_mode = (v != 0 && v[0] == '1');
+         flat_call_read = 1;
+     }
+-    return flat_call_mode;
++    /* --preempt needs the flat call stack: only a frame-free call chain can
++     * return all the way to the scheduler from a mid-function preemption
++     * point. Requiring the flag instead of silently enabling flat would make
++     * --preempt a no-op on a nested build, so it implies flat. */
++    return flat_call_mode || preempt_mode;
+ }
+ 
+-/* Address of @x64_retstack[0], the depth slot (a literal index, not a temp
+- * name). */
+-static u32!error retstack_depth_ptr(Lifter *l)
++/* main.c6 --preempt / --preempt-quantum / --preempt-wall. Idempotent; main()
++ * calls it once after argument parsing. */
++void set_preempt(u32 quantum, u32 wall)
++{
++    preempt_mode = 1;
++    if (quantum != 0)
++        preempt_quantum_value = quantum;
++    preempt_wall_period = wall;
++}
++
++bool preempt_enabled(void)
++{
++    return preempt_mode;
++}
++
++u32 preempt_quantum(void)
++{
++    return preempt_quantum_value;
++}
++
++u32 preempt_wall(void)
++{
++    return preempt_wall_period;
++}
++
++/* Address of %st.ret_top (member 12): the task's next free retstack index.
++ * It lives in the state, not in slot 0 of the array, so two tasks can be in
++ * flight without their call chains colliding, and a fork snapshot or a task
++ * switch carries it with the rest of the context. */
++static u32!error retstack_top_ptr(Lifter *l)
+ {
+-    int n = RETSTACK_MAX + 1;
+     u32 p = tnew(l);
+-    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr [{n} x i64],");
+-    try line(l, " ptr @x64_retstack, i64 0, i64 0");
++    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr %x64.state, ptr %st,");
++    try line(l, f" i32 0, i32 {(int)RET_TOP_MEMBER}");
+     return p;
+ }
+ 
+@@ -2169,19 +2223,19 @@
+  * so every use must agree on RETSTACK_MAX. */
+ static u32!error retstack_slot(Lifter *l, u32 idx)
+ {
+-    int n = RETSTACK_MAX + 1;
++    int n = RETSTACK_MAX * RETSTACK_TASKS;
+     u32 p = tnew(l);
+     try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr [{n} x i64],");
+-    try line(l, f" ptr @x64_retstack, i64 0, i64 {ir.ref_tmp(idx)}");
++    try line(l, f" ptr {RETSTACK_GLOBAL}, i64 0, i64 {ir.ref_tmp(idx)}");
+     return p;
+ }
+ 
+-/* Push the caller's expected return address (member 11) and bump the depth.
++/* Push the caller's expected return address (member 11) and bump the top.
+  * Must run *before* the call site stores the callee's expected value. */
+ void!error retstack_push(Lifter *l)
+ {
+     u32 ev = try load_expected(l);
+-    u32 dp = try retstack_depth_ptr(l);
++    u32 dp = try retstack_top_ptr(l);
+     u32 dv = tnew(l);
+     try line(l, f"  {ir.ref_tmp(dv)} = load i64, ptr {ir.ref_tmp(dp)}");
+     /* The entry belongs to the *caller's* depth: frame d saves its own
+@@ -2198,7 +2252,7 @@
+  * step the wasm call used to give the caller for free. */
+ void!error retstack_pop(Lifter *l)
+ {
+-    u32 dp = try retstack_depth_ptr(l);
++    u32 dp = try retstack_top_ptr(l);
+     u32 dv = tnew(l);
+     try line(l, f"  {ir.ref_tmp(dv)} = load i64, ptr {ir.ref_tmp(dp)}");
+     u32 nd = tnew(l);
+@@ -2210,6 +2264,120 @@
+     try line(l, f"  store i64 {ir.ref_tmp(nd)}, ptr {ir.ref_tmp(dp)}");
+ }
+ 
++/* ---- preemption point -----------------------------------------------------
++ *
++ * Emitted at: (a) every block leader that is the target of a backward edge
++ * (x64.lift.lf_mark_leaders records them in Lifter.preempt_at), (b) the head
++ * of every lowered `rep` loop (x64.lower.emit_str_rep), and (c) every lifted
++ * function's entry block, right before its %st.rip switch -- the dispatcher
++ * check, because every guest call/ret lands in a function entry.
++ *
++ * The check must not perturb the guest: it touches one i64 global and fresh
++ * SSA temporaries, never a guest register or the flags word. `label_emitted`
++ * says the guest block label (or `rep_body…`) was already printed, so branch
++ * targets land on the check; the body then continues in a new block after the
++ * slow path. `resume` is where %st.rip must point for a later resume; it is
++ * NOT stored when the block leader prologue already stored it (every leader
++ * does) -- `store_rip` is only set for the rep loop head, which is mid-block.
++ *
++ * Slow-path shape (only on budget exhaustion):
++ *
++ *     %y = call i32 @__x64_preempt(ptr %st)
++ *     %zero = icmp eq i32 %y, 0
++ *     br %zero, label %body, label %yield
++ *   yield:
++ *     ret void                 ; flat call stack: returns to the scheduler
++ *
++ * The return value matters: a runtime-initiated entry (signal handler frame,
++ * init/fini, a PLT alias) may not abandon its wasm frame, so the hook answers
++ * 0 and the guest continues in place. */
++void!error emit_preempt_check_to(Lifter *l, u64 resume, bool store_rip,
++                                 const char *body)
++{
++    u32 q = tnew(l);
++    try line(l, f"  {ir.ref_tmp(q)} = load i64, ptr {QUANTUM_GLOBAL}");
++    u32 n = tnew(l);
++    try line(l, f"  {ir.ref_tmp(n)} = add i64 {ir.ref_tmp(q)}, -1");
++    try line(l, f"  store i64 {ir.ref_tmp(n)}, ptr {QUANTUM_GLOBAL}");
++    u32 z = tnew(l);
++    try line(l, f"  {ir.ref_tmp(z)} = icmp eq i64 {ir.ref_tmp(n)}, 0");
++    u32 p = tnew(l);
++    char pre[MAX_NAME] = {0};
++    char yld[MAX_NAME] = {0};
++    snprintf(pre, sizeof(pre), "x64pre%u", p);
++    snprintf(yld, sizeof(yld), "x64pyield%u", p);
++    /* The fast path nests inside the body block: one extra branch on the
++     * common path is what keeps the slow path off it. */
++    try ir.put(l->out, f"  br i1 {ir.ref_tmp(z)}, label %{pre},");
++    try line(l, f" label %{body}");
++    try line(l, f"{pre}:");
++    if (store_rip) {
++        try ir.put(l->out, f"  store i64 {ir.ref_u64(resume)},");
++        try line(l, f" ptr {ir.ref_tmp(l->fr.rip_p)}");
++    }
++    u32 y = tnew(l);
++    try line(l, f"  {ir.ref_tmp(y)} = call i32 @__x64_preempt(ptr %st)");
++    u32 yz = tnew(l);
++    try line(l, f"  {ir.ref_tmp(yz)} = icmp eq i32 {ir.ref_tmp(y)}, 0");
++    try ir.put(l->out, f"  br i1 {ir.ref_tmp(yz)}, label %{body},");
++    try line(l, f" label %{yld}");
++    try line(l, f"{yld}:");
++    try line(l, "  ret void");
++}
++
++void!error emit_preempt_check(Lifter *l, u64 resume, bool store_rip)
++{
++    u32 id = tnew(l);
++    char body[MAX_NAME] = {0};
++    snprintf(body, sizeof(body), "x64pbody%u", id);
++    try emit_preempt_check_to(l, resume, store_rip, body);
++    try line(l, f"{body}:");
++}
++
++/* The wall-clock refinement: every `period` preemption points, ask the runtime
++ * whether the task's wall deadline has expired. One extra decrement + branch,
++ * only when --preempt-wall was given. Same yield shape as above. */
++void!error emit_preempt_wall_check_to(Lifter *l, u64 resume, bool store_rip,
++                                      const char *body)
++{
++    u32 w = tnew(l);
++    try line(l, f"  {ir.ref_tmp(w)} = load i64, ptr {QUANTUM_WALL_GLOBAL}");
++    u32 n = tnew(l);
++    try line(l, f"  {ir.ref_tmp(n)} = add i64 {ir.ref_tmp(w)}, -1");
++    try line(l, f"  store i64 {ir.ref_tmp(n)}, ptr {QUANTUM_WALL_GLOBAL}");
++    u32 z = tnew(l);
++    try line(l, f"  {ir.ref_tmp(z)} = icmp eq i64 {ir.ref_tmp(n)}, 0");
++    u32 p = tnew(l);
++    char pre[MAX_NAME] = {0};
++    char yld[MAX_NAME] = {0};
++    snprintf(pre, sizeof(pre), "x64wpre%u", p);
++    snprintf(yld, sizeof(yld), "x64wyield%u", p);
++    try ir.put(l->out, f"  br i1 {ir.ref_tmp(z)}, label %{pre},");
++    try line(l, f" label %{body}");
++    try line(l, f"{pre}:");
++    if (store_rip) {
++        try ir.put(l->out, f"  store i64 {ir.ref_u64(resume)},");
++        try line(l, f" ptr {ir.ref_tmp(l->fr.rip_p)}");
++    }
++    u32 y = tnew(l);
++    try line(l, f"  {ir.ref_tmp(y)} = call i32 @__x64_preempt_wall(ptr %st)");
++    u32 yz = tnew(l);
++    try line(l, f"  {ir.ref_tmp(yz)} = icmp eq i32 {ir.ref_tmp(y)}, 0");
++    try ir.put(l->out, f"  br i1 {ir.ref_tmp(yz)}, label %{body},");
++    try line(l, f" label %{yld}");
++    try line(l, f"{yld}:");
++    try line(l, "  ret void");
++}
++
++void!error emit_preempt_wall_check(Lifter *l, u64 resume, bool store_rip)
++{
++    u32 id = tnew(l);
++    char body[MAX_NAME] = {0};
++    snprintf(body, sizeof(body), "x64wbody%u", id);
++    try emit_preempt_wall_check_to(l, resume, store_rip, body);
++    try line(l, f"{body}:");
++}
++
+ /* Close a flattened call site: `musttail call ...` must be the last
+  * instruction before `ret void`. LLVM 19.1.4 silently downgrades a musttail
+  * that is not in exact tail position (the check is an assert in an assertions-
+diff -ruN x64lang-flat/wasm/x64_runtime.c x64lang-preempt/wasm/x64_runtime.c
+--- x64lang-flat/wasm/x64_runtime.c	2026-12-05 12:12:59.563908149 +0800
++++ x64lang-preempt/wasm/x64_runtime.c	2026-12-05 15:15:15.358798838 +0800
+@@ -4988,9 +4988,19 @@
+     g_sig_rec[depth].expected = saved_expected;
+     /* The handler is entered exactly like a guest `call` into it would be:
+      * %rsp at pretcode, the callee's frame check expecting pretcode, and
+-     * %rdi/%rsi/%rdx as the kernel sets them. */
++     * %rdi/%rsi/%rdx as the kernel sets them.
++     *
++     * With the flat call stack the handler's `ret` has no caller wasm frame to
++     * return to: a nonzero expected value makes it tail into the dispatcher
++     * and it never comes back here. The host-entry arm of emit_guest_ret
++     * (expected == 0) is exactly "return to the runtime", which is what this
++     * call site needs: the C code below restores the interrupted context. */
+     s->gpr[X64_GPR_RSP] = frame;
++#if defined(X64_FLAT_CALL)
++    s->expected = 0;
++#else
+     s->expected = pretcode;
++#endif
+     x64_sig_set_mask(st, frame, newmask);
+     s->gpr[X64_GPR_RDI] = (u64)sig;
+     s->gpr[X64_GPR_RSI] = frame + X64_SF_INFO;
+@@ -5299,6 +5309,422 @@
+ 
+ #endif /* X64_SIG_ENGINE */
+ 
++#if defined(X64_PREEMPT)
++
++/* ---- preemptive scheduler core ------------------------------------------
++ *
++ * docs/x64lang-preemption.md. The lifter emits an instruction-budget check at
++ * three kinds of preemption point (loop back edges, `rep` loop heads, lifted
++ * function entries). On exhaustion the check stores the resume pc in %st.rip
++ * (the block leader prologue already did it for back edges), calls
++ * @__x64_preempt(st) and, when the hook answers 1, executes `ret void`.
++ *
++ * `ret void` is the whole switch: with the flat call stack (X64_FLAT_CALL) the
++ * guest call chain is a wasm tail-call chain, so the last non-tail frame is
++ * this scheduler loop. The preempting task's wasm frame simply ends, its
++ * complete context is %x64.state + linear memory (guest stack, return stack,
++ * image), and the loop enters the next task with one __x64_call (a dispatcher
++ * lookup plus a tail call). No unwinding, no replay, O(1) per switch.
++ *
++ * The hook answers 0 -- "continue in place" -- for a frame the runtime
++ * entered itself (guest expected value 0: signal handler, init/fini, ifunc
++ * resolver) and when no other task is runnable, so the single-task build
++ * pays the budget check and nothing else.
++ *
++ * Interface for the cooperative-thread work (sub-22) and the context-switch
++ * work (sub-10): a task is exactly one %x64.state plus a return-stack slice,
++ * and the two weak functions below are the only policy:
++ *
++ *     int x64_sched_preempt(void *st);  // 1 = this task yields now
++ *     int x64_sched_next(void);        // next runnable tid, -1 = none
++ *
++ * A clone(CLONE_VM) implementation can create a task with the same
++ * x64_sched_task_init() + x64_sched_enter() primitives, and needs nothing
++ * else from this file. */
++
++#define X64_TASK_MAX 8
++/* sizeof(%x64.state) is 592 after RET_TOP_MEMBER; 640 leaves room for a
++ * future appended member without renumbering anything. */
++#define X64_STATE_BYTES 640u
++#define X64_STATE_COPY 592u
++#define X64_STATE_RIP 128u      /* member 1 */
++#define X64_STATE_RFLAGS 136u   /* member 2 */
++#define X64_STATE_FS 144u
++#define X64_STATE_GS 152u
++#define X64_STATE_X87CW 544u
++#define X64_STATE_MXCSR 568u
++#define X64_STATE_EXPECTED 576u /* member 11 */
++#define X64_STATE_RETTOP 584u   /* member 12 */
++#define X64_STATE_RSP 32u       /* gpr[4] */
++#define X64_TRACE_MAX 8192
++#define X64_TRACE_WORDS 4
++
++extern void __x64_call(i64 target, void *st);
++
++/* Emitted by the lifter (src/x64/lift.c6); external linkage on purpose. */
++extern u64 x64_stack_base;
++extern u64 x64_stack_size;
++extern i64 x64_retstack_stride;
++extern u64 x64_quantum;
++extern u64 x64_quantum_wall;
++
++typedef struct {
++    u64 state[X64_STATE_BYTES / 8];
++    u64 rip;
++    u8 used;
++    u8 done;
++} x64_task;
++
++static x64_task g_tasks[X64_TASK_MAX];
++static int g_ntasks;             /* tasks registered (1 + spawned) */
++static int g_cur = -1;
++static int g_yielded;
++static int g_active;
++static u64 g_switches;
++static u64 g_preempts;
++static u64 g_wall_hits;
++static u64 g_quantum_default = 20000;
++static u64 g_wall_period;
++static u64 g_wall_ns;
++static u64 g_wall_next;
++static u64 g_watch_off = ~(u64)0;
++/* How often a preemption point asks the host for a pending signal: 1 = every
++ * preemption (the correct default -- a spinning guest has no other delivery
++ * point), 0 = never (latency measurement of the bare switch cost). */
++static i64 g_poll_period = 1;
++static i64 g_poll_count;
++/* (tid, rip, watched guest cell, host ns) per switch, host-readable. */
++static u64 g_trace[X64_TRACE_MAX][X64_TRACE_WORDS];
++static u32 g_ntrace;
++static i64 g_spawn_pending[X64_TASK_MAX];
++static int g_nspawn;
++
++static u64 *sched_word(const x64_task *t, u32 off)
++{
++    return (u64 *)(const void *)((const u8 *)t->state + off);
++}
++
++struct x64_timespec { u64 sec; u64 nsec; };
++
++static u64 sched_now_ns(void)
++{
++    struct x64_timespec ts;
++    ts.sec = 0;
++    ts.nsec = 0;
++#if defined(X64_LINUX_ABI)
++    /* CLOCK_MONOTONIC through the one import. The timespec lives in the
++     * runtime's own data; a wasm32 pointer is a linear-memory offset, which
++     * is what the host's syscall bridge writes through. */
++    (void)__x64_linux_syscall(X64_NR_CLOCK_GETTIME, 1, (i64)(u64)&ts,
++                              0, 0, 0, 0);
++#else
++    (void)__x64_host_clock_gettime(1, &ts.sec, &ts.nsec);
++#endif
++    return ts.sec * 1000000000ull + ts.nsec;
++}
++
++static void sched_task_init(x64_task *t, u64 entry, u64 rsp, u64 rettop)
++{
++    memset(t->state, 0, X64_STATE_BYTES);
++    *sched_word(t, X64_STATE_RSP) = rsp;
++    *sched_word(t, X64_STATE_RIP) = entry;
++    *sched_word(t, X64_STATE_RFLAGS) = 514; /* IF | reserved bit 1 */
++    *sched_word(t, X64_STATE_X87CW) = 0x037f;
++    *sched_word(t, X64_STATE_MXCSR) = 0x1f80;
++    *sched_word(t, X64_STATE_EXPECTED) = 0;
++    *sched_word(t, X64_STATE_RETTOP) = rettop;
++    t->rip = entry;
++    t->used = 1;
++    t->done = 0;
++}
++
++/* Poll the host's pending-signal word at a preemption point, so a guest that
++ * never makes a syscall still receives one (the ping/setitimer case). The
++ * handler runs on the interrupted task's own guest stack through the existing
++ * x64_sigframe path. */
++static void sched_poll_signals(void *st)
++{
++#if defined(X64_SIG_ENGINE)
++    i64 sig;
++    if (g_sig_depth != 0)
++        return;
++    if (g_poll_period <= 0)
++        return;
++    if (++g_poll_count < g_poll_period)
++        return;
++    g_poll_count = 0;
++    if (__x64_host_signal_pending() == 0)
++        return;
++    sig = __x64_host_signal_take();
++    if (sig != 0)
++        (void)x64_sig_deliver(st, sig);
++#else
++    (void)st;
++#endif
++}
++
++static int sched_others_runnable(void)
++{
++    int i;
++    for (i = 0; i < g_ntasks; i++) {
++        if (i != g_cur && g_tasks[i].used && !g_tasks[i].done)
++            return 1;
++    }
++    return 0;
++}
++
++/* Weak: the policy sub-22/sub-10 replace. The default yields only when
++ * another task can actually run; otherwise the caller continues in place. */
++__attribute__((weak)) int x64_sched_preempt(void *st)
++{
++    (void)st;
++    if (!sched_others_runnable())
++        return 0;
++    g_yielded = 1;
++    return 1;
++}
++
++/* Weak: round robin over the task table, starting after the current one. */
++__attribute__((weak)) int x64_sched_next(void)
++{
++    int i;
++    for (i = 1; i <= g_ntasks; i++) {
++        int t = (g_cur + i + g_ntasks) % g_ntasks;
++        if (g_tasks[t].used && !g_tasks[t].done)
++            return t;
++    }
++    return -1;
++}
++
++static void sched_log_switch(int t)
++{
++    if (g_ntrace >= X64_TRACE_MAX)
++        return;
++    g_trace[g_ntrace][0] = (u64)t;
++    g_trace[g_ntrace][1] = g_tasks[t].rip;
++    /* The timeline (guest cell + host clock) is only recorded when a watched
++     * cell was set: an unfiltered switch-cost measurement must not pay for a
++     * clock_gettime per switch. */
++    if (g_watch_off != ~(u64)0) {
++        g_trace[g_ntrace][2] = *(const u64 *)(const void *)g_watch_off;
++        g_trace[g_ntrace][3] = (u64)sched_now_ns();
++    } else {
++        g_trace[g_ntrace][2] = 0;
++        g_trace[g_ntrace][3] = 0;
++    }
++    g_ntrace++;
++}
++
++/* The preemption hook the emitted check calls. Returns 1 when the caller must
++ * `ret void` (yield to the scheduler loop), 0 when it must continue. */
++X64_ENTRY_API u32 __x64_preempt(void *st)
++{
++    g_preempts++;
++    x64_quantum = g_quantum_default; /* fresh budget for the resumed task */
++    if (!g_active)
++        return 0;
++    sched_poll_signals(st);
++#if defined(X64_SIG_ENGINE)
++    if (g_sig_depth != 0)
++        return 0; /* never abandon a signal-handler frame */
++#endif
++    return (u32)x64_sched_preempt(st);
++}
++
++/* The wall-clock refinement (--preempt-wall K): every K preemption points ask
++ * the host clock whether this task's wall quantum is over. */
++X64_ENTRY_API u32 __x64_preempt_wall(void *st)
++{
++    u64 now;
++    x64_quantum_wall = g_wall_period;
++    if (!g_active)
++        return 0;
++    sched_poll_signals(st);
++#if defined(X64_SIG_ENGINE)
++    if (g_sig_depth != 0)
++        return 0;
++#endif
++    if (g_wall_ns == 0)
++        return 0;
++    now = sched_now_ns();
++    if (now < g_wall_next)
++        return 0;
++    g_wall_next = now + g_wall_ns;
++    g_wall_hits++;
++    return (u32)x64_sched_preempt(st);
++}
++
++/* Run the task set until every task is done or one of them exits the process
++ * (the host unwinds with an exception, so this never returns in that case).
++ * Task 0 is the process entry, built from the live context @_start initialised
++ * and passed in; the extra tasks were declared with x64_sched_spawn() and get
++ * their own guest stack slice below the process stack. */
++__attribute__((export_name("x64_sched_enter")))
++i64 x64_sched_enter(i64 entry, void *st)
++{
++    int i;
++    u64 slice = x64_stack_size / (u64)(2 * X64_TASK_MAX);
++    if (slice > 262144u)
++        slice = 262144u; /* keep every task inside the retstack slice */
++    if (g_nspawn > 0)
++        g_ntasks = 1 + g_nspawn;
++    else
++        g_ntasks = 1;
++    if (g_ntasks > X64_TASK_MAX)
++        g_ntasks = X64_TASK_MAX;
++    memset(g_tasks, 0, sizeof(g_tasks));
++    memset(g_tasks[0].state, 0, X64_STATE_BYTES);
++    memcpy(g_tasks[0].state, st, X64_STATE_COPY);
++    g_tasks[0].rip = *sched_word(&g_tasks[0], X64_STATE_RIP);
++    g_tasks[0].used = 1;
++    /* Extra tasks start with the *initial* context of task 0 (segment bases,
++     * FP control words) so a single-threaded guest's TLS/GDT setup is
++     * inherited; a real clone(CLONE_VM) implementation must replace the TLS
++     * base per thread (sub-22's job). */
++    for (i = 1; i < g_ntasks; i++) {
++        u64 rsp = x64_stack_base + x64_stack_size / 2
++                  - (u64)i * slice;
++        rsp &= ~(u64)15;
++        sched_task_init(&g_tasks[i], (u64)g_spawn_pending[i - 1], rsp,
++                        (u64)i * (u64)x64_retstack_stride);
++        *sched_word(&g_tasks[i], X64_STATE_FS) =
++            *sched_word(&g_tasks[0], X64_STATE_FS);
++        *sched_word(&g_tasks[i], X64_STATE_GS) =
++            *sched_word(&g_tasks[0], X64_STATE_GS);
++        *sched_word(&g_tasks[i], X64_STATE_X87CW) =
++            *sched_word(&g_tasks[0], X64_STATE_X87CW);
++        *sched_word(&g_tasks[i], X64_STATE_MXCSR) =
++            *sched_word(&g_tasks[0], X64_STATE_MXCSR);
++    }
++    x64_quantum = g_quantum_default;
++    g_wall_next = sched_now_ns() + g_wall_ns;
++    g_cur = -1;
++    g_active = 1;
++    for (;;) {
++        int t = x64_sched_next();
++        if (t < 0)
++            break;
++        if (t != g_cur) {
++            if (g_cur >= 0)
++                g_switches++;
++            sched_log_switch(t);
++        }
++        g_cur = t;
++        g_yielded = 0;
++        /* Fresh budget on switch-in. The +1 is not slack: the preemption
++         * point a task resumes at is a loop head or a function entry whose
++         * own check runs first, and charging that hit would let a quantum of
++         * 1 bounce between tasks forever without executing an instruction.
++         * So every switch-in is worth at least one unit of real progress. */
++        x64_quantum = g_quantum_default + 1;
++        x64_quantum_wall = g_wall_period + 1;
++        g_tasks[t].rip = *sched_word(&g_tasks[t], X64_STATE_RIP);
++        __x64_call((i64)g_tasks[t].rip, g_tasks[t].state);
++        if (!g_yielded)
++            g_tasks[t].done = 1;
++    }
++    g_active = 0;
++    (void)entry;
++    return 0;
++}
++
++/* Record an extra task entry; it is materialised by x64_sched_enter() after
++ * the process image and its initial stack exist. Returns the tid (>= 1). */
++__attribute__((export_name("x64_sched_spawn")))
++i64 x64_sched_spawn(i64 entry)
++{
++    if (g_nspawn >= X64_TASK_MAX - 1)
++        return -1;
++    g_spawn_pending[g_nspawn] = entry;
++    g_nspawn++;
++    return (i64)g_nspawn;
++}
++
++__attribute__((export_name("x64_sched_switches")))
++i64 x64_sched_switches(void)
++{
++    return (i64)g_switches;
++}
++
++__attribute__((export_name("x64_sched_preempts")))
++i64 x64_sched_preempts(void)
++{
++    return (i64)g_preempts;
++}
++
++__attribute__((export_name("x64_sched_wall_hits")))
++i64 x64_sched_wall_hits(void)
++{
++    return (i64)g_wall_hits;
++}
++
++__attribute__((export_name("x64_sched_set_quantum")))
++i64 x64_sched_set_quantum(i64 q)
++{
++    if (q > 0) {
++        g_quantum_default = (u64)q;
++        x64_quantum = (u64)q;
++    }
++    return (i64)g_quantum_default;
++}
++
++/* ns = wall quantum (0 = off), period = preemption points between wall probes. */
++__attribute__((export_name("x64_sched_set_wall")))
++i64 x64_sched_set_wall(i64 ns, i64 period)
++{
++    g_wall_ns = ns > 0 ? (u64)ns : 0;
++    g_wall_period = period > 0 ? (u64)period : 0;
++    x64_quantum_wall = g_wall_period;
++    g_wall_next = sched_now_ns() + g_wall_ns;
++    return (i64)g_wall_ns;
++}
++
++/* Signal-poll period in preemption points (1 = every one, the default;
++ * 0 disables the poll, which is only useful to measure the bare switch cost in
++ * a guest that installs no handlers). */
++__attribute__((export_name("x64_sched_set_poll")))
++i64 x64_sched_set_poll(i64 period)
++{
++    g_poll_period = period;
++    return g_poll_period;
++}
++
++/* Watch one guest cell: its value is recorded at every switch, which is how
++ * the harness turns a switch trace into "how far did the guest get between
++ * two preemptions". */
++__attribute__((export_name("x64_sched_watch")))
++i64 x64_sched_watch(i64 addr)
++{
++    if (addr == 0) {
++        g_watch_off = ~(u64)0;
++        return 0;
++    }
++    g_watch_off = (u64)x64_addr(addr, 8);
++    return (i64)g_watch_off;
++}
++
++/* Linear-memory offset of the switch trace: X64_TRACE_WORDS u64 words per
++ * entry, (tid, rip, watched, host_ns). */
++__attribute__((export_name("x64_sched_trace")))
++i64 x64_sched_trace(void)
++{
++    return (i64)(u64)(const void *)g_trace;
++}
++
++__attribute__((export_name("x64_sched_trace_count")))
++i64 x64_sched_trace_count(void)
++{
++    return (i64)g_ntrace;
++}
++
++__attribute__((export_name("x64_sched_time_ns")))
++i64 x64_sched_time_ns(void)
++{
++    return (i64)sched_now_ns();
++}
++
++#endif /* X64_PREEMPT */
++
+ /* The syscall table. __x64_syscall() below is the guest-visible entry: it adds
+  * the signal delivery point around this dispatch. */
+ static i64 x64_syscall_dispatch(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4,
+@@ -5479,6 +5905,40 @@
+                                    0, 0, 0, 0);
+     case X64_NR_NANOSLEEP:
+         return sys_nanosleep(a1, a2);
++#ifdef X64_LINUX_ABI
++    /* getitimer(36)/alarm(37)/setitimer(38): the pinned kernel owns the
++     * process timers (linux/sys.c LX_SYS_setitimer) and turns expiry into
++     * SIGALRM, but the lifted runtime used to answer ENOSYS for all three,
++     * which is why BusyBox ping could only ever send one probe. Forward them
++     * with the same output-buffer translation every other pointer-taking
++     * syscall uses (struct itimerval is 4 x u64 = 32 bytes). */
++    case 36: { /* getitimer(which, curr) */
++        if (a2 == 0)
++            return X64_EFAULT;
++        x64_check_range(a2, 32);
++        if (!x64_out_ok((u64)a2, 32))
++            return X64_EFAULT;
++        return __x64_linux_syscall(36, a1, linux_offset(x64_out_ptr(a2, 32)),
++                                   0, 0, 0, 0);
++    }
++    case 37: /* alarm(seconds) */
++        return __x64_linux_syscall(37, a1, 0, 0, 0, 0, 0);
++    case 38: { /* setitimer(which, new, old) */
++        i64 n_off = 0;
++        i64 o_off = 0;
++        if (a2 != 0) {
++            x64_check_range(a2, 32);
++            n_off = linux_offset(x64_addr(a2, 32));
++        }
++        if (a3 != 0) {
++            x64_check_range(a3, 32);
++            if (!x64_out_ok((u64)a3, 32))
++                return X64_EFAULT;
++            o_off = linux_offset(x64_out_ptr(a3, 32));
++        }
++        return __x64_linux_syscall(38, a1, n_off, o_off, 0, 0, 0);
++    }
++#endif
+     case X64_NR_FCNTL:
+         return sys_fcntl(a1, a2, a3);
+     case X64_NR_GETCWD:

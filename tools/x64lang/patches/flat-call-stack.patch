@@ -1,0 +1,393 @@
+diff -ruN x64lang-base/src/x64/lift/dispatch.c6 x64lang-flat/src/x64/lift/dispatch.c6
+--- x64lang-base/src/x64/lift/dispatch.c6	2026-12-04 05:16:44.593818396 +0800
++++ x64lang-flat/src/x64/lift/dispatch.c6	2026-12-05 15:24:56.518522875 +0800
+@@ -193,7 +193,15 @@
+          * guest call would have left it. */
+         try x64.machine.line(l, f"  store i64 %target, ptr {ir.ref_tmp(rip)}");
+         try x64.machine.line(l, f"  {ir.ref_tmp(f1)} = load volatile ptr, ptr {ir.ref_tmp(fnp)}");
+-        try x64.machine.line(l, f"  call void {ir.ref_tmp(f1)}(ptr %st)");
++        /* Flat model: the dispatcher is itself entered with `musttail` (from a
++         * call site or a guest `ret`), so it must tail into the callee as
++         * well, otherwise every guest call would leave two wasm frames behind.
++         * The trampoline arm below keeps a plain call: a runtime trampoline
++         * returns to the dispatcher so it can perform the architectural pop. */
++        if (x64.machine.flat_call_enabled())
++            try x64.machine.line(l, f"  musttail call void {ir.ref_tmp(f1)}(ptr %st)");
++        else
++            try x64.machine.line(l, f"  call void {ir.ref_tmp(f1)}(ptr %st)");
+         /* A lifted callee executes the guest `ret` itself and has already
+          * popped the frame when this call returns. */
+         try x64.machine.line(l, "  ret void");
+@@ -525,6 +533,11 @@
+         try x64.lower.emit_insn(l, ins);
+         if (x64.lower.is_term(ins->mnem) || x64.lower.is_null_direct_branch(ins))
+             open = 0;
++        /* A flattened call site already ended this block with `ret void`; the
++         * continuation is a dispatcher row, so a fall-through `br` here would
++         * be a second terminator. */
++        if (x64.machine.flat_take_closed())
++            open = 0;
+         i++;
+     }
+     if (open)
+diff -ruN x64lang-base/src/x64/lift/scan.c6 x64lang-flat/src/x64/lift/scan.c6
+--- x64lang-base/src/x64/lift/scan.c6	2026-12-04 05:31:24.584238205 +0800
++++ x64lang-flat/src/x64/lift/scan.c6	2026-12-05 15:24:56.518522875 +0800
+@@ -321,6 +321,16 @@
+         if ((x64.lower.is_term(ins->mnem) || x64.lower.is_null_direct_branch(ins))
+             && i + 1 < l->ninsn)
+             l->leaders[i + 1] = 1;
++        /* Flat call stack: a direct or indirect guest `call` now ends its wasm
++         * block with `musttail call` + `ret void`, and the callee's `ret`
++         * resumes this instruction through @__x64_call. The continuation is
++         * therefore a real re-entry point, so it must be a block leader (which
++         * is exactly the set the dispatcher table is built from): an ordinary
++         * sequential instruction would have no label, no table row and no case
++         * to resume at. */
++        if (x64.machine.flat_call_enabled()
++            && (ins->mnem == M_CALL || ins->mnem == M_CALL_IND) && i + 1 < l->ninsn)
++            l->leaders[i + 1] = 1;
+         /* The call to a setjmp-family function is the one place a later
+          * longjmp can re-enter this function: the continuation after the call
+          * becomes a dispatcher-visible block entry so the restored guest %rip
+diff -ruN x64lang-base/src/x64/lift.c6 x64lang-flat/src/x64/lift.c6
+--- x64lang-base/src/x64/lift.c6	2026-12-04 23:17:00.604923740 +0800
++++ x64lang-flat/src/x64/lift.c6	2026-12-05 15:24:56.519522874 +0800
+@@ -293,6 +293,14 @@
+     u64 stack_glob_size = (u64)STACK_SIZE + LF_STACK_PAD;
+     try ir.put(l->out, f"@x64_stack = global [{ir.ref_u64(stack_glob_size)} x i8]");
+     try x64.machine.line(l, " zeroinitializer, align 16");
++    if (x64.machine.flat_call_enabled()) {
++        /* The explicit return stack of the flat model (x64.machine): slot 0 is
++         * the depth, slots 1.. are the per-depth expected return addresses.
++         * Linear memory, so a fork snapshot copies it with the rest. */
++        int ret_n = 262145;
++        try ir.put(l->out, f"@x64_retstack = global [{ret_n} x i64]");
++        try x64.machine.line(l, " zeroinitializer, align 16");
++    }
+     try ir.put(l->out, f"@x64_heap = global [{(int)HEAP_SIZE} x i8]");
+     try x64.machine.line(l, " zeroinitializer, align 16");
+     try ir.put(l->out, f"@x64_mmap = global [{(int)MMAP_SIZE} x i8]");
+diff -ruN x64lang-base/src/x64/lower/int.c6 x64lang-flat/src/x64/lower/int.c6
+--- x64lang-base/src/x64/lower/int.c6	2026-12-03 22:05:36.907910079 +0800
++++ x64lang-flat/src/x64/lower/int.c6	2026-12-05 15:24:56.519522874 +0800
+@@ -491,7 +491,19 @@
+                    diag.at_insn("call to a data address is not supported", ins->addr, ins->raw));
+     u64 retaddr = (u64)ins->addr + (u64)ins->len;
+     u32 saved = 0;
++    /* Flat model (x64.machine): the call site ends its block with
++     * `musttail call` + `ret void` instead of keeping this wasm frame alive
++     * across the callee. FX_RT keeps the old shape -- a runtime trampoline
++     * returns to the call site so it can perform the architectural pop, and it
++     * is not part of any deep guest call chain. */
++    bool flat = x64.machine.flat_call_enabled() && fx->kind != x64.machine.FX_RT;
++    const char *kw = flat ? "musttail " : "";
+     if (!tail) {
++        /* The return stack keeps the caller's member 11; read it before
++         * emit_call_push overwrites the member with this call's return
++         * address. */
++        if (flat)
++            try x64.machine.retstack_push(l);
+         saved = try x64.machine.load_expected(l);
+         try x64.machine.emit_call_push(l, retaddr);
+     }
+@@ -522,11 +534,11 @@
+         snprintf(stmt, sizeof(stmt), "  %s = load volatile i64, ptr %s, align 1",
+                  ir.ref_tmp(v), ir.ref_tmp(p));
+         try x64.machine.line(l, stmt);
+-        snprintf(stmt, sizeof(stmt), "  call void @__x64_call(i64 %s, ptr %%st)",
+-                 ir.ref_tmp(v));
++        snprintf(stmt, sizeof(stmt), "  %scall void @__x64_call(i64 %s, ptr %%st)",
++                 kw, ir.ref_tmp(v));
+         try x64.machine.line(l, stmt);
+     } else if (fx->kind == x64.machine.FX_FUNC && fx->value == 0 && fx->name[0] == 0) {
+-        try x64.machine.line(l, "  call void @__x64_call(i64 0, ptr %st)");
++        try x64.machine.line(l, f"  {kw}call void @__x64_call(i64 0, ptr %st)");
+     } else if (fx->kind == x64.machine.FX_RT) {
+         char sym[MAX_NAME] = {0};
+         x64.machine.sanitize(sym, fx->name, MAX_NAME);
+@@ -542,10 +554,15 @@
+         /* A guest call leaves the callee entry in rip; the lifted entry reads
+          * it to resume at the symbol's own block (x64.machine.emit_set_rip). */
+         try x64.machine.emit_set_rip(l, fx->value);
+-        try x64.machine.line(l, f"  call void @{name}(ptr %st)");
++        try x64.machine.line(l, f"  {kw}call void @{name}(ptr %st)");
+     }
+-    if (tail) {
++    if (flat || tail) {
++        /* Both arms now have the same shape: the callee owns the rest of the
++         * guest computation, and the continuation the callee's `ret` dispatches
++         * to is an ordinary dispatcher row (a block leader of this function). */
+         try x64.machine.line(l, "  ret void");
++        if (flat)
++            x64.machine.flat_mark_closed();
+     } else {
+         /* The callee's `ret` consumed the frame; put the caller's own expected
+          * return address back for its eventual return. */
+@@ -615,7 +632,12 @@
+     char name[MAX_NAME] = {0};
+     x64.machine.func_ir_name(name, MAX_NAME, f->mod, l->nmod, f->addr, f->name);
+     try x64.machine.emit_set_rip(l, addr);
+-    try x64.machine.line(l, f"  call void @{name}(ptr %st)");
++    /* A leaving jcc edge is a tail call in guest terms: no return address is
++     * pushed here, so the flat form can tail into the entry as well. */
++    if (x64.machine.flat_call_enabled())
++        try x64.machine.line(l, f"  musttail call void @{name}(ptr %st)");
++    else
++        try x64.machine.line(l, f"  call void @{name}(ptr %st)");
+     try x64.machine.line(l, "  ret void");
+     return 0;
+ }
+diff -ruN x64lang-base/src/x64/lower/x87.c6 x64lang-flat/src/x64/lower/x87.c6
+--- x64lang-base/src/x64/lower/x87.c6	2026-12-04 02:47:55.205850957 +0800
++++ x64lang-flat/src/x64/lower/x87.c6	2026-12-05 15:24:56.519522874 +0800
+@@ -1179,11 +1179,23 @@
+             try x64.machine.line(l, "  unreachable");
+             return 0;
+         }
++        if (x64.machine.flat_call_enabled())
++            try x64.machine.retstack_push(l);
+         u32 saved = try x64.machine.load_expected(l);
+         try x64.machine.emit_call_push(l, (u64)ins->addr + (u64)ins->len);
+         try x64.machine.emit_set_rip(l, f->addr);
+-        try x64.machine.line(l, f"  call void @x64_{ir.ref_hex(f->addr, 16)}_{f->name}(ptr %st)");
+-        try x64.machine.store_expected(l, saved);
++        if (x64.machine.flat_call_enabled())
++            try x64.machine.line(l,
++                                 f"  musttail call void @x64_{ir.ref_hex(f->addr, 16)}_{f->name}(ptr %st)");
++        else
++            try x64.machine.line(l,
++                                 f"  call void @x64_{ir.ref_hex(f->addr, 16)}_{f->name}(ptr %st)");
++        if (x64.machine.flat_call_enabled()) {
++            try x64.machine.line(l, "  ret void");
++            x64.machine.flat_mark_closed();
++        } else {
++            try x64.machine.store_expected(l, saved);
++        }
+         return 0;
+     }
+     case M_CALL_IND: {
+@@ -1192,10 +1204,18 @@
+          * frame is pushed before the dispatch and the callee's own `ret`
+          * consumes it. */
+         u32 target = try indirect_target(l, ins);
++        if (x64.machine.flat_call_enabled())
++            try x64.machine.retstack_push(l);
+         u32 saved = try x64.machine.load_expected(l);
+         try x64.machine.emit_call_push(l, (u64)ins->addr + (u64)ins->len);
+-        try x64.machine.emit_dispatch_call(l, target);
+-        try x64.machine.store_expected(l, saved);
++        if (x64.machine.flat_call_enabled()) {
++            /* Flat: tail into the dispatcher; its row resumes the callee, whose
++             * own `ret` consumes the frame and dispatches the continuation. */
++            try x64.machine.emit_flat_dispatch(l, target);
++        } else {
++            try x64.machine.emit_dispatch_call(l, target);
++            try x64.machine.store_expected(l, saved);
++        }
+         return 0;
+     }
+     case M_JMP_IND: {
+@@ -1203,8 +1223,12 @@
+          * target's `ret` consumes the outer caller's frame. A runtime
+          * trampoline target performs that pop in the dispatcher's rt case. */
+         u32 target = try indirect_target(l, ins);
+-        try x64.machine.emit_dispatch_call(l, target);
+-        try x64.machine.line(l, "  ret void");
++        if (x64.machine.flat_call_enabled())
++            try x64.machine.emit_flat_dispatch(l, target);
++        else {
++            try x64.machine.emit_dispatch_call(l, target);
++            try x64.machine.line(l, "  ret void");
++        }
+         return 0;
+     }
+     case M_RET:
+diff -ruN x64lang-base/src/x64/machine.c6 x64lang-flat/src/x64/machine.c6
+--- x64lang-base/src/x64/machine.c6	2026-12-04 23:17:00.605923737 +0800
++++ x64lang-flat/src/x64/machine.c6	2026-12-05 15:24:56.519522874 +0800
+@@ -15,6 +15,7 @@
+ module x64.machine;
+ 
+ #include <string.h>
++#include <stdlib.h>
+ 
+ import x64.types;
+ import x64.diag;
+@@ -1993,6 +1994,22 @@
+     try line(l, f"  call void @__x64_call(i64 {ir.ref_tmp(target_tmp)}, ptr %st)");
+ }
+ 
++/* Flat model: the same dispatcher entry, but as a tail call. The dispatcher is
++ * entered with the target as its first argument (its frozen signature is
++ * unchanged) and never returns to this frame -- the callee it selects owns the
++ * rest of the guest computation, and the block ends here. */
++/* Defined with the rest of the flat-call helpers below; a flattened call site
++ * both emits the tail call and tells the block walker the block is finished. */
++void flat_mark_closed(void);
++
++void!error emit_flat_dispatch(Lifter *l, u32 target_tmp)
++{
++    try ir.put(l->out, f"  musttail call void @__x64_call(i64 {ir.ref_tmp(target_tmp)},");
++    try line(l, " ptr %st)");
++    try line(l, "  ret void");
++    flat_mark_closed();
++}
++
+ /* Resolve a guest store address and run the self-modifying-code check that
+  * lives in @x64_store_addr (m2-design.md 3.5 and 9.3). The frozen signature is
+  * ptr @x64_store_addr(ptr %st, i64 %addr, i64 %width): %st is the first
+@@ -2095,6 +2112,134 @@
+     try line(l, f"  store i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}");
+ }
+ 
++/* ---- flattened guest call stack (spike: X64_FLAT_CALL=1) -----------------
++ *
++ * docs/x64lang-asyncify-retirement.md P1. The guest call frames already live
++ * in linear memory and %x64.state (docs/semantics.md 5); what still
++ * accumulates is the *wasm* frame, because a direct guest `call` is a real
++ * wasm `call` and its caller keeps executing in the same frame. In the flat
++ * model the call site ends its block with
++ *
++ *     musttail call void @<callee>(ptr %st)
++ *     ret void
++ *
++ * and a guest `ret` pops the guest frame, publishes the popped address in
++ * %st.rip and tails into @__x64_call, whose table row resumes the owning
++ * function's continuation block. No wasm frame survives a guest call, so
++ * %x64.state + @x64_stack + this return stack + linear memory is the complete
++ * and copyable execution context.
++ *
++ * Why a return stack is needed: member 11 (the expected return address of the
++ * frame in flight) used to be saved in an SSA temporary across the wasm call
++ * and restored on the way out. With no caller frame left there is nowhere to
++ * keep it, and [%rsp] cannot substitute -- the caller's %rsp at a call site is
++ * not its entry %rsp. One i64 per depth is enough, so the stack is a plain
++ * linear-memory global (slot 0 = depth, slots 1.. = entries): it is inside the
++ * snapshotted address space, needs no runtime struct change, and survives the
++ * copy. A real conversion should size it from STACK_SIZE and range-check the
++ * depth instead of trusting the guest stack bound. */
++#define RETSTACK_MAX 262144
++
++static bool flat_call_mode;
++static bool flat_call_read;
++
++/* Read once: main() never changes its environment. */
++bool flat_call_enabled(void)
++{
++    if (!flat_call_read) {
++        const char *v = getenv("X64_FLAT_CALL");
++        flat_call_mode = (v != 0 && v[0] == '1');
++        flat_call_read = 1;
++    }
++    return flat_call_mode;
++}
++
++/* Address of @x64_retstack[0], the depth slot (a literal index, not a temp
++ * name). */
++static u32!error retstack_depth_ptr(Lifter *l)
++{
++    int n = RETSTACK_MAX + 1;
++    u32 p = tnew(l);
++    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr [{n} x i64],");
++    try line(l, " ptr @x64_retstack, i64 0, i64 0");
++    return p;
++}
++
++/* Address of @x64_retstack[slot]. The length is spelled out in the GEP type,
++ * so every use must agree on RETSTACK_MAX. */
++static u32!error retstack_slot(Lifter *l, u32 idx)
++{
++    int n = RETSTACK_MAX + 1;
++    u32 p = tnew(l);
++    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr [{n} x i64],");
++    try line(l, f" ptr @x64_retstack, i64 0, i64 {ir.ref_tmp(idx)}");
++    return p;
++}
++
++/* Push the caller's expected return address (member 11) and bump the depth.
++ * Must run *before* the call site stores the callee's expected value. */
++void!error retstack_push(Lifter *l)
++{
++    u32 ev = try load_expected(l);
++    u32 dp = try retstack_depth_ptr(l);
++    u32 dv = tnew(l);
++    try line(l, f"  {ir.ref_tmp(dv)} = load i64, ptr {ir.ref_tmp(dp)}");
++    /* The entry belongs to the *caller's* depth: frame d saves its own
++     * expected return address in slot d, so the matching pop (which decrements
++     * first) reads slot d-1 and lands exactly on the frame being resumed. */
++    u32 slot = try retstack_slot(l, dv);
++    try line(l, f"  store volatile i64 {ir.ref_tmp(ev)}, ptr {ir.ref_tmp(slot)}, align 8");
++    u32 nd = tnew(l);
++    try line(l, f"  {ir.ref_tmp(nd)} = add i64 {ir.ref_tmp(dv)}, 1");
++    try line(l, f"  store i64 {ir.ref_tmp(nd)}, ptr {ir.ref_tmp(dp)}");
++}
++
++/* Pop one entry back into member 11: this is the "restore the caller's frame"
++ * step the wasm call used to give the caller for free. */
++void!error retstack_pop(Lifter *l)
++{
++    u32 dp = try retstack_depth_ptr(l);
++    u32 dv = tnew(l);
++    try line(l, f"  {ir.ref_tmp(dv)} = load i64, ptr {ir.ref_tmp(dp)}");
++    u32 nd = tnew(l);
++    try line(l, f"  {ir.ref_tmp(nd)} = sub i64 {ir.ref_tmp(dv)}, 1");
++    u32 slot = try retstack_slot(l, nd);
++    u32 ev = tnew(l);
++    try line(l, f"  {ir.ref_tmp(ev)} = load i64, ptr {ir.ref_tmp(slot)}, align 8");
++    try store_expected(l, ev);
++    try line(l, f"  store i64 {ir.ref_tmp(nd)}, ptr {ir.ref_tmp(dp)}");
++}
++
++/* Close a flattened call site: `musttail call ...` must be the last
++ * instruction before `ret void`. LLVM 19.1.4 silently downgrades a musttail
++ * that is not in exact tail position (the check is an assert in an assertions-
++ * disabled build), so the emitter keeps this shape and the build gate greps
++ * the artifact for return_call. */
++void!error flat_call_end(Lifter *l, const char *stmt)
++{
++    try line(l, stmt);
++    try line(l, "  ret void");
++}
++
++/* The block walker in x64.lift appends `br label %<next leader>` when a block
++ * falls through. A flattened call site already ended the block with
++ * `ret void`, so the lowering marks it here and the walker drops the branch.
++ * One flag is enough: emit_insn runs one instruction at a time and the walker
++ * consumes the mark immediately. */
++static bool flat_closed;
++
++void flat_mark_closed(void)
++{
++    flat_closed = 1;
++}
++
++bool flat_take_closed(void)
++{
++    bool v = flat_closed;
++    flat_closed = 0;
++    return v;
++}
++
+ /* The trap address reported by a conditional trap is either a compile-time
+  * guest address -- the common case: the lowering knows which instruction broke
+  * -- or an i64 value already in the block. The dispatcher's table lookup
+@@ -2239,6 +2384,18 @@
+     try ir.put(l->out, f"  {ir.ref_tmp(rp)} = getelementptr %x64.state, ptr %st,");
+     try line(l, " i32 0, i32 1");
+     try line(l, f"  store i64 {ir.ref_tmp(ra)}, ptr {ir.ref_tmp(rp)}");
++    if (flat_call_enabled()) {
++        /* Flat `ret`: restore the caller's expected member from the explicit
++         * return stack, then tail into the dispatcher with the popped address
++         * already in %st.rip. The dispatcher's table row resumes the caller's
++         * continuation block, so this wasm frame is the last one. The
++         * host-entry arm above keeps the plain `ret void`: there is no outer
++         * frame to resume and no return-stack entry to pop. */
++        try retstack_pop(l);
++        try ir.put(l->out, "  musttail call void @__x64_call(i64 ");
++        try ir.put(l->out, ir.ref_tmp(ra));
++        try line(l, ", ptr %st)");
++    }
+     try line(l, "  ret void");
+ }
+ 
