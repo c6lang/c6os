@@ -67,6 +67,17 @@ const S_SIGACT = SCRATCH + 0x2c00;
 
 /* x86-64 signal numbers the adapter itself raises (tty ^C). */
 const SIGINT = 2;
+/* ITIMER_REAL expiry (setitimer(38)/alarm(37)) is delivered as SIGALRM. */
+const SIGALRM = 14;
+/* An interval timer can be armed for anything a guest likes; the host only
+ * ever needs to honour a bounded, honest amount of it.  24 h is the cap (a
+ * real Linux kernel caps at the time_t range anyway) and it keeps the
+ * deadline arithmetic in plain JS numbers. */
+const MAX_TIMER_MS = 24 * 60 * 60 * 1000;
+/* A timed blocking recvfrom may keep waiting no longer than this, even if the
+ * timer that authorised the wait is armed hours away: the page's worker
+ * thread is inside this call and must never be parked indefinitely. */
+const MAX_TIMED_RECV_MS = 15000;
 /* A process that dies *inside the host* (wasm/host stack exhaustion on
  * unbounded recursion, a failed guest memory marshal) did fault; SIGSEGV is
  * what a real CPU would have raised, and 128+SIGSEGV is the exit status a
@@ -295,7 +306,8 @@ function normName(nr) {
 		6: 'lstat', 7: 'poll', 8: 'lseek', 9: 'mmap', 10: 'mprotect',
 		11: 'munmap', 12: 'brk', 13: 'rt_sigaction', 14: 'rt_sigprocmask',
 		16: 'ioctl', 20: 'writev', 21: 'access', 22: 'pipe', 28: 'madvise', 32: 'dup',
-		33: 'dup2', 35: 'nanosleep', 39: 'getpid', 41: 'socket', 42: 'connect',
+		33: 'dup2', 35: 'nanosleep', 36: 'getitimer', 37: 'alarm',
+		38: 'setitimer', 39: 'getpid', 41: 'socket', 42: 'connect',
 		43: 'accept', 44: 'sendto', 45: 'recvfrom', 49: 'bind', 50: 'listen',
 		51: 'getsockname', 52: 'getpeername', 54: 'setsockopt',
 		55: 'getsockopt',
@@ -546,6 +558,19 @@ export class Runtime {
 			hostSends: 0,   /* ...of those, delivered to the running process */
 		};
 		this.lastSignal = 0;
+		/* ---- per-process interval timers (ITIMER_REAL, see _fireDueTimers) --
+		 * BusyBox ping sends probe #1 inline and arms setitimer(ITIMER_REAL) so
+		 * that probes 2..N are sent from the SIGALRM handler
+		 * (docs/c6os-wasm-ping-raw-socket.md).  These counters are the honest
+		 * record of what the host really did with that clock. */
+		this.timerStats = {
+			armed: 0,      /* setitimer/alarm calls that armed a timer */
+			disarmed: 0,   /* ...of those, the ones that disarmed it (value 0) */
+			fired: 0,      /* expiries turned into a pending SIGALRM */
+			refused: 0,    /* ITIMER_VIRTUAL/PROF: -ENOSYS, never faked */
+			dropped: 0,    /* expiry with no kernel signal row to queue into */
+			interrupted: 0, /* blocking calls that returned -EINTR for SIGALRM */
+		};
 		/* The process a ^C is being delivered to *right now* (see
 		 * _checkInterrupt).  While set, _ttyRaiseSignal targets that row
 		 * instead of resolving a foreground group, because the host has
@@ -862,6 +887,135 @@ export class Runtime {
 			this.log(`[signal] action slot=${slot} sig=${sig} failed: ${err && err.message}`);
 			return 0n;
 		}
+	}
+
+	/* --------------------------------------------------------------------- */
+	/* Per-process interval timers: setitimer(38) / getitimer(36) / alarm(37) */
+	/*                                                                        */
+	/* BusyBox ping is the case that matters: it sends probe #1 inline and     */
+	/* then arms ITIMER_REAL so probes 2..N are sent from the SIGALRM handler. */
+	/* This guest lift implemented neither the syscalls nor a timer, so musl's */
+	/* clock never fired, no SIGALRM was ever delivered and ping printed       */
+	/* `recvfrom: Resource temporarily unavailable` until ^C                   */
+	/* (docs/c6os-wasm-ping-raw-socket.md, "仍然缺的").                        */
+	/*                                                                        */
+	/* The host side is deliberately thin:                                     */
+	/*   - one timer per process, ITIMER_REAL only.  ITIMER_VIRTUAL/PROF count */
+	/*     *CPU* time, which this cooperative host cannot measure, so they are */
+	/*     refused with -ENOSYS instead of firing at the wrong moment.         */
+	/*   - expiry marks a pending SIGALRM (14) in the same kernel row the ^C   */
+	/*     path uses (wasm_proc_sig_send); delivery is the existing rt_sigframe */
+	/*     engine.  There is no second delivery path.                          */
+	/*   - it is polled at the same host points that already deliver ^C         */
+	/*     (_checkInterrupt: syscall entry, the runtime's signal take/pending  */
+	/*     poll, the idle slot) plus the timed blocking-recvfrom retry loop.    */
+	/*   - fork(2) does not inherit interval timers, execve(2) disarms them and */
+	/*     exit drops them, exactly like Linux.                                */
+	_timerOf(proc) {
+		const p = proc || this.currentProc;
+		if (!p) return null;
+		if (!p.itimerReal) {
+			p.itimerReal = {
+				deadline: 0,   /* Date.now() ms of the next expiry; 0 = disarmed */
+				interval: 0,   /* repeat period in ms; 0 = one-shot */
+				expiries: 0,   /* how many times this timer really expired */
+				arms: 0,       /* how many times it was (re)armed */
+			};
+		}
+		return p.itimerReal;
+	}
+
+	/* Remaining time until the next expiry, in ms (0 when disarmed). */
+	_timerRemainingMs(proc) {
+		const t = proc ? proc.itimerReal : null;
+		if (!t || !t.deadline) return 0;
+		return Math.max(0, t.deadline - Date.now());
+	}
+
+	/* Arm (value > 0) or disarm (value <= 0) ITIMER_REAL.  Returns the time
+	 * that was left on the previous setting, in ms -- what setitimer(2) writes
+	 * into `old_value` and what alarm(2) reports as seconds remaining. */
+	_timerSet(proc, valueMs, intervalMs) {
+		const p = proc || this.currentProc;
+		const t = this._timerOf(p);
+		if (!t) return 0;
+		const previous = this._timerRemainingMs(proc);
+		const value = Number.isFinite(valueMs) ? Math.max(0, Math.round(valueMs)) : 0;
+		const interval = Number.isFinite(intervalMs)
+			? Math.max(0, Math.round(intervalMs)) : 0;
+		if (!(value > 0)) {
+			t.deadline = 0;
+			t.interval = 0;
+			this.timerStats.disarmed += 1;
+			return previous;
+		}
+		const now = Date.now();
+		t.deadline = now + Math.min(value, MAX_TIMER_MS);
+		t.interval = Math.min(interval, MAX_TIMER_MS);
+		t.arms += 1;
+		this.timerStats.armed += 1;
+		if (this.options.trace) {
+			this.log(`[timer] pid=${p.pid} ITIMER_REAL armed value=${value}ms ` +
+				`interval=${t.interval}ms`);
+		}
+		return previous;
+	}
+
+	_timerDisarm(proc) {
+		const t = proc && proc.itimerReal;
+		if (!t) return false;
+		t.deadline = 0;
+		t.interval = 0;
+		return true;
+	}
+
+	/* Turn every due ITIMER_REAL into a pending SIGALRM.  Called from
+	 * _checkInterrupt (the same host poll points as ^C) and from the timed
+	 * recvfrom wait.  Returns how many signals were queued.
+	 *
+	 * Linux coalesces standard signals: however many expirations were missed
+	 * there is at most one pending SIGALRM, and a repeating timer re-arms from
+	 * the expiry, not from the moment the host noticed.  Both are honoured
+	 * here, which is why a page that was busy for 10 intervals fires once. */
+	_fireDueTimers(where) {
+		if (!this.processes || this.processes.size === 0) return 0;
+		const now = Date.now();
+		let fired = 0;
+		for (const p of this.processes.values()) {
+			const t = p.itimerReal;
+			if (!t || !t.deadline) continue;
+			if (now < t.deadline) continue;
+			/* A process that can never run again has no signal to receive. */
+			if (p.state === 'done' || p.state === 'replaced' ||
+				(p.exitCode !== null && p.exitCode !== undefined) ||
+				p.termSignal !== null) {
+				t.deadline = 0;
+				t.interval = 0;
+				continue;
+			}
+			if (t.interval > 0) {
+				let next = t.deadline;
+				while (next <= now) next += t.interval;
+				t.deadline = next;
+			} else {
+				t.deadline = 0;
+			}
+			t.expiries += 1;
+			if (this._signalSend(p.kernelSlot, SIGALRM)) {
+				this.timerStats.fired += 1;
+				fired += 1;
+				if (this.options.trace) {
+					this.log(`[timer] pid=${p.pid} ITIMER_REAL expired at ${where || 'host point'}` +
+						` -> pending SIGALRM${t.deadline ? ` (next in ${t.deadline - now}ms)` : ' (one-shot)'}`);
+				}
+			} else {
+				/* No kernel signal row (or no slot): the timer really expired
+				 * but nothing can receive it.  Count it, never fake delivery. */
+				this.timerStats.dropped += 1;
+				this.log(`[timer] pid=${p.pid} expiry dropped: no signal row (slot ${p.kernelSlot})`);
+			}
+		}
+		return fired;
 	}
 
 	/* Register the row's pid/pgrp/foreground pgrp (no-op without the export). */
@@ -1216,6 +1370,12 @@ export class Runtime {
 	 * of the ring happens unless there is something in it.
 	 */
 	_checkInterrupt(where) {
+		/* Interval timers are polled at the same host points that deliver ^C:
+		 * every guest syscall entry, the runtime's signal take/pending poll
+		 * and the idle slot (see _fireDueTimers).  This runs first because it
+		 * must not depend on a tty being present (a page can have no
+		 * terminal, and a timer still has to fire). */
+		this._fireDueTimers(where);
 		const tty = this.tty;
 		if (!tty || typeof tty.peekInterrupt !== 'function') return false;
 		if (this._takingInterrupt) return false;
@@ -2266,8 +2426,47 @@ export class Runtime {
 					guestBytes().subarray(addr, addr + Math.min(guestAddrLen, 128)), S_SOCKADDR);
 				new DataView(kernelMem().buffer).setUint32(S_SOCKLEN, guestAddrLen, true);
 			}
-			const ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
+			let ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
 				lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
+			/* ---- a blocking recvfrom that a timer interrupts ----------------
+			 * A browser socket has no blocking read: the net worker waits its
+			 * own bounded time (ICMP_RAW_RECV_WAIT_MS) and reports -EAGAIN.
+			 * Linux's blocking recvfrom instead sleeps until data arrives *or a
+			 * signal interrupts it*, returning -EINTR.  BusyBox ping depends on
+			 * that difference: it prints "recvfrom: Resource temporarily
+			 * unavailable" for anything but EINTR (networking/ping.c), so
+			 * -EAGAIN in the one-second gap between probes is a diagnostic the
+			 * user should never see.
+			 *
+			 * So: when this process has an armed ITIMER_REAL, keep waiting in
+			 * the same bounded rounds the worker uses, raising the timer at each
+			 * round, and report -EINTR once it fires (the runtime then runs the
+			 * guest's SIGALRM handler, exactly as it does for ^C).  Without an
+			 * armed timer nothing changes -- one bounded wait, then the same
+			 * -EAGAIN a non-blocking or timer-less caller already gets, so this
+			 * can never turn a poll-driven loop into a spin.
+			 */
+			if (ret === E.EAGAIN && self._timerRemainingMs(self.currentProc) > 0) {
+				const timer = self._timerOf(self.currentProc);
+				const now = Date.now();
+				const guard = Math.min(now + MAX_TIMED_RECV_MS, timer.deadline + 1000);
+				for (;;) {
+					self._checkInterrupt('recvfrom');
+					if (self._signalWantsEintr()) {
+						ret = E.EINTR;
+						self.timerStats.interrupted += 1;
+						break;
+					}
+					/* One-shot expiry (or a disarm) ends the wait: with
+					 * nothing left to interrupt it, the honest answer is the
+					 * worker's own EAGAIN. */
+					if (!(self._timerRemainingMs(self.currentProc) > 0)) break;
+					if (Date.now() >= guard) break;
+					ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
+						lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
+					if (ret !== E.EAGAIN) break;
+				}
+			}
 			if (ret > 0) {
 				guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + ret), buf);
 			}
@@ -3030,6 +3229,108 @@ export class Runtime {
 			return BigInt(ret);
 		}
 
+		/* ---- interval timers: setitimer(38) / getitimer(36) / alarm(37) ----
+		 * x86-64 LP64 `struct itimerval` is two `struct timeval`s of two
+		 * 64-bit fields each: { it_interval, it_value } = 32 bytes, at
+		 * {tv_sec, tv_usec} = {+0, +8}.  The guest pointer is a soft-MMU
+		 * offset here, so the struct is read/written through guestBytes().
+		 * The clock itself lives in the adapter (_timerSet/_fireDueTimers);
+		 * the values below only marshal Linux's ABI onto it. */
+		const ITIMERVAL_SIZE = 32;
+		const TIMEVAL_SIZE64 = 16;
+
+		function readTimevalMs(dv, off) {
+			/* Clamp to the host's honest range instead of letting a giant
+			 * tv_sec become an Infinity deadline. */
+			const sec = Number(dv.getBigInt64(off, true));
+			const usec = Number(dv.getBigInt64(off + 8, true));
+			if (!Number.isFinite(sec) || !Number.isFinite(usec)) return MAX_TIMER_MS;
+			const ms = sec * 1000 + usec / 1000;
+			if (!Number.isFinite(ms) || ms > MAX_TIMER_MS) return MAX_TIMER_MS;
+			return Math.max(0, ms);
+		}
+
+		function writeTimevalMs(dv, off, ms) {
+			const total = Math.max(0, Math.round(Number.isFinite(ms) ? ms : 0));
+			dv.setBigInt64(off, BigInt(Math.floor(total / 1000)), true);
+			dv.setBigInt64(off + 8, BigInt((total % 1000) * 1000), true);
+		}
+
+		/* ITIMER_REAL(0) is timed; ITIMER_VIRTUAL(1) and ITIMER_PROF(2) count
+		 * CPU time, which this cooperative host cannot measure, so they are
+		 * refused honestly (-ENOSYS, named in the log) instead of firing at a
+		 * moment that has nothing to do with the guest's CPU usage. */
+		function timerWhich(raw) {
+			const which = Number(BigInt.asIntN(32, BigInt(raw)));
+			if (which === 0) return { which };
+			if (which === 1 || which === 2) {
+				self.timerStats.refused += 1;
+				self.log(`[timer] ITIMER_${which === 1 ? 'VIRTUAL' : 'PROF'} refused: ` +
+					'this host has no per-process CPU-time clock (-ENOSYS)');
+				return { err: E.ENOSYS };
+			}
+			return { err: E.EINVAL };
+		}
+
+		function sysSetitimer(whichRaw, newRaw, oldRaw) {
+			const picked = timerWhich(whichRaw);
+			if (picked.err) return BigInt(picked.err);
+			if (BigInt.asUintN(64, BigInt(newRaw)) === 0n) return BigInt(E.EFAULT);
+			const newPtr = ptrOf(newRaw);
+			if (newPtr === null || !guestRangeOk(newPtr, ITIMERVAL_SIZE)) {
+				return BigInt(E.EFAULT);
+			}
+			let oldPtr = 0;
+			if (BigInt.asUintN(64, BigInt(oldRaw)) !== 0n) {
+				oldPtr = ptrOf(oldRaw);
+				if (oldPtr === null) return BigInt(E.EFAULT);
+				if (!guestRangeOk(oldPtr, ITIMERVAL_SIZE)) return BigInt(E.EFAULT);
+			}
+			const dv = new DataView(guestBytes().buffer);
+			const intervalMs = readTimevalMs(dv, newPtr);
+			const valueMs = readTimevalMs(dv, newPtr + TIMEVAL_SIZE64);
+			const proc = self.currentProc;
+			/* An interval timer belongs to a process; without one there is
+			 * nothing to attach it to (and nothing that could receive the
+			 * SIGALRM), so say so instead of arming an orphan. */
+			if (!proc) return BigInt(E.EINVAL);
+			const timer = proc.itimerReal;
+			const prevInterval = timer ? timer.interval : 0;
+			const prevRemaining = self._timerRemainingMs(proc);
+			self._timerSet(proc, valueMs, intervalMs);
+			if (oldPtr) {
+				/* setitimer(2) reports the *previous* setting: the time that
+				 * was left, and the interval it would have repeated at. */
+				writeTimevalMs(dv, oldPtr, prevInterval);
+				writeTimevalMs(dv, oldPtr + TIMEVAL_SIZE64, prevRemaining);
+			}
+			return 0n;
+		}
+
+		function sysGetitimer(whichRaw, curRaw) {
+			const picked = timerWhich(whichRaw);
+			if (picked.err) return BigInt(picked.err);
+			const cur = ptrOf(curRaw);
+			if (cur === null || !guestRangeOk(cur, ITIMERVAL_SIZE)) {
+				return BigInt(E.EFAULT);
+			}
+			const proc = self.currentProc;
+			const timer = proc ? proc.itimerReal : null;
+			const dv = new DataView(guestBytes().buffer);
+			writeTimevalMs(dv, cur, timer ? timer.interval : 0);
+			writeTimevalMs(dv, cur + TIMEVAL_SIZE64, self._timerRemainingMs(proc));
+			return 0n;
+		}
+
+		/* alarm(2) is setitimer(ITIMER_REAL) with it_interval = 0, and returns
+		 * the seconds that were left on the previous alarm (rounded up). */
+		function sysAlarm(secRaw) {
+			const sec = Number(BigInt.asUintN(32, BigInt(secRaw)));
+			const previousMs = self._timerSet(
+				self.currentProc, sec > 0 ? sec * 1000 : 0, 0);
+			return BigInt(previousMs > 0 ? Math.ceil(previousMs / 1000) : 0);
+		}
+
 		function sysGetrandom(bufRaw, lenRaw, flagsRaw) {
 			const len = lenOf(lenRaw);
 			if (len === null) return BigInt(-E.EINVAL);
@@ -3256,6 +3557,12 @@ export class Runtime {
 				case 271: return sysPoll(a[0], a[1], a[2]);
 				case 72: return sysFcntl(a[0], a[1], a[2]);
 				case 35: return sysNanosleep(a[0], a[1]);
+				/* Interval timers: ITIMER_REAL is the one this host can time
+				 * honestly (see _fireDueTimers).  BusyBox ping schedules probes
+				 * 2..N from the SIGALRM handler these arm. */
+				case 36: return sysGetitimer(a[0], a[1]);
+				case 37: return sysAlarm(a[0]);
+				case 38: return sysSetitimer(a[0], a[1], a[2]);
 				case 230: return sysClockNanosleep(a[0], a[1], a[2], a[3]);
 				case 318: return sysGetrandom(a[0], a[1], a[2]);
 				case 63: return sysUname(a[0]);
@@ -3789,6 +4096,11 @@ export class Runtime {
 			sid: proc.sid | 0,
 		});
 		next.children = proc.children;
+		/* execve(2) disarms interval timers (POSIX: the new image starts with
+		 * none).  `next` is a fresh process record, so it already has no
+		 * timer; the explicit clear documents the rule and keeps it true if
+		 * the replacement ever starts sharing parent state. */
+		next.itimerReal = null;
 		proc.state = 'replaced';
 		proc.replacedBy = next;
 		/* The kernel row (fd table + signal row) now belongs to the
@@ -3811,6 +4123,9 @@ export class Runtime {
 	_releaseProcessKernelFds(proc) {
 		if (!proc || proc.kernelFdsReleased) return;
 		proc.kernelFdsReleased = true;
+		/* Linux drops a process's interval timers when it exits: a dead pid must
+		 * never keep a deadline that would fire into a recycled slot. */
+		this._timerDisarm(proc);
 		/* Unregister the pid from the kernel's signal pid->slot table before
 		 * the fd row is recycled; otherwise a dead pid would keep matching a
 		 * reused slot (the kernel documents set_ids(slot,0,0,0) for this). */
@@ -4101,6 +4416,11 @@ export class Runtime {
 					forePgrp: 0,
 					sid: proc.sid | 0,
 				});
+				/* fork(2) does NOT inherit interval timers (POSIX: the child
+				 * starts with all three disarmed, the parent keeps its own).
+				 * `child` is a fresh process record, so it has none; the
+				 * explicit clear pins the rule. */
+				child.itimerReal = null;
 				/* fork(2) inherits the parent's cwd.  The VFS keys cwd by pid
 				 * (one shell per process), so the child must be given its own
 				 * copy of the parent row; execve keeps the pid, so a
@@ -4697,11 +5017,25 @@ export class Runtime {
 				ttySignalRaises: (this.tty && Number.isInteger(this.tty.signalRaises))
 					? this.tty.signalRaises : null,
 			},
+			/* Interval timers: what the host really did with setitimer(38)/
+			 * getitimer(36)/alarm(37).  `fired` counts expiries that became a
+			 * pending SIGALRM; `interrupted` the blocking recvfrom calls that
+			 * reported -EINTR because of one. */
+			timers: { ...this.timerStats },
 			processes: [...this.processes.values()].map((p) => ({
 				pid: p.pid, ppid: p.ppid, kernelSlot: p.kernelSlot,
 				pgrp: p.pgrp, forePgrp: p.forePgrp,
 				state: p.state, exitCode: p.exitCode, trap: p.trap,
 				argv: p.argv,
+				/* ITIMER_REAL is the only interval timer this host runs (see
+				 * _fireDueTimers); reporting it per process is what lets a test
+				 * state the fork/execve/exit policy instead of guessing. */
+				itimerReal: p.itimerReal ? {
+					armed: !!p.itimerReal.deadline,
+					remainingMs: Math.max(0, (p.itimerReal.deadline || 0) - Date.now()),
+					intervalMs: p.itimerReal.interval,
+					expiries: p.itimerReal.expiries,
+				} : null,
 				/* 0 once the child has been reaped and its image retired. */
 				memoryBytes: p.memory ? p.memory.buffer.byteLength : 0,
 				mmu: p.mmu && p.mmu.present ? 'soft' : 'none',
