@@ -492,7 +492,7 @@ export class Runtime {
 
 	/* The c6os kernel uses the *host* fd returned by c6_wasm_socket_open() as
 	 * the guest fd (fd_mark(fd, OBJ_SOCKET)).  It must therefore come from the
-	 * same monotonic allocator as ImageFs.open(), or a socket would overwrite
+	 * same recycled fd pool as ImageFs.open(), or a socket would overwrite
 	 * an open file descriptor in the kernel's per-process fd table.  ImageFs
 	 * exposes reserveFd() for exactly this; the fallback advances a private
 	 * counter and, for ImageFs-shaped objects without reserveFd(), also skips
@@ -522,13 +522,26 @@ export class Runtime {
 	}
 
 	/* Allocate an adapter-owned socket fd for the no-relay case.  It uses the
-	 * same monotonic guest-fd space as ImageFs/socketHost, so it cannot
-	 * shadow an open file, and the adapter intercepts ioctl/close for it. */
+	 * same recycled guest-fd space as ImageFs/socketHost, so it cannot shadow
+	 * an open file, the adapter intercepts ioctl/close for it, and closing it
+	 * returns the number to the pool. */
 	_openControlSocket(reason) {
 		const fd = this._allocHostFd();
+		if (!(fd >= 0)) return fd;   /* -EMFILE: the pool is full */
 		this.controlSockets.add(fd);
 		this.log(`[socket] control fd=${fd} (${reason}); network I/O stays ENOSYS`);
 		return fd;
+	}
+
+	/* Return a host descriptor number that no longer backs a socket.  The
+	 * kernel's socket close path (fd_close_desc -> c6_wasm_socket_close) never
+	 * reaches ImageFs, so without this every socket would burn one number for
+	 * the lifetime of the page and a long session would exhaust the pool. */
+	_releaseHostFd(fd) {
+		fd = fd | 0;
+		this.controlSockets.delete(fd);
+		if (this.fs && typeof this.fs.releaseFd === 'function') return this.fs.releaseFd(fd);
+		return false;
 	}
 
 	_isControlSocket(fd) {
@@ -724,7 +737,15 @@ export class Runtime {
 				socketHost.sendto(fd, buf, len, flags, addr, addrlen),
 			c6_wasm_socket_recvfrom: (fd, buf, len, flags, addr, addrlenp) =>
 				socketHost.recvfrom(fd, buf, len, flags, addr, addrlenp),
-			c6_wasm_socket_close: (fd) => socketHost.close(fd),
+			/* The kernel drops the last reference to the socket object here, so
+			 * the host number it was using is free again.  Releasing it keeps a
+			 * long session (ifconfig/curl in a loop) from leaking one pool slot
+			 * per socket. */
+			c6_wasm_socket_close: (fd) => {
+				const ret = socketHost.close(fd);
+				self._releaseHostFd(fd);
+				return ret;
+			},
 			c6_wasm_getsockopt: (fd, level, optname, val, lenp) =>
 				socketHost.getsockopt(fd, level, optname, val, lenp),
 			c6_wasm_setsockopt: (fd, level, optname, val, len) =>
@@ -1813,7 +1834,10 @@ export class Runtime {
 				case 3: {
 					const fd = Number(BigInt.asIntN(32, a[0]));
 					if (self._isControlSocket(fd)) {
-						self.controlSockets.delete(fd);
+						/* Adapter-owned socket: close it and give the pool slot
+						 * back (the kernel never marked it, so there is no
+						 * fd_close_desc for it). */
+						self._releaseHostFd(fd);
 						return 0n;
 					}
 					return BigInt(kernelCall(3, a[0]));
