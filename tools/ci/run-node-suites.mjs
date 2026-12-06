@@ -141,6 +141,24 @@ const SUITES = [
 		args: ['--dist', 'web/x64-alpine'],
 		why: 'shell -> uya-agent TUI -> Ctrl-C -> shell on the shipped gz-only agent module',
 	},
+	{
+		id: 'c6app-sign',
+		file: 'tools/c6app-sign.test.mjs',
+		args: [],
+		why: 'c6app signing (§8): canonical digest stability, ed25519/p256 signatures, ' +
+			'trust.d/revoked.d + require/allow-unsigned/strict policy, the artifact tamper ' +
+			'matrix, TOFU key rotation, and the sign->verify CLI round-trip',
+	},
+	{
+		id: 'c6sig',
+		file: 'tools/guest-installer/test-c6sig.mjs',
+		args: [],
+		why: 'C c6os-app verifier (§8): canonical manifest digest byte-identical to the ' +
+			'JSON canonicaliser in tools/c6app-manifest.mjs, attributed ed25519/SHA-256, ' +
+			'trust.d + revoked.d under all three policies, the tamper matrix ' +
+			'(manifest byte, artifact byte, wrong key, unknown keyId, revoked key), ' +
+			'gzip containers and the documented c6os-verify exit codes',
+	},
 ];
 
 /* Explicit known-red list: a TODO comment, not a silent skip.  These are
