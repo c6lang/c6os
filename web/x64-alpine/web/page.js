@@ -316,7 +316,22 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		convertEol: false,
 		fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace',
 		fontSize: 14,
-		lineHeight: 1.0,
+		/* lineHeight is a CLIPPING decision, not a spacing one.  xterm sizes a
+		 * cell as floor(charHeight * lineHeight) and the DOM renderer gives every
+		 * row `height: <cell>px; line-height: <cell>px; overflow: hidden`, so any
+		 * glyph ink below the cell is deleted.  DejaVu Sans Mono is the only
+		 * family in this stack that exists on Linux, and at 14px its normal line
+		 * box is 16px with '_' drawn from 2.76 to 3.30px BELOW the baseline (glyph
+		 * yMin -483 / yMax -403 of 2048 units - the bar's bottom edge sits exactly
+		 * on the hhea descent line).  At 1.0 that is a 16px cell, the baseline
+		 * lands at 13px and the underscore's one painted device-pixel row is
+		 * [16,17) - wholly below the row, so every '_' rendered as a blank space
+		 * while letters and box drawing were fine.  1.2 makes a 19px cell
+		 * (baseline 14px, underscore ink [17,18)) with a pixel to spare; 1.1875 is
+		 * the exact floor for that pixel, and a bare 1.15 (cell 18px) leaves zero
+		 * margin.  No vertical padding is added to the glyphs: the cell is the
+		 * only thing that moves.  Pinned by tests/check-term-lineheight-node.mjs. */
+		lineHeight: 1.2,
 		theme: {
 			background: '#0b0e13',
 			foreground: '#d7dce5',

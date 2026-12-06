@@ -56,6 +56,15 @@ const SUITES = [
 			'OPFS is a safe boot (fake OPFS + fake fetch, no browser)',
 	},
 	{
+		id: 'term-lineheight',
+		file: 'web/x64-alpine/tests/check-term-lineheight-node.mjs',
+		args: [],
+		why: 'the terminal cell must leave DejaVu Sans Mono\'s underscore a pixel of room: ' +
+			'lineHeight 1.0 makes a 16px cell whose row (overflow: hidden) ends above the ' +
+			'underscore ink row, so every "_" rendered as a space; parses the Terminal ' +
+			'options out of page.js and re-checks the font tables when the .ttf is installed',
+	},
+	{
 		id: 'procfs',
 		file: 'web/x64-alpine/tests/test-procfs.mjs',
 		args: [],
