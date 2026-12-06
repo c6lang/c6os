@@ -601,8 +601,10 @@ test('a real direct module still reads back as the emitter baked it', { timeout:
 });
 
 test('a case declares the backends it exists on, and the reason travels with it', () => {
-	const irOnly = { name: 'x', backends: ['ir'], backendsReason: 'xgetbv is not lifted' };
-	assert.deepEqual(caseBackend(irOnly, 'direct'), { backend: 'ir', reason: 'xgetbv is not lifted' });
+	/* A placeholder reason: this leg checks that the reason travels, not that
+	 * some particular instruction is missing from a particular backend. */
+	const irOnly = { name: 'x', backends: ['ir'], backendsReason: 'this case needs something the direct backend cannot model' };
+	assert.deepEqual(caseBackend(irOnly, 'direct'), { backend: 'ir', reason: 'this case needs something the direct backend cannot model' });
 	assert.deepEqual(caseBackend(irOnly, 'ir'), { backend: 'ir', reason: null });
 	assert.deepEqual(caseBackend({ name: 'y' }, 'direct'), { backend: 'direct', reason: null });
 	assert.deepEqual(caseBackend({ name: 'y' }, 'ir'), { backend: 'ir', reason: null });
@@ -717,17 +719,75 @@ test('the same fixture is byte-identical through the direct backend', { timeout:
 	assert.match(r.stdout, /PASS\s+byte-identical/);
 });
 
-test('the direct backend refuses a program it cannot lift, and there is no auto to fall back to', { timeout: 900000 }, (t) => {
+test('the direct backend refuses a program it cannot emit, and there is no auto to fall back to', { timeout: 900000 }, (t) => {
 	if (!HAVE_GCC) return t.skip('gcc is not installed');
 	if (!X64LANG) return t.skip('x64lang is not installed (set X64LANG_BIN)');
+	/* Which instruction the emitter stops on is a coverage detail and it moves:
+	 * this fixture used to be refused on xgetbv, which the direct backend now
+	 * models, and it is refused today on a jump it cannot resolve.  The contract
+	 * does not move: a guest the direct backend cannot emit is a build FAIL that
+	 * carries x64lang's own diagnostic, writes no artifact, and is not retried
+	 * on another backend.  Pin the contract, never the instruction of the day. */
 	const dir = tmpDir('alu-no-auto');
 	const elf = path.join(dir, 'alu');
 	const cc = spawnSync('gcc', ['-static', '-O1', '-o', elf, path.join(FIXTURES, 'alu.c')], { encoding: 'utf8', timeout: 120000 });
 	assert.equal(cc.status, 0, `gcc: ${cc.stderr}`);
-	const forced = runHarness(['run', '--elf', elf, '--backend=direct', '--opt', 'O1'], { env: fixtureEnv });
+
+	/* Watch the compiler instead of inferring from prose: x64lang is invoked
+	 * through a shim that records its argv and then execs the real binary, so
+	 * "it did not retry on another backend" is observed.  A shim is not an
+	 * x64lang tree, so the runtime sources it would otherwise find beside the
+	 * real binary are named explicitly (the same <tree>/wasm the tool looks
+	 * for; a direct build cannot emit without them). */
+	const runtimeDir = [path.resolve(path.dirname(X64LANG), '..', 'wasm'), '/tmp/x64lang-final/x64lang/wasm']
+		.find((d) => fs.existsSync(path.join(d, 'x64_runtime.c')));
+	assert.ok(runtimeDir, `x64_runtime.c is not next to ${X64LANG}; the direct backend cannot emit without it`);
+	const shimDir = tmpDir('x64lang-shim');
+	const calls = path.join(shimDir, 'calls.log');
+	const shim = path.join(shimDir, 'x64lang');
+	const shq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+	fs.writeFileSync(shim, `#!/bin/sh\nprintf '%s\\n' "$*" >> ${shq(calls)}\nexec ${shq(X64LANG)} "$@"\n`);
+	fs.chmodSync(shim, 0o755);
+
+	const cacheDir = path.join(dir, 'cache');
+	const forced = runHarness(
+		['run', '--elf', elf, '--backend=direct', '--opt', 'O1', '--cache-dir', cacheDir, '--json'],
+		{ env: { X64LANG_BIN: shim, X64LANG_RUNTIME_DIR: runtimeDir } }
+	);
+	/* A build failure is exit 1 (2 is a usage error), so this is a FAIL, not a skip. */
 	assert.equal(forced.status, 1, `${forced.stdout}\n${forced.stderr}`);
-	assert.match(forced.stdout, /--backend=direct could not emit this guest/);
-	assert.match(forced.stdout, /xgetbv unsupported by the direct backend/);
+	const result = JSON.parse(forced.stdout);
+	assert.equal(result.status, 'FAIL', forced.stdout);
+	/* The refusal is the tool's own class, and the reason is x64lang's own text. */
+	assert.match(result.message, /^BUILD /);
+	assert.match(result.message, /EDIRECT/);
+	assert.match(result.message, /--backend=direct could not emit this guest/);
+	/* One build attempt, and it is the direct backend: no retry, no second backend. */
+	assert.ok(fs.existsSync(calls), 'x64lang was never invoked');
+	const invocations = fs.readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean);
+	const builds = invocations.filter((line) => line.includes('--backend='));
+	assert.equal(builds.length, 1, `one build attempt, got:\n${invocations.join('\n')}`);
+	assert.match(builds[0], /--backend=direct\b/);
+	for (const line of invocations) assert.doesNotMatch(line, /--backend=ir\b/, `retried on the ir backend:\n${line}`);
+	/* The diagnostic is x64lang's, verbatim: its `x64lang: <file>: <why>` prefix
+	 * naming the very guest it was handed (taken from the recorded argv, so the
+	 * test does not guess the path either). */
+	const handedElf = builds[0].split(' ')[0];
+	const diagnostic = result.message.split('\n').find((line) => line.startsWith('x64lang: '));
+	assert.ok(diagnostic, `the failure carries x64lang's own diagnostic:\n${result.message}`);
+	assert.ok(
+		diagnostic.startsWith(`x64lang: ${handedElf}: `),
+		`the diagnostic names the guest x64lang was handed (${handedElf}):\n${diagnostic}`
+	);
+	assert.match(diagnostic, /^x64lang: \S+: \S/);
+	/* A case that emitted no guest ran no guest, and left nothing behind for a
+	 * later run to execute: no module, no meta, no comparison. */
+	assert.equal(result.wasm, undefined);
+	assert.equal(result.native, undefined);
+	const guestsDir = path.join(cacheDir, 'guests');
+	const left = fs.existsSync(guestsDir) ? fs.readdirSync(guestsDir) : [];
+	assert.deepEqual(left.filter((f) => /\.(wasm|json)$/.test(f)), [], `a failed build wrote ${left.join(', ')}`);
+
 	/* x64lang removed auto; a harness that still accepted it would be promising a
 	 * fallback that no longer exists, so it is a usage error (exit 2). */
 	const auto = runHarness(['run', '--elf', elf, '--backend=auto', '--opt', 'O1'], { env: fixtureEnv });

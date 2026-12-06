@@ -454,6 +454,15 @@ funcref 表分发」）。用同一个 ELF、同一个 `--argv`、同一个 adap
 不同字节 2 条）。差异可以量化：新旧产物只差 685 B，正好是 survey 报的
 `cfgs_indirect=180` 个间接跳转点各多几条指令。
 
+接着把 direct 模块的 `clone`/`fork`/`vfork`/`execve`/`wait4` 接进 adapter 的
+X4d 进程桥（direct 只导入 `linux.syscall`，这些号原先落到通用 switch 上返回
+`-ENOSYS`，`sh -c 'cp a b && cat b'` 直接死在 "can't fork"），语料升到
+**384/405**：5 条 `-ENOSYS`、坏地址 2 条、行为差异 2 条都消失，`seq` 的浮点
+用例也随 x87 修复转绿。剩下 **21 条全部是 `reason 4`**，且都是同一个机制：
+`setjmp`/`longjmp` 的目标是**另一个函数内部的 block**（11 条 `0x4582e0`、7 条
+`0x40280e`、2 条 `0x4af8a6`、1 条 `0x49b4b0`），即 x64lang 侧 pending-pc /
+interior-block 重入（gap register B5），宿主侧没有剩余工作。
+
 所以 `build/parity/guest.wasm` 现在带一张 provenance stamp
 （`guest.wasm.stamp.json`：x64lang 的 sha256 + 版本、产物的 sha256、backend
 与烘入的 argv），`tools/x64-docker-guest.mjs` 写它，
