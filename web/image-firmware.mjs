@@ -53,6 +53,23 @@
  * page can therefore trust the returned manifest, and a corrupted upload fails
  * loudly instead of half-booting.
  *
+ * HARDLINKS
+ * ---------
+ * A `kind: 'file'` entry may carry an optional `hardlink` field naming another
+ * entry whose bytes it shares: Docker images hardlink every busybox applet to
+ * `/bin/busybox`, and the packer stores the payload once (see
+ * `tools/x64-docker-image.mjs`).  Such an entry has `offset: 0` and `bytes: 0`
+ * and no bytes in the blob.  Validation keeps the field strictly optional (a
+ * manifest without it behaves exactly as before) and rejects misuse:
+ *   EBADPATH   hardlink is not a non-empty absolute normalised path, or it
+ *              points at the entry itself
+ *   EBADENTRY  hardlink is set on a dir/symlink entry, or does not name an
+ *              existing `kind: 'file'` entry, or names another hardlink (no
+ *              chains)
+ *   EBADENTRY  hardlink entry carries a payload (offset !== 0 or bytes !== 0)
+ * The target entry must be the payload owner, so a reader can resolve every
+ * link in one step.
+ *
  * Errors carry `{ name: 'FirmwareError', code, offset?, path? }`:
  *   EBADTYPE ETRUNCATED EBADMAGIC EOVERSIZE EBADJSON EBADMANIFEST
  *   EBADBLOBLEN EBADPATH EBADMODE EBADOFFSET EBADENTRY ELENGTH
@@ -63,6 +80,26 @@ export const FIRMWARE_MAGIC = 'C6XIMG1\n';
 
 /** Manifest `format` value this module accepts. */
 export const FIRMWARE_FORMAT = 'c6os-x64-alpine-image/1';
+
+/**
+ * Version 2 adds the installed wasm modules to the same container:
+ *
+ *   offset 0            8 bytes  magic "C6XIMG1\n"
+ *   offset 8            4 bytes  u32 manifest JSON length
+ *   offset 12           N bytes  manifest JSON (`c6os-x64-alpine-image/2`)
+ *   offset 12+N         B bytes  the /1 blob (the rootfs files, unchanged)
+ *   offset 12+N+B       M bytes  the modules blob: every `.c6wasm` in
+ *                                `manifest.modules` order, offset/bytes
+ *                                relative to the start of this region
+ *
+ * The framing, the manifest JSON encoding, the /1 entry validation and the
+ * module validation are shared with version 1, so a `/2` container never
+ * drifts from the `/1` format.  A `/1` reader rejects a `/2` container with
+ * `EBADMANIFEST` *before* it looks at the blob lengths: the format field is
+ * checked first, so the failure is "this is a newer format", never a confusing
+ * truncated-payload error.  See serializeFirmwareContainerV2().
+ */
+export const FIRMWARE_FORMAT_V2 = 'c6os-x64-alpine-image/2';
 
 /** Bytes before the manifest JSON: magic + u32 length. */
 export const FIRMWARE_HEADER_BYTES = FIRMWARE_MAGIC.length + 4;
@@ -150,10 +187,11 @@ function validateManifest(manifest, blobLength) {
 	if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
 		fail('EBADMANIFEST', 'manifest must be a JSON object');
 	}
-	if (manifest.format !== FIRMWARE_FORMAT) {
+	if (manifest.format !== FIRMWARE_FORMAT && manifest.format !== FIRMWARE_FORMAT_V2) {
 		fail(
 			'EBADMANIFEST',
-			`manifest.format is ${JSON.stringify(manifest.format)}, expected ${JSON.stringify(FIRMWARE_FORMAT)}`
+			`manifest.format is ${JSON.stringify(manifest.format)}, expected ${JSON.stringify(FIRMWARE_FORMAT)}` +
+				` or ${JSON.stringify(FIRMWARE_FORMAT_V2)}`
 		);
 	}
 	if (typeof manifest.blob !== 'string' || manifest.blob.length === 0) {
@@ -191,6 +229,10 @@ function validateManifest(manifest, blobLength) {
 
 	const counts = { entries: entries.length, dirs: 0, files: 0, symlinks: 0 };
 	const seen = new Set();
+	/* Hardlinked rows are resolved after the loop: a link may name an entry that
+	 * appears later in the table, so the existence/kind/chain checks need every
+	 * path first. */
+	const hardlinks = [];
 	for (let i = 0; i < entries.length; i++) {
 		const e = entries[i];
 		const where = `manifest.entries[${i}]`;
@@ -200,6 +242,11 @@ function validateManifest(manifest, blobLength) {
 		seen.add(e.path);
 		if (typeof e.kind !== 'string' || !ENTRY_KINDS.has(e.kind)) {
 			fail('EBADENTRY', `${where}: kind must be one of dir|file|symlink, got ${JSON.stringify(e.kind)}`, { path: e.path });
+		}
+		/* The optional hardlink alias belongs to regular files only: a directory
+		 * or a symlink with one is a corrupt (or hand-made) manifest. */
+		if (e.hardlink !== undefined && e.kind !== 'file') {
+			fail('EBADENTRY', `${where}: only file entries may carry "hardlink" (${e.path} is ${e.kind})`, { path: e.path });
 		}
 		checkMode(e.mode, where);
 		if (e.mtimeMs !== undefined && !Number.isFinite(e.mtimeMs)) {
@@ -230,6 +277,47 @@ function validateManifest(manifest, blobLength) {
 			if (offset + bytes > Number.MAX_SAFE_INTEGER) {
 				fail('EBADOFFSET', `${where}: file ${e.path} window overflows`, { path: e.path, offset });
 			}
+			if (e.hardlink !== undefined) {
+				checkAbsolutePath(e.hardlink, `${where}.hardlink`);
+				if (e.hardlink === e.path) {
+					fail('EBADPATH', `${where}: file ${e.path} cannot be its own hardlink target`, { path: e.path });
+				}
+				/* The payload lives in the target's window; a hardlink with bytes
+				 * of its own would make the blob ambiguous. */
+				if (offset !== 0 || bytes !== 0) {
+					fail(
+						'EBADENTRY',
+						`${where}: hardlink ${e.path} must not carry payload ` +
+							`(offset=${offset} bytes=${bytes}, expected 0/0)`,
+						{ path: e.path }
+					);
+				}
+				hardlinks.push({ path: e.path, target: e.hardlink, where });
+			}
+		}
+	}
+
+	/* Second pass: every hardlink must name a payload owner. */
+	if (hardlinks.length > 0) {
+		const byPath = new Map();
+		for (const e of entries) byPath.set(e.path, e);
+		for (const h of hardlinks) {
+			const target = byPath.get(h.target);
+			if (!target) {
+				fail('EBADENTRY', `${h.where}: hardlink ${h.path} names ${JSON.stringify(h.target)}, which is not in entries`, {
+					path: h.path,
+				});
+			}
+			if (target.kind !== 'file') {
+				fail('EBADENTRY', `${h.where}: hardlink ${h.path} names ${h.target}, which is ${target.kind}, not a file`, {
+					path: h.path,
+				});
+			}
+			if (target.hardlink !== undefined) {
+				fail('EBADENTRY', `${h.where}: hardlink ${h.path} names ${h.target}, which is itself a hardlink (chains are not allowed)`, {
+					path: h.path,
+				});
+			}
 		}
 	}
 
@@ -253,6 +341,40 @@ export function isFirmwareContainer(bytes) {
 		if (u8[i] !== FIRMWARE_MAGIC.charCodeAt(i)) return false;
 	}
 	return true;
+}
+
+/** True when the bytes start with the gzip magic `1f 8b`. */
+function hasGzipMagic(u8) {
+	return u8.byteLength >= 2 && u8[0] === 0x1f && u8[1] === 0x8b;
+}
+
+/**
+ * Decide what a Worker `start` message's `imageFirmwareBytes` actually is.
+ *
+ * The page now caches the *decompressed* container and sends it with
+ * `imageFirmwareIsContainer: true`, so a restart must not gunzip it again.
+ * The gzip magic is still sniffed first and wins over the flag: a caller that
+ * sets the flag on a `.c6img.gz` file is inflating, not skipping a step.  The
+ * result tells the Worker whether to call DecompressionStream at all; this
+ * function itself is pure and has no compression dependency, which is why the
+ * decision is testable in Node.
+ *
+ * @param {{imageFirmwareBytes: Uint8Array|ArrayBuffer|ArrayBufferView,
+ *          imageFirmwareIsContainer?: boolean}} message
+ * @returns {{bytes: Uint8Array, encoding: 'raw'|'gzip'}} `raw` means the bytes
+ *   are already the container and must NOT be inflated.
+ */
+export function firmwareStartBytes(message) {
+	const value = message && message.imageFirmwareBytes;
+	if (value === undefined || value === null) {
+		fail('EBADTYPE', 'imageFirmwareBytes is required when firmware is supplied');
+	}
+	const bytes = asBytes(value, 'imageFirmwareBytes');
+	/* `imageFirmwareIsContainer` documents the page's intent (and is accepted
+	 * from the start message), but the two magic bytes are the authoritative
+	 * test: a gzip upload must inflate even if the flag is wrong, and a
+	 * container never starts with 1f 8b. */
+	return { bytes, encoding: hasGzipMagic(bytes) ? 'gzip' : 'raw' };
 }
 
 /**
@@ -298,6 +420,22 @@ export function parseFirmwareContainer(bytes) {
 		manifest = JSON.parse(json);
 	} catch (err) {
 		fail('EBADMANIFEST', `manifest JSON does not parse: ${err.message}`);
+	}
+	/*
+	 * Reject a newer format *first*, before the length checks: a `/2` container
+	 * carries a modules blob after the `/1` blob, which would otherwise surface
+	 * as a confusing "trailing bytes" (ELENGTH) or "blob too short" error.  The
+	 * stable answer is "this reader is too old", which is what lets an old page
+	 * show an honest message instead of a corruption warning.
+	 */
+	if (manifest !== null && typeof manifest === 'object' && !Array.isArray(manifest)
+		&& manifest.format === FIRMWARE_FORMAT_V2) {
+		fail(
+			'EBADMANIFEST',
+			`container format is ${JSON.stringify(FIRMWARE_FORMAT_V2)}, but this reader only ` +
+				`understands ${JSON.stringify(FIRMWARE_FORMAT)} (upgrade the reader)`,
+			{ format: manifest.format }
+		);
 	}
 	/*
 	 * The blob is the rest of the container, but its *declared* length is
@@ -371,4 +509,246 @@ export function serializeFirmwareContainer(manifest, blob) {
 	out.set(json, FIRMWARE_HEADER_BYTES);
 	out.set(blobBytes, FIRMWARE_HEADER_BYTES + json.byteLength);
 	return out;
+}
+
+/* ======================================================================== *
+ * Version 2: the /1 container plus installed wasm modules
+ * ======================================================================== */
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/**
+ * Validate `manifest.modules` against a modules blob of `modulesBytes`.
+ * Returns the counters `{ modules, bytes }`.  A module row is the installer's
+ * manifest entry plus `offset`/`bytes`/`sha256`, all of which are required: a
+ * module the loader cannot address or verify must never reach a page.
+ */
+function validateModules(manifest, modulesBytes) {
+	const rows = manifest.modules;
+	if (!Array.isArray(rows)) fail('EBADMANIFEST', 'manifest.modules must be an array');
+	if (rows.length > FIRMWARE_MAX_ENTRIES) {
+		fail('EOVERSIZE', `manifest.modules has ${rows.length} rows (limit ${FIRMWARE_MAX_ENTRIES})`);
+	}
+	if (manifest.modulesBytes !== modulesBytes) {
+		fail(
+			'EBADBLOBLEN',
+			`manifest.modulesBytes is ${JSON.stringify(manifest.modulesBytes)} but the modules blob is ${modulesBytes} bytes`
+		);
+	}
+	const seen = new Set();
+	let total = 0;
+	for (let i = 0; i < rows.length; i++) {
+		const m = rows[i];
+		const where = `manifest.modules[${i}]`;
+		if (m === null || typeof m !== 'object' || Array.isArray(m)) fail('EBADENTRY', `${where} must be an object`);
+		checkAbsolutePath(m.path, `${where}.path`);
+		if (seen.has(m.path)) fail('EBADPATH', `${where}: duplicate module path ${JSON.stringify(m.path)}`, { path: m.path });
+		seen.add(m.path);
+		if (typeof m.kind !== 'string' || !['program', 'dso', 'image'].includes(m.kind)) {
+			fail('EBADENTRY', `${where}: kind must be program|dso|image, got ${JSON.stringify(m.kind)}`, { path: m.path });
+		}
+		if (typeof m.sha256 !== 'string' || !SHA256_HEX.test(m.sha256)) {
+			fail('EBADENTRY', `${where}: sha256 must be 64 lowercase hex digits`, { path: m.path });
+		}
+		if (typeof m.elfSha256 !== 'string' || !SHA256_HEX.test(m.elfSha256)) {
+			fail('EBADENTRY', `${where}: elfSha256 must be 64 lowercase hex digits`, { path: m.path });
+		}
+		if (m.soname !== null && typeof m.soname !== 'string') {
+			fail('EBADENTRY', `${where}: soname must be a string or null`, { path: m.path });
+		}
+		if (!Array.isArray(m.needed) || m.needed.some((n) => typeof n !== 'string')) {
+			fail('EBADENTRY', `${where}: needed must be an array of strings`, { path: m.path });
+		}
+		const offset = checkNonNegativeInt(m.offset, `${where}.offset`);
+		const bytes = checkNonNegativeInt(m.bytes, `${where}.bytes`);
+		if (bytes === 0) fail('EBADENTRY', `${where}: a module row must carry bytes`, { path: m.path });
+		if (offset + bytes > modulesBytes) {
+			fail(
+				'EBADOFFSET',
+				`${where}: module ${m.path} window offset=${offset} bytes=${bytes} ends past the modules blob (${modulesBytes})`,
+				{ path: m.path, offset }
+			);
+		}
+		if (m.exports !== undefined) {
+			if (!Array.isArray(m.exports)) fail('EBADENTRY', `${where}: exports must be an array`, { path: m.path });
+			for (const x of m.exports) {
+				if (x === null || typeof x !== 'object') fail('EBADENTRY', `${where}: export rows must be objects`, { path: m.path });
+				if (typeof x.name !== 'string' || x.name.length === 0) {
+					fail('EBADENTRY', `${where}: export name must be a non-empty string`, { path: m.path });
+				}
+				checkNonNegativeInt(x.slot, `${where}.exports[].slot`);
+				checkNonNegativeInt(x.addr, `${where}.exports[].addr`);
+			}
+		}
+		total += bytes;
+	}
+	return { modules: rows.length, bytes: total };
+}
+
+/**
+ * Parse a `c6os-x64-alpine-image/2` container.
+ *
+ * @param {Uint8Array|ArrayBuffer} bytes uncompressed container
+ * @returns {{manifest:object, blob:Uint8Array, modulesBlob:Uint8Array,
+ *   modules:Map<string,Uint8Array>, meta:object}}
+ */
+export function parseFirmwareContainerV2(bytes) {
+	const u8 = asBytes(bytes, 'firmware container');
+	const total = u8.byteLength;
+	if (total < FIRMWARE_HEADER_BYTES) {
+		fail('ETRUNCATED', `container is ${total} bytes, need at least ${FIRMWARE_HEADER_BYTES} (magic + length)`);
+	}
+	for (let i = 0; i < FIRMWARE_MAGIC.length; i++) {
+		if (u8[i] !== FIRMWARE_MAGIC.charCodeAt(i)) {
+			fail('EBADMAGIC', `bad magic: expected ${JSON.stringify(FIRMWARE_MAGIC)}`);
+		}
+	}
+	const manifestBytes = ((u8[8] | (u8[9] << 8) | (u8[10] << 16) | (u8[11] << 24)) >>> 0);
+	if (manifestBytes > FIRMWARE_MAX_MANIFEST_BYTES) {
+		fail('EOVERSIZE', `manifest length ${manifestBytes} exceeds the ${FIRMWARE_MAX_MANIFEST_BYTES}-byte limit`);
+	}
+	if (manifestBytes === 0) fail('EBADMANIFEST', 'manifest length is zero');
+	const blobStart = FIRMWARE_HEADER_BYTES + manifestBytes;
+	if (blobStart > total) fail('ETRUNCATED', `container is ${total} bytes but the manifest alone needs ${blobStart}`);
+	let json;
+	try {
+		json = strictDecoder.decode(u8.subarray(FIRMWARE_HEADER_BYTES, blobStart));
+	} catch (err) {
+		fail('EBADMANIFEST', `manifest is not valid UTF-8: ${err.message}`);
+	}
+	let manifest;
+	try {
+		manifest = JSON.parse(json);
+	} catch (err) {
+		fail('EBADMANIFEST', `manifest JSON does not parse: ${err.message}`);
+	}
+	if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
+		fail('EBADMANIFEST', 'manifest must be a JSON object');
+	}
+	if (manifest.format === FIRMWARE_FORMAT) {
+		fail('EBADMANIFEST', `container is ${JSON.stringify(FIRMWARE_FORMAT)}; use parseFirmwareContainer() (v1)`);
+	}
+	if (manifest.format !== FIRMWARE_FORMAT_V2) {
+		fail('EBADMANIFEST', `manifest.format is ${JSON.stringify(manifest.format)}, expected ${JSON.stringify(FIRMWARE_FORMAT_V2)}`);
+	}
+	const declared = manifest.blobBytes;
+	if (!Number.isSafeInteger(declared) || declared < 0) {
+		fail('EBADMANIFEST', `manifest.blobBytes must be a non-negative integer, got ${JSON.stringify(declared)}`);
+	}
+	const modulesBytes = manifest.modulesBytes;
+	if (!Number.isSafeInteger(modulesBytes) || modulesBytes < 0) {
+		fail('EBADMANIFEST', `manifest.modulesBytes must be a non-negative integer, got ${JSON.stringify(modulesBytes)}`);
+	}
+	const available = total - blobStart;
+	if (declared + modulesBytes > available) {
+		fail('EBADBLOBLEN', `blob+modules need ${declared + modulesBytes} byte(s) but only ${available} follow the manifest`);
+	}
+	if (declared + modulesBytes < available) {
+		fail('ELENGTH', `container has ${available - declared - modulesBytes} trailing byte(s) after the declared payload`);
+	}
+	const blob = u8.subarray(blobStart, blobStart + declared);
+	const modulesBlob = u8.subarray(blobStart + declared, blobStart + declared + modulesBytes);
+	const rootCounts = validateManifest(manifest, blob.byteLength);
+	const counts = validateModules(manifest, modulesBlob.byteLength);
+	const modules = new Map();
+	for (const m of manifest.modules) {
+		modules.set(m.path, modulesBlob.subarray(m.offset, m.offset + m.bytes));
+	}
+	return {
+		manifest,
+		blob,
+		modulesBlob,
+		modules,
+		meta: {
+			magic: FIRMWARE_MAGIC,
+			format: manifest.format,
+			manifestBytes,
+			blobBytes: blob.byteLength,
+			modulesBytes: modulesBlob.byteLength,
+			totalBytes: total,
+			entries: rootCounts.entries,
+			dirs: rootCounts.dirs,
+			files: rootCounts.files,
+			symlinks: rootCounts.symlinks,
+			modules: counts.modules,
+			moduleBytes: counts.bytes,
+		},
+	};
+}
+
+/**
+ * Serialize a `/2` container: the `/1` manifest+blob are validated exactly as
+ * version 1 validates them, then the modules blob is validated against its
+ * own table.  Nothing about the `/1` layout changes, so a `/1` reader that
+ * (correctly) refuses this file sees a format error, not a malformed image.
+ *
+ * @param {object} manifest c6os-x64-alpine-image/2 manifest
+ * @param {Uint8Array|ArrayBuffer} [blob] the `/1` rootfs blob
+ * @param {Uint8Array|ArrayBuffer} [modulesBlob] the `.c6wasm` bytes
+ * @returns {Uint8Array} container bytes (uncompressed)
+ */
+export function serializeFirmwareContainerV2(manifest, blob, modulesBlob) {
+	const blobBytes = blob === undefined || blob === null ? new Uint8Array(0) : asBytes(blob, 'blob');
+	const modBytes = modulesBlob === undefined || modulesBlob === null ? new Uint8Array(0) : asBytes(modulesBlob, 'modules blob');
+	if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
+		fail('EBADMANIFEST', 'manifest must be a JSON object');
+	}
+	if (manifest.format !== FIRMWARE_FORMAT_V2) {
+		fail('EBADMANIFEST', `serializeFirmwareContainerV2 needs format ${JSON.stringify(FIRMWARE_FORMAT_V2)}`);
+	}
+	if (manifest.blobBytes !== undefined && manifest.blobBytes !== blobBytes.byteLength) {
+		fail('EBADBLOBLEN', `manifest.blobBytes is ${JSON.stringify(manifest.blobBytes)} but the blob is ${blobBytes.byteLength} bytes`);
+	}
+	if (manifest.modulesBytes !== undefined && manifest.modulesBytes !== modBytes.byteLength) {
+		fail(
+			'EBADBLOBLEN',
+			`manifest.modulesBytes is ${JSON.stringify(manifest.modulesBytes)} but the modules blob is ${modBytes.byteLength} bytes`
+		);
+	}
+	const full = { ...manifest, blobBytes: blobBytes.byteLength, modulesBytes: modBytes.byteLength };
+	validateManifest(full, blobBytes.byteLength);
+	validateModules(full, modBytes.byteLength);
+	const json = textEncoder.encode(JSON.stringify(full));
+	if (json.byteLength > FIRMWARE_MAX_MANIFEST_BYTES) {
+		fail('EOVERSIZE', `manifest JSON is ${json.byteLength} bytes (limit ${FIRMWARE_MAX_MANIFEST_BYTES})`);
+	}
+	const out = new Uint8Array(FIRMWARE_HEADER_BYTES + json.byteLength + blobBytes.byteLength + modBytes.byteLength);
+	for (let i = 0; i < FIRMWARE_MAGIC.length; i++) out[i] = FIRMWARE_MAGIC.charCodeAt(i);
+	new DataView(out.buffer).setUint32(FIRMWARE_MAGIC.length, json.byteLength, true);
+	out.set(json, FIRMWARE_HEADER_BYTES);
+	out.set(blobBytes, FIRMWARE_HEADER_BYTES + json.byteLength);
+	out.set(modBytes, FIRMWARE_HEADER_BYTES + json.byteLength + blobBytes.byteLength);
+	return out;
+}
+
+/**
+ * Format-dispatching parse for a caller that accepts both container versions.
+ *
+ * A `/1` caller that must stay strict keeps calling `parseFirmwareContainer()`
+ * (it rejects `/2` up front); this helper is for the page upload box and the
+ * image cache, which should carry installed modules through instead of
+ * refusing a newer file.  Throws the same `FirmwareError` codes either way.
+ */
+export function parseFirmwareContainerAny(bytes) {
+	const u8 = asBytes(bytes, 'firmware container');
+	if (u8.byteLength < FIRMWARE_HEADER_BYTES) {
+		fail('ETRUNCATED', `container is ${u8.byteLength} bytes, need at least ${FIRMWARE_HEADER_BYTES} (magic + length)`);
+	}
+	const manifestBytes = ((u8[8] | (u8[9] << 8) | (u8[10] << 16) | (u8[11] << 24)) >>> 0);
+	if (manifestBytes > FIRMWARE_MAX_MANIFEST_BYTES) {
+		fail('EOVERSIZE', `manifest length ${manifestBytes} exceeds the ${FIRMWARE_MAX_MANIFEST_BYTES}-byte limit`);
+	}
+	if (manifestBytes === 0) fail('EBADMANIFEST', 'manifest length is zero');
+	const blobStart = FIRMWARE_HEADER_BYTES + manifestBytes;
+	if (blobStart > u8.byteLength) {
+		fail('ETRUNCATED', `container is ${u8.byteLength} bytes but the manifest alone needs ${blobStart}`);
+	}
+	let probe;
+	try {
+		probe = JSON.parse(strictDecoder.decode(u8.subarray(FIRMWARE_HEADER_BYTES, blobStart)));
+	} catch (err) {
+		fail('EBADMANIFEST', `manifest JSON does not parse: ${err.message}`);
+	}
+	if (probe && typeof probe === 'object' && probe.format === FIRMWARE_FORMAT_V2) return parseFirmwareContainerV2(u8);
+	return parseFirmwareContainer(u8);
 }
