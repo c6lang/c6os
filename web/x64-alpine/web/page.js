@@ -27,7 +27,7 @@ import {
 	createTtySab,
 } from './tty-layout.mjs';
 import { LOAD_ASSETS, LoadProgressUi, streamFetchBytes } from './load-progress.mjs';
-import { parseFirmwareContainer } from './image-firmware.mjs';
+import { parseFirmwareContainerAny } from './image-firmware.mjs';
 import { createImageCache } from './image-cache.mjs';
 import {
 	HOSTFS,
@@ -1609,7 +1609,7 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			const { container, encoding } = await inflateFirmware(bytes);
 			/* Throws FirmwareError (stable `code`) on a truncated/garbage file;
 			 * nothing has been terminated at this point. */
-			const parsed = parseFirmwareContainer(container);
+			const parsed = parseFirmwareContainerAny(container);
 			const entries = parsed.meta.entries;
 			const blobBytes = parsed.meta.blobBytes;
 			/* Keep the upload's compressed bytes for the HUD, the decompressed
@@ -1666,7 +1666,7 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		if (!hit) return false;
 		let parsed;
 		try {
-			parsed = parseFirmwareContainer(hit.container);
+			parsed = parseFirmwareContainerAny(hit.container);
 		} catch (err) {
 			/* `last()` already pruned a missing/length-mismatched file; a
 			 * container that is present but does not parse is ignored here and

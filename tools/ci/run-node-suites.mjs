@@ -159,6 +159,15 @@ const SUITES = [
 			'(manifest byte, artifact byte, wrong key, unknown keyId, revoked key), ' +
 			'gzip containers and the documented c6os-verify exit codes',
 	},
+	{
+		id: 'x64lang-install',
+		file: 'tools/x64lang-install.test.mjs',
+		args: [],
+		why: 'host installer: ELF classification, NEEDED/SONAME, content-addressed cache hit, ' +
+			'byte-identical manifest, failed[] reasons, /2 firmware round-trip, adapter module store, ' +
+			'c6os-app/1 signature verification + provenance + verify-installed ' +
+			'(hermetic stub translator; real x64lang legs are skipped without X64LANG_BIN)',
+	},
 ];
 
 /* Explicit known-red list: a TODO comment, not a silent skip.  These are

@@ -60,7 +60,7 @@
  * Worker and in Node (the tests pass a fake OPFS).
  */
 
-import { FIRMWARE_FORMAT, parseFirmwareContainer } from './image-firmware.mjs';
+import { FIRMWARE_FORMAT, FIRMWARE_FORMAT_V2, parseFirmwareContainerAny } from './image-firmware.mjs';
 
 const DIR_NAME = 'c6os-images';
 const INDEX_NAME = 'index.json';
@@ -302,7 +302,7 @@ export function createImageCache({
 		}
 		let parsed;
 		try {
-			parsed = parseFirmwareContainer(container);
+			parsed = parseFirmwareContainerAny(container);
 		} catch {
 			parsed = null;
 		}
@@ -370,11 +370,15 @@ export function createImageCache({
 		 * a FIRMWARE_FORMAT bump invalidates it automatically. */
 		let meta;
 		try {
-			meta = parseFirmwareContainer(container).meta;
+			meta = parseFirmwareContainerAny(container).meta;
 		} catch {
 			return null;
 		}
-		if (meta.format !== acceptedFormat) return null;
+		/* A page that accepts /1 also accepts the /2 container built on top of
+		 * it; an explicitly pinned format still wins. */
+		const formatOk = meta.format === acceptedFormat
+			|| (acceptedFormat === FIRMWARE_FORMAT && meta.format === FIRMWARE_FORMAT_V2);
+		if (!formatOk) return null;
 		const source = record.sourceBytes === undefined || record.sourceBytes === null
 			? container
 			: toBytes(record.sourceBytes, 'sourceBytes');

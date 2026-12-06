@@ -310,6 +310,175 @@ export class GuestTrap extends Error {
 	}
 }
 
+/* ------------------------------------------------------------------------- *
+ * Installed-module store (docs/x64-installer.md)
+ *
+ * The installer writes `manifest.json` (`c6os-modules/1`) plus
+ * `modules/<sha256>.c6wasm`, and optionally a `c6os-x64-alpine-image/2`
+ * firmware whose `modules` table addresses the same blobs.  A store is the
+ * resolved form of either: path/soname/basename -> entry, entry -> bytes.
+ *
+ * It is pure (no I/O): the page passes the manifest plus a `modules` map, the
+ * Node host passes the same, and `__x64_host_load_module` resolves through it.
+ * A missing module is a typed error with a readable reason, never a silent
+ * ENOENT.
+ * ------------------------------------------------------------------------- */
+export class ModuleStoreError extends Error {
+	constructor(code, message, extra) {
+		super(`installed module: ${message}`);
+		this.name = 'ModuleStoreError';
+		this.code = code;
+		if (extra) Object.assign(this, extra);
+	}
+}
+
+/**
+ * Build a module store.
+ *
+ * @param {{manifest?:object, modules?:Map<string,Uint8Array>|Object,
+ *          modulesBlob?:Uint8Array, entries?:Array}} [input]
+ *   `manifest` is an installer manifest (`entries[]`) or a `/2` firmware
+ *   manifest (`modules[]`).  `modules` maps a module path (the entry's
+ *   `module` field, or one of its lookup paths) to raw `.c6wasm` bytes; a
+ *   firmware passes the Map from parseFirmwareContainerV2().
+ */
+export function createModuleStore(input) {
+	if (!input) return null;
+	const manifest = input.manifest || (input.format ? input : null);
+	const rows = [];
+	if (manifest && Array.isArray(manifest.modules)) {
+		for (const m of manifest.modules) {
+			rows.push({
+				path: m.path,
+				kind: m.kind,
+				soname: m.soname === undefined ? null : m.soname,
+				needed: Array.isArray(m.needed) ? m.needed.slice() : [],
+				module: m.module || m.path,
+				sha256: m.sha256 || null,
+				elfSha256: m.elfSha256 || null,
+				tableBase: m.tableBase ?? null,
+				exports: Array.isArray(m.exports) ? m.exports.slice() : [],
+				offset: m.offset ?? null,
+				bytes: m.bytes ?? null,
+			});
+		}
+	} else if (manifest && Array.isArray(manifest.entries)) {
+		for (const e of manifest.entries) {
+			rows.push({
+				path: e.path,
+				kind: e.kind,
+				soname: e.soname === undefined ? null : e.soname,
+				needed: Array.isArray(e.needed) ? e.needed.slice() : [],
+				module: e.module || null,
+				sha256: e.moduleSha256 || null,
+				elfSha256: e.elfSha256 || null,
+				tableBase: e.tableBase ?? null,
+				exports: Array.isArray(e.exports) ? e.exports.slice() : [],
+				offset: null,
+				bytes: null,
+			});
+		}
+	} else if (Array.isArray(input.entries)) {
+		rows.push(...input.entries);
+	}
+	const raw = input.modules || null;
+	const isMap = raw instanceof Map;
+	const modulesBlob = input.modulesBlob || null;
+	const byPath = new Map();
+	const bySoname = new Map();
+	const byBasename = new Map();
+	const entries = [];
+	/* The last row wins for a lookup key: a later install of the same path
+	 * replaces the earlier one, exactly like an overwritten file. */
+	for (const e of rows) {
+		if (!e || typeof e.path !== 'string' || !e.path.startsWith('/')) continue;
+		entries.push(e);
+		byPath.set(e.path, e);
+		const base = e.path.split('/').pop();
+		if (base) byBasename.set(base, e);
+		if (e.soname) bySoname.set(e.soname, e);
+	}
+	const store = {
+		manifest,
+		entries,
+		byPath,
+		bySoname,
+		byBasename,
+		/** Raw bytes for one row, or null when the store has none. */
+		bytesOf(e) {
+			if (!e) return null;
+			const keys = [];
+			if (e.module) keys.push(e.module);
+			keys.push(e.path);
+			if (isMap) {
+				for (const k of keys) if (raw.has(k)) return raw.get(k);
+				for (const [k, v] of raw) {
+					if (typeof k !== 'string') continue;
+					if (k === e.path || (e.module && k === e.module)) return v;
+				}
+				return null;
+			}
+			if (raw) {
+				for (const k of keys) if (Object.prototype.hasOwnProperty.call(raw, k)) return raw[k];
+			}
+			if (modulesBlob && Number.isInteger(e.offset) && Number.isInteger(e.bytes)) {
+				return modulesBlob.subarray(e.offset, e.offset + e.bytes);
+			}
+			return null;
+		},
+		lookup(request) {
+			return resolveInstalledModule(store, request);
+		},
+	};
+	return store;
+}
+
+/**
+ * Resolve a `dlopen`/`execve` request against an installed-module store.
+ * Lookup order: SONAME, exact path, then the last path segment — the keys the
+ * runtime loader has (docs/x64lang-runtime-loader.md §4).  Always returns
+ * `{ entry, bytes }` or throws ModuleStoreError with a readable reason naming
+ * what was searched.
+ */
+export function resolveInstalledModule(store, request) {
+	if (!store || store.entries.length === 0) {
+		throw new ModuleStoreError('ENOSTORE', 'no installed modules are present in this image');
+	}
+	const req = String(request === undefined || request === null ? '' : request).trim();
+	if (!req) throw new ModuleStoreError('EBADPATH', 'the requested module path is empty');
+	const base = req.split('/').pop();
+	const candidates = [];
+	for (const e of [
+		req.startsWith('/') ? store.byPath.get(req) : null,
+		store.bySoname.get(req),
+		store.bySoname.get(base),
+		store.byPath.get(req),
+		store.byBasename.get(req),
+		store.byBasename.get(base),
+	]) {
+		if (e && !candidates.includes(e)) candidates.push(e);
+	}
+	if (candidates.length === 0) {
+		const known = store.entries.map((e) => e.path).slice(0, 8).join(', ');
+		throw new ModuleStoreError(
+			'ENOTFOUND',
+			`no installed module for ${JSON.stringify(req)}` +
+				` (installed: ${known}${store.entries.length > 8 ? ', …' : ''})`,
+			{ request: req }
+		);
+	}
+	const entry = candidates[0];
+	const bytes = store.bytesOf(entry);
+	if (!bytes || bytes.length === 0) {
+		throw new ModuleStoreError(
+			'ENOBYTES',
+			`installed module ${JSON.stringify(entry.path)} has no .c6wasm bytes in this store`,
+			{ request: req, path: entry.path }
+		);
+	}
+	return { entry, bytes };
+}
+
 function asU32(v) {
 	return Number(BigInt.asUintN(32, BigInt(v)));
 }
@@ -446,6 +615,45 @@ export function softMmuInfo(instanceOrExports, options = {}) {
 	return detectSoftMmu(instanceOrExports, options);
 }
 
+/* The default size of the host-owned Memory a module-mode guest imports
+ * (`--module` callers).  It matches the installer's shared-memory contract
+ * (docs/x64-installer.md): every module in one process declares the same
+ * initial/max limits, so one Memory satisfies all of them. */
+const GUEST_MODULE_MEMORY_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The linear page backing the loader's string window.  Growth is the clean
+ * answer, but a module may declare `initial == max`, in which case the top page
+ * of the one Memory is used instead — after checking it is inside no window the
+ * caller already published, so the loader can never scribble on a live module.
+ */
+function loaderPage(caller, mem) {
+	const LOADER_SIZE = 0x10000;
+	try {
+		const before = mem.buffer.byteLength;
+		mem.grow(1);
+		return before;
+	} catch { /* fall through to the reserved top page */ }
+	const at = mem.buffer.byteLength - LOADER_SIZE;
+	if (at <= 0) throw new ModuleStoreError('ENOMEM', 'cannot reserve a loader window page');
+	const e = caller.exports;
+	if (e && e.x64_win_count && e.x64_win_base && e.x64_win_size) {
+		const dv = new DataView(mem.buffer);
+		const count = Number(dv.getBigUint64(e.x64_win_count.value, true));
+		for (let i = 0; i < count; i += 1) {
+			const base = Number(dv.getBigUint64(e.x64_win_base.value + i * 8, true));
+			const size = Number(dv.getBigUint64(e.x64_win_size.value + i * 8, true));
+			const ptr = e.x64_win_ptr ? Number(dv.getUint32(e.x64_win_ptr.value + i * 4, true)) : 0;
+			if (size === 0 || ptr === 0) continue;
+			if (at < ptr + size && ptr < at + LOADER_SIZE) {
+				throw new ModuleStoreError('ENOMEM',
+					`the loader window would overlap the caller's window ${i} (0x${base.toString(16)})`);
+			}
+		}
+	}
+	return at;
+}
+
 export class Runtime {
 	constructor(options = {}) {
 		this.options = options;
@@ -506,6 +714,21 @@ export class Runtime {
 		this.c6osModule = new WebAssembly.Module(options.c6osWasm);
 		this.guestModule = new WebAssembly.Module(options.guestWasm);
 		this.fs = options.fs || null;
+		/* Installed modules (docs/x64-installer.md): the manifest + blobs a
+		 * firmware upload or an in-process host carries, resolved by
+		 * path/soname.  Absent (`null`) keeps every earlier image's behaviour
+		 * exactly: no module exec, no dlopen, no extra imports supplied. */
+		this.moduleStore = options.moduleStore || createModuleStore(options.modules || null);
+		this.moduleLoads = new Map();     /* loader id -> { entry, instance, memory } */
+		this.moduleLoadErrors = [];       /* readable reasons, newest last */
+		this._nextLoadId = 1;
+		/* One Table per guest: created on the first module load and shared by
+		 * identity with every module afterwards.  A guest that was built with
+		 * `--program-module`/`--rtld` imports the same table; the shipped
+		 * whole-image guests do not, and the loader says so instead of
+		 * pretending a loaded module is callable. */
+		this._sharedTable = null;
+		this._guestTableImported = null;
 		/* Browser only: the synchronous net bridge created by the Worker before
 		 * createRuntime().  Node has no Worker global, so this stays null and
 		 * every socket import below remains an honest -ENOSYS. */
@@ -4281,6 +4504,13 @@ export class Runtime {
 			__x64_host_fork: () => self._hostFork(),
 			__x64_host_wait4: (pid, status, options, rusage) => self._hostWait4(pid, status, options, rusage),
 			__x64_host_execve: (pathOff, argvPtr, argc, envpPtr, envc) => self._hostExecve(pathOff, argvPtr, argc, envpPtr, envc),
+			/* The runtime loader's host bridge (docs/x64lang-runtime-loader.md
+			 * §2, x64_rtld.c).  Only a guest built with --rtld/--module imports
+			 * these; an older guest simply does not, and then there is nothing
+			 * to resolve.  Both are synchronous by contract: the module is
+			 * instantiated inside the call. */
+			__x64_host_load_module: (pathPtr, pathLen) => self._hostLoadModule(pathPtr, pathLen),
+			__x64_host_unload_module: (id) => self._hostUnloadModule(id),
 			/* x64 runtime signal engine (docs/x64lang-signal-engine-design.md
 			 * §2): the runtime owns the guest frame, the kernel owns the
 			 * disposition/mask/pending state, and these four imports are the
@@ -4310,7 +4540,26 @@ export class Runtime {
 		};
 		const imports = WebAssembly.Module.imports(this.guestModule);
 		const guestImport = {};
+		/* A module-mode guest (`--module`, e.g. a lifted dlopen caller) imports
+		 * the process's one Memory and Table instead of exporting its own, and
+		 * the host owns both — the same contract an installed `.c6wasm` DSO
+		 * sees.  A whole-image guest exports its own memory and imports
+		 * neither, so this changes nothing for the shipped images. */
+		let importedMemory = null;
+		let importedTable = false;
 		for (const imp of imports) {
+			if (imp.kind === 'memory' && imp.module === 'env' && imp.name === 'memory') {
+				const bytes = Number(this.options && this.options.memoryBytes) || GUEST_MODULE_MEMORY_BYTES;
+				const pages = Math.max(1024, Math.ceil(bytes / 65536));
+				if (!importedMemory) {
+					importedMemory = new WebAssembly.Memory({ initial: pages, maximum: pages });
+				}
+				continue;
+			}
+			if (imp.kind === 'table' && imp.module === 'env' && imp.name === '__indirect_function_table') {
+				importedTable = true;
+				continue;
+			}
 			if (imp.kind !== 'function') {
 				throw new Error(`guest imports ${imp.module}.${imp.name} (${imp.kind})`);
 			}
@@ -4319,8 +4568,19 @@ export class Runtime {
 			throw new Error(`guest imports ${imp.module}.${imp.name}; expected linux.syscall` +
 				' or a known env.__x64_host_* service');
 		}
+		this.guestImportMemory = importedMemory;
 		guestImport.linux = { syscall: dispatch };
 		guestImport.env = guestEnv;
+		if (importedMemory || importedTable) {
+			/* Keep `this.guestEnv` free of memory/table: the installed-module
+			 * path spreads it into the module's env and must not shadow the
+			 * caller's memory with its own. */
+			guestImport.env = {
+				...guestEnv,
+				...(importedMemory ? { memory: importedMemory } : {}),
+				...(importedTable ? { __indirect_function_table: this._sharedTableFor() } : {}),
+			};
+		}
 		this.guestEnv = guestEnv;
 		this.guestImports = guestImport;
 		/* Does this guest image link the runtime signal engine?  The four
@@ -4348,8 +4608,15 @@ export class Runtime {
 	/* X4d process table and fork/execve/wait4 host bridge                   */
 	/* --------------------------------------------------------------------- */
 	_createGuestProcess(spec = {}) {
-		const instance = new WebAssembly.Instance(this.guestModule, this.guestImports);
-		const memory = instance.exports.memory;
+		/* An installed program image (`kind: "image"`) is one whole-program
+		 * module: execve of a path the module store knows instantiates *that*
+		 * module with the same imports, instead of the built-in guest.  fork()
+		 * and the initial process still use this.guestModule. */
+		const module = spec.module || this.guestModule;
+		const instance = new WebAssembly.Instance(module, this.guestImports);
+		const memory = instance.exports.memory instanceof WebAssembly.Memory
+			? instance.exports.memory
+			: this.guestImportMemory;
 		if (!(memory instanceof WebAssembly.Memory)) throw new Error('guest exports no memory');
 		const pid = spec.pid !== undefined ? spec.pid : this.nextPid++;
 		const kernelSlot = spec.kernelSlot !== undefined ? spec.kernelSlot : this._allocKernelSlot();
@@ -4366,6 +4633,7 @@ export class Runtime {
 			ppid: spec.ppid || 0,
 			kernelSlot,
 			instance,
+			module,
 			memory,
 			exports: instance.exports,
 			argv: Array.isArray(spec.argv) ? spec.argv.map(String) : [],
@@ -4507,7 +4775,10 @@ export class Runtime {
 	_snapshotProcess(proc) {
 		const bytes = new Uint8Array(proc.memory.buffer).slice();
 		const globals = [];
-		for (const exp of WebAssembly.Module.exports(this.guestModule)) {
+		/* The snapshot belongs to the process's own module: a fork child of an
+		 * installed program image must not be restored against the built-in
+		 * guest's global list. */
+		for (const exp of WebAssembly.Module.exports(proc.module || this.guestModule)) {
 			if (exp.kind !== 'global') continue;
 			try {
 				const g = proc.instance.exports[exp.name];
@@ -4715,6 +4986,16 @@ export class Runtime {
 	_runExec(proc, req) {
 		const oldPid = proc.pid;
 		const oldKernelSlot = proc.kernelSlot;
+		/* Installed program image (docs/x64-installer.md step 5): execve of a
+		 * path the install manifest carries as `kind: "image"` runs *that*
+		 * module.  A path outside the manifest keeps the built-in guest, which
+		 * is what every image without modules has always done.
+		 *
+		 * `/proc/self/exe` is the image that is running: busybox re-execs it to
+		 * dispatch an applet, so an installed program must stay installed
+		 * across that re-exec instead of falling back to the built-in guest. */
+		const target = req.path === '/proc/self/exe' ? (proc.execPath || req.path) : req.path;
+		const installed = this._installedProgramFor(target);
 		const next = this._createGuestProcess({
 			pid: oldPid,
 			ppid: proc.ppid,
@@ -4722,13 +5003,18 @@ export class Runtime {
 			argv: req.argv,
 			envp: req.envp,
 			startMode: 'normal',
-			execPath: req.path,
+			execPath: target,
+			module: installed ? installed.module : null,
 			/* execve keeps pid, process group and session; only the image
 			 * changes. */
 			pgrp: proc.pgrp,
 			forePgrp: proc.forePgrp,
 			sid: proc.sid | 0,
 		});
+		if (installed) {
+			this.log(`[x4d] exec pid=${oldPid} -> installed image ${target} ` +
+				`(${installed.bytes} B module, sha256 ${installed.entry.moduleSha256 || installed.entry.sha256 || '?'})`);
+		}
 		next.children = proc.children;
 		/* execve(2) disarms interval timers (POSIX: the new image starts with
 		 * none).  `next` is a fresh process record, so it already has no
@@ -4754,6 +5040,227 @@ export class Runtime {
 		this.execCount++;
 		this.log(`[x4d] exec pid=${oldPid} -> argv=${JSON.stringify(next.argv)} (same pid and fd slot)`);
 		return next;
+	}
+
+	/* --------------------------------------------------------------------- */
+	/* Installed modules: execve image + dlopen loader                       */
+	/* (docs/x64-installer.md step 5, docs/x64lang-runtime-loader.md §2.6)   */
+	/* --------------------------------------------------------------------- */
+
+	/** Compiled installed image for an execve path, or null. */
+	_installedProgramFor(path) {
+		if (!this.moduleStore || !path) return null;
+		if (!this._installedPrograms) this._installedPrograms = new Map();
+		if (this._installedPrograms.has(path)) return this._installedPrograms.get(path);
+		let found = null;
+		try {
+			const { entry, bytes } = resolveInstalledModule(this.moduleStore, path);
+			if (entry.kind === 'image' || entry.kind === 'program') {
+				found = { entry, module: new WebAssembly.Module(bytes), bytes: bytes.length };
+			}
+		} catch (err) {
+			/* A path that is not installed is not an error: execve keeps the
+			 * built-in guest.  A path that IS installed but cannot be loaded
+			 * is recorded, never silently ignored. */
+			if (err && err.code !== 'ENOTFOUND' && err.code !== 'ENOSTORE') {
+				this._noteModuleError(path, err);
+			}
+		}
+		this._installedPrograms.set(path, found);
+		return found;
+	}
+
+	_noteModuleError(path, err) {
+		const rec = {
+			path: String(path),
+			code: (err && err.code) || 'EINTERNAL',
+			reason: String((err && err.message) || err),
+		};
+		this.moduleLoadErrors.push(rec);
+		if (this.moduleLoadErrors.length > 32) this.moduleLoadErrors.shift();
+		this.log(`[modules] ${rec.path}: ${rec.reason}`);
+		return rec;
+	}
+
+	/** One WebAssembly.Table per guest, created on first module load. */
+	_sharedTableFor() {
+		if (this._sharedTable) return this._sharedTable;
+		this._sharedTable = new WebAssembly.Table({
+			initial: 16384, maximum: 16384, element: 'anyfunc',
+		});
+		return this._sharedTable;
+	}
+
+	/**
+	 * env.__x64_host_load_module(path_ptr, path_len) -> i64 id
+	 *
+	 * The synchronous host half of the runtime loader: resolve the path from
+	 * the installed manifest, instantiate the `.c6wasm` with the same Memory
+	 * and Table as the calling guest, run its constructor hooks, and hand it
+	 * back through the caller's x64_rtld_register_* append path.  A failure is
+	 * a negative RTLD_REASON_* (x64_rtld.c) plus a readable entry in
+	 * moduleLoadErrors — never a silent 0 and never an ENOENT.
+	 */
+	_hostLoadModule(pathPtr, pathLen) {
+		const proc = this.currentProc || this._initialProcess;
+		const mem = this._guestMemRef ? this._guestMemRef.mem : (proc && proc.memory);
+		const ptr = asU32(pathPtr);
+		const len = asU32(pathLen);
+		const NOTFOUND = -1;   /* RTLD_REASON_NOTFOUND */
+		const BADBYTES = -2;   /* RTLD_REASON_BADBYTES */
+		const LINK = -3;       /* RTLD_REASON_LINK */
+		const INIT = -5;       /* RTLD_REASON_INIT */
+		const NOHOST = -6;     /* RTLD_REASON_NOHOST */
+		const fail = (code, err) => {
+			this._noteModuleError(ptr, err);
+			return BigInt(code);
+		};
+		if (!mem || ptr + len > mem.buffer.byteLength) {
+			return fail(NOTFOUND, new ModuleStoreError('EFAULT', `path ${ptr}+${len} is outside the shared memory`));
+		}
+		const request = new TextDecoder().decode(new Uint8Array(mem.buffer, ptr, len)).replace(/\0.*$/, '');
+		let resolved;
+		try {
+			resolved = resolveInstalledModule(this.moduleStore, request);
+		} catch (err) {
+			return fail(err && err.code === 'ENOBYTES' ? BADBYTES : NOTFOUND, err);
+		}
+		const { entry, bytes } = resolved;
+		if (entry.kind !== 'dso') {
+			return fail(NOTFOUND, new ModuleStoreError('EWRONGRKIND',
+				`${JSON.stringify(entry.path)} is installed as kind "${entry.kind}", not a loadable DSO`));
+		}
+		let module;
+		try {
+			module = new WebAssembly.Module(bytes);
+		} catch (err) {
+			return fail(BADBYTES, new ModuleStoreError('EBADWASM', `not a wasm module: ${err && err.message}`));
+		}
+		const table = this._sharedTableFor();
+		const moduleEnv = {
+			memory: mem,
+			__indirect_function_table: table,
+			...this.guestEnv,
+			__x64_host_load_module: (p, l) => this._hostLoadModule(p, l),
+			__x64_host_unload_module: (id) => this._hostUnloadModule(id),
+		};
+		for (const imp of WebAssembly.Module.imports(module)) {
+			if (imp.kind !== 'function') continue;
+			if (typeof moduleEnv[imp.name] !== 'function' && !(imp.module === 'linux' && imp.name === 'syscall')) {
+				return fail(LINK, new ModuleStoreError('EIMPORT',
+					`module imports ${imp.module}.${imp.name}, which this adapter does not provide`));
+			}
+		}
+		let instance;
+		try {
+			instance = new WebAssembly.Instance(module, {
+				env: moduleEnv,
+				linux: { syscall: this._guestDispatch },
+			});
+		} catch (err) {
+			return fail(LINK, new ModuleStoreError('ELINK', `instantiate failed: ${err && err.message}`));
+		}
+		/* The constructor hooks run in the documented order: reactor ctors
+		 * first, then x64_init_module(0) (the module's own init_array). */
+		try {
+			if (typeof instance.exports._initialize === 'function') instance.exports._initialize();
+			if (typeof instance.exports.x64_init_module === 'function') instance.exports.x64_init_module(0);
+		} catch (err) {
+			return fail(INIT, new ModuleStoreError('EINIT', `module init trapped: ${err && err.message}`));
+		}
+		/* Registration needs a caller that was built with --rtld: the append
+		 * path (x64_rtld_register_*) and a guest window for the symbol names
+		 * (@x64_win_add).  A whole-image guest has neither, and saying so is
+		 * the honest answer — the module IS instantiated, but nothing can call
+		 * into it. */
+		const caller = proc && proc.instance;
+		if (!caller || typeof caller.exports.x64_rtld_register_module !== 'function'
+			|| typeof caller.exports.x64_win_add !== 'function') {
+			return fail(NOHOST, new ModuleStoreError('ENORTLD',
+				`the running guest was not built with --rtld (no x64_rtld_register_module/x64_win_add); ` +
+				`cannot register ${JSON.stringify(entry.path)} for dlopen`));
+		}
+		try {
+			const id = this._nextLoadId++;
+			const base = this._moduleU64(instance, mem, 'x64_module_base');
+			const size = this._moduleU64(instance, mem, 'x64_module_size');
+			const soname = entry.soname || (request.split('/').pop() || request);
+			const namePtr = this._loaderString(caller, mem, request);
+			const sonamePtr = this._loaderString(caller, mem, soname);
+			const got = BigInt(caller.exports.x64_rtld_register_module(
+				BigInt(namePtr), BigInt(sonamePtr), BigInt(base), BigInt(size)));
+			const mod = Number(got);
+			if (!Number.isFinite(mod) || mod < 0) {
+				return fail(-Number(got) || LINK, new ModuleStoreError('EREGISTER',
+					`register_module(${JSON.stringify(request)}) returned ${got}`));
+			}
+			for (const sym of entry.exports || []) {
+				const sptr = this._loaderString(caller, mem, sym.name);
+				const kind = sym.kind === 'object' ? 1n : 0n;
+				const r = BigInt(caller.exports.x64_rtld_register_export(
+					BigInt(mod), BigInt(sptr), BigInt(sym.addr), BigInt(sym.slot), kind));
+				void r;
+			}
+			if (typeof caller.exports.x64_rtld_finish_module === 'function') {
+				caller.exports.x64_rtld_finish_module(BigInt(mod));
+			}
+			this.moduleLoads.set(this._nextLoadId - 1, { entry, instance, memory: mem, id: mod });
+			this.log(`[modules] dlopen ${JSON.stringify(request)} -> id ${mod} ` +
+				`(${bytes.length} B, ${(entry.exports || []).length} export row(s))`);
+			return BigInt(mod);
+		} catch (err) {
+			return fail(LINK, new ModuleStoreError('EREGISTER', `registration failed: ${err && err.message}`));
+		}
+	}
+
+	_hostUnloadModule(idRaw) {
+		const id = Number(BigInt.asIntN(64, BigInt(idRaw)));
+		for (const [key, rec] of this.moduleLoads) {
+			if (rec.id !== id) continue;
+			this.moduleLoads.delete(key);
+			this.log(`[modules] dlclose id ${id} (code and table slots stay, like NODELETE)`);
+			return 0n;
+		}
+		return -1n;
+	}
+
+	/** Read a u64 exported data global from a module instance (its memory offset). */
+	_moduleU64(instance, mem, name) {
+		const g = instance.exports[name];
+		const at = g && typeof g.value === 'number' ? g.value : null;
+		if (at === null) return 0n;
+		return new DataView(mem.buffer).getBigUint64(at, true);
+	}
+
+	/**
+	 * Copy one loader string into a guest window the *caller* can dereference,
+	 * added through its own @x64_win_add (docs/x64lang-runtime-loader.md §1).
+	 * The window is one grown page handed to the guest's address model.
+	 */
+	_loaderString(caller, mem, text) {
+		const LOADER_BASE = 0x30000000;
+		const LOADER_SIZE = 0x10000;
+		if (!this._loaderWindow) {
+			/* The page backing the loader window.  Prefer a grown page (the
+			 * module may declare max > initial); every module of one process
+			 * declares the same initial/max pair, so usually growth is refused
+			 * and the window comes from the top page of the one Memory.  The
+			 * caller's own window rows are checked first: silently overlapping
+			 * one would corrupt that module's image or stack. */
+			const at = loaderPage(caller, mem);
+			const row = Number(caller.exports.x64_win_add(BigInt(LOADER_BASE), BigInt(at), BigInt(LOADER_SIZE)));
+			if (!(row >= 0)) throw new ModuleStoreError('ENOWINDOW', `x64_win_add returned ${row}`);
+			this._loaderWindow = { at, cursor: 0, size: LOADER_SIZE };
+		}
+		const w = this._loaderWindow;
+		const bytes = new TextEncoder().encode(`${text}\0`);
+		if (w.cursor + bytes.length > w.size) {
+			throw new ModuleStoreError('ENOMEM', 'loader string window is full');
+		}
+		new Uint8Array(mem.buffer, w.at + w.cursor, bytes.length).set(bytes);
+		const guestAddr = LOADER_BASE + w.cursor;
+		w.cursor += bytes.length;
+		return guestAddr;
 	}
 
 	/* Release the exiting process's kernel fd row exactly once.  execve keeps
@@ -4988,7 +5495,21 @@ export class Runtime {
 				} else if (mode === 'rewind') {
 					proc.exports.asyncify_start_rewind(proc.asyncBuf);
 				}
-				proc.instance.exports._start();
+				if (typeof proc.instance.exports._start === 'function') {
+					proc.instance.exports._start();
+				} else if (typeof proc.instance.exports.x64_init_module === 'function') {
+					/* Module-mode program: there is no `_start` to call because
+					 * the module has no entry.  The documented reactor order is
+					 * the wasm constructors (`_initialize`, when the linker
+					 * emitted one) and then x64_init_module(0), which runs the
+					 * module's own init_array. */
+					if (typeof proc.instance.exports._initialize === 'function') {
+						proc.instance.exports._initialize();
+					}
+					proc.instance.exports.x64_init_module(0n);
+				} else {
+					throw new Error('guest module exports neither _start nor x64_init_module');
+				}
 			} catch (err) {
 				if (err instanceof GuestExit) {
 					rc = err.code;

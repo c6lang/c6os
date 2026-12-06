@@ -17,7 +17,12 @@
  *   echo       -> periodic TTY counter snapshot while the page types
  */
 import { createRuntime } from './adapter.mjs';
-import { firmwareStartBytes, parseFirmwareContainer } from './image-firmware.mjs';
+import {
+	firmwareStartBytes,
+	parseFirmwareContainer,
+	parseFirmwareContainerV2,
+	FIRMWARE_FORMAT_V2,
+} from './image-firmware.mjs';
 import { createNetBridge } from './net-bridge.mjs';
 import { ImageFs } from './vfs.mjs';
 import { MountedFs } from './hostdir-mount.mjs';
@@ -344,6 +349,19 @@ async function loadUploadedFirmware(message) {
 	 * no DecompressionStream, no upload-inflate stage. */
 	const container = start.encoding === 'gzip' ? await inflateGzip(start.bytes) : start.bytes;
 	post({ type: 'stage', stage: 'upload-parse' });
+	/* `/2` carries installed wasm modules after the /1 blob.  It is the same
+	 * container framing and the same rootfs; only the payload grows, so a page
+	 * that does not care about modules still boots the identical VFS. */
+	const probe = JSON.parse(new TextDecoder('utf-8').decode(
+		container.subarray(12, 12 + (container[8] | (container[9] << 8) | (container[10] << 16) | (container[11] << 24)))));
+	if (probe && probe.format === FIRMWARE_FORMAT_V2) {
+		const v2 = parseFirmwareContainerV2(container);
+		return {
+			name, encoding: start.encoding, fileBytes: start.bytes, container,
+			manifest: v2.manifest, blob: v2.blob, modules: v2.modules,
+			meta: { ...v2.meta, moduleCount: v2.manifest.modules.length },
+		};
+	}
 	const { manifest, blob, meta } = parseFirmwareContainer(container);
 	return { name, encoding: start.encoding, fileBytes: start.bytes, container, manifest, blob, meta };
 }
@@ -538,6 +556,12 @@ async function boot(message) {
 		agentWasmEncoding: agentAsset ? agentAsset.encoding : undefined,
 		agentWasmTransferBytes: agentAsset ? agentAsset.transferBytes : 0,
 		image,
+		/* Installed modules from a /2 firmware: a store the adapter resolves
+		 * execve/dlopen through.  Undefined for every /1 image, which keeps the
+		 * old behaviour exactly. */
+		modules: firmware && firmware.modules
+			? { manifest: firmware.manifest, modules: firmware.modules }
+			: null,
 		fs,
 		tty,
 		net: net || null,
