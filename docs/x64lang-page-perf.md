@@ -387,6 +387,15 @@ intended CI spelling.
    to the `uya-agent` exec path (lazy), or keep it gzip until then;
    the worker boot then drops from 1,021 ms to 254.5 ms. Budget: agent
    staging ≤ 100 ms before the first prompt (P26).
+   *Partial mitigation shipped (2026-12-07):* the inflated module is cached in
+   OPFS (`web/agent-cache.mjs` plus `lookupCachedGzip`/`storeCachedGzip` in
+   `web/adapter.mjs`, used by `worker.js`), so a **reload** no longer
+   re-downloads 15,769,072 B or re-inflates 172,940,902 B — it sends one
+   revalidating `HEAD` and reads the module back from disk (a deploy is a
+   miss, so a stale agent is never loaded).  The **cold** boot above still
+   pays the 773 ms because the staging is still eager, so P26 (lazy, on the
+   `uya-agent` exec path) remains open.  See
+   [x64lang-page-load-progress.md](x64lang-page-load-progress.md) §7.
 6. **tty echo 2.04 µs/byte** — `drainInputRing` processes byte by byte,
    allocates a `Uint8Array` per byte and issues one ring write per byte.
    *Fix:* echo the whole drained chunk with one `write` and no per-byte

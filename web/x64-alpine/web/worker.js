@@ -16,7 +16,7 @@
  *   exit       -> { rc, stats } when the guest ends
  *   echo       -> periodic TTY counter snapshot while the page types
  */
-import { createRuntime } from './adapter.mjs';
+import { createRuntime, lookupCachedGzip, storeCachedGzip } from './adapter.mjs';
 import {
 	firmwareStartBytes,
 	parseFirmwareContainer,
@@ -276,12 +276,54 @@ async function fetchAsset(id, url, phase) {
 }
 
 /* The uya-agent module is delivered gz-only (see adapter.mjs); inflating it is
- * a second, measured step (15.7 MB -> 172.9 MB), so it gets its own row. */
+ * a second, measured step (15.7 MB -> 172.9 MB), so it gets its own row.
+ *
+ * Both steps are deterministic for a given asset, so the inflated module is
+ * cached in OPFS (`agent-cache.mjs`, `lookupCachedGzip`/`storeCachedGzip` in
+ * adapter.mjs): a reload restores 172.9 MB from disk instead of re-downloading
+ * 15.7 MB and re-inflating it.  The lookup is cache-first — it only HEADs the
+ * asset when a row actually exists, and a deploy (changed ETag/Last-Modified/
+ * length) is a miss — so a cold load pays nothing and a stale module can never
+ * be loaded after a deploy.  With OPFS unavailable this is exactly the old
+ * path. */
 async function loadAgentAsset(message) {
 	const gzUrl = message.agentGzUrl || null;
 	const rawUrl = message.agentUrl || null;
 	const url = gzUrl || rawUrl;
 	if (!url) return null;
+	if (gzUrl) {
+		const hit = await lookupCachedGzip({ url: gzUrl }, 'uya-agent-tui');
+		if (hit) {
+			const bytes = hit.bytes;
+			/* Nothing crossed the network: report 0 B for the transfer row and
+			 * the restore time (with `savedMs` = the inflate that was avoided)
+			 * for the decompression row, so the loader can say "cached". */
+			post({
+				type: 'asset', id: 'agent', label: ASSET_LABELS.agent, url, phase: 'guest',
+				loaded: 0, total: hit.meta.gzBytes, measured: false, done: true,
+				ms: hit.restoreMs, rate: 0, cached: true, status: 200,
+			});
+			post({
+				type: 'asset', id: 'agent-inflate',
+				label: ASSET_LABELS['agent-inflate'], url, phase: 'guest',
+				loaded: bytes.byteLength, total: bytes.byteLength, measured: true, done: true,
+				ms: hit.restoreMs, rate: 0, cached: true, savedMs: hit.meta.inflateMs, status: 200,
+			});
+			log('uya-agent restored from OPFS cache: ' + bytes.byteLength + ' B in ' +
+				Math.round(hit.restoreMs) + ' ms (inflate saved ' +
+				Math.round(hit.meta.inflateMs) + ' ms)');
+			return {
+				bytes,
+				encoding: 'gzip',
+				/* What a miss would have transferred; `cached: true` says it was
+				 * not fetched this time. */
+				transferBytes: hit.meta.gzBytes,
+				cached: true,
+				restoreMs: hit.restoreMs,
+				inflateMs: hit.meta.inflateMs,
+			};
+		}
+	}
 	const fetched = await fetchAsset('agent', url, 'guest');
 	const gzip = !!gzUrl || isGzipStream(fetched.bytes);
 	if (!gzip) {
@@ -300,17 +342,32 @@ async function loadAgentAsset(message) {
 			});
 		},
 	});
+	const inflateMs = now() - inflateStarted;
 	post({
 		type: 'asset', id: 'agent-inflate',
 		label: ASSET_LABELS['agent-inflate'], url, phase: 'guest',
 		loaded: inflated.bytes.byteLength, total: inflated.total,
 		measured: inflated.measured, done: true,
-		ms: now() - inflateStarted, rate: 0,
+		ms: inflateMs, rate: 0,
+	});
+	/* Best-effort and deliberately NOT awaited: a failed or unavailable OPFS
+	 * write must never fail a boot that already has the bytes, and the first
+	 * boot must not wait on ~173 MB of disk writes before the guest starts.
+	 * `storeCachedGzip()` never rejects (it records into
+	 * `wasmAssetLoad.gzipCacheErrors`), and an interrupted write leaves an
+	 * orphan file with no index row, which a later load simply ignores. */
+	void storeCachedGzip({ url }, {
+		label: 'uya-agent-tui',
+		bytes: inflated.bytes,
+		gzBytes: fetched.bytes,
+		inflateMs,
 	});
 	return {
 		bytes: inflated.bytes,
 		encoding: 'gzip',
 		transferBytes: fetched.bytes.byteLength,
+		cached: false,
+		inflateMs,
 	};
 }
 
@@ -517,7 +574,9 @@ async function boot(message) {
 			line: `agent module staged out-of-band: ${agentBytes.length} B ` +
 				`(${agentAsset.encoding}` +
 				(agentAsset.encoding === 'gzip'
-					? `, ${agentAsset.transferBytes} B fetched)` : ')') +
+					? (agentAsset.cached
+						? `, restored from OPFS cache in ${Math.round(agentAsset.restoreMs || 0)} ms)`
+						: `, ${agentAsset.transferBytes} B fetched)`) : ')') +
 				'; loaded only when the guest shell runs `uya-agent`',
 		});
 	}

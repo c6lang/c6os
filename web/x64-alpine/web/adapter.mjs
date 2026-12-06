@@ -25,10 +25,19 @@
  *
  * Both Node and the Worker call createRuntime()/run() from this file; there is
  * no second guest execution path in the page.
+ *
+ * Wasm delivery assets (`loadWasmAsset`): the INFLATED uya-agent module is
+ * cached in OPFS (`agent-cache.mjs`) and restored from disk on a reload
+ * instead of re-downloading 15.7 MB and re-inflating 172.9 MB.  The "Wasm
+ * delivery assets" block below owns that policy, including the HEAD
+ * revalidation that makes a deploy a cache miss (a stale agent is never
+ * loaded); `lookupCachedGzip`/`storeCachedGzip` there are shared with
+ * worker.js, which streams its own progress.
  */
 
 import { SocketHost } from './net-host.mjs';
 import { createProcfs } from './procfs.mjs';
+import { createAgentCache, agentCacheKey, sha256Hex, now as agentNow } from './agent-cache.mjs';
 
 const PAGE_SIZE = 65536;
 /* Phase D2: one host idle slice while a blocking wait4() has no runnable
@@ -444,24 +453,235 @@ const IF_IOCTLS = new Set([
 /* -------------------------------------------------------------------------
  * Wasm delivery assets.
  *
- * The uya-agent module is delivered gz-only: its raw form is 115.7 MB, above
- * GitHub's 100 MB per-file limit, so it is never published.  The repo and the
- * deployed page carry just `uya-agent-tui.wasm.gz` (magic 1f 8b, ~11.3 MB):
- * GitHub Pages has no content-encoding negotiation, so `fetch()` downloads the
- * .gz as an ordinary application/gzip file and the page inflates it with the
- * platform DecompressionStream('gzip') (Node >= 18 and Chromium).  A raw URL
- * or in-memory `bytes` source is still accepted as a fallback, but with none
- * configured a gzip failure is a hard error that names the fetch/inflate
- * problem instead of silently loading nothing.
+ * The uya-agent module is delivered gz-only: its raw form is 172,940,902 B
+ * (165 MiB), above GitHub's 100 MB per-file limit, so it is never published.
+ * The repo and the deployed page carry just `uya-agent-tui.wasm.gz` (magic
+ * 1f 8b, 15,769,072 B): GitHub Pages has no content-encoding negotiation, so
+ * `fetch()` downloads the .gz as an ordinary application/gzip file and the
+ * page inflates it with the platform DecompressionStream('gzip') (Node >= 18
+ * and Chromium).  A raw URL or in-memory `bytes` source is still accepted as
+ * a fallback, but with none configured a gzip failure is a hard error that
+ * names the fetch/inflate problem instead of silently loading nothing.
+ *
+ * DEFLATE ONCE, NOT EVERY RELOAD
+ * ------------------------------
+ * The gzip bytes are deterministic for a given asset, so re-transferring
+ * 15.7 MB and re-inflating it to 172.9 MB on every page load is pure waste
+ * (the loader used to show `解压 uya-agent (inflate) 164.9 MB ... 430 MB/s`
+ * on a plain refresh).  `agent-cache.mjs` keeps the INFLATED module in OPFS
+ * (the same shape `image-cache.mjs` uses for uploaded firmware); this block
+ * owns the delivery-side policy:
+ *
+ *   - the cache is consulted BEFORE the network: `lookupCachedGzip()` reads
+ *     the tiny index, and only when a row exists does it HEAD the asset once
+ *     (a few hundred bytes) to compare the stored `etag`/`lastModified`/
+ *     `content-length` with the live ones.  On a match the body fetch and the
+ *     inflate are both skipped; a changed asset is a MISS, so a stale module
+ *     can never be loaded after a deploy;
+ *   - on a miss the bytes are fetched + inflated exactly as before and the
+ *     inflated result is stored best-effort.  Every cache path swallows its
+ *     own errors: with OPFS unavailable (or full, or the write failing) the
+ *     behaviour is byte-for-byte the pre-cache behaviour and the page boots;
+ *   - the asset URL is NOT content-addressed (`./build/uya-agent-tui.wasm.gz`),
+ *     so the gzip fetch keeps `cache: 'no-store'`: a browser-cached body could
+ *     belong to an older deploy, and the OPFS row (revalidated by ETag) is
+ *     what makes a reload fast.  `no-store` on the *revalidation* would defeat
+ *     it, so the HEAD uses `cache: 'no-cache'` (revalidate, allow a 304).
+ *
+ * The counters below are what the loader can report: `gzipCacheHits` +
+ * `gzipInflateSavedMs` say how much the cache saved, `gzipInflates` +
+ * `gzipInflateMs` how much was really spent, `gzipFetchSkipped` how many body
+ * downloads were avoided.
  * ---------------------------------------------------------------------- */
 export const wasmAssetLoad = {
 	gzipAttempts: 0,
 	gzipHits: 0,
+	/* Gzip bytes actually transferred (a cache hit transfers none). */
 	gzipBytes: 0,
 	gzipErrors: [],
+	/* Real inflates performed, and their measured cost. */
+	gzipInflates: 0,
+	gzipInflateMs: 0,
+	/* OPFS cache: hits/misses of the lookup, and the cost avoided. */
+	gzipCacheHits: 0,
+	gzipCacheMisses: 0,
+	gzipCacheErrors: [],
+	gzipFetchSkipped: 0,
+	gzipCacheBytes: 0,
+	gzipInflateSavedMs: 0,
+	/* Time spent writing the inflated bytes to OPFS (misses only). */
+	gzipCacheStoreMs: 0,
 	rawHits: 0,
 	rawBytes: 0,
 };
+
+/* The page-wide cache handle.  `navigator.storage` is read lazily on first
+ * use (not at import: this module is also imported by Node harnesses that
+ * have no OPFS).  `undefined` = use the default, `null` = caching disabled. */
+let defaultAgentCache = null;
+let agentCacheOverride;
+
+/** Replace the cache handle (tests: pass a fake, or null to disable). */
+export function setWasmAgentCache(cache) {
+	agentCacheOverride = cache === undefined ? undefined : cache;
+}
+
+/** The cache handle in use, or null when OPFS is not available. */
+export function wasmAgentCache() {
+	if (agentCacheOverride !== undefined) return agentCacheOverride;
+	if (!defaultAgentCache) {
+		defaultAgentCache = createAgentCache();
+		if (!defaultAgentCache) return null;
+	}
+	return defaultAgentCache;
+}
+
+/**
+ * HEAD the gzip asset and return the validators the cache re-validates with.
+ * Null when the host exposes nothing usable — an asset we cannot prove
+ * unchanged is never served from the cache.
+ */
+export async function probeGzipAsset(url) {
+	try {
+		const res = await fetch(url, { method: 'HEAD', cache: 'no-cache' });
+		if (!res.ok) return null;
+		const etag = res.headers.get('etag') || '';
+		const lastModified = res.headers.get('last-modified') || '';
+		const header = res.headers.get('content-length');
+		const gzBytes = header && /^\d+$/.test(String(header).trim())
+			? Number(String(header).trim())
+			: 0;
+		if (!etag && !lastModified && !(gzBytes > 0)) return null;
+		return { etag, lastModified, gzBytes };
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Look the asset up in the OPFS cache.  Returns `{ bytes, meta, restoreMs,
+ * key }` on a hit, null on a miss — never throws.
+ *
+ * `source.gzBytes` (in-memory, Node) makes the gzip bytes themselves the
+ * identity: a changed asset hashes differently and is a natural miss.
+ * `source.url` (page/Worker) keys the delivery slot and revalidates with one
+ * HEAD request; when nothing is cached the HEAD is skipped entirely.
+ */
+export async function lookupCachedGzip(source = {}, label = 'wasm') {
+	const cache = wasmAgentCache();
+	if (!cache) return null;
+	try {
+		const url = typeof source.url === 'string' ? source.url : '';
+		const gzBytes = source.gzBytes ? new Uint8Array(source.gzBytes) : null;
+		let key;
+		let expect;
+		if (gzBytes && isGzipBytes(gzBytes)) {
+			const gzSha256 = await sha256Hex(gzBytes);
+			key = await agentCacheKey({ gzSha256 });
+			expect = { gzSha256, gzBytes: gzBytes.byteLength };
+		} else if (url) {
+			key = await agentCacheKey({ url });
+			if (!key || !(await cache.has(key))) {
+				wasmAssetLoad.gzipCacheMisses += 1;
+				return null;
+			}
+			const validators = await probeGzipAsset(url);
+			if (!validators) {
+				wasmAssetLoad.gzipCacheMisses += 1;
+				return null;
+			}
+			/* ETag/Last-Modified are the authoritative validators.  Only when
+			 * the host sends neither do we fall back to the declared length —
+			 * a body delivered with Content-Encoding: gzip would not match its
+			 * own content-length, and that must not turn every load into a
+			 * miss (or, worse, a bogus hit). */
+			expect = { url, etag: validators.etag, lastModified: validators.lastModified };
+			if (!validators.etag && !validators.lastModified) expect.gzBytes = validators.gzBytes;
+		} else {
+			return null;
+		}
+		if (!key) return null;
+		const startedAt = agentNow();
+		const hit = await cache.get(key, expect);
+		if (!hit) {
+			wasmAssetLoad.gzipCacheMisses += 1;
+			return null;
+		}
+		const restoreMs = Math.max(0, agentNow() - startedAt);
+		wasmAssetLoad.gzipCacheHits += 1;
+		wasmAssetLoad.gzipFetchSkipped += 1;
+		wasmAssetLoad.gzipCacheBytes += hit.bytes.byteLength;
+		wasmAssetLoad.gzipInflateSavedMs += hit.meta.inflateMs;
+		return { bytes: hit.bytes, meta: hit.meta, restoreMs, key };
+	} catch (err) {
+		wasmAssetLoad.gzipCacheErrors.push(label + ': ' + ((err && err.message) || err));
+		return null;
+	}
+}
+
+/**
+ * Store the inflated asset in the OPFS cache.  Best-effort: returns the row on
+ * success, null on any failure, and never throws (a failed cache write must
+ * not fail a boot that already has the bytes).
+ */
+export async function storeCachedGzip(source = {}, details = {}) {
+	const cache = wasmAgentCache();
+	if (!cache) return null;
+	try {
+		const bytes = details.bytes;
+		if (!bytes || !bytes.byteLength) return null;
+		const url = typeof source.url === 'string' ? source.url : '';
+		const gzBytes = details.gzBytes || null;
+		const gzSha256 = gzBytes
+			? await sha256Hex(gzBytes)
+			: (typeof details.gzSha256 === 'string' ? details.gzSha256 : '');
+		const validators = details.validators || null;
+		const startedAt = agentNow();
+		const row = await cache.put({
+			url,
+			label: details.label || '',
+			bytes,
+			gzBytes: gzBytes || undefined,
+			gzSha256,
+			inflateMs: details.inflateMs,
+			etag: validators ? validators.etag : (details.etag || ''),
+			lastModified: validators ? validators.lastModified : (details.lastModified || ''),
+		});
+		wasmAssetLoad.gzipCacheStoreMs += Math.max(0, agentNow() - startedAt);
+		if (!row) wasmAssetLoad.gzipCacheErrors.push((details.label || 'wasm') + ': cache write');
+		return row;
+	} catch (err) {
+		wasmAssetLoad.gzipCacheErrors.push((details.label || 'wasm') + ': ' +
+			((err && err.message) || err));
+		return null;
+	}
+}
+
+/** Inflate once, counting the real cost (a cache hit never reaches this). */
+async function inflateGzipMeasured(gzBytes) {
+	const startedAt = agentNow();
+	const bytes = await gunzipBytes(gzBytes);
+	const inflateMs = Math.max(0, agentNow() - startedAt);
+	wasmAssetLoad.gzipInflates += 1;
+	wasmAssetLoad.gzipInflateMs += inflateMs;
+	return { bytes, inflateMs };
+}
+
+/** The loadWasmAsset() result for a cache hit: no transfer, no inflate. */
+function cachedGzipResult(hit, label) {
+	return {
+		bytes: hit.bytes,
+		encoding: 'gzip',
+		/* The gz size of the asset, i.e. what a miss would have transferred.
+		 * `cached: true` is what says nothing actually crossed the network. */
+		transferBytes: hit.meta.gzBytes || 0,
+		label,
+		cached: true,
+		restoreMs: hit.restoreMs,
+		inflateMs: hit.meta.inflateMs,
+		gzSha256: hit.meta.gzSha256,
+	};
+}
 
 export function isGzipBytes(bytes) {
 	return !!bytes && bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
@@ -486,7 +706,13 @@ export async function gunzipBytes(bytes) {
 /* Load one wasm asset, preferring gzip.
  *   { gzBytes, bytes }  in-memory sources (Node)
  *   { gzUrl, url }      URL sources (browser Worker / page)
- * Returns { bytes, encoding: 'gzip'|'raw', transferBytes, label }.
+ * Returns { bytes, encoding: 'gzip'|'raw', transferBytes, label } plus, on the
+ * gzip path, `cached` (restored from OPFS: no body fetch, no inflate),
+ * `restoreMs` and `inflateMs` (the cost a hit avoided).
+ *
+ * On the gzip path the OPFS cache is consulted first (see the block comment
+ * above): a hit never fetches the body and never inflates.  A miss behaves
+ * exactly like the pre-cache code, then stores the inflated bytes best-effort.
  */
 export async function loadWasmAsset(source, label = 'wasm') {
 	source = source || {};
@@ -494,11 +720,22 @@ export async function loadWasmAsset(source, label = 'wasm') {
 	if (gzBytes) {
 		wasmAssetLoad.gzipAttempts += 1;
 		try {
-			const bytes = await gunzipBytes(gzBytes);
+			const hit = await lookupCachedGzip({ gzBytes }, label);
+			if (hit) {
+				wasmAssetLoad.gzipHits += 1;
+				return cachedGzipResult(hit, label);
+			}
+			const inflated = await inflateGzipMeasured(gzBytes);
+			const bytes = inflated.bytes;
 			if (!bytes.length) throw new Error('decompressed to 0 B');
 			wasmAssetLoad.gzipHits += 1;
 			wasmAssetLoad.gzipBytes += gzBytes.length;
-			return { bytes, encoding: 'gzip', transferBytes: gzBytes.length, label };
+			/* No URL here: the cache keys on the gzip bytes' SHA-256. */
+			await storeCachedGzip({}, { label, bytes, gzBytes, inflateMs: inflated.inflateMs });
+			return {
+				bytes, encoding: 'gzip', transferBytes: gzBytes.length, label,
+				cached: false, inflateMs: inflated.inflateMs,
+			};
 		} catch (err) {
 			wasmAssetLoad.gzipErrors.push(label + ': ' + ((err && err.message) || err));
 		}
@@ -506,14 +743,36 @@ export async function loadWasmAsset(source, label = 'wasm') {
 	if (source.gzUrl) {
 		wasmAssetLoad.gzipAttempts += 1;
 		try {
+			const hit = await lookupCachedGzip({ url: source.gzUrl }, label);
+			if (hit) {
+				wasmAssetLoad.gzipHits += 1;
+				return cachedGzipResult(hit, label);
+			}
+			/* `no-store`: the URL is not content-addressed, so a body served
+			 * from the browser HTTP cache could belong to an older deploy.
+			 * The OPFS row (revalidated by ETag/Last-Modified above) is what
+			 * makes a reload cheap; a deploy always produces a miss here. */
 			const res = await fetch(source.gzUrl, { cache: 'no-store' });
 			if (!res.ok) throw new Error('fetch ' + source.gzUrl + ': HTTP ' + res.status);
+			const validators = {
+				etag: res.headers.get('etag') || '',
+				lastModified: res.headers.get('last-modified') || '',
+			};
+			/* Read the body before trusting its headers: `content-length` on a
+			 * compressed/chunked response is not the gz byte count. */
 			gzBytes = new Uint8Array(await res.arrayBuffer());
-			const bytes = await gunzipBytes(gzBytes);
+			const inflated = await inflateGzipMeasured(gzBytes);
+			const bytes = inflated.bytes;
 			if (!bytes.length) throw new Error('decompressed to 0 B');
 			wasmAssetLoad.gzipHits += 1;
 			wasmAssetLoad.gzipBytes += gzBytes.length;
-			return { bytes, encoding: 'gzip', transferBytes: gzBytes.length, label };
+			await storeCachedGzip({ url: source.gzUrl }, {
+				label, bytes, gzBytes, inflateMs: inflated.inflateMs, validators,
+			});
+			return {
+				bytes, encoding: 'gzip', transferBytes: gzBytes.length, label,
+				cached: false, inflateMs: inflated.inflateMs,
+			};
 		} catch (err) {
 			wasmAssetLoad.gzipErrors.push(label + ': ' + ((err && err.message) || err));
 		}

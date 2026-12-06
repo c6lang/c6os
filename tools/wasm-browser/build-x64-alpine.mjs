@@ -67,6 +67,9 @@ const FILES = [
    * HUD image upload; it must ship in the same module graph. */
   ['web/image-firmware.mjs', 'web/image-firmware.mjs'],
   ['web/image-cache.mjs', 'web/image-cache.mjs'],
+  /* adapter.mjs/worker.js import the OPFS wasm-asset cache, so it must ship in
+   * the same module graph or the page fails to load the agent module. */
+  ['web/agent-cache.mjs', 'web/agent-cache.mjs'],
   ['web/procfs.mjs', 'web/procfs.mjs'],
   ['web/tty-host.mjs', 'web/tty-host.mjs'],
   ['web/net-host.mjs', 'web/net-host.mjs'],
