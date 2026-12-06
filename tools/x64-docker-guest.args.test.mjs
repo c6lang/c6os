@@ -28,7 +28,9 @@
  *      --backend=ir";
  *   7. `--help` states the default, the soft-MMU/argv recipe and the IR escape
  *      hatch;
- *   8. the tool actually calls the builders, and passes `--soft-mmu` to both.
+ *   8. the tool actually calls the builders, and passes `--soft-mmu` to both;
+ *   9. the summary timings line: the direct path records a real lift duration,
+ *      and an unknown timing prints `n/a` instead of `NaN`.
  *
  * Success ends with exactly: PASS <n> checks
  */
@@ -46,8 +48,10 @@ const {
 	BACKEND_MODES,
 	HINT_CLASSES,
 	classifyX64langFailure,
+	formatSummary,
 	parseArgs,
 	resolveBackend,
+	toSecs,
 	x64langDirectArgs,
 	x64langIrArgs,
 } = M;
@@ -363,6 +367,76 @@ check(
 check(
 	'the old unconditional lift hints are gone',
 	!source.includes('check that the ELF entry is a sized function and the binary is a supported static ELF64')
+);
+
+/* ------------------------------- 9. the timings line never prints NaN ----- */
+
+/* The direct backend lifts in one x64lang spawn (no IR, no wasm-ld), so it
+ * used to leave `timings.liftMs` undefined while the summary formatted it
+ * anyway: `timings: lift NaNs`.  Both paths now record it, and an unknown
+ * timing prints `n/a`.  The fixtures below are summaries, not runs. */
+function fixtureSummary(overrides = {}) {
+	return {
+		source: 'local',
+		input: 'busybox:1.36.1-uclibc',
+		image: { normalized: 'busybox:1.36.1-uclibc' },
+		imageId: 'sha256:0123456789abcdef',
+		exe: {
+			guestPath: '/bin/busybox',
+			size: 811160,
+			mode: '0755',
+			elf: { static: true, stripped: true, class: 'ELF64', machine: 'x86_64' },
+		},
+		wasm: { out: '/w/guest.wasm', bytes: 43118110, sha256: 'a'.repeat(64), imports: ['linux.syscall'] },
+		firmware: null,
+		warnings: [],
+		timings: { resolveMs: 10, exportMs: 20, selectMs: 30, liftMs: 21300, linkMs: 0, inspectMs: 1, totalMs: 21340 },
+		kept: null,
+		...overrides,
+	};
+}
+
+function timingsLine(summary) {
+	return (formatSummary(summary).match(/^ {2}timings: .*$/m) || [''])[0];
+}
+
+/* A direct run: the lift is the whole 21.3 s, there is no separate link. */
+const directLine = timingsLine(fixtureSummary());
+check(
+	'a direct summary prints "lift <n>s  link <n>s  total <n>s"',
+	/^ {2}timings: lift 21\.3s {2}link 0\.0s {2}total 21\.3s$/.test(directLine),
+	JSON.stringify(directLine)
+);
+check('the direct summary line contains no NaN', !/NaN/.test(formatSummary(fixtureSummary())), JSON.stringify(directLine));
+
+/* A phase that never ran has no number; it must read `n/a`, not `NaN`. */
+const unknownLine = timingsLine(fixtureSummary({ timings: { resolveMs: 10, exportMs: 20, selectMs: 30, totalMs: 21340 } }));
+check(
+	'an unknown timing prints n/a instead of NaN',
+	/^ {2}timings: lift n\/a {2}link n\/a {2}total 21\.3s$/.test(unknownLine),
+	JSON.stringify(unknownLine)
+);
+check(
+	'toSecs formats numbers and degrades to n/a',
+	toSecs(0) === '0.0s' && toSecs(21300) === '21.3s' && toSecs(undefined) === 'n/a' && toSecs(NaN) === 'n/a' && toSecs(null) === 'n/a',
+	`${toSecs(0)} ${toSecs(21300)} ${toSecs(undefined)} ${toSecs(NaN)} ${toSecs(null)}`
+);
+
+/* Wiring: the direct branch times its own x64lang spawn into liftMs, and both
+ * branches record it (one per backend). */
+const directBlock = source.slice(
+	source.indexOf("if (requestedBackend === 'direct') {"),
+	source.indexOf('let irBytes = 0;')
+);
+check(
+	'the direct branch times its x64lang spawn',
+	/t = now\(\);/.test(directBlock) && /timings\.liftMs = now\(\) - t;/.test(directBlock),
+	`${directBlock.length} B block`
+);
+check(
+	'both backends record timings.liftMs',
+	(source.match(/timings\.liftMs = now\(\) - t;/g) || []).length === 2,
+	`${(source.match(/timings\.liftMs = now\(\) - t;/g) || []).length} assignment(s)`
 );
 
 /* ---------------------------------------------------------------- finish -- */

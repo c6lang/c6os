@@ -409,8 +409,10 @@ function now() {
 	return Date.now();
 }
 
-function toSecs(ms) {
-	return `${(ms / 1000).toFixed(1)}s`;
+/* Every timing is optional: a phase that never ran has no number.  Print
+ * `n/a` for an unknown one rather than `NaNs`. */
+export function toSecs(ms) {
+	return Number.isFinite(ms) ? `${(ms / 1000).toFixed(1)}s` : 'n/a';
 }
 
 function humanBytes(n) {
@@ -1561,6 +1563,7 @@ export async function buildGuest(inputOpts) {
 			const directOut = path.join(workDir, 'guest.direct.wasm');
 			const directArgs = x64langDirectArgs({ elf: fixedElf, out: directOut, argv: directArgv });
 			log(`direct  ${x64lang} --backend=direct --soft-mmu --lift-all --argv ${directArgv.join(',')}`);
+			t = now();
 			const direct = spawnSync(x64lang, directArgs, {
 				encoding: 'utf8',
 				maxBuffer: 64 * 1024 * 1024,
@@ -1575,7 +1578,9 @@ export async function buildGuest(inputOpts) {
 				fs.renameSync(directOut, wasmTmp);
 				directArgvUsed = directArgv;
 				directStats = (directErr.match(/^x64lang: stats backend=direct.*$/m) || [null])[0];
-				log('direct  emitted the guest without LLVM IR or wasm-ld');
+				/* the direct backend is one process: its lift is this spawn */
+				timings.liftMs = now() - t;
+				log(`direct  emitted the guest without LLVM IR or wasm-ld  ${toSecs(timings.liftMs)}`);
 			} else {
 				const verdict = classifyX64langFailure(directErr, { backend: 'direct' });
 				try { fs.rmSync(directOut, { force: true }); } catch { /* ignore */ }
@@ -1833,7 +1838,7 @@ function shortSha(sha) {
 	return typeof sha === 'string' ? sha.replace(/^sha256:/, '').slice(0, 12) : '?';
 }
 
-function formatSummary(summary) {
+export function formatSummary(summary) {
 	const lines = [];
 	if (summary.dryRun) {
 		lines.push('x64-docker-guest: dry run (resolved and exported, nothing lifted)');
