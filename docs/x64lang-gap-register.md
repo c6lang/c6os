@@ -25,7 +25,7 @@
 | A8 | `--program-module` 与 direct 的组合（入口/ argv/表布局） | 默认后端切换 | open（program-module 合并后验证） |
 | A9 | ~~auto 覆盖扫描~~ → 已改为「默认 direct、未覆盖即报错」（x64lang 42475ad） | 默认后端 | closed |
 | A11 | usage/help 文本路径（`bb_show_usage()`）在栈行基址以下 8 B 取值（`bad guest address 0x7fffff00fff8 width 0x8`） | 405 applet 语料 direct 基线里 **303/378** 条失败都是它 | **closed — 不是当前 x64lang 的缺口，是产物陈旧**：这 303 条全部来自 `build/parity/guest.wasm`（gitignore 的构建产物）被**早于 x64lang `54747b8`**（guest 间接跳转经 funcref 表分发）的版本 lift 过；同一个 ELF、同一个 `--argv`、同一个 adapter 重新 lift 后 303 条全部消失，语料 27 → 366 逐字节一致（`docs/parity.md` §9.1）。产物现在带 provenance stamp，`all-applets.mjs` 跑之前跟当前 x64lang 比对并自动重建（`--no-build` 则报错打印命令） |
-| A10 | `xgetbv`（`0f 01 d0`）未进 direct 覆盖表 | 静态 glibc 的 IFUNC resolver 在 `main` 之前就执行它，所以 `gcc -static` 的差分 fixture 在 direct 下**构建失败**（实测 `0f 01 d0` at `0x4028b8`）；它们因此在 `tools/parity/corpus.json` 里声明 `backends: ["ir"]` | open |
+| A10 | `xgetbv`（`0f 01 d0`）未进 direct 覆盖表 | 静态 glibc 的 IFUNC resolver 在 `main` 之前就执行它 | **closed (x64lang `500e4bc`)**：direct 已建模 `xgetbv`（`XCR0 = 0x3`，`ECX != 0` 报 reason 5，x64lang `docs/semantics.md` §2.10）；实测 x64lang `tests/fixtures/xgetbv.c` 经 `tools/x64lang-parity.mjs run --backend=direct` 逐字节 PASS（2026-12-07）。静态 glibc 的 fixture 在 direct 下**仍然构建失败**，但原因已不是它：block model 报 `jump target is neither a block of this function nor a lifted function`（`--survey`：`refused=99`，以 alu fixture 为例 plan 818 个函数，首条拒绝 `incssp` `f3 48 0f ae ea`）。那 8 条仍在 `tools/parity/corpus.json` 里声明 `backends: ["ir"]`，理由已换成这条当前阻塞（`docs/parity.md` §11.1） |
 
 ## B. 语义/运行时缺口（IR 路径同样存在）
 

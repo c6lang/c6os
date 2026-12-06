@@ -530,3 +530,50 @@ reason 1/4/8 trap，属 `docs/x64lang-gap-register.md` 的 A/B 类，仍为红�
 direct 后端（默认）的另一条基线见 §9：同日 **27/405**，378 条全部落在
 x64lang 的 lift/运行时缺口上（已按根因登记进 `docs/x64lang-gap-register.md`
 的 A11/B7），不是 adapter 或 harness 的问题。
+
+### 11.1 每条 case 的后端能力（2026-12-07 实测）
+
+`corpus.json` 里的 `backends` / `backendsReason` 是**实测出来的能力声明**，
+不是历史备注：换一版 x64lang 就要重跑一遍。2026-12-07 用 x64lang `cdabf9a`
+（`build/x64lang`）把每条 case 逐个放到 `--backend=direct` 上跑：
+
+| case | 输入 | direct | IR | 语料声明 |
+|---|---|---|---|---|
+| `elf-hello`、`elf-streams` | `-nostdlib -no-pie` | PASS 逐字节一致 | PASS | 两侧都跑（不写 `backends`） |
+| `elf-alu`、`elf-sse`、`elf-string`、`elf-fileread`、`elf-failexit`、`elf-err-args`、`elf-err-missing-file` | `gcc -static`（静态 glibc） | **BUILD 失败**：`jump target is neither a block of this function nor a lifted function` | PASS | `backends: ["ir"]`（7 条） |
+| `elf-x87` | 同上 | **BUILD 失败**（同上） | **FAIL**：`guest trap at 0x4016d5 reason 3`（`de f9` `fdivrp %st,%st(1)`，既有 B1 x87 缺口） | `backends: ["ir"]`（1 条；两侧都红，声明只记录它允许在哪跑） |
+
+`elf-x87` 在 IR 上红是**既有**缺口（`docs/x64lang-gap-register.md` B1 的
+`de` `fsubr/fdivr` 一项），不是本次改动引入的：这里如实记录，不藏，也不在本轮修。
+
+direct 的失败发生在**构建期**，所以没有 guest、没有 trap 地址、也没有 syscall
+可报：`--survey` 对这 7 个 ELF 都报 `refused=99`（plan 里的函数总数随 fixture
+而异：alu/x87/sse 818、string 821、failexit 819、errpath 825、fileread 869），
+第一条拒绝都是 `incssp`（`f3 48 0f ae ea`，地址随 fixture 而异：`0x46e8d5`
+alu / `0x46e855` x87 与 sse / `0x46ebd5` string / `0x4752c5` fileread /
+`0x46ea65` failexit / `0x46eb45` errpath）。这不是 fixture 的问题：一行
+`puts("hi")` 的静态 glibc 程序同样在 direct 上构建失败，同一条报错。
+
+`xgetbv`（`0f 01 d0`）**不再是理由**：x64lang `500e4bc` 已建模它
+（`XCR0 = 0x3`，`ECX != 0` 报 reason 5，见 x64lang `docs/semantics.md` §2.10），
+静态 glibc 的 IFUNC 解析器因此在模型上确定地选 SSE 路径。实测：x64lang 自己的
+`tests/fixtures/xgetbv.c` 用
+`gcc -nostdlib -static -no-pie -O1 -fcf-protection=none` 编出来后，经本 harness
+`run --elf <elf> --backend=direct` 得到 `PASS byte-identical (stdout, stderr, rc)`
+（20 B stdout，native 与 wasm 都是 rc=0）。所以那 8 条的 `backendsReason`
+已从「direct 不 lift xgetbv」改成上面这条**当前**的构建期阻塞；语料里不再留
+任何一条与实测相反的能力断言。
+
+复现（每条 case 一行，`--filter` 与 `--json` 同样可用）：
+
+```
+X64LANG_BIN=<x64lang> node tools/x64lang-parity.mjs run --elf <static-elf> --backend=direct
+x64lang <static-elf> --backend=direct --survey          # refused=/refusal_first=
+```
+
+在**带声明**的语料上跑 `suite --backend direct` 时，这 8 条以行尾
+`[ir: <理由>]` 的形式把声明打出来，并汇总成
+`(8 case(s) ran on a declared backend; see the bracketed reason)`；
+单条 `run` 打印的是 `backend  ir (declared: <理由>)`。声明是可见的，
+不是静默回退（2026-12-07 实测：这条命令给出 9/10，唯一的红是上面
+`elf-x87` 的 IR trap）。

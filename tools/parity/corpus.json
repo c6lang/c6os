@@ -43,8 +43,8 @@
       "argv": [
         "alu"
       ],
-            "backends": ["ir"],
-      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/818 functions, first `incssp` (f3 48 0f ae ea) at 0x46e8d5. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
 "compare": [
         "stdout",
         "stderr",
@@ -57,8 +57,8 @@
       "argv": [
         "x87"
       ],
-            "backends": ["ir"],
-      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/818 functions, first `incssp` (f3 48 0f ae ea) at 0x46e855. IR is not green either: guest trap at 0x4016d5 reason 3 (#UD) on `de f9` (`fdivrp %st,%st(1)`), the open B1 x87 gap (measured 2026-12-07, x64lang cdabf9a), so this case is red on both backends. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3)",
 "compare": [
         "stdout",
         "stderr",
@@ -71,8 +71,8 @@
       "argv": [
         "sse"
       ],
-            "backends": ["ir"],
-      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/818 functions, first `incssp` (f3 48 0f ae ea) at 0x46e855. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
 "compare": [
         "stdout",
         "stderr",
@@ -85,8 +85,8 @@
       "argv": [
         "string"
       ],
-            "backends": ["ir"],
-      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/821 functions, first `incssp` (f3 48 0f ae ea) at 0x46ebd5. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
 "compare": [
         "stdout",
         "stderr",
@@ -99,8 +99,8 @@
       "argv": [
         "fileread"
       ],
-            "backends": ["ir"],
-      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/869 functions, first `incssp` (f3 48 0f ae ea) at 0x4752c5. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
 "compare": [
         "stdout",
         "stderr",
@@ -113,8 +113,8 @@
       "argv": [
         "failexit"
       ],
-            "backends": ["ir"],
-      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/819 functions, first `incssp` (f3 48 0f ae ea) at 0x46ea65. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
 "compare": [
         "stdout",
         "stderr",
@@ -127,8 +127,8 @@
       "argv": [
         "errpath"
       ],
-            "backends": ["ir"],
-      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/825 functions, first `incssp` (f3 48 0f ae ea) at 0x46eb45. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
 "compare": [
         "stdout",
         "stderr",
@@ -142,8 +142,8 @@
         "errpath",
         "no-such-input.txt"
       ],
-            "backends": ["ir"],
-      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/825 functions, first `incssp` (f3 48 0f ae ea) at 0x46eb45. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
 "compare": [
         "stdout",
         "stderr",
