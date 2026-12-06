@@ -21,12 +21,16 @@
  *   3. validates the ELF with `readelf -h` / `-l` / `-S` / `-s`: ELF64,
  *      x86-64, and static (no PT_INTERP).  A dynamic ELF is refused because
  *      x64lang lifts static/self-contained ELFs — there is no dynamic loader
- *      in the wasm runtime.  A fully stripped ELF is refused too: x64lang
- *      needs function symbols to find code.
- *   4. restores a zero-sized entry symbol with tools/x64lang/fix-start-sym.py,
- *      lifts with `x64lang --lift-all --soft-mmu`, then links the .ll with
- *      tools/x64lang/build-guest-fast.sh (wasm-ld + object cache), shell
- *      profile by default and agent profile only for `uya-agent*`.
+ *      in the wasm runtime.  A fully stripped static ELF (no .symtab and no
+ *      .dynsym) is accepted: an x64lang built with
+ *      tools/x64lang/patches/stripped-entry.patch synthesises the entry,
+ *      init/fini, IFUNC and direct-call seeds from the code itself.
+ *   4. restores a zero-sized entry symbol with tools/x64lang/fix-start-sym.py
+ *      (skipped for a stripped ELF, which has no symbol table to repair: the
+ *      ELF is staged as-is), lifts with `x64lang --lift-all --soft-mmu`, then
+ *      links the .ll with tools/x64lang/build-guest-fast.sh (wasm-ld + object
+ *      cache), shell profile by default and agent profile only for
+ *      `uya-agent*`.
  *   5. writes `<out>` (default ./guest.wasm), `<out>.gz` with --gzip, and/or
  *      `<firmware>.c6img.gz` (packer container format from
  *      web/x64-alpine/web/image-firmware.mjs, the page's upload format).
@@ -35,10 +39,13 @@
  *   The wasm runtime exposes `linux.syscall`/`env.__x64_host_*`, not an ELF
  *   loader: a PT_INTERP binary would start at ld.so, which the lift cannot
  *   find.  Most official images ship dynamically linked binaries (busybox
- *   >= 1.36 is glibc dynamic; alpine's /bin/busybox is musl dynamic), and the
- *   static ones are stripped (busybox 1.36.1-musl/uclibc), so today the
- *   pipeline needs a static *unstripped* ELF.  Multi-DSO lifting is the open
- *   follow-up: docs/x64lang-dynamic-linking.md.
+ *   >= 1.36 is glibc dynamic; alpine's /bin/busybox is musl dynamic), and
+ *   those are still refused.  A static image whose binary is stripped
+ *   (busybox:1.36.1-musl/-uclibc) does lift: the entries are synthesised from
+ *   the code by an x64lang carrying
+ *   tools/x64lang/patches/stripped-entry.patch, so the static image no longer
+ *   has to be unstripped.  Multi-DSO lifting stays the open follow-up for
+ *   dynamic images: docs/x64lang-dynamic-linking.md.
  *
  * USAGE
  *   node tools/x64-docker-guest.mjs <ref|url|local-image> [options]
@@ -152,7 +159,9 @@ input
 guest selection
   --exe <path>          guest path of the ELF to lift (default: the image
                         Entrypoint/Cmd argv[0], then /bin/busybox, /bin/sh,
-                        /usr/bin/env)
+                        /usr/bin/env).  A static ELF with no symbol table at
+                        all is liftable by synthesis (an x64lang built with
+                        tools/x64lang/patches/stripped-entry.patch)
   --allow-dynamic       lift a PT_INTERP dynamic ELF anyway (it will trap at
                         startup: the runtime has no dynamic loader)
   --lib <path>          extra x64lang --lib module (repeatable, guest path)
@@ -199,9 +208,13 @@ local-first: a plain image ref is probed against the local docker daemon with
 typed.  A local miss falls back to normalizeImageRef() + \`docker pull\` unless
 --no-pull; --pull always pulls.
 
-note: the entry ELF must be static (no PT_INTERP) AND keep .symtab/.dynsym
-FUNC symbols; official distro images are dynamic and/or stripped, so they are
-refused with an actionable error.  See docs/x64lang-docker-guest.md.
+note: the entry ELF must be static (no PT_INTERP); dynamic images are refused
+because the runtime has no dynamic loader.  A static ELF with NO symbol table
+at all (fully stripped: no .symtab and no .dynsym) is accepted — x64lang
+synthesises its entry/init/fini/IFUNC/direct-call seeds from the code, which
+requires a compiler carrying tools/x64lang/patches/stripped-entry.patch (an
+older x64lang fails the lift with a hint).  A symbol table that exists but has
+no FUNC entries is still refused.  See docs/x64lang-docker-guest.md.
 `;
 
 /* ------------------------------------------------------------------ errors -- */
@@ -542,6 +555,8 @@ export function readElfInfo(file) {
 			if (/^\s*\d+:\s+[0-9a-fA-F]+\s+\d+\s+FUNC\s/.test(line)) funcSymbols++;
 		}
 	}
+	const hasSymtab = /\.symtab\b/.test(sections);
+	const hasDynsym = /\.dynsym\b/.test(sections);
 	return {
 		class: classMatch ? classMatch[1] : null,
 		machine: machineMatch ? machineMatch[1].trim() : null,
@@ -549,8 +564,11 @@ export function readElfInfo(file) {
 		entry: entryMatch ? entryMatch[1] : null,
 		interpreter,
 		needed,
-		hasSymtab: /\.symtab\b/.test(sections),
-		hasDynsym: /\.dynsym\b/.test(sections),
+		hasSymtab,
+		hasDynsym,
+		/* no .symtab and no .dynsym: a fully stripped ELF, which a patched
+		 * x64lang lifts by synthesising the entries from the code */
+		stripped: !hasSymtab && !hasDynsym,
 		funcSymbols,
 		static: !interpreter,
 	};
@@ -559,7 +577,10 @@ export function readElfInfo(file) {
 /**
  * Validate one candidate ELF for the lift.  Throws a BuildError describing the
  * first blocker so the caller can report it (explicit --exe) or keep looking
- * (auto selection).
+ * (auto selection).  A static ELF with no symbol table at all is accepted: the
+ * entries are synthesised from the code by an x64lang carrying
+ * tools/x64lang/patches/stripped-entry.patch.  Only a symbol table that exists
+ * but carries no FUNC entry is still refused.
  */
 function validateExecutable(hostFile, guestPath, opts) {
 	const stat = fs.statSync(hostFile);
@@ -586,11 +607,10 @@ function validateExecutable(hostFile, guestPath, opts) {
 			]);
 		}
 	}
-	if (elf.funcSymbols === 0) {
-		const why = !elf.hasSymtab && !elf.hasDynsym
-			? 'the ELF is stripped (no .symtab/.dynsym)'
-			: 'the symbol table has no FUNC entries';
-		throw fail('ESTRIPPED', `${guestPath}: ${why}; x64lang needs function symbols to find code`, [
+	if (elf.funcSymbols === 0 && !elf.stripped) {
+		/* a table exists but names no function: still not liftable (a symbol-less
+		 * static ELF, i.e. no table at all, is accepted above) */
+		throw fail('ESTRIPPED', `${guestPath}: the symbol table has no FUNC entries; x64lang needs function symbols to find code`, [
 			'use an unstripped build of the same program (a static busybox built with symbols works)',
 			'common official images strip their binaries, so busybox/most distro binaries cannot be lifted',
 		]);
@@ -678,10 +698,10 @@ function isAgentElf(guestPath) {
 
 /**
  * Pick the ELF to lift and validate it.  With `--exe` the path must resolve
- * (a miss or a dynamic/stripped ELF is fatal).  Otherwise the image config's
+ * (a miss or a dynamic/unliftable ELF is fatal).  Otherwise the image config's
  * Entrypoint/Cmd argv[0] is tried first, then a small candidate list; the
- * first *liftable* (static, unstripped) candidate wins and the first failure
- * is reported when none does.
+ * first *liftable* (static; stripped static counts, it is synthesised)
+ * candidate wins and the first failure is reported when none does.
  */
 function selectExecutable(rootfs, opts, config) {
 	const tried = [];
@@ -1112,7 +1132,7 @@ export async function buildGuest(inputOpts) {
 		}
 		log(
 			`exe     ${choice.guestPath}  ${humanBytes(choice.size)}  ` +
-				`${choice.elf.static ? 'static' : 'dynamic'} ${choice.elf.class} ${choice.elf.machine}` +
+				`${choice.elf.static ? 'static' : 'dynamic'}${choice.elf.stripped ? ' stripped' : ''} ${choice.elf.class} ${choice.elf.machine}` +
 				`  (${choice.selection}${choice.hops.length ? `, ${choice.hops.length} symlink hop(s)` : ''})`
 		);
 		/* the lifted IR lands in the work dir: fail early with a clear message
@@ -1134,7 +1154,27 @@ export async function buildGuest(inputOpts) {
 		const fixedElf = path.join(elfCacheDir, 'guest.fixed.elf');
 		ensureDir(elfCacheDir);
 		const python = process.env.PYTHON || 'python3';
-		if (!fs.existsSync(fixedElf) || fs.statSync(fixedElf).size === 0) {
+		/* A stripped ELF has no .symtab and no .dynsym, so fix-start-sym.py exits
+		 * 3 on it and there is no entry symbol to repair.  Stage the ELF itself
+		 * at the same stable path (same copy + rename atomicity): the patched
+		 * x64lang synthesises the entry/init/fini/call seeds from the code. */
+		if (choice.elf.stripped) {
+			if (!fs.existsSync(fixedElf) || fs.statSync(fixedElf).size === 0) {
+				const copyTmp = `${fixedElf}.tmp-${process.pid}`;
+				try {
+					fs.copyFileSync(choice.hostPath, copyTmp);
+					fs.renameSync(copyTmp, fixedElf);
+				} catch (err) {
+					try {
+						fs.rmSync(copyTmp, { force: true });
+					} catch {
+						/* ignore */
+					}
+					throw fail('EFIX', `cannot stage the stripped lift input ${fixedElf}: ${err.message}`);
+				}
+			}
+			log(`fix     ${choice.guestPath}: no symbol table, the entry symbol cannot be restored — lifting it as-is`);
+		} else if (!fs.existsSync(fixedElf) || fs.statSync(fixedElf).size === 0) {
 			/* unique temp + rename: concurrent runs write identical bytes and
 			 * never leave a partial fixed ELF behind */
 			const fixTmp = `${fixedElf}.tmp-${process.pid}`;
@@ -1156,15 +1196,33 @@ export async function buildGuest(inputOpts) {
 				} catch {
 					/* ignore */
 				}
-				throw fail('EFIX', `fix-start-sym.py failed${detail ? `: ${detail}` : ` (exit ${fix.status})`}`, [
-					'x64lang needs an ELF with function symbols; a stripped binary cannot be lifted',
-				]);
-			}
-			if (!fs.existsSync(fixTmp) || fs.statSync(fixTmp).size === 0) {
+				if (fix.status === 3) {
+					/* defensive: exit 3 is "no symbol table", which the stripped
+					 * check above already handles; fall back to the as-is copy
+					 * rather than failing before x64lang gets a chance */
+					try {
+						fs.copyFileSync(choice.hostPath, fixTmp);
+						fs.renameSync(fixTmp, fixedElf);
+						log(`fix     fix-start-sym.py cannot restore the entry symbol (exit 3) — lifting ${choice.guestPath} as-is`);
+					} catch (err) {
+						try {
+							fs.rmSync(fixTmp, { force: true });
+						} catch {
+							/* ignore */
+						}
+						throw fail('EFIX', `cannot stage the lift input ${fixedElf}: ${err.message}`);
+					}
+				} else {
+					throw fail('EFIX', `fix-start-sym.py failed${detail ? `: ${detail}` : ` (exit ${fix.status})`}`, [
+						'x64lang needs function symbols from a readable symbol table; check that the lift input is a supported static ELF64 (see docs/x64lang-docker-guest.md)',
+					]);
+				}
+			} else if (!fs.existsSync(fixTmp) || fs.statSync(fixTmp).size === 0) {
 				throw fail('EFIX', `fix-start-sym.py produced no output for ${choice.guestPath}`);
+			} else {
+				fs.renameSync(fixTmp, fixedElf);
+				if (String(fix.stdout || '').trim()) log(`fix     ${String(fix.stdout).trim()}`);
 			}
-			fs.renameSync(fixTmp, fixedElf);
-			if (String(fix.stdout || '').trim()) log(`fix     ${String(fix.stdout).trim()}`);
 		}
 		log(`fix     stable lift input ${fixedElf}`);
 
@@ -1188,11 +1246,18 @@ export async function buildGuest(inputOpts) {
 		if (lift.error) throw fail('EX64LANG', `cannot run ${x64lang} (${lift.error.message})`);
 		if (lift.status !== 0) {
 			const tail = String(lift.stderr || '').trim().split('\n').slice(-6).join('\n');
-			throw fail('ELIFT', `x64lang lift failed (exit ${lift.status})${tail ? `:\n${tail}` : ''}`, [
+			const hints = [
 				libs.length || opts.allowDynamic
 					? 'dynamic images need the multi-DSO lift (--lib/--lib-path); see docs/x64lang-dynamic-linking.md'
 					: 'check that the ELF entry is a sized function and the binary is a supported static ELF64',
-			]);
+			];
+			if (choice.elf.stripped) {
+				hints.push(
+					'this ELF has no symbol table, so the lift needs stripped-ELF synthesis: the running x64lang predates it — ' +
+						'apply tools/x64lang/patches/stripped-entry.patch and rebuild the compiler (see tools/x64lang/README.md)'
+				);
+			}
+			throw fail('ELIFT', `x64lang lift failed (exit ${lift.status})${tail ? `:\n${tail}` : ''}`, hints);
 		}
 		const irBytes = fs.existsSync(irPath) ? fs.statSync(irPath).size : 0;
 		if (irBytes === 0) throw fail('ELIFT', `x64lang produced no IR for ${choice.guestPath}`);
@@ -1417,7 +1482,7 @@ function formatSummary(summary) {
 	}
 	lines.push(
 		`  exe:     ${summary.exe.guestPath}  ${summary.exe.size} B  ` +
-			`${summary.exe.elf.static ? 'static' : 'dynamic'} ${summary.exe.elf.class} ${summary.exe.elf.machine}  ` +
+			`${summary.exe.elf.static ? 'static' : 'dynamic'}${summary.exe.elf.stripped ? ' stripped' : ''} ${summary.exe.elf.class} ${summary.exe.elf.machine}  ` +
 			`(${summary.exe.mode})`
 	);
 	lines.push(
