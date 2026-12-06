@@ -322,6 +322,40 @@ export function isFirmwareContainer(bytes) {
 	return true;
 }
 
+/** True when the bytes start with the gzip magic `1f 8b`. */
+function hasGzipMagic(u8) {
+	return u8.byteLength >= 2 && u8[0] === 0x1f && u8[1] === 0x8b;
+}
+
+/**
+ * Decide what a Worker `start` message's `imageFirmwareBytes` actually is.
+ *
+ * The page now caches the *decompressed* container and sends it with
+ * `imageFirmwareIsContainer: true`, so a restart must not gunzip it again.
+ * The gzip magic is still sniffed first and wins over the flag: a caller that
+ * sets the flag on a `.c6img.gz` file is inflating, not skipping a step.  The
+ * result tells the Worker whether to call DecompressionStream at all; this
+ * function itself is pure and has no compression dependency, which is why the
+ * decision is testable in Node.
+ *
+ * @param {{imageFirmwareBytes: Uint8Array|ArrayBuffer|ArrayBufferView,
+ *          imageFirmwareIsContainer?: boolean}} message
+ * @returns {{bytes: Uint8Array, encoding: 'raw'|'gzip'}} `raw` means the bytes
+ *   are already the container and must NOT be inflated.
+ */
+export function firmwareStartBytes(message) {
+	const value = message && message.imageFirmwareBytes;
+	if (value === undefined || value === null) {
+		fail('EBADTYPE', 'imageFirmwareBytes is required when firmware is supplied');
+	}
+	const bytes = asBytes(value, 'imageFirmwareBytes');
+	/* `imageFirmwareIsContainer` documents the page's intent (and is accepted
+	 * from the start message), but the two magic bytes are the authoritative
+	 * test: a gzip upload must inflate even if the flag is wrong, and a
+	 * container never starts with 1f 8b. */
+	return { bytes, encoding: hasGzipMagic(bytes) ? 'gzip' : 'raw' };
+}
+
 /**
  * Parse one firmware container.
  *

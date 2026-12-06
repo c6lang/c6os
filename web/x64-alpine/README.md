@@ -63,6 +63,38 @@ gets `crossOriginIsolated === true` and `SharedArrayBuffer` on the reload.
 There is no page-side command API: every byte typed in xterm travels through
 the shared-memory IN ring to the c6os tty host and the guest's `read(2)`.
 
+## Uploaded firmware cache (OPFS)
+
+The HUD "upload image" box reads a local `.c6img.gz` in the page, inflates it
+once with `DecompressionStream` and validates it (`web/image-firmware.mjs`),
+then boots the Worker from the **decompressed** container.  The same container
+is written to the Origin Private File System (`web/image-cache.mjs`, directory
+`c6os-images/`), so:
+
+- a guest restart (the HUD restart or the liveness recovery) sends the cached
+  container and never inflates again;
+- reloading the page restores the last uploaded image before the first boot,
+  instead of re-fetching the default `image/manifest.json` + `image/image.bin`;
+- the newest 3 uploads are kept (`img-<sha256>.c6img` plus `index.json`, which
+  is written last), oldest first; the key is the SHA-256 of the picked file, so
+  re-uploading the same file replaces its row;
+- OPFS is origin-private: the image never leaves the browser and is not sent to
+  a server.  "Clear site data" for the site removes it (the module also exposes
+  `clear()` for tests);
+- without OPFS, or when it is full, the cache is a no-op: the upload still
+  boots, but a reload goes back to the default image — the previous in-memory
+  behaviour.  The HUD appends `· cached in OPFS`, `· not cached` or
+  `· restored from image cache` so the state is visible;
+- every row records the firmware container format and a cache schema version,
+  and restoring re-parses the bytes and checks both.  Bump the format in
+  `image-firmware.mjs` and old cached images are dropped automatically; there
+  is no in-place migration;
+- the cache stores decompressed bytes, so it uses more disk than the uploaded
+  `.c6img.gz`; that is the price of not inflating on every start.
+
+Tests: `node --test web/x64-alpine/tests/image-cache.test.mjs` (in-memory fake
+OPFS, no browser, no guest wasm).
+
 ## Software MMU
 
 Both shipped guests are x64lang **software-MMU** builds: the lift uses
