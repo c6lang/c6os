@@ -69,6 +69,16 @@ applets 405, cases 405
   mode/mtime 固定），容器内 `2>&1` 让合并流保持真实写序。
 - wasm：`web/x64-alpine/web/adapter.mjs` 启动 guest，`ImageFs` overlay
   同一棵树，`cwd=/work`，同一 stdin/env；子进程隔离 + 超时。
+- 两侧 stdin **都是管道**：原生侧 `docker run -i` 的 stdin 就是一根管道；
+  wasm 侧把 case 的字节交给 `createRuntime({ stdin })`，adapter 用内核自己的
+  `pipe2(293)` 造一根内存管道、`dup2` 到初始进程的 fd 0，再写进去并在写完时
+  关掉写端（读到末尾是 EOF）。内核管道只有 4 KiB（`WASM_PIPE_SIZE`），更大的
+  stdin 由 adapter 在 guest 每次 `read`/`poll` 时续写，写完整份才关写端
+  （fork 出来的子进程继承的写端也一起关，否则 `writers` 不为 0、读不到 EOF）。
+  `isatty()` 由内核按**描述符的对象种类**回答
+  （`abi/wasm-linux/wasm_syscall.c6`：`OBJ_STDIN`/`OBJ_TTY` 的 TCGETS 成功，
+  管道的返回 `-ENOTTY`；`fstat(0)` 是 `S_IFIFO`），所以不装这根管道时 guest
+  会以为自己在交互式终端里跑——见 §9.2。
 - 比较：合并后的 stdout+stderr 字节 + 退出码。guest 控制台只有一条写
   通道，合并流就是可比的最严格对象。
 - `/work` 为空目录（两侧），`/tmp` 两侧可写，fixture 在 `/fixture`。
@@ -471,6 +481,51 @@ interior-block 重入（gap register B5），宿主侧没有剩余工作。
 guest 就是编译器的输出，换一版 x64lang 就是另一个程序——把旧产物当成
 emitter 缺陷来记账，代价是 303 条假失败。
 
+### 9.2 2026-12-07：405/405，最后 3 条都在宿主侧
+
+命令同 §7，`--backend direct --jobs 8`，本机 x64lang 见 §9：
+
+```
+applets 405, cases 405, byte-identical 405, mismatched 0, excluded 186
+```
+
+改之前同一条命令是 `byte-identical 402, mismatched 3`，`--json` 的
+`causes` 是 `behaviour 2`（同 rc、字节不同）+ `harness 1`（没有 wasm 结果）。
+三条都不是 emitter 的问题，也没有加规范化、没有按 applet 打补丁：
+
+| applet | 改之前（native → wasm） | 根因 | 修在哪 |
+|---|---|---|---|
+| `bc`（stdin `2+3\n`） | `5\n` → `bc 1.36.1\nAdapted from https://github.com/gavinhoward/bc\nOriginal code (c) 2018 Gavin D. Howard and contributors\n2+3\n5\n`（2 B → 119 B，首个差异 @0） | guest 的 fd 0 是**控制台**，`isatty(0)` 为真，busybox bc 于是打 banner 并回显脚本；原生侧 stdin 是 `docker run -i` 的管道 | `createRuntime({ stdin })`：adapter 用内核 `pipe2`+`dup2` 把一条**真管道**装到初始进程的 fd 0（§4） |
+| `dc`（stdin `2 3 + p\n`） | `5\n` → `2 3 + p\n5\n`（2 B → 10 B，首个差异 @0） | 同上（dc 没有 banner，但同样回显输入） | 同上 |
+| `nohup`（`sh -c 'nohup echo nohup-ok > /tmp/n && cat /tmp/n'`） | `nohup-ok\n`（rc 0） → 无输出、rc `null`，trap `Assignment to constant variable.` | `_hostWait4` 里 `const child` 被 `child = child.replacedBy` 重新赋值：fork 出来又 execve 过、需要不止一次 step 的子进程一定踩到；宿主把 TypeError 记成 `host-fault` + SIGSEGV，guest 直接死掉，父进程拿不到子进程状态 | `_hostWait4`：`let child`（真赋值，不是 try/catch） |
+
+证据（bc/dc 不是"看起来像"终端，而是**就是**终端行为）：把同一个镜像挂到
+容器 tty 上跑一遍（`script -qec 'docker run --rm -it … bc'`，输入 `2+3\n`），
+bc 打 banner、把脚本回显一遍、再打 `5`，正是改之前 wasm 侧那 119 B 的内容
+（容器 tty 的 ONLCR 把 `\n` 写成 `\r\n`；`script` 自己还会把输入回显一遍，
+那属于外层 pty，不是 guest 输出）；dc 同样回显 `2 3 + p` 再打 `5`。用 `-i`
+（管道）跑只有 `5\n`。改完之后 wasm 侧也是 `5\n`，两侧
+`sh -c 'test -t 0 && echo stdin-tty || echo stdin-pipe'` 都打 `stdin-pipe`
+（stdout 仍是控制台，`test -t 1` 两侧不同：语料里没有依赖它的 case，
+`TERM=dumb` 也关掉了颜色）。
+
+`nohup` 的 TypeError 栈（`--wasm-case` + 打印 `_noteHostFault` 的 `err.stack`）：
+
+```
+TypeError: Assignment to constant variable.
+    at Runtime._hostWait4 (web/x64-alpine/web/adapter.mjs)
+    at sysWait4Direct (web/x64-alpine/web/adapter.mjs)
+    at dispatchInner (web/x64-alpine/web/adapter.mjs)
+```
+
+这三条都在 `web/x64-alpine/web/adapter.mjs`（+ harness 传 `stdin`），
+x64lang 侧一行没改；改完 405 条一条不规范化、不跳过。
+
+管道不是一次性的（语料里的 stdin 都很小，这里单独验一下大输入）：12600 B
+（> 内核 `WASM_PIPE_SIZE` 4 KiB）喂给 `sh -c 'wc -c; md5sum'`，两侧输出都是
+`12600\nd41d8cd98f00b204e9800998ecf8427e  -\n`，`cmp` 逐字节相同——adapter
+在 guest 每次 `read`/`poll` 时续写，写完整份再关写端。
+
 ## 10. 文件
 
 - `tools/parity/gen-applets.mjs` — 生成器（`--refresh` 重新枚举/探测，
@@ -527,9 +582,12 @@ node tools/x64lang-parity.mjs suite --corpus tools/parity/corpus.json [--filter 
 一类已修，18/18 目标 applet 转绿、零回归）；剩余 12 条是 x64lang lift 的
 reason 1/4/8 trap，属 `docs/x64lang-gap-register.md` 的 A/B 类，仍为红。
 
-direct 后端（默认）的另一条基线见 §9：同日 **27/405**，378 条全部落在
-x64lang 的 lift/运行时缺口上（已按根因登记进 `docs/x64lang-gap-register.md`
-的 A11/B7），不是 adapter 或 harness 的问题。
+direct 后端（默认）的另一条基线见 §9：2026-12-06 首测 **27/405**（378 条
+全部落在 x64lang 的 lift/运行时缺口上，按根因登记进
+`docs/x64lang-gap-register.md` 的 A11/B7），同日换成当前 x64lang 重新 lift
+后 366 → 384；2026-12-07 的当前数字是 **405/405**（`--backend direct
+--jobs 8`，`byte-identical 405, mismatched 0`），最后 3 条（`bc`/`dc` 的
+stdin 管道、`nohup` 的 wait4）是宿主侧修复，见 §9.2。
 
 ### 11.1 每条 case 的后端能力（2026-12-07 实测）
 

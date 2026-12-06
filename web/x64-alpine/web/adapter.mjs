@@ -18,6 +18,11 @@
  *           windowSize() }
  *   image { manifest, blob } from build-image.mjs
  *
+ * Optional `stdin: <Uint8Array>` (createRuntime) replaces the console with a
+ * real pipe on fd 0 carrying those bytes: a harness that compares against
+ * `prog < file` / `docker run -i` needs isatty(0) to be false, and the c6os
+ * wasm kernel answers that from the descriptor's object kind.
+ *
  * Both Node and the Worker call createRuntime()/run() from this file; there is
  * no second guest execution path in the page.
  */
@@ -77,6 +82,13 @@ const S_DATA_CAP = SCRATCH_CAP - 0x4000;
 /* 32-byte x86-64 struct sigaction scratch for wasm_proc_sig_action().
  * Free window between S_SOCKLEN (0x2a80) and S_LINK (0x3000). */
 const S_SIGACT = SCRATCH + 0x2c00;
+/* Staging slot for the caller-supplied stdin pipe (see _installStdinPipe):
+ * the same free window, 0x2c20..0x3000, minus S_SIGACT.  It is deliberately
+ * *not* S_DATA: the pump can run at a syscall boundary while an outer frame
+ * still holds bytes in S_DATA (a nested step of a forked child), and a slot
+ * only this pump touches cannot clobber it. */
+const S_STDIN = SCRATCH + 0x2c80;       // stdin pipe staging (512 B)
+const S_STDIN_CAP = 512;
 
 /* x86-64 signal numbers the adapter itself raises (tty ^C). */
 const SIGINT = 2;
@@ -935,6 +947,23 @@ export class Runtime {
 		 * caller -- none of this code runs and the bytes are unchanged. */
 		this.consoleSplit = options.consoleSplit || null;
 		this._splitFd = 0;
+		/* `stdin: <Uint8Array>` gives the *initial process a real pipe on
+		 * fd 0* carrying those bytes (and EOF once they are consumed) instead
+		 * of the console tty.  It is the honest model of `prog < file` /
+		 * `docker run -i`, and it is the only way a guest can see what the
+		 * native side sees: the c6os wasm kernel answers isatty() from the
+		 * *descriptor's object kind* (abi/wasm-linux/wasm_syscall.c6: TCGETS
+		 * succeeds for OBJ_STDIN/OBJ_TTY and returns -ENOTTY for a pipe), and
+		 * busybox bc/dc print their banner and echo their input whenever
+		 * isatty(0) is true.  Unset -- the page and every older harness --
+		 * keeps fd 0 on the console and changes nothing. */
+		if (options.stdin != null && !(options.stdin instanceof Uint8Array)) {
+			throw new TypeError('createRuntime: stdin must be a Uint8Array ' +
+				'(the bytes of the fd-0 pipe); omit it to keep fd 0 on the console');
+		}
+		this.stdinBytes = options.stdin != null ? new Uint8Array(options.stdin) : null;
+		this.stdinFeed = null;      /* { slot, wfd, data, pos } while bytes are queued */
+		this._stdinInstalled = false;
 		this.log = options.log || (() => {});
 		this.image = options.image;
 		this.counters = {
@@ -1193,6 +1222,137 @@ export class Runtime {
 		const p = asU32(ptr);
 		const n = asU32(len);
 		return p <= size && n <= size - p;
+	}
+
+	/* ---- caller-supplied stdin pipe (createRuntime's `stdin`) -------------
+	 * The kernel owns the pipe: `_installStdinPipe` asks it for one
+	 * (pipe2(293)), moves the read end onto fd 0 of the initial process and
+	 * feeds the bytes through the write end, so every later descriptor --
+	 * the guest's own dup2, a fork child's inherited row -- is a real pipe
+	 * with a real EOF.  Nothing here invents an fd: the numbers come from the
+	 * kernel's own descriptor table, and the writes are ordinary write(2)
+	 * calls against the kernel's memory pipe.
+	 *
+	 * These are *setup* calls, not guest syscalls, so they are not added to
+	 * counters.syscalls (which describes what the guest asked for). */
+	_kernSyscall(nr, ...args) {
+		const kernel = this.kernel;
+		const fn = kernel && kernel.exports ? kernel.exports.linux_syscall : null;
+		if (typeof fn !== 'function') return E.ENOSYS;
+		const a = [];
+		for (let i = 0; i < 6; i += 1) a.push(i < args.length ? BigInt(args[i]) : 0n);
+		return Number(BigInt.asIntN(64, fn(BigInt(nr), ...a)));
+	}
+
+	/* The same, against one process's descriptor row.  The kernel takes the
+	 * row from a global that _activateProcess() sets (wasm_proc_select), and
+	 * the guest's own syscalls run with its row selected -- so a host-side
+	 * call that has to act on the initial process's row (the stdin feed does,
+	 * whatever process happens to be running) switches, calls, and puts the
+	 * previous row back. */
+	_kernSyscallIn(slot, nr, ...args) {
+		const select = this.kernel && this.kernel.exports ? this.kernel.exports.wasm_proc_select : null;
+		if (typeof select !== 'function' || !Number.isInteger(slot) || slot < 0) {
+			return this._kernSyscall(nr, ...args);
+		}
+		const previous = this._procSlot(this.currentProc);
+		if (previous === slot) return this._kernSyscall(nr, ...args);
+		select(slot);
+		try {
+			return this._kernSyscall(nr, ...args);
+		} finally {
+			if (previous >= 0) select(previous);
+		}
+	}
+
+	/* Queue as much of the pending stdin as the kernel pipe will take.  The
+	 * pipe buffer is WASM_PIPE_SIZE (4 KiB), so a larger payload is fed as the
+	 * guest drains it: the read(2) and poll(2) paths call this again.  Returns
+	 * the number of bytes queued (0 = the pipe is full or nothing is left). */
+	_pumpStdinFeed() {
+		const feed = this.stdinFeed;
+		if (!feed) return 0;
+		const mem = this._kernelBytes();
+		let queued = 0;
+		while (feed.pos < feed.data.length) {
+			const chunk = Math.min(feed.data.length - feed.pos, S_STDIN_CAP);
+			mem.set(feed.data.subarray(feed.pos, feed.pos + chunk), S_STDIN);
+			const ret = this._kernSyscallIn(feed.slot, 1, feed.wfd, S_STDIN, chunk);
+			if (ret === E.EAGAIN) break;         /* pipe full: the reader must drain it */
+			if (ret < 0) {
+				/* The read end is gone (the guest closed fd 0): drop the feed
+				 * instead of retrying a write nobody will ever read. */
+				this._closeStdinFeed();
+				return queued;
+			}
+			feed.pos += ret;
+			queued += ret;
+		}
+		if (feed.pos >= feed.data.length) this._closeStdinFeed();
+		return queued;
+	}
+
+	/* Close the write end: from here on a drained pipe reports EOF, which is
+	 * what `prog < file` and `docker run -i` with a closed stdin do.
+	 *
+	 * The descriptor lives in the initial process's row, and a fork clones
+	 * that row -- so every child forked while the feed was still open holds
+	 * its own reference to the same pipe object, and the kernel only reports
+	 * EOF (writers == 0) once *all* of them are closed.  Close it in every
+	 * live row; a child forked after this point inherits no write end at all.
+	 * (The number cannot have been recycled by the guest in the meantime:
+	 * fd_alloc_desc() hands out the highest free descriptor and the write end
+	 * sits at the top of the table.) */
+	_closeStdinFeed() {
+		const feed = this.stdinFeed;
+		if (!feed) return;
+		this.stdinFeed = null;
+		const slots = new Set([feed.slot]);
+		for (const proc of this.processes.values()) {
+			if (proc && Number.isInteger(proc.kernelSlot)) slots.add(proc.kernelSlot);
+		}
+		for (const slot of slots) this._kernSyscallIn(slot, 3, feed.wfd);
+		this.log(`[stdio] fd 0 pipe: ${feed.pos}/${feed.data.length} B queued, ` +
+			`write end closed in ${slots.size} row(s)`);
+	}
+
+	/**
+	 * Give the initial process a pipe on fd 0 carrying `options.stdin`.
+	 *
+	 * Linux answers isatty() from the descriptor's *object*, and so does the
+	 * c6os wasm kernel (abi/wasm-linux/wasm_syscall.c6 answers TCGETS for
+	 * OBJ_STDIN/OBJ_TTY and -ENOTTY for OBJ_PIPE_R/W; fstat(0) says S_IFIFO).
+	 * A console fd 0 therefore makes a guest believe it was started
+	 * interactively -- busybox bc prints its banner and echoes the script,
+	 * dc echoes it -- while the native side of a byte-parity comparison runs
+	 * with a pipe.  This installs the same thing on the guest side, using the
+	 * kernel's own pipe/dup2/close so no guest-visible state is faked.
+	 *
+	 * Called from run() after the initial process's kernel row is selected.
+	 */
+	_installStdinPipe(proc) {
+		if (this.stdinBytes === null || this._stdinInstalled) return false;
+		this._stdinInstalled = true;
+		if (!proc || !this.kernel || !this.kernel.exports ||
+			typeof this.kernel.exports.linux_syscall !== 'function') {
+			throw new Error('createRuntime: stdin needs a kernel with linux_syscall (no pipe can be installed)');
+		}
+		const mem = this._kernelBytes();
+		const slot = this._procSlot(proc);
+		mem.fill(0, S_PIPE, S_PIPE + 8);
+		const made = this._kernSyscallIn(slot, 293 /* pipe2 */, S_PIPE, 0);
+		if (made !== 0) throw new Error(`stdin pipe: pipe2(293) = ${made}`);
+		const view = new DataView(this.kernelMemory.buffer);
+		const rfd = view.getInt32(S_PIPE, true);
+		const wfd = view.getInt32(S_PIPE + 4, true);
+		const dup = this._kernSyscallIn(slot, 33 /* dup2 */, rfd, 0);
+		if (dup !== 0) throw new Error(`stdin pipe: dup2(${rfd}, 0) = ${dup}`);
+		this._kernSyscallIn(slot, 3 /* close */, rfd);   /* fd 0 keeps the read end alive */
+		this.stdinFeed = { slot, wfd, data: this.stdinBytes, pos: 0 };
+		this._pumpStdinFeed();
+		this.log(`[stdio] pid=${proc.pid} fd 0 is a pipe (${this.stdinBytes.length} B ` +
+			`from createRuntime stdin; fds ${rfd}/${wfd})`);
+		return true;
 	}
 
 	/* The c6os kernel uses the *host* fd returned by c6_wasm_socket_open() as
@@ -2966,6 +3126,15 @@ export class Runtime {
 			if (pairEp) return pairRead(pairEp, ptr, count);
 			const want = Math.min(count, S_DATA_CAP);
 			let ret = Number(kernelCall(0, fd, S_DATA, want));
+			/* The caller-supplied stdin pipe (see _installStdinPipe) holds at
+			 * most one kernel pipe buffer, so a larger payload is topped up
+			 * here, right after the guest drained the previous chunk: without
+			 * this the read would wait on a pipe whose only writer is this
+			 * host.  S_DATA is free at this point (nothing was copied out). */
+			if (ret === E.EAGAIN && fdN === 0 && self.stdinFeed &&
+				self._pumpStdinFeed() > 0) {
+				ret = Number(kernelCall(0, fd, S_DATA, want));
+			}
 			/* An empty pipe (or a terminal with nothing queued) answers EAGAIN;
 			 * Linux blocks until data arrives or the last writer closes (then
 			 * the read is a normal EOF).  See _schedWaitReady. */
@@ -4486,6 +4655,12 @@ export class Runtime {
 			if (nfds === null || nfds > S_DATA_CAP / 8) return BigInt(-E.EFAULT);
 			const bytes = nfds * 8;
 			if (bytes > 0 && !guestRangeOk(fds, bytes)) return BigInt(-E.EFAULT);
+			/* A guest that probes stdin before reading it (busybox bc/dc poll
+			 * fd 0 for a line) must not wait on a pipe this host has not filled
+			 * yet: top the caller-supplied stdin pipe up before the kernel
+			 * computes readiness.  _pumpStdinFeed stages through S_STDIN, so
+			 * the S_DATA pollfd copy below is untouched. */
+			if (self.stdinFeed) self._pumpStdinFeed();
 			/* One pass over the guest's struct pollfd array: an entry with a
 			 * negative fd is ignored by poll(2), and every non-negative fd is
 			 * either an adapter-only control socket or a real descriptor. */
@@ -6189,7 +6364,13 @@ export class Runtime {
 		let candidates = parent.children.filter((c) => !c.reaped);
 		if (pidArg > 0) candidates = candidates.filter((c) => c.pid === pidArg);
 		if (candidates.length === 0) return BigInt(-10); /* ECHILD */
-		const child = candidates[0];
+		/* `let`, not `const`: the loop below re-points this at the process
+		 * object an execve swapped in (`child.replacedBy`).  A `const` here
+		 * threw "Assignment to constant variable." out of the wait4 syscall
+		 * for every child that exec'd *and* had to be stepped more than once
+		 * (the host turned that TypeError into SIGSEGV, so the guest died
+		 * instead of reporting the child's status -- e.g. `nohup`). */
+		let child = candidates[0];
 		const nohang = (options & 0x40) !== 0; /* WNOHANG */
 		/* ---- Phase D2: bounded stepping -----------------------------------
 		 * A child used to be run to completion *inside* this wait4, which
@@ -7560,6 +7741,10 @@ export class Runtime {
 		this.state.running = true;
 		try {
 			this._activateProcess(this._initialProcess);
+			/* createRuntime's `stdin`: a real pipe on fd 0 instead of the
+			 * console, installed once the initial process's kernel row is
+			 * the selected one (pipe2/dup2 act on that row). */
+			this._installStdinPipe(this._initialProcess);
 			const code = this._runProcess(this._initialProcess) ?? 0;
 			return {
 				exitCode: code & 0xff,

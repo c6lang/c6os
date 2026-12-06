@@ -189,6 +189,12 @@ export function buildFixtureTar(tree) {
  * Child mode: boot one guest case (isolated process so a trap/hang cannot
  * wedge the suite) and print one JSON line.
  * ------------------------------------------------------------------------ */
+/* The guest console: fd 1/2, and whatever the guest opens on /dev/tty.  The
+ * case's stdin is *not* scripted into it -- it is a real kernel pipe installed
+ * by the adapter from `createRuntime({ stdin })`, because that is what the
+ * native side has (`docker run -i` with a piped script).  A console fd 0 made
+ * isatty(0) true and busybox bc/dc printed their banner and echoed the script:
+ * a guest-only difference the comparison must not see. */
 class ScriptedTty {
 	constructor(input = Buffer.alloc(0)) {
 		this.input = Buffer.from(input);
@@ -206,12 +212,11 @@ class ScriptedTty {
 		dst.set(b, off);
 		return b.length;
 	}
-	/* A scripted pty is a *pipe*: once the script is consumed the write end is
-	 * gone, so poll(2) reports POLLIN|POLLHUP (a read returns 0) instead of
-	 * "nothing yet, come back later".  Returning 0 forever made a guest that
-	 * probes stdin before reading it -- busybox bc/dc wait for a line that way
-	 * -- spin on poll(0) until the case timed out, while the same program on a
-	 * real empty stdin sees EOF and exits. */
+	/* An unscripted console answers "end of file", not "nothing yet": a read
+	 * returns 0 and poll(2) reports POLLIN|POLLHUP.  Returning 0 forever made a
+	 * guest that probes the console before reading it -- busybox bc/dc wait for
+	 * a line that way -- spin on poll(0) until the case timed out, while the
+	 * same program on a real empty stdin sees EOF and exits. */
 	poll() { return this.pos < this.input.length ? 0x1 : 0x1 | 0x10; }
 	pollWait() { return 0; }
 	write(bytes) { this.chunks.push(Buffer.from(bytes)); return bytes.length; }
@@ -264,11 +269,18 @@ async function wasmCase(specFile) {
 		}
 		const fsObj = new ImageFs(manifest, blob);
 		fsObj.cwd = '/work';
-		const tty = new ScriptedTty(spec.stdin ? Buffer.from(spec.stdin, 'base64') : Buffer.alloc(0));
+		/* The console: fd 1/2, and whatever the guest opens on /dev/tty.  The
+		 * case's stdin is *not* scripted into it -- see the class comment. */
+		const tty = new ScriptedTty();
 		const rt = await createRuntime({
 			c6osWasm: fs.readFileSync(path.join(BASE, 'c6os', 'build', 'wasm-load', 'c6os.wasm')),
 			guestWasm: fs.readFileSync(spec.guest),
 			tty,
+			/* The native side runs `docker run -i`, i.e. a pipe on fd 0 with
+			 * exactly these bytes and then EOF.  The adapter installs the same
+			 * thing (a kernel pipe on fd 0), so isatty(0) is false and
+			 * fstat(0) says S_IFIFO on both sides. */
+			stdin: Buffer.from(spec.stdin || '', 'base64'),
 			fs: fsObj,
 			argv: ['/bin/busybox', ...spec.argv],
 			envp: spec.envp,
