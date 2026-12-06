@@ -18,7 +18,8 @@
  *        manifest.blob        'image.bin'
  *        manifest.blobBytes   blob length
  *        manifest.writable    ['/tmp','/var/tmp','/root','/home','/run','/dev/shm']
- *        manifest.entries     [{path,kind,mode,mtimeMs,size?,target?,offset?,bytes?}]
+ *        manifest.entries     [{path,kind,mode,mtimeMs,size?,target?,offset?,bytes?,
+ *                              hardlink?}]
  *                             root '/' first, then a sorted depth-first walk;
  *                             files carry offset+bytes into the blob; device /
  *                             fifo / socket nodes become empty files.
@@ -26,6 +27,21 @@
  *   3. wraps manifest+blob in the single-file container defined in
  *      web/x64-alpine/web/image-firmware.mjs (magic "C6XIMG1\n", u32 LE manifest
  *      length, manifest JSON, blob) and gzips it -> `*.c6img.gz`.
+ *
+ * HARDLINKS
+ *   Docker images hardlink their applets: busybox:1.36.1-uclibc has ~405 names
+ *   in /bin pointing at the same inode as /bin/busybox (dev+ino identical,
+ *   nlink=405).  Reading each name would pack the 1.2 MB busybox 405 times (a
+ *   294 MB blob), so the walk keys every regular file with `nlink > 1` by
+ *   `${st.dev}:${st.ino}`: the first path seen (the sorted walk makes that
+ *   deterministic) is the payload owner and keeps the blob bytes, and every
+ *   later path becomes an ordinary `kind: 'file'` row with `offset: 0,
+ *   bytes: 0` plus `hardlink: '<owner path>'`.  Consumers that switch on `kind`
+ *   therefore still see a regular file, and a reader that does not know the
+ *   field still gets a valid (if empty) file.  image-firmware.mjs validates the
+ *   field (absolute path, existing non-hardlink file target, no payload) and
+ *   vfs.mjs aliases the target's bytes, so /bin/echo and /bin/busybox stat and
+ *   read identically.
  *
  * INPUT FORMS (see normalizeImageRef())
  *   alpine:3.22
@@ -372,6 +388,11 @@ function sha256Hex(text) {
  * Walk `rootDir` into manifest rows (sorted, depth-first, root first) and build
  * the contiguous blob.  Files are read in entry order; device/fifo/socket nodes
  * and unreadable files become empty rows so paths still resolve.
+ *
+ * Hardlinks are deduplicated: a regular file with more than one link is keyed by
+ * `${dev}:${ino}`, the first path seen owns the payload and every later path
+ * becomes a `kind: 'file'` row with `hardlink` set to that owner and no bytes in
+ * the blob (see the HARDLINKS note at the top of this file).
  */
 export function packRootfs(rootDir, opts = {}) {
 	let rootStat;
@@ -391,6 +412,10 @@ export function packRootfs(rootDir, opts = {}) {
 	const rootMtimeMs = Number.isFinite(rootStat.mtimeMs) ? Math.floor(rootStat.mtimeMs) : 1700000000000;
 
 	const entries = [{ path: '/', kind: 'dir', mode: 0o755, mtimeMs: rootMtimeMs }];
+	/* `${dev}:${ino}` -> first guest path seen for that inode.  The sorted walk
+	 * makes the owner deterministic; only regular files with nlink > 1 take part,
+	 * so an ordinary rootfs never touches this map. */
+	const hardlinkOwners = new Map();
 
 	function walk(dir, rel) {
 		let names;
@@ -423,7 +448,23 @@ export function packRootfs(rootDir, opts = {}) {
 				}
 				entries.push({ path: p, kind: 'symlink', mode: 0o777, target, mtimeMs: Math.floor(st.mtimeMs) });
 			} else if (st.isFile()) {
-				entries.push({ path: p, kind: 'file', mode, size: st.size, mtimeMs: Math.floor(st.mtimeMs) });
+				const linkKey = st.nlink > 1 && st.ino > 0 ? `${st.dev}:${st.ino}` : null;
+				const owner = linkKey ? hardlinkOwners.get(linkKey) : undefined;
+				if (owner !== undefined) {
+					/* A later name for an inode already packed: regular file row,
+					 * real mode/size/mtime, no payload of its own. */
+					entries.push({
+						path: p,
+						kind: 'file',
+						mode,
+						size: st.size,
+						mtimeMs: Math.floor(st.mtimeMs),
+						hardlink: owner,
+					});
+				} else {
+					if (linkKey) hardlinkOwners.set(linkKey, p);
+					entries.push({ path: p, kind: 'file', mode, size: st.size, mtimeMs: Math.floor(st.mtimeMs) });
+				}
 			} else {
 				/* device/fifo/socket: never open it (a FIFO read would block),
 				 * record an empty file so the path still resolves in the VFS. */
@@ -437,6 +478,14 @@ export function packRootfs(rootDir, opts = {}) {
 	let offset = 0;
 	for (const e of entries) {
 		if (e.kind !== 'file') continue;
+		/* A hardlink names its owner instead of carrying bytes: no offset window,
+		 * nothing appended to the blob, and the walker's size is left alone (it is
+		 * the real file size, which is what stat(2) must report). */
+		if (e.hardlink) {
+			e.offset = 0;
+			e.bytes = 0;
+			continue;
+		}
 		let data = Buffer.alloc(0);
 		if (!e.special) {
 			try {
@@ -479,6 +528,8 @@ export function packRootfs(rootDir, opts = {}) {
 		entries: entries.length,
 		dirs: entries.filter((e) => e.kind === 'dir').length,
 		files: entries.filter((e) => e.kind === 'file').length,
+		/* informational: hardlinks are files too, they just share a payload */
+		hardlinks: entries.filter((e) => e.hardlink).length,
 		symlinks: entries.filter((e) => e.kind === 'symlink').length,
 	};
 	return { manifest, blob, counts };
@@ -1001,6 +1052,7 @@ export async function packImage(opts) {
 		entries: packed.counts.entries,
 		dirs: packed.counts.dirs,
 		files: packed.counts.files,
+		hardlinks: packed.counts.hardlinks,
 		symlinks: packed.counts.symlinks,
 		blobBytes: packed.blob.length,
 		manifestBytes: written.manifestBytes,
@@ -1023,7 +1075,8 @@ function printSummary(summary) {
 	);
 	if (summary.mode === 'docker' && summary.architecture) lines.push(`  arch:    linux/${summary.architecture}`);
 	lines.push(
-		`  rootfs:  ${summary.entries} entries (${summary.dirs} dirs, ${summary.files} files, ` +
+		`  rootfs:  ${summary.entries} entries (${summary.dirs} dirs, ${summary.files} files` +
+			`${summary.hardlinks ? ` incl. ${summary.hardlinks} hardlinks` : ''}, ` +
 			`${summary.symlinks} symlinks), blob ${summary.blobBytes} B, manifest ${summary.manifestBytes} B`
 	);
 	lines.push(

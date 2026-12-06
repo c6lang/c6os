@@ -21,12 +21,28 @@
  *   3. validates the ELF with `readelf -h` / `-l` / `-S` / `-s`: ELF64,
  *      x86-64, and static (no PT_INTERP).  A dynamic ELF is refused because
  *      x64lang lifts static/self-contained ELFs — there is no dynamic loader
- *      in the wasm runtime.  A fully stripped ELF is refused too: x64lang
- *      needs function symbols to find code.
- *   4. restores a zero-sized entry symbol with tools/x64lang/fix-start-sym.py,
- *      lifts with `x64lang --lift-all --soft-mmu`, then links the .ll with
+ *      in the wasm runtime.  A fully stripped static ELF (no .symtab and no
+ *      .dynsym) is accepted: an x64lang built with
+ *      tools/x64lang/patches/stripped-entry.patch synthesises the entry,
+ *      init/fini, IFUNC and direct-call seeds from the code itself.
+ *   4. restores a zero-sized entry symbol with tools/x64lang/fix-start-sym.py
+ *      (skipped for a stripped ELF, which has no symbol table to repair: the
+ *      ELF is staged as-is), then emits the guest with x64lang.  The default
+ *      is the direct wasm encoder — `x64lang --backend=direct --soft-mmu
+ *      --lift-all --argv ...` writes the wasm in one command (no IR, no
+ *      wasm-ld; it imports only linux.syscall plus the runtime's two
+ *      diagnostics and carries its own runtime), which is also x64lang's own
+ *      default since docs/x64lang-backend-default.md.  `--soft-mmu` is passed
+ *      on both paths: the direct emitter writes the window table
+ *      (`__w_win_table`, x64lang's D5) instead of mapping guest addresses 1:1.
+ *      The direct module is self-contained, so the process argv is baked at
+ *      build time: `--argv` (default: the image's Entrypoint+Cmd) is handed to
+ *      `x64lang --argv`.  `--backend=ir` is the old pipeline:
+ *      `x64lang --backend=ir --lift-all --soft-mmu`, then
  *      tools/x64lang/build-guest-fast.sh (wasm-ld + object cache), shell
- *      profile by default and agent profile only for `uya-agent*`.
+ *      profile by default and agent profile only for `uya-agent*`.  A failed
+ *      x64lang run is classified (stripped-entry/IFUNC synthesis, unsupported
+ *      instruction, dynamic ELF) and only gets the matching hint.
  *   5. writes `<out>` (default ./guest.wasm), `<out>.gz` with --gzip, and/or
  *      `<firmware>.c6img.gz` (packer container format from
  *      web/x64-alpine/web/image-firmware.mjs, the page's upload format).
@@ -35,10 +51,13 @@
  *   The wasm runtime exposes `linux.syscall`/`env.__x64_host_*`, not an ELF
  *   loader: a PT_INTERP binary would start at ld.so, which the lift cannot
  *   find.  Most official images ship dynamically linked binaries (busybox
- *   >= 1.36 is glibc dynamic; alpine's /bin/busybox is musl dynamic), and the
- *   static ones are stripped (busybox 1.36.1-musl/uclibc), so today the
- *   pipeline needs a static *unstripped* ELF.  Multi-DSO lifting is the open
- *   follow-up: docs/x64lang-dynamic-linking.md.
+ *   >= 1.36 is glibc dynamic; alpine's /bin/busybox is musl dynamic), and
+ *   those are still refused.  A static image whose binary is stripped
+ *   (busybox:1.36.1-musl/-uclibc) does lift: the entries are synthesised from
+ *   the code by an x64lang carrying
+ *   tools/x64lang/patches/stripped-entry.patch, so the static image no longer
+ *   has to be unstripped.  Multi-DSO lifting stays the open follow-up for
+ *   dynamic images: docs/x64lang-dynamic-linking.md.
  *
  * USAGE
  *   node tools/x64-docker-guest.mjs <ref|url|local-image> [options]
@@ -70,6 +89,8 @@
  *   --keep                keep the temp rootfs and work dir
  *   --json                print one machine-readable JSON summary
  *   --opt <O0|O1|O2|Oz>   wasm link optimisation (default Oz)
+ *   --argv <a,b,c>        process argv baked by the direct backend (default:
+ *                         the image's Entrypoint+Cmd, else argv[0]'s basename)
  *   --split <N|auto>      build-guest-fast IR split
  *   --jobs <N>            build-guest-fast parallel part compiles
  *   --allow-dynamic       lift a PT_INTERP ELF anyway (it traps at startup)
@@ -83,6 +104,16 @@
  *     works off the local daemon (image IDs and local-only names included);
  *     `--pull` restores the old always-pull behaviour, `--no-pull` never
  *     pulls.  A local miss falls back to the registry unless --no-pull.
+ *   - Backend: x64lang's default is the direct wasm encoder and this tool
+ *     follows it (`--backend=direct`).  Both backends get `--soft-mmu`; the
+ *     direct one translates guest addresses through the emitted window table
+ *     (`__w_win_table`, D5) instead of mapping them 1:1.  `--backend=ir` runs
+ *     the old lift + LLVM/wasm-ld pipeline.  A failed x64lang run is
+ *     classified and only gets the matching hint (`stripped-entry.patch`,
+ *     `--backend=ir`, dynamic loader, ...).
+ *   - The direct module bakes its process argv (and envp) at build time; pass
+ *     `--argv a,b,c` for the process it should start.  The IR guest takes both
+ *     from createRuntime().
  *   - Big links run one at a time: build-guest-fast.sh takes the per-cache
  *     build lock and this tool passes --wait, so concurrent runs queue
  *     instead of thrashing memory.
@@ -136,6 +167,7 @@ const USAGE = `usage: node tools/x64-docker-guest.mjs <ref|url> [options]
        node tools/x64-docker-guest.mjs <local-image[:tag]|image-id> [options]
        node tools/x64-docker-guest.mjs --rootfs <dir> [options]
        node tools/x64-docker-guest.mjs --image-tar <rootfs.tar> [options]
+       node tools/x64-docker-guest.mjs --elf <static-elf> [options]
 
 input
   <ref|url>             alpine:3.22 | docker.io/library/busybox:1.36.1-musl |
@@ -146,24 +178,51 @@ input
                         first; a hit is used verbatim and never pulled
   --rootfs <dir>        use an already-extracted rootfs (no docker)
   --image-tar <file>    extract this rootfs tarball (no docker)
+  --elf <file>          lift one static x86-64 ELF from the host (no docker):
+                        it is staged at /bin/<basename> in a throwaway rootfs,
+                        so --exe defaults to it and --firmware/--rootfs behaviour
+                        is unchanged.  This is the byte-parity harness input
+                        (tools/x64lang-parity.mjs --elf)
   --no-pull             never pull; fail if the image is not available locally
   --pull                always pull before use (refresh an already-local tag)
 
 guest selection
   --exe <path>          guest path of the ELF to lift (default: the image
                         Entrypoint/Cmd argv[0], then /bin/busybox, /bin/sh,
-                        /usr/bin/env)
+                        /usr/bin/env).  A static ELF with no symbol table at
+                        all is liftable by synthesis (an x64lang built with
+                        tools/x64lang/patches/stripped-entry.patch)
   --allow-dynamic       lift a PT_INTERP dynamic ELF anyway (it will trap at
                         startup: the runtime has no dynamic loader)
   --lib <path>          extra x64lang --lib module (repeatable, guest path)
   --lib-path <dir>      x64lang --lib-path dir (repeatable, guest path)
 
 output
+  --backend <direct|ir> code generator (default direct).  direct is x64lang's
+                        wasm32 encoder: one \`x64lang --backend=direct
+                        --soft-mmu --lift-all\` command writes the guest, no
+                        LLVM IR and no wasm-ld, and the module imports only
+                        linux.syscall plus the runtime's two diagnostics (it
+                        carries its own runtime and its own soft-MMU window
+                        table).  ir is the old pipeline:
+                        \`--backend=ir --lift-all --soft-mmu\` + wasm-ld via
+                        build-guest-fast.sh.  There is no auto and no silent
+                        fallback: an instruction the direct backend cannot
+                        lower is a hard error with the address, the opcode
+                        bytes and the mnemonic.  Precedence: --backend flag >
+                        $X64LANG_BACKEND > default; the environment variable
+                        accepts only direct|ir (as x64lang does).
   --out <file>          wasm guest (default ./guest.wasm)
   --gzip                also write <out>.gz (gzip -9 -n)
   --firmware <file>     also pack the image rootfs as <file> (.c6img.gz, the
                         page's firmware upload format)
   --opt <O0|O1|O2|Oz>   wasm link optimisation (default Oz)
+  --argv <a,b,c>        the process argv the direct module bakes into its
+                        initial stack (comma-separated; default: the image's
+                        Entrypoint+Cmd, else the entry ELF's basename).  A
+                        direct guest has no host argv: build the artifact for
+                        the argv it will run with.  The ir guest takes argv
+                        from createRuntime(), so this is a warning there.
   --split <N|auto>      build-guest-fast IR split (default: its own default)
   --jobs <N>            build-guest-fast parallel part compiles (default 8)
   --dry-run             resolve + export the rootfs and print the summary, but
@@ -199,9 +258,13 @@ local-first: a plain image ref is probed against the local docker daemon with
 typed.  A local miss falls back to normalizeImageRef() + \`docker pull\` unless
 --no-pull; --pull always pulls.
 
-note: the entry ELF must be static (no PT_INTERP) AND keep .symtab/.dynsym
-FUNC symbols; official distro images are dynamic and/or stripped, so they are
-refused with an actionable error.  See docs/x64lang-docker-guest.md.
+note: the entry ELF must be static (no PT_INTERP); dynamic images are refused
+because the runtime has no dynamic loader.  A static ELF with NO symbol table
+at all (fully stripped: no .symtab and no .dynsym) is accepted — x64lang
+synthesises its entry/init/fini/IFUNC/direct-call seeds from the code, which
+requires a compiler carrying tools/x64lang/patches/stripped-entry.patch (an
+older x64lang fails the lift with a hint).  A symbol table that exists but has
+no FUNC entries is still refused.  See docs/x64lang-docker-guest.md.
 `;
 
 /* ------------------------------------------------------------------ errors -- */
@@ -219,14 +282,137 @@ function fail(code, message, hints = []) {
 	return new BuildError(message, code, hints);
 }
 
+/* ------------------------------------------- backend selection and hints -- */
+
+/** Delivered code generators.  `direct` is x64lang's own default; `ir` is the
+ * old lift + LLVM/wasm-ld pipeline.  Both take `--soft-mmu`; x64lang has no
+ * `auto` any more (a bare `--backend=auto` is a usage error there too). */
+export const BACKEND_MODES = ['direct', 'ir'];
+export const BACKEND_DEFAULT = 'direct';
+/** Lines of x64lang stderr kept in an error message / classification result. */
+const STDERR_TAIL_LINES = 6;
+
+/**
+ * Effective backend, with the documented precedence:
+ *   `--backend` flag  >  `$X64LANG_BACKEND`  >  BACKEND_DEFAULT (`direct`).
+ * `env` is a parameter (defaulting to process.env) so callers and tests never
+ * have to mutate the real environment.  Both the flag and the environment
+ * variable accept `direct|ir` only: `auto` was removed from x64lang
+ * (docs/x64lang-backend-default.md) and is a usage error here as well.
+ * Returns `{backend, source}` with source 'flag' | 'env' | 'default'.
+ */
+export function resolveBackend(flag, env = process.env) {
+	const envValue = env && typeof env.X64LANG_BACKEND === 'string' ? env.X64LANG_BACKEND.trim() : '';
+	if (flag !== null && flag !== undefined) {
+		const value = String(flag).trim().toLowerCase();
+		if (!BACKEND_MODES.includes(value)) {
+			throw fail('EUSAGE', `--backend must be direct or ir, got ${JSON.stringify(String(flag))}`);
+		}
+		return { backend: value, source: 'flag' };
+	}
+	if (envValue !== '') {
+		const value = envValue.toLowerCase();
+		if (!BACKEND_MODES.includes(value)) {
+			throw fail('EUSAGE', `X64LANG_BACKEND must be direct or ir, got ${JSON.stringify(envValue)}`);
+		}
+		return { backend: value, source: 'env' };
+	}
+	return { backend: BACKEND_DEFAULT, source: 'default' };
+}
+
+/**
+ * `x64lang` argv for the direct encoder (the default).  One command writes the
+ * guest: no IR output, no wasm-ld.  `--soft-mmu` is passed like the IR path
+ * does (D5): the direct emitter then translates every guest address through
+ * the emitted window table (`__w_win_table`) instead of mapping it 1:1, which
+ * is what makes a real guest's stack, brk and mmap fit in one wasm32 memory.
+ * `--argv` is the process argv the module bakes into its initial stack; the
+ * direct artifact has no host to inherit one from.
+ */
+export function x64langDirectArgs({ elf, out, argv = [], stats = true }) {
+	const args = [elf, '--backend=direct', '--soft-mmu', '--lift-all'];
+	if (argv.length) args.push('--argv', argv.join(','));
+	args.push('-o', out);
+	if (stats) args.push('--stats');
+	return args;
+}
+
+/**
+ * `x64lang` argv for the IR pipeline.  It gets `--soft-mmu` too (the lift
+ * assumes it) and is the only one that can lift multi-DSO guests
+ * (`--lib` / `--lib-path`).  Its argv comes from createRuntime(), not from
+ * the artifact, so no `--argv` here.
+ */
+export function x64langIrArgs({ elf, out, libs = [], libPaths = [], stats = true }) {
+	const args = [elf, '--backend=ir', '--lift-all', '--soft-mmu'];
+	for (const lib of libs) args.push('--lib', lib);
+	for (const dir of libPaths) args.push('--lib-path', dir);
+	args.push('-o', out);
+	if (stats) args.push('--stats');
+	return args;
+}
+
+/** Failure classes the hint selector recognises. */
+export const HINT_CLASSES = {
+	STRIPPED: 'stripped-entry',
+	UNSUPPORTED_INSN: 'unsupported-instruction',
+	DYNAMIC: 'dynamic-elf',
+	STALE: 'stale-x64lang',
+	UNKNOWN: 'unknown',
+};
+
+const STRIPPED_HINT =
+	'the lift needs stripped-entry/IFUNC synthesis for this ELF: apply ' +
+	'tools/x64lang/patches/stripped-entry.patch and rebuild the compiler (see tools/x64lang/README.md)';
+const UNSUPPORTED_INSN_HINT = 'use --backend=ir to fall back until the instruction is covered';
+const DYNAMIC_HINT_STATIC =
+	'the wasm runtime has no dynamic loader (AT_BASE=0): only static, self-contained ELFs lift';
+const DYNAMIC_HINT_MULTI =
+	'dynamic images need the multi-DSO lift (--lib/--lib-path): see docs/x64lang-dynamic-linking.md';
+/* Not a suggestion to switch backends: both backends take --soft-mmu today, so
+ * this line means the *toolchain* is older than the tool. */
+const STALE_HINT =
+	'this x64lang predates --soft-mmu on the direct backend (D5 closed): rebuild x64lang, ' +
+	'see docs/x64lang-backend-default.md';
+
+/**
+ * Classify a failed `x64lang` run from its stderr.  The returned `diagnostic`
+ * is the (untouched) tail of that stderr; `hints` is empty for anything we do
+ * not recognise, because a wrong suggestion is worse than none.  Order:
+ * unsupported instruction, dynamic ELF, stripped synthesis, stale toolchain,
+ * then unknown.  There is no "no soft-MMU model yet (D5)" class: both backends
+ * take `--soft-mmu` now (D5 closed), so the old "--soft-mmu is IR-only"
+ * diagnostic can only come from an x64lang built before that.
+ */
+export function classifyX64langFailure(stderr, { backend = 'direct' } = {}) {
+	const text = String(stderr || '');
+	const diagnostic = text.trim().split('\n').slice(-STDERR_TAIL_LINES).join('\n');
+	const result = (level, hints) => ({ class: level, backend, diagnostic, hints });
+	if (/unsupported by the direct backend|unsupported instruction|direct backend[^\n]*(?:cannot|does not|doesn't) (?:encode|cover|support)/i.test(text)) {
+		return result(HINT_CLASSES.UNSUPPORTED_INSN, [UNSUPPORTED_INSN_HINT]);
+	}
+	if (/PT_INTERP|dynamic loader|interpreter|DT_NEEDED|DT_RELR|\bld-musl|\bld\.so/i.test(text)) {
+		return result(HINT_CLASSES.DYNAMIC, [DYNAMIC_HINT_STATIC, DYNAMIC_HINT_MULTI]);
+	}
+	if (/entry point is not the start of a sized function|no \.symtab|no symbol table|stripped[- ]entry|IFUNC|needs function symbols/i.test(text)) {
+		return result(HINT_CLASSES.STRIPPED, [STRIPPED_HINT]);
+	}
+	if (/--soft-mmu only exists on the IR path|direct backend maps guest addresses 1\s*:\s*1/i.test(text)) {
+		return result(HINT_CLASSES.STALE, [STALE_HINT]);
+	}
+	return result(HINT_CLASSES.UNKNOWN, []);
+}
+
 /* ------------------------------------------------------------------- utils -- */
 
 function now() {
 	return Date.now();
 }
 
-function toSecs(ms) {
-	return `${(ms / 1000).toFixed(1)}s`;
+/* Every timing is optional: a phase that never ran has no number.  Print
+ * `n/a` for an unknown one rather than `NaNs`. */
+export function toSecs(ms) {
+	return Number.isFinite(ms) ? `${(ms / 1000).toFixed(1)}s` : 'n/a';
 }
 
 function humanBytes(n) {
@@ -301,7 +487,8 @@ function findExecutable(candidates, label) {
 
 /* --------------------------------------------------------------- arguments -- */
 
-function parseArgs(argv) {
+/** CLI parser (exported so the hermetic argv tests can assert defaults). */
+export function parseArgs(argv) {
 	const opts = {
 		ref: null,
 		exe: null,
@@ -314,12 +501,20 @@ function parseArgs(argv) {
 		firmware: null,
 		rootfs: null,
 		imageTar: null,
+		elf: null,
+		/* null = not given: resolveBackend() then applies $X64LANG_BACKEND or
+		 * the direct default (never bake the default in here, or env could not
+		 * win). */
+		backend: null,
 		noPull: false,
 		pull: false,
 		dryRun: false,
 		keep: false,
 		json: false,
 		opt: 'Oz',
+		/* null = not given: buildGuest() then bakes the image's
+		 * Entrypoint+Cmd (or the entry ELF's basename) for the direct module. */
+		argv: null,
 		split: null,
 		jobs: null,
 		allowDynamic: false,
@@ -342,6 +537,12 @@ function parseArgs(argv) {
 		switch (arg) {
 			case '--exe':
 				opts.exe = need('--exe');
+				break;
+			case '--elf':
+				opts.elf = need('--elf');
+				break;
+			case '--backend':
+				opts.backend = need('--backend');
 				break;
 			case '--out':
 			case '-o':
@@ -397,6 +598,14 @@ function parseArgs(argv) {
 				opts.opt = value;
 				break;
 			}
+			case '--argv': {
+				/* x64lang's own spelling: one comma-separated list.  An argument
+				 * that itself contains a comma cannot be expressed — the same
+				 * limit x64lang's --argv has. */
+				const value = need('--argv');
+				opts.argv = value === '' ? [] : value.split(',');
+				break;
+			}
 			case '--split': {
 				const value = need('--split');
 				if (value !== 'auto' && !/^[1-9][0-9]*$/.test(value)) {
@@ -434,6 +643,12 @@ function parseArgs(argv) {
 				opts.help = true;
 				break;
 			default:
+				/* x64lang spells it --backend=direct; accept both forms here so a
+				 * caller can pass the compiler's own flag through unchanged. */
+				if (arg.startsWith('--backend=')) {
+					opts.backend = arg.slice('--backend='.length);
+					break;
+				}
 				if (arg.startsWith('-') && arg !== '-') throw fail('EUSAGE', `unknown option ${arg} (try --help)`);
 				positional.push(arg);
 		}
@@ -441,10 +656,13 @@ function parseArgs(argv) {
 	if (!opts.ref && positional.length === 1) opts.ref = positional[0];
 	else if (positional.length > 1) throw fail('EUSAGE', `too many positional arguments: ${positional.join(' ')}`);
 	if (opts.pull && opts.noPull) throw fail('EUSAGE', '--pull and --no-pull are mutually exclusive');
-	const inputs = [opts.ref, opts.rootfs, opts.imageTar].filter(Boolean);
-	if (inputs.length > 1) throw fail('EUSAGE', 'pass exactly one input: an image ref/URL, --rootfs, or --image-tar');
-	if (inputs.length === 0 && !opts.help) throw fail('EUSAGE', 'no input: pass an image ref/URL, --rootfs <dir>, or --image-tar <file>');
+	const inputs = [opts.ref, opts.rootfs, opts.imageTar, opts.elf].filter(Boolean);
+	if (inputs.length > 1) throw fail('EUSAGE', 'pass exactly one input: an image ref/URL, --rootfs, --image-tar, or --elf');
+	if (inputs.length === 0 && !opts.help) throw fail('EUSAGE', 'no input: pass an image ref/URL, --rootfs <dir>, --image-tar <file>, or --elf <static-elf>');
 	if (opts.firmware === '') throw fail('EUSAGE', '--firmware needs a file name');
+	/* Validate the flag here so a typo fails before any docker/x64lang work;
+	 * when it is absent the env/default is resolved in buildGuest(). */
+	if (opts.backend !== null) opts.backend = resolveBackend(opts.backend, {}).backend;
 	return opts;
 }
 
@@ -542,6 +760,8 @@ export function readElfInfo(file) {
 			if (/^\s*\d+:\s+[0-9a-fA-F]+\s+\d+\s+FUNC\s/.test(line)) funcSymbols++;
 		}
 	}
+	const hasSymtab = /\.symtab\b/.test(sections);
+	const hasDynsym = /\.dynsym\b/.test(sections);
 	return {
 		class: classMatch ? classMatch[1] : null,
 		machine: machineMatch ? machineMatch[1].trim() : null,
@@ -549,8 +769,11 @@ export function readElfInfo(file) {
 		entry: entryMatch ? entryMatch[1] : null,
 		interpreter,
 		needed,
-		hasSymtab: /\.symtab\b/.test(sections),
-		hasDynsym: /\.dynsym\b/.test(sections),
+		hasSymtab,
+		hasDynsym,
+		/* no .symtab and no .dynsym: a fully stripped ELF, which a patched
+		 * x64lang lifts by synthesising the entries from the code */
+		stripped: !hasSymtab && !hasDynsym,
 		funcSymbols,
 		static: !interpreter,
 	};
@@ -559,7 +782,10 @@ export function readElfInfo(file) {
 /**
  * Validate one candidate ELF for the lift.  Throws a BuildError describing the
  * first blocker so the caller can report it (explicit --exe) or keep looking
- * (auto selection).
+ * (auto selection).  A static ELF with no symbol table at all is accepted: the
+ * entries are synthesised from the code by an x64lang carrying
+ * tools/x64lang/patches/stripped-entry.patch.  Only a symbol table that exists
+ * but carries no FUNC entry is still refused.
  */
 function validateExecutable(hostFile, guestPath, opts) {
 	const stat = fs.statSync(hostFile);
@@ -586,11 +812,10 @@ function validateExecutable(hostFile, guestPath, opts) {
 			]);
 		}
 	}
-	if (elf.funcSymbols === 0) {
-		const why = !elf.hasSymtab && !elf.hasDynsym
-			? 'the ELF is stripped (no .symtab/.dynsym)'
-			: 'the symbol table has no FUNC entries';
-		throw fail('ESTRIPPED', `${guestPath}: ${why}; x64lang needs function symbols to find code`, [
+	if (elf.funcSymbols === 0 && !elf.stripped) {
+		/* a table exists but names no function: still not liftable (a symbol-less
+		 * static ELF, i.e. no table at all, is accepted above) */
+		throw fail('ESTRIPPED', `${guestPath}: the symbol table has no FUNC entries; x64lang needs function symbols to find code`, [
 			'use an unstripped build of the same program (a static busybox built with symbols works)',
 			'common official images strip their binaries, so busybox/most distro binaries cannot be lifted',
 		]);
@@ -600,7 +825,7 @@ function validateExecutable(hostFile, guestPath, opts) {
 
 /* --------------------------------------------------------- x64lang helpers -- */
 
-function resolveX64lang(explicit) {
+export function resolveX64lang(explicit) {
 	if (explicit) {
 		const abs = findExecutable([explicit], 'x64lang');
 		if (!abs) throw fail('EX64LANG', `--x64lang ${explicit} is not an executable file`);
@@ -625,6 +850,65 @@ function resolveX64lang(explicit) {
 		]);
 	}
 	return found;
+}
+
+/**
+ * The guest artifact records which x64lang lifted it.
+ *
+ * A direct guest *is* the compiler's output: two x64lang builds that lower the
+ * same ELF differently produce two different programs. That is not theory --
+ * x64lang 54747b8 changed how a guest indirect jump is dispatched
+ * (`wasm direct: dispatch an indirect jump through the funcref table`), and a
+ * ~40 MB parity guest lifted before it faults inside uclibc's `memmove` (the
+ * jump table in `bb_show_usage`) with `bad guest address 0x7fffff00fff8
+ * width 0x8` for **303 of 405** applets -- while the very same ELF, same
+ * `--argv`, same adapter and same native side is byte-identical once it is
+ * lifted again. A stale `build/parity/guest.wasm` therefore reads as a corpus
+ * full of emitter bugs, so the artifact carries its provenance and the corpus
+ * refuses (or rebuilds) one that does not match the x64lang in use.
+ */
+export function guestStampPath(outFile) {
+	return `${path.resolve(outFile)}.stamp.json`;
+}
+
+export function x64langIdentity(explicit) {
+	const bin = resolveX64lang(explicit);
+	let version = '';
+	try {
+		const r = spawnSync(bin, ['--version'], { encoding: 'utf8' });
+		if (r.status === 0) version = String(r.stdout).trim().split('\n')[0];
+	} catch {
+		/* the hash below is the identity; the version is for humans */
+	}
+	return { path: bin, size: fs.statSync(bin).size, sha256: sha256File(bin), version };
+}
+
+export function readGuestStamp(outFile) {
+	try {
+		return JSON.parse(fs.readFileSync(guestStampPath(outFile), 'utf8'));
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Why `stamp` cannot vouch for the guest at `outFile` under `identity`, or ''
+ * when it can.  An unknown `identity` (no x64lang on this host) only checks
+ * that the wasm on disk is the one the stamp was written for.
+ */
+export function guestStampProblem(stamp, identity, outFile) {
+	if (!stamp || typeof stamp !== 'object') return 'no stamp: built by an unknown x64lang';
+	const x = stamp.x64lang;
+	if (!x || typeof x.sha256 !== 'string') return 'the stamp names no x64lang';
+	if (identity && identity.sha256 && x.sha256 !== identity.sha256) {
+		return `lifted by a different x64lang (stamp ${x.version || x.sha256.slice(0, 12)}, ` +
+			`in use ${identity.version || identity.sha256.slice(0, 12)})`;
+	}
+	if (outFile && fs.existsSync(outFile)) {
+		const g = stamp.guest;
+		if (!g || g.sha256 !== sha256File(outFile)) return 'the wasm does not match the stamp (edited by hand?)';
+	}
+	return '';
 }
 
 function resolveRuntimeDir(explicit, x64langBin) {
@@ -678,10 +962,10 @@ function isAgentElf(guestPath) {
 
 /**
  * Pick the ELF to lift and validate it.  With `--exe` the path must resolve
- * (a miss or a dynamic/stripped ELF is fatal).  Otherwise the image config's
+ * (a miss or a dynamic/unliftable ELF is fatal).  Otherwise the image config's
  * Entrypoint/Cmd argv[0] is tried first, then a small candidate list; the
- * first *liftable* (static, unstripped) candidate wins and the first failure
- * is reported when none does.
+ * first *liftable* (static; stripped static counts, it is synthesised)
+ * candidate wins and the first failure is reported when none does.
  */
 function selectExecutable(rootfs, opts, config) {
 	const tried = [];
@@ -937,12 +1221,20 @@ export async function buildGuest(inputOpts) {
 		firmware: null,
 		rootfs: null,
 		imageTar: null,
+		elf: null,
+		/* null = not given: resolveBackend() then applies $X64LANG_BACKEND or
+		 * the direct default (never bake the default in here, or env could not
+		 * win). */
+		backend: null,
 		noPull: false,
 		pull: false,
 		dryRun: false,
 		keep: false,
 		json: false,
 		opt: 'Oz',
+		/* null = not given: the image's Entrypoint+Cmd (else the entry ELF's
+		 * basename) becomes the argv the direct module bakes. */
+		argv: null,
 		split: null,
 		jobs: null,
 		allowDynamic: false,
@@ -953,8 +1245,8 @@ export async function buildGuest(inputOpts) {
 		libPaths: [],
 		...inputOpts,
 	};
-	if (!opts.ref && !opts.rootfs && !opts.imageTar) {
-		throw fail('EUSAGE', 'no input: pass ref, rootfs or imageTar');
+	if (!opts.ref && !opts.rootfs && !opts.imageTar && !opts.elf) {
+		throw fail('EUSAGE', 'no input: pass ref, rootfs, imageTar or elf');
 	}
 	const started = now();
 	const timings = {};
@@ -979,9 +1271,9 @@ export async function buildGuest(inputOpts) {
 	let firmware = null;
 	const installed = [];
 
-	/** 'local' | 'registry' | 'rootfs' | 'image-tar' */
-	const inputSource = () => (resolved ? resolved.source : opts.imageTar ? 'image-tar' : 'rootfs');
-	const inputMode = () => (resolved ? 'docker' : opts.imageTar ? 'image-tar' : 'rootfs');
+	/** 'local' | 'registry' | 'rootfs' | 'image-tar' | 'elf' */
+	const inputSource = () => (resolved ? resolved.source : opts.imageTar ? 'image-tar' : opts.elf ? 'elf' : 'rootfs');
+	const inputMode = () => (resolved ? 'docker' : opts.imageTar ? 'image-tar' : opts.elf ? 'elf' : 'rootfs');
 	/** short image id when known (local probe or docker inspect) */
 	const shortImageId = () => resolved?.imageId ?? (imageInfo?.id ? shortSha(imageInfo.id) : null);
 	const imageSummary = () => {
@@ -1034,6 +1326,26 @@ export async function buildGuest(inputOpts) {
 		} else if (opts.rootfs) {
 			rootfs = path.resolve(opts.rootfs);
 			log(`rootfs  ${rootfs}`);
+		} else if (opts.elf) {
+			/* one host ELF, no docker: stage it inside a throwaway rootfs so the
+			 * rest of the pipeline (guest-path resolution, fix-start-sym, --exe
+			 * defaults, symlink rules) works exactly as it does for an image. */
+			const elfSrc = path.resolve(opts.elf);
+			if (!fs.existsSync(elfSrc) || !fs.statSync(elfSrc).isFile()) {
+				throw fail('ENOENT', `--elf not found: ${elfSrc}`);
+			}
+			rootfs = path.join(workDir, 'rootfs');
+			ensureDir(path.join(rootfs, 'bin'));
+			const base = path.basename(elfSrc);
+			const staged = path.join(rootfs, 'bin', base);
+			try {
+				fs.copyFileSync(elfSrc, staged);
+				fs.chmodSync(staged, 0o755);
+			} catch (err) {
+				throw fail('EELF', `cannot stage ${elfSrc}: ${err.message}`);
+			}
+			if (!opts.exe) opts.exe = `/bin/${base}`;
+			log(`elf     ${elfSrc} -> ${opts.exe} (staged rootfs, no docker)`);
 		} else {
 			tarPath = path.resolve(opts.imageTar);
 			if (!fs.existsSync(tarPath)) throw fail('ENOENT', `--image-tar not found: ${tarPath}`);
@@ -1082,7 +1394,7 @@ export async function buildGuest(inputOpts) {
 				dryRun: true,
 				mode: inputMode(),
 				source: inputSource(),
-				input: opts.ref ?? opts.imageTar ?? opts.rootfs,
+				input: opts.ref ?? opts.imageTar ?? opts.elf ?? opts.rootfs,
 				imageRef: resolved?.ref ?? null,
 				imageId: shortImageId(),
 				image: imageSummary(),
@@ -1112,7 +1424,7 @@ export async function buildGuest(inputOpts) {
 		}
 		log(
 			`exe     ${choice.guestPath}  ${humanBytes(choice.size)}  ` +
-				`${choice.elf.static ? 'static' : 'dynamic'} ${choice.elf.class} ${choice.elf.machine}` +
+				`${choice.elf.static ? 'static' : 'dynamic'}${choice.elf.stripped ? ' stripped' : ''} ${choice.elf.class} ${choice.elf.machine}` +
 				`  (${choice.selection}${choice.hops.length ? `, ${choice.hops.length} symlink hop(s)` : ''})`
 		);
 		/* the lifted IR lands in the work dir: fail early with a clear message
@@ -1134,7 +1446,27 @@ export async function buildGuest(inputOpts) {
 		const fixedElf = path.join(elfCacheDir, 'guest.fixed.elf');
 		ensureDir(elfCacheDir);
 		const python = process.env.PYTHON || 'python3';
-		if (!fs.existsSync(fixedElf) || fs.statSync(fixedElf).size === 0) {
+		/* A stripped ELF has no .symtab and no .dynsym, so fix-start-sym.py exits
+		 * 3 on it and there is no entry symbol to repair.  Stage the ELF itself
+		 * at the same stable path (same copy + rename atomicity): the patched
+		 * x64lang synthesises the entry/init/fini/call seeds from the code. */
+		if (choice.elf.stripped) {
+			if (!fs.existsSync(fixedElf) || fs.statSync(fixedElf).size === 0) {
+				const copyTmp = `${fixedElf}.tmp-${process.pid}`;
+				try {
+					fs.copyFileSync(choice.hostPath, copyTmp);
+					fs.renameSync(copyTmp, fixedElf);
+				} catch (err) {
+					try {
+						fs.rmSync(copyTmp, { force: true });
+					} catch {
+						/* ignore */
+					}
+					throw fail('EFIX', `cannot stage the stripped lift input ${fixedElf}: ${err.message}`);
+				}
+			}
+			log(`fix     ${choice.guestPath}: no symbol table, the entry symbol cannot be restored — lifting it as-is`);
+		} else if (!fs.existsSync(fixedElf) || fs.statSync(fixedElf).size === 0) {
 			/* unique temp + rename: concurrent runs write identical bytes and
 			 * never leave a partial fixed ELF behind */
 			const fixTmp = `${fixedElf}.tmp-${process.pid}`;
@@ -1156,15 +1488,33 @@ export async function buildGuest(inputOpts) {
 				} catch {
 					/* ignore */
 				}
-				throw fail('EFIX', `fix-start-sym.py failed${detail ? `: ${detail}` : ` (exit ${fix.status})`}`, [
-					'x64lang needs an ELF with function symbols; a stripped binary cannot be lifted',
-				]);
-			}
-			if (!fs.existsSync(fixTmp) || fs.statSync(fixTmp).size === 0) {
+				if (fix.status === 3) {
+					/* defensive: exit 3 is "no symbol table", which the stripped
+					 * check above already handles; fall back to the as-is copy
+					 * rather than failing before x64lang gets a chance */
+					try {
+						fs.copyFileSync(choice.hostPath, fixTmp);
+						fs.renameSync(fixTmp, fixedElf);
+						log(`fix     fix-start-sym.py cannot restore the entry symbol (exit 3) — lifting ${choice.guestPath} as-is`);
+					} catch (err) {
+						try {
+							fs.rmSync(fixTmp, { force: true });
+						} catch {
+							/* ignore */
+						}
+						throw fail('EFIX', `cannot stage the lift input ${fixedElf}: ${err.message}`);
+					}
+				} else {
+					throw fail('EFIX', `fix-start-sym.py failed${detail ? `: ${detail}` : ` (exit ${fix.status})`}`, [
+						'x64lang needs function symbols from a readable symbol table; check that the lift input is a supported static ELF64 (see docs/x64lang-docker-guest.md)',
+					]);
+				}
+			} else if (!fs.existsSync(fixTmp) || fs.statSync(fixTmp).size === 0) {
 				throw fail('EFIX', `fix-start-sym.py produced no output for ${choice.guestPath}`);
+			} else {
+				fs.renameSync(fixTmp, fixedElf);
+				if (String(fix.stdout || '').trim()) log(`fix     ${String(fix.stdout).trim()}`);
 			}
-			fs.renameSync(fixTmp, fixedElf);
-			if (String(fix.stdout || '').trim()) log(`fix     ${String(fix.stdout).trim()}`);
 		}
 		log(`fix     stable lift input ${fixedElf}`);
 
@@ -1172,13 +1522,83 @@ export async function buildGuest(inputOpts) {
 		const runtimeDir = resolveRuntimeDir(opts.runtimeDir, x64lang);
 		const { libs, libPaths } = resolveLibs(rootfs, opts);
 
+		/* ---- 5b. backend: direct (default) | ir -------------------------- */
+		/* `direct` is x64lang's own default and this tool's: one command writes
+		 * a self-contained wasm32 guest (it imports linux.syscall plus the
+		 * runtime's two diagnostics, so a host supplies those instead of the
+		 * c6os adapter's env.__x64_host_* set).  `ir` is the old lift -> LLVM ->
+		 * wasm-ld chain.  Both paths pass `--soft-mmu`: the direct emitter then
+		 * translates every guest address through the window table it emits
+		 * (`__w_win_table`, x64lang D5) rather than mapping it 1:1.  There is
+		 * no `auto`: an instruction the direct backend cannot lower is a hard
+		 * error, exactly as x64lang documents. */
+		const { backend: requestedBackend, source: backendSource } = resolveBackend(opts.backend ?? null);
+		const agent = isAgentElf(choice.guestPath) && !opts.fork;
+		if (opts.fork && isAgentElf(choice.guestPath)) {
+			warnings.push('--fork forced the shell profile for a uya-agent ELF; the shipped TUI expects the agent profile');
+		}
+		/* The direct module bakes its process argv: --argv when given, else the
+		 * image's Entrypoint+Cmd (docker's own process), else argv[0]'s
+		 * basename.  The IR guest takes argv from createRuntime() instead. */
+		const configArgv = [...(imageConfig?.entrypoint ?? []), ...(imageConfig?.cmd ?? [])].filter(
+			(v) => typeof v === 'string'
+		);
+		const directArgv =
+			opts.argv !== null && opts.argv !== undefined
+				? opts.argv.map(String)
+				: configArgv.length
+					? configArgv
+					: [path.posix.basename(choice.guestPath)];
+		if (requestedBackend === 'ir' && opts.argv !== null && opts.argv !== undefined) {
+			warnings.push('--argv is baked by the direct backend only; the ir guest takes argv from createRuntime() (ignored)');
+		}
+		if (requestedBackend === 'direct' && (opts.libs.length || opts.libPaths.length)) {
+			warnings.push('--lib/--lib-path apply to the ir lift only; ignored for --backend=direct');
+		}
+		let usedBackend = requestedBackend;
+		let directStats = null;
+		let directArgvUsed = null;
+		const wasmTmp = path.join(workDir, 'guest.wasm');
+		if (requestedBackend === 'direct') {
+			const directOut = path.join(workDir, 'guest.direct.wasm');
+			const directArgs = x64langDirectArgs({ elf: fixedElf, out: directOut, argv: directArgv });
+			log(`direct  ${x64lang} --backend=direct --soft-mmu --lift-all --argv ${directArgv.join(',')}`);
+			t = now();
+			const direct = spawnSync(x64lang, directArgs, {
+				encoding: 'utf8',
+				maxBuffer: 64 * 1024 * 1024,
+				env: process.env,
+			});
+			if (direct.error) throw fail('EX64LANG', `cannot run ${x64lang} (${direct.error.message})`);
+			const directErr = String(direct.stderr || '');
+			/* x64lang's diagnostics go out verbatim; the hint is chosen from
+			 * them below, never guessed. */
+			if (directErr.trim()) process.stderr.write(directErr);
+			if (direct.status === 0 && fs.existsSync(directOut) && fs.statSync(directOut).size > 0) {
+				fs.renameSync(directOut, wasmTmp);
+				directArgvUsed = directArgv;
+				directStats = (directErr.match(/^x64lang: stats backend=direct.*$/m) || [null])[0];
+				/* the direct backend is one process: its lift is this spawn */
+				timings.liftMs = now() - t;
+				log(`direct  emitted the guest without LLVM IR or wasm-ld  ${toSecs(timings.liftMs)}`);
+			} else {
+				const verdict = classifyX64langFailure(directErr, { backend: 'direct' });
+				try { fs.rmSync(directOut, { force: true }); } catch { /* ignore */ }
+				throw fail(
+					'EDIRECT',
+					`--backend=direct could not emit this guest (exit ${direct.status})` +
+						`${verdict.diagnostic ? `:\n${verdict.diagnostic}` : ''}`,
+					verdict.hints
+				);
+			}
+		}
+
+		let irBytes = 0;
+		if (usedBackend === 'ir') {
 		t = now();
 		const irPath = path.join(workDir, 'guest.ll');
-		const liftArgs = [fixedElf, '--lift-all', '--soft-mmu'];
-		for (const lib of libs) liftArgs.push('--lib', lib);
-		for (const dir of libPaths) liftArgs.push('--lib-path', dir);
-		liftArgs.push('-o', irPath, '--stats');
-		log(`lift    ${x64lang} --lift-all --soft-mmu${libs.length ? ` (${libs.length} lib(s))` : ''}`);
+		const liftArgs = x64langIrArgs({ elf: fixedElf, out: irPath, libs, libPaths });
+		log(`lift    ${x64lang} --backend=ir --lift-all --soft-mmu${libs.length ? ` (${libs.length} lib(s))` : ''}`);
 		const lift = spawnSync(x64lang, liftArgs, {
 			encoding: 'utf8',
 			maxBuffer: 256 * 1024 * 1024,
@@ -1187,28 +1607,25 @@ export async function buildGuest(inputOpts) {
 		if (String(lift.stderr || '').trim()) process.stderr.write(String(lift.stderr));
 		if (lift.error) throw fail('EX64LANG', `cannot run ${x64lang} (${lift.error.message})`);
 		if (lift.status !== 0) {
-			const tail = String(lift.stderr || '').trim().split('\n').slice(-6).join('\n');
-			throw fail('ELIFT', `x64lang lift failed (exit ${lift.status})${tail ? `:\n${tail}` : ''}`, [
-				libs.length || opts.allowDynamic
-					? 'dynamic images need the multi-DSO lift (--lib/--lib-path); see docs/x64lang-dynamic-linking.md'
-					: 'check that the ELF entry is a sized function and the binary is a supported static ELF64',
-			]);
+			/* stderr was already written verbatim above; only the matching
+			 * hint is chosen here. */
+			const verdict = classifyX64langFailure(String(lift.stderr || ''), { backend: 'ir' });
+			throw fail(
+				'ELIFT',
+				`x64lang lift failed (exit ${lift.status})${verdict.diagnostic ? `:\n${verdict.diagnostic}` : ''}`,
+				verdict.hints
+			);
 		}
-		const irBytes = fs.existsSync(irPath) ? fs.statSync(irPath).size : 0;
+		irBytes = fs.existsSync(irPath) ? fs.statSync(irPath).size : 0;
 		if (irBytes === 0) throw fail('ELIFT', `x64lang produced no IR for ${choice.guestPath}`);
 		timings.liftMs = now() - t;
 		log(`lift    ${toSecs(timings.liftMs)} -> ${humanBytes(irBytes)} IR`);
 
 		/* ---- 6. link the wasm guest -------------------------------------- */
-		const agent = isAgentElf(choice.guestPath) && !opts.fork;
-		if (opts.fork && isAgentElf(choice.guestPath)) {
-			warnings.push('--fork forced the shell profile for a uya-agent ELF; the shipped TUI expects the agent profile');
-		}
 		if (agent) {
 			if (opts.asyncify) warnings.push('uya-agent profile disables asyncify; --asyncify was ignored');
 			if (libs.length) warnings.push('agent profile links no fork runtime; --lib is only used by the lift');
 		}
-		const wasmTmp = path.join(workDir, 'guest.wasm');
 		t = now();
 		const linkArgs = [
 			BUILD_FAST,
@@ -1246,6 +1663,12 @@ export async function buildGuest(inputOpts) {
 			throw fail('ELINK', `build-guest-fast.sh produced no wasm at ${wasmTmp}`);
 		}
 		timings.linkMs = now() - t;
+		} else {
+			timings.linkMs = 0;
+			if (opts.gzip) warnings.push('--gzip is only produced by the ir link; ignored for --backend=direct');
+			if (opts.asyncify) warnings.push('--asyncify is only produced by the ir link; ignored for --backend=direct');
+			if (opts.split || opts.jobs) warnings.push('--split/--jobs only apply to the ir link; ignored for --backend=direct');
+		}
 		const wasmBytes = fs.statSync(wasmTmp).size;
 		const wasmSha = sha256File(wasmTmp);
 		log(`link    ${toSecs(timings.linkMs)} -> ${humanBytes(wasmBytes)} wasm  sha256 ${wasmSha.slice(0, 16)}…`);
@@ -1312,6 +1735,19 @@ export async function buildGuest(inputOpts) {
 		const installs = [{ src: wasmTmp, dest: outAbs }];
 		if (opts.gzip) installs.push({ src: `${wasmTmp}.gz`, dest: `${outAbs}.gz` });
 		if (firmware) installs.push({ src: path.join(workDir, 'guest.c6img.gz'), dest: firmware.out });
+		/* The provenance stamp travels with the wasm (see x64langIdentity):
+		 * the corpus compares this file's x64lang with the one in use and
+		 * rebuilds instead of silently running a stale lift. */
+		const stampFile = path.join(workDir, 'guest.stamp.json');
+		fs.writeFileSync(stampFile, `${JSON.stringify({
+			tool: 'x64-docker-guest',
+			x64lang: x64langIdentity(opts.x64lang),
+			backend: { used: usedBackend, argv: directArgvUsed },
+			guest: { file: path.basename(outAbs), size: fs.statSync(wasmTmp).size, sha256: sha256File(wasmTmp) },
+			image: resolved?.ref ?? null,
+			builtAt: new Date().toISOString(),
+		}, null, 1)}\n`);
+		installs.push({ src: stampFile, dest: guestStampPath(outAbs) });
 		t = now();
 		try {
 			for (const item of installs) {
@@ -1337,7 +1773,7 @@ export async function buildGuest(inputOpts) {
 			tool: 'x64-docker-guest',
 			mode: inputMode(),
 			source: inputSource(),
-			input: opts.ref ?? opts.imageTar ?? opts.rootfs,
+			input: opts.ref ?? opts.imageTar ?? opts.elf ?? opts.rootfs,
 			/** the verbatim string handed to docker create/export */
 			imageRef: resolved?.ref ?? null,
 			/** short id of the local image, when known */
@@ -1351,6 +1787,11 @@ export async function buildGuest(inputOpts) {
 				elf: choice.elf,
 			},
 			build: {
+				backend: { requested: requestedBackend, used: usedBackend, source: backendSource,
+					direct: directStats,
+					/* the argv baked into a direct module (null on the ir path,
+					 * where createRuntime() supplies it) */
+					argv: directArgvUsed },
 				profile: agent ? 'agent' : 'shell',
 				opt: opts.opt,
 				asyncify: !agent && opts.asyncify,
@@ -1371,6 +1812,8 @@ export async function buildGuest(inputOpts) {
 				gzip: gzipInfo ? { out: `${outAbs}.gz`, ...gzipInfo } : null,
 			},
 			firmware,
+			/** the provenance sidecar the parity corpus checks before it runs */
+			stamp: guestStampPath(outAbs),
 			warnings,
 			timings: {
 				resolveMs: timings.resolveMs,
@@ -1395,7 +1838,7 @@ function shortSha(sha) {
 	return typeof sha === 'string' ? sha.replace(/^sha256:/, '').slice(0, 12) : '?';
 }
 
-function formatSummary(summary) {
+export function formatSummary(summary) {
 	const lines = [];
 	if (summary.dryRun) {
 		lines.push('x64-docker-guest: dry run (resolved and exported, nothing lifted)');
@@ -1417,7 +1860,7 @@ function formatSummary(summary) {
 	}
 	lines.push(
 		`  exe:     ${summary.exe.guestPath}  ${summary.exe.size} B  ` +
-			`${summary.exe.elf.static ? 'static' : 'dynamic'} ${summary.exe.elf.class} ${summary.exe.elf.machine}  ` +
+			`${summary.exe.elf.static ? 'static' : 'dynamic'}${summary.exe.elf.stripped ? ' stripped' : ''} ${summary.exe.elf.class} ${summary.exe.elf.machine}  ` +
 			`(${summary.exe.mode})`
 	);
 	lines.push(

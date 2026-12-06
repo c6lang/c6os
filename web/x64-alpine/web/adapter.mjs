@@ -18,6 +18,11 @@
  *           windowSize() }
  *   image { manifest, blob } from build-image.mjs
  *
+ * Optional `stdin: <Uint8Array>` (createRuntime) replaces the console with a
+ * real pipe on fd 0 carrying those bytes: a harness that compares against
+ * `prog < file` / `docker run -i` needs isatty(0) to be false, and the c6os
+ * wasm kernel answers that from the descriptor's object kind.
+ *
  * Both Node and the Worker call createRuntime()/run() from this file; there is
  * no second guest execution path in the page.
  */
@@ -77,6 +82,13 @@ const S_DATA_CAP = SCRATCH_CAP - 0x4000;
 /* 32-byte x86-64 struct sigaction scratch for wasm_proc_sig_action().
  * Free window between S_SOCKLEN (0x2a80) and S_LINK (0x3000). */
 const S_SIGACT = SCRATCH + 0x2c00;
+/* Staging slot for the caller-supplied stdin pipe (see _installStdinPipe):
+ * the same free window, 0x2c20..0x3000, minus S_SIGACT.  It is deliberately
+ * *not* S_DATA: the pump can run at a syscall boundary while an outer frame
+ * still holds bytes in S_DATA (a nested step of a forked child), and a slot
+ * only this pump touches cannot clobber it. */
+const S_STDIN = SCRATCH + 0x2c80;       // stdin pipe staging (512 B)
+const S_STDIN_CAP = 512;
 
 /* x86-64 signal numbers the adapter itself raises (tty ^C). */
 const SIGINT = 2;
@@ -100,7 +112,7 @@ const HOST_FAULT_SIGNAL = SIGSEGV;
 
 const E = {
 	EPERM: -1, ENOENT: -2, ESRCH: -3, EINTR: -4, EIO: -5, ENXIO: -6,
-	EBADF: -9, EAGAIN: -11, EFAULT: -14, EBUSY: -16,
+	EBADF: -9, EAGAIN: -11, EACCES: -13, EFAULT: -14, EBUSY: -16,
 	EMFILE: -24, EPIPE: -32,
 	EEXIST: -17, ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22,
 	ENOSYS: -38, ENOTTY: -25, EMSGSIZE: -90, ENOPROTOOPT: -92,
@@ -138,6 +150,257 @@ function initialEnvp(envp) {
 		if (!have.has(envName(entry))) out.push(entry);
 	}
 	return out;
+}
+
+/* ---- the process image of a direct (--backend=direct) module -------------
+ * x64lang's direct wasm32 backend emits a self-contained module: it imports
+ * linux.syscall plus the two runtime diagnostics and nothing else, so it has
+ * no `__x64_host_arg*` services to ask the host for argv/envp.  Instead the
+ * emitter *bakes* the Linux initial stack into the module's own data
+ * segments (x64lang src/x64/wasm/module.c6, wm_initial_stack):
+ *
+ *   rsp -> [argc][argv...][NULL][envp...][NULL][auxv pairs][AT_NULL...]
+ *   scratch row 0x200: the argv/envp strings, then AT_RANDOM's 16 bytes
+ *
+ * One image therefore carries one argv -- and the all-applet corpus needs
+ * 405 of them.  The way back in is the window table (__w_win_table, written
+ * by --soft-mmu): it names the scratch row (host offset 0, so the strings are
+ * at linear 0x200) and the stack row, whose top less W_STACK_TOP_BIAS is the
+ * guest rsp the entry frame starts with.  This function rebuilds that image
+ * for the argv/envp a runtime was asked for; every pointer in it is a guest
+ * address inside those two rows, so the module's own __w_xlate resolves them
+ * exactly like the baked ones.  The emitter's auxv is preserved as it was --
+ * only AT_RANDOM (moved behind the new strings) and AT_EXECFN (argv[0]) are
+ * repointed, and both are re-derived rather than guessed.
+ *
+ * No per-applet special case lives here: the layout is the emitter's, only
+ * the strings/argv/envp come from the caller. */
+export const DIRECT_ARGV_BASE = 0x200;   /* W_ARGV_BASE: strings, scratch row */
+export const DIRECT_STACK_BIAS = 0x100;  /* W_STACK_TOP_BIAS: room above rsp */
+export const DIRECT_XMM_BASE = 0x800;    /* W_XMM_BASE: the strings stop here */
+export const DIRECT_AT_RANDOM = 0x9e3779b97f4a7c15n; /* W_AT_RANDOM_SEED */
+/* The syscall numbers whose buffer arguments x64lang's direct module
+ * translates itself before `linux.syscall` (src/x64/wasm/module.c6,
+ * WM_SYS_PTR).  For these the import already carries linear-memory offsets;
+ * translating again would read the wrong bytes, so the list is spelled out
+ * rather than guessed.  A number missing here is not a trap but a wrong
+ * answer, so tools/x64lang-parity.test.mjs checks this set against WM_SYS_PTR
+ * whenever the x64lang source tree is available. */
+export const DIRECT_PRETRANSLATED = new Set([
+	0, 1, 2, 4, 5, 6, 16, 21, 63, 79, 82, 83, 84, 87, 89, 90, 92, 96,
+	160, 228, 257, 258, 262, 318,
+]);
+const AT_RANDOM = 25n;
+const AT_EXECFN = 31n;
+
+/* ---- direct-module fork: the replay rules -------------------------------
+ *
+ * A direct module has no rewind buffer and no Asyncify/JSPI hooks (its whole
+ * execution context is wasm locals -- docs/x64lang-wasm-backend-spec.md §3.2 --
+ * so `_start` is the only entry and a suspended frame cannot be copied).  A
+ * fork child therefore re-executes its parent's syscall history from `_start`
+ * until it reaches the fork, exactly the "checkpoint/replay" route named in
+ * docs/x64lang-asyncify-retirement.md §"两条真正的路线".  The parent already
+ * applied every effect of that history to the shared host state, so a replayed
+ * call must NOT apply it a second time: it answers with the recorded result,
+ * and with the bytes the parent saw in the guest buffer the call filled.
+ *
+ * The descriptor row is the one piece of state a replay cannot rebuild.  The
+ * VFS numbers descriptors from a machine-wide pool, so a replayed open(2)
+ * hands the child the *next* number, not the parent's (the parent's is still
+ * open): `zcat` replayed open() -> 4, kept the parent's 3 from the clone, and
+ * then read fd 3 -- the file the parent had already opened -- out of an empty
+ * kernel row.  So fork clones the parent's kernel process row
+ * (wasm_proc_clone, the call the IR bridge makes too) and every
+ * descriptor-allocating or data-consuming call is answered, never executed:
+ *
+ *   0/17        read/pread64 -- the parent consumed those bytes, the record
+ *               carries them, and a second read would move a *shared* file
+ *               offset or steal a pipe's data
+ *   2/257       open/openat -- the descriptor is in the cloned row
+ *   22/293/53   pipe/pipe2/socketpair -- the numbers are in the record
+ *   32/33/292   dup/dup2/dup3 -- the cloned row already has both numbers
+ *   41/43/288   socket/accept/accept4 -- same, and a second one would leak
+ *   78/217      getdents/getdents64 -- the record carries the entries and the
+ *               directory position is shared with the parent
+ *   85/213/254  creat/epoll_create/epoll_create1 -- descriptor allocation
+ *   1/18/19/20  a write already happened; returning its count is the answer
+ *   56/57/58    an earlier fork: the recorded pid, never a second child
+ *   61          wait4: the child must not reap the parent's child again
+ *   9/10/11/12/28  window (brk/mmap) bookkeeping is runtime-wide, not per pid
+ *   35/37/230   no second sleep/alarm
+ *   74/75       fsync/fdatasync on bytes that are already there
+ *   39/102/104/107/108/110/115/121/124/186/199  identity: the child's image is
+ *               the parent's at fork, so the parent's ids are what it saw
+ *   62          kill(2): a replayed signal is not sent twice
+ * and every path mutation (mkdir/rmdir/unlink/rename/link/symlink/chmod/
+ * chown/mknod/utimes/truncate): the VFS already carries the result.
+ *
+ * Everything else runs for real -- stat/fstat/newfstatat, uname, getcwd,
+ * ioctl, fcntl, sigaction, lseek -- because those are pure queries: they
+ * change nothing the parent would miss, and running them is what puts the
+ * parent's own bytes (a struct stat, a winsize, a cwd) in the child's image
+ * without recording every shape. */
+export const DIRECT_REPLAY_ANSWERED = new Set([
+	0, 1, 2, 9, 10, 11, 12, 17, 18, 19, 20, 22, 28, 32, 33, 35, 37, 39, 41,
+	43, 53, 56, 57, 58, 61, 62, 74, 75, 76, 77, 78, 82, 83, 84, 85, 86, 87,
+	88, 90, 92, 93, 94, 102, 104, 107, 108, 110, 115, 121, 124, 133, 160,
+	186, 199, 213, 217, 230, 235, 254, 257, 258, 259, 260, 261, 263, 264,
+	265, 266, 268, 280, 288, 292, 293, 302, 316,
+]);
+/* A process whose history is longer than this can no longer fork: the replay
+ * would be unbounded work.  The refusal is -ENOSYS with a log line, never a
+ * fabricated pid. */
+export const DIRECT_SYSLOG_MAX = 20000;
+/* An answered call carries the bytes the parent saw, so the history is not
+ * just numbers any more.  One record keeps at most this much, and the whole
+ * history at most DIRECT_REPLAY_DATA_TOTAL: past either bound the record keeps
+ * the result alone (the replay still answers, it just cannot reproduce the
+ * buffer, and a guest that branches on that buffer aborts the replay through
+ * the divergence check instead of continuing on wrong bytes). */
+export const DIRECT_REPLAY_DATA_MAX = 64 * 1024;
+export const DIRECT_REPLAY_DATA_TOTAL = 8 * 1024 * 1024;
+
+/**
+ * Build one direct module's initial process image.
+ *
+ * `scratchBase` is the guest address of the window table's kind-0 row, `auxv`
+ * is the emitter's own vector as `[type, value]` BigInt pairs (as read from
+ * the baked block, ending in type 0).  Returns the pointer block (`words`),
+ * the strings+seed bytes (`text`), the byte size of the block and the two
+ * repointed auxv values.  Throws when the strings would reach the XMM spill
+ * block -- that is the emitter's own scratch limit, not a host preference.
+ */
+export function directProcessImage({ argv = [], envp = [], scratchBase = 0x100n, auxv = [], seed = DIRECT_AT_RANDOM }) {
+	const enc = new TextEncoder();
+	const chunks = [];
+	let textLen = 0;
+	const strAt = (value) => {
+		const bytes = enc.encode(String(value));
+		const at = textLen;
+		chunks.push(bytes);
+		textLen += bytes.length + 1;
+		return BigInt(scratchBase) + BigInt(DIRECT_ARGV_BASE + at);
+	};
+	const av = argv.map(strAt);
+	const ev = envp.map(strAt);
+	const seedAt = DIRECT_ARGV_BASE + textLen;
+	if (seedAt + 16 > DIRECT_XMM_BASE) {
+		throw new Error(`direct module process image: argv/envp strings need ${textLen} B ` +
+			`at scratch offset 0x${DIRECT_ARGV_BASE.toString(16)}, which reaches the XMM spill ` +
+			`block at 0x${DIRECT_XMM_BASE.toString(16)}`);
+	}
+	const rnd = BigInt(scratchBase) + BigInt(seedAt);
+	const text = new Uint8Array(textLen + 16);
+	let off = 0;
+	for (const bytes of chunks) {
+		text.set(bytes, off);
+		off += bytes.length + 1;
+	}
+	for (let i = 0; i < 8; i += 1) {
+		const b = Number((BigInt(seed) >> BigInt(i * 8)) & 0xffn);
+		text[textLen + i] = b;
+		text[textLen + 8 + i] = b;
+	}
+	const words = [BigInt(av.length), ...av, 0n, ...ev, 0n];
+	const execfn = av.length ? av[0] : 0n;
+	let terminated = false;
+	for (const pair of auxv) {
+		const type = BigInt(pair[0]);
+		let value = BigInt(pair[1]);
+		if (type === AT_RANDOM) value = rnd;
+		else if (type === AT_EXECFN) value = execfn;
+		words.push(type, value);
+		if (type === 0n) {
+			terminated = true;
+			break;
+		}
+	}
+	if (!terminated) words.push(0n, 0n);
+	return { words, text, bytes: words.length * 8, atRandom: rnd, argvPtr: execfn };
+}
+
+/**
+ * Read the process image a direct module was built with.
+ *
+ * `rows` is the parsed window table and `view` the module's memory.  The
+ * entry frame's rsp is the stack row's top less W_STACK_TOP_BIAS, and the
+ * block there is `[argc][argv...][NULL][envp...][NULL][auxv...]`.  Returns
+ * `{ scratch, stack, rsp, argc, envc, auxv, top }` or null when the module
+ * does not look like a --soft-mmu direct module.  Kept separate from the
+ * writer below so the parity test can check the reader and the emitter
+ * against each other without booting a firmware.
+ */
+export function parseDirectBakedImage({ view, byteLength, rows }) {
+	const scratch = rows.find((row) => row.kind === 0) || null;
+	let stack = null;
+	for (const row of rows) {
+		if (row.kind === 2 && (!stack || row.size > stack.size)) stack = row;
+	}
+	if (!scratch || !stack) return null;
+	const top = stack.base + stack.size - BigInt(DIRECT_STACK_BIAS);
+	const rsp = stack.host + Number(top - stack.base);
+	if (!(rsp >= 0 && rsp + 8 <= byteLength)) return null;
+	const argc = Number(view.getBigUint64(rsp, true));
+	if (!(argc >= 0 && argc <= 64)) return null;
+	const argv = [];
+	for (let i = 0; i < argc; i += 1) argv.push(view.getBigUint64(rsp + 8 + i * 8, true));
+	/* The argv vector is followed by its own NULL, so the envp vector starts
+	 * one word past it; skipping that NULL is the difference between reading
+	 * the real auxv and parsing the NULL as AT_NULL. */
+	let at = rsp + 8 + argc * 8 + 8;
+	const envp = [];
+	while (envp.length <= 64 && at + 8 <= byteLength) {
+		const value = view.getBigUint64(at, true);
+		if (value === 0n) break;
+		envp.push(value);
+		at += 8;
+	}
+	if (envp.length > 64 || at + 8 > byteLength) return null;
+	at += 8; /* past the envp NULL */
+	const auxv = [];
+	while (auxv.length < 24 && at + 16 <= byteLength) {
+		const type = view.getBigUint64(at, true);
+		const value = view.getBigUint64(at + 8, true);
+		auxv.push([type, value]);
+		at += 16;
+		if (type === 0n) break;
+	}
+	if (!auxv.length || auxv[auxv.length - 1][0] !== 0n) return null;
+	return { scratch, stack, rsp, argc, envc: envp.length, argv, envp, auxv, top };
+}
+
+/**
+ * How far a process image reaches past the room the emitter reserves above the
+ * entry frame, and which row has to grow for it.
+ *
+ * The image block starts at rsp and grows up, while the emitter reserves only
+ * W_STACK_TOP_BIAS (`DIRECT_STACK_BIAS`) bytes above rsp inside the stack row
+ * -- so an argv/envp/auxv block longer than the bias reaches past that row's
+ * top.  Only the stack row may grow: the scratch, image, brk, plain-RAM and
+ * mmap rows are fixed windows whose host offsets the module has baked into its
+ * own address translation.  And it may grow only once per instance --
+ * `saved.stackSize` is the row size at the module's first sighting, because the
+ * entry rsp is baked in code and must not drift with an earlier extension.
+ *
+ * Returns `{ row, extra, size }` (`extra === 0n` when the block fits the bias
+ * as-is), or null when the table has no stack row at all.  Kept pure and next
+ * to `parseDirectBakedImage` so the geometry can be pinned without a wasm
+ * instance; `_applyDirectProcessImage` is the only caller that writes it back.
+ */
+export function directStackRowGrowth({ rows = [], imageBytes = 0, saved = null } = {}) {
+	let row = null;
+	for (const candidate of rows) {
+		if (candidate.kind !== 2) continue;
+		/* The stack row is the largest plain-RAM row: the runtime RAM rows are
+		 * smaller and the mmap/brk/image/scratch windows have other kinds. */
+		if (!row || candidate.size > row.size) row = candidate;
+	}
+	if (!row) return null;
+	const extra = BigInt(imageBytes) - BigInt(DIRECT_STACK_BIAS);
+	const grow = extra > 0n ? ((extra + 7n) / 8n) * 8n : 0n;
+	const base = saved && saved.stackSize !== undefined ? BigInt(saved.stackSize) : row.size;
+	return { row, extra: grow, size: base + grow };
 }
 
 /* x86-64 `struct ifreq` is name[16] + a 24-byte union (40 bytes) and
@@ -295,6 +558,22 @@ export class GuestExit extends Error {
 	}
 }
 
+/* A default-terminated signal the *adapter* has to raise because this guest
+ * cannot take one: the runtime this payload was built with imports no
+ * __x64_host_signal_* entry point, so a queued SIGPIPE (or SIGTERM) never
+ * reaches the guest's own disposition table and a process that Linux would
+ * kill keeps running.  Throwing unwinds the guest's wasm stack -- the same
+ * mechanism a host fault uses -- and _runProcessInner records it as a *signal
+ * death* (termSignal, WIFSIGNALED), not as a fault: it is what the process
+ * asked for by writing to a pipe nobody reads. */
+export class GuestSignal extends Error {
+	constructor(sig) {
+		super(`guest died from signal ${sig}`);
+		this.name = 'GuestSignal';
+		this.sig = sig | 0;
+	}
+}
+
 export class GuestExec extends Error {
 	constructor(req) {
 		super(`guest execve(${req && req.path ? req.path : ''})`);
@@ -308,6 +587,175 @@ export class GuestTrap extends Error {
 		super(message);
 		this.name = 'GuestTrap';
 	}
+}
+
+/* ------------------------------------------------------------------------- *
+ * Installed-module store (docs/x64-installer.md)
+ *
+ * The installer writes `manifest.json` (`c6os-modules/1`) plus
+ * `modules/<sha256>.c6wasm`, and optionally a `c6os-x64-alpine-image/2`
+ * firmware whose `modules` table addresses the same blobs.  A store is the
+ * resolved form of either: path/soname/basename -> entry, entry -> bytes.
+ *
+ * It is pure (no I/O): the page passes the manifest plus a `modules` map, the
+ * Node host passes the same, and `__x64_host_load_module` resolves through it.
+ * A missing module is a typed error with a readable reason, never a silent
+ * ENOENT.
+ * ------------------------------------------------------------------------- */
+export class ModuleStoreError extends Error {
+	constructor(code, message, extra) {
+		super(`installed module: ${message}`);
+		this.name = 'ModuleStoreError';
+		this.code = code;
+		if (extra) Object.assign(this, extra);
+	}
+}
+
+/**
+ * Build a module store.
+ *
+ * @param {{manifest?:object, modules?:Map<string,Uint8Array>|Object,
+ *          modulesBlob?:Uint8Array, entries?:Array}} [input]
+ *   `manifest` is an installer manifest (`entries[]`) or a `/2` firmware
+ *   manifest (`modules[]`).  `modules` maps a module path (the entry's
+ *   `module` field, or one of its lookup paths) to raw `.c6wasm` bytes; a
+ *   firmware passes the Map from parseFirmwareContainerV2().
+ */
+export function createModuleStore(input) {
+	if (!input) return null;
+	const manifest = input.manifest || (input.format ? input : null);
+	const rows = [];
+	if (manifest && Array.isArray(manifest.modules)) {
+		for (const m of manifest.modules) {
+			rows.push({
+				path: m.path,
+				kind: m.kind,
+				soname: m.soname === undefined ? null : m.soname,
+				needed: Array.isArray(m.needed) ? m.needed.slice() : [],
+				module: m.module || m.path,
+				sha256: m.sha256 || null,
+				elfSha256: m.elfSha256 || null,
+				tableBase: m.tableBase ?? null,
+				exports: Array.isArray(m.exports) ? m.exports.slice() : [],
+				offset: m.offset ?? null,
+				bytes: m.bytes ?? null,
+			});
+		}
+	} else if (manifest && Array.isArray(manifest.entries)) {
+		for (const e of manifest.entries) {
+			rows.push({
+				path: e.path,
+				kind: e.kind,
+				soname: e.soname === undefined ? null : e.soname,
+				needed: Array.isArray(e.needed) ? e.needed.slice() : [],
+				module: e.module || null,
+				sha256: e.moduleSha256 || null,
+				elfSha256: e.elfSha256 || null,
+				tableBase: e.tableBase ?? null,
+				exports: Array.isArray(e.exports) ? e.exports.slice() : [],
+				offset: null,
+				bytes: null,
+			});
+		}
+	} else if (Array.isArray(input.entries)) {
+		rows.push(...input.entries);
+	}
+	const raw = input.modules || null;
+	const isMap = raw instanceof Map;
+	const modulesBlob = input.modulesBlob || null;
+	const byPath = new Map();
+	const bySoname = new Map();
+	const byBasename = new Map();
+	const entries = [];
+	/* The last row wins for a lookup key: a later install of the same path
+	 * replaces the earlier one, exactly like an overwritten file. */
+	for (const e of rows) {
+		if (!e || typeof e.path !== 'string' || !e.path.startsWith('/')) continue;
+		entries.push(e);
+		byPath.set(e.path, e);
+		const base = e.path.split('/').pop();
+		if (base) byBasename.set(base, e);
+		if (e.soname) bySoname.set(e.soname, e);
+	}
+	const store = {
+		manifest,
+		entries,
+		byPath,
+		bySoname,
+		byBasename,
+		/** Raw bytes for one row, or null when the store has none. */
+		bytesOf(e) {
+			if (!e) return null;
+			const keys = [];
+			if (e.module) keys.push(e.module);
+			keys.push(e.path);
+			if (isMap) {
+				for (const k of keys) if (raw.has(k)) return raw.get(k);
+				for (const [k, v] of raw) {
+					if (typeof k !== 'string') continue;
+					if (k === e.path || (e.module && k === e.module)) return v;
+				}
+				return null;
+			}
+			if (raw) {
+				for (const k of keys) if (Object.prototype.hasOwnProperty.call(raw, k)) return raw[k];
+			}
+			if (modulesBlob && Number.isInteger(e.offset) && Number.isInteger(e.bytes)) {
+				return modulesBlob.subarray(e.offset, e.offset + e.bytes);
+			}
+			return null;
+		},
+		lookup(request) {
+			return resolveInstalledModule(store, request);
+		},
+	};
+	return store;
+}
+
+/**
+ * Resolve a `dlopen`/`execve` request against an installed-module store.
+ * Lookup order: SONAME, exact path, then the last path segment — the keys the
+ * runtime loader has (docs/x64lang-runtime-loader.md §4).  Always returns
+ * `{ entry, bytes }` or throws ModuleStoreError with a readable reason naming
+ * what was searched.
+ */
+export function resolveInstalledModule(store, request) {
+	if (!store || store.entries.length === 0) {
+		throw new ModuleStoreError('ENOSTORE', 'no installed modules are present in this image');
+	}
+	const req = String(request === undefined || request === null ? '' : request).trim();
+	if (!req) throw new ModuleStoreError('EBADPATH', 'the requested module path is empty');
+	const base = req.split('/').pop();
+	const candidates = [];
+	for (const e of [
+		req.startsWith('/') ? store.byPath.get(req) : null,
+		store.bySoname.get(req),
+		store.bySoname.get(base),
+		store.byPath.get(req),
+		store.byBasename.get(req),
+		store.byBasename.get(base),
+	]) {
+		if (e && !candidates.includes(e)) candidates.push(e);
+	}
+	if (candidates.length === 0) {
+		const known = store.entries.map((e) => e.path).slice(0, 8).join(', ');
+		throw new ModuleStoreError(
+			'ENOTFOUND',
+			`no installed module for ${JSON.stringify(req)}` +
+				` (installed: ${known}${store.entries.length > 8 ? ', …' : ''})`,
+			{ request: req }
+		);
+	}
+	const entry = candidates[0];
+	const bytes = store.bytesOf(entry);
+	if (!bytes || bytes.length === 0) {
+		throw new ModuleStoreError(
+			'ENOBYTES',
+			`installed module ${JSON.stringify(entry.path)} has no .c6wasm bytes in this store`,
+			{ request: req, path: entry.path }
+		);
+	}
+	return { entry, bytes };
 }
 
 function asU32(v) {
@@ -330,6 +778,7 @@ function normName(nr) {
 		0x434F5301: 'c6os_module_run',
 		96: 'gettimeofday', 99: 'sysinfo', 102: 'getuid', 104: 'getgid',
 		107: 'geteuid', 108: 'getegid', 110: 'getppid', 111: 'getpgrp', 157: 'prctl',
+		115: 'getgroups', 118: 'getresuid', 120: 'getresgid',
 		158: 'arch_prctl', 160: 'setrlimit', 186: 'gettid', 204: 'sched_getaffinity',
 		217: 'getdents64', 218: 'set_tid_address', 228: 'clock_gettime',
 		230: 'clock_nanosleep', 231: 'exit_group', 257: 'openat',
@@ -445,10 +894,76 @@ export function softMmuInfo(instanceOrExports, options = {}) {
 	return detectSoftMmu(instanceOrExports, options);
 }
 
+/* The default size of the host-owned Memory a module-mode guest imports
+ * (`--module` callers).  It matches the installer's shared-memory contract
+ * (docs/x64-installer.md): every module in one process declares the same
+ * initial/max limits, so one Memory satisfies all of them. */
+const GUEST_MODULE_MEMORY_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The linear page backing the loader's string window.  Growth is the clean
+ * answer, but a module may declare `initial == max`, in which case the top page
+ * of the one Memory is used instead — after checking it is inside no window the
+ * caller already published, so the loader can never scribble on a live module.
+ */
+function loaderPage(caller, mem) {
+	const LOADER_SIZE = 0x10000;
+	try {
+		const before = mem.buffer.byteLength;
+		mem.grow(1);
+		return before;
+	} catch { /* fall through to the reserved top page */ }
+	const at = mem.buffer.byteLength - LOADER_SIZE;
+	if (at <= 0) throw new ModuleStoreError('ENOMEM', 'cannot reserve a loader window page');
+	const e = caller.exports;
+	if (e && e.x64_win_count && e.x64_win_base && e.x64_win_size) {
+		const dv = new DataView(mem.buffer);
+		const count = Number(dv.getBigUint64(e.x64_win_count.value, true));
+		for (let i = 0; i < count; i += 1) {
+			const base = Number(dv.getBigUint64(e.x64_win_base.value + i * 8, true));
+			const size = Number(dv.getBigUint64(e.x64_win_size.value + i * 8, true));
+			const ptr = e.x64_win_ptr ? Number(dv.getUint32(e.x64_win_ptr.value + i * 4, true)) : 0;
+			if (size === 0 || ptr === 0) continue;
+			if (at < ptr + size && ptr < at + LOADER_SIZE) {
+				throw new ModuleStoreError('ENOMEM',
+					`the loader window would overlap the caller's window ${i} (0x${base.toString(16)})`);
+			}
+		}
+	}
+	return at;
+}
+
 export class Runtime {
 	constructor(options = {}) {
 		this.options = options;
 		this.tty = options.tty;
+		/* Per-fd capture hook for byte-parity work (tools/x64lang-parity.mjs).
+		 * c6os's console write carries no fd, so fd 1 and fd 2 reach the tty as
+		 * one byte stream.  A caller that must compare the two streams
+		 * separately passes `consoleSplit: { write(fd, bytes) }`: every console
+		 * write is still delivered to the tty exactly as before, and it is also
+		 * reported with the fd of the write(2)/writev(2) syscall that produced
+		 * it (1 when no such syscall is on the stack).  Unset -- every existing
+		 * caller -- none of this code runs and the bytes are unchanged. */
+		this.consoleSplit = options.consoleSplit || null;
+		this._splitFd = 0;
+		/* `stdin: <Uint8Array>` gives the *initial process a real pipe on
+		 * fd 0* carrying those bytes (and EOF once they are consumed) instead
+		 * of the console tty.  It is the honest model of `prog < file` /
+		 * `docker run -i`, and it is the only way a guest can see what the
+		 * native side sees: the c6os wasm kernel answers isatty() from the
+		 * *descriptor's object kind* (abi/wasm-linux/wasm_syscall.c6: TCGETS
+		 * succeeds for OBJ_STDIN/OBJ_TTY and returns -ENOTTY for a pipe), and
+		 * busybox bc/dc print their banner and echo their input whenever
+		 * isatty(0) is true.  Unset -- the page and every older harness --
+		 * keeps fd 0 on the console and changes nothing. */
+		if (options.stdin != null && !(options.stdin instanceof Uint8Array)) {
+			throw new TypeError('createRuntime: stdin must be a Uint8Array ' +
+				'(the bytes of the fd-0 pipe); omit it to keep fd 0 on the console');
+		}
+		this.stdinBytes = options.stdin != null ? new Uint8Array(options.stdin) : null;
+		this.stdinFeed = null;      /* { slot, wfd, data, pos } while bytes are queued */
+		this._stdinInstalled = false;
 		this.log = options.log || (() => {});
 		this.image = options.image;
 		this.counters = {
@@ -467,6 +982,16 @@ export class Runtime {
 		};
 		this.state = { guestMemory: null, running: false };
 		this._pollCtx = null; /* set by sysPoll for c6_wasm_poll_get */
+		/* Identity the guest observes.  The official busybox images carry no
+		 * Config.User, i.e. Docker's default user, uid/gid 0; a caller that
+		 * knows a non-root Config.User can pass `identity: { uid, gid }`.
+		 * The policy lives in the adapter because the c6os kernel has no user
+		 * table at all (it answers 0 for the same four numbers). */
+		const ident = options.identity || {};
+		this.identity = {
+			uid: Number.isFinite(ident.uid) && ident.uid >= 0 ? ident.uid | 0 : 0,
+			gid: Number.isFinite(ident.gid) && ident.gid >= 0 ? ident.gid | 0 : 0,
+		};
 		/* X4c module lifecycle: the agent image is kept out-of-band because
 		 * c6os's 2 MiB linear memory cannot hold a 44.8 MB wasm module. */
 		this.agentWasmBytes = options.agentWasm ? new Uint8Array(options.agentWasm) : null;
@@ -489,12 +1014,31 @@ export class Runtime {
 		this._modulePendingEnvp = null;
 		this._guestMemRef = null;
 		this._guestDispatch = null;
+		/* Per direct-module instance: the baked rsp and the module's own stack
+		 * row size, so rewriting its process image for another argv/envp is
+		 * idempotent (see _applyDirectProcessImage). */
+		this._directImages = new WeakMap();
 		if (!options.c6osWasm || !options.guestWasm) {
 			throw new Error('createRuntime needs c6osWasm and guestWasm');
 		}
 		this.c6osModule = new WebAssembly.Module(options.c6osWasm);
 		this.guestModule = new WebAssembly.Module(options.guestWasm);
 		this.fs = options.fs || null;
+		/* Installed modules (docs/x64-installer.md): the manifest + blobs a
+		 * firmware upload or an in-process host carries, resolved by
+		 * path/soname.  Absent (`null`) keeps every earlier image's behaviour
+		 * exactly: no module exec, no dlopen, no extra imports supplied. */
+		this.moduleStore = options.moduleStore || createModuleStore(options.modules || null);
+		this.moduleLoads = new Map();     /* loader id -> { entry, instance, memory } */
+		this.moduleLoadErrors = [];       /* readable reasons, newest last */
+		this._nextLoadId = 1;
+		/* One Table per guest: created on the first module load and shared by
+		 * identity with every module afterwards.  A guest that was built with
+		 * `--program-module`/`--rtld` imports the same table; the shipped
+		 * whole-image guests do not, and the loader says so instead of
+		 * pretending a loaded module is callable. */
+		this._sharedTable = null;
+		this._guestTableImported = null;
 		/* Browser only: the synchronous net bridge created by the Worker before
 		 * createRuntime().  Node has no Worker global, so this stays null and
 		 * every socket import below remains an honest -ENOSYS. */
@@ -678,6 +1222,137 @@ export class Runtime {
 		const p = asU32(ptr);
 		const n = asU32(len);
 		return p <= size && n <= size - p;
+	}
+
+	/* ---- caller-supplied stdin pipe (createRuntime's `stdin`) -------------
+	 * The kernel owns the pipe: `_installStdinPipe` asks it for one
+	 * (pipe2(293)), moves the read end onto fd 0 of the initial process and
+	 * feeds the bytes through the write end, so every later descriptor --
+	 * the guest's own dup2, a fork child's inherited row -- is a real pipe
+	 * with a real EOF.  Nothing here invents an fd: the numbers come from the
+	 * kernel's own descriptor table, and the writes are ordinary write(2)
+	 * calls against the kernel's memory pipe.
+	 *
+	 * These are *setup* calls, not guest syscalls, so they are not added to
+	 * counters.syscalls (which describes what the guest asked for). */
+	_kernSyscall(nr, ...args) {
+		const kernel = this.kernel;
+		const fn = kernel && kernel.exports ? kernel.exports.linux_syscall : null;
+		if (typeof fn !== 'function') return E.ENOSYS;
+		const a = [];
+		for (let i = 0; i < 6; i += 1) a.push(i < args.length ? BigInt(args[i]) : 0n);
+		return Number(BigInt.asIntN(64, fn(BigInt(nr), ...a)));
+	}
+
+	/* The same, against one process's descriptor row.  The kernel takes the
+	 * row from a global that _activateProcess() sets (wasm_proc_select), and
+	 * the guest's own syscalls run with its row selected -- so a host-side
+	 * call that has to act on the initial process's row (the stdin feed does,
+	 * whatever process happens to be running) switches, calls, and puts the
+	 * previous row back. */
+	_kernSyscallIn(slot, nr, ...args) {
+		const select = this.kernel && this.kernel.exports ? this.kernel.exports.wasm_proc_select : null;
+		if (typeof select !== 'function' || !Number.isInteger(slot) || slot < 0) {
+			return this._kernSyscall(nr, ...args);
+		}
+		const previous = this._procSlot(this.currentProc);
+		if (previous === slot) return this._kernSyscall(nr, ...args);
+		select(slot);
+		try {
+			return this._kernSyscall(nr, ...args);
+		} finally {
+			if (previous >= 0) select(previous);
+		}
+	}
+
+	/* Queue as much of the pending stdin as the kernel pipe will take.  The
+	 * pipe buffer is WASM_PIPE_SIZE (4 KiB), so a larger payload is fed as the
+	 * guest drains it: the read(2) and poll(2) paths call this again.  Returns
+	 * the number of bytes queued (0 = the pipe is full or nothing is left). */
+	_pumpStdinFeed() {
+		const feed = this.stdinFeed;
+		if (!feed) return 0;
+		const mem = this._kernelBytes();
+		let queued = 0;
+		while (feed.pos < feed.data.length) {
+			const chunk = Math.min(feed.data.length - feed.pos, S_STDIN_CAP);
+			mem.set(feed.data.subarray(feed.pos, feed.pos + chunk), S_STDIN);
+			const ret = this._kernSyscallIn(feed.slot, 1, feed.wfd, S_STDIN, chunk);
+			if (ret === E.EAGAIN) break;         /* pipe full: the reader must drain it */
+			if (ret < 0) {
+				/* The read end is gone (the guest closed fd 0): drop the feed
+				 * instead of retrying a write nobody will ever read. */
+				this._closeStdinFeed();
+				return queued;
+			}
+			feed.pos += ret;
+			queued += ret;
+		}
+		if (feed.pos >= feed.data.length) this._closeStdinFeed();
+		return queued;
+	}
+
+	/* Close the write end: from here on a drained pipe reports EOF, which is
+	 * what `prog < file` and `docker run -i` with a closed stdin do.
+	 *
+	 * The descriptor lives in the initial process's row, and a fork clones
+	 * that row -- so every child forked while the feed was still open holds
+	 * its own reference to the same pipe object, and the kernel only reports
+	 * EOF (writers == 0) once *all* of them are closed.  Close it in every
+	 * live row; a child forked after this point inherits no write end at all.
+	 * (The number cannot have been recycled by the guest in the meantime:
+	 * fd_alloc_desc() hands out the highest free descriptor and the write end
+	 * sits at the top of the table.) */
+	_closeStdinFeed() {
+		const feed = this.stdinFeed;
+		if (!feed) return;
+		this.stdinFeed = null;
+		const slots = new Set([feed.slot]);
+		for (const proc of this.processes.values()) {
+			if (proc && Number.isInteger(proc.kernelSlot)) slots.add(proc.kernelSlot);
+		}
+		for (const slot of slots) this._kernSyscallIn(slot, 3, feed.wfd);
+		this.log(`[stdio] fd 0 pipe: ${feed.pos}/${feed.data.length} B queued, ` +
+			`write end closed in ${slots.size} row(s)`);
+	}
+
+	/**
+	 * Give the initial process a pipe on fd 0 carrying `options.stdin`.
+	 *
+	 * Linux answers isatty() from the descriptor's *object*, and so does the
+	 * c6os wasm kernel (abi/wasm-linux/wasm_syscall.c6 answers TCGETS for
+	 * OBJ_STDIN/OBJ_TTY and -ENOTTY for OBJ_PIPE_R/W; fstat(0) says S_IFIFO).
+	 * A console fd 0 therefore makes a guest believe it was started
+	 * interactively -- busybox bc prints its banner and echoes the script,
+	 * dc echoes it -- while the native side of a byte-parity comparison runs
+	 * with a pipe.  This installs the same thing on the guest side, using the
+	 * kernel's own pipe/dup2/close so no guest-visible state is faked.
+	 *
+	 * Called from run() after the initial process's kernel row is selected.
+	 */
+	_installStdinPipe(proc) {
+		if (this.stdinBytes === null || this._stdinInstalled) return false;
+		this._stdinInstalled = true;
+		if (!proc || !this.kernel || !this.kernel.exports ||
+			typeof this.kernel.exports.linux_syscall !== 'function') {
+			throw new Error('createRuntime: stdin needs a kernel with linux_syscall (no pipe can be installed)');
+		}
+		const mem = this._kernelBytes();
+		const slot = this._procSlot(proc);
+		mem.fill(0, S_PIPE, S_PIPE + 8);
+		const made = this._kernSyscallIn(slot, 293 /* pipe2 */, S_PIPE, 0);
+		if (made !== 0) throw new Error(`stdin pipe: pipe2(293) = ${made}`);
+		const view = new DataView(this.kernelMemory.buffer);
+		const rfd = view.getInt32(S_PIPE, true);
+		const wfd = view.getInt32(S_PIPE + 4, true);
+		const dup = this._kernSyscallIn(slot, 33 /* dup2 */, rfd, 0);
+		if (dup !== 0) throw new Error(`stdin pipe: dup2(${rfd}, 0) = ${dup}`);
+		this._kernSyscallIn(slot, 3 /* close */, rfd);   /* fd 0 keeps the read end alive */
+		this.stdinFeed = { slot, wfd, data: this.stdinBytes, pos: 0 };
+		this._pumpStdinFeed();
+		this.log(`[stdio] pid=${proc.pid} fd 0 is a pipe (${this.stdinBytes.length} B ` +
+			`from createRuntime stdin; fds ${rfd}/${wfd})`);
+		return true;
 	}
 
 	/* The c6os kernel uses the *host* fd returned by c6_wasm_socket_open() as
@@ -1485,6 +2160,64 @@ export class Runtime {
 		}
 	}
 
+	/* ---- blocking pipe/terminal waits (read/write/poll) ------------------
+	 * The c6os kernel reports -EAGAIN for a pipe read with no data, -EAGAIN
+	 * for a pipe write with no space, and poll(2) with a real timeout returns
+	 * 0 at once (its `timeout` argument is accepted and ignored).  On Linux
+	 * all three *block*, and a guest that never blocks busy-loops instead:
+	 * `yes` printed "Resource temporarily unavailable" into the pipeline and
+	 * `f=$(mktemp)` spun inside the command substitution until the harness
+	 * timeout, because the reader never gave the writer a chance to run.
+	 *
+	 * Only the adapter can run the peer: the producing process is another
+	 * guest instance and the current one sits inside a host import, so the
+	 * wait is cooperative -- every round re-tests readiness through a 0 ms
+	 * kernel poll(2), runs every *other* runnable process (a sibling in a
+	 * pipeline, the child of a command substitution), and only then idles the
+	 * host frame slot.  The wait is bounded by PAIR_BLOCK_MS and interrupted
+	 * by a signal, exactly like the socketpair wait below, so a descriptor
+	 * that will never become ready cannot wedge the worker.
+	 *
+	 * Returns 'ready' | 'intr' | 'timeout' | 'nested'. */
+	_schedWaitReady(proc, ready, kind) {
+		if (proc && proc.schedWait) return 'nested';
+		if (proc) proc.schedWait = kind || 1;
+		try {
+			if (ready()) return 'ready';
+			const deadline = Date.now() + PAIR_BLOCK_MS;
+			for (;;) {
+				if (ready()) return 'ready';
+				this._checkInterrupt(`sched-${kind || 'io'}`);
+				if (this._signalWantsEintr()) return 'intr';
+				if (Date.now() >= deadline) return 'timeout';
+				if (this._stepRunnablePeers(proc) === 0) this._idleOnce();
+			}
+		} finally {
+			if (proc) proc.schedWait = 0;
+		}
+	}
+
+	/* Step every process that could make the blocked one progress.  A process
+	 * that is 'running' is executing right now (it is the caller or one of its
+	 * steppers), and a process already inside a wait is skipped so two waits
+	 * cannot nest.  Each step runs that process until it exits, blocks or
+	 * yields, and _runProcess restores the caller's context afterwards. */
+	_stepRunnablePeers(proc) {
+		let stepped = 0;
+		for (const p of [...this.processes.values()]) {
+			const c = p.replacedBy || p;
+			if (c === proc || c.state !== 'runnable') continue;
+			if (c.schedWait || c.pairWait) continue;
+			try {
+				this._stepChild(c);
+				stepped += 1;
+			} catch (err) {
+				this.log(`[sched] step pid=${c.pid} failed: ${err && err.message}`);
+			}
+		}
+		return stepped;
+	}
+
 	/* Forget one pair descriptor: decrement its end's reference count and drop
 	 * the pair object once no descriptor refers to either end.  The descriptor
 	 * *numbers* the adapter took from the guest's host-fd pool are released only
@@ -1687,6 +2420,16 @@ export class Runtime {
 				const bytes = self._kernelBytes().slice(p, p + n);
 				counters.kernelWriteCalls += 1;
 				counters.kernelWriteBytes += n;
+				/* Report the bytes with the fd that produced them, for callers
+				 * that must compare stdout and stderr separately.  The tty still
+				 * receives every byte unchanged. */
+				if (self.consoleSplit) {
+					try {
+						self.consoleSplit.write(self._splitFd || 1, bytes);
+					} catch (err) {
+						self.log(`[c6os] console split sink failed: ${err && err.message}`);
+					}
+				}
 				try {
 					const writeFn = typeof tty.writeGuest === 'function' ? tty.writeGuest.bind(tty) : tty.write.bind(tty);
 					writeFn(bytes);
@@ -1942,6 +2685,17 @@ export class Runtime {
 
 		const ptrOf = (value) => {
 			const u = BigInt.asUintN(64, BigInt(value));
+			/* A direct module's __w_syscall pre-translates the buffer arguments
+			 * of the numbers in x64lang's WM_SYS_PTR table, so those arrive as
+			 * linear-memory offsets.  Every other number still carries a *guest*
+			 * address, and a full 64-bit one at that (0x7fffff810934 is an
+			 * ordinary shell stack slot): only the window rows can turn it into
+			 * an offset, so the translation has to come before the 32-bit
+			 * offset test.  Refusing the wide value first made every
+			 * untranslated pointer on the guest stack -EFAULT -- pipe(2) in
+			 * `zcat`, the status word of wait4(2), execve(2)'s argv vector.
+			 * _directTranslate is set per syscall by dispatch(). */
+			if (self._directTranslate) return self._directOffset(u);
 			if ((u >> 32n) !== 0n) return null;
 			return Number(u);
 		};
@@ -1951,12 +2705,56 @@ export class Runtime {
 			return Number(u);
 		};
 
+		/* brk(2)/mmap(2) for a direct module: the module has no runtime to
+		 * answer them in-guest (the IR runtime's sys_brk/sys_mmap do), and the
+		 * kernel's own break/mmap top belong to a page-table address space the
+		 * standalone module does not have.  The answer therefore comes out of
+		 * the module's own rows -- kind 4 is the brk window, kind 3 the mmap
+		 * one -- so every address handed back is one the module's translation
+		 * maps.  Bump allocation, same contract as x64lang's tests/direct_host.
+		 */
+		function directBrk(table, requestedRaw) {
+			const row = table.brk;
+			if (!row) return BigInt(-E.ENOSYS);
+			const want = BigInt.asUintN(64, BigInt(requestedRaw));
+			if (want !== 0n) {
+				if (want < row.base || want > row.base + row.size) return row.base + table.brkUsed;
+				table.brkUsed = want - row.base;
+			}
+			return row.base + table.brkUsed;
+		}
+		function directMmap(table, hintRaw, lenRaw) {
+			const row = table.mmap;
+			if (!row) return BigInt(-E.ENOSYS);
+			const want = Number(BigInt.asUintN(64, BigInt(lenRaw)));
+			if (!(want > 0) || want > Number(row.size)) return BigInt(-E.ENOMEM);
+			const hint = BigInt.asUintN(64, BigInt(hintRaw));
+			let at = table.mmapAt;
+			if (hint !== 0n) {
+				if (hint < row.base || hint >= row.base + row.size) return BigInt(-E.EINVAL);
+				at = Number(row.host) + Number(hint - row.base);
+			}
+			if (at + want > Number(row.host) + Number(row.size)) return BigInt(-E.ENOMEM);
+			const mem = guestBytes();
+			if (at + want > mem.length) return BigInt(-E.ENOMEM);
+			mem.fill(0, at, at + want);
+			table.mmapAt = at + want;
+			return row.base + BigInt(at - Number(row.host));
+		}
+
 		const kernelCall = (nr, ...args) => {
 			counters.kernelCalls += 1;
 			const a = [];
 			for (let i = 0; i < 6; i += 1) a.push(i < args.length ? BigInt(args[i]) : 0n);
 			const nrBig = BigInt.asIntN(64, BigInt(nr));
 			counters.syscalls.set(Number(nrBig), (counters.syscalls.get(Number(nrBig)) || 0) + 1);
+			/* write(2)/writev(2) on a console fd: tag the console bytes with the
+			 * fd for the split hook (see this.consoleSplit).  Purely additive:
+			 * `marked` is false unless a split sink was asked for. */
+			const splitFd = self.consoleSplit && (nrBig === 1n || nrBig === 20n)
+				? Number(BigInt.asIntN(32, a[0])) : 0;
+			const marked = splitFd === 1 || splitFd === 2;
+			if (marked) self._splitFd = splitFd;
 			try {
 				const ret = self.kernel.exports.linux_syscall(nrBig, ...a);
 				if (self.options.trace) self.log(`[sys] ${normName(Number(nrBig))}(${a.map((v) => v.toString()).join(',')}) = ${Number(BigInt.asIntN(64, ret))}`);
@@ -1973,6 +2771,8 @@ export class Runtime {
 					message: String((err && err.message) || err),
 				});
 				throw new GuestTrap(`kernel trapped in ${normName(Number(nrBig))}: ${err && err.message}`);
+			} finally {
+				if (marked) self._splitFd = 0;
 			}
 		};
 
@@ -2220,6 +3020,51 @@ export class Runtime {
 			return 0n;
 		}
 
+		/* ---- readiness probe for the blocking paths below ------------------
+		 * One pollfd in kernel scratch: revents is what the kernel's own
+		 * poll(2) computed for this descriptor (a pipe's POLLIN/POLLOUT/HUP,
+		 * a socket's relay state), never a guess made here. */
+		/* POLLIN/POLLOUT are declared once for this closure (see the socketpair
+		 * block); the error/hangup bits are spelled out here because they are
+		 * only used in this mask. */
+		const POLL_ANY = 0x8 | 0x10 | 0x20;      /* POLLERR|POLLHUP|POLLNVAL */
+
+		function kernelPollOne(fd, events) {
+			const dv = new DataView(kernelMem().buffer);
+			dv.setInt32(S_AUX, fd | 0, true);
+			dv.setInt16(S_AUX + 4, events, true);
+			dv.setInt16(S_AUX + 6, 0, true);
+			const ret = Number(kernelCall(7, S_AUX, 1, 0));
+			if (ret < 0) return { ret, revents: 0 };
+			return { ret, revents: dv.getInt16(S_AUX + 6, true) };
+		}
+
+		/* Block until one descriptor is readable/writable.  'skip' means this
+		 * runtime has no frame source (standalone syscall harness): the caller
+		 * then reports -EAGAIN, which is the honest answer there. */
+		function waitForFd(fdRaw, events, kind) {
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			return self._schedWaitReady(self.currentProc, () => {
+				const p = kernelPollOne(fd, events);
+				if (p.ret < 0) return true;
+				return (p.revents & (events | POLL_ANY)) !== 0;
+			}, kind);
+		}
+
+		/* A write(2) to a pipe with no reader must raise SIGPIPE *and* report
+		 * EPIPE, like Linux.  The signal goes through the kernel's own pending
+		 * set for the running slot, so the guest runtime takes it at the
+		 * syscall boundary and the default action (terminate) happens exactly
+		 * as it would on a real host -- `yes | head -n 2` exits quietly with
+		 * status 141 instead of printing "Resource temporarily unavailable". */
+		function raiseSigpipe() {
+			const proc = self.currentProc;
+			if (!proc) return false;
+			const slot = self._procSlot(proc);
+			const ok = slot >= 0 && self._signalSend(slot, 13 /* SIGPIPE */);
+			return ok;
+		}
+
 		function sysWrite(fd, ptrRaw, countRaw) {
 			noteSocketProgress(Number(BigInt.asIntN(32, BigInt(fd))));
 			const ptr = ptrOf(ptrRaw);
@@ -2231,11 +3076,36 @@ export class Runtime {
 			const pairEp = pairEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
 			if (pairEp) return pairWrite(pairEp, ptr, count);
 			const src = guestBytes();
+			const fdN = Number(BigInt.asIntN(32, BigInt(fd)));
 			let done = 0;
 			while (done < count) {
 				const chunk = Math.min(count - done, S_DATA_CAP);
 				kernelMem().set(src.subarray(ptr + done, ptr + done + chunk), S_DATA);
-				const ret = kernelCall(1, fd, S_DATA, chunk);
+				let ret = Number(kernelCall(1, fd, S_DATA, chunk));
+				if (ret === E.EPIPE) {
+					/* SIGPIPE, then EPIPE for a process that ignores it (Linux
+					 * order).  raiseSigpipe() queues it in the kernel for a
+					 * guest that can take signals; this payload cannot, so the
+					 * adapter also raises the default action itself by
+					 * unwinding the guest (GuestSignal). */
+					raiseSigpipe();
+					if (self.currentProc) throw new GuestSignal(13);
+					return BigInt(done > 0 ? done : ret);
+				}
+				/* A pipe with a full buffer answers EAGAIN; Linux blocks until
+				 * the reader drains it (see _schedWaitReady).  Sockets keep the
+				 * old non-blocking answer: their blocking path is sendto(2). */
+				for (let tries = 0; ret === E.EAGAIN && tries < 4 &&
+					!isSocketFd(fdN); tries += 1) {
+					const w = waitForFd(fd, POLLOUT, 'write');
+					if (w === 'intr') return BigInt(done > 0 ? done : E.EINTR);
+					if (w !== 'ready') break;
+					ret = Number(kernelCall(1, fd, S_DATA, chunk));
+					if (ret === E.EPIPE) {
+						raiseSigpipe();
+						return BigInt(done > 0 ? done : ret);
+					}
+				}
 				if (ret < 0) return BigInt(done > 0 ? done : ret);
 				done += ret;
 				if (ret < chunk) break;
@@ -2251,9 +3121,30 @@ export class Runtime {
 			if (count === null) return BigInt(-E.EFAULT);
 			if (count === 0) return 0n;
 			if (!guestRangeOk(ptr, count)) return BigInt(-E.EFAULT);
-			const pairEp = pairEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
+			const fdN = Number(BigInt.asIntN(32, BigInt(fd)));
+			const pairEp = pairEndAt(fdN);
 			if (pairEp) return pairRead(pairEp, ptr, count);
-			const ret = kernelCall(0, fd, S_DATA, Math.min(count, S_DATA_CAP));
+			const want = Math.min(count, S_DATA_CAP);
+			let ret = Number(kernelCall(0, fd, S_DATA, want));
+			/* The caller-supplied stdin pipe (see _installStdinPipe) holds at
+			 * most one kernel pipe buffer, so a larger payload is topped up
+			 * here, right after the guest drained the previous chunk: without
+			 * this the read would wait on a pipe whose only writer is this
+			 * host.  S_DATA is free at this point (nothing was copied out). */
+			if (ret === E.EAGAIN && fdN === 0 && self.stdinFeed &&
+				self._pumpStdinFeed() > 0) {
+				ret = Number(kernelCall(0, fd, S_DATA, want));
+			}
+			/* An empty pipe (or a terminal with nothing queued) answers EAGAIN;
+			 * Linux blocks until data arrives or the last writer closes (then
+			 * the read is a normal EOF).  See _schedWaitReady. */
+			for (let tries = 0; ret === E.EAGAIN && tries < 4 && !isSocketFd(fdN);
+				tries += 1) {
+				const w = waitForFd(fd, POLLIN, 'read');
+				if (w === 'intr') return BigInt(E.EINTR);
+				if (w !== 'ready') break;
+				ret = Number(kernelCall(0, fd, S_DATA, want));
+			}
 			if (ret > 0) {
 				const n = Math.min(ret, count);
 				guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + n), ptr);
@@ -2319,6 +3210,52 @@ export class Runtime {
 			if (n === null) return null;
 			kernelMem().set(guestBytes().subarray(pathPtr, pathPtr + n + 1), slot);
 			return n;
+		}
+
+		/* ---- lowest-free-descriptor rule ------------------------------------
+		 * Linux returns the lowest unused descriptor from open(2)/dup(2), and
+		 * programs rely on it: BusyBox's `uniq FILE` and `zcat FILE` close(0)
+		 * and then expect the following open(2) to come back as descriptor 0,
+		 * after which they read *fd 0*.  The C6 kernel's allocator starts at
+		 * 3, so the hole in 0..2 is never reused: uniq read a closed
+		 * descriptor (EBADF -> "I/O error") and zcat read the harness stdin
+		 * (EAGAIN -> "read error").
+		 *
+		 * The descriptor is *moved* down, not copied: the kernel's dup2(2)
+		 * accepts any target, and the original number is closed, so the open
+		 * file description (offset, flags, object) is the same one.  Whether a
+		 * number is free is asked of the kernel with a 0-length read -- a valid
+		 * descriptor answers 0 (or EISDIR for a directory), a closed one
+		 * answers EBADF -- so no bookkeeping here can go stale.  The probe is
+		 * fstat(2): it answers for every object kind this kernel has (a tty
+		 * and a pipe included) and consumes nothing, so asking cannot disturb
+		 * the descriptor it asks about.  lseek(2) was tried first and is wrong
+		 * here: the kernel answers EBADF for a non-file object, which made a
+		 * live stdin look like a free number and let open(2) clobber it.
+		 * Adapter-owned descriptors (socketpair ends, control sockets) have no
+		 * kernel row at all, so they are checked before the kernel is asked. */
+		function fdIsFree(fd) {
+			if (pairEndAt(fd)) return false;
+			if (self._isControlSocket(fd)) return false;
+			return Number(kernelCall(5, BigInt(fd), S_DATA)) === E.EBADF;
+		}
+
+		function lowestFdOf(fdRaw) {
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			if (!(fd > 0)) return BigInt(fd);
+			for (let hole = 0; hole < 3; hole += 1) {
+				if (!fdIsFree(hole)) continue;
+				if (Number(kernelCall(33, BigInt(fd), BigInt(hole))) !== hole) continue;
+				/* The image fd table (vfs.mjs) numbers the same descriptors, so
+				 * it follows the move: entry `fd` becomes entry `hole`, then the
+				 * kernel's close(2) drops the old number from both tables. */
+				if (self.fs && typeof self.fs.dupAssign === 'function') {
+					self.fs.dupAssign(fd, hole);
+				}
+				kernelCall(3, BigInt(fd));
+				return BigInt(hole);
+			}
+			return BigInt(fd);
 		}
 
 		function sysOpen(pathRaw, flagsRaw, modeRaw) {
@@ -2445,6 +3382,230 @@ export class Runtime {
 		function sysFchmodat(dirfd, pathRaw, modeRaw) {
 			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
 			return BigInt(kernelCall(268, dirfd, S_PATH, modeRaw));
+		}
+
+		/* ---- ownership, links, nodes, times, priorities -------------------
+		 * These are the calls the C6 kernel's linux_syscall() does not carry
+		 * (chown/lchown/fchown/fchownat, link/linkat, mknod/mknodat,
+		 * fsync/fdatasync, get/setpriority, personality, utimes/futimesat).
+		 * The adapter answers them against the same image VFS the kernel
+		 * forwards its own file calls to, so stat(2), getdents64(2) and read(2)
+		 * see one consistent filesystem: no parallel bookkeeping and no
+		 * "pretend it worked" return.  A path reaches the VFS through the same
+		 * guest->kernel string copy the kernel's own path arguments use, and
+		 * relative paths resolve against the VFS cwd, which the kernel keeps
+		 * in step through its chdir/fchdir forwarding. */
+
+		const FS_AT_FDCWD = -100;
+		const FS_AT_SYMLINK_NOFOLLOW = 0x100;
+
+		/* Run one VFS operation, or answer ENOSYS when this runtime has no
+		 * filesystem at all (the adapter is also used without one). */
+		function withFs(op) {
+			if (!self.fs) return BigInt(-E.ENOSYS);
+			const ret = op(self.fs);
+			return BigInt(typeof ret === 'bigint' ? ret : Number(ret) | 0);
+		}
+
+		function sysRmdir(pathRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			/* rmdir(2) is unlinkat(AT_FDCWD, path, AT_REMOVEDIR) with the same
+			 * ENOTEMPTY/EISDIR/ENOTDIR rules, so the kernel's own unlinkat
+			 * carries it (it has the directory checks; there is no rmdir nr). */
+			return BigInt(kernelCall(263, -100n, S_PATH, 0x200n));
+		}
+
+		function sysLink(oldRaw, newRaw) {
+			if (copyPathIn(oldRaw, S_PATH) === null) return BigInt(-E.EFAULT);
+			if (copyPathIn(newRaw, S_PATH2) === null) return BigInt(-E.EFAULT);
+			return withFs((v) => v.link(kernelMem(), FS_AT_FDCWD, S_PATH, 0,
+				FS_AT_FDCWD, S_PATH2, 0, 0));
+		}
+
+		function sysLinkat(olddirfdRaw, oldRaw, newdirfdRaw, newRaw, flagsRaw) {
+			const olddirfd = Number(BigInt.asIntN(32, BigInt(olddirfdRaw)));
+			const newdirfd = Number(BigInt.asIntN(32, BigInt(newdirfdRaw)));
+			const flags = Number(BigInt.asIntN(32, BigInt(flagsRaw)));
+			if (copyPathIn(oldRaw, S_PATH) === null) return BigInt(-E.EFAULT);
+			if (copyPathIn(newRaw, S_PATH2) === null) return BigInt(-E.EFAULT);
+			return withFs((v) => v.link(kernelMem(), olddirfd, S_PATH, 0,
+				newdirfd, S_PATH2, 0, flags));
+		}
+
+		function sysReadlink(pathRaw, bufRaw, bufsizRaw) {
+			const bufsiz = Number(BigInt.asIntN(32, BigInt(bufsizRaw)));
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			if (bufsiz <= 0) return BigInt(-E.EINVAL);
+			const buf = ptrOf(bufRaw);
+			if (buf === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, bufsiz)) return BigInt(-E.EFAULT);
+			/* readlink(2) is readlinkat(AT_FDCWD, ...), which this kernel
+			 * already implements (see sysReadlinkat). */
+			kernelMem().fill(0, S_LINK, S_LINK + Math.min(bufsiz, 4096));
+			const ret = kernelCall(267, -100n, S_PATH, S_LINK, BigInt(bufsiz));
+			if (ret > 0) guestBytes().set(kernelMem().subarray(S_LINK, S_LINK + ret), buf);
+			return BigInt(ret);
+		}
+
+		function sysChown(pathRaw, uidRaw, gidRaw, follow) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			const flags = follow ? 0 : FS_AT_SYMLINK_NOFOLLOW;
+			return withFs((v) => v.chown(kernelMem(), FS_AT_FDCWD, S_PATH, 0,
+				uidRaw, gidRaw, flags));
+		}
+
+		function sysFchown(fdRaw, uidRaw, gidRaw) {
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			return withFs((v) => v.fchown(fd, uidRaw, gidRaw));
+		}
+
+		function sysFchownat(dirfdRaw, pathRaw, uidRaw, gidRaw, flagsRaw) {
+			const dirfd = Number(BigInt.asIntN(32, BigInt(dirfdRaw)));
+			const flags = Number(BigInt.asIntN(32, BigInt(flagsRaw)));
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return withFs((v) => v.chown(kernelMem(), dirfd, S_PATH, 0,
+				uidRaw, gidRaw, flags));
+		}
+
+		function sysMknod(pathRaw, modeRaw, devRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return withFs((v) => v.mknod(kernelMem(), FS_AT_FDCWD, S_PATH, 0,
+				modeRaw, devRaw));
+		}
+
+		function sysMknodat(dirfdRaw, pathRaw, modeRaw, devRaw) {
+			const dirfd = Number(BigInt.asIntN(32, BigInt(dirfdRaw)));
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return withFs((v) => v.mknod(kernelMem(), dirfd, S_PATH, 0,
+				modeRaw, devRaw));
+		}
+
+		function sysFsync(fdRaw) {
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			return withFs((v) => v.fsync(fd));
+		}
+
+		/* getpriority(2)/setpriority(2): PRIO_PROCESS(0), PRIO_PGRP(1) and
+		 * PRIO_USER(2) name the same scheduling attribute this adapter keeps on
+		 * the process record (see proc.niceValue).  A Linux nice value is in
+		 * [-20, 19] and getpriority(2) returns 20-nice so that no value is a
+		 * negative syscall return; both are reproduced, including the
+		 * "only root may lower the nice value" rule (the guest is uid 0). */
+		function priorityTargets(which, who) {
+			const all = [];
+			for (const p of self.processes.values()) {
+				if (p.state === 'dead' || p.state === 'reaped') continue;
+				all.push(p);
+			}
+			if (which === 1) return all.filter((p) => (p.pgrp | 0) === who);
+			if (which === 2) return all;      /* one uid in this image: root */
+			if (who === 0) {
+				const cur = self.currentProc;
+				return cur ? [cur] : [];
+			}
+			const p = self.processes.get(who) || null;
+			return p ? [p] : [];
+		}
+
+		function niceValue(p) {
+			return p && Number.isInteger(p.niceValue) ? p.niceValue : 0;
+		}
+
+		function sysGetpriority(whichRaw, whoRaw) {
+			const which = Number(BigInt.asIntN(32, BigInt(whichRaw)));
+			const who = Number(BigInt.asIntN(32, BigInt(whoRaw)));
+			const list = priorityTargets(which, who);
+			if (list.length === 0) return BigInt(-E.ESRCH);
+			let best = 20;
+			for (const p of list) best = Math.min(best, niceValue(p));
+			/* 20 - nice, the value Linux's getpriority(2) reports. */
+			return BigInt(20 - best);
+		}
+
+		function sysSetpriority(whichRaw, whoRaw, prioRaw) {
+			const which = Number(BigInt.asIntN(32, BigInt(whichRaw)));
+			const who = Number(BigInt.asIntN(32, BigInt(whoRaw)));
+			const prio = Number(BigInt.asIntN(32, BigInt(prioRaw)));
+			const list = priorityTargets(which, who);
+			if (list.length === 0) return BigInt(-E.ESRCH);
+			/* Linux clamps to [19, -20] and refuses a decrease for non-root. */
+			const nice = Math.max(-20, Math.min(19, prio));
+			/* One identity in this image (uid 0), so the POSIX "only root may
+			 * lower the nice value" rule never refuses the caller. */
+			for (const p of list) p.niceValue = nice;
+			return 0n;
+		}
+
+		/* utimes(2)/futimesat(2) pass struct timeval (sec, usec), not timespec. */
+		function timevalToTimespec(ptr, slot) {
+			const dv = new DataView(guestBytes().buffer);
+			const sec = dv.getBigInt64(ptr, true);
+			const usec = dv.getBigInt64(ptr + 8, true);
+			const kdv = new DataView(kernelMem().buffer);
+			kdv.setBigInt64(slot, sec, true);
+			kdv.setBigInt64(slot + 8, usec * 1000n, true);
+		}
+
+		function sysUtimes(pathRaw, timesRaw) {
+			const times = ptrOf(timesRaw);
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			if (times === null) {
+				/* NULL: both timestamps become "now" (Linux utimes(2)). */
+				return withFs((v) => v.utimensat(kernelMem(), FS_AT_FDCWD, S_PATH, 0, null, 0));
+			}
+			if (!guestRangeOk(times, 32)) return BigInt(-E.EFAULT);
+			timevalToTimespec(times + 16, S_AUX);
+			const ts = {
+				sec: Number(new DataView(kernelMem().buffer).getBigInt64(S_AUX, true)),
+				nsec: Number(new DataView(kernelMem().buffer).getBigInt64(S_AUX + 8, true)),
+			};
+			return withFs((v) => v.utimensat(kernelMem(), FS_AT_FDCWD, S_PATH, 0, ts, 0));
+		}
+
+		function sysFutimesat(dirfdRaw, pathRaw, timesRaw) {
+			const dirfd = Number(BigInt.asIntN(32, BigInt(dirfdRaw)));
+			const times = ptrOf(timesRaw);
+			const hasPath = pathRaw !== 0n && pathRaw !== 0 && pathRaw !== null;
+			if (!hasPath) {
+				/* futimesat(fd, NULL, times): the descriptor names the target. */
+				if (times === null) return withFs((v) => v.futimens(dirfd, null));
+				if (!guestRangeOk(times, 32)) return BigInt(-E.EFAULT);
+				timevalToTimespec(times + 16, S_AUX);
+				const ts = {
+					sec: Number(new DataView(kernelMem().buffer).getBigInt64(S_AUX, true)),
+					nsec: Number(new DataView(kernelMem().buffer).getBigInt64(S_AUX + 8, true)),
+				};
+				return withFs((v) => v.futimens(dirfd, ts));
+			}
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			if (times === null) {
+				return withFs((v) => v.utimensat(kernelMem(), dirfd, S_PATH, 0, null, 0));
+			}
+			if (!guestRangeOk(times, 32)) return BigInt(-E.EFAULT);
+			timevalToTimespec(times + 16, S_AUX);
+			const ts = {
+				sec: Number(new DataView(kernelMem().buffer).getBigInt64(S_AUX, true)),
+				nsec: Number(new DataView(kernelMem().buffer).getBigInt64(S_AUX + 8, true)),
+			};
+			return withFs((v) => v.utimensat(kernelMem(), dirfd, S_PATH, 0, ts, 0));
+		}
+
+		/* personality(2): the c6os ABI has no per-execution-domain persona
+		 * switch (one process model, one executable format), so the value is
+		 * recorded and reported back and the one thing the guest can observe
+		 * about it -- the `machine` field uname(2) reports -- follows it:
+		 * PER_LINUX32 makes a 64-bit kernel report i686, exactly as Linux
+		 * does.  Anything else is stored verbatim. */
+		function sysPersonality(perRaw) {
+			const per = Number(BigInt.asIntN(32, BigInt(perRaw)));
+			const cur = self.currentProc;
+			if (per === 0xffffffff) {
+				return BigInt((cur && cur.personality) || 0);
+			}
+			const prev = (cur && cur.personality) || 0;
+			if (cur) cur.personality = per >>> 0;
+			self.personality = per >>> 0;
+			return BigInt(prev);
 		}
 
 		function sysChdir(pathRaw) {
@@ -3202,16 +4363,20 @@ export class Runtime {
 					return 0n;
 				}
 				if (req === TCGETS || req === TCSETS || req === TCSETSW || req === TCSETSF) {
-					const p = ptyArg(60);      /* x86-64 glibc struct termios */
+					/* The guest object is the 36-byte kernel uapi struct
+					 * termios; the 60-byte image lives only on the fs side. */
+					const p = ptyArg(36);
 					if (p === null) return BigInt(E.EFAULT);
 					if (req === TCGETS) {
-						guestBytes().set(self.fs.ptyGetTermios(pty.pair), p);
+						guestBytes().set(self.fs.ptyGetTermios(pty.pair).subarray(0, 36), p);
 						return 0n;
 					}
 					/* TCSETSF drops queued input first (Linux: the change is
 					 * applied after the input queue is flushed). */
 					if (req === TCSETSF) self.fs.ptyFlush(pty.pair, pty.role, 'if');
-					if (!self.fs.ptySetTermios(pty.pair, guestBytes().subarray(p, p + 60))) {
+					const kb = new Uint8Array(60);
+					kb.set(guestBytes().subarray(p, p + 36));
+					if (!self.fs.ptySetTermios(pty.pair, kb)) {
 						return BigInt(E.EINVAL);
 					}
 					return 0n;
@@ -3266,16 +4431,26 @@ export class Runtime {
 			 * ospeed); c6os stores the same 60-byte image.  The earlier 36
 			 * was the wasm32-musl kernel-uapi shape and would truncate the
 			 * glibc termios the real uya-agent passes. */
-			if (req === TCGETS) { size = 60; copyOut = true; }
-			else if (req === TCSETS) { size = 60; }
+			/* The GUEST-side object of TCGETS/TCSETS is always the kernel
+			 * uapi `struct termios` (36 bytes: 4 tcflag_t + c_line + 19
+			 * c_cc) -- that is what every libc's tcgetattr()/tcsetattr()
+			 * passes to ioctl(2); the 60-byte glibc shape only exists in
+			 * the libc's own struct termios.  Copying 60 bytes into the
+			 * guest pointer overruns the caller's 36-byte kernel-terminfo
+			 * stack slot (e.g. uClibc's tcgetattr uses a 44-byte frame)
+			 * and clobbers saved registers.  The kernel side keeps 60. */
+			let gsize = 0;
+			if (req === TCGETS) { size = 60; gsize = 36; copyOut = true; }
+			else if (req === TCSETS) { size = 60; gsize = 36; }
 			if (size === 0) return BigInt(kernelCall(16, fd, req, 0));
 			const arg = ptrOf(argRaw);
 			if (arg === null || arg === 0) return BigInt(-E.EFAULT);
-			if (!guestRangeOk(arg, size)) return BigInt(-E.EFAULT);
-			kernelMem().set(guestBytes().subarray(arg, arg + size), S_AUX);
+			if (!guestRangeOk(arg, gsize)) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_AUX, S_AUX + size);
+			kernelMem().set(guestBytes().subarray(arg, arg + gsize), S_AUX);
 			const ret = kernelCall(16, fd, req, S_AUX);
 			if (ret === 0 && copyOut) {
-				guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + size), arg);
+				guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + gsize), arg);
 				/* The c6os termios default leaves the control characters at
 				 * zero; a real terminal has VINTR=^C (3) and VEOF=^D (4).
 				 * Interactive top compares input against
@@ -3310,10 +4485,17 @@ export class Runtime {
 				/* struct timespec[2] { atime, mtime }: mtime at +16. */
 				const sec = Number(dv.getBigInt64(p + 16, true));
 				const nsec = Number(dv.getBigInt64(p + 24, true));
-				if (!(sec >= 0) || !(nsec >= 0) || nsec >= 1000000000) {
+				/* Linux's two sentinel nanoseconds values: UTIME_NOW asks for
+				 * the current time and UTIME_OMIT leaves the field alone
+				 * (`touch -a`, `touch -m`, `install` all use them).  They are
+				 * not "nsec >= 1e9 is invalid": that check is what made
+				 * `touch /tmp/t` fail with EINVAL on an existing file. */
+				if (nsec === 0x3fffffff) times = null;               /* UTIME_NOW */
+				else if (nsec === 0x3ffffffe) times = 'omit';        /* UTIME_OMIT */
+				else if ((sec | 0) !== sec && !(sec >= 0)) return BigInt(-E.EINVAL);
+				else if (!(sec >= 0) || !(nsec >= 0) || nsec >= 1000000000) {
 					return BigInt(-E.EINVAL);
-				}
-				times = { sec, nsec };
+				} else times = { sec, nsec };
 			}
 			const fs = self.fs;
 			try {
@@ -3473,6 +4655,12 @@ export class Runtime {
 			if (nfds === null || nfds > S_DATA_CAP / 8) return BigInt(-E.EFAULT);
 			const bytes = nfds * 8;
 			if (bytes > 0 && !guestRangeOk(fds, bytes)) return BigInt(-E.EFAULT);
+			/* A guest that probes stdin before reading it (busybox bc/dc poll
+			 * fd 0 for a line) must not wait on a pipe this host has not filled
+			 * yet: top the caller-supplied stdin pipe up before the kernel
+			 * computes readiness.  _pumpStdinFeed stages through S_STDIN, so
+			 * the S_DATA pollfd copy below is untouched. */
+			if (self.stdinFeed) self._pumpStdinFeed();
 			/* One pass over the guest's struct pollfd array: an entry with a
 			 * negative fd is ignored by poll(2), and every non-negative fd is
 			 * either an adapter-only control socket or a real descriptor. */
@@ -3556,6 +4744,34 @@ export class Runtime {
 						pairReady > 0 ? 0n : timeoutRaw);
 				} finally {
 					self._pollCtx = null;
+				}
+			}
+			/* poll(2) *blocks* until a descriptor is ready or the timeout
+			 * expires; the C6 kernel accepts the timeout and answers at once,
+			 * so a guest that polls a pipe waited in a busy loop instead (this
+			 * is what hung `f=$(mktemp)`).  Re-probe every round while running
+			 * the peers that can make a descriptor ready (see _schedWaitReady);
+			 * a 0 ms probe spends nothing and an infinite wait is bounded by
+			 * PAIR_BLOCK_MS. */
+			if (ret === 0 && pairRows.length === 0 && live > 0) {
+				const tmo = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
+				if (tmo !== 0) {
+					let readyNow = false;
+					const waited = self._schedWaitReady(self.currentProc, () => {
+						if (kernelCall(7, fds === 0 ? 0 : S_DATA, nfds, 0n) > 0) {
+							readyNow = true;
+							return true;
+						}
+						return false;
+					}, 'poll');
+					if (readyNow) {
+						ret = Number(kernelCall(7, fds === 0 ? 0 : S_DATA, nfds, 0n));
+					} else if (waited === 'timeout' || waited === 'ready') {
+						/* The deadline really expired: spend it on the virtual
+						 * clock so a caller looping on poll()+clock sees time
+						 * pass (see the socket branch above). */
+						pollSpendVirtualTime(tmo > 0 ? tmo : 250);
+					}
 				}
 			}
 			if (ret > 0 && bytes > 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + bytes), fds);
@@ -3879,8 +5095,70 @@ export class Runtime {
 			if (!guestRangeOk(uts, 390)) return BigInt(-E.EFAULT);
 			kernelMem().fill(0, S_DATA, S_DATA + 390);
 			const ret = kernelCall(63, S_DATA);
-			if (ret === 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + 390), uts);
+			if (ret === 0) {
+				/* struct utsname is six 65-byte fields: sysname, nodename,
+				 * release, version, machine, domainname.  The kernel fills all
+				 * of them ("Linux"/"x86_64"/...), which is why this is a
+				 * forwarding call and not a fabricated buffer.  The one field a
+				 * process can change is `machine`: Linux reports a 32-bit name
+				 * to a caller with PER_LINUX32 set, so `linux32 uname -m`
+				 * prints i686 on an x86-64 kernel.  The persona is per process
+				 * (see sysPersonality), so the rewrite happens here. */
+				const per = (self.currentProc && self.currentProc.personality) || 0;
+				if ((per & 0x0008) !== 0) {
+					const km = kernelMem();
+					km.fill(0, S_DATA + 260, S_DATA + 325);
+					km.set([0x69, 0x36, 0x38, 0x36], S_DATA + 260);  /* "i686" */
+				}
+				guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + 390), uts);
+			}
 			return BigInt(ret);
+		}
+
+		/* ---- identity -----------------------------------------------------
+		 * The lifted uClibc/glibc wrappers of getuid/geteuid/getgid/getegid
+		 * (102/107/104/108) used to see -ENOSYS because the pinned x64lang
+		 * guest runtime answered the number locally instead of crossing the
+		 * linux.syscall import (busybox `id -u` printed 4294967258).  With
+		 * the number forwarded, the adapter is the right place for the
+		 * answer: Docker's default user is root, and a caller that knows the
+		 * image's Config.User passes it as `identity`.  The companion calls
+		 * are answered here too, and they write the real out buffers --
+		 * `id` reports "can't get groups" and exits 1 otherwise. */
+		function sysGetuid(nr) {
+			const id = self.identity;
+			return BigInt(nr === 104 || nr === 108 ? id.gid : id.uid);
+		}
+
+		/* getgroups(2): this guest has no supplementary groups.  size<0 is
+		 * EINVAL; size==0 asks for the count only; size>0 still validates the
+		 * caller's array before returning the empty list. */
+		function sysGetgroups(sizeRaw, listRaw) {
+			const size = Number(BigInt.asIntN(32, BigInt(sizeRaw)));
+			if (size < 0 || size > 65536) return BigInt(E.EINVAL);
+			if (size === 0) return 0n;
+			const list = ptrOf(listRaw);
+			if (list === null || list === 0) return BigInt(E.EFAULT);
+			if (!guestRangeOk(list, size * 4)) return BigInt(E.EFAULT);
+			return 0n;
+		}
+
+		/* getresuid(118)/getresgid(120): three u32 out pointers, each
+		 * optional (NULL means "do not report"); all three are 0 here. */
+		function sysGetresid(nr, p0Raw, p1Raw, p2Raw) {
+			const value = nr === 120 ? self.identity.gid : self.identity.uid;
+			const bytes = guestBytes();
+			for (const raw of [p0Raw, p1Raw, p2Raw]) {
+				if (BigInt.asUintN(64, BigInt(raw)) === 0n) continue;
+				const p = ptrOf(raw);
+				if (p === null) return BigInt(E.EFAULT);
+				if (!guestRangeOk(p, 4)) return BigInt(E.EFAULT);
+				bytes[p] = value & 0xff;
+				bytes[p + 1] = (value >>> 8) & 0xff;
+				bytes[p + 2] = (value >>> 16) & 0xff;
+				bytes[p + 3] = (value >>> 24) & 0xff;
+			}
+			return 0n;
 		}
 
 		function sysSchedGetaffinity(pid, sizeRaw, maskRaw) {
@@ -4012,6 +5290,193 @@ export class Runtime {
 			throw new GuestExit(code);
 		}
 
+		/* ---- the fork family, direct module only -------------------------
+		 * An IR guest answers clone/fork/vfork/execve/wait4 inside
+		 * x64_runtime.c, which marshals them into `__x64_host_fork` /
+		 * `__x64_host_execve` / `__x64_host_wait4`.  A direct module has no
+		 * such runtime, so the same five numbers arrive here as plain syscalls
+		 * and are marshalled against the module's own window rows. */
+
+		/* One guest C string through the window rows (the direct backend's
+		 * addresses are guest addresses, not linear offsets). */
+		function directCString(rawPtr) {
+			const p = ptrOf(rawPtr);
+			if (p === null) return null;
+			const n = guestCstr(p, 4096);
+			if (n === null) return null;
+			return new TextDecoder().decode(guestBytes().subarray(p, p + n));
+		}
+
+		/* One guest `char *[]` (8-byte entries, NULL-terminated) as host
+		 * strings; null means a bad pointer, which the caller reports -EFAULT. */
+		function directVec(rawPtr, max = 256) {
+			const p = ptrOf(rawPtr);
+			if (p === null) return null;
+			const view = new DataView(guestMemoryRef.mem.buffer);
+			const out = [];
+			for (let i = 0; i < max; i += 1) {
+				const at = p + i * 8;
+				if (!guestRangeOk(at, 8)) return null;
+				const entry = view.getBigUint64(at, true);
+				if (entry === 0n) return out;
+				const str = directCString(entry);
+				if (str === null) return null;
+				out.push(str);
+			}
+			return null;
+		}
+
+		/* execve(59): the marshalling half of x64_runtime.c's sys_execve, then
+		 * the same host path `__x64_host_execve` takes (_hostExecve).  It never
+		 * returns: it throws GuestExec, which `_runProcessInner` turns into the
+		 * image swap. */
+		function sysExecveDirect(pathRaw, argvRaw, envpRaw) {
+			const path = directCString(pathRaw);
+			if (path === null) return BigInt(-E.EFAULT);
+			const argv = directVec(argvRaw);
+			const envp = directVec(envpRaw);
+			if (argv === null || envp === null) return BigInt(-E.EFAULT);
+			if (argv.length === 0) argv.push(path.split('/').pop() || 'busybox');
+			return self._directExecve(path, argv, envp);
+		}
+
+		/* wait4(61): same contract as x64_runtime.c's sys_wait4 -- rusage is not
+		 * part of the lifted process model (-EINVAL), the status word is
+		 * marshalled through the window rows. */
+		function sysWait4Direct(pidRaw, statusRaw, optionsRaw, rusageRaw) {
+			if (BigInt.asIntN(64, BigInt(rusageRaw)) !== 0n) return BigInt(-E.EINVAL);
+			const status = BigInt.asIntN(64, BigInt(statusRaw));
+			let statusOff = 0n;
+			if (status !== 0n) {
+				const p = ptrOf(status);
+				if (p === null || !guestRangeOk(p, 4)) return BigInt(-E.EFAULT);
+				statusOff = BigInt(p);
+			}
+			return self._hostWait4(BigInt.asIntN(64, BigInt(pidRaw)), statusOff, optionsRaw, 0n);
+		}
+
+		/* clone(56)/fork(57)/vfork(58): the same refusal rules x64_runtime.c
+		 * applies -- CLONE_VM or a child stack asks for threads, which this
+		 * one-address-space model does not provide, and is answered -ENOSYS
+		 * rather than by pretending to be a fork. */
+		function sysForkDirect(nr, flagsRaw, stackRaw) {
+			if (!self.directWindows) {
+				return BigInt(kernelCall(nr, flagsRaw, stackRaw));
+			}
+			const flags = Number(BigInt.asIntN(64, BigInt(flagsRaw)));
+			if ((flags & 0x100) !== 0 || BigInt.asUintN(64, BigInt(stackRaw)) !== 0n) {
+				return BigInt(-E.ENOSYS);
+			}
+			return self._directFork();
+		}
+
+		/* ---- direct-module fork: the replay gate -------------------------
+		 * A fork child of a direct module re-executes its parent's syscall
+		 * history from `_start` (see DIRECT_REPLAY_ANSWERED and
+		 * `_directFork`).  Every syscall it issues while `proc.replay` is set
+		 * is matched against that record: a number in the answered set returns
+		 * the recorded result (and the recorded buffer) without touching the
+		 * host again, everything else runs for real.  When the record is
+		 * exhausted the next call is the fork itself, which `_directFork`
+		 * turns into the child's `return 0`.
+		 *
+		 * Returns a BigInt when the call was answered from the record, null
+		 * when the caller must execute it. */
+		/* The guest buffer a syscall fills, when the replay has to reproduce it:
+		 * read/pread64 and the getdents pair fill `a[1]` with `ret` bytes, and
+		 * pipe/pipe2/socketpair write two descriptor numbers into the array at
+		 * `a[0]` (`a[3]` for socketpair) on success.  Those calls are answered
+		 * during a replay, so the bytes have to come from the record -- the
+		 * child's image is its own, and re-reading a stream the parent already
+		 * consumed is exactly what the answer rule forbids. */
+		const filledBuffer = (nr, a, ret) => {
+			if (nr === 22 || nr === 293) return ret === 0 ? { ptrRaw: a[0], len: 8 } : null;
+			if (nr === 53) return ret === 0 ? { ptrRaw: a[3], len: 8 } : null;
+			if (ret > 0 && (nr === 0 || nr === 17 || nr === 78 || nr === 217)) {
+				return { ptrRaw: a[1], len: ret };
+			}
+			return null;
+		};
+
+		const replaySyscall = (nr, a) => {
+			const proc = self.currentProc;
+			const rp = proc ? proc.replay : null;
+			if (!rp) return null;
+			if (rp.index >= rp.log.length) return null;   /* the fork itself */
+			const rec = rp.log[rp.index];
+			if (rec.nr !== nr) {
+				/* The child took a different path than its parent did.  The
+				 * honest answer is to stop replaying and let it run live: its
+				 * image is still its own, only the reconstruction is lost. */
+				self.log(`[x4d] fork replay pid=${proc.pid} diverged at ${rp.index}: ` +
+					`recorded nr ${rec.nr}, replayed nr ${nr}`);
+				proc.replay = null;
+				return null;
+			}
+			rp.index += 1;
+			if (rec.data) {
+				/* Put back the bytes the parent saw in this call's buffer
+				 * (console input, file bytes, directory entries, descriptor
+				 * numbers), then answer with the recorded result. */
+				const fb = filledBuffer(nr, a, rec.ret);
+				const ptr = fb ? ptrOf(fb.ptrRaw) : null;
+				if (ptr !== null && guestRangeOk(ptr, fb.len)) {
+					guestBytes().set(rec.data.subarray(0, fb.len), ptr);
+				}
+				return BigInt(rec.ret);
+			}
+			if (nr === 61) {
+				/* wait4: the recorded status word, so the child sees the same
+				 * WIFEXITED/WTERMSIG it would have seen. */
+				if (a[1] !== 0n) {
+					const ptr = ptrOf(a[1]);
+					if (ptr !== null && guestRangeOk(ptr, 4)) {
+						new DataView(guestMemoryRef.mem.buffer).setInt32(ptr, rec.status | 0, true);
+					}
+				}
+				return BigInt(rec.ret);
+			}
+			if (DIRECT_REPLAY_ANSWERED.has(nr)) return BigInt(rec.ret);
+			return null;
+		};
+
+		/* Record one executed syscall into the running process's history.  Only
+		 * a direct module records: an IR guest's fork/execve/wait4 never reach
+		 * this switch, and its runtime keeps its own rewind buffer.  A
+		 * replaying child never records -- its calls are already in the record
+		 * it is walking. */
+		const recordSyscall = (nr, a, ret) => {
+			const proc = self.currentProc;
+			if (!proc || !self.directWindows || proc.replay) return;
+			if (proc.sysLog.length >= DIRECT_SYSLOG_MAX) {
+				if (!proc.sysLogOverflow) {
+					proc.sysLogOverflow = true;
+					self.log(`[x4d] pid=${proc.pid} syscall history reached ` +
+						`${DIRECT_SYSLOG_MAX} entries: this process can no longer fork`);
+				}
+				return;
+			}
+			const rec = { nr, ret: Number(BigInt.asIntN(64, ret)) };
+			/* An answered call is not executed again, so whatever it wrote into
+			 * the guest has to travel with the record (see filledBuffer). */
+			const fb = filledBuffer(nr, a, rec.ret);
+			if (fb && fb.len <= DIRECT_REPLAY_DATA_MAX &&
+				proc.sysLogBytes + fb.len <= DIRECT_REPLAY_DATA_TOTAL) {
+				const ptr = ptrOf(fb.ptrRaw);
+				if (ptr !== null && guestRangeOk(ptr, fb.len)) {
+					rec.data = guestBytes().slice(ptr, ptr + fb.len);
+					proc.sysLogBytes += rec.data.length;
+				}
+			}
+			if (nr === 61 && a[1] !== 0n) {
+				const ptr = ptrOf(a[1]);
+				if (ptr !== null && guestRangeOk(ptr, 4)) {
+					rec.status = new DataView(guestMemoryRef.mem.buffer).getInt32(ptr, true);
+				}
+			}
+			proc.sysLog.push(rec);
+		};
+
 		const dispatch = (rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5) => {
 			/* A guest process runs synchronously inside its host call, so the
 			 * tty's normal drain never runs while it is inside wasm.  This is
@@ -4024,14 +5489,30 @@ export class Runtime {
 			const nr = Number(nrU & 0xffffffffn);
 			counters.guestCalls += 1;
 			const a = [rawA0, rawA1, rawA2, rawA3, rawA4, rawA5].map((v) => BigInt.asIntN(64, BigInt(v)));
+			/* Direct module: the ones x64lang pre-translates keep their linear
+			 * offsets; every other number's buffers are guest addresses and go
+			 * through the window rows in ptrOf(). */
+			const previous = self._directTranslate;
+			self._directTranslate = !!self.directWindows && !DIRECT_PRETRANSLATED.has(nr);
+			try {
+				const answered = replaySyscall(nr, a);
+				if (answered !== null) return answered;
+				const ret = dispatchInner(nr, a);
+				recordSyscall(nr, a, ret);
+				return ret;
+			} finally {
+				self._directTranslate = previous;
+			}
+		};
+		const dispatchInner = (nr, a) => {
 			switch (nr) {
 				case 1: return sysWrite(a[0], a[1], a[2]);
 				case 0: return sysRead(a[0], a[1], a[2]);
 				case 228: return sysClockGettime(a[0], a[1]);
 				case 96: return sysGettimeofday(a[0], a[1]);
 				case 79: return sysGetcwd(a[0], a[1]);
-				case 2: return sysOpen(a[0], a[1], a[2]);
-				case 257: return sysOpenat(a[0], a[1], a[2], a[3]);
+				case 2: return lowestFdOf(sysOpen(a[0], a[1], a[2]));
+				case 257: return lowestFdOf(sysOpenat(a[0], a[1], a[2], a[3]));
 				case 267: return sysReadlinkat(a[0], a[1], a[2], a[3]);
 				case 5: return sysFstat(a[0], a[1]);
 				case 4: return sysStatPath(4, a[0], a[1]);
@@ -4050,6 +5531,25 @@ export class Runtime {
 				case 90: return sysChmod(a[0], a[1]);
 				case 91: return sysFchmod(a[0], a[1]);
 				case 268: return sysFchmodat(a[0], a[1], a[2]);
+				/* The C6 kernel's linux_syscall() has no rows for these, so
+				 * they are answered against the image VFS here (see the
+				 * helper block below sysFchmodat). */
+				case 92: return sysChown(a[0], a[1], a[2], true);
+				case 94: return sysChown(a[0], a[1], a[2], false);
+				case 93: return sysFchown(a[0], a[1], a[2]);
+				case 260: return sysFchownat(a[0], a[1], a[2], a[3], a[4]);
+				case 89: return sysReadlink(a[0], a[1], a[2]);
+				case 86: return sysLink(a[0], a[1]);
+				case 265: return sysLinkat(a[0], a[1], a[2], a[3], a[4]);
+				case 84: return sysRmdir(a[0]);
+				case 133: return sysMknod(a[0], a[1], a[2]);
+				case 259: return sysMknodat(a[0], a[1], a[2], a[3]);
+				case 74: case 75: return sysFsync(a[0]);
+				case 140: return sysGetpriority(a[0], a[1]);
+				case 141: return sysSetpriority(a[0], a[1], a[2]);
+				case 235: return sysUtimes(a[0], a[1]);
+				case 261: return sysFutimesat(a[0], a[1], a[2]);
+				case 135: return sysPersonality(a[0]);
 				case 80: return sysChdir(a[0]);
 				case 81: return sysFchdir(a[0]);
 				case 95: return sysUmask(a[0]);
@@ -4109,6 +5609,21 @@ export class Runtime {
 				case 302: return sysPrlimit64(a[0], a[1], a[2], a[3]);
 				case 160: return sysSetrlimit(a[0], a[1]);
 				case 8: return BigInt(kernelCall(8, a[0], a[1], a[2]));
+				/* A direct module has no in-guest runtime to own its address
+				 * space, so brk/mmap come out of its own window rows.  An IR
+				 * guest answers both in x64_runtime.c and never reaches these,
+				 * so the kernel round trip below is unchanged for it. */
+				case 9: if (self.directWindows) return directMmap(self.directWindows, a[0], a[1]);
+					return BigInt(kernelCall(9, a[0], a[1], a[2], a[3], a[4], a[5]));
+				case 12: if (self.directWindows) return directBrk(self.directWindows, a[0]);
+					return BigInt(kernelCall(12, a[0], a[1], a[2], a[3], a[4], a[5]));
+				/* The window table carries no permissions and the bump
+				 * allocator never reuses a run: mprotect/munmap are accepted
+				 * as no-ops for a direct module, exactly as in x64lang's host. */
+				case 10:
+				case 11:
+					if (self.directWindows) return 0n;
+					return BigInt(kernelCall(nr, a[0], a[1], a[2], a[3], a[4], a[5]));
 				case 3: {
 					const fd = Number(BigInt.asIntN(32, a[0]));
 					/* The adapter's name record dies with the descriptor:
@@ -4134,7 +5649,7 @@ export class Runtime {
 				}
 				case 32: {
 					const dup = pairDup(Number(BigInt.asIntN(32, a[0])), null);
-					return dup === null ? BigInt(kernelCall(32, a[0])) : dup;
+					return dup === null ? lowestFdOf(BigInt(kernelCall(32, a[0]))) : dup;
 				}
 				case 33: {
 					const dup = pairDup(Number(BigInt.asIntN(32, a[0])),
@@ -4156,8 +5671,11 @@ export class Runtime {
 				case 39: return BigInt(self.currentProc ? self.currentProc.pid : 1);
 				case 186: return BigInt(self.currentProc ? self.currentProc.pid : 1);
 				case 110: return BigInt(self.currentProc ? self.currentProc.ppid : 0);
-				case 102: case 104: case 107: case 108: case 111:
-					return BigInt(kernelCall(nr));
+				case 102: case 104: case 107: case 108:
+					return sysGetuid(nr);
+				case 115: return sysGetgroups(a[0], a[1]);
+				case 118: case 120: return sysGetresid(nr, a[0], a[1], a[2]);
+				case 111: return BigInt(kernelCall(nr));
 				/* Phase E: session/job-control identity lives in this adapter
 				 * (the host process table is authoritative for pid/pgrp), so
 				 * setsid/setpgid/getpgid/getsid are answered here instead of
@@ -4169,6 +5687,15 @@ export class Runtime {
 				case 121: return BigInt(self._sysGetpgid(a[0]));
 				case 124: return BigInt(self._sysGetsid(a[0]));
 				case 157: return BigInt(kernelCall(157, a[0], a[1]));
+				/* The fork family for a direct module (see sysForkDirect /
+				 * sysExecveDirect / sysWait4Direct above).  An IR guest never
+				 * reaches these arms: x64_runtime.c answers all five in-guest
+				 * through __x64_host_fork/execve/wait4. */
+				case 56: return sysForkDirect(56, a[0], a[1]);
+				case 57:
+				case 58: return sysForkDirect(nr, 0n, 0n);
+				case 59: return sysExecveDirect(a[0], a[1], a[2]);
+				case 61: return sysWait4Direct(a[0], a[1], a[2], a[3]);
 				case 60:
 				case 231: return sysExit(nr, a[0]);
 				case C6OS_NR_MODULE_RUN:
@@ -4207,6 +5734,13 @@ export class Runtime {
 			__x64_host_fork: () => self._hostFork(),
 			__x64_host_wait4: (pid, status, options, rusage) => self._hostWait4(pid, status, options, rusage),
 			__x64_host_execve: (pathOff, argvPtr, argc, envpPtr, envc) => self._hostExecve(pathOff, argvPtr, argc, envpPtr, envc),
+			/* The runtime loader's host bridge (docs/x64lang-runtime-loader.md
+			 * §2, x64_rtld.c).  Only a guest built with --rtld/--module imports
+			 * these; an older guest simply does not, and then there is nothing
+			 * to resolve.  Both are synchronous by contract: the module is
+			 * instantiated inside the call. */
+			__x64_host_load_module: (pathPtr, pathLen) => self._hostLoadModule(pathPtr, pathLen),
+			__x64_host_unload_module: (id) => self._hostUnloadModule(id),
 			/* x64 runtime signal engine (docs/x64lang-signal-engine-design.md
 			 * §2): the runtime owns the guest frame, the kernel owns the
 			 * disposition/mask/pending state, and these four imports are the
@@ -4233,10 +5767,35 @@ export class Runtime {
 				return self._signalPending(self.currentProc);
 			},
 			__x64_host_signal_blocked: () => self._signalBlocked(self.currentProc),
+			/* x64lang's direct wasm32 backend carries no x64_runtime.c, so the
+			 * runtime's two diagnostics reach the host as imports instead of
+			 * as an in-guest trap record.  Only ever called on a bad guest
+			 * address or a structural trap (see _directDiagnostic). */
+			__x64_bad_addr: (addr, width) => self._directDiagnostic('bad-addr', addr, width),
+			__x64_trap: (where, reason) => self._directDiagnostic('trap', where, reason),
 		};
 		const imports = WebAssembly.Module.imports(this.guestModule);
 		const guestImport = {};
+		/* A module-mode guest (`--module`, e.g. a lifted dlopen caller) imports
+		 * the process's one Memory and Table instead of exporting its own, and
+		 * the host owns both — the same contract an installed `.c6wasm` DSO
+		 * sees.  A whole-image guest exports its own memory and imports
+		 * neither, so this changes nothing for the shipped images. */
+		let importedMemory = null;
+		let importedTable = false;
 		for (const imp of imports) {
+			if (imp.kind === 'memory' && imp.module === 'env' && imp.name === 'memory') {
+				const bytes = Number(this.options && this.options.memoryBytes) || GUEST_MODULE_MEMORY_BYTES;
+				const pages = Math.max(1024, Math.ceil(bytes / 65536));
+				if (!importedMemory) {
+					importedMemory = new WebAssembly.Memory({ initial: pages, maximum: pages });
+				}
+				continue;
+			}
+			if (imp.kind === 'table' && imp.module === 'env' && imp.name === '__indirect_function_table') {
+				importedTable = true;
+				continue;
+			}
 			if (imp.kind !== 'function') {
 				throw new Error(`guest imports ${imp.module}.${imp.name} (${imp.kind})`);
 			}
@@ -4245,8 +5804,19 @@ export class Runtime {
 			throw new Error(`guest imports ${imp.module}.${imp.name}; expected linux.syscall` +
 				' or a known env.__x64_host_* service');
 		}
+		this.guestImportMemory = importedMemory;
 		guestImport.linux = { syscall: dispatch };
 		guestImport.env = guestEnv;
+		if (importedMemory || importedTable) {
+			/* Keep `this.guestEnv` free of memory/table: the installed-module
+			 * path spreads it into the module's env and must not shadow the
+			 * caller's memory with its own. */
+			guestImport.env = {
+				...guestEnv,
+				...(importedMemory ? { memory: importedMemory } : {}),
+				...(importedTable ? { __indirect_function_table: this._sharedTableFor() } : {}),
+			};
+		}
 		this.guestEnv = guestEnv;
 		this.guestImports = guestImport;
 		/* Does this guest image link the runtime signal engine?  The four
@@ -4267,15 +5837,212 @@ export class Runtime {
 		this.guestMemory = this._initialProcess.memory;
 		guestMemoryRef.mem = this.guestMemory;
 		if (!(guestMemoryRef.mem instanceof WebAssembly.Memory)) throw new Error('guest exports no memory');
+		/* x64lang's direct wasm32 backend (--backend=direct --soft-mmu) has no
+		 * x64_runtime.c: it exports `__w_win_table`, the linear-memory address
+		 * of its soft-MMU window table, and imports the runtime's two
+		 * diagnostics.  Reading the table here is what lets this host serve
+		 * brk/mmap out of the module's own windows and translate the guest
+		 * addresses the module does not pre-translate.  A module without the
+		 * export keeps the pre-existing host shape. */
+		this.directWindows = this._readWindowTable(this.guest);
+		this._sharedWindows = this.directWindows;
+		if (this.directWindows) {
+			this.log(`[x4d] direct module: ${this.directWindows.rows.length} window row(s)` +
+				`, brk=${this.directWindows.brk ? 'yes' : 'no'}, mmap=${this.directWindows.mmap ? 'yes' : 'no'}`);
+		}
 		return this;
+	}
+
+	/**
+	 * Read a direct module's soft-MMU window table.
+	 *
+	 * The contract is x64lang's (`src/x64/wasm/lower.c6`, `WG_WIN_TABLE`, and
+	 * `tests/direct_host.mjs`): at the exported address, a u32 row count, a
+	 * u32 spare, then `count` rows of `{i64 base, i64 size, i32 host, i32
+	 * kind}` (24 bytes).  `kind` is the emitter's: 3 is the mmap window, 4 the
+	 * brk window; 0/1/2 are the backend's scratch, the image and plain RAM.
+	 * The values are copied out once because growing memory would invalidate a
+	 * live DataView, not the numbers.
+	 */
+	_readWindowTable(instance) {
+		const exported = instance && instance.exports ? instance.exports.__w_win_table : undefined;
+		if (!exported || exported.value === undefined) return null;
+		const memory = instance.exports.memory;
+		if (!(memory instanceof WebAssembly.Memory)) return null;
+		/* The emitter declares the table address as an i64 global (x64lang's
+		 * module.c6 passes it through w_global_i64), so `.value` is a BigInt —
+		 * a host that insisted on a Number here would silently see no table at
+		 * all.  Accept both widths, like x64lang's tests/direct_host does. */
+		const at = Number(exported.value);
+		if (!(at >= 0 && at + 8 <= memory.buffer.byteLength)) return null;
+		const view = new DataView(memory.buffer);
+		const count = view.getUint32(at, true);
+		if (count > 64) throw new Error(`direct module window table claims ${count} rows`);
+		const rows = [];
+		for (let i = 0; i < count; i += 1) {
+			const row = at + 8 + i * 24;
+			if (row + 24 > memory.buffer.byteLength) throw new Error('direct module window table is truncated');
+			rows.push({
+				base: view.getBigUint64(row, true),
+				size: view.getBigUint64(row + 8, true),
+				host: view.getUint32(row + 16, true),
+				kind: view.getUint32(row + 20, true),
+			});
+		}
+		const table = { rows, brk: null, mmap: null, brkUsed: 0n, mmapAt: 0 };
+		for (const row of rows) {
+			if (row.kind === 3 && !table.mmap) {
+				table.mmap = row;
+				table.mmapAt = Number(row.host);
+			} else if (row.kind === 4 && !table.brk) {
+				table.brk = row;
+			}
+		}
+		return table;
+	}
+
+	/**
+	 * Map one guest address to its linear-memory offset through the direct
+	 * module's window rows, or null when no row accepts it.  Null is what the
+	 * syscall helpers turn into -EFAULT, so an address outside every window is
+	 * refused instead of silently read from the wrong bytes.
+	 */
+	_directOffset(addr) {
+		const table = this.directWindows;
+		const va = BigInt(addr);
+		if (!table) {
+			if (va > 0xffffffffn) return null;
+			return Number(va);
+		}
+		for (const row of table.rows) {
+			if (va >= row.base && va < row.base + row.size) {
+				return Number(row.host) + Number(va - row.base);
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Rewrite a direct module's baked initial process image for *this*
+	 * process's argv/envp (see `directProcessImage` above for why: the direct
+	 * backend bakes one argv and imports no `__x64_host_arg*`).
+	 *
+	 * Reads the window table out of the process's own instance, finds the
+	 * scratch row (kind 0, strings at linear 0x200) and the stack row (kind 2,
+	 * the largest RAM row), reads the emitter's baked auxv out of the block at
+	 * rsp, and writes the rebuilt block and strings back before `_start` runs.
+	 * The stack row grows with the block when the corpus argv/envp does not
+	 * fit the emitter's 256-byte bias -- the block starts at rsp and grows up,
+	 * so the extra room is the same declared linear memory the baked block
+	 * already lives in.  Returns false (and changes nothing) for a guest that
+	 * is not a --soft-mmu direct module, so an IR guest keeps its own host
+	 * argv contract.
+	 */
+	_applyDirectProcessImage(proc) {
+		const exports = proc && proc.instance ? proc.instance.exports : null;
+		const memory = proc ? proc.memory : null;
+		if (!exports || !(memory instanceof WebAssembly.Memory)) return false;
+		const tableGlobal = exports.__w_win_table;
+		if (!tableGlobal || tableGlobal.value === undefined) return false;
+		const tableAt = Number(tableGlobal.value);
+		const byteLength = memory.buffer.byteLength;
+		if (!(tableAt >= 0 && tableAt + 8 <= byteLength)) return false;
+		const view = new DataView(memory.buffer);
+		const count = view.getUint32(tableAt, true);
+		if (!(count > 0 && count <= 64)) return false;
+		const rows = [];
+		for (let i = 0; i < count; i += 1) {
+			const at = tableAt + 8 + i * 24;
+			rows.push({
+				at, base: view.getBigUint64(at, true), size: view.getBigUint64(at + 8, true),
+				host: view.getUint32(at + 16, true), kind: view.getUint32(at + 20, true),
+			});
+		}
+		const baked = parseDirectBakedImage({ view, byteLength, rows });
+		if (!baked) return false;
+		const { scratch, stack, auxv } = baked;
+		let saved = this._directImages.get(proc.instance);
+		if (!saved) {
+			/* The entry frame's rsp is baked in code (stack top less the
+			 * bias), so it must be captured before the row is ever extended. */
+			saved = { top: baked.top, stackSize: stack.size };
+			this._directImages.set(proc.instance, saved);
+		}
+		const rsp = stack.host + Number(saved.top - stack.base);
+		if (!(rsp >= 0 && rsp + 8 <= byteLength)) return false;
+		const image = directProcessImage({
+			argv: proc.argv || [], envp: proc.envp || [],
+			scratchBase: scratch.base, auxv,
+		});
+		const stringsAt = scratch.host + DIRECT_ARGV_BASE;
+		if (stringsAt + image.text.length > byteLength) return false;
+		/* The stack row must cover the whole block, which starts at rsp and
+		 * grows up.  Extending it is idempotent: `saved.stackSize` is the
+		 * module's own size, and the extra room is already-declared linear
+		 * memory (a module whose memory cannot hold it is refused loudly
+		 * instead of trapping the guest later).  Only that one row grows --
+		 * `directStackRowGrowth` says which and by how much. */
+		const growth = directStackRowGrowth({ rows, imageBytes: image.bytes, saved });
+		if (!growth) return false;
+		if (growth.extra > 0n) {
+			if (growth.row.host + Number(growth.size) > byteLength) {
+				throw new Error(`direct module: the process image is ${image.bytes} B at rsp, ` +
+					`past the stack row (${growth.row.host} + ${Number(growth.size)} of ${byteLength})`);
+			}
+			view.setBigUint64(growth.row.at + 8, growth.size, true);
+			const cached = this.directWindows && this.directWindows.rows
+				? this.directWindows.rows.find((row) => row.base === growth.row.base && row.kind === 2)
+				: null;
+			if (cached && cached.size < growth.size) cached.size = growth.size;
+		}
+		const bytes = new Uint8Array(memory.buffer);
+		bytes.set(image.text, stringsAt);
+		for (let i = 0; i < image.words.length; i += 1) {
+			view.setBigUint64(rsp + i * 8, image.words[i], true);
+		}
+		this.log(`[x4d] direct process image: pid=${proc.pid} argc=${proc.argv.length}` +
+			` envc=${proc.envp.length} block=${image.bytes}B`);
+		return true;
+	}
+
+	/**
+	 * The runtime diagnostics a direct module imports instead of carrying
+	 * x64_runtime.c.  They fire only on a bad guest address (the soft MMU's
+	 * failed window lookup) or a structural trap, and both end the process the
+	 * way wasm/x64_runtime.c does -- 134 and 132 -- with the compiler's own
+	 * message in stats().traps.  The happy path never reaches them.
+	 */
+	_directDiagnostic(kind, a, b) {
+		const hex = (v) => `0x${BigInt.asUintN(64, BigInt(v)).toString(16)}`;
+		const text = kind === 'bad-addr'
+			? `x64lang: bad guest address ${hex(a)} width ${hex(b)}`
+			: `x64lang: guest trap at ${hex(a)} reason ${Number(BigInt.asUintN(64, BigInt(b)))}`;
+		const exitCode = kind === 'bad-addr' ? 134 : 132;
+		const proc = this.currentProc;
+		this.counters.traps.push({
+			kind: `direct-${kind}`,
+			pid: proc ? proc.pid : null,
+			pc: null,
+			message: text,
+			exitCode,
+		});
+		this.log(`[x4d] ${text} -> exit ${exitCode}`);
+		throw new GuestExit(exitCode);
 	}
 
 	/* --------------------------------------------------------------------- */
 	/* X4d process table and fork/execve/wait4 host bridge                   */
 	/* --------------------------------------------------------------------- */
 	_createGuestProcess(spec = {}) {
-		const instance = new WebAssembly.Instance(this.guestModule, this.guestImports);
-		const memory = instance.exports.memory;
+		/* An installed program image (`kind: "image"`) is one whole-program
+		 * module: execve of a path the module store knows instantiates *that*
+		 * module with the same imports, instead of the built-in guest.  fork()
+		 * and the initial process still use this.guestModule. */
+		const module = spec.module || this.guestModule;
+		const instance = new WebAssembly.Instance(module, this.guestImports);
+		const memory = instance.exports.memory instanceof WebAssembly.Memory
+			? instance.exports.memory
+			: this.guestImportMemory;
 		if (!(memory instanceof WebAssembly.Memory)) throw new Error('guest exports no memory');
 		const pid = spec.pid !== undefined ? spec.pid : this.nextPid++;
 		const kernelSlot = spec.kernelSlot !== undefined ? spec.kernelSlot : this._allocKernelSlot();
@@ -4292,6 +6059,7 @@ export class Runtime {
 			ppid: spec.ppid || 0,
 			kernelSlot,
 			instance,
+			module,
 			memory,
 			exports: instance.exports,
 			argv: Array.isArray(spec.argv) ? spec.argv.map(String) : [],
@@ -4309,6 +6077,22 @@ export class Runtime {
 			startMode: spec.startMode || 'normal',
 			forkRequests: [],
 			forkReturn: spec.forkReturn || 0,
+			/* A direct module carries no in-guest runtime, so the fork family
+			 * arrives as plain syscall numbers (see `_directFork`).  `sysLog`
+			 * is this process's own syscall history: a fork child re-executes
+			 * it from `_start` to reach the execution point its parent was at,
+			 * which is the only way to reconstruct a wasm call stack this
+			 * backend cannot copy.  An IR guest never records one (its runtime
+			 * owns fork/execve/wait4 in-guest). */
+			sysLog: Array.isArray(spec.sysLog) ? spec.sysLog : [],
+			sysLogOverflow: false,
+			/* Bytes carried by that history (see DIRECT_REPLAY_DATA_TOTAL). */
+			sysLogBytes: 0,
+			replay: null,
+			stopAtExec: !!spec.stopAtExec,
+			/* Set only by a direct fork child that restored its image: the
+			 * window rows of that image (see _finishReplayFork). */
+			windows: null,
 			asyncBuf: 0,
 			/* socketpair(2) descriptors of *this* process (fd -> { pair, end,
 			 * nonblock }).  Per process, not global, like the kernel's own fd
@@ -4319,6 +6103,10 @@ export class Runtime {
 			 * _pairWaitReady): a nested wait is refused so two blocked
 			 * processes cannot recurse into each other's scheduler loop. */
 			pairWait: false,
+			/* True while this process waits for a pipe/tty descriptor (see
+			 * _schedWaitReady); a nested wait inside a step is refused so two
+			 * blocked processes cannot recurse into each other. */
+			schedWait: 0,
 			/* Signal-engine identity.  pid 1 is the session/shell: it owns the
 			 * terminal.  A direct child of the shell becomes its own process
 			 * group (the documented minimum job model -- this kernel has no
@@ -4329,6 +6117,13 @@ export class Runtime {
 			 * session leader of session 1, like a login shell.  setsid(112)
 			 * rewrites this row. */
 			sid: spec.sid !== undefined ? (spec.sid | 0) : (pid === 1 ? 1 : 0),
+			/* Scheduling nice value (-20..19, Linux default 0) and the
+			 * personality word (personality(2), 0 = PER_LINUX).  Both are
+			 * per-process attributes that fork(2) and execve(2) carry over,
+			 * which is why the two other process-construction sites below
+			 * copy them from the parent. */
+			niceValue: spec.niceValue !== undefined ? (spec.niceValue | 0) : 0,
+			personality: spec.personality !== undefined ? (spec.personality >>> 0) : 0,
 			startNs: Date.now(),
 			endNs: null,
 			bytesAtStart: memory.buffer.byteLength,
@@ -4360,6 +6155,10 @@ export class Runtime {
 		 * export is optional: an older kernel keeps its single-process
 		 * fallback (self pid, pgrp == pid) and this call is a no-op. */
 		this._registerProcessIds(proc);
+		/* A direct module bakes its argv/envp at build time; give this process
+		 * the ones it was actually started with before `_start` runs.  No-op
+		 * for an IR or 1:1 guest (no __w_win_table). */
+		this._applyDirectProcessImage(proc);
 		return proc;
 	}
 
@@ -4389,6 +6188,11 @@ export class Runtime {
 		this._guestMemRef.mem = proc.memory;
 		this.guest = proc.instance;
 		this.guestMemory = proc.memory;
+		/* A direct module's window rows live in its own instance, so a process
+		 * that rebuilt its image (a fork child, see _finishReplayFork) has its
+		 * own table; every other process shares the module's one. */
+		if (proc.windows) this.directWindows = proc.windows;
+		else if (this._sharedWindows) this.directWindows = this._sharedWindows;
 		if (this.kernel && this.kernel.exports) {
 			try {
 				if (typeof this.kernel.exports.wasm_proc_select === 'function') {
@@ -4433,7 +6237,10 @@ export class Runtime {
 	_snapshotProcess(proc) {
 		const bytes = new Uint8Array(proc.memory.buffer).slice();
 		const globals = [];
-		for (const exp of WebAssembly.Module.exports(this.guestModule)) {
+		/* The snapshot belongs to the process's own module: a fork child of an
+		 * installed program image must not be restored against the built-in
+		 * guest's global list. */
+		for (const exp of WebAssembly.Module.exports(proc.module || this.guestModule)) {
 			if (exp.kind !== 'global') continue;
 			try {
 				const g = proc.instance.exports[exp.name];
@@ -4557,7 +6364,13 @@ export class Runtime {
 		let candidates = parent.children.filter((c) => !c.reaped);
 		if (pidArg > 0) candidates = candidates.filter((c) => c.pid === pidArg);
 		if (candidates.length === 0) return BigInt(-10); /* ECHILD */
-		const child = candidates[0];
+		/* `let`, not `const`: the loop below re-points this at the process
+		 * object an execve swapped in (`child.replacedBy`).  A `const` here
+		 * threw "Assignment to constant variable." out of the wait4 syscall
+		 * for every child that exec'd *and* had to be stepped more than once
+		 * (the host turned that TypeError into SIGSEGV, so the guest died
+		 * instead of reporting the child's status -- e.g. `nohup`). */
+		let child = candidates[0];
 		const nohang = (options & 0x40) !== 0; /* WNOHANG */
 		/* ---- Phase D2: bounded stepping -----------------------------------
 		 * A child used to be run to completion *inside* this wait4, which
@@ -4638,9 +6451,168 @@ export class Runtime {
 		return BigInt(child.pid);
 	}
 
+	/* --------------------------------------------------------------------- */
+	/* Direct-module fork: replay the parent's history in a fresh instance    */
+	/* --------------------------------------------------------------------- */
+
+	/* clone(56)/fork(57)/vfork(58) for a guest whose module has no runtime to
+	 * own them (see sysForkDirect).  The child is a real process: its own
+	 * instance of the same module, its own pid/pgrp/kernel slot, its own copy
+	 * of the socketpair table, its own cwd row, and the parent's children
+	 * list.  What a direct module cannot give it is a *copy of the wasm call
+	 * stack* -- its registers live in wasm locals and the only entry is
+	 * `_start` (docs/x64lang-wasm-backend-spec.md §3.2/§3.5) -- so the child
+	 * reaches the parent's execution point the only other way there is: it
+	 * re-executes the parent's syscall history (`proc.sysLog`) from `_start`
+	 * and diverges at this very fork, where it gets 0 and its memory is
+	 * replaced by the parent's fork-time snapshot.
+	 *
+	 * The child's run stops at its first execve (`stopAtExec`): a forked child
+	 * that execs is a *new* process from that point, and the fork's contract
+	 * is that the parent resumes here and the new image runs when the
+	 * scheduler steps it.  A child that exits instead ends here, exactly like
+	 * a vfork child that never execs.
+	 *
+	 * The parent gets the pid.  A process whose history overflowed
+	 * (DIRECT_SYSLOG_MAX) is refused with -ENOSYS and a log line: a fork whose
+	 * child cannot be reconstructed is reported, never faked. */
+	_directFork() {
+		const proc = this.currentProc;
+		if (!proc || !proc.instance) return BigInt(-E.ENOSYS);
+		/* The child's own fork: this is where the replay ends. */
+		if (proc.replay) return this._finishReplayFork(proc);
+		if (proc.sysLogOverflow) {
+			this.log(`[x4d] fork pid=${proc.pid} refused: its ${DIRECT_SYSLOG_MAX}-entry ` +
+				'syscall history overflowed, so a replay child cannot be rebuilt');
+			return BigInt(-E.ENOSYS);
+		}
+		const snap = this._snapshotProcess(proc);
+		const childPid = this.nextPid++;
+		const childSlot = this._allocKernelSlot();
+		/* Same job model as the IR bridge: a direct child of the shell (pid 1
+		 * or a pty holder) is its own process group and takes the terminal;
+		 * a deeper fork inherits the parent's group. */
+		const pane = this._ptyOf(proc);
+		const shellChild = proc.pid === 1 || pane !== null;
+		const childPgrp = shellChild ? childPid : (proc.pgrp || proc.pid);
+		const child = this._createGuestProcess({
+			pid: childPid,
+			ppid: proc.pid,
+			kernelSlot: childSlot,
+			argv: proc.argv,
+			envp: proc.envp,
+			execPath: proc.execPath,
+			startMode: 'normal',
+			forkReturn: 0,
+			pgrp: childPgrp,
+			forePgrp: 0,
+			sid: proc.sid | 0,
+			niceValue: proc.niceValue | 0,
+			personality: proc.personality >>> 0,
+			/* The child's own history starts as the parent's prefix: a
+			 * grandchild replays through both. */
+			sysLog: proc.sysLog.slice(),
+		});
+		/* fork(2) inherits no interval timers and every open descriptor; the
+		 * pair ends gain a reference so the survivor keeps its EOF semantics
+		 * (same rules as the IR bridge above). */
+		child.itimerReal = null;
+		child.pairFds = new Map(proc.pairFds || []);
+		for (const ep of child.pairFds.values()) ep.pair.refs[ep.end] += 1;
+		this.socketpairStats.ends += child.pairFds.size;
+		if (this.fs && this.fs.cwdByPid instanceof Map) {
+			const parentCwd = this.fs.cwdByPid.get(proc.pid);
+			if (parentCwd !== undefined) this.fs.cwdByPid.set(childPid, parentCwd);
+		}
+		/* fork(2) hands the child the parent's descriptors at the same numbers.
+		 * The row cannot be rebuilt by replaying the parent's opens: the VFS
+		 * numbers from a machine-wide pool, so a replayed open(2) gets the
+		 * *next* free number and the child would end up holding two copies of
+		 * one file.  Clone the row instead -- the same kernel call the IR
+		 * bridge makes -- and answer the allocating calls during the replay. */
+		if (this.kernel && this.kernel.exports &&
+			typeof this.kernel.exports.wasm_proc_clone === 'function') {
+			this.kernel.exports.wasm_proc_clone(proc.kernelSlot, childSlot);
+		}
+		proc.children.push(child);
+		child.replay = { log: proc.sysLog, index: 0, snapshot: snap, fromPid: proc.pid };
+		this.log(`[x4d] direct fork parent=${proc.pid} child=${childPid} ` +
+			`replay=${proc.sysLog.length} call(s), snapshot=${snap.bytes.length}B`);
+		/* Run the child through the parent's history now, while the parent is
+		 * stopped inside this syscall: the replay has to see the host state the
+		 * parent saw, and a later step would see a different VFS. */
+		this._stepChild(child);
+		if (shellChild && pane && pane.ctty) {
+			this.fs.ptySetForeground(pane, childPgrp, pane.ctty.sid);
+			proc.forePgrp = childPgrp;
+			this._registerProcessIds(proc);
+		} else if (shellChild) {
+			proc.forePgrp = childPgrp;
+			this._setForeground(childPgrp);
+			this._registerProcessIds(proc);
+		}
+		this.forkCount++;
+		return BigInt(childPid);
+	}
+
+	/* The child's replay reached the fork it was created by: it returns 0 from
+	 * here and continues live.  Its memory becomes the parent's fork-time
+	 * image, which is what fork(2) hands a child even if the replay's own
+	 * reconstruction drifted (a clock, a pid, a random name). */
+	_finishReplayFork(proc) {
+		const rp = proc.replay;
+		proc.replay = null;
+		const snap = rp ? rp.snapshot : null;
+		if (snap) {
+			this._restoreSnapshot(proc, snap);
+			rp.snapshot = null;
+			/* The window table lives inside that image; re-read it so this
+			 * process translates brk/mmap against the rows it now has. */
+			const table = this._readWindowTable(proc.instance);
+			if (table) {
+				proc.windows = table;
+				if (this.currentProc === proc) this.directWindows = table;
+			}
+		}
+		/* From here the child's own execve must stop its run instead of
+		 * replacing the image inside the parent's fork. */
+		proc.stopAtExec = true;
+		this.log(`[x4d] fork replay pid=${proc.pid} reached its fork ` +
+			`(replayed ${rp ? rp.index : 0} call(s) from pid ${rp ? rp.fromPid : '?'}), ` +
+			`image restored from the parent snapshot`);
+		return 0n;
+	}
+
+	/* execve(59) for a direct module: the same host contract as
+	 * `_hostExecve` (shebang resolution included), reached from the syscall
+	 * arm instead of from an in-guest runtime. */
+	_directExecve(path, argv, envp) {
+		const proc = this.currentProc;
+		if (!proc) return BigInt(-E.EINVAL);
+		const script = this._scriptExec(path, argv, envp);
+		if (script) {
+			this.log(`[x4d] direct execve pid=${proc.pid} path=${JSON.stringify(path)} ` +
+				`is a script -> ${JSON.stringify(script.path)} argv=${JSON.stringify(script.argv)}`);
+			throw new GuestExec(script);
+		}
+		this.log(`[x4d] direct execve pid=${proc.pid} path=${JSON.stringify(path)} ` +
+			`argv=${JSON.stringify(argv)}`);
+		throw new GuestExec({ path, argv, envp });
+	}
+
 	_runExec(proc, req) {
 		const oldPid = proc.pid;
 		const oldKernelSlot = proc.kernelSlot;
+		/* Installed program image (docs/x64-installer.md step 5): execve of a
+		 * path the install manifest carries as `kind: "image"` runs *that*
+		 * module.  A path outside the manifest keeps the built-in guest, which
+		 * is what every image without modules has always done.
+		 *
+		 * `/proc/self/exe` is the image that is running: busybox re-execs it to
+		 * dispatch an applet, so an installed program must stay installed
+		 * across that re-exec instead of falling back to the built-in guest. */
+		const target = req.path === '/proc/self/exe' ? (proc.execPath || req.path) : req.path;
+		const installed = this._installedProgramFor(target);
 		const next = this._createGuestProcess({
 			pid: oldPid,
 			ppid: proc.ppid,
@@ -4648,13 +6620,28 @@ export class Runtime {
 			argv: req.argv,
 			envp: req.envp,
 			startMode: 'normal',
-			execPath: req.path,
+			execPath: target,
+			module: installed ? installed.module : null,
 			/* execve keeps pid, process group and session; only the image
 			 * changes. */
 			pgrp: proc.pgrp,
 			forePgrp: proc.forePgrp,
 			sid: proc.sid | 0,
+			niceValue: proc.niceValue | 0,
+			personality: proc.personality >>> 0,
+			/* execve replaces the image, not the history: a direct-module
+			 * child that execs mid-replay keeps walking the same record, and a
+			 * later fork of this process replays everything before it too. */
+			sysLog: proc.sysLog || [],
+			stopAtExec: proc.stopAtExec,
 		});
+		/* The replay state follows the image, so an execve *inside* a replayed
+		 * prefix keeps matching the record against the new image. */
+		next.replay = proc.replay;
+		if (installed) {
+			this.log(`[x4d] exec pid=${oldPid} -> installed image ${target} ` +
+				`(${installed.bytes} B module, sha256 ${installed.entry.moduleSha256 || installed.entry.sha256 || '?'})`);
+		}
 		next.children = proc.children;
 		/* execve(2) disarms interval timers (POSIX: the new image starts with
 		 * none).  `next` is a fresh process record, so it already has no
@@ -4680,6 +6667,227 @@ export class Runtime {
 		this.execCount++;
 		this.log(`[x4d] exec pid=${oldPid} -> argv=${JSON.stringify(next.argv)} (same pid and fd slot)`);
 		return next;
+	}
+
+	/* --------------------------------------------------------------------- */
+	/* Installed modules: execve image + dlopen loader                       */
+	/* (docs/x64-installer.md step 5, docs/x64lang-runtime-loader.md §2.6)   */
+	/* --------------------------------------------------------------------- */
+
+	/** Compiled installed image for an execve path, or null. */
+	_installedProgramFor(path) {
+		if (!this.moduleStore || !path) return null;
+		if (!this._installedPrograms) this._installedPrograms = new Map();
+		if (this._installedPrograms.has(path)) return this._installedPrograms.get(path);
+		let found = null;
+		try {
+			const { entry, bytes } = resolveInstalledModule(this.moduleStore, path);
+			if (entry.kind === 'image' || entry.kind === 'program') {
+				found = { entry, module: new WebAssembly.Module(bytes), bytes: bytes.length };
+			}
+		} catch (err) {
+			/* A path that is not installed is not an error: execve keeps the
+			 * built-in guest.  A path that IS installed but cannot be loaded
+			 * is recorded, never silently ignored. */
+			if (err && err.code !== 'ENOTFOUND' && err.code !== 'ENOSTORE') {
+				this._noteModuleError(path, err);
+			}
+		}
+		this._installedPrograms.set(path, found);
+		return found;
+	}
+
+	_noteModuleError(path, err) {
+		const rec = {
+			path: String(path),
+			code: (err && err.code) || 'EINTERNAL',
+			reason: String((err && err.message) || err),
+		};
+		this.moduleLoadErrors.push(rec);
+		if (this.moduleLoadErrors.length > 32) this.moduleLoadErrors.shift();
+		this.log(`[modules] ${rec.path}: ${rec.reason}`);
+		return rec;
+	}
+
+	/** One WebAssembly.Table per guest, created on first module load. */
+	_sharedTableFor() {
+		if (this._sharedTable) return this._sharedTable;
+		this._sharedTable = new WebAssembly.Table({
+			initial: 16384, maximum: 16384, element: 'anyfunc',
+		});
+		return this._sharedTable;
+	}
+
+	/**
+	 * env.__x64_host_load_module(path_ptr, path_len) -> i64 id
+	 *
+	 * The synchronous host half of the runtime loader: resolve the path from
+	 * the installed manifest, instantiate the `.c6wasm` with the same Memory
+	 * and Table as the calling guest, run its constructor hooks, and hand it
+	 * back through the caller's x64_rtld_register_* append path.  A failure is
+	 * a negative RTLD_REASON_* (x64_rtld.c) plus a readable entry in
+	 * moduleLoadErrors — never a silent 0 and never an ENOENT.
+	 */
+	_hostLoadModule(pathPtr, pathLen) {
+		const proc = this.currentProc || this._initialProcess;
+		const mem = this._guestMemRef ? this._guestMemRef.mem : (proc && proc.memory);
+		const ptr = asU32(pathPtr);
+		const len = asU32(pathLen);
+		const NOTFOUND = -1;   /* RTLD_REASON_NOTFOUND */
+		const BADBYTES = -2;   /* RTLD_REASON_BADBYTES */
+		const LINK = -3;       /* RTLD_REASON_LINK */
+		const INIT = -5;       /* RTLD_REASON_INIT */
+		const NOHOST = -6;     /* RTLD_REASON_NOHOST */
+		const fail = (code, err) => {
+			this._noteModuleError(ptr, err);
+			return BigInt(code);
+		};
+		if (!mem || ptr + len > mem.buffer.byteLength) {
+			return fail(NOTFOUND, new ModuleStoreError('EFAULT', `path ${ptr}+${len} is outside the shared memory`));
+		}
+		const request = new TextDecoder().decode(new Uint8Array(mem.buffer, ptr, len)).replace(/\0.*$/, '');
+		let resolved;
+		try {
+			resolved = resolveInstalledModule(this.moduleStore, request);
+		} catch (err) {
+			return fail(err && err.code === 'ENOBYTES' ? BADBYTES : NOTFOUND, err);
+		}
+		const { entry, bytes } = resolved;
+		if (entry.kind !== 'dso') {
+			return fail(NOTFOUND, new ModuleStoreError('EWRONGRKIND',
+				`${JSON.stringify(entry.path)} is installed as kind "${entry.kind}", not a loadable DSO`));
+		}
+		let module;
+		try {
+			module = new WebAssembly.Module(bytes);
+		} catch (err) {
+			return fail(BADBYTES, new ModuleStoreError('EBADWASM', `not a wasm module: ${err && err.message}`));
+		}
+		const table = this._sharedTableFor();
+		const moduleEnv = {
+			memory: mem,
+			__indirect_function_table: table,
+			...this.guestEnv,
+			__x64_host_load_module: (p, l) => this._hostLoadModule(p, l),
+			__x64_host_unload_module: (id) => this._hostUnloadModule(id),
+		};
+		for (const imp of WebAssembly.Module.imports(module)) {
+			if (imp.kind !== 'function') continue;
+			if (typeof moduleEnv[imp.name] !== 'function' && !(imp.module === 'linux' && imp.name === 'syscall')) {
+				return fail(LINK, new ModuleStoreError('EIMPORT',
+					`module imports ${imp.module}.${imp.name}, which this adapter does not provide`));
+			}
+		}
+		let instance;
+		try {
+			instance = new WebAssembly.Instance(module, {
+				env: moduleEnv,
+				linux: { syscall: this._guestDispatch },
+			});
+		} catch (err) {
+			return fail(LINK, new ModuleStoreError('ELINK', `instantiate failed: ${err && err.message}`));
+		}
+		/* The constructor hooks run in the documented order: reactor ctors
+		 * first, then x64_init_module(0) (the module's own init_array). */
+		try {
+			if (typeof instance.exports._initialize === 'function') instance.exports._initialize();
+			if (typeof instance.exports.x64_init_module === 'function') instance.exports.x64_init_module(0);
+		} catch (err) {
+			return fail(INIT, new ModuleStoreError('EINIT', `module init trapped: ${err && err.message}`));
+		}
+		/* Registration needs a caller that was built with --rtld: the append
+		 * path (x64_rtld_register_*) and a guest window for the symbol names
+		 * (@x64_win_add).  A whole-image guest has neither, and saying so is
+		 * the honest answer — the module IS instantiated, but nothing can call
+		 * into it. */
+		const caller = proc && proc.instance;
+		if (!caller || typeof caller.exports.x64_rtld_register_module !== 'function'
+			|| typeof caller.exports.x64_win_add !== 'function') {
+			return fail(NOHOST, new ModuleStoreError('ENORTLD',
+				`the running guest was not built with --rtld (no x64_rtld_register_module/x64_win_add); ` +
+				`cannot register ${JSON.stringify(entry.path)} for dlopen`));
+		}
+		try {
+			const id = this._nextLoadId++;
+			const base = this._moduleU64(instance, mem, 'x64_module_base');
+			const size = this._moduleU64(instance, mem, 'x64_module_size');
+			const soname = entry.soname || (request.split('/').pop() || request);
+			const namePtr = this._loaderString(caller, mem, request);
+			const sonamePtr = this._loaderString(caller, mem, soname);
+			const got = BigInt(caller.exports.x64_rtld_register_module(
+				BigInt(namePtr), BigInt(sonamePtr), BigInt(base), BigInt(size)));
+			const mod = Number(got);
+			if (!Number.isFinite(mod) || mod < 0) {
+				return fail(-Number(got) || LINK, new ModuleStoreError('EREGISTER',
+					`register_module(${JSON.stringify(request)}) returned ${got}`));
+			}
+			for (const sym of entry.exports || []) {
+				const sptr = this._loaderString(caller, mem, sym.name);
+				const kind = sym.kind === 'object' ? 1n : 0n;
+				const r = BigInt(caller.exports.x64_rtld_register_export(
+					BigInt(mod), BigInt(sptr), BigInt(sym.addr), BigInt(sym.slot), kind));
+				void r;
+			}
+			if (typeof caller.exports.x64_rtld_finish_module === 'function') {
+				caller.exports.x64_rtld_finish_module(BigInt(mod));
+			}
+			this.moduleLoads.set(this._nextLoadId - 1, { entry, instance, memory: mem, id: mod });
+			this.log(`[modules] dlopen ${JSON.stringify(request)} -> id ${mod} ` +
+				`(${bytes.length} B, ${(entry.exports || []).length} export row(s))`);
+			return BigInt(mod);
+		} catch (err) {
+			return fail(LINK, new ModuleStoreError('EREGISTER', `registration failed: ${err && err.message}`));
+		}
+	}
+
+	_hostUnloadModule(idRaw) {
+		const id = Number(BigInt.asIntN(64, BigInt(idRaw)));
+		for (const [key, rec] of this.moduleLoads) {
+			if (rec.id !== id) continue;
+			this.moduleLoads.delete(key);
+			this.log(`[modules] dlclose id ${id} (code and table slots stay, like NODELETE)`);
+			return 0n;
+		}
+		return -1n;
+	}
+
+	/** Read a u64 exported data global from a module instance (its memory offset). */
+	_moduleU64(instance, mem, name) {
+		const g = instance.exports[name];
+		const at = g && typeof g.value === 'number' ? g.value : null;
+		if (at === null) return 0n;
+		return new DataView(mem.buffer).getBigUint64(at, true);
+	}
+
+	/**
+	 * Copy one loader string into a guest window the *caller* can dereference,
+	 * added through its own @x64_win_add (docs/x64lang-runtime-loader.md §1).
+	 * The window is one grown page handed to the guest's address model.
+	 */
+	_loaderString(caller, mem, text) {
+		const LOADER_BASE = 0x30000000;
+		const LOADER_SIZE = 0x10000;
+		if (!this._loaderWindow) {
+			/* The page backing the loader window.  Prefer a grown page (the
+			 * module may declare max > initial); every module of one process
+			 * declares the same initial/max pair, so usually growth is refused
+			 * and the window comes from the top page of the one Memory.  The
+			 * caller's own window rows are checked first: silently overlapping
+			 * one would corrupt that module's image or stack. */
+			const at = loaderPage(caller, mem);
+			const row = Number(caller.exports.x64_win_add(BigInt(LOADER_BASE), BigInt(at), BigInt(LOADER_SIZE)));
+			if (!(row >= 0)) throw new ModuleStoreError('ENOWINDOW', `x64_win_add returned ${row}`);
+			this._loaderWindow = { at, cursor: 0, size: LOADER_SIZE };
+		}
+		const w = this._loaderWindow;
+		const bytes = new TextEncoder().encode(`${text}\0`);
+		if (w.cursor + bytes.length > w.size) {
+			throw new ModuleStoreError('ENOMEM', 'loader string window is full');
+		}
+		new Uint8Array(mem.buffer, w.at + w.cursor, bytes.length).set(bytes);
+		const guestAddr = LOADER_BASE + w.cursor;
+		w.cursor += bytes.length;
+		return guestAddr;
 	}
 
 	/* Release the exiting process's kernel fd row exactly once.  execve keeps
@@ -4914,7 +7122,21 @@ export class Runtime {
 				} else if (mode === 'rewind') {
 					proc.exports.asyncify_start_rewind(proc.asyncBuf);
 				}
-				proc.instance.exports._start();
+				if (typeof proc.instance.exports._start === 'function') {
+					proc.instance.exports._start();
+				} else if (typeof proc.instance.exports.x64_init_module === 'function') {
+					/* Module-mode program: there is no `_start` to call because
+					 * the module has no entry.  The documented reactor order is
+					 * the wasm constructors (`_initialize`, when the linker
+					 * emitted one) and then x64_init_module(0), which runs the
+					 * module's own init_array. */
+					if (typeof proc.instance.exports._initialize === 'function') {
+						proc.instance.exports._initialize();
+					}
+					proc.instance.exports.x64_init_module(0n);
+				} else {
+					throw new Error('guest module exports neither _start nor x64_init_module');
+				}
 			} catch (err) {
 				if (err instanceof GuestExit) {
 					rc = err.code;
@@ -4923,8 +7145,32 @@ export class Runtime {
 					 * and at which instruction, and is what wait4 turns into
 					 * WIFSIGNALED. See _noteGuestStop. */
 					this._noteGuestStop(proc, err.code);
+				} else if (err instanceof GuestSignal) {
+					/* Linux's default action for SIGPIPE/SIGTERM/SIGKILL:
+					 * terminate.  wait4 reports WIFSIGNALED(sig), which is what
+					 * makes `yes | head -n 2` print nothing at all. */
+					const sig = err.sig;
+					proc.termSignal = sig;
+					proc.exitCode = 128 + sig;
+					proc.state = 'done';
+					proc.endNs = Date.now();
+					this._releaseProcessKernelFds(proc);
+					this.log(`[x4d] pid=${proc.pid} terminated by SIG${sig}`);
+					if (proc.pid === 1) this.counters.exitCode = proc.exitCode;
+					return proc.exitCode;
 				} else if (err instanceof GuestExec) {
 					const next = this._runExec(proc, err.req);
+					if (proc.stopAtExec) {
+						/* A forked child of a direct module (see _directFork)
+						 * stops here: execve makes it a *new* process, and the
+						 * fork's contract is that the parent resumes as soon
+						 * as the child has exec'd -- the new image runs when
+						 * the scheduler steps it, never inside the parent's
+						 * fork.  Returning undefined means "still runnable". */
+						this.log(`[x4d] fork child pid=${proc.pid} exec'd; ` +
+							'parent resumes, the new image is scheduled later');
+						return undefined;
+					}
 					const nextRc = this._runProcess(next);
 					proc.exitCode = nextRc;
 					proc.state = 'replaced';
@@ -4985,6 +7231,8 @@ export class Runtime {
 					pgrp: childPgrp,
 					forePgrp: 0,
 					sid: proc.sid | 0,
+					niceValue: proc.niceValue | 0,
+					personality: proc.personality >>> 0,
 				});
 				/* fork(2) does NOT inherit interval timers (POSIX: the child
 				 * starts with all three disarmed, the parent keeps its own).
@@ -5493,6 +7741,10 @@ export class Runtime {
 		this.state.running = true;
 		try {
 			this._activateProcess(this._initialProcess);
+			/* createRuntime's `stdin`: a real pipe on fd 0 instead of the
+			 * console, installed once the initial process's kernel row is
+			 * the selected one (pipe2/dup2 act on that row). */
+			this._installStdinPipe(this._initialProcess);
 			const code = this._runProcess(this._initialProcess) ?? 0;
 			return {
 				exitCode: code & 0xff,
@@ -5574,6 +7826,22 @@ export class Runtime {
 			 * exports (see detectSoftMmu), not proof that every access uses
 			 * the page table. */
 			mmu: mmu && mmu.present ? 'soft' : 'none',
+			/* The direct wasm32 backend's own soft MMU: the module exports its
+			 * window table instead of the runtime's API, so the claim here is
+			 * the table itself (rows, and whether brk/mmap are served from it)
+			 * rather than a runtime capability. */
+			directWindows: this.directWindows
+				? {
+					rows: this.directWindows.rows.map((r) => ({
+						base: `0x${r.base.toString(16)}`,
+						size: `0x${r.size.toString(16)}`,
+						host: `0x${r.host.toString(16)}`,
+						kind: r.kind,
+					})),
+					brk: !!this.directWindows.brk,
+					mmap: !!this.directWindows.mmap,
+				}
+				: null,
 			mmuApi: mmu ? mmu.api.slice() : [],
 			mmuStats: mmu ? mmu.stats : null,
 			mmuRequired: this.requireSoftMmu,

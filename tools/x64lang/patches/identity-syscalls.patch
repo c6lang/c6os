@@ -1,0 +1,115 @@
+# identity-syscalls.patch -- forward getuid/getgid/geteuid/getegid (and the
+# companion getppid/getgroups/getresuid/getresgid) to the linux.syscall import.
+#
+# Symptom (official busybox:1.36.1-uclibc guest, root / default Docker user):
+#   $ busybox id -u
+#   4294967258
+#   4294967258 == 0xFFFFFFDA == -38 == -ENOSYS as an unsigned 32-bit value.
+#   `busybox id` printed `uid=4294967258 gid=4294967258id: can't get groups`,
+#   `busybox whoami` printed `whoami: unknown uid 4294967258`.
+#
+# Root cause was the runtime's own syscall switch, not the host: the lifted
+# uClibc wrapper issues 102/104/107/108 directly, __x64_syscall() had no case
+# for them, and the default arm answered X64_ENOSYS locally.  The number never
+# crossed the linux.syscall import, so neither the adapter (which already had
+# `case 102/104/107/108` -> kernelCall) nor the c6os ABI entry (which already
+# answers 0 for the same four numbers) could ever see the call.  uClibc does
+# not translate a non--1 return into errno, so the raw -38 surfaced as a uid.
+# A syscall trace of `busybox id -u` showed no 102/104/107/108 at the bridge
+# at all; instantiating c6os.wasm directly answered 0 for all four.
+#
+# getppid(110) is forwarded for the same reason (the host has the real ppid),
+# and getgroups(115)/getresuid(118)/getresgid(120) are forwarded with their
+# output pointers mapped, because `id` exits 1 with "can't get groups" when
+# getgroups is missing and a forwarded NULL/size-only call still has to reach
+# the ABI entry that owns the "no supplementary groups" answer.
+#
+# Base: x64_runtime.c sha256
+#   822edc83fed2e1d39f41b39a8223661b466a3fc3a04373e5c7ae9f068cd88691
+# Apply from the x64lang root (the directory holding wasm/):
+#   patch -p1 --no-backup-if-mismatch < <repo>/tools/x64lang/patches/identity-syscalls.patch
+#
+# Verified with the official 43 MB guest (busybox:1.36.1-uclibc):
+#   busybox id -u / id -g           -> 0
+#   busybox id                      -> uid=0(root) gid=0(root)   (rc 0)
+#   busybox whoami                  -> root
+#   sh -c 'id -u; id -g; id; busybox id -u' -> 0 0 uid=0(root) gid=0(root) 0
+--- a/wasm/x64_runtime.c
++++ b/wasm/x64_runtime.c
+@@ -266,6 +266,20 @@
+ #define X64_NR_DUP2          33
+ #define X64_NR_NANOSLEEP     35
+ #define X64_NR_GETPID        39
++/* Single-user identity block.  The lifted uClibc/glibc wrappers of
++ * getuid()/geteuid()/getgid()/getegid()/getppid()/getgroups()/
++ * getresuid()/getresgid() used to fall into the default -ENOSYS arm below:
++ * the call never crossed the linux.syscall import, so the guest saw -38 as
++ * an unsigned uid (busybox `id -u` printed 4294967258).  Forward them to
++ * the canonical entry, which owns the answer (uid/gid 0). */
++#define X64_NR_GETUID       102
++#define X64_NR_GETGID       104
++#define X64_NR_GETEUID      107
++#define X64_NR_GETEGID      108
++#define X64_NR_GETPPID      110
++#define X64_NR_GETGROUPS    115
++#define X64_NR_GETRESUID    118
++#define X64_NR_GETRESGID    120
+ #define X64_NR_CLONE         56
+ #define X64_NR_FORK          57
+ #define X64_NR_VFORK         58
+@@ -4122,6 +4136,55 @@
+ #endif /* X64_ENABLE_FORK */
+ #endif
+ #ifdef X64_LINUX_ABI
++    /* Identity: the canonical entry owns the answer (this guest is the
++     * container's default user, uid/gid 0), so no number here fabricates a
++     * value.  getpid already has its own case above. */
++    case X64_NR_GETUID:
++    case X64_NR_GETGID:
++    case X64_NR_GETEUID:
++    case X64_NR_GETEGID:
++    case X64_NR_GETPPID:
++        return __x64_linux_syscall(nr, 0, 0, 0, 0, 0, 0);
++    case X64_NR_GETGROUPS: { /* getgroups(size, list) */
++        i64 off = 0;
++        if (a1 > 0) {
++            if (a1 > 65536ll)
++                return X64_EINVAL;
++            x64_check_range(a2, a1 * 4);
++            if (a2 == 0 || !x64_out_ok((u64)a2, (u64)(a1 * 4)))
++                return X64_EFAULT;
++            off = linux_offset(x64_out_ptr(a2, a1 * 4));
++        }
++        return __x64_linux_syscall(nr, a1, off, 0, 0, 0, 0);
++    }
++    case X64_NR_GETRESUID:
++    case X64_NR_GETRESGID: { /* three u32 out pointers, NULL allowed */
++        i64 p0 = a1;
++        i64 p1 = a2;
++        i64 p2 = a3;
++        i64 o0 = 0;
++        i64 o1 = 0;
++        i64 o2 = 0;
++        if (p0 != 0) {
++            x64_check_range(p0, 4);
++            if (!x64_out_ok((u64)p0, 4))
++                return X64_EFAULT;
++            o0 = linux_offset(x64_out_ptr(p0, 4));
++        }
++        if (p1 != 0) {
++            x64_check_range(p1, 4);
++            if (!x64_out_ok((u64)p1, 4))
++                return X64_EFAULT;
++            o1 = linux_offset(x64_out_ptr(p1, 4));
++        }
++        if (p2 != 0) {
++            x64_check_range(p2, 4);
++            if (!x64_out_ok((u64)p2, 4))
++                return X64_EFAULT;
++            o2 = linux_offset(x64_out_ptr(p2, 4));
++        }
++        return __x64_linux_syscall(nr, o0, o1, o2, 0, 0, 0);
++    }
+     /* X4d: the BusyBox `uya-agent` builtin issues a host-private syscall;
+      * route it through the single linux.syscall import so the host can run
+      * the prebuilt agent module. */

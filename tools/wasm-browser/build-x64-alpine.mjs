@@ -66,6 +66,7 @@ const FILES = [
   /* page.js + worker.js import the shared firmware container parser for the
    * HUD image upload; it must ship in the same module graph. */
   ['web/image-firmware.mjs', 'web/image-firmware.mjs'],
+  ['web/image-cache.mjs', 'web/image-cache.mjs'],
   ['web/procfs.mjs', 'web/procfs.mjs'],
   ['web/tty-host.mjs', 'web/tty-host.mjs'],
   ['web/net-host.mjs', 'web/net-host.mjs'],

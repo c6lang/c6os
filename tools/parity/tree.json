@@ -1,0 +1,133 @@
+{
+  "epochMs": 1700000000000,
+  "entries": [
+    {
+      "path": "a.txt",
+      "type": "file",
+      "mode": 420,
+      "size": 11,
+      "mtimeMs": 1700000000000,
+      "sha256": "e49c81e2d2f84e259d40e2fb8192f3bcd198b355184845d76d8f58807d0d78ee"
+    },
+    {
+      "path": "a.txt.gz",
+      "type": "file",
+      "mode": 420,
+      "size": 31,
+      "mtimeMs": 1700000000000,
+      "sha256": "ac54e484d323dc4c8161081c4a677e0b7bb10ca93ee75f9cacb06b03a92d5461"
+    },
+    {
+      "path": "b.txt",
+      "type": "file",
+      "mode": 420,
+      "size": 12,
+      "mtimeMs": 1700000000000,
+      "sha256": "87ff44af35b2a16273a7989f0902a7999558dd8f9e4c9f74fb21b9ee33ebe419"
+    },
+    {
+      "path": "bin.dat",
+      "type": "file",
+      "mode": 420,
+      "size": 13,
+      "mtimeMs": 1700000000000,
+      "sha256": "d2a3e6153915d10fe3c821c7b3dcd46480da818868f64b91e69ea9e4b1df5780"
+    },
+    {
+      "path": "colon.txt",
+      "type": "file",
+      "mode": 420,
+      "size": 17,
+      "mtimeMs": 1700000000000,
+      "sha256": "3014fcc909b733d21de6005ced900c175054e2a4118522c88b7d40d237b65f31"
+    },
+    {
+      "path": "dup.txt",
+      "type": "file",
+      "mode": 420,
+      "size": 20,
+      "mtimeMs": 1700000000000,
+      "sha256": "71e78a7329040e274c75d61d21d299f5e33a63d2e98cd519ff943702f2121417"
+    },
+    {
+      "path": "empty.txt",
+      "type": "file",
+      "mode": 420,
+      "size": 0,
+      "mtimeMs": 1700000000000,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "fixture.tar",
+      "type": "file",
+      "mode": 420,
+      "size": 3072,
+      "mtimeMs": 1700000000000,
+      "sha256": "d426c6c806c9acb4ffa089867fcd01d6f159e5aa55f57c5feaa0c7cf919a0011"
+    },
+    {
+      "path": "hard1.txt",
+      "type": "file",
+      "mode": 420,
+      "size": 9,
+      "mtimeMs": 1700000000000,
+      "sha256": "782098b572d2eeed7535a923b8a3b07bf6057b3b6229201f37b46ee47bba6915"
+    },
+    {
+      "path": "hard2.txt",
+      "type": "file",
+      "mode": 420,
+      "size": 9,
+      "mtimeMs": 1700000000000,
+      "sha256": "782098b572d2eeed7535a923b8a3b07bf6057b3b6229201f37b46ee47bba6915",
+      "hardlink": "hard1.txt"
+    },
+    {
+      "path": "link",
+      "type": "symlink",
+      "mode": 511,
+      "target": "a.txt",
+      "mtimeMs": 1700000000000
+    },
+    {
+      "path": "nums.txt",
+      "type": "file",
+      "mode": 420,
+      "size": 9,
+      "mtimeMs": 1700000000000,
+      "sha256": "ea51c8cdc20072b79856e04c7d6da7f2efe8d1144805ae149310f3795be54145"
+    },
+    {
+      "path": "tiny.awk",
+      "type": "file",
+      "mode": 420,
+      "size": 49,
+      "mtimeMs": 1700000000000,
+      "sha256": "7dcf4479ae5521bb44c7700bf0db4e6826259cdb039056f7ee403db022190638"
+    },
+    {
+      "path": "tiny.c",
+      "type": "file",
+      "mode": 420,
+      "size": 29,
+      "mtimeMs": 1700000000000,
+      "sha256": "2ad75d95660563887d8d3f1d0ae1dcf18c2379cbd83a5c72f5ab276351ee6949"
+    },
+    {
+      "path": "tiny.sh",
+      "type": "file",
+      "mode": 493,
+      "size": 23,
+      "mtimeMs": 1700000000000,
+      "sha256": "35f855906107e384586a7b536a8969e03defe2e0d4a60538ece26cedd451c0bb"
+    },
+    {
+      "path": "unsorted.txt",
+      "type": "file",
+      "mode": 420,
+      "size": 20,
+      "mtimeMs": 1700000000000,
+      "sha256": "64112a2c204881f4aac7da9ffd84a2b0412a193ae9b3773cbab04ff947d2b92c"
+    }
+  ]
+}

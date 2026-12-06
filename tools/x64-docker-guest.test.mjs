@@ -14,32 +14,40 @@
  *      /bin/busybox + /bin/sh entries;
  *   4. a dynamic image (alpine:3.22, musl busybox with PT_INTERP) is refused
  *      with the dynamic-ELF message, exit != 0 and NO output file;
- *   5. a static but stripped image (busybox:1.36.1-uclibc) is refused with the
- *      stripped-ELF message (x64lang needs function symbols).
+ *   5. a static but fully stripped image (busybox:1.36.1-uclibc, no .symtab
+ *      and no .dynsym) BUILDS and BOOTS: x64lang synthesises the entry from
+ *      the code (tools/x64lang/patches/stripped-entry.patch), the firmware
+ *      dedupes busybox's hardlinked applets, and `busybox echo hello` /
+ *      `busybox --list` run in the adapter.
  *
- * Why the test image is built locally
- * -----------------------------------
- * The task's original premise — `busybox:1.36` is static — is not true for the
- * published image: docker.io/library/busybox:1.36 is a *dynamically linked*
- * glibc PIE (interpreter /lib64/ld-linux-x86-64.so.2), and the static variants
- * (busybox:1.36.1-musl / -uclibc) are stripped, so x64lang cannot lift them at
- * all (it needs .symtab function symbols).  This test therefore builds one
- * image from a static, unstripped BusyBox ELF that this machine already has
- * from the guest build, with `docker import` (no registry access), and then
- * exercises the whole tool through the normal image-ref path with --no-pull.
+ * Why the first test image is built locally
+ * -----------------------------------------
+ * The unstripped half of the acceptance still needs a static ELF that carries
+ * function symbols, and no published image has one: docker.io/library/busybox
+ * :1.36 is a dynamically linked glibc PIE (interpreter
+ * /lib64/ld-linux-x86-64.so.2), and the static variants (busybox:1.36.1-musl
+ * / -uclibc) are stripped.  This test therefore builds one image from a
+ * static, unstripped BusyBox ELF that this machine already has from the guest
+ * build, with `docker import` (no registry access), and then exercises the
+ * whole tool through the normal image-ref path with --no-pull.  Case 5 uses
+ * the real busybox:1.36.1-uclibc image unchanged — that is the stripped-static
+ * path, which needs no symbols at all.
  *
  * Requirements / environment
  *   - docker (any daemon the CLI can reach), x64lang + its wasm runtime,
  *     clang/wasm-ld for build-guest-fast.sh;
+ *   - for case 5 an x64lang built with
+ *     tools/x64lang/patches/stripped-entry.patch (an older compiler fails the
+ *     lift and the failure hint names the patch);
  *   - a static, unstripped x86_64 BusyBox ELF:
  *       $C6X_TEST_BUSYBOX_ELF, or one of the known build artifacts
  *       (/tmp/tools-parity-bb/busybox-full-lift.elf,
  *        /tmp/argv-env/bb/busybox_unstripped);
  *     or a prepared image: $C6X_TEST_IMAGE (default
  *     c6os/x64-docker-guest-test:static) that is already local.
- *   - alpine:3.22 and busybox:1.36.1-uclibc for the two rejection cases are
- *     used when local; those cases SKIP otherwise.  Nothing is pulled: this
- *     test is offline once the images exist.
+ *   - alpine:3.22 (dynamic refusal) and busybox:1.36.1-uclibc (stripped
+ *     build+boot) are used when local; those cases SKIP otherwise.  Nothing
+ *     is pulled: this test is offline once the images exist.
  *
  * Usage:
  *   node tools/x64-docker-guest.test.mjs            # full run
@@ -460,27 +468,184 @@ async function main() {
 			: bad('dynamic image refused', `exit ${res.status}, file=${fs.existsSync(rejectOut)}, msg=${message.slice(0, 600)}`);
 	}
 
-	/* ---- 5. static but stripped is refused ---------------------------- */
+	/* ---- 5. static but fully stripped builds and boots ---------------- */
+	/* busybox:1.36.1-uclibc has no .symtab and no .dynsym: fix-start-sym.py
+	 * exits 3 on it, the ELF is lifted as-is and x64lang synthesises the
+	 * entries from the code (tools/x64lang/patches/stripped-entry.patch).
+	 * The firmware also proves the hardlink dedupe: every busybox applet is a
+	 * hardlink of the busybox payload, whose owner is the first path of the
+	 * sorted walk (/bin/[ for this image), so a later applet is a 0-byte file
+	 * entry with `hardlink` pointing at that owner and the blob carries the
+	 * bytes once. */
 	const strippedImage = process.env.C6X_TEST_STRIPPED_IMAGE || 'busybox:1.36.1-uclibc';
 	if (!dockerImageLocal(strippedImage)) {
-		skipped('stripped image rejection', `${strippedImage} is not local (docker import / pull it once)`);
+		skipped('stripped build', `${strippedImage} is not local (pull/import it once; this test never pulls)`);
 	} else {
-		const rejectOut = path.join(work, 'reject-stripped.wasm');
-		const res = sh(process.execPath, [TOOL, strippedImage, '--no-pull', '--exe', '/bin/busybox', '--out', rejectOut, '--json'], {
-			timeout: 300000,
-		});
-		const text = `${res.stdout || ''}${res.stderr || ''}`;
-		let payload = null;
-		try {
-			payload = JSON.parse(String(res.stdout));
-		} catch {
-			/* ignore */
+		const strippedWasm = path.join(work, 'stripped.wasm');
+		const strippedFw = path.join(work, 'stripped.c6img.gz');
+		const started = Date.now();
+		const build = sh(process.execPath, [
+			TOOL,
+			strippedImage,
+			'--no-pull',
+			'--exe',
+			'/bin/busybox',
+			'--out',
+			strippedWasm,
+			'--gzip',
+			'--firmware',
+			strippedFw,
+			'--json',
+			'--x64lang',
+			toolchain.bin,
+			'--runtime-dir',
+			toolchain.runtimeDir,
+		], { timeout: BUILD_TIMEOUT_MS });
+		const elapsed = ((Date.now() - started) / 1000).toFixed(1);
+		const stderr = String(build.stderr || '');
+		let strippedSummary = null;
+		let strippedParsed = null;
+		let buildFailure = null;
+		if (build.error && build.error.code === 'ETIMEDOUT') {
+			buildFailure = `timed out after ${BUILD_TIMEOUT_MS}ms`;
+		} else if (build.status !== 0) {
+			let payload = null;
+			try {
+				payload = JSON.parse(String(build.stdout));
+			} catch {
+				/* keep stderr */
+			}
+			buildFailure =
+				`exit ${build.status}${payload?.error ? `: ${payload.error}` : `\n${stderr.slice(-4000)}`}` +
+				(payload?.hints?.length ? `\nhints: ${payload.hints.join(' | ')}` : '');
+		} else {
+			try {
+				strippedSummary = JSON.parse(String(build.stdout));
+			} catch (err) {
+				buildFailure = `build json: ${err.message}: ${String(build.stdout).slice(0, 500)}`;
+			}
 		}
-		const message = payload?.error ?? text;
-		const good = res.status !== 0 && !fs.existsSync(rejectOut) && /stripped|\.symtab|function symbols/i.test(message);
-		good
-			? ok('stripped image refused', `exit ${res.status}, no output; ${message.slice(0, 90)}…`)
-			: bad('stripped image refused', `exit ${res.status}, file=${fs.existsSync(rejectOut)}, msg=${message.slice(0, 600)}`);
+		if (buildFailure) {
+			bad('stripped image builds', buildFailure);
+		} else {
+			strippedSummary.ok === true
+				? ok('stripped build exits 0 with a JSON summary', `${elapsed}s wall`)
+				: bad('stripped build ok flag', JSON.stringify(strippedSummary).slice(0, 400));
+			strippedSummary.exe?.guestPath === '/bin/busybox'
+				? ok('stripped entry is /bin/busybox', strippedSummary.exe.mode)
+				: bad('stripped entry', `got ${JSON.stringify(strippedSummary.exe?.guestPath)} (mode ${strippedSummary.exe?.mode})`);
+			strippedSummary.exe?.elf?.stripped === true &&
+			strippedSummary.exe?.elf?.static === true &&
+			strippedSummary.exe?.elf?.hasSymtab === false &&
+			strippedSummary.exe?.elf?.hasDynsym === false
+				? ok('ELF detected as fully stripped static', `funcSymbols=${strippedSummary.exe.elf.funcSymbols}`)
+				: bad('stripped ELF flags', JSON.stringify(strippedSummary.exe?.elf));
+			strippedSummary.wasm?.bytes > 0 && /^[0-9a-f]{64}$/.test(strippedSummary.wasm.sha256 || '')
+				? ok('stripped wasm written', `${strippedSummary.wasm.bytes} B sha256 ${strippedSummary.wasm.sha256.slice(0, 16)}…`)
+				: bad('stripped wasm written', JSON.stringify(strippedSummary.wasm));
+			fs.existsSync(strippedWasm) &&
+			fs.statSync(strippedWasm).size === strippedSummary.wasm.bytes &&
+			sha256(strippedWasm) === strippedSummary.wasm.sha256
+				? ok('stripped wasm file matches the summary')
+				: bad('stripped wasm file', 'missing or hash mismatch');
+			Array.isArray(strippedSummary.wasm?.imports) && strippedSummary.wasm.imports.includes('linux.syscall')
+				? ok('stripped wasm imports linux.syscall', strippedSummary.wasm.imports.join(' '))
+				: bad('stripped wasm imports', JSON.stringify(strippedSummary.wasm?.imports));
+			strippedSummary.wasm?.gzip && fs.existsSync(`${strippedWasm}.gz`) &&
+			fs.statSync(`${strippedWasm}.gz`).size === strippedSummary.wasm.gzip.bytes
+				? ok('stripped --gzip wrote <out>.gz', `${strippedSummary.wasm.gzip.bytes} B`)
+				: bad('stripped --gzip output', 'missing or size mismatch');
+			strippedSummary.timings?.liftMs > 0 && strippedSummary.timings?.linkMs > 0
+				? ok(
+						'stripped stage timings recorded',
+						`lift ${(strippedSummary.timings.liftMs / 1000).toFixed(1)}s link ${(strippedSummary.timings.linkMs / 1000).toFixed(1)}s`
+					)
+				: bad('stripped stage timings', JSON.stringify(strippedSummary.timings));
+		}
+
+		/* ---- 5b. stripped firmware parses + dedupe -------------------- */
+		if (strippedSummary?.wasm) try {
+			const { parseFirmwareContainer } = await import(pathToFileURL(FIRMWARE).href);
+			const { ImageFs } = await import(pathToFileURL(VFS).href);
+			strippedParsed = parseFirmwareContainer(gunzipSync(fs.readFileSync(strippedFw)));
+			const manifest = strippedParsed.manifest;
+			const bin = manifest.entries.filter((e) => e.path.startsWith('/bin/'));
+			/* The dedupe contract (tools/x64-docker-image.mjs): the payload
+			 * owner is the FIRST path of the sorted walk — for the official
+			 * busybox image that is /bin/[ (it sorts before /bin/busybox), so
+			 * /bin/busybox and /bin/echo are 0-byte hardlink rows pointing at
+			 * it.  /bin/getconf is an independent small file with its own
+			 * bytes, so "one owner" here means one busybox-sized payload. */
+			const owners = bin.filter((e) => e.kind === 'file' && e.bytes > 0);
+			const payloads = owners.filter((e) => e.bytes > 1000000);
+			const owner = payloads[0];
+			const hardlinks = bin.filter(
+				(e) => e.kind === 'file' && e.bytes === 0 && e.offset === 0 && typeof e.hardlink === 'string' && e.hardlink.length > 0
+			);
+			const echo = bin.find((e) => e.path === '/bin/echo');
+			/* ImageFs is what the page and the adapter read a firmware through:
+			 * a hardlink row carries no bytes of its own, so this proves the VFS
+			 * aliases the owner's buffer (stat size and read bytes alike). */
+			const readVfs = (vfs, p) => {
+				const found = vfs.lookup(p);
+				if (found.err !== undefined) throw new Error(`vfs lookup ${p} failed (${found.err})`);
+				if (found.node.kind !== 'file') throw new Error(`vfs ${p} is a ${found.node.kind}, not a file`);
+				return found.node.data;
+			};
+			const vfs = new ImageFs(manifest, strippedParsed.blob);
+			const busyboxBytes = readVfs(vfs, '/bin/busybox');
+			const echoBytes = readVfs(vfs, '/bin/echo');
+			const shBytes = readVfs(vfs, '/bin/sh');
+			const checks = [
+				['/bin/echo is a file with an absolute hardlink', echo?.kind === 'file' && typeof echo.hardlink === 'string' && echo.hardlink.startsWith('/')],
+				['exactly one /bin payload is the busybox ELF (> 1 MB)', payloads.length === 1],
+				["the hardlink row points at the payload owner", owner !== undefined && echo?.hardlink === owner?.path],
+				["the hardlink row keeps the owner's size", echo?.size === owner?.size && echo?.bytes === 0 && echo?.offset === 0],
+				['at least 100 /bin rows are 0-byte hardlinks', hardlinks.length >= 100],
+				["every hardlink row keeps the owner's size", hardlinks.every((e) => e.size === owner?.size)],
+				['ImageFs reads /bin/busybox through the hardlink', busyboxBytes.length > 1000000],
+				['ImageFs /bin/echo aliases /bin/busybox', Buffer.compare(Buffer.from(echoBytes), Buffer.from(busyboxBytes)) === 0],
+				['ImageFs /bin/sh resolves through the hardlink', shBytes.length === busyboxBytes.length],
+				['manifest.blobBytes < 8 MiB (busybox bytes once)', manifest.blobBytes < 8 * 1024 * 1024],
+				['firmware container < 16 MiB', strippedSummary.firmware?.bytes < 16 * 1024 * 1024],
+			];
+			const failed = checks.filter(([, good]) => !good);
+			failed.length === 0
+				? ok(
+						'stripped --firmware parses with hardlink dedupe',
+						`${strippedParsed.meta.entries} entries, owner ${owner.path} ${owner.bytes} B, ` +
+							`${hardlinks.length} hardlink rows, blob ${manifest.blobBytes} B, container ${strippedSummary.firmware.bytes} B`
+					)
+				: bad(
+						'stripped firmware dedupe',
+						`${failed.map(([name]) => name).join('; ')} (owner ${owner?.path} ${owner?.bytes} B, ` +
+							`echo hardlink ${echo?.hardlink}, ${hardlinks.length} hardlink rows, blob ${manifest.blobBytes} B, ` +
+							`container ${strippedSummary.firmware?.bytes} B)`
+					);
+		} catch (err) {
+			bad('stripped firmware parse', String(err?.stack || err).slice(0, 2000));
+		}
+
+		/* ---- 5c. boot the synthesised guest --------------------------- */
+		if (strippedSummary?.wasm && strippedParsed) {
+			const echo = runGuest(strippedWasm, strippedFw, ['busybox', 'echo', 'hello']);
+			if (echo.error) bad('stripped guest echo', echo.error);
+			else if (echo.trap) bad('stripped guest echo', `trap: ${echo.trap}`);
+			else if (echo.rc !== 0) bad('stripped guest echo', `exit ${echo.rc}, out ${JSON.stringify(echo.out)}`);
+			else if (!echo.out.includes('hello')) bad('stripped guest echo', `output ${JSON.stringify(echo.out)}`);
+			else ok('stripped guest runs `busybox echo hello`', `out ${JSON.stringify(echo.out.trim())}, mmu=${echo.mmu}`);
+
+			const list = runGuest(strippedWasm, strippedFw, ['busybox', '--list']);
+			if (list.error) bad('stripped guest --list', list.error);
+			else if (list.trap) bad('stripped guest --list', `trap: ${list.trap}`);
+			else {
+				const names = new Set(list.out.split('\n').map((s) => s.trim()));
+				const wanted = ['sh', 'echo', 'top'].filter((name) => !names.has(name));
+				names.size > 0 && wanted.length === 0
+					? ok('stripped guest runs `busybox --list`', `${names.size} applets incl. sh/echo/top`)
+					: bad('stripped guest --list', `missing ${wanted.join(',')}; out ${JSON.stringify(list.out.slice(0, 400))}`);
+			}
+		}
 	}
 
 	return fail === 0 ? 0 : 1;
@@ -489,7 +654,8 @@ async function main() {
 function reportLocalImages() {
 	console.log('note: prepare a static image with a static, unstripped busybox, e.g.');
 	console.log('      docker import rootfs.tar c6os/x64-docker-guest-test:static');
-	console.log('      (busybox:1.36 is a dynamic glibc ELF; 1.36.1-musl/-uclibc are static but stripped)');
+	console.log('      (busybox:1.36 is a dynamic glibc ELF; 1.36.1-musl/-uclibc are static but stripped,');
+	console.log('       and are covered by case 5 through x64lang stripped-entry synthesis, not by this image)');
 }
 
 let code = 1;

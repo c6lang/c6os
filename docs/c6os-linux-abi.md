@@ -270,6 +270,9 @@ x64 语义，不是 wasm32 asm-generic 语义。
 | 107 | geteuid | 无 | 0 |  |
 | 104 | getgid | 无 | 0 |  |
 | 108 | getegid | 无 | 0 |  |
+| 115 | getgroups | size,list | 组数（0）/ -errno | size<0 → -EINVAL；list 非空时校验 size×4 可写 |
+| 118 | getresuid | ruid,euid,suid | 0 / -errno | 三个可空 u32 输出指针，均写 0 |
+| 120 | getresgid | rgid,egid,sgid | 0 / -errno | 同上 |
 | 186 | gettid | 无 | tid |  |
 | 99 | sysinfo | buf | 0 / -errno | struct sysinfo 112 字节 |
 | 41 | socket | domain,type,protocol | fd / -errno | AF_INET/AF_UNIX；客户端模型，无 listen/accept |
@@ -369,6 +372,45 @@ native 端口（目前是 x86_64）可以比 §4 实现更多调用（例如 `fo
 **原则**：收录一个调用就要能承担它的语义；不能承担的返回 `-ENOSYS`。
 如果某个 Linux 应用依赖 B/C 类能力，它不是“源码改几行”的问题，而是
 c6os 运行时还缺少对应模型。
+
+### 4.2 适配层代答的调用（内核无行，语义由宿主 VFS/进程表提供）
+
+下面的调用在 §4 的表里，但 `wasm_syscall`/`wasm_linux_abi` 目前没有对应
+行：内核会把它们回成 `-ENOSYS`。它们在 `web/x64-alpine/web/adapter.mjs`
+里直接答，答的对象就是内核自己也用的那个 ImageFs（`vfs.mjs`），所以
+`stat(2)`/`statx(2)`/`getdents64(2)`/`read(2)` 看到的是同一份状态，不存在
+两套记账：
+
+| nr | syscall | 适配层实现 |
+|---|---|---|
+| 84 | rmdir | 转成 `unlinkat(AT_FDCWD, path, AT_REMOVEDIR)`，目录非空/不是目录的判定跟内核一致 |
+| 86 / 265 | link / linkat | 在 VFS 表里给同一 inode 增加第二个名字：共享 `ino` 与数据，`st_nlink` 由表里同 `ino` 的行数算出（`nlinkOf`）；`linkat(AT_SYMLINK_FOLLOW)` 跟随源符号链接，`link(2)` 不跟 |
+| 89 | readlink | 等价 `readlinkat(AT_FDCWD, …)`（内核已有 267） |
+| 92 / 93 / 94 / 260 | chown / fchown / lchown / fchownat | 真的改 VFS 节点的 `st_uid`/`st_gid`（`-1` 表示该项不动，同 Linux）；镜像是单 uid（root）模型，所以没有“非 root 改属主”的 EPERM 场景 |
+| 133 / 259 | mknod / mknodat | 建真实表行：`S_IFIFO` 与字符设备（带 `rdev`）。**打开 FIFO 返回 `-ENXIO`**：本 VFS 没有 FIFO 对端模型，把 FIFO 当普通空文件打开就是假成功 |
+| 74 / 75 | fsync / fdatasync | 写(2)已把数据落到表里，没有第二级缓存或页缓存，所以对普通文件/目录回 0；对管道/设备回 `-EINVAL`（Linux 对 FIFO 也是 `EINVAL`） |
+| 140 / 141 | getpriority / setpriority | 进程记录上的 nice 值（`fork`/`execve` 继承），`getpriority` 回 `20-nice`；PRIO_PROCESS/PGRP/USER 都在适配层的进程表上求值 |
+| 135 | personality | 只记录并回旧值。c6os 没有第二套执行域/可执行格式，唯一可观测处是 `uname(2)` 的 `machine`：带 `PER_LINUX32`（0x8）时按 Linux 规则报 `i686`（`linux32 uname -m`）；其他 persona 位没有对应模型，因此不假装生效 |
+| 235 / 261 | utimes / futimesat | 入参是 `struct timeval[2]`（不是 timespec），换算后按 `utimensat(2)` 落 mtime；时间为 NULL 表示“现在” |
+| 63 | uname | 转发内核（内核填满六个字段），适配层只在 `PER_LINUX32` 时改写 `machine` |
+| 280 | utimensat | `UTIME_NOW`/`UTIME_OMIT` 两个哨兵纳秒值按 Linux 处理（`0x3fffffff`/`0x3ffffffe`），不是当作非法 `nsec >= 1e9` |
+
+同时，适配层在三个地方补齐了 Linux 语义，而不是让 guest 自己兜：
+
+- **最低空闲描述符**：`open(2)`/`dup(2)` 返回最低的空闲号。内核的分配器从 3
+  开始，0..2 的空洞永远不复用；而 BusyBox 的 `uniq FILE`/`zcat FILE` 会先
+  `close(0)` 再等 `open` 回 0，然后读 fd 0。适配层把新 fd 下移（内核
+  `dup2` 搬描述符 + `vfs.dupAssign` 同步表项），并用 `fstat(2)` 问内核
+  “这个号空不空”，不做自己的记账。
+- **阻塞式管道 I/O**：内核的 `read`/`write` 对空管道/满管道回 `-EAGAIN`，
+  `poll` 接受 timeout 但立即返回。Linux 这三处都阻塞：适配层用 0 ms 内核
+  poll 重测，每一轮跑其它 runnable 进程（管道对端、命令替换的子进程），
+  再让出宿主时间片（`_schedWaitReady`），上限 `PAIR_BLOCK_MS`，信号可打断。
+- **SIGPIPE**：管道写端没有读者时，Linux 先发 SIGPIPE 再让 `write` 回
+  `-EPIPE`。适配层把信号排进内核，同时因为当前 payload 没有
+  `__x64_host_signal_*` 入口（运行时不取信号），由适配层按默认动作终止该
+  进程（记录成 `termSignal=SIGPIPE`，即 `WIFSIGNALED`），这样 `yes | head -n 2`
+  和真机一样安静退出。
 
 ## 5. 参数与返回的补充规则
 

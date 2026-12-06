@@ -76,6 +76,16 @@ const SUITES = [
 		why: 'the shipped guest really is the 48-applet BusyBox (the manifest is re-checked by check-wasm-provenance)',
 	},
 	{
+		id: 'parity',
+		file: 'tools/x64lang-parity.test.mjs',
+		args: [],
+		/* The docker/image leg builds a 44 MB guest (~20 min cold), so the gate
+		 * keeps it opt-in; run the file without this variable (or run
+		 * `x64lang-parity.mjs run --image ...` by hand) for full coverage. */
+		env: { X64LANG_PARITY_NO_IMAGE: '1' },
+		why: 'native-vs-wasm byte parity (stdout/stderr/rc) for the §6.4 corpus: corpus schema, first-diff formatting, normalization policy, the fixture legs, the default direct backend with its window-table host, and per-case backend declarations',
+	},
+	{
 		id: 'shell-netfs',
 		file: 'web/x64-alpine/tests/check-shell-netfs-node.mjs',
 		args: [],
@@ -105,6 +115,23 @@ const SUITES = [
 		why: 'devfs (/dev/null,/dev/zero,/dev/tty) and the first pty pair; green after the TIOCSCTTY fix',
 	},
 	{
+		id: 'termios36',
+		file: 'web/x64-alpine/tests/check-termios-guest36-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'ioctl(TCGETS/TCSETS) copies the 36-byte kernel uapi struct termios on the ' +
+			'guest side (a 60-byte copy overran the caller and killed the uClibc guest)',
+	},
+	{
+		id: 'getuid',
+		file: 'web/x64-alpine/tests/check-getuid-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'getuid/geteuid/getgid/getegid and getgroups/getresuid/getresgid answer ' +
+			'uid/gid 0 through the guest dispatch (the pinned runtime used to answer ' +
+			'102/104/107/108 with -ENOSYS, so busybox `id -u` printed 4294967258)',
+	},
+	{
 		id: 'vfs-fd',
 		file: 'web/x64-alpine/tests/check-vfs-fd-node.mjs',
 		args: [],
@@ -123,6 +150,63 @@ const SUITES = [
 		file: 'web/x64-alpine/tests/smoke-shell-agent-node.mjs',
 		args: ['--dist', 'web/x64-alpine'],
 		why: 'shell -> uya-agent TUI -> Ctrl-C -> shell on the shipped gz-only agent module',
+	},
+	{
+		id: 'parity-applets',
+		file: 'tools/x64lang-parity-applets.test.mjs',
+		args: [],
+		why: 'all-applet native-vs-wasm parity corpus: 405/405 entries (404 listed + the ' +
+			'multicall busybox applet), an acceptance-tested invocation or a declared ' +
+			'exclusion reason per applet, byte-identical generator output, and the ' +
+			'runner --list/--dry-run interfaces (no docker, no wasm)',
+	},
+	{
+		id: 'parity-fork',
+		file: 'tools/x64lang-parity-fork.test.mjs',
+		args: [],
+		why: 'the direct backend\'s fork/execve/wait4 bridge on the real parity guest: ' +
+			'the replay child resumes with 0 while the parent gets its pid, execve keeps ' +
+			'the pid, wait4 hands the parent the child\'s status, a forked child inherits ' +
+			'the parent\'s descriptors (redirections and pipes included), and ' +
+			'sh -c "cp ... && cat ..." / zcat match native (skips when the ~40 MB guest ' +
+			'is not built)',
+	},
+	{
+		id: 'guest-args',
+		file: 'tools/x64-docker-guest.args.test.mjs',
+		args: [],
+		why: 'x64-docker-guest backend wiring: the direct/ir x64lang argv (both get ' +
+			'--soft-mmu --lift-all; only the direct one bakes --argv), --backend > ' +
+			'$X64LANG_BACKEND > direct precedence, no auto, and the failure-hint classes ' +
+			'(stripped-entry, unsupported instruction, dynamic ELF, stale-x64lang, none) ' +
+			'from stderr fixtures (no docker, no x64lang, no wasm toolchain)',
+	},
+	{
+		id: 'c6app-sign',
+		file: 'tools/c6app-sign.test.mjs',
+		args: [],
+		why: 'c6app signing (§8): canonical digest stability, ed25519/p256 signatures, ' +
+			'trust.d/revoked.d + require/allow-unsigned/strict policy, the artifact tamper ' +
+			'matrix, TOFU key rotation, and the sign->verify CLI round-trip',
+	},
+	{
+		id: 'c6sig',
+		file: 'tools/guest-installer/test-c6sig.mjs',
+		args: [],
+		why: 'C c6os-app verifier (§8): canonical manifest digest byte-identical to the ' +
+			'JSON canonicaliser in tools/c6app-manifest.mjs, attributed ed25519/SHA-256, ' +
+			'trust.d + revoked.d under all three policies, the tamper matrix ' +
+			'(manifest byte, artifact byte, wrong key, unknown keyId, revoked key), ' +
+			'gzip containers and the documented c6os-verify exit codes',
+	},
+	{
+		id: 'x64lang-install',
+		file: 'tools/x64lang-install.test.mjs',
+		args: [],
+		why: 'host installer: ELF classification, NEEDED/SONAME, content-addressed cache hit, ' +
+			'byte-identical manifest, failed[] reasons, /2 firmware round-trip, adapter module store, ' +
+			'c6os-app/1 signature verification + provenance + verify-installed ' +
+			'(hermetic stub translator; real x64lang legs are skipped without X64LANG_BIN)',
 	},
 ];
 

@@ -1,22 +1,34 @@
 # 从 Docker 镜像构建 c6os wasm guest（x64lang）
 
-状态：2026-12-05。工具 `tools/x64-docker-guest.mjs`（本文件是它的说明）。
+状态：2026-12-06。工具 `tools/x64-docker-guest.mjs`（本文件是它的说明）。
 
 一句话：给它一个 x86_64 Docker 镜像引用（或已导出的 rootfs / rootfs tar），
-它解析/导出镜像 → 选中入口 ELF → `fix-start-sym.py` → `x64lang --lift-all
---soft-mmu` → `build-guest-fast.sh` 链接 → 输出 `guest.wasm`（可 `--gzip`），
-并可把同一 rootfs 打成页面可上传的 `.c6img.gz`。
+它解析/导出镜像 → 选中入口 ELF → **默认走 direct 直出**：
+`x64lang --backend=direct --soft-mmu --lift-all --argv …`，一条命令出
+`guest.wasm`（无 LLVM IR、无 wasm-ld）；`--backend=ir` 保留了旧的
+`--lift-all --soft-mmu` → `build-guest-fast.sh` 链接管线（逃生口/对照）。
+同一次运行还能把同一 rootfs 打成页面可上传的 `.c6img.gz`。
+
+两种后端的宿主契约都在本仓库：direct 产物自带地址空间（见 §3.1 窗口表），
+IR 产物走 `x64_runtime.c` 的软 MMU。
 
 ## 1. 用法
 
 ```sh
-# 工作示例：rootfs 的入口是静态、未 strip 的 ELF（§3）→ guest wasm + 页面固件
+# 工作示例（静态 + 完全 stripped）：busybox:1.36.1-uclibc 的 /bin/busybox
+# 既无 .symtab 也无 .dynsym，x64lang 从代码合成入口（编译器需要
+# tools/x64lang/patches/stripped-entry.patch 与 lift-opcode-gaps.patch，见 §3）
+node tools/x64-docker-guest.mjs busybox:1.36.1-uclibc --exe /bin/busybox --no-pull \
+	--out guest.wasm --gzip --firmware guest.c6img.gz \
+	--x64lang <tree>/build/x64lang --runtime-dir <tree>/wasm
+
+# 工作示例（静态未 strip）：rootfs 的入口是静态、带 FUNC 符号的 ELF（§3）
 node tools/x64-docker-guest.mjs --rootfs /tmp/bb-rootfs --exe /bin/busybox \
 	--out guest.wasm --gzip --firmware guest.c6img.gz
 
-# 镜像引用 / URL / 本地镜像 / tar 四种输入，任选其一（入口同样要满足 §3）
+# 镜像引用 / URL / 本地镜像 / tar 四种输入，任选其一
 node tools/x64-docker-guest.mjs ghcr.io/org/static-app:tag --exe /usr/bin/app --json
-node tools/x64-docker-guest.mjs docker://alpine:3.22 --no-pull     # 动态入口 → 被拒绝
+node tools/x64-docker-guest.mjs docker://alpine:3.22 --no-pull     # 动态入口 → 仍被拒绝
 node tools/x64-docker-guest.mjs https://ghcr.io/v2/org/img/manifests/v1.0
 node tools/x64-docker-guest.mjs --image-tar rootfs.tar --no-pull
 
@@ -25,6 +37,15 @@ node tools/x64-docker-guest.mjs --image-tar rootfs.tar --no-pull
 node tools/x64-docker-guest.mjs my-local-image:1.0 --exe /usr/bin/app --json
 node tools/x64-docker-guest.mjs 9bf0751cbb6f --dry-run    # 只解析+导出，看摘要
 ```
+
+静态镜像现在分两种可用形状：入口 ELF **未 strip**（有 `.symtab` 的 FUNC
+符号），或**完全 stripped**（既无 `.symtab` 也无 `.dynsym`）。后者不再被工具
+拒绝，而是把 ELF 原样交给带 `tools/x64lang/patches/stripped-entry.patch` 的
+x64lang，由它从代码合成入口（规则与上限见 §3）；编译器早于该补丁时 lift 会
+失败，`ELIFT` 的提示会点名这个补丁。官方 `busybox:1.36.1-uclibc` 里的 MOVNTI
+另需 `tools/x64lang/patches/lift-opcode-gaps.patch`：它补上 MOVNTI 解码，并把
+未建模的 x87 浮点函数按“x87 FP (unmodelled)”记录原因后跳过（§3/§8）。动态
+镜像（带 `PT_INTERP`）仍被拒绝：运行时没有 ld.so。
 
 主要选项（完整列表见 `--help`）：
 
@@ -91,14 +112,25 @@ docker rm -f <cid>
 # 2) 选 ELF：镜像 Config 的 Entrypoint/Cmd argv[0]，否则候选列表；
 #    rootfs 内解析符号链接（绝不跟随宿主路径）
 readelf -h/-l/-SW/-sW <rootfs>/<exe>                 # 校验 ELF64 / x86-64 / PT_INTERP / 符号
+#    完全没有 .symtab 且没有 .dynsym 的静态 ELF 判定为可 lift（合成入口，§3），
+#    不报 ESTRIPPED；符号表存在但没有 FUNC 条目时才拒绝
 
 # 3) 修入口符号（st_size 为 0 的 _start 用下一个函数符号补长度）
+#    完全 stripped 的 ELF 跳过这一步：没有符号可补，直接把 ELF 复制到稳定路径
 python3 tools/x64lang/fix-start-sym.py <exe> <fixed>
+cp <exe> <fixed>                                     # 仅完全 stripped 的 ELF
 
-# 4) lift
-<tree>/build/x64lang <fixed> --lift-all --soft-mmu -o <work>/guest.ll --stats
+# 4a) 默认：direct 直出（--soft-mmu 两个后端都收；direct 用它自带的窗口表）
+<tree>/build/x64lang <fixed> --backend=direct --soft-mmu --lift-all \
+	--argv <argv0,argv1,...> -o <work>/guest.wasm --stats
+#     direct 模块是自包含的：进程 argv 在构建期烘进初始栈（--argv 逗号分隔、
+#     上限 64 项），envp 固定为 x64lang 的测试环境 ["FOO=bar"]；产物只导入
+#     linux.syscall 与两个诊断桩，导出 memory/_start/__w_win_table。
 
-# 5) 链接（对象缓存 + wasm-ld + post-opt；shell profile）
+# 4b) 旧管线：lift（--backend=ir）
+<tree>/build/x64lang <fixed> --backend=ir --lift-all --soft-mmu -o <work>/guest.ll --stats
+
+# 5) 链接（仅 IR；对象缓存 + wasm-ld + post-opt；shell profile）
 sh tools/x64lang/build-guest-fast.sh --ir <work>/guest.ll --out <work>/guest.wasm \
 	--runtime-dir <tree>/wasm --opt Oz --wait
 # 需要 fork 语义的 shell 客户机再加上 --asyncify（页面当前客户机就是这么做的）
@@ -106,53 +138,136 @@ sh tools/x64lang/build-guest-fast.sh --ir <work>/guest.ll --out <work>/guest.was
 # clang 的行为；`--no-post-opt` 可关，但本工具用默认值，产物更小且确定性更好）
 
 # 6) 固件：manifest+blob → C6XIMG1 容器 → gzip（web/x64-alpine/web/image-firmware.mjs）
-#    manifest.format = c6os-x64-alpine-image/1，blob 按 entry 顺序拼接所有普通文件
+#    manifest.format = c6os-x64-alpine-image/1；同一 inode 的硬链接在 blob 里只存一次
+#    （第一个路径是 owner，后续条目是 hardlink 行，见 §6）
 
 # 7) 安装：cp 到 <dest>.part-<pid> 再 rename
 ```
 
 `fix-start-sym.py` 只用下一步函数符号补 `_start` 的长度（原脚本原地改写；
-本仓库版本改为可给出输出路径，便于“临时名 + rename”原子安装）。
+本仓库版本改为可给出输出路径，便于“临时名 + rename”原子安装）。完全 stripped
+的 ELF 没有符号表，脚本会以 exit 3 退出，因此工具**根本不调用它**：直接把选定
+的 ELF 复制到同一个稳定路径（临时名 + rename）。万一脚本仍以 exit 3 退出（防
+御路径），工具也回退到这次复制，而不是提前失败。
 
 `build-guest-fast.sh` 的 lift 输入路径会被 x64lang **写进 IR**：同一路径才
 有同一 IR、才能命中内容寻址对象缓存。工具因此把修好的 ELF 放在稳定路径
 `/tmp/c6os-x64-docker-guest/elf/<fixer-sha>/<exe-sha16>/guest.fixed.elf`，
 同一镜像第二次构建直接命中缓存（IR → 对象那次约 220 s 的 `-Oz` 编译跳过）。
+stripped 的 ELF 也放在这个路径，只是内容是原 ELF 的副本。
 
-## 3. 静态限制（最重要）
+## 3. 静态限制与 stripped 合成（最重要）
 
 x64lang 把**静态、自包含**的 ELF 提成 wasm；运行时的导入只有
-`linux.syscall` 和 `env.__x64_host_*`，**没有动态加载器/ld.so**。因此：
+`linux.syscall` 和 `env.__x64_host_*`（direct 产物换成 `linux.syscall` +
+`env.__x64_bad_addr`/`env.__x64_trap` 两个诊断桩），**没有动态加载器/ld.so**。
+因此：
 
 - 带 `PT_INTERP` 的 ELF（动态 glibc/musl PIE）被直接拒绝，报错里给出
   interpreter 与 `DT_NEEDED`，并提示 `--allow-dynamic`（只用于观察/调试：
   动态镜像现在多半在 lift 阶段就因 `DT_RELR` 失败；即便 lift 通过，产物
-  也会因为没有 loader 在启动时 trap）。
-- 只有 `.dynsym` 而没有函数符号的“静态 PIE”也无法 lift（没有函数可提）。
-- **完全 stripped 的 ELF 也被拒绝**：x64lang 需要 `.symtab`/`.dynsym` 的
-  `FUNC` 符号来找代码（错误码 `ESTRIPPED`）。
+  也会因为没有 loader 在启动时 trap）。动态仍是唯一的“硬”限制。
+- **完全 stripped 的静态 ELF（既无 `.symtab` 也无 `.dynsym`）可以 lift**：
+  工具接受它，把 ELF 原样交给编译器。x64lang 侧需要两个补丁：
+  `tools/x64lang/patches/stripped-entry.patch`（从代码合成入口，见下）与
+  `tools/x64lang/patches/lift-opcode-gaps.patch`（解码官方镜像用到的
+  MOVNTI `0F C3`，并把未建模的 x87 浮点代码按“x87 FP (unmodelled)”记录
+  原因后跳过）。`busybox:1.36.1-uclibc`（静态 ET_EXEC、无符号表）就是这种
+  形状；stripped 路径已用一个 `objcopy --strip-all` 的静态 BusyBox 端到端
+  验证（§5）。该镜像的 x87 浮点 printf/dtoa 函数不会被 lift：非浮点 applet
+  （`sh`/`ls`/`echo`/`cat`…）照常工作，一旦某个 applet 需要这些函数，运行期
+  以 reason-4/reason-8 trap 结束（§8）。
+- 符号表存在但没有任何 `FUNC` 条目（例如只剩一个空 `.dynsym` 的 static-PIE）
+  仍按 `ESTRIPPED` 拒绝：这种形状既有符号表要校验、又找不到函数边界，工具
+  不做猜测。
 
-现实中的官方镜像基本都踩在上面几条上：
+### stripped 合成规则（x64lang 侧）
+
+补丁只在模块**完全没有 `.symtab`** 时启用（`Elf.has_symtab == 0`），所以未
+strip 的镜像每条既有路径、每条既有诊断都逐字节不变。合成只补“入口类种子”，
+不猜名字、不猜大小：
+
+- 种子来源：`e_entry`、`DT_INIT`/`DT_FINI`、`.init_array`/`.fini_array` 槽位、
+  IFUNC resolver、被物化成立即数的地址、数据表里的函数指针，以及无符号的
+  直接调用目标（`call libc+0x4229a` 这类）。符号路径先跑
+  （`lf_entry_at`/`lf_entry_inside`），有符号的目标永远走不到合成。
+- 种子必须落在可执行段，且不能是 `.plt` stub（PLT 通过 GOT 槽位解析，永不
+  lift）；落在镜像外/`.plt` 上是明确的 lift 错误，不会硬套一个大小。
+- 大小不靠猜：`lf_synth_bounds` 用与“零长度符号”同一条 `lf_bound_linear`
+  线性解码，遇到支配所有直接分支目标的第一条终止指令为止。上界取三者最小值：
+  最近的下一个 `STT_FUNC` 符号、本可执行段末尾、以及
+  `LF_SEED_CAP_BYTES = 8192` 字节 / `LF_SEED_CAP_INSNS = 2048` 条指令。
+- 函数以诊断表已有的匿名名 `sub_<16hex>` 注册，直接调用与重定位按精确地址
+  命中，trap 里也能看到它；之后走普通可达集机制（解码、预扫描、发射、分派），
+  没有第二套解码器。
+- 直接分支的冷块：条件分支可以跳到函数主 `ret` 之后的冷块，但只有
+  `LF_SYNTH_NEAR_MAX = 4096` 字节内的目标才算“函数内边”；更远的跳转按尾转移
+  处理，目标自成新入口。
+- 诚实失败：合成体在 cap 内不终止、解不出指令、跑出所在段，或种子落在镜像外/
+  `.plt` 上，都是**有界诊断**的 lift 错误（带地址和 cap，例如
+  `synthesized seed sub_… at 0x…` + `decode cap`），不会静默产出错误代码。
+  边界猜错时（例如冷块正好在 4 KiB 之外）运行期会以 reason-4/reason-8 trap
+  结束，而不是错得无声。
+
+补丁位于 `tools/x64lang/patches/stripped-entry.patch` 与
+`tools/x64lang/patches/lift-opcode-gaps.patch`，应用与重建方式见
+`tools/x64lang/README.md`。工具侧不探测编译器版本：早于 stripped-entry 的
+x64lang 会在 lift 阶段失败，`ELIFT` 的提示会点名 stripped-entry 补丁（工具
+不另加指令补丁的提示；MOVNTI 的失败信息来自编译器）。
+
+现实中的官方镜像：
 
 | 镜像 / 二进制 | 链接方式 | 符号 | 本管线 |
 | --- | --- | --- | --- |
 | `busybox:1.36`（Docker Hub 当前 tag） | 动态 glibc PIE（`/lib64/ld-linux-x86-64.so.2`） | 有 `.dynsym` | ❌ 动态，拒绝 |
-| `busybox:1.36.1-musl` | static-PIE（无 `PT_INTERP`） | 只剩 1 个空 `.dynsym` | ❌ stripped |
-| `busybox:1.36.1-uclibc` | 静态 ET_EXEC | 无符号表 | ❌ stripped |
+| `busybox:1.36.1-musl` | static-PIE（无 `PT_INTERP`） | 只剩 1 个空 `.dynsym` | ❌ 有符号表但无 FUNC（`ESTRIPPED`） |
+| `busybox:1.36.1-uclibc` | 静态 ET_EXEC | 无符号表（完全 stripped） | ✅ `stripped-entry.patch` + `lift-opcode-gaps.patch`：MOVNTI 已解码；x87 浮点 printf/dtoa 函数按“x87 FP (unmodelled)”跳过，被调用才 trap，非浮点 applet 正常 |
 | `alpine:3.22 /bin/busybox` | 动态 musl（`/lib/ld-musl-x86_64.so.1`） | 无 `.symtab` | ❌ 动态，拒绝 |
 | 项目自建的 BusyBox 1.38.0（zig cc，静态、带调试符号） | 静态 ET_EXEC | `.symtab` 1337 个 FUNC | ✅ 全流程通过 |
 
-所以“任意镜像直接出 c6os wasm”目前只对**入口是静态且未 strip 的 ELF** 的
-镜像成立。对动态镜像，正确路线是 x64lang 的多 DSO 静态绑定
-（`--lib`/`--lib-path` + 解析 `PT_INTERP`/`DT_NEEDED`、支持 `DT_RELR`），
-安排见 `docs/x64lang-dynamic-linking.md`；工具已经预留 `--lib`/`--lib-path`
-透传与 `--allow-dynamic`，但动态 `busybox` 现在会在 lift 阶段因 DT_RELR
-失败，还不是可用产物。
+所以“任意镜像直接出 c6os wasm”今天对两类镜像成立：入口是**静态且未 strip**
+的 ELF，或入口是**静态且完全 stripped** 的 ELF（后者需要带
+`stripped-entry.patch` 的 x64lang，官方 busybox 这种用到 MOVNTI/x87 的形状还要
+`lift-opcode-gaps.patch`；`busybox:1.36.1-uclibc` 即此类，实测见 §5）。对动态
+镜像，正确路线仍是 x64lang 的多 DSO 静态绑定（`--lib`/`--lib-path` + 解析
+`PT_INTERP`/`DT_NEEDED`、支持 `DT_RELR`），安排见
+`docs/x64lang-dynamic-linking.md`；工具已经预留 `--lib`/`--lib-path` 透传与
+`--allow-dynamic`，但动态 `busybox` 现在会在 lift 阶段因 DT_RELR 失败，还不是
+可用产物。
+
+## 3.1 direct 产物的地址空间（窗口表）
+
+direct 后端不做 1:1 映射，也没有 `x64_runtime.c`：它在产物里写一张窗口表
+（导出全局 `__w_win_table`，i64）。表头是 `u32 count, u32 spare`，接着每行
+24 字节 `{i64 base, i64 size, i32 host, i32 kind}`；`kind` 0=后端 scratch、
+1=镜像、2=普通 RAM、3=mmap、4=brk。`busybox:1.36.1-uclibc` 的 7 行实测：
+
+```
+k0 base=0x100              size=0xf00      host=0x0        | k1 base=0x400000 size=0x11e000 host=0x10000
+k4 base=0x4000000          size=0x400000   host=0x12e000   | k2 base=0x6000000 size=0x10000 host=0x52e000
+k2 base=0x20000000         size=0x100000   host=0x53e000   | k3 base=0x80000000 size=0x1000000 host=0x63e000
+k2 base=0x7fffff010000     size=0x801000   host=0x163e000
+```
+
+宿主要么按行翻译、要么明确报错，**不能假设 guest VA == 线性偏移**：
+
+- 发射器已把 `WM_SYS_PTR` 里的 syscall（0/1/2/4/5/6/16/21/63/79/82/83/84/87/
+  89/90/92/96/160/228/257/258/262/318）的缓冲参数**预先翻成线性偏移**，宿主
+  必须原样使用；其余 syscall 的地址是 guest VA，必须过窗口表（`tools/x64lang-parity.mjs`
+  的 `translateGuestAddr`、`web/x64-alpine/web/adapter.mjs` 的 `_directOffset`）。
+- `brk(12)`/`mmap(9)` 由宿主从 kind-4/kind-3 行里 bump 分配（direct 产物在
+  客户机内没有堆管理器）；`mprotect/munmap` 是 no-op；没有对应行时返回
+  `-ENOSYS`，不猜。
+- 越界读/写走 `env.__x64_bad_addr`，结构性 trap 走 `env.__x64_trap`；两者都
+  以 `x64lang: bad guest address …` / `guest trap at …` 进入宿主的 trap 台账
+  （退出码 134/132），与 IR 路径同一套诊断口径。
 
 ## 4. 产物与页面
 
-- `guest.wasm`（+ `.gz`）：c6os wasm 客户机。导入应为
-  `linux.syscall` + 若干 `env.__x64_host_*`；软 MMU 导出 `x64_mmu_*`。
+- `guest.wasm`（+ `.gz`）：c6os wasm 客户机。IR 产物的导入是
+  `linux.syscall` + 若干 `env.__x64_host_*`、导出 `x64_mmu_*`；direct 产物导入
+  `linux.syscall` + `env.__x64_bad_addr`/`env.__x64_trap`，导出
+  `memory`/`_start`/`__w_win_table`（窗口表见 §3.1）。
 - `<firmware>.c6img.gz`：与 `tools/x64-docker-image.mjs` 完全相同的容器
   （`C6XIMG1\n` + u32 LE manifest 长度 + manifest JSON + blob，再 gzip）。
   页面 `web/x64-alpine/index.html` 的 **upload image** 按钮接受
@@ -187,13 +302,59 @@ override）尚未接入上传 UI，是后续项。本工具产出的 wasm + `.c6
 输出 `hello`（rc=0，`mmu=soft`，无 trap）；`busybox --list` 输出 48 个 applet，
 含 `sh`/`echo`/`top`。
 
+### 完全 stripped 的实测（2026-12-06）
+
+把同一个项目 BusyBox 用 `objcopy --strip-all` 去掉全部符号（335,688 B，
+既无 `.symtab` 也无 `.dynsym`），走 `--rootfs` 全流程：
+
+| 阶段 | 冷启动 | 说明 |
+| --- | --- | --- |
+| 解析/选 ELF | 0.02 s | `stripped: true`、`funcSymbols=0`、`static: true` |
+| `fix-start-sym.py` | 跳过 | 无符号表可补：ELF 原样复制到稳定路径 |
+| lift（合成入口） | 12.2 s | IR ≈189.8 MB，`functions=1220 instructions=154246` |
+| 链接（`-Oz`，IR→对象，冷） | 500.1 s | 对象 51.0 MB；post-opt `wasm-opt` 29.3 s |
+| 产物 | 18,682,765 B wasm | `sha256 401b1f93b1fb10bb…`；`gzip -9` 2,719,035 B |
+| 固件（该 rootfs 用符号链接做 applet） | 0.03 s | 56 entries，blob 327.8 KB，`.c6img.gz` 204,324 B |
+
+同一个 wasm 在 adapter 里实测：`busybox echo hello` → `hello`（rc=0、无 trap、
+`mmu=soft`），`busybox --list` 48 个 applet 含 `sh`/`echo`/`top`——stripped 静态
+ELF 从“校验 → 合成 lift → 链接 → 固件 → 启动”整条路径都已跑通。
+
+官方 `busybox:1.36.1-uclibc` 也走同一条路径（`stripped: true`、跳过 fixer、
+直接 lift），但需要 `stripped-entry.patch` + `lift-opcode-gaps.patch`：MOVNTI
+已能解码，未建模的 x87 浮点 printf/dtoa 函数被记录原因并跳过；非浮点 applet
+（`sh`/`ls`/`echo`/`cat`/`top`…）正常，浮点 applet 调用到这些函数时以
+reason-4/reason-8 trap 结束。
+
+### 默认路径（direct 直出）实测（2026-12-06）
+
+本地镜像 `busybox:1.36.1-uclibc`（`7dbefae33a21`），命令只加输出路径，backend
+用默认值：
+
+```sh
+node tools/x64-docker-guest.mjs busybox:1.36.1-uclibc \
+	--out guest.wasm --firmware guest.c6img.gz --json
+```
+
+| 项 | 实测 |
+| --- | --- |
+| 端到端 | **20.3 s**（`resolve 32 ms` / `export 158 ms` / `select 21 ms` / `inspect 90 ms` / `firmware 76 ms` / `install 19 ms`；`linkMs = 0`，没有 IR、没有 wasm-ld） |
+| x64lang | `--backend=direct --soft-mmu --lift-all --argv sh`；`stats backend=direct funcs=3935 instructions=273986 unsupported_insns=0` |
+| 产物 | `guest.wasm` 39,514,983 B（`--argv busybox,echo,hello` 时；默认 `sh` 时 39,514,951 B，`sha256 21dca53c…`），`.c6img.gz` 767,191 B（440 entries、blob 1,227,520 B） |
+| 启动（`--argv busybox,echo,hello`） | adapter + `c6os.wasm`：`echo hello` → `hello\n`（rc 0，trap 台账为空，窗口表 7 行见 §3.1）；`busybox --list` → 404 行 / 2,777 B |
+| 启动（默认 `--argv sh`） | trap `reason 2 (divide error)` @ `0x4035c2`（x64lang `tests/direct_host.mjs` 得到同一结果）——A2（`div` 形态）缺口，已登记 |
+
+对比同一镜像的 IR 路径（§5 表：lift 7–12 s + 链接 220–500 s + post-opt 25–29 s），
+direct 把端到端从**分钟级**压到 **20 s**，产物是 IR 的 2–4 倍大（39.5 MB vs
+9.9/18.7 MB）：尺寸换时间，页面按需 gzip 后 767 KB。
+
 ## 6. 验收测试
 
 ```sh
 node tools/x64-docker-guest.test.mjs
 ```
 
-测试做 13 项断言（本地镜像、不联网）：
+测试按以下断言分组（本地镜像、不联网）：
 
 1. 构建一个静态、未 strip 的 BusyBox 镜像（`docker import`，`CMD ["sh"]`），
    走完整镜像引用路径（`--no-pull`）：
@@ -206,8 +367,28 @@ node tools/x64-docker-guest.test.mjs
    `busybox --list` 含 `sh`/`echo`/`top`；
 4. 动态镜像（`alpine:3.22`，本地存在时）被拒绝：非 0 退出、无输出文件、
    错误信息含 dynamic/PT_INTERP 与 `--allow-dynamic` 提示；
-5. 静态但 stripped 的镜像（`busybox:1.36.1-uclibc`，本地存在时）被拒绝：
-   非 0 退出、无输出文件、错误信息指出缺少符号表/函数符号。
+5. 静态但完全 stripped 的镜像（`busybox:1.36.1-uclibc`，本地存在时）**构建并
+   启动**：构建退出 0、`summary.ok === true`、`exe.guestPath === '/bin/busybox'`、
+   `exe.elf.stripped === true`，wasm 字节/sha 与 `linux.syscall` 导入一致、
+   `--gzip` 写出；`--firmware` 解析后 `/bin/echo` 是 `kind: 'file'` 且带非空
+   绝对 `hardlink`，hardlink 行指向“排序后第一次出现”的 payload owner，0 字节
+   窗口、`size` 等于 owner 的大小；`ImageFs` 读 `/bin/busybox` 得到 > 1 MB，
+   读 `/bin/echo` 与 `/bin/busybox` 字节完全相同，`/bin/sh` 也能解析；
+   `manifest.blobBytes < 8 MiB`、`.c6img.gz` 容器 `< 16 MiB`；最后在 adapter 里
+   跑 `busybox echo hello`（rc 0、无 trap、输出含 `hello`）与 `busybox --list`
+   （含 `sh`/`echo`/`top`）。
+
+固件硬链接去重契约（打包器侧）：按路径排序遍历，同一 inode 的**第一个**路径
+是 payload owner（`kind: "file"`，带真实 `offset`/`bytes`）；后续条目保留
+`kind: "file"`，增加 `hardlink: "<owner 的绝对路径>"`，并带
+`offset: 0, bytes: 0, size: <owner 大小>`；blob 里字节只出现一次。官方
+`busybox:1.36.1-uclibc` 排序后第一次出现的是 **`/bin/[`**（它排在
+`/bin/busybox` 前面），所以 `/bin/busybox`、`/bin/echo`、`/bin/sh` 都是
+`hardlink: "/bin/["` 的 0 字节行；406 个 `/bin` 条目里 405 个共享该 inode
+（1 个 owner + 404 个 hardlink 行），另有独立的 `/bin/getconf`（81,536 B）也是
+payload owner。去重前每个硬链接各存一遍约 **464 MB**（405 × 1,145,088 B），
+去重后 blob 1,227,520 B，`.c6img.gz` 远小于 16 MiB。`ImageFs` 在构造时把
+hardlink 行的 data 别名到 owner，因此 `stat`/`read` 看到的是 1,145,088 B。
 
 可调环境变量：`X64LANG_BIN`（=`X64LANG`/`C6X_X64LANG`）、
 `X64LANG_RUNTIME_DIR`（=`C6X_RUNTIME_DIR`）、`C6X_TEST_BUSYBOX_ELF`（静态未
@@ -217,22 +398,27 @@ import 好的镜像）、`C6X_TEST_DYNAMIC_IMAGE`/`C6X_TEST_STRIPPED_IMAGE`、
 `C6X_GUEST_WORK`/`TMPDIR`（工作目录）、`C6X_GUEST_TIMEOUT_MS`、
 `C6X_BUILD_TIMEOUT_MS`。
 
-本机 2026-12-05 的两次实测：冷启动（首次编译 IR）**254.0 s**，同镜像第二次
-**35.4 s**（13/13 PASS；`lift 7.0 s`、`link 27.9 s`，其中 25–27 s 是 post-opt
-`wasm-opt`）。选哪个 BusyBox ELF 由 `C6X_TEST_BUSYBOX_ELF` 决定，产物
-字节只对同一 ELF 可复现；想稳定命中缓存就把该变量钉死。
+本机 2026-12-05 未 strip 路径的两次实测：冷启动（首次编译 IR）**254.0 s**，
+同镜像第二次 **35.4 s**（`lift 7.0 s`、`link 27.9 s`，其中 25–27 s 是 post-opt
+`wasm-opt`）。加入 stripped 用例后断言分组变多，PASS 条数以实际输出为准；选哪个
+BusyBox ELF 由 `C6X_TEST_BUSYBOX_ELF` 决定，产物字节只对同一 ELF 可复现，
+想稳定命中缓存就把该变量钉死。
 
 没有 x64lang、docker 或静态 ELF 时，相关段落打印 `SKIP` 并以 0 退出；有断言
 失败时退出 1。首次运行会编译 98 MB IR（约 4 分钟，缓存到
-`~/.cache/x64lang-wasm`），之后同一镜像秒级 relink。
+`~/.cache/x64lang-wasm`），之后同一镜像秒级 relink。stripped 用例还需要
+`stripped-entry.patch`（+ 该镜像的 `lift-opcode-gaps.patch`）的 x64lang。
 
 ## 7. 失败模式速查
 
 | 现象 | 原因 / 处理 |
 | --- | --- |
 | `dynamic ELF (PT_INTERP …)` | 镜像入口是动态可执行文件；换静态镜像，或 `--exe` 指到 rootfs 里的静态程序 |
-| `the ELF is stripped (no .symtab/.dynsym)` | 换未 strip 的构建；官方 busybox 全部不可用 |
-| `ELF has no .symtab (stripped)`（fix-start-sym） | 同上（工具在符号预检后一般已经先报错） |
+| `the symbol table has no FUNC entries` | 有符号表但没有任何函数（例如只剩空 `.dynsym` 的 static-PIE）：工具不做合成；换未 strip 的构建或换镜像 |
+| `x64lang lift failed …` + 提示 `stripped-entry.patch` | 编译器早于 stripped 合成补丁：按 `tools/x64lang/README.md` 应用 `tools/x64lang/patches/stripped-entry.patch` 并重建 x64lang |
+| `does not decode … unsupported two-byte opcode 0x0f c3` | 编译器早于 `lift-opcode-gaps.patch`（不认 MOVNTI）：按 `tools/x64lang/README.md` 应用 `tools/x64lang/patches/lift-opcode-gaps.patch` 并重建 |
+| 浮点 applet（如 `awk`/`bc`）trap，reason 4/8 | 该函数是未建模的 x87 浮点代码，编译期按“x87 FP (unmodelled)”记录原因并跳过；非浮点 applet 不受影响，只有真调用到它才 trap（不会静默出错） |
+| `synthesized seed sub_… at 0x…` / `decode cap` | 合成体在 `LF_SEED_CAP_BYTES`/`LF_SEED_CAP_INSNS` 内没有终止，或种子落在镜像外/`.plt` 上；这是有界诊断（带地址与 cap），不是静默错误 |
 | `x64lang lift failed … DT_RELR is not supported` | 动态镜像的已知缺口，见 `docs/x64lang-dynamic-linking.md` |
 | `cache lock busy` | 另一个大链接持有 `build-guest-fast.sh` 的锁；工具默认 `--wait` 排队 |
 | `ENOSPC`（`work dir: only … free`） | `/tmp` 太小；设 `C6X_GUEST_WORK`/`TMPDIR` 到更大的盘，或清理临时文件 |
@@ -245,9 +431,20 @@ import 好的镜像）、`C6X_TEST_DYNAMIC_IMAGE`/`C6X_TEST_STRIPPED_IMAGE`、
 
 - 动态镜像：多 DSO（`PT_INTERP`/`DT_NEEDED`/`DT_RELR`）尚未实现，见
   `docs/x64lang-dynamic-linking.md`。
-- stripped 静态二进制：没有函数符号就无法 lift，暂无 objdump 反推函数的
-  自动路径。
+- stripped 合成的边界是启发式的：直接分支的冷块只在 `LF_SYNTH_NEAR_MAX`
+  （4 KiB）内算函数内边，更远的冷块会自成入口；一旦在冷块中段进入，运行期会
+  以 reason-4/reason-8 trap 结束。合成体本身如果无法在
+  `LF_SEED_CAP_BYTES`/`LF_SEED_CAP_INSNS` 内定界，是明确的 lift 错误并报出
+  地址与 cap（见 §3），不会静默产出错误代码。
+- 未建模的 x87 浮点：`lift-opcode-gaps.patch` 只补 MOVNTI 解码；x87 浮点算术
+  整体不在 lift 模型里，相关函数（官方 busybox 的 printf/dtoa 路径）在编译期
+  被记录为“x87 FP (unmodelled)”并跳过，被调用时以 reason-4/reason-8 trap
+  结束；非浮点 applet 不受影响。
 - 页面 guest override：上传 `.c6img.gz` 只替换文件系统，不能替换客户机
   wasm；页面尚未提供 guest 上传/选择。
+- direct 产物的 `argv` 是**构建期**烘死的（`x64lang --argv a,b,c`，逗号分隔、
+  上限 64 项），`envp` 固定为 x64lang 的测试环境 `["FOO=bar"]`（x64lang 侧尚无
+  `--env`）：要跑哪个 applet 就在构建时给哪个 argv，运行时换 argv 不会生效。
+  另外 `busybox sh` 目前会走到 A2 的 `div` 缺口（`reason 2 (divide error)`）。
 - 固件打包在内存里拼 blob（与 `tools/x64-docker-image.mjs` 相同限制），
   超大镜像请配合 `--max-bytes`。

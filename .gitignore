@@ -15,6 +15,12 @@ build/
 __pycache__/
 .cache/
 port/s3/wifi_creds_local.h
+# tools/x64-docker-guest.mjs writes a ~43 MB guest.wasm and its provenance
+# stamp (guest.wasm.stamp.json) into the current directory by default.  They
+# are build products: a guest kept for inspection belongs in /tmp or
+# ~/c6x-guests, never in the tree.
+guest.wasm
+guest.wasm.stamp.json
 
 # web/x64-alpine is the deployable GitHub Pages source: its prebuilt wasm
 # binaries live under build/ and the Alpine image blob is image/image.bin.

@@ -268,27 +268,54 @@ post-link `wasm-opt`）；shell `-O1` 比 `-Oz` 只大 1.07 % 却快 42 s。
   （sha256 `e17a82e4…`）；漏掉它会多出 ~44 KB name section、代码大约 +7 %。
 - 逐字节比较要求**输出文件名相同**：`wasm-ld` 会把输出名写进 name 段。
 
+并行度：脚本的锁按**构建 key**（IR 内容 sha256 + salt `CLANG_ID|OPT|DEFS|PROFILE|SPLIT`）
+分片，与对象/拆分缓存同一个 key（`$CACHE/.build-<ir-sha>-<salt>.lock`），不再是一把全局
+`$CACHE/.build.lock`。因此两个不同 guest 可以同时构建，各自的 `opt` / `llvm-split` /
+`clang` 阶段真正并行：
+
+```sh
+# 不同 --ir、不同 --out、同一 --cache-dir：两份 IR 的编译阶段并行
+tools/x64lang/build-guest-fast.sh --ir busybox.ll --out bb.wasm \
+    --opt O1 --split 8 --jobs 8 --cache-dir /tmp/xc --wait &
+tools/x64lang/build-guest-fast.sh --ir uya-agent-hostargv.ll --out agent.wasm \
+    --agent --opt O1 --split 16 --jobs 8 --cache-dir /tmp/xc --wait &
+wait
+```
+
+同一份 IR + 同一 salt（同 `--opt`/`--split`/profile/clang）的两个调用仍然串行：后到者
+在 `--wait` 下等锁，然后命中 `split-$IR_SHA-$SALT/.ok`；`--force` 则在锁内重编。
+
+代价是内存要自己算：旧全局锁挡的是峰值 RSS 而不是并发正确性，现在并发 N 个大链接会把
+峰值乘 N（实测 415 MB 的 IR 在 `--split 16 --jobs 16` 下同时跑 16 个 clang），同时起
+多个 guest 时把并发 `--jobs` 之和压到机器内存允许的范围。
+
 另外提供 `mtime.py`（本机没有 `/usr/bin/time`，它报单进程与整树峰值 RSS）。
 
 ## 从 Docker 镜像构建 guest：`tools/x64-docker-guest.mjs`
 
 镜像引用（docker.io/ghcr / `docker://` / `/v2/...` manifest URL）或 `--rootfs` /
-`--image-tar` → 选入口 ELF（`readelf` 校验 ELF64/x86-64，拒绝 `PT_INTERP` 动态 ELF 与
-stripped 二进制）→ `fix-start-sym.py` → `x64lang --lift-all --soft-mmu` →
-`build-guest-fast.sh` → `guest.wasm`（可 `--gzip`），并可把同一 rootfs 打成页面可上传的
-`.c6img.gz`（`--firmware`）。同一入口 ELF 的修符号产物放在稳定路径，第二次构建直接命中
-对象缓存（跳过 IR 的 `-Oz` 编译）。
+`--image-tar` → 选入口 ELF（`readelf` 校验 ELF64/x86-64，拒绝 `PT_INTERP` 动态 ELF；
+**完全 stripped 的静态 ELF 接受**）→ `fix-start-sym.py`（stripped 则跳过，原样复制到
+稳定路径）→ `x64lang --lift-all --soft-mmu` → `build-guest-fast.sh` → `guest.wasm`
+（可 `--gzip`），并可把同一 rootfs 打成页面可上传的 `.c6img.gz`（`--firmware`，硬链接
+条目只存一份字节）。同一入口 ELF 的修符号产物放在稳定路径，第二次构建直接命中对象缓存
+（跳过 IR 的 `-Oz` 编译）。
 
 ```sh
-# 入口必须是静态且未 strip 的 ELF（官方 busybox/alpine 不满足，见 docs）
+# 静态、未 strip：原路径
 node tools/x64-docker-guest.mjs ghcr.io/org/static-app:tag --exe /usr/bin/app \
+    --out guest.wasm --gzip --firmware guest.c6img.gz
+# 静态、完全 stripped（无 .symtab/.dynsym）：需要带 stripped-entry.patch 的 x64lang
+node tools/x64-docker-guest.mjs busybox:1.36.1-uclibc --exe /bin/busybox \
     --out guest.wasm --gzip --firmware guest.c6img.gz
 node tools/x64-docker-guest.mjs --rootfs /tmp/bb-rootfs --exe /bin/busybox
 node tools/x64-docker-guest.test.mjs     # 端到端断言（adapter 里真跑 echo / --list）
 ```
 
-用法、静态限制（官方 busybox/alpine 二进制要么动态要么 stripped）、实测计时与页面上传
-的配合见 `docs/x64lang-docker-guest.md`。
+动态镜像（`PT_INTERP`）仍被拒绝；静态 stripped 只要求编译器带
+`stripped-entry.patch`（入口合成）和 `lift-opcode-gaps.patch`（官方 uclibc busybox 的
+MOVNTI 等编码；未建模的 x87 浮点函数按 `--lift-all` 跳过并在调用时 trap）。用法、
+静态限制、实测计时与页面上传的配合见 `docs/x64lang-docker-guest.md`。
 
 ## 信号引擎补丁（`signal-engine.patch`）
 
@@ -428,3 +455,132 @@ i64 __x64_host_fd_ready(i64 fd, i64 events);  /* 非阻塞探活 */
 `web/x64-alpine/web/adapter.mjs`：接受四条 import，并在
 `_runProcessInner` 里跑 `pick → prep → start_rewind → _start()` 循环）见
 `docs/x64lang-smp.md` §7；默认页面 guest 不 import 它们，因此现状不受影响。
+
+## stripped 静态 ELF 合成补丁（`stripped-entry.patch`）
+
+一句话：模块**完全没有 `.symtab`**（官方 `busybox:1.36.1-musl/-uclibc` 这类静态、
+strip 过的镜像）时，不再以 `ELF has neither .symtab nor .dynsym` 拒绝，而是从代码
+本身合成闭集 lift 需要的函数入口。有 `.symtab` 的镜像每条既有路径、每条既有诊断
+**逐字节不变**（唯一例外是"无符号直接调用目标"的 callseed 规则，见下）。
+
+补丁 1 616 行，sha256 `a8d5f6c9a6913214e8fccc21e602a753003c038a886bbdd43e641c30af932db9`，
+12 个文件：
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/x64/elf.c6` | `Elf.has_symtab`；没有符号表不再算解析错误（0 个符号） |
+| `src/x64/lift/discover.c6` | `lf_synth_seed`/`lf_synth_bounds`/`lf_bound_linear`：合成入口、直接调用、地址物化、数据表函数指针；`0f c6`（shufps）的 `--lift-all` 跳过 |
+| `src/x64/lift/{driver,initfini,plt,scan}.c6` | 常量与各 seed 点接线；stripped 的数据表指针扫描 |
+| `src/x64/lift/tests.c6`、`tests/run.sh`、`tests/fixtures/callseed*.c` | 新增 legs：有符号目标不合成、无符号直接调用目标合成且逐地址唯一、无终止指令的种子在 cap 处停下 |
+| `src/x64/link/{deps,synth}.c6` | 顺带记录的无版本库名别名（`libc.so` ↔ `libc.musl-x86_64.so.1`） |
+
+合成规则（细节见补丁注释与 `docs/x64lang-docker-guest.md` §3）：
+
+- 种子：`e_entry`、`DT_INIT`/`DT_FINI`、`.init_array`/`.fini_array` 槽位、
+  IFUNC resolver、物化成立即数的地址、数据表里的函数指针，以及无符号的直接调用
+  目标。符号路径（`lf_entry_at`/`lf_entry_inside`）先跑，有符号的目标不会走到合成。
+- 大小不猜：`lf_synth_bounds` 用与"零长度符号"同一条线性解码走到第一个支配全部
+  已见分支目标的终止指令；上界取最近的下一个 `STT_FUNC`、所在可执行段末尾、
+  `LF_SEED_CAP_BYTES = 8192`、`LF_SEED_CAP_INSNS = 2048` 的最小值。条件分支只有
+  落在 `LF_SYNTH_NEAR_MAX = 4096` 内才算函数内冷块，更远按尾转移处理。
+- 种子必须在可执行段、不能是 `.plt` stub；函数以 `sub_<16hex>` 注册，之后走普通
+  可达集机制，没有第二套解码/发射路径。
+- 失败是有界诊断：解不出指令、跑出段、cap 内没有终止指令、种子落在镜像外，都带
+  地址与 cap 报错，不会静默造一个大小。冷块边界猜错时运行期 reason-4/8 trap。
+
+应用与重建（在本仓库记录的 `/tmp/x64lang-final` 树状态上）：
+
+```sh
+cd <x64lang 树>
+patch -p1 --dry-run < <repo>/tools/x64lang/patches/stripped-entry.patch
+patch -p1 --no-backup-if-mismatch < <repo>/tools/x64lang/patches/stripped-entry.patch
+# 官方 stripped 镜像还要第二个补丁：
+patch -p1 --no-backup-if-mismatch < <repo>/tools/x64lang/patches/lift-opcode-gaps.patch
+C6C=/path/to/c6c ./build.sh
+./tests/run.sh
+```
+
+`--no-backup-if-mismatch` 是必要的：`stripped-entry.patch` 在 `src/x64/elf.c6` 上
+带 fuzz 应用，GNU patch 默认会留下 `src/x64/elf.c6.orig` 备份文件（不是源码，
+不要提交）。两个补丁都只 `patch -p1`，不需要 git。
+
+门禁（2026-12-06，本机 44 核；baseline 用打补丁前的二进制）：
+
+- `./tests/run.sh`：baseline exit 1、**570 ok / 1 skip / 21 FAIL**；打补丁后
+  exit 1、**573 ok / 1 skip / 7 FAIL**。7 个 FAIL 全部是 baseline 失败集合的成员
+  （`unit tests: decode/machine/lower/lift`、`m3 cache`），**新增失败 0**；14 个
+  baseline FAIL 是"错误信息缺函数名"一类 leg，被本补丁的诊断改进顺带修好。
+- 未 strip 的 `callseed`、`hello` fixtures：补丁前后 `.ll` **逐字节相同**。
+- stripped busybox（335 592 B 的已 strip 静态件）：exit 0，
+  `functions=1220 instructions=154217 syscalls=252 traps=8`，IR 198 996 206 B，
+  与补丁作者记录的参考 IR 逐字节相同；打补丁前同一文件 exit 1。
+- **官方 `busybox:1.36.1-uclibc`（1 145 088 B）还需要下一节的
+  `lift-opcode-gaps.patch`**：它的 `memset` 含 MOVNTI、浮点 printf 路径含未建模的
+  x87 形式，否则整体 lift 仍会在第一条这样的指令处停下。
+
+已知边界：合成是启发式（冷块 4 KiB / cap 8 KiB·2048 指令）；符号表存在但 0 个
+`FUNC` 仍按 `ESTRIPPED` 拒绝（不做猜测）；x87 浮点运算不在模型里，由下一节的
+`--lift-all` skip 分类覆盖，调用时 trap。
+
+## 解码缺口补丁（`lift-opcode-gaps.patch`）
+
+官方 `busybox:1.36.1-uclibc` 的 `/bin/busybox` 是 uclibc 的 x87 构建：只加
+`stripped-entry.patch` 时整体 lift 会依次停在 `memset` 的 MOVNTI、浮点 printf 的
+x87 形式、SSE2 移位组……这是**第二条**补丁（105 054 B，sha256
+`289d81822509b433ced9f43231e670a42b23f27423ba8fc875a9b22d063222bc`，18 个文件），
+它由 `diff -ruN` 生成，只叠在 `stripped-entry.patch` 之上；两者共享 3 个文件
+（`src/x64/lift/discover.c6`、`src/x64/lift/driver.c6`、`tests/run.sh`）但 hunks
+互不相交，「原始树 → `stripped-entry.patch` → 本补丁」这条链在仓库自己那份
+`stripped-entry.patch` 上重放得到与本补丁来源完全相同的树，并重建出逐字节相同的
+`build/x64lang`。
+
+按镜像撞到的顺序：
+
+| 编码 | 处理 |
+| --- | --- |
+| `0f c3` MOVNTI r/m32\|r/m64, r32\|r64 | **实现**：non-temporal store 就是普通 store（无 flags、无对齐规则、无 16 位形式）；`66`、mod=3、LOCK 按 #UD 拒绝。走既有 `M_MOV` 的 `store volatile ..., align 1` |
+| `db f0+i` FCOMI / `df f0+i` FCOMIP | **实现**：fucomi/fucomip 的 EFLAGS 比较，唯一差别是 QNaN 也置 IE；x87 差分测试逐字节钉住这一位 |
+| `f5` CMC | **实现**：反转 CF，其余不动（REX 前缀被消耗忽略） |
+| `66 0f 71/72/73` SSE2 立即数移位组 | **实现**全部方向（`psrlw/psraw/psllw`、`psrld/psrad/pslld`、`psrlq/psrldq/psllq/pslldq`）；计数 ≥ lane 宽度时整组移出，不按宽度取模 |
+| 需要 80 位算术 / 浮点内存转换的 x87 形式 | **`--lift-all` 跳过**：整个函数记 `; skipped ... x87 FP (unmodelled)`，报告的是拒绝编码的地址（不是函数起点）；入口函数永不跳过；只接受解码器的 OPCODE 错误，LOCK 形式仍是硬错误 |
+| 未实现的 SSE FP 算术族 | **`--lift-all` 跳过**：`SSE FP arithmetic (unmodelled)`；只有真的带 `66/f2/f3` 强制前缀时才分类，LOCK/畸形拼写保持硬错误 |
+
+跳过的函数仍按普通函数注册，调用到它就得到 reason-4/8 trap；报告里的
+`skipped=<n>` 和每行 `; skipped <name> at 0x... (<feature>)` 说明 guest 缺什么。
+`traps` 计数不包含跳过函数，它们根本没有函数体被发射。
+
+测试随补丁走：`tests/fixtures/movnti.c`（6 条 raw `.byte` 探针 × native /
+lifted-native / wasm32 精确比对）、`x87gap.c`（两类 skip + 调用跳过体的 reason-4
+trap + 入口必须硬错）、`x87lock.c`（LOCK 化的 SSE 形式不得被分类）、`sse.c` 新增
+59 条移位记录、`jcc.c` 的 CMC 记录，全部与 native 逐字节比较；`tests/run.sh` 增加
+对应的 legs。
+
+门禁（同一台机器，baseline 是**只**带 `stripped-entry.patch` 的树）：
+
+- `./tests/run.sh`：**598 ok / 1 skip / 7 FAIL**（`M1/M2 511 ok / M3 85 / M4 2`），
+  FAIL 集合与 stripped-entry baseline（573 ok / 7 FAIL）**set-identical**，**新增失败
+  0**；+25 ok 全部来自新 legs。1 skip 是既有的 `dlopen has no native reference`。
+- 未受影响的 fixtures（`hello`、`callseed`、`fences`、`sumloop`）：补丁前后 `.ll`
+  逐字节相同、stats 相同。
+- 真实 `busybox:1.36.1-uclibc`（1 145 088 B）：
+  ```sh
+  build/x64lang /path/to/busybox --lift-all --soft-mmu -o busybox.ll --stats
+  # exit 0; IR 435 428 134 B
+  # functions=3808 instructions=318738 syscalls=219 traps=6 dispatcher=56174 skipped=10
+  ```
+  10 个跳过函数：4 个未建模 x87 浮点（uclibc 的 dtoa/printf 家族，
+  0x4d2cbf…0x4d8be1）、4 个打包 SSE FP 算术（`0f 5d`/`0f 5f` 的 `minps`/`maxps`，
+  0x41f37a…0x44d34b）、2 个既有 CPU-feature 类（`SSE SHUFPS`、`SSSE3/SSE4
+  0f 3a`）；每行都给出拒绝编码的地址。`echo`、`--list`、`sh`、`ls` 等非浮点 applet
+  不受影响，浮点格式化（`printf %f`、`seq 1.5` 一类）调用到它们时是 reason-4 trap。
+  这就是这个补丁的诚实边界。
+
+应用顺序（在 `stripped-entry.patch` 之后）：
+
+```sh
+cd <x64lang 树>
+patch -p1 --no-backup-if-mismatch < <repo>/tools/x64lang/patches/stripped-entry.patch
+patch -p1 --no-backup-if-mismatch < <repo>/tools/x64lang/patches/lift-opcode-gaps.patch
+C6C=/path/to/c6c ./build.sh
+./tests/run.sh
+```

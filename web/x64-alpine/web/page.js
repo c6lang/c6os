@@ -27,7 +27,8 @@ import {
 	createTtySab,
 } from './tty-layout.mjs';
 import { LOAD_ASSETS, LoadProgressUi, streamFetchBytes } from './load-progress.mjs';
-import { parseFirmwareContainer } from './image-firmware.mjs';
+import { parseFirmwareContainerAny } from './image-firmware.mjs';
+import { createImageCache } from './image-cache.mjs';
 import {
 	HOSTFS,
 	createHostFsSab,
@@ -209,9 +210,12 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		mmuApi: [],
 		requireSoftMmu: PAGE.requireSoftMmu === true,
 		/* Last accepted manual firmware upload: { name, bytes, encoding,
-		 * entries, blobBytes, source:'upload' }.  Bytes is the file size as
+		 * entries, blobBytes, source, cache }.  Bytes is the file size as
 		 * read from disk; encoding is 'gzip' for .c6img.gz, 'raw' for a bare
-		 * container.  `uploadError` is the last rejected upload reason. */
+		 * container.  `source` is 'upload' or 'cache' (restored from OPFS on
+		 * page load); `cache` is 'cached' | 'not cached' once the background
+		 * OPFS write settles.  `uploadError` is the last rejected upload
+		 * reason. */
 		upload: null,
 		uploadError: null,
 		uploadMaxBytes: MAX_UPLOAD_BYTES,
@@ -546,10 +550,27 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 	let pendingInput = [];
 	let drainTimer = 0;
 	let flushTimer = 0;
-	/* Last accepted manual firmware: { name, bytes: Uint8Array (the file as
-	 * read from disk) }.  startWorker() sends it to the Worker, which inflates
-	 * and parses it exactly like the URL path parses image/manifest.json. */
+	/* Last accepted manual firmware: { name, sourceBytes: Uint8Array (the
+	 * file as read from disk, kept for the HUD only), container: Uint8Array
+	 * (the DECOMPRESSED firmware container), encoding, entries, blobBytes }.
+	 * startWorker() sends the container and never gunzips again; the same
+	 * object is also what the OPFS cache stores, so a restart/reload reuses the
+	 * inflated bytes instead of copying-and-inflating the upload each time. */
 	let pendingImage = null;
+	/* Lazily created OPFS image cache handle (web/image-cache.mjs).  OPFS being
+	 * absent is not an error: every operation then returns null and the page
+	 * keeps the old in-memory behaviour. */
+	let imageCache = null;
+	function getImageCache() {
+		if (imageCache === null) {
+			try {
+				imageCache = createImageCache();
+			} catch {
+				imageCache = false;
+			}
+		}
+		return imageCache || null;
+	}
 	/* One upload at a time; a second change event while inflating is ignored. */
 	let uploadBusy = false;
 	/* Set only once the page's prerequisites hold (http(s), isolated, SAB) and
@@ -617,9 +638,16 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 				` · read ${Atomics.load(ctrl, I.READ_CALLS)} calls / ${Atomics.load(ctrl, I.GUEST_IN_BYTES)} B`;
 		}
 		if (uploadStatusEl) {
-			uploadStatusEl.textContent = status.upload
-				? '· image ' + status.upload.name + ' (' + status.upload.encoding + ', ' +
-					status.upload.entries + ' files, ' + status.upload.blobBytes + ' B)'
+			const uploaded = status.upload;
+			let cacheNote = '';
+			if (uploaded) {
+				if (uploaded.source === 'cache') cacheNote = ' · restored from image cache';
+				else if (uploaded.cache === 'cached') cacheNote = ' · cached in OPFS';
+				else if (uploaded.cache === 'not cached') cacheNote = ' · not cached';
+			}
+			uploadStatusEl.textContent = uploaded
+				? '· image ' + uploaded.name + ' (' + uploaded.encoding + ', ' +
+					uploaded.entries + ' files, ' + uploaded.blobBytes + ' B)' + cacheNote
 				: '';
 		}
 		/* Host directory: the unmount button only exists while something is
@@ -1450,13 +1478,15 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			failFirst: FAIL_FIRST,
 		};
 		if (pendingImage) {
-			/* The file bytes, not the inflated container: the Worker owns the
-			 * gzip step (and transfer keeps the copy out of the page heap).
+			/* The DECOMPRESSED container, flagged as such: the Worker uses it
+			 * as-is (firmwareStartBytes still sniffs gzip as a safety net), so a
+			 * restart after an upload or a page reload never inflates again.
 			 * Slice first so transferring cannot detach a caller's buffer
-			 * passed to __C6OS.upload(). */
-			const copy = pendingImage.bytes.slice();
+			 * passed to __C6OS.upload() or the cached copy. */
+			const copy = pendingImage.container.slice();
 			startMessage.imageFirmware = pendingImage.name;
 			startMessage.imageFirmwareBytes = copy.buffer;
+			startMessage.imageFirmwareIsContainer = true;
 			worker.postMessage(startMessage, [copy.buffer]);
 		} else {
 			worker.postMessage(startMessage);
@@ -1525,6 +1555,35 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 		return { container, encoding: 'gzip' };
 	}
 
+	/* Persist the decompressed container in OPFS for the next page load.  This
+	 * runs in the background after the boot message is already queued and never
+	 * rejects: OPFS missing/full only means "not cached", i.e. the previous
+	 * in-memory behaviour where a reload re-downloads the default image. */
+	function rememberImage(upload, image) {
+		const cache = getImageCache();
+		if (!cache) {
+			upload.cache = 'not cached';
+			return;
+		}
+		void cache.put({
+			name: image.name,
+			sourceBytes: image.sourceBytes,
+			container: image.container,
+			encoding: image.encoding,
+			entries: image.entries,
+			blobBytes: image.blobBytes,
+		}).then((row) => {
+			upload.cache = row ? 'cached' : 'not cached';
+			note(row
+				? 'firmware cached in OPFS; restarts and reloads reuse it without inflating'
+				: 'image cache unavailable (OPFS missing or full); this upload will not survive a reload');
+			renderHud();
+		}).catch(() => {
+			upload.cache = 'not cached';
+			renderHud();
+		});
+	}
+
 	async function applyUpload(input, name) {
 		if (!pageReady) {
 			failUpload('the page has not booted a guest yet');
@@ -1550,17 +1609,24 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			const { container, encoding } = await inflateFirmware(bytes);
 			/* Throws FirmwareError (stable `code`) on a truncated/garbage file;
 			 * nothing has been terminated at this point. */
-			const parsed = parseFirmwareContainer(container);
-			pendingImage = { name: label, bytes };
+			const parsed = parseFirmwareContainerAny(container);
+			const entries = parsed.meta.entries;
+			const blobBytes = parsed.meta.blobBytes;
+			/* Keep the upload's compressed bytes for the HUD, the decompressed
+			 * container for every boot from here on. */
+			pendingImage = { name: label, sourceBytes: bytes, container, encoding, entries, blobBytes };
 			status.upload = {
 				name: label,
 				bytes: bytes.byteLength,
 				encoding,
-				entries: parsed.meta.entries,
-				blobBytes: parsed.meta.blobBytes,
+				entries,
+				blobBytes,
 				source: 'upload',
+				cache: 'saving',
 			};
 			clearErr();
+			/* Persist for the next reload without delaying this boot. */
+			rememberImage(status.upload, { name: label, sourceBytes: bytes, container, encoding, entries, blobBytes });
 			stopWorker();
 			startWorker();
 			return {
@@ -1568,8 +1634,8 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 				bytes: bytes.byteLength,
 				name: label,
 				encoding,
-				entries: parsed.meta.entries,
-				blobBytes: parsed.meta.blobBytes,
+				entries,
+				blobBytes,
 			};
 		} catch (err) {
 			status.stage = prevStage;
@@ -1580,6 +1646,58 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			uploadBusy = false;
 			renderHud();
 		}
+	}
+
+	/* Restore the last cached firmware before the first boot.  Without this a
+	 * reload has no pendingImage and re-downloads the default image; with a hit
+	 * the guest boots from the image the user uploaded, already decompressed.
+	 * Absence, a corrupt entry or a missing row are all "boot the default":
+	 * this never throws out to the caller. */
+	async function restoreCachedImage() {
+		const cache = getImageCache();
+		if (!cache) return false;
+		let hit = null;
+		try {
+			hit = await cache.last();
+		} catch (err) {
+			note('image cache lookup failed: ' + String((err && err.message) || err));
+			return false;
+		}
+		if (!hit) return false;
+		let parsed;
+		try {
+			parsed = parseFirmwareContainerAny(hit.container);
+		} catch (err) {
+			/* `last()` already pruned a missing/length-mismatched file; a
+			 * container that is present but does not parse is ignored here and
+			 * the default image boots.  Nothing is terminated. */
+			note('cached image ignored (' + (err && err.code ? err.code : 'invalid') +
+				'); booting the default image');
+			return false;
+		}
+		const entries = parsed.meta.entries;
+		const blobBytes = parsed.meta.blobBytes;
+		pendingImage = {
+			name: hit.name,
+			/* No compressed upload survives in the cache; the container is what
+			 * every boot sends.  Kept null so nothing accidentally re-inflates. */
+			sourceBytes: null,
+			container: hit.container,
+			encoding: hit.meta.encoding || 'raw',
+			entries,
+			blobBytes,
+		};
+		status.upload = {
+			name: hit.name,
+			/* Original upload size when the index recorded it. */
+			bytes: hit.meta.sourceBytes || hit.container.byteLength,
+			encoding: hit.meta.encoding || 'raw',
+			entries,
+			blobBytes,
+			source: 'cache',
+		};
+		note('restored uploaded firmware ' + hit.name + ' from OPFS (no inflate)');
+		return true;
 	}
 
 	/* ---- host directory mount ("打开本机目录…") ---------------------------- */
@@ -2171,10 +2289,25 @@ import { HostFsExecutor } from './hostdir-executor.mjs';
 			startWorker();
 		});
 	}
-	pageReady = true;
-	startWorker();
-	/* Offer the directory granted in a previous visit.  Chromium usually keeps
-	 * the grant across a reload; when it reports 'prompt' the same button
-	 * re-requests it, and until then /host simply does not exist for the guest. */
-	void restoreHostDir();
+	/* Boot from the last uploaded image when OPFS has one; otherwise this is
+	 * exactly the previous default-image path (image/manifest.json +
+	 * image/image.bin, fetched by the Worker).  The lookup happens before the
+	 * first startWorker() so the Worker never starts a default boot only to be
+	 * restarted with the cached image.  It is one index read plus one file
+	 * read; a missing/slow OPFS falls through to the default. */
+	async function bootPage() {
+		try {
+			await restoreCachedImage();
+		} catch (err) {
+			/* Last guard: a cache bug must never stop the page booting. */
+			note('image cache restore failed: ' + String((err && err.message) || err));
+		}
+		pageReady = true;
+		startWorker();
+		/* Offer the directory granted in a previous visit.  Chromium usually keeps
+		 * the grant across a reload; when it reports 'prompt' the same button
+		 * re-requests it, and until then /host simply does not exist for the guest. */
+		void restoreHostDir();
+	}
+	void bootPage();
 })();

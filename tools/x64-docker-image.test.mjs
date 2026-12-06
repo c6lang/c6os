@@ -37,6 +37,7 @@ import {
 	serializeFirmwareContainer,
 } from '../web/x64-alpine/web/image-firmware.mjs';
 import { defaultOutPath, normalizeImageRef, packImage, parseBytes } from './x64-docker-image.mjs';
+import { ImageFs } from '../web/x64-alpine/web/vfs.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const TOOL = path.join(HERE, 'x64-docker-image.mjs');
@@ -168,6 +169,27 @@ function codeOf(fn) {
 function assertRejects(bytes, expectedCode, what) {
 	const code = codeOf(() => parseFirmwareContainer(bytes));
 	assert.equal(code, expectedCode, `${what}: expected ${expectedCode}, got ${code}`);
+}
+
+/*
+ * Read a file out of a VFS the way the guest does: open(2) the path through the
+ * ordinary host channel, then read(2) it into a scratch buffer.  This exercises
+ * the real lookup/open/read path (hardlink aliasing included) instead of
+ * peeking at ImageFs.nodes.
+ */
+function readImageFile(vfs, p, cap = 1 << 20) {
+	const mem = new Uint8Array(cap + 4096);
+	const pathBytes = new TextEncoder().encode(`${p}\0`);
+	mem.set(pathBytes, cap);
+	const fd = vfs.open(mem, -100 /* AT_FDCWD */, cap, pathBytes.length, 0, 0);
+	assert.ok(fd >= 0, `open(${p}) -> ${fd}`);
+	try {
+		const n = vfs.read(mem, fd, 0, cap);
+		assert.ok(n >= 0, `read(${p}) -> ${n}`);
+		return Buffer.from(mem.subarray(0, n));
+	} finally {
+		vfs.close(fd);
+	}
 }
 
 const MINI_64 = 'a'.repeat(64);
@@ -393,6 +415,102 @@ await test('serializeFirmwareContainer: Buffer and ArrayBuffer inputs', () => {
 	assert.equal(parseFirmwareContainer(fromArrayBuffer.buffer).blob.byteLength, 3);
 });
 
+/* -------------------------------------------------- 3b. hardlink dedupe -- */
+
+/** Fixture rootfs with a hardlinked pair, a normal file and a symlink. */
+function makeHardlinkRootfs(dir) {
+	const root = freshDir(dir);
+	fs.chmodSync(root, 0o755);
+	for (const d of ['bin', 'etc']) {
+		fs.mkdirSync(path.join(root, d), { recursive: true });
+		fs.chmodSync(path.join(root, d), 0o755);
+	}
+	const payload = Buffer.alloc(192 * 1024);
+	for (let i = 0; i < payload.length; i++) payload[i] = 0x41 + (i % 26);
+	writeFileWithMode(path.join(root, 'bin/busybox'), payload, 0o755);
+	fs.linkSync(path.join(root, 'bin/busybox'), path.join(root, 'bin/echo'));
+	const motd = 'hardlink fixture: one payload, two names\n';
+	writeFileWithMode(path.join(root, 'etc/motd'), motd, 0o644);
+	fs.symlinkSync('busybox', path.join(root, 'bin/sh'));
+	return { root, payload, motd };
+}
+
+await test('hardlinks: payload packed once, entries aliased in the manifest', () => {
+	const { root, payload, motd } = makeHardlinkRootfs('rootfs-hardlink');
+	const out = path.join(WORK, 'hardlink_x86_64.c6img.gz');
+	const summary = toolJson([
+		'--rootfs', root, '--out', out, '--source', 'test://hardlinks', '--gzip-level', '9',
+	]);
+	const container = gunzipSync(fs.readFileSync(out));
+	const parsed = parseFirmwareContainer(container); /* strict: hardlink misuse throws */
+
+	const withLink = parsed.manifest.entries.filter((e) => e.hardlink !== undefined);
+	assert.equal(withLink.length, 1, `exactly one hardlink entry (${withLink.map((e) => e.path).join(',')})`);
+	const link = withLink[0];
+	assert.equal(link.path, '/bin/echo');
+	assert.equal(link.kind, 'file', 'a hardlink is still a regular file to every kind-switching reader');
+	assert.equal(link.hardlink, '/bin/busybox', 'first path of the sorted walk owns the payload');
+	assert.equal(link.offset, 0);
+	assert.equal(link.bytes, 0);
+	assert.equal(link.size, payload.length, 'size keeps the real file size');
+	assert.equal(link.mode, 0o755);
+	assert.equal(link.mtimeMs, entryByPath(parsed.manifest, '/bin/busybox').mtimeMs, 'same inode, same mtime');
+
+	const owner = entryByPath(parsed.manifest, '/bin/busybox');
+	assert.equal(owner.hardlink, undefined);
+	assert.equal(owner.offset, 0);
+	assert.equal(owner.bytes, payload.length);
+
+	/* No duplicate payload: the blob is the owner plus the one normal file. */
+	assert.equal(
+		parsed.blob.byteLength,
+		payload.length + Buffer.byteLength(motd),
+		`blob is payload + motd, not payload x2 (${parsed.blob.byteLength})`
+	);
+	assert.deepEqual(Buffer.from(parsed.blob.subarray(0, payload.length)), payload);
+	assert.deepEqual(fileBytes(parsed.manifest, parsed.blob, '/etc/motd'), Buffer.from(motd));
+	/* the container is blob + a small manifest, never two payloads */
+	assert.ok(
+		container.byteLength < payload.length + 16 * 1024,
+		`container ${container.byteLength} B holds one ${payload.length} B payload`
+	);
+	assert.equal(summary.hardlinks, 1);
+	assert.equal(summary.blobBytes, parsed.blob.byteLength);
+
+	/* The VFS resolves both names to the same bytes. */
+	const vfs = new ImageFs(parsed.manifest, parsed.blob);
+	const fromEcho = readImageFile(vfs, '/bin/echo', payload.length + 1024);
+	const fromBusybox = readImageFile(vfs, '/bin/busybox', payload.length + 1024);
+	assert.deepEqual(fromEcho, fromBusybox, '/bin/echo and /bin/busybox read identically');
+	assert.deepEqual(fromEcho, payload);
+	assert.deepEqual(readImageFile(vfs, '/bin/sh', payload.length + 1024), payload, 'symlink -> hardlink target still resolves');
+	assert.equal(vfs.nodes.get('/bin/echo').data, vfs.nodes.get('/bin/busybox').data, 'the node shares the owner buffer');
+
+	/* stat/statx derive st_size from the shared data, so both report the payload. */
+	const mem = new Uint8Array(4096);
+	const pathBytes = new TextEncoder().encode('/bin/echo\0');
+	mem.set(pathBytes, 2048);
+	assert.equal(vfs.stat(mem, -100, 2048, 0, 0), 0);
+	const statSize = new DataView(mem.buffer).getBigInt64(48, true);
+	assert.equal(statSize, BigInt(payload.length), 'stat(2) reports the hardlinked size');
+
+	/* A rootfs whose hardlink target is gone must fail loudly in ImageFs. */
+	const broken = JSON.parse(JSON.stringify(parsed.manifest));
+	broken.entries.find((e) => e.path === '/bin/echo').hardlink = '/bin/nope';
+	assert.throws(() => new ImageFs(broken, parsed.blob), /hardlink/);
+});
+
+await test('hardlinks: a rootfs without hardlinks is byte-identical to before', () => {
+	/* The plain fixture has nlink == 1 everywhere, so nothing gains a hardlink
+	 * field and the blob layout is untouched. */
+	assert.equal(basic.manifest.entries.filter((e) => e.hardlink !== undefined).length, 0);
+	assert.equal(basicSummary.hardlinks, 0);
+	assert.equal(
+		basic.blob.byteLength,
+		Buffer.byteLength('#!/bin/sh\necho hello from c6os\n') + Buffer.byteLength('root:x:0:0:root:/root:/bin/sh\n')
+	);
+});
+
 /* --------------------------------------------------------- 4. rejection -- */
 
 await test('reject: bad magic', () => {
@@ -486,6 +604,80 @@ await test('reject: serialize refuses an invalid manifest', () => {
 	assert.equal(codeOf(() => serializeFirmwareContainer(m, blob)), 'EBADOFFSET');
 	assert.equal(codeOf(() => serializeFirmwareContainer(tinyManifest(9), blob)), 'EBADBLOBLEN');
 	assert.equal(codeOf(() => serializeFirmwareContainer(null, blob)), 'EBADMANIFEST');
+});
+
+/* ------------------------------------------------------ 4b. hardlink rules -- */
+
+/** tinyManifest plus '/b', an ordinary file entry hardlinked to '/a'. */
+function hardlinkManifest(overrides = {}) {
+	const m = tinyManifest(3);
+	m.entries.push({
+		path: '/b',
+		kind: 'file',
+		mode: 0o644,
+		size: 3,
+		mtimeMs: 1700000000000,
+		offset: 0,
+		bytes: 0,
+		hardlink: '/a',
+		...overrides,
+	});
+	return m;
+}
+
+await test('hardlink: a well-formed link roundtrips', () => {
+	const blob = Buffer.from('abc');
+	const parsed = parseFirmwareContainer(serializeFirmwareContainer(hardlinkManifest(), blob));
+	assert.equal(parsed.manifest.entries[2].hardlink, '/a');
+	assert.equal(parsed.manifest.entries[2].kind, 'file');
+	assert.equal(parsed.manifest.entries[2].offset, 0);
+	assert.equal(parsed.manifest.entries[2].bytes, 0);
+	assert.equal(parsed.meta.files, 2, 'a hardlink counts as a file');
+	assert.equal(parsed.manifest.entries[1].bytes, 3, 'the owner keeps its payload window');
+});
+
+await test('reject: hardlink misuse (non-absolute, missing, not a file, chain, payload)', () => {
+	const blob = Buffer.from('abc');
+	/* Every case must fail both in the serializer's validation and in the
+	 * parser's (a hand-made container can reach either one first). */
+	const rejects = (mutate, expectedCode, what) => {
+		const m = hardlinkManifest();
+		mutate(m);
+		assert.equal(codeOf(() => serializeFirmwareContainer(m, blob)), expectedCode, `serialize: ${what}`);
+		assertRejects(rawContainer(m, blob), expectedCode, `parse: ${what}`);
+	};
+
+	rejects((m) => { m.entries[2].hardlink = 'a'; }, 'EBADPATH', 'non-absolute hardlink target');
+	rejects((m) => { m.entries[2].hardlink = ''; }, 'EBADPATH', 'empty hardlink target');
+	rejects((m) => { m.entries[2].hardlink = '/b'; }, 'EBADPATH', 'hardlink is its own target');
+	rejects((m) => { m.entries[2].hardlink = 42; }, 'EBADPATH', 'hardlink target is not a string');
+	rejects((m) => { m.entries[2].hardlink = '/nope'; }, 'EBADENTRY', 'hardlink target does not exist');
+	rejects((m) => { m.entries[2].hardlink = '/'; }, 'EBADENTRY', 'hardlink target is a directory');
+	rejects(
+		(m) => {
+			m.entries.push({ path: '/l', kind: 'symlink', mode: 0o777, target: '/a', mtimeMs: 1700000000000 });
+			m.entries[2].hardlink = '/l';
+		},
+		'EBADENTRY',
+		'hardlink target is a symlink'
+	);
+	rejects(
+		(m) => {
+			m.entries.push({ path: '/c', kind: 'file', mode: 0o644, size: 3, mtimeMs: 1700000000000, offset: 0, bytes: 0, hardlink: '/b' });
+		},
+		'EBADENTRY',
+		'hardlink target is itself a hardlink (chain)'
+	);
+	rejects((m) => { m.entries[2].bytes = 1; }, 'EBADENTRY', 'hardlink entry carries bytes');
+	rejects((m) => { m.entries[2].offset = 1; }, 'EBADENTRY', 'hardlink entry has a non-zero offset');
+	rejects((m) => { m.entries[0].hardlink = '/a'; }, 'EBADENTRY', 'hardlink field on a directory');
+	rejects(
+		(m) => {
+			m.entries.push({ path: '/l', kind: 'symlink', mode: 0o777, target: '/a', mtimeMs: 1700000000000, hardlink: '/a' });
+		},
+		'EBADENTRY',
+		'hardlink field on a symlink'
+	);
 });
 
 /* ------------------------------------------------------- 5. --image-tar -- */

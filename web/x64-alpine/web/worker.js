@@ -17,7 +17,12 @@
  *   echo       -> periodic TTY counter snapshot while the page types
  */
 import { createRuntime } from './adapter.mjs';
-import { parseFirmwareContainer } from './image-firmware.mjs';
+import {
+	firmwareStartBytes,
+	parseFirmwareContainer,
+	parseFirmwareContainerV2,
+	FIRMWARE_FORMAT_V2,
+} from './image-firmware.mjs';
 import { createNetBridge } from './net-bridge.mjs';
 import { ImageFs } from './vfs.mjs';
 import { MountedFs } from './hostdir-mount.mjs';
@@ -311,18 +316,19 @@ async function loadAgentAsset(message) {
 
 /* ---- manual firmware upload -------------------------------------------- */
 /* page.js has already inflated and validated the file (so a bad upload never
- * reaches this Worker and the previous guest keeps running).  The start
- * message still carries the *file* bytes, because this Worker owns the real
- * boot path: sniff the gzip magic and inflate here, then parse the container
- * with the same shared module the packer uses.  `imageManifestUrl` /
+ * reaches this Worker and the previous guest keeps running), and after the
+ * first boot it caches the DECOMPRESSED container.  The start message carries
+ * either shape:
+ *   - a container (`imageFirmwareIsContainer: true`, and no gzip magic): use it
+ *     as-is, so a restart/reload never inflates again;
+ *   - the original `.c6img.gz` bytes (older callers / a direct upload): inflate
+ *     here, as before.
+ * `firmwareStartBytes()` (image-firmware.mjs) makes that decision from the gzip
+ * magic, so an incorrectly set flag can never skip a real gzip.  Then parse the
+ * container with the same shared module the packer uses.  `imageManifestUrl` /
  * `imageBlobUrl` are ignored when firmware is supplied. */
-function asBytes(value, what) {
-	if (value instanceof Uint8Array) return value;
-	if (value instanceof ArrayBuffer) return new Uint8Array(value);
-	if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-	throw new Error(`${what} must be an ArrayBuffer or Uint8Array`);
-}
-
+/* Kept for the upload path's own callers/tests (the gzip decision itself now
+ * lives in firmwareStartBytes so it can be tested without a Worker). */
 function isGzip(bytes) {
 	return bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
 }
@@ -338,12 +344,26 @@ async function inflateGzip(bytes) {
 
 async function loadUploadedFirmware(message) {
 	const name = String(message.imageFirmware || 'uploaded.c6img');
-	const fileBytes = asBytes(message.imageFirmwareBytes, 'imageFirmwareBytes');
-	const encoding = isGzip(fileBytes) ? 'gzip' : 'raw';
-	const container = encoding === 'gzip' ? await inflateGzip(fileBytes) : fileBytes;
+	const start = firmwareStartBytes(message);
+	/* `raw` means the page sent the cached/downloaded container: no inflate,
+	 * no DecompressionStream, no upload-inflate stage. */
+	const container = start.encoding === 'gzip' ? await inflateGzip(start.bytes) : start.bytes;
 	post({ type: 'stage', stage: 'upload-parse' });
+	/* `/2` carries installed wasm modules after the /1 blob.  It is the same
+	 * container framing and the same rootfs; only the payload grows, so a page
+	 * that does not care about modules still boots the identical VFS. */
+	const probe = JSON.parse(new TextDecoder('utf-8').decode(
+		container.subarray(12, 12 + (container[8] | (container[9] << 8) | (container[10] << 16) | (container[11] << 24)))));
+	if (probe && probe.format === FIRMWARE_FORMAT_V2) {
+		const v2 = parseFirmwareContainerV2(container);
+		return {
+			name, encoding: start.encoding, fileBytes: start.bytes, container,
+			manifest: v2.manifest, blob: v2.blob, modules: v2.modules,
+			meta: { ...v2.meta, moduleCount: v2.manifest.modules.length },
+		};
+	}
 	const { manifest, blob, meta } = parseFirmwareContainer(container);
-	return { name, encoding, fileBytes, container, manifest, blob, meta };
+	return { name, encoding: start.encoding, fileBytes: start.bytes, container, manifest, blob, meta };
 }
 
 async function startNetBridge(message) {
@@ -536,6 +556,12 @@ async function boot(message) {
 		agentWasmEncoding: agentAsset ? agentAsset.encoding : undefined,
 		agentWasmTransferBytes: agentAsset ? agentAsset.transferBytes : 0,
 		image,
+		/* Installed modules from a /2 firmware: a store the adapter resolves
+		 * execve/dlopen through.  Undefined for every /1 image, which keeps the
+		 * old behaviour exactly. */
+		modules: firmware && firmware.modules
+			? { manifest: firmware.manifest, modules: firmware.modules }
+			: null,
 		fs,
 		tty,
 		net: net || null,

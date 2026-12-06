@@ -1,0 +1,338 @@
+{
+  "version": 1,
+  "description": "Byte-for-byte parity corpus: every case runs natively (host ELF or docker) and through the wasm guest, then compares stdout/stderr/rc exactly. See docs/parity.md. `normalize` is empty on purpose: nothing here is allowed to differ.",
+  "cases": [
+    {
+      "name": "elf-hello",
+      "fixture": "fixtures/hello.c",
+      "cflags": [
+        "-nostdlib",
+        "-no-pie",
+        "-fcf-protection=none"
+      ],
+      "argv": [
+        "hello"
+      ],
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "elf-streams",
+      "fixture": "fixtures/streams.c",
+      "cflags": [
+        "-nostdlib",
+        "-no-pie",
+        "-fcf-protection=none"
+      ],
+      "argv": [
+        "streams"
+      ],
+      "stdin": "abc\n",
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "elf-alu",
+      "fixture": "fixtures/alu.c",
+      "argv": [
+        "alu"
+      ],
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/818 functions, first `incssp` (f3 48 0f ae ea) at 0x46e8d5. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
+"compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "elf-x87",
+      "fixture": "fixtures/x87.c",
+      "argv": [
+        "x87"
+      ],
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/818 functions, first `incssp` (f3 48 0f ae ea) at 0x46e855. IR is not green either: guest trap at 0x4016d5 reason 3 (#UD) on `de f9` (`fdivrp %st,%st(1)`), the open B1 x87 gap (measured 2026-12-07, x64lang cdabf9a), so this case is red on both backends. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3)",
+"compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "elf-sse",
+      "fixture": "fixtures/sse.c",
+      "argv": [
+        "sse"
+      ],
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/818 functions, first `incssp` (f3 48 0f ae ea) at 0x46e855. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
+"compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "elf-string",
+      "fixture": "fixtures/string.c",
+      "argv": [
+        "string"
+      ],
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/821 functions, first `incssp` (f3 48 0f ae ea) at 0x46ebd5. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
+"compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "elf-fileread",
+      "fixture": "fixtures/fileread.c",
+      "argv": [
+        "fileread"
+      ],
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/869 functions, first `incssp` (f3 48 0f ae ea) at 0x4752c5. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
+"compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "elf-failexit",
+      "fixture": "fixtures/failexit.c",
+      "argv": [
+        "failexit"
+      ],
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/819 functions, first `incssp` (f3 48 0f ae ea) at 0x46ea65. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
+"compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "elf-err-args",
+      "fixture": "fixtures/errpath.c",
+      "argv": [
+        "errpath"
+      ],
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/825 functions, first `incssp` (f3 48 0f ae ea) at 0x46eb45. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
+"compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "elf-err-missing-file",
+      "fixture": "fixtures/errpath.c",
+      "argv": [
+        "errpath",
+        "no-such-input.txt"
+      ],
+      "backends": ["ir"],
+      "backendsReason": "direct cannot build this static-glibc guest: `jump target is neither a block of this function nor a lifted function`; no artifact, so there is no guest, no trap address and no syscall to report; `--survey` refuses 99/825 functions, first `incssp` (f3 48 0f ae ea) at 0x46eb45. xgetbv is not the blocker: x64lang 500e4bc models it (XCR0 = 3, re-measured 2026-12-07)",
+"compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-echo",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "echo",
+        "hello"
+      ],
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-echo-e",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "echo",
+        "-e",
+        "a\tb\\nc"
+      ],
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-list",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "--list"
+      ],
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-help",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "--help"
+      ],
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-id",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "id"
+      ],
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-whoami",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "whoami"
+      ],
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-cat",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "cat"
+      ],
+      "stdinFile": "fixtures/data/input.txt",
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-wc-c",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "wc",
+        "-c"
+      ],
+      "stdinFile": "fixtures/data/input.txt",
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-sort",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "sort"
+      ],
+      "stdinFile": "fixtures/data/sortme.txt",
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-printf",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "printf",
+        "%s %d\n",
+        "val",
+        "7"
+      ],
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-sh-loop",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "sh",
+        "-c",
+        "echo $((2+3)); for i in 1 2; do echo $i; done"
+      ],
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-ls-missing",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "ls",
+        "/no-such-path"
+      ],
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
+      "name": "busybox-sh-exit",
+      "image": "busybox:1.36.1-uclibc",
+      "argv": [
+        "busybox",
+        "sh",
+        "-c",
+        "echo out; echo err >&2; exit 7"
+      ],
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    }
+  ]
+}

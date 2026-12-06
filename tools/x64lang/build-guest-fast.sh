@@ -68,7 +68,9 @@
 #   --runtime-dir DIR directory with x64_runtime.c/x64_mmu.c
 #                     (default: <ir dir>/wasm)
 #   --force           ignore cached objects
-#   --wait            block on the build lock instead of failing fast
+#   --wait            block on this build's lock instead of failing fast (the
+#                     lock is per IR content + salt, so unrelated builds do
+#                     not wait for each other)
 #   --gzip            also write <out>.gz (gzip -9 -n)
 #
 # Exit codes: 0 ok, 2 usage, 3 cache lock busy, 4 missing input/tool,
@@ -236,28 +238,24 @@ human() {
 stage() { printf '[fast] %-22s %8s  %10s  %s\n' "$1" "$2" "$4" "$3" >&2; }
 
 # --------------------------------------------------------------- build lock
-# One heavy clang per cache: two concurrent -Oz/-O1 compiles of a multi-GB
-# lifted module thrash swap and can take the whole host down.  flock is
-# released automatically on any exit path.
-LOCK=$CACHE/.build.lock
-exec 9>"$LOCK"
-if [ "$WAIT" = 1 ]; then
-	flock 9 || die "cannot lock $LOCK"
-else
-	if ! flock -n 9; then
-		holder=$(cat "$CACHE/.build.holder" 2>/dev/null || echo 'another build')
-		printf '%s: cache lock busy (%s); wait or use --wait\n' "$PROG" "$holder" >&2
-		exit 3
-	fi
-fi
-printf 'pid %s since %s\n' "$$" "$(date '+%H:%M:%S')" >"$CACHE/.build.holder"
-FAIL_MARK=$CACHE/.failed.$$
-trap 'rm -f "$CACHE/.build.holder" "$FAIL_MARK"' EXIT HUP INT TERM
-
+# The lock is taken per build, not per cache.  Its key is the IR content
+# sha256 plus SALT (CLANG_ID|OPT|DEFS|PROFILE|SPLIT) -- exactly the key the
+# object and split caches already use (ir-$IR_SHA-$SALT.o and
+# split-$IR_SHA-$SALT/), so two invocations that could produce the same
+# artifact still serialise, while two different guests -- or the same IR with
+# a different --opt/--split -- proceed concurrently without touching each
+# other: every cached path is content-addressed (the runtime objects are keyed
+# by their own source sha) and each key gets its own split dir, so there is
+# nothing shared to protect.
+#
+# What the old single $CACHE/.build.lock bought was headroom rather than
+# exclusion: two multi-GB -O compiles on one host thrash swap.  That budget is
+# now the caller's job -- N concurrent big links multiply peak RSS, so keep the
+# sum of the concurrent `--jobs` within what the machine has (see README).
+# flock is released automatically on any exit path.
 IR_BYTES=$(size_of "$IR")
 CLANG_ID=$("$CC" --version | head -1)
 SALT=$(printf '%s|%s|%s|%s|%s' "$CLANG_ID" "$OPT" "$DEFS" "$PROFILE" "$SPLIT" | sha256sum | cut -c1-16)
-T0=$(now)
 
 # --split auto: one part per ~48 MB, clamped; off for small IR.
 if [ "$SPLIT" = auto ]; then
@@ -282,6 +280,28 @@ IR_SHA=$(sha256sum "$IR" | cut -c1-32)
 stage "hash ir" "$(since "$T_HASH" "$(now)")" "$(human "$IR_BYTES")" "sha256:$(printf %s "$IR_SHA" | cut -c1-10)"
 log "ir      $(basename -- "$IR")  opt=-$OPT profile=$PROFILE split=$SPLIT jobs=$JOBS"
 log "cache   $CACHE"
+
+# Lock on the same key as the object/split caches (see the comment above):
+# same IR + same salt serialises, anything else runs in parallel.
+LOCK=$CACHE/.build-$IR_SHA-$SALT.lock
+HOLDER=$CACHE/.build-$IR_SHA-$SALT.holder
+exec 9>"$LOCK"
+if [ "$WAIT" = 1 ]; then
+	flock 9 || die "cannot lock $LOCK"
+else
+	if ! flock -n 9; then
+		holder=$(cat "$HOLDER" 2>/dev/null || echo 'another build')
+		printf '%s: cache lock busy (%s); wait or use --wait\n' "$PROG" "$holder" >&2
+		exit 3
+	fi
+fi
+printf 'pid %s since %s\n' "$$" "$(date '+%H:%M:%S')" >"$HOLDER"
+FAIL_MARK=$CACHE/.failed.$$
+trap 'rm -f "$HOLDER" "$FAIL_MARK"' EXIT HUP INT TERM
+# The TOTAL stage measures this build, not the time spent queued behind a
+# --wait, so the clock starts once the lock is held (as it did before).
+T0=$(now)
+log "lock    $(basename -- "$LOCK")"
 
 # --------------------------------------------------------------- runtime C
 # Small files that change often: key by content, recompile when they differ.
