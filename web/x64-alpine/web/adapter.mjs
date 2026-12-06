@@ -2271,13 +2271,70 @@ export class Runtime {
 		const ptrOf = (value) => {
 			const u = BigInt.asUintN(64, BigInt(value));
 			if ((u >> 32n) !== 0n) return null;
-			return Number(u);
+			const n = Number(u);
+			/* A direct module's __w_syscall pre-translates the buffer arguments
+			 * of the numbers in x64lang's WM_SYS_PTR table, so those arrive as
+			 * linear-memory offsets.  Every other number still carries a guest
+			 * address, which must go through the same window rows — that is
+			 * what not assuming 1:1 means.  _directTranslate is set per
+			 * syscall by dispatch(). */
+			if (!self._directTranslate) return n;
+			return self._directOffset(n);
 		};
 		const lenOf = (value) => {
 			const u = BigInt.asUintN(64, BigInt(value));
 			if (u > 0xffffffffn) return null;
 			return Number(u);
 		};
+
+		/* The syscall numbers whose buffer arguments x64lang's direct module
+		 * translates itself before `linux.syscall` (src/x64/wasm/module.c6,
+		 * WM_SYS_PTR).  For these the import already carries linear-memory
+		 * offsets; translating again would read the wrong bytes, so the list
+		 * is spelled out rather than guessed.  A number missing here is not a
+		 * trap but a wrong answer, so tools/x64lang-parity.test.mjs checks this
+		 * set against WM_SYS_PTR when the x64lang source is available. */
+		const DIRECT_PRETRANSLATED = new Set([
+			0, 1, 2, 4, 5, 6, 16, 21, 63, 79, 82, 83, 84, 87, 89, 90, 92, 96,
+			160, 228, 257, 258, 262, 318,
+		]);
+
+		/* brk(2)/mmap(2) for a direct module: the module has no runtime to
+		 * answer them in-guest (the IR runtime's sys_brk/sys_mmap do), and the
+		 * kernel's own break/mmap top belong to a page-table address space the
+		 * standalone module does not have.  The answer therefore comes out of
+		 * the module's own rows -- kind 4 is the brk window, kind 3 the mmap
+		 * one -- so every address handed back is one the module's translation
+		 * maps.  Bump allocation, same contract as x64lang's tests/direct_host.
+		 */
+		function directBrk(table, requestedRaw) {
+			const row = table.brk;
+			if (!row) return BigInt(-E.ENOSYS);
+			const want = BigInt.asUintN(64, BigInt(requestedRaw));
+			if (want !== 0n) {
+				if (want < row.base || want > row.base + row.size) return row.base + table.brkUsed;
+				table.brkUsed = want - row.base;
+			}
+			return row.base + table.brkUsed;
+		}
+		function directMmap(table, hintRaw, lenRaw) {
+			const row = table.mmap;
+			if (!row) return BigInt(-E.ENOSYS);
+			const want = Number(BigInt.asUintN(64, BigInt(lenRaw)));
+			if (!(want > 0) || want > Number(row.size)) return BigInt(-E.ENOMEM);
+			const hint = BigInt.asUintN(64, BigInt(hintRaw));
+			let at = table.mmapAt;
+			if (hint !== 0n) {
+				if (hint < row.base || hint >= row.base + row.size) return BigInt(-E.EINVAL);
+				at = Number(row.host) + Number(hint - row.base);
+			}
+			if (at + want > Number(row.host) + Number(row.size)) return BigInt(-E.ENOMEM);
+			const mem = guestBytes();
+			if (at + want > mem.length) return BigInt(-E.ENOMEM);
+			mem.fill(0, at, at + want);
+			table.mmapAt = at + want;
+			return row.base + BigInt(at - Number(row.host));
+		}
 
 		const kernelCall = (nr, ...args) => {
 			counters.kernelCalls += 1;
@@ -4824,7 +4881,16 @@ export class Runtime {
 			const nr = Number(nrU & 0xffffffffn);
 			counters.guestCalls += 1;
 			const a = [rawA0, rawA1, rawA2, rawA3, rawA4, rawA5].map((v) => BigInt.asIntN(64, BigInt(v)));
-			return dispatchInner(nr, a);
+			/* Direct module: the ones x64lang pre-translates keep their linear
+			 * offsets; every other number's buffers are guest addresses and go
+			 * through the window rows in ptrOf(). */
+			const previous = self._directTranslate;
+			self._directTranslate = !!self.directWindows && !DIRECT_PRETRANSLATED.has(nr);
+			try {
+				return dispatchInner(nr, a);
+			} finally {
+				self._directTranslate = previous;
+			}
 		};
 		const dispatchInner = (nr, a) => {
 			switch (nr) {
@@ -4931,6 +4997,21 @@ export class Runtime {
 				case 302: return sysPrlimit64(a[0], a[1], a[2], a[3]);
 				case 160: return sysSetrlimit(a[0], a[1]);
 				case 8: return BigInt(kernelCall(8, a[0], a[1], a[2]));
+				/* A direct module has no in-guest runtime to own its address
+				 * space, so brk/mmap come out of its own window rows.  An IR
+				 * guest answers both in x64_runtime.c and never reaches these,
+				 * so the kernel round trip below is unchanged for it. */
+				case 9: if (self.directWindows) return directMmap(self.directWindows, a[0], a[1]);
+					return BigInt(kernelCall(9, a[0], a[1], a[2], a[3], a[4], a[5]));
+				case 12: if (self.directWindows) return directBrk(self.directWindows, a[0]);
+					return BigInt(kernelCall(12, a[0], a[1], a[2], a[3], a[4], a[5]));
+				/* The window table carries no permissions and the bump
+				 * allocator never reuses a run: mprotect/munmap are accepted
+				 * as no-ops for a direct module, exactly as in x64lang's host. */
+				case 10:
+				case 11:
+					if (self.directWindows) return 0n;
+					return BigInt(kernelCall(nr, a[0], a[1], a[2], a[3], a[4], a[5]));
 				case 3: {
 					const fd = Number(BigInt.asIntN(32, a[0]));
 					/* The adapter's name record dies with the descriptor:
@@ -5065,6 +5146,12 @@ export class Runtime {
 				return self._signalPending(self.currentProc);
 			},
 			__x64_host_signal_blocked: () => self._signalBlocked(self.currentProc),
+			/* x64lang's direct wasm32 backend carries no x64_runtime.c, so the
+			 * runtime's two diagnostics reach the host as imports instead of
+			 * as an in-guest trap record.  Only ever called on a bad guest
+			 * address or a structural trap (see _directDiagnostic). */
+			__x64_bad_addr: (addr, width) => self._directDiagnostic('bad-addr', addr, width),
+			__x64_trap: (where, reason) => self._directDiagnostic('trap', where, reason),
 		};
 		const imports = WebAssembly.Module.imports(this.guestModule);
 		const guestImport = {};
@@ -5129,7 +5216,110 @@ export class Runtime {
 		this.guestMemory = this._initialProcess.memory;
 		guestMemoryRef.mem = this.guestMemory;
 		if (!(guestMemoryRef.mem instanceof WebAssembly.Memory)) throw new Error('guest exports no memory');
+		/* x64lang's direct wasm32 backend (--backend=direct --soft-mmu) has no
+		 * x64_runtime.c: it exports `__w_win_table`, the linear-memory address
+		 * of its soft-MMU window table, and imports the runtime's two
+		 * diagnostics.  Reading the table here is what lets this host serve
+		 * brk/mmap out of the module's own windows and translate the guest
+		 * addresses the module does not pre-translate.  A module without the
+		 * export keeps the pre-existing host shape. */
+		this.directWindows = this._readWindowTable(this.guest);
+		if (this.directWindows) {
+			this.log(`[x4d] direct module: ${this.directWindows.rows.length} window row(s)` +
+				`, brk=${this.directWindows.brk ? 'yes' : 'no'}, mmap=${this.directWindows.mmap ? 'yes' : 'no'}`);
+		}
 		return this;
+	}
+
+	/**
+	 * Read a direct module's soft-MMU window table.
+	 *
+	 * The contract is x64lang's (`src/x64/wasm/lower.c6`, `WG_WIN_TABLE`, and
+	 * `tests/direct_host.mjs`): at the exported address, a u32 row count, a
+	 * u32 spare, then `count` rows of `{i64 base, i64 size, i32 host, i32
+	 * kind}` (24 bytes).  `kind` is the emitter's: 3 is the mmap window, 4 the
+	 * brk window; 0/1/2 are the backend's scratch, the image and plain RAM.
+	 * The values are copied out once because growing memory would invalidate a
+	 * live DataView, not the numbers.
+	 */
+	_readWindowTable(instance) {
+		const exported = instance && instance.exports ? instance.exports.__w_win_table : undefined;
+		if (!exported || exported.value === undefined) return null;
+		const memory = instance.exports.memory;
+		if (!(memory instanceof WebAssembly.Memory)) return null;
+		/* The emitter declares the table address as an i64 global (x64lang's
+		 * module.c6 passes it through w_global_i64), so `.value` is a BigInt —
+		 * a host that insisted on a Number here would silently see no table at
+		 * all.  Accept both widths, like x64lang's tests/direct_host does. */
+		const at = Number(exported.value);
+		if (!(at >= 0 && at + 8 <= memory.buffer.byteLength)) return null;
+		const view = new DataView(memory.buffer);
+		const count = view.getUint32(at, true);
+		if (count > 64) throw new Error(`direct module window table claims ${count} rows`);
+		const rows = [];
+		for (let i = 0; i < count; i += 1) {
+			const row = at + 8 + i * 24;
+			if (row + 24 > memory.buffer.byteLength) throw new Error('direct module window table is truncated');
+			rows.push({
+				base: view.getBigUint64(row, true),
+				size: view.getBigUint64(row + 8, true),
+				host: view.getUint32(row + 16, true),
+				kind: view.getUint32(row + 20, true),
+			});
+		}
+		const table = { rows, brk: null, mmap: null, brkUsed: 0n, mmapAt: 0 };
+		for (const row of rows) {
+			if (row.kind === 3 && !table.mmap) {
+				table.mmap = row;
+				table.mmapAt = Number(row.host);
+			} else if (row.kind === 4 && !table.brk) {
+				table.brk = row;
+			}
+		}
+		return table;
+	}
+
+	/**
+	 * Map one guest address to its linear-memory offset through the direct
+	 * module's window rows, or null when no row accepts it.  Null is what the
+	 * syscall helpers turn into -EFAULT, so an address outside every window is
+	 * refused instead of silently read from the wrong bytes.
+	 */
+	_directOffset(addr) {
+		const table = this.directWindows;
+		if (!table) return addr;
+		const va = BigInt(addr);
+		for (const row of table.rows) {
+			if (va >= row.base && va < row.base + row.size) {
+				return Number(row.host) + Number(va - row.base);
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * The runtime diagnostics a direct module imports instead of carrying
+	 * x64_runtime.c.  They fire only on a bad guest address (the soft MMU's
+	 * failed window lookup) or a structural trap, and both end the process the
+	 * way wasm/x64_runtime.c does -- 134 and 132 -- with the compiler's own
+	 * message in stats().traps.  The happy path never reaches them.
+	 */
+	_directDiagnostic(kind, a, b) {
+		const hex = (v) => `0x${BigInt.asUintN(64, BigInt(v)).toString(16)}`;
+		const text = kind === 'bad-addr'
+			? `x64lang: bad guest address ${hex(a)} width ${hex(b)}`
+			: `x64lang: guest trap at ${hex(a)} reason ${Number(BigInt.asUintN(64, BigInt(b)))}`;
+		const exitCode = kind === 'bad-addr' ? 134 : 132;
+		const proc = this.currentProc;
+		this.counters.traps.push({
+			kind: `direct-${kind}`,
+			pid: proc ? proc.pid : null,
+			pc: null,
+			message: text,
+			exitCode,
+		});
+		this.log(`[x4d] ${text} -> exit ${exitCode}`);
+		throw new GuestExit(exitCode);
 	}
 
 	/* --------------------------------------------------------------------- */
@@ -6725,6 +6915,22 @@ export class Runtime {
 			 * exports (see detectSoftMmu), not proof that every access uses
 			 * the page table. */
 			mmu: mmu && mmu.present ? 'soft' : 'none',
+			/* The direct wasm32 backend's own soft MMU: the module exports its
+			 * window table instead of the runtime's API, so the claim here is
+			 * the table itself (rows, and whether brk/mmap are served from it)
+			 * rather than a runtime capability. */
+			directWindows: this.directWindows
+				? {
+					rows: this.directWindows.rows.map((r) => ({
+						base: `0x${r.base.toString(16)}`,
+						size: `0x${r.size.toString(16)}`,
+						host: `0x${r.host.toString(16)}`,
+						kind: r.kind,
+					})),
+					brk: !!this.directWindows.brk,
+					mmap: !!this.directWindows.mmap,
+				}
+				: null,
 			mmuApi: mmu ? mmu.api.slice() : [],
 			mmuStats: mmu ? mmu.stats : null,
 			mmuRequired: this.requireSoftMmu,

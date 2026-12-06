@@ -28,18 +28,21 @@
  *   4. restores a zero-sized entry symbol with tools/x64lang/fix-start-sym.py
  *      (skipped for a stripped ELF, which has no symbol table to repair: the
  *      ELF is staged as-is), then emits the guest with x64lang.  The default
- *      is the direct wasm encoder — `x64lang --backend=direct` writes the wasm
- *      in one command (no IR, no wasm-ld; it imports only linux.syscall and
- *      carries its own runtime), which is also x64lang's own default since
- *      docs/x64lang-backend-default.md.  `--backend=ir` is the old pipeline:
+ *      is the direct wasm encoder — `x64lang --backend=direct --soft-mmu
+ *      --lift-all --argv ...` writes the wasm in one command (no IR, no
+ *      wasm-ld; it imports only linux.syscall plus the runtime's two
+ *      diagnostics and carries its own runtime), which is also x64lang's own
+ *      default since docs/x64lang-backend-default.md.  `--soft-mmu` is passed
+ *      on both paths: the direct emitter writes the window table
+ *      (`__w_win_table`, x64lang's D5) instead of mapping guest addresses 1:1.
+ *      The direct module is self-contained, so the process argv is baked at
+ *      build time: `--argv` (default: the image's Entrypoint+Cmd) is handed to
+ *      `x64lang --argv`.  `--backend=ir` is the old pipeline:
  *      `x64lang --backend=ir --lift-all --soft-mmu`, then
  *      tools/x64lang/build-guest-fast.sh (wasm-ld + object cache), shell
- *      profile by default and agent profile only for `uya-agent*`.  `--soft-mmu`
- *      is passed on the IR path ONLY: the direct backend maps guest addresses
- *      1:1 and has no soft-MMU model yet (D5), so a guest that needs
- *      `--soft-mmu` is IR-only until D5 lands.  A failed x64lang run is
- *      classified (stripped-entry/IFUNC synthesis, direct-vs-soft-mmu,
- *      unsupported instruction, dynamic ELF) and only gets the matching hint.
+ *      profile by default and agent profile only for `uya-agent*`.  A failed
+ *      x64lang run is classified (stripped-entry/IFUNC synthesis, unsupported
+ *      instruction, dynamic ELF) and only gets the matching hint.
  *   5. writes `<out>` (default ./guest.wasm), `<out>.gz` with --gzip, and/or
  *      `<firmware>.c6img.gz` (packer container format from
  *      web/x64-alpine/web/image-firmware.mjs, the page's upload format).
@@ -86,6 +89,8 @@
  *   --keep                keep the temp rootfs and work dir
  *   --json                print one machine-readable JSON summary
  *   --opt <O0|O1|O2|Oz>   wasm link optimisation (default Oz)
+ *   --argv <a,b,c>        process argv baked by the direct backend (default:
+ *                         the image's Entrypoint+Cmd, else argv[0]'s basename)
  *   --split <N|auto>      build-guest-fast IR split
  *   --jobs <N>            build-guest-fast parallel part compiles
  *   --allow-dynamic       lift a PT_INTERP ELF anyway (it traps at startup)
@@ -100,12 +105,15 @@
  *     `--pull` restores the old always-pull behaviour, `--no-pull` never
  *     pulls.  A local miss falls back to the registry unless --no-pull.
  *   - Backend: x64lang's default is the direct wasm encoder and this tool
- *     follows it (`--backend=direct`).  `--backend=ir` runs the old
- *     lift + LLVM/wasm-ld pipeline; it is the only path that ever gets
- *     `--soft-mmu`, because the direct backend maps guest addresses 1:1 and
- *     has no soft-MMU model yet (D5), so a guest needing `--soft-mmu` is
- *     IR-only.  A failed x64lang run is classified and only gets the matching
- *     hint (`stripped-entry.patch`, `--backend=ir`, dynamic loader, ...).
+ *     follows it (`--backend=direct`).  Both backends get `--soft-mmu`; the
+ *     direct one translates guest addresses through the emitted window table
+ *     (`__w_win_table`, D5) instead of mapping them 1:1.  `--backend=ir` runs
+ *     the old lift + LLVM/wasm-ld pipeline.  A failed x64lang run is
+ *     classified and only gets the matching hint (`stripped-entry.patch`,
+ *     `--backend=ir`, dynamic loader, ...).
+ *   - The direct module bakes its process argv (and envp) at build time; pass
+ *     `--argv a,b,c` for the process it should start.  The IR guest takes both
+ *     from createRuntime().
  *   - Big links run one at a time: build-guest-fast.sh takes the per-cache
  *     build lock and this tool passes --wait, so concurrent runs queue
  *     instead of thrashing memory.
@@ -191,24 +199,30 @@ guest selection
 
 output
   --backend <direct|ir> code generator (default direct).  direct is x64lang's
-                        wasm32 encoder: one \`x64lang --backend=direct\` command
-                        writes the guest, no LLVM IR and no wasm-ld, and the
-                        module imports only linux.syscall (it carries its own
-                        runtime).  ir is the old pipeline:
+                        wasm32 encoder: one \`x64lang --backend=direct
+                        --soft-mmu --lift-all\` command writes the guest, no
+                        LLVM IR and no wasm-ld, and the module imports only
+                        linux.syscall plus the runtime's two diagnostics (it
+                        carries its own runtime and its own soft-MMU window
+                        table).  ir is the old pipeline:
                         \`--backend=ir --lift-all --soft-mmu\` + wasm-ld via
-                        build-guest-fast.sh.  \`--soft-mmu\` is passed on the ir
-                        path only — the direct backend maps guest addresses 1:1
-                        and has no soft-MMU model yet (D5), so a guest that
-                        needs --soft-mmu cannot use direct.  auto is the legacy
-                        try-direct-then-ir fallback, kept for
-                        tools/x64lang-parity.mjs only.  Precedence: --backend
-                        flag > $X64LANG_BACKEND > default; the environment
-                        variable accepts only direct|ir (as x64lang does).
+                        build-guest-fast.sh.  There is no auto and no silent
+                        fallback: an instruction the direct backend cannot
+                        lower is a hard error with the address, the opcode
+                        bytes and the mnemonic.  Precedence: --backend flag >
+                        $X64LANG_BACKEND > default; the environment variable
+                        accepts only direct|ir (as x64lang does).
   --out <file>          wasm guest (default ./guest.wasm)
   --gzip                also write <out>.gz (gzip -9 -n)
   --firmware <file>     also pack the image rootfs as <file> (.c6img.gz, the
                         page's firmware upload format)
   --opt <O0|O1|O2|Oz>   wasm link optimisation (default Oz)
+  --argv <a,b,c>        the process argv the direct module bakes into its
+                        initial stack (comma-separated; default: the image's
+                        Entrypoint+Cmd, else the entry ELF's basename).  A
+                        direct guest has no host argv: build the artifact for
+                        the argv it will run with.  The ir guest takes argv
+                        from createRuntime(), so this is a warning there.
   --split <N|auto>      build-guest-fast IR split (default: its own default)
   --jobs <N>            build-guest-fast parallel part compiles (default 8)
   --dry-run             resolve + export the rootfs and print the summary, but
@@ -271,10 +285,9 @@ function fail(code, message, hints = []) {
 /* ------------------------------------------- backend selection and hints -- */
 
 /** Delivered code generators.  `direct` is x64lang's own default; `ir` is the
- * old lift + LLVM/wasm-ld pipeline and the only path that takes `--soft-mmu`. */
+ * old lift + LLVM/wasm-ld pipeline.  Both take `--soft-mmu`; x64lang has no
+ * `auto` any more (a bare `--backend=auto` is a usage error there too). */
 export const BACKEND_MODES = ['direct', 'ir'];
-/** Legacy fallback (`try direct, then ir`) kept for tools/x64lang-parity.mjs. */
-export const BACKEND_LEGACY_MODES = ['auto'];
 export const BACKEND_DEFAULT = 'direct';
 /** Lines of x64lang stderr kept in an error message / classification result. */
 const STDERR_TAIL_LINES = 6;
@@ -283,15 +296,16 @@ const STDERR_TAIL_LINES = 6;
  * Effective backend, with the documented precedence:
  *   `--backend` flag  >  `$X64LANG_BACKEND`  >  BACKEND_DEFAULT (`direct`).
  * `env` is a parameter (defaulting to process.env) so callers and tests never
- * have to mutate the real environment.  The flag also accepts the legacy
- * `auto`; the environment variable follows x64lang and accepts `direct|ir`
- * only.  Returns `{backend, source}` with source 'flag' | 'env' | 'default'.
+ * have to mutate the real environment.  Both the flag and the environment
+ * variable accept `direct|ir` only: `auto` was removed from x64lang
+ * (docs/x64lang-backend-default.md) and is a usage error here as well.
+ * Returns `{backend, source}` with source 'flag' | 'env' | 'default'.
  */
 export function resolveBackend(flag, env = process.env) {
 	const envValue = env && typeof env.X64LANG_BACKEND === 'string' ? env.X64LANG_BACKEND.trim() : '';
 	if (flag !== null && flag !== undefined) {
 		const value = String(flag).trim().toLowerCase();
-		if (![...BACKEND_MODES, ...BACKEND_LEGACY_MODES].includes(value)) {
+		if (!BACKEND_MODES.includes(value)) {
 			throw fail('EUSAGE', `--backend must be direct or ir, got ${JSON.stringify(String(flag))}`);
 		}
 		return { backend: value, source: 'flag' };
@@ -308,20 +322,26 @@ export function resolveBackend(flag, env = process.env) {
 
 /**
  * `x64lang` argv for the direct encoder (the default).  One command writes the
- * guest: no `--lift-all`, no IR output and, crucially, no `--soft-mmu` — the
- * direct backend maps guest addresses 1:1, has no soft-MMU model yet (D5) and
- * rejects the flag outright.
+ * guest: no IR output, no wasm-ld.  `--soft-mmu` is passed like the IR path
+ * does (D5): the direct emitter then translates every guest address through
+ * the emitted window table (`__w_win_table`) instead of mapping it 1:1, which
+ * is what makes a real guest's stack, brk and mmap fit in one wasm32 memory.
+ * `--argv` is the process argv the module bakes into its initial stack; the
+ * direct artifact has no host to inherit one from.
  */
-export function x64langDirectArgs({ elf, out, stats = true }) {
-	const args = [elf, '--backend=direct', '-o', out];
+export function x64langDirectArgs({ elf, out, argv = [], stats = true }) {
+	const args = [elf, '--backend=direct', '--soft-mmu', '--lift-all'];
+	if (argv.length) args.push('--argv', argv.join(','));
+	args.push('-o', out);
 	if (stats) args.push('--stats');
 	return args;
 }
 
 /**
- * `x64lang` argv for the IR pipeline.  This is the only path that gets
- * `--soft-mmu` (the lift assumes it) and the only one that can lift multi-DSO
- * guests (`--lib` / `--lib-path`).
+ * `x64lang` argv for the IR pipeline.  It gets `--soft-mmu` too (the lift
+ * assumes it) and is the only one that can lift multi-DSO guests
+ * (`--lib` / `--lib-path`).  Its argv comes from createRuntime(), not from
+ * the artifact, so no `--argv` here.
  */
 export function x64langIrArgs({ elf, out, libs = [], libPaths = [], stats = true }) {
 	const args = [elf, '--backend=ir', '--lift-all', '--soft-mmu'];
@@ -335,39 +355,39 @@ export function x64langIrArgs({ elf, out, libs = [], libPaths = [], stats = true
 /** Failure classes the hint selector recognises. */
 export const HINT_CLASSES = {
 	STRIPPED: 'stripped-entry',
-	SOFT_MMU: 'soft-mmu-direct',
 	UNSUPPORTED_INSN: 'unsupported-instruction',
 	DYNAMIC: 'dynamic-elf',
+	STALE: 'stale-x64lang',
 	UNKNOWN: 'unknown',
 };
 
 const STRIPPED_HINT =
 	'the lift needs stripped-entry/IFUNC synthesis for this ELF: apply ' +
 	'tools/x64lang/patches/stripped-entry.patch and rebuild the compiler (see tools/x64lang/README.md)';
-const SOFT_MMU_HINT_MMU =
-	'the direct backend has no soft-MMU model yet (D5): it maps guest addresses 1:1 and rejects --soft-mmu';
-const SOFT_MMU_HINT_FALLBACK =
-	'rerun with --backend=ir to lift this guest on the old pipeline until D5 lands';
 const UNSUPPORTED_INSN_HINT = 'use --backend=ir to fall back until the instruction is covered';
 const DYNAMIC_HINT_STATIC =
 	'the wasm runtime has no dynamic loader (AT_BASE=0): only static, self-contained ELFs lift';
 const DYNAMIC_HINT_MULTI =
 	'dynamic images need the multi-DSO lift (--lib/--lib-path): see docs/x64lang-dynamic-linking.md';
+/* Not a suggestion to switch backends: both backends take --soft-mmu today, so
+ * this line means the *toolchain* is older than the tool. */
+const STALE_HINT =
+	'this x64lang predates --soft-mmu on the direct backend (D5 closed): rebuild x64lang, ' +
+	'see docs/x64lang-backend-default.md';
 
 /**
  * Classify a failed `x64lang` run from its stderr.  The returned `diagnostic`
  * is the (untouched) tail of that stderr; `hints` is empty for anything we do
  * not recognise, because a wrong suggestion is worse than none.  Order:
- * direct/soft-mmu, unsupported instruction, dynamic ELF, stripped synthesis,
- * then unknown.
+ * unsupported instruction, dynamic ELF, stripped synthesis, stale toolchain,
+ * then unknown.  There is no "no soft-MMU model yet (D5)" class: both backends
+ * take `--soft-mmu` now (D5 closed), so the old "--soft-mmu is IR-only"
+ * diagnostic can only come from an x64lang built before that.
  */
 export function classifyX64langFailure(stderr, { backend = 'direct' } = {}) {
 	const text = String(stderr || '');
 	const diagnostic = text.trim().split('\n').slice(-STDERR_TAIL_LINES).join('\n');
 	const result = (level, hints) => ({ class: level, backend, diagnostic, hints });
-	if (/--soft-mmu[^\n]*IR path|soft-MMU model|direct backend[^\n]*1:1/i.test(text)) {
-		return result(HINT_CLASSES.SOFT_MMU, [SOFT_MMU_HINT_MMU, SOFT_MMU_HINT_FALLBACK]);
-	}
 	if (/unsupported by the direct backend|unsupported instruction|direct backend[^\n]*(?:cannot|does not|doesn't) (?:encode|cover|support)/i.test(text)) {
 		return result(HINT_CLASSES.UNSUPPORTED_INSN, [UNSUPPORTED_INSN_HINT]);
 	}
@@ -376,6 +396,9 @@ export function classifyX64langFailure(stderr, { backend = 'direct' } = {}) {
 	}
 	if (/entry point is not the start of a sized function|no \.symtab|no symbol table|stripped[- ]entry|IFUNC|needs function symbols/i.test(text)) {
 		return result(HINT_CLASSES.STRIPPED, [STRIPPED_HINT]);
+	}
+	if (/--soft-mmu only exists on the IR path|direct backend maps guest addresses 1\s*:\s*1/i.test(text)) {
+		return result(HINT_CLASSES.STALE, [STALE_HINT]);
 	}
 	return result(HINT_CLASSES.UNKNOWN, []);
 }
@@ -487,6 +510,9 @@ export function parseArgs(argv) {
 		keep: false,
 		json: false,
 		opt: 'Oz',
+		/* null = not given: buildGuest() then bakes the image's
+		 * Entrypoint+Cmd (or the entry ELF's basename) for the direct module. */
+		argv: null,
 		split: null,
 		jobs: null,
 		allowDynamic: false,
@@ -568,6 +594,14 @@ export function parseArgs(argv) {
 					throw fail('EUSAGE', `--opt must be one of O0|O1|O2|O3|Oz, got ${JSON.stringify(value)}`);
 				}
 				opts.opt = value;
+				break;
+			}
+			case '--argv': {
+				/* x64lang's own spelling: one comma-separated list.  An argument
+				 * that itself contains a comma cannot be expressed — the same
+				 * limit x64lang's --argv has. */
+				const value = need('--argv');
+				opts.argv = value === '' ? [] : value.split(',');
 				break;
 			}
 			case '--split': {
@@ -1137,6 +1171,9 @@ export async function buildGuest(inputOpts) {
 		keep: false,
 		json: false,
 		opt: 'Oz',
+		/* null = not given: the image's Entrypoint+Cmd (else the entry ELF's
+		 * basename) becomes the argv the direct module bakes. */
+		argv: null,
 		split: null,
 		jobs: null,
 		allowDynamic: false,
@@ -1424,29 +1461,47 @@ export async function buildGuest(inputOpts) {
 		const runtimeDir = resolveRuntimeDir(opts.runtimeDir, x64lang);
 		const { libs, libPaths } = resolveLibs(rootfs, opts);
 
-		/* ---- 5b. backend: direct (default) | ir | auto (legacy) ---------- */
+		/* ---- 5b. backend: direct (default) | ir -------------------------- */
 		/* `direct` is x64lang's own default and this tool's: one command writes
-		 * a self-contained wasm32 guest (it imports only linux.syscall, so a
-		 * host supplies that one import instead of the c6os adapter's
-		 * env.__x64_host_* set).  `ir` is the old lift -> LLVM -> wasm-ld chain.
-		 * Only the IR path passes `--soft-mmu`: the direct backend maps guest
-		 * addresses 1:1 and has no soft-MMU model yet (D5), so a guest needing
-		 * --soft-mmu is IR-only.  `auto` is the legacy try-direct-then-ir
-		 * fallback, kept for tools/x64lang-parity.mjs. */
+		 * a self-contained wasm32 guest (it imports linux.syscall plus the
+		 * runtime's two diagnostics, so a host supplies those instead of the
+		 * c6os adapter's env.__x64_host_* set).  `ir` is the old lift -> LLVM ->
+		 * wasm-ld chain.  Both paths pass `--soft-mmu`: the direct emitter then
+		 * translates every guest address through the window table it emits
+		 * (`__w_win_table`, x64lang D5) rather than mapping it 1:1.  There is
+		 * no `auto`: an instruction the direct backend cannot lower is a hard
+		 * error, exactly as x64lang documents. */
 		const { backend: requestedBackend, source: backendSource } = resolveBackend(opts.backend ?? null);
 		const agent = isAgentElf(choice.guestPath) && !opts.fork;
 		if (opts.fork && isAgentElf(choice.guestPath)) {
 			warnings.push('--fork forced the shell profile for a uya-agent ELF; the shipped TUI expects the agent profile');
 		}
-		let usedBackend = requestedBackend === 'auto' ? 'ir' : requestedBackend;
+		/* The direct module bakes its process argv: --argv when given, else the
+		 * image's Entrypoint+Cmd (docker's own process), else argv[0]'s
+		 * basename.  The IR guest takes argv from createRuntime() instead. */
+		const configArgv = [...(imageConfig?.entrypoint ?? []), ...(imageConfig?.cmd ?? [])].filter(
+			(v) => typeof v === 'string'
+		);
+		const directArgv =
+			opts.argv !== null && opts.argv !== undefined
+				? opts.argv.map(String)
+				: configArgv.length
+					? configArgv
+					: [path.posix.basename(choice.guestPath)];
+		if (requestedBackend === 'ir' && opts.argv !== null && opts.argv !== undefined) {
+			warnings.push('--argv is baked by the direct backend only; the ir guest takes argv from createRuntime() (ignored)');
+		}
+		if (requestedBackend === 'direct' && (opts.libs.length || opts.libPaths.length)) {
+			warnings.push('--lib/--lib-path apply to the ir lift only; ignored for --backend=direct');
+		}
+		let usedBackend = requestedBackend;
 		let directStats = null;
-		let directMiss = null;
+		let directArgvUsed = null;
 		const wasmTmp = path.join(workDir, 'guest.wasm');
-		if (requestedBackend !== 'ir') {
+		if (requestedBackend === 'direct') {
 			const directOut = path.join(workDir, 'guest.direct.wasm');
-			/* never `--soft-mmu` here: the direct backend rejects it (D5) */
-			const directArgs = x64langDirectArgs({ elf: fixedElf, out: directOut });
-			log(`direct  ${x64lang} --backend=direct`);
+			const directArgs = x64langDirectArgs({ elf: fixedElf, out: directOut, argv: directArgv });
+			log(`direct  ${x64lang} --backend=direct --soft-mmu --lift-all --argv ${directArgv.join(',')}`);
 			const direct = spawnSync(x64lang, directArgs, {
 				encoding: 'utf8',
 				maxBuffer: 64 * 1024 * 1024,
@@ -1459,23 +1514,18 @@ export async function buildGuest(inputOpts) {
 			if (directErr.trim()) process.stderr.write(directErr);
 			if (direct.status === 0 && fs.existsSync(directOut) && fs.statSync(directOut).size > 0) {
 				fs.renameSync(directOut, wasmTmp);
-				usedBackend = 'direct';
+				directArgvUsed = directArgv;
 				directStats = (directErr.match(/^x64lang: stats backend=direct.*$/m) || [null])[0];
 				log('direct  emitted the guest without LLVM IR or wasm-ld');
 			} else {
 				const verdict = classifyX64langFailure(directErr, { backend: 'direct' });
-				directMiss = verdict.diagnostic.split('\n').pop() || `x64lang exited ${direct.status}`;
 				try { fs.rmSync(directOut, { force: true }); } catch { /* ignore */ }
-				if (requestedBackend === 'direct') {
-					throw fail(
-						'EDIRECT',
-						`--backend=direct could not emit this guest (exit ${direct.status})` +
-							`${verdict.diagnostic ? `:\n${verdict.diagnostic}` : ''}`,
-						verdict.hints
-					);
-				}
-				warnings.push(`backend auto: direct missed, compiled with ir (${directMiss})`);
-				log(`direct  unsupported (${directMiss}); falling back to the ir pipeline`);
+				throw fail(
+					'EDIRECT',
+					`--backend=direct could not emit this guest (exit ${direct.status})` +
+						`${verdict.diagnostic ? `:\n${verdict.diagnostic}` : ''}`,
+					verdict.hints
+				);
 			}
 		}
 
@@ -1661,7 +1711,10 @@ export async function buildGuest(inputOpts) {
 			},
 			build: {
 				backend: { requested: requestedBackend, used: usedBackend, source: backendSource,
-					direct: directStats, directMiss },
+					direct: directStats,
+					/* the argv baked into a direct module (null on the ir path,
+					 * where createRuntime() supplies it) */
+					argv: directArgvUsed },
 				profile: agent ? 'agent' : 'shell',
 				opt: opts.opt,
 				asyncify: !agent && opts.asyncify,

@@ -83,7 +83,7 @@ const SUITES = [
 		 * keeps it opt-in; run the file without this variable (or run
 		 * `x64lang-parity.mjs run --image ...` by hand) for full coverage. */
 		env: { X64LANG_PARITY_NO_IMAGE: '1' },
-		why: 'native-vs-wasm byte parity (stdout/stderr/rc) for the §6.4 corpus: corpus schema, first-diff formatting, normalization policy, the fixture legs, and the direct-backend host',
+		why: 'native-vs-wasm byte parity (stdout/stderr/rc) for the §6.4 corpus: corpus schema, first-diff formatting, normalization policy, the fixture legs, the default direct backend with its window-table host, and per-case backend declarations',
 	},
 	{
 		id: 'shell-netfs',
@@ -164,10 +164,10 @@ const SUITES = [
 		id: 'guest-args',
 		file: 'tools/x64-docker-guest.args.test.mjs',
 		args: [],
-		why: 'x64-docker-guest backend wiring: the direct/ir x64lang argv (--backend=direct ' +
-			'vs --backend=ir --lift-all --soft-mmu, so --soft-mmu never reaches the direct ' +
-			'backend), --backend > $X64LANG_BACKEND > direct precedence, and the failure-hint ' +
-			'classes (stripped-entry, soft-mmu/D5, unsupported instruction, dynamic ELF, none) ' +
+		why: 'x64-docker-guest backend wiring: the direct/ir x64lang argv (both get ' +
+			'--soft-mmu --lift-all; only the direct one bakes --argv), --backend > ' +
+			'$X64LANG_BACKEND > direct precedence, no auto, and the failure-hint classes ' +
+			'(stripped-entry, unsupported instruction, dynamic ELF, stale-x64lang, none) ' +
 			'from stderr fixtures (no docker, no x64lang, no wasm toolchain)',
 	},
 	{

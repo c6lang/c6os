@@ -24,13 +24,14 @@
 | A7 | 间接调用目标发现（`call *reg`/`call *mem`、跳转表） | 函数指针、`qsort`、`awk` | closed (x64lang d66bd46：绝对跳转表/立即数函数指针已 seed，fnpsave/jtabs 差分过) |
 | A8 | `--program-module` 与 direct 的组合（入口/ argv/表布局） | 默认后端切换 | open（program-module 合并后验证） |
 | A9 | ~~auto 覆盖扫描~~ → 已改为「默认 direct、未覆盖即报错」（x64lang 42475ad） | 默认后端 | closed |
+| A10 | `xgetbv`（`0f 01 d0`）未进 direct 覆盖表 | 静态 glibc 的 IFUNC resolver 在 `main` 之前就执行它，所以 `gcc -static` 的差分 fixture 在 direct 下**构建失败**（实测 `0f 01 d0` at `0x4028b8`）；它们因此在 `tools/parity/corpus.json` 里声明 `backends: ["ir"]` | open |
 
 ## B. 语义/运行时缺口（IR 路径同样存在）
 
 | # | 缺口 | 现象 | 状态 |
 |---|---|---|---|
 | B1 | guest x87 剩余形态：`fistp/fild m64int`、`fld %st(0)`、`fadd m32`、`de` `fsubr/fdivr` | busybox 浮点格式化、`awk` | open（sub-39 补丁带剩余项） |
-| B2 | 软 MMU：`x64_mmu_bootstrap()` 非零 → trap 0x0/reason 3；窗口几何与 `lift/addr.c6` 不一致（21 个 `tests/mmu_sw.sh` 失败） | 大内存程序、`sort`/`tar` | open |
+| B2 | 软 MMU（**仅 IR 路径**）：`x64_mmu_bootstrap()` 非零 → trap 0x0/reason 3；窗口几何与 `lift/addr.c6` 不一致（21 个 `tests/mmu_sw.sh` 失败）。direct 后端不走这条运行时，它把窗口表写进产物（D5 已关闭） | 大内存程序、`sort`/`tar` | open |
 | B3 | adapter 不给已装载 DSO 发布 `x64_win_*` 窗口 → 跨模块调用 trap reason 8 | `dlopen` 的 applet/插件 | open |
 | B4 | `AT_BASE`/辅助向量与真实 loader 的差异 | `ld.so` 相关探测 | open |
 | B5 | `setjmp/longjmp`（按 jmp_buf 形状识别）已修，但 `sigsetjmp`/`_FORTIFY` 变体未验证 | `awk`/`sh` 深路径 | open |
@@ -53,8 +54,8 @@
 | D1 | 语料必须覆盖 405/405（生成器断言 `busybox --list` 数量） | `tools/parity/gen-applets.mjs` + `applets.json` | open |
 | D2 | 每类不一致先加最小复现再用修 | 每个 PR 必须带 corpus 里的一条新 case | open |
 | D3 | 门禁：`suite --all-applets` 必须 405/405 且 0 未解释排除 | 进 `tools/ci/run-node-suites.mjs` | open |
-| D4 | 默认后端切 `auto` 的前置条件 | IR 与 direct 两条路径都 405/405 | open |
-| D5 | 性能度量随每次修复更新（端到端时间/尺寸），避免只报编码阶段 | corpus 报告附 `timings` | open |
+| D4 | ~~默认后端切 `auto` 的前置条件~~ → 默认已切 direct、`auto` 删除（x64lang 42475ad，见 `docs/x64lang-backend-default.md`） | 默认后端 | closed |
+| D5 | 性能度量随每次修复更新（端到端时间/尺寸），避免只报编码阶段；x64lang 侧的同一个编号（D5）指 **direct 后端的软 MMU** | corpus 报告带 `timings`；`docs/x64lang-docker-guest.md` §5 现在同时给 direct 与 IR 两条路径的端到端时间/尺寸。direct 不再是 1:1 映射、也不再拒绝 `--soft-mmu`：它把窗口表写进 wasm（导出 `__w_win_table`，u32 count/spare + 24 B 行 `{i64 base, i64 size, i32 host, i32 kind}`，kind 0 scratch/1 镜像/2 RAM/3 mmap/4 brk），宿主按行翻译、`brk/mmap` 从行内 bump 分配 | closed (x64lang 54747b8 + 本次工具/适配器改动) |
 
 ## 顺序
 
@@ -62,5 +63,5 @@
 2. 接入 405 applet 语料，跑出第一份真实 mismatch 清单，回填本表。
 3. 按影响面修 A1–A9、B1–B5（每个缺口一个补丁 + 差分 fixture + corpus case）。
 4. 修 C 类环境差异，直到两侧输入完全一致。
-5. `suite --all-applets` 405/405 后，默认后端切 `auto`（必要时 `direct`），
-   并把本表全部行标为 `closed`，附最终证据：命令、计数、时间、尺寸。
+5. `suite --all-applets` 405/405 后默认后端已是 `direct`（`auto` 已删除），
+   把本表全部行标为 `closed`，附最终证据：命令、计数、时间、尺寸。

@@ -3,32 +3,32 @@
  * x64-docker-guest.args.test.mjs — hermetic gate for the x64lang backend
  * wiring in tools/x64-docker-guest.mjs.
  *
- * x64lang main (42475ad, docs/x64lang-backend-default.md) made the direct
- * wasm encoder the default and made `--soft-mmu` an IR-only flag:
- *
- *   x64lang: --soft-mmu only exists on the IR path; the direct backend maps
- *            guest addresses 1:1 (D5)
- *
- * So the guest tool must (1) default to direct, (2) pass `--backend=<v>` to
- * x64lang on both paths, (3) pass `--soft-mmu` on the IR path ONLY, and
- * (4) classify a failed x64lang run instead of always pointing at
- * stripped-entry.patch.
+ * x64lang main (docs/x64lang-backend-default.md) made the direct wasm encoder
+ * the default, closed D5 (the direct backend has its own soft MMU: it emits a
+ * window table) and removed `auto`.  So the guest tool must
+ * (1) default to direct, (2) pass `--backend=<v>` to x64lang on both paths,
+ * (3) pass `--soft-mmu --lift-all` on BOTH paths, (4) bake the process argv
+ * into a direct module with `--argv a,b,c`, and (5) classify a failed x64lang
+ * run instead of always pointing at stripped-entry.patch.
  *
  * This suite needs no docker, no x64lang and no wasm toolchain: it imports the
  * exported argv builders / backend resolver / hint classifier, reads the
  * source for the wiring guard, and runs `--help` once.
  *
  * Coverage:
- *   1. direct argv: `--backend=direct`, no `--soft-mmu`, no `--lift-all`;
- *   2. ir argv: `--backend=ir`, `--lift-all`, `--soft-mmu`, libs/paths;
- *   3. the two vectors differ only in the backend flag and the IR-only flags;
+ *   1. direct argv: `--backend=direct --soft-mmu --lift-all`, plus `--argv`;
+ *   2. ir argv: `--backend=ir --lift-all --soft-mmu`, plus libs/paths;
+ *   3. the two vectors differ only in the backend flag and the backend-only
+ *      flags (direct bakes argv, IR takes libs);
  *   4. backend precedence: --backend > $X64LANG_BACKEND > direct;
- *   5. invalid values (flag and env) are usage errors; env mirrors x64lang and
- *      refuses `auto`, while the flag keeps `auto` for tools/x64lang-parity.mjs;
- *   6. hint classification for all five classes from captured/documented
- *      stderr fixtures;
- *   7. `--help` states the default, the IR escape hatch and the D5 limit;
- *   8. the tool actually calls the builders (no literal `--soft-mmu` left).
+ *   5. invalid values (flag and env) are usage errors, `auto` included: x64lang
+ *      has no auto and neither does the tool;
+ *   6. hint classification for all six classes from captured/documented stderr
+ *      fixtures, including the stale-toolchain one that used to say "rerun with
+ *      --backend=ir";
+ *   7. `--help` states the default, the soft-MMU/argv recipe and the IR escape
+ *      hatch;
+ *   8. the tool actually calls the builders, and passes `--soft-mmu` to both.
  *
  * Success ends with exactly: PASS <n> checks
  */
@@ -93,17 +93,24 @@ const direct = x64langDirectArgs({ elf: ELF, out: OUT });
 const ir = x64langIrArgs({ elf: ELF, out: OUT });
 
 check(
-	'direct argv is exactly [elf, --backend=direct, -o, out, --stats]',
-	JSON.stringify(direct) === JSON.stringify([ELF, '--backend=direct', '-o', OUT, '--stats']),
+	'direct argv is exactly [elf, --backend=direct, --soft-mmu, --lift-all, -o, out, --stats]',
+	JSON.stringify(direct) === JSON.stringify([ELF, '--backend=direct', '--soft-mmu', '--lift-all', '-o', OUT, '--stats']),
 	JSON.stringify(direct)
 );
 check('direct argv contains --backend=direct', direct.includes('--backend=direct'));
+check('direct argv passes --soft-mmu (D5 closed: the direct backend has a window table)', direct.includes('--soft-mmu'));
+check('direct argv passes --lift-all (the direct backend lifts too)', direct.includes('--lift-all'));
+check('direct argv omits --argv when no argv was requested', !direct.includes('--argv'));
+
+/* A direct module is self-contained: x64lang bakes argv into its initial stack
+ * at build time, so the tool has to hand it over (comma-separated, max 64). */
+const directArgv = x64langDirectArgs({ elf: ELF, out: OUT, argv: ['busybox', 'echo', 'hello'] });
 check(
-	'direct argv contains NO --soft-mmu',
-	!direct.some((a) => a === '--soft-mmu' || a.startsWith('--soft-mmu')),
-	JSON.stringify(direct)
+	'direct argv bakes --argv a,b,c before -o',
+	JSON.stringify(directArgv) ===
+		JSON.stringify([ELF, '--backend=direct', '--soft-mmu', '--lift-all', '--argv', 'busybox,echo,hello', '-o', OUT, '--stats']),
+	JSON.stringify(directArgv)
 );
-check('direct argv contains NO --lift-all (it is not a lift)', !direct.includes('--lift-all'));
 check(
 	'ir argv contains --backend=ir',
 	ir.includes('--backend=ir'),
@@ -112,15 +119,20 @@ check(
 check('ir argv contains --lift-all', ir.includes('--lift-all'));
 check('ir argv contains --soft-mmu', ir.includes('--soft-mmu'));
 check('ir argv never contains --backend=direct', !ir.includes('--backend=direct'));
+check(
+	'ir argv never bakes argv (the IR guest reads it from createRuntime)',
+	!ir.includes('--argv'),
+	JSON.stringify(ir)
+);
 
 /* Same elf and out, so the difference is exactly the backend selector plus the
- * IR-only flags -- nothing else. */
+ * flags only one backend has. */
 const directOnly = onlyIn(direct, ir);
 const irOnly = onlyIn(ir, direct);
 check(
-	'the two argv vectors differ only in the backend flag and IR-only flags',
+	'the two argv vectors differ only in the backend-specific flags',
 	JSON.stringify(directOnly) === JSON.stringify(['--backend=direct']) &&
-		JSON.stringify(irOnly) === JSON.stringify(['--backend=ir', '--lift-all', '--soft-mmu']),
+		JSON.stringify(irOnly) === JSON.stringify(['--backend=ir']),
 	`direct-only=${JSON.stringify(directOnly)} ir-only=${JSON.stringify(irOnly)}`
 );
 
@@ -190,11 +202,11 @@ check(
 const badFlag = throwsUsage(() => resolveBackend('wasm', {}));
 check('--backend=wasm is a usage error', badFlag === 'EUSAGE', String(badFlag));
 
-const legacyAuto = resolveBackend('auto', {});
+const flagAuto = throwsUsage(() => resolveBackend('auto', {}));
 check(
-	'--backend=auto still resolves (legacy fallback for tools/x64lang-parity.mjs)',
-	legacyAuto.backend === 'auto' && legacyAuto.source === 'flag',
-	JSON.stringify(legacyAuto)
+	'--backend=auto is a usage error: x64lang removed auto, so the tool has no fallback to offer',
+	flagAuto === 'EUSAGE',
+	String(flagAuto)
 );
 
 /* parseArgs validates the flag eagerly but leaves the env/default to
@@ -202,7 +214,13 @@ check(
 check('parseArgs leaves an absent --backend unresolved', parseArgs(['--elf', 'x']).backend === null);
 check('parseArgs accepts --backend=ir', parseArgs(['--elf', 'x', '--backend=ir']).backend === 'ir');
 check('parseArgs accepts --backend direct', parseArgs(['--elf', 'x', '--backend', 'direct']).backend === 'direct');
-check('parseArgs accepts --backend=auto (legacy)', parseArgs(['--elf', 'x', '--backend=auto']).backend === 'auto');
+const parseAuto = throwsUsage(() => parseArgs(['--elf', 'x', '--backend=auto']));
+check('parseArgs rejects --backend=auto eagerly', parseAuto === 'EUSAGE', String(parseAuto));
+check(
+	'parseArgs accepts --argv a,b,c',
+	JSON.stringify(parseArgs(['--elf', 'x', '--argv', 'busybox,echo,hello']).argv) === JSON.stringify(['busybox', 'echo', 'hello']),
+	JSON.stringify(parseArgs(['--elf', 'x', '--argv', 'busybox,echo,hello']).argv)
+);
 const emptyFlag = throwsUsage(() => resolveBackend('', {}));
 check('an empty --backend= is a usage error, not a silent default', emptyFlag === 'EUSAGE', String(emptyFlag));
 const parseBad = throwsUsage(() => parseArgs(['--elf', 'x', '--backend=bogus']));
@@ -226,25 +244,26 @@ check(
 	JSON.stringify(stripped.diagnostic)
 );
 
-/* (b) --soft-mmu rejected by the direct backend.
- * Sample: verbatim from the failure this change fixes (x64lang 42475ad). */
+/* (b) the old "--soft-mmu is IR-only" line can only come from an x64lang built
+ * before D5 closed.  Sample: verbatim from x64lang 42475ad, the failure the
+ * tool used to work around. */
 const SOFT_MMU_STDERR = 'x64lang: --soft-mmu only exists on the IR path; the direct backend maps guest addresses 1:1 (D5)';
 const softMmu = classifyX64langFailure(SOFT_MMU_STDERR, { backend: 'direct' });
-check('(b) soft-mmu rejection is classified soft-mmu-direct', softMmu.class === HINT_CLASSES.SOFT_MMU, softMmu.class);
+check('(b) the pre-D5 line is classified stale-x64lang', softMmu.class === HINT_CLASSES.STALE, softMmu.class);
 check(
-	'(b) hint says direct has no MMU model yet (D5)',
-	softMmu.hints.some((h) => /no soft-MMU model yet/i.test(h) && /D5/.test(h)),
-	JSON.stringify(softMmu.hints)
-);
-check(
-	'(b) hint suggests --backend=ir',
-	softMmu.hints.some((h) => h.includes('--backend=ir')),
+	'(b) the hint says to rebuild x64lang, not to rerun with --backend=ir',
+	softMmu.hints.some((h) => /rebuild x64lang/i.test(h)) && !softMmu.hints.some((h) => /rerun|--backend=ir/.test(h)),
 	JSON.stringify(softMmu.hints)
 );
 check(
 	'(b) a --backend=direct failure never gets the stripped-entry hint',
 	!softMmu.hints.some((h) => /stripped-entry\.patch/.test(h)),
 	JSON.stringify(softMmu.hints)
+);
+check(
+	'(b) there is no soft-mmu class left in HINT_CLASSES',
+	HINT_CLASSES.SOFT_MMU === undefined,
+	String(HINT_CLASSES.SOFT_MMU)
 );
 
 /* (c) unsupported instruction from the direct encoder.
@@ -313,7 +332,9 @@ check('--help exits 0', help.status === 0, `exit ${help.status}`);
 check('--help names --backend <direct|ir>', /--backend <direct\|ir>/.test(helpText));
 check('--help states the default is direct', /default direct/i.test(helpText));
 check('--help documents --backend=ir as the old pipeline', /--backend=ir/.test(helpText) && /old pipeline/.test(helpText));
-check('--help states the direct path cannot take --soft-mmu yet', /--soft-mmu/.test(helpText) && /D5/.test(helpText));
+check('--help gives the direct recipe --backend=direct --soft-mmu', /--soft-mmu/.test(helpText) && /\bdirect\b/.test(helpText));
+check('--help documents --argv (a direct module bakes its process argv)', /--argv/.test(helpText));
+check('--help says there is no auto', /no auto|not auto|auto is/i.test(helpText));
 check(
 	'--help documents the flag > env > default precedence',
 	/X64LANG_BACKEND/.test(helpText) && /Precedence/i.test(helpText)
@@ -324,11 +345,16 @@ check(
 const source = fs.readFileSync(TOOL, 'utf8');
 const softMmuLiterals = source.match(/'--soft-mmu'/g) || [];
 check(
-	'exactly one literal --soft-mmu exists (inside the ir builder)',
-	softMmuLiterals.length === 1,
+	'--soft-mmu is a literal in both builders (two paths, one flag)',
+	softMmuLiterals.length === 2,
 	`${softMmuLiterals.length} literal(s)`
 );
 check('buildGuest builds the direct argv with x64langDirectArgs()', /x64langDirectArgs\(\{/.test(source));
+check(
+	'buildGuest hands the direct backend its argv (--argv comes from the builder)',
+	/directArgv/.test(source) && /'\.\.\.argv'|\.\.\.argv\b/.test(source) === false
+);
+check('the auto fallback is gone from the tool', !/BACKEND_LEGACY_MODES|directMiss/.test(source));
 check('buildGuest builds the lift argv with x64langIrArgs()', /x64langIrArgs\(\{/.test(source));
 check(
 	'the old always-stripped direct hint is gone',

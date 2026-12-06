@@ -11,6 +11,7 @@
 | 默认（`--backend=direct`） | 直出编码。遇到未覆盖指令：退出码非 0，stderr 打印 `<elf>: <addr> [<bytes>] <insn> unsupported by the direct backend`，并按 `--stats` 计数；绝不产出半成品 wasm |
 | `--backend=ir` | 旧管线（lift → `.ll` → clang/wasm-opt），永远可用 |
 | `X64LANG_BACKEND` | 覆盖默认值，只接受 `direct` / `ir`（`auto` 已删除，传了即用法错误） |
+| `--soft-mmu` | **两个后端都接受**（direct 不再 1:1 映射：它把窗口表写进产物，见 `docs/x64lang-docker-guest.md` §3.1） |
 
 `--stats` 增加 `backend=direct`、`direct_functions=`、`direct_insns=`、
 `unsupported_insns=`（默认模式下恒为 0，否则已经报错退出）。
@@ -45,7 +46,10 @@
 - 直出路径的差分测试：同一 fixture 用 `direct` 与 `ir` 编出 wasm，跑同一组
   argv，stdout/stderr/rc 逐字节一致（`tools/x64lang-parity.mjs`）；
 - 端到端：`node tools/x64-docker-guest.mjs busybox:1.36.1-uclibc` 默认走
-  direct，`busybox echo hello` → `hello`，405 applet 全绿。
+  direct（`--backend=direct --soft-mmu --lift-all`，一条命令，无 LLVM/wasm-ld），
+  `busybox echo hello` → `hello`（`--argv` 在构建期烘进初始栈），405 applet 全绿；
+  `tools/x64lang-parity.mjs` 与 `tools/x64-docker-guest.args.test.mjs` 都以
+  direct 为默认，且不再接受 `auto`。
 
 ## 5. 风险与对策
 

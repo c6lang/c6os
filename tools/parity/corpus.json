@@ -20,12 +20,32 @@
       ]
     },
     {
+      "name": "elf-streams",
+      "fixture": "fixtures/streams.c",
+      "cflags": [
+        "-nostdlib",
+        "-no-pie",
+        "-fcf-protection=none"
+      ],
+      "argv": [
+        "streams"
+      ],
+      "stdin": "abc\n",
+      "compare": [
+        "stdout",
+        "stderr",
+        "rc"
+      ]
+    },
+    {
       "name": "elf-alu",
       "fixture": "fixtures/alu.c",
       "argv": [
         "alu"
       ],
-      "compare": [
+            "backends": ["ir"],
+      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+"compare": [
         "stdout",
         "stderr",
         "rc"
@@ -37,7 +57,9 @@
       "argv": [
         "x87"
       ],
-      "compare": [
+            "backends": ["ir"],
+      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+"compare": [
         "stdout",
         "stderr",
         "rc"
@@ -49,7 +71,9 @@
       "argv": [
         "sse"
       ],
-      "compare": [
+            "backends": ["ir"],
+      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+"compare": [
         "stdout",
         "stderr",
         "rc"
@@ -61,7 +85,9 @@
       "argv": [
         "string"
       ],
-      "compare": [
+            "backends": ["ir"],
+      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+"compare": [
         "stdout",
         "stderr",
         "rc"
@@ -73,7 +99,9 @@
       "argv": [
         "fileread"
       ],
-      "compare": [
+            "backends": ["ir"],
+      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+"compare": [
         "stdout",
         "stderr",
         "rc"
@@ -85,7 +113,9 @@
       "argv": [
         "failexit"
       ],
-      "compare": [
+            "backends": ["ir"],
+      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+"compare": [
         "stdout",
         "stderr",
         "rc"
@@ -97,7 +127,9 @@
       "argv": [
         "errpath"
       ],
-      "compare": [
+            "backends": ["ir"],
+      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+"compare": [
         "stdout",
         "stderr",
         "rc"
@@ -110,7 +142,9 @@
         "errpath",
         "no-such-input.txt"
       ],
-      "compare": [
+            "backends": ["ir"],
+      "backendsReason": "the direct backend does not lift xgetbv (0f 01 d0), which static glibc's IFUNC resolver executes before main; the IR backend covers it (gap register A10)",
+"compare": [
         "stdout",
         "stderr",
         "rc"

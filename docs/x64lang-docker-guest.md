@@ -3,10 +3,14 @@
 状态：2026-12-06。工具 `tools/x64-docker-guest.mjs`（本文件是它的说明）。
 
 一句话：给它一个 x86_64 Docker 镜像引用（或已导出的 rootfs / rootfs tar），
-它解析/导出镜像 → 选中入口 ELF → `fix-start-sym.py`（完全 stripped 的静态
-ELF 跳过）→ `x64lang --lift-all --soft-mmu` → `build-guest-fast.sh` 链接 →
-输出 `guest.wasm`（可 `--gzip`），并可把同一 rootfs 打成页面可上传的
-`.c6img.gz`。
+它解析/导出镜像 → 选中入口 ELF → **默认走 direct 直出**：
+`x64lang --backend=direct --soft-mmu --lift-all --argv …`，一条命令出
+`guest.wasm`（无 LLVM IR、无 wasm-ld）；`--backend=ir` 保留了旧的
+`--lift-all --soft-mmu` → `build-guest-fast.sh` 链接管线（逃生口/对照）。
+同一次运行还能把同一 rootfs 打成页面可上传的 `.c6img.gz`。
+
+两种后端的宿主契约都在本仓库：direct 产物自带地址空间（见 §3.1 窗口表），
+IR 产物走 `x64_runtime.c` 的软 MMU。
 
 ## 1. 用法
 
@@ -116,10 +120,17 @@ readelf -h/-l/-SW/-sW <rootfs>/<exe>                 # 校验 ELF64 / x86-64 / P
 python3 tools/x64lang/fix-start-sym.py <exe> <fixed>
 cp <exe> <fixed>                                     # 仅完全 stripped 的 ELF
 
-# 4) lift
-<tree>/build/x64lang <fixed> --lift-all --soft-mmu -o <work>/guest.ll --stats
+# 4a) 默认：direct 直出（--soft-mmu 两个后端都收；direct 用它自带的窗口表）
+<tree>/build/x64lang <fixed> --backend=direct --soft-mmu --lift-all \
+	--argv <argv0,argv1,...> -o <work>/guest.wasm --stats
+#     direct 模块是自包含的：进程 argv 在构建期烘进初始栈（--argv 逗号分隔、
+#     上限 64 项），envp 固定为 x64lang 的测试环境 ["FOO=bar"]；产物只导入
+#     linux.syscall 与两个诊断桩，导出 memory/_start/__w_win_table。
 
-# 5) 链接（对象缓存 + wasm-ld + post-opt；shell profile）
+# 4b) 旧管线：lift（--backend=ir）
+<tree>/build/x64lang <fixed> --backend=ir --lift-all --soft-mmu -o <work>/guest.ll --stats
+
+# 5) 链接（仅 IR；对象缓存 + wasm-ld + post-opt；shell profile）
 sh tools/x64lang/build-guest-fast.sh --ir <work>/guest.ll --out <work>/guest.wasm \
 	--runtime-dir <tree>/wasm --opt Oz --wait
 # 需要 fork 语义的 shell 客户机再加上 --asyncify（页面当前客户机就是这么做的）
@@ -148,7 +159,9 @@ stripped 的 ELF 也放在这个路径，只是内容是原 ELF 的副本。
 ## 3. 静态限制与 stripped 合成（最重要）
 
 x64lang 把**静态、自包含**的 ELF 提成 wasm；运行时的导入只有
-`linux.syscall` 和 `env.__x64_host_*`，**没有动态加载器/ld.so**。因此：
+`linux.syscall` 和 `env.__x64_host_*`（direct 产物换成 `linux.syscall` +
+`env.__x64_bad_addr`/`env.__x64_trap` 两个诊断桩），**没有动态加载器/ld.so**。
+因此：
 
 - 带 `PT_INTERP` 的 ELF（动态 glibc/musl PIE）被直接拒绝，报错里给出
   interpreter 与 `DT_NEEDED`，并提示 `--allow-dynamic`（只用于观察/调试：
@@ -222,10 +235,39 @@ x64lang 会在 lift 阶段失败，`ELIFT` 的提示会点名 stripped-entry 补
 `--allow-dynamic`，但动态 `busybox` 现在会在 lift 阶段因 DT_RELR 失败，还不是
 可用产物。
 
+## 3.1 direct 产物的地址空间（窗口表）
+
+direct 后端不做 1:1 映射，也没有 `x64_runtime.c`：它在产物里写一张窗口表
+（导出全局 `__w_win_table`，i64）。表头是 `u32 count, u32 spare`，接着每行
+24 字节 `{i64 base, i64 size, i32 host, i32 kind}`；`kind` 0=后端 scratch、
+1=镜像、2=普通 RAM、3=mmap、4=brk。`busybox:1.36.1-uclibc` 的 7 行实测：
+
+```
+k0 base=0x100              size=0xf00      host=0x0        | k1 base=0x400000 size=0x11e000 host=0x10000
+k4 base=0x4000000          size=0x400000   host=0x12e000   | k2 base=0x6000000 size=0x10000 host=0x52e000
+k2 base=0x20000000         size=0x100000   host=0x53e000   | k3 base=0x80000000 size=0x1000000 host=0x63e000
+k2 base=0x7fffff010000     size=0x801000   host=0x163e000
+```
+
+宿主要么按行翻译、要么明确报错，**不能假设 guest VA == 线性偏移**：
+
+- 发射器已把 `WM_SYS_PTR` 里的 syscall（0/1/2/4/5/6/16/21/63/79/82/83/84/87/
+  89/90/92/96/160/228/257/258/262/318）的缓冲参数**预先翻成线性偏移**，宿主
+  必须原样使用；其余 syscall 的地址是 guest VA，必须过窗口表（`tools/x64lang-parity.mjs`
+  的 `translateGuestAddr`、`web/x64-alpine/web/adapter.mjs` 的 `_directOffset`）。
+- `brk(12)`/`mmap(9)` 由宿主从 kind-4/kind-3 行里 bump 分配（direct 产物在
+  客户机内没有堆管理器）；`mprotect/munmap` 是 no-op；没有对应行时返回
+  `-ENOSYS`，不猜。
+- 越界读/写走 `env.__x64_bad_addr`，结构性 trap 走 `env.__x64_trap`；两者都
+  以 `x64lang: bad guest address …` / `guest trap at …` 进入宿主的 trap 台账
+  （退出码 134/132），与 IR 路径同一套诊断口径。
+
 ## 4. 产物与页面
 
-- `guest.wasm`（+ `.gz`）：c6os wasm 客户机。导入应为
-  `linux.syscall` + 若干 `env.__x64_host_*`；软 MMU 导出 `x64_mmu_*`。
+- `guest.wasm`（+ `.gz`）：c6os wasm 客户机。IR 产物的导入是
+  `linux.syscall` + 若干 `env.__x64_host_*`、导出 `x64_mmu_*`；direct 产物导入
+  `linux.syscall` + `env.__x64_bad_addr`/`env.__x64_trap`，导出
+  `memory`/`_start`/`__w_win_table`（窗口表见 §3.1）。
 - `<firmware>.c6img.gz`：与 `tools/x64-docker-image.mjs` 完全相同的容器
   （`C6XIMG1\n` + u32 LE manifest 长度 + manifest JSON + blob，再 gzip）。
   页面 `web/x64-alpine/index.html` 的 **upload image** 按钮接受
@@ -283,6 +325,28 @@ ELF 从“校验 → 合成 lift → 链接 → 固件 → 启动”整条路径
 已能解码，未建模的 x87 浮点 printf/dtoa 函数被记录原因并跳过；非浮点 applet
 （`sh`/`ls`/`echo`/`cat`/`top`…）正常，浮点 applet 调用到这些函数时以
 reason-4/reason-8 trap 结束。
+
+### 默认路径（direct 直出）实测（2026-12-06）
+
+本地镜像 `busybox:1.36.1-uclibc`（`7dbefae33a21`），命令只加输出路径，backend
+用默认值：
+
+```sh
+node tools/x64-docker-guest.mjs busybox:1.36.1-uclibc \
+	--out guest.wasm --firmware guest.c6img.gz --json
+```
+
+| 项 | 实测 |
+| --- | --- |
+| 端到端 | **20.3 s**（`resolve 32 ms` / `export 158 ms` / `select 21 ms` / `inspect 90 ms` / `firmware 76 ms` / `install 19 ms`；`linkMs = 0`，没有 IR、没有 wasm-ld） |
+| x64lang | `--backend=direct --soft-mmu --lift-all --argv sh`；`stats backend=direct funcs=3935 instructions=273986 unsupported_insns=0` |
+| 产物 | `guest.wasm` 39,514,983 B（`--argv busybox,echo,hello` 时；默认 `sh` 时 39,514,951 B，`sha256 21dca53c…`），`.c6img.gz` 767,191 B（440 entries、blob 1,227,520 B） |
+| 启动（`--argv busybox,echo,hello`） | adapter + `c6os.wasm`：`echo hello` → `hello\n`（rc 0，trap 台账为空，窗口表 7 行见 §3.1）；`busybox --list` → 404 行 / 2,777 B |
+| 启动（默认 `--argv sh`） | trap `reason 2 (divide error)` @ `0x4035c2`（x64lang `tests/direct_host.mjs` 得到同一结果）——A2（`div` 形态）缺口，已登记 |
+
+对比同一镜像的 IR 路径（§5 表：lift 7–12 s + 链接 220–500 s + post-opt 25–29 s），
+direct 把端到端从**分钟级**压到 **20 s**，产物是 IR 的 2–4 倍大（39.5 MB vs
+9.9/18.7 MB）：尺寸换时间，页面按需 gzip 后 767 KB。
 
 ## 6. 验收测试
 
@@ -378,5 +442,9 @@ BusyBox ELF 由 `C6X_TEST_BUSYBOX_ELF` 决定，产物字节只对同一 ELF 可
   结束；非浮点 applet 不受影响。
 - 页面 guest override：上传 `.c6img.gz` 只替换文件系统，不能替换客户机
   wasm；页面尚未提供 guest 上传/选择。
+- direct 产物的 `argv` 是**构建期**烘死的（`x64lang --argv a,b,c`，逗号分隔、
+  上限 64 项），`envp` 固定为 x64lang 的测试环境 `["FOO=bar"]`（x64lang 侧尚无
+  `--env`）：要跑哪个 applet 就在构建时给哪个 argv，运行时换 argv 不会生效。
+  另外 `busybox sh` 目前会走到 A2 的 `div` 缺口（`reason 2 (divide error)`）。
 - 固件打包在内存里拼 blob（与 `tools/x64-docker-image.mjs` 相同限制），
   超大镜像请配合 `--max-bytes`。

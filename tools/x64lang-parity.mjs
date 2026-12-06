@@ -15,20 +15,24 @@
  *                          a noexec filesystem).
  *                          --image: `docker run --rm -i` of the same image and
  *                          command.
- *   wasm side              --elf: tools/x64-docker-guest.mjs --elf lifts and links
- *                          the ELF (or emits it directly with --backend=direct)
- *                          and web/x64-alpine/web/adapter.mjs runs the guest with
- *                          the identical argv/env/stdin.
+ *   wasm side              --elf: tools/x64-docker-guest.mjs --elf lifts the ELF
+ *                          (direct is the default; `--backend=ir` is the old
+ *                          pipeline) and web/x64-alpine/web/adapter.mjs runs
+ *                          the guest with the identical argv/env/stdin.
  *                          --image: tools/x64-docker-guest.mjs <ref> builds the
  *                          guest and a .c6img.gz rootfs; the adapter mounts that
  *                          image, so the guest sees the image's own filesystem.
+ *                          A direct guest bakes its process argv at build time,
+ *                          so the harness passes the case's argv to the build
+ *                          (`x64lang --argv`) and its environ is x64lang's baked
+ *                          ["FOO=bar"] on both sides (see DIRECT_BAKED_ENVP).
  *   compare                stdout bytes, stderr bytes, exit code (per case
  *                          `compare` list).  Normalization is opt-in per case and
  *                          every rule carries a reason that this tool prints.
  *
  * USAGE
  *   node tools/x64lang-parity.mjs run --elf <static-elf> [--args a b ...]
- *        [--stdin <file>] [--env K=V]... [--backend direct|ir|auto]
+ *        [--stdin <file>] [--env K=V]... [--backend direct|ir]
  *        [--opt O0|O1|O2|O3|Oz] [--json] [--cwd <dir>]
  *   node tools/x64lang-parity.mjs run --image <ref> --cmd "<argv0 args...>"
  *        [--backend ...] [--opt ...] [--stdin <file>] [--env K=V]... [--json]
@@ -79,6 +83,18 @@ const DEFAULT_TIMEOUT_MS = 60000;
 const DEFAULT_BUILD_TIMEOUT_MS = 60 * 60 * 1000;
 const NATIVE_FALLBACK_IMAGE = 'busybox:1.36.1-uclibc';
 const HARNESS_VERSION = 'x64lang-parity/1';
+/** The environ x64lang's direct backend bakes into the module it emits.
+ *
+ * The IR guest takes argv/envp from createRuntime(); a direct module is
+ * self-contained, so the emitter writes a fixed initial stack: the argv handed
+ * to `x64lang --argv` and its own fixture environ `FOO=bar`
+ * (src/x64/wasm/module.c6, wm_envp_default).  There is no `--env` on that path,
+ * which is why a direct case runs with exactly this list on *both* sides —
+ * parity is "same argv/env/stdin", not "any env the corpus wants".  A case that
+ * declares its own env is therefore IR-only and fails loudly (see envOf).
+ * The value is verified against the built wasm (assertDirectBaked) so a change
+ * in x64lang fails this suite instead of silently drifting. */
+export const DIRECT_BAKED_ENVP = ['FOO=bar'];
 
 /* ==================================================================== bytes == */
 
@@ -237,6 +253,20 @@ export function validateCase(caseSpec, index, seenNames) {
 	if (caseSpec.skip !== undefined && typeof caseSpec.skip === 'string' && caseSpec.skip.length === 0) {
 		errors.push(`${where}.skip must say why the case is skipped`);
 	}
+	/* A case may declare the backends it can run on.  This is a corpus fact, not
+	 * a fallback: the tool still never retries a failed build, it just runs the
+	 * case where the corpus says it exists and prints the reason. */
+	if (caseSpec.backends !== undefined) {
+		if (!Array.isArray(caseSpec.backends) || caseSpec.backends.length === 0 ||
+			caseSpec.backends.some((b) => !['direct', 'ir'].includes(b))) {
+			errors.push(`${where}.backends must be a non-empty array of direct|ir`);
+		} else if (caseSpec.backends.length < 2 && typeof caseSpec.backendsReason !== 'string') {
+			errors.push(`${where}.backendsReason must say why the case is ${caseSpec.backends[0]}-only`);
+		}
+	}
+	if (caseSpec.backendsReason !== undefined && typeof caseSpec.backendsReason !== 'string') {
+		errors.push(`${where}.backendsReason must be a string`);
+	}
 	if (caseSpec.argv !== undefined) {
 		if (!Array.isArray(caseSpec.argv) || caseSpec.argv.some((a) => typeof a !== 'string')) {
 			errors.push(`${where}.argv must be an array of strings`);
@@ -334,6 +364,22 @@ export function validateCase(caseSpec, index, seenNames) {
  * is only meaningful when `errors` is empty.  Never writes: the corpus is a
  * read-only input of every run.
  */
+/**
+ * The backend one case runs on.  `backends` names the backends the case exists
+ * on (default both); when the requested one is not listed the case runs on the
+ * first listed one and the reason travels with the result.  That is not the
+ * `auto` fallback that x64lang removed: nothing is retried, and the choice is a
+ * declared property of the case, printed in the report.
+ */
+export function caseBackend(caseSpec, requested) {
+	const allowed = Array.isArray(caseSpec.backends) && caseSpec.backends.length ? caseSpec.backends : ['direct', 'ir'];
+	if (allowed.includes(requested)) return { backend: requested, reason: null };
+	return {
+		backend: allowed[0],
+		reason: caseSpec.backendsReason || `the case declares backends ${JSON.stringify(allowed)}`,
+	};
+}
+
 export function loadCorpus(file) {
 	const abs = path.resolve(file);
 	let doc;
@@ -528,7 +574,20 @@ function argvOf(spec) {
 	return ['busybox'];
 }
 
-function envOf(spec) {
+function envOf(spec, backend = 'ir') {
+	/* The direct backend bakes its environ (x64lang's fixture FOO=bar) and has
+	 * no --env, so a direct case can only claim an env it really runs with.
+	 * Declaring one is honest to refuse: silently dropping it would make the
+	 * two sides differ in a way the byte comparison cannot see. */
+	if (backend === 'direct') {
+		if (spec.env && Object.keys(spec.env).length > 0) {
+			throw new Error(
+				`the direct backend bakes env ${JSON.stringify(DIRECT_BAKED_ENVP)}; ` +
+					`a case that declares env ${JSON.stringify(spec.env)} must use --backend=ir`
+			);
+		}
+		return { ...Object.fromEntries(DIRECT_BAKED_ENVP.map((kv) => [kv.slice(0, kv.indexOf('=')), kv.slice(kv.indexOf('=') + 1)])) };
+	}
 	const env = { ...(spec.env || {}) };
 	/* Preempt the adapter's DEFAULT_ENVP (PATH + ENV) so both sides run with
 	 * exactly the declared environment: the guest's effective environ is checked
@@ -593,17 +652,25 @@ function buildOpt(spec, ctx) {
 }
 
 async function ensureGuest(spec, elfPath, ctx) {
+	const argv = argvOf(spec);
+	const bake = ctx.backend === 'direct';
+	/* x64lang's --argv is one comma-separated list, so an argument with a comma
+	 * has no spelling there.  Refuse it instead of baking the wrong argv. */
+	if (bake && argv.some((a) => String(a).includes(','))) {
+		throw new Error(`the direct backend passes argv as one comma-separated --argv; ${JSON.stringify(argv)} cannot be baked (use --backend=ir)`);
+	}
+	const argvArgs = bake ? ['--argv', argv.map(String).join(',')] : [];
 	if (spec.image) {
 		const imageSha = sha256(Buffer.from(`image:${spec.image}`)).slice(0, 16);
 		const id = await imageId(spec.image, ctx.docker);
-		const key = sha256(Buffer.from(`${id || imageSha}/${ctx.backend}/${buildOpt(spec, ctx)}`)).slice(0, 20);
+		const key = sha256(Buffer.from(`${id || imageSha}/${ctx.backend}/${buildOpt(spec, ctx)}/${argv.join('\u0000')}`)).slice(0, 20);
 		const dir = path.join(ctx.cacheDir, 'guests');
 		const wasm = path.join(dir, `image-${key}.wasm`);
 		const firmware = path.join(dir, `image-${key}.c6img.gz`);
 		const metaPath = path.join(dir, `image-${key}.json`);
 		if (fs.existsSync(wasm) && fs.existsSync(firmware) && fs.existsSync(metaPath)) {
 			const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-			return { wasm, firmware, cached: true, backend: meta.backend || ctx.backend, meta };
+			return { wasm, firmware, cached: true, backend: meta.backend || ctx.backend, meta, argv };
 		}
 		fs.mkdirSync(dir, { recursive: true });
 		const r = await runProcess(
@@ -615,6 +682,7 @@ async function ensureGuest(spec, elfPath, ctx) {
 				`--backend=${ctx.backend}`,
 				'--opt',
 				buildOpt(spec, ctx),
+				...argvArgs,
 				'--out',
 				wasm,
 				'--firmware',
@@ -630,23 +698,24 @@ async function ensureGuest(spec, elfPath, ctx) {
 		if (!fs.existsSync(wasm) || !fs.existsSync(firmware)) throw new Error('guest build wrote no artifact');
 		const meta = JSON.parse(String(r.stdout));
 		const used = meta.build?.backend?.used || ctx.backend;
+		if (used === 'direct') assertDirectBaked(wasm, spec, meta, argv);
 		fs.writeFileSync(metaPath, JSON.stringify({ backend: used, exe: meta.exe, wasm: meta.wasm, backendInfo: meta.build?.backend }, null, 1));
-		return { wasm, firmware, cached: false, backend: used, meta };
+		return { wasm, firmware, cached: false, backend: used, meta, argv };
 	}
 	if (!elfPath) throw new Error('no ELF to lift');
 	const elfBytes = fs.readFileSync(elfPath);
-	const key = sha256(Buffer.concat([elfBytes, Buffer.from(`/${ctx.backend}/${buildOpt(spec, ctx)}`)])).slice(0, 20);
+	const key = sha256(Buffer.concat([elfBytes, Buffer.from(`/${ctx.backend}/${buildOpt(spec, ctx)}/${argv.join('\u0000')}`)])).slice(0, 20);
 	const dir = path.join(ctx.cacheDir, 'guests');
 	const wasm = path.join(dir, `elf-${key}.wasm`);
 	const metaPath = path.join(dir, `elf-${key}.json`);
 	if (fs.existsSync(wasm) && fs.existsSync(metaPath)) {
 		const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-		return { wasm, firmware: null, cached: true, backend: meta.backend || ctx.backend, meta };
+		return { wasm, firmware: null, cached: true, backend: meta.backend || ctx.backend, meta, argv };
 	}
 	fs.mkdirSync(dir, { recursive: true });
 	const r = await runProcess(
 		process.execPath,
-		[DOCKER_GUEST, '--elf', elfPath, `--backend=${ctx.backend}`, '--opt', buildOpt(spec, ctx), '--out', wasm, '--json'],
+		[DOCKER_GUEST, '--elf', elfPath, `--backend=${ctx.backend}`, '--opt', buildOpt(spec, ctx), ...argvArgs, '--out', wasm, '--json'],
 		{ timeoutMs: ctx.buildTimeoutMs, env: ctx.buildEnv, cwd: REPO }
 	);
 	if (r.timedOut) throw new Error(`guest build timed out after ${toSecs(ctx.buildTimeoutMs)}`);
@@ -654,8 +723,35 @@ async function ensureGuest(spec, elfPath, ctx) {
 	if (!fs.existsSync(wasm)) throw new Error('guest build wrote no artifact');
 	const meta = JSON.parse(String(r.stdout));
 	const used = meta.build?.backend?.used || ctx.backend;
+	if (used === 'direct') assertDirectBaked(wasm, spec, meta, argv);
 	fs.writeFileSync(metaPath, JSON.stringify({ backend: used, exe: meta.exe, wasm: meta.wasm, backendInfo: meta.build?.backend }, null, 1));
-	return { wasm, firmware: null, cached: false, backend: used, meta };
+	return { wasm, firmware: null, cached: false, backend: used, meta, argv };
+}
+
+/**
+ * A direct module is self-contained: the process argv and the environ are
+ * baked into its initial stack at build time.  Two claims therefore have to be
+ * true before a case may compare bytes: the tool really handed x64lang this
+ * case's argv, and the module really carries the environ DIRECT_BAKED_ENVP
+ * names.  Both are checked against the artifact (the tool's own JSON report and
+ * the bytes x64lang wrote), not against the intent.
+ */
+function assertDirectBaked(wasmPath, spec, meta, argv) {
+	const reported = meta.build?.backend?.argv;
+	if (!Array.isArray(reported) || JSON.stringify(reported) !== JSON.stringify(argv.map(String))) {
+		throw new Error(
+			`the direct guest was built for argv ${JSON.stringify(reported)} but the case argv is ${JSON.stringify(argv)}`
+		);
+	}
+	const bytes = fs.readFileSync(wasmPath);
+	for (const kv of DIRECT_BAKED_ENVP) {
+		if (bytes.indexOf(Buffer.from(`${kv}\0`)) === -1) {
+			throw new Error(
+				`the direct guest does not carry the baked env ${JSON.stringify(kv)}; ` +
+					`x64lang's fixture environ changed — update DIRECT_BAKED_ENVP in this tool`
+			);
+		}
+	}
 }
 
 function buildErrorText(r) {
@@ -680,7 +776,7 @@ function nativeRc(r) {
 
 async function runNative(spec, elfPath, ctx) {
 	const argv = argvOf(spec);
-	const env = envOf(spec);
+	const env = envOf(spec, ctx.backend);
 	const stdin = stdinBytesOf(spec, ctx.corpusDir);
 	const timeoutMs = spec.timeoutMs || ctx.timeoutMs;
 	if (spec.image) {
@@ -720,7 +816,7 @@ async function runNative(spec, elfPath, ctx) {
  */
 async function runWasm(spec, guest, ctx) {
 	const argv = argvOf(spec);
-	const env = envOf(spec);
+	const env = envOf(spec, guest.backend || ctx.backend);
 	const stdin = stdinBytesOf(spec, ctx.corpusDir);
 	const timeoutMs = spec.timeoutMs || ctx.timeoutMs;
 	const reqDir = fs.mkdtempSync(path.join(os.tmpdir(), 'x64lang-parity-'));
@@ -803,7 +899,11 @@ async function wasmRunChild(reqPath, outPath) {
 		} else {
 			throw new Error('no filesystem for the guest (need firmware or root)');
 		}
-		if (req.backend === 'direct') {
+		/* An ELF fixture is freestanding enough for this file's small direct
+		 * host; an image guest needs a filesystem (and fork/exec for `sh -c`),
+		 * so it runs in the c6os adapter like every IR guest.  Both hosts read
+		 * the module's window table. */
+		if (req.backend === 'direct' && !req.firmware) {
 			await runDirectModule(req, result);
 			fs.writeFileSync(outPath, JSON.stringify(result));
 			return;
@@ -886,35 +986,114 @@ async function wasmRunChild(reqPath, outPath) {
 	fs.writeFileSync(outPath, JSON.stringify(result));
 }
 
+/** Syscall numbers whose pointer arguments the direct emitter already rewrote
+ * to linear offsets (x64lang src/x64/wasm/module.c6, WM_SYS_PTR).  Every other
+ * number reaches the host with a raw *guest* address. */
+export const DIRECT_PRETRANSLATED = new Set([
+	0, 1, 2, 4, 5, 6, 16, 21, 63, 79, 82, 83, 84, 87, 89, 90, 92, 96, 160, 228, 257, 258, 262, 318,
+]);
+
 /**
- * Host for a `--backend=direct` module.
+ * Parse the soft-MMU window table a `--soft-mmu` direct module exports.
  *
- * The D1 emitter writes a self-contained wasm32 module: it imports only
- * `linux.syscall`, exports its own `memory`, and carries a *start section*, so
- * it begins executing inside `new WebAssembly.Instance` — before JavaScript can
- * see the instance or its memory.  The c6os adapter cannot drive such a module
- * (it needs env.__x64_host_* and an instance to schedule), and x64lang's own
- * tests/direct_host.mjs works around the start section by reading write payloads
- * out of the module's *data segments*, which is only exact for a store-free
- * program.
+ * Layout at the exported global's value: u32 count, u32 spare, then `count`
+ * rows of {i64 base, i64 size, i32 host, i32 kind}; kind 0 is backend scratch, 1
+ * the image, 2 plain RAM, 3 mmap and 4 brk (x64lang src/x64/wasm/module.c6).
+ * The global is declared as i64, so its `.value` is a BigInt.
+ */
+export function parseWindowTable(bytes, at) {
+	const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+	const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+	if (!Number.isInteger(at) || at < 0 || at + 8 > u8.byteLength) return [];
+	const count = Math.min(view.getUint32(at, true), 64);
+	const rows = [];
+	for (let i = 0; i < count; i++) {
+		const p = at + 8 + i * 24;
+		if (p + 24 > u8.byteLength) break;
+		rows.push({
+			base: view.getBigUint64(p, true),
+			size: view.getBigUint64(p + 8, true),
+			host: view.getUint32(p + 16, true),
+			kind: view.getUint32(p + 20, true),
+		});
+	}
+	return rows;
+}
+
+/**
+ * guest virtual address -> linear offset, or null when [addr, addr+len) is not
+ * inside exactly one window row.  A null is a real error for the guest (the
+ * generic -EFAULT the emitter's own runtime would report), never a 1:1 guess.
+ */
+export function translateGuestAddr(rows, addr, len = 1n) {
+	const a = BigInt.asUintN(64, BigInt(addr));
+	const n = BigInt(len) === 0n ? 1n : BigInt.asUintN(64, BigInt(len));
+	for (const r of rows) {
+		if (a < r.base || a + n > r.base + r.size) continue;
+		return r.host + Number(a - r.base);
+	}
+	return null;
+}
+
+/** brk(2) out of the kind-4 row (bump only, like x64lang's tests/direct_host):
+ * brk(0) reports the break, brk(new) moves it inside the row, anything else
+ * leaves it where it is — which is how the kernel reports a failed brk. */
+export function windowBrk(table, want) {
+	const row = table.rows.find((r) => r.kind === 4);
+	if (!row) return -38n; /* -ENOSYS: no brk window in this module */
+	const cur = row.base + BigInt(table.brkUsed);
+	const w = BigInt.asUintN(64, BigInt(want));
+	if (w === 0n) return cur;
+	if (w < row.base || w > row.base + row.size) return cur;
+	table.brkUsed = Number(w - row.base);
+	return w;
+}
+
+/** mmap(2) out of the kind-3 row: page-rounded bump allocation, hint ignored
+ * (there is one window and it is already reserved), -ENOMEM on an overrun. */
+export function windowMmap(table, len) {
+	const row = table.rows.find((r) => r.kind === 3);
+	if (!row) return -38n; /* -ENOSYS: no mmap window in this module */
+	const pages = (BigInt.asUintN(64, BigInt(len)) + 0xfffn) & ~0xfffn;
+	if (pages <= 0n) return -22n; /* -EINVAL */
+	const at = row.base + BigInt(table.mmapUsed);
+	if (at + pages > row.base + row.size) return -12n; /* -ENOMEM */
+	table.mmapUsed += Number(pages);
+	return at;
+}
+
+/**
+ * Host for a `--backend=direct` ELF guest.
  *
- * This host is exact instead: it parses the module, drops the start section and
- * calls the exported `_start` itself, so every byte is read from the live linear
- * memory.  The syscall surface is deliberately tiny and honest — the direct
- * emitter's programs are straight-line and use write/exit — and anything else
- * returns -ENOSYS rather than a guess.
+ * The direct emitter writes a self-contained wasm32 module: it imports only
+ * `linux.syscall` plus the runtime's two diagnostic stubs and exports `memory`,
+ * `_start` and (with --soft-mmu) its window table.  There is no start section,
+ * so this host calls `_start` itself and reads every byte out of the live linear
+ * memory.
+ *
+ * The address space is the module's own.  Arguments the emitter pre-translates
+ * (WM_SYS_PTR) arrive as linear offsets and are used as-is; every other number
+ * is a guest virtual address that only means something through the window table
+ * — assuming 1:1 here is exactly what printed garbage before.  brk/mmap are
+ * served from the module's own rows because a direct module carries no in-guest
+ * heap manager.
+ *
+ * An image case does not come here: it needs a filesystem, so it runs in the
+ * c6os adapter, which reads the same table (adapter.mjs _readWindowTable and
+ * _directOffset).  The syscall surface below is the small, honest set a
+ * freestanding fixture uses; anything else returns -ENOSYS instead of a guess,
+ * and a corpus case that needs more declares `"backends": ["ir"]` with a reason.
  */
 async function runDirectModule(req, result) {
 	const bytes = fs.readFileSync(req.wasm);
-	const stripped = stripWasmStart(bytes);
-	const imports = WebAssembly.Module.imports(new WebAssembly.Module(stripped));
+	const imports = WebAssembly.Module.imports(new WebAssembly.Module(bytes));
 	const outChunks = [];
 	const errChunks = [];
 	const stdin = req.stdin ? fs.readFileSync(req.stdin) : Buffer.alloc(0);
 	let stdinPos = 0;
 	let exitCode = 0;
-	const memoryOf = () => new Uint8Array(instance.exports.memory.buffer);
 	let instance = null;
+	const memoryOf = () => new Uint8Array(instance.exports.memory.buffer);
 	class DirectExit extends Error {
 		constructor(code) {
 			super('exit');
@@ -922,35 +1101,51 @@ async function runDirectModule(req, result) {
 		}
 	}
 	class DirectTrap extends Error {}
-	const memRead = (ptr, len) => Buffer.from(memoryOf().subarray(ptr, ptr + len));
 	const hex64 = (v) => `0x${BigInt.asUintN(64, BigInt(v)).toString(16)}`;
+	const table = { rows: [], brkUsed: 0, mmapUsed: 0 };
+	const pretranslated = (nr) => DIRECT_PRETRANSLATED.has(nr);
+	/* Linear offset of a syscall buffer, translated when it is a guest VA. */
+	const pointer = (nr, addr, len) => {
+		if (pretranslated(nr)) return Number(BigInt.asUintN(64, BigInt(addr)));
+		return translateGuestAddr(table.rows, addr, BigInt.asUintN(64, BigInt(len)));
+	};
+	const badAddress = (nr, addr, len) => {
+		throw new DirectTrap(
+			`TEST_TRAP direct: bad guest address ${hex64(addr)} width ${hex64(len)}` +
+				` (syscall ${nr}, ${table.rows.length} window row(s), not translated 1:1)`
+		);
+	};
+	const bufOut = (nr, addr, len) => {
+		const off = pointer(nr, addr, len);
+		if (off === null || off + Number(len) > memoryOf().length) badAddress(nr, addr, len);
+		return memoryOf().subarray(off, off + Number(len));
+	};
+	const bufIn = (nr, addr, len) => {
+		const off = pointer(nr, addr, len);
+		if (off === null || off + Number(len) > memoryOf().length) badAddress(nr, addr, len);
+		return off;
+	};
 	const importsObject = {
 		env: {
-			/* The D1 emitter always imports the two diagnostic stubs of the IR
-			 * runtime (x64_runtime.c __x64_bad_addr/__x64_trap): a bounds miss or
-			 * a structural trap is reported, never guessed. */
-			__x64_bad_addr: (addr, width) => {
-				throw new DirectTrap(`TEST_TRAP direct: bad address ${hex64(addr)} (width ${hex64(width)})`);
-			},
+			__x64_bad_addr: (addr, width) => badAddress('memory', addr, width),
 			__x64_trap: (where, reason) => {
 				throw new DirectTrap(`TEST_TRAP direct: trap at ${hex64(where)} reason ${hex64(reason)}`);
 			},
 		},
 		linux: {
-			syscall: (nr, a0, a1, a2) => {
-				const n = Number(nr);
+			syscall: (nr, a0, a1, a2, a3, a4, a5) => {
+				const n = Number(BigInt.asUintN(32, BigInt(nr)));
 				switch (n) {
 					case 1: { /* write */
-						const fd = Number(a0);
-						const len = Number(a2);
-						const bytesW = memRead(Number(a1), len);
-						(fd === 2 ? errChunks : outChunks).push(bytesW);
-						return BigInt(len);
+						const chunk = Buffer.from(bufOut(n, a1, a2));
+						(Number(a0) === 2 ? errChunks : outChunks).push(chunk);
+						return BigInt(chunk.length);
 					}
 					case 0: { /* read */
 						const len = Math.min(Number(a2), stdin.length - stdinPos);
 						if (len <= 0) return 0n;
-						memoryOf().set(stdin.subarray(stdinPos, stdinPos + len), Number(a1));
+						const off = bufIn(n, a1, a2);
+						memoryOf().set(stdin.subarray(stdinPos, stdinPos + len), off);
 						stdinPos += len;
 						return BigInt(len);
 					}
@@ -958,8 +1153,19 @@ async function runDirectModule(req, result) {
 					case 231: /* exit / exit_group */
 						exitCode = Number(a0) & 0xff;
 						throw new DirectExit(exitCode);
+					case 12: /* brk: the module's kind-4 row is the heap */
+						return windowBrk(table, a0);
+					case 9: /* mmap: the module's kind-3 row is the anonymous map */
+						return windowMmap(table, a1);
+					case 10:
+					case 11: /* mprotect / munmap: the window has no permissions */
+						return table.rows.length ? 0n : -38n;
+					case 39: /* getpid: the guest is the only process */
+						return 1n;
+					case 16: /* ioctl: no tty in this host */
+						return -25n;
 					default:
-						return BigInt(-38); /* -ENOSYS: the direct slice has no more */
+						return -38n; /* -ENOSYS: this host speaks the small set above */
 				}
 			},
 		},
@@ -967,9 +1173,18 @@ async function runDirectModule(req, result) {
 	const known = new Set(['linux.syscall', 'env.__x64_bad_addr', 'env.__x64_trap']);
 	const unknown = imports.filter((i) => i.kind === 'function' && !known.has(`${i.module}.${i.name}`));
 	if (unknown.length) throw new Error(`direct module imports ${unknown.map((i) => `${i.module}.${i.name}`).join(', ')}`);
-	instance = new WebAssembly.Instance(new WebAssembly.Module(stripped), importsObject);
+	instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), importsObject);
+	const exportedTable = instance.exports.__w_win_table;
+	if (exportedTable && exportedTable.value !== undefined) {
+		table.rows = parseWindowTable(memoryOf(), Number(exportedTable.value));
+	}
 	const start = instance.exports._start || instance.exports.main;
 	if (typeof start !== 'function') throw new Error('direct module exports no _start');
+	/* The module bakes its initial stack at build time; confirm the environ this
+	 * case claims is really in it before reporting it to the comparison. */
+	const live = memoryOf();
+	const bakedEnv = DIRECT_BAKED_ENVP.every((kv) => Buffer.from(live).indexOf(Buffer.from(`${kv}\0`)) !== -1);
+	if (!bakedEnv) throw new Error(`the direct guest does not carry the baked env ${JSON.stringify(DIRECT_BAKED_ENVP)}`);
 	try {
 		start();
 	} catch (err) {
@@ -983,8 +1198,12 @@ async function runDirectModule(req, result) {
 	result.stdout = Buffer.concat(outChunks).toString('base64');
 	result.stderr = Buffer.concat(errChunks).toString('base64');
 	result.console = Buffer.concat(outChunks).toString('base64');
-	result.envp = Array.isArray(req.envp) ? req.envp.slice() : null;
-	result.direct = { imports: imports.map((i) => `${i.module}.${i.name}`), startSectionRemoved: true };
+	result.envp = DIRECT_BAKED_ENVP.slice();
+	result.direct = {
+		imports: imports.map((i) => `${i.module}.${i.name}`),
+		windowRows: table.rows.length,
+		pretranslated: [...DIRECT_PRETRANSLATED].sort((x, y) => x - y),
+	};
 }
 
 /**
@@ -1058,7 +1277,18 @@ export function describeFailure(caseSpec, result) {
 
 async function runCase(spec, ctx) {
 	const started = Date.now();
-	const out = { name: spec.name || '(unnamed)', ok: false, status: 'FAIL', backend: ctx.backend, channels: null, message: null, timings: {} };
+	const chosen = caseBackend(spec, ctx.backend);
+	if (chosen.backend !== ctx.backend) ctx = { ...ctx, backend: chosen.backend };
+	const out = {
+		name: spec.name || '(unnamed)',
+		ok: false,
+		status: 'FAIL',
+		backend: ctx.backend,
+		backendReason: chosen.reason,
+		channels: null,
+		message: null,
+		timings: {},
+	};
 	if (spec.skip) {
 		out.status = 'SKIP';
 		out.ok = true;
@@ -1122,7 +1352,7 @@ async function runCase(spec, ctx) {
 		if (!spec.image && Array.isArray(wasm.envp)) {
 			/* The guest's own environ is the contract: if the adapter appended a
 			 * default the two sides are not running the same environment. */
-			const want = envToArgv(envOf(spec)).slice().sort();
+			const want = envToArgv(envOf(spec, out.backend || ctx.backend)).slice().sort();
 			const got = wasm.envp.slice().sort();
 			if (JSON.stringify(want) !== JSON.stringify(got)) {
 				out.message = `ENV_DRIFT guest ${JSON.stringify(got)} != declared ${JSON.stringify(want)}`;
@@ -1165,13 +1395,17 @@ async function runCase(spec, ctx) {
 /* ================================================================== output == */
 
 function formatCaseLine(result) {
-	if (result.status === 'PASS') return `PASS ${result.name}`;
-	if (result.status === 'SKIP') return `SKIP ${result.name}: ${result.message}`;
-	return `FAIL ${result.name}: ${result.message}`;
+	/* A case that ran on a backend other than the requested one says so on its
+	 * own line: the coverage claim is visible, never implied. */
+	const on = result.backendReason ? ` [${result.backend}: ${result.backendReason}]` : '';
+	if (result.status === 'PASS') return `PASS ${result.name}${on}`;
+	if (result.status === 'SKIP') return `SKIP ${result.name}: ${result.message}${on}`;
+	return `FAIL ${result.name}: ${result.message}${on}`;
 }
 
 function formatRunReport(spec, result) {
 	const lines = [`case     ${result.name}`];
+	if (result.backendReason) lines.push(`backend  ${result.backend} (declared: ${result.backendReason})`);
 	if (!result.native) {
 		/* The case never got to a comparison (build, timeout, skip). */
 		lines.push(`${result.status === 'SKIP' ? 'SKIP' : 'FAIL'}     ${result.message}`);
@@ -1206,7 +1440,7 @@ function formatRunReport(spec, result) {
 function usage() {
 	return `usage:
   node tools/x64lang-parity.mjs run --elf <static-elf> [--args a b ...]
-       [--stdin <file>] [--env K=V]... [--backend direct|ir|auto] [--json]
+       [--stdin <file>] [--env K=V]... [--backend direct|ir] [--json]
        [--cwd <dir>] [--timeout-ms N]
   node tools/x64lang-parity.mjs run --image <ref> --cmd "<argv0 args...>"
        [--stdin <file>] [--env K=V]... [--backend ...] [--json]
@@ -1216,10 +1450,14 @@ function usage() {
 
   --args is the LAST option of a run: everything after it is the guest's argv.
 
-  --backend  auto (the default, or $X64LANG_BACKEND): try the direct emitter and
-             fall back to the IR pipeline (docs/x64lang-backend-default.md §1);
-             ir / direct force one path.  A direct guest is run in this tool's
-             own host (start section stripped, only the D1 imports supplied).
+  --backend  direct (the default, or $X64LANG_BACKEND): x64lang's wasm32
+             emitter with --soft-mmu --lift-all, one command, no LLVM; ir forces
+             the old lift + wasm-ld pipeline (docs/x64lang-backend-default.md).
+             There is no auto: x64lang removed it, and a direct failure is a
+             failure, not a fallback.  A direct guest runs in this tool's own
+             host for an ELF fixture (window-table translated, see
+             runDirectModule) and in the c6os adapter for an image (the only
+             host with the image's filesystem).
   --opt      wasm link level O0|O1|O2|O3|Oz.  Default O1 for an ELF fixture, Oz
              for an image; changing it rebuilds the guest (the cache key has it).
   --filter   substring match on the case name; a filter matching nothing is a
@@ -1255,9 +1493,9 @@ export function parseCli(rawArgv) {
 		args: [],
 		stdin: null,
 		env: {},
-		backend: process.env.X64LANG_BACKEND && ['ir', 'direct', 'auto'].includes(process.env.X64LANG_BACKEND)
+		backend: process.env.X64LANG_BACKEND && ['ir', 'direct'].includes(process.env.X64LANG_BACKEND)
 			? process.env.X64LANG_BACKEND
-			: 'auto',
+			: 'direct',
 		json: false,
 		corpus: CORPUS,
 		filter: null,
@@ -1308,7 +1546,7 @@ export function parseCli(rawArgv) {
 			}
 			case '--backend': {
 				const v = need('--backend');
-				if (!['ir', 'direct', 'auto'].includes(v)) throw new Error(`--backend must be ir, direct or auto, got ${JSON.stringify(v)}`);
+				if (!['ir', 'direct'].includes(v)) throw new Error(`--backend must be ir or direct, got ${JSON.stringify(v)}`);
 				opts.backend = v;
 				break;
 			}
@@ -1479,6 +1717,8 @@ async function commandSuite(opts) {
 					corpus: rel(corpusPath),
 					corpusSha256: after.sha256,
 					backend: opts.backend,
+					directCases: results.filter((r) => r.backend === 'direct').length,
+					declaredCases: results.filter((r) => r.backendReason).length,
 					total,
 					passed: pass,
 					failed,
@@ -1492,6 +1732,8 @@ async function commandSuite(opts) {
 		);
 	} else {
 		if (skipped > 0) process.stdout.write(`(${skipped} case(s) skipped)\n`);
+		const declared = results.filter((r) => r.backendReason).length;
+		if (declared > 0) process.stdout.write(`(${declared} case(s) ran on a declared backend; see the bracketed reason)\n`);
 		process.stdout.write(`${pass}/${total} byte-identical\n`);
 	}
 	return failed === 0 ? 0 : 1;

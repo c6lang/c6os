@@ -2,9 +2,9 @@
  *
  * Freestanding: no libc, no crt, no branches -- write(2) and exit(2) from
  * _start, exactly the shape src/x64/wasm/{lower,encode,module}.c6 can encode
- * without LLVM.  With --backend=auto this fixture therefore exercises the
- * direct path; with --backend=ir the same bytes go through the lift, and both
- * must print the same line.
+ * without LLVM.  With the default backend this fixture therefore exercises the
+ * direct path (the harness bakes argv with x64lang --argv); with --backend=ir
+ * the same bytes go through the lift, and both must print the same line.
  *
  * build: gcc -static -nostdlib -no-pie -O1 -fcf-protection=none
  */

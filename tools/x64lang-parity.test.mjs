@@ -46,6 +46,13 @@ const {
 	describeNormalizations,
 	NORMALIZERS,
 	stripWasmStart,
+	parseWindowTable,
+	translateGuestAddr,
+	windowBrk,
+	windowMmap,
+	caseBackend,
+	DIRECT_PRETRANSLATED,
+	DIRECT_BAKED_ENVP,
 } = M;
 
 /* ------------------------------------------------------------------ helpers */
@@ -275,6 +282,85 @@ test('stripWasmStart removes only the start section', () => {
 	assert.ok(!out.subarray(8).includes(Buffer.from([8, 1, 0x00])));
 });
 
+test('the window table is read exactly as the emitter lays it out', () => {
+	/* u32 count, u32 spare, then 24-byte rows {i64 base, i64 size, i32 host,
+	 * i32 kind}.  The rows below are the real shape of the busybox guest
+	 * (kind 0 scratch, 1 image, 4 brk, 3 mmap, 2 RAM). */
+	const row = (base, size, host, kind) => {
+		const b = Buffer.alloc(24);
+		b.writeBigUInt64LE(BigInt(base), 0);
+		b.writeBigUInt64LE(BigInt(size), 8);
+		b.writeUInt32LE(host, 16);
+		b.writeUInt32LE(kind, 20);
+		return b;
+	};
+	const head = Buffer.alloc(8);
+	head.writeUInt32LE(3, 0);
+	const buf = Buffer.concat([head, row(0x100, 0xf00, 0x0, 0), row(0x400000, 0x11e000, 0x10000, 1), row(0x80000000, 0x1000000, 0x63e000, 3)]);
+	const rows = parseWindowTable(buf, 0);
+	assert.equal(rows.length, 3);
+	assert.deepEqual(rows[1], { base: 0x400000n, size: 0x11e000n, host: 0x10000, kind: 1 });
+	assert.deepEqual(parseWindowTable(buf, 0xffff), [], 'an address past the buffer is not a table');
+});
+
+test('guest addresses are translated through the rows, never assumed 1:1', () => {
+	const rows = [
+		{ base: 0x100n, size: 0xf00n, host: 0x0, kind: 0 },
+		{ base: 0x400000n, size: 0x11e000n, host: 0x10000, kind: 1 },
+		{ base: 0x80000000n, size: 0x1000000n, host: 0x63e000, kind: 3 },
+	];
+	assert.equal(translateGuestAddr(rows, 0x400000n, 4), 0x10000);
+	assert.equal(translateGuestAddr(rows, 0x400010n, 4), 0x10010);
+	assert.equal(translateGuestAddr(rows, 0x100n, 8), 0x0);
+	assert.equal(translateGuestAddr(rows, 0x80000000n, 16), 0x63e000);
+	/* a hole between rows, and a range that straddles two rows: both refuse */
+	assert.equal(translateGuestAddr(rows, 0x123456n, 1), null);
+	assert.equal(translateGuestAddr(rows, 0x51e000n, 8), null, 'past the end of the image row');
+	assert.equal(translateGuestAddr(rows, 0x400000n & 0x0n, 1), null);
+});
+
+test('brk and mmap are served out of the module window rows', () => {
+	const table = { rows: [
+		{ base: 0x4000000n, size: 0x400000n, host: 0x12e000, kind: 4 },
+		{ base: 0x80000000n, size: 0x1000000n, host: 0x63e000, kind: 3 },
+	], brkUsed: 0, mmapUsed: 0 };
+	assert.equal(windowBrk(table, 0n), 0x4000000n, 'brk(0) reports the break');
+	assert.equal(windowBrk(table, 0x4000100n), 0x4000100n);
+	assert.equal(table.brkUsed, 0x100);
+	assert.equal(windowBrk(table, 0x4000100n), 0x4000100n, 'the break is stable');
+	assert.equal(windowBrk(table, 0x5000000n), 0x4000100n, 'outside the row leaves the break alone');
+	assert.equal(windowBrk({ rows: [], brkUsed: 0 }, 0n), -38n, 'no brk row is -ENOSYS, not a guess');
+	assert.equal(windowMmap(table, 0x1234n), 0x80000000n);
+	assert.equal(table.mmapUsed, 0x2000, 'mmap is page rounded');
+	assert.equal(windowMmap(table, 0x1000000n), -12n, 'an overrun is -ENOMEM');
+	assert.equal(windowMmap(table, 0n), -22n, 'a zero length is -EINVAL');
+	assert.equal(windowMmap({ rows: [], mmapUsed: 0 }, 1n), -38n);
+});
+
+test('the direct backend pre-translates only the WM_SYS_PTR numbers', () => {
+	/* A wrong number here would either double-translate a linear offset or send a
+	 * guest address straight to memory; both were real bugs. */
+	for (const nr of [0, 1, 2, 4, 5, 6, 16, 79, 96, 160, 228]) assert.ok(DIRECT_PRETRANSLATED.has(nr), `syscall ${nr} is pre-translated`);
+	for (const nr of [9, 12, 10, 11, 60, 231, 158, 39]) assert.ok(!DIRECT_PRETRANSLATED.has(nr), `syscall ${nr} must be translated by the host`);
+	assert.deepEqual(DIRECT_BAKED_ENVP, ['FOO=bar'], 'x64lang bakes FOO=bar into a direct module');
+});
+
+test('a case declares the backends it exists on, and the reason travels with it', () => {
+	const irOnly = { name: 'x', backends: ['ir'], backendsReason: 'xgetbv is not lifted' };
+	assert.deepEqual(caseBackend(irOnly, 'direct'), { backend: 'ir', reason: 'xgetbv is not lifted' });
+	assert.deepEqual(caseBackend(irOnly, 'ir'), { backend: 'ir', reason: null });
+	assert.deepEqual(caseBackend({ name: 'y' }, 'direct'), { backend: 'direct', reason: null });
+	assert.deepEqual(caseBackend({ name: 'y' }, 'ir'), { backend: 'ir', reason: null });
+	/* The declaration must be typed and must carry its reason: an unexplained
+	 * exception is how a red case would turn into a green one. */
+	const bad = validateCase({ name: 'z', elf: 'z', compare: ['stdout'], backends: ['direct', 'wasm'] }, 0, new Set());
+	assert.ok(bad.some((e) => /backends must be/.test(e)), JSON.stringify(bad));
+	const noReason = validateCase({ name: 'z', elf: 'z', compare: ['stdout'], backends: ['ir'] }, 0, new Set());
+	assert.ok(noReason.some((e) => /backendsReason must say why/.test(e)), JSON.stringify(noReason));
+	const good = validateCase({ name: 'z', elf: 'z', compare: ['stdout'], backends: ['ir'], backendsReason: 'why' }, 0, new Set());
+	assert.deepEqual(good, []);
+});
+
 /* ==================================================================== CLI === */
 
 test('tokenizeCmd splits a quoted command like a shell would', () => {
@@ -376,20 +462,22 @@ test('the same fixture is byte-identical through the direct backend', { timeout:
 	assert.match(r.stdout, /PASS\s+byte-identical/);
 });
 
-test('the direct backend refuses a program outside its slice, and --backend=auto falls back', { timeout: 900000 }, (t) => {
+test('the direct backend refuses a program it cannot lift, and there is no auto to fall back to', { timeout: 900000 }, (t) => {
 	if (!HAVE_GCC) return t.skip('gcc is not installed');
 	if (!X64LANG) return t.skip('x64lang is not installed (set X64LANG_BIN)');
-	const dir = tmpDir('alu-fallback');
+	const dir = tmpDir('alu-no-auto');
 	const elf = path.join(dir, 'alu');
 	const cc = spawnSync('gcc', ['-static', '-O1', '-o', elf, path.join(FIXTURES, 'alu.c')], { encoding: 'utf8', timeout: 120000 });
 	assert.equal(cc.status, 0, `gcc: ${cc.stderr}`);
 	const forced = runHarness(['run', '--elf', elf, '--backend=direct', '--opt', 'O1'], { env: fixtureEnv });
 	assert.equal(forced.status, 1, `${forced.stdout}\n${forced.stderr}`);
 	assert.match(forced.stdout, /--backend=direct could not emit this guest/);
+	assert.match(forced.stdout, /xgetbv unsupported by the direct backend/);
+	/* x64lang removed auto; a harness that still accepted it would be promising a
+	 * fallback that no longer exists, so it is a usage error (exit 2). */
 	const auto = runHarness(['run', '--elf', elf, '--backend=auto', '--opt', 'O1'], { env: fixtureEnv });
-	assert.equal(auto.status, 0, `${auto.stdout}\n${auto.stderr}`);
-	assert.match(auto.stdout, /backend=ir/);
-	assert.match(auto.stdout, /PASS\s+byte-identical/);
+	assert.equal(auto.status, 2, `${auto.stdout}\n${auto.stderr}`);
+	assert.match(auto.stderr, /--backend must be ir or direct/);
 });
 
 test('a case the guest cannot build is a FAIL, not a pass', { timeout: 600000 }, (t) => {

@@ -34,7 +34,7 @@ then:
 
 ```
 node tools/x64lang-parity.mjs suite --all-applets --backend ir
-node tools/x64lang-parity.mjs suite --all-applets --backend auto --jobs 8
+node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8
 ```
 
 The summary line and exit code are the same contract as the standalone
