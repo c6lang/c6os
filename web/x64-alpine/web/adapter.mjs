@@ -140,6 +140,156 @@ function initialEnvp(envp) {
 	return out;
 }
 
+/* ---- the process image of a direct (--backend=direct) module -------------
+ * x64lang's direct wasm32 backend emits a self-contained module: it imports
+ * linux.syscall plus the two runtime diagnostics and nothing else, so it has
+ * no `__x64_host_arg*` services to ask the host for argv/envp.  Instead the
+ * emitter *bakes* the Linux initial stack into the module's own data
+ * segments (x64lang src/x64/wasm/module.c6, wm_initial_stack):
+ *
+ *   rsp -> [argc][argv...][NULL][envp...][NULL][auxv pairs][AT_NULL...]
+ *   scratch row 0x200: the argv/envp strings, then AT_RANDOM's 16 bytes
+ *
+ * One image therefore carries one argv -- and the all-applet corpus needs
+ * 405 of them.  The way back in is the window table (__w_win_table, written
+ * by --soft-mmu): it names the scratch row (host offset 0, so the strings are
+ * at linear 0x200) and the stack row, whose top less W_STACK_TOP_BIAS is the
+ * guest rsp the entry frame starts with.  This function rebuilds that image
+ * for the argv/envp a runtime was asked for; every pointer in it is a guest
+ * address inside those two rows, so the module's own __w_xlate resolves them
+ * exactly like the baked ones.  The emitter's auxv is preserved as it was --
+ * only AT_RANDOM (moved behind the new strings) and AT_EXECFN (argv[0]) are
+ * repointed, and both are re-derived rather than guessed.
+ *
+ * No per-applet special case lives here: the layout is the emitter's, only
+ * the strings/argv/envp come from the caller. */
+export const DIRECT_ARGV_BASE = 0x200;   /* W_ARGV_BASE: strings, scratch row */
+export const DIRECT_STACK_BIAS = 0x100;  /* W_STACK_TOP_BIAS: room above rsp */
+export const DIRECT_XMM_BASE = 0x800;    /* W_XMM_BASE: the strings stop here */
+export const DIRECT_AT_RANDOM = 0x9e3779b97f4a7c15n; /* W_AT_RANDOM_SEED */
+/* The syscall numbers whose buffer arguments x64lang's direct module
+ * translates itself before `linux.syscall` (src/x64/wasm/module.c6,
+ * WM_SYS_PTR).  For these the import already carries linear-memory offsets;
+ * translating again would read the wrong bytes, so the list is spelled out
+ * rather than guessed.  A number missing here is not a trap but a wrong
+ * answer, so tools/x64lang-parity.test.mjs checks this set against WM_SYS_PTR
+ * whenever the x64lang source tree is available. */
+export const DIRECT_PRETRANSLATED = new Set([
+	0, 1, 2, 4, 5, 6, 16, 21, 63, 79, 82, 83, 84, 87, 89, 90, 92, 96,
+	160, 228, 257, 258, 262, 318,
+]);
+const AT_RANDOM = 25n;
+const AT_EXECFN = 31n;
+
+/**
+ * Build one direct module's initial process image.
+ *
+ * `scratchBase` is the guest address of the window table's kind-0 row, `auxv`
+ * is the emitter's own vector as `[type, value]` BigInt pairs (as read from
+ * the baked block, ending in type 0).  Returns the pointer block (`words`),
+ * the strings+seed bytes (`text`), the byte size of the block and the two
+ * repointed auxv values.  Throws when the strings would reach the XMM spill
+ * block -- that is the emitter's own scratch limit, not a host preference.
+ */
+export function directProcessImage({ argv = [], envp = [], scratchBase = 0x100n, auxv = [], seed = DIRECT_AT_RANDOM }) {
+	const enc = new TextEncoder();
+	const chunks = [];
+	let textLen = 0;
+	const strAt = (value) => {
+		const bytes = enc.encode(String(value));
+		const at = textLen;
+		chunks.push(bytes);
+		textLen += bytes.length + 1;
+		return BigInt(scratchBase) + BigInt(DIRECT_ARGV_BASE + at);
+	};
+	const av = argv.map(strAt);
+	const ev = envp.map(strAt);
+	const seedAt = DIRECT_ARGV_BASE + textLen;
+	if (seedAt + 16 > DIRECT_XMM_BASE) {
+		throw new Error(`direct module process image: argv/envp strings need ${textLen} B ` +
+			`at scratch offset 0x${DIRECT_ARGV_BASE.toString(16)}, which reaches the XMM spill ` +
+			`block at 0x${DIRECT_XMM_BASE.toString(16)}`);
+	}
+	const rnd = BigInt(scratchBase) + BigInt(seedAt);
+	const text = new Uint8Array(textLen + 16);
+	let off = 0;
+	for (const bytes of chunks) {
+		text.set(bytes, off);
+		off += bytes.length + 1;
+	}
+	for (let i = 0; i < 8; i += 1) {
+		const b = Number((BigInt(seed) >> BigInt(i * 8)) & 0xffn);
+		text[textLen + i] = b;
+		text[textLen + 8 + i] = b;
+	}
+	const words = [BigInt(av.length), ...av, 0n, ...ev, 0n];
+	const execfn = av.length ? av[0] : 0n;
+	let terminated = false;
+	for (const pair of auxv) {
+		const type = BigInt(pair[0]);
+		let value = BigInt(pair[1]);
+		if (type === AT_RANDOM) value = rnd;
+		else if (type === AT_EXECFN) value = execfn;
+		words.push(type, value);
+		if (type === 0n) {
+			terminated = true;
+			break;
+		}
+	}
+	if (!terminated) words.push(0n, 0n);
+	return { words, text, bytes: words.length * 8, atRandom: rnd, argvPtr: execfn };
+}
+
+/**
+ * Read the process image a direct module was built with.
+ *
+ * `rows` is the parsed window table and `view` the module's memory.  The
+ * entry frame's rsp is the stack row's top less W_STACK_TOP_BIAS, and the
+ * block there is `[argc][argv...][NULL][envp...][NULL][auxv...]`.  Returns
+ * `{ scratch, stack, rsp, argc, envc, auxv, top }` or null when the module
+ * does not look like a --soft-mmu direct module.  Kept separate from the
+ * writer below so the parity test can check the reader and the emitter
+ * against each other without booting a firmware.
+ */
+export function parseDirectBakedImage({ view, byteLength, rows }) {
+	const scratch = rows.find((row) => row.kind === 0) || null;
+	let stack = null;
+	for (const row of rows) {
+		if (row.kind === 2 && (!stack || row.size > stack.size)) stack = row;
+	}
+	if (!scratch || !stack) return null;
+	const top = stack.base + stack.size - BigInt(DIRECT_STACK_BIAS);
+	const rsp = stack.host + Number(top - stack.base);
+	if (!(rsp >= 0 && rsp + 8 <= byteLength)) return null;
+	const argc = Number(view.getBigUint64(rsp, true));
+	if (!(argc >= 0 && argc <= 64)) return null;
+	const argv = [];
+	for (let i = 0; i < argc; i += 1) argv.push(view.getBigUint64(rsp + 8 + i * 8, true));
+	/* The argv vector is followed by its own NULL, so the envp vector starts
+	 * one word past it; skipping that NULL is the difference between reading
+	 * the real auxv and parsing the NULL as AT_NULL. */
+	let at = rsp + 8 + argc * 8 + 8;
+	const envp = [];
+	while (envp.length <= 64 && at + 8 <= byteLength) {
+		const value = view.getBigUint64(at, true);
+		if (value === 0n) break;
+		envp.push(value);
+		at += 8;
+	}
+	if (envp.length > 64 || at + 8 > byteLength) return null;
+	at += 8; /* past the envp NULL */
+	const auxv = [];
+	while (auxv.length < 24 && at + 16 <= byteLength) {
+		const type = view.getBigUint64(at, true);
+		const value = view.getBigUint64(at + 8, true);
+		auxv.push([type, value]);
+		at += 16;
+		if (type === 0n) break;
+	}
+	if (!auxv.length || auxv[auxv.length - 1][0] !== 0n) return null;
+	return { scratch, stack, rsp, argc, envc: envp.length, argv, envp, auxv, top };
+}
+
 /* x86-64 `struct ifreq` is name[16] + a 24-byte union (40 bytes) and
  * `struct ifconf` is { int ifc_len; char *ifc_buf } (16 bytes; the pointer is
  * 8-byte aligned at +8).  `struct sockaddr_in` is 16 bytes: u16 family in host
@@ -734,6 +884,10 @@ export class Runtime {
 		this._modulePendingEnvp = null;
 		this._guestMemRef = null;
 		this._guestDispatch = null;
+		/* Per direct-module instance: the baked rsp and the module's own stack
+		 * row size, so rewriting its process image for another argv/envp is
+		 * idempotent (see _applyDirectProcessImage). */
+		this._directImages = new WeakMap();
 		if (!options.c6osWasm || !options.guestWasm) {
 			throw new Error('createRuntime needs c6osWasm and guestWasm');
 		}
@@ -2286,18 +2440,6 @@ export class Runtime {
 			if (u > 0xffffffffn) return null;
 			return Number(u);
 		};
-
-		/* The syscall numbers whose buffer arguments x64lang's direct module
-		 * translates itself before `linux.syscall` (src/x64/wasm/module.c6,
-		 * WM_SYS_PTR).  For these the import already carries linear-memory
-		 * offsets; translating again would read the wrong bytes, so the list
-		 * is spelled out rather than guessed.  A number missing here is not a
-		 * trap but a wrong answer, so tools/x64lang-parity.test.mjs checks this
-		 * set against WM_SYS_PTR when the x64lang source is available. */
-		const DIRECT_PRETRANSLATED = new Set([
-			0, 1, 2, 4, 5, 6, 16, 21, 63, 79, 82, 83, 84, 87, 89, 90, 92, 96,
-			160, 228, 257, 258, 262, 318,
-		]);
 
 		/* brk(2)/mmap(2) for a direct module: the module has no runtime to
 		 * answer them in-guest (the IR runtime's sys_brk/sys_mmap do), and the
@@ -5298,6 +5440,88 @@ export class Runtime {
 	}
 
 	/**
+	 * Rewrite a direct module's baked initial process image for *this*
+	 * process's argv/envp (see `directProcessImage` above for why: the direct
+	 * backend bakes one argv and imports no `__x64_host_arg*`).
+	 *
+	 * Reads the window table out of the process's own instance, finds the
+	 * scratch row (kind 0, strings at linear 0x200) and the stack row (kind 2,
+	 * the largest RAM row), reads the emitter's baked auxv out of the block at
+	 * rsp, and writes the rebuilt block and strings back before `_start` runs.
+	 * The stack row grows with the block when the corpus argv/envp does not
+	 * fit the emitter's 256-byte bias -- the block starts at rsp and grows up,
+	 * so the extra room is the same declared linear memory the baked block
+	 * already lives in.  Returns false (and changes nothing) for a guest that
+	 * is not a --soft-mmu direct module, so an IR guest keeps its own host
+	 * argv contract.
+	 */
+	_applyDirectProcessImage(proc) {
+		const exports = proc && proc.instance ? proc.instance.exports : null;
+		const memory = proc ? proc.memory : null;
+		if (!exports || !(memory instanceof WebAssembly.Memory)) return false;
+		const tableGlobal = exports.__w_win_table;
+		if (!tableGlobal || tableGlobal.value === undefined) return false;
+		const tableAt = Number(tableGlobal.value);
+		const byteLength = memory.buffer.byteLength;
+		if (!(tableAt >= 0 && tableAt + 8 <= byteLength)) return false;
+		const view = new DataView(memory.buffer);
+		const count = view.getUint32(tableAt, true);
+		if (!(count > 0 && count <= 64)) return false;
+		const rows = [];
+		for (let i = 0; i < count; i += 1) {
+			const at = tableAt + 8 + i * 24;
+			rows.push({
+				at, base: view.getBigUint64(at, true), size: view.getBigUint64(at + 8, true),
+				host: view.getUint32(at + 16, true), kind: view.getUint32(at + 20, true),
+			});
+		}
+		const baked = parseDirectBakedImage({ view, byteLength, rows });
+		if (!baked) return false;
+		const { scratch, stack, auxv } = baked;
+		let saved = this._directImages.get(proc.instance);
+		if (!saved) {
+			/* The entry frame's rsp is baked in code (stack top less the
+			 * bias), so it must be captured before the row is ever extended. */
+			saved = { top: baked.top, stackSize: stack.size };
+			this._directImages.set(proc.instance, saved);
+		}
+		const rsp = stack.host + Number(saved.top - stack.base);
+		if (!(rsp >= 0 && rsp + 8 <= byteLength)) return false;
+		const image = directProcessImage({
+			argv: proc.argv || [], envp: proc.envp || [],
+			scratchBase: scratch.base, auxv,
+		});
+		const stringsAt = scratch.host + DIRECT_ARGV_BASE;
+		if (stringsAt + image.text.length > byteLength) return false;
+		/* The stack row must cover the whole block, which starts at rsp and
+		 * grows up.  Extending it is idempotent: `saved.stackSize` is the
+		 * module's own size, and the extra room is already-declared linear
+		 * memory (a module whose memory cannot hold it is refused loudly
+		 * instead of trapping the guest later). */
+		const extra = image.bytes - DIRECT_STACK_BIAS;
+		if (extra > 0) {
+			const wanted = saved.stackSize + BigInt(Math.ceil(extra / 8) * 8);
+			if (stack.host + Number(wanted) > byteLength) {
+				throw new Error(`direct module: the process image is ${image.bytes} B at rsp, ` +
+					`past the stack row (${stack.host} + ${Number(wanted)} of ${byteLength})`);
+			}
+			view.setBigUint64(stack.at + 8, wanted, true);
+			const cached = this.directWindows && this.directWindows.rows
+				? this.directWindows.rows.find((row) => row.base === stack.base && row.kind === 2)
+				: null;
+			if (cached && cached.size < wanted) cached.size = wanted;
+		}
+		const bytes = new Uint8Array(memory.buffer);
+		bytes.set(image.text, stringsAt);
+		for (let i = 0; i < image.words.length; i += 1) {
+			view.setBigUint64(rsp + i * 8, image.words[i], true);
+		}
+		this.log(`[x4d] direct process image: pid=${proc.pid} argc=${proc.argv.length}` +
+			` envc=${proc.envp.length} block=${image.bytes}B`);
+		return true;
+	}
+
+	/**
 	 * The runtime diagnostics a direct module imports instead of carrying
 	 * x64_runtime.c.  They fire only on a bad guest address (the soft MMU's
 	 * failed window lookup) or a structural trap, and both end the process the
@@ -5431,6 +5655,10 @@ export class Runtime {
 		 * export is optional: an older kernel keeps its single-process
 		 * fallback (self pid, pgrp == pid) and this call is a no-op. */
 		this._registerProcessIds(proc);
+		/* A direct module bakes its argv/envp at build time; give this process
+		 * the ones it was actually started with before `_start` runs.  No-op
+		 * for an IR or 1:1 guest (no __w_win_table). */
+		this._applyDirectProcessImage(proc);
 		return proc;
 	}
 

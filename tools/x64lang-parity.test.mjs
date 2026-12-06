@@ -55,6 +55,18 @@ const {
 	DIRECT_BAKED_ENVP,
 } = M;
 
+/* The direct-module *host* is web/x64-alpine/web/adapter.mjs, so the contract
+ * the two window-table tests below describe is checked against that file and
+ * not against a re-implementation of it. */
+const ADAPTER = await import(pathToFileURL(path.join(REPO, 'web', 'x64-alpine', 'web', 'adapter.mjs')).href);
+const {
+	directProcessImage,
+	parseDirectBakedImage,
+	DIRECT_ARGV_BASE,
+	DIRECT_STACK_BIAS,
+	DIRECT_XMM_BASE,
+} = ADAPTER;
+
 /* ------------------------------------------------------------------ helpers */
 
 function runHarness(args, { env = {}, timeout = 900000, cwd = REPO } = {}) {
@@ -338,11 +350,165 @@ test('brk and mmap are served out of the module window rows', () => {
 });
 
 test('the direct backend pre-translates only the WM_SYS_PTR numbers', () => {
-	/* A wrong number here would either double-translate a linear offset or send a
-	 * guest address straight to memory; both were real bugs. */
-	for (const nr of [0, 1, 2, 4, 5, 6, 16, 79, 96, 160, 228]) assert.ok(DIRECT_PRETRANSLATED.has(nr), `syscall ${nr} is pre-translated`);
-	for (const nr of [9, 12, 10, 11, 60, 231, 158, 39]) assert.ok(!DIRECT_PRETRANSLATED.has(nr), `syscall ${nr} must be translated by the host`);
+	/* A wrong number here would either double-translate a linear offset (read
+	 * the wrong bytes) or send a guest address straight to memory; both were
+	 * real bugs.  The harness and the adapter keep the same list because the
+	 * adapter is what the harness runs, so the two must not drift apart. */
+	const PINNED = [0, 1, 2, 4, 5, 6, 16, 21, 63, 79, 82, 83, 84, 87, 89, 90, 92, 96,
+		160, 228, 257, 258, 262, 318];
+	assert.deepEqual([...DIRECT_PRETRANSLATED].sort((a, b) => a - b), PINNED);
+	assert.deepEqual([...ADAPTER.DIRECT_PRETRANSLATED].sort((a, b) => a - b), PINNED,
+		'the adapter translates every other pointer argument through the window rows');
+	for (const nr of [9, 12, 10, 11, 60, 231, 158, 39, 267]) assert.ok(!DIRECT_PRETRANSLATED.has(nr), `syscall ${nr} must be translated by the host`);
 	assert.deepEqual(DIRECT_BAKED_ENVP, ['FOO=bar'], 'x64lang bakes FOO=bar into a direct module');
+});
+
+test('the pre-translated list is the emitter\'s own WM_SYS_PTR table', (t) => {
+	/* When the x64lang source tree is here, compare the pinned list with the C
+	 * table itself: a new row in the emitter that the host does not know is a
+	 * silent wrong answer, and this is the only place that can catch it. */
+	const src = process.env.X64LANG_SRC ||
+		(X64LANG && path.resolve(path.dirname(X64LANG), '..', 'src', 'x64', 'wasm', 'module.c6'));
+	if (!src || !fs.existsSync(src)) return t.skip('x64lang source not available (set X64LANG_SRC)');
+	const text = fs.readFileSync(src, 'utf8');
+	const table = /WM_SYS_PTR\[\]\s*=\s*\{([\s\S]*?)\};/.exec(text);
+	assert.ok(table, 'module.c6 has a WM_SYS_PTR table');
+	const nrSet = new Set();
+	for (const row of table[1].matchAll(/\{\s*(\d+)\s*,/g)) nrSet.add(Number(row[1]));
+	assert.deepEqual([...nrSet].sort((a, b) => a - b), [...DIRECT_PRETRANSLATED].sort((a, b) => a - b),
+		'the host skips exactly the numbers the emitter already translated');
+});
+
+/* ------------------------------------------------- the process image ----- */
+/* A direct module bakes one argv/envp at build time.  The adapter rewrites
+ * that block for the argv the runtime was asked for, so one guest can serve
+ * the whole 405-applet corpus.  The layout must stay the emitter's: get it
+ * wrong and the guest reads a NULL as AT_NULL, or walks off the stack. */
+const AUXV_TYPES = [3n, 6n, 25n, 31n, 0n];
+const auxvOf = () => [[3n, 0x400040n], [6n, 0x1000n], [25n, 0x1234n], [31n, 0x5678n], [0n, 0n]];
+
+test('the process image is laid out exactly as the emitter builds it', () => {
+	const img = directProcessImage({
+		argv: ['busybox', 'echo', 'hi'], envp: ['FOO=bar'], scratchBase: 0x100n,
+		auxv: auxvOf(), seed: 0x1122334455667788n,
+	});
+	assert.equal(img.words[0], 3n, 'argc comes first');
+	assert.equal(img.words[1], 0x300n, `argv[0] is at scratchBase + DIRECT_ARGV_BASE (0x${DIRECT_ARGV_BASE.toString(16)})`);
+	assert.equal(img.words[2], 0x300n + 8n, 'strings are NUL separated');
+	assert.equal(img.words[4], 0n, 'the argv vector ends with a NULL');
+	assert.equal(img.words[6], 0n, 'the envp vector ends with a NULL');
+	/* AT_RANDOM moves behind the new strings, AT_EXECFN is argv[0]; every
+	 * other auxv value is the emitter's, untouched. */
+	const textLen = 'busybox\0echo\0hi\0FOO=bar\0'.length;
+	assert.equal(img.atRandom, 0x300n + BigInt(textLen));
+	assert.equal(img.argvPtr, 0x300n);
+	assert.deepEqual(img.words.slice(7), [
+		3n, 0x400040n, 6n, 0x1000n, 25n, img.atRandom, 31n, 0x300n, 0n, 0n,
+	]);
+	assert.equal(img.bytes, img.words.length * 8);
+	/* The strings, then the AT_RANDOM seed twice (the emitter seeds both
+	 * halves of its 16-byte random block from the same constant). */
+	assert.equal(Buffer.from(img.text.subarray(0, textLen)).toString('latin1'), 'busybox\0echo\0hi\0FOO=bar\0');
+	assert.deepEqual(Buffer.from(img.text.subarray(textLen)), Buffer.from([
+		0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+		0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+	]));
+	assert.deepEqual(AUXV_TYPES, img.words.slice(7).filter((_, i) => i % 2 === 0));
+});
+
+test('the process image refuses to overrun the XMM spill block', () => {
+	/* W_ARGV_BASE..W_XMM_BASE is the emitter's scratch budget; a longer
+	 * command line must fail loudly instead of scribbling on the XMM block. */
+	assert.throws(() => directProcessImage({ argv: ['x'.repeat(DIRECT_XMM_BASE)] }),
+		/XMM spill/);
+	/* ...and a command line that just fits does not. */
+	const room = DIRECT_XMM_BASE - DIRECT_ARGV_BASE - 16;
+	const img = directProcessImage({ argv: ['y'.repeat(room - 1)] });
+	assert.ok(img.text.length > room);
+});
+
+test('the reader and the writer are the same layout (argv NULL is not AT_NULL)', () => {
+	/* Build a module-shaped memory by hand: a window table, the scratch row at
+	 * host 0 and a stack row, then write one image into it and read it back.
+	 * A reader that misses the argv NULL parses AT_NULL on the envp vector and
+	 * comes back with no auxv at all -- the exact bug this pins. */
+	const byteLength = 0x100000;
+	const mem = new Uint8Array(byteLength);
+	const view = new DataView(mem.buffer);
+	const rows = [
+		{ base: 0x100n, size: 0xf00n, host: 0, kind: 0 },
+		{ base: 0x7fffff010000n, size: 0x2000n, host: 0x2000, kind: 2 },
+	];
+	const scratch = rows[0];
+	const stack = rows[1];
+	/* A guest pointer -> the C string it names, in the scratch row. */
+	const strAt = (mem, scratch, p) => {
+		const at = scratch.host + Number(p - scratch.base);
+		const end = mem.subarray(at).indexOf(0);
+		return Buffer.from(mem.subarray(at, at + (end < 0 ? 0 : end))).toString('latin1');
+	};
+	const img = directProcessImage({
+		argv: ['/bin/busybox', 'cat', '/fixture/a.txt'],
+		envp: ['FOO=bar', 'PATH=/bin'], scratchBase: scratch.base, auxv: auxvOf(),
+	});
+	mem.set(img.text, scratch.host + DIRECT_ARGV_BASE);
+	const rsp = stack.host + Number(stack.base + stack.size - BigInt(DIRECT_STACK_BIAS) - stack.base);
+	for (let i = 0; i < img.words.length; i += 1) view.setBigUint64(rsp + i * 8, img.words[i], true);
+	const baked = parseDirectBakedImage({ view, byteLength, rows });
+	assert.ok(baked, 'the image parses back');
+	assert.equal(baked.argc, 3);
+	assert.equal(baked.envc, 2);
+	assert.deepEqual(baked.argv, [img.words[1], img.words[2], img.words[3]]);
+	assert.deepEqual(baked.envp, [img.words[5], img.words[6]]);
+	assert.deepEqual(baked.auxv.map(([t]) => t), AUXV_TYPES);
+	assert.equal(baked.scratch.base, 0x100n);
+	/* Rebuilding from what was read is a fixed point: this is what the adapter
+	 * does on every _createGuestProcess(), so it must not drift. */
+	const again = directProcessImage({
+		argv: baked.argv.map((p) => strAt(mem, scratch, p)),
+		envp: baked.envp.map((p) => strAt(mem, scratch, p)),
+		scratchBase: baked.scratch.base, auxv: baked.auxv,
+	});
+	assert.deepEqual(again.words, img.words, 'the pointer block is stable');
+	assert.deepEqual(Buffer.from(again.text), Buffer.from(img.text), 'the strings and seed are stable');
+});
+
+test('a real direct module still reads back as the emitter baked it', { timeout: 300000 }, async (t) => {
+	/* The strongest form of the promise: take the guest the parity harness
+	 * actually runs, read the image the emitter baked into it, rebuild that
+	 * image from its own strings and compare the bytes.  Skips cleanly when
+	 * the ~40 MB artifact has not been built (the CI gate does not build it). */
+	const guest = process.env.X64LANG_PARITY_GUEST || path.join(REPO, 'build', 'parity', 'guest.wasm');
+	if (!fs.existsSync(guest)) return t.skip('build/parity/guest.wasm is not built');
+	const buf = fs.readFileSync(guest);
+	const mod = new WebAssembly.Module(buf);
+	const imports = {};
+	for (const imp of WebAssembly.Module.imports(mod)) {
+		imports[imp.module] = imports[imp.module] || {};
+		imports[imp.module][imp.name] = () => { throw new Error('not called by this test'); };
+	}
+	const instantiated = await WebAssembly.instantiate(mod, imports);
+	const instance = instantiated.instance || instantiated;
+	const memory = instance.exports.memory;
+	const view = new DataView(memory.buffer);
+	const tableAt = Number(instance.exports.__w_win_table.value);
+	const rows = parseWindowTable(Buffer.from(memory.buffer), tableAt);
+	const baked = parseDirectBakedImage({ view, byteLength: memory.buffer.byteLength, rows });
+	assert.ok(baked, 'the real module has a readable process image');
+	const strAt = (p) => {
+		const at = baked.scratch.host + Number(p - baked.scratch.base);
+		const end = new Uint8Array(memory.buffer, at).indexOf(0);
+		return Buffer.from(memory.buffer, at, end === -1 ? 0 : end).toString('latin1');
+	};
+	const rebuilt = directProcessImage({
+		argv: baked.argv.map(strAt), envp: baked.envp.map(strAt),
+		scratchBase: baked.scratch.base, auxv: baked.auxv,
+	});
+	const bakedWords = [];
+	for (let i = 0; i < rebuilt.words.length; i += 1) bakedWords.push(view.getBigUint64(baked.rsp + i * 8, true));
+	assert.deepEqual(bakedWords, rebuilt.words, 'the pointer block matches what the emitter baked');
+	const bakedText = Buffer.from(memory.buffer, baked.scratch.host + DIRECT_ARGV_BASE, rebuilt.text.length);
+	assert.deepEqual(bakedText, Buffer.from(rebuilt.text), 'the strings and seed match what the emitter baked');
 });
 
 test('a case declares the backends it exists on, and the reason travels with it', () => {

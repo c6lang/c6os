@@ -311,6 +311,18 @@ if (await handleAllApplets(process.argv.slice(2))) return;   // 放在 main() �
 applets 405, cases 405, byte-identical N, mismatched M, excluded K (reasons: ...)
 ```
 
+`--backend direct` 跑默认后端（§9）。失败不只计数：每条 MISMATCH 先用
+`classifyFailure()` 归到根因（emitter 的 `bad guest address`/`guest trap`
+诊断优先于退出码，其次 `host-enosys`/`exit-code`/`behaviour`/`harness`），
+汇总行打印
+
+```
+[all-applets] cause <根因>: N — c× <地址或 reason>, ...
+```
+
+`--json` 的 `causes` 字段带同样的分组和每个 applet 的名字，所以一份 JSON
+就能排出 x64lang 的修复顺序。
+
 ## 8. 已知差异（真实运行记录）
 
 2026-12-06 在本机跑 `--backend ir`（`jobs=4`、超时 20 s）：
@@ -384,7 +396,48 @@ hardlink 的 link count guest 报 1（原生 2），另有 `total N` 块记账�
 这 30 条全部计入 `mismatched`/`FAILED-TIMEOUT`，不规范化、不跳过；
 剩余 375 条为逐字节一致（`byte-identical 375`）。
 
-## 9. 文件
+## 9. direct 后端基线（2026-12-06）
+
+默认后端（`--backend direct`，x64lang `--soft-mmu --lift-all`）的第一份全量
+基线，提交 `c247a63`，本机 `jobs=8`、超时 20 s：
+
+```
+applets 405, cases 405, byte-identical 27, mismatched 378, excluded 186
+```
+
+guest 用 `build/parity/guest.wasm`（`--argv busybox`，39 514 956 B）与
+`build/parity/guest.c6img.gz`；**一个 guest 跑完 405 条**——一次 direct 模块
+只烘一个 argv，adapter 用 `__w_win_table` 找回 scratch 行与栈行，按运行时
+argv/envp 重建 emitter 那张 `[argc][argv][envp][auxv]` 镜像
+（`directProcessImage`/`parseDirectBakedImage`）。`tools/x64lang-parity.test.mjs`
+用真实 guest 反向验证：重建出的指针块与字符串逐字节等于 emitter 烘进去的
+镜像；不是按 applet 打的补丁。
+
+规范化策略不变：只有 §5 登记的 `total-line`，不按 applet 加规范器，不比较
+"大致相同"。27 条绿里带 stdin 的 5 条（`dos2unix`/`more`/`rev`/`tee`/`tr`）、
+非零退出码（`false`=1）、envp 重写（`printenv` 30 B）与文件读
+（`cat`/`tac`/`tail`/`fold`/`paste`）都对，说明窗口翻译、stdin、退出码映射
+本身是对的。
+
+378 条失败按根因分组（`--json` 的 `causes`，每个 applet 都在里面）：
+
+| 根因 | 条数 | 说明 |
+|---|---|---|
+| `bad guest address 0x7fffff00fff8 w0x8` | 303 | 全是 usage/help 文本路径（语料里就是 `<applet> --help`）：在栈行底边 `0x7fffff010000`（WSoft 栈行基址）往下 8 B 取 8 B，即 rsp 落在基址本身。把 `--argv ar` 直接烘进 guest 并关掉 adapter 的镜像重写，同样的 trap → emitter 侧，已登记 A11 |
+| `bad guest address 0x5c w0x4`（%fs/TLS） | 29 | `printf`/`seq`/`expr`/`bc`/`od`/`md5sum`… 读 `%fs:0x5c` 的 TLS 变量，但 guest 从不 `arch_prctl(ARCH_SET_FS)`（TLS 窗口 64 B 全 0）；下一个前沿，已登记 B7 |
+| `guest trap … reason 2` | 22 | `0x4035c2` 除法错误（A2）：`id`/`cp`/`mv`/`chmod`/`sh`… |
+| `guest trap … reason 4` | 8 | `0x40280e`（7 条：`cksum`/`cmp`/`date`/`head`/`nl`/`uniq`/`wc`）、`0x4af8a6`（`dc`） |
+| `bad guest address 0x0 / 0x8 / 0x10` | 13 | NULL 附近或结构字段：`grep`/`sed`（0x0 w4）、`gzip`/`xargs`/`nice`…（0x0 w1）、`find`/`ls`（0x8 w8）、`xxd`（0x10 w8） |
+| host 栈耗尽 | 1 | `awk` 的 lifted 递归不返回（`RangeError`） |
+| 同 rc 不同字节 | 2 | `comm` 多一个 `\t`、`unix2dos` 少 `\r`；控制字符本身经 adapter 原样到达（`echo -e 'a\rb\tc'` 逐字节正确），所以也是 emitter 侧 |
+
+这 378 条一条都不规范化、不跳过；27 条全绿之前 `--backend direct` 不能作为
+405/405 的验收。宿主侧这一轮修的是：运行时 argv/envp 重建（因此不必为 405
+条各构建一次）、`stats().traps` 采集并按根因分组（`--json` 的 `causes`）、
+`--wasm-only`/`--native-only` 真正只跑一侧、`DIRECT_PRETRANSLATED` 与
+emitter 的 `WM_SYS_PTR` 表逐项比对（有 x64lang 源码时自动对表）。
+
+## 10. 文件
 
 - `tools/parity/gen-applets.mjs` — 生成器（`--refresh` 重新枚举/探测，
   `--check` 做逐字节漂移检查）
@@ -396,7 +449,7 @@ hardlink 的 link count guest 报 1（原生 2），另有 `total N` 块记账�
 - `tools/parity/harness-dispatch.mjs` — harness 两行接线
 - `tools/x64lang-parity-applets.test.mjs` — schema/计数/幂等/`--list`/dry-run 测试
 
-## 10. 通用 harness：`tools/x64lang-parity.mjs`
+## 11. 通用 harness：`tools/x64lang-parity.mjs`
 
 除上面的 405 applet 语料外，还有一个面向任意 ELF/镜像的对比工具，作为
 `docs/x64lang-backend-default.md` §6 的验收器。它把同一个程序在原生 x86-64
@@ -439,3 +492,7 @@ node tools/x64lang-parity.mjs suite --corpus tools/parity/corpus.json [--filter 
 进度（2026-12-06）：405 applet 语料从 375 提升到 **393/405**（syscall/ABI
 一类已修，18/18 目标 applet 转绿、零回归）；剩余 12 条是 x64lang lift 的
 reason 1/4/8 trap，属 `docs/x64lang-gap-register.md` 的 A/B 类，仍为红。
+
+direct 后端（默认）的另一条基线见 §9：同日 **27/405**，378 条全部落在
+x64lang 的 lift/运行时缺口上（已按根因登记进 `docs/x64lang-gap-register.md`
+的 A11/B7），不是 adapter 或 harness 的问题。

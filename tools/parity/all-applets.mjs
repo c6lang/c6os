@@ -269,12 +269,28 @@ async function wasmCase(specFile) {
 		});
 		let rc = null;
 		let trap = null;
+		let stats = null;
 		try {
 			rc = rt.run().exitCode;
 		} catch (err) {
 			trap = String(err && err.message ? err.message : err);
 		}
-		result = { rc, trap, out: tty.output().toString('base64') };
+		/* A direct module reports a bad guest address / structural trap through
+		 * env.__x64_bad_addr / env.__x64_trap, and the adapter turns that into
+		 * a GuestExit plus a record in stats().traps -- the exit code alone
+		 * (134/132) cannot say *where* the emitter stopped, and the trap is
+		 * exactly what the baseline has to name per case. */
+		try {
+			stats = typeof rt.stats === 'function' ? rt.stats() : null;
+		} catch (statsErr) {
+			stats = { traps: [], statsError: String(statsErr && statsErr.message || statsErr) };
+		}
+		const traps = Array.isArray(stats && stats.traps) ? stats.traps.slice(-4) : [];
+		const lastTrap = traps.length ? String(traps[traps.length - 1].message || '') : '';
+		if (!trap && lastTrap && /x64lang: (bad guest address|guest trap)/i.test(lastTrap)) trap = lastTrap;
+		result = { rc, trap, out: tty.output().toString('base64'), traps,
+			mmu: stats ? stats.mmu ?? null : null,
+			statsError: stats && stats.statsError ? stats.statsError : null };
 	} catch (err) {
 		result = { rc: null, trap: String(err && err.stack ? err.stack : err), out: '' };
 	}
@@ -390,7 +406,8 @@ async function runWasm(entry, cfg, tree) {
 			return { rc: null, out: r.out, wasmError: 'no @@PARITY@@ line; stderr=' + r.err.toString('utf8').slice(0, 400) };
 		}
 		const doc = JSON.parse(line.slice('@@PARITY@@'.length));
-		return { rc: doc.rc, out: Buffer.from(doc.out || '', 'base64'), trap: doc.trap, timedOut: false };
+		return { rc: doc.rc, out: Buffer.from(doc.out || '', 'base64'), trap: doc.trap,
+			traps: Array.isArray(doc.traps) ? doc.traps : [], timedOut: false };
 	} finally {
 		fs.rmSync(specFile, { force: true });
 	}
@@ -415,10 +432,50 @@ function hexWindow(buf, offset, radius = 40) {
 	return '@' + start + ': ' + hex;
 }
 
+/* Which sides a run needs.  A diagnostic run is one side only; the old code
+ * nulled *both* and then dereferenced the missing one (--wasm-only crashed
+ * with "Cannot read properties of null (reading 'rc')" instead of running the
+ * guest), so the selection is one pure function the tests can pin. */
+export function selectSides(cfg) {
+	return { native: !cfg.wasmOnly, wasm: !cfg.nativeOnly };
+}
+
+/* Classify one non-identical case by *cause*, not by applet: the baseline's
+ * job is to order the x64lang work list.  The emitter's own diagnostics are
+ * the most specific signal (a direct module reports `bad guest address A
+ * width W` from env.__x64_bad_addr and `guest trap at PC reason N` from
+ * env.__x64_trap), so they win over the exit code.  Everything else is
+ * classified from what the guest actually printed.  Pure function: every rule
+ * below is pinned by tools/x64lang-parity-applets.test.mjs. */
+export function classifyFailure(result) {
+	if (!result) return { cause: 'harness', key: 'no result' };
+	if (result.status === 'IDENTICAL' || result.status === 'native-only' || result.status === 'wasm-only') {
+		return { cause: 'ok', key: 'ok' };
+	}
+	if (result.status === 'FAILED-TIMEOUT') return { cause: 'timeout', key: result.side + ' timeout' };
+	if (result.status === 'FAILED-SPAWN') return { cause: 'harness', key: 'spawn: ' + String(result.detail || '').slice(0, 80) };
+	const trap = String((result.context && result.context.wasmTrap) || result.trap || '');
+	const bad = /bad guest address (0x[0-9a-f]+) width (0x[0-9a-f]+)/i.exec(trap);
+	if (bad) return { cause: 'emitter-bad-address', key: `bad-address ${bad[1]} w${bad[2]}`, addr: bad[1], width: bad[2] };
+	const guest = /guest trap at (0x[0-9a-f]+) reason (\d+)/i.exec(trap);
+	if (guest) return { cause: 'emitter-trap', key: `trap ${guest[1]} reason ${guest[2]}`, pc: guest[1], reason: Number(guest[2]) };
+	const text = String((result.context && result.context.wasmText) || '');
+	if (/Maximum call stack size exceeded|RangeError|Asyncify/i.test(trap)) {
+		return { cause: 'emitter-recursion', key: 'host stack exhaustion (runaway lifted recursion)' };
+	}
+	if (result.wasmRc === null || result.wasmRc === undefined) {
+		return { cause: 'harness', key: 'no wasm result: ' + (trap.split('\n')[0] || 'unknown').slice(0, 80) };
+	}
+	if (/Function not implemented|not implemented/i.test(text)) return { cause: 'host-enosys', key: 'missing syscall (-ENOSYS)' };
+	if (result.offset === null || result.offset === undefined) return { cause: 'exit-code', key: `rc ${result.nativeRc} -> ${result.wasmRc}` };
+	return { cause: 'behaviour', key: 'same rc, different bytes' };
+}
+
 async function runCase(entry, cfg, tree) {
+	const sides = selectSides(cfg);
 	const [native, wasm] = await Promise.all([
-		cfg.nativeOnly || cfg.wasmOnly ? Promise.resolve(null) : runNative(entry, cfg),
-		cfg.nativeOnly || cfg.wasmOnly ? Promise.resolve(null) : runWasm(entry, cfg, tree),
+		sides.native ? runNative(entry, cfg) : Promise.resolve(null),
+		sides.wasm ? runWasm(entry, cfg, tree) : Promise.resolve(null),
 	]);
 	const result = {
 		applet: entry.applet,
@@ -454,8 +511,10 @@ async function runCase(entry, cfg, tree) {
 			nativeText: JSON.stringify(nOut.subarray(0, 160).toString('utf8')),
 			wasmText: JSON.stringify(wOut.subarray(0, 160).toString('utf8')),
 			wasmTrap: wasm.trap || null,
+			wasmTraps: Array.isArray(wasm.traps) ? wasm.traps : [],
 		},
 	};
+	m.cause = classifyFailure(m);
 	return m;
 }
 
@@ -537,6 +596,15 @@ export async function runAllApplets(options = {}) {
 			if (i >= cases.length) return;
 			results[i] = await runCase(cases[i], cfg, tree);
 			const r = results[i];
+			/* A one-sided diagnostic run has no comparison to print, so the
+			 * per-case line must carry what it did produce: the exit code and,
+			 * for the guest, the trap the emitter raised. */
+			if (r.status === 'wasm-only' || r.status === 'native-only') {
+				const side = r.status === 'wasm-only' ? r.wasm : r.native;
+				cfg.log('[all-applets] ' + r.status + ' ' + r.applet + ' rc=' + r.rc +
+					(side && side.trap ? ' trap=' + JSON.stringify(side.trap) : ''));
+				continue;
+			}
 			if (!['IDENTICAL', 'native-only', 'wasm-only'].includes(r.status)) {
 				cfg.log('[all-applets] ' + r.status + ' ' + r.applet +
 					(r.detail ? ' (' + r.detail + ')' : '') +
@@ -557,6 +625,21 @@ export async function runAllApplets(options = {}) {
 		const key = e.reason.replace(/^excluded:\s*/, '').replace(/\s+/g, ' ').trim();
 		byReason.set(key, (byReason.get(key) || 0) + 1);
 	}
+	/* Group the failures by cause: the number of passers is the headline, the
+	 * causes are the work list.  Keys stay machine readable (trap address,
+	 * trap reason, missing syscall) and applet lists ride along in the JSON. */
+	const byCause = new Map();
+	const causeApplets = new Map();
+	for (const r of results) {
+		/* A one-sided diagnostic run compares nothing, so it has no cause. */
+		if (r.status === 'IDENTICAL' || r.status === 'wasm-only' || r.status === 'native-only') continue;
+		const c = r.cause || classifyFailure(r);
+		byCause.set(c.cause, (byCause.get(c.cause) || 0) + 1);
+		if (!causeApplets.has(c.cause)) causeApplets.set(c.cause, new Map());
+		const keys = causeApplets.get(c.cause);
+		keys.set(c.key, (keys.get(c.key) || 0) + 1);
+		r.cause = c;
+	}
 	cfg.log('');
 	cfg.log('[all-applets] applets ' + entries.length + ', cases ' + results.length +
 		', byte-identical ' + identical.length + ', mismatched ' + mismatched.length +
@@ -566,6 +649,12 @@ export async function runAllApplets(options = {}) {
 		[...byReason.entries()].slice(0, 3).map(([r, n]) => n + '× ' + r).join('; ') +
 		(byReason.size > 3 ? '; +' + (byReason.size - 3) + ' distinct reasons (full table: docs/parity.md)' : '') +
 		')');
+	for (const [cause, n] of [...byCause.entries()].sort((a, b) => b[1] - a[1])) {
+		const keys = [...causeApplets.get(cause).entries()].sort((a, b) => b[1] - a[1]);
+		cfg.log('[all-applets] cause ' + cause + ': ' + n + ' — ' +
+			keys.slice(0, 4).map(([k, c]) => c + '× ' + k).join(', ') +
+			(keys.length > 4 ? ', +' + (keys.length - 4) + ' more (full table in --json)' : ''));
+	}
 	for (const m of mismatched) {
 		cfg.log('[all-applets] MISMATCH ' + m.applet + ' argv=' + JSON.stringify(m.argv) +
 			' rc ' + JSON.stringify(m.nativeRc) + '->' + JSON.stringify(m.wasmRc) +
@@ -583,6 +672,10 @@ export async function runAllApplets(options = {}) {
 			identical: identical.length, mismatched: mismatched.length,
 			timeouts: timeouts.length, spawnFailures: spawnFailures.length,
 			excluded: excluded.length, seconds,
+			causes: Object.fromEntries([...byCause.entries()].map(([cause, n]) => [cause, {
+				cases: n,
+				keys: Object.fromEntries(causeApplets.get(cause)),
+			}])),
 			results,
 		}, null, 2) + '\n');
 	}

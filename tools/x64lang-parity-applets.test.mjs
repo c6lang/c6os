@@ -22,7 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..');
@@ -174,4 +174,38 @@ test('the runner dry-run + --filter selects by applet name', () => {
 	assert.match(some.stdout, /would run 2 case\(s\)/);
 	const none = runNode([RUNNER, '--dry-run', '--filter', '^no-such-applet$']);
 	assert.notEqual(none.status, 0);
+});
+/* ------------------------------------------------------------------ causes */
+/* The baseline number alone does not order any work; the cause table does.
+ * These are the rules the runner uses to turn one failed case into one line of
+ * the x64lang work list, so they are pinned here rather than debugged later. */
+const runner = await import(pathToFileURL(RUNNER).href);
+
+test('a diagnostic run picks the side it was asked for, not neither', () => {
+	/* --wasm-only used to null *both* sides and then read `wasm.rc` off the
+	 * null (TypeError); the same bug hid the native diagnostic path. */
+	assert.deepEqual(runner.selectSides({}), { native: true, wasm: true });
+	assert.deepEqual(runner.selectSides({ wasmOnly: true }), { native: false, wasm: true });
+	assert.deepEqual(runner.selectSides({ nativeOnly: true }), { native: true, wasm: false });
+});
+
+test('classifyFailure names the emitter diagnostic, not the exit code', () => {
+	const f = (context, extra = {}) => runner.classifyFailure({ status: 'MISMATCH', ...extra, context });
+	/* The two x64lang diagnostics a direct module can raise. */
+	assert.deepEqual(f({ wasmTrap: 'x64lang: bad guest address 0x5c width 0x4' }, { wasmRc: 134 }),
+		{ cause: 'emitter-bad-address', key: 'bad-address 0x5c w0x4', addr: '0x5c', width: '0x4' });
+	assert.deepEqual(f({ wasmTrap: 'x64lang: guest trap at 0x4035c2 reason 2' }, { wasmRc: 132 }),
+		{ cause: 'emitter-trap', key: 'trap 0x4035c2 reason 2', pc: '0x4035c2', reason: 2 });
+	/* A runaway lifted recursion exhausts the host stack: not a guest address. */
+	assert.equal(f({ wasmTrap: 'Maximum call stack size exceeded' }, { wasmRc: null }).cause, 'emitter-recursion');
+	/* No trap and no result is a harness problem, never a pass. */
+	assert.equal(f({}, { wasmRc: null }).cause, 'harness');
+	assert.equal(runner.classifyFailure({ status: 'FAILED-TIMEOUT', side: 'wasm' }).cause, 'timeout');
+	assert.equal(runner.classifyFailure({ status: 'FAILED-SPAWN', detail: 'docker: nope' }).cause, 'harness');
+	/* A guest that ran and printed an unimplemented syscall is a host gap... */
+	assert.equal(f({ wasmText: '"uname: Function not implemented\\n"' }, { wasmRc: 0 }).cause, 'host-enosys');
+	/* ...and a clean run whose bytes or exit code differ is behaviour. */
+	assert.equal(f({ wasmText: '"abc\\n"' }, { wasmRc: 0, offset: 1, nativeRc: 0 }).cause, 'behaviour');
+	assert.equal(f({ wasmText: '""' }, { wasmRc: 1, nativeRc: 0, offset: null }).cause, 'exit-code');
+	assert.equal(runner.classifyFailure({ status: 'IDENTICAL' }).cause, 'ok');
 });

@@ -24,6 +24,7 @@
 | A7 | 间接调用目标发现（`call *reg`/`call *mem`、跳转表） | 函数指针、`qsort`、`awk` | closed (x64lang d66bd46：绝对跳转表/立即数函数指针已 seed，fnpsave/jtabs 差分过) |
 | A8 | `--program-module` 与 direct 的组合（入口/ argv/表布局） | 默认后端切换 | open（program-module 合并后验证） |
 | A9 | ~~auto 覆盖扫描~~ → 已改为「默认 direct、未覆盖即报错」（x64lang 42475ad） | 默认后端 | closed |
+| A11 | usage/help 文本路径（`bb_show_usage()`）在栈行基址以下 8 B 取值（`bad guest address 0x7fffff00fff8 width 0x8`） | 405 applet 语料 direct 基线里 **303/378** 条失败都是它：`busybox --help`（busybox 自己的帮助）正常，但 `ar --help`/`arch --help`/`acpid --help`/`ar`（无参数即 usage）… 在打印任何字节之前 trap，rc 134 | open — 复现：`node tools/parity/all-applets.mjs --backend direct --filter '^ar$' --repro`；把 `--argv ar` 直接烘进 guest（`node tools/x64-docker-guest.mjs busybox:1.36.1-uclibc --out /tmp/guest-ar.wasm --firmware /tmp/guest-ar.c6img.gz --argv ar`）后不带参数跑，同样的 trap，与 adapter 的镜像重建无关 |
 | A10 | `xgetbv`（`0f 01 d0`）未进 direct 覆盖表 | 静态 glibc 的 IFUNC resolver 在 `main` 之前就执行它，所以 `gcc -static` 的差分 fixture 在 direct 下**构建失败**（实测 `0f 01 d0` at `0x4028b8`）；它们因此在 `tools/parity/corpus.json` 里声明 `backends: ["ir"]` | open |
 
 ## B. 语义/运行时缺口（IR 路径同样存在）
@@ -35,6 +36,7 @@
 | B3 | adapter 不给已装载 DSO 发布 `x64_win_*` 窗口 → 跨模块调用 trap reason 8 | `dlopen` 的 applet/插件 | open |
 | B4 | `AT_BASE`/辅助向量与真实 loader 的差异 | `ld.so` 相关探测 | open |
 | B5 | `setjmp/longjmp`（按 jmp_buf 形状识别）已修，但 `sigsetjmp`/`_FORTIFY` 变体未验证 | `awk`/`sh` 深路径 | open |
+| B7 | direct 模块从不设置 `%fs`：`arch_prctl(ARCH_SET_FS)` 未生效或未执行，TLS 窗口（kind 2 @ `0x20000000`）64 B 全 0，读 `%fs:0x5c` 的 TLS 变量即 `bad guest address 0x5c width 0x4` | direct 基线 29 条：`printf`/`seq`/`expr`/`bc`/`cal`/`cut`/`diff`/`du`/`od`/`md5sum`/`sha*sum`/`hexdump`/`readlink`/`hush`/`mountpoint`/`expand`/`base32`/`base64`/`getopt` | open — 复现：`--argv printf` guest 跑 `printf '%s\n' x`；无论 argv 由 emitter 烘入还是 adapter 重写，现象相同 |
 | B6 | 直出后端没有**模块行**：`--module`/`--rtld`/`--table-base` 与 `--program-module` 只在 IR 路径发射，直出报 `x64lang: --module/--rtld/--table-base describe IR loader metadata (D3)` 并非 0 退出。安装器因此对 DSO/模块安装显式要 `--backend=ir`，整程序仍走 direct；`--backend=direct` 配模块是 exit 2，不静默回退（`docs/x64-installer.md`「后端选择」） | 安装器装 DSO（`dlopen`）、`--program-module` 合并 | open |
 
 ## C. 环境一致性缺口（逐字节比较的前提）
