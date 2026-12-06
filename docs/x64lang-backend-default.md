@@ -89,3 +89,54 @@ ELF 编出的 wasm 行为不变，`busybox echo hello` 仍然输出 `hello`。
   guest 仍能 boot 并跑 `busybox echo hello`。
 - `X64LANG_BACKEND=direct` 强制模式下未覆盖指令失败得清楚（地址+字节）。
 - 全套测试 0 new FAIL；`docs` 与 README 同步。
+
+## 6. 最终标准：wasm 后端与原生 docker 输出逐字节一致
+
+这是本工作真正的验收线：同一个程序、同一组 argv/env/stdin，在
+**原生 x86-64（docker 容器或宿主直接执行）** 与 **wasm 后端编出的 guest**
+里运行，必须产生逐字节相同的 stdout、stderr 和相同的退出码。IR 路径与
+direct 路径都不例外——只要最终 guest 跑出来不一样，就是 bug。
+
+### 6.1 对比工具
+
+`tools/x64lang-parity.mjs`（Node，独立于 x64lang 仓库）：
+
+```
+node tools/x64lang-parity.mjs run --elf <static-elf> --args ... [--stdin F] [--env K=V]...
+node tools/x64lang-parity.mjs run --image busybox:1.36.1-uclibc --cmd "busybox echo hello"
+node tools/x64lang-parity.mjs suite --corpus tools/parity/corpus.json [--backend direct|ir|auto]
+```
+
+- 原生侧：`--elf` 直接在宿主执行（或用 `docker run --rm` 跑同一镜像命令）；
+- wasm 侧：`--elf` 用 x64lang（`--backend` 指定）编成 guest.wasm，走
+  `web/x64-alpine/web/adapter.mjs` 启动，喂同样的 argv/env/stdin；
+- 比较：stdout 字节、stderr 字节、退出码，另记 `trap`/reason 与耗时；
+  不一致时打印首个差异偏移、两侧 hexdump、退出码差异；
+- `suite` 模式对语料逐条跑并汇总 `N/N byte-identical`，退出码非 0 表示有差异。
+
+### 6.2 语料
+
+`tools/parity/corpus.json`：每条 `{name, elf|image, argv, env, stdin,
+compare:[stdout,stderr,rc]}`。起始集合：
+
+- busybox 静态 stripped：`echo hello`、`echo -e 'a\tb'`、`--list`、
+  `--help`、`id`、`whoami`、`cat`、`wc -c`、`sort`、`printf '%s %d'`、
+  `sh -c 'echo $((2+3)); for i in 1 2; do echo $i; done'`；
+- x64lang 自己的差分 fixture（ALU/flags/x87/SSE/string）各一组；
+- 失败/异常路径：不存在的文件、坏参数、非 0 退出。
+
+### 6.3 允许的规范化（必须显式登记）
+
+只有时间、pid、随机数这类**本就不可复现**的字节允许规范化，且每条都要在
+corpus 里写 `normalize: [...]` 与理由；其余一律逐字节比较。任何
+「跑出来差不多」的判定都算失败。
+
+### 6.4 门禁
+
+- `node --test tools/x64lang-parity.test.mjs` 进 `tools/ci/run-node-suites.mjs`；
+- 切换默认后端前，`--backend=auto` 与 `--backend=ir` 两条路径都必须让
+  语料 **100% byte-identical**；
+- busybox 端到端（`node tools/x64-docker-guest.mjs busybox:1.36.1-uclibc`
+  + `busybox echo hello`）纳入同一语料，作为最终证据之一；
+- 每发现一类不一致（例如 scanf/浮点格式化/stdio 缓冲/syscall 返回差异），
+  先在语料里加最小复现，再修，再跑全量。
