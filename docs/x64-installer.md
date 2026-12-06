@@ -85,53 +85,61 @@ manifest.json           安装清单
 - 体积：粗估 wasm 是 x86 text 的 5.8x（busybox 5.2 MB / gzip ≈ 1 MB），
   安装存储要按此规划，可与 ELF 二选一保留。
 
-## 在 c6os 内安装（guest 侧安装器）
+## 在 c6os-wasm-linux 里安装（app 安装器）
 
-目标形态：在 c6os 里敲 `c6os install foo.apk`（或 `apk add foo`）就能把 x64 应用
-装进来、随后直接运行。这里有一条硬约束必须说清楚：
+先对齐模型：**c6os-wasm-linux 本身就是 wasm 环境** = c6os kernel（c6→wasm）
++ wasm-linux ABI + loader + 一组 app 模块。x64lang 把一个 x64 程序提升后得到
+的 `.c6wasm` 就是这个环境里可以直接加载的 **c6app**：它不再经过 x64 层，
+loader 用宿主 wasm 引擎实例化它，与 c6os kernel 并排运行。
 
-> **wasm 不能在 guest 用户态里“生成并执行”代码。** 翻译可以发生在 guest 内
-> （x64lang 是一个普通 x64 程序，lift 后能在 guest 里跑，产出的是字节文件），
-> 但把产出的 `.c6wasm` 实例化成可执行的模块必须由宿主（浏览器/Node 的 wasm
-> 引擎）完成，guest 自己调不到 `WebAssembly.instantiate`。
+所以「在 c6os 里安装 x64 app」只有两件事：
 
-因此 c6os 内安装器分三种模式，按成本从低到高：
+1. 产出/取得这个 app 的 `.c6wasm`：x64lang 提升（构建农场预编译，或环境内
+   现场翻译）；
+2. 把它登记进环境（文件 + 清单 + 校验），loader 之后就能加载它。
 
-| 模式 | 安装时发生什么 | 需要什么 | 速度 |
-|---|---|---|---|
-| A. 预编译包 | 包里的文件已经是 `.c6wasm`（架构 `c6wasm`），安装器只解包/校验/注册 | 构建农场产出 c6wasm 包；包索引/签名 | 最快（纯解包） |
-| B. 宿主代翻译（推荐兜底） | 安装器调 ABI 入口 `c6os_module_install(path)`，宿主 adapter 负责翻译 + 实例化 + 注册，返回 handle | adapter 里接翻译服务（Node 调 x64lang；页面里跑 x64lang-wasm） | 中（翻译一次，之后缓存） |
-| C. guest 内翻译 + guest 内解释 | 安装器在 guest 里跑 x64lang 产出模块，再用 guest 内的 wasm 解释器执行 | x64lang 的 x64 构建 + 一个 c6 写的 wasm 解释器 | 最慢（解释执行 10–50x） |
+安装器本身也是环境里的一个 app，做的是**登记**（解包、校验、写清单、建链接），
+不需要自己实例化任何东西——实例化是 loader 在启动/`exec` 时的正常动作。
+真正受限的只有一点：翻译器不能在运行时凭空生成机器码；而 x64lang 是普通 app，
+它输出的是字节文件，不是活代码。
 
-实际产品路径是 **A 为主、B 兜底**，C 只作为“没有宿主工具时的最后手段”。
+| 模式 | 安装时发生什么 | 需要什么 |
+|---|---|---|
+| A. 预编译包（主路径） | 包内已是 `.c6wasm`；安装器解包 → 按 `docs/c6os-wasm-linux-app.md` §6 校验 → 写清单/链接 → 完成 | 构建农场产出 `Architecture: c6wasm` 包 |
+| B. 环境内翻译（兜底） | 安装器调环境里的 x64lang app：`x64lang --module <elf> -o <out>.c6wasm`，然后同 A 登记；x64lang 自己也是 lift 后的 wasm app | x64lang 的 x64 构建并进镜像；翻译慢 5–30x（lifted 运行） |
 
-### 需要的接口（A/B 模式）
+C 模式（guest 内的 wasm 解释器）不需要：执行本来就由 loader 做，环境本身
+就是 wasm。
 
-1. 包格式：`c6os-package/1`（tar 或 apk 风格的元数据），文件条目带
+### 需要的接口
+
+1. 包格式：`c6os-package/1`（tar），文件条目带
    `kind: x64-elf | c6wasm | data`；`Architecture: c6wasm` 的包在构建农场
-   预翻译时就把每个 ELF 换成 `.c6wasm` 并附 `modules.json`（与安装器产物同一
-   套 manifest 契约）。
+   预翻译时就把每个 ELF 换成 `.c6wasm` 并附模块清单（与安装器产物同一套
+   manifest 契约）。
 2. guest ABI 入口：
-   - `c6os_module_install(path, flags) -> handle`：按路径/包内 soname 找
-     `.c6wasm`（预编译优先）或请求宿主翻译；成功返回可执行 handle，失败返回
-     `-ENOENT / -ENOTSUP(<reason>)`；错误串要带原因（缺 NEEDED、x64 未覆盖的
-     指令、ABI 版本不符）。
+   - `c6os_module_install(path, flags) -> handle`：kernel 实现——按
+     `docs/c6os-wasm-linux-app.md` §6 校验模块 → 写
+     `/usr/lib/c6os-modules` + 清单 → 通知 loader 注册；成功返回可执行
+     handle，失败返回 `-ENOENT / -ENOTSUP(<reason>)`（缺 NEEDED、未覆盖的
+     指令族、ABI 版本不符）。
    - `c6os_module_exec(handle|path, argv, envp) -> pid`：让 kernel 的 `execve`
-     走模块路径（宿主用共享 Memory/Table 实例化并以 `_start` 入口运行）。
+     走模块路径，loader 用共享 Memory/Table 实例化并以 `_start` 运行。
    - `c6os_module_list(buf, len) -> n`：已安装模块（供包管理器查询）。
-3. 安装器程序本身：一个静态 x64 ELF（C 写，几百行：解析包、校验 sha256、
-   调上面三个入口、写 `/usr/lib/c6os-modules` 与 manifest），像 busybox 一样
-   进镜像并 lift；这样它和 `apk`/`dpkg` 的差别只是“落盘的是模块而不是 ELF”。
-4. 宿主 adapter：`__x64_host_install_module(desc_ptr)`（翻译 + 实例化 + 注册）、
-   exec 时的模块解析、以及“预编译优先”的查找顺序；缓存按内容哈希，
-   安装第二次不重复翻译。
+3. 安装器程序本身：静态 x64 ELF（C 写：解析包、校验 sha256、调上面三个入口、
+   写 `/usr/lib/c6os-modules` 与 manifest），像 busybox 一样进镜像并 lift；
+   这样它和 `apk`/`dpkg` 的差别只是「落盘的是模块而不是 ELF」。
+4. loader/adapter：`__x64_host_register_module(desc_ptr)`（登记已校验的模块，
+   供 `exec`/`dlopen` 加载）与 exec 时的模块解析；`__x64_host_load_module`
+   仍是 `dlopen` 的取字节入口。「预编译优先」的查找在安装器里完成，loader
+   只认清单。
 
 ### 能跑什么、跑不了什么
 
 - 能跑：包里的 x64 ELF 不依赖未实现的 c6os 设施（信号、线程、ptrace、inotify、
   `/proc` 细节）的程序。安装器要把不满足的依赖列出来，而不是装上一个必然崩的包。
-- 跑不了：需要 guest 内 JIT/自修改代码/原生 dlopen 任意 `.so` 的程序——除非
-  那些 `.so` 也被安装成模块（loader 已经支持），或者走 C 模式的解释器。
+- 跑不了：需要 JIT/自修改代码的程序——翻译是 AOT，运行时不生成代码；原生
+  `dlopen` 任意 `.so` 也要求那个 `.so` 被安装成模块（loader 已经支持）。
 
 ## 验收
 
