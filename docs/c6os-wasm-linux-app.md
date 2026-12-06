@@ -30,6 +30,53 @@ c6app 是 ABI 层面的单位，它有（至少）两种指令格式，ABI 语�
 时用的是同一 c6app 的 c6wasm 格式。安装器按目标环境的格式取包：有预编译
 c6wasm 就装，只有 x64 格式就在环境里调 `x64lang` 现场提升成 c6wasm。
 
+### 0.2 统一容器 + 格式标识
+
+不同 CPU/引擎用不同指令，但**容器与元数据格式统一**，用 `format` 字段标识
+交付物是哪一种指令格式。这样一个 c6app 只需要一份「应用身份」（名字、版本、
+ABI、依赖、入口），可以有多种指令格式的构建产物，安装器按目标环境选。
+
+容器 `c6os-app/1`（tar，第一个成员是 `manifest.json`）：
+
+```json
+{
+  "format": "c6os-app/1",
+  "app": { "name": "busybox", "version": "1.36.1",
+           "abi": "c6os-linux/1", "entry": "/bin/busybox", "needs": [] },
+  "artifacts": [
+    { "format": "c6wasm", "path": "/bin/busybox.c6wasm",
+      "module": { "kind": "program", "soname": null, "needed": [],
+                  "memoryBytes": 67108864, "tableSlots": 4096 },
+      "sha256": "…", "size": 0 },
+    { "format": "x64", "path": "/bin/busybox", "sha256": "…", "size": 0 }
+  ],
+  "install": { "modulesDir": "/usr/lib/c6os-modules", "links": [] }
+}
+```
+
+规则：
+
+| 字段 | 取值 | 说明 |
+|---|---|---|
+| `format`（容器） | `c6os-app/1` | 容器格式版本；变化必须拒绝旧读者 |
+| `app.abi` | `c6os-linux/1` | 应用遵循的 ABI；与容器格式正交 |
+| `artifacts[].format` | `x64` \| `c6wasm` \| `arm64` \| `riscv64` … | 该产物的指令格式；未知值必须拒绝 |
+| `artifacts[].module` | c6wasm 专用 | §2–§5 的模块元数据 |
+| `artifacts[].sha256/size` | 任意格式 | 内容寻址与校验 |
+
+选择规则（安装器）：
+
+1. 目标环境声明自己的 `supportedFormats`（有序偏好），例如
+   c6os-wasm-linux = `["c6wasm"]`，真 x64 = `["x64"]`，将来的 arm64 运行器 =
+   `["arm64","c6wasm"]`（如果它带 wasm 引擎）。
+2. 按偏好取第一个存在于 `artifacts[]` 的格式；一个都不匹配 → 拒绝并列出
+   包内可用格式（`-ENOTSUP: no artifact for target formats [c6wasm], have [x64]`）。
+3. 依赖 `needs` 按**应用身份**解析（与格式无关），每个依赖各自选格式。
+4. 选中的格式写入安装清单 `app.format`，并参与缓存键（同 app 不同格式是
+   不同产物）。
+5. 同一 app 同版本的多格式产物必须来自同一 `app.abi`；ABI 不同就是不同
+   c6app 版本，不能混装。
+
 本文定义「c6os-wasm-linux 能加载的 app」到底长什么样。安装器、翻译器
 （x64lang）、loader（adapter + `wasm/x64_rtld.c`）三方都按这一份契约对齐；
 不符合契约的模块不能标记为安装成功。
