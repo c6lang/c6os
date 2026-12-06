@@ -268,27 +268,54 @@ post-link `wasm-opt`）；shell `-O1` 比 `-Oz` 只大 1.07 % 却快 42 s。
   （sha256 `e17a82e4…`）；漏掉它会多出 ~44 KB name section、代码大约 +7 %。
 - 逐字节比较要求**输出文件名相同**：`wasm-ld` 会把输出名写进 name 段。
 
+并行度：脚本的锁按**构建 key**（IR 内容 sha256 + salt `CLANG_ID|OPT|DEFS|PROFILE|SPLIT`）
+分片，与对象/拆分缓存同一个 key（`$CACHE/.build-<ir-sha>-<salt>.lock`），不再是一把全局
+`$CACHE/.build.lock`。因此两个不同 guest 可以同时构建，各自的 `opt` / `llvm-split` /
+`clang` 阶段真正并行：
+
+```sh
+# 不同 --ir、不同 --out、同一 --cache-dir：两份 IR 的编译阶段并行
+tools/x64lang/build-guest-fast.sh --ir busybox.ll --out bb.wasm \
+    --opt O1 --split 8 --jobs 8 --cache-dir /tmp/xc --wait &
+tools/x64lang/build-guest-fast.sh --ir uya-agent-hostargv.ll --out agent.wasm \
+    --agent --opt O1 --split 16 --jobs 8 --cache-dir /tmp/xc --wait &
+wait
+```
+
+同一份 IR + 同一 salt（同 `--opt`/`--split`/profile/clang）的两个调用仍然串行：后到者
+在 `--wait` 下等锁，然后命中 `split-$IR_SHA-$SALT/.ok`；`--force` 则在锁内重编。
+
+代价是内存要自己算：旧全局锁挡的是峰值 RSS 而不是并发正确性，现在并发 N 个大链接会把
+峰值乘 N（实测 415 MB 的 IR 在 `--split 16 --jobs 16` 下同时跑 16 个 clang），同时起
+多个 guest 时把并发 `--jobs` 之和压到机器内存允许的范围。
+
 另外提供 `mtime.py`（本机没有 `/usr/bin/time`，它报单进程与整树峰值 RSS）。
 
 ## 从 Docker 镜像构建 guest：`tools/x64-docker-guest.mjs`
 
 镜像引用（docker.io/ghcr / `docker://` / `/v2/...` manifest URL）或 `--rootfs` /
-`--image-tar` → 选入口 ELF（`readelf` 校验 ELF64/x86-64，拒绝 `PT_INTERP` 动态 ELF 与
-stripped 二进制）→ `fix-start-sym.py` → `x64lang --lift-all --soft-mmu` →
-`build-guest-fast.sh` → `guest.wasm`（可 `--gzip`），并可把同一 rootfs 打成页面可上传的
-`.c6img.gz`（`--firmware`）。同一入口 ELF 的修符号产物放在稳定路径，第二次构建直接命中
-对象缓存（跳过 IR 的 `-Oz` 编译）。
+`--image-tar` → 选入口 ELF（`readelf` 校验 ELF64/x86-64，拒绝 `PT_INTERP` 动态 ELF；
+**完全 stripped 的静态 ELF 接受**）→ `fix-start-sym.py`（stripped 则跳过，原样复制到
+稳定路径）→ `x64lang --lift-all --soft-mmu` → `build-guest-fast.sh` → `guest.wasm`
+（可 `--gzip`），并可把同一 rootfs 打成页面可上传的 `.c6img.gz`（`--firmware`，硬链接
+条目只存一份字节）。同一入口 ELF 的修符号产物放在稳定路径，第二次构建直接命中对象缓存
+（跳过 IR 的 `-Oz` 编译）。
 
 ```sh
-# 入口必须是静态且未 strip 的 ELF（官方 busybox/alpine 不满足，见 docs）
+# 静态、未 strip：原路径
 node tools/x64-docker-guest.mjs ghcr.io/org/static-app:tag --exe /usr/bin/app \
+    --out guest.wasm --gzip --firmware guest.c6img.gz
+# 静态、完全 stripped（无 .symtab/.dynsym）：需要带 stripped-entry.patch 的 x64lang
+node tools/x64-docker-guest.mjs busybox:1.36.1-uclibc --exe /bin/busybox \
     --out guest.wasm --gzip --firmware guest.c6img.gz
 node tools/x64-docker-guest.mjs --rootfs /tmp/bb-rootfs --exe /bin/busybox
 node tools/x64-docker-guest.test.mjs     # 端到端断言（adapter 里真跑 echo / --list）
 ```
 
-用法、静态限制（官方 busybox/alpine 二进制要么动态要么 stripped）、实测计时与页面上传
-的配合见 `docs/x64lang-docker-guest.md`。
+动态镜像（`PT_INTERP`）仍被拒绝；静态 stripped 只要求编译器带
+`stripped-entry.patch`（入口合成）和 `lift-opcode-gaps.patch`（官方 uclibc busybox 的
+MOVNTI 等编码；未建模的 x87 浮点函数按 `--lift-all` 跳过并在调用时 trap）。用法、
+静态限制、实测计时与页面上传的配合见 `docs/x64lang-docker-guest.md`。
 
 ## 信号引擎补丁（`signal-engine.patch`）
 
