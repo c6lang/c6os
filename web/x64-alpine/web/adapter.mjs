@@ -100,7 +100,7 @@ const HOST_FAULT_SIGNAL = SIGSEGV;
 
 const E = {
 	EPERM: -1, ENOENT: -2, ESRCH: -3, EINTR: -4, EIO: -5, ENXIO: -6,
-	EBADF: -9, EAGAIN: -11, EFAULT: -14, EBUSY: -16,
+	EBADF: -9, EAGAIN: -11, EACCES: -13, EFAULT: -14, EBUSY: -16,
 	EMFILE: -24, EPIPE: -32,
 	EEXIST: -17, ENODEV: -19, ENOTDIR: -20, EISDIR: -21, EINVAL: -22,
 	ENOSYS: -38, ENOTTY: -25, EMSGSIZE: -90, ENOPROTOOPT: -92,
@@ -292,6 +292,22 @@ export class GuestExit extends Error {
 		super(`guest exit_group(${code})`);
 		this.name = 'GuestExit';
 		this.code = code;
+	}
+}
+
+/* A default-terminated signal the *adapter* has to raise because this guest
+ * cannot take one: the runtime this payload was built with imports no
+ * __x64_host_signal_* entry point, so a queued SIGPIPE (or SIGTERM) never
+ * reaches the guest's own disposition table and a process that Linux would
+ * kill keeps running.  Throwing unwinds the guest's wasm stack -- the same
+ * mechanism a host fault uses -- and _runProcessInner records it as a *signal
+ * death* (termSignal, WIFSIGNALED), not as a fault: it is what the process
+ * asked for by writing to a pipe nobody reads. */
+export class GuestSignal extends Error {
+	constructor(sig) {
+		super(`guest died from signal ${sig}`);
+		this.name = 'GuestSignal';
+		this.sig = sig | 0;
 	}
 }
 
@@ -658,6 +674,16 @@ export class Runtime {
 	constructor(options = {}) {
 		this.options = options;
 		this.tty = options.tty;
+		/* Per-fd capture hook for byte-parity work (tools/x64lang-parity.mjs).
+		 * c6os's console write carries no fd, so fd 1 and fd 2 reach the tty as
+		 * one byte stream.  A caller that must compare the two streams
+		 * separately passes `consoleSplit: { write(fd, bytes) }`: every console
+		 * write is still delivered to the tty exactly as before, and it is also
+		 * reported with the fd of the write(2)/writev(2) syscall that produced
+		 * it (1 when no such syscall is on the stack).  Unset -- every existing
+		 * caller -- none of this code runs and the bytes are unchanged. */
+		this.consoleSplit = options.consoleSplit || null;
+		this._splitFd = 0;
 		this.log = options.log || (() => {});
 		this.image = options.image;
 		this.counters = {
@@ -1719,6 +1745,64 @@ export class Runtime {
 		}
 	}
 
+	/* ---- blocking pipe/terminal waits (read/write/poll) ------------------
+	 * The c6os kernel reports -EAGAIN for a pipe read with no data, -EAGAIN
+	 * for a pipe write with no space, and poll(2) with a real timeout returns
+	 * 0 at once (its `timeout` argument is accepted and ignored).  On Linux
+	 * all three *block*, and a guest that never blocks busy-loops instead:
+	 * `yes` printed "Resource temporarily unavailable" into the pipeline and
+	 * `f=$(mktemp)` spun inside the command substitution until the harness
+	 * timeout, because the reader never gave the writer a chance to run.
+	 *
+	 * Only the adapter can run the peer: the producing process is another
+	 * guest instance and the current one sits inside a host import, so the
+	 * wait is cooperative -- every round re-tests readiness through a 0 ms
+	 * kernel poll(2), runs every *other* runnable process (a sibling in a
+	 * pipeline, the child of a command substitution), and only then idles the
+	 * host frame slot.  The wait is bounded by PAIR_BLOCK_MS and interrupted
+	 * by a signal, exactly like the socketpair wait below, so a descriptor
+	 * that will never become ready cannot wedge the worker.
+	 *
+	 * Returns 'ready' | 'intr' | 'timeout' | 'nested'. */
+	_schedWaitReady(proc, ready, kind) {
+		if (proc && proc.schedWait) return 'nested';
+		if (proc) proc.schedWait = kind || 1;
+		try {
+			if (ready()) return 'ready';
+			const deadline = Date.now() + PAIR_BLOCK_MS;
+			for (;;) {
+				if (ready()) return 'ready';
+				this._checkInterrupt(`sched-${kind || 'io'}`);
+				if (this._signalWantsEintr()) return 'intr';
+				if (Date.now() >= deadline) return 'timeout';
+				if (this._stepRunnablePeers(proc) === 0) this._idleOnce();
+			}
+		} finally {
+			if (proc) proc.schedWait = 0;
+		}
+	}
+
+	/* Step every process that could make the blocked one progress.  A process
+	 * that is 'running' is executing right now (it is the caller or one of its
+	 * steppers), and a process already inside a wait is skipped so two waits
+	 * cannot nest.  Each step runs that process until it exits, blocks or
+	 * yields, and _runProcess restores the caller's context afterwards. */
+	_stepRunnablePeers(proc) {
+		let stepped = 0;
+		for (const p of [...this.processes.values()]) {
+			const c = p.replacedBy || p;
+			if (c === proc || c.state !== 'runnable') continue;
+			if (c.schedWait || c.pairWait) continue;
+			try {
+				this._stepChild(c);
+				stepped += 1;
+			} catch (err) {
+				this.log(`[sched] step pid=${c.pid} failed: ${err && err.message}`);
+			}
+		}
+		return stepped;
+	}
+
 	/* Forget one pair descriptor: decrement its end's reference count and drop
 	 * the pair object once no descriptor refers to either end.  The descriptor
 	 * *numbers* the adapter took from the guest's host-fd pool are released only
@@ -1921,6 +2005,16 @@ export class Runtime {
 				const bytes = self._kernelBytes().slice(p, p + n);
 				counters.kernelWriteCalls += 1;
 				counters.kernelWriteBytes += n;
+				/* Report the bytes with the fd that produced them, for callers
+				 * that must compare stdout and stderr separately.  The tty still
+				 * receives every byte unchanged. */
+				if (self.consoleSplit) {
+					try {
+						self.consoleSplit.write(self._splitFd || 1, bytes);
+					} catch (err) {
+						self.log(`[c6os] console split sink failed: ${err && err.message}`);
+					}
+				}
 				try {
 					const writeFn = typeof tty.writeGuest === 'function' ? tty.writeGuest.bind(tty) : tty.write.bind(tty);
 					writeFn(bytes);
@@ -2191,6 +2285,13 @@ export class Runtime {
 			for (let i = 0; i < 6; i += 1) a.push(i < args.length ? BigInt(args[i]) : 0n);
 			const nrBig = BigInt.asIntN(64, BigInt(nr));
 			counters.syscalls.set(Number(nrBig), (counters.syscalls.get(Number(nrBig)) || 0) + 1);
+			/* write(2)/writev(2) on a console fd: tag the console bytes with the
+			 * fd for the split hook (see this.consoleSplit).  Purely additive:
+			 * `marked` is false unless a split sink was asked for. */
+			const splitFd = self.consoleSplit && (nrBig === 1n || nrBig === 20n)
+				? Number(BigInt.asIntN(32, a[0])) : 0;
+			const marked = splitFd === 1 || splitFd === 2;
+			if (marked) self._splitFd = splitFd;
 			try {
 				const ret = self.kernel.exports.linux_syscall(nrBig, ...a);
 				if (self.options.trace) self.log(`[sys] ${normName(Number(nrBig))}(${a.map((v) => v.toString()).join(',')}) = ${Number(BigInt.asIntN(64, ret))}`);
@@ -2207,6 +2308,8 @@ export class Runtime {
 					message: String((err && err.message) || err),
 				});
 				throw new GuestTrap(`kernel trapped in ${normName(Number(nrBig))}: ${err && err.message}`);
+			} finally {
+				if (marked) self._splitFd = 0;
 			}
 		};
 
@@ -2454,6 +2557,51 @@ export class Runtime {
 			return 0n;
 		}
 
+		/* ---- readiness probe for the blocking paths below ------------------
+		 * One pollfd in kernel scratch: revents is what the kernel's own
+		 * poll(2) computed for this descriptor (a pipe's POLLIN/POLLOUT/HUP,
+		 * a socket's relay state), never a guess made here. */
+		/* POLLIN/POLLOUT are declared once for this closure (see the socketpair
+		 * block); the error/hangup bits are spelled out here because they are
+		 * only used in this mask. */
+		const POLL_ANY = 0x8 | 0x10 | 0x20;      /* POLLERR|POLLHUP|POLLNVAL */
+
+		function kernelPollOne(fd, events) {
+			const dv = new DataView(kernelMem().buffer);
+			dv.setInt32(S_AUX, fd | 0, true);
+			dv.setInt16(S_AUX + 4, events, true);
+			dv.setInt16(S_AUX + 6, 0, true);
+			const ret = Number(kernelCall(7, S_AUX, 1, 0));
+			if (ret < 0) return { ret, revents: 0 };
+			return { ret, revents: dv.getInt16(S_AUX + 6, true) };
+		}
+
+		/* Block until one descriptor is readable/writable.  'skip' means this
+		 * runtime has no frame source (standalone syscall harness): the caller
+		 * then reports -EAGAIN, which is the honest answer there. */
+		function waitForFd(fdRaw, events, kind) {
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			return self._schedWaitReady(self.currentProc, () => {
+				const p = kernelPollOne(fd, events);
+				if (p.ret < 0) return true;
+				return (p.revents & (events | POLL_ANY)) !== 0;
+			}, kind);
+		}
+
+		/* A write(2) to a pipe with no reader must raise SIGPIPE *and* report
+		 * EPIPE, like Linux.  The signal goes through the kernel's own pending
+		 * set for the running slot, so the guest runtime takes it at the
+		 * syscall boundary and the default action (terminate) happens exactly
+		 * as it would on a real host -- `yes | head -n 2` exits quietly with
+		 * status 141 instead of printing "Resource temporarily unavailable". */
+		function raiseSigpipe() {
+			const proc = self.currentProc;
+			if (!proc) return false;
+			const slot = self._procSlot(proc);
+			const ok = slot >= 0 && self._signalSend(slot, 13 /* SIGPIPE */);
+			return ok;
+		}
+
 		function sysWrite(fd, ptrRaw, countRaw) {
 			noteSocketProgress(Number(BigInt.asIntN(32, BigInt(fd))));
 			const ptr = ptrOf(ptrRaw);
@@ -2465,11 +2613,36 @@ export class Runtime {
 			const pairEp = pairEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
 			if (pairEp) return pairWrite(pairEp, ptr, count);
 			const src = guestBytes();
+			const fdN = Number(BigInt.asIntN(32, BigInt(fd)));
 			let done = 0;
 			while (done < count) {
 				const chunk = Math.min(count - done, S_DATA_CAP);
 				kernelMem().set(src.subarray(ptr + done, ptr + done + chunk), S_DATA);
-				const ret = kernelCall(1, fd, S_DATA, chunk);
+				let ret = Number(kernelCall(1, fd, S_DATA, chunk));
+				if (ret === E.EPIPE) {
+					/* SIGPIPE, then EPIPE for a process that ignores it (Linux
+					 * order).  raiseSigpipe() queues it in the kernel for a
+					 * guest that can take signals; this payload cannot, so the
+					 * adapter also raises the default action itself by
+					 * unwinding the guest (GuestSignal). */
+					raiseSigpipe();
+					if (self.currentProc) throw new GuestSignal(13);
+					return BigInt(done > 0 ? done : ret);
+				}
+				/* A pipe with a full buffer answers EAGAIN; Linux blocks until
+				 * the reader drains it (see _schedWaitReady).  Sockets keep the
+				 * old non-blocking answer: their blocking path is sendto(2). */
+				for (let tries = 0; ret === E.EAGAIN && tries < 4 &&
+					!isSocketFd(fdN); tries += 1) {
+					const w = waitForFd(fd, POLLOUT, 'write');
+					if (w === 'intr') return BigInt(done > 0 ? done : E.EINTR);
+					if (w !== 'ready') break;
+					ret = Number(kernelCall(1, fd, S_DATA, chunk));
+					if (ret === E.EPIPE) {
+						raiseSigpipe();
+						return BigInt(done > 0 ? done : ret);
+					}
+				}
 				if (ret < 0) return BigInt(done > 0 ? done : ret);
 				done += ret;
 				if (ret < chunk) break;
@@ -2485,9 +2658,21 @@ export class Runtime {
 			if (count === null) return BigInt(-E.EFAULT);
 			if (count === 0) return 0n;
 			if (!guestRangeOk(ptr, count)) return BigInt(-E.EFAULT);
-			const pairEp = pairEndAt(Number(BigInt.asIntN(32, BigInt(fd))));
+			const fdN = Number(BigInt.asIntN(32, BigInt(fd)));
+			const pairEp = pairEndAt(fdN);
 			if (pairEp) return pairRead(pairEp, ptr, count);
-			const ret = kernelCall(0, fd, S_DATA, Math.min(count, S_DATA_CAP));
+			const want = Math.min(count, S_DATA_CAP);
+			let ret = Number(kernelCall(0, fd, S_DATA, want));
+			/* An empty pipe (or a terminal with nothing queued) answers EAGAIN;
+			 * Linux blocks until data arrives or the last writer closes (then
+			 * the read is a normal EOF).  See _schedWaitReady. */
+			for (let tries = 0; ret === E.EAGAIN && tries < 4 && !isSocketFd(fdN);
+				tries += 1) {
+				const w = waitForFd(fd, POLLIN, 'read');
+				if (w === 'intr') return BigInt(E.EINTR);
+				if (w !== 'ready') break;
+				ret = Number(kernelCall(0, fd, S_DATA, want));
+			}
 			if (ret > 0) {
 				const n = Math.min(ret, count);
 				guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + n), ptr);
@@ -2553,6 +2738,52 @@ export class Runtime {
 			if (n === null) return null;
 			kernelMem().set(guestBytes().subarray(pathPtr, pathPtr + n + 1), slot);
 			return n;
+		}
+
+		/* ---- lowest-free-descriptor rule ------------------------------------
+		 * Linux returns the lowest unused descriptor from open(2)/dup(2), and
+		 * programs rely on it: BusyBox's `uniq FILE` and `zcat FILE` close(0)
+		 * and then expect the following open(2) to come back as descriptor 0,
+		 * after which they read *fd 0*.  The C6 kernel's allocator starts at
+		 * 3, so the hole in 0..2 is never reused: uniq read a closed
+		 * descriptor (EBADF -> "I/O error") and zcat read the harness stdin
+		 * (EAGAIN -> "read error").
+		 *
+		 * The descriptor is *moved* down, not copied: the kernel's dup2(2)
+		 * accepts any target, and the original number is closed, so the open
+		 * file description (offset, flags, object) is the same one.  Whether a
+		 * number is free is asked of the kernel with a 0-length read -- a valid
+		 * descriptor answers 0 (or EISDIR for a directory), a closed one
+		 * answers EBADF -- so no bookkeeping here can go stale.  The probe is
+		 * fstat(2): it answers for every object kind this kernel has (a tty
+		 * and a pipe included) and consumes nothing, so asking cannot disturb
+		 * the descriptor it asks about.  lseek(2) was tried first and is wrong
+		 * here: the kernel answers EBADF for a non-file object, which made a
+		 * live stdin look like a free number and let open(2) clobber it.
+		 * Adapter-owned descriptors (socketpair ends, control sockets) have no
+		 * kernel row at all, so they are checked before the kernel is asked. */
+		function fdIsFree(fd) {
+			if (pairEndAt(fd)) return false;
+			if (self._isControlSocket(fd)) return false;
+			return Number(kernelCall(5, BigInt(fd), S_DATA)) === E.EBADF;
+		}
+
+		function lowestFdOf(fdRaw) {
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			if (!(fd > 0)) return BigInt(fd);
+			for (let hole = 0; hole < 3; hole += 1) {
+				if (!fdIsFree(hole)) continue;
+				if (Number(kernelCall(33, BigInt(fd), BigInt(hole))) !== hole) continue;
+				/* The image fd table (vfs.mjs) numbers the same descriptors, so
+				 * it follows the move: entry `fd` becomes entry `hole`, then the
+				 * kernel's close(2) drops the old number from both tables. */
+				if (self.fs && typeof self.fs.dupAssign === 'function') {
+					self.fs.dupAssign(fd, hole);
+				}
+				kernelCall(3, BigInt(fd));
+				return BigInt(hole);
+			}
+			return BigInt(fd);
 		}
 
 		function sysOpen(pathRaw, flagsRaw, modeRaw) {
@@ -2679,6 +2910,230 @@ export class Runtime {
 		function sysFchmodat(dirfd, pathRaw, modeRaw) {
 			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
 			return BigInt(kernelCall(268, dirfd, S_PATH, modeRaw));
+		}
+
+		/* ---- ownership, links, nodes, times, priorities -------------------
+		 * These are the calls the C6 kernel's linux_syscall() does not carry
+		 * (chown/lchown/fchown/fchownat, link/linkat, mknod/mknodat,
+		 * fsync/fdatasync, get/setpriority, personality, utimes/futimesat).
+		 * The adapter answers them against the same image VFS the kernel
+		 * forwards its own file calls to, so stat(2), getdents64(2) and read(2)
+		 * see one consistent filesystem: no parallel bookkeeping and no
+		 * "pretend it worked" return.  A path reaches the VFS through the same
+		 * guest->kernel string copy the kernel's own path arguments use, and
+		 * relative paths resolve against the VFS cwd, which the kernel keeps
+		 * in step through its chdir/fchdir forwarding. */
+
+		const FS_AT_FDCWD = -100;
+		const FS_AT_SYMLINK_NOFOLLOW = 0x100;
+
+		/* Run one VFS operation, or answer ENOSYS when this runtime has no
+		 * filesystem at all (the adapter is also used without one). */
+		function withFs(op) {
+			if (!self.fs) return BigInt(-E.ENOSYS);
+			const ret = op(self.fs);
+			return BigInt(typeof ret === 'bigint' ? ret : Number(ret) | 0);
+		}
+
+		function sysRmdir(pathRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			/* rmdir(2) is unlinkat(AT_FDCWD, path, AT_REMOVEDIR) with the same
+			 * ENOTEMPTY/EISDIR/ENOTDIR rules, so the kernel's own unlinkat
+			 * carries it (it has the directory checks; there is no rmdir nr). */
+			return BigInt(kernelCall(263, -100n, S_PATH, 0x200n));
+		}
+
+		function sysLink(oldRaw, newRaw) {
+			if (copyPathIn(oldRaw, S_PATH) === null) return BigInt(-E.EFAULT);
+			if (copyPathIn(newRaw, S_PATH2) === null) return BigInt(-E.EFAULT);
+			return withFs((v) => v.link(kernelMem(), FS_AT_FDCWD, S_PATH, 0,
+				FS_AT_FDCWD, S_PATH2, 0, 0));
+		}
+
+		function sysLinkat(olddirfdRaw, oldRaw, newdirfdRaw, newRaw, flagsRaw) {
+			const olddirfd = Number(BigInt.asIntN(32, BigInt(olddirfdRaw)));
+			const newdirfd = Number(BigInt.asIntN(32, BigInt(newdirfdRaw)));
+			const flags = Number(BigInt.asIntN(32, BigInt(flagsRaw)));
+			if (copyPathIn(oldRaw, S_PATH) === null) return BigInt(-E.EFAULT);
+			if (copyPathIn(newRaw, S_PATH2) === null) return BigInt(-E.EFAULT);
+			return withFs((v) => v.link(kernelMem(), olddirfd, S_PATH, 0,
+				newdirfd, S_PATH2, 0, flags));
+		}
+
+		function sysReadlink(pathRaw, bufRaw, bufsizRaw) {
+			const bufsiz = Number(BigInt.asIntN(32, BigInt(bufsizRaw)));
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			if (bufsiz <= 0) return BigInt(-E.EINVAL);
+			const buf = ptrOf(bufRaw);
+			if (buf === null) return BigInt(-E.EFAULT);
+			if (!guestRangeOk(buf, bufsiz)) return BigInt(-E.EFAULT);
+			/* readlink(2) is readlinkat(AT_FDCWD, ...), which this kernel
+			 * already implements (see sysReadlinkat). */
+			kernelMem().fill(0, S_LINK, S_LINK + Math.min(bufsiz, 4096));
+			const ret = kernelCall(267, -100n, S_PATH, S_LINK, BigInt(bufsiz));
+			if (ret > 0) guestBytes().set(kernelMem().subarray(S_LINK, S_LINK + ret), buf);
+			return BigInt(ret);
+		}
+
+		function sysChown(pathRaw, uidRaw, gidRaw, follow) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			const flags = follow ? 0 : FS_AT_SYMLINK_NOFOLLOW;
+			return withFs((v) => v.chown(kernelMem(), FS_AT_FDCWD, S_PATH, 0,
+				uidRaw, gidRaw, flags));
+		}
+
+		function sysFchown(fdRaw, uidRaw, gidRaw) {
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			return withFs((v) => v.fchown(fd, uidRaw, gidRaw));
+		}
+
+		function sysFchownat(dirfdRaw, pathRaw, uidRaw, gidRaw, flagsRaw) {
+			const dirfd = Number(BigInt.asIntN(32, BigInt(dirfdRaw)));
+			const flags = Number(BigInt.asIntN(32, BigInt(flagsRaw)));
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return withFs((v) => v.chown(kernelMem(), dirfd, S_PATH, 0,
+				uidRaw, gidRaw, flags));
+		}
+
+		function sysMknod(pathRaw, modeRaw, devRaw) {
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return withFs((v) => v.mknod(kernelMem(), FS_AT_FDCWD, S_PATH, 0,
+				modeRaw, devRaw));
+		}
+
+		function sysMknodat(dirfdRaw, pathRaw, modeRaw, devRaw) {
+			const dirfd = Number(BigInt.asIntN(32, BigInt(dirfdRaw)));
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			return withFs((v) => v.mknod(kernelMem(), dirfd, S_PATH, 0,
+				modeRaw, devRaw));
+		}
+
+		function sysFsync(fdRaw) {
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			return withFs((v) => v.fsync(fd));
+		}
+
+		/* getpriority(2)/setpriority(2): PRIO_PROCESS(0), PRIO_PGRP(1) and
+		 * PRIO_USER(2) name the same scheduling attribute this adapter keeps on
+		 * the process record (see proc.niceValue).  A Linux nice value is in
+		 * [-20, 19] and getpriority(2) returns 20-nice so that no value is a
+		 * negative syscall return; both are reproduced, including the
+		 * "only root may lower the nice value" rule (the guest is uid 0). */
+		function priorityTargets(which, who) {
+			const all = [];
+			for (const p of self.processes.values()) {
+				if (p.state === 'dead' || p.state === 'reaped') continue;
+				all.push(p);
+			}
+			if (which === 1) return all.filter((p) => (p.pgrp | 0) === who);
+			if (which === 2) return all;      /* one uid in this image: root */
+			if (who === 0) {
+				const cur = self.currentProc;
+				return cur ? [cur] : [];
+			}
+			const p = self.processes.get(who) || null;
+			return p ? [p] : [];
+		}
+
+		function niceValue(p) {
+			return p && Number.isInteger(p.niceValue) ? p.niceValue : 0;
+		}
+
+		function sysGetpriority(whichRaw, whoRaw) {
+			const which = Number(BigInt.asIntN(32, BigInt(whichRaw)));
+			const who = Number(BigInt.asIntN(32, BigInt(whoRaw)));
+			const list = priorityTargets(which, who);
+			if (list.length === 0) return BigInt(-E.ESRCH);
+			let best = 20;
+			for (const p of list) best = Math.min(best, niceValue(p));
+			/* 20 - nice, the value Linux's getpriority(2) reports. */
+			return BigInt(20 - best);
+		}
+
+		function sysSetpriority(whichRaw, whoRaw, prioRaw) {
+			const which = Number(BigInt.asIntN(32, BigInt(whichRaw)));
+			const who = Number(BigInt.asIntN(32, BigInt(whoRaw)));
+			const prio = Number(BigInt.asIntN(32, BigInt(prioRaw)));
+			const list = priorityTargets(which, who);
+			if (list.length === 0) return BigInt(-E.ESRCH);
+			/* Linux clamps to [19, -20] and refuses a decrease for non-root. */
+			const nice = Math.max(-20, Math.min(19, prio));
+			/* One identity in this image (uid 0), so the POSIX "only root may
+			 * lower the nice value" rule never refuses the caller. */
+			for (const p of list) p.niceValue = nice;
+			return 0n;
+		}
+
+		/* utimes(2)/futimesat(2) pass struct timeval (sec, usec), not timespec. */
+		function timevalToTimespec(ptr, slot) {
+			const dv = new DataView(guestBytes().buffer);
+			const sec = dv.getBigInt64(ptr, true);
+			const usec = dv.getBigInt64(ptr + 8, true);
+			const kdv = new DataView(kernelMem().buffer);
+			kdv.setBigInt64(slot, sec, true);
+			kdv.setBigInt64(slot + 8, usec * 1000n, true);
+		}
+
+		function sysUtimes(pathRaw, timesRaw) {
+			const times = ptrOf(timesRaw);
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			if (times === null) {
+				/* NULL: both timestamps become "now" (Linux utimes(2)). */
+				return withFs((v) => v.utimensat(kernelMem(), FS_AT_FDCWD, S_PATH, 0, null, 0));
+			}
+			if (!guestRangeOk(times, 32)) return BigInt(-E.EFAULT);
+			timevalToTimespec(times + 16, S_AUX);
+			const ts = {
+				sec: Number(new DataView(kernelMem().buffer).getBigInt64(S_AUX, true)),
+				nsec: Number(new DataView(kernelMem().buffer).getBigInt64(S_AUX + 8, true)),
+			};
+			return withFs((v) => v.utimensat(kernelMem(), FS_AT_FDCWD, S_PATH, 0, ts, 0));
+		}
+
+		function sysFutimesat(dirfdRaw, pathRaw, timesRaw) {
+			const dirfd = Number(BigInt.asIntN(32, BigInt(dirfdRaw)));
+			const times = ptrOf(timesRaw);
+			const hasPath = pathRaw !== 0n && pathRaw !== 0 && pathRaw !== null;
+			if (!hasPath) {
+				/* futimesat(fd, NULL, times): the descriptor names the target. */
+				if (times === null) return withFs((v) => v.futimens(dirfd, null));
+				if (!guestRangeOk(times, 32)) return BigInt(-E.EFAULT);
+				timevalToTimespec(times + 16, S_AUX);
+				const ts = {
+					sec: Number(new DataView(kernelMem().buffer).getBigInt64(S_AUX, true)),
+					nsec: Number(new DataView(kernelMem().buffer).getBigInt64(S_AUX + 8, true)),
+				};
+				return withFs((v) => v.futimens(dirfd, ts));
+			}
+			if (copyPathIn(pathRaw) === null) return BigInt(-E.EFAULT);
+			if (times === null) {
+				return withFs((v) => v.utimensat(kernelMem(), dirfd, S_PATH, 0, null, 0));
+			}
+			if (!guestRangeOk(times, 32)) return BigInt(-E.EFAULT);
+			timevalToTimespec(times + 16, S_AUX);
+			const ts = {
+				sec: Number(new DataView(kernelMem().buffer).getBigInt64(S_AUX, true)),
+				nsec: Number(new DataView(kernelMem().buffer).getBigInt64(S_AUX + 8, true)),
+			};
+			return withFs((v) => v.utimensat(kernelMem(), dirfd, S_PATH, 0, ts, 0));
+		}
+
+		/* personality(2): the c6os ABI has no per-execution-domain persona
+		 * switch (one process model, one executable format), so the value is
+		 * recorded and reported back and the one thing the guest can observe
+		 * about it -- the `machine` field uname(2) reports -- follows it:
+		 * PER_LINUX32 makes a 64-bit kernel report i686, exactly as Linux
+		 * does.  Anything else is stored verbatim. */
+		function sysPersonality(perRaw) {
+			const per = Number(BigInt.asIntN(32, BigInt(perRaw)));
+			const cur = self.currentProc;
+			if (per === 0xffffffff) {
+				return BigInt((cur && cur.personality) || 0);
+			}
+			const prev = (cur && cur.personality) || 0;
+			if (cur) cur.personality = per >>> 0;
+			self.personality = per >>> 0;
+			return BigInt(prev);
 		}
 
 		function sysChdir(pathRaw) {
@@ -3558,10 +4013,17 @@ export class Runtime {
 				/* struct timespec[2] { atime, mtime }: mtime at +16. */
 				const sec = Number(dv.getBigInt64(p + 16, true));
 				const nsec = Number(dv.getBigInt64(p + 24, true));
-				if (!(sec >= 0) || !(nsec >= 0) || nsec >= 1000000000) {
+				/* Linux's two sentinel nanoseconds values: UTIME_NOW asks for
+				 * the current time and UTIME_OMIT leaves the field alone
+				 * (`touch -a`, `touch -m`, `install` all use them).  They are
+				 * not "nsec >= 1e9 is invalid": that check is what made
+				 * `touch /tmp/t` fail with EINVAL on an existing file. */
+				if (nsec === 0x3fffffff) times = null;               /* UTIME_NOW */
+				else if (nsec === 0x3ffffffe) times = 'omit';        /* UTIME_OMIT */
+				else if ((sec | 0) !== sec && !(sec >= 0)) return BigInt(-E.EINVAL);
+				else if (!(sec >= 0) || !(nsec >= 0) || nsec >= 1000000000) {
 					return BigInt(-E.EINVAL);
-				}
-				times = { sec, nsec };
+				} else times = { sec, nsec };
 			}
 			const fs = self.fs;
 			try {
@@ -3804,6 +4266,34 @@ export class Runtime {
 						pairReady > 0 ? 0n : timeoutRaw);
 				} finally {
 					self._pollCtx = null;
+				}
+			}
+			/* poll(2) *blocks* until a descriptor is ready or the timeout
+			 * expires; the C6 kernel accepts the timeout and answers at once,
+			 * so a guest that polls a pipe waited in a busy loop instead (this
+			 * is what hung `f=$(mktemp)`).  Re-probe every round while running
+			 * the peers that can make a descriptor ready (see _schedWaitReady);
+			 * a 0 ms probe spends nothing and an infinite wait is bounded by
+			 * PAIR_BLOCK_MS. */
+			if (ret === 0 && pairRows.length === 0 && live > 0) {
+				const tmo = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
+				if (tmo !== 0) {
+					let readyNow = false;
+					const waited = self._schedWaitReady(self.currentProc, () => {
+						if (kernelCall(7, fds === 0 ? 0 : S_DATA, nfds, 0n) > 0) {
+							readyNow = true;
+							return true;
+						}
+						return false;
+					}, 'poll');
+					if (readyNow) {
+						ret = Number(kernelCall(7, fds === 0 ? 0 : S_DATA, nfds, 0n));
+					} else if (waited === 'timeout' || waited === 'ready') {
+						/* The deadline really expired: spend it on the virtual
+						 * clock so a caller looping on poll()+clock sees time
+						 * pass (see the socket branch above). */
+						pollSpendVirtualTime(tmo > 0 ? tmo : 250);
+					}
 				}
 			}
 			if (ret > 0 && bytes > 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + bytes), fds);
@@ -4127,7 +4617,23 @@ export class Runtime {
 			if (!guestRangeOk(uts, 390)) return BigInt(-E.EFAULT);
 			kernelMem().fill(0, S_DATA, S_DATA + 390);
 			const ret = kernelCall(63, S_DATA);
-			if (ret === 0) guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + 390), uts);
+			if (ret === 0) {
+				/* struct utsname is six 65-byte fields: sysname, nodename,
+				 * release, version, machine, domainname.  The kernel fills all
+				 * of them ("Linux"/"x86_64"/...), which is why this is a
+				 * forwarding call and not a fabricated buffer.  The one field a
+				 * process can change is `machine`: Linux reports a 32-bit name
+				 * to a caller with PER_LINUX32 set, so `linux32 uname -m`
+				 * prints i686 on an x86-64 kernel.  The persona is per process
+				 * (see sysPersonality), so the rewrite happens here. */
+				const per = (self.currentProc && self.currentProc.personality) || 0;
+				if ((per & 0x0008) !== 0) {
+					const km = kernelMem();
+					km.fill(0, S_DATA + 260, S_DATA + 325);
+					km.set([0x69, 0x36, 0x38, 0x36], S_DATA + 260);  /* "i686" */
+				}
+				guestBytes().set(kernelMem().subarray(S_DATA, S_DATA + 390), uts);
+			}
 			return BigInt(ret);
 		}
 
@@ -4318,14 +4824,17 @@ export class Runtime {
 			const nr = Number(nrU & 0xffffffffn);
 			counters.guestCalls += 1;
 			const a = [rawA0, rawA1, rawA2, rawA3, rawA4, rawA5].map((v) => BigInt.asIntN(64, BigInt(v)));
+			return dispatchInner(nr, a);
+		};
+		const dispatchInner = (nr, a) => {
 			switch (nr) {
 				case 1: return sysWrite(a[0], a[1], a[2]);
 				case 0: return sysRead(a[0], a[1], a[2]);
 				case 228: return sysClockGettime(a[0], a[1]);
 				case 96: return sysGettimeofday(a[0], a[1]);
 				case 79: return sysGetcwd(a[0], a[1]);
-				case 2: return sysOpen(a[0], a[1], a[2]);
-				case 257: return sysOpenat(a[0], a[1], a[2], a[3]);
+				case 2: return lowestFdOf(sysOpen(a[0], a[1], a[2]));
+				case 257: return lowestFdOf(sysOpenat(a[0], a[1], a[2], a[3]));
 				case 267: return sysReadlinkat(a[0], a[1], a[2], a[3]);
 				case 5: return sysFstat(a[0], a[1]);
 				case 4: return sysStatPath(4, a[0], a[1]);
@@ -4344,6 +4853,25 @@ export class Runtime {
 				case 90: return sysChmod(a[0], a[1]);
 				case 91: return sysFchmod(a[0], a[1]);
 				case 268: return sysFchmodat(a[0], a[1], a[2]);
+				/* The C6 kernel's linux_syscall() has no rows for these, so
+				 * they are answered against the image VFS here (see the
+				 * helper block below sysFchmodat). */
+				case 92: return sysChown(a[0], a[1], a[2], true);
+				case 94: return sysChown(a[0], a[1], a[2], false);
+				case 93: return sysFchown(a[0], a[1], a[2]);
+				case 260: return sysFchownat(a[0], a[1], a[2], a[3], a[4]);
+				case 89: return sysReadlink(a[0], a[1], a[2]);
+				case 86: return sysLink(a[0], a[1]);
+				case 265: return sysLinkat(a[0], a[1], a[2], a[3], a[4]);
+				case 84: return sysRmdir(a[0]);
+				case 133: return sysMknod(a[0], a[1], a[2]);
+				case 259: return sysMknodat(a[0], a[1], a[2], a[3]);
+				case 74: case 75: return sysFsync(a[0]);
+				case 140: return sysGetpriority(a[0], a[1]);
+				case 141: return sysSetpriority(a[0], a[1], a[2]);
+				case 235: return sysUtimes(a[0], a[1]);
+				case 261: return sysFutimesat(a[0], a[1], a[2]);
+				case 135: return sysPersonality(a[0]);
 				case 80: return sysChdir(a[0]);
 				case 81: return sysFchdir(a[0]);
 				case 95: return sysUmask(a[0]);
@@ -4428,7 +4956,7 @@ export class Runtime {
 				}
 				case 32: {
 					const dup = pairDup(Number(BigInt.asIntN(32, a[0])), null);
-					return dup === null ? BigInt(kernelCall(32, a[0])) : dup;
+					return dup === null ? lowestFdOf(BigInt(kernelCall(32, a[0]))) : dup;
 				}
 				case 33: {
 					const dup = pairDup(Number(BigInt.asIntN(32, a[0])),
@@ -4661,6 +5189,10 @@ export class Runtime {
 			 * _pairWaitReady): a nested wait is refused so two blocked
 			 * processes cannot recurse into each other's scheduler loop. */
 			pairWait: false,
+			/* True while this process waits for a pipe/tty descriptor (see
+			 * _schedWaitReady); a nested wait inside a step is refused so two
+			 * blocked processes cannot recurse into each other. */
+			schedWait: 0,
 			/* Signal-engine identity.  pid 1 is the session/shell: it owns the
 			 * terminal.  A direct child of the shell becomes its own process
 			 * group (the documented minimum job model -- this kernel has no
@@ -4671,6 +5203,13 @@ export class Runtime {
 			 * session leader of session 1, like a login shell.  setsid(112)
 			 * rewrites this row. */
 			sid: spec.sid !== undefined ? (spec.sid | 0) : (pid === 1 ? 1 : 0),
+			/* Scheduling nice value (-20..19, Linux default 0) and the
+			 * personality word (personality(2), 0 = PER_LINUX).  Both are
+			 * per-process attributes that fork(2) and execve(2) carry over,
+			 * which is why the two other process-construction sites below
+			 * copy them from the parent. */
+			niceValue: spec.niceValue !== undefined ? (spec.niceValue | 0) : 0,
+			personality: spec.personality !== undefined ? (spec.personality >>> 0) : 0,
 			startNs: Date.now(),
 			endNs: null,
 			bytesAtStart: memory.buffer.byteLength,
@@ -5010,6 +5549,8 @@ export class Runtime {
 			pgrp: proc.pgrp,
 			forePgrp: proc.forePgrp,
 			sid: proc.sid | 0,
+			niceValue: proc.niceValue | 0,
+			personality: proc.personality >>> 0,
 		});
 		if (installed) {
 			this.log(`[x4d] exec pid=${oldPid} -> installed image ${target} ` +
@@ -5518,6 +6059,19 @@ export class Runtime {
 					 * and at which instruction, and is what wait4 turns into
 					 * WIFSIGNALED. See _noteGuestStop. */
 					this._noteGuestStop(proc, err.code);
+				} else if (err instanceof GuestSignal) {
+					/* Linux's default action for SIGPIPE/SIGTERM/SIGKILL:
+					 * terminate.  wait4 reports WIFSIGNALED(sig), which is what
+					 * makes `yes | head -n 2` print nothing at all. */
+					const sig = err.sig;
+					proc.termSignal = sig;
+					proc.exitCode = 128 + sig;
+					proc.state = 'done';
+					proc.endNs = Date.now();
+					this._releaseProcessKernelFds(proc);
+					this.log(`[x4d] pid=${proc.pid} terminated by SIG${sig}`);
+					if (proc.pid === 1) this.counters.exitCode = proc.exitCode;
+					return proc.exitCode;
 				} else if (err instanceof GuestExec) {
 					const next = this._runExec(proc, err.req);
 					const nextRc = this._runProcess(next);
@@ -5580,6 +6134,8 @@ export class Runtime {
 					pgrp: childPgrp,
 					forePgrp: 0,
 					sid: proc.sid | 0,
+					niceValue: proc.niceValue | 0,
+					personality: proc.personality >>> 0,
 				});
 				/* fork(2) does NOT inherit interval timers (POSIX: the child
 				 * starts with all three disarmed, the parent keeps its own).

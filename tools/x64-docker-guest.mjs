@@ -143,6 +143,7 @@ const USAGE = `usage: node tools/x64-docker-guest.mjs <ref|url> [options]
        node tools/x64-docker-guest.mjs <local-image[:tag]|image-id> [options]
        node tools/x64-docker-guest.mjs --rootfs <dir> [options]
        node tools/x64-docker-guest.mjs --image-tar <rootfs.tar> [options]
+       node tools/x64-docker-guest.mjs --elf <static-elf> [options]
 
 input
   <ref|url>             alpine:3.22 | docker.io/library/busybox:1.36.1-musl |
@@ -153,6 +154,11 @@ input
                         first; a hit is used verbatim and never pulled
   --rootfs <dir>        use an already-extracted rootfs (no docker)
   --image-tar <file>    extract this rootfs tarball (no docker)
+  --elf <file>          lift one static x86-64 ELF from the host (no docker):
+                        it is staged at /bin/<basename> in a throwaway rootfs,
+                        so --exe defaults to it and --firmware/--rootfs behaviour
+                        is unchanged.  This is the byte-parity harness input
+                        (tools/x64lang-parity.mjs --elf)
   --no-pull             never pull; fail if the image is not available locally
   --pull                always pull before use (refresh an already-local tag)
 
@@ -168,6 +174,12 @@ guest selection
   --lib-path <dir>      x64lang --lib-path dir (repeatable, guest path)
 
 output
+  --backend <mode>      code generator: ir (default, lift + LLVM/wasm-ld),
+                        direct (the D1 direct wasm32 emitter; the module imports
+                        only linux.syscall and carries its own runtime), or auto
+                        (try direct, fall back to ir when the emitter reports an
+                        unsupported instruction; the summary says which ran).
+                        $X64LANG_BACKEND is the default when the flag is absent.
   --out <file>          wasm guest (default ./guest.wasm)
   --gzip                also write <out>.gz (gzip -9 -n)
   --firmware <file>     also pack the image rootfs as <file> (.c6img.gz, the
@@ -327,6 +339,8 @@ function parseArgs(argv) {
 		firmware: null,
 		rootfs: null,
 		imageTar: null,
+		elf: null,
+		backend: 'ir',
 		noPull: false,
 		pull: false,
 		dryRun: false,
@@ -355,6 +369,12 @@ function parseArgs(argv) {
 		switch (arg) {
 			case '--exe':
 				opts.exe = need('--exe');
+				break;
+			case '--elf':
+				opts.elf = need('--elf');
+				break;
+			case '--backend':
+				opts.backend = need('--backend');
 				break;
 			case '--out':
 			case '-o':
@@ -447,6 +467,12 @@ function parseArgs(argv) {
 				opts.help = true;
 				break;
 			default:
+				/* x64lang spells it --backend=direct; accept both forms here so a
+				 * caller can pass the compiler's own flag through unchanged. */
+				if (arg.startsWith('--backend=')) {
+					opts.backend = arg.slice('--backend='.length);
+					break;
+				}
 				if (arg.startsWith('-') && arg !== '-') throw fail('EUSAGE', `unknown option ${arg} (try --help)`);
 				positional.push(arg);
 		}
@@ -454,10 +480,13 @@ function parseArgs(argv) {
 	if (!opts.ref && positional.length === 1) opts.ref = positional[0];
 	else if (positional.length > 1) throw fail('EUSAGE', `too many positional arguments: ${positional.join(' ')}`);
 	if (opts.pull && opts.noPull) throw fail('EUSAGE', '--pull and --no-pull are mutually exclusive');
-	const inputs = [opts.ref, opts.rootfs, opts.imageTar].filter(Boolean);
-	if (inputs.length > 1) throw fail('EUSAGE', 'pass exactly one input: an image ref/URL, --rootfs, or --image-tar');
-	if (inputs.length === 0 && !opts.help) throw fail('EUSAGE', 'no input: pass an image ref/URL, --rootfs <dir>, or --image-tar <file>');
+	const inputs = [opts.ref, opts.rootfs, opts.imageTar, opts.elf].filter(Boolean);
+	if (inputs.length > 1) throw fail('EUSAGE', 'pass exactly one input: an image ref/URL, --rootfs, --image-tar, or --elf');
+	if (inputs.length === 0 && !opts.help) throw fail('EUSAGE', 'no input: pass an image ref/URL, --rootfs <dir>, --image-tar <file>, or --elf <static-elf>');
 	if (opts.firmware === '') throw fail('EUSAGE', '--firmware needs a file name');
+	if (!['ir', 'direct', 'auto'].includes(opts.backend)) {
+		throw fail('EUSAGE', `--backend must be ir, direct or auto, got ${JSON.stringify(opts.backend)}`);
+	}
 	return opts;
 }
 
@@ -957,6 +986,8 @@ export async function buildGuest(inputOpts) {
 		firmware: null,
 		rootfs: null,
 		imageTar: null,
+		elf: null,
+		backend: 'ir',
 		noPull: false,
 		pull: false,
 		dryRun: false,
@@ -973,8 +1004,8 @@ export async function buildGuest(inputOpts) {
 		libPaths: [],
 		...inputOpts,
 	};
-	if (!opts.ref && !opts.rootfs && !opts.imageTar) {
-		throw fail('EUSAGE', 'no input: pass ref, rootfs or imageTar');
+	if (!opts.ref && !opts.rootfs && !opts.imageTar && !opts.elf) {
+		throw fail('EUSAGE', 'no input: pass ref, rootfs, imageTar or elf');
 	}
 	const started = now();
 	const timings = {};
@@ -999,9 +1030,9 @@ export async function buildGuest(inputOpts) {
 	let firmware = null;
 	const installed = [];
 
-	/** 'local' | 'registry' | 'rootfs' | 'image-tar' */
-	const inputSource = () => (resolved ? resolved.source : opts.imageTar ? 'image-tar' : 'rootfs');
-	const inputMode = () => (resolved ? 'docker' : opts.imageTar ? 'image-tar' : 'rootfs');
+	/** 'local' | 'registry' | 'rootfs' | 'image-tar' | 'elf' */
+	const inputSource = () => (resolved ? resolved.source : opts.imageTar ? 'image-tar' : opts.elf ? 'elf' : 'rootfs');
+	const inputMode = () => (resolved ? 'docker' : opts.imageTar ? 'image-tar' : opts.elf ? 'elf' : 'rootfs');
 	/** short image id when known (local probe or docker inspect) */
 	const shortImageId = () => resolved?.imageId ?? (imageInfo?.id ? shortSha(imageInfo.id) : null);
 	const imageSummary = () => {
@@ -1054,6 +1085,26 @@ export async function buildGuest(inputOpts) {
 		} else if (opts.rootfs) {
 			rootfs = path.resolve(opts.rootfs);
 			log(`rootfs  ${rootfs}`);
+		} else if (opts.elf) {
+			/* one host ELF, no docker: stage it inside a throwaway rootfs so the
+			 * rest of the pipeline (guest-path resolution, fix-start-sym, --exe
+			 * defaults, symlink rules) works exactly as it does for an image. */
+			const elfSrc = path.resolve(opts.elf);
+			if (!fs.existsSync(elfSrc) || !fs.statSync(elfSrc).isFile()) {
+				throw fail('ENOENT', `--elf not found: ${elfSrc}`);
+			}
+			rootfs = path.join(workDir, 'rootfs');
+			ensureDir(path.join(rootfs, 'bin'));
+			const base = path.basename(elfSrc);
+			const staged = path.join(rootfs, 'bin', base);
+			try {
+				fs.copyFileSync(elfSrc, staged);
+				fs.chmodSync(staged, 0o755);
+			} catch (err) {
+				throw fail('EELF', `cannot stage ${elfSrc}: ${err.message}`);
+			}
+			if (!opts.exe) opts.exe = `/bin/${base}`;
+			log(`elf     ${elfSrc} -> ${opts.exe} (staged rootfs, no docker)`);
 		} else {
 			tarPath = path.resolve(opts.imageTar);
 			if (!fs.existsSync(tarPath)) throw fail('ENOENT', `--image-tar not found: ${tarPath}`);
@@ -1102,7 +1153,7 @@ export async function buildGuest(inputOpts) {
 				dryRun: true,
 				mode: inputMode(),
 				source: inputSource(),
-				input: opts.ref ?? opts.imageTar ?? opts.rootfs,
+				input: opts.ref ?? opts.imageTar ?? opts.elf ?? opts.rootfs,
 				imageRef: resolved?.ref ?? null,
 				imageId: shortImageId(),
 				image: imageSummary(),
@@ -1230,6 +1281,58 @@ export async function buildGuest(inputOpts) {
 		const runtimeDir = resolveRuntimeDir(opts.runtimeDir, x64lang);
 		const { libs, libPaths } = resolveLibs(rootfs, opts);
 
+		/* ---- 5b. backend: ir | direct | auto ----------------------------- */
+		/* `ir` is the lift -> LLVM -> wasm-ld chain (the default everywhere
+		 * today).  `direct` is the D1 direct wasm32 emitter: one command writes
+		 * the guest, there is no IR and no link, and the module is
+		 * self-contained (it imports only linux.syscall, so a host must supply
+		 * that one import instead of the c6os adapter's env.__x64_host_* set).
+		 * `auto` asks for direct and falls back to ir when the emitter reports
+		 * an unsupported instruction, which is what docs/x64lang-backend-
+		 * default.md §1 asks the default to do until coverage is complete. */
+		const requestedBackend = (opts.backend || process.env.X64LANG_BACKEND || 'ir').toLowerCase();
+		if (!['ir', 'direct', 'auto'].includes(requestedBackend)) {
+			throw fail('EUSAGE', `backend must be ir, direct or auto, got ${JSON.stringify(requestedBackend)}`);
+		}
+		const agent = isAgentElf(choice.guestPath) && !opts.fork;
+		if (opts.fork && isAgentElf(choice.guestPath)) {
+			warnings.push('--fork forced the shell profile for a uya-agent ELF; the shipped TUI expects the agent profile');
+		}
+		let usedBackend = requestedBackend === 'auto' ? 'ir' : requestedBackend;
+		let directStats = null;
+		let directMiss = null;
+		const wasmTmp = path.join(workDir, 'guest.wasm');
+		if (requestedBackend !== 'ir') {
+			const directOut = path.join(workDir, 'guest.direct.wasm');
+			const directArgs = [fixedElf, '--backend=direct', '-o', directOut, '--stats'];
+			log(`direct  ${x64lang} --backend=direct`);
+			const direct = spawnSync(x64lang, directArgs, {
+				encoding: 'utf8',
+				maxBuffer: 64 * 1024 * 1024,
+				env: process.env,
+			});
+			const directErr = String(direct.stderr || '');
+			if (direct.status === 0 && fs.existsSync(directOut) && fs.statSync(directOut).size > 0) {
+				fs.renameSync(directOut, wasmTmp);
+				usedBackend = 'direct';
+				directStats = (directErr.match(/^x64lang: stats backend=direct.*$/m) || [null])[0];
+				log('direct  emitted the guest without LLVM IR or wasm-ld');
+			} else {
+				directMiss = directErr.trim().split('\n').slice(-1)[0] || `x64lang exited ${direct.status}`;
+				try { fs.rmSync(directOut, { force: true }); } catch { /* ignore */ }
+				if (requestedBackend === 'direct') {
+					const hints = ['the D1 direct emitter refused this program'];
+					if (choice.elf.stripped) hints.push('a stripped ELF is IR-only today');
+					hints.push('rerun with --backend=ir or --backend=auto to use the LLVM pipeline');
+					throw fail('EDIRECT', `--backend=direct could not emit this guest: ${directMiss}`, hints);
+				}
+				warnings.push(`backend auto: direct missed, compiled with ir (${directMiss})`);
+				log(`direct  unsupported (${directMiss}); falling back to the ir pipeline`);
+			}
+		}
+
+		let irBytes = 0;
+		if (usedBackend === 'ir') {
 		t = now();
 		const irPath = path.join(workDir, 'guest.ll');
 		const liftArgs = [fixedElf, '--lift-all', '--soft-mmu'];
@@ -1259,21 +1362,16 @@ export async function buildGuest(inputOpts) {
 			}
 			throw fail('ELIFT', `x64lang lift failed (exit ${lift.status})${tail ? `:\n${tail}` : ''}`, hints);
 		}
-		const irBytes = fs.existsSync(irPath) ? fs.statSync(irPath).size : 0;
+		irBytes = fs.existsSync(irPath) ? fs.statSync(irPath).size : 0;
 		if (irBytes === 0) throw fail('ELIFT', `x64lang produced no IR for ${choice.guestPath}`);
 		timings.liftMs = now() - t;
 		log(`lift    ${toSecs(timings.liftMs)} -> ${humanBytes(irBytes)} IR`);
 
 		/* ---- 6. link the wasm guest -------------------------------------- */
-		const agent = isAgentElf(choice.guestPath) && !opts.fork;
-		if (opts.fork && isAgentElf(choice.guestPath)) {
-			warnings.push('--fork forced the shell profile for a uya-agent ELF; the shipped TUI expects the agent profile');
-		}
 		if (agent) {
 			if (opts.asyncify) warnings.push('uya-agent profile disables asyncify; --asyncify was ignored');
 			if (libs.length) warnings.push('agent profile links no fork runtime; --lib is only used by the lift');
 		}
-		const wasmTmp = path.join(workDir, 'guest.wasm');
 		t = now();
 		const linkArgs = [
 			BUILD_FAST,
@@ -1311,6 +1409,12 @@ export async function buildGuest(inputOpts) {
 			throw fail('ELINK', `build-guest-fast.sh produced no wasm at ${wasmTmp}`);
 		}
 		timings.linkMs = now() - t;
+		} else {
+			timings.linkMs = 0;
+			if (opts.gzip) warnings.push('--gzip is only produced by the ir link; ignored for --backend=direct');
+			if (opts.asyncify) warnings.push('--asyncify is only produced by the ir link; ignored for --backend=direct');
+			if (opts.split || opts.jobs) warnings.push('--split/--jobs only apply to the ir link; ignored for --backend=direct');
+		}
 		const wasmBytes = fs.statSync(wasmTmp).size;
 		const wasmSha = sha256File(wasmTmp);
 		log(`link    ${toSecs(timings.linkMs)} -> ${humanBytes(wasmBytes)} wasm  sha256 ${wasmSha.slice(0, 16)}…`);
@@ -1402,7 +1506,7 @@ export async function buildGuest(inputOpts) {
 			tool: 'x64-docker-guest',
 			mode: inputMode(),
 			source: inputSource(),
-			input: opts.ref ?? opts.imageTar ?? opts.rootfs,
+			input: opts.ref ?? opts.imageTar ?? opts.elf ?? opts.rootfs,
 			/** the verbatim string handed to docker create/export */
 			imageRef: resolved?.ref ?? null,
 			/** short id of the local image, when known */
@@ -1416,6 +1520,8 @@ export async function buildGuest(inputOpts) {
 				elf: choice.elf,
 			},
 			build: {
+				backend: { requested: requestedBackend, used: usedBackend,
+					direct: directStats, directMiss },
 				profile: agent ? 'agent' : 'shell',
 				opt: opts.opt,
 				asyncify: !agent && opts.asyncify,

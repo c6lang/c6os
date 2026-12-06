@@ -291,6 +291,9 @@ function docker(args, opts = {}) {
 function ensureNativeImage(image, tree, log) {
 	const treeHash = createHash('sha256')
 		.update(JSON.stringify(tree))
+		/* Bump when the extraction recipe below changes: the tag is the cache
+		 * key, and an image built by an older recipe must not be reused. */
+		.update('|fixture-mtime-v2')
 		.digest('hex').slice(0, 16);
 	const tag = 'c6os/parity-fixtures:' + treeHash;
 	const probe = docker(['image', 'inspect', tag]);
@@ -307,8 +310,16 @@ function ensureNativeImage(image, tree, log) {
 	try {
 		const cp = docker(['cp', tarPath, name + ':/tmp/parity-fixtures.tar']);
 		if (cp.status !== 0) throw new Error('docker cp failed: ' + cp.stderr);
+		/* tar gives every archived entry its recorded mtime -- except a
+		 * symlink: applying a time to a link needs lutimes/utimensat with
+		 * AT_SYMLINK_NOFOLLOW, which the extractor does not use, so /fixture/link
+		 * kept the *extraction* time and `ls -l` printed today's date on the
+		 * native side while both sides' manifest says epoch.  tree.json's
+		 * mtimeMs is the contract for both sides, so pin the links explicitly. */
+		const epochSec = Math.floor(tree.epochMs / 1000);
 		const ex = docker(['exec', name, 'sh', '-c',
-			'tar xf /tmp/parity-fixtures.tar -C / && rm /tmp/parity-fixtures.tar']);
+			'tar xf /tmp/parity-fixtures.tar -C / && rm /tmp/parity-fixtures.tar' +
+			` && find /fixture -type l -exec touch -h -d @${epochSec} {} +`]);
 		if (ex.status !== 0) throw new Error('fixture extraction failed: ' + ex.stderr);
 		const commit = docker(['commit', name, tag]);
 		if (commit.status !== 0) throw new Error('docker commit failed: ' + commit.stderr);

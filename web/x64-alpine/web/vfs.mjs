@@ -91,6 +91,7 @@ const S_IFREG = 0o100000;
 const S_IFDIR = 0o040000;
 const S_IFLNK = 0o120000;
 const S_IFCHR = 0o020000;
+const S_IFIFO = 0o010000;
 
 /* Linux UNIX98 pty device numbers: the master is the shared /dev/ptmx (5,2),
  * slave N is (136+N/256, N%256) on devpts. */
@@ -117,6 +118,7 @@ const O_DIRECTORY = 0x10000;
 const AT_FDCWD = -100;
 const AT_SYMLINK_NOFOLLOW = 0x100;
 const AT_REMOVEDIR = 0x200;
+const AT_SYMLINK_FOLLOW = 0x400;
 const AT_EMPTY_PATH = 0x1000;
 const RENAME_NOREPLACE = 1;
 
@@ -235,16 +237,18 @@ export function writeStat(mem, ptr, ent) {
 	const isDir = ent.kind === 'dir';
 	const isLink = ent.kind === 'symlink';
 	const isChr = ent.kind === 'chr';
+	const isFifo = ent.kind === 'fifo';
 	const size = fileSize(ent);
 	dv.setBigUint64(0, 1n, true);                       // st_dev
 	dv.setBigUint64(8, BigInt(ent.ino || 0), true);     // st_ino
-	dv.setBigUint64(16, isDir ? 2n : 1n, true);         // st_nlink
+	dv.setBigUint64(16, BigInt(ent.nlink || (isDir ? 2 : 1)), true); // st_nlink
 	dv.setUint32(24, isDir ? S_IFDIR | (ent.mode & 0o7777)
 		: isLink ? S_IFLNK | 0o777
 			: isChr ? S_IFCHR | (ent.mode & 0o7777)
-				: S_IFREG | (ent.mode & 0o7777), true);
-	dv.setUint32(28, 0, true);                          // st_uid (root)
-	dv.setUint32(32, 0, true);                          // st_gid (root)
+				: isFifo ? S_IFIFO | (ent.mode & 0o7777)
+					: S_IFREG | (ent.mode & 0o7777), true);
+	dv.setUint32(28, Number(ent.uid || 0) >>> 0, true);  // st_uid
+	dv.setUint32(32, Number(ent.gid || 0) >>> 0, true);  // st_gid
 	dv.setUint32(36, 0, true);                          // __pad0
 	dv.setBigUint64(40, BigInt(isChr ? (ent.rdev || 0) : 0), true);  // st_rdev
 	dv.setBigInt64(48, BigInt(size), true);             // st_size
@@ -288,17 +292,19 @@ export function writeStatx(mem, ptr, ent) {
 	const isDir = ent.kind === 'dir';
 	const isLink = ent.kind === 'symlink';
 	const isChr = ent.kind === 'chr';
+	const isFifo = ent.kind === 'fifo';
 	const size = fileSize(ent);
 	const mode = isDir ? S_IFDIR | (ent.mode & 0o7777)
 		: isLink ? S_IFLNK | 0o777
 			: isChr ? S_IFCHR | (ent.mode & 0o7777)
-				: S_IFREG | (ent.mode & 0o7777);
+				: isFifo ? S_IFIFO | (ent.mode & 0o7777)
+					: S_IFREG | (ent.mode & 0o7777);
 	dv.setUint32(0, 0x7ff, true);                       // stx_mask = STATX_BASIC_STATS
 	dv.setUint32(4, 4096, true);                        // stx_blksize
 	dv.setBigUint64(8, 0n, true);                       // stx_attributes
-	dv.setUint32(16, isDir ? 2 : 1, true);              // stx_nlink
-	dv.setUint32(20, 0, true);                          // stx_uid (root)
-	dv.setUint32(24, 0, true);                          // stx_gid (root)
+	dv.setUint32(16, ent.nlink || (isDir ? 2 : 1), true); // stx_nlink
+	dv.setUint32(20, Number(ent.uid || 0) >>> 0, true); // stx_uid
+	dv.setUint32(24, Number(ent.gid || 0) >>> 0, true); // stx_gid
 	dv.setUint16(28, mode & 0xffff, true);              // stx_mode
 	dv.setUint16(30, 0, true);                          // __spare0
 	dv.setBigUint64(32, BigInt(ent.ino || 0), true);    // stx_ino
@@ -397,7 +403,11 @@ export class ImageFs {
 		}
 		/* Resolve hardlinks in one step.  fileSize() derives st_size from
 		 * data.length, so aliasing the owner's buffer makes stat/statx report
-		 * the real size and every read return the owner's bytes. */
+		 * the real size and every read return the owner's bytes.  The aliases
+		 * also share the owner's inode number: st_ino and st_nlink then mean
+		 * what they mean on a real filesystem (the fixture's hardlink pair is
+		 * one inode with two names), instead of two unrelated files with
+		 * nlink 1. */
 		for (const node of this.nodes.values()) {
 			if (!node.hardlink) continue;
 			const target = this.nodes.get(norm(node.hardlink));
@@ -408,6 +418,7 @@ export class ImageFs {
 				);
 			}
 			node.data = target.data;
+			node.ino = target.ino;
 		}
 		/* Synthetic read-only nodes on top of the image (see image-extra.mjs).
 		 * They are ordinary table rows, so lookup/stat/open/access/getdents64
@@ -485,6 +496,24 @@ export class ImageFs {
 		}
 		const node = this.nodes.get(cur) || { path: cur, kind: 'dir', mode: 0o755, ino: ++this.nextIno, mtimeMs: Date.now() };
 		return { node };
+	}
+
+	/* st_nlink: the number of names that alias this inode in the table.
+	 * Hardlinked image entries share one ino (see the constructor), and link(2)
+	 * hands the new name the target's ino, so counting rows with the same ino
+	 * is exactly the filesystem's link count.  A directory counts its `.`
+	 * entry (2, like ext4/tmpfs for an empty dir).  A node that is not a table
+	 * row (procfs, a synthetic pty) keeps nlink 1. */
+	nlinkOf(node) {
+		if (!node) return 1;
+		const self = this.nodes.get(norm(node.path));
+		if (!self) return node.kind === 'dir' ? 2 : 1;
+		if (self.kind === 'dir') return 2;
+		let n = 0;
+		for (const other of this.nodes.values()) {
+			if (other.ino === self.ino && other.kind === self.kind) n += 1;
+		}
+		return n > 0 ? n : 1;
 	}
 
 	entryFor(p) {
@@ -1083,6 +1112,12 @@ export class ImageFs {
 		/* Char devices: the fd is the device, not a data buffer, and the device
 		 * decides open() success (a locked /dev/pts/N is EIO, not EROFS). */
 		if (node.kind === 'chr') return this.openChr(full, node);
+		/* A FIFO created by mknod/mkfifo is a real table row, but this image
+		 * VFS has no pipe peer model for it: opening one as a regular empty
+		 * file would be a silent success for an operation that cannot work, so
+		 * it reports -ENXIO (Linux's own answer for a FIFO that has no reader
+		 * or writer in the requested direction).  See docs/c6os-linux-abi.md. */
+		if (node.kind === 'fifo') return E.ENXIO;
 		if (acc !== 0 && node.kind === 'dir') return EISDIR;
 		if (acc !== 0 && node.proc) return E.EACCES;
 		if (acc !== 0 && !this.isWritablePath(full)) return E.EROFS;
@@ -1174,6 +1209,24 @@ export class ImageFs {
 	 * and answers -EBADF without touching the free list, so a stale close can
 	 * never hand the same number to two opens.  A reserved socket number is
 	 * not a file fd here either -- close(2) for it travels the socket path. */
+	/* dup2(2)/dup3(2) mirror.  The kernel owns descriptor *numbers* and moves
+	 * a description with its own dup2; the adapter's lowest-free-descriptor
+	 * shim (adapter.mjs, lowestFdOf) is the one caller that moves a
+	 * descriptor outside a guest request, and it calls this so the image fd
+	 * table keeps pointing the number at the same entry.  The overwritten
+	 * number is dropped first, exactly like dup2's implicit close. */
+	dupAssign(oldfd, newfd) {
+		oldfd = oldfd | 0;
+		newfd = newfd | 0;
+		if (oldfd === newfd) return 0;
+		const e = this.fds.get(oldfd);
+		if (!e) return E.EBADF;
+		this.fds.delete(newfd);
+		this.reservedFds.delete(newfd);
+		this.fds.set(newfd, { ...e });
+		return 0;
+	}
+
 	close(fd) {
 		fd = fd | 0;
 		const e = this.fds.get(fd);
@@ -1199,6 +1252,7 @@ export class ImageFs {
 		} else {
 			node = { ...e.node, data: this.tmpfiles.get(e.path) || e.data };
 		}
+		node = { ...node, nlink: this.nlinkOf(node) };
 		writeStat(new Uint8Array(mem.buffer), stPtr >>> 0, node);
 		return 0;
 	}
@@ -1233,6 +1287,7 @@ export class ImageFs {
 		if (r.err) return r.err;
 		let node = r.node;
 		if (this.tmpfiles.has(full)) node = { ...node, data: this.tmpfiles.get(full) };
+		node = { ...node, nlink: this.nlinkOf(node) };
 		writeStat(new Uint8Array(mem.buffer), stPtr >>> 0, node);
 		return 0;
 	}
@@ -1509,9 +1564,11 @@ export class ImageFs {
 	/* utimensat(2)/futimens(3): the VFS tracks one mtime per node, so the
 	 * timestamp update is real.  Synthetic procfs nodes are not writable
 	 * (EROFS), matching a read-only proc mount.  `times` is
-	 * { sec, nsec } for mtime, or null for "now". */
+	 * { sec, nsec } for mtime, null for "now", or the string 'omit' for
+	 * UTIME_OMIT (Linux: that field is left alone). */
 	touchNode(node, times) {
 		if (!node) return E.EBADF;
+		if (times === 'omit') return 0;
 		const ms = times
 			? Number(times.sec) * 1000 + Math.floor(Number(times.nsec) / 1e6)
 			: Date.now();
@@ -1524,7 +1581,7 @@ export class ImageFs {
 		if (p === null) return E.EFAULT;
 		const resolved = this.resolvePath(p, dirfd);
 		if (resolved.err) return resolved.err;
-		const r = this.lookup(resolved.path);
+		const r = this.lookup(resolved.path, 0, (flags & AT_SYMLINK_NOFOLLOW) === 0);
 		if (r.err) return r.err;
 		if (r.node.proc) return E.EROFS;
 		return this.touchNode(this.nodes.get(resolved.path) || r.node, times);
@@ -1536,6 +1593,122 @@ export class ImageFs {
 		if (e.kind !== 'file') return E.EINVAL;
 		if (e.node && e.node.proc) return E.EROFS;
 		return this.touchNode(this.nodes.get(e.path) || e.node, times);
+	}
+
+	/* ---- chown(2) family ------------------------------------------------
+	 * The image VFS has one table row per inode and stores st_uid/st_gid on
+	 * it, so an ownership change is a real mutation of what stat(2) later
+	 * reports, not a faked success.  The guest runs as uid 0 (the image's
+	 * default user), which is exactly the identity Linux requires for
+	 * chown(2); a non-root guest would get EPERM from a real kernel, and the
+	 * adapter asks the caller's identity before reaching this point.  -1
+	 * (0xffffffff) means "leave this id alone", as in Linux. */
+	setOwner(node, uid, gid) {
+		if (!node) return E.EBADF;
+		const u = Number(BigInt.asUintN(32, BigInt(uid)));
+		const g = Number(BigInt.asUintN(32, BigInt(gid)));
+		if (u !== 0xffffffff) node.uid = u;
+		if (g !== 0xffffffff) node.gid = g;
+		return 0;
+	}
+
+	chown(mem, dirfd, pathPtr, pathLen, uid, gid, flags) {
+		const p = this.readCString(mem, pathPtr);
+		if (p === null) return E.EFAULT;
+		const resolved = this.resolvePath(p, dirfd);
+		if (resolved.err) return resolved.err;
+		const follow = (flags & AT_SYMLINK_NOFOLLOW) === 0;
+		const r = this.lookup(resolved.path, 0, follow);
+		if (r.err) return r.err;
+		if (r.node.proc) return E.EROFS;
+		return this.setOwner(this.nodes.get(resolved.path) || r.node, uid, gid);
+	}
+
+	fchown(fd, uid, gid) {
+		const e = this.fds.get(fd);
+		if (!e) return E.EBADF;
+		const node = e.node || this.nodes.get(e.path) || this.ptyNodeAt(e.path);
+		if (!node || node.proc) return E.EROFS;
+		return this.setOwner(this.nodes.get(e.path) || node, uid, gid);
+	}
+
+	/* ---- link(2)/linkat(2) ----------------------------------------------
+	 * A hard link is a second table row for the same inode: it shares the
+	 * owner's ino and data (so st_ino/st_nlink/read agree) and the table is
+	 * what nlinkOf() counts.  linkat(AT_SYMLINK_FOLLOW) follows the source
+	 * symlink; plain link(2) does not. */
+	link(mem, olddirfd, oldPathPtr, oldPathLen, newdirfd, newPathPtr, newPathLen, flags) {
+		const op = this.readCString(mem, oldPathPtr);
+		if (op === null) return E.EFAULT;
+		const np = this.readCString(mem, newPathPtr);
+		if (np === null) return E.EFAULT;
+		const oldRes = this.resolvePath(op, olddirfd);
+		if (oldRes.err) return oldRes.err;
+		const newRes = this.resolvePath(np, newdirfd);
+		if (newRes.err) return newRes.err;
+		const follow = (flags & AT_SYMLINK_FOLLOW) !== 0;
+		const r = this.lookup(oldRes.path, 0, follow);
+		if (r.err) return r.err;
+		if (r.node.kind === 'dir') return E.EPERM;
+		if (r.node.proc) return E.EPERM;
+		if (!this.lookup(newRes.path, 0, false).err) return E.EEXIST;
+		if (!this.isWritablePath(newRes.path)) return E.EROFS;
+		const parentErr = this.ensureParent(newRes.path);
+		if (parentErr) return parentErr;
+		const owner = this.nodes.get(oldRes.path) || r.node;
+		this.nodes.set(newRes.path, {
+			path: newRes.path, kind: owner.kind, mode: owner.mode,
+			ino: owner.ino, data: owner.data, mtimeMs: owner.mtimeMs,
+			hardlink: owner.path, uid: owner.uid, gid: owner.gid,
+		});
+		this.invalidateDirents();
+		return 0;
+	}
+
+	/* ---- mknod(2)/mknodat(2) --------------------------------------------
+	 * FIFOs and character devices become real table rows, so stat(2), ls and
+	 * getdents64 see S_IFIFO/S_IFCHR with the mode the caller asked for.
+	 * open(2) on a FIFO reports -ENXIO (documented in docs/c6os-linux-abi.md):
+	 * this image VFS has no FIFO peer model, and silently opening it as an
+	 * empty regular file is exactly the fake success this file refuses. */
+	mknod(mem, dirfd, pathPtr, pathLen, mode, dev) {
+		const p = this.readCString(mem, pathPtr);
+		if (p === null) return E.EFAULT;
+		const resolved = this.resolvePath(p, dirfd);
+		if (resolved.err) return resolved.err;
+		const full = resolved.path;
+		if (!this.lookup(full, 0, false).err) return E.EEXIST;
+		if (!this.isWritablePath(full)) return E.EROFS;
+		const parentErr = this.ensureParent(full);
+		if (parentErr) return parentErr;
+		const type = Number(mode) & S_IFMT;
+		const node = {
+			path: full, mode: Number(mode) & 0o7777, ino: this.nextIno++,
+			mtimeMs: Date.now(), uid: 0, gid: 0,
+		};
+		if (type === S_IFIFO) node.kind = 'fifo';
+		else if (type === S_IFCHR) {
+			node.kind = 'chr';
+			const d = Number(dev);
+			node.major = (d >> 8) & 0xfff;
+			node.minor = (d & 0xff) | ((d >> 12) & 0xfff00);
+			node.rdev = d;
+		} else return E.EINVAL;
+		this.nodes.set(full, node);
+		this.invalidateDirents();
+		return 0;
+	}
+
+	/* fsync(2)/fdatasync(2): every write in this VFS is applied to the table
+	 * (and the tmpfile map) inside write(2); there is no page cache to flush
+	 * and no second store to reach, so "the data is durable" is the true
+	 * answer for a regular file.  A pipe/socket/device has no such guarantee
+	 * and answers EINVAL, exactly like Linux does for a FIFO. */
+	fsync(fd) {
+		const e = this.fds.get(fd);
+		if (!e) return E.EBADF;
+		if (e.kind === 'file' || e.kind === 'dir') return 0;
+		return E.EINVAL;
 	}
 
 	statfsInfo() {
@@ -1589,6 +1762,7 @@ export class ImageFs {
 				node = { ...node, data: this.tmpfiles.get(resolved.path) };
 			}
 		}
+		node = { ...node, nlink: this.nlinkOf(node) };
 		writeStatx(new Uint8Array(mem.buffer), stPtr >>> 0, node);
 		return 0;
 	}

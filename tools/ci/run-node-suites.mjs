@@ -76,6 +76,16 @@ const SUITES = [
 		why: 'the shipped guest really is the 48-applet BusyBox (the manifest is re-checked by check-wasm-provenance)',
 	},
 	{
+		id: 'parity',
+		file: 'tools/x64lang-parity.test.mjs',
+		args: [],
+		/* The docker/image leg builds a 44 MB guest (~20 min cold), so the gate
+		 * keeps it opt-in; run the file without this variable (or run
+		 * `x64lang-parity.mjs run --image ...` by hand) for full coverage. */
+		env: { X64LANG_PARITY_NO_IMAGE: '1' },
+		why: 'native-vs-wasm byte parity (stdout/stderr/rc) for the §6.4 corpus: corpus schema, first-diff formatting, normalization policy, the fixture legs, and the direct-backend host',
+	},
+	{
 		id: 'shell-netfs',
 		file: 'web/x64-alpine/tests/check-shell-netfs-node.mjs',
 		args: [],

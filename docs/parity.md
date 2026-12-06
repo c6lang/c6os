@@ -395,3 +395,47 @@ hardlink 的 link count guest 报 1（原生 2），另有 `total N` 块记账�
 - `tools/parity/all-applets.mjs` — 执行器（编号、并行、超时、汇总）
 - `tools/parity/harness-dispatch.mjs` — harness 两行接线
 - `tools/x64lang-parity-applets.test.mjs` — schema/计数/幂等/`--list`/dry-run 测试
+
+## 10. 通用 harness：`tools/x64lang-parity.mjs`
+
+除上面的 405 applet 语料外，还有一个面向任意 ELF/镜像的对比工具，作为
+`docs/x64lang-backend-default.md` §6 的验收器。它把同一个程序在原生 x86-64
+和 wasm guest 里各跑一次，逐字节比较 stdout、stderr、退出码——没有容差、
+不裁剪、"差不多"即失败；不一致时打印首个差异偏移和两侧各 32 字节。
+
+三种调用：
+
+```
+node tools/x64lang-parity.mjs run --elf ./a.out [--args a b ...]
+node tools/x64lang-parity.mjs run --image busybox:1.36.1-uclibc --cmd "busybox echo hello"
+node tools/x64lang-parity.mjs suite --corpus tools/parity/corpus.json [--filter elf-] [--jobs 2]
+```
+
+关键语义：
+
+- guest 侧走页面同一条链路（x64lang → wasm-ld → adapter `tty`/console），
+  比较的是 adapter 真正收到的、带 fd 标记的字节，所以"内容对、流错"也算失败；
+- 原生侧先在宿主直接执行，宿主拒绝时才回退 `docker run --rm`，并打印实际用的
+  路径；
+- 两侧环境与 stdin 完全相同：`PATH`/`ENV` 固定，fixture/ELF 用例还核对 guest
+  自己的 environ 与声明一致，不一致报 `ENV_DRIFT`；
+- `corpus.json`（version 1）每条有 `fixture|elf|image` 之一、完整 `argv`（含
+  `argv[0]`）、可选 `stdin/env/cwd/cflags`、`compare`（`stdout/stderr/rc` 的
+  子集）与 `skip` 理由；
+- 规范化只允许 `time`/`pid`/`duration` 三种，且必须写理由并按 §5 审批；
+  裸字符串、未知 kind、过短理由、未知键一律拒绝，绿跑会打印实际放宽了什么；
+- `run` 只在 PASS 时返回 0；`suite` 打印每条一行并以 `N/M byte-identical`
+  收尾；`--filter` 无匹配是用法错误（退出 2），避免拼错看起来像通过；
+- 构建按内容缓存在 `~/.cache/x64lang-parity`（`fixtures/`、`guests/`），
+  guest 以 ELF 字节/镜像 id + backend + `--opt` 为键。
+
+它的 fixture 语料在 `tools/parity/corpus.json` + `tools/parity/fixtures/`
+（hello/alu/x87/sse/string/fileread/errpath/failexit，测试时 `gcc -static`
+编译，不提交二进制），镜像用例覆盖 §6.2 的 busybox 子集；`tools/x64lang-parity.test.mjs`
+的 21 条测试覆盖 schema、首个差异/hexdump、规范化拒绝、CLI 与 hermetic 用例，
+并已注册进 `tools/ci/run-node-suites.mjs`（镜像腿用
+`X64LANG_PARITY_NO_IMAGE=1` 做成 opt-in，冷编译一次约 20 分钟）。
+
+进度（2026-12-06）：405 applet 语料从 375 提升到 **393/405**（syscall/ABI
+一类已修，18/18 目标 applet 转绿、零回归）；剩余 12 条是 x64lang lift 的
+reason 1/4/8 trap，属 `docs/x64lang-gap-register.md` 的 A/B 类，仍为红。
