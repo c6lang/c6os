@@ -141,6 +141,10 @@ C 模式（guest 内的 wasm 解释器）不需要：执行本来就由 loader �
    供 `exec`/`dlopen` 加载）与 exec 时的模块解析；`__x64_host_load_module`
    仍是 `dlopen` 的取字节入口。「预编译优先」的查找在安装器里完成，loader
    只认清单。
+5. 签名：安装前必须按 `docs/c6os-wasm-linux-app.md` §8 校验容器签名、每个
+   artifact 的 sha256/size/format 与信任策略（默认 `require`）；开发模式
+   `--insecure` 必须在清单记 `verified:false, insecure:true`，`strict` 下
+   不可用。宿主与 guest 安装器共用同一套规范化规则和测试向量。
 
 ### 能跑什么、跑不了什么
 

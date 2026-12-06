@@ -176,3 +176,63 @@ loader 校验：元数据长度自洽、`needed` 能在已安装清单里解析�
 
 任何一方加字段都要同时更新本文件与 `abi` 版本；格式变化必须拒绝旧模块，
 不能静默降级。
+
+## 8. 签名（c6os-app 签名）
+
+目标：安装前验证 c6app 的**来源与完整性**；可选加载时校验，防落盘后被篡改。
+
+### 8.1 覆盖范围与规范化
+
+- 签名覆盖**规范化 manifest**（去掉 `signatures` 字段）**加上每个 artifact 的
+  `format/path/sha256/size`**。因此签名绑定应用身份、格式集合和全部字节。
+- 规范化：JSON 键按字节序排序、无多余空白、UTF-8、数字用最短十进制；
+  两遍序列化必须逐字节相同（签名工具与校验器各实现一次，用测试向量对齐）。
+- 私钥永不出现在容器里；构建农场在打包最后一步签名。
+
+### 8.2 签名条目
+
+```json
+"signatures": [
+  { "alg": "ed25519", "keyId": "9f3c…", "sig": "base64…",
+    "role": "publisher" }
+]
+```
+
+| 字段 | 规则 |
+|---|---|
+| `alg` | `ed25519`（必需支持）；可选 `ecdsa-p256-sha256` |
+| `keyId` | 公钥指纹 = sha256(公钥原文) 的前 16 字节十六进制 |
+| `sig` | 对 §8.1 摘要的签名，base64 |
+| `role` | `publisher` / `repository` / `distro`，供策略区分 |
+
+支持多签（发布者 + 仓库）；策略可要求「至少 N 个可信签名」。
+
+### 8.3 信任库与策略
+
+- 信任库：`/etc/c6os/trust.d/<keyId>.pub`（公钥 + 注释）；吊销：
+  `/etc/c6os/revoked.d/<keyId>`（存在即吊销）。
+- 策略（`/etc/c6os/install.conf` 的 `signature-policy`）：
+  - `require`（生产默认）：无有效签名 → 拒绝安装 `-ENOSIG`；
+  - `allow-unsigned`（开发）：警告安装，清单记 `verified:false, insecure:true`；
+  - `strict`：所有签名都必须来自信任库且未吊销，且至少一个 `publisher`。
+- 首次安装某 keyId 可 TOFU：记入 `/var/lib/c6os/trust.d/seen`，之后换 key 要
+  显式确认；key 轮换同时提供新旧两把签名的过渡包。
+
+### 8.4 校验点与错误
+
+| 时机 | 校验 | 失败 |
+|---|---|---|
+| 安装 | 签名 + 每个 artifact 的 sha256/size/format | `-EKEYREJECTED`（无效/未知 key/吊销）、`-ENOSIG`（策略要求）、`-EBADMSG`（摘要/字节不符） |
+| 加载（可选） | 磁盘模块的 sha256 与签名清单一致 | loader 拒绝实例化，错误串带 path 与 keyId |
+| 更新 | 同 key 或 TOFU 记录 + 版本回滚检查 | 拒绝并保留旧版 |
+
+错误串必须含 `keyId`、算法与原因；校验代码不得有「验证失败但继续」的分支。
+
+### 8.5 工具
+
+- `tools/c6app-sign.mjs`：`keygen` / `sign` / `verify` / `trust`（Node，ed25519
+  用 `node:crypto`），与安装器共用同一个规范化实现（或逐字节对拍的测试向量）。
+- guest 安装器：C 版 ed25519 校验（公开领域小实现）+ 信任库读取；`--insecure`
+  开发模式必须同时写清单的 `insecure:true`，且 `strict` 策略下不可用。
+- 测试必须覆盖：manifest 改一个字节、artifact 改一个字节、换 key、未知
+  keyId、吊销、缺签名 + 三种策略、TOFU 首装与换 key。
