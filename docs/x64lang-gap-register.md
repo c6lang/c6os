@@ -35,6 +35,7 @@
 | B3 | adapter 不给已装载 DSO 发布 `x64_win_*` 窗口 → 跨模块调用 trap reason 8 | `dlopen` 的 applet/插件 | open |
 | B4 | `AT_BASE`/辅助向量与真实 loader 的差异 | `ld.so` 相关探测 | open |
 | B5 | `setjmp/longjmp`（按 jmp_buf 形状识别）已修，但 `sigsetjmp`/`_FORTIFY` 变体未验证 | `awk`/`sh` 深路径 | open |
+| B6 | 直出后端没有**模块行**：`--module`/`--rtld`/`--table-base` 与 `--program-module` 只在 IR 路径发射，直出报 `x64lang: --module/--rtld/--table-base describe IR loader metadata (D3)` 并非 0 退出。安装器因此对 DSO/模块安装显式要 `--backend=ir`，整程序仍走 direct；`--backend=direct` 配模块是 exit 2，不静默回退（`docs/x64-installer.md`「后端选择」） | 安装器装 DSO（`dlopen`）、`--program-module` 合并 | open |
 
 ## C. 环境一致性缺口（逐字节比较的前提）
 

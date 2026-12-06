@@ -11,7 +11,9 @@
  *     -> scan for ELF candidates (magic + class)
  *     -> classify (static program / dynamic+PIE program / shared object)
  *     -> translate with x64lang (`--module --rtld` for DSOs, whole-image for a
- *        program until the lifter emits `--program-module`)
+ *        program until the lifter emits `--program-module`).  A module install
+ *        asks for `--backend=ir` (only the IR pipeline emits the loader
+ *        metadata these need); a whole-image program gets `--backend=direct`
  *     -> content-addressed cache (elf sha256 x app.format x toolVersion+flags)
  *     -> manifest.json (+ optional `c6os-x64-alpine-image/2` firmware)
  *
@@ -28,7 +30,8 @@
  * usage:
  *   node tools/x64lang-install.mjs install <dir|.c6img|.c6app> --out <dir>
  *        [--jobs N] [--cache <dir>] [--x64lang <path>] [--flags ...]
- *        [--target <name>] [--formats a,b] [--verify] [--verify-argv "a b c"]
+ *        [--target <name>] [--formats a,b] [--backend ir|direct] [--verify]
+ *        [--verify-argv "a b c"]
  *        [--verify-call SYM] [--firmware <out.c6img>] [--package <out.c6app>]
  *        [--app-entry <path>] [--translator <cmd>]
  *        [--signature-policy require|allow-unsigned|strict] [--trust-dir DIR]
@@ -543,6 +546,32 @@ export function buildImage(rootfs, sourceName) {
  * Translator drivers
  * ------------------------------------------------------------------------- */
 
+/* ------------------------------------------------------------------------- *
+ * Backend selection
+ *
+ * x64lang's default is the direct wasm encoder (docs/x64lang-backend-default.md
+ * §1), but the direct emitter has no *module* rows yet: `--module`, `--rtld`,
+ * `--table-base` and `--program-module` only exist on the IR pipeline, and the
+ * tool refuses them on direct with
+ *   `x64lang: --module/--rtld/--table-base describe IR loader metadata (D3)`
+ * (gap register B2, which keeps module emission IR-only, and A8 for
+ * `--program-module`: both open).  So a module install asks for `--backend=ir`
+ * and a whole-image program stays on the direct backend.  There is no silent
+ * fallback: an explicit `--backend=direct` on a module install is a usage
+ * error here, before any bytes are produced.
+ * ------------------------------------------------------------------------- */
+export const BACKENDS = ['ir', 'direct'];
+
+/** True when the task emits a wasm *module* (DSO rows / loader metadata). */
+export function isModuleTask(entry) {
+	return entry.kind === 'dso' || entry.moduleKind === 'program-module';
+}
+
+/** The backend a task needs when the user did not ask for one. */
+export function defaultBackend(entry) {
+	return isModuleTask(entry) ? 'ir' : 'direct';
+}
+
 /** The flags a DSO module is built with (canonical, hashed into the cache key). */
 export function moduleFlags(tableBase, extra = []) {
 	return [
@@ -611,12 +640,18 @@ export async function translateTask(task, ctx) {
 	const llPath = path.join(task.workDir, 'module.ll');
 	const outPath = path.join(task.workDir, 'module.c6wasm');
 	const clang = ctx.clang;
+	/* The backend is picked per task, not by x64lang's default: module emission
+	 * is IR-only (see "Backend selection"), a program stays direct.  A
+	 * `--backend=` smuggled through `--flags` is dropped here so the resolved
+	 * one is the only one on the command line (clang would reject it anyway). */
+	const backend = entry.backend || defaultBackend(entry);
+	const extraFlags = ctx.extraFlags.filter((f) => !/^--backend=/.test(f));
 
-	if (entry.kind === 'dso' || entry.moduleKind === 'program-module') {
-		const liftArgs = [task.elfPath, '-o', llPath];
+	if (isModuleTask(entry)) {
+		const liftArgs = [task.elfPath, `--backend=${backend}`, '-o', llPath];
 		if (entry.moduleKind === 'program-module') liftArgs.push('--program-module');
 		else liftArgs.push('--module', '--rtld');
-		liftArgs.push('--table-base', String(entry.tableBase), ...ctx.extraFlags);
+		liftArgs.push('--table-base', String(entry.tableBase), ...extraFlags);
 		const lifted = await runCommand(tool.path, liftArgs);
 		if (lifted.code !== 0) return { ok: false, stage: 'lift', detail: (lifted.err || lifted.out).trim() };
 		const linkArgs = [
@@ -628,15 +663,15 @@ export async function translateTask(task, ctx) {
 			...MODULE_LINK_EXPORTS.map((n) => `-Wl,--export-if-defined=${n}`),
 			'-DX64_RTLD=1', '-DX64_LINUX_ABI=1',
 			llPath, path.join(runtimeDir, 'x64_runtime.c'), path.join(runtimeDir, 'x64_rtld.c'),
-			...ctx.extraFlags, '-o', outPath,
+			...extraFlags, '-o', outPath,
 		];
 		const linked = await runCommand(clang, linkArgs);
 		if (linked.code !== 0) return { ok: false, stage: 'link', detail: (linked.err || linked.out).trim() };
 	} else {
-		const liftArgs = [task.elfPath, '-o', llPath];
+		const liftArgs = [task.elfPath, `--backend=${backend}`, '-o', llPath];
 		for (const dep of entry.deps || []) liftArgs.push('--lib', dep.elfPath);
 		for (const dir of entry.libDirs || []) liftArgs.push('--lib-path', dir);
-		liftArgs.push(...ctx.extraFlags);
+		liftArgs.push(...extraFlags);
 		const lifted = await runCommand(tool.path, liftArgs);
 		if (lifted.code !== 0) return { ok: false, stage: 'lift', detail: (lifted.err || lifted.out).trim() };
 		const linkArgs = [
@@ -646,7 +681,7 @@ export async function translateTask(task, ctx) {
 			'-Wl,--export=_start',
 			'-Wl,--allow-undefined', '-DX64_LINUX_ABI=1', '-DX64_ENABLE_FORK=1',
 			llPath, path.join(runtimeDir, 'x64_runtime.c'),
-			...ctx.extraFlags, '-o', outPath,
+			...extraFlags, '-o', outPath,
 		];
 		const linked = await runCommand(clang, linkArgs);
 		if (linked.code !== 0) return { ok: false, stage: 'link', detail: (linked.err || linked.out).trim() };
@@ -664,6 +699,7 @@ export async function stubTranslate(translator, task, ctx) {
 		elfSha256: task.entry.elfSha256,
 		kind: task.entry.kind,
 		moduleKind: task.entry.moduleKind || null,
+		backend: task.entry.backend || defaultBackend(task.entry),
 		flags: task.entry.flags,
 		tableBase: task.entry.tableBase,
 		outDir: task.workDir,
@@ -1372,6 +1408,7 @@ export async function install(options) {
 	const tableBases = new Map();
 	let nextTable = TABLE_BASE_STRIDE; /* slot 0..4095 is the process main window */
 	const tasks = [];
+	const directModules = [];
 	for (const c of candidates) {
 		const cls = classifyElf(c.parsed, c.path, referenced);
 		const entry = {
@@ -1436,8 +1473,30 @@ export async function install(options) {
 			if (entry.missingNeeded) { entry.failed = true; }
 			entry.flags = imageFlags(opts.flags);
 		}
+		/* The backend is a per-task decision (see "Backend selection"): a module
+		 * asks for `--backend=ir`, a whole-image program stays on direct.  An
+		 * explicit `--backend=direct` over a module is fatal — collected here so
+		 * the error names every module at once, before anything is written. */
+		entry.backend = opts.backend || defaultBackend(entry);
+		if (opts.backend === 'direct' && isModuleTask(entry)) directModules.push(entry);
+		/* Only an explicit backend that differs from the per-task default can
+		 * change the bytes, so only that enters the flags hash.  The default
+		 * module key stays exactly what it was before direct became x64lang's
+		 * default, which is what reuses every existing module cache entry. */
+		if (opts.backend && opts.backend !== defaultBackend(entry)
+			&& !entry.flags.includes(`--backend=${opts.backend}`)) {
+			entry.flags.push(`--backend=${opts.backend}`);
+		}
 		if (entry.failed) continue;
 		tasks.push({ c, entry, elfPath: c.path, workDir: null });
+	}
+	if (directModules.length) {
+		die(`--backend=direct cannot install ${directModules.length} module(s) ` +
+			`(${directModules.map((e) => e.path).join(', ')}): x64lang\'s direct emitter has no ` +
+			'--module/--rtld rows yet (docs/x64lang-gap-register.md B2, B6), so it rejects them with ' +
+			'"--module/--rtld/--table-base describe IR loader metadata (D3)" and the install would just ' +
+			'fail. Drop --backend=direct: module installs ask x64lang for --backend=ir automatically, ' +
+			'whole-image programs stay on direct.');
 	}
 	for (const p of prebuilt) {
 		const meta = p.artifact.module || {};
@@ -1466,6 +1525,8 @@ export async function install(options) {
 				provenance: p.provenance,
 				signerKeyId: p.provenance ? p.provenance.signerKeyId : null,
 				flags: ['--prebuilt', '--format=c6wasm'],
+				/* Nothing is translated; the backend column says so. */
+				backend: 'prebuilt',
 			},
 		});
 	}
@@ -1536,6 +1597,9 @@ export async function install(options) {
 					elfSha256: t.entry.elfSha256,
 					kind: t.entry.kind,
 					moduleKind: 'prebuilt',
+					/* Which x64lang code generator produced the bytes (see
+					 * "Backend selection"); `prebuilt` means none ran. */
+					backend: 'prebuilt',
 					flags: t.entry.flags,
 					tool: t.entry.tool,
 					toolVersion: t.entry.toolVersion,
@@ -1570,6 +1634,7 @@ export async function install(options) {
 				elfSha256: t.entry.elfSha256,
 				kind: t.entry.kind,
 				moduleKind: t.entry.moduleKind,
+				backend: t.entry.backend || defaultBackend(t.entry),
 				flags: t.entry.flags,
 				tool: t.entry.tool,
 				toolVersion: t.entry.toolVersion,
@@ -1636,6 +1701,10 @@ export async function install(options) {
 			insecure: prov.insecure !== false,
 			tool: t.entry.tool,
 			toolVersion: t.entry.toolVersion,
+			/* Which x64lang code generator built this module: `ir` for module
+			 * emission (DSO / --program-module), `direct` for a whole image,
+			 * `prebuilt` when the bytes came from a c6os-app/1 artifact. */
+			backend: r.meta.backend || t.entry.backend || defaultBackend(t.entry),
 			flags: [...t.entry.flags],
 			abi: r.meta.abi,
 			imports: [...r.meta.imports].sort(),
@@ -1862,6 +1931,13 @@ export async function install(options) {
 		entries: entries.length,
 		failed: failed.length,
 		modules: entries.length,
+		/* Which backend each module was actually translated with, so a plain
+		 * install is provably on direct and a DSO install on IR. */
+		backends: entries.reduce((acc, r) => {
+			const b = r.entry.backend || defaultBackend(r.entry);
+			acc[b] = (acc[b] || 0) + 1;
+			return acc;
+		}, {}),
 		moduleBytes: entries.reduce((n, r) => n + r.entry.size, 0),
 		jobs: opts.jobs,
 		firstRun: misses > 0,
@@ -1873,7 +1949,8 @@ export async function install(options) {
 		},
 		timeMs: Math.round(totalMs),
 	};
-	log(opts, `install: ${report.entries} module(s), ${report.failed} failed, ` +
+	const backendText = Object.entries(report.backends).map(([b, n]) => `${n} ${b}`).join(', ') || 'none';
+	log(opts, `install: ${report.entries} module(s) (${backendText}), ${report.failed} failed, ` +
 		`${report.moduleBytes} module byte(s), cache ${hits} hit / ${misses} miss ` +
 		`(${(report.cache.hitRate * 100).toFixed(1)}%), ${report.timeMs} ms, jobs=${opts.jobs}`);
 	return { manifest, report, outDir: path.resolve(opts.out) };
@@ -1891,6 +1968,15 @@ function firstLine(s) {
  * (`install <pkg> …`, `verify-installed <name> …`).  Both reach the same
  * option object, so scripts that predate the subcommands keep working.
  * ------------------------------------------------------------------------- */
+/** `--backend` is one of x64lang's two code generators; no "auto". */
+function checkBackend(value) {
+	if (!BACKENDS.includes(value)) {
+		die(`--backend must be ir or direct (got "${value}"): direct is x64lang's default ` +
+			'code generator, ir is the LLVM-IR pipeline that also emits DSO modules');
+	}
+	return value;
+}
+
 export function parseArgv(argv) {
 	const o = { flags: [], command: 'install' };
 	let start = 0;
@@ -1917,6 +2003,7 @@ export function parseArgv(argv) {
 		case '--verify-call': o.verifyCall = need(i, a); i += 1; break;
 		case '--target': o.target = need(i, a); i += 1; break;
 		case '--formats': o.formats = splitWords(need(i, a).replace(/,/g, ' ')); i += 1; break;
+		case '--backend': o.backend = checkBackend(need(i, a)); i += 1; break;
 		case '--package': o.package = need(i, a); i += 1; break;
 		case '--app-entry': o.appEntry = need(i, a); i += 1; break;
 		case '--firmware': o.firmware = need(i, a); i += 1; break;
@@ -1931,6 +2018,8 @@ export function parseArgv(argv) {
 		case '--json': o.json = true; break;
 		case '-h': case '--help': o.help = true; break;
 		default:
+			/* Also accept the x64lang spelling `--backend=ir`. */
+			if (a.startsWith('--backend=')) { o.backend = checkBackend(a.slice('--backend='.length)); break; }
 			if (a.startsWith('--')) die(`unknown option ${a}`);
 			positionals.push(a);
 		}
@@ -1951,7 +2040,8 @@ export function parseArgv(argv) {
 
 const USAGE = `usage: node tools/x64lang-install.mjs install <pkg> --out <dir>
    [--jobs N] [--cache <dir>] [--x64lang <path>] [--flags "..."]
-   [--target <name>] [--formats a,b] [--verify] [--verify-argv "a b c"]
+   [--target <name>] [--formats a,b] [--backend ir|direct] [--verify]
+   [--verify-argv "a b c"]
    [--verify-call SYM] [--firmware <out.c6img>] [--package <out.c6app>]
    [--app-entry <path>] [--translator <cmd>]
    [--signature-policy require|allow-unsigned|strict] [--trust-dir DIR]
@@ -1975,6 +2065,14 @@ const USAGE = `usage: node tools/x64lang-install.mjs install <pkg> --out <dir>
   --verify-call  call this DSO symbol through the shared table and record %rax
   --firmware  also write a c6os-x64-alpine-image/2 container with the modules
   --translator   run this stub instead of x64lang+clang (hermetic tests)
+  --backend      which x64lang code generator to use.  Omitted (the normal case),
+              the installer picks per module: DSOs and --program-module get
+              --backend=ir (the direct emitter has no --module/--rtld rows yet,
+              docs/x64lang-gap-register.md B2, B6) and whole-image programs get
+              --backend=direct, x64lang's default.  A DSO/module install with an
+              explicit --backend=direct is a usage error (exit 2), never a
+              silently broken artifact.  --backend=ir is the escape hatch for
+              comparing the two pipelines.
 
   signing (§8, SIGNING.md).  Every c6os-app/1 input is verified before unpack:
   the canonical manifest signature plus every artifact's format/path/sha256/size.

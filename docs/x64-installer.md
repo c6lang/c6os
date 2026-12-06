@@ -43,6 +43,7 @@ manifest.json           安装清单
 | `module` | `.c6wasm` 的相对路径 |
 | `elfSha256` | 输入 ELF 的内容哈希（缓存键） |
 | `tool` / `toolVersion` / `flags` | 翻译器身份与选项，缓存键的一部分 |
+| `backend` | 该模块实际用的 x64lang 代码生成器：`ir`（DSO/模块）、`direct`（整程序）、`prebuilt`（来自 c6os-app/1 产物，没跑翻译） |
 | `abi` | guest ABI 版本（内存/表/导入导出约定） |
 | `imports` | 该模块需要的 host 导入（`linux.syscall`、`__x64_host_*`） |
 | `verified` | 冒烟测试是否通过（可选） |
@@ -65,6 +66,29 @@ manifest.json           安装清单
 5. 运行时：loader 按 `path`/`soname` 查清单 → 读 `.c6wasm` →
    共享 memory/table 实例化 → `exec` 走 `_start`，`dlopen` 走
    `x64_rtld_register_module` + 重定位。
+
+## 后端选择（x64lang `--backend`）
+
+x64lang 默认后端是直出（`docs/x64lang-backend-default.md`），但直出后端**还没有
+模块行**：`--module`/`--rtld`/`--table-base` 与 `--program-module` 只在 IR 管线
+存在，直出会直接拒绝（`x64lang: --module/--rtld/--table-base describe IR loader
+metadata (D3)`；缺口登记见 `docs/x64lang-gap-register.md` 的 B2、B6 与 A8）。
+因此安装器按任务选后端，而不是靠 x64lang 的默认：
+
+| 任务 | 命令里的后端 |
+|---|---|
+| DSO（`--module --rtld`）、`--program-module` | `--backend=ir` |
+| 整程序镜像（`_start` + 导出 memory） | `--backend=direct` |
+| 预编译 c6wasm（c6os-app/1 产物） | 不翻译，`backend: prebuilt` |
+
+注：x64lang 有 `--program-module` 时（`probeTool` 探测，6b816fc 起）安装器就用它，
+所以真机上程序走的是 IR 的 program-module 路径；`direct` 那条见于没有
+`--program-module` 的工具所走的整镜像回退。
+
+**没有静默回退**：`--backend` 只在需要对照两条管线时显式传。`--backend=direct`
+配上需要模块的任务是用法错误（exit 2），报错里点名每个模块，绝不产出坏产物；
+`--backend=ir` 打整程序是逃生口，它只影响产物字节，所以只有「显式且与默认不同」
+的后端才进 `flags` 哈希（默认路径的缓存键与切换前完全一致，已有模块缓存照常命中）。
 
 ## 与现有机制的接口
 

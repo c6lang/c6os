@@ -12,6 +12,8 @@
 | `--backend=ir` | 旧管线（lift → `.ll` → clang/wasm-opt），永远可用 |
 | `X64LANG_BACKEND` | 覆盖默认值，只接受 `direct` / `ir`（`auto` 已删除，传了即用法错误） |
 | `--soft-mmu` | **两个后端都接受**（direct 不再 1:1 映射：它把窗口表写进产物，见 `docs/x64lang-docker-guest.md` §3.1） |
+| 模块发射（`--module`/`--rtld`/`--table-base`、`--program-module`） | **只有 IR 路径**。直出后端还没有模块行，传了报 `x64lang: --module/--rtld/--table-base describe IR loader metadata (D3)` 并非 0 退出（`docs/x64lang-gap-register.md` B2/B6、A8） |
+| `tools/x64lang-install.mjs` | 按任务选后端：DSO/模块 → `--backend=ir`，整程序 → `--backend=direct`；`--backend=direct` 配模块任务是用法错误（exit 2），不静默回退（`docs/x64-installer.md`「后端选择」） |
 
 `--stats` 增加 `backend=direct`、`direct_functions=`、`direct_insns=`、
 `unsupported_insns=`（默认模式下恒为 0，否则已经报错退出）。
@@ -49,7 +51,12 @@
   direct（`--backend=direct --soft-mmu --lift-all`，一条命令，无 LLVM/wasm-ld），
   `busybox echo hello` → `hello`（`--argv` 在构建期烘进初始栈），405 applet 全绿；
   `tools/x64lang-parity.mjs` 与 `tools/x64-docker-guest.args.test.mjs` 都以
-  direct 为默认，且不再接受 `auto`。
+  direct 为默认，且不再接受 `auto`；
+- 安装器（`tools/x64lang-install.test.mjs`）：DSO 安装必须显式要
+  `--backend=ir`（Alpine musl DSO 那条真机用例）；整镜像回退（工具没有
+  `--program-module`）仍是 direct，有 `--program-module` 时程序走 IR 的模块路径；
+  `--backend=direct` 配 DSO 必须 exit 2 并点名模块，而不是写出坏产物——这是
+  直出成为默认后端时唯一需要把翻译命令改回 IR 的地方。
 
 ## 5. 风险与对策
 
