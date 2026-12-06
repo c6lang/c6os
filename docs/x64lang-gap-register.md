@@ -15,15 +15,15 @@
 
 | # | 缺口 | 影响 | 状态 |
 |---|---|---|---|
-| A1 | shifts/rotates（`shl/shr/sar/rol/ror/rcl/rcr`，含 `cl` 变体与 flags） | 几乎所有真实程序 | open |
-| A2 | `mul`/`imul`/`div`/`idiv` 的 helper 形态（64-bit、单操作数、flags 副作用） | busybox 算术、`expr`/`awk` | open |
+| A1 | shifts/rotates（`shl/shr/sar/rol/ror/rcl/rcr`，含 `cl` 变体与 flags） | 几乎所有真实程序 | open — busybox 直出 lift 的第一个报错就是它：`0x40105f [48 c1 ee 3f] shr` |
+| A2 | `mul`/`imul`/`div`/`idiv` 的 helper 形态（64-bit、单操作数、flags 副作用） | busybox 算术、`expr`/`awk` | open（ALU 单元已实现，尚未接进 `lower.c6`） |
 | A3 | `adc`/`sbb`/`pushf`/`popf`（进位链与 flags 往返） | 大数运算、`printf`/`awk` | open |
 | A4 | `xchg`、`cmpxchg`、`bt/bts/btr/btc`、`xadd` | busybox 原子/位操作 | open |
 | A5 | SSE 族（packed FP、`movups/movaps`、`cvt*`、`cmpps`、shuffle、`pxor` 等） | busybox 的 `printf` 浮点、`sort`、`awk` | open（D1 只做了 `f2 0f 2d`） |
 | A6 | 字符串指令（`movs/stos/lods/scas/cmps`，`rep` 前缀） | `memcpy`/`strlen`/`cat`/`grep` | open |
-| A7 | 间接调用目标发现（`call *reg`/`call *mem`、跳转表） | 函数指针、`qsort`、`awk` | open |
+| A7 | 间接调用目标发现（`call *reg`/`call *mem`、跳转表） | 函数指针、`qsort`、`awk` | closed (x64lang d66bd46：绝对跳转表/立即数函数指针已 seed，fnpsave/jtabs 差分过) |
 | A8 | `--program-module` 与 direct 的组合（入口/ argv/表布局） | 默认后端切换 | open（program-module 合并后验证） |
-| A9 | `auto` 覆盖扫描与 direct+fallback 混排 | 默认后端 | open |
+| A9 | ~~auto 覆盖扫描~~ → 已改为「默认 direct、未覆盖即报错」（x64lang 42475ad） | 默认后端 | closed |
 
 ## B. 语义/运行时缺口（IR 路径同样存在）
 
