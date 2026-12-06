@@ -1,0 +1,348 @@
+#!/usr/bin/env node
+/*
+ * x64-docker-guest.args.test.mjs — hermetic gate for the x64lang backend
+ * wiring in tools/x64-docker-guest.mjs.
+ *
+ * x64lang main (42475ad, docs/x64lang-backend-default.md) made the direct
+ * wasm encoder the default and made `--soft-mmu` an IR-only flag:
+ *
+ *   x64lang: --soft-mmu only exists on the IR path; the direct backend maps
+ *            guest addresses 1:1 (D5)
+ *
+ * So the guest tool must (1) default to direct, (2) pass `--backend=<v>` to
+ * x64lang on both paths, (3) pass `--soft-mmu` on the IR path ONLY, and
+ * (4) classify a failed x64lang run instead of always pointing at
+ * stripped-entry.patch.
+ *
+ * This suite needs no docker, no x64lang and no wasm toolchain: it imports the
+ * exported argv builders / backend resolver / hint classifier, reads the
+ * source for the wiring guard, and runs `--help` once.
+ *
+ * Coverage:
+ *   1. direct argv: `--backend=direct`, no `--soft-mmu`, no `--lift-all`;
+ *   2. ir argv: `--backend=ir`, `--lift-all`, `--soft-mmu`, libs/paths;
+ *   3. the two vectors differ only in the backend flag and the IR-only flags;
+ *   4. backend precedence: --backend > $X64LANG_BACKEND > direct;
+ *   5. invalid values (flag and env) are usage errors; env mirrors x64lang and
+ *      refuses `auto`, while the flag keeps `auto` for tools/x64lang-parity.mjs;
+ *   6. hint classification for all five classes from captured/documented
+ *      stderr fixtures;
+ *   7. `--help` states the default, the IR escape hatch and the D5 limit;
+ *   8. the tool actually calls the builders (no literal `--soft-mmu` left).
+ *
+ * Success ends with exactly: PASS <n> checks
+ */
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const TOOL = path.join(HERE, 'x64-docker-guest.mjs');
+
+const M = await import(pathToFileURL(TOOL).href);
+const {
+	BACKEND_DEFAULT,
+	BACKEND_MODES,
+	HINT_CLASSES,
+	classifyX64langFailure,
+	parseArgs,
+	resolveBackend,
+	x64langDirectArgs,
+	x64langIrArgs,
+} = M;
+
+let checks = 0;
+let failures = 0;
+
+function check(name, cond, detail = '') {
+	checks++;
+	if (cond) {
+		console.log(`ok   ${name}${detail ? `  (${detail})` : ''}`);
+	} else {
+		failures++;
+		console.error(`FAIL ${name}${detail ? `: ${detail}` : ''}`);
+	}
+	return !!cond;
+}
+
+function throwsUsage(fn) {
+	try {
+		fn();
+		return null;
+	} catch (err) {
+		return err?.code ?? String(err?.message ?? err);
+	}
+}
+
+function onlyIn(a, b) {
+	const rest = b.slice();
+	return a.filter((item) => {
+		const at = rest.indexOf(item);
+		if (at === -1) return true;
+		rest.splice(at, 1);
+		return false;
+	});
+}
+
+/* ------------------------------------------------ 1/2/3. argv matrices ---- */
+
+const ELF = '/w/rootfs/bin/busybox';
+const OUT = '/w/guest.wasm';
+const direct = x64langDirectArgs({ elf: ELF, out: OUT });
+const ir = x64langIrArgs({ elf: ELF, out: OUT });
+
+check(
+	'direct argv is exactly [elf, --backend=direct, -o, out, --stats]',
+	JSON.stringify(direct) === JSON.stringify([ELF, '--backend=direct', '-o', OUT, '--stats']),
+	JSON.stringify(direct)
+);
+check('direct argv contains --backend=direct', direct.includes('--backend=direct'));
+check(
+	'direct argv contains NO --soft-mmu',
+	!direct.some((a) => a === '--soft-mmu' || a.startsWith('--soft-mmu')),
+	JSON.stringify(direct)
+);
+check('direct argv contains NO --lift-all (it is not a lift)', !direct.includes('--lift-all'));
+check(
+	'ir argv contains --backend=ir',
+	ir.includes('--backend=ir'),
+	JSON.stringify(ir)
+);
+check('ir argv contains --lift-all', ir.includes('--lift-all'));
+check('ir argv contains --soft-mmu', ir.includes('--soft-mmu'));
+check('ir argv never contains --backend=direct', !ir.includes('--backend=direct'));
+
+/* Same elf and out, so the difference is exactly the backend selector plus the
+ * IR-only flags -- nothing else. */
+const directOnly = onlyIn(direct, ir);
+const irOnly = onlyIn(ir, direct);
+check(
+	'the two argv vectors differ only in the backend flag and IR-only flags',
+	JSON.stringify(directOnly) === JSON.stringify(['--backend=direct']) &&
+		JSON.stringify(irOnly) === JSON.stringify(['--backend=ir', '--lift-all', '--soft-mmu']),
+	`direct-only=${JSON.stringify(directOnly)} ir-only=${JSON.stringify(irOnly)}`
+);
+
+const irLibs = x64langIrArgs({ elf: ELF, out: OUT, libs: ['/lib/libc.so.6'], libPaths: ['/lib'] });
+check(
+	'ir argv carries --lib/--lib-path in order',
+	JSON.stringify(irLibs) ===
+		JSON.stringify([ELF, '--backend=ir', '--lift-all', '--soft-mmu', '--lib', '/lib/libc.so.6', '--lib-path', '/lib', '-o', OUT, '--stats']),
+	JSON.stringify(irLibs)
+);
+check(
+	'builders omit --stats when asked',
+	!x64langDirectArgs({ elf: ELF, out: OUT, stats: false }).includes('--stats') &&
+		!x64langIrArgs({ elf: ELF, out: OUT, stats: false }).includes('--stats')
+);
+check('direct is the documented default', BACKEND_DEFAULT === 'direct' && BACKEND_MODES.includes('direct') && BACKEND_MODES.includes('ir'));
+
+/* ------------------------------------------- 4/5. backend precedence ------ */
+
+const DEFAULT = resolveBackend(null, {});
+check(
+	'no flag, no env -> direct/default',
+	DEFAULT.backend === 'direct' && DEFAULT.source === 'default',
+	JSON.stringify(DEFAULT)
+);
+
+const FROM_ENV = resolveBackend(null, { X64LANG_BACKEND: 'ir' });
+check(
+	'no flag, X64LANG_BACKEND=ir -> ir/env',
+	FROM_ENV.backend === 'ir' && FROM_ENV.source === 'env',
+	JSON.stringify(FROM_ENV)
+);
+
+const ENV_TRIMMED = resolveBackend(undefined, { X64LANG_BACKEND: '  DIRECT ' });
+check(
+	'env is trimmed and lowercased -> direct/env',
+	ENV_TRIMMED.backend === 'direct' && ENV_TRIMMED.source === 'env',
+	JSON.stringify(ENV_TRIMMED)
+);
+
+const FLAG_WINS_IR = resolveBackend('ir', { X64LANG_BACKEND: 'direct' });
+check(
+	'--backend ir beats X64LANG_BACKEND=direct',
+	FLAG_WINS_IR.backend === 'ir' && FLAG_WINS_IR.source === 'flag',
+	JSON.stringify(FLAG_WINS_IR)
+);
+
+const FLAG_WINS_DIRECT = resolveBackend('direct', { X64LANG_BACKEND: 'ir' });
+check(
+	'--backend direct beats X64LANG_BACKEND=ir',
+	FLAG_WINS_DIRECT.backend === 'direct' && FLAG_WINS_DIRECT.source === 'flag',
+	JSON.stringify(FLAG_WINS_DIRECT)
+);
+
+check(
+	'empty X64LANG_BACKEND counts as unset -> default direct',
+	resolveBackend(null, { X64LANG_BACKEND: '' }).backend === 'direct'
+);
+
+const envAuto = throwsUsage(() => resolveBackend(null, { X64LANG_BACKEND: 'auto' }));
+check(
+	'X64LANG_BACKEND=auto is a usage error (x64lang refuses auto too)',
+	envAuto === 'EUSAGE',
+	String(envAuto)
+);
+
+const badFlag = throwsUsage(() => resolveBackend('wasm', {}));
+check('--backend=wasm is a usage error', badFlag === 'EUSAGE', String(badFlag));
+
+const legacyAuto = resolveBackend('auto', {});
+check(
+	'--backend=auto still resolves (legacy fallback for tools/x64lang-parity.mjs)',
+	legacyAuto.backend === 'auto' && legacyAuto.source === 'flag',
+	JSON.stringify(legacyAuto)
+);
+
+/* parseArgs validates the flag eagerly but leaves the env/default to
+ * buildGuest(), so `backend === null` means "resolve later". */
+check('parseArgs leaves an absent --backend unresolved', parseArgs(['--elf', 'x']).backend === null);
+check('parseArgs accepts --backend=ir', parseArgs(['--elf', 'x', '--backend=ir']).backend === 'ir');
+check('parseArgs accepts --backend direct', parseArgs(['--elf', 'x', '--backend', 'direct']).backend === 'direct');
+check('parseArgs accepts --backend=auto (legacy)', parseArgs(['--elf', 'x', '--backend=auto']).backend === 'auto');
+const emptyFlag = throwsUsage(() => resolveBackend('', {}));
+check('an empty --backend= is a usage error, not a silent default', emptyFlag === 'EUSAGE', String(emptyFlag));
+const parseBad = throwsUsage(() => parseArgs(['--elf', 'x', '--backend=bogus']));
+check('parseArgs rejects --backend=bogus before any work', parseBad === 'EUSAGE', String(parseBad));
+
+/* ------------------------------------------------ 6. hint classification -- */
+
+/* (a) stripped-entry / IFUNC synthesis needed.
+ * Sample: docs/x64lang-dynamic-linking.md §"下一个缺口：stripped ELF 入口". */
+const STRIPPED_STDERR = 'x64lang: entry point is not the start of a sized function at 0x6ed1';
+const stripped = classifyX64langFailure(STRIPPED_STDERR, { backend: 'ir' });
+check('(a) stripped-entry sample is classified stripped-entry', stripped.class === HINT_CLASSES.STRIPPED, stripped.class);
+check(
+	'(a) hint names tools/x64lang/patches/stripped-entry.patch',
+	stripped.hints.some((h) => h.includes('tools/x64lang/patches/stripped-entry.patch')),
+	JSON.stringify(stripped.hints)
+);
+check(
+	'(a) the diagnostic line is kept untouched',
+	stripped.diagnostic === STRIPPED_STDERR,
+	JSON.stringify(stripped.diagnostic)
+);
+
+/* (b) --soft-mmu rejected by the direct backend.
+ * Sample: verbatim from the failure this change fixes (x64lang 42475ad). */
+const SOFT_MMU_STDERR = 'x64lang: --soft-mmu only exists on the IR path; the direct backend maps guest addresses 1:1 (D5)';
+const softMmu = classifyX64langFailure(SOFT_MMU_STDERR, { backend: 'direct' });
+check('(b) soft-mmu rejection is classified soft-mmu-direct', softMmu.class === HINT_CLASSES.SOFT_MMU, softMmu.class);
+check(
+	'(b) hint says direct has no MMU model yet (D5)',
+	softMmu.hints.some((h) => /no soft-MMU model yet/i.test(h) && /D5/.test(h)),
+	JSON.stringify(softMmu.hints)
+);
+check(
+	'(b) hint suggests --backend=ir',
+	softMmu.hints.some((h) => h.includes('--backend=ir')),
+	JSON.stringify(softMmu.hints)
+);
+check(
+	'(b) a --backend=direct failure never gets the stripped-entry hint',
+	!softMmu.hints.some((h) => /stripped-entry\.patch/.test(h)),
+	JSON.stringify(softMmu.hints)
+);
+
+/* (c) unsupported instruction from the direct encoder.
+ * Sample: the diagnostic format documented in docs/x64lang-backend-default.md §1
+ * (`<elf>: <addr> [<bytes>] <insn> unsupported by the direct backend`). */
+const INSN_STDERR = 'x64lang: /bin/busybox: 0x413a72 [66 0f 38 dc] aesenc unsupported by the direct backend';
+const insn = classifyX64langFailure(INSN_STDERR, { backend: 'direct' });
+check('(c) unsupported instruction is classified unsupported-instruction', insn.class === HINT_CLASSES.UNSUPPORTED_INSN, insn.class);
+check(
+	'(c) hint is exactly "use --backend=ir to fall back until the instruction is covered"',
+	JSON.stringify(insn.hints) === JSON.stringify(['use --backend=ir to fall back until the instruction is covered']),
+	JSON.stringify(insn.hints)
+);
+check(
+	'(c) diagnostic keeps the address/bytes/insn line untouched',
+	insn.diagnostic === INSN_STDERR,
+	JSON.stringify(insn.diagnostic)
+);
+
+/* (d) dynamic ELF / PT_INTERP.
+ * Sample: verbatim from docs/x64lang-dynamic-linking.md (the DT_RELR report). */
+const DYNAMIC_STDERR = [
+	'x64lang: .../bin/busybox: DT_RELR is not supported;',
+	'         relink with -Wl,-z,nopack-relative-relocs',
+].join('\n');
+const dynamic = classifyX64langFailure(DYNAMIC_STDERR, { backend: 'ir' });
+check('(d) DT_RELR sample is classified dynamic-elf', dynamic.class === HINT_CLASSES.DYNAMIC, dynamic.class);
+check(
+	'(d) hint says the runtime has no dynamic loader',
+	dynamic.hints.some((h) => /no dynamic loader/i.test(h)),
+	JSON.stringify(dynamic.hints)
+);
+check(
+	'(d) hint points at docs/x64lang-dynamic-linking.md',
+	dynamic.hints.some((h) => h.includes('docs/x64lang-dynamic-linking.md')),
+	JSON.stringify(dynamic.hints)
+);
+check(
+	'(d) both captured stderr lines survive in the diagnostic',
+	dynamic.diagnostic.split('\n').length === 2 &&
+		dynamic.diagnostic.split('\n')[1].includes('nopack-relative-relocs'),
+	JSON.stringify(dynamic.diagnostic)
+);
+const ptInterp = classifyX64langFailure(
+	'x64lang: /bin/app: PT_INTERP /lib64/ld-linux-x86-64.so.2: no interpreter in the wasm runtime',
+	{ backend: 'ir' }
+);
+check('(d) a PT_INTERP line is classified dynamic-elf too', ptInterp.class === HINT_CLASSES.DYNAMIC, ptInterp.class);
+
+/* (e) anything else gets no speculative hint. */
+const unknown = classifyX64langFailure('x64lang: internal error: out of memory', { backend: 'ir' });
+check('(e) unknown failure is classified unknown', unknown.class === HINT_CLASSES.UNKNOWN, unknown.class);
+check('(e) unknown failure gets NO hint at all', unknown.hints.length === 0, JSON.stringify(unknown.hints));
+const empty = classifyX64langFailure('', { backend: 'direct' });
+check(
+	'(e) empty stderr is unknown with no diagnostic and no hint',
+	empty.class === HINT_CLASSES.UNKNOWN && empty.hints.length === 0 && empty.diagnostic === '',
+	JSON.stringify(empty)
+);
+
+/* ------------------------------------------------ 7. --help documents it -- */
+
+const help = spawnSync(process.execPath, [TOOL, '--help'], { encoding: 'utf8' });
+const helpText = String(help.stdout || '');
+check('--help exits 0', help.status === 0, `exit ${help.status}`);
+check('--help names --backend <direct|ir>', /--backend <direct\|ir>/.test(helpText));
+check('--help states the default is direct', /default direct/i.test(helpText));
+check('--help documents --backend=ir as the old pipeline', /--backend=ir/.test(helpText) && /old pipeline/.test(helpText));
+check('--help states the direct path cannot take --soft-mmu yet', /--soft-mmu/.test(helpText) && /D5/.test(helpText));
+check(
+	'--help documents the flag > env > default precedence',
+	/X64LANG_BACKEND/.test(helpText) && /Precedence/i.test(helpText)
+);
+
+/* ---------------------------------------------- 8. the wiring is real ----- */
+
+const source = fs.readFileSync(TOOL, 'utf8');
+const softMmuLiterals = source.match(/'--soft-mmu'/g) || [];
+check(
+	'exactly one literal --soft-mmu exists (inside the ir builder)',
+	softMmuLiterals.length === 1,
+	`${softMmuLiterals.length} literal(s)`
+);
+check('buildGuest builds the direct argv with x64langDirectArgs()', /x64langDirectArgs\(\{/.test(source));
+check('buildGuest builds the lift argv with x64langIrArgs()', /x64langIrArgs\(\{/.test(source));
+check(
+	'the old always-stripped direct hint is gone',
+	!source.includes('a stripped ELF is IR-only today')
+);
+check(
+	'the old unconditional lift hints are gone',
+	!source.includes('check that the ELF entry is a sized function and the binary is a supported static ELF64')
+);
+
+/* ---------------------------------------------------------------- finish -- */
+
+if (failures > 0) {
+	console.error(`FAIL ${failures}/${checks} checks`);
+	process.exit(1);
+}
+console.log(`PASS ${checks} checks`);

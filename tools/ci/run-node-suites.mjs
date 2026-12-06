@@ -161,6 +161,16 @@ const SUITES = [
 			'runner --list/--dry-run interfaces (no docker, no wasm)',
 	},
 	{
+		id: 'guest-args',
+		file: 'tools/x64-docker-guest.args.test.mjs',
+		args: [],
+		why: 'x64-docker-guest backend wiring: the direct/ir x64lang argv (--backend=direct ' +
+			'vs --backend=ir --lift-all --soft-mmu, so --soft-mmu never reaches the direct ' +
+			'backend), --backend > $X64LANG_BACKEND > direct precedence, and the failure-hint ' +
+			'classes (stripped-entry, soft-mmu/D5, unsupported instruction, dynamic ELF, none) ' +
+			'from stderr fixtures (no docker, no x64lang, no wasm toolchain)',
+	},
+	{
 		id: 'c6app-sign',
 		file: 'tools/c6app-sign.test.mjs',
 		args: [],
