@@ -126,7 +126,49 @@ chunked 响应走不确定型；以及进度开销 < 5 %。
 - `window.__C6OS.load.state()` / `.retry(id)` / `.fetchProbe(url)`：
   快照、手动重试、跑一次任意 URL 的流式测量（用于不确定型）。
 
-## 7. 已知限制
+## 7. 已解压资源不再每次刷新重解压（OPFS 缓存）
+
+`build/uya-agent-tui.wasm.gz` 是 15.7 MB 传输、172.9 MB 解压后的
+`DecompressionStream` 结果，且对同一份资源字节完全确定：每次刷新重下 + 重解压
+都是纯浪费（用户报的 `附加资源 (uya-agent gz) 15.0 MB · 1.58 s` /
+`解压 uya-agent (inflate) 124.7 MB / 164.9 MB · 430.3 MB/s`）。现在：
+
+- `web/agent-cache.mjs` 把**解压后**的模块写进 OPFS（目录 `c6os-agents/`，
+  文件 `agent-<key>.wasm`，`index.json` 最后写，形状与 `image-cache.mjs` 一致），
+  一行记录 `{ key, url, gzSha256, gzBytes, size, inflateMs, etag,
+  lastModified, at }`；
+- `adapter.mjs` 的 `lookupCachedGzip()` / `storeCachedGzip()` 是唯一的投递
+  策略，`loadWasmAsset()`（Node/Worker）和 `worker.js` 的 `loadAgentAsset()`
+  共用它。命中判断**在取 body 之前**：先读小索引，只有存在行时才发一次
+  `HEAD`（`cache:'no-cache'`，几百字节）比对 `etag` /
+  `last-modified` / gzip 长度；一致 → **不下载 15.7 MB、不解压**，直接从磁盘
+  读回 172.9 MB。冷缓存一次 `HEAD` 都不发（`has()` 为假就直接取）；
+- URL 不是内容寻址的，所以“同 URL 换了资源”（部署）必须是 miss：行里记着
+  gzip 的 SHA-256 与长度，加上 HTTP 校验器，任一不一致即作废，**部署后绝不
+  可能加载旧 agent**；gzip body 依旧 `cache:'no-store'`（浏览器 HTTP 缓存里
+  的 body 可能属于上一次部署），靠 OPFS 行 + `HEAD` 校验快；
+- miss 时照旧取一次、解压一次，然后 best-effort 写入；OPFS 不可用/写失败时
+  不写缓存，行为与改动前逐字节一致（页面必须能启动）；
+- 只保留最新的 1 行（`maxEntries = 1`，一个模块就 172.9 MB），
+  `AGENT_CACHE_VERSION` 变更即驱逐旧行而不是加载它。
+- 首次写入**不阻塞启动**（`void storeCachedGzip(...)`，不然首个冷启动要多等
+  173 MB 落盘）。代价是冷启动后一秒内立刻刷新那次可能仍 miss（写入还没
+  完成，Chromium 的 `createWritable()` 在 close 时才原子换入，所以打断不会
+  破坏上一份好文件）；在页面停留几秒后的刷新必定命中。真实浏览器（Chromium
+  138，Worker 上下文，跨进程同一 profile）实测：首次 `GET` + `HEAD`（inflated
+  一次）→ 第二次只有 `HEAD`，`inflates=0`、字节一致。
+
+`wasmAssetLoad` 的口径：`gzipCacheHits` / `gzipFetchSkipped` /
+`gzipCacheBytes` / `gzipInflateSavedMs` 是省下的部分，`gzipInflates` /
+`gzipInflateMs` / `gzipBytes` 是真正花掉的，`gzipCacheMisses` /
+`gzipCacheErrors` 说明为什么没命中。
+
+测试：`node web/x64-alpine/tests/check-agent-cache-node.mjs`（假 OPFS + 按
+方法计数的假 `fetch`，不需要浏览器）。它证明：首次加载 GET=1 / inflate=1；
+第二次加载 **GET=0（只 1 次 HEAD）/ inflate=0，字节完全一致**；同 URL 换资源
+= miss 且不返回旧字节；OPFS 不可用仍能启动。
+
+## 8. 已知限制
 
 - 编译阶段无法细分（wasm 编译是一次调用），只能给实测总 ms；
 - 浏览器透明解压的 gzip 响应没有可信的“压缩前大小”，这类资源天然属于

@@ -393,6 +393,9 @@ export class LoadProgressUi {
 		this.phaseId = 'prepare';
 		this.finished = false;
 		this.error = null;
+		/* Last overlay notice (the loading-screen ^C carries one, see
+		 * decideInterrupt at the end of this module).  Empty by default. */
+		this.noticeText = '';
 		this.phases = phases.map((phase) => ({
 			id: phase.id, label: phase.label, kind: phase.kind,
 			state: 'pending', ms: null,
@@ -775,6 +778,7 @@ export class LoadProgressUi {
 				};
 			}),
 			error: this.error ? { ...this.error } : null,
+			notice: this.noticeText || '',
 			visible: this.visible,
 			startedAt: Math.round(this.startedAt),
 			elapsedMs: Math.round(elapsedMs),
@@ -791,4 +795,126 @@ export class LoadProgressUi {
 		this._flush();
 		return this._publish();
 	}
+
+	/* One honest line under the phase list: what the page did with a keystroke
+	 * that could not be delivered yet (see decideInterrupt below).  Only the
+	 * newest notice is kept, so pressing ^C ten times on the loading screen
+	 * says one thing once.  Never throws: a notice may not stop a boot. */
+	notice(text) {
+		this.noticeText = String(text || '');
+		if (!this.root) return this.noticeText;
+		try {
+			if (!this._noticeEl) {
+				this._noticeEl = el('div', 'boot-notice');
+				const foot = this.root.querySelector('.boot-foot');
+				const host = foot && foot.parentNode ? foot.parentNode : this.root;
+				if (foot && foot.nextSibling) host.insertBefore(this._noticeEl, foot.nextSibling);
+				else host.appendChild(this._noticeEl);
+			}
+			this._noticeEl.textContent = this.noticeText;
+			this._noticeEl.hidden = !this.noticeText;
+		} catch { /* DOM-less renderer */ }
+		return this.noticeText;
+	}
+}
+
+/* ---- what a `^C` means while the page is still loading --------------------
+ *
+ * `^C` has to get the user back to a prompt (page.js escalateInterrupt), and
+ * the one case where only a restart can honour it is a guest that spins
+ * without ever making a syscall: the byte stays in the IN ring because no host
+ * code runs.  page.js therefore escalates a still-queued `^C` to a restart
+ * after a grace period *and* a frozen worker heartbeat.
+ *
+ * That reasoning collapses while the page is still loading.  A worker that is
+ * fetching, inflating or instantiating has a legitimately frozen heartbeat --
+ * it is busy, not spinning -- the guest is not at a prompt, and a byte that
+ * was queued then cannot have been read by anyone.  Restarting there throws
+ * away exactly the download/decompress work the user is watching (the report:
+ * "ctrl+c 就重启了" on the loading screen).  So while loading, a `^C` is
+ * *swallowed*: the ring is cleared so the byte cannot turn into a surprise
+ * SIGINT for the shell later, one notice says so, and nothing restarts.
+ *
+ * Why swallow and not "cancel the load": cancelling the boot from a keystroke
+ * would be a new, destructive action the user did not ask for -- the loading
+ * screen has no cancel affordance, the overlay is not a prompt, and a `^C`
+ * meant to stop a command cannot be aimed at a boot that has not started a
+ * command yet.  Dropping the byte is the same rule the first boot has always
+ * had ("keystrokes are refused until the prompt exists"), now stated out loud
+ * and extended to restarts, where the overlay has already been dismissed.
+ *
+ * The decision is kept here, as one pure function, because load-progress.mjs
+ * is the only page module that can be imported under Node (it touches the DOM
+ * only when constructed with a real root): check-load-interrupt-node.mjs
+ * drives these three cases without a browser.
+ */
+export const LOAD_INTERRUPT_NOTICE =
+	'^C 已忽略：镜像还在加载（下载 / 解压 / 实例化），加载不会被 ^C 中断，客机也不会重启；' +
+	'加载完、出现提示符后 ^C 照常送达。';
+
+export const INTERRUPT_ACTION = Object.freeze({
+	NONE: 'none',
+	SWALLOW: 'swallow',
+	RESTART: 'restart',
+});
+
+export const INTERRUPT_NOTICE = Object.freeze({
+	LOAD_DROPPED: 'load-interrupt-dropped',
+	UNDELIVERABLE: 'interrupt-undeliverable',
+});
+
+/* probe:
+ *   loading         no interactive prompt yet: the loader owns the screen
+ *                   (page.js: not pageReady, or the guest has not reached
+ *                   'running' + its first prompt byte)
+ *   ready           the page can restart the guest at all (pageReady && worker)
+ *   interruptQueued an unconsumed 0x03 is still sitting in the IN ring
+ *   queued          how many bytes the ring holds (for the honest count)
+ *   guestRunning    GUEST_STATE === 1 (the SAB's own truth)
+ *   waitedMs        now - max(lastBeatAt, interruptSeenAt): the grace base
+ *   graceMs         INTERRUPT_GRACE_MS from the page
+ *   noticed         the loading notice was already emitted for this boot
+ *
+ * Returns { action, reason, clearInput, notice }:
+ *   action      'none' | 'swallow' | 'restart'
+ *   clearInput  drop everything queued in the IN ring (swallow only)
+ *   notice      a stable notice id, or null when nothing new should be said
+ */
+export function decideInterrupt(probe = {}) {
+	const {
+		loading = false,
+		ready = false,
+		interruptQueued = false,
+		guestRunning = false,
+		waitedMs = 0,
+		graceMs = 1000,
+		noticed = false,
+	} = probe || {};
+	if (interruptQueued !== true) {
+		return { action: INTERRUPT_ACTION.NONE, reason: 'no-interrupt', clearInput: false, notice: null };
+	}
+	/* Loading wins over every other rule: a frozen beat here is the loader
+	 * working, not a guest refusing to read. */
+	if (loading === true) {
+		return {
+			action: INTERRUPT_ACTION.SWALLOW,
+			reason: 'load-no-prompt',
+			clearInput: true,
+			notice: noticed === true ? null : INTERRUPT_NOTICE.LOAD_DROPPED,
+		};
+	}
+	if (ready !== true) {
+		return { action: INTERRUPT_ACTION.NONE, reason: 'not-ready', clearInput: false, notice: null };
+	}
+	const waited = Number.isFinite(waitedMs) ? Math.max(0, waitedMs) : 0;
+	const grace = Number.isFinite(graceMs) ? Math.max(0, graceMs) : 0;
+	if (guestRunning === true && waited >= grace) {
+		return {
+			action: INTERRUPT_ACTION.RESTART,
+			reason: INTERRUPT_NOTICE.UNDELIVERABLE,
+			clearInput: false,
+			notice: INTERRUPT_NOTICE.UNDELIVERABLE,
+		};
+	}
+	return { action: INTERRUPT_ACTION.NONE, reason: 'grace-not-elapsed', clearInput: false, notice: null };
 }

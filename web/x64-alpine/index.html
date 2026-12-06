@@ -189,6 +189,12 @@
 	.boot-num { color: #66707f; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 	.boot-assets li.done .boot-num { color: #7fbf9f; }
 	.boot-foot { margin-top: 10px; color: #66707f; }
+	/* One line about a keystroke the loader refused, e.g. a `^C` pressed while
+	 * the page is still loading (page.js checkLiveness / load-progress.mjs
+	 * decideInterrupt).  It is a statement, not an error: the boot keeps
+	 * going, and the colour says so. */
+	.boot-notice { margin-top: 10px; padding: 6px 10px; border-left: 3px solid #e5e510; background: #1c1c12; color: #e8e6b0; }
+	.boot-notice[hidden] { display: none; }
 	.boot-error {
 		margin-top: 14px;
 		padding: 10px 12px;

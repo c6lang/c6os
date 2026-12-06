@@ -39,6 +39,23 @@ const LOG_DIR = path.join(REPO, 'build', 'ci-suites');
  * tree fails in seconds. */
 const SUITES = [
 	{
+		id: 'image-cache',
+		file: 'web/x64-alpine/tests/image-cache.test.mjs',
+		args: [],
+		why: 'OPFS firmware cache: put/last/get/clear roundtrip, pruning, quota fallback, ' +
+			'schema/format eviction, and the Worker start-message decision — a reload must ' +
+			'never inflate a cached .c6img.gz again (fake OPFS, no browser)',
+	},
+	{
+		id: 'agent-cache',
+		file: 'web/x64-alpine/tests/check-agent-cache-node.mjs',
+		args: [],
+		why: 'OPFS wasm-asset cache: first load fetches + inflates the gz once, the second ' +
+			'load restores the inflated module with 0 body fetches and 0 inflates (only one ' +
+			'HEAD revalidation), a deploy at the same URL is a miss, and corrupt/unavailable ' +
+			'OPFS is a safe boot (fake OPFS + fake fetch, no browser)',
+	},
+	{
 		id: 'procfs',
 		file: 'web/x64-alpine/tests/test-procfs.mjs',
 		args: [],
@@ -150,6 +167,15 @@ const SUITES = [
 		file: 'web/x64-alpine/tests/smoke-shell-agent-node.mjs',
 		args: ['--dist', 'web/x64-alpine'],
 		why: 'shell -> uya-agent TUI -> Ctrl-C -> shell on the shipped gz-only agent module',
+	},
+	{
+		id: 'load-interrupt',
+		file: 'web/x64-alpine/tests/check-load-interrupt-node.mjs',
+		args: [],
+		why: 'a ^C on the loading screen is swallowed (ring cleared, one notice) and never ' +
+			'restarts the boot a busy loader is performing, while the post-prompt ' +
+			'interrupt-undeliverable escalation (frozen beat >= the grace) still restarts; ' +
+			'pure decision function, no browser',
 	},
 	{
 		id: 'parity-applets',
