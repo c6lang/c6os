@@ -1,4 +1,18 @@
-# c6os-wasm-linux app 契约（`.c6wasm`）
+# c6app 与 c6wasm：c6os-wasm-linux 的 app 契约
+
+## 0. 术语
+
+- **c6app**：一个**遵循 c6os-linux ABI 的 c6os 应用**——逻辑实体，有名字、版本、
+  入口、依赖，运行在 c6os-wasm-linux 里（例如 `busybox`、`sh`、某个服务）。
+- **c6wasm**：c6app 的 **wasm-linux-ABI 格式**——`.c6wasm` 文件是一个 wasm32
+  模块 + 模块元数据，满足本文 §1–§6 的导入/导出/内存/表/元数据/陷阱契约，由
+  x64lang 提升 x64 ELF（或 c6 源码直接编译）产生，可被 c6os-wasm-linux 的
+  loader 直接加载。
+- 关系：一个 c6app ↔ 一组 c6wasm 模块（程序模块 + 它的 DSO 模块）；安装清单
+  同时记录 app 与 module 两个层次。
+
+一句话：**c6app 描述「是什么应用、遵循哪个 ABI」，c6wasm 描述「以什么格式
+交付和加载」。** x64lang 的产物永远是 c6wasm；c6app 是安装器和清单层面的单位。
 
 本文定义「c6os-wasm-linux 能加载的 app」到底长什么样。安装器、翻译器
 （x64lang）、loader（adapter + `wasm/x64_rtld.c`）三方都按这一份契约对齐；

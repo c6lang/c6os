@@ -1,11 +1,16 @@
-# 安装器：把 x64 程序安装成 wasm 程序
+# 安装器：把 x64 程序安装成 c6app（c6wasm 格式）
+
+术语（详见 `docs/c6os-wasm-linux-app.md` §0）：**c6app** = 遵循 c6os-linux ABI
+的 c6os 应用（逻辑单位：名字/版本/入口/依赖）；**c6wasm** = c6app 的
+wasm-linux-ABI 格式（`.c6wasm` 模块 + 元数据，可被 c6os-wasm-linux 的 loader
+直接加载）。安装器的工作是把 x64 ELF 变成 c6wasm 模块并登记成 c6app。
 
 ## 目标
 
-让「安装」直接产出可运行的 wasm 模块：安装器把 x64 ELF（静态程序、PIE
-程序、共享库）翻译成 `.c6wasm` 模块，写进内容寻址的存储和清单（manifest），
-运行时由 loader 负责实例化、`exec`/`dlopen`。也就是说：**安装 = 翻译 + 缓存**，
-安装完之后 guest 里跑的是 wasm，而不是 x64。
+让「安装」直接产出可运行的 c6app：安装器把 x64 ELF（静态程序、PIE 程序、
+共享库）翻译成 `.c6wasm` 模块，写进内容寻址的存储和清单（manifest），运行时
+由 loader 负责实例化、`exec`/`dlopen`。也就是说：**安装 = 翻译 + 登记 + 缓存**，
+安装完之后 c6os-wasm-linux 里跑的是 c6app，而不是 x64。
 
 这是直出 wasm 后端的自然产物，但**不依赖**直出后端：当前的 IR 链
 （`--module` + `--rtld`，已在 x64lang `6b816fc` 落地）就能做第一版安装器；
