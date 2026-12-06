@@ -14,6 +14,22 @@
 一句话：**c6app 描述「是什么应用、遵循哪个 ABI」，c6wasm 描述「以什么格式
 交付和加载」。** x64lang 的产物永远是 c6wasm；c6app 是安装器和清单层面的单位。
 
+### 0.1 同一个 c6app 的两种指令格式
+
+c6app 是 ABI 层面的单位，它有（至少）两种指令格式，ABI 语义相同、编码不同：
+
+| 层 | x64 格式 | c6wasm 格式 |
+|---|---|---|
+| 逻辑 | 同一个 c6app（遵循 c6os-linux ABI） | 同一个 c6app |
+| 交付物 | x64 ELF（x64 指令） | `.c6wasm` wasm32 模块 + 元数据 |
+| 运行环境 | 真 x64 / c6os-native | c6os-wasm-linux（浏览器/Node 的 wasm 引擎） |
+| 转换 | `x64lang` 提升 → c6wasm（**单向**） | 不反向转换；要从源码出 x64 格式就用 c6 编译器 |
+| 包架构 | `Architecture: x64` | `Architecture: c6wasm` |
+
+所以「在 x64 上的 c6app」就是 x64 指令格式的那一份；安装到 c6os-wasm-linux
+时用的是同一 c6app 的 c6wasm 格式。安装器按目标环境的格式取包：有预编译
+c6wasm 就装，只有 x64 格式就在环境里调 `x64lang` 现场提升成 c6wasm。
+
 本文定义「c6os-wasm-linux 能加载的 app」到底长什么样。安装器、翻译器
 （x64lang）、loader（adapter + `wasm/x64_rtld.c`）三方都按这一份契约对齐；
 不符合契约的模块不能标记为安装成功。

@@ -121,7 +121,10 @@ C 模式（guest 内的 wasm 解释器）不需要：执行本来就由 loader �
 1. 包格式：`c6os-package/1`（tar），文件条目带
    `kind: x64-elf | c6wasm | data`；`Architecture: c6wasm` 的包在构建农场
    预翻译时就把每个 ELF 换成 `.c6wasm` 并附模块清单（与安装器产物同一套
-   manifest 契约）。
+   manifest 契约）。同一个 c6app 可以同时发布 `Architecture: x64` 与
+   `Architecture: c6wasm` 两个包（同 ABI、不同指令格式）：c6os-wasm-linux
+   装 c6wasm 包（没有就用 x64 包现场提升），真 x64 环境装 x64 包。
+   清单的 `app.format` 记录取的是哪种格式。
 2. guest ABI 入口：
    - `c6os_module_install(path, flags) -> handle`：kernel 实现——按
      `docs/c6os-wasm-linux-app.md` §6 校验模块 → 写
