@@ -1,0 +1,2200 @@
+# lift-opcode-gaps.patch -- the decoder and lifter additions a fully stripped
+# static busybox needed, in the order the whole-image survey hit them, plus the
+# exact-model gap classification that lets such an image lift at all:
+#
+#   1. 0f c3       MOVNTI r/m32|r/m64, r32|r64 -- a non-temporal store, lowered
+#                  as a plain store: no flags, no alignment rule, no 16-bit
+#                  form; mod=3 (#UD), 0x66 (#UD) and LOCK (#UD) are refused
+#                  exactly like hardware;
+#   2. db f0+i     FCOMI %st(i),%st  -- fucomi's compare-into-EFLAGS plus IE on
+#                  a quiet NaN, which is the one observable difference;
+#   3. df f0+i     FCOMIP %st(i),%st -- the same compare with the pop;
+#   4. f5          CMC -- complement CF and nothing else (REX is consumed and
+#                  ignored, the way 48 f4 is);
+#   5. 66 0f 71/72/73  the SSE2 shift-by-immediate group in every direction
+#                  (psrlw/psraw/psllw, psrld/psrad/pslld, psrlq/psrldq/
+#                  psllq/pslldq) with the architectural count rule: a count at
+#                  or above the lane width shifts every bit out, it is not
+#                  taken modulo the width;
+#   6. --lift-all  classify the encodings the model refuses by name instead of
+#                  failing the image: the x87 forms that would need 80-bit
+#                  arithmetic or a float memory conversion ("x87 FP
+#                  (unmodelled)") and the SSE FP arithmetic family ("SSE FP
+#                  arithmetic (unmodelled)"). The classifier runs only after a
+#                  decode failure, records the refusing opcode (not the
+#                  function start), never touches the entry function, admits
+#                  only the decoder's OPCODE error on the x87 side and only a
+#                  real mandatory 0x66/0xf2/0xf3 byte on the SSE side, and
+#                  keeps a LOCKed spelling a hard error. Everything else keeps
+#                  its hard, whole-program meaning.
+#
+# The tests travel with the change: decode unit tests for MOVNTI/FCOMI/FCOMIP/
+# CMC/the shift group, a new movnti fixture (6 raw-.byte probes, differential
+# against native), a new x87gap fixture (both skip classes, the reason-4 trap a
+# call into a skipped body produces, and the entry function staying a hard
+# error), a new x87lock fixture (a LOCKed SSE form must not be classified), 59
+# shift-by-immediate records in the sse fixture and CMC records in the jcc
+# fixture, all compared byte for byte against the native build by tests/run.sh,
+# which gains the legs for all of it.
+#
+# Generated with `diff -ruN` against a tree that carried
+# tools/x64lang/patches/stripped-entry.patch and nothing else, so it applies on
+# top of that patch with `patch -p1`. Three files are shared with
+# stripped-entry.patch (src/x64/lift/discover.c6, src/x64/lift/driver.c6 and
+# tests/run.sh) and the hunks are disjoint: the chain "pristine tree ->
+# stripped-entry.patch -> this patch" was replayed from this repository's copy
+# of stripped-entry.patch, produced exactly the tree this diff was taken from,
+# and rebuilt to the same build/x64lang byte for byte. /tmp/x64lang-final/x64lang
+# was the build tree; the tests were validated in an isolated copy of exactly
+# this diff.
+
+diff -ruN a/docs/semantics.md b/docs/semantics.md
+--- a/docs/semantics.md	2026-12-03 23:10:49.000000000 +0800
++++ b/docs/semantics.md	2026-12-06 08:50:13.000000000 +0800
+@@ -445,6 +445,9 @@
+   `conflicting 0xf2/0xf3 rep prefixes`。
+ - **`cld`/`std`**：只改 DF，保留 CF/PF/ZF/SF/OF 原值（是一段
+   `rflags & ~DF` / `rflags | DF` 的掩码读改写，不是 §3 的五位合并）。
++- **`cmc`**（`f5`）：只反转 CF，保留 PF/ZF/SF/OF 原值（位 0 的异或读改写，
++  和 `cld`/`std` 一样不是 §3 的五位合并）。它没有操作数，所以 `REX` 在它上面
++  与 `f4`（`hlt`）一样被消费而忽略，不报错。
+ 
+ ### 2.9 `0x66`（操作数大小覆盖，16 位操作数）
+ 
+@@ -648,6 +651,8 @@
+ | `db /7` | `fstpt m80` | 10 字节原样出栈，然后 pop |
+ | `db e8+i` | `fucomi %st(i)` | CF/ZF/PF 与状态字 IE/DE/SF，见下 |
+ | `df e8+i` | `fucomip %st(i)` | 同上，再 pop 一次 |
++| `db f0+i` | `fcomi %st(i)` | 同 `fucomi`，但 qNaN 也置 IE，见下 |
++| `df f0+i` | `fcomip %st(i)` | 同上，再 pop 一次 |
+ | `dd d8+i` | `fstp %st(i)` | i≠0 先拷到 ST(i)（tag 取分类）再 pop |
+ | `df e0` | `fnstsw %ax` | 状态字进 AX，RAX 高 48 位不动 |
+ | `0f ae /0` | `fxsave m512` | 见下（要求 16 字节对齐，否则 reason 6） |
+@@ -702,6 +707,12 @@
+ （指数全 1 且尾数在整数位以下非零），否则无穷会被误判成 sNaN 而白置 IE——
+ 这是差分测试抓到的第一个模型错误。
+ 
++**`fcomi`/`fcomip`**：比较结果与 `fucomi`/`fucomip` 完全相同（同一条
++CF/ZF/PF 规则、同一条 80 位幅值比较、同一次 `fnstsw` 可观测量）——这两个是
++"安静比较"，区别只在状态字：`fcomi` 对 **qNaN** 也置 IE，而 `fucomi` 只在
++sNaN 上置 IE。所以模型里 `fcomi` = `fucomi` 多或进一个 qNaN-IE 项，没有第二套
++比较逻辑。
++
+ **`fxsave`/`fxrstor`**：
+ 
+ - 头部：cw@0、sw@2、缩写标记字@4（按**物理**寄存器一位，1 = 非空）、
+@@ -1050,6 +1061,53 @@
+   值）不变，且 CF/ZF/SF/OF 在两套初值下都不变。宿主 CPU 没有 CET，native
+   行为依赖硬件，所以不比较 native 值（与 §2.17 的 `rdssp` 同一处理方式）。
+ 
++### 2.19 SSE2 的移位立即数组（`66 0f 71` / `66 0f 72` / `66 0f 73`）
++
++| 编码 | 指令 | lane |
++| --- | --- | --- |
++| `66 0f 71 /2` | `psrlw $imm8` | 8 × i16，逻辑右移 |
++| `66 0f 71 /4` | `psraw $imm8` | 8 × i16，算术右移 |
++| `66 0f 71 /6` | `psllw $imm8` | 8 × i16，逻辑左移 |
++| `66 0f 72 /2` | `psrld $imm8` | 4 × i32 |
++| `66 0f 72 /4` | `psrad $imm8` | 4 × i32 |
++| `66 0f 72 /6` | `pslld $imm8` | 4 × i32 |
++| `66 0f 73 /2` | `psrlq $imm8` | 2 × i64 |
++| `66 0f 73 /3` | `psrldq $imm8` | 整寄存器 16 字节 |
++| `66 0f 73 /6` | `psllq $imm8` | 2 × i64 |
++| `66 0f 73 /7` | `pslldq $imm8` | 整寄存器 16 字节 |
++
++- 计数是 imm8，而且**不按 lane 宽度掩码**（§3.2 那套「计数按宽度取模」是
++  标量移位的规则，这里不适用）：`imm8 >= lane 宽度` 时每个 bit 都移出，
++  逻辑移位得 0，算术移位由符号位填满整条 lane。所以 `psrlq $64` 是 0，
++  不是「原值」也不是「按 64 取模后再移」。
++- 下降方式：按 lane 的 `lshr`/`ashr`/`shl`，位移量是 `min(imm8, W-1)`；
++  `imm8 >= W` 且不是 `ashr` 时再与 `zeroinitializer` 相与（`ashr` 的 `min`
++  已经给出符号填满）。常数计数因此只走一条路径，不会因为「移位量等于宽度」
++  而落进 LLVM 的 poison 语义。
++- `psrldq`/`pslldq` 是整寄存器的字节移位：把 XMM 当 i128 做 `lshr`/`shl`
++  `n*8`；`n >= 16` 直接给 0（不发射 `shl i128 ..., 128`），`n = 0` 就是
++  一次寄存器自拷贝。
++- 组里没列出的 `/digit`（`71 /0,/1,/3,/5,/7`、`72 /0,/1,/3,/5,/7`、
++  `73 /0,/1,/4,/5`）与 `mod != 3` 都是带名字的硬错误，不按相邻成员猜；
++  `0x66` 是这个组的必要条件，没有它就是 MMX 域的形式，报
++  `unsupported two-byte opcode` 硬错误。
++
++### 2.20 `movnti`（`0f c3`）
++
++`movnti r32/r64, m32/m64`：把通用寄存器原样写进内存的**普通存储**，
++`REX.W` 选 8 字节，否则 4 字节。
++
++- 没有 64 位以下的其它宽度：没有 16 位编码（`0x66` 形式是 `#UD`，报
++  `PREFIX` 硬错误），也没有 `movnti r/m, r` 的方向。
++- 目的地只能是内存：`mod = 3` 是 `#UD`（存储没有寄存器目的地），报
++  `MODRM` 硬错误。
++- 不改任何 flags；不改 XMM/MMX 状态；**没有对齐要求**（§8 的 reason 6
++  只属于 `movaps`/`movapd`/`movdqa`/`movntdq`）。
++- `lock` 前缀是 `#UD`（存储没有可原子化的读改写），报 `PREFIX` 硬错误。
++- 下降方式与 `mov` 的内存目的地完全同一条路径（一个 store），所以
++  `movnti` 与 `mov` 的差别只有「不读目的地、不碰 flags」这两点——
++  非临时性写回在单线程模型里不可观测，不额外建模。
++
+ ## 3. flags
+ 
+ 在**指令宽度**（i8/i16/i32/i64）上计算，然后合并进 `rflags`：16 位形式的
+@@ -1352,7 +1410,8 @@
+ 的 SIGILL 谎报成 `#GP` 的 SIGSEGV）。**M6 起** 需要对齐的打包 SSE
+ 访存（`movaps`/`movapd`/`movdqa`/`movntdq`）发射 reason 6：地址先按客户机
+ 的 16 字节规则检查，不对就 trap，而不是让 IR 的 `align 16` 变成未定义行为。
+-`movups`/`movdqu` 与所有标量形式没有这个检查。客户机调用栈 ABI 落地后，
++`movups`/`movdqu`、所有标量形式与 `movnti`（§2.20：普通的 32/64 位整数
++存储，硬件没有对齐要求）没有这个检查。客户机调用栈 ABI 落地后，
+ 每个从函数符号入口进入的 guest 帧先检查 `%rsp` 的 8 字节对齐（reason 7），
+ `ret` 再核对 `[rsp]` 与调用点记录的返回地址（reason 8）；两者都是确定性
+ trap，绝不通过掩码 `%rsp` 掩盖坏帧。仍然没有解释器回退。
+@@ -1622,7 +1681,9 @@
+   的 `STT_FUNC`，不按符号名或已知地址特判，也不猜返回值。候选代码里的直接分支
+   仍按 §1 的规则成为种子（候选标记随边传播）；
+ - 候选代码若用尚未实现的 CPU-feature 编码（`c4`/`c5`/`62` 的 VEX/EVEX/AVX，
+-  以及 `0f ae` 的扩展状态/缓存形式、`0f 38`/`0f 3a` 映射）无法提升，可达模式
++  以及 `0f ae` 的扩展状态/缓存形式、`0f 38`/`0f 3a` 映射）、未建模的 x87 FP
++  形式（`flds`/`fstps`/`fild`/`fistp` 与 m32/m64 算术，§2.12）或 SSE 的
++  打包/未实现的 FP 算术（`0f 5d` `minps` 等；解码器只认 `add`/`mul`/`sub`/`div` 的标量形式）无法提升，可达模式
+   只跳过该候选并打印确定
+   的 `x64lang: skipped <name> at <addr> ...` 诊断；IR 头也有 `; skipped` 行，
+   `--stats` 计 `skipped=<n>`。其它提升错误仍是硬错误；被跳过的候选没有
+diff -ruN a/src/x64/decode/sse.c6 b/src/x64/decode/sse.c6
+--- a/src/x64/decode/sse.c6	2026-12-04 02:52:16.000000000 +0800
++++ b/src/x64/decode/sse.c6	2026-12-06 08:42:30.000000000 +0800
+@@ -376,8 +376,11 @@
+         return 1;
+     case 0x71:
+     case 0x72: {
+-        /* 66 0f 71 /2 ib psrlw, 66 0f 72 /2 ib psrld. Register-only groups
+-         * with an imm8 count; REX.B extends the destination XMM. */
++        /* The word and dword shift-by-immediate groups: 66 0f 71 /2,/4,/6 ib
++         * psrlw/psraw/psllw and 66 0f 72 /2,/4,/6 ib psrld/psrad/pslld.
++         * Register-only groups with an imm8 count; REX.B extends the
++         * destination XMM. The shift direction and the lane width are the only
++         * differences, and both are exact integer operations. */
+         if (px != SP_66)
+             return 0;
+         u8 modrm = try sse_modrm(c);
+@@ -385,20 +388,40 @@
+         if ((modrm >> 6) != 3)
+             return err(OPCODE, diag.at_insn("66 0f 71/72 needs a register operand",
+                                             out->addr, consumed(c)));
+-        if (digit != 2)
+-            return err(OPCODE, diag.at_insn(op2 == 0x71
+-                                            ? "unsupported 66 0f 71 group member (only /2 psrlw)"
+-                                            : "unsupported 66 0f 72 group member (only /2 psrld)",
+-                                            out->addr, consumed(c)));
++        u8 sop = 0;
++        if (op2 == 0x71) {
++            if (digit == 2)
++                sop = SS_PSRLW_IMM;
++            else if (digit == 4)
++                sop = SS_PSRAW_IMM;
++            else if (digit == 6)
++                sop = SS_PSLLW_IMM;
++            else
++                return err(OPCODE, diag.at_insn("unsupported 66 0f 71 group member "
++                                                "(only /2 psrlw, /4 psraw and /6 psllw)",
++                                                out->addr, consumed(c)));
++        } else {
++            if (digit == 2)
++                sop = SS_PSRLD_IMM;
++            else if (digit == 4)
++                sop = SS_PSRAD_IMM;
++            else if (digit == 6)
++                sop = SS_PSLLD_IMM;
++            else
++                return err(OPCODE, diag.at_insn("unsupported 66 0f 72 group member "
++                                                "(only /2 psrld, /4 psrad and /6 pslld)",
++                                                out->addr, consumed(c)));
++        }
+         try cur_byte(c);
+         u8 xmm = (u8)((modrm & 7) | ((rex & 0x01) != 0 ? 8 : 0));
+         op_xmm(&out->dst, xmm);
+         op_imm(&out->aux, try cur_byte(c), 1);
+-        out->sse_op = op2 == 0x71 ? SS_PSRLW_IMM : SS_PSRLD_IMM;
++        out->sse_op = sop;
+         return 1;
+     }
+     case 0x73: {
+-        /* 66 0f 73 /3 psrldq, /7 pslldq. A group: the reg field is the opcode
++        /* The qword and whole-register byte shifts: 66 0f 73 /2 psrlq,
++         * /3 psrldq, /6 psllq, /7 pslldq. A group: the reg field is the opcode
+          * extension, so it is read from the raw ModRM byte and REX.R must not
+          * turn it into a register number. mod must be 3 (there is no memory
+          * form). */
+@@ -409,15 +432,25 @@
+         if ((modrm >> 6) != 3)
+             return err(OPCODE, diag.at_insn("66 0f 73 needs a register operand",
+                                             out->addr, consumed(c)));
+-        if (digit != 3 && digit != 7)
++        u8 sop = 0;
++        if (digit == 2)
++            sop = SS_PSRLQ_IMM;
++        else if (digit == 3)
++            sop = SS_PSRLDQ;
++        else if (digit == 6)
++            sop = SS_PSLLQ_IMM;
++        else if (digit == 7)
++            sop = SS_PSLLDQ;
++        else
+             return err(OPCODE, diag.at_insn("unsupported 66 0f 73 group member "
+-                                            "(only /3 psrldq and /7 pslldq)",
++                                            "(only /2 psrlq, /3 psrldq, /6 psllq "
++                                            "and /7 pslldq)",
+                                             out->addr, consumed(c)));
+         try cur_byte(c);
+         u8 xmm = (u8)((modrm & 7) | ((rex & 0x01) != 0 ? 8 : 0));
+         op_xmm(&out->dst, xmm);
+         op_imm(&out->aux, try cur_byte(c), 1);
+-        out->sse_op = digit == 3 ? SS_PSRLDQ : SS_PSLLDQ;
++        out->sse_op = sop;
+         return 1;
+     }
+     case 0xd7:
+@@ -659,9 +692,17 @@
+             op_imm(&out->aux, st, 1);
+             return 0;
+         }
+-        if (op == 0xdb && digit == 6)
+-            return x87_refuse_tail(c, "x87 fucomi-not-a-pop variant (db f0..f7) is not "
+-                                      "in this subset");
++        if (op == 0xdb && digit == 6) {
++            /* db f0+i fcomi %st(i),%st: the same compare into EFLAGS as
++             * fucomi above, but a QNaN operand also raises #IA. That
++             * difference is visible in the status word (the model records IE
++             * there, see x87_fucomi), so this is its own form instead of an
++             * alias: the lifter shares the comparison and passes the QNaN
++             * rule in. */
++            out->x87_op = X87_FCOMI;
++            op_imm(&out->aux, st, 1);
++            return 0;
++        }
+         if (op == 0xdd && digit == 3) {
+             out->x87_op = X87_FSTP_ST;
+             op_imm(&out->aux, st, 1);
+@@ -676,8 +717,12 @@
+             op_imm(&out->aux, st, 1);
+             return 0;
+         }
+-        if (op == 0xdf && digit == 6)
+-            return x87_refuse_tail(c, "x87 fcomip (df f0..f7) is not in this subset");
++        if (op == 0xdf && digit == 6) {
++            /* df f0+i fcomip %st(i),%st: fcomi plus the pop. */
++            out->x87_op = X87_FCOMIP;
++            op_imm(&out->aux, st, 1);
++            return 0;
++        }
+         if (op == 0xd8 || op == 0xdc) {
+             out->x87_op = X87_ARITH_REG;
+             op_imm(&out->aux, modrm, 1);
+@@ -1568,6 +1613,41 @@
+             op_reg(&out->dst, (u8)((op2 & 7) | ((rex & 1) != 0 ? 8 : 0)), op_size(prefix66, rex));
+             goto finish;
+         }
++        if (op2 == 0xc3) {
++            /* movnti r/m, r: ModRM.reg is the source GPR, the r/m operand a
++             * memory destination -- 4 bytes by default, 8 under REX.W. The
++             * "nt" is a cache hint and nothing more: architecturally the
++             * instruction is a plain store, so no flag, no alignment fault and
++             * no fence is recorded here, and the lifter lowers it as a store.
++             *
++             * Everything this arm refuses is #UD on hardware (probed there, so
++             * refusing is exact rather than approximate): 0x66 has no 16-bit
++             * form, ModRM.mod = 3 asks for a register destination that a store
++             * does not have, and 0xf0 has no read-modify-write to make atomic.
++             * The LOCK case is caught by the dispatch epilogue like every other
++             * non-lockable form; 0x66 and mod = 3 are named here, because the
++             * epilogue cannot tell them apart from a valid store. A prefix is
++             * never silently dropped.
++             *
++             * This is the GPR member of the 0f c0..c3 row. The neighbouring
++             * 0f c6 (unprefixed shufps) is an SSE instruction the SSE table
++             * does not claim and the whole-image survey skips by name; it is
++             * not this arm's business. */
++            if (prefix66)
++                return err(PREFIX, diag.at_insn("66 before movnti (no 16-bit form)",
++                                               vaddr, consumed(&c)));
++            u8 size = (rex & 0x08) != 0 ? 8 : 4;
++            u8 reg = 0;
++            Operand rm = {0};
++            try read_rm(&c, rex, size, &rm, &reg);
++            if (rm.kind != K_MEM)
++                return err(MODRM, diag.at_insn("movnti with a register destination "
++                                               "(mod=3)", vaddr, consumed(&c)));
++            out->mnem = M_MOVNTI;
++            out->dst = rm;
++            op_reg(&out->src, reg, size);
++            goto finish;
++        }
+         if (op2 == 0x63) {
+             /* 0f 63 is PACKSSWB (an MMX instruction), never MOVSXD: the
+              * sign-extending load this subset lifts is the *one-byte* 0x63.
+@@ -2015,6 +2095,14 @@
+         out->mnem = M_STD;
+         goto finish;
+     }
++    if (op == 0xf5) {
++        /* cmc: complement CF. The carry-flag idioms around multi-precision
++         * subtraction (sbb after a carry test) need the real assignment, so it
++         * is a flag update like cld/std -- but only CF, which is why the lifter
++         * goes through flags_set_cf instead of a whole-flags commit. */
++        out->mnem = M_CMC;
++        goto finish;
++    }
+     if (op == 0xcc) {
+         /* int3: a trap, like ud2, not a call to any handler. */
+         out->mnem = M_INT3;
+diff -ruN a/src/x64/decode/sse_forms.c6 b/src/x64/decode/sse_forms.c6
+--- a/src/x64/decode/sse_forms.c6	2026-12-02 09:35:36.000000000 +0800
++++ b/src/x64/decode/sse_forms.c6	2026-12-06 08:46:24.000000000 +0800
+@@ -544,11 +544,12 @@
+     if (expect_msg(vk3, 0x401000, (int)x64.decode.OPCODE,
+                    "unsupported two-byte opcode 0x0f") != 0)
+         return err(3, "0f 6f must stay MMX");
+-    /* 66 0f 73 /2 is not psrldq or pslldq. */
+-    u8 k4[] = {0x66, 0x0f, 0x73, 0xd0, 0x01};
++    /* 66 0f 73 /0 is not one of psrlq/psrldq/psllq/pslldq: the group is
++     * enumerated, not guessed from its neighbours. */
++    u8 k4[] = {0x66, 0x0f, 0x73, 0xc0, 0x01};
+     u8[:] vk4 = {k4, 5};
+     if (expect_msg(vk4, 0x401000, (int)x64.decode.OPCODE, "0f 73 group member") != 0)
+-        return err(4, "66 0f 73 /2 must be refused by name");
++        return err(4, "66 0f 73 /0 must be refused by name");
+     /* pmovmskb has no memory form. */
+     u8 k5[] = {0x66, 0x0f, 0xd7, 0x00};
+     u8[:] vk5 = {k5, 4};
+diff -ruN a/src/x64/decode/tests.c6 b/src/x64/decode/tests.c6
+--- a/src/x64/decode/tests.c6	2026-12-02 09:06:33.000000000 +0800
++++ b/src/x64/decode/tests.c6	2026-12-06 08:46:00.000000000 +0800
+@@ -475,3 +475,199 @@
+     };
+     return err(22, "a missing shld imm8 must not decode");
+ }
++
++test "0f c3 是 MOVNTI：宽度、REX 扩展与 #UD 形式" {
++    /* 0f c3 07 = movnti %eax,(%rdi): a 32-bit store, ModRM.reg is the source
++     * GPR and the r/m operand names the destination. */
++    u8 b32[] = {0x0f, 0xc3, 0x07};
++    u8[:] v32 = {b32, 3};
++    Insn i32 = {0};
++    x64.decode.decode(v32, 0, 0x401000, &i32) catch ex {
++        return err(1, "0f c3 07 must decode as movnti");
++    };
++    if (i32.len != 3 || i32.mnem != (int)x64.decode.M_MOVNTI)
++        return err(2, "0f c3 is a three-byte movnti");
++    if (i32.dst.kind != (int)x64.decode.K_MEM || i32.dst.reg != RDI
++        || i32.dst.size != 4)
++        return err(3, "the destination is the 32-bit [rdi] memory operand");
++    if (i32.src.kind != (int)x64.decode.K_REG || i32.src.reg != RAX
++        || i32.src.size != 4 || i32.src.file != 0)
++        return err(4, "the source is the 32-bit GPR in ModRM.reg");
++    if (i32.locked != 0 || i32.aux.kind != (int)x64.decode.K_NONE)
++        return err(5, "movnti is never locked and has no immediate");
++
++    /* 48 0f c3 07 = movnti %rax,(%rdi): REX.W widens both operands to 64
++     * bits. */
++    u8 b64[] = {0x48, 0x0f, 0xc3, 0x07};
++    u8[:] v64 = {b64, 4};
++    Insn i64 = {0};
++    x64.decode.decode(v64, 0, 0x401000, &i64) catch ex {
++        return err(6, "48 0f c3 07 must decode");
++    };
++    if (i64.len != 4 || i64.dst.size != 8 || i64.src.size != 8
++        || i64.dst.kind != (int)x64.decode.K_MEM)
++        return err(7, "REX.W makes movnti an 8-byte store");
++
++    /* 0f c3 4f 08 = movnti %eax,0x8(%rdi): the disp8 stays on the memory
++     * operand, so the effective address is decoded like any other store. */
++    u8 bd[] = {0x0f, 0xc3, 0x4f, 0x08};
++    u8[:] vd = {bd, 4};
++    Insn id = {0};
++    x64.decode.decode(vd, 0, 0x401000, &id) catch ex {
++        return err(8, "0f c3 4f 08 must decode");
++    };
++    if (id.len != 4 || id.dst.kind != (int)x64.decode.K_MEM
++        || id.dst.disp != 8 || id.dst.size != 4)
++        return err(9, "the memory destination must keep its disp8");
++
++    /* 44 0f c3 07: REX.R extends the source register to r8d, not the base. */
++    u8 br[] = {0x44, 0x0f, 0xc3, 0x07};
++    u8[:] vr = {br, 4};
++    Insn ir = {0};
++    x64.decode.decode(vr, 0, 0x401000, &ir) catch ex {
++        return err(10, "44 0f c3 07 must decode");
++    };
++    if (ir.src.reg != (u8)8 || ir.dst.reg != RDI || ir.src.size != 4)
++        return err(11, "REX.R must extend only the ModRM.reg source");
++
++    /* 41 0f c3 07: REX.B extends the base register of the destination. */
++    u8 bb[] = {0x41, 0x0f, 0xc3, 0x07};
++    u8[:] vb = {bb, 4};
++    Insn ib = {0};
++    x64.decode.decode(vb, 0, 0x401000, &ib) catch ex {
++        return err(12, "41 0f c3 07 must decode");
++    };
++    if (ib.dst.reg != (u8)15 || ib.src.reg != RAX)
++        return err(13, "REX.B must extend only the memory base");
++    return 0;
++}
++
++test "66 0f c3 是 #UD，而不是十六位 MOVNTI" {
++    /* The 0x66 spelling SIGILLs on hardware: MOVNTI has no 16-bit form. The
++     * decoder must keep the prefix error and name the instruction, never drop
++     * the prefix and store 32 bits. */
++    u8 b66[] = {0x66, 0x0f, 0xc3, 0x07};
++    u8[:] v66 = {b66, 4};
++    Insn i66 = {0};
++    x64.decode.decode(v66, 0, 0x401000, &i66) catch ex {
++        if (ex.id != (int)x64.decode.PREFIX || ex.msg == 0
++            || strstr(ex.msg, "movnti") == 0)
++            return err(1, "66 0f c3 must be a PREFIX error naming movnti");
++        if (strstr(ex.msg, "0x0000000000401000") == 0)
++            return err(2, "the 0x66 diagnostic must carry the address");
++        return 0;
++    };
++    return err(3, "66 0f c3 must not decode");
++}
++
++test "0f c3 /r with mod=3 是 #UD（没有寄存器目的形式）" {
++    /* A store has no register destination: 0f c3 c0 SIGILLs on hardware, so
++     * the decoder refuses it instead of inventing a register write. */
++    u8 bmod[] = {0x0f, 0xc3, 0xc0};
++    u8[:] vmod = {bmod, 3};
++    Insn imod = {0};
++    x64.decode.decode(vmod, 0, 0x401000, &imod) catch ex {
++        if (ex.id != (int)x64.decode.MODRM || ex.msg == 0
++            || strstr(ex.msg, "(mod=3)") == 0)
++            return err(1, "0f c3 c0 must be a MODRM error naming mod=3");
++        return 0;
++    };
++    return err(2, "0f c3 c0 must not decode as a register store");
++}
++
++test "0f c3 的 LOCK 形式是 #UD" {
++    /* f0 0f c3 07: hardware raises #UD (a store has nothing to make atomic),
++     * so the dispatch epilogue must refuse it instead of lifting a locked
++     * store. */
++    u8 bl[] = {0xf0, 0x0f, 0xc3, 0x07};
++    u8[:] vl = {bl, 4};
++    Insn il = {0};
++    x64.decode.decode(vl, 0, 0x401000, &il) catch ex {
++        if (ex.id != (int)x64.decode.PREFIX || ex.msg == 0
++            || strstr(ex.msg, "lock prefix") == 0)
++            return err(1, "f0 0f c3 must be a PREFIX error naming the lock");
++        return 0;
++    };
++    return err(2, "a locked movnti must not decode");
++}
++
++test "66 0f 71/72/73 移位组：三个方向、REX.B 与非法成员" {
++    /* 66 0f 72 f6 01 = pslld $1,%xmm6: the dword shift-left the old table
++     * refused ("only /2 psrld"), which a real static busybox emits. */
++    u8 b1[] = {0x66, 0x0f, 0x72, 0xf6, 0x01};
++    u8[:] v1 = {b1, 5};
++    Insn i1 = {0};
++    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
++        return err(1, "pslld imm8 must decode");
++    };
++    if (i1.mnem != (int)x64.decode.M_SSE
++        || i1.sse_op != (int)x64.decode.SS_PSLLD_IMM)
++        return err(2, "66 0f 72 /6 is SS_PSLLD_IMM");
++    if (i1.dst.kind != (int)x64.decode.K_REG || i1.dst.reg != 6
++        || i1.aux.kind != (int)x64.decode.K_IMM || i1.aux.imm != 1)
++        return err(3, "pslld must name xmm6 and the count 1");
++    /* 66 0f 71 e4 04 = psraw $4,%xmm4 (the arithmetic direction). */
++    u8 b2[] = {0x66, 0x0f, 0x71, 0xe4, 0x04};
++    u8[:] v2 = {b2, 5};
++    Insn i2 = {0};
++    x64.decode.decode(v2, 0, 0x401000, &i2) catch ex {
++        return err(4, "psraw imm8 must decode");
++    };
++    if (i2.sse_op != (int)x64.decode.SS_PSRAW_IMM || i2.dst.reg != 4
++        || i2.aux.imm != 4)
++        return err(5, "66 0f 71 /4 is SS_PSRAW_IMM");
++    /* 66 0f 73 d1 3f = psrlq $63,%xmm1: the qword member that shares the
++     * group with the byte shifts. */
++    u8 b3[] = {0x66, 0x0f, 0x73, 0xd1, 0x3f};
++    u8[:] v3 = {b3, 5};
++    Insn i3 = {0};
++    x64.decode.decode(v3, 0, 0x401000, &i3) catch ex {
++        return err(6, "psrlq imm8 must decode");
++    };
++    if (i3.sse_op != (int)x64.decode.SS_PSRLQ_IMM || i3.dst.reg != 1
++        || i3.aux.imm != 63)
++        return err(7, "66 0f 73 /2 is SS_PSRLQ_IMM");
++    /* REX.B extends the destination: 66 41 0f 72 f6 01 = pslld $1,%xmm14. */
++    u8 b4[] = {0x66, 0x41, 0x0f, 0x72, 0xf6, 0x01};
++    u8[:] v4 = {b4, 6};
++    Insn i4 = {0};
++    x64.decode.decode(v4, 0, 0x401000, &i4) catch ex {
++        return err(8, "pslld with REX.B must decode");
++    };
++    if (i4.dst.reg != 14 || i4.len != 6)
++        return err(9, "REX.B must extend the destination XMM");
++    /* The unused digits stay exact errors, not silent neighbours. */
++    u8 b5[] = {0x66, 0x0f, 0x72, 0xc8, 0x01};                /* 0f 72 /1 */
++    u8[:] v5 = {b5, 5};
++    Insn i5 = {0};
++    x64.decode.decode(v5, 0, 0x401000, &i5) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "only /2 psrld") == 0)
++            return err(10, "0f 72 /1 must be an OPCODE error listing the members");
++        return 0;
++    };
++    return err(11, "0f 72 /1 must not decode");
++}
++
++test "f5 是 cmc：单字节、无操作数、REX 被忽略" {
++    u8 b1[] = {0xf5};
++    u8[:] v1 = {b1, 1};
++    Insn i1 = {0};
++    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
++        return err(1, "f5 must decode as cmc");
++    };
++    if (i1.mnem != (int)x64.decode.M_CMC || i1.len != 1)
++        return err(2, "f5 is a one-byte M_CMC");
++    if (i1.dst.kind != (int)x64.decode.K_NONE
++        || i1.aux.kind != (int)x64.decode.K_NONE || i1.locked != 0)
++        return err(3, "cmc has no operands");
++    /* 48 f5: REX is architecturally ignored on a form with nothing to extend,
++     * exactly like 48 f4 (hlt). */
++    u8 b2[] = {0x48, 0xf5};
++    u8[:] v2 = {b2, 2};
++    Insn i2 = {0};
++    x64.decode.decode(v2, 0, 0x401000, &i2) catch ex {
++        return err(4, "48 f5 must decode as cmc");
++    };
++    if (i2.mnem != (int)x64.decode.M_CMC || i2.len != 2)
++        return err(5, "REX before cmc is consumed, not an error");
++}
+diff -ruN a/src/x64/decode/x87.c6 b/src/x64/decode/x87.c6
+--- a/src/x64/decode/x87.c6	2026-12-04 02:46:35.000000000 +0800
++++ b/src/x64/decode/x87.c6	2026-12-06 08:31:04.000000000 +0800
+@@ -79,6 +79,18 @@
+     u8[:] v7 = {fcp, 2};
+     if (x87_case(v7, (int)x64.decode.X87_FUCOMIP, 1, 0, 70) != 0)
+         return err(70, "df e9 是 fucomip %st(1)，且必须与 fucomi 分开");
++    /* fcomi/fcomip are a different encoding from fucomi/fucomip, not an alias:
++     * the flags are the same but a QNaN operand also raises #IA, which the
++     * model records in the status word. Keeping them apart is what lets the
++     * lifter add that IE source. */
++    u8 fci[2] = {0xdb, 0xf1};                       /* fcomi %st(1),%st */
++    u8[:] v7b = {fci, 2};
++    if (x87_case(v7b, (int)x64.decode.X87_FCOMI, 1, 0, 75) != 0)
++        return err(75, "db f1 是 fcomi %st(1)，与 fucomi 分开");
++    u8 fcip[2] = {0xdf, 0xf1};                      /* fcomip %st(1),%st */
++    u8[:] v7c = {fcip, 2};
++    if (x87_case(v7c, (int)x64.decode.X87_FCOMIP, 1, 0, 90) != 0)
++        return err(90, "df f1 是 fcomip %st(1)，与 fucomip 分开");
+     u8 fabs[2] = {0xd9, 0xe1};                      /* fabs */
+     u8[:] v8 = {fabs, 2};
+     if (x87_case(v8, (int)x64.decode.X87_FABS, 255, 0, 80) != 0)
+diff -ruN a/src/x64/decode.c6 b/src/x64/decode.c6
+--- a/src/x64/decode.c6	2026-12-04 02:52:16.000000000 +0800
++++ b/src/x64/decode.c6	2026-12-06 08:42:23.000000000 +0800
+@@ -626,6 +626,33 @@
+      *                emits one `fence seq_cst` and nothing else. */
+     M_LFENCE = 105,
+     M_SFENCE = 106,
++    /* The non-temporal store, appended for the same reason as every block
++     * above.
++     *
++     * Operand conventions for the lifter (fields of `struct Insn`):
++     *   M_MOVNTI     dst = r/m, always K_MEM -- ModRM.mod = 3 is #UD and the
++     *                decoder refuses it, there is no register form of a store
++     *                -- and src = K_REG (ModRM.reg), both at the operand size:
++     *                4 by default, 8 with REX.W. There is no 16-bit form (0x66
++     *                is #UD, probed on the host), no immediate, so aux stays
++     *                K_NONE, and `locked` is always 0 (0xf0 on a store is #UD;
++     *                the dispatch epilogue rejects it as non-lockable).
++     *
++     *                "Non-temporal" is a cache hint, not semantics: the
++     *                instruction is architecturally a plain store of the
++     *                source at the operand width. It writes no flag, raises no
++     *                alignment fault (an unaligned target is legal), and in
++     *                this single-threaded model the only thing that could
++     *                order it is sfence, which is already lowered to
++     *                `fence seq_cst`. The lifter therefore takes the ordinary
++     *                store path, exactly like the memory-destination half of
++     *                MOV, and invents nothing for the hint. */
++    M_MOVNTI = 107,
++    /* The one flag-complement instruction in the subset: 0xf5 cmc (complement
++     * CF, nothing else). Like M_CLD/M_STD it has no operands, ignores a REX
++     * prefix and touches exactly one flag bit, which the lifter preserves
++     * through flags_set_cf. */
++    M_CMC = 108,
+ };
+ 
+ /* The SSE/SSE2 instructions this decoder models. The list is exactly what the
+@@ -762,6 +789,17 @@
+     SS_PSRLD_IMM = 83,   /* 66 0f 72 /2 ib psrld xmm, imm8 */
+     SS_PMULUDQ = 84,     /* 66 0f f4 pmuludq xmm, xmm/m128 */
+     SS_PCMPGTD = 85,     /* 66 0f 66 pcmpgtd xmm, xmm/m128 */
++    /* The rest of the SSE2 shift-by-immediate group. A survey needed only the
++     * logical right shifts; a real static busybox also emits the left and
++     * arithmetic directions. Each is an exact integer shift on the destination
++     * lanes -- no rounding, no flags -- and the count is the architectural one
++     * (at or above the lane width every bit shifts out; see sse_shift_imm). */
++    SS_PSRAW_IMM = 86,   /* 66 0f 71 /4 ib psraw xmm, imm8 */
++    SS_PSLLW_IMM = 87,   /* 66 0f 71 /6 ib psllw xmm, imm8 */
++    SS_PSRAD_IMM = 88,   /* 66 0f 72 /4 ib psrad xmm, imm8 */
++    SS_PSLLD_IMM = 89,   /* 66 0f 72 /6 ib pslld xmm, imm8 */
++    SS_PSRLQ_IMM = 90,   /* 66 0f 73 /2 ib psrlq xmm, imm8 */
++    SS_PSLLQ_IMM = 91,   /* 66 0f 73 /6 ib psllq xmm, imm8 */
+ };
+ 
+ /* Mandatory-prefix class of an SSE encoding. */
+@@ -828,6 +866,17 @@
+     X87_ARITH_REG = 20, /* da/de mod=3 faddp/fmulp/... (trap if run) */
+     X87_INT_MEM = 21,   /* db /0../3, df /4../7 integer load/store (trap if run) */
+     X87_FPARITH_MEM = 22, /* d8/dc /0../7 floating arithmetic m32fp (trap if run) */
++    /* fcomi/fcomip, appended for the same reason as every block above.
++     *
++     * Decoded apart from fucomi/fucomip because the two encodings differ
++     * observably in the status word, not in the flags: on a QNaN operand
++     * fcomi/fcomip raise #IA (IE set), while fucomi/fucomip only raise it for
++     * a signaling NaN or an empty stack. The flag result is identical
++     * (unordered sets ZF=PF=CF=1), which is why the lifter shares one
++     * comparison and passes the QNaN-IE difference as a flag. Neither form
++     * pops for the `db` spelling; the `df` spellings pop. */
++    X87_FCOMI = 23,     /* db f0+i  fcomi %st(i),%st */
++    X87_FCOMIP = 24,    /* df f0+i  fcomip %st(i),%st */
+ };
+ 
+ /* Operand form. `K_REL` is a control-flow target already resolved to an
+diff -ruN a/src/x64/lift/discover.c6 b/src/x64/lift/discover.c6
+--- a/src/x64/lift/discover.c6	2026-12-06 08:18:24.000000000 +0800
++++ b/src/x64/lift/discover.c6	2026-12-06 08:48:10.000000000 +0800
+@@ -521,10 +521,39 @@
+  * boundary, a decode that leaves the bound, or no terminator at all is a hard
+  * error naming the entry, the address and the section. Both callers share this
+  * one decoder, so a synthesised entry is bounded by the same rules as a
+- * zero-sized symbol. */
++ * zero-sized symbol. The one exception is a body that fails on an encoding in a
++ * class the --lift-all survey may skip (lf_skip_feature): that is reported
++ * through `gap` instead of raised, and lf_synth_seed registers the address as a
++ * skipped seed. A NULL `gap` (the symbol-bound caller) always raises. */
++typedef struct SkipGap {
++    const char *feature;            /* static name, or NULL */
++    u64 where;                      /* guest address of the opcode bytes */
++    u8 nbytes;
++    u8 bytes[8];
++} SkipGap;
++
++/* Defined with the skip classification far below; a synthesised seed consults it
++ * while bounding its body, which happens long before that section. */
++static const char *lf_skip_feature(u8[:] code, u64 op, int eid);
++static void!error lf_record_skip(Prog *p, LiftMod *m, Func *f, u64 where,
++                                 const char *feature, u8 *bytes, u8 nbytes);
++
++/* Errors the classification may look at: an unknown opcode (the CPU-feature and
++ * x87 classes), or the mandatory-prefix gate the SSE FP arithmetic opcodes
++ * share -- there the prefix selects the only form the decoder implements, and a
++ * spelling it does not claim is reported as a prefix error, not an opcode one.
++ * Every other error (truncation, a bad ModRM, LOCK misuse) stays hard, and
++ * lf_skip_feature still has to name the exact encoding before anything is
++ * skipped. */
++static bool lf_skip_error(int id)
++{
++    return id == (int)x64.decode.OPCODE || id == (int)x64.decode.PREFIX;
++}
++
+ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
+                                   const char *desc, const char *bound_what,
+-                                  u32 mode, u32 insn_max, u64 *size)
++                                  u32 mode, u32 insn_max, u64 *size,
++                                  SkipGap *gap)
+ {
+     Elf *e = m->elf;
+     if (!x64.elf.has_bytes(e, sec)) {
+@@ -556,6 +585,28 @@
+         Insn ins = {0};
+         ins.fixup = x64.machine.fixup_none();
+         decode(code, off + pos, start + pos, &ins) catch ex {
++            if (gap != 0 && lf_skip_error(ex.id)) {
++                /* A class the --lift-all survey may leave out: hand it back
++                 * instead of failing the walk. The opcode offset skips the
++                 * legacy prefixes the decoder already consumed, exactly like
++                 * lf_skip_scan does, so the row points at the encoding byte. */
++                u64 op = off + pos;
++                while (op < code.len && lf_legacy_prefix(code[op]))
++                    op++;
++                const char *feat = op < code.len ? lf_skip_feature(code, op, ex.id) : 0;
++                if (feat != 0) {
++                    gap->feature = feat;
++                    gap->where = start + (op - off);
++                    u8 n = 0;
++                    while (n < 8 && op + (u64)n < code.len) {
++                        gap->bytes[n] = code[op + (u64)n];
++                        n++;
++                    }
++                    gap->nbytes = n;
++                    *size = 0;
++                    return 0;
++                }
++            }
+             char bytes[32] = {0};
+             lf_fmt_bytes(bytes, sizeof(bytes), code, off + pos);
+             snprintf(lf_msg, sizeof(lf_msg),
+@@ -643,7 +694,7 @@
+     snprintf(desc, sizeof(desc), "zero-sized %s at 0x%016llx", sym, s->value);
+     u64 end = lf_zero_func_bound(m->elf, s, sec);
+     try lf_bound_linear(m, s->value, sec, end, desc, "symbol bound",
+-                        (u32)LF_BOUND_SYMBOL, 0, size);
++                        (u32)LF_BOUND_SYMBOL, 0, size, 0);
+     return 0;
+ }
+ 
+@@ -986,9 +1037,11 @@
+  * `insn_max` instructions, whichever comes first, so a seed that never reaches
+  * a terminator (a noreturn call as the last instruction, or a jump table the
+  * decoder walks into) is a hard error naming the address and the cap instead of
+- * a size invented from data. */
++ * a size invented from data. `gap` turns a body that fails on a skippable class
++ * (lf_skip_feature) into a report for the caller: size 0 and the opcode filled
++ * in, never an error. */
+ static void!error lf_synth_bounds(LiftMod *m, u64 abs, u64 byte_cap, u32 insn_max,
+-                                  u64 *size)
++                                  u64 *size, SkipGap *gap)
+ {
+     if (!lf_has_abs(m, abs)) {
+         snprintf(lf_msg, sizeof(lf_msg),
+@@ -1024,7 +1077,7 @@
+     snprintf(desc, sizeof(desc), "synthesized seed sub_%016llx at 0x%016llx",
+              (unsigned long long)abs, (unsigned long long)vaddr);
+     try lf_bound_linear(m, vaddr, sec, end, desc, "decode cap",
+-                        (u32)LF_BOUND_SYNTH, insn_max, size);
++                        (u32)LF_BOUND_SYNTH, insn_max, size, gap);
+     return 0;
+ }
+ 
+@@ -1063,9 +1116,32 @@
+     if (p->l->insn_cap != 0 && byte_cap > (u64)p->l->insn_cap)
+         byte_cap = (u64)p->l->insn_cap;
+     u64 size = 0;
+-    try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS, &size);
++    SkipGap gap = {0};
++    try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS, &size, &gap);
+     char name[MAX_NAME] = {0};
+     snprintf(name, sizeof(name), "sub_%016llx", (unsigned long long)abs);
++    if (size == 0 && gap.feature != 0) {
++        /* The body cannot be bounded at all: its first non-decoding byte is an
++         * encoding in a class the survey may skip. In a reachable lift (and for
++         * the entry, which is never skipped) that stays the decoder's hard
++         * error, so re-walk without the classification and let it raise. Under
++         * --lift-all the seed itself becomes a skipped row: the address is
++         * registered so no later pass retries it, and a call to it is the
++         * reason-4 trap a skipped function always is. */
++        if ((!p->lift_all && !cand) || (m->id == 0 && abs == p->l->entry)) {
++            try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS, &size, 0);
++            return 0;
++        }
++        try lf_add_func_named(p, m, name, abs, 0);
++        Func *skipped = lf_func_in(p, mod, abs);
++        if (skipped != 0) {
++            if (cand)
++                skipped->cand = 1;
++            try lf_record_skip(p, m, skipped, gap.where, gap.feature, gap.bytes,
++                               gap.nbytes);
++        }
++        return 1;
++    }
+     try lf_add_func_named(p, m, name, abs, size);
+     Func *f = lf_func_in(p, mod, abs);
+     if (f != 0 && cand)
+@@ -1729,6 +1805,27 @@
+  *     genuinely unimplemented SSE1 encoding, not a mis-bounded function: the
+  *     alternative -- decoding it as shufpd by analogy -- would execute a
+  *     different instruction.
++ *   - the x87 escape opcodes 0xd8..0xdf: this is a *semantics* gap rather than
++ *     a CPU feature -- the FPU model is arithmetic-free on purpose (it carries
++ *     the register moves, the compares, fldt/fstpt, the environment and
++ *     control words, fxam and fxsave/fxrstor; docs/semantics.md 2.12) and
++ *     refuses every form that would need 80-bit rounding or a floating-point
++ *     memory conversion: flds/fstps/fild/fistp and the m32/m64 arithmetic
++ *     forms. The refusals are exact -- the decoder names the form and the
++ *     bytes -- so they are classified here as "x87 FP (unmodelled)" instead of
++ *     failing a whole-image survey, which is what musl's float printf path
++ *     needs. A supported x87 form decodes and never reaches this classifier,
++ *     because it only runs after a decode failure.
++ *   - the SSE FP arithmetic family on the 0f map: 0f 51/58/59/5a/5c/5d/5e/5f
++ *     (sqrt, add, mul, cvt, sub, min, div, max). The decoder implements the
++ *     scalar ss/sd spellings of add/mul/sub/div and the two width conversions —
++ *     those lower to the model's own FP value operations — and refuses the
++ *     packed ps/pd spellings, sqrt, min and max, which would need the same
++ *     rounding and NaN rules the FPU model deliberately does not carry. Because
++ *     the prefix picks the only form that decodes, a refusal there is a prefix
++ *     error, so lf_skip_error also admits PREFIX for this class; the classifier
++ *     additionally requires a mandatory 0x66/0xf2/0xf3 byte, so a LOCKed or
++ *     otherwise malformed spelling of the same opcode stays a hard error.
+  *
+  * `--lift-all` is exactly that survey mode: a seeded function that fails to
+  * lift *only* because its first non-decoding instruction is one of those
+@@ -1740,12 +1837,16 @@
+  * is invented and no skipped function is ever executed. */
+ 
+ /* The static name of the encoding the failing opcode bytes open, or NULL.
+- * Only the encodings the decoder rejects as "not implemented CPU feature" are
+- * listed; a random unsupported byte is not one of them. `op` is the offset of
++ * Only the encodings the decoder rejects as "not implemented CPU feature", the
++ * x87 forms the arithmetic-free FPU model refuses by name, and the SSE FP
++ * arithmetic family are listed; a random unsupported byte is not one of them.
++ * `op` is the offset of
+  * the first opcode byte inside `code`; the ModRM byte is read for the 0f ae
+  * group, because its supported member is selected per row/digit and must never
+- * be turned into a skip. */
+-static const char *lf_skip_feature(u8[:] code, u64 op)
++ * be turned into a skip. `eid` is the decoder's error id: the x87 class is only
++ * ever an OPCODE refusal, and the SSE FP class admits PREFIX only with a
++ * mandatory prefix byte in front of the 0f map. */
++static const char *lf_skip_feature(u8[:] code, u64 op, int eid)
+ {
+     if (op >= code.len)
+         return 0;
+@@ -1756,11 +1857,45 @@
+         return "VEX2/AVX";
+     if (b0 == 0x62)
+         return "EVEX/AVX-512";
++    /* The x87 escapes: in 64-bit mode 0xd8..0xdf can only be the FPU group (the
++     * one-byte BCD/AAA opcodes those bytes spell in legacy modes are invalid
++     * here), and every member this decoder refuses is a missing-semantics
++     * form, not a mis-bounded function. A supported x87 form decodes, so it
++     * never reaches this classifier. */
++    if (b0 >= 0xd8 && b0 <= 0xdf)
++        return eid == (int)x64.decode.OPCODE ? "x87 FP (unmodelled)" : 0;
+     if (b0 != 0x0f)
+         return 0;
+     if (op + 1 >= code.len)
+         return 0;
+     u8 b1 = code[op + 1];
++    /* The SSE FP arithmetic family: sqrt, add, mul, cvt, sub, min, div, max.
++     * The scalar ss/sd spellings of add/mul/sub/div and the two width
++     * conversions decode and lower; the packed ps/pd spellings, sqrt, min and
++     * max do not, and would need the rounding/NaN rules the FP value model does
++     * not carry. A refusal is reported as a prefix error when the mandatory
++     * prefix picked the unimplemented spelling, so this class admits PREFIX --
++     * but only when a 0x66/0xf2/0xf3 byte really sits in front of the 0f map
++     * (a REX between them is allowed). A LOCKed or otherwise malformed spelling
++     * of the same opcode therefore keeps its hard error. */
++    if (b1 == 0x51 || b1 == 0x58 || b1 == 0x59 || b1 == 0x5a || b1 == 0x5c
++        || b1 == 0x5d || b1 == 0x5e || b1 == 0x5f) {
++        u64 back = op;
++        while (back > 0 && code[back - 1] >= 0x40 && code[back - 1] <= 0x4f)
++            back--;
++        bool mand = back > 0
++                    && (code[back - 1] == 0x66 || code[back - 1] == 0xf2
++                        || code[back - 1] == 0xf3);
++        /* A LOCK in front of the map is not a missing-feature spelling of the
++         * opcode: every one of these forms is #UD when locked, so it keeps its
++         * hard error. The decoder consumes that byte, which is why the recorded
++         * row would otherwise start at the 0f and look unprefixed. */
++        if (back > 0 && code[back - 1] == 0xf0)
++            return 0;
++        if (eid == (int)x64.decode.OPCODE || mand)
++            return "SSE FP arithmetic (unmodelled)";
++        return 0;
++    }
+     /* The mandatory-prefix SIMD escape maps exist only for the CPU feature
+      * extensions this front end models a subset of. A 0f 0b (ud2), 0f 05
+      * (syscall) or 0f 31 (rdtsc) never lands here: those decode. */
+@@ -1837,16 +1972,16 @@
+         Insn ins = {0};
+         ins.fixup = x64.machine.fixup_none();
+         decode(code, off + pos, f->addr + pos, &ins) catch ex {
+-            /* Only an unknown opcode can be a CPU-feature encoding; a prefix
+-             * error, a truncation or a bad ModRM stays a hard error. */
+-            if (ex.id != (int)x64.decode.OPCODE)
++            /* Only the two error ids lf_skip_error admits can name a skipped
++             * class; a truncation or a bad ModRM stays a hard error. */
++            if (!lf_skip_error(ex.id))
+                 return 0;
+             u64 op = off + pos;
+             while (op < code.len && lf_legacy_prefix(code[op]))
+                 op++;
+             if (op >= code.len)
+                 return 0;
+-            const char *feat = lf_skip_feature(code, op);
++            const char *feat = lf_skip_feature(code, op, ex.id);
+             if (feat == 0)
+                 return 0;
+             *where = f->addr + (op - off);
+@@ -1872,6 +2007,16 @@
+ static void!error lf_record_skip(Prog *p, LiftMod *m, Func *f, u64 where,
+                                  const char *feature, u8 *bytes, u8 nbytes)
+ {
++    /* One row per address: a seed can be named by more than one pass, and a
++     * duplicate row would be a second line in the report for one function. */
++    u32 dup = 0;
++    while (dup < p->nskips) {
++        if (p->skips[dup].mod == m->id && p->skips[dup].addr == f->addr) {
++            f->skip = 1;
++            return 0;
++        }
++        dup++;
++    }
+     if (p->nskips >= (u32)LF_MAX_FUNCS_TOTAL)
+         return err(x64.machine.TOO_MANY,
+                    diag.plain("more skipped functions than LF_MAX_FUNCS_TOTAL"));
+diff -ruN a/src/x64/lift/driver.c6 b/src/x64/lift/driver.c6
+--- a/src/x64/lift/driver.c6	2026-12-06 08:18:24.000000000 +0800
++++ b/src/x64/lift/driver.c6	2026-12-06 08:38:29.000000000 +0800
+@@ -183,15 +183,16 @@
+ };
+ 
+ /* One function skipped because its code uses an instruction the decoder
+- * rejects as a not-yet-implemented CPU feature (VEX/EVEX/AVX/XSAVE): every
+- * such function of a --lift-all survey, and in reachable mode only a candidate
+- * seeded solely by an address materialisation or by an IFUNC resolver (see
+- * lf_scan_func). The rows are the deterministic report of what is NOT in the
+- * lifted module: they are sorted by (module, address) and emitted as
+- * `; skipped ...` lines in the IR header, which main.c6 prints to stderr and
+- * counts for --stats. Nothing else about them is guessed: the function has no
+- * lifted body and no dispatcher case, so a call to it is the existing reason-4
+- * trap. */
++ * rejects as a not-yet-implemented CPU feature (VEX/EVEX/AVX/XSAVE) or as an
++ * x87 form outside the arithmetic-free FPU model (flds/fstps/fild/fistp and the
++ * m32/m64 arithmetic forms): every such function of a --lift-all survey, and in
++ * reachable mode only a candidate seeded solely by an address materialisation
++ * or by an IFUNC resolver (see lf_scan_func). The rows are the deterministic
++ * report of what is NOT in the lifted module: they are sorted by (module,
++ * address) and emitted as `; skipped ...` lines in the IR header, which main.c6
++ * prints to stderr and counts for --stats. Nothing else about them is guessed:
++ * the function has no lifted body and no dispatcher case, so a call to it is
++ * the existing reason-4 trap. */
+ struct SkipFunc {
+     u32 mod;
+     u64 addr;                       /* function start (st_value + load bias) */
+diff -ruN a/src/x64/lift.c6 b/src/x64/lift.c6
+--- a/src/x64/lift.c6	2026-12-04 23:17:00.000000000 +0800
++++ b/src/x64/lift.c6	2026-12-06 08:38:29.000000000 +0800
+@@ -223,9 +223,11 @@
+             try x64.machine.line(l, f"; --lift-all skipped {ir.ref_u64((u64)p->nskips)} function(s): the decoder");
+         else
+             try x64.machine.line(l, f"; the reachable lift skipped {ir.ref_u64((u64)p->nskips)} candidate function(s): the decoder");
+-        try x64.machine.line(l, "; does not implement the CPU-feature encodings they use (VEX/EVEX/AVX,");
+-        try x64.machine.line(l, "; the unimplemented 0f ae/0f c7 forms, the 0f 38/0f 3a maps). None of them is in");
+-        try x64.machine.line(l, "; this module and a call to one is a reason-4 trap, never guessed code.");
++        try x64.machine.line(l, "; does not implement the encodings they use: the CPU-feature SIMD");
++        try x64.machine.line(l, "; forms (VEX/EVEX/AVX, the unimplemented 0f ae/0f c7 members, the");
++        try x64.machine.line(l, "; 0f 38/0f 3a maps) and the x87 forms that would need floating-point");
++        try x64.machine.line(l, "; arithmetic or a float memory conversion. None of them is in this");
++        try x64.machine.line(l, "; module and a call to one is a reason-4 trap, never guessed code.");
+         u32 si = 0;
+         while (si < p->nskips) {
+             SkipFunc *sk = &p->skips[si];
+diff -ruN a/src/x64/lower/sse.c6 b/src/x64/lower/sse.c6
+--- a/src/x64/lower/sse.c6	2026-12-04 18:40:25.000000000 +0800
++++ b/src/x64/lower/sse.c6	2026-12-06 08:41:46.000000000 +0800
+@@ -254,25 +254,42 @@
+     return t;
+ }
+ 
+-/* dst = dst >> imm over `ty` lanes with `width`-bit elements. */
++/* Shift every lane of the destination by the imm8 count of the SSE2
++ * shift-by-immediate group. `ir_op` is lshr, ashr or shl. The count is the
++ * architectural one, not a masked one: at or above the lane width every bit
++ * shifts out, so a logical shift is all zero and an arithmetic one is all sign
++ * bits. LLVM makes a shift by the full width poison, so the imm is handled
++ * where it is known to be a constant -- the wide cases are emitted as their
++ * exact result and everything else as a shift by min(imm, width - 1). */
+ static void!error sse_shift_imm(Lifter *l, Insn *ins, const char *ty, u8 lanes,
+-                                u8 width)
++                                u8 width, const char *ir_op)
+ {
+-    u64 n = ins->aux.imm & (u64)(width - 1);
++    u64 imm = ins->aux.imm;
+     u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+     u32 av = try bits_to(l, a, ty);
+     u32 rv = x64.machine.tnew(l);
+-    try ir.put(l->out, f"  {r_tmp(rv)} = lshr {ty} {r_tmp(av)},");
++    if (imm >= (u64)width && ir_op[0] != 'a') {
++        /* Logical shift by the full width or more: every lane is zero. ANDing
++         * with zeroinitializer says exactly that, at the same lane type. */
++        try x64.machine.line(l, f"  {r_tmp(rv)} = and {ty} {r_tmp(av)}, zeroinitializer");
++        u32 out = try bits_from(l, rv, ty);
++        try x64.machine.store_xmm(l, ins->dst.reg, out);
++        return 0;
++    }
++    u64 n = imm >= (u64)width ? (u64)width - 1 : imm;
++    try ir.put(l->out, f"  {r_tmp(rv)} = {ir_op} {ty} {r_tmp(av)},");
+     try ir.put(l->out, " <");
+     u8 i = 0;
+     while (i < lanes) {
+         try ir.put(l->out, i == 0 ? "" : ", ");
+-        try ir.put(l->out, width == 16 ? f"i16 {r_u64(n)}" : f"i32 {r_u64(n)}");
++        try ir.put(l->out, width == 64 ? f"i64 {r_u64(n)}"
++                      : width == 16 ? f"i16 {r_u64(n)}" : f"i32 {r_u64(n)}");
+         i++;
+     }
+     try x64.machine.line(l, ">");
+     u32 out = try bits_from(l, rv, ty);
+     try x64.machine.store_xmm(l, ins->dst.reg, out);
++    return 0;
+ }
+ 
+ /* dst = dst OP src over `ty` lanes, dst and src both 128 bits. */
+@@ -779,8 +796,14 @@
+     case SS_PMINSW: try sse_lane_minmax(l, ins, "<8 x i16>", "<8 x i1>", "slt", 1); return 0;
+     case SS_PSRLW: try sse_lane_bin(l, ins, "<8 x i16>", "lshr"); return 0;
+     case SS_PSRLD: try sse_lane_bin(l, ins, "<4 x i32>", "lshr"); return 0;
+-    case SS_PSRLW_IMM: try sse_shift_imm(l, ins, "<8 x i16>", 8, 16); return 0;
+-    case SS_PSRLD_IMM: try sse_shift_imm(l, ins, "<4 x i32>", 4, 32); return 0;
++    case SS_PSRLW_IMM: try sse_shift_imm(l, ins, "<8 x i16>", 8, 16, "lshr"); return 0;
++    case SS_PSRAW_IMM: try sse_shift_imm(l, ins, "<8 x i16>", 8, 16, "ashr"); return 0;
++    case SS_PSLLW_IMM: try sse_shift_imm(l, ins, "<8 x i16>", 8, 16, "shl"); return 0;
++    case SS_PSRLD_IMM: try sse_shift_imm(l, ins, "<4 x i32>", 4, 32, "lshr"); return 0;
++    case SS_PSRAD_IMM: try sse_shift_imm(l, ins, "<4 x i32>", 4, 32, "ashr"); return 0;
++    case SS_PSLLD_IMM: try sse_shift_imm(l, ins, "<4 x i32>", 4, 32, "shl"); return 0;
++    case SS_PSRLQ_IMM: try sse_shift_imm(l, ins, "<2 x i64>", 2, 64, "lshr"); return 0;
++    case SS_PSLLQ_IMM: try sse_shift_imm(l, ins, "<2 x i64>", 2, 64, "shl"); return 0;
+     case SS_PUNPCKLBW:
+         try sse_unpack(l, ins, "<16 x i8>", "<16 x i32>", MASK_PUNPCKLBW);
+         return 0;
+diff -ruN a/src/x64/lower/x87.c6 b/src/x64/lower/x87.c6
+--- a/src/x64/lower/x87.c6	2026-12-04 02:47:55.000000000 +0800
++++ b/src/x64/lower/x87.c6	2026-12-06 08:42:35.000000000 +0800
+@@ -297,8 +297,13 @@
+  * three, ordered sets PF = 0), SF and OF are cleared, and the x87 status word
+  * gains IE for a signaling NaN or an empty register, SF for an empty register
+  * and DE for a denormal operand -- each probed on the surveyed hardware.
+- * fucomip then pops. */
+-static void!error x87_fucomi(Lifter *l, Insn *ins, bool pop)
++ * fucomip then pops.
++ *
++ * db f0+i / df f0+i  fcomi / fcomip are the same comparison and the same
++ * flags. They differ in exactly one status-word bit: fcomi also sets IE for a
++ * *quiet* NaN, which `qnan_ie` selects. Sharing the body keeps the two
++ * encodings from drifting apart in the part that is identical. */
++static void!error x87_fucomi(Lifter *l, Insn *ins, bool pop, bool qnan_ie)
+ {
+     X87Cur x = {0};
+     try x87_cur(l, &x);
+@@ -353,6 +358,12 @@
+     /* Status word: IE for a signaling NaN or an empty stack, SF for an empty
+      * stack, DE for a denormal operand. Nothing else is touched. */
+     u32 bad = try x87_or(l, try x87_or(l, snan0, snani), bent);
++    if (qnan_ie) {
++        /* fcomi/fcomip: a QNaN is invalid too, so IE covers every NaN. The
++         * flags above do not change -- unordered is unordered either way. */
++        u32 bq = try x87_or(l, bnan0, bnani);
++        bad = try x87_or(l, bad, bq);
++    }
+     u32 bde = try x87_or(l, bden0, bdeni);
+     u32 sw1 = try x87_sw_or(l, x.sw, bad, 1);
+     u32 sw2 = try x87_sw_or(l, sw1, bent, 64);
+@@ -720,10 +731,20 @@
+         try x87_fxam(l);
+         return 0;
+     case X87_FUCOMI:
+-        try x87_fucomi(l, ins, 0);
++        try x87_fucomi(l, ins, 0, 0);
+         return 0;
+     case X87_FUCOMIP:
+-        try x87_fucomi(l, ins, 1);
++        try x87_fucomi(l, ins, 1, 0);
++        return 0;
++    case X87_FCOMI:
++        /* fcomi: the fucomi comparison, but a QNaN operand raises #IA too.
++         * The model never traps on x87 exceptions (docs/semantics.md 2.12
++         * point 3), it records them in the status word, so the difference is
++         * one more IE source and nothing else. */
++        try x87_fucomi(l, ins, 0, 1);
++        return 0;
++    case X87_FCOMIP:
++        try x87_fucomi(l, ins, 1, 1);
+         return 0;
+     case X87_FSTP_ST:
+         try x87_fstp_st(l, ins);
+@@ -764,7 +785,15 @@
+ void!error emit_insn(Lifter *l, Insn *ins)
+ {
+     switch (ins->mnem) {
+-    case M_MOV: {
++    case M_MOV:
++    case M_MOVNTI: {
++        /* MOVNTI (0f c3) is a plain store with a cache hint attached. The
++         * decoder has already made the width exact (4, or 8 with REX.W) and
++         * guaranteed that the destination is memory, so the hint is the only
++         * difference from MOV's store half -- and the hint has no counterpart
++         * in the IR. Inventing one (a volatile access, a fence, an
++         * alignment assumption) would change what the guest can observe;
++         * dropping it changes nothing. */
+         u32 v = try x64.machine.operand_val(l, ins, &ins->src);
+         try x64.machine.store_operand(l, ins, &ins->dst, v);
+         return 0;
+@@ -1022,6 +1051,15 @@
+     case M_STD:
+         try emit_df(l, 1);
+         return 0;
++    case M_CMC: {
++        /* CF = !CF, with every other rflags bit left as it was: flags_set_cf
++         * owns exactly bit 0. */
++        u32 cf = try x64.machine.flag_bit(l, 1);
++        u32 ncf = x64.machine.tnew(l);
++        try x64.machine.line(l, f"  {r_tmp(ncf)} = xor i1 {r_tmp(cf)}, true");
++        try x64.machine.flags_set_cf(l, ncf);
++        return 0;
++    }
+     case M_NOP:
+         return 0;
+     case M_JMP: {
+diff -ruN a/tests/fixtures/jcc.c b/tests/fixtures/jcc.c
+--- a/tests/fixtures/jcc.c	2026-12-02 08:49:38.000000000 +0800
++++ b/tests/fixtures/jcc.c	2026-12-06 08:45:31.000000000 +0800
+@@ -105,6 +105,53 @@
+     return lo;
+ }
+ 
++/* cmc: complement CF and nothing else. The same sixteen setcc reads the flags
++ * after one (and after two, which must land back where it started), so any
++ * other flag bit the lifter clobbered -- or a CF it forgot to invert -- shows
++ * up in the packed record. */
++static unsigned long t_cmc_all(unsigned long a, unsigned long b,
++                               unsigned long *hip, int twice)
++{
++    unsigned char r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0, r6 = 0, r7 = 0;
++    unsigned char r8 = 0, r9 = 0, r10 = 0, r11 = 0, r12 = 0, r13 = 0, r14 = 0, r15 = 0;
++    if (twice != 0) {
++        __asm__ volatile (
++            "cmpq %[b], %[a]\n\t"
++            ".byte 0xf5\n\t"
++            ".byte 0xf5\n\t"
++            "seto %0\n\tsetno %1\n\tsetb %2\n\tsetae %3\n\tsete %4\n\tsetne %5\n\tsetbe %6\n\tseta %7\n\t"
++            "sets %8\n\tsetns %9\n\tsetp %10\n\tsetnp %11\n\tsetl %12\n\tsetge %13\n\tsetle %14\n\tsetg %15\n\t"
++            : "=m"(r0), "=m"(r1), "=m"(r2), "=m"(r3), "=m"(r4),
++              "=m"(r5), "=m"(r6), "=m"(r7), "=m"(r8), "=m"(r9),
++              "=m"(r10), "=m"(r11), "=m"(r12), "=m"(r13),
++              "=m"(r14), "=m"(r15)
++            : [a]"r"(a), [b]"r"(b)
++            : "cc");
++    } else {
++        __asm__ volatile (
++            "cmpq %[b], %[a]\n\t"
++            ".byte 0xf5\n\t"
++            "seto %0\n\tsetno %1\n\tsetb %2\n\tsetae %3\n\tsete %4\n\tsetne %5\n\tsetbe %6\n\tseta %7\n\t"
++            "sets %8\n\tsetns %9\n\tsetp %10\n\tsetnp %11\n\tsetl %12\n\tsetge %13\n\tsetle %14\n\tsetg %15\n\t"
++            : "=m"(r0), "=m"(r1), "=m"(r2), "=m"(r3), "=m"(r4),
++              "=m"(r5), "=m"(r6), "=m"(r7), "=m"(r8), "=m"(r9),
++              "=m"(r10), "=m"(r11), "=m"(r12), "=m"(r13),
++              "=m"(r14), "=m"(r15)
++            : [a]"r"(a), [b]"r"(b)
++            : "cc");
++    }
++    unsigned long lo = (unsigned long)r0 | ((unsigned long)r1 << 8)
++                     | ((unsigned long)r2 << 16) | ((unsigned long)r3 << 24)
++                     | ((unsigned long)r4 << 32) | ((unsigned long)r5 << 40)
++                     | ((unsigned long)r6 << 48) | ((unsigned long)r7 << 56);
++    unsigned long hi = (unsigned long)r8 | ((unsigned long)r9 << 8)
++                     | ((unsigned long)r10 << 16) | ((unsigned long)r11 << 24)
++                     | ((unsigned long)r12 << 32) | ((unsigned long)r13 << 40)
++                     | ((unsigned long)r14 << 48) | ((unsigned long)r15 << 56);
++    *hip = hi;
++    return lo;
++}
++
+ /* ---- jcc: one real branch per condition --------------------------------- */
+ 
+ /* r starts at 0; when the condition holds the branch skips `mov $1`, so the
+@@ -306,11 +353,24 @@
+         unsigned long cm = cmov_mask(a, b);
+         orec("pair", a, b, 2);
+         orec("scc", lo, hi, 2);
++        {
++            unsigned long chi = 0;
++            unsigned long clo = t_cmc_all(a, b, &chi, 0);
++            orec("cmc", clo, chi, 2);
++        }
+         orec("jcc", jm, 0, 1);
+         orec("cmv", cm, 0, 1);
+         i = i + 1;
+     }
+ 
++    /* cmc twice: the second one must restore exactly the flags the first
++     * complemented, which a "set CF" or a flags_commit-style rewrite would not. */
++    {
++        unsigned long chi = 0;
++        unsigned long clo = t_cmc_all(0, 1, &chi, 2);
++        orec("cmc2", clo, chi, 2);
++    }
++
+     /* JRCXZ: the default address size is RCX, 0x67 selects ECX, and 0x66/REX
+      * leave RCX in place (all four probed on hardware). */
+     orec("jrcxz_0", t_jrcxz_bare(0), 0, 1);
+diff -ruN a/tests/fixtures/movnti.c b/tests/fixtures/movnti.c
+--- a/tests/fixtures/movnti.c	1970-01-01 08:00:00.000000000 +0800
++++ b/tests/fixtures/movnti.c	2026-12-06 08:28:01.000000000 +0800
+@@ -0,0 +1,284 @@
++/* SPDX-License-Identifier: MIT */
++/* movnti.c — 0f c3: the non-temporal GPR store (MOVNTI).
++ *
++ * The decoder used to stop at `unsupported two-byte opcode 0x0f c3`, so a real
++ * stripped static busybox could not be lifted: musl's memset streams its
++ * large-size path through movnti, and any function that calls memset carries
++ * that instruction in its reachable body. This fixture executes the exact
++ * bytes the lift must now claim and requires the native run, the lifted native
++ * run and the lifted wasm32 run to produce byte-for-byte the same stdout and
++ * exit status.
++ *
++ * Every probe fills a 32-byte buffer with 0xa5, sets a known flag state
++ * (`cmp $0, %ebx` with %ebx = 0x11223344: CF=0, ZF=0, SF=0, OF=0, PF=1),
++ * performs one store, and prints the flags plus the first 16 bytes of the
++ * buffer. The store must land at exactly the encoded width and effective
++ * address, and it must leave all five flags alone:
++ *
++ *   store32            0f c3 07       movnti %eax,(%rdi)      4 bytes at 0
++ *   store64            48 0f c3 07    movnti %rax,(%rdi)      8 bytes at 0
++ *   store32_disp       0f c3 47 08    movnti %eax,0x8(%rdi)   4 bytes at 8
++ *   store32_unaligned  0f c3 47 01    movnti %eax,1(%rdi)     4 bytes at 1
++ *   store32_rexr       44 0f c3 07    movnti %r8d,(%rdi)      REX.R source
++ *   store32_rexb       41 0f c3 07    movnti %eax,(%r15)      REX.B base
++ *
++ * The unaligned record is architectural, not padding: a non-temporal store has
++ * no alignment requirement, and a lifter that routed it through an aligned
++ * access path would fault the guest. The 64-bit form pins REX.W: without it
++ * the same opcode stores four bytes, so a decoder that ignored REX.W would
++ * leave the high half of the buffer untouched. REX.R and REX.B pin that the
++ * register extensions are read from the right field (ModRM.reg is the source,
++ * ModRM.r/m the destination).
++ *
++ * The three #UD spellings (0x66, ModRM.mod = 3 and LOCK) SIGILL on hardware
++ * and are pinned by the decoder's unit tests instead: a fixture cannot execute
++ * them.
++ *
++ * build: gcc -nostdlib -static -no-pie -O1 -fcf-protection=none
++ */
++#define SYS_write 1
++#define SYS_exit 60
++
++static char obuf[512];
++static unsigned int olen = 0;
++
++/* volatile so every reload is a real memory access: the point of the record is
++ * the bytes the store left behind, not a constant the compiler folded. */
++static volatile unsigned char buf[32] __attribute__((aligned(16)));
++
++static void oflush(void)
++{
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"((long)SYS_write), "D"(1L), "S"(obuf), "d"((long)olen)
++                      : "rcx", "r11", "memory");
++    olen = 0;
++}
++
++static void oputc(unsigned int c)
++{
++    obuf[olen] = (char)c;
++    olen = olen + 1;
++}
++
++static void ohex(unsigned long v)
++{
++    int i = 60;
++    while (i >= 0) {
++        unsigned long d = (v >> i) & 15UL;
++        oputc((unsigned int)(d < 10 ? '0' + d : 'a' + d - 10));
++        i = i - 4;
++    }
++}
++
++static void ostr(const char *s)
++{
++    while (*s != 0) {
++        oputc((unsigned int)*s);
++        s = s + 1;
++    }
++}
++
++/* The five arithmetic flags the store must not touch, packed as bits 0..4. */
++static unsigned long flagbits(unsigned char o, unsigned char cf, unsigned char zf,
++                              unsigned char sf, unsigned char pf)
++{
++    return (unsigned long)(((unsigned int)o << 0) | ((unsigned int)cf << 1)
++                           | ((unsigned int)zf << 2) | ((unsigned int)sf << 3)
++                           | ((unsigned int)pf << 4));
++}
++
++/* tag:<flags> <buf[0..7]> <buf[8..15]> -- two 16-digit hex fields, flushed. */
++static void orec(const char *tag, unsigned long fl, unsigned long lo,
++                 unsigned long hi)
++{
++    ostr(tag);
++    oputc(':');
++    ohex(fl);
++    oputc(' ');
++    ohex(lo);
++    oputc(' ');
++    ohex(hi);
++    oputc('\n');
++    oflush();
++}
++
++/* Refill and read back the buffer around one store. */
++static void obegin(void)
++{
++    unsigned int i = 0;
++    while (i < 32) {
++        buf[i] = 0xa5;
++        i = i + 1;
++    }
++}
++
++static void oend(const char *tag, unsigned char o, unsigned char cf,
++                 unsigned char zf, unsigned char sf, unsigned char pf)
++{
++    unsigned long lo = *(volatile unsigned long *)&buf[0];
++    unsigned long hi = *(volatile unsigned long *)&buf[8];
++    orec(tag, flagbits(o, cf, zf, sf, pf), lo, hi);
++}
++
++/* 0f c3 07: the 32-bit store, the form musl's memset uses in this image. */
++static void probe_store32(void)
++{
++    unsigned char o, cf, zf, sf, pf;
++    unsigned long base = (unsigned long)buf;
++    obegin();
++    __asm__ volatile (
++        "movq %5, %%rdi\n\t"
++        "movl $0x11223344, %%eax\n\t"
++        "movl $0x11223344, %%ebx\n\t"
++        "xorl %%ecx, %%ecx\n\t"
++        "cmpl %%ecx, %%ebx\n\t"
++        ".byte 0x0f,0xc3,0x07\n\t"
++        "seto %0\n\t"
++        "setc %1\n\t"
++        "sete %2\n\t"
++        "sets %3\n\t"
++        "setp %4\n\t"
++        : "=q"(o), "=q"(cf), "=q"(zf), "=q"(sf), "=q"(pf)
++        : "r"(base)
++        : "rax", "rbx", "rcx", "rdi", "cc", "memory");
++    oend("store32", o, cf, zf, sf, pf);
++}
++
++/* 48 0f c3 07: REX.W makes the same opcode an 8-byte store. */
++static void probe_store64(void)
++{
++    unsigned char o, cf, zf, sf, pf;
++    unsigned long base = (unsigned long)buf;
++    unsigned long v = 0x1122334455667788UL;
++    obegin();
++    __asm__ volatile (
++        "movq %5, %%rdi\n\t"
++        "movq %6, %%rax\n\t"
++        "movl $0x11223344, %%ebx\n\t"
++        "xorl %%ecx, %%ecx\n\t"
++        "cmpl %%ecx, %%ebx\n\t"
++        ".byte 0x48,0x0f,0xc3,0x07\n\t"
++        "seto %0\n\t"
++        "setc %1\n\t"
++        "sete %2\n\t"
++        "sets %3\n\t"
++        "setp %4\n\t"
++        : "=q"(o), "=q"(cf), "=q"(zf), "=q"(sf), "=q"(pf)
++        : "r"(base), "r"(v)
++        : "rax", "rbx", "rcx", "rdi", "cc", "memory");
++    oend("store64", o, cf, zf, sf, pf);
++}
++
++/* 0f c3 47 10: the disp8 is part of the destination's effective address. */
++static void probe_store32_disp(void)
++{
++    unsigned char o, cf, zf, sf, pf;
++    unsigned long base = (unsigned long)buf;
++    obegin();
++    __asm__ volatile (
++        "movq %5, %%rdi\n\t"
++        "movl $0x11223344, %%eax\n\t"
++        "movl $0x11223344, %%ebx\n\t"
++        "xorl %%ecx, %%ecx\n\t"
++        "cmpl %%ecx, %%ebx\n\t"
++        ".byte 0x0f,0xc3,0x47,0x08\n\t"
++        "seto %0\n\t"
++        "setc %1\n\t"
++        "sete %2\n\t"
++        "sets %3\n\t"
++        "setp %4\n\t"
++        : "=q"(o), "=q"(cf), "=q"(zf), "=q"(sf), "=q"(pf)
++        : "r"(base)
++        : "rax", "rbx", "rcx", "rdi", "cc", "memory");
++    oend("store32_disp", o, cf, zf, sf, pf);
++}
++
++/* 0f c3 47 01: an unaligned destination is legal for a non-temporal store. */
++static void probe_store32_unaligned(void)
++{
++    unsigned char o, cf, zf, sf, pf;
++    unsigned long base = (unsigned long)buf;
++    obegin();
++    __asm__ volatile (
++        "movq %5, %%rdi\n\t"
++        "movl $0x11223344, %%eax\n\t"
++        "movl $0x11223344, %%ebx\n\t"
++        "xorl %%ecx, %%ecx\n\t"
++        "cmpl %%ecx, %%ebx\n\t"
++        ".byte 0x0f,0xc3,0x47,0x01\n\t"
++        "seto %0\n\t"
++        "setc %1\n\t"
++        "sete %2\n\t"
++        "sets %3\n\t"
++        "setp %4\n\t"
++        : "=q"(o), "=q"(cf), "=q"(zf), "=q"(sf), "=q"(pf)
++        : "r"(base)
++        : "rax", "rbx", "rcx", "rdi", "cc", "memory");
++    oend("store32_unaligned", o, cf, zf, sf, pf);
++}
++
++/* 44 0f c3 07: REX.R extends the ModRM.reg *source* to r8d. */
++static void probe_store32_rexr(void)
++{
++    unsigned char o, cf, zf, sf, pf;
++    unsigned long base = (unsigned long)buf;
++    unsigned int v = 0x55667788U;
++    obegin();
++    __asm__ volatile (
++        "movq %5, %%rdi\n\t"
++        "movl %6, %%r8d\n\t"
++        "movl $0x11223344, %%ebx\n\t"
++        "xorl %%ecx, %%ecx\n\t"
++        "cmpl %%ecx, %%ebx\n\t"
++        ".byte 0x44,0x0f,0xc3,0x07\n\t"
++        "seto %0\n\t"
++        "setc %1\n\t"
++        "sete %2\n\t"
++        "sets %3\n\t"
++        "setp %4\n\t"
++        : "=q"(o), "=q"(cf), "=q"(zf), "=q"(sf), "=q"(pf)
++        : "r"(base), "r"(v)
++        : "rax", "rbx", "rcx", "rdi", "r8", "cc", "memory");
++    oend("store32_rexr", o, cf, zf, sf, pf);
++}
++
++/* 41 0f c3 07: REX.B extends the ModRM.r/m *base* to r15. */
++static void probe_store32_rexb(void)
++{
++    unsigned char o, cf, zf, sf, pf;
++    unsigned long base = (unsigned long)buf;
++    obegin();
++    __asm__ volatile (
++        "movq %5, %%r15\n\t"
++        "movl $0x11223344, %%eax\n\t"
++        "movl $0x11223344, %%ebx\n\t"
++        "xorl %%ecx, %%ecx\n\t"
++        "cmpl %%ecx, %%ebx\n\t"
++        ".byte 0x41,0x0f,0xc3,0x07\n\t"
++        "seto %0\n\t"
++        "setc %1\n\t"
++        "sete %2\n\t"
++        "sets %3\n\t"
++        "setp %4\n\t"
++        : "=q"(o), "=q"(cf), "=q"(zf), "=q"(sf), "=q"(pf)
++        : "r"(base)
++        : "rax", "rbx", "rcx", "r15", "cc", "memory");
++    oend("store32_rexb", o, cf, zf, sf, pf);
++}
++
++int _start(void)
++{
++    probe_store32();
++    probe_store64();
++    probe_store32_disp();
++    probe_store32_unaligned();
++    probe_store32_rexr();
++    probe_store32_rexb();
++    __asm__ volatile ("syscall"
++                      :
++                      : "a"((long)SYS_exit), "D"(42L)
++                      : "rcx", "r11", "memory");
++    __builtin_unreachable();
++}
+\ 文件末尾没有换行符
+diff -ruN a/tests/fixtures/sse.c b/tests/fixtures/sse.c
+--- a/tests/fixtures/sse.c	2026-12-02 03:18:22.000000000 +0800
++++ b/tests/fixtures/sse.c	2026-12-06 08:45:06.000000000 +0800
+@@ -20,6 +20,10 @@
+  *     integer-indefinite result of an out-of-range conversion;
+  *   - comisd/ucomisd commit exactly ZF/PF/CF, dumped as a 3-bit field, with
+  *     the unordered NaN case setting all three.
++ *   - the SSE2 shift-by-immediate group in every direction (word, dword, qword
++ *     and whole-register), including the counts 0, the lane width and above it,
++ *     where every bit shifts out -- a lifter that masked the count by the lane
++ *     width would disagree at exactly those records.
+  *
+  * build: gcc -nostdlib -static -no-pie -O1 -fcf-protection=none
+  */
+@@ -520,8 +524,84 @@
+     return hsum(dst);
+ }
+ 
++/* ---- the SSE2 shift-by-immediate group ----------------------------------
++ *
++ * These forms carry their count as an imm8, so the count here is a
++ * compile-time constant and the fixture pins the *architectural* rule rather
++ * than a masked one: a count at or above the lane width shifts every bit out --
++ * zero for the logical left and right shifts, the sign bit for the arithmetic
++ * ones -- it is not taken modulo the width (a masking lifter returns the input
++ * unchanged for count == width, which the 16/32/64 records catch).
++ *
++ * The bytes after `66 0f` are passed in as constants, so the encoding under
++ * test is fixed here and not chosen by the assembler: op2 is the group opcode
++ * (0x71 word, 0x72 dword, 0x73 qword/whole-register) and modrm is
++ * 0xc0 | digit<<3 | 0 (destination xmm0). The lane pattern is deliberately
++ * asymmetric, with a set sign bit in each lane class, so an arithmetic shift
++ * that borrowed bits from a neighbouring lane would show up in the record. */
++/* One record: the imm8 count is a literal here, so the bytes are constants and
++ * the assembler emits exactly the encoding under test. The tag is
++ * `<name>_<imm>`, which is why the records below read as one line each. */
++#define SHIFT_ONE(name, op2, modrm, imm)                                       \
++    do {                                                                       \
++        unsigned long in[2] __attribute__((aligned(16)));                      \
++        unsigned long out[2] __attribute__((aligned(16)));                     \
++        in[0] = 0x0706050403020180UL;                                          \
++        in[1] = 0x8f8e8d8c8b8a8901UL;                                          \
++        out[0] = 0;                                                            \
++        out[1] = 0;                                                            \
++        __asm__ volatile ("movdqu %[v], %%xmm0\n\t"                            \
++                          ".byte 0x66, 0x0f, %c[o], %c[m], %c[i]\n\t"          \
++                          "movdqu %%xmm0, %[r]\n\t"                            \
++                          : [r] "=m"(out)                                      \
++                          : [v] "m"(in), [o] "i"(op2), [m] "i"(modrm),         \
++                            [i] "i"(imm)                                       \
++                          : "xmm0", "memory");                                 \
++        orec(name "_" #imm, out[0], out[1], 2);                                \
++    } while (0)
++
+ /* ---- main ---------------------------------------------------------------- */
+ 
++/* `name_<imm>` into a caller buffer: the record tags are built from the count
++ * so the table below stays one line per encoding. */
++static void shift_tag(char *tag, const char *name, unsigned int imm)
++{
++    unsigned int k = 0;
++    while (name[k] != 0) {
++        tag[k] = name[k];
++        k = k + 1;
++    }
++    tag[k] = '_';
++    k = k + 1;
++    char d[4];
++    int n = 0;
++    if (imm == 0)
++        d[n++] = '0';
++    while (imm != 0) {
++        d[n++] = (char)('0' + (int)(imm % 10));
++        imm = imm / 10;
++    }
++    while (n > 0) {
++        n = n - 1;
++        tag[k] = d[n];
++        k = k + 1;
++    }
++    tag[k] = 0;
++}
++
++#define SHIFT_SET(name, op2, modrm, ...)                                      \
++    do {                                                                      \
++        unsigned int cs[8] = {__VA_ARGS__};                                   \
++        unsigned int ci = 0;                                                  \
++        unsigned int cn = (unsigned int)(sizeof(cs) / sizeof(cs[0]));         \
++        while (ci < cn) {                                                     \
++            char tag[40];                                                     \
++            shift_tag(tag, name, cs[ci]);                                     \
++            t_shift_rec(tag, op2, modrm, cs[ci]);                             \
++            ci = ci + 1;                                                      \
++        }                                                                     \
++    } while (0)
++
+ void _start(void)
+ {
+     sfill(abuf, 16, 0x00);            /* 00 01 02 ... 0f */
+@@ -576,6 +656,69 @@
+     orec("comis_eq", t_cmp_comis(2.5, 2.5), 0, 1);
+     orec("comis_nan", t_cmp_comis(__builtin_nan(""), 2.5), 0, 1);
+ 
++    /* The shift-by-immediate group. Counts 0, the lane width and the counts
++     * just above it are the interesting ones: width is where a masking lifter
++     * differs from the architecture, and width+1 where a clamp to width-1
++     * would differ from a correct zero/sign fill. */
++    SHIFT_ONE("psrlw", 0x71, 0xd0, 0);
++    SHIFT_ONE("psrlw", 0x71, 0xd0, 1);
++    SHIFT_ONE("psrlw", 0x71, 0xd0, 7);
++    SHIFT_ONE("psrlw", 0x71, 0xd0, 15);
++    SHIFT_ONE("psrlw", 0x71, 0xd0, 16);
++    SHIFT_ONE("psrlw", 0x71, 0xd0, 17);
++    SHIFT_ONE("psrlw", 0x71, 0xd0, 255);
++    SHIFT_ONE("psraw", 0x71, 0xe0, 1);
++    SHIFT_ONE("psraw", 0x71, 0xe0, 7);
++    SHIFT_ONE("psraw", 0x71, 0xe0, 15);
++    SHIFT_ONE("psraw", 0x71, 0xe0, 16);
++    SHIFT_ONE("psraw", 0x71, 0xe0, 255);
++    SHIFT_ONE("psllw", 0x71, 0xf0, 0);
++    SHIFT_ONE("psllw", 0x71, 0xf0, 1);
++    SHIFT_ONE("psllw", 0x71, 0xf0, 15);
++    SHIFT_ONE("psllw", 0x71, 0xf0, 16);
++    SHIFT_ONE("psllw", 0x71, 0xf0, 255);
++    SHIFT_ONE("psrld", 0x72, 0xd0, 0);
++    SHIFT_ONE("psrld", 0x72, 0xd0, 1);
++    SHIFT_ONE("psrld", 0x72, 0xd0, 15);
++    SHIFT_ONE("psrld", 0x72, 0xd0, 31);
++    SHIFT_ONE("psrld", 0x72, 0xd0, 32);
++    SHIFT_ONE("psrld", 0x72, 0xd0, 255);
++    SHIFT_ONE("psrad", 0x72, 0xe0, 1);
++    SHIFT_ONE("psrad", 0x72, 0xe0, 15);
++    SHIFT_ONE("psrad", 0x72, 0xe0, 31);
++    SHIFT_ONE("psrad", 0x72, 0xe0, 32);
++    SHIFT_ONE("psrad", 0x72, 0xe0, 255);
++    SHIFT_ONE("pslld", 0x72, 0xf0, 0);
++    SHIFT_ONE("pslld", 0x72, 0xf0, 1);
++    SHIFT_ONE("pslld", 0x72, 0xf0, 31);
++    SHIFT_ONE("pslld", 0x72, 0xf0, 32);
++    SHIFT_ONE("pslld", 0x72, 0xf0, 33);
++    SHIFT_ONE("pslld", 0x72, 0xf0, 255);
++    SHIFT_ONE("psrlq", 0x73, 0xd0, 0);
++    SHIFT_ONE("psrlq", 0x73, 0xd0, 1);
++    SHIFT_ONE("psrlq", 0x73, 0xd0, 63);
++    SHIFT_ONE("psrlq", 0x73, 0xd0, 64);
++    SHIFT_ONE("psrlq", 0x73, 0xd0, 65);
++    SHIFT_ONE("psrlq", 0x73, 0xd0, 255);
++    SHIFT_ONE("psllq", 0x73, 0xf0, 0);
++    SHIFT_ONE("psllq", 0x73, 0xf0, 1);
++    SHIFT_ONE("psllq", 0x73, 0xf0, 63);
++    SHIFT_ONE("psllq", 0x73, 0xf0, 64);
++    SHIFT_ONE("psllq", 0x73, 0xf0, 255);
++    SHIFT_ONE("psrldq", 0x73, 0xd8, 0);
++    SHIFT_ONE("psrldq", 0x73, 0xd8, 1);
++    SHIFT_ONE("psrldq", 0x73, 0xd8, 8);
++    SHIFT_ONE("psrldq", 0x73, 0xd8, 15);
++    SHIFT_ONE("psrldq", 0x73, 0xd8, 16);
++    SHIFT_ONE("psrldq", 0x73, 0xd8, 17);
++    SHIFT_ONE("psrldq", 0x73, 0xd8, 255);
++    SHIFT_ONE("pslldq", 0x73, 0xf8, 0);
++    SHIFT_ONE("pslldq", 0x73, 0xf8, 1);
++    SHIFT_ONE("pslldq", 0x73, 0xf8, 8);
++    SHIFT_ONE("pslldq", 0x73, 0xf8, 15);
++    SHIFT_ONE("pslldq", 0x73, 0xf8, 16);
++    SHIFT_ONE("pslldq", 0x73, 0xf8, 255);
++
+     {
+         long status = (long)(chk & 0xffUL);
+         __asm__ volatile ("syscall"
+diff -ruN a/tests/fixtures/x87.c b/tests/fixtures/x87.c
+--- a/tests/fixtures/x87.c	2026-12-02 07:38:16.000000000 +0800
++++ b/tests/fixtures/x87.c	2026-12-06 08:31:21.000000000 +0800
+@@ -259,6 +259,28 @@
+     orec(tag, flagbits(), sw & 0xffffUL);
+ }
+ 
++/* db f0+i / df f0+i  fcomi / fcomip: the same comparison as fucomi/fucomip
++ * with the same five flags, but a *quiet* NaN also raises #IA here, where
++ * fucomi leaves the status word alone for one. The record shape is identical,
++ * so the differential compares the one bit that distinguishes the encodings
++ * (IE = 0x01 in the status word) as well as the flags. */
++static void fcm_case(const char *tag, unsigned long ym, unsigned int ys,
++                     unsigned long xm, unsigned int xs, int pop)
++{
++    unsigned long sw = 0;
++    setv(ym, ys);
++    x87_fldt();
++    setv(xm, xs);
++    x87_fldt();
++    if (pop != 0)
++        __asm__ volatile ("fcomip %%st(1),%%st\n\t" XF5 "fnstsw %%ax"
++                          : [sw] "=a"(sw), XFOUT : "0"(0UL) : "cc", "memory");
++    else
++        __asm__ volatile ("fcomi %%st(1),%%st\n\t" XF5 "fnstsw %%ax"
++                          : [sw] "=a"(sw), XFOUT : "0"(0UL) : "cc", "memory");
++    orec(tag, flagbits(), sw & 0xffffUL);
++}
++
+ /* One fxam case: load the value, ask, record the status word with TOP masked
+  * out (TOP is not part of the answer) and the low byte (the exception flags,
+  * which fxam must not set). */
+@@ -501,6 +523,36 @@
+         orec("fcm_empty", flagbits(), sw & 0xffffUL);
+     }
+ 
++    /* ---- fcomi/fcomip: fucomi's flags, plus IE on a quiet NaN ----------
++     *
++     * The two encodings are separate in the decoder, so they are separate
++     * records here: the flags must match fucomi's exactly, and the status word
++     * must gain IE for a QNaN, which fucomi does not set. */
++    x87_reset();
++    fcm_case("fcomi_11", V_ONE, V_ONE, 0);
++    x87_reset();
++    fcm_case("fcomi_qnan", V_QNAN, V_ONE, 0);
++    x87_reset();
++    fcm_case("fcomi_snan", V_SNAN, V_ONE, 0);
++    x87_reset();
++    fcm_case("fcomi_den", V_DENORM, V_ONE, 0);
++    x87_reset();
++    fcm_case("fcomip_11", V_ONE, V_ONE, 1);
++    x87_reset();
++    fcm_case("fcomip_qnan", V_QNAN, V_ONE, 1);
++    /* fcomi changes no TOP; fcomip pops exactly once -- the same pair the
++     * fucomi records above pin, repeated for the fcomi spellings. */
++    x87_reset();
++    x87_push_one();
++    x87_push_zero();
++    __asm__ volatile ("fcomi %%st(1),%%st" : : : "memory");
++    dump_env("fcomi_no");
++    x87_reset();
++    x87_push_one();
++    x87_push_zero();
++    __asm__ volatile ("fcomip %%st(1),%%st" : : : "memory");
++    dump_env("fcomi_yes");
++
+     /* ---- the control word: store, load, and the masking rule ---------
+      *
+      * fldcw does not store what it is handed: bit 6 is forced to one, bits 7
+diff -ruN a/tests/fixtures/x87gap.c b/tests/fixtures/x87gap.c
+--- a/tests/fixtures/x87gap.c	1970-01-01 08:00:00.000000000 +0800
++++ b/tests/fixtures/x87gap.c	2026-12-06 08:46:43.000000000 +0800
+@@ -0,0 +1,142 @@
++/* SPDX-License-Identifier: MIT */
++/* x87gap.c — the x87 forms the model refuses, under --lift-all.
++ *
++ * The x87 model is deliberately arithmetic-free: it carries the register moves,
++ * the compares, fldt/fstpt, the environment and control words, fxam and
++ * fxsave/fxrstor, and refuses every form that would need 80-bit rounding or a
++ * floating-point memory conversion (`flds`/`fstps`, `fild`/`fistp`, the m32/m64
++ * arithmetic forms). Those refusals are exact — the decoder names the form — so
++ * a whole-image survey does not have to give up on such a function: --lift-all
++ * records it skipped with the feature name "x87 FP (unmodelled)", leaves it out
++ * of the lifted module, and a call into it becomes the dispatcher's reason-4
++ * trap. No instruction is invented and a skipped function never runs.
++ *
++ * Three builds pin the three halves of that rule:
++ *
++ *   x87gap        gap_unmodelled exists but is never called. The lift must
++ *                 report it exactly once (skip row + "; skipped" line), and the
++ *                 lifted program must print byte-for-byte what the native
++ *                 program prints, with the same exit status.
++ *   x87gap_call   (-DX87GAP_CALL) calls it. The native run executes the real
++ *                 FPU and prints 7; the lifted run must trap reason 4 at the
++ *                 skipped address instead of running a guessed body.
++ *   x87gap_entry  (-DX87GAP_ENTRY) puts the same bytes in `_start` itself. The
++ *                 entry function is never skipped, so the lift must stay a
++ *                 hard error carrying the decoder's own diagnostic and must
++ *                 print no skip row.
++ *
++ * gap_unmodelled is `used` so the compiler keeps it in a build that never
++ * calls it: the symbol is the point of the fixture.
++ *
++ * build: gcc -nostdlib -static -no-pie -O1 -fcf-protection=none
++ */
++#define SYS_write 1
++#define SYS_exit 60
++
++static char obuf[128];
++static unsigned int olen = 0;
++
++/* Two floats the unmodelled body loads and stores. They are never printed: the
++ * point is which bytes the guest decodes, not the values. */
++static float gvals[2] = {1.5f, -2.25f};
++
++static void oflush(void)
++{
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"((long)SYS_write), "D"(1L), "S"(obuf), "d"((long)olen)
++                      : "rcx", "r11", "memory");
++    olen = 0;
++}
++
++static void oputc(unsigned int c)
++{
++    obuf[olen] = (char)c;
++    olen = olen + 1;
++}
++
++static void ostr(const char *s)
++{
++    while (*s != 0) {
++        oputc((unsigned int)*s);
++        s = s + 1;
++    }
++}
++
++static void odec(int v)
++{
++    if (v >= 10)
++        odec(v / 10);
++    oputc((unsigned int)('0' + v % 10));
++}
++
++/* d9 /0 and d9 /3: `flds` and `fstps`, the m32 load and store-with-conversion.
++ * They are the first instruction in this function that does not decode, so the
++ * whole function is exactly one skip row. The leading `lea` decodes: the row
++ * must point at the x87 opcode, not at the function start. */
++__attribute__((noinline, used)) static int gap_unmodelled(void)
++{
++    __asm__ volatile (
++        "lea %[buf], %%rax\n\t"    /* modelled: rip-relative address materialisation */
++        ".byte 0xd9, 0x00\n\t"     /* flds (%rax)  -- unmodelled m32 load */
++        ".byte 0xd9, 0x18\n\t"     /* fstps (%rax) -- unmodelled m32 store */
++        : : [buf] "m"(gvals) : "rax", "memory");
++    return 7;
++}
++
++/* f2 0f 5d c1 = minsd %xmm1,%xmm0. The SSE scalar/packed FP arithmetic family
++ * is refused through the decoder's mandatory-prefix gate, so this function's
++ * row exercises the *prefix* half of the classifier: only a 0x66/0xf2/0xf3
++ * byte in front of the 0f map may be classified, and the row must point at the
++ * 0f 5d opcode. */
++__attribute__((noinline, used)) static double gap_fpmin(double a, double b)
++{
++    double r = 0.0;
++    __asm__ volatile (
++        "movsd %[a], %%xmm0\n\t"
++        "movsd %[b], %%xmm1\n\t"
++        ".byte 0xf2, 0x0f, 0x5d, 0xc1\n\t"    /* minsd %xmm1,%xmm0 */
++        "movsd %%xmm0, %[r]\n\t"
++        : [r] "=m"(r) : [a] "m"(a), [b] "m"(b)
++        : "xmm0", "xmm1", "memory");
++    return r;
++}
++
++#ifndef X87GAP_CALL
++#define X87GAP_CALL 0
++#endif
++#ifndef X87GAP_CALL_FP
++#define X87GAP_CALL_FP 0
++#endif
++#ifndef X87GAP_ENTRY
++#define X87GAP_ENTRY 0
++#endif
++
++int _start(void)
++{
++    int total = 41;
++#if X87GAP_ENTRY
++    /* The same bytes, in the entry function: never a skip. The lift must fail
++     * with the decoder's diagnostic for the m32 form. */
++    __asm__ volatile (
++        "lea %[buf], %%rax\n\t"
++        ".byte 0xd9, 0x00\n\t"
++        : : [buf] "m"(gvals) : "rax", "memory");
++#endif
++#if X87GAP_CALL
++    total = gap_unmodelled();
++#endif
++#if X87GAP_CALL_FP
++    total = 3 + (int)gap_fpmin(1.5, 2.25);
++#endif
++    ostr("x87gap:");
++    odec(total);
++    oputc('\n');
++    oflush();
++    __asm__ volatile ("syscall"
++                      :
++                      : "a"((long)SYS_exit), "D"(42L)
++                      : "rcx", "r11", "memory");
++    __builtin_unreachable();
++}
+\ 文件末尾没有换行符
+diff -ruN a/tests/fixtures/x87lock.c b/tests/fixtures/x87lock.c
+--- a/tests/fixtures/x87lock.c	1970-01-01 08:00:00.000000000 +0800
++++ b/tests/fixtures/x87lock.c	2026-12-06 08:48:20.000000000 +0800
+@@ -0,0 +1,35 @@
++/* tests/fixtures/x87lock.c -- a LOCKed SSE form is #UD, not a skip.
++ *
++ * f0 0f 5d c1 spells minps %xmm1,%xmm0 with a LOCK prefix in front of it, which
++ * is #UD on hardware: there is nothing for LOCK to make atomic. The skip
++ * classifier for the SSE FP arithmetic family must not adopt it just because
++ * the unprefixed minps at the next address is classified -- the decoder
++ * consumes the LOCK byte, so the failing row would otherwise start at the 0f 5d
++ * and look exactly like an unprefixed form. This fixture pins that the lift
++ * stays a hard error with no skip row. Nothing calls the function; it only has
++ * to be in the image (and in .symtab) for a survey to reach it.
++ */
++
++__attribute__((noinline, used)) static double locked_min(double a, double b)
++{
++    double r = 0.0;
++    __asm__ volatile (
++        "movsd %[a], %%xmm0\n\t"
++        "movsd %[b], %%xmm1\n\t"
++        ".byte 0xf0, 0x0f, 0x5d, 0xc1\n\t"      /* lock minps %xmm1,%xmm0 */
++        "movsd %%xmm0, %[r]\n\t"
++        : [r] "=m"(r)
++        : [a] "m"(a), [b]"m"(b)
++        : "xmm0", "xmm1", "memory");
++    return r;
++}
++
++void _start(void)
++{
++    long rc = 42;
++    __asm__ volatile ("syscall"
++                      :
++                      : "a"((long)60), "D"(rc)
++                      : "rcx", "r11", "memory");
++    __builtin_unreachable();
++}
+\ 文件末尾没有换行符
+diff -ruN a/tests/run.sh b/tests/run.sh
+--- a/tests/run.sh	2026-12-06 08:18:24.000000000 +0800
++++ b/tests/run.sh	2026-12-06 08:55:11.000000000 +0800
+@@ -374,6 +374,27 @@
+ # reload after it. Section 8m requires the native, lifted-native and wasm32
+ # runs to agree byte-for-byte and to keep the fixed exit status.
+ build_fixture fences.c fences
++# movnti: 0f c3, the non-temporal GPR store. Raw .byte sequences keep the six
++# encodings (32/64-bit, disp8, unaligned, REX.R source, REX.B base) independent
++# of what gcc emits, and the fixture prints the bytes the store left behind plus
++# the five flags it must not touch. Section 8m2 requires native, lifted-native
++# and wasm32 to agree; before this opcode was decoded the lift failed with
++# "unsupported two-byte opcode 0x0f c3" and a stripped static busybox (musl's
++# memset streams its large-size path through movnti) could not be lifted at all.
++build_fixture movnti.c movnti
++# x87gap: an x87 body the arithmetic-free FPU model refuses (flds/fstps m32 as
++# raw bytes, so the encoding does not depend on gcc's choice of x87 form).
++# Under --lift-all the function must be recorded skipped with the feature name
++# "x87 FP (unmodelled)", left out of the lifted module, and a call into it must
++# trap reason 4 at its address -- while a supported x87 form (or any other
++# instruction) keeps its hard error. The entry variant puts the same bytes in
++# _start, which may never be skipped: that lift must stay a hard failure.
++# Section 8m3 pins all three.
++build_fixture x87gap.c x87gap
++build_fixture x87gap.c x87gap_call -DX87GAP_CALL=1
++build_fixture x87gap.c x87gap_call_fp -DX87GAP_CALL_FP=1
++build_fixture x87gap.c x87gap_entry -DX87GAP_ENTRY=1
++build_fixture x87lock.c x87lock
+ # mprotect: x86-64 syscall 10. The runtime validates the arguments and keeps a
+ # software page-permission table; read/write access is checked at every guest
+ # load/store (docs/semantics.md §6/§7). This non-faulting fixture stores
+@@ -3251,6 +3272,232 @@
+     bad "build-wasm.sh could not build fences.wasm"
+ fi
+ 
++# --- 8m2. movnti (0f c3): a non-temporal store is an ordinary store ---------
++# The decoder used to refuse 0f c3 outright, so a real stripped static busybox
++# could not be lifted: musl's memset streams its large-size path through movnti
++# and every function that calls memset carries it. architecturally the "nt" is a
++# cache hint only -- the instruction is a plain store at the encoded width (4, or
++# 8 with REX.W), it writes no flag, it has no alignment requirement, and there
++# is no register destination (ModRM.mod = 3 is #UD, pinned by the decoder unit
++# tests along with the #UD 0x66 and LOCK spellings, which a fixture cannot
++# execute). The fixture's six records cover exactly those properties.
++say "movnti: a non-temporal store agrees on native, lifted native and wasm32"
++# First prove the fixture really contains the instruction six times: without
++# this, a lift that silently ignored the opcode would still look green.
++if [ "$(objdump -d "$FIXTURES/movnti" 2>/dev/null | grep -cE '^ +[0-9a-f]+:.*\bmovnti\b')" -eq 6 ]; then
++    ok "the movnti fixture carries 6 movnti instructions (32/64-bit, disp8, REX)"
++else
++    bad "the movnti fixture does not carry the 6 expected movnti encodings"
++fi
++movnti_ref_rc=0
++lock "$FIXTURES/movnti" >"$BUILD/movnti.gcc.out" 2>"$BUILD/movnti.gcc.err" \
++    || movnti_ref_rc=$?
++movnti_records=$(grep -c '^store' "$BUILD/movnti.gcc.out" 2>/dev/null)
++if [ "$movnti_ref_rc" -eq 42 ] && [ "${movnti_records:-0}" -eq 6 ] \
++        && grep -qx 'store32:0000000000000010 a5a5a5a511223344 a5a5a5a5a5a5a5a5' \
++            "$BUILD/movnti.gcc.out" \
++        && grep -qx 'store64:0000000000000010 1122334455667788 a5a5a5a5a5a5a5a5' \
++            "$BUILD/movnti.gcc.out" \
++        && grep -qx 'store32_unaligned:0000000000000010 a5a5a511223344a5 a5a5a5a5a5a5a5a5' \
++            "$BUILD/movnti.gcc.out"; then
++    ok "gcc reference: 6 movnti records, exact 4/8-byte widths and untouched flags"
++else
++    bad "gcc reference for movnti: exit $movnti_ref_rc, ${movnti_records:-0} record(s), \
++or a store landed at the wrong width, address or flag state"
++fi
++if lock ./"$BUILD/x64lang" "$FIXTURES/movnti" -o "$BUILD/movnti.ll" --stats \
++        2>"$BUILD/movnti.stats.log"; then
++    if grep -q 'traps=0' "$BUILD/movnti.stats.log"; then
++        ok "the six movnti stores lift with no trap and no dropped instruction"
++    else
++        bad "the lifted movnti IR reports a trap: $(tail -1 "$BUILD/movnti.stats.log")"
++    fi
++else
++    bad "x64lang failed on movnti: $(tail -1 "$BUILD/movnti.stats.log")"
++fi
++if command -v opt >/dev/null; then
++    if lock opt -passes=verify -disable-output "$BUILD/movnti.ll" \
++            2>"$BUILD/movnti.verify"; then
++        ok "opt -passes=verify accepts the lifted movnti IR"
++    else
++        cat "$BUILD/movnti.verify"
++        bad "the movnti .ll does not verify"
++    fi
++fi
++if lock ./scripts/build-wasm.sh --native "$BUILD/movnti.ll" "$BUILD/movnti.native" \
++        >"$BUILD/movnti-link.log" 2>&1; then
++    movnti_lifted_rc=0
++    lock "$BUILD/movnti.native" >"$BUILD/movnti.native.out" \
++        2>"$BUILD/movnti.native.err" || movnti_lifted_rc=$?
++    if [ "$movnti_lifted_rc" -eq 42 ] \
++            && cmp -s "$BUILD/movnti.native.out" "$BUILD/movnti.gcc.out"; then
++        ok "lifted native movnti: exit 42 and the gcc stdout"
++    else
++        bad "lifted native movnti: exit $movnti_lifted_rc, want 42, or stdout differs"
++    fi
++else
++    cat "$BUILD/movnti-link.log"
++    bad "build-wasm.sh --native failed on the lifted movnti IR"
++fi
++if lock ./scripts/build-wasm.sh "$FIXTURES/movnti" "$BUILD/movnti.wasm" \
++        >"$BUILD/movnti-wasm.log" 2>&1; then
++    if lock "$NODE" tests/run_host.mjs "$BUILD/movnti.wasm" --expect-exit 42 \
++            --expect-out "$BUILD/movnti.gcc.out" \
++            --save-out "$BUILD/movnti.wasm.out"; then
++        ok "wasm32 movnti: exit 42 and the native bytes"
++    else
++        bad "the wasm32 movnti leg failed"
++    fi
++    if [ -f "$BUILD/movnti.native.out" ] \
++            && cmp -s "$BUILD/movnti.native.out" "$BUILD/movnti.wasm.out"; then
++        ok "wasm32 stdout is byte-for-byte the lifted native stdout"
++    else
++        bad "wasm32 and lifted native movnti stdout differ"
++    fi
++else
++    cat "$BUILD/movnti-wasm.log"
++    bad "build-wasm.sh could not build movnti.wasm"
++fi
++
++# --- 8m3. the encodings the model refuses are skipped by name --------------
++# Two classes are classified for a whole-image survey: the x87 forms that would
++# need 80-bit FP arithmetic or a float memory conversion (the FPU model is
++# arithmetic-free on purpose), and the SSE FP arithmetic family (min/max/sqrt
++# and the packed ss/sd neighbours) whose scalar spellings are the only ones the
++# decoder claims. Both refusals are exact, so --lift-all records each function
++# skipped with its address and bytes, leaves it out of the lifted module, and a
++# call into it is the dispatcher's reason-4 trap. The flip side is pinned too:
++# the entry function is never skipped, so the same bytes in _start stay a hard
++# error. Every non-x87 or non-classified decode error keeps its hard meaning --
++# the badop legs above and below pin that, and the classifier only runs after a
++# decode failure.
++say "x87gap: refused x87 and SSE-FP bodies are skipped by name, not fatal to the image"
++x87gap_addr=$(nm "$FIXTURES/x87gap" | awk '$3=="gap_unmodelled"{print $1}')
++x87gap_hex=$(printf '%016x' "$((16#${x87gap_addr:-0}))")
++# Every skip row must point at the refusing opcode, not at the function start:
++# both fixtures open with instructions that decode, so a row naming the function
++# address would mean the classifier guessed instead of decoding.
++x87gap_op=$(objdump -d "$FIXTURES/x87gap" 2>/dev/null | awk '
++    /^[0-9a-f]+ <.*>:$/ { infn = ($0 ~ /<gap_unmodelled>:/); next }
++    infn && /flds/ { print $1; exit }' | tr -d ':')
++x87gap_op_hex=$(printf '%016x' "$((16#${x87gap_op:-0}))")
++x87gap_fp=$(nm "$FIXTURES/x87gap" | awk '$3=="gap_fpmin"{print $1}')
++x87gap_fp_hex=$(printf '%016x' "$((16#${x87gap_fp:-0}))")
++x87gap_fp_op=$(objdump -d "$FIXTURES/x87gap" 2>/dev/null | awk '
++    /^[0-9a-f]+ <.*>:$/ { infn = ($0 ~ /<gap_fpmin>:/); next }
++    infn && /minsd/ { print $1; exit }' | tr -d ':')
++# The recorded address of an SSE refusal is the 0f byte, i.e. the instruction
++# start plus the mandatory prefix byte the decoder consumed before the map.
++x87gap_fp_op_hex=$(printf '%016x' "$(( 16#${x87gap_fp_op:-0} + 1 ))")
++if [ -n "${x87gap_addr:-}" ] && [ -n "${x87gap_op:-}" ] \
++        && [ -n "${x87gap_fp:-}" ] && [ -n "${x87gap_fp_op:-}" ]; then
++    ok "x87gap names gap_unmodelled at 0x$x87gap_hex (flds at 0x$x87gap_op_hex) and gap_fpmin at 0x$x87gap_fp_hex (the 0f 5d at 0x$x87gap_fp_op_hex)"
++else
++    bad "cannot read gap_unmodelled/gap_fpmin and their refusing opcodes from x87gap"
++fi
++if lock ./"$BUILD/x64lang" "$FIXTURES/x87gap" --lift-all -o "$BUILD/x87gap.ll" \
++        --stats >"$BUILD/x87gap.lift.out" 2>"$BUILD/x87gap.lift.err"; then
++    ok "lifted x87gap with --lift-all: \
++$(grep -o 'skipped=[0-9]*' "$BUILD/x87gap.lift.err" | head -1)"
++else
++    bad "x64lang refused x87gap under --lift-all: $(head -1 "$BUILD/x87gap.lift.err")"
++fi
++if grep -q 'skipped=2' "$BUILD/x87gap.lift.err" \
++        && [ "$(grep -c '^x64lang: skipped ' "$BUILD/x87gap.lift.err")" -eq 2 ] \
++        && grep -qE "^x64lang: skipped gap_unmodelled at 0x$x87gap_hex .*x87 FP \(unmodelled\) at 0x$x87gap_op_hex \[d9 00" \
++                "$BUILD/x87gap.lift.err" \
++        && grep -qE "^x64lang: skipped gap_fpmin at 0x$x87gap_fp_hex .*SSE FP arithmetic \(unmodelled\) at 0x$x87gap_fp_op_hex \[0f 5d c1" \
++                "$BUILD/x87gap.lift.err"; then
++    ok "both classes are reported at the refusing opcode: \
++$(grep '^x64lang: skipped ' "$BUILD/x87gap.lift.err" | tail -1)"
++else
++    bad "the skip report does not name both classes at their opcodes: \
++$(head -3 "$BUILD/x87gap.lift.err")"
++fi
++if [ "$(grep -c '^; skipped ' "$BUILD/x87gap.ll")" -eq 2 ] \
++        && grep -q 'x87 FP (unmodelled)' "$BUILD/x87gap.ll" \
++        && grep -q 'SSE FP arithmetic (unmodelled)' "$BUILD/x87gap.ll"; then
++    ok "the lifted module records both skipped functions in its header"
++else
++    bad "the lifted module does not carry the two skipped rows"
++fi
++x87gap_ref_rc=0
++lock "$FIXTURES/x87gap" >"$BUILD/x87gap.gcc.out" 2>"$BUILD/x87gap.gcc.err" \
++    || x87gap_ref_rc=$?
++if lock ./scripts/build-wasm.sh --native "$BUILD/x87gap.ll" "$BUILD/x87gap.native" \
++        >"$BUILD/x87gap-native.log" 2>&1; then
++    ok "linked the lifted x87gap"
++else
++    cat "$BUILD/x87gap-native.log"
++    bad "build-wasm.sh --native could not link x87gap.ll"
++fi
++if [ -x "$BUILD/x87gap.native" ]; then
++    x87gap_lift_rc=0
++    lock "$BUILD/x87gap.native" >"$BUILD/x87gap.native.out" \
++        2>"$BUILD/x87gap.native.err" || x87gap_lift_rc=$?
++    if [ "$x87gap_lift_rc" -eq "$x87gap_ref_rc" ] \
++            && cmp -s "$BUILD/x87gap.gcc.out" "$BUILD/x87gap.native.out"; then
++        ok "the lifted x87gap exits $x87gap_lift_rc with byte-for-byte the native stdout"
++    else
++        bad "the lifted x87gap differs: lifted rc=$x87gap_lift_rc native rc=$x87gap_ref_rc"
++    fi
++fi
++# A call into either skipped body is the dispatcher's reason-4 trap at that
++# address: no guessed body, no silent no-op. The native builds print their
++# total (41 for the plain build, 7 and 4 for the two call builds).
++for pair in x87gap_call:gap_unmodelled x87gap_call_fp:gap_fpmin; do
++    one=${pair%%:*}
++    one_sym=${pair##*:}
++    one_addr=$(nm "$FIXTURES/$one" | awk -v s="$one_sym" '$3==s{print $1}')
++    one_hex=$(printf '%016x' "$((16#${one_addr:-0}))")
++    if lock ./"$BUILD/x64lang" "$FIXTURES/$one" --lift-all \
++            -o "$BUILD/$one.ll" 2>"$BUILD/$one.lift.err" \
++            && lock ./scripts/build-wasm.sh --native "$BUILD/$one.ll" \
++                    "$BUILD/$one.native" >"$BUILD/$one-native.log" 2>&1; then
++        one_rc=0
++        lock "$BUILD/$one.native" >/dev/null 2>"$BUILD/$one.err" || one_rc=$?
++        if [ "$one_rc" -eq 132 ] \
++                && grep -qE "guest trap at 0x0*${one_addr} reason 4" "$BUILD/$one.err"; then
++            ok "a call to the skipped body of $one traps reason 4 at 0x$one_hex: \
++$(head -1 "$BUILD/$one.err")"
++        else
++            bad "the skipped body of $one did not trap reason 4 at 0x$one_hex: \
++rc=$one_rc $(head -1 "$BUILD/$one.err" 2>/dev/null)"
++        fi
++    else
++        bad "x64lang or the link failed for $one: \
++$(head -1 "$BUILD/$one.lift.err" 2>/dev/null)"
++    fi
++done
++# The entry function is never skippable: the identical bytes in _start must be a
++# hard error that carries the decoder's own diagnostic and no skip row.
++# The classifier must not swallow a form that is #UD for a different reason: a
++# LOCK in front of one of these opcodes keeps its hard error and produces no
++# skip row.
++x87lock_rc=0
++lock ./"$BUILD/x64lang" "$FIXTURES/x87lock" --lift-all -o "$BUILD/x87lock.ll" \
++    --stats >"$BUILD/x87lock.lift.out" 2>"$BUILD/x87lock.lift.err" || x87lock_rc=$?
++if [ "$x87lock_rc" -ne 0 ] && grep -q '0x0f 5d' "$BUILD/x87lock.lift.err" \
++        && ! grep -q '^x64lang: skipped ' "$BUILD/x87lock.lift.err"; then
++    ok "a LOCKed minps stays a hard error, not a skip: \
++$(head -1 "$BUILD/x87lock.lift.err")"
++else
++    bad "a LOCKed minps was classified as a skip: rc=$x87lock_rc \
++$(head -1 "$BUILD/x87lock.lift.err" 2>/dev/null)"
++fi
++x87gap_entry_rc=0
++lock ./"$BUILD/x64lang" "$FIXTURES/x87gap_entry" --lift-all \
++    -o "$BUILD/x87gap_entry.ll" --stats >"$BUILD/x87gap_entry.lift.out" \
++    2>"$BUILD/x87gap_entry.lift.err" || x87gap_entry_rc=$?
++if [ "$x87gap_entry_rc" -ne 0 ] \
++        && grep -q 'x87 fld/fst/fstp m32' "$BUILD/x87gap_entry.lift.err" \
++        && ! grep -q '^x64lang: skipped ' "$BUILD/x87gap_entry.lift.err"; then
++    ok "the entry function is never skipped: $(head -1 "$BUILD/x87gap_entry.lift.err")"
++else
++    bad "the x87 refusal in _start was not a hard error: rc=$x87gap_entry_rc \
++$(head -1 "$BUILD/x87gap_entry.lift.err" 2>/dev/null)"
++fi
++
+ # --- 8n. mprotect: validation and the non-faulting transitions -------------
+ # x86-64 syscall 10. The model keeps a software page-permission table (no MMU);
+ # this fixture requires the two calls that a real kernel accepts (PROT_READ on
