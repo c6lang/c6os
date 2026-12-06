@@ -7,6 +7,13 @@
  * resolves inside this table, and writes outside the tmpfs are refused with
  * -EROFS instead of silently reaching the machine running the page.
  *
+ * A manifest file entry may carry `hardlink` (an absolute guest path) instead of
+ * a blob window: Docker images hardlink every applet to /bin/busybox, so the
+ * packer stores those bytes once.  The constructor keeps such a row as an
+ * ordinary `kind: 'file'` node and, in a second pass, points its `data` at the
+ * target node's buffer -- so stat/statx sizes (fileSize()) and reads are the
+ * owner's, exactly as a real hardlink looks to the guest.
+ *
  * The class implements the *host-side* half of the c6os fs channel
  * (c6_wasm_fs_open/read/write/close/fstat/lseek/getcwd/stat/access/mkdir/
  * getdents64/readlinkat plus the X4d follow-up unlink/rename/symlink/chmod/
@@ -382,7 +389,25 @@ export class ImageFs {
 				const len = Number(e.bytes || 0);
 				node.data = this.blob.subarray(off, off + len);
 			}
+			/* Hardlinked image entries (Docker packs every busybox applet as a
+			 * link to /bin/busybox, see tools/x64-docker-image.mjs) carry no
+			 * bytes of their own: the second pass below aliases the owner. */
+			if (e.hardlink) node.hardlink = e.hardlink;
 			this.nodes.set(node.path, node);
+		}
+		/* Resolve hardlinks in one step.  fileSize() derives st_size from
+		 * data.length, so aliasing the owner's buffer makes stat/statx report
+		 * the real size and every read return the owner's bytes. */
+		for (const node of this.nodes.values()) {
+			if (!node.hardlink) continue;
+			const target = this.nodes.get(norm(node.hardlink));
+			if (!target || target.kind !== 'file') {
+				throw new Error(
+					`vfs: image entry ${node.path} is a hardlink to ${node.hardlink}, ` +
+						`which is ${target ? `a ${target.kind}, not a file` : 'missing'}`
+				);
+			}
+			node.data = target.data;
 		}
 		/* Synthetic read-only nodes on top of the image (see image-extra.mjs).
 		 * They are ordinary table rows, so lookup/stat/open/access/getdents64

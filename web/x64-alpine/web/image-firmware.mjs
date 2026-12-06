@@ -53,6 +53,23 @@
  * page can therefore trust the returned manifest, and a corrupted upload fails
  * loudly instead of half-booting.
  *
+ * HARDLINKS
+ * ---------
+ * A `kind: 'file'` entry may carry an optional `hardlink` field naming another
+ * entry whose bytes it shares: Docker images hardlink every busybox applet to
+ * `/bin/busybox`, and the packer stores the payload once (see
+ * `tools/x64-docker-image.mjs`).  Such an entry has `offset: 0` and `bytes: 0`
+ * and no bytes in the blob.  Validation keeps the field strictly optional (a
+ * manifest without it behaves exactly as before) and rejects misuse:
+ *   EBADPATH   hardlink is not a non-empty absolute normalised path, or it
+ *              points at the entry itself
+ *   EBADENTRY  hardlink is set on a dir/symlink entry, or does not name an
+ *              existing `kind: 'file'` entry, or names another hardlink (no
+ *              chains)
+ *   EBADENTRY  hardlink entry carries a payload (offset !== 0 or bytes !== 0)
+ * The target entry must be the payload owner, so a reader can resolve every
+ * link in one step.
+ *
  * Errors carry `{ name: 'FirmwareError', code, offset?, path? }`:
  *   EBADTYPE ETRUNCATED EBADMAGIC EOVERSIZE EBADJSON EBADMANIFEST
  *   EBADBLOBLEN EBADPATH EBADMODE EBADOFFSET EBADENTRY ELENGTH
@@ -191,6 +208,10 @@ function validateManifest(manifest, blobLength) {
 
 	const counts = { entries: entries.length, dirs: 0, files: 0, symlinks: 0 };
 	const seen = new Set();
+	/* Hardlinked rows are resolved after the loop: a link may name an entry that
+	 * appears later in the table, so the existence/kind/chain checks need every
+	 * path first. */
+	const hardlinks = [];
 	for (let i = 0; i < entries.length; i++) {
 		const e = entries[i];
 		const where = `manifest.entries[${i}]`;
@@ -200,6 +221,11 @@ function validateManifest(manifest, blobLength) {
 		seen.add(e.path);
 		if (typeof e.kind !== 'string' || !ENTRY_KINDS.has(e.kind)) {
 			fail('EBADENTRY', `${where}: kind must be one of dir|file|symlink, got ${JSON.stringify(e.kind)}`, { path: e.path });
+		}
+		/* The optional hardlink alias belongs to regular files only: a directory
+		 * or a symlink with one is a corrupt (or hand-made) manifest. */
+		if (e.hardlink !== undefined && e.kind !== 'file') {
+			fail('EBADENTRY', `${where}: only file entries may carry "hardlink" (${e.path} is ${e.kind})`, { path: e.path });
 		}
 		checkMode(e.mode, where);
 		if (e.mtimeMs !== undefined && !Number.isFinite(e.mtimeMs)) {
@@ -229,6 +255,47 @@ function validateManifest(manifest, blobLength) {
 			}
 			if (offset + bytes > Number.MAX_SAFE_INTEGER) {
 				fail('EBADOFFSET', `${where}: file ${e.path} window overflows`, { path: e.path, offset });
+			}
+			if (e.hardlink !== undefined) {
+				checkAbsolutePath(e.hardlink, `${where}.hardlink`);
+				if (e.hardlink === e.path) {
+					fail('EBADPATH', `${where}: file ${e.path} cannot be its own hardlink target`, { path: e.path });
+				}
+				/* The payload lives in the target's window; a hardlink with bytes
+				 * of its own would make the blob ambiguous. */
+				if (offset !== 0 || bytes !== 0) {
+					fail(
+						'EBADENTRY',
+						`${where}: hardlink ${e.path} must not carry payload ` +
+							`(offset=${offset} bytes=${bytes}, expected 0/0)`,
+						{ path: e.path }
+					);
+				}
+				hardlinks.push({ path: e.path, target: e.hardlink, where });
+			}
+		}
+	}
+
+	/* Second pass: every hardlink must name a payload owner. */
+	if (hardlinks.length > 0) {
+		const byPath = new Map();
+		for (const e of entries) byPath.set(e.path, e);
+		for (const h of hardlinks) {
+			const target = byPath.get(h.target);
+			if (!target) {
+				fail('EBADENTRY', `${h.where}: hardlink ${h.path} names ${JSON.stringify(h.target)}, which is not in entries`, {
+					path: h.path,
+				});
+			}
+			if (target.kind !== 'file') {
+				fail('EBADENTRY', `${h.where}: hardlink ${h.path} names ${h.target}, which is ${target.kind}, not a file`, {
+					path: h.path,
+				});
+			}
+			if (target.hardlink !== undefined) {
+				fail('EBADENTRY', `${h.where}: hardlink ${h.path} names ${h.target}, which is itself a hardlink (chains are not allowed)`, {
+					path: h.path,
+				});
 			}
 		}
 	}
