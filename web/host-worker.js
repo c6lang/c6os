@@ -1874,6 +1874,15 @@ function makeKernelImports() {
     c6_wasm_socket_sendto: (...a) => kernelSocket('sendto')(...a),
     c6_wasm_socket_recvfrom: (...a) => kernelSocket('recvfrom')(...a),
     c6_wasm_socket_close: (...a) => kernelSocket('close')(...a),
+    /* Window geometry: a TUI lays out for the terminal's real grid, so a
+     * compiled-in 80x24 makes its boxes ragged.  These are the ABI's
+     * terminal-size imports; the page already keeps the size in the SAB
+     * (I_WS_ROWS/I_WS_COLS).  This legacy host has no resize-sequence word,
+     * so seq answers 0 = "no resize events here" (the x64-alpine adapter owns
+     * that path) and the guest simply re-reads TIOCGWINSZ when it redraws. */
+    c6_wasm_winsize_rows: () => ttyWindowSize().rows,
+    c6_wasm_winsize_cols: () => ttyWindowSize().cols,
+    c6_wasm_winsize_seq: () => 0,
     c6_wasm_poll_get: (fd) => (isRealMode() ? c6PollGet(fd) : 0),
     c6_wasm_getsockopt: (...a) => (isRealMode() ? socketImport('getsockopt', a) : -38),
     c6_wasm_setsockopt: (...a) => (isRealMode() ? socketImport('setsockopt', a) : -38),

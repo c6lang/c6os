@@ -521,6 +521,12 @@ function ensureAgentWasm() {
     c6_wasm_socket_sendto: (fd, b, n, f, a, al) => num(hs(SYS.SENDTO, fd, b, n, f, a, al)),
     c6_wasm_socket_recvfrom: (fd, b, n, f, a, alp) => num(hs(SYS.RECVFROM, fd, b, n, f, a, alp)),
     c6_wasm_socket_close: (fd) => num(hs(SYS.CLOSE, fd)),
+/* Window geometry: a fake host with no terminal answers 0 (= "unknown"),
+     * and the kernel then uses its documented 80x24 default instead of a
+     * 0x0 winsize.  No SAB here, so there is no resize sequence either. */
+    c6_wasm_winsize_rows: () => 0,
+    c6_wasm_winsize_cols: () => 0,
+    c6_wasm_winsize_seq: () => 0,
     c6_wasm_poll_get: (fd) => c6PollGet(fd),
     c6_wasm_getsockopt: (fd, l, o, val, lenp) => num(hs(SYS.GETSOCKOPT, fd, l, o, val, 0, lenp)),
     c6_wasm_setsockopt: (fd, l, o, val, len) => num(hs(SYS.SETSOCKOPT, fd, l, o, val, len, 0)),

@@ -38,6 +38,11 @@
 import { SocketHost } from './net-host.mjs';
 import { createProcfs } from './procfs.mjs';
 import { createAgentCache, agentCacheKey, sha256Hex, now as agentNow } from './agent-cache.mjs';
+/* The SAB control-block indices: the page and this Worker already share one
+ * tty-layout.mjs, and the window-geometry host imports below read COLS/ROWS/
+ * RESIZE_SEQ out of it.  A hardcoded 14 would silently drift from the page on
+ * the next layout change. */
+import { TTY_INDEX } from './tty-layout.mjs';
 
 const PAGE_SIZE = 65536;
 /* Phase D2: one host idle slice while a blocking wait4() has no runnable
@@ -1410,7 +1415,11 @@ export class Runtime {
 			dropped: 0,     /* no kernel export / no target: honest no-op */
 			hostTakes: 0,   /* ^C bytes turned into a signal at a host poll point */
 			hostSends: 0,   /* ...of those, delivered to the running process */
+			winch: 0,       /* SAB RESIZE_SEQ moves turned into SIGWINCH */
 		};
+		/* Last SAB RESIZE_SEQ this adapter acted on (undefined = no baseline
+		 * yet: the page's pre-boot fit is not a resize event). */
+		this._resizeSeq = undefined;
 		this.lastSignal = 0;
 		/* ---- per-process interval timers (ITIMER_REAL, see _fireDueTimers) --
 		 * BusyBox ping sends probe #1 inline and arms setitimer(ITIMER_REAL) so
@@ -2555,6 +2564,9 @@ export class Runtime {
 		 * must not depend on a tty being present (a page can have no
 		 * terminal, and a timer still has to fire). */
 		this._fireDueTimers(where);
+		/* A page resize is the tty's other asynchronous event (SIGWINCH); it
+		 * shares these poll points so nothing has to poll the SAB. */
+		this._raiseWinchIfResized(where);
 		const tty = this.tty;
 		if (!tty || typeof tty.peekInterrupt !== 'function') return false;
 		if (this._takingInterrupt) return false;
@@ -2608,6 +2620,83 @@ export class Runtime {
 	_signalWantsEintr() {
 		if (!this.currentProc) return false;
 		return this._signalPending(this.currentProc) !== 0n;
+	}
+
+	/* ---- window geometry (the page's SAB is the only source of truth) ----
+	 * c6os.wasm used to answer TIOCGWINSZ with a compiled-in 24x80, so a TUI
+	 * sized its box for 80 columns while the renderer's grid had the page's
+	 * real width and every frame came out ragged (the dialog borders in the
+	 * 2026-12-07 report).  The kernel now asks these three host imports
+	 * instead; they are the SAB words page.js already maintains
+	 * (COLS/ROWS/RESIZE_SEQ), so no new state is invented here.
+	 *
+	 * 0 means "this host has no terminal" (Node smoke tests, a page without
+	 * cross-origin isolation) and the kernel falls back to its documented
+	 * 80x24 -- it never sees a 0x0 winsize and never traps. */
+	_winSize() {
+		const tty = this.tty;
+		if (tty && typeof tty.windowSize === 'function') {
+			try {
+				const ws = tty.windowSize();
+				if (ws && ws.cols > 0 && ws.rows > 0) {
+					return {
+						rows: Math.min(ws.rows, 0xffff),
+						cols: Math.min(ws.cols, 0xffff),
+					};
+				}
+			} catch { /* a broken tty must never break a syscall */ }
+		}
+		return { rows: 0, cols: 0 };
+	}
+
+	_winSizeSeq() {
+		const tty = this.tty;
+		if (!tty || !tty.ctrl) return 0;
+		try {
+			return Atomics.load(tty.ctrl, TTY_INDEX.RESIZE_SEQ) | 0;
+		} catch {
+			return 0;
+		}
+	}
+
+	/* A resize is a tty event, and Linux's notification for it is SIGWINCH to
+	 * the terminal's foreground process group (what tiocswinsz(2) does).  The
+	 * page bumps SAB RESIZE_SEQ; this runs at the same host poll points as ^C
+	 * (guest syscall entry, the runtime's signal take/pending probes), so the
+	 * cost is one Atomics.load per syscall -- no timer, no polling loop, and a
+	 * page that resizes ten times only raises the signal ten times.
+	 *
+	 * The shipped uya-agent TUI imports no signal services yet, so the queued
+	 * SIGWINCH simply stays pending for it: the box still re-lays-out because
+	 * its next TIOCGWINSZ reads the new geometry. */
+	_raiseWinchIfResized(where) {
+		const tty = this.tty;
+		if (!tty || !tty.ctrl) return false;
+		let seq = 0;
+		try {
+			seq = Atomics.load(tty.ctrl, TTY_INDEX.RESIZE_SEQ) | 0;
+		} catch {
+			return false;
+		}
+		if (!(seq > 0)) return false;
+		if (this._resizeSeq === undefined) {
+			this._resizeSeq = seq;        /* baseline: pre-boot fit is not a resize */
+			return false;
+		}
+		if (seq === this._resizeSeq) return false;
+		this._resizeSeq = seq;
+		this.signalStats.winch += 1;
+		const slot = this._procSlot();
+		if (slot >= 0 && this._signalSend(slot, 28 /* SIGWINCH */)) {
+			this.signalStats.slotSends += 1;
+			this.signalStats.hostSends += 1;
+			if (this.options.trace) {
+				this.log(`[signal] SIGWINCH at ${where || 'host point'} -> slot ${slot} (resize seq ${seq})`);
+			}
+			return true;
+		}
+		this.signalStats.dropped += 1;
+		return false;
 	}
 
 	/* The per-fd name record used by bind/getsockname/getpeername.  Created
@@ -2793,6 +2882,16 @@ export class Runtime {
 				}
 				return 0x5; /* POLLIN|POLLOUT */
 			},
+
+			/* ---- window geometry: the SAB is the page's terminal -------------
+			 * The kernel (abi/wasm-linux/wasm_syscall.c6) asks these instead of
+			 * answering TIOCGWINSZ with a compiled-in 24x80; 0 = "this host has
+			 * no terminal", and the kernel then uses its documented 80x24. */
+			c6_wasm_winsize_rows: () => self._winSize().rows,
+			c6_wasm_winsize_cols: () => self._winSize().cols,
+			/* Monotonic resize counter (the page bumps it in term.onResize);
+			 * the kernel compares it once per guest syscall. */
+			c6_wasm_winsize_seq: () => self._winSizeSeq(),
 
 			c6_wasm_module_load: (namePtr, nameLen, bytesPtr, bytesLen) =>
 				self._moduleHostLoad(namePtr, nameLen, bytesPtr, bytesLen),

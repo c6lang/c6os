@@ -296,10 +296,17 @@ typedef struct WasmWinSize {
     u16 ws_y;
 } WasmWinSize;
 
-/* 默认 80×24：没有 SAB 窗口尺寸的宿主（node harness、独立内核测试）也能让
- * TIOCGWINSZ 有确定值，屏幕不会是 0×0。 */
+/* 默认 80×24 = **兜底**，不是答案。真实几何来自宿主的三个导入
+ * （c6_wasm_winsize_rows/cols/seq，声明在 wasm_syscall.c6）：页面把 xterm 的
+ * 网格放进 SAB 的 COLS/ROWS，内核在每次 guest syscall 入口读一次，并在
+ * RESIZE_SEQ 变化时补 SIGWINCH。宿主答 0（node harness、没有 SAB 的页面、
+ * 独立内核测试）才用这里的值 —— 所以 TIOCGWINSZ 永远不是 0×0，也永远
+ * 不会因为宿主缺终端而 trap。 */
 #define WASM_WINSIZE_DEF_ROWS 24u
 #define WASM_WINSIZE_DEF_COLS 80u
+
+/* SIGWINCH（linux/signal.h 的 x86-64 号）。tty 尺寸变化唯一的通知信号。 */
+#define WASM_SIG_WINCH 28u
 
 #define WASM_LFLAG_ISIG   0x0001u
 #define WASM_LFLAG_ICANON 0x0002u

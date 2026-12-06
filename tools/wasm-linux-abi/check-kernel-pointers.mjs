@@ -248,6 +248,12 @@ const c6env = {
 	/* console read: -ENOSYS is fine; what matters is that len==0/NULL is not
 	 * turned into -EFAULT (Linux allows read(fd, NULL, 0)). */
 	c6_wasm_read: () => -E.ENOSYS,
+/* Window geometry: a fake host with no terminal answers 0 (= "unknown"),
+	 * and the kernel then uses its documented 80x24 default instead of a
+	 * 0x0 winsize.  No SAB here, so there is no resize sequence either. */
+	c6_wasm_winsize_rows: () => 0,
+	c6_wasm_winsize_cols: () => 0,
+	c6_wasm_winsize_seq: () => 0,
 	c6_wasm_now: () => 1700000000000000000n,
 	c6_wasm_exit: (code) => {
 		state.hostExit = Number(code);

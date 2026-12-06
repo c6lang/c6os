@@ -417,6 +417,50 @@ c6os 运行时还缺少对应模型。
 - `ioctl` 只支持 `TCGETS/TCSETS/TCSETSW/TCSETSF`、`TIOCGWINSZ/TIOCSWINSZ`、
   `SIOCGIFCONF/SIOCGIFFLAGS/SIOCGIFADDR/SIOCGIFNETMASK/SIOCGIFMTU/
   SIOCGIFHWADDR/SIOCGIFINDEX`；其他请求 `-ENOTTY`。
+
+### 5.1 终端窗口尺寸是真的（TIOCGWINSZ / TIOCSWINSZ）
+
+**规范**：`TIOCGWINSZ` 返回**宿主终端当前的真实几何**，不是编译期常量。
+（2026-12-07 的 TUI 排版 bug：ABI 以前答写死的 24×80，TUI 按 80 列画对话框，
+而渲染器的网格是页面给的真实列数，于是边框缺右边、列不对齐。）
+
+宿主导入面（`env`，声明在 `abi/wasm-linux/wasm_syscall.c6`）：
+
+| 导入 | 返回 | 含义 |
+|---|---|---|
+| `c6_wasm_winsize_rows()` | i32 | 当前行数；**`<=0` = 这个宿主没有终端** |
+| `c6_wasm_winsize_cols()` | i32 | 当前列数；`<=0` 同上 |
+| `c6_wasm_winsize_seq()` | i32 | 单调递增的 resize 序号；`0` = 宿主没有 resize 事件 |
+
+- 浏览器里这三个值就是页面 SAB 的 `COLS`/`ROWS`/`RESIZE_SEQ`
+  （`web/x64-alpine/web/tty-layout.mjs`；`page.js` 在 `term.onResize` 里写），
+  `adapter.mjs` 的 `_winSize()`/`_winSizeSeq()` 读它。direct backend 下
+  guest 的 `linux.syscall` 直接落到 `c6os.wasm`，这条导入是**唯一**能拿到
+  真实几何的通道。
+- 宿主答 `<=0`（node harness、没有 SAB、独立内核测试）时内核退回
+  `WASM_WINSIZE_DEF_ROWS/COLS` = **24×80**。这条兜底是"确定的值"，不是答案：
+  它保证 `ws_row/ws_col` 永远不为 0（`top` 之类拒绝 0 尺寸），也保证缺终端
+  的宿主既不 trap 也不拿到 0×0。注意 wasm 的导入在 instantiate 阶段解析，
+  没有"函数缺失"这种值 —— 所以"可选"指的是**值可选**：宿主必须给出这三个
+  符号，但可以回答 0 表示"没有终端"。仓库内的每个宿主都给了
+  （`adapter.mjs`，以及 `tools/wasm-run/*`、`tools/wasm-v4/*`、
+  `tools/wasm-linux*/*`、`web/host-worker.js` 里的 harness `env`）。
+- `TIOCSWINSZ` 记在**终端对象**上：wasm ABI 只有一个控制台（fd 0/1/2 背后的
+  那个对象），所以 dup 出来的 fd 共享它；pty 对在 wasm 里是宿主 VFS 的普通
+  对象，per-pair winsize 由 `linux/pty.c:210` 那套状态回答，语义相同。
+  `ws_row==0 || ws_col==0` 是坏参数 → `-EINVAL`。之后 `TIOCGWINSZ` 返回 guest
+  设的值，直到宿主 resize **作废**它（页面比 guest 的旧值新）。
+- 页面 resize 通过 `winsize_seq` 变成 guest 的 `SIGWINCH`：内核在**每次 guest
+  进 syscall** 时比较一次序号（不轮询、不装定时器），变了就按 `tiocswinsz` 的
+  语义给 tty 的前台进程组投 `SIGWINCH`；wasm 页面还没有 `TIOCSPGRP` 模型
+  （前台组通常没登记），这时投给**当前槽位**，也就是正在跑的那个 guest。
+  适配层的 x64 guest 路径在同样的宿主 poll 点（guest syscall 入口、
+  `__x64_host_signal_take/pending`）做同一件事（`adapter.mjs` 的
+  `_raiseWinchIfResized`），所以在 `rt.signalStats.winch` 里能看到次数。
+  两条路径都不忙等：没有 resize 就没有任何额外唤醒。
+- 验收：`node web/x64-alpine/tests/check-winsize-node.mjs`（SAB 120×40 →
+  guest `ioctl(0, TIOCGWINSZ)` 读到 **40 120**；resize → 30×90 → 45×100 →
+  43×132，每次 resize 都取到 `SIGWINCH`）。
 - `socket` 是客户端子集：`AF_INET`（客户端/回环）和 `AF_UNIX`；没有
   `listen/accept`。`sendmsg/recvmsg` 不处理控制消息。
 - `mmap` 只接受 `PROT_READ|PROT_WRITE`、`MAP_PRIVATE|MAP_ANONYMOUS`、

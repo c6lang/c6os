@@ -845,6 +845,33 @@ i64 wasm_proc_sig_group_send(i32 pgrp, u32 sig) {
     return (i64)n;
 }
 
+/* 宿主窗口尺寸变化（页面 resize）唯一的投递点，由 wasm_syscall.c6 的
+ * winsize_sync() 在**序号变了**的那一条 syscall 上调用（不轮询）。
+ * 目标与 Linux 的 tiocswinsz 一致：tty 的前台进程组。wasm 页面还没有
+ * TIOCSPGRP 模型（前台组通常没登记），这时退回**当前槽位** —— 正在跑的
+ * 那个 guest 就是 tty 的读者。返回投递到的进程数，0 = 没有目标（不是错误）。 */
+i64 wasm_proc_sig_winch(void) {
+    u32 slot = 0u;
+    i32 fore = 0;
+    i32 n = 0;
+    slot = wasm_proc_slot_get();
+    if (lx_sig_ensure_slot(slot) == 0) {
+        return 0;
+    }
+    fore = lx_st_fore(slot);
+    if (fore > 0) {
+        n = lx_sig_group_apply(fore, (i64)WASM_SIG_WINCH);
+        if (n > 0) {
+            return (i64)n;
+        }
+    }
+    if (lx_slot_alive(slot) != 0 &&
+        lx_sig_send_slot(slot, (u32)WASM_SIG_WINCH) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
 /* 取走最低的 pending & !blocked 并清位；0 = 没有可投递信号。
  * 处置过滤（SIG_IGN/SIG_DFL/handler）由 runtime 用
  * wasm_proc_sig_action() / wasm_proc_sig_default() 决定，内核不伪造 frame。 */

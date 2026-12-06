@@ -18,12 +18,25 @@
  *      dup3(292) 复制的是描述符，close 只在最后一个描述符消失时才真正关对象；
  *      dup(1) 拿到的私有输出 fd 与 fd 1 指向同一个终端对象，写它照样进控制台。
  *   2. **ioctl(16)**：TCGETS/TCSETS 在 c6 侧维护一份 termios（raw 模式的读改写
- *      有来有回）；TIOCGWINSZ/TIOCSWINSZ 是纯 ABI 通道 —— 浏览器宿主在把 syscall
- *      转进来之前就用 SAB 里的窗口尺寸应答（见 web/host-worker.js），这里只给
- *      没有 SAB 的宿主（node harness / 自测）一个确定的 80×24 兜底。
+ *      有来有回）；TIOCGWINSZ/TIOCSWINSZ 是**真实几何**（见下面第 4 块）——
+ *      浏览器宿主（direct backend 直接调本文件，没有 adapter 替它应答）把 SAB
+ *      里的 COLS/ROWS 通过三条 c6_wasm_winsize_* 导入交给内核；没有 SAB 的
+ *      宿主（node harness / 自测）返回 0，内核退回确定的 80×24。
  *   3. **rt_sigaction(13)/rt_sigprocmask(14)**：成功 no-op。TUI 装处理器是为了
  *      "被打断时还原终端"，浏览器里没有真信号，装不上也不该让 TUI 起不来；
  *      保存处置没有意义（见 agent 的 sigx_set 只检查返回值）。
+ *   4. **真实窗口尺寸**（TUI 排版 bug：对话框边框缺右边 / 列不对齐）。内核
+ *      以前把 TIOCGWINSZ 应答成写死的 24×80，于是任何 TUI 都按 80 列排版，
+ *      而渲染器（xterm）的网格是页面给的真实列数 —— 差一列就整块错位。
+ *      现在：
+ *        - c6_wasm_winsize_rows()/cols() 是宿主的**实时**几何（SAB COLS/ROWS），
+ *          <=0 表示"这个宿主没有终端"，退回 WASM_WINSIZE_DEF_*（80×24）；
+ *        - TIOCSWINSZ 记在**终端对象**上（wasm 侧只有一个控制台，pty 是宿主
+ *          VFS 对象、由 linux/pty.c 那套 per-pair 状态管），之后再 TIOCGWINSZ
+ *          返回 guest 设的值；宿主 resize 会作废这个覆盖值（页面比它新）；
+ *        - c6_wasm_winsize_seq() 是页面的 RESIZE_SEQ：guest **每次进 syscall**
+ *          比一次序号，变了就给 tty 的前台进程组补 SIGWINCH。不轮询、不装
+ *          定时器。
  */
 
 extern i32 c6_wasm_write(u32 ptr, u32 len);
@@ -54,6 +67,22 @@ extern i64 c6_wasm_fs_lseek(i32 fd, i64 off, i32 whence);
 extern i32 c6_wasm_fs_getcwd(u32 buf, u32 len);
 /* pread64(17)：从宿主文件对象的给定偏移读，不改变 fd 的当前位置。 */
 extern i32 c6_wasm_fs_pread64(i32 fd, u32 buf, u32 len, i64 off);
+
+/* ---- 真实窗口尺寸（宿主 = 页面 SAB）----------------------------------
+ * 三条导入都是**值可选**的：宿主没有 SharedArrayBuffer / 没有终端时返回 0，
+ * 内核退回 WASM_WINSIZE_DEF_*（80×24），既不 trap 也不会给出 0×0。
+ *   rows/cols  当前终端几何（浏览器里就是 xterm 的网格）；
+ *   seq        单调递增的 resize 序号（0 = 这个宿主没有 resize 概念）。
+ * 页面每 resize 一次 seq 加一；内核只在 guest 进 syscall 时读一次，所以没有
+ * 轮询。 */
+extern i32 c6_wasm_winsize_rows(void);
+extern i32 c6_wasm_winsize_cols(void);
+extern i32 c6_wasm_winsize_seq(void);
+
+/* wasm_linux_abi.c6：宿主 resize 的 SIGWINCH 投递（前台进程组，没有前台组
+ * 时投当前槽位）。返回投递到的进程数，0 = 没有目标。不是宿主导入 ——
+ * 同一模块内的普通函数，不走 --allow-undefined。 */
+extern i64 wasm_proc_sig_winch(void);
 
 /* abi/wasm-linux/wasm_mem.ll（手写 IR，链接期提供符号，**不是**宿主导入：
  * c6 没有 __builtin_wasm_memory_grow，写 builtin 名字会变成新导入）。 */
@@ -208,6 +237,17 @@ u32 g_wasm_proc_slot = 0u;
  * c_line(1) + c_cc[32] + pad(3) + 2×u32，共 60 字节。 */
 static u8 g_tty_termios[WASM_TERMIOS_SIZE];
 static u32 g_tty_termios_set = 0u;
+
+/* 这个 wasm ABI 里**只有一个终端对象**：fd 0/1/2 背后的控制台。所以窗口
+ * 尺寸跟 linux/pty.c 的 pty 一样是"终端状态"而不是"fd 状态"（dup 出来的 fd
+ * 共享它，fd 1 上设的尺寸 fd 0 也看得见 —— 这是程序期望的语义）。
+ * 真正的 per-pair winsize 在宿主 VFS（vfs.mjs 的 pair.winsize）里，pty 端
+ * 在这个 ABI 里是普通文件对象，由宿主 ioctl 层回答。 */
+static u16 g_tty_ws_row = 0u;       /* guest 用 TIOCSWINSZ 设过的行数 */
+static u16 g_tty_ws_col = 0u;       /* ...列数 */
+static u32 g_tty_ws_set = 0u;       /* 1 = guest 设过，0 = 用宿主几何 */
+static u32 g_ws_seq = 0u;           /* 上次看到的宿主 RESIZE_SEQ */
+static u32 g_ws_seq_seen = 0u;      /* 1 = 已经取过基线 */
 
 i32 wasm_syscall_exit_code(void) {
     return g_exit_code;
@@ -901,6 +941,60 @@ static void winsize_fill(u32 ptr, u16 rows, u16 cols) {
     ws->ws_y = 0u;
 }
 
+/* 一个 i32 几何值 -> u16：<=0 表示"宿主不知道"，用默认值；超范围夹住
+ * （不截断成 0，那会让 TUI 按 0 列排版）。 */
+static u16 winsize_clamp(i32 v, u16 def) {
+    if (v <= 0) {
+        return def;
+    }
+    if (v > 0xffff) {
+        return (u16)0xffffu;
+    }
+    return (u16)v;
+}
+
+/* 宿主的实时几何；没有 SAB / 老宿主答 0 时退回 80×24。 */
+static void winsize_from_host(u16 *rows, u16 *cols) {
+    u16 r = winsize_clamp(c6_wasm_winsize_rows(), (u16)WASM_WINSIZE_DEF_ROWS);
+    u16 c = winsize_clamp(c6_wasm_winsize_cols(), (u16)WASM_WINSIZE_DEF_COLS);
+    *rows = r;
+    *cols = c;
+}
+
+/* TIOCGWINSZ 的答案：guest 自己设过的优先，否则用宿主几何。 */
+static void winsize_current(u16 *rows, u16 *cols) {
+    if (g_tty_ws_set != 0u) {
+        *rows = g_tty_ws_row;
+        *cols = g_tty_ws_col;
+        return;
+    }
+    winsize_from_host(rows, cols);
+}
+
+/* 页面 resize 的处理点：guest 每次进 syscall 调一次（见 wasm_syscall）。
+ * 第一次只取基线（页面在 guest 起来之前的 fit 不算 resize 事件），之后序号
+ * 一变就作废 guest 的 TIOCSWINSZ 覆盖值，并按 Linux tiocswinsz 的语义给 tty
+ * 的前台进程组补一个 SIGWINCH。 */
+static void winsize_sync(void) {
+    i32 seq = c6_wasm_winsize_seq();
+    if (seq <= 0) {
+        return;                     /* 宿主没有 SAB：没有 resize 这种东西 */
+    }
+    if (g_ws_seq_seen == 0u) {
+        g_ws_seq_seen = 1u;
+        g_ws_seq = (u32)seq;
+        return;
+    }
+    if ((u32)seq == g_ws_seq) {
+        return;
+    }
+    g_ws_seq = (u32)seq;
+    g_tty_ws_set = 0u;              /* 页面比 guest 设的值新 */
+    g_tty_ws_row = 0u;
+    g_tty_ws_col = 0u;
+    (void)wasm_proc_sig_winch();
+}
+
 /* ---- 控制台对象的读写 ------------------------------------------------ */
 static i32 obj_read(u32 obj, u32 buf, u32 len) {
     u32 kind = g_obj_kind[obj];
@@ -1166,17 +1260,34 @@ static i64 wasm_syscall_impl(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
             return 0;
         }
         if (req == WASM_TIOCGWINSZ) {
+            u16 rows = 0u;
+            u16 cols = 0u;
             if (wasm_guest_ptr(a2, (u32)sizeof(WasmWinSize)) == 0) {
                 return (i64)(-WASM_EFAULT);
             }
-            winsize_fill((u32)a2, (u16)WASM_WINSIZE_DEF_ROWS,
-                         (u16)WASM_WINSIZE_DEF_COLS);
+            /* 真实几何（以前是写死的 24×80 —— TUI 的对话框边框因此错位）。
+             * 控制台对象（OBJ_STDIN/OBJ_TTY）共用同一份终端尺寸；对文件 /
+             * socket / 管道 fd 也照样回答（保持旧行为：早期 BusyBox 的
+             * isatty 探测靠它，Linux 会 -ENOTTY，这里不收紧以免回归）。 */
+            winsize_current(&rows, &cols);
+            winsize_fill((u32)a2, rows, cols);
             return 0;
         }
         if (req == WASM_TIOCSWINSZ) {
+            WasmWinSize *ws = (WasmWinSize *)(void *)a2;
             if (wasm_guest_ptr(a2, (u32)sizeof(WasmWinSize)) == 0) {
                 return (i64)(-WASM_EFAULT);
             }
+            if (kind != OBJ_TTY && kind != OBJ_STDIN) {
+                return 0;           /* 非终端 fd：接受，但没有终端状态可设 */
+            }
+            /* 0 行/0 列不是"清空"，是坏参数（页面 pty 路径同样 -EINVAL）。 */
+            if (ws->ws_row == 0u || ws->ws_col == 0u) {
+                return (i64)(-WASM_EINVAL);
+            }
+            g_tty_ws_row = ws->ws_row;
+            g_tty_ws_col = ws->ws_col;
+            g_tty_ws_set = 1u;
             return 0;
         }
         return (i64)(-WASM_ENOTTY);
@@ -1548,6 +1659,12 @@ static i64 wasm_syscall_impl(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4,
 i64 wasm_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     u32 saved = g_kernel_dispatch;
     i64 r = 0;
+    /* 这一步必须在分派**之前**：页面 resize 之后，这一条 syscall 里的
+     * TIOCGWINSZ 就要拿到新几何，SIGWINCH 也要在 guest 取信号之前挂上。
+     * 一次 i32 导入调用，没有定时器、没有忙等。 */
+    if (g_kernel_dispatch == 0u) {
+        winsize_sync();
+    }
     g_kernel_dispatch = 0u;
     r = wasm_syscall_impl(nr, a0, a1, a2, a3, a4, a5);
     g_kernel_dispatch = saved;

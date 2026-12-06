@@ -197,15 +197,79 @@ slave 上 → 打一行、`cat` 回吐、`^C` 只杀 `cat`（`$?`=130，shell �
 `exit`。宿主帧计数器在结尾打印（`frames`/`in`/`out`/`sched`/`pty`）。
 
 回归（本轮全 PASS）：
+`check-tty-nested-node.mjs`（`--case nested` 与 `--case agent`，见下一节）、
 `check-shell-netfs-node.mjs`、`check-vfs-fd-node.mjs`、`check-signal-node.mjs`、
 `check-top-ifconfig-node.mjs`、`GUEST=…/busybox-sh-uya.wasm
 check-ping-node.mjs`、`tests/x4d/test-x4d.mjs`。
 
+## 2026-12-07：`/tty` 在页面里的现场证据（`check-tty-nested-node.mjs`）
+
+用户报告"在 agent 里按 `/tty` 直接退回 tty，不是新建一个 tty"。用 Node
+harness 把真实产品栈（`web/x64-alpine/web/*` + `build/uya-agent-tui.wasm.gz`
++ `build/busybox-sh-uya.wasm` + `c6os/build/wasm-load/c6os.wasm`）跑起来、
+包住 `rt._guestDispatch` 记录每个 guest 系统调用后，答案是**它没有退回 tty**：
+
+```
++3342 ioctl(0, TCGETS/TCSETS)                = 0
++3343 open("/dev/ptmx", O_RDWR|O_NOCTTY)     = 3
++3344 ioctl(3, TIOCSPTLCK, &0)               = 0
++3344 ioctl(3, TIOCGPTN, &n)                 = 0     n=0
++3344 open("/dev/pts/0", O_RDWR|O_NOCTTY)    = 4
++3345 ioctl(3, TIOCSWINSZ, 30x100)           = 0
++3348 close(3) close(4)                      = 0
+（之后没有任何 fork/clone/execve 系统调用）
+```
+
+即 agent 的 `/tty`（`src/agent/ag_user.uya` 的 `atabs_user_open`）把整对 pty
+**开好了**（宿主侧 `openPtyMaster`/`openPtySlave` 各 1 次），然后在
+`sys_fork()` 上失败，TUI 里出现的通告是 `fork 失败（进程/内存不够）`：agent
+进程没死、帧还在、提示符没回来。这仍然是"仍然缺的"里的 **D1**，不是 pty、
+不是内核、也不是页面：`sys_fork` 是 `mov $0x39,%eax`（`SYS_fork = 57`）走
+`uya_syscall0`，而 agent 模块只 import 了一个 `linux.syscall`——第 57 号
+**一次都没出现在系统调用轨迹里**，说明它在 agent 自己的 wasm runtime 里就被
+拒了，根本没到 `_guestDispatch`（adapter 的 `sysForkDirect` /
+`_directFork` 会分别留下 `[sys] fork(...)` / `[x4d] fork parent=… child=…`
+日志，一条都没有）。
+
+### 新增回归：`web/x64-alpine/tests/check-tty-nested-node.mjs`
+
+两个 case，都是无头 Node，直接跑产品栈（不碰 `web/dist/`）：
+
+- `--case nested`（24 条断言，约 3.4 s）：从 guest 系统调用路径开一对 pty
+  （`/dev/ptmx` → `TIOCSPTLCK` → `TIOCGPTN` → `/dev/pts/N` →
+  `TIOCSWINSZ`/`TIOCGWINSZ` 读回 30x100 → `close(slave)` 后整对仍活着），
+  然后让控制台上的真实 ash **fork 一个子进程**把 stdin 接到 slave 上：
+  子进程写 `CHILD=$$` → 宿主从 master 打字 → 子进程 `read` 到并回吐
+  `GOT=hello` → 子进程 `exit 7` → master 读 **`-EIO`**（不是 0、也不是挂住）
+  → `ptyPoll(master)` = `POLLIN|POLLHUP`；空闲时 `POLLIN` 清、`POLLOUT` 在；
+  控制台 shell 收到 `OUTER=7` 后，再让它用继承来的 fd 3（那已 hangup 的
+  master）跑 `read y <&3`：立刻 `E3=1`（EIO 让 `read` 马上失败，不是 EOF、
+  不是挂住）。最后一条断言：每次阻塞等待都真的把帧交回给页面
+  （`frames === sched.idles`）。
+- `--case agent`（14 条断言，约 3.5 s）：在 worker 里起真实 agent，敲
+  `/tty`，断言**用户可见契约**：agent 没有把自己换成 shell、TUI 帧还在屏上、
+  `/tty` 的回答是 in-TUI 通告（`fork 失败…` / `已开 tty-` / …，不会是 `# `）、
+  Ctrl-C 两次能回到 shell、agent 模块仍是 `uya-agent` 且走 `exit(2)` 退出。
+  这条 case 在 D1 修好之前**就该是绿的**：它锁的是"`/tty` 留在 agent 里"，
+  不是"`/tty` 一定能开出 shell"。
+
+写页面侧 harness 时的一条硬约束（本轮踩到）：**`idle` 钩子里不能发 guest
+系统调用**。`sysPoll` 把 guest 的 `struct pollfd` 数组转发进内核 scratch
+（`S_DATA`）后，在 `_schedWaitReady` 的复探回调里**不重新搬运**就再次
+`kernelCall(7, S_DATA, …)`；钩子里若再发一次 `poll/read/…`，同一块 scratch
+就被覆写，内核于是去 poll 钩子那次的 fd，真正的等待者永远不 ready
+（现场：子进程等 fd 0，内核反复 poll 钩子的 fd 3，`revents` 恒 0）。页面
+自身不会这样（帧里不发 guest 系统调用），所以这是 harness 的约束；顺带的
+加固 hunk 已列在交付说明里，交给 `adapter.mjs` 的所有者。
+
 ## 仍然缺的
 
-- **D1：agent 模块没有 fork 桥**（asyncify + `__x64_host_fork/wait4/execve`）。
+- **D1：agent 模块没有 fork 桥**（asyncify + `__x64_host_fork/wait4/execve`，
+  或者让它的 `sys_fork` 真的走到 `linux.syscall(57)` 用直接模块的回放 fork）。
   所以页面里的 `/tty` 仍然停在 `fork 失败（进程/内存不够）`——这是 pty 通了
-  之后的第一句真话，不是 pty 的问题。pty 本身已经能跑真实 shell。
+  之后的第一句真话，不是 pty 的问题。pty 本身已经能跑真实 shell，连 fork
+  出来的子进程也能（`check-tty-nested-node.mjs --case nested`），缺的只是
+  agent 侧那一次 `fork`。现场证据见上一节。
 - **每个 pane 的控制终端只有"最小作业控制"**：前台组是按"控制终端持有者的
   直接子进程"推出来的，不读 shell 自己的 `tcsetpgrp`（BusyBox ash 在无作业
   控制模式下也不调）；`cmd &` 会抢前台。要完全对齐需要一个真正调用

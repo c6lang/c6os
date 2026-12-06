@@ -36,7 +36,8 @@
 │   │    · socket/connect → WebSocket(relay) → TCP 隧道         │
 │   │    · DNS → fetch DoH → DNS 应答（喂回 UDP sendto/recvfrom）│
 │   │    · fs → 只读镜像 + tmpfs；可挂本机目录（见下文档）      │
-│   └─ TTY: TCGETS/TCSETS/TIOCGWINSZ/WINSZ 由 shim 模拟         │
+│   └─ TTY: TCGETS/TCSETS 由内核记；TIOCGWINSZ 用宿主导入的     │
+│      真实几何（SAB COLS/ROWS/RESIZE_SEQ → SIGWINCH）          │
 └─────────────────────────────────────────────────────────────┘
                  │ wss://relay/connect?host=opencode.ai&port=443
                  ▼
@@ -68,8 +69,13 @@
 - **API key 暴露面**：只存 localStorage、只发送到 opencode.ai（经 TLS 隧道）；
   页面不写入 URL/日志；文档提示公共电脑风险。
 - **TUI 依赖的 syscall**：`ioctl`（TCGETS/TCSETS/TIOCGWINSZ/TIOCSWINSZ）、`read`
-  阻塞、`poll`、`futex`、`epoll`；页面侧用 SAB 事件实现。若 agent 启 TUI 时
-  依赖 fork/exec（web 模式有，TUI 模式应无），先 stub 并在 UI 显示"工具不可用"。
+  阻塞、`poll`、`futex`、`epoll`；页面侧用 SAB 事件实现。**窗口尺寸不是模拟值**：
+  `TIOCGWINSZ` 由内核通过 `c6_wasm_winsize_rows/cols/seq` 三条宿主导入读页面的
+  SAB（`COLS`/`ROWS`/`RESIZE_SEQ`），宿主 resize 变成 `SIGWINCH`；旧行为是写死
+  80×24，TUI 的对话框按错误的列数排版、边框缺右边（见
+  `docs/c6os-linux-abi.md` §5.1 与 `web/x64-alpine/tests/check-winsize-node.mjs`）。
+  若 agent 启 TUI 时依赖 fork/exec（web 模式有，TUI 模式应无），先 stub 并在 UI
+  显示"工具不可用"。
 - **17MB wasm**：Pages 单文件上限足够；首屏下载慢 → service worker 缓存 +
   显示进度；`wasm-opt -Oz` 可选优化。
 - **无真文件系统**：会话/工作区用 OPFS 或 IndexedDB；`/etc/resolv.conf`、
