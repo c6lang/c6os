@@ -1817,6 +1817,53 @@ static i64 lx_uname(i64 a0) {
     return 0;
 }
 
+/* ---- 单用户身份块 -------------------------------------------------------
+ * 这台机器没有多用户模型：整个 guest 就是容器的默认用户（root，uid/gid 0）。
+ * getuid/geteuid/getgid/getegid(102/107/104/108) 和 getppid(110) 在分发里
+ * 直接返回 0；伴随调用 getgroups(115)/getresuid(118)/getresgid(120) 在这里
+ * 按 Linux 口径写真正的输出缓冲区（不是只回成功值）。 */
+
+/* getgroups(115)：组列表为空。size<0 -> EINVAL；size==0 只问组数（0）；
+ * size>0 时缓冲区必须可写，但没有任何项要写。 */
+static i64 lx_getgroups(i64 size, i64 list) {
+    u32 n = 0u;
+
+    if (size < 0ll || size > 65536ll) {
+        return (i64)(-WASM_EINVAL);
+    }
+    if (size == 0ll) {
+        return 0;
+    }
+    n = (u32)(size * 4ll);
+    if (wasm_guest_ptr(list, n) == 0) {
+        return (i64)(-WASM_EFAULT);
+    }
+    return 0;
+}
+
+/* getresuid(118)/getresgid(120)：三个可空 u32 输出指针，全部写 0。 */
+static i64 lx_getresid(i64 p0, i64 p1, i64 p2) {
+    if (p0 != 0ll) {
+        if (wasm_guest_ptr(p0, 4u) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        *((u32 *)(void *)(u32)p0) = 0u;
+    }
+    if (p1 != 0ll) {
+        if (wasm_guest_ptr(p1, 4u) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        *((u32 *)(void *)(u32)p1) = 0u;
+    }
+    if (p2 != 0ll) {
+        if (wasm_guest_ptr(p2, 4u) == 0) {
+            return (i64)(-WASM_EFAULT);
+        }
+        *((u32 *)(void *)(u32)p2) = 0u;
+    }
+    return 0;
+}
+
 /* sched_getaffinity(204)：单 CPU（bit0）。pid=0 表示调用者；其他 pid 只有
  * self 存在（-ESRCH）。Linux 的 cpumask_size 在 1 CPU 时是 8 字节，所以
  * cpusetsize >= 8 必须有，返回写入的 8。 */
@@ -2283,6 +2330,12 @@ i64 linux_syscall(i64 nr, i64 a0, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5) {
     /* 单进程身份：c6os 没有 uid/gid 模型，所有身份都是 0（root）。 */
     if (sysnr == 102u || sysnr == 107u || sysnr == 104u || sysnr == 108u) {
         return 0;
+    }
+    if (sysnr == 115u) {                /* getgroups */
+        return lx_getgroups(a0, a1);
+    }
+    if (sysnr == 118u || sysnr == 120u) { /* getresuid / getresgid */
+        return lx_getresid(a0, a1, a2);
     }
     if (sysnr == 110u) {                /* getppid：没有父进程 */
         return 0;

@@ -330,6 +330,7 @@ function normName(nr) {
 		0x434F5301: 'c6os_module_run',
 		96: 'gettimeofday', 99: 'sysinfo', 102: 'getuid', 104: 'getgid',
 		107: 'geteuid', 108: 'getegid', 110: 'getppid', 111: 'getpgrp', 157: 'prctl',
+		115: 'getgroups', 118: 'getresuid', 120: 'getresgid',
 		158: 'arch_prctl', 160: 'setrlimit', 186: 'gettid', 204: 'sched_getaffinity',
 		217: 'getdents64', 218: 'set_tid_address', 228: 'clock_gettime',
 		230: 'clock_nanosleep', 231: 'exit_group', 257: 'openat',
@@ -467,6 +468,16 @@ export class Runtime {
 		};
 		this.state = { guestMemory: null, running: false };
 		this._pollCtx = null; /* set by sysPoll for c6_wasm_poll_get */
+		/* Identity the guest observes.  The official busybox images carry no
+		 * Config.User, i.e. Docker's default user, uid/gid 0; a caller that
+		 * knows a non-root Config.User can pass `identity: { uid, gid }`.
+		 * The policy lives in the adapter because the c6os kernel has no user
+		 * table at all (it answers 0 for the same four numbers). */
+		const ident = options.identity || {};
+		this.identity = {
+			uid: Number.isFinite(ident.uid) && ident.uid >= 0 ? ident.uid | 0 : 0,
+			gid: Number.isFinite(ident.gid) && ident.gid >= 0 ? ident.gid | 0 : 0,
+		};
 		/* X4c module lifecycle: the agent image is kept out-of-band because
 		 * c6os's 2 MiB linear memory cannot hold a 44.8 MB wasm module. */
 		this.agentWasmBytes = options.agentWasm ? new Uint8Array(options.agentWasm) : null;
@@ -3897,6 +3908,52 @@ export class Runtime {
 			return BigInt(ret);
 		}
 
+		/* ---- identity -----------------------------------------------------
+		 * The lifted uClibc/glibc wrappers of getuid/geteuid/getgid/getegid
+		 * (102/107/104/108) used to see -ENOSYS because the pinned x64lang
+		 * guest runtime answered the number locally instead of crossing the
+		 * linux.syscall import (busybox `id -u` printed 4294967258).  With
+		 * the number forwarded, the adapter is the right place for the
+		 * answer: Docker's default user is root, and a caller that knows the
+		 * image's Config.User passes it as `identity`.  The companion calls
+		 * are answered here too, and they write the real out buffers --
+		 * `id` reports "can't get groups" and exits 1 otherwise. */
+		function sysGetuid(nr) {
+			const id = self.identity;
+			return BigInt(nr === 104 || nr === 108 ? id.gid : id.uid);
+		}
+
+		/* getgroups(2): this guest has no supplementary groups.  size<0 is
+		 * EINVAL; size==0 asks for the count only; size>0 still validates the
+		 * caller's array before returning the empty list. */
+		function sysGetgroups(sizeRaw, listRaw) {
+			const size = Number(BigInt.asIntN(32, BigInt(sizeRaw)));
+			if (size < 0 || size > 65536) return BigInt(E.EINVAL);
+			if (size === 0) return 0n;
+			const list = ptrOf(listRaw);
+			if (list === null || list === 0) return BigInt(E.EFAULT);
+			if (!guestRangeOk(list, size * 4)) return BigInt(E.EFAULT);
+			return 0n;
+		}
+
+		/* getresuid(118)/getresgid(120): three u32 out pointers, each
+		 * optional (NULL means "do not report"); all three are 0 here. */
+		function sysGetresid(nr, p0Raw, p1Raw, p2Raw) {
+			const value = nr === 120 ? self.identity.gid : self.identity.uid;
+			const bytes = guestBytes();
+			for (const raw of [p0Raw, p1Raw, p2Raw]) {
+				if (BigInt.asUintN(64, BigInt(raw)) === 0n) continue;
+				const p = ptrOf(raw);
+				if (p === null) return BigInt(E.EFAULT);
+				if (!guestRangeOk(p, 4)) return BigInt(E.EFAULT);
+				bytes[p] = value & 0xff;
+				bytes[p + 1] = (value >>> 8) & 0xff;
+				bytes[p + 2] = (value >>> 16) & 0xff;
+				bytes[p + 3] = (value >>> 24) & 0xff;
+			}
+			return 0n;
+		}
+
 		function sysSchedGetaffinity(pid, sizeRaw, maskRaw) {
 			const size = lenOf(sizeRaw);
 			if (size === null) return BigInt(-E.EINVAL);
@@ -4170,8 +4227,11 @@ export class Runtime {
 				case 39: return BigInt(self.currentProc ? self.currentProc.pid : 1);
 				case 186: return BigInt(self.currentProc ? self.currentProc.pid : 1);
 				case 110: return BigInt(self.currentProc ? self.currentProc.ppid : 0);
-				case 102: case 104: case 107: case 108: case 111:
-					return BigInt(kernelCall(nr));
+				case 102: case 104: case 107: case 108:
+					return sysGetuid(nr);
+				case 115: return sysGetgroups(a[0], a[1]);
+				case 118: case 120: return sysGetresid(nr, a[0], a[1], a[2]);
+				case 111: return BigInt(kernelCall(nr));
 				/* Phase E: session/job-control identity lives in this adapter
 				 * (the host process table is authoritative for pid/pgrp), so
 				 * setsid/setpgid/getpgid/getsid are answered here instead of

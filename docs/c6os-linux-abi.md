@@ -270,6 +270,9 @@ x64 语义，不是 wasm32 asm-generic 语义。
 | 107 | geteuid | 无 | 0 |  |
 | 104 | getgid | 无 | 0 |  |
 | 108 | getegid | 无 | 0 |  |
+| 115 | getgroups | size,list | 组数（0）/ -errno | size<0 → -EINVAL；list 非空时校验 size×4 可写 |
+| 118 | getresuid | ruid,euid,suid | 0 / -errno | 三个可空 u32 输出指针，均写 0 |
+| 120 | getresgid | rgid,egid,sgid | 0 / -errno | 同上 |
 | 186 | gettid | 无 | tid |  |
 | 99 | sysinfo | buf | 0 / -errno | struct sysinfo 112 字节 |
 | 41 | socket | domain,type,protocol | fd / -errno | AF_INET/AF_UNIX；客户端模型，无 listen/accept |

@@ -113,6 +113,15 @@ const SUITES = [
 			'guest side (a 60-byte copy overran the caller and killed the uClibc guest)',
 	},
 	{
+		id: 'getuid',
+		file: 'web/x64-alpine/tests/check-getuid-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'getuid/geteuid/getgid/getegid and getgroups/getresuid/getresgid answer ' +
+			'uid/gid 0 through the guest dispatch (the pinned runtime used to answer ' +
+			'102/104/107/108 with -ENOSYS, so busybox `id -u` printed 4294967258)',
+	},
+	{
 		id: 'vfs-fd',
 		file: 'web/x64-alpine/tests/check-vfs-fd-node.mjs',
 		args: [],
