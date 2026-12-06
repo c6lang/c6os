@@ -68,7 +68,23 @@
  *     only for a probe the relay really measured and answered;
  *   - a relay that answers SERVFAIL, one that never answers, and no relay at
  *     all still end in BusyBox's own `bad address` (EAI_AGAIN) with a live
- *     prompt -- an unanswerable name is reported, never invented;
+ *     prompt -- an unanswerable name is reported, never invented.  Each of
+ *     those must also finish well inside its own deadline (musl's RES_TIMEOUT,
+ *     5 s): the poll(2) wait that borrows that deadline must not outlive it;
+ *   - the *deployed page's* ICMP timing: the net worker bounds an empty raw
+ *     read at 5 s, longer than ping's one-second probe interval, so the
+ *     SIGALRM that schedules probe N+1 is already due when recvfrom returns.
+ *     That instant must produce -EINTR (the timer really fired), never the
+ *     worker's -EAGAIN -- the live-page bug was one
+ *     `recvfrom: Resource temporarily unavailable` between every two real
+ *     replies, plus replies lost to the worker's bound (see
+ *     docs/c6os-wasm-ping-raw-socket.md).  The case asserts no such line,
+ *     `timers.interrupted >= 1`, one probe per second and
+ *     transmitted == received;
+ *   - a relay that accepts the probe and answers nothing: the guest's own
+ *     `-W` (a one-shot ITIMER_REAL) must interrupt the blocking recvfrom and
+ *     reach BusyBox's `0 packets received, 100% packet loss` summary with a
+ *     non-zero exit -- the timeout belongs to the guest, not to the harness;
  *   - `ping qq.com` without `-c` keeps probing once a second until ^C: the
  *     relay measures several distinct probes, no `recvfrom` EAGAIN diagnostic
  *     appears, and ^C reaches BusyBox's `print_stats_and_exit`, which prints
@@ -265,6 +281,12 @@ if (process.argv[2] === '--case') {
 	 *                      of that guard
 	 *   icmp 'unreachable' icmpEcho() throws with syserrno -113, EHOSTUNREACH
 	 *   icmp 'hang'        icmpEcho() returns a promise that never settles
+	 *   icmp 'silent'      the probe is accepted and never answered: not one
+	 *                      reply packet is queued, so the only thing that can
+	 *                      end the guest's recvfrom is its own -W deadline
+	 *                      (a one-shot ITIMER_REAL -> SIGALRM).  This is the
+	 *                      "no answer on the wire" shape, as opposed to
+	 *                      'hang' (no answer from the bridge).
 	 */
 	/* The question the guest's resolver really sent: its name, qtype and
 	 * qclass, parsed from the query datagram (never from a guess about what
@@ -437,6 +459,17 @@ if (process.argv[2] === '--case') {
 				error.relayCode = 'no-answer';
 				throw error;
 			}
+			if (this.icmpMode === 'silent') {
+				/* The probe left the guest and the relay measured nothing: no
+				 * reply packet exists, so none is queued and none is recorded
+				 * in `replies`.  The attempt *is* recorded -- a real echo
+				 * request went out -- so the parent can prove the guest
+				 * probed and got nothing back. */
+				return {
+					rttMs: 0, ttl: 0, src: '', packet: new Uint8Array(0),
+					ipPacket: null, silent: true,
+				};
+			}
 			const reply = Buffer.from(icmp);
 			if (reply.length >= 8) {
 				reply[0] = 0;                   /* echo reply */
@@ -482,6 +515,13 @@ if (process.argv[2] === '--case') {
 				this.calls.push({ op: 'icmpPending', fd, budgetMs: ICMP_BRIDGE_BUDGET_MS });
 				sleepSync(ICMP_BRIDGE_BUDGET_MS);
 				return -110;
+			}
+			if (result.silent) {
+				/* Accepted, never answered: the probe is on the wire and the
+				 * queue stays empty, exactly like a host that drops the echo
+				 * request.  Nothing is invented to fill the gap. */
+				this.calls.push({ op: 'icmpSilent', fd, host });
+				return bytes.length;
 			}
 			const packet = result.ipPacket && result.ipPacket.length
 				? result.ipPacket : result.packet;
@@ -796,6 +836,21 @@ if (process.argv[2] === '--case') {
 				{ at: 5600, text: PRC_ALIVE },
 			],
 		},
+		/* The *deployed page's* timing: the net worker's ICMP recv wait
+		 * (ICMP_RAW_RECV_WAIT_MS, 5 s) is longer than ping's 1 s probe
+		 * interval, so the SIGALRM that schedules the next probe expires
+		 * while the host is still inside its bounded wait.  The kernel must
+		 * still answer -EINTR -- an -EAGAIN here is the reported
+		 * `ping: recvfrom: Resource temporarily unavailable` between two real
+		 * replies.  ICMP_RECV_WAIT_MS models that bound (see runCase's env). */
+		pingNoCountSlowRecv: {
+			mode: 'answer', marker: /AFTER-OK/,
+			steps: [
+				{ at: CMD_AT, text: 'ping qq.com\r' },
+				{ at: 4500, text: '\x03' },
+				{ at: 5600, text: PRC_ALIVE },
+			],
+		},
 		/* The real echo path: the relay measures, BusyBox prints the reply. */
 		pingEchoOne: {
 			mode: 'answer', icmp: 'ok', marker: /PRC=\d/,
@@ -847,6 +902,21 @@ if (process.argv[2] === '--case') {
 			steps: [
 				{ at: CMD_AT, text: 'ping -c 1 127.0.0.1; echo "PRC=$?"\r' },
 				{ at: 3000, text: ALIVE },
+			],
+		},
+		/* Failure d): the relay accepts the probe and answers nothing at all.
+		 * No reply is ever queued, so the *only* thing that can end the
+		 * blocking recvfrom is the guest's own deadline: BusyBox arms a
+		 * one-shot ITIMER_REAL (`alarm(-W)`) waiting for the last probe, and
+		 * its expiry is the signal that must interrupt the wait with -EINTR
+		 * (never -EAGAIN, which BusyBox would print as an error line) so the
+		 * SIGALRM handler can print the real statistics and exit non-zero.
+		 * -W 2 keeps the case short; the default would be 10 s. */
+		pingIcmpSilent: {
+			mode: 'answer', icmp: 'silent', marker: /PRC=\d/,
+			steps: [
+				{ at: CMD_AT, text: 'ping -c 1 -W 2 127.0.0.1; echo "PRC=$?"\r' },
+				{ at: 4000, text: ALIVE },
 			],
 		},
 		/* Control: a long sleep plus Ctrl-C must not wedge the shell. */
@@ -940,12 +1010,12 @@ function check(cond, msg) {
 	return !!cond;
 }
 
-function runCase(name) {
+function runCase(name, env) {
 	const started = Date.now();
 	const res = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--case', name], {
 		timeout: CASE_TIMEOUT_MS,
 		encoding: 'utf8',
-		env: { ...process.env, GUEST },
+		env: { ...process.env, GUEST, ...(env || {}) },
 		maxBuffer: 32 * 1024 * 1024,
 	});
 	const elapsed = Date.now() - started;
@@ -1313,6 +1383,15 @@ for (const spec of [
 	assertNoFabricated(r, spec.label);
 	const text = plain(r.out);
 	const dns = assertDnsProvenance(r, spec.label);
+	/* The resolver's own deadline (musl's RES_TIMEOUT, 5 s) is what ends this,
+	 * and the poll wait that borrows it must not outlive it: a wait that
+	 * ignores the caller's timeout keeps CLOCK_MONOTONIC at the value the
+	 * deadline is measured against, so the guest never gives up.  Measured
+	 * ~3 s; the bound is stated per case so a regression is a failure, not a
+	 * 30 s kill. */
+	check(r.elapsed < 12000,
+		`${spec.label}: the case took ${r.elapsed} ms -- the resolver's own ` +
+		`deadline was never reached (see _schedWaitReady's maxWaitMs)`);
 	check(spec.served(dns),
 		`${spec.label}: the relay did not behave as claimed: ` + JSON.stringify(dns));
 	check(!/PING qq\.com \(/.test(text),
@@ -1432,6 +1511,84 @@ for (const spec of [
 			}
 		}
 		check(r.rc === 0, `${label}: shell did not exit cleanly (rc=${r.rc} trap=${r.trap})`);
+	}
+}
+
+/* ---- the deployed page's timing: a signal that expires *inside* the host
+ * recvfrom wait must come back as -EINTR, never -EAGAIN --------------------
+ * The net worker bounds an empty ICMP read at ICMP_RAW_RECV_WAIT_MS (5 s on
+ * the page), which is longer than ping's one-second probe interval, so the
+ * SIGALRM that schedules probe N+1 is already *due* by the time recvfrom
+ * returns.  That was the live-page symptom: one
+ * `ping: recvfrom: Resource temporarily unavailable` between every two real
+ * replies, because "due but not yet raised" read as "nothing armed" and the
+ * worker's -EAGAIN was passed straight through (the pre-fix transcript is in
+ * docs/c6os-wasm-ping-raw-socket.md).  This case pins the errno contract at
+ * exactly that instant: a real Linux socket returns -EINTR there.
+ *
+ * ICMP_RECV_WAIT_MS=1500 is the same documented stand-in the other cases use
+ * (a shorter, real wall-clock wait for the worker's 5 s bound); what matters
+ * is only that it is *longer* than ping's 1 s interval, which is what the
+ * page looks like. */
+{
+	const label = 'ping qq.com (worker recv wait longer than the probe ' +
+		'interval) + Ctrl-C';
+	const r = runCase('pingNoCountSlowRecv', { ICMP_RECV_WAIT_MS: '1500' });
+	notes.push(`${label}: ${r.timedOut ? 'TIMED OUT' : ('child ' + r.elapsed + 'ms')}`);
+	if (check(!r.timedOut && !r.error, `${label}: ${r.error || 'timed out'}`)) {
+		const text = plain(r.out);
+		assertNoTrapNoSpin(r, label);
+		/* 1. the visitor's exact complaint. */
+		check(!/recvfrom: Resource temporarily unavailable/.test(text),
+			`${label}: the interrupted recvfrom leaked out as EAGAIN (the ` +
+			`pre-fix live-page symptom): ` + JSON.stringify(text.slice(-500)));
+		check(!/ping: recvfrom/.test(text),
+			`${label}: an error line was printed for the interrupted ` +
+			`recvfrom: ` + JSON.stringify(text.slice(-500)));
+		/* 2. it was a signal that ended those waits -- the adapter's own
+		 * counter, not an inference from the transcript. */
+		const timers = r.timers || {};
+		check(Number(timers.interrupted || 0) >= 1,
+			`${label}: no blocking recvfrom reported -EINTR (${JSON.stringify(timers)}): ` +
+			`the wait was not interrupted by the timers it was waiting for`);
+		check(Number(timers.fired || 0) >= 1,
+			`${label}: no ITIMER_REAL expiry became SIGALRM: ${JSON.stringify(timers)}`);
+		/* 3. every probe the relay measured still produced its reply line. */
+		const attempts = (r.icmp && r.icmp.attempts) || [];
+		const seqs = attempts.map((a) => a.seq);
+		check(attempts.length >= 3,
+			`${label}: the relay measured ${attempts.length} probe(s) in 4.5 s, ` +
+			`want >= 3 (one a second, scheduled by SIGALRM): ${JSON.stringify(seqs)}`);
+		check(new Set(seqs).size === seqs.length,
+			`${label}: seq numbers repeat: ${JSON.stringify(seqs)}`);
+		const lineSeqs = [...text.matchAll(/bytes from [^:\n]*: seq=(\d+)/g)]
+			.map((m) => Number(m[1]));
+		for (const seq of seqs) {
+			check(lineSeqs.includes(seq),
+				`${label}: no reply line for the measured probe seq=${seq}: ` +
+				JSON.stringify(text.slice(-500)));
+		}
+		/* 4. ^C still ends it the normal way. */
+		const { stats } = checkSigintShape(r, label, text);
+		if (check(stats, `${label}: no statistics block after Ctrl-C: ` +
+			JSON.stringify(text.slice(-500)))) {
+			const m = /(\d+) packets transmitted, (\d+) packets received/.exec(text);
+			if (check(!!m, `${label}: no "N packets transmitted, N packets received": ` +
+				JSON.stringify(text.slice(-500)))) {
+				check(m[1] === m[2],
+					`${label}: ${m[1]} transmitted but ${m[2]} received -- a reply was ` +
+					`lost to the EAGAIN path: ` + JSON.stringify(text.slice(-500)));
+			}
+		}
+		assertPrc(r, label, [0]);
+		const after = inputAt(r, PRC_ALIVE);
+		if (check(!!after, `${label}: the follow-up echo was never typed`)) {
+			const echoed = firstMatch(r, /AFTER-OK/, after.at);
+			check(!!echoed, `${label}: no working prompt after Ctrl-C`);
+		}
+		check(r.rc === 0, `${label}: shell did not exit cleanly (rc=${r.rc} trap=${r.trap})`);
+		notes.push(`${label}: relay saw seq=[${seqs.join(',')}], ` +
+			`timers=${JSON.stringify(timers)} -> no recvfrom error line`);
 	}
 }
 
@@ -1607,6 +1764,18 @@ for (const spec of [
 		diag: /timed out|Connection timed out|sendto/i,
 		echoes: 1,
 	},
+	{
+		/* The probe reaches the relay and nothing comes back.  BusyBox's own
+		 * -W deadline (a one-shot ITIMER_REAL) is the only thing that can end
+		 * the blocking recvfrom, so this is the case that proves the guest
+		 * still reaches its *own* timeout instead of hanging: the standard
+		 * summary, 0 received, exit non-zero, and a live prompt. */
+		name: 'pingIcmpSilent',
+		label: 'ping -c 1 -W 2 127.0.0.1 (relay accepts the probe, answers nothing)',
+		diag: /\b0 packets received\b/,
+		echoes: 1,
+		summary: /\b1 packets transmitted, 0 packets received, 100% packet loss\b/,
+	},
 ]) {
 	const r = runCase(spec.name);
 	notes.push(`${spec.label}: ${r.timedOut ? 'TIMED OUT' : ('child ' + r.elapsed + 'ms')}`);
@@ -1640,6 +1809,23 @@ for (const spec of [
 			`${spec.label}: case took ${r.elapsed} ms (bridge must bound the probe)`);
 		check(((r.relayCalls || []).some((c) => c.op === 'icmpPending')),
 			`${spec.label}: the bridge never saw the pending probe`);
+	}
+	if (spec.summary) {
+		/* The guest's own deadline: -W 2 is a one-shot alarm, so the wait must
+		 * be interrupted by *that* signal (the same -EINTR lower),
+		 * and the summary BusyBox prints for it must be the real one. */
+		check(spec.summary.test(text),
+			`${spec.label}: no BusyBox statistics for the timed-out probe: ` +
+			JSON.stringify(text.slice(-600)));
+		const timers = r.timers || {};
+		check(Number(timers.interrupted || 0) >= 1,
+			`${spec.label}: the blocking recvfrom was never interrupted by the ` +
+			`guest's own -W alarm (${JSON.stringify(timers)})`);
+		check(r.elapsed < 15000,
+			`${spec.label}: case took ${r.elapsed} ms (the guest's -W deadline ` +
+			`must end it, not the harness)`);
+		notes.push(`${spec.label}: timers=${JSON.stringify(timers)} -> ` +
+			`0 packets received, exit ${prcOf(r)}`);
 	}
 }
 

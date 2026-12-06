@@ -2375,8 +2375,15 @@ export class Runtime {
 		return stepped;
 	}
 
-	/* Block until `ready()` is true, a signal interrupts, or PAIR_BLOCK_MS of
+	/* Block until `ready()` is true, a signal interrupts, or the budget of
 	 * wall clock passes.  Returns 'ready' | 'intr' | 'timeout' | 'nested'.
+	 *
+	 * `maxWaitMs` is the caller's own deadline when it has one.  poll(2) must
+	 * not outlive the timeout it was given: musl's resolver reads
+	 * CLOCK_MONOTONIC against that timeout to decide when to give up, and a
+	 * wait that ignores it makes the deadline unreachable (see the socket
+	 * branch of sysPoll).  Without a caller deadline the historical
+	 * PAIR_BLOCK_MS bound applies.
 	 *
 	 * The wait is cooperative: every round first re-tests readiness, then runs
 	 * the current process's runnable children (the peer that produces the
@@ -2438,12 +2445,15 @@ export class Runtime {
 	 * that will never become ready cannot wedge the worker.
 	 *
 	 * Returns 'ready' | 'intr' | 'timeout' | 'nested'. */
-	_schedWaitReady(proc, ready, kind) {
+	_schedWaitReady(proc, ready, kind, maxWaitMs) {
 		if (proc && proc.schedWait) return 'nested';
 		if (proc) proc.schedWait = kind || 1;
 		try {
 			if (ready()) return 'ready';
-			const deadline = Date.now() + PAIR_BLOCK_MS;
+			const budget = Number.isFinite(maxWaitMs) && maxWaitMs > 0
+				? Math.min(maxWaitMs, PAIR_BLOCK_MS)
+				: PAIR_BLOCK_MS;
+			const deadline = Date.now() + budget;
 			for (;;) {
 				if (ready()) return 'ready';
 				this._checkInterrupt(`sched-${kind || 'io'}`);
@@ -4288,43 +4298,73 @@ export class Runtime {
 			}
 			let ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
 				lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
-			/* ---- a blocking recvfrom that a timer interrupts ----------------
+			/* ---- a blocking recvfrom never reports EAGAIN -------------------
 			 * A browser socket has no blocking read: the net worker waits its
-			 * own bounded time (ICMP_RAW_RECV_WAIT_MS) and reports -EAGAIN.
-			 * Linux's blocking recvfrom instead sleeps until data arrives *or a
-			 * signal interrupts it*, returning -EINTR.  BusyBox ping depends on
-			 * that difference: it prints "recvfrom: Resource temporarily
-			 * unavailable" for anything but EINTR (networking/ping.c), so
-			 * -EAGAIN in the one-second gap between probes is a diagnostic the
-			 * user should never see.
+			 * own bounded time (ICMP_RAW_RECV_WAIT_MS, 5 s) and then reports
+			 * -EAGAIN.  Linux's blocking recvfrom instead sleeps until data
+			 * arrives *or a signal interrupts it*, and the signal case is
+			 * -EINTR.  BusyBox ping depends on that difference: it prints
+			 * "recvfrom: Resource temporarily unavailable" for anything but
+			 * EINTR (networking/ping.c), so -EAGAIN in the gap between probes
+			 * is a diagnostic the user must never see.
 			 *
-			 * So: when this process has an armed ITIMER_REAL, keep waiting in
-			 * the same bounded rounds the worker uses, raising the timer at each
-			 * round, and report -EINTR once it fires (the runtime then runs the
-			 * guest's SIGALRM handler, exactly as it does for ^C).  Without an
-			 * armed timer nothing changes -- one bounded wait, then the same
-			 * -EAGAIN a non-blocking or timer-less caller already gets, so this
-			 * can never turn a poll-driven loop into a spin.
+			 * The errno contract implemented here, which is the same one the
+			 * e1000 path states in linux/socket.c (lx_net_spin_/_lx_sock_recvfrom,
+			 * *intr -> -EINTR "because busybox ping would print EAGAIN"):
+			 *
+			 *   MSG_DONTWAIT / O_NONBLOCK  -> -EAGAIN immediately, always
+			 *   a pending or later signal -> -EINTR, never -EAGAIN
+			 *   an armed ITIMER_REAL       -> keep waiting until it fires,
+			 *                                 then let the signal path take over
+			 *   nothing armed, no signal   -> the worker's bounded wait, then
+			 *                                 the same -EAGAIN (this host cannot
+			 *                                 hold the thread forever)
+			 *
+			 * The old condition asked `_timerRemainingMs(proc) > 0`, which is
+			 * 0 for a timer whose deadline has *already* passed but which has
+			 * not been raised yet -- and that is precisely the state the wait
+			 * comes back in when the worker's bounded wait is longer than the
+			 * timer interval (5 s worker vs. ping's 1 s).  The due SIGALRM was
+			 * then never raised and its expiry leaked out as -EAGAIN: one
+			 * "recvfrom: Resource temporarily unavailable" per probe on the
+			 * deployed page.  `deadline !== 0` says "armed or already due", so
+			 * the loop now fires it (via _checkInterrupt, the same host poll
+			 * point ^C uses) and answers -EINTR.
+			 *
+			 * Waiting happens in the adapter's idle slot, not by re-entering
+			 * the worker: a reply can only arrive after the probe that the
+			 * pending signal will send, and a late reply stays queued for the
+			 * next recvfrom.  So this cannot spin, and the probe cadence is the
+			 * timer's own interval instead of the worker's bounded wait.
 			 */
-			if (ret === E.EAGAIN && self._timerRemainingMs(self.currentProc) > 0) {
-				const timer = self._timerOf(self.currentProc);
-				const now = Date.now();
-				const guard = Math.min(now + MAX_TIMED_RECV_MS, timer.deadline + 1000);
-				for (;;) {
-					self._checkInterrupt('recvfrom');
-					if (self._signalWantsEintr()) {
-						ret = E.EINTR;
-						self.timerStats.interrupted += 1;
-						break;
+			if (ret === E.EAGAIN) {
+				const flags = Number(BigInt.asIntN(32, BigInt(flagsRaw))) | 0;
+				/* O_NONBLOCK is per open file description in the kernel's own
+				 * object row, so ask it instead of assuming (F_GETFL = 3).  A
+				 * negative answer is an errno and must not be read as flags
+				 * (bit 11 of -EBADF is set), and F_GETFL legitimately returns 0
+				 * for O_RDONLY: only a positive value can carry O_NONBLOCK. */
+				const oflags = Number(kernelCall(72, fd, 3n, 0n)) | 0;
+				const nonblock = (flags & 0x40) !== 0 || (oflags > 0 && (oflags & 0x800) !== 0);
+				if (!nonblock) {
+					const timer = self._timerOf(self.currentProc);
+					const guard = Date.now() + MAX_TIMED_RECV_MS;
+					for (;;) {
+						self._checkInterrupt('recvfrom');
+						if (self._signalWantsEintr()) {
+							ret = E.EINTR;
+							self.timerStats.interrupted += 1;
+							break;
+						}
+						/* Disarmed (a one-shot that fired and could not be
+						 * delivered, or exit) -> nothing left to interrupt
+						 * this wait with; the worker's own -EAGAIN stands. */
+						if (!timer || timer.deadline === 0) break;
+						/* Bound: an armed timer that somehow never becomes a
+						 * signal must not hold the worker forever. */
+						if (Date.now() >= guard) break;
+						self._idleOnce();
 					}
-					/* One-shot expiry (or a disarm) ends the wait: with
-					 * nothing left to interrupt it, the honest answer is the
-					 * worker's own EAGAIN. */
-					if (!(self._timerRemainingMs(self.currentProc) > 0)) break;
-					if (Date.now() >= guard) break;
-					ret = kernelCall(45, fd, S_DATA, Math.min(len, S_DATA_CAP), flagsRaw,
-						lenp ? S_SOCKADDR : 0, lenp ? S_SOCKLEN : 0);
-					if (ret !== E.EAGAIN) break;
 				}
 			}
 			if (ret > 0) {
@@ -4971,6 +5011,10 @@ export class Runtime {
 			const pairTimeoutMs = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
 			const kernelRows = live - pairRows.length;
 			let ret;
+			/* When the kernel-side poll was entered, so the cooperative
+			 * re-probe loop below can be given only what is left of the
+			 * caller's timeout (the relay wait really consumes wall clock). */
+			let pollKernelWaitStart = 0;
 			if (kernelRows === 0 && pairRows.length > 0) {
 				/* Nothing but pair ends: this is BusyBox's TLS copier waiting
 				 * for the other side of its pipe, so run the peer and retry
@@ -4996,6 +5040,7 @@ export class Runtime {
 					nfds,
 					timeout: pairTimeoutMs,
 				};
+				pollKernelWaitStart = Date.now();
 				try {
 					/* A ready pair row means the wait is already over: ask the
 					 * kernel for a 0 ms readiness probe over its own rows. */
@@ -5016,13 +5061,32 @@ export class Runtime {
 				const tmo = Number(BigInt.asIntN(32, BigInt(timeoutRaw)));
 				if (tmo !== 0) {
 					let readyNow = false;
+					/* The wait must end at the caller's deadline, not at
+					 * PAIR_BLOCK_MS: musl's resolver loops
+					 *     for (; t2-t0 < timeout; t2 = mtime())
+					 *         if (poll(pfd, n, t1+retry_interval-t2) <= 0) continue;
+					 * with mtime() = CLOCK_MONOTONIC, the *virtual* clock this
+					 * build only advances when the guest asks the kernel to
+					 * wait.  The kernel's forwarded poll above already spent
+					 * part of that real time on the relay (net-bridge ->
+					 * net-worker, which sleeps up to the timeout), so only the
+					 * remainder goes to the cooperative re-probe loop -- and
+					 * the virtual charge below stays exactly one `tmo`.
+					 * Waiting the full PAIR_BLOCK_MS here (120 s) is what made
+					 * `ping -c 1 qq.com` against a relay that answers SERVFAIL
+					 * or never answers at all hang past its own deadline: the
+					 * inner wait outlived the case, and the deadline the guest
+					 * was checking could not be reached. */
+					const left = tmo > 0 && pollKernelWaitStart
+						? Math.max(1, tmo - (Date.now() - pollKernelWaitStart))
+						: undefined;
 					const waited = self._schedWaitReady(self.currentProc, () => {
 						if (kernelCall(7, fds === 0 ? 0 : S_DATA, nfds, 0n) > 0) {
 							readyNow = true;
 							return true;
 						}
 						return false;
-					}, 'poll');
+					}, 'poll', left);
 					if (readyNow) {
 						ret = Number(kernelCall(7, fds === 0 ? 0 : S_DATA, nfds, 0n));
 					} else if (waited === 'timeout' || waited === 'ready') {

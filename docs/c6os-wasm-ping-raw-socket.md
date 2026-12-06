@@ -258,6 +258,162 @@
      `PRC=0`，出现 `0x104cd38 reason 6` 的 trap 现在算失败（并在信息里点名
      `sigframe-rsp-parity.patch`），第三种表现同样失败。
 
+## 浏览器里仍然会看到 `ping: recvfrom: Resource temporarily unavailable`，以及无应答用例挂死（2026-12-06 修复）
+
+页面上的真实会话里，`ping -c N` 仍然在两行真实 reply 之间夹一行
+`ping: recvfrom: Resource temporarily unavailable`；同时
+`node web/x64-alpine/tests/check-ping-node.mjs` 里三个「没有任何应答」的用例
+（`ping -c 1 qq.com`，relay 分别答 SERVFAIL / 静默 / poll 一直不 ready）
+各自被 30 s 的 `CASE_TIMEOUT_MS` 杀掉。两个症状、两个根因，都在同一套
+「宿主有界等待 + 协作式虚拟时钟」的接口上，都不在 e1000 那条路径上。
+
+### 根因 A：到期但还没被触发的 `ITIMER_REAL` 被当成「没有定时器」
+
+`ICMP_RAW_RECV_WAIT_MS` 在页面的 net worker 里是 **5 s**（`net-worker.js` /
+`net-worker.bundle.js`），而 BusyBox ping 的探测间隔是 **1 s**。也就是说
+worker 的那次空读往往要 5 s 才回 `-EAGAIN`，而「发下一个探测」的
+`SIGALRM` 早就该响了 —— `recvfrom` 返回时定时器的 deadline **已经过去**、
+但 `_checkInterrupt()` 还没机会把它变成信号。
+
+`sysRecvfrom` 原来的守卫是
+
+```js
+if (ret === E.EAGAIN && self._timerRemainingMs(self.currentProc) > 0)
+```
+
+而 `_timerRemainingMs()` 对「已到期、尚未触发」的定时器返回 **0**（不是
+负数、不是到期时刻）。于是这个状态恰好落进「没有装订定时器」的语义：
+循环一次都不进，worker 的 `-EAGAIN` 直接交给 guest，BusyBox
+`networking/ping.c` 对 `errno != EINTR` 的 `recvfrom` 就打印
+`recvfrom: Resource temporarily unavailable`。**每个探测一行**，正是用户看到
+的形状。
+
+同一个守卫还有第二个错：命中时它把「再来一轮 `kernelCall(45)`」当成等待，
+也就是把 5 s 的 worker 等待当成节拍。这既让探测间隔变成 worker 的超时
+（4.5 s 只发得出 2–3 个探测，而且每个 `-EAGAIN` 都吃掉一个已经排队的回包，
+实测 `6 packets transmitted, 3 packets received`），也永远等不到
+「已经到期」的那一刻被处理。
+
+### 修法 A：把「装订或已到期」说清楚，并在 adapter 的 idle 槽里等
+
+`web/x64-alpine/web/adapter.mjs` 的 `sysRecvfrom`：
+
+1. 守卫改成 `timer && timer.deadline !== 0` —— 装订**或已到期**；
+2. 等待不再重入 worker，而是在 adapter 的 idle 槽里 `_idleOnce()`
+   （4 ms 片，`Atomics.wait`；页面给了 `idle` 钩子就用它），每片都过一遍
+   `_checkInterrupt('recvfrom')`，也就是 `^C` 用的同一个宿主 poll 点；
+3. 一旦 `_signalWantsEintr()` 就返回 `-EINTR` 并计数
+   `timers.interrupted`；一次性定时器响过即 `deadline = 0`，此时返回
+   worker 自己的 `-EAGAIN`（它此时是诚实的：没有东西能再打断这次等待）；
+   外层还有 `MAX_TIMED_RECV_MS` 兜底，任何情况下都不会把 worker 钉死。
+
+不重入 worker 是安全的：只有「下次探测」发出去之后才可能有新回包，而发探测
+正是那个待处理信号要做的事；早到的回包留在 worker 队列里，下一次
+`recvfrom` 照常取走。于是探测节拍回到定时器自己的 interval。
+
+### errno 契约（与 e1000 路径同一条，写在 `linux/socket.c` 的 `lx_net_spin_` 旁）
+
+| 情形 | 返回 |
+|------|------|
+| `MSG_DONTWAIT` / `O_NONBLOCK`（`fcntl(F_GETFL)` 的 `O_NONBLOCK`，adapter 直接问内核对象行） | 立刻 `-EAGAIN`，永远不等待 |
+| 有 pending 信号，或等待期间信号到达（含 `ITIMER_REAL`/`alarm`） | `-EINTR`，**永不** `-EAGAIN` |
+| 装订了 `ITIMER_REAL` 且还没到期 | 继续等，直到它到期并被投递 |
+| 什么都没装订、也没信号 | worker 的有界等待，然后同一个 `-EAGAIN`（这个宿主没有真正阻塞的读，绝不假装有） |
+
+e1000/QEMU 那条路径不用改：`linux/socket.c` 的 `lx_net_spin_()` 已经在每轮
+自旋里 `lx_proc_wait_tick()` 触发定时器、并在 `lx_proc_sig_pending()` 时置
+`*intr=1`，`lx_sock_recvfrom()` 据此返回 `-LX_EINTR`（注释里就写着「否则
+busybox 会打印 EAGAIN」）。浏览器没有内核侧阻塞等待（syscall 45 直接把宿主
+返回值交回去），所以同一条契约只能在 adapter 侧实现；两条路径对外可见的行为
+因此一致，而 e1000 的代码一行没动。
+
+### 根因 B：`poll(2)` 的超时被 `PAIR_BLOCK_MS` 吃掉，解析器的 deadline 永远到不了
+
+三个无应答用例是同一个死循环：musl 的解析器
+
+```c
+for (; t2-t0 < timeout; t2 = mtime())
+    if (poll(pfd, n, t1+retry_interval-t2) <= 0) continue;
+```
+
+`mtime()` 是 `CLOCK_MONOTONIC`，在这个构建里等于
+`os_tick_get() * NS_PER_TICK`，**只有 guest 主动请内核等待
+（`nanosleep` → `os_tick_advance`、`poll` 超时 → `pollSpendVirtualTime`）
+才会前进**。而 `adapter.mjs` 的 `sysPoll` 在「内核 poll 返回 0、还有活的
+fd」时进入 `_schedWaitReady(..., 'poll')`，预算写成死的 `PAIR_BLOCK_MS`
+（120 s）：relay 侧立刻回 0（没有回包可读时 `FakeRelay.poll` 直接回 0），
+于是这个协作等待既没等到 ready、也没走完 120 s，虚拟时钟一秒都没走；
+`t2-t0 < timeout` 恒真，guest 永远重试。实测 6 s 内打了 14500 次
+`poll(fd=3, timeout=0)`。
+
+修法：`_schedWaitReady()` 增加可选的 `maxWaitMs`，`sysPoll` 传入
+**调用者自己剩下的超时**（`tmo` 减去内核那次 poll 已经真实花掉的墙钟），
+无 `maxWaitMs` 的调用点行为完全不变。这样一次 `poll(2500)` 在墙钟上就是
+2500 ms 结束，`waited === 'timeout'` 分支照旧把 `tmo` 记到虚拟时钟上
+（一次调用只记一份，不重复），解析器的 deadline 因此可达。
+
+### 证据
+
+修前（`ICMP_RECV_WAIT_MS=1500` —— 同一个 worker 有界等待，只是缩短成 1.5 s，
+仍然长于 1 s 的探测间隔，这就是页面的形状）：
+
+```
+# ping qq.com
+PING qq.com (1.2.3.4): 56 data bytes
+64 bytes from 127.0.0.1: seq=0 ttl=64 time=2.000 ms
+ping: recvfrom: Resource temporarily unavailable
+64 bytes from 127.0.0.1: seq=1 ttl=64 time=1.000 ms
+ping: recvfrom: Resource temporarily unavailable
+...
+timers {"armed":4,"disarmed":0,"fired":3,"refused":0,"dropped":0,"interrupted":0}
+```
+
+`interrupted: 0` 是关键：被打断的等待一次都没有报 `-EINTR`。（这就是用户
+报告的那一行的可复现形式；`pingOneServfail`/`pingOneDeadRelay`/
+`pingOneSlowRelay` 修前各自 30 s 超时。）
+
+修后同一用例：
+
+```
+64 bytes from 127.0.0.1: seq=0 ttl=64 time=2.000 ms
+64 bytes from 127.0.0.1: seq=1 ttl=64 time=0.000 ms
+64 bytes from 127.0.0.1: seq=2 ttl=64 time=1.000 ms
+64 bytes from 127.0.0.1: seq=3 ttl=64 time=0.000 ms^C
+--- qq.com ping statistics ---
+4 packets transmitted, 4 packets received, 0% packet loss
+timers {"armed":4,"disarmed":0,"fired":3,"refused":0,"dropped":0,"interrupted":3}
+```
+
+反向验证（同一份测试文件、把 `web/x64-alpine/web/adapter.mjs` 换回 HEAD 版本，
+其余不动）：三个无应答用例各自 `child killed after 30000 ms`，
+`pingNoCountSlowRecv` 同时挂 5 条断言 —— 「`recvfrom:` 泄漏」「打了 error
+行」「no blocking recvfrom reported -EINTR (`interrupted:0`)」「`seq=3` 没有
+reply 行」「4 transmitted but 3 received」，总计
+`FAIL: x64-alpine ping (8 assertion(s))`。修后同一份文件 PASS。
+
+三个无应答用例现在各自 ~2.9 s 结束（修前 30 s 超时被杀），输出是解析器
+自己的诊断：`ping: bad address 'qq.com'`。
+
+### 测试（`web/x64-alpine/tests/check-ping-node.mjs`，用例 15 → 17）
+
+- 新增 `pingNoCountSlowRecv`：`ICMP_RECV_WAIT_MS=1500`（> 探测间隔），断言
+  **任何** `recvfrom: Resource temporarily unavailable`（以及任何
+  `ping: recvfrom`）都算失败、`stats().timers.interrupted >= 1`、
+  `fired >= 1`、4.5 s 内 `>= 3` 个不同 seq 的真实探测且每个都有 reply 行、
+  `N transmitted == N received`、`^C` 后真实统计 + `PRC=0` + 提示符可用。
+  修前这个用例同时挂在「有错误行」和「interrupted=0」两条断言上。
+  同一个 `ICMP_RECV_WAIT_MS` 覆盖走 `runCase(name, env)` 的逐用例环境，
+  不动全局常量。
+- 新增 `pingIcmpSilent`（relay 收下探测、一个回包都不排）：断言 guest
+  用**自己的** `-W 2`（一次性 `ITIMER_REAL`）结束等待，打印
+  `1 packets transmitted, 0 packets received, 100% packet loss`、退出 1、
+  `interrupted >= 1`、无伪造回包、4 s 内结束、提示符可用。
+- 三个无应答用例加墙钟上界（`< 12000 ms`，实测 ~3 s），超时不再是唯一
+  失败表现。
+- 回归：`check-dns-tcp-node.mjs`（114 断言）、`check-shell-netfs-node.mjs`、
+  `test-net-host.mjs`、`tools/ci/run-node-suites.mjs` 全部 PASS；e1000 侧
+  `linux/socket.c` / `kernel/sal.c6` 未改动。
+
 ## 风险
 
 - SAB 是同步 RPC：`sendto` 会阻塞到 `/icmp` 返回（≤ timeout + 2.5 s），和
