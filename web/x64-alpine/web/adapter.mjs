@@ -290,6 +290,39 @@ export function parseDirectBakedImage({ view, byteLength, rows }) {
 	return { scratch, stack, rsp, argc, envc: envp.length, argv, envp, auxv, top };
 }
 
+/**
+ * How far a process image reaches past the room the emitter reserves above the
+ * entry frame, and which row has to grow for it.
+ *
+ * The image block starts at rsp and grows up, while the emitter reserves only
+ * W_STACK_TOP_BIAS (`DIRECT_STACK_BIAS`) bytes above rsp inside the stack row
+ * -- so an argv/envp/auxv block longer than the bias reaches past that row's
+ * top.  Only the stack row may grow: the scratch, image, brk, plain-RAM and
+ * mmap rows are fixed windows whose host offsets the module has baked into its
+ * own address translation.  And it may grow only once per instance --
+ * `saved.stackSize` is the row size at the module's first sighting, because the
+ * entry rsp is baked in code and must not drift with an earlier extension.
+ *
+ * Returns `{ row, extra, size }` (`extra === 0n` when the block fits the bias
+ * as-is), or null when the table has no stack row at all.  Kept pure and next
+ * to `parseDirectBakedImage` so the geometry can be pinned without a wasm
+ * instance; `_applyDirectProcessImage` is the only caller that writes it back.
+ */
+export function directStackRowGrowth({ rows = [], imageBytes = 0, saved = null } = {}) {
+	let row = null;
+	for (const candidate of rows) {
+		if (candidate.kind !== 2) continue;
+		/* The stack row is the largest plain-RAM row: the runtime RAM rows are
+		 * smaller and the mmap/brk/image/scratch windows have other kinds. */
+		if (!row || candidate.size > row.size) row = candidate;
+	}
+	if (!row) return null;
+	const extra = BigInt(imageBytes) - BigInt(DIRECT_STACK_BIAS);
+	const grow = extra > 0n ? ((extra + 7n) / 8n) * 8n : 0n;
+	const base = saved && saved.stackSize !== undefined ? BigInt(saved.stackSize) : row.size;
+	return { row, extra: grow, size: base + grow };
+}
+
 /* x86-64 `struct ifreq` is name[16] + a 24-byte union (40 bytes) and
  * `struct ifconf` is { int ifc_len; char *ifc_buf } (16 bytes; the pointer is
  * 8-byte aligned at +8).  `struct sockaddr_in` is 16 bytes: u16 family in host
@@ -5497,19 +5530,20 @@ export class Runtime {
 		 * grows up.  Extending it is idempotent: `saved.stackSize` is the
 		 * module's own size, and the extra room is already-declared linear
 		 * memory (a module whose memory cannot hold it is refused loudly
-		 * instead of trapping the guest later). */
-		const extra = image.bytes - DIRECT_STACK_BIAS;
-		if (extra > 0) {
-			const wanted = saved.stackSize + BigInt(Math.ceil(extra / 8) * 8);
-			if (stack.host + Number(wanted) > byteLength) {
+		 * instead of trapping the guest later).  Only that one row grows --
+		 * `directStackRowGrowth` says which and by how much. */
+		const growth = directStackRowGrowth({ rows, imageBytes: image.bytes, saved });
+		if (!growth) return false;
+		if (growth.extra > 0n) {
+			if (growth.row.host + Number(growth.size) > byteLength) {
 				throw new Error(`direct module: the process image is ${image.bytes} B at rsp, ` +
-					`past the stack row (${stack.host} + ${Number(wanted)} of ${byteLength})`);
+					`past the stack row (${growth.row.host} + ${Number(growth.size)} of ${byteLength})`);
 			}
-			view.setBigUint64(stack.at + 8, wanted, true);
+			view.setBigUint64(growth.row.at + 8, growth.size, true);
 			const cached = this.directWindows && this.directWindows.rows
-				? this.directWindows.rows.find((row) => row.base === stack.base && row.kind === 2)
+				? this.directWindows.rows.find((row) => row.base === growth.row.base && row.kind === 2)
 				: null;
-			if (cached && cached.size < wanted) cached.size = wanted;
+			if (cached && cached.size < growth.size) cached.size = growth.size;
 		}
 		const bytes = new Uint8Array(memory.buffer);
 		bytes.set(image.text, stringsAt);

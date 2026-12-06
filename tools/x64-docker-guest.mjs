@@ -823,7 +823,7 @@ function validateExecutable(hostFile, guestPath, opts) {
 
 /* --------------------------------------------------------- x64lang helpers -- */
 
-function resolveX64lang(explicit) {
+export function resolveX64lang(explicit) {
 	if (explicit) {
 		const abs = findExecutable([explicit], 'x64lang');
 		if (!abs) throw fail('EX64LANG', `--x64lang ${explicit} is not an executable file`);
@@ -848,6 +848,65 @@ function resolveX64lang(explicit) {
 		]);
 	}
 	return found;
+}
+
+/**
+ * The guest artifact records which x64lang lifted it.
+ *
+ * A direct guest *is* the compiler's output: two x64lang builds that lower the
+ * same ELF differently produce two different programs. That is not theory --
+ * x64lang 54747b8 changed how a guest indirect jump is dispatched
+ * (`wasm direct: dispatch an indirect jump through the funcref table`), and a
+ * ~40 MB parity guest lifted before it faults inside uclibc's `memmove` (the
+ * jump table in `bb_show_usage`) with `bad guest address 0x7fffff00fff8
+ * width 0x8` for **303 of 405** applets -- while the very same ELF, same
+ * `--argv`, same adapter and same native side is byte-identical once it is
+ * lifted again. A stale `build/parity/guest.wasm` therefore reads as a corpus
+ * full of emitter bugs, so the artifact carries its provenance and the corpus
+ * refuses (or rebuilds) one that does not match the x64lang in use.
+ */
+export function guestStampPath(outFile) {
+	return `${path.resolve(outFile)}.stamp.json`;
+}
+
+export function x64langIdentity(explicit) {
+	const bin = resolveX64lang(explicit);
+	let version = '';
+	try {
+		const r = spawnSync(bin, ['--version'], { encoding: 'utf8' });
+		if (r.status === 0) version = String(r.stdout).trim().split('\n')[0];
+	} catch {
+		/* the hash below is the identity; the version is for humans */
+	}
+	return { path: bin, size: fs.statSync(bin).size, sha256: sha256File(bin), version };
+}
+
+export function readGuestStamp(outFile) {
+	try {
+		return JSON.parse(fs.readFileSync(guestStampPath(outFile), 'utf8'));
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Why `stamp` cannot vouch for the guest at `outFile` under `identity`, or ''
+ * when it can.  An unknown `identity` (no x64lang on this host) only checks
+ * that the wasm on disk is the one the stamp was written for.
+ */
+export function guestStampProblem(stamp, identity, outFile) {
+	if (!stamp || typeof stamp !== 'object') return 'no stamp: built by an unknown x64lang';
+	const x = stamp.x64lang;
+	if (!x || typeof x.sha256 !== 'string') return 'the stamp names no x64lang';
+	if (identity && identity.sha256 && x.sha256 !== identity.sha256) {
+		return `lifted by a different x64lang (stamp ${x.version || x.sha256.slice(0, 12)}, ` +
+			`in use ${identity.version || identity.sha256.slice(0, 12)})`;
+	}
+	if (outFile && fs.existsSync(outFile)) {
+		const g = stamp.guest;
+		if (!g || g.sha256 !== sha256File(outFile)) return 'the wasm does not match the stamp (edited by hand?)';
+	}
+	return '';
 }
 
 function resolveRuntimeDir(explicit, x64langBin) {
@@ -1671,6 +1730,19 @@ export async function buildGuest(inputOpts) {
 		const installs = [{ src: wasmTmp, dest: outAbs }];
 		if (opts.gzip) installs.push({ src: `${wasmTmp}.gz`, dest: `${outAbs}.gz` });
 		if (firmware) installs.push({ src: path.join(workDir, 'guest.c6img.gz'), dest: firmware.out });
+		/* The provenance stamp travels with the wasm (see x64langIdentity):
+		 * the corpus compares this file's x64lang with the one in use and
+		 * rebuilds instead of silently running a stale lift. */
+		const stampFile = path.join(workDir, 'guest.stamp.json');
+		fs.writeFileSync(stampFile, `${JSON.stringify({
+			tool: 'x64-docker-guest',
+			x64lang: x64langIdentity(opts.x64lang),
+			backend: { used: usedBackend, argv: directArgvUsed },
+			guest: { file: path.basename(outAbs), size: fs.statSync(wasmTmp).size, sha256: sha256File(wasmTmp) },
+			image: resolved?.ref ?? null,
+			builtAt: new Date().toISOString(),
+		}, null, 1)}\n`);
+		installs.push({ src: stampFile, dest: guestStampPath(outAbs) });
 		t = now();
 		try {
 			for (const item of installs) {
@@ -1735,6 +1807,8 @@ export async function buildGuest(inputOpts) {
 				gzip: gzipInfo ? { out: `${outAbs}.gz`, ...gzipInfo } : null,
 			},
 			firmware,
+			/** the provenance sidecar the parity corpus checks before it runs */
+			stamp: guestStampPath(outAbs),
 			warnings,
 			timings: {
 				resolveMs: timings.resolveMs,

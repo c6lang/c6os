@@ -289,6 +289,12 @@ node tools/parity/all-applets.mjs --backend ir \
   --guest build/parity/guest.wasm --firmware build/parity/guest.c6img.gz
 ```
 
+`build/` 是 gitignore 的，所以产物带 provenance stamp
+（`guest.wasm.stamp.json`，见 §9.1）：不给 `--guest` 时 `all-applets.mjs`
+每次运行前拿**当前** x64lang 和 stamp 比，不一致就重跑上面那条构建命令
+（`--no-build` 改成报错并打印该命令）。换 x64lang 之后不重建，跑出来的是
+另一个程序的结果。
+
 选项：`--jobs N`（默认 4）、`--timeout-ms N`（默认 20000，超时记
 `FAILED-TIMEOUT`，是失败不是跳过）、`--filter RE`、`--json FILE`、
 `--dry-run`、`--list`、`--repro`（打印单个 applet 两侧完整输出）。
@@ -436,6 +442,25 @@ argv/envp 重建 emitter 那张 `[argc][argv][envp][auxv]` 镜像
 条各构建一次）、`stats().traps` 采集并按根因分组（`--json` 的 `causes`）、
 `--wasm-only`/`--native-only` 真正只跑一侧、`DIRECT_PRETRANSLATED` 与
 emitter 的 `WM_SYS_PTR` 表逐项比对（有 x64lang 源码时自动对表）。
+
+### 9.1 那份 303 条不是 emitter 的锅：guest 是**旧 lift**
+
+上面 303 条 `bad guest address 0x7fffff00fff8` 后来查明是**产物陈旧**，不是
+direct 后端还在犯的错：`build/parity/guest.wasm` 是 gitignore 的构建产物，
+它由**旧的 x64lang** lift 出来（早于 x64lang `54747b8`「guest 间接跳转经
+funcref 表分发」）。用同一个 ELF、同一个 `--argv`、同一个 adapter 重新 lift
+一次，405 条里 **27 → 366** 逐字节一致，303 条全部消失，剩下 39 条是另外几
+个已登记的缺口（`reason 4` 的 30 条、host `-ENOSYS` 5 条、坏地址 2 条、同 rc
+不同字节 2 条）。差异可以量化：新旧产物只差 685 B，正好是 survey 报的
+`cfgs_indirect=180` 个间接跳转点各多几条指令。
+
+所以 `build/parity/guest.wasm` 现在带一张 provenance stamp
+（`guest.wasm.stamp.json`：x64lang 的 sha256 + 版本、产物的 sha256、backend
+与烘入的 argv），`tools/x64-docker-guest.mjs` 写它，
+`tools/parity/all-applets.mjs` 在跑之前比对**当前** x64lang 的 stamp：不一致
+就按 §7 的命令重建（`--no-build` 则直接报错并打印那条命令）。一个 direct
+guest 就是编译器的输出，换一版 x64lang 就是另一个程序——把旧产物当成
+emitter 缺陷来记账，代价是 303 条假失败。
 
 ## 10. 文件
 

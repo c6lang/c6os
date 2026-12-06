@@ -44,6 +44,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { guestStampPath, guestStampProblem, readGuestStamp, resolveX64lang, x64langIdentity } from '../x64-docker-guest.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -519,6 +520,83 @@ async function runCase(entry, cfg, tree) {
 }
 
 /* ------------------------------------------------------------------------ *
+ * Guest provenance.
+ * ------------------------------------------------------------------------ */
+
+/** The documented one-shot build of the parity guest (`docs/parity.md` §7). */
+export function guestBuildCommand({ image, guest, firmware, x64lang }) {
+	const argv = ['node', path.join(REPO, 'tools', 'x64-docker-guest.mjs'), image,
+		'--out', path.relative(REPO, guest) || guest,
+		'--firmware', path.relative(REPO, firmware) || firmware];
+	if (x64lang) argv.push('--x64lang', x64lang);
+	return argv;
+}
+
+/**
+ * Make sure the guest the corpus is about to run was lifted by the x64lang in
+ * use.
+ *
+ * A direct guest *is* one compiler's output, so a `build/parity/guest.wasm`
+ * left over from an older x64lang is a different program than the corpus
+ * means to run.  That is not hypothetical: a guest lifted before x64lang
+ * 54747b8 (guest indirect jumps dispatched through the funcref table) faults
+ * inside uclibc's `memmove` -- the jump table in `bb_show_usage` -- with
+ * `bad guest address 0x7fffff00fff8 width 0x8`, which is 303 of the 405
+ * applets, all of them `--help`/usage shapes, reported as emitter bugs that
+ * the current x64lang does not have.  So a stamp mismatch rebuilds the
+ * artifact instead of scoring it, and `--no-build` is the loud version of the
+ * same check for anyone who wants to inspect the stale file itself.
+ *
+ * `options.explicit` (the caller passed `--guest`) never touches the file: a
+ * hand-lifted module is a legitimate bisect tool, it only gets a note.
+ */
+export function ensureGuestCurrent(cfg, options = {}) {
+	const rel = path.relative(REPO, cfg.guest) || cfg.guest;
+	const state = () => (fs.existsSync(cfg.guest)
+		? guestStampProblem(readGuestStamp(cfg.guest), options.identity, cfg.guest)
+		: 'not built yet');
+	if (options.explicit) {
+		const problem = state();
+		if (problem) cfg.log(`[all-applets] note: --guest ${rel}: ${problem}`);
+		return { rebuilt: false, problem };
+	}
+	let problem = state();
+	if (!problem) return { rebuilt: false, problem: '' };
+	const cmd = guestBuildCommand({
+		image: cfg.image, guest: cfg.guest, firmware: cfg.firmware,
+		x64lang: options.identity && options.identity.path,
+	});
+	if (cfg.noBuild) {
+		throw new Error(`guest wasm is not current: ${rel}: ${problem}\n` +
+			`  rebuild it with: ${cmd.join(' ')}\n` +
+			'  (--no-build was given, so the stale artifact stays where it is)');
+	}
+	cfg.log(`[all-applets] guest ${rel}: ${problem} -- rebuilding with ${cmd.join(' ')}`);
+	const built = spawnSync(cmd[0], cmd.slice(1), { cwd: REPO, encoding: 'utf8' });
+	if (built.status !== 0) {
+		throw new Error(`guest rebuild failed (${problem}): ${cmd.join(' ')}\n` +
+			`${(built.stderr || built.stdout || '').trim()}`);
+	}
+	problem = state();
+	if (problem) throw new Error(`guest rebuild left an unusable artifact: ${rel}: ${problem}`);
+	cfg.log(`[all-applets] guest ${rel} rebuilt (${Number(fs.statSync(cfg.guest).size)} B)`);
+	return { rebuilt: true, problem: '' };
+}
+
+/** The x64lang identity the stamp is checked against, or null on a host
+ *  without one (the check then only covers the wasm on disk). */
+function guestIdentity(cfg) {
+	try {
+		return x64langIdentity(null);
+	} catch (err) {
+		cfg.log('[all-applets] note: no x64lang to compare the guest stamp with (' +
+			String(err && err.message ? err.message.split('\n')[0] : err).slice(0, 120) +
+			'); set X64LANG_BIN to check provenance');
+		return null;
+	}
+}
+
+/* ------------------------------------------------------------------------ *
  * Suite driver.
  * ------------------------------------------------------------------------ */
 export async function runAllApplets(options = {}) {
@@ -532,6 +610,7 @@ export async function runAllApplets(options = {}) {
 		backend: options.backend || 'ir',
 		nativeOnly: !!options.nativeOnly,
 		wasmOnly: !!options.wasmOnly,
+		noBuild: !!options.noBuild,
 		dryRun: !!options.dryRun,
 		repro: !!options.repro,
 		log: options.log || ((s) => process.stdout.write(s + '\n')),
@@ -564,13 +643,11 @@ export async function runAllApplets(options = {}) {
 	}
 	if (cfg.nativeOnly || cfg.wasmOnly) {
 		cfg.log('[all-applets] ' + (cfg.nativeOnly ? 'native-only' : 'wasm-only') + ' diagnostic run');
-	} else {
-		if (!fs.existsSync(cfg.guest)) {
-			throw new Error('guest wasm missing: ' + cfg.guest + '\n' +
-				'  build it with: node tools/x64-docker-guest.mjs ' + cfg.image +
-				' --out ' + path.relative(REPO, cfg.guest) +
-				' --firmware ' + path.relative(REPO, cfg.firmware));
-		}
+	}
+	if (!cfg.nativeOnly) {
+		ensureGuestCurrent(cfg, { identity: guestIdentity(cfg), explicit: !!options.guestExplicit });
+	}
+	if (!cfg.nativeOnly && !cfg.wasmOnly) {
 		if (!fs.existsSync(cfg.firmware)) throw new Error('guest firmware missing: ' + cfg.firmware);
 		const probe = docker(['version', '--format', '{{.Server.Version}}']);
 		if (probe.status !== 0) throw new Error('docker is required for the native side: ' + probe.stderr);
@@ -697,8 +774,10 @@ function usage() {
 		'  --repro             rerun the filtered applets and print full native/wasm output\n' +
 		'  --json FILE         write per-case results\n' +
 		'  --image REF         native busybox image (default busybox:1.36.1-uclibc)\n' +
-		'  --guest PATH        wasm guest (default build/parity/guest.wasm)\n' +
+		'  --guest PATH        wasm guest (default build/parity/guest.wasm; rebuilt\n' +
+		'                      when its provenance stamp names another x64lang)\n' +
 		'  --firmware PATH     guest firmware (default build/parity/guest.c6img.gz)\n' +
+		'  --no-build          never rebuild a stale guest; fail with the reason\n' +
 		'  --backend B         ir|auto|direct, recorded provenance (default ir)\n' +
 		'  --native-only | --wasm-only\n');
 }
@@ -718,8 +797,9 @@ async function main() {
 			case '--filter': options.filter = argv[++i]; break;
 			case '--json': options.jsonFile = argv[++i]; break;
 			case '--image': options.image = argv[++i]; break;
-			case '--guest': options.guest = argv[++i]; break;
+			case '--guest': options.guest = argv[++i]; options.guestExplicit = true; break;
 			case '--firmware': options.firmware = argv[++i]; break;
+			case '--no-build': options.noBuild = true; break;
 			case '--backend': options.backend = argv[++i]; break;
 			case '--dry-run': options.dryRun = true; break;
 			case '--repro': options.repro = true; break;

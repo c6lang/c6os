@@ -18,6 +18,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -62,6 +63,7 @@ const ADAPTER = await import(pathToFileURL(path.join(REPO, 'web', 'x64-alpine', 
 const {
 	directProcessImage,
 	parseDirectBakedImage,
+	directStackRowGrowth,
 	DIRECT_ARGV_BASE,
 	DIRECT_STACK_BIAS,
 	DIRECT_XMM_BASE,
@@ -471,6 +473,93 @@ test('the reader and the writer are the same layout (argv NULL is not AT_NULL)',
 	});
 	assert.deepEqual(again.words, img.words, 'the pointer block is stable');
 	assert.deepEqual(Buffer.from(again.text), Buffer.from(img.text), 'the strings and seed are stable');
+});
+
+/* The emitter's seven-row window geometry as a direct module really bakes it
+ * (x64lang src/x64/wasm/lower.c6, WG_WIN_TABLE).  The stack row is the only row
+ * the process image may grow, and it may grow only once per instance. */
+function directRows() {
+	return [
+		{ base: 0x100n, size: 0xf00n, host: 0, kind: 0 },
+		{ base: 0x400000n, size: 0x11e000n, host: 0x10000, kind: 1 },
+		{ base: 0x4000000n, size: 0x400000n, host: 0x12e000, kind: 4 },
+		{ base: 0x6000000n, size: 0x10000n, host: 0x52e000, kind: 2 },
+		{ base: 0x20000000n, size: 0x100000n, host: 0x53e000, kind: 2 },
+		{ base: 0x80000000n, size: 0x1000000n, host: 0x63e000, kind: 3 },
+		{ base: 0x7fffff010000n, size: 0x801000n, host: 0x163e000, kind: 2 },
+	];
+}
+const STACK_ROW_BASE = 0x7fffff010000n;
+
+test('a process image longer than the bias grows the stack row, and only it', () => {
+	/* up to W_STACK_TOP_BIAS the emitter's own block has room: nothing grows */
+	assert.deepEqual(
+		[directStackRowGrowth({ rows: directRows(), imageBytes: DIRECT_STACK_BIAS }).extra],
+		[0n]);
+	/* one word past it is one 8-byte extension -- which is exactly the corpus
+	 * block ([argc][argv...][NULL][envp...][NULL][auxv...] = 264 B at rsp) */
+	const rows = directRows();
+	const grew = directStackRowGrowth({ rows, imageBytes: DIRECT_STACK_BIAS + 8 });
+	assert.equal(grew.extra, 8n);
+	assert.equal(grew.size, 0x801008n, 'the row covers the block up to its new top');
+	assert.equal(grew.row.base, STACK_ROW_BASE, 'the entry rsp is baked as stack top - bias, so the top moves, not the base');
+	assert.equal(grew.row.host, 0x163e000, 'and the host offset stays where the module translated it');
+	/* The row that must *not* be extended: the plain-RAM rows, the image, brk,
+	 * mmap and the scratch row keep the size and host offset the module baked
+	 * into its own address translation.  The growth is a pure decision -- it
+	 * mutates nothing. */
+	assert.deepEqual(rows, directRows());
+	for (const row of rows) {
+		if (row === grew.row) continue;
+		assert.notEqual(row.size, grew.size);
+	}
+});
+
+test('a second process on the same instance does not grow the row twice', () => {
+	const rows = directRows();
+	const first = directStackRowGrowth({ rows, imageBytes: 264 });
+	assert.equal(first.size, 0x801008n);
+	/* The adapter writes that size back into the table and remembers the
+	 * module's own size on the instance, because the next _createGuestProcess()
+	 * on that instance reads the *extended* table: without the remembered size
+	 * the second process would compound the extension (0x801010) and hand the
+	 * guest a row that describes memory the module never declared. */
+	first.row.size = first.size;
+	const second = directStackRowGrowth({ rows, imageBytes: 264, saved: { stackSize: 0x801000n } });
+	assert.equal(second.size, 0x801008n, 'idempotent while the instance is alive');
+	assert.equal(second.row.base, STACK_ROW_BASE);
+	assert.equal(directStackRowGrowth({ rows, imageBytes: 264 }).size, 0x801010n,
+		'compounding is what the remembered size prevents');
+});
+
+test('a stale parity guest is detected, and repaired only through the documented build', async (t) => {
+	const D = await import(pathToFileURL(path.join(HERE, 'x64-docker-guest.mjs')).href);
+	const A = await import(pathToFileURL(path.join(HERE, 'parity', 'all-applets.mjs')).href);
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'x64lang-stamp-'));
+	try {
+		const guest = path.join(dir, 'guest.wasm');
+		const firmware = path.join(dir, 'guest.c6img.gz');
+		fs.writeFileSync(guest, 'not really a wasm');
+		/* provenance is the x64lang's hash plus the wasm's hash: a guest lifted
+		 * by another compiler is a different program (54747b8 changed guest
+		 * indirect-jump dispatch) and must not be scored silently. */
+		assert.match(D.guestStampProblem(null, null, guest), /no stamp/);
+		const stamp = { x64lang: { sha256: 'a'.repeat(64), version: 'x64lang a' },
+			guest: { sha256: createHash('sha256').update(fs.readFileSync(guest)).digest('hex') } };
+		assert.equal(D.guestStampProblem(stamp, { sha256: 'a'.repeat(64) }, guest), '');
+		assert.match(D.guestStampProblem(stamp, { sha256: 'b'.repeat(64), version: 'x64lang b' }, guest),
+			/different x64lang/);
+		fs.writeFileSync(guest, 'edited after the stamp');
+		assert.match(D.guestStampProblem(stamp, { sha256: 'a'.repeat(64) }, guest), /does not match the stamp/);
+		/* The corpus rebuilds instead of scoring it; --no-build is the loud
+		 * failure with the exact command. */
+		const cfg = { guest, firmware, image: 'busybox:1.36.1-uclibc', noBuild: true, log: () => {} };
+		assert.throws(() => A.ensureGuestCurrent(cfg, { identity: { sha256: 'b'.repeat(64) } }),
+			/--no-build was given/);
+		assert.match(A.guestBuildCommand(cfg).join(' '), /x64-docker-guest\.mjs busybox:1\.36\.1-uclibc --out /);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test('a real direct module still reads back as the emitter baked it', { timeout: 300000 }, async (t) => {
