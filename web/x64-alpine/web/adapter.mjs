@@ -3202,16 +3202,20 @@ export class Runtime {
 					return 0n;
 				}
 				if (req === TCGETS || req === TCSETS || req === TCSETSW || req === TCSETSF) {
-					const p = ptyArg(60);      /* x86-64 glibc struct termios */
+					/* The guest object is the 36-byte kernel uapi struct
+					 * termios; the 60-byte image lives only on the fs side. */
+					const p = ptyArg(36);
 					if (p === null) return BigInt(E.EFAULT);
 					if (req === TCGETS) {
-						guestBytes().set(self.fs.ptyGetTermios(pty.pair), p);
+						guestBytes().set(self.fs.ptyGetTermios(pty.pair).subarray(0, 36), p);
 						return 0n;
 					}
 					/* TCSETSF drops queued input first (Linux: the change is
 					 * applied after the input queue is flushed). */
 					if (req === TCSETSF) self.fs.ptyFlush(pty.pair, pty.role, 'if');
-					if (!self.fs.ptySetTermios(pty.pair, guestBytes().subarray(p, p + 60))) {
+					const kb = new Uint8Array(60);
+					kb.set(guestBytes().subarray(p, p + 36));
+					if (!self.fs.ptySetTermios(pty.pair, kb)) {
 						return BigInt(E.EINVAL);
 					}
 					return 0n;
@@ -3266,16 +3270,26 @@ export class Runtime {
 			 * ospeed); c6os stores the same 60-byte image.  The earlier 36
 			 * was the wasm32-musl kernel-uapi shape and would truncate the
 			 * glibc termios the real uya-agent passes. */
-			if (req === TCGETS) { size = 60; copyOut = true; }
-			else if (req === TCSETS) { size = 60; }
+			/* The GUEST-side object of TCGETS/TCSETS is always the kernel
+			 * uapi `struct termios` (36 bytes: 4 tcflag_t + c_line + 19
+			 * c_cc) -- that is what every libc's tcgetattr()/tcsetattr()
+			 * passes to ioctl(2); the 60-byte glibc shape only exists in
+			 * the libc's own struct termios.  Copying 60 bytes into the
+			 * guest pointer overruns the caller's 36-byte kernel-terminfo
+			 * stack slot (e.g. uClibc's tcgetattr uses a 44-byte frame)
+			 * and clobbers saved registers.  The kernel side keeps 60. */
+			let gsize = 0;
+			if (req === TCGETS) { size = 60; gsize = 36; copyOut = true; }
+			else if (req === TCSETS) { size = 60; gsize = 36; }
 			if (size === 0) return BigInt(kernelCall(16, fd, req, 0));
 			const arg = ptrOf(argRaw);
 			if (arg === null || arg === 0) return BigInt(-E.EFAULT);
-			if (!guestRangeOk(arg, size)) return BigInt(-E.EFAULT);
-			kernelMem().set(guestBytes().subarray(arg, arg + size), S_AUX);
+			if (!guestRangeOk(arg, gsize)) return BigInt(-E.EFAULT);
+			kernelMem().fill(0, S_AUX, S_AUX + size);
+			kernelMem().set(guestBytes().subarray(arg, arg + gsize), S_AUX);
 			const ret = kernelCall(16, fd, req, S_AUX);
 			if (ret === 0 && copyOut) {
-				guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + size), arg);
+				guestBytes().set(kernelMem().subarray(S_AUX, S_AUX + gsize), arg);
 				/* The c6os termios default leaves the control characters at
 				 * zero; a real terminal has VINTR=^C (3) and VEOF=^D (4).
 				 * Interactive top compares input against

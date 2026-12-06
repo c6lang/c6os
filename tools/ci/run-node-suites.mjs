@@ -105,6 +105,14 @@ const SUITES = [
 		why: 'devfs (/dev/null,/dev/zero,/dev/tty) and the first pty pair; green after the TIOCSCTTY fix',
 	},
 	{
+		id: 'termios36',
+		file: 'web/x64-alpine/tests/check-termios-guest36-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'ioctl(TCGETS/TCSETS) copies the 36-byte kernel uapi struct termios on the ' +
+			'guest side (a 60-byte copy overran the caller and killed the uClibc guest)',
+	},
+	{
 		id: 'vfs-fd',
 		file: 'web/x64-alpine/tests/check-vfs-fd-node.mjs',
 		args: [],
