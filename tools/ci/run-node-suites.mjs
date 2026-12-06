@@ -161,6 +161,17 @@ const SUITES = [
 			'runner --list/--dry-run interfaces (no docker, no wasm)',
 	},
 	{
+		id: 'parity-fork',
+		file: 'tools/x64lang-parity-fork.test.mjs',
+		args: [],
+		why: 'the direct backend\'s fork/execve/wait4 bridge on the real parity guest: ' +
+			'the replay child resumes with 0 while the parent gets its pid, execve keeps ' +
+			'the pid, wait4 hands the parent the child\'s status, a forked child inherits ' +
+			'the parent\'s descriptors (redirections and pipes included), and ' +
+			'sh -c "cp ... && cat ..." / zcat match native (skips when the ~40 MB guest ' +
+			'is not built)',
+	},
+	{
 		id: 'guest-args',
 		file: 'tools/x64-docker-guest.args.test.mjs',
 		args: [],

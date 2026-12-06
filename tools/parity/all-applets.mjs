@@ -206,7 +206,13 @@ class ScriptedTty {
 		dst.set(b, off);
 		return b.length;
 	}
-	poll() { return this.pos < this.input.length ? 1 : 0; }
+	/* A scripted pty is a *pipe*: once the script is consumed the write end is
+	 * gone, so poll(2) reports POLLIN|POLLHUP (a read returns 0) instead of
+	 * "nothing yet, come back later".  Returning 0 forever made a guest that
+	 * probes stdin before reading it -- busybox bc/dc wait for a line that way
+	 * -- spin on poll(0) until the case timed out, while the same program on a
+	 * real empty stdin sees EOF and exits. */
+	poll() { return this.pos < this.input.length ? 0x1 : 0x1 | 0x10; }
 	pollWait() { return 0; }
 	write(bytes) { this.chunks.push(Buffer.from(bytes)); return bytes.length; }
 	setTermios() {}

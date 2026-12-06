@@ -181,6 +181,74 @@ export const DIRECT_PRETRANSLATED = new Set([
 const AT_RANDOM = 25n;
 const AT_EXECFN = 31n;
 
+/* ---- direct-module fork: the replay rules -------------------------------
+ *
+ * A direct module has no rewind buffer and no Asyncify/JSPI hooks (its whole
+ * execution context is wasm locals -- docs/x64lang-wasm-backend-spec.md §3.2 --
+ * so `_start` is the only entry and a suspended frame cannot be copied).  A
+ * fork child therefore re-executes its parent's syscall history from `_start`
+ * until it reaches the fork, exactly the "checkpoint/replay" route named in
+ * docs/x64lang-asyncify-retirement.md §"两条真正的路线".  The parent already
+ * applied every effect of that history to the shared host state, so a replayed
+ * call must NOT apply it a second time: it answers with the recorded result,
+ * and with the bytes the parent saw in the guest buffer the call filled.
+ *
+ * The descriptor row is the one piece of state a replay cannot rebuild.  The
+ * VFS numbers descriptors from a machine-wide pool, so a replayed open(2)
+ * hands the child the *next* number, not the parent's (the parent's is still
+ * open): `zcat` replayed open() -> 4, kept the parent's 3 from the clone, and
+ * then read fd 3 -- the file the parent had already opened -- out of an empty
+ * kernel row.  So fork clones the parent's kernel process row
+ * (wasm_proc_clone, the call the IR bridge makes too) and every
+ * descriptor-allocating or data-consuming call is answered, never executed:
+ *
+ *   0/17        read/pread64 -- the parent consumed those bytes, the record
+ *               carries them, and a second read would move a *shared* file
+ *               offset or steal a pipe's data
+ *   2/257       open/openat -- the descriptor is in the cloned row
+ *   22/293/53   pipe/pipe2/socketpair -- the numbers are in the record
+ *   32/33/292   dup/dup2/dup3 -- the cloned row already has both numbers
+ *   41/43/288   socket/accept/accept4 -- same, and a second one would leak
+ *   78/217      getdents/getdents64 -- the record carries the entries and the
+ *               directory position is shared with the parent
+ *   85/213/254  creat/epoll_create/epoll_create1 -- descriptor allocation
+ *   1/18/19/20  a write already happened; returning its count is the answer
+ *   56/57/58    an earlier fork: the recorded pid, never a second child
+ *   61          wait4: the child must not reap the parent's child again
+ *   9/10/11/12/28  window (brk/mmap) bookkeeping is runtime-wide, not per pid
+ *   35/37/230   no second sleep/alarm
+ *   74/75       fsync/fdatasync on bytes that are already there
+ *   39/102/104/107/108/110/115/121/124/186/199  identity: the child's image is
+ *               the parent's at fork, so the parent's ids are what it saw
+ *   62          kill(2): a replayed signal is not sent twice
+ * and every path mutation (mkdir/rmdir/unlink/rename/link/symlink/chmod/
+ * chown/mknod/utimes/truncate): the VFS already carries the result.
+ *
+ * Everything else runs for real -- stat/fstat/newfstatat, uname, getcwd,
+ * ioctl, fcntl, sigaction, lseek -- because those are pure queries: they
+ * change nothing the parent would miss, and running them is what puts the
+ * parent's own bytes (a struct stat, a winsize, a cwd) in the child's image
+ * without recording every shape. */
+export const DIRECT_REPLAY_ANSWERED = new Set([
+	0, 1, 2, 9, 10, 11, 12, 17, 18, 19, 20, 22, 28, 32, 33, 35, 37, 39, 41,
+	43, 53, 56, 57, 58, 61, 62, 74, 75, 76, 77, 78, 82, 83, 84, 85, 86, 87,
+	88, 90, 92, 93, 94, 102, 104, 107, 108, 110, 115, 121, 124, 133, 160,
+	186, 199, 213, 217, 230, 235, 254, 257, 258, 259, 260, 261, 263, 264,
+	265, 266, 268, 280, 288, 292, 293, 302, 316,
+]);
+/* A process whose history is longer than this can no longer fork: the replay
+ * would be unbounded work.  The refusal is -ENOSYS with a log line, never a
+ * fabricated pid. */
+export const DIRECT_SYSLOG_MAX = 20000;
+/* An answered call carries the bytes the parent saw, so the history is not
+ * just numbers any more.  One record keeps at most this much, and the whole
+ * history at most DIRECT_REPLAY_DATA_TOTAL: past either bound the record keeps
+ * the result alone (the replay still answers, it just cannot reproduce the
+ * buffer, and a guest that branches on that buffer aborts the replay through
+ * the divergence check instead of continuing on wrong bytes). */
+export const DIRECT_REPLAY_DATA_MAX = 64 * 1024;
+export const DIRECT_REPLAY_DATA_TOTAL = 8 * 1024 * 1024;
+
 /**
  * Build one direct module's initial process image.
  *
@@ -2457,16 +2525,19 @@ export class Runtime {
 
 		const ptrOf = (value) => {
 			const u = BigInt.asUintN(64, BigInt(value));
-			if ((u >> 32n) !== 0n) return null;
-			const n = Number(u);
 			/* A direct module's __w_syscall pre-translates the buffer arguments
 			 * of the numbers in x64lang's WM_SYS_PTR table, so those arrive as
-			 * linear-memory offsets.  Every other number still carries a guest
-			 * address, which must go through the same window rows — that is
-			 * what not assuming 1:1 means.  _directTranslate is set per
-			 * syscall by dispatch(). */
-			if (!self._directTranslate) return n;
-			return self._directOffset(n);
+			 * linear-memory offsets.  Every other number still carries a *guest*
+			 * address, and a full 64-bit one at that (0x7fffff810934 is an
+			 * ordinary shell stack slot): only the window rows can turn it into
+			 * an offset, so the translation has to come before the 32-bit
+			 * offset test.  Refusing the wide value first made every
+			 * untranslated pointer on the guest stack -EFAULT -- pipe(2) in
+			 * `zcat`, the status word of wait4(2), execve(2)'s argv vector.
+			 * _directTranslate is set per syscall by dispatch(). */
+			if (self._directTranslate) return self._directOffset(u);
+			if ((u >> 32n) !== 0n) return null;
+			return Number(u);
 		};
 		const lenOf = (value) => {
 			const u = BigInt.asUintN(64, BigInt(value));
@@ -5044,6 +5115,193 @@ export class Runtime {
 			throw new GuestExit(code);
 		}
 
+		/* ---- the fork family, direct module only -------------------------
+		 * An IR guest answers clone/fork/vfork/execve/wait4 inside
+		 * x64_runtime.c, which marshals them into `__x64_host_fork` /
+		 * `__x64_host_execve` / `__x64_host_wait4`.  A direct module has no
+		 * such runtime, so the same five numbers arrive here as plain syscalls
+		 * and are marshalled against the module's own window rows. */
+
+		/* One guest C string through the window rows (the direct backend's
+		 * addresses are guest addresses, not linear offsets). */
+		function directCString(rawPtr) {
+			const p = ptrOf(rawPtr);
+			if (p === null) return null;
+			const n = guestCstr(p, 4096);
+			if (n === null) return null;
+			return new TextDecoder().decode(guestBytes().subarray(p, p + n));
+		}
+
+		/* One guest `char *[]` (8-byte entries, NULL-terminated) as host
+		 * strings; null means a bad pointer, which the caller reports -EFAULT. */
+		function directVec(rawPtr, max = 256) {
+			const p = ptrOf(rawPtr);
+			if (p === null) return null;
+			const view = new DataView(guestMemoryRef.mem.buffer);
+			const out = [];
+			for (let i = 0; i < max; i += 1) {
+				const at = p + i * 8;
+				if (!guestRangeOk(at, 8)) return null;
+				const entry = view.getBigUint64(at, true);
+				if (entry === 0n) return out;
+				const str = directCString(entry);
+				if (str === null) return null;
+				out.push(str);
+			}
+			return null;
+		}
+
+		/* execve(59): the marshalling half of x64_runtime.c's sys_execve, then
+		 * the same host path `__x64_host_execve` takes (_hostExecve).  It never
+		 * returns: it throws GuestExec, which `_runProcessInner` turns into the
+		 * image swap. */
+		function sysExecveDirect(pathRaw, argvRaw, envpRaw) {
+			const path = directCString(pathRaw);
+			if (path === null) return BigInt(-E.EFAULT);
+			const argv = directVec(argvRaw);
+			const envp = directVec(envpRaw);
+			if (argv === null || envp === null) return BigInt(-E.EFAULT);
+			if (argv.length === 0) argv.push(path.split('/').pop() || 'busybox');
+			return self._directExecve(path, argv, envp);
+		}
+
+		/* wait4(61): same contract as x64_runtime.c's sys_wait4 -- rusage is not
+		 * part of the lifted process model (-EINVAL), the status word is
+		 * marshalled through the window rows. */
+		function sysWait4Direct(pidRaw, statusRaw, optionsRaw, rusageRaw) {
+			if (BigInt.asIntN(64, BigInt(rusageRaw)) !== 0n) return BigInt(-E.EINVAL);
+			const status = BigInt.asIntN(64, BigInt(statusRaw));
+			let statusOff = 0n;
+			if (status !== 0n) {
+				const p = ptrOf(status);
+				if (p === null || !guestRangeOk(p, 4)) return BigInt(-E.EFAULT);
+				statusOff = BigInt(p);
+			}
+			return self._hostWait4(BigInt.asIntN(64, BigInt(pidRaw)), statusOff, optionsRaw, 0n);
+		}
+
+		/* clone(56)/fork(57)/vfork(58): the same refusal rules x64_runtime.c
+		 * applies -- CLONE_VM or a child stack asks for threads, which this
+		 * one-address-space model does not provide, and is answered -ENOSYS
+		 * rather than by pretending to be a fork. */
+		function sysForkDirect(nr, flagsRaw, stackRaw) {
+			if (!self.directWindows) {
+				return BigInt(kernelCall(nr, flagsRaw, stackRaw));
+			}
+			const flags = Number(BigInt.asIntN(64, BigInt(flagsRaw)));
+			if ((flags & 0x100) !== 0 || BigInt.asUintN(64, BigInt(stackRaw)) !== 0n) {
+				return BigInt(-E.ENOSYS);
+			}
+			return self._directFork();
+		}
+
+		/* ---- direct-module fork: the replay gate -------------------------
+		 * A fork child of a direct module re-executes its parent's syscall
+		 * history from `_start` (see DIRECT_REPLAY_ANSWERED and
+		 * `_directFork`).  Every syscall it issues while `proc.replay` is set
+		 * is matched against that record: a number in the answered set returns
+		 * the recorded result (and the recorded buffer) without touching the
+		 * host again, everything else runs for real.  When the record is
+		 * exhausted the next call is the fork itself, which `_directFork`
+		 * turns into the child's `return 0`.
+		 *
+		 * Returns a BigInt when the call was answered from the record, null
+		 * when the caller must execute it. */
+		/* The guest buffer a syscall fills, when the replay has to reproduce it:
+		 * read/pread64 and the getdents pair fill `a[1]` with `ret` bytes, and
+		 * pipe/pipe2/socketpair write two descriptor numbers into the array at
+		 * `a[0]` (`a[3]` for socketpair) on success.  Those calls are answered
+		 * during a replay, so the bytes have to come from the record -- the
+		 * child's image is its own, and re-reading a stream the parent already
+		 * consumed is exactly what the answer rule forbids. */
+		const filledBuffer = (nr, a, ret) => {
+			if (nr === 22 || nr === 293) return ret === 0 ? { ptrRaw: a[0], len: 8 } : null;
+			if (nr === 53) return ret === 0 ? { ptrRaw: a[3], len: 8 } : null;
+			if (ret > 0 && (nr === 0 || nr === 17 || nr === 78 || nr === 217)) {
+				return { ptrRaw: a[1], len: ret };
+			}
+			return null;
+		};
+
+		const replaySyscall = (nr, a) => {
+			const proc = self.currentProc;
+			const rp = proc ? proc.replay : null;
+			if (!rp) return null;
+			if (rp.index >= rp.log.length) return null;   /* the fork itself */
+			const rec = rp.log[rp.index];
+			if (rec.nr !== nr) {
+				/* The child took a different path than its parent did.  The
+				 * honest answer is to stop replaying and let it run live: its
+				 * image is still its own, only the reconstruction is lost. */
+				self.log(`[x4d] fork replay pid=${proc.pid} diverged at ${rp.index}: ` +
+					`recorded nr ${rec.nr}, replayed nr ${nr}`);
+				proc.replay = null;
+				return null;
+			}
+			rp.index += 1;
+			if (rec.data) {
+				/* Put back the bytes the parent saw in this call's buffer
+				 * (console input, file bytes, directory entries, descriptor
+				 * numbers), then answer with the recorded result. */
+				const fb = filledBuffer(nr, a, rec.ret);
+				const ptr = fb ? ptrOf(fb.ptrRaw) : null;
+				if (ptr !== null && guestRangeOk(ptr, fb.len)) {
+					guestBytes().set(rec.data.subarray(0, fb.len), ptr);
+				}
+				return BigInt(rec.ret);
+			}
+			if (nr === 61) {
+				/* wait4: the recorded status word, so the child sees the same
+				 * WIFEXITED/WTERMSIG it would have seen. */
+				if (a[1] !== 0n) {
+					const ptr = ptrOf(a[1]);
+					if (ptr !== null && guestRangeOk(ptr, 4)) {
+						new DataView(guestMemoryRef.mem.buffer).setInt32(ptr, rec.status | 0, true);
+					}
+				}
+				return BigInt(rec.ret);
+			}
+			if (DIRECT_REPLAY_ANSWERED.has(nr)) return BigInt(rec.ret);
+			return null;
+		};
+
+		/* Record one executed syscall into the running process's history.  Only
+		 * a direct module records: an IR guest's fork/execve/wait4 never reach
+		 * this switch, and its runtime keeps its own rewind buffer.  A
+		 * replaying child never records -- its calls are already in the record
+		 * it is walking. */
+		const recordSyscall = (nr, a, ret) => {
+			const proc = self.currentProc;
+			if (!proc || !self.directWindows || proc.replay) return;
+			if (proc.sysLog.length >= DIRECT_SYSLOG_MAX) {
+				if (!proc.sysLogOverflow) {
+					proc.sysLogOverflow = true;
+					self.log(`[x4d] pid=${proc.pid} syscall history reached ` +
+						`${DIRECT_SYSLOG_MAX} entries: this process can no longer fork`);
+				}
+				return;
+			}
+			const rec = { nr, ret: Number(BigInt.asIntN(64, ret)) };
+			/* An answered call is not executed again, so whatever it wrote into
+			 * the guest has to travel with the record (see filledBuffer). */
+			const fb = filledBuffer(nr, a, rec.ret);
+			if (fb && fb.len <= DIRECT_REPLAY_DATA_MAX &&
+				proc.sysLogBytes + fb.len <= DIRECT_REPLAY_DATA_TOTAL) {
+				const ptr = ptrOf(fb.ptrRaw);
+				if (ptr !== null && guestRangeOk(ptr, fb.len)) {
+					rec.data = guestBytes().slice(ptr, ptr + fb.len);
+					proc.sysLogBytes += rec.data.length;
+				}
+			}
+			if (nr === 61 && a[1] !== 0n) {
+				const ptr = ptrOf(a[1]);
+				if (ptr !== null && guestRangeOk(ptr, 4)) {
+					rec.status = new DataView(guestMemoryRef.mem.buffer).getInt32(ptr, true);
+				}
+			}
+			proc.sysLog.push(rec);
+		};
+
 		const dispatch = (rawNr, rawA0, rawA1, rawA2, rawA3, rawA4, rawA5) => {
 			/* A guest process runs synchronously inside its host call, so the
 			 * tty's normal drain never runs while it is inside wasm.  This is
@@ -5062,7 +5320,11 @@ export class Runtime {
 			const previous = self._directTranslate;
 			self._directTranslate = !!self.directWindows && !DIRECT_PRETRANSLATED.has(nr);
 			try {
-				return dispatchInner(nr, a);
+				const answered = replaySyscall(nr, a);
+				if (answered !== null) return answered;
+				const ret = dispatchInner(nr, a);
+				recordSyscall(nr, a, ret);
+				return ret;
 			} finally {
 				self._directTranslate = previous;
 			}
@@ -5250,6 +5512,15 @@ export class Runtime {
 				case 121: return BigInt(self._sysGetpgid(a[0]));
 				case 124: return BigInt(self._sysGetsid(a[0]));
 				case 157: return BigInt(kernelCall(157, a[0], a[1]));
+				/* The fork family for a direct module (see sysForkDirect /
+				 * sysExecveDirect / sysWait4Direct above).  An IR guest never
+				 * reaches these arms: x64_runtime.c answers all five in-guest
+				 * through __x64_host_fork/execve/wait4. */
+				case 56: return sysForkDirect(56, a[0], a[1]);
+				case 57:
+				case 58: return sysForkDirect(nr, 0n, 0n);
+				case 59: return sysExecveDirect(a[0], a[1], a[2]);
+				case 61: return sysWait4Direct(a[0], a[1], a[2], a[3]);
 				case 60:
 				case 231: return sysExit(nr, a[0]);
 				case C6OS_NR_MODULE_RUN:
@@ -5399,6 +5670,7 @@ export class Runtime {
 		 * addresses the module does not pre-translate.  A module without the
 		 * export keeps the pre-existing host shape. */
 		this.directWindows = this._readWindowTable(this.guest);
+		this._sharedWindows = this.directWindows;
 		if (this.directWindows) {
 			this.log(`[x4d] direct module: ${this.directWindows.rows.length} window row(s)` +
 				`, brk=${this.directWindows.brk ? 'yes' : 'no'}, mmap=${this.directWindows.mmap ? 'yes' : 'no'}`);
@@ -5462,8 +5734,11 @@ export class Runtime {
 	 */
 	_directOffset(addr) {
 		const table = this.directWindows;
-		if (!table) return addr;
 		const va = BigInt(addr);
+		if (!table) {
+			if (va > 0xffffffffn) return null;
+			return Number(va);
+		}
 		for (const row of table.rows) {
 			if (va >= row.base && va < row.base + row.size) {
 				return Number(row.host) + Number(va - row.base);
@@ -5627,6 +5902,22 @@ export class Runtime {
 			startMode: spec.startMode || 'normal',
 			forkRequests: [],
 			forkReturn: spec.forkReturn || 0,
+			/* A direct module carries no in-guest runtime, so the fork family
+			 * arrives as plain syscall numbers (see `_directFork`).  `sysLog`
+			 * is this process's own syscall history: a fork child re-executes
+			 * it from `_start` to reach the execution point its parent was at,
+			 * which is the only way to reconstruct a wasm call stack this
+			 * backend cannot copy.  An IR guest never records one (its runtime
+			 * owns fork/execve/wait4 in-guest). */
+			sysLog: Array.isArray(spec.sysLog) ? spec.sysLog : [],
+			sysLogOverflow: false,
+			/* Bytes carried by that history (see DIRECT_REPLAY_DATA_TOTAL). */
+			sysLogBytes: 0,
+			replay: null,
+			stopAtExec: !!spec.stopAtExec,
+			/* Set only by a direct fork child that restored its image: the
+			 * window rows of that image (see _finishReplayFork). */
+			windows: null,
 			asyncBuf: 0,
 			/* socketpair(2) descriptors of *this* process (fd -> { pair, end,
 			 * nonblock }).  Per process, not global, like the kernel's own fd
@@ -5722,6 +6013,11 @@ export class Runtime {
 		this._guestMemRef.mem = proc.memory;
 		this.guest = proc.instance;
 		this.guestMemory = proc.memory;
+		/* A direct module's window rows live in its own instance, so a process
+		 * that rebuilt its image (a fork child, see _finishReplayFork) has its
+		 * own table; every other process shares the module's one. */
+		if (proc.windows) this.directWindows = proc.windows;
+		else if (this._sharedWindows) this.directWindows = this._sharedWindows;
 		if (this.kernel && this.kernel.exports) {
 			try {
 				if (typeof this.kernel.exports.wasm_proc_select === 'function') {
@@ -5974,6 +6270,155 @@ export class Runtime {
 		return BigInt(child.pid);
 	}
 
+	/* --------------------------------------------------------------------- */
+	/* Direct-module fork: replay the parent's history in a fresh instance    */
+	/* --------------------------------------------------------------------- */
+
+	/* clone(56)/fork(57)/vfork(58) for a guest whose module has no runtime to
+	 * own them (see sysForkDirect).  The child is a real process: its own
+	 * instance of the same module, its own pid/pgrp/kernel slot, its own copy
+	 * of the socketpair table, its own cwd row, and the parent's children
+	 * list.  What a direct module cannot give it is a *copy of the wasm call
+	 * stack* -- its registers live in wasm locals and the only entry is
+	 * `_start` (docs/x64lang-wasm-backend-spec.md §3.2/§3.5) -- so the child
+	 * reaches the parent's execution point the only other way there is: it
+	 * re-executes the parent's syscall history (`proc.sysLog`) from `_start`
+	 * and diverges at this very fork, where it gets 0 and its memory is
+	 * replaced by the parent's fork-time snapshot.
+	 *
+	 * The child's run stops at its first execve (`stopAtExec`): a forked child
+	 * that execs is a *new* process from that point, and the fork's contract
+	 * is that the parent resumes here and the new image runs when the
+	 * scheduler steps it.  A child that exits instead ends here, exactly like
+	 * a vfork child that never execs.
+	 *
+	 * The parent gets the pid.  A process whose history overflowed
+	 * (DIRECT_SYSLOG_MAX) is refused with -ENOSYS and a log line: a fork whose
+	 * child cannot be reconstructed is reported, never faked. */
+	_directFork() {
+		const proc = this.currentProc;
+		if (!proc || !proc.instance) return BigInt(-E.ENOSYS);
+		/* The child's own fork: this is where the replay ends. */
+		if (proc.replay) return this._finishReplayFork(proc);
+		if (proc.sysLogOverflow) {
+			this.log(`[x4d] fork pid=${proc.pid} refused: its ${DIRECT_SYSLOG_MAX}-entry ` +
+				'syscall history overflowed, so a replay child cannot be rebuilt');
+			return BigInt(-E.ENOSYS);
+		}
+		const snap = this._snapshotProcess(proc);
+		const childPid = this.nextPid++;
+		const childSlot = this._allocKernelSlot();
+		/* Same job model as the IR bridge: a direct child of the shell (pid 1
+		 * or a pty holder) is its own process group and takes the terminal;
+		 * a deeper fork inherits the parent's group. */
+		const pane = this._ptyOf(proc);
+		const shellChild = proc.pid === 1 || pane !== null;
+		const childPgrp = shellChild ? childPid : (proc.pgrp || proc.pid);
+		const child = this._createGuestProcess({
+			pid: childPid,
+			ppid: proc.pid,
+			kernelSlot: childSlot,
+			argv: proc.argv,
+			envp: proc.envp,
+			execPath: proc.execPath,
+			startMode: 'normal',
+			forkReturn: 0,
+			pgrp: childPgrp,
+			forePgrp: 0,
+			sid: proc.sid | 0,
+			niceValue: proc.niceValue | 0,
+			personality: proc.personality >>> 0,
+			/* The child's own history starts as the parent's prefix: a
+			 * grandchild replays through both. */
+			sysLog: proc.sysLog.slice(),
+		});
+		/* fork(2) inherits no interval timers and every open descriptor; the
+		 * pair ends gain a reference so the survivor keeps its EOF semantics
+		 * (same rules as the IR bridge above). */
+		child.itimerReal = null;
+		child.pairFds = new Map(proc.pairFds || []);
+		for (const ep of child.pairFds.values()) ep.pair.refs[ep.end] += 1;
+		this.socketpairStats.ends += child.pairFds.size;
+		if (this.fs && this.fs.cwdByPid instanceof Map) {
+			const parentCwd = this.fs.cwdByPid.get(proc.pid);
+			if (parentCwd !== undefined) this.fs.cwdByPid.set(childPid, parentCwd);
+		}
+		/* fork(2) hands the child the parent's descriptors at the same numbers.
+		 * The row cannot be rebuilt by replaying the parent's opens: the VFS
+		 * numbers from a machine-wide pool, so a replayed open(2) gets the
+		 * *next* free number and the child would end up holding two copies of
+		 * one file.  Clone the row instead -- the same kernel call the IR
+		 * bridge makes -- and answer the allocating calls during the replay. */
+		if (this.kernel && this.kernel.exports &&
+			typeof this.kernel.exports.wasm_proc_clone === 'function') {
+			this.kernel.exports.wasm_proc_clone(proc.kernelSlot, childSlot);
+		}
+		proc.children.push(child);
+		child.replay = { log: proc.sysLog, index: 0, snapshot: snap, fromPid: proc.pid };
+		this.log(`[x4d] direct fork parent=${proc.pid} child=${childPid} ` +
+			`replay=${proc.sysLog.length} call(s), snapshot=${snap.bytes.length}B`);
+		/* Run the child through the parent's history now, while the parent is
+		 * stopped inside this syscall: the replay has to see the host state the
+		 * parent saw, and a later step would see a different VFS. */
+		this._stepChild(child);
+		if (shellChild && pane && pane.ctty) {
+			this.fs.ptySetForeground(pane, childPgrp, pane.ctty.sid);
+			proc.forePgrp = childPgrp;
+			this._registerProcessIds(proc);
+		} else if (shellChild) {
+			proc.forePgrp = childPgrp;
+			this._setForeground(childPgrp);
+			this._registerProcessIds(proc);
+		}
+		this.forkCount++;
+		return BigInt(childPid);
+	}
+
+	/* The child's replay reached the fork it was created by: it returns 0 from
+	 * here and continues live.  Its memory becomes the parent's fork-time
+	 * image, which is what fork(2) hands a child even if the replay's own
+	 * reconstruction drifted (a clock, a pid, a random name). */
+	_finishReplayFork(proc) {
+		const rp = proc.replay;
+		proc.replay = null;
+		const snap = rp ? rp.snapshot : null;
+		if (snap) {
+			this._restoreSnapshot(proc, snap);
+			rp.snapshot = null;
+			/* The window table lives inside that image; re-read it so this
+			 * process translates brk/mmap against the rows it now has. */
+			const table = this._readWindowTable(proc.instance);
+			if (table) {
+				proc.windows = table;
+				if (this.currentProc === proc) this.directWindows = table;
+			}
+		}
+		/* From here the child's own execve must stop its run instead of
+		 * replacing the image inside the parent's fork. */
+		proc.stopAtExec = true;
+		this.log(`[x4d] fork replay pid=${proc.pid} reached its fork ` +
+			`(replayed ${rp ? rp.index : 0} call(s) from pid ${rp ? rp.fromPid : '?'}), ` +
+			`image restored from the parent snapshot`);
+		return 0n;
+	}
+
+	/* execve(59) for a direct module: the same host contract as
+	 * `_hostExecve` (shebang resolution included), reached from the syscall
+	 * arm instead of from an in-guest runtime. */
+	_directExecve(path, argv, envp) {
+		const proc = this.currentProc;
+		if (!proc) return BigInt(-E.EINVAL);
+		const script = this._scriptExec(path, argv, envp);
+		if (script) {
+			this.log(`[x4d] direct execve pid=${proc.pid} path=${JSON.stringify(path)} ` +
+				`is a script -> ${JSON.stringify(script.path)} argv=${JSON.stringify(script.argv)}`);
+			throw new GuestExec(script);
+		}
+		this.log(`[x4d] direct execve pid=${proc.pid} path=${JSON.stringify(path)} ` +
+			`argv=${JSON.stringify(argv)}`);
+		throw new GuestExec({ path, argv, envp });
+	}
+
 	_runExec(proc, req) {
 		const oldPid = proc.pid;
 		const oldKernelSlot = proc.kernelSlot;
@@ -6003,7 +6448,15 @@ export class Runtime {
 			sid: proc.sid | 0,
 			niceValue: proc.niceValue | 0,
 			personality: proc.personality >>> 0,
+			/* execve replaces the image, not the history: a direct-module
+			 * child that execs mid-replay keeps walking the same record, and a
+			 * later fork of this process replays everything before it too. */
+			sysLog: proc.sysLog || [],
+			stopAtExec: proc.stopAtExec,
 		});
+		/* The replay state follows the image, so an execve *inside* a replayed
+		 * prefix keeps matching the record against the new image. */
+		next.replay = proc.replay;
 		if (installed) {
 			this.log(`[x4d] exec pid=${oldPid} -> installed image ${target} ` +
 				`(${installed.bytes} B module, sha256 ${installed.entry.moduleSha256 || installed.entry.sha256 || '?'})`);
@@ -6526,6 +6979,17 @@ export class Runtime {
 					return proc.exitCode;
 				} else if (err instanceof GuestExec) {
 					const next = this._runExec(proc, err.req);
+					if (proc.stopAtExec) {
+						/* A forked child of a direct module (see _directFork)
+						 * stops here: execve makes it a *new* process, and the
+						 * fork's contract is that the parent resumes as soon
+						 * as the child has exec'd -- the new image runs when
+						 * the scheduler steps it, never inside the parent's
+						 * fork.  Returning undefined means "still runnable". */
+						this.log(`[x4d] fork child pid=${proc.pid} exec'd; ` +
+							'parent resumes, the new image is scheduled later');
+						return undefined;
+					}
 					const nextRc = this._runProcess(next);
 					proc.exitCode = nextRc;
 					proc.state = 'replaced';
