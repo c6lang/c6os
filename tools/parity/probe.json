@@ -1,0 +1,1622 @@
+{
+  "[": {
+    "help": false,
+    "rc": 2
+  },
+  "[[": {
+    "help": false,
+    "rc": 2
+  },
+  "acpid": {
+    "help": true,
+    "rc": 0
+  },
+  "add-shell": {
+    "help": true,
+    "rc": 0
+  },
+  "addgroup": {
+    "help": true,
+    "rc": 0
+  },
+  "adduser": {
+    "help": true,
+    "rc": 0
+  },
+  "adjtimex": {
+    "help": true,
+    "rc": 0
+  },
+  "ar": {
+    "help": true,
+    "rc": 0
+  },
+  "arch": {
+    "help": true,
+    "rc": 0
+  },
+  "arp": {
+    "help": true,
+    "rc": 0
+  },
+  "arping": {
+    "help": true,
+    "rc": 0
+  },
+  "ascii": {
+    "help": true,
+    "rc": 0
+  },
+  "ash": {
+    "help": true,
+    "rc": 0
+  },
+  "awk": {
+    "help": true,
+    "rc": 0
+  },
+  "base32": {
+    "help": true,
+    "rc": 0
+  },
+  "base64": {
+    "help": true,
+    "rc": 0
+  },
+  "basename": {
+    "help": true,
+    "rc": 0
+  },
+  "bc": {
+    "help": true,
+    "rc": 0
+  },
+  "beep": {
+    "help": true,
+    "rc": 0
+  },
+  "blkdiscard": {
+    "help": true,
+    "rc": 0
+  },
+  "blkid": {
+    "help": true,
+    "rc": 0
+  },
+  "blockdev": {
+    "help": true,
+    "rc": 0
+  },
+  "bootchartd": {
+    "help": true,
+    "rc": 0
+  },
+  "brctl": {
+    "help": true,
+    "rc": 0
+  },
+  "bunzip2": {
+    "help": true,
+    "rc": 0
+  },
+  "busybox": {
+    "help": true,
+    "rc": 0
+  },
+  "bzcat": {
+    "help": true,
+    "rc": 0
+  },
+  "bzip2": {
+    "help": true,
+    "rc": 0
+  },
+  "cal": {
+    "help": true,
+    "rc": 0
+  },
+  "cat": {
+    "help": true,
+    "rc": 0
+  },
+  "chat": {
+    "help": true,
+    "rc": 0
+  },
+  "chattr": {
+    "help": true,
+    "rc": 0
+  },
+  "chgrp": {
+    "help": true,
+    "rc": 0
+  },
+  "chmod": {
+    "help": true,
+    "rc": 0
+  },
+  "chown": {
+    "help": true,
+    "rc": 0
+  },
+  "chpasswd": {
+    "help": true,
+    "rc": 0
+  },
+  "chpst": {
+    "help": true,
+    "rc": 0
+  },
+  "chroot": {
+    "help": true,
+    "rc": 0
+  },
+  "chrt": {
+    "help": true,
+    "rc": 0
+  },
+  "chvt": {
+    "help": true,
+    "rc": 0
+  },
+  "cksum": {
+    "help": true,
+    "rc": 0
+  },
+  "clear": {
+    "help": true,
+    "rc": 0
+  },
+  "cmp": {
+    "help": true,
+    "rc": 0
+  },
+  "comm": {
+    "help": true,
+    "rc": 0
+  },
+  "conspy": {
+    "help": true,
+    "rc": 0
+  },
+  "cp": {
+    "help": true,
+    "rc": 0
+  },
+  "cpio": {
+    "help": true,
+    "rc": 0
+  },
+  "crc32": {
+    "help": true,
+    "rc": 0
+  },
+  "crond": {
+    "help": true,
+    "rc": 0
+  },
+  "crontab": {
+    "help": true,
+    "rc": 0
+  },
+  "cryptpw": {
+    "help": true,
+    "rc": 0
+  },
+  "cttyhack": {
+    "help": true,
+    "rc": 0
+  },
+  "cut": {
+    "help": true,
+    "rc": 0
+  },
+  "date": {
+    "help": true,
+    "rc": 0
+  },
+  "dc": {
+    "help": true,
+    "rc": 0
+  },
+  "dd": {
+    "help": true,
+    "rc": 0
+  },
+  "deallocvt": {
+    "help": true,
+    "rc": 0
+  },
+  "delgroup": {
+    "help": true,
+    "rc": 0
+  },
+  "deluser": {
+    "help": true,
+    "rc": 0
+  },
+  "depmod": {
+    "help": true,
+    "rc": 0
+  },
+  "devmem": {
+    "help": true,
+    "rc": 0
+  },
+  "df": {
+    "help": true,
+    "rc": 0
+  },
+  "dhcprelay": {
+    "help": true,
+    "rc": 0
+  },
+  "diff": {
+    "help": true,
+    "rc": 0
+  },
+  "dirname": {
+    "help": true,
+    "rc": 0
+  },
+  "dmesg": {
+    "help": true,
+    "rc": 0
+  },
+  "dnsd": {
+    "help": true,
+    "rc": 0
+  },
+  "dnsdomainname": {
+    "help": true,
+    "rc": 0
+  },
+  "dos2unix": {
+    "help": true,
+    "rc": 0
+  },
+  "dpkg": {
+    "help": true,
+    "rc": 0
+  },
+  "dpkg-deb": {
+    "help": true,
+    "rc": 0
+  },
+  "du": {
+    "help": true,
+    "rc": 0
+  },
+  "dumpkmap": {
+    "help": true,
+    "rc": 0
+  },
+  "dumpleases": {
+    "help": true,
+    "rc": 0
+  },
+  "echo": {
+    "help": false,
+    "rc": 0
+  },
+  "ed": {
+    "help": true,
+    "rc": 0
+  },
+  "egrep": {
+    "help": true,
+    "rc": 0
+  },
+  "eject": {
+    "help": true,
+    "rc": 0
+  },
+  "env": {
+    "help": true,
+    "rc": 0
+  },
+  "envdir": {
+    "help": true,
+    "rc": 0
+  },
+  "envuidgid": {
+    "help": true,
+    "rc": 0
+  },
+  "ether-wake": {
+    "help": true,
+    "rc": 0
+  },
+  "expand": {
+    "help": true,
+    "rc": 0
+  },
+  "expr": {
+    "help": true,
+    "rc": 0
+  },
+  "factor": {
+    "help": true,
+    "rc": 0
+  },
+  "fakeidentd": {
+    "help": true,
+    "rc": 0
+  },
+  "fallocate": {
+    "help": true,
+    "rc": 0
+  },
+  "false": {
+    "help": false,
+    "rc": 1
+  },
+  "fatattr": {
+    "help": true,
+    "rc": 0
+  },
+  "fbset": {
+    "help": true,
+    "rc": 0
+  },
+  "fbsplash": {
+    "help": true,
+    "rc": 0
+  },
+  "fdflush": {
+    "help": true,
+    "rc": 0
+  },
+  "fdformat": {
+    "help": true,
+    "rc": 0
+  },
+  "fdisk": {
+    "help": true,
+    "rc": 0
+  },
+  "fgconsole": {
+    "help": true,
+    "rc": 0
+  },
+  "fgrep": {
+    "help": true,
+    "rc": 0
+  },
+  "find": {
+    "help": true,
+    "rc": 0
+  },
+  "findfs": {
+    "help": true,
+    "rc": 0
+  },
+  "flock": {
+    "help": true,
+    "rc": 0
+  },
+  "fold": {
+    "help": true,
+    "rc": 0
+  },
+  "free": {
+    "help": true,
+    "rc": 0
+  },
+  "freeramdisk": {
+    "help": true,
+    "rc": 0
+  },
+  "fsck": {
+    "help": true,
+    "rc": 0
+  },
+  "fsck.minix": {
+    "help": true,
+    "rc": 0
+  },
+  "fsfreeze": {
+    "help": true,
+    "rc": 0
+  },
+  "fstrim": {
+    "help": true,
+    "rc": 0
+  },
+  "fsync": {
+    "help": true,
+    "rc": 0
+  },
+  "ftpd": {
+    "help": true,
+    "rc": 0
+  },
+  "ftpget": {
+    "help": true,
+    "rc": 0
+  },
+  "ftpput": {
+    "help": true,
+    "rc": 0
+  },
+  "fuser": {
+    "help": true,
+    "rc": 0
+  },
+  "getopt": {
+    "help": true,
+    "rc": 0
+  },
+  "getty": {
+    "help": true,
+    "rc": 0
+  },
+  "grep": {
+    "help": true,
+    "rc": 0
+  },
+  "groups": {
+    "help": true,
+    "rc": 0
+  },
+  "gunzip": {
+    "help": true,
+    "rc": 0
+  },
+  "gzip": {
+    "help": true,
+    "rc": 0
+  },
+  "halt": {
+    "help": true,
+    "rc": 0
+  },
+  "hd": {
+    "help": true,
+    "rc": 0
+  },
+  "hdparm": {
+    "help": true,
+    "rc": 0
+  },
+  "head": {
+    "help": true,
+    "rc": 0
+  },
+  "hexdump": {
+    "help": true,
+    "rc": 0
+  },
+  "hexedit": {
+    "help": true,
+    "rc": 0
+  },
+  "hostid": {
+    "help": true,
+    "rc": 0
+  },
+  "hostname": {
+    "help": true,
+    "rc": 0
+  },
+  "httpd": {
+    "help": true,
+    "rc": 0
+  },
+  "hush": {
+    "help": true,
+    "rc": 0
+  },
+  "hwclock": {
+    "help": true,
+    "rc": 0
+  },
+  "i2cdetect": {
+    "help": true,
+    "rc": 0
+  },
+  "i2cdump": {
+    "help": true,
+    "rc": 0
+  },
+  "i2cget": {
+    "help": true,
+    "rc": 0
+  },
+  "i2cset": {
+    "help": true,
+    "rc": 0
+  },
+  "i2ctransfer": {
+    "help": true,
+    "rc": 0
+  },
+  "id": {
+    "help": true,
+    "rc": 0
+  },
+  "ifconfig": {
+    "help": true,
+    "rc": 0
+  },
+  "ifdown": {
+    "help": true,
+    "rc": 0
+  },
+  "ifenslave": {
+    "help": true,
+    "rc": 0
+  },
+  "ifplugd": {
+    "help": true,
+    "rc": 0
+  },
+  "ifup": {
+    "help": true,
+    "rc": 0
+  },
+  "inetd": {
+    "help": true,
+    "rc": 0
+  },
+  "init": {
+    "help": true,
+    "rc": 0
+  },
+  "inotifyd": {
+    "help": true,
+    "rc": 0
+  },
+  "insmod": {
+    "help": true,
+    "rc": 0
+  },
+  "install": {
+    "help": true,
+    "rc": 0
+  },
+  "ionice": {
+    "help": true,
+    "rc": 0
+  },
+  "iostat": {
+    "help": true,
+    "rc": 0
+  },
+  "ip": {
+    "help": true,
+    "rc": 0
+  },
+  "ipaddr": {
+    "help": true,
+    "rc": 0
+  },
+  "ipcalc": {
+    "help": true,
+    "rc": 0
+  },
+  "ipcrm": {
+    "help": true,
+    "rc": 0
+  },
+  "ipcs": {
+    "help": true,
+    "rc": 0
+  },
+  "iplink": {
+    "help": true,
+    "rc": 0
+  },
+  "ipneigh": {
+    "help": true,
+    "rc": 0
+  },
+  "iproute": {
+    "help": true,
+    "rc": 0
+  },
+  "iprule": {
+    "help": true,
+    "rc": 0
+  },
+  "iptunnel": {
+    "help": true,
+    "rc": 0
+  },
+  "kbd_mode": {
+    "help": true,
+    "rc": 0
+  },
+  "kill": {
+    "help": true,
+    "rc": 0
+  },
+  "killall": {
+    "help": true,
+    "rc": 0
+  },
+  "killall5": {
+    "help": true,
+    "rc": 0
+  },
+  "klogd": {
+    "help": true,
+    "rc": 0
+  },
+  "last": {
+    "help": true,
+    "rc": 0
+  },
+  "less": {
+    "help": true,
+    "rc": 0
+  },
+  "link": {
+    "help": true,
+    "rc": 0
+  },
+  "linux32": {
+    "help": true,
+    "rc": 0
+  },
+  "linux64": {
+    "help": true,
+    "rc": 0
+  },
+  "linuxrc": {
+    "help": true,
+    "rc": 0
+  },
+  "ln": {
+    "help": true,
+    "rc": 0
+  },
+  "loadfont": {
+    "help": true,
+    "rc": 0
+  },
+  "loadkmap": {
+    "help": true,
+    "rc": 0
+  },
+  "logger": {
+    "help": true,
+    "rc": 0
+  },
+  "login": {
+    "help": true,
+    "rc": 0
+  },
+  "logname": {
+    "help": true,
+    "rc": 0
+  },
+  "logread": {
+    "help": true,
+    "rc": 0
+  },
+  "losetup": {
+    "help": true,
+    "rc": 0
+  },
+  "lpd": {
+    "help": true,
+    "rc": 0
+  },
+  "lpq": {
+    "help": true,
+    "rc": 0
+  },
+  "lpr": {
+    "help": true,
+    "rc": 0
+  },
+  "ls": {
+    "help": true,
+    "rc": 0
+  },
+  "lsattr": {
+    "help": true,
+    "rc": 0
+  },
+  "lsmod": {
+    "help": true,
+    "rc": 0
+  },
+  "lsof": {
+    "help": true,
+    "rc": 0
+  },
+  "lspci": {
+    "help": true,
+    "rc": 0
+  },
+  "lsscsi": {
+    "help": true,
+    "rc": 0
+  },
+  "lsusb": {
+    "help": true,
+    "rc": 0
+  },
+  "lzcat": {
+    "help": true,
+    "rc": 0
+  },
+  "lzma": {
+    "help": true,
+    "rc": 0
+  },
+  "lzop": {
+    "help": true,
+    "rc": 0
+  },
+  "makedevs": {
+    "help": true,
+    "rc": 0
+  },
+  "makemime": {
+    "help": true,
+    "rc": 0
+  },
+  "man": {
+    "help": true,
+    "rc": 0
+  },
+  "md5sum": {
+    "help": true,
+    "rc": 0
+  },
+  "mdev": {
+    "help": true,
+    "rc": 0
+  },
+  "mesg": {
+    "help": true,
+    "rc": 0
+  },
+  "microcom": {
+    "help": true,
+    "rc": 0
+  },
+  "mim": {
+    "help": true,
+    "rc": 0
+  },
+  "mkdir": {
+    "help": true,
+    "rc": 0
+  },
+  "mkdosfs": {
+    "help": true,
+    "rc": 0
+  },
+  "mke2fs": {
+    "help": true,
+    "rc": 0
+  },
+  "mkfifo": {
+    "help": true,
+    "rc": 0
+  },
+  "mkfs.ext2": {
+    "help": true,
+    "rc": 0
+  },
+  "mkfs.minix": {
+    "help": true,
+    "rc": 0
+  },
+  "mkfs.vfat": {
+    "help": true,
+    "rc": 0
+  },
+  "mknod": {
+    "help": true,
+    "rc": 0
+  },
+  "mkpasswd": {
+    "help": true,
+    "rc": 0
+  },
+  "mkswap": {
+    "help": true,
+    "rc": 0
+  },
+  "mktemp": {
+    "help": true,
+    "rc": 0
+  },
+  "modinfo": {
+    "help": true,
+    "rc": 0
+  },
+  "modprobe": {
+    "help": true,
+    "rc": 0
+  },
+  "more": {
+    "help": true,
+    "rc": 0
+  },
+  "mount": {
+    "help": true,
+    "rc": 0
+  },
+  "mountpoint": {
+    "help": true,
+    "rc": 0
+  },
+  "mpstat": {
+    "help": true,
+    "rc": 0
+  },
+  "mt": {
+    "help": true,
+    "rc": 0
+  },
+  "mv": {
+    "help": true,
+    "rc": 0
+  },
+  "nameif": {
+    "help": true,
+    "rc": 0
+  },
+  "nanddump": {
+    "help": true,
+    "rc": 0
+  },
+  "nandwrite": {
+    "help": true,
+    "rc": 0
+  },
+  "nbd-client": {
+    "help": true,
+    "rc": 0
+  },
+  "nc": {
+    "help": true,
+    "rc": 0
+  },
+  "netstat": {
+    "help": true,
+    "rc": 0
+  },
+  "nice": {
+    "help": true,
+    "rc": 0
+  },
+  "nl": {
+    "help": true,
+    "rc": 0
+  },
+  "nmeter": {
+    "help": true,
+    "rc": 0
+  },
+  "nohup": {
+    "help": true,
+    "rc": 0
+  },
+  "nologin": {
+    "help": true,
+    "rc": 0
+  },
+  "nproc": {
+    "help": true,
+    "rc": 0
+  },
+  "nsenter": {
+    "help": true,
+    "rc": 0
+  },
+  "nslookup": {
+    "help": true,
+    "rc": 0
+  },
+  "ntpd": {
+    "help": true,
+    "rc": 0
+  },
+  "od": {
+    "help": true,
+    "rc": 0
+  },
+  "openvt": {
+    "help": true,
+    "rc": 0
+  },
+  "partprobe": {
+    "help": true,
+    "rc": 0
+  },
+  "passwd": {
+    "help": true,
+    "rc": 0
+  },
+  "paste": {
+    "help": true,
+    "rc": 0
+  },
+  "patch": {
+    "help": true,
+    "rc": 0
+  },
+  "pgrep": {
+    "help": true,
+    "rc": 0
+  },
+  "pidof": {
+    "help": true,
+    "rc": 0
+  },
+  "ping": {
+    "help": true,
+    "rc": 0
+  },
+  "ping6": {
+    "help": true,
+    "rc": 0
+  },
+  "pipe_progress": {
+    "help": true,
+    "rc": 0
+  },
+  "pivot_root": {
+    "help": true,
+    "rc": 0
+  },
+  "pkill": {
+    "help": true,
+    "rc": 0
+  },
+  "pmap": {
+    "help": true,
+    "rc": 0
+  },
+  "popmaildir": {
+    "help": true,
+    "rc": 0
+  },
+  "poweroff": {
+    "help": true,
+    "rc": 0
+  },
+  "powertop": {
+    "help": true,
+    "rc": 0
+  },
+  "printenv": {
+    "help": true,
+    "rc": 0
+  },
+  "printf": {
+    "help": true,
+    "rc": 0
+  },
+  "ps": {
+    "help": true,
+    "rc": 0
+  },
+  "pscan": {
+    "help": true,
+    "rc": 0
+  },
+  "pstree": {
+    "help": true,
+    "rc": 0
+  },
+  "pwd": {
+    "help": true,
+    "rc": 0
+  },
+  "pwdx": {
+    "help": true,
+    "rc": 0
+  },
+  "raidautorun": {
+    "help": true,
+    "rc": 0
+  },
+  "rdate": {
+    "help": true,
+    "rc": 0
+  },
+  "rdev": {
+    "help": true,
+    "rc": 0
+  },
+  "readahead": {
+    "help": true,
+    "rc": 0
+  },
+  "readlink": {
+    "help": true,
+    "rc": 0
+  },
+  "readprofile": {
+    "help": true,
+    "rc": 0
+  },
+  "realpath": {
+    "help": true,
+    "rc": 0
+  },
+  "reboot": {
+    "help": true,
+    "rc": 0
+  },
+  "reformime": {
+    "help": true,
+    "rc": 0
+  },
+  "remove-shell": {
+    "help": true,
+    "rc": 0
+  },
+  "renice": {
+    "help": true,
+    "rc": 0
+  },
+  "reset": {
+    "help": true,
+    "rc": 0
+  },
+  "resize": {
+    "help": true,
+    "rc": 0
+  },
+  "resume": {
+    "help": true,
+    "rc": 0
+  },
+  "rev": {
+    "help": true,
+    "rc": 0
+  },
+  "rm": {
+    "help": true,
+    "rc": 0
+  },
+  "rmdir": {
+    "help": true,
+    "rc": 0
+  },
+  "rmmod": {
+    "help": true,
+    "rc": 0
+  },
+  "route": {
+    "help": true,
+    "rc": 0
+  },
+  "rpm": {
+    "help": true,
+    "rc": 0
+  },
+  "rpm2cpio": {
+    "help": true,
+    "rc": 0
+  },
+  "rtcwake": {
+    "help": true,
+    "rc": 0
+  },
+  "run-init": {
+    "help": true,
+    "rc": 0
+  },
+  "run-parts": {
+    "help": true,
+    "rc": 0
+  },
+  "runlevel": {
+    "help": true,
+    "rc": 0
+  },
+  "runsv": {
+    "help": true,
+    "rc": 0
+  },
+  "runsvdir": {
+    "help": true,
+    "rc": 0
+  },
+  "rx": {
+    "help": true,
+    "rc": 0
+  },
+  "script": {
+    "help": true,
+    "rc": 0
+  },
+  "scriptreplay": {
+    "help": true,
+    "rc": 0
+  },
+  "sed": {
+    "help": true,
+    "rc": 0
+  },
+  "seedrng": {
+    "help": true,
+    "rc": 0
+  },
+  "sendmail": {
+    "help": true,
+    "rc": 0
+  },
+  "seq": {
+    "help": true,
+    "rc": 0
+  },
+  "setarch": {
+    "help": true,
+    "rc": 0
+  },
+  "setconsole": {
+    "help": true,
+    "rc": 0
+  },
+  "setfattr": {
+    "help": true,
+    "rc": 0
+  },
+  "setfont": {
+    "help": true,
+    "rc": 0
+  },
+  "setkeycodes": {
+    "help": true,
+    "rc": 0
+  },
+  "setlogcons": {
+    "help": true,
+    "rc": 0
+  },
+  "setpriv": {
+    "help": true,
+    "rc": 0
+  },
+  "setserial": {
+    "help": true,
+    "rc": 0
+  },
+  "setsid": {
+    "help": true,
+    "rc": 0
+  },
+  "setuidgid": {
+    "help": true,
+    "rc": 0
+  },
+  "sh": {
+    "help": true,
+    "rc": 0
+  },
+  "sha1sum": {
+    "help": true,
+    "rc": 0
+  },
+  "sha256sum": {
+    "help": true,
+    "rc": 0
+  },
+  "sha3sum": {
+    "help": true,
+    "rc": 0
+  },
+  "sha512sum": {
+    "help": true,
+    "rc": 0
+  },
+  "showkey": {
+    "help": true,
+    "rc": 0
+  },
+  "shred": {
+    "help": true,
+    "rc": 0
+  },
+  "shuf": {
+    "help": true,
+    "rc": 0
+  },
+  "slattach": {
+    "help": true,
+    "rc": 0
+  },
+  "sleep": {
+    "help": true,
+    "rc": 0
+  },
+  "smemcap": {
+    "help": true,
+    "rc": 0
+  },
+  "softlimit": {
+    "help": true,
+    "rc": 0
+  },
+  "sort": {
+    "help": true,
+    "rc": 0
+  },
+  "split": {
+    "help": true,
+    "rc": 0
+  },
+  "ssl_client": {
+    "help": true,
+    "rc": 0
+  },
+  "start-stop-daemon": {
+    "help": true,
+    "rc": 0
+  },
+  "stat": {
+    "help": true,
+    "rc": 0
+  },
+  "strings": {
+    "help": true,
+    "rc": 0
+  },
+  "stty": {
+    "help": true,
+    "rc": 0
+  },
+  "su": {
+    "help": true,
+    "rc": 0
+  },
+  "sulogin": {
+    "help": true,
+    "rc": 0
+  },
+  "sum": {
+    "help": true,
+    "rc": 0
+  },
+  "sv": {
+    "help": true,
+    "rc": 0
+  },
+  "svc": {
+    "help": true,
+    "rc": 0
+  },
+  "svlogd": {
+    "help": true,
+    "rc": 0
+  },
+  "svok": {
+    "help": true,
+    "rc": 0
+  },
+  "swapoff": {
+    "help": true,
+    "rc": 0
+  },
+  "swapon": {
+    "help": true,
+    "rc": 0
+  },
+  "switch_root": {
+    "help": true,
+    "rc": 0
+  },
+  "sync": {
+    "help": true,
+    "rc": 0
+  },
+  "sysctl": {
+    "help": true,
+    "rc": 0
+  },
+  "syslogd": {
+    "help": true,
+    "rc": 0
+  },
+  "tac": {
+    "help": true,
+    "rc": 0
+  },
+  "tail": {
+    "help": true,
+    "rc": 0
+  },
+  "tar": {
+    "help": true,
+    "rc": 0
+  },
+  "taskset": {
+    "help": true,
+    "rc": 0
+  },
+  "tc": {
+    "help": true,
+    "rc": 0
+  },
+  "tcpsvd": {
+    "help": true,
+    "rc": 0
+  },
+  "tee": {
+    "help": true,
+    "rc": 0
+  },
+  "telnet": {
+    "help": true,
+    "rc": 0
+  },
+  "telnetd": {
+    "help": true,
+    "rc": 0
+  },
+  "test": {
+    "help": false,
+    "rc": 0
+  },
+  "tftp": {
+    "help": true,
+    "rc": 0
+  },
+  "tftpd": {
+    "help": true,
+    "rc": 0
+  },
+  "time": {
+    "help": true,
+    "rc": 0
+  },
+  "timeout": {
+    "help": true,
+    "rc": 0
+  },
+  "top": {
+    "help": true,
+    "rc": 0
+  },
+  "touch": {
+    "help": true,
+    "rc": 0
+  },
+  "tr": {
+    "help": true,
+    "rc": 0
+  },
+  "traceroute": {
+    "help": true,
+    "rc": 0
+  },
+  "traceroute6": {
+    "help": true,
+    "rc": 0
+  },
+  "tree": {
+    "help": true,
+    "rc": 0
+  },
+  "true": {
+    "help": false,
+    "rc": 0
+  },
+  "truncate": {
+    "help": true,
+    "rc": 0
+  },
+  "ts": {
+    "help": true,
+    "rc": 0
+  },
+  "tsort": {
+    "help": true,
+    "rc": 0
+  },
+  "tty": {
+    "help": true,
+    "rc": 0
+  },
+  "ttysize": {
+    "help": true,
+    "rc": 0
+  },
+  "tunctl": {
+    "help": true,
+    "rc": 0
+  },
+  "ubiattach": {
+    "help": true,
+    "rc": 0
+  },
+  "ubidetach": {
+    "help": true,
+    "rc": 0
+  },
+  "ubimkvol": {
+    "help": true,
+    "rc": 0
+  },
+  "ubirename": {
+    "help": true,
+    "rc": 0
+  },
+  "ubirmvol": {
+    "help": true,
+    "rc": 0
+  },
+  "ubirsvol": {
+    "help": true,
+    "rc": 0
+  },
+  "ubiupdatevol": {
+    "help": true,
+    "rc": 0
+  },
+  "udhcpc": {
+    "help": true,
+    "rc": 0
+  },
+  "udhcpc6": {
+    "help": true,
+    "rc": 0
+  },
+  "udhcpd": {
+    "help": true,
+    "rc": 0
+  },
+  "udpsvd": {
+    "help": true,
+    "rc": 0
+  },
+  "uevent": {
+    "help": true,
+    "rc": 0
+  },
+  "umount": {
+    "help": true,
+    "rc": 0
+  },
+  "uname": {
+    "help": true,
+    "rc": 0
+  },
+  "unexpand": {
+    "help": true,
+    "rc": 0
+  },
+  "uniq": {
+    "help": true,
+    "rc": 0
+  },
+  "unix2dos": {
+    "help": true,
+    "rc": 0
+  },
+  "unlink": {
+    "help": true,
+    "rc": 0
+  },
+  "unlzma": {
+    "help": true,
+    "rc": 0
+  },
+  "unshare": {
+    "help": true,
+    "rc": 0
+  },
+  "unxz": {
+    "help": true,
+    "rc": 0
+  },
+  "unzip": {
+    "help": true,
+    "rc": 0
+  },
+  "uptime": {
+    "help": true,
+    "rc": 0
+  },
+  "users": {
+    "help": true,
+    "rc": 0
+  },
+  "usleep": {
+    "help": true,
+    "rc": 0
+  },
+  "uudecode": {
+    "help": true,
+    "rc": 0
+  },
+  "uuencode": {
+    "help": true,
+    "rc": 0
+  },
+  "vconfig": {
+    "help": true,
+    "rc": 0
+  },
+  "vi": {
+    "help": true,
+    "rc": 0
+  },
+  "vlock": {
+    "help": true,
+    "rc": 0
+  },
+  "volname": {
+    "help": true,
+    "rc": 0
+  },
+  "w": {
+    "help": true,
+    "rc": 0
+  },
+  "wall": {
+    "help": true,
+    "rc": 0
+  },
+  "watch": {
+    "help": true,
+    "rc": 0
+  },
+  "watchdog": {
+    "help": true,
+    "rc": 0
+  },
+  "wc": {
+    "help": true,
+    "rc": 0
+  },
+  "wget": {
+    "help": true,
+    "rc": 0
+  },
+  "which": {
+    "help": true,
+    "rc": 0
+  },
+  "who": {
+    "help": true,
+    "rc": 0
+  },
+  "whoami": {
+    "help": true,
+    "rc": 0
+  },
+  "whois": {
+    "help": true,
+    "rc": 0
+  },
+  "xargs": {
+    "help": true,
+    "rc": 0
+  },
+  "xxd": {
+    "help": true,
+    "rc": 0
+  },
+  "xz": {
+    "help": true,
+    "rc": 0
+  },
+  "xzcat": {
+    "help": true,
+    "rc": 0
+  },
+  "yes": {
+    "help": true,
+    "rc": 0
+  },
+  "zcat": {
+    "help": true,
+    "rc": 0
+  },
+  "zcip": {
+    "help": true,
+    "rc": 0
+  }
+}

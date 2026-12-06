@@ -142,6 +142,15 @@ const SUITES = [
 		why: 'shell -> uya-agent TUI -> Ctrl-C -> shell on the shipped gz-only agent module',
 	},
 	{
+		id: 'parity-applets',
+		file: 'tools/x64lang-parity-applets.test.mjs',
+		args: [],
+		why: 'all-applet native-vs-wasm parity corpus: 405/405 entries (404 listed + the ' +
+			'multicall busybox applet), an acceptance-tested invocation or a declared ' +
+			'exclusion reason per applet, byte-identical generator output, and the ' +
+			'runner --list/--dry-run interfaces (no docker, no wasm)',
+	},
+	{
 		id: 'c6app-sign',
 		file: 'tools/c6app-sign.test.mjs',
 		args: [],

@@ -1,0 +1,3299 @@
+[
+  {
+    "applet": "[",
+    "argv": [
+      "[",
+      "-f",
+      "/fixture/a.txt",
+      "]"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "[[",
+    "argv": [
+      "[[",
+      "-f",
+      "/fixture/a.txt",
+      "]]"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "acpid",
+    "argv": [
+      "acpid",
+      "--help"
+    ],
+    "reason": "excluded: touches ACPI power/thermal state"
+  },
+  {
+    "applet": "add-shell",
+    "argv": [
+      "add-shell",
+      "--help"
+    ],
+    "reason": "excluded: rewrites /etc/shells"
+  },
+  {
+    "applet": "addgroup",
+    "argv": [
+      "addgroup",
+      "--help"
+    ],
+    "reason": "excluded: rewrites /etc/group"
+  },
+  {
+    "applet": "adduser",
+    "argv": [
+      "adduser",
+      "--help"
+    ],
+    "reason": "excluded: rewrites /etc/passwd"
+  },
+  {
+    "applet": "adjtimex",
+    "argv": [
+      "adjtimex",
+      "--help"
+    ],
+    "reason": "excluded: reads/sets the kernel clock discipline"
+  },
+  {
+    "applet": "ar",
+    "argv": [
+      "ar",
+      "--help"
+    ]
+  },
+  {
+    "applet": "arch",
+    "argv": [
+      "arch",
+      "--help"
+    ]
+  },
+  {
+    "applet": "arp",
+    "argv": [
+      "arp",
+      "--help"
+    ],
+    "reason": "excluded: reads/writes the host ARP table"
+  },
+  {
+    "applet": "arping",
+    "argv": [
+      "arping",
+      "--help"
+    ],
+    "reason": "excluded: sends ARP frames on the host network"
+  },
+  {
+    "applet": "ascii",
+    "argv": [
+      "ascii",
+      "--help"
+    ]
+  },
+  {
+    "applet": "ash",
+    "argv": [
+      "ash",
+      "-c",
+      "echo ash-$((1+1))"
+    ]
+  },
+  {
+    "applet": "awk",
+    "argv": [
+      "awk",
+      "-f",
+      "/fixture/tiny.awk",
+      "/fixture/nums.txt"
+    ],
+    "files": {
+      "/fixture/tiny.awk": "tools/parity/tree/tiny.awk",
+      "/fixture/nums.txt": "tools/parity/tree/nums.txt"
+    }
+  },
+  {
+    "applet": "base32",
+    "argv": [
+      "base32",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "base64",
+    "argv": [
+      "base64",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "basename",
+    "argv": [
+      "basename",
+      "/fixture/a.txt",
+      ".txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "bc",
+    "argv": [
+      "bc"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-bc.txt"
+  },
+  {
+    "applet": "beep",
+    "argv": [
+      "beep",
+      "--help"
+    ],
+    "reason": "excluded: drives the console beeper"
+  },
+  {
+    "applet": "blkdiscard",
+    "argv": [
+      "blkdiscard",
+      "--help"
+    ],
+    "reason": "excluded: discards blocks on a real block device"
+  },
+  {
+    "applet": "blkid",
+    "argv": [
+      "blkid",
+      "--help"
+    ]
+  },
+  {
+    "applet": "blockdev",
+    "argv": [
+      "blockdev",
+      "--help"
+    ],
+    "reason": "excluded: ioctls a real block device"
+  },
+  {
+    "applet": "bootchartd",
+    "argv": [
+      "bootchartd",
+      "--help"
+    ]
+  },
+  {
+    "applet": "brctl",
+    "argv": [
+      "brctl",
+      "--help"
+    ],
+    "reason": "excluded: configures host network bridges"
+  },
+  {
+    "applet": "bunzip2",
+    "argv": [
+      "bunzip2",
+      "--help"
+    ]
+  },
+  {
+    "applet": "busybox",
+    "argv": [
+      "busybox",
+      "--help"
+    ]
+  },
+  {
+    "applet": "bzcat",
+    "argv": [
+      "bzcat",
+      "--help"
+    ]
+  },
+  {
+    "applet": "bzip2",
+    "argv": [
+      "bzip2",
+      "--help"
+    ]
+  },
+  {
+    "applet": "cal",
+    "argv": [
+      "cal",
+      "1",
+      "1970"
+    ]
+  },
+  {
+    "applet": "cat",
+    "argv": [
+      "cat",
+      "/fixture/a.txt",
+      "/fixture/b.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt",
+      "/fixture/b.txt": "tools/parity/tree/b.txt"
+    }
+  },
+  {
+    "applet": "chat",
+    "argv": [
+      "chat",
+      "--help"
+    ]
+  },
+  {
+    "applet": "chattr",
+    "argv": [
+      "chattr",
+      "--help"
+    ],
+    "reason": "excluded: changes filesystem attributes (needs a real fs)"
+  },
+  {
+    "applet": "chgrp",
+    "argv": [
+      "sh",
+      "-c",
+      "cp /fixture/a.txt /tmp/g && chgrp 0 /tmp/g && stat -c %g /tmp/g"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "chmod",
+    "argv": [
+      "sh",
+      "-c",
+      "cp /fixture/a.txt /tmp/c && chmod 600 /tmp/c && stat -c %a /tmp/c"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "chown",
+    "argv": [
+      "sh",
+      "-c",
+      "cp /fixture/a.txt /tmp/o && chown 0:0 /tmp/o && stat -c %u:%g /tmp/o"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "chpasswd",
+    "argv": [
+      "chpasswd",
+      "--help"
+    ],
+    "reason": "excluded: rewrites the system password database"
+  },
+  {
+    "applet": "chpst",
+    "argv": [
+      "chpst",
+      "--help"
+    ]
+  },
+  {
+    "applet": "chroot",
+    "argv": [
+      "chroot",
+      "--help"
+    ],
+    "reason": "excluded: changes the process root"
+  },
+  {
+    "applet": "chrt",
+    "argv": [
+      "chrt",
+      "--help"
+    ]
+  },
+  {
+    "applet": "chvt",
+    "argv": [
+      "chvt",
+      "--help"
+    ],
+    "reason": "excluded: switches the host virtual console"
+  },
+  {
+    "applet": "cksum",
+    "argv": [
+      "cksum",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "clear",
+    "argv": [
+      "clear",
+      "--help"
+    ]
+  },
+  {
+    "applet": "cmp",
+    "argv": [
+      "cmp",
+      "/fixture/a.txt",
+      "/fixture/b.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt",
+      "/fixture/b.txt": "tools/parity/tree/b.txt"
+    }
+  },
+  {
+    "applet": "comm",
+    "argv": [
+      "comm",
+      "/fixture/a.txt",
+      "/fixture/b.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt",
+      "/fixture/b.txt": "tools/parity/tree/b.txt"
+    }
+  },
+  {
+    "applet": "conspy",
+    "argv": [
+      "conspy",
+      "--help"
+    ]
+  },
+  {
+    "applet": "cp",
+    "argv": [
+      "sh",
+      "-c",
+      "cp /fixture/a.txt /tmp/c && cat /tmp/c"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "cpio",
+    "argv": [
+      "cpio",
+      "--help"
+    ]
+  },
+  {
+    "applet": "crc32",
+    "argv": [
+      "crc32",
+      "--help"
+    ]
+  },
+  {
+    "applet": "crond",
+    "argv": [
+      "crond",
+      "--help"
+    ],
+    "reason": "excluded: runs the host cron daemon"
+  },
+  {
+    "applet": "crontab",
+    "argv": [
+      "crontab",
+      "--help"
+    ],
+    "reason": "excluded: installs cron jobs on the host"
+  },
+  {
+    "applet": "cryptpw",
+    "argv": [
+      "cryptpw",
+      "--help"
+    ]
+  },
+  {
+    "applet": "cttyhack",
+    "argv": [
+      "cttyhack",
+      "--help"
+    ]
+  },
+  {
+    "applet": "cut",
+    "argv": [
+      "cut",
+      "-d",
+      ":",
+      "-f",
+      "1",
+      "/fixture/colon.txt"
+    ],
+    "files": {
+      "/fixture/colon.txt": "tools/parity/tree/colon.txt"
+    }
+  },
+  {
+    "applet": "date",
+    "argv": [
+      "date",
+      "-d",
+      "@0",
+      "-u"
+    ]
+  },
+  {
+    "applet": "dc",
+    "argv": [
+      "dc"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-dc.txt"
+  },
+  {
+    "applet": "dd",
+    "argv": [
+      "sh",
+      "-c",
+      "dd if=/fixture/bin.dat of=/tmp/d bs=4 count=2 2>/dev/null && cat /tmp/d"
+    ],
+    "files": {
+      "/fixture/bin.dat": "tools/parity/tree/bin.dat"
+    }
+  },
+  {
+    "applet": "deallocvt",
+    "argv": [
+      "deallocvt",
+      "--help"
+    ],
+    "reason": "excluded: frees host virtual consoles"
+  },
+  {
+    "applet": "delgroup",
+    "argv": [
+      "delgroup",
+      "--help"
+    ],
+    "reason": "excluded: rewrites /etc/group"
+  },
+  {
+    "applet": "deluser",
+    "argv": [
+      "deluser",
+      "--help"
+    ],
+    "reason": "excluded: rewrites /etc/passwd"
+  },
+  {
+    "applet": "depmod",
+    "argv": [
+      "depmod",
+      "--help"
+    ],
+    "reason": "excluded: writes kernel module dependency maps"
+  },
+  {
+    "applet": "devmem",
+    "argv": [
+      "devmem",
+      "--help"
+    ],
+    "reason": "excluded: reads/writes physical memory"
+  },
+  {
+    "applet": "df",
+    "argv": [
+      "df",
+      "--help"
+    ],
+    "reason": "excluded: reports host filesystem capacity, not program behaviour"
+  },
+  {
+    "applet": "dhcprelay",
+    "argv": [
+      "dhcprelay",
+      "--help"
+    ]
+  },
+  {
+    "applet": "diff",
+    "argv": [
+      "diff",
+      "/fixture/a.txt",
+      "/fixture/b.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt",
+      "/fixture/b.txt": "tools/parity/tree/b.txt"
+    }
+  },
+  {
+    "applet": "dirname",
+    "argv": [
+      "dirname",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "dmesg",
+    "argv": [
+      "dmesg",
+      "--help"
+    ],
+    "reason": "excluded: reads the host kernel log"
+  },
+  {
+    "applet": "dnsd",
+    "argv": [
+      "dnsd",
+      "--help"
+    ]
+  },
+  {
+    "applet": "dnsdomainname",
+    "argv": [
+      "dnsdomainname",
+      "--help"
+    ],
+    "reason": "excluded: resolves the host DNS domain"
+  },
+  {
+    "applet": "dos2unix",
+    "argv": [
+      "dos2unix"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-dos.txt"
+  },
+  {
+    "applet": "dpkg",
+    "argv": [
+      "dpkg",
+      "--help"
+    ]
+  },
+  {
+    "applet": "dpkg-deb",
+    "argv": [
+      "dpkg-deb",
+      "--help"
+    ]
+  },
+  {
+    "applet": "du",
+    "argv": [
+      "du",
+      "-b",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "dumpkmap",
+    "argv": [
+      "dumpkmap",
+      "--help"
+    ],
+    "reason": "excluded: reads the host keyboard map"
+  },
+  {
+    "applet": "dumpleases",
+    "argv": [
+      "dumpleases",
+      "--help"
+    ],
+    "reason": "excluded: reads the DHCP lease database"
+  },
+  {
+    "applet": "echo",
+    "argv": [
+      "echo",
+      "hello"
+    ]
+  },
+  {
+    "applet": "ed",
+    "argv": [
+      "ed",
+      "--help"
+    ]
+  },
+  {
+    "applet": "egrep",
+    "argv": [
+      "egrep",
+      "a|b",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "eject",
+    "argv": [
+      "eject",
+      "--help"
+    ],
+    "reason": "excluded: ejects host removable media"
+  },
+  {
+    "applet": "env",
+    "argv": [
+      "env",
+      "-i"
+    ]
+  },
+  {
+    "applet": "envdir",
+    "argv": [
+      "envdir",
+      "--help"
+    ]
+  },
+  {
+    "applet": "envuidgid",
+    "argv": [
+      "envuidgid",
+      "--help"
+    ]
+  },
+  {
+    "applet": "ether-wake",
+    "argv": [
+      "ether-wake",
+      "--help"
+    ]
+  },
+  {
+    "applet": "expand",
+    "argv": [
+      "expand"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-tabs.txt"
+  },
+  {
+    "applet": "expr",
+    "argv": [
+      "expr",
+      "2",
+      "+",
+      "3"
+    ]
+  },
+  {
+    "applet": "factor",
+    "argv": [
+      "factor",
+      "--help"
+    ]
+  },
+  {
+    "applet": "fakeidentd",
+    "argv": [
+      "fakeidentd",
+      "--help"
+    ],
+    "reason": "excluded: listens on the network"
+  },
+  {
+    "applet": "fallocate",
+    "argv": [
+      "fallocate",
+      "--help"
+    ]
+  },
+  {
+    "applet": "false",
+    "argv": [
+      "false"
+    ]
+  },
+  {
+    "applet": "fatattr",
+    "argv": [
+      "fatattr",
+      "--help"
+    ]
+  },
+  {
+    "applet": "fbset",
+    "argv": [
+      "fbset",
+      "--help"
+    ],
+    "reason": "excluded: configures the framebuffer console"
+  },
+  {
+    "applet": "fbsplash",
+    "argv": [
+      "fbsplash",
+      "--help"
+    ],
+    "reason": "excluded: draws on the framebuffer console"
+  },
+  {
+    "applet": "fdflush",
+    "argv": [
+      "fdflush",
+      "--help"
+    ],
+    "reason": "excluded: flushes a floppy device"
+  },
+  {
+    "applet": "fdformat",
+    "argv": [
+      "fdformat",
+      "--help"
+    ],
+    "reason": "excluded: formats a floppy device"
+  },
+  {
+    "applet": "fdisk",
+    "argv": [
+      "fdisk",
+      "--help"
+    ],
+    "reason": "excluded: edits a real partition table"
+  },
+  {
+    "applet": "fgconsole",
+    "argv": [
+      "fgconsole",
+      "--help"
+    ]
+  },
+  {
+    "applet": "fgrep",
+    "argv": [
+      "fgrep",
+      "beta",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "find",
+    "argv": [
+      "find",
+      "/fixture",
+      "-maxdepth",
+      "1",
+      "-name",
+      "a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt",
+      "/fixture/b.txt": "tools/parity/tree/b.txt"
+    }
+  },
+  {
+    "applet": "findfs",
+    "argv": [
+      "findfs",
+      "--help"
+    ],
+    "reason": "excluded: scans real block devices"
+  },
+  {
+    "applet": "flock",
+    "argv": [
+      "flock",
+      "--help"
+    ]
+  },
+  {
+    "applet": "fold",
+    "argv": [
+      "fold",
+      "-w",
+      "3",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "free",
+    "argv": [
+      "free",
+      "--help"
+    ],
+    "reason": "excluded: reports host memory, not program behaviour"
+  },
+  {
+    "applet": "freeramdisk",
+    "argv": [
+      "freeramdisk",
+      "--help"
+    ],
+    "reason": "excluded: frees a real ramdisk"
+  },
+  {
+    "applet": "fsck",
+    "argv": [
+      "fsck",
+      "--help"
+    ],
+    "reason": "excluded: checks a real filesystem"
+  },
+  {
+    "applet": "fsck.minix",
+    "argv": [
+      "fsck.minix",
+      "--help"
+    ]
+  },
+  {
+    "applet": "fsfreeze",
+    "argv": [
+      "fsfreeze",
+      "--help"
+    ],
+    "reason": "excluded: freezes a real filesystem"
+  },
+  {
+    "applet": "fstrim",
+    "argv": [
+      "fstrim",
+      "--help"
+    ],
+    "reason": "excluded: trims a real block device"
+  },
+  {
+    "applet": "fsync",
+    "argv": [
+      "sh",
+      "-c",
+      "cp /fixture/a.txt /tmp/f && fsync /tmp/f && echo ok"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "ftpd",
+    "argv": [
+      "ftpd",
+      "--help"
+    ]
+  },
+  {
+    "applet": "ftpget",
+    "argv": [
+      "ftpget",
+      "--help"
+    ],
+    "reason": "excluded: transfers over the network"
+  },
+  {
+    "applet": "ftpput",
+    "argv": [
+      "ftpput",
+      "--help"
+    ],
+    "reason": "excluded: transfers over the network"
+  },
+  {
+    "applet": "fuser",
+    "argv": [
+      "fuser",
+      "--help"
+    ],
+    "reason": "excluded: inspects/signals host processes"
+  },
+  {
+    "applet": "getopt",
+    "argv": [
+      "getopt",
+      "ab:c",
+      "-a",
+      "-b",
+      "v"
+    ]
+  },
+  {
+    "applet": "getty",
+    "argv": [
+      "getty",
+      "--help"
+    ],
+    "reason": "excluded: opens a login tty"
+  },
+  {
+    "applet": "grep",
+    "argv": [
+      "grep",
+      "beta",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "groups",
+    "argv": [
+      "groups",
+      "--help"
+    ]
+  },
+  {
+    "applet": "gunzip",
+    "argv": [
+      "gunzip",
+      "-c",
+      "/fixture/a.txt.gz"
+    ],
+    "files": {
+      "/fixture/a.txt.gz": "tools/parity/tree/a.txt.gz"
+    }
+  },
+  {
+    "applet": "gzip",
+    "argv": [
+      "gzip",
+      "-dc",
+      "/fixture/a.txt.gz"
+    ],
+    "files": {
+      "/fixture/a.txt.gz": "tools/parity/tree/a.txt.gz"
+    }
+  },
+  {
+    "applet": "halt",
+    "argv": [
+      "halt",
+      "--help"
+    ],
+    "reason": "excluded: would halt the host"
+  },
+  {
+    "applet": "hd",
+    "argv": [
+      "hd",
+      "--help"
+    ]
+  },
+  {
+    "applet": "hdparm",
+    "argv": [
+      "hdparm",
+      "--help"
+    ]
+  },
+  {
+    "applet": "head",
+    "argv": [
+      "head",
+      "-n",
+      "2",
+      "/fixture/nums.txt"
+    ],
+    "files": {
+      "/fixture/nums.txt": "tools/parity/tree/nums.txt"
+    }
+  },
+  {
+    "applet": "hexdump",
+    "argv": [
+      "hexdump",
+      "-C",
+      "/fixture/bin.dat"
+    ],
+    "files": {
+      "/fixture/bin.dat": "tools/parity/tree/bin.dat"
+    }
+  },
+  {
+    "applet": "hexedit",
+    "argv": [
+      "hexedit",
+      "--help"
+    ]
+  },
+  {
+    "applet": "hostid",
+    "argv": [
+      "hostid",
+      "--help"
+    ],
+    "reason": "excluded: reports a host-derived id (environment-specific)"
+  },
+  {
+    "applet": "hostname",
+    "argv": [
+      "hostname",
+      "--help"
+    ],
+    "reason": "excluded: reports/sets the host name (environment-specific)"
+  },
+  {
+    "applet": "httpd",
+    "argv": [
+      "httpd",
+      "--help"
+    ],
+    "reason": "excluded: listens on the network"
+  },
+  {
+    "applet": "hush",
+    "argv": [
+      "hush",
+      "-c",
+      "echo hush-$((2*3))"
+    ]
+  },
+  {
+    "applet": "hwclock",
+    "argv": [
+      "hwclock",
+      "--help"
+    ],
+    "reason": "excluded: reads/sets the host RTC"
+  },
+  {
+    "applet": "i2cdetect",
+    "argv": [
+      "i2cdetect",
+      "--help"
+    ],
+    "reason": "excluded: probes real I2C devices"
+  },
+  {
+    "applet": "i2cdump",
+    "argv": [
+      "i2cdump",
+      "--help"
+    ],
+    "reason": "excluded: reads real I2C devices"
+  },
+  {
+    "applet": "i2cget",
+    "argv": [
+      "i2cget",
+      "--help"
+    ],
+    "reason": "excluded: reads real I2C devices"
+  },
+  {
+    "applet": "i2cset",
+    "argv": [
+      "i2cset",
+      "--help"
+    ],
+    "reason": "excluded: writes real I2C devices"
+  },
+  {
+    "applet": "i2ctransfer",
+    "argv": [
+      "i2ctransfer",
+      "--help"
+    ],
+    "reason": "excluded: transfers on real I2C buses"
+  },
+  {
+    "applet": "id",
+    "argv": [
+      "id",
+      "-u"
+    ]
+  },
+  {
+    "applet": "ifconfig",
+    "argv": [
+      "ifconfig",
+      "--help"
+    ],
+    "reason": "excluded: configures host network interfaces"
+  },
+  {
+    "applet": "ifdown",
+    "argv": [
+      "ifdown",
+      "--help"
+    ],
+    "reason": "excluded: takes host interfaces down"
+  },
+  {
+    "applet": "ifenslave",
+    "argv": [
+      "ifenslave",
+      "--help"
+    ]
+  },
+  {
+    "applet": "ifplugd",
+    "argv": [
+      "ifplugd",
+      "--help"
+    ]
+  },
+  {
+    "applet": "ifup",
+    "argv": [
+      "ifup",
+      "--help"
+    ],
+    "reason": "excluded: brings host interfaces up"
+  },
+  {
+    "applet": "inetd",
+    "argv": [
+      "inetd",
+      "--help"
+    ],
+    "reason": "excluded: runs the host inetd daemon"
+  },
+  {
+    "applet": "init",
+    "argv": [
+      "init",
+      "--help"
+    ],
+    "reason": "excluded: would run as the host PID 1 init"
+  },
+  {
+    "applet": "inotifyd",
+    "argv": [
+      "inotifyd",
+      "--help"
+    ]
+  },
+  {
+    "applet": "insmod",
+    "argv": [
+      "insmod",
+      "--help"
+    ],
+    "reason": "excluded: loads kernel modules"
+  },
+  {
+    "applet": "install",
+    "argv": [
+      "sh",
+      "-c",
+      "install -m 600 /fixture/a.txt /tmp/i && stat -c %a /tmp/i"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "ionice",
+    "argv": [
+      "ionice",
+      "--help"
+    ]
+  },
+  {
+    "applet": "iostat",
+    "argv": [
+      "iostat",
+      "--help"
+    ]
+  },
+  {
+    "applet": "ip",
+    "argv": [
+      "ip",
+      "--help"
+    ],
+    "reason": "excluded: configures host networking"
+  },
+  {
+    "applet": "ipaddr",
+    "argv": [
+      "ipaddr",
+      "--help"
+    ],
+    "reason": "excluded: configures host addresses"
+  },
+  {
+    "applet": "ipcalc",
+    "argv": [
+      "ipcalc",
+      "--help"
+    ]
+  },
+  {
+    "applet": "ipcrm",
+    "argv": [
+      "ipcrm",
+      "--help"
+    ]
+  },
+  {
+    "applet": "ipcs",
+    "argv": [
+      "ipcs",
+      "--help"
+    ]
+  },
+  {
+    "applet": "iplink",
+    "argv": [
+      "iplink",
+      "--help"
+    ],
+    "reason": "excluded: configures host links"
+  },
+  {
+    "applet": "ipneigh",
+    "argv": [
+      "ipneigh",
+      "--help"
+    ]
+  },
+  {
+    "applet": "iproute",
+    "argv": [
+      "iproute",
+      "--help"
+    ],
+    "reason": "excluded: configures host routes"
+  },
+  {
+    "applet": "iprule",
+    "argv": [
+      "iprule",
+      "--help"
+    ],
+    "reason": "excluded: configures host routing rules"
+  },
+  {
+    "applet": "iptunnel",
+    "argv": [
+      "iptunnel",
+      "--help"
+    ],
+    "reason": "excluded: configures host tunnels"
+  },
+  {
+    "applet": "kbd_mode",
+    "argv": [
+      "kbd_mode",
+      "--help"
+    ],
+    "reason": "excluded: changes the console keyboard mode"
+  },
+  {
+    "applet": "kill",
+    "argv": [
+      "kill",
+      "--help"
+    ],
+    "reason": "excluded: signals real host/guest processes"
+  },
+  {
+    "applet": "killall",
+    "argv": [
+      "killall",
+      "--help"
+    ],
+    "reason": "excluded: signals real host/guest processes"
+  },
+  {
+    "applet": "killall5",
+    "argv": [
+      "killall5",
+      "--help"
+    ]
+  },
+  {
+    "applet": "klogd",
+    "argv": [
+      "klogd",
+      "--help"
+    ],
+    "reason": "excluded: runs the kernel log daemon"
+  },
+  {
+    "applet": "last",
+    "argv": [
+      "last",
+      "--help"
+    ],
+    "reason": "excluded: reads the host wtmp"
+  },
+  {
+    "applet": "less",
+    "argv": [
+      "less",
+      "--help"
+    ],
+    "reason": "excluded: interactive pager (needs a tty)"
+  },
+  {
+    "applet": "link",
+    "argv": [
+      "sh",
+      "-c",
+      "link /fixture/a.txt /tmp/l && stat -c %h /tmp/l"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "linux32",
+    "argv": [
+      "linux32",
+      "uname",
+      "-m"
+    ]
+  },
+  {
+    "applet": "linux64",
+    "argv": [
+      "linux64",
+      "--help"
+    ]
+  },
+  {
+    "applet": "linuxrc",
+    "argv": [
+      "linuxrc",
+      "--help"
+    ],
+    "reason": "excluded: init/loader path, would re-exec init"
+  },
+  {
+    "applet": "ln",
+    "argv": [
+      "sh",
+      "-c",
+      "ln -s /fixture/a.txt /tmp/h && readlink /tmp/h"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "loadfont",
+    "argv": [
+      "loadfont",
+      "--help"
+    ],
+    "reason": "excluded: loads a console font"
+  },
+  {
+    "applet": "loadkmap",
+    "argv": [
+      "loadkmap",
+      "--help"
+    ],
+    "reason": "excluded: loads a console keymap"
+  },
+  {
+    "applet": "logger",
+    "argv": [
+      "logger",
+      "--help"
+    ],
+    "reason": "excluded: writes to the host syslog"
+  },
+  {
+    "applet": "login",
+    "argv": [
+      "login",
+      "--help"
+    ],
+    "reason": "excluded: opens an interactive login"
+  },
+  {
+    "applet": "logname",
+    "argv": [
+      "logname",
+      "--help"
+    ]
+  },
+  {
+    "applet": "logread",
+    "argv": [
+      "logread",
+      "--help"
+    ]
+  },
+  {
+    "applet": "losetup",
+    "argv": [
+      "losetup",
+      "--help"
+    ],
+    "reason": "excluded: attaches real loop devices"
+  },
+  {
+    "applet": "lpd",
+    "argv": [
+      "lpd",
+      "--help"
+    ],
+    "reason": "excluded: runs the printer daemon"
+  },
+  {
+    "applet": "lpq",
+    "argv": [
+      "lpq",
+      "--help"
+    ],
+    "reason": "excluded: queries the host print queue"
+  },
+  {
+    "applet": "lpr",
+    "argv": [
+      "lpr",
+      "--help"
+    ],
+    "reason": "excluded: submits to the host print queue"
+  },
+  {
+    "applet": "ls",
+    "argv": [
+      "ls",
+      "-l",
+      "/fixture"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt",
+      "/fixture/b.txt": "tools/parity/tree/b.txt",
+      "/fixture/nums.txt": "tools/parity/tree/nums.txt",
+      "/fixture/unsorted.txt": "tools/parity/tree/unsorted.txt",
+      "/fixture/dup.txt": "tools/parity/tree/dup.txt",
+      "/fixture/colon.txt": "tools/parity/tree/colon.txt",
+      "/fixture/bin.dat": "tools/parity/tree/bin.dat",
+      "/fixture/empty.txt": "tools/parity/tree/empty.txt",
+      "/fixture/tiny.awk": "tools/parity/tree/tiny.awk",
+      "/fixture/tiny.sh": "tools/parity/tree/tiny.sh",
+      "/fixture/tiny.c": "tools/parity/tree/tiny.c",
+      "/fixture/link": "tools/parity/tree/link",
+      "/fixture/hard1.txt": "tools/parity/tree/hard1.txt",
+      "/fixture/hard2.txt": "tools/parity/tree/hard2.txt",
+      "/fixture/a.txt.gz": "tools/parity/tree/a.txt.gz",
+      "/fixture/fixture.tar": "tools/parity/tree/fixture.tar"
+    },
+    "normalize": [
+      "total-line"
+    ],
+    "reason": "ls -l prints a `total N` block count; the guest ImageFs and the native overlayfs account blocks differently, which is a filesystem property and not program behaviour (the per-file columns are pinned)."
+  },
+  {
+    "applet": "lsattr",
+    "argv": [
+      "lsattr",
+      "--help"
+    ]
+  },
+  {
+    "applet": "lsmod",
+    "argv": [
+      "lsmod",
+      "--help"
+    ],
+    "reason": "excluded: reads the host module table"
+  },
+  {
+    "applet": "lsof",
+    "argv": [
+      "lsof",
+      "--help"
+    ]
+  },
+  {
+    "applet": "lspci",
+    "argv": [
+      "lspci",
+      "--help"
+    ],
+    "reason": "excluded: probes real PCI devices"
+  },
+  {
+    "applet": "lsscsi",
+    "argv": [
+      "lsscsi",
+      "--help"
+    ]
+  },
+  {
+    "applet": "lsusb",
+    "argv": [
+      "lsusb",
+      "--help"
+    ],
+    "reason": "excluded: probes real USB devices"
+  },
+  {
+    "applet": "lzcat",
+    "argv": [
+      "lzcat",
+      "--help"
+    ]
+  },
+  {
+    "applet": "lzma",
+    "argv": [
+      "lzma",
+      "--help"
+    ]
+  },
+  {
+    "applet": "lzop",
+    "argv": [
+      "lzop",
+      "--help"
+    ]
+  },
+  {
+    "applet": "makedevs",
+    "argv": [
+      "makedevs",
+      "--help"
+    ],
+    "reason": "excluded: creates device nodes"
+  },
+  {
+    "applet": "makemime",
+    "argv": [
+      "makemime",
+      "--help"
+    ]
+  },
+  {
+    "applet": "man",
+    "argv": [
+      "man",
+      "--help"
+    ]
+  },
+  {
+    "applet": "md5sum",
+    "argv": [
+      "md5sum",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "mdev",
+    "argv": [
+      "mdev",
+      "--help"
+    ],
+    "reason": "excluded: runs the hotplug device manager"
+  },
+  {
+    "applet": "mesg",
+    "argv": [
+      "mesg",
+      "--help"
+    ],
+    "reason": "excluded: changes the tty write permission"
+  },
+  {
+    "applet": "microcom",
+    "argv": [
+      "microcom",
+      "--help"
+    ],
+    "reason": "excluded: drives a serial port"
+  },
+  {
+    "applet": "mim",
+    "argv": [
+      "mim",
+      "--help"
+    ]
+  },
+  {
+    "applet": "mkdir",
+    "argv": [
+      "sh",
+      "-c",
+      "mkdir /tmp/d && ls -d /tmp/d"
+    ]
+  },
+  {
+    "applet": "mkdosfs",
+    "argv": [
+      "mkdosfs",
+      "--help"
+    ],
+    "reason": "excluded: formats a real filesystem"
+  },
+  {
+    "applet": "mke2fs",
+    "argv": [
+      "mke2fs",
+      "--help"
+    ],
+    "reason": "excluded: formats a real filesystem"
+  },
+  {
+    "applet": "mkfifo",
+    "argv": [
+      "sh",
+      "-c",
+      "mkfifo /tmp/p && stat -c %F /tmp/p"
+    ]
+  },
+  {
+    "applet": "mkfs.ext2",
+    "argv": [
+      "mkfs.ext2",
+      "--help"
+    ]
+  },
+  {
+    "applet": "mkfs.minix",
+    "argv": [
+      "mkfs.minix",
+      "--help"
+    ],
+    "reason": "excluded: formats a real filesystem"
+  },
+  {
+    "applet": "mkfs.vfat",
+    "argv": [
+      "mkfs.vfat",
+      "--help"
+    ],
+    "reason": "excluded: formats a real filesystem"
+  },
+  {
+    "applet": "mknod",
+    "argv": [
+      "mknod",
+      "--help"
+    ],
+    "reason": "excluded: creates device nodes"
+  },
+  {
+    "applet": "mkpasswd",
+    "argv": [
+      "mkpasswd",
+      "--help"
+    ]
+  },
+  {
+    "applet": "mkswap",
+    "argv": [
+      "mkswap",
+      "--help"
+    ],
+    "reason": "excluded: writes a real swap area"
+  },
+  {
+    "applet": "mktemp",
+    "argv": [
+      "sh",
+      "-c",
+      "f=$(mktemp); test -f \"$f\" && echo ok"
+    ]
+  },
+  {
+    "applet": "modinfo",
+    "argv": [
+      "modinfo",
+      "--help"
+    ]
+  },
+  {
+    "applet": "modprobe",
+    "argv": [
+      "modprobe",
+      "--help"
+    ],
+    "reason": "excluded: loads kernel modules"
+  },
+  {
+    "applet": "more",
+    "argv": [
+      "more"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-slurp.txt"
+  },
+  {
+    "applet": "mount",
+    "argv": [
+      "mount",
+      "--help"
+    ],
+    "reason": "excluded: mounts filesystems"
+  },
+  {
+    "applet": "mountpoint",
+    "argv": [
+      "mountpoint",
+      "/"
+    ]
+  },
+  {
+    "applet": "mpstat",
+    "argv": [
+      "mpstat",
+      "--help"
+    ]
+  },
+  {
+    "applet": "mt",
+    "argv": [
+      "mt",
+      "--help"
+    ],
+    "reason": "excluded: drives a real tape device"
+  },
+  {
+    "applet": "mv",
+    "argv": [
+      "sh",
+      "-c",
+      "cp /fixture/a.txt /tmp/m && mv /tmp/m /tmp/m2 && cat /tmp/m2"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "nameif",
+    "argv": [
+      "nameif",
+      "--help"
+    ],
+    "reason": "excluded: renames host network interfaces"
+  },
+  {
+    "applet": "nanddump",
+    "argv": [
+      "nanddump",
+      "--help"
+    ]
+  },
+  {
+    "applet": "nandwrite",
+    "argv": [
+      "nandwrite",
+      "--help"
+    ]
+  },
+  {
+    "applet": "nbd-client",
+    "argv": [
+      "nbd-client",
+      "--help"
+    ]
+  },
+  {
+    "applet": "nc",
+    "argv": [
+      "nc",
+      "--help"
+    ],
+    "reason": "excluded: transfers over the network"
+  },
+  {
+    "applet": "netstat",
+    "argv": [
+      "netstat",
+      "--help"
+    ],
+    "reason": "excluded: reports host network state"
+  },
+  {
+    "applet": "nice",
+    "argv": [
+      "nice",
+      "-n",
+      "5",
+      "true"
+    ]
+  },
+  {
+    "applet": "nl",
+    "argv": [
+      "nl",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "nmeter",
+    "argv": [
+      "nmeter",
+      "--help"
+    ]
+  },
+  {
+    "applet": "nohup",
+    "argv": [
+      "sh",
+      "-c",
+      "nohup echo nohup-ok > /tmp/n && cat /tmp/n"
+    ]
+  },
+  {
+    "applet": "nologin",
+    "argv": [
+      "nologin",
+      "--help"
+    ]
+  },
+  {
+    "applet": "nproc",
+    "argv": [
+      "nproc",
+      "--help"
+    ],
+    "reason": "excluded: reports host CPU count (environment-specific)"
+  },
+  {
+    "applet": "nsenter",
+    "argv": [
+      "nsenter",
+      "--help"
+    ],
+    "reason": "excluded: enters host namespaces"
+  },
+  {
+    "applet": "nslookup",
+    "argv": [
+      "nslookup",
+      "--help"
+    ],
+    "reason": "excluded: queries DNS"
+  },
+  {
+    "applet": "ntpd",
+    "argv": [
+      "ntpd",
+      "--help"
+    ],
+    "reason": "excluded: runs the NTP daemon"
+  },
+  {
+    "applet": "od",
+    "argv": [
+      "od",
+      "-An",
+      "-tx1"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-words.txt"
+  },
+  {
+    "applet": "openvt",
+    "argv": [
+      "openvt",
+      "--help"
+    ],
+    "reason": "excluded: opens a host virtual console"
+  },
+  {
+    "applet": "partprobe",
+    "argv": [
+      "partprobe",
+      "--help"
+    ]
+  },
+  {
+    "applet": "passwd",
+    "argv": [
+      "passwd",
+      "--help"
+    ],
+    "reason": "excluded: rewrites the system password database"
+  },
+  {
+    "applet": "paste",
+    "argv": [
+      "paste",
+      "/fixture/a.txt",
+      "/fixture/b.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt",
+      "/fixture/b.txt": "tools/parity/tree/b.txt"
+    }
+  },
+  {
+    "applet": "patch",
+    "argv": [
+      "patch",
+      "--help"
+    ]
+  },
+  {
+    "applet": "pgrep",
+    "argv": [
+      "pgrep",
+      "--help"
+    ],
+    "reason": "excluded: inspects host processes"
+  },
+  {
+    "applet": "pidof",
+    "argv": [
+      "pidof",
+      "--help"
+    ]
+  },
+  {
+    "applet": "ping",
+    "argv": [
+      "ping",
+      "--help"
+    ],
+    "reason": "excluded: sends ICMP on the network"
+  },
+  {
+    "applet": "ping6",
+    "argv": [
+      "ping6",
+      "--help"
+    ],
+    "reason": "excluded: sends ICMPv6 on the network"
+  },
+  {
+    "applet": "pipe_progress",
+    "argv": [
+      "pipe_progress",
+      "--help"
+    ]
+  },
+  {
+    "applet": "pivot_root",
+    "argv": [
+      "pivot_root",
+      "--help"
+    ],
+    "reason": "excluded: changes the process root"
+  },
+  {
+    "applet": "pkill",
+    "argv": [
+      "pkill",
+      "--help"
+    ],
+    "reason": "excluded: signals real host/guest processes"
+  },
+  {
+    "applet": "pmap",
+    "argv": [
+      "pmap",
+      "--help"
+    ]
+  },
+  {
+    "applet": "popmaildir",
+    "argv": [
+      "popmaildir",
+      "--help"
+    ],
+    "reason": "excluded: retrieves mail over the network"
+  },
+  {
+    "applet": "poweroff",
+    "argv": [
+      "poweroff",
+      "--help"
+    ],
+    "reason": "excluded: would power off the host"
+  },
+  {
+    "applet": "powertop",
+    "argv": [
+      "powertop",
+      "--help"
+    ]
+  },
+  {
+    "applet": "printenv",
+    "argv": [
+      "printenv",
+      "PATH"
+    ]
+  },
+  {
+    "applet": "printf",
+    "argv": [
+      "printf",
+      "%s %d\\n",
+      "abc",
+      "42"
+    ]
+  },
+  {
+    "applet": "ps",
+    "argv": [
+      "ps",
+      "--help"
+    ],
+    "reason": "excluded: reports a host process table, not program behaviour"
+  },
+  {
+    "applet": "pscan",
+    "argv": [
+      "pscan",
+      "--help"
+    ]
+  },
+  {
+    "applet": "pstree",
+    "argv": [
+      "pstree",
+      "--help"
+    ]
+  },
+  {
+    "applet": "pwd",
+    "argv": [
+      "pwd"
+    ]
+  },
+  {
+    "applet": "pwdx",
+    "argv": [
+      "pwdx",
+      "--help"
+    ]
+  },
+  {
+    "applet": "raidautorun",
+    "argv": [
+      "raidautorun",
+      "--help"
+    ],
+    "reason": "excluded: starts real RAID arrays"
+  },
+  {
+    "applet": "rdate",
+    "argv": [
+      "rdate",
+      "--help"
+    ],
+    "reason": "excluded: sets the host clock over the network"
+  },
+  {
+    "applet": "rdev",
+    "argv": [
+      "rdev",
+      "--help"
+    ]
+  },
+  {
+    "applet": "readahead",
+    "argv": [
+      "readahead",
+      "--help"
+    ]
+  },
+  {
+    "applet": "readlink",
+    "argv": [
+      "readlink",
+      "/fixture/link"
+    ],
+    "files": {
+      "/fixture/link": "tools/parity/tree/link",
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "readprofile",
+    "argv": [
+      "readprofile",
+      "--help"
+    ],
+    "reason": "excluded: reads the host kernel profile"
+  },
+  {
+    "applet": "realpath",
+    "argv": [
+      "realpath",
+      "/fixture/link"
+    ],
+    "files": {
+      "/fixture/link": "tools/parity/tree/link",
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "reboot",
+    "argv": [
+      "reboot",
+      "--help"
+    ],
+    "reason": "excluded: would reboot the host"
+  },
+  {
+    "applet": "reformime",
+    "argv": [
+      "reformime",
+      "--help"
+    ]
+  },
+  {
+    "applet": "remove-shell",
+    "argv": [
+      "remove-shell",
+      "--help"
+    ],
+    "reason": "excluded: rewrites /etc/shells"
+  },
+  {
+    "applet": "renice",
+    "argv": [
+      "renice",
+      "--help"
+    ]
+  },
+  {
+    "applet": "reset",
+    "argv": [
+      "reset",
+      "--help"
+    ],
+    "reason": "excluded: resets the terminal"
+  },
+  {
+    "applet": "resize",
+    "argv": [
+      "resize",
+      "--help"
+    ],
+    "reason": "excluded: ioctls the tty window size"
+  },
+  {
+    "applet": "resume",
+    "argv": [
+      "resume",
+      "--help"
+    ]
+  },
+  {
+    "applet": "rev",
+    "argv": [
+      "rev"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-slurp.txt"
+  },
+  {
+    "applet": "rm",
+    "argv": [
+      "sh",
+      "-c",
+      "cp /fixture/a.txt /tmp/r && rm /tmp/r && test ! -e /tmp/r && echo gone"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "rmdir",
+    "argv": [
+      "sh",
+      "-c",
+      "mkdir /tmp/d2 && rmdir /tmp/d2 && echo gone"
+    ]
+  },
+  {
+    "applet": "rmmod",
+    "argv": [
+      "rmmod",
+      "--help"
+    ],
+    "reason": "excluded: unloads kernel modules"
+  },
+  {
+    "applet": "route",
+    "argv": [
+      "route",
+      "--help"
+    ],
+    "reason": "excluded: configures host routes"
+  },
+  {
+    "applet": "rpm",
+    "argv": [
+      "rpm",
+      "--help"
+    ]
+  },
+  {
+    "applet": "rpm2cpio",
+    "argv": [
+      "rpm2cpio",
+      "--help"
+    ]
+  },
+  {
+    "applet": "rtcwake",
+    "argv": [
+      "rtcwake",
+      "--help"
+    ],
+    "reason": "excluded: arms the host RTC alarm"
+  },
+  {
+    "applet": "run-init",
+    "argv": [
+      "run-init",
+      "--help"
+    ],
+    "reason": "excluded: init/loader path, would re-exec init"
+  },
+  {
+    "applet": "run-parts",
+    "argv": [
+      "run-parts",
+      "--help"
+    ],
+    "reason": "excluded: runs host scripts"
+  },
+  {
+    "applet": "runlevel",
+    "argv": [
+      "runlevel",
+      "--help"
+    ],
+    "reason": "excluded: reports host init state"
+  },
+  {
+    "applet": "runsv",
+    "argv": [
+      "runsv",
+      "--help"
+    ],
+    "reason": "excluded: runs the service supervisor"
+  },
+  {
+    "applet": "runsvdir",
+    "argv": [
+      "runsvdir",
+      "--help"
+    ],
+    "reason": "excluded: runs the service supervisor"
+  },
+  {
+    "applet": "rx",
+    "argv": [
+      "rx",
+      "--help"
+    ],
+    "reason": "excluded: receives over a serial port"
+  },
+  {
+    "applet": "script",
+    "argv": [
+      "script",
+      "--help"
+    ],
+    "reason": "excluded: needs a tty and writes a typescript"
+  },
+  {
+    "applet": "scriptreplay",
+    "argv": [
+      "scriptreplay",
+      "--help"
+    ]
+  },
+  {
+    "applet": "sed",
+    "argv": [
+      "sed",
+      "s/beta/BETA/"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-lines.txt"
+  },
+  {
+    "applet": "seedrng",
+    "argv": [
+      "seedrng",
+      "--help"
+    ]
+  },
+  {
+    "applet": "sendmail",
+    "argv": [
+      "sendmail",
+      "--help"
+    ]
+  },
+  {
+    "applet": "seq",
+    "argv": [
+      "seq",
+      "1",
+      "5"
+    ]
+  },
+  {
+    "applet": "setarch",
+    "argv": [
+      "setarch",
+      "--help"
+    ]
+  },
+  {
+    "applet": "setconsole",
+    "argv": [
+      "setconsole",
+      "--help"
+    ],
+    "reason": "excluded: changes the console device"
+  },
+  {
+    "applet": "setfattr",
+    "argv": [
+      "setfattr",
+      "--help"
+    ]
+  },
+  {
+    "applet": "setfont",
+    "argv": [
+      "setfont",
+      "--help"
+    ],
+    "reason": "excluded: loads a console font"
+  },
+  {
+    "applet": "setkeycodes",
+    "argv": [
+      "setkeycodes",
+      "--help"
+    ],
+    "reason": "excluded: writes the console keymap"
+  },
+  {
+    "applet": "setlogcons",
+    "argv": [
+      "setlogcons",
+      "--help"
+    ],
+    "reason": "excluded: changes the console log level"
+  },
+  {
+    "applet": "setpriv",
+    "argv": [
+      "setpriv",
+      "--help"
+    ]
+  },
+  {
+    "applet": "setserial",
+    "argv": [
+      "setserial",
+      "--help"
+    ],
+    "reason": "excluded: configures a serial port"
+  },
+  {
+    "applet": "setsid",
+    "argv": [
+      "setsid",
+      "true"
+    ]
+  },
+  {
+    "applet": "setuidgid",
+    "argv": [
+      "setuidgid",
+      "--help"
+    ]
+  },
+  {
+    "applet": "sh",
+    "argv": [
+      "sh",
+      "-c",
+      "f() { echo fn-$1; }; echo $((2+3)); for i in 1 2; do echo loop-$i; done; f x; echo pipe | tr a-z A-Z; echo redir > /tmp/r; cat /tmp/r; false; echo rc=$?; cd /fixture && echo *.txt; printf '%s-%d\\n' p 7"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "sha1sum",
+    "argv": [
+      "sha1sum",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "sha256sum",
+    "argv": [
+      "sha256sum",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "sha3sum",
+    "argv": [
+      "sha3sum",
+      "--help"
+    ]
+  },
+  {
+    "applet": "sha512sum",
+    "argv": [
+      "sha512sum",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "showkey",
+    "argv": [
+      "showkey",
+      "--help"
+    ],
+    "reason": "excluded: interactive keyboard reader"
+  },
+  {
+    "applet": "shred",
+    "argv": [
+      "shred",
+      "--help"
+    ]
+  },
+  {
+    "applet": "shuf",
+    "argv": [
+      "shuf",
+      "--help"
+    ]
+  },
+  {
+    "applet": "slattach",
+    "argv": [
+      "slattach",
+      "--help"
+    ],
+    "reason": "excluded: attaches a network line discipline"
+  },
+  {
+    "applet": "sleep",
+    "argv": [
+      "sleep",
+      "0"
+    ]
+  },
+  {
+    "applet": "smemcap",
+    "argv": [
+      "smemcap",
+      "--help"
+    ]
+  },
+  {
+    "applet": "softlimit",
+    "argv": [
+      "softlimit",
+      "--help"
+    ]
+  },
+  {
+    "applet": "sort",
+    "argv": [
+      "sort",
+      "/fixture/unsorted.txt"
+    ],
+    "files": {
+      "/fixture/unsorted.txt": "tools/parity/tree/unsorted.txt"
+    }
+  },
+  {
+    "applet": "split",
+    "argv": [
+      "split",
+      "--help"
+    ]
+  },
+  {
+    "applet": "ssl_client",
+    "argv": [
+      "ssl_client",
+      "--help"
+    ],
+    "reason": "excluded: speaks TLS over the network"
+  },
+  {
+    "applet": "start-stop-daemon",
+    "argv": [
+      "start-stop-daemon",
+      "--help"
+    ],
+    "reason": "excluded: starts/stops host daemons"
+  },
+  {
+    "applet": "stat",
+    "argv": [
+      "stat",
+      "-c",
+      "%n %s %a %Y",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "strings",
+    "argv": [
+      "strings",
+      "-n",
+      "3",
+      "/fixture/bin.dat"
+    ],
+    "files": {
+      "/fixture/bin.dat": "tools/parity/tree/bin.dat"
+    }
+  },
+  {
+    "applet": "stty",
+    "argv": [
+      "stty",
+      "--help"
+    ],
+    "reason": "excluded: changes tty line settings"
+  },
+  {
+    "applet": "su",
+    "argv": [
+      "su",
+      "--help"
+    ],
+    "reason": "excluded: switches users"
+  },
+  {
+    "applet": "sulogin",
+    "argv": [
+      "sulogin",
+      "--help"
+    ],
+    "reason": "excluded: opens an interactive superuser login"
+  },
+  {
+    "applet": "sum",
+    "argv": [
+      "sum",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "sv",
+    "argv": [
+      "sv",
+      "--help"
+    ],
+    "reason": "excluded: controls the service supervisor"
+  },
+  {
+    "applet": "svc",
+    "argv": [
+      "svc",
+      "--help"
+    ],
+    "reason": "excluded: controls the service supervisor"
+  },
+  {
+    "applet": "svlogd",
+    "argv": [
+      "svlogd",
+      "--help"
+    ],
+    "reason": "excluded: runs the service logger"
+  },
+  {
+    "applet": "svok",
+    "argv": [
+      "svok",
+      "--help"
+    ]
+  },
+  {
+    "applet": "swapoff",
+    "argv": [
+      "swapoff",
+      "--help"
+    ],
+    "reason": "excluded: disables real swap"
+  },
+  {
+    "applet": "swapon",
+    "argv": [
+      "swapon",
+      "--help"
+    ],
+    "reason": "excluded: enables real swap"
+  },
+  {
+    "applet": "switch_root",
+    "argv": [
+      "switch_root",
+      "--help"
+    ],
+    "reason": "excluded: changes the process root"
+  },
+  {
+    "applet": "sync",
+    "argv": [
+      "sync"
+    ]
+  },
+  {
+    "applet": "sysctl",
+    "argv": [
+      "sysctl",
+      "--help"
+    ],
+    "reason": "excluded: reads/writes kernel parameters"
+  },
+  {
+    "applet": "syslogd",
+    "argv": [
+      "syslogd",
+      "--help"
+    ],
+    "reason": "excluded: runs the host syslog daemon"
+  },
+  {
+    "applet": "tac",
+    "argv": [
+      "tac",
+      "/fixture/a.txt"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "tail",
+    "argv": [
+      "tail",
+      "-n",
+      "2",
+      "/fixture/nums.txt"
+    ],
+    "files": {
+      "/fixture/nums.txt": "tools/parity/tree/nums.txt"
+    }
+  },
+  {
+    "applet": "tar",
+    "argv": [
+      "tar",
+      "tf",
+      "/fixture/fixture.tar"
+    ],
+    "files": {
+      "/fixture/fixture.tar": "tools/parity/tree/fixture.tar"
+    }
+  },
+  {
+    "applet": "taskset",
+    "argv": [
+      "taskset",
+      "--help"
+    ]
+  },
+  {
+    "applet": "tc",
+    "argv": [
+      "tc",
+      "--help"
+    ],
+    "reason": "excluded: configures host traffic control"
+  },
+  {
+    "applet": "tcpsvd",
+    "argv": [
+      "tcpsvd",
+      "--help"
+    ],
+    "reason": "excluded: listens on the network"
+  },
+  {
+    "applet": "tee",
+    "argv": [
+      "tee",
+      "/tmp/t"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-words.txt"
+  },
+  {
+    "applet": "telnet",
+    "argv": [
+      "telnet",
+      "--help"
+    ],
+    "reason": "excluded: opens a network tty"
+  },
+  {
+    "applet": "telnetd",
+    "argv": [
+      "telnetd",
+      "--help"
+    ],
+    "reason": "excluded: listens on the network"
+  },
+  {
+    "applet": "test",
+    "argv": [
+      "test",
+      "1",
+      "-lt",
+      "2"
+    ]
+  },
+  {
+    "applet": "tftp",
+    "argv": [
+      "tftp",
+      "--help"
+    ],
+    "reason": "excluded: transfers over the network"
+  },
+  {
+    "applet": "tftpd",
+    "argv": [
+      "tftpd",
+      "--help"
+    ],
+    "reason": "excluded: listens on the network"
+  },
+  {
+    "applet": "time",
+    "argv": [
+      "time",
+      "--help"
+    ],
+    "reason": "excluded: reports wall-clock time (environment-specific)"
+  },
+  {
+    "applet": "timeout",
+    "argv": [
+      "timeout",
+      "--help"
+    ]
+  },
+  {
+    "applet": "top",
+    "argv": [
+      "top",
+      "--help"
+    ],
+    "reason": "excluded: interactive process monitor (needs a tty)"
+  },
+  {
+    "applet": "touch",
+    "argv": [
+      "sh",
+      "-c",
+      "cp /fixture/a.txt /tmp/t && touch /tmp/t && test -f /tmp/t && echo ok"
+    ],
+    "files": {
+      "/fixture/a.txt": "tools/parity/tree/a.txt"
+    }
+  },
+  {
+    "applet": "tr",
+    "argv": [
+      "tr",
+      "a-z",
+      "A-Z"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-slurp.txt"
+  },
+  {
+    "applet": "traceroute",
+    "argv": [
+      "traceroute",
+      "--help"
+    ],
+    "reason": "excluded: probes the network"
+  },
+  {
+    "applet": "traceroute6",
+    "argv": [
+      "traceroute6",
+      "--help"
+    ],
+    "reason": "excluded: probes the network"
+  },
+  {
+    "applet": "tree",
+    "argv": [
+      "tree",
+      "--help"
+    ]
+  },
+  {
+    "applet": "true",
+    "argv": [
+      "true"
+    ]
+  },
+  {
+    "applet": "truncate",
+    "argv": [
+      "truncate",
+      "--help"
+    ]
+  },
+  {
+    "applet": "ts",
+    "argv": [
+      "ts",
+      "--help"
+    ]
+  },
+  {
+    "applet": "tsort",
+    "argv": [
+      "tsort",
+      "--help"
+    ]
+  },
+  {
+    "applet": "tty",
+    "argv": [
+      "tty",
+      "--help"
+    ],
+    "reason": "excluded: reports the host tty name"
+  },
+  {
+    "applet": "ttysize",
+    "argv": [
+      "ttysize",
+      "--help"
+    ],
+    "reason": "excluded: reports the tty size"
+  },
+  {
+    "applet": "tunctl",
+    "argv": [
+      "tunctl",
+      "--help"
+    ],
+    "reason": "excluded: creates host tun devices"
+  },
+  {
+    "applet": "ubiattach",
+    "argv": [
+      "ubiattach",
+      "--help"
+    ],
+    "reason": "excluded: attaches real UBI devices"
+  },
+  {
+    "applet": "ubidetach",
+    "argv": [
+      "ubidetach",
+      "--help"
+    ],
+    "reason": "excluded: detaches real UBI devices"
+  },
+  {
+    "applet": "ubimkvol",
+    "argv": [
+      "ubimkvol",
+      "--help"
+    ],
+    "reason": "excluded: creates real UBI volumes"
+  },
+  {
+    "applet": "ubirename",
+    "argv": [
+      "ubirename",
+      "--help"
+    ],
+    "reason": "excluded: renames real UBI volumes"
+  },
+  {
+    "applet": "ubirmvol",
+    "argv": [
+      "ubirmvol",
+      "--help"
+    ],
+    "reason": "excluded: removes real UBI volumes"
+  },
+  {
+    "applet": "ubirsvol",
+    "argv": [
+      "ubirsvol",
+      "--help"
+    ],
+    "reason": "excluded: resizes real UBI volumes"
+  },
+  {
+    "applet": "ubiupdatevol",
+    "argv": [
+      "ubiupdatevol",
+      "--help"
+    ],
+    "reason": "excluded: writes real UBI volumes"
+  },
+  {
+    "applet": "udhcpc",
+    "argv": [
+      "udhcpc",
+      "--help"
+    ],
+    "reason": "excluded: runs the DHCP client on the network"
+  },
+  {
+    "applet": "udhcpc6",
+    "argv": [
+      "udhcpc6",
+      "--help"
+    ]
+  },
+  {
+    "applet": "udhcpd",
+    "argv": [
+      "udhcpd",
+      "--help"
+    ],
+    "reason": "excluded: runs the DHCP server on the network"
+  },
+  {
+    "applet": "udpsvd",
+    "argv": [
+      "udpsvd",
+      "--help"
+    ]
+  },
+  {
+    "applet": "uevent",
+    "argv": [
+      "uevent",
+      "--help"
+    ],
+    "reason": "excluded: reads the kernel uevent socket"
+  },
+  {
+    "applet": "umount",
+    "argv": [
+      "umount",
+      "--help"
+    ],
+    "reason": "excluded: unmounts filesystems"
+  },
+  {
+    "applet": "uname",
+    "argv": [
+      "uname",
+      "-s"
+    ]
+  },
+  {
+    "applet": "unexpand",
+    "argv": [
+      "unexpand"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-tabs.txt"
+  },
+  {
+    "applet": "uniq",
+    "argv": [
+      "uniq",
+      "/fixture/dup.txt"
+    ],
+    "files": {
+      "/fixture/dup.txt": "tools/parity/tree/dup.txt"
+    }
+  },
+  {
+    "applet": "unix2dos",
+    "argv": [
+      "unix2dos"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-slurp.txt"
+  },
+  {
+    "applet": "unlink",
+    "argv": [
+      "unlink",
+      "--help"
+    ]
+  },
+  {
+    "applet": "unlzma",
+    "argv": [
+      "unlzma",
+      "--help"
+    ]
+  },
+  {
+    "applet": "unshare",
+    "argv": [
+      "unshare",
+      "--help"
+    ],
+    "reason": "excluded: creates host namespaces"
+  },
+  {
+    "applet": "unxz",
+    "argv": [
+      "unxz",
+      "--help"
+    ]
+  },
+  {
+    "applet": "unzip",
+    "argv": [
+      "unzip",
+      "--help"
+    ]
+  },
+  {
+    "applet": "uptime",
+    "argv": [
+      "uptime",
+      "--help"
+    ],
+    "reason": "excluded: reports wall-clock uptime (environment-specific)"
+  },
+  {
+    "applet": "users",
+    "argv": [
+      "users",
+      "--help"
+    ]
+  },
+  {
+    "applet": "usleep",
+    "argv": [
+      "usleep",
+      "1"
+    ]
+  },
+  {
+    "applet": "uudecode",
+    "argv": [
+      "uudecode",
+      "--help"
+    ]
+  },
+  {
+    "applet": "uuencode",
+    "argv": [
+      "uuencode",
+      "--help"
+    ]
+  },
+  {
+    "applet": "vconfig",
+    "argv": [
+      "vconfig",
+      "--help"
+    ],
+    "reason": "excluded: configures host VLANs"
+  },
+  {
+    "applet": "vi",
+    "argv": [
+      "vi",
+      "--help"
+    ],
+    "reason": "excluded: interactive editor (needs a tty)"
+  },
+  {
+    "applet": "vlock",
+    "argv": [
+      "vlock",
+      "--help"
+    ],
+    "reason": "excluded: locks the console"
+  },
+  {
+    "applet": "volname",
+    "argv": [
+      "volname",
+      "--help"
+    ]
+  },
+  {
+    "applet": "w",
+    "argv": [
+      "w",
+      "--help"
+    ]
+  },
+  {
+    "applet": "wall",
+    "argv": [
+      "wall",
+      "--help"
+    ]
+  },
+  {
+    "applet": "watch",
+    "argv": [
+      "watch",
+      "--help"
+    ],
+    "reason": "excluded: re-runs a command on a tty forever"
+  },
+  {
+    "applet": "watchdog",
+    "argv": [
+      "watchdog",
+      "--help"
+    ],
+    "reason": "excluded: drives the hardware watchdog"
+  },
+  {
+    "applet": "wc",
+    "argv": [
+      "wc",
+      "-l",
+      "/fixture/nums.txt"
+    ],
+    "files": {
+      "/fixture/nums.txt": "tools/parity/tree/nums.txt"
+    }
+  },
+  {
+    "applet": "wget",
+    "argv": [
+      "wget",
+      "--help"
+    ],
+    "reason": "excluded: transfers over the network"
+  },
+  {
+    "applet": "which",
+    "argv": [
+      "which",
+      "ls"
+    ]
+  },
+  {
+    "applet": "who",
+    "argv": [
+      "who",
+      "--help"
+    ],
+    "reason": "excluded: reads the host utmp"
+  },
+  {
+    "applet": "whoami",
+    "argv": [
+      "whoami"
+    ]
+  },
+  {
+    "applet": "whois",
+    "argv": [
+      "whois",
+      "--help"
+    ],
+    "reason": "excluded: queries the network"
+  },
+  {
+    "applet": "xargs",
+    "argv": [
+      "xargs",
+      "echo"
+    ],
+    "stdinFile": "tools/parity/stdin/stdin-words.txt"
+  },
+  {
+    "applet": "xxd",
+    "argv": [
+      "xxd",
+      "/fixture/bin.dat"
+    ],
+    "files": {
+      "/fixture/bin.dat": "tools/parity/tree/bin.dat"
+    }
+  },
+  {
+    "applet": "xz",
+    "argv": [
+      "xz",
+      "--help"
+    ]
+  },
+  {
+    "applet": "xzcat",
+    "argv": [
+      "xzcat",
+      "--help"
+    ]
+  },
+  {
+    "applet": "yes",
+    "argv": [
+      "sh",
+      "-c",
+      "yes | head -n 2"
+    ],
+    "reason": "yes is unbounded; the curated case bounds it with `head -n 2` so the case itself terminates deterministically."
+  },
+  {
+    "applet": "zcat",
+    "argv": [
+      "zcat",
+      "/fixture/a.txt.gz"
+    ],
+    "files": {
+      "/fixture/a.txt.gz": "tools/parity/tree/a.txt.gz"
+    }
+  },
+  {
+    "applet": "zcip",
+    "argv": [
+      "zcip",
+      "--help"
+    ],
+    "reason": "excluded: configures a network address"
+  }
+]

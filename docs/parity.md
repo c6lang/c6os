@@ -1,0 +1,397 @@
+# 全 applet 逐字节对比（x64lang wasm vs 原生 busybox）
+
+这是 `tools/x64lang-parity.mjs` 的 all-applet 分支：语料覆盖
+`busybox:1.36.1-uclibc` 里的**每一个** applet（405 条，一条一个 applet），
+不做静默跳过。通用 `run`/`suite` 接口、first-diff 报告归 harness；本目录
+只负责 405 条语料、生成器、执行器和排除表。
+
+## 1. 计数：404 + 1 = 405
+
+`busybox --list` 在该镜像里输出 **404** 个 applet；多调用入口 `busybox`
+自身也是可调用的 applet（`busybox --help`、`busybox echo hi`），但它不在
+`--list` 里。因此语料固定为
+
+```
+404 个 --list applet + 1 个 busybox applet = 405
+```
+
+`gen-applets.mjs` 用 `busybox --list` 枚举并断言总数 405；测试同样断言
+`applets.list` / `applets.json` 各 405 条且集合一致。
+
+## 2. 语料格式
+
+`tools/parity/applets.json`：数组，每条
+
+```json
+{"applet": "echo", "argv": ["echo", "hello"]}
+{"applet": "more", "argv": ["more"], "stdinFile": "tools/parity/stdin/stdin-slurp.txt"}
+{"applet": "ls", "argv": ["ls", "-l", "/fixture"], "files": {"/fixture/a.txt": "tools/parity/tree/a.txt"},
+ "normalize": ["total-line"], "reason": "..."}
+{"applet": "ping", "argv": ["ping", "--help"], "reason": "excluded: sends ICMP on the network"}
+```
+
+- `argv`: 去掉前导 busybox 的 applet argv。原生侧执行
+  `docker run <image> busybox <argv>`，wasm 侧以
+  `["/bin/busybox", ...argv]` exec，所以两侧 argv[0] 都是 `busybox`。
+  少数 applet 的真实工作是短命令序列（`cp && stat`、`yes | head`），
+  此时 `argv[0] == "sh"`。
+- `stdinFile`: 固定 stdin 字节（xargs/more/od/sed/bc/dc/tee/tr/...）。
+- `files`: 该 case 依赖的 fixture（绝对 guest 路径 → 仓库内路径）。
+  **两侧始终持有完整的 `tools/parity/tree/`**，`files` 只声明依赖，
+  不用于裁剪目录（否则 glob/`ls` 会在两侧看到不同目录）。
+- `env`: 追加/覆盖默认环境。
+- `normalize`: 已登记的规范化规则名（见 §5）；用了就必须写 `reason`。
+- `reason`: 功能排除的理由，固定前缀 `excluded:`，便于统计。
+
+## 3. 每个 applet 的策略
+
+按顺序取第一个可用形式，**不跳过任何 applet**：
+
+1. `CURATED` 表里的真实功能调用（优先）；
+2. 否则 `<applet> --help`，前提是原生探测接受 help
+   （输出含 `Usage:` 或 `No help available`，`probe.json` 为证）；
+3. 都没有则生成器直接失败——不存在“没有 case 的 applet”。
+
+`EXCLUDED` 表里的 applet（reboot/poweroff/halt/init/klogd/syslogd/kill、
+mount/umount/chroot/pivot_root、mdev、watch/top/vi/less、所有网络类
+telnetd/httpd/ftpd/udhcpd/ntpd/tc/ip/ifconfig/ping，以及设备/特权/内核
+模块类）只跑 help/无参基线，并把“为什么功能形式被排除”写进 `reason`。
+这些 case **仍然执行**，只是不执行危险功能；因此
+
+```
+applets 405, cases 405
+```
+
+## 4. 两侧怎么跑
+
+- 原生：`docker run --rm --network none -i -w /work <image> sh -c 'exec "$@" 2>&1' sh busybox <argv>...`
+  镜像里已预置同一棵 fixture 树（`tools/parity/tree.tar` 逻辑，uid/gid 0、
+  mode/mtime 固定），容器内 `2>&1` 让合并流保持真实写序。
+- wasm：`web/x64-alpine/web/adapter.mjs` 启动 guest，`ImageFs` overlay
+  同一棵树，`cwd=/work`，同一 stdin/env；子进程隔离 + 超时。
+- 比较：合并后的 stdout+stderr 字节 + 退出码。guest 控制台只有一条写
+  通道，合并流就是可比的最严格对象。
+- `/work` 为空目录（两侧），`/tmp` 两侧可写，fixture 在 `/fixture`。
+- 固定环境：`PATH=/bin:/usr/bin:/sbin:/usr/sbin`、`TERM=dumb`
+  （关掉 `ls` 的 tty 颜色）、`TZ=UTC`、`COLUMNS=80`（help 换行一致）。
+
+## 5. 规范化（只有登记过的）
+
+| 规则 | 作用 | 理由 |
+|---|---|---|
+| `total-line` | `ls -l` 的 `total N` → `total <N>` | guest ImageFs 与原生 overlayfs 的块记账不同，属文件系统属性，不是程序行为；每个文件的 mode/size/mtime 都已钉死 |
+
+除时间/pid/随机数这类本就不可复现的字节外不允许规范化；mtime、size、
+权限都靠 fixture 的固定 epoch（1700000000）和固定 mode 做到两侧相同，
+没有“差不多”的判定。
+
+## 6. 排除表（功能形式不执行，help 基线仍执行）
+
+<!-- generated from tools/parity/applets.json; keep in sync with gen-applets.mjs -->
+
+| applet | reason |
+|---|---|
+| `acpid` | touches ACPI power/thermal state |
+| `add-shell` | rewrites /etc/shells |
+| `addgroup` | rewrites /etc/group |
+| `adduser` | rewrites /etc/passwd |
+| `adjtimex` | reads/sets the kernel clock discipline |
+| `arp` | reads/writes the host ARP table |
+| `arping` | sends ARP frames on the host network |
+| `beep` | drives the console beeper |
+| `blkdiscard` | discards blocks on a real block device |
+| `blockdev` | ioctls a real block device |
+| `brctl` | configures host network bridges |
+| `chattr` | changes filesystem attributes (needs a real fs) |
+| `chpasswd` | rewrites the system password database |
+| `chroot` | changes the process root |
+| `chvt` | switches the host virtual console |
+| `crond` | runs the host cron daemon |
+| `crontab` | installs cron jobs on the host |
+| `deallocvt` | frees host virtual consoles |
+| `delgroup` | rewrites /etc/group |
+| `deluser` | rewrites /etc/passwd |
+| `depmod` | writes kernel module dependency maps |
+| `devmem` | reads/writes physical memory |
+| `df` | reports host filesystem capacity, not program behaviour |
+| `dmesg` | reads the host kernel log |
+| `dnsdomainname` | resolves the host DNS domain |
+| `dumpkmap` | reads the host keyboard map |
+| `dumpleases` | reads the DHCP lease database |
+| `eject` | ejects host removable media |
+| `fakeidentd` | listens on the network |
+| `fbset` | configures the framebuffer console |
+| `fbsplash` | draws on the framebuffer console |
+| `fdflush` | flushes a floppy device |
+| `fdformat` | formats a floppy device |
+| `fdisk` | edits a real partition table |
+| `findfs` | scans real block devices |
+| `free` | reports host memory, not program behaviour |
+| `freeramdisk` | frees a real ramdisk |
+| `fsck` | checks a real filesystem |
+| `fsfreeze` | freezes a real filesystem |
+| `fstrim` | trims a real block device |
+| `ftpget` | transfers over the network |
+| `ftpput` | transfers over the network |
+| `fuser` | inspects/signals host processes |
+| `getty` | opens a login tty |
+| `halt` | would halt the host |
+| `hostid` | reports a host-derived id (environment-specific) |
+| `hostname` | reports/sets the host name (environment-specific) |
+| `httpd` | listens on the network |
+| `hwclock` | reads/sets the host RTC |
+| `i2cdetect` | probes real I2C devices |
+| `i2cdump` | reads real I2C devices |
+| `i2cget` | reads real I2C devices |
+| `i2cset` | writes real I2C devices |
+| `i2ctransfer` | transfers on real I2C buses |
+| `ifconfig` | configures host network interfaces |
+| `ifdown` | takes host interfaces down |
+| `ifup` | brings host interfaces up |
+| `inetd` | runs the host inetd daemon |
+| `init` | would run as the host PID 1 init |
+| `insmod` | loads kernel modules |
+| `ip` | configures host networking |
+| `ipaddr` | configures host addresses |
+| `iplink` | configures host links |
+| `iproute` | configures host routes |
+| `iprule` | configures host routing rules |
+| `iptunnel` | configures host tunnels |
+| `kbd_mode` | changes the console keyboard mode |
+| `kill` | signals real host/guest processes |
+| `killall` | signals real host/guest processes |
+| `klogd` | runs the kernel log daemon |
+| `last` | reads the host wtmp |
+| `less` | interactive pager (needs a tty) |
+| `linuxrc` | init/loader path, would re-exec init |
+| `loadfont` | loads a console font |
+| `loadkmap` | loads a console keymap |
+| `logger` | writes to the host syslog |
+| `login` | opens an interactive login |
+| `losetup` | attaches real loop devices |
+| `lpd` | runs the printer daemon |
+| `lpq` | queries the host print queue |
+| `lpr` | submits to the host print queue |
+| `lsmod` | reads the host module table |
+| `lspci` | probes real PCI devices |
+| `lsusb` | probes real USB devices |
+| `makedevs` | creates device nodes |
+| `mdev` | runs the hotplug device manager |
+| `mesg` | changes the tty write permission |
+| `microcom` | drives a serial port |
+| `mkdosfs` | formats a real filesystem |
+| `mke2fs` | formats a real filesystem |
+| `mkfs.minix` | formats a real filesystem |
+| `mkfs.vfat` | formats a real filesystem |
+| `mknod` | creates device nodes |
+| `mkswap` | writes a real swap area |
+| `modprobe` | loads kernel modules |
+| `mount` | mounts filesystems |
+| `mt` | drives a real tape device |
+| `nameif` | renames host network interfaces |
+| `nc` | transfers over the network |
+| `netstat` | reports host network state |
+| `nproc` | reports host CPU count (environment-specific) |
+| `nsenter` | enters host namespaces |
+| `nslookup` | queries DNS |
+| `ntpd` | runs the NTP daemon |
+| `openvt` | opens a host virtual console |
+| `passwd` | rewrites the system password database |
+| `pgrep` | inspects host processes |
+| `ping` | sends ICMP on the network |
+| `ping6` | sends ICMPv6 on the network |
+| `pivot_root` | changes the process root |
+| `pkill` | signals real host/guest processes |
+| `popmaildir` | retrieves mail over the network |
+| `poweroff` | would power off the host |
+| `ps` | reports a host process table, not program behaviour |
+| `raidautorun` | starts real RAID arrays |
+| `rdate` | sets the host clock over the network |
+| `readprofile` | reads the host kernel profile |
+| `reboot` | would reboot the host |
+| `remove-shell` | rewrites /etc/shells |
+| `reset` | resets the terminal |
+| `resize` | ioctls the tty window size |
+| `rmmod` | unloads kernel modules |
+| `route` | configures host routes |
+| `rtcwake` | arms the host RTC alarm |
+| `run-init` | init/loader path, would re-exec init |
+| `run-parts` | runs host scripts |
+| `runlevel` | reports host init state |
+| `runsv` | runs the service supervisor |
+| `runsvdir` | runs the service supervisor |
+| `rx` | receives over a serial port |
+| `script` | needs a tty and writes a typescript |
+| `setconsole` | changes the console device |
+| `setfont` | loads a console font |
+| `setkeycodes` | writes the console keymap |
+| `setlogcons` | changes the console log level |
+| `setserial` | configures a serial port |
+| `showkey` | interactive keyboard reader |
+| `slattach` | attaches a network line discipline |
+| `ssl_client` | speaks TLS over the network |
+| `start-stop-daemon` | starts/stops host daemons |
+| `stty` | changes tty line settings |
+| `su` | switches users |
+| `sulogin` | opens an interactive superuser login |
+| `sv` | controls the service supervisor |
+| `svc` | controls the service supervisor |
+| `svlogd` | runs the service logger |
+| `swapoff` | disables real swap |
+| `swapon` | enables real swap |
+| `switch_root` | changes the process root |
+| `sysctl` | reads/writes kernel parameters |
+| `syslogd` | runs the host syslog daemon |
+| `tc` | configures host traffic control |
+| `tcpsvd` | listens on the network |
+| `telnet` | opens a network tty |
+| `telnetd` | listens on the network |
+| `tftp` | transfers over the network |
+| `tftpd` | listens on the network |
+| `time` | reports wall-clock time (environment-specific) |
+| `top` | interactive process monitor (needs a tty) |
+| `traceroute` | probes the network |
+| `traceroute6` | probes the network |
+| `tty` | reports the host tty name |
+| `ttysize` | reports the tty size |
+| `tunctl` | creates host tun devices |
+| `ubiattach` | attaches real UBI devices |
+| `ubidetach` | detaches real UBI devices |
+| `ubimkvol` | creates real UBI volumes |
+| `ubirename` | renames real UBI volumes |
+| `ubirmvol` | removes real UBI volumes |
+| `ubirsvol` | resizes real UBI volumes |
+| `ubiupdatevol` | writes real UBI volumes |
+| `udhcpc` | runs the DHCP client on the network |
+| `udhcpd` | runs the DHCP server on the network |
+| `uevent` | reads the kernel uevent socket |
+| `umount` | unmounts filesystems |
+| `unshare` | creates host namespaces |
+| `uptime` | reports wall-clock uptime (environment-specific) |
+| `vconfig` | configures host VLANs |
+| `vi` | interactive editor (needs a tty) |
+| `vlock` | locks the console |
+| `watch` | re-runs a command on a tty forever |
+| `watchdog` | drives the hardware watchdog |
+| `wget` | transfers over the network |
+| `who` | reads the host utmp |
+| `whois` | queries the network |
+| `zcip` | configures a network address |
+
+## 7. 运行
+
+独立执行（本仓库已带 harness 时可换成下一节的两行接线）：
+
+```
+node tools/x64-docker-guest.mjs busybox:1.36.1-uclibc \
+  --out build/parity/guest.wasm --firmware build/parity/guest.c6img.gz   # 构建一次
+node tools/parity/all-applets.mjs --backend ir \
+  --guest build/parity/guest.wasm --firmware build/parity/guest.c6img.gz
+```
+
+选项：`--jobs N`（默认 4）、`--timeout-ms N`（默认 20000，超时记
+`FAILED-TIMEOUT`，是失败不是跳过）、`--filter RE`、`--json FILE`、
+`--dry-run`、`--list`、`--repro`（打印单个 applet 两侧完整输出）。
+
+harness 接线（`tools/x64lang-parity.mjs` 里两行，见
+`tools/parity/HARNESS.md`）：
+
+```js
+import { handleAllApplets } from './parity/harness-dispatch.mjs';
+if (await handleAllApplets(process.argv.slice(2))) return;   // 放在 main() 最前面
+// 然后：node tools/x64lang-parity.mjs suite --all-applets --backend ir
+```
+
+退出码：0 = 全部逐字节一致且排除都有理由；1 = 任何 mismatch /
+`FAILED-TIMEOUT` / 无理由排除；2 = 用法或环境错误（缺 guest/docker）。
+
+汇总行固定为：
+
+```
+applets 405, cases 405, byte-identical N, mismatched M, excluded K (reasons: ...)
+```
+
+## 8. 已知差异（真实运行记录）
+
+2026-12-06 在本机跑 `--backend ir`（`jobs=4`、超时 20 s）：
+
+```
+applets 405, cases 405, byte-identical 375, mismatched 29, FAILED-TIMEOUT 1, excluded 186
+```
+
+证据：`build/parity/results-ir.json`（`--json`）。用的 wasm guest 是
+`/tmp/fxb/out/guest.wasm`（sha256 `25460b5a…a166d`，2026-12-06 14:21
+构建，46 364 231 B，`/bin/busybox` lift 自 `busybox:1.36.1-uclibc`
+`sha256:7dbefae33a21…`，firmware `guest.c6img.gz` sha256 `20a40f9f…1361`）。
+这是本机现成的全 405 applet guest；用当前 x64lang 重新构建 harness 时
+数字可能变化，但下面每条都是可复现的真实差异（未在本次任务里修
+x64lang/runtime）。
+
+### 8.1 x64lang lift 后 guest trap（12 条）
+
+`rc 132`，guest 控制台输出 `x64lang: guest trap at 0x… reason …`。
+最小复现就是 `argv` 本身（`--repro --filter '^<applet>$'`）：
+
+| applet | argv | trap |
+|---|---|---|
+| `awk` | `awk -f /fixture/tiny.awk /fixture/nums.txt` | `0x49b265` reason 8 (guest return address mismatch) |
+| `bc` | `bc`（stdin `2+3\n`） | `0x40e3d7` reason 8 |
+| `dc` | `dc`（stdin `2 3 + p\n`） | `0x40c3df` reason 8 |
+| `dd` | `sh -c 'dd if=/fixture/bin.dat of=/tmp/d bs=4 count=2 2>/dev/null && cat /tmp/d'` | `0x4d76c6` reason 1 (fell off the end of a lifted function) |
+| `find` | `find /fixture -maxdepth 1 -name a.txt` | `0x4a6697` reason 8 |
+| `hush` | `hush -c 'echo hush-$((2*3))'` | `0x460826` reason 8 |
+| `md5sum` | `md5sum /fixture/a.txt` | `0x4ac5bb` reason 4 (unknown control-flow target) |
+| `od` | `od -An -tx1`（stdin） | `0x48fb86` reason 4 |
+| `seq` | `seq 1 5` | `0x4d76c6` reason 1 |
+| `sort` | `sort /fixture/unsorted.txt` | `0x492419` reason 8 |
+| `stat` | `stat -c '%n %s %a %Y' /fixture/a.txt` | `0x49300e` reason 8 |
+| `tar` | `tar tf /fixture/fixture.tar` | `0x4889a0` reason 4 |
+
+### 8.2 c6os syscall/ABI 缺口（ENOSYS / I-O error，14 条）
+
+guest 侧报 `Function not implemented`（`-ENOSYS`）或 I/O 错误，原生侧正常：
+
+| applet | 差异（native → wasm） | 缺的 syscall |
+|---|---|---|
+| `chgrp` | `0` → `chgrp: /tmp/g: Function not implemented` | `chown(2)` 族 |
+| `chown` | `0:0` → `chown: /tmp/o: Function not implemented` | `chown(2)` |
+| `fsync` | `ok` → `fsync: /tmp/f: Function not implemented` | `fsync(2)` |
+| `link` | `2`（hardlink 数） → `link: … Function not implemented` | `link(2)` |
+| `ln` | `/fixture/a.txt` → rc 1（无输出） | `symlink(2)`/`readlink(2)` |
+| `readlink` | `a.txt` → rc 1（无输出） | `readlink(2)` |
+| `realpath` | `/fixture/a.txt` → `realpath: … Function not implemented` | `readlink(2)`/`stat` |
+| `mkfifo` | `fifo` → `mkfifo: /tmp/p: Function not implemented` | `mknod(2)` |
+| `nice` | 空 → `nice: setpriority(4): Function not implemented` | `setpriority(2)` |
+| `linux32` | `i686` → `linux32: personality(0x8): Function not implemented` | `personality(2)` |
+| `rmdir` | `gone` → `rmdir: '/tmp/d2': Function not implemented` | `rmdir(2)`/`unlinkat` |
+| `touch` | `ok` → `touch: /tmp/t`（rc 1） | `utimensat(2)` |
+| `uniq` | `aaa/bbb/ccc` → `uniq: /fixture/dup.txt: I/O error` | 读/`lseek` 路径 |
+| `zcat` | `alpha/beta` → `zcat: read error: Resource temporarily unavailable` | 读路径 `-EAGAIN` |
+
+`ls -l /fixture`（首个差异 @549）是同一组缺口的组合：符号链接行变成
+`ls: /fixture/link: cannot read link: Function not implemented`，
+hardlink 的 link count guest 报 1（原生 2），另有 `total N` 块记账差
+（已用 `total-line` 规范化）。属实时差异，不隐藏。
+
+### 8.3 runtime 语义差异（3 条）
+
+| applet | 差异 | 最小复现 |
+|---|---|---|
+| `uname` | `uname -s` native `Linux\n`，guest 输出空行（sysname 没填） | `busybox uname -s` |
+| `yes` | native `y\ny\n`；guest 先向 stderr 打 `yes: Resource temporarily unavailable` 再输出两行 | `sh -c 'yes \| head -n 2'` |
+| `mktemp` | **FAILED-TIMEOUT**（20 s）：`sh -c 'f=$(mktemp); test -f "$f" && echo ok'` 在命令替换里挂死；直接 `mktemp` 正常（`/tmp/tmp.PgVLpj`） | `sh -c 'f=$(mktemp); echo got-$f'` |
+
+这 30 条全部计入 `mismatched`/`FAILED-TIMEOUT`，不规范化、不跳过；
+剩余 375 条为逐字节一致（`byte-identical 375`）。
+
+## 9. 文件
+
+- `tools/parity/gen-applets.mjs` — 生成器（`--refresh` 重新枚举/探测，
+  `--check` 做逐字节漂移检查）
+- `tools/parity/applets.json` — 405 条语料（提交）
+- `tools/parity/applets.list` / `probe.json` — 枚举与 help 探测缓存（提交，
+  让默认生成和测试无需 docker）
+- `tools/parity/tree/`、`tree.json`、`stdin/` — fixture 树与清单
+- `tools/parity/all-applets.mjs` — 执行器（编号、并行、超时、汇总）
+- `tools/parity/harness-dispatch.mjs` — harness 两行接线
+- `tools/x64lang-parity-applets.test.mjs` — schema/计数/幂等/`--list`/dry-run 测试
