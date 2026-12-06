@@ -85,6 +85,54 @@ manifest.json           安装清单
 - 体积：粗估 wasm 是 x86 text 的 5.8x（busybox 5.2 MB / gzip ≈ 1 MB），
   安装存储要按此规划，可与 ELF 二选一保留。
 
+## 在 c6os 内安装（guest 侧安装器）
+
+目标形态：在 c6os 里敲 `c6os install foo.apk`（或 `apk add foo`）就能把 x64 应用
+装进来、随后直接运行。这里有一条硬约束必须说清楚：
+
+> **wasm 不能在 guest 用户态里“生成并执行”代码。** 翻译可以发生在 guest 内
+> （x64lang 是一个普通 x64 程序，lift 后能在 guest 里跑，产出的是字节文件），
+> 但把产出的 `.c6wasm` 实例化成可执行的模块必须由宿主（浏览器/Node 的 wasm
+> 引擎）完成，guest 自己调不到 `WebAssembly.instantiate`。
+
+因此 c6os 内安装器分三种模式，按成本从低到高：
+
+| 模式 | 安装时发生什么 | 需要什么 | 速度 |
+|---|---|---|---|
+| A. 预编译包 | 包里的文件已经是 `.c6wasm`（架构 `c6wasm`），安装器只解包/校验/注册 | 构建农场产出 c6wasm 包；包索引/签名 | 最快（纯解包） |
+| B. 宿主代翻译（推荐兜底） | 安装器调 ABI 入口 `c6os_module_install(path)`，宿主 adapter 负责翻译 + 实例化 + 注册，返回 handle | adapter 里接翻译服务（Node 调 x64lang；页面里跑 x64lang-wasm） | 中（翻译一次，之后缓存） |
+| C. guest 内翻译 + guest 内解释 | 安装器在 guest 里跑 x64lang 产出模块，再用 guest 内的 wasm 解释器执行 | x64lang 的 x64 构建 + 一个 c6 写的 wasm 解释器 | 最慢（解释执行 10–50x） |
+
+实际产品路径是 **A 为主、B 兜底**，C 只作为“没有宿主工具时的最后手段”。
+
+### 需要的接口（A/B 模式）
+
+1. 包格式：`c6os-package/1`（tar 或 apk 风格的元数据），文件条目带
+   `kind: x64-elf | c6wasm | data`；`Architecture: c6wasm` 的包在构建农场
+   预翻译时就把每个 ELF 换成 `.c6wasm` 并附 `modules.json`（与安装器产物同一
+   套 manifest 契约）。
+2. guest ABI 入口：
+   - `c6os_module_install(path, flags) -> handle`：按路径/包内 soname 找
+     `.c6wasm`（预编译优先）或请求宿主翻译；成功返回可执行 handle，失败返回
+     `-ENOENT / -ENOTSUP(<reason>)`；错误串要带原因（缺 NEEDED、x64 未覆盖的
+     指令、ABI 版本不符）。
+   - `c6os_module_exec(handle|path, argv, envp) -> pid`：让 kernel 的 `execve`
+     走模块路径（宿主用共享 Memory/Table 实例化并以 `_start` 入口运行）。
+   - `c6os_module_list(buf, len) -> n`：已安装模块（供包管理器查询）。
+3. 安装器程序本身：一个静态 x64 ELF（C 写，几百行：解析包、校验 sha256、
+   调上面三个入口、写 `/usr/lib/c6os-modules` 与 manifest），像 busybox 一样
+   进镜像并 lift；这样它和 `apk`/`dpkg` 的差别只是“落盘的是模块而不是 ELF”。
+4. 宿主 adapter：`__x64_host_install_module(desc_ptr)`（翻译 + 实例化 + 注册）、
+   exec 时的模块解析、以及“预编译优先”的查找顺序；缓存按内容哈希，
+   安装第二次不重复翻译。
+
+### 能跑什么、跑不了什么
+
+- 能跑：包里的 x64 ELF 不依赖未实现的 c6os 设施（信号、线程、ptrace、inotify、
+  `/proc` 细节）的程序。安装器要把不满足的依赖列出来，而不是装上一个必然崩的包。
+- 跑不了：需要 guest 内 JIT/自修改代码/原生 dlopen 任意 `.so` 的程序——除非
+  那些 `.so` 也被安装成模块（loader 已经支持），或者走 C 模式的解释器。
+
 ## 验收
 
 1. 安装 `busybox:1.36.1-uclibc` 的 rootfs：产出 `manifest.json`，其中
