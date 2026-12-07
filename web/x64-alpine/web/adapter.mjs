@@ -7285,9 +7285,16 @@ export class Runtime {
 			sysLogBytes: 0,
 			replay: null,
 			stopAtExec: !!spec.stopAtExec,
-			/* Set only by a direct fork child that restored its image: the
-			 * window rows of that image (see _finishReplayFork). */
-			windows: null,
+			/* The soft-MMU window rows of THIS process's image, read from its
+			 * own instance (the initial guest's are the same rows; a replay
+			 * fork re-reads them after restoring its snapshot, see
+			 * _finishReplayFork).  This is what makes execve of an installed
+			 * program work: the replacement is a DIFFERENT module, so the host
+			 * must serve its brk/mmap out of, and translate its addresses
+			 * through, its own rows.  Sharing the initial guest's table left
+			 * an exec'd whole-program module trapping on its first brk/mmap —
+			 * the window it was handed did not exist in its own table. */
+			windows: this._readWindowTable(instance),
 			asyncBuf: 0,
 			/* socketpair(2) descriptors of *this* process (fd -> { pair, end,
 			 * nonblock }).  Per process, not global, like the kernel's own fd

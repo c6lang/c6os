@@ -59,6 +59,21 @@ const SUITES = [
 			'index.html/staging/pages.yml wiring matches (no browser, no docker)',
 	},
 	{
+		id: 'agent-image',
+		file: 'web/x64-alpine/tests/check-agent-image-node.mjs',
+		args: [],
+		why: 'the OPT-IN agent image (image/image-agent.c6img.gz, built by ' +
+			'web/x64-alpine/image/build-agent-image.mjs from Dockerfile.agent: alpine:3.22 + ' +
+			'`apk add nodejs` + the host-local uya-agent ELF) is a SECOND /2 container whose ' +
+			'kind:"image" entry row is byte-identical to the default image\'s /bin/busybox and ' +
+			'whose kind:"program" row is /usr/local/bin/uya-agent: booted the page\'s way it runs ' +
+			'busybox --list unchanged (2,031 B, same sha256) and execs the agent from a guest ' +
+			'shell — full path AND bare name through the /usr/bin symlink — printing exactly ' +
+			'`uya-agent 1.1.0` with exit 0 twice; node has no row, and the container records both ' +
+			'why (manifest.notLifted: the lifter\'s MAX_INSNS line) and what it withheld ' +
+			'(manifest.withheld) (no browser, no docker)',
+	},
+	{
 		id: 'agent-cache',
 		file: 'web/x64-alpine/tests/check-agent-cache-node.mjs',
 		args: [],

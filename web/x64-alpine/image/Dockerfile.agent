@@ -1,0 +1,47 @@
+# web/x64-alpine/image/Dockerfile.agent — the guest image this page boots when
+# the agent is installed in it.
+#
+# WHAT THIS IS
+#   alpine:3.22 (the same base the DEFAULT page image is packed from, see
+#   `image/image.c6img.gz`) plus the two things that image does not have:
+#
+#     /usr/bin/node            apk's `nodejs` package (node 22).  It is in the
+#                              rootfs, but the x64lang chain still refuses it,
+#                              so the packed container has NO node row — see
+#                              README "node: where the chain still stops".
+#     /usr/local/bin/uya-agent the host-local static uya-agent ELF, installed
+#                              as a guest program (`kind: "program"` row in
+#                              the packed container).
+#     /usr/bin/uya-agent       a symlink, because the guest's own PATH is
+#                              /bin:/sbin:/usr/bin:/usr/sbin — without it the
+#                              agent is only startable by full path.
+#
+#   The agent binary is deliberately NOT in this repository (~8 MB, and it is
+#   a host-local build): build-agent-image.mjs copies it into a throwaway
+#   build context as `./uya-agent`, so this file stays binary-free and the
+#   COPY below is the only thing that needs the file to exist.
+#
+# BUILD
+#   node web/x64-alpine/image/build-agent-image.mjs --agent ~/.local/bin/uya-agent
+#   (the raw docker command is that script's first two steps:
+#      docker build -f web/x64-alpine/image/Dockerfile.agent <staged context>
+#      docker create <tag> && docker export <id> | tar -x -C <rootfs>)
+#
+FROM alpine:3.22
+
+# node, as asked for.  --no-cache keeps the apk index out of the rootfs (the
+# packer ships every regular file, so a leftover /var/cache/apk index would be
+# packed too).
+RUN apk add --no-cache nodejs
+
+# The agent: staged into the build context by build-agent-image.mjs.
+COPY uya-agent /usr/local/bin/uya-agent
+RUN chmod 0755 /usr/local/bin/uya-agent \
+ && ln -sf /usr/local/bin/uya-agent /usr/bin/uya-agent
+
+# Fail the BUILD, not the guest, if the binary cannot run on this base.
+RUN /usr/local/bin/uya-agent --version
+
+# The default image's own command: an interactive busybox shell.  `uya-agent`
+# is started by typing it, exactly like the built-in agent.
+CMD ["/bin/busybox", "sh"]
