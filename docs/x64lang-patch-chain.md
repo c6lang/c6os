@@ -109,6 +109,30 @@ c6os 树的 `tools/x64-docker-dynamic.mjs`、`tools/x64-docker-guest.mjs`、
 uya-agent 的 `--lift-all` 从 `0x89b62b [0f ae f8] sfence` 走到
 `0x8adf11 [0f ae 44 24 40] x87`（fxsave），`--survey` 的 `refused` 21 → 12。
 
+第 31 片是 `d3-s6d-fxsave-mxcsr`（S6d：`fxsave`/`fxrstor` 与 MXCSR 在 direct 后端，
+见 `docs/x64lang-direct-d3-plan.md` 9f.10），零 offset、零 fuzz 接在 `d3-s6c-fences`
+之后，碰 7 个文件（1 个新增）：`src/x64/wasm/lower.c6`、`src/x64/decode/sse.c6`、
+`src/x64/decode/tests.c6`、`src/x64/wasm/module.c6`、`tests/fixtures/fxsavedirect.c`、
+`tests/run.sh`、`docs/semantics.md`。
+它与前 30 片的分界：**只对 `0f ae /0,/1` 发字节**，而且发的是架构的 512 字节
+FXSAVE 映像本身（cw/sw/缩写标记字/FOP/FIP/FDP/mxcsr/mxcsr_mask/8 个 `ST(i)`/
+16 个 `XMM(i)`，416–511 一个字节不动；两条后端只有一个口径，`docs/semantics.md`
+2.12.3）。MXCSR 侧**没有**新模型：`ldmxcsr`/`stmxcsr` 与 `WG_MXCSR`/`wl_rc` 在基线树
+里就有，这一片只是让映像去用同一个字（§9f.9 的清单把 `/2`/`/3` 写成"没有模型"，
+实测不是）。静态 busybox 与 alpine 那一对里 `0f ae /0,/1` 都是 0 处，所以静态四组
+旗标与真实对的两个产物**逐字节不动**（`42,215,441` B / `43f6c48a…`；
+`33,377,179` / `74047c88…` 与 `33,377,167` / `ffd99df0…`，都与基线构建 `cmp` 过）。
+顺带修的一处清单错误与一处**没修**的偏差：`0f ae /4../7` 现在各自按名字拒绝
+（不再是共用的 `unsupported 0f ae form`）；`fldcw`/`fldenv` 仍存 `v & 0x1f3f`
+（丢 bit 6），试着一并修会让静态钉值 +32 B、真实对 +264 B，所以回退了，记在
+§9f.10 里。能证明这一片的是新的 `fxsavedirect` fixture（31 条记录、exit 0，另加
+`-DFXS_ALIGN` 一条对齐腿：原生 139 / 提升 132 + reason 6）、`decode` 单测
+（141 → 143，`wasm/module` 199 → 201 是同一条 +2 被 import）与 `wasm/module` 里
+"子集外指令按地址/字节/名字报"的钉子从 `0f ae 00` 搬到 `0f 31`（`rdtsc`）。
+uya-agent 的 `--lift-all` 从 `0x8adf11 [0f ae 44 24 40] x87`（fxsave）走到
+`0x8bcd33 [0f 31] rdtsc`，`--survey` 的 `refused` 12 → 11（`x87=1` 消失，剩
+`xend`/`rdtsc`/`xabort`/`tzcnt`/`incssp` 各一处）。
+
 ## 2. 构建
 
 ```sh

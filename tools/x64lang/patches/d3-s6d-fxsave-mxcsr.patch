@@ -1,0 +1,1348 @@
+# x64lang S6d: fxsave/fxrstor and the MXCSR model in the direct backend
+# (docs/x64lang-direct-d3-plan.md 9f.10)
+#
+# Apply with -p1 after d3-s6c-fences (chain piece 30), zero offset and zero
+# fuzz. Files: 7 (1 of them new); the docs half of this slice lives in the c6os
+# tree, which has no src/ and is not what this patch applies to.
+#   src/x64/wasm/lower.c6           the 512-byte image, field by field:
+#                                   xw_fxsave/xw_fxrstor emitted inline in
+#                                   wl_x87 (a helper cannot see the caller's
+#                                   v128 XMM locals), wl_align16_tmp extracted
+#                                   from wl_sse_mem so both users raise reason 6,
+#                                   XM_IMAGE, and wl_xlate_tmp/wl_guard widened
+#                                   from u8 to u32 so the whole area is one
+#                                   window probe, +263 -37
+#   src/x64/wasm/module.c6          the "an unlowered instruction is reported by
+#                                   address, bytes and name" pin moves off
+#                                   0f ae 00 (fxsave, now lowered) onto 0f 31
+#                                   (rdtsc), with the slice-ownership note the
+#                                   test carries, +15 -18
+#   src/x64/decode/sse.c6           /4../7 each refuse by name (xsave/xrstor/
+#                                   xsaveopt/clflush) instead of one
+#                                   "unsupported 0f ae form", and mod=3 /0../4
+#                                   is named as the #UD it is, +35 -7
+#   src/x64/decode/tests.c6         the four memory members in their real
+#                                   spellings (SIB/disp8/RIP-relative/REX/segment
+#                                   overrides) and the four named refusals, +160 -0
+#   tests/fixtures/fxsavedirect.c   NEW. fxsave -> clobber -> fxrstor with all
+#                                   thirty-one records compared against the
+#                                   native FPU, the MXCSR paths, the FZ/DAZ
+#                                   carrying, the RC bits honoured by cvtsd2si,
+#                                   and -DFXS_ALIGN for the 16-byte alignment
+#                                   #GP(0), +474 -0
+#   tests/run.sh                    two build_fixture lines (the fixture and its
+#                                   -DFXS_ALIGN build), a d6_case leg and an
+#                                   alignment trap leg, +49 -0
+#   docs/semantics.md               section 2.12.3: the one shared statement of
+#                                   what the image is and which MXCSR bits are
+#                                   honoured, carried or refused, +58 -2
+#
+# Generating diff follows.
+diff -ruN base/src/x64/decode/sse.c6 fixed/src/x64/decode/sse.c6
+--- base/src/x64/decode/sse.c6	2026-12-08 01:46:05.539144994 +0800
++++ fixed/src/x64/decode/sse.c6	2026-12-08 02:23:32.248721878 +0800
+@@ -1799,8 +1799,11 @@
+                                                     consumed(&c)));
+                 out->mnem = M_X87;
+                 out->x87_op = adigit == 0 ? X87_FXSAVE : X87_FXRSTOR;
+-                /* size 16 is the chunk width the lifter walks the 512-byte
+-                 * area in; Operand.size is a u8 and cannot hold 512. */
++                /* Operand.size is a u8 and cannot hold 512, so the memory
++                 * operand is decoded at the 16-byte chunk width and every
++                 * consumer treats the area as 512 bytes itself: the IR chain
++                 * walks it in 16-byte chunks, the direct backend validates the
++                 * whole area in one window probe (docs/semantics.md 2.12). */
+                 try read_rm(&c, rex, 16, &out->dst, &areg);
+                 goto finish;
+             }
+@@ -1817,12 +1820,37 @@
+                 goto finish;
+             }
+             /* Mod=3 /0../4 and the memory forms /4 xsave, /5 xrstor,
+-             * /6 xsaveopt and /7 clflush stay unsupported: they save or
+-             * restore extended state this model does not carry, or invalidate
+-             * a cache line the model has no cache for. */
++             * /6 xsaveopt and /7 clflush stay unsupported, and each member
++             * names itself: they save or restore extended state this model
++             * does not carry, or invalidate a cache line the model has no
++             * cache for, and "unsupported 0f ae form" alone would leave a
++             * whole-program survey guessing which of the four it hit. The
++             * register forms are a different failure on hardware -- /0../4
++             * have no register operand at all, so mod=3 is #UD -- and they
++             * are named as that, not as a missing feature. Every message
++             * carries the bytes and the "0f ae" group name, which is what the
++             * decode unit test pins. */
+             try cur_byte(&c);
+-            return err(OPCODE, diag.at_insn("unsupported 0f ae form", vaddr,
+-                                            consumed(&c)));
++            if (amod == 3)
++                return err(OPCODE, diag.at_insn("0f ae /0../4 with ModRM.mod = 3 "
++                                                "is #UD: fxsave/fxrstor/"
++                                                "ldmxcsr/stmxcsr/xsave take a "
++                                                "memory operand only", vaddr,
++                                                consumed(&c)));
++            if (adigit == 4)
++                return err(OPCODE, diag.at_insn("xsave (0f ae /4) is not in "
++                                                "this subset", vaddr,
++                                                consumed(&c)));
++            if (adigit == 5)
++                return err(OPCODE, diag.at_insn("xrstor (0f ae /5) is not in "
++                                                "this subset", vaddr,
++                                                consumed(&c)));
++            if (adigit == 6)
++                return err(OPCODE, diag.at_insn("xsaveopt (0f ae /6) is not in "
++                                                "this subset", vaddr,
++                                                consumed(&c)));
++            return err(OPCODE, diag.at_insn("clflush (0f ae /7) is not in this "
++                                            "subset", vaddr, consumed(&c)));
+         }
+         if (op2 == 0xaf) {
+             /* imul r, r/m: the two-operand form; AUX stays K_NONE. */
+diff -ruN base/src/x64/decode/tests.c6 fixed/src/x64/decode/tests.c6
+--- base/src/x64/decode/tests.c6	2026-12-08 02:09:44.900513222 +0800
++++ fixed/src/x64/decode/tests.c6	2026-12-08 02:25:25.117523371 +0800
+@@ -1005,3 +1005,166 @@
+         i++;
+     }
+ }
++
++/* The four memory members of the 0F AE group that this subset implements, in
++ * the spellings a real program uses. `mem` is checked for kind, size and the
++ * addressing the encoding asked for: /0 fxsave and /1 fxrstor are 512-byte
++ * areas (decoded at the 16-byte chunk width, because Operand.size is a u8),
++ * /2 ldmxcsr and /3 stmxcsr are one m32 word. REX.R is part of the /digit and
++ * must be ignored (`44 0f ae 00` is still fxsave), REX.B/REX.X extend the base
++ * and index like any memory operand, and 0x64/0x65 reach it as a segment
++ * override -- the four forms differ only in the ModRM row and /digit. */
++static int fxsave_case(u8[:] code, int mnem, u8 seg, u8 size, u32 len, int base)
++{
++    Insn ins = {0};
++    decode(code, 0, 0x404000, &ins) catch ex {
++        return base;
++    };
++    if (ins.len != len)
++        return base + 1;
++    if (ins.mnem != mnem)
++        return base + 2;
++    if (ins.dst.kind != (int)x64.decode.K_MEM || ins.dst.size != size)
++        return base + 3;
++    if (ins.seg != seg)
++        return base + 4;
++    return 0;
++}
++
++test "0f ae 组：/0 /1 /2 /3 的访存拼写（SIB/disp8/RIP 相对/REX/段前缀）" {
++    /* fxsave 0x40(%rsp): SIB with disp8, the shape uya-agent's resolver uses
++     * (0f ae 44 24 40) and the one the direct fixture writes. */
++    u8 f1[5] = {0x0f, 0xae, 0x44, 0x24, 0x40};
++    u8[:] v1 = {f1, 5};
++    if (fxsave_case(v1, (int)x64.decode.M_X87, 0, 16, 5, 10) != 0)
++        return err(10, "fxsave 0x40(%rsp) is 0f ae /0 with an m512 operand");
++    /* fxrstor 0x40(%rsp) */
++    u8 f2[5] = {0x0f, 0xae, 0x4c, 0x24, 0x40};
++    u8[:] v2 = {f2, 5};
++    if (fxsave_case(v2, (int)x64.decode.M_X87, 0, 16, 5, 20) != 0)
++        return err(20, "fxrstor 0x40(%rsp) is 0f ae /1");
++    /* %gs:fxsave 0x40(%rsp) and %fs:fxrstor (%rax) */
++    u8 f3[6] = {0x65, 0x0f, 0xae, 0x44, 0x24, 0x40};
++    u8[:] v3 = {f3, 6};
++    if (fxsave_case(v3, (int)x64.decode.M_X87, 2, 16, 6, 30) != 0)
++        return err(30, "the 0x65 segment override reaches fxsave's operand");
++    u8 f4[4] = {0x64, 0x0f, 0xae, 0x08};
++    u8[:] v4 = {f4, 4};
++    if (fxsave_case(v4, (int)x64.decode.M_X87, 1, 16, 4, 40) != 0)
++        return err(40, "the 0x64 segment override reaches fxrstor's operand");
++    /* REX.B extends the base: 41 0f ae 00 = fxsave (%r8), 41 0f ae 0f =
++     * fxrstor (%r15). REX.R is the /digit and must be ignored: 44 0f ae 00 is
++     * still fxsave (%rax), not /8. */
++    u8 f5[4] = {0x41, 0x0f, 0xae, 0x00};
++    u8[:] v5 = {f5, 4};
++    if (fxsave_case(v5, (int)x64.decode.M_X87, 0, 16, 4, 50) != 0)
++        return err(50, "REX.B extends the base of fxsave");
++    u8 f6[4] = {0x41, 0x0f, 0xae, 0x0f};
++    u8[:] v6 = {f6, 4};
++    if (fxsave_case(v6, (int)x64.decode.M_X87, 0, 16, 4, 60) != 0)
++        return err(60, "REX.B extends the base of fxrstor");
++    u8 f7[4] = {0x44, 0x0f, 0xae, 0x00};
++    u8[:] v7 = {f7, 4};
++    if (fxsave_case(v7, (int)x64.decode.M_X87, 0, 16, 4, 70) != 0)
++        return err(70, "REX.R is part of the /digit and cannot change the row");
++    /* A RIP-relative area: the address is base+len+disp, the same rule every
++     * other memory operand follows. */
++    u8 f8[9] = {0x0f, 0xae, 0x05, 0x40, 0x00, 0x00, 0x00, 0x90, 0x90};
++    u8[:] v8 = {f8, 7};
++    Insn rip = {0};
++    x64.decode.decode(v8, 0, 0x404100, &rip) catch ex {
++        return err(80, "a RIP-relative fxsave must decode");
++    };
++    if (rip.dst.kind != (int)x64.decode.K_MEM || !rip.dst.rip || rip.dst.disp != 0x40
++        || rip.len != 7)
++        return err(81, "the RIP-relative fxsave keeps its displacement");
++    /* ldmxcsr/stmxcsr are the m32 pair of the same row, and REX.W does not
++     * widen them: 48 0f ae 1c 24 still stores four bytes. */
++    u8 m1[5] = {0x0f, 0xae, 0x14, 0x24, 0x00};
++    u8[:] vm1 = {m1, 4};
++    if (fxsave_case(vm1, (int)x64.decode.M_LDMXCSR, 0, 4, 4, 90) != 0)
++        return err(90, "ldmxcsr (%rsp) takes one m32");
++    u8 m2[5] = {0x48, 0x0f, 0xae, 0x1c, 0x24};
++    u8[:] vm2 = {m2, 5};
++    if (fxsave_case(vm2, (int)x64.decode.M_STMXCSR, 0, 4, 5, 100) != 0)
++        return err(100, "REX.W does not widen stmxcsr: the operand stays m32");
++    u8 m3[7] = {0x65, 0x48, 0x0f, 0xae, 0x5c, 0x24, 0x2c};
++    u8[:] vm3 = {m3, 7};
++    if (fxsave_case(vm3, (int)x64.decode.M_STMXCSR, 2, 4, 7, 110) != 0)
++        return err(110, "%gs:stmxcsr 0x2c(%rsp) keeps the segment override");
++}
++
++test "0f ae 组：/4../7 各自按名字拒绝，mod=3 的 /0../4 是 #UD" {
++    /* Four extended-state/cache members, four names: a survey of a whole image
++     * must be able to tell xsave from xrstor from xsaveopt from clflush, which
++     * one "unsupported 0f ae form" could not. Each refusal still carries the
++     * address and the bytes. */
++    u8 xs[3] = {0x0f, 0xae, 0x20};      /* xsave (%rax) */
++    u8[:] v1 = {xs, 3};
++    if (expect_0fae_named(v1, 0x401000, (int)x64.decode.OPCODE) != 0)
++        return err(10, "xsave is a named OPCODE refusal");
++    Insn i1 = {0};
++    decode(v1, 0, 0x401000, &i1) catch ex {
++        if (ex.msg == 0 || strstr(ex.msg, "xsave") == 0)
++            return err(11, "the refusal names xsave");
++        goto xsave_ok;
++    };
++    return err(12, "xsave must not decode");
++xsave_ok:
++    u8 xr[3] = {0x0f, 0xae, 0x28};      /* xrstor (%rax) */
++    u8[:] v2 = {xr, 3};
++    Insn i2 = {0};
++    decode(v2, 0, 0x401000, &i2) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "xrstor") == 0)
++            return err(20, "the refusal names xrstor");
++        goto xrstor_ok;
++    };
++    return err(21, "xrstor must not decode");
++xrstor_ok:
++    u8 xo[3] = {0x0f, 0xae, 0x30};      /* xsaveopt (%rax) */
++    u8[:] v3 = {xo, 3};
++    Insn i3 = {0};
++    decode(v3, 0, 0x401000, &i3) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "xsaveopt") == 0)
++            return err(30, "the refusal names xsaveopt");
++        goto xsaveopt_ok;
++    };
++    return err(31, "xsaveopt must not decode");
++xsaveopt_ok:
++    u8 cl[3] = {0x0f, 0xae, 0x38};      /* clflush (%rax) */
++    u8[:] v4 = {cl, 3};
++    Insn i4 = {0};
++    decode(v4, 0, 0x401000, &i4) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "clflush") == 0)
++            return err(40, "the refusal names clflush");
++        goto clflush_ok;
++    };
++    return err(41, "clflush must not decode");
++clflush_ok:
++    /* The register forms of /0../4 are a different failure: those instructions
++     * have no register operand at all, so mod=3 is #UD, and the refusal says
++     * so instead of claiming a missing feature. `0f ae f8` is the same ModRM
++     * byte with the fence row's /7, which is why the row and the digit are
++     * both needed. */
++    u8 r0[3] = {0x0f, 0xae, 0xc0};      /* mod=3 /0 */
++    u8[:] v5 = {r0, 3};
++    Insn i5 = {0};
++    decode(v5, 0, 0x401000, &i5) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "#UD") == 0)
++            return err(50, "mod=3 /0 is #UD and says so");
++        goto reg_ok;
++    };
++    return err(51, "mod=3 /0 must not decode");
++reg_ok:
++    u8 r1[3] = {0x0f, 0xae, 0xe0};      /* mod=3 /4 */
++    u8[:] v6 = {r1, 3};
++    Insn i6 = {0};
++    decode(v6, 0, 0x401000, &i6) catch ex {
++        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "#UD") == 0)
++            return err(60, "mod=3 /4 is #UD and says so");
++        goto reg4_ok;
++    };
++    return err(61, "mod=3 /4 must not decode");
++reg4_ok:
++    return 0;
++}
+diff -ruN base/src/x64/wasm/lower.c6 fixed/src/x64/wasm/lower.c6
+--- base/src/x64/wasm/lower.c6	2026-12-08 02:09:44.901513220 +0800
++++ fixed/src/x64/wasm/lower.c6	2026-12-08 02:36:37.769417422 +0800
+@@ -1070,7 +1070,7 @@
+ /* Range-check the guest address already held in WL_TMP: a load/store helper
+  * calls this after wl_addr/wl_addr_into_tmp, and wl_guard is the stack form on
+  * top of it. */
+-static void!error wl_guard_tmp(WModule *m, WLower *l, u8 width)
++static void!error wl_guard_tmp(WModule *m, WLower *l, u32 width)
+ {
+     try w_op_local_get(m, (u32)WL_TMP);
+     try w_op_i64_const(m, (i64)(l->mem_limit - (u64)width));
+@@ -1106,7 +1106,7 @@
+  * cached row can never contradict the table, and a cache miss always re-runs
+  * the full search. Width is a compile-time 1/2/4/8 here, so `width > 0` folds
+  * away; the dynamic-width form (syscall buffers) enters through __w_xlate. */
+-static void!error wl_soft_xlate_tmp(WModule *m, WLower *l, u8 width)
++static void!error wl_soft_xlate_tmp(WModule *m, WLower *l, u32 width)
+ {
+     /* off = addr - CUR_BASE, parked in WL_TMP3: wl_store keeps the value it is
+      * about to store in WL_TMP2, so this slot must never be borrowed. */
+@@ -1137,8 +1137,14 @@
+ }
+ 
+ /* The one entry point every access uses: the 1:1 range check in the default
+- * shape, the window translation in --soft-mmu. */
+-static void!error wl_xlate_tmp(WModule *m, WLower *l, u8 width)
++ * shape, the window translation in --soft-mmu.
++ *
++ * `width` is a u32 rather than the u8 every ordinary access needs because
++ * fxsave/fxrstor take one 512-byte memory area: the whole area is validated
++ * before the first byte is written, so a partially mapped image faults without
++ * leaving half a state behind (XM_IMAGE, and the note in wl_x87). Every other
++ * caller passes 1, 2, 4, 8 or 16. */
++static void!error wl_xlate_tmp(WModule *m, WLower *l, u32 width)
+ {
+     if (!l->soft_mmu)
+         return wl_guard_tmp(m, l, width);
+@@ -1146,7 +1152,7 @@
+ }
+ 
+ /* Range-check the address on top of the stack, leaving it in WL_TMP. */
+-static void!error wl_guard(WModule *m, WLower *l, u8 width)
++static void!error wl_guard(WModule *m, WLower *l, u32 width)
+ {
+     try w_op_local_set(m, (u32)WL_TMP);
+     return wl_xlate_tmp(m, l, width);
+@@ -5077,6 +5083,26 @@
+     return w_op_simd_imm128(m, (u32)WS_V128_CONST, z);
+ }
+ 
++/* Trap when the guest address in WL_TMP is not 16-byte aligned: reason 6, the
++ * runtime's own "misaligned SSE memory operand". Three instructions have this
++ * architectural rule -- the aligned SSE moves and bitwise forms (wl_sse_mem
++ * below) and fxsave/fxrstor (0f ae /0,/1), whose 512-byte area the ISA requires
++ * to be 16-byte aligned and raises #GP(0) otherwise -- and they all raise the
++ * same reason, so the check lives in one place. It runs *before* the window
++ * translation, which is the order the hardware faults in: alignment is decided
++ * before any byte of the area is touched. */
++static void!error wl_align16_tmp(WModule *m, WLower *l)
++{
++    try w_op_local_get(m, (u32)WL_TMP);
++    try w_op_i64_const(m, 15);
++    try w_op(m, WOP_I64_AND);
++    try w_op_i64_const(m, 0);
++    try w_op(m, WOP_I64_NE);
++    try w_op_if(m, (u8)WT_VOID);
++    try wl_trap(m, l, (u32)WT_ALIGN);
++    return w_op_end(m);
++}
++
+ /* Push the guest address of an SSE memory operand into WL_TMP, translated to a
+  * host offset. `aligned` adds the legacy #GP(0) check -- reason 6, the runtime's
+  * own "misaligned SSE memory operand" -- which the aligned forms (movaps,
+@@ -5087,16 +5113,8 @@
+ {
+     try wl_set_rip(m, ins->addr);
+     try wl_addr_into_tmp(m, ins, op, ins->seg);
+-    if (aligned) {
+-        try w_op_local_get(m, (u32)WL_TMP);
+-        try w_op_i64_const(m, 15);
+-        try w_op(m, WOP_I64_AND);
+-        try w_op_i64_const(m, 0);
+-        try w_op(m, WOP_I64_NE);
+-        try w_op_if(m, (u8)WT_VOID);
+-        try wl_trap(m, l, (u32)WT_ALIGN);
+-        try w_op_end(m);
+-    }
++    if (aligned)
++        try wl_align16_tmp(m, l);
+     return wl_xlate_tmp(m, l, width);
+ }
+ 
+@@ -6296,9 +6314,16 @@
+  * The three state words
+  *
+  * cw is stored masked to 0x1f3f, exactly like the IR model (x64.lower.x87's
+- * x87_fldcw): bit 6 is forced to 1 on every load and the reserved bits read back
+- * zero, so `fldcw; fnstcw` round-trips the way the architecture specifies
+- * (tests/fixtures/x87ctl.c pins it).
++ * x87_fldcw): the reserved bits read back zero. fxrstor loads it as
++ * `(v & 0x1f3f) | 0x0040`, adding the bit the architecture forces to 1 on every
++ * control-word load, because that is what the probed hardware does (`fldcw
++ * 0x003f` reads back 0x007f, `fldcw 0xffff` reads back 0x1f7f) and an image
++ * whose cw@0 came back without bit 6 would be a field silently dropped. fldcw
++ * and fldenv still store `v & 0x1f3f` without that bit; closing the two of them
++ * as well is a pre-existing deviation this slice leaves alone (it would emit
++ * bytes in every program that loads a control word, which no fxsave/fxrstor
++ * slice should do), and docs/x64lang-direct-d3-plan.md 9f.10 names it so the
++ * slice that owns the control word picks it up.
+  *
+  * sw keeps the exception flags (sticky: they accumulate until fnclex, which is
+  * what the hardware does and what the IR model's x87_sw_or does for the
+@@ -6331,25 +6356,44 @@
+  * are exact, so no fixture can tell the two backends apart.
+  *
+  * ---------------------------------------------------------------------------
++ * The 512-byte FXSAVE image
++ *
++ * fxsave (0f ae /0) and fxrstor (0f ae /1) are the only two forms in this
++ * subset that carry the *whole* FP state across a single instruction, and the
++ * image is written field by field from the model's own state: cw@0, sw@2, the
++ * abridged tag word@4, FOP@6, FIP@8, FDP@16, mxcsr@24, mxcsr_mask@28, ST(i) at
++ * 32+16i in *logical* order with the six bytes past the ten-byte payload zeroed,
++ * and XMM(i) at 160+16i (docs/semantics.md 2.12). The two words that make it a
++ * real image rather than a sketch -- mxcsr@24 and the sixteen XMM slots -- are
++ * live: mxcsr@24 is WG_MXCSR, the same word ldmxcsr/stmxcsr move and fxrstor
++ * loads back, and the XMM slots come from the emitted register file, which is a
++ * v128 local per register. That is why the image is emitted *inline* in the
++ * calling function (wl_x87) instead of from a helper: a helper function cannot
++ * see the caller's v128 locals, and half an image would be worse than a named
++ * refusal.
++ *
++ * What the image cannot carry is written as zero *by the same rule the IR
++ * chain uses*: FOP/FIP/FDP name the last x87 instruction, which neither backend
++ * tracks (gap 1 of semantics.md 2.12), and bytes 416..511 are the XSAVE
++ * extended area, which legacy FXSAVE does not touch on hardware either, so this
++ * lowering leaves them exactly as the guest had them (gap 4). No field is
++ * silently dropped: every other byte is either the model's state or the
++ * architecture's constant (mxcsr_mask = 0x0000ffff).
++ *
++ * ---------------------------------------------------------------------------
+  * What is refused, and why
+  *
+- * Two forms are refused by name, with the same diagnostic every other refusal
++ * One form is refused by name, with the same diagnostic every other refusal
+  * uses (address, raw bytes, mnemonic, " unsupported by the direct backend"):
++ * the transcendental group (f2xm1, fyl2x, fptan, fpatan, fxtract, fprem1,
++ * fdecstp, fincstp, fprem, fyl2xp1, fsqrt, fsincos, frndint, fscale, fsin,
++ * fcos -- the D9 F0..FF block). Each is either a multi-step approximation
++ * (sin/cos/atan/2^x) or changes the stack pointer in a way nothing else in the
++ * model needs. Nothing in the covered corpus executes one, and an approximation
++ * invented here would be a semantic lie the differential fixtures could not
++ * see.
+  *
+- *   - the transcendental group (f2xm1, fyl2x, fptan, fpatan, fxtract, fprem1,
+- *     fdecstp, fincstp, fprem, fyl2xp1, fsqrt, fsincos, frndint, fscale, fsin,
+- *     fcos -- the D9 F0..FF block). Each is either a multi-step approximation
+- *     (sin/cos/atan/2^x) or changes the stack pointer in a way nothing else in
+- *     the model needs. Nothing in the covered corpus executes one, and an
+- *     approximation invented here would be a semantic lie the differential
+- *     fixtures could not see.
+- *   - fxsave/fxrstor: the 512-byte image holds the whole x87 stack *and* the
+- *     sixteen XMM registers, which live in v128 locals of the calling function
+- *     and are not addressable from a helper function. Half an image would be
+- *     worse than a named refusal.
+- *
+- * Those are the only refusals left. Every other form the decoder produces for
+- * 0xd8..0xdf is lowered here.
++ * Every other form the decoder produces for 0xd8..0xdf is lowered here.
+  */
+ 
+ /* ------------------------------------------------------------------ state */
+@@ -6369,6 +6413,14 @@
+     XM_END = 0xa00,
+ };
+ 
++/* The FXSAVE/FXRSTOR image: 512 bytes that must be 16-byte aligned. It is one
++ * access for the window probe, so the whole area is translated before the first
++ * byte is written (see wl_xlate_tmp, whose width is a u32 for exactly this
++ * one caller: every other access in this file is 1, 2, 4, 8 or 16 bytes). */
++enum X87Image {
++    XM_IMAGE = 512,
++};
++
+ /* The class of a payload. The values are private to this file; nothing
+  * serialises them. They are the same seven cases x64.lower.x87arith models. */
+ enum X87ClassCode {
+@@ -8599,6 +8651,189 @@
+     return 0;
+ }
+ 
++/* ---- the 512-byte FXSAVE image (0f ae /0, /1) --------------------------
++ *
++ * fxsave/fxrstor are the one pair of instructions in this subset whose operand
++ * is the whole FP state. The image is the legacy 512-byte one, field by field
++ * from the model's own state, and every field is either the model's or the
++ * architecture's constant -- nothing is zeroed to make the image look complete
++ * (docs/semantics.md 2.12 is the one statement both backends answer to):
++ *
++ *    0  fcw      2  fsw      4  ftw(abridged, one bit per physical register)
++ *    6  fop = 0  8  fip = 0  16 fdp = 0      (the model tracks no last insn)
++ *   24  mxcsr = the live WG_MXCSR word, the same one ldmxcsr/stmxcsr move
++ *   28  mxcsr_mask = 0x0000ffff
++ *   32 + 16i  ST(i), logical order, six zero bytes past the ten-byte payload
++ *  160 + 16i  XMM(i), from the emitted register file
++ *  416..511   untouched: the XSAVE extended area, which legacy FXSAVE does not
++ *             write on hardware either
++ *
++ * The two words that make the image live rather than a sketch are mxcsr@24 and
++ * the sixteen XMM slots, and both are read/written where they actually live:
++ * the MXCSR module global and the per-register v128 locals. That is why this is
++ * inline in wl_x87 and not a helper -- a helper function cannot reach the
++ * caller's v128 locals, which is exactly why this pair used to be refused.
++ *
++ * The area is one access: the 16-byte alignment rule first (a misaligned area
++ * is #GP(0), reason 6, before any byte is touched), then one window probe for
++ * all 512 bytes, so a partially mapped image faults with nothing written. */
++
++/* The low 32 bits of `t` at WL_TMP + off (the image's mxcsr fields). */
++static void!error xw_st32_off(WModule *m, u32 t, u64 off)
++{
++    try xw_i(m, WL_TMP);
++    try xw_o(m, WOP_I32_WRAP_I64);
++    try xw_i(m, t);
++    try xw_o(m, WOP_I32_WRAP_I64);
++    return w_op_store(m, WOP_I32_STORE, 0, off);
++}
++
++/* t = the zero-extended 32-bit word at WL_TMP + off. */
++static void!error xw_ld32_off(WModule *m, u32 t, u64 off)
++{
++    try xw_i(m, WL_TMP);
++    try xw_o(m, WOP_I32_WRAP_I64);
++    try w_op_load(m, WOP_I32_LOAD, 0, off);
++    try xw_o(m, WOP_I64_EXTEND_I32_U);
++    return xw_s(m, t);
++}
++
++/* 0f ae /0  fxsave m512. WL_TMP carries the translated image address. */
++static void!error xw_fxsave(WModule *m, WLower *l, WInsn *ins)
++{
++    try xw_mem_addr(m, l, ins);
++    try wl_align16_tmp(m, l);
++    try wl_xlate_tmp(m, l, (u32)XM_IMAGE);
++    /* The first eight bytes are one store: cw@0, sw@2, the abridged tag word@4
++     * and three zero bytes -- byte 5 is the reserved byte after the tag word
++     * and bytes 6..7 are FOP, which names the last x87 instruction's opcode and
++     * is therefore 0 (semantics.md 2.12, gap 1). The hardware writes all eight
++     * of them, so the image has to as well: a byte left at whatever the guest
++     * had there would be a field silently dropped. */
++    try xw_ldc(m, (u64)XM_CW, WL_X0);
++    try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 0xffff);
++    try xw_ldc(m, (u64)XM_SW, WL_X1);
++    try xw_bink(m, WOP_I64_AND, WL_X1, WL_X1, 0xffff);
++    try xw_bink(m, WOP_I64_SHL, WL_X1, WL_X1, 16);
++    try xw_bin(m, WOP_I64_OR, WL_X0, WL_X0, WL_X1);
++    /* The abridged tag word: one bit per *physical* register, 1 = not empty,
++     * which is what the surveyed hardware writes (probed: fninit + fld1 + fldz
++     * leaves TOP 6 and the hardware's byte is 0xc0). */
++    try xw_ldc(m, (u64)XM_TW, WL_X1);
++    try xw_zero(m, WL_X2);
++    u32 i = 0;
++    while (i < 8) {
++        try xw_bink(m, WOP_I64_SHR_U, WL_X3, WL_X1, (i64)(2 * i));
++        try xw_bink(m, WOP_I64_AND, WL_X3, WL_X3, 3);
++        try xw_cmpk(m, WOP_I64_NE, WL_X4, WL_X3, (i64)XT_EMPTY);
++        try xw_bink(m, WOP_I64_SHL, WL_X5, WL_X4, (i64)i);
++        try xw_bin(m, WOP_I64_OR, WL_X2, WL_X2, WL_X5);
++        i++;
++    }
++    try xw_bink(m, WOP_I64_SHL, WL_X2, WL_X2, 32);
++    try xw_bin(m, WOP_I64_OR, WL_X0, WL_X0, WL_X2);
++    try xw_st_off(m, WL_X0, 0, 8);
++    /* fip@8 and fdp@16 name the last x87 instruction's address and its memory
++     * operand; the model tracks neither and writes zeros (gap 1). */
++    try xw_zero(m, WL_X0);
++    try xw_st_off(m, WL_X0, 8, 8);
++    try xw_st_off(m, WL_X0, 16, 8);
++    /* mxcsr@24 = the live word; mxcsr_mask@28 = the model's 0x0000ffff. */
++    try w_op_global_get(m, (u32)WG_MXCSR);
++    try xw_s(m, WL_X0);
++    try xw_st32_off(m, WL_X0, 24);
++    try xw_k(m, 0xffff);
++    try xw_s(m, WL_X0);
++    try xw_st32_off(m, WL_X0, 28);
++    /* ST(i) at 32 + 16i in *logical* order: slot i is ST(i), which the XF_PHYS
++     * helper resolves through the live TOP. The six bytes past the ten-byte
++     * payload are zeroed first, so the whole slot is written even though the
++     * model only holds the 80 bits. */
++    i = 0;
++    while (i < 8) {
++        try xw_physk(m, l, (i64)i, WL_X0);
++        try xw_ld(m, WL_X0, 0, WL_X1);
++        try xw_ldse(m, WL_X0, WL_X2);
++        try xw_zero(m, WL_X3);
++        try xw_st_off(m, WL_X3, 32 + 16 * i + 8, 8);
++        try xw_st_off(m, WL_X1, 32 + 16 * i, 8);
++        try xw_st_off(m, WL_X2, 32 + 16 * i + 8, 2);
++        i++;
++    }
++    /* XMM(0..15) at 160 + 16i from the live register file (the v128 locals the
++     * SSE lowering owns, spilled to the XMM block only across a call). */
++    i = 0;
++    while (i < 16) {
++        try wl_push_tmp(m);
++        try wl_xmm_get(m, (u8)i);
++        try w_op_simd_mem(m, (u32)WS_V128_STORE, 0, 160 + 16 * i);
++        i++;
++    }
++    return 0;
++}
++
++/* 0f ae /1  fxrstor m512. The inverse of xw_fxsave, in the order the
++ * architecture implies: mxcsr and the two control words first (so the new TOP is
++ * in place before a single payload is placed), then the eight logical slots into
++ * (new TOP + i) & 7, then the sixteen XMM registers. */
++static void!error xw_fxrstor(WModule *m, WLower *l, WInsn *ins)
++{
++    try xw_mem_addr(m, l, ins);
++    try wl_align16_tmp(m, l);
++    try wl_xlate_tmp(m, l, (u32)XM_IMAGE);
++    /* mxcsr@24 goes into the live word exactly as ldmxcsr would load it --
++     * unmasked, so fxsave -> fxrstor is the identity on MXCSR, and the FXSAVE
++     * image and ldmxcsr/stmxcsr agree by construction rather than by a shared
++     * constant. */
++    try xw_ld32_off(m, WL_X0, 24);
++    try xw_i(m, WL_X0);
++    try w_op_global_set(m, (u32)WG_MXCSR);
++    /* cw@0 masked like fldcw (bit 6 forced, reserved bits dropped) and sw@2
++     * masked like fldenv (the low fifteen bits). */
++    try xw_ld_off(m, WL_X0, 0, 2, 0);
++    try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 0x1f3f);
++    try xw_bink(m, WOP_I64_OR, WL_X0, WL_X0, 0x0040);
++    try xw_stc(m, (u64)XM_CW, WL_X0);
++    try xw_ld_off(m, WL_X0, 2, 2, 0);
++    try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 0x7f7f);
++    try xw_stc(m, (u64)XM_SW, WL_X0);
++    /* The abridged tag word at 4 says only "occupied" or "empty", one bit per
++     * physical register. An occupied slot's two-bit code is the *class of the
++     * payload just loaded* (a restored denormal comes back tagged special, not
++     * valid), which is the hardware rule the IR chain probed and this backend
++     * reproduces bit for bit. */
++    try xw_ld_off(m, WL_X7, 4, 1, 0);
++    try xw_zero(m, WL_X3);
++    u32 i = 0;
++    while (i < 8) {
++        try xw_physk(m, l, (i64)i, WL_X0);
++        try xw_ld_off(m, WL_X1, 32 + 16 * i, 8, 0);
++        try xw_ld_off(m, WL_X2, 32 + 16 * i + 8, 2, 0);
++        try xw_st(m, WL_X0, 0, WL_X1);
++        try xw_st(m, WL_X0, 8, WL_X2);
++        /* p = (slot - XM_SLOT) >> 4: the *physical* number the abridged word
++         * indexes, which is what makes a rotated stack come back rotated. */
++        try xw_bink(m, WOP_I64_SHR_U, WL_X4, WL_X0, 4);
++        try xw_bink(m, WOP_I64_AND, WL_X4, WL_X4, 7);
++        try xw_bin(m, WOP_I64_SHR_U, WL_X5, WL_X7, WL_X4);
++        try xw_bink(m, WOP_I64_AND, WL_X5, WL_X5, 1);
++        try xw_class(m, l, WL_X0, WL_X6);
++        try xw_tagof(m, WL_TMP2, WL_X6, WL_SSE, WL_SSE2);
++        try xw_selk2(m, WL_TMP2, WL_X5, WL_TMP2, (i64)XT_EMPTY);
++        try xw_tagput(m, WL_X3, WL_X4, WL_TMP2, WL_TMP3, WL_SSE, WL_SSE2);
++        i++;
++    }
++    try xw_stc(m, (u64)XM_TW, WL_X3);
++    i = 0;
++    while (i < 16) {
++        try wl_push_tmp(m);
++        try w_op_simd_mem(m, (u32)WS_V128_LOAD, 0, 160 + 16 * i);
++        try wl_xmm_put(m, (u8)i);
++        i++;
++    }
++    return 0;
++}
++
+ /* The x87 lowering. Every form either computes exactly in the model
+  * src/x64/wasm/x87.c6 describes or is the named refusal wl_unsupported prints;
+  * nothing is approximated. */
+@@ -9009,11 +9244,9 @@
+         return xw_pop(m, l);
+     }
+     case (u32)WX87_FXSAVE:
++        return xw_fxsave(m, l, ins);
+     case (u32)WX87_FXRSTOR:
+-        /* The named refusals (README.md, "Default backend: direct wasm32"):
+-         * fxsave/fxrstor read and write the architectural 512-byte image, which
+-         * this model does not keep. */
+-        return err(UNSUPPORTED, wl_unsupported(ins));
++        return xw_fxrstor(m, l, ins);
+     }
+     return err(UNSUPPORTED, wl_unsupported(ins));
+ }
+diff -ruN base/src/x64/wasm/module.c6 fixed/src/x64/wasm/module.c6
+--- base/src/x64/wasm/module.c6	2026-12-08 02:09:44.902513217 +0800
++++ fixed/src/x64/wasm/module.c6	2026-12-08 02:23:45.170698857 +0800
+@@ -4277,21 +4277,18 @@
+ }
+ 
+ test "整程序发射：子集外指令是按地址、字节和名字报的编译错误" {
+-    /* 0f ae /0 is x87 `fxsave`: the decoder models it (M_X87, X87_FXSAVE) and
+-     * the direct backend refuses it by name, because it reads the
+-     * architectural 512-byte x87 image this model does not keep. The fixture
+-     * is deliberately outside every scheduled slice: the S4 series owns the
+-     * d9 f0..ff transcendental group and nothing else (S4a f2xm1; S4a'
+-     * fsqrt/fscale/frndint/fprem/fprem1/fxtract/fdecstp/fincstp; S4b
+-     * fyl2x/fyl2xp1; S4c fpatan; S4d fsin/fcos/fsincos/fptan), while
+-     * fxsave/fxrstor are the 0f ae image group. The earlier fixtures
+-     * (d8 c1 fadd, d9 e8 fld1, then d9 f0 f2xm1) were each taken away by the
+-     * slice that lowered them. A slice that makes fxsave/fxrstor liftable
+-     * MUST move the fixture to another decoder-modelled refusal and say so in
+-     * the plan, never weaken or delete this test. The refusal has to name the
+-     * address, the bytes and the instruction, never skip them, and be the
+-     * line wm_unsupported_line() hands the CLI. */
+-    u8 code[3] = {0x0f, 0xae, 0x00};
++    /* 0f 31 is `rdtsc`: the decoder models it (M_RDTSC) and the direct backend
++     * refuses it by name, because a timestamp counter is host state this model
++     * has no honest value for. The fixture was 0f ae /0 (fxsave) until the S6d
++     * slice lowered fxsave/fxrstor; the note that slice carried is kept here,
++     * because it is the rule for the next slice too: the fixture is
++     * deliberately outside every scheduled slice (the S4 series owns the
++     * d9 f0..ff transcendental group and nothing else), and a slice that makes
++     * *this* form liftable MUST move the fixture to another decoder-modelled
++     * refusal and say so in the plan, never weaken or delete this test. The
++     * refusal has to name the address, the bytes and the instruction, never
++     * skip them, and be the line wm_unsupported_line() hands the CLI. */
++    u8 code[3] = {0x0f, 0x31, 0x90};
+     u8[:] view = {code, 3};
+     WDirectStats st = {0};
+     char msg[192] = {0};
+@@ -4300,16 +4297,16 @@
+         return err(1, "an unlowered instruction was accepted");
+     if (strstr(msg, "0x0000000000401000") == 0)
+         return err(2, "the refusal does not carry the instruction's address");
+-    if (strstr(msg, "[0f ae 00]") == 0)
++    if (strstr(msg, "[0f 31]") == 0)
+         return err(3, "the refusal does not carry the opcode bytes");
+-    if (strstr(msg, "x87 unsupported") == 0)
++    if (strstr(msg, "rdtsc unsupported") == 0)
+         return err(4, "the refusal is not the direct backend's diagnostic");
+     /* The CLI reads the full line back from the lowering's own buffer: c6's
+      * err() message is bounded at 64 bytes, and a refusal whose encoding plus
+      * mnemonic is longer (the CLI prefixes the input path too) would be cut. */
+     const char *line = wm_unsupported_line();
+     if (strcmp(line,
+-               "0x0000000000401000 [0f ae 00] x87 unsupported by the direct backend")
++               "0x0000000000401000 [0f 31] rdtsc unsupported by the direct backend")
+             != 0)
+         return err(5, "the CLI line is not the lowering's diagnostic");
+     if (st.unsupported != 1)
+diff -ruN base/tests/fixtures/fxsavedirect.c fixed/tests/fixtures/fxsavedirect.c
+--- base/tests/fixtures/fxsavedirect.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed/tests/fixtures/fxsavedirect.c	2026-12-08 02:44:54.446315190 +0800
+@@ -0,0 +1,475 @@
++/* fxsavedirect: fxsave/fxrstor and the MXCSR model on the *direct* backend,
++ * from bytes to output.
++ *
++ * tests/fixtures/x87.c is the IR chain's leg for the same 0f ae /0,/1 group and
++ * tests/fixtures/mxcsr.c its leg for ldmxcsr/stmxcsr; this is the direct
++ * backend's leg for both, because the two share one word --
++ * docs/semantics.md 2.12: the FXSAVE image's mxcsr@24 and the word
++ * ldmxcsr/stmxcsr move are the same guest MXCSR, so they agree by construction
++ * rather than by two constants that happen to match.
++ *
++ * What the records pin, in the order they print:
++ *
++ *   - the image's own fields: the first eight bytes (cw@0, sw@2, the abridged
++ *     tag word@4, the reserved byte@5, and fop@6, which is zero -- the model
++ *     writes no last-instruction opcode and the probed hardware writes zero
++ *     there too), mxcsr@24 and mxcsr_mask@28 = 0x0000ffff;
++ *   - the eight ST slots at 32+16i: payload and sign/exponent word, plus the
++ *     six bytes past the ten-byte payload, which must be zero. The stack is
++ *     rotated (eight pushes, one pop) so exactly one slot is *empty*, and the
++ *     payload of an empty slot is architecturally undefined -- the hardware
++ *     keeps the popped value, this backend's pop writes an SNaN-shaped marker
++ *     on purpose (x64/wasm/lower.c6's XF_POP), and neither is observable
++ *     through any instruction. So slot 7 is pinned as *written* (no byte of it
++ *     is still 0xaa), not as a value; the abridged tag word is what says it is
++ *     empty, and that is a record;
++ *   - the image's cw@0 comes back through fxrstor as the architecture loads a
++ *     control word -- `(v & 0x1f3f) | 0x0040`, with bit 6 forced to 1 -- so
++ *     `rtcw` compares the live word `fnstcw` reads after the restore with the
++ *     word the image carried: a model that stored `v & 0x1f3f` returns 0x033f
++ *     for a saved 0x037f and the record says BAD;
++ *   - the sixteen XMM slots at 160+16i: the low half of slot 0, its high half,
++ *     and the low half of slot 15, which pin the base, the stride and that the
++ *     whole 128 bits land in the image;
++ *   - bytes 416..511, the part of the 512-byte area XSAVE would use: the buffer
++ *     is primed with 0xaa, so the count of bytes that changed must be 0. That is
++ *     what "a save must not write what it cannot represent" looks like when it
++ *     is observable;
++ *   - fip@8 and fdp@16 are the one field whose *value* cannot be a record. They
++ *     name the address of the last x87 instruction and of its memory operand;
++ *     the model tracks neither and writes zeros (semantics.md 2.12 gap 1), while
++ *     the hardware writes the real pair, so comparing the value would pin a
++ *     difference instead of a behaviour. What both must do is *write* the field,
++ *     and that is what the record says: after a save into a buffer primed with
++ *     0xaa, no byte of 8..23 is still 0xaa;
++ *   - the round trip: fxsave, then clobber *everything* (fninit plus three
++ *     pushes, all sixteen XMM registers zeroed), then fxrstor, then compare the
++ *     control word, the second save's cw/sw/abridged-tag word, the live MXCSR,
++ *     all seven surviving payloads (in stack order, through the rotated TOP) and
++ *     all sixteen XMM registers;
++ *   - MXCSR through stmxcsr/ldmxcsr: the reset word, a set word, the same word
++ *     inside the image, and the word fxrstor puts back;
++ *   - the FZ/DAZ bits: set them, read them back through stmxcsr, put the image
++ *     through fxsave/fxrstor and read them back again. They are *carried*
++ *     verbatim -- that is all a model that never flushes a denormal can honestly
++ *     promise (semantics.md 2.12.3) -- and the record pins the carrying;
++ *   - the rounding control is not merely carried: with RC=00 cvtsd2si(2.7) is 3
++ *     and with RC=11 it is 2, on the hardware and on the lifted module alike,
++ *     because the direct backend's conversions read the guest's RC out of this
++ *     same word (wl_rc).
++ *
++ * With -DFXS_ALIGN the program is one misaligned fxsave instead: the ISA
++ * requires a 16-byte aligned area, so the access raises #GP(0), which Linux
++ * delivers as SIGSEGV (a native run is reported by the shell as 139) and the
++ * lifted module reports through @__x64_trap as reason 6, exiting 132. The buffer
++ * itself is 16-byte aligned, so the only misaligned thing is the address under
++ * test, and it is computed at run time so nothing can fold it.
++ *
++ * Every record is printed as "tag 0123456789abcdef" or "tag ok"/"tag BAD", and
++ * the exit status is 0 only when all of them pass, so the native run is the
++ * oracle: tests/run.sh's d6_case compares the direct module's stdout and exit
++ * status with it byte for byte. The instructions under test are written as .byte
++ * so the bytes are this file's choice and not gcc's.
++ */
++#define SYS_write 1
++#define SYS_exit 60
++
++static long sys_write(const char *p, unsigned long n)
++{
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"((long)SYS_write), "D"(1L), "S"(p), "d"(n)
++                      : "rcx", "r11", "memory");
++    return ret;
++}
++
++static unsigned long slen(const char *s)
++{
++    unsigned long n = 0;
++    while (s[n] != 0)
++        n++;
++    return n;
++}
++
++static void put(const char *p, unsigned long n)
++{
++    sys_write(p, n);
++}
++
++static void puthex(char *b, unsigned long v)
++{
++    const char *d = "0123456789abcdef";
++    int i;
++    for (i = 0; i < 16; i++)
++        b[i] = d[(v >> (60 - 4 * i)) & 15];
++}
++
++/* "tag <16 hex digits>\n" */
++static void hx(const char *tag, unsigned long v)
++{
++    char b[18];
++    put(tag, slen(tag));
++    puthex(b, v);
++    b[16] = '\n';
++    put(b, 17);
++}
++
++/* "tag <a> <b>\n" -- two words on one line, so a slot's payload and its
++ * sign/exponent word stay one record. */
++static void hx2(const char *tag, unsigned long a, unsigned long b)
++{
++    char buf[40];
++    put(tag, slen(tag));
++    puthex(buf, a);
++    buf[16] = ' ';
++    puthex(buf + 17, b);
++    buf[33] = '\n';
++    put(buf, 34);
++}
++
++static int failures = 0;
++
++static void rec(const char *label, int ok)
++{
++    put(label, slen(label));
++    if (ok) {
++        put(" ok\n", 4);
++    } else {
++        put(" BAD\n", 5);
++        failures++;
++    }
++}
++
++#ifdef FXS_ALIGN
++
++/* The area is 16-byte aligned; the address handed to fxsave is not. The ISA
++ * makes that #GP(0): no partial save, no silent fix-up. */
++static unsigned char buf[64] __attribute__((aligned(16)));
++
++void _start(void)
++{
++    unsigned char *p = buf + 8;
++    __asm__ volatile (".byte 0x0f,0xae,0x02"          /* fxsave (%rdx) */
++                      : : "d"(p) : "memory");
++    /* only reached when the alignment check is missing: then the misaligned
++     * save "worked", and this program says so with a nonzero exit */
++    __asm__ volatile ("syscall" : : "a"((long)SYS_exit), "D"(1L) : "rcx", "r11",
++                      "memory");
++    __builtin_unreachable();
++}
++
++#else
++
++/* The 512-byte image. 16-byte aligned, primed with 0xaa before a save so a
++ * field the save does not write is visible as an untouched byte. */
++static unsigned char img[512] __attribute__((aligned(16)));
++static unsigned char img2[512] __attribute__((aligned(16)));
++
++/* Eight distinct 80-bit payloads: five differ in their low mantissa bits, one
++ * carries a different exponent, one is negative, so a slot-order mistake or a
++ * sign/exponent mix-up cannot survive the round trip. `packed` keeps each entry
++ * ten bytes. */
++struct ext {
++    unsigned long long m;
++    unsigned short se;
++} __attribute__((packed));
++
++static const struct ext vals[8] = {
++    { 0x8000000000000001ULL, 0x3fff },
++    { 0x8000000000000002ULL, 0x3fff },
++    { 0x8000000000000003ULL, 0x3fff },
++    { 0x8000000000000004ULL, 0x3fff },
++    { 0x8000000000000005ULL, 0x3fff },
++    { 0x8000000000000006ULL, 0x3fff },
++    { 0xc000000000000000ULL, 0x4000 },
++    { 0x8000000000000000ULL, 0xbfff },
++};
++
++static unsigned char got[8][10];
++
++static unsigned char xin[16][16];
++static unsigned char xgot[16][16];
++
++/* The guest MXCSR, moved only by the instructions under test. */
++static unsigned int mxword;
++
++static void mx_ldmxcsr(unsigned int w)
++{
++    mxword = w;
++    __asm__ volatile ("ldmxcsr %0" : : "m"(mxword) : "memory");
++}
++
++static unsigned int mx_stmxcsr(void)
++{
++    unsigned int w = 0;
++    __asm__ volatile (".byte 0x0f,0xae,0x1f"          /* stmxcsr (%rdi) */
++                      : : "D"(&w) : "memory");
++    return w;
++}
++
++static void prime(void)
++{
++    int i;
++    for (i = 0; i < 512; i++) {
++        img[i] = 0xaa;
++        img2[i] = 0xaa;
++    }
++}
++
++void _start(void)
++{
++    unsigned long v;
++    unsigned short cw = 0;
++    int i, j;
++
++    /* Keep the tables reachable *by name* from the asm blocks below: a static
++     * that only an asm string names can be dropped by -O1, and then the lea
++     * would not link. */
++    __asm__ volatile ("" : : "m"(vals), "m"(xin), "m"(got), "m"(xgot)
++                      : "memory");
++
++    /* ---- the image layout ------------------------------------------------ */
++    /* One asm block, so nothing the compiler might do to a register can come
++     * between the state being built and the save that has to publish it: a
++     * reset state, eight pushes and one pop (TOP rotates, one physical register
++     * ends up empty and its payload stays stale, which the hardware also keeps
++     * and saves), all sixteen XMM registers from a distinct pattern, then
++     * fxsave. */
++    for (i = 0; i < 16; i++)
++        for (j = 0; j < 16; j++)
++            xin[i][j] = (unsigned char)(i * 37 + j * 11 + 1);
++    prime();
++    __asm__ volatile (
++        "fninit\n\t"
++        "fldt 0(%0)\n\t"
++        "fldt 10(%0)\n\t"
++        "fldt 20(%0)\n\t"
++        "fldt 30(%0)\n\t"
++        "fldt 40(%0)\n\t"
++        "fldt 50(%0)\n\t"
++        "fldt 60(%0)\n\t"
++        "fldt 70(%0)\n\t"
++        "fstp %%st(0)\n\t"
++        "movdqu 0(%1), %%xmm0\n\t"
++        "movdqu 16(%1), %%xmm1\n\t"
++        "movdqu 32(%1), %%xmm2\n\t"
++        "movdqu 48(%1), %%xmm3\n\t"
++        "movdqu 64(%1), %%xmm4\n\t"
++        "movdqu 80(%1), %%xmm5\n\t"
++        "movdqu 96(%1), %%xmm6\n\t"
++        "movdqu 112(%1), %%xmm7\n\t"
++        "movdqu 128(%1), %%xmm8\n\t"
++        "movdqu 144(%1), %%xmm9\n\t"
++        "movdqu 160(%1), %%xmm10\n\t"
++        "movdqu 176(%1), %%xmm11\n\t"
++        "movdqu 192(%1), %%xmm12\n\t"
++        "movdqu 208(%1), %%xmm13\n\t"
++        "movdqu 224(%1), %%xmm14\n\t"
++        "movdqu 240(%1), %%xmm15\n\t"
++        ".byte 0x0f,0xae,0x02\n\t"                /* fxsave (%rdx) */
++        : : "r"(vals), "r"(xin), "d"(img) : "memory");
++    v = 0;
++    for (i = 0; i < 8; i++)
++        v |= ((unsigned long)img[i]) << (8 * i);
++    hx("head", v);                       /* cw, sw, abridged tw, fop */
++    rec("twone", img[4] == 0xfe);        /* exactly the popped register empty */
++    v = 0;
++    for (i = 24; i < 32; i++)
++        v |= ((unsigned long)img[i]) << (8 * (i - 24));
++    hx("mx", v);                         /* mxcsr, mxcsr_mask */
++    v = 0;
++    for (i = 8; i < 24; i++)
++        if (img[i] == 0xaa)
++            v++;
++    hx("fipfdpw", v);                    /* 8..23 written, value not pinned */
++    /* The eight logical slots. */
++    for (i = 0; i < 8; i++) {
++        char tag[4];
++        unsigned long m = 0;
++        unsigned long se;
++        for (j = 0; j < 8; j++)
++            m |= ((unsigned long)img[32 + 16 * i + j]) << (8 * j);
++        se = (unsigned long)img[32 + 16 * i + 8]
++           | ((unsigned long)img[32 + 16 * i + 9] << 8);
++        tag[0] = 's';
++        tag[1] = 't';
++        tag[2] = (char)('0' + i);
++        tag[3] = 0;
++        /* slot 7 is the empty one: its payload is undefined, so only the
++         * occupied slots get a value record */
++        if (i < 7)
++            hx2(tag, m, se);
++    }
++    v = 0;
++    for (i = 0; i < 16; i++)
++        if (img[32 + 16 * 7 + i] == 0xaa)
++            v++;
++    hx("st7w", v);                       /* written, value undefined */
++    /* The six bytes past each ten-byte payload: the model has no such bytes and
++     * must write zeros, not leave 0xaa there. */
++    v = 0;
++    for (i = 0; i < 8; i++)
++        for (j = 10; j < 16; j++)
++            if (img[32 + 16 * i + j] != 0)
++                v++;
++    hx("pad", v);
++    /* The XMM area: slot 0 both halves, slot 15 the low half. */
++    v = 0;
++    for (i = 0; i < 8; i++)
++        v |= ((unsigned long)img[160 + i]) << (8 * i);
++    hx("xmm0", v);
++    v = 0;
++    for (i = 8; i < 16; i++)
++        v |= ((unsigned long)img[160 + i]) << (8 * (i - 8));
++    hx("xmm0hi", v);
++    v = 0;
++    for (i = 0; i < 8; i++)
++        v |= ((unsigned long)img[160 + 16 * 15 + i]) << (8 * i);
++    hx("xmm15", v);
++    /* The XSAVE half of the area: 96 bytes the save must not touch. */
++    v = 0;
++    for (i = 416; i < 512; i++)
++        if (img[i] != 0xaa)
++            v++;
++    hx("tail", v);
++
++    /* ---- the round trip -------------------------------------------------- */
++    /* Clobber every register, restore, and read the whole state back out -- one
++     * block, for the same reason: the restored XMM registers must be read out
++     * before anything else can touch them. The payloads come back through fstpt
++     * in stack order, so the TOP the restore put back is part of what is
++     * tested: the value at ST(0) after the restore must be the value that was
++     * at ST(0) when the image was written. */
++    __asm__ volatile (
++        "fninit\n\t"
++        "fldz\n\t"
++        "fld1\n\t"
++        "fldz\n\t"
++        "pxor %%xmm0, %%xmm0\n\t"
++        "pxor %%xmm1, %%xmm1\n\t"
++        "pxor %%xmm2, %%xmm2\n\t"
++        "pxor %%xmm3, %%xmm3\n\t"
++        "pxor %%xmm4, %%xmm4\n\t"
++        "pxor %%xmm5, %%xmm5\n\t"
++        "pxor %%xmm6, %%xmm6\n\t"
++        "pxor %%xmm7, %%xmm7\n\t"
++        "pxor %%xmm8, %%xmm8\n\t"
++        "pxor %%xmm9, %%xmm9\n\t"
++        "pxor %%xmm10, %%xmm10\n\t"
++        "pxor %%xmm11, %%xmm11\n\t"
++        "pxor %%xmm12, %%xmm12\n\t"
++        "pxor %%xmm13, %%xmm13\n\t"
++        "pxor %%xmm14, %%xmm14\n\t"
++        "pxor %%xmm15, %%xmm15\n\t"
++        ".byte 0x0f,0xae,0x0a\n\t"                /* fxrstor (%rdx) */
++        "fnstcw %0\n\t"
++        ".byte 0x0f,0xae,0x00\n\t"                /* fxsave (%rax) */
++        "lea 0(%1), %%rdi\n\t"
++        "fstpt 0(%%rdi)\n\t"
++        "fstpt 10(%%rdi)\n\t"
++        "fstpt 20(%%rdi)\n\t"
++        "fstpt 30(%%rdi)\n\t"
++        "fstpt 40(%%rdi)\n\t"
++        "fstpt 50(%%rdi)\n\t"
++        "fstpt 60(%%rdi)\n\t"
++        "movdqu %%xmm0, 0(%2)\n\t"
++        "movdqu %%xmm1, 16(%2)\n\t"
++        "movdqu %%xmm2, 32(%2)\n\t"
++        "movdqu %%xmm3, 48(%2)\n\t"
++        "movdqu %%xmm4, 64(%2)\n\t"
++        "movdqu %%xmm5, 80(%2)\n\t"
++        "movdqu %%xmm6, 96(%2)\n\t"
++        "movdqu %%xmm7, 112(%2)\n\t"
++        "movdqu %%xmm8, 128(%2)\n\t"
++        "movdqu %%xmm9, 144(%2)\n\t"
++        "movdqu %%xmm10, 160(%2)\n\t"
++        "movdqu %%xmm11, 176(%2)\n\t"
++        "movdqu %%xmm12, 192(%2)\n\t"
++        "movdqu %%xmm13, 208(%2)\n\t"
++        "movdqu %%xmm14, 224(%2)\n\t"
++        "movdqu %%xmm15, 240(%2)\n\t"
++        : "=m"(cw) : "r"(got), "r"(xgot), "d"(img), "a"(img2)
++        : "rdi", "memory");
++    rec("rtcw", cw == (unsigned short)(img[0] | (img[1] << 8)));
++    rec("rtwords", img2[0] == img[0] && img2[1] == img[1] && img2[2] == img[2]
++                   && img2[3] == img[3] && img2[4] == img[4] && img2[5] == img[5]);
++    /* The live word is the word that came out of the image. */
++    v = (unsigned long)img[24] | ((unsigned long)img[25] << 8)
++      | ((unsigned long)img[26] << 16) | ((unsigned long)img[27] << 24);
++    rec("rtmx", mx_stmxcsr() == (unsigned int)v);
++    {
++        int same = 1;
++        for (i = 0; i < 7; i++) {
++            unsigned long long m = 0;
++            unsigned long se = (unsigned long)got[i][8]
++                             | ((unsigned long)got[i][9] << 8);
++            for (j = 0; j < 8; j++)
++                m |= ((unsigned long long)got[i][j]) << (8 * j);
++            if (m != vals[6 - i].m || se != (unsigned long)vals[6 - i].se)
++                same = 0;
++        }
++        rec("rtx87", same);
++    }
++    {
++        int same = 1;
++        for (i = 0; i < 16; i++)
++            for (j = 0; j < 16; j++)
++                if (xgot[i][j] != xin[i][j])
++                    same = 0;
++        rec("rtxmm", same);
++    }
++
++    /* ---- MXCSR through stmxcsr/ldmxcsr ----------------------------------- */
++    mx_ldmxcsr(0x1f80u);
++    hx("mxreset", mx_stmxcsr());
++    mx_ldmxcsr(0x5f80u);
++    hx("mxset", mx_stmxcsr());
++    /* The same word inside the image: fxsave publishes the live MXCSR. */
++    prime();
++    __asm__ volatile (".byte 0x0f,0xae,0x02" : : "d"(img) : "memory");
++    v = 0;
++    for (i = 24; i < 28; i++)
++        v |= ((unsigned long)img[i]) << (8 * (i - 24));
++    hx("mxinimg", v);
++    /* and fxrstor puts it back into the live MXCSR */
++    mx_ldmxcsr(0x1f80u);
++    __asm__ volatile (".byte 0x0f,0xae,0x0a" : : "d"(img) : "memory");
++    hx("mxrestore", mx_stmxcsr());
++    mx_ldmxcsr(0x1f80u);
++    hx("mxback", mx_stmxcsr());
++    /* FZ (bit 15) and DAZ (bit 6) are carried, not honoured: the record pins the
++     * carrying through both paths, and docs/semantics.md 2.12 gap 1b says in one
++     * sentence that no direct lowering flushes a denormal. */
++    mx_ldmxcsr(0x9f40u);
++    hx("mxcarry", mx_stmxcsr());
++    prime();
++    __asm__ volatile (".byte 0x0f,0xae,0x02" : : "d"(img) : "memory");
++    mx_ldmxcsr(0x1f80u);
++    __asm__ volatile (".byte 0x0f,0xae,0x0a" : : "d"(img) : "memory");
++    hx("mxcarry2", mx_stmxcsr());
++    mx_ldmxcsr(0x1f80u);
++
++    /* The rounding control is honoured where a lowering reads it: cvtsd2si goes
++     * through wl_rc, so the same double converts to 3 under RC=00 (nearest) and
++     * to 2 under RC=11 (toward zero). */
++    {
++        static double two7 = 2.7;
++        int near_, trunc;
++        mx_ldmxcsr(0x1f80u);
++        __asm__ volatile (".byte 0xf2,0x0f,0x2d,0x07"    /* cvtsd2si (%rdi),%eax */
++                          : "=a"(near_) : "D"(&two7) : "memory");
++        mx_ldmxcsr(0x7f80u);
++        __asm__ volatile (".byte 0xf2,0x0f,0x2d,0x07"
++                          : "=a"(trunc) : "D"(&two7) : "memory");
++        mx_ldmxcsr(0x1f80u);
++        rec("rcnear", near_ == 3);
++        rec("rctrunc", trunc == 2);
++    }
++
++    __asm__ volatile ("syscall" : : "a"((long)SYS_exit), "D"((long)failures)
++                      : "rcx", "r11", "memory");
++    __builtin_unreachable();
++}
++
++#endif
+\ 文件末尾没有换行符
+diff -ruN base/tests/run.sh fixed/tests/run.sh
+--- base/tests/run.sh	2026-12-08 02:09:44.903513214 +0800
++++ fixed/tests/run.sh	2026-12-08 02:41:19.253873798 +0800
+@@ -467,6 +467,22 @@
+ # inside a loop body with a real back edge, lfence between two loads, mfence
+ # before a `cmpl`+`jne`, and the r/m=1 and REX.B spellings of the same row.
+ build_fixture fencesdirect.c fencesdirect
++# fxsavedirect: fxsave/fxrstor and the MXCSR model on the *direct* path.
++# tests/fixtures/x87.c is the IR chain's leg for the same 0f ae /0,/1 group and
++# tests/fixtures/mxcsr.c its leg for ldmxcsr/stmxcsr; this one is the direct
++# backend's, where the 512-byte image is the model's own 8 x 16-byte slots plus
++# the live XMM register file. The fixture pins the image field by field (cw, sw,
++# the abridged tag word, fop, mxcsr, mxcsr_mask, the eight ST slots, the
++# sixteen XMM slots, the six pad bytes per slot and the 96-byte XSAVE tail),
++# then does save -> clobber (fninit plus three pushes, all sixteen XMM zeroed)
++# -> restore and compares the whole state, then moves MXCSR through
++# stmxcsr/ldmxcsr and through the image, then the FZ/DAZ carrying and the RC
++# bits honoured by cvtsd2si.
++# With -DFXS_ALIGN the same source is one misaligned fxsave: the ISA makes that
++# #GP(0), so the native run dies with SIGSEGV (139) and the lifted module must
++# exit 132 with reason 6, exactly like the ssealign leg below.
++build_fixture fxsavedirect.c fxsavedirect
++build_fixture fxsavedirect.c fxsavealign -DFXS_ALIGN
+ # addr67: the 0x67 address-size prefix -- the 32-bit base forms (mov (%eax),%rax,
+ # its store, a disp8, a 16-bit immediate store) and the string family with
+ # ESI/EDI/ECX, every case carrying a poison value above bit 31 of the base so an
+@@ -5756,6 +5772,40 @@
+ # middle of a block with its back edge intact. Without a body for M_SFENCE the
+ # lift refuses the fixture by name, so this leg fails loudly rather than skipping.
+ d6_case fencesdirect "$FIXTURES/fencesdirect"
++# fxsavedirect: fxsave/fxrstor and the MXCSR model on the direct path (the IR
++# chain's legs for the same two groups are tests/insns.sh's x87 and mxcsr
++# differentials). Every record is either a hex word the native FPU produced or
++# "ok"/"BAD", so the native run is the oracle and the direct module has to
++# reproduce its stdout byte for byte: a field the save cannot represent, a slot
++# restored through the wrong TOP, an MXCSR that the image and stmxcsr disagree
++# about, or a cw that loses its forced bit 6 all show up as a different line.
++d6_case fxsavedirect "$FIXTURES/fxsavedirect"
++
++say "D6: an unaligned FXSAVE area traps through the direct backend"
++# The ISA requires the 512-byte area to be 16-byte aligned, so `fxsave buf+8` is
++# #GP(0): the native run dies with SIGSEGV (139) and the lifted module must exit
++# 132 with reason 6 and name the guest address, exactly like the ssealign leg.
++if lock ./"$BUILD/x64lang" "$FIXTURES/fxsavealign" -o "$D2OUT/fxsavealign.wasm" \
++        --backend=direct --soft-mmu >"$D2OUT/fxsavealign.emit.out" \
++        2>"$D2OUT/fxsavealign.emit.err"; then
++    ok "fxsavealign: the direct backend emitted the misaligned-image fixture"
++else
++    cat "$D2OUT/fxsavealign.emit.err"
++    bad "fxsavealign: the direct backend refused the misaligned-image fixture"
++fi
++if lock "$NODE" tests/direct_host.mjs "$D2OUT/fxsavealign.wasm" --expect-exit 132 \
++        --save-err "$D2OUT/fxsavealign.direct.err" >"$D2OUT/fxsavealign.host.log" 2>&1; then
++    ok "fxsavealign: the direct module exited 132 through @__x64_trap"
++else
++    cat "$D2OUT/fxsavealign.host.log"
++    bad "fxsavealign: the direct module did not exit 132"
++fi
++if grep -q 'reason 6 (misaligned SSE memory operand)' "$D2OUT/fxsavealign.direct.err"; then
++    ok "fxsavealign: the diagnostic names the misaligned-operand reason"
++else
++    cat "$D2OUT/fxsavealign.direct.err" 2>/dev/null
++    bad "fxsavealign: no 'misaligned' text in the trap report"
++fi
+ 
+ say "D6: the multiply/divide, bit, scan, shift, cmpxchg and flag families"
+ # `wide16` used to belong to this note: it spells a 0x67 form, which the direct
+diff -ruN base/docs/semantics.md fixed/docs/semantics.md
+--- base/docs/semantics.md	2026-12-08 02:09:44.902513217 +0800
++++ fixed/docs/semantics.md	2026-12-08 02:41:01.062925084 +0800
+@@ -891,10 +891,13 @@
+   （不是块出口，`wb_edges` 走 default 分支给一条直落边），所以它既不会标出
+   leader、也不会改后继，reason-4/dispatcher 的账与没有 fence 的同形函数完全
+   相同。
+-- **同组其它形式仍是硬错误**：`/0`/`/1` 的访存形式是 fxsave/fxrstor，
++- **同组其它形式**：`/0`/`/1` 的访存形式是 fxsave/fxrstor（§2.12.3），
+   `/2`/`/3` 的访存形式是 ldmxcsr/stmxcsr（§2.12.1）；`/4../7` 的访存形式
+-  （xsave/xrstor/xsaveopt/clflush）和 `/0../4` 的 mod=3 形式都报
+-  `unsupported 0f ae form`，不会被当成 fence 或 CPU-feature skip。
++  （xsave/xrstor/xsaveopt/clflush）和 `/0../4` 的 mod=3 形式**各自按名字**
++  拒绝（`xsave (0f ae /4) is not in this subset` … `clflush (0f ae /7) is not
++  in this subset`，mod=3 报 `#UD`），不会被当成 fence 或 CPU-feature skip。
++  在这一片之前这四种共用一个 `unsupported 0f ae form`，整程序 survey 时无法
++  分辨撞上的是哪一种。
+ - **`--lift-all` 的分类按行收窄**：只有真正未实现的扩展状态/缓存形式才进
+   `lf_skip_feature`；fence 行解码失败是硬错误，因此 uya-agent 的
+   `__memmove_sse2_unaligned_erms`（首条 `sfence`）不再被跳过。
+@@ -909,6 +912,61 @@
+   端到端腿（`tests/run.sh` 的 `d6_case`），把三条 fence 与 load/store、
+   分支、循环交错，native 与 direct 的 stdout 逐字节比较。
+ 
++### 2.12.3 direct 后端的 FXSAVE 镜像与 MXCSR（`d3-s6d`）
++
++§2.12 的 `fxsave`/`fxrstor` 与 §2.12.1 的 `ldmxcsr`/`stmxcsr` 两条后端都要
++有；本节是它们的**唯一口径**，IR 描述"这个 512 字节映像是什么"，direct 描述
++"同一份映像如何从它自己的 x87 栈机与 XMM 寄存器文件里取出来"。
++
++- **双方的映像逐字段同构**：cw@0、sw@2、缩写标记字@4（按**物理**寄存器一位，
++  1 = 非空）、byte 5 保留写 0、FOP@6、FIP@8、FDP@16、mxcsr@24 =
++  **在线** MXCSR、mxcsr_mask@28 = `0x0000ffff`；`ST(i)` 在 `32+16i`
++  （**逻辑**顺序，载荷后 6 字节写 0）；`XMM(i)` 在 `160+16i`；416–511 字节
++  **不动**。direct 的 8 个槽位就是它自己的线性内存里的 8 × 16 字节区域
++  （`XM_SLOT`，`x64/wasm/lower.c6`），XMM 槽来自每函数的 v128 局部——所以
++  镜像只能在 `wl_x87` 里**内联**发射，不能做成一个 helper 函数。
++- **整个 512 字节一次窗口校验**：`wl_xlate_tmp` 的宽度参数从 `u8` 放宽到
++  `u32`，`fxsave`/`fxrstor` 用 512 而不是 16 × 16——软 MMU 下"跨窗口"和
++  "越界"要在第一条字节写入之前就判定，分 16 次探测会出现"写到一半才 fault"。
++- **16 字节对齐是硬要求**：两条指令的地址 `& 15 != 0` 直接发 reason 6
++  （`misaligned SSE memory operand`），不静默降级成非对齐访问。reason 6 的
++  文字说 SSE 是因为这张表比 x87 映像组更早（§8 冻结），地址与理由都是精确的。
++  `tests/fixtures/fxsavedirect.c` 的 `-DFXS_ALIGN` 一遍：原生 SIGSEGV（139）、
++  提升程序 132。
++- **MXCSR 与 `ldmxcsr`/`stmxcsr` 是同一个字**：direct 的 MXCSR 是一个 wasm
++  全局（`WG_MXCSR`，起动 `0x1f80`），`ldmxcsr` 原样存、`stmxcsr` 原样还、
++  `fxsave` 写@24、`fxrstor` 从@24 装，四条路径同一个字，所以"镜像里的
++  mxcsr"与"`stmxcsr` 读到的字"是**构造上**相等，不是两个碰巧一样的常量。
++- **哪些位是" honoured"，哪些只是"carried"**：舍入控制位 13–14 **被遵守**
++  ——direct 的 `cvtsd2si`/`cvtss2si`（`0f 2d`）读 `wl_rc()` 再舍入，所以
++  RC=00 下 `cvtsd2si(2.7)` 是 3、RC=11 下是 2（夹具的 `rcnear`/`rctrunc`）。
++  FZ（bit 15）、DAZ（bit 6）、异常屏蔽位与粘性位**只被搬运**：direct 后端
++  没有任何一条下降会 flush denormal 或抬起一个浮点异常，所以开了 FZ/DAZ 的
++  客户机拿到的是 IEEE-754 结果。这是**差距，不是近似**：位被原样保留、原样
++  读回（夹具的 `mxcarry`/`mxcarry2`），但运算不据此改变。动态位无法"按名字
++  拒绝"——拒绝它就等于在硬件不 trap 的地方编一个 trap，比说清楚更糟。
++- **`fxrstor` 装 cw 用架构规则** `(v & 0x1f3f) | 0x0040`（bit 6 强制 1），
++  sw 用 `& 0x7f7f`；空槽的载荷是**未定义**状态：硬件留着被弹出的值，direct
++  的 `XF_POP` 写一个 SNaN 形状的哨兵（读空寄存器时得到 indefinite + IE，
++  而不是复活弹出的值），两条都不被任何指令观察到，所以映像里那一格只保证
++  "写了"，不保证"是什么"（夹具因此只钉 `st7w` 这个"没留下 0xaa"的记录）。
++- **已知差距**：§2.12 的 1（FIP/FDP/FOP 写 0）在 direct 上同样成立——这是
++  direct 侧唯一不能与硬件逐字节比较的形态字段，夹具用 `fipfdpw` 记录"写了
++  而不是留着客户机的旧字节"。§2.12 的 2、3、4、5 在 direct 上原样沿用。
++- **`fldcw`/`fldenv` 的 bit 6 是既有偏差，本节不修**：它们仍存
++  `v & 0x1f3f`（丢掉强制位 6），只有 `fxrstor` 用了完整规则。修它会给每个
++  装控制字的程序多发字节（静态 busybox 钉值会从 `42,215,441` 变
++  `42,215,473`），不属于这一片的范围，记在
++  `docs/x64lang-direct-d3-plan.md` §9f.10 交给管控制字的那一片。
++- **测试**：解码侧 `src/x64/decode/x87.c6`（/0 /1 的访存形式、mod=3 拒绝、
++  `0x66`）与 `src/x64/decode/tests.c6`（四种访存形式的 SIB/disp8/RIP 相对/
++  `%gs`/REX.B/REX.R 拼写、`/4../7` 各自的名字、mod=3 的 `#UD`）；
++  `src/x64/wasm/module.c6` 的"子集外指令按地址/字节/名字报错"钉子已改到
++  `0f 31`（`rdtsc`）——`fxsave` 不再是被拒的那一条。端到端是
++  `tests/fixtures/fxsavedirect.c`：31 条记录（镜像逐字段、save→clobber→
++  restore 的整机状态、MXCSR 四条路径、FZ/DAZ 搬运、RC 被遵守），native 与
++  direct 的 stdout 逐字节相同，`tests/run.sh` 的 `d6_case` 与一条对齐腿。
++
+ ### 2.13 `xorps` / `xorpd`（`0f 57`、`66 0f 57`）
+ 
+ | 编码 | 指令 | 语义 |

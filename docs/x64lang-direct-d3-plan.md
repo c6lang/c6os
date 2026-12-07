@@ -1886,6 +1886,133 @@ uya-agent 的 `--survey` 把这一笔数得很清楚：`refused=21`，其中 `sf
 - **下一道最大的墙仍是 AVX**：VEX 的 L=1（YMM）与 EVEX 一律还在拒绝里（§9f.7 的清点：
   uya-agent 1,148,438 条指令里 VEX 4,246、EVEX 1,637），这一片没碰它们。
 
+### 9f.10 `fxsave`/`fxrstor` 与 MXCSR 在 direct 后端（`d3-s6d-fxsave-mxcsr`，S6d）
+
+补丁是 `tools/x64lang/patches/d3-s6d-fxsave-mxcsr.patch`，接在 `d3-s6c-fences`
+之后（本链第 31 片，零 offset、零 fuzz，7 个文件，1 个新增）：
+`src/x64/wasm/lower.c6`（+263 −37：`xw_fxsave`/`xw_fxrstor`、`wl_align16_tmp`、
+`XM_IMAGE`、`wl_xlate_tmp`/`wl_guard` 的宽度 `u8` → `u32`）、
+`src/x64/decode/sse.c6`（+35 −7：`/4../7` 各自按名字拒绝、mod=3 的 `#UD`）、
+`src/x64/decode/tests.c6`（+160 −0：四种访存形式的拼写与四种拒绝）、
+`src/x64/wasm/module.c6`（+15 −18：那条"子集外指令按地址/字节/名字报"的钉子
+改到 `0f 31`）、`tests/fixtures/fxsavedirect.c`（新，474 行 / 31 个记录）、
+`tests/run.sh`（+49 −0：两条 `build_fixture`、一个 `d6_case`、一条对齐腿）、
+`docs/semantics.md`（+58 −2：§2.12.3，两条后端的唯一口径）。
+
+#### 墙在哪
+
+§9f.9 结束时 uya-agent 的 `--lift-all` 死在
+
+```
+x64lang: /home/winger/.local/bin/uya-agent: 0x00000000008adf11 [0f ae 44 24 40] x87 unsupported by the direct backend
+```
+
+`0f ae /0` 是 `fxsave`，解码层早就把它解成 `M_X87` + `X87_FXSAVE`（§2.12 的
+IR 链一直在用），缺的是 direct 的**体**：这个模型没有"512 字节 FP 映像"这个
+概念。它和 `ldmxcsr`/`stmxcsr` 是同一条 `0f ae` 组、同一个 MXCSR 字，所以
+一片处理：映像的 mxcsr@24 必须是**在线**的那个字，否则 save/restore 之后
+`stmxcsr` 读到的值与映像里写的值会分家。
+
+**先纠正 §9f.9 的一处清单错误**：`/2` `ldmxcsr`、`/3` `stmxcsr` 在 direct
+后端**本来就已经实现**（基线树里 `wl_ldmxcsr`/`wl_stmxcsr`/`WD_MXCSR` 两行/
+`WG_MXCSR` 全局/`wl_rc` 都在，`grep` 一查就是），并不是"没有 MXCSR 寄存器
+模型"。这一片没有重写它们——这正是"构造上同一个字"的意思：映像去**用**它，
+而不是再造一份。夹具因此把四条路径（`ldmxcsr`、`stmxcsr`、`fxsave`@24、
+`fxrstor`@24）的交点钉成记录。
+
+#### 改了什么
+
+- **映像逐字段发射，而且是内联的**。`xw_fxsave` 在 `wl_x87` 里直接发：
+  cw@0、sw@2、缩写标记字@4、byte 5 保留写 0、FOP@6、FIP@8、FDP@16、mxcsr@24、
+  mxcsr_mask@28 = `0x0000ffff`、`ST(i)` 在 `32+16i`（逻辑顺序，载荷后 6 字节写
+  0）、`XMM(i)` 在 `160+16i`、416–511 **一个字节都不动**。为什么不抽成 helper：
+  XMM 寄存器是每函数的 v128 局部（`WL_XMM_BASE`），helper 看不见调用者的局部，
+  半个映像比具名拒绝更坏。第一版把前 6 个字节分三次写，结果 byte 5 留着客户机
+  的 `0xaa`——现在的写法是**一个 8 字节 store**，因为硬件把 byte 5 也写 0。
+- **整个 512 字节一次窗口探测**。`wl_xlate_tmp`/`wl_guard_tmp`/`wl_guard` 的
+  `width` 从 `u8` 放宽到 `u32`（其它调用者仍是 1/2/4/8/16），`fxsave`/`fxrstor`
+  传 512。分 16 次探测会出现"图像写到一半才 fault"，硬件在这里是整条指令
+  成功或整条失败。
+- **对齐规则抽成一处**：`wl_align16_tmp` 从 `wl_sse_mem` 里提出来，两条
+  `0f ae /0,/1` 与对齐 SSE 形式共用 reason 6。顺序是**先对齐、后翻译**，
+  与硬件的 fault 次序一致。
+- **`fxrstor` 的方向**：mxcsr 先装（这样"回装的 TOP"在放第一个载荷之前就在
+  位），然后 cw `(v & 0x1f3f) | 0x0040`、sw `& 0x7f7f`、载荷按逻辑顺序放回
+  `(新 TOP + i) & 7`，缩写标记字按**物理**槽号展开（占用 → 该载荷的分类，
+  空 → 11），最后 16 个 XMM。载荷按槽号而非物理号索引，才能让旋转过的栈
+  旋转着回来。
+- **`/4../7` 各自按名字拒绝**：`xsave (0f ae /4)`、`xrstor (0f ae /5)`、
+  `xsaveopt (0f ae /6)`、`clflush (0f ae /7)` 四条消息各自带名字（整程序
+  survey 才分得清撞上哪一种），mod=3 的 `/0../4` 报 `#UD` 而不是"缺功能"。
+  `xsave`/`clflush` 的 `lf_skip_feature` 分类不变。
+- **`module.c6` 那条钉子按它自己的注释搬家**：`0f ae 00`（fxsave）已经能下降
+  了，所以夹具改到 `0f 31`（`rdtsc`），并把"下一片让这条也下降时同样要搬家"
+  写回注释里——没有弱化、没有删测试。
+- **既有偏差不顺手改**：`fldcw`/`fldenv` 存 `v & 0x1f3f`（丢掉架构强制的
+  bit 6），只有 `fxrstor` 用了完整规则。试过一起修：静态 busybox 钉值从
+  `42,215,441` 变 `42,215,473`（+32 B，每个装控制字的点 +3 B），真实那一对
+  +264 B——这条片没有资格动那些字节，所以回退了，记在这里交给管控制字的
+  那一片（`docs/semantics.md` §2.12.3 也点名了）。
+
+#### 验证
+
+- **夹具**（`tests/fixtures/fxsavedirect.c`）：原生与 direct 产物都是 **31 条
+  记录、exit 0、stdout 逐字节相同**；`--stats` 是 `unsupported_insns=0`、
+  `bytes=74679`、`instructions=495`、`funcs=11`、`blocks=73`。记录的形状：
+  镜像逐字段（`head`/`mx`/`st0..st6`/`st7w`/`pad`/`fipfdpw`/`xmm0`/`xmm0hi`/
+  `xmm15`/`tail`）、save→clobber（`fninit` + 三次 push + 16 个 XMM 清零）→
+  restore 的整机状态（`rtcw`/`rtwords`/`rtmx`/`rtx87`/`rtxmm`）、MXCSR 四条
+  路径（`mxreset`/`mxset`/`mxinimg`/`mxrestore`/`mxback`）、FZ/DAZ 的搬运
+  （`mxcarry`/`mxcarry2`）、RC 被遵守（`rcnear`/`rctrunc`：RC=00 下
+  `cvtsd2si(2.7)` = 3、RC=11 下 = 2）。
+- **对齐腿**（`-DFXS_ALIGN`）：原生 SIGSEGV（139），提升程序 exit 132、
+  `guest trap at 0x0000000000401005 reason 6 (misaligned SSE memory operand)`。
+  reason 6 的文字说 SSE 是因为那张表比 x87 映像组更早（§8 冻结），地址与原因
+  都是精确的。
+- **单测**：`decode 141 → 143`（+2）、`wasm/module 199 → 201`（同一条 +2 被
+  import 进来，本条没加用例）、`lift 512`、`link 53`、`elf 20`、`wasm/lower 4`、
+  `wasm/blocks 13`、`wasm/encode 4`、`wasm/flags 9`、`wasm/alu 23`，全 0 failure。
+- **静态钉值一位不动**：`/tmp/bb_static --argv busybox,--list --backend=direct
+  --soft-mmu` → `42,215,441` B、sha256
+  `43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631`，与**基线
+  构建**的产物 `cmp` 逐字节相同（这个闭包里 `0f ae` 是 0 处）。
+- **真实对**（alpine:3.22 busybox + 镜像自带 musl，`--lift-all`）：`echo hello`
+  6 B、`--list` 2,031 B，都 exit 0；两个产物 `33,377,179` B / `74047c88…` 与
+  `33,377,167` B / `ffd99df0…`，与**基线构建**逐字节相同——这个闭包里 musl
+  有 11 处 `0f ae /2,/3`，但它们所在的函数不在本次发射的计划里（两边的
+  `--stats` 行一字不差：`funcs=4197 blocks=59390 instructions=231740 …`），
+  所以这一片在这两个产物上一位都没动。
+- **405/405**：`node tools/x64lang-parity.mjs suite --all-applets --backend
+  direct --jobs 8` → 405 个 applet、`mismatched 0`、24.8 s（guest 用本片的
+  x64lang 重出，42,291,892 B）。
+- **几何两套不动**：`node tools/x64-docker-dynamic.test.mjs` 29/29、
+  `node tools/x64-docker-guest-dynamic.test.mjs` → `PASS 130 checks`。
+- **补丁本身**：全新 `/tmp/v6c` 副本 `patch -p1 -F0` 干净（7 文件、无 reject、
+  零 offset），`diff -r src tests docs` 与施工树完全相同，`sh build.sh` 通过
+  （24,092,195 B / 66,803 符号），用它重出静态 busybox 产物 sha 与上面逐字节
+  相同。
+- **uya-agent**：`--lift-all` 不再死在 fxsave 上，改死在
+  `0x00000000008bcd33 [0f 31] rdtsc unsupported by the direct backend`；
+  `--survey` 的 `refused` 12 → 11（`x87=1` 消失），剩下的正是预期的五种、
+  各一处：`xend=1 rdtsc=1 xabort=1 tzcnt=1 incssp=1`；`blocks` 112,038 →
+  112,039、`instructions` 759,188 → 759,204（多出来的是原来整个函数被拒而没发
+  的那部分）。`0x8adfd8` 的 `xsave` 仍是 `lf_skip_feature` 的 skip，不是拒绝。
+
+#### 还拒绝什么、下一道墙
+
+- **`0f ae` 组剩下的成员**：`/4` `xsave`、`/5` `xrstor`、`/6` `xsaveopt`、
+  `/7` `clflush`（各自具名拒绝），以及 `/0../4` 的 mod=3 形式（`#UD`）。
+  `fxsave`/`fxrstor` 映像里 416–511 的 XSAVE 扩展区**不写**正是因为它们还没被
+  建模：写 0 就是编造。
+- **下一道墙是 `rdtsc`（`0x8bcd33 [0f 31]`）**，不是 §9f.9 猜的 `incssp`：
+  按地址序 `rdtsc` 先到。之后是 `incssp`（`0x8fead5 [f3 48 0f ae ea]`）、
+  `xend`、`xabort`、`tzcnt`，各一处。这五条都不在这一片里修。
+- **控制字的既有偏差**：`fldcw`/`fldenv` 的 bit 6（见上）。修它会让静态钉值
+  移动 32 B、真实对移动 264 B，所以它需要一个明确说"这一片就是要动这些字节"
+  的补丁。
+- **下一道最大的墙仍是 AVX**：VEX 的 L=1（YMM）与 EVEX 一律还在拒绝里（§9f.7
+  的清点：uya-agent 1,148,438 条指令里 VEX 4,246、EVEX 1,637）。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。
