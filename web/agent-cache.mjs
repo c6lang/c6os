@@ -45,8 +45,22 @@
  *   - `get(key, expect)` restores a row only when EVERY field the caller
  *     expects matches the recorded one.  A field the caller supplies but the
  *     row does not record is a mismatch ("unknown" is never "unchanged").
- *     A mismatch prunes the row (it no longer describes the asset) and
- *     returns null, so the caller fetches + inflates + re-stores.
+ *     A mismatch returns null, so the caller fetches + inflates + re-stores
+ *     (which overwrites this slot, validators included).
+ *
+ * THE PRODUCER MUST RECORD WHAT THE CONSUMER WILL CHECK
+ * ----------------------------------------------------
+ * "Unknown is never unchanged" is the right rule for safety, but it makes the
+ * store side load-bearing: a caller that puts() bytes WITHOUT the validators
+ * its own get() will later demand has built a cache that is written on every
+ * load and read on none.  That is not hypothetical -- it was the bug in
+ * `worker.js::loadAgentAsset()`: it stored the inflated module with no
+ * `etag`/`lastModified`, while `lookupCachedGzip()` (adapter.mjs) revalidated
+ * with a HEAD whose real ETag could never equal the recorded ''.  Every reload
+ * re-validated, missed, re-downloaded, re-inflated and re-stored -- forever,
+ * silently, because a cache miss is not an error.  If you add a caller here,
+ * pass every validator you have to put(): the row is only as revalidatable as
+ * what you recorded in it.
  *
  * Typical caller flow (adapter.mjs `lookupCachedGzip` / `storeCachedGzip`):
  *   key = agentCacheKey({ url })            // the slot
@@ -82,6 +96,14 @@ const DEFAULT_MAX_ENTRIES = 1;
 
 /** Schema version of index.json / of each row.  Bump only with a migration. */
 export const AGENT_CACHE_VERSION = 1;
+
+/* One `write()` per this many module bytes.  A 172.9 MB module is written as
+ * ~22 chunks instead of one 172.9 MB write: a single huge write has to be
+ * copied whole through the File System Access stream, and when it fails (quota
+ * is the realistic failure for 165 MiB) the error costs the ENTIRE module
+ * rather than the chunk that hit the limit, with nothing to retry from.  A
+ * multiple of 64 KiB so no chunk straddles an OPFS segment boundary badly. */
+const WRITE_CHUNK_BYTES = 8 * 1024 * 1024;
 
 const textEncoder = new TextEncoder();
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -280,7 +302,20 @@ export function createAgentCache({
 		const handle = await dir.getFileHandle(fileName(key), { create: true });
 		const writable = await handle.createWritable();
 		try {
-			await writable.write(bytesOf(bytes));
+			const data = bytesOf(bytes);
+			/* A BigInt64-length Blob/string has no chunking arithmetic we can do
+			 * here; pass it through whole, exactly as before. */
+			const total = typeof data.byteLength === 'number' ? data.byteLength : 0;
+			if (!total || total <= WRITE_CHUNK_BYTES) {
+				await writable.write(data);
+			} else {
+				const view = data instanceof Uint8Array
+					? data
+					: new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+				for (let offset = 0; offset < total; offset += WRITE_CHUNK_BYTES) {
+					await writable.write(view.subarray(offset, Math.min(total, offset + WRITE_CHUNK_BYTES)));
+				}
+			}
 		} finally {
 			await writable.close();
 		}
