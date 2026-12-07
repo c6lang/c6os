@@ -3,6 +3,15 @@
 本文是 `docs/x64lang-wasm-backend.md` 的可执行化规格：两个并行实现者（编码器 / 降级）
 按本文的接口和判定表就能各自开工，不需要再互相协商。
 
+> **实现状态（2026-12-07 实测，lifter `main` `51efc9f`）**：本规格已在 lifter 仓落地
+> （`src/x64/wasm/{encode,lower,alu,blocks,flags,module}.c6`，纯 c6），`x64lang <exe>
+> -o out.wasm` 默认直出，全程不经 `opt`/`clang`/`wasm-ld`/`wasm-opt`。但只到**单模块
+> 自包含**：`run_direct()`（`src/main.c6`）按名拒绝 `--lib`、`--lib-path`、`--module`、
+> `--rtld`、`--table-base`、`--program-module`（错误串写着 "… (D3)"）。因此 §2 的
+> 直出/回退比例、§3.9 的共享表 + rtld、§3.10 里的模块元数据这几节当前**没有**对应
+> 实现，读它们要按 `docs/x64lang-wasm-backend.md` §状态 的实测边界来读；其余各节
+> （子集判定表、块划分、编码器 API）就是现在跑的那份实现。
+
 **测量口径（所有数字可复现）**
 
 | 项 | 值 |

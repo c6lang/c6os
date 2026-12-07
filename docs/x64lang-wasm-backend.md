@@ -1,5 +1,29 @@
 # x64lang 原生 wasm 后端（direct backend）
 
+## 状态（2026-12-07 实测，lifter `main` `51efc9f`）
+
+**已落地，并且是默认后端**——但只到「单模块自包含」这一步；本文 §架构 里的
+hybrid 兜底与跨模块共享表**都还没有**：
+
+| 事实 | 证据 |
+|---|---|
+| 源码在 lifter 仓 `src/x64/wasm/{encode,lower,alu,blocks,flags,module}.c6`，**纯 c6**，全程不经 LLVM IR / `opt` / `clang` / `wasm-ld` / `wasm-opt` | `x64lang <exe> -o out.wasm` 直接产 wasm32；`--backend=ir` 才是旧的 IR+clang 路径；`X64LANG_BACKEND=<ir\|direct>` 选默认 |
+| 默认值 = `direct`（不是本文件历史上的「默认 ir」） | `src/main.c6` 的 `Cli.backend` 缺省 `BACKEND_DIRECT`，`--help` 同样以 direct 为默认 |
+| **只能单模块**：`--lib`、`--lib-path`、`--module`、`--rtld`、`--table-base`、`--program-module`、`--cache-dir` 被按名拒绝 | `src/main.c6::run_direct()` 开头：`"--lib/--lib-path belong to the IR path's program model (D3)"`、`"--module/--rtld/--table-base describe IR loader metadata (D3)"`、`"--program-module is an IR-path link mode; the direct backend emits a self-contained module"` |
+| 表外指令是**硬错误**，没有静默回退 | 打印 `0x… [ bytes ] mnemonic`、退出码 1，且不写半成品（模块只在完成后 rename 到位）；`--survey` 用实测覆盖率回答「能编多少」 |
+
+因此 §架构 里「未覆盖部分用一条 `call $slow` 兜底」「跨模块走共享 imported
+table」属于 **D3（program model）**，尚未实现。当前直出只覆盖**单模块静态程序**
+（例如静态 busybox）；动态 DSO 程序（alpine:3.22 镜像自带的 `/bin/busybox` +
+`libc.musl-x86_64.so.1`）仍必须走 IR 链（`--backend=ir` +
+`tools/x64lang/build-guest-fast.sh`），直到 D3 落地。
+
+c6os 侧现状同样是 IR 链：`tools/x64lang/build-guest-fast.sh`（IR →
+`opt`/`llvm-split` → `clang --target=wasm32` → `wasm-ld` → `wasm-opt`）、
+`tools/x64-docker-guest.mjs` 的 x64lang 参数，以及 `docs/PROVENANCE.md` 记录的
+shipped guest（11,346,777 B、`e2edd99d…`）都是 IR 产物。切到直出需要 D3，或先做
+一次显式的「单模块静态 guest」切换并同步 PROVENANCE。
+
 ## 目标
 
 给 x64lang 增加一个**原生 wasm 后端**：从 x86-64 直接发射 wasm32 字节码，
@@ -60,13 +84,13 @@ general-dynamic（这些整函数回退 IR）。
 
 ## 里程碑
 
-| 里程碑 | 内容 | 验收 |
-|---|---|---|
-| D1 | 编码器 + 垂直切片：hello fixture 直出可运行 wasm | `WebAssembly.validate` 通过；与 IR 链同样 stdout/exit code；`tests/insns.sh` 不受影响 |
-| D2 | m2 fixtures（hello/sumloop/args/aluops）直出，与 IR 链逐字节输出一致 | `tests/run.sh` 里新增的直出对照用例全绿 |
-| D3 | 覆盖度量 + 回退：busybox 每函数分类，直出/回退比例与体积/速度报告 | 真 guest 能跑 `busybox echo hello`（或明确列出回退函数清单） |
-| D4 | 驱动集成：`--backend=ir\|direct\|hybrid`（默认 ir，行为不变），stats 行 `backend=` | 默认产物 hash 不变；直出用例进 `tests/run.sh` |
-| D5 | 速度/体积收尾：outline 软 MMU、窗口免翻译、`-Oz` 级常量折叠 | 镜像 ≤ 12 MB（D5 目标）与 guest 基准对照 |
+| 里程碑 | 内容 | 验收 | 状态（2026-12-07） |
+|---|---|---|---|
+| D1 | 编码器 + 垂直切片：hello fixture 直出可运行 wasm | `WebAssembly.validate` 通过；与 IR 链同样 stdout/exit code；`tests/insns.sh` 不受影响 | 已落地 |
+| D2 | m2 fixtures（hello/sumloop/args/aluops）直出，与 IR 链逐字节输出一致 | `tests/run.sh` 里新增的直出对照用例全绿 | 已落地 |
+| D3 | 覆盖度量 + 回退：busybox 每函数分类，直出/回退比例与体积/速度报告 | 真 guest 能跑 `busybox echo hello`（或明确列出回退函数清单） | **未做**：`run_direct()` 拒绝 `--lib/--module/--rtld`，也没有 hybrid 回退；只剩 `--survey` 的覆盖率度量 |
+| D4 | 驱动集成：`--backend=ir\|direct\|hybrid`（默认 ir，行为不变），stats 行 `backend=` | 默认产物 hash 不变；直出用例进 `tests/run.sh` | 已落地但**默认反了**：缺省是 `direct`，`--backend=ir` 是显式逃生门，`hybrid` 不存在；`--stats` 有 `backend=direct/direct_functions=/direct_insns=/unsupported_insns=` |
+| D5 | 速度/体积收尾：outline 软 MMU、窗口免翻译、`-Oz` 级常量折叠 | 镜像 ≤ 12 MB（D5 目标）与 guest 基准对照 | 未做（直出模块体积尚未对照 shipped 的 11,346,777 B） |
 
 ## 风险与约束
 
@@ -76,5 +100,8 @@ general-dynamic（这些整函数回退 IR）。
 - trap 语义必须与 IR 链一致（同一个错误串、同一个 reason 编号），否则 host
   侧的 reason 4 处理与测试会分叉。
 - 不允许出现「静默跳过」：任何未降级的指令都必须是显式回退或显式 trap。
-- 依赖：动态模块/共享表/rtld 已在 x64lang `6b816fc` 落地；直出模块要复用
-  同一套导入导出约定（`env.__indirect_function_table`、同一 memory 尺寸）。
+  （实测：当前实现选的是「显式硬错误 + 退出 1」，比静默跳过更严格，但也意味着
+  表外指令**没有**回退路径。）
+- 依赖：动态模块/共享表/rtld 已在 x64lang `6b816fc` 落地（**IR 链**）；直出模块要
+  复用同一套导入导出约定（`env.__indirect_function_table`、同一 memory 尺寸）才行。
+  今天 `run_direct()` 直接拒绝这些 IR 装载器选项——这是 D3 的入口条件，不是配置项。
