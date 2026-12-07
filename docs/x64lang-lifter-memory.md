@@ -186,7 +186,7 @@ body 翻倍增长，之后的 body 全部复用。**没有任何东西在一个 
 | 验收 | 命令 / 事实 |
 |---|---|
 | ① **产物逐字节不变（门禁）** | `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`；改前/改后完全相同（改前用只打 S1..S5 的树复现，见 §6） |
-| ② `--stats` 冻结契约 | `stats backend=direct funcs=3921 blocks=75178 instructions=273379 syscalls=216 bytes=42202113 structured=2751 dispatcher=1165 reachable=3916 plan=3932 direct_functions=3916 direct_insns=273379 unsupported_insns=0` 逐字节相同；`coverage=83 opcodes`、`soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264`、`modules=1 relocs=0 copies=0 plts=0` 同样逐字节相同（本补丁没有加任何 stats 行） |
+| ② `--stats` 冻结契约 | `stats backend=direct funcs=3921 blocks=75178 instructions=273379 syscalls=216 bytes=42202113 structured=2751 dispatcher=1165 reachable=3916 plan=3932 direct_functions=3916 direct_insns=273379 unsupported_insns=0` 逐字节相同；`coverage=83 opcodes`、`soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264`、`stats backend=direct modules=1 relocs=0 copies=0 plts=0` 同样逐字节相同（本补丁没有加任何 stats 行） |
 | ③ 单元测试 | `c6c -I src -test`：`wasm/module` **186**、`wasm/blocks` **13**、`wasm/lower` **4**、`wasm/encode` **4**，全部 0 failure（与 d5-s0 报告的 186/13/4/4 一致） |
 | ④ 体积五联表 | `node tools/x64lang/wasm-size-report.mjs out.wasm`：raw **42,202,113**、code **41,893,222**、data **296,903**、elem 7,717、section 之和 = 文件长度 `ok`——与 `docs/x64lang-direct-d3-plan.md` §10.3 的表逐项相同。**gz 一项本机读 2,966,888，§10.3 记的是 2,953,936**：产物 sha 一致而 gz 差 12,952 B（0.4%），是这台机器的 Node zlib（v24.13.1，zlib 1.3.1）与记数时的实现差异，与本补丁无关（同一份字节用同一命令量两次，改前/改后都是 2,966,888） |
 | ⑤ 端到端能跑 | `node tools/x64lang-parity.mjs run --elf /tmp/bb/busybox --args --list --backend direct`（`X64LANG_BIN` 指向被测构建）：harness 自己用 `--argv busybox,--list` 重出的 guest **42,278,617 B / sha256 `d1cbe5466394a550637c16b7c303f6377bc0295ba2a5dc1e9e8bfe2db4da9aa4`，改前/改后逐字节相同**，`rc=0`，输出 2,777 B 与 native `busybox --list` 逐字节一致（该 harness 把直出 guest 的 stdout 记在 `stderr` 通道上，改前同样如此，与本补丁无关） |
@@ -329,7 +329,7 @@ RSS 三者相同（只有写过的字节驻留），差别全在地址空间：1
 | 验收 | 命令 / 事实 |
 |---|---|
 | ① **产物逐字节不变（门禁）** | `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`；改前/改后 `cmp` 相同 |
-| ② `--stats` 冻结契约 | 两版构建的 6 行 stderr `diff` **为空**：`stats backend=direct funcs=3921 blocks=75178 instructions=273379 … unsupported_insns=0`、`coverage=83 opcodes`、`soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264`、`modules=1 relocs=0 copies=0 plts=0` 全部逐字节相同（本补丁没有加任何 stats 行） |
+| ② `--stats` 冻结契约 | 两版构建的 6 行 stderr `diff` **为空**：`stats backend=direct funcs=3921 blocks=75178 instructions=273379 … unsupported_insns=0`、`coverage=83 opcodes`、`soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264`、`stats backend=direct modules=1 relocs=0 copies=0 plts=0` 全部逐字节相同（本补丁没有加任何 stats 行） |
 | ③ 单元测试 | `c6c -I src -test src/x64/wasm/{encode,blocks,lower}.c6` = **4 / 13 / 4**，0 failure；`module.c6` **186 个 test、1 个 failure**（`整程序发射：子集外指令是按地址、字节和名字报的编译错误: an unlowered instruction was accepted`）——**这条在只打 7 个补丁的基线树上完全相同**：`d3-s4a-f2xm1` 把 `d9 f0` 变成可降级后，那个 test 的 fixture 就过期了。它不是本补丁引起的，本轮也没动它（BOUNDARIES 只允许在"改动需要"时碰 `module.c6`） |
 | ④ 体积五联表 | `node tools/x64lang/wasm-size-report.mjs out.wasm`：raw **42,202,113**、code **41,893,222**、data **296,903**、elem **7,717**、11 个 section 之和 = 文件长度 `ok`；gz 仍是 2,966,888（§8 已说明这是本机 zlib 的差异） |
 | ⑤ 端到端能跑（全量） | `X64LANG_BIN=<本补丁构建> node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8` → **applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184**，26.3 s；harness 用本补丁构建重出的 guest **42,278,564 B / sha256 `b5caf69d…`**，与上一轮 `ch7` 树出的 guest **逐字节相同**（`build/parity/guest.wasm.stamp.json` 记录的 sha 未变，只换了 x64lang 的身份字段）。子集 `--filter '^(ls|cat|sh|grep|df)$'` 5/5 逐字节相同 |
@@ -487,3 +487,167 @@ accepted」）——这是 S4a 把 `d9 f0` 从拒绝改成能发射后测试夹�
 - 本轮开始时 blocks.c6 里**没有任何数组已经被回收**（所有 `calloc` 都是每 body
   一次 + 空 `free`）；已经复用的只有上游 `module.c6` 的 decode/view
   `WScratch`（§5.1）与 `encode.c6` 的 code 缓冲（§10），与本项不重叠。
+
+## 12. 切片四：lift_plan 瘦身
+
+**一句话**：静态 busybox 全量直出的峰值 `VmHWM` 从 **130,508 KB** 降到
+**119,384 KB**（**−11,124 KB = −10.86 MiB**，−8.5%），`VmSize` 从 **172,688 KB**
+降到 **159,552 KB**（−12.83 MiB）；静态 `--survey` **89,116 → 77,980 KB**
+（−10.87 MiB），动态对 `--survey` **33,020 → 30,364 KB**（−2.59 MiB）。产物
+**逐字节不变**（sha256 `fb2f5fa3…`、42,202,113 B）。省下来的不是"产物变小"——
+一个字节都没少——而是 §7/§10.6 一直挂着的那笔 `lift_plan` 26.2 MB 里的
+**11.1 MB**：一张**只用来数数**的 9.2 MB 分派表，和一份**逐字段相同**的块表副本
+1.7 MB。
+
+补丁：`tools/x64lang/patches/d5-s3-plan.patch`（`-p1`，接在 S1 → S2 → S3 → S4 →
+S4a → d5-s0 → d5-s1 → **d5-s2-code-chunks** 之后，**+212/−50** 行，只动
+`src/x64/lift/{driver,export,dispatch,discover}.c6`；`src/x64/wasm/*.c6` 与
+`src/x64/link*.c6` 一行未动）。本节数字都是同一台机器、同一个 §1 采样器（另记
+`VmSize`；先按 §1 校准：node 分配 200 MiB → **250.0 MiB**，与 §1 的 250.2 一致），
+「改前/改后」是两棵只差这一个补丁的树。
+
+**监控方独立复核**（另建 `/tmp/ch11`：S1 + S2 + S3 + S4 + S4a + **d3-s4a-fix-tests** +
+d5-s0 + d5-s1 + d5-s2-code-chunks + d5-s2-block-pool + **d5-s3-plan** 十一张补丁依次
+`-p1` 全干净、`sh build.sh` 通过）：静态全量 **116,044 → 104,904 KB**、静态 `--survey`
+**74,616 → 63,464 KB**（都 −10.9 MiB，与本节一致）；产物仍是 42,202,113 B / sha256
+`fb2f5fa3…`，十一补丁树与十补丁树的 5 行 `x64lang: stats …` `diff` 为空；单元测试
+`wasm/module` **186/0**、`wasm/blocks` 13/0、`wasm/lower` 4/0、`wasm/encode` 4/0、
+`lift` 512/0、`link` 52/0（`module` 那条 1 failure 已由 `d3-s4a-fix-tests.patch` 修掉，
+本片不再携带它）。
+
+### 12.1 26.2 MB 里到底装的是什么（逐个检查点埋点，已丢弃）
+
+一次性的 `fprintf` 探针（读 `/proc/self/statm` 打当前 RSS）插在 `lift_plan()`
+的每个阶段边界上，静态 busybox `--survey --soft-mmu`：
+
+| 检查点 | 改前 RSS | 改后 RSS | 那一段在做什么 |
+|---|---:|---:|---|
+| `plan:entry` | 2,332 KB | 2,400 KB | `lift_plan` 入口（ELF 映像已在） |
+| 解码工作缓冲就位 | 6,908 KB | 6,916 KB | `insns` / `leaders` / `fixups` |
+| `Prog` | 6,940 KB | 6,948 KB | `calloc(1, sizeof(Prog))` |
+| `lf_discover` 结束 | 8,416 KB | 8,484 KB | 函数表、块标签表、种子 |
+| `lf_prescan` 结束 | 14,704 KB | 14,772 KB | **块记录全部就位**（6.0 MB 各代） |
+| `lf_collect_exports` | 14,704 KB | 14,772 KB | 静态 busybox 无导出，0 |
+| **dispatcher** | **24,264 KB** | **14,868 KB** | 改前：`calloc(75,375 × 128 B)`；改后：只数（31 KB 认领集合） |
+| `PlanFunc` 表 | 24,328 KB | 14,932 KB | 3,932 × 24 B |
+| **plan 完成** | **26,100 KB** | **15,024 KB** | 改前：再 `calloc` 一份 71,439 × 24 B 的块表并逐字段拷 |
+
+按分配点摊开的账（静态 busybox：`insn_cap` 16,384、`total_funcs` 3,932、
+`nblocks` 71,439、`capblocks` 131,072、`ndisp` 57,713、`nplt` 0、`nexports` 0）：
+
+| 分配点 | 字节 | 记账 |
+|---|---:|---|
+| `p->disp`：`DispCase` ×（3,932+4+71,439+0 = **75,375** 行） | **9,648,000** | 一行 128 B = `addr/rt/block/ord/fn_addr` + **`name[96]`**；plan 从整张表里只取一个数 `ndisp` |
+| `p->blocks`：`BlockCase` 各代 24 B ×（256+512+…+131,072 = 261,888 行） | **6,285,312** | 最终 cap 131,072 只装 71,439 行；被取代的 9 代永久驻留（§2） |
+| `insns`：16,384 × `sizeof(Insn)` 152 | 2,490,368 | **O(最大 body)**，设计如此（stripped 镜像走 `LF_SYNTH_MAX_BYTES` 16 KiB 下限） |
+| `fixups`：16,384 × `sizeof(Fixup)` 112 | 1,835,008 | 同一形状的第二份工作缓冲；prescan 写、发射读 |
+| `out->blocks` 副本：71,439 × `sizeof(PlanBlock)` 24 | 1,714,536 | 与 `BlockCase` **逐字段相同**，只是为了"所有权"再拷一份 |
+| 发现期表：函数表各代 120 × 8,191 = 982,920 + `xblocks` 32,256 + rel32 基址 2,048 + skip 行 2,304 | 1,019,528 | 实测这一段（含页粒度）1,536 KB |
+| `out->funcs`：3,932 × `sizeof(PlanFunc)` 24 | 94,368 | 真正的 plan 产物 |
+| `leaders`：16,384 × 1 | 16,384 | |
+| `Prog`（含 `LiftMod mods[16]` 的 init/fini 数组） | 34,344 | |
+| 记账残差（页粒度 + 未逐项拆开的短命分配） | ~1.2 MB | **5%**，不假装精确 |
+
+合计 **23,137,848 B ≈ 22.6 MiB**，对实测 23,768 KB（26,100 − 2,332）差 ~1.2 MB。
+一句话：**这 26.2 MB 里 11.1 MB 是"plan 根本用不到的表"**——一张按 128 B/行存的
+分派表（其中 96 B 是 IR 名字）只贡献了一个 `ndisp`，一份块表副本只贡献了同样的
+三个字段——而不是"plan 太大"。
+
+### 12.2 改了什么（两件事）
+
+**① plan 期的分派表只数不建**（`export.c6` 新增 `lf_count_dispatch`）。合并规则
+一条不改：先一函数一行（`skip` 的不算）、每个用到的运行时 trampoline 一行（这两类
+**无条件**追加，和发射器一样），再 `.plt` 别名（**先查重**再追加），最后按
+`cmp_block` 排序后的块记录、每个**不同**地址一行（嵌套片段取 run 的首行＝最外层
+owner）。只把"行"换成"一个 `u64`"：
+
+- 认领集合 =（函数 + trampoline + 被接受的 `.plt` 别名）的地址，静态 busybox
+  **3,936 × 8 B = 31 KB**（原来是 75,375 × 128 B）；
+- 函数/trampoline 地址**排序一次**后二分查找；`.plt` 别名追加在尾部线性扫（这份
+  输入 0 行）；
+- **块这一路不需要进集合**：走查按地址升序、每个地址只出现一次，所以"地址 ≤ 上一个
+  被接受的块地址"就等价于"已经被认领过"（当初要么被追加、要么被函数/`.plt` 挡下）；
+- 那个"两行抢同一个地址"的内部断言照样保留：能撞车的只有两类**无条件**追加的行，
+  所以对排序后的 `claim` 做相邻比较就等于原来的"排序后整表比较"，连报错文本都一样；
+- 发射路径（`lift_program`）**仍然**调 `lf_build_dispatch`，那张表它真要用来写
+  `@x64_dispatch_*`，一个字节没动；plan 期 `p->disp` 保持为 0。
+
+**② 块表不再拷一份**（`driver.c6` + `discover.c6` + `export.c6`）：`struct BlockCase`
+与 `struct PlanBlock` 合成一个类型——后端只读 `addr`/`fn_addr`/`named`，而 leader
+记录本来就带这三个字段；`mod` 留作分派合并的簿记（`lf_func_in` 要它），正好落在
+原来 `bool` 后面的填充里，**行宽仍是 24 B**。`lf_count_dispatch` 就地排序后由
+`lift_plan` **转移所有权**（`out->blocks = p->blocks; p->blocks = 0;`），所以既不会
+重复申请也不会重复释放。
+
+**没动的**：`Insn`/`Fixup` 工作缓冲（解码路径的必须，O(最大 body)）、发现期的函数表
+增长（1→4096 各代）、块记录数组的翻倍增长（见 §12.6）。
+
+### 12.3 前后数字（三个尺度，同一采样器）
+
+| 场景 | 改前 VmHWM | 改后 VmHWM | 省 | 改前 VmSize | 改后 VmSize | 墙钟（前 → 后） |
+|---|---:|---:|---:|---:|---:|---|
+| 静态 busybox 全量发射（`--soft-mmu -o`） | 130,508 KB | **119,384 KB** | 11,124 KB = **10.86 MiB** / 8.5% | 172,688 KB | **159,552 KB** | 18.96 s → 7.55 s |
+| 静态 busybox `--survey --soft-mmu` | 89,116 KB | **77,980 KB** | 11,132 KB = **10.87 MiB** / 12.5% | 132,516 KB | **119,376 KB** | 19.0 s → 7.5 s |
+| 镜像动态对 `--survey --soft-mmu`（2 模块） | 33,020 KB | **30,364 KB** | 2,656 KB = **2.59 MiB** / 8.0% | 65,424 KB | 65,272 KB | 3.5 s → 1.9 s |
+
+重复性：静态两档 `VmHWM` ±4 KB（130,508/130,508、89,112/89,116；
+119,384/119,384、77,980/77,976）；动态对 `VmHWM` ±0.7 MB（改前 33,020/33,712/
+33,020、改后 30,364/31,076/30,044，表里取中位），`VmSize` 那一档在改前有
+65,424/70,540 两个模态（brk 尾巴是否装得下），所以动态对的 `VmSize` 不作结论。
+
+**对账**（plan 检查点，改前 → 改后）：静态 **26,100 → 15,024 KB（−11,076 KB）**，
+动态对 **13,624 → 10,692 KB（−2,932 KB）**。两笔账能对上：
+
+- 静态：`disp` 75,375 × 128 B = 9,648,000 B = 9,421.9 KB，块表副本 71,439 × 24 B =
+  1,714,536 B = 1,674.4 KB，**合计 11,096.3 KB**，实测 −11,076 KB（差 20 KB，页粒度）；
+- 动态：`disp` 20,033 × 128 B = 2,504.1 KB + 副本 18,113 × 24 B = 424.5 KB =
+  **2,928.6 KB**，实测 −2,932 KB。
+
+**和 §11 的叠加**（另一条链，10 张补丁：S1..S4a + d5-s0 + d5-s1 +
+d5-s2-code-chunks + d5-s2-block-pool + **d5-s3-plan**，全部 `-p1` 干净、
+`sh build.sh` 通过）：静态全量 **116,044 → 104,904 KB**（−11,140 KB，`VmSize`
+147,276 KB）、静态 `--survey` **74,616 → 63,472 KB**（−11,144 KB）、动态对
+**28,444 → 26,172 KB**（−2,272 KB）；产物仍是 42,202,113 B / `fb2f5fa3…`。两片
+的收益确实可以相加：一片在 wasm 侧每 body 数组、一片在 lift 侧一次性表。
+
+### 12.4 顺手赚到的：墙钟 2.5×
+
+静态全量从 **18.96 s 降到 7.55 s**、`--survey` 从 19.0 s 降到 7.5 s。原因不是"内存
+少了"（省 11 MB 不足以解释），而是旧 `lf_build_dispatch` 的"这个地址是否已被认领"
+是**每条块记录都线性扫一遍已建好的行**：71,439 块 × 平均约 3 万行 ≈ **2×10⁹ 次**
+128 B 跨步比较，且表有 9.2 MB、几乎每次比较都是 cache miss。`lf_count_dispatch`
+把它换成 31 KB 集合上的二分查找加上面那条"升序即已认领"规则。**注意**：IR 链
+（`lift_program`）仍然付这笔 O(块数 × 行数)，本补丁没碰它。
+
+### 12.5 验收
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| ① **产物逐字节不变（门禁）** | 静态全量 `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`；改前/改后用 `cmp` 相同（10 张补丁的叠加树同样相同） |
+| ② `--stats` 冻结契约 | 两版构建的 5 行 stderr `diff` **为空**：`stats backend=direct funcs=3921 blocks=75178 instructions=273379 syscalls=216 bytes=42202113 structured=2751 dispatcher=1165 reachable=3916 plan=3932 direct_functions=3916 direct_insns=273379 unsupported_insns=0`、`coverage=83 opcodes`、`soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264`、`stats backend=direct modules=1 relocs=0 copies=0 plts=0`（本补丁没有加任何 stats 行） |
+| ③ `--survey` 行 | 静态 `plan=3932 reached=3916 emitted=3930 functions=3935 blocks=75365 structured=2763 dispatcher=1167 cfgs_irreducible=802 cfgs_indirect=180 refused=0 instructions=273986 syscalls=220 blocks_model=75365 lifter_blocks=71439 first_refusal=0x0000000000000000` 逐字节相同；动态对那 5 行（含 `module=0/1`、`refusal x87=12`）也 `diff` 为空——`dispatcher=` 在 survey 行上是 wasm 侧计数，`Plan.dispatcher` 的数值同样一致（见 ②的对账） |
+| ④ 单元测试 | `c6c -I src -test`：`wasm/module` **186**、`wasm/blocks` **13**、`wasm/lower` **4**、`wasm/encode` **4**（其余模块一并跑过，改前/改后逐项相同）：`lift` **512**、`lower` **425**、`machine` **177**、`decode` **129**、`link` **52**、`elf` **20**、`ir` **12**、`diag` **6**、`hash` **5**、`wasm/alu` **23**、`wasm/flags` **9**、`types` **3**，全部 0 failure；唯一失败是 §10 ⑤/§11 记过的那条**改前就有**的 `wasm/module`「子集外指令…an unlowered instruction was accepted」（S4a 把 `d9 f0` 改成可降级后夹具过期），两棵树完全相同 |
+| ⑤ 体积五联表 | `node tools/x64lang/wasm-size-report.mjs out.wasm`：raw **42,202,113**、code **41,893,222**、data **296,903**、elem **7,717**、11 个 section 之和 = 文件长度 `ok`；gz 仍是 2,966,888（§8 已说明是本机 zlib 的差异） |
+| ⑥ 端到端能跑（全量） | `X64LANG_BIN=<本补丁构建> node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8` → **applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184**（25.2 s）；harness 用本补丁构建重出的 guest **42,278,564 B / sha256 `b5caf69d…`**，与 §10.5 ⑤ 记的**逐字节相同**；子集 `--filter '^(ls|cat|sh|grep|df|awk)$'` 6/6 |
+| ⑦ 补丁本身 | 全新 `51efc9f` 副本依次 `patch -p1` 9 张全部干净（`d5-s3-plan` 无 offset/fuzz），`diff -r src` 与施工树**完全相同**，`sh build.sh` 通过（22,240,707 B / 64,065 符号），**新构建的二进制与施工树二进制 `cmp` 相同**，用它重出的产物 sha/size 与 ① 一致 |
+
+### 12.6 仍然是 O(…) 的（更新后的诚实清单）
+
+改后 plan 检查点 15,024 KB（其中 `lift_plan` 自己占 12.6 MB，其余 2.4 MB 是它之前
+就有的 ELF 映像）：
+
+| 项 | 改前 | 改后 | 复杂度 | 能不能再降 |
+|---|---:|---:|---|---|
+| 分派 `DispCase` 表 | 9.2 MB | **0**（认领集合 31 KB） | 曾是 O(函数 + 块) × 128 B | 已消掉；`lift_program` 那份还在，但那是发射器要用的行 |
+| 块表副本 | 1.7 MB | **0**（转移所有权） | — | 已消掉 |
+| 块记录各代 `BlockCase`/`PlanBlock` | 6.0 MB | 6.0 MB | **O(块数)**，翻倍增长 | 能，**下一个目标**：3.0 MB 是被取代的死代（131,072 行的 cap 只装 71,439 行），能靠"分块追加 + 各块排序后归并进精确容量的最终表"降到 ~3.4 MB；代价是排好序的最终表要一次归并，且不能动块的相对顺序（门禁） |
+| `insns` + `fixups` | 4.1 MB | 4.1 MB | **O(最大 body)** | 不能：`invcap = 16,384`（stripped 镜像下限），两条工作缓冲按指令索引；真正的解法仍是 §9 第 3 条（运行时给真 `free()`） |
+| 发现期表（函数表各代 + 块标签 + 种子） | 1.5 MB | 1.5 MB | O(函数) | 能（同样的"各代死块"问题，~1 MB） |
+| `PlanFunc` / `leaders` / `Prog` | 0.14 MB | 0.14 MB | O(函数) | 不能（`PlanFunc` 就是产物） |
+| 记账残差 | ~1.2 MB | ~1.0 MB | — | 页粒度 + 短命分配 |
+
+放到整程序上看：静态全量 119,384 KB ≈ `out` 41.2 MB（§5.3）+ code 段 chunk 链
+41.9 MB（§10）+ **plan 15.0 MB** + `blocks.c6` 13.1 MB（§11 已降到 ~0.3 MB，两片
+叠加后静态全量 **104,904 KB**）+ 其它 ~8 MB。也就是说 §10.6 那张表里 plan 这一行
+从 **26.2 MB 变成 15.0 MB**，剩下的每一分钱都还在 §10.6/§12.6 点过的位置上：**不再
+有"plan 用不到的表"**，只有 O(块数) 的死代和 O(最大 body) 的工作缓冲。
