@@ -489,6 +489,7 @@ S2 的判断在 S3 用模块本身验证了一遍（把 `fix.wasm` 的段表解�
 | **flags 与 add 同源（fixture 自证）** | 两个对照行把同样的操作数走一遍 `add`：`addq-cf … xaddf=0x1 addf=0x1 same=1`、`addq-of … xaddf=0x1a addf=0x1a same=1`；不等即 fixture 以 99 退出 |
 | 单模块逐字节不变 | 静态 `/tmp/bb/busybox --argv busybox,--list --soft-mmu`：sha256 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`、43,040,452 B、`unsupported_insns=0`、`windows=7`，与 S1–S3 逐字节相同。`--stats` 只有一处必然变化：`coverage=82 → 83 opcodes`（多了一行 dispatch） |
 | D2 四例全绿 | `sh out/d2-subset.sh` → **32 ok**，四个 `.wasm` 与 S3 逐字节相同（`afc1e0ed2d67a18e`/`b86f3f634558a2ee`/`260d487fbe7fd76f`/`8e54788fa062f0b6`）——新行不影响不含 xadd 的程序 |
+| 与 S4/D5 的叠放顺序（监控方独立复核） | S1 → S2 → S3 → **S4(xadd)** → S4a 全部 `patch -p1` 干净（只有 offset），`sh build.sh` 通过；再叠 `d5-s0-data-carve.patch`（`--dry-run` 干净 → 实贴 → 重建）后静态 busybox 仍是 **42,202,113 B / sha256 `fb2f5fa3…`**，与只有 D5 时的产物**逐字节相同**——S4a 与 xadd、D5 三者互不影响 |
 | S3 fixture 不动 | `fixmain --lib libdso.so --soft-mmu` → `modules=2 relocs=3 copies=0 plts=1`，宿主 exit 7、stdout `42\n` |
 | 单元测试 | `c6c -I src -test`：`wasm/module` 186、`wasm/lower` 4、`wasm/blocks` 13、`wasm/encode` 4、`lift` 512，全部 0 failure |
 | 补丁本身 | 全新 `51efc9f` 副本上 `patch -p1` 依次应用 S1、S2、S3、S4 均干净（S4：1 文件 +105 行），`sh build.sh` 通过（21,942,362 B / 63,601 符号），`src/` 与施工树 `diff -r` 完全相同；用这份新构建重跑 survey 与 fixture，结论与上表逐字一致 |
@@ -661,10 +662,93 @@ S4a′/S4b/S4c/S4d 的先后顺序要按镜像里的真实用量排，不能按 
   `f2xm1` → S4b → S4c → S4d"：核是 S4a′ 的前置（`fscale`/`fprem` 的商与积要它），而 S4a′
   一落地就清掉 13 条里的 6 条、且每条都有独立真值可对，`f2xm1` 单独只清 1 条。
 
-## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4）
+## 9. S4a 实测（`tools/x64lang/patches/d3-s4a-f2xm1.patch`，基线 `51efc9f` + S1 + S2 + S3）
+
+（本节占用 §9；§10 的引言原写"§9 留给 S5"，已改为 §11，S5 落地时顺延为 §11。）
+
+以下全部是对 lifter `main` `51efc9f` 干净副本按 S1 → S2 → S3 → S4a 顺序 `patch -p1`、
+`sh build.sh` 通过之后的实测输出（`PATH=/usr/bin:/bin`，clang 在 `/usr/lib/llvm-19/bin`，
+该 PATH 够不到它；黄金向量 fixture 由宿主 gcc 编出，被举证的发射/运行路径全程零 clang）。
+本切片不含 `d3-s4-xadd.patch`（两者改同一文件的不同区域，互不依赖）。
+
+### 9.1 做了什么（80-bit 核心 + `f2xm1` + 拒绝账）
+
+- **参考标准**（§1 已钉死，这里落成可执行的判据）：**80-bit 扩展精度、64-bit 尾数、
+  round-to-nearest-even 的正确舍入值**，不是"和硬件逐位相同"。黄金向量由 80 位十进制的
+  `bc -l`（`e()`）生成，再用整数算术（Python `Fraction`，**全程零浮点**）正确舍入一次到
+  80 位，形成"输入 payload / 期望 payload"两列。
+- **扩了哪些 80-bit 核心**（`src/x64/wasm/lower.c6`；本补丁 2 文件 +770/−17 行）：
+  double-double 层（`two_sum`/`two_prod`，Dekker `2^27+1` 分裂）→ `xt_tsum`/`xt_tprod`/
+  `xt_dadd`/`xt_dmul`；把 64-bit 尾数按 RNE 拆成"53 位主词 + 精确余项"的 `xt_scale`；
+  以及把 106 位 dd 收成 `XF_ROUND` 要的 `(hi, lo)` 的那段尾巴（**S4b 直接复用**）。
+- **尾巴的口径**：`|rh|·2^(63-ea)` 是整数（`hi` 的高位）；`rl·2^(63-ea)` 量级 ≤ 2^10，
+  拆成整数部分 `hib` 与小数 `frac`；`frac·2^64` **是精确整数**（`rl` 只 53 位、量级 ≤ 2^10，
+  最低位落在 2^21），所以 128 位的 `(hi, lo)` 一位不丢，缺的只有"`frac` 非零"这一个借位
+  标志。同号走 `hi = hia + hib`（带进位规范化），异号走 `hi = hia − hib − [frac≠0]`、
+  `lo = −lo` 的**二补数**形——这样 RNE 在"正好半个 ulp"上仍然对（`g=1, r=0, s=0`，
+  进位只看 `hi` 的奇偶）；写成"一补数 `~lo`"会让精确值少 2^-64 且让 sticky 恒 1。
+- **`f2xm1` 算法**：`u = x·ln2` 用 dd 乘（`x` 先拆成精确的 `(mh, ml)`）；`k = rint(|x|)`
+  （0.5 的平局取偶，故 `|x| = 0.5 → k = 0`）；`s = u − k·ln2`（`k = 0` 时 `s = u`）；
+  `e = s·P(s)`，`P(s) = Σ_{n=0..24} s^n/(n+1)!` 用 dd 系数 Horner（`|s| ≤ ln2/2`，
+  首个被丢项 `s^25/26!` 相对 ≈ 2^-127）；`r = 2^k(1+e) − 1` 由 `2^k` 的精确常数加成
+  （`k = 0 → r = e`、`k = 1 → r = 2e + 1`、`k = −1 → r = e/2 − 0.5`），再走一次 64 位
+  尾数舍入。
+- **小参数路径 `|x| < 2^-80`**（`ef < 16303`）：这里 `f2xm1` 是线性的，而中间结果 `x·ln2`
+  会掉进 denormal/0，所以改成"把 `u` 当有效位、把指数补偿进结果指数"（`E = ea + e + 1`），
+  一次舍入仍留到最后做。最小 denormal（`2^-16445`）实测回到它自己。
+- **特殊值**：`±0 → ±0`（带符号，extended 的连续延拓）；`NaN → payload 置 quiet 位`
+  （signaling 置 IE）；`±Inf` 也走 `XF_ROUND`（`−Inf → −1`、`+Inf → 指数上溢`）。
+  `|x| > 1` 是 **ISA 的未定义域**（SDM 不给 #IA）：实测硬件把操作数原样返回
+  （`2.0 → 2.0`），模型给 `2^x − 1` 的连续延拓（`2.0 → 3.0`、`−2.0 → −0.75`、
+  `1.5 → 1.828427…`、`−1.5 → −0.646447…`）——两边都确定、都不报异常；S4a 承诺的范围
+  只有 `[−1, 1]`。
+- **拒绝账（只减不增）**：`WX87_TRANS_REG` 里 `(aux & 0x0f) == 0`（`d9 f0` = `f2xm1`）
+  改成发一个真 helper 调用；其余 `d9 f1..ff`（`fyl2x`/`fyl2xp1`/`fpatan`/`fsqrt`/`fscale`/…）
+  **仍是硬错误**——没有 `--allow-*`、没有警告、没有可达性白名单。
+- **helper 的发射方式**：`module.c6` 的 `wm_scan_f2xm1` 先做一次 `d9 f0` 字节扫描、再由
+  解码器确认，只有真出现 `f2xm1` 才在 `wrapper + 1 + XF_COUNT` 处声明那个 helper
+  （`XT_NHELP = 1`）；`wl_xt_helpers` 只发 body、不重新声明（声明顺序由 `w_begin_body`
+  硬性要求）。纯字节扫描会误判：实测让静态产物多 5 字节（43,040,457 B / sha `a7243543…`），
+  改成"解码器确认"后逐字节不变。
+- **两条实现级的坑**（都实测踩到，记给 S4b）：
+  1. `xw_selk(m, t, c, k, b)` 的第 5 个参数是**局部变量号**不是常量（`xw_sel`/`selk`/`selk2`/
+     `selkk` 四个形状不同）。`xw_selk(…, -1, 1)` 想表达 `±1`，实际发成"`sign ? -1 : local#1`"，
+     `k` 变成栈地址 `0x970`，于是所有 `k ≠ 0` 的向量都走错分支，表象只是"末位差 1"，
+     不 dump 内部变量看不出来。
+  2. `frac·2^64` 是精确整数，sticky 不能按 `t != (f64)trunc(t)` 求（两边是同一个 53 位浮点数，
+     永远相等 → sticky 恒 0）；改由 `frac != 0` 直接给借位。
+
+### 9.2 验收
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| **黄金向量 0 失配** | `/tmp/s4a-gold/vectors.txt`：**N = 280**（279 条落在 `[−1,1]`，另 1 条 `x ≈ 1.302` 在域外），**`mismatches = 0`**；其中 98 条 `ef < 16303`（2 条是 ±0 走零路径，其余 96 条走小参数路径）、26 条输入是 denormal。fixture `/tmp/s4a-gold/vec.c`（宿主 gcc，`fldt`/`f2xm1`/`fstpt` 内联汇编，280 条一组）→ 直出 34,980 B wasm，`node tests/direct_host.mjs vec.wasm --expect-exit 0` 退出 0，280 行 16 进制 payload 与 `vectors.txt` 逐字节相同。三条样本（输入 → 期望 = 实测）：`3fff8000000000000000 → 3fff8000000000000000`（`2^1−1`）、`bffe8000000000000000 → bffd95f619980c4336f7`（`2^-0.5−1`）、`00000000000000000001 → 00000000000000000001`（最小 denormal 原样） |
+| **真机 vs 正确舍入（口径证据）** | 同一 fixture 跑宿主 x87：280 条里 **12 条与正确舍入不同**，11 条正好 ±1 ulp，第 12 条是域外 `x ≈ 1.302`（硬件原样回显，模型给 `2^x−1`）。这就是"correctly rounded"与"bit-exact with hardware"不能互划等号的一手证据 |
+| **`--survey` 的 x87 桶实测 −1（不是 −4）** | 基线（S1+S2+S3）：`refused=18`、`survey refusal x87=13`、`xadd=5`。加 S4a：`refused=17`、**`x87=12`**、`xadd=5`。行数变化：`blocks_model 19814 → 19819`、`structured 1590 → 1591`、`instructions 79822 → 79830`；其余（`plan=1916 reached=1813 emitted=1916 functions=1921 dispatcher=308 cfgs_irreducible=258 cfgs_indirect=39 syscalls=469 lifter_blocks=18113`）一字不动。**−1 而不是 −4 的原因**：拒绝按 **block** 记（一个 block 只报第一处），§1 的订正 2 已经预告过；`f2xm1` 的 4 个站点里只有 1 个是所在 block 的首个拒绝，另 3 个被同 block 的 `fyl2x`/`fpatan` 遮住。§1 里"13→7→3→1→0"的预测外推自此作废，以本表为准 |
+| 静态单模块逐字节不变 | `/tmp/bb/busybox --argv busybox,--list --soft-mmu` → 43,040,452 B、sha256 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`，与 S1–S3 逐字节相同（该程序不含 `f2xm1`，helper 一条都不声明） |
+| D2 子集 | `bash out/d2-subset.sh /tmp/s4a/build/x64lang` → **32 ok / PASS**（IR 参考腿要 clang，故这条在带 clang 的 PATH 下跑；四次直出本身仍 `PATH=/usr/bin:/bin` 零 clang） |
+| S3 fixture 不动 | `fixmain --lib libdso.so --soft-mmu --stats` → `modules=2 relocs=3 copies=0 plts=1`、6,655 B、`coverage=82 opcodes`，宿主 exit 7、stdout `42\n` |
+| 补丁本身 | 全新 `51efc9f` 副本 `patch -p1` S1 → S2 → S3 → S4a 全部干净（S4a：2 文件 +770/−17），`sh build.sh` 通过；`src/` 与施工树 `cmp` 完全相同；用这份新构建重跑黄金向量仍 **0 失配**（产物 34,980 B，与施工树逐字节相同），静态产物仍 43,040,452 B / 同 sha |
+| 与仓库里已提交的向量文件一致（监控方独立复核） | 不用本切片自带的 `/tmp/s4a-gold/vectors.txt`，改用仓库里 `tools/x64lang/x87-golden.json` 的 **200 条 `f2xm1` 行**重新生成 fixture（`fldt`/`f2xm1`/`fstpt`，200 条一组，`-mstackrealign` 编出）→ 直出 39,162 B wasm，`direct_host.mjs --expect-exit 0 --save-out` 退出 0，**200/200 行与 `out` 逐字节相同**。同一 fixture 跑宿主 x87：**8/200 与正确舍入不同**——两份独立向量集（200 + 280）合计 480 条全部 0 失配 |
+
+### 9.3 剩下的（S4b 的起手点）
+
+- **`fyl2x`/`fyl2xp1`/`fpatan` 仍是硬错误**。按 §8.4 的站点审计（全 libc 24 站点 / 17 body，
+  其中 13 个超越函数站点：`f2xm1` 4、`fyl2x` 4、`fpatan` 4、`fyl2xp1` 1），S4a 之后
+  这一类还剩 **9 个站点**（`fyl2x` 4 + `fpatan` 4 + `fyl2xp1` 1）。
+- **可复用的部分**：dd 层与 9.1 的尾巴（正确舍入）是公共的。`fyl2x = y·log2(x)` 只要一个
+  `log2` 核加一次乘法；`fyl2xp1` 是 `log2(1+x)`（小 `x` 要有专门路径，理由同 9.1 的
+  小参数路径）；`fpatan` 要 atan 的有理逼近 + 象限/`y=0`/`x=0` 的边界表。
+- **准确性口径**：本切片的模型对 280 条黄金向量是 **0 ulp**（全部正确舍入）；硬件在同一组上
+  12 条不等（11 条 ±1 ulp、1 条域外回显）。后续切片沿用同一口径。
+- **未覆盖**：`|x| > 1` 的域外行为按 ISA 未定义记（模型给连续延拓，硬件回显操作数）；
+  `d9 f1..ff` 里非超越的成员（`fsqrt`/`fscale`/`frndint`/`fprem`/…）仍按名拒绝，
+  归 S4b 之前那批"可精确计算"的实现。
+
+## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。
-（§9 留给 S5，本节先落 D5 的第一笔。）以下全部是对 `51efc9f` 干净副本按 S1 → S2 → S3 →
+（§11 留给 S5，本节先落 D5 的第一笔。）以下全部是对 `51efc9f` 干净副本按 S1 → S2 → S3 →
 S4 依次 `patch -p1` 之后接本补丁（第五张）、`sh build.sh` 通过之后的实测。S4 只动
 `lower.c6` 的 xadd，与本节的两个文件不重叠；带不带 S4，本节重出的静态 busybox 产物
 sha 完全相同，所以下表两种基线都成立。
