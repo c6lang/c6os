@@ -1668,4 +1668,5 @@ fork+动态加载里约 1.5% 会偶发 rc=2）、QEMU 输出直写日志（走�
 （tar/gzip/bzip2 挂住或失败、`/proc`·网络信息类、进程/信号语义、`timeout`
 的 wait4 语义、`uniq`/`strings`/`xargs`、`stat` mode、ramfs 符号链接）。
 修完这三条之后 FAT 盘可写可回读。完整报告见
-`docs/busybox-alpine-report.md`；统一回归并入 `check-linuxabi-all.sh`。
+`docs/parity.md`（304-applet 的历史报告见 `docs/archive/busybox-alpine-report.md`）；
+统一回归并入 `check-linuxabi-all.sh`。

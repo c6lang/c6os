@@ -136,7 +136,7 @@ cache 的 salt，写成 `--split 0` 会换 salt、重新编译 102.6 MB IR，产
 
 ### R4 x64lang 软 MMU 全程加速（用户新增，1-6 全做）
 
-范围：`docs/x64lang-software-mmu-cost.md` 的 “Optimization paths, in priority
+范围：`docs/archive/x64lang-software-mmu-cost.md` 的 “Optimization paths, in priority
 order” 1-6，在 W2c（内联 L1 1024 direct-mapped + 内联 2 MiB block L2 + C 4-way
 TLB + page walk）基础上补齐并量化：
 

@@ -118,11 +118,16 @@ esptool --chip esp32s3 --port /dev/ttyACM0 write-flash 0x0 build/s3/c6os.bin
 
 ## 5. 工具链安装
 
+> 2026-12-07 校：本树**没有** `make install-xtensa` 目标（`Makefile` 的 `.PHONY` 与
+> 目标里都没有它），也**没有** `tools/install-xtensa.sh`。工具链检测/自检只有
+> `make toolchain-info`（`Makefile:1100`，`README.md:60`）。下面的版本/下载口径是
+> 当时的安装计划，保留作参考；照它手工装。
+
 ```sh
-make install-xtensa
+make toolchain-info        # 唯一的工具链入口：检测 C6_ROOT / xtensa-esp-elf-gcc / esptool
 ```
 
-`tools/install-xtensa.sh`：
+`tools/install-xtensa.sh`（**本树不存在，未实现**）：
 
 - 版本：`xtensa-esp-elf 16.1.0_20260609`（Espressif crosstool-NG）
 - 资产：`xtensa-esp-elf-16.1.0_20260609-x86_64-linux-gnu.tar.xz`（84.9 MB）
@@ -162,7 +167,7 @@ clang -fuse-ld=lld -o build/host/test build/host/*.ll -L $C6/tcc -ltcc1
 
 | 编号 | 内容 | 验收 |
 |---|---|---|
-| C0-1 | 跨 TU `declare` 携带类型（`declare i64 @f(ptr, i64)`），不再默认 `i64()` | 两个 TU 的函数指针/返回值类型一致；`tests/abi/` 通过 |
+| C0-1 | 跨 TU `declare` 携带类型（`declare i64 @f(ptr, i64)`），不再默认 `i64()` | 两个 TU 的函数指针/返回值类型一致；`tests/abi/` 通过（**该目录不在本树**：C0 未施工，验收尚未建立） |
 | C0-2 | `--emit-llvm-tu`：每个输入 TU 一个 `.ll`，`-c -o dir/` 语义 | 3 个 TU 分别出 IR，链接后跑通 |
 | C0-3 | 外部全局带 size/align（现在是 `external global i8`） | 跨 TU 读写 `int`/指针不越界 |
 | C0-4 | 不支持的构造给**显式错误**（inline asm、可变参数定义等） | 负向用例报错而非生成坏 IR |
@@ -185,11 +190,16 @@ S3 的 C99 路径与此无关，不受影响。
 | `pthread_create/join/detach/self/equal/exit/key_create/key_delete/getspecific/setspecific` | 8 入口 + 2 个 key 入口，供 `tcc_th()` |
 
 门禁：`xtensa-esp-elf-nm -u build/s3/obj/*.o | grep -v '^$'` 必须落在白名单内
-（`tools/lint-syms.sh`），否则说明某处偷偷用了 libc/编译器运行库。
+（白名单脚本 `tools/lint-syms.sh` **不在本树**，这条门禁目前只能手工对 nm 输出），
+否则说明某处偷偷用了 libc/编译器运行库。
 
 ---
 
 ## 8. lint 脚本
+
+> 2026-12-07 校：下表是当时的计划，**全部未实现**——本树 `tools/` 下没有任何
+> `lint-*.sh`，`Makefile` 也没有 lint 目标。要恢复这些门禁，先把脚本写进
+> `tools/` 再接进 `make`。
 
 | 脚本 | 检查 |
 |---|---|

@@ -2,6 +2,10 @@
 
 ## 现状（本次实测，2026-12-05）
 
+> 2026-12-07 校：文中的产物 hash/大小都属于 2026-12-05 那次重建；**当前随页面发布
+> 的 guest 以 `docs/PROVENANCE.md` 的 `guest-x64-alpine-busybox` 条目为准**，本文
+> 不再追抄它的 hash/大小（§「落地与验证」已注明）。
+
 - **连续 ping 已修好（本轮）**：`ping -c 3 qq.com` 实测发出三个真实探测、
   三行 reply、`3 packets transmitted, 3 packets received`、退出码 0；不带
   `-c` 的 `ping qq.com` 每秒一个探测直到 `^C`，`^C` 后打印真实统计、
@@ -83,7 +87,7 @@
 5. **回归**：`web/x64-alpine/tests/check-ping-node.mjs` 从「必须失败」改成
    「必须有真实 RTT」，并断言失败码；`tools/ws-relay/check-icmp.mjs` 增加
    worker `SOCKET(2,3,1)+SENDTO+RECVFROM` 的 SAB 级覆盖。
-6. **文档**：`tools/ws-relay/PROTOCOL.md`、`docs/wasm-alpine-network-tools-plan.md`、
+6. **文档**：`tools/ws-relay/PROTOCOL.md`、`docs/archive/wasm-alpine-network-tools-plan.md`、
    `web/x64-alpine/README.md` 记下 x64 侧已接入，以及「合成 reply + 真实测量」
    的边界。
 
@@ -201,8 +205,10 @@
   `tools/x64lang/patches/sigframe-rsp-parity.patch` 改正了 `rt_sigframe` 的
   `%rsp` 对齐，页面 guest 随之重建为
   `3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb`
-  （11,060,056 B）：`^C` 现在打印真实统计、`PRC=0`、无
-  `x64lang: guest trap`。下面是定位过程，保留作证据。
+  （11,060,056 B，2026-12-05 那版）：`^C` 从此打印真实统计、`PRC=0`、无
+  `x64lang: guest trap`。**现在随页面发布的不是这版产物**：以
+  `docs/PROVENANCE.md` 的 `guest-x64-alpine-busybox` 条目为准（本文不再追抄它
+  的 hash/大小）。下面是定位过程，保留作证据。
   1. **是哪条指令**：`0x104cd38` 落在 `vfprintf`
      （`/tmp/guest-tty/busybox-tty-lift.elf`，`nm` 0x104cd19..0x104ce78）里，
      是它的第一条 SSE spill
@@ -242,7 +248,10 @@
      - 只打 msg → `5abdf9fc207da1f0bf7e508fd3708d5d6d564184ec2b32dde39c09daf82fa189`
        （11,060,056 B）；
      - msg + sigframe → **`3ac7e279c34bb12ebf7c7df2cb57ac3409d8aa34f0263d32cba7d12c177696fb`**
-       （11,060,056 B）= 现在 `web/x64-alpine/build/busybox-sh-uya.wasm`。
+       （11,060,056 B）= 2026-12-05 那版
+       `web/x64-alpine/build/busybox-sh-uya.wasm`。之后页面 guest 又重建过；
+       **当前发布产物见 `docs/PROVENANCE.md` 的 `guest-x64-alpine-busybox`
+       条目**（hash/大小只在那里维护，本文不抄）。
      `GUEST=web/x64-alpine/build/busybox-sh-uya.wasm node
      web/x64-alpine/tests/check-ping-node.mjs` → **PASS 13/13**，原先 trap 的
      用例现在打印真实统计、`PRC=0`、无 trap：

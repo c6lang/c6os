@@ -65,7 +65,7 @@ const ENOSYS = -38;
  * Guest numbers are asm-generic (musl wasm32).  c6os numbers are x86-64.
  * The four socket numbers that c6os drifts on (44/45/46/47 vs 64/65) are
  * intentionally absent from this L1 table: L1 only needs the hello subset and
- * `docs/wasm-linux-abi-gaps.md` §0.2 says not to reuse them.
+ * `docs/archive/wasm-linux-abi-gaps.md` §0.2 says not to reuse them.
  */
 const G = Object.freeze({
 	write: 64,

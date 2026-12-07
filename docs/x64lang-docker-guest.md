@@ -3,6 +3,10 @@
 状态：2026-12-08（D5：动态镜像默认构建）。工具 `tools/x64-docker-guest.mjs`
 （本文件是它的说明）。
 
+> 2026-12-07 校：§5 实测表和 §8 已知缺口里那两处 `divide error` 记录是当时的实测，
+> A2（`div` 形态）现已按 `docs/parity.md` §9.2 关闭（`--backend direct` 405/405
+> 逐字节一致）；本文没有重跑那两条命令。
+
 一句话：给它一个 x86_64 Docker 镜像引用（或已导出的 rootfs / rootfs tar），
 它解析/导出镜像 → 选中入口 ELF → 按入口形状分两条路：
 
@@ -445,7 +449,7 @@ node tools/x64-docker-guest.mjs busybox:1.36.1-uclibc \
 | x64lang | `--backend=direct --soft-mmu --lift-all --argv sh`；`stats backend=direct funcs=3935 instructions=273986 unsupported_insns=0` |
 | 产物 | `guest.wasm` 39,514,983 B（`--argv busybox,echo,hello` 时；默认 `sh` 时 39,514,951 B，`sha256 21dca53c…`），`.c6img.gz` 767,191 B（440 entries、blob 1,227,520 B） |
 | 启动（`--argv busybox,echo,hello`） | adapter + `c6os.wasm`：`echo hello` → `hello\n`（rc 0，trap 台账为空，窗口表 7 行见 §3.1）；`busybox --list` → 404 行 / 2,777 B |
-| 启动（默认 `--argv sh`） | trap `reason 2 (divide error)` @ `0x4035c2`（x64lang `tests/direct_host.mjs` 得到同一结果）——A2（`div` 形态）缺口，已登记 |
+| 启动（默认 `--argv sh`） | 写本节时：trap `reason 2 (divide error)` @ `0x4035c2`（x64lang `tests/direct_host.mjs` 得到同一结果），当时记为 A2（`div` 形态）缺口。**A2 现已关闭**：`docs/parity.md` §9.2 在同一条 `--backend direct` 路径上 405/405 逐字节一致（`mismatched 0`）；本行没有重测，保留为历史值 |
 
 对比同一镜像的 IR 路径（§5 表：lift 7–12 s + 链接 220–500 s + post-opt 25–29 s），
 direct 把端到端从**分钟级**压到 **20 s**，产物是 IR 的 2–4 倍大（39.5 MB vs
@@ -579,6 +583,7 @@ BusyBox ELF 由 `C6X_TEST_BUSYBOX_ELF` 决定，产物字节只对同一 ELF 可
 - direct 产物的 `argv` 是**构建期**烘死的（`x64lang --argv a,b,c`，逗号分隔、
   上限 64 项），`envp` 固定为 x64lang 的测试环境 `["FOO=bar"]`（x64lang 侧尚无
   `--env`）：要跑哪个 applet 就在构建时给哪个 argv，运行时换 argv 不会生效。
-  另外 `busybox sh` 目前会走到 A2 的 `div` 缺口（`reason 2 (divide error)`）。
+  另外 `busybox sh` 当时会走到 A2 的 `div` 缺口（`reason 2 (divide error)`）；
+  A2 已按 `docs/parity.md` §9.2 关闭，本条没有重测。
 - 固件打包在内存里拼 blob（与 `tools/x64-docker-image.mjs` 相同限制），
   超大镜像请配合 `--max-bytes`。

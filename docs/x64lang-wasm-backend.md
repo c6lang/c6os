@@ -9,7 +9,7 @@ hybrid 兜底与跨模块共享表**都还没有**：
 |---|---|
 | 源码在 lifter 仓 `src/x64/wasm/{encode,lower,alu,blocks,flags,module}.c6`，**纯 c6**，全程不经 LLVM IR / `opt` / `clang` / `wasm-ld` / `wasm-opt` | `x64lang <exe> -o out.wasm` 直接产 wasm32；`--backend=ir` 才是旧的 IR+clang 路径；`X64LANG_BACKEND=<ir\|direct>` 选默认 |
 | 默认值 = `direct`（不是本文件历史上的「默认 ir」） | `src/main.c6` 的 `Cli.backend` 缺省 `BACKEND_DIRECT`，`--help` 同样以 direct 为默认 |
-| **只能单模块**：`--lib`、`--lib-path`、`--module`、`--rtld`、`--table-base`、`--program-module`、`--cache-dir` 被按名拒绝 | `src/main.c6::run_direct()` 开头：`"--lib/--lib-path belong to the IR path's program model (D3)"`、`"--module/--rtld/--table-base describe IR loader metadata (D3)"`、`"--program-module is an IR-path link mode; the direct backend emits a self-contained module"` |
+| **只能单模块**：`--module`、`--rtld`、`--table-base`、`--program-module`、`--cache-dir` 被按名拒绝；`--lib`/`--lib-path` 自 S1 起被接受但不发射 | `src/main.c6::run_direct()`：`--module/--rtld/--table-base` 仍是 `"--module/--rtld/--table-base describe IR loader metadata (D3)"`、`--program-module` 仍是 `"--program-module is an IR-path link mode; the direct backend emits a self-contained module"`；`--lib`/`--lib-path` 现在只走到 `x64lang: stats backend=direct modules=<n> relocs=<n>` 然后 `x64lang: d3: multi-module emission not implemented (needs the guest-addr resolver)`（`tools/x64lang/patches/d3-s1-libs.patch`，对 pristine `51efc9f` 可应用） |
 | 表外指令是**硬错误**，没有静默回退 | 打印 `0x… [ bytes ] mnemonic`、退出码 1，且不写半成品（模块只在完成后 rename 到位）；`--survey` 用实测覆盖率回答「能编多少」 |
 
 因此 §架构 里「未覆盖部分用一条 `call $slow` 兜底」「跨模块走共享 imported

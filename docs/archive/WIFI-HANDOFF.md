@@ -1,10 +1,10 @@
-> **已归档（2026-12-07）**：160 轮排查的 WiFi 接手文档（ESP32-S3 阶段）。细节仍可查，但"现状/下一步"已过期；同一阶段的现行文档见 `docs/wifi-summary.md`、`docs/wifi-plan.md`、`docs/xtensa-preempt-refactor.md`。
+> **已归档（2026-12-07）**：160 轮排查的 WiFi 接手文档（ESP32-S3 阶段）。细节仍可查，但"现状/下一步"已过期；同一阶段的现行文档见 `docs/wifi-summary.md`、`docs/wifi-plan.md`、`docs/archive/xtensa-preempt-refactor.md`。
 
 # c6LOS + ESP32-S3 WiFi：完整接手文档
 
 > 本文档是 160 轮排查的最终汇总。读完这一份就能理解全部现状、证据和下一步。
 > 详细逐轮记录见 `docs/wifi-plan.md`（184 节）；
-> 实时性重构见 `docs/xtensa-preempt-refactor.md`（40 章 / 1412 行）。
+> 实时性重构见 `docs/archive/xtensa-preempt-refactor.md`（40 章 / 1412 行）。
 >
 > **最新进展（第 160 轮）**：
 > - 抢占突破 `WINDOWSTART=0xFFFF`：297~371 行、tick 36~87，
@@ -202,7 +202,7 @@ B 成本最低且信息量最大（当前所有证据都来自同一颗芯片内
 |---|---|
 | `docs/wifi-summary.md` | 一页式总览（先读这个） |
 | `docs/wifi-plan.md` | 184 节逐轮结论（要查细节看这个） |
-| `docs/xtensa-preempt-refactor.md` | 实时性重构的完整分析（809 行） |
+| `docs/archive/xtensa-preempt-refactor.md` | 实时性重构的完整分析（809 行） |
 | `docs/evidence/idf-https-ok.log` | **IDF 成功联网取到 qq.com 的证据** |
 | `docs/evidence/regs-*.txt` | IDF / c6LOS 寄存器对照 |
 | `tools/build-wifi-current.sh` | 可复现的构建配置 |

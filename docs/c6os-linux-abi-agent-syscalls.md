@@ -1,9 +1,15 @@
 # c6os-linux-abi：uya-agent 全 syscall 覆盖
 
-状态：施工中。目标不是把 c6os-linux-abi 扩成完整 Linux ABI，而是让
+状态：施工中（**本文件是计划，不是完成记录** —— 见下方 2026-12-07 校）。目标不是
+把 c6os-linux-abi 扩成完整 Linux ABI，而是让
 **uya-agent 实际会执行到的每一个 x86_64 syscall** 都从规范的
 `linux.syscall(nr:i64, a1..a6:i64) -> i64` 入口得到真实语义，并经
 x64lang/c6os 桥用真实 agent 验证通过。
+
+> 2026-12-07 校：文中三处产物在仓库里都不存在 —— `/tmp/c6os-agent-syscall-matrix.tsv`
+> （临时目录原文已不在）、`tools/c6os-linux-abi/agent-syscall-matrix.tsv`、
+> `tests/c6os-agent-syscalls.sh`。已验收的覆盖记录是
+> `docs/c6os-linux-abi-agent-coverage.md`。
 
 ## 范围
 
@@ -50,7 +56,8 @@ x64lang/c6os 桥用真实 agent 验证通过。
 本身发出，26 个只来自它 fork 的 `bwrap`/`git` 子进程，31 个只在 selftest
 出现。规范入口现状：14 FORWARDED、8 SPECIAL、9 REJECTED、66 MISSING。
 矩阵原文在 `/tmp/c6os-agent-syscall-matrix.tsv`（97 行 + 表头）和
-`/tmp/c6os-agent-syscall-matrix.md`；独立核对命令见该报告 §8。
+`/tmp/c6os-agent-syscall-matrix.md`（两者都不在仓库里，`/tmp` 下现在也不存在）；
+独立核对命令见该报告 §8。
 
 本轮实现边界（诚实口径）：
 
@@ -68,7 +75,9 @@ x64lang/c6os 桥用真实 agent 验证通过。
 
 1. **M0 枚举矩阵**：strace 原始 native agent 的各路径，交叉检查 `.ll`
    中 `__x64_syscall` 站点，列出 (号, 名称, 路径, 当前规范入口状态,
-   所需语义)；写入 `tools/c6os-linux-abi/agent-syscall-matrix.tsv`。
+   所需语义)；写入 `tools/c6os-linux-abi/agent-syscall-matrix.tsv`（**该文件不在树里**；
+   `tools/c6os-linux-abi/` 现在只有 `check-probe.mjs`、`check-tables.mjs`、
+   `known-gaps.tsv`、`linux-x64-table.mjs`、`probe.c`）。
 2. **M1 启动/文件面**：`open`、`readlinkat`、`getcwd`、`fstat`、`poll`、
    `fcntl`、`dup*`、`gettimeofday` 等；启动不再依赖静默失败。
 3. **M2 网络面**：`socket(41)`/`connect(42)`/`sendto(44)`/`recvfrom(45)`/
@@ -137,7 +146,7 @@ make check-wasm-linux-abi WASM_C6=/home/winger/.c6os/bin/c6.bak
 node tools/wasm-linux-abi/check-linux-syscall.mjs
 
 # 真实 agent 端到端（本地 mock）
-sh tests/c6os-agent-syscalls.sh
+sh tests/c6os-agent-syscalls.sh          # **该脚本不在树里**，这条验收命令现在跑不了
 ```
 
 最终必须出现 `PASS: c6os-linux-abi agent syscalls`，并保留每个路径的

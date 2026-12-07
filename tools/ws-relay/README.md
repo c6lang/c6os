@@ -1,6 +1,6 @@
 # tools/ws-relay — WebSocket ↔ TCP relay + DoH for the browser agent
 
-This directory is task **B1** of `docs/wasm-browser-design.md`.
+This directory is task **B1** of `docs/archive/wasm-browser-design.md`.
 
 A browser cannot open raw TCP sockets, send UDP DNS, or send ICMP. A static page
 (GitHub Pages included) also has no server-side egress. The browser agent
@@ -246,7 +246,7 @@ Things the numbers do not say by themselves:
   probes never 503 while a client is at its connection cap.
 - A relay behind a NAT shares one counter for everyone behind that NAT: that
   is why the public limits are 8 rather than 2 (see the `qq.com` incident in
-  `docs/wasm-alpine-network-tools-plan.md`) — do not tighten them without
+  `docs/archive/wasm-alpine-network-tools-plan.md`) — do not tighten them without
   re-running the live `curl https://qq.com` check.
 
 Re-verify after any change (keep the sockets open): 8 spaced handshakes with

@@ -382,18 +382,33 @@ tmpfs                     4.0G      1.0G      3.0G  25% /dev
 ### 12.3 动态镜像：直出后端还差 D3（program model）
 
 ```sh
+# S1 之后（tools/x64lang/patches/d3-s1-libs.patch）
 $ PATH=/usr/bin:/bin x64lang /tmp/dyn/busybox --lib /tmp/dyn/libc.musl-x86_64.so.1 \
-      --module --rtld --soft-mmu -o /tmp/dynrt/bbdyn-direct.wasm
+      --soft-mmu -o /tmp/dynrt/bbdyn-direct.wasm --stats
+x64lang: stats backend=direct modules=2 relocs=1540
+x64lang: d3: multi-module emission not implemented (needs the guest-addr resolver)
+# rc=1，不写半成品
+
+# S1 之前，同一条命令直接死在 flag 上（历史记录）
+$ PATH=/usr/bin:/bin x64lang /tmp/dyn/busybox --lib /tmp/dyn/libc.musl-x86_64.so.1 \
+      --soft-mmu -o /tmp/dynrt/bbdyn-direct.wasm
 x64lang: --lib/--lib-path belong to the IR path's program model (D3)
 
+$ PATH=/usr/bin:/bin x64lang /tmp/dyn/busybox --module --rtld \
+      --soft-mmu -o /tmp/dynrt/bbdyn-direct.wasm
+x64lang: --module/--rtld/--table-base describe IR loader metadata (D3)
+
+# 不给 --lib、让链接器自己解析 DT_NEEDED（今天仍然缺 DSO 定义）
 $ PATH=/usr/bin:/bin x64lang /tmp/dyn/busybox --soft-mmu -o /tmp/dynrt/bbdyn-direct.wasm
 x64lang: /tmp/dyn/busybox: busybox: relocation at 0x00000000000c5418
          (R_X86_64_JUMP_SLOT) needs symbol '__libc_start_main', which no module defines
 ```
 
-也就是说直出后端今天只吃**单模块静态程序**，`--lib`/`--lib-path`/`--module`/
-`--rtld`/`--table-base`/`--program-module` 都被 `src/main.c6::run_direct()`
-按名字拒绝（`src/main.c6:1402`–`1412`），这是 lifter 自己命名的 D3 阶段。
+也就是说直出后端今天只吃**单模块静态程序**。S1 之后 `--lib`/`--lib-path` 已被接受、
+能给出真实的多模块/重定位计数（`modules=2 relocs=1540`，与 IR 链共用同一套
+`lf_count_rows`），但随后按名拒绝**发射**；`--module`/`--rtld`/`--table-base`/
+`--program-module` 仍在 `src/main.c6::run_direct()`（`src/main.c6:1402`–`1412`）
+被按名字拒绝，`--cache-dir` 同理。这些就是 lifter 自己命名的 D3 阶段。
 
 | D3 需要的东西 | 现状 |
 | --- | --- |

@@ -1,5 +1,8 @@
 # API：原生 `os_*` 与兼容 `LOS_*`
 
+> 2026-12-07 校：本文件按 2026-11-27 的头布局写；现存的头是 `include/c6os/*.h` 与
+> `include/los/*.h`（§2、§4 的注释已按当前树改）。
+
 > 相关：[architecture.md](architecture.md) · [api 实现状态见 todo.md](todo.md)
 
 ---
@@ -32,7 +35,9 @@ typedef enum OsError {
 ## 2. 原生 API（c6）
 
 ```c
-/* include/c6os/native.inc —— 只被 .c6 包含；含 !error 原型 */
+/* 头在普通头文件 include/c6os/*.h（如 include/c6os/task.h:49 的 os_task_create）：
+ * 纯 C 原型，返回 int（0 或 -errno）。本树 include/ 下没有任何 .inc 文件，
+ * `include/c6os/native.inc` 不存在。 */
 ```
 
 ### 2.1 任务
@@ -167,7 +172,9 @@ u32  os_version(void);                      /* 0xMMmmpp */
 ## 4. 错误码映射
 
 ```c
-/* include/los/los_err.h */
+/* 本树没有 include/los/los_err.h，也没有任何头文件定义这组 LOS_ERRNO_OS_*；
+ * 现存的 LOS_ERRNO_* 由各子系统头分别定义（如 include/los/los_event.h:6），
+ * POSIX 风格的 errno 在 include/c6os/errno.h。 */
 #define LOS_OK                          0
 #define LOS_ERRNO_OS_NOSYS              (0x02000001u)
 #define LOS_ERRNO_OS_INVALID_PARAM      (0x02000002u)

@@ -1,9 +1,17 @@
 # x64lang 动态模块：编译期独立编译，运行期动态加载（设计）
 
 目标（用户 2026-12-06 指令）：**编译时把每个动态库单独编译成模块；运行时由 guest
-里的动态加载器按需加载、重定位、解析符号并调用**。这取代 `docs/x64lang-dynamic-linking.md`
-里“只在 lift 期静态绑定、wasm 里不实现 ld.so”的旧结论，但保留其中已完成的 M2
-链路（`--lib`、GOT/PLT、COPY、IRELATIVE/IFUNC、init/fini、DT_RELR）。
+里的动态加载器按需加载、重定位、解析符号并调用**。这是
+`docs/x64lang-dynamic-linking.md` 的下一步——那份是这条线的**实测状态**文档
+（本树里 `tools/x64-docker-guest.mjs` 与 `web/x64-alpine/tests/*` 引用的是它）——
+并保留其中已完成的 M2 链路（`--lib`、GOT/PLT、COPY、IRELATIVE/IFUNC、init/fini、
+DT_RELR）。
+
+> 2026-12-07 校：施工顺序受后端选择约束。默认后端是 `direct`，而模块发射
+> （`--module`/`--rtld`/`--table-base`、`--program-module`）只有 IR 路径有，
+> 直出后端遇到即报错退出（`docs/x64lang-backend-default.md` §1「模块发射」行；
+> `docs/x64lang-gap-register.md` B6/A8）。所以在 direct 补齐模块行之前，本文的
+> 加载器只能 `--backend=ir` 走。
 
 ## 1. 硬约束：wasm32 不能在运行时生成代码
 

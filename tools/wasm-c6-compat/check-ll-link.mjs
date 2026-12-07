@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * Acceptance for docs/wasm-guest-linker-feasibility.md section 5:
+ * Acceptance for docs/archive/wasm-guest-linker-feasibility.md section 5:
  * a restricted LLVM IR -> wasm32 writer that runs as a wasm32-linux guest.
  *
  * Build phase (native clang/wasm-ld cross-compilation is unavoidable here,

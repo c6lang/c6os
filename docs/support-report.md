@@ -1,7 +1,7 @@
 # ESP32-S3 自建应用无法从 flash(IROM)执行 —— 问题报告
 
 > 用途：可直接发到 Espressif 论坛 / 提交工单。
-> 整理自 `docs/wifi-plan.md` §58~§74 与 `docs/refs/idf-reference-app.md` 的全部真板实验。
+> 整理自 `docs/wifi-plan.md` §58~§74 与 `docs/archive/idf-reference-app.md` 的全部真板实验。
 
 ---
 

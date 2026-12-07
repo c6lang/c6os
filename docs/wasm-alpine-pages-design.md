@@ -1,7 +1,7 @@
 # wasm-linux Alpine 镜像跑在 GitHub Pages（纯 wasm，非模拟器）
 
 > 状态：进行中 · 关联：[wasm-linux-alpine-v4-design.md](wasm-linux-alpine-v4-design.md)、
-> [wasm-browser.md](wasm-browser.md)、[pages-defaults-design.md](pages-defaults-design.md)
+> [wasm-browser.md](wasm-browser.md)、[pages-defaults-design.md](archive/pages-defaults-design.md)（已归档）
 
 ## 1. 目标与边界
 

@@ -51,7 +51,7 @@ XA_WAIVERS = {
 }
 
 # 已知缺口（F 段：功能性验证）。键是检查名，值写清原因。
-# 只收**已经定位过**的缺口：每一条都在 docs/busybox-alpine-report.md §4.2/§5
+# 只收**已经定位过**的缺口：每一条都在 docs/archive/busybox-alpine-report.md §4.2/§5
 # 里有现象与原因。新增失败不在表里 → 直接判负，防止缺口被悄悄豁免。
 F_WAIVERS = {
     # stat 没把 mode 落到输出（Access 行缺失/不符）

@@ -44,7 +44,7 @@ HTTPS OpenAI-compatible endpoint with HTTP 200, leaf
 `1e7c7edf606d6ebc3a1a91dd1a99c3c62b7d0602fd64ab23c07c986320f48c67`, and a
 real `deepseek-v4.1-flash` completion. The canonical one-import wasm real
 network acceptance is recorded separately in
-`docs/c6os-linux-abi-real-network.md`; it must not be inferred from the native
+`docs/archive/c6os-linux-abi-real-network.md`（2026-12-03 的验收记录，已归档）; it must not be inferred from the native
 reference.
 
 Current acceptance:

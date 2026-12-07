@@ -1,7 +1,7 @@
 /*
  * wasm-ll-link.c -- guest-side, restricted LLVM IR -> wasm32 writer.
  *
- * This is the first concrete experiment of docs/wasm-guest-linker-feasibility.md
+ * This is the first concrete experiment of docs/archive/wasm-guest-linker-feasibility.md
  * section 5: a wasm32-linux program running INSIDE linux-host.mjs (hostExec
  * disabled) that reads a textual .ll from the guest VFS and writes a valid
  * .wasm into the same VFS.  No native clang/wasm-ld/llvm-as is used at run

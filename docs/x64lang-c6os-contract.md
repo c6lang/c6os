@@ -6,7 +6,7 @@
 §7.2 和 §12 记录已提交的 M2 实现已经走到哪、哪些还没达标。
 
 - 规范：`docs/c6os-linux-abi.md`。
-- 设计背景：`docs/x64lang-c6os-integration.md`。
+- 设计背景：`docs/archive/x64lang-c6os-integration.md`（草案 v2，已被本文取代）。
 - 号/结构唯一来源：`include/c6os-linux-abi/c6os_linux_abi.h`；native 别名在
   `include/c6os/linux_abi.h`；wasm 导入声明在
   `include/c6os-linux-abi/c6os_linux_abi_call.h`。

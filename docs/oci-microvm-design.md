@@ -4,6 +4,11 @@
 > 把"能跑一个镜像"变成"客户 CI 里 `docker run` 一行就能跑"。
 > 关联：[m11-docker-iso-design.md](m11-docker-iso-design.md)、[linux-abi-complete.md](linux-abi-complete.md)、
 > [linux-abi.md](linux-abi.md)、[architecture.md](architecture.md)、[todo.md](todo.md)。
+>
+> 2026-12-07 校：O 线**一行都没施工**。`port/x86_64/bzkern.S`、`tools/c6r.py`、
+> `tools/perf-oci.sh` 与 `make x86-bz` / `check-oci-*` / `perf-oci` 在树里都不存在；
+> 现存的 ISO/镜像工具是 `tools/mkiso.py`、`tools/mkdockeriso.py`、
+> `tools/mk-initramfs.py`、`tools/mkfat.py`。下文所有里程碑、表格与验收串都是计划。
 
 > 施工口径（用户给定，本文所有取舍都服从它）：
 > **T4（namespace/cgroup/overlayfs/seccomp）明确不做**；容器 = 一台微虚机，
@@ -119,7 +124,7 @@ docker/containerd content store ───┘    ├─ 摘要缓存：key = sha2
 | 缓存未命中：rootfs → cpio / FAT 卷 | 3.5 MB ≈ 40 ms（Python 首版），目标 ≤ 10 ms | O3 按 §5.1 判据决定是否换 Go |
 | VMM 启动（qemu `-M microvm`，无 BIOS）| 30–60 ms | Firecracker 同类约 10 ms（O5 实测）|
 | guest：壳 → 内核 init → romfs 挂载 → execve | ≤ 25 ms | O1 起用串口时间戳量，写进 `[boot] t=...` 行 |
-| **端到端到应用第一条输出** | **≤ 120 ms（qemu）/ ≤ 60 ms（fc 类）** | `tools/perf-oci.sh` 固定阈值，只防大退化 |
+| **端到端到应用第一条输出** | **≤ 120 ms（qemu）/ ≤ 60 ms（fc 类）** | `tools/perf-oci.sh`（**未创建**）固定阈值，只防大退化 |
 
 ---
 
@@ -236,7 +241,7 @@ virtio-mmio 探测：不依赖 ACPI/设备树（微虚机常常没有），**扫
 
 ### 5.1 语言与分阶段（用测量决定，不拍脑袋）
 
-- **O2 用 Python**（`tools/c6r.py`）：复用 `mk-initramfs.py` / `mkfat.py` 的逻辑，
+- **O2 用 Python**（`tools/c6r.py`，**未创建**）：复用 `mk-initramfs.py` / `mkfat.py` 的逻辑，
   一两百行即可端到端，最先见到 `docker run` 一行出结果。
 - **O3 测出来再定**：判据写死 —— **缓存命中的 `c6r create` 必须 ≤ 20 ms**。
   达不到就把热路径（cpio 打包 + 摘要 + 缓存）换成 Go 单二进制（单文件分发，客户不必装 Python）；
@@ -268,7 +273,7 @@ virtio-mmio 探测：不依赖 ACPI/设备树（微虚机常常没有），**扫
 
 ## 6. 里程碑与验收
 
-每个里程碑独立可回归：`make check-oci-*` 绿、文档同步、上一级不退。
+每个里程碑独立可回归：`make check-oci-*` 绿（**这些目标都还没有**）、文档同步、上一级不退。
 
 | 里程碑 | 内容 | 验收（qemu 真跑） | 打印 |
 |---|---|---|---|
@@ -276,7 +281,7 @@ virtio-mmio 探测：不依赖 ACPI/设备树（微虚机常常没有），**扫
 | **O2** shim v0（qemu 后端）| `tools/c6r.py`：bundle → cpio → `qemu -M microvm -kernel` → 串口流 → `C6EXIT` 解析；容器模式 pid1（不吞信号 + 退出即关机）；`/etc/c6os.json` manifest | `make check-oci-runtime`：**不依赖 docker daemon** —— 造一个 bundle（`config.json` + 静态 ELF）→ `c6r run` → 断言 stdout 内容 + 退出码（含 `exit 7` 用例 + `exit 0` 用例）；另留 `make run-oci-docker` 在有 docker 的宿主上手工验 `docker run --runtime=c6r` | `PASS: oci O2（OCI bundle → 微虚机 → stdout/退出码）` |
 | **O3** 设备面与持久化 | virtio-blk（mmio）+ >32 MB 只读 FAT 卷；virtio-net + `ip=` 解析 + slirp `hostfwd`；`--writable` 构建期重映射；摘要缓存 | `make check-oci-dev`：① >32 MB rootfs 从只读卷起机；② guest `ping` 网关 + 内核 TCP 连宿主 slirp 拿 200；③ `--writable /var/lib/x` 写一次、重启后还在（宿主 `7z l` 旁证）| `PASS: oci O3（virtio 块/网 + 可写重映射）` |
 | **O4** 生命周期 | ctl 通道（第二串口 / vsock）+ SIGTERM 优雅退出 + 超时强杀；`-i`/`-t`；`C6EXIT` 之外的控制行（`C6READY`、`C6LOGLEVEL`）| `make check-oci-lifecycle`：`stop` 在 3 s 内退出，且应用里装的 signal handler 打了一行；无 handler 时 5 s 强杀 | `PASS: oci O4（停/杀/信号语义）` |
-| **O5** 后端矩阵与性能 | `--backend qemu-microvm\|cloud-hypervisor\|firecracker`；`tools/perf-oci.sh`；热路径是否换 Go（§5.1 判据）| `make check-oci-backends`：同一 `c6os-bz.bin` 在三个后端各起一次同一个 Alpine bundle；`make perf-oci` 打端到端 P50/P90 并对照 §3.1 预算 | `PASS: oci O5（三后端 + 启动预算）` |
+| **O5** 后端矩阵与性能 | `--backend qemu-microvm\|cloud-hypervisor\|firecracker`；`tools/perf-oci.sh`（**未创建**）；热路径是否换 Go（§5.1 判据）| `make check-oci-backends`（**未创建**）：同一 `c6os-bz.bin` 在三个后端各起一次同一个 Alpine bundle；`make perf-oci`（**未创建**）打端到端 P50/P90 并对照 §3.1 预算 | `PASS: oci O5（三后端 + 启动预算）` |
 | **O6** 生态接口 | `containerd-shim-c6-v2`（ttrpc）：create/start/delete/kill/exec(明确拒绝)/stats/shim 生命周期；K8s `RuntimeClass: c6` | `make check-oci-containerd`：有 containerd 时手工验；无 containerd 时跑 shim v2 协议自测（mock ttrpc 客户端）| `PASS: oci O6（containerd shim v2）` |
 
 依赖关系：

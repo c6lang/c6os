@@ -1,14 +1,23 @@
 # x64-alpine page: performance baseline, landing budget, and regression gates
 
-Status: baseline measured, budget proposed, gates ready to wire. Everything here
-is measured on the tree at the commit this doc was written against, with the
-**shipped** artifacts — nothing was rebuilt for the numbers below.
+Status: baseline measured, budget proposed; the gates are **not wired** — every
+command in §3 is `node tools/perf/*.mjs` and `tools/perf/` is not in this tree
+(§1's prototypes live in the measuring session's `/tmp/perfbase/`). Everything
+else here is measured on the tree at the commit this doc was written against,
+with the artifacts shipped then — nothing was rebuilt for the numbers below; the
+current shipped artifacts are listed in `docs/PROVENANCE.md`.
 
 | artifact | path | bytes | sha256 (head) |
 |---|---|---|---|
 | guest | `web/x64-alpine/build/busybox-sh-uya.wasm` | 11,060,056 | `3ac7e279c34bb12e…` |
 | kernel | `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 515,479 | `4ad37eea5979246f…` |
 | image | `web/x64-alpine/image/{manifest.json,image.bin}` | 71,879 / 8,297,278 | 520 entries, blobBytes 8,297,278 |
+
+> 2026-12-07 check: the three rows above are the artifacts as they stood when this
+> doc was written (guest `3ac7e279…` is the 2026-12-05 build, see
+> `docs/c6os-wasm-ping-raw-socket.md`). The shipped artifacts of record are the
+> `guest-x64-alpine-busybox` and kernel entries in `docs/PROVENANCE.md`; this
+> table is not maintained as a moving hash record.
 
 Measurement box: Intel Xeon E5-2696 v4 @ 2.20 GHz (44 threads, 62 GB),
 Linux (Deepin 25), Node v24.13.1, Chromium 139.0.7258.66. All times are wall
@@ -278,9 +287,14 @@ Grow ladder in Chromium for the *real* guest memory: 64 MiB 0.04+2.07 ms,
 
 Every row: what is measured, where it stands today, the budget the landing
 feature must respect, the exact command that measures it, and what a
-violation means. Commands are the ones that exist today; the `tools/perf/*`
-entries are the vendored form of this session's prototypes and are the
-intended CI spelling.
+violation means.
+
+> 2026-12-07 check: the command column **cannot be run as written** —
+> `tools/perf/` is not in this tree. Those names are the intended CI spelling
+> for the prototypes described in §1 (`/tmp/perfbase/*.mjs`), not commands that
+> exist today, so the gates are not "ready to wire" until the scripts are
+> vendored. The today/budget numbers below are the measurements and proposals
+> of the writing session.
 
 | # | metric | today | budget | command | violation means |
 |---|---|---|---|---|---|

@@ -1,8 +1,13 @@
 # 浏览器 / GitHub Pages 运行 TUI agent（使用与部署）
 
 > 状态：**B0–B4 已验收**（2026-11-30）。设计见
-> [wasm-browser-design.md](wasm-browser-design.md)；Linux ABI 后端见
+> [wasm-browser-design.md](archive/wasm-browser-design.md)（已归档）；Linux ABI 后端见
 > [wasm-backend-design.md](wasm-backend-design.md)。
+>
+> 2026-12-07 校：部署路径换了 —— `pages.yml:56` 用
+> `tools/wasm-browser/build-x64-alpine.mjs --root web/dist` 从 `web/x64-alpine`
+> 构建站点根，本文件描述的 wasm32 页被 stage 到 `full/`；`make wasm-pages`
+> （`Makefile:4879` → `build-pages.mjs`）只剩旧布局。§1、§3 已按现状改。
 
 ## 0. 现在能做什么
 
@@ -50,8 +55,11 @@ wasm 基础用户态：43 个 BusyBox applet + `/usr/bin/apk` + 本地 `/repo/wa
 # 1) 首次：生成 17MB agent.wasm（复用 P1b 构建；产物在 build/，被 gitignore）
 bash tools/wasm-probe/uya-full/run.sh
 
-# 2) 生成静态站
-make wasm-pages            # → web/dist/
+# 2) 生成静态站（当前部署路径：.github/workflows/pages.yml:56 跑的就是这条）
+node tools/wasm-browser/build-x64-alpine.mjs --root web/dist
+# 站点根是 web/x64-alpine；本文件描述的 wasm32 页被 stage 到 full/ 下
+# （build-x64-alpine.mjs:12-14,139）。`make wasm-pages` 仍存在，但生成的是
+# 旧布局（wasm32 页在根），不要用它当部署步骤。
 
 # 3) 起 Pages 语义服务器（子路径 /c6os/，不设 COOP/COEP）
 node tools/wasm-browser/serve-pages.mjs --port 8080
@@ -124,8 +132,10 @@ GitHub Pages 只返回静态文件，**不能**开 TCP 出口。页面需要另�
   内核/默认 agent 的 wasm 更新需要另行刷新 `gh-pages` 的 wasm 文件。
 - 需要仓库允许 Actions `contents: write`，且 `gh-pages` 无阻止 force push
   的 branch protection。
-- 手动回退：`make wasm-pages`，把 `web/dist/`（含 `.nojekyll`）推到
-  `gh-pages`；Settings 保持 branch/root。
+- 手动回退：先 `node tools/wasm-browser/build-x64-alpine.mjs --root web/dist`
+  （与 `.github/workflows/pages.yml:56` 同一条命令），把 `web/dist/`（含
+  `.nojekyll`）推到 `gh-pages`；Settings 保持 branch/root。`make wasm-pages`
+  仍存在，但它生成的是旧布局，不要用它回退。
 - 必须带 `.nojekyll`（`web/dist/` 已包含）。
 - 所有引用都是相对路径，支持项目页子路径；不要改成 `/wasm/...` 之类根路径。
 - `web/dist/` 是构建产物（`web/.gitignore` 已排除），**不要提交 17MB wasm 到

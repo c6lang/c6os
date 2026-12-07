@@ -1,6 +1,12 @@
 # Stopping a spinning wasm32 app without a Worker per app
 
-Status: measured research, nothing shipped. Every number below comes from the
+Status (2026-12-07 check): measured research; part of it shipped. The x64-alpine
+guest has an
+interrupt path at every host poll point — `web/x64-alpine/web/adapter.mjs`'s
+`_checkInterrupt` (and `_waitSocketReadable` for socket waits), which is the
+rule `docs/ping-ctrl-c-hang-design.md` records — and H1 itself shipped for
+`web/alpine` in asset v15 (§11; `ASSET_VERSION` is `'17'` in
+`web/alpine/alpine-page.js`). Every number below comes from the
 experiments in `/tmp/nokill` (scratch, not in the repo): a loop-head
 instrumenter, a toy wasm32 app, the repo's **real** wasm32 BusyBox
 (`web/alpine/image/bin/busybox`) run under a patched `tools/wasm-linux/linux-host.mjs`,
@@ -9,10 +15,13 @@ and a Chromium harness that runs the same modules in a real `Worker`.
 Companion documents:
 
 * `docs/wasm-app-spin-containment.md` — what the two pages do **today** when a
-  user app spins (nothing on `web/alpine`, a 4 s notice + restart on
-  `web/x64-alpine`). That document's §6(c) conclusion — "JSPI/asyncify can only
+  user app spins (v15 起 `web/alpine` 对没有 syscall 的循环也能在宿主侧杀掉，见该文
+  §3.1；`web/x64-alpine` 是 4 s 通知 + 重启). That document's §6(c) conclusion —
+  "JSPI/asyncify can only
   suspend at an import call, so they cannot interrupt `jmp $`" — is correct for
   **uninstrumented** code and is what this document re-tests with instrumentation.
+* `docs/ping-ctrl-c-hang-design.md` — how a blocking host wait differs from a
+  stalled guest, i.e. what the shipped `_checkInterrupt` path produces.
 * `docs/x64lang-preemption.md` — the lifter's own preemption points, which is
   hypothesis H5 (the compile-time contract) for code we build.
 

@@ -1,8 +1,12 @@
 # 真抢占（preemptive scheduling）for the lifted x64 guest
 
-Status: mechanism + scheduler core + measurements done in a scratch tree; not
-merged into the page build. Everything below is measured on this machine
-(node v24.13.1, V8 13.9, clang 19.1.4), not estimated.
+Status (2026-12-07 check): mechanism + scheduler core + measurements done in a
+scratch tree; the preemptive guest **is** shipped with it (§6.4 — `docs/PROVENANCE.md`
+builds `guest-x64-alpine-busybox` with `--preempt`, and `web/x64-alpine/web/adapter.mjs`
+needed no change). What is not landed is the `fault-signals` /
+`ctxswitch-setcontext` series and the per-function budget `alloca` (§6.5).
+Everything below is measured on this machine (node v24.13.1, V8 13.9,
+clang 19.1.4), not estimated.
 
 ## 0. TL;DR
 
