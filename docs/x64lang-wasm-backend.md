@@ -43,6 +43,30 @@ shipped guest（11,346,777 B、`e2edd99d…`）都是 IR 产物。切到直出�
 - 中间一步（把软 MMU 走 outline 成 `noinline`）在现有 IR 链里就能拿到 4x，
   与直出后端不冲突，两者可以同时做。
 
+## 内存（2026-12-07 实测）
+
+直出静态 busybox（`--soft-mmu`，43,040,452 B；宿主 `tests/direct_host.mjs` 跑完
+`busybox --list`，404 行）。窗口表由模块自己导出（`__w_win_table`），逐行读出来是：
+
+| 行 | guest 基址 | 大小 | 说明 |
+|---|---|---|---|
+| image | `0x400000` | 1.12 MiB | 镜像窗口，装 ELF 本体 |
+| brk | `0x4000000` | 4.00 MiB | 堆窗口 |
+| ram | `0x6000000` | 0.06 MiB | |
+| ram | `0x20000000` | 1.00 MiB | |
+| mmap | `0x80000000` | 16.00 MiB | mmap 竞技场，**固定预留** |
+| ram | `0x7fffff010000` | 8.00 MiB | guest 栈，**固定预留** |
+| **合计** | | **30.25 MiB = 484 页** | 无 `max`，可按需 `memory.grow` |
+
+- 跑完一次 `--list` 内存**增长 0 页**（30.25 MiB 保持）——启动即到顶，之后不动。
+- **93% 是固定预留**：16 MiB mmap + 8 MiB 栈 + 4 MiB 堆 = 28 MiB，guest 镜像本身
+  只占 1.12 MiB。要压内存应该让这三块**按需增长**（min 取小、首次触达再
+  `memory.grow`），而不是去改代码生成——这与 D5 的体积目标是两条独立的线。
+- IR 侧 shipped guest（`busybox-sh-uya.wasm`，11,346,777 B）声明初始内存 298 页 =
+  **18.63 MiB**；它的窗口由 `x64_mmu_window_*` 在运行期管理。
+- 宿主进程峰值 RSS（含模块字节与 V8 编译，不等于 guest 内存）：直出单跑 `--list`
+  **144.6 MiB**；`/full/` 页 10 次独立启动的 applet 验收 **298.9 MiB**。
+
 ## 架构
 
 ```
