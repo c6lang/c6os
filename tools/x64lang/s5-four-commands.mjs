@@ -63,7 +63,7 @@
  *   the four commands reads either (nodename comes from uname(2), not
  *   $HOSTNAME).  --hostname alpine is what makes `-n` deterministic.
  *
- * WASM LEG (red today)
+ * WASM LEG
  *   It boots the artifact through the existing machinery — the same
  *   createRuntime + ImageFs + parseFirmwareContainerAny the page and
  *   tools/parity/all-applets.mjs use — per case, with the spec's argv/envp
@@ -111,13 +111,64 @@
  *   (alpine:3.22 prints `Linux alpine <release> <version...> x86_64 Linux`; the
  *   native leg prints the real line every run, so a format change is visible).
  *
+ * ARBITRARY COMMANDS (--argv, --label)
+ *   The four §5.2 cases are the default, not the only thing the gate can run:
+ *   each `--argv <a,b,c>` adds one case, in the order given, and that case's
+ *   argv vector is exactly what both legs run — the container gets it after
+ *   /bin/busybox (dockerArgv) and the guest gets ['/bin/busybox', ...argv]
+ *   (runWasmCase), so there is no second mapping that could diverge.  This is
+ *   how the *goal's* four commands (echo hello / --list / sh -c 'echo hi' /
+ *   df -h) become expressible with the same instrument:
+ *
+ *     node tools/x64lang/s5-four-commands.mjs --guest G --firmware F \
+ *       --image alpine:3.22 --argv busybox,echo,hello --label 'echo hello'
+ *
+ *   QUOTING: the value is split on `,` and every segment is used verbatim —
+ *   spaces included, no trimming, no unescaping.  An argument that itself
+ *   contains a space therefore survives by quoting the *whole value* for the
+ *   shell: `--argv 'busybox,sh,-c,echo hi'` is the four-element vector
+ *   ['busybox', 'sh', '-c', 'echo hi'] — `sh` and `-c` are separate elements
+ *   and `echo hi` is *one* element, which is what execve sees on both legs.
+ *   A `,` always separates, so an argument that itself contains a comma cannot
+ *   be spelled this way (neither §5.2's four nor the goal's four needs one).
+ *   An empty segment (`--argv a,,b`, a trailing comma, an empty value) is
+ *   refused by name with its index instead of being dropped: an empty vector
+ *   element would change the argv both legs receive, and silently skipping it
+ *   would compare something other than what was asked for.
+ *
+ *   --label names the row (default: the argv joined with single spaces, which
+ *   is ambiguous for `sh -c,echo hi`, so a label is worth giving).  It attaches
+ *   to the --argv immediately before it; a --label with no --argv, a second
+ *   --label for the same --argv, or an empty --label is a usage error.  Ids are
+ *   argv-1..argv-n and --label never changes the id, so a row stays addressable
+ *   the same way in the table and in --json.
+ *
+ *   With no --argv the run is *exactly* the four §5.2 cases — same vectors,
+ *   same ids, same commands, same table — so the default is not a mode, it is
+ *   the unchanged default.  An explicit case is compared on raw merged bytes
+ *   (compare=bytes): the §5.3.1 field exclusion stays tied to the plan's
+ *   `uname -a` row, so `--argv uname,-a` is the literal comparison and will
+ *   FAIL on the fields the container runtime injects.  That is the exclusion's
+ *   whole point, and it is not re-attached by matching on command text.
+ *
+ *   An explicit case that cannot be run natively — docker's own refusal (125/
+ *   126/127 *with* a diagnostic on docker's stderr) or a timeout — makes that
+ *   row BLOCKED with the reason, never a skip and never a PASS.  A program that
+ *   exits 125/126/127 itself (docker's stderr empty: busybox "applet not
+ *   found" is the common one) is a real result and is compared normally, so the
+ *   two are told apart by where the diagnostic came from, not by the code.  The
+ *   default four keep today's environment-error path for docker's refusals,
+ *   because for them a refusal can only be the comparison environment itself.
+ *
  * FLAGS
  *   --self-test       prove the comparison and the rootfs guard without any
  *                     guest: 22 synthetic (native, wasm) pairs + structural
- *                     checks (the identity rules, the `/2` module store and the
- *                     blocker classifier), each naming its rule.  The count is
- *                     printed, not hard-coded here.
- *   --native-only     run the four docker commands only (the green leg).
+ *                     checks (the identity rules, the `/2` module store, the
+ *                     blocker classifier and the --argv parsing/ordering
+ *                     rules), each naming its rule.  The count is printed, not
+ *                     hard-coded here.
+ *   --native-only     run the docker leg only (the four §5.2 commands, or the
+ *                     --argv set), with no guest.
  *   --guest <wasm>    the direct artifact for the wasm leg.
  *   --firmware <c>    optional packed rootfs; `/1` or `/2`, either container
  *                     version (default is the committed rootfs
@@ -134,9 +185,15 @@
  *   --timeout-ms <n>  per case, both legs (default 60000).
  *   --full-output     print every case's merged bytes (default cap 1200 B).
  *   --verbose         print each docker / guest step.
+ *   --argv <a,b,c>    add one case: the argv after /bin/busybox, comma
+ *                     separated and verbatim (repeatable, accumulates in
+ *                     order; see ARBITRARY COMMANDS above).  With no --argv
+ *                     the four §5.2 cases run unchanged.
+ *   --label <name>    how the preceding --argv case appears in the table
+ *                     (default: the argv joined with spaces).
  *
  * EXIT CODES
- *   0 every case PASS; 1 any FAIL or BLOCKED (today's full run is 1: red);
+ *   0 every case PASS; 1 any FAIL or BLOCKED;
  *   2 usage or environment error (no docker, no such image, no kernel wasm).
  *   A missing docker is an environment error, never a FAIL of the guest.
  *
@@ -178,6 +235,52 @@ export const CASES = [
 	{ id: 'uname-a', command: 'uname -a', argv: ['uname', '-a'], compare: 'uname-fields' },
 	{ id: 'busybox-list', command: 'busybox --list', argv: ['busybox', '--list'], compare: 'bytes' },
 ];
+
+/* ------------------------------------------------------------------------ *
+ * --argv: one case per flag, parsed here so the rule lives in one place and
+ * --self-test can exercise it without a docker daemon or a guest.
+ *
+ *   value       segments (verbatim, `,` separates, no trimming/escaping)
+ *   ls,/        ['ls', '/']
+ *   busybox,sh,-c,echo hi            ['busybox', 'sh', '-c', 'echo hi']
+ *
+ * The split is deliberately the whole contract: the shell is what groups the
+ * spaced argument (quote the value: --argv 'busybox,sh,-c,echo hi'), so a
+ * second, hidden rule here (trimming, backslash escapes) would make what the
+ * container and the guest receive differ from what was written.  An empty
+ * segment is refused by name and index: dropping it would silently change the
+ * argv on both legs, and keeping it (an empty string element) is not what
+ * `a,,b` means to a reader, so neither is guessed.
+ * ------------------------------------------------------------------------ */
+export function splitArgvFlag(value) {
+	const text = String(value);
+	const parts = text.split(',');
+	const empty = parts.indexOf('');
+	if (empty >= 0) {
+		throw new Fail(`--argv ${JSON.stringify(text)} has an empty segment at index ` +
+			`${empty} (${parts.length} segment(s), split on ','): every segment becomes one ` +
+			`argv element verbatim, and an empty element would change the argv both legs run; ` +
+			`nothing was run\n${USAGE}`);
+	}
+	return parts;
+}
+
+/** The case set this run uses: the plan's four, byte for byte, when no
+ * `--argv` was given; otherwise exactly the explicit cases in the order the
+ * flags appeared.  Explicit rows are `compare: 'bytes'` — the §5.3.1 uname
+ * exclusion belongs to the plan's own row, not to a command name that happens
+ * to look like it. */
+export function resolveCases(opts) {
+	const flags = (opts && opts.argvFlags) || [];
+	if (flags.length === 0) return CASES.slice();
+	return flags.map((f, i) => ({
+		id: `argv-${i + 1}`,
+		command: f.label === null || f.label === undefined ? f.argv.join(' ') : String(f.label),
+		argv: f.argv.slice(),
+		compare: 'bytes',
+		explicit: true,
+	}));
+}
 
 /* §5.3.1, with the reason that makes the exclusion legitimate. */
 export const EXCLUSIONS = [{
@@ -228,7 +331,8 @@ const X87_MNEMONICS = ['f2xm1', 'fyl2xp1', 'fyl2x', 'fpatan', 'fptan', 'fsincos'
 const USAGE =
 	`usage: node tools/x64lang/s5-four-commands.mjs [--self-test | --native-only] [--guest <wasm>]\n` +
 	`         [--firmware <container>] [--image <ref>] [--json <file>] [--dry-run]\n` +
-	`         [--timeout-ms <n>] [--full-output] [--verbose]\n`;
+	`         [--timeout-ms <n>] [--full-output] [--verbose]\n` +
+	`         [--argv <a,b,c> [--label <name>]]...  (default: the §5.2 four)\n`;
 
 /** A failure that ends the run with a one-line diagnostic (exit 2). */
 class Fail extends Error {
@@ -241,7 +345,7 @@ class Fail extends Error {
 /* ------------------------------------------------------------------------ *
  * CLI
  * ------------------------------------------------------------------------ */
-function parseArgs(argv) {
+export function parseArgs(argv) {
 	const opts = {
 		selfTest: false,
 		nativeOnly: false,
@@ -253,6 +357,9 @@ function parseArgs(argv) {
 		timeoutMs: 60000,
 		fullOutput: false,
 		verbose: false,
+		/* Each --argv appends one case: { argv, label }.  Empty means "the
+		 * plan's four", i.e. resolveCases() returns CASES unchanged. */
+		argvFlags: [],
 		help: false,
 	};
 	for (let i = 0; i < argv.length; i += 1) {
@@ -278,6 +385,27 @@ function parseArgs(argv) {
 			}
 			case '--full-output': opts.fullOutput = true; break;
 			case '--verbose': opts.verbose = true; break;
+			case '--argv': {
+				/* Split now, so a malformed vector fails at the flag that
+				 * carried it (with its index), not after docker has run. */
+				opts.argvFlags.push({ argv: splitArgvFlag(need()), label: null });
+				break;
+			}
+			case '--label': {
+				const name = need();
+				const last = opts.argvFlags[opts.argvFlags.length - 1];
+				if (!last) {
+					throw new Fail(`--label ${JSON.stringify(name)} must follow the --argv it ` +
+						`names (there is no --argv yet; the default §5.2 rows need no label)\n${USAGE}`);
+				}
+				if (last.label !== null) {
+					throw new Fail(`--label ${JSON.stringify(name)}: the preceding --argv already ` +
+						`has the label ${JSON.stringify(last.label)}; one label per --argv\n${USAGE}`);
+				}
+				if (name === '') throw new Fail(`--label needs a non-empty name\n${USAGE}`);
+				last.label = name;
+				break;
+			}
 			case '-h': case '--help': opts.help = true; break;
 			default: throw new Fail(`unknown argument ${a}\n${USAGE}`);
 		}
@@ -681,6 +809,89 @@ export function selfTestCases() {
 		JSON.stringify(EXCLUSIONS[0].fields) === JSON.stringify(['nodename', 'release', 'version']) &&
 		typeof EXCLUSIONS[0].reason === 'string' && EXCLUSIONS[0].reason.length > 40,
 		'the three exclusions are named and carry a reason');
+
+	/* --argv, offline: the case set is the plan's four *unchanged* when nothing
+	 * is passed, and exactly the explicit rows (in flag order) otherwise.  This
+	 * is the property the default relies on, so it is asserted rather than
+	 * assumed. */
+	say(JSON.stringify(resolveCases({ argvFlags: [] })) === JSON.stringify(CASES) &&
+		resolveCases({}).length === 4,
+		'no --argv -> exactly the §5.2 four, byte for byte (ids, commands, vectors, compare)');
+
+	/* Quoting: the comma splits, spaces inside a segment survive verbatim --
+	 * `busybox,sh,-c,echo hi` is four elements, `echo hi` being the fourth. */
+	const spaced = splitArgvFlag('busybox,sh,-c,echo hi');
+	say(JSON.stringify(spaced) === JSON.stringify(['busybox', 'sh', '-c', 'echo hi']) &&
+		spaced.length === 4,
+		'the comma split keeps a segment with a space verbatim (echo hi is one argv element)');
+
+	const oneCase = resolveCases({ argvFlags: [{ argv: ['busybox', 'echo', 'hello'], label: 'echo hello' }] });
+	say(oneCase.length === 1 && oneCase[0].id === 'argv-1' &&
+		oneCase[0].command === 'echo hello' && oneCase[0].explicit === true &&
+		oneCase[0].compare === 'bytes' &&
+		JSON.stringify(oneCase[0].argv) === JSON.stringify(['busybox', 'echo', 'hello']),
+		'one --argv appears as its own row (id argv-1, --label is the command)');
+
+	const manyCases = resolveCases({
+		argvFlags: [
+			{ argv: ['busybox', 'echo', 'hello'], label: 'echo hello' },
+			{ argv: ['busybox', '--list'], label: null },
+			{ argv: ['busybox', 'df', '-h'], label: 'df -h' },
+		],
+	});
+	say(manyCases.length === 3 &&
+		JSON.stringify(manyCases.map((c) => c.id)) === JSON.stringify(['argv-1', 'argv-2', 'argv-3']) &&
+		JSON.stringify(manyCases.map((c) => c.argv)) === JSON.stringify([
+			['busybox', 'echo', 'hello'], ['busybox', '--list'], ['busybox', 'df', '-h'],
+		]) && manyCases[1].command === 'busybox --list' && manyCases[2].command === 'df -h',
+		'multiple --argv flags accumulate in flag order (no label -> the joined argv)');
+
+	/* No divergence: the container's command tail and the guest's argv are the
+	 * same vector -- guestArgv() builds it for the guest, dockerArgv() appends
+	 * it verbatim after the image -- so an --argv case cannot run one thing in
+	 * docker and another in the wasm leg. */
+	const explicitCase = resolveCases({
+		argvFlags: [{ argv: ['busybox', 'sh', '-c', 'echo hi'], label: 'sh -c echo hi' }],
+	})[0];
+	const sameVector = (c) => {
+		const g = guestArgv(c);
+		const d = dockerArgv(c, 'image');
+		return JSON.stringify(g) === JSON.stringify(['/bin/busybox', ...c.argv]) &&
+			JSON.stringify(d.slice(d.length - g.length)) === JSON.stringify(g);
+	};
+	say([...CASES, explicitCase].every(sameVector),
+		'both legs run the same argv vector (docker tail == guest argv, explicit rows included)');
+
+	/* A malformed --argv is refused *by name and index*, never dropped: a
+	 * silently skipped segment would compare an argv neither leg was asked for. */
+	const malformed = (value) => {
+		try { splitArgvFlag(value); return null; } catch (err) { return err; }
+	};
+	const mid = malformed('busybox,,--list');
+	const empty = malformed('');
+	const trailing = malformed('busybox,');
+	say(!!mid && mid instanceof Fail && /--argv/.test(mid.message) &&
+		/empty segment at index 1/.test(mid.message) &&
+		!!empty && /empty segment at index 0/.test(empty.message) &&
+		!!trailing && /empty segment at index 1/.test(trailing.message),
+		'an empty --argv segment is rejected by name with its index (mid/trailing/whole value)');
+
+	/* --label is attached to the preceding --argv, and every misuse is a named
+	 * usage error rather than a silently ignored flag. */
+	const labelRejection = (args) => {
+		try { parseArgs(args); return null; } catch (err) { return err; }
+	};
+	let labelled = null;
+	try { labelled = parseArgs(['--argv', 'busybox,echo,hello', '--label', 'echo hello']); } catch { labelled = null; }
+	const orphanLabel = labelRejection(['--label', 'echo hello']);
+	const twiceLabel = labelRejection(['--argv', 'a', '--label', 'x', '--label', 'y']);
+	const emptyLabel = labelRejection(['--argv', 'a', '--label', '']);
+	say(!!labelled && labelled.argvFlags.length === 1 &&
+		labelled.argvFlags[0].label === 'echo hello' &&
+		!!orphanLabel && /--label/.test(orphanLabel.message) && /preceding --argv|follow the --argv/.test(orphanLabel.message) &&
+		!!twiceLabel && /one label per --argv/.test(twiceLabel.message) &&
+		!!emptyLabel && /non-empty name/.test(emptyLabel.message),
+		'--label attaches to the preceding --argv; orphan/repeated/empty labels are named errors');
 
 	/* The rootfs precondition (§5.3.3), offline. */
 	for (const c of selfTestIdentity()) structural.push({ ok: c.ok, label: c.label, detail: c.detail });
@@ -1154,6 +1365,14 @@ export function dockerArgv(caseDef, image) {
 	return args;
 }
 
+/** The guest's argv for one case.  The only place the guest vector is built, so
+ * "both legs run the same argv" is one definition, not two that could drift:
+ * dockerArgv() appends exactly this after the image, and --self-test compares
+ * the two tails. */
+export function guestArgv(caseDef) {
+	return ['/bin/busybox', ...caseDef.argv];
+}
+
 export function shellQuote(s) {
 	return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
@@ -1320,10 +1539,19 @@ async function runNativeCase(caseDef, tool, opts) {
 	}
 	/* docker's own CLI diagnostics (image pull errors, daemon errors) are not
 	 * the program's stderr: with `--rm` and a local image there are none, and
-	 * a nonzero rc with a CLI diagnostic means the run did not happen. */
-	if (r.rc === 125 || r.rc === 126 || r.rc === 127) {
-		throw new Fail(`docker refused to run ${caseDef.command}: ` +
-			String(r.err.toString('utf8').trim().split('\n')[0] || 'exit ' + r.rc));
+	 * a nonzero rc *with* a CLI diagnostic on docker's own stderr means the run
+	 * did not happen.  The stderr is what tells the two 127s apart: busybox
+	 * prints "applet not found" and exits 127 itself (merged into the pty, so
+	 * it is not in docker's stderr), which is a real result to compare, while
+	 * docker's 125/126/127 carries its own diagnostic.  An explicit --argv row
+	 * reports a run that did not happen as BLOCKED with the reason; the plan's
+	 * four keep the environment-error path, because a refusal there can only
+	 * be the comparison environment itself. */
+	const dockerSaid = r.err.toString('utf8').trim();
+	if ((r.rc === 125 || r.rc === 126 || r.rc === 127) && dockerSaid) {
+		const why = `docker refused to run ${caseDef.command}: ${dockerSaid.split('\n')[0]}`;
+		if (caseDef.explicit) return { capture: capture([], null), blocked: why, stderr: dockerSaid };
+		throw new Fail(why);
 	}
 	return {
 		capture: captureOf(r.out, r.rc),
@@ -1434,7 +1662,7 @@ async function runWasmCase(caseDef, cfg, harness) {
 		 * boot byte-for-byte identical. */
 		moduleStore: cfg.moduleStore || null,
 		tty,
-		argv: ['/bin/busybox', ...caseDef.argv],
+		argv: guestArgv(caseDef),
 		envp: ENVP.slice(),
 		log: () => {},
 	});
@@ -1574,12 +1802,18 @@ async function main() {
 	}
 	const verbose = opts.verbose;
 	const logVerbose = (s) => { if (verbose) console.log(s); };
+	/* The run's case set: the plan's four (§5.2) untouched when no --argv was
+	 * given, otherwise exactly the explicit rows in flag order. */
+	const cases = resolveCases(opts);
 	const doc = {
 		tool: TOOL,
 		schema: SCHEMA,
 		definition: `${DEFINITION_DOC} §5.1: merged stdout+stderr in write order, ` +
 			'exit code low 8 bits, no normalization except §5.3',
 		mode: opts.selfTest ? 'self-test' : opts.dryRun ? 'dry-run' : opts.nativeOnly ? 'native-only' : 'full',
+		caseSource: opts.argvFlags.length
+			? `explicit --argv (${opts.argvFlags.length} case(s), in flag order)`
+			: `plan ${DEFINITION_DOC} §5.2 (the default four)`,
 		envp: ENVP.slice(),
 		exclusions: EXCLUSIONS.map((e) => ({ case: e.case, fields: e.fields.slice(), reason: e.reason })),
 	};
@@ -1606,8 +1840,9 @@ async function main() {
 		/* ---- --dry-run: print the plan, touch nothing ------------------- */
 		if (opts.dryRun) {
 			doc.image = describeImagePlan(opts);
-			doc.cases = CASES.map((c) => ({
+			doc.cases = cases.map((c) => ({
 				id: c.id, command: c.command, argv: c.argv.slice(), compare: c.compare,
+				source: c.explicit ? 'argv' : 'plan',
 				nativeCommand: dockerText(dockerArgv(c, opts.image || '<image>')),
 				verdict: 'PLANNED',
 			}));
@@ -1633,7 +1868,7 @@ async function main() {
 
 		/* ---- native leg (both --native-only and the full run) ----------- */
 		assertDocker();
-		console.log(`${TOOL}: native leg — ${CASES.length} docker runs, image resolution:`);
+		console.log(`${TOOL}: native leg — ${cases.length} docker runs, image resolution:`);
 		const image = resolveImage(opts, (s) => console.log('  ' + s));
 		const committed = loadCommittedRootfs();
 		if (committed) {
@@ -1676,11 +1911,25 @@ async function main() {
 		}
 
 		const native = [];
-		for (const caseDef of CASES) {
+		for (const caseDef of cases) {
 			console.log(`\n  $ ${dockerText(dockerArgv(caseDef, image.selected.ref))}`);
 			const r = await runNativeCase(caseDef, { image: image.selected.ref }, opts);
+			/* A case the native side could not run is that row's BLOCKED with
+			 * the reason -- never a skip and never a PASS.  For the plan's own
+			 * four runNativeCase still throws (a docker refusal there can only
+			 * be the comparison environment), so the default run is unchanged. */
+			if (r.blocked) {
+				native.push({ caseDef, capture: null, verdict: 'BLOCKED', detail: r.blocked });
+				console.log(`    BLOCKED: ${r.blocked}`);
+				continue;
+			}
 			if (r.timedOut) {
-				native.push({ caseDef, capture: null, verdict: 'FAIL', detail: `timeout after ${opts.timeoutMs} ms` });
+				const detail = `timeout after ${opts.timeoutMs} ms`;
+				native.push({
+					caseDef, capture: null,
+					verdict: caseDef.explicit ? 'BLOCKED' : 'FAIL', detail,
+				});
+				if (caseDef.explicit) console.log(`    BLOCKED: the native run ${detail}`);
 				continue;
 			}
 			const bytes = mergedOf(r.capture);
@@ -1789,7 +2038,7 @@ async function main() {
 				console.log(`\n${TOOL}: wasm leg — ${path.basename(opts.guest)} (${cfg.guestBytes.length} B) ` +
 					`through the adapter, one boot per case, no rebuild` +
 					(moduleStore ? `, module store ${moduleStore.entries.length} row(s)` : ''));
-				for (const caseDef of CASES) {
+				for (const caseDef of cases) {
 					try {
 						const r = await runWasmCase(caseDef, cfg, harness);
 						const blocked = !!(r.trap);
@@ -1813,7 +2062,7 @@ async function main() {
 		}
 
 		/* ---- verdicts -------------------------------------------------- */
-		doc.cases = CASES.map((caseDef) => {
+		doc.cases = cases.map((caseDef) => {
 			const n = native.find((x) => x.caseDef.id === caseDef.id);
 			const w = wasm.find((x) => x.caseDef.id === caseDef.id);
 			let verdict = 'FAIL';
@@ -1821,13 +2070,28 @@ async function main() {
 			let note = null;
 			if (opts.nativeOnly) {
 				/* --native-only certifies the native leg only; the wasm side is
-				 * omitted, not BLOCKED. */
-				verdict = n && n.verdict === 'PASS' ? 'PASS' : 'FAIL';
-				note = n && n.verdict === 'PASS' ? 'native leg only (--native-only)' : 'the native leg did not exit 0';
+				 * omitted, not BLOCKED.  A native row that could not run is
+				 * BLOCKED, not FAIL: nothing was compared either way. */
+				if (n && n.verdict === 'PASS') {
+					verdict = 'PASS';
+					note = 'native leg only (--native-only)';
+				} else if (n && n.verdict === 'BLOCKED') {
+					verdict = 'BLOCKED';
+					note = n.detail;
+				} else {
+					verdict = 'FAIL';
+					note = 'the native leg did not exit 0';
+				}
 			} else if (rootfsFail) {
 				/* §5.3.3: an unmet rootfs precondition is FAILED, not skipped. */
 				verdict = 'FAIL';
 				note = rootfsFail;
+			} else if (n && n.verdict === 'BLOCKED') {
+				/* The native side never ran this case: nothing was compared, so
+				 * the row is BLOCKED with the native reason (checkpoint order:
+				 * a rootfs precondition failure is still FAIL above). */
+				verdict = 'BLOCKED';
+				note = n.detail || 'the native leg could not run this case';
 			} else if (w && w.blocked) {
 				verdict = 'BLOCKED';
 				note = w.blocker;
@@ -1850,6 +2114,7 @@ async function main() {
 				command: caseDef.command,
 				argv: caseDef.argv.slice(),
 				compare: caseDef.compare,
+				source: caseDef.explicit ? 'argv' : 'plan',
 				native: n && n.capture ? sideDoc(n.capture) : null,
 				wasm: w && w.capture && !w.blocked ? sideDoc(w.capture) : null,
 				verdict,
@@ -1862,9 +2127,9 @@ async function main() {
 
 		const tally = tallyVerdicts(doc.cases);
 		doc.summary = {
-			native: { pass: CASES.length - nativeFailed, fail: nativeFailed, total: CASES.length },
+			native: { pass: cases.length - nativeFailed, fail: nativeFailed, total: cases.length },
 			wasm: opts.nativeOnly
-				? { pass: 0, fail: 0, blocked: 0, skipped: CASES.length, total: CASES.length }
+				? { pass: 0, fail: 0, blocked: 0, skipped: cases.length, total: cases.length }
 				: tally,
 		};
 		const red = opts.nativeOnly
@@ -1879,12 +2144,12 @@ async function main() {
 				`§5.3.3 makes that a precondition, not a normalization; nothing above certifies parity.`);
 		}
 		if (opts.nativeOnly) {
-			console.log(`${TOOL}: native leg ${CASES.length - nativeFailed}/${CASES.length} PASS ` +
+			console.log(`${TOOL}: native leg ${cases.length - nativeFailed}/${cases.length} PASS ` +
 				`(green today: the image's own busybox, real bytes, real exit codes); ` +
 				`wasm leg omitted (--native-only)`);
 		} else {
-			console.log(`${TOOL}: ${CASES.length} cases — native ${CASES.length - nativeFailed}/${CASES.length} PASS; ` +
-				`wasm ${tally.pass}/${CASES.length} PASS, ${tally.fail} FAIL, ${tally.blocked} BLOCKED`);
+			console.log(`${TOOL}: ${cases.length} cases — native ${cases.length - nativeFailed}/${cases.length} PASS; ` +
+				`wasm ${tally.pass}/${cases.length} PASS, ${tally.fail} FAIL, ${tally.blocked} BLOCKED`);
 			if (rootfsFail) {
 				console.log(`${TOOL}: the guest rootfs precondition failed (§5.3.3) — ${rootfsFailDetail}`);
 			} else if (tally.blocked) {
@@ -1895,7 +2160,8 @@ async function main() {
 				console.log(`${TOOL}: the wasm leg is BLOCKED, not a byte mismatch — ` +
 					(wasmBlocker || wasmFatal || (firstBlocked && firstBlocked.note) ||
 						'the guest traps before the first comparison') +
-					`; the four commands turn green when the slices named above land (${DEFINITION_DOC} §5.2)`);
+					`; the ${cases.length === 4 ? 'four commands' : `${cases.length} commands`} turn green ` +
+					`when the slices named above land (${DEFINITION_DOC} §5.2)`);
 			}
 		}
 		writeJson(opts.json, doc);
@@ -1945,9 +2211,10 @@ function printDryRun(opts, doc) {
 	console.log(`envp        exactly ${ENVP.length}: ${ENVP.join(' ')}`);
 	console.log(`image       ${opts.image || IMAGE_CANDIDATES[0]} (plan; resolution deferred)`);
 	console.log(`            policy: ${doc.image.policy}`);
-	console.log(`\ncases (${CASES.length}):`);
+	console.log(`\ncases (${doc.cases.length}${opts.argvFlags.length ? ', explicit --argv' : ''}):`);
 	for (const c of doc.cases) {
-		console.log(`  ${c.id.padEnd(16)} §5.2 ${c.command.padEnd(20)} compare=${c.compare}`);
+		const tag = c.source === 'argv' ? '--argv' : '§5.2';
+		console.log(`  ${c.id.padEnd(16)} ${tag} ${c.command.padEnd(20)} compare=${c.compare}`);
 		console.log(`    $ ${c.nativeCommand}`);
 	}
 	if (EXCLUSIONS.length) {
@@ -2031,7 +2298,7 @@ function printNativeTable(native, image) {
 		const bytes = n.capture ? mergedOf(n.capture) : Buffer.alloc(0);
 		console.log(`  ${i + 1}  ${n.caseDef.command.padEnd(20)} ` +
 			`${String(bytes.length).padStart(6)} ${String(lineCount(bytes)).padStart(6)} ` +
-			`${String(n.capture ? normRc(n.capture.rc) : 'TIMEOUT').padStart(5)}  ` +
+			`${String(n.capture ? normRc(n.capture.rc) : (n.verdict === 'BLOCKED' ? '-' : 'TIMEOUT')).padStart(5)}  ` +
 			`${sha256(bytes).slice(0, 16)}  ${n.verdict}`);
 	}
 }

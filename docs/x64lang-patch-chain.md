@@ -133,6 +133,35 @@ busybox**，所以探针/静态产物只能拿到 `FAIL` 并说明原因，不�
 页面侧同一份产物走 `c6os-x64-alpine-image/2`（`modules[]` + 条目），页面接受 `/1` 与 `/2`
 （`docs/x64lang-dynamic-linking.md` §12.5），上传入口是页面上的 firmware 框。
 
+### 5.1 任意命令（`--argv`，默认四条不变）
+
+闸能跑的不仅是 §5.2 那四条：`--argv <逗号分隔的 argv>` 按给出顺序追加一行，`--label <名字>`
+命名它在表里怎么显示（紧跟在它要命名的 `--argv` 后面；没有 `--argv` 的 `--label`、同一行第二个
+`--label`、空名字都是 usage error）。两条腿跑**同一个 argv 向量**——容器里是
+`/bin/busybox <argv...>`，guest 里是 `['/bin/busybox', ...argv]`——没有第二份映射可以走岔。
+
+```sh
+node tools/x64lang/s5-four-commands.mjs \
+  --guest /tmp/dg3-out \
+  --firmware /tmp/c6os-goal-acceptance/alpine_3.22/image.c6img.gz \
+  --image alpine:3.22 \
+  --argv busybox,echo,hello       --label 'echo hello' \
+  --argv busybox,--list           --label '--list' \
+  --argv 'busybox,sh,-c,echo hi'  --label "sh -c 'echo hi'" \
+  --argv busybox,df,-h            --label 'df -h'
+```
+
+**引号规则**：值按 `,` 切分，每段**原样**使用——空格保留、不 trim、不反转义。所以带空格的参数靠
+"把整个值交给 shell 引号"活下来：`--argv 'busybox,sh,-c,echo hi'` 切出来是 `busybox` `sh` `-c`
+`echo hi` 四段（`echo hi` 是**一个**参数，这正是两条腿上 execve 看到的东西）。`,` 永远是分隔符，
+所以参数本身含逗号时这个形式表达不了（§5.2 四条和目标四条都不需要）；空段（`a,,b`、尾逗号、
+空值）按名字+下标拒绝，不静默丢掉——丢掉一段等于比较一条谁都没被要求跑的 argv。
+
+不给 `--argv` 时就是 §5.2 那四条：向量、id、命令、表格形状都不变。显式行按原始合并字节比较
+（`compare=bytes`），§5.3.1 的字段豁免仍然只属于计划里的 `uname -a` 那一行（`--argv uname,-a`
+是字面比较，会如实因为宿主注入的字段而 `FAIL`）。显式行在 native 腿跑不起来（docker 自己拒绝、
+超时）时该行是 `BLOCKED` + 原因，不是跳过、也不是 `PASS`。
+
 ## 6. 目标验收（一条命令）
 
 `tools/x64lang/goal-acceptance.mjs` 是**目标本身**作为一条命令：从 `alpine:3.22` 镜像里取
