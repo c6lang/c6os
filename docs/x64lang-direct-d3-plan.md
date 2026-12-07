@@ -148,6 +148,56 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
 "模块先过 wasm 验证器"的前置项。S6 的验收不包含体积目标，页面默认产物在 D5
 完成前仍是 IR 链。
 
+### 2.2 优化该从哪里下手（2026-12-07 实测，`/tmp/bbcheck2.wasm` 对 shipped IR）
+
+先把"大"拆开（`node` 直接读 wasm 段表）：
+
+| 产物 | 文件 | code | data | elem | 代码 B/指令 |
+|---|---:|---:|---:|---:|---:|
+| 直出（静态 busybox，`--soft-mmu`） | 43,040,452 | **41,893,222 (97.3%)** | 1,135,242 (2.6%) | 7,717 | **153.2** |
+| 发布中的 IR（`busybox-sh-uya.wasm`） | 11,346,777 | **10,690,681 (94.2%)** | 650,209 (5.7%) | 2,336 | **39.1** |
+
+31.7 MB 的 guest 内存镜像**不在文件里**（宿主按窗口表清零），所以这不是数据段问题，
+是**纯代码**问题：每条 x86 指令要吐 153 B 的 wasm。
+
+再试"后处理补一刀"（`wasm-opt` 的验证器目前拒这个模块，用 `--no-validation` 绕过）：
+
+| 配置 | 原始字节 | gzip -9 |
+|---|---:|---:|
+| 不优化 | 43,040,452 | **3,508,319** |
+| `-Oz` | 35,776,578 (−16.9%) | 4,699,744 (**+34%**) |
+| `-Oz --converge` | 35,721,959 | — |
+| `-O2` / `-O3` | 38,037,115 / 36,059,320 | — |
+
+**对页面来说 `-Oz` 是负优化**：raw 小了 17%，gz 大了 34%——直出代码里大量重复片段
+本来就被 gzip 压得很狠，binaryen 把重复打散后 gz 反而涨。`-Oz` 的产物仍然能跑
+（`--list` 404 行与 native 逐字一致），所以它适合"raw 体积/解析时间"的场景，不适合
+我们的下载链路。**KPI 定成 gzip 字节 + 每条 x86 指令的 wasm 操作数**，不是 raw。
+
+按预期收益排序（每一条都要单独量 gz，不达标就回退）：
+
+1. **guest 状态进 wasm globals，取消 call 边界 spill**（`src/x64/wasm/lower.c6:43`：
+   现在每次 call 把 16 个 GPR 存进 136 B 的线性内存 state block、entry 再读回）。
+   busybox 有 23,572 次 call，这是每个调用点约 30 条访存指令。globals 是实例级、
+   call 不会破坏它们，语义与"共享 CPU 状态"完全一致。**预期最大**。
+2. **flags 用 1–2 个 global 承载**（现在 lazy 状态要存 4 个字），每个 flag 生产者
+   降到 1–3 条 wasm 指令。
+3. **控制流按"guest 函数"发射，而不是按 block 发射**：现在 `dispatcher=1165`、
+   `blocks=19737`、`funcs=3921`，每个 block 自带函数体/dispatch 开销；可规约的 CFG
+   直接发结构化 `block`/`loop`/`if`，只有不可规约的（`cfgs_irreducible=258`）走
+   `br_table` 调度。
+4. **复用临时 local / `local.tee`**，去掉 `local.get`+`local.set` 往返。
+5. **outline 软 MMU**（`__w_xlate`）：raw 上限 8%（1:1 39,703,543 vs soft 43,040,503），
+   gz 收益更小；它的价值在 i-cache 和解析时间，按第 5 优先级做。
+6. **自建 peephole**（不依赖 binaryen）：`const` 折叠加法、删死 `local.set`、合并
+   相邻访存偏移。
+7. 最后才考虑 `wasm-opt -Oz`，并且只用于 raw/桌面场景（gz 指标下它 +34%）。
+
+验证方式：每条改动都用同一份静态 busybox（`--argv busybox,--list --soft-mmu`）产出
+报告——raw/gz/B 每指令/段表/`--survey` 覆盖率，跑四个命令（`echo hello`、`--list`、
+`sh -c echo hi`、`df -h`）与 native 比对，并用 Node 宿主计时（速度 KPI 用
+`--list` 与 `sh -c` 的 wall time）。**gz 不降的就是失败改动**。
+
 ## 3. 交付方式（本仓库约定）
 
 - 每个阶段产出 `tools/x64lang/patches/d3-s<N>-*.patch`（`diff -Naur`，对 lifter
