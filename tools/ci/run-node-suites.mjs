@@ -163,11 +163,14 @@ const SUITES = [
 			'stage/verdict machinery must keep every row reportable when a later stage dies ' +
 			'(an unrecorded row is BLOCKED, never a silent PASS) and exit 0 only when all five ' +
 			'PASS; stage 3 must drive exactly the goal\'s four --argv/--label pairs in the goal\'s ' +
-			'order (echo hello / --list / sh -c \'echo hi\' / df -h) and derive its verdict from ' +
-			'those four rows — PASS only when all four PASS, a BLOCKED row makes the stage BLOCKED ' +
-			'with the trap address / -ENOSYS named, a FAIL row makes it FAIL with the byte mismatch ' +
-			'named, and a green verdict on the plan §5 four is refused by row; the "from the image, ' +
-			'not from source" guard must accept the image-shaped ' +
+			'order (echo hello / --list / sh -c \'echo hi\' / df -h), and of those the df -h row is ' +
+			'decided by the §5.3.2 channel (s5-df-columns), not by the gate\'s byte-only row — a raw ' +
+			'df FAIL printed alongside a channel PASS is stage PASS with the row marked ' +
+			'via-exclusion (the raw 67 B vs 6023 B numbers still printed in every case), a channel ' +
+			'FAIL is stage FAIL, a channel BLOCKED is stage BLOCKED with its cause, a BLOCKED row ' +
+			'makes the stage BLOCKED with the trap address / -ENOSYS named, a FAIL row makes it FAIL ' +
+			'with the byte mismatch named, and a green verdict on the plan §5 four is refused by ' +
+			'row; the "from the image, not from source" guard must accept the image-shaped ' +
 			'musl pair and refuse — by name — a glibc interpreter, a glibc NEEDED, a static ELF, ' +
 			'aarch64, ELF32, a non-ELF, a truncated file, DWARF, .symtab, a wrong libc SONAME, a ' +
 			'non-DYN libc and a byte mismatch; the /1 container plan, its reader and the ' +

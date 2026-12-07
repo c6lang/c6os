@@ -47,12 +47,28 @@
  *                             sub-row per command (command, verdict, bytes,
  *                             exit, cause) follows it, so the row holding the
  *                             goal back is visible without opening the JSON.
- *                             PASS only if all four PASS: any BLOCKED row makes
- *                             the stage BLOCKED and any FAIL row makes it FAIL,
+ *                             `df -h` is the one row that gate cannot decide:
+ *                             its explicit --argv rows are byte-only by design,
+ *                             and native df is 65 rows of the *container's*
+ *                             mount namespace + statfs values (6023 B) while the
+ *                             guest's / is the firmware's ImageFs (67 B header).
+ *                             So that row's verdict comes from the §5.3.2
+ *                             channel, tools/x64lang/s5-df-columns.mjs, which
+ *                             compares the 67-byte header byte-for-byte and
+ *                             excludes the value columns + row set by name with
+ *                             the reason printed.  Both facts are printed —
+ *                             the raw byte row (byte-only FAIL, both lengths)
+ *                             and `PASS via §5.3.2` — with the channel named as
+ *                             the decider; the raw FAIL is never swallowed.
+ *                             PASS only if the other three PASS byte-for-byte
+ *                             AND the df channel PASSes: any BLOCKED (including
+ *                             a channel BLOCKED) makes the stage BLOCKED and any
+ *                             FAIL (including a channel FAIL) makes it FAIL,
  *                             the summary naming each cause (lift-side trap
- *                             address, -ENOSYS, byte mismatch) rather than a
- *                             count.  The plan §5.2 four are still available by
- *                             calling that gate directly (CHAIN_DOC §6.1).
+ *                             address, -ENOSYS, byte mismatch, channel rule)
+ *                             rather than a count.  The plan §5.2 four are still
+ *                             available by calling that gate directly
+ *                             (CHAIN_DOC §6.1).
  *   [4]  page boot            tools/x64-docker-guest.mjs --firmware writes the
  *                             `c6os-x64-alpine-image/2` container for the same
  *                             program, and the page's own code path boots it
@@ -143,6 +159,11 @@ const C6OS_WASM = path.join(BASE, 'c6os', 'build', 'wasm-load', 'c6os.wasm');
 const IMAGE_TOOL = path.join(REPO, 'tools', 'x64-docker-image.mjs');
 const GUEST_TOOL = path.join(REPO, 'tools', 'x64-docker-guest.mjs');
 const S5_TOOL = path.join(HERE, 's5-four-commands.mjs');
+/* The §5.3.2 channel: the gate that owns the goal's `df -h` row.  It drives
+ * s5-four-commands itself with `df -h` + `cat /proc/mounts` and compares the
+ * header byte-for-byte while excluding the statfs value columns and the row set
+ * by name (CHAIN_DOC §6.1 row 3; docs/x64lang-s5-tcb-argv-plan.md §5.3.2). */
+const DF_COLUMNS_TOOL = path.join(HERE, 's5-df-columns.mjs');
 const CHAIN_DOC = 'docs/x64lang-patch-chain.md';
 
 const DEFAULT_IMAGE = 'alpine:3.22';
@@ -184,6 +205,123 @@ export function goalCaseFlags() {
 	return out;
 }
 
+/* ------------------------------------------------------------------------ *
+ * The §5.3.2 channel for the one goal row a byte comparison cannot decide.
+ *
+ * `df -h`'s native leg is the *container's* mount namespace (65 rows, 6023 B:
+ * the docker overlay, the host's tmpfs, the daemon's bind mounts, statfs(2)
+ * values of the host's disks) while the guest's / is the firmware's ImageFs and
+ * its /proc/mounts honestly declares one `rootfs /` entry busybox skips (67 B
+ * header).  The gate's explicit --argv rows are byte-only by design, so they
+ * report FAIL forever; the row's verdict belongs to tools/x64lang/s5-df-columns.mjs
+ * (§5.3.2: header byte-for-byte, value columns + row set excluded by name, the
+ * reason printed).  These helpers keep both facts — the raw byte row and the
+ * channel's §5.3.2 verdict — so a PASS can never be read as "byte-identical".
+ * ------------------------------------------------------------------------ */
+export const DF_CASE_LABEL = 'df -h';
+export const DF_ROW_ARGV = ['busybox', 'df', '-h'];
+export const DF_CHANNEL = 's5-df-columns';
+export const DF_CHANNEL_TOOL = 'tools/x64lang/s5-df-columns.mjs';
+
+/** Is this gate row the goal's `df -h` row?  Matched by argv, not by label, so
+ * a renamed row cannot silently move the channel. */
+export function isDfRow(row) {
+	return !!(row && Array.isArray(row.argv) &&
+		row.argv.join('\u0000') === DF_ROW_ARGV.join('\u0000'));
+}
+
+/**
+ * The raw numbers for the df row, from the byte row stage 3 captured (falling
+ * back to the channel's own capture when the raw row never ran).  Printed in
+ * every outcome: the raw comparison is evidence, never hidden.
+ */
+export function dfChannelFacts(raw, channel = null) {
+	const num = (v) => (typeof v === 'number' ? v : null);
+	const rawNative = raw && raw.native ? num(raw.native.bytes) : null;
+	const rawWasm = raw && raw.wasm ? num(raw.wasm.bytes) : null;
+	const native = rawNative !== null ? rawNative : (channel ? num(channel.nativeBytes) : null);
+	const wasm = rawWasm !== null ? rawWasm : (channel ? num(channel.wasmBytes) : null);
+	const rawVerdict = raw && raw.verdict ? String(raw.verdict) : 'not run';
+	const b = (v) => (v === null ? 'unknown' : `${v} B`);
+	const identical = native !== null && wasm !== null && native === wasm;
+	return {
+		rawVerdict,
+		nativeBytes: native,
+		wasmBytes: wasm,
+		rawText: `byte-only ${rawVerdict}: wasm ${b(wasm)} vs native ${b(native)}` +
+			(identical ? ' (same length — the bytes themselves were compared)' : ''),
+	};
+}
+
+/**
+ * Classify one s5-df-columns run into the channel's own verdict record.  Pure:
+ * the self-test drives it with synthetic rc/stdout/doc, and stage 3 feeds it the
+ * real child's.  BLOCKED is "the channel could not decide", never a byte FAIL.
+ * `doc` is the channel's --json record (absent exactly when it could not run).
+ */
+export function dfChannelOutcome({ rc = null, spawnError = null, timedOut = false, out = '', doc = null } = {}) {
+	const text = Buffer.isBuffer(out) ? out.toString('utf8') : String(out || '');
+	const empty = {
+		tool: DF_CHANNEL, section: '§5.3.2', status: BLOCKED, note: null,
+		rawBytesOk: null, viaExclusion: false, nativeBytes: null, wasmBytes: null, json: null,
+	};
+	const lines = text.split('\n').map((s) => s.trim()).filter(Boolean);
+	const blockedLine = lines.find((s) => /^s5-df-columns:\s*BLOCKED\s*[—-]/.test(s)) || null;
+	const lastLine = lines[lines.length - 1] || '';
+	if (spawnError) return { ...empty, status: BLOCKED, note: `cannot spawn node: ${spawnError}` };
+	if (timedOut) return { ...empty, status: BLOCKED, note: `the §5.3.2 channel timed out: ${lastLine || 'killed'}` };
+	if (doc && (doc.verdict === PASS || doc.verdict === FAIL)) {
+		const failing = (Array.isArray(doc.checks) ? doc.checks : []).filter((c) => c && !c.ok);
+		return {
+			...empty,
+			status: doc.verdict,
+			note: doc.note || (failing.length
+				? failing.map((c) => `${c.rule}: ${c.detail}`).join('; ')
+				: (doc.verdict === PASS ? 'PASS via §5.3.2' : 'the channel found a difference')),
+			rawBytesOk: typeof doc.rawBytesIdentical === 'boolean' ? doc.rawBytesIdentical : null,
+			viaExclusion: doc.viaExclusion === true,
+			nativeBytes: doc.native && typeof doc.native.bytes === 'number' ? doc.native.bytes : null,
+			wasmBytes: doc.wasm && typeof doc.wasm.bytes === 'number' ? doc.wasm.bytes : null,
+			json: doc,
+		};
+	}
+	if (blockedLine) {
+		return {
+			...empty, status: BLOCKED,
+			note: blockedLine.replace(/^s5-df-columns:\s*BLOCKED\s*[—-]\s*/, ''),
+		};
+	}
+	if (rc === 2) {
+		return {
+			...empty, status: BLOCKED,
+			note: `s5-df-columns refused to run (exit 2 — environment/usage): ${lastLine || 'no message'}`,
+		};
+	}
+	return {
+		...empty, status: BLOCKED,
+		note: `s5-df-columns exited ${rc === null ? 'without an exit code' : rc} without a verdict record: ` +
+			(lastLine || 'no output'),
+	};
+}
+
+/** One sentence for the df row: which channel decided it, and what the raw
+ * comparison said.  Used by the stage summary and the both-facts block. */
+export function dfChannelCause(channel, facts = null) {
+	const raw = facts || dfChannelFacts(null, channel);
+	if (!channel) return `no §5.3.2 channel result — ${raw.rawText}`;
+	if (channel.status === PASS) {
+		if (channel.rawBytesOk === true) {
+			return `byte-for-byte PASS (raw bytes identical), confirmed by ${DF_CHANNEL}; ${raw.rawText}`;
+		}
+		return `PASS via §5.3.2 — decided by ${DF_CHANNEL} (header identical; ${raw.rawText}; ` +
+			`value columns + row set excluded by §5.3.2)`;
+	}
+	if (channel.status === BLOCKED) {
+		return `BLOCKED by ${DF_CHANNEL} (§5.3.2): ${channel.note || 'the channel could not decide'}; ${raw.rawText}`;
+	}
+	return `FAIL by ${DF_CHANNEL} (§5.3.2): ${channel.note || 'a compared fact differs'}; ${raw.rawText}`;
+}
+
 /**
  * The goal's one-line cause for a sub-row: the gate's own note when it has one
  * (it already derives the trap address / -ENOSYS sentence), else the failing
@@ -208,38 +346,86 @@ export function goalRowCause(row) {
 
 /**
  * Stage 3's verdict from the gate's case rows, without trusting the gate's
- * summary counts: PASS only when every row PASSes; BLOCKED when a row is BLOCKED
- * (nothing was compared there) and FAIL when a row ran and did not match.  A
- * BLOCKED row is never PASS-by-omission, and the reason always names the row
- * and its cause, never just `N/M`.
+ * summary counts: PASS only when every deciding row PASSes; BLOCKED when a row
+ * is BLOCKED (nothing was compared there) and FAIL when a row ran and did not
+ * match.  A BLOCKED row is never PASS-by-omission, and the reason always names
+ * the row and its cause, never just `N/M`.
+ *
+ * `channel` is the §5.3.2 result for the `df -h` row.  When it is supplied, it —
+ * not the gate's raw byte row — decides that row: a raw FAIL + channel PASS is
+ * a PASS marked via-exclusion, a channel FAIL is a FAIL and a channel BLOCKED is
+ * a BLOCKED, each naming the channel as the decider and keeping the raw byte
+ * numbers.  Without it the raw rows decide as before (the gate called directly
+ * keeps its byte-only contract).
  */
-export function goalStageVerdict(cases, image = DEFAULT_IMAGE) {
+export function goalStageVerdict(cases, image = DEFAULT_IMAGE, channel = null) {
 	const rows = Array.isArray(cases) ? cases : [];
 	if (!rows.length) {
-		return { status: BLOCKED, reason: 's5-four-commands returned no case rows: nothing was compared' };
+		return { status: BLOCKED, rows: [], reason: 's5-four-commands returned no case rows: nothing was compared' };
 	}
-	const passed = rows.filter((c) => c && c.verdict === PASS).length;
-	const blocked = rows.filter((c) => c && c.verdict === BLOCKED);
-	const failed = rows.filter((c) => c && c.verdict !== PASS && c.verdict !== BLOCKED);
-	const name = (c) => `${c.command || c.id || '?'} (${goalRowCause(c)})`;
+	const decisions = rows.map((c) => {
+		if (channel && isDfRow(c)) {
+			const facts = dfChannelFacts(c, channel);
+			return {
+				row: c, df: true, status: channel.status,
+				cause: dfChannelCause(channel, facts), rawVerdict: c.verdict, facts,
+				viaExclusion: channel.viaExclusion === true,
+			};
+		}
+		return {
+			row: c, df: false, status: c ? c.verdict : BLOCKED, cause: goalRowCause(c),
+			rawVerdict: c ? c.verdict : null, facts: null, viaExclusion: false,
+		};
+	});
+	/* The channel is the df row's decider even if the gate returned no df row
+	 * (a wiring defect goalCaseMismatch already refuses; this keeps the stage
+	 * from silently downgrading to a byte verdict). */
+	if (channel && !rows.some(isDfRow)) {
+		const facts = dfChannelFacts(null, channel);
+		decisions.push({
+			row: { command: DF_CASE_LABEL, argv: DF_ROW_ARGV.slice() }, df: true,
+			status: channel.status, cause: dfChannelCause(channel, facts), rawVerdict: null,
+			facts, viaExclusion: channel.viaExclusion === true,
+		});
+	}
+	const passed = decisions.filter((d) => d.status === PASS);
+	const blocked = decisions.filter((d) => d.status === BLOCKED);
+	const failed = decisions.filter((d) => d.status !== PASS && d.status !== BLOCKED);
+	const name = (d) => `${d.row.command || d.row.id || '?'} (${d.cause})`;
+	/* Even when a *different* row is the wall, the summary says which channel
+	 * decided df — its PASS must not be read as a byte comparison. */
+	const dfNote = channel && decisions.some((d) => d.df && d.status === PASS)
+		? `; ${DF_CASE_LABEL}: PASS via §5.3.2 (decided by ${DF_CHANNEL}; the raw byte row is printed, not counted)`
+		: '';
 	if (blocked.length) {
 		return {
-			status: BLOCKED,
-			reason: `${passed}/${rows.length} PASS, ${blocked.length} BLOCKED` +
+			status: BLOCKED, rows: decisions,
+			reason: `${passed.length}/${decisions.length} PASS, ${blocked.length} BLOCKED` +
 				(failed.length ? `, ${failed.length} FAIL` : '') + ': ' +
 				blocked.map(name).join('; ') +
-				(failed.length ? `; also FAIL ${failed.map(name).join('; ')}` : '') +
+				(failed.length ? `; also FAIL ${failed.map(name).join('; ')}` : '') + dfNote +
 				' — a BLOCKED row means the comparison never happened, which is a wall, not a byte mismatch',
 		};
 	}
 	if (failed.length) {
 		return {
-			status: FAIL,
-			reason: `${passed}/${rows.length} PASS, ${failed.length} FAIL: ${failed.map(name).join('; ')}`,
+			status: FAIL, rows: decisions,
+			reason: `${passed.length}/${decisions.length} PASS, ${failed.length} FAIL: ` +
+				`${failed.map(name).join('; ')}${dfNote}`,
 		};
 	}
+	if (channel) {
+		const plain = decisions.filter((d) => !d.df).map((d) => d.row.command || d.row.id);
+		const df = decisions.find((d) => d.df) || null;
+		const parts = [];
+		if (plain.length) {
+			parts.push(`${plain.length}/${rows.length} PASS byte-for-byte vs ${image} (${plain.join(', ')})`);
+		}
+		if (df) parts.push(`${DF_CASE_LABEL} ${df.cause}`);
+		return { status: PASS, rows: decisions, reason: parts.join('; ') };
+	}
 	return {
-		status: PASS,
+		status: PASS, rows: decisions,
 		reason: `${rows.length}/${rows.length} PASS byte-for-byte vs ${image} ` +
 			`(${rows.map((c) => c.command || c.id).join(', ')})`,
 	};
@@ -1358,7 +1544,8 @@ function lifterRefusal(res) {
 
 /* [3] the four commands, through the gate that owns them. */
 /** One sub-row per goal command, so the row holding the goal back is visible
- * without opening the JSON. */
+ * without opening the JSON.  The `df -h` row is marked as a raw byte row: its
+ * verdict is printed by the §5.3.2 channel right after this table. */
 function printGoalCases(cases) {
 	say(`\n  the goal's four, in the goal's order ` +
 		`(bytes = wasm-side merged stdout+stderr, exit = wasm exit code)`);
@@ -1367,10 +1554,67 @@ function printGoalCases(cases) {
 		const c = cases[i] || {};
 		const wasmBytes = c.wasm && typeof c.wasm.bytes === 'number' ? String(c.wasm.bytes) : '-';
 		const wasmExit = c.wasm && typeof c.wasm.exitCode === 'number' ? String(c.wasm.exitCode) : '-';
-		const cause = c.verdict === PASS ? '' : `  ${goalRowCause(c)}`;
+		let cause = c.verdict === PASS ? '' : `  ${goalRowCause(c)}`;
+		if (isDfRow(c)) cause += '  [raw byte row only — the §5.3.2 channel below decides this row]';
 		say(`  ${String(i + 1).padEnd(2)} ${String(c.command || c.id || '?').padEnd(20)} ` +
 			`${String(c.verdict || '?').padEnd(7)} ${wasmBytes.padStart(6)} ${wasmExit.padStart(5)}${cause}`);
 	}
+}
+
+/** The df row has two facts and one verdict: the raw byte comparison the gate
+ * ran (byte-only by design), and the §5.3.2 channel that owns the row.  Both are
+ * printed and the channel is named as the decider, so nobody reads the stage
+ * PASS as "df matched the container byte-for-byte" — and the raw FAIL is never
+ * swallowed. */
+function printDfBothFacts(raw, channel) {
+	const facts = dfChannelFacts(raw, channel);
+	const channelVerdict = !channel
+		? 'no result'
+		: channel.status === PASS
+			? (channel.rawBytesOk === true
+				? 'PASS (raw bytes identical — no exclusion needed)'
+				: 'PASS via §5.3.2 (header byte-identical; value columns + row set excluded by name)')
+			: `${channel.status}: ${channel.note || 'no detail'}`;
+	say('  df -h — both facts (one row, one verdict; the channel decides, the raw row is not swallowed):');
+	say(`    raw       ${facts.rawText}   [s5-four-commands --argv ${DF_ROW_ARGV.join(',')}]`);
+	say(`    channel   ${channelVerdict}   [${DF_CHANNEL_TOOL}]`);
+	say(`    decider   ${channel ? `${channel.status} by ${DF_CHANNEL} (§5.3.2)` : 'no channel result'}` +
+		` — the raw ${facts.rawVerdict} above is printed, never counted as this row's verdict`);
+}
+
+/** [3b] the §5.3.2 channel owns the df row.  It drives s5-four-commands itself
+ * (`df -h` + `cat /proc/mounts`) and applies §5.3.2 to the captured bytes, so
+ * this stage neither re-interprets them nor decides df with a byte comparison
+ * it knows cannot hold.  A channel that cannot run is BLOCKED with its cause, a
+ * channel that finds a difference is FAIL — never silently dropped. */
+async function stageDfChannel(ctx) {
+	const { opts } = ctx;
+	say(`\n  df -h's verdict is the §5.3.2 channel, not the gate's byte row: ${DF_CHANNEL_TOOL}`);
+	say('  (§5.3.2: the 67-byte header byte-for-byte; value columns + row set excluded by name, reason printed)');
+	const jsonPath = path.join(ctx.work, 's5-df-columns.json');
+	fs.rmSync(jsonPath, { force: true });
+	const args = [DF_COLUMNS_TOOL, '--firmware', ctx.containerPath, '--guest', ctx.guest.path,
+		'--image', opts.image, '--json', jsonPath, '--timeout-ms', String(S5_CASE_TIMEOUT_MS)];
+	printCommand(process.execPath, args);
+	const r = await spawnCapture(process.execPath, args, { timeoutMs: opts.timeoutMs });
+	if (r.out.length) say(printable(r.out, opts.fullOutput ? 1 << 20 : 8000));
+	if (r.err.length) say(printable(r.err, opts.fullOutput ? 1 << 20 : 2000));
+	let doc = null;
+	if (fs.existsSync(jsonPath)) {
+		try { doc = JSON.parse(fs.readFileSync(jsonPath, 'utf8')); } catch { doc = null; }
+	}
+	const channel = dfChannelOutcome({
+		rc: r.rc, spawnError: r.spawnError, timedOut: r.timedOut,
+		out: r.out.toString('utf8'), doc,
+	});
+	ctx.dfChannel = {
+		section: channel.section, tool: channel.tool, status: channel.status, note: channel.note,
+		rawBytesIdentical: channel.rawBytesOk, viaExclusion: channel.viaExclusion,
+		native: channel.nativeBytes === null ? null : { bytes: channel.nativeBytes },
+		wasm: channel.wasmBytes === null ? null : { bytes: channel.wasmBytes },
+	};
+	say(`  channel verdict: ${channel.status}${channel.note ? ` — ${channel.note}` : ''}`);
+	return channel;
 }
 
 async function stageFourCommands(ctx) {
@@ -1422,10 +1666,20 @@ async function stageFourCommands(ctx) {
 		throw new StageFailure(`the native leg failed ${native.fail}/${native.total}: the comparison has no ` +
 			'reference, so the wasm verdict does not certify parity');
 	}
-	/* The stage verdict is derived from the four rows, never from the gate's
-	 * summary alone: PASS only if all four PASS, any BLOCKED row makes the stage
-	 * BLOCKED and any FAIL row makes it FAIL, with the cause named. */
-	const goal = goalStageVerdict(cases, opts.image);
+	/* The df row's verdict is not the byte row above: it belongs to the §5.3.2
+	 * channel, which re-runs `df -h` (+ `cat /proc/mounts`) and compares the
+	 * header byte-for-byte while excluding the statfs value columns and the row
+	 * set with the reason printed.  The raw row is kept and printed as evidence;
+	 * it never decides this row, and it is never hidden either. */
+	const dfRaw = cases.find(isDfRow) || null;
+	const channel = await stageDfChannel(ctx);
+	printDfBothFacts(dfRaw, channel);
+	/* The stage verdict is derived from the deciding rows, never from the gate's
+	 * summary alone: the other three PASS byte-for-byte AND the df channel
+	 * PASSes; any BLOCKED (including a channel BLOCKED) makes the stage BLOCKED
+	 * and any FAIL (including a channel FAIL) makes it FAIL, with the cause
+	 * named. */
+	const goal = goalStageVerdict(cases, opts.image, channel);
 	if (goal.status === BLOCKED) throw new Blocked(goal.reason);
 	if (goal.status === FAIL) throw new StageFailure(goal.reason);
 	return { reason: goal.reason };
@@ -1686,6 +1940,8 @@ export function dryRunPlan(opts) {
 				[process.execPath, [S5_TOOL, '--firmware', container, '--guest', guest, '--image', opts.image,
 					...goalCaseFlags(),
 					'--json', path.join(work, 's5-four-commands.json'), '--timeout-ms', String(S5_CASE_TIMEOUT_MS)]],
+				[process.execPath, [DF_COLUMNS_TOOL, '--firmware', container, '--guest', guest, '--image', opts.image,
+					'--json', path.join(work, 's5-df-columns.json'), '--timeout-ms', String(S5_CASE_TIMEOUT_MS)]],
 			]],
 			['4 page boot', [
 				[process.execPath, [GUEST_TOOL, '--rootfs', path.join(work, 'rootfs'), '--backend=direct',
@@ -2214,6 +2470,88 @@ export function selfTest() {
 		goalStageVerdict([]).status === BLOCKED && goalStageVerdict([]).reason.length > 0,
 		goalStageVerdict([]).reason);
 
+	/* ---- the df row's §5.3.2 channel ------------------------------------ *
+	 * The gate's explicit --argv rows are byte-only by design, so `df -h` is
+	 * FAIL there forever (67 B header vs 6023 B container table).  The row is
+	 * decided by s5-df-columns instead; these checks pin that wiring offline,
+	 * with synthetic rows — no docker, no guest, no network. */
+	const dfRawFail = goalRow(3, FAIL, {
+		checks: [{ rule: 'merged-write-order', ok: false, detail: 'lengths differ' }],
+	});
+	const channelPass = {
+		tool: 's5-df-columns', section: '§5.3.2', status: PASS,
+		note: 'PASS via §5.3.2: the header is identical and every difference is in the excluded columns',
+		rawBytesOk: false, viaExclusion: true, nativeBytes: 6023, wasmBytes: 67,
+	};
+	say('stage 3: the §5.3.2 channel owns the df -h row (matched by argv) and no other row',
+		isDfRow(GOAL_CASES[3]) && !isDfRow(GOAL_CASES[0]) &&
+		!isDfRow({ argv: ['busybox', 'df', '-h', '/'] }) && isDfRow({ argv: ['busybox', 'df', '-h'] }),
+		JSON.stringify(GOAL_CASES.map(isDfRow)));
+	const chanRows = [goalRow(0, PASS), goalRow(1, PASS), goalRow(2, PASS), dfRawFail];
+	const chanVerdict = goalStageVerdict(chanRows, 'alpine:3.22', channelPass);
+	const dfDec = chanVerdict.rows.find((d) => d.df) || {};
+	say('stage 3: raw df FAIL + channel PASS is stage PASS, and the df row is marked via-exclusion',
+		chanVerdict.status === PASS && dfDec.status === PASS && dfDec.viaExclusion === true &&
+		dfDec.rawVerdict === FAIL, `${chanVerdict.status} via=${dfDec.viaExclusion} raw=${dfDec.rawVerdict}`);
+	say('stage 3: that PASS names the channel as the decider and keeps the raw byte numbers',
+		/s5-df-columns/.test(chanVerdict.reason) && /PASS via §5\.3\.2/.test(chanVerdict.reason) &&
+		/byte-only FAIL/.test(chanVerdict.reason) && /67 B/.test(chanVerdict.reason) &&
+		/6023 B/.test(chanVerdict.reason), chanVerdict.reason);
+	const chanFail = {
+		...channelPass, status: FAIL, viaExclusion: false,
+		note: 'header-labels: native ["Filesystem", …] vs wasm ["Filesystem", …]',
+	};
+	const chanFailVerdict = goalStageVerdict(chanRows, 'alpine:3.22', chanFail);
+	say('stage 3: a channel FAIL makes the stage FAIL and names the channel and the rule',
+		chanFailVerdict.status === FAIL && /df -h/.test(chanFailVerdict.reason) &&
+		/s5-df-columns/.test(chanFailVerdict.reason) && /header-labels/.test(chanFailVerdict.reason) &&
+		/67 B/.test(chanFailVerdict.reason) && /6023 B/.test(chanFailVerdict.reason),
+		chanFailVerdict.reason);
+	const chanBlockedCause = 'df -h: the guest did not run (guest trap at 0x10046d9d reason 4)';
+	const chanBlocked = { ...channelPass, status: BLOCKED, viaExclusion: false, note: chanBlockedCause, rawBytesOk: null };
+	const chanBlockedVerdict = goalStageVerdict(chanRows, 'alpine:3.22', chanBlocked);
+	say('stage 3: a channel BLOCKED makes the stage BLOCKED with the channel\'s cause named',
+		chanBlockedVerdict.status === BLOCKED && chanBlockedVerdict.reason.includes(chanBlockedCause) &&
+		/s5-df-columns/.test(chanBlockedVerdict.reason), chanBlockedVerdict.reason);
+	const blockedShRows = [goalRow(0, PASS), goalRow(1, PASS),
+		goalRow(2, BLOCKED, { note: 'lift-side trap: guest trap at 0x10047ed9 reason 4' }), dfRawFail];
+	const blockedShVerdict = goalStageVerdict(blockedShRows, 'alpine:3.22', channelPass);
+	say('stage 3: a BLOCKED stage still says the df row was decided by the §5.3.2 channel',
+		blockedShVerdict.status === BLOCKED && /0x10047ed9/.test(blockedShVerdict.reason) &&
+		/s5-df-columns/.test(blockedShVerdict.reason) && /PASS via §5\.3\.2/.test(blockedShVerdict.reason),
+		blockedShVerdict.reason);
+	const rawBlockedRows = [goalRow(0, PASS), goalRow(1, PASS), goalRow(2, PASS),
+		goalRow(3, BLOCKED, { note: 'the guest did not run for df -h' })];
+	const rawBlockedVerdict = goalStageVerdict(rawBlockedRows, 'alpine:3.22', channelPass);
+	const rawBlockedDf = rawBlockedVerdict.rows.find((d) => d.df) || {};
+	say('stage 3: the channel still decides df when the raw row is BLOCKED, and the raw row is reported',
+		rawBlockedVerdict.status === PASS && rawBlockedDf.status === PASS &&
+		rawBlockedDf.rawVerdict === BLOCKED && /byte-only BLOCKED/.test(rawBlockedDf.cause || ''),
+		rawBlockedDf.cause);
+	say('stage 3: the raw df numbers are printed in the PASS, FAIL and BLOCKED channel outcomes',
+		[channelPass, chanFail, chanBlocked].every((c) => {
+			const t = dfChannelFacts(dfRawFail, c).rawText;
+			return /67 B/.test(t) && /6023 B/.test(t) && /byte-only FAIL/.test(t);
+		}), dfChannelFacts(dfRawFail, channelPass).rawText);
+	say('stage 3: the channel classifier keeps BLOCKED apart from a byte FAIL and keeps a FAIL\'s rule',
+		(() => {
+			const blocked = dfChannelOutcome({ rc: 1, out: 's5-df-columns: BLOCKED — df -h: guest trap at 0x1\n' });
+			const failed = dfChannelOutcome({ rc: 1, out: '', doc: {
+				verdict: FAIL, rawBytesIdentical: false, viaExclusion: false,
+				native: { bytes: 6023 }, wasm: { bytes: 67 },
+				checks: [{ rule: 'header', ok: false, detail: 'native "a" vs wasm "b"' }],
+			} });
+			const env = dfChannelOutcome({ rc: 2, out: 'unknown argument --x\n' });
+			return blocked.status === BLOCKED && /guest trap at 0x1/.test(blocked.note || '') &&
+				failed.status === FAIL && failed.nativeBytes === 6023 && failed.wasmBytes === 67 &&
+				/header/.test(failed.note || '') && env.status === BLOCKED;
+		})(), 'BLOCKED != FAIL');
+	say('stage 3: the channel classifier records via-exclusion, never a bare PASS',
+		dfChannelOutcome({ rc: 0, doc: {
+			verdict: PASS, note: 'PASS via §5.3.2: header identical', rawBytesIdentical: false,
+			viaExclusion: true, native: { bytes: 6023 }, wasm: { bytes: 67 }, checks: [],
+		} }).viaExclusion === true, 'viaExclusion');
+
 	return checks;
 }
 
@@ -2309,6 +2647,9 @@ async function main() {
 				note: c.note,
 			}));
 		}
+		/* The df row's decider, kept beside the byte rows so a PASS cannot be
+		 * re-read as "df matched the container byte-for-byte". */
+		if (ctx.dfChannel) doc.dfChannel = ctx.dfChannel;
 		if (ctx.pageBoot) doc.pageBoot = ctx.pageBoot;
 		if (opts.json) {
 			fs.mkdirSync(path.dirname(opts.json), { recursive: true });
