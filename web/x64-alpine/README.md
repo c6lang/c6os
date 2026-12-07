@@ -789,7 +789,7 @@ with `DecompressionStream`.
 | `web/x64-alpine/build/busybox-sh-uya.wasm` | 11,346,777 | `e2edd99ddf121b1d343114ab8bfc84fd28ff36c954cc4167f7a3cbae6d6a9f54` |
 | `web/x64-alpine/build/uya-agent-tui.wasm.gz` | 15,769,072 | `413d1823fc3de6738f7a95992808e0e5c6a8fdb826c8765a4438997125e38762` |
 | `build/uya-agent-tui.wasm` (inflated from the shipped `.gz`; not committed) | 172,940,902 | `5857692cb7732d476d92128a896abdd66f66bacbe10a04bd0619442ce5bf0067` |
-| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 540,161 | `f89e9a747562b760b20c3a49989e3d35bd48c3e23a094be2e40c6bc5ff14f998` |
+| `web/x64-alpine/c6os/build/wasm-load/c6os.wasm` | 556,732 | `a6f943da3b0f07bcf1138cd545b8957fc1510b230029d483758cd3dbc487bb53` |
 | `web/x64-alpine/image/manifest.json` | 71,879 | `c7722ca87b34680aaff29fb7db26a4e6e30d3289b445f5f1ef605e26eb46f62e` |
 | `web/x64-alpine/image/image.bin` | 8,297,278 | `64327505bcfc30c828e68a3f1015f269ff50645747dd6803887eb0fcd521e7b1` |
 <!-- provenance:table:end -->

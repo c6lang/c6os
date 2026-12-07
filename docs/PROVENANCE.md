@@ -180,8 +180,8 @@ the human record for the same data.
           },
           {
             "path": "tools/x64lang/build-guest-fast.sh",
-            "bytes": 17327,
-            "sha256": "bdc9b35d026f7405391ee4f48011acf928d20aaa4bd78f6717d405caad716076",
+            "bytes": 18589,
+            "sha256": "7bc8855716f616f34fd915120915702a204502b711ec45df55889ad69def85f6",
             "location": "repo",
             "note": "incremental builder; --preempt maps to -DX64_PREEMPT=1 -DX64_FLAT_CALL=1 and adds -mtail-call when the IR has musttail; --split 0 is part of this recipe (llvm-split rejects the flat musttail shape)"
           }
@@ -290,8 +290,8 @@ the human record for the same data.
           },
           {
             "path": "tools/x64lang/build-guest-fast.sh",
-            "bytes": 17327,
-            "sha256": "bdc9b35d026f7405391ee4f48011acf928d20aaa4bd78f6717d405caad716076",
+            "bytes": 18589,
+            "sha256": "7bc8855716f616f34fd915120915702a204502b711ec45df55889ad69def85f6",
             "location": "repo",
             "note": "same builder as the guest; the builder’s later edits only add the --preempt and --split-0 handling, and the agent module is built with neither, so this artifact is unaffected by the revision bump (the .gz is not rebuilt here)"
           }
@@ -313,15 +313,15 @@ the human record for the same data.
     {
       "id": "kernel-c6os-wasm",
       "path": "web/x64-alpine/c6os/build/wasm-load/c6os.wasm",
-      "bytes": 540161,
-      "sha256": "f89e9a747562b760b20c3a49989e3d35bd48c3e23a094be2e40c6bc5ff14f998",
+      "bytes": 556732,
+      "sha256": "a6f943da3b0f07bcf1138cd545b8957fc1510b230029d483758cd3dbc487bb53",
       "what": "c6os wasm kernel used by the page (wasm-load flavor: kernel + port/wasm + abi/wasm-linux syscall layer)",
       "record": {
         "source_tree": "this repository: kernel/, port/wasm/, abi/wasm-linux/, tests/wasm/wasm_load_main.c6 (built by the Makefile rule for $(WASM_LOAD_BUILD)/c6os.wasm)",
-        "source_commit": "58aa947 (dynamic per-process/object tables, guest-pointer validation, on-demand linear memory)",
+        "source_commit": "6665fac (last commit touching the kernel inputs: the guest sees the page real terminal geometry, /dev/ptmx gives a working pty; builds on 58aa947 dynamic per-process/object tables)",
         "toolchain": "c6 0.6.7 (sha256 73cd1078b1527d1290a940c945466970d450cc8f387edc503da4f13f36823199) at ~/.local/bin/c6, wasm-ld/clang 19.1.4 (/usr/lib/llvm-19/bin). The saved older compiler on this host is ~/.c6os/bin/c6.bak, c6 0.6.3 (TinyCC 0.9.28rc, sha256 e07e5a87315f4f8fa5eacfc3305e0b124dea16358eafac3fac9151f581e8f0df).",
         "build_command": "make build/wasm-load/c6os.wasm WASM_C6=/home/winger/.c6os/bin/c6.bak",
-        "measured": "reproducible from the committed tree: `make check-clean-tree-build` extracts exactly the tracked files and rebuilds in 0.60 s to the byte-identical 540,161 B / f89e9a74… artifact (see tools/ci/check-clean-tree-build.mjs). The kernel reads the hand-written IR abi/wasm-linux/wasm_mem.ll (memory.size/memory.grow); it is a tracked source, and `make check-tracked-inputs` fails if any build input is untracked or ignored.",
+        "measured": "reproducible from the committed tree: `make check-clean-tree-build` extracts exactly the tracked files and rebuilds in 0.66 s to the byte-identical 556,732 B / a6f943da… artifact (see tools/ci/check-clean-tree-build.mjs). The kernel reads the hand-written IR abi/wasm-linux/wasm_mem.ll (memory.size/memory.grow); it is a tracked source, and `make check-tracked-inputs` fails if any build input is untracked or ignored.",
         "inputs": [
           {
             "path": "abi/wasm-linux/wasm_mem.ll",
@@ -329,7 +329,13 @@ the human record for the same data.
           }
         ]
       },
-      "superseded": []
+      "superseded": [
+        {
+          "bytes": 540161,
+          "sha256": "f89e9a747562b760b20c3a49989e3d35bd48c3e23a094be2e40c6bc5ff14f998",
+          "note": "kernel built from source_commit 58aa947, before the terminal-geometry / ptmx change in 6665fac"
+        }
+      ]
     },
     {
       "id": "image-manifest",
