@@ -1,3 +1,5 @@
+> **已归档（2026-12-07）**：160 轮排查的 WiFi 接手文档（ESP32-S3 阶段）。细节仍可查，但"现状/下一步"已过期；同一阶段的现行文档见 `docs/wifi-summary.md`、`docs/wifi-plan.md`、`docs/xtensa-preempt-refactor.md`。
+
 # c6LOS + ESP32-S3 WiFi：完整接手文档
 
 > 本文档是 160 轮排查的最终汇总。读完这一份就能理解全部现状、证据和下一步。
