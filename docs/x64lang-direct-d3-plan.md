@@ -63,6 +63,10 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
 
 - **政策（用户决定，2026-12-07）**：**表外指令一律硬错误，不允许警告/跳过/可达性白名单**。
   理由：静默降级会让缺陷沉到运行期，只有硬错误才能逼着后端及时升级。
+- **补全规则（用户决定，2026-12-07）**：**发现不支持的指令就要补上**——每一条被
+  `--survey` 或硬错误暴露出来的指令都进入待实现清单，逐条实现到 `refused=0`；
+  不允许"这条反正没人走"的豁免。清单由 `tools/x64lang/direct-coverage-inventory.mjs`
+  按镜像语料自动生成（每个 ELF 一条 `--survey`，按助记符聚合），作为 D4 的进度表。
 - **实测缺什么**（对镜像自带的动态对 `busybox` + `libc.musl-x86_64.so.1` 跑
   `--survey`，全部 refusal 只有两类）：`xadd` 5 处；x87 13 处，反汇编确认是
   `f2xm1` 4、`fyl2x` 4、`fpatan` 4、`fyl2xp1` 1（`fsqrt`/`fscale` 已支持）。
