@@ -150,6 +150,15 @@ real inside a process, but frames are **not** shared across processes, so the
 page does not claim cross-process COW or a memory saving on fork.  A real
 hardware MMU is still out of scope.
 
+### Frames are the memory numbers
+
+`/proc/meminfo`, `/proc/<pid>/status` and `top` bill these frames, not the
+linear-memory reservation: `MemTotal` is the frame pool the live processes
+hold, `VmRSS` / `top`'s RSS column / stat field 24 is the frames a process
+actually has, and `VmSize` / stat field 23 stays the address space.  A reaped
+or zombie child bills nothing.  The definitions, the non-MMU fallback and the
+before/after measurements are in `docs/x64-proc-memory-accounting.md`.
+
 ### Capability, not proof
 
 The guest wasm is loaded by the page adapter as an opaque module, so c6os can

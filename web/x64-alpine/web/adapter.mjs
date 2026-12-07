@@ -1390,10 +1390,13 @@ export class Runtime {
 		this.guestImports = null;
 		this.currentProc = null;
 		this._initialProcess = null;
-		/* /proc is synthesized from the live process table. */
+		/* /proc is synthesized from the live process table.  Memory totals are
+		 * NOT a second constant here: the live process table is the only
+		 * source (procfs.mjs sums the soft-MMU frame counters, see
+		 * docs/x64-proc-memory-accounting.md), so /proc and sysinfo(2) cannot
+		 * drift apart and no guest sees a hard-coded 2 GiB. */
 		this.procfs = null;
 		this.bootMs = Date.now();
-		this.memTotalBytes = 2 * 1024 * 1024 * 1024;
 		/* Guest software-MMU capability (see detectSoftMmu above).  `present`
 		 * is a capability claim from the guest exports; `stats` is a
 		 * best-effort snapshot of x64_mmu_stat.  A module without the API is
@@ -4936,8 +4939,14 @@ export class Runtime {
 			const i = self.procfs ? self.procfs.info() : {
 				uptimeSec: (Date.now() - self.bootMs) / 1000,
 				loads: [0, 0, 0],
-				totalBytes: self.memTotalBytes,
-				freeBytes: self.memTotalBytes,
+				/* No procfs => no process table to price the frame pools
+				 * from.  Report 0 bytes rather than inventing a 2 GiB
+				 * machine: sysinfo(2) must never be a second source of
+				 * truth for memory (see docs/x64-proc-memory-accounting.md).
+				 * This branch is unreachable with a filesystem, because
+				 * createRuntime() builds the procfs then. */
+				totalBytes: 0,
+				freeBytes: 0,
 				procs: self.processes.size,
 			};
 			const dv = new DataView(guestMemoryRef.mem.buffer, buf, SYSINFO_SIZE);

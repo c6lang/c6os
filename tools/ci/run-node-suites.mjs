@@ -71,6 +71,17 @@ const SUITES = [
 		why: '/proc text files (cpuinfo/meminfo/stat/uptime) are byte-exact and the cpuinfo model is not host-probed',
 	},
 	{
+		id: 'proc-mem',
+		file: 'web/x64-alpine/tests/check-proc-mem-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'memory accounting is one definition on the real guest: resident is soft-MMU ' +
+			'frames (not the linear-memory reservation), MemTotal is the live frame pools ' +
+			'(not a hard-coded 2 GiB), MemFree stays positive on an idle guest / after 20 ' +
+			'reaped children / with 3 co-resident children, a reaped child bills 0 and is ' +
+			'gone from /proc, and repeated top -b -n 2 does not drift',
+	},
+	{
 		id: 'net-host',
 		file: 'web/x64-alpine/tests/test-net-host.mjs',
 		args: [],
@@ -181,6 +192,18 @@ const SUITES = [
 		args: [],
 		env: { GUEST },
 		why: 'raw ICMP through the relay, real RTT, honest errno, DNS via the relay answer',
+	},
+	{
+		id: 'ping-interrupt',
+		file: 'web/x64-alpine/tests/check-ping-interrupt-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: '`ping qq.com` + ^C against the page\'s own liveness rule (guest in a ' +
+			'Worker, decideInterrupt() on the main thread): the 5 s blocking ICMP ' +
+			'recvfrom is spent in 100 ms poll slices, so no queued ^C ever reaches ' +
+			'the 1 s grace -- statistics print, prompt returns, no interrupt-undeliverable ' +
+			'restart; $? is the guest\'s own status (0 with replies, 1 without, 130 for ' +
+			'sleep) and a frozen guest thread still escalates, so the rule is intact',
 	},
 	{
 		id: 'shell-agent',

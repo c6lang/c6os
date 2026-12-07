@@ -61,8 +61,8 @@
  * D. VFS cwd inheritance: fork(2) now copies the parent's cwdByPid row to the
  *    child, so `sh -c 'cd /proc; wc -c meminfo'` (fork + exec) resolves the
  *    relative path.  sysinfo(99) is also implemented in the adapter (112-byte
- *    x86-64 struct, values consistent with /proc: 2 GiB total, live process
- *    bytes as used, uptime since adapter boot, load averages, mem_unit=1).
+ *    x86-64 struct, the same numbers /proc reports: frame-pool total, frames
+ *    in use, uptime since adapter boot, load averages, mem_unit=1).
  *
  * Rebuilding the guest (all outside the repo).  The shipped
  * web/x64-alpine/build/busybox-sh-uya.wasm is the rebuild described here and
@@ -303,10 +303,18 @@ for (const name of ['ifconfig', 'ifconfigLo', 'topBatch', 'topQuit', 'topCtrlC',
 			check(r.rc === 0, `${name}: exit code ${r.rc}`);
 			check(!/guest trap|divide error/.test(out), `${name}: guest trapped`);
 			break;
-		case 'cwdWc':
+		case 'cwdWc': {
 			check(r.rc === 0, `cwdWc: exit code ${r.rc}`);
-			check(out.includes('375'), `cwdWc: relative meminfo not 375 bytes: ${JSON.stringify(out.slice(0, 400))}`);
+			/* The point is the relative path resolving inside /proc after
+			 * fork+exec, not a pinned byte count: meminfo's length depends on
+			 * the live memory numbers (docs/x64-proc-memory-accounting.md), so
+			 * assert a plausible size instead of the old 375 with the
+			 * hard-coded 2 GiB in it. */
+			const wcBytes = Number((plain.trim().match(/^(\d+)/) || [])[1]);
+			check(Number.isFinite(wcBytes) && wcBytes > 300 && wcBytes < 600,
+				`cwdWc: relative meminfo is ${JSON.stringify(out.slice(0, 200))}, expected ~370 bytes`);
 			break;
+		}
 		case 'cwdCreate':
 			/* `touch` needs utimensat, which the shipped x64 runtime returns
 			 * -ENOSYS for (guest-side limitation).  cwdMkdir below covers the

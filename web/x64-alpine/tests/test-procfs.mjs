@@ -25,24 +25,39 @@ const writeBuf = (n, off = 0x3000) => { page.fill(0, off, off + n); return off; 
 const readStr = (off, len) => new TextDecoder().decode(page.subarray(off, off + len));
 const readCStr = (off) => { let i = off; while (page[i] !== 0) i++; return readStr(off, i - off); };
 
+/* A fake soft-MMU instance: only x64_mmu_stat is ever called by the procfs
+ * (indices 23 = frames used, 28 = frame-pool capacity, wasm/x64_mmu.c). */
+function fakeMmu(used, cap) {
+	return { x64_mmu_stat: (index) => BigInt(index === 23n ? used : index === 28n ? cap : 0) };
+}
+
 function fakeProc(pid, extra = {}) {
 	return {
 		pid, ppid: extra.ppid ?? 0, kernelSlot: pid, state: extra.state ?? 'runnable',
 		exitCode: extra.exitCode ?? null, reaped: extra.reaped ?? false,
 		argv: extra.argv ?? ['busybox', 'sh'], execPath: extra.execPath ?? '/bin/busybox',
-		startNs: Date.now() - 4000, memory: new WebAssembly.Memory({ initial: 4 }),
+		/* 16 wasm pages = 1 MiB of address space: room for the address space
+		 * to be much larger than the 160 KiB of frames it has really used. */
+		startNs: Date.now() - 4000, memory: new WebAssembly.Memory({ initial: 16 }),
+		/* A 1 MiB linear memory is the address space; the process has only
+		 * ever touched 40 frames (160 KiB) out of a 512-frame pool. */
+		exports: extra.exports === undefined ? fakeMmu(40, 512) : extra.exports,
 		cpuNs: extra.cpuNs ?? 0,
 	};
 }
+const MMU_PAGE = 4096;
+const ADDR_BYTES = 16 * 64 * 1024;   /* 1 MiB of wasm linear memory */
 const p1 = fakeProc(1, { state: 'running', argv: ['busybox', 'sh'], execPath: '/bin/busybox' });
-const p2 = fakeProc(2, { state: 'done', exitCode: 0, ppid: 1, argv: ['ps'], execPath: '/bin/ps' });
-const p3 = fakeProc(3, { state: 'done', exitCode: 0, ppid: 1, reaped: true, argv: ['x'], execPath: '/bin/x' });
+/* A zombie still owns its linear memory in the host table, but Linux reports
+ * no RSS for a zombie: it must bill nothing. */
+const p2 = fakeProc(2, { state: 'done', exitCode: 0, ppid: 1, argv: ['ps'], execPath: '/bin/ps', exports: fakeMmu(100, 512) });
+/* ... and a reaped record cannot run at all, whatever it still holds. */
+const p3 = fakeProc(3, { state: 'done', exitCode: 0, ppid: 1, reaped: true, argv: ['x'], execPath: '/bin/x', exports: fakeMmu(100, 512) });
 const p4 = fakeProc(4, { state: 'replaced', argv: ['y'], execPath: '/bin/y' });
 const runtime = {
 	processes: new Map([[1, p1], [2, p2], [3, p3], [4, p4]]),
 	nextPid: 5,
 	bootMs: Date.now() - 5000,
-	memTotalBytes: 2 * 1024 * 1024 * 1024,
 	currentProc: p1,
 	fs,
 };
@@ -91,10 +106,96 @@ const cn = fs.read(mem, fdCmd, cmdBuf, 64);
 const cmd = readStr(cmdBuf, cn);
 check('cmdline split', cmd === 'busybox\0sh\0', JSON.stringify(cmd));
 
-const fdMem = fs.open(mem, -100, writeStr('/proc/meminfo'), 0, 0, 0);
-const memBuf = writeBuf(4096);
-const mn = fs.read(mem, fdMem, memBuf, 4096);
-check('meminfo MemTotal', readStr(memBuf, mn).includes('MemTotal:       2097152 kB'));
+/* ---- memory accounting (docs/x64-proc-memory-accounting.md) --------------
+ *
+ * THE definition, and the one this test pins: resident is what the process
+ * actually took out of the soft MMU's frame pool (x64_mmu_stat(23) × 4 KiB),
+ * MemTotal is the pool that bounds it (x64_mmu_stat(28) × 4 KiB), and both are
+ * summed over liveProcs() -- the same set /proc lists.  A reaped record bills 0
+ * even though the fake below still hands it a linear memory, and a zombie
+ * bills 0 the way Linux reports no VmRSS for one. */
+function readProcFile(p) {
+	const fd = fs.open(mem, -100, writeStr(p, 0x1000), 0, 0, 0);
+	if (fd < 0) return null;
+	const buf = writeBuf(8192, 0x9000);
+	const n = fs.read(mem, fd, buf, 8192);
+	return n > 0 ? readStr(buf, n) : '';
+}
+function meminfoKb(text) {
+	const out = {};
+	for (const line of text.split('\n')) {
+		const m = /^(\w+):\s+(\d+) kB$/.exec(line);
+		if (m) out[m[1]] = Number(m[2]);
+	}
+	return out;
+}
+function tabKb(text, names) {
+	const out = {};
+	for (const line of text.split('\n')) {
+		const m = /^(\w+):\t(\d+) kB$/.exec(line);
+		if (m) out[m[1]] = Number(m[2]);
+	}
+	return out;
+}
+const mi = meminfoKb(readProcFile('/proc/meminfo'));
+console.log('meminfo:', JSON.stringify(mi));
+const POOL_KB = (512 * MMU_PAGE) / 1024;      /* p1's frame pool */
+const RES_KB = (40 * MMU_PAGE) / 1024;        /* p1's frames in use */
+check('meminfo MemTotal is the live frame pool, not the address space',
+	mi.MemTotal === POOL_KB, String(mi.MemTotal));
+check('meminfo MemTotal is not the hard-coded 2 GiB', mi.MemTotal !== 2097152);
+check('meminfo MemFree = MemTotal - resident', mi.MemFree === POOL_KB - RES_KB, String(mi.MemFree));
+check('meminfo MemTotal >= resident + MemFree',
+	mi.MemTotal >= (mi.MemTotal - mi.MemFree) + mi.MemFree);
+/* p2 (zombie, 100 frames), p3 (reaped, 100 frames) and p4 (replaced, whole
+ * memory) are all in runtime.processes and none of them may be billed. */
+check('zombie/reaped/replaced rows bill 0 resident',
+	mi.MemTotal - mi.MemFree === RES_KB, `${mi.MemTotal - mi.MemFree} kB`);
+
+const st1 = tabKb(readProcFile('/proc/1/status'));
+const stat1 = readProcFile('/proc/1/stat').trim().split(' ');
+console.log('status /proc/1:', JSON.stringify(st1), 'rss field:', stat1[23]);
+check('status VmSize is the address space (unchanged meaning)',
+	st1.VmSize === ADDR_BYTES / 1024, String(st1.VmSize));
+check('status VmRSS is frame usage, not the address space',
+	st1.VmRSS === RES_KB, String(st1.VmRSS));
+check('VmRSS <= 25% of VmSize for an idle process', st1.VmRSS <= 0.25 * st1.VmSize,
+	`${st1.VmRSS}/${st1.VmSize}`);
+check('stat vsize field (23) is the address space',
+	Number(stat1[22]) === ADDR_BYTES, stat1[22]);
+check('stat rss field (24) is the resident page count',
+	Number(stat1[23]) === 40, stat1[23]);
+check('a zombie reports 0 vsize/rss (no mm left)',
+	meminfoKb(readProcFile('/proc/2/stat')) && readProcFile('/proc/2/stat').trim().split(' ')[22] === '0' &&
+	readProcFile('/proc/2/stat').trim().split(' ')[23] === '0');
+
+/* Fallback 1: a guest built without the soft MMU has no frame counters.  The
+ * address space is then the only honest number, so it is used as both the
+ * resident and the bound -- no spare-page knowledge means no fake MemFree. */
+const p5 = fakeProc(5, { exports: null, argv: ['nommu'], execPath: '/bin/nommu' });
+runtime.processes.set(5, p5);
+const miNoMmu = meminfoKb(readProcFile('/proc/meminfo'));
+console.log('meminfo (no MMU):', JSON.stringify({ MemTotal: miNoMmu.MemTotal, MemFree: miNoMmu.MemFree }));
+check('a non-MMU record falls back to its address space',
+	miNoMmu.MemTotal === POOL_KB + ADDR_BYTES / 1024, String(miNoMmu.MemTotal));
+check('a non-MMU record bills its address space as resident',
+	miNoMmu.MemTotal - miNoMmu.MemFree === RES_KB + ADDR_BYTES / 1024,
+	`${miNoMmu.MemTotal - miNoMmu.MemFree} kB`);
+check('MemFree stays non-negative under the fallback', miNoMmu.MemFree >= 0);
+runtime.processes.delete(5);
+
+/* Fallback 2: an export that traps must not take the whole /proc read with it. */
+const p6 = fakeProc(6, { exports: { x64_mmu_stat() { throw new Error('stub'); } }, argv: ['stub'], execPath: '/bin/stub' });
+runtime.processes.set(6, p6);
+const miThrow = meminfoKb(readProcFile('/proc/meminfo'));
+check('a trapping x64_mmu_stat falls back instead of failing the read',
+	miThrow.MemTotal === POOL_KB + ADDR_BYTES / 1024, String(miThrow.MemTotal));
+runtime.processes.delete(6);
+
+/* Back to the one-process-set definition for the rest of the suite. */
+const miBack = meminfoKb(readProcFile('/proc/meminfo'));
+check('removing the extra records restores the exact totals',
+	miBack.MemTotal === mi.MemTotal && miBack.MemFree === mi.MemFree);
 
 // stat of /proc/2 (uid from proc dir)
 const statStruct = writeBuf(144);
