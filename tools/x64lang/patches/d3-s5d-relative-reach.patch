@@ -1,0 +1,259 @@
+# d3-s5d-relative-reach.patch -- S5d: discovery consumes an ET_DYN image's
+# R_X86_64_RELATIVE / R_X86_64_RELR addends
+# (docs/x64lang-s5-tcb-argv-plan.md §4.4, measured in §4.4b).
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs + d3-s2-modules + d3-s3-relocs
+# + d3-s4-xadd + d3-s4a-f2xm1 + d3-s4a-fix-tests + d5-s0-data-carve +
+# d5-s1-memory + d5-s2-code-chunks + d5-s2-block-pool + d5-s3-plan +
+# d3-s5a-tcb + d3-s4c-fpatan + d5-s5-heap-ownership + d3-s4a2-frndint +
+# d3-s5b-lea-reach, i.e. the same sixteen-patch chain those patches end with.
+# Applies with `patch -p1` from the repo root. Touches src/x64/lift/discover.c6
+# only (+100/-27). No other source file: src/x64/elf.c6 is deliberately NOT
+# touched (see below), and neither lower.c6, blocks.c6, encode.c6, module.c6,
+# any tool nor any document.
+#
+# WHAT WAS WRONG
+#   lf_seed_stripped_pointers scanned the data-pointer sections of an ET_EXEC
+#   image word by word and returned immediately for every other image type, on
+#   the stated grounds that "a dynamic image's pointer slots are relocation
+#   addends, not file bytes". The diagnosis is right; the half that reads those
+#   addends was never written. So a PIE's .data.rel.ro table named no function:
+#   busybox's applet_main[] (390 entries at busybox+0xc4850; 1052 of the
+#   image's 1058 DT_RELR slots are in that one section) is the canonical shape.
+#   The load-time rows of D3 S3 already store the right value into every slot,
+#   so the guest read a valid pointer and the dispatcher then had no body for
+#   it: `call *table[i]` was a reason-4 trap, not a bad address.
+#
+# WHAT IT DOES
+#   - src/x64/elf.c6 is not touched because it does not need to be:
+#     parse_relocs already decodes DT_RELR (relr_decode/relr_emit) into the same
+#     flat R_X86_64_RELATIVE rows that .rela.dyn produces, with
+#     addend = the slot's file value -- which is exactly the link-time address
+#     the loader would add the load base to, i.e. the value the guest uses.
+#   - the old three-way disposition of one candidate value becomes
+#     lf_seed_pointer_value (already a lifted entry / a case label inside a
+#     lifted function / a synthesised entry). The rules are unchanged; only
+#     their address source is now shared.
+#   - the ET_EXEC word scan keeps the same sections, the same order and the
+#     same values, and now calls that helper: the set it feeds is identical.
+#   - a new ET_DYN branch walks e->relocs[] and feeds every row with
+#     type == R_X86_64_RELATIVE through lf_abs (base + addend), which is the
+#     runtime value. DT_RELR rows are already in that table, so .rela.dyn and
+#     .relr.dyn are covered by one loop and there is no second RELR decoder.
+#
+# THE GUARDS (why feeding a whole relocation table is safe)
+#   1. only ET_DYN modules reach the new loop. An ET_EXEC image -- the static
+#      single-module artifact -- walks the old path with the old values, and
+#      that is why it stays byte-identical (42,202,113 B / sha256 fb2f5fa3…;
+#      the --lift-all parity guest stays 42,278,564 B / b5caf69d… too).
+#   2. the *value*, not the slot, must pass lf_has_abs, lf_exec_section_at and
+#      the .plt refusal -- the three checks every synthesised entry already
+#      passes. A relative slot also names __dso_handle-style pointers into
+#      .data, string literals in .rodata, the .init_array/.fini_array functions
+#      lf_resolve_init already seeded, and .bss objects; none of those is in an
+#      executable section, so none becomes a seed.
+#   3. lf_synth_bounds bounds every synthesised body inside its own executable
+#      section (lf_section_end + the next STT_FUNC + LF_SEED_CAP_BYTES/INSNS),
+#      so no data byte can ever be decoded as code and the D5 carve's
+#      "reachable means instruction bytes" invariant still holds.
+#   4. LF_MAX_FUNCS_TOTAL and RELOC_MAX are not relaxed, lf_add_extra_block
+#      still accepts only exact instruction addresses, and a non-positive
+#      addend (which names the image base, not an instruction) is skipped
+#      before the section check.
+#
+# MEASURED (probe pair: /tmp/dynroot/bin/busybox --lib <24-site neutralised
+# libc, sha256 d30843e0…> --soft-mmu, default argv, same command before/after)
+#   plan 1916->4192, reached 1815->3860, emitted 1916->4192,
+#   functions 1921->4197, funcs 1820->3865, blocks 18970->54774,
+#   instructions 76180->211370, artifact 9,615,015 -> 30,368,501 B (+20.75 MB).
+#   data_bytes 1,138,378->630,170 and dropped_code_bytes 319,113->827,321: the
+#   +508,208 bytes are executable-section bytes of the two images (981,943 B of
+#   exec sections in total) that the new bodies now cover, i.e. bytes D5 used
+#   to emit as data; not one byte outside an executable section changed side.
+#   390 synthesised entries directly (busybox 382, libc 8) plus 25 data-table
+#   block labels; the other 1,886 of the +2,276 planned functions are the
+#   cascade those seeds pull in.
+#   Static single module: every one of those deltas is 0 (survey, stats line
+#   and artifact identical; unit tests green).
+#   Wall: with S5c's loader seed (d3-s5c-loader-seed.patch, landed separately,
+#   see plan §4.3b) and --lift-all, the applet-table trap `guest trap at
+#   0x100071ba reason 4` (--argv busybox,echo,hello) becomes `bad guest address
+#   0x1e8dd18` -- the stack-row wall of plan §6, which no slice owns yet. In the
+#   default-argv run that wall (`0x1e8dde8`) is already the first stop of the
+#   sixteen-patch tree, so it is not evidence of a move; and without --lift-all
+#   both trees stop at `guest trap at 0x11041453 reason 4`, because the narrowed
+#   S5b reachability still leaves busybox's `main` (loaded by
+#   `lea 0x600(%rip),%rdi`, called by `mov %rdi,%r12; call *%r12`) value-named
+#   only. Without S5c this patch moves no runtime wall at all: the chain still
+#   stops at `bad guest address 0x0000000000000000 width 8`, exactly as before.
+#   See §4.4b for the full eight-row table.
+#
+# A NOTE FOR S5c (not for this patch): the older IR-side patch
+# loader-seed-musl-dso-list.patch appends its seed row in lf_count_rows /
+# lf_collect_rows, but the direct backend builds its rows in lf_plan_relocs, so
+# that route prints relocs=1541 while storing 1540 -- measured: the word at
+# host 0x58bf08 stays 0 and the wall does not move. The S5c patch that landed
+# (d3-s5c-loader-seed.patch) emits the store from module.c6 instead and does not
+# have that gap; both routes were measured against this change.
+#
+# WHAT IT DOES NOT DO
+#   It does not make the 332 planned-but-value-named functions reachable in the
+#   plain (non --lift-all) lift, and it does not fill the loader-domain word
+#   that S5c owns. See §4.4b for both numbers.
+--- base/src/x64/lift/discover.c6	2026-12-07 20:15:40.606941804 +0800
++++ fixed/src/x64/lift/discover.c6	2026-12-07 20:15:40.608941803 +0800
+@@ -2036,9 +2036,25 @@
+  * without symbols, and it stays a fixed point of lf_discover's worklist: the
+  * seeds it adds are drained by the next pass, which can make more words
+  * "inside a lifted function" and repeat. Termination is the ordinary one
+- * (nothing is seeded twice, LF_MAX_FUNCS_TOTAL bounds the total). Only ET_EXEC
+- * is scanned, for the same reason as the scan above: a dynamic image's pointer
+- * slots are relocation addends, not file bytes. */
++ * (nothing is seeded twice, LF_MAX_FUNCS_TOTAL bounds the total).
++ *
++ * Two sources feed that one decision, because a pointer slot is a file word in
++ * one kind of image and a relocation in the other:
++ *
++ *   - ET_EXEC: the slot holds the absolute address, so the file bytes are the
++ *     value the guest uses, and every alloc/non-exec data-pointer section is
++ *     scanned word by word (the branch this pass always had);
++ *   - ET_DYN: the slot holds a *link-time vaddr* and the loader adds the load
++ *     base, so the file bytes are an addend, not the value. The dynamic section
++ *     lists exactly those slots again -- as `R_X86_64_RELATIVE` rows, with a
++ *     DT_RELR table already expanded into the same shape by
++ *     `x64.elf.parse_relocs` -- and `lf_abs` performs the `base + addend`
++ *     conversion the loader would. Scanning bytes there instead would read
++ *     zeroes (a PIE leaves these slots empty on disk) or stale addends, which
++ *     is why the ET_EXEC branch never applied to a PIE.
++ *
++ * Both branches end in lf_seed_pointer_value, so a word and an addend are
++ * classified by the same three rules. */
+ static Func *lf_func_holding(Prog *p, LiftMod *m, u64 abs)
+ {
+     u32 fi = 0;
+@@ -2051,11 +2067,93 @@
+     return 0;
+ }
+ 
++/* One candidate pointer value -- a data word of an ET_EXEC image or the addend
++ * of an R_X86_64_RELATIVE slot of an ET_DYN one -- classified against the
++ * lifted set. `val` is the address in its module's own terms, so the
++ * image-bounds check is the same one the scan above uses and lf_abs makes it
++ * absolute. The three destinations are the ones this pass has always had:
++ *
++ *   - already a lifted entry: nothing to do (idempotent by address);
++ *   - inside a lifted function: a switch-table case label, recorded as an
++ *     extra block so the indirect jump reaches a dispatcher case;
++ *   - in an executable section and in no lifted function: the only reference
++ *     to a function no branch reached, so a synthesised entry.
++ *
++ * The guards are the three the synthesised path always applies -- lf_has_abs,
++ * an executable section, not a .plt stub -- and they are what lets an ET_DYN
++ * relocation table be fed here wholesale: a relative slot also names
++ * `__dso_handle` pointers into .data, string literals in .rodata, the
++ * `.init_array`/`.fini_array` functions lf_resolve_init already seeded, and
++ * `.bss` objects. None of those is in an executable section, so none becomes a
++ * seed, and LF_MAX_FUNCS_TOTAL inside lf_add_func_* still bounds the total. */
++static bool!error lf_seed_pointer_value(Prog *p, LiftMod *m, u64 val, bool *changed)
++{
++    Elf *e = m->elf;
++    if (val < e->image_base || val - e->image_base >= e->image_size)
++        return 0;
++    u64 abs = lf_abs(m, val);
++    if (lf_func_in(p, m->id, abs) != 0)
++        return 0;
++    if (lf_func_holding(p, m, abs) != 0) {
++        u32 before = p->nxblocks;
++        try lf_add_extra_block(p, abs);
++        if (p->nxblocks != before)
++            *changed = 1;
++        return 1;
++    }
++    /* Not inside any lifted function: only an executable section of this module
++     * can make it a seed, and the PLT and the size cap are the same checks
++     * every synthesised entry passes. */
++    if (!lf_has_abs(m, abs))
++        return 0;
++    u64 vaddr = e->image_base + (abs - m->mod->base);
++    if (lf_exec_section_at(m, vaddr) == 0)
++        return 0;
++    if (lf_plt_section(m, vaddr) != 0)
++        return 0;
++    if (lf_try_synth_seed(p, m->id, abs))
++        *changed = 1;
++    return 0;
++}
++
++/* The ET_DYN half: every R_X86_64_RELATIVE slot of this module, whose addend is
++ * the address the loader would have stored. `R_X86_64_RELR` has no separate row
++ * shape here -- x64.elf.parse_relocs decodes the packed table into the same
++ * R_X86_64_RELATIVE rows, reading each addend from the slot itself -- so this
++ * loop covers .rela.dyn and .relr.dyn alike, which is the whole point: a PIE's
++ * pointer table has no file bytes to scan and no symbol to vouch for it.
++ *
++ * The slot list is bounded by RELOC_MAX in the parser, and the classification
++ * is lf_seed_pointer_value's: a slot whose addend names .data/.rodata/.bss (or
++ * a .plt stub, or a lifted entry) changes nothing. A zero addend names the
++ * image base rather than an instruction, so it is skipped up front instead of
++ * being handed to the executable-section check. */
++static bool!error lf_seed_relative_addends(Prog *p, LiftMod *m)
++{
++    Elf *e = m->elf;
++    bool changed = 0;
++    u32 ri = 0;
++    while (ri < e->nreloc) {
++        Reloc *r = &e->relocs[ri];
++        ri++;
++        if (r->type != (u32)LF_R_RELATIVE)
++            continue;
++        /* The runtime value is `load base + addend`, and lf_abs is that
++         * conversion; a non-positive addend is not a link-time address. */
++        if (r->addend <= 0)
++            continue;
++        try lf_seed_pointer_value(p, m, (u64)r->addend, &changed);
++    }
++    return changed;
++}
++
+ /* True when this pass added at least one seed or block label, so the caller
+  * drains the worklist again. */
+ static bool!error lf_seed_stripped_pointers(Prog *p, LiftMod *m)
+ {
+     Elf *e = m->elf;
++    if (e->type == (u16)LF_ET_DYN)
++        return try lf_seed_relative_addends(p, m);
+     if (e->type != (u16)LF_ET_EXEC)
+         return 0;
+     bool changed = 0;
+@@ -2084,30 +2182,7 @@
+                 b++;
+             }
+             wi++;
+-            if (val < e->image_base || val - e->image_base >= e->image_size)
+-                continue;
+-            u64 abs = lf_abs(m, val);
+-            if (lf_func_in(p, m->id, abs) != 0)
+-                continue;
+-            if (lf_func_holding(p, m, abs) != 0) {
+-                u32 before = p->nxblocks;
+-                try lf_add_extra_block(p, abs);
+-                if (p->nxblocks != before)
+-                    changed = 1;
+-                continue;
+-            }
+-            /* Not inside any lifted function: only an executable section of
+-             * this module can make it a seed, and the PLT and the size cap are
+-             * the same checks every synthesised entry passes. */
+-            if (!lf_has_abs(m, abs))
+-                continue;
+-            u64 vaddr = e->image_base + (abs - m->mod->base);
+-            if (lf_exec_section_at(m, vaddr) == 0)
+-                continue;
+-            if (lf_plt_section(m, vaddr) != 0)
+-                continue;
+-            if (lf_try_synth_seed(p, m->id, abs))
+-                changed = 1;
++            try lf_seed_pointer_value(p, m, val, &changed);
+         }
+     }
+     return changed;

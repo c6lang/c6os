@@ -753,6 +753,180 @@ mem_pages=484 mem_bytes=31719424`、`modules=1 relocs=0 copies=0 plts=0`、
     （`TMP/TMP2/TMP3` 的归属见 lower.c6:4260 的注释），所以**不要**用它的
     `PROBE miss target` 下结论（本轮读到 0x71bd 是污染值）。
 
+### 4.4b S5d 实测（ET_DYN 的相对重定位 addend 进发现期）
+
+**落地形态**：`tools/x64lang/patches/d3-s5d-relative-reach.patch`（`patch -p1`，接在
+§4.2b 的十六张补丁之后），**只动 `src/x64/lift/discover.c6`，+100/−27**。
+`src/x64/elf.c6` 一个字节没动，`lower.c6` / `blocks.c6` / `encode.c6` / `module.c6`
+也没动。三处与 §4.4 的字面写法不同，理由一并记下：
+
+| §4.4 写的 | 实测怎么写 | 为什么 |
+|---|---|---|
+| "DT_RELR 在 `elf.c6::parse_relocs` 里已经展开成同样的行"，必要时改 `elf.c6` | **完全没改 `elf.c6`** | 主线里 `relr_decode`/`relr_emit`（elf.c6:1359–1423）已经把打包表解成 `type=R_X86_64_RELATIVE`、`addend` = 槽里文件值的行，`parse_relocs` 把它们接在 `.rela.dyn`/`.rela.plt` 之后；S5d 只读 `e->relocs[]`，没有第二个 RELR 解码器 |
+| 三条去向拆成 `lf_seed_pointer_value(p,m,val,&changed)` | 同左，三段的判断一条没改，只把地址来源抽出去 | ET_EXEC 的逐字扫描与 ET_DYN 的 addend 现在走**同一个**分类函数，不会长出两套"什么算函数入口"的规则 |
+| 新增 ET_DYN 分支遍历 `type == LF_R_RELATIVE` 的行 | 新函数 `lf_seed_relative_addends`：`e->nreloc` 全表过一遍，`r->addend <= 0` 先跳过 | 0／负 addend 指向镜像基址而不是指令；其余交给 `lf_has_abs`／`lf_exec_section_at`／`.plt` 三条既有护栏 |
+
+**消耗的是什么、为什么整表喂进去是安全的**：两个镜像的 RELATIVE 行**全部**来自
+`.relr.dyn`。实测（按 gABI 位图手写解码，命令见 C7）：busybox 25 个字 / **1058 个
+槽**、libc 6 个字 / **82 个槽**；`.rela.dyn` 里一个 `R_X86_64_RELATIVE` 都没有
+（busybox 378×`GLOB_DAT` + 7×`COPY`，libc 15×`GLOB_DAT`）。按槽的落点：busybox 1052
+个在 `.data.rel.ro`（applet 表 `busybox+0xc4850` 就在这个段）、4 个在 `.data`、
+`.init_array`/`.fini_array` 各 1。addend 的按行落点：`.text` **462**（去重后 **409**
+个唯一地址）、`.rodata` **579**、`.data.rel.ro` 15、`.data`/`.bss` 各 1；libc 的 exec
+addend 是 **12** 个唯一地址。`.rodata` 那 579 个是字符串、`.data`/`.bss` 那些是对象，
+全过不了"落在 exec 段"这一关——这就是"整张表都不用先按段过滤"的依据，不是相信表里的
+每个值都是函数。
+
+**实测量（同一条 C4，默认 argv；探针对 = `/tmp/dynroot/bin/busybox` + 24 站点中和
+libc，sha256 `d30843e0…`）**
+
+| 项 | 十六张（无 S5d） | **+S5d（十七张）** |
+|---|---|---|
+| `plan=` / `reached=` / `emitted=` / `functions=` | `1916 / 1815 / 1916 / 1921` | **`4192 / 3860 / 4192 / 4197`** |
+| `funcs=` / `blocks=` / `instructions=` | `1820 / 18970 / 76180` | **`3865 / 54774 / 211370`** |
+| 产物 | `9,615,015 B` | **`30,368,501 B`（+20,753,486 B = +19.79 MiB）** |
+| `data_bytes` / `dropped_code_bytes` / `data_segments` | `1138378 / 319113 / 660` | **`630170 / 827321 / 928`** |
+| 窗口 / `relocs=` / `unsupported_insns=` | `windows=8 mem_pages=489 mem_bytes=32047104`、`1540`、`0` | **一字不变**（`relocs=1540`、`unsupported_insns=0`） |
+
+（S5c 落地后同一棵树的产物是 **30,368,515 B**：+14 B 就是 §4.3b 那条 store，其余计数
+逐字相同。上表按"十六张 vs 十七张"测，是为了把 S5d 自己的增量单独拿出来。）
+
+**`--survey`（镜像对，前后；命令见 C3+C4）**
+
+```
+前: survey backend=direct plan=1916 reached=1815 emitted=1916 functions=1921 blocks=20029
+    structured=1606 dispatcher=310 cfgs_irreducible=258 cfgs_indirect=39 refused=0
+    instructions=80416 syscalls=503 blocks_model=20029 lifter_blocks=18113
+    module=0 busybox plan=78 reached=34 / module=1 libc plan=1838 reached=1781
+后: survey backend=direct plan=4192 reached=3860 emitted=4192 functions=4197 blocks=59369
+    structured=3143 dispatcher=1049 cfgs_irreducible=673 cfgs_indirect=269 refused=0
+    instructions=231740 syscalls=504 blocks_model=59369 lifter_blocks=55177
+    module=0 busybox plan=2345 reached=2070 / module=1 libc plan=1847 reached=1790
+```
+
+`refused=0` 两头都是 0：390 个新入口**没有**一个是靠放宽解码换来的，`instructions`
+的 +151,324 全部是新 body 的线性解码。
+
+**390 是"直接 seed"，其余 1,886 是级联**（临时探针逐条打印计数，探针树未提交）：
+`lf_seed_relative_addends` 直接登记 **390** 个 `sub_<addr>`（**busybox 382、libc 8**），
+另记 **25** 个数据表 block 标签（全在 busybox）；`plan` 的 +2,276 里另外 **1,886** 个
+是被这 390 个入口直接/间接调进来的函数。这个数与 §4.4 记的"390 个 synth seed"、
+`plan 1916→4192` 完全对得上（本链有 D5，产物小 3.97 MB，但计划数是同一个）。
+
+**每模块的代价不平均**（这一条决定 S5d 需不需要更窄的 gate）：
+
+| 模块 | `plan=` | `reached=` | 直接 seed | 窗口 size |
+|---|---|---|---|---|
+| busybox | `78 → 2345`（**+2267**） | `34 → 2070`（+2036） | 382 | `0xc7000`（不变） |
+| libc | `1838 → 1847`（**+9**） | `1781 → 1790`（+9） | 8 | `0xa6000`（不变） |
+
+即 +20.75 MB **不是**每模块都摊：99.6% 的计划增量在 busybox 的指针表上，libc 只多 9 个
+函数。所以 §4.4 担心的"要不要收窄到有 `.dynamic` 的模块"不需要额外 gate——**ET_DYN
+就是那个 gate**：`.relr.dyn`/`.rela.dyn` 只有动态模块才有，静态单模块（ET_EXEC）连这条
+路径都不进。
+
+**D5 的 carve 规则仍然成立（必须点名的那一条）**："reachable 指令位图只意味着指令
+字节"没有被破坏，但**有一批字节换了边**，数量如下：
+
+| | 十六张 | +S5d | 差 |
+|---|---|---|---|
+| `dropped_code_bytes`（被指令覆盖、因此不进数据段的字节） | `319,113` | `827,321` | **+508,208** |
+| `data_bytes`（真正发成数据段的镜像字节） | `1,138,378` | `630,170` | **−508,208** |
+| `data_segments` | `660` | `928` | +268 |
+
+这 +508,208 B 是**两个镜像的 exec 段字节**（`.init`+`.plt`+`.text`+`.fini` 合计
+`626,124 + 355,819 = 981,943 B`），也就是 D5 以前当"数据"原样发出去、现在被新 body
+的线性解码覆盖、因而**从数据段里消失**的字节；覆盖率从 32.5% 升到 84.2%。两个方向上
+都没有越界：`lf_seed_pointer_value` 只在 `lf_exec_section_at != 0` 时才造 seed，
+`lf_synth_bounds` 又用 `lf_section_end` + 下一个 `STT_FUNC` + `LF_SEED_CAP_*` 把每个
+body 关在自己的 exec 段里，所以**没有**一个 `.data`/`.rodata`/`.bss` 字节被当成指令；
+覆盖集只增不减（发现期只加函数、不删），**0 个**原来被覆盖的字节变成不覆盖。
+
+**墙到底动没动（逐配置，不合并结论）**：本链**没有 S5c**，所以默认命令的墙一格没动；
+把 S5c 的种子补丁打进 `/tmp` 的测量树（S5c 已由另一片落地，见 §4.3b）后才有 §3.4 的那
+条 A/B。下表每一行都是同一条 C4（`--soft-mmu`，探针对）：
+
+| 树 / 命令 | 运行时诊断 | 退出 |
+|---|---|---|
+| 十六张（无 S5c、无 S5d），C4 | `bad guest address 0x0000000000000000 width 8` | 134 |
+| **十七张（+S5d）**，C4 | **`bad guest address 0x0000000000000000 width 8`** | **134（墙没动）** |
+| 十六张 + S5c（`d3-s5c-loader-seed.patch`），C4 | `guest trap at 0x0000000011041453 reason 4` | 132 |
+| **十七张 + S5c**，C4 | **`guest trap at 0x0000000011041453 reason 4`** | **132（墙没动）** |
+| 十六张 + S5c，C4 + `--lift-all --argv busybox,echo,hello` | **`guest trap at 0x00000000100071ba reason 4`** | 132 |
+| **十七张 + S5c**，同一命令 | **`bad guest address 0x0000000001e8dd18 width 8`** | **134（墙倒了一格）** |
+| 十六张 + S5c，C4 + `--lift-all`（默认 argv） | `bad guest address 0x0000000001e8dde8 width 8` | 134 |
+| **十七张 + S5c**，同一命令 | `bad guest address 0x0000000001e8dde8 width 8` | 134（墙没动） |
+
+也就是说：**S5d 把 applet 表那座墙推倒了**（`0x100071ba` reason 4 →
+`0x1e8dd18` 坏地址，与 §3.4 记的数字逐字相同），但只在"真的派发一个 applet"的配置下
+看得见（`--argv busybox,echo,hello` + `--lift-all`）。三种"墙没动"各有明确原因：
+**没有 S5c**（前两行，链上第一处还是 `0x0`）、**不带 `--lift-all`**（第三、四行，
+计划里仍有 **332** 个函数 `4192−3860` 只被"值"命名、没有 body，busybox 的 `main`
+（`_start` 用 `lea 0x600(%rip),%rdi` 装载、`__cstart` 用 `mov %rdi,%r12; call *%r12`
+调用）就是第一个，`0x11041453` 正是 `__cstart+0x28` 的 `call *%r12`）、**默认 argv**
+（最后两行，busybox 根本不碰 applet 表，先撞的是栈行那处 `0x1e8dde8`，那是 S5d 不拥有
+的墙）。332 是 §4.2b 记的"101 个只被值命名"在同一棵树里长成的数，**不是 S5d 的回退**：
+S5d 只增加计划，不减少发射。
+
+**S5c 的两条路线（后来者会踩的坑，属于 S5c 不属 S5d）**：早先的 IR 侧补丁
+`loader-seed-musl-dso-list.patch` 把种子行加在 `lf_count_rows`/`lf_collect_rows`
+（IR 的 `@x64_reloc_*` 表），而直出后端建行走的是 `lf_plan_relocs`/`lf_plan_reloc_row`：
+照那张补丁打，`relocs=` 会印 **1541** 而真正存进 `Plan.reloc_rows` 的仍是 **1540**，
+guest 入口前 `libc+0xa4f08` 仍是 0（`--save-mem` 读 host `0x58bf08` 验证过），墙因此停在
+`bad guest address 0x0`。本轮先在 `/tmp` 里补了那两行行表才测出 §3.4 的 A/B；S5c 最终
+落地的 `d3-s5c-loader-seed.patch` 换了个走法（`module.c6` 里直接发一条 store，
+`relocs=` 不动、产物 +14 B，见 §4.3b），上表最后四行是用**它**复测的，结果与临时树
+逐字相同。记在这里只为记住一条边界：直出侧的行表是 `lf_plan_relocs`，不是
+`lf_count_rows`。
+
+**负验收（全部实测）**
+
+1. **静态单模块逐字节不变**：`/tmp/bb/busybox --argv busybox,--list --soft-mmu` →
+   **42,202,113 B**、sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa8207
+   7ee7cdd1549b7`，`cmp` 与十六张的产物相同；`--survey` 的
+   `plan=3932 reached=3916 emitted=3930 functions=3935` 与 `data_bytes=294227
+   dropped_code_bytes=840248 data_segments=264` **逐字不变**，四项增量为 **0**；
+   连 405 用的 `--lift-all` 静态产物（`build/parity/guest.wasm`，42,278,564 B /
+   sha256 `b5caf69d…`）重建后也是同一个 sha。
+2. **S3 fixture 行为不变**：`fixmain --lib libdso.so --soft-mmu` → **7,358 B（与
+   十六张 `cmp` 相同）**、`modules=2 relocs=3 copies=0 plts=1`、宿主 **exit 7**、
+   stdout `42\n`（`--expect-out` 逐字节）。
+3. **单元测试**：`lift 512/0`、`wasm/module 186/0`、`link 52/0`、`decode 129/0`、
+   `elf 20/0`（S5d 没加测试，也没有一条既有断言需要改）。
+4. **405 applet parity**：`applets 405, cases 405, byte-identical 405, mismatched 0,
+   excluded 184`（`X64LANG_BIN` 指本片构建）。
+5. **全新副本**：干净 `51efc9f` → 十六张 + 本片共十七张 `-p1` 全干净（本片零 offset
+   零 fuzz，只有一行 `patching file src/x64/lift/discover.c6`）→ `diff -r src` 与施工树
+   完全相同 → `sh build.sh` 通过（22,555,315 B / 64,433 符号，与施工树同一个二进制
+   sha256 `4cc6fb0c…`）→ 新二进制重出的静态产物 `cmp` 相同、动态产物 sha256
+   `8d77bd0f2c3c243f3fdc680804ad2a484606944c69cf2b6f489e23b049347596` 与施工树**同一个
+   sha**、`--survey` 与运行期诊断同字。
+
+**风险与局限（诚实清单）**
+
+1. **IR 路径会一起吃这颗药**：`lf_seed_stripped_pointers` 在 `lf_discover` 里，IR 链
+   （`dispatch.c6::lift_program`）走同一个函数，所以任何 ET_DYN 模块的 IR 产物也会多
+   这些 seed。本链的 IR 侧没有产物断言（`elf`/`lift`/`link` 单测全绿），真要收窄只能
+   再给 `Prog` 一个"直出"标志；本片按 §4.4 的写法保持两边同构，并把这句写在这里。
+2. **它不是"新墙比旧墙更远"的完整证据**：墙的推进只在 `--lift-all` + 派发 applet 的
+   配置下可见；默认 argv 下先撞栈行墙，不带 `--lift-all` 时先撞 `call *%r12`。要让默认
+   命令也越过 `0x11041453`，得先决定"只被值命名的计划函数要不要发射"——那是 §4.2b
+   末段记的基线决定，不是 S5d 能顺手做的。
+3. **332 个无 body 的计划函数是下一批 reason-4 候选**：本轮只看了墙的位置，没有逐条
+   审计 390 个 seed 里有多少是"数据误判成函数"（`unsupported_insns=0` 与
+   `refused=0` 只说明每个 body 都解码成功，不说明它真的是一条函数）。
+4. **未测量**：4,192 个函数里 3,860 个有 body，逐函数的 `cand`/`skip` 分布没统计；
+   IR 链上这张表对 `.ll` 体积的影响没测；`--wasm-case` 通道（§4.6）仍然没跑过。
+
+**新墙与归属**：S5d 之后（在"S5c 已落地 + `--lift-all` + 派发 applet"的测量配置下）
+墙移到 `bad guest address 0x1e8dd18`（默认 argv 是 `0x1e8dde8`，fault rip 恒
+`0x11065c8e`，libc+0x65c8e 的 `push 0x20(%rsp)`）——正是 §6 第 1 行那处**没有归属的
+栈行尾部**墙：形状是 `stack_host + 栈内偏移`，还没定位是谁把 host 偏移留在
+`rsp+0x20`。它不属于 S5c（S5c 只补 `libc+0xa4f08` 一个字），也不属于 S5e 的 TCB
+全字段/AT_BASE；要么单开一片（在 spill/reload 边界打桩），要么并进 S5e 作为"启动链
+收口"的第二件事。S5e 仍按 §4.5 做 TCB `0x20/0x30/0x38/0x88/0xa8` 与 `AT_BASE`；
+其中 `0xa8`（locale）是本轮之后第一个会再挡路的字段。
+
 ### 4.5 S5e — 启动参数：TCB 全字段、AT_BASE、以及验收通道
 
 - **改哪些文件**
