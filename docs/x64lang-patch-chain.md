@@ -133,6 +133,42 @@ uya-agent 的 `--lift-all` 从 `0x8adf11 [0f ae 44 24 40] x87`（fxsave）走到
 `0x8bcd33 [0f 31] rdtsc`，`--survey` 的 `refused` 12 → 11（`x87=1` 消失，剩
 `xend`/`rdtsc`/`xabort`/`tzcnt`/`incssp` 各一处）。
 
+第 32 片是 `d3-s6e-misc-opcodes`（S6e：五条单点指令在 direct 后端补齐，见
+`docs/x64lang-direct-d3-plan.md` 9f.11），零 offset、零 fuzz 接在 `d3-s6d-fxsave-mxcsr`
+之后，碰 11 个文件（3 个新增）：`src/x64/wasm/lower.c6`、`src/x64/wasm/blocks.c6`、
+`src/x64/wasm/module.c6`、`src/x64/decode/sse.c6`、`src/x64/decode/tests.c6`、
+`tests/direct_host.mjs`、`tests/run.sh`、`tests/fixtures/miscdirect.c`、
+`tests/fixtures/miscdirect_tsx.c`、`tests/fixtures/miscdirect_cet.c`、
+`docs/semantics.md`。
+它与前 31 片的分界：**只给解码器已经建模、下降器还没有的五条指令各写一个下降
+行**，而且每一行都是一条**可辩护的语义决定**而不是"接线"：`tzcnt`/`lzcnt` 按操作数
+宽度算（零源的结果是宽度，`ZF` 在宽度掩码之后判断——未掩码的零测试会让 16 位
+形式的源 1 丢 `ZF`，`tzcnt.c` 的 `tz16.1` 行抓到过）；`rdtsc` **不加新导入**，
+走既有的 `linux.syscall(228, CLOCK_MONOTONIC, …)` 取运行时同一个时钟、同一份
+`sec*1e9+nsec` 构造与同一个 `now < last → last` 钳制（钳制状态在模块低页
+`0x190`/`0x1a0`），宿主时钟服务失败发**新增的** trap 原因号 9「宿主拒绝了这项
+服务」（1..8 一位没动）；`xend`/`xtest` 与 `ud2` 同一个 body（reason 3）、
+`xabort` 是显式 no-op 行、`xbegin` 写 `EAX = 4` 后无条件下转 fallback——它在块
+模型里因此是**单后继终止指令**（新增 `wb_jump_flow`，事务体成为不可达块但仍被
+提升，fallback 在别的函数里时按名字拒绝）；`rdssp` 写 0、`incssp` 发一条显式
+wasm `nop`（与 fence 同一处理）。两条后端只有一个口径，`docs/semantics.md`
+新增 2.28 并在 2.2/2.10/2.14/2.17/2.18 各留一行指过去。静态 busybox 与 alpine
+那一对里这五条都是 **0 处**，所以静态四组旗标与真实对的两个产物**逐字节不动**
+（`42,215,441` B / `43f6c48a…`；`33,377,167` / `ffd99df0…` 与 `33,377,179` /
+`74047c88…`，`cmp` 验过）。能证明这一片的是新的 `miscdirect` fixture（36 条记录、
+native 与 direct 逐字节相同、两边 exit 0）、`miscdirect_tsx`（`xend`/`xtest` 两个
+leg：退出 132 + reason 3 + `SURVIVED` 那行永不打印）、`miscdirect_cet`（`rdssp`/
+`incssp` 契约，7 条记录），以及把 IR 链的 `tzcnt`/`xbegin`/`rdtsclink` 三条腿
+也接到 direct 后端上跑——`rdtsclink` 是"速率是构造出来的 1 GHz"在没有 IR 运行时
+的 direct 模块上的唯一运行时证明。`decode` 单测 143 不变（`rdtscp` 那条改成钉
+具名诊断），`wasm/module` 里"子集外指令按地址/字节/名字报"的钉子从 `0f 31` 搬到
+`0f 01 f9`（`rdtscp`）——S6e 之后**解码器建模的指令全部有下降**，
+`unsupported_insns` 在语料里恒为 0，剩下的拒绝只有解码器的具名形式拒绝与块模型
+的形状拒绝。uya-agent 的 `--survey` `refused` 11 → 6（`xend`/`rdtsc`/`xabort`/
+`tzcnt`/`incssp` 五处具名拒绝全部消失），下一道墙变成 `0x8ecab0`
+（`_dl_mcount`）的块模型拒绝 `branch target is not an instruction boundary of
+this function`——与本片无关，整机提升仍过不去。
+
 ## 2. 构建
 
 ```sh

@@ -2013,6 +2013,152 @@ IR 链一直在用），缺的是 direct 的**体**：这个模型没有"512 字
 - **下一道最大的墙仍是 AVX**：VEX 的 L=1（YMM）与 EVEX 一律还在拒绝里（§9f.7
   的清点：uya-agent 1,148,438 条指令里 VEX 4,246、EVEX 1,637）。
 
+### 9f.11 五条单点指令在 direct 后端（`d3-s6e-misc-opcodes`，S6e）
+
+#### 墙在哪
+
+§9f.10 的收尾把下一道墙列成五条、各一处：`rdtsc`（`0x8bcd33 [0f 31]`）、
+`incssp`（`0x8fead5 [f3 48 0f ae ea]`）、`xend`、`xabort`、`tzcnt`。`--survey`
+的账是 `refused=11`，其中 `xend=1 rdtsc=1 xabort=1 tzcnt=1 incssp=1`，另外 6 处
+是块模型的形状拒绝（与本片无关，见下）。这五条**都不是"接线没接上"**：解码器
+全都建模了（§2.2/§2.10/§2.14/§2.17/§2.18），缺的是 direct 后端的下降行，而每
+一条的下降都要先回答一个语义问题——`rdtsc` 读的是宿主状态、`xend`/`xtest` 需要
+事务状态、`rdssp`/`incssp` 需要影子栈、`xabort`/`xbegin` 需要事务体的可执行性。
+所以这一片的工作量不在代码量，在**每条给出可辩护的答案并钉住**。
+
+#### 改了什么
+
+**`tzcnt`/`lzcnt`（`f3 0f bc`/`f3 0f bd`）——唯一"不是模型问题"的一条。**
+`wl_countscan`：`wl_flags_materialise` 之后把目的旧值存进 `WL_SSE`、源进
+`WL_SSE2`，`tzcnt` 走 `i64.ctz`、`lzcnt` 走 `i64.clz - (64 - 宽度)`，零源用
+`select` 取宽度（wasm 的 `select` 条件为真时取**第一个**操作数，所以宽度在前、
+计数在后），写入按 `wl_put_gpr` 的 16 位并入 / 32 位清零 / 64 位整写。flags 与
+IR 链逐位相同：`CF = 源 == 0`、`ZF = 计数 == 0`、`SF/OF/PF` 清零、`AF` 不建模。
+**这里是本片唯一的实现 bug，也是它被抓到的过程**：`ZF` 最初对**合并后**的临时
+槽做零测试，16 位形式把目的高 48 位并进来之后，`tzcnt ax, ax` 配源 1 的结果是
+`0x1122334455660000`，零测试为假 → `ZF` 丢。IR 链的 `tests/fixtures/tzcnt.c`
+跑 direct 后端时 `tz16.1`、`lz16.msb`、`lz16r.msb` 三行对不上，修复是把零测试
+改成 `(计数 & 宽度掩码) == 0`。
+
+**`rdtsc`（`0f 31`）——不新增导入。** direct 模块的 ABI 只有三项
+（`linux.syscall`、`env.__x64_bad_addr`、`env.__x64_trap`），而 c6os 的适配层
+按白名单收导入，所以不能为它加一个 `__x64_rdtsc`。落地方式是让 rdtsc 走
+`linux.syscall(228, CLOCK_MONOTONIC, ts, 0,0,0,0)`：与 IR 链的运行时**同一个
+时钟、同一份 `sec*1e9 + nsec` 构造、同一个 `now < last → last` 的钳制**，钳制
+状态放在模块低页的 `0x190`/`0x1a0`（`--soft-mmu` 下这两个偏移要减去窗口
+scratch 基址）。指针由 `WM_SYS_PTR` 的 `{228, 2, 0}` 行在软 MMU 下先翻译成线性
+偏移，和 `uname` 的缓冲区同一机制。**宿主时钟服务失败（负 errno）不是 0**：
+模块发 `env.__x64_trap(rip, 9)`——新增原因号 9「宿主拒绝了这项服务」
+（`WT_HOST`），1..8 一位没动，语义是"客机读不到时间就停下"，与 IR 链运行时
+`__x64_rdtsc` 服务失败时 `exit(1)` 同义（不同后端各自的失败通道）。`rdtscp`
+（`0f 01 f9`）仍是拒绝，但**从组名改成具名**：诊断现在写清是 `TSC_AUX` 这个
+寄存器不可建模，因为 `rdtsc` 可下降之后泛化的组名让人无从判断。
+
+**`xend`/`xtest`/`xabort`/`xbegin`（`0f 01 d5/d6`、`c6 f8 ib`、`c7 f8`）——
+按 ISA 而不是按"宿主有没有 RTM"。** 模型不声明 RTM（§2.10），所以在模型里
+`xend`/`xtest` 就是 `#UD`：两者与 `ud2` **同一个 body**（reason 3，模块里按
+字节相同来钉，不另写一份）；`xabort` 在事务外是体系结构规定的 no-op，用
+`WD_NOP` 行（一个字节都不发）；`xbegin` 写 `EAX = 4` 后**无条件下转 fallback**。
+后者带来本片唯一的结构性改动：`xbegin` 在块模型里是**单后继终止指令**，和
+`jmp` 同一类（新增 `wb_jump_flow`，不改 `wb_cond_flow`——它没有条件），fallback
+目标成为唯一后继，事务体那一段成为**不可达块但仍被提升**（客户机可以用地址
+进入，模型只是从不进入）。fallback 目标落在别的函数里时按名字拒绝：一个挂在
+别的函数上的 fallback 只能猜成尾调用，那等于"声称 abort 了一个从未开始的事务"。
+
+**`rdssp`/`incssp`（`f3 [REX.W] 0f 1e /1`、`f3 [REX.W] 0f ae /5`）——最小但
+完整的建模。** `rdssp` 写 0（关闭影子栈时体系结构就是这么规定的，也是
+`_Unwind_Resume` 的 `test %rdx,%rdx; je` 依赖的那 0），写入按目的宽度；`incssp`
+发一条**显式 wasm `nop`**，与 `d3-s6c` 的 fence 同一处理——"读一下计数寄存器、
+什么都不改"是完整语义，但它必须在字节流里留下痕迹，否则"根本没写这条指令"与
+"写对了"在模块字节上无法区分，也就无法用模块差分回归。
+
+**语义归属**：这一片**没有新语义**。五条指令的模型都在 lifter 的
+`docs/semantics.md` 里：`tzcnt`/`lzcnt` §2.2 那一行、`rdtsc` §2.14、
+RTM 组 §2.10、CET 两条 §2.17/§2.18。本片新增的是那份文档的
+**§2.28「direct 后端的 S6e 单点补口」**：一个模型两条下降路径，§2.28 只写
+direct 侧的落地形态和它多受的两条约束（ABI 不许长出新导入、trap 原因号只能
+扩不能改），并在 §2.10/§2.14/§2.17/§2.18 各留一行指过去。
+
+#### 数字（全部 `--backend=direct`）
+
+- **静态钉值一位不动**：`/tmp/bb_static --argv busybox,--list --backend=direct
+  --soft-mmu` → `42,215,441` B、sha256
+  `43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631`，与基线
+  构建 `cmp` 逐字节相同；四种组合（plain `38,923,663` / soft `42,215,441` /
+  `--lift-all` `38,992,925` / 两者 `42,291,912`）全部逐字节相同，`--stats` 行
+  一字不差（`coverage=86` 不动——这个闭包里这五条是 **0 处**）。
+- **真实对**（alpine:3.22 busybox + 镜像自带 musl，`--lift-all --soft-mmu`）：
+  `echo hello` 6 B、`--list` 2,031 B；`33,377,179` B / `74047c88…` 与
+  `33,377,167` B / `ffd99df0…`，与基线构建逐字节相同（这个闭包里也是 0 处）。
+- **uya-agent**：`--survey` 的 `refused` **11 → 6**，五个具名拒绝
+  （`xend=1 rdtsc=1 xabort=1 tzcnt=1 incssp=1`）全部消失；`blocks` 112,039 →
+  **112,554**、`instructions` 759,204 → **760,752**、`dispatcher` 2,477 →
+  **2,482**、`syscalls` 103 → **104**（多出来的一处就是 rdtsc 的
+  `clock_gettime`）；`plan/reached/emitted/functions` 不变。剩下的 6 处
+  `refused` 是**同一批块模型拒绝**（下面记了），与本片无关。
+- **405/405**：`node tools/x64lang-parity.mjs suite --all-applets --backend
+  direct --jobs 8` → 405 个 applet、`mismatched 0`。
+- **几何两套不动**：`node tools/x64-docker-dynamic.test.mjs` 29/29、
+  `node tools/x64-docker-guest-dynamic.test.mjs` → `PASS 130 checks`。
+- **单元测试 0 失败**：`c6c -test` 逐模块 decode 143、wasm/module 201、lift 512、
+  link 53、elf 20、wasm/lower 4、wasm/blocks 13、wasm/encode 4、wasm/flags 9、
+  wasm/alu 23。
+
+#### fixture
+
+- `tests/fixtures/miscdirect.c`（`d6_case miscdirect`，native-对-direct 逐字节
+  差分）：`tzcnt`/`lzcnt` 在 16/32/64 位上的普通值与**零源的宽度答案**、
+  `CF`/`ZF` 两个定义 flag（源 1 让两者背离）、`rdtsc` 的**性质**（非递减、会
+  前进、两半都写、种子被覆盖、不动 flags）、`xabort` 在事务外的 no-op（CPUID
+  无 RTM 的宿主跳过执行，两个后端打印同一行）。
+- `tests/fixtures/miscdirect_tsx.c`（两个 leg：`xend`/`xtest`）：打印一行 →
+  执行 `0f 01 d5`/`0f 01 d6` → 必须停在 reason 3、退出 132，且后面那行
+  `SURVIVED` 永不打印（模型若静默 no-op 会以退出码 0 通过，所以这条腿查的是
+  退出码而不是文本）。
+- `tests/fixtures/miscdirect_cet.c`：`rdsspq`/`rdsspd` 写 0（32 位写清高半）、
+  `incsspq`/`incsspd` 的计数寄存器整 64 位不变、`rsp` 不动、`CF`/`ZF` 存活。
+  宿主没有 CET，所以是 lifted-only。
+- **复用 IR 链的三条腿**：`tests/fixtures/tzcnt.c`（差分）、`xbegin.c`、
+  `rdtsclink.c`（lifted-only）本片起也在 direct 后端上跑——两条下降路径因此被
+  **同一份期望**约束，`rdtsclink.c` 同时是"速率是构造出来的 1 GHz"在没有 IR
+  运行时的 direct 模块上的唯一运行时证明。
+- 模块级钉子：`src/x64/wasm/module.c6` 的"子集外指令按地址/字节/名字报错"用例
+  从 `0f 31` 移到 `0f 01 f9`（`rdtscp`），并按它自己的规矩写明理由——
+  **S6e 之后解码器建模的指令全部有下降**，`unsupported_insns` 在语料里恒为 0，
+  剩下的拒绝只有解码器的具名形式拒绝与块模型的形状拒绝；`wm_unsupported_line()`
+  因此在本用例里断言"保持为空"（那份缓冲仍留给下一个下降期拒绝）。
+  `src/x64/decode/tests.c6` 的 `rdtscp` 用例改成钉具名诊断（`rdtscp` +
+  `TSC_AUX` 两个子串）。
+
+#### 还拒绝什么、下一道墙
+
+- **块模型的 6 处形状拒绝**（本片前后都是 6，与本片无关）：`--survey` 的
+  `refusal_first` 现在是 `0x8ecab0`，即 `_dl_mcount` 的函数入口，报文是
+  `branch target is not an instruction boundary of this function`——这是
+  `_dl_mcount` 里某条分支的目标不落在解码出的指令边界上（解码分歧或跳进数据
+  的形状），既不是"指令不支持"也不是本片能改的地方。它挡住了 uya-agent 的
+  整机提升：`node tests/direct_host.mjs <wasm> --expect-exit 0` 那条接受线因此
+  **没有**跑起来（提升本身在写产物之前就以这个错误退出，退出码非 0）。要过它
+  需要按函数逐个核对解码长度与跳转目标，那是独立的一片。
+- **软 MMU 的零长度缓冲区**：`write(fd, buf, 0)`（任何长度为 0 的缓冲区参数）
+  在 `--soft-mmu` 下会走 `__w_xlate` 并因为 `width > 0` 的条件失败，报
+  `bad guest address … width 0`。这是既有缺口（`wl_emit_xlate` 本片没动），
+  修它会改动**所有**软模式模块的字节、直接破坏本节的逐字节钉值，所以只在
+  `tests/fixtures/miscdirect*.c` 里绕开（每个 `put` 至少写 1 字节）并记在这里。
+  IR 链的 `rdtsc.c`/`rdssp.c`/`incssp.c` 正因为结尾那次零长度 flush 而不能
+  直接搬到 direct 后端上跑，这也是本片自己写三个 fixture 的一半原因。
+- **`rdtscp`**：仍是拒绝（具名，`TSC_AUX` 不可建模）。**`0f 01` 组其余成员**
+  （`sgdt`/`sidt`/`lgdt`/`lidt`/`smsw`/`lmsw`/`invlpg`/`xsetbv`/`clac`/`stac`、
+  `monitor`/`mwait`）仍是具名拒绝，**`xsave` 组**（`/4../6`）与 `clflush`
+  仍是具名拒绝。
+- **下一道最大的墙仍是 AVX**：VEX.L=1（YMM）与 EVEX 一律拒绝，与 §9f.10 相同。
+
+#### 补丁本身
+
+`tools/x64lang/patches/d3-s6e-misc-opcodes.patch`：在全新 `/tmp/v6d` 副本上
+`patch -p1 -F0` 干净（无 reject、零 offset、零 fuzz），`diff -r src tests docs`
+与施工树完全相同，`sh build.sh` 通过。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。
