@@ -1,0 +1,97 @@
+# d3-s4a-fix-tests.patch -- D3 S4a follow-up: keep the "an instruction
+# outside the subset is a compile error" unit test a real refusal after
+# d3-s4a-f2xm1.patch made `d9 f0` (`f2xm1`) liftable.
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch
+# + d3-s3-relocs.patch + d3-s4-xadd.patch + d3-s4a-f2xm1.patch. Applies with
+# `patch -p1` from the repo root, immediately after d3-s4a-f2xm1.patch (paths
+# below are fix-base/ and fix/ style, one -p strip). The rest of the series
+# (d5-s0-data-carve, d5-s1-memory, d5-s2-code-chunks) applies after it without
+# touching this block.
+#
+# It is a test-only change: one block of src/x64/wasm/module.c6, +18/-11. No
+# production file changes, so the artifact, --stats and --survey are
+# byte-for-byte what they were without it.
+#
+# The regression it fixes (fully patched tree, before this patch):
+#   c6c -I src -test src/x64/wasm/module.c6   ->  186 test(s), 1 failure(s)
+#   FAIL: 整程序发射：子集外指令是按地址、字节和名字报的编译错误:
+#         an unlowered instruction was accepted
+# The test used `d9 f0` as its example of "the decoder models it, the direct
+# backend refuses it". S4a turned `f2xm1` into a lifted helper, so the fixture
+# was accepted and the negative test inverted. The test's own comment already
+# recorded the same move once before (`d8 c1` fadd and `d9 e8` fld1, both
+# lowered by earlier slices).
+#
+# What it changes:
+#   The fixture becomes `0f ae 00`, x87 `fxsave` (M_X87 / X87_FXSAVE), which
+#   x64.decode models and the direct backend refuses by name because it reads
+#   the architectural 512-byte x87 image this model does not keep. It is
+#   deliberately outside every planned slice: S4a, S4a', S4b, S4c and S4d own
+#   the `d9 f0..ff` transcendental group only, while fxsave/fxrstor are the
+#   `0f ae` image group. The comment now names those families and states the
+#   policy: a slice that makes the fixture liftable MUST move it to another
+#   decoder-modelled refusal and say so in the plan, never weaken the test.
+#   The assertions keep their full strength -- the build returns non-zero, the
+#   message carries the address (0x401000) and the opcode bytes ([0f ae 00])
+#   and the lowering's "x87 unsupported" wording, wm_unsupported_line() equals
+#   the full CLI line, and st.unsupported == 1 -- only the fixture bytes and
+#   the two literals move.
+#
+# Verified on the fully patched tree (S1 S2 S3 S4 S4a, this patch, d5-s0,
+# d5-s1, d5-s2-code-chunks): 186 test(s), 0 failure(s); the static busybox
+# artifact is unchanged (42,202,113 B, sha256
+# fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7), and
+# --survey on it reports the same refused= line.
+--- fix-base/src/x64/wasm/module.c6	2026-12-07 18:01:40.984510332 +0800
++++ fix/src/x64/wasm/module.c6	2026-12-07 18:02:00.706477347 +0800
+@@ -2737,15 +2737,22 @@
+ }
+ 
+ test "整程序发射：子集外指令是按地址、字节和名字报的编译错误" {
+-    /* d9 f0 is x87 `f2xm1`, which the decoder models and the direct backend
+-     * does not lower: the transcendental group needs a wasm32 transcendental
+-     * this model does not carry, so it stays a named refusal. (The arithmetic
+-     * and memory forms this fixture used before -- d8 c1 fadd, d9 e8 fld1 --
+-     * are lowered now, so the fixture moved to a form that is not.) The
+-     * refusal has to name all three, never skip them, and be the line
+-     * wm_unsupported_line() hands the CLI. */
+-    u8 code[2] = {0xd9, 0xf0};
+-    u8[:] view = {code, 2};
++    /* 0f ae /0 is x87 `fxsave`: the decoder models it (M_X87, X87_FXSAVE) and
++     * the direct backend refuses it by name, because it reads the
++     * architectural 512-byte x87 image this model does not keep. The fixture
++     * is deliberately outside every scheduled slice: the S4 series owns the
++     * d9 f0..ff transcendental group and nothing else (S4a f2xm1; S4a'
++     * fsqrt/fscale/frndint/fprem/fprem1/fxtract/fdecstp/fincstp; S4b
++     * fyl2x/fyl2xp1; S4c fpatan; S4d fsin/fcos/fsincos/fptan), while
++     * fxsave/fxrstor are the 0f ae image group. The earlier fixtures
++     * (d8 c1 fadd, d9 e8 fld1, then d9 f0 f2xm1) were each taken away by the
++     * slice that lowered them. A slice that makes fxsave/fxrstor liftable
++     * MUST move the fixture to another decoder-modelled refusal and say so in
++     * the plan, never weaken or delete this test. The refusal has to name the
++     * address, the bytes and the instruction, never skip them, and be the
++     * line wm_unsupported_line() hands the CLI. */
++    u8 code[3] = {0x0f, 0xae, 0x00};
++    u8[:] view = {code, 3};
+     WDirectStats st = {0};
+     char msg[192] = {0};
+     int rc = wm_t_build(view, 0x401000, 0x401000, 0, msg, sizeof(msg), &st);
+@@ -2753,7 +2760,7 @@
+         return err(1, "an unlowered instruction was accepted");
+     if (strstr(msg, "0x0000000000401000") == 0)
+         return err(2, "the refusal does not carry the instruction's address");
+-    if (strstr(msg, "[d9 f0]") == 0)
++    if (strstr(msg, "[0f ae 00]") == 0)
+         return err(3, "the refusal does not carry the opcode bytes");
+     if (strstr(msg, "x87 unsupported") == 0)
+         return err(4, "the refusal is not the direct backend's diagnostic");
+@@ -2762,7 +2769,7 @@
+      * mnemonic is longer (the CLI prefixes the input path too) would be cut. */
+     const char *line = wm_unsupported_line();
+     if (strcmp(line,
+-               "0x0000000000401000 [d9 f0] x87 unsupported by the direct backend")
++               "0x0000000000401000 [0f ae 00] x87 unsupported by the direct backend")
+             != 0)
+         return err(5, "the CLI line is not the lowering's diagnostic");
+     if (st.unsupported != 1)
