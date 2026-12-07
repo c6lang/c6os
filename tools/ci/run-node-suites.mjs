@@ -162,7 +162,12 @@ const SUITES = [
 		why: 'the goal as one command cannot rot into a green-looking report: the five-row ' +
 			'stage/verdict machinery must keep every row reportable when a later stage dies ' +
 			'(an unrecorded row is BLOCKED, never a silent PASS) and exit 0 only when all five ' +
-			'PASS; the "from the image, not from source" guard must accept the image-shaped ' +
+			'PASS; stage 3 must drive exactly the goal\'s four --argv/--label pairs in the goal\'s ' +
+			'order (echo hello / --list / sh -c \'echo hi\' / df -h) and derive its verdict from ' +
+			'those four rows — PASS only when all four PASS, a BLOCKED row makes the stage BLOCKED ' +
+			'with the trap address / -ENOSYS named, a FAIL row makes it FAIL with the byte mismatch ' +
+			'named, and a green verdict on the plan §5 four is refused by row; the "from the image, ' +
+			'not from source" guard must accept the image-shaped ' +
 			'musl pair and refuse — by name — a glibc interpreter, a glibc NEEDED, a static ELF, ' +
 			'aarch64, ELF32, a non-ELF, a truncated file, DWARF, .symtab, a wrong libc SONAME, a ' +
 			'non-DYN libc and a byte mismatch; the /1 container plan, its reader and the ' +
@@ -267,6 +272,16 @@ const SUITES = [
 		args: [],
 		env: { GUEST },
 		why: 'recycled 256-slot host fd pool under fd churn (the `top: no process info` class of bug)',
+	},
+	{
+		id: 'writev',
+		file: 'web/x64-alpine/tests/check-writev-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'writev(2) (nr 20), the syscall musl stdio writes through: every iovec is ' +
+			'written in order through write(2)\'s own console-tagging path, -EBADF before ' +
+			'any byte, -EINVAL/-EFAULT like Linux, and the df guest gets its header back ' +
+			'(0 B with exit 0 before this)',
 	},
 	{
 		id: 'ping',

@@ -3260,6 +3260,19 @@ export class Runtime {
 			}
 		};
 
+		/* kernelCall() without the guest-profile counters.  An adapter-side
+		 * probe (fdIsOpenForWrite asks fstat(2) "is this descriptor live?") is
+		 * a question the adapter asks on its own account, so it must not show
+		 * up in stats().syscalls -- that map is the profile of what the *guest*
+		 * asked for, and a guest that called writev(2) did not ask for an
+		 * fstat.  Same marshalling as kernelCall: six i64s, one i64 back. */
+		const kernelProbe = (nr, ...args) => {
+			const a = [];
+			for (let i = 0; i < 6; i += 1) a.push(i < args.length ? BigInt(args[i]) : 0n);
+			const ret = self.kernel.exports.linux_syscall(BigInt.asIntN(64, BigInt(nr)), ...a);
+			return Number(BigInt.asIntN(64, ret));
+		};
+
 		const guestCstr = (ptr, max) => {
 			const gb = guestBytes();
 			const end = Math.min(gb.length, ptr + max);
@@ -3603,6 +3616,112 @@ export class Runtime {
 				if (ret < chunk) break;
 			}
 			return BigInt(done);
+		}
+
+		/* ---- writev(2) (nr 20): the scatter-gather write -------------------
+		 * THE BUG THIS FIXES.  Neither the c6os kernel's wasm ABI nor this
+		 * adapter had a row for 20, so the call fell through to
+		 * `wasm_syscall_impl`'s -ENOSYS.  musl's __stdio_write() treats
+		 * `cnt < 0` as "throw the buffer away" -- it clears wbase/wpos/wend,
+		 * sets F_ERR and returns 0 -- and every applet ignores printf's
+		 * return.  The result was a silent hole: `ls /`, `uname -a` and
+		 * `df -h` exited 0 having written *no* bytes, while the applets that
+		 * print through write(2) (`cat`, `echo`, `busybox --list`) were fine
+		 * (docs/x64lang-s5-tcb-argv-plan.md §5.6.4 has the syscall profile
+		 * that separates the two groups: writev is the dividing line).
+		 *
+		 * SEMANTICS (Linux fs/read_write.c: do_writev() -> vfs_writev() ->
+		 * import_iovec()/do_iter_writev()):
+		 *   - the descriptor is validated first (fdget), so a bad fd is
+		 *     -EBADF even when the vector itself is malformed, and not one
+		 *     byte moves;
+		 *   - `vlen < 0 || vlen > IOV_MAX (1024)` is -EINVAL, `vlen == 0` is
+		 *     success with 0 (after the fd check, as in Linux);
+		 *   - the vector is `struct iovec { void *iov_base; size_t iov_len; }`,
+		 *     16 bytes per entry on x86-64, and a fault on the array itself is
+		 *     -EFAULT;
+		 *   - segments are written in order and the loop stops at the first
+		 *     error, answering the bytes already written when there are any
+		 *     (do_iter_writev accumulates tot_len and vfs_writev returns it);
+		 *   - a zero-length segment is skipped (iov_iter does not advance it)
+		 *     and a short write ends the call the way a short vfs_write does.
+		 *
+		 * Each segment goes through sysWrite(), NOT through a second write
+		 * implementation: that is what makes the console-byte tagging
+		 * (consoleSplit's _splitFd, see kernelCall), the EAGAIN/blocking path,
+		 * the SIGPIPE-then-EPIPE order and the socketpair end path identical
+		 * to a sequence of equivalent write(2) calls.  Nothing about a console
+		 * fd is decided here.
+		 *
+		 * POINTERS.  20 is not in x64lang's WM_SYS_PTR table
+		 * (src/x64/wasm/module.c6), so the emitter hands over guest addresses
+		 * -- both the array's own pointer and every iov_base -- and ptrOf()
+		 * translates them through the module's window rows exactly as it does
+		 * for write(2).  Handing the raw iov_base to sysWrite() keeps that one
+		 * translation path, so a writev and its equivalent writes cannot
+		 * disagree about which bytes the guest meant.
+		 *
+		 * ABI: syscall 20, args (unsigned int fd, const struct iovec *iov,
+		 * int iovcnt), returns the number of bytes written or -errno. */
+		const IOV_MAX = 1024;      /* UIO_MAXIOV */
+		const IOVEC_BYTES = 16;    /* sizeof(struct iovec) on x86-64 */
+
+		/* Is `fd` a descriptor this process may write to?  Linux asks this in
+		 * fdget() and answers -EBADF before writev looks at the vector, so
+		 * writev has to ask it too, before the first byte moves.  The
+		 * descriptors this adapter owns itself have no kernel row to ask
+		 * about (socketpair ends, no-relay control sockets, relay sockets),
+		 * so they answer first; everything else -- files, pipes, ptys, the
+		 * console -- is the fstat(2) probe fdIsFree() already documents as
+		 * the way to tell a live descriptor from a free number. */
+		function fdIsOpenForWrite(fd) {
+			if (!Number.isInteger(fd) || fd < 0) return false;
+			if (pairEndAt(fd)) return true;
+			if (self._isControlSocket(fd)) return true;
+			if (self.socketHost && typeof self.socketHost.has === 'function' &&
+				self.socketHost.has(fd)) return true;
+			/* Uncounted: the guest did not ask for an fstat (see kernelProbe). */
+			return kernelProbe(5, BigInt(fd), S_DATA) !== E.EBADF;
+		}
+
+		function sysWritev(fdRaw, iovRaw, iovcntRaw) {
+			/* The guest asked for 20 and the adapter answered it; the segments
+			 * below are also counted as the write(2)s they really are when they
+			 * reach the kernel, so stats().syscalls shows both halves of the
+			 * truth: one writev ask, N kernel writes (see bump()). */
+			bump(20);
+			const fd = Number(BigInt.asIntN(32, BigInt(fdRaw)));
+			if (!fdIsOpenForWrite(fd)) return BigInt(E.EBADF);
+			/* 64-bit compare: `int iovcnt` arrives sign-extended, and a value
+			 * such as 2^32 must be -EINVAL rather than wrap to 0. */
+			const iovcntBig = BigInt.asIntN(64, BigInt(iovcntRaw));
+			if (iovcntBig < 0n || iovcntBig > BigInt(IOV_MAX)) return BigInt(E.EINVAL);
+			if (iovcntBig === 0n) return 0n;
+			const iovcnt = Number(iovcntBig);
+			const vec = ptrOf(iovRaw);
+			if (vec === null) return BigInt(E.EFAULT);
+			if (!guestRangeOk(vec, iovcnt * IOVEC_BYTES)) return BigInt(E.EFAULT);
+			const dv = new DataView(guestMemoryRef.mem.buffer);
+			let total = 0;
+			for (let i = 0; i < iovcnt; i += 1) {
+				const base = dv.getBigUint64(vec + i * IOVEC_BYTES, true);
+				const want = dv.getBigUint64(vec + i * IOVEC_BYTES + 8, true);
+				if (want === 0n) continue;
+				/* Validate this segment against guest memory before the host
+				 * reads it.  A faulting entry answers -EFAULT and leaves the
+				 * host untouched; bytes already written by earlier segments
+				 * are still reported, which is Linux's partial answer. */
+				const at = ptrOf(base);
+				const len = at === null ? null : lenOf(want);
+				if (len === null || !guestRangeOk(at, len)) {
+					return BigInt(total > 0 ? total : E.EFAULT);
+				}
+				const ret = Number(BigInt.asIntN(64, sysWrite(BigInt(fd), base, want)));
+				if (ret < 0) return BigInt(total > 0 ? total : ret);
+				total += ret;
+				if (ret < len) break;
+			}
+			return BigInt(total);
 		}
 
 		function sysRead(fd, ptrRaw, countRaw) {
@@ -4185,9 +4304,11 @@ export class Runtime {
 		};
 
 		/* kernelCall() bumps the syscall counter for everything the kernel
-		 * answers; the adapter-only socket calls below never reach it, so they
-		 * record themselves here.  stats().syscalls then stays one complete
-		 * profile of what the guest asked for and who answered it. */
+		 * answers; calls the adapter answers itself never reach it, so they
+		 * record themselves here -- the adapter-only socket calls below, and
+		 * writev(2) (nr 20, see sysWritev), which is answered here and executes
+		 * its segments as real write(2)s.  stats().syscalls then stays one
+		 * complete profile of what the guest asked for and who answered it. */
 		const bump = (nr) => {
 			counters.syscalls.set(nr, (counters.syscalls.get(nr) || 0) + 1);
 		};
@@ -6160,6 +6281,10 @@ export class Runtime {
 				case 81: return sysFchdir(a[0]);
 				case 95: return sysUmask(a[0]);
 				case 17: return sysPread64(a[0], a[1], a[2], a[3]);
+				/* writev(2): musl stdio's only write path.  Read out of guest
+				 * memory and executed through sysWrite() -- see the block
+				 * above sysRead() for the ABI and the Linux semantics. */
+				case 20: return sysWritev(a[0], a[1], a[2]);
 				case 137: return sysStatfs(a[0], a[1]);
 				case 138: return sysFstatfs(a[0], a[1]);
 				case 332: return sysStatx(a[0], a[1], a[2], a[3], a[4]);
