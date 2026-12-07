@@ -99,6 +99,21 @@ const SUITES = [
 			'--json / --compare / --insns (offline, no lift, no wasm toolchain)',
 	},
 	{
+		id: 'x87-golden',
+		file: 'tools/x64lang/check-x87-golden.mjs',
+		args: [],
+		why: 'the §S4 x87 conformance corpus cannot rot: `gen --n 200` must reproduce the ' +
+			'committed 800-row tools/x64lang/x87-golden.json byte for byte (sha256 in the ' +
+			'log), so a hand-edited vector, a moved seed, a changed input set or a reference ' +
+			'change that moves a single result fails; the file must keep its shape ' +
+			'(800 rows, 200 per op, 20-hex-digit 80-bit values, finite inputs, a note per ' +
+			'row, the 4 overflow and 8 -0 policy rows), the harness selftest must stay ' +
+			'green with >= 72 assertions, the comparison must stay bit-exact (one 1-ULP ' +
+			'change -> mismatches=1, ulp 1, exit 1, invisible to a double), and six rows ' +
+			'plus the full 800-row sweep are re-derived with an independent BigInt ' +
+			'exp/ln/atan reference (no bc, no floats, nothing imported from the tool)',
+	},
+	{
 		id: 'cpuinfo',
 		file: 'web/x64-alpine/tests/check-cpuinfo-node.mjs',
 		args: ['--dist', 'web/x64-alpine'],
