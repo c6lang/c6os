@@ -1259,6 +1259,105 @@ singular **10/1**、non-finite **20/0**；按值域再加两条：`|x| ≥ 2^854
    级数参考（876 行 worst **0.498 ULP**、越界 **0**）；正/负两腿的 `N=800` 断言跟着改成
    `N=876`。
 
+### 9f.5 setjmp 续点（`d3-s5f2-setjmp-continuation`，S5f2）
+
+补丁是 `tools/x64lang/patches/d3-s5f2-setjmp-continuation.patch`，接在 `d3-s5f-value-names`
+之后（本链第 26 片，零 offset、零 fuzz，6 个文件）：`src/x64/lift/scan.c6`（+90，
+`lf_setjmp_slot`）、`src/x64/wasm/blocks.c6`（+4，间接调用之后的续点守卫）、`tests/run.sh`
+（`M2 L16`，+120）、`tests/fixtures/s5f2/`（新增三个 fixture，+56/+48/+45）。
+`module.c6`、`lower.c6`、web 适配器、goal 闸与任何既有补丁都没碰。
+
+#### 墙在哪
+
+S5f 的续点规则（第 25 片）从两条路认出了 setjmp：带 `FX_FUNC` 符号的 `call rel32`，或者
+被调用体的 jmp_buf 形状。动态链接的程序两条都不用——它调 **GOT 槽**：
+
+```
+busybox ash 0x47ed3:   ff 15 8f d5 07 00   call *0x7d58f(%rip)     # c5468 <setjmp>
+对应的行:              R_X86_64_GLOB_DAT   setjmp -> libc+0x5dc13
+续点:                  0x47ed9 (musl `_longjmp` 的 `jmp *0x38(%rdi)` 把 %rip 送回这里)
+```
+
+所以那是 `M_CALL_IND`，两条旧路都不匹配，`0x47ed9` 既不是 leader 也不是 `named` 块：
+`--lift-all` 跑 `sh -c 'echo hi'` 会先打出 `hi\n`，然后在 `0x10047ed9` 撞 `reason 4`。
+
+#### 规则：五步，全部是计划里已有的记录
+
+`lf_setjmp_slot`（`scan.c6`）：
+
+1. 操作数必须是 **RIP 相对、8 字节、无 base 无 index** 的内存槽 —— 正是
+   `call *foo@GOTPCREL(%rip)` 的形状；`call *%rax`/`call *(%rax)`/`call *(%rax,%rcx,8)`
+   一个静态槽都不命名；
+2. 槽的地址落在一个 `JUMP_SLOT`/`GLOB_DAT` 行上（`lf_plt_reloc`，与 PLT 走查同一条规则）；
+   `IRELATIVE` 槽的值是 guest 解析器的运行期答案，拒绝；
+3. 行的动态符号要是**定义**：`UNDEF` 的先过 `x64.link.find_global` 在全局作用域里找
+   （busybox 的 `.dynsym` 里 `setjmp` 就是 `UND`，定义在 libc），找到且 `STT_FUNC` 才算；
+4. `reloc_value` 说 `RK_DATA`/宽度 8，且 `value == view.addr`：GLOB_DAT 与 JUMP_SLOT 存的
+   就是 `S`，`S+A` 混不进来；符号还得是**已定义**的 `STT_FUNC`；
+5. 那个地址上的函数写出 jmp_buf 布局（`lf_setjmp_impl`，`discover.c6`）。
+
+五步全过，续点才被标成 leader —— 与直接调用那条路**同一个结论**，只是换了入口。
+
+真对上的计数（`X64DBG_SJ` 插桩、默认走查、`sh -c 'echo hi'`）：8 字节内存操作数的间接调用
+6,902 次；79 次因带 base 或 index 被拒；RIP 相对槽 6,823；17 次因无行（或 `IRELATIVE`）
+被拒；拿到行的 6,806；2 次因符号不是函数被拒；`reloc_value` 全部成功；形状拒掉 6,772；
+**命名 32 个**，落在两个定义上——libc+0x5dc13（musl `__setjmp`）19 个调用点、libc+0x5dbee
+（musl `_longjmp`）13 个。后者是形状走查**已经写进注释**的那类假阳（`_longjmp` 的体一路
+落到 `__setjmp` 的存寄存器序列里），而 `_longjmp` 的调用点永不返回，所以那 13 行是死行、
+不是错行。
+
+#### 下半个补丁：间接调用之后的守卫
+
+只命名块不够：`wb_pending_guard`（`blocks.c6`）过去只跟在 `WM_CALL` 后面，而 longjmp 那一帧
+（ash 自己的帧）正是用 `call *longjmp@GOTPCREL(%rip)` 出去的——它不跑守卫，就会继续执行被
+展开的续点。加上 `WM_CALL_IND` 后：真对打出 `hi`、exit 0。没有它：真对打出 `hi`，然后死在
+musl mallocng 的断言上（`reason 5`，`0x11045a93`），fixture 则是 `reason 4`。
+
+#### 数字（同一 argv，`busybox,sh,-c,'echo hi'`，`--soft-mmu`）
+
+| 路径 | 之前 | 之后 |
+|---|---|---|
+| 默认 | `bytes 32,739,621`、`0x10046d9d` reason 4 | `bytes 33,067,271`、**同一个 trap** |
+| `--lift-all` | `bytes 33,021,639`、`0x10047ed9` reason 4 | `bytes 33,377,190`、exit 0、`hi\n`、与原生逐字节相同 |
+
+默认路径的墙没动，它也不该动：`0x46d9d` 的 `call *%rax` 前面有两条路径各自 `lea` 常量
+（`0x46be7`/`0x4b080`），值落在 **%rax**——非 ABI 参数寄存器，S5f 的值命名明确不跟这一类。
+
+可达性一位不动：`reachable=4159 plan=4192 direct_functions=4159 instructions=229,803`
+前后相同，`unsupported_insns=0` 前后相同；动的是 20 个新 leader、10 个多出来的 dispatcher
+体（`blocks 58,910 → 58,930`、`dispatcher 1,042 → 1,052`、`structured 3,117 → 3,107`）。
+**这一片只命名块，不加体**——这是它与 S5f 的分界。
+
+体积的代价就是那个守卫：默认 +327,650 B（+1.0%），`--lift-all` +355,551 B。静态单模块产物
+因此**不再逐字节相同**：`42,203,967 → 42,215,441` B（sha `45e9b643… → 43f6c48a…`，+11,474 B），
+因为单模块程序照样有内部重入点、照样要在间接调用点跑守卫；它的行为一个字没变——`--list`
+仍是 `2,777` B、`sh -c 'echo hi'` 仍是 exit 0 + `hi`。动态那一对的两个钉值同理
+（`echo hello 32,739,610 → 33,067,260`，输出 6 B 不变；`--list 32,739,598 → 33,067,248`，
+输出 2,031 B 不变）。405 applet 逐字节 `405/405`、`mismatched 0`；十项单测不动
+（`wasm/module 186`、`lift 512`、`link 52`、`decode 129`、`elf 20`、`blocks 13`、
+`lower 4`、`encode 4`、`flags 9`、`alu 23`，全 0 failure）。
+
+#### fixture（`tests/fixtures/s5f2/`，`M2 L16`）
+
+`sv_lib.c` 用汇编写死 jmp_buf 形状（六个 callee-saved 寄存器 + `lea 0x8(%rsp)` +
+`mov (%rsp)`，`+0x30`/`+0x38`；longjmp 则是 `jmp *0x38(%rdi)`），因为**形状就是 fixture**——
+让 C 编译器自己选溢出集合，fixture 迟早不再测它存在的规则。正腿 `sv_main` 用
+`call *sv_setjmp@GOTPCREL(%rip)` 出去，续点是间接调用之后的第一条指令：exit 42，
+`blocks=9 dispatcher=2`；负腿 `sv_main_reg` 先把槽读进 `%rax` 再 `call *%rax`——同一个函数、
+同一个续点、没有静态名——必须仍是 `reason 4` 的 trap，`blocks=8 dispatcher=1`。两腿的
+`direct_functions=` 都是 4，钉住"这一片不加体"。
+
+#### 剩下的
+
+- 默认路径的墙 `0x10046d9d` 仍在（见上），它属于值命名家族的非参数寄存器形态，在
+  `module.c6` 的值走查里，不在本片的边界内。
+- `_longjmp` 那 13 个死续点行是形状走查的已知假阳；要收掉得在 `lf_setjmp_shape` 见到
+  间接跳转就停，那是 `discover.c6` 的既有行为，本片不动它（少发几十字节，但会改掉直接
+  调用那条路的历史输出）。
+- 守卫是"每个间接调用点一次 `global.get` 检查"，静态 +11,474 B 就是这么来的；要压它得让
+  检查只在"该体真的可能被展开"时发射，那需要 `module.c6` 把 `nmod`/命名信息交给
+  `WLower`，属于下一片的事。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。

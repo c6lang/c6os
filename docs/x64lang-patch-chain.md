@@ -18,10 +18,10 @@ d3-s4c-fpatan         d5-s5-heap-ownership  d3-s4a2-frndint
 d3-s5b-lea-reach      d3-s5c-loader-seed    d3-s5d-relative-reach
 d3-s5e-tcb-rest       d3-s4b-fyl2x          d3-s5f-push-mem
 d3-s4a2-exact         d3-s5g-cmov-width     d3-s4b2-fyl2xp1-singular
-d3-s5f-value-names
+d3-s5f-value-names    d3-s5f2-setjmp-continuation
 ```
 
-**这 25 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+**这 26 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
 `signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
 不要按文件名排序一股脑地贴。
 
@@ -43,6 +43,14 @@ d3-s5f-value-names
 `d3-s4b2-fyl2xp1-singular` 都不相交。它**只动多模块**：静态单模块走查在
 `wm_nmod(img) <= 1` 直接返回，静态产物/静态 `--stats`/`--list` 一个字节不变。
 
+第 26 片是 `d3-s5f2-setjmp-continuation`（S5f2：GOT 槽后面的 setjmp 续点，见
+`docs/x64lang-direct-d3-plan.md` 9f.5），同样零 offset、零 fuzz，碰 `src/x64/lift/scan.c6`
+（新规则 `lf_setjmp_slot`）、`src/x64/wasm/blocks.c6`（间接调用之后的续点守卫）与
+`tests/run.sh`（`M2 L16`）+ 三个新 fixture；`module.c6`/`lower.c6` 一行不动。它与第 25 片
+的分界很清楚：25 片**加体**（可达性 `3860 → 4159`），26 片**只命名块**（可达性一位不动，
+`reachable 4159 / plan 4192 / direct_functions 4159` 前后相同）。代价是那个守卫，所以
+**静态单模块产物这一片动了**（`+11,474 B`），见 §3。
+
 ## 2. 构建
 
 ```sh
@@ -56,13 +64,13 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
 
 | 项 | 值 |
 |---|---|
-| 静态单模块产物 | `42,203,967` B |
-| 静态产物 sha256 | `45e9b643f42c32ec3dc87165d4ca6fca39e2085fe4216077de4638de71560f17`；沿革：S5g 之前 42,202,113 B / `7a6530ed…`（S5f 的重排），再之前 42,202,113 B / `fb2f5fa3…`。`d3-s5f-value-names` 没有动它（单模块时值命名返回 NONE，见 `docs/x64lang-s5-tcb-argv-plan.md` 4.2c） |
-| `--stats` | 5 行，只有 `bytes=` 随产物大小走（`funcs=3921 … bytes=42203967 … unsupported_insns=0`） |
-| guest `busybox --list` | `2,777` B、exit 0、字节不变（S5f/S5g 两次都验过） |
+| 静态单模块产物 | `42,215,441` B（S5f2 之后；26 片之前是 `42,203,967` B） |
+| 静态产物 sha256 | `43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631`（S5f2 之后，42,215,441 B）；沿革：S5f2 之前 `45e9b643…`（42,203,967 B），S5g 之前 42,202,113 B / `7a6530ed…`（S5f 的重排），再之前 42,202,113 B / `fb2f5fa3…`。`d3-s5f-value-names` 没有动它（单模块时值命名返回 NONE，见 `docs/x64lang-s5-tcb-argv-plan.md` 4.2c） |
+| `--stats` | 5 行，只有 `bytes=` 随产物大小走（`funcs=3921 … bytes=42215441 … unsupported_insns=0`；S5f2 之前 `bytes=42203967`） |
+| guest `busybox --list` | `2,777` B、exit 0、字节不变（S5f/S5g/S5f2 三次都验过） |
 | 峰值 RSS（静态 `--list`） | `98.7 MiB`（646.6 → 98.7 的收敛见 `docs/x64lang-lifter-memory.md`） |
 | S3 fixture | `7,358` B、exit 7、stdout `42\n` |
-| 动态真实对（镜像自带 busybox + libc） | `--survey refused=0`、`refused=0` 不变；lift `unsupported_insns=0`，产物 `32,640,342` B（S5f 值命名之后；之前 `30,370,505` B） |
+| 动态真实对（镜像自带 busybox + libc） | `--survey refused=0`、`refused=0` 不变；lift `unsupported_insns=0`，产物 `32,640,342` B（S5f 值命名之后；之前 `30,370,505` B）。S5f2 之后同一 argv 再 +327,650 B：`busybox,echo,hello` `32,739,610 → 33,067,260` B、`busybox,--list` `32,739,598 → 33,067,248` B（两者的 guest 输出仍是 6 B / 2,031 B，逐字节不变） |
 
 产物 sha 变化不一律是回归，要按"谁动了什么"读：
 
@@ -75,6 +83,14 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
 - **S5f 值命名**（`d3-s5f-value-names`）只改**多模块**的可达性走查：动态真实对
   `reachable 3860 → 4159`，产物 `30,370,505 → 32,640,342` B（+2,269,837，+7.47%），
   而静态单模块那一列三位一体——产物、`--stats` 五行、`--list` 字节——全不变。
+- **S5f2 setjmp 续点**（`d3-s5f2-setjmp-continuation`）是**唯一一片让静态产物动了的**
+  （`+11,474` B，42,203,967 → 42,215,441，`45e9b643… → 43f6c48a…`），原因写得出来、
+  也对得上账：它给"间接调用之后"补上了 `wb_pending_guard`，而单模块程序同样有内部重入点
+  （静态 `--list` 是 `dispatcher=1165`），每一个间接调用点因此多一次 `global.get`+`if`
+  的检查。代价是 `+11,474` B（+0.027%），行为零变化（`--list` 仍 `2,777` B、静态
+  `sh -c 'echo hi'` 仍 exit 0 + `hi`），405/405 与十项单测都不动。动态真实对同理：
+  `+327,650 B`（+1.0%），换到的是 `--lift-all` 下 `sh -c 'echo hi'` 从
+  `0x10047ed9` reason 4 变成 exit 0 + `hi\n`（与原生逐字节相同）。
 
 产物大小只在**同一个 argv** 下可比：同一棵 25 片树，探针 argv 换成
 `busybox,echo,hello` 时是 `32,739,610` B，与上表的 `32,640,342` B 差约 99 KB，两个数
@@ -84,6 +100,11 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
 跑 `busybox echo hello` 会在 `0x11041453` 撞 `reason 4`，25 片后同一对真实镜像
 （镜像自带 busybox + 自带 libc）输出 `hello`、exit 0，且与镜像自带 busybox 用自带
 `ld-musl` 原生跑出来的字节完全相同；`--list` 仍是 `2,031` B exit 0。
+
+26 片把**下一道墙**推在了 `--lift-all` 那一侧：S5f 之后 `--lift-all` 跑 `sh -c 'echo hi'`
+会打出 `hi` 再在 `0x10047ed9`（setjmp 续点）撞 reason 4；S5f2 之后同一 argv 是 exit 0 +
+`hi\n`，与原生逐字节相同。**默认路径的墙（`0x10046d9d`）没动**，它是 `call *%rax`，值来自
+非参数寄存器，属于 S5f 值命名明确不跟的形态（`docs/x64lang-direct-d3-plan.md` 9f.5）。
 
 另外，`/tmp` 曾在本会话中被整棵清空（`/tmp/bb`、`/tmp/dynroot`、`/tmp/s5probe` 与最早
 的构建树一起消失），所以 §3 里静态产物的钉值是**清空之前实测**的；之后只能用单模块
