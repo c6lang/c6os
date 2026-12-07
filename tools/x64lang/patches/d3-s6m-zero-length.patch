@@ -1,0 +1,445 @@
+--- a/src/x64/wasm/lower.c6
++++ b/src/x64/wasm/lower.c6
+@@ -544,6 +544,11 @@
+     u32 xlate_helper;
+     u64 win_table;
+     u32 win_count;
++    /* The table's lowest guest base -- row 0's base, the scratch row, which
++     * wm_layout refuses to place anywhere else. __w_xlate answers a zero-width
++     * access with it (see the note on the width test in wl_emit_xlate), so it is
++     * a lift-time constant of the module and never a table read. */
++    u64 win_low;
+     WFnEntry *fns;        /* sorted function table, for call targets */
+     u32 nfn;
+     /* The plan's .plt aliases (module.c6 copies Plan.plts in before the first
+@@ -626,6 +631,7 @@
+     l->xlate_helper = 0;
+     l->win_table = 0;
+     l->win_count = 0;
++    l->win_low = 0;
+     l->fns = 0;
+     l->nfn = 0;
+     l->plt = 0;
+@@ -1153,17 +1159,20 @@
+  *       hit ? CUR_HOST + off : __w_xlate(addr, width)
+  *
+  *   __w_xlate (the in-module helper module.c6 emits, called on a miss):
+- *       the row with the greatest base <= addr wins (the table is sorted by
+- *       base), then the *same* accept rule the IR path's @x64_win_find uses --
+- *       width > 0, width <= size, addr - base <= size - width, all unsigned --
+- *       so a hit is exactly "the whole access fits inside one window". A miss
+- *       calls env.__x64_bad_addr(addr, width) and never returns.
++ *       a zero-width access is answered first and never searches (S6m: zero
++ *       bytes fit in every window, see wl_emit_xlate). Otherwise the row with
++ *       the greatest base <= addr wins (the table is sorted by base), then the
++ *       *same* accept rule the IR path's @x64_win_find uses -- width <= size,
++ *       addr - base <= size - width, all unsigned -- so a hit is exactly "the
++ *       whole access fits inside one window". A miss calls
++ *       env.__x64_bad_addr(addr, width) and never returns.
+  *
+  * The cache is only an optimisation: because the direct backend's table is
+  * built at lift time and never changes (no runtime loader on this path), a
+  * cached row can never contradict the table, and a cache miss always re-runs
+- * the full search. Width is a compile-time 1/2/4/8 here, so `width > 0` folds
+- * away; the dynamic-width form (syscall buffers) enters through __w_xlate. */
++ * the full search. Width is a compile-time 1/2/4/8 here, so `width <= size`
++ * folds the width-0 case out of the fast path entirely; the dynamic-width form
++ * (syscall buffers) enters through __w_xlate. */
+ static void!error wl_soft_xlate_tmp(WModule *m, WLower *l, u32 width)
+ {
+     /* off = addr - CUR_BASE, parked in WL_TMP3: wl_store keeps the value it is
+@@ -1303,11 +1312,28 @@
+  *
+  * The algorithm is the IR path's @x64_win_find, step for step: the table is
+  * sorted by base, so the row with the greatest base <= addr is the only
+- * candidate; the accept rule is width > 0, width <= size and
+- * addr - base <= size - width, all unsigned, i.e. "the whole access fits in
+- * the window" with the subtraction wrapping on purpose. A miss is a diagnosed
+- * trap. On a hit the row is published to the inline cache (WG_CUR_*) and the
+- * caller's next access to the same window takes the fast path.
++ * candidate; the accept rule is width <= size and addr - base <= size - width,
++ * all unsigned, i.e. "the whole access fits in the window" with the subtraction
++ * wrapping on purpose. A miss is a diagnosed trap. On a hit the row is published
++ * to the inline cache (WG_CUR_*) and the caller's next access to the same window
++ * takes the fast path.
++ *
++ * A zero-width access is answered before any of that: zero bytes fit in every
++ * window, including none at all, so the rule's `width > 0` clause (which used to
++ * be the first term of the accept rule) was refusing a legal access. That is the
++ * S6m fix and it lives *here*, not in the syscall marshalling, because this is
++ * the one place that states the rule "these `width` bytes must lie in one
++ * window": the rule is about bytes, and for zero bytes it is vacuously true for
++ * every address. The syscall path cannot decide it at lift time either -- its
++ * width is a guest register value (rdx for read/write), so a fix there would be a
++ * second copy of the same test in each of WM_SYS_PTR's 31 rows, free to drift,
++ * and a host that calls the exported helper would still be refused. The answer
++ * for width 0 is `win_low`, the module's lowest guest base: it is the one value
++ * that is both a valid guest address (the page host's own _directOffset maps it
++ * through row 0) and a valid linear-memory offset (direct_host's range test
++ * accepts it), and nothing can observe it -- every consumer's length is 0, so
++ * the bytes at it are never read or written. No row is searched, no cache entry
++ * is published and no diagnostic can fire.
+  *
+  * The search is linear instead of the IR path's binary search: the table holds
+  * at most WX_MAX_ROWS rows (one per module plus the process/scratch rows --
+@@ -1325,6 +1351,15 @@
+     locs[0].count = 5;
+     locs[0].type = WT_I64;
+     try w_begin_body(m, l->xlate_helper, locs, 1);
++    /* width == 0: the access is empty, so it is inside every window and needs
++     * none of them. Answer win_low and return; from here on width >= 1 is an
++     * invariant of the accept rule below. */
++    try w_op_local_get(m, 1);
++    try w_op(m, WOP_I64_EQZ);
++    try w_op_if(m, (u8)WT_VOID);
++    try w_op_i64_const(m, (i64)l->win_low);
++    try w_op_return(m);
++    try w_op_end(m);
+     /* best = -1; i = 0 */
+     try w_op_i64_const(m, -1);
+     try w_op_local_set(m, 2);
+@@ -1372,14 +1407,13 @@
+     try w_op_local_get(m, 4);
+     try w_op(m, WOP_I64_SUB);
+     try w_op_local_set(m, 6);
+-    /* (width > 0) & (width <= size) & (off <= size - width) */
+-    try w_op_local_get(m, 1);
+-    try w_op_i64_const(m, 1);
+-    try w_op(m, WOP_I64_GE_U);
++    /* (width <= size) & (off <= size - width). The old first term,
++     * `width > 0`, is gone: the early return above makes width >= 1 an
++     * invariant here, and as a *rule* it was the wrong statement about the ABI
++     * (zero bytes fit in every window). */
+     try w_op_local_get(m, 1);
+     try w_op_local_get(m, 5);
+     try w_op(m, WOP_I64_LE_U);
+-    try w_op(m, WOP_I32_AND);
+     try w_op_local_get(m, 6);
+     try w_op_local_get(m, 5);
+     try w_op_local_get(m, 1);
+--- a/src/x64/wasm/module.c6
++++ b/src/x64/wasm/module.c6
+@@ -1292,7 +1292,13 @@
+ 
+ /* Translate the buffer arguments of one syscall with the window lookup. Each
+  * row is its own `nr == K` block, so a number with two pointers (rename) gets
+- * two statements and the table stays one flat list. */
++ * two statements and the table stays one flat list.
++ *
++ * A row with a runtime length (read/write, getrandom) passes the guest's own
++ * count as the width, and that count may be zero -- `write(fd, buf, 0)` is
++ * legal for any `buf`. Nothing special happens here: __w_xlate answers width 0
++ * without a lookup (S6m, wl_emit_xlate), so the zero-length case is one rule in
++ * the one place that states it instead of a second copy per row. */
+ static void!error wm_syscall_xlate(WModule *m, u32 xlate)
+ {
+     u32 k = 0;
+@@ -3985,6 +3991,12 @@
+     l.xlate_helper = (u32)W_FN_XLATE;
+     l.win_table = (u64)mem.table_host;
+     l.win_count = mem.nwin;
++    /* S6m: the answer __w_xlate gives a zero-width access. Row 0 is the scratch
++     * row -- wm_layout refuses a table whose lowest guest row is anything else
++     * -- so this is a constant of the layout, not a lookup: it is both a valid
++     * guest address and a valid linear-memory offset (host 0), which is what
++     * makes a zero-length buffer acceptable to either host shape. */
++    l.win_low = mem.nwin != 0 ? mem.win[0].base : 0ull;
+     WFnEntry *tab = calloc((usize)nemit + 1, sizeof(WFnEntry));
+     if (tab == 0)
+         return err(OOM, "out of memory for the call table");
+--- a/tests/run.sh
++++ b/tests/run.sh
+@@ -523,6 +523,15 @@
+ build_fixture tzcnt.c tzcnt
+ build_fixture xbegin.c xbegin
+ build_fixture rdtsclink.c rdtsclink
++# The zero-length pair (S6m) and the three IR-chain fixtures whose last act is a
++# zero-length flush: rdtsc/rdssp/incssp are tests/insns.sh's legs for the IR
++# backend and D6 below runs them as *direct* legs, which the width-0 rule
++# refused until S6m (docs/x64lang-direct-d3-plan.md 9f.19).
++build_fixture rdtsc.c rdtsc
++build_fixture rdssp.c rdssp
++build_fixture incssp.c incssp
++build_fixture s6m_zlen.c s6m_zlen
++build_fixture s6m_ztrap.c s6m_ztrap
+ # addr67: the 0x67 address-size prefix -- the 32-bit base forms (mov (%eax),%rax,
+ # its store, a disp8, a 16-bit immediate store) and the string family with
+ # ESI/EDI/ECX, every case carrying a poison value above bit 31 of the base so an
+@@ -5966,6 +5975,140 @@
+     fi
+ done
+ 
++say "D6: a zero-length buffer needs no mapped address; a one-byte one still does"
++# docs/x64lang-direct-d3-plan.md 9f.19. The ABI permits any pointer for a
++# zero-length transfer -- no byte of it is read or written -- and the direct
++# module used to refuse *every* one of them, mapped or not, because __w_xlate's
++# accept rule began with `width > 0`:
++#
++#   x64lang: bad guest address 0x00000000deadbeef width 0
++#
++# That is why the IR chain's rdtsc.c/rdssp.c/incssp.c could not be direct legs
++# (each ends with an empty flush of its output buffer) and why the S6e/S6f
++# fixtures write at least one byte. The three legs below are the two halves of
++# the rule on one pointer, 0xdeadbeef, which is outside every window of the
++# soft-MMU table (0x100 scratch, 0x400000 image, 0x4000000 heap, 0x6000000 rt,
++# 0x80000000 mmap, 0x7fffff010000 stack):
++#
++#   s6m_zlen   write(1, buf, 0) + read(0, buf, 0) -> 0 each, exit 0. A
++#              differential leg: the native run and the direct module must print
++#              the same record byte for byte, so a fix that "succeeds" by
++#              dropping the syscall is still caught by the exit status.
++#   s6m_ztrap  one byte at the same address still traps -- exit 134 and
++#              `bad guest address 0x…deadbeef width 1` on stderr. Natively the
++#              same call is -EFAULT and the fixture records that, so the trap is
++#              the direct backend's documented answer for an unmapped access and
++#              not something this fixture invented. A fix that widened the
++#              window rule instead of exempting width 0 turns this leg green and
++#              fails it here.
++#   rdtsc      the IR chain's counter fixture, now a direct leg; its stdout is
++#              the five 1/0 properties (mono/small/dhi/dlo/edxw) and must equal
++#              the native run's, so "it ran" is not the assertion.
++#
++# rdssp/incssp are lifted-only (this host implements no CET, so the native bytes
++# are #UD) and are covered by the miscdirect_cet leg above; the IR fixtures
++# themselves are lifted-only for the same reason. rdtsc is the differential one.
++for zleg in s6m_zlen s6m_ztrap; do
++    if lock ./"$BUILD/x64lang" "$FIXTURES/$zleg" -o "$D2OUT/$zleg.wasm" \
++            --backend=direct --soft-mmu --stats >"$D2OUT/$zleg.emit.out" \
++            2>"$D2OUT/$zleg.emit.err"; then
++        if grep -q 'soft_mmu=1' "$D2OUT/$zleg.emit.err"; then
++            ok "$zleg: the direct backend emitted the fixture as a soft-MMU module"
++        else
++            bad "$zleg: the module is not a --soft-mmu one, so the leg proves nothing"
++        fi
++    else
++        cat "$D2OUT/$zleg.emit.err"
++        bad "$zleg: the direct backend refused the fixture"
++    fi
++done
++# The native side of both fixtures: 0 for the zero-length leg (the transfers are
++# accepted) and 0 for the one-byte leg (the syscall returns -EFAULT, which the
++# fixture's own record checks). Their stdout is the oracle for s6m_zlen's direct
++# run below.
++for zleg in s6m_zlen s6m_ztrap; do
++    zrc=0
++    lock "$FIXTURES/$zleg" >"$D2OUT/$zleg.native.out" 2>"$D2OUT/$zleg.native.err" || zrc=$?
++    if [ "$zrc" -eq 0 ]; then
++        ok "$zleg native: exit 0 ($(sed -n '1p' "$D2OUT/$zleg.native.out"))"
++    else
++        cat "$D2OUT/$zleg.native.err"
++        bad "$zleg native: exits $zrc, want 0"
++    fi
++done
++if lock "$NODE" tests/direct_host.mjs "$D2OUT/s6m_zlen.wasm" --expect-exit 0 \
++        --expect-out "$D2OUT/s6m_zlen.native.out" \
++        >"$D2OUT/s6m_zlen.host.log" 2>&1; then
++    ok "s6m_zlen: write(1,buf,0) and read(0,buf,0) succeed on an unmapped pointer"
++else
++    cat "$D2OUT/s6m_zlen.host.log"
++    bad "s6m_zlen: a zero-length buffer was refused (docs/x64lang-direct-d3-plan.md 9f.19)"
++fi
++if lock "$NODE" tests/direct_host.mjs "$D2OUT/s6m_ztrap.wasm" --expect-exit 134 \
++        --save-err "$D2OUT/s6m_ztrap.direct.err" \
++        >"$D2OUT/s6m_ztrap.host.log" 2>&1; then
++    ok "s6m_ztrap: one byte at the same pointer still exits 134"
++else
++    cat "$D2OUT/s6m_ztrap.host.log"
++    bad "s6m_ztrap: a one-byte access to an unmapped address no longer traps"
++fi
++if grep -q 'bad guest address 0x00000000deadbeef width 1' \
++        "$D2OUT/s6m_ztrap.direct.err"; then
++    ok "s6m_ztrap: the diagnostic still names the address and the width"
++else
++    cat "$D2OUT/s6m_ztrap.direct.err" 2>/dev/null
++    bad "s6m_ztrap: the trap report does not name 0xdeadbeef at width 1"
++fi
++# rdtsc as a direct leg: the IR chain's differential fixture, lifted by the other
++# backend and compared with the native run byte for byte. The two backends agree
++# on the *properties* (mono/small/dhi/dlo/edxw) by construction -- the absolute
++# rate is the runtime's 1 GHz model, docs/semantics.md 2.14 -- and the last,
++# empty `oflush()` in the fixture is exactly what this slice made possible.
++if lock ./"$BUILD/x64lang" "$FIXTURES/rdtsc" -o "$D2OUT/rdtsc.wasm" \
++        --backend=direct --soft-mmu >"$D2OUT/rdtsc.emit.out" \
++        2>"$D2OUT/rdtsc.emit.err"; then
++    ok "rdtsc: the direct backend emitted the IR chain's counter fixture"
++else
++    cat "$D2OUT/rdtsc.emit.err"
++    bad "rdtsc: the direct backend refused the IR chain's counter fixture"
++fi
++zrc=0
++lock "$FIXTURES/rdtsc" >"$D2OUT/rdtsc.native.out" 2>"$D2OUT/rdtsc.native.err" || zrc=$?
++if [ "$zrc" -eq 0 ]; then
++    ok "rdtsc native: the five properties hold on the host's own counter"
++else
++    cat "$D2OUT/rdtsc.native.err"
++    bad "rdtsc native: exits $zrc, want 0"
++fi
++if lock "$NODE" tests/direct_host.mjs "$D2OUT/rdtsc.wasm" --expect-exit 0 \
++        --expect-out "$D2OUT/rdtsc.native.out" >"$D2OUT/rdtsc.host.log" 2>&1; then
++    ok "rdtsc: the direct module prints the same properties as the native run"
++else
++    cat "$D2OUT/rdtsc.host.log"
++    bad "rdtsc: the direct module's properties differ from the native run"
++fi
++# rdssp/incssp: the other two of the IR chain's three, lifted-only because this
++# host implements no CET (the native bytes are #UD). The model's *values* are
++# pinned by miscdirect_cet above; what S6m adds is that these two fixtures can
++# be lifted and run at all -- each one's last act is `write(1, obuf, 0)`.
++for zleg in rdssp incssp; do
++    if lock ./"$BUILD/x64lang" "$FIXTURES/$zleg" -o "$D2OUT/$zleg.wasm" \
++            --backend=direct --soft-mmu >"$D2OUT/$zleg.emit.out" \
++            2>"$D2OUT/$zleg.emit.err"; then
++        ok "$zleg: the direct backend emitted the IR chain's fixture"
++    else
++        cat "$D2OUT/$zleg.emit.err"
++        bad "$zleg: the direct backend refused the IR chain's fixture"
++    fi
++    if lock "$NODE" tests/direct_host.mjs "$D2OUT/$zleg.wasm" --expect-exit 0 \
++            --save-out "$D2OUT/$zleg.direct.out" >"$D2OUT/$zleg.host.log" 2>&1; then
++        ok "$zleg: the direct module runs it to exit 0 ($(grep -c '=1$' "$D2OUT/$zleg.direct.out") records)"
++    else
++        cat "$D2OUT/$zleg.host.log"
++        bad "$zleg: the direct module did not run the IR chain's fixture"
++    fi
++done
++
+ say "D6: an unaligned FXSAVE area traps through the direct backend"
+ # The ISA requires the 512-byte area to be 16-byte aligned, so `fxsave buf+8` is
+ # #GP(0): the native run dies with SIGSEGV (139) and the lifted module must exit
+--- a/tests/fixtures/s6m_zlen.c
++++ b/tests/fixtures/s6m_zlen.c
+@@ -0,0 +1,66 @@
++/* s6m_zlen: a zero-length syscall buffer is legal at *any* address.
++ *
++ * docs/x64lang-direct-d3-plan.md 9f.19. Linux permits any pointer for a
++ * zero-length transfer -- no byte of it is read or written -- so
++ * `write(fd, buf, 0)` and `read(fd, buf, 0)` must return 0 whatever `buf` is,
++ * including a value that is not mapped in the guest at all. That is the ABI
++ * the guest expects and the answer the IR chain's runtime gives (`sys_write`/
++ * `sys_read` return 0 before touching the buffer, wasm/x64_runtime.c).
++ *
++ * The pointer here is 0xdeadbeef: it is not in any window of the direct
++ * module's soft-MMU table (the rows are the scratch page at 0x100, the image at
++ * 0x400000, the heap at 0x4000000, the rt window at 0x6000000, the mmap window
++ * at 0x80000000 and the stack at 0x7fffff010000), so a one-byte access to it
++ * traps -- that half is tests/fixtures/s6m_ztrap.c. Before S6m this fixture
++ * failed on the *zero-length* calls with
++ *
++ *   x64lang: bad guest address 0x00000000deadbeef width 0
++ *
++ * because __w_xlate's accept rule began with `width > 0`. Note that the old
++ * message was the same for a *mapped* pointer: the rule refused every
++ * zero-width access, not only the unmapped ones, which is why the IR chain's
++ * rdtsc.c/rdssp.c/incssp.c could not run as direct legs (each ends with an
++ * empty flush) and why the S6e/S6f fixtures write at least one byte.
++ *
++ * Native and lifted agree byte for byte here (the record and the exit status),
++ * so this is a differential leg, not a lifted-only one: the syscall numbers are
++ * the same on both sides and only the address model differs.
++ *
++ * build: gcc -nostdlib -static -no-pie -O1 -fcf-protection=none
++ */
++#define SYS_write 1
++#define SYS_read  0
++#define SYS_exit  60
++
++static long syscall3(long nr, long a1, long a2, long a3)
++{
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"(nr), "D"(a1), "S"(a2), "d"(a3)
++                      : "rcx", "r11", "memory");
++    return ret;
++}
++
++static void put(const char *s, unsigned long n)
++{
++    syscall3(SYS_write, 1L, (long)s, (long)n);
++}
++
++int _start(void)
++{
++    /* Not mapped anywhere: any byte at it would trap. */
++    char *bogus = (char *)0xdeadbeefUL;
++
++    /* Both zero-length transfers must be accepted and must answer 0. */
++    long w = syscall3(SYS_write, 1L, (long)bogus, 0L);
++    long r = syscall3(SYS_read, 0L, (long)bogus, 0L);
++
++    int ok = w == 0 && r == 0;
++    if (ok)
++        put("zlen ok\n", 8);
++    else
++        put("zlen BAD\n", 9);
++    syscall3(SYS_exit, ok ? 0L : 1L, 0L, 0L);
++    return 0;
++}
+--- a/tests/fixtures/s6m_ztrap.c
++++ b/tests/fixtures/s6m_ztrap.c
+@@ -0,0 +1,65 @@
++/* s6m_ztrap: one byte at the address s6m_zlen passes with a zero length must
++ * still be refused.
++ *
++ * docs/x64lang-direct-d3-plan.md 9f.19. The other half of the zero-length rule:
++ * `write(fd, buf, 0)` is legal for any `buf`, and `write(fd, buf, 1)` is not
++ * legal for a `buf` that is not mapped. The two legs use the same pointer
++ * (0xdeadbeef) on purpose -- "the address is fine when nothing is accessed and
++ * refused when one byte is" is the whole statement, and it is one fixture pair
++ * away from being two unrelated tests.
++ *
++ * The two backends answer the one-byte form *differently*, and both answers are
++ * their documented ones:
++ *
++ *   - native: the kernel copies the byte, finds the page unmapped and returns
++ *     -EFAULT (-14). No signal, no trap: the syscall is simply refused, and the
++ *     record prints `ztrap ok` because -14 is what it expected.
++ *   - direct (--soft-mmu): the module translates the buffer *before* the host
++ *     sees it, so an address outside every window is the runtime's diagnosed
++ *     trap -- exit 134 with `x64lang: bad guest address 0x…deadbeef width 1` on
++ *     stderr, exactly as it was before S6m. The trap is the direct backend's
++ *     answer for every unmapped access, not a special case of this fixture.
++ *
++ * So the native run is the EFAULT oracle and the lifted run is the trap oracle;
++ * tests/run.sh's M2 L24 asserts both, and asserts that the *zero-length* leg
++ * next to it exits 0. A fix that widened the window rule instead of exempting
++ * width 0 would make this leg exit 0, and a fix that only special-cased the
++ * syscall marshalling would leave the zero-length leg trapping: the pair
++ * separates the two mistakes.
++ *
++ * build: gcc -nostdlib -static -no-pie -O1 -fcf-protection=none
++ */
++#define SYS_write 1
++#define SYS_exit  60
++#define EFAULT    14
++
++static long syscall3(long nr, long a1, long a2, long a3)
++{
++    long ret = 0;
++    __asm__ volatile ("syscall"
++                      : "=a"(ret)
++                      : "a"(nr), "D"(a1), "S"(a2), "d"(a3)
++                      : "rcx", "r11", "memory");
++    return ret;
++}
++
++static void put(const char *s, unsigned long n)
++{
++    syscall3(SYS_write, 1L, (long)s, (long)n);
++}
++
++int _start(void)
++{
++    char *bogus = (char *)0xdeadbeefUL;
++
++    /* One byte, same pointer as s6m_zlen's zero-length transfers. */
++    long w = syscall3(SYS_write, 1L, (long)bogus, 1L);
++
++    int ok = w == -(long)EFAULT;
++    if (ok)
++        put("ztrap ok\n", 9);
++    else
++        put("ztrap BAD\n", 10);
++    syscall3(SYS_exit, ok ? 0L : 1L, 0L, 0L);
++    return 0;
++}

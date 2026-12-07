@@ -3335,6 +3335,306 @@ node: synthesized seed sub_00000000105d0a20 at 0x00000000005d0a20 in .text has n
 分支、`main.c6` 的运行期几何检查和 L23 的注释，不是发射侧变化——所以四条产物钉值与
 `--stats` 的 5 行一位不动。
 
+### 9f.19 零长度缓冲区不需要映射地址（`d3-s6m-zero-length`，S6m）
+
+#### 墙在哪
+
+`--soft-mmu` 下，任何**长度为零的缓冲区参数**都翻译不了：
+
+```text
+$ build/x64lang tests/fixtures/s6m_zlen --backend=direct --soft-mmu -o z.wasm
+$ node tests/direct_host.mjs z.wasm --expect-exit 0
+x64lang: bad guest address 0x00000000deadbeef width 0     -> exit 134
+```
+
+这条缺陷在 §9f.11 里被**完整记下过**，连"不修"的账都写清了：*"修它会改动**所有**软模式
+模块的字节、直接破坏本节的逐字节钉值，所以只在 `tests/fixtures/miscdirect*.c` 里绕开
+（每个 `put` 至少写 1 字节）并记在这里"*。那一段还写了另一半欠条：IR 链的
+`rdtsc.c`/`rdssp.c`/`incssp.c` **正因为结尾那次零长度 flush 而不能搬到 direct 后端当腿**
+（三个夹具末尾都调 `oflush()`，而 `oflush` 是 `write(1, obuf, olen)`，此时 `olen == 0`；
+`obuf` 就在 `.bss` 里，`0x403040`，所以被拒的确实不是"没映射"）。这一片就是把那张欠条**结清
+并重出**——重出的代价一行没少：`__w_xlate` 在函数索引 5，全部 guest body 都排在它后面，
+所以每一个软模式产物的 sha 都变了。
+
+两件事要先说清楚，因为它们决定"修在哪一层"：
+
+1. **被拒的不是"没映射的指针"，是"零长度"。** 上面那次复现用的 `0xdeadbeef` 不在任何窗口里，
+   但 `rdtsc.c` 那次报的是 `0x0000000000403040`——它就在 image 行里，照样被拒。旧的接受规则
+   第一项是 `width > 0`，所以**任何** `count == 0` 的缓冲区参数都变成 trap，与地址无关。
+2. **调用方是客户机，不是编译器。** 宽度不是提升期的常量：`read`/`write` 的 count 在 `rdx`
+   里，`getrandom` 的在 `rsi` 里，`__w_syscall` 编排时只能把那个寄存器原样传下去
+   （`wm_syscall_xlate`，`src/x64/wasm/module.c6`）。
+
+#### 修在哪一层：`__w_xlate` 的宽度处理，不是 syscall 编排
+
+两个候选，选第一个，理由四条：
+
+- **规则本身是关于字节的，而 0 个字节对任何地址都成立。** `__w_xlate` 说的是"这 `width` 个
+  字节必须整个落在同一个窗口里"。`width == 0` 时这句话是**空真**（vacuously true），包括
+  一个窗口都没有的地址。`width > 0` 不是 ABI 的一部分，它是一条"调用者不会传 0"的**内部
+  假设**；这里的调用者是客户机，而 Linux 明确允许 `count == 0` 配任意指针。所以错的是规则，
+  不是调用者。
+- **一处规则、一处实现。** `__w_xlate` 是这个后端里唯一回答"这些字节在哪"的函数：inline
+  快路径（编译期宽度 1/2/4/8/10/16/28/512）、syscall 编排（运行时宽度）、以及任何将来的
+  动态宽度调用方都从它继承同一条规则。修在编排层会把**原语**留在"拒绝一个合法访问"的状态，
+  下一个动态宽度调用方（`writev` 的 iovec 数组、新加的系统调用号）会重新踩到它。
+- **编排层在提升期判定不了。** 宽度是客户机寄存器里的值，所以修在 `wm_syscall_xlate` 就得给
+  `WM_SYS_PTR` 的 **31 行**每行发一份同样的 `if (len == 0)`——31 份同样的规则，可以各自漂移，
+  而且每一份还得各自选一个"零长度时传什么"。
+- **零宽度的答案必须是宿主也接受的值。** 两种宿主都有自己的地址检查：页面侧
+  （`web/x64-alpine/web/adapter.mjs` 的 `_directOffset`）要求参数是**落在某一行里**的客户地址，
+  `tests/direct_host.mjs` 的 `read()` 要求它是 `<= byteLength` 的线性偏移。所以零宽度的答案
+  取 `win_low`——表的**最低客户基址**，也就是 scratch 行的 base（`wm_layout` 显式拒绝让别的行
+  占最低位）。它是唯一**同时**满足两种宿主的值；而它不可观测：消费方的长度是 0，那 0 个字节
+  永远不会被读或写。**不发窗口查找、不写 `WG_CUR_*` 缓存、不可能触发诊断。**
+
+IR 链的对照正好说明"层"这件事：`wasm/x64_runtime.c` 的 `sys_read`/`sys_write` 在
+`count == 0` 直接返回 0（`if (count == 0) return 0;`，在 `x64_check_range` 之前），
+`@x64_check_range` 也有 `len == 0` 的早退——因为**IR 运行时自己就是 syscall 层**，它有能力
+"根本不打给宿主"。direct 后端没有这一层：`__w_syscall` 只把号转发给宿主的 `linux.syscall`，
+它唯一能做的是"给宿主一个宿主会接受的值"，所以规则落在翻译原语上。两边的**语义**是同一句：
+零长度传输既不验证、也不翻译、也不需要映射。
+
+#### 改了什么：一个字段、一个早退、一项删掉的规则
+
+- **`src/x64/wasm/lower.c6`**：`WLower.win_low`（新字段，`wl_init` 清零）；
+  `wl_emit_xlate` 的 body 开头 `if (width == 0) return win_low;`；接受规则**删掉**
+  `width > 0` 这一项（早退使 `width >= 1` 成为搜索的不变量；留着它就是一段永不执行的代码，
+  而且作为**规则**它是错的）；`wl_soft_xlate_tmp` 与 `wl_emit_xlate` 的头部注释按新规则改写。
+- **`src/x64/wasm/module.c6`**：`l.win_low = mem.nwin != 0 ? mem.win[0].base : 0`（紧挨
+  `l.win_count`，`wm_layout` 已经保证 row 0 是 scratch 行）；`wm_syscall_xlate` 的注释写明
+  "运行时宽度可能是 0，规则在 `__w_xlate` 里"。
+- **没有动**解码器、下降表、块模型、内存布局、`--stats` 的任何一行，也**没有动宿主**
+  （`web/**` 的代码一行没改；顺手只改了 `web/x64-alpine/image/build-agent-image.mjs` 里那句
+  钉值注释 `95,687,817` → `96,571,793`、`~91 MiB` → `~92 MiB`，因为它编码的就是下表那一行）。
+
+#### 发射形状：3,952 个 body 里只有一个变了，+4 B
+
+用 code section 逐 body 比对（静态 `--lift-all --soft-mmu` 产物，基线 vs 本片）：
+
+```text
+functions 3952 3952
+body #3: 177 -> 181 (+4)          # = func 5 = __w_xlate; 前 3 个 import 占 0..2
+bodies with a size change: 1
+code section end: 41996134 -> 41996138
+```
+
+（body 序号从 1 数，函数索引从 0 数：3 个 import 函数占 0..2，所以定义体 #1 是索引 3
+`__w_syscall`、#2 是 4 `__w_flags`、#3 是 5 `__w_xlate`——name 段里那三行就是这么对上的。）
+文件级同一件事：前缀 **11,944 B** 逐字节相同、后缀 **42,278,784 B** 逐字节相同（后者相对
+`+4` 位移，也就是纯插入），中间 **1,184 → 1,188 B** = code 段的 size LEB
+（`41,984,186 → 41,984,190`）+ `__w_syscall`/`__w_flags` 两个不动的 body + 变长的
+`__w_xlate`。所以每个软模式产物恰好 **+4 B**（一个模块只有一个
+`__w_xlate`），而**非软模式产物一位不动**（`wl_emit_xlate` 在 `!soft_mmu` 时早退，
+`win_low` 不进任何发射路径）——静态 `plain` 与 `--lift-all` 两组的字节与 sha 前后完全相同，
+这就是本片边界的最强证据。
+
+#### 钉值移动（old → new）
+
+**所有软模式产物都动了，这是本片的预期结果，不是回归**；非软模式与所有 stdout 一位不动。
+
+| 项 | old | new |
+|---|---|---|
+| 静态 `/tmp/bb_static --argv busybox,--list` | `38,923,663` / `48fc7a51…` | **同**（逐字节相同） |
+| 静态 `--soft-mmu` | `42,215,441` / `43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631` | **`42,215,445`** / `113cb63655ed990c4a664ba5dfca72ebb31c3823e44eb971abecca4fea2efbc4`（+4） |
+| 静态 `--lift-all` | `38,992,925` / `462d894a…` | **同**（逐字节相同） |
+| 静态 `--lift-all --soft-mmu` | `42,291,912` / `168a9796…` | **`42,291,916`** / `026b7f243f5718ec3790ea46759bc3ed02e5072a069e89c1eb95ff633bcfd239`（+4） |
+| 真实对 `echo hello`（alpine:3.22，`--lift-all --soft-mmu`） | `33,377,179` / `74047c88…` | **`33,377,183`** / `4fda977111ea0cb5eb417667e4bc51abbeb5e80dab90b1015e04322e4f77d598`；stdout **6 B 不变**（`cmp` 与基线输出相同） |
+| 真实对 `--list` | `33,377,167` / `ffd99df0…` | **`33,377,171`** / `03241f3a16310043f2682aa46568f6091fdaadf35e9f070707663cd6f17e6eda`；stdout **2,031 B 不变** |
+| parity 工具重出的 `build/parity/guest.wasm` | `42,291,892` / `c15aed6b38b5da03009b4b67d2b6e5c09093ff02e8d0f6459da2c2d3d0fa8b0c` | **`42,291,896`** / `f81a8fd4aad4189df6e610467942147c16d59400a5147edcf70de294cc4a8f51`（+4，形状与静态那条**完全相同**：前缀 11,944 B 同、中间 1,184 → 1,188 B、后缀相对 `+4` 位移） |
+| uya-agent | `95,687,817` / `be1007db…` | **`96,571,793`** / `7f6111d1f1fe339f7d0daf479a85f1b93bc0fff9a630f977e47252b4eb2acade`——见下面的注 |
+
+**uya-agent 那个数要分两笔读，因为它动了两次。** 本片自己的贡献是 **+4 B**（与其它软模式
+产物一致）：用**同一个** `~/.local/bin/uya-agent` ELF（`8,004,784 B` /
+`7ad1a05e69b49962e37adb2884a2f1591a6104d11f193e2870b2613c8510a82b`）在**未打本片**的
+`/tmp/v6k` 上重出是 `96,571,789 B / e368c860…`，本片后是 `96,571,793 B / 7f6111d1…`。
+另外的 **+883,972 B** 不是补丁：那个 ELF 本身在今天 06:43 被换过（旧 ELF 已不在盘上，
+`~/.local/bin`、`/tmp/c6os-agent-image/*/rootfs`、docker snapshot 里的每一份现在都是同一个
+`7ad1a05e…`），所以 §3 里 `95,687,817 / be1007db…` 那一版**从当前输入重不出来**——旧产物
+`/tmp/ch38probe/ua.wasm` 仍在，`node tests/direct_host.mjs … --expect-exit 0` → exit 0、
+stdout `uya-agent 1.1.0` 16 B，可以证明那一版本身是好的。新旧两个产物**输出逐字节相同**：
+`uya-agent 1.1.0`、16 B、exit 0。
+
+#### 夹具与验收：零长度成功，一字节仍然 trap
+
+`tests/fixtures/s6m_zlen.c` 与 `tests/fixtures/s6m_ztrap.c`，同一个指针 `0xdeadbeef`
+（不在任何窗口里：scratch `0x100`、image `0x400000`、heap `0x4000000`、rt `0x6000000`、
+mmap `0x80000000`、stack `0x7fffff010000`）：
+
+| 断言 | 观测 |
+|---|---|
+| `s6m_zlen` 原生 | exit 0、stdout `zlen ok\n` |
+| `s6m_zlen` 直连（`--soft-mmu`） | **exit 0**、stdout 与原生**逐字节相同**（`--expect-out` 比对） |
+| `s6m_ztrap` 原生 | exit 0（`write(1,buf,1)` 返回 `-EFAULT`，夹具自己记录） |
+| `s6m_ztrap` 直连 | **exit 134**、stderr `x64lang: bad guest address 0x00000000deadbeef width 1` |
+| 同一条腿在**未打本片**的树上 | `s6m_zlen` → `bad guest address 0x00000000deadbeef width 0`（exit 134，BAD）；`s6m_ztrap` 与今天**完全相同**（exit 134 / width 1，ok） |
+| IR 链三条腿（`rdtsc.c`、`rdssp.c`、`incssp.c`）当 direct 腿 | 三条**都能跑**：`rdtsc` 与原生 stdout 逐字节相同（`mono/small/dhi/dlo/edxw` 全 1）、`rdssp` 4 条记录、`incssp` 5 条记录，全部 exit 0；在未打本片的树上三条都是 `width 0` → exit 134 |
+| `--stats` 形状 | 静态 `windows=7 mem_pages=484 mem_bytes=31719424`、真实对 `windows=8 mem_pages=489 mem_bytes=32047104`、uya-agent `windows=7 mem_pages=612 mem_bytes=40108032`、夹具 `windows=6 mem_pages=451`——**四组前后一位不动**，只有 `bytes=` 随产物 +4 走 |
+| 405/405 | `applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`，26.3 s（guest 42,291,896 B） |
+| 几何两套 | `node tools/x64-docker-dynamic.test.mjs` → 29/29；`node tools/x64-docker-guest-dynamic.test.mjs` → `PASS 130 checks` |
+| 单元测试 10 个套件 | decode 143、lift 512、link 60、elf 22、`wasm/module` 207、`wasm/lower` 4、`wasm/blocks` 13、`wasm/encode` 4、`wasm/flags` 9、`wasm/alu` 23，全 0 失败。**本片没有加 `test` 块**——理由同 §9f.17/§9f.18（`lift` 的 512 槽注册表已满），所以两条断言都在 `tests/run.sh` 的 D6 腿里 |
+
+#### 还拒绝什么
+
+- **一字节到未映射地址**：仍然 exit 134、`width 1`，与今天逐字节相同（本片只碰 `width == 0`）。
+- **不是本片的事**：`writev` 的 iovec 数组仍由 IR 运行时/宿主在 guest 里走（它不在
+  `WM_SYS_PTR` 里）；`getrandom(buf, 0)`、`readlink(path, buf, 0)` 这类同表行现在也走同一条
+  零宽度规则，但宿主侧各自对 `len == 0` 的答案（`-EINVAL`/`-ERANGE`/0）不在本片范围。
+- **AVX（VEX.L=1 / EVEX）仍是最大的语义墙**，与 §9f.10 相同；node 的下一道墙仍是
+  "没有 `.symtab` 的模块没有函数边界"（§9f.18 末段）。
+
+#### 补丁本身
+
+`tools/x64lang/patches/d3-s6m-zero-length.patch`：在全新 `/tmp/v6k` 副本上
+`patch -p1 -F0` 干净（**5 个文件**、11 个 hunk——`src/x64/wasm/lower.c6` 5、
+`src/x64/wasm/module.c6` 2、`tests/run.sh` 2、`tests/fixtures/s6m_zlen.c` 1、
+`tests/fixtures/s6m_ztrap.c` 1；+327/−18 行，全 `patching file`，无 reject、零 offset、零 fuzz），
+`sh build.sh` 通过（c6c 自报 **24,308,172 B / 67,826 符号**，比第 38 片的 `24,306,616 B`
+大 `+1,556 B`，全部是 `wl_emit_xlate` 的新语句与注释；磁盘上 `build/x64lang` 25,881,768 B /
+sha256 `606851afe32c1e42a995a19c7e3b01a3a65461500d3c06d222d8ec1a4deaf249`），
+`diff -r src tests` 与施工树完全相同。
+
+### 9f.20 没有 `.symtab` 的模块用自己 unwind 索引里的 FDE 当函数边界（`d3-s6n-stripped-bounds`，S6n）
+
+§9f.18 把 `MAX_INSNS` 那道墙推倒之后，闭包停在**另一个每函数上限**上，而它**不是常数问题**：
+
+```text
+x64lang: /tmp/ga_node/rootfs/usr/bin/node: node: synthesized seed sub_00000000105d0a20
+  at 0x00000000005d0a20 in .text runs past its decode cap 0x00000000005d2a20 [66 0f ef c9 48 8d bd 00]
+```
+
+| 项 | 值 |
+|---|---|
+| 模块 | `node`（`55,702,976` B，stripped，无 `.symtab`） |
+| `.text` | `28,004,352` B（`0x576000..0x202b000`） |
+| `.dynsym` | `48,982` 行，其中 **`40,960`** 个是已定义 FUNC |
+| 种子 | `sub_00000000105d0a20`（guest `0x105d0a20`），`st_value` **`0x5d0a20`** |
+| 上方最近的 dynsym | `main` @ `0x5d6500`，差 **23,264 B** |
+| 旧界 | `LF_SEED_CAP_BYTES` **8,192**（`0x5d0a20 + 0x2000`） |
+
+那个地址**真的是一个函数入口**（`push %rbp` / `mov %rsp,%rbp` / `push %r15..rbx` / 栈探针
+循环 / `sub $0x5c8,%rsp`，见 §9f.18 的字节）。**再抬一个数解决不了它**：两道 cap 存在的
+理由是"别走进下一个函数或数据里"，而它们的替代品——"上方最近的符号"——在一个 stripped
+模块里根本不存在。node 有 4 万个具名函数和 6.5 万个 FDE，绝大多数函数**一个符号都没有**。
+
+#### 规则：模块自己断言的函数范围
+
+ELF 里唯一由**编译器**写下、且说的正是"这一段 PC 是一个函数"的东西是 CFI 记录：每个函数
+一条 FDE，而 `.eh_frame_hdr`（`PT_GNU_EH_FRAME`）是加载器自己用的排序索引。
+`FDE pc_begin..pc_end` 断言的是"展开这段代码的栈帧从 `pc_begin` 开始、到 `pc_end` 结束"，
+所以 `pc_end` 就是函数范围——它是模块**实际说出来的**东西，不是猜的，也不是一个更大的常数。
+
+规则（**只对 `!has_symtab` 的模块**）：
+
+```text
+bound = min( 上方最近的 STT_FUNC,          /* 今天已有的 */
+             覆盖种子的那条 FDE 的 pc_end,   /* 新：模块自己的断言 */
+             它所在可执行 section 的 end )
+```
+
+命中断言时**两道 cap 不再参与**（cap 是安全阀，不是边界），剩下的只有解码数组容量
+`lf_insn_cap`；而它现在也把该模块 unwind 索引里最大的 FDE 计入（同样只在 `!has_symtab`
+且 ≤ `MAX_INSNS` 时），所以"模块说这个函数有 23,255 B"不会被一个 16 KiB 的地板截断——
+`lf_insn_cap` 因此仍然是"从输入算出来的数"，不是常数。
+
+node 的索引：**65,253** 条 FDE，覆盖 `.text` 的 **91.2%**，最大一条 **139,626 B**
+（正好是那个 `_ZN2v88internal8compiler13CodeGenerator23AssembleArchInstructionE`），
+种子那条是 `0x5d0a20..0x5d64f7` = **23,255 B**。
+
+**它不会在函数内部造边界。** FDE 只用来**界住**一个已经是入口的种子；规则从不拿 FDE 的
+start 去切函数，也不用 `endbr64`、对齐 `nop` 串、`int3` 填充这些**形状信号**——那些东西在
+函数体内合法地出现（热/冷分块、间接跳转目标、对齐填充），拿它们当边界就是静默地把一个
+函数劈成两半，产出**看起来成功、其实错**的提升。种子落在某条 FDE 内部
+（`pc_begin < seed < pc_end`）时，界仍然是那条 FDE 的 `pc_end`，不会另开一个入口。
+
+**没有断言时仍然按名字拒绝，并说出缺的是什么。** 尾注是这一片新增的：
+
+```text
+x64lang: …/noeh: noeh: synthesized seed sub_0000000000401000 at 0x0000000000401000 in .text
+  runs past its decode cap 0x0000000000403000 [48 05 80 05 00 00 48 05]; the module asserts
+  no extent for it: no .symtab row above it, no FDE covering it in its PT_GNU_EH_FRAME index,
+  so 8192 bytes of LF_SEED_CAP_BYTES is the only bound
+```
+
+#### 实现：只读索引，不读 CFA 程序
+
+- **`src/x64/elf.c6`**：`struct Unwind` 与 `parse_unwind`（`PT_GNU_EH_FRAME` → 头部四个
+  字段 → 表首址 / 行宽 / 行数；行宽必须固定才可用，`uleb` 行宽整张表按"不可用"处理）、
+  `unwind_extent`（二分一条行 + 解一条 FDE 的 `pc_begin`/`pc_range`）、
+  `unwind_max_extent`（一次线性扫描，给 `lf_insn_cap` 用）。**不分配**：表在 `raw` 里
+  就地读，一次查询 = 一次二分 + 一条 FDE；CIE 的 augmentation 串按字符顺序走
+  （`L`/`P`/`R`/`S`），解出来的 FDE 编码按模块记一条。CFA 程序一个字节都不解——提升要的是
+  边界，不是栈回溯。解析失败（版本、编码、行宽、CIE 截断、未知 augmentation 字符）一律
+  **让索引不可用**而不是猜：调用方于是没有断言可用，并且**说出来**。
+- **`src/x64/lift/discover.c6`**：`lf_unwind_end`（两道闸：只在 `!has_symtab` 问；只接受
+  FDE 的 `pc_end`）、`lf_synth_bounds` 的界计算（断言命中时 `bound_what` 变成
+  `"unwind bound"`、`insn_max` 变成 0——字节界已经是模块的断言，不需要第二条指令数界）、
+  `lf_insn_cap` 的 FDE 折叠、`lf_zero_func_bound` 里的同一个界（零长度 dynsym 函数是同一
+  条规则的另一半，只能让界**变小**，永远不会变大）。
+- **`src/x64/lift/driver.c6`**：`lf_msg2[768]`——`err()` 存的是指针，而 `lf_msg` 已经被
+  解码器那一行占用，所以"解码器那一行 + 缺什么的尾注"要拼进第二个缓冲。
+
+#### 有 `.symtab` 的模块：一位不动，而且是**按构造**
+
+规则的第一道闸就是 `!has_symtab`：unstripped 镜像走它原来的 sized-STT_FUNC 路径，新代码
+一行都不执行。所以 §3 那些钉值不变的原因不是"碰巧没走到"，是"不可能走到"。
+
+#### 实测：node 过了这道墙，露出的是另一类墙
+
+```text
+x64lang: …/node: unsupported two-byte opcode 0x0f 10 at 0x0000000011739712 in
+  _ZN2v88internal17JSTemporalInstant5SinceEPNS0_7IsolateENS0_6HandleIS1_EENS4_INS0_6ObjectEEES7_
+```
+
+| 项 | 值 |
+|---|---|
+| 新墙 | `66 0f 10 8d 48 ff ff ff`（`movupd -0xb8(%rbp),%xmm1`） |
+| 地址 | `st_value 0x1739712`，在 `_ZN2v88internal17JSTemporalInstant5SinceE…`（`st_value 0x1739470`、`st_size 1,051`）的第 674 字节 |
+| 性质 | **解码器覆盖**，不是边界：`src/x64/decode/sse_forms.c6` 有一条测试明确把 `66 0f 10`（`movupd`）钉在子集之外 |
+| 距离 | 失败地址从"种子的界"（`0x5d2a20`）移到 `.text` 里再往后 **18 MB** 的一条指令 |
+
+所以 node 仍然到不了 `plan=`，但**这道墙与边界无关**，而且它是这一片之后才够得到的代码：
+同一个 20 模块闭包、同一个 argv，之前 53.7 s 停在 `0x5d0a20` 的界上，现在跑 57 s 停在
+`0x1739712`。`--survey` 停在同一处（`0f 10` 是硬解码错误，不是 `--lift-all` 可以跳过的
+特性类），所以这一片之后 node 仍然报不出 `plan=`/`lift=`。
+
+#### 夹具：证明"不切"与"拒绝"（`tests/run.sh` M2 L24）
+
+一个 **119,783 B** 的函数（2 万条互不相同的 `addq $i, %rax`，是字节上限的 **14.6 倍**、
+指令上限的 60 倍），体内带一个 `endbr64` 和一个 16 字节对齐填充串，`_start` 调它，guest
+自己那条 `cmpq` 证明 2 万个加数一条没丢（exit 42）。三条断言把它和"更大的常数 / 形状信号"
+分开：
+
+- `plan=2 direct_functions=2`：如果规则在 `endbr64` 或对齐填充上切，函数数会变，或者和不再
+  是 `200010000`（20,000×20,001/2）；
+- 同一份源码用 `-Wl,-s -Wl,--no-eh-frame-hdr` 链（stripped，`.eh_frame` 还在、**索引没了**）
+  **按名字拒绝**，报文里带种子、地址、算出来的界和缺的锚点；
+- 报文里那个 cap 数字与夹具真实的 FDE 范围**互相夹住**（`119,783 > 8,192`），任一方向漂移
+  就红；同一份源码的 unstripped 构建 `plan=2`，证明符号路径与 FDE 路径给出同一组函数。
+
+#### 补丁本身
+
+`tools/x64lang/patches/d3-s6n-stripped-bounds.patch`：在全新 `/tmp/v6l`（27..39 片）副本上
+`patch -p1 -F0` 干净（**4 个文件**、14 个 hunk——`src/x64/elf.c6` 5、
+`src/x64/lift/discover.c6` 7、`src/x64/lift/driver.c6` 1、`tests/run.sh` 1；+811 / −13 行，
+全 `patching file`，无 reject、零 offset、零 fuzz），`sh build.sh` 通过（c6c 自报
+**24,757,584 B / 67,972 符号**，磁盘上 `build/x64lang` 26,110,376 B / sha256
+`1d4fb98e4a3d6813b906bfb8c0f59b16386ee8b2af2d5ac4850d934c8935e1d8`），`diff -r src` 与
+`diff tests/run.sh` 与施工树完全相同，用它重出的三个钉值（静态 soft-mmu、真实对、uya-agent）
+与施工树**逐字节相同**。
+
+#### 钉值：一位不动（这就是本片的边界证据）
+
+静态四组 `38,923,663` / `42,215,441`（`43f6c48a…`）/ `38,992,925` / `42,291,912` B、真实对
+`33,377,179`（`74047c88…`）/ `33,377,167`（`ffd99df0…`）B 与 stdout 6 B / 2,031 B、
+uya-agent `96,571,789` B / `e368c860…` 且 guest 打印 `uya-agent 1.1.0` 16 B、exit 0；
+405/405（`mismatched 0`、`excluded 184`，工具重出的 `build/parity/guest.wasm` 仍是
+`42,291,892` B）、docker `29/29`、guest `130 checks`；单元测试 9 个套件的计数一位不动
+（decode 143、`wasm/module` 207、link 60、elf 22、lift 512、`wasm/blocks` 13、
+`wasm/encode` 4、`wasm/flags` 9、`wasm/alu` 23，全 0 失败）——本片**没有加任何 `test` 块**，
+理由同 §9f.17/§9f.18：`lift` 的 512 槽注册表已经满了，`elf` 的 22 个也是钉值，所以提升侧
+断言都在 M2 L24 里。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。

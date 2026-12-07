@@ -24,10 +24,10 @@ d3-s6a-vex-jrcxz      d3-s6c-fences          d3-s6d-fxsave-mxcsr
 d3-s6e-misc-opcodes   d3-s6f-block-boundaries d3-s6g-long-names
 d3-s6h-needed-limit   d3-s6i-reloc-budget
 d3-s6j-dt-symbolic    d3-s6k-data-only-dso
-d3-s6l-insn-cap
+d3-s6l-insn-cap       d3-s6m-zero-length    d3-s6n-stripped-bounds
 ```
 
-**这 39 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+**这 41 片是一条链**（第 40 片 `d3-s6m-zero-length`、第 41 片 `d3-s6n-stripped-bounds`）；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
 `signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
 不要按文件名排序一股脑地贴。
 
@@ -529,6 +529,83 @@ diag 6、hash 5，全 0 失败）——本片**没有加任何 `test` 块**，�
 大 **+2,517 B / +10 符号**，全部来自新报文的两条 `snprintf` 分支、`main.c6` 的运行期
 几何检查和 L23 的注释，不是发射侧变化。
 
+**40. `d3-s6m-zero-length.patch`——零长度缓冲区不需要映射地址（S6m）**
+
+`write(fd, buf, 0)` 在 `--soft-mmu` 下是 `bad guest address … width 0`（exit 134），与
+`buf` 有没有映射**无关**：`__w_xlate` 的接受规则第一项是 `width > 0`，而
+`wm_syscall_xlate` 把 `WM_SYS_PTR` 里带运行时长度的行（`read`/`write`/`getrandom`/…）
+的客户 count 原样当 width 传下去。本片把规则改对：`width == 0` 在 `__w_xlate` 的 body
+开头就返回 `win_low`（表的**最低客户基址** = scratch 行的 base，一个既合法客户地址、
+又合法线性偏移、且**不可观测**的值——长度是 0，那 0 个字节永远不被读写），并把
+`width > 0` 这一项从接受规则里**删掉**（早退之后它只是死代码，而它作为规则是错的）。
+选 `__w_xlate` 而不是 syscall 编排层的理由写在 §9f.19：规则是关于**字节**的，0 个字节对
+任何地址都成立；修在编排层会给 `WM_SYS_PTR` 的 31 行各发一份同样的 `if (len == 0)`，而且
+宽度在提升期根本不可知（它在客户机寄存器里）。
+
++327/−18 行（`src/x64/wasm/lower.c6` 5 个 hunk、`src/x64/wasm/module.c6` 2 个、
+`tests/run.sh` 2 个、两个新夹具各 1 个），在全新 `/tmp/v6k` 副本上 `patch -p1 -F0` 干净
+（**5 个文件**、11 个 hunk，无 reject、零 offset、零 fuzz），`sh build.sh` 得 **24,308,172 B /
+67,826 符号**（比第 38 片大 `+1,556 B`，全是 `wl_emit_xlate` 的新语句）。**发射侧只有
+`__w_xlate` 的 body 变**：3,952 个 body 里 1 个（函数索引 5）177 → 181 B，所以每个
+**软模式**产物恰好 `+4 B`、**非软模式产物一位不动**——静态 `plain` 与 `--lift-all` 两组
+的字节和 sha 前后完全相同。四条产物钉值全部按 `+4 B` 重出（见 §3）：静态 `--soft-mmu`
+`42,215,441` → **`42,215,445`**、`--lift-all --soft-mmu` `42,291,912` → **`42,291,916`**、
+真实对 `echo hello` `33,377,179` → **`33,377,183`**、`--list` `33,377,167` →
+**`33,377,171`**（两份 stdout 6 B / 2,031 B 不变）、uya-agent `95,687,817` →
+**`96,571,793`**。**uya-agent 那笔要分行读**：本片自己的贡献是 `+4 B`
+（同一 ELF 在未打本片的 `/tmp/v6k` 上是 `96,571,789`），另外 `+883,972 B` 来自
+`~/.local/bin/uya-agent` 这个**输入 ELF 在 06:43 被换过**（旧 ELF 已不在盘上，新的是
+`8,004,784 B / 7ad1a05e…`）；新旧两个产物都 exit 0、stdout `uya-agent 1.1.0` 16 B，
+逐字节相同。
+
+**41. `d3-s6n-stripped-bounds.patch`——没有 `.symtab` 的模块用自己 unwind 索引里的 FDE 当函数边界（S6n）**
+
+§9f.18 把 `MAX_INSNS` 那道墙推倒之后露出来的下一道墙**不是常数问题**：node 没有 `.symtab`，
+它的函数全是 `lf_synth_bounds` 合成的，而合成的界只有"上方最近的 STT_FUNC"（`.dynsym`
+只有 48,982 行、40,960 个已定义 FUNC，覆盖不了 `.text` 的 28,004,352 B）、section end
+（27 MB 外）和两道 cap（`LF_SEED_CAP_BYTES` 8,192 / `LF_SEED_CAP_INSNS` 2,048），于是停在
+`sub_00000000105d0a20`（`st_value 0x5d0a20`，上方最近的 dynsym 是 `main` @ `0x5d6500`，
+差 23,264 B）——那是一个**真的函数入口**，只是它的范围没有任何符号说出来。本片给
+stripped 模块一条**模块自己断言**的边界规则：`PT_GNU_EH_FRAME` → `.eh_frame_hdr` 的排序表
+→ 覆盖种子的那条 FDE 的 `pc_begin..pc_end`（编译器为那个栈帧写的 CFI 记录，node 有 65,253
+条、覆盖 `.text` 的 91.2%，种子那条正是 `0x5d0a20..0x5d64f7` = 23,255 B）。界取
+`min(上方最近的 STT_FUNC, FDE 的 pc_end, section end)`；**命中断言时两道 cap 不再参与**
+（cap 是安全阀，不是边界），只剩解码数组容量，而 `lf_insn_cap` 现在也把该模块索引里最大的
+FDE 计入（只在 `!has_symtab` 且 ≤ `MAX_INSNS` 时），所以它仍是"从输入算出来的数"。规则
+**从不在函数内部造边界**：FDE 只用来界住一个已经是入口的种子，从不用 `endbr64`／对齐
+`nop` 串／`int3` 填充这些形状信号去切函数（它们在函数体内合法出现，拿它们当边界就是静默
+地把一个函数劈成两半）；没有断言时仍然**按名字拒绝**，并新增一条尾注说出**缺的是什么**
+（`; the module asserts no extent for it: no .symtab row above it, no FDE covering it in its
+PT_GNU_EH_FRAME index, so 8192 bytes of LF_SEED_CAP_BYTES is the only bound`）。**有
+`.symtab` 的模块一位不动，而且是按构造**：规则的第一道闸就是 `!has_symtab`，unstripped
+镜像走它原来的 sized-STT_FUNC 路径，新代码一行都不执行——所以下面每条钉值不变的原因不是
+"碰巧没走到"，是"不可能走到"。实测 node **过了这道墙**，露出的是**另一类**墙：
+`66 0f 10 8d 48 ff ff ff`（`movupd`）在 `_ZN2v88internal17JSTemporalInstant5SinceE…`
+（`st_value 0x1739470`、`st_size 1,051`）的第 674 字节、`st_value 0x1739712`——这是**解码器
+覆盖**（`src/x64/decode/sse_forms.c6` 有一条测试明确把 `66 0f 10` 钉在子集之外），与边界
+无关，所以 node 仍然报不出 `plan=`/`lift=`（`--survey` 停在同一处，`0f 10` 是硬解码错误，
+不是 `--lift-all` 能跳过的特性类）；但失败地址从"种子的界"（`0x5d2a20`）移到了 `.text`
+里再往后 18 MB 的一条指令，同一个闭包从 53.7 s 停在下界变成 57 s 停在这里。夹具
+`tests/run.sh` M2 L24：一个 **119,783 B**（字节上限的 14.6 倍）的函数、体内带 `endbr64`
+与 16 字节对齐填充串，`plan=2 direct_functions=2` 且 guest 自己那条 `cmpq` 证明 2 万个
+加数一条没丢（exit 42）；同一份源码 `-Wl,-s -Wl,--no-eh-frame-hdr`（stripped、`.eh_frame`
+还在、索引没了）**按名字拒绝**，报文里那个 cap 与夹具真实的 FDE 范围互相夹住
+（`119,783 > 8,192`），unstripped 的同源构建 `plan=2`。补丁在全新 `/tmp/v6l` 副本上
+`patch -p1 -F0` 干净（**4 个文件**、14 个 hunk——`src/x64/elf.c6` 5、
+`src/x64/lift/discover.c6` 7、`src/x64/lift/driver.c6` 1、`tests/run.sh` 1；+811/−13 行，
+全 `patching file`，无 reject、零 offset、零 fuzz），`sh build.sh` 得 **24,757,584 B /
+67,972 符号**、磁盘上 `build/x64lang` 26,110,376 B / sha256
+`1d4fb98e4a3d6813b906bfb8c0f59b16386ee8b2af2d5ac4850d934c8935e1d8`（与施工树逐字节相同）。
+**钉值一位不动**：静态四组 `38,923,663` / `42,215,441`（`43f6c48a…`）/ `38,992,925` /
+`42,291,912` B，真实对 `33,377,179`（`74047c88…`）/ `33,377,167`（`ffd99df0…`）B 与
+stdout 6 B / 2,031 B，uya-agent `96,571,789` B / `e368c860…` 且 guest 打印
+`uya-agent 1.1.0` 16 B、exit 0；405/405（`mismatched 0`、`excluded 184`，工具重出的
+`build/parity/guest.wasm` 仍是 `42,291,892` B）、docker `29/29`、guest `130 checks`，
+单元测试 9 个套件计数一位不动（decode 143、`wasm/module` 207、link 60、elf 22、lift 512、
+`wasm/blocks` 13、`wasm/encode` 4、`wasm/flags` 9、`wasm/alu` 23，全 0 失败）——本片
+**没有加任何 `test` 块**（`lift` 的 512 槽注册表已满、`elf` 的 22 个是钉值），提升侧断言
+都在 M2 L24 里。
+
 ## 2. 构建
 
 ```sh
@@ -542,13 +619,13 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
 
 | 项 | 值 |
 |---|---|
-| 静态单模块产物 | `42,215,441` B（S5f2 之后；26 片之前是 `42,203,967` B） |
-| 静态产物 sha256 | `43f6c48a6fed283f89768528181c0bc7e06fd46bf43978cf114a86f66e94f631`（S5f2 之后，42,215,441 B）；沿革：S5f2 之前 `45e9b643…`（42,203,967 B），S5g 之前 42,202,113 B / `7a6530ed…`（S5f 的重排），再之前 42,202,113 B / `fb2f5fa3…`。`d3-s5f-value-names` 没有动它（单模块时值命名返回 NONE，见 `docs/x64lang-s5-tcb-argv-plan.md` 4.2c） |
-| `--stats` | 5 行，只有 `bytes=` 随产物大小走（`funcs=3921 … bytes=42215441 … unsupported_insns=0`；S5f2 之前 `bytes=42203967`） |
+| 静态单模块产物 | `42,215,445` B（S6m 之后；S6m 之前 `42,215,441` B、S5f2 之后；26 片之前是 `42,203,967` B） |
+| 静态产物 sha256 | `113cb63655ed990c4a664ba5dfca72ebb31c3823e44eb971abecca4fea2efbc4`（S6m 之后，42,215,445 B）；沿革：S6m 之前 `43f6c48a…`（42,215,441 B）、S5f2 之前 `45e9b643…`（42,203,967 B）、S5g 之前 42,202,113 B / `7a6530ed…`（S5f 的重排），再之前 42,202,113 B / `fb2f5fa3…`。`d3-s5f-value-names` 没有动它（单模块时值命名返回 NONE，见 `docs/x64lang-s5-tcb-argv-plan.md` 4.2c） |
+| `--stats` | 5 行，只有 `bytes=` 随产物大小走（`funcs=3921 … bytes=42215445 … unsupported_insns=0`；S6m 之前 `bytes=42215441`，S5f2 之前 `bytes=42203967`） |
 | guest `busybox --list` | `2,777` B、exit 0、字节不变（S5f/S5g/S5f2 三次都验过） |
 | 峰值 RSS（静态 `--list`） | `98.7 MiB`（646.6 → 98.7 的收敛见 `docs/x64lang-lifter-memory.md`） |
 | S3 fixture | `7,358` B、exit 7、stdout `42\n` |
-| 动态真实对（镜像自带 busybox + libc） | `--survey refused=0`、`refused=0` 不变；lift `unsupported_insns=0`，产物 `32,640,342` B（S5f 值命名之后；之前 `30,370,505` B）。S5f2 之后同一 argv 再 +327,650 B：`busybox,echo,hello` `32,739,610 → 33,067,260` B、`busybox,--list` `32,739,598 → 33,067,248` B（两者的 guest 输出仍是 6 B / 2,031 B，逐字节不变） |
+| 动态真实对（镜像自带 busybox + libc） | `--survey refused=0`、`refused=0` 不变；lift `unsupported_insns=0`，产物 `32,640,342` B（S5f 值命名之后；之前 `30,370,505` B）。S5f2 之后同一 argv 再 +327,650 B：`busybox,echo,hello` `32,739,610 → 33,067,260` B、`busybox,--list` `32,739,598 → 33,067,248` B（两者的 guest 输出仍是 6 B / 2,031 B，逐字节不变）。S6m 再各 +4 B：`33,377,183` / `33,377,171` B（见下面 S6m 那条） |
 
 产物 sha 变化不一律是回归，要按"谁动了什么"读：
 
@@ -585,6 +662,22 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
   真实对 `33,377,167` / `ffd99df0…` 与 `33,377,179` / `74047c88…`、uya-agent
   `95,687,817` B / `be1007db…` 全部逐字节相同；这一片若让静态 sha 动了，说明名字的存储
   方式漏到了数据路径上，是真回归。
+- **S6m 零长度**（`d3-s6m-zero-length`）是**第一片让每个软模式产物都动 `+4 B`** 的，也是
+  唯一一片"动了所有软模式钉值、却完全不碰非软模式"的：3,952 个 body 里只有函数索引 5
+  （`__w_xlate`，body #3 / 函数索引 5）从 177 变成 181 B，文件级是前缀 11,944 B 与后缀
+  42,278,784 B 逐字节相同（后缀相对 `+4` 位移，即纯插入）、中间 1,184 → 1,188 B。所以静态 `plain`（`38,923,663` / `48fc7a51…`）与 `--lift-all`
+  （`38,992,925` / `462d894a…`）**一位不动**，而 `--soft-mmu` 两条与真实对一对各 `+4 B`：
+  `42,215,441 → 42,215,445`（`43f6c48a… → 113cb636…`）、`42,291,912 → 42,291,916`
+  （`168a9796… → 026b7f24…`）、真实对 `33,377,179 → 33,377,183` / `33,377,167 →
+  33,377,171`（两份 guest stdout 6 B / 2,031 B 逐字节不变）。**uya-agent 这一行不能按
+  `+4 B` 读**：补丁自己的贡献确实是 `+4 B`（`96,571,789 → 96,571,793`），但
+  `~/.local/bin/uya-agent` 这个**输入 ELF** 在 06:43 被换过（旧 ELF 已不在盘上，新的是
+  `8,004,784 B / 7ad1a05e…`），所以旧钉值 `95,687,817` / `be1007db…` 从当前输入重不出来；
+  新旧两个产物都 exit 0、stdout `uya-agent 1.1.0` 16 B、逐字节相同，这就是"它还是它"的证据。
+  这一行同时改在 `web/x64-alpine/image/build-agent-image.mjs` 的那句注释里（`95,687,817` →
+  `96,571,793`、`~91 MiB` → `~92 MiB`），因为它是全仓唯一一处把该值写进源码的地方；
+  `build/parity/guest.wasm.stamp.json` 是 `build/` 下的产物（被 `.gitignore` 忽略），
+  由工具自己重写，不是钉值。
 
 产物大小只在**同一个 argv** 下可比：同一棵 25 片树，探针 argv 换成
 `busybox,echo,hello` 时是 `32,739,610` B，与上表的 `32,640,342` B 差约 99 KB，两个数
