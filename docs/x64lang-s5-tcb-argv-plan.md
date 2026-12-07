@@ -346,7 +346,7 @@ mem_pages=484 mem_bytes=31719424` 也一字不变）。注意这个 sha **不是
 `94dce234…`（43,040,452 B）：本链含 `d5-s0-data-carve` + `d5-s1-memory` +
 `d5-s2-code-chunks`，同一份输入会把可重建的镜像字节改发成代码并重新切段，
 少 838,339 B——`fb2f5fa3…` 就是 D5 那几片的登记值（`docs/x64lang-lifter-memory.md`），
-S5a 只负责守"前后不变"。1:1 形状（不带 `--soft-mmu`）的静态产物同样 `cmp` 相同
+S5a 只负责守"前后不变"（**S5f 之后**这条命令读 `7a6530ed…`，大小与 5 行 `--stats` 都不变，见 §6.1.9）。1:1 形状（不带 `--soft-mmu`）的静态产物同样 `cmp` 相同
 （38,910,334 B、sha256 `7ab969b6a5b7ceb1582a8704f936c009c93dc8cc17240a18d71d81f7
 32128b26`），`--survey` 的 `refused=0`/`plan=1916 reached=1813` 也一字不变。
 
@@ -1718,6 +1718,81 @@ node tests/direct_host.mjs /tmp/bb.wasm --expect-exit 0 --save-out /tmp/bb.out
 #### 6.1.8 若要继续审计同类问题
 
 根因已可测，不需要打桩才能定位。若要把"还有哪些 lowering 会把 host 偏移当 guest 地址"一次查干净，最小仪器化是：在 `wl_store`/`wl_mem_store_tmp` 的 `wl_xlate_tmp` **之前**加一个 `soft_mmu`-专用断言——`WL_TMP` 落在任一窗口的 `[host, host+size)` 内就 `bad_addr(WL_TMP, size)`（或直接 trap 一个专用 reason）。它不改任何合法路径（合法的 guest 地址不会落在 host 段），命中数就是剩余的 double-translate 站点数；配一条 `grep -n 'WL_TMP' lower.c6` 的静态清单（"set 之后又被读覆写、再被 store 用"）交叉验证，两条都为零才收工。
+
+#### 6.1.9 落地实测
+
+补丁 `tools/x64lang/patches/d3-s5f-push-mem.patch`：`-p1`，接在 `d3-s5d-relative-reach.patch` 之后，3 个文件 **+107/−6** —— `src/x64/wasm/lower.c6` 的 `wl_push` +17/−6（就是 §6.1.6 的 diff 原样：5 行 rsp 计算移到读源之后，读到的值留在 wasm 操作数栈上、压在地址计算那三个 i64 下面）、`tests/run.sh` +50（`pushmem` fixture 的构建 + 两条 D6 腿）、新增 `tests/fixtures/pushmem.c` +40。`wl_load`/`wl_store` 的契约、窗口表、`wm_initial_stack`、spill/reload、`blocks.c6`/`encode.c6`/`module.c6`、`src/x64/lift/*` 一个字节都没动。
+
+树：`/tmp/s5f/fresh` = lifter `main` `51efc9f` 全新副本 + 十八片 + 本片（`patch -p1` 全干净，无 `.rej`/`.orig`），`C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh` → `build/x64lang` **24,122,880 B / sha256 `10ca9d2d…`**，与施工树 `/tmp/s5f/work` 的二进制**逐字节相同**，`diff -r src`、`tests/run.sh`、`tests/fixtures/pushmem.c` 也相同。对照树 `/tmp/s5f/base18` = 同样十八片、不打本片（24,122,880 B / `a2bcc71d…`）。
+
+**① 最小复现**（`tests/fixtures/pushmem.c`：naked `_start`，`mov $0x88,%eax` / `push %rax` / `push (%rsp)` / `pop %rdi` / `mov $60,%rax` / `syscall`；native 两种形状的参照都是 **136**）
+
+| 形状 | 未修 | 修后 |
+|---|---|---|
+| `--backend=direct`（1:1） | exit **0**（静默错值） | exit **136** ✓ |
+| `--backend=direct --soft-mmu` | `bad guest address 0x0000000001c22ef0 width 8`、exit **134** | exit **136** ✓ |
+
+`tests/run.sh` 里这两条腿是 `pushmem_1to1` 与 `pushmem_soft`（外加一条 native 136 的参照）：未修树上 **5 ok / 4 FAIL**（每个形状两条 FAIL：`direct_host` 的退出码比不过 + 那条腿自己报 `bad`），修后 **5 ok / 0 FAIL**。两个方向都实测过。
+
+地址为什么与 §6.1.3 差 `0x1000`：§6.1.3 的 `/tmp/pr_pm.elf` 是 `-O0 -e _start`、9,040 B、三个 LOAD；仓库 fixture 走 `tests/run.sh` 的 `FIXTURE_FLAGS`（`-O1`，4,848 B、两个 LOAD + NOTE），少一页镜像 → 栈行 host 基址低 `0x1000`，于是是 `0x1c22ef0` 而不是 `0x1c23ef0`。§6.1.3 的数字对它自己那枚 ELF 仍然正确；`run.sh` 的断言只看退出码，不看地址。
+
+顺手核对 `wasm-dis` 的读法（否则会误以为补丁加了 local）：修后 `push %rax` 在 wat 里读成 `(local.set $18 (block (result i64) (local.set $56 (local.get $0)) … (local.get $56)))`——那对 `$56`/`$57` 是 Binaryen 把"值压在语句下面"还原成表达式树时**它自己**补的临时局部，模块里没有多：直接解 code 段，两棵树这条函数都是 **56** 个 local，产物也都是 2,060 B（只有 sha 不同）。所以 §6.1.6 的"不新增 local"成立——值确实躺在 wasm 操作数栈上、压在地址计算那三个 i64 下面，`wl_store` 开头那个 `local.set WL_TMP2` 顺手取走它。
+
+**② probe pair**（`--lift-all --argv busybox,echo,hello`，中和 libc `d30843e0…`）
+
+| 项 | 未修 | 修后 |
+|---|---|---|
+| 运行 | exit **134**，`bad guest address 0x0000000001e8dd18 width 8` | exit **0**，stdout 6 B 与 `hello\n` **逐字节相同** |
+| 产物 | 32,920,211 B / `40ee2107…` | 32,920,211 B / **`b00965d6…`**（大小不变，只是重排） |
+
+**③ 静态产物**（`/tmp/bb/busybox --argv busybox,--list --soft-mmu`）
+
+| 项 | 未修 | 修后 |
+|---|---|---|
+| 大小 | 42,202,113 B | **42,202,113 B**（不变） |
+| sha256 | `fb2f5fa3…d1549b7` | **`7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`** |
+| 5 行 `--stats` | 见下 | **逐字节相同**（两棵树 stats 块的 sha256 都是 `37fadb5d…`，`diff` 为空） |
+| guest `busybox --list` | 2,777 B / `97dfde92…` / exit 0 | **2,777 B / `97dfde92…` / exit 0**（两棵树 `cmp` 相同） |
+
+5 行 `--stats`（两棵树逐字节一致）：
+
+```
+stats backend=direct funcs=3921 blocks=75178 instructions=273379 syscalls=216 bytes=42202113 structured=2751 dispatcher=1165 reachable=3916 plan=3932 direct_functions=3916 direct_insns=273379 unsupported_insns=0
+stats coverage=83 opcodes
+stats soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424
+stats data_bytes=294227 dropped_code_bytes=840248 data_segments=264
+stats backend=direct modules=1 relocs=0 copies=0 plts=0
+```
+
+**④ 405 applet parity**：`X64LANG_BIN=<fresh>/build/x64lang node tools/x64lang-parity.mjs suite --all-applets --backend direct --jobs 8` → `applets 405, cases 405, byte-identical 405, mismatched 0, excluded 184`、exit 0、25.6 s。harness 自己用新编译器重出的 `build/parity/guest.wasm` 42,278,564 B（大小不变，sha `b5caf69d…` → `2a5c8d53…`）。
+
+**⑤ 单元测试**（`c6c -I src -test`）：`wasm/module` **186/0**、`lift` **512/0**、`link` **52/0**、`decode` **129/0**、`elf` **20/0**、`wasm/blocks` **13/0**、`wasm/lower` **4/0**、`wasm/encode` **4/0**，与 `docs/x64lang-lifter-memory.md` §8③ 记的 186/13/4/4 逐项相同。`wasm/lower` **自己没有 test 块**（那 4 条来自它 import 的 `wasm/encode`），本片既没有加测试块、也没有改任何期望——这条回归的家是 `tests/run.sh` 的两条 D6 腿（①），不是单元测试。
+
+**⑥ d6 差分（34 个 fixture：native vs 直出 `--soft-mmu`，比退出码与 stdout）**：未修 **33/34**、修后 **33/34**，唯一不合格的仍是 `tests/fixtures/insns.c` 的 `cmov32n`（§6.1.7）。但**死点挪了**：未修树 `insns` 在第 3 条记录 `pushmem:…` 上就被自己的 `push m` 打死（`bad guest address 0x156a8`、exit 134、stdout 只有 47 B 的前两条记录）；修后它打满 4,163 B / 135 条记录，只剩 `cmov32n` 一条不同（`cmov32n:0000000000000005` vs `cmov32n:aaaaaaaa00000005`，报文 `first difference at byte 1642`，即 1 基 1643）。另外 25 个 fixture 的产物字节变了、**大小一个字节没变**（`insns` 247,255 B、`poprm` 18,703 B、`xchg` 29,694 B 两棵树相同），符合"只重排、不增删指令"。
+
+**⑦ 补丁本身**：见开头的树——`-p1` 干净、`diff -r src` 相同、`sh build.sh` 通过、二进制与施工树逐字节相同；用这枚全新二进制复跑 ①–⑤ 得到同一批数字（`7a6530ed…`、`b00965d6…`、405/405、上面那 8 个单元测试计数）。
+
+**⑧ 一处与本补丁无关的既有偏差**：探针对的 `--stats` 里 `relocs` 两棵树都读 **1540**，§6 表第 2 行记的是 1541。本补丁不碰重定位，两棵树在这五行上逐字节相同，所以那行记录保持原样，只在此标注。
+
+复现命令（`<fresh>` 指上面那棵树）：
+
+```sh
+gcc -nostdlib -static -no-pie -O1 -fno-asynchronous-unwind-tables \
+    -fno-stack-protector -fcf-protection=none -fno-pic \
+    tests/fixtures/pushmem.c -o build/fixtures/pushmem
+./build/fixtures/pushmem; echo $?                        # 136（native 参照）
+./<fresh>/build/x64lang build/fixtures/pushmem --backend=direct -o /tmp/pm.wasm
+node <fresh>/tests/direct_host.mjs /tmp/pm.wasm --expect-exit 136
+./<fresh>/build/x64lang build/fixtures/pushmem --backend=direct --soft-mmu -o /tmp/pm2.wasm
+node <fresh>/tests/direct_host.mjs /tmp/pm2.wasm --expect-exit 136
+# probe pair
+./<fresh>/build/x64lang /tmp/dynroot/bin/busybox --lib /tmp/s5probe/libc.musl-x86_64.so.1 \
+    --backend=direct --soft-mmu --lift-all --argv busybox,echo,hello -o /tmp/w.wasm
+node <fresh>/tests/direct_host.mjs /tmp/w.wasm --expect-exit 0 --expect-out /tmp/want_hello.txt
+# 静态产物
+./<fresh>/build/x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu --stats -o /tmp/bb.wasm
+stat -c%s /tmp/bb.wasm; sha256sum /tmp/bb.wasm          # 42202113 / 7a6530ed…
+```
 
 ## 7. 风险与不做的事
 

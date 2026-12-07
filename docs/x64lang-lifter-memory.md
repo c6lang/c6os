@@ -6,6 +6,13 @@
 操作**：每条指令的解码缓冲、每个 body 的视图缓冲分配之后永不回收，峰值因此随
 **指令数**线性增长（约 2.0–2.4 KiB/指令）。
 
+> **S5f 之后**（`wl_push` 修好，`docs/x64lang-s5-tcb-argv-plan.md` §6.1.9）：同一条命令的静态
+> 产物仍是 **42,202,113 B**，sha256 变成
+> **`7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`**（5 行 `--stats` 与
+> guest `busybox --list` 的 2,777 B 输出**逐字节不变**）。本文其余每一处 `fb2f5fa3…` 都是
+> D5/D3 各切片落地**当时**的门禁值，保留不改——它们各自"改前/改后相同"的结论仍然成立，
+> 只是"当前这条链的静态产物 sha"已经不是那个值了。
+
 补丁：`tools/x64lang/patches/d5-s1-memory.patch`（`-p1`，接在 S1 → S2 → S3 →
 S4 → S4a → d5-s0 之后，+188/−31 行，只动 `src/x64/wasm/module.c6` 与
 `src/x64/wasm/encode.c6`）。本节所有数字都是对 lifter `main` `51efc9f` 干净副本
@@ -185,7 +192,7 @@ body 翻倍增长，之后的 body 全部复用。**没有任何东西在一个 
 
 | 验收 | 命令 / 事实 |
 |---|---|
-| ① **产物逐字节不变（门禁）** | `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`；改前/改后完全相同（改前用只打 S1..S5 的树复现，见 §6） |
+| ① **产物逐字节不变（门禁）** | `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`；改前/改后完全相同（改前用只打 S1..S5 的树复现，见 §6）。**S5f 之后**这条命令的 sha 是 `7a6530ed…`（大小、5 行 `--stats`、`--list` 输出都不变）——`wl_push` 把 rsp 计算挪到读源之后，见 `docs/x64lang-s5-tcb-argv-plan.md` §6.1.9；本行保留该切片当时的值 |
 | ② `--stats` 冻结契约 | `stats backend=direct funcs=3921 blocks=75178 instructions=273379 syscalls=216 bytes=42202113 structured=2751 dispatcher=1165 reachable=3916 plan=3932 direct_functions=3916 direct_insns=273379 unsupported_insns=0` 逐字节相同；`coverage=83 opcodes`、`soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264`、`stats backend=direct modules=1 relocs=0 copies=0 plts=0` 同样逐字节相同（本补丁没有加任何 stats 行） |
 | ③ 单元测试 | `c6c -I src -test`：`wasm/module` **186**、`wasm/blocks` **13**、`wasm/lower` **4**、`wasm/encode` **4**，全部 0 failure（与 d5-s0 报告的 186/13/4/4 一致） |
 | ④ 体积五联表 | `node tools/x64lang/wasm-size-report.mjs out.wasm`：raw **42,202,113**、code **41,893,222**、data **296,903**、elem 7,717、section 之和 = 文件长度 `ok`——与 `docs/x64lang-direct-d3-plan.md` §10.3 的表逐项相同。**gz 一项本机读 2,966,888，§10.3 记的是 2,953,936**：产物 sha 一致而 gz 差 12,952 B（0.4%），是这台机器的 Node zlib（v24.13.1，zlib 1.3.1）与记数时的实现差异，与本补丁无关（同一份字节用同一命令量两次，改前/改后都是 2,966,888） |
@@ -328,7 +335,7 @@ RSS 三者相同（只有写过的字节驻留），差别全在地址空间：1
 
 | 验收 | 命令 / 事实 |
 |---|---|
-| ① **产物逐字节不变（门禁）** | `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`；改前/改后 `cmp` 相同 |
+| ① **产物逐字节不变（门禁）** | `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`；改前/改后 `cmp` 相同。**S5f 之后**这条命令的 sha 是 `7a6530ed…`（大小、5 行 `--stats`、`--list` 输出都不变，§6.1.9）；本行保留该切片当时的值 |
 | ② `--stats` 冻结契约 | 两版构建的 6 行 stderr `diff` **为空**：`stats backend=direct funcs=3921 blocks=75178 instructions=273379 … unsupported_insns=0`、`coverage=83 opcodes`、`soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264`、`stats backend=direct modules=1 relocs=0 copies=0 plts=0` 全部逐字节相同（本补丁没有加任何 stats 行） |
 | ③ 单元测试 | `c6c -I src -test src/x64/wasm/{encode,blocks,lower}.c6` = **4 / 13 / 4**，0 failure；`module.c6` **186 个 test、1 个 failure**（`整程序发射：子集外指令是按地址、字节和名字报的编译错误: an unlowered instruction was accepted`）——**这条在只打 7 个补丁的基线树上完全相同**：`d3-s4a-f2xm1` 把 `d9 f0` 变成可降级后，那个 test 的 fixture 就过期了。它不是本补丁引起的，本轮也没动它（BOUNDARIES 只允许在"改动需要"时碰 `module.c6`） |
 | ④ 体积五联表 | `node tools/x64lang/wasm-size-report.mjs out.wasm`：raw **42,202,113**、code **41,893,222**、data **296,903**、elem **7,717**、11 个 section 之和 = 文件长度 `ok`；gz 仍是 2,966,888（§8 已说明这是本机 zlib 的差异） |
@@ -470,7 +477,7 @@ accepted」）——这是 S4a 把 `d9 f0` 从拒绝改成能发射后测试夹�
 
 | 验收 | 命令 / 事实 |
 |---|---|
-| ① **产物逐字节不变（门禁）** | 静态全量 `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`，改前/改后相同 |
+| ① **产物逐字节不变（门禁）** | 静态全量 `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`，改前/改后相同。**S5f 之后**这条命令的 sha 是 `7a6530ed…`（大小、5 行 `--stats`、`--list` 输出都不变，§6.1.9）；本行保留该切片当时的值 |
 | ② `--stats` 冻结契约 | `stats` 各行与改前 `diff` 为空（`bytes=42202113`、`blocks=75178`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264` 全部不动；本补丁没有加任何 stats 行） |
 | ③ 单元测试 | `c6c -I src -test`：`wasm/blocks` **13/0**、`wasm/lower` **4/0**、`wasm/encode` **4/0**；`wasm/module` **186 项、1 个失败**——与 §10 ⑤ 记的是同一条**改前就有**的失败：`d3-s4a-f2xm1` 让 `d9 f0`（f2xm1）可降级后，该文件的「子集外指令」用例仍拿 `d9 f0` 当拒绝样本；干净 `51efc9f` 是 186/0，7 个补丁之后就是 186/1，与本补丁无关（本补丁一行都没动 module.c6） |
 | ④ 体积五联表 | `node tools/x64lang/wasm-size-report.mjs out.wasm`：raw **42,202,113**、code **41,893,222**、data **296,903**、elem **7,717**、11 个 section 之和 = 文件长度 `ok` |
@@ -623,7 +630,7 @@ d5-s2-code-chunks + d5-s2-block-pool + **d5-s3-plan**，全部 `-p1` 干净、
 
 | 验收 | 命令 / 事实 |
 |---|---|
-| ① **产物逐字节不变（门禁）** | 静态全量 `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`；改前/改后用 `cmp` 相同（10 张补丁的叠加树同样相同） |
+| ① **产物逐字节不变（门禁）** | 静态全量 `x64lang /tmp/bb/busybox --argv busybox,--list --soft-mmu -o out.wasm` → **42,202,113 B**，sha256 `fb2f5fa33b1fd79e0e181c15371109a57f12c087dbc82aa82077ee7cdd1549b7`；改前/改后用 `cmp` 相同（10 张补丁的叠加树同样相同）。**S5f 之后**这条命令的 sha 是 `7a6530ed…`（大小、5 行 `--stats`、`--list` 输出都不变，§6.1.9）；本行保留该切片当时的值 |
 | ② `--stats` 冻结契约 | 两版构建的 5 行 stderr `diff` **为空**：`stats backend=direct funcs=3921 blocks=75178 instructions=273379 syscalls=216 bytes=42202113 structured=2751 dispatcher=1165 reachable=3916 plan=3932 direct_functions=3916 direct_insns=273379 unsupported_insns=0`、`coverage=83 opcodes`、`soft_mmu=1 windows=7 mem_pages=484 mem_bytes=31719424`、`data_bytes=294227 dropped_code_bytes=840248 data_segments=264`、`stats backend=direct modules=1 relocs=0 copies=0 plts=0`（本补丁没有加任何 stats 行） |
 | ③ `--survey` 行 | 静态 `plan=3932 reached=3916 emitted=3930 functions=3935 blocks=75365 structured=2763 dispatcher=1167 cfgs_irreducible=802 cfgs_indirect=180 refused=0 instructions=273986 syscalls=220 blocks_model=75365 lifter_blocks=71439 first_refusal=0x0000000000000000` 逐字节相同；动态对那 5 行（含 `module=0/1`、`refusal x87=12`）也 `diff` 为空——`dispatcher=` 在 survey 行上是 wasm 侧计数，`Plan.dispatcher` 的数值同样一致（见 ②的对账） |
 | ④ 单元测试 | `c6c -I src -test`：`wasm/module` **186**、`wasm/blocks` **13**、`wasm/lower` **4**、`wasm/encode` **4**（其余模块一并跑过，改前/改后逐项相同）：`lift` **512**、`lower` **425**、`machine` **177**、`decode` **129**、`link` **52**、`elf` **20**、`ir` **12**、`diag` **6**、`hash` **5**、`wasm/alu` **23**、`wasm/flags` **9**、`types` **3**，全部 0 failure；唯一失败是 §10 ⑤/§11 记过的那条**改前就有**的 `wasm/module`「子集外指令…an unlowered instruction was accepted」（S4a 把 `d9 f0` 改成可降级后夹具过期），两棵树完全相同 |

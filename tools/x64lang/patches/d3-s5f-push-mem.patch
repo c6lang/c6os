@@ -1,0 +1,227 @@
+# d3-s5f-push-mem.patch -- S5f: wl_push reads its operand before rsp moves, and
+# keeps the destination address for the store
+# (docs/x64lang-s5-tcb-argv-plan.md §6.1: root cause §6.1.1-§6.1.2, the patch
+# as proposed in §6.1.6, the landed numbers in §6.1.9).
+#
+# Baseline: lifter `main` `51efc9f` + the eighteen-patch chain d3-s1-libs,
+# d3-s2-modules, d3-s3-relocs, d3-s4-xadd, d3-s4a-f2xm1, d3-s4a-fix-tests,
+# d5-s0-data-carve, d5-s1-memory, d5-s2-code-chunks, d5-s2-block-pool,
+# d5-s3-plan, d3-s5a-tcb, d3-s4c-fpatan, d5-s5-heap-ownership,
+# d3-s4a2-frndint, d3-s5b-lea-reach, d3-s5c-loader-seed,
+# d3-s5d-relative-reach. Applies with `patch -p1` from the repo root after
+# d3-s5d-relative-reach.patch. Three paths, +107/-6 lines:
+#   src/x64/wasm/lower.c6      wl_push only, +17/-6 (the five rsp lines move)
+#   tests/run.sh               the pushmem fixture build + two D6 legs, +50
+#   tests/fixtures/pushmem.c   new, the six-instruction repro of §6.1.3, +40
+# Nothing else: not wl_load/wl_store, not the window table, not
+# wm_initial_stack, not spill/reload, not blocks.c6/encode.c6/module.c6, not
+# lift/*, no tool, no document.
+#
+# WHAT WAS WRONG (§6.1.1, measured)
+#   wl_push decremented rsp first, parked the destination address in WL_TMP and
+#   only then read the source operand. A memory source goes
+#   wl_read_rm -> wl_addr + wl_load, and wl_load's contract is to leave the
+#   *translated host offset* in WL_TMP (lower.c6:1099); wl_store's contract is
+#   the opposite -- it takes a *guest* address from WL_TMP (lower.c6:1112,
+#   "Every caller computes the address with wl_addr_into_tmp first"). So the
+#   store translated the source's host offset a second time. Under --soft-mmu
+#   that is a window miss on an address the guest never named (`bad guest
+#   address`, exit 134); in the 1:1 shape the second translation is the
+#   identity, the value went back into the source slot, and [rsp-8] kept
+#   whatever was there -- a silent wrong answer (exit 0). The read also
+#   happened after the decrement, so `push (%rsp)` used rsp-8 as its base:
+#   x86 reads the operand first (SDM, PUSH; wl_call_table's own comment -- now
+#   lower.c6:4275, 4264 before this patch -- states the same order for call's
+#   target operand).
+#
+# WHAT CHANGED
+#   The five rsp lines move below the operand read, and the value the read left
+#   on the wasm stack stays there under the three i64 ops of the address
+#   computation, so wl_store's opening `local.set WL_TMP2` picks up the value
+#   and WL_TMP holds only the real destination. No new local -- `wasm-dis`
+#   renders the held value as a synthesized `(block (result i64) ...)` plus two
+#   temp locals of its own, but the code section's declarations are unchanged
+#   (56 for the repro's body in both trees) and the module stays 2,060 B. No
+#   contract change in wl_load/wl_store either: wl_mov, wl_pop, wl_xchg,
+#   wl_mem_store_tmp, wl_str_store and wl_push_ret all depend on those
+#   contracts, and wl_push was the only caller that broke them (§6.1.1
+#   item 5).
+#
+# VERIFICATION (§6.1.9 has the table; the numbers below are that run's)
+#   - tests/fixtures/pushmem.c (naked _start: mov $0x88,%eax / push %rax /
+#     push (%rsp) / pop %rdi / mov $60,%rax / syscall): native exits 136;
+#     --backend=direct 136 (was 0, silent), --backend=direct --soft-mmu 136
+#     (was 134). Both shapes are legs in tests/run.sh (pushmem_1to1,
+#     pushmem_soft), and both fail on the un-fixed tree.
+#   - probe pair (`--lift-all --argv busybox,echo,hello`, neutralised libc
+#     d30843e0…): exit 134 `bad guest address 0x1e8dd18` -> exit 0 with stdout
+#     byte-identical to "hello\n" (6 B); artifact 32,920,211 B unchanged, sha
+#     40ee2107… -> b00965d6….
+#   - static artifact (`/tmp/bb/busybox --argv busybox,--list --soft-mmu`):
+#     42,202,113 B unchanged, sha fb2f5fa3… -> 7a6530ed…, the five `--stats`
+#     lines byte-identical, the guest's `--list` 2,777 B byte-identical, exit 0.
+#     The registry pins were re-registered with the reason (lifter-memory §8/§12,
+#     direct-d3-plan §10.4, c6c-runtime-free §10.3).
+#   - 405 applet parity: `suite --all-applets --backend direct --jobs 8` ->
+#     applets 405, cases 405, byte-identical 405, mismatched 0 (25.6 s).
+#   - unit tests unchanged: wasm/module 186/0, lift 512/0, link 52/0,
+#     decode 129/0, elf 20/0, wasm/blocks 13/0, lower 4/0, wasm/encode 4/0.
+#     This patch adds no test block and changes no expectation.
+#   - tests/run.sh's D6 differential on the 34 fixtures: 33/34 before and
+#     33/34 after. The one failure is tests/fixtures/insns.c's `cmov32n`
+#     record -- a separate 32-bit cmovcc write-width bug (§6.1.7), and the
+#     fixture now reaches it: before this patch `insns` died on record 3 at
+#     `bad guest address 0x156a8` (its own `push m`), after it prints all
+#     4,163 B and differs in that one record only.
+#
+--- base/src/x64/wasm/lower.c6	2026-12-07 21:18:04.163330921 +0800
++++ fixed/src/x64/wasm/lower.c6	2026-12-07 21:18:04.165330917 +0800
+@@ -2304,21 +2304,32 @@
+     return 0;
+ }
+ 
+-/* push r/m/imm and pop r/m: the guest stack, not the wasm stack. */
++/* push r/m/imm and pop r/m: the guest stack, not the wasm stack.
++ *
++ * The operand is read *before* rsp moves, which is Intel's order: `push (%rsp)`
++ * pushes the word rsp points at and `push 0x20(%rsp)` the caller's slot at
++ * +0x20, not the slots below them. Reading it after the decrement also lost the
++ * destination address: wl_read_rm ends in wl_load, which leaves the *host*
++ * offset of the source in WL_TMP, and wl_store then translated that offset as a
++ * guest address -- a window miss that traps on an address the guest never named
++ * under --soft-mmu, and in the 1:1 shape a store back to the source, so the
++ * pushed word never reached [rsp-8]. Keeping the value on the wasm stack under
++ * the address computation (both are i64) leaves WL_TMP free for the real
++ * destination. */
+ static void!error wl_push(WModule *m, WLower *l, WInsn *ins, WOperand *op)
+ {
+     u8 size = op->size == 2 ? 2 : 8;
+     try wl_set_rip(m, ins->addr);
+-    try wl_get_gpr(m, WK_RSP);
+-    try w_op_i64_const(m, (i64)size);
+-    try w_op(m, WOP_I64_SUB);
+-    try w_op_local_tee(m, wl_local(WK_RSP));
+-    try w_op_local_set(m, (u32)WL_TMP);
+     if (op->kind == (int)WKO_IMM) {
+         try w_op_i64_const(m, (i64)op->imm);
+     } else {
+         try wl_read_rm(m, l, ins, op, 0);
+     }
++    try wl_get_gpr(m, WK_RSP);
++    try w_op_i64_const(m, (i64)size);
++    try w_op(m, WOP_I64_SUB);
++    try w_op_local_tee(m, wl_local(WK_RSP));
++    try w_op_local_set(m, (u32)WL_TMP);
+     return wl_store(m, l, size);
+ }
+ 
+--- base/tests/run.sh	2026-12-07 21:18:04.167330913 +0800
++++ fixed/tests/run.sh	2026-12-07 21:18:04.169330909 +0800
+@@ -223,6 +223,11 @@
+ # like every other fixture; the probes are inline asm, so gcc's own prologues
+ # cannot paper over a missing push or pop.
+ build_fixture callstack.c callstack
++# pushmem: `push %rax; push (%rsp)` in a naked _start. The memory form has to be
++# read before rsp moves (Intel's order), and its destination address must not be
++# overwritten by that read. Six instructions, no libc, no --lift-all: the two D6
++# legs below (1:1 and --soft-mmu) both exit 136.
++build_fixture pushmem.c pushmem
+ build_fixture badaddr.c badaddr
+ build_fixture reachable.c reachable
+ # nullcall_dead / nullcall_live: the linker resolves the undefined weak
+@@ -5760,6 +5765,52 @@
+ d6_case ljmp "$FIXTURES/ljmp"
+ d6_case ljtab "$FIXTURES/ljtab"
+ 
++say "D6: push with a memory operand reads it before rsp moves"
++# pushmem is six instructions and no libc: mov $0x88,%eax / push %rax /
++# push (%rsp) / pop %rdi / mov $60,%rax / syscall, so the guest must exit 136
++# (docs/x64lang-s5-tcb-argv-plan.md §6.1.3). `push m` is the one lowering that
++# parked its destination address in WL_TMP and then let the operand read
++# overwrite it: wl_load leaves the *host* offset of the source in WL_TMP and
++# wl_store translated that offset as a guest address. Both shapes are run
++# because they failed differently: the 1:1 shape stored the value back into the
++# source slot and exited 0 (silent), --soft-mmu missed every window and trapped
++# on the source's host offset (134). Neither is a d6_case: the fixture prints
++# nothing, so there is no stdout record for that helper's byte comparison.
++d6_pushmem() {
++    local tag=$1
++    shift
++    if ! lock ./"$BUILD/x64lang" "$FIXTURES/pushmem" -o "$D2OUT/$tag.wasm" \
++            --backend=direct "$@" --stats >"$D2OUT/$tag.emit.out" \
++            2>"$D2OUT/$tag.emit.err"; then
++        cat "$D2OUT/$tag.emit.err"
++        bad "$tag: --backend=direct $* failed"
++        return 1
++    fi
++    if grep -qE "$d2_stats_re" "$D2OUT/$tag.emit.err"; then
++        ok "$tag: $(grep -E '^x64lang: stats backend=' "$D2OUT/$tag.emit.err" | tail -1)"
++    else
++        cat "$D2OUT/$tag.emit.err"
++        bad "$tag: the direct stats line does not report unsupported_insns=0"
++    fi
++    if lock "$NODE" tests/direct_host.mjs "$D2OUT/$tag.wasm" --expect-exit 136 \
++            --save-out "$D2OUT/$tag.direct.out" >"$D2OUT/$tag.host.log" 2>&1; then
++        ok "$tag: the direct module exited 136 like the native run"
++    else
++        cat "$D2OUT/$tag.host.log"
++        bad "$tag: the direct module did not exit 136"
++    fi
++    return 0
++}
++pushmem_native=0
++lock "$FIXTURES/pushmem" || pushmem_native=$?
++if [ "$pushmem_native" -eq 136 ]; then
++    ok "pushmem: the native run exits 136 (the word push %rax left at [rsp-8])"
++else
++    bad "pushmem: the native run exits $pushmem_native, want 136"
++fi
++d6_pushmem pushmem_1to1
++d6_pushmem pushmem_soft --soft-mmu
++
+ say "D6: cpuid answers the documented model through the direct backend"
+ # cpuid never matches the host (the guest is a fixed model, docs/semantics.md
+ # 2.10), so this leg compares the direct module's stdout with
+--- base/tests/fixtures/pushmem.c	1970-01-01 08:00:00.000000000 +0800
++++ fixed/tests/fixtures/pushmem.c	2026-12-07 21:18:29.344278983 +0800
+@@ -0,0 +1,40 @@
++/* pushmem: `push r/m` reads its operand before rsp moves, and the destination
++ * address must survive that read.
++ *
++ * The whole program is six instructions:
++ *
++ *   mov $0x88,%eax     b8 88 00 00 00     the value 136
++ *   push %rax          50                 [rsp-8] = 136, rsp -= 8
++ *   push (%rsp)        ff 34 24           pushes the word *old* rsp points at
++ *   pop %rdi           5f                 exit status = that word
++ *   mov $60,%rax       48 c7 c0 3c 00 00 00
++ *   syscall            0f 05              exit(136)
++ *
++ * Intel's order (SDM, PUSH): the operand is read first, then RSP is decremented
++ * and the value stored. So `push (%rsp)` pushes the 136 that `push %rax` just
++ * wrote, not the stale slot at rsp-8. The native run exits 136; a module that
++ * decrements rsp before reading reads [rsp-8] instead and exits with whatever
++ * is there.
++ *
++ * This is the direct backend's regression for
++ * docs/x64lang-s5-tcb-argv-plan.md §6.1: wl_push used to park the destination
++ * address in WL_TMP before reading the source, and the read's own translation
++ * left the source's *host* offset there. `wl_store` then translated that offset
++ * as a guest address, so under --soft-mmu the store trapped on an address the
++ * guest never named (exit 134) and in the 1:1 shape it stored back into the
++ * source slot, leaving [rsp-8] untouched and the pop reading garbage -- a
++ * silent wrong answer (exit 0). Both shapes are run by tests/run.sh's D6 legs
++ * pushmem_1to1 and pushmem_soft, and both must exit 136.
++ *
++ * build: gcc -nostdlib -static -no-pie -O1 -fcf-protection=none
++ */
++__attribute__((naked)) void _start(void)
++{
++    __asm__ volatile (
++        "movl $0x88, %eax\n"   /* 136 */
++        "pushq %rax\n"         /* the register form: [rsp-8] = 136 */
++        "pushq (%rsp)\n"       /* must read [rsp] before rsp moves */
++        "popq %rdi\n"          /* exit status = the word the second push stored */
++        "movq $60, %rax\n"
++        "syscall\n");
++}
