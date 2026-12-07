@@ -149,6 +149,17 @@ const SUITES = [
 			'guest side (a 60-byte copy overran the caller and killed the uClibc guest)',
 	},
 	{
+		id: 'winsize',
+		file: 'web/x64-alpine/tests/check-winsize-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'ioctl(TIOCGWINSZ) answers the page\'s real geometry instead of a ' +
+			'compiled-in 24x80 (120x40 -> 90x30, read back out of guest memory, kernel ' +
+			'and adapter paths alike), TIOCSWINSZ is remembered per terminal, and each ' +
+			'resize raises exactly one SIGWINCH — a TUI sized for a width the renderer ' +
+			'does not have is the "ragged dialog box" report',
+	},
+	{
 		id: 'getuid',
 		file: 'web/x64-alpine/tests/check-getuid-node.mjs',
 		args: [],
@@ -178,6 +189,26 @@ const SUITES = [
 		why: 'shell -> uya-agent TUI -> Ctrl-C -> shell on the shipped gz-only agent module',
 	},
 	{
+		id: 'tty-nested',
+		file: 'web/x64-alpine/tests/check-tty-nested-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'a nested pty the way `/tty` needs one: a forked guest gets the slave as its ' +
+			'controlling terminal, both directions carry data through the line discipline, ' +
+			'the master reads -EIO (not a hang) after the child exits, poll() reports ' +
+			'POLLIN|POLLHUP and stays 0 when idle, and `/tty` stays inside the agent while ' +
+			'the outer console keeps working',
+	},
+	{
+		id: 'tui-frame',
+		file: 'web/x64-alpine/tests/check-tui-frame-node.mjs',
+		args: ['--dist', 'web/x64-alpine'],
+		why: 'the uya-agent TUI frame measured from the guest\'s own byte stream: every box ' +
+			'row is rectangular under East-Asian-Width math (wide/combining characters are ' +
+			'2/0 cells, not 1) and the borders move when the requested width changes ' +
+			'(80 vs 120 columns) — the "popup borders do not line up" report pinned end to end',
+	},
+	{
 		id: 'load-interrupt',
 		file: 'web/x64-alpine/tests/check-load-interrupt-node.mjs',
 		args: [],
@@ -185,6 +216,18 @@ const SUITES = [
 			'restarts the boot a busy loader is performing, while the post-prompt ' +
 			'interrupt-undeliverable escalation (frozen beat >= the grace) still restarts; ' +
 			'pure decision function, no browser',
+	},
+	{
+		id: 'agent-tls',
+		file: 'web/x64-alpine/tests/check-agent-tls-policy-node.mjs',
+		args: [],
+		env: { GUEST },
+		why: 'the shipped uya-agent\'s TLS trust model from inside the x64 guest: ' +
+			'`--print-config` reports tls_verify = tofu with a writable pin store, an unseen ' +
+			'leaf is pinned and a rotated leaf for the same host fails closed without ' +
+			'touching the pin, `--ca-bundle` is the TOFU learn input (not chain mode), and ' +
+			'chain mode reads only the three hard-coded bundle paths — so the next ' +
+			'"certificate problem" report is diagnosed instead of guessed',
 	},
 	{
 		id: 'parity-applets',
