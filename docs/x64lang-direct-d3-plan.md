@@ -2446,6 +2446,128 @@ node 的 `bad symbol name offset` **消失了**，露出来的下一道墙不是
 `sh build.sh` 通过（24,283,874 B / 67,277 符号，与本片施工树的二进制**逐字节相同**），
 用它重出静态四组、真实对两件与 uya-agent 全部与基线 `cmp` 相同。
 
+### 9f.14 每模块 `DT_NEEDED` 上限就是模块表容量（`d3-s6h-needed-limit`，S6h）
+
+#### 问题锚点
+
+alpine:3.22 的 `node` 闭包（20 模块、74,911,232 B）在本片之前停在
+
+```
+x64lang: /tmp/ga_node/rootfs/usr/bin/node: more DT_NEEDED entries than NEEDED_MAX at 0x00000000034fa2b0
+```
+
+`0x34fa2b0` 是 `PT_DYNAMIC` 的 `p_vaddr`（`0x34fa1b0`）`+ 0x100`，正好是第 17 项；
+`readelf -dW` 数出 node 主程序**真的**声明 17 个 `NEEDED`。上限 `NEEDED_MAX` 是 16，
+所以整个闭包在**解析期**就被拒了——不是链接期、不是提升期，一个模块都还没开始连。
+
+#### 规则：64 不是挑的，是模块表的容量；两个数字绑起来而不是互相信任
+
+一个 `DT_NEEDED` 名字解析成功就**恰好**往 `x64.link` 的定长 `MODULE_MAX` 模块表加一行，
+所以一个模块能有用地说出来的依赖不会多于闭包的模块槽位数——更长的列表只能重复它已经
+要过的名字。因此 `NEEDED_MAX == MODULE_MAX == 64`，并且这条等式是**构造出来的**，三处：
+
+- **`src/x64/link.c6` 的 `_Static_assert((u32)NEEDED_MAX == (u32)MODULE_MAX)`**：
+  漂移就编译不过。断言住在这里是因为 `x64.elf` 只 import `x64.types`/`x64.diag`，
+  而 `x64.link` import `x64.elf`——依赖是单向的，只有 linker 一侧同时看得见两个数字。
+- **`src/main.c6` 的几何预检**：运行期再查一遍，两个数字都打出来，
+  `x64lang: d3: needed geometry disagrees: x64.elf's NEEDED_MAX is %u but x64.link's
+  MODULE_MAX is %u`。这是 `W_MAX_MODULES`/`MODULE_MAX` 那条已有的检查的同形状补充，
+  防的是"两半来自不同树"的二进制。
+- **拒绝报文带数字**：`needed_too_many()`（静态缓冲，因为 `err()` 保留指针，和 S6f 的
+  `name_too_long` 同一理由）格式化 `more DT_NEEDED entries than NEEDED_MAX (64)`，
+  地址照旧。没有数字的上限报文正是 node 这条拒绝当时不可行动的原因——S6g 给
+  `NAME_MAX` 加两个数字是同一个道理。
+
+`NEEDED_MAX` 这个数字本身必须**住在 `x64.elf`**：读者要在 `x64.link` 见到文件之前就
+拒掉敌意的 `PT_DYNAMIC`，而且 `x64.elf` 不能 import `x64.link`。所以是"绑定"而不是
+"信任"：常量在 elf、断言在 link、预检在 main。
+
+#### 同一条上限的其它挂点（逐个交代，没有一个被漏掉）
+
+- `Dynamic.needed[NEEDED_MAX]`（`src/x64/elf.c6`）与 `Module.needed[NEEDED_MAX]` /
+  `Module.needed_names[NEEDED_MAX][LINK_NAME_MAX]`（`src/x64/link.c6`）都**跟着常量走**，
+  所以它们只会一起变，不会互相对不上。
+- `src/x64/link/model.c6` 的拷贝循环保留 `k < NEEDED_MAX` 子句：它现在**可证**就是数组
+  自己的宽度——解析器在越过它之前已经拒绝，所以这个子句永不截断。注释写明了这一点。
+- **依赖遍历没有"深度"界要抬**：`src/x64/link/deps.c6` 是在 `queue[MODULE_MAX]` 上做
+  BFS，界是模块数，不是深度。`tools/x64-docker-dynamic.mjs:175` 的 `MAX_WALK_DEPTH`
+  是 **rootfs 目录**遍历深度（8），与 `DT_NEEDED` 无关，本片没碰（那是 c6os 树的文件）。
+- **resolver 一侧没有 per-module 的 `DT_NEEDED` 概念**：`describePlan()` 报的是
+  `modules: N/64` 与 `hard limits: 64 modules x 256 MiB per module …`，
+  `resolveDynamicModules()` 根本没有 per-module 上限，所以那边不需要动。
+
+#### 代价实测（`sizeof` 探针，不是估算）
+
+| | 之前（`NEEDED_MAX = 16`） | 之后（`64`） |
+|---|---:|---:|
+| `Module` | 2,408 B | **7,208 B** |
+| ├ `needed[NEEDED_MAX]` | 64 B | 256 B |
+| └ `needed_names[NEEDED_MAX][96]` | 1,536 B | 6,144 B |
+| `Linker`（`Module mods[MODULE_MAX]`） | 160,848 B | **468,048 B** |
+
+即 `MODULE_MAX = 64` 行共 **+307,200 B**（每行 +4,800 B）。§9f.13 给 32 的估算是 ~98 KB
+（只算名字数组：+1,536 B/模块 × 64 = 98,304 B；加上 `needed[]` 是 102,400 B），64 是它的
+3 倍——这就是"闭包的容量"的价格。另：`Elf.dyn.needed` 每 `Elf` 从 128 B 涨到 512 B
+（65 个 `Elf` 多 24,960 B）。**全部是几何，不是产物**：发射的字节没有一个取决于这个上限，
+所以下面每个钉住的产物都逐字节不动。
+
+#### fixture：一个模块 17 条 `DT_NEEDED`（fan-out 形状）
+
+`tests/run.sh` 新增 M2 L19。L18（S6b）是**闭包**形状：18 个模块、每个恰好一条
+`DT_NEEDED`，所以它**永远碰不到** per-module 上限；本片要的是**扇出**形状——**一个**
+模块 17 条，也就是 node 的形状，也是唯一能碰到 per-module 上限的形状。
+
+- 17 个 stub DSO（`libs6h0..16.so`）+ 一个 `-Wl,--no-as-needed` 链接的主程序。
+- `readelf -dW | grep -c '(NEEDED)'` == **17**（旧上限装不下的那个数）；
+  原生跑 `LD_LIBRARY_PATH` 下 **exit 42**（17 个 stub 每个返回 1，`sum == 17` 才 42，
+  少解析一个就 1）。
+- 提升：`--lib` × 17 → `modules=18`（主 + 17）、`windows=24`（5 process + 1 scratch +
+  18 module）、`plan=18`、`unsupported_insns=0`、**49,349 B** 的 direct 模块；
+  `node tests/direct_host.mjs … --expect-exit 42` → exit 42。
+- 上限仍然存在，并且**按名字**拒绝：第二个程序 `NEEDED_MAX + 1 = 65` 条 `DT_NEEDED`，
+  `--backend=direct` 必须失败且 stderr 里有 `NEEDED_MAX (64)`（实测
+  `more DT_NEEDED entries than NEEDED_MAX (64) at 0x0000000000003eb8`），
+  **绝不允许静默截断成前 64 条**。
+
+单测两处：
+
+- `src/x64/link/tests.c6` 新增"一个模块 17 条 `DT_NEEDED` 全部保留"：一个 ET_EXEC 主程序
+  + 一个 ET_DYN 库，17 个不同的 `libs6h<N>.so` 名字，断言 `nneeded_names == 17` 且按文件
+  顺序逐名相等——这是 L18 那条链**到不了**的形状（每个模块只有一条）。
+- `src/x64/elf.c6` 的越界腿改成 `NEEDED_MAX + 1` 条（`FK_NEEDED_OVER_N`）并断言报文里
+  **有数字**（用 `NEEDED_MAX` 现格式化期望文本，所以这条腿跟着上限走，而不是复述 16）。
+
+#### 还拒绝什么、下一道墙
+
+node 的 `NEEDED_MAX` 拒绝**消失了**。用同一闭包、同一旗标重测，下一道墙是
+
+```
+x64lang: /tmp/ga_node/rootfs/usr/bin/node: more relocation entries than RELOC_MAX at 0x0000000003486400
+```
+
+`0x3486400` 是 node 的 `DT_RELR` 表展开后的 slot **#8192**（0 基，即第 **8,193** 行），
+`parse_relocs()` 在 `relr_decode()` 的**计数遍**撞上它。主程序需要
+2,287 条 `DT_RELA` + 1 条 `DT_JMPREL` + **57,529** 条 `DT_RELR` = **59,817** 行，
+是 `RELOC_MAX = 8192` 的 **7.3 倍**（`-z pack-relative-relocs` 让 .data 的相对重定位
+用位图压缩，解压后行数远大于表本身）。
+
+这**修正了 §9f.13 的排序**：那一节把 `DT_SYMBOLIC` 排在第二，实际上主模块先解析，
+`RELOC_MAX` 在它自己的重定位表上就把它拦住了，**任何库的 `PT_DYNAMIC` 都还没被读**。
+所以顺序是：`NEEDED_MAX` → **`RELOC_MAX`（本条的发现）** → `DT_SYMBOLIC`（5/20 模块）
+→ 多模块 `PT_TLS` → 版本化符号。**与本片无关，不在这里修。**
+
+#### 补丁本身
+
+`tools/x64lang/patches/d3-s6h-needed-limit.patch`：在全新 `/tmp/v6g` 副本上
+`patch -p1 -F0` 干净（6 个文件全 `patching file`，无 reject、零 offset、零 fuzz，
+`--dry-run` 与实际应用都过），应用后的 6 个文件与施工树**逐字节相同**；
+`rm -rf build && sh build.sh` 通过（**25,941,416 B**，sha256
+`d965d91b44cb33ef955eedc9650e675cc553d9ccfe8c3e187ad033288402743f`，与施工树的
+`build/x64lang` **逐字节相同**），用它重出的静态 `--soft-mmu`（`42,215,441` B /
+`43f6c48a…`）、uya-agent（`95,687,817` B / `be1007db…`）与基线相同，node 的下一道墙
+也复现成同一行。单测在同一棵应用树上同样是 elf 21 / link 56 / decode 143 /
+`wasm/module` 206、0 失败。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。

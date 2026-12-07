@@ -1,0 +1,580 @@
+# x64lang S6h: the per-module DT_NEEDED ceiling is the module table
+# (docs/x64lang-direct-d3-plan.md 9f.14)
+#
+# Apply with -p1 after d3-s6g-long-names (chain piece 34), zero offset and zero
+# fuzz. Files: 6 changed, no new files; the plan/patch-chain half of this slice
+# lives in the c6os tree, which has no src/ and is not what this patch applies
+# to.
+#
+# WHY. The alpine:3.22 `node` closure (20 modules, 74,911,232 B) stopped the
+# lifter at parse time with
+#
+#     x64lang: /usr/bin/node: more DT_NEEDED entries than NEEDED_MAX at
+#     0x00000000034fa2b0
+#
+# 0x34fa2b0 is PT_DYNAMIC's p_vaddr (0x34fa1b0) + 0x100, i.e. the 17th entry,
+# and node's main program really does declare 17 DT_NEEDED names. NEEDED_MAX
+# was 16.
+#
+# The number is not a budget anybody picked: a DT_NEEDED name that resolves
+# adds exactly one row to x64.link's fixed MODULE_MAX module table, so a module
+# cannot usefully name more dependencies than the closure has module slots -- a
+# longer list can only repeat a name it already asked for. NEEDED_MAX is
+# therefore MODULE_MAX (64), and the two numbers are tied instead of trusted:
+#
+#   src/x64/link.c6   gains _Static_assert((u32)NEEDED_MAX == (u32)MODULE_MAX),
+#                     so a drift cannot build at all. x64.elf cannot import
+#                     x64.link (the dependency runs the other way), so the
+#                     assertion lives where both numbers are visible.
+#   src/main.c6       repeats it at run time as a named refusal that prints both
+#                     numbers -- the same shape W_MAX_MODULES/MODULE_MAX
+#                     already has, and the half that catches a binary built
+#                     from two trees.
+#   src/x64/elf.c6    the refusal itself now names the bound
+#                     (needed_too_many(), a static buffer because err() keeps
+#                     the pointer): "more DT_NEEDED entries than NEEDED_MAX
+#                     (64) at 0x...". A bound with no number in its message is
+#                     what made node's refusal unactionable -- the same reason
+#                     S6g put both numbers into NAME_MAX's refusal.
+#
+# WHAT ELSE KEYS OFF THE SAME BOUND (each one checked, and here is the answer):
+#
+#   Dynamic.needed[NEEDED_MAX] and Module.needed/needed_names follow the
+#     constant, so they grow with it and cannot disagree with it. They are now
+#     256 B and 6,144 B per module (see COST).
+#   x64/link/model.c6's copy loop keeps its `k < NEEDED_MAX` clause, which is
+#     now provably the array's own width: the parser refuses past it, so the
+#     clause never truncates. The comment says exactly that.
+#   The dependency walk has no depth bound to raise: it is a BFS over
+#     queue[MODULE_MAX] (x64/link/deps.c6), bounded by the module count. The
+#     MAX_WALK_DEPTH in tools/x64-docker-dynamic.mjs is the *rootfs directory*
+#     walk depth (8) and has nothing to do with DT_NEEDED; this patch does not
+#     touch it (that file is the c6os tree's).
+#   The resolver's describePlan() reports modules/bytes limits ("64 modules x
+#     256 MiB per module, 2 GiB in total"), not a per-module DT_NEEDED count,
+#     and resolveDynamicModules() has no per-module cap at all -- so nothing on
+#     that side needs to move either.
+#
+# COST (measured with a sizeof() probe, not estimated): Module 2,408 -> 7,208 B
+# (needed 64 -> 256 B, needed_names 1,536 -> 6,144 B) and Linker 160,848 ->
+# 468,048 B, i.e. +307,200 B for MODULE_MAX = 64 rows. The previous slice's
+# figure for NEEDED_MAX = 32 was ~98 KB (the names array alone: +1,536 B per
+# module x 64 = 98,304 B; with needed[] it is 102,400 B), so 64 is 3x that,
+# which is what "the closure's capacity" costs. Elf.dyn.needed grows 128 -> 512
+# B per Elf (+24,960 B over the 65 Elfs a 64-module program can hold). All of
+# it is geometry, not artifact: nothing in the emitted bytes depends on the
+# ceiling, so every pinned artifact is byte-identical (below).
+#
+# OBSERVABLE. node's refusal is gone; the next wall is RELOC_MAX. Measured on
+# the same closure with the same flags:
+#
+#     x64lang: /tmp/ga_node/rootfs/usr/bin/node: more relocation entries than
+#     RELOC_MAX at 0x0000000003486400
+#
+# 0x3486400 is DT_RELR slot #8192 (0-based) -- the 8,193rd row -- and
+# parse_relocs() hits it in relr_decode()'s *counting* pass. node's main
+# program needs 2,287 DT_RELA + 1 DT_JMPREL + 57,529 DT_RELR rows = 59,817 flat
+# rows, 7.3x RELOC_MAX = 8192. That is the next slice's problem: DT_SYMBOLIC
+# (5/20 modules), the multi-module PT_TLS layout and versioned symbols all come
+# after it, because the main module is parsed first and RELOC_MAX stops it
+# before any library's dynamic section is even read.
+#
+# TESTS. tests/run.sh gains M2 L19 (one module with 17 DT_NEEDED entries:
+# readelf counts 17, the native program exits 42, the lift reports modules=18
+# windows=24 with unsupported_insns=0, the direct image boots and exits 42) and
+# an over-bound leg (a real program with NEEDED_MAX + 1 = 65 DT_NEEDED entries
+# must be refused with "NEEDED_MAX (64)" in the message, never truncated to
+# 64). x64.link gains a unit test for one module with 17 DT_NEEDED names (the
+# fan-out shape the 18-module chain in L18 never reaches) and pins
+# NEEDED_MAX == MODULE_MAX next to MODULE_MAX; x64.elf's over-bound leg now
+# asserts the message carries the number, and its fixture emits NEEDED_MAX + 1
+# entries instead of the old fixed 17.
+#
+# Pinned values this patch does not move (all byte-identical to piece 34):
+#   static busybox, four flag combos: 38,923,663 / 42,215,441 (43f6c48a...) /
+#     38,992,925 / 42,291,912 B
+#   alpine:3.22 pair (--lift-all --soft-mmu): 33,377,179 B (74047c88...,
+#     `echo hello` 6 B) and 33,377,167 B (ffd99df0..., `--list` 2,031 B)
+#   uya-agent: 95,687,817 B / be1007db..., boots `uya-agent 1.1.0` (16 B) exit 0
+#   405/405 applets, docker geometry 29/29 and guest 130 checks, and the unit
+#     suites: decode 143, lift 512, link 55 -> 56, elf 21, wasm/module 206.
+--- a/src/x64/elf.c6
++++ b/src/x64/elf.c6
+@@ -198,10 +198,25 @@
+ 
+ /* Bounds from docs/m2-design.md 1.2: they are what keeps a hostile
+  * PT_DYNAMIC from turning into unbounded allocation. EXPORT_MAX belongs to
+- * x64.link's dlsym table and lives here so the whole M2 budget is one enum. */
++ * x64.link's dlsym table and lives here so the whole M2 budget is one enum.
++ *
++ * NEEDED_MAX is the per-module DT_NEEDED ceiling and it is the same number as
++ * x64.link's MODULE_MAX -- by construction, not by coincidence: every distinct
++ * DT_NEEDED name that resolves adds exactly one row to x64.link's fixed
++ * MODULE_MAX module table, so a module cannot usefully name more dependencies
++ * than the closure has module slots (a longer list can only repeat a name it
++ * already asked for). The number has to live *here* because this reader must
++ * refuse a hostile PT_DYNAMIC before x64.link ever sees it, and x64.elf
++ * imports only x64.types/x64.diag -- x64.link imports x64.elf, never the other
++ * way round. So the two numbers are tied instead of trusted: x64.link carries
++ * `_Static_assert((u32)NEEDED_MAX == (u32)MODULE_MAX)` (a drift cannot build)
++ * and src/main.c6's geometry preflight refuses a drift by name, printing both
++ * numbers. 16 was the D3 S2 bound; the alpine:3.22 `node` main program
++ * declares 17 (measured in docs/x64lang-direct-d3-plan.md 9f.13), so the
++ * ceiling is now the module table's own capacity: 64. */
+ enum DynConst {
+     DYN_MAX = 512,
+-    NEEDED_MAX = 16,
++    NEEDED_MAX = 64,
+     RELOC_MAX = 8192,
+     EXPORT_MAX = 16384,
+ };
+@@ -947,6 +962,19 @@
+         return err(DYNSTR, diag.at_addr(what, off));
+ }
+ 
++/* The over-NEEDED_MAX refusal, formatted: the bound is a *number* now (64, the
++ * module table's capacity) and a refusal that does not say it is not
++ * actionable. Static because err() keeps the pointer it is given, exactly like
++ * name_too_long above. */
++static char g_needed_msg[96];
++
++static char *needed_too_many(void)
++{
++    snprintf(g_needed_msg, sizeof(g_needed_msg),
++             "more DT_NEEDED entries than NEEDED_MAX (%u)", (unsigned)NEEDED_MAX);
++    return g_needed_msg;
++}
++
+ /* Parse PT_DYNAMIC into struct Dynamic and reject everything M2 does not
+  * implement (docs/m2-design.md 1.4/1.5). No PT_DYNAMIC means a static M1
+  * executable: leave has_dyn == 0 and do nothing else. */
+@@ -987,8 +1015,7 @@
+             switch ((int)tag) {
+             case DT_NEEDED:
+                 if (e->dyn.nneeded >= (u32)NEEDED_MAX)
+-                    return err(NEEDED,
+-                               diag.at_addr("more DT_NEEDED entries than NEEDED_MAX", entry));
++                    return err(NEEDED, diag.at_addr(needed_too_many(), entry));
+                 e->dyn.needed[e->dyn.nneeded] = val;
+                 e->dyn.nneeded++;
+                 break;
+@@ -1643,6 +1670,14 @@
+     FK_NSEC = 7,
+     FK_SHSTR_SZ = 53,
+     FK_DYN_ENTRIES = 38,
++    /* The over-bound fixture's DT_NEEDED count: one more than the ceiling, so
++     * the leg that refuses it follows NEEDED_MAX instead of restating it. It
++     * needs FK_NEEDED_OVER_N + 1 PT_DYNAMIC slots (the entries plus DT_NULL),
++     * which is more than FK_DYN_ENTRIES; those bytes land in the image's
++     * unused middle (0x1000..0x1420) and the knob's p_filesz says so. The
++     * refusal fires during the dynamic scan, before anything else reads that
++     * region, so nothing below has to stay well formed. */
++    FK_NEEDED_OVER_N = NEEDED_MAX + 1,
+     FK_DYNSYM_N = 3,
+     FK_RELA_N = 2,
+     FK_JMPREL_N = 1,
+@@ -2003,7 +2038,8 @@
+     fake_phdr(b, 0, 1, 7, 0, FK_BASE, FK_SIZE);
+     if (!fake_is_static(knob))
+         fake_phdr(b, 1, 2, 6, FK_DYN_OFF, FK_BASE + FK_DYN_OFF,
+-                  FK_DYN_ENTRIES * 16);
++                  (knob == FK_NEEDED_MAX ? (u64)(FK_NEEDED_OVER_N + 1)
++                                         : (u64)FK_DYN_ENTRIES) * 16);
+     if (knob >= FK_NOTE_OK && !fake_is_static(knob) && !fake_is_tls(knob))
+         fake_phdr(b, 2, PT_NOTE, 4, FK_NOTE_OFF, FK_BASE + FK_NOTE_OFF,
+                   fake_note_size(knob));
+@@ -2153,11 +2189,17 @@
+         fake_dyn(b, FD_RELASZ, DT_RELASZ, 24 * 8193);
+         break;
+     case FK_NEEDED_MAX: {
+-        u64 i = FD_SONAME;
+-        while (i <= FD_FINI) {
++        /* NEEDED_MAX + 1 DT_NEEDED entries: the parser must refuse the last
++         * one, and the refusal has to name the bound (the message carries the
++         * number). The tags the standard table put at these indices are
++         * overwritten on purpose -- the refusal happens inside the scan, so
++         * nothing after it runs. */
++        u64 i = 0;
++        while (i < (u64)FK_NEEDED_OVER_N) {
+             fake_dyn(b, i, DT_NEEDED, DS_NEEDED);
+             i++;
+         }
++        fake_dyn(b, (u64)FK_NEEDED_OVER_N, DT_NULL, 0);
+         break;
+     }
+     case FK_NEEDED_PAST:
+@@ -2293,6 +2335,30 @@
+     return 0;
+ }
+ 
++/* The over-bound leg, message included. 0 means "refused, with NEEDED and a
++ * message that names the bound"; -2 wrong id, -3 wrong/absent number, -4
++ * accepted, -1 out of memory. The expected text is formatted from NEEDED_MAX
++ * so this leg follows the bound instead of restating it. */
++static int fake_needed_refusal(void)
++{
++    char want[64] = {0};
++    snprintf(want, sizeof(want), "NEEDED_MAX (%u)", (unsigned)NEEDED_MAX);
++    u8 *raw = calloc(FK_SIZE, 1);
++    if (raw == 0)
++        return -1;
++    fake_build(raw, FK_NEEDED_MAX);
++    Elf e = {0};
++    u8[:] img = {raw, FK_SIZE};
++    x64.elf.parse_into(&e, img) catch ex {
++        if (ex.id != (int)NEEDED)
++            return -2;
++        if (ex.msg == 0 || strstr(ex.msg, want) == 0)
++            return -3;
++        return 0;
++    };
++    return -4;
++}
++
+ /* Build-id length for one synthetic image (0..64), or -1 when the image does
+  * not parse. At most 64 bytes are copied into out. */
+ static int fake_build_id(int knob, u8 *out)
+@@ -2699,9 +2765,9 @@
+     got = fake_parse_code(FK_DYN_MAX);
+     if (got != (int)x64.elf.TOO_MANY)
+         return err(14, "more than DYN_MAX entries must be TOO_MANY");
+-    got = fake_parse_code(FK_NEEDED_MAX);
+-    if (got != (int)x64.elf.NEEDED)
+-        return err(15, "more than NEEDED_MAX entries must be NEEDED");
++    got = fake_needed_refusal();
++    if (got != 0)
++        return err(15, "NEEDED_MAX + 1 DT_NEEDED entries must be refused by name");
+     got = fake_parse_code(FK_NEEDED_PAST);
+     if (got != (int)x64.elf.NEEDED)
+         return err(16, "a DT_NEEDED offset past .dynstr must be NEEDED");
+--- a/src/x64/link.c6
++++ b/src/x64/link.c6
+@@ -70,7 +70,17 @@
+      * D3 S2 size; a real dynamic program (a nodejs closure) is larger, so the
+      * ceiling is 64 -- a bound, not "unlimited", because the module table is
+      * a fixed array in a freestanding binary and every row is one soft-MMU
+-     * window. */
++     * window.
++     *
++     * It is also x64.elf's NEEDED_MAX (S6h): the per-module DT_NEEDED ceiling
++     * is the module table's capacity, because a DT_NEEDED name that resolves
++     * adds exactly one row to this table, so a longer list could only repeat a
++     * name it already asked for. That number lives in x64.elf (the reader has
++     * to refuse a hostile PT_DYNAMIC before this module sees it, and x64.elf
++     * cannot import x64.link), so the agreement is enforced rather than
++     * assumed: the _Static_assert below refuses a drift at build time and
++     * src/main.c6's geometry preflight refuses one by name, with both
++     * numbers. */
+     MODULE_MAX = 64,
+     MODULE_BASE = 268435456,        /* 0x10000000, slot 0 */
+     /* The *minimum* stride between two ET_DYN module bases. A module whose
+@@ -131,6 +141,17 @@
+     STV_PROTECTED = 3,
+ };
+ 
++/* S6h: x64.elf's per-module DT_NEEDED ceiling and this module's module table
++ * are the same number -- one resolved DT_NEEDED name is one module row -- and
++ * a drift between them would be a silent truncation (a module could name more
++ * dependencies than the table can hold, or Module.needed_names would be wider
++ * than the closure). x64.elf cannot import x64.link, so the agreement is
++ * checked here, where both numbers are visible: it fails the build, not a
++ * lift. src/main.c6 repeats it at run time as a named refusal with both
++ * numbers, the same way W_MAX_MODULES/MODULE_MAX is checked. */
++_Static_assert((u32)NEEDED_MAX == (u32)MODULE_MAX,
++               "x64.elf's NEEDED_MAX must equal x64.link's MODULE_MAX");
++
+ /* x86-64 relocation types this linker knows by name (System V ABI, ELF64).
+  * Types outside the M2 support matrix are still named so the error is useful. */
+ enum LinkReloc {
+--- a/src/x64/link/model.c6
++++ b/src/x64/link/model.c6
+@@ -359,6 +359,12 @@
+     m->nneeded_names = 0;
+     if (elf->has_dyn) {
+         u32 k = 0;
++        /* Both bounds are the same constant, and x64.elf refuses a file with
++         * more than NEEDED_MAX DT_NEEDED entries before this module sees it
++         * (S6h), so the second clause is the array's own width and never
++         * truncates: a module's whole dependency list is copied, name by
++         * name. That is what keeps Module.needed_names and x64.elf's ceiling
++         * from being two numbers that can drift apart. */
+         while (k < elf->dyn.nneeded && k < (u32)NEEDED_MAX) {
+             char *s = x64.elf.dynstr_at(elf, elf->dyn.needed[k]) catch ex {
+                 return err(ex.id, ex.msg == 0 ? "cannot read DT_NEEDED" : ex.msg);
+--- a/src/x64/link/tests.c6
++++ b/src/x64/link/tests.c6
+@@ -228,6 +228,11 @@
+         (u32)RELOC != (u32)UNDEF + 1 || (u32)IFUNC != (u32)RELOC + 1 ||
+         (u32)TOO_MANY != (u32)IFUNC + 1)
+         return err(10, "error ids stay consecutive");
++    /* S6h: the per-module DT_NEEDED ceiling is the module table's capacity.
++     * x64.link's own _Static_assert refuses a drift at build time; this pins
++     * the number the two halves are asserted to agree on. */
++    if ((u32)NEEDED_MAX != (u32)MODULE_MAX)
++        return err(11, "NEEDED_MAX must equal MODULE_MAX");
+ }
+ 
+ test "link 输入、去重与 ET_EXEC 拒绝" {
+@@ -289,6 +294,49 @@
+         return err(3, "the rejected module is not appended");
+ }
+ 
++/* S6h: ONE module with 17 DT_NEEDED entries -- node's main-program shape and
++ * one over the old 16 ceiling. This is the fan-out counterpart of the
++ * 18-module chain in tests/run.sh's M2 L18: there every module declared
++ * exactly one dependency, so the per-module ceiling was never reached. Here
++ * one module declares 17, so the ceiling itself is what is under test.
++ *
++ * x64.elf now refuses only at NEEDED_MAX (64) and Module.needed_names is the
++ * same width, so link_add_input must keep all 17 names in file order -- a
++ * 16-wide table would have dropped the 17th silently, because the copy loop's
++ * cap *was* the array. The names are distinct so a drop, a reorder or a
++ * duplicate all show up as a name mismatch. */
++test "link 一个模块 17 条 DT_NEEDED 全部保留" {
++    Linker lk = {0};
++    Elf main_elf = {0};
++    Elf lib = {0};
++    u8 raw[512] = {0};
++    Segment seg = {0};
++    char want[17][16] = {0};
++    link_init(&lk);
++    t_elf(&main_elf, (u16)ET_EXEC, 0x400000, 0x1000);
++    try t_add(&lk, &main_elf, "/x/main_needed17", 0);
++    t_elf(&lib, (u16)ET_DYN, 0x1000, 0x1000);
++    t_dyn(&lib, raw, sizeof(raw), &seg);
++    u32 off = 1;
++    u32 i = 0;
++    while (i < 17) {
++        snprintf(want[i], 16, "libs6h%u.so", (unsigned)i);
++        lib.dyn.needed[i] = (u64)off;
++        off = t_str(raw, off, want[i]);
++        i++;
++    }
++    lib.dyn.nneeded = 17;
++    try t_add(&lk, &lib, "/x/libs6h0.so", 0);
++    if (lk.mods[1].nneeded_names != 17)
++        return err(1, "all 17 DT_NEEDED names are kept");
++    i = 0;
++    while (i < 17) {
++        if (strcmp(lk.mods[1].needed_names[i], want[i]) != 0)
++            return err(2, "the 17 names are kept in file order");
++        i++;
++    }
++}
++
+ test "link SONAME 命名与冲突" {
+     Linker lk = {0};
+     Elf main_elf = {0};
+--- a/src/main.c6
++++ b/src/main.c6
+@@ -1695,6 +1695,20 @@
+                 (unsigned)(u32)W_MAX_MODULES, (unsigned)(u32)MODULE_MAX);
+         return 1;
+     }
++    /* S6h: the same agreement for the per-module DT_NEEDED ceiling. x64.elf's
++     * NEEDED_MAX is the module table's capacity (one resolved DT_NEEDED name
++     * is one module row), and x64.link already asserts it at build time; this
++     * is the run-time half, with both numbers, for a binary whose two halves
++     * were built from different trees. A larger NEEDED_MAX would let a module
++     * name dependencies the closure cannot hold; a smaller one would refuse a
++     * program that fits. */
++    if ((u32)NEEDED_MAX != (u32)MODULE_MAX) {
++        fprintf(stderr,
++                "x64lang: d3: needed geometry disagrees: x64.elf's NEEDED_MAX "
++                "is %u but x64.link's MODULE_MAX is %u\n",
++                (unsigned)(u32)NEEDED_MAX, (unsigned)(u32)MODULE_MAX);
++        return 1;
++    }
+     if (lk->nmod > (u32)W_MAX_MODULES) {
+         fprintf(stderr,
+                 "x64lang: d3: the program has %u modules but the direct "
+--- a/tests/run.sh
++++ b/tests/run.sh
+@@ -6839,6 +6839,187 @@
+     bad "s6b big: cannot build the 20 MiB fixtures"
+ fi
+ 
++# --- M2 L19 (S6h): one module with 17 DT_NEEDED entries ---------------------
++# docs/x64lang-direct-d3-plan.md 9f.14. NEEDED_MAX was 16 and the alpine:3.22
++# `node` main program declares 17, so the whole 20-module closure stopped at
++# parse time: `more DT_NEEDED entries than NEEDED_MAX at 0x00000000034fa2b0`.
++# L18 above is the *closure* shape (18 modules, exactly one DT_NEEDED each, so
++# the per-module ceiling is never reached); this leg is the *fan-out* shape --
++# ONE module with 17 DT_NEEDED entries -- which is what node has and the only
++# shape that can reach the per-module ceiling at all.
++#
++# What this leg proves, in the order the lifter runs:
++#   * the fixture really is that shape: readelf counts 17 (NEEDED) rows in the
++#     main program's PT_DYNAMIC, and the native run exits 42 only when all 17
++#     edges resolve and all 17 stubs are callable (fn sum == 17).
++#   * link/plan/lift: the lifter links 18 modules (main + 17 stubs), plans the
++#     program (`plan=`), and emits 24 window rows (5 process + 1 scratch + 18
++#     module rows) with unsupported_insns=0. Under the old ceiling this file
++#     was refused before any of that.
++#   * boot: the direct image calls all 17 stubs and exits 42.
++#   * the ceiling still exists and refuses by name: a second program with
++#     NEEDED_MAX + 1 = 65 DT_NEEDED entries is refused with the bound in the
++#     message -- never truncated to the first 64.
++say "M2 L19: one module with 17 DT_NEEDED entries plans, lifts and boots (S6h)"
++S6HFIX="$FIXTURES/s6h"
++lock rm -rf "$S6HFIX"
++lock mkdir -p "$S6HFIX"
++
++# 17 stub DSOs, one exported function each. --no-as-needed at link time is what
++# makes the main program record all 17 as DT_NEEDED (the default --as-needed
++# drops a library nothing references).
++s6h_ok=1
++s6h_i=0
++while [ "$s6h_i" -lt 17 ]; do
++    printf 'long g%s(void){ return 1; }\n' "$s6h_i" > "$S6HFIX/s6h$s6h_i.c"
++    if ! lock "$GCC" -shared -fPIC -O1 -nostdlib -Wl,-z,nopack-relative-relocs \
++            -Wl,-soname,libs6h$s6h_i.so "$S6HFIX/s6h$s6h_i.c" \
++            -o "$S6HFIX/libs6h$s6h_i.so"; then
++        s6h_ok=0
++        bad "s6h: cannot build stub DSO libs6h$s6h_i.so"
++    fi
++    s6h_i=$((s6h_i + 1))
++done
++
++if [ "$s6h_ok" -eq 1 ]; then
++    {
++        s6h_i=0
++        while [ "$s6h_i" -lt 17 ]; do
++            printf 'long g%s(void);\n' "$s6h_i"
++            s6h_i=$((s6h_i + 1))
++        done
++        printf 'void _start(void){ long r = 0'
++        s6h_i=0
++        while [ "$s6h_i" -lt 17 ]; do
++            printf ' + g%s()' "$s6h_i"
++            s6h_i=$((s6h_i + 1))
++        done
++        printf ';\n    __asm__ volatile("syscall" : : "a"(60), "D"(r == 17 ? 42 : 1)); }\n'
++    } > "$S6HFIX/s6h_needed.c"
++    s6h_libs=""
++    s6h_i=0
++    while [ "$s6h_i" -lt 17 ]; do
++        s6h_libs="$s6h_libs -ls6h$s6h_i"
++        s6h_i=$((s6h_i + 1))
++    done
++    # shellcheck disable=SC2086 # the -l list is intentionally word-split
++    if ! lock "$GCC" -pie -O1 -nostdlib -Wl,-e,_start -Wl,-z,nopack-relative-relocs \
++            -Wl,--unresolved-symbols=ignore-all -Wl,-rpath,\$ORIGIN -L"$S6HFIX" \
++            "$S6HFIX/s6h_needed.c" -o "$S6HFIX/s6h_needed" -Wl,--emit-relocs \
++            -Wl,--no-as-needed $s6h_libs; then
++        s6h_ok=0
++        bad "s6h: cannot link the 17-DT_NEEDED program"
++    fi
++fi
++
++if [ "$s6h_ok" -eq 1 ]; then
++    s6h_need=$(readelf -dW "$S6HFIX/s6h_needed" | grep -c '(NEEDED)')
++    if [ "$s6h_need" = 17 ]; then
++        ok "s6h: the fixture's main program declares 17 DT_NEEDED entries (old ceiling: 16)"
++    else
++        s6h_ok=0
++        bad "s6h: the fixture declares $s6h_need DT_NEEDED entries, want 17"
++    fi
++fi
++
++if [ "$s6h_ok" -eq 1 ]; then
++    s6h_native=0
++    lock env LD_LIBRARY_PATH="$S6HFIX" "$S6HFIX/s6h_needed" >/dev/null 2>&1 \
++        || s6h_native=$?
++    if [ "$s6h_native" -eq 42 ]; then
++        ok "s6h: the native 17-DT_NEEDED program exits 42"
++    else
++        bad "s6h: the native 17-DT_NEEDED program exits $s6h_native, want 42"
++    fi
++    s6h_args=""
++    s6h_i=0
++    while [ "$s6h_i" -lt 17 ]; do
++        s6h_args="$s6h_args --lib $S6HFIX/libs6h$s6h_i.so"
++        s6h_i=$((s6h_i + 1))
++    done
++    s6h_out="$D2OUT/s6h.needed"
++    # shellcheck disable=SC2086 # the --lib list is intentionally word-split
++    if lock ./"$BUILD/x64lang" "$S6HFIX/s6h_needed" $s6h_args --soft-mmu \
++            --backend=direct -o "$s6h_out.wasm" --stats \
++            >"$s6h_out.emit.out" 2>"$s6h_out.emit.err"; then
++        if grep -qE "$d2_stats_re" "$s6h_out.emit.err"; then
++            s6h_mods=$(sed -n 's/.* modules=\([0-9][0-9]*\) .*/\1/p' \
++                "$s6h_out.emit.err" | tail -1)
++            s6h_wins=$(sed -n 's/.* windows=\([0-9][0-9]*\) .*/\1/p' \
++                "$s6h_out.emit.err" | tail -1)
++            s6h_plan=$(sed -n 's/.* plan=\([0-9][0-9]*\) .*/\1/p' \
++                "$s6h_out.emit.err" | tail -1)
++            if [ "$s6h_mods" = 18 ] && [ "$s6h_wins" = 24 ] && [ -n "$s6h_plan" ]; then
++                ok "s6h: 18 modules linked and planned (main + 17 stubs)," \
++                    "plan=$s6h_plan windows=$s6h_wins, $(wc -c <"$s6h_out.wasm") bytes"
++            else
++                bad "s6h: modules=$s6h_mods windows=$s6h_wins, want 18/24"
++            fi
++        else
++            cat "$s6h_out.emit.err"
++            bad "s6h: no unsupported_insns=0 stats line"
++        fi
++        if lock "$NODE" tests/direct_host.mjs "$s6h_out.wasm" --expect-exit 42 \
++                --save-out "$s6h_out.direct.out" >"$s6h_out.host.log" 2>&1; then
++            ok "s6h: the 17-DT_NEEDED direct image called all 17 stubs and exited 42"
++        else
++            cat "$s6h_out.host.log"
++            bad "s6h: the 17-DT_NEEDED direct image did not exit 42"
++        fi
++    else
++        cat "$s6h_out.emit.err"
++        bad "s6h: --backend=direct refused the 17-DT_NEEDED program"
++    fi
++fi
++
++# The ceiling still exists, and it refuses by name with the number. 65 DT_NEEDED
++# entries is NEEDED_MAX + 1, so the program cannot be lifted at all -- the
++# refusal has to happen at parse time, naming the bound, rather than quietly
++# linking the first 64.
++if [ "$s6h_ok" -eq 1 ]; then
++    s6h_i=17
++    while [ "$s6h_i" -lt 65 ]; do
++        printf 'long h%s(void){ return 0; }\n' "$s6h_i" > "$S6HFIX/s6h$s6h_i.c"
++        if ! lock "$GCC" -shared -fPIC -O1 -nostdlib -Wl,-z,nopack-relative-relocs \
++                -Wl,-soname,libs6h$s6h_i.so "$S6HFIX/s6h$s6h_i.c" \
++                -o "$S6HFIX/libs6h$s6h_i.so"; then
++            s6h_ok=0
++            bad "s6h: cannot build stub DSO libs6h$s6h_i.so"
++        fi
++        s6h_i=$((s6h_i + 1))
++    done
++fi
++
++if [ "$s6h_ok" -eq 1 ]; then
++    s6h_over_libs=""
++    s6h_i=0
++    while [ "$s6h_i" -lt 65 ]; do
++        s6h_over_libs="$s6h_over_libs -ls6h$s6h_i"
++        s6h_i=$((s6h_i + 1))
++    done
++    # shellcheck disable=SC2086 # the -l list is intentionally word-split
++    if lock "$GCC" -pie -O1 -nostdlib -Wl,-e,_start -Wl,-z,nopack-relative-relocs \
++            -Wl,--unresolved-symbols=ignore-all -Wl,-rpath,\$ORIGIN -L"$S6HFIX" \
++            "$S6HFIX/s6h_needed.c" -o "$S6HFIX/s6h_over" -Wl,--no-as-needed \
++            $s6h_over_libs; then
++        s6h_over_need=$(readelf -dW "$S6HFIX/s6h_over" | grep -c '(NEEDED)')
++        s6h_over_out="$D2OUT/s6h.over"
++        if lock ./"$BUILD/x64lang" "$S6HFIX/s6h_over" --soft-mmu --backend=direct \
++                -o "$s6h_over_out.wasm" >"$s6h_over_out.emit.out" \
++                2>"$s6h_over_out.emit.err"; then
++            bad "s6h over: $s6h_over_need DT_NEEDED entries were accepted (the ceiling is gone)"
++        elif grep -q 'NEEDED_MAX (64)' "$s6h_over_out.emit.err"; then
++            ok "s6h over: $s6h_over_need DT_NEEDED entries refused by name:" \
++                "$(sed -n '1p' "$s6h_over_out.emit.err")"
++        else
++            cat "$s6h_over_out.emit.err"
++            bad "s6h over: the refusal does not name NEEDED_MAX (64)"
++        fi
++    else
++        bad "s6h over: cannot link the 65-DT_NEEDED program"
++    fi
++fi
++
+ # M3 legs (docs/m3-design.md §8.1-§8.6, §10 M3-A). The M1 legs above are
+ # unchanged and the M2 legs above are unchanged: every new failure also sets
+ # FAILED=1, so M3 cannot pass while M1 or M2 is red.

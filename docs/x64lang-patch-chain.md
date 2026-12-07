@@ -228,6 +228,52 @@ bytes at 0x… is longer than NAME_MAX (4096)`，`parse_syms` 也不再把这个
 205 → 206（后两者是同一个导入闭包效应），decode 143 与 lift 512 不变；405/405、
 docker 29/29 与 guest 130 checks 全不动。
 
+第 35 片是 `d3-s6h-needed-limit`（S6h：每模块 `DT_NEEDED` 上限就是模块表容量，见
+`docs/x64lang-direct-d3-plan.md` 9f.14），零 offset、零 fuzz 接在
+`d3-s6g-long-names` 之后，碰 6 个文件：`src/x64/elf.c6`、`src/x64/link.c6`、
+`src/x64/link/model.c6`、`src/x64/link/tests.c6`、`src/main.c6`、`tests/run.sh`。
+它与前 34 片的分界：**没有动解码器、没有动下降表、没有动块模型，也没有动发射**
+——它只回答"一个模块能声明多少个依赖"。`NEEDED_MAX` 不是挑的数：一个解析成功的
+`DT_NEEDED` 名字**恰好**往 `x64.link` 的定长 `MODULE_MAX` 表加一行，所以
+`NEEDED_MAX == MODULE_MAX == 64`，而这条等式是**绑起来**的而不是互相信任：`x64.link`
+带 `_Static_assert((u32)NEEDED_MAX == (u32)MODULE_MAX)`（漂移编译不过；断言住在这一侧
+是因为依赖是单向的——`x64.link` import `x64.elf`，反过来不成立），`src/main.c6` 的几何
+预检在运行期再查一遍并**打出两个数字**（`x64lang: d3: needed geometry disagrees: …`），
+拒绝报文本身也从"没有数字的上限"改成 `more DT_NEEDED entries than NEEDED_MAX (64)`
+（`needed_too_many()`，静态缓冲，因为 `err()` 保留指针）——没有数字的报文正是 node 那条
+拒绝当时不可行动的原因，和 S6g 给 `NAME_MAX` 加两个数字同一个道理。同一条上限的其它
+挂点逐个交代过：`Dynamic.needed[NEEDED_MAX]` 与 `Module.needed`/`needed_names` 跟着常量
+走（`Module` 2,408 → **7,208** B、`Linker` 160,848 → **468,048** B，即 `MODULE_MAX = 64`
+行共 **+307,200** B；`Elf.dyn.needed` 每 `Elf` 128 → 512 B），`link/model.c6` 的
+`k < NEEDED_MAX` 子句现在**可证**就是数组自己的宽度、永不截断，依赖遍历**没有深度界**
+可抬（`link/deps.c6` 是在 `queue[MODULE_MAX]` 上的 BFS，界是模块数；
+`tools/x64-docker-dynamic.mjs` 的 `MAX_WALK_DEPTH` 是 rootfs **目录**深度、无关、未碰），
+resolver 的 `describePlan()` 报的是 `modules: N/64` 与每模块 256 MiB，没有 per-module 的
+`DT_NEEDED` 概念。**全部是几何，不是产物**：静态四组旗标 `38,923,663` /
+`42,215,441`（`43f6c48a…`）/ `38,992,925` / `42,291,912` B、真实对 `33,377,179`
+（`74047c88…`）与 `33,377,167`（`ffd99df0…`）、uya-agent `95,687,817` B / `be1007db…`
+全部与第 34 片 `cmp` 逐字节相同。能证明这一片的是 `tests/run.sh` 的 M2 L19：
+**一个**模块 17 条 `DT_NEEDED` 的**扇出**形状（L18 是 18 模块闭包、每模块恰好一条，
+永远碰不到 per-module 上限）——`readelf -dW` 数出 17、原生 exit 42、
+`modules=18 windows=24 plan=18 unsupported_insns=0`、direct 镜像 boot 后 exit 42；
+第二个程序 65 条（`NEEDED_MAX + 1`）必须被 `NEEDED_MAX (64)` **按名字**拒绝，绝不静默
+截断——以及两条单测（`link` 新增"一个模块 17 条 `DT_NEEDED` 全部保留"，55 → 56；
+`elf` 的越界腿改成 `NEEDED_MAX + 1` 条并断言报文**带数字**，期望文本由 `NEEDED_MAX`
+现格式化，跟着上限走）。node 的 `NEEDED_MAX` 拒绝消失，露出来的下一道墙是
+**`RELOC_MAX`**：`more relocation entries than RELOC_MAX at 0x0000000003486400`，那个地址是
+`DT_RELR` 展开后的 slot **#8192**（第 8,193 行），`parse_relocs()` 在 `relr_decode()` 的
+计数遍撞上；主程序要 2,287 条 `DT_RELA` + 1 条 `DT_JMPREL` + **57,529** 条 `DT_RELR` =
+**59,817** 行，是 `RELOC_MAX = 8192` 的 **7.3 倍**。这也**修正了第 34 片的排序**：
+`DT_SYMBOLIC` 在**库**上（5/20 模块），主模块先解析，所以 `RELOC_MAX` 先把整机拦住，
+任何库的 `PT_DYNAMIC` 都还没被读——顺序是 `NEEDED_MAX` → `RELOC_MAX` → `DT_SYMBOLIC` →
+多模块 `PT_TLS` → 版本化符号，后四道墙**都不在本片修**。单元测试 elf 21、link 55 → 56、
+decode 143、lift 512、`wasm/module` 206 全 0 失败；405/405、docker 29/29 与 guest
+130 checks 全不动。补丁在全新 `/tmp/v6g` 副本上 `patch -p1 -F0` 干净（6 个文件、零
+offset、零 fuzz、无 reject），应用后的 6 个文件与施工树逐字节相同，`rm -rf build &&
+sh build.sh` 得 **25,941,416** B / sha256
+`d965d91b44cb33ef955eedc9650e675cc553d9ccfe8c3e187ad033288402743f`（与施工树的
+`build/x64lang` 逐字节相同）。
+
 ## 2. 构建
 
 ```sh
