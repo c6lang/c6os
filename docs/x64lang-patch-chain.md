@@ -19,9 +19,10 @@ d3-s5b-lea-reach      d3-s5c-loader-seed    d3-s5d-relative-reach
 d3-s5e-tcb-rest       d3-s4b-fyl2x          d3-s5f-push-mem
 d3-s4a2-exact         d3-s5g-cmov-width     d3-s4b2-fyl2xp1-singular
 d3-s5f-value-names    d3-s5f2-setjmp-continuation
+d3-s6-ifunc-irelative
 ```
 
-**这 26 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+**这 27 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
 `signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
 不要按文件名排序一股脑地贴。
 
@@ -51,6 +52,15 @@ d3-s5f-value-names    d3-s5f2-setjmp-continuation
 `reachable 4159 / plan 4192 / direct_functions 4159` 前后相同）。代价是那个守卫，所以
 **静态单模块产物这一片动了**（`+11,474 B`），见 §3。
 
+第 27 片是 `d3-s6-ifunc-irelative`（S6：IRELATIVE 槽由它的解析器在 guest 里跑出来，
+见 `docs/x64lang-direct-d3-plan.md` 9f.6），同样零 offset、零 fuzz（`patch -p1 -F0`
+十份文件全部干净应用，重出的树与原树逐字节相同），碰 `src/x64/lift/driver.c6`、
+`initfini.c6`、`relocs.c6`、`dispatch.c6`、`src/main.c6`、`src/x64/wasm/module.c6`、
+`lower.c6`、`blocks.c6`、`tests/fixtures/ifunc.c`、`tests/run.sh`（`M2 L17`）。
+它与前 26 片的分界：**只对带 IRELATIVE 行的程序发字节**。真实对（alpine busybox+musl）
+里 0 行 IRELATIVE，产物与第 26 片逐字节相同；静态 busybox 也是 0 行，所以
+**静态单模块产物这一片一位没动**（`42,215,441` B / `43f6c48a…`），见 §3。
+
 ## 2. 构建
 
 ```sh
@@ -77,6 +87,10 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
 - **S5f**（`wl_push` 读序）只改语义，大小与 `--stats`/`--list` 不变 —— sha 变是重排。
 - **S5g**（`cmovcc` 两臂都写）是真改了发射：`+1,854` B，可以逐笔对上（526 个 cmov
   站点：313 r32 / 213 r64、361 个函数、643 次调用、618 个 3 字节站点）。
+- **S6**（IRELATIVE 在 guest 里跑解析器）**两个钉值都不该变**：静态 busybox 与
+  alpine 那一对里 IRELATIVE 行都是 0，`wm_body_ifuncs` 在没有 IFUNC 行时一句不发，
+  `wl_call_ifunc` 也不会被选中（没有 kind 1 的槽）。实测 `42,215,441` B / `43f6c48a…`
+  与第 26 片相同，真实对 `bytes=33,377,167` 逐字节相同。
 - **S4b2**（`fyl2xp1` 的 `x = -1` 分支）**静态侧一个字都不该变**：`objdump -d` 里静态
   busybox 的 `fyl2xp1` 站点数为 0，所以静态产物仍是 `42,203,967` B / `45e9b643…`。
   这一片若让静态 sha 动了，说明改到了别的路径，是真回归。

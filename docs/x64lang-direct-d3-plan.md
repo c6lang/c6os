@@ -1358,6 +1358,124 @@ musl mallocng 的断言上（`reason 5`，`0x11045a93`），fixture 则是 `reas
   检查只在"该体真的可能被展开"时发射，那需要 `module.c6` 把 `nmod`/命名信息交给
   `WLower`，属于下一片的事。
 
+### 9f.6 IRELATIVE/IFUNC 在 direct 后端（`d3-s6-ifunc-irelative`，S6）
+
+补丁是 `tools/x64lang/patches/d3-s6-ifunc-irelative.patch`，接在
+`d3-s5f2-setjmp-continuation` 之后（本链第 27 片，零 offset、零 fuzz，10 个文件）：
+`src/x64/lift/driver.c6`（+39，计划里的 IFUNC 行 `PlanIfunc`）、
+`src/x64/lift/initfini.c6`（+71 −7，解析器候选表 `lf_ifunc_cand_add`）、
+`src/x64/lift/relocs.c6`（+60 −16，IRELATIVE 行不再是拒绝）、
+`src/x64/lift/dispatch.c6`（+13 −2，释放计划行）、
+`src/main.c6`（+44，plan → `WLoad` 的拷贝）、
+`src/x64/wasm/module.c6`（+232 −19，wrapper 里跑解析器 + 可达性播种）、
+`src/x64/wasm/lower.c6`（+73 −8，穿过 `.plt` 桩的调用）、
+`src/x64/wasm/blocks.c6`（+13，穿过桩的尾跳）、
+`tests/fixtures/ifunc.c`（+13，`IFUNC_MODE=4`）、
+`tests/run.sh`（`M2 L17`，+95）。web 适配器、goal 闸与既有补丁都没碰。
+
+#### 墙在哪
+
+```
+x64lang: /home/winger/.local/bin/uya-agent: uya-agent: R_X86_64_IRELATIVE at
+  0x0000000000aac0b0 (resolver at 0x00000000008be180): the direct backend
+  runs no IFUNC resolver, so the slot has no value yet (the IR chain fills it
+  from @x64_apply_ifuncs)
+```
+
+`R_X86_64_IRELATIVE`（类型 37）的行不命名值：`r_offset` 是 GOT 槽，`r_addend` 是
+**解析器地址**，槽里该放什么只有跑完那个 guest 函数才知道。uya-agent 里有 23 行，全在
+`.rela.plt` 的 `0xaac000`–`0xaac0b0`：glibc 的 `strcpy`/`strcspn`/`strcasecmp_l` 家族，
+每一族背后是 AVX2/EVEX/SSE2 几个实现，解析器（`8be180 strcpy_ifunc` 113 B、
+`8be200 strcspn_ifunc` 26 B）的体就是 `test`/`lea`/`cmove`/`ret`。
+
+IR 链早就答了这张表：`@x64_apply_ifuncs`（`x64/lift/relocs.c6`）在
+`@x64_apply_relocs` 之后、入口之前，用 `@__x64_call` 逐个调解析器，把 `%rax` 存回槽。
+direct 后端（产品路径，也是唯一不需要 LLVM 的那条）没有对应物，所以整个构建停在第一行。
+
+#### 规则：三段，与 IR 链同形
+
+1. **计划带行**。`lf_collect_ifuncs` 本来就把 slot/resolver/所属模块记进 `Ifunc` 行
+   （IR 侧的 dispatcher 要用）；这些行现在也跨过 lifter/backend 边界，成为
+   `WLoad.ifuncs`——与 `WReloc`/`WCopy`/`WPlt` 同一种普通数组，wasm 那侧不认识任何
+   lifter 类型。`lf_ifunc_candidates` 同时把解析器体里能返回的地址记成一条扁平候选表
+   （`WLoad.cands`），那是"解析出来的目标要有体可落"的来源。
+2. **wrapper 跑它们**。`wm_body_ifuncs`（`module.c6`）在 loader 该跑的位置发射：在
+   `wm_body_load_time`（重定位行）之后、`call <entry>` 之前，与 IR 链的
+   `@x64_apply_relocs → @x64_apply_ifuncs → 入口` 同序。每行一次 guest 调用——就是
+   解析器自己的 wasm 体——跑在**清零的暂存状态**上：rsp 指向初始栈顶（解析器可以 push、
+   可以建帧，它的 `ret` 正好把那 8 字节弹回去，所以每次调用前重设），`WG_EXPECT=0`
+   让它的序言按宿主帧处理、`ret` 正常返回，`WG_PENDING`/`WG_DF` 先清零，免得前一个解析器
+   的残留把下一个从内部块起跑。返回值 `%rax`（SysV，也就是溢出状态块第一个字）经
+   `wm_slot_host` 写进槽——和重定位行用同一个 guest→linear 映射。解析器若被计划
+   `skip`，是**具名拒绝**（"the IFUNC resolver at 0x… has no body in this build"），
+   不是猜一个地址。
+3. **`.plt` 桩不再是拒绝**。槽是 IRELATIVE 的桩过去在 `wl_branch_slot`（kind 1）报
+   "whose value only the guest resolver produces"。现在 `call <stub>` 先用 `wl_load`
+   把槽读出来，再按值分派，走的正是 `call *%r/m` 那条路（`wl_call_ifunc` →
+   `wl_call_via_tmp2` → `wl_slot_of_target` → `call_indirect`，同一套调用帧、同一个
+   表、同一条 reason-4 守卫），尾跳 `jmp <stub>`（uya-agent 的 `__memcpy_chk` 形状）
+   走 `wl_dispatch_miss` 的同一落地。被调方分不出这三种转移。
+
+#### 值决定，候选只是提示
+
+解析器返回什么，槽里就是什么：没有任何"lift 期就把答案写死"的路径，也没有按名字特判
+libc 的 memcpy 家族、更没有按地址匹配。一个没有 body 拥有的地址仍然落回 reason-4 的
+trap——这正是 IR dispatcher 对同一个值的回答。候选表只影响**哪些体存在**：某个候选这个
+模块根本 lift 不了（模型 CPU 不上报 AVX2 时解析器的 CPUID 分支永远不会选中的 AVX2 实现），
+就以"提示"身份丢掉（`WFnState.hint`），那次调用保持 trap；而同一地址若被真实代码命名，
+依旧是硬拒绝。
+
+#### 数字（全部 `--backend=direct`）
+
+| 腿 | 之前 | 之后 |
+|---|---|---|
+| `ifunc`（`IFUNC_MODE=1`） | lift 拒绝（`plts=1` 的 kind 1） | `6,848` B、exit 0、`1` |
+| `ifunc2`（`IFUNC_MODE=2`） | 同上 | `6,848` B、exit 0、`2` |
+| `ifunc_tail`（尾跳桩） | 同上 | `8,072` B、exit 0、`1` |
+| `ifunc_data`（模式 4，返回 `.data` 地址） | — | `5,020` B、`reason 4` trap（exit 132） |
+| `ifunc_skip`（模式 3，返回 VEX 实现） | — | `6,999` B、`reason 4` trap（exit 132） |
+
+`ifunc` 与 `ifunc2` 是同一个程序、同一个槽、同一个解析器体，只有 `pick()` 走的分支不同：
+`1` 和 `2` 同时成立，槽就不可能是 lift 期常量。`*_oracle` 那对（在 C 里自己走
+`.rela.plt`）打出的字节与之逐字节相同。
+
+真实对（alpine:3.22 的 busybox + `libc.musl-x86_64.so.1`，`--lift-all`）**逐字节不变**：
+`echo hello` 6 B、`--list` 2,031 B、`sh -c 'echo hi'` `hi\n`，三条都 exit 0，
+`bytes=33,377,167`/`plts=7` 与第 26 片相同——那一对里没有 IRELATIVE 行，`wm_body_ifuncs`
+一个字节都不发。
+
+静态单模块产物**不动**：`/tmp/bb_static --argv busybox,--list --soft-mmu` 仍是
+`42,215,441` B、sha `43f6c48a…`（静态 busybox 里 IRELATIVE 0 行；没有 IFUNC 行的构建在
+`wm_body_ifuncs` 的第一句就返回，`wl_call_via_tmp2` 的重构也是同字节）。405 applet 语料
+`405/405`、`mismatched 0`（24.7 s，jobs=8）；十项单测不动（`wasm/module 186`、`lift 512`、
+`decode 129`、`link 52`、`elf 20`、`blocks 13`、`lower 4`、`encode 4`、`flags 9`、`alu 23`，
+全 0 failure）。
+
+**uya-agent 本身还没 lift 过**：IRELATIVE 那道拒绝消失了，下一个具名拒绝是
+`unsupported opcode at 0x000000000089899d [c5]`——同一次 IFUNC 走查带进来的 VEX 体
+（`jrcxz` 那个候选则按"提示"丢掉了）。那是解码器的缺口（VEX/`jrcxz`），不是本片的边界，
+所以判据 2 的 `--version` boot 也没有到达。
+
+#### fixture（`M2 L17`）
+
+正腿 `ifunc`/`ifunc2`/`ifunc_tail`（上面三行），负腿两条，都用 `tests/run.sh` 里现成的
+`build_fixture`：`ifunc_data` 是 `IFUNC_MODE=4`，解析器返回 `&ifunc_mode`（一个合法但
+不是代码的 IRELATIVE 答案），`ifunc_skip` 是既有的 VEX 候选腿。两条都必须
+`unsupported_insns=0` 地 lift 成功（拒绝发生在运行期，和 IR 链一致），然后那次经由槽的
+调用是 reason-4 的 trap。`plts=1` 钉住桩已经被计划认领，`bytes` 钉住体没有被猜出来。
+
+#### 剩下的
+
+- **函数指针持有桩地址**仍是 reason-4 的 trap（`tests/fixtures/ifunc_ptr.c` 的
+  `call *fnptr`，direct 侧在 `0x40104a` 报 reason 4）。IR 链靠 `PltAlias` 合成一个
+  "读槽再尾跳"的 thunk 覆盖它；direct 侧要让桩地址成为表里的一员，就得给每个 IRELATIVE
+  桩合成一个体，那是下一片的事（glibc 的 `__add_to_environ` 就是这种形状）。
+- uya-agent 的下两道墙都是解码器：`c5`（VEX）与 `e3`（`jrcxz`），落在
+  glibc 的 AVX2 字符串实现里，属于 `decode.c6` 的可 lift 指令集合。
+- 解析器跑在初始栈顶的暂存状态上，所以它若真的用栈（目前 glibc 的 ifunc 解析器都是
+  纯 `test`/`lea`/`cmove`/`ret`），用掉的是程序自己的初始栈；要隔离得给 wrapper 一段
+  独立的解析器栈，与"每个独立调用帧"是同一件事，留给需要它的那片。
+
 ## 10. D5 step 0 实测（`tools/x64lang/patches/d5-s0-data-carve.patch`，基线 `51efc9f` + S1 + S2 + S3 + S4 + S4a）
 
 编号照 §2.2 的优化清单：本节就是那份清单的**第 0 项**——"data 段不重发 `.text`"。

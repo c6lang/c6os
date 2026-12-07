@@ -1,0 +1,1114 @@
+# x64lang S6: an R_X86_64_IRELATIVE slot is filled by running its resolver
+# (docs/x64lang-direct-d3-plan.md 9f.6)
+#
+# Apply with -p1 after d3-s5f2-setjmp-continuation (chain piece 27). Files: 10.
+# None of the ones the chain's rules reserve is among them: no web adapter, no
+# goal gate, no existing patch, and every file here is this slice's own change.
+#   src/x64/lift/driver.c6      the IFUNC row in the plan, +39
+#   src/x64/lift/initfini.c6    the resolver's candidate list, +71 -7
+#   src/x64/lift/relocs.c6      IRELATIVE stops being a refusal, +60 -16
+#   src/x64/lift/dispatch.c6    free the plan's IFUNC rows, +13 -2
+#   src/main.c6                 the plan -> WLoad copy, +44
+#   src/x64/wasm/module.c6      the wrapper runs the resolvers, +232 -19
+#   src/x64/wasm/lower.c6       a call through the stub follows the value, +73 -8
+#   src/x64/wasm/blocks.c6      a tail jmp through the stub does too, +13
+#   tests/fixtures/ifunc.c      IFUNC_MODE=4: a resolver answering with data, +13
+#   tests/run.sh                the M2 L17 legs, +95
+#
+# The wall:
+#
+#   x64lang: /home/winger/.local/bin/uya-agent: uya-agent: R_X86_64_IRELATIVE at
+#     0x0000000000aac0b0 (resolver at 0x00000000008be180): the direct backend
+#     runs no IFUNC resolver, so the slot has no value yet (the IR chain fills it
+#     from @x64_apply_ifuncs)
+#
+# uya-agent carries 23 of them, all in .rela.plt between 0xaac000 and 0xaac0b0:
+# glibc's strcpy/strcspn/strcasecmp_l families, each with an AVX2/EVEX/SSE2
+# variant behind a CPUID branch. The IR chain answers the same table with
+# @x64_apply_ifuncs (x64/lift/relocs.c6): it calls every resolver once, through
+# the guest, and stores %rax into the slot. The direct backend -- the product
+# path, and the only one that needs no LLVM -- had no equivalent, so the whole
+# build stopped at the first row.
+#
+# The shape of the answer, in the same three parts the IR chain uses:
+#
+#   1. the plan carries the row. lf_collect_ifuncs already recorded slot,
+#      resolver and owning module for the IR dispatcher; those rows now also
+#      cross the lifter/backend boundary as WLoad.ifuncs (the same plain arrays
+#      the relocation and COPY rows use -- no lifter type on the wasm side).
+#      lf_ifunc_candidates also records the addresses the resolver's body can
+#      return, which is what gives a resolved target a body to land on.
+#   2. the wrapper runs them. wm_body_ifuncs (x64/wasm/module.c6) is emitted
+#      where a loader would run: after wm_body_load_time (a resolver may read
+#      relocated data) and before `call <entry>`. Each row is one guest call --
+#      the resolver's own wasm body -- on a zeroed scratch state with rsp at the
+#      initial stack top, WG_EXPECT 0 so its prologue treats it as a host frame
+#      and its `ret` returns normally, and WG_PENDING/WG_DF cleared first so one
+#      resolver's leftovers cannot start the next one at an interior block. Its
+#      %rax (the SysV return value, the first word of the spilled state block) is
+#      stored into the slot through wm_slot_host, the same guest->linear mapping
+#      a relocation row uses. A resolver the plan skipped is a named refusal, not
+#      a guessed address.
+#   3. the .plt stub stops being a refusal. A stub whose slot is IRELATIVE used
+#      to fail with "whose value only the guest resolver produces" (lower.c6,
+#      wl_branch_slot kind 1). Now `call <stub>` loads the slot through wl_load
+#      and dispatches the value exactly like `call *%r/m` (wl_call_ifunc ->
+#      wl_call_via_tmp2 -> wl_slot_of_target -> call_indirect, one shared frame),
+#      and a tail `jmp <stub>` (uya-agent's __memcpy_chk shape) does the same
+#      through wl_dispatch_miss. The callee cannot tell the three apart.
+#
+# Nothing is guessed. The value the resolver returned is the only thing that
+# decides where the call goes: an address no lifted entry owns keeps the reason-4
+# trap, which is the IR dispatcher's own answer. The candidate list is only a
+# reachability hint -- a candidate this module cannot lift (an AVX2 variant under
+# a model CPU that reports no AVX2, so the resolver's CPUID branch can never
+# select it) is dropped with the hint and the run stays a trap, while a
+# candidate reached from real code is still a hard refusal.
+#
+# Measured (all with --backend=direct):
+#   * tests/fixtures/ifunc.c, one R_X86_64_IRELATIVE, one .plt stub. IFUNC_MODE=1
+#     and 2 differ only in the branch the resolver takes and print 1 and 2 -- a
+#     hardcoded slot could not do both; the *_oracle builds, which apply
+#     .rela.plt in C, print the same bytes. IFUNC_TAIL prints 1 through the tail
+#     jmp. IFUNC_MODE=4 (new) answers with a .data address and IFUNC_HAVE_AVX's
+#     mode 3 answers with the VEX implementation the model CPU never selects:
+#     both lift with unsupported_insns=0, both fill the slot, both calls are the
+#     reason-4 trap.
+#   * the real alpine:3.22 pair (busybox + libc.musl-x86_64.so.1, --lift-all) is
+#     byte-identical to the 26th piece: `echo hello`, `--list` (2,031 B) and
+#     `sh -c 'echo hi'` still exit 0, `bytes=33,377,167` unchanged -- that pair
+#     has no IRELATIVE row.
+#   * the static single-module pin does not move: /tmp/bb_static --argv
+#     busybox,--list --soft-mmu is 42,215,441 B, sha 43f6c48a... (the static
+#     busybox has no IRELATIVE, and a build with no IFUNC row emits no byte:
+#     wm_body_ifuncs returns before writing anything).
+#   * 405 applet corpus: 405/405, mismatched 0. Ten unit suites: 0 failures.
+#   * uya-agent: the IRELATIVE refusal is gone. The next named refusal is
+#     `unsupported opcode at 0x000000000089899d [c5]` -- a VEX-encoded body
+#     reached through the same IFUNC walk, which is the decoder's gap and not
+#     this slice's. So the direct backend still does not lift that binary, but it
+#     no longer refuses it for an IRELATIVE slot.
+--- base/src/main.c6	2026-12-08 00:32:18.000000000 +0800
++++ fixed/src/main.c6	2026-12-08 00:32:18.000000000 +0800
+@@ -1617,6 +1617,50 @@
+         load.nplts = plan.nplts;
+     }
+     defer free(load.plts);
++    /* D3 S6: the IFUNC slots cross the same boundary as the relocation rows, in
++     * the same shape -- plain arrays, no lifter type on the other side. The rows
++     * are what the wrapper runs before the entry; `cands` is the flat union of
++     * what the resolvers can return, which the module builder marks reachable so
++     * a `call_indirect` through the resolved slot finds a body. */
++    if (plan.nifunc != 0) {
++        WIfunc *is = calloc((usize)plan.nifunc, sizeof(WIfunc));
++        if (is == 0)
++            return cli_error("out of memory for the IFUNC plan");
++        u32 nc = 0;
++        i = 0;
++        while (i < plan.nifunc) {
++            is[i].slot = plan.ifuncs[i].slot;
++            is[i].resolver = plan.ifuncs[i].resolver;
++            is[i].mod = plan.ifuncs[i].mod;
++            nc += plan.ifuncs[i].ncands;
++            i++;
++        }
++        u64 *cands = 0;
++        if (nc != 0) {
++            cands = calloc((usize)nc, sizeof(u64));
++            if (cands == 0) {
++                free(is);
++                return cli_error("out of memory for the IFUNC plan");
++            }
++            u32 k = 0;
++            i = 0;
++            while (i < plan.nifunc) {
++                u32 j = 0;
++                while (j < plan.ifuncs[i].ncands) {
++                    cands[k] = plan.ifuncs[i].cands[j];
++                    k++;
++                    j++;
++                }
++                i++;
++            }
++        }
++        load.ifuncs = is;
++        load.nifuncs = plan.nifunc;
++        load.cands = cands;
++        load.ncands = nc;
++    }
++    defer free(load.ifuncs);
++    defer free(load.cands);
+     WDirectStats st = {0};
+     WBytes wasm = {0};
+     /* --soft-mmu: the window table, resolved here because this is the only
+--- base/src/x64/lift/dispatch.c6	2026-12-08 00:24:08.000000000 +0800
++++ fixed/src/x64/lift/dispatch.c6	2026-12-08 00:24:08.000000000 +0800
+@@ -862,7 +862,7 @@
+     defer free(p->disp);
+     defer free(p->blocks);
+     defer free(p->exports);
+-    defer free(p->ifuncs);
++    defer lf_free_ifuncs(p);
+     defer free(p->plt_aliases);
+     defer free(p->skips);
+     Lifter l = {0};
+@@ -989,7 +989,7 @@
+     defer free(p->disp);
+     defer free(p->blocks);
+     defer free(p->exports);
+-    defer free(p->ifuncs);
++    defer lf_free_ifuncs(p);
+     defer free(p->plt_aliases);
+     defer free(p->skips);
+     Lifter l = {0};
+@@ -1103,11 +1103,22 @@
+     free(plan->reloc_rows);
+     free(plan->copies);
+     free(plan->plts);
++    /* D3 S6: the IFUNC rows own one candidate list each, so the row loop comes
++     * before the array is released. */
++    u32 ii = 0;
++    while (ii < plan->nifunc) {
++        free(plan->ifuncs[ii].cands);
++        plan->ifuncs[ii].cands = 0;
++        plan->ifuncs[ii].ncands = 0;
++        ii++;
++    }
++    free(plan->ifuncs);
+     plan->funcs = 0;
+     plan->blocks = 0;
+     plan->reloc_rows = 0;
+     plan->copies = 0;
+     plan->plts = 0;
++    plan->ifuncs = 0;
+     plan->nfunc = 0;
+     plan->nblocks = 0;
+     plan->nrelocs = 0;
+--- base/src/x64/lift/driver.c6	2026-12-08 00:24:08.000000000 +0800
++++ fixed/src/x64/lift/driver.c6	2026-12-08 00:24:08.000000000 +0800
+@@ -205,6 +205,16 @@
+     u32 mod;
+     u64 slot;                       /* guest address of the GOT slot */
+     u64 resolver;                   /* guest address of the resolver */
++    /* D3 S6: the entries this resolver's body names as return values
++     * (lf_ifunc_candidates' linear decode). The IR chain seeds them so the
++     * implementations land in its dispatcher; a backend that turns a guest value
++     * into a wasm `call_indirect` slot needs their *bodies*, so the plan carries
++     * them and the module builder marks each one reachable. Nothing here is a
++     * guess about which candidate wins: the resolver still decides that at run
++     * time, and an address it computes some other way stays the reason-4 trap. */
++    u64 *cands;                     /* ncands guest addresses */
++    u32 ncands;
++    u32 capcands;
+ };
+ 
+ /* One .plt stub that jumps through an IRELATIVE GOT slot. A guest may
+@@ -362,6 +372,22 @@
+     char name[MAX_NAME];
+ };
+ 
++/* One R_X86_64_IRELATIVE slot the direct backend fills at module start (D3 S6).
++ * The IR chain's @x64_apply_ifuncs is the same step: run `resolver` as guest
++ * code, store its %rax in `slot`, and do it after the relocation rows and before
++ * the guest entry so nothing can read a stale slot. `cands` is the set of
++ * entries the resolver's body names as return values, which is what a backend
++ * with a funcref table has to have bodies for: the value the resolver returns is
++ * a run-time guest address, and the only thing that can turn it into a call is
++ * the table, which names lifted bodies and nothing else. */
++struct PlanIfunc {
++    u32 mod;            /* the module that owns `slot` */
++    u64 slot;           /* guest address of the GOT slot */
++    u64 resolver;       /* guest address of the resolver */
++    u64 *cands;         /* ncands entries the resolver can return */
++    u32 ncands;
++};
++
+ struct Plan {
+     PlanFunc *funcs;    /* nfunc rows, sorted by address */
+     u32 nfunc;
+@@ -385,6 +411,16 @@
+     PlanPlt *plts;
+     u32 nplts;
+     u64 relocs;         /* == nrelocs, the stats line's field */
++    /* D3 S6: the R_X86_64_IRELATIVE slots, one row per relocation (module then
++     * file order). They are *not* rows of `reloc_rows`: a row stores a value the
++     * linker knows, and this slot's value only exists after the guest resolver
++     * runs. The direct backend runs the resolver at module start and stores its
++     * %rax, which is the loader's own action -- so a row here is a run-time step,
++     * not a constant. `cands` is the resolver's own candidate list
++     * (Ifunc.cands): the entries its body names, whose bodies a `call_indirect`
++     * through the slot can select. */
++    PlanIfunc *ifuncs;
++    u32 nifunc;
+ };
+ 
+ /* Diagnostics for errors that are not about one instruction; 512 bytes is the
+@@ -452,6 +488,9 @@
+  * tables (PlanReloc rows and the COPY second pass) the direct backend applies at
+  * module start, plus the named refusal for a relocation it cannot apply. */
+ static void!error lf_plan_load_time(Prog *p, Plan *out);
++/* Defined in src/x64/lift/initfini.c6: the IFUNC table's rows own one candidate
++ * list each, and the release sites in dispatch.c6 must not leak them (D3 S6). */
++static void lf_free_ifuncs(Prog *p);
+ /* Defined with the init/fini hooks below; @x64_apply_ifuncs is emitted before
+  * them and needs the same scratch-state prologue. */
+ static void!error lf_emit_state_init(Lifter *l);
+--- base/src/x64/lift/initfini.c6	2026-12-08 00:24:08.000000000 +0800
++++ fixed/src/x64/lift/initfini.c6	2026-12-08 00:24:08.000000000 +0800
+@@ -260,11 +260,47 @@
+  * where the dispatcher traps with reason 4 exactly like any other function
+  * pointer target (docs/semantics.md 12.3). */
+ 
++/* Record one candidate on the row that owns the resolver (D3 S6). The list is
++ * per resolver and de-duplicated: a body may name the same entry on more than
++ * one path, and the direct backend only needs the address once (its reachability
++ * walk marks a slot once anyway). Order is the body's own, so the same input
++ * always produces the same table. */
++static void!error lf_ifunc_cand_add(Ifunc *row, u64 addr)
++{
++    if (row == 0)
++        return 0;
++    u32 i = 0;
++    while (i < row->ncands) {
++        if (row->cands[i] == addr)
++            return 0;
++        i++;
++    }
++    if (row->ncands == row->capcands) {
++        u32 cap = row->capcands == 0 ? 4 : row->capcands * 2;
++        u64 *v = calloc((usize)cap, sizeof(u64));
++        if (v == 0)
++            return err(x64.machine.OOM,
++                       diag.plain("out of memory for the IFUNC candidate table"));
++        i = 0;
++        while (i < row->ncands) {
++            v[i] = row->cands[i];
++            i++;
++        }
++        if (row->cands != 0)
++            free(row->cands);
++        row->cands = v;
++        row->capcands = cap;
++    }
++    row->cands[row->ncands] = addr;
++    row->ncands++;
++    return 0;
++}
++
+ /* Seed one implementation a resolver can return. A direct address reference is
+  * only a candidate when it names a sized STT_FUNC entry exactly: anything else
+  * (a data label, a mid-symbol address, an address outside every image) is not
+  * something this pass can prove is a return value. */
+-static void!error lf_ifunc_candidate(Prog *p, u64 addr)
++static void!error lf_ifunc_candidate(Prog *p, Ifunc *row, u64 addr)
+ {
+     LiftMod *tm = lf_module_of(p, addr);
+     if (tm == 0)
+@@ -281,10 +317,12 @@
+             lf_synth_seed(p, tm->id, addr, 1) catch ex {
+                 return 0;
+             };
++            try lf_ifunc_cand_add(row, addr);
+         }
+         return 0;
+     }
+     try lf_seed_at(p, tm->id, addr, "IFUNC candidate", x64.machine.FIXUP, 0, 1);
++    try lf_ifunc_cand_add(row, addr);
+     return 0;
+ }
+ 
+@@ -297,7 +335,7 @@
+  * The body is the lifted function's own size, not the symbol's: for a stripped
+  * module that is the size lf_synth_bounds decoded from the resolver's entry,
+  * so the same walk runs on both shapes without a second size rule. */
+-static void!error lf_ifunc_candidates(Prog *p, LiftMod *m, u64 resolver)
++static void!error lf_ifunc_candidates(Prog *p, LiftMod *m, u64 resolver, Ifunc *row)
+ {
+     Func *rf = lf_func_in(p, m->id, resolver);
+     if (rf == 0 || rf->size == 0)
+@@ -335,7 +373,7 @@
+             found = 1;
+         }
+         if (found)
+-            try lf_ifunc_candidate(p, target);
++            try lf_ifunc_candidate(p, row, target);
+         if (ins.len == 0)
+             return 0;
+         pos += (u64)ins.len;
+@@ -343,6 +381,25 @@
+     return 0;
+ }
+ 
++/* Release the IFUNC table and every row's candidate list (D3 S6). The rows are
++ * one allocation and the candidate lists are one each, so this is the only place
++ * that knows both. */
++static void lf_free_ifuncs(Prog *p)
++{
++    if (p->ifuncs == 0)
++        return;
++    u32 i = 0;
++    while (i < p->nifunc) {
++        free(p->ifuncs[i].cands);
++        p->ifuncs[i].cands = 0;
++        p->ifuncs[i].ncands = 0;
++        i++;
++    }
++    free(p->ifuncs);
++    p->ifuncs = 0;
++    p->nifunc = 0;
++}
++
+ static void!error lf_collect_ifuncs(Prog *p)
+ {
+     u64 total = 0;
+@@ -411,14 +468,21 @@
+             }
+             try lf_seed_at(p, m->id, resolver, "IFUNC resolver", x64.machine.FIXUP,
+                            0, 0);
+-            try lf_ifunc_candidates(p, m, resolver);
++            /* The row exists before the candidate walk so the walk can record
++             * what it seeds on it (D3 S6): the IR chain only needs the seeds to
++             * exist, the direct backend needs to name them in its reachability
++             * walk, and both read the same list here. */
++            p->ifuncs[p->nifunc].mod = m->id;
++            p->ifuncs[p->nifunc].slot = slot;
++            p->ifuncs[p->nifunc].resolver = resolver;
++            p->ifuncs[p->nifunc].cands = 0;
++            p->ifuncs[p->nifunc].ncands = 0;
++            p->ifuncs[p->nifunc].capcands = 0;
++            try lf_ifunc_candidates(p, m, resolver, &p->ifuncs[p->nifunc]);
+             /* A function pointer may name this slot's PLT stub instead of the
+              * IFUNC symbol; record those stubs as dispatcher aliases so the
+              * pointer keeps its guest address and still follows the slot. */
+             try lf_plt_collect_slot(p, m, slot);
+-            p->ifuncs[p->nifunc].mod = m->id;
+-            p->ifuncs[p->nifunc].slot = slot;
+-            p->ifuncs[p->nifunc].resolver = resolver;
+             p->nifunc++;
+         }
+         mid++;
+--- base/src/x64/lift/relocs.c6	2026-12-08 00:24:33.000000000 +0800
++++ fixed/src/x64/lift/relocs.c6	2026-12-08 00:24:33.000000000 +0800
+@@ -301,20 +301,13 @@
+     Symbol *sym = x64.elf.dynsym_at(e, r->sym);
+     const char *name = (sym == 0 || sym->name == 0) ? "" : sym->name;
+     /* R_X86_64_IRELATIVE: the slot's value is whatever the guest resolver
+-     * returns. The IR chain runs it (@x64_apply_ifuncs) and a function pointer
+-     * into the stub keeps its own address; this backend does neither, so the
+-     * slot would keep the stale .plt trampoline number. S5 owns the resolver. */
+-    if (r->type == (u32)LF_R_IRELATIVE) {
+-        /* The row has no symbol: its addend is the resolver's address, so that
+-         * is what the refusal names. Measured on a -O0 IFUNC (ifu0): the plan
+-         * stops here and writes no artifact. */
+-        snprintf(lf_msg, sizeof(lf_msg),
+-                 "%s: R_X86_64_IRELATIVE at 0x%016llx (resolver at 0x%016llx): "
+-                 "the direct backend runs no IFUNC resolver, so the slot has no "
+-                 "value yet (the IR chain fills it from @x64_apply_ifuncs)",
+-                 m->mod->name, at, lf_abs(m, r->addend));
+-        return err(x64.machine.FIXUP, lf_msg);
+-    }
++     * returns, so it is not a row of this table -- a row is a constant the
++     * linker knows. @x64_apply_ifuncs (the IR chain) and lf_plan_ifuncs' table
++     * (the direct backend) own that store; both run the resolver before the
++     * guest entry, so neither backend leaves a stale .plt trampoline number in
++     * the slot and neither has to guess the value here. */
++    if (r->type == (u32)LF_R_IRELATIVE)
++        return 0;
+     /* The second pass owns a COPY: link_copy_plan answers it, and the pair is a
+      * byte copy between two guest images, not a stored value. */
+     if (r->type == (u32)LF_R_COPY)
+@@ -445,12 +438,63 @@
+     return 0;
+ }
+ 
+-/* The plan's whole load-time half: the first pass's rows and the COPY second
+- * pass, in the order @x64_apply_relocs applies them. */
++/* The plan's IFUNC half (D3 S6): one row per R_X86_64_IRELATIVE, in the module
++ * then file order lf_collect_ifuncs preserved, carrying the resolver and the
++ * candidate list the resolver's own body names. The rows are the *run-time* half
++ * of the load-time step: a PlanReloc row stores a value the linker already
++ * computed, and this row says "call this guest function and store what it
++ * returns", which is exactly the loader's action the direct backend has no
++ * loader to perform. Nothing about the value is decided here.
++ *
++ * The candidate list is copied, not borrowed: the plan outlives the Prog that
++ * discovery built, and lift_plan_free releases each row's copy. */
++static void!error lf_plan_ifuncs(Prog *p, Plan *out)
++{
++    out->ifuncs = 0;
++    out->nifunc = 0;
++    if (p->nifunc == 0)
++        return 0;
++    PlanIfunc *rows = calloc((usize)p->nifunc, sizeof(PlanIfunc));
++    if (rows == 0)
++        return err(x64.machine.OOM,
++                   diag.plain("out of memory for the IFUNC plan"));
++    u32 i = 0;
++    while (i < p->nifunc) {
++        rows[i].mod = p->ifuncs[i].mod;
++        rows[i].slot = p->ifuncs[i].slot;
++        rows[i].resolver = p->ifuncs[i].resolver;
++        rows[i].cands = 0;
++        rows[i].ncands = 0;
++        u32 nc = p->ifuncs[i].ncands;
++        if (nc != 0) {
++            u64 *c = calloc((usize)nc, sizeof(u64));
++            if (c == 0)
++                return err(x64.machine.OOM,
++                           diag.plain("out of memory for the IFUNC plan"));
++            u32 k = 0;
++            while (k < nc) {
++                c[k] = p->ifuncs[i].cands[k];
++                k++;
++            }
++            rows[i].cands = c;
++            rows[i].ncands = nc;
++        }
++        i++;
++    }
++    out->ifuncs = rows;
++    out->nifunc = p->nifunc;
++    return 0;
++}
++
++/* The plan's whole load-time half: the first pass's rows, the COPY second pass,
++ * and the IFUNC slots that only the guest resolver can fill -- the order
++ * @x64_apply_relocs followed by @x64_apply_ifuncs applies them in the IR
++ * chain. */
+ static void!error lf_plan_load_time(Prog *p, Plan *out)
+ {
+     try lf_plan_relocs(p, out);
+     try lf_plan_copies(p, out);
++    try lf_plan_ifuncs(p, out);
+     return 0;
+ }
+ 
+--- base/src/x64/wasm/blocks.c6	2026-12-08 00:27:04.000000000 +0800
++++ fixed/src/x64/wasm/blocks.c6	2026-12-08 00:27:04.000000000 +0800
+@@ -1060,6 +1060,19 @@
+  * it takes this same tail-call path instead of the hard error below. */
+ static void!error wb_tail(WEmit *e, WInsn *in)
+ {
++    /* A tail jump into an IFUNC .plt stub: the slot holds the value the guest
++     * resolver stored before the entry, so the jump reads it and follows it as a
++     * value-loaded tail transfer -- wl_dispatch_miss is the same landing an
++     * indirect `jmp *%rax` uses (it resolves the value in WL_TMP2 against the
++     * funcref table, restores the frame expectation, and keeps the reason-4 trap
++     * for a value no lifted entry owns). This is the IR chain's dispatcher thunk
++     * for the same slot, and it is why the stub itself needs no body. */
++    u64 islot = 0;
++    if (wl_ifunc_slot(e->l, (u64)in->dst.disp, &islot)) {
++        try wl_set_rip(e->m, in->addr);
++        try wl_slot_value(e->m, e->l, islot);
++        return wl_dispatch_miss(e->m, e->l);
++    }
+     char msg[WL_MSG] = {0};
+     u32 callee = try wl_branch_slot(e->l, (u64)in->dst.disp, msg, sizeof(msg));
+     if (callee == 0) {
+--- base/src/x64/wasm/lower.c6	2026-12-08 00:26:56.000000000 +0800
++++ fixed/src/x64/wasm/lower.c6	2026-12-08 00:26:56.000000000 +0800
+@@ -4305,15 +4305,14 @@
+  * (address 0 in a reloc-free binary is the canonical case): the same dispatch
+  * runs with a constant target, so such a call reports the reason-4 trap the IR
+  * chain's dispatcher reports instead of refusing the whole function. */
+-static void!error wl_call_table(WModule *m, WLower *l, WInsn *ins, bool indirect)
++/* The tail of every value-target call: the target is already in WL_TMP2 and the
++ * rest is the guest call frame plus the table dispatch. Split out so the three
++ * shapes that produce a runtime target -- `call *r/m`, a `call rel32` with a
++ * constant target, and an IFUNC .plt stub's GOT slot (wl_call_ifunc) -- share
++ * one frame and one dispatch, which is what keeps a callee from being able to
++ * tell them apart. */
++static void!error wl_call_via_tmp2(WModule *m, WLower *l, WInsn *ins)
+ {
+-    try wl_set_rip(m, ins->addr);
+-    if (indirect) {
+-        try wl_read_rm(m, l, ins, &ins->dst, 0);
+-    } else {
+-        try w_op_i64_const(m, (i64)ins->dst.disp);
+-    }
+-    try w_op_local_set(m, (u32)WL_TMP2);
+     /* Resolve the slot now, before the call frame is pushed: the chain only
+      * reads WL_TMP2, and the result has to live in WL_IDX because the flag
+      * materialisation and the spill own WL_TMP/WL_TMP2/WL_TMP3. */
+@@ -4333,6 +4332,61 @@
+     return wl_reload(m, l);
+ }
+ 
++static void!error wl_call_table(WModule *m, WLower *l, WInsn *ins, bool indirect)
++{
++    try wl_set_rip(m, ins->addr);
++    if (indirect) {
++        try wl_read_rm(m, l, ins, &ins->dst, 0);
++    } else {
++        try w_op_i64_const(m, (i64)ins->dst.disp);
++    }
++    try w_op_local_set(m, (u32)WL_TMP2);
++    return wl_call_via_tmp2(m, l, ins);
++}
++
++/* The IFUNC GOT slot behind a .plt stub, or false.
++ *
++ * A stub whose slot has R_X86_64_IRELATIVE (PlanPlt.kind 1) has no compile-time
++ * target: the stub is `jmp *slot(%rip)` and the slot holds whatever the guest
++ * resolver returned. The lowering therefore reads the slot at run time and
++ * dispatches the value exactly like `call *%rax` -- same frame, same table, same
++ * reason-4 trap when the value names no lifted entry. That is the direct
++ * backend's form of the IR chain's dispatcher thunk for the same slot. */
++bool wl_ifunc_slot(WLower *l, u64 addr, u64 *slot)
++{
++    u32 i = 0;
++    while (i < l->nplt) {
++        WPlt *e = &l->plt[i];
++        i++;
++        if (e->stub != addr || e->kind != 1)
++            continue;
++        *slot = e->slot;
++        return 1;
++    }
++    return 0;
++}
++
++/* Load the 8-byte value of an IFUNC GOT slot into WL_TMP2, as the guest would
++ * read it: through wl_load, so the 1:1 range check and the --soft-mmu window
++ * translation both apply and the slot is read out of the image the module really
++ * published. Shared by the call path here and by a tail `jmp` into the stub
++ * (x64.wasm.blocks); nothing above reads WL_TMP afterwards. */
++void!error wl_slot_value(WModule *m, WLower *l, u64 slot)
++{
++    try w_op_i64_const(m, (i64)slot);
++    try wl_load(m, l, 8, 0);
++    return w_op_local_set(m, (u32)WL_TMP2);
++}
++
++/* `call <ifunc .plt stub>`: the target is the value in the stub's slot, read at
++ * run time, then the ordinary value dispatch. */
++static void!error wl_call_ifunc(WModule *m, WLower *l, WInsn *ins, u64 slot)
++{
++    try wl_set_rip(m, ins->addr);
++    try wl_slot_value(m, l, slot);
++    return wl_call_via_tmp2(m, l, ins);
++}
++
+ /* jmp rel to another function: the outer frame's return address stays on the
+  * guest stack (a tail call pushes nothing), so the callee's `ret` returns to
+  * *our* caller. The callee's entry check compares [rsp] with WG_EXPECT, and
+@@ -12018,6 +12072,17 @@
+          * chain's fixup pre-scan rewrites the same instruction into. A target
+          * that is neither -- an address this plan has no body for -- keeps the
+          * table dispatch below, whose unknown arm is the reason-4 trap. */
++        /* An IFUNC .plt stub is not a definition and not an import: its slot is
++         * filled by the guest resolver before the entry (module.c6's
++         * wm_body_ifuncs), so the call reads the slot at run time and dispatches
++         * the value. This is the one case wl_branch_slot refuses by design, and
++         * it is answered here rather than there because only a call site can
++         * push the frame the resolved target returns through. */
++        u64 islot = 0;
++        if (wl_ifunc_slot(l, (u64)ins->dst.disp, &islot)) {
++            try wl_call_ifunc(m, l, ins, islot);
++            break;
++        }
+         char pmsg[WL_MSG] = {0};
+         u32 callee = try wl_branch_slot(l, (u64)ins->dst.disp, pmsg, sizeof(pmsg));
+         if (callee == 0) {
+--- base/src/x64/wasm/module.c6	2026-12-08 00:40:50.000000000 +0800
++++ fixed/src/x64/wasm/module.c6	2026-12-08 00:40:50.000000000 +0800
+@@ -302,11 +302,22 @@
+  * only code that consumes it, and x64.wasm.blocks asks that resolver, so the
+  * row lives with the resolver instead of here. */
+ 
+-/* The plan's three load-time tables, as one value so the emitter's signature
+- * grows by one parameter instead of six and a future table (a TLS init image,
+- * the loader metadata of D3 S4) is a field here, not another parameter. A null
+- * `load` (or all-zero counts) is a program with nothing to apply, which is every
+- * static build and keeps its artifact byte-identical. */
++/* One R_X86_64_IRELATIVE slot the wrapper fills (D3 S6), from Plan.ifuncs: the
++ * guest resolver's address, the GOT slot it answers for, and the module that
++ * owns the slot. `slot` is a guest address of `mod`, so wm_slot_host turns it
++ * into the linear-memory offset the wrapper stores at, exactly like a
++ * relocation row's address. */
++struct WIfunc {
++    u64 slot;
++    u64 resolver;
++    u32 mod;
++};
++
++/* The plan's load-time tables, as one value so the emitter's signature grows by
++ * one parameter instead of six and a future table (a TLS init image, the loader
++ * metadata of D3 S4) is a field here, not another parameter. A null `load` (or
++ * all-zero counts) is a program with nothing to apply, which is every static
++ * build and keeps its artifact byte-identical. */
+ struct WLoad {
+     WReloc *relocs;
+     u32 nrelocs;
+@@ -314,6 +325,15 @@
+     u32 ncopies;
+     WPlt *plts;
+     u32 nplts;
++    /* D3 S6: the IFUNC slots the wrapper runs resolvers for, and the flat union
++     * of the entries those resolvers can return (`cands`). The rows are one per
++     * slot; the candidates are a reachability hint, not a slot table -- the value
++     * the resolver returns is still the only thing that decides which candidate
++     * runs, and an address no candidate names keeps the reason-4 trap. */
++    WIfunc *ifuncs;
++    u32 nifuncs;
++    u64 *cands;
++    u32 ncands;
+ };
+ 
+ struct WDirectStats {
+@@ -370,6 +390,14 @@
+  * module.c6 only keeps a pointer to the line for the CLI to print once. A
+  * pointer, not a copy, because c6's `err()` message is bounded at 64 bytes and
+  * the refusal line is longer than that. */
++/* One message buffer for the refusals this file raises itself (D3 S6's
++ * resolver-with-no-body is the first): c6's err() message is read after the
++ * function returns, so the storage has to outlive the frame -- the same reason
++ * x64.wasm.lower keeps g_refusal. Sized like the per-function refusal buffer
++ * wm_emit_fn passes around. */
++static char wm_msg[192];
++static char wm_walk_msg[192];
++
+ static const char *g_unsupported = 0;
+ 
+ const char *wm_unsupported_line(void)
+@@ -386,6 +414,13 @@
+      * from its own image. */
+     u32 mod;
+     bool reach;
++    /* D3 S6: this slot was seeded only because an IFUNC resolver *may* return
++     * this address. It is a hint, not an edge: if the module cannot lift the body
++     * the hint is dropped (the slot then holds a value no body owns, and the call
++     * through it is the reason-4 trap), while a slot reached from real code stays
++     * a hard refusal. Cleared when the hint is dropped so a later real edge is
++     * judged on its own. */
++    bool hint;
+     u8 shape;       /* 0 = structured, 1 = dispatcher */
+     u32 idx;        /* wasm function index */
+     u32 nblocks;
+@@ -2109,6 +2144,115 @@
+     return 0;
+ }
+ 
++/* ---- the IFUNC slots (D3 S6) -------------------------------------------
++ *
++ * An R_X86_64_IRELATIVE relocation does not name a value: its addend is a guest
++ * function (the resolver) and the slot holds whatever that function returns. A
++ * real loader runs every resolver once, before the program's entry, and stores
++ * the answer; the IR chain does the same in @x64_apply_ifuncs. This is the direct
++ * backend's turn: one guest call per slot, its %rax stored into the slot, in the
++ * wrapper, after the relocation rows (a resolver may read relocated data) and
++ * before `call entry` (nothing may read a stale slot).
++ *
++ * Nothing is guessed at lift time. The resolver is called as ordinary guest code
++ * -- the same wasm body -- with the state the process entry would get on a host
++ * frame (`WG_EXPECT` 0, so its prologue skips the caller-frame check and it
++ * returns with a plain `ret`), and with rsp at the initial stack top so its own
++ * pushes and its frame have somewhere to live. Its register state is a scoped
++ * scratch state of its own: the block is zeroed once, rsp is re-established
++ * before every call (its `ret` pops one word, which is what a return does), and
++ * the DF/pending globals are cleared first, so one resolver's leftovers cannot
++ * start the next one at an interior block or with a direction flag set.
++ *
++ * The two things the wrapper needs from the row: the resolver's function index
++ * (it must be a body this build emitted -- if the plan skipped it, that is a
++ * named refusal, never a guessed address) and the host offset of the slot (the
++ * same wm_slot_host a relocation row uses). Both are constants of this module.
++ *
++ * Order and size: a program with no IRELATIVE relocation emits no byte here, so
++ * every static artifact without IFUNCs keeps its exact bytes (the pinned D5
++ * static busybox does). */
++
++/* The state the resolver runs on: the GPR spill block the lowering already owns
++ * (WL_GPR_BASE is GPR k at state_base + k*8, WK_RSP is 4), zeroed, with rsp at
++ * the initial stack top. */
++static void!error wm_ifunc_push_state(WModule *m, WLower *l)
++{
++    u32 k = 0;
++    while (k < 16) {
++        try w_op_i32_const(m, (i32)(u32)(l->state_base + (u64)k * 8ull));
++        try w_op_i64_const(m, 0);
++        try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
++        k++;
++    }
++    /* The packed flag word after the 16 GPRs: all architectural flags clear,
++     * which is what a call into a fresh frame starts from. */
++    try w_op_i32_const(m, (i32)(u32)(l->state_base + 128ull));
++    try w_op_i64_const(m, 0);
++    try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
++    /* rsp: the resolver may push and may build a frame, and its `ret` adds the
++     * eight bytes back, so every call starts from this same value. */
++    try w_op_i32_const(m, (i32)(u32)(l->state_base + 4ull * 8ull));
++    try w_op_i64_const(m, (i64)l->stack_top);
++    return w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
++}
++
++static void!error wm_body_ifuncs(WModule *m, WImage *img, WMem *mem, WLoad *load,
++                                 WLower *l, WFnState *stt, u32 nfn)
++{
++    if (load == 0 || load->nifuncs == 0)
++        return 0;
++    try wm_ifunc_push_state(m, l);
++    u32 i = 0;
++    while (i < load->nifuncs) {
++        WIfunc *r = &load->ifuncs[i];
++        i++;
++        u32 slot = wm_fn_slot(stt, nfn, r->resolver);
++        if (slot == (u32)WBN_NONE || stt[slot].idx == 0) {
++            snprintf(wm_msg, sizeof(wm_msg),
++                     "the IFUNC resolver at 0x%016llx has no body in this build, "
++                     "so the GOT slot 0x%016llx it answers for cannot be filled",
++                     (unsigned long long)r->resolver,
++                     (unsigned long long)r->slot);
++            return err(SHAPE, wm_msg);
++        }
++        /* A host frame: the resolver's prologue then skips the [rsp] ==
++         * WG_EXPECT check, exactly like the process entry frame, and its `ret`
++         * returns from its wasm body. The pending address and the direction flag
++         * are cleared for the reason above. */
++        try w_op_i64_const(m, 0);
++        try w_op_global_set(m, (u32)WG_EXPECT);
++        try w_op_i64_const(m, 0);
++        try w_op_global_set(m, (u32)WG_PENDING);
++        try w_op_i64_const(m, 0);
++        try w_op_global_set(m, (u32)WG_DF);
++        /* rsp again: the previous resolver's `ret` consumed one word. */
++        try w_op_i32_const(m, (i32)(u32)(l->state_base + 4ull * 8ull));
++        try w_op_i64_const(m, (i64)l->stack_top);
++        try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
++        try w_op_call(m, stt[slot].idx);
++        /* The slot's store: the resolver's SysV return value is %rax, which is
++         * the first word of the spilled state block. wm_slot_host maps the guest
++         * slot into this module's image, so the store lands where the guest's
++         * own `call *slot(%rip)` reads it. */
++        u64 host = 0;
++        try wm_slot_host(img, mem, r->mod, r->slot, 8ull, &host);
++        try w_op_i32_const(m, (i32)host);
++        try w_op_i32_const(m, (i32)(u32)l->state_base);
++        try w_op_load(m, (u32)WOP_I64_LOAD, 3, 0);
++        try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
++    }
++    /* Leave the shared globals in their entry state: the guest entry's prologue
++     * establishes its own registers, but it inherits these three. */
++    try w_op_i64_const(m, 0);
++    try w_op_global_set(m, (u32)WG_EXPECT);
++    try w_op_i64_const(m, 0);
++    try w_op_global_set(m, (u32)WG_PENDING);
++    try w_op_i64_const(m, 0);
++    try w_op_global_set(m, (u32)WG_DF);
++    return 0;
++}
++
+ /* The start-section wrapper. A wasm start function is ()->(), and it must
+  * *call* the guest entry rather than be it: keeping them separate leaves the
+  * exported `_start` with its own prologue, so a host that calls it explicitly
+@@ -2126,7 +2270,8 @@
+  * this wrapper, and the guest entry only runs once its GOT and its COPY
+  * placeholders hold what a dynamic loader would have written. */
+ static void!error wm_body_wrapper(WModule *m, WImage *img, WMem *mem, WLoad *load,
+-                                  WLower *l, u32 fn, u32 entry_fn, u64 entry_end)
++                                  WLower *l, u32 fn, u32 entry_fn, u64 entry_end,
++                                  WFnState *stt, u32 nfn)
+ {
+     try w_begin_body(m, fn, 0, 0);
+     /* S5a: the TCB, before anything else this body does. A loader that starts a
+@@ -2176,6 +2321,10 @@
+     if (wm_nmod(img) > 1) {
+         try wm_body_loader_seed(m, img, mem);
+     }
++    /* D3 S6: the IFUNC slots. Same contract as the rows above -- the loader's
++     * work, before the guest's first instruction -- and the same order the IR
++     * chain uses: @x64_apply_relocs, then @x64_apply_ifuncs, then the entry. */
++    try wm_body_ifuncs(m, img, mem, load, l, stt, nfn);
+     try w_op_call(m, entry_fn);
+     if (l->reentry != 0) {
+         /* The process entry is the root of the wasm frame chain, so a resume
+@@ -3008,12 +3157,20 @@
+  * hand-off, and the D5 static artifact (42,203,967 B) is a pinned value -- the
+  * widening would move it (24 more entries on the static busybox), so it stays
+  * a decision for a slice that also re-pins the artifact. Measured and stated
+- * in 4.2c, not an accident. */
+-static u32 wm_value_entry(WImage *img, WFnState *fns, u32 n, u64 addr)
++ * in 4.2c, not an accident.
++ *
++ * `wide` is that exception and only that exception (D3 S6). A *relocation*
++ * names a value the guest will call -- an IRELATIVE resolver's result, or the
++ * resolver itself -- and that is not a cross-image hand-off, so the module gate
++ * above does not apply: a one-module static image (uya-agent) has IFUNC slots and
++ * its resolver's answer must be callable. It is the same rule as form (a)/(b),
++ * widened by exactly one caller, so a static build *without* IFUNCs keeps every
++ * entry it had. */
++static u32 wm_value_entry(WImage *img, WFnState *fns, u32 n, u64 addr, bool wide)
+ {
+     if (addr == 0)
+         return (u32)WBN_NONE;
+-    if (wm_nmod(img) <= 1)
++    if (wm_nmod(img) <= 1 && !wide)
+         return (u32)WBN_NONE;
+     u32 slot = wm_fn_slot(fns, n, addr);
+     /* A slot the plan marked `skip` is not a function start: it has no body to
+@@ -3044,7 +3201,7 @@
+         u8 r = WM_ARG_REG[i];
+         i++;
+         if (mat[r] != 0)
+-            wm_reach_slot(fns, wm_value_entry(img, fns, n, mat[r]), stack, sp);
++            wm_reach_slot(fns, wm_value_entry(img, fns, n, mat[r], 0), stack, sp);
+     }
+ }
+ 
+@@ -3061,7 +3218,7 @@
+         if (in->dst.kind == (int)K_REG && in->dst.file == 0
+                 && in->dst.size == 8 && in->dst.reg < 16
+                 && mat[in->dst.reg] != 0)
+-            wm_reach_slot(fns, wm_value_entry(img, fns, n, mat[in->dst.reg]),
++            wm_reach_slot(fns, wm_value_entry(img, fns, n, mat[in->dst.reg], 0),
+                           stack, sp);
+         return;
+     }
+@@ -3071,7 +3228,7 @@
+             || in->src.size != 8 || in->src.reg >= 16)
+         return;
+     if (mat[in->src.reg] != 0)
+-        wm_reach_slot(fns, wm_value_entry(img, fns, n, mat[in->src.reg]),
++        wm_reach_slot(fns, wm_value_entry(img, fns, n, mat[in->src.reg], 0),
+                       stack, sp);
+ }
+ 
+@@ -3140,7 +3297,41 @@
+     return 0;
+ }
+ 
+-static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry_slot)
++/* D3 S6: every function the IFUNC path names is a legal control-flow target.
++ * A resolver *is* called (by the wrapper, before the entry) and every candidate
++ * its body names can be what a `call *slot` reaches, so both have to own a body:
++ * the funcref table only maps a guest value onto the bodies this build emitted.
++ * They arrive as values, not as branches -- the resolver from the relocation's
++ * addend, a candidate from an address the resolver materialises -- which is why
++ * they go through wm_value_entry (with `wide`, since a static image has them) and
++ * not through a second naming mechanism. An address that names no planned entry
++ * (a data label, a mid-function address) is dropped exactly as it would be
++ * anywhere else, and the runtime trap stays the honest answer if the resolver
++ * returns it. */
++static void wm_mark_ifuncs(WImage *img, WFnState *fns, u32 n, WLoad *load,
++                           u32 *stack, u32 *sp)
++{
++    if (load == 0)
++        return;
++    u32 i = 0;
++    while (i < load->nifuncs) {
++        wm_reach_slot(fns, wm_value_entry(img, fns, n, load->ifuncs[i].resolver, 1),
++                      stack, sp);
++        i++;
++    }
++    i = 0;
++    while (i < load->ncands) {
++        u32 slot = wm_value_entry(img, fns, n, load->cands[i], 1);
++        wm_reach_slot(fns, slot, stack, sp);
++        if (slot != (u32)WBN_NONE && fns[slot].reach)
++            fns[slot].hint = 1;
++        i++;
++    }
++    return;
++}
++
++static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry_slot,
++                                    WLoad *load)
+ {
+     u32 *stack = calloc((usize)n + 1, sizeof(u32));
+     if (stack == 0)
+@@ -3156,13 +3347,32 @@
+         try wm_mark_data_ptrs(img, mi, fns, n, stack, &sp);
+         mi++;
+     }
++    /* The IFUNC names come from the plan, not from the image's bytes: the
++     * resolver's address is a relocation addend and a candidate is a value in the
++     * resolver's code, and neither is a word wm_mark_data_ptrs would find. */
++    wm_mark_ifuncs(img, fns, n, load, stack, &sp);
+     while (sp > 0) {
+         u32 slot = stack[--sp];
+         WFnState *f = &fns[slot];
+-        char msg[192] = {0};
+-        int drc = wm_try_decode(img, f, msg, sizeof(msg));
+-        if (drc != 0)
+-            return err((u32)drc, msg[0] == 0 ? "decode failed" : msg);
++        /* Static, not a frame local: the raise unwinds this frame and the error
++         * value keeps the pointer, so a stack buffer reaches the reporter empty
++         * (found while lifting uya-agent's AVX2 candidate, D3 S6). */
++        wm_walk_msg[0] = 0;
++        int drc = wm_try_decode(img, f, wm_walk_msg, sizeof(wm_walk_msg));
++        if (drc != 0) {
++            /* An IFUNC candidate the module cannot lift is not an edge: the
++             * resolver that would have returned it is CPUID-gated code and this
++             * module's model CPU never selects it (an AVX2 strlen variant on a
++             * model without AVX2), so the body is dropped and the hint with it.
++             * Every other failure stays hard. */
++            if (f->hint) {
++                f->hint = 0;
++                f->reach = 0;
++                continue;
++            }
++            return err((u32)drc,
++                       wm_walk_msg[0] == 0 ? "decode failed" : wm_walk_msg);
++        }
+         /* What each GPR holds, when this function materialised its value with
+          * a RIP-relative LEA. A register the function overwrites any other way
+          * is cleared, so a stale address can never become an edge. */
+@@ -3338,7 +3548,7 @@
+     u32 entry_slot = wm_fn_slot(stt, nfn, entry);
+     if (entry_slot == (u32)WBN_NONE)
+         return err(SHAPE, "the ELF entry point is not a function start");
+-    wm_mark_reachable(img, stt, nfn, entry_slot) catch ex {
++    wm_mark_reachable(img, stt, nfn, entry_slot, load) catch ex {
+         return err(ex.id, ex.msg);
+     };
+     /* The layout: the window table's rows, their host offsets and the memory
+@@ -3722,7 +3932,8 @@
+         i++;
+     }
+     try wm_body_wrapper(m, img, &mem, load, &l, wrapper, stt[entry_slot].idx,
+-                        stt[entry_slot].addr + (u64)stt[entry_slot].size);
++                        stt[entry_slot].addr + (u64)stt[entry_slot].size,
++                        stt, nfn);
+     if (l.uses_x87) {
+         try wl_x87_helpers(m, &l);
+     } else {
+--- base/tests/fixtures/ifunc.c	2026-12-08 00:35:44.000000000 +0800
++++ fixed/tests/fixtures/ifunc.c	2026-12-08 00:35:44.000000000 +0800
+@@ -15,6 +15,13 @@
+  *   the direct `call pick_add@plt` with a tail `jmp pick_add@plt` through a
+  *   non-inlined bridge, the shape uya-agent's __memcpy_chk uses.
+  *
++ *   IFUNC_MODE=4 makes pick() return the address of a .data object. That is a
++ *   legal IRELATIVE answer (the ABI says the resolver's result is the slot's
++ *   value, whatever it is) and it is *not* code, so the call through the slot
++ *   has no body to reach and must stay the reason-4 trap: the direct backend
++ *   stores the value and dispatches it like any other guest address, it never
++ *   assumes an IFUNC answer is an entry.
++ *
+  *   IFUNC_HAVE_AVX adds a third implementation written with VEX bytes and
+  *   makes pick() name it for mode 3. The resolver's own code therefore
+  *   references a function this decoder cannot lift, which is exactly the
+@@ -74,6 +81,12 @@
+     if (ifunc_mode == 3)
+         return (void *)impl_avx;
+ #endif
++#if IFUNC_MODE == 4
++    /* Not a function at all: the slot's value is a .data address. */
++    (void)impl_one;
++    (void)impl_two;
++    return (void *)&ifunc_mode;
++#endif
+     if (ifunc_mode == 2)
+         return (void *)impl_two;
+     return (void *)impl_one;
+--- base/tests/run.sh	2026-12-08 00:36:10.000000000 +0800
++++ fixed/tests/run.sh	2026-12-08 00:36:10.000000000 +0800
+@@ -250,6 +250,12 @@
+ build_fixture ifunc.c ifunc2 -DIFUNC_MODE=2
+ build_fixture ifunc.c ifunc_oracle -DIFUNC_MODE=1 -DIFUNC_APPLY_SELF=1
+ build_fixture ifunc.c ifunc2_oracle -DIFUNC_MODE=2 -DIFUNC_APPLY_SELF=1
++# ifunc_data: mode 4 returns the address of a .data object, which is what the
++# IRELATIVE ABI allows and what a resolver could legally answer. It must be
++# stored like any other value and then trap reason 4 when the call through the
++# slot finds no body -- the direct backend never assumes an IFUNC answer is an
++# entry. See section 9f.6.
++build_fixture ifunc.c ifunc_data -DIFUNC_MODE=4
+ # ifunc_tail: the same IFUNC, but reached by a tail `jmp pick_add@plt` from a
+ # non-inlined bridge instead of a direct call. This is uya-agent's
+ # __memcpy_chk+0x9 shape (`jmp .plt` IFUNC stub), which used to be rejected by
+@@ -6310,6 +6316,95 @@
+     cat "$D2OUT/s5f2.sv_main_reg.host.log"
+     bad "s5f2 sv_main_reg: no reason-4 trap in the host log"
+ fi
++# ===========================================================================
++# --- M2 L17 (S6): an R_X86_64_IRELATIVE slot filled by its resolver --------
++# docs/x64lang-direct-d3-plan.md 9f.6. A static non-PIE image has no loader, so
++# the .got.plt slot of an IFUNC is never written and the `call` goes through a
++# .plt stub whose target only the guest resolver produces. The direct backend
++# used to refuse that stub by name. Now the wrapper runs every resolver, in the
++# guest, before `call _start`, and stores %rax into the slot -- the IR chain's
++# @x64_apply_ifuncs in the same place and order (after the relocation rows,
++# before the entry).
++#
++# What this leg pins, in this order:
++#   * ifunc and ifunc2 are the same program, the same slot and the same resolver
++#     body; only the branch pick() takes differs. `1` and `2` are the fixtures'
++#     own expected bytes, and each is also what the *_oracle build prints after
++#     applying .rela.plt itself -- a slot filled with a lift-time constant could
++#     not produce both.
++#   * ifunc_tail reaches the same slot through a tail `jmp pick_add@plt`, the
++#     uya-agent __memcpy_chk shape, so the tail path follows the value too.
++#   * ifunc_data (mode 4) answers with a .data address and ifunc_skip (mode 3)
++#     answers with the VEX implementation this module's model CPU never selects.
++#     Both still lift with unsupported_insns=0, both fill the slot, and both
++#     calls are the reason-4 trap: the value decides, never the resolver's name.
++#     ifunc_skip is also the half of the candidate list that matters -- the VEX
++#     body is a hint the module cannot lift, so it is dropped and the *address*
++#     it would have had arrives as a value no entry owns.
++say "M2 L17: an IRELATIVE GOT slot is filled by running the guest resolver (S6)"
++
++# s6_leg <fixture> <exit the guest must reach>
++s6_leg() {
++    local name=$1 want=$2
++    local out="$D2OUT/s6.$name"
++    if ! lock ./"$BUILD/x64lang" "$FIXTURES/$name" --backend=direct --soft-mmu \
++            -o "$out.wasm" --stats >"$out.emit.out" 2>"$out.emit.err"; then
++        cat "$out.emit.err"
++        bad "s6 $name: --backend=direct failed"
++        return 1
++    fi
++    if grep -qE "$d2_stats_re" "$out.emit.err"; then
++        ok "s6 $name: $(grep -o 'plts=[0-9]*' "$out.emit.err" | tail -1)" \
++            "unsupported_insns=0, $(wc -c <"$out.wasm") bytes of wasm"
++    else
++        cat "$out.emit.err"
++        bad "s6 $name: no unsupported_insns=0 stats line"
++    fi
++    if lock "$NODE" tests/direct_host.mjs "$out.wasm" --expect-exit "$want" \
++            --save-out "$out.direct.out" >"$out.host.log" 2>&1; then
++        ok "s6 $name: the direct module exited $want"
++    else
++        cat "$out.host.log"
++        bad "s6 $name: the direct module did not exit $want"
++    fi
++}
++
++s6_leg ifunc 0
++s6_leg ifunc2 0
++s6_leg ifunc_tail 0
++s6_leg ifunc_data 132
++s6_leg ifunc_skip 132
++# The positive modes must print the fixture's own byte, and the oracle build
++# (which applies .rela.plt in C) must print the same one.
++for s6_f in ifunc ifunc2 ifunc_tail; do
++    if [ -s "$D2OUT/s6.$s6_f.direct.out" ] \
++            && cmp -s "$D2OUT/s6.$s6_f.direct.out" "$EXPECTED/$s6_f.out"; then
++        ok "s6 $s6_f: the resolved slot printed $(cat "$EXPECTED/$s6_f.out")"
++    else
++        bad "s6 $s6_f: printed '$(cat "$D2OUT/s6.$s6_f.direct.out" 2>/dev/null)'," \
++            "want '$(cat "$EXPECTED/$s6_f.out")'"
++    fi
++done
++for s6_f in ifunc_oracle ifunc2_oracle; do
++    if lock "$FIXTURES/$s6_f" >"$D2OUT/s6.$s6_f.oracle.out" 2>/dev/null \
++            && cmp -s "$D2OUT/s6.$s6_f.oracle.out" \
++                "$D2OUT/s6.${s6_f%_oracle}.direct.out"; then
++        ok "s6 $s6_f: the native table-applying build agrees with the lifted run"
++    else
++        bad "s6 $s6_f: the native oracle and the lifted run disagree"
++    fi
++done
++# Both negatives must fail for the documented reason, not by accident.
++for s6_f in ifunc_data ifunc_skip; do
++    if grep -q 'reason 4 (unknown control-flow target)' \
++            "$D2OUT/s6.$s6_f.host.log"; then
++        ok "s6 $s6_f: the call through the slot stayed an unknown control-flow target"
++    else
++        cat "$D2OUT/s6.$s6_f.host.log"
++        bad "s6 $s6_f: no reason-4 trap in the host log"
++    fi
++done
++
+ # M3 legs (docs/m3-design.md §8.1-§8.6, §10 M3-A). The M1 legs above are
+ # unchanged and the M2 legs above are unchanged: every new failure also sets
+ # FAILED=1, so M3 cannot pass while M1 or M2 is red.
