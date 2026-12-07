@@ -176,6 +176,11 @@ LLVM IR / clang / wasm-ld / wasm-opt）能处理**带 `PT_INTERP` + `DT_NEEDED` 
 
 按预期收益排序（每一条都要单独量 gz，不达标就回退）：
 
+0. **data 段不重发 `.text`**：直出的 data 段是 1,135,242 B，而 ELF 文件本身是
+   1,145,088 B（= 99.1%），且段内只有 11.4% 是零——也就是说它把**整个 ELF（含可执行
+   段）**又当数据发了一遍；IR 只发 650,209 B。guest 内存本来由窗口表清零，只有
+   `.rodata`/`.data`/`.bss` 需要初始化。预期 raw −0.48 MB、gz −0.4 MB（直出 gz 的
+   约 12%），是最便宜的一步，先做。
 1. **guest 状态进 wasm globals，取消 call 边界 spill**（`src/x64/wasm/lower.c6:43`：
    现在每次 call 把 16 个 GPR 存进 136 B 的线性内存 state block、entry 再读回）。
    busybox 有 23,572 次 call，这是每个调用点约 30 条访存指令。globals 是实例级、
