@@ -17,10 +17,10 @@ d5-s2-block-pool      d5-s3-plan            d3-s5a-tcb
 d3-s4c-fpatan         d5-s5-heap-ownership  d3-s4a2-frndint
 d3-s5b-lea-reach      d3-s5c-loader-seed    d3-s5d-relative-reach
 d3-s5e-tcb-rest       d3-s4b-fyl2x          d3-s5f-push-mem
-d3-s4a2-exact
+d3-s4a2-exact         d3-s5g-cmov-width
 ```
 
-**这 22 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
+**这 23 片是一条链**；`patches/` 目录里另有 27 个更早的补丁（`tls.patch`、
 `signal-engine.patch`、`smp-threads.patch` 等），它们属于别的基线、**不在本链**，
 不要按文件名排序一股脑地贴。
 
@@ -31,8 +31,9 @@ d3-s4a2-exact
 在 `d3-s5f-push-mem` **之后**干净应用的形式——它必须留在这个位置。新增补丁一律
 **追加在末尾**，并在这里加一行，不要插队。
 
-同一个文件上还有两片在排队：`d3-s5g-cmov-width`（`wl_cmovcc` 的写宽度）与
-`d3-s4b2-fyl2xp1-singular`（`x = -1` 奇异分支），落库后按"追加"规则续在本行之后。
+同一个文件上还有一片在排队：`d3-s4b2-fyl2xp1-singular`（`xb_fyl2xp1` 的 `x = -1`
+奇异分支，语料第 847 行现在还是红的），落库后按"追加"规则续在本行之后。
+`d3-s5g-cmov-width` 曾在这个位置排队，已落库并进链。
 
 ## 2. 构建
 
@@ -47,15 +48,19 @@ C6C=/tmp/c6v/superc/c6c/build/c6c-v2 PATH=/usr/bin:/bin sh build.sh
 
 | 项 | 值 |
 |---|---|
-| 静态单模块产物 | `42,202,113` B |
-| 静态产物 sha256 | `7a6530ed3f100532b8acdce086613cd99283e59f951383196c192980dee1920e`（S5f 之前是 `fb2f5fa3…`）；**S5g 之后**读 **42,203,967 B / `45e9b643…`**（cmovcc 写宽度，`docs/x64lang-s5-tcb-argv-plan.md` §6.1.10） |
-| `--stats` | 5 行，字节不变（`funcs=3921 … bytes=42202113 … unsupported_insns=0`） |
-| guest `busybox --list` | `2,777` B、exit 0、字节不变 |
+| 静态单模块产物 | `42,203,967` B |
+| 静态产物 sha256 | `45e9b643f42c32ec3dc87165d4ca6fca39e2085fe4216077de4638de71560f17`；沿革：S5g 之前 42,202,113 B / `7a6530ed…`（S5f 的重排），再之前 42,202,113 B / `fb2f5fa3…` |
+| `--stats` | 5 行，只有 `bytes=` 随产物大小走（`funcs=3921 … bytes=42203967 … unsupported_insns=0`） |
+| guest `busybox --list` | `2,777` B、exit 0、字节不变（S5f/S5g 两次都验过） |
 | 峰值 RSS（静态 `--list`） | `98.7 MiB`（646.6 → 98.7 的收敛见 `docs/x64lang-lifter-memory.md`） |
 | S3 fixture | `7,358` B、exit 7、stdout `42\n` |
+| 动态真实对（镜像自带 busybox + libc） | `--survey refused=0`；lift `unsupported_insns=0`，产物约 30.5 MB（S4a′ 之后） |
 
-`sha` 变化本身不是回归：S5f 修的是 `wl_push` 的语义（会执行 `push m*` 的程序结果变对），
-大小、`--stats`、`--list` 输出都不变就是"只改语义没改形状"的证据。
+产物 sha 变化不一律是回归，要按"谁动了什么"读：
+
+- **S5f**（`wl_push` 读序）只改语义，大小与 `--stats`/`--list` 不变 —— sha 变是重排。
+- **S5g**（`cmovcc` 两臂都写）是真改了发射：`+1,854` B，可以逐笔对上（526 个 cmov
+  站点：313 r32 / 213 r64、361 个函数、643 次调用、618 个 3 字节站点）。
 
 ## 4. 四条硬闸（每次落补丁都跑）
 
