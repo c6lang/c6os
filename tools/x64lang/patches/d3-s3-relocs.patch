@@ -1,0 +1,1197 @@
+# d3-s3-relocs.patch -- D3 S3: the direct backend has a relocation engine and
+# the lift plan carries the .plt alias, so a dynamic program (ELF + its
+# DT_NEEDED DSOs, emitted as ONE self-contained wasm module) emits completely
+# and starts.
+#
+# Baseline: lifter `main` `51efc9f` + d3-s1-libs.patch + d3-s2-modules.patch.
+# Applies with `patch -p1` from the repo root (paths below are d3s3-base/ and
+# d3s3/ style, one -p strip).
+#
+# Failing stops this removes (the same input on the S2 tree):
+#   x64lang: /tmp/dyn/busybox: emission stopped in module 0 'busybox' at
+#   0x0000000010006ed1: jump target is neither a block of this function nor a
+#   lifted function
+#   x64lang: d3: the remaining gap is the .plt alias: ...
+# i.e. a dynamic program could not be emitted at all, for two reasons that are
+# both about load time: the .plt stubs the linker's tail jumps name never had a
+# body in the plan, and every R_X86_64_* row was counted (lf_count_rows) but
+# never applied.
+#
+# After this patch, on the alpine:3.22 busybox + libc pair:
+#   x64lang: stats backend=direct modules=2 relocs=1540 copies=7 plts=7
+#   x64lang: /tmp/dyn/busybox: 0x00000000110541e7 [d9 f3] x87 unsupported by
+#   the direct backend
+# -- past the alias and the relocations, stopped by D4's instruction coverage
+# (atan2l's fpatan), no partial artifact written. A minimal dynamic fixture
+# (a DSO exporting a function and a data object, an exe calling both through
+# its PLT/GOT with a RELATIVE pointer of its own) emits, validates and runs:
+# stdout "42\n", exit code 7. Static builds are byte-identical (busybox
+# sha256 94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f).
+#
+# Measured in docs/x64lang-direct-d3-plan.md §7.
+#
+diff -Naur -x build -x out -x fix -x fix2 -x '*.wasm' -x '*.err' d3s3-base/src/main.c6 d3s3/src/main.c6
+--- d3s3-base/src/main.c6	2026-12-07 16:06:06.887590919 +0800
++++ d3s3/src/main.c6	2026-12-07 16:01:50.269981519 +0800
+@@ -1384,10 +1384,18 @@
+     soft->nrows = n;
+ }
+ 
+-/* The program-model half of --stats: how many modules the plan carries and how
++/* The program-model half of --stats: how many modules the plan carries, how
+  * many load-time relocation rows the lifter counted for them (Plan.relocs is
+  * lf_count_rows' answer, the same rows the IR chain prints as relocs=, so the
+- * two backends describe one model, not two).
++ * two backends describe one model, not two), and -- D3 S3 -- how many of those
++ * rows the plan turned into stores and COPYs, plus how many .plt aliases it
++ * carries.
++ *
++ * `relocs=` and `copies=` differ on purpose: a COPY is a relocation whose action
++ * is a memcpy rather than a value, so the IR chain reports both under relocs=
++ * while the direct backend has to know which rows are stores. `copies=` is
++ * therefore a subset of `relocs=`, and `plts=` counts stubs, not rows (each stub
++ * is one r_offset but is reached by an address, not a relocation).
+  *
+  * It is its own line and not a field of the `stats backend=direct ...` line
+  * below: that line is the default shape's contract -- tests/run.sh pins it with
+@@ -1397,8 +1405,11 @@
+  * what the refusal is about. */
+ static void print_model_stats(const Plan *plan)
+ {
+-    fprintf(stderr, "x64lang: stats backend=direct modules=%u relocs=%llu\n",
+-            (unsigned)plan->nmod, (unsigned long long)plan->relocs);
++    fprintf(stderr,
++            "x64lang: stats backend=direct modules=%u relocs=%llu copies=%u "
++            "plts=%u\n", (unsigned)plan->nmod,
++            (unsigned long long)plan->relocs, (unsigned)plan->ncopies,
++            (unsigned)plan->nplts);
+ }
+ 
+ /* --backend=direct: ELF -> wasm32, with no LLVM IR and no clang in the path.
+@@ -1425,12 +1436,12 @@
+  * per-module program build) and they must not drift apart.
+  *
+  * A program with DSOs adds the two facts a multi-module failure has to carry:
+- * which module and address the emitter stopped at, and -- for the one refusal
+- * class this stage can already name -- where the remaining gap is. That second
+- * line is a claim about the code, not a guess: it is printed only when the
+- * lowering's own text says a branch target is not a lifted function, which is
+- * what a tail jump into a .plt stub produces (measured on the alpine:3.22
+- * busybox + libc pair, docs/x64lang-direct-d3-plan.md §6). */
++ * which module it stopped in and at which address. D3 S3 removed the extra
++ * "the remaining gap is the .plt alias" line S2 printed here: the alias and the
++ * JUMP_SLOT/GLOB_DAT rows are in the plan now (x64.lift's lf_plan_plts and
++ * lf_plan_load_time), so a branch into a stub that still fails names its own
++ * reason from x64.wasm.lower's wl_branch_slot instead of a note about where the
++ * next stage starts. */
+ static int direct_fail(Cli *c, Linker *lk, WDirectStats *st, const char *msg)
+ {
+     const char *line = wm_unsupported_line();
+@@ -1445,17 +1456,6 @@
+                 "0x%016llx: %s\n", c->input, (unsigned)st->refuse_mod, mname,
+                 (unsigned long long)st->refuse_first,
+                 msg == 0 ? "the lowering refused a function" : msg);
+-        if (msg != 0 && strstr(msg, "jump target is neither") != 0)
+-            fprintf(stderr,
+-                    "x64lang: d3: the remaining gap is the .plt alias: a branch "
+-                    "into a .plt stub names no lifted body "
+-                    "(src/x64/wasm/blocks.c6:843 wb_tail). The lifter's alias "
+-                    "(src/x64/lift/plt.c6:60 lf_plt_alias_add, consumed at "
+-                    "src/x64/lift/dispatch.c6:393 lf_emit_plt_aliases) fills an "
+-                    "IR dispatcher row and never reaches lift/dispatch.c6's "
+-                    "Plan, so S3/S4 must carry it -- with the JUMP_SLOT/GLOB_DAT "
+-                    "row that fills the stub's GOT slot -- before a dynamic "
+-                    "program can boot.\n");
+         return 1;
+     }
+     return fail_input(c->input, "cannot emit wasm directly", msg);
+@@ -1548,6 +1548,62 @@
+         }
+     }
+     defer free(blks);
++    /* D3 S3: the plan's load-time tables cross into x64.wasm.module as plain
++     * arrays too, and all three are handed over as one WLoad because they are
++     * one step: the wrapper applies them, then calls the guest entry. A program
++     * with nothing to apply -- every static build -- passes an all-zero WLoad,
++     * which emits no instruction and keeps the artifact byte-identical. */
++    WLoad load = {0};
++    if (plan.nrelocs != 0) {
++        WReloc *rows = calloc((usize)plan.nrelocs, sizeof(WReloc));
++        if (rows == 0)
++            return cli_error("out of memory for the relocation plan");
++        i = 0;
++        while (i < plan.nrelocs) {
++            rows[i].addr = plan.reloc_rows[i].addr;
++            rows[i].value = plan.reloc_rows[i].value;
++            rows[i].mod = plan.reloc_rows[i].mod;
++            rows[i].width = (u32)plan.reloc_rows[i].width;
++            i++;
++        }
++        load.relocs = rows;
++        load.nrelocs = plan.nrelocs;
++    }
++    defer free(load.relocs);
++    if (plan.ncopies != 0) {
++        WCopy *cs = calloc((usize)plan.ncopies, sizeof(WCopy));
++        if (cs == 0)
++            return cli_error("out of memory for the COPY plan");
++        i = 0;
++        while (i < plan.ncopies) {
++            cs[i].dst = plan.copies[i].dst;
++            cs[i].src = plan.copies[i].src;
++            cs[i].size = plan.copies[i].size;
++            cs[i].dst_mod = plan.copies[i].dst_mod;
++            cs[i].src_mod = plan.copies[i].src_mod;
++            i++;
++        }
++        load.copies = cs;
++        load.ncopies = plan.ncopies;
++    }
++    defer free(load.copies);
++    if (plan.nplts != 0) {
++        WPlt *ps = calloc((usize)plan.nplts, sizeof(WPlt));
++        if (ps == 0)
++            return cli_error("out of memory for the .plt plan");
++        i = 0;
++        while (i < plan.nplts) {
++            ps[i].stub = plan.plts[i].stub;
++            ps[i].target = plan.plts[i].target;
++            ps[i].slot = plan.plts[i].slot;
++            ps[i].mod = plan.plts[i].mod;
++            ps[i].kind = plan.plts[i].kind;
++            i++;
++        }
++        load.plts = ps;
++        load.nplts = plan.nplts;
++    }
++    defer free(load.plts);
+     WDirectStats st = {0};
+     WBytes wasm = {0};
+     /* --soft-mmu: the window table, resolved here because this is the only
+@@ -1583,7 +1639,7 @@
+         /* Survey: every function, refusals counted instead of fatal, no
+          * artifact. The module is built and thrown away, so the numbers come
+          * from the real lowering and not from a separate checker. */
+-        wm_build_program(&img, fns, plan.nfunc, blks, plan.nblocks,
++        wm_build_program(&img, fns, plan.nfunc, blks, plan.nblocks, &load,
+                          plan.entry, soft, 1, &st, &wasm) catch ex {
+             return fail_input(c->input, "cannot survey the program", ex.msg);
+         };
+@@ -1595,14 +1651,14 @@
+          * instruction still prints "<input>: <addr> [<bytes>] <insn> ..." once
+          * per run and not once per function. */
+         if (plan.nmod <= 1) {
+-            wm_build(e, fns, plan.nfunc, blks, plan.nblocks, plan.entry, soft,
+-                     &st, &wasm) catch ex {
++            wm_build(e, fns, plan.nfunc, blks, plan.nblocks, &load, plan.entry,
++                     soft, &st, &wasm) catch ex {
+                 if (c->stats)
+                     print_model_stats(&plan);
+                 return direct_fail(c, lk, &st, ex.msg);
+             };
+         } else {
+-            wm_build_program(&img, fns, plan.nfunc, blks, plan.nblocks,
++            wm_build_program(&img, fns, plan.nfunc, blks, plan.nblocks, &load,
+                              plan.entry, soft, 0, &st, &wasm) catch ex {
+                 if (c->stats)
+                     print_model_stats(&plan);
+diff -Naur -x build -x out -x fix -x fix2 -x '*.wasm' -x '*.err' d3s3-base/src/x64/lift/dispatch.c6 d3s3/src/x64/lift/dispatch.c6
+--- d3s3-base/src/x64/lift/dispatch.c6	2026-12-07 16:06:06.885590922 +0800
++++ d3s3/src/x64/lift/dispatch.c6	2026-12-07 15:54:31.829395017 +0800
+@@ -1013,6 +1013,17 @@
+     out->nfunc = 0;
+     out->blocks = 0;
+     out->nblocks = 0;
++    /* D3 S3: the two tables a backend with no dynamic loader of its own needs --
++     * the load-time relocations with their COPY second pass, and the .plt
++     * aliases. Both are lf_reloc_row's and lf_plt_lookup's own answers, produced
++     * for the IR chain at the same points, so the plan cannot describe a
++     * different program than the IR path lifts: a slot the IR chain would fill
++     * with S is filled with the same S here, and a branch the IR chain would
++     * rewrite to a definition resolves to the same definition. A relocation this
++     * backend cannot apply is a named refusal from the planner instead of a
++     * silently unscaled slot at run time. */
++    try lf_plan_load_time(p, out);
++    try lf_plan_plts(p, out);
+     out->entry = l.entry;
+     out->nmod = p->nmod;
+     out->dispatcher = (u64)p->ndisp;
+@@ -1088,10 +1099,23 @@
+         return;
+     free(plan->funcs);
+     free(plan->blocks);
++    /* D3 S3's load-time tables. A plan that refused mid-way carries whichever of
++     * them was already filled, so every one of them is released
++     * unconditionally. */
++    free(plan->reloc_rows);
++    free(plan->copies);
++    free(plan->plts);
+     plan->funcs = 0;
+     plan->blocks = 0;
++    plan->reloc_rows = 0;
++    plan->copies = 0;
++    plan->plts = 0;
+     plan->nfunc = 0;
+     plan->nblocks = 0;
++    plan->nrelocs = 0;
++    plan->ncopies = 0;
++    plan->nplts = 0;
++    plan->relocs = 0;
+ }
+ 
+ /* One-module wrapper: the M1 CLI and its tests keep calling this until M2-6
+diff -Naur -x build -x out -x fix -x fix2 -x '*.wasm' -x '*.err' d3s3-base/src/x64/lift/driver.c6 d3s3/src/x64/lift/driver.c6
+--- d3s3-base/src/x64/lift/driver.c6	2026-12-07 16:06:06.885590922 +0800
++++ d3s3/src/x64/lift/driver.c6	2026-12-07 15:52:36.651414828 +0800
+@@ -303,6 +303,63 @@
+     bool named;
+ };
+ 
++/* One data relocation the direct backend applies at module start, in exactly
++ * the shape the IR chain's @x64_reloc_{addr,value,width} tables carry it
++ * (lf_reloc_row in lift/relocs.c6, which is also where the row comes from):
++ * the guest address of the slot, the value the dynamic loader would store
++ * there, the module that owns the slot, and the write width. A backend that
++ * has no loader has to do the loader's work itself, so the plan hands it the
++ * loader's own answers instead of a second derivation of them.
++ *
++ * `addr` is a guest address of module `mod`, `value` a guest address of
++ * whatever module defines the symbol (the relocation's S, already biased by
++ * link_assign_bases) -- the same two numbers lf_emit_apply_relocs stores, so
++ * the direct image and the IR image cannot disagree about a slot. */
++struct PlanReloc {
++    u64 addr;
++    u64 value;
++    u32 mod;
++    u8 width;           /* 4 or 8; lf_reloc_row refuses anything else */
++};
++
++/* One R_X86_64_COPY, the IR chain's second pass (m2-design.md 5.5):
++ * `dst` is the referencing module's placeholder and `src` the definition the
++ * bytes come from. Both are guest addresses; `dst_mod`/`src_mod` say whose
++ * addresses they are, because a COPY crosses modules by definition. */
++struct PlanCopy {
++    u64 dst;
++    u64 src;
++    u64 size;
++    u32 dst_mod;
++    u32 src_mod;
++};
++
++/* One .plt stub and what its GOT slot names, resolved by the lifter's own rule
++ * (lf_plt_lookup) instead of by the backend. A branch to `stub` is a branch to
++ * `target` when kind is 0: that is the whole JUMP_SLOT case (the stub is
++ * `jmp *slot(%rip)`), and it is what lifts `jmp __libc_start_main@plt` out of
++ * "no body at this address".
++ *
++ *   kind 0  a definition: `target` is its guest address, `mod` its module.
++ *   kind 1  an IFUNC slot (R_X86_64_IRELATIVE): the stub jumps through a value
++ *           only the guest resolver produces, so the branch must stay indirect
++ *           through `slot` -- the IR chain does that with a dispatcher thunk.
++ *   kind 2  a dlopen-family runtime trampoline (`name`), which this backend
++ *           does not have.
++ *   kind 3  an unresolved weak symbol: address 0, i.e. the reason-4 trap.
++ *   kind 4  --module mode's import table: no definition in this link.
++ *
++ * `name` is the symbol the stub's slot names, for the refusal text; it is
++ * empty when the slot has none. */
++struct PlanPlt {
++    u64 stub;
++    u64 target;
++    u64 slot;
++    u32 mod;
++    u32 kind;
++    char name[MAX_NAME];
++};
++
+ struct Plan {
+     PlanFunc *funcs;    /* nfunc rows, sorted by address */
+     u32 nfunc;
+@@ -312,13 +369,20 @@
+     u32 nmod;
+     u32 skips;
+     u64 dispatcher;     /* rows the IR chain's dispatcher would hold */
+-    /* Load-time relocation rows across every module, counted by
+-     * lf_count_rows (lift/relocs.c6) -- the very rows lf_emit_apply_relocs
+-     * would put in @x64_reloc_* tables, so this is the IR chain's `relocs=`
+-     * number and not a second reloc model. A backend that cannot apply the
+-     * rows yet (the direct emitter before D3 S3) reports the size of the
+-     * gap with it instead of guessing. */
+-    u64 relocs;
++    /* The load-time tables: `relocs` rows (PlanReloc) across every module, the
++     * COPY second pass (`copies`), and the .plt aliases (`plts`). `relocs` is
++     * the same number lf_count_rows gives the IR chain's `relocs=` line, and it
++     * is also the exact length of `reloc_rows`: one number for the plan and the
++     * artifact, so a stats line cannot describe a table the module does not
++     * carry. Without these rows a dynamic program's GOT is the linker's static
++     * image and every call through it traps. */
++    PlanReloc *reloc_rows;
++    u32 nrelocs;
++    PlanCopy *copies;
++    u32 ncopies;
++    PlanPlt *plts;
++    u32 nplts;
++    u64 relocs;         /* == nrelocs, the stats line's field */
+ };
+ 
+ /* Diagnostics for errors that are not about one instruction; 512 bytes is the
+@@ -373,6 +437,14 @@
+ /* Defined in src/x64/lift/plt.c6; the address-taken pass in discover.c6 must
+  * refuse a materialised PLT stub (it is not a liftable STT_FUNC entry). */
+ static Section *lf_plt_section(LiftMod *m, u64 vaddr);
++/* Defined in src/x64/lift/plt.c6 and called by lift_plan (dispatch.c6): the
++ * per-stub alias table the direct backend carries in Plan.plts, resolved by the
++ * same lf_plt_lookup the IR chain's fixup pre-scan uses. */
++static void!error lf_plan_plts(Prog *p, Plan *out);
++/* Defined in src/x64/lift/relocs.c6 and called by lift_plan: the load-time
++ * tables (PlanReloc rows and the COPY second pass) the direct backend applies at
++ * module start, plus the named refusal for a relocation it cannot apply. */
++static void!error lf_plan_load_time(Prog *p, Plan *out);
+ /* Defined with the init/fini hooks below; @x64_apply_ifuncs is emitted before
+  * them and needs the same scratch-state prologue. */
+ static void!error lf_emit_state_init(Lifter *l);
+diff -Naur -x build -x out -x fix -x fix2 -x '*.wasm' -x '*.err' d3s3-base/src/x64/lift/plt.c6 d3s3/src/x64/lift/plt.c6
+--- d3s3-base/src/x64/lift/plt.c6	2026-12-07 05:29:07.000000000 +0800
++++ d3s3/src/x64/lift/plt.c6	2026-12-07 15:54:09.247402737 +0800
+@@ -236,6 +236,165 @@
+     return 0;
+ }
+ 
++/* ---- the plan's .plt aliases (D3 S3) -------------------------------------
++ *
++ * A JUMP_SLOT stub is `jmp *slot(%rip)`: it carries no symbol of its own and
++ * has no body, so a direct branch to `__libc_start_main@plt` names an address
++ * that is in no lift plan. The IR chain never needs the address again -- its
++ * fixup pre-scan turns the branch into a call to the slot's definition -- but a
++ * backend that *encodes* the branch does, so the plan carries one row per stub:
++ * the address, what the slot resolves to, and the module that owns the
++ * definition. lf_plt_lookup is the one place that rule exists, so the row is its
++ * answer and not a second derivation.
++ *
++ * The walk is relocation-first, not section-first: JUMP_SLOT, GLOB_DAT and
++ * IRELATIVE slots are the only ones a stub can own, and each stub is matched by
++ * the `ff 25` displacement that names the slot (lf_plt_collect_slot's rule, run
++ * here for the plan instead of the dispatcher -- it stores the raw slot, this
++ * stores the resolved target). A plain section walk would also find .plt[0], the
++ * lazy-binding resolver stub, whose GOT slot the dynamic loader fills and which
++ * therefore has no relocation: matching by slot skips it by construction, and a
++ * GLOB_DAT row (a data slot) simply matches no stub.
++ */
++static void!error lf_plan_plt_add(Prog *p, LiftMod *m, u64 stub, PltHit *hit,
++                                  PlanPlt *rows, u32 cap, u32 *n)
++{
++    if (*n >= cap) {
++        snprintf(lf_msg, sizeof(lf_msg),
++                 "%s: more .plt aliases than the plan holds", m->mod->name);
++        return err(x64.machine.TOO_MANY, lf_msg);
++    }
++    PlanPlt *row = &rows[*n];
++    row->stub = stub;
++    row->target = 0;
++    row->slot = 0;
++    row->mod = 0;
++    row->kind = 0;
++    row->name[0] = 0;
++    *n = *n + 1;
++    if (hit->ifunc) {
++        /* The stub's GOT slot holds whatever the guest resolver returns, so the
++         * branch can only stay indirect through `slot`; naming the slot lets the
++         * backend refuse by name instead of branching to an address that is
++         * still the loader's trampoline number. */
++        row->kind = 1;
++        row->slot = hit->slot;
++        return 0;
++    }
++    if (hit->rt != 0) {
++        row->kind = 2;
++        x64.machine.sanitize(row->name, hit->rt, MAX_NAME);
++        return 0;
++    }
++    if (hit->has_import) {
++        row->kind = 4;
++        x64.machine.sanitize(row->name, hit->name, MAX_NAME);
++        return 0;
++    }
++    if (hit->addr == 0 && hit->name[0] == 0) {
++        /* An unresolved weak function: the linker resolved the slot to 0 and the
++         * branch is a jump to null, i.e. the reason-4 trap at this address. */
++        row->kind = 3;
++        return 0;
++    }
++    row->kind = 0;
++    row->target = hit->addr;
++    row->mod = hit->mod;
++    x64.machine.sanitize(row->name, hit->name, MAX_NAME);
++    return 0;
++}
++
++/* Every stub in module `m` whose `ff 25` names `r`'s slot. Bounded by the
++ * section, the same 16-byte shape lf_plt_lookup reads one stub from. */
++static void!error lf_plan_plt_stubs(Prog *p, LiftMod *m, Reloc *r,
++                                    PlanPlt *rows, u32 cap, u32 *n)
++{
++    Elf *e = m->elf;
++    u32 si = 0;
++    while (si < e->nsec) {
++        Section *s = &e->secs[si];
++        si++;
++        if (s->name == 0 || strncmp(s->name, ".plt", 4) != 0 || s->size < 6)
++            continue;
++        if (!x64.elf.has_bytes(e, s))
++            continue;
++        u8[:] b = x64.elf.bytes_of(e, s);
++        u64 at = 0;
++        while (at + 6 <= b.len) {
++            if (b[at] == 0xff && b[at + 1] == 0x25) {
++                u32 raw = (u32)b[at + 2]
++                          | ((u32)b[at + 3] << 8)
++                          | ((u32)b[at + 4] << 16)
++                          | ((u32)b[at + 5] << 24);
++                i64 disp = (i64)(i32)raw;
++                u64 vaddr = s->addr + at;
++                u64 got = vaddr + 6 + (u64)disp;
++                if (got == r->offset) {
++                    /* A CET `.plt.sec` entry starts with endbr64 before the
++                     * jmp, so the stub (the address a branch names) is four
++                     * bytes earlier -- the same rule lf_plt_collect_slot uses. */
++                    u64 stub = vaddr;
++                    if (at >= 4 && b[at - 4] == 0xf3 && b[at - 3] == 0x0f
++                        && b[at - 2] == 0x1e && b[at - 1] == 0xfa)
++                        stub = vaddr - 4;
++                    PltHit hit = {0};
++                    try lf_plt_lookup(p, m, lf_abs(m, stub), &hit);
++                    if (hit.hit)
++                        try lf_plan_plt_add(p, m, lf_abs(m, stub), &hit, rows,
++                                            cap, n);
++                }
++                at += 6;
++                continue;
++            }
++            at++;
++        }
++    }
++    return 0;
++}
++
++static void!error lf_plan_plts(Prog *p, Plan *out)
++{
++    out->plts = 0;
++    out->nplts = 0;
++    u32 cap = 0;
++    u32 mid = 0;
++    while (mid < p->nmod) {
++        Elf *e = p->mods[mid].elf;
++        u32 ri = 0;
++        while (ri < e->nreloc) {
++            u32 t = e->relocs[ri].type;
++            if (t == (u32)LF_R_JUMP_SLOT || t == (u32)LF_R_GLOB_DAT
++                || t == (u32)LF_R_IRELATIVE)
++                cap++;
++            ri++;
++        }
++        mid++;
++    }
++    if (cap == 0)
++        return 0;
++    PlanPlt *rows = calloc((usize)cap, sizeof(PlanPlt));
++    if (rows == 0)
++        return err(x64.machine.OOM, diag.plain("out of memory for the .plt plan"));
++    u32 n = 0;
++    mid = 0;
++    while (mid < p->nmod) {
++        LiftMod *m = &p->mods[mid];
++        u32 ri = 0;
++        while (ri < m->elf->nreloc) {
++            Reloc *r = &m->elf->relocs[ri];
++            ri++;
++            if (r->type != (u32)LF_R_JUMP_SLOT && r->type != (u32)LF_R_GLOB_DAT
++                && r->type != (u32)LF_R_IRELATIVE)
++                continue;
++            try lf_plan_plt_stubs(p, m, r, rows, cap, &n);
++        }
++        mid++;
++    }
++    out->plts = rows;
++    out->nplts = n;
++    return 0;
++}
++
+ static void!error lf_follow_branch(Prog *p, LiftMod *m, Insn *ins, bool cand)
+ {
+     u64 target = (u64)ins->dst.disp;
+diff -Naur -x build -x out -x fix -x fix2 -x '*.wasm' -x '*.err' d3s3-base/src/x64/lift/relocs.c6 d3s3/src/x64/lift/relocs.c6
+--- d3s3-base/src/x64/lift/relocs.c6	2026-12-07 05:29:07.000000000 +0800
++++ d3s3/src/x64/lift/relocs.c6	2026-12-07 16:05:10.429682854 +0800
+@@ -271,6 +271,189 @@
+     return 0;
+ }
+ 
++/* ---- the direct backend's load time tables (D3 S3) ------------------------
++ *
++ * The IR chain applies the loader's work in @x64_apply_relocs: one loop over the
++ * @x64_reloc_{addr,value,width} tables lf_collect_rows filled from
++ * lf_reloc_row's answers, then the COPY second pass. The direct backend has no
++ * loader either, so it carries the same two answer sets in Plan
++ * (Plan. reloc_rows / Plan.copies) and stores them into its own image at module
++ * start, before the guest entry. This is where those rows come from -- the same
++ * reloc_value() answers, in the same module-then-file order -- so the `relocs=`
++ * number counts the rows the artifact really carries and the two backends
++ * cannot disagree about a slot's value.
++ *
++ * The one rule the IR side does not need and this side does: a row this
++ * function cannot apply is a named refusal, never a dropped one. lf_collect_rows
++ * drops every kind that is not RK_DATA because the IR chain has another consumer
++ * for it (the prescan turns a code relocation into an instruction fixup, an
++ * IFUNC slot is filled by @x64_apply_ifuncs, a COPY by the second pass); the
++ * direct backend has no consumer for a relocation that writes *instruction
++ * bytes*, and dropping one would leave a GOT slot or a code word holding a
++ * link-time number. So every type falls into exactly one of three buckets here:
++ * a row, a named refusal, or RK_NONE (which writes nothing by construction).
++ */
++static void!error lf_plan_reloc_row(Prog *p, LiftMod *m, Reloc *r,
++                                    PlanReloc *rows, u32 cap, u32 *n)
++{
++    Elf *e = m->elf;
++    u64 at = lf_abs(m, r->offset);
++    Symbol *sym = x64.elf.dynsym_at(e, r->sym);
++    const char *name = (sym == 0 || sym->name == 0) ? "" : sym->name;
++    /* R_X86_64_IRELATIVE: the slot's value is whatever the guest resolver
++     * returns. The IR chain runs it (@x64_apply_ifuncs) and a function pointer
++     * into the stub keeps its own address; this backend does neither, so the
++     * slot would keep the stale .plt trampoline number. S5 owns the resolver. */
++    if (r->type == (u32)LF_R_IRELATIVE) {
++        /* The row has no symbol: its addend is the resolver's address, so that
++         * is what the refusal names. Measured on a -O0 IFUNC (ifu0): the plan
++         * stops here and writes no artifact. */
++        snprintf(lf_msg, sizeof(lf_msg),
++                 "%s: R_X86_64_IRELATIVE at 0x%016llx (resolver at 0x%016llx): "
++                 "the direct backend runs no IFUNC resolver, so the slot has no "
++                 "value yet (the IR chain fills it from @x64_apply_ifuncs)",
++                 m->mod->name, at, lf_abs(m, r->addend));
++        return err(x64.machine.FIXUP, lf_msg);
++    }
++    /* The second pass owns a COPY: link_copy_plan answers it, and the pair is a
++     * byte copy between two guest images, not a stored value. */
++    if (r->type == (u32)LF_R_COPY)
++        return 0;
++    /* dlopen/dlsym family: the slot would have to hold the address of a runtime
++     * trampoline, and this backend emits none (the IR chain's are in its runtime
++     * window, not in a lifted body). */
++    u32 rt = 4;
++    if (r->type == (u32)LF_R_GLOB_DAT || r->type == (u32)LF_R_JUMP_SLOT)
++        try lf_runtime_sym(p, m, r, &rt);
++    if (rt < 4) {
++        snprintf(lf_msg, sizeof(lf_msg),
++                 "%s: %s at 0x%016llx names '%s', a runtime trampoline the "
++                 "direct backend does not emit", m->mod->name,
++                 x64.link.link_type_name(r->type), at, LF_RT_NAMES[rt]);
++        return err(x64.machine.FIXUP, lf_msg);
++    }
++    u64 value = 0;
++    u8 width = 0;
++    u8 kind = 0;
++    /* A relocation this cannot answer (an unsupported type, an undefined
++     * symbol, a 32-bit TLS form) already raises a message that names the module,
++     * the type and the offset: it is the same error the IR chain would hit. */
++    try x64.link.reloc_value(p->lk, m->id, r, &value, &width, &kind);
++    if (kind == (u8)x64.link.RK_DATA) {
++        if (width != 4 && width != 8) {
++            snprintf(lf_msg, sizeof(lf_msg),
++                     "%s: %s at 0x%016llx has width %u", m->mod->name,
++                     x64.link.link_type_name(r->type), at, (unsigned)width);
++            return err(x64.machine.FIXUP, lf_msg);
++        }
++        if (*n >= cap) {
++            snprintf(lf_msg, sizeof(lf_msg),
++                     "%s: more load-time relocation rows than the plan holds",
++                     m->mod->name);
++            return err(x64.machine.TOO_MANY, lf_msg);
++        }
++        rows[*n].addr = at;
++        rows[*n].value = value;
++        rows[*n].mod = m->id;
++        rows[*n].width = width;
++        *n = *n + 1;
++        return 0;
++    }
++    if (kind == (u8)x64.link.RK_CODE_FIXUP) {
++        /* A code relocation inside an executable segment: the IR chain consumes
++         * it as an instruction fixup while lowering, i.e. what it relocates is
++         * the *instruction*, not a slot. Storing a value into those bytes would
++         * corrupt the body, so this side refuses instead of writing. */
++        snprintf(lf_msg, sizeof(lf_msg),
++                 "%s: %s at 0x%016llx names '%s' in an executable segment: the "
++                 "direct backend does not rewrite instruction bytes (the IR chain "
++                 "applies it as an instruction fixup)", m->mod->name,
++                 x64.link.link_type_name(r->type), at, name);
++        return err(x64.machine.FIXUP, lf_msg);
++    }
++    /* RK_NONE: the GOTPCREL family. Its addend is a displacement inside the
++     * instruction and stays there (reloc_value validated it), and the slot it
++     * points at is the subject of its own GLOB_DAT/JUMP_SLOT row, so there is
++     * nothing to store for this row and nothing is being dropped. */
++    return 0;
++}
++
++static void!error lf_plan_relocs(Prog *p, Plan *out)
++{
++    out->reloc_rows = 0;
++    out->nrelocs = 0;
++    out->relocs = 0;
++    /* The exact bound: every relocation of every module is a candidate row and
++     * the filter below only removes, so one allocation covers the worst case. */
++    u32 cap = 0;
++    u32 mid = 0;
++    while (mid < p->nmod) {
++        cap += p->mods[mid].elf->nreloc;
++        mid++;
++    }
++    if (cap == 0)
++        return 0;
++    PlanReloc *rows = calloc((usize)cap, sizeof(PlanReloc));
++    if (rows == 0)
++        return err(x64.machine.OOM,
++                   diag.plain("out of memory for the relocation plan"));
++    u32 n = 0;
++    mid = 0;
++    while (mid < p->nmod) {
++        LiftMod *m = &p->mods[mid];
++        u32 ri = 0;
++        while (ri < m->elf->nreloc) {
++            try lf_plan_reloc_row(p, m, &m->elf->relocs[ri], rows, cap, &n);
++            ri++;
++        }
++        mid++;
++    }
++    out->reloc_rows = rows;
++    out->nrelocs = n;
++    out->relocs = (u64)n;
++    return 0;
++}
++
++static void!error lf_plan_copies(Prog *p, Plan *out)
++{
++    out->copies = 0;
++    out->ncopies = 0;
++    u32 n = lf_copy_count(p);
++    if (n == 0)
++        return 0;
++    Copy *copies = calloc((usize)n, sizeof(Copy));
++    if (copies == 0)
++        return err(x64.machine.OOM, diag.plain("out of memory for the COPY plan"));
++    defer free(copies);
++    u32 got = 0;
++    try x64.link.link_copy_plan(p->lk, copies, n, &got);
++    PlanCopy *rows = calloc(got == 0 ? 1 : (usize)got, sizeof(PlanCopy));
++    if (rows == 0)
++        return err(x64.machine.OOM,
++                   diag.plain("out of memory for the COPY plan"));
++    u32 i = 0;
++    while (i < got) {
++        rows[i].dst = copies[i].dst;
++        rows[i].src = copies[i].src;
++        rows[i].size = copies[i].size;
++        rows[i].dst_mod = copies[i].dst_mod;
++        rows[i].src_mod = copies[i].src_mod;
++        i++;
++    }
++    out->copies = rows;
++    out->ncopies = got;
++    return 0;
++}
++
++/* The plan's whole load-time half: the first pass's rows and the COPY second
++ * pass, in the order @x64_apply_relocs applies them. */
++static void!error lf_plan_load_time(Prog *p, Plan *out)
++{
++    try lf_plan_relocs(p, out);
++    try lf_plan_copies(p, out);
++    return 0;
++}
++
+ static void!error lf_emit_apply_relocs(Prog *p)
+ {
+     Lifter *l = p->l;
+diff -Naur -x build -x out -x fix -x fix2 -x '*.wasm' -x '*.err' d3s3-base/src/x64/link/model.c6 d3s3/src/x64/link/model.c6
+--- d3s3-base/src/x64/link/model.c6	2026-12-07 05:29:07.000000000 +0800
++++ d3s3/src/x64/link/model.c6	2026-12-07 15:52:52.707415135 +0800
+@@ -186,6 +186,16 @@
+              m->name, lk_type_name(r->type), r->offset, v);
+ }
+ 
++/* The public spelling of lk_type_name: the lift driver's relocation refusals
++ * have to name the type (`R_X86_64_COPY`, not 5), and there must be one table
++ * for the two backends rather than a second copy of it in x64.lift. The buffer
++ * for an unknown type is the same static one, so a caller formats the name into
++ * its message on the spot instead of holding the pointer. */
++const char *link_type_name(u32 type)
++{
++    return lk_type_name(type);
++}
++
+ /* abs(vaddr) = base + (vaddr - image_base), with the relocation landing in
+  * [image_base, image_base + image_size) checked first (5.1: P). */
+ static u64!error lk_place(Module *m, u64 offset)
+diff -Naur -x build -x out -x fix -x fix2 -x '*.wasm' -x '*.err' d3s3-base/src/x64/wasm/blocks.c6 d3s3/src/x64/wasm/blocks.c6
+--- d3s3-base/src/x64/wasm/blocks.c6	2026-12-07 05:29:07.000000000 +0800
++++ d3s3/src/x64/wasm/blocks.c6	2026-12-07 15:57:05.228300926 +0800
+@@ -823,10 +823,16 @@
+ 
+ /* A `jmp` to another lifted function: tail call. The outer return address stays
+  * on the guest stack, so the callee's entry check and its `ret` behave as if
+- * this frame had never existed. */
++ * this frame had never existed.
++ *
++ * The target comes from wl_branch_slot, which is wl_find_fn plus the plan's .plt
++ * aliases: a tail jump into a PLT stub (`jmp __libc_start_main@plt`, the shape
++ * every musl `_start` ends with) is a jump to the stub's resolved definition, so
++ * it takes this same tail-call path instead of the hard error below. */
+ static void!error wb_tail(WEmit *e, WInsn *in)
+ {
+-    u32 callee = wl_find_fn(e->l, (u64)in->dst.disp);
++    char msg[WL_MSG] = {0};
++    u32 callee = try wl_branch_slot(e->l, (u64)in->dst.disp, msg, sizeof(msg));
+     if (callee == 0) {
+         /* A direct branch to address 0: the linker resolved an undefined weak
+          * function to null and a static link dropped the relocation that named
+diff -Naur -x build -x out -x fix -x fix2 -x '*.wasm' -x '*.err' d3s3-base/src/x64/wasm/lower.c6 d3s3/src/x64/wasm/lower.c6
+--- d3s3-base/src/x64/wasm/lower.c6	2026-12-07 05:29:07.000000000 +0800
++++ d3s3/src/x64/wasm/lower.c6	2026-12-07 15:57:18.942289391 +0800
+@@ -402,6 +402,30 @@
+     u32 idx;
+ };
+ 
++/* One .plt alias (PlanPlt in x64.lift, D3 S3): the stub address a direct branch
++ * can name, and what the stub's GOT slot resolves to.
++ *
++ *   kind 0  a definition: `target` is its guest address, `mod` its module. The
++ *           stub is `jmp *slot(%rip)`, so a branch to it *is* a branch to the
++ *           definition -- the same rewrite x64.lift's fixup pre-scan performs for
++ *           the IR chain.
++ *   kind 1  an IFUNC slot (R_X86_64_IRELATIVE): the slot's value only exists
++ *           after the guest resolver runs, so no compile-time target exists.
++ *   kind 2  a dlopen-family runtime trampoline, which this backend does not emit.
++ *   kind 3  an unresolved weak symbol: the linker resolved the slot to 0, i.e.
++ *           the reason-4 trap at the branch's own address.
++ *   kind 4  a --module import: no definition in this link.
++ *
++ * The row lives here, not in module.c6, because the resolver below is its only
++ * consumer and x64.wasm.blocks reaches it through that resolver. */
++struct WPlt {
++    u64 stub;
++    u64 target;
++    u64 slot;
++    u32 mod;
++    u32 kind;
++};
++
+ /* Per-function lowering state. Everything here is either a module-level
+  * constant or a counter; the guest state itself lives in wasm locals. */
+ struct WLower {
+@@ -430,6 +454,12 @@
+     u32 win_count;
+     WFnEntry *fns;        /* sorted function table, for call targets */
+     u32 nfn;
++    /* The plan's .plt aliases (module.c6 copies Plan.plts in before the first
++     * body is emitted). Only wl_branch_slot reads them, and a program with none
++     * -- every static build -- keeps every emitted byte it had before this table
++     * existed. */
++    WPlt *plt;
++    u32 nplt;
+     u32 void_ty;          /* the wasm type index every lifted function has:
+                            * () -> (), which is also call_indirect's type */
+     /* x87 (src/x64/wasm/x87.c6). The model's whole state -- the control, status
+@@ -490,6 +520,8 @@
+     l->win_count = 0;
+     l->fns = 0;
+     l->nfn = 0;
++    l->plt = 0;
++    l->nplt = 0;
+     l->uses_x87 = 0;
+     l->x87_base = 0;
+     l->x87_fn = 0;
+@@ -3966,6 +3998,71 @@
+     return 0;
+ }
+ 
++/* A direct branch target's function index, with the plan's .plt aliases folded
++ * in (D3 S3).
++ *
++ * wl_find_fn answers "which lifted body starts here", and a .plt stub is not
++ * one: it carries no symbol, has no lifted body, and its whole semantics are
++ * `jmp *slot(%rip)`. The plan carries what the stub's slot resolves to
++ * (PlanPlt), and this is the one place a branch consults it:
++ *
++ *   kind 0  the definition: the stub *is* a jump to that entry, so a `call` is a
++ *           call to it and a `jmp` is a tail call to it -- the exact rewrite the
++ *           IR chain's fixup pre-scan performs on the same stub.
++ *   kind 3  an unresolved weak function: slot 0, and 0 is this function's "not a
++ *           lifted body" answer, so the caller's existing address-0 rule (the
++ *           reason-4 trap at the branch) applies unchanged.
++ *   kind 1/2/4  an IFUNC slot, a dlopen trampoline, an import: no compile-time
++ *           target exists (the slot's value is the guest resolver's, the
++ *           trampoline is not emitted, the import has no definition), so each is
++ *           a named refusal instead of a guessed branch.
++ *
++ * 0 with no error means "neither a body nor an aliased stub": the caller keeps
++ * its own miss path (a table dispatch for a call, the hard error for a tail
++ * jump), so a program without .plt aliases is byte-identical to before. */
++u32!error wl_branch_slot(WLower *l, u64 addr, char *msg, usize nmsg)
++{
++    u32 callee = wl_find_fn(l, addr);
++    if (callee != 0)
++        return callee;
++    u32 i = 0;
++    while (i < l->nplt) {
++        WPlt *e = &l->plt[i];
++        i++;
++        if (e->stub != addr)
++            continue;
++        if (e->kind == 0) {
++            callee = wl_find_fn(l, e->target);
++            if (callee != 0)
++                return callee;
++            snprintf(msg, nmsg,
++                     "the .plt stub at 0x%016llx jumps to 0x%016llx, which is "
++                     "not a lifted function of this program", addr, e->target);
++            return err(UNSUPPORTED, msg);
++        }
++        if (e->kind == 3)
++            return 0;
++        if (e->kind == 1) {
++            snprintf(msg, nmsg,
++                     "the .plt stub at 0x%016llx jumps through the IFUNC GOT "
++                     "slot 0x%016llx, whose value only the guest resolver "
++                     "produces", addr, e->slot);
++            return err(UNSUPPORTED, msg);
++        }
++        if (e->kind == 2) {
++            snprintf(msg, nmsg,
++                     "the .plt stub at 0x%016llx names a dlopen-family runtime "
++                     "trampoline, which the direct backend does not emit", addr);
++            return err(UNSUPPORTED, msg);
++        }
++        snprintf(msg, nmsg,
++                 "the .plt stub at 0x%016llx names an import, which has no "
++                 "definition in this link", addr);
++        return err(UNSUPPORTED, msg);
++    }
++    return 0;
++}
++
+ /* Push the guest return address (insn.addr + insn.len) and the guest stack
+  * slot that holds it, and record it for the callee's entry check. */
+ static void!error wl_push_ret(WModule *m, WLower *l, WInsn *ins)
+@@ -8688,7 +8785,13 @@
+     case WD_CALL: {
+         if (ins->dst.kind != (int)WKO_REL)
+             return err(UNSUPPORTED, wl_unsupported(ins));
+-        u32 callee = wl_find_fn(l, (u64)ins->dst.disp);
++        /* wl_branch_slot is wl_find_fn plus the plan's .plt aliases: a `call
++         * foo@plt` is a call to foo's definition (D3 S3), which is what the IR
++         * chain's fixup pre-scan rewrites the same instruction into. A target
++         * that is neither -- an address this plan has no body for -- keeps the
++         * table dispatch below, whose unknown arm is the reason-4 trap. */
++        char pmsg[WL_MSG] = {0};
++        u32 callee = try wl_branch_slot(l, (u64)ins->dst.disp, pmsg, sizeof(pmsg));
+         if (callee == 0) {
+             /* Not a lifted entry: dispatch the constant target through the
+              * table, whose unknown arm is the reason-4 trap. */
+diff -Naur -x build -x out -x fix -x fix2 -x '*.wasm' -x '*.err' d3s3-base/src/x64/wasm/module.c6 d3s3/src/x64/wasm/module.c6
+--- d3s3-base/src/x64/wasm/module.c6	2026-12-07 16:06:06.887590919 +0800
++++ d3s3/src/x64/wasm/module.c6	2026-12-07 16:00:31.292084786 +0800
+@@ -239,6 +239,60 @@
+     u32 named;
+ };
+ 
++/* ---- the load-time tables (D3 S3) ---------------------------------------
++ *
++ * A dynamic program's image is the linker's *static* image: every GOT slot, every
++ * .data.rel.ro pointer and every COPY placeholder still holds the number a link
++ * with no loader would leave there. The IR chain hands the same problem to
++ * @x64_apply_relocs (a loop over @x64_reloc_* plus the COPY second pass), and the
++ * direct module does the same thing with the same rows: the wrapper that the
++ * module exports as `_start` stores them, in order, *before* it transfers to the
++ * guest entry. That is the whole "at module start, before _start" contract --
++ * the guest never observes an unrealocated slot, and a slot this backend cannot
++ * resolve was refused at plan time (x64.lift's lf_plan_load_time) rather than
++ * reaching the artifact.
++ *
++ * `addr` is a guest address in module `mod`; `value` is the loader's S, also a
++ * guest address. wm_slot_host turns the first into the linear-memory offset the
++ * store writes, and refuses a slot outside its module's image instead of writing
++ * some other window. */
++struct WReloc {
++    u64 addr;
++    u64 value;
++    u32 mod;
++    u32 width;      /* 4 or 8 */
++};
++
++/* One R_X86_64_COPY: `size` bytes from `src` (in module `src_mod`) into `dst`
++ * (in module `dst_mod`), the IR chain's second pass. Both ends are guest
++ * addresses of images that are already in linear memory, so the copy is a run of
++ * load/store pairs, not a host memcpy. */
++struct WCopy {
++    u64 dst;
++    u64 src;
++    u64 size;
++    u32 dst_mod;
++    u32 src_mod;
++};
++
++/* One .plt alias (WPlt) is x64.wasm.lower's: the branch resolver there is the
++ * only code that consumes it, and x64.wasm.blocks asks that resolver, so the
++ * row lives with the resolver instead of here. */
++
++/* The plan's three load-time tables, as one value so the emitter's signature
++ * grows by one parameter instead of six and a future table (a TLS init image,
++ * the loader metadata of D3 S4) is a field here, not another parameter. A null
++ * `load` (or all-zero counts) is a program with nothing to apply, which is every
++ * static build and keeps its artifact byte-identical. */
++struct WLoad {
++    WReloc *relocs;
++    u32 nrelocs;
++    WCopy *copies;
++    u32 ncopies;
++    WPlt *plts;
++    u32 nplts;
++};
++
+ struct WDirectStats {
+     u32 funcs;          /* wasm functions in the module (guest + helpers + start) */
+     u32 blocks;         /* guest basic blocks lowered */
+@@ -1256,20 +1310,133 @@
+     return w_end_body(m);
+ }
+ 
++/* ---- the load-time tables (D3 S3) --------------------------------------- */
++
++/* The linear-memory offset a load-time row writes: the same guest-address ->
++ * image-row mapping wm_data_image used for the same module's PT_LOAD bytes, so a
++ * relocation lands inside the image the host was handed and nowhere else. The
++ * range is checked here because a relocation's r_offset is an input: a row
++ * outside its module's image is a refused build (naming the module), never a
++ * store into another window.
++ *
++ * `size` is the write width, and the interval [addr, addr+size) has to be inside
++ * the module's image. In the 1:1 shape the linear offset *is* the ELF vaddr (that
++ * is what wm_data_image stores at); in the soft-MMU shape it is the module's
++ * image row host offset plus the same displacement. */
++static void!error wm_slot_host(WImage *img, WMem *mem, u32 mod, u64 guest,
++                               u64 size, u64 *out)
++{
++    Elf *e = wm_mod_elf(img, mod);
++    if (e == 0)
++        return err(SHAPE, "a load-time row names a module the image does not carry");
++    u64 base = wm_mod_base(img, mod);
++    if (guest < base || guest - base > e->image_size
++            || size > e->image_size - (guest - base))
++        return err(RANGE, "a load-time row names an address outside its module's image");
++    u64 off = guest - base;
++    u64 host = 0;
++    if (mem->soft) {
++        host = mem->mod_host[mod] + off;
++    } else {
++        u64 v = 0;
++        try wm_mod_vaddr(img, mod, guest, &v);
++        host = v;
++    }
++    if (host + size < host || host + size > mem->bytes)
++        return err(RANGE, "a load-time row does not fit the module's memory");
++    *out = host;
++    return 0;
++}
++
++/* Apply the plan's load-time tables to the module's own image, in the order the
++ * IR chain's @x64_apply_relocs applies them: the first-pass rows, one store
++ * each, then the COPY second pass.
++ *
++ * Every value here is a compile-time constant of this module -- the guest
++ * addresses came from the linker, the host offsets from the layout -- so the
++ * whole step is a fixed run of `const; const; store` pairs. Nothing is read back
++ * and no loop is emitted: a 1,540-row program adds ~20 KB of wrapper body, and a
++ * program with no rows adds no byte at all, which is what keeps every static
++ * artifact identical. */
++static void!error wm_body_load_time(WModule *m, WImage *img, WMem *mem, WLoad *load)
++{
++    u32 i = 0;
++    while (load != 0 && i < load->nrelocs) {
++        WReloc *r = &load->relocs[i];
++        i++;
++        /* lf_plan_relocs only produces widths 4 and 8; anything else would have
++         * been refused at plan time, so the `4` below is unreachable in
++         * practice and is the narrower write when it is not. */
++        u64 w = r->width == 8 ? 8ull : 4ull;
++        u64 host = 0;
++        try wm_slot_host(img, mem, r->mod, r->addr, w, &host);
++        /* The store's address operand is an i32 in wasm32 (it is the linear
++         * memory offset), and the value is what the row says: an i64 for an
++         * 8-byte row, an i32 for a 4-byte one -- the same split the IR chain's
++         * @x64_apply_relocs emits with its body8/body4 labels. */
++        try w_op_i32_const(m, (i32)host);
++        if (w == 8) {
++            try w_op_i64_const(m, (i64)r->value);
++            try w_op_store(m, (u32)WOP_I64_STORE, 0, 0);
++        } else {
++            try w_op_i32_const(m, (i32)r->value);
++            try w_op_store(m, (u32)WOP_I32_STORE, 0, 0);
++        }
++    }
++    /* The COPY second pass. Both ends are inside images that are already in
++     * linear memory, so this is a run of load/store pairs rather than a host
++     * memcpy: eight bytes at a time, then a byte tail (a COPY has no alignment
++     * guarantee). */
++    i = 0;
++    while (load != 0 && i < load->ncopies) {
++        WCopy *c = &load->copies[i];
++        i++;
++        u64 dh = 0;
++        u64 sh = 0;
++        try wm_slot_host(img, mem, c->dst_mod, c->dst, c->size, &dh);
++        try wm_slot_host(img, mem, c->src_mod, c->src, c->size, &sh);
++        u64 at = 0;
++        while (at + 8 <= c->size) {
++            /* i64.store pops [dst: i32, value: i64], so the destination goes on
++             * first and the load's result lands on top of it. */
++            try w_op_i32_const(m, (i32)(dh + at));
++            try w_op_i32_const(m, (i32)(sh + at));
++            try w_op_load(m, (u32)WOP_I64_LOAD, 0, 0);
++            try w_op_store(m, (u32)WOP_I64_STORE, 0, 0);
++            at += 8;
++        }
++        while (at < c->size) {
++            try w_op_i32_const(m, (i32)(dh + at));
++            try w_op_i32_const(m, (i32)(sh + at));
++            try w_op_load(m, (u32)WOP_I64_LOAD8_U, 0, 0);
++            try w_op_store(m, (u32)WOP_I64_STORE8, 0, 0);
++            at++;
++        }
++    }
++    return 0;
++}
++
+ /* The start-section wrapper. A wasm start function is ()->(), and it must
+  * *call* the guest entry rather than be it: keeping them separate leaves the
+  * exported `_start` with its own prologue, so a host that calls it explicitly
+  * gets the same entry state, and the start path is a single `call`. */
+-/* The entry wrapper: call the guest entry, and if it returns, take the IR
+- * chain's reason-1 trap at the address past its last instruction. The entry is
+- * exported as `_start` rather than installed as the start section: a wasm start
+- * function runs inside `new WebAssembly.Instance`, before the host can reach
+- * `instance.exports.memory`, and the guest's own stores (the call-boundary state
+- * spill alone) make writing out of the initial data image wrong. */
+-static void!error wm_body_wrapper(WModule *m, WLower *l, u32 fn, u32 entry_fn,
+-                                  u64 entry_end)
++/* The entry wrapper: apply the loader's work, call the guest entry, and if it
++ * returns, take the IR chain's reason-1 trap at the address past its last
++ * instruction. The entry is exported as `_start` rather than installed as the
++ * start section: a wasm start function runs inside `new
++ * WebAssembly.Instance`, before the host can reach `instance.exports.memory`,
++ * and the guest's own stores (the call-boundary state spill alone) make writing
++ * out of the initial data image wrong.
++ *
++ * D3 S3: the load-time rows go here, before the `call`, which is what "apply the
++ * relocations at module start, before _start" means in this shape -- `_start` is
++ * this wrapper, and the guest entry only runs once its GOT and its COPY
++ * placeholders hold what a dynamic loader would have written. */
++static void!error wm_body_wrapper(WModule *m, WImage *img, WMem *mem, WLoad *load,
++                                  WLower *l, u32 fn, u32 entry_fn, u64 entry_end)
+ {
+     try w_begin_body(m, fn, 0, 0);
++    try wm_body_load_time(m, img, mem, load);
+     try w_op_call(m, entry_fn);
+     if (l->reentry != 0) {
+         /* The process entry is the root of the wasm frame chain, so a resume
+@@ -1845,8 +2012,8 @@
+  * `unreachable` body instead of failing the build. The caller of a survey
+  * throws the module away, so an incomplete body there is harmless. */
+ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
+-                          WBlk *blks, u32 nblks, u64 entry, WSoft soft, bool survey,
+-                          WDirectStats *st)
++                          WBlk *blks, u32 nblks, WLoad *load, u64 entry,
++                          WSoft soft, bool survey, WDirectStats *st)
+ {
+     if (nfn == 0)
+         return err(SHAPE, "the program has no functions to emit");
+@@ -2155,6 +2322,13 @@
+     }
+     l.fns = tab;
+     l.nfn = nt;
++    /* D3 S3: the plan's .plt aliases. A program with DSOs resolves a branch into
++     * a PLT stub through this table (x64.wasm.lower's wl_branch_slot); a static
++     * program carries none and every branch keeps the resolution it had. */
++    if (load != 0) {
++        l.plt = load->plts;
++        l.nplt = load->nplts;
++    }
+     l.void_ty = void_ty;
+     l.x87_fn = wrapper + 1;
+     l.slot_helper = slot_fn;
+@@ -2279,7 +2453,7 @@
+         f->ninsn = 0;
+         i++;
+     }
+-    try wm_body_wrapper(m, &l, wrapper, stt[entry_slot].idx,
++    try wm_body_wrapper(m, img, &mem, load, &l, wrapper, stt[entry_slot].idx,
+                         stt[entry_slot].addr + (u64)stt[entry_slot].size);
+     if (l.uses_x87) {
+         try wl_x87_helpers(m, &l);
+@@ -2334,13 +2508,14 @@
+ /* The program plus its artifact: build into a fresh module, finish it, and hand
+  * the caller a buffer it owns. */
+ int!error wm_build_program(WImage *img, WFunc *fns, u32 nfn, WBlk *blks, u32 nblks,
+-                           u64 entry, WSoft soft, bool survey, WDirectStats *st,
+-                           WBytes *out)
++                           WLoad *load, u64 entry, WSoft soft, bool survey,
++                           WDirectStats *st, WBytes *out)
+ {
+     WModule m = {0};
+     w_module_new(&m);
+     defer w_module_free(&m);
+-    try wm_program_into(&m, img, fns, nfn, blks, nblks, entry, soft, survey, st);
++    try wm_program_into(&m, img, fns, nfn, blks, nblks, load, entry, soft, survey,
++                        st);
+     if (survey)
+         return 0;
+     WBytes wasm = {0};
+@@ -2363,8 +2538,9 @@
+  * image whose function table the lifter already produced. A program with DSOs
+  * goes through wm_build_program with the per-module table filled in, because
+  * this wrapper deliberately describes exactly one image. */
+-int!error wm_build(Elf *e, WFunc *fns, u32 nfn, WBlk *blks, u32 nblks, u64 entry,
+-                   WSoft soft, WDirectStats *st, WBytes *out)
++int!error wm_build(Elf *e, WFunc *fns, u32 nfn, WBlk *blks, u32 nblks,
++                   WLoad *load, u64 entry, WSoft soft, WDirectStats *st,
++                   WBytes *out)
+ {
+     if (e->type != (u16)x64.elf.ET_EXEC)
+         return err(SHAPE, "the direct backend lowers ET_EXEC images only");
+@@ -2373,7 +2549,8 @@
+     img.mod[0] = e;
+     img.modbase[0] = e->image_base;
+     img.nmod = 1;
+-    return wm_build_program(&img, fns, nfn, blks, nblks, entry, soft, 0, st, out);
++    return wm_build_program(&img, fns, nfn, blks, nblks, load, entry, soft, 0, st,
++                            out);
+ }
+ 
+ void wm_free(WBytes wasm)
+@@ -2399,7 +2576,7 @@
+     f.size = code.len;
+     WBytes out = {0};
+     WSoft soft = {0};
+-    wm_build_program(&img, &f, 1, 0, lifter_blocks, entry, soft, 0, st, &out) catch ex {
++    wm_build_program(&img, &f, 1, 0, lifter_blocks, 0, entry, soft, 0, st, &out) catch ex {
+         if (msg != 0 && ex.msg != 0)
+             snprintf(msg, nmsg, "%s", ex.msg);
+         return (int)ex.id;
+@@ -2420,7 +2597,7 @@
+     f.addr = addr;
+     f.size = code.len;
+     WBytes out = {0};
+-    wm_build_program(&img, &f, 1, 0, lifter_blocks, entry, *soft, 0, st, &out) catch ex {
++    wm_build_program(&img, &f, 1, 0, lifter_blocks, 0, entry, *soft, 0, st, &out) catch ex {
+         if (msg != 0 && ex.msg != 0)
+             snprintf(msg, nmsg, "%s", ex.msg);
+         return (int)ex.id;

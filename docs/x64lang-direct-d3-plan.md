@@ -273,3 +273,99 @@ S3 起手点（实测到的具体缺口）：
   image_base`）拿到的，属于重定位模型的近似；S3 落地 `@x64_reloc_*` 之后这段应交给真表。
 - 30 个 survey 拒绝（x87=13、xadd=5）在 libc 自己的 body 里，是 D4 的指令覆盖缺口；
   重定位通了之后它们才是动态程序能否启动的下一个拦路点（S6 之前必须清零）。
+
+## 7. S3 实测（`tools/x64lang/patches/d3-s3-relocs.patch`，基线 `51efc9f` + `d3-s1-libs.patch` + `d3-s2-modules.patch`）
+
+以下全部是对 lifter `main` `51efc9f` 干净副本按 S1 → S2 → S3 顺序 `patch -p1`、`sh build.sh`
+通过之后的实测输出。`PATH=/usr/bin:/bin`（clang 在 `/usr/lib/llvm-19/bin`，该 PATH 够不到
+它，所以"直出不需要 clang"这一定性仍然成立）；动态 fixture 本身由宿主 clang 编出，只有第 6
+行的 D2 子集需要 IR 参考链，那一条在带 clang 的 PATH 下跑。
+
+### 7.1 做了什么
+
+- **`.plt` 别名进 `Plan`**：`struct PlanPlt`（`src/x64/lift/driver.c6:354`）带 `stub/target/
+  slot/mod/kind/name`。`lf_plan_plt_stubs`（`src/x64/lift/plt.c6:309`）扫 `.plt*` 里 `ff 25`
+  的存根、按 `stub+6+disp` 换出 GOT 槽、再和 `slot == r->offset` 的 JUMP_SLOT/GLOB_DAT/
+  IRELATIVE 行配对（CET 的 `.plt.sec` 存根地址是 `jmp-4`），`lf_plan_plt_add`（:259）按
+  `lf_plt_lookup` 的答案给出 `kind`：0 定义在某个 body 里、1 IFUNC、2 运行期蹦床、3 未解析
+  弱符号、4 导入。`lf_plan_plts`（:355）按 JUMP_SLOT+GLOB_DAT+IRELATIVE 的行数开表。发射侧
+  的 `wl_branch_slot`（`src/x64/wasm/lower.c6:4023`）就是 `wl_find_fn` 加这张表，`wb_tail`
+  （`src/x64/wasm/blocks.c6:835`）和 `WD_CALL`（`src/x64/wasm/lower.c6:8794`）都先问它：
+  kind 0 继续查函数序号，kind 3 走原有"地址 0 → trap"的路，其余按名拒绝。S2 那条硬错
+  （"jump target is neither a block of this function nor a lifted function"）因此整类消失。
+- **重定位引擎**：`lf_plan_reloc_row`（`src/x64/lift/relocs.c6:296`）把每一行交给
+  `x64.link.reloc_value`，再把答案落成 `PlanReloc{addr,value,mod,width}`
+  （`src/x64/lift/driver.c6:318`）：`R_X86_64_RELATIVE` 得到 `m->base + addend`（addend 是
+  链接期 vaddr，要加基址位移），`R_X86_64_GLOB_DAT`/`JUMP_SLOT` 得到 `S`（已经是 guest
+  地址）。GOT 槽指向函数时那个 `S` 就是函数序号对应的 guest 地址，指向数据时就是 DSO 的
+  guest 地址 —— 两种情况同一行、同一种写入，不需要分叉。`RK_NONE`（GOTPCREL 家族）不写：
+  它的位移留在指令里，它指的槽由自己的 GLOB_DAT/JUMP_SLOT 行负责。`lf_plan_relocs`（:378）
+  与 `lf_plan_copies`（:414）合成 `lf_plan_load_time`（:447），由 `lift_plan` 在
+  `lf_build_dispatch` 之后调用（`src/x64/lift/dispatch.c6:1025`）。
+- **应用点：模块启动、`_start` 之前**：`wm_body_load_time`（`src/x64/wasm/module.c6:1361`）
+  在 `wm_body_wrapper` 的 `call` 之前把每一行发成 `i32.const host; i64.const value;
+  i64.store`（4 字节行换成 `i32.const`+`i32.store`），再发 COPY 的 load/store 对；顺序和 IR
+  链的 `@x64_apply_relocs` → `lf_emit_copies` 一致。host 偏移由 `wm_slot_host`（:1326）算，
+  用的是 `wm_data_image` 给同一模块 PT_LOAD 用的那套映射（软 MMU 下是
+  `mod_host[mod] + (addr - base)`，1:1 下是 `elf_vaddr`），并且在这里检查区间：落在自己
+  模块镜像之外的行是具名拒绝，不会写进别的窗口。
+- **具名拒绝**：`R_X86_64_IRELATIVE`、`RK_CODE_FIXUP`（可执行段里的行）、dlopen/dlsym 家族
+  符号、非 4/8 的宽度都按"模块 + 类型名 + 地址 + 符号/解析器"拒绝，不静默写 0。类型的
+  可读名字走 `src/x64/link/model.c6:194` 新开的 `link_type_name`，和 IR 链同一张表。
+
+### 7.2 验收
+
+| 验收 | 命令 / 事实 |
+|---|---|
+| **动态 fixture 能发射、能启动** | 宿主 clang 造 `/tmp/d3s3/fix/`：`libdso.so`（14,080 B）导出 `int dso_answer(void){return 42;}` 与 `int dso_marker=7`；`fixmain`（13,456 B，`-nostdlib -pie -O1`）的 `_start` 调 `dso_answer@plt`、读 `.data.rel.ro` 里的指针 `msg`（`R_X86_64_RELATIVE`）、读 `dso_marker`（`R_X86_64_GLOB_DAT`）。`x64lang fixmain --lib libdso.so --soft-mmu -o fix.wasm --stats` → `modules=2 relocs=3 copies=0 plts=1`，6,655 B；`node tests/direct_host.mjs fix.wasm --expect-exit 7` → `exit code 7`、stdout `42\n`。三条行各司其职：RELATIVE 供出 `"42\n"` 的地址，JUMP_SLOT/PLT 别名走到 DSO 的 body（打印 42），GLOB_DAT 供出 DSO 的 `dso_marker`（退出码 7）——任何一条没落地都会以错值或错退出码暴露 |
+| **真动态对：过了别名与重定位两关，停在 D4 的指令面** | `x64lang /tmp/dyn/busybox --lib /tmp/dyn/libc.musl-x86_64.so.1 --soft-mmu -o dyn.wasm --stats` → `modules=2 relocs=1540 copies=7 plts=7`，然后 `x64lang: /tmp/dyn/busybox: 0x00000000110541e7 [d9 f3] x87 unsupported by the direct backend`，exit 1，`dyn.wasm` 未创建（`write_direct_path` 仍在整模块完成后才开文件）。0x110541e7 是 libc 的 `atan2l+8`（vaddr 0x10541e7，`d9 f3` = `fpatan`）——**下一个缺口是 D4 的指令覆盖，不是重定位/别名** |
+| `copies=`/`plts=` 与 readelf 对得上 | busybox：7×COPY + 378×GLOB_DAT + 1×JUMP_SLOT；libc：15×GLOB_DAT + 6×JUMP_SLOT → `copies=7`、`plts=7`（=1+6，每个 JUMP_SLOT 一个存根）。`relocs=1540` 与 S1/S2 一字不差：直出侧只把 `lf_count_rows`（`lift/relocs.c6:133`）已经数好的答案拆成"落成 store 的"和"不发射的"，没有重算，两个后端的 `relocs=` 仍然是同一个模型数 |
+| **survey 少掉的 12 条拒绝正是指令无关的那类** | 同一对 `--survey`：`refused` 从 S2 的 30 降到 18，`survey module=0 … refused=2 → 0`、`survey module=1 … refused=28 → 18`，直方图仍是 `x87=13`、`xadd=5`（13+5=18）。也就是说 S2 里那 12 条非指令拒绝（`.plt` 别名）全部变成了能发射的 body，剩下的 18 条全是 D4 的指令面 |
+| IRELATIVE 按名拒绝（实测） | `-O0` 的 IFUNC 程序（`/tmp/d3s3/fix2/ifu0`，`.rela.plt` 里一条 `R_X86_64_IRELATIVE`）→ `ifu0: R_X86_64_IRELATIVE at 0x0000000010004000 (resolver at 0x00000000100010a0): the direct backend runs no IFUNC resolver, so the slot has no value yet (…@x64_apply_ifuncs)`，exit 1，无产物。本批次的 busybox/libc 两个程序里没有 IRELATIVE 行，所以这条是专门的探针 |
+| 单模块逐字节不变 | 静态 `/tmp/bb/busybox --argv busybox,--list --soft-mmu`：sha256 `94dce2347b03dac75e3c05f8152c2b4789dabc9b2d77fc4359a3f26f50e15f7f`（43,040,452 B）、`windows=7`、`unsupported_insns=0`、`modules=1 relocs=0 copies=0 plts=0`，与 S2 逐字节相同。`relocs=0 copies=0 plts=0` 时 `wm_body_load_time` 一条指令都不发，wrapper body 与 S2 相同 |
+| D2 四例全绿 | `sh out/d2-subset.sh` → **32 ok**，四个 `.wasm` 与 S1/S2 逐字节相同（`afc1e0ed2d67a18e`/`b86f3f634558a2ee`/`260d487fbe7fd76f`/`8e54788fa062f0b6`） |
+| 单元测试 | `c6c -I src -test`：`lift` 512、`link` 52、`machine` 177、`wasm/encode` 4、`wasm/lower` 4、`wasm/blocks` 13、`wasm/flags` 9、`wasm/alu` 23，全部 0 failure |
+| 补丁本身 | 全新 `51efc9f` 副本上 `patch -p1 < d3-s1-libs.patch`、`< d3-s2-modules.patch`、`< d3-s3-relocs.patch` 均干净应用，`sh build.sh` 通过，`src/` 与施工树逐文件相同 |
+
+### 7.3 架构结论：动态程序仍然只产出一个 wasm 模块（S4 因此缩小）
+
+S2 的判断在 S3 用模块本身验证了一遍（把 `fix.wasm` 的段表解出来）：
+
+| 段 | 数量 / 内容 |
+|---|---|
+| `import` | 3：`linux.syscall`、`env.__x64_bad_addr`、`env.__x64_trap` |
+| `function` / `code` | 24 个 body，一个模块里既有 exe 的也有 DSO 的 |
+| `memory` / `data` | 1 份内存、11 个 data 段（两个 ELF 各 4 个 PT_LOAD，余下是初始栈与模块级数据） |
+| `export` | 3：`memory`、`__w_win_table`、`_start` |
+| `elem` / `global` / `type` | 1 / 10 / 10 |
+
+证据不是"数了段"，而是段里的 body 真的执行了：客态 `call dso_answer@plt` 落到的 body 是从
+`libdso.so` 的 `.text` 读出来的（返回 42），DSO 的 `.data/.got` 也进了同一份 `memory`。
+`PlanFunc.mod` 只决定"从哪个 ELF 读字节、放哪一行镜像"（S2 的 `WImage.mod[]/modbase[]` 与
+`WMem.mod_host[]`），不决定产物里出现几个 wasm 模块。
+
+所以 **S4 缩成"把已经带上的启动期元数据说完"**，没有新的元数据要搬：
+`__w_win_table` 就是宿主唯一需要的那份 loader 元数据（窗口表 + 各模块镜像行），S3 之后它
+已经是"重定位表落地后"的形态。S4 真正剩的只有两件可选的收敛：
+
+1. 多模块现在**必须** `--soft-mmu`（模块 1 在 `MODULE_BASE 0x10000000`，`src/x64/link.c6:65`，
+   超出 1:1 形状的 453 页 `W_GUEST_PAGES`）。要么扩窗让 1:1 也能多模块，要么把这条约束
+   固化成文档事实——本阶段维持后者（具名拒绝仍在，见 §6 那一行）。
+2. 代价：每行约 15 B（实测 `fix.wasm` 的 wrapper body 56 B，含 3 行 + `call` + 尾部 trap），
+   1,540 行约 23 KB；对 43 MB 的静态产物是 0 字节（`relocs=0`）。S5 若嫌大再 outline 成
+   线性表 + 一次循环，现在不值得。
+
+### 7.4 S4 起手点（实测到的具体缺口）
+
+- **唯一的硬阻断是 D4 的指令面**：发射是全程序的，`atan2l`/`asinl`/`atanl`/`expm1l` 这类
+  long double 数学函数虽然 `_start` 走不到，仍会被发射，于是 13 个 x87 + 5 个 xadd 函数
+  顶着发射不放行。两条路：(a) D4 把 x87/xadd 补齐；(b) 发射前按可达性剪枝（S2/S3 的
+  `reached=1813` 已经有这份数据），后者是"能起但不是完整程序"的取舍，必须在文档里说清楚，
+  不能静默。
+- **IFUNC / 运行期蹦床仍是具名拒绝**（`kind=1`/`kind=2` 与 IRELATIVE 行）：这两个 musl
+  程序没有触到，alpine 的 glibc 程序会用；S4/S5 再决定是补 `@x64_apply_ifuncs` 的等价物
+  还是继续拒绝。
+- **两套近似要收成一套**：libc 那 1779 个"可达"函数仍靠 `wm_mark_data_ptrs` 的 RELATIVE
+  平移（`shift = modbase − image_base`）拿到（S2 遗留）。真表已经落地，这段应改为问
+  `lf_plan_load_time` 的同一张表，否则两套近似会互相掩盖；这一条不影响"能起"，属于正确性
+  收尾。
