@@ -12,6 +12,20 @@
  *     --rootfs /tmp/dynroot \
  *     [--libs lib/libc.musl-x86_64.so.1] [--json out.json] [--md out.md]
  *
+ * and the same table without a lifter build (offline / CI):
+ *
+ *   node tools/x64lang/direct-coverage-inventory.mjs --rootfs /tmp/dynroot \
+ *     --replay survey-log.json [--libs ...] [--json out.json] [--md out.md]
+ *
+ * `--record <file>` writes that transcript during a real run, `--replay <file>`
+ * feeds it back in place of spawning x64lang.  Everything else -- the rootfs
+ * walk, inode dedupe and aliases, the ELF classification, the DT_NEEDED
+ * closure, the `survey ...` parsing, the histogram aggregation and both
+ * renderers -- is the same code path, so the recorded numbers stay reproducible
+ * on a machine with no toolchain (which is the only way a CI gate can pin
+ * them).  A planned program whose run is missing from the transcript is a
+ * survey *error*, never a silent zero.
+ *
  * Design decisions (they matter for reading the numbers):
  *
  *  - Coverage unit is a *program*: one `<x64lang> <elf> --backend=direct
@@ -49,6 +63,8 @@ import { spawnSync } from 'node:child_process';
 
 const TOOL = 'direct-coverage-inventory';
 const SCHEMA = 1;
+const REPLAY_FORMAT = 'direct-coverage-survey-log';
+const REPLAY_VERSION = 1;
 
 const EXIT_OK = 0;
 const EXIT_TOOL = 1;
@@ -83,7 +99,10 @@ class Fail extends Error {
 const USAGE =
     `usage: node tools/x64lang/direct-coverage-inventory.mjs --x64lang <path> --rootfs <dir>\n` +
     `         [--libs <rootfs-relative lib>[,<lib>...]] [--json <file>] [--md <file>]\n` +
-    `         [--no-soft-mmu] [--verbose]\n`;
+    `         [--no-soft-mmu] [--verbose] [--record <survey-log.json>]\n` +
+    `       node tools/x64lang/direct-coverage-inventory.mjs --rootfs <dir> --replay <survey-log.json>\n` +
+    `         [--libs <rootfs-relative lib>[,<lib>...]] [--json <file>] [--md <file>]\n` +
+    `         [--no-soft-mmu] [--verbose]        (offline: x64lang is not run)\n`;
 
 function parseArgs(argv) {
     const opts = {
@@ -92,6 +111,8 @@ function parseArgs(argv) {
         libs: [],
         json: null,
         md: null,
+        replay: null,
+        record: null,
         softMmu: true,
         verbose: false,
         help: false,
@@ -126,6 +147,12 @@ function parseArgs(argv) {
                 break;
             case '--md':
                 opts.md = value(name, inline);
+                break;
+            case '--replay':
+                opts.replay = value(name, inline);
+                break;
+            case '--record':
+                opts.record = value(name, inline);
                 break;
             case '--libs':
                 for (const part of value(name, inline).split(',')) {
@@ -621,6 +648,83 @@ function planSurveys(elves, index, explicitLibs) {
 }
 
 // ---------------------------------------------------------------------------
+// Recorded survey transcripts (--record / --replay), the offline mode
+// ---------------------------------------------------------------------------
+
+/**
+ * Read a `direct-coverage-survey-log` transcript written by `--record`.  Only
+ * the runs are needed to rebuild the table; the recorded x64lang path/version is
+ * carried so the report shows the provenance of the numbers it reprints instead
+ * of claiming it measured them here.
+ */
+function loadReplay(file) {
+    let text;
+    try {
+        text = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+        throw new Fail(`--replay ${file}: cannot read: ${e.code || e.message}`, EXIT_USAGE);
+    }
+    let doc;
+    try {
+        doc = JSON.parse(text);
+    } catch (e) {
+        throw new Fail(`--replay ${file}: not JSON: ${e.message}`, EXIT_USAGE);
+    }
+    if (doc === null || typeof doc !== 'object' || doc.tool !== TOOL || doc.format !== REPLAY_FORMAT) {
+        throw new Fail(
+            `--replay ${file}: not a ${REPLAY_FORMAT} transcript ` +
+                `(tool=${JSON.stringify(doc?.tool)}, format=${JSON.stringify(doc?.format)})`,
+            EXIT_USAGE,
+        );
+    }
+    const runs = new Map();
+    for (const run of Array.isArray(doc.runs) ? doc.runs : []) {
+        if (run === null || typeof run !== 'object' || typeof run.file !== 'string') continue;
+        runs.set(run.file, run);
+    }
+    if (runs.size === 0) throw new Fail(`--replay ${file}: the transcript has no runs`, EXIT_USAGE);
+    return {
+        path: file,
+        recordedAt: typeof doc.recordedAt === 'string' ? doc.recordedAt : null,
+        version:
+            doc.x64lang && typeof doc.x64lang.version === 'string'
+                ? doc.x64lang.version
+                : 'x64lang (recorded)',
+        binPath:
+            doc.x64lang && typeof doc.x64lang.path === 'string'
+                ? doc.x64lang.path
+                : '(recorded survey log)',
+        runs,
+    };
+}
+
+/** Write the same shape `--replay` reads, from the runs this process just did. */
+function writeReplayLog(file, runs, meta) {
+    const doc = {
+        tool: TOOL,
+        format: REPLAY_FORMAT,
+        version: REPLAY_VERSION,
+        recordedAt: meta.startedAt,
+        x64lang: { path: meta.x64lang, version: meta.version },
+        runs: runs.map((run) => ({
+            file: run.file,
+            kind: run.kind,
+            exitCode: run.exitCode,
+            signal: run.signal,
+            durationMs: Math.round(run.durationMs),
+            missing: run.missing,
+            output: run._output || '',
+        })),
+    };
+    try {
+        fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+    } catch (e) {
+        throw new Fail(`cannot write survey log ${file}: ${e.code || e.message}`);
+    }
+    process.stdout.write(`${TOOL}: wrote survey log ${file} (${doc.runs.length} run(s))\n`);
+}
+
+// ---------------------------------------------------------------------------
 // Survey execution and parsing
 // ---------------------------------------------------------------------------
 
@@ -763,7 +867,7 @@ function locateRefusalSite(refusalFirst, candidates) {
     };
 }
 
-function runSurvey(x64lang, rootfs, survey, softMmu, verbose) {
+function runSurvey(x64lang, rootfs, survey, softMmu, verbose, replay) {
     const { root } = survey;
     const libs = isDynamic(root) ? survey.libs : [];
     const args = [root.file, '--backend=direct', '--survey'];
@@ -771,26 +875,54 @@ function runSurvey(x64lang, rootfs, survey, softMmu, verbose) {
     for (const lib of libs) args.push('--lib', lib.arg);
 
     const line = commandLine(x64lang, args);
-    if (verbose) process.stdout.write(`${TOOL}: run: (cd ${rootfs} && ${line})\n`);
+    if (verbose) {
+        process.stdout.write(
+            replay
+                ? `${TOOL}: run: ${root.file} (replayed from ${replay.path})\n`
+                : `${TOOL}: run: (cd ${rootfs} && ${line})\n`,
+        );
+    }
 
-    const started = process.hrtime.bigint();
-    const spawned = spawnSync(x64lang, args, {
-        cwd: rootfs,
-        encoding: 'utf8',
-        maxBuffer: 32 * 1024 * 1024,
-    });
-    const durationMs = Number(process.hrtime.bigint() - started) / 1e6;
+    let spawned = null;
+    let durationMs;
+    if (replay) {
+        const recorded = replay.runs.get(root.file) || null;
+        if (recorded !== null) {
+            spawned = {
+                stdout: typeof recorded.output === 'string' ? recorded.output : '',
+                stderr: '',
+                status: Number.isInteger(recorded.exitCode) ? recorded.exitCode : null,
+                signal: recorded.signal || null,
+                error: null,
+            };
+        }
+        durationMs = recorded && Number.isFinite(recorded.durationMs) ? recorded.durationMs : 0;
+    } else {
+        const started = process.hrtime.bigint();
+        spawned = spawnSync(x64lang, args, {
+            cwd: rootfs,
+            encoding: 'utf8',
+            maxBuffer: 32 * 1024 * 1024,
+        });
+        durationMs = Number(process.hrtime.bigint() - started) / 1e6;
+    }
 
-    const stdout = spawned.stdout || '';
-    const stderr = spawned.stderr || '';
+    const stdout = spawned === null ? '' : spawned.stdout || '';
+    const stderr = spawned === null ? '' : spawned.stderr || '';
     const output = `${stdout}${stdout && stderr ? '\n' : ''}${stderr}`;
     const parsed = parseSurveyOutput(output);
-    const exitCode = typeof spawned.status === 'number' ? spawned.status : null;
-    const signal = spawned.signal || null;
+    const exitCode = spawned !== null && typeof spawned.status === 'number' ? spawned.status : null;
+    const signal = spawned === null ? null : spawned.signal || null;
 
     let status = 'ok';
     let error = null;
-    if (spawned.error) {
+    if (spawned === null) {
+        /* Never invent a run: a program the plan wants surveyed but the
+         * transcript does not carry is an error row, exactly like a failed
+         * execution, so a truncated recording cannot read as "0 refusals". */
+        status = 'error';
+        error = `no recorded survey for ${root.file} in ${replay.path}`;
+    } else if (spawned.error) {
         status = 'error';
         error = `cannot execute ${x64lang}: ${spawned.error.message}`;
     } else if (exitCode !== 0) {
@@ -835,6 +967,9 @@ function runSurvey(x64lang, rootfs, survey, softMmu, verbose) {
             ? { ...parsed.refusalFirst, located }
             : null,
         raw: status === 'ok' ? undefined : output.slice(0, 8000),
+        /* Not rendered anywhere: `--record` writes it into the transcript so
+         * the survey can be replayed without the toolchain. */
+        _output: output,
     };
 }
 
@@ -1307,6 +1442,9 @@ function buildModel(result, meta, elapsedMs) {
         skipped: result.skipped,
         warnings: result.warnings,
         notes: noteLines,
+        /* Present only for `--replay` (JSON.stringify drops the undefined, so a
+         * real run's report is unchanged byte for byte). */
+        replay: meta.replay || undefined,
     };
 }
 
@@ -1375,21 +1513,38 @@ function run(argv) {
         process.stdout.write(USAGE);
         return EXIT_OK;
     }
-    if (!opts.x64lang) throw new Fail('--x64lang is required', EXIT_USAGE);
+    if (opts.replay !== null && opts.record !== null) {
+        throw new Fail('--replay and --record cannot be combined', EXIT_USAGE);
+    }
+    if (opts.replay !== null && opts.x64lang !== null) {
+        throw new Fail('--replay reads a recorded run; do not pass --x64lang', EXIT_USAGE);
+    }
+    if (opts.replay === null && !opts.x64lang) throw new Fail('--x64lang is required', EXIT_USAGE);
     if (!opts.rootfs) throw new Fail('--rootfs is required', EXIT_USAGE);
 
-    const startedAt = new Date().toISOString();
+    const replay = opts.replay !== null ? loadReplay(path.resolve(opts.replay)) : null;
+    /* The replay is a recording of someone else's run, so its wall clock and
+     * its binary path are taken from the transcript: two replays of the same
+     * transcript must produce byte-identical reports (the CI gate asserts it). */
+    const startedAt = replay && replay.recordedAt ? replay.recordedAt : new Date().toISOString();
     const started = process.hrtime.bigint();
 
-    const x64lang = path.resolve(opts.x64lang);
-    let x64stat;
-    try {
-        x64stat = fs.statSync(x64lang);
-    } catch (e) {
-        throw new Fail(`--x64lang ${opts.x64lang}: cannot stat ${x64lang}: ${e.code || e.message}`);
+    let x64lang;
+    let version;
+    if (replay === null) {
+        x64lang = path.resolve(opts.x64lang);
+        let x64stat;
+        try {
+            x64stat = fs.statSync(x64lang);
+        } catch (e) {
+            throw new Fail(`--x64lang ${opts.x64lang}: cannot stat ${x64lang}: ${e.code || e.message}`);
+        }
+        if (!x64stat.isFile()) throw new Fail(`--x64lang ${opts.x64lang}: not a regular file`);
+        version = probeX64lang(x64lang);
+    } else {
+        x64lang = replay.binPath;
+        version = replay.version;
     }
-    if (!x64stat.isFile()) throw new Fail(`--x64lang ${opts.x64lang}: not a regular file`);
-    const version = probeX64lang(x64lang);
 
     const rootfs = path.resolve(opts.rootfs);
     let rootstat;
@@ -1417,8 +1572,11 @@ function run(argv) {
         : null;
     const { surveys, coveredBy } = planSurveys(elves, index, explicitLibs);
 
-    const runs = surveys.map((survey) => runSurvey(x64lang, rootfs, survey, opts.softMmu, opts.verbose));
-    const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
+    const runs = surveys.map((survey) =>
+        runSurvey(x64lang, rootfs, survey, opts.softMmu, opts.verbose, replay));
+    const elapsedMs = replay
+        ? runs.reduce((sum, run) => sum + (Number.isFinite(run.durationMs) ? run.durationMs : 0), 0)
+        : Number(process.hrtime.bigint() - started) / 1e6;
 
     const result = aggregate(
         runs,
@@ -1435,11 +1593,14 @@ function run(argv) {
         version,
         softMmu: opts.softMmu,
         startedAt,
+        replay: replay === null ? null : { file: replay.path, recordedAt: replay.recordedAt },
     };
+
+    if (opts.record !== null) writeReplayLog(path.resolve(opts.record), runs, meta);
 
     // ---- stdout: summary, table, per file, refused=, pass/fail shape -------
     const out = (line) => process.stdout.write(`${line}\n`);
-    out(`${TOOL}: x64lang=${x64lang} (${version})`);
+    out(`${TOOL}: x64lang=${x64lang} (${version})${replay ? ` [replayed from ${replay.path}]` : ''}`);
     out(`${TOOL}: rootfs=${rootfs}`);
     out(`${TOOL}: survey flags=${meta.softMmu ? '--backend=direct --survey --soft-mmu' : '--backend=direct --survey'}`);
     out(

@@ -114,6 +114,35 @@ const SUITES = [
 			'exp/ln/atan reference (no bc, no floats, nothing imported from the tool)',
 	},
 	{
+		id: 'x87-group-audit',
+		file: 'tools/x64lang/check-x87-group-audit.mjs',
+		args: [],
+		why: 'the §8.4 x87 measurement that orders S4a\'/S4b/S4c/S4d is pinned: the image\'s ' +
+			'own musl libc is taken out of the committed image.bin at the offset its manifest ' +
+			'records (nothing downloaded, sha256 6600020a… checked), and the audit must still ' +
+			'say 24 sites / 17 bodies / 9 mnemonics present / the same 7 absent / ' +
+			'exact_sites=11 / transcendental_sites=13 with the per-mnemonic and per-body counts ' +
+			'of the plan; --verify must pass its 13 self-checks, --json and --md must be ' +
+			'byte-identical across two runs, and an independent section-header scan must ' +
+			'still find 84 `d9 f0..ff` byte pairs (24 instruction starts, 60 bytes inside an ' +
+			'instruction, 0 data) — a decoder change, a new libc in the image or a drifted ' +
+			'opcode table all fail here (host objdump only for the libc leg; a synthesized ' +
+			'fixture covering the --listing offline mode always runs)',
+	},
+	{
+		id: 'direct-coverage-inventory',
+		file: 'tools/x64lang/check-direct-coverage-inventory.mjs',
+		args: [],
+		why: 'the S4 burn-down table cannot rot into a hand-edited number: on a synthesized ' +
+			'3-ELF/2-unique/1-alias rootfs the inventory must still report the pinned shape ' +
+			'(corpus "3 ELF files, 2 unique (1 aliases), 1 survey(s), 0 error(s)", refused=18 ' +
+			'= x87 13 + xadd 5 with no unclassified sites), recover the refusal site back to ' +
+			'the ELF vaddr by searching the bytes, write byte-identical JSON+MD on two ' +
+			'--replay runs of the same transcript, treat a program the transcript does not ' +
+			'cover as a survey error instead of 0 refusals, and reject a non-ELF --libs input ' +
+			'by name (exit 2) — no x64lang build, no toolchain, no docker',
+	},
+	{
 		id: 'cpuinfo',
 		file: 'web/x64-alpine/tests/check-cpuinfo-node.mjs',
 		args: ['--dist', 'web/x64-alpine'],

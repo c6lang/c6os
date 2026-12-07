@@ -150,3 +150,17 @@ general-dynamic（这些整函数回退 IR）。
 - 依赖：动态模块/共享表/rtld 已在 x64lang `6b816fc` 落地（**IR 链**）；直出模块要
   复用同一套导入导出约定（`env.__indirect_function_table`、同一 memory 尺寸）才行。
   今天 `run_direct()` 直接拒绝这些 IR 装载器选项——这是 D3 的入口条件，不是配置项。
+
+### CI 门禁
+
+两份实测工具已进必跑清单（`tools/ci/run-node-suites.mjs`，与 `wasm-size-report`、
+`x87-golden` 同一张表，`make check-node-suites` 与 `.github/workflows/tests.yml` 同源）：
+
+| 套件 id | 契约（漂了就红） |
+|---|---|
+| `x87-group-audit` | 从**已提交的** `web/x64-alpine/image/image.bin` 按 manifest 偏移取出镜像自带的 musl libc（不下载，sha256 钉死）：必须仍是 **24 站点 / 17 body / 9 个助记符出现 / 同样 7 个从不出现 / `exact_sites=11`、`transcendental_sites=13`**，逐助记符与逐 body 计数一致；`--verify` 13 条自检全过，`--json` 与 `--md` 两次运行逐字节相同，套件自己按节头重扫仍得 **84 个 `d9 f0..ff` 字节对（24 个指令起点、60 个字节落在指令内部、0 个数据）**。 |
+| `direct-coverage-inventory` | 在自造语料（3 个 ELF / 2 个唯一 / 1 个别名 / 1 次 survey）上钉住 `refused=18`（`x87` 13 + `xadd` 5，无未分类）、语料口径行、按字节回查得到的 ELF 自身 vaddr、`--replay` 两次 JSON+MD 逐字节相同、录制缺失即 survey 报错（不是 0 条拒绝）、非 ELF 的 `--libs` 按名拒绝（退出 2）。 |
+
+两者都自带离线模式（`x87-group-audit --listing`、`direct-coverage-inventory --replay`），
+**不需要 lifter 构建、不需要 wasm 工具链、无网络、无 docker**；libc 腿只在宿主有
+`objdump` 时跑，缺 binutils 时打印 SKIP，不拿自造 fixture 冒充实测。

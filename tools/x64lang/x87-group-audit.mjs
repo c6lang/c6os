@@ -6,7 +6,13 @@
  * (docs/x64lang-direct-d3-plan.md section S4 and 8.4).
  *
  *   node tools/x64lang/x87-group-audit.mjs <elf> [--json <out.json>] [--md <out.md>]
- *                                          [--verify]
+ *                                          [--verify] [--listing <file>]
+ *
+ * `--listing <file>` replays a saved `objdump -d <elf>` listing instead of
+ * running objdump, so the whole audit (the error is only ever reported by this
+ * script, and the bytes always come from the file, never from the listing) can
+ * run on a machine with no binutils at all -- which is what lets the CI gate
+ * pin these numbers without a toolchain.
  *
  * Why this exists: the direct backend refuses the whole group by name through
  * `X87_TRANS_REG` (src/x64/decode.c6:970) and the refusal carries the name
@@ -313,15 +319,20 @@ function bodyOf(symbols, elf, addr) {
 const RE_FUNC_HDR = /^([0-9a-f]{16}) <([^>]+)>:$/;
 const RE_INSN = /^\s+([0-9a-f]+):\t([0-9a-f ]+?)\s*\t(.*)$/;
 
-function disassemble(path) {
+function disassemble(path, listing) {
   /* LC_ALL=C keeps the listing (and therefore this parse) locale-independent;
    * the header line objdump prints carries the file format in the locale's
-   * words, which is not parsed anyway. */
-  const text = execFileSync('objdump', ['-d', path], {
-    encoding: 'utf8',
-    maxBuffer: 1 << 30,
-    env: { ...process.env, LC_ALL: 'C' },
-  });
+   * words, which is not parsed anyway.  With `--listing` the text is replayed
+   * from a file (a previous `objdump -d <elf>` run) and objdump is never
+   * spawned; that only changes where the addresses/boundaries come from, the
+   * bytes and the mnemonics are still checked against the file and the table. */
+  const text = listing !== null
+    ? readFileSync(listing, 'utf8')
+    : execFileSync('objdump', ['-d', path], {
+        encoding: 'utf8',
+        maxBuffer: 1 << 30,
+        env: { ...process.env, LC_ALL: 'C' },
+      });
   const insns = [];
   let label = '';
   for (const line of text.split('\n')) {
@@ -384,8 +395,8 @@ function mnemonicText(text) {
 // the audit
 // ---------------------------------------------------------------------------
 
-function audit(elf, buf) {
-  const { insns } = disassemble(elf.path);
+function audit(elf, buf, listing = null) {
+  const { insns } = disassemble(elf.path, listing);
   const symbols = functionSymbols(elf);
 
   const sites = [];
@@ -759,7 +770,9 @@ function renderMarkdown(report) {
 function usage() {
   return (
     'usage:\n' +
-    `  node ${TOOL} <elf> [--json <out.json>] [--md <out.md>] [--verify] [--quiet]\n`
+    `  node ${TOOL} <elf> [--json <out.json>] [--md <out.md>] [--verify] [--quiet]\n` +
+    `  node ${TOOL} <elf> --listing <objdump-d.txt> [--json <out.json>] [--md <out.md>]\n` +
+    '                    [--verify] [--quiet]   (offline: objdump is not run)\n'
   );
 }
 
@@ -767,16 +780,18 @@ function main(argv) {
   const args = argv.slice();
   let jsonPath = '';
   let mdPath = '';
+  let listingPath = null;
   let verifyOnly = false;
   let quiet = false;
   let input = '';
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--json' || a === '--md') {
+    if (a === '--json' || a === '--md' || a === '--listing') {
       const v = args[i + 1];
       if (v === undefined) throw new Error(`${a} needs a path`);
       if (a === '--json') jsonPath = v;
-      else mdPath = v;
+      else if (a === '--md') mdPath = v;
+      else listingPath = v;
       i++;
     } else if (a === '--verify') verifyOnly = true;
     else if (a === '--quiet') quiet = true;
@@ -791,7 +806,7 @@ function main(argv) {
 
   const buf = readFileSync(input);
   const elf = parseElf(buf, input);
-  const report = audit(elf, buf);
+  const report = audit(elf, buf, listingPath);
 
   if (!quiet) process.stdout.write(`${reportText(report)}\n`);
   if (jsonPath !== '') writeFileSync(jsonPath, `${JSON.stringify(report, null, 2)}\n`);
